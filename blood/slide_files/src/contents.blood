@@ -96,7 +96,7 @@ pub fn paragraph_text(paragraph: Element) -> str {
     out
 }
 
-/// The text of a paragraph as people read it, with the letters of its equations.
+/// The text of a paragraph as people read it, with its equations as text such as `(a+b)/2`.
 pub fn shown_text(paragraph: Element) -> str {
     let out = ""
     let next = paragraph.first()
@@ -107,7 +107,7 @@ pub fn shown_text(paragraph: Element) -> str {
     out
 }
 
-/// The paragraphs of a text body, one per line, with the letters of equations.
+/// The paragraphs of a text body, one per line, with equations as text.
 pub fn body_text(body: Element) -> str {
     let out = ""
     let is_first = true

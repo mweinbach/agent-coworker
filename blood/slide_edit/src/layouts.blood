@@ -1,0 +1,469 @@
+/// Layouts and masters: working on their shapes like on those of a slide, and adding, naming and deleting layouts.
+namespace slide_edit
+
+const LAYOUT_TYPE: str = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
+
+/// The operations that work on `"slide": "layout:Title Only"` or `"slide": "master"` as well.
+priv const ON_DESIGNS: [str; 34] = [
+    "set_text", "format_text", "replace_text", "add_text_box", "add_equation", "set_equation", "add_shape", "add_line", "connect_line", "add_picture",
+    "replace_picture", "add_table", "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns",
+    "delete_table_columns", "merge_table_cells", "split_table_cells", "add_chart", "set_chart_data", "set_position", "format_shape", "order_shape",
+    "duplicate_shape", "delete_shape", "align_shapes", "distribute_shapes", "group_shapes", "ungroup_shapes", "set_alt_text",
+    "set_background", "add_placeholder", "set_diagram_text",
+]
+
+/// Those after which the text of slides may no longer fit, as their placeholders follow the ones that changed.
+priv const MOVES_TEXT: [str; 5] = ["set_text", "format_text", "set_position", "align_shapes", "distribute_shapes"]
+
+/// Whether an operation works only on slides.
+@derive(Copy, Eq)
+enum Reach { Slides, Designs }
+
+fn reach_of(operation: str) -> Reach { if is_one_of(operation, ON_DESIGNS) { .Designs } else { .Slides } }
+
+/// Whether a part is a layout or a master.
+fn Editor.is_design(ed: Editor, part: str) -> bool {
+    let kind = ed.deck.package.type_of(part) catch { office_files.Error { .. } => return false }
+    let own = kind ?? ""
+    own.ends_with(".slideLayout+xml") || own.ends_with(".slideMaster+xml")
+}
+
+fn Editor.is_layout(ed: Editor, part: str) -> bool {
+    let kind = ed.deck.package.type_of(part) catch { office_files.Error { .. } => return false }
+    (kind ?? "").ends_with(".slideLayout+xml")
+}
+
+fn same_name(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+/// Lets an operation work on a layout or master, or says that it can't.
+fn Editor.reach(mut ed: Editor, part: str) fails { office_files.Error } {
+    if !ed.is_design(part) { return }
+    if ed.batch.reach == .Slides { fail error("This operation works on slides, not on layouts or masters.") }
+    let _ = ed.batch.designs.insert(part.clone())
+}
+
+/// What the slides that follow a layout or master need after an operation on it.
+fn Editor.follow_designs(mut ed: Editor, operation: str) fails { office_files.Error } {
+    if ed.batch.designs.is_empty() { return }
+    let changed = std.mem.replace(mut ed.batch.designs, std.BTreeSet.new())
+    ed.chains = std.BTreeMap.new()
+    if !is_one_of(operation, MOVES_TEXT) { return }
+    for slide in ed.slides_under(changed)? {
+        let tree = ed.tree_at(slide)?
+        for own in list_shapes(ed.deck.package.trees[tree]) {
+            if slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)).is_some() { ed.batch.refit.insert((slide.clone(), own.id.clone())) }
+        }
+    }
+}
+
+/// The parts of the slides that use any of some layouts and masters.
+fn Editor.slides_under(mut ed: Editor, designs: std.BTreeSet<str>) -> Vec<str> fails { office_files.Error } {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for slide in ed.all_slides()? {
+        if !seen.insert(slide.part.clone()) { continue }
+        let .Some(layout) = slide_files.linked_part(ed.deck.package, slide.part, "slideLayout") else { continue }
+        let master = slide_files.linked_part(ed.deck.package, layout, "slideMaster") ?? ""
+        if designs.contains(layout) || designs.contains(master) { out.push(slide.part.clone()) }
+    }
+    out
+}
+
+/// Before a placeholder of a layout or master goes: gives those that took their place from it one of their own, so that they
+/// stay where they are.
+fn Editor.hold_places(mut ed: Editor, spot: Spot) fails { office_files.Error } {
+    if !ed.is_design(spot.part) { return }
+    let x: view office_files.Xml = ed.deck.package.trees[spot.tree]
+    if slide_files.Placeholder.of(at(x, spot.node)).is_none() { return }
+    let parts: Vec<str> = []
+    if !ed.is_layout(spot.part) { for own in ed.deck.layouts() { if own.master == spot.part { parts.push(own.part.clone()) } } }
+    parts.append_move(ed.slides_under(set_of(spot.part))?)
+    let gone = slide_files.Place { tree: spot.tree, id: spot.node }
+    for part in parts {
+        let tree = ed.tree_at(part)?
+        let chain = ed.chain(part)?
+        for own in list_shapes(ed.deck.package.trees[tree]) {
+            let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)) else { continue }
+            if !chain.parents(ed.deck, holder).contains(gone) || has_place(ed.deck.package.trees[tree], own.node) { continue }
+            let .Some(placed) = ed.plain_place(Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() })? else { continue }
+            let _ = ed.edited(part)?
+            for one in twins(ed.deck.package.trees[tree], own.node) { pin(mut ed.deck.package.trees[tree], one, placed.rect)? }
+        }
+    }
+    ed.chains = std.BTreeMap.new()
+}
+
+fn set_of(name: str) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    out.insert(name.clone())
+    out
+}
+
+/// Whether a shape says itself where it is.
+fn has_place(x: office_files.Xml, shape: office_files.NodeId) -> bool { x.child(shape, "xfrm").is_some() || has_path(x, shape, ["spPr", "xfrm"]) }
+
+/// Formats a placeholder of a layout or master, so that the slides which use it change. They take their look from the levels in
+/// its list style, and those of a master from the styles of the master, not from the words that show there.
+fn Editor.format_levels(mut ed: Editor, spot: Spot, kind: slide_files.Placeholder, wish: TextWish) -> Answer fails { office_files.Error } {
+    if wish.find != "" { fail error("'find' works on slides. A placeholder of a layout or master has one look for each level.") }
+    if wish.run.link.is_some() { fail error("A placeholder of a layout or master can't have a link.") }
+    let tree = ed.edited(spot.part)?
+    let body = ed.deck.package.trees[tree].child(spot.node, "txBody") ?? fail error("The placeholder has no text.")
+    let paragraph = ParagraphFormat { level: .None, align: wish.paragraph.align.clone(), bullet: wish.paragraph.bullet.clone(), line_spacing: wish.paragraph.line_spacing, space_before: wish.paragraph.space_before, space_after: wish.paragraph.space_after }
+    let levels: std.BTreeSet<u64> = std.BTreeSet.new()
+    if wish.paragraph.level is .Some(level) { levels.insert(level) } else if wish.only is .Some(only) {
+        let all = ed.deck.package.trees[tree].all(body, "p")
+        for n in only { if n >= 1 && n <= all.len() { levels.insert(level_of(ed.deck.package.trees[tree], all[n - 1])) } }
+        if levels.is_empty() { fail error("The shape has no such paragraph.") }
+    } else { for n in 1..=(if kind.role() == .Body { 9u64 } else { 1 }) { levels.insert(n) } }
+    let list = ed.deck.package.trees[tree].ensure_after(body, "a:lstStyle", ["bodyPr"])
+    let styles: Vec<office_files.NodeId> = [list]
+    let name = match kind.role() { .Title => "titleStyle", .Body => "bodyStyle", _ => "" }
+    let is_master = !ed.is_layout(spot.part)
+    if is_master && name != "" {
+        let root = ed.deck.package.trees[tree].root()
+        let all = ed.deck.package.trees[tree].ensure_after(root, "p:txStyles", ["cSld", "clrMap", "sldLayoutIdLst", "transition", "timing", "hf"])
+        styles.push(ed.deck.package.trees[tree].ensure_after(all, "p:$name", if name == "bodyStyle" { ["titleStyle"][..1] } else { ["titleStyle"][..0] }))
+    }
+    for i in 0..styles.len() { for level in levels.to_vec_cloned() {
+        let tag = "lvl${level}pPr"
+        // The master's style is what counts. What the placeholder has itself would win over it.
+        if i == 0 && styles.len() > 1 && ed.deck.package.trees[tree].child(list, tag).is_none() { continue }
+        if !wish.run.is_empty() || !paragraph.is_empty() { write_level(mut ed.deck.package.trees[tree], styles[i], level, wish.run, paragraph)? }
+    } }
+    wish.settings.write(mut ed.deck.package.trees[tree], body)
+    let told: Vec<std.json.Value> = []
+    for level in levels.to_vec_cloned() { told.push(std.json.Value.from_u64(level)) }
+    ed.about(spot).with("levels", list_value(told))
+}
+
+/// The level of a paragraph, from 1.
+fn level_of(x: office_files.Xml, p: office_files.NodeId) -> u64 {
+    let .Some(own) = x.child(p, "pPr") else { return 1 }
+    std.num.min(slide_files_whole(x.attr(own, "lvl") ?? "0") ?? 0, 8) + 1
+}
+
+/// Writes the look of a level into a list style.
+fn write_level(mut x: office_files.Xml, list: office_files.NodeId, level: u64, run: RunFormat, paragraph: ParagraphFormat) fails { office_files.Error } {
+    let own = x.ensure_after(list, "a:lvl${level}pPr", LEVEL_ORDER[..level])
+    paragraph.put(mut x, own, level - 1)?
+    if run.is_empty() { return }
+    let letters = x.ensure_after(own, "a:defRPr", PARAGRAPH_ORDER[..place_in(PARAGRAPH_ORDER, "defRPr")])
+    run.write(mut x, letters)?
+}
+
+/// A name for a layout, which no other one has.
+fn Editor.new_layout_name(mut ed: Editor, raw: str, part: str) -> str fails { office_files.Error } {
+    let name = raw.trim()
+    if name.is_empty() || name.contains("\n") || name.len() > 400 { fail error("'name' must be one line of at most 400 letters, and not empty.") }
+    for own in ed.deck.layouts() { if own.part != part && same_name(own.name, name) { fail error("There is a layout '${own.name}' already.") } }
+    name
+}
+
+fn Editor.name_layout(mut ed: Editor, part: str, name: str) fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let own = ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "cSld") ?? fail error("The layout is incomplete.")
+    ed.deck.package.trees[tree].set_attr(own, "name", name)
+}
+
+fn Editor.add_layout(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let name = ed.new_layout_name(a.need_text("name")?, "")?
+    let from = if given(map, a.see("copy_of")) is .Some(value) { layout_named(mut ed.deck, value)? } else { "" }
+    let master = ""
+    if a.count("master")? is .Some(n) {
+        if from != "" { fail error("Give 'copy_of' or 'master', not both. A copy belongs to the master of its original.") }
+        master = master_at(ed.deck, "$n")?
+    } else if from != "" { master = slide_files.linked_part(ed.deck.package, from, "slideMaster") ?? "" } else {
+        let all = masters(ed.deck)
+        if !all.is_empty() { master = all[0].clone() }
+    }
+    if master == "" { fail error("The deck has no slide master.") }
+    let part = ed.deck.package.free_name("ppt/slideLayouts/slideLayout", "xml")
+    if from == "" { ed.new_layout(part, master)? } else {
+        ed.deck.package.copy_part(from, part)?
+        let all: Vec<office_files.NewRelation> = []
+        for own in slide_files.relations_of(ed.deck.package, from) {
+            let to = if own.is("chart") && !own.is_external && ed.deck.package.has(own.path) { office_files.To.Part(ed.copy_part(own.path)?) } else { target_of(own) }
+            all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to })
+        }
+        ed.deck.package.set_relations(part, all)?
+    }
+    ed.name_layout(part, name)?
+    let tree = ed.edited(part)?
+    let root = ed.deck.package.trees[tree].root()
+    ed.deck.package.trees[tree].remove_attr(root, "matchingName")
+    // Without this PowerPoint drops a layout that no slide uses.
+    ed.deck.package.trees[tree].set_attr(root, "preserve", "1")
+    ed.list_layout(part, master)?
+    ed.remember(mut a, Named { part: part.clone() })?
+    Answer {}.text("layout", name).text("slide", design_name(mut ed.deck, part)).with("placeholders", ed.list_placeholders(part)?)
+}
+
+/// Makes a layout with a title and the footers of its master.
+fn Editor.new_layout(mut ed: Editor, part: str, master: str) fails { office_files.Error } {
+    let source = ed.tree_at(master)?
+    let x = office_files.Xml.parse("${office_files.XML_START}<p:sldLayout ${slide_files.XMLNS} userDrawn=\"1\"><p:cSld><p:spTree>${slide_files.TREE_HEAD}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>", .Slide)?
+    for a in ed.deck.package.trees[source].attrs(ed.deck.package.trees[source].root()) { if is_one_of(a.name, ["xmlns:a", "xmlns:r", "xmlns:p"]) { x.set_attr(x.root(), a.name, a.value) } }
+    let _ = ed.deck.package.set_xml(part, x)?
+    ed.deck.package.set_type(part, LAYOUT_TYPE)?
+    let _ = ed.deck.package.relate(part, "slideMaster", .Part(master.clone()))?
+    let next: u64 = 2
+    for kind in ["title", "dt", "ftr", "sldNum"] {
+        let .Some(node) = holder_of(ed.deck.package.trees[source], kind) else { continue }
+        let place = slide_files.Place { tree: source, id: node }
+        let spot = ed.footer_shape(part, place, place, next)?
+        next += 1
+        if layout_index(kind) is .Some(index) {
+            for e in tagged(ed.deck.package.trees[spot.tree], spot.node, "ph") { ed.deck.package.trees[spot.tree].set_attr(e, "idx", "$index") }
+        }
+    }
+}
+
+/// The number that PowerPoint gives to a footer in a layout.
+fn layout_index(kind: str) -> Option<u64> { match kind { "dt" => .Some(10), "ftr" => .Some(11), "sldNum" => .Some(12), _ => .None } }
+
+/// The first placeholder of a kind in a layout or master.
+fn holder_of(x: office_files.Xml, kind: str) -> Option<office_files.NodeId> {
+    for e in top_shapes(x) { if slide_files.Placeholder.of(at(x, e)) is .Some(own) { if own.kind == kind || (kind == "title" && own.kind == "ctrTitle") { return .Some(e) } } }
+    .None
+}
+
+/// Lists a finished layout in its master.
+fn Editor.list_layout(mut ed: Editor, part: str, master: str) fails { office_files.Error } {
+    ed.deck.package.set_type(part, LAYOUT_TYPE)?
+    // Masters and layouts share one series of numbers, which starts here.
+    let highest: u64 = 2147483648
+    let main = ed.deck.main.clone()
+    let owners = ed.deck.package.all_related(main, "slideMaster")?
+    owners.push(main)
+    for owner in owners {
+        let tree = ed.tree_at(owner)?
+        let root = ed.deck.package.trees[tree].root()
+        for tag in ["sldMasterId", "sldLayoutId"] { for e in tagged(ed.deck.package.trees[tree], root, tag) {
+            let n = slide_files_whole(ed.deck.package.trees[tree].attr(e, "id") ?? "") ?? 0
+            if n <= 4294967295 { highest = std.num.max(highest, n) }
+        } }
+    }
+    if highest >= 4294967295 { fail error("The deck has no layout numbers left.") }
+    let link = ed.deck.package.relate(master, "slideLayout", .Part(part.clone()))?
+    let tree = ed.edited(master)?
+    let root = ed.deck.package.trees[tree].root()
+    let list = ed.deck.package.trees[tree].ensure_after(root, "p:sldLayoutIdLst", ["cSld", "clrMap"])
+    let e = ed.deck.package.trees[tree].fragment("<p:sldLayoutId id=\"${highest + 1}\" r:id=\"${quoted(link)}\"/>")?
+    ed.deck.package.trees[tree].append(list, e)
+}
+
+fn Editor.rename_layout(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let part = layout_named(mut ed.deck, need(map, a.see("layout"))?)?
+    let name = ed.new_layout_name(a.need_text("name")?, part)?
+    ed.name_layout(part, name)?
+    Answer {}.text("layout", name).text("slide", design_name(mut ed.deck, part))
+}
+
+fn Editor.delete_layout(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let named = given(map, a.see("layout"))
+    if a.flag("unused")? == .Some(true) {
+        if named.is_some() { fail error("Give 'layout' or 'unused', not both.") }
+        return ed.delete_unused_layouts()?
+    }
+    let part = layout_named(mut ed.deck, need(map, "layout")?)?
+    let to = if given(map, a.see("move_to")) is .Some(value) { layout_named(mut ed.deck, value)? } else { "" }
+    if to == part { fail error("'move_to' must be another layout.") }
+    let all = ed.deck.layouts()
+    let name = ""
+    let master = ""
+    for own in all { if own.part == part {
+        name = own.name.clone()
+        master = own.master.clone()
+    } }
+    let rest: u64 = 0
+    for own in all { if own.master == master { rest += 1 } }
+    if rest < 2 { fail error("'$name' is the only layout of its master, which needs one.") }
+    let users = ed.slides_under(set_of(part))?
+    if !users.is_empty() && to == "" {
+        let ids: Vec<str> = []
+        for own in users { if ids.len() < 20 { ids.push(ed.slide_id(own)) } }
+        fail error("${users.len()} slide(s) use the layout '$name': ${joined(ids)}. Name another layout for them in 'move_to'.")
+    }
+    for own in users { ed.change_layout(own, to)? }
+    ed.remove_layout(part, master)?
+    Answer {}.with("deleted", texts_value([name])).count("slides_moved", users.len()).count("layouts_left", all.len() - 1)
+}
+
+/// Deletes the layouts that no slide uses, and masters that are left without one. One layout stays in any deck.
+fn Editor.delete_unused_layouts(mut ed: Editor) -> Answer fails { office_files.Error } {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for slide in ed.all_slides()? { if slide_files.linked_part(ed.deck.package, slide.part, "slideLayout") is .Some(own) { used.insert(own) } }
+    let all = ed.deck.layouts()
+    if used.is_empty() && !all.is_empty() { used.insert(all[0].part.clone()) }
+    let alive: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in all { if used.contains(own.part) { alive.insert(own.master.clone()) } }
+    let gone: Vec<str> = []
+    for own in all { if !used.contains(own.part) {
+        ed.remove_layout(own.part, own.master)?
+        gone.push(own.name.clone())
+    } }
+    let masters_gone: u64 = 0
+    for own in masters(ed.deck) { if !alive.is_empty() && !alive.contains(own) {
+        ed.remove_master(own)?
+        masters_gone += 1
+    } }
+    Answer {}.with("deleted", texts_value(gone)).count("masters_deleted", masters_gone).count("layouts_left", all.len() - gone.len())
+}
+
+/// Takes elements that name a part out of a list, with the relations that lead to it.
+fn Editor.unlist(mut ed: Editor, owner: str, tag: str, part: str) fails { office_files.Error } {
+    let tree = ed.edited(owner)?
+    for own in slide_files.relations_of(ed.deck.package, owner) {
+        if own.is_external || own.path != part { continue }
+        for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), tag) {
+            if (ed.deck.package.trees[tree].rel_id(e, "id") ?? "") == own.id { ed.deck.package.trees[tree].detach(e) }
+        }
+        ed.deck.package.remove_relation(owner, own.id)?
+    }
+}
+
+/// Deletes a layout that no slide uses, with what only it had.
+fn Editor.remove_layout(mut ed: Editor, part: str, master: str) fails { office_files.Error } {
+    ed.unlist(master, "sldLayoutId", part)?
+    ed.delete_design(part)?
+}
+
+/// Deletes a master without layouts, with its theme.
+fn Editor.remove_master(mut ed: Editor, part: str) fails { office_files.Error } {
+    let main = ed.deck.main.clone()
+    let theme = slide_files.linked_part(ed.deck.package, part, "theme") ?? ""
+    ed.unlist(main, "sldMasterId", part)?
+    ed.delete_design(part)?
+    if theme == "" { return }
+    // The deck itself names the theme of its first master.
+    if slide_files.linked_part(ed.deck.package, main, "theme") == .Some(theme.clone()) {
+        let _ = ed.deck.package.remove_relations(main, ["theme"])?
+        let all = masters(ed.deck)
+        if !all.is_empty() { if slide_files.linked_part(ed.deck.package, all[0], "theme") is .Some(own) { let _ = ed.deck.package.relate(main, "theme", .Part(own))? } }
+    }
+    let uses = ed.count_uses()
+    if (uses.counts.get_cloned(theme) ?? 0) == 0 && ed.deck.package.has(theme) { ed.delete_design(theme)? }
+}
+
+/// Deletes a part, and those that only it led to.
+fn Editor.delete_design(mut ed: Editor, part: str) fails { office_files.Error } {
+    let uses = ed.count_uses()
+    let _ = ed.batch.links.remove(part)
+    ed.chains = std.BTreeMap.new()
+    for (own, kind) in ed.take_part(part, mut uses)? { ed.drop_part(own, kind, mut uses)? }
+}
+
+/// The kinds of placeholders, with the type that the file has for each.
+priv const HOLDER_KINDS: [(str, str); 11] = [
+    ("title", "title"), ("text", "body"), ("content", ""), ("picture", "pic"), ("chart", "chart"), ("table", "tbl"), ("media", "media"),
+    ("diagram", "dgm"), ("date", "dt"), ("footer", "ftr"), ("slide_number", "sldNum"),
+]
+
+fn Editor.add_placeholder(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let page = ed.slide(map, mut a)?
+    let names: Vec<str> = []
+    for (word, _) in HOLDER_KINDS { names.push("$word") }
+    let kind = a.choice("kind", names)? ?? fail error("'kind' is required: ${joined(names)}.")
+    let own = ""
+    for (word, real) in HOLDER_KINDS { if word == kind { own = "$real" } }
+    let spot = if ed.is_design(page.part) { ed.new_holder(page.part, kind, own, mut a)? } else { ed.bring_holder(page, kind, own)? }
+    if properties_of(ed.deck.package.trees[spot.tree], spot.node) is .Some(about) { if a.text("name")? is .Some(name) { ed.deck.package.trees[spot.tree].set_attr(about, "name", name) } }
+    if given(map, a.see("text")) is .Some(text) {
+        ed.write_into(spot, text)?
+        ed.mark_prompt(spot)
+    }
+    ed.remember(mut a, Named { part: page.part.clone(), shape: .Some(spot.id.clone()) })?
+    ed.placed(spot)?
+}
+
+/// Says that the words of a placeholder in a layout are its own, so that PowerPoint shows them on slides instead of the usual
+/// "Click to add text".
+fn Editor.mark_prompt(mut ed: Editor, spot: Spot) {
+    if !ed.is_layout(spot.part) { return }
+    let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[spot.tree], spot.node)) else { return }
+    if is_footer(holder.kind) { return }
+    let .Some(role) = role_of(ed.deck.package.trees[spot.tree], spot.node) else { return }
+    if ed.deck.package.trees[spot.tree].child(role, "ph") is .Some(ph) { ed.deck.package.trees[spot.tree].set_attr(ph, "hasCustomPrompt", "1") }
+}
+
+/// Gives a slide back a placeholder that its layout has and that it lacks.
+fn Editor.bring_holder(mut ed: Editor, slide: SlideAt, kind: str, own: str) -> Spot fails { office_files.Error } {
+    if is_footer(own) { fail error("Use set_footer for the date, the footer and the slide number.") }
+    let layout = ed.chain(slide.part)?.layout ?? fail error("The slide has no layout.")
+    let tree = ed.edited(slide.part)?
+    let wanted = holders_of(ed.deck.package.trees[layout.tree])
+    let pairs = pair_holders(kinds_of(holders_of(ed.deck.package.trees[tree])), kinds_of(wanted))
+    let free: Vec<str> = []
+    for j in 0..wanted.len() {
+        if pairs.contains(.Some(j)) { continue }
+        let has = wanted[j].own.kind
+        if has == own || (own == "title" && has == "ctrTitle") || (own == "body" && has == "subTitle") || (own == "" && has == "obj") {
+            let xml = placeholder_xml(ed.deck.package.trees[layout.tree], wanted[j].node, ed.free_number(tree)?)?
+            return ed.add_shape_xml(slide.part, xml)?
+        }
+        for (word, real) in HOLDER_KINDS { if real == has || (real == "title" && has == "ctrTitle") || (real == "body" && has == "subTitle") || (real == "" && has == "obj") { free.push("$word") } }
+    }
+    let rest = if free.is_empty() { "It has all placeholders of its layout." } else { "Its layout still has: ${joined(free)}." }
+    fail error("The layout of slide ${slide.index + 1} has no '$kind' placeholder that the slide lacks. $rest Add one to the layout first, or use add_text_box.")
+}
+
+/// Adds a placeholder to a layout or master.
+fn Editor.new_holder(mut ed: Editor, part: str, kind: str, own: str, mut a: Args) -> Spot fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let is_layout = ed.is_layout(part)
+    let is_single = own == "title" || is_footer(own) || !is_layout
+    if !is_layout && !is_one_of(own, ["title", "body", "dt", "ftr", "sldNum"]) { fail error("A master has only placeholders for title, text, date, footer and slide_number. Add others to a layout.") }
+    if is_single && holder_of(ed.deck.package.trees[tree], own).is_some() { fail error("There is a '$kind' placeholder already, and there can be only one.") }
+    // One that the master has as well can take its place from there.
+    let is_free = a.has("x") || a.has("y") || a.has("width") || a.has("height")
+    let model: Option<slide_files.Place> = .None
+    if is_layout && is_single { if ed.chain(part)?.master is .Some(master) { if holder_of(ed.deck.package.trees[master.tree], own) is .Some(id) { model = .Some(slide_files.Place { tree: master.tree, id }) } } }
+    let frame = ""
+    if is_free || model.is_none() {
+        let place = Placement.read(mut a)?
+        let height = place.height ?? fail missing_length("height")
+        frame = frame_xml(drawing.Rect.new(place.x, place.y, place.width, height))
+        if !is_layout { frame.push("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>") }
+    }
+    let id = ed.free_number(tree)?
+    let index = if own == "title" { "" } else { " idx=\"${ed.free_index(tree, own)}\"" }
+    let mark = if own == "" { "<p:ph$index/>" } else { "<p:ph type=\"$own\"${if is_footer(own) { " sz=\"quarter\"" } else { "" }}$index/>" }
+    let words = match own {
+        "title" => "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master title style</a:t></a:r></a:p>"
+        "body" | "" => level_words()
+        "dt" | "ftr" => "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+        "sldNum" => "<a:p><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:t>‹#›</a:t></a:fld><a:endParaRPr lang=\"en-US\"/></a:p>"
+        _ => "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+    }
+    let words_of_kind = kind.replace("_", " ")
+    let title = std.text.ascii_upper_str(words_of_kind[..1].clone())
+    title.push(words_of_kind[1..])
+    let spot = ed.add_shape_xml(part, "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"$title Placeholder ${id - 1}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>$mark</p:nvPr></p:nvSpPr><p:spPr>$frame</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>$words</p:txBody></p:sp>")?
+    if model is .Some(place) { if is_footer(own) {
+        // The words of the footer stand in the master.
+        let xml = ed.deck.package.trees[place.tree].child(place.id, "txBody")
+        if xml is .Some(from) { ed.take_words(spot, slide_files.Place { tree: place.tree, id: from })? }
+    } }
+    ed.chains = std.BTreeMap.new()
+    spot
+}
+
+/// The usual text of a placeholder that shows how each level looks.
+fn level_words() -> str {
+    let out = ""
+    for (level, text) in [(0u64, "Click to edit Master text styles"), (1, "Second level"), (2, "Third level"), (3, "Fourth level"), (4, "Fifth level")] {
+        out.push("<a:p><a:pPr lvl=\"$level\"/><a:r><a:rPr lang=\"en-US\"/><a:t>$text</a:t></a:r></a:p>")
+    }
+    out
+}
+
+/// A number for a new placeholder, by which slides find it.
+fn Editor.free_index(ed: Editor, tree: u64, kind: str) -> u64 {
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    let x: view office_files.Xml = ed.deck.package.trees[tree]
+    for e in tagged(x, x.root(), "ph") { used.insert(slide_files_whole(x.attr(e, "idx") ?? "0") ?? 0) }
+    let next = layout_index(kind) ?? 13
+    while used.contains(next) { next += 1 }
+    next
+}

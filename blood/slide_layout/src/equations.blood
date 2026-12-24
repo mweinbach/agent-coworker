@@ -1,0 +1,80 @@
+// Equations among the words of a paragraph.
+
+namespace slide_layout
+
+/// An equation that stands for one of the runs of a paragraph.
+struct SlideEquation {
+    run: u64
+    math: drawing_math.Math
+    /// See [[slide_files.Equation]].
+    styles: Vec<drawing_text.TextStyle>
+    source: str
+    /// Whether it has lines of its own.
+    is_alone: bool = false
+}
+
+/// The runs of a paragraph, and the equations that stand for some of them.
+fn Drawer.runs_of(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, base: slide_files.RunProps, scale: f64, fields: slide_files.Fields) -> (Vec<drawing_text.TextRun>, Vec<SlideEquation>) needs { drawing_fonts.FontFiles } {
+    let runs: Vec<drawing_text.TextRun> = []
+    let equations: Vec<SlideEquation> = []
+    for run in move slide_files.read_runs(r, mut d.notes, p, base, scale, fields) {
+        let slide_files.Run { text, style, equation } = move run
+        let own = d.text_style(r, style)
+        if move equation is .Some(found) {
+            let slide_files.Equation { math, styles, source } = move found
+            let looks: Vec<drawing_text.TextStyle> = []
+            for one in styles { looks.push(d.text_style(r, one)) }
+            equations.push(SlideEquation { run: runs.len(), math, styles: looks, source })
+        }
+        runs.push(drawing_text.TextRun { text, style: own })
+    }
+    for e in mut equations {
+        let starts = e.run == 0 || runs[e.run - 1].text.ends_with("\n")
+        let ends = e.run + 1 == runs.len() || runs[e.run + 1].text.starts_with("\n")
+        e.is_alone = e.math.is_display && starts && ends
+    }
+    (runs, equations)
+}
+
+/// Lays out equations and puts them into the runs: a place for each box, by its number.
+fn put_equations(mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun], equations: [SlideEquation], o: drawing_text.ParagraphOptions) -> (Vec<drawing_text.TextRun>, Vec<drawing_math.MathBox>) needs { drawing_fonts.FontFiles } {
+    let out: Vec<drawing_text.TextRun> = []
+    let boxes: Vec<drawing_math.MathBox> = []
+    let next: u64 = 0
+    for i in 0..runs.len {
+        if next >= equations.len || equations[next].run != i {
+            out.push(runs[i].clone())
+            continue
+        }
+        let e: view SlideEquation = equations[next]
+        next += 1
+        let options = drawing_math.SetOptions {}
+        let parts: Vec<drawing_math.MathBox> = []
+        if e.is_alone {
+            // A bit less, so that rounding never makes a line too long.
+            if o.width is .Some(width) { options.width = .Some(std.f64.max(width - o.indent - std.f64.max(o.first_line_indent, 0.0) - o.indent_right - 0.01, 1.0)) }
+            parts = fonts.with_reader() { mut r => drawing_math.set_lines(mut r, e.math, e.styles, options) }
+        } else { parts = fonts.with_reader() { mut r => drawing_math.set_inline(mut r, e.math, e.styles, options) } }
+        let count = parts.len()
+        for k in 0..count {
+            let after: drawing_math.AfterBox = if e.is_alone || k + 1 == count { .Stays } else { .MayEnd }
+            for run in move parts[k].text_runs(boxes.len() + k, runs[i].style, after) { out.push(run) }
+            if e.is_alone && k + 1 < count { out.push(drawing_text.TextRun { text: "\n", style: runs[i].style.clone() }) }
+        }
+        boxes.append_move(parts)
+        if runs[i].text.ends_with("\n") { out.push(drawing_text.TextRun { text: "\n", style: runs[i].style.clone() }) }
+    }
+    (out, boxes)
+}
+
+/// Draws the equations of some lines. The first of these lines starts at `at`.
+fn KeptText.draw_equations(t: KeptText, from: u64, to: u64, at: drawing.Point, mut out: Vec<drawing.Op>) {
+    let last = std.num.min(to, t.layout.lines.len())
+    if t.boxes.is_empty() || from >= last { return }
+    let y = at.y - t.layout.lines[from].top
+    for i in from..last {
+        for o in t.layout.lines[i].objects {
+            if o.object.id < t.boxes.len() { t.boxes[o.object.id].draw(drawing.Point.at(at.x + o.rect.x, y + o.rect.y), mut out) }
+        }
+    }
+}

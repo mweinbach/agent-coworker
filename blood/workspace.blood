@@ -58,6 +58,7 @@ Workspace {
         "slide_motion",
         "slide_older",
         "drawing_text",
+        "drawing_math",
         "drawing_pictures",
         "sheet_parts",
         "sheet_pivots",

@@ -1,0 +1,784 @@
+// LaTeX to the parts of an equation.
+
+namespace drawing_math
+
+pub struct Error { pub message: str }
+
+fn error(move message: str) -> Error { Error { message } }
+
+/// Longer ones are no equations.
+pub const MAX_LATEX: u64 = 200000
+
+@derive(Eq)
+enum Token {
+    Letter(u32)
+    /// A name after a backslash, or the one sign after it.
+    Command(str)
+    Begin
+    End
+    Up
+    Down
+    Next
+    Space
+    Done
+}
+
+struct Parser { text: str, at: u64, depth: u64 = 0 }
+
+/// Reads an equation in LaTeX, with or without the signs around it such as `$`. All of its looks are those of the paragraph.
+pub fn parse_latex(text: str) -> Math fails { Error } {
+    if text.len() > MAX_LATEX { fail error("The equation is longer than $MAX_LATEX bytes.") }
+    let inner = text.trim()
+    let is_display = false
+    for (start, end, display) in [("$$$$", "$$$$", true), ("\\[", "\\]", true), ("\\(", "\\)", false), ("$$", "$$", false)] {
+        if inner.len() >= start.len() + end.len() && inner.starts_with(start) && inner.ends_with(end) {
+            inner = "${inner[start.len()..inner.len() - end.len()]}"
+            is_display = display
+            break
+        }
+    }
+    for name in ["equation", "align", "gather", "displaymath", "multline", "eqnarray", "flalign", "alignat"] { if inner.starts_with("\\begin{$name") { is_display = true } }
+    let p = Parser { text: inner, at: 0 }
+    let items = p.row(Letters {}, .All)?
+    match p.token() {
+        .Done => {}
+        .End => fail error("The equation has a } without a { before it.")
+        .Next => fail error("The equation has a & outside of a matrix or an aligned group.")
+        .Command(name) => fail error("The equation has \\$name in a place where it can't be.")
+        _ => fail error("The equation can't be read from byte ${p.at} on.")
+    }
+    let lines: Vec<Line> = []
+    // `\\` at the top is a new line.
+    let line = Line {}
+    let start: LineStart = .New
+    for item in move items {
+        if item is .Mark(.Break) {
+            lines.push(Line { items: std.mem.replace(mut line.items, []), start })
+            start = .Break
+        } else { line.items.push(item) }
+    }
+    lines.push(Line { items: move line.items, start })
+    Math { lines, is_display, looks: [.None] }
+}
+
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// The token at the place, and where the next one starts.
+fn Parser.peek(p: Parser) -> (Token, u64) {
+    let t: view str = p.text
+    let at = p.at
+    if at >= t.len() { return (.Done, at) }
+    match t.byte(at) {
+        '{' => (.Begin, at + 1)
+        '}' => (.End, at + 1)
+        '^' => (.Up, at + 1)
+        '_' => (.Down, at + 1)
+        '&' => (.Next, at + 1)
+        '~' => (.Command(" "), at + 1)
+        ' ' | '\t' | '\n' | '\r' => {
+            let end = at + 1
+            while end < t.len() && (t.byte(end) == ' ' || t.byte(end) == '\t' || t.byte(end) == '\n' || t.byte(end) == '\r') { end += 1 }
+            (.Space, end)
+        }
+        '%' => {
+            let end = at + 1
+            while end < t.len() && t.byte(end) != '\n' { end += 1 }
+            (.Space, std.num.min(end + 1, t.len()))
+        }
+        '\\' => {
+            let end = at + 1
+            while end < t.len() && is_letter(t.byte(end)) { end += 1 }
+            if end == at + 1 {
+                if end >= t.len() { return (.Command(""), end) }
+                let sign = first_char(t[end..t.len()])
+                return (.Command(text_of(sign)), end + bytes_of(sign))
+            }
+            let name = "${t[at + 1..end]}"
+            // A star is part of a few names.
+            if end < t.len() && t.byte(end) == '*' && (name == "operatorname" || name == "hspace") { return (.Command("$name*"), end + 1) }
+            (.Command(name), end)
+        }
+        _ => {
+            let c = first_char(t[at..t.len()])
+            (.Letter(c), at + bytes_of(c))
+        }
+    }
+}
+
+/// The next token that isn't a space, without taking it.
+fn Parser.token(mut p: Parser) -> Token {
+    loop {
+        let (token, next) = p.peek()
+        if token != .Space { return token }
+        p.at = next
+    }
+}
+
+fn Parser.take(mut p: Parser) -> Token {
+    let token = p.token()
+    let (_, next) = p.peek()
+    p.at = next
+    token
+}
+
+/// What ends a list of parts.
+@derive(Copy, Eq)
+enum Until {
+    /// The end of the text.
+    All
+    /// `}`, `&`, `\\`, `\end`, `\right`, `\middle` and `]` end a cell, a bracket and an option.
+    Group
+    Cell
+    Fence
+    Option
+}
+
+fn Parser.ends(mut p: Parser, until: Until) -> bool {
+    match p.token() {
+        .Done | .End => true
+        .Next => true
+        .Letter(c) => c == ']' && until == .Option
+        .Command(name) => match name {
+            "end" | "right" | "middle" => true
+            "\\" | "cr" | "newline" => until == .Cell
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn Parser.deeper(mut p: Parser) fails { Error } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH * 2 { fail error("The equation is nested too deeply.") }
+}
+
+/// Parts up to an end, which is not taken.
+fn Parser.row(mut p: Parser, letters: Letters, until: Until) -> Vec<Item> fails { Error } {
+    p.deeper()?
+    let out: Vec<Item> = []
+    while !p.ends(until) {
+        if p.token() is .Command(name) {
+            match name {
+                "displaystyle" | "textstyle" | "limits" | "nolimits" | "nonumber" | "notag" | "hline" | "centering" => {
+                    let _ = p.take()
+                    continue
+                }
+                "scriptstyle" | "scriptscriptstyle" => {
+                    let _ = p.take()
+                    let inner = p.row(letters, until)?
+                    out.push(.Sized(Sized { steps: if name == "scriptstyle" { -1 } else { -2 }, inner }))
+                    continue
+                }
+                "rm" | "bf" | "it" | "cal" | "sf" | "tt" | "frak" => {
+                    let _ = p.take()
+                    for item in move p.row(old_letters(name, letters), until)? { push_item(mut out, move item) }
+                    continue
+                }
+                "over" | "choose" | "atop" => {
+                    let _ = p.take()
+                    let bottom = p.row(letters, until)?
+                    let f = Fraction { kind: if name == "over" { .Bar } else { .NoBar }, top: std.mem.replace(mut out, []), bottom }
+                    out.push(if name == "choose" { .Fence(Fence { parts: [[.Fraction(f)]] }) } else { .Fraction(f) })
+                    continue
+                }
+                "\\" | "newline" | "cr" => {
+                    let _ = p.take()
+                    p.skip_gap()
+                    out.push(.Mark(.Break))
+                    continue
+                }
+                _ => {}
+            }
+        }
+        for item in move p.scripted(letters)? { push_item(mut out, move item) }
+    }
+    p.depth -= 1
+    out
+}
+
+fn old_letters(name: str, letters: Letters) -> Letters {
+    match name {
+        "bf" => Letters { alphabet: .Roman, shape: .Bold, ..letters }
+        "it" => Letters { alphabet: .Roman, shape: .Italic, ..letters }
+        "cal" => Letters { alphabet: .Script, shape: .Plain, ..letters }
+        "sf" => Letters { alphabet: .SansSerif, shape: .Plain, ..letters }
+        "tt" => Letters { alphabet: .Monospace, shape: .Plain, ..letters }
+        "frak" => Letters { alphabet: .Fraktur, shape: .Plain, ..letters }
+        _ => Letters { alphabet: .Roman, shape: .Plain, ..letters }
+    }
+}
+
+/// The size in brackets after `\\`, which is left out.
+fn Parser.skip_gap(mut p: Parser) {
+    let (token, next) = p.peek()
+    if token != .Letter('[') { return }
+    let end = p.text.find_from("]", next) ?? next
+    let size = p.text[next..end]
+    let is_size = size.len() > 1
+    for i in 0..size.len() { match size.byte(i) { '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '.' | '-' | ' ' | 'p' | 't' | 'e' | 'm' | 'x' | 'c' | 'i' | 'n' => {}, _ => is_size = false } }
+    if is_size { p.at = end + 1 }
+}
+
+/// Adds an item, and letters to those before it when they look the same.
+fn push_item(mut out: Vec<Item>, move item: Item) {
+    if item is .Run(run) {
+        let last = out.len()
+        if last > 0 {
+            let joined: Option<str> = if out[last - 1] is .Run(before) {
+                if before.letters == run.letters && before.look == run.look { .Some("${before.text}${run.text}") } else { .None }
+            } else { .None }
+            if joined is .Some(text) {
+                out[last - 1] = .Run(MathRun { text, letters: run.letters, look: run.look })
+                return
+            }
+        }
+    }
+    out.push(item)
+}
+
+/// A part with the scripts after it.
+fn Parser.scripted(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    let token = p.token()
+    if token is .Command(name) {
+        if big_sign_named(name) is .Some(sign) { return p.big_sign(sign, letters)? }
+        if function_named(name) is .Some(shown) {
+            let _ = p.take()
+            return p.function([.Run(MathRun { text: shown.0, letters: Letters { shape: .Plain } })], shown.1, letters)?
+        }
+        if name == "operatorname" || name == "operatorname*" {
+            let _ = p.take()
+            let own = p.argument(Letters { alphabet: .Roman, shape: .Plain, ..letters })?
+            return p.function(own, if name == "operatorname" { .Side } else { .UnderOver }, letters)?
+        }
+    }
+    let base = if token == .Up || token == .Down { [] } else { p.part(letters)? }
+    let is_brace = false
+    if base.len() == 1 { if base[0] is .Group(_) { is_brace = true } }
+    let (below, above) = p.scripts(letters)?
+    if below.is_none() && above.is_none() { return base }
+    if is_brace {
+        // `\underbrace{x}_{y}` has its text below the brace.
+        let out = move base
+        if move below is .Some(limit) { out = [.Limit(Limit { side: .Below, base: out, limit })] }
+        if move above is .Some(limit) { out = [.Limit(Limit { side: .Above, base: out, limit })] }
+        return out
+    }
+    [.Scripts(Scripts { base, below, above })]
+}
+
+/// What comes after `_` and `^`, in any order, and the primes.
+fn Parser.scripts(mut p: Parser, letters: Letters) -> (Option<Vec<Item>>, Option<Vec<Item>>) fails { Error } {
+    let below: Option<Vec<Item>> = .None
+    let above: Option<Vec<Item>> = .None
+    let primes = ""
+    loop {
+        match p.token() {
+            .Letter(c) if c == '\'' => {
+                let _ = p.take()
+                primes.push("′")
+            }
+            .Up => {
+                if above.is_some() { fail error("The equation has two exponents after each other. Put { } around the first part.") }
+                let _ = p.take()
+                above = .Some(p.argument(letters)?)
+            }
+            .Down => {
+                if below.is_some() { fail error("The equation has two indexes after each other. Put { } around the first part.") }
+                let _ = p.take()
+                below = .Some(p.argument(letters)?)
+            }
+            .Command(name) if name == "limits" || name == "nolimits" => { let _ = p.take() }
+            _ => break
+        }
+    }
+    if primes != "" {
+        let out: Vec<Item> = [.Run(MathRun { text: primes, letters })]
+        if move above is .Some(items) { for item in move items { push_item(mut out, move item) } }
+        above = .Some(out)
+    }
+    (below, above)
+}
+
+/// One part, or what is in braces.
+fn Parser.argument(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    match p.token() {
+        .Done => fail error("The equation ends where a part is missing.")
+        .End | .Next => fail error("A part is missing in the equation at byte ${p.at}.")
+        .Up | .Down => fail error("A part is missing before ^ or _ at byte ${p.at}.")
+        _ => {
+            p.deeper()?
+            let out = p.part(letters)?
+            p.depth -= 1
+            out
+        }
+    }
+}
+
+/// The text of something in braces, as it is.
+fn Parser.raw(mut p: Parser) -> str fails { Error } {
+    if p.token() != .Begin {
+        let from = p.at
+        let _ = p.take()
+        return "${p.text[from..p.at]}"
+    }
+    let _ = p.take()
+    let from = p.at
+    let depth: u64 = 1
+    while p.at < p.text.len() {
+        let c = p.text.byte(p.at)
+        if c == '\\' && p.at + 1 < p.text.len() {
+            p.at += 1 + bytes_of(first_char(p.text[p.at + 1..p.text.len()]))
+            continue
+        }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                p.at += 1
+                return "${p.text[from..p.at - 1]}"
+            }
+        }
+        p.at += 1
+    }
+    fail error("The equation has a { without a } after it.")
+}
+
+fn one_run(text: str, letters: Letters) -> Vec<Item> { [.Run(MathRun { text: text.clone(), letters })] }
+
+/// Something in square brackets, if there is any.
+fn Parser.option(mut p: Parser, letters: Letters) -> Option<Vec<Item>> fails { Error } {
+    if p.token() != .Letter('[') { return .None }
+    let _ = p.take()
+    let out = p.row(letters, .Option)?
+    if p.take() != .Letter(']') { fail error("The equation has a [ without a ] after it.") }
+    .Some(out)
+}
+
+fn Parser.part(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    match p.take() {
+        .Begin => {
+            let out = p.row(letters, .Group)?
+            if p.take() != .End { fail error("The equation has a { without a } after it.") }
+            out
+        }
+        .Letter(c) => one_run(text_of(match c { '-' => 0x2212, '*' => 0x2217, _ => c }), letters)
+        .Command(name) => p.command(name, letters)?
+        _ => fail error("The equation can't be read from byte ${p.at} on.")
+    }
+}
+
+/// Accents by their names.
+const ACCENTS: [(str, str); 21] = [
+    ("hat", "\u{302}"), ("widehat", "\u{302}"), ("tilde", "\u{303}"), ("widetilde", "\u{303}"), ("bar", "\u{304}"), ("vec", "\u{20d7}"),
+    ("dot", "\u{307}"), ("ddot", "\u{308}"), ("dddot", "\u{20db}"), ("ddddot", "\u{20dc}"), ("check", "\u{30c}"), ("widecheck", "\u{30c}"),
+    ("breve", "\u{306}"), ("acute", "\u{301}"), ("grave", "\u{300}"), ("mathring", "\u{30a}"), ("overrightarrow", "\u{20d7}"),
+    ("overleftarrow", "\u{20d6}"), ("overleftrightarrow", "\u{20e1}"), ("underrightarrow", "\u{20ef}"), ("underleftarrow", "\u{20ee}"),
+]
+
+/// Braces and so on above and below.
+const GROUPS: [(str, str, Side); 6] = [
+    ("overbrace", "⏞", .Above), ("underbrace", "⏟", .Below), ("overparen", "⏜", .Above), ("underparen", "⏝", .Below), ("overbracket", "⎴", .Above),
+    ("underbracket", "⎵", .Below),
+]
+
+/// Arrows with a text above.
+const TEXT_ARROWS: [(str, str); 12] = [
+    ("xrightarrow", "→"), ("xleftarrow", "←"), ("xleftrightarrow", "↔"), ("xRightarrow", "⇒"), ("xLeftarrow", "⇐"), ("xLeftrightarrow", "⇔"), ("xmapsto", "↦"),
+    ("xrightharpoonup", "⇀"), ("xrightharpoondown", "⇁"), ("xleftharpoonup", "↼"), ("xleftharpoondown", "↽"), ("xrightleftharpoons", "⇌"),
+]
+
+/// Spaces and the characters for them.
+const SPACES: [(str, str); 16] = [
+    (",", "\u{2009}"), ("thinspace", "\u{2009}"), (":", "\u{205f}"), (">", "\u{205f}"), ("medspace", "\u{205f}"), (";", "\u{2005}"), ("thickspace", "\u{2005}"), ("enspace", "\u{2002}"),
+    ("quad", "\u{2003}"), ("qquad", "\u{2003}\u{2003}"), (" ", " "), ("space", " "), ("!", ""), ("negthinspace", ""), ("negmedspace", ""), ("allowbreak", "\u{200b}"),
+]
+
+/// Names of functions, and whether their limits go below them.
+const FUNCTIONS: [(str, str, LimitPlace); 38] = [
+    ("sin", "sin", .Side), ("cos", "cos", .Side), ("tan", "tan", .Side), ("cot", "cot", .Side), ("sec", "sec", .Side), ("csc", "csc", .Side),
+    ("sinh", "sinh", .Side), ("cosh", "cosh", .Side), ("tanh", "tanh", .Side), ("coth", "coth", .Side), ("arcsin", "arcsin", .Side), ("arccos", "arccos", .Side), ("arctan", "arctan", .Side),
+    ("ln", "ln", .Side), ("log", "log", .Side), ("lg", "lg", .Side), ("exp", "exp", .Side), ("dim", "dim", .Side), ("ker", "ker", .Side), ("hom", "hom", .Side), ("deg", "deg", .Side), ("arg", "arg", .Side),
+    ("lim", "lim", .UnderOver), ("limsup", "lim sup", .UnderOver), ("liminf", "lim inf", .UnderOver), ("max", "max", .UnderOver), ("min", "min", .UnderOver), ("sup", "sup", .UnderOver),
+    ("inf", "inf", .UnderOver), ("det", "det", .UnderOver), ("gcd", "gcd", .UnderOver), ("Pr", "Pr", .UnderOver), ("argmax", "arg max", .UnderOver), ("argmin", "arg min", .UnderOver), ("injlim", "inj lim", .UnderOver), ("projlim", "proj lim", .UnderOver),
+    ("sgn", "sgn", .Side), ("tr", "tr", .Side),
+]
+
+fn function_named(name: str) -> Option<(str, LimitPlace)> {
+    for (own, shown, place) in FUNCTIONS { if own == name { return .Some((shown.clone(), place)) } }
+    .None
+}
+
+fn big_sign_named(name: str) -> Option<u32> {
+    let c = sign_named(name)?
+    if sign_kind(c) == .Operator { .Some(c) } else { .None }
+}
+
+/// Letters of an alphabet by the command.
+fn letters_named(name: str, letters: Letters) -> Option<Letters> {
+    let (alphabet, shape): (Alphabet, Shape) = match name {
+        "mathrm" | "mathup" | "rm" => (.Roman, .Plain)
+        "mathbf" | "bf" => (.Roman, .Bold)
+        "mathit" | "mathnormal" => (.Roman, .Italic)
+        "boldsymbol" | "bm" | "pmb" => (letters.alphabet, .BoldItalic)
+        "mathcal" | "mathscr" => (.Script, .Plain)
+        "mathfrak" => (.Fraktur, .Plain)
+        "mathbb" | "Bbb" => (.DoubleStruck, .Plain)
+        "mathsf" => (.SansSerif, .Plain)
+        "mathtt" => (.Monospace, .Plain)
+        _ => return .None
+    }
+    .Some(Letters { alphabet, shape, ..letters })
+}
+
+fn Parser.command(mut p: Parser, name: str, letters: Letters) -> Vec<Item> fails { Error } {
+    if letters_named(name, letters) is .Some(own) { return p.argument(own)? }
+    for (own, sign) in ACCENTS { if own == name { return [.Accent(Accent { sign: sign.clone(), inner: p.argument(letters)? })] } }
+    for (own, sign, side) in GROUPS { if own == name {
+        return [.Group(Group { sign: sign.clone(), side, at: if side == .Above { .Bottom } else { .Top }, inner: p.argument(letters)? })]
+    } }
+    for (own, sign) in TEXT_ARROWS { if own == name { return p.text_arrow(sign, letters)? } }
+    for (own, space) in SPACES { if own == name { return if space == "" { [] } else { one_run(space, letters) } } }
+    match name {
+        "frac" | "dfrac" | "tfrac" | "cfrac" => [.Fraction(Fraction { top: p.argument(letters)?, bottom: p.argument(letters)? })]
+        "sfrac" | "nicefrac" => [.Fraction(Fraction { kind: .Skewed, top: p.argument(letters)?, bottom: p.argument(letters)? })]
+        "binom" | "dbinom" | "tbinom" => {
+            let f = Fraction { kind: .NoBar, top: p.argument(letters)?, bottom: p.argument(letters)? }
+            [.Fence(Fence { parts: [[.Fraction(f)]] })]
+        }
+        "sqrt" => {
+            let degree = p.option(letters)? ?? []
+            [.Root(Root { degree, inner: p.argument(letters)? })]
+        }
+        "overline" => [.Bar(Bar { side: .Above, inner: p.argument(letters)? })]
+        "underline" => [.Bar(Bar { side: .Below, inner: p.argument(letters)? })]
+        "overset" | "stackrel" => {
+            let limit = p.argument(letters)?
+            [.Limit(Limit { side: .Above, base: p.argument(letters)?, limit })]
+        }
+        "underset" => {
+            let limit = p.argument(letters)?
+            [.Limit(Limit { side: .Below, base: p.argument(letters)?, limit })]
+        }
+        "prescript" => {
+            let above = p.argument(letters)?
+            let below = p.argument(letters)?
+            [.Scripts(Scripts { base: p.argument(letters)?, below: .Some(below), above: .Some(above), side: .Before })]
+        }
+        "text" | "textrm" | "textnormal" | "mbox" | "hbox" | "textup" | "textit" | "textbf" | "textsf" | "texttt" => {
+            let shape: Shape = match name { "textit" => .Italic, "textbf" => .Bold, _ => .Plain }
+            let alphabet: Alphabet = match name { "textsf" => .SansSerif, "texttt" => .Monospace, _ => .Roman }
+            let text = plain_text_of(p.raw()?)
+            if text == "" { [] } else { one_run(text, Letters { shape, alphabet, is_text: true }) }
+        }
+        "left" => p.fence(letters)?
+        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr" | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
+            let sign = p.delimiter()?
+            if sign == "" { [] } else { one_run(sign, letters) }
+        }
+        "begin" => p.environment(letters)?
+        "substack" => {
+            if p.take() != .Begin { fail error("\\substack needs lines in { }.") }
+            let rows = p.cells(letters)?
+            if p.take() != .End { fail error("The equation has a { without a } after it.") }
+            [.Stack(Stack { rows: joined_cells(move rows) })]
+        }
+        "phantom" => [.Phantom(Phantom { is_shown: false, inner: p.argument(letters)? })]
+        "hphantom" => [.Phantom(Phantom { is_shown: false, no_height: true, no_depth: true, inner: p.argument(letters)? })]
+        "vphantom" => [.Phantom(Phantom { is_shown: false, no_width: true, inner: p.argument(letters)? })]
+        "smash" => [.Phantom(Phantom { no_height: true, no_depth: true, inner: p.argument(letters)? })]
+        "boxed" | "fbox" => [.Frame(Frame { inner: p.argument(letters)? })]
+        "cancel" | "bcancel" | "xcancel" | "sout" => {
+            let lines = FrameLines { top: false, bottom: false, left: false, right: false, rising: name == "cancel" || name == "xcancel", falling: name == "bcancel" || name == "xcancel", across: name == "sout" }
+            [.Frame(Frame { lines, inner: p.argument(letters)? })]
+        }
+        "mathop" | "mathbin" | "mathrel" => [.Boxed(Boxed { is_operator: true, inner: p.argument(letters)? })]
+        "mathord" | "mathopen" | "mathclose" | "mathpunct" | "mathinner" | "ensuremath" | "mathstrut" => if name == "mathstrut" { [] } else { p.argument(letters)? }
+        "not" => p.negated(letters)?
+        "bmod" => [.Run(MathRun { text: "\u{205f}mod\u{205f}", letters: Letters { shape: .Plain } })]
+        "pmod" => {
+            let out: Vec<Item> = [.Run(MathRun { text: "\u{2003}(mod\u{205f}", letters: Letters { shape: .Plain } })]
+            for item in move p.argument(letters)? { push_item(mut out, move item) }
+            push_item(mut out, .Run(MathRun { text: ")", letters: Letters { shape: .Plain } }))
+            out
+        }
+        "tag" | "tag*" => one_run("\u{2003}(${plain_text_of(p.raw()?)})", Letters { is_text: true, shape: .Plain })
+        "label" => {
+            let _ = p.raw()?
+            []
+        }
+        "hspace" | "hspace*" | "mspace" | "kern" | "mkern" => fail error("The size of a space with \\$name isn't supported. Use \\quad, \\, or another space.")
+        "color" | "textcolor" | "colorbox" => fail error("Colors in equations with \\$name aren't supported.")
+        "newcommand" | "renewcommand" | "def" | "DeclareMathOperator" => fail error("An equation can't define commands with \\$name.")
+        "" => fail error("The equation ends with a backslash.")
+        "{" | "}" | "_" | "%" | "&" | "#" | "$$" => one_run(name, letters)
+        "|" => one_run("‖", letters)
+        "backslash" => one_run("\\", letters)
+        "lbrace" => one_run("{", letters)
+        "rbrace" => one_run("}", letters)
+        "lbrack" => one_run("[", letters)
+        "rbrack" => one_run("]", letters)
+        "vert" | "lvert" | "rvert" => one_run("|", letters)
+        "lVert" | "rVert" => one_run("‖", letters)
+        "colon" => one_run(":", letters)
+        "lt" => one_run("<", letters)
+        "gt" => one_run(">", letters)
+        "And" => one_run("&", letters)
+        "mathellipsis" => one_run("…", letters)
+        "dotsm" | "dotsb" | "dotsi" => one_run("⋯", letters)
+        _ => {
+            let .Some(sign) = sign_named(name) else { fail error("The LaTeX command \\$name isn't known.") }
+            one_run(text_of(sign), letters)
+        }
+    }
+}
+
+/// `\not` and the sign after it.
+fn Parser.negated(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    let items = p.argument(letters)?
+    if items.len() == 1 { if items[0] is .Run(run) {
+        let c = only_char(run.text)
+        let other: u32 = match c {
+            '=' => 0x2260
+            '<' => 0x226E
+            '>' => 0x226F
+            0x2208 => 0x2209
+            0x220B => 0x220C
+            0x2203 => 0x2204
+            0x2223 => 0x2224
+            0x2225 => 0x2226
+            0x223C => 0x2241
+            0x2245 => 0x2247
+            0x2248 => 0x2249
+            0x2261 => 0x2262
+            0x2264 => 0x2270
+            0x2265 => 0x2271
+            0x2282 => 0x2284
+            0x2283 => 0x2285
+            0x2286 => 0x2288
+            0x2287 => 0x2289
+            _ => 0
+        }
+        if other != 0 { return one_run(text_of(other), letters) }
+        if c != 0 { return one_run("${text_of(c)}\u{338}", letters) }
+    } }
+    fail error("\\not needs one sign after it.")
+}
+
+/// Text without the commands that are usual in one.
+fn plain_text_of(text: str) -> str {
+    let out = text.replace("~", "\u{a0}").replace("\\ ", " ").replace("\\,", "\u{2009}").replace("\\$$", "$$").replace("\\%", "%").replace("\\&", "&").replace("\\#", "#").replace("\\_", "_")
+    out.replace("\\{", "{").replace("\\}", "}")
+}
+
+/// A bracket after `\left` and so on. Empty for the dot, which is none.
+fn Parser.delimiter(mut p: Parser) -> str fails { Error } {
+    match p.take() {
+        .Letter(c) => match c {
+            '.' => ""
+            '<' => "⟨"
+            '>' => "⟩"
+            _ => text_of(c)
+        }
+        .Command(name) => match name {
+            "{" | "lbrace" => "{"
+            "}" | "rbrace" => "}"
+            "|" | "Vert" | "lVert" | "rVert" => "‖"
+            "vert" | "lvert" | "rvert" | "mid" => "|"
+            "lbrack" => "["
+            "rbrack" => "]"
+            "backslash" => "\\"
+            _ => match sign_named(name) { .Some(sign) => text_of(sign), .None => fail error("\\$name isn't a bracket.") }
+        }
+        .Done => fail error("A bracket is missing at the end of the equation.")
+        _ => fail error("A bracket is missing at byte ${p.at}.")
+    }
+}
+
+fn Parser.fence(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    let f = Fence { open: p.delimiter()?, separator: "|" }
+    let is_first = true
+    loop {
+        f.parts.push(p.row(letters, .Fence)?)
+        match p.take() {
+            .Command(name) if name == "middle" => {
+                let sign = p.delimiter()?
+                if !is_first && sign != f.separator { fail error("All \\middle signs between a \\left and its \\right have to be the same.") }
+                f.separator = sign
+                is_first = false
+            }
+            .Command(name) if name == "right" => {
+                f.close = p.delimiter()?
+                return [.Fence(move f)]
+            }
+            _ => fail error("The equation has a \\left without a \\right.")
+        }
+    }
+}
+
+/// Cells between `&` and rows between `\\`, up to what ends them.
+fn Parser.cells(mut p: Parser, letters: Letters) -> Vec<Vec<Vec<Item>>> fails { Error } {
+    let rows: Vec<Vec<Vec<Item>>> = []
+    let row: Vec<Vec<Item>> = []
+    loop {
+        row.push(p.row(letters, .Cell)?)
+        match p.token() {
+            .Next => { let _ = p.take() }
+            .Command(name) if name != "end" && name != "right" && name != "middle" => {
+                let _ = p.take()
+                p.skip_gap()
+                rows.push(std.mem.replace(mut row, []))
+            }
+            _ => break
+        }
+    }
+    // The last row is often ended too.
+    if row.len() > 1 || !row[0].is_empty() || rows.is_empty() { rows.push(row) }
+    rows
+}
+
+/// Cells of a row next to each other, with marks between them.
+fn joined_cells(move rows: Vec<Vec<Vec<Item>>>) -> Vec<Vec<Item>> {
+    let out: Vec<Vec<Item>> = []
+    for row in move rows {
+        let line: Vec<Item> = []
+        let is_first = true
+        for cell in move row {
+            if !is_first { line.push(.Mark(.Align)) }
+            is_first = false
+            for item in move cell { line.push(item) }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// All cells after each other.
+fn flat(move rows: Vec<Vec<Vec<Item>>>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for row in move rows { for cell in move row { for item in move cell { out.push(item) } } }
+    out
+}
+
+fn Parser.environment(mut p: Parser, letters: Letters) -> Vec<Item> fails { Error } {
+    let full = p.raw()?
+    let name = full.replace("*", "")
+    let places: Vec<CellPlace> = []
+    if name == "array" || name == "alignat" || name == "tabular" {
+        if p.token() == .Letter('[') { let _ = p.option(letters)? }
+        for c in p.raw()?.chars() { match c { 'l' => places.push(.Left), 'c' => places.push(.Center), 'r' => places.push(.Right), _ => {} } }
+    }
+    let brackets: Option<(str, str)> = match name {
+        "matrix" | "smallmatrix" | "array" | "tabular" => .Some(("", ""))
+        "pmatrix" | "psmallmatrix" => .Some(("(", ")"))
+        "bmatrix" | "bsmallmatrix" => .Some(("[", "]"))
+        "Bmatrix" => .Some(("{", "}"))
+        "vmatrix" => .Some(("|", "|"))
+        "Vmatrix" => .Some(("‖", "‖"))
+        "cases" | "dcases" => .Some(("{", ""))
+        "rcases" => .Some(("", "}"))
+        _ => .None
+    }
+    let is_lined = match name {
+        "aligned" | "align" | "split" | "gathered" | "gather" | "eqnarray" | "alignat" | "alignedat" | "flalign" | "multline" => true
+        _ => false
+    }
+    let is_plain = name == "equation" || name == "displaymath" || name == "math"
+    if brackets.is_none() && !is_lined && !is_plain { fail error("The LaTeX environment $full isn't known.") }
+    let rows = p.cells(letters)?
+    let is_ended = if p.take() is .Command(end) { end == "end" } else { false }
+    if !is_ended { fail error("The equation has a \\begin{$full} without an \\end.") }
+    let end = p.raw()?
+    if end != full { fail error("The equation has a \\begin{$full} that ends with \\end{$end}.") }
+    if is_plain && rows.len() == 1 { return flat(move rows) }
+    if move brackets is .Some(signs) {
+        if name == "cases" || name == "dcases" || name == "rcases" { places = [.Left] }
+        let m: Item = .Matrix(Matrix { rows, places })
+        if name == "smallmatrix" { return [.Sized(Sized { steps: -1, inner: [m] })] }
+        if signs.0 == "" && signs.1 == "" { return [m] }
+        return [.Fence(Fence { open: signs.0, close: signs.1, parts: [[m]] })]
+    }
+    [.Stack(Stack { rows: joined_cells(move rows) })]
+}
+
+/// A big sign with its limits and what it's for: everything up to a sign that adds or compares.
+fn Parser.big_sign(mut p: Parser, sign: u32, letters: Letters) -> Vec<Item> fails { Error } {
+    let _ = p.take()
+    let limits: LimitPlace = if is_integral(sign) { .Side } else { .UnderOver }
+    if p.token() is .Command(name) { if name == "limits" { limits = .UnderOver } else if name == "nolimits" { limits = .Side } }
+    let (below, above) = p.scripts(letters)?
+    let inner = p.operand(letters, .Sign)?
+    [.Nary(Nary { sign: text_of(sign), limits: .Some(limits), below, above, inner })]
+}
+
+fn Parser.function(mut p: Parser, move name: Vec<Item>, usual: LimitPlace, letters: Letters) -> Vec<Item> fails { Error } {
+    let place = usual
+    if p.token() is .Command(next) { if next == "limits" { place = .UnderOver } else if next == "nolimits" { place = .Side } }
+    let (below, above) = p.scripts(letters)?
+    let base = move name
+    if place == .UnderOver {
+        if move below is .Some(limit) { base = [.Limit(Limit { side: .Below, base, limit })] }
+        if move above is .Some(above) { base = [.Scripts(Scripts { base, above: .Some(above) })] }
+    } else if below.is_some() || above.is_some() { base = [.Scripts(Scripts { base, below, above })] }
+    [.Function(Function { name: base, inner: p.operand(letters, .Function)? })]
+}
+
+@derive(Copy, Eq)
+enum Before { Sign, Function }
+
+/// What a sign or function is applied to: one part in braces, or everything up to a sign that adds or compares.
+fn Parser.operand(mut p: Parser, letters: Letters, before: Before) -> Vec<Item> fails { Error } {
+    p.deeper()?
+    let out: Vec<Item> = []
+    let open: u64 = 0
+    loop {
+        let is_group = false
+        let is_open = false
+        let is_close = false
+        match p.token() {
+            .Done | .End | .Next | .Up | .Down | .Space => break
+            .Begin => is_group = out.is_empty()
+            .Letter(c) => {
+                if c == '(' || c == '[' { is_open = true } else if c == ')' || c == ']' {
+                    if open == 0 { break }
+                    is_close = true
+                } else if open == 0 {
+                    let kind = sign_kind(as_sign(c))
+                    if c == '|' && !out.is_empty() || kind == .Relation || kind == .Punctuation || kind == .Binary && !(out.is_empty() && c != '*') { break }
+                }
+            }
+            .Command(name) => {
+                match name {
+                    "end" | "right" | "middle" | "\\" | "cr" | "newline" | "over" | "choose" | "atop" | "quad" | "qquad" | "tag" | "label" | "Vert" | "|" => break
+                    _ => {}
+                }
+                if open == 0 {
+                    if function_named(name).is_some() && !out.is_empty() && before == .Function { break }
+                    if sign_named(name) is .Some(sign) {
+                        let kind = sign_kind(sign)
+                        let is_factor = sign == 0x22C5 || sign == 0xD7 || sign == 0x2217 || sign == 0xF7
+                        if kind == .Relation || kind == .Binary && !is_factor || kind == .Close || kind == .Inner && before == .Function && !out.is_empty() { break }
+                    }
+                }
+            }
+        }
+        for item in move p.scripted(letters)? { push_item(mut out, move item) }
+        if is_group { break }
+        if is_open { open += 1 }
+        if is_close {
+            open -= 1
+            // `\sin(x) y` is the function of what is in the brackets only.
+            if open == 0 && before == .Function { break }
+        }
+    }
+    p.depth -= 1
+    out
+}
+
+/// An arrow with a text above, and perhaps one below.
+fn Parser.text_arrow(mut p: Parser, sign: str, letters: Letters) -> Vec<Item> fails { Error } {
+    let below = p.option(letters)?
+    let above = p.argument(letters)?
+    let out: Vec<Item> = [.Group(Group { sign: sign.clone(), side: .Below, at: .Bottom, inner: above })]
+    if move below is .Some(limit) { if !limit.is_empty() { out = [.Limit(Limit { side: .Below, base: out, limit })] } }
+    out
+}

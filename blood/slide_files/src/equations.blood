@@ -1,0 +1,67 @@
+// Equations among the words of a slide.
+
+namespace slide_files
+
+/// An equation, with how its parts look.
+pub struct Equation {
+    pub math: drawing_math.Math
+    /// One for each of [[drawing_math.Math.looks]], of which the first is that of the paragraph.
+    pub styles: Vec<RunStyle>
+    /// As it's in the file, for telling equal ones.
+    pub source: str
+}
+
+/// The element with the equation. It's in an `a14:m`, or in the first of several versions.
+fn equation_of(e: Element) -> Option<Element> {
+    if !e.is("m") && !e.is("AlternateContent") { return .None }
+    let place = if e.is("m") { e } else { e.child("Choice")? }
+    if place.find("oMath").is_none() && place.find("oMathPara").is_none() { return .None }
+    .Some(place)
+}
+
+/// The equation that an element of a paragraph is, for reading or changing it. None for words and all else.
+pub fn equation_in(e: Element) -> Option<drawing_math.Math> {
+    let place = equation_of(e)?
+    .Some(drawing_math.read(place.tree, place.id))
+}
+
+/// The equation that an element of a paragraph is, as LaTeX. None for words and all else.
+pub fn latex_in(e: Element) -> Option<str> { .Some(equation_in(e)?.to_latex()) }
+
+/// An equation as text for people, such as `(a+b)/2`.
+fn equation_text(e: Element) -> Option<str> { .Some(equation_in(e)?.to_text()) }
+
+fn read_equation(r: Reading, mut notes: Remarks, place: Element, base: RunProps, scale: f64) -> Equation {
+    let math = drawing_math.read(place.tree, place.id)
+    let styles: Vec<RunStyle> = []
+    for look in math.looks {
+        let props = base.clone()
+        if look is .Some(id) { props.apply(r, mut notes, Element { tree: place.tree, id }) }
+        // Scripts are parts of an equation, and not of its looks.
+        props.baseline = 0.0
+        styles.push(props.style(r.chain.scheme, scale))
+    }
+    Equation { math, styles, source: place.tree.outer(place.id) }
+}
+
+/// The text of a paragraph for programs that write: its words, with each equation as LaTeX between dollar signs. One that stands
+/// alone has two at each side. A dollar sign of the words has a backslash if the paragraph has equations.
+pub fn marked_text(paragraph: Element) -> str {
+    let has_equation = false
+    let next = paragraph.first()
+    while next is .Some(e) {
+        if equation_of(e).is_some() { has_equation = true }
+        next = e.next()
+    }
+    if !has_equation { return shown_text(paragraph) }
+    let out = ""
+    next = paragraph.first()
+    while next is .Some(e) {
+        if equation_in(e) is .Some(math) {
+            let mark = if math.is_display { "$$$$" } else { "$$" }
+            out.push("$mark${math.to_latex()}$mark")
+        } else if e.is("br") { out.push("\n") } else if e.is("r") || e.is("fld") { out.push(run_text(e).replace("$$", "\\$$")) }
+        next = e.next()
+    }
+    out
+}

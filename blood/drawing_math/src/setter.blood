@@ -1,0 +1,350 @@
+// Letters and signs of equations with the fonts that there are.
+
+namespace drawing_math
+
+/// Fonts for equations that computers have, for when the one that the file names is missing.
+const MATH_FONTS: [str; 14] = [
+    "Cambria Math", "STIX Two Math", "Latin Modern Math", "XITS Math", "Libertinus Math", "TeX Gyre Termes Math", "TeX Gyre Pagella Math",
+    "Asana Math", "Fira Math", "New Computer Modern Math", "NewComputerModernMath", "DejaVu Math TeX Gyre", "Noto Sans Math", "STIX Math",
+]
+
+/// Fonts that go with equations when there's none for them.
+const TEXT_FONTS: [str; 4] = ["Cambria", "Caladea", "Times New Roman", "Liberation Serif"]
+
+/// After this many letters, the rest is drawn as plain text, which is much faster. Nobody reads an equation of that size.
+const MAX_LETTERS: u64 = 40000
+
+/// How deep in scripts a part is.
+@derive(Copy)
+struct Level {
+    /// 0 in an equation of its own, 1 in a line of text, 2 for scripts and 3 for scripts of scripts.
+    step: u32
+    /// Whether there's something above it, so that what is raised is raised less.
+    is_cramped: bool = false
+}
+
+fn Level.is_display(l: Level) -> bool { l.step == 0 }
+fn Level.cramped(l: Level) -> Level { Level { step: l.step, is_cramped: true } }
+fn Level.above(l: Level) -> Level { Level { step: if l.step < 2 { 2 } else { 3 }, is_cramped: l.is_cramped } }
+fn Level.below(l: Level) -> Level { l.above().cramped() }
+/// For the parts of a fraction.
+fn Level.part(l: Level) -> Level { Level { step: std.num.min(l.step + 1, 3), is_cramped: l.is_cramped } }
+fn Level.text(l: Level) -> Level { Level { step: std.num.max(l.step, 1), is_cramped: l.is_cramped } }
+
+@derive(Copy)
+struct Ink { left: f64, right: f64, above: f64, below: f64 }
+
+/// Lays out equations. What it knows of fonts is for the time of one equation.
+struct Setter {
+    /// By their places in [[Math.looks]].
+    styles: Vec<drawing_text.TextStyle>
+    defaults: Defaults
+    /// The font for letters and signs.
+    family: str
+    /// Whether it has a table for equations.
+    face: Option<drawing.FaceId>
+    constants: Constants
+    /// How high small letters are, as a part of their size.
+    x_height: f64 = 0.45
+    /// For each look, whether its own font is one for equations.
+    own_fonts: Vec<bool>
+    letters_left: u64 = MAX_LETTERS
+    inks: Map<(u32, u32), Option<Ink>>
+}
+
+fn Setter.new(mut r: drawing_text.FontReader, styles: [drawing_text.TextStyle], defaults: Defaults) -> Setter {
+    let s = Setter {
+        styles: [], defaults: defaults.clone(), family: "Cambria Math", face: .None, constants: Constants {}, own_fonts: [], inks: Map.new()
+    }
+    for style in styles { s.styles.push(sound_style(style)) }
+    if s.styles.is_empty() { s.styles.push(drawing_text.TextStyle {}) }
+    let first = s.styles[0].family.clone()
+    for i in 0..s.styles.len() {
+        let family = s.styles[i].family.clone()
+        let known: Option<bool> = .None
+        for j in 0..i { if s.styles[j].family == family { known = .Some(s.own_fonts[j]) } }
+        s.own_fonts.push(known ?? table_face(mut r, family).is_some())
+    }
+    let wanted: Vec<str> = [first, defaults.font.clone()]
+    for i in 0..s.styles.len() { if s.own_fonts[i] { wanted.push(s.styles[i].family.clone()) } }
+    for name in MATH_FONTS { wanted.push(name.clone()) }
+    for name in wanted {
+        if table_face(mut r, name) is .Some(face) {
+            s.family = name.clone()
+            s.face = .Some(face)
+            let book = r.book()
+            if book.font(face).table("MATH") is .Some(table) { s.constants = constants_of(table, book.units_per_em(face)) ?? s.constants }
+            break
+        }
+    }
+    if s.face.is_none() {
+        for name in TEXT_FONTS {
+            if r.book().has_family(name) {
+                s.family = name.clone()
+                break
+            }
+        }
+    }
+    s.measure_font(mut r)
+    s
+}
+
+/// A style whose numbers can be used.
+fn sound_style(style: drawing_text.TextStyle) -> drawing_text.TextStyle {
+    let out = style.clone()
+    out.size = if is_sound(style.size) { std.num.clamp(style.size, 0.0, 4000.0) } else { 11.0 }
+    out.baseline_shift = 0.0
+    if !is_sound(style.letter_spacing) { out.letter_spacing = 0.0 }
+    out.link = .None
+    out
+}
+
+/// The face of a family, if that has a table for equations.
+fn table_face(mut r: drawing_text.FontReader, family: str) -> Option<drawing.FaceId> {
+    if !r.book().has_family(family) { return .None }
+    let runs = glyph_runs(mut r, "x", drawing_text.TextStyle { family: family.clone() })
+    let face = runs.get_view(0)?.face
+    let book = r.book()
+    let table = book.font(face).table("MATH")?
+    if constants_of(table, book.units_per_em(face)).is_some() { .Some(face) } else { .None }
+}
+
+/// The glyphs of a text in one line that starts at 0.
+fn glyph_runs(mut r: drawing_text.FontReader, text: str, style: drawing_text.TextStyle) -> Vec<drawing.GlyphRun> {
+    let out: Vec<drawing.GlyphRun> = []
+    let p = drawn_text(mut r, text, style)
+    for one in move p.ops { if move one.op is .Glyphs(run) { out.push(run) } }
+    out
+}
+
+fn drawn_text(mut r: drawing_text.FontReader, text: str, style: drawing_text.TextStyle) -> Piece {
+    let p = Piece {}
+    let layout = r.layout([drawing_text.TextRun { text: text.clone(), style: style.clone() }], drawing_text.ParagraphOptions {})
+    let ops: Vec<drawing.Op> = []
+    let base = if layout.lines.is_empty() { 0.0 } else { layout.lines[0].baseline }
+    layout.draw(drawing.Point.at(0.0, -base), mut ops)
+    for line in layout.lines {
+        p.width = std.f64.max(p.width, line.width)
+        for c in line.clusters { p.width = std.f64.max(p.width, c.x + c.width) }
+    }
+    for op in move ops { p.ops.push(Placed { op }) }
+    p
+}
+
+/// Fills in what a font without a table doesn't say, from its letters.
+fn Setter.measure_font(mut s: Setter, mut r: drawing_text.FontReader) {
+    let style = drawing_text.TextStyle { family: s.family.clone(), size: 100.0 }
+    let x = s.inked(mut r, "x", style)
+    if x.above > 20.0 && x.above < 90.0 { s.x_height = x.above / 100.0 }
+    if s.face.is_some() { return }
+    let minus = s.inked(mut r, "\u{2212}", style)
+    if minus.above > 5.0 && minus.above < 60.0 && minus.below < 0.0 {
+        s.constants.axis = (minus.above - minus.below) / 200.0
+        let rule = std.num.clamp(minus.height() / 100.0 * 0.8, 0.04, 0.07)
+        s.constants.rule = rule
+        s.constants.over_rule = rule
+        s.constants.under_rule = rule
+        s.constants.root_rule = rule
+    }
+    s.constants.accent_base = s.x_height
+}
+
+/// A text with the height and depth of its ink.
+fn Setter.inked(mut s: Setter, mut r: drawing_text.FontReader, text: str, style: drawing_text.TextStyle) -> Piece {
+    let p = drawn_text(mut r, text, style)
+    let above = -std.f64.INFINITY
+    let below = -std.f64.INFINITY
+    let right = 0.0
+    let count: u64 = 0
+    for one in p.ops {
+        if one.op is .Glyphs(run) {
+            for g in run.glyphs {
+                count += 1
+                if s.ink(r.book(), run.face, g.id) is .Some(ink) {
+                    above = std.f64.max(above, ink.above * run.size - g.y)
+                    below = std.f64.max(below, ink.below * run.size + g.y)
+                    right = std.f64.max(right, run.x + g.x + ink.right * run.size)
+                }
+                if count == 1 { p.glyph = .Some(OneGlyph { face: run.face, id: g.id, size: run.size }) }
+            }
+        }
+    }
+    if count != 1 { p.glyph = .None }
+    if std.f64.is_finite(above) { p.above = above }
+    if std.f64.is_finite(below) { p.below = below }
+    p.lean = std.f64.max(0.0, right - p.width)
+    p
+}
+
+/// Where the ink of a glyph is, as parts of the size of the letters.
+fn Setter.ink(mut s: Setter, book: drawing_fonts.FontBook, face: drawing.FaceId, glyph: u32) -> Option<Ink> {
+    let key = (face.at.to_u32(), glyph)
+    if s.inks.get_cloned(key) is .Some(known) { return known }
+    let found = ink_of(book, face, glyph)
+    s.inks.insert(key, found)
+    found
+}
+
+fn ink_of(book: drawing_fonts.FontBook, face: drawing.FaceId, glyph: u32) -> Option<Ink> {
+    let path = book.outline(face, glyph)?
+    let units = std.f64.max(book.units_per_em(face), 1.0)
+    let look = book.get(face)
+    let ink = Ink { left: std.f64.INFINITY, right: -std.f64.INFINITY, above: -std.f64.INFINITY, below: -std.f64.INFINITY }
+    let at = drawing.Point {}
+    for segment in path.segments {
+        match segment {
+            .Move(p) | .Line(p) => {
+                ink.reach(p)
+                at = p
+            }
+            .Quad(c, p) => {
+                for t in [0.25f64, 0.5, 0.75] {
+                    let u = 1.0 - t
+                    ink.reach(drawing.Point.at(u * u * at.x + 2.0 * u * t * c.x + t * t * p.x, u * u * at.y + 2.0 * u * t * c.y + t * t * p.y))
+                }
+                ink.reach(p)
+                at = p
+            }
+            .Cubic(a, b, p) => {
+                for t in [0.25f64, 0.5, 0.75] {
+                    let u = 1.0 - t
+                    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                    ink.reach(drawing.Point.at(k0 * at.x + k1 * a.x + k2 * b.x + k3 * p.x, k0 * at.y + k1 * a.y + k2 * b.y + k3 * p.y))
+                }
+                ink.reach(p)
+                at = p
+            }
+            .Close => {}
+        }
+    }
+    if !std.f64.is_finite(ink.left) { return .None }
+    // Slanted glyphs lean by a fifth of their height.
+    let slant = if look.fake_italic { 0.2 * std.f64.max(ink.above, 0.0) } else { 0.0 }
+    let across = look.x_scale / units
+    .Some(Ink { left: ink.left * across, right: (ink.right + slant) * across, above: ink.above / units, below: ink.below / units })
+}
+
+/// Here `y` still goes up.
+fn Ink.reach(mut ink: Ink, p: drawing.Point) {
+    ink.left = std.f64.min(ink.left, p.x)
+    ink.right = std.f64.max(ink.right, p.x)
+    ink.above = std.f64.max(ink.above, p.y)
+    ink.below = std.f64.max(ink.below, -p.y)
+}
+
+fn Setter.style(s: Setter, look: u32) -> view drawing_text.TextStyle {
+    let at = look.to_u64()
+    s.styles[if at < s.styles.len() { at } else { 0 }]
+}
+
+fn Setter.color(s: Setter, look: u32) -> drawing.Color { s.style(look).color }
+
+fn Setter.size(s: Setter, look: u32, level: Level) -> f64 {
+    let size = s.style(look).size
+    if level.step < 2 { size } else if level.step == 2 { size * s.constants.script_scale } else { size * s.constants.script_script_scale }
+}
+
+/// The style of letters and signs.
+fn Setter.letter_style(s: Setter, look: u32, level: Level) -> drawing_text.TextStyle {
+    let own = s.style(look)
+    let at = look.to_u64()
+    let family = if s.own_fonts.get_cloned(at) ?? false { own.family.clone() } else { s.family.clone() }
+    // The space keeps letters next to each other from becoming one.
+    drawing_text.TextStyle { family, size: s.size(look, level), color: own.color, letter_spacing: 0.000000001, kerning: false }
+}
+
+/// One character of an equation. One that Unicode has for equations says itself how it looks, and any other looks like `wish`.
+fn Setter.letter(mut s: Setter, mut r: drawing_text.FontReader, text: str, wish: Letters, look: u32, level: Level) -> Piece {
+    let style = s.letter_style(look, level)
+    let c = first_char(text)
+    let stored = plain_of(c)
+    let letters = match stored { .Some(p) => Letters { alphabet: p.alphabet, shape: p.shape }, .None => wish }
+    let letter = match stored { .Some(p) => p.letter, .None => c }
+    // An upright bold text with letters of an equation is bold in it too.
+    if stored.is_none() && s.style(look).emphasis.bold && is_italic(letters.shape) { letters.shape = .BoldItalic }
+    let wanted = letter_for(letter, letters)
+    let rest: view str = text[char_length(text)..text.len()]
+    if wanted != letter {
+        let p = s.inked(mut r, "${text_of(wanted)}$rest", style)
+        if !p.lacks_glyph() && (s.is_own_face(p) || s.face.is_none() && !is_common(letters.alphabet)) { return s.with_info(r, move p) }
+    }
+    style.emphasis = drawing_fonts.Emphasis { bold: is_bold(letters.shape), italic: is_italic(letters.shape) && leans(letter) }
+    match letters.alphabet {
+        .Monospace => style.family = "Courier New"
+        .SansSerif => style.family = "Arial"
+        .Script => style.emphasis.italic = true
+        .Fraktur | .DoubleStruck => style.emphasis = drawing_fonts.BOLD
+        .Roman => {}
+    }
+    let p = s.inked(mut r, "${text_of(letter)}$rest", style)
+    if letters.alphabet == .DoubleStruck && letter < 0x80 { p = hollow(r.book(), move p) }
+    if p.lacks_glyph() { if drawn_sign(letter, style.size, s.constants.rule, style.color) is .Some(own) { return own } }
+    s.with_info(r, move p)
+}
+
+/// Alphabets that every font has some letters for.
+fn is_common(alphabet: Alphabet) -> bool { match alphabet { .Roman | .SansSerif | .Monospace => true, .Script | .Fraktur | .DoubleStruck => false } }
+
+fn char_length(text: str) -> u64 { if text.is_empty() { 0 } else { bytes_of(first_char(text)) } }
+
+/// How long a character is in a text.
+fn bytes_of(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+fn Piece.lacks_glyph(p: Piece) -> bool {
+    for one in p.ops { if one.op is .Glyphs(run) { for g in run.glyphs { if g.id == 0 { return true } } } }
+    false
+}
+
+/// Whether all of it is drawn with the font for equations.
+fn Setter.is_own_face(s: Setter, p: Piece) -> bool {
+    let .Some(face) = s.face else { return false }
+    for one in p.ops { if one.op is .Glyphs(run) { if run.face != face { return false } } }
+    true
+}
+
+/// Letters of blackboards, for fonts without them: only the outline of bold ones.
+fn hollow(book: drawing_fonts.FontBook, move p: Piece) -> Piece {
+    let out: Vec<Placed> = []
+    for one in move p.ops {
+        if one.op is .Glyphs(run) {
+            let units = std.f64.max(book.units_per_em(run.face), 1.0)
+            for g in run.glyphs {
+                let .Some(path) = book.outline(run.face, g.id) else { continue }
+                let scale = run.size / units
+                let by = drawing.Transform.scale(scale * book.get(run.face).x_scale, -scale).then(drawing.Transform.translate(run.x + g.x, run.y + g.y))
+                let stroke = drawing.Stroke { color: run.color, width: run.size * 0.035 }
+                out.push(Placed { op: .Path(drawing.PathOp { path: path.transformed(by), stroke: .Some(stroke) }), x: one.x, y: one.y })
+            }
+        }
+    }
+    p.ops = move out
+    p.glyph = .None
+    p
+}
+
+/// What the font says about a single glyph.
+fn Setter.with_info(s: Setter, r: drawing_text.FontReader, move p: Piece) -> Piece {
+    let .Some(g) = p.glyph else { return p }
+    let book = r.book()
+    let .Some(table) = book.font(g.face).table("MATH") else { return p }
+    let scale = g.size / std.f64.max(book.units_per_em(g.face), 1.0)
+    if glyph_info(table, g.id, .Italic) is .Some(lean) { p.lean = lean * scale } else { p.lean = 0.0 }
+    if glyph_info(table, g.id, .Accent) is .Some(at) { p.accent = .Some(at * scale) }
+    p
+}
+
+/// A glyph by its number.
+fn Setter.glyph(mut s: Setter, r: drawing_text.FontReader, g: OneGlyph, text: str, color: drawing.Color) -> Piece {
+    let book = r.book()
+    let width = book.advance(g.face, g.id) * book.get(g.face).x_scale * g.size / std.f64.max(book.units_per_em(g.face), 1.0)
+    let run = drawing.GlyphRun {
+        face: g.face, size: g.size, color, x: 0.0, y: 0.0, width
+        glyphs: [drawing.Glyph { id: g.id, x: 0.0, y: 0.0, advance: width, text: 0 }], text: text.clone()
+    }
+    let p = Piece { width, ops: [Placed { op: .Glyphs(run) }], glyph: .Some(g) }
+    if s.ink(book, g.face, g.id) is .Some(ink) {
+        p.above = ink.above * g.size
+        p.below = ink.below * g.size
+    }
+    s.with_info(r, move p)
+}

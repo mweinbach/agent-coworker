@@ -1,0 +1,250 @@
+/// A font with a table for equations, made of the font of the program.
+namespace drawing_math
+
+const TABLES: [str; 9] = ["OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "post"]
+
+priv fn font_with(math: Vec<u8>) -> Vec<u8> needs { drawing_fonts.FontFiles } {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let id = book.face("Noto Sans", drawing_fonts.PLAIN)
+    let all: Vec<(str, Vec<u8>)> = [("MATH", math.clone())]
+    for tag in TABLES { if book.font(id).table(tag) is .Some(bytes) { all.push((tag.clone(), bytes.to_vec())) } }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x10000)
+    out.push_u16_be(all.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let at = 12 + all.len() * 16
+    for (tag, bytes) in all {
+        out.push_str(tag)
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(bytes.len().to_u32())
+        at += bytes.len()
+    }
+    for (_, bytes) in all { out.push_bytes(bytes) }
+    out.into_vec()
+}
+
+priv fn glyph(char: u32) -> u32 needs { drawing_fonts.FontFiles } {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let id = book.face("Noto Sans", drawing_fonts.PLAIN)
+    book.glyph_of(id, char) ?? 0
+}
+
+priv fn put(mut out: Vec<u8>, number: i64) {
+    let n = if number < 0 { number + 65536 } else { number }
+    out.push((n / 256).to_u8())
+    out.push((n % 256).to_u8())
+}
+
+/// The list of glyphs that something is for, which has to be sorted.
+priv fn coverage(glyphs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, 1)
+    put(mut out, glyphs.len.to_i64())
+    for g in glyphs { put(mut out, g.to_i64()) }
+    out
+}
+
+/// Marks a place in a head where the distance to a table goes, of which 0 is the first.
+priv fn to(table: i64) -> i64 { 100000 + table }
+
+/// Tables one after the other behind a head of numbers.
+priv fn joined_tables(head: [i64], parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in head {
+        if n < 100000 {
+            put(mut out, n)
+            continue
+        }
+        let at = head.len * 2
+        for i in 0..(n - 100000).to_u64() { at += parts[i].len() }
+        put(mut out, at.to_i64())
+    }
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+/// A length, as fonts have it.
+priv fn values(numbers: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in numbers {
+        put(mut out, n)
+        put(mut out, 0)
+    }
+    out
+}
+
+/// The table with lengths that are easy to find again.
+priv fn math_table() -> Vec<u8> needs { drawing_fonts.FontFiles } {
+    let lengths: Vec<i64> = [100 for _ in 0..51]
+    lengths[1] = 300
+    lengths[2] = 500
+    lengths[4] = 200
+    lengths[7] = 400
+    lengths[8] = 350
+    lengths[13] = 50
+    lengths[28] = 500
+    lengths[29] = 700
+    lengths[30] = 500
+    lengths[31] = 2100
+    lengths[34] = 80
+    lengths[47] = 90
+    lengths[50] = -400
+    let constants: Vec<u8> = []
+    for n in [60i64, 50, 1500, 900] { put(mut constants, n) }
+    for b in values(lengths) { constants.push(b) }
+    put(mut constants, 60)
+
+    let (v, x, bracket) = (glyph(0x56), glyph(0x78), glyph(0x28))
+    let (bar, plus, hat) = (glyph(0x7C), glyph(0x2B), glyph(0x302))
+    let italics = joined_tables([to(0), 1, 250, 0], [coverage([v])])
+    let accents = joined_tables([to(0), 1, 100, 0], [coverage([x])])
+    // Up to 200 units above the line a script gets 40 units closer, and higher up 90.
+    let kern = joined_tables([1, 200, 0, -40, 0, -90, 0], [])
+    let kerns = joined_tables([to(0), 1, to(1), 0, 0, 0], [coverage([v]), kern])
+    let infos = joined_tables([to(0), to(1), 0, to(2)], [italics, accents, kerns])
+
+    // A bracket has a bigger form, and then parts of which the one in the middle repeats.
+    let assembly = joined_tables([
+        0, 0, 3
+        plus.to_i64(), 0, 200, 700, 0
+        bar.to_i64(), 200, 200, 900, 1
+        plus.to_i64(), 200, 0, 700, 0
+    ], [])
+    let grown = joined_tables([to(0), 2, bracket.to_i64(), 900, bar.to_i64(), 1300], [assembly])
+    let wide = joined_tables([0, 2, hat.to_i64(), 300, plus.to_i64(), 900], [])
+    let variants = joined_tables([50, to(0), to(1), 1, 1, to(2), to(3)], [coverage([bracket]), coverage([hat]), grown, wide])
+    joined_tables([1, 0, to(0), to(1), to(2)], [constants, infos, variants])
+}
+
+/// How long units of the font are at 100 points. One em has 2048.
+priv fn points(units: f64) -> f64 { units * 100.0 / 2048.0 }
+
+/// Lays out an equation at 100 points with a font that has this table.
+priv fn set_with(table: Vec<u8>, text: str) -> MathBox fails { Error } {
+    let math = parse_latex(text)?
+    let file: Vec<u8> = []
+    provide { drawing_fonts.FontFiles.Nothing } { file = font_with(table) }
+    let size = file.len()
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("math.ttf", move file)
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let one = drawing_fonts.Installed {
+            path: "math.ttf", index: 0, families: ["Test Math"], weight: 400, style: .Normal, width: 5, characters: drawing_fonts.Part { at: 0, len: size }
+        }
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.new([one]))
+        let styles: Vec<drawing_text.TextStyle> = [drawing_text.TextStyle { family: "Test Math", size: 100.0 }]
+        fonts.with_reader() { mut r => set(mut r, math, styles, SetOptions {}) }
+    }
+}
+
+priv fn good_table() -> Vec<u8> { provide { drawing_fonts.FontFiles.Nothing } { math_table() } }
+
+/// The upper left and lower right corners of the lines and shapes.
+priv fn corners(b: MathBox) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    for op in b.ops {
+        if op is .Path(p) {
+            // Downwards is up for ink.
+            let ink = Ink { left: 9999.0, right: -9999.0, above: -9999.0, below: -9999.0 }
+            for s in p.path.segments { if s is .Move(at) { ink.reach(at) } else if s is .Line(at) { ink.reach(at) } }
+            out.push((ink.left, -ink.below, ink.right, ink.above))
+        }
+    }
+    out
+}
+
+test "lengths come from the font" {
+    let table = good_table()
+    let .Some(c) = constants_of(table, 1000.0) else {
+        assert false
+        return
+    }
+    assert c.axis == 0.3 && c.rule == 0.08 && c.sup_up == 0.4 && c.after_degree == -0.4 && c.degree_raise == 0.6
+    assert c.script_scale == 0.6 && c.script_script_scale == 0.5 && c.big_sign_height == 0.9
+    let b = set_with(table, r"\frac{a}{b}")?
+    let (_, top, _, bottom) = corners(b)[0]
+    // The line is as thick as the font has it, with its middle at the axis.
+    assert is_near(bottom - top, points(80.0), 0.01)
+    assert is_near(b.baseline - (top + bottom) / 2.0, points(300.0), 0.01)
+    assert is_near(b.baseline - place_shown(b, "a").1, points(700.0), 0.01)
+    assert is_near(place_shown(b, "b").1 - b.baseline, points(2100.0), 0.01)
+    let script = set_with(table, "x^2")?
+    let (_, y, size) = place_shown(script, "2")
+    assert size == 60.0
+    assert is_near(script.baseline - y, points(400.0), 0.01)
+}
+
+test "scripts go around letters that lean, and into their corners" {
+    let table = good_table()
+    let b = set_with(table, "V_1^2")?
+    let (up, _, _) = place_shown(b, "2")
+    let (down, _, _) = place_shown(b, "1")
+    // The letter leans by 250 units. The upper script gets 90 closer, and the lower one has no corner of its own.
+    assert is_near(up - down, points(250.0 - 90.0), 0.01)
+}
+
+test "brackets take the bigger form of the font, and then its parts" {
+    let table = good_table()
+    let small = set_with(table, r"\left(x\right)")?
+    assert corners(small).is_empty()
+    assert shown(small.ops)[0].0 == "("
+    let .Some(g) = growth_of(table, provided_glyph(0x28), .Up) else {
+        assert false
+        return
+    }
+    assert g.forms.len() == 2 && g.parts.len() == 3
+    // 700 + 900 + 700, with 50 on top of each other at both joints.
+    let one = assembled(g, 2200.0)
+    assert one.len() == 3 && is_near(assembled_length(g, one), 2200.0, 0.01)
+    let closer = assembled(g, 2000.0)
+    assert closer.len() == 3 && is_near(assembled_length(g, closer), 2000.0, 0.01)
+    let many = assembled(g, 9000.0)
+    assert many.len() > 8 && is_near(assembled_length(g, many), 9000.0, 0.01)
+    for i in 1..many.len() { assert many[i].1 > many[i - 1].1 }
+    let tall = set_with(table, r"\left(\begin{matrix}1\\2\\3\\4\\5\\6\end{matrix}\right)")?
+    let lines: u64 = 0
+    for op in tall.ops { if op is .Glyphs(run) { if run.glyphs.len() == 1 && run.x < 1.0 { lines += 1 } } }
+    assert lines >= 4
+}
+
+priv fn provided_glyph(char: u32) -> u32 { provide { drawing_fonts.FontFiles.Nothing } { glyph(char) } }
+
+test "accents go where the font says, and get wide" {
+    let table = good_table()
+    let narrow = set_with(table, r"\hat{x}")?
+    let wide = set_with(table, r"\widehat{xxxxxx}")?
+    assert is_drawable(narrow) && is_drawable(wide)
+    assert wide.width > narrow.width * 3.0
+}
+
+test "parts that make no sense don't keep the program busy" {
+    let part = GlyphPart { glyph: 1, start: 0.0, end: 0.0, full: 0.0, repeats: true }
+    assert assembled(Growth { parts: [part, part] }, 1000000.0).is_empty()
+    assert assembled(Growth { parts: [GlyphPart { full: 1.0, ..part }], overlap: 65535.0 }, 1000000.0).len() <= MAX_ASSEMBLED
+    assert assembled(Growth { parts: [GlyphPart { full: 65535.0, start: 65535.0, end: 65535.0, ..part }] }, 1.0).len() <= 1
+    assert assembled(Growth { parts: [GlyphPart { repeats: false, full: 10.0, ..part }] }, 1000.0).len() == 1
+}
+
+const EVERYTHING: str = r"\widehat{x}+V^2\left(\frac{\begin{matrix}1\\2\\3\end{matrix}}{b}\right)\sqrt[3]{x}"
+
+test "tables that end too early" {
+    let table = good_table()
+    assert constants_of([], 1000.0).is_none()
+    for part in 0..table.len() / 13 { assert is_drawable(set_with(table[0..part * 13].to_vec(), EVERYTHING)?) }
+}
+
+priv fn random(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 7 % below
+}
+
+test "tables with wrong numbers" {
+    let table = good_table()
+    let seed: u64 = 11
+    for _ in 0..60 {
+        let broken = table.clone()
+        for _ in 0..3 { broken[random(mut seed, table.len())] = [0u8, 1, 127, 128, 255][random(mut seed, 5)] }
+        assert is_drawable(set_with(broken, EVERYTHING)?)
+    }
+}

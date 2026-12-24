@@ -18,7 +18,7 @@ struct TextMemory {
     turn: u64 = 0
 }
 
-struct KeptText { key: TextKey, used_in: u64, chars: u64, layout: drawing_text.ParagraphLayout }
+struct KeptText { key: TextKey, used_in: u64, chars: u64, layout: drawing_text.ParagraphLayout, boxes: Vec<drawing_math.MathBox> }
 
 @derive(Copy, Eq, Ord)
 struct TextKey { a: u64, b: u64 }
@@ -50,23 +50,39 @@ fn TextMemory.add(mut m: TextMemory, move text: KeptText) -> u64 {
 }
 
 /// Lays out a paragraph, or finds the layout of an equal one. Gives its place in the memory.
-fn Drawer.set_runs(mut d: Drawer, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
-    let key = key_of(mut d.texts.key, runs, options)
+fn Drawer.set_runs(mut d: Drawer, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } { d.set_mixed(runs, [], options) }
+
+/// The same with equations that stand for some of the runs.
+fn Drawer.set_mixed(mut d: Drawer, runs: [drawing_text.TextRun], equations: [SlideEquation], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
+    let key = key_of(mut d.texts.key, runs, equations, options)
     if d.texts.places.get_cloned(key) is .Some(at) {
         d.texts.all[at].used_in = d.texts.turn
         return at
     }
-    let layout = drawing_text.layout_paragraph(mut d.fonts, runs, options)
     let chars: u64 = 1
     for run in runs { chars += run.text.len() }
-    d.texts.add(KeptText { key, used_in: d.texts.turn, chars, layout })
+    let boxes: Vec<drawing_math.MathBox> = []
+    let layout = if equations.len == 0 { drawing_text.layout_paragraph(mut d.fonts, runs, options) } else {
+        for e in equations { chars += e.source.len() / 4 }
+        let (all, own) = put_equations(mut d.fonts, runs, equations, options)
+        boxes = move own
+        drawing_text.layout_paragraph(mut d.fonts, all, options)
+    }
+    d.texts.add(KeptText { key, used_in: d.texts.turn, chars, layout, boxes })
 }
 
-fn key_of(mut out: std.bytes.Bytes, runs: [drawing_text.TextRun], o: drawing_text.ParagraphOptions) -> TextKey {
+fn key_of(mut out: std.bytes.Bytes, runs: [drawing_text.TextRun], equations: [SlideEquation], o: drawing_text.ParagraphOptions) -> TextKey {
     out.clear()
     for run in runs {
         push_text(mut out, run.text)
         push_style(mut out, run.style)
+    }
+    for e in equations {
+        out.push_u32_le(std.u32.MAX)
+        out.push_u64_le(e.run)
+        out.push_byte(if e.is_alone { 1 } else { 0 })
+        push_text(mut out, e.source)
+        for style in e.styles { push_style(mut out, style) }
     }
     out.push_u32_le(std.u32.MAX)
     push_optional(mut out, o.width)

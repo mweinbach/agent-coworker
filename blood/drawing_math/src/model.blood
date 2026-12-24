@@ -1,0 +1,242 @@
+// What an equation is made of.
+
+namespace drawing_math
+
+/// An equation that was read, which may have several lines.
+pub struct Math {
+    /// Each `m:oMath`, split where the file has a manual break. There's always at least one, which may be empty.
+    pub lines: Vec<Line>
+    /// Whether it stands in a paragraph of its own, as `m:oMathPara` does. It's then drawn bigger, with limits above and below.
+    pub is_display: bool = false
+    /// Where the lines go, if the equation says so itself.
+    pub place: Option<Place> = .None
+    /// The `w:rPr` or `a:rPr` that say how parts of it look. The parts have the place in this list. The first is for parts
+    /// without one, and is always None.
+    pub looks: Vec<Option<office_files.NodeId>> = []
+}
+
+pub struct Line { pub items: Vec<Item> = [], pub start: LineStart = .New }
+
+/// Why a line starts.
+@derive(Copy, Eq, Show)
+pub enum LineStart {
+    /// It's another equation.
+    New
+    /// The file has a break in the same equation.
+    Break
+}
+
+/// Where an equation with a paragraph of its own goes.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    Left
+    Center
+    Right
+    /// The lines start at the same place, and all of them together are centered.
+    CenterGroup
+}
+
+/// A part of an equation. `look` is a place in [[Math.looks]].
+pub enum Item {
+    Run(MathRun)
+    Fraction(Fraction)
+    Scripts(Scripts)
+    Root(Root)
+    Nary(Nary)
+    Fence(Fence)
+    Matrix(Matrix)
+    /// Lines of equations below each other, `m:eqArr`. `&` in them is where they line up.
+    Stack(Stack)
+    Accent(Accent)
+    /// A line above or below.
+    Bar(Bar)
+    Boxed(Boxed)
+    Frame(Frame)
+    /// A name such as `sin` with what it's applied to.
+    Function(Function)
+    /// Something small below or above something else.
+    Limit(Limit)
+    /// A brace or arrow above or below that's as wide as the rest.
+    Group(Group)
+    Phantom(Phantom)
+    /// Something in bigger or smaller letters, by steps from normal to script and to script of scripts.
+    Sized(Sized)
+    Mark(Mark)
+}
+
+/// A place in an equation, which draws nothing.
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    /// The next one of these in the lines below goes to the same place.
+    Align
+    /// A new line. Only at the top of an equation.
+    Break
+}
+
+pub struct MathRun { pub text: str, pub letters: Letters = Letters {}, pub look: u32 = 0 }
+
+/// How the letters of a run look.
+@derive(Copy, Eq, Show)
+pub struct Letters {
+    pub alphabet: Alphabet = .Roman
+    pub shape: Shape = .Italic
+    /// Whether it's a text like any other, without the spaces and looks of equations.
+    pub is_text: bool = false
+    /// Whether signs in it are nothing but letters, without space around them.
+    pub is_literal: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alphabet { Roman, Script, Fraktur, DoubleStruck, SansSerif, Monospace }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Plain, Bold, Italic, BoldItalic }
+
+pub struct Fraction { pub kind: FractionKind = .Bar, pub top: Vec<Item> = [], pub bottom: Vec<Item> = [], pub look: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum FractionKind {
+    Bar
+    /// The top is higher, and a slanted line goes between.
+    Skewed
+    /// In a line, with a slash.
+    Linear
+    /// Above each other without a line, as in a binomial coefficient.
+    NoBar
+}
+
+pub struct Scripts {
+    pub base: Vec<Item> = []
+    pub below: Option<Vec<Item>> = .None
+    pub above: Option<Vec<Item>> = .None
+    pub side: ScriptSide = .After
+    pub look: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScriptSide { After, Before }
+
+pub struct Root { pub degree: Vec<Item> = [], pub inner: Vec<Item> = [], pub look: u32 = 0 }
+
+/// A big sign with limits, such as a sum or an integral.
+pub struct Nary {
+    pub sign: str = "∫"
+    /// Whether the sign gets as high as what follows.
+    pub grows: bool = false
+    /// None when the file doesn't say it, and so the settings of the document do.
+    pub limits: Option<LimitPlace> = .None
+    pub below: Option<Vec<Item>> = .None
+    pub above: Option<Vec<Item>> = .None
+    pub inner: Vec<Item> = []
+    pub look: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LimitPlace { UnderOver, Side }
+
+/// Something in brackets, which may have several parts.
+pub struct Fence {
+    /// Empty for none.
+    pub open: str = "("
+    pub close: str = ")"
+    pub separator: str = "|"
+    pub grows: bool = true
+    /// Whether the brackets are as high above the middle of the line as below it. Otherwise they fit what's inside.
+    pub is_centered: bool = true
+    pub parts: Vec<Vec<Item>> = []
+    pub look: u32 = 0
+}
+
+pub struct Matrix {
+    pub rows: Vec<Vec<Vec<Item>>> = []
+    /// How the cells of each column are placed. The last one is for further columns.
+    pub places: Vec<CellPlace> = []
+    pub at: Upright = .Center
+    pub column_gap: Gap = .Normal(1.0)
+    pub row_gap: Gap = .Normal(1.0)
+    pub look: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellPlace { Left, Center, Right }
+
+/// Which line of something high is on the line of the text around it.
+@derive(Copy, Eq, Show)
+pub enum Upright { Top, Center, Bottom }
+
+/// Space between lines or columns.
+@derive(Copy, Eq, Show)
+pub enum Gap {
+    /// Times what is usual.
+    Normal(f64)
+    /// In points.
+    Points(f64)
+}
+
+pub struct Stack { pub rows: Vec<Vec<Item>> = [], pub at: Upright = .Center, pub row_gap: Gap = .Normal(1.0), pub look: u32 = 0 }
+
+pub struct Accent { pub sign: str = "\u{302}", pub inner: Vec<Item> = [], pub look: u32 = 0 }
+
+pub struct Bar { pub side: Side = .Below, pub inner: Vec<Item> = [], pub look: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Above, Below }
+
+pub struct Boxed {
+    /// Whether it gets the space around it that an operator has.
+    pub is_operator: bool = false
+    /// Whether a line may end before it.
+    pub may_break: bool = false
+    pub inner: Vec<Item> = []
+    pub look: u32 = 0
+}
+
+/// A box with lines around it, or lines through it.
+pub struct Frame { pub lines: FrameLines = FrameLines {}, pub inner: Vec<Item> = [], pub look: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct FrameLines {
+    pub top: bool = true
+    pub bottom: bool = true
+    pub left: bool = true
+    pub right: bool = true
+    pub across: bool = false
+    pub down: bool = false
+    /// From the bottom left to the top right.
+    pub rising: bool = false
+    /// From the top left to the bottom right.
+    pub falling: bool = false
+}
+
+pub struct Function { pub name: Vec<Item> = [], pub inner: Vec<Item> = [], pub look: u32 = 0 }
+
+pub struct Limit { pub side: Side = .Below, pub base: Vec<Item> = [], pub limit: Vec<Item> = [], pub look: u32 = 0 }
+
+pub struct Group {
+    pub sign: str = "⏟"
+    pub side: Side = .Below
+    /// Whether the line of the text goes through what is on top of the two, which is how Office does it when nothing is said.
+    pub at: Upright = .Top
+    pub inner: Vec<Item> = []
+    pub look: u32 = 0
+}
+
+pub struct Phantom {
+    pub is_shown: bool = true
+    pub no_width: bool = false
+    pub no_height: bool = false
+    pub no_depth: bool = false
+    pub inner: Vec<Item> = []
+    pub look: u32 = 0
+}
+
+pub struct Sized { pub steps: i32, pub inner: Vec<Item> = [] }
+
+/// Whether nothing is in it.
+pub fn Math.is_empty(m: Math) -> bool {
+    for line in m.lines { if !line.items.is_empty() { return false } }
+    true
+}
+
+/// A run with one look of letters.
+fn run_of(text: str, shape: Shape) -> Item { .Run(MathRun { text: text.clone(), letters: Letters { shape } }) }

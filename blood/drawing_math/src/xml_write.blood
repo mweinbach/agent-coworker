@@ -1,0 +1,339 @@
+// The parts of an equation as Office Math.
+
+namespace drawing_math
+
+/// Which program the XML is for. Word has its own letters in equations and slants them, and PowerPoint has those that Unicode
+/// has for them.
+@derive(Copy, Eq, Show)
+pub enum Flavor { Word, Slide }
+
+/// What the runs of an equation look like, as XML that is put into the `w:rPr` or `a:rPr` of each.
+pub struct XmlLook {
+    pub flavor: Flavor = .Word
+    pub font: str = "Cambria Math"
+    /// Attributes for `a:rPr` with a space before each, such as ` lang="en-US" sz="1800"`.
+    pub attributes: str = ""
+    /// Elements before the font, such as `a:solidFill` of slides.
+    pub before_font: str = ""
+    /// Elements after the font, such as `w:color` and `w:sz` of Word.
+    pub after_font: str = ""
+}
+
+pub const MATH_NAMESPACE: str = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+/// An equation as `m:oMathPara` when it's one of its own, and as one `m:oMath` otherwise. The element says what `m` stands
+/// for, and the file has to say it for `w` or `a`.
+pub fn Math.to_xml(m: Math, look: XmlLook) -> str {
+    let w = XmlWriter { look: look.clone() }
+    let space = " xmlns:m=\"$MATH_NAMESPACE\""
+    if m.is_display {
+        w.out.push("<m:oMathPara$space>")
+        let place = match m.place { .Some(p) => match p { .Left => "left", .Right => "right", .Center => "center", .CenterGroup => "centerGroup" }, .None => "" }
+        if place != "" { w.out.push("<m:oMathParaPr><m:jc m:val=\"$place\"/></m:oMathParaPr>") }
+    } else { w.out.push("<m:oMath$space>") }
+    let is_first = true
+    for line in m.lines {
+        if !is_first {
+            // A new line of the same equation, and of a paragraph of equations.
+            if m.is_display && line.start == .New { w.out.push("</m:oMath>") } else { w.out.push(match look.flavor { .Word => "<m:r><w:br/></m:r>", .Slide => "<m:r><m:t>\n</m:t></m:r>" }) }
+        }
+        if m.is_display && (is_first || line.start == .New) { w.out.push("<m:oMath>") }
+        is_first = false
+        w.items(line.items)
+    }
+    w.out.push(if m.is_display { "</m:oMath></m:oMathPara>" } else { "</m:oMath>" })
+    w.out
+}
+
+/// The parts of an equation as they are inside of `m:oMath`, without that.
+pub fn Math.to_inner_xml(m: Math, look: XmlLook) -> str {
+    let w = XmlWriter { look: look.clone() }
+    for line in m.lines { w.items(line.items) }
+    w.out
+}
+
+struct XmlWriter { look: XmlLook, out: str = "" }
+
+fn escaped(text: str) -> str { office_files.escape(text, .Word) }
+
+fn quoted(text: str) -> str { office_files.escape_attribute(text, .Word) }
+
+fn XmlWriter.setting(mut w: XmlWriter, name: str, value: str) { w.out.push("<m:$name m:val=\"${quoted(value)}\"/>") }
+
+fn XmlWriter.on(mut w: XmlWriter, name: str) { w.out.push("<m:$name m:val=\"1\"/>") }
+
+/// How letters look, for a run or the settings of a part.
+fn XmlWriter.props(mut w: XmlWriter, letters: Letters) {
+    let l = w.look
+    let bold = is_bold(letters.shape)
+    let italic = is_italic(letters.shape)
+    match l.flavor {
+        .Word => {
+            // A text in an equation has the font of the text around it.
+            let font = if letters.is_text { "" } else { "<w:rFonts w:ascii=\"${quoted(l.font)}\" w:hAnsi=\"${quoted(l.font)}\"/>" }
+            w.out.push("<w:rPr>$font${if bold { "<w:b/>" } else { "" }}${if italic { "<w:i/>" } else { "" }}${l.after_font}</w:rPr>")
+        }
+        .Slide => {
+            let font = if letters.is_text { "" } else { "<a:latin typeface=\"${quoted(l.font)}\"/>" }
+            w.out.push("<a:rPr${l.attributes} b=\"${if bold { "1" } else { "0" }}\" i=\"${if italic { "1" } else { "0" }}\">${l.before_font}$font${l.after_font}</a:rPr>")
+        }
+    }
+}
+
+/// The end of the settings of a part.
+fn XmlWriter.control(mut w: XmlWriter) {
+    w.out.push("<m:ctrlPr>")
+    w.props(Letters {})
+    w.out.push("</m:ctrlPr>")
+}
+
+fn XmlWriter.part(mut w: XmlWriter, name: str, items: [Item]) {
+    if items.len == 1 { if items[0] is .Sized(o) {
+        w.out.push("<m:$name><m:argPr><m:argSz m:val=\"${o.steps}\"/></m:argPr>")
+        w.items(o.inner)
+        w.out.push("</m:$name>")
+        return
+    } }
+    w.out.push("<m:$name>")
+    w.items(items)
+    w.out.push("</m:$name>")
+}
+
+fn XmlWriter.items(mut w: XmlWriter, items: [Item]) { for item in items { w.item(item) } }
+
+fn XmlWriter.run(mut w: XmlWriter, text: str, letters: Letters) {
+    w.out.push("<m:r>")
+    if letters.is_text || letters.is_literal || letters.alphabet != .Roman || letters.shape != .Italic {
+        w.out.push("<m:rPr>")
+        if letters.is_literal { w.out.push("<m:lit/>") }
+        if letters.is_text { w.out.push("<m:nor/>") } else {
+            let scr = match letters.alphabet {
+                .Roman => ""
+                .Script => "script"
+                .Fraktur => "fraktur"
+                .DoubleStruck => "double-struck"
+                .SansSerif => "sans-serif"
+                .Monospace => "monospace"
+            }
+            if scr != "" { w.setting("scr", scr) }
+            w.setting("sty", match letters.shape { .Plain => "p", .Bold => "b", .Italic => "i", .BoldItalic => "bi" })
+        }
+        w.out.push("</m:rPr>")
+    }
+    w.props(letters)
+    let shown = ""
+    if w.look.flavor == .Slide && !letters.is_text { for c in text.chars() { push_char(mut shown, letter_for(c, letters)) } } else { shown = text.clone() }
+    w.out.push("<m:t${if shown.starts_with(" ") || shown.ends_with(" ") { " xml:space=\"preserve\"" } else { "" }}>${escaped(shown)}</m:t></m:r>")
+}
+
+fn XmlWriter.gap(mut w: XmlWriter, gap: Gap, rule: str, size: str) {
+    match gap {
+        .Normal(times) => if times == 1.5 { w.setting(rule, "1") } else if times == 2.0 { w.setting(rule, "2") } else if times != 1.0 {
+            w.setting(rule, "4")
+            w.setting(size, "${std.f64.round(times * 2.0).to_i64()}")
+        }
+        .Points(points) => {
+            w.setting(rule, "3")
+            w.setting(size, "${std.f64.round(points * 20.0).to_i64()}")
+        }
+    }
+}
+
+fn upright_name(at: Upright) -> str { match at { .Top => "top", .Center => "center", .Bottom => "bot" } }
+
+fn XmlWriter.item(mut w: XmlWriter, item: Item) {
+    match item {
+        .Run(run) => w.run(run.text, run.letters)
+        .Fraction(f) => {
+            w.out.push("<m:f><m:fPr>")
+            let kind = match f.kind { .Bar => "", .Skewed => "skw", .Linear => "lin", .NoBar => "noBar" }
+            if kind != "" { w.setting("type", kind) }
+            w.control()
+            w.out.push("</m:fPr>")
+            w.part("num", f.top)
+            w.part("den", f.bottom)
+            w.out.push("</m:f>")
+        }
+        .Scripts(o) => {
+            let name = if o.side == .Before { "sPre" } else if o.below.is_some() && o.above.is_some() { "sSubSup" } else if o.below.is_some() { "sSub" } else { "sSup" }
+            w.out.push("<m:$name><m:${name}Pr>")
+            w.control()
+            w.out.push("</m:${name}Pr>")
+            if o.side == .After { w.part("e", o.base) }
+            if o.below is .Some(items) { w.part("sub", items) } else if o.side == .Before { w.part("sub", []) }
+            if o.above is .Some(items) { w.part("sup", items) } else if o.below.is_none() || o.side == .Before { w.part("sup", []) }
+            if o.side == .Before { w.part("e", o.base) }
+            w.out.push("</m:$name>")
+        }
+        .Root(o) => {
+            w.out.push("<m:rad><m:radPr>")
+            if o.degree.is_empty() { w.on("degHide") }
+            w.control()
+            w.out.push("</m:radPr>")
+            w.part("deg", o.degree)
+            w.part("e", o.inner)
+            w.out.push("</m:rad>")
+        }
+        .Nary(n) => {
+            w.out.push("<m:nary><m:naryPr>")
+            if n.sign != "∫" { w.setting("chr", n.sign) }
+            if n.limits is .Some(place) { w.setting("limLoc", if place == .UnderOver { "undOvr" } else { "subSup" }) }
+            if n.grows { w.on("grow") }
+            if n.below.is_none() { w.on("subHide") }
+            if n.above.is_none() { w.on("supHide") }
+            w.control()
+            w.out.push("</m:naryPr>")
+            w.part("sub", n.below ?? [])
+            w.part("sup", n.above ?? [])
+            w.part("e", n.inner)
+            w.out.push("</m:nary>")
+        }
+        .Fence(f) => {
+            w.out.push("<m:d><m:dPr>")
+            if f.open != "(" { w.setting("begChr", f.open) }
+            if f.parts.len() > 1 && f.separator != "|" { w.setting("sepChr", f.separator) }
+            if f.close != ")" { w.setting("endChr", f.close) }
+            if !f.grows { w.setting("grow", "0") }
+            if !f.is_centered { w.setting("shp", "match") }
+            w.control()
+            w.out.push("</m:dPr>")
+            for part in f.parts { w.part("e", part) }
+            if f.parts.is_empty() { w.part("e", []) }
+            w.out.push("</m:d>")
+        }
+        .Matrix(m) => w.matrix(m)
+        .Stack(o) => {
+            w.out.push("<m:eqArr><m:eqArrPr>")
+            if o.at != .Center { w.setting("baseJc", upright_name(o.at)) }
+            w.gap(o.row_gap, "rSpRule", "rSp")
+            w.control()
+            w.out.push("</m:eqArrPr>")
+            for row in o.rows { w.part("e", row) }
+            if o.rows.is_empty() { w.part("e", []) }
+            w.out.push("</m:eqArr>")
+        }
+        .Accent(a) => {
+            w.out.push("<m:acc><m:accPr>")
+            if a.sign != "\u{302}" { w.setting("chr", a.sign) }
+            w.control()
+            w.out.push("</m:accPr>")
+            w.part("e", a.inner)
+            w.out.push("</m:acc>")
+        }
+        .Bar(b) => {
+            w.out.push("<m:bar><m:barPr>")
+            if b.side == .Above { w.setting("pos", "top") }
+            w.control()
+            w.out.push("</m:barPr>")
+            w.part("e", b.inner)
+            w.out.push("</m:bar>")
+        }
+        .Boxed(b) => {
+            w.out.push("<m:box><m:boxPr>")
+            if b.is_operator { w.on("opEmu") }
+            if b.may_break { w.out.push("<m:brk/>") }
+            w.control()
+            w.out.push("</m:boxPr>")
+            w.part("e", b.inner)
+            w.out.push("</m:box>")
+        }
+        .Frame(f) => {
+            w.out.push("<m:borderBox><m:borderBoxPr>")
+            let l = f.lines
+            if !l.top { w.on("hideTop") }
+            if !l.bottom { w.on("hideBot") }
+            if !l.left { w.on("hideLeft") }
+            if !l.right { w.on("hideRight") }
+            if l.across { w.on("strikeH") }
+            if l.down { w.on("strikeV") }
+            if l.rising { w.on("strikeBLTR") }
+            if l.falling { w.on("strikeTLBR") }
+            w.control()
+            w.out.push("</m:borderBoxPr>")
+            w.part("e", f.inner)
+            w.out.push("</m:borderBox>")
+        }
+        .Function(f) => {
+            w.out.push("<m:func><m:funcPr>")
+            w.control()
+            w.out.push("</m:funcPr>")
+            w.part("fName", f.name)
+            w.part("e", f.inner)
+            w.out.push("</m:func>")
+        }
+        .Limit(l) => {
+            let name = if l.side == .Above { "limUpp" } else { "limLow" }
+            w.out.push("<m:$name><m:${name}Pr>")
+            w.control()
+            w.out.push("</m:${name}Pr>")
+            w.part("e", l.base)
+            w.part("lim", l.limit)
+            w.out.push("</m:$name>")
+        }
+        .Group(g) => {
+            w.out.push("<m:groupChr><m:groupChrPr>")
+            if g.sign != "⏟" { w.setting("chr", g.sign) }
+            if g.side == .Above { w.setting("pos", "top") }
+            if g.at != .Top { w.setting("vertJc", "bot") }
+            w.control()
+            w.out.push("</m:groupChrPr>")
+            w.part("e", g.inner)
+            w.out.push("</m:groupChr>")
+        }
+        .Phantom(p) => {
+            w.out.push("<m:phant><m:phantPr>")
+            if !p.is_shown { w.setting("show", "0") }
+            if p.no_width { w.on("zeroWid") }
+            if p.no_height { w.on("zeroAsc") }
+            if p.no_depth { w.on("zeroDesc") }
+            w.control()
+            w.out.push("</m:phantPr>")
+            w.part("e", p.inner)
+            w.out.push("</m:phant>")
+        }
+        // Only a part of something has a size of its own, so it gets a box around it.
+        .Sized(o) => {
+            w.out.push("<m:box><m:boxPr>")
+            w.control()
+            w.out.push("</m:boxPr><m:e><m:argPr><m:argSz m:val=\"${o.steps}\"/></m:argPr>")
+            w.items(o.inner)
+            w.out.push("</m:e></m:box>")
+        }
+        .Mark(m) => if m == .Align { w.run("&", Letters {}) }
+    }
+}
+
+fn XmlWriter.matrix(mut w: XmlWriter, m: Matrix) {
+    w.out.push("<m:m><m:mPr>")
+    if m.at != .Center { w.setting("baseJc", upright_name(m.at)) }
+    w.on("plcHide")
+    w.gap(m.row_gap, "rSpRule", "rSp")
+    w.gap(m.column_gap, "cGpRule", "cGp")
+    let columns: u64 = 1
+    for row in m.rows { columns = std.num.max(columns, row.len()) }
+    w.out.push("<m:mcs>")
+    let i: u64 = 0
+    while i < columns {
+        let place = m.place_of(i)
+        let end = i + 1
+        while end < columns && m.place_of(end) == place { end += 1 }
+        w.out.push("<m:mc><m:mcPr><m:count m:val=\"${end - i}\"/><m:mcJc m:val=\"${match place { .Left => "left", .Center => "center", .Right => "right" }}\"/></m:mcPr></m:mc>")
+        i = end
+    }
+    w.out.push("</m:mcs>")
+    w.control()
+    w.out.push("</m:mPr>")
+    // Every row has as many cells.
+    for row in m.rows {
+        w.out.push("<m:mr>")
+        for j in 0..columns { if j < row.len() { w.part("e", row[j]) } else { w.part("e", []) } }
+        w.out.push("</m:mr>")
+    }
+    if m.rows.is_empty() { w.out.push("<m:mr><m:e/></m:mr>") }
+    w.out.push("</m:m>")
+}
+
+fn Matrix.place_of(m: Matrix, column: u64) -> CellPlace {
+    if m.places.is_empty() { return .Center }
+    m.places[std.num.min(column, m.places.len() - 1)]
+}

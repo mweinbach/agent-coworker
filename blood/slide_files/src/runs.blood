@@ -41,11 +41,10 @@ pub fn RunProps.style(p: RunProps, scheme: Scheme, scale: f64) -> RunStyle {
 @derive(Copy, Eq, Show)
 pub struct Fields { pub slide_number: Option<u64> = .None }
 
-/// A piece of text in one style. `\n` in it is a new line.
-@derive(Eq, Show)
-pub struct Run { pub text: str, pub style: RunStyle }
+/// A piece of text in one style. `\n` in it is a new line. For an equation, the text is only for those who can't draw it.
+pub struct Run { pub text: str, pub style: RunStyle, pub equation: Option<Equation> = .None }
 
-/// The pieces of a paragraph as they show, with capitals, fields, links and equations as text.
+/// The pieces of a paragraph as they show, with capitals, fields, links and equations.
 pub fn read_runs(r: Reading, mut notes: Remarks, paragraph: Element, base: RunProps, scale: f64, fields: Fields) -> Vec<Run> {
     let out: Vec<Run> = []
     let next = paragraph.first()
@@ -57,9 +56,9 @@ pub fn read_runs(r: Reading, mut notes: Remarks, paragraph: Element, base: RunPr
 }
 
 fn read_run(r: Reading, mut notes: Remarks, e: Element, base: RunProps, scale: f64, fields: Fields, mut out: Vec<Run>) {
-    if equation_text(e) is .Some(equation) {
-        notes.add("Equations are drawn as plain text.")
-        if equation != "" { out.push(Run { text: equation, style: base.style(r.chain.scheme, scale) }) }
+    if equation_of(e) is .Some(place) {
+        let equation = read_equation(r, mut notes, place, base, scale)
+        if !equation.math.is_empty() { out.push(Run { text: equation.math.to_text(), style: base.style(r.chain.scheme, scale), equation: .Some(equation) }) }
         return
     }
     let text = if e.is("br") { "\n" } else if e.is("fld") && fields.slide_number.is_some() && e.attr_is("type", "slidenum") {
@@ -94,16 +93,6 @@ fn read_run(r: Reading, mut notes: Remarks, e: Element, base: RunProps, scale: f
 fn run_text(e: Element) -> str {
     let .Some(text) = e.child("t") else { return "" }
     text.text()
-}
-
-/// The letters and signs of an equation in their order. It is in an `a14:m`, or in the first of several versions.
-fn equation_text(e: Element) -> Option<str> {
-    if !e.is("m") && !e.is("AlternateContent") { return .None }
-    if e.find("oMath").is_none() && e.find("oMathPara").is_none() { return .None }
-    let out = ""
-    let place = if e.is("m") { e } else if e.child("Choice") is .Some(choice) { choice } else { return .Some(out) }
-    for id in place.tree.find_all(place.id, "t") { if place.tree.full_name(id) == "m:t" { out.push(place.tree.all_text(id)) } }
-    .Some(out)
 }
 
 fn capitals(text: str) -> str { std.text.upper(if text.contains("ß") { text.replace("ß", "SS") } else { text.clone() }) }

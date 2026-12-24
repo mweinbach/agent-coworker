@@ -1,0 +1,520 @@
+// Office Math to the parts of an equation.
+
+namespace drawing_math
+
+/// What is nested deeper is read as plain letters. Office itself gets to about 40.
+pub const MAX_DEPTH: u64 = 48
+
+/// Columns of a matrix whose place is noted.
+priv const MAX_COLUMNS: u64 = 256
+
+struct Reader {
+    /// What the names of Office Math start with in this file, such as `m:`.
+    prefix: str
+    looks: Vec<Option<office_files.NodeId>>
+    known: std.BTreeMap<str, u32>
+}
+
+/// Reads an `m:oMath` or `m:oMathPara`, or an element with some in it, such as the `a14:m` of slides.
+pub fn read(x: office_files.Xml, node: office_files.NodeId) -> Math {
+    let out = Math { lines: [], looks: [.None] }
+    let top = first_math(x, node)
+    let full: view str = x.full_name(top ?? node)
+    let r = Reader { prefix: "${full[0..full.len() - x.local(top ?? node).len()]}", looks: [.None], known: std.BTreeMap.new() }
+    if top is .Some(at) {
+        if x.local(at) == "oMathPara" {
+            out.is_display = true
+            if r.part(x, at, "oMathParaPr") is .Some(pr) { if r.value(x, pr, "jc") is .Some(jc) { out.place = place_of(jc) } }
+            for one in r.parts(x, at, "oMath") { r.read_line(x, one, mut out.lines) }
+        } else if x.local(at) == "oMath" {
+            r.read_line(x, at, mut out.lines)
+        }
+    }
+    if out.lines.is_empty() { out.lines.push(Line {}) }
+    let Reader { looks, .. } = move r
+    out.looks = move looks
+    out
+}
+
+/// Whether an element is an equation, or a wrapper that has one right inside of it.
+fn first_math(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at: Option<office_files.NodeId> = .Some(node)
+    while at is .Some(id) {
+        if x.is_element(id) { match x.local(id) { "oMath" | "oMathPara" => return at, _ => {} } }
+        at = x.next_inside(node, id)
+    }
+    .None
+}
+
+fn place_of(jc: str) -> Option<Place> {
+    match jc {
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "center" => .Some(.Center)
+        "centerGroup" => .Some(.CenterGroup)
+        _ => .None
+    }
+}
+
+fn Reader.read_line(mut r: Reader, x: office_files.Xml, node: office_files.NodeId, mut out: Vec<Line>) {
+    let line = Line {}
+    let start: LineStart = .New
+    let items = r.items(x, node, 0)
+    for item in move items {
+        if item is .Mark(.Break) {
+            out.push(Line { items: std.mem.replace(mut line.items, []), start })
+            start = .Break
+            continue
+        }
+        line.items.push(move item)
+    }
+    out.push(Line { items: move line.items, start })
+}
+
+/// Whether an element is one of Office Math, and so not `w:rPr` when it's asked for as `rPr`.
+fn Reader.is_math(r: Reader, x: office_files.Xml, id: office_files.NodeId) -> bool {
+    let full: view str = x.full_name(id)
+    full.len() == r.prefix.len() + x.local(id).len() && full.starts_with(r.prefix)
+}
+
+fn Reader.part(r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    let next = x.first_element(id)
+    while next is .Some(e) {
+        if x.local(e) == name && r.is_math(x, e) { return next }
+        next = x.next_element(e)
+    }
+    .None
+}
+
+fn Reader.parts(r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next = x.first_element(id)
+    while next is .Some(e) {
+        if x.local(e) == name && r.is_math(x, e) { out.push(e) }
+        next = x.next_element(e)
+    }
+    out
+}
+
+/// The `val` of an element.
+fn Reader.own_value(r: Reader, x: office_files.Xml, id: office_files.NodeId) -> Option<str> {
+    if x.attr(id, "val") is .Some(value) { return .Some(value) }
+    x.attr(id, "${r.prefix}val")
+}
+
+fn Reader.value(r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> { r.own_value(x, r.part(x, id, name)?) }
+
+/// A setting that is on when its element is there and doesn't say otherwise. None without the element.
+fn Reader.flag(r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<bool> {
+    let e = r.part(x, id, name)?
+    let .Some(value) = r.own_value(x, e) else { return .Some(true) }
+    .Some(office_files.flag_of(value) ?? true)
+}
+
+fn Reader.whole(r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<i64> {
+    let text = r.value(x, id, name)?
+    try { .Some(std.num.parse_i64(text.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The place in [[Math.looks]] of what is said about a run.
+fn Reader.look(mut r: Reader, x: office_files.Xml, id: office_files.NodeId) -> u32 {
+    let next = x.first_element(id)
+    while next is .Some(e) {
+        if x.local(e) == "rPr" && !r.is_math(x, e) {
+            let key = x.outer(e)
+            if r.known.get_cloned(key) is .Some(known) { return known }
+            let at = r.looks.len().to_u32()
+            r.looks.push(.Some(e))
+            r.known.insert(key, at)
+            return at
+        }
+        next = x.next_element(e)
+    }
+    0
+}
+
+/// The look that the settings of a part have.
+fn Reader.part_look(mut r: Reader, x: office_files.Xml, settings: Option<office_files.NodeId>) -> u32 {
+    let .Some(pr) = settings else { return 0 }
+    match r.part(x, pr, "ctrlPr") { .Some(control) => r.look(x, control), .None => 0 }
+}
+
+/// An argument such as `m:e`.
+fn Reader.argument(mut r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str, depth: u64) -> Vec<Item> {
+    match r.part(x, id, name) { .Some(part) => r.sized(x, part, depth), .None => [] }
+}
+
+fn Reader.arguments(mut r: Reader, x: office_files.Xml, id: office_files.NodeId, name: str, depth: u64) -> Vec<Vec<Item>> {
+    let out: Vec<Vec<Item>> = []
+    for part in r.parts(x, id, name) { out.push(r.sized(x, part, depth)) }
+    out
+}
+
+fn Reader.sized(mut r: Reader, x: office_files.Xml, part: office_files.NodeId, depth: u64) -> Vec<Item> {
+    let inner = r.items(x, part, depth + 1)
+    if r.part(x, part, "argPr") is .Some(pr) {
+        if r.whole(x, pr, "argSz") is .Some(steps) {
+            if steps != 0 { return [.Sized(Sized { steps: std.num.clamp(steps, -2, 2).to_i32(), inner })] }
+        }
+    }
+    inner
+}
+
+fn Reader.items(mut r: Reader, x: office_files.Xml, id: office_files.NodeId, depth: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if depth > MAX_DEPTH {
+        let text = r.letters_in(x, id)
+        if text != "" { out.push(.Run(MathRun { text })) }
+        return out
+    }
+    r.read_items(x, id, depth, mut out)
+    out
+}
+
+/// The letters of what is too deep.
+fn Reader.letters_in(r: Reader, x: office_files.Xml, top: office_files.NodeId) -> str {
+    let out = ""
+    let at: Option<office_files.NodeId> = .Some(top)
+    while at is .Some(id) {
+        if x.is_element(id) { if x.local(id) == "t" { out.push(x.text(id)) } }
+        at = x.next_inside(top, id)
+    }
+    out
+}
+
+fn Reader.read_items(mut r: Reader, x: office_files.Xml, id: office_files.NodeId, depth: u64, mut out: Vec<Item>) {
+    let next = x.first_element(id)
+    while next is .Some(e) {
+        if r.is_math(x, e) { r.read_math(x, e, depth, mut out) } else { r.read_other(x, e, depth, mut out) }
+        next = x.next_element(e)
+    }
+}
+
+/// What isn't Office Math but may stand in it: tracked changes, fields, links and runs of the document.
+fn Reader.read_other(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, mut out: Vec<Item>) {
+    match x.local(e) {
+        "r" => r.read_run(x, e, mut out)
+        "br" => out.push(.Mark(.Break))
+        "del" | "moveFrom" | "rPr" | "sdtPr" | "sdtEndPr" => {}
+        "ins" | "moveTo" | "smartTag" | "customXml" | "hyperlink" | "sdt" | "sdtContent" | "fldSimple" | "dir" | "bdo" => {
+            for item in move r.items(x, e, depth + 1) { out.push(move item) }
+        }
+        "AlternateContent" => {
+            let first = x.first_element(e)
+            if first is .Some(choice) { for item in move r.items(x, choice, depth + 1) { out.push(move item) } }
+        }
+        _ => {}
+    }
+}
+
+fn Reader.read_run(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, mut out: Vec<Item>) {
+    let look = r.look(x, e)
+    let letters = Letters {}
+    if !r.is_math(x, e) { letters.is_text = true }
+    if r.part(x, e, "rPr") is .Some(pr) {
+        letters.is_text = r.flag(x, pr, "nor") ?? false
+        letters.is_literal = r.flag(x, pr, "lit") ?? false
+        letters.alphabet = match r.value(x, pr, "scr") ?? "" {
+            "script" => .Script
+            "fraktur" => .Fraktur
+            "double-struck" => .DoubleStruck
+            "sans-serif" => .SansSerif
+            "monospace" => .Monospace
+            _ => .Roman
+        }
+        letters.shape = match r.value(x, pr, "sty") ?? "" {
+            "p" => .Plain
+            "b" => .Bold
+            "bi" => .BoldItalic
+            _ => .Italic
+        }
+        if r.part(x, pr, "brk").is_some() { out.push(.Mark(.Break)) }
+        if r.flag(x, pr, "aln") ?? false { out.push(.Mark(.Align)) }
+    }
+    let text = ""
+    let next = x.first_element(e)
+    while next is .Some(part) {
+        match x.local(part) {
+            "t" => text.push(x.text(part))
+            "tab" => text.push(" ")
+            "noBreakHyphen" | "softHyphen" => text.push("-")
+            "sym" => text.push(symbol_of(x, part))
+            "br" | "cr" => {
+                push_run(mut out, std.mem.replace(mut text, ""), letters, look)
+                out.push(.Mark(.Break))
+            }
+            _ => {}
+        }
+        next = x.next_element(part)
+    }
+    push_run(mut out, move text, letters, look)
+}
+
+/// The character of a `w:sym`.
+fn symbol_of(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let .Some(hex) = x.attr(id, "char") else { return "" }
+    let code: u32 = 0
+    if hex.len() > 6 { return "" }
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return "" }
+        code = code * 16 + digit.to_u32()
+    }
+    let out = ""
+    push_char(mut out, code)
+    out
+}
+
+/// Adds a character by its number, if it is one.
+fn push_char(mut out: str, code: u32) {
+    if code == 0 { return }
+    if std.text.Char.check(code) is .Some(c) { out.push_char(c) }
+}
+
+fn push_run(mut out: Vec<Item>, move text: str, letters: Letters, look: u32) {
+    if text == "" { return }
+    if !text.contains("\n") && !text.contains("\u{b}") {
+        out.push(.Run(MathRun { text, letters, look }))
+        return
+    }
+    let is_first = true
+    for line in text.replace("\u{b}", "\n").split("\n") {
+        if !is_first { out.push(.Mark(.Break)) }
+        is_first = false
+        if line != "" { out.push(.Run(MathRun { text: line.clone(), letters, look })) }
+    }
+}
+
+fn Reader.read_math(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, mut out: Vec<Item>) {
+    match x.local(e) {
+        "r" => r.read_run(x, e, mut out)
+        "f" => {
+            let pr = r.part(x, e, "fPr")
+            let kind: FractionKind = match r.optional(x, pr, "type") ?? "" { "skw" => .Skewed, "lin" => .Linear, "noBar" => .NoBar, _ => .Bar }
+            out.push(.Fraction(Fraction { kind, top: r.argument(x, e, "num", depth), bottom: r.argument(x, e, "den", depth), look: r.part_look(x, pr) }))
+        }
+        "sSup" => r.read_scripts(x, e, depth, "sSupPr", .After, mut out)
+        "sSub" => r.read_scripts(x, e, depth, "sSubPr", .After, mut out)
+        "sSubSup" => r.read_scripts(x, e, depth, "sSubSupPr", .After, mut out)
+        "sPre" => r.read_scripts(x, e, depth, "sPrePr", .Before, mut out)
+        "rad" => {
+            let pr = r.part(x, e, "radPr")
+            let degree = if r.optional_flag(x, pr, "degHide") ?? false { [] } else { r.argument(x, e, "deg", depth) }
+            out.push(.Root(Root { degree, inner: r.argument(x, e, "e", depth), look: r.part_look(x, pr) }))
+        }
+        "nary" => r.read_nary(x, e, depth, mut out)
+        "d" => {
+            let pr = r.part(x, e, "dPr")
+            out.push(.Fence(Fence {
+                open: r.optional(x, pr, "begChr") ?? "("
+                close: r.optional(x, pr, "endChr") ?? ")"
+                separator: r.optional(x, pr, "sepChr") ?? "|"
+                grows: r.optional_flag(x, pr, "grow") ?? true
+                is_centered: (r.optional(x, pr, "shp") ?? "centered") != "match"
+                parts: r.arguments(x, e, "e", depth)
+                look: r.part_look(x, pr)
+            }))
+        }
+        "m" => r.read_matrix(x, e, depth, mut out)
+        "eqArr" => {
+            let pr = r.part(x, e, "eqArrPr")
+            let rows: Vec<Vec<Item>> = []
+            for row in move r.arguments(x, e, "e", depth) { rows.push(with_marks(move row)) }
+            let row_gap = r.gap(x, pr, "rSpRule", "rSp")
+            out.push(.Stack(Stack { rows, at: r.upright(x, pr, "baseJc", .Center), row_gap, look: r.part_look(x, pr) }))
+        }
+        "acc" => {
+            let pr = r.part(x, e, "accPr")
+            out.push(.Accent(Accent { sign: r.optional(x, pr, "chr") ?? "\u{302}", inner: r.argument(x, e, "e", depth), look: r.part_look(x, pr) }))
+        }
+        "bar" => {
+            let pr = r.part(x, e, "barPr")
+            out.push(.Bar(Bar { side: r.side(x, pr), inner: r.argument(x, e, "e", depth), look: r.part_look(x, pr) }))
+        }
+        "box" => {
+            let pr = r.part(x, e, "boxPr")
+            if r.optional_flag(x, pr, "aln") ?? false { out.push(.Mark(.Align)) }
+            let may_break = match pr { .Some(p) => r.part(x, p, "brk").is_some(), .None => false }
+            out.push(.Boxed(Boxed { is_operator: r.optional_flag(x, pr, "opEmu") ?? false, may_break, inner: r.argument(x, e, "e", depth), look: r.part_look(x, pr) }))
+        }
+        "borderBox" => {
+            let pr = r.part(x, e, "borderBoxPr")
+            let lines = FrameLines {
+                top: !(r.optional_flag(x, pr, "hideTop") ?? false)
+                bottom: !(r.optional_flag(x, pr, "hideBot") ?? false)
+                left: !(r.optional_flag(x, pr, "hideLeft") ?? false)
+                right: !(r.optional_flag(x, pr, "hideRight") ?? false)
+                across: r.optional_flag(x, pr, "strikeH") ?? false
+                down: r.optional_flag(x, pr, "strikeV") ?? false
+                rising: r.optional_flag(x, pr, "strikeBLTR") ?? false
+                falling: r.optional_flag(x, pr, "strikeTLBR") ?? false
+            }
+            out.push(.Frame(Frame { lines, inner: r.argument(x, e, "e", depth), look: r.part_look(x, pr) }))
+        }
+        "func" => {
+            let look = r.part_look(x, r.part(x, e, "funcPr"))
+            out.push(.Function(Function { name: r.argument(x, e, "fName", depth), inner: r.argument(x, e, "e", depth), look }))
+        }
+        "limLow" => r.read_limit(x, e, depth, "limLowPr", .Below, mut out)
+        "limUpp" => r.read_limit(x, e, depth, "limUppPr", .Above, mut out)
+        "groupChr" => {
+            let pr = r.part(x, e, "groupChrPr")
+            out.push(.Group(Group {
+                sign: r.optional(x, pr, "chr") ?? "⏟"
+                side: r.side(x, pr)
+                at: r.upright(x, pr, "vertJc", .Top)
+                inner: r.argument(x, e, "e", depth)
+                look: r.part_look(x, pr)
+            }))
+        }
+        "phant" => {
+            let pr = r.part(x, e, "phantPr")
+            out.push(.Phantom(Phantom {
+                is_shown: r.optional_flag(x, pr, "show") ?? true
+                no_width: r.optional_flag(x, pr, "zeroWid") ?? false
+                no_height: r.optional_flag(x, pr, "zeroAsc") ?? false
+                no_depth: r.optional_flag(x, pr, "zeroDesc") ?? false
+                inner: r.argument(x, e, "e", depth)
+                look: r.part_look(x, pr)
+            }))
+        }
+        // Settings of the part around them.
+        "ctrlPr" | "argPr" | "oMathParaPr" | "rPr" => {}
+        // An equation in an equation, or something that is not known, of which at least the inside is shown.
+        _ => for item in move r.items(x, e, depth + 1) { out.push(move item) }
+    }
+}
+
+fn Reader.optional(r: Reader, x: office_files.Xml, pr: Option<office_files.NodeId>, name: str) -> Option<str> { r.value(x, pr?, name) }
+
+fn Reader.optional_flag(r: Reader, x: office_files.Xml, pr: Option<office_files.NodeId>, name: str) -> Option<bool> { r.flag(x, pr?, name) }
+
+fn Reader.side(r: Reader, x: office_files.Xml, pr: Option<office_files.NodeId>) -> Side {
+    if (r.optional(x, pr, "pos") ?? "bot") == "top" { .Above } else { .Below }
+}
+
+fn Reader.upright(r: Reader, x: office_files.Xml, pr: Option<office_files.NodeId>, name: str, usual: Upright) -> Upright {
+    match r.optional(x, pr, name) ?? "" {
+        "top" => .Top
+        "bot" | "bottom" => .Bottom
+        "center" => .Center
+        _ => usual
+    }
+}
+
+fn Reader.gap(r: Reader, x: office_files.Xml, settings: Option<office_files.NodeId>, rule: str, size: str) -> Gap {
+    let .Some(pr) = settings else { return .Normal(1.0) }
+    let amount = std.num.clamp(r.whole(x, pr, size) ?? 0, 0, 31680).to_f64()
+    match r.whole(x, pr, rule) ?? 0 {
+        1 => .Normal(1.5)
+        2 => .Normal(2.0)
+        3 => .Points(amount / 20.0)
+        4 => .Normal(std.f64.min(amount / 2.0, 20.0))
+        _ => .Normal(1.0)
+    }
+}
+
+fn Reader.read_scripts(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, pr: str, side: ScriptSide, mut out: Vec<Item>) {
+    let look = r.part_look(x, r.part(x, e, pr))
+    let base = r.argument(x, e, "e", depth)
+    let below: Option<Vec<Item>> = if r.part(x, e, "sub").is_some() { .Some(r.argument(x, e, "sub", depth)) } else { .None }
+    let above: Option<Vec<Item>> = if r.part(x, e, "sup").is_some() { .Some(r.argument(x, e, "sup", depth)) } else { .None }
+    out.push(.Scripts(Scripts { base, below, above, side, look }))
+}
+
+fn Reader.read_limit(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, pr: str, side: Side, mut out: Vec<Item>) {
+    let look = r.part_look(x, r.part(x, e, pr))
+    out.push(.Limit(Limit { side, base: r.argument(x, e, "e", depth), limit: r.argument(x, e, "lim", depth), look }))
+}
+
+fn Reader.read_nary(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, mut out: Vec<Item>) {
+    let pr = r.part(x, e, "naryPr")
+    let limits: Option<LimitPlace> = match r.optional(x, pr, "limLoc") ?? "" { "undOvr" => .Some(.UnderOver), "subSup" => .Some(.Side), _ => .None }
+    let below: Option<Vec<Item>> = .None
+    let above: Option<Vec<Item>> = .None
+    if !(r.optional_flag(x, pr, "subHide") ?? false) && r.part(x, e, "sub").is_some() { below = .Some(r.argument(x, e, "sub", depth)) }
+    if !(r.optional_flag(x, pr, "supHide") ?? false) && r.part(x, e, "sup").is_some() { above = .Some(r.argument(x, e, "sup", depth)) }
+    out.push(.Nary(Nary {
+        sign: r.optional(x, pr, "chr") ?? "∫"
+        grows: r.optional_flag(x, pr, "grow") ?? false
+        limits, below, above
+        inner: r.argument(x, e, "e", depth)
+        look: r.part_look(x, pr)
+    }))
+}
+
+fn Reader.read_matrix(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, depth: u64, mut out: Vec<Item>) {
+    let pr = r.part(x, e, "mPr")
+    let m = Matrix { at: r.upright(x, pr, "baseJc", .Center), look: r.part_look(x, pr) }
+    m.row_gap = r.gap(x, pr, "rSpRule", "rSp")
+    m.column_gap = r.gap(x, pr, "cGpRule", "cGp")
+    if pr is .Some(p) {
+        if r.part(x, p, "mcs") is .Some(columns) {
+            for column in r.parts(x, columns, "mc") {
+                let own = r.part(x, column, "mcPr")
+                let place: CellPlace = match r.optional(x, own, "mcJc") ?? "" { "left" => .Left, "right" => .Right, _ => .Center }
+                let count = match own { .Some(o) => r.whole(x, o, "count") ?? 1, .None => 1 }
+                let left = std.num.clamp(count, 1, MAX_COLUMNS.to_i64())
+                while left > 0 && m.places.len() < MAX_COLUMNS {
+                    m.places.push(place)
+                    left -= 1
+                }
+            }
+        }
+    }
+    for row in r.parts(x, e, "mr") { m.rows.push(r.arguments(x, row, "e", depth)) }
+    out.push(.Matrix(move m))
+}
+
+/// The rows of `m:eqArr` line up where they have `&`.
+fn with_marks(move items: Vec<Item>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for item in move items {
+        if item is .Run(run) {
+            if run.text.contains("&") && !run.letters.is_text {
+                let is_first = true
+                for part in run.text.split("&") {
+                    if !is_first { out.push(.Mark(.Align)) }
+                    is_first = false
+                    if part != "" { out.push(.Run(MathRun { text: part.clone(), letters: run.letters, look: run.look })) }
+                }
+                continue
+            }
+        }
+        out.push(move item)
+    }
+    out
+}
+
+/// What a document says about all of its equations, in the `m:mathPr` of its settings.
+pub struct Defaults {
+    pub font: str = "Cambria Math"
+    pub breaks: BreakPlace = .Before
+    pub small_fractions: bool = false
+    pub place: Place = .CenterGroup
+    /// How far lines after the first are moved in, in points.
+    pub wrap_indent: f64 = 72.0
+    /// Where the limits of integrals go when the equation doesn't say it.
+    pub integral_limits: LimitPlace = .Side
+    /// And of sums, products and so on.
+    pub sum_limits: LimitPlace = .UnderOver
+}
+
+/// Where a long equation is split: before a sign such as `=`, after it, or with it in both lines.
+@derive(Copy, Eq, Show)
+pub enum BreakPlace { Before, After, Both }
+
+/// Reads an `m:mathPr`.
+pub fn read_defaults(x: office_files.Xml, node: office_files.NodeId) -> Defaults {
+    let full: view str = x.full_name(node)
+    let r = Reader { prefix: "${full[0..full.len() - x.local(node).len()]}", looks: [], known: std.BTreeMap.new() }
+    let d = Defaults {}
+    if r.value(x, node, "mathFont") is .Some(font) { if font != "" { d.font = font } }
+    d.breaks = match r.value(x, node, "brkBin") ?? "" { "after" => .After, "repeat" => .Both, _ => .Before }
+    d.small_fractions = r.flag(x, node, "smallFrac") ?? false
+    if r.value(x, node, "defJc") is .Some(jc) { if place_of(jc) is .Some(place) { d.place = place } }
+    if r.whole(x, node, "wrapIndent") is .Some(twips) { d.wrap_indent = std.num.clamp(twips, 0, 31680).to_f64() / 20.0 }
+    if r.value(x, node, "intLim") == .Some("undOvr") { d.integral_limits = .UnderOver }
+    if r.value(x, node, "naryLim") == .Some("subSup") { d.sum_limits = .Side }
+    d
+}

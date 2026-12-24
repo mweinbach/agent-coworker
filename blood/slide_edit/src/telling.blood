@@ -1,0 +1,87 @@
+/// What programs that read a deck say, in the words that operations take.
+namespace slide_edit
+
+/// Where the links of a slide, layout or master lead.
+pub struct LinkNames { priv targets: std.BTreeMap<str, str> }
+
+/// The links of a part. `slides` are all slides of the deck.
+pub fn LinkNames.of(package: office_files.Package, part: str, slides: [slide_files.SlideRef]) -> LinkNames {
+    let targets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for own in slide_files.relations_of(package, part) {
+        if own.is("hyperlink") && own.is_external { let _ = targets.insert(own.id.clone(), own.target.clone()) }
+        if !own.is("slide") || own.is_external { continue }
+        for i in 0..slides.len { if slides[i].part == own.path {
+            let _ = targets.insert(own.id.clone(), "slide:${i + 1}")
+            break
+        } }
+    }
+    LinkNames { targets }
+}
+
+/// Where a click leads, as `link` in operations: an address, or such as `slide:3` or `slide:next`. None for what `link` can't say,
+/// such as a program that starts.
+pub fn LinkNames.of_click(n: LinkNames, click: slide_files.Element) -> Option<str> {
+    let action = click.attr("action") ?? ""
+    for (word, jump) in JUMPS { if action == "ppaction://hlinkshowjump?jump=$jump" { return .Some("$word") } }
+    if action != "" && !action.starts_with("ppaction://hlinksldjump") { return .None }
+    n.targets.get_cloned(click.rel_id("id")?)
+}
+
+/// How a picture is cut, as `crop` of `format_shape`: percentages of the sides that are cut. None for a whole picture.
+pub fn crop_json(picture: slide_files.Element) -> Option<std.json.Value> {
+    let own = Crop.of(picture.tree, picture.id)
+    let sides = [own.left, own.top, own.right, own.bottom]
+    let out = Answer {}
+    let is_cut = false
+    for i in 0..4 { if std.f64.abs(sides[i]) >= 0.0005 {
+        is_cut = true
+        out.put(SIDES[i].0, number_value(std.f64.round(sides[i] * 1000.0) / 10.0))
+    } }
+    if is_cut { .Some(out.value()) } else { .None }
+}
+
+/// The masters in the order that PowerPoint shows.
+pub fn masters(deck: slide_files.Deck) -> Vec<str> {
+    let out: Vec<str> = []
+    let links = slide_files.Links.of(deck.package, deck.main)
+    let x: view office_files.Xml = deck.package.trees[deck.main_tree]
+    if x.child(x.root(), "sldMasterIdLst") is .Some(list) { for e in x.elements(list) {
+        let .Some(own) = found_link(links, x.rel_id(e, "id") ?? "") else { continue }
+        if !own.is_external && deck.package.has(own.path) && !out.contains(own.path) { out.push(own.path.clone()) }
+    } }
+    out
+}
+
+/// What operations call a layout or a master, such as `layout:Title Only` or `master`. Empty for other parts.
+pub fn design_name(mut deck: slide_files.Deck, part: str) -> str {
+    let all = masters(deck)
+    for i in 0..all.len() { if all[i] == part { return if all.len() == 1 { "master" } else { "master:${i + 1}" } } }
+    let layouts = deck.layouts()
+    for i in 0..layouts.len() {
+        if layouts[i].part != part { continue }
+        for own in layouts { if same_name(own.name, layouts[i].name) { return if own.part == part { "layout:${own.name}" } else { "layout:${i + 1}" } } }
+    }
+    ""
+}
+
+/// The part of the layout or master that a text such as `layout:Title Only`, `layout:3`, `master` or `master:2` names. None for
+/// other texts.
+pub fn design_part(mut deck: slide_files.Deck, text: str) -> Option<str> fails { office_files.Error } {
+    let word = std.text.ascii_lower_str(text)
+    if word.starts_with("layout:") {
+        let name = text[7..].trim()
+        for own in deck.layouts() { if same_name(own.name, name) { return .Some(own.part.clone()) } }
+        if slide_files_whole(name) is .Some(n) { return .Some(layout_named(mut deck, std.json.Value.from_u64(n))?) }
+        return .Some(layout_named(mut deck, text_value(name))?)
+    }
+    if word != "master" && !word.starts_with("master:") { return .None }
+    let place = if word == "master" { "1" } else { word[7..].trim() }
+    .Some(master_at(deck, place)?)
+}
+
+fn master_at(deck: slide_files.Deck, place: str) -> str fails { office_files.Error } {
+    let all = masters(deck)
+    let n = slide_files_whole(place) ?? 0
+    if n == 0 || n > all.len() { fail error("There is no master '$place'. The deck has ${all.len()}.") }
+    all[n - 1].clone()
+}

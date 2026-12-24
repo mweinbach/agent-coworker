@@ -1,0 +1,92 @@
+namespace slide_edit
+
+fn point_xml(id: str, text: str) -> str { "<dgm:pt modelId=\"$id\"><dgm:prSet phldrT=\"[Text]\" phldr=\"1\"/><dgm:spPr/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"de-DE\" b=\"1\"/><a:t>$text</a:t></a:r></a:p></dgm:t></dgm:pt>" }
+
+fn line_xml(text: str) -> str { "<a:p><a:r><a:rPr sz=\"2000\"/><a:t>$text</a:t></a:r></a:p>" }
+
+fn node_shape(id: str, x: u64, lines: str) -> str {
+    "<dsp:sp modelId=\"$id\"><dsp:nvSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x=\"$x\" y=\"0\"/><a:ext cx=\"2540000\" cy=\"1270000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/>$lines</dsp:txBody></dsp:sp>"
+}
+
+/// Puts a diagram on the first slide as PowerPoint writes it: "Plan", and "Build" with "Fast" below it.
+fn smart_art(mut ed: Editor) fails { office_files.Error } {
+    let owner = part_at(mut ed, 1)?
+    let names = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    let drawing = attach(mut ed, owner, "diagramDrawing", "ppt/diagrams/drawing1.xml", "<dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\" $names><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/>${node_shape("P1", 0, line_xml("Plan"))}${node_shape("P2", 2540000, "${line_xml("Build")}${line_xml("Fast")}")}</dsp:spTree></dsp:drawing>")?
+    let links = "<dgm:cxn modelId=\"c1\" srcId=\"D\" destId=\"B\" srcOrd=\"1\" destOrd=\"0\"/><dgm:cxn modelId=\"c2\" srcId=\"D\" destId=\"A\" srcOrd=\"0\" destOrd=\"0\"/><dgm:cxn modelId=\"c3\" srcId=\"B\" destId=\"C\" srcOrd=\"0\" destOrd=\"0\"/><dgm:cxn modelId=\"c4\" type=\"presOf\" srcId=\"A\" destId=\"P1\" srcOrd=\"0\" destOrd=\"0\"/><dgm:cxn modelId=\"c5\" type=\"presOf\" srcId=\"C\" destId=\"P2\" srcOrd=\"0\" destOrd=\"1\"/><dgm:cxn modelId=\"c6\" type=\"presOf\" srcId=\"B\" destId=\"P2\" srcOrd=\"0\" destOrd=\"0\"/>"
+    let data = attach(mut ed, owner, "diagramData", "ppt/diagrams/data1.xml", "<dgm:dataModel xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" $names><dgm:ptLst><dgm:pt modelId=\"D\" type=\"doc\"/>${point_xml("B", "Build")}${point_xml("A", "Plan")}${point_xml("C", "Fast")}<dgm:pt modelId=\"P1\" type=\"pres\"/><dgm:pt modelId=\"P2\" type=\"pres\"/></dgm:ptLst><dgm:cxnLst>$links</dgm:cxnLst><dgm:bg/><dgm:whole/><dgm:extLst><a:ext uri=\"http://schemas.microsoft.com/office/drawing/2008/diagram\"><dsp:dataModelExt xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\" relId=\"$drawing\" minVer=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"/></a:ext></dgm:extLst></dgm:dataModel>")?
+    let layout = attach(mut ed, owner, "diagramLayout", "ppt/diagrams/layout1.xml", "<x/>")?
+    draw_in(mut ed, 1, holder_xml("50", "Diagram", "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:dm=\"$data\" r:lo=\"$layout\"/></a:graphicData>").replace("cx=\"1270000\"", "cx=\"5080000\""))?
+}
+
+/// The words on a slide as they are drawn.
+fn words_drawn(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let out: Vec<str> = []
+    collect_words(drawn(mut ed, position)?.page.ops, mut out)
+    std.text.join(out, " ")
+}
+
+fn collect_words(ops: [drawing.Op], mut out: Vec<str>) {
+    for op in ops { match op {
+        .Glyphs(run) => out.push(run.text.clone())
+        .Group(group) => collect_words(group.ops, mut out)
+        _ => {}
+    } }
+}
+
+test "the texts of a diagram are read in order, and changed with its drawing" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    assert words_drawn(mut ed, 1)?.contains("Plan Build Fast")
+    let done = edited(mut ed, "[{ 'op': 'set_diagram_text', 'slide': 1, 'shape': '50', 'node': 1, 'text': 'Idea' }]")?
+    assert told(done, "0.nodes") == "['Idea','Build','Fast']" && told(done, "0.drawing") == "updated"
+    assert words_drawn(mut ed, 1)?.contains("Idea Build Fast")
+    let data = ed.deck.package.text("ppt/diagrams/data1.xml")?
+    // The look of the words stays, and the node is no sample anymore.
+    assert data.contains("<a:rPr lang=\"de-DE\" b=\"1\"/><a:t>Idea</a:t>") && count_of(data, "phldr=") == 2
+}
+
+test "a diagram whose new text may not fit is drawn again by PowerPoint" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let done = edited(mut ed, "[{ 'op': 'set_diagram_text', 'slide': 1, 'shape': '50', 'texts': [null, 'Build & test everything', 'Now'] }]")?
+    assert told(done, "0.nodes") == "['Plan','Build & test everything','Now']" && told(done, "0.drawing").starts_with("left out")
+    assert count_parts(ed, "ppt/diagrams/drawing") == 0 && !ed.deck.package.text("ppt/diagrams/data1.xml")?.contains("dataModelExt")
+    // Until then its texts show as a list.
+    let words = words_drawn(mut ed, 1)?
+    assert words.contains("Plan") && words.contains("everything") && words.contains("Now")
+}
+
+test "copies of a diagram change on their own" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let done = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }, { 'op': 'duplicate_shape', 'slide': 1, 'shape': '50' }]")?
+    let twin = told(done, "1.shape")
+    let _ = edited(mut ed, "[{ 'op': 'set_diagram_text', 'slide': 1, 'shape': '$twin', 'node': 3, 'text': 'Slow' }, { 'op': 'set_diagram_text', 'slide': 2, 'shape': '50', 'node': 1, 'text': 'Late' }]")?
+    assert words_drawn(mut ed, 1)?.contains("Plan Build Fast Plan Build Slow")
+    assert words_drawn(mut ed, 2)?.contains("Late Build Fast")
+    assert count_parts(ed, "ppt/diagrams/data") == 3 && count_parts(ed, "ppt/diagrams/drawing") == 3
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 2 }, { 'op': 'delete_shape', 'slide': 1, 'shape': '50' }]")?
+    assert count_parts(ed, "ppt/diagrams/data") == 1
+}
+
+test "replacing text reaches diagrams" {
+    let ed = build("[{ 'title': 'Build' }]")?
+    smart_art(mut ed)?
+    let done = edited(mut ed, "[{ 'op': 'replace_text', 'find': 'Build', 'replace': 'Make' }]")?
+    assert told(done, "0.count") == "2" && told(done, "0.in_diagrams") == "1"
+    assert words_drawn(mut ed, 1)?.contains("Plan Make Fast")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '50', 'text': 'x' }]")?.contains("Use set_diagram_text")
+    assert refused(mut ed, "[{ 'op': 'set_diagram_text', 'slide': 1, 'shape': '50', 'node': 4, 'text': 'x' }]")?.contains("3 node(s): 1 'Plan', 2 'Make', 3 'Fast'")
+    assert refused(mut ed, "[{ 'op': 'set_diagram_text', 'slide': 1, 'shape': '2', 'node': 1, 'text': 'x' }]")?.contains("not a SmartArt diagram")
+}
+
+test "nodes that lead to each other in a circle end" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let part = "ppt/diagrams/data1.xml"
+    ed.deck.package.set(part, std.bytes.of_str(ed.deck.package.text(part)?.replace("srcId=\"D\" destId=\"B\"", "srcId=\"C\" destId=\"B\"").replace("modelId=\"D\" type=\"doc\"", "modelId=\"D\"")))
+    let names: Vec<str> = []
+    for own in ed.nodes_of(part)? { names.push("${own.level} ${own.text}") }
+    assert std.text.join(names, ", ") == "1 , 2 Plan, 1 Build, 2 Fast"
+}

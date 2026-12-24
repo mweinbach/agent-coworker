@@ -29,6 +29,9 @@ struct MissingPlan { face: drawing.FaceId, kind: drawing_shaping.TextKind, featu
 
 fn Missing.count(m: Missing) -> u64 { m.faces.len() + m.places.len() + m.chars.len() + m.plans.len() + m.pictures.len() }
 
+/// The fonts that were read, for one who draws glyphs by themselves, such as those of equations.
+pub fn FontReader.book(r: FontReader) -> view drawing_fonts.FontBook { r.fonts.book }
+
 /// Does some work with the fonts. `run` may be called several times, and only what it did the last time is right.
 pub fn TextFonts.with_reader<T>(mut f: TextFonts, run: (mut FontReader) -> T) -> T needs { drawing_fonts.FontFiles } {
     let is_first = true

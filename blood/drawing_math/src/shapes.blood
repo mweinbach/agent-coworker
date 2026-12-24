@@ -1,0 +1,427 @@
+// Signs that are drawn here, for fonts that lack them or have them in one size only.
+
+namespace drawing_math
+
+/// Draws along a line of some length, from the top to the bottom or from the left to the right. The other direction is
+/// `across`, from the side that the sign turns its back to.
+struct Pen { path: drawing.Path = drawing.Path {}, depth: f64, is_flipped: bool, goes: Direction }
+
+fn Pen.at(p: Pen, along: f64, across: f64) -> drawing.Point {
+    let other = if p.is_flipped { p.depth - across } else { across }
+    match p.goes { .Up => drawing.Point.at(other, along), .Across => drawing.Point.at(along, other) }
+}
+
+fn Pen.move_to(mut p: Pen, along: f64, across: f64) {
+    let to = p.at(along, across)
+    p.path.move_to(to.x, to.y)
+}
+
+fn Pen.line_to(mut p: Pen, along: f64, across: f64) {
+    let to = p.at(along, across)
+    p.path.line_to(to.x, to.y)
+}
+
+fn Pen.curve_to(mut p: Pen, a: (f64, f64), b: (f64, f64), to: (f64, f64)) {
+    let (first, second, end) = (p.at(a.0, a.1), p.at(b.0, b.1), p.at(to.0, to.1))
+    p.path.cubic_to(first, second, end)
+}
+
+/// What a sign that grows looks like.
+@derive(Copy, Eq)
+enum Outline {
+    Round
+    Curly
+    /// With short lines at its start and its end.
+    Square
+    SquareStart
+    SquareEnd
+    SquareDouble
+    Angle
+    AngleDouble
+    Line
+    LineDouble
+    Slash
+    Backslash
+    Arrow(ArrowEnds)
+    Wave
+}
+
+@derive(Copy, Eq)
+struct ArrowEnds { at_start: Tip = .None, at_end: Tip = .None, is_double: bool = false }
+
+@derive(Copy, Eq)
+enum Tip { None, Both, OneSide, OtherSide, Bar }
+
+/// The shape of a sign that grows up, and whether it's turned around.
+fn upright_outline(c: u32) -> Option<(Outline, bool)> {
+    let end: Outline = .Arrow(ArrowEnds { at_end: .Both })
+    match c {
+        '(' | 0x27EE => .Some((.Round, false))
+        ')' | 0x27EF => .Some((.Round, true))
+        '[' => .Some((.Square, false))
+        ']' => .Some((.Square, true))
+        '{' => .Some((.Curly, false))
+        '}' => .Some((.Curly, true))
+        '|' | 0x2223 | 0x23D0 => .Some((.Line, false))
+        0x2016 | 0x2225 => .Some((.LineDouble, false))
+        0x2308 => .Some((.SquareStart, false))
+        0x2309 => .Some((.SquareStart, true))
+        0x230A => .Some((.SquareEnd, false))
+        0x230B => .Some((.SquareEnd, true))
+        0x27E6 => .Some((.SquareDouble, false))
+        0x27E7 => .Some((.SquareDouble, true))
+        0x27E8 | 0x2329 | 0x3008 | '<' => .Some((.Angle, false))
+        0x27E9 | 0x232A | 0x3009 | '>' => .Some((.Angle, true))
+        0x27EA => .Some((.AngleDouble, false))
+        0x27EB => .Some((.AngleDouble, true))
+        '/' | 0x2215 | 0x2044 => .Some((.Slash, false))
+        '\\' | 0x2216 => .Some((.Backslash, false))
+        0x2193 => .Some((end, false))
+        0x2191 => .Some((.Arrow(ArrowEnds { at_start: .Both }), false))
+        0x2195 => .Some((.Arrow(ArrowEnds { at_start: .Both, at_end: .Both }), false))
+        0x21D3 => .Some((.Arrow(ArrowEnds { at_end: .Both, is_double: true }), false))
+        0x21D1 => .Some((.Arrow(ArrowEnds { at_start: .Both, is_double: true }), false))
+        0x21D5 => .Some((.Arrow(ArrowEnds { at_start: .Both, at_end: .Both, is_double: true }), false))
+        _ => .None
+    }
+}
+
+/// The same for signs that grow sideways, such as braces above and below, arrows and accents.
+fn sideways_outline(c: u32) -> Option<(Outline, bool)> {
+    match c {
+        0x23DE | 0xFE37 => .Some((.Curly, false))
+        0x23DF | 0xFE38 => .Some((.Curly, true))
+        0x23DC | 0x2322 | 0x311 | 0xFE35 => .Some((.Round, false))
+        0x23DD | 0x2323 | 0x306 | 0xFE36 => .Some((.Round, true))
+        0x23B4 => .Some((.Square, false))
+        0x23B5 => .Some((.Square, true))
+        0x302 | '^' | 0x23E0 => .Some((.Angle, false))
+        0x30C | 0x2C7 | 0x23E1 => .Some((.Angle, true))
+        0x303 | '~' | 0x2DC | 0x330 => .Some((.Wave, false))
+        0x304 | 0x305 | 0xAF | 0x203E | 0x332 | 0x331 | '_' | 0x2015 | 0x2500 | 0x2212 | '-' => .Some((.Line, false))
+        0x33F | 0x333 | 0x2017 | '=' => .Some((.LineDouble, false))
+        0x2192 | 0x20D7 | 0x27F6 | 0x20EF => .Some((.Arrow(ArrowEnds { at_end: .Both }), false))
+        0x2190 | 0x20D6 | 0x27F5 | 0x20EE => .Some((.Arrow(ArrowEnds { at_start: .Both }), false))
+        0x2194 | 0x20E1 | 0x27F7 => .Some((.Arrow(ArrowEnds { at_start: .Both, at_end: .Both }), false))
+        0x21D2 | 0x27F9 => .Some((.Arrow(ArrowEnds { at_end: .Both, is_double: true }), false))
+        0x21D0 | 0x27F8 => .Some((.Arrow(ArrowEnds { at_start: .Both, is_double: true }), false))
+        0x21D4 | 0x27FA => .Some((.Arrow(ArrowEnds { at_start: .Both, at_end: .Both, is_double: true }), false))
+        0x21A6 | 0x27FC => .Some((.Arrow(ArrowEnds { at_start: .Bar, at_end: .Both }), false))
+        0x21C0 | 0x20D1 => .Some((.Arrow(ArrowEnds { at_end: .OneSide }), false))
+        0x21C1 | 0x20EC => .Some((.Arrow(ArrowEnds { at_end: .OtherSide }), false))
+        0x21BC | 0x20D0 => .Some((.Arrow(ArrowEnds { at_start: .OneSide }), false))
+        0x21BD | 0x20ED => .Some((.Arrow(ArrowEnds { at_start: .OtherSide }), false))
+        0x21CC => .Some((.Arrow(ArrowEnds { at_start: .OtherSide, at_end: .OneSide, is_double: true }), false))
+        0x21CB => .Some((.Arrow(ArrowEnds { at_start: .OneSide, at_end: .OtherSide, is_double: true }), false))
+        _ => .None
+    }
+}
+
+/// How thick the lines of a sign are and how big the letters around it.
+@derive(Copy)
+struct Look { size: f64, rule: f64, color: drawing.Color }
+
+/// A sign that is `length` long. Its lower side is on the line.
+fn drawn_outline(outline: Outline, is_flipped: bool, length: f64, look: Look, goes: Direction) -> Piece {
+    let em = look.size
+    let t = std.f64.max(look.rule * em * 1.15, 0.01)
+    let half = t / 2.0
+    let depth = match outline {
+        .Round => if goes == .Up { std.f64.min(0.24 * em + 0.045 * length, 0.75 * em) } else { std.f64.min(0.1 * em + 0.04 * length, 0.35 * em) }
+        .Curly => if goes == .Up { std.f64.min(0.36 * em + 0.02 * length, 0.6 * em) } else { 0.28 * em }
+        .Square | .SquareStart | .SquareEnd => if goes == .Up { 0.26 * em } else { 0.16 * em }
+        .SquareDouble => 0.38 * em
+        .Angle => if goes == .Up { std.f64.min(0.18 * em + 0.09 * length, 0.6 * em) } else { std.f64.min(0.08 * em + 0.08 * length, 0.25 * em) }
+        .AngleDouble => std.f64.min(0.36 * em + 0.09 * length, 0.8 * em)
+        .Line => t
+        .LineDouble => t + 0.2 * em
+        .Slash | .Backslash => std.f64.min(0.12 * em + 0.35 * length, 1.4 * em)
+        .Arrow(_) => 0.36 * em
+        .Wave => std.f64.min(0.07 * em + 0.06 * length, 0.22 * em)
+    }
+    let p = Pen { depth, is_flipped, goes }
+    let is_filled = false
+    let end = length - half
+    match outline {
+        .Round => {
+            is_filled = true
+            let thick = if goes == .Up { t * 2.1 } else { t * 1.5 }
+            let back = -depth * 0.3
+            p.move_to(0.0, depth)
+            p.curve_to((length * 0.28, back), (length * 0.72, back), (length, depth))
+            p.curve_to((length * 0.7, back + thick * 1.33), (length * 0.3, back + thick * 1.33), (0.0, depth))
+            p.path.close()
+        }
+        .Curly => {
+            let middle = length / 2.0
+            let spine = depth / 2.0
+            let bend = std.f64.min(middle / 2.0, 0.3 * em)
+            p.move_to(half, depth)
+            p.curve_to((half, spine + depth * 0.1), (half + bend * 0.2, spine), (half + bend, spine))
+            p.line_to(middle - bend, spine)
+            p.curve_to((middle - bend * 0.3, spine), (middle, spine * 0.8), (middle, half * 0.5))
+            p.curve_to((middle, spine * 0.8), (middle + bend * 0.3, spine), (middle + bend, spine))
+            p.line_to(end - bend, spine)
+            p.curve_to((end - bend * 0.2, spine), (end, spine + depth * 0.1), (end, depth))
+        }
+        .Square | .SquareStart | .SquareEnd | .SquareDouble => {
+            let has_start = outline != .SquareEnd
+            let has_end = outline != .SquareStart
+            if has_start {
+                p.move_to(half, depth)
+                p.line_to(half, half)
+            } else { p.move_to(0.0, half) }
+            if has_end {
+                p.line_to(end, half)
+                p.line_to(end, depth)
+            } else { p.line_to(length, half) }
+            if outline == .SquareDouble {
+                p.move_to(0.0, half + 0.14 * em)
+                p.line_to(length, half + 0.14 * em)
+            }
+        }
+        .Angle => {
+            p.move_to(0.0, depth - half)
+            p.line_to(length / 2.0, half)
+            p.line_to(length, depth - half)
+        }
+        .AngleDouble => {
+            let apart = 0.18 * em
+            p.move_to(0.0, depth - apart - half)
+            p.line_to(length / 2.0, half)
+            p.line_to(length, depth - apart - half)
+            p.move_to(0.0, depth - half)
+            p.line_to(length / 2.0, half + apart)
+            p.line_to(length, depth - half)
+        }
+        .Line => {
+            p.move_to(0.0, half)
+            p.line_to(length, half)
+        }
+        .LineDouble => for across in [half, depth - half] {
+            p.move_to(0.0, across)
+            p.line_to(length, across)
+        }
+        .Slash => {
+            p.move_to(0.0, depth - half)
+            p.line_to(length, half)
+        }
+        .Backslash => {
+            p.move_to(0.0, half)
+            p.line_to(length, depth - half)
+        }
+        .Wave => {
+            let low = depth - half
+            p.move_to(0.0, low)
+            p.curve_to((length * 0.25, -depth * 0.35), (length * 0.4, depth * 0.1), (length * 0.5, depth * 0.5))
+            p.curve_to((length * 0.6, depth * 0.9), (length * 0.75, depth * 1.35), (length, half))
+        }
+        .Arrow(ends) => p.arrow(ends, length, em, half)
+    }
+    let color = look.color
+    let op = if is_filled { drawing.PathOp { path: move p.path, fill: .Some(.Solid(color)) } } else {
+        drawing.PathOp { path: move p.path, stroke: .Some(drawing.Stroke { color, width: t }) }
+    }
+    let (width, height) = match goes { .Up => (depth, length), .Across => (length, depth) }
+    Piece { width, above: height, ops: [Placed { op: .Path(op), y: -height }] }
+}
+
+fn Pen.arrow(mut p: Pen, ends: ArrowEnds, length: f64, em: f64, half: f64) {
+    let middle = p.depth / 2.0
+    let tip = std.f64.min(0.2 * em, length / 2.0)
+    if ends.is_double {
+        let apart = 0.075 * em
+        let from = if ends.at_start == .None { 0.0 } else { tip * 0.45 }
+        let to = if ends.at_end == .None { length } else { length - tip * 0.45 }
+        for across in [middle - apart, middle + apart] {
+            p.move_to(from, across)
+            p.line_to(to, across)
+        }
+    } else {
+        p.move_to(if ends.at_start == .None || ends.at_start == .Bar { 0.0 } else { half }, middle)
+        p.line_to(if ends.at_end == .None { length } else { length - half }, middle)
+    }
+    p.arrow_tip(ends.at_start, half, tip + half, middle)
+    p.arrow_tip(ends.at_end, length - half, length - tip - half, middle)
+}
+
+fn Pen.arrow_tip(mut p: Pen, tip: Tip, point: f64, back: f64, middle: f64) {
+    if tip == .None { return }
+    if tip == .Bar {
+        p.move_to(point, middle * 0.35)
+        p.line_to(point, middle * 1.65)
+        return
+    }
+    let bend = point + (back - point) * 0.45
+    if tip != .OtherSide {
+        p.move_to(back, 0.0)
+        p.curve_to((bend, middle * 0.55), (bend, middle * 0.75), (point, middle))
+    }
+    if tip != .OneSide {
+        p.move_to(back, middle * 2.0)
+        p.curve_to((bend, middle * 1.45), (bend, middle * 1.25), (point, middle))
+    }
+}
+
+/// The sign of a root, with the place at its right where the line above starts. `height` is up to the top of that line.
+fn drawn_root(height: f64, look: Look) -> Piece {
+    let em = look.size
+    let t = std.f64.max(look.rule * em, 0.01)
+    let width = std.f64.min(0.55 * em + 0.04 * height, 1.0 * em)
+    let low = std.f64.min(height * 0.5, 0.45 * em)
+    let path = drawing.Path {}
+    path.move_to(0.0, -low + t * 0.8)
+    path.line_to(width * 0.22, -low - t * 0.6)
+    path.line_to(width * 0.5, -t * 1.6)
+    path.line_to(width - t * 0.8, -height)
+    path.line_to(width, -height)
+    path.line_to(width, -height + t)
+    path.line_to(width - t * 0.1, -height + t)
+    path.line_to(width * 0.5 + t * 0.3, 0.0)
+    path.line_to(width * 0.5 - t * 0.5, 0.0)
+    path.line_to(width * 0.18, -low + t * 0.9)
+    path.line_to(t * 0.3, -low + t * 1.5)
+    path.close()
+    Piece { width, above: height, ops: [Placed { op: .Path(drawing.PathOp { path, fill: .Some(.Solid(look.color)) }) }] }
+}
+
+/// Signs as lines in thousandths of the size of letters, up from the line: `M` goes somewhere, `L` draws a line to there, `C`
+/// a curve with two points on the way, `O` a circle and `D` a dot by their middle and radius. The number is the width.
+const DRAWN: [(u32, f64, str); 71] = [
+    (0x2208, 0.7, "M 620 490 L 370 490 C 40 490 40 10 370 10 L 620 10 M 125 250 L 620 250"),
+    (0x220B, 0.7, "M 80 490 L 330 490 C 660 490 660 10 330 10 L 80 10 M 575 250 L 80 250"),
+    (0x2209, 0.7, "M 620 490 L 370 490 C 40 490 40 10 370 10 L 620 10 M 125 250 L 620 250 M 200 -110 L 500 610"),
+    (0x2282, 0.78, "M 700 490 L 370 490 C 40 490 40 10 370 10 L 700 10"),
+    (0x2283, 0.78, "M 80 490 L 410 490 C 740 490 740 10 410 10 L 80 10"),
+    (0x2284, 0.78, "M 700 490 L 370 490 C 40 490 40 10 370 10 L 700 10 M 240 -110 L 540 610"),
+    (0x2286, 0.78, "M 700 570 L 370 570 C 40 570 40 120 370 120 L 700 120 M 90 -30 L 700 -30"),
+    (0x2287, 0.78, "M 80 570 L 410 570 C 740 570 740 120 410 120 L 80 120 M 80 -30 L 690 -30"),
+    (0x222A, 0.67, "M 80 540 L 80 230 C 80 -80 590 -80 590 230 L 590 540"),
+    (0x2229, 0.67, "M 80 0 L 80 310 C 80 620 590 620 590 310 L 590 0"),
+    (0x2227, 0.67, "M 70 0 L 335 540 L 600 0"),
+    (0x2228, 0.67, "M 70 540 L 335 0 L 600 540"),
+    (0x2200, 0.6, "M 30 700 L 300 0 L 570 700 M 120 450 L 480 450"),
+    (0x2203, 0.55, "M 90 685 L 460 685 L 460 15 L 90 15 M 130 350 L 460 350"),
+    (0x2204, 0.55, "M 90 685 L 460 685 L 460 15 L 90 15 M 130 350 L 460 350 M 150 -100 L 400 800"),
+    (0x2205, 0.62, "O 310 330 250 M 100 -10 L 520 670"),
+    (0x2207, 0.68, "M 50 670 L 630 670 L 340 20 L 50 670 L 90 670"),
+    (0x221D, 0.75, "M 690 400 C 520 400 470 90 260 90 C 20 90 20 410 260 410 C 470 410 520 100 690 100"),
+    (0x2220, 0.7, "M 620 0 L 80 0 L 560 580"),
+    (0x22A5, 0.75, "M 375 660 L 375 20 M 80 20 L 670 20"),
+    (0x27C2, 0.75, "M 375 660 L 375 20 M 80 20 L 670 20"),
+    (0x22A4, 0.75, "M 375 0 L 375 640 M 80 640 L 670 640"),
+    (0x2225, 0.42, "M 120 -200 L 120 700 M 300 -200 L 300 700"),
+    (0x2016, 0.42, "M 120 -200 L 120 700 M 300 -200 L 300 700"),
+    (0x2223, 0.26, "M 130 -200 L 130 700"),
+    (0x2295, 0.78, "O 390 250 310 M 80 250 L 700 250 M 390 -60 L 390 560"),
+    (0x2296, 0.78, "O 390 250 310 M 80 250 L 700 250"),
+    (0x2297, 0.78, "O 390 250 310 M 170 30 L 610 470 M 170 470 L 610 30"),
+    (0x2299, 0.78, "O 390 250 310 D 390 250 60"),
+    (0x2245, 0.72, "M 80 480 C 220 640 260 580 360 530 C 460 480 500 430 640 580 M 80 330 L 640 330 M 80 150 L 640 150"),
+    (0x2243, 0.72, "M 80 360 C 220 520 260 460 360 410 C 460 360 500 310 640 460 M 80 160 L 640 160"),
+    (0x223C, 0.72, "M 80 200 C 220 370 260 310 360 250 C 460 190 500 130 640 300"),
+    (0x226A, 0.95, "M 480 500 L 80 250 L 480 0 M 860 500 L 460 250 L 860 0"),
+    (0x226B, 0.95, "M 90 500 L 490 250 L 90 0 M 470 500 L 870 250 L 470 0"),
+    (0x227A, 0.72, "M 640 530 C 560 330 380 260 80 250 C 380 240 560 170 640 -30"),
+    (0x227B, 0.72, "M 80 530 C 160 330 340 260 640 250 C 340 240 160 170 80 -30"),
+    (0x2218, 0.46, "O 230 250 140"),
+    (0x22C5, 0.28, "D 140 250 60"),
+    (0x2217, 0.5, "M 250 80 L 250 420 M 100 165 L 400 335 M 100 335 L 400 165"),
+    (0x22EF, 1.0, "D 170 250 55 D 500 250 55 D 830 250 55"),
+    (0x22EE, 0.3, "D 150 -10 55 D 150 280 55 D 150 570 55"),
+    (0x22F1, 1.0, "D 170 540 55 D 500 270 55 D 830 0 55"),
+    (0x22F0, 1.0, "D 170 0 55 D 500 270 55 D 830 540 55"),
+    (0x2216, 0.5, "M 60 700 L 440 -200"),
+    (0x22A2, 0.62, "M 70 690 L 70 0 M 70 345 L 550 345"),
+    (0x22A3, 0.62, "M 550 690 L 550 0 M 550 345 L 70 345"),
+    (0x22A8, 0.62, "M 70 690 L 70 0 M 70 440 L 550 440 M 70 250 L 550 250"),
+    (0x25A1, 0.78, "M 80 0 L 700 0 L 700 620 L 80 620 L 80 0 L 120 0"),
+    (0x25B3, 0.8, "M 60 0 L 740 0 L 400 620 L 60 0 L 100 0"),
+    (0x2234, 0.7, "D 350 470 60 D 130 90 60 D 570 90 60"),
+    (0x2235, 0.7, "D 350 90 60 D 130 470 60 D 570 470 60"),
+    (0x2213, 0.72, "M 360 -20 L 360 460 M 80 220 L 640 220 M 80 540 L 640 540"),
+    (0x2A7D, 0.72, "M 640 560 L 80 330 L 640 100 M 80 170 L 640 -60"),
+    (0x2A7E, 0.72, "M 80 560 L 640 330 L 80 100 M 640 170 L 80 -60"),
+    (0x2270, 0.72, "M 640 560 L 80 330 L 640 100 M 80 -10 L 640 -10 M 180 -130 L 540 640"),
+    (0x22C6, 0.5, "M 250 420 L 295 300 L 420 295 L 322 218 L 358 95 L 250 168 L 142 95 L 178 218 L 80 295 L 205 300 L 250 420 L 262 388"),
+    (0x222C, 0.85, "M 490 860 C 420 960 350 900 330 700 L 250 -60 C 230 -250 150 -320 70 -220 M 780 860 C 710 960 640 900 620 700 L 540 -60 C 520 -250 440 -320 360 -220"),
+    (0x222D, 1.14, "M 490 860 C 420 960 350 900 330 700 L 250 -60 C 230 -250 150 -320 70 -220 M 780 860 C 710 960 640 900 620 700 L 540 -60 C 520 -250 440 -320 360 -220 M 1070 860 C 1000 960 930 900 910 700 L 830 -60 C 810 -250 730 -320 650 -220"),
+    (0x222E, 0.6, "M 490 860 C 420 960 350 900 330 700 L 250 -60 C 230 -250 150 -320 70 -220 O 290 320 150"),
+    (0x222B, 0.56, "M 490 860 C 420 960 350 900 330 700 L 250 -60 C 230 -250 150 -320 70 -220"),
+    (0x2210, 0.95, "M 60 690 L 340 690 M 610 690 L 890 690 M 200 690 L 200 -90 L 750 -90 L 750 690"),
+    (0x22C0, 0.95, "M 90 -90 L 475 690 L 860 -90"),
+    (0x22C1, 0.95, "M 90 690 L 475 -90 L 860 690"),
+    (0x22C2, 0.95, "M 110 -90 L 110 370 C 110 800 840 800 840 370 L 840 -90"),
+    (0x22C3, 0.95, "M 110 690 L 110 230 C 110 -200 840 -200 840 230 L 840 690"),
+    (0x2A01, 1.1, "O 550 300 440 M 110 300 L 990 300 M 550 -140 L 550 740"),
+    (0x2A02, 1.1, "O 550 300 440 M 239 -11 L 861 611 M 239 611 L 861 -11"),
+    (0x2A00, 1.1, "O 550 300 440 D 550 300 80"),
+    (0x210F, 0.56, "M 120 700 L 60 0 M 80 300 C 160 520 440 560 430 330 L 390 60 C 385 20 420 0 480 30 M 30 520 L 330 610"),
+    (0x2115, 0.7, "M 90 0 L 90 690 L 590 0 L 590 690"),
+    (0x2254, 0.95, "D 130 400 50 D 130 90 50 M 320 340 L 880 340 M 320 150 L 880 150"),
+]
+
+/// A sign that no font has, or None when it isn't one of the usual ones.
+fn drawn_sign(c: u32, size: f64, rule: f64, color: drawing.Color) -> Option<Piece> {
+    let look = Look { size, rule, color }
+    for (sign, width, steps) in DRAWN { if sign == c { return .Some(drawn_steps(steps, width, look)) } }
+    if upright_outline(c) is .Some(found) {
+        let p = drawn_outline(found.0, found.1, size * 0.95, look, .Up).raised(-0.22 * size)
+        return .Some(p)
+    }
+    if sideways_outline(c) is .Some(found) {
+        if c < 0x2190 { return .None }
+        let p = drawn_outline(found.0, found.1, if c >= 0x27F0 { size * 1.5 } else { size * 0.95 }, look, .Across)
+        let up = size * 0.25 - p.above / 2.0
+        return .Some(p.raised(up))
+    }
+    .None
+}
+
+fn drawn_steps(steps: str, width: f64, look: Look) -> Piece {
+    let numbers: Vec<f64> = []
+    let lines = drawing.Path {}
+    let dots = drawing.Path {}
+    let p = Piece { width: width * look.size }
+    let words = steps.split(" ")
+    let at: u64 = 0
+    while at < words.len() {
+        let step: view str = words[at]
+        let count: u64 = match step { "M" | "L" => 2, "C" => 6, _ => 3 }
+        numbers.clear()
+        for i in 0..count { numbers.push(number_in(words, at + 1 + i) * look.size / 1000.0) }
+        at += count + 1
+        match step {
+            "M" => lines.move_to(numbers[0], -numbers[1])
+            "L" => lines.line_to(numbers[0], -numbers[1])
+            "C" => lines.cubic_to(drawing.Point.at(numbers[0], -numbers[1]), drawing.Point.at(numbers[2], -numbers[3]), drawing.Point.at(numbers[4], -numbers[5]))
+            "O" => circle(mut lines, numbers[0], -numbers[1], numbers[2])
+            _ => circle(mut dots, numbers[0], -numbers[1], numbers[2])
+        }
+        let far = if count == 3 { numbers[2] } else { 0.0 }
+        let height = if count == 6 { numbers[5] } else { numbers[1] }
+        p.above = std.f64.max(p.above, height + far)
+        p.below = std.f64.max(p.below, far - height)
+    }
+    if !lines.is_empty() {
+        let stroke = drawing.Stroke { color: look.color, width: std.f64.max(look.rule * look.size * 1.25, 0.01) }
+        p.ops.push(Placed { op: .Path(drawing.PathOp { path: lines, stroke: .Some(stroke) }) })
+    }
+    if !dots.is_empty() { p.ops.push(Placed { op: .Path(drawing.PathOp { path: dots, fill: .Some(.Solid(look.color)) }) }) }
+    p
+}
+
+fn number_in(words: [str], at: u64) -> f64 {
+    if at >= words.len { return 0.0 }
+    try { std.num.parse_f64(words[at])? } catch { std.Malformed { .. } => 0.0 }
+}
+
+fn circle(mut path: drawing.Path, x: f64, y: f64, radius: f64) {
+    let k = radius * 0.5523
+    path.move_to(x + radius, y)
+    path.cubic_to(drawing.Point.at(x + radius, y + k), drawing.Point.at(x + k, y + radius), drawing.Point.at(x, y + radius))
+    path.cubic_to(drawing.Point.at(x - k, y + radius), drawing.Point.at(x - radius, y + k), drawing.Point.at(x - radius, y))
+    path.cubic_to(drawing.Point.at(x - radius, y - k), drawing.Point.at(x - k, y - radius), drawing.Point.at(x, y - radius))
+    path.cubic_to(drawing.Point.at(x + k, y - radius), drawing.Point.at(x + radius, y - k), drawing.Point.at(x + radius, y))
+    path.close()
+}

@@ -1,0 +1,83 @@
+// Signs that get as big as what is next to them.
+
+namespace drawing_math
+
+/// A sign that is at least `need` high or wide, and whether it's another one than in a line of text. That one keeps its
+/// place on the line, and all others have to be put where they belong.
+fn Setter.grown(mut s: Setter, mut r: drawing_text.FontReader, sign: str, need: f64, look: u32, level: Level, goes: Direction) -> (Piece, bool) {
+    let p = s.letter(mut r, sign, Letters { shape: .Plain }, look, level)
+    let has = match goes { .Up => p.height(), .Across => p.width }
+    if !is_sound(need) || has >= need { return (p, false) }
+    let size = s.size(look, level)
+    let color = s.color(look)
+    let biggest = p.clone_glyph()
+    if p.glyph is .Some(g) {
+        if s.growth(r, g.face, g.id, goes) is .Some(growth) {
+            let scale = g.size / std.f64.max(r.book().units_per_em(g.face), 1.0)
+            for (id, length) in growth.forms {
+                if length * scale >= need { return (s.glyph(r, OneGlyph { face: g.face, id, size: g.size }, sign, color), true) }
+                biggest = .Some(OneGlyph { face: g.face, id, size: g.size })
+            }
+            let parts = assembled(growth, need / scale)
+            if !parts.is_empty() { return (s.of_parts(r, growth, parts, g, sign, color, goes), true) }
+            if biggest is .Some(big) {
+                let last = s.glyph(r, big, sign, color)
+                if (match goes { .Up => last.height(), .Across => last.width }) >= need * 0.85 { return (last, true) }
+            }
+        }
+    }
+    let outline = match goes { .Up => upright_outline(first_char(sign)), .Across => sideways_outline(first_char(sign)) }
+    if outline is .Some(found) { return (drawn_outline(found.0, found.1, need, Look { size, rule: s.constants.rule, color }, goes), true) }
+    (stretched(r, move p, need, goes), true)
+}
+
+fn Piece.clone_glyph(p: Piece) -> Option<OneGlyph> { p.glyph }
+
+fn Setter.growth(s: Setter, r: drawing_text.FontReader, face: drawing.FaceId, glyph: u32, goes: Direction) -> Option<Growth> {
+    let table = r.book().font(face).table("MATH")?
+    growth_of(table, glyph, goes)
+}
+
+/// Puts the parts of a sign together. Its lower side is on the line.
+fn Setter.of_parts(
+    mut s: Setter, r: drawing_text.FontReader, growth: Growth, parts: [(u32, f64)], g: OneGlyph, sign: str, color: drawing.Color, goes: Direction,
+) -> Piece {
+    let scale = g.size / std.f64.max(r.book().units_per_em(g.face), 1.0)
+    let out = Piece {}
+    let is_first = true
+    for (id, at) in parts {
+        let part = s.glyph(r, OneGlyph { face: g.face, id, size: g.size }, if is_first { sign } else { "" }, color)
+        is_first = false
+        match goes {
+            .Up => {
+                let up = at * scale + part.below
+                out.put(move part, 0.0, up)
+            }
+            .Across => {
+                let left = match s.ink(r.book(), g.face, id) { .Some(ink) => ink.left * g.size, .None => 0.0 }
+                out.put(move part, at * scale - std.f64.min(left, 0.0), 0.0)
+            }
+        }
+    }
+    let length = assembled_length(growth, parts) * scale
+    match goes { .Up => out.above = std.f64.max(out.above, length), .Across => out.width = length }
+    out
+}
+
+/// A sign that is drawn longer. Its lower side is on the line.
+fn stretched(r: drawing_text.FontReader, move p: Piece, need: f64, goes: Direction) -> Piece {
+    let .Some(g) = p.glyph else { return p }
+    let book = r.book()
+    let .Some(path) = book.outline(g.face, g.id) else { return p }
+    let .Some(ink) = ink_of(book, g.face, g.id) else { return p }
+    let has = match goes { .Up => p.height(), .Across => (ink.right - ink.left) * g.size }
+    if has <= 0.0 { return p }
+    let by = std.num.clamp(need / has, 1.0, 1000.0)
+    let scale = g.size / std.f64.max(book.units_per_em(g.face), 1.0)
+    let color = match p.ops.get_view(0) { .Some(one) => if one.op is .Glyphs(run) { run.color } else { drawing.Color { r: 0, g: 0, b: 0 } }, .None => return p }
+    let (across, up) = match goes { .Up => (1.0f64, by), .Across => (by, 1.0f64) }
+    let low = ink.below * g.size * up
+    let shape = path.transformed(drawing.Transform.scale(scale * book.get(g.face).x_scale * across, -scale * up).then(drawing.Transform.translate(0.0, -low)))
+    let op = drawing.PathOp { path: shape, fill: .Some(.Solid(color)) }
+    Piece { width: p.width * across, above: p.height() * up, ops: [Placed { op: .Path(op) }] }
+}

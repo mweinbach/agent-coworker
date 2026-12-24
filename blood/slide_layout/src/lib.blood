@@ -19,6 +19,8 @@
 /// Pictures made of shapes (metafiles, PICT, SVG) are drawn once, to pixels, as Rust does it.
 ///
 /// Different from Rust on purpose:
+/// - Equations are drawn, in lines of their own or among the words. Rust shows their letters.
+/// - A SmartArt diagram without a stored drawing shows its texts as a list. Rust shows a crossed box.
 /// - What one slide may copy is limited: shadows of shadows in groups, tiny tiles, and one large chart or diagram in thousands of
 ///   frames. What is over it is left out, with a note. Rust has no limit there.
 /// - A diagram that shows itself ends where groups in groups end.

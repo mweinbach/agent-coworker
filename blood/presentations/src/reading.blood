@@ -5,6 +5,8 @@ namespace presentations
 /// Rows of a chart's data that are listed, without its head.
 const MAX_CHART_ROWS: u64 = 60
 const MAX_TABLE_ROWS: u64 = 100
+/// Texts of a diagram that are listed.
+const MAX_NODES: u64 = 200
 
 /// How a slide is told about.
 @derive(Copy, Eq, Show)
@@ -83,8 +85,12 @@ fn color_name(parent: slide_files.Element) -> Option<str> {
 }
 
 /// A run's own settings. What it inherits is left out.
-fn run_json(run: slide_files.Element) -> std.json.Value {
+fn run_json(run: slide_files.Element, links: slide_edit.LinkNames) -> std.json.Value {
     let out = Fields {}
+    if slide_files.latex_in(run) is .Some(latex) {
+        out.text("equation", latex)
+        return out.value()
+    }
     out.text("text", if run.is("br") { "\n" } else if run.child("t") is .Some(t) { t.text() } else { "" })
     let .Some(own) = run.child("rPr") else { return out.value() }
     if own.flag("b") is .Some(is_on) { out.flag("bold", is_on) }
@@ -93,27 +99,38 @@ fn run_json(run: slide_files.Element) -> std.json.Value {
     if own.number("sz") is .Some(size) { out.tenth("size", size / 100.0) }
     if color_name(own) is .Some(color) { out.text("color", color) }
     if own.child("latin") is .Some(latin) { if latin.attr("typeface") is .Some(font) { out.text("font", font) } }
-    if own.child("hlinkClick").is_some() { out.flag("has_link", true) }
+    if own.child("hlinkClick") is .Some(click) {
+        out.flag("has_link", true)
+        if links.of_click(click) is .Some(link) { out.text("link", link) }
+    }
     out.value()
 }
 
-fn paragraph_json(p: slide_files.Element) -> std.json.Value {
+fn paragraph_json(p: slide_files.Element, links: slide_edit.LinkNames) -> std.json.Value {
     let out = Fields {}
     out.count("level", slide_files.level_of(p) + 1)
     if p.child("pPr") is .Some(own) { if own.attr("algn") is .Some(align) {
         out.text("align", match align { "ctr" => "center", "r" => "right", "just" => "justify", _ => "left" })
     } }
     let runs: Vec<std.json.Value> = []
-    for e in p.elements() { if e.is("r") || e.is("fld") || e.is("br") { runs.push(run_json(e)) } }
+    for e in p.elements() { if e.is("r") || e.is("fld") || e.is("br") || slide_files.latex_in(e).is_some() { runs.push(run_json(e, links)) } }
     out.put("runs", list_value(runs))
     out.value()
 }
 
+/// Whether a text has equations, which it then shows as LaTeX between dollar signs.
+fn has_equations(body: slide_files.Element) -> bool {
+    for p in body.all("p") { for e in p.elements() { if slide_files.latex_in(e).is_some() { return true } } }
+    false
+}
+
 /// Adds the text of a shape: as one text, or as paragraphs when they have levels or their formatting is wanted.
-fn put_text(body: slide_files.Element, options: ReadOptions, mut out: Fields) {
+fn put_text(body: slide_files.Element, links: slide_edit.LinkNames, options: ReadOptions, mut out: Fields) {
+    // Operations take the text back with this field.
+    if !options.formatting && has_equations(body) { out.flag("equations", true) }
     let paragraphs = body.all("p")
     if options.formatting {
-        out.put("paragraphs", list_value([paragraph_json(p) for p in paragraphs]))
+        out.put("paragraphs", list_value([paragraph_json(p, links) for p in paragraphs]))
         return
     }
     let is_flat = true
@@ -125,7 +142,7 @@ fn put_text(body: slide_files.Element, options: ReadOptions, mut out: Fields) {
     let list: Vec<std.json.Value> = []
     for p in paragraphs {
         let own = Fields {}
-        own.text("text", slide_files.shown_text(p))
+        own.text("text", slide_files.marked_text(p))
         own.count("level", slide_files.level_of(p) + 1)
         list.push(own.value())
     }
@@ -139,7 +156,7 @@ fn lines_of(body: slide_files.Element) -> str {
     for p in body.all("p") {
         if !is_first { out.push("\n") }
         is_first = false
-        out.push(slide_files.shown_text(p))
+        out.push(slide_files.marked_text(p))
     }
     out
 }
@@ -147,6 +164,7 @@ fn lines_of(body: slide_files.Element) -> str {
 fn put_table(table: slide_files.Element, mut out: Fields) {
     let rows = table.all("tr")
     let list: Vec<std.json.Value> = []
+    let has_math = false
     for i in 0..std.num.min(rows.len(), MAX_TABLE_ROWS) {
         let cells: Vec<std.json.Value> = []
         for cell in rows[i].all("tc") {
@@ -155,10 +173,16 @@ fn put_table(table: slide_files.Element, mut out: Fields) {
                 cells.push(.Null)
                 continue
             }
-            cells.push(text_value(if cell.child("txBody") is .Some(body) { lines_of(body) } else { "" }))
+            let .Some(body) = cell.child("txBody") else {
+                cells.push(text_value(""))
+                continue
+            }
+            if has_equations(body) { has_math = true }
+            cells.push(text_value(lines_of(body)))
         }
         list.push(list_value(cells))
     }
+    if has_math { out.flag("equations", true) }
     out.count("row_count", rows.len())
     out.put("rows", list_value(list))
     if rows.len() > MAX_TABLE_ROWS { out.text("note", "Only the first $MAX_TABLE_ROWS rows are listed.") }
@@ -192,8 +216,25 @@ fn put_chart(package: office_files.Package, part: str, shape: slide_files.Elemen
     if count > MAX_CHART_ROWS { out.text("note", "Only the first $MAX_CHART_ROWS points are listed.") }
 }
 
-/// What is told about a shape. `element` is what the file says of it.
-fn shape_json(package: office_files.Package, part: str, shape: slide_layout.ShapeBox, element: Option<slide_files.Element>, options: ReadOptions) -> std.json.Value {
+/// Adds the texts of a SmartArt diagram as `set_diagram_text` counts them.
+fn put_diagram(package: office_files.Package, part: str, frame: slide_files.Element, mut out: Fields) {
+    let .Some(name) = slide_files.diagram_data(package, part, frame) else { return }
+    let tree = package.read_xml(name) catch { office_files.Error { .. } => return }
+    let nodes = slide_files.diagram_nodes(slide_files.root_of(tree))
+    let list: Vec<std.json.Value> = []
+    for i in 0..std.num.min(nodes.len(), MAX_NODES) {
+        let own = Fields {}
+        own.count("node", i + 1)
+        own.text("text", nodes[i].text)
+        own.count("level", nodes[i].level)
+        list.push(own.value())
+    }
+    out.put("nodes", list_value(list))
+    if nodes.len() > MAX_NODES { out.text("note", "Only the first $MAX_NODES of ${nodes.len()} nodes are listed.") }
+}
+
+/// What is told about a shape. `element` is what the file says of it, and `links` are those of its part.
+fn shape_json(package: office_files.Package, part: str, links: slide_edit.LinkNames, shape: slide_layout.ShapeBox, element: Option<slide_files.Element>, options: ReadOptions) -> std.json.Value {
     let out = Fields {}
     out.text("id", shape.id)
     out.text("type", shape.kind)
@@ -214,12 +255,14 @@ fn shape_json(package: office_files.Package, part: str, shape: slide_layout.Shap
     if slide_files.non_visual(e) is .Some(about) { if about.child("cNvPr") is .Some(own) {
         let alt = own.attr("descr") ?? ""
         if !alt.is_empty() { out.text("alt_text", alt) }
+        if own.child("hlinkClick") is .Some(click) { if links.of_click(click) is .Some(link) { out.text("link", link) } }
     } }
+    if e.is("pic") { if slide_edit.crop_json(e) is .Some(crop) { out.put("crop", crop) } }
     if e.child("txBody") is .Some(body) {
         let is_empty = true
         if shape.text is .Some(text) { is_empty = text.is_empty }
         if !is_empty {
-            put_text(body, options, mut out)
+            put_text(body, links, options, mut out)
             if shape.text is .Some(text) {
                 out.tenth("text_size", text.smallest)
                 if text.color is .Some(color) { out.text("text_color", hex_of(color)) }
@@ -228,6 +271,7 @@ fn shape_json(package: office_files.Package, part: str, shape: slide_layout.Shap
     }
     if shape.kind == "table" { if e.path(["graphic", "graphicData", "tbl"]) is .Some(table) { put_table(table, mut out) } }
     if shape.kind == "chart" { put_chart(package, part, e, mut out) }
+    if shape.kind == "diagram" { put_diagram(package, part, e, mut out) }
     out.value()
 }
 

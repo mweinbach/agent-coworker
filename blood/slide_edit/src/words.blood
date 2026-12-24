@@ -190,11 +190,18 @@ fn put_setting(mut x: office_files.Xml, own: office_files.NodeId, tag: str, xml:
 fn ParagraphFormat.write(f: ParagraphFormat, mut x: office_files.Xml, p: office_files.NodeId) fails { office_files.Error } {
     if f.is_empty() { return }
     let own = x.ensure_after(p, "a:pPr", [])
+    f.put(mut x, own, slide_files_whole(x.attr(own, "lvl") ?? "0") ?? 0)?
+}
+
+/// Writes the formatting into the properties of a paragraph, or of a level of a list style. `level` counts from 0.
+fn ParagraphFormat.put(f: ParagraphFormat, mut x: office_files.Xml, own: office_files.NodeId, level: u64) fails { office_files.Error } {
+    let depth = std.num.min(level, 1000)
     if f.align is .Some(align) { x.set_attr(own, "algn", align) }
-    if f.level is .Some(level) {
+    if f.level is .Some(wanted) {
         // Own margins would override those of the level.
         for name in ["marL", "indent"] { x.remove_attr(own, name) }
-        if level == 1 { x.remove_attr(own, "lvl") } else { x.set_attr(own, "lvl", "${level - 1}") }
+        if wanted == 1 { x.remove_attr(own, "lvl") } else { x.set_attr(own, "lvl", "${wanted - 1}") }
+        depth = wanted - 1
     }
     if f.line_spacing is .Some(v) { put_setting(mut x, own, "lnSpc", "<a:lnSpc><a:spcPct val=\"${whole_text(v * 100000.0)}\"/></a:lnSpc>")? }
     if f.space_before is .Some(v) { put_setting(mut x, own, "spcBef", "<a:spcBef><a:spcPts val=\"${whole_text(v * 100.0)}\"/></a:spcBef>")? }
@@ -216,15 +223,15 @@ fn ParagraphFormat.write(f: ParagraphFormat, mut x: office_files.Xml, p: office_
         put_setting(mut x, own, "buFont", "<a:buFont typeface=\"${if mark is .Number(_) { "+mj-lt" } else { "Arial" }}\"/>")?
         // A bullet needs room to hang in.
         if !((x.number(own, "indent") ?? 0.0) < 0.0) {
-            let level = std.f64.clamp(x.number(own, "lvl") ?? 0.0, 0.0, 1000.0).to_u64()
-            x.set_attr(own, "marL", "${285750 + level * 342900}")
+            x.set_attr(own, "marL", "${285750 + depth * 342900}")
             x.set_attr(own, "indent", "-285750")
         }
     }
     x.insert_after_tags(own, bullet, PARAGRAPH_ORDER[..place_in(PARAGRAPH_ORDER, "buNone")])
 }
 
-struct NewPiece { text: str, format: RunFormat }
+/// Words, or an equation with its LaTeX as the text.
+struct NewPiece { text: str, format: RunFormat, math: Option<drawing_math.Math> = .None }
 
 struct NewParagraph { pieces: Vec<NewPiece> = [], format: ParagraphFormat = ParagraphFormat {} }
 
@@ -265,16 +272,27 @@ fn read_paragraph(item: std.json.Value, number: u64) -> Vec<NewParagraph> fails 
     let format = ParagraphFormat.read(mut a)?
     let text = a.text("text")?
     let runs = list_in(item, a.see("runs"))?
-    if text is .Some(own) && runs.is_none() { push_lines(mut out, own, run, format) } else if runs is .Some(list) && text.is_none() {
+    if a.text("equation")? is .Some(latex) {
+        if text.is_some() || runs.is_some() { fail error("Each paragraph needs either 'text', 'runs', or 'equation'.") }
+        let math = read_latex(latex)?
+        math.is_display = true
+        out.push(NewParagraph { pieces: [NewPiece { text: latex, format: run, math: .Some(math) }], format })
+    } else if text is .Some(own) && runs.is_none() { push_lines(mut out, own, run, format) } else if runs is .Some(list) && text.is_none() {
         let p = NewParagraph { format }
         for j in 0..list.len() {
             let b = Args.within(item_of(list, j)?, "Each run")?
-            let words = b.need_text("text")?
-            p.pieces.push(NewPiece { text: words, format: RunFormat.read(mut b)?.over(run) })
+            let latex = b.text("equation")?
+            if latex is .Some(own) {
+                if b.has("text") { fail error("A run has either 'text' or 'equation'.") }
+                p.pieces.push(NewPiece { text: own.clone(), format: RunFormat.read(mut b)?.over(run), math: .Some(read_latex(own)?) })
+            } else {
+                let words = b.need_text("text")?
+                p.pieces.push(NewPiece { text: words, format: RunFormat.read(mut b)?.over(run) })
+            }
             b.finish()?
         }
         out.push(p)
-    } else { fail error("Each paragraph needs either 'text' or 'runs'.") }
+    } else { fail error("Each paragraph needs either 'text', 'runs', or 'equation'.") }
     a.finish()?
     out
 }
@@ -347,6 +365,15 @@ fn write_text(mut x: office_files.Xml, body: office_files.NodeId, text: Vec<NewP
 fn write_pieces(mut x: office_files.Xml, p: office_files.NodeId, pieces: Vec<NewPiece>, look: Option<OldLook>) fails { office_files.Error } {
     let wrote = false
     for piece in pieces {
+        if piece.math is .Some(math) {
+            let own = template(mut x, look, "rPr")?
+            piece.format.write(mut x, own)?
+            let like = math_look(x, own)
+            let e = new_equation(mut x, math, like)?
+            x.append(p, e)
+            wrote = true
+            continue
+        }
         let is_next = false
         for line in piece.text.replace("\u{b}", "\n").split("\n") {
             let own = template(mut x, look, "rPr")?
@@ -400,6 +427,7 @@ fn body_of(mut x: office_files.Xml, shape: office_files.NodeId) -> office_files.
         x.insert_after_tags(shape, body, ["nvSpPr", "spPr", "style"])
         return body
     }
+    if has_path(x, shape, ["graphic", "graphicData", "relIds"]) { fail error("This is a SmartArt diagram. Use set_diagram_text.") }
     if x.is(shape, "graphicFrame") { fail error("This is a table, chart, or diagram. Use set_table_cells or set_chart_data.") }
     if x.is(shape, "grpSp") { fail error("This is a group. Use the id of a shape inside it.") }
     if x.is(shape, "pic") { fail error("A picture cannot hold text. Add a text box instead.") }
@@ -452,6 +480,7 @@ fn format_paragraph(mut x: office_files.Xml, p: office_files.NodeId, format: Run
             format.write(mut x, own)?
         } else if x.is(e, "endParaRPr") { format.write(mut x, e)? }
     }
+    format_equations(mut x, p, format)?
     if !format.is_empty() && x.child(p, "r").is_none() && x.child(p, "endParaRPr").is_none() {
         let end = x.element("a:endParaRPr")
         format.write(mut x, end)?
@@ -506,9 +535,20 @@ fn matches_of(text: str, find: str, case: Case) -> Vec<slide_files.Span> {
 
 fn words_in(x: office_files.Xml, p: office_files.NodeId) -> str { slide_files.paragraph_text(at(x, p)) }
 
+/// Finds a text in the words of a paragraph. What has an equation in the middle is not one text.
+fn matches_in(x: office_files.Xml, p: office_files.NodeId, find: str, case: Case) -> Vec<slide_files.Span> {
+    let found = matches_of(words_in(x, p), find, case)
+    if found.is_empty() { return found }
+    let place: u64 = 0
+    let between: Vec<u64> = []
+    for e in x.elements(p) { if slide_files.piece_text(at(x, e)) is .Some(text) { place += text.len() } else if math_at(x, e).is_some() { between.push(place) } }
+    if between.is_empty() { return found }
+    found.filter { span => !(between.any { own => own > span.from && own < span.to }) }
+}
+
 /// Replaces text in a paragraph. Each new text looks like the old one that it replaces.
 fn replace_in(mut x: office_files.Xml, p: office_files.NodeId, find: str, with: str, case: Case) -> u64 fails { office_files.Error } {
-    let found = matches_of(words_in(x, p), find, case)
+    let found = matches_in(x, p, find, case)
     // From the end, so that the places before stay right.
     for i in 0..found.len() {
         let span = found[found.len() - 1 - i]
@@ -582,6 +622,10 @@ fn BoxFormat.write(f: BoxFormat, mut x: office_files.Xml, body: office_files.Nod
     }
 }
 
+priv const JUMPS: [(str, str); 5] = [
+    ("slide:next", "nextslide"), ("slide:previous", "previousslide"), ("slide:first", "firstslide"), ("slide:last", "lastslide"), ("slide:end", "endshow"),
+]
+
 /// Turns a link into what the file stores. An empty link takes one away.
 fn Editor.resolve_link(mut ed: Editor, part: str, mut format: RunFormat) fails { office_files.Error } {
     let .Some(link) = format.link else { return }
@@ -589,6 +633,11 @@ fn Editor.resolve_link(mut ed: Editor, part: str, mut format: RunFormat) fails {
         format.resolved = .Some("")
         return
     }
+    // Jumps that depend on the slide that shows, such as those of buttons.
+    for (word, jump) in JUMPS { if link == word {
+        format.resolved = .Some("<a:hlinkClick r:id=\"\" action=\"ppaction://hlinkshowjump?jump=$jump\"/>")
+        return
+    } }
     if link.starts_with("slide:") {
         let slide = ed.slide_at(text_value(link[6..].clone()))?
         let id = ed.deck.package.relate(part, "slide", .Part(slide.part))?
@@ -609,6 +658,7 @@ fn quoted(text: str) -> str { office_files.escape_attribute(text, .Slide) }
 /// Reads `text` with the formatting next to it, ready for a part.
 fn Editor.read_words(mut ed: Editor, part: str, value: std.json.Value, mut a: Args) -> Vec<NewParagraph> fails { office_files.Error } {
     let text = read_text(value)?
+    if a.flag("equations")? == .Some(true) { split_equations(mut text)? }
     put_defaults(mut text, RunFormat.read(mut a)?, ParagraphFormat.read(mut a)?)
     for p in mut text { for piece in mut p.pieces { ed.resolve_link(part, mut piece.format)? } }
     text
@@ -619,6 +669,7 @@ fn Editor.set_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer f
     let text = ed.read_words(spot.part, need(map, a.see("text"))?, mut a)?
     let settings = BoxFormat.read(mut a)?
     ed.write_words(spot, text, settings)?
+    ed.mark_prompt(spot)
     Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id).count("paragraphs", text.len())
 }
 
@@ -632,6 +683,7 @@ fn Editor.write_words(mut ed: Editor, spot: Spot, text: Vec<NewParagraph>, setti
             settings.write(mut x, body)
         }
     }?
+    ed.settle(spot)?
     ed.refit(spot)
 }
 
@@ -673,6 +725,7 @@ fn Editor.format_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answe
         for i in 0..list.len() { only.push(item_of(list, i)?.as_u64() ?? fail error("'paragraphs' must be a list of numbers, counting from 1.")) }
         wish.only = .Some(only)
     }
+    if ed.is_design(spot.part) { if slide_files.Placeholder.of(at(ed.deck.package.trees[spot.tree], spot.node)) is .Some(kind) { return ed.format_levels(spot, kind, wish)? } }
     let changed = ed.change(spot) { mut x, shape =>
         try {
             // A table takes the formatting in every cell.
@@ -690,6 +743,7 @@ fn Editor.format_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answe
         if wish.find != "" { fail error("The shape's text does not contain '${wish.find}'.") }
         fail error("The shape has no such paragraph.")
     }
+    ed.settle(spot)?
     ed.refit(spot)
     Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id).count("paragraphs", changed)
 }
@@ -703,40 +757,109 @@ fn Editor.replace_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answ
     let is_whole = !a.has("slide") && !a.has("slides") && !a.has("all")
     let slides = if is_whole { ed.all_slides()? } else { ed.picked_slides(map, mut a)? }
     let total: u64 = 0
+    let inside: u64 = 0
+    let drawn: u64 = 0
     let places: Vec<std.json.Value> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for slide in slides {
         let parts: Vec<str> = [slide.part.clone()]
         if include_notes { if slide_files.linked_part(ed.deck.package, slide.part, "notesSlide") is .Some(notes) { parts.push(notes) } }
         for part in parts {
-            let count = ed.replace_on(part, find, with, case, part == slide.part)?
-            if count == 0 { continue }
-            total += count
-            places.push(Answer {}.text("slide", slide.id).count("count", count).value())
+            // Slides can share one part, which is changed once.
+            if !seen.insert(part.clone()) { continue }
+            let done = ed.replace_on(part, find, with, case, part == slide.part)?
+            if done.all() == 0 { continue }
+            total += done.all()
+            inside += done.equations
+            drawn += done.diagrams
+            let own = Answer {}.text("slide", slide.id).count("count", done.all())
+            if done.equations > 0 { own.put("in_equations", std.json.Value.from_u64(done.equations)) }
+            if done.diagrams > 0 { own.put("in_diagrams", std.json.Value.from_u64(done.diagrams)) }
+            places.push(own.value())
         }
     }
     if total == 0 {
+        for slide in slides { if ed.equation_with(slide.part, find)? is .Some(shape) {
+            fail error("'$find' is only a part of an equation, in shape '$shape' of slide '${slide.id}', and not text in one row. Change it with set_equation.")
+        } }
         fail error("'$find' was not found. Text can be split over lines; check it with slides_read, or set match_case to false.")
     }
-    Answer {}.count("count", total).with("slides", list_value(places))
+    let out = Answer {}.count("count", total)
+    if inside > 0 { out.put("in_equations", std.json.Value.from_u64(inside)) }
+    if drawn > 0 { out.put("in_diagrams", std.json.Value.from_u64(drawn)) }
+    out.with("slides", list_value(places))
 }
 
+/// The first shape of a slide with an equation that has this in it, as LaTeX or as text.
+fn Editor.equation_with(mut ed: Editor, part: str, find: str) -> Option<str> fails { office_files.Error } {
+    let x = ed.deck.package.trees[ed.tree_at(part)?]
+    let wanted = find.replace(" ", "")
+    if wanted == "" { return .None }
+    for own in list_shapes(x) {
+        if x.is(own.node, "grpSp") { continue }
+        for e in equations_in(x, own.node) { if math_at(x, e) is .Some(math) {
+            if math.to_latex().replace(" ", "").contains(wanted) || math.to_text().replace(" ", "").contains(wanted) { return .Some(own.id.clone()) }
+        } }
+    }
+    .None
+}
+
+/// How often a text was replaced in words, and inside of equations and SmartArt diagrams.
+@derive(Copy)
+struct Replaced { words: u64, equations: u64, diagrams: u64 }
+
+fn Replaced.all(r: Replaced) -> u64 { r.words + r.equations + r.diagrams }
+
 /// Replaces text everywhere in a part, and tells how often.
-fn Editor.replace_on(mut ed: Editor, part: str, find: str, with: str, case: Case, is_slide: bool) -> u64 fails { office_files.Error } {
+fn Editor.replace_on(mut ed: Editor, part: str, find: str, with: str, case: Case, is_slide: bool) -> Replaced fails { office_files.Error } {
+    let diagrams = if is_slide { ed.replace_in_diagrams(part, find, with, case)? } else { 0 }
     let tree = ed.tree_at(part)?
     let found: Vec<office_files.NodeId> = []
+    let formulas: Vec<office_files.NodeId> = []
+    let holders: Vec<office_files.NodeId> = []
+    let letters: drawing_math.Case = if case == .Same { .Same } else { .Any }
     let own = ed.deck.package.trees[tree]
-    for p in tagged(own, own.root(), "p") { if !matches_of(words_in(own, p), find, case).is_empty() { found.push(p) } }
-    if found.is_empty() { return 0 }
+    for p in tagged(own, own.root(), "p") { if !matches_in(own, p, find, case).is_empty() { found.push(p) } }
+    // The version of a shape for older programs has no equations, and follows the other one.
+    for node in top_down(own) { for e in equations_in(own, node) {
+        if !drawing_math.has_letters(own, e, find, letters) { continue }
+        formulas.push(e)
+        if !holders.contains(node) { holders.push(node) }
+    } }
+    if found.is_empty() && formulas.is_empty() { return Replaced { words: 0, equations: 0, diagrams } }
     let shapes: Vec<Spot> = []
     if is_slide {
         for one in list_shapes(own) {
             let .Some(body) = own.child(one.node, "txBody") else { continue }
-            if (found.any { p => own.parent(p) == .Some(body) }) { shapes.push(Spot { part: part.clone(), tree, node: one.node, id: one.id.clone() }) }
+            if holders.contains(one.node) || (found.any { p => own.parent(p) == .Some(body) }) { shapes.push(Spot { part: part.clone(), tree, node: one.node, id: one.id.clone() }) }
         }
     }
     let _ = ed.edited(part)?
     let count: u64 = 0
-    for p in found { count += replace_in(mut ed.deck.package.trees[tree], p, find, with, case)? }
+    for p in found {
+        let done = replace_in(mut ed.deck.package.trees[tree], p, find, with, case)?
+        if is_shown(ed.deck.package.trees[tree], p) { count += done }
+    }
+    let inside: u64 = 0
+    for e in formulas { inside += drawing_math.replace_letters(mut ed.deck.package.trees[tree], e, find, with, letters) }
+    for node in holders { settle_equations(mut ed.deck.package.trees[tree], node)? }
     for spot in shapes { ed.refit(spot) }
-    count
+    Replaced { words: count, equations: inside, diagrams }
+}
+
+/// Whether something is not only in a version of a shape for older programs.
+fn is_shown(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let inner = node
+    for e in x.ancestors(node) {
+        if x.is(e, "AlternateContent") { if branch_of(x, e) is .Some(branch) { if is_branch(x, inner) && inner != branch { return false } } }
+        inner = e
+    }
+    true
+}
+
+/// The shapes of a slide or a page of notes that are no groups, also those in groups.
+fn top_down(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for own in list_shapes(x) { if !x.is(own.node, "grpSp") { out.push(own.node) } }
+    out
 }

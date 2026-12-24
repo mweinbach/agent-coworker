@@ -329,6 +329,7 @@ fn Editor.bring_page(mut ed: Editor, mut from: Donor, source: str, part: str, fi
     let moved = ed.move_relations(mut from, source, fixed)?
     let root = page.root()
     drop_dead(mut page, root, moved.dead)
+    drop_comment_link(mut page)
     let _ = ed.deck.package.set_xml(part, page)?
     ed.deck.package.set_type(part, kind)?
     ed.deck.package.set_relations(part, moved.all)?
@@ -342,26 +343,7 @@ fn Editor.bring_layout(mut ed: Editor, mut from: Donor, source: str) -> str fail
     let master = found ?? slide_files.linked_part(ed.deck.package, main, "slideMaster") ?? fail error("The deck has no slide master.")
     let part = ed.deck.package.free_name("ppt/slideLayouts/slideLayout", "xml")
     ed.bring_page(mut from, source, part, [("slideMaster", master.clone())])?
-    ed.deck.package.set_type(part, "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml")?
-    // Masters and layouts share one series of numbers, which starts here.
-    let highest: u64 = 2147483648
-    let owners = ed.deck.package.all_related(main, "slideMaster")?
-    owners.push(main)
-    for owner in owners {
-        let tree = ed.tree_at(owner)?
-        let root = ed.deck.package.trees[tree].root()
-        for tag in ["sldMasterId", "sldLayoutId"] { for e in tagged(ed.deck.package.trees[tree], root, tag) {
-            let n = slide_files_whole(ed.deck.package.trees[tree].attr(e, "id") ?? "") ?? 0
-            if n <= 4294967295 { highest = std.num.max(highest, n) }
-        } }
-    }
-    if highest >= 4294967295 { fail error("The deck has no layout numbers left.") }
-    let link = ed.deck.package.relate(master, "slideLayout", .Part(part.clone()))?
-    let tree = ed.edited(master)?
-    let root = ed.deck.package.trees[tree].root()
-    let list = ed.deck.package.trees[tree].ensure_after(root, "p:sldLayoutIdLst", ["cSld", "clrMap"])
-    let e = ed.deck.package.trees[tree].fragment("<p:sldLayoutId id=\"${highest + 1}\" r:id=\"${quoted(link)}\"/>")?
-    ed.deck.package.trees[tree].append(list, e)
+    ed.list_layout(part, master)?
     part
 }
 

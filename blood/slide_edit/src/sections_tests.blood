@@ -1,0 +1,43 @@
+namespace slide_edit
+
+priv const FIVE: str = "[{ 'title': 'A' }, { 'title': 'B' }, { 'title': 'C' }, { 'title': 'D' }, { 'title': 'E' }]"
+
+/// The sections of a deck, such as `Intro: s256 s257 | End: s258`.
+fn parts_of(ed: Editor) -> str {
+    let out: Vec<str> = []
+    for own in sections(ed.deck) { out.push("${own.name}: ${std.text.join(own.slides, " ")}") }
+    std.text.join(out, " | ")
+}
+
+test "slides are sorted into sections" {
+    let ed = build(FIVE)?
+    let done = edited(mut ed, "[{ 'op': 'add_section', 'slide': 3, 'name': 'Middle' }, { 'op': 'add_section', 'slide': 5, 'name': 'End & rest' }]")?
+    assert parts_of(ed) == "Default Section: s256 s257 | Middle: s258 s259 | End & rest: s260"
+    assert told(done, "1.sections") == "[{'name':'Default Section','from':1,'slides':2},{'name':'Middle','from':3,'slides':2},{'name':'End & rest','from':5,'slides':1}]"
+    // Slides that come, go or move keep the sections right.
+    let _ = edited(mut ed, "[{ 'op': 'add_slide', 'position': 3 }, { 'op': 'delete_slide', 'slide': 1 }, { 'op': 'rename_section', 'section': 1, 'name': 'Start' }]")?
+    assert parts_of(ed) == "Start: s257 s261 | Middle: s258 s259 | End & rest: s260"
+    let _ = edited(mut ed, "[{ 'op': 'move_section', 'section': 'middle', 'position': 3 }]")?
+    assert parts_of(ed) == "Start: s257 s261 | End & rest: s260 | Middle: s258 s259"
+    assert titles(mut ed)? == "B | - | E | C | D"
+    // The slides of a section that goes stay in the deck.
+    let _ = edited(mut ed, "[{ 'op': 'delete_section', 'section': 'End & rest' }]")?
+    assert parts_of(ed) == "Start: s257 s261 s260 | Middle: s258 s259"
+    let _ = edited(mut ed, "[{ 'op': 'delete_section', 'section': 1 }]")?
+    assert parts_of(ed) == "Middle: s257 s261 s260 s258 s259"
+    let _ = edited(mut ed, "[{ 'op': 'delete_section', 'section': 1 }]")?
+    assert !ed.deck.package.text(ed.deck.main)?.contains("sectionLst")
+    assert titles(mut ed)? == "B | - | E | C | D"
+}
+
+test "a section goes with its slides when that is wanted" {
+    let ed = build(FIVE)?
+    let _ = edited(mut ed, "[{ 'op': 'add_section', 'slide': 1, 'name': 'All' }, { 'op': 'add_section', 'slide': 4, 'name': 'Last' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'delete_section', 'section': 'Last', 'delete_slides': true }]")?
+    assert parts_of(ed) == "All: s256 s257 s258" && titles(mut ed)? == "A | B | C"
+    assert refused(mut ed, "[{ 'op': 'delete_section', 'section': 'All', 'delete_slides': true }]")?.contains("at least one slide")
+    assert refused(mut ed, "[{ 'op': 'add_section', 'slide': 1, 'name': 'Again' }]")?.contains("already starts at slide 1")
+    assert refused(mut ed, "[{ 'op': 'rename_section', 'section': 'Nope', 'name': 'x' }]")?.contains("The deck has: 1 'All'")
+    assert refused(mut ed, "[{ 'op': 'add_section', 'slide': 2, 'name': '  ' }]")?.contains("cannot be empty")
+    assert refused(mut ed, "[{ 'op': 'move_section', 'section': 1, 'position': 2 }]")?.contains("from 1 to 1")
+}

@@ -136,15 +136,43 @@ fn with_first_click(text: str) -> str {
     out
 }
 
+/// Relations to sounds that their part doesn't name anymore are gone here, and the sounds with them. Rust leaves them behind when
+/// their animations go with a shape. Gives the names of the parts where that is all that changed, and of those sounds.
+fn dropped_sounds(before: Contents, after: Contents) -> Vec<str> fails { office_files.Error } {
+    let out: Vec<str> = []
+    for name in before.all.keys_cloned() {
+        if !name.starts_with("ppt/slides/_rels/") || before.all.get_cloned(name) == after.all.get_cloned(name) { continue }
+        let (.Some(old), .Some(new)) = (before.all.get_cloned(name), after.all.get_cloned(name)) else { continue }
+        let .Some(slide) = after.all.get_cloned(name.replace("_rels/", "").replace(".rels", "")) else { continue }
+        let (a, b, x) = (tree_of(old)?, tree_of(new)?, tree_of(slide)?)
+        let kept = [b.outer(e) for e in b.elements(b.root())]
+        let lost: Vec<str> = []
+        for e in a.elements(a.root()) {
+            if kept.contains(a.outer(e)) || uses_link(x, x.root(), a.attr(e, "Id") ?? "") || !(a.attr(e, "Type") ?? "").ends_with("/audio") { continue }
+            lost.push((a.attr(e, "Target") ?? "").replace("../", "ppt/"))
+        }
+        if lost.len() + kept.len() != a.elements(a.root()).len() { continue }
+        out.push(name.clone())
+        out.append_move(lost)
+    }
+    out
+}
+
+fn tree_of(bytes: [u8]) -> office_files.Xml fails { office_files.Error } {
+    office_files.Xml.parse(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail error("This is no text.") }, .Slide)?
+}
+
 /// How the parts differ from what Rust made. Empty when they are the same.
 fn parts_difference(before: Contents, after: Contents, wanted: std.json.Value) -> str fails { office_files.Error } {
+    let dropped = dropped_sounds(before, after)?
     let drawn = drawn_names(before, after, wanted)
     let (there, here): (str, str) = if drawn is .Some(both) { both } else { ("", "") }
     for name in after.all.keys_cloned() {
         if name == "docProps/core.xml" || name == here || wanted.get_view(name).is_some() || before.all.get_cloned(name) == after.all.get_cloned(name) { continue }
+        if dropped.contains(name) { continue }
         return "$name is only changed here: ${(after.all.get_cloned(name) ?? []).to_str() catch { std.Malformed { .. } => "bytes" }}"
     }
-    for name in before.all.keys_cloned() { if !after.all.contains(name) && wanted.get_view(name).is_none() { return "$name is only gone here" } }
+    for name in before.all.keys_cloned() { if !after.all.contains(name) && wanted.get_view(name).is_none() && !dropped.contains(name) { return "$name is only gone here" } }
     for name in keys_in(wanted) {
         if name == there { continue }
         let .Some(value) = wanted.get_view(name) else { continue }
@@ -218,6 +246,28 @@ fn act(b: Bench, mut ed: Editor, case: std.json.Value) -> std.json.Value fails {
     .Null
 }
 
+/// Fields that operations have only here.
+priv const NEW_FIELDS: [str; 2] = ["equation", "equations"]
+
+/// Fields that `format_shape` has only here.
+priv const NEW_SHAPE_FIELDS: [str; 2] = ["crop", "link"]
+
+/// An error that lists the fields of an operation, without those that Rust doesn't know.
+fn as_in_rust(own: str, case: std.json.Value) -> str {
+    let message = own.replace("'geometry', 'corner_radius', 'crop', or 'link'.", "'geometry', or 'corner_radius'.")
+    let mark = "The fields here are: "
+    let start = message.find(mark) catch { std.NotFound { .. } => return message.clone() }
+    let from = start + mark.len()
+    let listed = message[from..message.len() - 1].clone()
+    let names: Vec<str> = []
+    let of_shapes = case.encode().contains("\"format_shape\"")
+    for name in listed.split(", ") {
+        let ours = is_one_of(name, NEW_FIELDS) || (of_shapes && is_one_of(name, NEW_SHAPE_FIELDS))
+        if !ours { names.push(name.clone()) }
+    }
+    "${message[..from]}${std.text.join(names, ", ")}."
+}
+
 /// How one case comes out otherwise than in Rust. Empty when it is the same.
 fn case_difference(b: Bench, case: std.json.Value, wanted: std.json.Value) -> str fails { office_files.Error } {
     if wanted.get_view("panic").is_some() { return "" }
@@ -248,7 +298,7 @@ fn case_difference(b: Bench, case: std.json.Value, wanted: std.json.Value) -> st
             }
             parts_difference(before, Contents.of(ed.deck)?, wanted.get_view("parts") ?? std.json.Value.Null)?
         }
-        .Err(e) => if (error ?? "") == e.message { "" } else { "It says '${e.message}', and Rust '${error ?? "did it"}'" }
+        .Err(e) => if (error ?? "") == as_in_rust(e.message, case) { "" } else { "It says '${e.message}', and Rust '${error ?? "did it"}'" }
     }
 }
 

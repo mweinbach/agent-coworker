@@ -59,7 +59,7 @@ struct Joint { line: Spot, placed: slide_files.Placed, ends: [Option<Held>; 2] }
 /// What an end of a line is attached to.
 struct Held { id: str, placed: slide_files.Placed }
 
-priv const JOINTS: [str; 2] = ["stCxn", "endCxn"]
+const JOINTS: [str; 2] = ["stCxn", "endCxn"]
 
 /// The id of the shape at an end of a line.
 fn held_at(x: office_files.Xml, line: office_files.NodeId, end: str) -> Option<str> { x.attr(x.path(line, ["nvCxnSpPr", "cNvCxnSpPr", end.clone()])?, "id") }

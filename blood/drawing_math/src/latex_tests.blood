@@ -1,0 +1,112 @@
+namespace drawing_math
+
+/// Equations as they are written again.
+const SAME: [str; 47] = [
+    r"\frac{a+b}{c}", r"x_i^2", r"x_{ij}^{n+1}", r"\sqrt{x}", r"\sqrt[3]{x+1}", r"\sum_{i=1}^n i=0", r"\int_0^1 f(x)\,dx", r"\prod\nolimits_k a_k", r"\int\limits_a^b x",
+    r"\left(\frac{a}{b}\right)^2", r"\left[a\middle|b\right.", r"\begin{pmatrix}a & b \\ c & d\end{pmatrix}", r"\begin{matrix}1 & 2\end{matrix}", r"\begin{array}{lr}1 & 2\end{array}",
+    r"\begin{cases}x & x>0 \\ 0 & x<0\end{cases}", r"\begin{aligned}a & =b \\ c & =d\end{aligned}", r"\hat{x}", r"\widehat{abc}", r"\vec{v}", r"\overline{ab}", r"\underline{x}", r"\dot{x}", r"\ddot{x}",
+    r"\underbrace{a+b}_{n}", r"\overbrace{a}^{m}", r"\sin x", r"\cos^2 x", r"\sin\left(x\right)", r"\lim_{x\rightarrow0} f(x)", r"\max_{x} f", r"\operatorname{Var}(X)", r"\operatorname*{argmax}_{x} f",
+    r"\mathbb{R}", r"\mathcal{L}", r"\mathfrak{g}", r"\mathbf{v}", r"\mathrm{d}x", r"\mathsf{T}", r"\mathtt{x}", r"\boldsymbol{x}", r"\text{if }x", r"\boxed{E=mc^2}", r"\cancel{x}", r"\binom{n}{k}", r"f'(x)", r"\overset{!}{=}",
+    r"\xrightarrow{f}",
+]
+
+test "LaTeX comes back as it was" {
+    for text in SAME {
+        let math = parse_latex(text)?
+        assert_text(math.to_latex(), text)
+        // And after it was in a file of Word and of PowerPoint.
+        let word = "<x $SPACES_OF_XML>${math.to_xml(XmlLook {})}</x>"
+        assert_text(read_xml(word, .Word)?.to_latex(), text)
+        let slide = "<x $SPACES_OF_XML>${math.to_xml(XmlLook { flavor: .Slide, attributes: " lang=\"en-US\"" })}</x>"
+        assert_text(read_xml(slide, .Slide)?.to_latex(), text)
+    }
+}
+
+fn assert_text(found: str, wanted: str) {
+    if found != wanted { dbg("$found instead of $wanted") }
+    assert found == wanted
+}
+
+test "other ways to write the same" {
+    let pairs = [
+        (r"$$x$$", "x"), (r"\(x\)", "x"), (r"\[x\]", "x"), (r"x^{2}", "x^2"), (r"x^2_i", "x_i^2"), (r"\dfrac12", r"\frac{1}{2}"), (r"{a \over b}", r"\frac{a}{b}"), (r"{n \choose k}", r"\binom{n}{k}"),
+        (r"a \le b", r"a\le b"), (r"a \leq b", r"a\le b"), (r"\not= \not\in", r"\ne\notin"), (r"\bm{x}", r"\boldsymbol{x}"), (r"\begin{align*}a&=b\\\end{align*}", r"\begin{aligned}a & =b\end{aligned}"),
+        (r"\mathrm{sin}x", r"\sin x"), (r"{\bf v}w", r"\mathbf{v}w"), (r"a % comment", "a"), (r"\left<x\right>", r"\left\langle x\right\rangle"), (r"x''", "x''"), (r"\label{e}x\nonumber", "x"), (r"\displaystyle x", "x"),
+    ]
+    for (text, wanted) in pairs {
+        let own = "${text.replace("$$x$$", "$$x$$")}"
+        assert_text(parse_latex(own)?.to_latex(), wanted)
+    }
+    assert parse_latex(r"\[x\]")?.is_display
+    assert !parse_latex(r"\(x\)")?.is_display
+    assert parse_latex(r"a\\b")?.lines.len() == 2
+}
+
+test "what is wrong with LaTeX is said in plain words" {
+    assert message_of(try { parse_latex(r"\foo{x}")? }) == "The LaTeX command \\foo isn't known."
+    assert message_of(try { parse_latex(r"\frac{a}")? }) == "The equation ends where a part is missing."
+    assert message_of(try { parse_latex(r"{a")? }) == "The equation has a { without a } after it."
+    assert message_of(try { parse_latex(r"a}")? }) == "The equation has a } without a { before it."
+    assert message_of(try { parse_latex(r"\left(a")? }) == "The equation has a \\left without a \\right."
+    assert message_of(try { parse_latex(r"a&b")? }) == "The equation has a & outside of a matrix or an aligned group."
+    assert message_of(try { parse_latex(r"x^2^3")? }) == "The equation has two exponents after each other. Put { } around the first part."
+    assert message_of(try { parse_latex(r"\begin{matrix}a")? }) == "The equation has a \\begin{matrix} without an \\end."
+    assert message_of(try { parse_latex(r"\begin{matrix}a\end{pmatrix}")? }) == "The equation has a \\begin{matrix} that ends with \\end{pmatrix}."
+    assert message_of(try { parse_latex(r"\begin{tikzpicture}a\end{tikzpicture}")? }) == "The LaTeX environment tikzpicture isn't known."
+    assert message_of(try { parse_latex("\\")? }) == "The equation ends with a backslash."
+    let deep = ""
+    for _ in 0..1000 { deep.push("{") }
+    assert message_of(try { parse_latex(deep)? }) == "The equation is nested too deeply."
+    let long = ""
+    for _ in 0..200001 { long.push("x") }
+    assert message_of(try { parse_latex(long)? }) == "The equation is longer than 200000 bytes."
+}
+
+test "LaTeX that is cut anywhere is read or refused" {
+    for text in [r"\sum_{i=1}^n\left(\frac{a}{b}\middle|\sqrt[3]{x}\right)^2+\begin{pmatrix}a&b\\c\end{pmatrix}\text{if é}\operatorname*{x}_{y}\xrightarrow[a]{b}'", r"\sin^2(x)\not=\int\limits_0^1\substack{a\\b}\prescript{1}{2}{x}\pmod{n}\\[2pt]\mathbb{R}\big(\tag{1}"] {
+        for end in 0..=text.len() {
+            if !text.is_char_boundary(end) { continue }
+            let math = try { parse_latex(text[0..end])? } catch { Error { .. } => continue }
+            let again = math.to_latex()
+            assert is_drawable(set_math(math, SetOptions { width: .Some(200.0) }))
+            let third = parse_latex(again)?.to_latex()
+            assert_text(parse_latex(third)?.to_latex(), third)
+        }
+    }
+}
+
+test "plain text of equations" {
+    let pairs = [
+        (r"\frac{a+b}{2}", "(a+b)/2"), (r"x^2", "x^2"), (r"x_{i+1}", "x_(i+1)"), (r"\sqrt{x}", "√(x)"), (r"\sqrt[3]{x}", "∛(x)"), (r"\sum_{i=1}^n i", "∑_(i=1)^n i"), (r"\sin x", "sin x"),
+        (r"\begin{pmatrix}a&b\\c&d\end{pmatrix}", "([a, b; c, d])"), (r"\hat{x}", "x\u{302}"), (r"\lim_{x\to 0}x", "lim_(x→0) x"), (r"f'(x)", "f′(x)"), (r"\mathbb{R}", "R"),
+    ]
+    for (text, wanted) in pairs { assert_text(parse_latex(text)?.to_text(), wanted) }
+    assert word_math(letters("𝑥∈ℝ"))?.to_text() == "x∈ℝ"
+}
+
+/// Replaces in an equation as PowerPoint or Word has it, and gives the new one as LaTeX and how often.
+fn replaced_in(latex: str, flavor: Flavor, find: str, with: str, case: Case) -> str fails { Error, office_files.Error } {
+    let x = office_files.Xml.parse(parse_latex(latex)?.to_xml(XmlLook { flavor }), .Word)?
+    let is_there = has_letters(x, x.root(), find, case)
+    let count = replace_letters(mut x, x.root(), find, with, case)
+    assert is_there == (count > 0)
+    "$count ${read(x, x.root()).to_latex()}"
+}
+
+test "text in an equation is replaced as it looks to people" {
+    for flavor in [Flavor.Word, .Slide] {
+        assert replaced_in(r"E=mc^{2}", flavor, "E", "F", .Same)? == "1 F=mc^2"
+        assert replaced_in(r"\frac{x+1}{x}", flavor, "x", "ab", .Same)? == r"2 \frac{ab+1}{ab}"
+        assert replaced_in(r"\sum_{i=2024}^{n}x", flavor, "2024", "2025", .Same)? == r"1 \sum_{i=2025}^n x"
+        assert replaced_in(r"a-b", flavor, "a-b", "c-d", .Same)? == "1 c-d"
+        assert replaced_in(r"\text{Net sales}=x", flavor, "net", "Gross", .Any)? == r"1 \text{Gross sales}=x"
+        assert replaced_in(r"\alpha+\mathbf{v}", flavor, "v", "w", .Same)? == r"1 \alpha+\mathbf{w}"
+    }
+    // What is in two rows is no text that people see together, and nothing but the text changes.
+    let x = office_files.Xml.parse(parse_latex(r"\frac{a+b}{2}")?.to_xml(XmlLook { flavor: .Slide }), .Word)?
+    let before = x.outer(x.root())
+    assert replace_letters(mut x, x.root(), "b2", "z", .Same) == 0 && replace_letters(mut x, x.root(), "", "z", .Same) == 0
+    assert x.outer(x.root()) == before
+    // All of a row can go.
+    assert replace_letters(mut x, x.root(), "a+b", "", .Same) == 1 && read(x, x.root()).to_latex() == r"\frac{}{2}"
+}

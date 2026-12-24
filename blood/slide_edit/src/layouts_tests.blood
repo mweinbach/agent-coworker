@@ -1,0 +1,142 @@
+namespace slide_edit
+
+priv const THREE: str = "[{ 'title': 'A', 'body': ['x'] }, { 'title': 'B', 'body': ['y'] }, { 'title': 'C' }]"
+
+/// The names of the layouts.
+fn layout_names(mut ed: Editor) -> str {
+    let out: Vec<str> = []
+    for own in ed.deck.layouts() { out.push(own.name.clone()) }
+    std.text.join(out, " | ")
+}
+
+/// What a slide's layout is called.
+fn layout_at(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = slide_files.linked_part(ed.deck.package, part_at(mut ed, position)?, "slideLayout") ?? ""
+    for own in ed.deck.layouts() { if own.part == part { return own.name.clone() } }
+    "-"
+}
+
+/// The size of the text and the color of a shape on a slide, as they are drawn.
+fn look_at(mut ed: Editor, position: u64, id: str) -> str fails { office_files.Error } {
+    let own = boxed(mut ed, position, id)?.text ?? fail error("There is no text.")
+    let color = own.color ?? drawing.Color.rgb(0, 0, 0)
+    "${number_value(own.smallest).encode()} ${color.r} ${color.g} ${color.b}"
+}
+
+test "text formats of a master reach all slides" {
+    let ed = build(THREE)?
+    let done = edited(mut ed, "[{ 'op': 'format_text', 'slide': 'master', 'shape': '2', 'size': 20, 'color': '#FF0000', 'align': 'right' }]")?
+    assert told(done, "0.slide") == "master" && told(done, "0.levels") == "[1]"
+    assert look_at(mut ed, 1, "2")? == "20 255 0 0" && look_at(mut ed, 3, "2")? == "20 255 0 0"
+    // The levels of the body, each on its own.
+    let body = edited(mut ed, "[{ 'op': 'format_text', 'slide': 'master', 'shape': '3', 'level': 1, 'size': 11, 'bullet': 'number' }]")?
+    assert told(body, "0.levels") == "[1]"
+    assert look_at(mut ed, 1, "3")?.starts_with("11 ")
+    assert look_at(mut ed, 1, "2")?.starts_with("20 ")
+}
+
+test "a placeholder of a layout moves those of its slides" {
+    let ed = build(THREE)?
+    let layout = layout_at(mut ed, 1)?
+    let done = edited(mut ed, "[{ 'op': 'set_position', 'slide': 'layout:$layout', 'shape': '2', 'x': 100, 'y': 200, 'width': 300, 'height': 50 }]")?
+    assert told(done, "0.slide") == "layout:$layout"
+    assert place(mut ed, 1, "2")? == "100 200 300 50"
+    // When it goes, they stay where they are.
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 'layout:$layout', 'shape': '2' }]")?
+    assert place(mut ed, 1, "2")? == "100 200 300 50"
+}
+
+test "a logo on a master or a layout shows on its slides" {
+    let ed = build(THREE)?
+    let done = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 'master', 'path': 'photo.png', 'x': 10, 'y': 10, 'width': 40, 'ref': 'logo' }, { 'op': 'set_alt_text', 'shape': 'logo', 'text': 'Logo' }, { 'op': 'set_background', 'slide': 'layout:1', 'fill': '#112233' }, { 'op': 'add_text_box', 'slide': 'layout:2', 'x': 1, 'y': 2, 'width': 90, 'text': 'Secret' }]")?
+    assert told(done, "1.slide") == "master"
+    assert std.text.show(drawn(mut ed, 1)?.page.ops).contains("Picture")
+    let changed = edited(mut ed, "[{ 'op': 'replace_text', 'slides': ['layout:2'], 'find': 'Secret', 'replace': 'Open' }]")?
+    assert told(changed, "0.count") == "1"
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 'master', 'shape': '${told(done, "0.shape")}' }]")?
+    assert count_parts(ed, "ppt/media/") == 0
+}
+
+test "what makes no sense on a layout is refused" {
+    let ed = build(THREE)?
+    assert refused(mut ed, "[{ 'op': 'set_notes', 'slide': 'master', 'text': 'x' }]")?.contains("works on slides, not on layouts or masters")
+    assert refused(mut ed, "[{ 'op': 'delete_slide', 'slide': 'layout:1' }]")?.contains("works on slides, not on layouts or masters")
+    assert refused(mut ed, "[{ 'op': 'add_shape', 'slide': 'master', 'x': 1, 'y': 1, 'width': 9, 'height': 9, 'ref': 'm' }, { 'op': 'add_animation', 'shape': 'm', 'effect': 'fade' }]")?.contains("not on layouts or masters")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 'master:2', 'shape': '2', 'text': 'x' }]")?.contains("There is no master '2'")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 'layout:Nope', 'shape': '2', 'text': 'x' }]")?.contains("There is no such layout")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 'master', 'shape': '99', 'text': 'x' }]")?.contains("'master' has no shape '99'")
+    assert refused(mut ed, "[{ 'op': 'format_text', 'slide': 'master', 'shape': '2', 'link': 'https://a.example' }]")?.contains("can't have a link")
+}
+
+test "layouts are made, named and deleted" {
+    let ed = build(THREE)?
+    let old = layout_names(mut ed)
+    let count = ed.deck.layouts().len()
+    let done = edited(mut ed, "[{ 'op': 'add_layout', 'name': 'Two & pictures', 'ref': 'new' }, { 'op': 'add_placeholder', 'slide': 'new', 'kind': 'picture', 'x': 40, 'y': 120, 'width': 200, 'height': 200 }, { 'op': 'add_placeholder', 'slide': 'new', 'kind': 'text', 'x': 300, 'y': 120, 'width': 300, 'height': 200, 'text': 'Say it short', 'name': 'Words' }, { 'op': 'add_slide', 'layout': 'Two & pictures', 'title': 'New', 'body': 'Hello' }]")?
+    assert layout_names(mut ed) == "$old | Two & pictures"
+    assert told(done, "1.slide") == "layout:Two & pictures"
+    assert told(done, "3.placeholders.2.kind") == "pic" && told(done, "3.placeholders.3.name") == "Words"
+    assert place(mut ed, 4, told(done, "3.placeholders.3.shape"))? == "300 120 300 200"
+    let _ = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 4, 'path': 'photo.png', 'placeholder': '${told(done, "3.placeholders.2.shape")}' }, { 'op': 'rename_layout', 'layout': 'two & pictures', 'name': 'Photo' }, { 'op': 'add_layout', 'name': 'Photo 2', 'copy_of': 'Photo' }]")?
+    assert layout_at(mut ed, 4)? == "Photo"
+    assert refused(mut ed, "[{ 'op': 'rename_layout', 'layout': 'Photo', 'name': 'photo 2' }]")?.contains("already")
+    assert refused(mut ed, "[{ 'op': 'delete_layout', 'layout': 'Photo' }]")?.contains("1 slide(s) use the layout 'Photo'")
+    let gone = edited(mut ed, "[{ 'op': 'delete_layout', 'layout': 'Photo', 'move_to': 'Photo 2' }]")?
+    assert layout_at(mut ed, 4)? == "Photo 2" && told(gone, "0.layouts_left") == "${count + 1}"
+    let clean = edited(mut ed, "[{ 'op': 'delete_layout', 'unused': true }]")?
+    assert told(clean, "0.masters_deleted") == "0" && ed.deck.layouts().len() < count
+    assert count_parts(ed, "ppt/slideLayouts/") == ed.deck.layouts().len()
+    let left = ed.deck.layouts()[0].name.clone()
+    for own in ed.deck.layouts() { assert layout_at(mut ed, 1)? == own.name || layout_at(mut ed, 3)? == own.name || layout_at(mut ed, 4)? == own.name }
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slides': [2, 3, 4] }, { 'op': 'delete_layout', 'unused': true }]")?
+    assert ed.deck.layouts().len() == 1
+    assert refused(mut ed, "[{ 'op': 'delete_layout', 'layout': '$left', 'move_to': '$left' }]")?.contains("another layout")
+}
+
+test "a slide gets a placeholder of its layout back" {
+    let ed = build(THREE)?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '3' }]")?
+    let kind = if refused(mut ed, "[{ 'op': 'add_placeholder', 'slide': 1, 'kind': 'chart' }]")?.contains("still has: content") { "content" } else { "text" }
+    let done = edited(mut ed, "[{ 'op': 'add_placeholder', 'slide': 1, 'kind': '$kind', 'text': 'Back' }]")?
+    assert told(shape_in(shown(mut ed, 1)?, told(done, "0.shape")), "text") == "Back"
+    assert refused(mut ed, "[{ 'op': 'add_placeholder', 'slide': 1, 'kind': '$kind' }]")?.contains("It has all placeholders of its layout")
+    assert refused(mut ed, "[{ 'op': 'add_placeholder', 'slide': 'layout:1', 'kind': 'title' }]")?.contains("only one")
+    assert refused(mut ed, "[{ 'op': 'add_placeholder', 'slide': 'master', 'kind': 'chart' }]")?.contains("A master has only")
+}
+
+/// Gives a deck a second master with a theme and one layout of its own.
+fn second_master(mut ed: Editor) fails { office_files.Error } {
+    let p: str = "ppt/slideMasters/slideMaster2.xml"
+    let main = ed.deck.main.clone()
+    let old = masters(ed.deck)[0].clone()
+    let theme = slide_files.linked_part(ed.deck.package, old, "theme") ?? ""
+    let layout = ed.deck.layouts()[0].part.clone()
+    ed.deck.package.copy_part(old, p)?
+    ed.deck.package.copy_part(theme, "ppt/theme/theme9.xml")?
+    ed.deck.package.copy_part(layout, "ppt/slideLayouts/slideLayout90.xml")?
+    let _ = ed.deck.package.relate(p, "theme", .Part("ppt/theme/theme9.xml"))?
+    let _ = ed.deck.package.relate("ppt/slideLayouts/slideLayout90.xml", "slideMaster", .Part(p.clone()))?
+    let tree = ed.edited(p)?
+    let x = ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "sldLayoutIdLst") ?? fail error("no list")
+    ed.deck.package.trees[tree].clear(x)
+    ed.list_layout("ppt/slideLayouts/slideLayout90.xml", p)?
+    let link = ed.deck.package.relate(main, "slideMaster", .Part(p.clone()))?
+    let list = ed.deck.package.trees[ed.deck.main_tree].child(ed.deck.package.trees[ed.deck.main_tree].root(), "sldMasterIdLst") ?? fail error("no list")
+    let e = ed.deck.package.trees[ed.deck.main_tree].fragment("<p:sldMasterId id=\"2147484000\" r:id=\"$link\"/>")?
+    ed.deck.package.trees[ed.deck.main_tree].append(list, e)
+    ed.name_layout("ppt/slideLayouts/slideLayout90.xml", "Other")?
+    reopen(mut ed)?
+}
+
+test "masters without a slide go with their themes" {
+    let ed = build(THREE)?
+    second_master(mut ed)?
+    let done = edited(mut ed, "[{ 'op': 'add_shape', 'slide': 'master:2', 'x': 1, 'y': 1, 'width': 9, 'height': 9 }]")?
+    assert told(done, "0.slide") == "master:2"
+    assert refused(mut ed, "[{ 'op': 'delete_layout', 'layout': 'Other' }]")?.contains("the only layout of its master")
+    // All slides move to the second master, and the first one goes.
+    let gone = edited(mut ed, "[{ 'op': 'set_layout', 'slide': 1, 'layout': 'Other' }, { 'op': 'set_layout', 'slide': 2, 'layout': 'Other' }, { 'op': 'set_layout', 'slide': 3, 'layout': 'Other' }, { 'op': 'delete_layout', 'unused': true }]")?
+    assert told(gone, "3.masters_deleted") == "1" && layout_names(mut ed) == "Other"
+    assert count_parts(ed, "ppt/theme/") == 1 && count_parts(ed, "ppt/slideMasters/") == 1
+    assert titles(mut ed)? == "A | B | C"
+}

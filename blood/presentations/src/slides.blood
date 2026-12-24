@@ -73,6 +73,10 @@ pub fn Slides.outline(mut s: Slides, from: u64, count: u64) -> std.json.Value fa
     out.put("theme", theme_json(s.deck))
     let layouts = [own.name.clone() for own in s.deck.layouts()]
     out.put("layouts", texts_value(layouts))
+    let masters = slide_edit.masters(s.deck).len()
+    if masters > 1 { out.count("masters", masters) }
+    let sections = slide_edit.sections(s.deck)
+    if !sections.is_empty() { out.put("sections", slide_edit.sections_json(sections, [own.id.clone() for own in s.all])) }
     out.put("slides", list_value(list))
     out.value()
 }
@@ -143,33 +147,56 @@ fn Slides.drawn(mut s: Slides, index: u64) -> slide_layout.DrawnSlide needs { dr
     s.drawer.draw(mut s.deck, part, number, slide_layout.DrawOptions {}) catch { office_files.Error { message } => fail plain(message) }
 }
 
-/// One slide with its shapes, what moves and plays on it, its notes, and problems with its layout.
+/// One slide with its shapes, what moves and plays on it, its notes and comments, and problems with its layout.
 pub fn Slides.read_slide(mut s: Slides, index: u64, options: ReadOptions) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
     let part = s.part(index)?
     let drawn = s.drawn(index)?
+    let comments = slide_edit.comments(mut s.deck, part)
     let chain = s.deck.chain(part) catch { office_files.Error { message } => fail plain(message) }
-    let tree: view office_files.Xml = s.deck.package.trees[chain.slide.tree]
-    let places = std.BTreeMap.new<str, office_files.NodeId>()
-    for own in slide_edit.list_shapes(tree) { places.insert(own.id.clone(), own.node) }
-    let shapes: Vec<std.json.Value> = []
-    for shape in drawn.shapes {
-        let element: Option<slide_files.Element> = .None
-        if places.get_cloned(shape.id) is .Some(node) { element = .Some(slide_files.Element { tree, id: node }) }
-        shapes.push(shape_json(s.deck.package, part, shape, element, options))
-    }
     let out = Fields {}
     out.text("slide", s.all[index].id)
     out.count("position", index + 1)
     if chain.layout_name(s.deck) is .Some(name) { out.text("layout", name) }
-    if slide_files.is_hidden(slide_files.root_of(tree)) { out.flag("hidden", true) }
-    out.text("background", hex_of(drawn.background))
-    out.put("shapes", list_value(shapes))
-    out.join(slide_motion.Motion.of(s.deck, chain).json())
+    if slide_files.is_hidden(slide_files.root_of(s.deck.package.trees[chain.slide.tree])) { out.flag("hidden", true) }
+    s.put_shapes(drawn, chain, options, mut out)
     let notes = s.deck.speaker_notes(part)
     if !notes.trim().is_empty() { out.text("notes", notes) }
+    if !comments.is_empty() { out.put("comments", slide_edit.comments_json(comments)) }
     let issues = [issue_json(issue).value() for issue in drawn.check()]
     if !issues.is_empty() { out.put("issues", list_value(issues)) }
     out.value()
+}
+
+/// Adds the background of a slide, layout or master, its shapes, and what moves.
+fn Slides.put_shapes(s: Slides, drawn: slide_layout.DrawnSlide, chain: slide_files.Chain, options: ReadOptions, mut out: Fields) {
+    let part = chain.slide.part.clone()
+    let tree: view office_files.Xml = s.deck.package.trees[chain.slide.tree]
+    let places = std.BTreeMap.new<str, office_files.NodeId>()
+    for own in slide_edit.list_shapes(tree) { places.insert(own.id.clone(), own.node) }
+    let links = slide_edit.LinkNames.of(s.deck.package, part, s.all)
+    let shapes: Vec<std.json.Value> = []
+    for shape in drawn.shapes {
+        let element: Option<slide_files.Element> = .None
+        if places.get_cloned(shape.id) is .Some(node) { element = .Some(slide_files.Element { tree, id: node }) }
+        shapes.push(shape_json(s.deck.package, part, links, shape, element, options))
+    }
+    out.text("background", hex_of(drawn.background))
+    out.put("shapes", list_value(shapes))
+    out.join(slide_motion.Motion.of(s.deck, chain).json())
+}
+
+/// A layout or a master with its shapes, by the name that operations take, such as `layout:Title Only` or `master`. None for a
+/// text that names neither.
+pub fn Slides.read_design(mut s: Slides, name: str, options: ReadOptions) -> Option<std.json.Value> needs { drawing_fonts.FontFiles } fails { Error } {
+    try {
+        let .Some(part) = slide_edit.design_part(mut s.deck, name)? else { return .None }
+        let drawn = s.drawer.draw(mut s.deck, part, 1, slide_layout.DrawOptions {})?
+        let chain = s.deck.chain(part)?
+        let out = Fields {}
+        out.text("slide", slide_edit.design_name(mut s.deck, part))
+        s.put_shapes(drawn, chain, options, mut out)
+        .Some(out.value())
+    } catch { office_files.Error { message } => fail plain(message) }
 }
 
 /// Problems with the layout of some slides, in the order of the deck.

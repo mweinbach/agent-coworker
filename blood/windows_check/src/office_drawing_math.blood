@@ -1,0 +1,20 @@
+namespace windows_check
+
+/// The biggest entry points of `drawing_math`, so that they are compiled.
+fn check_drawing_math() {
+    let math = drawing_math.parse_latex(r"\frac{a}{b}") catch { drawing_math.Error { .. } => return }
+    let source = math.to_xml(drawing_math.XmlLook { flavor: .Word })
+    let x = office_files.Xml.parse(source, .Word) catch { office_files.Error { .. } => return }
+    let again = drawing_math.read(x, x.root())
+    let _ = drawing_math.read_defaults(x, x.root())
+    let page = drawing.Page { width: again.to_latex().len().to_f64(), height: again.to_text().len().to_f64() }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let style = drawing_text.TextStyle {}
+        let styles: Vec<drawing_text.TextStyle> = [style.clone()]
+        let own = fonts.with_reader() { mut r => drawing_math.set(mut r, again, styles, drawing_math.SetOptions {}) }
+        own.draw(drawing.Point {}, mut page.ops)
+        let boxes = fonts.with_reader() { mut r => drawing_math.set_inline(mut r, again, styles, drawing_math.SetOptions {}) }
+        for one in boxes { let _ = one.text_runs(0, style, .Stays) }
+    }
+}

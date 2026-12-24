@@ -18,6 +18,26 @@
 /// [[Editor.paste]] is the clipboard. [[Editor.version]] and [[Editor.restore]] are for undoing. A change costs what it touches,
 /// not what the deck has. [[create]] makes a deck from an outline, with one of the [[themes]].
 ///
+/// Beyond Rust. Texts can have equations in LaTeX: a run or a paragraph is `{"equation": "x^2"}`, and with `"equations": true` a
+/// text is read as [[slide_files.marked_text]] writes it, with dollar signs around them. `add_equation` and `set_equation` do one
+/// alone, and `replace_text` also finds text in equations, which `in_equations` counts. A shape with equations has a version with
+/// text for programs that don't know them.
+///
+/// Also beyond Rust:
+/// - Operations on shapes take a layout or a master in place of a slide: `"slide": "layout:Title Only"`, `"layout:2"`, `"master"` or
+///   `"master:2"`. Text formats of a placeholder there are those of its levels, so slides that don't say otherwise follow.
+///   `add_layout`, `rename_layout` and `delete_layout` are for layouts as a whole, the last one also for all `unused` ones, with
+///   their masters. `add_placeholder` gives a layout a new one, and a slide one of its layout that it lost.
+/// - `add_section`, `rename_section`, `move_section` and `delete_section`, see [[sections]].
+/// - `add_comment`, `reply_comment`, `edit_comment`, `resolve_comment` and `delete_comment`, for the threads of today and the
+///   older notes, see [[comments]]. They need [[Files.now]] and [[Files.author]].
+/// - `format_shape` takes `crop` for pictures and `link` for a click on the shape. A `link` can lead to an address, to a slide, or
+///   to the next, the previous, the first or the last one.
+/// - `connect_line` joins a line to other shapes or lets go of them, and `split_table_cells` undoes a merge.
+/// - `set_diagram_text` changes the texts of a SmartArt diagram, and `replace_text` finds them, which `in_diagrams` counts. The
+///   stored drawing follows when the new text surely fits. Else it is left out, and PowerPoint makes it again. Nodes can't be
+///   added or removed.
+///
 /// What isn't understood stays in the file as it is. Only the parts that change are written again. The limits are those of Rust:
 /// 1,000 operations in a call, 10,000 slides, 200,000 bytes and 5,000 paragraphs of text, tables with 500 rows and 100 columns,
 /// charts with 100 series of 10,000 values, pictures with 50 MiB, and 1,000 slides in an outline.
@@ -35,6 +55,10 @@
 /// - Characters that XML can't hold are gone before text is measured, not only when it is saved.
 /// - A placeholder in several versions, such as one with an equation, takes part when a slide gets another layout.
 /// - Paragraphs that are animated follow the text also when the shape was made in the same call.
+/// - What a deleted shape, link, cell or animation led to goes with it when nothing else uses it: also the drawing of a SmartArt
+///   diagram, the old drawing of embedded objects, sounds of animations, and links and pictures in text or cells that are replaced.
+/// - `replace_text` counts a text once that a shape has in several versions, and once in a part that slides share.
+/// - Copies of slides have no comments, as in PowerPoint, also not those that Rust would share with the original.
 ///
 /// Decisions:
 /// - Numbers are counted in double precision, so places can be a few EMU off, and `200.25` is rounded up in answers. Whole

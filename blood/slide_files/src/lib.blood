@@ -6,7 +6,9 @@
 ///   people should know. Whoever draws puts both into its own context.
 /// - [[Element]] is an element of a part: a tree and a number.
 /// - [[shapes_in]], [[ShapeLook]], [[Frame]], [[Table]] and [[Chart]] read what is on a slide, [[text_settings]],
-///   [[read_runs]] and [[ListCounter]] its text, and [[Paint]] and [[Line]] fills and lines. Lengths are points.
+///   [[read_runs]] and [[ListCounter]] its text with its [[Equation]]s, [[marked_text]] the text with equations as LaTeX,
+///   and [[Paint]] and [[Line]] fills and lines. Lengths are points.
+/// - [[diagram_nodes]] are the texts of a SmartArt diagram in their order, and [[diagram_data]] is the part that has them.
 /// - [[preset_shape]] and [[custom_shape]] are the outlines of shapes. A preset is read when it is used.
 ///
 /// To change a deck, change the trees in `deck.package`, and make a new [[Reading]]. To undo, keep a [[Deck.version]].
@@ -29,7 +31,7 @@
 /// - Formats of numbers show at most 18 decimals, and round halves up as Excel does: 12.5 % is 13 % with `0%`. In Rust it is
 ///   12 %. A code that is longer than Excel allows counts as `General`.
 /// - Shapes and equations that a file has in several versions (`mc:AlternateContent`) count for the title and the text of a
-///   slide and for what placeholders inherit, and equations that stand among words are drawn, as plain text. Rust leaves
+///   slide and for what placeholders inherit, and equations that stand among words are drawn. Rust leaves
 ///   them out.
 /// - A signed deck can't be saved as another kind of file, as that would break the signature. In Rust it can.
 /// - [[blank]] gets the time from its caller, and [[theme_xml]] escapes the names itself.

@@ -201,6 +201,7 @@ fn Editor.finish_table(mut ed: Editor, spot: Spot) fails { office_files.Error } 
         ed.deck.package.trees[spot.tree].replace(old, copy)
         fit_frame(mut ed.deck.package.trees[spot.tree], all[i], copy)
     }
+    ed.settle(spot)?
 }
 
 fn fit_frame(mut x: office_files.Xml, shape: office_files.NodeId, table: office_files.NodeId) {
@@ -554,6 +555,27 @@ fn Editor.merge_table_cells(mut ed: Editor, map: std.json.Value, mut a: Args) ->
     merge_cells(mut ed.deck.package.trees[spot.tree], cells, (row, column), (rows, columns))?
     ed.finish_table(spot)?
     ed.about(spot).count("rows", rows).count("columns", columns)
+}
+
+/// Takes a merged cell apart. `row` and `column` are any place that it covers.
+fn Editor.split_table_cells(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let (row, column) = (place_from(mut a, "row")?, place_from(mut a, "column")?)
+    let table = ed.table_at(spot)?
+    let cells = read_cells(mut ed.deck.package.trees[spot.tree], table)?
+    let (height, width) = (cells.height(), cells.width())
+    if row >= height || column >= width { fail error("The table has $height rows and $width columns.") }
+    for r in 0..=row { for c in 0..=column {
+        let x: view office_files.Xml = ed.deck.package.trees[spot.tree]
+        let cell = cells.all[r][c]
+        if is_covered(x, cell, .Rows) || is_covered(x, cell, .Columns) { continue }
+        let (rows, columns) = (std.num.min(span_at(x, cell, "rowSpan"), height - r), std.num.min(span_at(x, cell, "gridSpan"), width - c))
+        if rows * columns < 2 || r + rows <= row || c + columns <= column { continue }
+        merge_cells(mut ed.deck.package.trees[spot.tree], cells, (r, c), (1, 1))?
+        ed.finish_table(spot)?
+        return ed.about(spot).count("row", r + 1).count("column", c + 1).count("rows", rows).count("columns", columns)
+    } }
+    fail error("The cell in row ${row + 1} and column ${column + 1} is not merged.")
 }
 
 /// Merges an area of cells. One of a single row and column takes a merged cell apart.

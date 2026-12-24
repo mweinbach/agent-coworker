@@ -14,7 +14,7 @@ priv const SHAPE_ORDER: [str; 14] = [
 ]
 priv const OUTLINE_ORDER: [str; 11] = ["noFill", "solidFill", "gradFill", "pattFill", "prstDash", "custDash", "round", "bevel", "miter", "headEnd", "tailEnd"]
 priv const BODY_ORDER: [str; 7] = ["prstTxWarp", "noAutofit", "normAutofit", "spAutoFit", "scene3d", "sp3d", "flatTx"]
-priv const LEVEL_ORDER: [str; 10] = ["defPPr", "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr", "lvl9pPr"]
+const LEVEL_ORDER: [str; 10] = ["defPPr", "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr", "lvl9pPr"]
 
 /// The names that the schema puts before one in an element. None for what it puts last, such as extensions, which belong to
 /// their own element.

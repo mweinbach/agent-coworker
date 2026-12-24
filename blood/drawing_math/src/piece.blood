@@ -1,0 +1,88 @@
+// A part of an equation that was laid out.
+
+namespace drawing_math
+
+/// What was laid out, from the start of its line of text. Lengths are in points, and `y` of what is above the line is negative.
+struct Piece {
+    width: f64 = 0.0
+    above: f64 = 0.0
+    below: f64 = 0.0
+    ops: Vec<Placed> = []
+    /// What it is for what stands before it and after it.
+    kind: Kind = .Ordinary
+    end: Kind = .Ordinary
+    /// How far its end leans over its width at the top.
+    lean: f64 = 0.0
+    /// Where the middle of an accent goes.
+    accent: Option<f64> = .None
+    /// When it's nothing but one glyph.
+    glyph: Option<OneGlyph> = .None
+}
+
+@derive(Copy)
+struct OneGlyph { face: drawing.FaceId, id: u32, size: f64 }
+
+/// Something to draw, and how far it was moved since.
+struct Placed { op: drawing.Op, x: f64 = 0.0, y: f64 = 0.0 }
+
+fn move_all(mut ops: Vec<Placed>, x: f64, y: f64) {
+    for op in mut ops {
+        op.x += x
+        op.y += y
+    }
+}
+
+/// The steps with `x` and `y` added to where they are.
+fn placed_ops(move ops: Vec<Placed>, x: f64, y: f64) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(ops.len())
+    for one in move ops {
+        let Placed { op, x: own_x, y: own_y } = move one
+        let right = own_x + x
+        let down = own_y + y
+        let by = drawing.Transform.translate(right, down)
+        out.push(match move op {
+            .Glyphs(run) => .Glyphs(drawing.GlyphRun { x: run.x + right, y: run.y + down, ..run })
+            .Path(p) => .Path(drawing.PathOp { path: p.path.transformed(by), fill: p.fill, even_odd: p.even_odd, stroke: p.stroke })
+            .Picture(p) => .Group(drawing.GroupOp { transform: by, ops: [.Picture(p)] })
+            .Group(g) => .Group(drawing.GroupOp { transform: by, ops: [.Group(g)] })
+            .Shadow(o) => .Group(drawing.GroupOp { transform: by, ops: [.Shadow(o)] })
+            .Link(l) => .Link(drawing.LinkOp { rect: drawing.Rect.new(l.rect.x + right, l.rect.y + down, l.rect.w, l.rect.h), url: l.url })
+        })
+    }
+    out
+}
+
+/// Puts another piece into this one, `x` from its start and `up` above its line.
+fn Piece.put(mut p: Piece, move other: Piece, x: f64, up: f64) {
+    p.above = std.f64.max(p.above, other.above + up)
+    p.below = std.f64.max(p.below, other.below - up)
+    p.width = std.f64.max(p.width, x + other.width)
+    move_all(mut other.ops, x, -up)
+    p.ops.append_move(move other.ops)
+}
+
+/// Fills a rectangle. `up` is where its lower side is above the line.
+fn Piece.fill(mut p: Piece, x: f64, up: f64, width: f64, height: f64, color: drawing.Color) {
+    if width <= 0.0 || height <= 0.0 { return }
+    if drawing.Op.fill_rect(drawing.Rect.new(x, -up - height, width, height), color) is .Some(op) { p.ops.push(Placed { op }) }
+}
+
+fn Piece.height(p: Piece) -> f64 { p.above + p.below }
+
+/// The same piece as another kind of part.
+fn Piece.as_kind(move p: Piece, kind: Kind) -> Piece {
+    p.kind = kind
+    p.end = kind
+    p
+}
+
+/// Moves a piece up on its line.
+fn Piece.raised(move p: Piece, up: f64) -> Piece {
+    move_all(mut p.ops, 0.0, -up)
+    p.above += up
+    p.below -= up
+    p
+}
+
+/// Whether something can be drawn and measured with it.
+fn is_sound(x: f64) -> bool { std.f64.is_finite(x) && std.f64.abs(x) < 1000000.0 }

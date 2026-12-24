@@ -161,8 +161,8 @@ test "shapes with equations have their text and their equations" {
     let deck = deck_with(["$first${equation_shape("<p:ph type=\"title\"/>", "Rule: ")}"])?
     let chain = deck.chain("ppt/slides/slide1.xml")?
     let root = chain.slide_root(deck)
-    assert slide_text(root) == ["First", "Rule: 𝑎=𝑏"]
-    assert slide_title(root) == .Some("Rule: 𝑎=𝑏")
+    assert slide_text(root) == ["First", "Rule: a=b"]
+    assert slide_title(root) == .Some("Rule: a=b")
 }
 
 test "equations next to words are drawn" {
@@ -174,7 +174,11 @@ test "equations next to words are drawn" {
         return
     }
     let text = ""
-    for run in read_runs(Reading.of(deck, chain), mut notes, paragraph, RunProps {}, 1.0, Fields {}) { text.push(run.text) }
-    assert text == "Rule: 𝑎=𝑏"
-    assert notes.all.contains("Equations are drawn as plain text.")
+    for run in read_runs(Reading.of(deck, chain), mut notes, paragraph, RunProps {}, 1.0, Fields {}) {
+        text.push(run.text)
+        if run.equation is .Some(own) { text.push(" ${own.math.to_latex()} ${own.styles.len()}") }
+    }
+    assert text == "Rule: a=b a=b 1"
+    assert notes.all.is_empty()
+    assert marked_text(paragraph) == "Rule: $$a=b$$"
 }

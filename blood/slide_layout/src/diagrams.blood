@@ -1,0 +1,31 @@
+/// SmartArt diagrams that have no drawing in the file, such as after a change of their text. PowerPoint makes the drawing when
+/// it opens the file. Until then their texts show as a list.
+namespace slide_layout
+
+/// Lines of such a list. More can't be read in any frame.
+priv const MAX_LINES: u64 = 200
+
+fn Drawer.draw_nodes(mut d: Drawer, r: slide_files.Reading, nodes: Vec<slide_files.DiagramNode>, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if drawing.Op.fill_rect(area, drawing.Color.rgb(0xf1, 0xf2, 0xf4)) is .Some(op) { out.push(op) }
+    let count = std.num.min(nodes.len(), MAX_LINES)
+    let size = std.f64.clamp(area.h / std.f64.max(count.to_f64(), 1.0) / 1.5, 4.0, 18.0)
+    // Smaller until everything fits, or nobody could read it.
+    loop {
+        let ops: Vec<drawing.Op> = []
+        let style = drawing_text.TextStyle { family: r.chain.scheme.theme.minor.latin.clone(), size, color: drawing.Color.rgb(0x33, 0x36, 0x3b) }
+        let y = size * 0.5
+        for i in 0..count {
+            let left = size * (0.6 + 1.4 * std.num.min(nodes[i].level - 1, 8).to_f64())
+            let mark = d.set_words(style, "•", .None, .Left)
+            d.texts.all[mark].layout.draw(drawing.Point.at(left, y), mut ops)
+            let words = d.set_words(style, nodes[i].text, .Some(std.f64.max(area.w - left - size * 1.4, size)), .Left)
+            d.texts.all[words].layout.draw(drawing.Point.at(left + size * 0.9, y), mut ops)
+            y += d.texts.all[words].layout.height + size * 0.2
+        }
+        if y <= area.h || size <= 4.0 {
+            for op in move ops { out.push(op) }
+            return
+        }
+        size = std.f64.max(size * 0.85, 4.0)
+    }
+}

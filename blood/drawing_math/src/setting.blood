@@ -1,0 +1,263 @@
+// Whole equations: in a line of text, or in lines of their own.
+
+namespace drawing_math
+
+/// How to lay out an equation.
+pub struct SetOptions {
+    /// How wide it may get. None when it's never split into lines.
+    pub width: Option<f64> = .None
+    pub defaults: Defaults = Defaults {}
+}
+
+/// An equation or a part of one that was laid out, in points.
+pub struct MathBox {
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    /// How far the line that its letters stand on is below its top.
+    pub baseline: f64 = 0.0
+    /// From its top left corner.
+    pub ops: Vec<drawing.Op> = []
+    /// Where something is drawn, from the left side, and how wide that is. An equation of its own is as wide as it may get.
+    pub left: f64 = 0.0
+    pub used: f64 = 0.0
+}
+
+/// Draws a box with its top left corner at a place.
+pub fn MathBox.draw(b: MathBox, at: drawing.Point, mut out: Vec<drawing.Op>) {
+    let ops: Vec<Placed> = [Placed { op: op.clone() } for op in b.ops]
+    out.append_move(placed_ops(move ops, at.x, at.y))
+}
+
+/// Lays out an equation in lines of its own, one box for each line from the top to the bottom. `styles` has one for each of
+/// [[Math.looks]], of which the first is that of the paragraph. With a width, each box is as wide, and what is in it is where
+/// the equation goes.
+pub fn set_lines(mut r: drawing_text.FontReader, math: Math, styles: [drawing_text.TextStyle], options: SetOptions) -> Vec<MathBox> {
+    let s = Setter.new(mut r, styles, options.defaults)
+    let level = Level { step: 0 }
+    let rows: Vec<SetLine> = []
+    let most = options.width
+    if most is .Some(w) { if !is_sound(w) || w <= 0.0 { most = .None } }
+    for line in math.lines { s.break_line(mut r, line, level, most, mut rows) }
+    let place = math.place ?? options.defaults.place
+    let indents = [row.indent for row in rows]
+    let unmarked: CellPlace = match place { .Left | .CenterGroup => .Left, .Center => .Center, .Right => .Right }
+    let plain: Vec<Row> = []
+    for one in move rows {
+        let SetLine { row, .. } = move one
+        plain.push(row)
+    }
+    let (lines, total) = aligned(move plain, unmarked, s.size(0, level))
+    let widest = 0.0
+    for i in 0..lines.len() { widest = std.f64.max(widest, lines[i].0.width + indents[i]) }
+    let has_marks = total > widest + 0.001
+    widest = std.f64.max(widest, total)
+    let wide = most ?? widest
+    let out: Vec<MathBox> = []
+    let i: u64 = 0
+    for (piece, x) in move lines {
+        let indent = indents[i]
+        i += 1
+        s.keep_height(mut piece, level)
+        let free = wide - (if has_marks { total } else { piece.width + indent })
+        let left = match place {
+            .Left => indent + x
+            .Right => std.f64.max(free, 0.0) + indent + (if has_marks { x } else { 0.0 })
+            .Center => std.f64.max(free / 2.0, 0.0) + indent + (if has_marks { x } else { 0.0 })
+            .CenterGroup => std.f64.max((wide - widest) / 2.0, 0.0) + indent + x
+        }
+        // Lines of an equation don't touch each other.
+        let gap = if i > 1 { 0.35 * s.size(0, level) } else { 0.0 }
+        out.push(box_of(move piece, left, wide, gap))
+    }
+    out
+}
+
+/// Lays out an equation in lines of its own as one box, see [[set_lines]].
+pub fn set(mut r: drawing_text.FontReader, math: Math, styles: [drawing_text.TextStyle], options: SetOptions) -> MathBox {
+    let out = MathBox {}
+    let is_first = true
+    let right = 0.0
+    for line in set_lines(mut r, math, styles, options) {
+        line.draw(drawing.Point.at(0.0, out.height), mut out.ops)
+        if is_first {
+            out.baseline = line.baseline
+            out.left = line.left
+        }
+        is_first = false
+        out.left = std.f64.min(out.left, line.left)
+        right = std.f64.max(right, line.left + line.used)
+        out.width = std.f64.max(out.width, line.width)
+        out.height += line.height
+    }
+    out.used = std.f64.max(right - out.left, 0.0)
+    out
+}
+
+/// Lays out an equation in a line of text. Between two of the boxes, the line may end. See [[set_lines]] for the styles.
+pub fn set_inline(mut r: drawing_text.FontReader, math: Math, styles: [drawing_text.TextStyle], options: SetOptions) -> Vec<MathBox> {
+    let s = Setter.new(mut r, styles, options.defaults)
+    let level = Level { step: 1 }
+    let out: Vec<MathBox> = []
+    for line in math.lines {
+        let atoms: Vec<Atom> = []
+        s.add_atoms(mut r, line.items, level, .Whole, 0, mut atoms)
+        settle_kinds(mut atoms)
+        let parts = split_at_signs(move atoms, options.defaults.breaks)
+        for i in 0..parts.len() {
+            let next: Option<Kind> = if i + 1 < parts.len() { first_kind(parts[i + 1]) } else { .None }
+            let end = last_kind(parts[i])
+            let row = s.placed_row(std.mem.replace(mut parts[i], []), level)
+            // The space before a sign stays in the line before it.
+            if end is .Some(from) { if next is .Some(to) { row.piece.width += space_between(from, to).amount * s.size(0, level) / 18.0 } }
+            if i + 1 == parts.len() { row.piece.width += row.piece.lean }
+            let wide = row.piece.width
+            out.push(box_of(move row.piece, 0.0, wide, 0.0))
+        }
+    }
+    out
+}
+
+fn box_of(move p: Piece, left: f64, wide: f64, gap: f64) -> MathBox {
+    let above = std.f64.max(p.above, 0.0) + gap
+    let below = std.f64.max(p.below, 0.0)
+    let used = p.width
+    let ops = placed_ops(move p.ops, left, above)
+    MathBox { width: wide, height: above + below, baseline: above, ops, left, used }
+}
+
+fn first_kind(atoms: [Atom]) -> Option<Kind> {
+    for a in atoms { if !a.is_space && a.mark.is_none() { return .Some(a.piece.kind) } }
+    .None
+}
+
+fn last_kind(atoms: [Atom]) -> Option<Kind> {
+    let found: Option<Kind> = .None
+    for a in atoms { if !a.is_space && a.mark.is_none() { found = .Some(a.piece.end) } }
+    found
+}
+
+/// Whether a line may end before or after an atom.
+fn is_sign(a: Atom) -> bool { a.mark.is_none() && !a.is_space && (a.piece.kind == .Binary || a.piece.kind == .Relation) }
+
+fn split_at_signs(move atoms: Vec<Atom>, breaks: BreakPlace) -> Vec<Vec<Atom>> {
+    let out: Vec<Vec<Atom>> = []
+    let now: Vec<Atom> = []
+    for a in move atoms {
+        let ends = is_sign(a)
+        if (a.may_break || ends && breaks != .After) && has_part(now) { out.push(std.mem.replace(mut now, [])) }
+        now.push(a)
+        if ends && breaks == .After { out.push(std.mem.replace(mut now, [])) }
+    }
+    if !now.is_empty() || out.is_empty() { out.push(now) }
+    out
+}
+
+fn has_part(atoms: [Atom]) -> bool {
+    for a in atoms { if !a.is_space && a.mark.is_none() { return true } }
+    false
+}
+
+/// A line of an equation, and how far it's moved in.
+struct SetLine { row: Row, indent: f64 = 0.0 }
+
+/// Lays out one equation, in as many lines as it needs.
+fn Setter.break_line(mut s: Setter, mut r: drawing_text.FontReader, line: Line, level: Level, most: Option<f64>, mut out: Vec<SetLine>) {
+    let indent = if line.start == .Break { s.wrap_indent(most) } else { 0.0 }
+    let atoms: Vec<Atom> = []
+    s.add_atoms(mut r, line.items, level, .Whole, 0, mut atoms)
+    let has_marks = false
+    for a in atoms { if a.mark == .Some(.Align) { has_marks = true } }
+    let row = s.joined(move atoms, level)
+    if has_marks { indent = 0.0 }
+    let .Some(wide) = most else {
+        out.push(SetLine { row, indent })
+        return
+    }
+    if row.piece.width + indent <= wide * 1.0001 {
+        out.push(SetLine { row, indent })
+        return
+    }
+    let loose: Vec<Atom> = []
+    s.add_atoms(mut r, line.items, level, .Open, 0, mut loose)
+    settle_kinds(mut loose)
+    let next_indent = if has_marks { 0.0 } else { s.wrap_indent(most) }
+    let from: u64 = 0
+    loop {
+        let at = s.break_at(loose[from..loose.len()], level, wide - indent)
+        let end = if at == 0 { loose.len() } else { std.num.min(from + at, loose.len()) }
+        let here: Vec<Atom> = [std.mem.replace(mut loose[i], Atom {}) for i in from..end]
+        if end < loose.len() && s.defaults.breaks == .Both && is_sign(loose[end]) { here.push(copy_of(loose[end])) }
+        out.push(SetLine { row: s.placed_row(move here, level), indent })
+        if end >= loose.len() { return }
+        indent = next_indent
+        from = end
+    }
+}
+
+fn copy_of(a: Atom) -> Atom {
+    let p = a.piece
+    Atom { piece: Piece { width: p.width, above: p.above, below: p.below, ops: [Placed { op: o.op.clone(), x: o.x, y: o.y } for o in p.ops], kind: p.kind, end: p.end }, depth: a.depth }
+}
+
+/// How far lines after the first are moved in.
+fn Setter.wrap_indent(s: Setter, most: Option<f64>) -> f64 {
+    match most { .Some(w) => std.f64.min(s.defaults.wrap_indent, w / 5.0), .None => s.defaults.wrap_indent }
+}
+
+/// Where the line ends that has the first atoms: how many go into it. The best place is the last sign that isn't in
+/// brackets, unless that leaves most of the line empty. Signs that compare are better than those that add.
+fn Setter.break_at(s: Setter, atoms: [Atom], level: Level, wide: f64) -> u64 {
+    let unit = s.size(0, level) / 18.0
+    let x = 0.0f64
+    let last: Option<Kind> = .None
+    let best: u64 = 0
+    let best_score = -std.f64.INFINITY
+    let has_any = false
+    for i in 0..atoms.len {
+        let a: view Atom = atoms[i]
+        if a.mark.is_some() { continue }
+        let can_end = (is_sign(a) && s.defaults.breaks != .After) || a.may_break || i > 0 && s.defaults.breaks == .After && is_sign(atoms[i - 1])
+        if can_end && has_any {
+            let is_better = match a.piece.kind { .Relation => 0.25, _ => 0.0 }
+            let score = std.f64.min(x / std.f64.max(wide, 1.0), 1.0) + is_better - 0.3 * a.depth.to_f64()
+            if x <= wide && score >= best_score {
+                best = i
+                best_score = score
+            }
+            // Nothing fits, so the first place is used although the line is too long.
+            if x > wide && best == 0 { return i }
+        }
+        if !a.is_space {
+            if last is .Some(before) { x += space_between(before, a.piece.kind).amount * unit }
+            last = .Some(a.piece.end)
+            has_any = true
+        }
+        x += a.piece.width
+        if x > wide && best != 0 { return best }
+    }
+    if x <= wide { atoms.len } else { best }
+}
+
+/// Whether a line may end after a box, as it may between those of [[set_inline]].
+@derive(Copy, Eq, Show)
+pub enum AfterBox { MayEnd, Stays }
+
+/// What a line of text says about a box in it: a place of its size, and something without a width that keeps the line as deep
+/// as the box is below the letters. Give both to the paragraph one after the other, and draw the box at the place that the
+/// paragraph gives the object with this `id`.
+pub fn MathBox.text_runs(b: MathBox, id: u64, style: drawing_text.TextStyle, after: AfterBox) -> Vec<drawing_text.TextRun> {
+    let own = style.clone()
+    own.underline = false
+    own.strike = false
+    own.highlight = .None
+    own.letter_spacing = 0.0
+    own.baseline_shift = 0.0
+    let object = drawing_text.InlineObject { id, width: b.width, height: b.baseline }
+    let out: Vec<drawing_text.TextRun> = [drawing_text.TextRun { text: text_of(drawing_text.OBJECT_CHAR), style: own.clone(), object: .Some(object) }]
+    let depth = b.height - b.baseline
+    own.size = 0.01
+    own.baseline_shift = -depth
+    let sign = if after == .MayEnd { "\u{200b}" } else { "\u{2060}" }
+    if depth > 0.0 || after == .MayEnd { out.push(drawing_text.TextRun { text: sign, style: own }) }
+    out
+}

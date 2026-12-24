@@ -264,7 +264,10 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
         }
         .Diagram(part) => {
             shape.kind = "diagram"
-            if part is .Some(own) { d.draw_diagram(mut p, r, own, nest, placed, mut out) } else { push_missing(area, mut local) }
+            if part is .Some(own) { d.draw_diagram(mut p, r, own, nest, placed, mut out) } else {
+                let nodes = r.nodes_in(e)
+                if nodes.is_empty() { push_missing(area, mut local) } else { d.draw_nodes(r, nodes, area, mut local) }
+            }
         }
         .Object(paint) => {
             shape.kind = "object"

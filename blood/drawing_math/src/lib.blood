@@ -1,0 +1,37 @@
+/// `drawing_math`: reads equations of Office files (Office Math), draws them, and turns them into LaTeX and plain text and LaTeX into them.
+///
+/// ```blood
+/// let math = read(x, id)
+/// let styles = [style for _ in math.looks]
+/// let box = fonts.with_reader() { mut r => set(mut r, math, styles, SetOptions { width: .Some(400.0) }) }
+/// box.draw(drawing.Point.at(20.0, 20.0), mut page.ops)
+/// ```
+///
+/// [[read]] takes `m:oMath`, `m:oMathPara` or what has one of them in it, such as `a14:m` of slides. It doesn't know documents or
+/// presentations. What it can't know is in [[Math.looks]]: the elements with the look of a run (`w:rPr` or `a:rPr`), which the
+/// caller turns into one style each. The first is always None and stands for the look of the paragraph. [[read_defaults]] reads
+/// `m:mathPr` of the settings of a document. Slides don't have it.
+///
+/// Drawing gives a [[MathBox]] with its size, its base line and steps from its top left corner:
+/// - [[set]] is for an equation of its own (`math.is_display`). [[set_lines]] gives the same with a box for each line, so that a
+///   page can end between two. Lines that are wider than `width` are split at signs, as Word does it.
+/// - [[set_inline]] is for an equation in a line of text, in boxes between which the line may end. [[MathBox.text_runs]] turns
+///   each into runs for `drawing_text.layout_paragraph`: a place of its size, and something without a width that makes the line
+///   deep enough. The paragraph says in `line.objects` where the place is, and there the box is drawn.
+///
+/// Lengths, bigger forms of signs and where scripts go come from the `MATH` table of the font. The font is that of the
+/// equation, the one of the settings, or the first of the known fonts for equations that the computer has. Without any, the
+/// lengths are those of TeX, letters are those of the font of the text, and brackets, arrows, braces and signs that are missing
+/// are drawn by this package.
+///
+/// [[parse_latex]] reads LaTeX, [[Math.to_latex]] writes it, [[Math.to_text]] gives plain text, and [[Math.to_xml]] writes Office
+/// Math for Word or for slides. [[replace_letters]] replaces text in the equations of a file and leaves all else.
+///
+/// Limits: 48 parts in each other, of which deeper ones are drawn and written as plain letters; 40000 letters that are laid out
+/// one by one, after which text is drawn as it is; and 200000 bytes of LaTeX.
+///
+/// Not drawn as in Word: with only the font of the program, script letters are slanted and those of Fraktur are bold. Arabic
+/// equations are drawn from left to right.
+///
+/// Rust doesn't draw equations. It shows their letters as text.
+namespace drawing_math

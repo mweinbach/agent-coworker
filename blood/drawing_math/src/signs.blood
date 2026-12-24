@@ -1,0 +1,212 @@
+// Signs of equations: what they do in one, and their names in LaTeX.
+
+namespace drawing_math
+
+/// What a part does in an equation, which decides the space around it. These are the atoms of TeX.
+@derive(Copy, Eq, Show)
+enum Kind {
+    Ordinary
+    /// A sum or a name such as `sin`.
+    Operator
+    /// A sign between two parts, such as a plus.
+    Binary
+    /// One that compares, such as an equals sign.
+    Relation
+    Open
+    Close
+    Punctuation
+    /// A fraction or something else that's a little apart.
+    Inner
+}
+
+/// Signs with their names in LaTeX. The first name of a sign is the one that is written.
+const SIGNS: [(u32, str, Kind); 324] = [
+    (0x03B1, "\\alpha", .Ordinary), (0x03B2, "\\beta", .Ordinary), (0x03B3, "\\gamma", .Ordinary), (0x03B4, "\\delta", .Ordinary),
+    (0x03B5, "\\varepsilon", .Ordinary), (0x03B6, "\\zeta", .Ordinary), (0x03B7, "\\eta", .Ordinary), (0x03B8, "\\theta", .Ordinary),
+    (0x03B9, "\\iota", .Ordinary), (0x03BA, "\\kappa", .Ordinary), (0x03BB, "\\lambda", .Ordinary), (0x03BC, "\\mu", .Ordinary),
+    (0x03BD, "\\nu", .Ordinary), (0x03BE, "\\xi", .Ordinary), (0x03BF, "\\omicron", .Ordinary), (0x03C0, "\\pi", .Ordinary),
+    (0x03C1, "\\rho", .Ordinary), (0x03C2, "\\varsigma", .Ordinary), (0x03C3, "\\sigma", .Ordinary), (0x03C4, "\\tau", .Ordinary),
+    (0x03C5, "\\upsilon", .Ordinary), (0x03C6, "\\varphi", .Ordinary), (0x03C7, "\\chi", .Ordinary), (0x03C8, "\\psi", .Ordinary),
+    (0x03C9, "\\omega", .Ordinary), (0x03F5, "\\epsilon", .Ordinary), (0x03D1, "\\vartheta", .Ordinary), (0x03F0, "\\varkappa", .Ordinary),
+    (0x03D5, "\\phi", .Ordinary), (0x03F1, "\\varrho", .Ordinary), (0x03D6, "\\varpi", .Ordinary), (0x0393, "\\Gamma", .Ordinary),
+    (0x0394, "\\Delta", .Ordinary), (0x0398, "\\Theta", .Ordinary), (0x039B, "\\Lambda", .Ordinary), (0x039E, "\\Xi", .Ordinary),
+    (0x03A0, "\\Pi", .Ordinary), (0x03A3, "\\Sigma", .Ordinary), (0x03A5, "\\Upsilon", .Ordinary), (0x03A6, "\\Phi", .Ordinary),
+    (0x03A8, "\\Psi", .Ordinary), (0x03A9, "\\Omega", .Ordinary), (0x2202, "\\partial", .Ordinary), (0x2207, "\\nabla", .Ordinary),
+    (0x221E, "\\infty", .Ordinary), (0x210F, "\\hbar", .Ordinary), (0x2113, "\\ell", .Ordinary), (0x2118, "\\wp", .Ordinary),
+    (0x211C, "\\Re", .Ordinary), (0x2111, "\\Im", .Ordinary), (0x2135, "\\aleph", .Ordinary), (0x2136, "\\beth", .Ordinary),
+    (0x2200, "\\forall", .Ordinary), (0x2203, "\\exists", .Ordinary), (0x2204, "\\nexists", .Ordinary), (0x00AC, "\\neg", .Ordinary),
+    (0x00AC, "\\lnot", .Ordinary), (0x2205, "\\emptyset", .Ordinary), (0x2205, "\\varnothing", .Ordinary), (0x2220, "\\angle", .Ordinary),
+    (0x2221, "\\measuredangle", .Ordinary), (0x25B3, "\\triangle", .Ordinary), (0x25A1, "\\square", .Ordinary),
+    (0x25A1, "\\Box", .Ordinary), (0x25CA, "\\Diamond", .Ordinary), (0x22A4, "\\top", .Ordinary), (0x22A5, "\\bot", .Ordinary),
+    (0x2032, "\\prime", .Ordinary), (0x00B0, "\\degree", .Ordinary), (0x220E, "\\blacksquare", .Ordinary), (0x266F, "\\sharp", .Ordinary),
+    (0x266D, "\\flat", .Ordinary), (0x266E, "\\natural", .Ordinary), (0x2663, "\\clubsuit", .Ordinary),
+    (0x2662, "\\diamondsuit", .Ordinary), (0x2661, "\\heartsuit", .Ordinary), (0x2660, "\\spadesuit", .Ordinary),
+    (0x0131, "\\imath", .Ordinary), (0x0237, "\\jmath", .Ordinary), (0x221A, "\\surd", .Ordinary), (0x00F0, "\\eth", .Ordinary),
+    (0x00C5, "\\AA", .Ordinary), (0x00A3, "\\pounds", .Ordinary), (0x00A7, "\\S", .Ordinary), (0x00B6, "\\P", .Ordinary),
+    (0x2141, "\\Game", .Ordinary), (0x2132, "\\Finv", .Ordinary), (0x22C4, "", .Ordinary), (0x00B1, "\\pm", .Binary),
+    (0x2213, "\\mp", .Binary), (0x00D7, "\\times", .Binary), (0x00F7, "\\div", .Binary), (0x22C5, "\\cdot", .Binary),
+    (0x00B7, "\\centerdot", .Binary), (0x2217, "\\ast", .Binary), (0x22C6, "\\star", .Binary), (0x2218, "\\circ", .Binary),
+    (0x2219, "\\bullet", .Binary), (0x2022, "", .Binary), (0x2229, "\\cap", .Binary), (0x222A, "\\cup", .Binary),
+    (0x228E, "\\uplus", .Binary), (0x2293, "\\sqcap", .Binary), (0x2294, "\\sqcup", .Binary), (0x2228, "\\vee", .Binary),
+    (0x2228, "\\lor", .Binary), (0x2227, "\\wedge", .Binary), (0x2227, "\\land", .Binary), (0x2216, "\\setminus", .Binary),
+    (0x2216, "\\smallsetminus", .Binary), (0x2240, "\\wr", .Binary), (0x22C4, "\\diamond", .Binary), (0x25C1, "\\triangleleft", .Binary),
+    (0x25B7, "\\triangleright", .Binary), (0x2295, "\\oplus", .Binary), (0x2296, "\\ominus", .Binary), (0x2297, "\\otimes", .Binary),
+    (0x2298, "\\oslash", .Binary), (0x2299, "\\odot", .Binary), (0x2020, "\\dagger", .Binary), (0x2021, "\\ddagger", .Binary),
+    (0x2A3F, "\\amalg", .Binary), (0x2212, "", .Binary), (0x2214, "\\dotplus", .Binary), (0x229E, "\\boxplus", .Binary),
+    (0x229F, "\\boxminus", .Binary), (0x22A0, "\\boxtimes", .Binary), (0x22A1, "\\boxdot", .Binary), (0x22C9, "\\ltimes", .Binary),
+    (0x22CA, "\\rtimes", .Binary), (0x22CB, "\\leftthreetimes", .Binary), (0x22CC, "\\rightthreetimes", .Binary),
+    (0x229B, "\\circledast", .Binary), (0x229A, "\\circledcirc", .Binary), (0x22BB, "\\veebar", .Binary),
+    (0x22CF, "\\curlywedge", .Binary), (0x22CE, "\\curlyvee", .Binary), (0x22D2, "\\Cap", .Binary), (0x22D3, "\\Cup", .Binary),
+    (0x22BC, "\\barwedge", .Binary), (0x2238, "", .Binary), (0x2264, "\\le", .Relation), (0x2264, "\\leq", .Relation),
+    (0x2265, "\\ge", .Relation), (0x2265, "\\geq", .Relation), (0x2260, "\\ne", .Relation), (0x2260, "\\neq", .Relation),
+    (0x2261, "\\equiv", .Relation), (0x223C, "\\sim", .Relation), (0x2243, "\\simeq", .Relation), (0x2248, "\\approx", .Relation),
+    (0x2245, "\\cong", .Relation), (0x221D, "\\propto", .Relation), (0x221D, "\\varpropto", .Relation), (0x227A, "\\prec", .Relation),
+    (0x227B, "\\succ", .Relation), (0x2AAF, "\\preceq", .Relation), (0x2AB0, "\\succeq", .Relation), (0x226A, "\\ll", .Relation),
+    (0x226B, "\\gg", .Relation), (0x22D8, "\\lll", .Relation), (0x22D9, "\\ggg", .Relation), (0x2282, "\\subset", .Relation),
+    (0x2283, "\\supset", .Relation), (0x2286, "\\subseteq", .Relation), (0x2287, "\\supseteq", .Relation),
+    (0x228A, "\\subsetneq", .Relation), (0x228B, "\\supsetneq", .Relation), (0x228F, "\\sqsubset", .Relation),
+    (0x2290, "\\sqsupset", .Relation), (0x2291, "\\sqsubseteq", .Relation), (0x2292, "\\sqsupseteq", .Relation),
+    (0x2208, "\\in", .Relation), (0x220B, "\\ni", .Relation), (0x220B, "\\owns", .Relation), (0x2209, "\\notin", .Relation),
+    (0x22A2, "\\vdash", .Relation), (0x22A3, "\\dashv", .Relation), (0x22A8, "\\models", .Relation), (0x22A8, "\\vDash", .Relation),
+    (0x22A9, "\\Vdash", .Relation), (0x22AA, "\\Vvdash", .Relation), (0x27C2, "\\perp", .Relation), (0x2223, "\\mid", .Relation),
+    (0x2224, "\\nmid", .Relation), (0x2225, "\\parallel", .Relation), (0x2226, "\\nparallel", .Relation), (0x224D, "\\asymp", .Relation),
+    (0x2250, "\\doteq", .Relation), (0x22C8, "\\bowtie", .Relation), (0x2323, "\\smile", .Relation), (0x2322, "\\frown", .Relation),
+    (0x225C, "\\triangleq", .Relation), (0x2254, "\\coloneqq", .Relation), (0x2254, "\\coloneq", .Relation),
+    (0x2255, "\\eqqcolon", .Relation), (0x2257, "\\circeq", .Relation), (0x224A, "\\approxeq", .Relation),
+    (0x2272, "\\lesssim", .Relation), (0x2273, "\\gtrsim", .Relation), (0x2276, "\\lessgtr", .Relation), (0x2277, "\\gtrless", .Relation),
+    (0x2A7D, "\\leqslant", .Relation), (0x2A7E, "\\geqslant", .Relation), (0x2266, "\\leqq", .Relation), (0x2267, "\\geqq", .Relation),
+    (0x2268, "\\lneqq", .Relation), (0x2269, "\\gneqq", .Relation), (0x226E, "\\nless", .Relation), (0x226F, "\\ngtr", .Relation),
+    (0x2270, "\\nleq", .Relation), (0x2271, "\\ngeq", .Relation), (0x2241, "\\nsim", .Relation), (0x2247, "\\ncong", .Relation),
+    (0x2284, "", .Relation), (0x2285, "", .Relation), (0x2288, "\\nsubseteq", .Relation), (0x2289, "\\nsupseteq", .Relation),
+    (0x2234, "\\therefore", .Relation), (0x2235, "\\because", .Relation), (0x2237, "\\Colon", .Relation), (0x225F, "", .Relation),
+    (0x22B2, "\\vartriangleleft", .Relation), (0x22B3, "\\vartriangleright", .Relation), (0x22B4, "\\trianglelefteq", .Relation),
+    (0x22B5, "\\trianglerighteq", .Relation), (0x2190, "\\leftarrow", .Relation), (0x2190, "\\gets", .Relation),
+    (0x2192, "\\rightarrow", .Relation), (0x2192, "\\to", .Relation), (0x2194, "\\leftrightarrow", .Relation),
+    (0x21D0, "\\Leftarrow", .Relation), (0x21D2, "\\Rightarrow", .Relation), (0x21D4, "\\Leftrightarrow", .Relation),
+    (0x27F8, "\\impliedby", .Relation), (0x27F8, "\\Longleftarrow", .Relation), (0x27F9, "\\implies", .Relation),
+    (0x27F9, "\\Longrightarrow", .Relation), (0x27FA, "\\iff", .Relation), (0x27FA, "\\Longleftrightarrow", .Relation),
+    (0x27F5, "\\longleftarrow", .Relation), (0x27F6, "\\longrightarrow", .Relation), (0x27F7, "\\longleftrightarrow", .Relation),
+    (0x2191, "\\uparrow", .Relation), (0x2193, "\\downarrow", .Relation), (0x2195, "\\updownarrow", .Relation),
+    (0x21D1, "\\Uparrow", .Relation), (0x21D3, "\\Downarrow", .Relation), (0x21D5, "\\Updownarrow", .Relation),
+    (0x21A6, "\\mapsto", .Relation), (0x27FC, "\\longmapsto", .Relation), (0x21AA, "\\hookrightarrow", .Relation),
+    (0x21A9, "\\hookleftarrow", .Relation), (0x2197, "\\nearrow", .Relation), (0x2198, "\\searrow", .Relation),
+    (0x2199, "\\swarrow", .Relation), (0x2196, "\\nwarrow", .Relation), (0x21C0, "\\rightharpoonup", .Relation),
+    (0x21C1, "\\rightharpoondown", .Relation), (0x21BC, "\\leftharpoonup", .Relation), (0x21BD, "\\leftharpoondown", .Relation),
+    (0x21CC, "\\rightleftharpoons", .Relation), (0x21CB, "\\leftrightharpoons", .Relation), (0x21C4, "\\rightleftarrows", .Relation),
+    (0x21C6, "\\leftrightarrows", .Relation), (0x21C9, "\\rightrightarrows", .Relation), (0x21DD, "\\rightsquigarrow", .Relation),
+    (0x21DD, "\\leadsto", .Relation), (0x21A0, "\\twoheadrightarrow", .Relation), (0x21A3, "\\rightarrowtail", .Relation),
+    (0x219B, "\\nrightarrow", .Relation), (0x219A, "\\nleftarrow", .Relation), (0x21CF, "\\nRightarrow", .Relation),
+    (0x21CD, "\\nLeftarrow", .Relation), (0x21AE, "\\nleftrightarrow", .Relation), (0x2211, "\\sum", .Operator),
+    (0x220F, "\\prod", .Operator), (0x2210, "\\coprod", .Operator), (0x222B, "\\int", .Operator), (0x222C, "\\iint", .Operator),
+    (0x222D, "\\iiint", .Operator), (0x2A0C, "\\iiiint", .Operator), (0x222E, "\\oint", .Operator), (0x222F, "\\oiint", .Operator),
+    (0x2230, "\\oiiint", .Operator), (0x22C2, "\\bigcap", .Operator), (0x22C3, "\\bigcup", .Operator), (0x22C0, "\\bigwedge", .Operator),
+    (0x22C1, "\\bigvee", .Operator), (0x2A06, "\\bigsqcup", .Operator), (0x2A04, "\\biguplus", .Operator),
+    (0x2A01, "\\bigoplus", .Operator), (0x2A02, "\\bigotimes", .Operator), (0x2A00, "\\bigodot", .Operator), (0x27E8, "\\langle", .Open),
+    (0x27E9, "\\rangle", .Close), (0x2308, "\\lceil", .Open), (0x2309, "\\rceil", .Close), (0x230A, "\\lfloor", .Open),
+    (0x230B, "\\rfloor", .Close), (0x27E6, "\\llbracket", .Open), (0x27E7, "\\rrbracket", .Close), (0x27EA, "", .Open),
+    (0x27EB, "", .Close), (0x27EE, "\\lgroup", .Open), (0x27EF, "\\rgroup", .Close), (0x23B0, "\\lmoustache", .Open),
+    (0x23B1, "\\rmoustache", .Close), (0x231C, "\\ulcorner", .Open), (0x231D, "\\urcorner", .Close), (0x231E, "\\llcorner", .Open),
+    (0x231F, "\\lrcorner", .Close), (0x2016, "\\Vert", .Ordinary), (0x2026, "\\ldots", .Inner), (0x2026, "\\dots", .Inner),
+    (0x2026, "\\dotsc", .Inner), (0x2026, "\\dotso", .Inner), (0x22EF, "\\cdots", .Inner), (0x22EF, "\\dotsb", .Inner),
+    (0x22EF, "\\dotsm", .Inner), (0x22EF, "\\dotsi", .Inner), (0x22F1, "\\ddots", .Inner), (0x22F0, "", .Inner),
+    (0x22EE, "\\vdots", .Ordinary),
+]
+
+fn sign_kind(c: u32) -> Kind {
+    if c < 0x80 {
+        return match c {
+            '+' | '-' | '*' => .Binary
+            '=' | '<' | '>' | ':' => .Relation
+            '(' | '[' | '{' => .Open
+            ')' | ']' | '}' | '!' | '?' => .Close
+            ',' | ';' => .Punctuation
+            _ => .Ordinary
+        }
+    }
+    for (sign, _, kind) in SIGNS { if sign == c { return kind } }
+    if is_between(c, 0x2190, 0x21FF) || is_between(c, 0x27F0, 0x27FF) || is_between(c, 0x2900, 0x297F) || is_between(c, 0x2B00, 0x2B4F) { return .Relation }
+    if is_between(c, 0x2A00, 0x2A1C) { return .Operator }
+    if is_between(c, 0x2234, 0x228B) || is_between(c, 0x2A66, 0x2AFF) || is_between(c, 0x22D0, 0x22FF) { return .Relation }
+    if is_between(c, 0x2A22, 0x2A65) || is_between(c, 0x228C, 0x22A1) { return .Binary }
+    .Ordinary
+}
+
+/// The name of a sign in LaTeX, with the backslash.
+fn sign_name(c: u32) -> Option<str> {
+    for (sign, name, _) in SIGNS { if sign == c && name != "" { return .Some(name.clone()) } }
+    .None
+}
+
+/// The sign that has a name, which is given without the backslash.
+fn sign_named(name: str) -> Option<u32> {
+    for (sign, own, _) in SIGNS { if own.len == name.len() + 1 && own[1..own.len] == name { return .Some(sign) } }
+    .None
+}
+
+/// The space between two parts in eighteenths of the size of the letters, and whether it's also there in scripts.
+@derive(Copy)
+struct Space { amount: f64, in_scripts: bool }
+
+const NO_SPACE: Space = Space { amount: 0.0, in_scripts: true }
+const THIN: Space = Space { amount: 3.0, in_scripts: false }
+const THIN_ALWAYS: Space = Space { amount: 3.0, in_scripts: true }
+const MEDIUM: Space = Space { amount: 4.0, in_scripts: false }
+const THICK: Space = Space { amount: 5.0, in_scripts: false }
+
+/// The table of TeX.
+fn space_between(left: Kind, right: Kind) -> Space {
+    match left {
+        .Ordinary | .Close => match right {
+            .Operator => THIN_ALWAYS
+            .Binary => MEDIUM
+            .Relation => THICK
+            .Inner => THIN
+            .Ordinary | .Open | .Close | .Punctuation => NO_SPACE
+        }
+        .Operator => match right {
+            .Ordinary | .Operator => THIN_ALWAYS
+            .Relation => THICK
+            .Inner => THIN
+            .Binary | .Open | .Close | .Punctuation => NO_SPACE
+        }
+        .Binary => match right { .Ordinary | .Operator | .Open | .Inner => MEDIUM, .Binary | .Relation | .Close | .Punctuation => NO_SPACE }
+        .Relation => match right { .Ordinary | .Operator | .Open | .Inner => THICK, .Binary | .Relation | .Close | .Punctuation => NO_SPACE }
+        .Open => NO_SPACE
+        .Punctuation => match right { .Binary => NO_SPACE, .Ordinary | .Operator | .Relation | .Open | .Close | .Punctuation | .Inner => THIN }
+        .Inner => match right {
+            .Operator => THIN_ALWAYS
+            .Binary => MEDIUM
+            .Relation => THICK
+            .Close => NO_SPACE
+            .Ordinary | .Open | .Punctuation | .Inner => THIN
+        }
+    }
+}
+
+/// Signs that are drawn big and have limits.
+fn is_big_sign(c: u32) -> bool { is_integral(c) || is_between(c, 0x220F, 0x2211) || is_between(c, 0x22C0, 0x22C3) || is_between(c, 0x2A00, 0x2A0B) || is_between(c, 0x2A1D, 0x2A21) }
+
+fn is_integral(c: u32) -> bool { is_between(c, 0x222B, 0x2233) || is_between(c, 0x2A0C, 0x2A1C) }
+
+/// The first character of a text, or 0.
+fn first_char(text: str) -> u32 {
+    for c in text.chars() { return c }
+    0
+}
+
+/// The only character of a text, or 0.
+fn only_char(text: str) -> u32 {
+    let found: u32 = 0
+    for c in text.chars() {
+        if found != 0 { return 0 }
+        let code: u32 = c
+        found = code
+    }
+    found
+}
+
+fn text_of(c: u32) -> str {
+    let out = ""
+    push_char(mut out, c)
+    out
+}

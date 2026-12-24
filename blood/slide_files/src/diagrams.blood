@@ -1,0 +1,93 @@
+/// The texts of SmartArt diagrams, from the part with their data.
+namespace slide_files
+
+/// Nodes of a diagram that are read. PowerPoint itself gets slow long before.
+const MAX_DIAGRAM_NODES: u64 = 10000
+
+/// A node of a diagram: one bullet in PowerPoint's text pane.
+@derive(Eq, Show)
+pub struct DiagramNode {
+    /// Its `modelId`, by which the drawing and other nodes name it.
+    pub id: str
+    /// How deep it is, from 1.
+    pub level: u64
+    /// Its paragraphs as lines.
+    pub text: str
+    /// Its `pt`.
+    pub point: office_files.NodeId
+}
+
+/// The nodes of a diagram in the order of PowerPoint's text pane, from the top element of its data. What isn't connected to
+/// the others comes last.
+pub fn diagram_nodes(data: Element) -> Vec<DiagramNode> {
+    let out: Vec<DiagramNode> = []
+    let points: std.BTreeMap<str, office_files.NodeId> = std.BTreeMap.new()
+    let order: Vec<str> = []
+    let top = ""
+    let .Some(list) = data.child("ptLst") else { return out }
+    for e in list.elements() {
+        if !e.is("pt") || order.len() >= MAX_DIAGRAM_NODES { continue }
+        let kind = e.attr("type") ?? "node"
+        let .Some(id) = e.attr("modelId") else { continue }
+        if kind == "doc" && top == "" { top = id.clone() }
+        if (kind != "node" && kind != "asst") || points.contains(id) { continue }
+        let _ = points.insert(id.clone(), e.id)
+        order.push(id)
+    }
+    // What each node has below it, in order.
+    let below: std.BTreeMap<str, Vec<(u64, str)>> = std.BTreeMap.new()
+    if data.child("cxnLst") is .Some(links) { for e in links.elements() {
+        if !e.is("cxn") || (e.attr("type") ?? "parOf") != "parOf" { continue }
+        let (from, to) = (e.attr("srcId") ?? "", e.attr("destId") ?? "")
+        if !points.contains(to) { continue }
+        let own = below.remove(from) ?? []
+        own.push((e.whole("srcOrd") ?? 0, to))
+        let _ = below.insert(from, own)
+    } }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let open: Vec<(str, u64)> = []
+    push_below(below, top, 1, mut open)
+    let next: u64 = 0
+    loop {
+        while open.try_pop() is .Some(one) {
+            let (id, level) = one
+            let .Some(point) = points.get_cloned(id) else { continue }
+            if !seen.insert(id.clone()) { continue }
+            push_below(below, id, level + 1, mut open)
+            out.push(DiagramNode { id, level, text: node_text(Element { tree: data.tree, id: point }), point })
+        }
+        if next >= order.len() { return out }
+        if !seen.contains(order[next]) { open.push((order[next].clone(), 1)) }
+        next += 1
+    }
+}
+
+/// Puts what is below a node on the stack, the first one on top.
+fn push_below(below: std.BTreeMap<str, Vec<(u64, str)>>, id: str, level: u64, mut open: Vec<(str, u64)>) {
+    let .Some(own) = below.get_cloned(id) else { return }
+    own.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..own.len() { open.push((own[own.len() - 1 - i].1.clone(), level)) }
+}
+
+fn node_text(point: Element) -> str {
+    let .Some(body) = point.child("t") else { return "" }
+    let lines: Vec<str> = []
+    for p in body.all("p") { lines.push(paragraph_text(p)) }
+    std.text.join(lines, "\n")
+}
+
+/// The part with the data of the diagram in a frame that is in `part`.
+pub fn diagram_data(package: office_files.Package, part: str, frame: Element) -> Option<str> {
+    let id = frame.path(["graphic", "graphicData", "relIds"])?.rel_id("dm")?
+    let links = Links.of(package, part)
+    let .Some(name) = links.part(id) else { return .None }
+    if package.has(name) { .Some(name.to_owned()) } else { .None }
+}
+
+/// The nodes of the diagram in a frame, while a slide is drawn.
+pub fn Reading.nodes_in(r: Reading, frame: Element) -> Vec<DiagramNode> {
+    let id: Option<str> = if frame.path(["graphic", "graphicData", "relIds"]) is .Some(ids) { ids.rel_id("dm") } else { .None }
+    let .Some(part) = linked_from(r, id) else { return [] }
+    let .Some(root) = r.tree_of(part) else { return [] }
+    diagram_nodes(root)
+}

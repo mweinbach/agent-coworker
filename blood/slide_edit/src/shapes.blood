@@ -242,7 +242,15 @@ fn Editor.format_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: 
         }?
         changed = true
     }
-    if !changed { fail error("Say what to change: 'fill', 'line', 'shadow', 'geometry', or 'corner_radius'. Use format_text for text.") }
+    if given(map, a.see("crop")) is .Some(value) {
+        ed.crop_picture(spot, value)?
+        changed = true
+    }
+    if a.text("link")? is .Some(link) {
+        ed.link_shape(spot, link)?
+        changed = true
+    }
+    if !changed { fail error("Say what to change: 'fill', 'line', 'shadow', 'geometry', 'corner_radius', 'crop', or 'link'. Use format_text for text.") }
     ed.about(spot)
 }
 
@@ -385,72 +393,6 @@ fn connection_site(x: office_files.Xml, shape: office_files.NodeId, side: u64) -
 }
 
 fn middle_of(r: drawing.Rect) -> drawing.Point { drawing.Point.at(r.x + r.w / 2.0, r.y + r.h / 2.0) }
-
-/// An end of a new line: the shape that it leads to, or None for a point.
-struct LineEnd { shape: str, x: str, y: str, held: Option<Spot> = .None, bounds: drawing.Rect = drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, at: drawing.Point = drawing.Point { x: 0.0, y: 0.0 }, side: u64 = 0 }
-
-fn LineEnd.glue(e: LineEnd, x: office_files.Xml, name: str) -> str {
-    let .Some(spot) = e.held else { return "" }
-    if spot.id.contains("#") { return "" }
-    if connection_site(x, spot.node, e.side) is .Some(site) { "<a:$name id=\"${quoted(spot.id)}\" idx=\"$site\"/>" } else { "" }
-}
-
-fn Editor.add_line(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
-    let slide = ed.slide(map, mut a)?
-    let style = a.choice("style", ["straight", "elbow", "curved"])? ?? "straight"
-    let ends = [LineEnd { shape: "from_shape", x: "x1", y: "y1" }, LineEnd { shape: "to_shape", x: "x2", y: "y2" }]
-    for i in 0..2 {
-        let .Some(value) = given(map, a.see(ends[i].shape)) else { continue }
-        let spot = ed.shape_at(map, mut a, value)?
-        if spot.part != slide.part { fail error("'${ends[i].shape}' is on another slide.") }
-        ends[i].bounds = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).bounds()
-        ends[i].held = .Some(spot)
-    }
-    for i in 0..2 {
-        if ends[i].held.is_none() {
-            let missing = "Give '${ends[i].x}' and '${ends[i].y}', or '${ends[i].shape}'."
-            ends[i].at = drawing.Point.at(a.number(ends[i].x)? ?? fail error(missing), a.number(ends[i].y)? ?? fail error(missing))
-            continue
-        }
-        let r = ends[i].bounds
-        let toward = if ends[1 - i].held.is_some() { middle_of(ends[1 - i].bounds) } else { drawing.Point.at(a.number(ends[1 - i].x)? ?? 0.0, a.number(ends[1 - i].y)? ?? 0.0) }
-        let own = middle_of(r)
-        // Leave from the side that faces the other end. Sides count from the top, counterclockwise.
-        let is_sideways = std.f64.abs(toward.x - own.x) * std.f64.max(r.h, 1.0) >= std.f64.abs(toward.y - own.y) * std.f64.max(r.w, 1.0)
-        let (point, side) = if is_sideways { if toward.x >= own.x { (drawing.Point.at(r.x + r.w, own.y), 3u64) } else { (drawing.Point.at(r.x, own.y), 1u64) } }
-            else if toward.y >= own.y { (drawing.Point.at(own.x, r.y + r.h), 2u64) } else { (drawing.Point.at(own.x, r.y), 0u64) }
-        ends[i].at = point
-        ends[i].side = side
-    }
-    let (from, to) = (ends[0].at, ends[1].at)
-    let rect = drawing.Rect.new(std.f64.min(from.x, to.x), std.f64.min(from.y, to.y), std.f64.abs(to.x - from.x), std.f64.abs(to.y - from.y))
-    let (goes_right, goes_down) = (to.x >= from.x, to.y >= from.y)
-    let is_upright = style != "straight" && (if ends[0].held.is_some() { ends[0].side % 2 == 0 } else { rect.h > rect.w })
-    let turned = ""
-    if is_upright {
-        // Bent lines leave sideways, so one that leaves downward is turned a quarter.
-        let own = middle_of(rect)
-        turned = if goes_right { if goes_down { " rot=\"5400000\" flipV=\"1\"" } else { " rot=\"16200000\"" } } else if goes_down { " rot=\"5400000\"" } else { " rot=\"16200000\" flipV=\"1\"" }
-        rect = drawing.Rect.new(own.x - rect.h / 2.0, own.y - rect.w / 2.0, rect.h, rect.w)
-    } else {
-        if !goes_right { turned.push(" flipH=\"1\"") }
-        if !goes_down { turned.push(" flipV=\"1\"") }
-    }
-    let kind = match style { "elbow" => "bentConnector3", "curved" => "curvedConnector3", _ => "line" }
-    let tree = ed.tree_at(slide.part)?
-    let glue = "${ends[0].glue(ed.deck.package.trees[tree], "stCxn")}${ends[1].glue(ed.deck.package.trees[tree], "endCxn")}"
-    let id = ed.free_number(tree)?
-    let spot = ed.add_named(slide.part, "<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"$id\" name=\"Line $id\"/><p:cNvCxnSpPr>$glue</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm$turned${frame_xml(rect)["<a:xfrm".len()..]}<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom><a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></p:spPr></p:cxnSp>", mut a)?
-    let format = LineFormat.fields(mut a)?
-    ed.change(spot) { mut x, shape =>
-        try {
-            let own = look_of(mut x, shape)?
-            let ln = x.ensure_after(own, "a:ln", BEFORE_LINE)
-            format.write(mut x, ln)?
-        }
-    }?
-    ed.placed(spot)?
-}
 
 /// Where a new picture goes.
 struct PictureSpot { rect: drawing.Rect, role: str = "", old: Option<Spot> = .None }
@@ -626,6 +568,7 @@ fn Editor.remove_shape(mut ed: Editor, spot: Spot) fails { office_files.Error } 
     let own = spot.clone()
     ed.own_ids(mut own)?
     let tree = ed.edited(own.part)?
+    ed.hold_places(own)?
     let node = whole(ed.deck.package.trees[tree], own.node)
     let links = links_in(ed.deck.package.trees[tree], node)
     let gone = shape_numbers(ed.deck.package.trees[tree], node)

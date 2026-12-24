@@ -19,6 +19,7 @@ priv fn check_office() needs { std.sys.Clock, std.sys.Fs } {
     check_slide_motion()
     check_slide_older()
     check_drawing_text()
+    check_drawing_math()
     check_drawing_pictures()
     check_sheet_parts()
     check_sheet_pivots()

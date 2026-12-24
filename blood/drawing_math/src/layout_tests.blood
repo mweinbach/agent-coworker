@@ -1,0 +1,136 @@
+/// Where the parts of equations go with the font of the program, at 100 points.
+namespace drawing_math
+
+test "fractions, scripts and roots are where they belong" {
+    let f = set_latex(r"\frac{a}{b}")?
+    let (_, above, size) = place_shown(f, "a")
+    let (_, below, _) = place_shown(f, "b")
+    assert size == 100.0 && above < f.baseline && below > f.baseline && shapes_in(f) == 1
+    let s = set_latex("x_1^2")?
+    assert place_shown(s, "2").1 < s.baseline && place_shown(s, "1").1 > s.baseline && place_shown(s, "2").2 == 70.0
+    let before = set_latex(r"\prescript{2}{1}{x}")?
+    assert place_shown(before, "2").0 < place_shown(before, "x").0
+    let root = set_latex(r"\sqrt[3]{x}")?
+    assert place_shown(root, "3").0 < place_shown(root, "x").0 && place_shown(root, "3").1 < place_shown(root, "x").1
+    assert root.height > set_latex("x")?.height
+    // A fraction in a fraction is smaller.
+    assert place_shown(set_latex(r"\frac{\frac{a}{c}}{b}")?, "a").2 == 70.0
+}
+
+test "limits are above and below in an equation of its own, and next to the sign in a line" {
+    let math = parse_latex(r"\sum_{a}^{b}x")?
+    let own = set_math(math, SetOptions {})
+    let sign = place_shown(own, "∑").0
+    let (x, y, _) = place_shown(own, "a")
+    assert y > own.baseline && x < place_shown(own, "x").0
+    let boxes = inline_boxes(math, SetOptions {})
+    assert boxes.len() == 1
+    let flat: view MathBox = boxes[0]
+    assert flat.height < own.height && place_shown(flat, "a").0 > sign + 30.0
+    // An integral has them at its side.
+    let around = set_latex(r"\int_{a}^{b}x")?
+    assert place_shown(around, "a").0 < place_shown(around, "x").0
+}
+
+test "brackets are as high as what they are around" {
+    let low = set_latex(r"\left(x\right)")?
+    let high = set_latex(r"\left(\frac{\frac{a}{b}}{\frac{c}{d}}\right)")?
+    let inside = set_latex(r"\frac{\frac{a}{b}}{\frac{c}{d}}")?
+    assert high.height > low.height * 2.0
+    assert high.height >= inside.height * 0.85
+    // Without limits in the file, a sign on one side alone is drawn too.
+    assert is_drawable(set_latex(r"\left\{\frac{a}{b}\right.")?)
+}
+
+test "aligned lines have their marks in one place" {
+    let b = set_latex(r"\begin{aligned}aaaa&=b\\c&=d\end{aligned}")?
+    let signs: Vec<f64> = []
+    for (text, x, _, _) in shown(b.ops) { if text == "=" { signs.push(x) } }
+    assert signs.len() == 2 && is_near(signs[0], signs[1], 0.001)
+}
+
+priv fn is_break(text: str) -> bool { text == "+" || text == "=" }
+
+test "a long equation gets lines at its signs, and a bracket stays whole when it can" {
+    let math = parse_latex("aaaa+bbbb+(cc+dd)+eeee=ffff+gggg")?
+    let whole = set_math(math, SetOptions {})
+    assert whole.used > 1200.0
+    let lines = own_lines(math, SetOptions { width: .Some(900.0), defaults: Defaults { place: .Left, wrap_indent: 50.0 } })
+    assert lines.len() >= 2
+    for i in 0..lines.len() {
+        assert lines[i].used <= 900.0 && lines[i].width == 900.0
+        assert is_near(lines[i].left, if i == 0 { 0.0 } else { 50.0 }, 0.01)
+    }
+    assert is_break(shown(lines[1].ops)[0].0)
+    let after = own_lines(math, SetOptions { width: .Some(900.0), defaults: Defaults { place: .Left, breaks: .After } })
+    let last = shown(after[0].ops)
+    assert is_break(last[last.len() - 1].0)
+    let both = own_lines(math, SetOptions { width: .Some(900.0), defaults: Defaults { place: .Left, breaks: .Both } })
+    let end = shown(both[0].ops)
+    assert end[end.len() - 1].0 == shown(both[1].ops)[0].0
+}
+
+test "an equation goes to the left, the middle or the right" {
+    let math = parse_latex("x")?
+    let at: Vec<f64> = []
+    for place in [Place.Left, .CenterGroup, .Center, .Right] { at.push(set_math(math, SetOptions { width: .Some(500.0), defaults: Defaults { place } }).left) }
+    let own = set_math(math, SetOptions {}).used
+    assert at[0] == 0.0 && is_near(at[1], (500.0 - own) / 2.0, 0.01) && is_near(at[2], at[1], 0.01) && is_near(at[3], 500.0 - own, 0.01)
+}
+
+test "an equation in a line of text ends lines at its signs and keeps its place" {
+    let math = parse_latex(r"aaaa+\frac{b}{c}+dddd")?
+    let boxes = inline_boxes(math, SetOptions {})
+    assert boxes.len() == 3
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let runs: Vec<drawing_text.TextRun> = [drawing_text.TextRun { text: "Text ", style: style_of(100.0) }]
+        for i in 0..boxes.len() { for run in move boxes[i].text_runs(i, style_of(100.0), .MayEnd) { runs.push(run) } }
+        let wide = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions { width: .Some(5000.0) })
+        assert wide.lines.len() == 1 && wide.lines[0].objects.len() == 3
+        // The letters of the equation stand on the line of the text, and the line is deep enough for the fraction.
+        for o in wide.lines[0].objects { assert is_near(o.rect.y + boxes[o.object.id].baseline, wide.lines[0].baseline, 0.05) }
+        assert wide.height >= boxes[1].height - 0.05
+        let narrow = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions { width: .Some(550.0) })
+        assert narrow.lines.len() >= 2
+    }
+}
+
+test "colors and sizes of parts are kept" {
+    let math = word_math("<m:r><w:rPr><w:color w:val=\"FF0000\"/></w:rPr><m:t>x</m:t></m:r><m:r><m:t>y</m:t></m:r>")?
+    assert math.looks.len() == 2
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let red = style_of(50.0)
+        red.color = drawing.Color { r: 255, g: 0, b: 0 }
+        let styles: Vec<drawing_text.TextStyle> = [style_of(100.0), red]
+        let b = fonts.with_reader() { mut r => set(mut r, math, styles, SetOptions {}) }
+        for op in b.ops { if op is .Glyphs(run) { assert (run.text == "x") == (run.color.r == 255) && run.size == (if run.text == "x" { 50.0 } else { 100.0 }) } }
+        // A look without a style is that of the paragraph.
+        let none: Vec<drawing_text.TextStyle> = []
+        assert is_drawable(fonts.with_reader() { mut r => set(mut r, math, none, SetOptions { width: .Some(-5.0) }) })
+        let odd: Vec<drawing_text.TextStyle> = [style_of(std.f64.NAN), style_of(std.f64.INFINITY)]
+        assert is_drawable(fonts.with_reader() { mut r => set(mut r, math, odd, SetOptions { width: .Some(std.f64.NAN) }) })
+    }
+}
+
+test "huge equations take a short time" {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..30000 { long.push_str("x+") }
+    long.push_str("x")
+    let math = parse_latex(long.to_str()?)?
+    let b = set_math(math, SetOptions { width: .Some(4000.0) })
+    assert is_drawable(b) && b.width == 4000.0
+    let boxes = inline_boxes(math, SetOptions {})
+    assert boxes.len() > 100
+    // Fractions in fractions as deep as the reader goes.
+    let deep = ""
+    for _ in 0..40 { deep.push(r"\frac{1}{") }
+    deep.push("x")
+    for _ in 0..40 { deep.push("}") }
+    assert is_drawable(set_latex(deep)?)
+    let wide = ""
+    for _ in 0..20 { wide.push(r"\left(\sqrt{") }
+    for _ in 0..20 { wide.push(r"}\right)") }
+    assert is_drawable(set_latex(wide)?)
+}

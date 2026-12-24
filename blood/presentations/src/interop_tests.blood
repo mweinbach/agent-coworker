@@ -28,8 +28,12 @@ fn settled(deck: slide_files.Deck) -> Vec<u8> fails { Error } {
     }?
 }
 
+/// What is told only here: comments, sections, further masters, links, cut pictures, texts of diagrams, and equations.
+const NEW_FIELDS: [str; 8] = [".slide.comments", ".sections", ".masters", ".link", ".crop", ".nodes", ".equations", ".equation"]
+
 /// Rust drops all animations of two slides, where steps wait for others that were left out. See `slide_older`.
 fn is_new_on_purpose(path: str) -> bool {
+    if NEW_FIELDS.any({ name => path.ends_with(name) }) { return true }
     // The changes put a slide before them.
     ["before.slides.11", "before.slides.13", "after.slides.12", "after.slides.14"].any { slide => path.ends_with("/every_step.ppt, $slide.slide.animations") }
 }

@@ -1,0 +1,244 @@
+/// SmartArt diagrams: changing the texts of their nodes.
+///
+/// The slide only names the data of a diagram, which is a part of its own, and which copies of the diagram share. Next to it is
+/// a drawing that PowerPoint made. It is brought up to date when a new text surely fits where the old one was. Otherwise it is
+/// left out, and PowerPoint makes it again from the data when it opens the file.
+namespace slide_edit
+
+const DRAWING_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
+
+/// The part with the data of the diagram in a frame. None for other shapes.
+fn Editor.diagram_of(mut ed: Editor, spot: Spot) -> Option<str> { slide_files.diagram_data(ed.deck.package, spot.part, at(ed.deck.package.trees[spot.tree], spot.node)) }
+
+fn Editor.nodes_of(mut ed: Editor, data: str) -> Vec<slide_files.DiagramNode> fails { office_files.Error } {
+    let tree = ed.tree_at(data)?
+    slide_files.diagram_nodes(slide_files.root_of(ed.deck.package.trees[tree]))
+}
+
+fn Editor.set_diagram_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let shared = ed.diagram_of(spot) ?? fail error("This shape is not a SmartArt diagram.")
+    let nodes = ed.nodes_of(shared)?
+    if nodes.is_empty() { fail error("The diagram has no nodes with text.") }
+    let run = RunFormat.read(mut a)?
+    let paragraph = ParagraphFormat.read(mut a)?
+    if run.link.is_some() { fail error("Links in diagrams are not supported. Put one on the whole shape with format_shape.") }
+    let wanted: Vec<(u64, Vec<NewParagraph>)> = []
+    let list = list_in(map, a.see("texts"))?
+    let number = a.count("node")?
+    if list is .Some(all) {
+        if number.is_some() || a.has("text") { fail error("Give 'node' and 'text', or 'texts', not both.") }
+        if all.len() > nodes.len() { fail too_far(nodes) }
+        for i in 0..all.len() { if !(item_of(all, i)?.is_null()) { wanted.push((i, read_text(item_of(all, i)?)?)) } }
+    } else {
+        let n = number ?? fail error("Give 'node', which counts from 1 in the order of slides_read, and 'text'. Or give 'texts', one for each node.")
+        if n == 0 || n > nodes.len() { fail too_far(nodes) }
+        wanted.push((n - 1, read_text(need(map, a.see("text"))?)?))
+    }
+    if wanted.is_empty() { fail error("'texts' is empty.") }
+    for i in 0..wanted.len() { for p in wanted[i].1 { for piece in p.pieces { if piece.math.is_some() { fail error("A diagram can't have equations.") } } } }
+    for own in mut wanted { put_defaults(mut own.1, run, paragraph) }
+    let data = ed.own_diagram(spot)?
+    let tree = ed.edited(data)?
+    let is_plain = true
+    for (i, text) in wanted {
+        for p in text { for piece in p.pieces { if !piece.format.is_empty() || !p.format.is_empty() { is_plain = false } } }
+        let body = node_body(mut ed.deck.package.trees[tree], nodes[i].point)?
+        write_text(mut ed.deck.package.trees[tree], body, text)?
+        // It's no sample text anymore.
+        if ed.deck.package.trees[tree].child(nodes[i].point, "prSet") is .Some(own) { ed.deck.package.trees[tree].remove_attr(own, "phldr") }
+    }
+    let kept = if is_plain { ed.redraw_diagram(spot, data, nodes)? } else {
+        ed.leave_drawing(spot.part, data)?
+        false
+    }
+    let texts: Vec<str> = []
+    for own in ed.nodes_of(data)? { texts.push(own.text.clone()) }
+    ed.about(spot).with("nodes", texts_value(texts)).text("drawing", if kept { "updated" } else { "left out, PowerPoint makes it when it opens the file" })
+}
+
+fn too_far(nodes: Vec<slide_files.DiagramNode>) -> office_files.Error {
+    let names: Vec<str> = []
+    for i in 0..std.num.min(nodes.len(), 30) { names.push("${i + 1} '${nodes[i].text.replace("\n", " ")}'") }
+    error("The diagram has ${nodes.len()} node(s): ${joined(names)}.")
+}
+
+/// The text body of a node, added when it is missing.
+fn node_body(mut x: office_files.Xml, point: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    if x.child(point, "t") is .Some(own) { return own }
+    let prefix = prefix_in(x.full_name(point))
+    let own = x.element(if prefix == "" { "t" } else { "$prefix:t" })
+    for xml in ["<a:bodyPr/>", "<a:lstStyle/>"] {
+        let e = x.fragment(xml)?
+        x.append(own, e)
+    }
+    x.insert_after_tags(point, own, ["prSet", "spPr"])
+    own
+}
+
+/// The part with the data of a diagram, for this diagram alone: a copy when others share it.
+fn Editor.own_diagram(mut ed: Editor, spot: Spot) -> str fails { office_files.Error } {
+    let data = ed.diagram_of(spot) ?? fail error("This shape is not a SmartArt diagram.")
+    let tree = ed.edited(spot.part)?
+    let own: Vec<office_files.NodeId> = []
+    for one in twins(ed.deck.package.trees[tree], spot.node) { if ed.deck.package.trees[tree].path(one, ["graphic", "graphicData", "relIds"]) is .Some(e) { own.push(e) } }
+    let links = slide_files.Links.of(ed.deck.package, spot.part)
+    let others: u64 = 0
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "relIds") {
+        if own.contains(e) { continue }
+        if links.part(ed.deck.package.trees[tree].rel_id(e, "dm") ?? "") is .Some(name) { if name == data { others += 1 } }
+    }
+    if others == 0 && (ed.count_uses().counts.get_cloned(data) ?? 0) <= 1 { return data }
+    let copy = ed.copy_part(data)?
+    let link = ed.deck.package.add_relation(spot.part, "diagramData", .Part(copy.clone()))?
+    for e in own { for a in ed.deck.package.trees[tree].attrs(e) { if a.name.ends_with(":dm") { ed.deck.package.trees[tree].change_attr(e, a.name, link) } } }
+    // The copy gets a drawing of its own as well.
+    let inner = ed.edited(copy)?
+    for e in tagged(ed.deck.package.trees[inner], ed.deck.package.trees[inner].root(), "dataModelExt") {
+        let Option.Some(old) = found_link(links, ed.deck.package.trees[inner].attr(e, "relId") ?? "") else { continue }
+        if old.is_external || !ed.deck.package.has(old.path) { continue }
+        let drawing = ed.copy_part(old.path)?
+        let id = ed.deck.package.add_relation(spot.part, old.kind, .Part(drawing))?
+        ed.deck.package.trees[inner].set_attr(e, "relId", id)
+    }
+    copy
+}
+
+/// Brings the drawing of a diagram up to date after its texts changed, or leaves it out. True when it is still there.
+fn Editor.redraw_diagram(mut ed: Editor, spot: Spot, data: str, before: Vec<slide_files.DiagramNode>) -> bool fails { office_files.Error } {
+    let now = ed.nodes_of(data)?
+    let tree = ed.tree_at(data)?
+    let links = slide_files.Links.of(ed.deck.package, spot.part)
+    let drawing: Option<office_files.Relation> = .None
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "dataModelExt") { drawing = found_link(links, ed.deck.package.trees[tree].attr(e, "relId") ?? "") }
+    let .Some(link) = drawing else { return false }
+    if !link.is_external && ed.deck.package.has(link.path) {
+        let steps = ed.plan_drawing(link.path, tree, before, now)
+        if steps is .Some(all) {
+            let own = ed.edited(link.path)?
+            for (p, words) in all { put_line(mut ed.deck.package.trees[own], p, words) }
+            return true
+        }
+    }
+    ed.leave_drawing(spot.part, data)?
+    false
+}
+
+/// The lines of a drawing that get other words. None when it can't be told how the drawing would look.
+fn Editor.plan_drawing(mut ed: Editor, part: str, data: u64, before: Vec<slide_files.DiagramNode>, now: Vec<slide_files.DiagramNode>) -> Option<Vec<(office_files.NodeId, str)>> {
+    let out: Vec<(office_files.NodeId, str)> = []
+    if before.len() != now.len() { return .None }
+    let changed: std.BTreeSet<str> = std.BTreeSet.new()
+    let old_lines: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let new_lines: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for i in 0..now.len() {
+        if before[i].id != now[i].id { return .None }
+        let (old, new) = (before[i].text.split("\n"), now[i].text.split("\n"))
+        if before[i].text != now[i].text {
+            if old.len() != new.len() { return .None }
+            // A longer line could need smaller letters, in this shape and in those beside it.
+            for j in 0..old.len() { if count_chars(new[j]) > count_chars(old[j]) { return .None } }
+            changed.insert(now[i].id.clone())
+        }
+        let _ = old_lines.insert(now[i].id.clone(), old)
+        let _ = new_lines.insert(now[i].id.clone(), new)
+    }
+    let shown = nodes_by_shape(ed.deck.package.trees[data])
+    let tree = ed.deck.package.open_xml(part) catch { office_files.Error { .. } => return .None }
+    let x: view office_files.Xml = ed.deck.package.trees[tree]
+    let found: std.BTreeSet<str> = std.BTreeSet.new()
+    for shape in tagged(x, x.root(), "sp") {
+        let Option.Some(ids) = shown.get_cloned(x.attr(shape, "modelId") ?? "") else { continue }
+        if !(ids.any { id => changed.contains(id) }) { continue }
+        let body = x.child(shape, "txBody")?
+        let lines = x.all(body, "p")
+        let at: u64 = 0
+        for id in ids {
+            let (old, new) = (old_lines.get_cloned(id)?, new_lines.get_cloned(id)?)
+            for j in 0..old.len() {
+                if at >= lines.len() || words_in(x, lines[at]) != old[j] { return .None }
+                if old[j] != new[j] { out.push((lines[at], new[j].clone())) }
+                at += 1
+            }
+            found.insert(id.clone())
+        }
+        if at != lines.len() { return .None }
+    }
+    for id in changed.to_vec_cloned() { if !found.contains(id) { return .None } }
+    .Some(out)
+}
+
+/// Which nodes each shape of the drawing shows, in their order. Shapes are named by the points for how the diagram looks.
+fn nodes_by_shape(x: office_files.Xml) -> std.BTreeMap<str, Vec<str>> {
+    let sorted: std.BTreeMap<str, Vec<(u64, str)>> = std.BTreeMap.new()
+    for e in tagged(x, x.root(), "cxn") {
+        if (x.attr(e, "type") ?? "") != "presOf" { continue }
+        let (node, shape) = (x.attr(e, "srcId") ?? "", x.attr(e, "destId") ?? "")
+        let own = sorted.remove(shape) ?? []
+        own.push((slide_files_whole(x.attr(e, "destOrd") ?? "") ?? 0, node))
+        let _ = sorted.insert(shape, own)
+    }
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for shape in sorted.keys_cloned() {
+        let own = sorted.get_cloned(shape) ?? []
+        own.sort_by { a, b => a.0.cmp(b.0) }
+        let ids: Vec<str> = []
+        for i in 0..own.len() { ids.push(own[i].1.clone()) }
+        let _ = out.insert(shape.clone(), ids)
+    }
+    out
+}
+
+/// Gives a paragraph other words in the look of its first ones.
+fn put_line(mut x: office_files.Xml, p: office_files.NodeId, words: str) {
+    let is_first = true
+    for e in x.elements(p) {
+        if !x.is(e, "r") && !x.is(e, "br") && !x.is(e, "fld") { continue }
+        if is_first && x.is(e, "r") { if x.child(e, "t") is .Some(t) {
+            x.set_text(t, words)
+            is_first = false
+            continue
+        } }
+        x.detach(e)
+    }
+}
+
+/// Leaves out the drawing of a diagram, so that PowerPoint makes it again.
+fn Editor.leave_drawing(mut ed: Editor, part: str, data: str) fails { office_files.Error } {
+    let tree = ed.edited(data)?
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "dataModelExt") {
+        // The extension around it has nothing else.
+        let holder = ed.deck.package.trees[tree].parent(e) ?? e
+        ed.deck.package.trees[tree].detach(if ed.deck.package.trees[tree].is(holder, "ext") { holder } else { e })
+    }
+    let gone: Vec<(str, str)> = []
+    ed.drop_drawings(part, mut gone)?
+    ed.drop_unused(gone)?
+}
+
+/// Replaces text in the nodes of the diagrams on a slide, and tells how often.
+fn Editor.replace_in_diagrams(mut ed: Editor, part: str, find: str, with: str, case: Case) -> u64 fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    if tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "relIds").is_empty() { return 0 }
+    let count: u64 = 0
+    let done: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        let spot = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
+        let .Some(shared) = ed.diagram_of(spot) else { continue }
+        // Diagrams of a slide that share their data are one text until one of them is changed alone.
+        if done.contains(shared) { continue }
+        let nodes = ed.nodes_of(shared) catch { office_files.Error { .. } => continue }
+        let inner = ed.tree_at(shared)?
+        let has = false
+        for node in nodes { for p in node_lines(ed.deck.package.trees[inner], node.point) { if !matches_in(ed.deck.package.trees[inner], p, find, case).is_empty() { has = true } } }
+        if !has { continue }
+        let data = ed.own_diagram(spot)?
+        let own_tree = ed.edited(data)?
+        for node in ed.nodes_of(data)? { for p in node_lines(ed.deck.package.trees[own_tree], node.point) { count += replace_in(mut ed.deck.package.trees[own_tree], p, find, with, case)? } }
+        let _ = ed.redraw_diagram(spot, data, nodes)?
+        done.insert(data)
+    }
+    count
+}
+
+fn node_lines(x: office_files.Xml, point: office_files.NodeId) -> Vec<office_files.NodeId> { if x.child(point, "t") is .Some(body) { x.all(body, "p") } else { [] } }

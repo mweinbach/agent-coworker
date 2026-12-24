@@ -1,0 +1,110 @@
+/// Cutting pictures, and links that work on a whole shape.
+namespace slide_edit
+
+/// What is cut off each side of a picture, as shares of the whole one.
+@derive(Copy)
+struct Crop { left: f64 = 0.0, top: f64 = 0.0, right: f64 = 0.0, bottom: f64 = 0.0 }
+
+priv const SIDES: [(str, str); 4] = [("left", "l"), ("top", "t"), ("right", "r"), ("bottom", "b")]
+
+fn Crop.of(x: office_files.Xml, picture: office_files.NodeId) -> Crop {
+    let .Some(own) = x.path(picture, ["blipFill", "srcRect"]) else { return Crop {} }
+    let all = [0.0f64, 0.0, 0.0, 0.0]
+    for i in 0..4 { all[i] = std.f64.clamp((x.number(own, SIDES[i].1) ?? 0.0) / 100000.0, -100.0, 1.0) }
+    Crop { left: all[0], top: all[1], right: all[2], bottom: all[3] }
+}
+
+/// The share of the picture that shows, across and down.
+fn Crop.shown(c: Crop) -> (f64, f64) { (1.0 - c.left - c.right, 1.0 - c.top - c.bottom) }
+
+/// Reads what an operation says about the sides in percent. Those left out stay as they are.
+fn Crop.read(value: std.json.Value, now: Crop) -> Crop fails { office_files.Error } {
+    if !value.is_object() { fail error("'crop' must be \"none\", \"fill\", or an object such as {\"left\": 10, \"top\": 5} with percentages.") }
+    let a = Args.within(value, "'crop'")?
+    let sides = [now.left, now.top, now.right, now.bottom]
+    for i in 0..4 { if a.number(SIDES[i].0)? is .Some(n) {
+        if !(n >= 0.0 && n < 100.0) { fail error("'${SIDES[i].0}' is a percentage of the whole picture, from 0 to 99.") }
+        sides[i] = n / 100.0
+    } }
+    a.finish()?
+    let out = Crop { left: sides[0], top: sides[1], right: sides[2], bottom: sides[3] }
+    let (across, down) = out.shown()
+    if across < 0.005 || down < 0.005 { fail error("'crop' leaves nothing of the picture.") }
+    out
+}
+
+fn Crop.write(c: Crop, mut x: office_files.Xml, picture: office_files.NodeId) fails { office_files.Error } {
+    let fill = x.child(picture, "blipFill") ?? fail error("The picture has no image.")
+    x.remove_all(fill, ["srcRect"])
+    let sides = [c.left, c.top, c.right, c.bottom]
+    let own = x.element("a:srcRect")
+    for i in 0..4 { if std.f64.abs(sides[i]) >= 0.000005 { x.set_attr(own, SIDES[i].1, whole_text(sides[i] * 100000.0)) } }
+    if !x.attrs(own).is_empty() { x.insert_after_tags(fill, own, ["blip"]) }
+}
+
+/// Cuts a picture. Its frame follows, so what still shows stays where it was and as large as it was. With "fill" the frame
+/// stays, and the picture is cut so that it fills it without being stretched.
+fn Editor.crop_picture(mut ed: Editor, spot: Spot, value: std.json.Value) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if !ed.deck.package.trees[spot.tree].is(spot.node, "pic") { fail error("Only pictures can be cropped.") }
+    let placed = ed.placed_of(spot)? ?? fail hidden_shape(spot.id)
+    if (value.as_str() ?? "") == "fill" {
+        let xml = cover(ed.pixels_of(spot)?, placed.rect)
+        ed.change(spot) { mut x, shape =>
+            try {
+                let fill = x.child(shape, "blipFill") ?? fail error("The picture has no image.")
+                x.remove_all(fill, ["srcRect"])
+                if xml is .Some(text) {
+                    let e = x.fragment(text)?
+                    x.insert_after_tags(fill, e, ["blip"])
+                }
+            }
+        }?
+        return
+    }
+    let old = Crop.of(ed.deck.package.trees[spot.tree], spot.node)
+    let new = if (value.as_str() ?? "") == "none" { Crop {} } else { Crop.read(value, old)? }
+    let ((old_across, old_down), (across, down)) = (old.shown(), new.shown())
+    let now = placed.rect
+    // The whole picture, in the size that it has on the slide.
+    let (w, h) = (now.w / std.f64.max(old_across, 0.001), now.h / std.f64.max(old_down, 0.001))
+    let (width, height) = (w * across, h * down)
+    // How far the middle moves, first as the picture sees it, then on the slide.
+    let dx = (new.left - old.left) * w + (width - now.w) / 2.0
+    let dy = (new.top - old.top) * h + (height - now.h) / 2.0
+    if placed.flip.across { dx = -dx }
+    if placed.flip.down { dy = -dy }
+    let (mx, my) = turned_back(dx, dy, -placed.rotation)
+    let middle = middle_of(now)
+    ed.resize(spot, Move { x: .Some(middle.x + mx - width / 2.0), y: .Some(middle.y + my - height / 2.0), width: .Some(width), height: .Some(height) })?
+    ed.change(spot) { mut x, shape => try { new.write(mut x, shape)? } }?
+}
+
+/// The size of the image in a picture.
+fn Editor.pixels_of(mut ed: Editor, spot: Spot) -> PixelSize needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let missing = "The picture has no image in the file."
+    let blip = ed.deck.package.trees[spot.tree].path(spot.node, ["blipFill", "blip"]) ?? fail error(missing)
+    let id = ed.deck.package.trees[spot.tree].rel_id(blip, "embed") ?? fail error(missing)
+    let link = found_link(slide_files.Links.of(ed.deck.package, spot.part), id) ?? fail error(missing)
+    if link.is_external || !ed.deck.package.has(link.path) { fail error(missing) }
+    let bytes = ed.deck.package.read(link.path)?
+    let own = drawing_pictures.stored(bytes, mut ed.drawer.fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be read: $message") }
+    PixelSize { w: std.num.max(own.picture.width, 1).to_f64(), h: std.num.max(own.picture.height, 1).to_f64() }
+}
+
+/// Puts a link on a whole shape, or takes it away. A click on it leads there in the show.
+fn Editor.link_shape(mut ed: Editor, spot: Spot, link: str) fails { office_files.Error } {
+    let format = RunFormat { link: .Some(link.trim()) }
+    ed.resolve_link(spot.part, mut format)?
+    let xml = format.resolved ?? ""
+    ed.change(spot) { mut x, shape =>
+        try {
+            let own = properties_of(x, shape) ?? fail error("The shape has no name.")
+            if x.child(own, "hlinkClick") is .Some(old) { if (x.attr(old, "action") ?? "").starts_with("ppaction://media") { fail error("A click on a video or sound plays it, so it can't have a link.") } }
+            x.remove_all(own, ["hlinkClick"])
+            if xml != "" {
+                let e = x.fragment(xml)?
+                x.insert_after_tags(own, e, [])
+            }
+        }
+    }?
+}

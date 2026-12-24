@@ -5,14 +5,15 @@ namespace slide_edit
 const MAX_OPERATIONS: u64 = 1000
 
 /// Every operation, for messages and tool descriptions.
-pub const OPERATIONS: [str; 48] = [
+pub const OPERATIONS: [str; 66] = [
     "add_slide", "duplicate_slide", "copy_slides", "delete_slide", "move_slide", "set_layout", "hide_slide", "set_notes", "set_background",
     "set_transition", "add_animation", "change_animation", "move_animation", "remove_animation", "set_footer", "set_text", "format_text",
-    "replace_text", "add_text_box", "add_shape", "add_line", "add_picture", "replace_picture", "add_media", "set_media", "add_table",
-    "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns", "delete_table_columns", "merge_table_cells",
-    "add_chart", "set_chart_data", "set_position", "format_shape", "order_shape", "duplicate_shape", "copy_shapes", "delete_shape",
+    "replace_text", "add_text_box", "add_equation", "set_equation", "add_shape", "add_line", "connect_line", "add_picture", "replace_picture", "add_media", "set_media", "add_table",
+    "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns", "delete_table_columns", "merge_table_cells", "split_table_cells",
+    "add_chart", "set_chart_data", "set_diagram_text", "set_position", "format_shape", "order_shape", "duplicate_shape", "copy_shapes", "delete_shape",
     "align_shapes", "distribute_shapes", "group_shapes", "ungroup_shapes", "set_alt_text", "set_slide_size", "set_theme_colors",
-    "set_theme_fonts",
+    "set_theme_fonts", "add_layout", "rename_layout", "delete_layout", "add_placeholder", "add_section", "rename_section", "move_section", "delete_section",
+    "add_comment", "reply_comment", "edit_comment", "resolve_comment", "delete_comment",
 ]
 
 /// Pictures, media, and decks that operations may use, by the path that they name. See [[file_paths]].
@@ -20,6 +21,11 @@ pub struct Files {
     priv all: std.BTreeMap<str, Vec<u8>>
     /// The date that fields of decks from before 2007 show, such as `7/25/2026`. Only copying from one needs it.
     pub today: str = ""
+    /// The time that new comments get, such as `2026-01-31T12:00:00Z`. Without one they get the day of `today`, or the time at
+    /// which the deck was last saved.
+    pub now: str = ""
+    /// Who writes comments, when the operation doesn't say it.
+    pub author: str = ""
 }
 
 pub fn Files.new() -> Files { Files { all: std.BTreeMap.new() } }
@@ -56,10 +62,15 @@ struct Batch {
     colors: std.BTreeMap<str, str>
     /// Decks that operations copied from, by their path.
     sources: std.BTreeMap<str, slide_files.Deck>
+    /// The relations that parts named before they changed, by part. See [[Editor.drop_unnamed]].
+    links: std.BTreeMap<str, std.BTreeSet<str>>
+    /// Whether the operation that runs now may work on layouts and masters, and those that it does work on.
+    reach: Reach = .Slides
+    designs: std.BTreeSet<str>
 }
 
 fn Batch.new() -> Batch {
-    Batch { names: std.BTreeMap.new(), refit: std.BTreeSet.new(), renamed: std.BTreeMap.new(), before: std.BTreeMap.new(), colors: std.BTreeMap.new(), sources: std.BTreeMap.new() }
+    Batch { names: std.BTreeMap.new(), refit: std.BTreeSet.new(), renamed: std.BTreeMap.new(), before: std.BTreeMap.new(), colors: std.BTreeMap.new(), sources: std.BTreeMap.new(), links: std.BTreeMap.new(), designs: std.BTreeSet.new() }
 }
 
 /// Changes a presentation.
@@ -157,6 +168,7 @@ fn Editor.run_all(mut ed: Editor, operations: std.json.Value, files: Files) -> V
         out.push(ed.apply(name, operation, files) catch { office_files.Error { message } => fail error("Operation ${i + 1} ($name): $message") })
     }
     ed.fit_text()
+    ed.drop_unnamed()?
     out
 }
 
@@ -168,8 +180,10 @@ fn Editor.apply(mut ed: Editor, name: str, map: std.json.Value, files: Files) ->
     // Animations of paragraphs count them, so they have to be right before anything else than text changes.
     if !is_one_of(name, ["set_text", "format_text", "replace_text"]) { ed.follow_words() }
     if name != "add_shape" && !ed.batch.colors.is_empty() { ed.batch.colors.clear() }
+    ed.batch.reach = reach_of(name)
     let done = ed.run(name, map, mut a, files)?
     a.finish()?
+    ed.follow_designs(name)?
     let renamed = Answer {}
     for one in ed.batch.unsaid { if ed.node_of(one.part, one.new).is_some() { renamed.put(one.old, text_value(one.new)) } }
     ed.batch.unsaid = []
@@ -205,13 +219,14 @@ fn Editor.find_slide(ed: Editor, id: Option<str>, part: str) -> Option<u64> {
     .None
 }
 
+/// What operations call a slide, a layout or a master. Empty for other parts.
 fn Editor.slide_id(mut ed: Editor, part: str) -> str {
     let _ = ed.slide_count() catch { office_files.Error { .. } => return "" }
-    let .Some(i) = ed.find_slide(.None, part) else { return "" }
+    let .Some(i) = ed.find_slide(.None, part) else { return design_name(mut ed.deck, part) }
     if ed.slides is .Some(all) { all[i].id.clone() } else { "" }
 }
 
-/// A slide that an operation names, with its place in the deck.
+/// A slide that an operation names, with its place in the deck, or a layout or master, which has none.
 struct SlideAt { index: u64, id: str, part: str }
 
 fn Editor.slide_at(mut ed: Editor, value: std.json.Value) -> SlideAt fails { office_files.Error } {
@@ -223,7 +238,18 @@ fn Editor.slide_at(mut ed: Editor, value: std.json.Value) -> SlideAt fails { off
         wanted = .Some(n)
     } else if value.as_str() is .Some(raw) {
         let text = raw.trim()
-        if ed.batch.names.get_view(text) is .Some(named) { index = ed.find_slide(.None, named.part) } else { index = ed.find_slide(.Some(text.clone()), "") }
+        let design: Option<str> = .None
+        if ed.batch.names.get_cloned(text) is .Some(named) {
+            index = ed.find_slide(.None, named.part)
+            if index.is_none() && ed.is_design(named.part) { design = .Some(named.part) }
+        } else {
+            index = ed.find_slide(.Some(text.clone()), "")
+            if index.is_none() { design = design_part(mut ed.deck, text)? }
+        }
+        if design is .Some(part) {
+            ed.reach(part)?
+            return SlideAt { index: 0, id: design_name(mut ed.deck, part), part }
+        }
         if index.is_none() {
             wanted = .Some(slide_files_whole(text) ?? fail error("There is no slide '$text'. Use an id from slides_read such as 's256', or a position such as 3."))
         }
@@ -295,6 +321,7 @@ fn Editor.shape_at(mut ed: Editor, map: std.json.Value, mut a: Args, value: std.
     if ed.batch.names.get_cloned(id) is .Some(named) {
         let .Some(own) = named.shape else { fail error("'$id' names a slide, not a shape.") }
         let _ = a.see("slide")
+        ed.reach(named.part)?
         return ed.spot(named.part, own)?
     }
     let slide = ed.slide(map, mut a)?
@@ -304,7 +331,8 @@ fn Editor.shape_at(mut ed: Editor, map: std.json.Value, mut a: Args, value: std.
     for own in all { if own.id == now { return Spot { part: slide.part.clone(), tree, node: own.node, id: now.clone() } } }
     let known: Vec<str> = []
     for own in all { if known.len() < 60 { known.push(own.id.clone()) } }
-    fail error("Slide ${slide.index + 1} has no shape '$now'. Its shapes are: ${joined(known)}.")
+    let name = if ed.is_design(slide.part) { "'${slide.id}'" } else { "Slide ${slide.index + 1}" }
+    fail error("$name has no shape '$now'. Its shapes are: ${joined(known)}.")
 }
 
 fn Editor.shape(mut ed: Editor, map: std.json.Value, mut a: Args) -> Spot fails { office_files.Error } {
@@ -351,7 +379,31 @@ fn Editor.own_ids(mut ed: Editor, mut spot: Spot) fails { office_files.Error } {
 fn Editor.edited(mut ed: Editor, part: str) -> u64 fails { office_files.Error } {
     let tree = ed.tree_at(part)?
     declare(mut ed.deck.package.trees[tree])?
+    if !ed.batch.links.contains(part) { let _ = ed.batch.links.insert(part.clone(), ed.named_links(part, tree)) }
     tree
+}
+
+/// The relations of a part that it names.
+fn Editor.named_links(ed: Editor, part: str, tree: u64) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in links_in(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root()) { used.insert(id.clone()) }
+    for own in slide_files.relations_of(ed.deck.package, part) { if used.contains(own.id) { out.insert(own.id.clone()) } }
+    out
+}
+
+/// Removes relations that a part named before it changed and doesn't name anymore, such as those of links in replaced text, and
+/// the parts that only they led to. Those that a file had without a use stay.
+fn Editor.drop_unnamed(mut ed: Editor) fails { office_files.Error } {
+    for part in ed.batch.links.keys_cloned() {
+        let .Some(old) = ed.batch.links.get_cloned(part) else { continue }
+        if old.is_empty() || !ed.deck.package.has(part) { continue }
+        let tree = ed.tree_at(part)?
+        let now = ed.named_links(part, tree)
+        let gone: Vec<str> = []
+        for id in old.to_vec_cloned() { if !now.contains(id) { gone.push(id.clone()) } }
+        ed.drop_links(part, gone)?
+    }
 }
 
 priv const NAMESPACES: [(str, str, str); 3] = [
@@ -469,7 +521,67 @@ fn Editor.drop_links(mut ed: Editor, part: str, links: Vec<str>) fails { office_
         ed.deck.package.remove_relation(part, id)?
         if !own.is_external && own.path != "" { gone.push((own.path.clone(), own.word().to_owned())) }
     }
+    ed.drop_drawings(part, mut gone)?
     ed.drop_unused(gone)?
+}
+
+/// Removes the relations to drawings that nothing on a slide needs since something went. The slide doesn't name them itself:
+/// that of a SmartArt diagram is named in its data, and shapes in that of embedded objects have the names that objects give.
+fn Editor.drop_drawings(mut ed: Editor, part: str, mut gone: Vec<(str, str)>) fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    let diagrams: Option<std.BTreeSet<str>> = .None
+    for own in slide_files.relations_of(ed.deck.package, part) {
+        if own.is_external || own.path == "" { continue }
+        if own.is("diagramDrawing") {
+            let named: std.BTreeSet<str> = diagrams.clone() ?? named_drawings(mut ed.deck, part)
+            if !named.contains(own.id) {
+                ed.deck.package.remove_relation(part, own.id)?
+                gone.push((own.path.clone(), own.word().to_owned()))
+            }
+            diagrams = .Some(named)
+        } else if own.is("vmlDrawing") {
+            let ids = shape_marks(ed.deck.package.trees[tree])
+            if ids.is_empty() {
+                ed.deck.package.remove_relation(part, own.id)?
+                gone.push((own.path.clone(), own.word().to_owned()))
+            } else { ed.thin_drawing(own.path, ids)? }
+        }
+    }
+}
+
+/// The names that objects and controls on a slide give to their shapes in its old drawing.
+fn shape_marks(x: office_files.Xml) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for tag in ["oleObj", "control"] { for e in tagged(x, x.root(), tag) { if x.attr(e, "spid") is .Some(id) { out.insert(id) } } }
+    out
+}
+
+/// Removes shapes from an old drawing that no object of its slide names, with their pictures. One that several slides share, or
+/// that can't be read, stays as it is.
+fn Editor.thin_drawing(mut ed: Editor, part: str, wanted: std.BTreeSet<str>) fails { office_files.Error } {
+    if (ed.count_uses().counts.get_cloned(part) ?? 0) != 1 { return }
+    let tree = ed.deck.package.open_xml(part) catch { office_files.Error { .. } => return }
+    let links: Vec<str> = []
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "shape") {
+        let id = ed.deck.package.trees[tree].attr(e, "spid") ?? ed.deck.package.trees[tree].attr(e, "id") ?? ""
+        if !id.starts_with("_x0000_s") || wanted.contains(id) { continue }
+        links.append_move(links_in(ed.deck.package.trees[tree], e))
+        ed.deck.package.trees[tree].detach(e)
+    }
+    ed.drop_links(part, links)?
+}
+
+/// The ids of the relations to the drawings that the SmartArt diagrams of a slide name in their data.
+fn named_drawings(mut deck: slide_files.Deck, part: str) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in slide_files.relations_of(deck.package, part) {
+        if !own.is("diagramData") || own.is_external { continue }
+        let tree = deck.package.open_xml(own.path) catch { office_files.Error { .. } => continue }
+        for e in tagged(deck.package.trees[tree], deck.package.trees[tree].root(), "dataModelExt") {
+            if deck.package.trees[tree].attr(e, "relId") is .Some(id) { out.insert(id) }
+        }
+    }
+    out
 }
 
 /// How many relations lead to each part.

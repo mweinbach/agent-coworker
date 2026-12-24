@@ -1,0 +1,552 @@
+/// Comments on slides, of both kinds: those of PowerPoint today, which have answers and can be resolved, and those from before 2021.
+namespace slide_edit
+
+priv const MODERN: str = "http://schemas.microsoft.com/office/powerpoint/2018/8/main"
+priv const COMMANDS: str = "http://schemas.microsoft.com/office/powerpoint/2013/main/command"
+priv const DRAWING_COMMANDS: str = "http://schemas.microsoft.com/office/drawing/2013/main/command"
+priv const THREADS: str = "http://schemas.microsoft.com/office/powerpoint/2012/main"
+priv const MODERN_LINK: str = "http://schemas.microsoft.com/office/2018/10/relationships"
+priv const MODERN_TYPE: str = "application/vnd.ms-powerpoint"
+priv const CLASSIC_TYPE: str = "application/vnd.openxmlformats-officedocument.presentationml"
+/// The extension of a slide that names its comments.
+priv const COMMENT_LINK: str = "{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"
+/// The extension of a comment that says what it answers.
+priv const COMMENT_THREAD: str = "{C676402C-5697-4E1C-873F-D02D1690AC5C}"
+/// Who writes comments when nobody says it.
+priv const SOMEBODY: str = "Assistant"
+
+@derive(Copy, Eq)
+enum CommentKind { Modern, Classic }
+
+/// A comment on a slide, or an answer to one.
+pub struct Comment {
+    /// Its place on the slide: `2`, or `2.1` for the first answer to the second one.
+    pub number: str
+    pub author: str
+    /// As the file has it, such as `2026-01-31T12:00:00.000`.
+    pub date: str
+    pub text: str
+    pub is_resolved: bool = false
+    /// The shape that it is about.
+    pub shape: Option<str> = .None
+    priv kind: CommentKind
+    priv part: str
+    priv node: office_files.NodeId
+}
+
+/// Whether this is an answer to another comment.
+pub fn Comment.is_answer(c: Comment) -> bool { c.number.contains(".") }
+
+/// The comments on a slide, each before the answers to it.
+pub fn comments(mut deck: slide_files.Deck, slide: str) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    let count: u64 = 0
+    for own in slide_files.relations_of(deck.package, slide) {
+        if !own.is("comments") || own.is_external || !deck.package.has(own.path) { continue }
+        let tree = deck.package.open_xml(own.path) catch { office_files.Error { .. } => continue }
+        if own.kind.contains("microsoft.com") {
+            let names = author_names(mut deck, "authors", "author")
+            read_modern(deck.package.trees[tree], own.path, names, mut count, mut out)
+        } else {
+            let names = author_names(mut deck, "commentAuthors", "cmAuthor")
+            read_classic(deck.package.trees[tree], own.path, names, mut count, mut out)
+        }
+    }
+    out
+}
+
+/// The names of those who wrote comments, by the ids that the comments have.
+fn author_names(mut deck: slide_files.Deck, kind: str, tag: str) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let .Some(part) = slide_files.linked_part(deck.package, deck.main, kind) else { return out }
+    let tree = deck.package.open_xml(part) catch { office_files.Error { .. } => return out }
+    let x: view office_files.Xml = deck.package.trees[tree]
+    for e in x.all(x.root(), tag) { let _ = out.insert(x.attr(e, "id") ?? "", x.attr(e, "name") ?? "") }
+    out
+}
+
+fn read_modern(x: office_files.Xml, part: str, names: std.BTreeMap<str, str>, mut count: u64, mut out: Vec<Comment>) {
+    for e in x.all(x.root(), "cm") {
+        count += 1
+        let shape: Option<str> = .None
+        for holder in x.elements(e) { if is_one_of(x.local(holder), ["deMkLst", "txMkLst"]) { for mark in x.elements(holder) {
+            // Shapes in groups come after their groups.
+            if is_one_of(x.local(mark), SHAPE_MARKS) { if x.attr(mark, "id") is .Some(id) { shape = .Some(id) } }
+        } } }
+        out.push(modern_one(x, e, part, names, "$count", shape))
+        if x.child(e, "replyLst") is .Some(list) {
+            let answers = x.all(list, "reply")
+            for i in 0..answers.len() { out.push(modern_one(x, answers[i], part, names, "$count.${i + 1}", .None)) }
+        }
+    }
+}
+
+/// How comments name the shapes that they are about.
+priv const SHAPE_MARKS: [str; 6] = ["spMk", "picMk", "graphicFrameMk", "cxnSpMk", "grpSpMk", "inkMk"]
+
+fn modern_one(x: office_files.Xml, e: office_files.NodeId, part: str, names: std.BTreeMap<str, str>, number: str, shape: Option<str>) -> Comment {
+    Comment {
+        number: number.clone(), author: names.get_cloned(x.attr(e, "authorId") ?? "") ?? "", date: x.attr(e, "created") ?? "",
+        text: if x.child(e, "txBody") is .Some(body) { slide_files.body_text(at(x, body)) } else { "" },
+        is_resolved: is_one_of(x.attr(e, "status") ?? "active", ["resolved", "closed"]), shape: shape.clone(), kind: .Modern, part: part.clone(), node: e,
+    }
+}
+
+/// What tells classic comments apart: their author and a number.
+fn classic_key(x: office_files.Xml, e: office_files.NodeId) -> str { "${x.attr(e, "authorId") ?? ""} ${x.attr(e, "idx") ?? ""}" }
+
+fn read_classic(x: office_files.Xml, part: str, names: std.BTreeMap<str, str>, mut count: u64, mut out: Vec<Comment>) {
+    let all = x.all(x.root(), "cm")
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..all.len() { let _ = places.insert(classic_key(x, all[i]), i) }
+    let parents: Vec<u64> = []
+    for i in 0..all.len() {
+        let above = i
+        if tagged(x, all[i], "parentCm").get_cloned(0) is .Some(link) { above = places.get_cloned(classic_key(x, link)) ?? i }
+        parents.push(above)
+    }
+    let answers: Vec<Vec<u64>> = Vec.filled(all.len(), [])
+    for i in 0..all.len() {
+        // Answers to answers belong to the first comment. A circle ends at some place, which then counts as the first.
+        let top = i
+        for _step in 0..all.len() { if parents[top] == top || parents[top] == i { break } else { top = parents[top] } }
+        if top != i && parents[top] == top { answers[top].push(i) } else { parents[i] = i }
+    }
+    for i in 0..all.len() {
+        if parents[i] != i { continue }
+        count += 1
+        out.push(classic_one(x, all[i], part, names, "$count"))
+        for k in 0..answers[i].len() { out.push(classic_one(x, all[answers[i][k]], part, names, "$count.${k + 1}")) }
+    }
+}
+
+fn classic_one(x: office_files.Xml, e: office_files.NodeId, part: str, names: std.BTreeMap<str, str>, number: str) -> Comment {
+    Comment {
+        number: number.clone(), author: names.get_cloned(x.attr(e, "authorId") ?? "") ?? "", date: x.attr(e, "dt") ?? "",
+        text: if x.child(e, "text") is .Some(own) { x.all_text(own) } else { "" }, kind: .Classic, part: part.clone(), node: e,
+    }
+}
+
+/// Comments for an answer, with the answers to each one inside of it.
+pub fn comments_json(all: Vec<Comment>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let one = comment_fields(all[i])
+        i += 1
+        let answers: Vec<std.json.Value> = []
+        while i < all.len() && all[i].is_answer() {
+            answers.push(comment_fields(all[i]).value())
+            i += 1
+        }
+        if !answers.is_empty() { one.put("replies", list_value(answers)) }
+        out.push(one.value())
+    }
+    list_value(out)
+}
+
+fn comment_fields(c: Comment) -> Answer {
+    let out = Answer {}.text("comment", c.number).text("author", c.author)
+    if c.date != "" { out.put("date", text_value(c.date)) }
+    out.put("text", text_value(c.text))
+    if c.shape is .Some(id) { out.put("shape", text_value(id)) }
+    if c.is_resolved { out.put("resolved", .Bool { value: true }) }
+    out
+}
+
+/// The text of a new comment, and who writes it.
+struct NewComment { text: str, author: str, time: str }
+
+fn Editor.read_comment(mut ed: Editor, mut a: Args, files: Files) -> NewComment fails { office_files.Error } {
+    let text = comment_text(mut a)?
+    let author = (a.text("author")? ?? "").trim()
+    if author == "" { author = files.author.trim() }
+    if author == "" { author = SOMEBODY.clone() }
+    if author.len() > 1000 { fail error("'author' is too long.") }
+    NewComment { text, author, time: ed.time_now(files)? }
+}
+
+fn comment_text(mut a: Args) -> str fails { office_files.Error } {
+    let text = a.need_text("text")?.replace("\r\n", "\n").replace("\r", "\n")
+    if text.trim().is_empty() { fail error("'text' cannot be empty.") }
+    if text.len() > MAX_TEXT { fail error("The text is too long for a comment.") }
+    text
+}
+
+/// The time of new comments, such as `2026-01-31T12:00:00.000`: what the caller says, or when the deck was last saved.
+fn Editor.time_now(mut ed: Editor, files: Files) -> str fails { office_files.Error } {
+    if moment_of(files.now) is .Some(time) { return time }
+    let day = files.today.split("/")
+    if day.len() == 3 {
+        let (month, date, year) = (slide_files_whole(day[0]) ?? 0, slide_files_whole(day[1]) ?? 0, slide_files_whole(day[2]) ?? 0)
+        if month >= 1 && month <= 12 && date >= 1 && date <= 31 && year >= 1000 && year <= 9999 { return "$year-${two_digits(month)}-${two_digits(date)}T00:00:00.000" }
+    }
+    if ed.deck.package.has("docProps/core.xml") {
+        let tree = ed.tree_at("docProps/core.xml")?
+        for tag in ["modified", "created"] { for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), tag) {
+            if moment_of(ed.deck.package.trees[tree].all_text(e)) is .Some(time) { return time }
+        } }
+    }
+    fail error("Comments need the time, which isn't known here.")
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time such as `2026-01-31T12:00:00Z` as comments have it. None for anything else.
+fn moment_of(text: str) -> Option<str> {
+    let own = text.trim()
+    if own.len() < 19 { return .None }
+    let shape = "0000-00-00T00:00:00"
+    for i in 0..19 { if shape.byte(i) == '0' { if !std.text.is_ascii_digit(own.byte(i)) { return .None } } else if own.byte(i) != shape.byte(i) { return .None } }
+    .Some("${own[..19]}.000")
+}
+
+/// The first letters of a name.
+fn initials_in(name: str) -> str {
+    let out = ""
+    for word in blank_words(name) { for c in word.chars() {
+        out.push_char(c)
+        break
+    } }
+    std.text.upper(out)
+}
+
+/// Declares prefixes for a new element, those that the root of its file doesn't have.
+fn names_for(x: office_files.Xml, wanted: Vec<(str, str)>) -> str {
+    let out = ""
+    for (prefix, uri) in wanted { if x.attr(x.root(), "xmlns:$prefix") != .Some(uri.clone()) { out.push(" xmlns:$prefix=\"$uri\"") } }
+    out
+}
+
+/// The kind of the comments that the deck has. PowerPoint doesn't show both kinds in one file.
+fn Editor.kind_of_comments(mut ed: Editor) -> Option<CommentKind> fails { office_files.Error } {
+    for slide in ed.all_slides()? {
+        for own in slide_files.relations_of(ed.deck.package, slide.part) {
+            if own.is("comments") && !own.is_external && ed.deck.package.has(own.path) { return .Some(if own.kind.contains("microsoft.com") { .Modern } else { .Classic }) }
+        }
+    }
+    .None
+}
+
+/// The part of a slide with its comments, or none.
+fn Editor.comment_part(ed: Editor, slide: str) -> Option<office_files.Relation> {
+    for own in slide_files.relations_of(ed.deck.package, slide) { if own.is("comments") && !own.is_external && ed.deck.package.has(own.path) { return .Some(own.clone()) } }
+    .None
+}
+
+fn Editor.add_comment(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer fails { office_files.Error } {
+    let new = ed.read_comment(mut a, files)?
+    let slide = ed.slide(map, mut a)?
+    let spot: Option<Spot> = .None
+    if a.has("shape") {
+        let own = ed.shape(map, mut a)?
+        if own.part != slide.part { fail error("The shape is on another slide.") }
+        ed.own_ids(mut own)?
+        spot = .Some(own)
+    }
+    let place: Option<(f64, f64)> = .None
+    let (x, y) = (a.number("x")?, a.number("y")?)
+    if x.is_some() || y.is_some() { place = .Some((x ?? 0.0, y ?? 0.0)) }
+    let there = ed.kind_of_comments()?
+    let wanted: Option<CommentKind> = if a.choice("kind", ["modern", "classic"])? is .Some(word) { .Some(if word == "classic" { .Classic } else { .Modern }) } else { .None }
+    if wanted is .Some(kind) { if there is .Some(old) { if kind != old {
+        fail error("The deck already has ${if old == .Classic { "classic" } else { "modern" }} comments, and PowerPoint shows one kind in a file. Leave 'kind' out.")
+    } } }
+    let kind = wanted ?? there ?? CommentKind.Modern
+    if kind == .Modern { ed.add_modern(slide, spot, place, new)? } else {
+        if place.is_none() { if spot is .Some(own) { if ed.plain_place(own)? is .Some(placed) { place = .Some((placed.rect.x, placed.rect.y)) } } }
+        ed.add_classic(slide.part, place, new, .None)?
+    }
+    ed.comments_of(slide)
+}
+
+/// What these operations answer: all comments of the slide.
+fn Editor.comments_of(mut ed: Editor, slide: SlideAt) -> Answer {
+    Answer {}.text("slide", slide.id).with("comments", comments_json(comments(mut ed.deck, slide.part)))
+}
+
+fn comment_body(text: str) -> str {
+    let out = "<a:bodyPr/><a:lstStyle/>"
+    for line in text.split("\n") {
+        out.push(if line == "" { "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>" } else { "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>${office_files.escape(line, .Slide)}</a:t></a:r></a:p>" })
+    }
+    out
+}
+
+fn Editor.add_modern(mut ed: Editor, slide: SlideAt, spot: Option<Spot>, place: Option<(f64, f64)>, new: NewComment) fails { office_files.Error } {
+    let author = ed.modern_author(new.author)?
+    let tree = ed.edited(slide.part)?
+    let mark = "0"
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "creationId") { if ed.deck.package.trees[tree].attr(e, "val") is .Some(own) { mark = "${slide_files_whole(own) ?? 0}" } }
+    let number = number_in(slide.id)
+    let part = ""
+    if ed.comment_part(slide.part) is .Some(own) { part = own.path.clone() } else {
+        let name = "ppt/comments/modernComment_${hex_number(number)}_${hex_number(mark)}"
+        part = if ed.deck.package.has("$name.xml") { ed.deck.package.free_name("${name}_", "xml") } else { "$name.xml" }
+        slide_files.part_with(mut ed.deck.package, part, "$MODERN_TYPE.comments+xml", "<p188:cmLst xmlns:a=\"${A_NAMES}\" xmlns:r=\"${R_NAMES}\" xmlns:p188=\"$MODERN\"/>")?
+        let id = ed.deck.package.add_relation(slide.part, "$MODERN_LINK/comments", .Part(part.clone()))?
+        ed.name_comments(tree, id)?
+    }
+    let target = "<pc:docMk xmlns:pc=\"$COMMANDS\"/><pc:sldMk xmlns:pc=\"$COMMANDS\" cId=\"$mark\" sldId=\"$number\"/>"
+    let anchor = "<pc:sldMkLst xmlns:pc=\"$COMMANDS\">$target</pc:sldMkLst>"
+    if spot is .Some(own) {
+        let tag = match ed.deck.package.trees[tree].local(own.node) { "pic" => "picMk", "graphicFrame" => "graphicFrameMk", "cxnSp" => "cxnSpMk", "grpSp" => "grpSpMk", "contentPart" => "inkMk", _ => "spMk" }
+        let known = "{00000000-0000-0000-0000-000000000000}"
+        if properties_of(ed.deck.package.trees[tree], own.node) is .Some(about) { for e in tagged(ed.deck.package.trees[tree], about, "creationId") { known = ed.deck.package.trees[tree].attr(e, "id") ?? known } }
+        anchor = "<ac:deMkLst xmlns:ac=\"$DRAWING_COMMANDS\">$target<ac:$tag id=\"${quoted(own.id)}\" creationId=\"${quoted(known)}\"/></ac:deMkLst>"
+    }
+    let point = if place is .Some((x, y)) { "<p188:pos x=\"${whole_text(x * 12700.0)}\" y=\"${whole_text(y * 12700.0)}\"/>" } else { "" }
+    let list = ed.tree_at(part)?
+    let root = ed.deck.package.trees[list].root()
+    let id = new_guid("${new.time} ${new.author} ${new.text}", std.text.upper(ed.deck.package.trees[list].outer(root)))
+    let names = names_for(ed.deck.package.trees[list], [("p188", MODERN.clone()), ("a", A_NAMES.clone())])
+    let e = ed.deck.package.trees[list].fragment("<p188:cm$names id=\"$id\" authorId=\"$author\" created=\"${new.time}\">$anchor$point<p188:txBody>${comment_body(new.text)}</p188:txBody></p188:cm>")?
+    ed.deck.package.trees[list].append(root, e)
+}
+
+priv const A_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const R_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+fn hex_number(text: str) -> str {
+    let n = slide_files_whole(text) ?? 0
+    let out = ""
+    loop {
+        let digit = n & 15
+        out = "${HEX_DIGITS[digit..digit + 1]}$out"
+        n = n >> 4
+        if n == 0 { return out }
+    }
+}
+
+/// Names the comments of a slide in it, as modern ones have to be.
+fn Editor.name_comments(mut ed: Editor, tree: u64, link: str) fails { office_files.Error } {
+    drop_comment_link(mut ed.deck.package.trees[tree])
+    let root = ed.deck.package.trees[tree].root()
+    let extras = ed.deck.package.trees[tree].child(root, "extLst") ?? {
+        let new = ed.deck.package.trees[tree].fragment("<p:extLst/>")?
+        ed.deck.package.trees[tree].append(root, new)
+        new
+    }
+    let e = ed.deck.package.trees[tree].fragment("<p:ext uri=\"$COMMENT_LINK\"><p188:commentRel xmlns:p188=\"$MODERN\" r:id=\"${quoted(link)}\"/></p:ext>")?
+    ed.deck.package.trees[tree].append(extras, e)
+}
+
+/// Removes from a slide what names its comments.
+fn drop_comment_link(mut x: office_files.Xml) {
+    for e in tagged(x, x.root(), "commentRel") {
+        let .Some(holder) = x.parent(e) else { continue }
+        let list = x.parent(holder)
+        x.detach(if x.local(holder) == "ext" { holder } else { e })
+        if list is .Some(own) { if x.local(own) == "extLst" && x.elements(own).is_empty() { x.detach(own) } }
+    }
+}
+
+/// The id of who writes a modern comment. New authors are added to the list of the deck.
+fn Editor.modern_author(mut ed: Editor, name: str) -> str fails { office_files.Error } {
+    let main = ed.deck.main.clone()
+    let part = slide_files.linked_part(ed.deck.package, main, "authors") ?? ""
+    if part == "" {
+        part = if ed.deck.package.has("ppt/authors.xml") { ed.deck.package.free_name("ppt/authors", "xml") } else { "ppt/authors.xml" }
+        slide_files.part_with(mut ed.deck.package, part, "$MODERN_TYPE.authors+xml", "<p188:authorLst xmlns:p188=\"$MODERN\"/>")?
+        let _ = ed.deck.package.add_relation(main, "$MODERN_LINK/authors", .Part(part.clone()))?
+    }
+    let tree = ed.tree_at(part)?
+    let root = ed.deck.package.trees[tree].root()
+    for e in ed.deck.package.trees[tree].all(root, "author") {
+        if ed.deck.package.trees[tree].attr(e, "name") == .Some(name.clone()) { if ed.deck.package.trees[tree].attr(e, "id") is .Some(id) { return quoted(id) } }
+    }
+    let id = new_guid("author $name", std.text.upper(ed.deck.package.trees[tree].outer(root)))
+    let names = names_for(ed.deck.package.trees[tree], [("p188", MODERN.clone())])
+    let e = ed.deck.package.trees[tree].fragment("<p188:author$names id=\"$id\" name=\"${quoted(name)}\" initials=\"${quoted(initials_in(name))}\" userId=\"${quoted(name)}\" providerId=\"None\"/>")?
+    ed.deck.package.trees[tree].append(root, e)
+    id
+}
+
+/// Who writes a classic comment, and the number that it gets.
+struct ClassicAuthor { id: str, index: u64 }
+
+fn Editor.classic_author(mut ed: Editor, name: str) -> ClassicAuthor fails { office_files.Error } {
+    let main = ed.deck.main.clone()
+    let part = slide_files.linked_part(ed.deck.package, main, "commentAuthors") ?? ""
+    if part == "" {
+        part = if ed.deck.package.has("ppt/commentAuthors.xml") { ed.deck.package.free_name("ppt/commentAuthors", "xml") } else { "ppt/commentAuthors.xml" }
+        slide_files.part_with(mut ed.deck.package, part, "$CLASSIC_TYPE.commentAuthors+xml", "<p:cmAuthorLst ${slide_files.XMLNS}/>")?
+        let _ = ed.deck.package.relate(main, "commentAuthors", .Part(part.clone()))?
+    }
+    let tree = ed.edited(part)?
+    let root = ed.deck.package.trees[tree].root()
+    let next: u64 = 0
+    for e in ed.deck.package.trees[tree].all(root, "cmAuthor") {
+        let own = slide_files_whole(ed.deck.package.trees[tree].attr(e, "id") ?? "") ?? 0
+        if own < 4294967295 { next = std.num.max(next, own + 1) }
+        if ed.deck.package.trees[tree].attr(e, "name") != .Some(name.clone()) { continue }
+        let last = ed.highest_index("$own", slide_files_whole(ed.deck.package.trees[tree].attr(e, "lastIdx") ?? "") ?? 0)?
+        ed.deck.package.trees[tree].set_attr(e, "lastIdx", "${last + 1}")
+        return ClassicAuthor { id: "$own", index: last + 1 }
+    }
+    let e = ed.deck.package.trees[tree].fragment("<p:cmAuthor id=\"$next\" name=\"${quoted(name)}\" initials=\"${quoted(initials_in(name))}\" lastIdx=\"1\" clrIdx=\"${next % 8}\"/>")?
+    ed.deck.package.trees[tree].append(root, e)
+    ClassicAuthor { id: "$next", index: 1 }
+}
+
+/// The highest number that a comment of an author has: the one that the list of authors says, or one in the slides.
+fn Editor.highest_index(mut ed: Editor, author: str, known: u64) -> u64 fails { office_files.Error } {
+    let out = if known < 4000000000 { known } else { 0 }
+    for slide in ed.all_slides()? {
+        let .Some(link) = ed.comment_part(slide.part) else { continue }
+        let tree = ed.tree_at(link.path)?
+        let x: view office_files.Xml = ed.deck.package.trees[tree]
+        for e in x.all(x.root(), "cm") { if x.attr(e, "authorId") == .Some(author.clone()) {
+            let own = slide_files_whole(x.attr(e, "idx") ?? "") ?? 0
+            if own < 4000000000 { out = std.num.max(out, own) }
+        } }
+    }
+    out
+}
+
+/// Adds a classic comment, or an answer to one.
+fn Editor.add_classic(mut ed: Editor, slide: str, place: Option<(f64, f64)>, new: NewComment, parent: Option<Comment>) fails { office_files.Error } {
+    let author = ed.classic_author(new.author)?
+    let part = ""
+    if ed.comment_part(slide) is .Some(own) { part = own.path.clone() } else {
+        part = ed.deck.package.free_name("ppt/comments/comment", "xml")
+        slide_files.part_with(mut ed.deck.package, part, "$CLASSIC_TYPE.comments+xml", "<p:cmLst ${slide_files.XMLNS}/>")?
+        let _ = ed.deck.package.relate(slide, "comments", .Part(part.clone()))?
+    }
+    let tree = ed.edited(part)?
+    let root = ed.deck.package.trees[tree].root()
+    // These places have 576 units in an inch.
+    let point = if place is .Some((x, y)) { "x=\"${whole_text(x * 8.0)}\" y=\"${whole_text(y * 8.0)}\"" } else { "x=\"10\" y=\"10\"" }
+    let above = ""
+    if parent is .Some(own) {
+        let x: view office_files.Xml = ed.deck.package.trees[tree]
+        above = "<p15:parentCm authorId=\"${quoted(x.attr(own.node, "authorId") ?? "0")}\" idx=\"${quoted(x.attr(own.node, "idx") ?? "1")}\"/>"
+        if x.child(own.node, "pos") is .Some(old) { point = "x=\"${quoted(x.attr(old, "x") ?? "10")}\" y=\"${quoted(x.attr(old, "y") ?? "10")}\"" }
+    }
+    let e = ed.deck.package.trees[tree].fragment("<p:cm authorId=\"${author.id}\" dt=\"${new.time}\" idx=\"${author.index}\"><p:pos $point/><p:text>${office_files.escape(new.text, .Slide)}</p:text><p:extLst><p:ext uri=\"$COMMENT_THREAD\"><p15:threadingInfo xmlns:p15=\"$THREADS\" timeZoneBias=\"0\">$above</p15:threadingInfo></p:ext></p:extLst></p:cm>")?
+    ed.deck.package.trees[tree].append(root, e)
+}
+
+/// The comment that an operation names.
+fn Editor.comment_at(mut ed: Editor, slide: SlideAt, value: std.json.Value) -> Comment fails { office_files.Error } {
+    let wanted = match value {
+        .Number { value: number } => number.text.clone()
+        .Str { value: text } => text.trim()
+        _ => fail error("'comment' must be the number of a comment, such as 2, or \"2.1\" for an answer to it.")
+    }
+    let all = comments(mut ed.deck, slide.part)
+    if all.is_empty() { fail error("Slide ${slide.index + 1} has no comments.") }
+    let known: Vec<str> = []
+    for own in all {
+        if own.number == wanted { return own.clone() }
+        if known.len() < 60 { known.push(own.number.clone()) }
+    }
+    fail error("Slide ${slide.index + 1} has no comment '$wanted'. Its comments are: ${joined(known)}.")
+}
+
+fn Editor.reply_comment(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer fails { office_files.Error } {
+    let new = ed.read_comment(mut a, files)?
+    let slide = ed.slide(map, mut a)?
+    let found = ed.comment_at(slide, need(map, a.see("comment"))?)?
+    // An answer to an answer goes on with the talk that it is in.
+    let first = found.number.split(".")[0].clone()
+    let top = ed.comment_at(slide, text_value(first))?
+    if top.kind == .Classic { ed.add_classic(slide.part, .None, new, .Some(top))? } else {
+        let author = ed.modern_author(new.author)?
+        let tree = ed.tree_at(top.part)?
+        let root = ed.deck.package.trees[tree].root()
+        let id = new_guid("${new.time} ${new.author} ${new.text}", std.text.upper(ed.deck.package.trees[tree].outer(root)))
+        let names = names_for(ed.deck.package.trees[tree], [("p188", MODERN.clone()), ("a", A_NAMES.clone())])
+        let list = ed.deck.package.trees[tree].child(top.node, "replyLst") ?? {
+            let own = ed.deck.package.trees[tree].fragment("<p188:replyLst$names/>")?
+            // It stands before the text.
+            let next: Option<office_files.NodeId> = .None
+            for tag in ["extLst", "txBody"] { if ed.deck.package.trees[tree].child(top.node, tag) is .Some(e) { next = .Some(e) } }
+            if next is .Some(e) { ed.deck.package.trees[tree].insert_before(e, own) } else { ed.deck.package.trees[tree].append(top.node, own) }
+            own
+        }
+        let e = ed.deck.package.trees[tree].fragment("<p188:reply$names id=\"$id\" authorId=\"$author\" created=\"${new.time}\"><p188:txBody>${comment_body(new.text)}</p188:txBody></p188:reply>")?
+        ed.deck.package.trees[tree].append(list, e)
+    }
+    ed.comments_of(slide)
+}
+
+fn Editor.edit_comment(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let text = comment_text(mut a)?
+    let slide = ed.slide(map, mut a)?
+    let own = ed.comment_at(slide, need(map, a.see("comment"))?)?
+    let tree = ed.tree_at(own.part)?
+    let is_classic = own.kind == .Classic
+    let tag = if is_classic { "text" } else { "txBody" }
+    let names = names_for(ed.deck.package.trees[tree], if is_classic { [("p", "http://schemas.openxmlformats.org/presentationml/2006/main")] } else { [("p188", MODERN.clone()), ("a", A_NAMES.clone())] })
+    let new = ed.deck.package.trees[tree].fragment(if is_classic { "<p:text$names>${office_files.escape(text, .Slide)}</p:text>" } else { "<p188:txBody$names>${comment_body(text)}</p188:txBody>" })?
+    if ed.deck.package.trees[tree].child(own.node, tag) is .Some(old) { ed.deck.package.trees[tree].replace(old, new) }
+        else if ed.deck.package.trees[tree].child(own.node, "extLst") is .Some(last) { ed.deck.package.trees[tree].insert_before(last, new) }
+        else { ed.deck.package.trees[tree].append(own.node, new) }
+    ed.comments_of(slide)
+}
+
+fn Editor.resolve_comment(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let slide = ed.slide(map, mut a)?
+    let found = ed.comment_at(slide, need(map, a.see("comment"))?)?
+    let is_done = a.flag("resolved")? ?? true
+    let own = ed.comment_at(slide, text_value(found.number.split(".")[0]))?
+    if own.kind == .Classic { fail error("This deck has classic comments, which can't be resolved. Answer it with reply_comment, or remove it with delete_comment.") }
+    let tree = ed.tree_at(own.part)?
+    if is_done { ed.deck.package.trees[tree].set_attr(own.node, "status", "resolved") } else { ed.deck.package.trees[tree].remove_attr(own.node, "status") }
+    ed.comments_of(slide)
+}
+
+/// Removes a comment with the answers to it, or all of some slides.
+fn Editor.delete_comment(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let wanted = given(map, a.see("comment"))
+    let is_all = if wanted is .Some(value) { (value.as_str() ?? "") == "all" } else { false }
+    if wanted.is_some() && !is_all {
+        let slide = ed.slide(map, mut a)?
+        let own = ed.comment_at(slide, need(map, "comment")?)?
+        let tree = ed.tree_at(own.part)?
+        for one in comments(mut ed.deck, slide.part) {
+            if one.number == own.number || (one.kind == .Classic && one.number.starts_with("${own.number}.")) { ed.deck.package.trees[tree].detach(one.node) }
+        }
+        if own.is_answer() { ed.drop_reply_lists(tree) }
+        if ed.deck.package.trees[tree].all(ed.deck.package.trees[tree].root(), "cm").is_empty() { ed.drop_comments(slide.part)? }
+        return ed.comments_of(slide)
+    }
+    if !is_all && a.flag("all")? != .Some(true) { fail error("Give 'comment', the number of one or \"all\", or give \"all\": true for all comments of the deck.") }
+    let slides = ed.picked_slides(map, mut a)?
+    let count: u64 = 0
+    for slide in slides {
+        count += comments(mut ed.deck, slide.part).len()
+        ed.drop_comments(slide.part)?
+    }
+    Answer {}.count("slides", slides.len()).count("deleted", count)
+}
+
+/// Removes lists of answers that have none.
+fn Editor.drop_reply_lists(mut ed: Editor, tree: u64) {
+    for list in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "replyLst") {
+        if ed.deck.package.trees[tree].elements(list).is_empty() { ed.deck.package.trees[tree].detach(list) }
+    }
+}
+
+/// Removes the comments of a slide, and the list of authors when no slide has comments anymore.
+fn Editor.drop_comments(mut ed: Editor, slide: str) fails { office_files.Error } {
+    let gone: Vec<(str, str)> = []
+    for own in slide_files.relations_of(ed.deck.package, slide) {
+        if !own.is("comments") || own.is_external { continue }
+        ed.deck.package.remove_relation(slide, own.id)?
+        gone.push((own.path.clone(), "comments"))
+    }
+    if gone.is_empty() { return }
+    let tree = ed.edited(slide)?
+    drop_comment_link(mut ed.deck.package.trees[tree])
+    if ed.kind_of_comments()?.is_none() {
+        let main = ed.deck.main.clone()
+        for own in slide_files.relations_of(ed.deck.package, main) {
+            if own.is_external || !(own.is("authors") || own.is("commentAuthors")) { continue }
+            ed.deck.package.remove_relation(main, own.id)?
+            gone.push((own.path.clone(), own.word().to_owned()))
+        }
+    }
+    ed.drop_unused(gone)?
+}

@@ -238,7 +238,7 @@ fn read_content(r: Reading, mut notes: Remarks, data: Element) -> FrameContent {
     }
     if data.child("relIds") is .Some(ids) {
         let drawing_part = diagram_part(r, ids)
-        if drawing_part.is_none() { notes.add("A SmartArt diagram without a stored drawing is not drawn.") }
+        if drawing_part.is_none() { notes.add("A SmartArt diagram without a stored drawing shows as a list of its texts.") }
         return .Diagram(drawing_part)
     }
     let picture: Option<Paint> = if data.find("pic") is .Some(own) { picture_of(r, mut notes, own) } else { .None }

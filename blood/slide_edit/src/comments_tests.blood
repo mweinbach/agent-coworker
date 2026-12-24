@@ -1,0 +1,77 @@
+namespace slide_edit
+
+/// The comments of a slide in short, such as `1 Ann: Look (3)! 1.1 Bob: Yes`: the shape in parentheses, and a mark for resolved ones.
+fn talk(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    let out: Vec<str> = []
+    for own in comments(mut ed.deck, part) {
+        out.push("${own.number} ${own.author}: ${own.text}${if own.shape is .Some(id) { " ($id)" } else { "" }}${if own.is_resolved { "!" } else { "" }}")
+    }
+    std.text.join(out, " | ")
+}
+
+test "a slide gets modern comments, answers and an end to them" {
+    let ed = build("[{ 'title': 'A', 'body': 'b' }, { 'title': 'B' }]")?
+    let done = edited(mut ed, """
+        [
+            { "op": "add_comment", "slide": 1, "shape": "2", "text": "Too long & <dull>", "author": "Ann Lee" },
+            { "op": "add_comment", "slide": 1, "text": "One\\nTwo", "x": 10, "y": 20 },
+            { "op": "reply_comment", "slide": 1, "comment": 1, "text": "Why?", "author": "Bob" },
+            { "op": "reply_comment", "slide": 1, "comment": "1.1", "text": "It is", "author": "Ann Lee" },
+            { "op": "resolve_comment", "slide": 1, "comment": 2 },
+            { "op": "add_comment", "slide": 2, "text": "Here", "author": "Bob" }
+        ]
+        """)?
+    assert talk(mut ed, 1)? == "1 Ann Lee: Too long & <dull> (2) | 1.1 Bob: Why? | 1.2 Ann Lee: It is | 2 Assistant: One\nTwo!"
+    assert talk(mut ed, 2)? == "1 Bob: Here"
+    assert told(done, "4.comments.0.replies.1") == "{'comment':'1.2','author':'Ann Lee','date':'2026-01-02T03:04:05.000','text':'It is'}"
+    assert told(done, "4.comments.1.resolved") == "true"
+    assert parts_with(ed, "omment") == "ppt/comments/modernComment_100_0.xml ppt/comments/modernComment_101_0.xml"
+    let list = ed.deck.package.text("ppt/comments/modernComment_100_0.xml")?
+    assert list.contains("<ac:spMk id=\"2\"") && list.contains("sldId=\"256\"") && list.contains("<p188:pos x=\"127000\" y=\"254000\"/>")
+    assert count_of(ed.deck.package.text("ppt/authors.xml")?, "<p188:author ") == 3
+    // A copy of the slide starts without the talk, and nothing in it names one.
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }, { 'op': 'edit_comment', 'slide': 1, 'comment': '1.1', 'text': 'Why so?' }, { 'op': 'resolve_comment', 'slide': 1, 'comment': 2, 'resolved': false }]")?
+    assert talk(mut ed, 2)? == ""
+    assert talk(mut ed, 1)? == "1 Ann Lee: Too long & <dull> (2) | 1.1 Bob: Why so? | 1.2 Ann Lee: It is | 2 Assistant: One\nTwo"
+    let _ = edited(mut ed, "[{ 'op': 'delete_comment', 'slide': 1, 'comment': '1.1' }, { 'op': 'delete_comment', 'slide': 1, 'comment': '1.1' }, { 'op': 'delete_comment', 'slide': 1, 'comment': 2 }]")?
+    assert talk(mut ed, 1)? == "1 Ann Lee: Too long & <dull> (2)"
+    assert !ed.deck.package.text("ppt/comments/modernComment_100_0.xml")?.contains("replyLst")
+    let _ = edited(mut ed, "[{ 'op': 'delete_comment', 'slide': 1, 'comment': 1 }]")?
+    assert count_parts(ed, "omment") == 1 && !xml_at(mut ed, 1)?.contains("commentRel")
+    let done = edited(mut ed, "[{ 'op': 'delete_comment', 'all': true }]")?
+    assert told(done, "0.deleted") == "1" && count_parts(ed, "omment") + count_parts(ed, "authors") == 0
+}
+
+test "a deck with classic comments gets more of them" {
+    let ed = build("[{ 'title': 'A' }, { 'title': 'B' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'add_comment', 'slide': 1, 'text': 'First', 'author': 'Ann', 'kind': 'classic', 'shape': '2' }, { 'op': 'add_comment', 'slide': 2, 'text': 'Next', 'author': 'Ann' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'reply_comment', 'slide': 1, 'comment': 1, 'text': 'Answer', 'author': 'Bob' }, { 'op': 'add_comment', 'slide': 1, 'text': 'Third', 'author': 'Ann' }]")?
+    assert talk(mut ed, 1)? == "1 Ann: First | 1.1 Bob: Answer | 2 Ann: Third"
+    let list = ed.deck.package.text("ppt/comments/comment1.xml")?
+    assert list.contains("authorId=\"0\" dt=\"2026-01-02T03:04:05.000\" idx=\"3\"") && list.contains("<p15:parentCm authorId=\"0\" idx=\"1\"/>")
+    assert ed.deck.package.text("ppt/commentAuthors.xml")?.contains("lastIdx=\"3\"")
+    assert refused(mut ed, "[{ 'op': 'add_comment', 'slide': 1, 'text': 'x', 'kind': 'modern' }]")?.contains("already has classic comments")
+    assert refused(mut ed, "[{ 'op': 'resolve_comment', 'slide': 1, 'comment': 1 }]")?.contains("can't be resolved")
+    let _ = edited(mut ed, "[{ 'op': 'edit_comment', 'slide': 1, 'comment': '1.1', 'text': 'New' }, { 'op': 'delete_comment', 'slide': 1, 'comment': 2 }]")?
+    assert talk(mut ed, 1)? == "1 Ann: First | 1.1 Bob: New"
+    // The answers go with a comment.
+    let _ = edited(mut ed, "[{ 'op': 'delete_comment', 'slide': 1, 'comment': 1 }, { 'op': 'delete_comment', 'slide': 2, 'comment': 'all' }]")?
+    assert count_parts(ed, "omment") == 0
+}
+
+test "comments that go in circles or miss their parts are read" {
+    let ed = build("[{ 'title': 'A' }]")?
+    let answer = "<p:extLst><p:ext uri=\"u\"><p15:threadingInfo xmlns:p15=\"urn:x\"><p15:parentCm authorId=\"0\" idx=\"IDX\"/></p15:threadingInfo></p:ext></p:extLst></p:cm>"
+    let list = "<p:cmLst xmlns:p=\"urn:p\"><p:cm authorId=\"0\" idx=\"1\"><p:text>a</p:text>${answer.replace("IDX", "2")}<p:cm authorId=\"0\" idx=\"2\"><p:text>b</p:text>${answer.replace("IDX", "1")}<p:cm authorId=\"0\" idx=\"3\"><p:text>c</p:text>${answer.replace("IDX", "9")}<p:cm/></p:cmLst>"
+    let owner = part_at(mut ed, 1)?
+    let _ = attach(mut ed, owner, "comments", "ppt/comments/comment1.xml", list)?
+    let all = comments(mut ed.deck, owner)
+    let texts: Vec<str> = []
+    for own in all { texts.push(own.text.clone()) }
+    texts.sort()
+    assert std.text.join(texts, ",") == ",a,b,c"
+    assert refused(mut ed, "[{ 'op': 'delete_comment', 'slide': 1, 'comment': 9 }]")?.contains("has no comment '9'")
+    assert refused(mut ed, "[{ 'op': 'delete_comment', 'slide': 1 }]")?.contains("Give 'comment'")
+    assert refused(mut ed, "[{ 'op': 'add_comment', 'slide': 1, 'text': ' ' }]")?.contains("cannot be empty")
+}

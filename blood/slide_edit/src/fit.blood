@@ -45,9 +45,12 @@ fn Editor.fit_part(mut ed: Editor, part: str, ids: std.BTreeSet<str>) needs { dr
     // Later operations may have removed the slide or the shape.
     if ids.is_empty() || !ed.deck.package.has(part) { return }
     let tree = ed.tree_at(part)?
+    let is_design = ed.is_design(part)
     let found: Vec<(Spot, FitNow)> = []
     for own in list_shapes(ed.deck.package.trees[tree]) {
         if !ids.contains(own.id) { continue }
+        // The words of a placeholder in a layout only show how it looks.
+        if is_design && slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)).is_some() { continue }
         let spot = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
         let now = ed.autofit(spot) catch { office_files.Error { .. } => continue }
         if now.fit != .None { found.push((spot, now)) }

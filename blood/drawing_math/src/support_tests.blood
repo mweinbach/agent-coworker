@@ -1,0 +1,90 @@
+namespace drawing_math
+
+const SPACES_OF_XML: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+
+/// An equation from what is inside of `m:oMath`, as Word has it.
+fn word_math(inner: str) -> Math fails { office_files.Error } { read_xml("<m:oMath $SPACES_OF_XML>$inner</m:oMath>", .Word)? }
+
+fn read_xml(text: str, dialect: office_files.Dialect) -> Math fails { office_files.Error } {
+    let x = office_files.Xml.parse(text.clone(), dialect)?
+    read(x, x.root())
+}
+
+/// A run with letters.
+fn letters(text: str) -> str { "<m:r><m:t>$text</m:t></m:r>" }
+
+fn style_of(size: f64) -> drawing_text.TextStyle { drawing_text.TextStyle { family: "Noto Sans", size } }
+
+fn bundled() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+/// Lays out an equation of its own at 100 points with the font of the program.
+fn set_latex(text: str) -> MathBox fails { Error } { set_math(parse_latex(text)?, SetOptions {}) }
+
+fn set_math(math: Math, options: SetOptions) -> MathBox {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let styles: Vec<drawing_text.TextStyle> = [style_of(100.0) for _ in math.looks]
+        fonts.with_reader() { mut r => set(mut r, math, styles, options) }
+    }
+}
+
+/// The letters of what was drawn with their places, from the left to the right.
+fn shown(ops: [drawing.Op]) -> Vec<(str, f64, f64, f64)> {
+    let out: Vec<(str, f64, f64, f64)> = []
+    collect_shown(ops, mut out)
+    out.sort_by { (a: (str, f64, f64, f64), b: (str, f64, f64, f64)) -> Ordering => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+    out
+}
+
+fn collect_shown(ops: [drawing.Op], mut out: Vec<(str, f64, f64, f64)>) {
+    for op in ops {
+        if op is .Glyphs(run) { out.push((run.text.clone(), run.x, run.y, run.size)) }
+        if op is .Group(g) { collect_shown(g.ops, mut out) }
+    }
+}
+
+/// Where a letter was drawn: from the left, from the top and its size.
+fn place_shown(b: MathBox, text: str) -> (f64, f64, f64) {
+    for (own, x, y, size) in shown(b.ops) { if own == text { return (x, y, size) } }
+    (-1.0, -1.0, -1.0)
+}
+
+/// How many lines and shapes were drawn.
+fn shapes_in(b: MathBox) -> u64 {
+    let count: u64 = 0
+    for op in b.ops { if op is .Path(_) { count += 1 } }
+    count
+}
+
+fn message_of(math: Result<Math, Error>) -> str { match math { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+fn is_near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+/// Whether every number that was drawn can be drawn, and is somewhere near.
+fn is_drawable(b: MathBox) -> bool {
+    if !is_sound(b.width) || !is_sound(b.height) || !is_sound(b.baseline) || !is_sound(b.left) || b.width < 0.0 || b.height < 0.0 { return false }
+    for op in b.ops {
+        if op is .Glyphs(run) { if !is_sound(run.x) || !is_sound(run.y) || !is_sound(run.size) || !is_sound(run.width) { return false } }
+        if op is .Path(p) { for s in p.path.segments {
+            if s is .Line(at) { if !is_sound(at.x) || !is_sound(at.y) { return false } }
+            if s is .Move(at) { if !is_sound(at.x) || !is_sound(at.y) { return false } }
+        } }
+    }
+    true
+}
+
+fn own_lines(math: Math, options: SetOptions) -> Vec<MathBox> {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let styles: Vec<drawing_text.TextStyle> = [style_of(100.0) for _ in math.looks]
+        fonts.with_reader() { mut r => set_lines(mut r, math, styles, options) }
+    }
+}
+
+fn inline_boxes(math: Math, options: SetOptions) -> Vec<MathBox> {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let styles: Vec<drawing_text.TextStyle> = [style_of(100.0) for _ in math.looks]
+        fonts.with_reader() { mut r => set_inline(mut r, math, styles, options) }
+    }
+}

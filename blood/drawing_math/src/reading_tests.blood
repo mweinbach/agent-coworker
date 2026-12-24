@@ -1,0 +1,110 @@
+namespace drawing_math
+
+test "every element of Office Math is read" {
+    let f = "<m:f><m:num>${letters("a")}</m:num><m:den>${letters("b")}</m:den></m:f>"
+    assert word_math(f)?.to_latex() == "\\frac{a}{b}"
+    assert word_math("<m:f><m:fPr><m:type m:val=\"skw\"/></m:fPr><m:num>${letters("a")}</m:num><m:den>${letters("b")}</m:den></m:f>")?.to_latex() == "\\sfrac{a}{b}"
+    assert word_math("<m:f><m:fPr><m:type m:val=\"lin\"/></m:fPr><m:num>${letters("a")}</m:num><m:den>${letters("b")}</m:den></m:f>")?.to_latex() == "{a}/{b}"
+    assert word_math("<m:d><m:e><m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>${letters("n")}</m:num><m:den>${letters("k")}</m:den></m:f></m:e></m:d>")?.to_latex() == "\\binom{n}{k}"
+    assert word_math("<m:sSup><m:e>${letters("x")}</m:e><m:sup>${letters("2")}</m:sup></m:sSup>")?.to_latex() == "x^2"
+    assert word_math("<m:sSub><m:e>${letters("x")}</m:e><m:sub>${letters("ij")}</m:sub></m:sSub>")?.to_latex() == "x_{ij}"
+    assert word_math("<m:sSubSup><m:e>${letters("x")}</m:e><m:sub>${letters("i")}</m:sub><m:sup>${letters("2")}</m:sup></m:sSubSup>")?.to_latex() == "x_i^2"
+    assert word_math("<m:sPre><m:sub>${letters("6")}</m:sub><m:sup>${letters("14")}</m:sup><m:e>${letters("C")}</m:e></m:sPre>")?.to_latex() == "\\prescript{14}{6}{C}"
+    assert word_math("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>${letters("x")}</m:e></m:rad>")?.to_latex() == "\\sqrt{x}"
+    assert word_math("<m:rad><m:deg>${letters("3")}</m:deg><m:e>${letters("x")}</m:e></m:rad>")?.to_latex() == "\\sqrt[3]{x}"
+    let sum = "<m:nary><m:naryPr><m:chr m:val=\"∑\"/><m:limLoc m:val=\"undOvr\"/></m:naryPr><m:sub>${letters("i=1")}</m:sub><m:sup>${letters("n")}</m:sup><m:e>${letters("i")}</m:e></m:nary>"
+    assert word_math(sum)?.to_latex() == "\\sum_{i=1}^n i"
+    assert word_math("<m:nary><m:naryPr><m:subHide m:val=\"on\"/><m:supHide/></m:naryPr><m:sub/><m:sup/><m:e>${letters("f")}</m:e></m:nary>")?.to_latex() == "\\int f"
+    assert word_math("<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"\"/></m:dPr><m:e>${letters("a")}</m:e><m:e>${letters("b")}</m:e></m:d>")?.to_latex() == "\\left[a\\middle|b\\right."
+    let row = "<m:mr><m:e>${letters("a")}</m:e><m:e>${letters("b")}</m:e></m:mr>"
+    assert word_math("<m:d><m:e><m:m>$row$row</m:m></m:e></m:d>")?.to_latex() == "\\begin{pmatrix}a & b \\\\ a & b\\end{pmatrix}"
+    assert word_math("<m:eqArr><m:e>${letters("a&amp;=b")}</m:e><m:e>${letters("&amp;=c")}</m:e></m:eqArr>")?.to_latex() == "\\begin{aligned}a & =b \\\\  & =c\\end{aligned}"
+    assert word_math("<m:acc><m:e>${letters("x")}</m:e></m:acc>")?.to_latex() == "\\hat{x}"
+    assert word_math("<m:acc><m:accPr><m:chr m:val=\"⃗\"/></m:accPr><m:e>${letters("AB")}</m:e></m:acc>")?.to_latex() == "\\overrightarrow{AB}"
+    assert word_math("<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr><m:e>${letters("x")}</m:e></m:bar>")?.to_latex() == "\\overline{x}"
+    assert word_math("<m:borderBox><m:e>${letters("x")}</m:e></m:borderBox>")?.to_latex() == "\\boxed{x}"
+    assert word_math("<m:box><m:e>${letters("x")}</m:e></m:box>")?.to_latex() == "x"
+    let name = "<m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>sin</m:t></m:r>"
+    assert word_math("<m:func><m:fName>$name</m:fName><m:e>${letters("x")}</m:e></m:func>")?.to_latex() == "\\sin x"
+    let lim = "<m:limLow><m:e><m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>lim</m:t></m:r></m:e><m:lim>${letters("x→0")}</m:lim></m:limLow>"
+    assert word_math("<m:func><m:fName>$lim</m:fName><m:e>${letters("f")}</m:e></m:func>")?.to_latex() == "\\lim_{x\\rightarrow0} f"
+    assert word_math("<m:limUpp><m:e>${letters("=")}</m:e><m:lim>${letters("!")}</m:lim></m:limUpp>")?.to_latex() == "\\overset{!}{=}"
+    assert word_math("<m:groupChr><m:e>${letters("a+b")}</m:e></m:groupChr>")?.to_latex() == "\\underbrace{a+b}"
+    assert word_math("<m:phant><m:phantPr><m:show m:val=\"0\"/></m:phantPr><m:e>${letters("x")}</m:e></m:phant>")?.to_latex() == "\\phantom{x}"
+}
+
+test "looks of letters are read" {
+    assert word_math("<m:r><m:rPr><m:scr m:val=\"double-struck\"/></m:rPr><m:t>R</m:t></m:r>")?.to_latex() == "\\mathbb{R}"
+    assert word_math("<m:r><m:rPr><m:scr m:val=\"script\"/></m:rPr><m:t>L</m:t></m:r>")?.to_latex() == "\\mathcal{L}"
+    assert word_math("<m:r><m:rPr><m:sty m:val=\"b\"/></m:rPr><m:t>v</m:t></m:r>")?.to_latex() == "\\mathbf{v}"
+    assert word_math("<m:r><m:rPr><m:nor/></m:rPr><m:t>if x</m:t></m:r>")?.to_latex() == "\\text{if x}"
+    // Letters that Unicode has for equations say it by themselves.
+    assert word_math(letters("𝑥∈ℝ"))?.to_latex() == "x\\in\\mathbb{R}"
+    assert word_math(letters("𝐯𝟏"))?.to_latex() == "\\mathbf{v1}"
+}
+
+test "what a slide has around equations is read too" {
+    let inner = "<m:oMathPara><m:oMathParaPr><m:jc m:val=\"left\"/></m:oMathParaPr><m:oMath><m:r><a:rPr sz=\"1800\"/><m:t>x</m:t></m:r><m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><a:rPr sz=\"1800\"/><m:t>d</m:t></m:r><m:r><a:rPr sz=\"900\"/><m:t>y</m:t></m:r></m:oMath></m:oMathPara>"
+    let math = read_xml("<a14:m $SPACES_OF_XML>$inner</a14:m>", .Slide)?
+    assert math.is_display
+    assert math.place == .Some(.Left)
+    assert math.to_latex() == "x\\mathrm{d}y"
+    // The same look is there once, and `m:rPr` is none.
+    assert math.looks.len() == 3
+    assert math.lines[0].items.len() == 3
+    if math.lines[0].items[1] is .Run(run) { assert run.look == 1 } else { assert false }
+}
+
+test "tracked changes, links and breaks in an equation" {
+    let deleted = "<w:del>${letters("old")}</w:del>"
+    let added = "<w:ins>${letters("new")}</w:ins>"
+    assert word_math("$deleted$added<w:hyperlink>${letters("+1")}</w:hyperlink>")?.to_latex() == "new+1"
+    let two = word_math("${letters("a=b")}<m:r><w:br/></m:r>${letters("=c")}")?
+    assert two.lines.len() == 2
+    assert two.lines[1].start == .Break
+    let marked = word_math("${letters("a=b")}<m:r><m:rPr><m:brk m:alnAt=\"1\"/></m:rPr><m:t>+c</m:t></m:r>")?
+    assert marked.lines.len() == 2
+    // `&` is a sign outside of an array.
+    assert word_math(letters("a&amp;b"))?.to_latex() == "a\\&b"
+}
+
+test "nothing is lost that is nested too deeply" {
+    let text = letters("x")
+    for _ in 0..70 { text = "<m:sSup><m:e>$text</m:e><m:sup>${letters("2")}</m:sup></m:sSup>" }
+    let math = word_math(text)?
+    assert math.letters().contains("x")
+    assert math.letters().len() == 71
+    assert is_drawable(set_math(math, SetOptions {}))
+}
+
+test "settings of a document" {
+    let x = office_files.Xml.parse("<m:mathPr $SPACES_OF_XML><m:mathFont m:val=\"STIX Two Math\"/><m:brkBin m:val=\"after\"/><m:smallFrac/><m:defJc m:val=\"left\"/><m:wrapIndent m:val=\"720\"/><m:intLim m:val=\"undOvr\"/><m:naryLim m:val=\"subSup\"/></m:mathPr>", .Word)?
+    let d = read_defaults(x, x.root())
+    assert d.font == "STIX Two Math"
+    assert d.breaks == .After
+    assert d.small_fractions
+    assert d.place == .Left
+    assert d.wrap_indent == 36.0
+    assert d.integral_limits == .UnderOver
+    assert d.sum_limits == .Side
+}
+
+test "a file that is cut or changed never stops the program" {
+    let text = "<m:oMathPara $SPACES_OF_XML><m:oMath><m:nary><m:naryPr><m:chr m:val=\"∑\"/><m:grow m:val=\"1\"/></m:naryPr><m:sub>${letters("i")}</m:sub><m:sup/><m:e><m:d><m:dPr><m:begChr m:val=\"{\"/></m:dPr><m:e><m:eqArr><m:eqArrPr><m:rSpRule m:val=\"3\"/><m:rSp m:val=\"99999999999\"/></m:eqArrPr><m:e>${letters("a&amp;b&amp;c")}</m:e><m:e/></m:eqArr></m:e></m:d></m:e></m:nary><m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val=\"999999\"/></m:mcPr></m:mc></m:mcs></m:mPr><m:mr/><m:mr><m:e/></m:mr></m:m></m:oMath></m:oMathPara>"
+    assert is_drawable(set_math(read_xml(text, .Word)?, SetOptions { width: .Some(50.0) }))
+    let bytes = std.bytes.of_str(text)
+    let at = SPACES_OF_XML.len() + 14
+    while at < bytes.len() {
+        let signs: [u8; 4] = ['<', '"', 'x', '9']
+        for c in signs {
+            let changed = bytes.clone()
+            changed[at] = c
+            let source = try { std.text.from_utf8(changed)? } catch { std.Malformed { .. } => continue }
+            let math = try { read_xml(source, .Slide)? } catch { office_files.Error { .. } => Math { lines: [Line {}], looks: [.None] } }
+            if at % 11 == 0 { assert is_drawable(set_math(math, SetOptions {})) }
+            let _ = math.to_latex()
+            let _ = math.to_text()
+        }
+        at += 1
+    }
+}

@@ -82,27 +82,32 @@ fn Editor.footer_shape(mut ed: Editor, part: str, source: slide_files.Place, wor
     let xml = placeholder_xml(ed.deck.package.trees[source.tree], source.id, id)?
     let spot = ed.add_shape_xml(part, xml)?
     let .Some(from) = ed.deck.package.trees[words.tree].child(words.id, "txBody") else { return spot }
-    let .Some(body) = ed.deck.package.trees[spot.tree].child(spot.node, "txBody") else { return spot }
+    ed.take_words(spot, slide_files.Place { tree: words.tree, id: from })?
+    spot
+}
+
+/// Gives a shape the paragraphs of a text of another part.
+fn Editor.take_words(mut ed: Editor, spot: Spot, words: slide_files.Place) fails { office_files.Error } {
+    let .Some(body) = ed.deck.package.trees[spot.tree].child(spot.node, "txBody") else { return }
     ed.deck.package.trees[spot.tree].remove_all(body, ["p"])
-    for p in ed.deck.package.trees[words.tree].all(from, "p") {
+    for p in ed.deck.package.trees[words.tree].all(words.id, "p") {
         let copy = ed.carry(slide_files.Place { tree: words.tree, id: p }, spot.tree)?
         // Links lead from the part that the words were in.
         for tag in ["hlinkClick", "hlinkMouseOver"] { for e in tagged(ed.deck.package.trees[spot.tree], copy, tag) { ed.deck.package.trees[spot.tree].detach(e) } }
         ed.deck.package.trees[spot.tree].append(body, copy)
     }
-    spot
 }
 
 /// Finds a layout by its name, its kind, or its place in the list that slides_read gives.
-fn Editor.layout_named(mut ed: Editor, value: std.json.Value) -> str fails { office_files.Error } {
-    let layouts = ed.deck.layouts()
+fn layout_named(mut deck: slide_files.Deck, value: std.json.Value) -> str fails { office_files.Error } {
+    let layouts = deck.layouts()
     if value.as_u64() is .Some(n) { if n >= 1 && n <= layouts.len() { return layouts[n - 1].part.clone() } }
     if value.as_str() is .Some(text) {
         let wanted = text.trim()
         for own in layouts { if std.text.ascii_lower_str(own.name.trim()) == std.text.ascii_lower_str(wanted) { return own.part.clone() } }
         for own in layouts {
-            let tree = ed.tree_at(own.part) catch { office_files.Error { .. } => continue }
-            if (ed.deck.package.trees[tree].attr(ed.deck.package.trees[tree].root(), "type") ?? "") == wanted && wanted != "" { return own.part.clone() }
+            let tree = deck.package.open_xml(own.part) catch { office_files.Error { .. } => continue }
+            if (deck.package.trees[tree].attr(deck.package.trees[tree].root(), "type") ?? "") == wanted && wanted != "" { return own.part.clone() }
         }
     }
     let names: Vec<str> = []
@@ -209,7 +214,7 @@ fn Editor.check_room(mut ed: Editor) -> u64 fails { office_files.Error } {
 fn Editor.add_slide(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
     let count = ed.check_room()?
     let layout = ""
-    if given(map, a.see("layout")) is .Some(value) { layout = ed.layout_named(value)? } else {
+    if given(map, a.see("layout")) is .Some(value) { layout = layout_named(mut ed.deck, value)? } else {
         // The usual "Title and Content" comes second.
         let all = ed.deck.layouts()
         if all.is_empty() { fail error("The deck has no layouts.") }
@@ -395,6 +400,8 @@ fn Editor.copy_slide_part(mut ed: Editor, from: str) -> str fails { office_files
         all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to })
     }
     ed.deck.package.set_relations(part, all)?
+    let tree = ed.tree_at(part)?
+    drop_comment_link(mut ed.deck.package.trees[tree])
     part
 }
 
@@ -548,7 +555,7 @@ fn Editor.hide_slide(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer
 
 fn Editor.set_layout(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
     let slide = ed.slide(map, mut a)?
-    let layout = ed.layout_named(need(map, a.see("layout"))?)?
+    let layout = layout_named(mut ed.deck, need(map, a.see("layout"))?)?
     ed.change_layout(slide.part, layout)?
     Answer {}.text("slide", slide.id).with("placeholders", ed.list_placeholders(slide.part)?)
 }
@@ -619,13 +626,13 @@ fn Editor.write_notes(mut ed: Editor, part: str, value: std.json.Value) fails { 
     let notes = slide_files.linked_part(ed.deck.package, part, "notesSlide") ?? ""
     if notes == "" { notes = ed.new_notes(part)? }
     let tree = ed.edited(notes)?
-    let list = shape_list_of(ed.deck.package.trees[tree]) ?? fail error("The notes have no shape list.")
     let found: Option<office_files.NodeId> = .None
-    let all = ed.deck.package.trees[tree].elements(list)
+    let all = top_shapes(ed.deck.package.trees[tree])
     for e in all { if found.is_none() && is_notes_body(ed.deck.package.trees[tree], e) { found = .Some(e) } }
-    let shape = found ?? ed.add_shape_xml(notes, notes_body(all.len() + 100))?.node
+    let shape = found ?? ed.add_shape_xml(notes, notes_body(ed.free_number(tree)?))?.node
     let body = body_of(mut ed.deck.package.trees[tree], shape)?
     write_text(mut ed.deck.package.trees[tree], body, text)?
+    settle_equations(mut ed.deck.package.trees[tree], shape)?
 }
 
 fn notes_body(id: u64) -> str {

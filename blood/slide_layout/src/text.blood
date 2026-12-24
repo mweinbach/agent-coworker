@@ -166,6 +166,7 @@ fn Drawer.push_piece(d: Drawer, block: Block, piece: Piece, at: drawing.Point, m
     } }
     let bullet = ops.len() - first_op
     layout.draw_lines(piece.from, piece.to, at, mut ops)
+    d.texts.all[block.layout].draw_equations(piece.from, piece.to, at, mut ops)
     paragraphs.push(Lines { paragraph: piece.block, from: first_op, to: ops.len(), bullet })
 }
 
@@ -185,11 +186,8 @@ fn Drawer.lay_out_paragraphs(mut d: Drawer, r: slide_files.Reading, body: slide_
 fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, width: Option<f64>, fields: slide_files.Fields, mut counter: slide_files.ListCounter) -> Block needs { drawing_fonts.FontFiles } {
     let scale = props.font_scale
     let para = slide_files.paragraph_props(r, mut d.notes, levels, p)
-    let runs: Vec<drawing_text.TextRun> = []
-    for run in slide_files.read_runs(r, mut d.notes, p, para.run, scale, fields) {
-        runs.push(drawing_text.TextRun { text: run.text.clone(), style: d.text_style(r, run.style) })
-    }
-    if props.is_stacked() { stack_letters(mut runs) }
+    let (runs, equations) = d.runs_of(r, p, para.run, scale, fields)
+    if props.is_stacked() { stack_letters(mut runs, equations) }
     let end = para.run.clone()
     if p.child("endParaRPr") is .Some(own) { end.apply(r, mut d.notes, own) }
     let empty_style = d.text_style(r, end.style(r.chain.scheme, scale))
@@ -218,7 +216,7 @@ fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.El
         right_to_left: para.rtl,
         empty_style,
     }
-    Block { layout: d.set_runs(runs, options), before: distance(para.before, tallest, scale), after: distance(para.after, tallest, scale), bullet }
+    Block { layout: d.set_mixed(runs, equations, options), before: distance(para.before, tallest, scale), after: distance(para.after, tallest, scale), bullet }
 }
 
 fn distance(s: slide_files.Spacing, tallest: f64, scale: f64) -> f64 {
@@ -244,10 +242,15 @@ fn Drawer.text_style(mut d: Drawer, r: slide_files.Reading, s: slide_files.RunSt
     }
 }
 
-/// Puts each letter on a line of its own.
-fn stack_letters(mut runs: Vec<drawing_text.TextRun>) {
+/// Puts each letter and each equation on a line of its own.
+fn stack_letters(mut runs: Vec<drawing_text.TextRun>, equations: [SlideEquation]) {
     let count = runs.len()
     for i in 0..count {
+        // An equation stays whole.
+        if equations.any({ e => e.run == i }) {
+            if i + 1 < count { runs[i].text.push("\n") }
+            continue
+        }
         let out = ""
         for c in runs[i].text.chars() {
             if !out.is_empty() { out.push("\n") }

@@ -36,6 +36,7 @@ fn test_files() -> Files fails { office_files.Error } {
     out.add("photo.png", photo(40.0, 20.0)?)
     out.add("talk.wav", sound())
     out.add("notes.txt", std.bytes.of_str("These are only words."))
+    out.now = NOW.clone()
     out
 }
 
@@ -91,6 +92,22 @@ fn tree_difference(a: office_files.Xml, b: office_files.Xml) -> str {
     }
 }
 
+/// A slide that names comments that it doesn't have. Empty when there is none.
+fn comment_fault(mut ed: Editor) -> str fails { office_files.Error } {
+    for own in ed.deck.slides()? {
+        let tree = ed.deck.package.open_xml(own.part)?
+        let x: view office_files.Xml = ed.deck.package.trees[tree]
+        let named: Vec<str> = []
+        for e in tagged(x, x.root(), "commentRel") { named.push(x.rel_id(e, "id") ?? "") }
+        for link in slide_files.relations_of(ed.deck.package, own.part) {
+            if !link.is("comments") || !link.kind.contains("microsoft.com") { continue }
+            named.retain { id => id != link.id }
+        }
+        if !named.is_empty() { return "${own.part} names comments that aren't there" }
+    }
+    ""
+}
+
 /// What is wrong with the deck: relations that lead nowhere, parts without a type or a link to them, what [[invalid]] finds, and
 /// trees that aren't what a program reads from the saved file. Empty when it is sound.
 fn faults(mut ed: Editor) -> str fails { office_files.Error } {
@@ -110,9 +127,52 @@ fn faults(mut ed: Editor) -> str fails { office_files.Error } {
         if ed.deck.package.type_of(name)?.is_none() { return "$name has no type" }
         if !linked.contains(std.text.lower(name)) { return "nothing links to $name" }
     }
+    let left = leftovers(mut ed)?
+    if left != "" { return left }
+    let unnamed = comment_fault(mut ed)?
+    if unnamed != "" { return unnamed }
     let wrong = invalid(mut ed)?
     if wrong != "" { return wrong }
     stale(mut ed)?
+}
+
+/// Relations that a program finds by their kind alone, so nothing in the part names them. The presentation finds all but its
+/// slides and masters like this.
+priv const FOUND_BY_KIND: [str; 11] = [
+    "slideLayout", "slideMaster", "notesSlide", "notesMaster", "theme", "themeOverride", "comments", "chartStyle", "chartColorStyle", "customXmlProps", "slide",
+]
+
+/// What a file still has though nothing uses it: parts that no way from the start of the package leads to, and relations that
+/// their part doesn't name. Empty when there is nothing.
+fn leftovers(mut ed: Editor) -> str fails { office_files.Error } {
+    let reached: std.BTreeSet<str> = std.BTreeSet.new()
+    let open: Vec<str> = [""]
+    while open.try_pop() is .Some(name) {
+        for own in ed.deck.package.relations(name)? {
+            if !own.is_external && own.path != "" && reached.insert(own.path.clone()) { open.push(own.path.clone()) }
+        }
+    }
+    for name in ed.deck.package.names() {
+        if name.ends_with(".rels") || name == "[Content_Types].xml" { continue }
+        if !reached.contains(name) { return "no way leads to $name" }
+    }
+    for name in reached.to_vec_cloned() {
+        if ed.deck.package.relations(name)?.is_empty() { continue }
+        let tree = ed.deck.package.open_xml(name) catch { office_files.Error { .. } => continue }
+        let is_deck = ed.deck.package.trees[tree].is(ed.deck.package.trees[tree].root(), "presentation")
+        let drawings = named_drawings(mut ed.deck, name)
+        for own in slide_files.relations_of(ed.deck.package, name) {
+            let word = own.word()
+            if uses_link(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), own.id) { continue }
+            let is_fine = if is_deck { !is_one_of(word, ["slide", "slideMaster", "notesMaster", "handoutMaster", "font"]) }
+                else if word == "slide" { ed.deck.package.trees[tree].is(ed.deck.package.trees[tree].root(), "notes") }
+                else if word == "diagramDrawing" { drawings.contains(own.id) }
+                else if word == "vmlDrawing" { ed.deck.package.trees[tree].outer(ed.deck.package.trees[tree].root()).contains(" spid=") }
+                else { is_one_of(word, FOUND_BY_KIND) }
+            if !is_fine { return "$name doesn't name its relation ${own.id} to ${own.path} ($word)" }
+        }
+    }
+    ""
 }
 
 /// What the editor holds that isn't in the saved file. Empty when all is.
@@ -139,7 +199,10 @@ fn stale(mut ed: Editor) -> str fails { office_files.Error } {
 fn edited(mut ed: Editor, operations: str) -> std.json.Value fails { office_files.Error } {
     let old = snapshot(ed)?
     let before = ed.version()
-    let done: Vec<std.json.Value> = provide { drawing_fonts.FontFiles.Nothing } { ed.edit(json_of(operations)?, test_files()?)? }
+    let done: Vec<std.json.Value> = provide { drawing_fonts.FontFiles.Nothing } { ed.edit(json_of(operations)?, test_files()?) catch { office_files.Error { message } => {
+        let _ = dbg(message.clone())
+        fail error(message)
+    } } }
     let after = ed.version()
     let new = snapshot(ed)?
     if !ed.restore(before) { fail error("The state before is gone.") }
@@ -149,7 +212,10 @@ fn edited(mut ed: Editor, operations: str) -> std.json.Value fails { office_file
     let again = differs(new, snapshot(ed)?)
     if again != "" { fail error("Doing it again left something: $again") }
     let wrong = faults(mut ed)?
-    if wrong != "" { fail error(wrong) }
+    if wrong != "" {
+        let _ = dbg(wrong.clone())
+        fail error(wrong)
+    }
     reopen(mut ed)?
     list_value(done)
 }

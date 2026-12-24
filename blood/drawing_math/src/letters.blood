@@ -1,0 +1,162 @@
+// The letters that Unicode has for equations, such as 𝑥 and ℝ, and the letters that they stand for.
+
+namespace drawing_math
+
+/// Letters that Unicode had before the others, and so aren't where they would be: alphabet, letter and place.
+fn odd_letter(alphabet: Alphabet, c: u32) -> Option<u32> {
+    let place: u32 = match alphabet {
+        .Script => match c {
+            'B' => 0x212C
+            'E' => 0x2130
+            'F' => 0x2131
+            'H' => 0x210B
+            'I' => 0x2110
+            'L' => 0x2112
+            'M' => 0x2133
+            'R' => 0x211B
+            'e' => 0x212F
+            'g' => 0x210A
+            'o' => 0x2134
+            _ => 0
+        }
+        .Fraktur => match c { 'C' => 0x212D, 'H' => 0x210C, 'I' => 0x2111, 'R' => 0x211C, 'Z' => 0x2128, _ => 0 }
+        .DoubleStruck => match c { 'C' => 0x2102, 'H' => 0x210D, 'N' => 0x2115, 'P' => 0x2119, 'Q' => 0x211A, 'R' => 0x211D, 'Z' => 0x2124, _ => 0 }
+        .Roman => if c == 'h' { 0x210E } else { 0 }
+        .SansSerif | .Monospace => 0
+    }
+    if place == 0 { .None } else { .Some(place) }
+}
+
+fn is_between(c: u32, first: u32, last: u32) -> bool { c >= first && c <= last }
+
+/// Where the 52 letters of an alphabet start. None for plain ones.
+fn latin_start(alphabet: Alphabet, shape: Shape) -> Option<u32> {
+    let start: u32 = match alphabet {
+        .Roman => match shape { .Plain => 0, .Bold => 0x1D400, .Italic => 0x1D434, .BoldItalic => 0x1D468 }
+        .Script => if is_bold(shape) { 0x1D4D0 } else { 0x1D49C }
+        .Fraktur => if is_bold(shape) { 0x1D56C } else { 0x1D504 }
+        .DoubleStruck => 0x1D538
+        .SansSerif => match shape { .Plain => 0x1D5A0, .Bold => 0x1D5D4, .Italic => 0x1D608, .BoldItalic => 0x1D63C }
+        .Monospace => 0x1D670
+    }
+    if start == 0 { .None } else { .Some(start) }
+}
+
+fn greek_start(alphabet: Alphabet, shape: Shape) -> Option<u32> {
+    let start: u32 = match alphabet {
+        .Roman | .Script | .Fraktur | .DoubleStruck | .Monospace => match shape { .Plain => 0, .Bold => 0x1D6A8, .Italic => 0x1D6E2, .BoldItalic => 0x1D71C }
+        .SansSerif => match shape { .Bold => 0x1D756, .BoldItalic => 0x1D790, .Plain | .Italic => 0 }
+    }
+    if start == 0 { .None } else { .Some(start) }
+}
+
+fn digit_start(alphabet: Alphabet, shape: Shape) -> Option<u32> {
+    let start: u32 = match alphabet {
+        .DoubleStruck => 0x1D7D8
+        .Monospace => 0x1D7F6
+        .SansSerif => if is_bold(shape) { 0x1D7EC } else { 0x1D7E2 }
+        .Roman | .Script | .Fraktur => if is_bold(shape) { 0x1D7CE } else { 0 }
+    }
+    if start == 0 { .None } else { .Some(start) }
+}
+
+fn is_bold(shape: Shape) -> bool { match shape { .Bold | .BoldItalic => true, .Plain | .Italic => false } }
+
+fn is_italic(shape: Shape) -> bool { match shape { .Italic | .BoldItalic => true, .Plain | .Bold => false } }
+
+/// The place of a Greek letter in the alphabets for equations.
+fn greek_place(c: u32) -> Option<u32> {
+    if is_between(c, 0x391, 0x3A9) && c != 0x3A2 { return .Some(c - 0x391) }
+    if is_between(c, 0x3B1, 0x3C9) { return .Some(c - 0x3B1 + 26) }
+    match c {
+        0x3F4 => .Some(17)
+        0x2207 => .Some(25)
+        0x2202 => .Some(51)
+        0x3F5 => .Some(52)
+        0x3D1 => .Some(53)
+        0x3F0 => .Some(54)
+        0x3D5 => .Some(55)
+        0x3F1 => .Some(56)
+        0x3D6 => .Some(57)
+        _ => .None
+    }
+}
+
+fn greek_at(place: u32) -> u32 {
+    if place == 17 { return 0x3F4 }
+    if place < 25 { return 0x391 + place }
+    if place > 25 && place < 51 { return 0x3B1 + place - 26 }
+    match place { 25 => 0x2207, 51 => 0x2202, 52 => 0x3F5, 53 => 0x3D1, 54 => 0x3F0, 55 => 0x3D5, 56 => 0x3F1, _ => 0x3D6 }
+}
+
+/// Whether letters of a kind are slanted when nothing else is said. Capital Greek ones and digits are upright.
+fn leans(c: u32) -> bool {
+    is_between(c, 'a', 'z') || is_between(c, 'A', 'Z') || is_between(c, 0x3B1, 0x3C9) || c == 0x3D1 || c == 0x3D5 || c == 0x3D6 || c == 0x3F0 || c == 0x3F1 || c == 0x3F5 ||
+        c == 0x131 || c == 0x237
+}
+
+/// The character that Unicode has for a letter in some look, or the letter itself.
+fn letter_for(c: u32, letters: Letters) -> u32 {
+    let shape = letters.shape
+    if is_between(c, '0', '9') { return match digit_start(letters.alphabet, shape) { .Some(start) => start + c - '0', .None => c } }
+    if is_between(c, 'A', 'Z') || is_between(c, 'a', 'z') {
+        if odd_letter(letters.alphabet, c) is .Some(odd) { if !is_bold(shape) && (letters.alphabet != .Roman || shape == .Italic) { return odd } }
+        let .Some(start) = latin_start(letters.alphabet, shape) else { return c }
+        return if c <= 'Z' { start + c - 'A' } else { start + c - 'a' + 26 }
+    }
+    if c == 0x131 && letters.alphabet == .Roman && shape == .Italic { return 0x1D6A4 }
+    if c == 0x237 && letters.alphabet == .Roman && shape == .Italic { return 0x1D6A5 }
+    if greek_place(c) is .Some(place) {
+        if !leans(c) && !is_bold(shape) { return c }
+        if greek_start(letters.alphabet, if !leans(c) && shape == .BoldItalic { .Bold } else { shape }) is .Some(start) { return start + place }
+    }
+    c
+}
+
+/// A character for equations as the letter and the look that it stands for.
+@derive(Copy, Eq, Show)
+struct Plain { letter: u32, alphabet: Alphabet, shape: Shape }
+
+/// Where each alphabet of 52 letters starts.
+const LATIN: [(u32, Alphabet, Shape); 13] = [
+    (0x1D400, .Roman, .Bold), (0x1D434, .Roman, .Italic), (0x1D468, .Roman, .BoldItalic), (0x1D49C, .Script, .Plain), (0x1D4D0, .Script, .Bold),
+    (0x1D504, .Fraktur, .Plain), (0x1D538, .DoubleStruck, .Plain), (0x1D56C, .Fraktur, .Bold), (0x1D5A0, .SansSerif, .Plain),
+    (0x1D5D4, .SansSerif, .Bold), (0x1D608, .SansSerif, .Italic), (0x1D63C, .SansSerif, .BoldItalic), (0x1D670, .Monospace, .Plain),
+]
+
+/// And each of 58 Greek ones.
+const GREEK: [(u32, Alphabet, Shape); 5] = [
+    (0x1D6A8, .Roman, .Bold), (0x1D6E2, .Roman, .Italic), (0x1D71C, .Roman, .BoldItalic), (0x1D756, .SansSerif, .Bold), (0x1D790, .SansSerif, .BoldItalic),
+]
+
+const DIGITS: [(u32, Alphabet, Shape); 5] = [
+    (0x1D7CE, .Roman, .Bold), (0x1D7D8, .DoubleStruck, .Plain), (0x1D7E2, .SansSerif, .Plain), (0x1D7EC, .SansSerif, .Bold), (0x1D7F6, .Monospace, .Plain),
+]
+
+/// What a character of the alphabets for equations stands for. None for any other.
+fn plain_of(c: u32) -> Option<Plain> {
+    if is_between(c, 0x2102, 0x2134) { return odd_plain(c) }
+    if !is_between(c, 0x1D400, 0x1D7FF) { return .None }
+    if c == 0x1D6A4 { return .Some(Plain { letter: 0x131, alphabet: .Roman, shape: .Italic }) }
+    if c == 0x1D6A5 { return .Some(Plain { letter: 0x237, alphabet: .Roman, shape: .Italic }) }
+    for (start, alphabet, shape) in LATIN {
+        if is_between(c, start, start + 51) {
+            let place = c - start
+            return .Some(Plain { letter: if place < 26 { 'A' + place } else { 'a' + place - 26 }, alphabet, shape })
+        }
+    }
+    for (start, alphabet, shape) in GREEK { if is_between(c, start, start + 57) { return .Some(Plain { letter: greek_at(c - start), alphabet, shape }) } }
+    for (start, alphabet, shape) in DIGITS { if is_between(c, start, start + 9) { return .Some(Plain { letter: '0' + c - start, alphabet, shape }) } }
+    .None
+}
+
+fn odd_plain(c: u32) -> Option<Plain> {
+    for alphabet in [Alphabet.Script, .Fraktur, .DoubleStruck, .Roman] {
+        for letter in 'A'..=('z') {
+            if odd_letter(alphabet, letter.to_u32()) == .Some(c) {
+                return .Some(Plain { letter: letter.to_u32(), alphabet, shape: if alphabet == .Roman { .Italic } else { .Plain } })
+            }
+        }
+    }
+    .None
+}

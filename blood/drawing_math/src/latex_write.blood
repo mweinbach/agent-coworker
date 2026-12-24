@@ -1,0 +1,467 @@
+// The parts of an equation as LaTeX.
+
+namespace drawing_math
+
+/// An equation in LaTeX, without `$` around it. [[parse_latex]] makes the same equation of it.
+///
+/// What LaTeX has no way to say is left out: the colors and sizes of single letters, brackets that don't grow and the space
+/// between the lines of a matrix.
+pub fn Math.to_latex(m: Math) -> str {
+    let lines: Vec<str> = []
+    let has_marks = false
+    for line in m.lines {
+        lines.push(latex(line.items).trim())
+        for item in line.items { if item is .Mark(.Align) { has_marks = true } }
+    }
+    if lines.len() == 1 && !has_marks { return lines[0].clone() }
+    let name = if has_marks { "aligned" } else { "gathered" }
+    "\\begin{$name}${std.text.join(lines, " \\\\ ")}\\end{$name}"
+}
+
+fn latex(items: [Item]) -> str {
+    let w = LatexWriter {}
+    w.items(items)
+    w.out
+}
+
+struct LatexWriter {
+    out: str = ""
+    /// Whether the last command would take a letter after it for a part of its name.
+    ends_in_name: bool = false
+}
+
+fn LatexWriter.push(mut w: LatexWriter, text: str) {
+    if text == "" { return }
+    if w.ends_in_name && is_letter(text.byte(0)) { w.out.push(" ") }
+    w.out.push(text)
+    w.ends_in_name = false
+}
+
+fn LatexWriter.command(mut w: LatexWriter, name: str) {
+    w.push(name)
+    w.ends_in_name = name.len() > 1 && is_letter(name.byte(name.len() - 1))
+}
+
+fn LatexWriter.group(mut w: LatexWriter, items: [Item]) { w.push("{${latex(items)}}") }
+
+fn LatexWriter.items(mut w: LatexWriter, items: [Item]) { for item in items { w.item(item) } }
+
+/// A part that scripts belong to: one letter as it is, and more in braces.
+fn LatexWriter.base(mut w: LatexWriter, items: [Item]) {
+    if items.len == 1 {
+        let is_single = match items[0] {
+            .Run(run) => only_char(run.text) != 0 && !run.letters.is_text
+            .Fence(_) | .Accent(_) | .Root(_) | .Matrix(_) => true
+            _ => false
+        }
+        if is_single {
+            w.items(items)
+            return
+        }
+    }
+    w.group(items)
+}
+
+/// The scripts of a part. A single letter needs no braces, but has them all the same, as most write it so.
+fn LatexWriter.scripts(mut w: LatexWriter, below: Option<Vec<Item>>, above: Option<Vec<Item>>) {
+    if below is .Some(items) {
+        w.push("_")
+        w.script(items)
+    }
+    if above is .Some(items) {
+        let text = latex(items)
+        if text == "'" || text == "''" || text == "'''" { w.push(text) } else {
+            w.push("^")
+            w.script(items)
+        }
+    }
+}
+
+fn LatexWriter.script(mut w: LatexWriter, items: [Item]) {
+    let text = latex(items)
+    if text.len() == 1 { w.push(text) } else { w.push("{$text}") }
+}
+
+fn LatexWriter.item(mut w: LatexWriter, item: Item) {
+    match item {
+        .Run(run) => w.run(run)
+        .Fraction(f) => match f.kind {
+            .Bar => {
+                w.push("\\frac")
+                w.group(f.top)
+                w.group(f.bottom)
+            }
+            .Skewed => {
+                w.push("\\sfrac")
+                w.group(f.top)
+                w.group(f.bottom)
+            }
+            .Linear => {
+                w.group(f.top)
+                w.push("/")
+                w.group(f.bottom)
+            }
+            .NoBar => w.push("{${latex(f.top)} \\atop ${latex(f.bottom)}}")
+        }
+        .Scripts(o) => {
+            if o.side == .Before {
+                w.push("\\prescript")
+                w.group(o.above ?? [])
+                w.group(o.below ?? [])
+                w.group(o.base)
+            } else {
+                w.base(o.base)
+                w.scripts(o.below, o.above)
+            }
+        }
+        .Root(o) => {
+            w.push("\\sqrt")
+            if !o.degree.is_empty() { w.push("[${latex(o.degree)}]") }
+            w.group(o.inner)
+        }
+        .Nary(n) => {
+            let c = first_char(n.sign)
+            let name = sign_name(c)
+            if name is .Some(own) { if sign_kind(c) == .Operator { w.command(own) } else { w.push("\\mathop{${sign_text(c)}}") } } else if n.sign != "" { w.push("\\mathop{${n.sign}}") }
+            if n.below.is_some() || n.above.is_some() {
+                let usual: LimitPlace = if is_integral(c) { .Side } else { .UnderOver }
+                if n.limits is .Some(place) { if place != usual && name.is_some() { w.command(if place == .UnderOver { "\\limits" } else { "\\nolimits" }) } }
+            }
+            w.scripts(n.below, n.above)
+            w.operand(n.inner, .Sign)
+        }
+        .Fence(f) => w.fence(f)
+        .Matrix(m) => w.matrix(m, "matrix")
+        .Stack(o) => {
+            let rows = [latex(row) for row in o.rows]
+            w.push("\\begin{aligned}${std.text.join(rows, " \\\\ ")}\\end{aligned}")
+        }
+        .Accent(a) => w.accent(a)
+        .Bar(b) => {
+            w.push(if b.side == .Above { "\\overline" } else { "\\underline" })
+            w.group(b.inner)
+        }
+        .Boxed(b) => {
+            if b.is_operator {
+                w.push("\\mathrel")
+                w.group(b.inner)
+            } else { w.items(b.inner) }
+        }
+        .Frame(f) => {
+            let l = f.lines
+            if l.top || l.bottom || l.left || l.right { w.push("\\boxed{") }
+            let ends: u64 = if l.top || l.bottom || l.left || l.right { 1 } else { 0 }
+            if l.rising && l.falling { w.push("\\xcancel{") } else if l.rising { w.push("\\cancel{") } else if l.falling { w.push("\\bcancel{") }
+            if l.rising || l.falling { ends += 1 }
+            if l.across {
+                w.push("\\sout{")
+                ends += 1
+            }
+            w.items(f.inner)
+            for _ in 0..ends { w.push("}") }
+        }
+        .Function(f) => {
+            w.function_name(f.name)
+            w.operand(f.inner, .Function)
+        }
+        .Limit(l) => {
+            if l.base.len() == 1 {
+                if l.base[0] is .Run(run) { if limit_name(run) is .Some(name) {
+                    w.command(name)
+                    w.push(if l.side == .Above { "^" } else { "_" })
+                    w.group(l.limit)
+                    return
+                } }
+                if l.base[0] is .Group(g) { if group_name(g).is_some() {
+                    w.items(l.base)
+                    w.push(if l.side == .Above { "^" } else { "_" })
+                    w.group(l.limit)
+                    return
+                } }
+            }
+            w.push(if l.side == .Above { "\\overset" } else { "\\underset" })
+            w.group(l.limit)
+            w.group(l.base)
+        }
+        .Group(g) => {
+            if group_name(g) is .Some(name) { w.push(name) } else {
+                if g.side == .Below && g.at == .Bottom || g.side == .Above && g.at != .Bottom {
+                    for (name, sign) in TEXT_ARROWS { if sign == g.sign {
+                        w.push("\\$name")
+                        if g.side == .Above { w.push("[${latex(g.inner)}]{}") } else { w.group(g.inner) }
+                        return
+                    } }
+                }
+                w.push(if g.side == .Above { "\\overset{" } else { "\\underset{" })
+                w.push("${sign_text(first_char(g.sign))}}")
+            }
+            w.group(g.inner)
+        }
+        .Phantom(p) => {
+            if p.is_shown {
+                if p.no_height || p.no_depth || p.no_width { w.push("\\smash") }
+            } else { w.push(if p.no_width { "\\vphantom" } else if p.no_height || p.no_depth { "\\hphantom" } else { "\\phantom" }) }
+            w.group(p.inner)
+        }
+        .Sized(o) => if o.steps < 0 { w.push("{${if o.steps == -1 { "\\scriptstyle" } else { "\\scriptscriptstyle" }} ${latex(o.inner)}}") } else { w.items(o.inner) }
+        .Mark(m) => w.push(match m { .Align => " & ", .Break => " \\\\ " })
+    }
+}
+
+/// What a sign or a function is applied to. Braces keep it together when a sign that adds or compares is in it.
+fn LatexWriter.operand(mut w: LatexWriter, items: [Item], before: Before) {
+    if items.len == 0 { return }
+    let text = latex(items)
+    let again = Parser { text: text.clone(), at: 0 }
+    let is_whole = try {
+        let _ = again.operand(Letters {}, before)?
+        again.token() == .Done
+    } catch { Error { .. } => false }
+    if is_whole {
+        if !w.ends_in_name || !is_letter(text.byte(0)) { if w.out != "" && text.byte(0) != '(' && !text.starts_with("\\left") { w.push(" ") } }
+        w.push(text)
+    } else { w.push("{$text}") }
+}
+
+fn LatexWriter.run(mut w: LatexWriter, run: MathRun) {
+    let l = run.letters
+    if l.is_text {
+        let name = match l.shape { .Plain => "\\text", .Italic => "\\text", .Bold | .BoldItalic => "\\textbf" }
+        w.push("$name{${escaped_text(run.text)}}")
+        return
+    }
+    // Upright names that LaTeX knows.
+    if l.shape == .Plain && l.alphabet == .Roman { if known_function(run.text) is .Some(name) {
+        w.command(name)
+        return
+    } }
+    let open: Option<(Alphabet, Shape)> = .None
+    let part = ""
+    for c in run.text.chars() {
+        let code: u32 = c
+        let (letter, alphabet, shape) = match plain_of(code) { .Some(p) => (p.letter, p.alphabet, p.shape), .None => (code, l.alphabet, l.shape) }
+        // Digits and signs look the same in most alphabets.
+        let is_plain = !is_ascii_letter(letter) && greek_place(letter).is_none() && !(is_between(letter, '0', '9') && (alphabet != .Roman || is_bold(shape)))
+        let kind: Option<(Alphabet, Shape)> = if is_plain || alphabet == .Roman && shape == .Italic || alphabet == .Roman && shape == .Plain && greek_place(letter).is_some() { .None } else { .Some((alphabet, shape)) }
+        if kind != open {
+            w.close_letters(open, part)
+            part = ""
+            open = kind
+        }
+        if open.is_some() { part.push(sign_text(letter)) } else { w.sign(letter) }
+    }
+    w.close_letters(open, part)
+}
+
+fn LatexWriter.close_letters(mut w: LatexWriter, open: Option<(Alphabet, Shape)>, part: str) {
+    let .Some(found) = open else { return }
+    let (alphabet, shape) = found
+    let name = match alphabet {
+        .Roman => match shape { .Bold => "\\mathbf", .BoldItalic => "\\boldsymbol", .Plain | .Italic => "\\mathrm" }
+        .Script => "\\mathcal"
+        .Fraktur => "\\mathfrak"
+        .DoubleStruck => "\\mathbb"
+        .SansSerif => "\\mathsf"
+        .Monospace => "\\mathtt"
+    }
+    if is_bold(shape) && alphabet != .Roman { w.push("\\boldsymbol{$name{$part}}") } else { w.push("$name{$part}") }
+}
+
+fn LatexWriter.sign(mut w: LatexWriter, c: u32) {
+    if is_silent(c) { return }
+    let text = sign_text(c)
+    if text.starts_with("\\") { w.command(text) } else { w.push(text) }
+}
+
+/// A character in LaTeX.
+fn sign_text(c: u32) -> str {
+    match c {
+        '\\' => return "\\backslash "
+        '{' => return "\\{"
+        '}' => return "\\}"
+        '#' => return "\\#"
+        '$' => return "\\$$"
+        '%' => return "\\%"
+        '&' => return "\\&"
+        '_' => return "\\_"
+        '^' => return "\\hat{}"
+        '~' => return "\\sim "
+        0x2212 => return "-"
+        0x2217 => return "*"
+        0x2032 => return "'"
+        0x2033 => return "''"
+        0x2034 => return "'''"
+        0x2016 => return "\\|"
+        0x2003 => return "\\quad "
+        0x2002 => return "\\enspace "
+        0x2009 | 0x2006 | 0x200A | 0x202F => return "\\,"
+        0x205F | 0x2004 => return "\\:"
+        0x2005 => return "\\;"
+        ' ' | 0xA0 => return "\\ "
+        _ => {}
+    }
+    if c < 0x80 { return text_of(c) }
+    match sign_name(c) { .Some(name) => name, .None => text_of(c) }
+}
+
+fn escaped_text(text: str) -> str {
+    text.replace("\\", " ").replace("{", "\\{").replace("}", "\\}").replace("$$", "\\$$").replace("%", "\\%").replace("&", "\\&").replace("#", "\\#").replace("_", "\\_")
+}
+
+fn known_function(text: str) -> Option<str> {
+    let plain = text.trim()
+    for (name, shown, _) in FUNCTIONS { if shown == plain && name != "sgn" && name != "tr" { return .Some("\\$name") } }
+    .None
+}
+
+/// The name of a function whose limits LaTeX puts below it.
+fn limit_name(run: MathRun) -> Option<str> {
+    for (name, shown, place) in FUNCTIONS { if shown == run.text.trim() && place == .UnderOver { return .Some("\\$name") } }
+    .None
+}
+
+fn group_name(g: Group) -> Option<str> {
+    for (name, sign, side) in GROUPS { if sign == g.sign && side == g.side { return .Some("\\$name") } }
+    .None
+}
+
+/// The name of a function, which may have limits or an exponent.
+fn LatexWriter.function_name(mut w: LatexWriter, items: [Item]) {
+    if items.len == 1 {
+        match items[0] {
+            .Run(run) => {
+                if known_function(run.text) is .Some(name) {
+                    w.command(name)
+                    return
+                }
+                w.push("\\operatorname{${name_text(run.text)}}")
+                return
+            }
+            .Limit(l) if l.side == .Below => {
+                if l.base.len() == 1 { if l.base[0] is .Run(run) { if limit_name(run).is_none() {
+                    w.push("\\operatorname*{${name_text(run.text)}}_")
+                    w.group(l.limit)
+                    return
+                } } }
+                w.items(items)
+                return
+            }
+            .Scripts(o) if o.side == .After => {
+                w.function_name(o.base)
+                w.scripts(o.below, o.above)
+                return
+            }
+            _ => {}
+        }
+    }
+    w.push("\\operatorname")
+    w.group(items)
+}
+
+fn name_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(sign_text(c)) }
+    out
+}
+
+/// A bracket after `\left` and so on.
+fn bracket_text(sign: str) -> str {
+    match sign {
+        "" => "."
+        "{" => "\\{"
+        "}" => "\\}"
+        "‖" | "∥" => "\\|"
+        "∣" => "|"
+        "\\" => "\\backslash "
+        _ => match sign_name(first_char(sign)) { .Some(name) => "$name ", .None => sign.clone() }
+    }
+}
+
+fn LatexWriter.fence(mut w: LatexWriter, f: Fence) {
+    if f.parts.len() == 1 { if f.parts[0].len() == 1 {
+        if f.parts[0][0] is .Matrix(m) {
+            let name = match "${f.open}${f.close}" {
+                "()" => "pmatrix"
+                "[]" => "bmatrix"
+                "{}" => "Bmatrix"
+                "||" => "vmatrix"
+                "‖‖" => "Vmatrix"
+                "{" => if f.open == "{" && m.places.len() > 0 && m.is_left() { "cases" } else { "" }
+                _ => ""
+            }
+            if name != "" {
+                w.matrix(m, name)
+                return
+            }
+        }
+        if f.parts[0][0] is .Fraction(b) { if b.kind == .NoBar && f.open == "(" && f.close == ")" {
+            w.push("\\binom")
+            w.group(b.top)
+            w.group(b.bottom)
+            return
+        } }
+    } }
+    w.push("\\left")
+    w.push(bracket_text(f.open))
+    let is_first = true
+    for part in f.parts {
+        if !is_first { w.push("\\middle${bracket_text(f.separator)}") }
+        is_first = false
+        w.items(part)
+    }
+    w.push("\\right")
+    w.push(bracket_text(f.close))
+}
+
+fn Matrix.is_left(m: Matrix) -> bool {
+    for p in m.places { if p != .Left { return false } }
+    true
+}
+
+fn LatexWriter.matrix(mut w: LatexWriter, m: Matrix, name: str) {
+    let rows: Vec<str> = []
+    let columns: u64 = 0
+    for row in m.rows {
+        columns = std.num.max(columns, row.len())
+        rows.push(std.text.join([latex(cell) for cell in row], " & "))
+    }
+    let is_centered = true
+    for p in m.places { if p != .Center { is_centered = false } }
+    let inner = std.text.join(rows, " \\\\ ")
+    if is_centered || name == "cases" || name != "matrix" && columns <= 1 {
+        w.push("\\begin{$name}$inner\\end{$name}")
+        return
+    }
+    let places = ""
+    for i in 0..columns { places.push(match m.places.get_cloned(i) ?? m.places[m.places.len() - 1] { .Left => "l", .Center => "c", .Right => "r" }) }
+    let table = "\\begin{array}{$places}$inner\\end{array}"
+    let brackets = match name { "pmatrix" => ("(", ")"), "bmatrix" => ("[", "]"), "Bmatrix" => ("\\{", "\\}"), "vmatrix" => ("|", "|"), "Vmatrix" => ("\\|", "\\|"), _ => ("", "") }
+    if brackets.0 == "" { w.push(table) } else { w.push("\\left${brackets.0}$table\\right${brackets.1}") }
+}
+
+fn LatexWriter.accent(mut w: LatexWriter, a: Accent) {
+    let is_wide = match a.inner.get_view(0) { .Some(first) => a.inner.len() > 1 || (if first is .Run(run) { only_char(run.text) == 0 } else { true }), .None => false }
+    let name = match as_accent(first_char(a.sign)) {
+        0x302 => if is_wide { "\\widehat" } else { "\\hat" }
+        0x303 => if is_wide { "\\widetilde" } else { "\\tilde" }
+        0x304 | 0x305 => if is_wide { "\\overline" } else { "\\bar" }
+        0x20D7 => if is_wide { "\\overrightarrow" } else { "\\vec" }
+        0x20D6 => "\\overleftarrow"
+        0x20E1 => "\\overleftrightarrow"
+        0x20EF => "\\underrightarrow"
+        0x20EE => "\\underleftarrow"
+        0x307 => "\\dot"
+        0x308 => "\\ddot"
+        0x20DB => "\\dddot"
+        0x20DC => "\\ddddot"
+        0x30C => "\\check"
+        0x306 => "\\breve"
+        0x301 => "\\acute"
+        0x300 => "\\grave"
+        0x30A => "\\mathring"
+        0x332 | 0x331 => "\\underline"
+        _ => ""
+    }
+    if name == "" { w.push("\\overset{${a.sign}}") } else { w.push(name) }
+    w.group(a.inner)
+}

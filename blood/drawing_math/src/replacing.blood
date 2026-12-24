@@ -1,0 +1,121 @@
+// Replacing letters in an equation that stays as it is otherwise.
+
+namespace drawing_math
+
+@derive(Copy, Eq, Show)
+pub enum Case { Same, Any }
+
+/// One character of a row of runs: the run and the place where it is, and what it stands for.
+@derive(Copy)
+struct Letter { run: u64, from: u64, to: u64, plain: u32, own: u32 }
+
+/// Replaces text in the equations at or below an element, and tells how often. `x` as someone types it is also found where the
+/// file has the 𝑥 that Unicode has for equations, and a hyphen where it has a minus. The new letters look like the first of the
+/// old ones. Only what stands in one row is found: in `(a+b)/2` that is `a+b`, but not `b/2`.
+pub fn replace_letters(mut x: office_files.Xml, node: office_files.NodeId, find: str, with: str, case: Case) -> u64 {
+    let wanted = [small_letter(plain_letter(c), case) for c in find.chars()]
+    if wanted.is_empty() { return 0 }
+    let count: u64 = 0
+    let row: Vec<office_files.NodeId> = []
+    let next: Option<office_files.NodeId> = .Some(node)
+    while next is .Some(e) {
+        // A row starts with a run that has none before it.
+        if x.is_element(e) && words_of(x, e).is_some() {
+            row.push(e)
+            let after = x.next_element(e)
+            let goes_on = if after is .Some(other) { words_of(x, other).is_some() } else { false }
+            if !goes_on {
+                count += replace_in_row(mut x, row, wanted, with, case)
+                row.clear()
+            }
+        }
+        next = x.next_inside(node, e)
+    }
+    count
+}
+
+/// The element with the text of a run, in the names of Word and of PowerPoint.
+fn words_of(x: office_files.Xml, run: office_files.NodeId) -> Option<office_files.NodeId> {
+    if x.local(run) != "r" { return .None }
+    for e in x.elements(run) { if x.local(e) == "t" { return .Some(e) } }
+    .None
+}
+
+/// Whether an equation has a text in one of its rows.
+pub fn has_letters(x: office_files.Xml, node: office_files.NodeId, find: str, case: Case) -> bool {
+    let copy = office_files.Xml.parse(x.outer(node), .Word) catch { office_files.Error { .. } => return false }
+    replace_letters(mut copy, copy.root(), find, find, case) > 0
+}
+
+fn plain_letter(c: u32) -> u32 {
+    if c == 0x2212 { return '-' }
+    if plain_of(c) is .Some(own) { own.letter } else { c }
+}
+
+fn small_letter(c: u32, case: Case) -> u32 {
+    if case == .Same { return c }
+    let text = ""
+    push_char(mut text, c)
+    std.text.decode_char(std.text.lower(text), 0).c
+}
+
+fn letters_of(x: office_files.Xml, row: [office_files.NodeId], case: Case) -> Vec<Letter> {
+    let out: Vec<Letter> = []
+    for i in 0..row.len {
+        let .Some(t) = words_of(x, row[i]) else { continue }
+        let text = x.text(t)
+        let place: u64 = 0
+        while place < text.len() {
+            let own = std.text.decode_char(text, place)
+            out.push(Letter { run: i, from: place, to: place + own.len, plain: small_letter(plain_letter(own.c), case), own: own.c })
+            place += own.len
+        }
+    }
+    out
+}
+
+fn replace_in_row(mut x: office_files.Xml, row: [office_files.NodeId], wanted: Vec<u32>, with: str, case: Case) -> u64 {
+    let all = letters_of(x, row, case)
+    if all.len() < wanted.len() { return 0 }
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i + wanted.len() <= all.len() {
+        let is_same = for j in 0..wanted.len() { if all[i + j].plain != wanted[j] { break false } } else { true }
+        if is_same {
+            starts.push(i)
+            i += wanted.len()
+        } else { i += 1 }
+    }
+    if starts.is_empty() { return 0 }
+    let texts: Vec<str> = Vec.filled(row.len, "")
+    let next: u64 = 0
+    let place: u64 = 0
+    while place < all.len() {
+        if next < starts.len() { if starts[next] == place {
+            texts[all[place].run].push(alike(with, all[place].own))
+            place += wanted.len()
+            next += 1
+            continue
+        } }
+        push_char(mut texts[all[place].run], all[place].own)
+        place += 1
+    }
+    for r in 0..row.len {
+        let .Some(t) = words_of(x, row[r]) else { continue }
+        if x.text(t) == texts[r] { continue }
+        // A run that lost all of its letters goes, and leaves an empty place when it was the only one.
+        if texts[r] == "" { x.detach(row[r]) } else { x.set_text(t, texts[r]) }
+    }
+    starts.len()
+}
+
+/// A text in the look that a character has: `ab` is 𝑎𝑏 after 𝑥.
+fn alike(text: str, old: u32) -> str {
+    let look = plain_of(old)
+    let out = ""
+    for c in text.chars() {
+        let own: u32 = if old == 0x2212 && c == '-' { 0x2212 } else if look is .Some(like) { letter_for(c, Letters { alphabet: like.alphabet, shape: like.shape }) } else { c }
+        push_char(mut out, own)
+    }
+    out
+}

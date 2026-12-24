@@ -1,0 +1,238 @@
+/// Equations in the text of shapes, which models read and write as LaTeX.
+///
+/// PowerPoint has an equation as Office Math in a `a14:m`, which older programs don't know. So a shape with one is there twice:
+/// as it is, and for those programs with something else instead. PowerPoint puts a picture there, and here it is the equation
+/// as text, such as `(a+b)/2`, because a picture would show the old one after a change.
+namespace slide_edit
+
+priv const DRAWING_2010: str = "http://schemas.microsoft.com/office/drawing/2010/main"
+const VERSIONS: str = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+fn read_latex(text: str) -> drawing_math.Math fails { office_files.Error } {
+    let math = drawing_math.parse_latex(text) catch { drawing_math.Error { message } => fail error("This equation can't be read as LaTeX. $message") }
+    if math.is_empty() { fail error("The equation is empty.") }
+    math
+}
+
+/// How the parts of an equation look, from the properties of a run. The letters have a font of their own, and slant by their kind.
+fn math_look(x: office_files.Xml, own: office_files.NodeId) -> drawing_math.XmlLook {
+    let look = drawing_math.XmlLook { flavor: .Slide }
+    for a in x.attrs(own) { if is_one_of(a.name, ["lang", "altLang", "sz"]) { look.attributes.push(" ${a.name}=\"${quoted(a.value)}\"") } }
+    for e in x.elements(own) {
+        if x.is(e, "ln") || is_one_of(x.local(e).to_owned(), FILLS) || is_one_of(x.local(e).to_owned(), ["effectLst", "effectDag", "highlight"]) { look.before_font.push(x.outer(e)) }
+    }
+    look
+}
+
+/// A new equation for a paragraph, which stands nowhere yet.
+fn new_equation(mut x: office_files.Xml, math: drawing_math.Math, look: drawing_math.XmlLook) -> office_files.NodeId fails { office_files.Error } {
+    x.fragment("<a14:m xmlns:a14=\"$DRAWING_2010\">${math.to_xml(look)}</a14:m>")?
+}
+
+fn math_at(x: office_files.Xml, node: office_files.NodeId) -> Option<drawing_math.Math> { slide_files.equation_in(at(x, node)) }
+
+/// The equations in the text at or below an element, in their order. Of several versions of a text it is the first.
+fn equations_in(x: office_files.Xml, top: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for p in tagged(x, top, "p") { for e in x.elements(p) { if (x.is(e, "m") || x.is(e, "AlternateContent")) && math_at(x, e).is_some() { out.push(e) } } }
+    out
+}
+
+/// The properties of the text of an equation. Those of Office Math have the same name.
+fn equation_looks(x: office_files.Xml, equation: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for e in tagged(x, equation, "rPr") {
+        let .Some(parent) = x.parent(e) else { continue }
+        let is_letters = x.is(parent, "r") && prefix_in(x.full_name(parent).to_owned()) == prefix_in(x.full_name(e).to_owned())
+        if !is_letters || x.is(parent, "ctrlPr") { out.push(e) }
+    }
+    out
+}
+
+/// Gives the letters of the equations of a paragraph a size, a color and a highlight. The rest says what letters mean there.
+fn format_equations(mut x: office_files.Xml, p: office_files.NodeId, format: RunFormat) fails { office_files.Error } {
+    let own = RunFormat { size: format.size, color: format.color.clone(), highlight: format.highlight.clone() }
+    if own.is_empty() { return }
+    for e in equations_in(x, p) { for look in equation_looks(x, e) { own.write(mut x, look)? } }
+}
+
+/// Puts text in the place of the equations of a shape, for programs that don't know them.
+fn write_equations_out(mut x: office_files.Xml, top: office_files.NodeId) fails { office_files.Error } {
+    for e in equations_in(x, top) {
+        let .Some(math) = math_at(x, e) else { continue }
+        let run = x.element("a:r")
+        let looks = equation_looks(x, e)
+        if !looks.is_empty() {
+            let own = x.clone_subtree(looks[0])?
+            x.rename(own, "a:rPr")
+            for name in ["b", "i"] { x.remove_attr(own, name) }
+            x.remove_all(own, ["latin", "ea", "cs", "sym"])
+            x.append(run, own)
+        }
+        let t = x.element("a:t")
+        x.set_text(t, math.to_text().replace("\n", " "))
+        x.append(run, t)
+        x.replace(e, run)
+    }
+}
+
+/// Makes the two versions right that a shape with equations has, after its text changed. A shape that lost its last equation is
+/// there once again.
+fn settle_equations(mut x: office_files.Xml, node: office_files.NodeId) fails { office_files.Error } {
+    let has_any = !equations_in(x, node).is_empty()
+    let block: Option<office_files.NodeId> = .None
+    if x.parent(node) is .Some(branch) {
+        if x.is(branch, "Fallback") { return }
+        if x.is(branch, "Choice") {
+            block = x.parent(branch)
+            // What the versions are for otherwise isn't known, so they stay.
+            let needs = x.attr(branch, "Requires") ?? ""
+            if !has_any && needs != "a14" { return }
+            if has_any && !(" $needs ").contains(" a14 ") {
+                x.set_attr(branch, "xmlns:a14", DRAWING_2010)
+                x.set_attr(branch, "Requires", "$needs a14".trim())
+            }
+        }
+    }
+    if !has_any {
+        if block is .Some(own) { if x.elements(x.parent(node) ?? own).len() == 1 {
+            keep_names(mut x, node, node, false)
+            x.replace(own, node)
+        } }
+        return
+    }
+    let own: office_files.NodeId = match block {
+        .Some(old) => {
+            for e in x.all(old, "Fallback") { x.detach(e) }
+            old
+        }
+        .None => {
+            let new = x.fragment("<mc:AlternateContent xmlns:mc=\"$VERSIONS\"><mc:Choice xmlns:a14=\"$DRAWING_2010\" Requires=\"a14\"/></mc:AlternateContent>")?
+            x.insert_before(node, new)
+            x.append(x.child(new, "Choice") ?? new, node)
+            new
+        }
+    }
+    let prefix = prefix_in(x.full_name(own).to_owned())
+    let other = x.element(if prefix == "" { "Fallback" } else { "$prefix:Fallback" })
+    let copy = x.clone_subtree(node)?
+    x.append(other, copy)
+    x.append(own, other)
+    write_equations_out(mut x, copy)?
+}
+
+/// Reads a text with equations between dollar signs, as `slides_read` shows it: `$$x^2$$` in a line, `$$$$x^2$$$$` for one of its own, and
+/// `\$$` for a dollar sign. One that has no partner is only that, as in `$$5 and $$10`.
+fn split_equations(mut text: Vec<NewParagraph>) fails { office_files.Error } {
+    for p in mut text {
+        let out: Vec<NewPiece> = []
+        let old = std.mem.replace(mut p.pieces, [])
+        for piece in old { if piece.math.is_some() { out.push(piece.clone()) } else { split_piece(piece, mut out)? } }
+        let is_alone = !(out.any { own => own.math.is_none() && own.text.trim() != "" })
+        for own in mut out { if !is_alone { if own.math is .Some(math) {
+            let inline = math.clone()
+            inline.is_display = false
+            own.math = .Some(inline)
+        } } }
+        p.pieces = out
+    }
+}
+
+fn split_piece(piece: NewPiece, mut out: Vec<NewPiece>) fails { office_files.Error } {
+    let text = piece.text
+    let words = ""
+    let place: u64 = 0
+    while place < text.len() {
+        if text[place..].starts_with("\\$$") {
+            words.push("$$")
+            place += 2
+            continue
+        }
+        if text.byte(place) != '$' {
+            let next = place + 1
+            while next < text.len() { if text.byte(next) == '$' || text.byte(next) == '\\' { break } else { next += 1 } }
+            words.push(text[place..next])
+            place = next
+            continue
+        }
+        let mark: u64 = if text[place..].starts_with("$$$$") { 2 } else { 1 }
+        let .Some(end) = closing_mark(text, place + mark, mark) else {
+            words.push(text[place..place + mark])
+            place += mark
+            continue
+        }
+        if words != "" { out.push(NewPiece { text: std.mem.replace(mut words, ""), format: piece.format.clone() }) }
+        let source = text[place + mark..end].clone()
+        let math = read_latex(source)?
+        math.is_display = mark == 2
+        out.push(NewPiece { text: source, format: piece.format.clone(), math: .Some(math) })
+        place = end + mark
+    }
+    if words != "" || out.is_empty() { out.push(NewPiece { text: words, format: piece.format.clone() }) }
+}
+
+fn is_gap(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// The end of an equation that starts at a place. In a line there is no space at its start and end, and no digit after it.
+fn closing_mark(text: str, from: u64, mark: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    if mark == 1 && is_gap(text.byte(from)) { return .None }
+    let place = from
+    while place < text.len() {
+        if text.byte(place) == '\\' {
+            place += 2
+            continue
+        }
+        if text.byte(place) == '$' && place > from {
+            if mark == 2 { if text[place..].starts_with("$$$$") { return .Some(place) } } else {
+                let is_money = if place + 1 < text.len() { std.text.is_ascii_digit(text.byte(place + 1)) } else { false }
+                if !is_money && !is_gap(text.byte(place - 1)) { return .Some(place) }
+                return .None
+            }
+        }
+        place += 1
+    }
+    .None
+}
+
+/// Makes the versions of a shape with equations right after a change.
+fn Editor.settle(mut ed: Editor, spot: Spot) fails { office_files.Error } {
+    let _ = ed.edited(spot.part)?
+    settle_equations(mut ed.deck.package.trees[spot.tree], spot.node)?
+}
+
+/// Adds a text box with an equation of its own.
+fn Editor.add_equation(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let latex = a.need_text("latex")?
+    let text = Answer {}.text("equation", latex).value()
+    let own = Answer {}.with("text", list_value([text]))
+    match map { .Object { keys, values } => { for i in 0..keys.len() { if keys.get(i) != "latex" { own.put(keys.get(i), values.get(i).clone()) } } }, _ => {} }
+    if a.has("text") { fail error("'text' does not go with 'latex'. For words and equations in one text use add_text_box with 'runs'.") }
+    ed.add_text_box(own.value(), mut a, files)?
+}
+
+/// Changes an equation in a text, and leaves its look and the words around it.
+fn Editor.set_equation(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let math = read_latex(a.need_text("latex")?)?
+    let wanted = a.count("equation")?
+    let tree = ed.edited(spot.part)?
+    let all = equations_in(ed.deck.package.trees[tree], spot.node)
+    if all.is_empty() { fail error("This shape has no equation. Use add_equation, or set_text with a run such as {\"equation\": \"x^2\"}.") }
+    if wanted.is_none() && all.len() > 1 { fail error("This shape has ${all.len()} equations. Say which one with 'equation', counting from 1.") }
+    let index = wanted ?? 1
+    if index == 0 || index > all.len() { fail error("There is no equation $index. This shape has ${all.len()}.") }
+    let old = all[index - 1]
+    let looks = equation_looks(ed.deck.package.trees[tree], old)
+    let look = if looks.is_empty() { drawing_math.XmlLook { flavor: .Slide } } else { math_look(ed.deck.package.trees[tree], looks[0]) }
+    let was = ""
+    if math_at(ed.deck.package.trees[tree], old) is .Some(before) {
+        math.is_display = before.is_display
+        was = before.to_latex()
+    }
+    let new = new_equation(mut ed.deck.package.trees[tree], math, look)?
+    ed.deck.package.trees[tree].replace(old, new)
+    ed.settle(spot)?
+    ed.refit(spot)
+    ed.placed(spot)?.text("latex", math.to_latex()).text("before", was)
+}

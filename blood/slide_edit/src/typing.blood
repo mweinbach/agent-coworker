@@ -272,6 +272,7 @@ fn Editor.type_words(mut ed: Editor, slide: str, of: slide_files.WordsOf, text: 
     retype_body(mut ed.deck.package.trees[tree], body, text, sources)?
     ed.share_words(spot, of, body)
     ed.fit_text()
+    ed.drop_unnamed()?
 }
 
 /// Formats a part of the words of a shape or of a cell, with the fields of `format_text`. Changes nothing when it fails.
@@ -299,4 +300,5 @@ fn Editor.look_words(mut ed: Editor, slide: str, of: slide_files.WordsOf, span: 
     format_span(mut ed.deck.package.trees[tree], body, span, run, paragraph)?
     ed.share_words(spot, of, body)
     ed.fit_text()
+    ed.drop_unnamed()?
 }

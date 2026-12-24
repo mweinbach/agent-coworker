@@ -1,0 +1,117 @@
+namespace presentations
+
+/// What a slide or design of a file is told as.
+fn told_of(bytes: [u8], slides: str) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let all = read_file(mut fonts, bytes, ReadRequest { slides: .Some(slides.clone()) }, TODAY, quiet())?
+    item(field(all, "slides"), 0)
+}
+
+/// Changes a file, and gives the new one with the answer.
+fn change_file(bytes: [u8], operations: str) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let files = test_files()?
+    files.now = NOW
+    files.author = "Ada"
+    edit_file(mut fonts, bytes, "a.pptx", json_of(operations)?, files, quiet())?
+}
+
+/// The shape of a slide whose field has this value.
+fn shape_with(slide: std.json.Value, name: str, value: str) -> std.json.Value {
+    let shapes = field(slide, "shapes")
+    for i in 0..shapes.len() { if told(item(shapes, i), name) == value { return item(shapes, i) } }
+    .Null
+}
+
+const TWO: str = "[{ 'title': 'A', 'body': ['x'] }, { 'title': 'B', 'body': ['y'] }]"
+
+test "sections and comments are told" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let new = change_file(made("a.pptx", TWO)?, "[{ 'op': 'add_section', 'name': 'End', 'slide': 2 }, { 'op': 'add_comment', 'slide': 2, 'text': 'Why?' }, { 'op': 'reply_comment', 'slide': 2, 'comment': '1', 'text': 'Because' }]")?
+        let outline = read_file(mut new_fonts(), new.bytes, ReadRequest {}, TODAY, quiet())?
+        assert told(outline, "sections.1.name") == "End" && told(outline, "sections.1.from") == "2"
+        let slide = told_of(new.bytes, "2")?
+        assert told(slide, "comments.0.text") == "Why?" && told(slide, "comments.0.author") == "Ada"
+        assert told(slide, "comments.0.replies.0.text") == "Because"
+        assert told(told_of(new.bytes, "1")?, "comments") == "-"
+    }
+}
+
+test "equations are told as LaTeX that operations take back" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let text = "Area $$\\\\frac{a}{b}$$ for 5"
+        let new = change_file(made("a.pptx", TWO)?, "[{ 'op': 'add_text_box', 'slide': 1, 'x': 50, 'y': 300, 'width': 300, 'equations': true, 'text': '$text' }]")?
+        let id = told(new.answer, "changes.0.shape")
+        let shape = shape_with(told_of(new.bytes, "1")?, "id", id)
+        assert told(shape, "equations") == "true" && told(shape, "text") == "Area $$\\frac{a}{b}$$ for 5"
+        let again = change_file(new.bytes, "[{ 'op': 'set_text', 'slide': 1, 'shape': '$id', 'equations': true, 'text': '$text' }]")?
+        assert shape_with(told_of(again.bytes, "1")?, "id", id).encode() == shape.encode()
+        let fonts = new_fonts()
+        let full = read_file(mut fonts, new.bytes, ReadRequest { slides: .Some("1"), options: ReadOptions { formatting: true } }, TODAY, quiet())?
+        assert told(shape_with(item(field(full, "slides"), 0), "id", id), "paragraphs.0.runs.1.equation") == "\\frac{a}{b}"
+    }
+}
+
+test "links and cuts are told as operations take them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let new = change_file(made("a.pptx", TWO)?, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 10, 'y': 10, 'width': 50, 'ref': 'p' }, { 'op': 'format_shape', 'shape': 'p', 'crop': { 'left': 12.5 }, 'link': 'slide:2' }, { 'op': 'format_text', 'slide': 1, 'shape': '2', 'link': 'https://a.example/' }, { 'op': 'add_shape', 'slide': 1, 'x': 1, 'y': 1, 'width': 9, 'height': 9, 'ref': 's' }, { 'op': 'format_shape', 'shape': 's', 'link': 'slide:next' }]")?
+        let picture = shape_with(told_of(new.bytes, "1")?, "type", "picture")
+        assert told(picture, "crop") == "{'left':12.5}" && told(picture, "link") == "slide:2"
+        assert shape_with(told_of(new.bytes, "1")?, "link", "slide:next").is_object()
+        let fonts = new_fonts()
+        let full = read_file(mut fonts, new.bytes, ReadRequest { slides: .Some("1"), options: ReadOptions { formatting: true } }, TODAY, quiet())?
+        assert told(shape_with(item(field(full, "slides"), 0), "id", "2"), "paragraphs.0.runs.0.link") == "https://a.example/"
+    }
+}
+
+test "layouts and masters are told with the ids of their shapes" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let old = made("a.pptx", TWO)?
+        let master = told_of(old, "master")?
+        assert told(master, "slide") == "master"
+        let id = told(shape_with(master, "placeholder", "title"), "id")
+        let new = change_file(old, "[{ 'op': 'format_text', 'slide': 'master', 'shape': '$id', 'color': '#C00000' }]")?
+        assert told(shape_with(told_of(new.bytes, "2")?, "placeholder", "title"), "text_color") == "#C00000"
+        let name = told(told_of(old, "1")?, "layout")
+        let layout = told_of(old, "layout:$name")?
+        assert told(layout, "slide") == "layout:$name" && shape_with(layout, "placeholder", "title").is_object()
+        assert message_of(try told_of(old, "layout:Nope")).contains("There is no such layout")
+        assert message_of(try told_of(old, "master:7")).contains("There is no master '7'")
+    }
+}
+
+fn changed_by(change: std.json.Value, slides: Vec<slide_files.SlideRef>) -> Vec<u64> {
+    let all: Vec<std.json.Value> = [change.clone()]
+    touched(all, slides)
+}
+
+test "after a change to a master all slides are checked, and none after one to sections" {
+    let slides: Vec<slide_files.SlideRef> = [slide_files.SlideRef { id: "s1", part: "a" }, slide_files.SlideRef { id: "s2", part: "b" }]
+    assert changed_by(json_of("{'op': 'format_text', 'slide': 'master'}")?, slides).len() == 2
+    assert changed_by(json_of("{'op': 'set_text', 'slide': 'layout:A'}")?, slides).len() == 2
+    assert changed_by(json_of("{'op': 'add_section'}")?, slides).len() == 0
+    assert changed_by(json_of("{'op': 'set_text', 'slide': 's2'}")?, slides) == [1]
+}
+
+test "the texts of a diagram are told as they are changed" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let point = "<dgm:pt modelId=\"NAME\"><dgm:prSet/><dgm:spPr/><dgm:t><a:bodyPr/><a:p><a:r><a:t>Node NAME</a:t></a:r></a:p></dgm:t></dgm:pt>"
+        let bytes = with_parts(sample("interop/slide_layout/drawings.pptx")?) { name, own =>
+            if !name.starts_with("ppt/diagrams/data") { own.clone() } else {
+                let text = std.text.from_utf8_slice(own) catch { std.Malformed { .. } => "no text" }
+                std.bytes.of_str(text.replace("<dgm:ptLst/>", "<dgm:ptLst>${point.replace("NAME", "1")}${point.replace("NAME", "2")}</dgm:ptLst>"))
+            }
+        }?
+        let deck = open(bytes, TODAY)?
+        let found = 0u64
+        for i in 0..deck.slides.len() {
+            let diagram = shape_with(told_of(bytes, "${i + 1}")?, "type", "diagram")
+            if field(diagram, "nodes").len() == 0 { continue }
+            found += 1
+            assert told(diagram, "nodes.1") == "{'node':2,'text':'Node 2','level':1}"
+            let new = change_file(bytes, "[{ 'op': 'set_diagram_text', 'slide': ${i + 1}, 'shape': '${told(diagram, "id")}', 'node': 1, 'text': 'New words' }]")?
+            assert told(shape_with(told_of(new.bytes, "${i + 1}")?, "type", "diagram"), "nodes.0.text") == "New words"
+        }
+        assert found > 0
+    }
+}

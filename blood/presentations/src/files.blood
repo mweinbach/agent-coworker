@@ -51,7 +51,7 @@ fn given(text: Option<str>) -> Option<str> {
 
 /// What to read of a file. Without `slides` and `check` that is its outline.
 pub struct ReadRequest {
-    /// Slides to describe in full, or to check: see [[choose]].
+    /// Slides to describe in full, or to check: see [[choose]]. Or one layout or master to describe, see [[Slides.read_design]].
     pub slides: Option<str> = .None
     /// The first slide of the outline, counted from 1.
     pub from: Option<u64> = .None
@@ -79,6 +79,9 @@ fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Pro
         out.count("slide_count", s.len())
         out.text("checked", ranges(chosen))
         put_issues(s.issues(chosen, progress)?, mut out)
+    } else if s.design_of(choice, request.options)? is .Some(design) {
+        out.count("slide_count", s.len())
+        out.put("slides", list_value([design]))
     } else if choice is .Some(text) {
         s.put_slides(choose(s.all, text)?, request.options, progress, mut out)?
     } else {
@@ -95,6 +98,11 @@ fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Pro
         if s.deck.has_macros() { out.text("macros", OLD_MACROS) }
     }
     out.value()
+}
+
+/// The layout or master that a choice names.
+fn Slides.design_of(mut s: Slides, choice: Option<str>, options: ReadOptions) -> Option<std.json.Value> needs { drawing_fonts.FontFiles } fails { Error } {
+    if choice is .Some(text) { s.read_design(text.trim(), options)? } else { .None }
 }
 
 /// Describes slides until the answer is long enough.
@@ -191,7 +199,8 @@ pub struct SavedFile {
 }
 
 /// Changes a file: `operations` is a list of JSON objects, see [[slide_edit.OPERATIONS]]. All of them are done, or none. An older
-/// file becomes a new one whose kind fits `new_name`. `files` has what the operations name, and the date as in [[open]].
+/// file becomes a new one whose kind fits `new_name`. `files` has what the operations name, and the date as in [[open]]. For
+/// comments it also needs the time in `now`, such as `2026-01-31T12:00:00Z`, and who writes them in `author`.
 pub fn edit_file(
     mut fonts: drawing_text.TextFonts, bytes: [u8], new_name: str, operations: std.json.Value, files: slide_edit.Files, progress: office_files.Progress,
 ) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
@@ -231,13 +240,18 @@ fn Slides.finish(mut s: Slides, changes: Vec<std.json.Value>, name: str, progres
     (save(s.deck)?, out.value())
 }
 
-/// The slides that changes are about, or all when one of them doesn't say.
+/// Operations that change no slide.
+const LEAVE_SLIDES: [str; 6] = ["add_section", "rename_section", "move_section", "delete_section", "rename_layout", "add_layout"]
+
+/// The slides that changes are about, or all when one of them doesn't say, or is about a layout or master.
 fn touched(changes: Vec<std.json.Value>, slides: Vec<slide_files.SlideRef>) -> Vec<u64> {
     let ids = std.BTreeSet.new<str>()
     let is_all = false
     for change in changes {
+        let op = text_in(change, "op")
+        if LEAVE_SLIDES.any({ own => own == op }) { continue }
         // Copies of several slides have an entry each.
-        if text_in(change, "op") == "copy_slides" { if change.get_view("slides") is .Some(list) { if list.is_array() {
+        if op == "copy_slides" { if change.get_view("slides") is .Some(list) { if list.is_array() {
             for i in 0..list.len() { if list.at_view(i) is .Some(one) { if !note_slide(one, mut ids) { is_all = true } } }
             continue
         } } }
@@ -253,7 +267,7 @@ fn text_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is
 /// Remembers the slide of a change. False when it names none.
 fn note_slide(change: std.json.Value, mut ids: std.BTreeSet<str>) -> bool {
     let id = text_in(change, "slide")
-    if id.is_empty() { return false }
+    if id.is_empty() || id == "master" || id.starts_with("master:") || id.starts_with("layout:") { return false }
     let _ = ids.insert(id)
     true
 }

@@ -1,0 +1,101 @@
+/// Equations on slides.
+namespace slide_layout
+
+/// An equation as PowerPoint has it in a paragraph.
+fn equation(latex: str, how: str) -> str {
+    let math = drawing_math.parse_latex(latex) catch { drawing_math.Error { .. } => drawing_math.Math { lines: [], looks: [.None] } }
+    math.is_display = how == "own"
+    "<a14:m xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\">${math.to_xml(drawing_math.XmlLook { flavor: .Slide })}</a14:m>"
+}
+
+fn words(text: str) -> str { "<a:r><a:rPr sz=\"1800\"/><a:t>$text</a:t></a:r>" }
+
+fn box_with(id: str, y: f64, width: f64, body: str) -> str { shape_at(id, place_of(20.0, y, width, 60.0), "", "<a:bodyPr wrap=\"square\" lIns=\"0\" rIns=\"0\" tIns=\"0\" bIns=\"0\"/>$body") }
+
+/// The places of glyph runs as they are on the slide: text, left, base line and size.
+fn placed_words(ops: [drawing.Op], by: drawing.Transform, mut out: Vec<(str, f64, f64, f64)>) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                // What makes a line deep enough is too small to be seen.
+                if run.size < 0.1 { continue }
+                let at = by.apply(drawing.Point.at(run.x, run.y))
+                out.push((run.text.clone(), at.x, at.y, run.size))
+            }
+            .Group(g) => placed_words(g.ops, g.transform.then(by), mut out)
+            _ => {}
+        }
+    }
+}
+
+fn all_words(slide: DrawnSlide) -> Vec<(str, f64, f64, f64)> {
+    let out: Vec<(str, f64, f64, f64)> = []
+    placed_words(slide.page.ops, drawing.Transform {}, mut out)
+    out
+}
+
+fn spot_of(all: Vec<(str, f64, f64, f64)>, text: str) -> (f64, f64, f64) {
+    for (own, x, y, size) in all { if own == text { return (x, y, size) } }
+    (-1.0, -1.0, -1.0)
+}
+
+test "an equation among words stands on their line" {
+    let slide = draw_shapes(box_with("2", 20.0, 400.0, "<a:p>${words("Rule: ")}${equation(r"\frac{a}{b}=c", "inline")}${words(" holds")}</a:p>"))?
+    let all = all_words(slide)
+    let (_, line, _) = spot_of(all, "c")
+    let (above, below, before, after) = (spot_of(all, "a"), spot_of(all, "b"), spot_of(all, "Rule: "), spot_of(all, " holds"))
+    assert above.1 < line - 3.0 && below.1 > line + 3.0
+    assert before.0 >= 0.0 && std.f64.abs(before.1 - line) < 0.1 && above.0 > before.0 && after.0 > spot_of(all, "c").0
+    assert slide.notes.is_empty()
+    assert fit_at(slide, 0).lines == 1
+}
+
+test "an equation of its own is in the middle, and its lines are apart" {
+    let slide = draw_shapes(box_with("2", 20.0, 400.0, "<a:p>${equation(r"\sum_{i=1}^{n}x", "own")}</a:p><a:p>${words("End")}</a:p>"))?
+    let all = all_words(slide)
+    let (x, line, _) = spot_of(all, "x")
+    assert x > 180.0 && x < 260.0
+    assert spot_of(all, "n").1 < line && spot_of(all, "i").1 > line && spot_of(all, "End").1 > spot_of(all, "i").1 + 5.0
+    let long = "aaaa+bbbb+cccc+dddd+eeee+ffff+gggg+hhhh=iiii"
+    let narrow = draw_shapes(box_with("2", 20.0, 120.0, "<a:p>${equation(long, "own")}</a:p>"))?
+    assert fit_at(narrow, 0).lines >= 3
+    let narrow_line = draw_shapes(box_with("2", 20.0, 120.0, "<a:p>${equation(long, "inline")}</a:p>"))?
+    assert fit_at(narrow_line, 0).lines >= 3
+}
+
+test "equations get smaller with their text, have its color, and are not mixed up" {
+    let look = "<a:lstStyle><a:lvl1pPr><a:defRPr sz=\"4000\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle>"
+    let body = "<a:bodyPr><a:normAutofit fontScale=\"50000\"/></a:bodyPr>$look<a:p>${equation("x", "inline")}</a:p><a:p>${equation("y", "inline")}</a:p><a:p>${equation("x", "own")}</a:p>"
+    let slide = draw_shapes(shape_at("2", place_of(20.0, 20.0, 400.0, 100.0), "", body))?
+    let all = all_words(slide)
+    let found: Vec<str> = []
+    for (text, _, _, size) in all {
+        found.push(text.clone())
+        assert size == 20.0
+    }
+    assert std.text.join(found, "") == "xyx"
+    assert red_glyphs(slide.page.ops) == 3
+}
+
+fn red_glyphs(ops: [drawing.Op]) -> u64 {
+    let count: u64 = 0
+    for op in ops {
+        if op is .Glyphs(run) { if run.size > 0.1 && run.color == drawing.Color.rgb(255, 0, 0) { count += 1 } }
+        if op is .Group(g) { count += red_glyphs(g.ops) }
+    }
+    count
+}
+
+test "equations in text that stands, in columns and in empty places don't stop the drawing" {
+    let fraction = equation(r"\frac{a}{b}", "own")
+    let empty = "<a14:m xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\"><m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"/></a14:m>"
+    let rows = ""
+    for _ in 0..12 { rows.push("<a:p>${words("t")}$fraction</a:p>") }
+    for (settings, body) in [
+        ("vert=\"wordArtVert\"", "<a:p>${words("ab")}$fraction${words("c")}</a:p>"), ("vert=\"vert\"", "<a:p>$fraction</a:p>"), ("numCol=\"3\"", rows.clone()),
+        ("wrap=\"none\"", "<a:p>$fraction</a:p>"), ("", "<a:p>$empty</a:p>"), ("", "<a:p>${words("a")}$empty$fraction$empty</a:p>"),
+    ] {
+        let slide = draw_shapes(shape_at("2", place_of(20.0, 20.0, 300.0, 100.0), "", "<a:bodyPr $settings/>$body"))?
+        assert body.contains("m:f>") == (spot_of(all_words(slide), "b").0 > 0.0 || words_in(slide.page.ops).contains("b"))
+    }
+}

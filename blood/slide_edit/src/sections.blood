@@ -1,0 +1,269 @@
+/// The named sections that the slides of a deck are sorted into.
+namespace slide_edit
+
+/// A section of a deck, with the ids of its slides in their order.
+pub struct Section { pub name: str, pub slides: Vec<str> }
+
+priv const SECTION_NAMES: str = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+priv const SECTION_LIST: str = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
+/// What PowerPoint calls the slides before the first section that somebody makes.
+priv const FIRST_SECTION: str = "Default Section"
+
+/// The sections of a deck. Empty when it has none.
+pub fn sections(deck: slide_files.Deck) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let x: view office_files.Xml = deck.package.trees[deck.main_tree]
+    for e in section_nodes(x) {
+        let slides: Vec<str> = []
+        if x.child(e, "sldIdLst") is .Some(list) { for own in x.all(list, "sldId") { slides.push("s${x.attr(own, "id") ?? ""}") } }
+        out.push(Section { name: x.attr(e, "name") ?? "", slides })
+    }
+    out
+}
+
+/// The elements of the sections: those of the first list, as a deck has one.
+fn section_nodes(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let lists = tagged(x, x.root(), "sectionLst")
+    if lists.is_empty() { [] } else { x.all(lists[0], "section") }
+}
+
+/// A name that no program gave before: the same text always makes the same one, so that a deck doesn't depend on chance.
+fn new_guid(text: str, taken: str) -> str {
+    let salt: u64 = 0
+    loop {
+        let digits = ""
+        for i in 0..4 {
+            let sum = std.hash.crc32(std.bytes.of_str("$i $salt $text $i"))
+            for k in 0..8 {
+                let digit = ((sum >> ((7 - k) * 4).to_u32()) & 15).to_u64()
+                digits.push(HEX_DIGITS[digit..digit + 1])
+            }
+        }
+        let own = "{${digits[0..8]}-${digits[8..12]}-4${digits[13..16]}-A${digits[17..20]}-${digits[20..32]}}"
+        if !taken.contains(own) { return own }
+        salt += 1
+    }
+}
+
+/// The place of a section that an operation names.
+fn Editor.section_at(ed: Editor, value: std.json.Value) -> u64 fails { office_files.Error } {
+    let all = sections(ed.deck)
+    if all.is_empty() { fail error("The deck has no sections. Use add_section to make some.") }
+    let known: Vec<str> = []
+    for i in 0..all.len() { known.push("${i + 1} '${all[i].name}'") }
+    if value.is_number() {
+        let n = value.as_u64() ?? 0
+        if n == 0 || n > all.len() { fail error("There is no such section. The deck has: ${joined(known)}.") }
+        return n - 1
+    }
+    let .Some(name) = value.as_str() else { fail error("'section' must be the name of a section or its position.") }
+    let found: Vec<u64> = []
+    for i in 0..all.len() { if all[i].name == name { found.push(i) } }
+    if found.is_empty() { for i in 0..all.len() { if std.text.eq_ignore_ascii_case(all[i].name.trim(), name.trim()) { found.push(i) } } }
+    if found.is_empty() { fail error("There is no section '$name'. The deck has: ${joined(known)}.") }
+    if found.len() > 1 { fail error("${found.len()} sections are called '$name'. Give the position in place of the name: ${joined(known)}.") }
+    found[0]
+}
+
+fn section_name(mut a: Args) -> str fails { office_files.Error } {
+    let name = a.need_text("name")?.trim()
+    if name.is_empty() { fail error("'name' cannot be empty.") }
+    if name.len() > 1000 { fail error("'name' is too long for a section.") }
+    name
+}
+
+/// Adds a section without slides to the list, after the one before `place`.
+fn Editor.new_section(mut ed: Editor, name: str, place: u64) -> office_files.NodeId fails { office_files.Error } {
+    let tree = ed.edited(ed.deck.main.clone())?
+    let root = ed.deck.package.trees[tree].root()
+    let taken = std.text.upper(ed.deck.package.trees[tree].outer(root))
+    let lists = tagged(ed.deck.package.trees[tree], root, "sectionLst")
+    if lists.is_empty() {
+        let extras = ed.deck.package.trees[tree].child(root, "extLst") ?? {
+            let new = ed.deck.package.trees[tree].fragment("<p:extLst/>")?
+            ed.deck.package.trees[tree].append(root, new)
+            new
+        }
+        let ext = ed.deck.package.trees[tree].fragment("<p:ext uri=\"$SECTION_LIST\"><p14:sectionLst xmlns:p14=\"$SECTION_NAMES\"/></p:ext>")?
+        // PowerPoint writes it as the first.
+        if ed.deck.package.trees[tree].first_element(extras) is .Some(first) { ed.deck.package.trees[tree].insert_before(first, ext) } else { ed.deck.package.trees[tree].append(extras, ext) }
+        lists = tagged(ed.deck.package.trees[tree], root, "sectionLst")
+    }
+    let list = lists[0]
+    // Other files can have another prefix for these names.
+    let prefix = prefix_in(ed.deck.package.trees[tree].full_name(list))
+    let mark = if prefix == "" { "" } else { "$prefix:" }
+    let node = ed.deck.package.trees[tree].element_like(list, "${mark}section")
+    ed.deck.package.trees[tree].set_attr(node, "name", name)
+    ed.deck.package.trees[tree].set_attr(node, "id", new_guid("section $name", taken))
+    let ids = ed.deck.package.trees[tree].element_like(list, "${mark}sldIdLst")
+    ed.deck.package.trees[tree].append(node, ids)
+    let all = ed.deck.package.trees[tree].all(list, "section")
+    if place < all.len() { ed.deck.package.trees[tree].insert_before(all[place], node) }
+        else if all.is_empty() { if ed.deck.package.trees[tree].first_element(list) is .Some(first) { ed.deck.package.trees[tree].insert_before(first, node) } else { ed.deck.package.trees[tree].append(list, node) } }
+        else { ed.deck.package.trees[tree].insert_after(all[all.len() - 1], node) }
+    node
+}
+
+/// Puts slides into a section, after those that it has. Other sections lose them.
+fn Editor.fill_section(mut ed: Editor, node: office_files.NodeId, slides: Vec<str>) {
+    let tree = ed.deck.main_tree
+    let moved: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in slides { moved.insert(number_in(id)) }
+    for section in section_nodes(ed.deck.package.trees[tree]) {
+        let .Some(list) = ed.deck.package.trees[tree].child(section, "sldIdLst") else { continue }
+        for e in ed.deck.package.trees[tree].all(list, "sldId") { if moved.contains(ed.deck.package.trees[tree].attr(e, "id") ?? "") { ed.deck.package.trees[tree].detach(e) } }
+    }
+    let prefix = prefix_in(ed.deck.package.trees[tree].full_name(node))
+    let mark = if prefix == "" { "" } else { "$prefix:" }
+    let list = ed.deck.package.trees[tree].ensure_after(node, "${mark}sldIdLst", [])
+    for id in slides {
+        let e = ed.deck.package.trees[tree].element_like(list, "${mark}sldId")
+        ed.deck.package.trees[tree].set_attr(e, "id", number_in(id))
+        ed.deck.package.trees[tree].append(list, e)
+    }
+}
+
+/// The slides of the deck by their ids.
+fn Editor.slide_ids(mut ed: Editor) -> Vec<str> fails { office_files.Error } {
+    let out: Vec<str> = []
+    for own in ed.all_slides()? { out.push(own.id.clone()) }
+    out
+}
+
+/// What the answers of these operations say: every section with its slides, counted from 1.
+fn Editor.sections_value(mut ed: Editor) -> std.json.Value fails { office_files.Error } {
+    let ids = ed.slide_ids()?
+    sections_json(sections(ed.deck), ids)
+}
+
+/// Sections for an answer: their names, their first slide, and how many they have. `ids` are all slides of the deck.
+pub fn sections_json(all: Vec<Section>, ids: Vec<str>) -> std.json.Value {
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..ids.len() { let _ = places.insert(ids[i].clone(), i + 1) }
+    let out: Vec<std.json.Value> = []
+    for own in all {
+        let one = Answer {}.text("name", own.name)
+        let (first, count) = (0u64, 0u64)
+        for id in own.slides {
+            let .Some(at) = places.get_cloned(id) else { continue }
+            if first == 0 { first = at }
+            count += 1
+        }
+        if first > 0 { one.put("from", std.json.Value.from_u64(first)) }
+        out.push(one.count("slides", count).value())
+    }
+    list_value(out)
+}
+
+fn Editor.add_section(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let name = section_name(mut a)?
+    let slide = ed.slide(map, mut a)?
+    // Slides that no section has would join the one before them, so everything is in order first.
+    ed.sort_sections()
+    let ids = ed.slide_ids()?
+    let old = sections(ed.deck)
+    if old.is_empty() {
+        let first: Vec<str> = []
+        for i in 0..slide.index { first.push(ids[i].clone()) }
+        if !first.is_empty() {
+            let node = ed.new_section(FIRST_SECTION, 0)?
+            ed.fill_section(node, first)
+        }
+        let rest: Vec<str> = []
+        for i in slide.index..ids.len() { rest.push(ids[i].clone()) }
+        let node = ed.new_section(name, std.u64.MAX)?
+        ed.fill_section(node, rest)
+    } else {
+        let place = old.len()
+        let rest: Vec<str> = []
+        for i in 0..old.len() {
+            let is_after = false
+            for id in old[i].slides {
+                if id == slide.id {
+                    if rest.is_empty() && old[i].slides[0] == id { fail error("The section '${old[i].name}' already starts at slide ${slide.index + 1}. Use rename_section to change its name.") }
+                    is_after = true
+                    place = i + 1
+                }
+                if is_after { rest.push(id.clone()) }
+            }
+        }
+        let node = ed.new_section(name, place)?
+        ed.fill_section(node, rest)
+    }
+    ed.sort_sections()
+    Answer {}.with("sections", ed.sections_value()?)
+}
+
+fn Editor.rename_section(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let at = ed.section_at(need(map, a.see("section"))?)?
+    let name = section_name(mut a)?
+    let tree = ed.edited(ed.deck.main.clone())?
+    let nodes = section_nodes(ed.deck.package.trees[tree])
+    ed.deck.package.trees[tree].set_attr(nodes[at], "name", name)
+    Answer {}.with("sections", ed.sections_value()?)
+}
+
+/// Takes a section away. Its slides join the one before it, or the next one when it is the first, unless they go too.
+fn Editor.delete_section(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let at = ed.section_at(need(map, a.see("section"))?)?
+    let with_slides = a.flag("delete_slides")? ?? false
+    ed.sort_sections()
+    let all = sections(ed.deck)
+    let tree = ed.edited(ed.deck.main.clone())?
+    let nodes = section_nodes(ed.deck.package.trees[tree])
+    let out = Answer {}
+    if with_slides && !all[at].slides.is_empty() {
+        let own: Vec<slide_files.SlideRef> = []
+        for one in ed.all_slides()? { if all[at].slides.contains(one.id) { own.push(one.clone()) } }
+        if own.len() >= ed.slide_count()? { fail error("A deck needs at least one slide.") }
+        ed.remove_slides(own)?
+        out.put("deleted", texts_value(all[at].slides))
+    } else if at > 0 { ed.fill_section(nodes[at - 1], all[at].slides) } else if nodes.len() > 1 {
+        let slides = all[0].slides.clone()
+        for id in all[1].slides { slides.push(id.clone()) }
+        ed.fill_section(nodes[1], slides)
+    }
+    if nodes.len() == 1 { ed.drop_sections() } else { ed.deck.package.trees[tree].detach(nodes[at]) }
+    out.with("sections", ed.sections_value()?)
+}
+
+/// Removes the list of sections, with the extension that holds it.
+fn Editor.drop_sections(mut ed: Editor) {
+    let tree = ed.deck.main_tree
+    let root = ed.deck.package.trees[tree].root()
+    for list in tagged(ed.deck.package.trees[tree], root, "sectionLst") {
+        let gone = list
+        for e in ed.deck.package.trees[tree].ancestors(list) {
+            if e == list || e == root { continue }
+            if !is_one_of(ed.deck.package.trees[tree].local(e), ["ext", "extLst"]) || ed.deck.package.trees[tree].elements(e).len() != 1 { break }
+            gone = e
+        }
+        ed.deck.package.trees[tree].detach(gone)
+    }
+}
+
+/// Moves a section with all its slides.
+fn Editor.move_section_to(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let from = ed.section_at(need(map, a.see("section"))?)?
+    ed.sort_sections()
+    let tree = ed.edited(ed.deck.main.clone())?
+    let nodes = section_nodes(ed.deck.package.trees[tree])
+    let to = a.count("position")? ?? fail error("'position' is required.")
+    if to == 0 || to > nodes.len() { fail error("'position' must be from 1 to ${nodes.len()}.") }
+    to -= 1
+    if to != from {
+        ed.deck.package.trees[tree].detach(nodes[from])
+        if to > from { ed.deck.package.trees[tree].insert_after(nodes[to], nodes[from]) } else { ed.deck.package.trees[tree].insert_before(nodes[to], nodes[from]) }
+        // The slides follow their sections.
+        let list = ed.slide_list()?
+        let entries: std.BTreeMap<str, office_files.NodeId> = std.BTreeMap.new()
+        for e in ed.deck.package.trees[tree].all(list, "sldId") { let _ = entries.insert(ed.deck.package.trees[tree].attr(e, "id") ?? "", e) }
+        for own in sections(ed.deck) { for id in own.slides { if entries.remove(number_in(id)) is .Some(e) {
+            ed.deck.package.trees[tree].detach(e)
+            ed.deck.package.trees[tree].append(list, e)
+        } } }
+        ed.list_changed()
+    }
+    Answer {}.with("sections", ed.sections_value()?)
+}

@@ -1,0 +1,145 @@
+// The parts of an equation as one line of text.
+
+namespace drawing_math
+
+/// An equation as people type it in a line of text, such as `x=(a+b)/2`. Each of its lines is one in the text too.
+pub fn Math.to_text(m: Math) -> str { std.text.join([plain(line.items).trim() for line in m.lines], "\n") }
+
+/// Only the letters and signs of an equation in their order, as the file has them. For finding text.
+pub fn Math.letters(m: Math) -> str {
+    let out = ""
+    for line in m.lines { push_letters(line.items, mut out) }
+    out
+}
+
+fn push_letters(items: [Item], mut out: str) { for item in items { push_item_letters(item, mut out) } }
+
+fn push_item_letters(item: Item, mut out: str) {
+    match item {
+        .Run(run) => out.push(run.text)
+        .Mark(_) => {}
+        .Fraction(f) => {
+            push_letters(f.top, mut out)
+            push_letters(f.bottom, mut out)
+        }
+        .Scripts(o) => {
+            if o.side == .After { push_letters(o.base, mut out) }
+            if o.below is .Some(b) { push_letters(b, mut out) }
+            if o.above is .Some(b) { push_letters(b, mut out) }
+            if o.side == .Before { push_letters(o.base, mut out) }
+        }
+        .Root(o) => {
+            push_letters(o.degree, mut out)
+            push_letters(o.inner, mut out)
+        }
+        .Nary(n) => {
+            if n.below is .Some(b) { push_letters(b, mut out) }
+            if n.above is .Some(b) { push_letters(b, mut out) }
+            push_letters(n.inner, mut out)
+        }
+        .Fence(f) => for part in f.parts { push_letters(part, mut out) }
+        .Matrix(m) => for row in m.rows { for cell in row { push_letters(cell, mut out) } }
+        .Stack(o) => for row in o.rows { push_letters(row, mut out) }
+        .Accent(a) => push_letters(a.inner, mut out)
+        .Bar(b) => push_letters(b.inner, mut out)
+        .Boxed(b) => push_letters(b.inner, mut out)
+        .Frame(f) => push_letters(f.inner, mut out)
+        .Function(f) => {
+            push_letters(f.name, mut out)
+            push_letters(f.inner, mut out)
+        }
+        .Limit(l) => {
+            push_letters(l.base, mut out)
+            push_letters(l.limit, mut out)
+        }
+        .Group(g) => push_letters(g.inner, mut out)
+        .Phantom(p) => push_letters(p.inner, mut out)
+        .Sized(o) => push_letters(o.inner, mut out)
+    }
+}
+
+fn plain(items: [Item]) -> str {
+    let out = ""
+    for item in items { push_plain(item, mut out) }
+    out
+}
+
+/// In brackets when it's more than a word.
+fn grouped(items: [Item]) -> str {
+    let text = plain(items)
+    if items.len == 1 { if items[0] is .Fence(_) { return text } }
+    for c in text.chars() {
+        let code: u32 = c
+        if sign_kind(as_sign(code)) != .Ordinary && code != '!' || code == ' ' || code == '/' || code == '^' || code == '_' { return "($text)" }
+    }
+    text
+}
+
+fn push_plain(item: Item, mut out: str) {
+    match item {
+        .Run(run) => for c in run.text.chars() {
+            let code: u32 = c
+            if !is_silent(code) { push_char(mut out, match plain_of(code) { .Some(p) if p.alphabet == .Roman => p.letter, .Some(_) => code, .None => code }) }
+        }
+        .Fraction(f) => {
+            let sign = if f.kind == .NoBar { "¦" } else { "/" }
+            out.push("${grouped(f.top)}$sign${grouped(f.bottom)}")
+        }
+        .Scripts(o) => {
+            if o.side == .After { out.push(grouped(o.base)) }
+            push_plain_scripts(o.below, o.above, mut out)
+            if o.side == .Before { out.push(plain(o.base)) }
+        }
+        .Root(o) => {
+            let degree = plain(o.degree)
+            let sign = match degree { "" | "2" => "√", "3" => "∛", "4" => "∜", _ => "√" }
+            if degree != "" && sign == "√" && degree != "2" { out.push("√($degree&${plain(o.inner)})") } else { out.push("$sign(${plain(o.inner)})") }
+        }
+        .Nary(n) => {
+            out.push(n.sign)
+            push_plain_scripts(n.below, n.above, mut out)
+            out.push(" ${plain(n.inner)}")
+        }
+        .Fence(f) => out.push("${f.open}${std.text.join([plain(part) for part in f.parts], f.separator)}${f.close}")
+        .Matrix(m) => {
+            let rows: Vec<str> = []
+            for row in m.rows { rows.push(std.text.join([plain(cell) for cell in row], ", ")) }
+            out.push("[${std.text.join(rows, "; ")}]")
+        }
+        .Stack(o) => out.push(std.text.join([plain(row) for row in o.rows], "; "))
+        .Accent(a) => {
+            let text = plain(a.inner)
+            let accent = as_accent(first_char(a.sign))
+            if only_char(text) != 0 && is_combining(accent) { out.push("$text${text_of(accent)}") } else { out.push(text) }
+        }
+        .Function(f) => {
+            let name = plain(f.name)
+            let inner = plain(f.inner)
+            out.push(name)
+            if !inner.starts_with("(") { out.push(" ") }
+            out.push(inner)
+        }
+        .Limit(l) => {
+            out.push(plain(l.base))
+            out.push("${if l.side == .Below { "_" } else { "^" }}${grouped(l.limit)}")
+        }
+        .Group(g) => {
+            if sign_kind(first_char(g.sign)) == .Relation { out.push(g.sign) }
+            out.push(plain(g.inner))
+        }
+        .Phantom(p) => if p.is_shown { out.push(plain(p.inner)) }
+        .Bar(b) => out.push(plain(b.inner))
+        .Boxed(b) => out.push(plain(b.inner))
+        .Frame(f) => out.push(plain(f.inner))
+        .Sized(o) => out.push(plain(o.inner))
+        .Mark(m) => out.push(match m { .Align => "", .Break => "; " })
+    }
+}
+
+fn push_plain_scripts(below: Option<Vec<Item>>, above: Option<Vec<Item>>, mut out: str) {
+    if below is .Some(items) { out.push("_${grouped(items)}") }
+    if above is .Some(items) {
+        let text = grouped(items)
+        if text == "′" || text == "″" || text == "'" { out.push(text) } else { out.push("^$text") }
+    }
+}

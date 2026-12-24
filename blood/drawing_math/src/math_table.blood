@@ -1,0 +1,351 @@
+// The `MATH` table of fonts for equations: https://learn.microsoft.com/typography/opentype/spec/math
+
+namespace drawing_math
+
+/// Lengths that a font wants for equations, as parts of the size of the letters.
+struct Constants {
+    /// The size of scripts, and of scripts of scripts.
+    script_scale: f64 = 0.7
+    script_script_scale: f64 = 0.55
+    /// How high big signs such as sums are at least in an equation of its own. 0 when the font doesn't say it.
+    big_sign_height: f64 = 0.0
+    /// How far fraction bars, minus signs and the middle of brackets are above the line.
+    axis: f64 = 0.25
+    /// Up to this height of letters, an accent is where the font has it.
+    accent_base: f64 = 0.45
+    sub_down: f64 = 0.17
+    sub_top_max: f64 = 0.36
+    sub_drop_min: f64 = 0.1
+    sup_up: f64 = 0.38
+    sup_up_cramped: f64 = 0.29
+    sup_bottom_min: f64 = 0.12
+    sup_drop_max: f64 = 0.3
+    scripts_gap: f64 = 0.16
+    sup_bottom_max_with_sub: f64 = 0.36
+    after_script: f64 = 0.05
+    upper_gap: f64 = 0.12
+    upper_rise: f64 = 0.2
+    lower_gap: f64 = 0.12
+    lower_drop: f64 = 0.6
+    stack_up: f64 = 0.45
+    stack_display_up: f64 = 0.68
+    stack_down: f64 = 0.35
+    stack_display_down: f64 = 0.69
+    stack_gap: f64 = 0.15
+    stack_display_gap: f64 = 0.35
+    stretch_gap_above: f64 = 0.12
+    stretch_gap_below: f64 = 0.12
+    top_up: f64 = 0.4
+    top_display_up: f64 = 0.68
+    bottom_down: f64 = 0.35
+    bottom_display_down: f64 = 0.69
+    top_gap: f64 = 0.06
+    top_display_gap: f64 = 0.15
+    rule: f64 = 0.055
+    bottom_gap: f64 = 0.06
+    bottom_display_gap: f64 = 0.15
+    skew_across: f64 = 0.3
+    skew_down: f64 = 0.06
+    over_gap: f64 = 0.16
+    over_rule: f64 = 0.055
+    over_extra: f64 = 0.055
+    under_gap: f64 = 0.16
+    under_rule: f64 = 0.055
+    under_extra: f64 = 0.055
+    root_gap: f64 = 0.07
+    root_display_gap: f64 = 0.16
+    root_rule: f64 = 0.055
+    root_extra: f64 = 0.055
+    before_degree: f64 = 0.25
+    after_degree: f64 = -0.45
+    /// How high the degree of a root is, as a part of the height of the sign.
+    degree_raise: f64 = 0.6
+}
+
+/// A 16 bit number, or 0 behind the end.
+fn u16_in(t: [u8], at: u64) -> u64 { if at + 2 > t.len { 0 } else { t[at].to_u64() * 256 + t[at + 1].to_u64() } }
+
+fn i16_in(t: [u8], at: u64) -> i64 {
+    let n = u16_in(t, at).to_i64()
+    if n >= 32768 { n - 65536 } else { n }
+}
+
+/// Where a part of the table is that `at` has the distance to. None for one that isn't there.
+fn offset_in(t: [u8], base: u64, at: u64) -> Option<u64> {
+    let distance = u16_in(t, at)
+    if distance == 0 || base + distance >= t.len { .None } else { .Some(base + distance) }
+}
+
+/// Values that make no sense in a broken font are not used.
+const MAX_EM: f64 = 4.0
+
+/// The lengths of a font, or None when it has no usable table.
+fn constants_of(t: [u8], units: f64) -> Option<Constants> {
+    if units <= 0.0 || u16_in(t, 0) != 1 { return .None }
+    let at = offset_in(t, 0, 4)?
+    if at + 214 > t.len { return .None }
+    let c = Constants {}
+    c.script_scale = percent(t, at, c.script_scale)
+    c.script_script_scale = percent(t, at + 2, c.script_script_scale)
+    c.big_sign_height = std.num.clamp(u16_in(t, at + 6).to_f64() / units, 0.0, MAX_EM)
+    c.axis = constant(t, at, 1, units)
+    c.accent_base = constant(t, at, 2, units)
+    c.sub_down = constant(t, at, 4, units)
+    c.sub_top_max = constant(t, at, 5, units)
+    c.sub_drop_min = constant(t, at, 6, units)
+    c.sup_up = constant(t, at, 7, units)
+    c.sup_up_cramped = constant(t, at, 8, units)
+    c.sup_bottom_min = constant(t, at, 9, units)
+    c.sup_drop_max = constant(t, at, 10, units)
+    c.scripts_gap = constant(t, at, 11, units)
+    c.sup_bottom_max_with_sub = constant(t, at, 12, units)
+    c.after_script = constant(t, at, 13, units)
+    c.upper_gap = constant(t, at, 14, units)
+    c.upper_rise = constant(t, at, 15, units)
+    c.lower_gap = constant(t, at, 16, units)
+    c.lower_drop = constant(t, at, 17, units)
+    c.stack_up = constant(t, at, 18, units)
+    c.stack_display_up = constant(t, at, 19, units)
+    c.stack_down = constant(t, at, 20, units)
+    c.stack_display_down = constant(t, at, 21, units)
+    c.stack_gap = constant(t, at, 22, units)
+    c.stack_display_gap = constant(t, at, 23, units)
+    c.stretch_gap_above = constant(t, at, 26, units)
+    c.stretch_gap_below = constant(t, at, 27, units)
+    c.top_up = constant(t, at, 28, units)
+    c.top_display_up = constant(t, at, 29, units)
+    c.bottom_down = constant(t, at, 30, units)
+    c.bottom_display_down = constant(t, at, 31, units)
+    c.top_gap = constant(t, at, 32, units)
+    c.top_display_gap = constant(t, at, 33, units)
+    c.rule = constant(t, at, 34, units)
+    c.bottom_gap = constant(t, at, 35, units)
+    c.bottom_display_gap = constant(t, at, 36, units)
+    c.skew_across = constant(t, at, 37, units)
+    c.skew_down = constant(t, at, 38, units)
+    c.over_gap = constant(t, at, 39, units)
+    c.over_rule = constant(t, at, 40, units)
+    c.over_extra = constant(t, at, 41, units)
+    c.under_gap = constant(t, at, 42, units)
+    c.under_rule = constant(t, at, 43, units)
+    c.under_extra = constant(t, at, 44, units)
+    c.root_gap = constant(t, at, 45, units)
+    c.root_display_gap = constant(t, at, 46, units)
+    c.root_rule = constant(t, at, 47, units)
+    c.root_extra = constant(t, at, 48, units)
+    c.before_degree = constant(t, at, 49, units)
+    c.after_degree = constant(t, at, 50, units)
+    let raise = i16_in(t, at + 212)
+    if raise > 0 && raise <= 100 { c.degree_raise = raise.to_f64() / 100.0 }
+    // A font whose lines have no thickness would draw fractions without a line.
+    if c.rule <= 0.0 || c.rule > 0.5 { return .None }
+    .Some(c)
+}
+
+fn percent(t: [u8], at: u64, usual: f64) -> f64 {
+    let n = i16_in(t, at)
+    if n >= 20 && n <= 100 { n.to_f64() / 100.0 } else { usual }
+}
+
+/// The length with this number, the way the specification lists them from `MathLeading` on.
+fn constant(t: [u8], at: u64, number: u64, units: f64) -> f64 {
+    std.num.clamp(i16_in(t, at + 8 + number * 4).to_f64() / units, -MAX_EM, MAX_EM)
+}
+
+/// The place of a glyph in a coverage table.
+fn covered(t: [u8], at: u64, id: u32) -> Option<u64> {
+    let glyph = id.to_u64()
+    let count = u16_in(t, at + 2)
+    match u16_in(t, at) {
+        1 => {
+            let low: u64 = 0
+            let high = count
+            while low < high {
+                let middle = (low + high) / 2
+                let here = u16_in(t, at + 4 + middle * 2)
+                if here == glyph { return .Some(middle) }
+                if here < glyph { low = middle + 1 } else { high = middle }
+            }
+            .None
+        }
+        2 => {
+            let low: u64 = 0
+            let high = count
+            while low < high {
+                let middle = (low + high) / 2
+                let range = at + 4 + middle * 6
+                let first = u16_in(t, range)
+                if glyph < first { high = middle } else if glyph > u16_in(t, range + 2) { low = middle + 1 } else {
+                    return .Some(u16_in(t, range + 4) + glyph - first)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// What a font says about single glyphs. Lengths are in font units.
+@derive(Copy)
+enum GlyphInfo {
+    /// How far a slanted letter leans over its width.
+    Italic
+    /// Where the middle of an accent above it goes.
+    Accent
+}
+
+fn glyph_info(t: [u8], glyph: u32, what: GlyphInfo) -> Option<f64> {
+    let info = offset_in(t, 0, 6)?
+    let at = offset_in(t, info, info + (match what { .Italic => 0u64, .Accent => 2 }))?
+    let place = covered(t, offset_in(t, at, at)?, glyph)?
+    if place >= u16_in(t, at + 2) { return .None }
+    .Some(i16_in(t, at + 4 + place * 4).to_f64())
+}
+
+@derive(Copy)
+enum Corner { TopRight, TopLeft, BottomRight, BottomLeft }
+
+/// How much closer a script may get to a corner of a glyph, at a height above the line. All in font units.
+fn corner_kern(t: [u8], glyph: u32, corner: Corner, height: f64) -> f64 {
+    let .Some(info) = offset_in(t, 0, 6) else { return 0.0 }
+    let .Some(kerns) = offset_in(t, info, info + 6) else { return 0.0 }
+    let .Some(coverage) = offset_in(t, kerns, kerns) else { return 0.0 }
+    let .Some(place) = covered(t, coverage, glyph) else { return 0.0 }
+    if place >= u16_in(t, kerns + 2) { return 0.0 }
+    let index: u64 = match corner { .TopRight => 0, .TopLeft => 1, .BottomRight => 2, .BottomLeft => 3 }
+    let .Some(at) = offset_in(t, kerns, kerns + 4 + place * 8 + index * 2) else { return 0.0 }
+    let count = u16_in(t, at)
+    let step: u64 = 0
+    while step < count {
+        if height < i16_in(t, at + 2 + step * 4).to_f64() { break }
+        step += 1
+    }
+    i16_in(t, at + 2 + count * 4 + step * 4).to_f64()
+}
+
+@derive(Copy, Eq)
+enum Direction { Up, Across }
+
+@derive(Copy)
+struct GlyphPart { glyph: u32, start: f64, end: f64, full: f64, repeats: bool }
+
+/// Bigger forms of a glyph, from small to big, and the parts that make one of any size.
+struct Growth {
+    forms: Vec<(u32, f64)> = []
+    parts: Vec<GlyphPart> = []
+    /// How much of parts next to each other lies on top of each other at least.
+    overlap: f64 = 0.0
+}
+
+/// More of them are not in any font.
+const MAX_PARTS: u64 = 64
+
+fn growth_of(t: [u8], glyph: u32, direction: Direction) -> Option<Growth> {
+    let variants = offset_in(t, 0, 8)?
+    let tall = u16_in(t, variants + 6)
+    let wide = u16_in(t, variants + 8)
+    let (coverage, first, count) = match direction {
+        .Up => (variants + 2, 0u64, tall)
+        .Across => (variants + 4, tall, wide)
+    }
+    let place = covered(t, offset_in(t, variants, coverage)?, glyph)?
+    if place >= count { return .None }
+    let at = offset_in(t, variants, variants + 10 + (first + place) * 2)?
+    let g = Growth { overlap: u16_in(t, variants).to_f64() }
+    for i in 0..std.num.min(u16_in(t, at + 2), MAX_PARTS) {
+        let record = at + 4 + i * 4
+        g.forms.push((u16_in(t, record).to_u32(), u16_in(t, record + 2).to_f64()))
+    }
+    if offset_in(t, at, at) is .Some(assembly) {
+        for i in 0..std.num.min(u16_in(t, assembly + 4), MAX_PARTS) {
+            let record = assembly + 6 + i * 10
+            g.parts.push(GlyphPart {
+                glyph: u16_in(t, record).to_u32()
+                start: u16_in(t, record + 2).to_f64()
+                end: u16_in(t, record + 4).to_f64()
+                full: u16_in(t, record + 6).to_f64()
+                repeats: u16_in(t, record + 8) & 1 == 1
+            })
+        }
+    }
+    .Some(g)
+}
+
+/// The parts that make a glyph of at least `wanted`, with where each starts. Empty when that can't be done.
+fn assembled(g: Growth, wanted: f64) -> Vec<(u32, f64)> {
+    if g.parts.is_empty() { return [] }
+    // How long it's with each repeating part `times` times, at least and at most.
+    let times: u64 = 0
+    loop {
+        let (least, most, count) = g.lengths(times)
+        if count > MAX_ASSEMBLED { return [] }
+        if most >= wanted && count > 0 || !g.can_repeat() {
+            return g.placed(times, if most > least { std.num.clamp((most - wanted) / (most - least), 0.0, 1.0) } else { 0.0 })
+        }
+        // Each more adds the same, so there's no need to try all.
+        let (_, next, _) = g.lengths(times + 1)
+        let step = next - most
+        if step <= 0.0 && times > 0 { return [] }
+        let more = if step > 0.0 { std.f64.ceil((wanted - most) / step) } else { 1.0 }
+        times += std.num.clamp(more, 1.0, MAX_ASSEMBLED.to_f64() + 1.0).to_u64()
+    }
+}
+
+const MAX_ASSEMBLED: u64 = 600
+
+fn Growth.can_repeat(g: Growth) -> bool {
+    for p in g.parts { if p.repeats { return true } }
+    false
+}
+
+/// How much two parts may lie on top of each other.
+fn joint(from: GlyphPart, to: GlyphPart, least: f64) -> f64 {
+    let most = std.f64.min(std.f64.min(from.end, to.start), std.f64.min(from.full, to.full) * 0.9)
+    std.f64.max(most, std.f64.min(least, std.f64.min(from.full, to.full) * 0.9))
+}
+
+/// The shortest and longest length, and how many glyphs that takes.
+fn Growth.lengths(g: Growth, times: u64) -> (f64, f64, u64) {
+    let least = 0.0
+    let most = 0.0
+    let count: u64 = 0
+    let last: Option<GlyphPart> = .None
+    for p in g.parts {
+        let here = if p.repeats { times } else { 1 }
+        if here == 0 { continue }
+        if last is .Some(before) {
+            least -= joint(before, p, g.overlap)
+            most -= g.overlap
+        }
+        let between = (here - 1).to_f64()
+        least += p.full * here.to_f64() - between * joint(p, p, g.overlap)
+        most += p.full * here.to_f64() - between * g.overlap
+        count += here
+        last = .Some(p)
+    }
+    (least, most, count)
+}
+
+/// `tight` is how much of what the joints allow is used, from 0 to 1.
+fn Growth.placed(g: Growth, times: u64, tight: f64) -> Vec<(u32, f64)> {
+    let out: Vec<(u32, f64)> = []
+    let at = 0.0
+    let last: Option<GlyphPart> = .None
+    for p in g.parts {
+        for _ in 0..(if p.repeats { times } else { 1 }) {
+            if last is .Some(before) { at -= g.overlap + (joint(before, p, g.overlap) - g.overlap) * tight }
+            out.push((p.glyph, at))
+            at += p.full
+            last = .Some(p)
+        }
+    }
+    out
+}
+
+/// How long the parts of [[assembled]] are together.
+fn assembled_length(g: Growth, placed: [(u32, f64)]) -> f64 {
+    if placed.len == 0 { return 0.0 }
+    let (glyph, at) = placed[placed.len - 1]
+    for p in g.parts { if p.glyph == glyph { return at + p.full } }
+    at
+}

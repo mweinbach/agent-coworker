@@ -22,6 +22,11 @@
 /// An editor on the screen marks its undo steps with [[slide_edit.Editor.version]]. `Package.cost_since` says what they keep,
 /// and `Package.size_at_most` how large the file gets, which decides how large a video may be that is added.
 ///
+/// Beyond Rust, reading tells what [[slide_edit]] can change here and not there: the sections of a deck and how many masters it
+/// has, comments with their answers, the texts of SmartArt diagrams as `nodes`, where a `link` leads, how a picture is cut as
+/// `crop`, and equations as LaTeX between dollar signs, marked by `"equations": true`, which operations take back in that form.
+/// A layout or a master can be read like a slide, as `layout:Title Only` or `master`, see [[Slides.read_design]].
+///
 /// Different from Rust on purpose:
 /// - A Word document, a workbook, a PDF, an `.odp`, a Keynote file and a file with a password get a sentence that says what
 ///   they are.

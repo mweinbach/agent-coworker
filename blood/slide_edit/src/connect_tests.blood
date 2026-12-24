@@ -1,0 +1,86 @@
+namespace slide_edit
+
+priv const TWO_BOXES: str = "{ 'op': 'add_shape', 'slide': 1, 'x': 100, 'y': 100, 'width': 60, 'height': 40, 'ref': 'a' }, { 'op': 'add_shape', 'slide': 1, 'x': 300, 'y': 180, 'width': 60, 'height': 40, 'ref': 'b' }"
+
+/// Where a line starts and ends.
+fn line_ends(mut ed: Editor, id: str) -> str fails { office_files.Error } {
+    let own = boxed(mut ed, 1, id)?.placed
+    let (from, to) = (own.start(), own.end())
+    "${number_value(rounded(from.x)).encode()} ${number_value(rounded(from.y)).encode()} to ${number_value(rounded(to.x)).encode()} ${number_value(rounded(to.y)).encode()}"
+}
+
+test "a line is led to other shapes" {
+    let ed = build("[{ 'title': 'A' }]")?
+    let made = edited(mut ed, "[$TWO_BOXES, { 'op': 'add_line', 'slide': 1, 'x1': 10, 'y1': 20, 'x2': 50, 'y2': 60, 'color': '#FF0000' }]")?
+    let (a, b, line) = (told(made, "0.shape"), told(made, "1.shape"), told(made, "2.shape"))
+    let _ = edited(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line', 'to_shape': '$b' }]")?
+    assert line_ends(mut ed, line)? == "10 20 to 300 200"
+    let _ = edited(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line', 'from_shape': '$a', 'style': 'elbow' }]")?
+    assert line_ends(mut ed, line)? == "160 120 to 300 200"
+    let xml = xml_at(mut ed, 1)?
+    assert xml.contains("<a:stCxn id=\"$a\" idx=\"3\"/><a:endCxn id=\"$b\" idx=\"1\"/>") && xml.contains("bentConnector3") && xml.contains("FF0000")
+    // Now it moves with its shape. Let go, it stays.
+    let _ = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '$b', 'x': 400 }]")?
+    assert line_ends(mut ed, line)? == "160 120 to 400 200"
+    let _ = edited(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line', 'to_shape': 'none', 'style': 'straight' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '$b', 'x': 500 }]")?
+    assert line_ends(mut ed, line)? == "160 120 to 400 200"
+    let _ = edited(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line', 'x2': 20, 'y2': 120 }]")?
+    assert line_ends(mut ed, line)? == "100 120 to 20 120"
+    assert refused(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$a', 'x2': 20 }]")?.contains("not a line")
+    assert refused(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line', 'to_shape': '$line' }]")?.contains("itself")
+    assert refused(mut ed, "[{ 'op': 'connect_line', 'slide': 1, 'shape': '$line' }]")?.contains("Say where the line leads")
+}
+
+test "shapes get links, and lose them" {
+    let ed = build("[{ 'title': 'A' }, { 'title': 'B' }]")?
+    let made = edited(mut ed, "[$TWO_BOXES, { 'op': 'format_shape', 'shape': 'a', 'link': 'https://a.example/?x=1&y=2' }, { 'op': 'format_shape', 'shape': 'b', 'link': 'slide:2' }, { 'op': 'set_text', 'shape': 'b', 'text': 'Next', 'link': 'slide:next' }]")?
+    let (a, b) = (told(made, "0.shape"), told(made, "1.shape"))
+    assert std.text.show(drawn(mut ed, 1)?.page.ops).contains("a.example")
+    assert xml_at(mut ed, 1)?.contains("hlinkshowjump?jump=nextslide")
+    // The link goes with the slide that it leads to.
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$a', 'link': 'none' }, { 'op': 'delete_slide', 'slide': 2 }]")?
+    let xml = xml_at(mut ed, 1)?
+    assert !xml.contains("hlinksldjump") && count_of(xml, "hlinkClick") == 1
+    assert refused(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$b', 'link': 'nowhere' }]")?.contains("is not a link")
+}
+
+test "a cropped picture keeps the size of what shows" {
+    let ed = build("[{ 'title': 'A' }]")?
+    let made = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 100, 'y': 100, 'width': 200 }]")?
+    let id = told(made, "0.shape")
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': { 'left': 25, 'bottom': 10 } }]")?
+    assert place(mut ed, 1, id)? == "150 100 150 90"
+    assert xml_at(mut ed, 1)?.contains("<a:srcRect l=\"25000\" b=\"10000\"/>")
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': { 'left': 0, 'right': 50 } }]")?
+    assert place(mut ed, 1, id)? == "100 100 100 90"
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': 'none' }]")?
+    assert place(mut ed, 1, id)? == "100 100 200 100"
+    // Another frame, which the picture fills.
+    let _ = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '$id', 'width': 100 }, { 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': 'fill' }]")?
+    assert place(mut ed, 1, id)? == "100 100 100 100" && xml_at(mut ed, 1)?.contains("<a:srcRect l=\"25000\" r=\"25000\"/>")
+    assert refused(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': { 'left': 60, 'right': 50 } }]")?.contains("leaves nothing")
+    assert refused(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '2', 'crop': 'none' }]")?.contains("Only pictures")
+}
+
+test "a turned picture stays in place when it is cropped" {
+    let ed = build("[{ 'title': 'A' }]")?
+    let made = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 100, 'y': 100, 'width': 200 }, { 'op': 'set_position', 'shape': 'p', 'rotation': 90 }]".replace("'width': 200", "'width': 200, 'ref': 'p'"))?
+    let id = told(made, "0.shape")
+    // Turned a quarter it is from 150 to 250 across and from 50 to 250 down. Its left side is on top.
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$id', 'crop': { 'left': 50 } }]")?
+    let r = boxed(mut ed, 1, id)?.placed.bounds()
+    assert rounded(r.x) == 150.0 && rounded(r.y) == 150.0 && rounded(r.w) == 100.0 && rounded(r.h) == 100.0
+}
+
+test "merged cells are taken apart from any place in them" {
+    let ed = build("[{ 'title': 'A' }]")?
+    let made = edited(mut ed, "[{ 'op': 'add_table', 'slide': 1, 'x': 50, 'y': 100, 'width': 300, 'rows': [['a', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']], 'ref': 't' }, { 'op': 'merge_table_cells', 'shape': 't', 'row': 2, 'column': 2, 'rows': 2, 'columns': 2 }]")?
+    let id = told(made, "0.shape")
+    assert refused(mut ed, "[{ 'op': 'split_table_cells', 'slide': 1, 'shape': '$id', 'row': 1, 'column': 2 }]")?.contains("is not merged")
+    let done = edited(mut ed, "[{ 'op': 'split_table_cells', 'slide': 1, 'shape': '$id', 'row': 3, 'column': 3 }]")?
+    assert told(done, "0.row") == "2" && told(done, "0.columns") == "2"
+    let xml = xml_at(mut ed, 1)?
+    for name in ["hMerge", "vMerge", "gridSpan", "rowSpan"] { assert !xml.contains(name) }
+    assert refused(mut ed, "[{ 'op': 'split_table_cells', 'slide': 1, 'shape': '$id', 'row': 4, 'column': 1 }]")?.contains("has 3 rows")
+}

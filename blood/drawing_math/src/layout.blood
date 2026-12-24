@@ -1,0 +1,1092 @@
+// Puts the parts of equations together, as TeX does and with the lengths of the font.
+
+namespace drawing_math
+
+/// Something in a line of an equation.
+struct Atom {
+    piece: Piece = Piece {}
+    is_space: bool = false
+    mark: Option<Mark> = .None
+    /// Whether a line may end before it whatever it is.
+    may_break: bool = false
+    /// How many brackets are around it.
+    depth: u32 = 0
+}
+
+/// Whether brackets and so on are one thing, or a line may end in them.
+@derive(Copy, Eq)
+enum Spread { Whole, Open }
+
+fn Setter.items(mut s: Setter, mut r: drawing_text.FontReader, items: [Item], level: Level) -> Piece {
+    let atoms: Vec<Atom> = []
+    s.add_atoms(mut r, items, level, .Whole, 0, mut atoms)
+    s.joined_piece(move atoms, level)
+}
+
+/// Items in a line, with where the marks in it are.
+struct Row { piece: Piece, marks: Vec<f64> = [] }
+
+/// A binary sign with nothing before it or after it is a sign of what follows, as in -1.
+fn settle_kinds(mut atoms: Vec<Atom>) {
+    let last: Option<u64> = .None
+    for i in 0..atoms.len() {
+        if atoms[i].is_space || atoms[i].mark.is_some() { continue }
+        let kind = atoms[i].piece.kind
+        let before: Option<Kind> = match last { .Some(j) => .Some(atoms[j].piece.end), .None => .None }
+        if kind == .Binary {
+            let is_sign = match before {
+                .None => true
+                .Some(b) => match b { .Binary | .Operator | .Relation | .Open | .Punctuation => true, .Ordinary | .Close | .Inner => false }
+            }
+            if is_sign {
+                atoms[i].piece.kind = .Ordinary
+                atoms[i].piece.end = .Ordinary
+            }
+        }
+        if before == .Some(.Binary) && (kind == .Relation || kind == .Close || kind == .Punctuation) {
+            if last is .Some(j) {
+                atoms[j].piece.end = .Ordinary
+                if atoms[j].piece.kind == .Binary { atoms[j].piece.kind = .Ordinary }
+            }
+        }
+        last = .Some(i)
+    }
+    if last is .Some(j) { if atoms[j].piece.end == .Binary && atoms[j].piece.kind == .Binary {
+        atoms[j].piece.kind = .Ordinary
+        atoms[j].piece.end = .Ordinary
+    } }
+}
+
+fn Setter.joined(s: Setter, move atoms: Vec<Atom>, level: Level) -> Row {
+    settle_kinds(mut atoms)
+    s.placed_row(move atoms, level)
+}
+
+fn Setter.joined_piece(s: Setter, move atoms: Vec<Atom>, level: Level) -> Piece {
+    let Row { piece, .. } = move s.joined(move atoms, level)
+    piece
+}
+
+/// Puts atoms whose kinds are settled next to each other.
+fn Setter.placed_row(s: Setter, move atoms: Vec<Atom>, level: Level) -> Row {
+    let unit = s.size(0, level) / 18.0
+    let out = Piece {}
+    let marks: Vec<f64> = []
+    let x = 0.0f64
+    let last: Option<Kind> = .None
+    let lean = 0.0f64
+    let count: u64 = 0
+    // A mark is after the space that belongs before what follows it.
+    let waiting: u64 = 0
+    for atom in move atoms {
+        let Atom { piece, is_space, mark, .. } = move atom
+        if mark is .Some(m) {
+            if m == .Align { waiting += 1 }
+            continue
+        }
+        if !is_space {
+            let space = match last { .Some(before) => space_between(before, piece.kind), .None => NO_SPACE }
+            let gap = if space.in_scripts || level.step < 2 { space.amount * unit } else { 0.0 }
+            if gap == 0.0 && piece.lean <= 0.0 { x += lean }
+            x += gap
+        } else { x += lean }
+        for _ in 0..waiting { marks.push(x) }
+        waiting = 0
+        lean = piece.lean
+        if !is_space {
+            if last.is_none() { out.kind = piece.kind }
+            last = .Some(piece.end)
+        }
+        count += 1
+        if count == 1 {
+            out.glyph = piece.glyph
+            out.accent = piece.accent
+        }
+        let width = piece.width
+        out.put(move piece, x, 0.0)
+        x += width
+        out.width = x
+    }
+    for _ in 0..waiting { marks.push(x) }
+    if count != 1 {
+        out.glyph = .None
+        out.accent = .None
+    }
+    out.lean = lean
+    out.end = last ?? .Ordinary
+    Row { piece: out, marks }
+}
+
+/// How high and deep the parts are.
+fn reach(atoms: [Atom]) -> (f64, f64) {
+    let above = 0.0
+    let below = 0.0
+    for a in atoms {
+        above = std.f64.max(above, a.piece.above)
+        below = std.f64.max(below, a.piece.below)
+    }
+    (above, below)
+}
+
+fn add(mut out: Vec<Atom>, move piece: Piece, depth: u32) { out.push(Atom { piece, depth }) }
+
+fn Setter.add_atoms(mut s: Setter, mut r: drawing_text.FontReader, items: [Item], level: Level, spread: Spread, depth: u32, mut out: Vec<Atom>) {
+    for item in items {
+        match item {
+            .Run(run) => s.add_run(mut r, run, level, depth, mut out)
+            .Fraction(f) => add(mut out, s.fraction(mut r, f, level), depth)
+            .Scripts(o) => add(mut out, s.scripts(mut r, o, level), depth)
+            .Root(o) => add(mut out, s.root(mut r, o, level), depth)
+            .Nary(n) => {
+                let inner: Vec<Atom> = []
+                s.add_atoms(mut r, n.inner, level, spread, depth + 1, mut inner)
+                let sign = s.big_sign(mut r, n, reach(inner), level)
+                if spread == .Open {
+                    add(mut out, move sign, depth)
+                    out.append_move(move inner)
+                } else {
+                    let all: Vec<Atom> = []
+                    add(mut all, move sign, depth)
+                    all.append_move(move inner)
+                    add(mut out, s.joined_piece(move all, level), depth)
+                }
+            }
+            .Fence(f) => if spread == .Open { s.add_fence(mut r, f, level, depth, mut out) } else {
+                let parts: Vec<Atom> = []
+                s.add_fence(mut r, f, level, depth, mut parts)
+                let p = s.joined_piece(move parts, level)
+                p.kind = .Open
+                p.end = .Close
+                p.lean = 0.0
+                add(mut out, move p, depth)
+            }
+            .Matrix(m) => add(mut out, s.matrix(mut r, m, level), depth)
+            .Stack(o) => add(mut out, s.stack(mut r, o, level), depth)
+            .Accent(a) => add(mut out, s.accent(mut r, a, level), depth)
+            .Bar(b) => add(mut out, s.bar(mut r, b, level), depth)
+            .Boxed(b) => {
+                let p = s.items(mut r, b.inner, level)
+                if b.is_operator && p.kind != .Binary && p.kind != .Operator { p = p.as_kind(.Relation) }
+                out.push(Atom { piece: p, may_break: b.may_break, depth })
+            }
+            .Frame(f) => add(mut out, s.frame(mut r, f, level), depth)
+            .Function(f) => {
+                let name = s.items(mut r, f.name, level)
+                name.end = .Operator
+                name.kind = .Operator
+                if spread == .Open {
+                    add(mut out, move name, depth)
+                    s.add_atoms(mut r, f.inner, level, spread, depth, mut out)
+                } else {
+                    let all: Vec<Atom> = []
+                    add(mut all, move name, depth)
+                    s.add_atoms(mut r, f.inner, level, spread, depth, mut all)
+                    add(mut out, s.joined_piece(move all, level), depth)
+                }
+            }
+            .Limit(l) => add(mut out, s.limit(mut r, l, level), depth)
+            .Group(g) => add(mut out, s.group(mut r, g, level), depth)
+            .Phantom(p) => {
+                let inner = s.items(mut r, p.inner, level)
+                if !p.is_shown { inner.ops.clear() }
+                if p.no_width { inner.width = 0.0 }
+                if p.no_height { inner.above = 0.0 }
+                if p.no_depth { inner.below = 0.0 }
+                inner.glyph = .None
+                add(mut out, move inner, depth)
+            }
+            .Sized(o) => {
+                let step = std.num.clamp(std.num.max(level.step, 1).to_i32() - o.steps, 1, 3).to_u32()
+                add(mut out, s.items(mut r, o.inner, Level { step, is_cramped: level.is_cramped }), depth)
+            }
+            .Mark(m) => out.push(Atom { mark: .Some(m), depth })
+        }
+    }
+}
+
+/// Characters that only say how others belong together.
+fn is_silent(c: u32) -> bool { is_between(c, 0x2061, 0x2064) || is_between(c, 0x200B, 0x200F) || c == 0x2060 || c == 0xFEFF || c == 0xAD }
+
+fn is_combining(c: u32) -> bool { is_between(c, 0x300, 0x36F) || is_between(c, 0x20D0, 0x20F0) || is_between(c, 0xFE00, 0xFE0F) || is_between(c, 0xE0100, 0xE01EF) }
+
+/// Letters of scripts that need the ones next to them, or whose words are set as in a text.
+fn is_word_letter(c: u32) -> bool {
+    is_between(c, 0x400, 0x1FFF) || is_between(c, 0x2E80, 0xD7FF) || is_between(c, 0xF900, 0xFAFF) || is_between(c, 0xFB1D, 0xFDFF) || is_between(c, 0xFE70, 0xFFEF) ||
+        is_between(c, 0x1F000, 0x3FFFF) || is_between(c, 0xC0, 0x24F) && c != 0xD7 && c != 0xF7
+}
+
+/// The width of a space in parts of the size of letters. None when it's not one, and 0 for what the font says.
+fn space_width(c: u32) -> Option<f64> {
+    match c {
+        ' ' | 0xA0 | '\t' => .Some(0.0)
+        0x2000 | 0x2002 => .Some(0.5)
+        0x2001 | 0x2003 | 0x3000 => .Some(1.0)
+        0x2004 => .Some(0.3333)
+        0x2005 => .Some(0.25)
+        0x2006 | 0x2009 | 0x202F => .Some(0.1667)
+        0x2007 => .Some(0.5)
+        0x2008 | 0x205F => .Some(0.2222)
+        0x200A => .Some(0.0556)
+        _ => .None
+    }
+}
+
+/// How signs of a keyboard look in an equation.
+fn as_sign(c: u32) -> u32 { match c { '-' | 0x2010 | 0x2011 => 0x2212, '*' => 0x2217, '\'' => 0x2032, _ => c } }
+
+/// How many bytes of plain text are laid out at once.
+const LONG_PART: u64 = 40
+
+fn Setter.add_run(mut s: Setter, mut r: drawing_text.FontReader, run: MathRun, level: Level, depth: u32, mut out: Vec<Atom>) {
+    let letters = run.letters
+    let size = s.size(run.look, level)
+    let is_long = run.text.len() > s.letters_left
+    s.letters_left -= std.num.min(run.text.len(), s.letters_left)
+    if is_long {
+        // In parts, between which a line may end.
+        let from: u64 = 0
+        while from < run.text.len() {
+            let to = run.text.floor_char_boundary(std.num.min(from + LONG_PART, run.text.len()))
+            let part = run.text[from..to].clone()
+            out.push(Atom { piece: s.plain_text(mut r, part, run.look, level), may_break: true, depth })
+            from = to
+        }
+        return
+    }
+    if letters.is_text {
+        add(mut out, s.plain_text(mut r, run.text, run.look, level), depth)
+        return
+    }
+    let chars: Vec<(u32, u64)> = []
+    let at: u64 = 0
+    for c in run.text.chars() {
+        let code: u32 = c
+        chars.push((code, at))
+        at += bytes_of(code)
+    }
+    chars.push((0, at))
+    let i: u64 = 0
+    let end = chars.len() - 1
+    while i < end {
+        let (c, from) = chars[i]
+        if is_silent(c) {
+            i += 1
+            continue
+        }
+        if space_width(c) is .Some(width) {
+            let wide = if width > 0.0 { width * size } else { size * 0.25 }
+            out.push(Atom { piece: Piece { width: wide }, is_space: true, depth })
+            i += 1
+            continue
+        }
+        let next = i + 1
+        let is_number = is_between(c, '0', '9')
+        let is_word = is_word_letter(c)
+        let is_name = !is_italic(letters.shape) && letters.alphabet != .Script && letters.alphabet != .DoubleStruck && letters.alphabet != .Fraktur && is_ascii_letter(c)
+        while next < end {
+            let (d, _) = chars[next]
+            let after = chars[next + 1].0
+            if is_combining(d) || is_number && (is_between(d, '0', '9') || (d == '.' || d == ',') && is_between(after, '0', '9')) || is_word && is_word_letter(d) || is_name && is_ascii_letter(d) {
+                next += 1
+            } else { break }
+        }
+        let text = "${run.text[from..chars[next].1]}"
+        i = next
+        if is_word || is_number && next > from + 1 || is_name {
+            let p = if is_word { s.plain_text(mut r, text, run.look, level) } else { s.word(mut r, text, letters, run.look, level) }
+            add(mut out, move p, depth)
+            continue
+        }
+        let sign = as_sign(c)
+        let p = if sign == c { s.letter(mut r, text, letters, run.look, level) } else {
+            s.letter(mut r, "${text_of(sign)}${text[char_length(text)..text.len()]}", letters, run.look, level)
+        }
+        let kind: Kind = if letters.is_literal { .Ordinary } else { sign_kind(sign) }
+        add(mut out, p.as_kind(kind), depth)
+    }
+}
+
+fn is_ascii_letter(c: u32) -> bool { is_between(c, 'a', 'z') || is_between(c, 'A', 'Z') }
+
+/// Several digits or upright letters.
+fn Setter.word(mut s: Setter, mut r: drawing_text.FontReader, text: str, letters: Letters, look: u32, level: Level) -> Piece {
+    let changed = ""
+    for c in text.chars() { push_char(mut changed, letter_for(c, letters)) }
+    let style = s.letter_style(look, level)
+    if changed != text {
+        let p = s.inked(mut r, changed, style)
+        if !p.lacks_glyph() && s.is_own_face(p) {
+            p.lean = 0.0
+            return p
+        }
+        style.emphasis = drawing_fonts.Emphasis { bold: is_bold(letters.shape), italic: false }
+        match letters.alphabet { .Monospace => style.family = "Courier New", .SansSerif => style.family = "Arial", .Roman | .Script | .Fraktur | .DoubleStruck => {} }
+    }
+    if s.style(look).emphasis.bold { style.emphasis.bold = true }
+    let p = s.inked(mut r, text, style)
+    p.lean = 0.0
+    if letters.alphabet == .DoubleStruck { p = hollow(r.book(), move p) }
+    p
+}
+
+/// Text like any other, in the font that it has.
+fn Setter.plain_text(mut s: Setter, mut r: drawing_text.FontReader, text: str, look: u32, level: Level) -> Piece {
+    let style = sound_style(s.style(look))
+    style.size = s.size(look, level)
+    if !r.book().has_family(style.family) { if style.family == "Cambria Math" { style.family = s.family.clone() } }
+    let p = s.inked(mut r, text, style)
+    p.lean = 0.0
+    p.glyph = .None
+    p
+}
+
+/// A horizontal line for fractions and roots.
+fn Setter.rule(s: Setter, look: u32, level: Level, part: f64) -> f64 { std.f64.max(part * s.size(look, level), 0.05) }
+
+fn Setter.axis(s: Setter, level: Level) -> f64 { s.constants.axis * s.size(0, level) }
+
+fn Setter.fraction(mut s: Setter, mut r: drawing_text.FontReader, f: Fraction, level: Level) -> Piece {
+    match f.kind {
+        .Bar | .NoBar => s.upright_fraction(mut r, f, level)
+        .Linear => {
+            let atoms: Vec<Atom> = []
+            add(mut atoms, s.items(mut r, f.top, level), 0)
+            add(mut atoms, s.letter(mut r, "/", Letters { shape: .Plain }, f.look, level), 0)
+            add(mut atoms, s.items(mut r, f.bottom, level), 0)
+            s.joined_piece(move atoms, level).as_kind(.Ordinary)
+        }
+        .Skewed => {
+            let part = level.part()
+            let top = s.items(mut r, f.top, part)
+            let bottom = s.items(mut r, f.bottom, part.cramped())
+            let size = s.size(f.look, level)
+            let axis = s.axis(level)
+            let half_gap = s.constants.skew_down * size / 2.0
+            let up = axis + half_gap + std.f64.max(top.below, 0.0)
+            let down = std.f64.max(bottom.above, s.x_height * s.size(f.look, part)) + half_gap - axis
+            let high = std.f64.max(up + top.above, axis + 0.4 * size)
+            let low = std.f64.max(down + bottom.below, 0.4 * size - axis)
+            let length = high + low
+            let slash = drawn_outline(.Slash, false, length, Look { size: s.size(f.look, part), rule: s.constants.rule, color: s.color(f.look) }, .Up).raised(-low)
+            let lap = s.constants.skew_across * size * 0.35
+            let start = std.f64.max(top.width - lap, 0.0)
+            let width = slash.width
+            let out = Piece {}
+            out.put(move top, 0.0, up)
+            out.put(move slash, start, 0.0)
+            out.put(move bottom, std.f64.max(start + width - lap, 0.0), -down)
+            out
+        }
+    }
+}
+
+fn Setter.upright_fraction(mut s: Setter, mut r: drawing_text.FontReader, f: Fraction, around: Level) -> Piece {
+    let level = if s.defaults.small_fractions { around.text() } else { around }
+    let part = level.part()
+    let top = s.items(mut r, f.top, part)
+    let bottom = s.items(mut r, f.bottom, part.cramped())
+    s.keep_height(mut top, part)
+    s.keep_height(mut bottom, part)
+    let c = s.constants.clone()
+    let size = s.size(f.look, level)
+    let is_big = level.is_display()
+    let axis = s.axis(level)
+    let pad = 0.08 * size
+    let width = std.f64.max(std.f64.max(top.width, bottom.width), 0.4 * size)
+    let up = size * (if f.kind == .NoBar { if is_big { c.stack_display_up } else { c.stack_up } } else if is_big { c.top_display_up } else { c.top_up })
+    let down = size * (if f.kind == .NoBar { if is_big { c.stack_display_down } else { c.stack_down } } else if is_big { c.bottom_display_down } else { c.bottom_down })
+    let out = Piece { width: width + 2.0 * pad }
+    if f.kind == .NoBar {
+        let gap = size * (if is_big { c.stack_display_gap } else { c.stack_gap })
+        let has = up - top.below - (bottom.above - down)
+        if has < gap {
+            up += (gap - has) / 2.0
+            down += (gap - has) / 2.0
+        }
+    } else {
+        let rule = s.rule(f.look, level, c.rule)
+        let above = size * (if is_big { c.top_display_gap } else { c.top_gap })
+        let below = size * (if is_big { c.bottom_display_gap } else { c.bottom_gap })
+        up = std.f64.max(up, axis + rule / 2.0 + above + top.below)
+        down = std.f64.max(down, bottom.above + below + rule / 2.0 - axis)
+        out.fill(pad, axis - rule / 2.0, width, rule, s.color(f.look))
+    }
+    let left = pad + (width - top.width) / 2.0
+    out.put(move top, left, up)
+    left = pad + (width - bottom.width) / 2.0
+    out.put(move bottom, left, -down)
+    out.width = width + 2.0 * pad
+    out.as_kind(.Inner)
+}
+
+/// An empty part keeps the height of small letters, so that what is around it stays where it is.
+fn Setter.keep_height(s: Setter, mut p: Piece, level: Level) {
+    if p.ops.is_empty() { p.above = std.f64.max(p.above, s.x_height * s.size(0, level)) }
+}
+
+/// How far a script moves towards a glyph with a slanted side.
+fn Setter.script_kern(s: Setter, r: drawing_text.FontReader, base: Option<OneGlyph>, script: Option<OneGlyph>, corners: (Corner, Corner), heights: [(f64, f64)]) -> f64 {
+    let most = -std.f64.INFINITY
+    for (at_base, at_script) in heights { most = std.f64.max(most, kern_at(r, base, corners.0, at_base) + kern_at(r, script, corners.1, at_script)) }
+    if std.f64.is_finite(most) { most } else { 0.0 }
+}
+
+fn kern_at(r: drawing_text.FontReader, glyph: Option<OneGlyph>, corner: Corner, height: f64) -> f64 {
+    let .Some(g) = glyph else { return 0.0 }
+    let book = r.book()
+    let .Some(table) = book.font(g.face).table("MATH") else { return 0.0 }
+    let units = std.f64.max(book.units_per_em(g.face), 1.0)
+    if g.size <= 0.0 { return 0.0 }
+    corner_kern(table, g.id, corner, height * units / g.size) * g.size / units
+}
+
+/// Where scripts go: how far the upper one is raised and the lower one is let down.
+fn Setter.script_shifts(s: Setter, base: Piece, is_letter: bool, above: Option<view Piece>, below: Option<view Piece>, look: u32, level: Level) -> (f64, f64) {
+    let c = s.constants.clone()
+    let size = s.size(look, level)
+    let up = if is_letter { 0.0 } else { base.above - c.sup_drop_max * size }
+    let down = if is_letter { 0.0 } else { base.below + c.sub_drop_min * size }
+    if above is .Some(p) {
+        up = std.f64.max(up, size * (if level.is_cramped { c.sup_up_cramped } else { c.sup_up }))
+        up = std.f64.max(up, p.below + c.sup_bottom_min * size)
+    }
+    if below is .Some(p) {
+        down = std.f64.max(down, c.sub_down * size)
+        if above is .Some(q) {
+            let gap = up - q.below - (p.above - down)
+            let least = c.scripts_gap * size
+            if gap < least {
+                down += least - gap
+                let more = c.sup_bottom_max_with_sub * size - (up - q.below)
+                if more > 0.0 {
+                    up += more
+                    down -= more
+                }
+            }
+        } else { down = std.f64.max(down, p.above - c.sub_top_max * size) }
+    }
+    (up, down)
+}
+
+fn as_view(p: Option<Piece>) -> Option<view Piece> { match p { .Some(q) => .Some(q), .None => .None } }
+
+fn only_primes(items: [Item]) -> bool {
+    if items.len != 1 { return false }
+    if items[0] is .Run(run) {
+        for c in run.text.chars() { if c != '\'' && !is_between(c, 0x2032, 0x2034) && c != 0x2057 { return false } }
+        return run.text != ""
+    }
+    false
+}
+
+/// Primes are raised by themselves in fonts, and so they stand on the line of what they belong to.
+fn Setter.primed(mut s: Setter, mut r: drawing_text.FontReader, move base: Piece, items: [Item], level: Level) -> Piece {
+    let primes = s.items(mut r, items, level)
+    let up = std.f64.max(base.above - primes.above, 0.0)
+    if base.glyph.is_some() { up = 0.0 }
+    let x = base.width + base.lean
+    base.glyph = .None
+    base.lean = 0.0
+    base.put(move primes, x, up)
+    base
+}
+
+fn Setter.scripts(mut s: Setter, mut r: drawing_text.FontReader, o: Scripts, level: Level) -> Piece {
+    let base = s.items(mut r, o.base, level)
+    if o.side == .After && o.below.is_none() { if o.above is .Some(items) { if only_primes(items) { return s.primed(mut r, move base, items, level) } } }
+    let above: Option<Piece> = match o.above { .Some(items) => .Some(s.items(mut r, items, level.above())), .None => .None }
+    let below: Option<Piece> = match o.below { .Some(items) => .Some(s.items(mut r, items, level.below())), .None => .None }
+    if base.ops.is_empty() { base.above = std.f64.max(base.above, s.x_height * s.size(o.look, level)) }
+    let is_letter = base.glyph.is_some()
+    let (up, down) = s.script_shifts(base, is_letter, as_view(above), as_view(below), o.look, level)
+    let after = s.constants.after_script * s.size(o.look, level)
+    let out = Piece { kind: base.kind, end: base.end }
+    if o.side == .Before {
+        let wide = 0.0
+        if above is .Some(p) { wide = std.f64.max(wide, p.width) }
+        if below is .Some(p) { wide = std.f64.max(wide, p.width) }
+        if move above is .Some(p) {
+            let left = wide - p.width
+            out.put(move p, left, up)
+        }
+        if move below is .Some(p) {
+            let left = wide - p.width
+            out.put(move p, left, -down)
+        }
+        out.lean = base.lean
+        let width = base.width
+        out.put(move base, after + wide, 0.0)
+        out.width = after + wide + width
+        return out
+    }
+    let width = base.width
+    let lean = base.lean
+    let glyph = base.glyph
+    let (high, low) = (base.above, base.below)
+    out.put(move base, 0.0, 0.0)
+    if move above is .Some(p) {
+        let heights: [(f64, f64); 2] = [(up - p.below, -p.below), (high, high - up)]
+        let kern = s.script_kern(r, glyph, p.glyph, (.TopRight, .BottomLeft), heights)
+        out.put(move p, std.f64.max(width + lean + kern, 0.0), up)
+    }
+    if move below is .Some(p) {
+        let heights: [(f64, f64); 2] = [(p.above - down, p.above), (-low, down - low)]
+        let kern = s.script_kern(r, glyph, p.glyph, (.BottomRight, .TopLeft), heights)
+        out.put(move p, std.f64.max(width + kern, 0.0), -down)
+    }
+    out.width += after
+    out
+}
+
+fn Setter.root(mut s: Setter, mut r: drawing_text.FontReader, o: Root, level: Level) -> Piece {
+    let inner = s.items(mut r, o.inner, level.cramped())
+    s.keep_height(mut inner, level)
+    let c = s.constants.clone()
+    let size = s.size(o.look, level)
+    let rule = s.rule(o.look, level, c.root_rule)
+    let gap = size * (if level.is_display() { c.root_display_gap } else { c.root_gap })
+    let need = std.f64.max(inner.above, 0.0) + inner.below + gap + rule
+    let look = Look { size, rule: c.root_rule, color: s.color(o.look) }
+    let sign = if s.face.is_some() { s.grown(mut r, "√", need, o.look, level, .Up).0 } else { drawn_root(std.f64.max(need, 0.9 * size), look) }
+    let has = sign.height()
+    if has > need { gap += (has - need) / 2.0 }
+    let top = std.f64.max(inner.above, 0.0) + gap + rule
+    let up = top - sign.above
+    let bottom = top - has
+    let out = Piece {}
+    let x = 0.0
+    if !o.degree.is_empty() {
+        let degree = s.items(mut r, o.degree, Level { step: 3, is_cramped: level.is_cramped })
+        let before = std.f64.max(c.before_degree * size, 0.0)
+        // A wide degree moves the sign to the right.
+        let hook = std.f64.min(std.f64.max(-c.after_degree * size, 0.0), degree.width + before)
+        x = before + degree.width - hook
+        let raise = bottom + c.degree_raise * has + degree.below
+        out.put(move degree, before, raise)
+    }
+    let from = x + sign.width
+    let width = inner.width + std.f64.min(inner.lean, 0.2 * size)
+    out.put(move sign, x, up)
+    out.fill(from - 0.01 * size, top - rule, width + 0.01 * size, rule, look.color)
+    out.put(move inner, from, 0.0)
+    out.width = from + width
+    out.above = std.f64.max(out.above, top + c.root_extra * size)
+    out
+}
+
+/// A big sign such as a sum, in the middle of the line. `need` is how high it is at least.
+fn Setter.sized_sign(mut s: Setter, mut r: drawing_text.FontReader, sign: str, need: f64, look: u32, level: Level) -> Piece {
+    let size = s.size(look, level)
+    let c = first_char(sign)
+    let normal = s.letter(mut r, sign, Letters { shape: .Plain }, look, level)
+    let wanted = need
+    if level.is_display() {
+        let least = if s.constants.big_sign_height > 0.0 { s.constants.big_sign_height * size } else { normal.height() * (if is_integral(c) { 1.8 } else { 1.4 }) }
+        wanted = std.f64.max(wanted, least)
+    }
+    let p = if normal.height() >= wanted { normal } else {
+        let has_forms = match normal.glyph { .Some(g) => s.growth(r, g.face, g.id, .Up).is_some(), .None => false }
+        if has_forms { s.grown(mut r, sign, wanted, look, level, .Up).0 } else { enlarged(move normal, wanted) }
+    }
+    let up = s.axis(level) - (p.above - p.below) / 2.0
+    p.raised(up).as_kind(.Operator)
+}
+
+/// The same letter in a bigger size.
+fn enlarged(move p: Piece, height: f64) -> Piece {
+    let has = p.height()
+    if has <= 0.0 { return p }
+    let by = std.num.clamp(height / has, 1.0, 400.0)
+    let ops: Vec<Placed> = []
+    for one in move p.ops {
+        ops.push(Placed { op: match move one.op {
+            .Glyphs(run) => {
+                let glyphs = [drawing.Glyph { id: g.id, x: g.x * by, y: g.y * by, advance: g.advance * by, text: g.text } for g in run.glyphs]
+                .Glyphs(drawing.GlyphRun { face: run.face, size: run.size * by, color: run.color, x: run.x * by, y: run.y * by, width: run.width * by, glyphs, text: run.text.clone() })
+            }
+            // Lines keep their thickness.
+            .Path(q) => .Path(drawing.PathOp { path: q.path.transformed(drawing.Transform.scale(by, by)), ..q })
+            other => other
+        }, x: one.x * by, y: one.y * by })
+    }
+    Piece { width: p.width * by, above: p.above * by, below: p.below * by, ops, lean: p.lean * by }
+}
+
+/// The sign of a sum or integral with its limits.
+fn Setter.big_sign(mut s: Setter, mut r: drawing_text.FontReader, n: Nary, inner: (f64, f64), level: Level) -> Piece {
+    let axis = s.axis(level)
+    let need = if n.grows { 2.0 * std.f64.max(inner.0 - axis, inner.1 + axis) } else { 0.0 }
+    let sign = if n.sign == "" { Piece { kind: .Operator, end: .Operator } } else { s.sized_sign(mut r, n.sign, need, n.look, level) }
+    let c = first_char(n.sign)
+    let place = n.limits ?? (if is_integral(c) { s.defaults.integral_limits } else { s.defaults.sum_limits })
+    // Lines of text would be pushed apart, and so Word and TeX put them at the side there.
+    if !level.is_display() { place = .Side }
+    let above: Option<Piece> = match n.above { .Some(items) => .Some(s.items(mut r, items, level.above())), .None => .None }
+    let below: Option<Piece> = match n.below { .Some(items) => .Some(s.items(mut r, items, level.below())), .None => .None }
+    if place == .UnderOver { return s.with_limits(move sign, move above, move below, n.look, level).as_kind(.Operator) }
+    let (up, down) = s.script_shifts(sign, false, as_view(above), as_view(below), n.look, level)
+    let out = Piece {}
+    let width = sign.width
+    let lean = if is_integral(c) { sign.lean } else { 0.0 }
+    let has_table = match sign.glyph { .Some(g) => r.book().font(g.face).table("MATH").is_some(), .None => s.face.is_some() }
+    // Integrals lean, and what's at their foot goes under that. Where the font doesn't say how far, it's a part of the height.
+    let foot = if has_table { lean } else if is_integral(c) && c != 0x222B { sign.height() * 0.14 } else { 0.0 }
+    out.put(move sign, 0.0, 0.0)
+    if move above is .Some(p) { out.put(move p, width + (if has_table { 0.0 } else { lean }), up) }
+    if move below is .Some(p) { out.put(move p, std.f64.max(width - foot, 0.0), -down) }
+    out.width += s.constants.after_script * s.size(n.look, level)
+    out.as_kind(.Operator)
+}
+
+/// Puts something small above and below.
+fn Setter.with_limits(s: Setter, move base: Piece, move above: Option<Piece>, move below: Option<Piece>, look: u32, level: Level) -> Piece {
+    let c = s.constants.clone()
+    let size = s.size(look, level)
+    let half_lean = base.lean / 2.0
+    let middle = base.width / 2.0
+    let left = 0.0
+    if above is .Some(p) { left = std.f64.min(left, middle + half_lean - p.width / 2.0) }
+    if below is .Some(p) { left = std.f64.min(left, middle - half_lean - p.width / 2.0) }
+    middle -= left
+    let out = Piece { kind: base.kind, end: base.end }
+    let (high, low) = (base.above, base.below)
+    out.put(move base, -left, 0.0)
+    if move above is .Some(p) {
+        let gap = std.f64.max(c.upper_gap * size, c.upper_rise * size - p.below)
+        let x = middle + half_lean - p.width / 2.0
+        let up = high + gap + p.below
+        out.put(move p, x, up)
+    }
+    if move below is .Some(p) {
+        let gap = std.f64.max(c.lower_gap * size, c.lower_drop * size - p.above)
+        let x = middle - half_lean - p.width / 2.0
+        let down = low + gap + p.above
+        out.put(move p, x, -down)
+    }
+    out
+}
+
+fn Setter.limit(mut s: Setter, mut r: drawing_text.FontReader, o: Limit, level: Level) -> Piece {
+    let base = s.items(mut r, o.base, level)
+    s.keep_height(mut base, level)
+    let limit = s.items(mut r, o.limit, if o.side == .Above { level.above() } else { level.below() })
+    match o.side {
+        .Above => s.with_limits(move base, .Some(limit), .None, o.look, level)
+        .Below => s.with_limits(move base, .None, .Some(limit), o.look, level)
+    }
+}
+
+fn Setter.add_fence(mut s: Setter, mut r: drawing_text.FontReader, f: Fence, level: Level, depth: u32, mut out: Vec<Atom>) {
+    let parts: Vec<Vec<Atom>> = []
+    let above = 0.0
+    let below = 0.0
+    let mostly: Spread = .Open
+    for part in f.parts {
+        let atoms: Vec<Atom> = []
+        s.add_atoms(mut r, part, level, mostly, depth + 1, mut atoms)
+        let (a, b) = reach(atoms)
+        above = std.f64.max(above, a)
+        below = std.f64.max(below, b)
+        parts.push(atoms)
+    }
+    add(mut out, s.fence_sign(mut r, f, f.open, (above, below), level).as_kind(.Open), depth)
+    let is_first = true
+    for atoms in move parts {
+        if !is_first && f.separator != "" {
+            let sign = s.fence_sign(mut r, f, f.separator, (above, below), level)
+            add(mut out, sign.as_kind(if f.separator == "," || f.separator == ";" { .Punctuation } else { .Ordinary }), depth)
+        }
+        is_first = false
+        out.append_move(move atoms)
+    }
+    add(mut out, s.fence_sign(mut r, f, f.close, (above, below), level).as_kind(.Close), depth)
+}
+
+fn Setter.fence_sign(mut s: Setter, mut r: drawing_text.FontReader, f: Fence, sign: str, reach: (f64, f64), level: Level) -> Piece {
+    if sign == "" { return Piece { width: 0.0 } }
+    let size = s.size(f.look, level)
+    let axis = s.axis(level)
+    let (above, below) = reach
+    let need = 0.0
+    if f.grows && f.separator_grows(sign) {
+        if f.is_centered {
+            let half = std.f64.max(above - axis, below + axis)
+            need = std.f64.max(half * 2.0 * 0.92, half * 2.0 - 0.25 * size)
+        } else { need = above + below }
+        // Small differences would only make brackets look uneven.
+        if need < size * 1.12 { need = 0.0 }
+    }
+    let (p, has_grown) = s.grown(mut r, sign, need, f.look, level, .Up)
+    if !has_grown { return p }
+    let up = if f.is_centered { axis - (p.above - p.below) / 2.0 } else { (above - below) / 2.0 - (p.above - p.below) / 2.0 }
+    p.raised(up)
+}
+
+/// Commas between parts stay small.
+fn Fence.separator_grows(f: Fence, sign: str) -> bool { sign != f.separator || sign == f.open || sign == f.close || upright_outline(first_char(sign)).is_some() }
+
+/// Where the lines of something go: how far each is above the line of the text around it.
+fn Setter.row_places(s: Setter, reaches: [(f64, f64)], gap: Gap, at: Upright, least: f64, level: Level) -> Vec<f64> {
+    let size = s.size(0, level)
+    let out: Vec<f64> = []
+    if reaches.len == 0 { return out }
+    let down = 0.0
+    for i in 0..reaches.len {
+        if i > 0 {
+            down += match gap {
+                .Normal(times) => std.f64.max(1.2 * times * size, reaches[i - 1].1 + reaches[i].0 + least * times * size)
+                .Points(points) => points
+            }
+        }
+        out.push(-down)
+    }
+    let last = reaches[reaches.len - 1].1
+    let up = match at {
+        .Top => 0.0
+        .Center => s.axis(level) + (down + last - reaches[0].0) / 2.0
+        .Bottom => down
+    }
+    for place in mut out { place += up }
+    out
+}
+
+fn Setter.matrix(mut s: Setter, mut r: drawing_text.FontReader, m: Matrix, level: Level) -> Piece {
+    let inner = level.text()
+    let size = s.size(m.look, level)
+    let rows: Vec<Vec<Piece>> = []
+    let widths: Vec<f64> = []
+    let reaches: Vec<(f64, f64)> = []
+    for row in m.rows {
+        let cells: Vec<Piece> = []
+        let above = s.x_height * size
+        let below = 0.0
+        for i in 0..row.len() {
+            let cell = s.items(mut r, row[i], inner)
+            above = std.f64.max(above, cell.above)
+            below = std.f64.max(below, cell.below)
+            if i >= widths.len() { widths.push(0.0) }
+            widths[i] = std.f64.max(widths[i], cell.width)
+            cells.push(cell)
+        }
+        rows.push(cells)
+        reaches.push((above, below))
+    }
+    let places = s.row_places(reaches, m.row_gap, m.at, 0.15, level)
+    let apart = match m.column_gap { .Normal(times) => times * size, .Points(points) => points }
+    let out = Piece {}
+    let at: u64 = 0
+    for cells in move rows {
+        let x = 0.0
+        let i: u64 = 0
+        for cell in move cells {
+            let place = m.places.get_cloned(i) ?? m.places.get_cloned(m.places.len() - std.num.min(m.places.len(), 1)) ?? .Center
+            let free = widths[i] - cell.width
+            let left = x + (match place { .Left => 0.0, .Center => free / 2.0, .Right => free })
+            out.put(move cell, left, places[at])
+            x += widths[i] + apart
+            i += 1
+        }
+        at += 1
+    }
+    let total = 0.0
+    for w in widths { total += w }
+    if widths.len() > 1 { total += apart * (widths.len() - 1).to_f64() }
+    out.width = total
+    out.as_kind(.Ordinary)
+}
+
+/// Lines with marks where they line up. Returns them with their starts moved, and how wide they are together.
+fn aligned(move rows: Vec<Row>, unmarked: CellPlace, apart: f64) -> (Vec<(Piece, f64)>, f64) {
+    let widths: Vec<f64> = []
+    for row in rows {
+        if row.marks.is_empty() { continue }
+        let from = 0.0
+        for i in 0..=row.marks.len() {
+            let to = if i < row.marks.len() { row.marks[i] } else { row.piece.width }
+            if i >= widths.len() { widths.push(0.0) }
+            widths[i] = std.f64.max(widths[i], to - from)
+            from = to
+        }
+    }
+    // What is to the right of a mark doesn't touch the next column.
+    for i in 1..std.num.max(widths.len(), 1) { if i % 2 == 0 { widths[i] += apart } }
+    let total = 0.0
+    for w in widths { total += w }
+    for row in rows { if row.marks.is_empty() { total = std.f64.max(total, row.piece.width) } }
+    let out: Vec<(Piece, f64)> = []
+    for row in move rows {
+        let Row { piece, marks } = move row
+        if marks.is_empty() {
+            let free = total - piece.width
+            out.push((piece, match unmarked { .Left => 0.0, .Center => free / 2.0, .Right => free }))
+            continue
+        }
+        // Lines with several marks have several columns, which are to the right and to the left of a mark in turns.
+        out.push((spread_out(move piece, marks, widths), 0.0))
+    }
+    (out, total)
+}
+
+/// Moves what is between marks to its column.
+fn spread_out(move p: Piece, marks: [f64], widths: [f64]) -> Piece {
+    let moves: Vec<f64> = []
+    let start = 0.0
+    let from = 0.0
+    for i in 0..=marks.len {
+        let to = if i < marks.len { marks[i] } else { p.width }
+        let free = widths[i] - (to - from)
+        moves.push(start - from + (if i % 2 == 0 { free } else { 0.0 }))
+        start += widths[i]
+        from = to
+    }
+    for op in mut p.ops {
+        // What was moved is not known by its place alone, so each step has the place where its part started.
+        let x = op.x + 0.001
+        let column: u64 = 0
+        while column < marks.len && marks[column] <= x { column += 1 }
+        op.x += moves[column]
+    }
+    p.width = start
+    p
+}
+
+fn Setter.stack(mut s: Setter, mut r: drawing_text.FontReader, o: Stack, level: Level) -> Piece {
+    let rows: Vec<Row> = []
+    let reaches: Vec<(f64, f64)> = []
+    for items in o.rows {
+        let atoms: Vec<Atom> = []
+        s.add_atoms(mut r, items, level, .Whole, 0, mut atoms)
+        let row = s.joined(move atoms, level)
+        s.keep_height(mut row.piece, level)
+        reaches.push((row.piece.above, row.piece.below))
+        rows.push(row)
+    }
+    let places = s.row_places(reaches, o.row_gap, o.at, 0.25, level)
+    let (lines, width) = aligned(move rows, .Center, s.size(0, level))
+    let out = Piece {}
+    let i: u64 = 0
+    for (piece, x) in move lines {
+        out.put(move piece, x, places[i])
+        i += 1
+    }
+    out.width = width
+    out
+}
+
+fn Setter.bar(mut s: Setter, mut r: drawing_text.FontReader, b: Bar, level: Level) -> Piece {
+    let inner = s.items(mut r, b.inner, if b.side == .Above { level.cramped() } else { level })
+    s.keep_height(mut inner, level)
+    let c = s.constants.clone()
+    let size = s.size(b.look, level)
+    let width = inner.width + std.f64.min(inner.lean, 0.2 * size)
+    let color = s.color(b.look)
+    match b.side {
+        .Above => {
+            let rule = s.rule(b.look, level, c.over_rule)
+            let gap = c.over_gap * size
+            inner.fill(0.0, inner.above + gap, width, rule, color)
+            inner.above += gap + rule + c.over_extra * size
+        }
+        .Below => {
+            let rule = s.rule(b.look, level, c.under_rule)
+            let gap = c.under_gap * size
+            inner.fill(0.0, -inner.below - gap - rule, width, rule, color)
+            inner.below += gap + rule + c.under_extra * size
+        }
+    }
+    inner.width = width
+    inner.glyph = .None
+    inner.lean = 0.0
+    inner.as_kind(.Ordinary)
+}
+
+/// Accents as they stand above letters, for those that files have as signs of their own.
+fn as_accent(c: u32) -> u32 {
+    match c {
+        '^' | 0x2C6 => 0x302
+        '~' | 0x2DC => 0x303
+        0xAF | 0x2C9 | 0x203E => 0x305
+        0x2D9 | '.' => 0x307
+        0xA8 => 0x308
+        0x2C7 => 0x30C
+        0x2D8 => 0x306
+        '`' | 0x2CB => 0x300
+        0xB4 | 0x2CA | '\'' => 0x301
+        0x2DA => 0x30A
+        0x2192 => 0x20D7
+        0x2190 => 0x20D6
+        0x2194 => 0x20E1
+        '_' => 0x332
+        _ => c
+    }
+}
+
+fn is_below(accent: u32) -> bool {
+    is_between(accent, 0x316, 0x319) || is_between(accent, 0x31C, 0x333) || is_between(accent, 0x339, 0x33C) || is_between(accent, 0x347, 0x349) || is_between(accent, 0x20E8, 0x20E8) ||
+        is_between(accent, 0x20EC, 0x20EF)
+}
+
+fn Setter.accent(mut s: Setter, mut r: drawing_text.FontReader, a: Accent, level: Level) -> Piece {
+    let inner = s.items(mut r, a.inner, level.cramped())
+    s.keep_height(mut inner, level)
+    let c = as_accent(first_char(a.sign))
+    if c == 0 { return inner }
+    let size = s.size(a.look, level)
+    let color = s.color(a.look)
+    let look = Look { size, rule: s.constants.rule, color }
+    let wide = inner.width + inner.lean
+    let below = is_below(c)
+    let out = Piece { kind: inner.kind, end: inner.end, lean: inner.lean }
+    if inner.accent is .None { if inner.glyph.is_some() { inner.accent = .Some(inner.width / 2.0 + inner.lean / 2.0) } }
+    let middle = inner.accent ?? (wide / 2.0)
+    let sign = s.accent_glyph(mut r, c, a.look, level)
+    let has = match sign { .Some(found) => found.1.right - found.1.left, .None => 0.0 }
+    let outline = sideways_outline(c)
+    let is_line = c == 0x304 || c == 0x305 || c == 0x332 || c == 0x331
+    if outline is .Some(found) {
+        if sign.is_none() || wide > has * 1.25 && wide > 0.75 * size || is_line {
+            // Over several letters, or without one in the font.
+            if sign is .Some(one) { if s.wider_glyph(r, one.0.glyph, wide, a.sign, color) is .Some(better) {
+                if better.width >= wide * 0.6 { return s.over(move inner, move out, move better, (.None, middle), below, size) }
+            } }
+            let drawn = drawn_outline(found.0, found.1, if is_line { std.f64.max(inner.width, 0.3 * size) } else { std.f64.max(wide * 0.95, 0.42 * size) }, look, .Across)
+            let at = if is_line { inner.width / 2.0 + inner.lean / 2.0 } else { middle }
+            return s.over(move inner, move out, move drawn, (.None, at), below, size)
+        }
+    }
+    let .Some(found) = move sign else {
+        // Dots that the font doesn't have.
+        let count: u64 = match c { 0x307 => 1, 0x308 => 2, 0x20DB => 3, 0x20DC => 4, _ => 0 }
+        if count == 0 { return inner }
+        let path = drawing.Path {}
+        for i in 0..count { circle(mut path, (0.06 + 0.17 * i.to_f64()) * size, -0.05 * size, 0.045 * size) }
+        let dots = Piece { width: (0.12 + 0.17 * (count - 1).to_f64()) * size, above: 0.1 * size, ops: [Placed { op: .Path(drawing.PathOp { path, fill: .Some(.Solid(color)) }) }] }
+        return s.over(move inner, move out, move dots, (.None, middle), below, size)
+    }
+    let (glyph, ink) = move found
+    let own = glyph.accent ?? ((ink.left + ink.right) / 2.0)
+    let up = if below { -inner.below } else { std.f64.max(inner.above - s.constants.accent_base * size, 0.0) }
+    let width = inner.width
+    out.put(move inner, 0.0, 0.0)
+    glyph.width = 0.0
+    out.put(move glyph, middle - own, up)
+    out.width = width
+    out
+}
+
+/// Puts a sign with its own height above or below something.
+fn Setter.over(s: Setter, move inner: Piece, move out: Piece, move sign: Piece, places: (Option<f64>, f64), below: bool, size: f64) -> Piece {
+    let gap = 0.09 * size
+    let x = places.1 - (places.0 ?? (sign.width / 2.0))
+    let up = if below { -inner.below - gap - sign.above } else { inner.above + gap + sign.below }
+    let width = inner.width
+    out.put(move inner, 0.0, 0.0)
+    out.put(move sign, x, up)
+    out.width = width
+    out
+}
+
+/// An accent of the font, with where its ink is.
+fn Setter.accent_glyph(mut s: Setter, mut r: drawing_text.FontReader, c: u32, look: u32, level: Level) -> Option<(Piece, Ink)> {
+    let style = s.letter_style(look, level)
+    let face = glyph_runs(mut r, "x", style).get_view(0)?.face
+    let id = r.book().glyph_of(face, c)?
+    if id == 0 { return .None }
+    let p = s.glyph(r, OneGlyph { face, id, size: style.size }, text_of(c), style.color)
+    let ink = s.ink(r.book(), face, id)?
+    .Some((p, Ink { left: ink.left * style.size, right: ink.right * style.size, above: ink.above * style.size, below: ink.below * style.size }))
+}
+
+/// The widest form of an accent that isn't wider than what it's above. It's as high as its ink.
+fn Setter.wider_glyph(mut s: Setter, r: drawing_text.FontReader, glyph: Option<OneGlyph>, wide: f64, sign: str, color: drawing.Color) -> Option<Piece> {
+    let g = glyph?
+    let growth = s.growth(r, g.face, g.id, .Across)?
+    let scale = g.size / std.f64.max(r.book().units_per_em(g.face), 1.0)
+    let best: Option<u32> = .None
+    for (id, width) in growth.forms { if width * scale <= wide * 1.05 { best = .Some(id) } }
+    let one = OneGlyph { face: g.face, id: best?, size: g.size }
+    let p = s.glyph(r, one, sign, color)
+    let ink = s.ink(r.book(), g.face, one.id)?
+    move_all(mut p.ops, -ink.left * g.size, 0.0)
+    p.width = (ink.right - ink.left) * g.size
+    let low = p.below
+    .Some(p.raised(low))
+}
+
+fn Setter.group(mut s: Setter, mut r: drawing_text.FontReader, g: Group, level: Level) -> Piece {
+    // An arrow with a text above or below it is on the line itself, and the text is small.
+    let is_on_line = match g.side { .Above => g.at != .Bottom, .Below => g.at == .Bottom }
+    let inner = s.items(mut r, g.inner, if is_on_line { level.above() } else { level })
+    s.keep_height(mut inner, level)
+    if g.sign == "" { return inner }
+    let size = s.size(g.look, level)
+    let pad = if is_on_line { 0.3 * size } else { 0.0 }
+    let least = if is_on_line { 1.2 * size } else { 0.0 }
+    let need = std.f64.max(inner.width + 2.0 * pad, least)
+    let sign = s.across(mut r, g.sign, need, g.look, level)
+    let width = std.f64.max(sign.width, inner.width)
+    let gap_above = s.constants.stretch_gap_above * size
+    let gap_below = s.constants.stretch_gap_below * size
+    let out = Piece { kind: inner.kind, end: inner.end }
+    let x = (width - inner.width) / 2.0
+    let sign_x = (width - sign.width) / 2.0
+    if is_on_line {
+        let up = s.axis(level) - (sign.above - sign.below) / 2.0
+        let high = sign.above + up
+        let low = sign.below - up
+        out.put(move sign, sign_x, up)
+        let raise = match g.side { .Below => high + gap_above + inner.below, .Above => -(low + gap_below + inner.above) }
+        out.put(move inner, x, raise)
+        out.width = width
+        let kind = sign_kind(first_char(g.sign))
+        return out.as_kind(if kind == .Ordinary { .Relation } else { kind })
+    }
+    let up = match g.side { .Above => inner.above + gap_above + sign.below, .Below => -(inner.below + gap_below + sign.above) }
+    out.put(move inner, x, 0.0)
+    out.put(move sign, sign_x, up)
+    out.width = width
+    out
+}
+
+/// A sign that's `need` wide, with its height as that of its ink.
+fn Setter.across(mut s: Setter, mut r: drawing_text.FontReader, sign: str, need: f64, look: u32, level: Level) -> Piece {
+    // Braces of text fonts are for one size only.
+    let (p, has_grown) = s.grown(mut r, sign, need, look, level, .Across)
+    if has_grown || p.glyph.is_none() { return p }
+    if s.face.is_none() { if sideways_outline(first_char(sign)) is .Some(found) {
+        return drawn_outline(found.0, found.1, need, Look { size: s.size(look, level), rule: s.constants.rule, color: s.color(look) }, .Across)
+    } }
+    p
+}
+
+fn Setter.frame(mut s: Setter, mut r: drawing_text.FontReader, f: Frame, level: Level) -> Piece {
+    let inner = s.items(mut r, f.inner, level)
+    s.keep_height(mut inner, level)
+    let size = s.size(f.look, level)
+    let rule = s.rule(f.look, level, s.constants.rule)
+    let color = s.color(f.look)
+    let pad = 0.18 * size
+    let l = f.lines
+    let left = if l.left { pad + rule } else { 0.0 }
+    let right = if l.right { pad + rule } else { 0.0 }
+    let (kind, end) = (inner.kind, inner.end)
+    let width = left + inner.width + inner.lean + right
+    let above = inner.above + (if l.top { pad + rule } else { 0.0 })
+    let below = inner.below + (if l.bottom { pad + rule } else { 0.0 })
+    let out = Piece { kind, end }
+    out.put(move inner, left, 0.0)
+    if l.top { out.fill(0.0, above - rule, width, rule, color) }
+    if l.bottom { out.fill(0.0, -below, width, rule, color) }
+    if l.left { out.fill(0.0, -below, rule, above + below, color) }
+    if l.right { out.fill(width - rule, -below, rule, above + below, color) }
+    if l.across { out.fill(0.0, (above - below) / 2.0 - rule / 2.0, width, rule, color) }
+    if l.down { out.fill(width / 2.0 - rule / 2.0, -below, rule, above + below, color) }
+    let stroke = drawing.Stroke { color, width: rule }
+    if l.rising { out.ops.push(Placed { op: drawing.Op.line(drawing.Point.at(0.0, below), drawing.Point.at(width, -above), stroke) }) }
+    if l.falling { out.ops.push(Placed { op: drawing.Op.line(drawing.Point.at(0.0, -above), drawing.Point.at(width, below), stroke) }) }
+    out.width = width
+    out.above = above
+    out.below = below
+    if !l.top && !l.bottom && !l.left && !l.right { return out }
+    out.as_kind(.Ordinary)
+}

@@ -1,0 +1,204 @@
+/// What goes with a shape or a slide, and what stays because something else uses it. [[edited]] proves after every change that
+/// a saved file has no part and no relation that nothing uses, see [[leftovers]].
+namespace slide_edit
+
+const OFFICE_KINDS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const MICROSOFT_KINDS: str = "http://schemas.microsoft.com/office/2007/relationships"
+
+/// Adds a part to a file, and a relation from another part to it. Gives the id of the relation.
+fn attach(mut ed: Editor, owner: str, kind: str, part: str, source: str) -> str fails { office_files.Error } {
+    if !ed.deck.package.has(part) { ed.deck.package.add_part(part, "application/vnd.test.$kind+xml", std.bytes.of_str(source))? }
+    let place = if is_one_of(kind, ["diagramDrawing", "media", "model3d"]) { MICROSOFT_KINDS } else { OFFICE_KINDS }
+    ed.deck.package.add_relation(owner, "$place/$kind", .Part(part.clone()))?
+}
+
+fn holder_xml(id: str, name: str, inner: str) -> str {
+    "<p:graphicFrame xmlns:r=\"$OFFICE_KINDS\"><p:nvGraphicFramePr><p:cNvPr id=\"$id\" name=\"$name\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"1270000\"/></p:xfrm><a:graphic>$inner</a:graphic></p:graphicFrame>"
+}
+
+fn picture_xml(id: str, link: str, more: str) -> str {
+    "<p:pic xmlns:r=\"$OFFICE_KINDS\"><p:nvPicPr><p:cNvPr id=\"$id\" name=\"Picture\"/><p:cNvPicPr/><p:nvPr>$more</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"$link\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"1270000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+}
+
+/// Puts a SmartArt diagram on a slide, with its five parts. All diagrams share one layout.
+fn add_diagram(mut ed: Editor, position: u64, id: str, name: str) fails { office_files.Error } {
+    let owner = part_at(mut ed, position)?
+    let drawing = attach(mut ed, owner, "diagramDrawing", "ppt/diagrams/drawing$name.xml", "<dsp:drawing xmlns:dsp=\"urn:s\"><a:blip xmlns:a=\"urn:a\" xmlns:r=\"$OFFICE_KINDS\" r:embed=\"rId1\"/></dsp:drawing>")?
+    let _ = attach(mut ed, "ppt/diagrams/drawing$name.xml", "image", "ppt/media/node$name.xml", "<x/>")?
+    let data = attach(mut ed, owner, "diagramData", "ppt/diagrams/data$name.xml", "<dgm:dataModel xmlns:dgm=\"urn:d\"><dgm:extLst><a:ext xmlns:a=\"urn:a\" uri=\"u\"><dsp:dataModelExt xmlns:dsp=\"urn:s\" relId=\"$drawing\"/></a:ext></dgm:extLst></dgm:dataModel>")?
+    let layout = attach(mut ed, owner, "diagramLayout", "ppt/diagrams/layoutAll.xml", "<x/>")?
+    let looks = attach(mut ed, owner, "diagramQuickStyle", "ppt/diagrams/quickStyle$name.xml", "<x/>")?
+    let colors = attach(mut ed, owner, "diagramColors", "ppt/diagrams/colors$name.xml", "<x/>")?
+    draw_in(mut ed, position, holder_xml(id, "Diagram", "<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"><dgm:relIds xmlns:dgm=\"urn:d\" r:dm=\"$data\" r:lo=\"$layout\" r:qs=\"$looks\" r:cs=\"$colors\"/></a:graphicData>"))?
+}
+
+/// The parts with this in their name.
+fn parts_with(ed: Editor, what: str) -> str {
+    let out: Vec<str> = []
+    for name in ed.deck.package.names() { if name.contains(what) && !name.contains("_rels") { out.push(name.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "a diagram goes with all of its parts" {
+    let ed = build("[{ 'layout': 'blank' }, { 'layout': 'blank' }]")?
+    add_diagram(mut ed, 1, "50", "One")?
+    add_diagram(mut ed, 1, "51", "Two")?
+    add_diagram(mut ed, 2, "52", "Three")?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '50' }]")?
+    assert count_parts(ed, "One") == 0
+    assert parts_with(ed, "Two") == "ppt/diagrams/colorsTwo.xml ppt/diagrams/dataTwo.xml ppt/diagrams/drawingTwo.xml ppt/diagrams/quickStyleTwo.xml ppt/media/nodeTwo.xml"
+    assert count_parts(ed, "layoutAll") == 1
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, "Three") == 0
+    assert count_parts(ed, "layoutAll") == 1
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '51' }]")?
+    assert count_parts(ed, "diagrams") + count_parts(ed, "node") == 0
+}
+
+test "a diagram that two slides share stays until the last one goes" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    add_diagram(mut ed, 1, "50", "One")?
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }, { 'op': 'duplicate_shape', 'slide': 2, 'shape': '50' }, { 'op': 'delete_shape', 'slide': 1, 'shape': '50' }, { 'op': 'delete_shape', 'slide': 2, 'shape': '50' }]")?
+    assert count_parts(ed, "drawing") == 1
+    assert ed.deck.package.related(part_at(mut ed, 1)?, "diagramDrawing")?.is_none()
+    assert ed.deck.package.related(part_at(mut ed, 2)?, "diagramDrawing")?.is_some()
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, "diagrams") + count_parts(ed, "node") == 0
+}
+
+test "a picture goes with the last shape that shows it" {
+    let ed = build("[{ 'layout': 'blank' }, { 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png' }, { 'op': 'add_picture', 'slide': 2, 'path': 'photo.png' }]")?
+    assert count_parts(ed, "media/") == 1
+    // A picture as SVG comes with one for older programs.
+    let owner = part_at(mut ed, 1)?
+    let (png, svg) = (attach(mut ed, owner, "image", "ppt/media/logo.xml", "<x/>")?, attach(mut ed, owner, "image", "ppt/media/logoLines.xml", "<x/>")?)
+    draw_in(mut ed, 1, picture_xml("70", png, "").replace("<a:blip r:embed=\"$png\"/>", "<a:blip r:embed=\"$png\"><a:extLst><a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><asvg:svgBlip xmlns:asvg=\"urn:svg\" r:embed=\"$svg\"/></a:ext></a:extLst></a:blip>"))?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shapes': ['${told(done, "0.shape")}', '70'] }]")?
+    assert parts_with(ed, "media/").ends_with(".png")
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 2, 'shape': '${told(done, "1.shape")}' }]")?
+    assert count_parts(ed, "media/") == 0
+}
+
+test "a chart goes with its workbook" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': 'column', 'x': 40, 'y': 40, 'width': 400, 'height': 300, 'categories': ['a', 'b'], 'series': [{ 'name': 'S', 'values': [1, 2] }] }]")?
+    let shape = told(done, "0.shape")
+    let owner = part_at(mut ed, 1)?
+    let chart = ed.deck.package.related(owner, "chart")? ?? ""
+    let _ = attach(mut ed, chart, "chartStyle", "ppt/charts/styleOne.xml", "<x/>")?
+    let _ = attach(mut ed, chart, "chartColorStyle", "ppt/charts/colorsOne.xml", "<x/>")?
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_shape', 'slide': 1, 'shape': '$shape' }]")?
+    assert count_parts(ed, "charts/") == 6 && count_parts(ed, ".xlsx") == 2
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '$shape' }]")?
+    assert count_parts(ed, "charts/") == 3 && count_parts(ed, ".xlsx") == 1
+    let _ = edited(mut ed, "[{ 'op': 'add_slide' }, { 'op': 'delete_slide', 'slide': 1 }]")?
+    assert count_parts(ed, "charts/") + count_parts(ed, ".xlsx") == 0
+}
+
+/// Puts an embedded object on the first slide, as PowerPoint writes it: with a picture of its own and a shape in the old drawing.
+fn add_object(mut ed: Editor, id: str, name: str) fails { office_files.Error } {
+    let owner = part_at(mut ed, 1)?
+    let shape = "<v:shape id=\"_x0000_s10$id\" type=\"#_x0000_t75\" style=\"position:absolute\"><v:imagedata o:relid=\"rIdPicture$name\" o:title=\"\"/></v:shape>"
+    let old = ed.deck.package.related(owner, "vmlDrawing")?
+    let drawing = old ?? "ppt/drawings/vmlDrawingOld.xml"
+    if old.is_some() {
+        let text = ed.deck.package.text(drawing)?.replace("</xml>", "$shape</xml>")
+        ed.deck.package.set(drawing, std.bytes.of_str(text))
+    } else { let _ = attach(mut ed, owner, "vmlDrawing", drawing, "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><v:shapetype id=\"_x0000_t75\"/>$shape</xml>")? }
+    ed.deck.package.add_part("ppt/media/older$name.xml", "application/vnd.test.image+xml", std.bytes.of_str("<x/>"))?
+    ed.deck.package.put_relation(drawing, "rIdPicture$name", "$OFFICE_KINDS/image", .Part("ppt/media/older$name.xml"))?
+    let object = attach(mut ed, owner, "oleObject", "ppt/embeddings/object$name.xml", "<x/>")?
+    let picture = attach(mut ed, owner, "image", "ppt/media/newer$name.xml", "<x/>")?
+    draw_in(mut ed, 1, holder_xml(id, "Object", "<a:graphicData uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\"><mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:v=\"urn:schemas-microsoft-com:vml\" Requires=\"v\"><p:oleObj spid=\"_x0000_s10$id\" name=\"Object\" r:id=\"$object\" progId=\"Excel.Sheet.12\"><p:embed/></p:oleObj></mc:Choice><mc:Fallback><p:oleObj name=\"Object\" r:id=\"$object\" progId=\"Excel.Sheet.12\"><p:embed/>${picture_xml("0", picture, "")}</p:oleObj></mc:Fallback></mc:AlternateContent></a:graphicData>"))?
+}
+
+test "an embedded object goes with its file and both of its pictures" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    add_object(mut ed, "50", "One")?
+    add_object(mut ed, "51", "Two")?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '50' }]")?
+    assert count_parts(ed, "One") == 0
+    assert count_parts(ed, "Two") == 3
+    let old = ed.deck.package.text("ppt/drawings/vmlDrawingOld.xml")?
+    assert !old.contains("_x0000_s1050") && old.contains("_x0000_s1051")
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '51' }]")?
+    assert count_parts(ed, "Two") + count_parts(ed, "drawings/") == 0
+}
+
+test "media go with their poster, captions, and what older programs play" {
+    let ed = build("[{ 'layout': 'blank' }, { 'layout': 'blank' }]")?
+    let owner = part_at(mut ed, 1)?
+    let poster = attach(mut ed, owner, "image", "ppt/media/poster.xml", "<x/>")?
+    let film = attach(mut ed, owner, "media", "ppt/media/film.xml", "<x/>")?
+    let old = attach(mut ed, owner, "video", "ppt/media/film.xml", "<x/>")?
+    let words = attach(mut ed, owner, "tracks", "ppt/media/words.xml", "<x/>")?
+    draw_in(mut ed, 1, picture_xml("70", poster, "<a:videoFile r:link=\"$old\"/><p:extLst><p:ext uri=\"{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}\"><p14:media xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" r:embed=\"$film\"><p14:extLst><p:ext uri=\"u\"><p1710:tracksInfo xmlns:p1710=\"urn:t\"><p1710:track r:embed=\"$words\"/></p1710:tracksInfo></p:ext></p14:extLst></p14:media></p:ext></p:extLst>"))?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '70' }]")?
+    assert count_parts(ed, "media/") == 0
+}
+
+test "ink, models in 3D and tags of a shape go with it" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let owner = part_at(mut ed, 1)?
+    let mark = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+    let (ink, seen) = (attach(mut ed, owner, "customXml", "ppt/ink/ink1.xml", "<x/>")?, attach(mut ed, owner, "image", "ppt/media/ink.xml", "<x/>")?)
+    draw_in(mut ed, 1, "<mc:AlternateContent $mark><mc:Choice xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" Requires=\"p14\"><p:contentPart xmlns:r=\"$OFFICE_KINDS\" p14:bwMode=\"auto\" r:id=\"$ink\"/></mc:Choice><mc:Fallback>${picture_xml("60", seen, "")}</mc:Fallback></mc:AlternateContent>")?
+    let (model, shown_as) = (attach(mut ed, owner, "model3d", "ppt/media/model.xml", "<x/>")?, attach(mut ed, owner, "image", "ppt/media/model3.xml", "<x/>")?)
+    draw_in(mut ed, 1, "<mc:AlternateContent $mark><mc:Choice xmlns:am3d=\"http://schemas.microsoft.com/office/drawing/2017/model3d\" Requires=\"am3d\">${holder_xml("61", "Model", "<a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2017/model3d\"><am3d:model3d r:embed=\"$model\"><am3d:raster><am3d:blip r:embed=\"$shown_as\"/></am3d:raster></am3d:model3d></a:graphicData>")}</mc:Choice><mc:Fallback>${picture_xml("61", shown_as, "")}</mc:Fallback></mc:AlternateContent>")?
+    let tags = attach(mut ed, owner, "tags", "ppt/tags/tag1.xml", "<x/>")?
+    draw_in(mut ed, 1, growing("62", "Hi").replace("<p:nvPr/>", "<p:nvPr><p:custDataLst><p:tags xmlns:r=\"$OFFICE_KINDS\" r:id=\"$tags\"/></p:custDataLst></p:nvPr>"))?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shapes': ['60', '61', '62'] }]")?
+    assert count_parts(ed, "media/") + count_parts(ed, "ink/") + count_parts(ed, "tags/") == 0
+}
+
+test "a slide goes with its notes, comments and sounds" {
+    let ed = build("[{ 'layout': 'blank' }, { 'title': 'Two', 'notes': 'Say hello' }]")?
+    let owner = part_at(mut ed, 2)?
+    let _ = attach(mut ed, owner, "comments", "ppt/comments/comment1.xml", "<x/>")?
+    ed.deck.package.add_part("ppt/comments/modern.xml", "application/vnd.ms-powerpoint.comments+xml", std.bytes.of_str("<x/>"))?
+    let _ = ed.deck.package.add_relation(owner, "http://schemas.microsoft.com/office/2018/10/relationships/comments", .Part("ppt/comments/modern.xml"))?
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'slide': 2, 'type': 'fade', 'sound': 'talk.wav' }, { 'op': 'set_background', 'slide': 2, 'fill': { 'picture': 'photo.png' } }]")?
+    assert count_parts(ed, "comments/") == 2 && count_parts(ed, "notesSlides/") == 1 && count_parts(ed, "media/") == 2
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 2 }, { 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, "comments/") == 0 && count_parts(ed, "notesSlides/") == 1 && count_parts(ed, "media/") == 2
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, "notesSlides/") == 0 && count_parts(ed, "media/") == 0
+}
+
+test "links and pictures go with the words, cells and fills that had them" {
+    let ed = build("[{ 'title': 'Plan', 'body': ['One'] }]")?
+    let owner = part_at(mut ed, 1)?
+    let link = ed.deck.package.add_relation(owner, "$OFFICE_KINDS/hyperlink", .Address("https://example.com/"))?
+    let dot = attach(mut ed, owner, "image", "ppt/media/dot.xml", "<x/>")?
+    let run = "<a:r><a:rPr><a:hlinkClick xmlns:r=\"$OFFICE_KINDS\" r:id=\"$link\"/></a:rPr><a:t>here</a:t></a:r>"
+    draw_in(mut ed, 1, growing("60", "Hi").replace("<a:t>Hi</a:t></a:r>", "<a:t>Hi</a:t></a:r>$run"))?
+    draw_in(mut ed, 1, growing("61", "Hi").replace("<a:t>Hi</a:t></a:r>", "<a:t>Hi</a:t></a:r></a:p><a:p><a:pPr><a:buBlip><a:blip xmlns:r=\"$OFFICE_KINDS\" r:embed=\"$dot\"/></a:buBlip></a:pPr><a:r><a:t>Dot</a:t></a:r>"))?
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '60', 'text': 'New' }]")?
+    assert ed.deck.package.related(owner, "hyperlink")?.is_none()
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '61', 'text': 'New' }]")?
+    assert count_parts(ed, "media/") == 0
+
+    // The same in a table, and for a picture that fills a cell or a shape.
+    let done = edited(mut ed, "[{ 'op': 'add_table', 'slide': 1, 'rows': [['a', 'b'], ['c', 'd'], ['e', 'f']] }, { 'op': 'add_shape', 'slide': 1, 'x': 1, 'y': 1, 'width': 50, 'height': 50, 'fill': 'accent1' }]")?
+    let (table, shape) = (told(done, "0.shape"), told(done, "1.shape"))
+    let tree = ed.deck.package.open_xml(owner)?
+    let fill = attach(mut ed, owner, "image", "ppt/media/cell.xml", "<x/>")?
+    let cells = tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "tc")
+    let blip = "<a:blipFill xmlns:r=\"$OFFICE_KINDS\"><a:blip r:embed=\"$fill\"/><a:stretch/></a:blipFill>"
+    let look = ed.deck.package.trees[tree].fragment("<a:tcPr>$blip</a:tcPr>")?
+    if ed.deck.package.trees[tree].child(cells[2], "tcPr") is .Some(old) { ed.deck.package.trees[tree].detach(old) }
+    ed.deck.package.trees[tree].append(cells[2], look)
+    let _ = edited(mut ed, "[{ 'op': 'delete_table_rows', 'slide': 1, 'shape': '$table', 'position': 2 }]")?
+    assert count_parts(ed, "media/") == 0
+    let again = attach(mut ed, owner, "image", "ppt/media/fill.xml", "<x/>")?
+    let now = ed.deck.package.open_xml(owner)?
+    let spot = node_in(ed.deck.package.trees[now], shape) ?? fail no_shape(shape)
+    let looks = ed.deck.package.trees[now].child(spot, "spPr") ?? spot
+    let old = ed.deck.package.trees[now].child(looks, "solidFill") ?? spot
+    let new = ed.deck.package.trees[now].fragment(blip.replace("\"$fill\"", "\"$again\""))?
+    ed.deck.package.trees[now].insert_before(old, new)
+    ed.deck.package.trees[now].detach(old)
+    let _ = edited(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '$shape', 'fill': 'accent2' }]")?
+    assert count_parts(ed, "media/") == 0
+}

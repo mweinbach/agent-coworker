@@ -1,0 +1,18 @@
+/// `macro_forms`: the forms that macros show: what their controls hold while a macro runs, what the app draws, and what a person does in them.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "macro_forms"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "vba" }
+        Dep { name: "vba_projects" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

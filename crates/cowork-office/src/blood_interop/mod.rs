@@ -16,6 +16,7 @@ mod documents;
 mod drawing;
 mod fonts;
 mod formulas;
+mod macro_forms;
 mod markdown;
 mod office_files;
 mod office_html;

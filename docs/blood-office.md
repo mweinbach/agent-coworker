@@ -34,7 +34,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_xls` | `sheets/older/xls/` | Done |
 | `sheet_ods` | `sheets/older/ods/` | Done |
 | `sheet_drawings` | `sheets/edit/`: `chart`, `chart_font`, `chart_look`, `chart_plots`, `chart_parts`, `drawings`, `shapes`, `clip`: what they do to the parts of a file | Done |
-| `sheet_edit` (with `session` and `text_file`) | The rest of the folder `edit` and what is named here in `sheets/`. First the cells, tables and sheets, then drawings, pivot tables and slicers | 3 |
+| `sheet_edit` (with `session` and `text_file`) | The rest of the folder `edit` and what is named here in `sheets/`. Cells, tables and sheets are done. Drawings, pivot tables, slicers, macros and text files follow | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |
@@ -46,7 +46,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `slide_layout` | `slides/`: `draw`, `chart`, `paint`, `text`, `table`, `words` and `check` | Done |
 | `slide_edit` | `slides/edit` and `create` | Done |
 | `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | Done |
-| `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session`, `guard` | 4 |
+| `macro_forms` | `sheets/vba/forms`: the forms that macros show. It knows nothing about Excel | 4 |
+| `sheet_macros` | `sheets/vba/`: `excel`, `book`, `run`, `session`, `guard`, `changes`, `r1c1`. First the workbook, sheets and ranges, then charts and shapes, pivot tables, and the other things of a sheet | 4 |
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
 | `workbooks` | The same for workbooks: `mod` and `convert` in `sheets/`. What joins it with `sheet_edit` (`edit_file`) is still to do | Done |
 | `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |

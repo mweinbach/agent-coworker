@@ -1,0 +1,5 @@
+/// `macro_forms`: the forms that macros show: what their controls hold while a macro runs, what the app draws, and what a person does in them.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace macro_forms

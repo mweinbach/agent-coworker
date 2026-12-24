@@ -81,6 +81,8 @@ Workspace {
         "sheet_edit",
         "workbooks",
         "presentations",
+        "macro_forms",
+        "sheet_macros",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

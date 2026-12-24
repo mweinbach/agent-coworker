@@ -49,6 +49,8 @@ Package {
         Dep { name: "sheet_edit" }
         Dep { name: "workbooks" }
         Dep { name: "presentations" }
+        Dep { name: "macro_forms" }
+        Dep { name: "sheet_macros" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

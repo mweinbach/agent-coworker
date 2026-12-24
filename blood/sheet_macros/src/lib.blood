@@ -1,0 +1,5 @@
+/// `sheet_macros`: runs the macros of a workbook, on the objects of Excel.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_macros

@@ -1,0 +1,193 @@
+/// The outlines of shapes: by a name that PowerPoint has, with its handles, or drawn point by point.
+namespace slide_odp
+
+/// Half of the 21600 units that the older shapes count in.
+const HALF: f64 = 10800.0
+
+struct Geometry {
+    xml: str
+    /// What `draw:text-path` turns into, which bends the text itself.
+    warp: str = ""
+}
+
+fn preset_xml(name: str, adjusts: Vec<(str, i64)>) -> str {
+    let list = ""
+    for (key, value) in adjusts { list.push("<a:gd name=\"$key\" fmla=\"val $value\"/>") }
+    "<a:prstGeom prst=\"$name\">${tagged("avLst", "", list)}</a:prstGeom>"
+}
+
+/// Shapes of PowerPoint with a single handle, whose number has the name `adj`.
+fn has_one_handle(name: str) -> bool {
+    match name {
+        "roundRect" | "triangle" | "parallelogram" | "trapezoid" | "octagon" | "plus" | "plaque" | "donut" | "noSmoking" | "foldedCorner" => true
+        "bevel" | "can" | "cube" | "moon" | "sun" | "smileyFace" | "homePlate" | "chevron" | "teardrop" | "verticalScroll" => true
+        "horizontalScroll" | "bracketPair" | "bracePair" | "snip1Rect" | "round1Rect" | "diagStripe" | "leftBracket" | "rightBracket" => true
+        "star4" | "star8" | "star12" | "star16" | "star24" | "star32" => true
+        _ => false
+    }
+}
+
+/// Shapes of PowerPoint whose handles are `adj1`, `adj2` and so on, with how many there are.
+fn handles(name: str) -> u64 {
+    match name {
+        "straightConnector1" | "bentConnector2" | "curvedConnector2" => 0
+        "bentConnector3" | "curvedConnector3" => 1
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "stripedRightArrow" | "notchedRightArrow" | "leftRightArrow" | "upDownArrow" => 2
+        "round2SameRect" | "round2DiagRect" | "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" | "pie" | "chord" | "arc" | "wave" | "doubleWave" => 2
+        "corner" | "halfFrame" | "ribbon" | "ribbon2" | "leftBrace" | "rightBrace" | "swooshArrow" | "wedgeRectCallout" | "wedgeEllipseCallout" => 2
+        "cloudCallout" | "bentConnector4" | "curvedConnector4" | "gear6" | "gear9" => 2
+        "wedgeRoundRectCallout" | "blockArc" | "bentUpArrow" | "leftUpArrow" | "leftRightUpArrow" | "quadArrow" | "curvedRightArrow" => 3
+        "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" | "ellipseRibbon" | "ellipseRibbon2" | "leftRightRibbon" => 3
+        "bentConnector5" | "curvedConnector5" | "mathNotEqual" | "mathDivide" => 3
+        "bentArrow" | "rightArrowCallout" | "leftArrowCallout" | "upArrowCallout" | "downArrowCallout" | "leftRightArrowCallout" => 4
+        "upDownArrowCallout" | "quadArrowCallout" | "callout1" | "accentCallout1" | "borderCallout1" | "accentBorderCallout1" => 4
+        "uturnArrow" | "circularArrow" | "leftCircularArrow" | "leftRightCircularArrow" => 5
+        "callout2" | "accentCallout2" | "borderCallout2" | "accentBorderCallout2" => 6
+        "callout3" | "accentCallout3" | "borderCallout3" | "accentBorderCallout3" => 8
+        _ => 0
+    }
+}
+
+fn numbered(numbers: Vec<f64>) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for i in 0..numbers.len() { out.push(("adj${i + 1}", nearest(numbers[i], 2147483647.0))) }
+    out
+}
+
+/// A shape that PowerPoint has too, with its handles at the same place. None when that can't be said for sure.
+fn named_shape(kind: str, numbers: Vec<f64>, width: f64, height: f64) -> Option<str> {
+    if kind.starts_with("ooxml-") {
+        let name = kind[6..].clone()
+        if !odf.is_office_shape(name) { return .None }
+        if numbers.is_empty() { return .Some(preset_xml(name, [])) }
+        if numbers.len() == 1 && has_one_handle(name) { return .Some(preset_xml(name, [("adj", nearest(numbers[0], 2147483647.0))])) }
+        if handles(name) == numbers.len() { return .Some(preset_xml(name, numbered(numbers))) }
+        return .None
+    }
+    let first = if numbers.len() > 0 { numbers[0] } else { 0.0 }
+    let second = if numbers.len() > 1 { numbers[1] } else { 0.0 }
+    let small = std.num.max(std.num.min(width, height), 1.0)
+    match kind {
+        "rectangle" | "mso-spt202" | "mso-spt1" => return .Some(preset_xml("rect", []))
+        "ellipse" | "diamond" | "right-triangle" => return .Some(preset_xml(odf.known_shape(kind)?, []))
+        "round-rectangle" => if numbers.len() == 1 { return .Some(preset_xml("roundRect", [("adj", std.num.clamp(nearest(first / 21600.0 * 100000.0, 1e9), 0, 50000))])) }
+        "isosceles-triangle" => if numbers.len() == 1 { return .Some(preset_xml("triangle", [("adj", std.num.clamp(nearest(first / 21600.0 * 100000.0, 1e9), 0, 100000))])) }
+        "right-arrow" | "left-arrow" | "up-arrow" | "down-arrow" => {
+            if numbers.len() == 2 {
+                let lies = kind == "right-arrow" || kind == "left-arrow"
+                let starts_at_head = kind == "left-arrow" || kind == "up-arrow"
+                let head = if starts_at_head { first } else { 21600.0 - first }
+                let long = if lies { width } else { height }
+                let shaft = nearest((HALF - second) / HALF * 100000.0, 1e9)
+                return .Some(preset_xml(odf.known_shape(kind)?, [("adj1", std.num.clamp(shaft, 0, 100000)), ("adj2", std.num.max(nearest(head / 21600.0 * long / small * 100000.0, 1e9), 0))]))
+            }
+        }
+        "rectangular-callout" | "round-rectangular-callout" | "round-callout" | "cloud-callout" => {
+            if numbers.len() >= 2 {
+                let tip: Vec<(str, i64)> = [("adj1", nearest((first - HALF) / 21600.0 * 100000.0, 1e9)), ("adj2", nearest((second - HALF) / 21600.0 * 100000.0, 1e9))]
+                if kind == "round-rectangular-callout" { tip.push(("adj3", 16667)) }
+                return .Some(preset_xml(odf.known_shape(kind)?, tip))
+            }
+        }
+        _ => {}
+    }
+    // Shapes without handles look the same in both.
+    if numbers.is_empty() { if odf.known_shape(kind) is .Some(name) { return .Some(preset_xml(name, [])) } }
+    .None
+}
+
+/// How PowerPoint calls text that is bent like this.
+fn warp_of(kind: str) -> str {
+    match kind {
+        "fontwork-stop" => "textStop"
+        "fontwork-triangle-up" => "textTriangle"
+        "fontwork-triangle-down" => "textTriangleInverted"
+        "fontwork-chevron-up" => "textChevron"
+        "fontwork-chevron-down" => "textChevronInverted"
+        "fontwork-arch-up-curve" => "textArchUp"
+        "fontwork-arch-down-curve" => "textArchDown"
+        "fontwork-circle-curve" => "textCircle"
+        "fontwork-open-circle-curve" => "textButton"
+        "fontwork-arch-up-pour" => "textArchUpPour"
+        "fontwork-arch-down-pour" => "textArchDownPour"
+        "fontwork-circle-pour" => "textCirclePour"
+        "fontwork-open-circle-pour" => "textButtonPour"
+        "fontwork-curve-up" => "textCurveUp"
+        "fontwork-curve-down" => "textCurveDown"
+        "fontwork-fade-up" => "textFadeUp"
+        "fontwork-fade-down" => "textFadeDown"
+        "fontwork-fade-right" => "textFadeRight"
+        "fontwork-fade-left" => "textFadeLeft"
+        "fontwork-fade-up-and-right" | "fontwork-slant-up" => "textSlantUp"
+        "fontwork-fade-up-and-left" | "fontwork-slant-down" => "textSlantDown"
+        "fontwork-inflate" => "textInflate"
+        "mso-spt161" => "textDeflate"
+        "mso-spt162" => "textInflateBottom"
+        "mso-spt163" => "textDeflateBottom"
+        "mso-spt164" => "textInflateTop"
+        "mso-spt165" => "textDeflateTop"
+        "mso-spt166" => "textDeflateInflate"
+        "mso-spt167" => "textDeflateInflateDeflate"
+        "fontwork-wave" => "textWave1"
+        "mso-spt157" => "textWave2"
+        "mso-spt158" => "textDoubleWave1"
+        "mso-spt159" => "textWave4"
+        "mso-spt142" => "textRingInside"
+        "mso-spt143" => "textRingOutside"
+        "mso-spt174" => "textCanUp"
+        "mso-spt175" => "textCanDown"
+        _ => "textPlain"
+    }
+}
+
+/// The outline of a `draw:custom-shape`.
+fn Writer.custom_geometry(mut w: Writer, geometry: Option<odf.Node>, width: i64, height: i64) -> Geometry {
+    let .Some(own) = geometry else { return Geometry { xml: preset_xml("rect", []) } }
+    let kind = w.attr(own, "type")
+    if w.files.attr_is(own, "extrusion", "true") { w.note(.ThreeD) }
+    if w.files.attr_is(own, "text-path", "true") { return Geometry { xml: preset_xml("rect", []), warp: warp_of(kind) } }
+    let numbers = odf.modifiers(w.files, own)
+    if named_shape(kind, numbers, width.to_f64(), height.to_f64()) is .Some(xml) { return Geometry { xml } }
+    let said = odf.Said { width: some_length(.Some(width)), height: some_length(.Some(height)) }
+    if odf.own_shape(w.files, mut w.work, own, said) is .Some(xml) { return Geometry { xml } }
+    Geometry { xml: preset_xml(odf.known_shape(kind) ?? "rect", []) }
+}
+
+/// The smallest box around all points.
+fn bounds_of(marks: Vec<odf.Drawn>) -> Option<odf.ViewBox> {
+    let (left, top, right, bottom): (f64, f64, f64, f64) = (1e300, 1e300, -1e300, -1e300)
+    for mark in marks {
+        let spots: Vec<odf.Spot> = match mark {
+            .Move(a) | .Line(a) => [a]
+            .Curve(a, b, c) => [a, b, c]
+            _ => []
+        }
+        for spot in spots {
+            if !std.f64.is_finite(spot.x) || !std.f64.is_finite(spot.y) { return .None }
+            left = std.num.min(left, spot.x)
+            right = std.num.max(right, spot.x)
+            top = std.num.min(top, spot.y)
+            bottom = std.num.max(bottom, spot.y)
+        }
+    }
+    if right < left { return .None }
+    .Some(odf.ViewBox { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+/// Which side of a shape a connector is glued to, as PowerPoint counts them. The four usual ones go around to the right in the
+/// file, from the top, and to the left in PowerPoint.
+fn glue_side(index: u64, is_round: bool) -> Option<u64> {
+    if index > 3 { return .None }
+    let sides: [u64; 4] = if is_round { [0, 6, 4, 2] } else { [0, 3, 2, 1] }
+    .Some(sides[index])
+}
+
+test "shapes keep their handles" {
+    assert named_shape("round-rectangle", [3600.0], 100.0, 100.0) == .Some("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val 16667\"/></a:avLst></a:prstGeom>")
+    // The usual arrow, twice as long as high: its head is a quarter of its length.
+    let arrow = named_shape("right-arrow", [16200.0, 5400.0], 200.0, 100.0) ?? ""
+    assert arrow.contains("name=\"adj1\" fmla=\"val 50000\"") && arrow.contains("name=\"adj2\" fmla=\"val 50000\"")
+    assert (named_shape("ooxml-star5", [1.0, 2.0, 3.0], 1.0, 1.0)).is_none()
+    assert (named_shape("ooxml-../../x", [], 1.0, 1.0)).is_none()
+    assert (named_shape("heart", [], 1.0, 1.0) ?? "").contains("heart")
+}

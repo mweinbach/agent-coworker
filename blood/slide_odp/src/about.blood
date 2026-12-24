@@ -1,0 +1,38 @@
+/// What the file says about itself: its title, its authors and the like.
+namespace slide_odp
+
+const MAX_KEYWORDS: u64 = 1000
+const CORE_LINK: str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+const CORE_START: str = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+
+/// `docProps/core.xml` from `meta.xml`, and whether PowerPoint wrote the file.
+struct About { xml: str = "", is_from_powerpoint: bool = false }
+
+fn About.read(move tree: Option<office_files.Xml>) -> About {
+    let out = About {}
+    let .Some(own) = move tree else { return out }
+    let f = odf.Files { trees: [move own] }
+    let .Some(meta) = f.child(f.root(0), "meta") else { return out }
+    out.is_from_powerpoint = (f.text_in(meta, "generator") ?? "").contains("MicrosoftOffice")
+    let first = f.text_in(meta, "initial-creator")
+    let last = f.text_in(meta, "creator") ?? ""
+    let keywords: Vec<str> = []
+    let at = f.first(meta)
+    while at is .Some(node) {
+        if f.name(node) == "keyword" && keywords.len() < MAX_KEYWORDS { keywords.push(f.text_of(node)) }
+        at = f.next(node)
+    }
+    let words: str = std.text.join(keywords, ", ")
+    let inside = ""
+    let told: [(str, str); 6] = [
+        ("dc:title", f.text_in(meta, "title") ?? ""), ("dc:subject", f.text_in(meta, "subject") ?? ""), ("dc:creator", first.clone() ?? last.clone()),
+        ("cp:keywords", words), ("dc:description", f.text_in(meta, "description") ?? ""), ("cp:lastModifiedBy", if first.is_some() { last } else { "" }),
+    ]
+    for (name, text) in told { if !text.trim().is_empty() { inside.push("<$name>${escaped(text.trim())}</$name>") } }
+    for (name, tag) in [("creation-date", "created"), ("date", "modified")] {
+        let when = time_of(f.text_in(meta, name) ?? "")
+        if !when.is_empty() { inside.push("<dcterms:$tag xsi:type=\"dcterms:W3CDTF\">${when}Z</dcterms:$tag>") }
+    }
+    if !inside.is_empty() { out.xml = "$CORE_START$inside</cp:coreProperties>" }
+    out
+}

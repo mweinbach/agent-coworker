@@ -1,8 +1,9 @@
 /// The outlines of shapes. Many have a name in Word too. The others are drawn as they are.
-namespace doc_odt
+namespace odf
 
 /// Commands and points in one outline.
 priv const MAX_MARKS: u64 = 20000
+const INCH: i64 = 914400
 priv const HEAD: str = "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst>"
 
 /// What newer documents call a shape. None for one that has no name there.
@@ -138,7 +139,7 @@ pub fn known_shape(name: str) -> Option<str> {
 }
 
 /// The names of shapes in newer documents. Word doesn't open a file with another one.
-fn is_office_shape(name: str) -> bool {
+pub fn is_office_shape(name: str) -> bool {
     match name {
         "line" | "lineInv" | "triangle" | "rtTriangle" | "rect" | "diamond" | "parallelogram" | "trapezoid" | "nonIsoscelesTrapezoid" => true
         "pentagon" | "hexagon" | "heptagon" | "octagon" | "decagon" | "dodecagon" | "star4" | "star5" | "star6" | "star7" | "star8" => true
@@ -170,54 +171,66 @@ fn is_office_shape(name: str) -> bool {
     }
 }
 
-/// The name for the outline of a shape: one that Word has, or a sign for one that is drawn. None for one without points.
-fn Reader.outline_of(mut r: Reader, node: Node, kind: str, said: Said) -> Option<str> {
+/// The width and height that an element says in EMU, if they are above zero.
+@derive(Copy)
+pub struct Said { pub width: Option<i64>, pub height: Option<i64> }
+
+/// The outline of a shape.
+pub enum Outline {
+    /// A name that newer documents have for it.
+    Named(str)
+    /// `a:custGeom` with its points, or `a:prstGeom` with numbers of its own.
+    Xml(str)
+}
+
+/// The outline of a shape by the name of its element. None for one without points.
+pub fn outline_of(f: Files, mut work: Work, node: Node, kind: str, said: Said) -> Option<Outline> {
     match kind {
-        "line" | "measure" => return .Some("line")
+        "line" | "measure" => return .Some(.Named("line"))
         "connector" => {
             // One that is flat is straight anyway.
-            let is_flat = r.files.attr(node, "x1") == r.files.attr(node, "x2") || r.files.attr(node, "y1") == r.files.attr(node, "y2")
-            return .Some(match r.files.attr(node, "type") ?? "standard" {
+            let is_flat = f.attr(node, "x1") == f.attr(node, "x2") || f.attr(node, "y1") == f.attr(node, "y2")
+            return .Some(.Named(match f.attr(node, "type") ?? "standard" {
                 "standard" => if is_flat { "line" } else { "bentConnector3" }
                 "curve" => if is_flat { "line" } else { "curvedConnector3" }
                 _ => "line"
-            })
+            }))
         }
-        "ellipse" | "circle" => return .Some(r.part_of_ellipse(node))
-        "rect" => return .Some(if r.files.attr(node, "corner-radius").is_some() { "roundRect" } else { "rect" })
-        "regular-polygon" => return .Some(regular(r.files.count(node, "corners", 1000), r.files.attr_is(node, "concave", "true")))
+        "ellipse" | "circle" => return .Some(part_of_ellipse(f, node))
+        "rect" => return .Some(.Named(if f.attr(node, "corner-radius").is_some() { "roundRect" } else { "rect" }))
+        "regular-polygon" => return .Some(.Named(regular(f.count(node, "corners", 1000), f.attr_is(node, "concave", "true"))))
         "polygon" | "polyline" => {
-            let marks = polygon(r.files.attr(node, "points") ?? "", kind == "polygon")
+            let marks = polygon(f.attr(node, "points") ?? "", kind == "polygon")
             if marks.len() < 2 { return .None }
-            return .Some(r.drawn(marks, ViewBox.of(r.files.attr(node, "viewBox") ?? "", said), kind == "polygon"))
+            return .Some(.Xml(drawn(mut work, marks, ViewBox.of(f.attr(node, "viewBox") ?? "", said), kind == "polygon")))
         }
         "path" => {
-            let marks = path_marks(r.files.attr(node, "d") ?? "")
+            let marks = path_marks(f.attr(node, "d") ?? "")
             let is_closed = marks.contains(Drawn.Close)
             if marks.len() < 2 { return .None }
-            return .Some(r.drawn(marks, ViewBox.of(r.files.attr(node, "viewBox") ?? "", said), is_closed))
+            return .Some(.Xml(drawn(mut work, marks, ViewBox.of(f.attr(node, "viewBox") ?? "", said), is_closed)))
         }
         _ => {}
     }
-    let .Some(geometry) = r.files.child(node, "enhanced-geometry") else { return .Some("rect") }
-    let name = r.files.attr(geometry, "type") ?? ""
-    if known_shape(name) is .Some(preset) { return .Some(preset) }
-    let marks = r.enhanced(geometry, said)
-    if marks.len() < 2 { return .Some("rect") }
-    .Some(r.drawn(marks, ViewBox.of(r.files.attr(geometry, "viewBox") ?? "", said), true))
+    let .Some(geometry) = f.child(node, "enhanced-geometry") else { return .Some(.Named("rect")) }
+    let name = f.attr(geometry, "type") ?? ""
+    if known_shape(name) is .Some(preset) { return .Some(.Named(preset)) }
+    let marks = enhanced(f, mut work, geometry, said)
+    if marks.len() < 2 { return .Some(.Named("rect")) }
+    .Some(.Xml(drawn(mut work, marks, ViewBox.of(f.attr(geometry, "viewBox") ?? "", said), true)))
 }
 
 /// A piece, a slice or the edge of an ellipse. Angles go to the left in the file, and to the right in Word.
-priv fn Reader.part_of_ellipse(mut r: Reader, node: Node) -> str {
-    let preset = match r.files.attr(node, "kind") ?? "" {
+priv fn part_of_ellipse(f: Files, node: Node) -> Outline {
+    let preset = match f.attr(node, "kind") ?? "" {
         "section" => "pie"
         "cut" => "chord"
         "arc" => "arc"
-        _ => return "ellipse"
+        _ => return .Named("ellipse")
     }
-    let from = angle(r.files.attr(node, "end-angle") ?? "")
-    let to = angle(r.files.attr(node, "start-angle") ?? "")
-    r.sign_for("<a:prstGeom prst=\"$preset\"><a:avLst><a:gd name=\"adj1\" fmla=\"val $from\"/><a:gd name=\"adj2\" fmla=\"val $to\"/></a:avLst></a:prstGeom>")
+    let from = angle(f.attr(node, "end-angle") ?? "")
+    let to = angle(f.attr(node, "start-angle") ?? "")
+    .Xml("<a:prstGeom prst=\"$preset\"><a:avLst><a:gd name=\"adj1\" fmla=\"val $from\"/><a:gd name=\"adj2\" fmla=\"val $to\"/></a:avLst></a:prstGeom>")
 }
 
 priv fn angle(raw: str) -> i64 {
@@ -254,11 +267,11 @@ priv fn regular(corners: u64, is_star: bool) -> str {
 }
 
 @derive(Copy, Eq, Show)
-struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
 
 /// A piece of an outline.
 @derive(Copy, Eq, Show)
-enum Drawn {
+pub enum Drawn {
     Move(Spot)
     Line(Spot)
     /// Two points that pull at the line, and its end.
@@ -270,9 +283,9 @@ enum Drawn {
 
 /// The part of the plane that a shape shows.
 @derive(Copy, Eq, Show)
-struct ViewBox { x: f64, y: f64, width: f64, height: f64 }
+pub struct ViewBox { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 
-fn ViewBox.of(raw: str, said: Said) -> ViewBox {
+pub fn ViewBox.of(raw: str, said: Said) -> ViewBox {
     let n = numbers(raw)
     if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 { return ViewBox { x: n[0], y: n[1], width: n[2], height: n[3] } }
     // A flat line has a side of nothing.
@@ -282,7 +295,7 @@ fn ViewBox.of(raw: str, said: Said) -> ViewBox {
 }
 
 /// The numbers in a text, whatever stands between them.
-fn numbers(raw: str) -> Vec<f64> {
+pub fn numbers(raw: str) -> Vec<f64> {
     let out: Vec<f64> = []
     let at: u64 = 0
     while at < raw.len() && out.len() < MAX_MARKS * 2 {
@@ -292,7 +305,7 @@ fn numbers(raw: str) -> Vec<f64> {
 }
 
 /// The number that starts here, such as `-1.5e3`. Goes behind it.
-fn number_from(raw: str, mut at: u64) -> Option<f64> {
+pub fn number_from(raw: str, mut at: u64) -> Option<f64> {
     let end = at
     if end < raw.len() && (raw.byte(end) == '-' || raw.byte(end) == '+') { end += 1 }
     let has_digits = false
@@ -317,7 +330,7 @@ fn number_from(raw: str, mut at: u64) -> Option<f64> {
     .Some(value)
 }
 
-fn polygon(points: str, is_closed: bool) -> Vec<Drawn> {
+pub fn polygon(points: str, is_closed: bool) -> Vec<Drawn> {
     let n = numbers(points)
     let out: Vec<Drawn> = []
     for i in 0..n.len() / 2 {
@@ -329,7 +342,7 @@ fn polygon(points: str, is_closed: bool) -> Vec<Drawn> {
 }
 
 /// Reads the outline of SVG, such as `M0 0L10 10z`.
-fn path_marks(d: str) -> Vec<Drawn> {
+pub fn path_marks(d: str) -> Vec<Drawn> {
     let out: Vec<Drawn> = []
     let command: u8 = 0
     let here = Spot {}
@@ -491,13 +504,18 @@ fn push_arc(mut out: Vec<Drawn>, middle: Spot, a: f64, b: f64, sin: f64, cos: f6
 
 priv fn turned(middle: Spot, x: f64, y: f64, sin: f64, cos: f64) -> Spot { Spot { x: middle.x + cos * x - sin * y, y: middle.y + sin * x + cos * y } }
 
-/// Keeps an outline, and gives the sign for it.
-fn Reader.drawn(mut r: Reader, marks: Vec<Drawn>, view_box: ViewBox, is_filled: bool) -> str {
-    r.styles.work.add(marks.len())
+/// An outline as `a:custGeom`.
+pub fn drawn(mut work: Work, marks: Vec<Drawn>, view_box: ViewBox, is_filled: bool) -> str {
+    "$HEAD${paths(mut work, marks, view_box, if is_filled { "" } else { " fill=\"none\"" })}</a:pathLst></a:custGeom>"
+}
+
+/// The parts of an outline as `a:path`, with more attributes.
+fn paths(mut work: Work, marks: Vec<Drawn>, view_box: ViewBox, more: str) -> str {
+    work.add(marks.len())
     // Word counts in whole numbers.
     let scale = if view_box.width >= 1000.0 && view_box.height >= 1000.0 { 1.0 } else { 1000.0 }
-    let opening = "<a:path w=\"${coordinate(view_box.width * scale)}\" h=\"${coordinate(view_box.height * scale)}\"${if is_filled { "" } else { " fill=\"none\"" }}>"
-    let out = "$HEAD$opening"
+    let opening = "<a:path w=\"${coordinate(view_box.width * scale)}\" h=\"${coordinate(view_box.height * scale)}\"$more>"
+    let out = opening.clone()
     // An outline has to say where it starts.
     let is_open = false
     for mark in marks {
@@ -528,8 +546,8 @@ fn Reader.drawn(mut r: Reader, marks: Vec<Drawn>, view_box: ViewBox, is_filled: 
         for spot in spots { out.push("<a:pt x=\"${coordinate((spot.x - view_box.x) * scale)}\" y=\"${coordinate((spot.y - view_box.y) * scale)}\"/>") }
         out.push("</a:$tag>")
     }
-    out.push("</a:path></a:pathLst></a:custGeom>")
-    r.sign_for(out)
+    out.push("</a:path>")
+    out
 }
 
 priv fn coordinate(value: f64) -> i64 { if std.f64.is_finite(value) { rounded(std.num.clamp(value, -2000000000.0, 2000000000.0)) } else { 0 } }

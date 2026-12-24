@@ -1,0 +1,101 @@
+/// Lengths, colors, and other values as attributes of OpenDocument files say them.
+namespace odf
+
+/// Lengths of more points than this are damaged.
+priv const MAX_POINTS: f64 = 100000.0
+
+/// A number with a unit after it, as a length in points: `1.5cm`. None for no unit, one that isn't known, and lengths that no
+/// page has.
+pub fn points(raw: str) -> Option<f64> {
+    let text: view str = std.text.trim_view(raw)
+    let b: [u8] = text
+    let split: u64 = 0
+    while split < b.len && !std.text.is_ascii_alpha(b[split]) { split += 1 }
+    let unit = match text[split..] {
+        "pt" => 1.0
+        "in" | "inch" => 72.0
+        "cm" => 72.0 / 2.54
+        "mm" => 7.2 / 2.54
+        "pc" => 12.0
+        "px" => 0.75
+        _ => return .None
+    }
+    let length = number(text[..split])? * unit
+    if length.abs() < MAX_POINTS { .Some(length) } else { .None }
+}
+
+/// A number without anything around it.
+pub fn number(text: str) -> Option<f64> {
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+pub fn rounded(value: f64) -> i64 { std.f64.round(value).to_i64() }
+
+/// A length in twentieths of a point.
+pub fn twips(raw: str) -> Option<i64> { .Some(rounded(points(raw)? * 20.0)) }
+
+/// The size of a font. None for a size that Word doesn't take.
+pub fn half_points(raw: str) -> Option<i64> {
+    let size = rounded(points(raw)? * 2.0)
+    if size >= 2 && size <= 3276 { .Some(size) } else { .None }
+}
+
+/// A length in English metric units, 914,400 to the inch.
+pub fn emu(raw: str) -> Option<i64> { .Some(rounded(points(raw)? * 12700.0)) }
+
+/// `150%` as 1.5.
+pub fn share(raw: str) -> Option<f64> {
+    let text: view str = std.text.trim_view(raw)
+    if !text.ends_with("%") { return .None }
+    let value = number(text[..text.len() - 1])? / 100.0
+    if value.abs() < 1000.0 { .Some(value) } else { .None }
+}
+
+/// `#ff8000`. None for `transparent` and anything else.
+pub fn color(raw: str) -> Option<drawing.Color> {
+    let text: view str = std.text.trim_view(raw)
+    if !text.starts_with("#") { return .None }
+    let c = drawing.Color.from_hex(text[1..])?
+    .Some(drawing.Color.rgb(c.r, c.g, c.b))
+}
+
+/// A whole number from 0 up to `most`. One that is larger is damaged.
+pub fn whole(raw: str, most: u64) -> Option<u64> {
+    let digits: view str = if raw.starts_with("+") { raw[1..] } else { raw[..] }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    let value = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if value <= most { .Some(value) } else { .None }
+}
+
+/// The number of a relative width such as `4000*`.
+pub fn relative(raw: str, most: u64) -> Option<u64> {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '*' { end -= 1 }
+    whole(raw[..end], most)
+}
+
+/// How often something is there, from 1 up to `most`.
+pub fn count_of(raw: Option<str>, most: u64) -> u64 {
+    let .Some(text) = raw else { return 1 }
+    std.num.clamp(whole(text, std.u64.MAX) ?? 1, 1, most)
+}
+
+/// The number at this place. None if there is something else than digits.
+pub fn digits(text: str, from: u64, to: u64) -> Option<u32> {
+    let out: u32 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        out = out * 10 + (b - '0').to_u32()
+    }
+    .Some(out)
+}
+
+/// A number of 32 bits that can be below zero.
+pub fn signed(raw: str) -> Option<i64> {
+    if raw.starts_with("-") { return .Some(0 - whole(raw[1..], 2147483648)?.to_i64()) }
+    .Some(whole(raw, 2147483647)?.to_i64())
+}
+
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }

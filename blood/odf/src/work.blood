@@ -1,0 +1,44 @@
+/// What reading costs, and how files become trees.
+namespace odf
+
+/// Far more than any real file takes.
+priv const MAX_STEPS: u64 = 60000000
+
+/// What reading a file has cost so far, so that a small file can't keep it busy for hours.
+@derive(Copy)
+pub struct Work {
+    pub steps: u64 = 0
+    /// Whether it is too much. Reading ends then as soon as it can.
+    pub is_full: bool = false
+}
+
+pub fn Work.add(mut w: Work, steps: u64) {
+    w.steps += steps
+    if w.steps > MAX_STEPS { w.is_full = true }
+}
+
+/// Counts an element or a text, and says whether to go on.
+pub fn Work.step(mut w: Work, f: Files, node: Node) -> bool {
+    w.add(1 + f.weight(node))
+    !w.is_full
+}
+
+/// A part with text, or none when it isn't there or can't be read.
+pub fn part_text(mut archive: office_files.Archive, name: str) -> Option<str> { archive.read_text(name) catch { office_files.Error { .. } => .None } }
+
+/// Where the first element of a file is. A document type may be before it.
+pub fn after_doctype(xml: str) -> u64 {
+    let start = xml.find("<!DOCTYPE") catch { NotFound => return 0 }
+    // Only comments and instructions come before it.
+    for i in 0..start { if xml.byte(i) == '<' && xml.byte(i + 1) != '?' && xml.byte(i + 1) != '!' { return 0 } }
+    let end = xml.find_from(">", start) catch { NotFound => return 0 }
+    end + 1
+}
+
+/// OpenOffice writes the type of the document in front of equations.
+pub fn tree_of(move text: str) -> Option<office_files.Xml> {
+    let start = after_doctype(text)
+    if start > 0 { text = text[start..].clone() }
+    let tree = office_files.Xml.parse(move text, .Word) catch { office_files.Error { .. } => return .None }
+    .Some(move tree)
+}

@@ -1,8 +1,10 @@
 /// Charts, written as Word has them. Their values are in a table of their own, which becomes a small workbook, so that Word can change them.
-namespace doc_odt
+namespace odf
 
 /// The table that a chart has its values in.
 priv const OWN_TABLE: str = "local-table"
+/// Groups of rows inside of each other.
+priv const MAX_NESTING: u64 = 60
 priv const MAX_CHART_CELLS: u64 = 20_000
 priv const MAX_CHART_ROWS: u64 = 10_000
 priv const MAX_CHART_COLUMNS: u64 = 1_000
@@ -91,8 +93,26 @@ priv struct ChartMaker {
     out: str = ""
 }
 
-/// Makes a chart of an object, and gives its number. None for other objects, and for charts that Word can't show like this.
-fn Reader.chart(mut r: Reader, object: Node) -> Option<u64> {
+/// A chart as `c:chartSpace`, whose relation `rId1` is the workbook with its values.
+pub struct Chart {
+    pub xml: str
+    pub workbook: Vec<u8>
+    /// Whether it had depth, and is flat now.
+    pub has_depth: bool
+}
+
+@derive(Copy)
+priv struct ChartReader { files: view Files, work: Work, has_depth: bool = false }
+
+/// Makes a chart of an object. None for other objects, and for charts that Office can't show like this.
+pub fn chart_of(f: Files, mut work: Work, object: Node) -> Option<Chart> {
+    let r = ChartReader { files: f, work }
+    let made = r.chart(object)
+    work = r.work
+    made
+}
+
+priv fn ChartReader.chart(mut r: ChartReader, object: Node) -> Option<Chart> {
     let body = r.files.child(object, "body")?
     let root = r.files.child(r.files.child(body, "chart")?, "chart")?
     let kind = plot_kind(r.files.attr(root, "class") ?? "")?
@@ -106,8 +126,8 @@ fn Reader.chart(mut r: Reader, object: Node) -> Option<u64> {
         r.chart_cells(table, 0, mut row, mut c)
     }
     let groups = r.plot_groups(area, kind, mut c)
-    if groups.is_empty() || c.cells.is_empty() || c.is_odd || r.is_full { return .None }
-    if c.plot.is("three-dimensional", "true") { r.has_deep_charts = true }
+    if groups.is_empty() || c.cells.is_empty() || c.is_odd || r.work.is_full { return .None }
+    if c.plot.is("three-dimensional", "true") { r.has_depth = true }
     let f: view Files = r.files
     c.titles(f, root)
     c.out.push("<c:plotArea><c:layout/>")
@@ -133,16 +153,16 @@ fn Reader.chart(mut r: Reader, object: Node) -> Option<u64> {
     c.out.push("<c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/></c:externalData></c:chartSpace>")
     if c.is_odd || c.out.len() > MAX_CHART_XML { return .None }
     let book = c.workbook()?
-    r.styles.work.add(c.out.len() / 100)
-    r.pictures.media.add_chart(std.mem.take(mut c.out), book)
+    r.work.add(c.out.len() / 100)
+    .Some(Chart { xml: std.mem.take(mut c.out), workbook: book, has_depth: r.has_depth })
 }
 
 // ---- Reading ----
 
-priv fn Reader.chart_styles(mut r: Reader, holder: Node, mut c: ChartMaker) {
+priv fn ChartReader.chart_styles(mut r: ChartReader, holder: Node, mut c: ChartMaker) {
     let at = r.files.first(holder)
     while at is .Some(style) {
-        if !r.step(style) || c.styles.len() + c.formats.len() >= MAX_CHART_STYLES { return }
+        if !r.work.step(r.files, style) || c.styles.len() + c.formats.len() >= MAX_CHART_STYLES { return }
         at = r.files.next(style)
         let name = r.files.attr(style, "name") ?? { continue }
         match r.files.name(style) {
@@ -166,10 +186,10 @@ priv fn Reader.chart_styles(mut r: Reader, holder: Node, mut c: ChartMaker) {
     }
 }
 
-priv fn Reader.chart_cells(mut r: Reader, holder: Node, depth: u64, mut row: u64, mut c: ChartMaker) {
+priv fn ChartReader.chart_cells(mut r: ChartReader, holder: Node, depth: u64, mut row: u64, mut c: ChartMaker) {
     let at = r.files.first(holder)
     while at is .Some(part) {
-        if !r.step(part) { return }
+        if !r.work.step(r.files, part) { return }
         at = r.files.next(part)
         let name = r.files.name(part).to_owned()
         if name is "table-header-rows" | "table-rows" | "table-row-group" {
@@ -181,7 +201,7 @@ priv fn Reader.chart_cells(mut r: Reader, holder: Node, depth: u64, mut row: u64
         let column: u64 = 0
         let next = r.files.first(part)
         while next is .Some(cell) {
-            if !r.step(cell) { return }
+            if !r.work.step(r.files, cell) { return }
             next = r.files.next(cell)
             if !(r.files.name(cell) is "table-cell" | "covered-table-cell") { continue }
             let said = r.files.attr(cell, "value")
@@ -208,12 +228,12 @@ priv fn Reader.chart_cells(mut r: Reader, holder: Node, depth: u64, mut row: u64
 }
 
 /// The series of a chart by their kind and their axes, and what its categories are called by.
-priv fn Reader.plot_groups(mut r: Reader, area: Node, kind: PlotKind, mut c: ChartMaker) -> Vec<PlotGroup> {
+priv fn ChartReader.plot_groups(mut r: ChartReader, area: Node, kind: PlotKind, mut c: ChartMaker) -> Vec<PlotGroup> {
     let groups: Vec<PlotGroup> = []
     let index: u64 = 0
     let at = r.files.first(area)
     while at is .Some(part) {
-        if !r.step(part) { break }
+        if !r.work.step(r.files, part) { break }
         at = r.files.next(part)
         if r.files.name(part) == "axis" && c.categories.is_none() {
             if r.files.child(part, "categories") is .Some(own) { c.categories = r.files.attr(own, "cell-range-address") }

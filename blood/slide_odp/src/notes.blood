@@ -1,0 +1,114 @@
+/// Pages of notes and their master.
+namespace slide_odp
+
+const NOTES_MASTER: str = "ppt/notesMasters/notesMaster1.xml"
+const NOTES_THEME: str = "ppt/theme/themeNotes1.xml"
+/// A page of paper, as PowerPoint has it.
+const NOTES_WIDTH: i64 = 6858000
+const NOTES_HEIGHT: i64 = 9144000
+
+/// The picture of the slide on a page of notes.
+fn slide_picture(id: u64, place: Place) -> str {
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Slide Image Placeholder $id\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\" idx=\"2\"/></p:nvPr></p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}<a:noFill/><a:ln w=\"12700\">${solid_xml(BLACK, 100000)}</a:ln></p:spPr></p:sp>"
+}
+
+/// Where the picture of the slide is on a page. A size that the file doesn't say follows from the slides.
+fn Writer.thumbnail_place(mut w: Writer, page: Option<odf.Node>) -> Place {
+    let width: i64 = 5486400
+    let high = nearest(width.to_f64() * w.height.to_f64() / std.num.max(w.width, 1).to_f64(), 4114800.0)
+    let usual = Place { x: 685800, y: 685800, width, height: std.num.max(high, 1) }
+    let .Some(own) = page else { return usual }
+    let .Some(picture) = w.files.child(own, "page-thumbnail") else { return usual }
+    let size = w.said_size(picture)
+    if size.width is .Some(wide) { if size.height is .Some(tall) { if wide > 0 && tall > 0 { return w.place_of(picture, wide, tall) } } }
+    usual
+}
+
+/// The first frame of a page for notes.
+fn Writer.notes_frame(mut w: Writer, page: odf.Node) -> Option<odf.Node> {
+    for holder in w.holders(page) { if holder.kind == .Notes { return .Some(holder.node) } }
+    .None
+}
+
+/// Whether a page of notes has more than an empty frame.
+fn Writer.has_notes(mut w: Writer, page: odf.Node) -> bool {
+    let at = w.files.first(page)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { return false }
+        at = w.files.next(node)
+        match w.files.name(node) {
+            "frame" => {
+                let class = w.attr(node, "class")
+                if class == "header" || class == "footer" || class == "date-time" || class == "page-number" { continue }
+                if !w.files.text_of(node).trim().is_empty() { return true }
+                if class.is_empty() && !w.files.attr_is(node, "placeholder", "true") { return true }
+            }
+            "custom-shape" | "g" | "rect" | "line" | "ellipse" | "circle" | "path" | "polygon" | "polyline" | "connector" | "measure" | "caption" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Writes the master of all pages of notes, and gives the placeholder that notes go into.
+fn Writer.notes_master(mut w: Writer, book: Book) -> Slot fails { office_files.Error } {
+    let master = book.masters[0].node
+    let page: Option<odf.Node> = if master is .Some(own) { w.files.child(own, "notes") } else { .None }
+    let stand = w.named_stand(book.masters[0].name, "notes")
+    let s = Sheet.new(NOTES_MASTER, .Masters, .NotesMaster, book.plain)
+    let picture = w.thumbnail_place(page)
+    let shapes = slide_picture(s.new_id(), picture)
+    let place = Place { x: 685800, y: 4343400, width: 5486400, height: 4114800 }
+    let (look, body) = ("${place.xml("a:xfrm")}${preset_xml("rect", [])}", "<a:bodyPr/>")
+    if page is .Some(own) {
+        shapes.push(w.shapes(mut s, own, "", 0).0)
+        if w.notes_frame(own) is .Some(frame) {
+            stand = w.frame_stand(frame)
+            place = w.frame_place(frame)
+            let (own_look, own_body) = w.slot_look(s, .Masters, frame)
+            look = own_look
+            body = own_body
+        }
+    }
+    stand.is_dark = false
+    let base = w.base_of(stand)
+    let slot = Slot { kind: .Notes, tag: "body", index: 1, place, base }
+    let id = s.new_id()
+    shapes.push(NewSlot { id, name: "Notes Placeholder $id", role: slot.xml(), look, body, text: prompt_xml(.Notes) }.xml())
+    let ground = background_xml(Fill { xml: solid_xml(WHITE, 100000), is_nothing: false, is_dark: .Some(false) })
+    let levels = w.levels_xml(NOTES_MASTER, slot.base, .None)
+    let source = "<p:notesMaster ${slide_files.XMLNS}><p:cSld>$ground<p:spTree>${slide_files.TREE_HEAD}${s.without_loose_ends(shapes)}</p:spTree></p:cSld>$COLOR_MAP${wrapped("p:notesStyle", levels)}</p:notesMaster>"
+    w.parts.add(NOTES_MASTER, "$PRESENTATION.notesMaster+xml", source)?
+    w.parts.add(NOTES_THEME, slide_files.THEME_TYPE, slide_files.theme_xml("Notes", USUAL_COLORS, "Arial", "Arial"))?
+    let _ = w.parts.relate(NOTES_MASTER, "theme", NOTES_THEME)
+    slot
+}
+
+/// Writes the page of notes of a slide, when there is something on it.
+fn Writer.write_notes(mut w: Writer, mut book: Book, page: odf.Node, slide: Sheet) fails { office_files.Error } {
+    if !w.has_notes(page) { return }
+    if book.notes.is_none() { book.notes = .Some(w.notes_master(book)?) }
+    let .Some(slot) = book.notes.clone() else { return }
+    let part = "ppt/notesSlides/notesSlide${slide.number}.xml"
+    let s = Sheet.new(part, .Slides, .Notes, book.plain)
+    s.number = slide.number
+    s.slots = [slot]
+    s.taken = [false]
+    let chain = w.chain(.Slides, .Page, w.attr(page, "style-name"))
+    let own = w.attributes(chain, .Page, "drawing-page-properties")
+    s.header = book.headers.get_cloned(w.attr(page, "use-header-name")) ?? ""
+    s.footer = book.footers.get_cloned(w.attr(page, "use-footer-name")) ?? ""
+    s.date = book.dates.get_cloned(w.attr(page, "use-date-time-name")) ?? DateText {}
+    if (own.is("display-header", "true") && !s.header.trim().is_empty()) || (own.is("display-footer", "true") && !s.footer.trim().is_empty()) { w.note(.NotesHeaders) }
+
+    let picture = w.thumbnail_place(.Some(page))
+    let shapes = slide_picture(s.new_id(), picture)
+    shapes.push(w.shapes(mut s, page, "", 0).0)
+    let source = "<p:notes ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}${s.without_loose_ends(shapes)}</p:spTree></p:cSld>$KEEP_MAP</p:notes>"
+    w.written += source.len()
+    w.check()?
+    w.parts.add(part, "$PRESENTATION.notesSlide+xml", source)?
+    let _ = w.parts.relate(part, "notesMaster", NOTES_MASTER)
+    let _ = w.parts.relate(part, "slide", slide.part)
+    let _ = w.parts.relate(slide.part, "notesSlide", part)
+}

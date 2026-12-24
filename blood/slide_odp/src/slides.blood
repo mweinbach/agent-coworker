@@ -1,0 +1,183 @@
+/// Slides: their background, what is on them, and what they take from their master.
+namespace slide_odp
+
+/// Shapes that all slides of a file look through for names.
+const MAX_NAMES: u64 = 200000
+
+/// What slides share.
+struct Book {
+    masters: Vec<MasterPage> = []
+    by_name: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// What text outside of placeholders inherits.
+    plain: Base
+    headers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    footers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    dates: std.BTreeMap<str, DateText> = std.BTreeMap.new()
+    settings: Option<odf.Node> = .None
+    /// The master of the pages of notes, once there is one.
+    notes: Option<Slot> = .None
+    /// Slides only change by themselves.
+    has_no_clicks: bool = false
+}
+
+/// Reads the texts of footers, headers and dates, which slides name.
+fn Writer.read_fields(mut w: Writer, mut book: Book, holder: odf.Node) {
+    let at = w.files.first(holder)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { return }
+        at = w.files.next(node)
+        let name = w.attr(node, "name")
+        match w.files.name(node) {
+            "footer-decl" => { let _ = book.footers.insert(name, w.files.text_of(node)) }
+            "header-decl" => { let _ = book.headers.insert(name, w.files.text_of(node)) }
+            "date-time-decl" => {
+                let own = DateText { text: w.files.text_of(node) }
+                if w.files.attr_is(node, "source", "current-date") {
+                    own.kind = w.date_kind(.Slides, w.attr(node, "data-style-name"), false)
+                    if own.text.trim().is_empty() { own.text = w.today.clone() }
+                }
+                let _ = book.dates.insert(name, own)
+            }
+            "settings" => book.settings = .Some(node)
+            _ => {}
+        }
+    }
+}
+
+/// Notes the names of slides, of round shapes and of form controls, which may be used before they come.
+fn Writer.read_names(mut w: Writer, slides: Vec<odf.Node>) {
+    let left = MAX_NAMES
+    for i in 0..slides.len() {
+        let slide = slides[i]
+        let part = slide_part(i + 1)
+        let names = w.names_of(slide)
+        let shown = w.attr(slide, "name")
+        names.push(if shown.is_empty() { "page${i + 1}" } else { shown })
+        for name in names { if !w.slides.contains(name) { let _ = w.slides.insert(name.clone(), part.clone()) } }
+
+        let x: view office_files.Xml = w.files.trees[slide.file]
+        let at = x.next_inside(slide.id, slide.id)
+        while at is .Some(id) {
+            at = x.next_inside(slide.id, id)
+            if left == 0 { return }
+            if !x.is_element(id) { continue }
+            let kind = x.local(id)
+            let is_round = kind == "ellipse" || kind == "circle"
+            let is_control = kind == "button" || kind == "checkbox" || kind == "radio" || kind == "fixed-text" || kind == "frame" || kind == "text" || kind == "textarea" || kind == "listbox" || kind == "combobox"
+            if !is_round && (!is_control || !x.full_name(id).starts_with("form:")) { continue }
+            left -= 1
+            for given in x.attrs(id) {
+                if given.local() != "id" || given.value.is_empty() { continue }
+                if is_round { let _ = w.round_shapes.insert(given.value.clone()) } else {
+                    let label = x.attr(id, "label") ?? (x.attr(id, "current-value") ?? (x.attr(id, "value") ?? ""))
+                    let _ = w.controls.insert(given.value.clone(), odf.on_one_line(label))
+                }
+            }
+        }
+    }
+}
+
+fn slide_part(number: u64) -> str { "ppt/slides/slide$number.xml" }
+
+/// Takes the ends off connectors that lead to shapes that aren't there.
+fn Sheet.without_loose_ends(s: Sheet, move xml: str) -> str {
+    let has_loose = false
+    for id in s.awaited.to_vec_cloned() { if !s.there.contains(id) { has_loose = true } }
+    if !has_loose { return move xml }
+    let out = std.bytes.Bytes.with_capacity(xml.len())
+    let (from, at): (u64, u64) = (0, 0)
+    loop {
+        at = xml.find_from("Cxn id=\"", at) catch { NotFound { .. } => break }
+        let start = if xml[..at].ends_with("<a:st") { at - 5 } else if xml[..at].ends_with("<a:end") { at - 6 } else { xml.len() }
+        at += 8
+        let close = xml.find_from("\"", at) catch { NotFound { .. } => break }
+        let end = xml.find_from("/>", at) catch { NotFound { .. } => break }
+        let id = odf.whole(xml[at..close], std.u64.MAX) ?? 0
+        if start > at { continue }
+        if !s.there.contains(id) {
+            out.push_str(xml[from..start])
+            from = end + 2
+        }
+        at = end
+    }
+    out.push_str(xml[from..])
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// The shape on a slide for a line at the bottom of its master. Empty when it would show nothing.
+fn Writer.footer_shape(mut w: Writer, mut s: Sheet, frame: FooterFrame) -> str {
+    let slot: Option<u64> = .None
+    for i in 0..s.slots.len() { if s.slots[i].kind == frame.kind && !s.taken[i] { slot = .Some(i) } }
+    // The slide has one of its own.
+    let .Some(at) = slot else { return "" }
+    let scope = s.scope
+    s.scope = .Masters
+    let shape = w.shape(mut s, frame.node, "")
+    shape.slot = slot
+    let shown = w.finished_shape(mut s, shape, frame.place, Geometry { xml: preset_xml("rect", []) }, Box { kind: "frame", is_frame: true }, false)
+    s.scope = scope
+    if !shown.xml.contains("<a:t>") { return "" }
+    s.taken[at] = true
+    shown.xml
+}
+
+/// Writes one slide with all that belongs to it.
+fn Writer.write_slide(mut w: Writer, mut book: Book, node: odf.Node, number: u64) fails { office_files.Error } {
+    let part = slide_part(number)
+    let chain = w.chain(.Slides, .Page, w.attr(node, "style-name"))
+    let own = w.attributes(chain, .Page, "drawing-page-properties")
+    let at = book.by_name.get_cloned(w.attr(node, "master-page-name")) ?? 0
+    let plain = book.plain.clone()
+    let layout = w.layout_for(mut book.masters[at], plain, .Some(node), .Slides, w.attr(node, "presentation-page-layout-name"))?
+    let s = Sheet.new(part, .Slides, .Slide, plain)
+    s.number = number
+    s.slots = book.masters[at].layouts[layout].slots.clone()
+    s.taken = Vec.filled(s.slots.len(), false)
+    s.header = book.headers.get_cloned(w.attr(node, "use-header-name")) ?? ""
+    s.footer = book.footers.get_cloned(w.attr(node, "use-footer-name")) ?? ""
+    s.date = book.dates.get_cloned(w.attr(node, "use-date-time-name")) ?? DateText {}
+
+    let ground = w.background(part, .Slides, own)
+    if ground.is_none() && own.is("background-visible", "false") { ground = .Some(Fill { xml: solid_xml(WHITE, 100000), is_nothing: false, is_dark: .Some(false) }) }
+    s.is_dark = if ground is .Some(fill) { fill.is_dark ?? book.masters[at].is_dark } else { book.masters[at].is_dark }
+    s.plain.is_dark = false
+
+    let shapes = w.shapes(mut s, node, "", 0).0
+    let has_objects = !own.is("background-objects-visible", "false")
+    if has_objects {
+        for frame in book.masters[at].footers {
+            let flag = match frame.kind { .Date => "display-date-time", .Footer => "display-footer", _ => "display-page-number" }
+            if own.is(flag, "true") { shapes.push(w.footer_shape(mut s, frame)) }
+        }
+    }
+    let next = w.files.first(node)
+    while next is .Some(child) {
+        if !w.work.step(w.files, child) { break }
+        next = w.files.next(child)
+        if w.files.name(child) == "annotation" { w.comment(mut s, child) }
+    }
+
+    let attrs = if own.is("visibility", "hidden") { " show=\"0\"" } else { "" }
+    if !has_objects { attrs.push(" showMasterSp=\"0\"") }
+    let name = w.attr(node, "name")
+    let named = if name.is_empty() { "" } else { " name=\"${escaped(name)}\"" }
+    let behind = if ground is .Some(fill) { background_xml(fill) } else { "" }
+    let source = "<p:sld ${slide_files.XMLNS}$attrs><p:cSld$named>$behind<p:spTree>${slide_files.TREE_HEAD}${s.without_loose_ends(shapes)}</p:spTree></p:cSld>$KEEP_MAP</p:sld>"
+    source = w.with_motion(s, node, own, book.has_no_clicks, move source)?
+    w.written += source.len()
+    w.check()?
+    w.parts.add(part, "$PRESENTATION.slide+xml", source)?
+    let _ = w.parts.relate(part, "slideLayout", book.masters[at].layouts[layout].part)
+    w.write_comments(s)?
+    if w.files.child(node, "notes") is .Some(notes) { w.write_notes(mut book, notes, s)? }
+}
+
+test "connectors let go of shapes that are missing" {
+    let base = Base { looks: [], marks: [], places: [] }
+    let s = Sheet.new("a", .Slides, .Slide, base)
+    let _ = s.awaited.insert(3)
+    let _ = s.awaited.insert(4)
+    let _ = s.there.insert(4)
+    assert s.without_loose_ends("<x><a:stCxn id=\"3\" idx=\"1\"/><a:endCxn id=\"4\" idx=\"0\"/></x>") == "<x><a:endCxn id=\"4\" idx=\"0\"/></x>"
+    assert s.without_loose_ends("Cxn id=\"3\" <a:endCxn id=\"3\" idx=\"0\"/>") == "Cxn id=\"3\" "
+}

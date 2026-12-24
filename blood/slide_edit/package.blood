@@ -16,6 +16,7 @@ Package {
         Dep { name: "slide_motion" }
         Dep { name: "slide_layout" }
         Dep { name: "slide_older" }
+        Dep { name: "slide_odp" }
     ]
     test_caps: [.Fs]
     test_deps: [

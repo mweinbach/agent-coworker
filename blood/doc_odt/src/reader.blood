@@ -63,7 +63,7 @@ enum Numbered { Yes, No }
 struct Region {
     stamp: doc_files.wml.Stamp,
     /// The text that was deleted.
-    deleted: Option<Node>,
+    deleted: Option<odf.Node>,
 }
 
 /// What is found in one pass over the text before it is read.
@@ -79,14 +79,14 @@ struct Saved {
     story: doc_files.wml.Story,
     depth: u64,
     change: doc_files.wml.Change,
-    waiting: Vec<Node>,
+    waiting: Vec<odf.Node>,
     is_after_space: bool,
     room: Option<i64>,
     size: u64,
 }
 
 struct Reader {
-    files: Files,
+    files: odf.Files,
     styles: Styles,
     pictures: Pictures,
     masters: Masters,
@@ -98,11 +98,10 @@ struct Reader {
     depth: u64 = 0
     next_id: u64 = 1000
     written: u64 = 0
-    is_full: bool = false
     /// Whether the last thing in the paragraph was a space. Several of them count as one.
     is_after_space: bool = true
     /// Drawings that belong to the page, for the next paragraph.
-    waiting: Vec<Node> = []
+    waiting: Vec<odf.Node> = []
     /// Whether the next paragraph starts with the number of the note that it is in.
     mark: Option<doc_files.wml.NoteKind> = .None
     /// Whether the next paragraph starts a page, because the table that it begins does.
@@ -141,10 +140,10 @@ struct Reader {
     /// What [[Reader.with_signs]] puts into the text at the end.
     signs: Vec<str> = []
     /// The controls of forms by their ids, once one is needed.
-    controls: Option<std.BTreeMap<str, Node>> = .None
+    controls: Option<std.BTreeMap<str, odf.Node>> = .None
     /// The code of a field that begins in the next paragraph, and the paragraph that it ends in.
     opening: Option<str> = .None
-    closing: Option<Node> = .None
+    closing: Option<odf.Node> = .None
     /// Whether the paragraph has a number of a list. What the file says about the number is left out then.
     is_numbered: bool = false
     /// Whether there was text in a cell that another one covers.
@@ -155,23 +154,21 @@ struct Reader {
     has_section_password: bool = false
 }
 
-fn stamp_of(f: Files, node: Node) -> doc_files.wml.Stamp {
+fn stamp_of(f: odf.Files, node: odf.Node) -> doc_files.wml.Stamp {
     let day = f.text_in(node, "date")
     doc_files.wml.Stamp { author: f.text_in(node, "creator") ?? "", date: if day is .Some(d) { date(d) } else { .None } }
 }
 
 /// Counts an element or a text, and says whether to go on.
-fn Reader.step(mut r: Reader, node: Node) -> bool {
-    r.styles.work.add(1 + r.files.weight(node))
-    if r.styles.work.is_over() { r.is_full = true }
-    !r.is_full
+fn Reader.step(mut r: Reader, node: odf.Node) -> bool {
+    r.styles.work.step(r.files, node)
 }
 
-fn Reader.check_nesting(mut r: Reader, nesting: u64) { if nesting > MAX_NESTING { r.is_full = true } }
+fn Reader.check_nesting(mut r: Reader, nesting: u64) { if nesting > MAX_NESTING { r.styles.work.is_full = true } }
 
 fn Reader.check_size(mut r: Reader) {
     let size = r.story.size()
-    if size > doc_files.MAX_BODY || r.written + size > MAX_XML || r.styles.work.is_over() { r.is_full = true }
+    if size > doc_files.MAX_BODY || r.written + size > MAX_XML { r.styles.work.is_full = true }
 }
 
 /// The headers and footers of all page styles.
@@ -200,7 +197,7 @@ fn Reader.bands(mut r: Reader) -> Vec<doc_files.wml.Band> {
     out
 }
 
-fn Reader.body(mut r: Reader, body: Option<Node>) -> doc_files.wml.Finished {
+fn Reader.body(mut r: Reader, body: Option<odf.Node>) -> doc_files.wml.Finished {
     let saved = r.begin_inner()
     if body is .Some(node) { r.blocks(node, 0) }
     r.end_inner(move saved, 0)
@@ -223,7 +220,7 @@ fn Reader.begin_inner(mut r: Reader) -> Saved {
 /// Goes back to the text around it, and gives what was inside.
 fn Reader.end_inner(mut r: Reader, move saved: Saved, nesting: u64) -> doc_files.wml.Finished {
     // Drawings that no paragraph comes after.
-    if !r.waiting.is_empty() && !r.is_full { r.empty_para(.None, nesting) }
+    if !r.waiting.is_empty() && !r.styles.work.is_full { r.empty_para(.None, nesting) }
     r.written -= saved.size
     let out = std.mem.replace(mut r.story, std.mem.replace(mut saved.story, doc_files.wml.Story.new(0))).finish()
     r.depth = saved.depth
@@ -345,7 +342,7 @@ fn is_drawing(kind: str) -> bool {
 
 fn is_change(kind: str) -> bool { kind == "change" || kind == "change-start" || kind == "change-end" }
 
-fn Reader.blocks(mut r: Reader, parent: Node, nesting: u64) {
+fn Reader.blocks(mut r: Reader, parent: odf.Node, nesting: u64) {
     r.check_nesting(nesting)
     let at = r.files.first(parent)
     while at is .Some(node) {
@@ -355,7 +352,7 @@ fn Reader.blocks(mut r: Reader, parent: Node, nesting: u64) {
     }
 }
 
-fn Reader.block(mut r: Reader, node: Node, nesting: u64) {
+fn Reader.block(mut r: Reader, node: odf.Node, nesting: u64) {
     let kind = r.files.name(node).to_owned()
     match kind {
         "p" | "h" => r.paragraph(node, .None, .No, nesting)
@@ -378,7 +375,7 @@ fn Reader.block(mut r: Reader, node: Node, nesting: u64) {
 }
 
 /// A mark of a change between paragraphs.
-fn Reader.change_outside(mut r: Reader, node: Node, nesting: u64) {
+fn Reader.change_outside(mut r: Reader, node: odf.Node, nesting: u64) {
     let mark = r.marked()
     let here = r.outside()
     r.mark_change(node, here, .None, nesting)
@@ -386,9 +383,9 @@ fn Reader.change_outside(mut r: Reader, node: Node, nesting: u64) {
 }
 
 /// The level of a heading, from 0.
-fn Reader.heading_level(r: Reader, node: Node) -> i64 { std.num.clamp(whole(r.files.attr(node, "outline-level") ?? "", 255) ?? 1, 1, 9).to_i64() - 1 }
+fn Reader.heading_level(r: Reader, node: odf.Node) -> i64 { std.num.clamp(odf.whole(r.files.attr(node, "outline-level") ?? "", 255) ?? 1, 1, 9).to_i64() - 1 }
 
-fn Reader.paragraph(mut r: Reader, node: Node, list: Option<view Around>, numbered: Numbered, nesting: u64) {
+fn Reader.paragraph(mut r: Reader, node: odf.Node, list: Option<view Around>, numbered: Numbered, nesting: u64) {
     let mark = r.marked()
     let at = r.para_look(r.files.attr(node, "style-name"))
     let here = r.paras[at].here
@@ -440,7 +437,7 @@ fn Reader.end_para(mut r: Reader, para: doc_files.wml.Para, here: u64, section: 
 }
 
 /// Whether a page break in front of it has to be said. A new section has one anyway.
-fn Reader.begins_page(r: Reader, node: Node) -> bool { node.file != 0 || !r.plan.starts.contains(node.id.index()) }
+fn Reader.begins_page(r: Reader, node: odf.Node) -> bool { node.file != 0 || !r.plan.starts.contains(node.id.index()) }
 
 /// A paragraph without text, such as one that has to be after a table.
 fn Reader.empty_para(mut r: Reader, section: Option<str>, nesting: u64) {
@@ -456,7 +453,7 @@ fn Reader.empty_para(mut r: Reader, section: Option<str>, nesting: u64) {
 }
 
 /// Ends the section that a table is the last part of.
-fn Reader.end_table(mut r: Reader, node: Node, nesting: u64) {
+fn Reader.end_table(mut r: Reader, node: odf.Node, nesting: u64) {
     if r.depth > 0 { return }
     let section = r.section_at(node)
     if section.is_some() { r.empty_para(section, nesting) }
@@ -471,7 +468,7 @@ fn Reader.add_use(mut r: Reader, list: u64, move changes: Vec<doc_files.wml.Leve
 }
 
 /// The number for a list that begins here.
-fn Reader.begin_list(mut r: Reader, node: Node, list: u64) -> u64 {
+fn Reader.begin_list(mut r: Reader, node: odf.Node, list: u64) -> u64 {
     let index = r.styles.list_styles[list].index
     let before = r.used_lists.get_cloned(index)
     let goes_on: Option<u64> = .None
@@ -491,7 +488,7 @@ fn Reader.begin_list(mut r: Reader, node: Node, list: u64) -> u64 {
 }
 
 /// The list that an element begins or goes on with.
-fn Reader.around(mut r: Reader, node: Node, outer: Option<view Around>) -> Around {
+fn Reader.around(mut r: Reader, node: odf.Node, outer: Option<view Around>) -> Around {
     let name = r.files.attr(node, "style-name")
     let level: u64 = 0
     if outer is .Some(o) {
@@ -503,9 +500,9 @@ fn Reader.around(mut r: Reader, node: Node, outer: Option<view Around>) -> Aroun
     Around { style: name, list, number, level }
 }
 
-fn Reader.list(mut r: Reader, node: Node, outer: Option<view Around>, nesting: u64) {
+fn Reader.list(mut r: Reader, node: odf.Node, outer: Option<view Around>, nesting: u64) {
     r.check_nesting(nesting)
-    if r.is_full { return }
+    if r.styles.work.is_full { return }
     let here = r.around(node, outer)
     if here.list is .Some(list) {
         let _ = r.used_lists.insert(r.styles.list_styles[list].index, here.number)
@@ -515,7 +512,7 @@ fn Reader.list(mut r: Reader, node: Node, outer: Option<view Around>, nesting: u
     while at is .Some(item) {
         if !r.step(item) { return }
         at = r.files.next(item)
-        let start = signed(r.files.attr(item, "start-value") ?? "")
+        let start = odf.signed(r.files.attr(item, "start-value") ?? "")
         if start is .Some(value) {
             if here.list is .Some(list) {
                 let index = r.styles.list_styles[list].index
@@ -527,7 +524,7 @@ fn Reader.list(mut r: Reader, node: Node, outer: Option<view Around>, nesting: u
     }
 }
 
-fn Reader.list_item(mut r: Reader, item: Node, here: Around, nesting: u64) {
+fn Reader.list_item(mut r: Reader, item: odf.Node, here: Around, nesting: u64) {
     let numbered: Numbered = if r.files.name(item) == "list-header" { .No } else { .Yes }
     let at = r.files.first(item)
     while at is .Some(part) {
@@ -547,7 +544,7 @@ fn Reader.list_item(mut r: Reader, item: Node, here: Around, nesting: u64) {
 }
 
 /// A paragraph with a number that isn't in a list, but says which one it goes on with.
-fn Reader.numbered_paragraph(mut r: Reader, node: Node, nesting: u64) {
+fn Reader.numbered_paragraph(mut r: Reader, node: odf.Node, nesting: u64) {
     let name = r.files.attr(node, "style-name")
     let level = r.files.count(node, "level", LEVELS) - 1
     let around = Around { style: name.clone(), list: .None, number: 0, level }
@@ -558,7 +555,7 @@ fn Reader.numbered_paragraph(mut r: Reader, node: Node, nesting: u64) {
         let id = r.files.attr(node, "list-id")
         let before = if id is .Some(own) { r.list_ids.get_cloned(own) } else { r.used_lists.get_cloned(index) }
         around.number = before ?? r.begin_list(node, list)
-        if signed(r.files.attr(node, "start-value") ?? "") is .Some(value) {
+        if odf.signed(r.files.attr(node, "start-value") ?? "") is .Some(value) {
             around.number = r.add_use(index, [doc_files.wml.LevelChange { level, start: .Some(std.num.clamp(value, 0, 32767)) }])
         }
         let _ = r.used_lists.insert(index, around.number)

@@ -12,9 +12,10 @@ fn frame_of(kind: str, content: str) -> str {
 /// Draws a deck of one slide that has more parts, each with the id `rId2`, `rId3` and so on.
 fn draw_with(shapes: str, parts: [(str, str, str, str)]) -> DrawnSlide fails { office_files.Error } {
     let deck = deck_with([shapes.clone()])?
-    for (name, mime_type, kind, source) in parts {
+    for i in 0..parts.len {
+        let (name, mime_type, kind, source) = parts[i].clone()
         slide_files.part_with(mut deck.package, name, mime_type, source)?
-        let _ = deck.package.relate(slide_part(1), kind, .Part(name.clone()))?
+        deck.package.put_relation(slide_part(1), "rId${i + 2}", kind, .Part(name))?
     }
     draw_one(mut deck, 1)?
 }
@@ -63,7 +64,7 @@ test "tiles too small to see and pictures cut to nothing do no harm" {
     }
     let deck = deck_with([shapes])?
     deck.package.set("ppt/media/p.png", picture)
-    let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/p.png"))?
+    deck.package.put_relation(slide_part(1), "rId2", "image", .Part("ppt/media/p.png"))?
     provide { drawing_fonts.FontFiles.Nothing } {
         let drawer = bundled()
         let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
@@ -102,7 +103,7 @@ fn hostile_chart(kind: str, data: str, more: str, axis: str) -> str {
 fn draw_charts(sources: Vec<str>) -> str fails { office_files.Error } {
     let deck = deck_with([frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId2\"/>")])?
     slide_files.part_with(mut deck.package, "ppt/charts/c.xml", CHART_TYPE, "<c:chartSpace/>")?
-    let _ = deck.package.relate(slide_part(1), "chart", .Part("ppt/charts/c.xml"))?
+    deck.package.put_relation(slide_part(1), "rId2", "chart", .Part("ppt/charts/c.xml"))?
     provide { drawing_fonts.FontFiles.Nothing } {
         let drawer = bundled()
         for source in sources {
@@ -160,8 +161,8 @@ test "a diagram that shows itself ends" {
     slide_files.part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/xml", "<dsp:drawing xmlns:dsp=\"s\" ${slide_files.XMLNS}><dsp:spTree>${shape_at("1", FULL_SIZE, "", "")}$inner</dsp:spTree></dsp:drawing>")?
     for from in [slide_part(1), "ppt/diagrams/drawing1.xml"] {
         for id in ["ppt/diagrams/data1.xml", "ppt/diagrams/drawing1.xml"] {
-            let kind = if id.contains("data") { "diagramData" } else { "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" }
-            let _ = deck.package.relate(from, kind, .Part(id.clone()))?
+            let (own, kind) = if id.contains("data") { ("rId2", "diagramData") } else { ("rId3", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing") }
+            deck.package.put_relation(from, own, kind, .Part(id.clone()))?
         }
     }
     let slide = draw_one(mut deck, 1)?
@@ -198,7 +199,7 @@ fn svg_of(content: str) -> str { "<svg xmlns=\"http://www.w3.org/2000/svg\" widt
 
 test "pictures made of shapes are drawn once for all changes of a slide" {
     let deck = deck_with([shape_at("2", FULL_SIZE, "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch/></a:blipFill>", "")])?
-    let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/a.svg"))?
+    deck.package.put_relation(slide_part(1), "rId2", "image", .Part("ppt/media/a.svg"))?
     provide { drawing_fonts.FontFiles.Nothing } {
         let drawer = bundled()
         for (color, count) in [("336699", 1u64), ("336699", 1), ("993366", 2)] {
@@ -220,7 +221,7 @@ test "hostile pictures made of shapes end" {
     for source in [deep, itself, many, svg_of("").replace("40", "1e30"), "<svg"] {
         let deck = deck_with([shape.clone()])?
         deck.package.add_part("ppt/media/a.svg", "image/svg+xml", std.bytes.of_str(source))?
-        let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/a.svg"))?
+        deck.package.put_relation(slide_part(1), "rId2", "image", .Part("ppt/media/a.svg"))?
         let slide = draw_one(mut deck, 1)?
         assert slide.shapes.len() > 0 && slide.notes.len() <= 1
         if source == "<svg" { assert slide.notes == ["A picture in the SVG format is shown as an empty frame."] }

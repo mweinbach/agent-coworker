@@ -35,7 +35,7 @@ fn Reader.with_signs(mut r: Reader, move raw: str) -> str {
         let sign = xml.find_from(NAME, at) catch { NotFound => break }
         at = sign + NAME.len()
         let quote = xml.find_from("\"", at) catch { NotFound => break }
-        let .Some(id) = whole(xml[at..quote], r.signs.len()) else { continue }
+        let .Some(id) = odf.whole(xml[at..quote], r.signs.len()) else { continue }
         if id >= r.signs.len() { continue }
         let is_shape = xml[..sign].ends_with(IN_SHAPE)
         if !is_shape && !xml[..sign].ends_with(IN_TEXT) { continue }

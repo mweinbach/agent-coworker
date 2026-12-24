@@ -13,15 +13,15 @@ pub fn restrictions(bytes: [u8]) -> Restricted {
     let out = Restricted { protection: doc_files.Protection {}, notes: [] }
     let .Some(archive) = open(bytes) else { return out }
     let has_password = false
-    if tree_of(part_text(mut archive, "settings.xml") ?? "") is .Some(tree) {
-        let f = Files { trees: [move tree] }
+    if odf.tree_of(odf.part_text(mut archive, "settings.xml") ?? "") is .Some(tree) {
+        let f = odf.Files { trees: [move tree] }
         let x: view office_files.Xml = f.trees[0]
         let at: Option<office_files.NodeId> = .Some(x.root())
         while at is .Some(id) {
             at = x.next_inside(x.root(), id)
             if !x.is_element(id) { continue }
             if x.local(id) != "config-item" { continue }
-            let node = Node { file: 0, id }
+            let node = odf.Node { file: 0, id }
             let value = f.text_of(node).trim().clone()
             match f.attr(node, "name") ?? "" {
                 "LoadReadonly" => out.protection.is_read_only_recommended = value == "true"

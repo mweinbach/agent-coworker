@@ -1,0 +1,95 @@
+/// Placeholders, and the layouts that have them.
+namespace slide_odp
+
+/// The numbers that PowerPoint gives the date, the footer and the number of a slide.
+const DATE_INDEX: u64 = 10
+const FOOTER_INDEX: u64 = 11
+const NUMBER_INDEX: u64 = 12
+/// Placeholders for content in one layout.
+const MAX_SLOTS: u64 = 60
+
+@derive(Copy, Eq, Show)
+enum SlotKind { Title, Subtitle, Content, Notes, Date, Footer, Number }
+
+/// A placeholder of a layout. `size` is how much room PowerPoint thinks that it takes, such as `half`.
+struct Slot { kind: SlotKind, tag: str, size: str = "", index: u64 = 0, place: Place = Place {}, base: Base }
+
+fn Slot.xml(s: Slot) -> str { "<p:ph${if s.tag.is_empty() { "" } else { " type=\"${s.tag}\"" }}${if s.size.is_empty() { "" } else { " sz=\"${s.size}\"" }}${if s.index == 0 { "" } else { " idx=\"${s.index}\"" }}/>" }
+
+/// Which kind of placeholder the class of a frame is.
+fn slot_kind(class: str) -> Option<SlotKind> {
+    .Some(match class {
+        "title" | "vertical_title" => .Title
+        "subtitle" => .Subtitle
+        "outline" | "text" | "graphic" | "object" | "chart" | "table" | "orgchart" | "vertical_outline" => .Content
+        "notes" => .Notes
+        "date-time" => .Date
+        "footer" => .Footer
+        "page-number" => .Number
+        _ => return .None
+    })
+}
+
+/// The first free placeholder for a frame of this class.
+fn Sheet.take_slot(mut s: Sheet, class: str) -> Option<u64> {
+    let kind = slot_kind(class)?
+    for i in 0..s.slots.len() {
+        if s.slots[i].kind == kind && !s.taken[i] {
+            s.taken[i] = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A frame that is a placeholder in the file.
+@derive(Copy)
+struct Holder { kind: SlotKind, node: odf.Node }
+
+/// The placeholders of a page, in their order.
+fn Writer.holders(mut w: Writer, page: odf.Node) -> Vec<Holder> {
+    let out: Vec<Holder> = []
+    let at = w.files.first(page)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) || out.len() == MAX_SLOTS { break }
+        at = w.files.next(node)
+        if w.files.name(node) != "frame" { continue }
+        if slot_kind(w.attr(node, "class")) is .Some(kind) { out.push(Holder { kind, node }) }
+    }
+    out
+}
+
+/// The name of a layout and what PowerPoint calls its type.
+fn layout_name(has_title: bool, subtitles: u64, contents: u64) -> (str, str) {
+    if subtitles > 0 && contents == 0 { return if has_title { ("Title Slide", "title") } else { ("Subtitle Only", "") } }
+    if subtitles == 0 {
+        if has_title {
+            return match contents {
+                0 => ("Title Only", "titleOnly")
+                1 => ("Title and Content", "obj")
+                2 => ("Two Content", "twoObj")
+                4 => ("Title and 4 Content", "fourObj")
+                _ => ("Title and $contents Content", "")
+            }
+        }
+        return match contents {
+            0 => ("Blank", "blank")
+            1 => ("Content", "objOnly")
+            _ => ("$contents Content", "")
+        }
+    }
+    ("Title, Subtitle and $contents Content", "")
+}
+
+/// What an empty placeholder of a layout or master asks for.
+fn prompt_xml(kind: SlotKind) -> str {
+    match kind {
+        .Title => "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master title style</a:t></a:r></a:p>"
+        .Subtitle => "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master subtitle style</a:t></a:r></a:p>"
+        _ => {
+            let out = "<a:p><a:pPr lvl=\"0\"/><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master text styles</a:t></a:r></a:p>"
+            for (level, name) in [(1u64, "Second"), (2, "Third"), (3, "Fourth"), (4, "Fifth")] { out.push("<a:p><a:pPr lvl=\"$level\"/><a:r><a:rPr lang=\"en-US\"/><a:t>$name level</a:t></a:r></a:p>") }
+            out
+        }
+    }
+}

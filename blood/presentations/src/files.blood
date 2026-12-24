@@ -15,6 +15,7 @@ const PAGES_TOGETHER: u64 = 32
 pub const MAX_DRAWN_SLIDES: u64 = 8
 
 const OLD_FORMAT: str = "This file has the old PowerPoint 97-2003 format. slides_edit writes the result as a new .pptx file, so pass 'output', and the old file stays as it is."
+const OPEN_DOCUMENT_FORMAT: str = "This is an OpenDocument presentation. slides_edit writes the result as a new .pptx file, so pass 'output', and this file stays as it is."
 const OLD_MACROS: str = "This file has macros. A new file that ends in .pptm, .ppsm, or .potm keeps them, and one that ends in .pptx, .ppsx, or .potx leaves them out."
 const TOO_LARGE: str = "The deck would be larger than 100 MiB, and could not be opened again here. Link to large videos with 'link' in place of 'path'."
 const ASK_FIRST: str = "slides_edit saves changes only under a new name then. The password can be overridden, but only when the user says so: ask them first."
@@ -102,7 +103,7 @@ fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Pro
         out.put("restrictions", texts_value(wishes))
     }
     if s.is_old {
-        out.text("old_format", OLD_FORMAT)
+        out.text("old_format", if s.is_open_document { OPEN_DOCUMENT_FORMAT } else { OLD_FORMAT })
         out.put("left_out", texts_value(s.notes))
         if s.deck.has_macros() { out.text("macros", OLD_MACROS) }
     }
@@ -142,9 +143,10 @@ fn put_issues(move issues: Vec<std.json.Value>, mut out: Fields) {
     if found > MAX_ISSUES { out.text("issues_note", "$found problems were found. The first $MAX_ISSUES are listed.") }
 }
 
-/// Refuses to write over an older file, or one with the name of one. `file` is its name.
+/// Refuses to write over an older or OpenDocument file, or one with the name of one. `file` is its name.
 pub fn check_in_place(bytes: [u8], file: str) fails { Error } {
     check_edit_names(file, .None)?
+    if slide_odp.is_odp(bytes) { fail error("This is an OpenDocument presentation and stays as it is. Pass 'output' with a name that ends in .pptx.") }
     if is_old(bytes) { fail error("This file has the old PowerPoint 97-2003 format and stays as it is. Pass 'output' with a name that ends in .pptx.") }
 }
 
@@ -156,7 +158,7 @@ pub fn check_edit_names(file: str, output: Option<str>) fails { Error } {
     }
     let ending = ending_of(file)
     if new_extension(ending) is .Some(new) {
-        fail error("An old .$ending file cannot be changed in place. Pass 'output' with a name that ends in .$new. The old file stays as it is.")
+        fail error("${if slide_files.old_format(ending).starts_with("old") { "An old" } else { "An OpenDocument" }} .$ending file cannot be changed in place. Pass 'output' with a name that ends in .$new. The file stays as it is.")
     }
     check_new_name(file)?
 }
@@ -164,7 +166,7 @@ pub fn check_edit_names(file: str, output: Option<str>) fails { Error } {
 /// Refuses a name that no presentation is saved under.
 fn check_new_name(name: str) fails { Error } {
     let ending = std.text.ascii_lower_str(ending_of(name))
-    if new_extension(ending) is .Some(new) { fail error("Presentations are not saved in the old .$ending format. Use a name that ends in .$new.") }
+    if new_extension(ending) is .Some(new) { fail error("Presentations are not saved in the ${slide_files.old_format(ending)} format. Use a name that ends in .$new.") }
     match ending {
         "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {}
         _ => fail error("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.")
@@ -243,7 +245,7 @@ pub fn edit_file(
 ) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
     if !operations.is_array() || operations.len() == 0 { fail error("'operations' must list at least one operation.") }
-    let Opened { deck, notes, is_old: is_from_old, .. } = open_with_fonts(mut fonts, bytes, files.today)?
+    let Opened { deck, notes, is_old: is_from_old, is_open_document, .. } = open_with_fonts(mut fonts, bytes, files.today)?
     if !is_from_old && is_same_name(name, new_name) { check_same_file(deck.guard(), options)? }
     look(progress)?
     let ed = slide_edit.Editor.new(deck, take_drawer(mut fonts))
@@ -256,7 +258,7 @@ pub fn edit_file(
             fail plain(e.message)
         }
     }
-    let s = Slides { deck: new, drawer, all: [], notes, is_old: is_from_old }
+    let s = Slides { deck: new, drawer, all: [], notes, is_old: is_from_old, is_open_document }
     let saved = try s.finish(changes, new_name, progress)
     let Slides { deck: made, drawer: used, .. } = move s
     give_back(used, mut fonts)
@@ -330,7 +332,7 @@ pub fn create_file(
             fail plain(e.message)
         }
     }
-    let s = Slides { deck, drawer, all: [], notes: [], is_old: false }
+    let s = Slides { deck, drawer, all: [], notes: [], is_old: false, is_open_document: false }
     let saved = try s.finish_new(made, name, progress)
     let Slides { deck: own, drawer: used, .. } = move s
     give_back(used, mut fonts)

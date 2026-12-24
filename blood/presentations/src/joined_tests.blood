@@ -70,7 +70,7 @@ fn go_through(wanted: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Fs
     let found = new_problems(bytes, saved.bytes)
     if found != "" { return found }
     // The deck that the editor held says the same as the file.
-    let held = Slides { all: slides_of(saved.deck)?, deck: saved.deck, drawer: take_drawer(mut fonts), notes: [], is_old: false }
+    let held = Slides { all: slides_of(saved.deck)?, deck: saved.deck, drawer: take_drawer(mut fonts), notes: [], is_old: false, is_open_document: false }
     let (mine, again) = (told_deck(mut held), told_file(saved.bytes)?)
     let other = json_difference(mine, again, "saved")
     if other != "" { return other }

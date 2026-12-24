@@ -1,85 +1,9 @@
 namespace slide_older
 
-const TOO_LARGE: str = "This presentation is too large to open."
-/// Links between parts, over the whole file.
-const MAX_LINKS: u64 = 200000
-/// A little less than a .pptx may hold.
-const MAX_TOTAL: u64 = 251658240
-const MAX_PARTS: u64 = 9900
-/// How many of the last links of a part are compared with a new one.
-const NEAR_LINKS: u64 = 64
-const LINK_TYPES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
-
-struct Link { kind: str, target: str, is_external: bool }
-
-struct NewPart { name: str, bytes: Vec<u8> }
-
-/// Collects the parts of the new presentation, with their links and types.
-struct Parts {
-    files: Vec<NewPart> = [],
-    /// The place in `links` of the part that owns them.
-    owners: std.BTreeMap<str, u64> = std.BTreeMap.new(),
-    links: Vec<Vec<Link>> = [],
-    /// The type of each part that isn't known by the end of its name.
-    types: Vec<(str, str)> = [],
-    defaults: std.BTreeMap<str, str> = std.BTreeMap.new(),
-    link_count: u64 = 0,
-    size: u64 = 0,
-}
-
-fn Parts.add(mut p: Parts, part: str, kind: str, source: str) fails { office_files.Error } {
-    p.add_bytes(part, kind, std.bytes.of_str(source))?
-}
-
-fn Parts.add_bytes(mut p: Parts, part: str, kind: str, move bytes: Vec<u8>) fails { office_files.Error } {
-    p.types.push((part.clone(), kind.clone()))
-    p.store(part, move bytes)?
-}
-
-/// Adds a picture or sound, whose type follows from the end of its name.
-fn Parts.add_media(mut p: Parts, part: str, kind: str, move bytes: Vec<u8>) fails { office_files.Error } {
-    p.defaults.insert(office_files.extension_of(part).to_owned(), kind.clone())
-    p.store(part, move bytes)?
-}
-
-fn Parts.store(mut p: Parts, part: str, move bytes: Vec<u8>) fails { office_files.Error } {
-    let size = bytes.len()
-    if size > office_files.MAX_BINARY_PART || p.size + size > MAX_TOTAL || p.files.len() + p.links.len() >= MAX_PARTS {
-        fail error(TOO_LARGE)
-    }
-    p.size += size
-    p.files.push(NewPart { name: part.clone(), bytes })
-}
-
-/// Links `owner` to another part, and gives the id of the link.
-fn Parts.relate(mut p: Parts, owner: str, kind: str, target: str) -> str {
-    p.link(owner, Link { kind: kind.clone(), target: target.clone(), is_external: false })
-}
-
-fn Parts.relate_outside(mut p: Parts, owner: str, kind: str, url: str) -> str {
-    p.link(owner, Link { kind: kind.clone(), target: url.clone(), is_external: true })
-}
-
-fn Parts.link(mut p: Parts, owner: str, move link: Link) -> str {
-    let list = p.owners.get_cloned(owner) ?? p.links.len()
-    if list == p.links.len() {
-        p.owners.insert(owner.clone(), list)
-        p.links.push([])
-    }
-    // Recent links are the likely repeats, and long lists stay fast this way.
-    let count = p.links[list].len()
-    for i in (if count > NEAR_LINKS { count - NEAR_LINKS } else { 0 })..count {
-        if p.links[list][i].is_external == link.is_external && p.links[list][i].kind == link.kind && p.links[list][i].target == link.target {
-            return "rId${i + 1}"
-        }
-    }
-    p.link_count += 1
-    p.links[list].push(link)
-    "rId${count + 1}"
-}
+const TOO_LARGE: str = slide_files.TOO_LARGE
 
 /// Draws the pictures that Office can't show anymore, as far as `vectors` knows them.
-fn Parts.redraw<V: drawing_raster.VectorPictures>(mut p: Parts, vectors: V) {
+fn redraw<V: drawing_raster.VectorPictures>(mut p: slide_files.Parts, vectors: V) {
     let renamed: std.BTreeMap<str, str> = std.BTreeMap.new()
     let left: u64 = 0
     for i in 0..p.files.len() {
@@ -88,11 +12,11 @@ fn Parts.redraw<V: drawing_raster.VectorPictures>(mut p: Parts, vectors: V) {
         let picture = drawing_raster.decode_with(p.files[i].bytes, vectors) catch { drawing_raster.Error { .. } => continue }
         let .Some(made) = png_of(picture) else { continue }
         let size = p.size - p.files[i].bytes.len() + made.bytes.len()
-        if size > MAX_TOTAL || made.bytes.len() > office_files.MAX_BINARY_PART { continue }
+        if size > slide_files.MAX_TOTAL || made.bytes.len() > office_files.MAX_BINARY_PART { continue }
         p.size = size
         let name = "${p.files[i].name[0..p.files[i].name.len() - 4]}png"
         renamed.insert(p.files[i].name.clone(), name.clone())
-        p.files[i] = NewPart { name, bytes: made.bytes }
+        p.files[i] = slide_files.NewPart { name, bytes: made.bytes }
         left -= 1
     }
     if renamed.len() == 0 { return }
@@ -104,33 +28,6 @@ fn Parts.redraw<V: drawing_raster.VectorPictures>(mut p: Parts, vectors: V) {
             if renamed.get_cloned(p.links[list][i].target) is .Some(name) { p.links[list][i].target = name }
         }
     }
-}
-
-fn Parts.finish(move p: Parts) -> office_files.Package fails { office_files.Error } {
-    if p.link_count > MAX_LINKS { fail error(TOO_LARGE) }
-    let package = office_files.Package.empty(.Slide)
-    let types = std.bytes.Bytes.new()
-    types.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>")
-    p.defaults.for_each { extension, kind => types.push_str("<Default Extension=\"$extension\" ContentType=\"$kind\"/>") }
-    for (part, kind) in p.types { types.push_str("<Override PartName=\"/$part\" ContentType=\"$kind\"/>") }
-    types.push_str("</Types>")
-    package.set(office_files.CONTENT_TYPES, types)
-    p.owners.for_each { owner, list => package.set(office_files.relations_path(owner), links_xml(owner, p.links[list])) }
-    for file in p.files { package.set(file.name, file.bytes) }
-    package
-}
-
-fn links_xml(owner: str, links: Vec<Link>) -> str {
-    let out = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
-    for i in 0..links.len() {
-        let link: view Link = links[i]
-        let base = if link.kind.contains("://") { "" } else { LINK_TYPES }
-        let target = if link.is_external { link.target.clone() } else { office_files.relative_target(owner, link.target) }
-        let mode = if link.is_external { " TargetMode=\"External\"" } else { "" }
-        out.push("<Relationship Id=\"rId${i + 1}\" Type=\"$base${link.kind}\" Target=\"${escaped(target)}\"$mode/>")
-    }
-    out.push("</Relationships>")
-    out
 }
 
 /// Text as the value of an attribute, or between tags.

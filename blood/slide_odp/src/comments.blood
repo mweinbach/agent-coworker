@@ -1,0 +1,112 @@
+/// What people wrote about slides.
+namespace slide_odp
+
+const MAX_COMMENTS: u64 = 2000
+/// PowerPoint counts places of comments in this part of an inch.
+const COMMENT_UNIT: i64 = 1588
+
+struct Author { name: str, initials: str, count: u64 = 0 }
+
+/// Everybody who wrote a comment.
+struct Authors { all: Vec<Author> = [], known: std.BTreeMap<str, u64> = std.BTreeMap.new() }
+
+struct Comment { author: u64, number: u64, date: str, x: i64, y: i64, text: str }
+
+/// The first letters of the words of a name.
+fn initials_of(name: str) -> str {
+    let out = ""
+    for word in name.split(" ") {
+        for c in word.chars() {
+            std.text.push_char(mut out, c)
+            break
+        }
+        if out.len() > 8 { break }
+    }
+    out
+}
+
+fn number_at(raw: str, from: u64, count: u64) -> Option<u64> {
+    let out: u64 = 0
+    for i in from..from + count {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return .None }
+        out = out * 10 + (c - '0').to_u64()
+    }
+    .Some(out)
+}
+
+/// A date and time up to the second, such as `2024-05-06T07:08:09`. Empty when there is no such time.
+fn time_of(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() < 10 || text.byte(4) != '-' || text.byte(7) != '-' { return "" }
+    let (year, month, day) = (number_at(text, 0, 4) ?? 0, number_at(text, 5, 2) ?? 0, number_at(text, 8, 2) ?? 0)
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days: u64 = match month { 2 => if is_leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > days { return "" }
+    let clock = "00:00:00"
+    if text.len() >= 19 && text.byte(10) == 'T' && text.byte(13) == ':' && text.byte(16) == ':' {
+        let (hour, minute, second) = (number_at(text, 11, 2) ?? 99, number_at(text, 14, 2) ?? 99, number_at(text, 17, 2) ?? 99)
+        if hour < 24 && minute < 60 && second < 60 { clock = text[11..19].clone() }
+    }
+    "${text[..10]}T$clock"
+}
+
+/// Keeps a comment for the end of its slide.
+fn Writer.comment(mut w: Writer, mut s: Sheet, node: odf.Node) {
+    if s.role != .Slide || s.comments.len() >= MAX_COMMENTS { return }
+    let lines: Vec<str> = []
+    let at = w.files.first(node)
+    while at is .Some(part) {
+        if !w.work.step(w.files, part) || lines.len() == 1000 { break }
+        at = w.files.next(part)
+        let kind = w.files.name(part)
+        if kind == "p" || kind == "h" || kind == "list" { lines.push(w.files.text_of(part)) }
+    }
+    let name = (w.files.text_in(node, "creator") ?? "").trim().clone()
+    let initials = w.files.text_in(node, "creator-initials") ?? (w.files.text_in(node, "sender-initials") ?? "")
+    if name.is_empty() { name = if initials.is_empty() { "Unknown" } else { initials.clone() } }
+    if initials.is_empty() { initials = initials_of(name) }
+    let author = w.authors.known.get_cloned(name) ?? w.authors.all.len()
+    if author == w.authors.all.len() {
+        let _ = w.authors.known.insert(name.clone(), author)
+        w.authors.all.push(Author { name, initials })
+    }
+    w.authors.all[author].count += 1
+    let most: i64 = 100000
+    let x = std.num.clamp((w.files.emu(node, "x") ?? 0) / COMMENT_UNIT, 0, most)
+    let y = std.num.clamp((w.files.emu(node, "y") ?? 0) / COMMENT_UNIT, 0, most)
+    let text = std.text.join(lines, "\n")
+    w.written += text.len()
+    s.comments.push(Comment { author, number: w.authors.all[author].count, date: time_of(w.files.text_in(node, "date") ?? ""), x, y, text })
+}
+
+fn Writer.write_comments(mut w: Writer, s: Sheet) fails { office_files.Error } {
+    if s.comments.is_empty() { return }
+    let out = "<p:cmLst ${slide_files.XMLNS}>"
+    for own in s.comments {
+        let when = if own.date.is_empty() { "" } else { " dt=\"${own.date}.000\"" }
+        out.push("<p:cm authorId=\"${own.author}\"$when idx=\"${own.number}\"><p:pos x=\"${own.x}\" y=\"${own.y}\"/><p:text>${escaped(own.text)}</p:text></p:cm>")
+    }
+    let part = "ppt/comments/comment${s.number}.xml"
+    w.parts.add(part, "$PRESENTATION.comments+xml", "$out</p:cmLst>")?
+    let _ = w.parts.relate(s.part, "comments", part)
+}
+
+fn Writer.write_authors(mut w: Writer) fails { office_files.Error } {
+    if w.authors.all.is_empty() { return }
+    let out = "<p:cmAuthorLst ${slide_files.XMLNS}>"
+    for i in 0..w.authors.all.len() {
+        let own: view Author = w.authors.all[i]
+        out.push("<p:cmAuthor id=\"$i\" name=\"${escaped(own.name)}\" initials=\"${escaped(own.initials)}\" lastIdx=\"${own.count}\" clrIdx=\"$i\"/>")
+    }
+    let part = "ppt/commentAuthors.xml"
+    w.parts.add(part, "$PRESENTATION.commentAuthors+xml", "$out</p:cmAuthorLst>")?
+    let _ = w.parts.relate(MAIN, "commentAuthors", part)
+}
+
+test "times are written only when they exist" {
+    assert time_of("2024-02-29T23:59:58.123456789") == "2024-02-29T23:59:58"
+    assert time_of("2023-02-29T10:00:00") == "" && time_of("0000-01-01") == "" && time_of("2024-1") == ""
+    assert time_of("2024-05-06T25:00:00") == "2024-05-06T00:00:00" && time_of("2024-05-06") == "2024-05-06T00:00:00"
+    assert initials_of("Ada  Lovelace") == "AL" && initials_of("") == ""
+}

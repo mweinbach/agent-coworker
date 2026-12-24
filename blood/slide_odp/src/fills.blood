@@ -1,0 +1,372 @@
+/// Fills, lines and effects.
+namespace slide_odp
+
+const MAX_STOPS: u64 = 60
+
+@derive(Copy, Show)
+struct Stop { at: f64, color: drawing.Color, alpha: f64 = 1.0 }
+
+/// What a shape is filled with.
+struct Fill {
+    xml: str = "<a:noFill/>"
+    is_nothing: bool = true
+    /// Whether text on it is white, if that can be said.
+    is_dark: Option<bool> = .None
+    color: Option<drawing.Color> = .None
+}
+
+/// The stops of a gradient from its element, at their places from 0 to 1 as the file has them.
+fn Writer.stops_of(mut w: Writer, node: odf.Node, own: odf.Attributes, is_opacity: bool) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let at = w.files.first(node)
+    while at is .Some(stop) {
+        if !w.work.step(w.files, stop) || out.len() == MAX_STOPS { break }
+        at = w.files.next(stop)
+        if w.files.name(stop) != "gradient-stop" && w.files.name(stop) != "stop" && w.files.name(stop) != "opacity-stop" { continue }
+        let given = odf.Attributes.of(w.files, stop)
+        let place = given.get("offset") ?? "0"
+        let offset = std.f64.clamp(odf.share(place) ?? (odf.number(place) ?? 0.0), 0.0, 1.0)
+        let raw = given.get("stop-opacity") ?? "1"
+        let alpha = std.f64.clamp(odf.share(raw) ?? (odf.number(raw) ?? 1.0), 0.0, 1.0)
+        out.push(Stop { at: offset, color: color_of(given, "color-value") ?? (color_of(given, "stop-color") ?? BLACK), alpha })
+    }
+    if out.len() >= 2 {
+        out.sort_by() { x, y => if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal } }
+        return out
+    }
+    if is_opacity {
+        return [Stop { at: 0.0, color: BLACK, alpha: std.f64.clamp(share_of(own, "start") ?? 1.0, 0.0, 1.0) }, Stop { at: 1.0, color: BLACK, alpha: std.f64.clamp(share_of(own, "end") ?? 1.0, 0.0, 1.0) }]
+    }
+    let from = dimmed(color_of(own, "start-color") ?? BLACK, share_of(own, "start-intensity") ?? 1.0)
+    let to = dimmed(color_of(own, "end-color") ?? WHITE, share_of(own, "end-intensity") ?? 1.0)
+    [Stop { at: 0.0, color: from }, Stop { at: 1.0, color: to }]
+}
+
+/// The place and color of the stops as DrawingML counts them.
+fn placed_stops(stops: Vec<Stop>, style: str, border: f64) -> Vec<Stop> {
+    let edge = std.f64.clamp(border, 0.0, 0.99)
+    let out: Vec<Stop> = []
+    match style {
+        "linear" => {
+            if edge > 0.0 { out.push(Stop { at: 0.0, color: stops[0].color, alpha: stops[0].alpha }) }
+            for s in stops { out.push(Stop { at: edge + s.at * (1.0 - edge), color: s.color, alpha: s.alpha }) }
+        }
+        "axial" => {
+            // From both sides to the middle, where the first color ends.
+            let last = stops[stops.len() - 1]
+            if edge > 0.0 { out.push(Stop { at: 0.0, color: last.color, alpha: last.alpha }) }
+            let i = stops.len()
+            while i > 0 {
+                i -= 1
+                let s = stops[i]
+                out.push(Stop { at: edge / 2.0 + (1.0 - s.at) * (1.0 - edge) / 2.0, color: s.color, alpha: s.alpha })
+            }
+            for s in stops { if s.at > 0.0 { out.push(Stop { at: 0.5 + s.at * (1.0 - edge) / 2.0, color: s.color, alpha: s.alpha }) } }
+            if edge > 0.0 { out.push(Stop { at: 1.0, color: last.color, alpha: last.alpha }) }
+        }
+        _ => {
+            // The last color is in the middle, where DrawingML starts.
+            let i = stops.len()
+            while i > 0 {
+                i -= 1
+                let s = stops[i]
+                out.push(Stop { at: (1.0 - s.at) * (1.0 - edge), color: s.color, alpha: s.alpha })
+            }
+            if edge > 0.0 { out.push(Stop { at: 1.0, color: stops[0].color, alpha: stops[0].alpha }) }
+        }
+    }
+    out
+}
+
+/// How much is seen at a place between stops.
+fn alpha_at(stops: Vec<Stop>, at: f64) -> f64 {
+    let before = stops[0]
+    for s in stops {
+        if s.at >= at {
+            let gap = s.at - before.at
+            return if gap <= 0.0 { s.alpha } else { before.alpha + (s.alpha - before.alpha) * (at - before.at) / gap }
+        }
+        before = s
+    }
+    before.alpha
+}
+
+fn stops_xml(stops: Vec<Stop>) -> str {
+    let out = ""
+    for s in stops { out.push("<a:gs pos=\"${part_of_whole(s.at)}\">${color_xml(s.color, part_of_whole(s.alpha))}</a:gs>") }
+    "<a:gsLst>$out</a:gsLst>"
+}
+
+/// The direction or the middle of a gradient.
+fn Writer.gradient_way(mut w: Writer, own: odf.Attributes, style: str) -> str {
+    let angle = degrees_of(own.get("angle") ?? "0", 0.1)
+    if style == "linear" || style == "axial" { return "<a:lin ang=\"${turn_of((90.0 - angle) * std.f64.PI / 180.0)}\" scaled=\"0\"/>" }
+    let x = part_of_whole(share_of(own, "cx") ?? 0.5)
+    let y = part_of_whole(share_of(own, "cy") ?? 0.5)
+    let is_round = style == "radial" || style == "ellipsoid"
+    if angle != 0.0 && style != "radial" { w.note(.FillPlaces) }
+    "<a:path path=\"${if is_round { "circle" } else { "rect" }}\"><a:fillToRect l=\"$x\" t=\"$y\" r=\"${100000 - x}\" b=\"${100000 - y}\"/></a:path>"
+}
+
+/// Gradients of the SVG kind, which have points instead of an angle.
+fn Writer.svg_gradient(mut w: Writer, node: odf.Node, own: odf.Attributes, alpha: f64) -> Fill {
+    let stops = w.stops_of(node, own, false)
+    for s in mut stops { s.alpha = s.alpha * alpha }
+    let way = ""
+    if w.files.name(node) == "linearGradient" {
+        let x = (share_of(own, "x2") ?? 1.0) - (share_of(own, "x1") ?? 0.0)
+        let y = (share_of(own, "y2") ?? 0.0) - (share_of(own, "y1") ?? 0.0)
+        way = "<a:lin ang=\"${turn_of(std.f64.atan2(y, x))}\" scaled=\"0\"/>"
+    } else {
+        let x = part_of_whole(share_of(own, "cx") ?? 0.5)
+        let y = part_of_whole(share_of(own, "cy") ?? 0.5)
+        way = "<a:path path=\"circle\"><a:fillToRect l=\"$x\" t=\"$y\" r=\"${100000 - x}\" b=\"${100000 - y}\"/></a:path>"
+    }
+    gradient_fill(stops, way)
+}
+
+fn gradient_fill(stops: Vec<Stop>, way: str) -> Fill {
+    let middle = stops[stops.len() / 2].color
+    let is_seen = false
+    for s in stops { if s.alpha >= 0.5 { is_seen = true } }
+    Fill { xml: "<a:gradFill rotWithShape=\"1\">${stops_xml(stops)}$way</a:gradFill>", is_nothing: false, is_dark: if is_seen { .Some(is_dark(middle)) } else { .None }, color: .Some(middle) }
+}
+
+fn Writer.gradient(mut w: Writer, scope: Scope, own: odf.Attributes) -> Option<Fill> {
+    let node = w.styles.definition(scope, .Gradient, said(own, "fill-gradient-name"))?
+    let given = odf.Attributes.of(w.files, node)
+    let alpha = share_of(own, "opacity") ?? 1.0
+    if w.files.name(node) != "gradient" { return .Some(w.svg_gradient(node, given, alpha)) }
+    let style = said(given, "style")
+    if style.is_empty() { style = "linear" }
+    let stops = placed_stops(w.stops_of(node, given, false), style, share_of(given, "border") ?? 0.0)
+    let way = w.gradient_way(given, style)
+    if w.styles.definition(scope, .Opacity, said(own, "opacity-name")) is .Some(other) {
+        let fade = odf.Attributes.of(w.files, other)
+        let fade_style = said(fade, "style")
+        let shades = placed_stops(w.stops_of(other, fade, true), fade_style, share_of(fade, "border") ?? 0.0)
+        if fade_style == style && w.gradient_way(fade, fade_style) == way {
+            let merged: Vec<Stop> = []
+            for s in stops { merged.push(Stop { at: s.at, color: s.color, alpha: alpha_at(shades, s.at) }) }
+            stops = merged
+        } else {
+            // Two directions at once are more than one gradient can say.
+            w.note(.FillPlaces)
+            let total = 0.0
+            for s in shades { total += s.alpha }
+            for s in mut stops { s.alpha = total / shades.len().to_f64() }
+        }
+    } else { for s in mut stops { s.alpha = alpha } }
+    .Some(gradient_fill(stops, way))
+}
+
+/// A plain color, or one that fades.
+fn Writer.solid_fill(mut w: Writer, scope: Scope, own: odf.Attributes) -> Fill {
+    let color = color_of(own, "fill-color") ?? drawing.Color.rgb(114, 159, 207)
+    if w.styles.definition(scope, .Opacity, said(own, "opacity-name")) is .Some(node) {
+        let fade = odf.Attributes.of(w.files, node)
+        let style = said(fade, "style")
+        if style.is_empty() { style = "linear" }
+        let stops: Vec<Stop> = []
+        for s in placed_stops(w.stops_of(node, fade, true), style, share_of(fade, "border") ?? 0.0) { stops.push(Stop { at: s.at, color, alpha: s.alpha }) }
+        let way = w.gradient_way(fade, style)
+        return gradient_fill(stops, way)
+    }
+    let alpha = opacity_of(own, "opacity")
+    // Hardly seen colors say nothing about the text on them.
+    Fill { xml: solid_xml(color, alpha), is_nothing: alpha == 0, is_dark: if alpha >= 50000 { .Some(is_dark(color)) } else { .None }, color: .Some(color) }
+}
+
+fn Writer.hatch(mut w: Writer, scope: Scope, own: odf.Attributes) -> Option<Fill> {
+    let node = w.styles.definition(scope, .Hatch, said(own, "fill-hatch-name"))?
+    let given = odf.Attributes.of(w.files, node)
+    w.note(.Hatches)
+    let color = color_of(given, "color") ?? BLACK
+    let gap = odf.emu(given.get("distance") ?? "") ?? 36000
+    let weight = if gap < 60000 { "lt" } else { "wd" }
+    // To the left in the file, from lines that lie flat.
+    let turn = std.f64.rem_euclid(degrees_of(given.get("rotation") ?? "0", 0.1), 180.0)
+    let is_straight = turn < 22.5 || turn >= 157.5
+    let is_up = turn >= 67.5 && turn < 112.5
+    let name = match said(given, "style") {
+        "double" => if is_straight || is_up { if gap < 60000 { "smGrid" } else { "lgGrid" } } else { "diagCross" }
+        "triple" => "diagCross"
+        _ => if is_straight { if gap < 60000 { "ltHorz" } else { "horz" } } else if is_up { if gap < 60000 { "ltVert" } else { "vert" } } else if turn < 90.0 { "${weight}UpDiag" } else { "${weight}DnDiag" }
+    }
+    let alpha = opacity_of(own, "opacity")
+    let has_ground = own.is("fill-hatch-solid", "true")
+    let ground = if has_ground { color_of(own, "fill-color") ?? WHITE } else { WHITE }
+    .Some(Fill {
+        xml: "<a:pattFill prst=\"$name\"><a:fgClr>${color_xml(color, alpha)}</a:fgClr><a:bgClr>${color_xml(ground, if has_ground { alpha } else { 0 })}</a:bgClr></a:pattFill>",
+        is_nothing: false,
+        is_dark: if has_ground && alpha >= 50000 { .Some(is_dark(ground)) } else { .None },
+        color: .Some(color),
+    })
+}
+
+/// A length of a picture that fills something: its own, or a share of the area.
+fn filling(raw: str, own: i64, area: i64) -> i64 {
+    if odf.share(raw) is .Some(by) { return if by > 0.0 && by <= 100.0 { nearest(by * area.to_f64(), 2e9) } else { own } }
+    let length = odf.emu(raw) ?? 0
+    if length > 0 { length_in(length) } else { own }
+}
+
+/// Pictures that fill an area of this size.
+fn Writer.picture_fill(mut w: Writer, owner: str, scope: Scope, own: odf.Attributes, width: i64, height: i64) -> Option<Fill> {
+    let node = w.styles.definition(scope, .Picture, said(own, "fill-image-name"))?
+    let name = w.picture_name(node)
+    let .Some(kept) = w.picture(name) else {
+        if !name.is_empty() && inside_name(name).is_empty() { w.note(.LinkedPictures) }
+        return .None
+    }
+    let alpha = opacity_of(own, "opacity")
+    let blip = w.blip(owner, kept, if alpha < 100000 { "<a:alphaModFix amt=\"$alpha\"/>" } else { "" }, .None)
+    let (own_width, own_height) = kept.size ?? (0, 0)
+    let wide = filling(said(own, "fill-image-width"), own_width, width)
+    let high = filling(said(own, "fill-image-height"), own_height, height)
+    let point = said(own, "fill-image-ref-point")
+    if point.is_empty() { point = "center" }
+    let repeat = said(own, "repeat")
+    let way = "<a:stretch><a:fillRect/></a:stretch>"
+    if wide > 0 && high > 0 && width > 0 && height > 0 && repeat != "stretch" {
+        if repeat == "no-repeat" {
+            let left = if point.contains("left") { 0 } else if point.contains("right") { width - wide } else { (width - wide) / 2 }
+            let top = if point.contains("top") { 0 } else if point.contains("bottom") { height - high } else { (height - high) / 2 }
+            let sides = [side(left, width), side(top, height), side(width - wide - left, width), side(height - high - top, height)]
+            way = "<a:stretch><a:fillRect l=\"${sides[0]}\" t=\"${sides[1]}\" r=\"${sides[2]}\" b=\"${sides[3]}\"/></a:stretch>"
+        } else if own_width > 0 && own_height > 0 {
+            let place = match point {
+                "top-left" => "tl"
+                "top" => "t"
+                "top-right" => "tr"
+                "left" => "l"
+                "right" => "r"
+                "bottom-left" => "bl"
+                "bottom" => "b"
+                "bottom-right" => "br"
+                _ => "ctr"
+            }
+            let x = nearest((share_of(own, "fill-image-ref-point-x") ?? 0.0) * wide.to_f64(), 2e9)
+            let y = nearest((share_of(own, "fill-image-ref-point-y") ?? 0.0) * high.to_f64(), 2e9)
+            if own.get("tile-repeat-offset") is .Some(offset) { if !offset.starts_with("0%") { w.note(.FillPlaces) } }
+            let sx = std.num.clamp(nearest(wide.to_f64() / own_width.to_f64() * 100000.0, 1e9), 1, 100000000)
+            let sy = std.num.clamp(nearest(high.to_f64() / own_height.to_f64() * 100000.0, 1e9), 1, 100000000)
+            way = "<a:tile tx=\"$x\" ty=\"$y\" sx=\"$sx\" sy=\"$sy\" flip=\"none\" algn=\"$place\"/>"
+        }
+    }
+    .Some(Fill { xml: "<a:blipFill dpi=\"0\" rotWithShape=\"1\">$blip<a:srcRect/>$way</a:blipFill>", is_nothing: false })
+}
+
+/// A share of a side, which is below zero for what goes over it.
+fn side(length: i64, of: i64) -> i64 { nearest(length.to_f64() / of.to_f64() * 100000.0, 100000000.0) }
+
+/// What fills an area of this size. `usual` is what it is when the styles don't say.
+fn Writer.fill(mut w: Writer, owner: str, scope: Scope, own: odf.Attributes, usual: str, width: i64, height: i64) -> Fill {
+    let kind = said(own, "fill")
+    if kind.is_empty() { kind = usual.clone() }
+    match kind {
+        "solid" => w.solid_fill(scope, own)
+        // Programs show the color when what is named isn't there.
+        "gradient" => w.gradient(scope, own) ?? w.solid_fill(scope, own)
+        "hatch" => w.hatch(scope, own) ?? Fill {}
+        "bitmap" => w.picture_fill(owner, scope, own, width, height) ?? Fill {}
+        _ => Fill {}
+    }
+}
+
+/// The dashes of a line, as shares of its width.
+fn Writer.dashes(mut w: Writer, scope: Scope, own: odf.Attributes, width: i64) -> str {
+    let .Some(node) = w.styles.definition(scope, .Dash, said(own, "stroke-dash")) else { return "<a:prstDash val=\"dash\"/>" }
+    let given = odf.Attributes.of(w.files, node)
+    let thick = if width > 0 { width.to_f64() } else { 9525.0 }
+    let gap = dash_length(given.get("distance") ?? "", thick)
+    let out = ""
+    for (count, length) in [("dots1", "dots1-length"), ("dots2", "dots2-length")] {
+        let dash = dash_length(given.get(length) ?? "", thick)
+        for _ in 0..odf.count_of(.Some(said(given, count)), 6) { out.push("<a:ds d=\"$dash\" sp=\"$gap\"/>") }
+    }
+    if out.is_empty() { "<a:prstDash val=\"solid\"/>" } else { "<a:custDash>$out</a:custDash>" }
+}
+
+fn dash_length(raw: str, width: f64) -> i64 {
+    let by = odf.share(raw) ?? (if odf.emu(raw) is .Some(length) { length.to_f64() / width } else { 1.0 })
+    std.num.clamp(nearest(by * 100000.0, 1e9), 1000, 100000000)
+}
+
+/// The end of a line, by what programs call it.
+fn Writer.line_end(w: Writer, scope: Scope, own: odf.Attributes, end: str, width: i64) -> str {
+    let name = said(own, "marker-$end")
+    if name.is_empty() { return "" }
+    let shown = name.clone()
+    if w.styles.definition(scope, .Marker, name) is .Some(node) { if w.files.attr(node, "display-name") is .Some(own_name) { shown = own_name } }
+    let low = std.text.ascii_lower_str("$name $shown").replace("_20_", " ")
+    let kind = if low.contains("stealth") || low.contains("concave") { "stealth" } else if low.contains("oval") || low.contains("circle") { "oval" } else if low.contains("diamond") || low.contains("square") {
+        "diamond"
+    } else if low.contains("open") || low.contains("line arrow") || low.contains("dimension") { "arrow" } else { "triangle" }
+    let raw = said(own, "marker-$end-width")
+    let by = (odf.emu(raw) ?? 0).to_f64() / std.num.max(width.to_f64(), 9525.0)
+    let size = if by <= 0.0 || (by > 2.5 && by <= 4.0) { "med" } else if by <= 2.5 { "sm" } else { "lg" }
+    "<a:${if end == "start" { "head" } else { "tail" }}End type=\"$kind\" w=\"$size\" len=\"$size\"/>"
+}
+
+/// The `a:ln` of a shape. `usual` is what it is when the styles don't say.
+fn Writer.line(mut w: Writer, scope: Scope, own: odf.Attributes, usual: str, has_ends: bool) -> str {
+    let kind = said(own, "stroke")
+    if kind.is_empty() { kind = usual.clone() }
+    if kind != "solid" && kind != "dash" { return "<a:ln><a:noFill/></a:ln>" }
+    let width = std.num.clamp(length_of(own, "stroke-width") ?? 0, 0, 20116800)
+    let color = color_of(own, "stroke-color") ?? drawing.Color.rgb(52, 101, 164)
+    let dash = if kind == "dash" { w.dashes(scope, own, width) } else { "" }
+    let join = match said(own, "stroke-linejoin") {
+        "miter" => "<a:miter lim=\"800000\"/>"
+        "bevel" => "<a:bevel/>"
+        _ => "<a:round/>"
+    }
+    let cap = match said(own, "stroke-linecap") {
+        "round" => " cap=\"rnd\""
+        "square" => " cap=\"sq\""
+        _ => ""
+    }
+    let ends = if has_ends { "${w.line_end(scope, own, "start", width)}${w.line_end(scope, own, "end", width)}" } else { "" }
+    // Nothing means as thin as a screen can show it.
+    "<a:ln w=\"${if width == 0 { 3175 } else { width }}\"$cap>${solid_xml(color, opacity_of(own, "stroke-opacity"))}$dash$join$ends</a:ln>"
+}
+
+/// Shadow, glow and soft edges.
+fn effects(own: odf.Attributes) -> str {
+    let out = ""
+    if color_of(own, "glow-color") is .Some(color) {
+        let radius = std.num.clamp(length_of(own, "glow-radius") ?? 0, 0, MAX_LENGTH)
+        if radius > 0 { out.push("<a:glow rad=\"$radius\">${color_xml(color, opacity_of(own, "glow-opacity"))}</a:glow>") }
+    }
+    if own.is("shadow", "visible") {
+        let x = (length_of(own, "shadow-offset-x") ?? 0).to_f64()
+        let y = (length_of(own, "shadow-offset-y") ?? 0).to_f64()
+        let blur = std.num.clamp(length_of(own, "shadow-blur") ?? 0, 0, MAX_LENGTH)
+        let far = nearest(std.f64.sqrt(x * x + y * y), 2147483647.0)
+        let color = color_xml(color_of(own, "shadow-color") ?? drawing.Color.rgb(128, 128, 128), opacity_of(own, "shadow-opacity"))
+        out.push("<a:outerShdw${if blur > 0 { " blurRad=\"$blur\"" } else { "" }} dist=\"$far\" dir=\"${turn_of(std.f64.atan2(y, x))}\" algn=\"tl\" rotWithShape=\"0\">$color</a:outerShdw>")
+    }
+    let soft = std.num.clamp(length_of(own, "softedge-radius") ?? 0, 0, MAX_LENGTH)
+    if soft > 0 { out.push("<a:softEdge rad=\"$soft\"/>") }
+    if out.is_empty() { "" } else { "<a:effectLst>$out</a:effectLst>" }
+}
+
+test "stops of all kinds of gradients go from 0 to 1 in order" {
+    let two: Vec<Stop> = [Stop { at: 0.0, color: BLACK }, Stop { at: 1.0, color: WHITE }]
+    for style in ["linear", "axial", "radial", "square"] {
+        for border in [0.0f64, 0.3, 7.0, -1.0] {
+            let out = placed_stops(two, style, border)
+            let before = 0.0
+            assert out[0].at == 0.0
+            for s in out {
+                assert s.at >= before - 1e-9 && s.at <= 1.0 + 1e-9
+                before = s.at
+            }
+            assert (before - 1.0).abs() < 1e-9
+        }
+    }
+    // Lines from side to side have the first color in the middle, and round ones the last.
+    assert placed_stops(two, "axial", 0.0)[1].color == BLACK
+    assert placed_stops(two, "radial", 0.0)[0].color == WHITE
+}

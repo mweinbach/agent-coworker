@@ -1,0 +1,235 @@
+/// Bullets and numbers in front of paragraphs.
+namespace slide_odp
+
+/// PowerPoint has this many levels. Deeper ones look like the last.
+const LEVELS: u64 = 9
+/// Lists in each other that are looked into.
+const MAX_LIST_DEPTH: u64 = 30
+
+enum MarkKind {
+    None
+    Sign(str)
+    /// The kind of number, as PowerPoint calls it.
+    Number(str)
+    /// The place of a picture in the file.
+    Picture(str)
+}
+
+/// What stands in front of a paragraph.
+struct Mark {
+    kind: MarkKind = .None
+    font: Option<str> = .None
+    color: Option<drawing.Color> = .None
+    /// Thousandths of a percent of the size of the text.
+    size: i64 = 100000
+}
+
+struct ListLevel {
+    mark: Mark
+    /// How far the mark is from the start of the paragraph, and the text from the mark.
+    before: i64 = 0
+    room: i64 = 0
+    /// The margin and indent that the list says instead of the paragraph.
+    place: Option<(i64, i64)> = .None
+    start: u64 = 1
+    /// The number is one of a few that PowerPoint doesn't have.
+    is_odd: bool = false
+}
+
+struct ListStyle { levels: Vec<Option<ListLevel>> }
+
+fn ListStyle.none() -> ListStyle {
+    let levels: Vec<Option<ListLevel>> = []
+    for _ in 0..LEVELS { levels.push(.None) }
+    ListStyle { levels }
+}
+
+/// Signs of the font that OpenOffice brings for bullets, and what other fonts have for them. It keeps many in the area that
+/// Unicode leaves to everybody.
+fn usual_sign(c: u32) -> Option<str> {
+    .Some(match c {
+        0xe000 => "\u{2022}"
+        0xe001 | 0xe00b => "\u{25cb}"
+        0xe002 | 0xe003 => "\u{25a0}"
+        0xe004 => "\u{25a1}"
+        0xe005 | 0xe00a => "\u{25c6}"
+        0xe006 => "\u{25cf}"
+        0xe007 | 0xe008 | 0xe04d => "\u{27a2}"
+        0xe009 | 0xe00c => "\u{25cf}"
+        0xe00d => "\u{25a0}"
+        0xe00e => "\u{25b6}"
+        0xe00f | 0xe010 | 0xe011 => "\u{25c6}"
+        0xe012 => "\u{27a2}"
+        0xe013 => "\u{2013}"
+        0xe081 | 0xe01b | 0xe01c => "\u{2713}"
+        0xe080 | 0xe01a => "\u{2717}"
+        _ => if c >= 0xe000 && c <= 0xf8ff { "\u{2022}" } else { return .None }
+    })
+}
+
+fn is_sign_font(name: str) -> bool { name.starts_with("StarSymbol") || name.starts_with("OpenSymbol") || name.starts_with("StarBats") || name.starts_with("StarMath") }
+
+/// A bullet in a font that other computers have too.
+fn sign_mark(raw: str, move font: Option<str>) -> Mark {
+    let text = raw.clone()
+    let has_own = if font is .Some(name) { is_sign_font(name) } else { true }
+    for c in raw.chars() {
+        // The first letter counts, as in all programs.
+        text = std.text.from_scalar(c)
+        if has_own { if usual_sign(c) is .Some(other) { text = other } }
+        break
+    }
+    Mark { kind: if text.trim().is_empty() { .None } else { .Sign(text) }, font: if has_own { .Some("Arial") } else { font } }
+}
+
+/// The name of a kind of number in PowerPoint, and whether it looks the same there.
+fn number_kind(format: str, before: str, after: str) -> (str, bool) {
+    let (open, close) = (before.trim(), after.trim())
+    let end = if close == "" && open == "" { "Plain" } else if close == ")" { if open == "(" { "ParenBoth" } else { "ParenR" } } else { "Period" }
+    let is_same = (open == "" && (close == "" || close == "." || close == ")")) || (open == "(" && close == ")")
+    let (name, has_plain) = match format {
+        "1" | "" => ("arabic", true)
+        "a" => ("alphaLc", false)
+        "A" => ("alphaUc", false)
+        "i" => ("romanLc", false)
+        "I" => ("romanUc", false)
+        _ => {
+            if format.starts_with("\u{2460}") { return ("circleNumDbPlain", true) }
+            if format.starts_with("\u{4e00}") { return (if end == "Period" { "ea1JpnChsDbPeriod" } else { "ea1ChsPlain" }, true) }
+            if format.starts_with("\u{5d0}") { return ("hebrew2Minus", close == "-") }
+            return ("arabic$end", false)
+        }
+    }
+    if end == "Plain" && !has_plain { return ("${name}Period", false) }
+    ("$name$end", is_same)
+}
+
+/// Where the parts of a level go and what its mark looks like.
+fn Writer.list_level(mut w: Writer, node: odf.Node) -> Option<ListLevel> {
+    let f: view odf.Files = w.files
+    let own = odf.Attributes.of(f, node)
+    let chars = odf.Attributes {}
+    let level = ListLevel { mark: Mark {} }
+    let at = f.first(node)
+    while at is .Some(part) {
+        at = f.next(part)
+        if f.name(part) == "text-properties" { chars.add(f, part) }
+        if f.name(part) != "list-level-properties" { continue }
+        let place = odf.Attributes.of(f, part)
+        level.before = std.num.clamp(length_of(place, "space-before") ?? 0, 0 - MAX_MARGIN, MAX_MARGIN)
+        level.room = std.num.clamp(length_of(place, "min-label-width") ?? 0, 0, MAX_MARGIN)
+        if place.is("list-level-position-and-space-mode", "label-alignment") {
+            if f.child(part, "list-level-label-alignment") is .Some(align) {
+                let given = odf.Attributes.of(f, align)
+                level.place = .Some((margin(given, "margin-left") ?? 0, margin(given, "text-indent") ?? 0))
+            }
+        }
+    }
+    let font: Option<str> = .None
+    if chars.either("font-name", "font-family") is .Some(name) {
+        font = if chars.get("font-name").is_some() { .Some(w.styles.fonts.get_cloned(name.to_owned()) ?? name.to_owned()) } else { font_family(name) }
+    }
+    match f.name(node) {
+        "list-level-style-bullet" => level.mark = sign_mark(said(own, "bullet-char"), move font)
+        "list-level-style-image" => {
+            let place = inside_name(said(own, "href"))
+            if f.child(node, "binary-data") is .Some(data) { place = w.keep_inline(data) ?? "" }
+            level.mark.font = if place.is_empty() { .Some("Arial") } else { .None }
+            level.mark.kind = if place.is_empty() { .Sign("\u{2022}") } else { .Picture(place) }
+        }
+        "list-level-style-number" => {
+            // A level can show no number at all.
+            if own.is("num-format", "") && said(own, "num-prefix").is_empty() && said(own, "num-suffix").is_empty() { return .None }
+            let (kind, is_same) = number_kind(said(own, "num-format"), said(own, "num-prefix"), said(own, "num-suffix"))
+            level.is_odd = !is_same || (odf.whole(said(own, "display-levels"), 100) ?? 1) > 1
+            level.mark.kind = .Number(kind)
+            level.mark.font = font
+            level.start = std.num.clamp(odf.whole(said(own, "start-value"), 32767) ?? 1, 1, 32767)
+        }
+        _ => return .None
+    }
+    if chars.get("color") is .Some(color) { level.mark.color = odf.color(color) }
+    if share_of(chars, "font-size") is .Some(by) { level.mark.size = std.num.clamp(nearest(by * 100000.0, 1e9), 25000, 400000) }
+    .Some(level)
+}
+
+/// Reads a list style once, and gives its place.
+fn Writer.list_at(mut w: Writer, node: odf.Node) -> u64 {
+    if w.known_lists.get_cloned(node) is .Some(at) { return at }
+    let out = ListStyle.none()
+    let at = w.files.first(node)
+    while at is .Some(level) {
+        if !w.work.step(w.files, level) { break }
+        at = w.files.next(level)
+        let number = odf.whole(w.files.attr(level, "level") ?? "", 100) ?? 0
+        if number == 0 || number > LEVELS { continue }
+        let made = w.list_level(level)
+        out.levels[number - 1] = made
+    }
+    w.lists.push(out)
+    let _ = w.known_lists.insert(node, w.lists.len() - 1)
+    w.lists.len() - 1
+}
+
+fn Writer.list_named(mut w: Writer, scope: Scope, name: str) -> Option<u64> { .Some(w.list_at(w.styles.definition(scope, .List, name)?)) }
+
+/// The list that the styles of a shape bring for its text.
+fn Writer.list_of_styles(mut w: Writer, scope: Scope, chain: Vec<u64>) -> Option<u64> {
+    if w.styles.part(w.files, chain, "list-style") is .Some(node) { return .Some(w.list_at(node)) }
+    for def in chain {
+        let change = w.change_of(def)
+        if w.looks.changes[change].list is .Some(name) { return if name.is_empty() { .None } else { w.list_named(scope, name) } }
+    }
+    .None
+}
+
+fn Mark.is_same(m: Mark, other: Mark) -> bool {
+    let is_same_kind = match m.kind {
+        .None => return other.kind is .None
+        .Sign(a) => if other.kind is .Sign(b) { a == b } else { false }
+        .Number(a) => if other.kind is .Number(b) { a == b } else { false }
+        .Picture(a) => if other.kind is .Picture(b) { a == b } else { false }
+    }
+    is_same_kind && m.font == other.font && m.color == other.color && m.size == other.size
+}
+
+/// The number that a paragraph starts at. PowerPoint counts those right before it at the same level that start the same.
+struct Counter { kind: str = "", start: u64 = 0, next: u64 = 0 }
+
+struct Counters {
+    /// The next number of each level in the file.
+    numbers: Vec<Option<u64>> = Vec.filled(LEVELS, .None)
+    /// What PowerPoint counts.
+    shown: Vec<Counter> = []
+}
+
+fn Counters.new() -> Counters {
+    let out = Counters {}
+    for _ in 0..LEVELS { out.shown.push(Counter {}) }
+    out
+}
+
+/// Forgets what is deeper than this level, as it starts again.
+fn Counters.close_below(mut c: Counters, level: u64) {
+    for i in level + 1..LEVELS {
+        c.numbers[i] = .None
+        c.shown[i] = Counter {}
+    }
+}
+
+/// Gives the paragraph its number, and says from where PowerPoint has to count for it.
+fn Counters.number(mut c: Counters, level: u64, kind: str, start: u64) -> u64 {
+    let own = std.num.clamp(c.numbers[level] ?? start, 1, 32767)
+    c.numbers[level] = .Some(own + 1)
+    c.close_below(level)
+    let is_next = c.shown[level].kind == kind && c.shown[level].next == own
+    if !is_next { c.shown[level] = Counter { kind: kind.clone(), start: own } }
+    c.shown[level].next = own + 1
+    c.shown[level].start
+}
+
+/// A paragraph without a number ends what PowerPoint counts.
+fn Counters.interrupt(mut c: Counters, level: u64) {
+    c.close_below(level)
+    c.shown[level] = Counter {}
+}

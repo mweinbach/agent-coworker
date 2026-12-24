@@ -1,0 +1,179 @@
+/// Files that lie or are damaged: they may fail to open, but nothing may trap, hang, or grow without end.
+namespace slide_odp
+
+fn repeated(text: str, times: u64) -> str { std.text.repeat(text, times) }
+
+fn nested(tag: str, name: str, depth: u64) -> str { "${repeated("<$tag>", depth)}${repeated("</$name>", depth)}" }
+
+const PLACE: str = "svg:width=\"5cm\" svg:height=\"2cm\" svg:x=\"1cm\" svg:y=\"1cm\""
+
+fn boxed(inner: str) -> str { "<draw:frame $PLACE><draw:text-box>$inner</draw:text-box></draw:frame>" }
+
+test "styles and masters in circles, and very many of them" {
+    let circle = "<style:style style:name=\"A\" style:family=\"graphic\" style:parent-style-name=\"B\"/><style:style style:name=\"B\" style:family=\"graphic\" style:parent-style-name=\"A\"/>"
+    let shape = "<draw:rect draw:style-name=\"A\" $PLACE><text:p>x</text:p></draw:rect>"
+    assert outcome(flat(circle, page(shape))) == "short"
+    let all = ""
+    for i in 0..50000 { all.push("<style:style style:name=\"S${i + 1}\" style:family=\"graphic\" style:parent-style-name=\"S$i\"/>") }
+    assert outcome(flat(all, page(shape.replace("\"A\"", "\"S50000\"")))) == "short"
+    let masters = ""
+    for i in 0..5000 { masters.push("<style:master-page style:name=\"M$i\" style:page-layout-name=\"P$i\">$shape</style:master-page>") }
+    let made = convert(flat_with("", "", masters, "<draw:page draw:master-page-name=\"M4999\"/>"), TODAY)?
+    assert made.notes.contains(Remark.Masters.text()) && !made.deck.package.has("ppt/slideMasters/slideMaster${MAX_MASTERS + 1}.xml")
+}
+
+test "repeats of a billion" {
+    let wide = "<draw:frame $PLACE><table:table><table:table-column table:number-columns-repeated=\"1000000000\"/><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\" table:number-rows-spanned=\"1000000000\" table:number-columns-spanned=\"1000000000\"><text:p>x</text:p></table:table-cell></table:table-row></table:table></draw:frame>"
+    assert outcome(flat("", page(wide))) != "short"
+    assert outcome(flat("", page(repeated(wide, 50)))) != "short"
+    assert outcome(flat("", page(boxed(repeated("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100))))) == "medium"
+}
+
+test "groups, lists, spans and links without an end" {
+    for (before, tag, name, after) in [("", "draw:g", "draw:g", ""), ("", "draw:a", "draw:a", ""), ("<draw:frame $PLACE><draw:text-box>", "text:list><text:list-item", "text:list-item></text:list", "</draw:text-box></draw:frame>"), ("<draw:frame $PLACE><draw:text-box><text:p>", "text:span", "text:span", "</text:p></draw:text-box></draw:frame>"), ("", "anim:par", "anim:par", "")] {
+        let levels = tag.split("<").len()
+        assert outcome(flat("", page("$before${nested(tag, name, 360 / levels)}$after"))) == "short"
+        let deep = outcome(flat("", page("$before${nested(tag, name, 100000 / levels)}$after")))
+        assert deep == "short" || deep == damaged().message
+    }
+}
+
+test "very many shapes, slides, effects and comments" {
+    let many = convert(flat("", page(repeated("<draw:rect $PLACE/>", slide_files.MAX_SHAPES + 1))), TODAY)?
+    assert many.notes.contains(Remark.Shapes.text())
+    assert outcome(flat("", repeated("<draw:page/>", 200))) == "short"
+    assert outcome(flat("", repeated("<draw:page/>", slide_files.MAX_SLIDES + 1))).contains("more than")
+    let step = "<anim:par smil:begin=\"next\"><anim:par><anim:par presentation:node-type=\"on-click\" presentation:preset-class=\"entrance\" presentation:preset-id=\"ooo-entrance-appear\"><anim:set smil:targetElement=\"a\" smil:attributeName=\"visibility\" smil:to=\"visible\"/></anim:par></anim:par></anim:par>"
+    let moving = "<draw:rect draw:id=\"a\" $PLACE/><anim:par><anim:seq presentation:node-type=\"main-sequence\">${repeated(step, 5000)}</anim:seq></anim:par>"
+    assert outcome(flat("", page(moving))) != ""
+    assert outcome(flat("", page(repeated("<office:annotation><dc:creator>x</dc:creator><text:p>y</text:p></office:annotation>", 5000)))) == "short"
+}
+
+test "numbers that are none, and sizes beyond everything" {
+    let transforms = ["rotate(x)", "rotate()", "rotate(1e999)", "translate(NaN,inf)", "scale(-1e300, 1e300)", "scale(0)", "skewX(1.5707963267949)", "((((", "matrix(1 2 3 4 5 6)", "matrix(0 0 0 0 0 0)", "translate(99999999cm 5)", "🙂(1)"]
+    let lengths = ["1", "in", "-5cm", "1e400pt", "NaNpt", "inf cm", "0x10in", "1.2.3mm", "💥in", "99999999999999999999in", "-99999999999999999999in", "-0in", "50%", ""]
+    let body = ""
+    for value in transforms { body.push("<draw:rect svg:width=\"1in\" svg:height=\"1in\" draw:transform=\"$value\"/><draw:line svg:x1=\"1cm\" svg:y1=\"1cm\" svg:x2=\"2cm\" svg:y2=\"2cm\" draw:transform=\"$value\"/>") }
+    for value in lengths {
+        body.push("<draw:rect draw:style-name=\"G\" svg:width=\"$value\" svg:height=\"$value\" svg:x=\"$value\" svg:y=\"$value\" draw:corner-radius=\"$value\"><text:p text:style-name=\"P\">x</text:p></draw:rect><draw:line svg:x1=\"$value\" svg:y1=\"$value\" svg:x2=\"$value\" svg:y2=\"0cm\"/><draw:connector svg:x1=\"$value\" svg:y1=\"$value\" svg:x2=\"5cm\" svg:y2=\"$value\" svg:d=\"M$value 0v5h$value\"/><draw:ellipse svg:cx=\"$value\" svg:rx=\"$value\" svg:ry=\"$value\" draw:kind=\"cut\" draw:start-angle=\"$value\" draw:end-angle=\"$value\"/>")
+    }
+    for value in lengths {
+        let styles = "<style:style style:name=\"G\" style:family=\"graphic\"><style:graphic-properties svg:stroke-width=\"$value\" fo:padding=\"$value\" draw:opacity=\"$value\" draw:shadow=\"visible\" draw:shadow-offset-x=\"$value\" draw:shadow-blur=\"$value\" fo:column-count=\"$value\"/><style:text-properties fo:font-size=\"$value\" fo:letter-spacing=\"$value\" style:text-position=\"$value $value\"/></style:style><style:style style:name=\"P\" style:family=\"paragraph\"><style:paragraph-properties fo:margin-left=\"$value\" fo:text-indent=\"$value\" fo:line-height=\"$value\" fo:margin-top=\"$value\"><style:tab-stops><style:tab-stop style:position=\"$value\"/></style:tab-stops></style:paragraph-properties></style:style>"
+        assert outcome(flat(styles, page(body))) == "medium"
+        assert outcome(flat_with("", "<style:page-layout style:name=\"L\"><style:page-layout-properties fo:page-width=\"$value\" fo:page-height=\"$value\"/></style:page-layout>", "<style:master-page style:name=\"M\" style:page-layout-name=\"L\"/>", page(""))) == "short"
+    }
+}
+
+/// An archive with content, a picture, and one thing more.
+fn zipped(content: [u8], name: str, data: [u8]) -> Vec<u8> {
+    let w = office_files.ArchiveWriter.new()
+    w.add("mimetype", b"application/vnd.oasis.opendocument.presentation", false)
+    w.add("content.xml", content, true)
+    w.add(name, data, true)
+    office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { .. } => [] }
+}
+
+fn content(slides: str) -> Vec<u8> {
+    std.bytes.of_str("<office:document-content$SPACES><office:body><office:presentation>$slides</office:presentation></office:body></office:document-content>")
+}
+
+test "pictures and films outside of the archive" {
+    for place in ["../a.png", "Pictures/../../etc/passwd", "/etc/passwd", "./../Pictures/a.png", "", ".", "Pictures/", "content.xml", "mimetype"] {
+        let made = convert(zipped(content(page("<draw:frame $PLACE><draw:image xlink:href=\"$place\"/></draw:frame>")), "Pictures/a.png", b"no picture"), TODAY)?
+        for name in made.deck.package.names() { assert !name.starts_with("ppt/media/") }
+    }
+    // Nothing is read there, and what runs a program is no link.
+    for place in ["file:///etc/passwd", "https://example.com/a.png", "javascript:alert(1)", "vbscript:x", "data:text/html,x"] {
+        let made = convert(flat("", page("<draw:frame $PLACE><draw:image xlink:href=\"$place\"/></draw:frame><draw:a xlink:href=\"$place\"><draw:rect $PLACE/></draw:a>")), TODAY)?
+        let links = content_of(made.deck, "ppt/slides/_rels/slide1.xml.rels")
+        if !place.starts_with("file") && !place.starts_with("http") { assert !links.contains("script:") && !links.contains("data:") }
+        for name in made.deck.package.names() { assert !name.ends_with(".png") || name.contains("image") }
+    }
+}
+
+test "large pictures, and one that is there very often" {
+    let frame = "<draw:frame $PLACE><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame>"
+    let big: Vec<u8> = Vec.filled(60000000, 0)
+    let made = convert(zipped(content(page(repeated(frame, 300))), "Pictures/a.png", big), TODAY)?
+    assert made.notes.contains(Remark.BrokenPictures.text())
+    let real = std.enc.base64_decode_vec_with(std.bytes.of_str(CLEAR_PNG), .Standard, .Lenient) catch { std.Malformed { .. } => [] }
+    let often = convert(zipped(content(page(repeated(frame, 1000))), "Pictures/a.png", real), TODAY)?
+    assert often.deck.package.has("ppt/media/image1.png") && !often.deck.package.has("ppt/media/image2.png")
+    assert count_in(content_of(often.deck, "ppt/slides/slide1.xml"), "<p:pic>") == 1000
+}
+
+test "XML with entities, or cut short" {
+    let good = std.text.from_utf8_lossy(content(page(boxed("<text:p>x &amp; y</text:p>"))))
+    let bomb = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;\">]>${good.replace("&amp;", "&c;")}"
+    assert outcome(zipped(std.bytes.of_str(bomb), "a", b"")) == damaged().message
+    let at: u64 = 0
+    while at < good.len() {
+        assert outcome(zipped(std.bytes.of_str(good)[..at], "a", b"")) == damaged().message
+        at += 7
+    }
+}
+
+/// A small generator, so the same files are tried on every run.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, limit: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % std.num.max(limit, 1)
+}
+
+/// Values that don't belong where they are put.
+const ODD: [str; 18] = ["", "0", "-1", "1e308", "NaN", "99999999999999999999", "-99999999999999999999", "x", "0cm", "-5cm", "1e9cm", "true", "none", "#Start", "é&#10;", "2000%", "id1", "50% 50%"]
+
+/// A copy of a flat file with other values in some of its attributes. It is always whole XML.
+fn changed(source: str, mut dice: Dice) -> str {
+    let pieces = source.split("=\"")
+    let out: Vec<str> = []
+    let wanted = std.num.max(pieces.len() / (2 + dice.next(40)), 2)
+    for i in 0..pieces.len() {
+        let piece = pieces[i].clone()
+        // The namespaces and the kind of the file come first.
+        if i > 26 && dice.next(wanted) == 0 {
+            let end = piece.find("\"") catch { NotFound { .. } => 0 }
+            piece = "${ODD[dice.next(ODD.len)]}${piece[end..]}"
+        }
+        out.push(piece)
+    }
+    std.text.join(out, "=\"")
+}
+
+test "values that don't belong do no harm" {
+    provide { std.sys.Host } {
+        let good = std.text.from_utf8_lossy(fixture("areas.fodp")?)
+        let dice = Dice { state: 0x5eed1234 }
+        let opened: u64 = 0
+        for _ in 0..150 {
+            let said = outcome(std.bytes.of_str(changed(good, mut dice)))
+            assert !said.starts_with("it ")
+            if said == "short" || said == "medium" { opened += 1 }
+        }
+        assert opened > 130
+    }
+}
+
+test "scratched and cut files do no harm" {
+    provide { std.sys.Host } {
+        let good = fixture("areas.fodp")?
+        let dice = Dice { state: 77 }
+        for _ in 0..150 {
+            let bytes = good.clone()
+            for _ in 0..=dice.next(4) { bytes[dice.next(bytes.len())] = b"<>\"&/='x 0"[dice.next(10)] }
+            assert !outcome(bytes).starts_with("it ")
+        }
+        let packed = fixture("powerpoint.odp")?
+        for i in 0..packed.len() / 41 { assert !outcome(packed[..i * 41]).starts_with("it ") }
+        for _ in 0..300 {
+            let bytes = packed.clone()
+            for _ in 0..=dice.next(4) { bytes[dice.next(bytes.len())] = dice.next(256).to_u8() }
+            assert !outcome(bytes).starts_with("it ")
+        }
+    }
+}

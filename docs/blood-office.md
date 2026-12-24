@@ -42,10 +42,12 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |
 | `doc_edit` | The folder `edit` in `docs/`, `create` and `markdown` | Done |
+| `odf` | What the readers of OpenDocument files share, from `odt` in `docs/`: values, shapes with their formulas, charts, equations | Done |
 | `doc_odt` | The folder `odt` in `docs/` | Done |
 | `doc_layout` | The folder `layout` in `docs/` | Done |
 | `doc_session` | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | Done |
 | `slide_motion`, `slide_older` | `slides/motion`, `slides/ppt` | Done |
+| `slide_odp` | Nothing: Rust opens no `.odp` | Done |
 | `slide_layout` | `slides/`: `draw`, `chart`, `paint`, `text`, `table`, `words` and `check` | Done |
 | `slide_edit` | `slides/edit` and `create` | Done |
 | `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | Done |
@@ -90,7 +92,26 @@ Second round, which joins the parts, also side by side. The owners of the first 
 | Workbooks and macros: what macros still miss in the editor, passwords for writing | `sheet_edit`, `sheet_macros`, `sheet_model`, `sheet_files`, `sheet_pivots`, `sheet_formulas`, `workbooks`, `spreadsheet_files`, `vba`, `macro_forms` |
 | PDF tags, embedded fonts and turned photos, for sheets and slides | `drawing`, `drawing_*` without `drawing_math`, `sheet_layout`, `sheet_drawings`, `slide_*`, `presentations`, `office_files`, `office_previews` |
 
-Then a check of all files that we write against the published schemas of the formats, and a last review.
+Then came a check of all files that we write with Microsoft's Open XML SDK, and a last review: about 80,000 files, most of them recorded from the tests or damaged on purpose, were read, drawn, edited, saved, and read again. Both rounds and the review are done.
+
+### Still missing
+
+Each package lists its limits in its `lib.blood`. These matter most to a user:
+
+- **Word:** hyphenation, comments drawn in the margin, pages with only vertical text, and frames in cells. Controls that are bound to `customXml` change in the text only, with a note.
+- **Excel:** `CUBE*`, `RTD`, `WEBSERVICE`, `STOCKHISTORY`, `IMAGE` and `FIELDVALUE` keep their saved values. `FORECAST.ETS*` is close to Excel, but not the same. Undo isn't stopped by a protected sheet.
+- **PowerPoint:** SmartArt shows as a list after a change to its nodes, until PowerPoint opens the file.
+- **Drawing:** charts in 3-D are flat, map charts stay as they are, and equations in Arabic go from left to right. JPEG 2000, JPEG XL, HEIC and AVIF aren't read.
+- **Passwords:** files locked with a certificate or a PGP key, and Word 2 and older, don't open.
+
+Nothing here was opened in Office itself yet, and nothing ran on Windows or Linux: there it is only built.
+
+What an app has to do:
+
+- Call `Session.close` when the window of a document closes, and ask for `Session.page` right before drawing.
+- Offer a password when `needs_password` says so. `unlock` gives a file without one, so don't write that over the original without asking.
+- Let only the user decide to override restrictions, and show the notes of an edit.
+- Ask `OpenFile.check_in_place` before a workbook is saved over its file.
 
 ## Rules
 

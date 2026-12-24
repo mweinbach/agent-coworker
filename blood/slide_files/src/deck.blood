@@ -69,9 +69,15 @@ pub fn Deck.version(mut d: Deck) -> office_files.PackageVersion { d.package.vers
 /// Goes to a state that [[Deck.version]] marked. False when it is gone.
 pub fn Deck.restore(mut d: Deck, version: office_files.PackageVersion) -> bool { d.package.restore(version) }
 
-/// The ending that a file with an old one, such as `ppt`, gets when it is saved in the new format.
+/// The ending that a file with an old one, such as `ppt`, or one of another program, such as `odp`, gets when it is saved in the new
+/// format.
 pub fn new_extension(old: str) -> Option<str> {
-    match std.text.ascii_lower_str(old) { "ppt" => .Some("pptx"), "pps" => .Some("ppsx"), "pot" => .Some("potx"), _ => .None }
+    match std.text.ascii_lower_str(old) { "ppt" => .Some("pptx"), "pps" => .Some("ppsx"), "pot" | "otp" => .Some("potx"), "odp" | "fodp" => .Some("pptx"), _ => .None }
+}
+
+/// What to call the format of an ending that has a [[new_extension]], such as `old .ppt`.
+pub fn old_format(ending: str) -> str {
+    match std.text.ascii_lower_str(ending) { "odp" | "otp" | "fodp" => ".$ending", _ => "old .$ending" }
 }
 
 /// What follows the last dot, in small letters, or the whole name when it has none.
@@ -84,7 +90,7 @@ fn ending_of(name: str) -> str {
 pub fn Deck.set_file_kind(mut d: Deck, name: str) fails { office_files.Error } {
     let extension = ending_of(name)
     if new_extension(extension) is .Some(new) {
-        fail bad("Presentations are not saved in the old .$extension format. Use a name that ends in .$new.")
+        fail bad("Presentations are not saved in the ${old_format(extension)} format. Use a name that ends in .$new.")
     }
     let found: Option<str> = .None
     for (own, kind) in FILE_KINDS { if own == extension { found = .Some("$kind") } }

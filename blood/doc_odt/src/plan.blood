@@ -47,13 +47,13 @@ fn Plan.add(mut p: Plan, block: u64, master: Option<u64>, page_number: Option<u6
 }
 
 /// Finds out where page setups begin and end in the text.
-fn Reader.make_plan(mut r: Reader, body: Option<Node>) {
+fn Reader.make_plan(mut r: Reader, body: Option<odf.Node>) {
     r.plan = Plan {}
     r.plan.last.master = r.masters.find("Standard")
     if body is .Some(node) { r.plan_blocks(node, .None, 0) }
 }
 
-fn Reader.plan_blocks(mut r: Reader, parent: Node, columns: Option<u64>, nesting: u64) {
+fn Reader.plan_blocks(mut r: Reader, parent: odf.Node, columns: Option<u64>, nesting: u64) {
     if nesting > MAX_NESTING { return }
     let at = r.files.first(parent)
     while at is .Some(node) {
@@ -80,7 +80,7 @@ fn Reader.plan_blocks(mut r: Reader, parent: Node, columns: Option<u64>, nesting
     }
 }
 
-fn Reader.plan_block(mut r: Reader, node: Node, is_table: bool, columns: Option<u64>) {
+fn Reader.plan_block(mut r: Reader, node: odf.Node, is_table: bool, columns: Option<u64>) {
     let name = r.files.attr(node, "style-name")
     let master: Option<str> = .None
     let page_number: Option<u64> = .None
@@ -118,7 +118,7 @@ fn Reader.section(r: Reader, setup: Setup) -> str {
 }
 
 /// The page setup that ends with this paragraph or table.
-fn Reader.section_at(r: Reader, node: Node) -> Option<str> {
+fn Reader.section_at(r: Reader, node: odf.Node) -> Option<str> {
     if node.file != 0 { return .None }
     .Some(r.section(r.plan.ends.get_cloned(node.id.index())?))
 }

@@ -1,0 +1,110 @@
+/// Puts a new presentation together from its parts.
+namespace slide_files
+
+/// What is said about a presentation that has more than a .pptx can.
+pub const TOO_LARGE: str = "This presentation is too large to open."
+/// Links between parts, over the whole file.
+const MAX_LINKS: u64 = 200000
+/// A little less than a .pptx may hold.
+pub const MAX_TOTAL: u64 = 251658240
+const MAX_PARTS: u64 = 9900
+/// How many of the last links of a part are compared with a new one.
+const NEAR_LINKS: u64 = 64
+const LINK_TYPES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+
+pub struct NewLink { pub kind: str, pub target: str, pub is_external: bool }
+
+pub struct NewPart { pub name: str, pub bytes: Vec<u8> }
+
+/// Collects the parts of the new presentation, with their links and types.
+pub struct Parts {
+    pub files: Vec<NewPart> = [],
+    /// The place in `links` of the part that owns them.
+    priv owners: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    pub links: Vec<Vec<NewLink>> = [],
+    /// The type of each part that isn't known by the end of its name.
+    priv types: Vec<(str, str)> = [],
+    pub defaults: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv link_count: u64 = 0,
+    pub size: u64 = 0,
+}
+
+pub fn Parts.new() -> Parts { Parts {} }
+
+pub fn Parts.add(mut p: Parts, part: str, kind: str, source: str) fails { office_files.Error } {
+    p.add_bytes(part, kind, std.bytes.of_str(source))?
+}
+
+pub fn Parts.add_bytes(mut p: Parts, part: str, kind: str, move bytes: Vec<u8>) fails { office_files.Error } {
+    p.types.push((part.clone(), kind.clone()))
+    p.store(part, move bytes)?
+}
+
+/// Adds a picture or sound, whose type follows from the end of its name.
+pub fn Parts.add_media(mut p: Parts, part: str, kind: str, move bytes: Vec<u8>) fails { office_files.Error } {
+    p.defaults.insert(office_files.extension_of(part).to_owned(), kind.clone())
+    p.store(part, move bytes)?
+}
+
+fn Parts.store(mut p: Parts, part: str, move bytes: Vec<u8>) fails { office_files.Error } {
+    let size = bytes.len()
+    if size > office_files.MAX_BINARY_PART || p.size + size > MAX_TOTAL || p.files.len() + p.links.len() >= MAX_PARTS {
+        fail office_files.Error { message: "$TOO_LARGE" }
+    }
+    p.size += size
+    p.files.push(NewPart { name: part.clone(), bytes })
+}
+
+/// Links `owner` to another part, and gives the id of the link.
+pub fn Parts.relate(mut p: Parts, owner: str, kind: str, target: str) -> str {
+    p.link(owner, NewLink { kind: kind.clone(), target: target.clone(), is_external: false })
+}
+
+pub fn Parts.relate_outside(mut p: Parts, owner: str, kind: str, url: str) -> str {
+    p.link(owner, NewLink { kind: kind.clone(), target: url.clone(), is_external: true })
+}
+
+fn Parts.link(mut p: Parts, owner: str, move link: NewLink) -> str {
+    let list = p.owners.get_cloned(owner) ?? p.links.len()
+    if list == p.links.len() {
+        p.owners.insert(owner.clone(), list)
+        p.links.push([])
+    }
+    // Recent links are the likely repeats, and long lists stay fast this way.
+    let count = p.links[list].len()
+    for i in (if count > NEAR_LINKS { count - NEAR_LINKS } else { 0 })..count {
+        if p.links[list][i].is_external == link.is_external && p.links[list][i].kind == link.kind && p.links[list][i].target == link.target {
+            return "rId${i + 1}"
+        }
+    }
+    p.link_count += 1
+    p.links[list].push(link)
+    "rId${count + 1}"
+}
+
+pub fn Parts.finish(move p: Parts) -> office_files.Package fails { office_files.Error } {
+    if p.link_count > MAX_LINKS { fail office_files.Error { message: "$TOO_LARGE" } }
+    let package = office_files.Package.empty(.Slide)
+    let types = std.bytes.Bytes.new()
+    types.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    p.defaults.for_each { extension, kind => types.push_str("<Default Extension=\"$extension\" ContentType=\"$kind\"/>") }
+    for (part, kind) in p.types { types.push_str("<Override PartName=\"/$part\" ContentType=\"$kind\"/>") }
+    types.push_str("</Types>")
+    package.set(office_files.CONTENT_TYPES, types)
+    p.owners.for_each { owner, list => package.set(office_files.relations_path(owner), links_xml(owner, p.links[list])) }
+    for file in p.files { package.set(file.name, file.bytes) }
+    package
+}
+
+fn links_xml(owner: str, links: Vec<NewLink>) -> str {
+    let out = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for i in 0..links.len() {
+        let link: view NewLink = links[i]
+        let base = if link.kind.contains("://") { "" } else { LINK_TYPES }
+        let target = if link.is_external { link.target.clone() } else { office_files.relative_target(owner, link.target) }
+        let mode = if link.is_external { " TargetMode=\"External\"" } else { "" }
+        out.push("<Relationship Id=\"rId${i + 1}\" Type=\"$base${link.kind}\" Target=\"${office_files.escape_attribute(target, .Slide)}\"$mode/>")
+    }
+    out.push("</Relationships>")
+    out
+}

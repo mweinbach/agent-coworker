@@ -1,0 +1,13 @@
+/// `odf`: what the readers of OpenDocument files have in common.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "odf"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "doc_files" }
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+    ]
+}

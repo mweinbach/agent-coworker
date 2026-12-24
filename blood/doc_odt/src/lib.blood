@@ -1,8 +1,7 @@
 /// `doc_odt`: reads OpenDocument text (`.odt`, and `.fodt` with all in one XML file), and makes Word documents of it. [[is_odt]] knows such a file, [[read]] gives
 /// the parts of the new document with sentences about what a reader would miss, and [[plain_text]] only the text.
 ///
-/// Readers of other OpenDocument files can use [[points]], [[twips]], [[emu]], [[share]] and [[color]] for values, and
-/// [[crop]], [[preset_of]] and [[transform]] for drawings.
+/// What readers of other OpenDocument files can use too is in `odf`: values, shapes, charts and equations.
 ///
 /// Different from Rust on purpose:
 /// - A file with a password opens with it: [[unlock]] gives the same file without. Rust opens none.

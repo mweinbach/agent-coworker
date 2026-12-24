@@ -41,7 +41,7 @@ pub fn convert_with<V: drawing_raster.VectorPictures>(bytes: [u8], today: str, v
 }
 
 fn finished<V: drawing_raster.VectorPictures>(move made: ConvertedParts, vectors: V) -> Converted fails { office_files.Error } {
-    made.parts.redraw(vectors)
+    redraw(mut made.parts, vectors)
     Converted { deck: slide_files.Deck.of(made.parts.finish()?)?, notes: made.notes }
 }
 
@@ -56,7 +56,7 @@ pub fn open_any(bytes: [u8], today: str) -> Converted fails { office_files.Error
     Converted { deck: slide_files.Deck.open(bytes.to_vec())?, notes: [] }
 }
 
-struct ConvertedParts { parts: Parts, notes: Vec<str> }
+struct ConvertedParts { parts: slide_files.Parts, notes: Vec<str> }
 
 /// A slide, master or page of notes in one of the file's lists.
 struct Entry {

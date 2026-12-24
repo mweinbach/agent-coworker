@@ -1,0 +1,180 @@
+/// What is known while a presentation is written.
+namespace slide_odp
+
+const PRESENTATION: str = "application/vnd.openxmlformats-officedocument.presentationml"
+const MAIN: str = "ppt/presentation.xml"
+/// Bytes of slides, layouts and masters. More is more than any program opens.
+const MAX_WRITTEN: u64 = 200_000_000
+
+struct Writer {
+    files: odf.Files
+    archive: office_files.Archive
+    styles: Styles
+    work: odf.Work = odf.Work {}
+    looks: Looks = Looks {}
+    /// The looks of shapes with the same styles.
+    stands: Vec<Stand> = []
+    known_stands: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    lists: Vec<ListStyle> = []
+    known_lists: std.BTreeMap<odf.Node, u64> = std.BTreeMap.new()
+    parts: slide_files.Parts = slide_files.Parts.new()
+    pictures: std.BTreeMap<str, Option<Kept>> = std.BTreeMap.new()
+    remarks: std.BTreeSet<Remark> = std.BTreeSet.new()
+    /// The parts of slides by the names and ids that links have for them.
+    slides: std.BTreeMap<str, str> = std.BTreeMap.new()
+    slide_count: u64 = 0
+    authors: Authors = Authors {}
+    today: str
+    /// PowerPoint writes some things in another way than all others.
+    is_from_powerpoint: bool = false
+    width: i64 = 10080000
+    height: i64 = 5670000
+    next_media: u64 = 1
+    next_layout: u64 = 1
+    next_chart: u64 = 1
+    /// The files of sounds and films that are written, by their names in the archive.
+    media_parts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// What stands on form controls, by their ids.
+    controls: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The ids of ellipses, whose sides connectors count in another way.
+    round_shapes: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The look of text without any style, once somebody asked.
+    usual: Option<u64> = .None
+    /// Bytes of text so far.
+    written: u64 = 0
+}
+
+/// What kind of page is being written.
+@derive(Copy, Eq, Show)
+enum Role { Slide, Layout, Master, Notes, NotesMaster }
+
+/// The date that a slide shows. Without a kind it is only text.
+struct DateText { text: str = "", kind: str = "" }
+
+/// A film or sound of a slide.
+@derive(Copy)
+struct Played { shape: u64, is_video: bool, loops: bool = false, is_muted: bool = false, volume: Option<f64> = .None }
+
+/// A page that is being written.
+struct Sheet {
+    part: str
+    scope: Scope
+    role: Role
+    /// The number of the slide, or 0 for others.
+    number: u64 = 0
+    next_id: u64 = 2
+    /// The numbers of shapes by their names in the file.
+    ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// Those that connectors lead to but that aren't there yet.
+    awaited: std.BTreeSet<u64> = std.BTreeSet.new()
+    there: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// The numbers of the shapes that have text of their own, with how many paragraphs.
+    texts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    /// Numbers of paragraphs by their names, with the shape.
+    paragraphs: std.BTreeMap<str, (u64, u64)> = std.BTreeMap.new()
+    /// The shape whose text is being written.
+    current: u64 = 0
+    /// Whether the page itself is dark.
+    is_dark: bool = false
+    header: str = ""
+    footer: str = ""
+    date: DateText = DateText {}
+    played: Vec<Played> = []
+    comments: Vec<Comment> = []
+    count: u64 = 0
+    /// The placeholders of the layout, for slides.
+    slots: Vec<Slot> = []
+    /// Which of them are taken.
+    taken: Vec<bool> = []
+    /// What text outside of placeholders inherits.
+    plain: Base
+}
+
+fn Sheet.new(part: str, scope: Scope, role: Role, plain: Base) -> Sheet { Sheet { part: part.clone(), scope, role, plain: plain.clone() } }
+
+fn Sheet.new_id(mut s: Sheet) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+/// The number of the shape with this name, which may come later.
+fn Sheet.id_named(mut s: Sheet, name: str) -> u64 {
+    if s.ids.get_cloned(name) is .Some(id) { return id }
+    let id = s.new_id()
+    let _ = s.ids.insert(name.clone(), id)
+    id
+}
+
+/// The names that a shape can have for others: two, as older files have another attribute.
+fn Writer.names_of(w: Writer, node: odf.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    // `xml:id` and `draw:id` have the same local name, so both are looked for.
+    for given in w.files.trees[node.file].attrs(node.id) {
+        if given.local() == "id" && !given.value.is_empty() && !out.contains(given.value) { out.push(given.value.clone()) }
+        if out.len() == 4 { break }
+    }
+    out
+}
+
+/// Gives a shape its number.
+fn Writer.id_of(w: Writer, mut s: Sheet, node: odf.Node) -> u64 {
+    let names = w.names_of(node)
+    let id: Option<u64> = .None
+    for name in names { if s.ids.get_cloned(name) is .Some(known) { if !s.there.contains(known) { id = .Some(known) } } }
+    let own = id ?? s.new_id()
+    for name in names { if !s.ids.contains(name) { let _ = s.ids.insert(name.clone(), own) } }
+    let _ = s.there.insert(own)
+    own
+}
+
+fn Writer.attr(w: Writer, node: odf.Node, name: str) -> str { w.files.attr(node, name) ?? "" }
+
+fn Writer.attributes(mut w: Writer, chain: Vec<u64>, family: Family, kind: str) -> odf.Attributes {
+    w.styles.properties(w.files, mut w.work, chain, family, kind)
+}
+
+fn Writer.chain(mut w: Writer, scope: Scope, family: Family, name: str) -> Vec<u64> { w.styles.chain(mut w.work, scope, family, name) }
+
+/// Stops when the file is too much.
+fn Writer.check(w: Writer) fails { office_files.Error } {
+    if w.work.is_full || w.written > MAX_WRITTEN { fail error(slide_files.TOO_LARGE) }
+}
+
+/// The kind of date that PowerPoint has for a format of the file.
+fn Writer.date_kind(mut w: Writer, scope: Scope, name: str, is_time: bool) -> str {
+    let marks = ""
+    if w.styles.definition(scope, .DateFormat, name) is .Some(node) {
+        let at = w.files.first(node)
+        while at is .Some(part) {
+            if !w.work.step(w.files, part) || marks.len() > 40 { break }
+            at = w.files.next(part)
+            let is_long = w.files.attr_is(part, "style", "long")
+            match w.files.name(part) {
+                "day-of-week" => marks.push("w")
+                "day" => marks.push("d")
+                "month" => marks.push(if w.files.attr_is(part, "textual", "true") { if is_long { "MMMM" } else { "MMM" } } else { "M" })
+                "year" => marks.push("y")
+                "hours" => marks.push("h")
+                "minutes" => marks.push("m")
+                "seconds" => marks.push("s")
+                "am-pm" => marks.push("a")
+                _ => {}
+            }
+        }
+    }
+    let has_hours = marks.contains("h")
+    match marks {
+        "wdMMMMy" | "wMMMMdy" => "datetime2"
+        "dMMMMy" => "datetime3"
+        "MMMMdy" => "datetime4"
+        "dMMMy" | "MMMdy" => "datetime5"
+        "MMMMy" => "datetime6"
+        "MMMy" => "datetime7"
+        "hm" => "datetime10"
+        "hms" => "datetime11"
+        "hma" => "datetime12"
+        "hmsa" => "datetime13"
+        _ => if has_hours && marks.contains("d") { "datetime8" } else if has_hours || is_time { "datetime10" } else { "datetime1" }
+    }
+}

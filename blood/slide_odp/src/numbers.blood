@@ -1,0 +1,95 @@
+/// Numbers in the limits of a .pptx, and text for its XML.
+namespace slide_odp
+
+/// PowerPoint doesn't open files with lengths that don't fit in 32 bits.
+const MAX_LENGTH: i64 = 2147483647
+/// The longest margin of a paragraph, 56 inches.
+const MAX_MARGIN: i64 = 51206400
+const FULL_TURN: i64 = 21600000
+/// Two and a half millimeters, the room at the sides of text when nothing says another one, and half of it.
+const USUAL_INSET: i64 = 90000
+const USUAL_SMALL_INSET: i64 = 45000
+
+fn error(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
+
+/// Text as the value of an attribute, or between tags.
+fn escaped(text: str) -> str { office_files.escape_attribute(text, .Slide) }
+
+/// `yes` when it is so, and nothing otherwise.
+fn text_if(is_so: bool, yes: str) -> str { if is_so { yes.clone() } else { "" } }
+
+fn bit(is_so: bool) -> str { if is_so { "1" } else { "0" } }
+
+fn length_in(value: i64) -> i64 { std.num.clamp(value, 0 - MAX_LENGTH, MAX_LENGTH) }
+
+/// The nearest whole number that is at most `most` away from zero. 0 for what is no number.
+fn nearest(value: f64, most: f64) -> i64 {
+    if !std.f64.is_finite(value) { return 0 }
+    std.f64.round(std.f64.clamp(value, 0.0 - most, most)).to_i64()
+}
+
+/// A share as thousandths of a percent, from 0 to 100 percent.
+fn part_of_whole(share: f64) -> i64 { std.num.clamp(nearest(share * 100000.0, 1e9), 0, 100000) }
+
+/// An angle in radians, clockwise, as DrawingML counts it.
+fn turn_of(radians: f64) -> i64 { nearest(std.f64.rem_euclid(radians * 180.0 / std.f64.PI, 360.0) * 60000.0, 1e9) % FULL_TURN }
+
+/// An angle such as `45deg`. One without a unit counts tenths of a degree, as all programs write it, or is `per_unit` degrees.
+fn degrees_of(raw: str, per_unit: f64) -> f64 {
+    let text: view str = std.text.trim_view(raw)
+    let end = text.len()
+    while end > 0 && std.text.is_ascii_alpha(text.byte(end - 1)) { end -= 1 }
+    let value = odf.number(std.text.trim_view(text[..end])) ?? 0.0
+    let all = match text[end..] {
+        "deg" => value
+        "rad" => value * 180.0 / std.f64.PI
+        "grad" => value * 0.9
+        _ => value * per_unit
+    }
+    all % 360.0
+}
+
+const DIGITS: str = "0123456789ABCDEF"
+
+fn hex_of(c: drawing.Color) -> str {
+    let out = ""
+    for part in [c.r, c.g, c.b] {
+        let (high, low) = ((part / 16).to_u64(), (part % 16).to_u64())
+        out.push(DIGITS[high..high + 1])
+        out.push(DIGITS[low..low + 1])
+    }
+    out
+}
+
+/// A color with how much of it is seen, from 0 to 100000.
+fn color_xml(c: drawing.Color, alpha: i64) -> str {
+    if alpha >= 100000 { return "<a:srgbClr val=\"${hex_of(c)}\"/>" }
+    "<a:srgbClr val=\"${hex_of(c)}\"><a:alpha val=\"${std.num.max(alpha, 0)}\"/></a:srgbClr>"
+}
+
+fn solid_xml(c: drawing.Color, alpha: i64) -> str { "<a:solidFill>${color_xml(c, alpha)}</a:solidFill>" }
+
+const BLACK: drawing.Color = drawing.Color { r: 0, g: 0, b: 0 }
+const WHITE: drawing.Color = drawing.Color { r: 255, g: 255, b: 255 }
+
+/// Whether text without a color of its own is white on this one.
+fn is_dark(c: drawing.Color) -> bool { (c.b.to_u32() * 29 + c.g.to_u32() * 151 + c.r.to_u32() * 76) / 256 <= 62 }
+
+/// A color as a share of its strength.
+fn dimmed(c: drawing.Color, strength: f64) -> drawing.Color {
+    drawing.Color.rgb(dimmed_part(c.r, strength), dimmed_part(c.g, strength), dimmed_part(c.b, strength))
+}
+
+fn dimmed_part(v: u8, strength: f64) -> u8 { nearest(v.to_f64() * std.f64.clamp(strength, 0.0, 1.0), 255.0).to_u8() }
+
+/// The length that an attribute says, in the limits of a .pptx.
+fn length_of(own: odf.Attributes, name: str) -> Option<i64> { .Some(length_in(odf.emu(own.get(name)?)?)) }
+
+fn share_of(own: odf.Attributes, name: str) -> Option<f64> { odf.share(own.get(name)?) }
+
+fn color_of(own: odf.Attributes, name: str) -> Option<drawing.Color> { odf.color(own.get(name)?) }
+
+fn said(own: odf.Attributes, name: str) -> str { (own.get(name) ?? "").to_owned() }
+
+/// How much is seen of something with an opacity such as `50%`.
+fn opacity_of(own: odf.Attributes, name: str) -> i64 { part_of_whole(share_of(own, name) ?? 1.0) }

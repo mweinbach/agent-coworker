@@ -42,7 +42,7 @@ test "a file of another kind is named" {
         assert refusal(sample("macros.xlsb")?)? == "The file is an Excel workbook, not a presentation."
         assert refusal(office_file("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")?)? == "The file is a Word document, not a presentation."
         assert refusal(office_file("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")?)? == "The file is an Excel workbook, not a presentation."
-        assert refusal(zip_of([("mimetype", "application/vnd.oasis.opendocument.presentation"), ("content.xml", "<a/>")])?)? == OPEN_SLIDES
+        assert refusal(zip_of([("mimetype", "application/vnd.oasis.opendocument.presentation"), ("content.xml", "<a")])?)? == "The .odp file is damaged."
         assert refusal(zip_of([("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", "<a/>")])?)? == "The file is a text document, not a presentation."
         assert refusal(zip_of([("Index/Document.iwa", "x")])?)? == APPLE
         for own in [refusal(zip_of([("a.txt", "x")])?)?, refusal(b"PK not a zip")?] { assert own != "no error" && own.len() > 20 && own.ends_with(".") }

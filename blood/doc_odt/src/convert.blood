@@ -11,27 +11,26 @@ pub struct Converted {
     pub notes: Vec<str>,
 }
 
+/// What the type of the file ends with.
+priv const KIND: str = "opendocument.text"
 priv const MANIFEST: str = "META-INF/manifest.xml"
 
 fn damaged() -> doc_files.Error { doc_files.Error { message: "The .odt file is damaged." } }
 
-/// A part with text, or none when it isn't there or can't be read.
-fn part_text(mut archive: office_files.Archive, name: str) -> Option<str> { archive.read_text(name) catch { office_files.Error { .. } => .None } }
-
 /// The archive, when it holds an OpenDocument text. A flat file gets one.
 fn open(bytes: [u8]) -> Option<office_files.Archive> {
-    if !std.bytes.starts_with(bytes, b"PK") { return if is_flat(bytes) { unflatten(bytes) } else { .None } }
+    if !std.bytes.starts_with(bytes, b"PK") { return if odf.is_flat(bytes, KIND) { odf.unflatten(bytes, KIND) } else { .None } }
     let archive = office_files.Archive.open(bytes.to_vec(), .Document) catch { office_files.Error { .. } => return .None }
     if archive.contains("word/document.xml") { return .None }
-    if (part_text(mut archive, "mimetype") ?? "").contains("opendocument.text") { .Some(archive) } else { .None }
+    if (odf.part_text(mut archive, "mimetype") ?? "").contains("opendocument.text") { .Some(archive) } else { .None }
 }
 
 /// Whether a file is OpenDocument text, going by its contents.
-pub fn is_odt(bytes: [u8]) -> bool { is_flat(bytes) || open(bytes).is_some() }
+pub fn is_odt(bytes: [u8]) -> bool { odf.is_flat(bytes, KIND) || open(bytes).is_some() }
 
 /// The XML with the text.
 fn content_of(mut archive: office_files.Archive) -> str fails { doc_files.Error } {
-    if office_locks.is_locked_manifest(part_text(mut archive, MANIFEST) ?? "") { fail doc_files.Error { message: "$PASSWORD" } }
+    if office_locks.is_locked_manifest(odf.part_text(mut archive, MANIFEST) ?? "") { fail doc_files.Error { message: "$PASSWORD" } }
     let text = archive.read_text("content.xml") catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
     text ?? fail damaged()
 }
@@ -42,22 +41,14 @@ pub fn plain_text(bytes: [u8]) -> str fails { doc_files.Error } {
     plain_of(content_of(mut archive)?)?
 }
 
-/// OpenOffice writes the type of the document in front of equations.
-fn tree_of(move text: str) -> Option<office_files.Xml> {
-    let start = after_doctype(text)
-    if start > 0 { text = text[start..].clone() }
-    let tree = office_files.Xml.parse(move text, .Word) catch { office_files.Error { .. } => return .None }
-    .Some(move tree)
-}
-
 /// Looks through all of a file for what is needed before the text is read.
-fn look_through(f: Files, file: u64, mut fonts: FontNames, mut found: Found, mut formats: NoteFormats) {
+fn look_through(f: odf.Files, file: u64, mut fonts: FontNames, mut found: Found, mut formats: NoteFormats) {
     let x: view office_files.Xml = f.trees[file]
     let at: Option<office_files.NodeId> = .Some(x.root())
     while at is .Some(id) {
         at = x.next_inside(x.root(), id)
         if !x.is_element(id) { continue }
-        let node = Node { file, id }
+        let node = odf.Node { file, id }
         match x.local(id) {
             "font-face" => {
                 if f.attr(node, "name") is .Some(name) {
@@ -73,13 +64,13 @@ fn look_through(f: Files, file: u64, mut fonts: FontNames, mut found: Found, mut
     }
 }
 
-fn Found.add_region(mut found: Found, f: Files, node: Node) {
+fn Found.add_region(mut found: Found, f: odf.Files, node: odf.Node) {
     if found.regions.len() >= MAX_NAMES { return }
     let .Some(kind) = f.first(node) else { return }
     let .Some(id) = f.attr(node, "id") else { return }
     if f.name(kind) == "format-change" { return }
     let stamp = if f.child(kind, "change-info") is .Some(about) { stamp_of(f, about) } else { doc_files.wml.Stamp { author: "" } }
-    let deleted: Option<Node> = if f.name(kind) == "deletion" { .Some(kind) } else { .None }
+    let deleted: Option<odf.Node> = if f.name(kind) == "deletion" { .Some(kind) } else { .None }
     let _ = found.regions.insert(id, Region { stamp, deleted })
 }
 
@@ -91,7 +82,7 @@ struct NoteFormats {
     has_endnotes: bool = false
 }
 
-fn NoteFormats.add(mut n: NoteFormats, f: Files, node: Node) {
+fn NoteFormats.add(mut n: NoteFormats, f: odf.Files, node: odf.Node) {
     let raw = f.attr(node, "num-format") ?? ""
     let format: Option<str> = if raw.is_empty() { .None } else { .Some(number_format(raw)) }
     if f.attr_is(node, "note-class", "footnote") && !n.has_footnotes {
@@ -110,14 +101,14 @@ struct About { properties: doc_files.wml.Properties, tabs_from: TabsFrom }
 fn read_about(move tree: Option<office_files.Xml>) -> About {
     let out = About { properties: doc_files.wml.Properties {}, tabs_from: .Paragraph }
     let .Some(meta) = move tree else { return out }
-    let f = Files { trees: [move meta] }
+    let f = odf.Files { trees: [move meta] }
     let .Some(about) = f.child(f.root(0), "meta") else { return out }
     let author = f.text_in(about, "creator") ?? ""
     if author.is_empty() { author = f.text_in(about, "initial-creator") ?? "" }
     let keywords: Vec<str> = []
     let at = f.first(about)
     while at is .Some(node) {
-        if f.name(node) == "keyword" && keywords.len() < MAX_PIECES { keywords.push(f.text_of(node)) }
+        if f.name(node) == "keyword" && keywords.len() < odf.MAX_PIECES { keywords.push(f.text_of(node)) }
         at = f.next(node)
     }
     out.properties = doc_files.wml.Properties {
@@ -130,11 +121,11 @@ fn read_about(move tree: Option<office_files.Xml>) -> About {
 /// Reads an OpenDocument text. Fails for one that is damaged, has a password, or is too long.
 pub fn read(bytes: [u8]) -> Converted fails { doc_files.Error } {
     let .Some(archive) = open(bytes) else { fail damaged() }
-    let .Some(content) = tree_of(content_of(mut archive)?) else { fail damaged() }
-    let files = Files { trees: [move content] }
+    let .Some(content) = odf.tree_of(content_of(mut archive)?) else { fail damaged() }
+    let files = odf.Files { trees: [move content] }
     // A document without its styles still has its text.
-    if part_text(mut archive, "styles.xml") is .Some(text) { if tree_of(text) is .Some(shared) { files.trees.push(move shared) } }
-    let about = read_about(tree_of(part_text(mut archive, "meta.xml") ?? ""))
+    if odf.part_text(mut archive, "styles.xml") is .Some(text) { if odf.tree_of(text) is .Some(shared) { files.trees.push(move shared) } }
+    let about = read_about(odf.tree_of(odf.part_text(mut archive, "meta.xml") ?? ""))
 
     let fonts = FontNames { families: std.BTreeMap.new() }
     let found = Found { comment_ends: std.BTreeSet.new(), regions: std.BTreeMap.new() }
@@ -147,10 +138,10 @@ pub fn read(bytes: [u8]) -> Converted fails { doc_files.Error } {
     let pictures = Pictures { archive: move archive, media: doc_files.wml.Media.new(), known: std.BTreeMap.new() }
     let r = Reader { files, styles, pictures, masters, plan: Plan {}, found, story: doc_files.wml.Story.new(1000) }
     let bands = r.bands()
-    let body: Option<Node> = if r.files.child(r.files.root(0), "body") is .Some(holder) { r.files.child(holder, "text") } else { .None }
+    let body: Option<odf.Node> = if r.files.child(r.files.root(0), "body") is .Some(holder) { r.files.child(holder, "text") } else { .None }
     r.make_plan(body)
     let text = r.body(body)
-    if r.is_full { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    if r.styles.work.is_full { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
     let notes = doc_files.wml.left_out(r.skipped, r.has_objects)
     if r.has_deep_charts { notes.push("Charts with depth are flat now.") }
     if r.has_covered_text { notes.push("Text in table cells that are hidden behind a joined cell is left out.") }

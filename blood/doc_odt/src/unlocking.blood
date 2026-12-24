@@ -5,7 +5,7 @@ namespace doc_odt
 pub fn is_locked(bytes: [u8]) -> bool {
     if !std.bytes.starts_with(bytes, b"PK") { return false }
     let .Some(archive) = open(bytes) else { return false }
-    office_locks.is_locked_manifest(part_text(mut archive, MANIFEST) ?? "")
+    office_locks.is_locked_manifest(odf.part_text(mut archive, MANIFEST) ?? "")
 }
 
 /// The same file without its password. One that has none stays as it is.

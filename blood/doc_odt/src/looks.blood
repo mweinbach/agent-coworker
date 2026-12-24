@@ -22,7 +22,7 @@ struct Props {
 
 fn is_yes(value: str) -> bool { value == "true" || value == "always" }
 
-fn is_bold(value: str) -> bool { value == "bold" || (whole(value, 4294967295) ?? 0) >= 600 }
+fn is_bold(value: str) -> bool { value == "bold" || (odf.whole(value, 4294967295) ?? 0) >= 600 }
 
 fn break_kind(value: str) -> Break {
     match value {
@@ -67,7 +67,7 @@ fn font_family(raw: str) -> Option<str> {
 /// The fonts of a file, from the names that its styles use.
 struct FontNames { families: std.BTreeMap<str, str> }
 
-fn FontNames.font(f: FontNames, own: Attributes, name: str, family: str) -> Option<str> {
+fn FontNames.font(f: FontNames, own: odf.Attributes, name: str, family: str) -> Option<str> {
     if own.get(name) is .Some(n) { return .Some(f.families.get_cloned(n.to_owned()) ?? n.to_owned()) }
     font_family(own.get(family)?)
 }
@@ -76,14 +76,14 @@ fn shade_of(raw: Option<view str>) -> Option<doc_files.wml.Shade> { .Some(doc_fi
 
 fn flag_of(raw: Option<view str>) -> Option<bool> { .Some(is_yes(raw?)) }
 
-fn Props.read(f: Files, style: Node, fonts: FontNames) -> Props {
+fn Props.read(f: odf.Files, style: odf.Node, fonts: FontNames) -> Props {
     let out = Props {}
     let at = f.first(style)
     while at is .Some(part) {
         if f.name(part) == "text-properties" {
-            out.read_text(Attributes.of(f, part), fonts)
+            out.read_text(odf.Attributes.of(f, part), fonts)
         } else if f.name(part) == "paragraph-properties" {
-            out.read_para(Attributes.of(f, part))
+            out.read_para(odf.Attributes.of(f, part))
             if f.child(part, "tab-stops") is .Some(stops) { out.tabs = .Some(read_tabs(f, stops)) }
         }
         at = f.next(part)
@@ -91,7 +91,7 @@ fn Props.read(f: Files, style: Node, fonts: FontNames) -> Props {
     out
 }
 
-fn Props.read_text(mut p: Props, own: Attributes, fonts: FontNames) {
+fn Props.read_text(mut p: Props, own: odf.Attributes, fonts: FontNames) {
     if own.get("font-weight") is .Some(v) { p.chars.bold = .Some(is_bold(v)) }
     if own.get("font-weight-complex") is .Some(v) { p.chars.bold_complex = .Some(is_bold(v)) }
     if own.get("font-style") is .Some(v) { p.chars.italic = .Some(v != "normal") }
@@ -103,10 +103,10 @@ fn Props.read_text(mut p: Props, own: Attributes, fonts: FontNames) {
         complex: fonts.font(own, "font-name-complex", "font-family-complex"),
     }
     if own.get("font-size") is .Some(size) {
-        p.share = share(size)
-        p.chars.size = half_points(size)
+        p.share = odf.share(size)
+        p.chars.size = odf.half_points(size)
     }
-    if own.get("font-size-complex") is .Some(size) { p.chars.size_complex = half_points(size) }
+    if own.get("font-size-complex") is .Some(size) { p.chars.size_complex = odf.half_points(size) }
     p.read_lines(own)
     if own.get("text-position") is .Some(place) { p.chars.vertical = .Some(vertical(place)) }
     if own.get("color") is .Some(v) { p.chars.color = .Some(paint(v)) }
@@ -115,9 +115,9 @@ fn Props.read_text(mut p: Props, own: Attributes, fonts: FontNames) {
     if own.get("display") is .Some(v) { p.chars.hidden = .Some(v == "none") }
     if own.get("text-transform") is .Some(v) { p.chars.caps = .Some(v == "uppercase") }
     if own.get("font-variant") is .Some(v) { p.chars.small_caps = .Some(v == "small-caps") }
-    if own.get("letter-spacing") is .Some(v) { p.chars.spacing = .Some(twips(v) ?? 0) }
+    if own.get("letter-spacing") is .Some(v) { p.chars.spacing = .Some(odf.twips(v) ?? 0) }
     if own.get("text-scale") is .Some(v) {
-        if share(v) is .Some(s) { p.chars.scale = .Some(std.num.clamp(rounded(s * 100.0), 1, 600)) }
+        if odf.share(v) is .Some(s) { p.chars.scale = .Some(std.num.clamp(odf.rounded(s * 100.0), 1, 600)) }
     }
     if own.get("letter-kerning") is .Some(v) { p.chars.kern = .Some(if is_yes(v) { 1 } else { 0 }) }
     p.chars.outline = flag_of(own.get("text-outline"))
@@ -136,7 +136,7 @@ fn Props.read_text(mut p: Props, own: Attributes, fonts: FontNames) {
 }
 
 /// The lines under and through the text.
-fn Props.read_lines(mut p: Props, own: Attributes) {
+fn Props.read_lines(mut p: Props, own: odf.Attributes) {
     if own.get("text-underline-style") is .Some(style) {
         let width = own.get("text-underline-width") ?? ""
         let weight: Weight = if width == "bold" || width == "thick" { .Bold } else { .Usual }
@@ -160,13 +160,13 @@ fn vertical(place: str) -> str {
     }
     if up == "super" { return "superscript" }
     if up == "sub" { return "subscript" }
-    let by = share(up) ?? 0.0
+    let by = odf.share(up) ?? 0.0
     if by == 0.0 { "baseline" } else if by > 0.0 { "superscript" } else { "subscript" }
 }
 
 fn line_height(raw: str) -> doc_files.wml.LineHeight {
-    if share(raw) is .Some(by) { return doc_files.wml.LineHeight { value: rounded(by * 240.0), rule: "auto" } }
-    if twips(raw) is .Some(value) { return doc_files.wml.LineHeight { value, rule: "exact" } }
+    if odf.share(raw) is .Some(by) { return doc_files.wml.LineHeight { value: odf.rounded(by * 240.0), rule: "auto" } }
+    if odf.twips(raw) is .Some(value) { return doc_files.wml.LineHeight { value, rule: "exact" } }
     doc_files.wml.LineHeight { value: 240, rule: "auto" }
 }
 
@@ -181,7 +181,7 @@ fn alignment(raw: str) -> str {
 
 fn first_of(own: Option<i64>, other: Option<i64>) -> Option<i64> { if own.is_some() { own } else { other } }
 
-fn Props.read_para(mut p: Props, own: Attributes) {
+fn Props.read_para(mut p: Props, own: odf.Attributes) {
     let all = own.twips("margin")
     p.para.left = first_of(own.twips("margin-left"), all)
     p.para.right = first_of(own.twips("margin-right"), all)
@@ -197,7 +197,7 @@ fn Props.read_para(mut p: Props, own: Attributes) {
     if own.get("text-align") is .Some(v) { p.para.align = .Some(alignment(v)) }
     p.para.keep_lines = flag_of(own.get("keep-together"))
     p.para.keep_next = flag_of(own.get("keep-with-next"))
-    if own.either("widows", "orphans") is .Some(v) { p.para.widow_control = .Some((whole(v, 4294967295) ?? 0) > 1) }
+    if own.either("widows", "orphans") is .Some(v) { p.para.widow_control = .Some((odf.whole(v, 4294967295) ?? 0) > 1) }
     p.para.contextual = flag_of(own.get("contextual-spacing"))
     if own.get("number-lines") is .Some(v) { p.para.no_line_numbers = .Some(v == "false") }
     p.para.shade = shade_of(own.get("background-color"))
@@ -210,7 +210,7 @@ fn Props.read_para(mut p: Props, own: Attributes) {
     }
     if own.get("break-before") is .Some(v) { p.break_before = .Some(break_kind(v)) }
     if own.get("break-after") is .Some(v) { p.break_after = .Some(break_kind(v)) }
-    if own.get("page-number") is .Some(v) { p.page_number = whole(v, 4294967295) }
+    if own.get("page-number") is .Some(v) { p.page_number = odf.whole(v, 4294967295) }
     p.para.borders = doc_files.wml.Edges {
         top: para_edge(own, "border-top", "padding-top"),
         left: para_edge(own, "border-left", "padding-left"),
@@ -220,26 +220,26 @@ fn Props.read_para(mut p: Props, own: Attributes) {
 }
 
 /// The border on one side, with the room to the text.
-fn para_edge(own: Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
+fn para_edge(own: odf.Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
     let line = border(own.either(name, "border")?)
     line.space = if own.either(padding, "padding") is .Some(v) { border_space(v) ?? 0 } else { 0 }
     .Some(line)
 }
 
-fn read_tabs(f: Files, stops: Node) -> Vec<doc_files.wml.Tab> {
+fn read_tabs(f: odf.Files, stops: odf.Node) -> Vec<doc_files.wml.Tab> {
     let out: Vec<doc_files.wml.Tab> = []
     let at = f.first(stops)
     let count: u64 = 0
     while at is .Some(stop) {
         if count == MAX_TABS { break }
         count += 1
-        if read_tab(Attributes.of(f, stop)) is .Some(tab) { out.push(tab) }
+        if read_tab(odf.Attributes.of(f, stop)) is .Some(tab) { out.push(tab) }
         at = f.next(stop)
     }
     out
 }
 
-fn read_tab(own: Attributes) -> Option<doc_files.wml.Tab> {
+fn read_tab(own: odf.Attributes) -> Option<doc_files.wml.Tab> {
     let position = own.twips("position")?
     let align = match own.get("type") ?? "" {
         "center" => "center"
@@ -277,7 +277,7 @@ fn Props.fill_from(mut p: Props, under: Props) {
     if p.page_number.is_none() { p.page_number = under.page_number }
 }
 
-fn share_of_size(size: i64, by: f64) -> i64 { rounded(std.num.clamp(std.f64.round(size.to_f64() * by), 2.0, 3276.0)) }
+fn share_of_size(size: i64, by: f64) -> i64 { odf.rounded(std.num.clamp(std.f64.round(size.to_f64() * by), 2.0, 3276.0)) }
 
 /// What the tabs of a style are counted from.
 @derive(Copy, Eq)

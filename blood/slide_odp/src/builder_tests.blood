@@ -1,0 +1,45 @@
+/// Small presentations for the tests of this package.
+namespace slide_odp
+
+const TODAY: str = "7/25/2026"
+const SPACES: str = " xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:smil=\"urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0\" xmlns:anim=\"urn:oasis:names:tc:opendocument:xmlns:animation:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:math=\"http://www.w3.org/1998/Math/MathML\""
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } {
+    office_fixtures.bytes("interop/slide_odp/$name") catch { std.sys.IoError { .. } => fail error("There is no file $name.") }
+}
+
+/// A file as one XML document. `styles` are automatic styles, and `slides` what is in the presentation.
+fn flat(styles: str, slides: str) -> Vec<u8> { flat_with("", styles, "<style:master-page style:name=\"M\"/>", slides) }
+
+fn flat_with(shared: str, styles: str, masters: str, slides: str) -> Vec<u8> {
+    std.bytes.of_str("<?xml version=\"1.0\"?><office:document$SPACES office:mimetype=\"application/vnd.oasis.opendocument.presentation\"><office:styles>$shared</office:styles><office:automatic-styles>$styles</office:automatic-styles><office:master-styles>$masters</office:master-styles><office:body><office:presentation>$slides</office:presentation></office:body></office:document>")
+}
+
+/// One slide with these shapes.
+fn page(inner: str) -> str { "<draw:page draw:name=\"a\" draw:master-page-name=\"M\">$inner</draw:page>" }
+
+fn content_of(deck: slide_files.Deck, part: str) -> str {
+    if !deck.package.has(part) { return "" }
+    std.text.from_utf8_lossy(deck.package.read(part) catch { office_files.Error { .. } => return "" })
+}
+
+/// What the first slide of a file has, with these styles and shapes.
+fn slide_xml(styles: str, inner: str) -> str fails { office_files.Error } { content_of(convert(flat(styles, page(inner)), TODAY)?.deck, "ppt/slides/slide1.xml") }
+
+/// The pieces that a text doesn't have.
+fn missing(text: str, pieces: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for piece in pieces { if !text.contains(piece) { out.push(piece.clone()) } }
+    std.text.join(out, " and ")
+}
+
+fn count_in(text: str, piece: str) -> u64 { text.split(piece).len() - 1 }
+
+/// Converts a file and opens what it became. Says how long its first slide is, or what is wrong with it.
+fn outcome(bytes: [u8]) -> str {
+    let made = convert(bytes, TODAY) catch { office_files.Error { message } => return message }
+    let file = made.deck.save() catch { office_files.Error { message } => return "it can't be saved: $message" }
+    let _ = slide_files.Deck.open(move file) catch { office_files.Error { message } => return "it doesn't open: $message" }
+    let size = content_of(made.deck, "ppt/slides/slide1.xml").len()
+    if size < 3000 { "short" } else if size < 1000000 { "medium" } else { "long" }
+}

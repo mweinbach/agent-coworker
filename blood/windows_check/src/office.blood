@@ -19,6 +19,7 @@ priv fn check_office() needs { spreadsheet_files.FileTraits, std.sys.Clock, std.
     check_office_previews()
     check_slide_motion()
     check_slide_older()
+    check_slide_odp()
     check_drawing_text()
     check_drawing_math()
     check_drawing_charts()

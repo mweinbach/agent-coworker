@@ -1,0 +1,472 @@
+/// Shapes of all kinds, each with its text.
+namespace slide_odp
+
+/// What comes out for an element: the XML, and the box that it takes in its group.
+struct Shown { xml: str, box: Place }
+
+/// A shape on its way.
+struct Shape {
+    node: odf.Node
+    kind: str
+    id: u64
+    own: odf.Attributes
+    chain: Vec<u64>
+    slot: Option<u64> = .None
+    /// What a click does.
+    click: str = ""
+}
+
+const LOCKED: str = "<a:spLocks noGrp=\"1\"/>"
+const DECORATIVE: str = "<a:extLst><a:ext uri=\"{C183D7F6-B498-43B3-948B-1728B52AA6E4}\"><adec:decorative xmlns:adec=\"http://schemas.microsoft.com/office/drawing/2017/decorative\" val=\"1\"/></a:ext></a:extLst>"
+
+/// The name of the style of an element, and which kind it is.
+fn Writer.shape_style(w: Writer, node: odf.Node) -> (Family, str) {
+    for given in w.files.trees[node.file].attrs(node.id) {
+        if given.local() == "style-name" { return (if given.name.starts_with("presentation:") { .Slot } else { .Shape }, given.value.clone()) }
+    }
+    (.Shape, "")
+}
+
+/// The styles of a shape. Files exist whose placeholders and shapes use each other's.
+fn Writer.shape_chain(mut w: Writer, scope: Scope, node: odf.Node) -> Vec<u64> {
+    let (family, name) = w.shape_style(node)
+    if name.is_empty() { return [] }
+    let chain = w.chain(scope, family, name)
+    if chain.is_empty() { chain = w.chain(scope, if family == .Slot { .Shape } else { .Slot }, name) }
+    chain
+}
+
+/// `p:cNvPr` with the name, the description for people who can't see it, and the link.
+fn Writer.about(w: Writer, shape: Shape, usual: str) -> str {
+    let f: view odf.Files = w.files
+    let name = w.attr(shape.node, "name")
+    if name.is_empty() { name = "$usual ${shape.id}" }
+    let title = (f.text_in(shape.node, "title") ?? "").trim().clone()
+    let words = (f.text_in(shape.node, "desc") ?? "").trim().clone()
+    if words.is_empty() { words = std.mem.take(mut title) }
+    let out = "<p:cNvPr id=\"${shape.id}\" name=\"${escaped(name)}\""
+    if !words.is_empty() { out.push(" descr=\"${escaped(words)}\"") }
+    if f.attr_is(shape.node, "display", "none") || f.attr_is(shape.node, "display", "printer") { out.push(" hidden=\"1\"") }
+    if !title.is_empty() { out.push(" title=\"${escaped(title)}\"") }
+    let inside = shape.click.clone()
+    if f.attr_is(shape.node, "decorative", "true") || shape.own.is("decorative", "true") { inside.push(DECORATIVE) }
+    if inside.is_empty() { out.push("/>") } else { out.push(">$inside</p:cNvPr>") }
+    out
+}
+
+/// What the text of a shape with these styles starts from.
+fn Writer.stand(mut w: Writer, scope: Scope, chain: Vec<u64>, text_style: str) -> Stand {
+    let key = "${scope.place()}/${if chain.is_empty() { "" } else { std.text.show(chain[0]) }}/$text_style"
+    if w.known_stands.get_cloned(key) is .Some(at) { return w.stands[at].clone() }
+    let usual = w.usual_look()
+    let out = Stand { looks: [], list: w.list_of_styles(scope, chain) }
+    // The levels of an outline have a style each.
+    let family = if w.styles.common_name(chain) is .Some(name) { if name.ends_with("-outline1") { name[..name.len() - 1].clone() } else { "" } } else { "" }
+    let automatic: Vec<u64> = []
+    for at in chain { if w.styles.defs[at].scope != .Common { automatic.push(at) } }
+    for level in 0..LEVELS {
+        let look = usual
+        if family.is_empty() {
+            look = w.look_under(look, chain)
+        } else {
+            let own = w.chain(.Common, .Slot, "$family${level + 1}")
+            look = w.look_under(look, if own.is_empty() { chain } else { own })
+            if !own.is_empty() { look = w.look_under(look, automatic) }
+        }
+        if !text_style.is_empty() { look = w.look_named(look, scope, .Para, .Some(text_style.clone())) }
+        out.looks.push(look)
+    }
+    w.stands.push(out.clone())
+    let _ = w.known_stands.insert(key, w.stands.len() - 1)
+    out
+}
+
+/// The look of text without any style, from the defaults for shapes.
+fn Writer.usual_look(mut w: Writer) -> u64 {
+    if w.usual is .Some(look) { return look }
+    let look = w.looks.all[0].clone()
+    for family in [Family.Para, Family.Shape] {
+        if w.styles.defaults[family.place()] is .Some(node) { look.apply(Change.read(w.files, node, w.styles.fonts)) }
+    }
+    let at = w.looks.add(look)
+    w.usual = .Some(at)
+    at
+}
+
+/// What text gets from a stand when nobody says more: the base for shapes that take it over.
+fn Writer.base_of(w: Writer, stand: Stand) -> Base {
+    let out = Base { looks: stand.looks.clone(), marks: [], places: [], is_dark: stand.is_dark }
+    for level in 0..LEVELS {
+        let own: Option<ListLevel> = .None
+        if stand.list is .Some(list) { own = w.lists[list].levels[level].clone() }
+        let para: view Para = w.looks.all[stand.looks[level]].para
+        out.places.push(w.indents(para, own, own.is_some()))
+        out.marks.push(if own is .Some(level_of_list) { level_of_list.mark.clone() } else { Mark {} })
+    }
+    out
+}
+
+/// How the text sits in its shape.
+struct Box { kind: str, is_frame: bool = false, warp: str = "", turn: i64 = 0 }
+
+fn Writer.body_xml(mut w: Writer, own: odf.Attributes, box: Box) -> str {
+    let padding = own.get("padding")
+    let out = "<a:bodyPr"
+    let turn = box.turn % FULL_TURN
+    if turn != 0 { out.push(" rot=\"$turn\"") }
+    let mode = said(own, "writing-mode")
+    let way = match mode {
+        "tb-rl" | "tb" | "page" => if mode == "page" { "" } else { "eaVert" }
+        "tb-rl90" => "vert"
+        "bt-lr" => "vert270"
+        "tb-lr" => "mongolianVert"
+        _ => ""
+    }
+    if !way.is_empty() { out.push(" vert=\"$way\"") }
+    // Only custom shapes say with this whether lines are broken. For others it is what the default says, and means nothing.
+    let has_wrap = box.kind == "custom-shape" || w.is_from_powerpoint
+    let is_free = if has_wrap { own.is("wrap-option", "no-wrap") } else { own.is("auto-grow-width", "true") && way.is_empty() }
+    out.push(" wrap=\"${if is_free { "none" } else { "square" }}\"")
+    for (tag, name, usual) in [("lIns", "padding-left", USUAL_INSET), ("tIns", "padding-top", USUAL_SMALL_INSET), ("rIns", "padding-right", USUAL_INSET), ("bIns", "padding-bottom", USUAL_SMALL_INSET)] {
+        let value = odf.emu(own.get(name) ?? (padding ?? "")) ?? usual
+        out.push(" $tag=\"${std.num.clamp(value, 0, MAX_LENGTH)}\"")
+    }
+    if w.styles_columns(own) is .Some((count, gap)) { out.push(" numCol=\"$count\" spcCol=\"$gap\"") }
+    let anchor = match said(own, "textarea-vertical-align") {
+        "middle" => "ctr"
+        "bottom" => "b"
+        _ => "t"
+    }
+    out.push(" rtlCol=\"0\" anchor=\"$anchor\"")
+    if own.is("textarea-horizontal-align", "center") { out.push(" anchorCtr=\"1\"") }
+    let fit = said(own, "fit-to-size")
+    let shrinks = fit == "shrink-to-fit" || own.is("shrink-to-fit", "true")
+    let grows = if own.get("auto-grow-height") is .Some(value) { value == "true" } else { box.is_frame && !w.is_from_powerpoint }
+    if fit == "true" || fit == "all" || fit == "proportional" { w.note(.Stretched) }
+    let inside = if box.warp.is_empty() { "" } else { "<a:prstTxWarp prst=\"${box.warp}\"><a:avLst/></a:prstTxWarp>" }
+    if shrinks {
+        let more = ""
+        let scale = share_of(own, "fit-to-size-font-scale")
+        if scale.is_none() { scale = share_of(own, "shrink-to-fit-font-scale") }
+        if scale is .Some(by) { if by > 0.0 && by < 1.0 { more.push(" fontScale=\"${std.num.clamp(part_of_whole(by), 1000, 100000)}\"") } }
+        if share_of(own, "fit-to-size-spacing") is .Some(by) { if by > 0.0 && by < 1.0 { more.push(" lnSpcReduction=\"${part_of_whole(1.0 - by)}\"") } }
+        inside.push("<a:normAutofit$more/>")
+    } else if grows { inside.push("<a:spAutoFit/>") } else { inside.push("<a:noAutofit/>") }
+    "$out>$inside</a:bodyPr>"
+}
+
+/// The number of columns and the room between them.
+fn Writer.styles_columns(w: Writer, own: odf.Attributes) -> Option<(u64, i64)> {
+    let count = odf.whole(own.get("column-count")?, 16)?
+    if count < 2 { return .None }
+    .Some((count, std.num.clamp(length_of(own, "column-gap") ?? 0, 0, MAX_LENGTH)))
+}
+
+/// A shape with an equation has another one for programs that don't know them.
+fn with_other(xml: str, plain: str) -> str {
+    "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\">$xml</mc:Choice><mc:Fallback>$plain</mc:Fallback></mc:AlternateContent>"
+}
+
+/// Reads what all shapes have.
+fn Writer.shape(mut w: Writer, mut s: Sheet, node: odf.Node, click: str) -> Shape {
+    let chain = w.shape_chain(s.scope, node)
+    let (family, _) = w.shape_style(node)
+    let own = w.attributes(chain, family, "graphic-properties")
+    // The writing mode and the padding of some programs are with the paragraphs.
+    let para = w.attributes(chain, family, "paragraph-properties")
+    if own.get("writing-mode").is_none() { if para.get("writing-mode") is .Some(mode) { own.pairs.push(odf.Pair { name: "writing-mode", value: mode.to_owned() }) } }
+    if w.styles.part(w.files, chain, "columns") is .Some(columns) { own.add(w.files, columns) }
+    let id = w.id_of(mut s, node)
+    let does = w.click_of(mut s, node)
+    if w.files.attr(node, "protected").is_some() || own.get("protect").is_some() { if !own.is("protect", "none") && !own.is("protect", "") { w.note(.Protected) } }
+    Shape { node, kind: w.files.name(node).to_owned(), id, own, chain, click: if does.is_empty() { click.clone() } else { does } }
+}
+
+/// The text of a shape on ground of this color, over the text that the shape has anyway.
+fn Writer.shape_text(mut w: Writer, mut s: Sheet, shape: Shape, holder: odf.Node, ground: Option<bool>, base: Base) -> Written {
+    let stand = w.stand(s.scope, shape.chain, w.attr(shape.node, "text-style-name"))
+    stand.is_dark = ground ?? s.is_dark
+    let out = w.text(mut s, holder, s.scope, stand, base)
+    if out.has_text { let _ = s.texts.insert(shape.id, out.count) }
+    out
+}
+
+/// A shape with an outline, a fill and text.
+fn Writer.plain_shape(mut w: Writer, mut s: Sheet, shape: Shape) -> Option<Shown> {
+    let size = w.said_size(shape.node)
+    let kind = shape.kind
+    let (width, height) = (size.width ?? 0, size.height ?? 0)
+    let place = w.place_of(shape.node, width, height)
+    let geometry = Geometry { xml: "" }
+    let box = Box { kind: kind.clone() }
+    let is_open = false
+    if kind == "custom-shape" {
+        let own = w.files.child(shape.node, "enhanced-geometry")
+        geometry = w.custom_geometry(own, width, height)
+        if own is .Some(node) {
+            if w.files.attr_is(node, "mirror-horizontal", "true") { place.flips_across = !place.flips_across }
+            if w.files.attr_is(node, "mirror-vertical", "true") { place.flips_down = !place.flips_down }
+            if w.files.attr(node, "text-rotate-angle") is .Some(angle) { box.turn = turn_of(0.0 - degrees_of(angle, 1.0) * std.f64.PI / 180.0) }
+        }
+        // PowerPoint turns text upside down with its shape.
+        if place.flips_down { box.turn = (box.turn + FULL_TURN / 2) % FULL_TURN }
+        box.warp = geometry.warp.clone()
+    } else {
+        // Older programs give circles by their middle.
+        if (kind == "circle" || kind == "ellipse") && size.width.is_none() {
+            let rx = w.files.emu(shape.node, "rx") ?? (w.files.emu(shape.node, "r") ?? 0)
+            let ry = w.files.emu(shape.node, "ry") ?? rx
+            if rx > 0 && ry > 0 {
+                width = length_in(length_in(rx) * 2)
+                height = length_in(length_in(ry) * 2)
+                place = Place { x: length_in((w.files.emu(shape.node, "cx") ?? 0) - rx), y: length_in((w.files.emu(shape.node, "cy") ?? 0) - ry), width, height }
+            }
+        }
+        let outline = odf.outline_of(w.files, mut w.work, shape.node, kind, odf.Said { width: some_length(.Some(width)), height: some_length(.Some(height)) })
+        let .Some(found) = outline else { return .None }
+        geometry.xml = match found {
+            .Named(name) => preset_xml(name, [])
+            .Xml(xml) => xml.clone()
+        }
+        if kind == "rect" || kind == "caption" {
+            let radius = length_of(shape.own, "corner-radius") ?? (w.files.emu(shape.node, "corner-radius") ?? 0)
+            let short = std.num.min(width, height)
+            geometry.xml = if radius > 0 && short > 0 { preset_xml("roundRect", [("adj", std.num.clamp(nearest(radius.to_f64() / short.to_f64() * 100000.0, 1e9), 0, 50000))]) } else { preset_xml("rect", []) }
+        }
+        is_open = kind == "polyline" || (kind == "path" && !w.attr(shape.node, "d").contains("z") && !w.attr(shape.node, "d").contains("Z")) || w.files.attr_is(shape.node, "kind", "arc")
+    }
+    if width == 0 && height == 0 {
+        w.note(.Styles)
+        return .None
+    }
+    if kind == "caption" { geometry.xml = w.caption_xml(shape.node, width, height) }
+    .Some(w.finished_shape(mut s, shape, place, geometry, box, is_open))
+}
+
+/// A box with a line to a point.
+fn Writer.caption_xml(mut w: Writer, node: odf.Node, width: i64, height: i64) -> str {
+    w.note(.Captions)
+    let (wide, high) = (std.num.max(width, 1).to_f64(), std.num.max(height, 1).to_f64())
+    let x = std.f64.clamp((w.files.emu(node, "caption-point-x") ?? 0).to_f64() / wide, -100.0, 100.0)
+    let y = std.f64.clamp((w.files.emu(node, "caption-point-y") ?? 0).to_f64() / high, -100.0, 100.0)
+    // The line starts at the side that is nearest to the point.
+    let (from_x, from_y): (i64, i64) = if x < 0.0 { (0, 50000) } else if x > 1.0 { (100000, 50000) } else if y < 0.0 { (50000, 0) } else { (50000, 100000) }
+    preset_xml("borderCallout1", [("adj1", from_y), ("adj2", from_x), ("adj3", nearest(y * 100000.0, 1e9)), ("adj4", nearest(x * 100000.0, 1e9))])
+}
+
+/// Text that is drawn along an outline has the fill of its shape.
+fn Writer.bent_text(mut w: Writer, mut stand: Stand, color: Option<drawing.Color>) {
+    let .Some(own) = color else { return }
+    for look in mut stand.looks {
+        let made = w.looks.all[look].clone()
+        made.chars.ink = .Own(own)
+        look = w.looks.add(made)
+    }
+}
+
+fn Writer.finished_shape(mut w: Writer, mut s: Sheet, shape: Shape, place: Place, geometry: Geometry, box: Box, is_open: bool) -> Shown {
+    let own: view odf.Attributes = shape.own
+    let is_bent = !geometry.warp.is_empty()
+    let fill = if is_open { Fill {} } else { w.fill(s.part, s.scope, own, if box.is_frame { "none" } else { "solid" }, place.width, place.height) }
+    let line = w.line(s.scope, own, if box.is_frame { "none" } else { "solid" }, is_open)
+    let base = if shape.slot is .Some(slot) { s.slots[slot].base.clone() } else { s.plain.clone() }
+    let stand = w.stand(s.scope, shape.chain, w.attr(shape.node, "text-style-name"))
+    stand.is_dark = fill.is_dark ?? s.is_dark
+    if is_bent { w.bent_text(mut stand, fill.color) }
+    let holder = if box.is_frame { w.files.child(shape.node, "text-box") ?? shape.node } else { shape.node }
+    s.current = shape.id
+    let text = w.text(mut s, holder, s.scope, stand, base)
+    s.current = 0
+    if text.has_text || shape.slot.is_some() { let _ = s.texts.insert(shape.id, text.count) }
+
+    let (paint, stroke) = if is_bent { ("<a:noFill/>", "<a:ln><a:noFill/></a:ln>") } else { (fill.xml.clone(), line) }
+    let uses_ground = own.is("fill-use-slide-background", "true")
+    let looks = "$paint$stroke${effects(own)}"
+    let body = w.body_xml(own, box)
+    let slot = ""
+    let locks = if box.is_frame && shape.slot.is_none() { "<p:cNvSpPr txBox=\"1\"/>" } else { "<p:cNvSpPr/>" }
+    if shape.slot is .Some(at) {
+        slot = s.slots[at].xml()
+        locks = "<p:cNvSpPr>$LOCKED</p:cNvSpPr>"
+    }
+    let about = w.about(shape, if box.is_frame { "Text" } else { "Shape" })
+    let words = "<p:txBody>$body<a:lstStyle/>${text.xml}</p:txBody>"
+    let xml = "<p:sp${if uses_ground { " useBgFill=\"1\"" } else { "" }}><p:nvSpPr>$about$locks${if slot.is_empty() { "<p:nvPr/>" } else { "<p:nvPr>$slot</p:nvPr>" }}</p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${geometry.xml}$looks</p:spPr>$words</p:sp>"
+    Shown { xml, box: place.seen() }
+}
+
+/// Text in a box of its own over another shape that can't have text.
+fn Writer.text_over(mut w: Writer, mut s: Sheet, shape: Shape, place: Place, anchor: str) -> str {
+    let text = w.shape_text(mut s, shape, shape.node, .None, s.plain)
+    if !text.has_text { return "" }
+    let id = s.new_id()
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Text $id\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}<a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"$anchor\"><a:noAutofit/></a:bodyPr><a:lstStyle/>${text.xml}</p:txBody></p:sp>"
+}
+
+/// The shape and side that an end of a connector is glued to.
+fn Writer.glue(mut w: Writer, mut s: Sheet, node: odf.Node, end: str) -> str {
+    let .Some(name) = w.files.attr(node, "$end-shape") else { return "" }
+    let id = s.id_named(name)
+    let side = odf.whole(w.attr(node, "$end-glue-point"), 100000) ?? 100000
+    let .Some(index) = glue_side(side, w.round_shapes.contains(name)) else { return "" }
+    let _ = s.awaited.insert(id)
+    "<a:${if end == "start" { "st" } else { "end" }}Cxn id=\"$id\" idx=\"$index\"/>"
+}
+
+/// Lines, connectors and dimension lines.
+fn Writer.line_shape(mut w: Writer, mut s: Sheet, shape: Shape) -> Option<Shown> {
+    let node = shape.node
+    let kind = shape.kind
+    let ends: [f64; 4] = [0.0; 4]
+    let names = ["x1", "y1", "x2", "y2"]
+    for i in 0..4 { ends[i] = length_in(w.files.emu(node, names[i]) ?? 0).to_f64() }
+    let raw = w.attr(node, "transform")
+    if !raw.is_empty() {
+        let m = matrix_of(raw)
+        for i in [0u64, 2] {
+            let (x, y) = m.spot(ends[i], ends[i + 1])
+            ends[i] = x
+            ends[i + 1] = y
+        }
+    }
+    let most = MAX_LENGTH.to_f64()
+    let (x1, y1, x2, y2) = (nearest(ends[0], most), nearest(ends[1], most), nearest(ends[2], most), nearest(ends[3], most))
+    let place = box_of(x1, y1, x2, y2)
+    let geometry = preset_xml("line", [])
+    let glue = ""
+    if kind == "connector" {
+        glue = "${w.glue(mut s, node, "start")}${w.glue(mut s, node, "end")}"
+        let way = w.attr(node, "type")
+        if way != "line" {
+            let marks = odf.path_marks(w.attr(node, "d"))
+            w.work.add(marks.len())
+            if way != "curve" && way != "lines" && bend_of(marks) is .Some(name) {
+                geometry = name
+            } else if marks.len() >= 2 {
+                if bounds_of(marks) is .Some(bounds) {
+                    // The path counts in hundredths of a millimeter from anywhere, and starts where the connector does.
+                    let start = if marks[0] is .Move(spot) { spot } else { odf.Spot {} }
+                    let box = odf.ViewBox { x: bounds.x, y: bounds.y, width: std.num.max(bounds.width, 1.0), height: std.num.max(bounds.height, 1.0) }
+                    geometry = odf.drawn(mut w.work, marks, box, false)
+                    place = Place { x: length_in(x1 + nearest((bounds.x - start.x) * 360.0, most)), y: length_in(y1 + nearest((bounds.y - start.y) * 360.0, most)), width: nearest(bounds.width * 360.0, most), height: nearest(bounds.height * 360.0, most) }
+                }
+            } else {
+                let is_flat = place.width == 0 || place.height == 0
+                geometry = preset_xml(if is_flat || way == "lines" { "line" } else if way == "curve" { "curvedConnector3" } else { "bentConnector3" }, [])
+            }
+        }
+    }
+    if kind == "measure" { w.note(.Measures) }
+    let line = w.line(s.scope, shape.own, "solid", true)
+    let about = w.about(shape, if kind == "connector" { "Connector" } else { "Line" })
+    let xml = "<p:cxnSp><p:nvCxnSpPr>$about${if glue.is_empty() { "<p:cNvCxnSpPr/>" } else { "<p:cNvCxnSpPr>$glue</p:cNvCxnSpPr>" }}<p:nvPr/></p:nvCxnSpPr><p:spPr>${place.xml("a:xfrm")}$geometry$line${effects(shape.own)}</p:spPr></p:cxnSp>"
+    let box = place.seen()
+    // A line itself has no text in PowerPoint.
+    let room = Place { x: length_in(box.x - 360000), y: length_in(box.y + box.height / 2 - 360000), width: std.num.min(box.width + 720000, MAX_LENGTH), height: 720000 }
+    let words = w.text_over(mut s, shape, room, "ctr")
+    .Some(Shown { xml: "$xml$words", box: if words.is_empty() { box } else { box.with(room) } })
+}
+
+/// A path of straight lines that is one of the connectors of PowerPoint. None for others.
+fn bend_of(marks: Vec<odf.Drawn>) -> Option<str> {
+    let spots: Vec<odf.Spot> = []
+    for mark in marks {
+        match mark {
+            .Move(spot) | .Line(spot) => spots.push(spot)
+            _ => return .None
+        }
+        if spots.len() > 4 { return .None }
+    }
+    if spots.len() == 2 { return .Some(preset_xml("line", [])) }
+    if spots.len() < 3 { return .None }
+    if (spots[0].y - spots[1].y).abs() > 1.5 || (spots[1].x - spots[2].x).abs() > 1.5 { return .None }
+    if spots.len() == 3 { return .Some(preset_xml("bentConnector2", [])) }
+    if (spots[2].y - spots[3].y).abs() > 1.5 { return .None }
+    let wide = spots[3].x - spots[0].x
+    if wide.abs() < 1.0 { return .None }
+    .Some(preset_xml("bentConnector3", [("adj1", nearest((spots[1].x - spots[0].x) / wide * 100000.0, 2147483647.0))]))
+}
+
+/// The shapes in an element, one after the other, and the box around them.
+fn Writer.shapes(mut w: Writer, mut s: Sheet, parent: odf.Node, click: str, depth: u64) -> (str, Option<Place>) {
+    let out = ""
+    let box: Option<Place> = .None
+    let at = w.files.first(parent)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { break }
+        at = w.files.next(node)
+        if w.element(mut s, node, click, depth) is .Some(shown) {
+            out.push(shown.xml)
+            box = if box is .Some(before) { .Some(before.with(shown.box)) } else { .Some(shown.box) }
+        }
+    }
+    (out, box)
+}
+
+/// One element of a page. None for one that shows nothing.
+fn Writer.element(mut w: Writer, mut s: Sheet, node: odf.Node, click: str, depth: u64) -> Option<Shown> {
+    let kind = w.files.name(node).to_owned()
+    match kind {
+        "g" | "a" | "custom-shape" | "rect" | "ellipse" | "circle" | "polygon" | "polyline" | "path" | "regular-polygon" | "caption" => {}
+        "line" | "connector" | "measure" | "frame" | "control" | "scene" => {}
+        _ => return .None
+    }
+    if s.count >= slide_files.MAX_SHAPES {
+        w.note(.Shapes)
+        return .None
+    }
+    s.count += 1
+    if kind == "a" {
+        let to = w.link_to(mut s, w.attr(node, "href"), w.attr(node, "title")) ?? click
+        let (xml, box) = w.shapes(mut s, node, to, depth)
+        return if box is .Some(own) { .Some(Shown { xml, box: own }) } else { .None }
+    }
+    if kind == "g" {
+        if depth >= slide_files.MAX_GROUP_DEPTH {
+            w.note(.TooDeep)
+            return .None
+        }
+        let shape = w.shape(mut s, node, click)
+        let (xml, box) = w.shapes(mut s, node, "", depth + 1)
+        let .Some(own) = box else {
+            let _ = s.there.remove(shape.id)
+            return .None
+        }
+        let edges = "<a:off x=\"${own.x}\" y=\"${own.y}\"/><a:ext cx=\"${own.width}\" cy=\"${own.height}\"/><a:chOff x=\"${own.x}\" y=\"${own.y}\"/><a:chExt cx=\"${own.width}\" cy=\"${own.height}\"/>"
+        return .Some(Shown { xml: "<p:grpSp><p:nvGrpSpPr>${w.about(shape, "Group")}<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm>$edges</a:xfrm></p:grpSpPr>$xml</p:grpSp>", box: own })
+    }
+    if kind == "scene" {
+        w.note(.ThreeD)
+        return .None
+    }
+    let shape = w.shape(mut s, node, click)
+    let id = shape.id
+    let out = match kind {
+        "line" | "connector" | "measure" => w.line_shape(mut s, shape)
+        "frame" => w.frame(mut s, shape)
+        "control" => w.control(mut s, shape)
+        _ => w.plain_shape(mut s, shape)
+    }
+    if out.is_none() { let _ = s.there.remove(id) }
+    out
+}
+
+/// A button or field, which looks like one and does nothing.
+fn Writer.control(mut w: Writer, mut s: Sheet, shape: Shape) -> Option<Shown> {
+    w.note(.Controls)
+    let size = w.said_size(shape.node)
+    let place = w.place_of(shape.node, size.width?, size.height?)
+    let label = w.controls.get_cloned(w.attr(shape.node, "control")) ?? ""
+    let color = solid_xml(drawing.Color.rgb(225, 225, 225), 100000)
+    let edge = "<a:ln w=\"9525\">${solid_xml(drawing.Color.rgb(128, 128, 128), 100000)}</a:ln>"
+    let words = if label.is_empty() { "<a:p><a:endParaRPr sz=\"1200\"/></a:p>" } else { "<a:p><a:pPr algn=\"ctr\"/><a:r><a:rPr sz=\"1200\">${solid_xml(BLACK, 100000)}</a:rPr><a:t>${escaped(label)}</a:t></a:r></a:p>" }
+    .Some(Shown { xml: "<p:sp><p:nvSpPr>${w.about(shape, "Control")}<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}$color$edge</p:spPr><p:txBody><a:bodyPr lIns=\"36000\" tIns=\"0\" rIns=\"36000\" bIns=\"0\" anchor=\"ctr\"/><a:lstStyle/>$words</p:txBody></p:sp>", box: place.seen() })
+}
+
+test "connectors with right angles keep where they bend" {
+    assert (bend_of(odf.path_marks("M3000 3651h2250v1250")) ?? "").contains("bentConnector2")
+    assert (bend_of(odf.path_marks("M11026 4823h2399v5365h2401")) ?? "").contains("fmla=\"val 49979\"")
+    assert (bend_of(odf.path_marks("M10400 3750h3501v2000h-501")) ?? "").contains("fmla=\"val 116700\"")
+    assert bend_of(odf.path_marks("M2250 9000v-501h4251v3251h-501")).is_none()
+    assert bend_of(odf.path_marks("M0 0c1 1 2 2 3 3")).is_none()
+}

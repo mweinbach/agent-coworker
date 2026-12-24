@@ -46,7 +46,10 @@ test "an old file is never changed in place" {
         assert message_of(try check_edit_names("a/Show.PPS", .None)).contains("ends in .ppsx")
         assert message_of(try check_edit_names("a/Show.PPS", .Some("Show.ppsx"))) == "no error"
         assert message_of(try check_edit_names("a/Show.pptx", .Some("Show.pot"))).contains("ends in .potx")
-        assert message_of(try check_edit_names("a/Show.odp", .None)).contains("Presentations end in")
+        assert message_of(try check_edit_names("a/Show.odp", .None)) == "An OpenDocument .odp file cannot be changed in place. Pass 'output' with a name that ends in .pptx. The file stays as it is."
+        assert message_of(try check_edit_names("a/Show.otp", .None)).contains("ends in .potx")
+        assert message_of(try check_edit_names("a/Show.fodp", .Some("Show.pptx"))) == "no error"
+        assert message_of(try check_edit_names("a/Show.key", .None)).contains("Presentations end in")
         assert message_of(try check_in_place(old, "Show.pptx")).contains("stays as it is")
         let more = change(old, "Show.ppsx", "[{'op': 'duplicate_slide', 'slide': 1}]")?
         assert open(more.bytes, TODAY)?.slides.len() == open(old, TODAY)?.slides.len() + 1

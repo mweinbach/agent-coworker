@@ -1,0 +1,28 @@
+/// `slide_odp`: reads OpenDocument presentations (`.odp`, their templates `.otp`, and `.fodp` as one XML file), and makes new `.pptx`
+/// presentations of them. [[convert]] is the way in: it gives a deck, and sentences about what did not come along.
+/// [[convert_with]] can be stopped. [[unlock]] opens a file with its password, and all others say [[PASSWORD]] for one.
+///
+/// Rust reads none of these files, so there is nothing to compare with. What comes along: the size and background of pages, master
+/// pages as slide masters with a layout for each arrangement of placeholders, text with its styles, lists, fields and links, tables,
+/// pictures, shapes with their formulas, groups, lines and connectors, fills, shadows, charts, equations, sound and video, pages of
+/// notes, comments, hidden slides, transitions, animations, custom shows, how the show runs, and the title and author.
+///
+/// What is different in the new file, as PowerPoint has nothing for it or as OpenDocument means it in another way:
+/// - Colors and fonts are written out. OpenDocument has no themes that they could follow, so the new file has the usual one of Office.
+/// - A slide has only what differs from its layout, but placeholders always say their place, fill and line. OpenDocument gives them to
+///   the slide, and layouts have none.
+/// - PowerPoint writes a master page for each of its layouts into such files, and they stay as many masters.
+/// - All slides have the size of the first one. The automatic color of text is black or white, by what is behind it when that is known.
+/// - Date, footer and number stand on the slides that show them, with the text of the file. The page for handouts is left out.
+/// - Objects of other programs become their pictures. Charts and equations stay what they are.
+/// - Replies to comments are comments of their own. Sounds of transitions, animations and clicks are left out, and so is the pause
+///   between two rounds of an endless show.
+/// - Sound and video play as soon as their slide shows, unless an animation starts them. Commands of animations that pause or stop
+///   them are left out.
+/// - Bitmaps in a format that Office doesn't know become PNG. A picture as SVG comes with the one that the file has for older
+///   programs, or with a clear one, as PowerPoint wants two.
+///
+/// Files come from strangers. Repeats, depths, numbers of shapes, pictures and masters, and all sizes have limits, a budget of work
+/// stops what would take without end, nothing is read outside of the file, and links that run a script are left out. What is cut
+/// is in the notes.
+namespace slide_odp

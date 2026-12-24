@@ -1,4 +1,5 @@
-/// `presentations`: presentations of all formats: `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.ppt`, `.pps` and `.pot`.
+/// `presentations`: presentations of all formats: `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.ppt`, `.pps` and `.pot`,
+/// and of OpenDocument: `.odp`, `.otp` and `.fodp`.
 ///
 /// What the tools do with a file has one function each, which takes the bytes and gives the answer for the model:
 /// - `slides_read`: [[read_file]]
@@ -30,12 +31,13 @@
 /// and drawn alone, see [[DrawRequest]] and [[Slides.design_png]].
 ///
 /// Different from Rust on purpose:
-/// - A Word document, a workbook, a PDF, an `.odp` and a Keynote file get a sentence that says what they are.
+/// - OpenDocument presentations open like those of PowerPoint 97 to 2003: they are converted, a note tells of all that did not come
+///   along, and changes go to a new `.pptx`. Rust opens none.
+/// - A Word document, a workbook, a PDF and a Keynote file get a sentence that says what they are.
 /// - Files with a password open with it, and become a file without: `.pptx` and its relatives stay byte for byte what was locked,
-///   and `.ppt`, `.pps` and `.pot` are converted. One that Office locks by itself, because only changes need a password, opens
-///   without asking. Rust opens none of them. For an `.odp`, [[unlock]] only finds out whether the password is right, as nothing
-///   here reads what is inside. The password for opening a file has nothing to do with the one for changing it: [[unlock]] takes
-///   only the first, and [[EditOptions]] only the second.
+///   and older and OpenDocument ones are converted. One that Office locks by itself, because only changes need a password, opens
+///   without asking. Rust opens none of them. The password for opening a file has nothing to do with the one for changing it:
+///   [[unlock]] takes only the first, and [[EditOptions]] only the second.
 /// - A choice of slides that is empty counts as left out.
 /// - Whole numbers in JSON have no `.0`.
 /// - A PDF of some slides draws only those, so it has no remarks about the others.

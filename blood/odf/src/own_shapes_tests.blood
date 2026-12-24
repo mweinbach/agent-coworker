@@ -1,0 +1,46 @@
+namespace odf
+
+/// The outline of a shape of one by one inch, whose `draw:enhanced-geometry` has these attributes and formulas.
+fn shape_of(attributes: str, formulas: str) -> str fails { office_files.Error } {
+    let source = "<draw:enhanced-geometry xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" $attributes>$formulas</draw:enhanced-geometry>"
+    let f = Files { trees: [office_files.Xml.parse(source, .Word)?] }
+    let work = Work {}
+    own_shape(f, mut work, f.root(0), Said { width: .Some(914400), height: .Some(914400) }) ?? "none"
+}
+
+test "a shape with formulas, handles and an area for its text" {
+    let own = shape_of("svg:viewBox=\"0 0 21600 21600\" draw:modifiers=\"5400\" draw:text-areas=\"?half 0 21600 10800\" draw:enhanced-path=\"M ?half 0 L 21600 21600 0 21600 Z N\"", "<draw:equation draw:name=\"half\" draw:formula=\"$$0 *2\"/>")?
+    assert own.contains("<a:path w=\"21600\" h=\"21600\"><a:moveTo><a:pt x=\"10800\" y=\"0\"/></a:moveTo>")
+    assert own.contains("<a:gd name=\"l0\" fmla=\"*/ w 50000 100000\"/>") && own.contains("<a:gd name=\"b0\" fmla=\"*/ h 50000 100000\"/>")
+    assert own.contains("<a:rect l=\"l0\" t=\"t0\" r=\"r0\" b=\"b0\"/>")
+}
+
+test "parts of a shape without a fill or a line" {
+    let own = shape_of("svg:viewBox=\"0 0 2000 2000\" draw:enhanced-path=\"M 0 0 L 2000 0 2000 2000 Z S N M 0 0 L 2000 2000 F N\"", "")?
+    assert own.split("<a:path ").len() == 3
+    assert own.contains("h=\"2000\" stroke=\"0\">") && own.contains("h=\"2000\" fill=\"none\">")
+    // The whole shape is for the text when nothing else is said.
+    assert own.contains("<a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/>")
+}
+
+test "a shape that has no view box has the usual one" {
+    assert shape_of("draw:enhanced-path=\"M 0 0 L 21600 0 21600 21600 Z N\"", "")?.contains("<a:path w=\"21600\" h=\"21600\">")
+}
+
+test "an arc whose box is empty isn't drawn" {
+    let arc = "V 0 0 7200 7200 3600 0 0 3600"
+    let once = shape_of("draw:enhanced-path=\"M 3600 0 $arc L 21600 21600 Z N\"", "")?
+    assert once.contains("<a:cubicBezTo>")
+    // Office writes the arc for both ways around.
+    for empty in ["W 0 0 0 0 0 0 0 0", "W 0 0 7200 0 3600 0 0 3600", "A 5 0 5 7200 3600 0 0 3600"] {
+        assert shape_of("draw:enhanced-path=\"M 3600 0 $arc $empty L 21600 21600 Z N\"", "")? == once
+    }
+}
+
+test "what has no points is no shape" {
+    for path in ["", "N", "N N N", "Z", "M 0 0", "?", "x y z"] { assert shape_of("draw:enhanced-path=\"$path\"", "")? == "none" }
+    // Odd areas for the text count as none.
+    for area in ["0 0", "10 10 5 5", "0 0 1e300 1e300", "a b c d"] {
+        assert shape_of("draw:text-areas=\"$area\" draw:enhanced-path=\"M 0 0 L 21600 21600 0 21600 Z N\"", "")?.contains("<a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/>")
+    }
+}

@@ -14,12 +14,8 @@ struct Area { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0 }
 /// What a drawing shows, with its size.
 struct Content { shown: doc_files.wml.DrawingContent, width: i64, height: i64 }
 
-/// The width and height that an element says, if they are above zero.
-@derive(Copy)
-struct Said { width: Option<i64>, height: Option<i64> }
-
 /// A shape of the format under the name that newer documents have for it. Only the ones that Rust knows, as `sheet_ods` becomes
-/// the same workbooks. [[known_shape]] has all of them.
+/// the same workbooks. [[odf.known_shape]] has all of them.
 pub fn preset_of(name: str) -> str {
     match name {
         "round-rectangle" | "ooxml-roundRect" => "roundRect"
@@ -48,10 +44,13 @@ pub fn preset_of(name: str) -> str {
         "round-rectangular-callout" => "wedgeRoundRectCallout"
         _ => {
             if !name.starts_with("mso-spt") { return "rect" }
-            if whole(name[7..], 65535) is .Some(kind) { doc_files.wml.preset(kind) } else { "rect" }
+            if odf.whole(name[7..], 65535) is .Some(kind) { doc_files.wml.preset(kind) } else { "rect" }
         }
     }
 }
+
+/// What newer documents call a shape. See [[odf.known_shape]].
+pub fn known_shape(name: str) -> Option<str> { odf.known_shape(name) }
 
 /// How far a shape is turned, in radians counterclockwise around its top left corner, and where that corner goes in EMU.
 @derive(Copy, Eq, Show)
@@ -71,10 +70,10 @@ fn argument(raw: str, name: str) -> Option<str> {
 /// Reads `rotate(0.5) translate(1cm 2cm)`.
 pub fn transform(raw: str) -> Transform {
     let out = Transform {}
-    if argument(raw, "rotate") is .Some(turn) { out.turn = (number(std.text.trim_view(turn)) ?? 0.0) % 100.0 }
+    if argument(raw, "rotate") is .Some(turn) { out.turn = (odf.number(std.text.trim_view(turn)) ?? 0.0) % 100.0 }
     let count: u64 = 0
     for part in (argument(raw, "translate") ?? "").replace(",", " ").split(" ") {
-        if emu(part) is .Some(length) {
+        if odf.emu(part) is .Some(length) {
             if count == 0 { out.x = length } else { out.y = length }
             count += 1
             if count == 2 { break }
@@ -99,7 +98,7 @@ pub fn crop(clip: Option<str>, width: i64, height: i64) -> Crop {
     let inside = "${text[5..text.len() - 1]}".replace(",", " ")
     for part in inside.split(" ") {
         if part.is_empty() { continue }
-        cuts[count] = emu(part) ?? 0
+        cuts[count] = odf.emu(part) ?? 0
         count += 1
         if count == 4 { break }
     }
@@ -133,15 +132,22 @@ fn Pictures.get(mut p: Pictures, name: str) -> Option<Kept> {
     found
 }
 
+/// The picture that is written right in the document, as flat files have them.
+fn Reader.picture_inside(mut r: Reader, data: odf.Node) -> Option<Kept> {
+    let bytes = odf.picture_inside(r.files, mut r.styles.work, data)?
+    let size = office_files.image_size(bytes)
+    .Some(Kept { media: r.pictures.media.add(move bytes)?, size })
+}
+
 fn above_zero(length: Option<i64>) -> Option<i64> { if (length ?? 0) > 0 { length } else { .None } }
 
 /// Adds a drawing to the paragraph, or several for a group.
-fn Reader.drawing(mut r: Reader, node: Node, here: u64, nesting: u64) { r.shape(node, node, here, nesting) }
+fn Reader.drawing(mut r: Reader, node: odf.Node, here: u64, nesting: u64) { r.shape(node, node, here, nesting) }
 
 /// `holder` is the group around the shape, or the shape itself. It says where they go.
-fn Reader.shape(mut r: Reader, node: Node, holder: Node, here: u64, nesting: u64) {
+fn Reader.shape(mut r: Reader, node: odf.Node, holder: odf.Node, here: u64, nesting: u64) {
     r.check_nesting(nesting)
-    if r.is_full { return }
+    if r.styles.work.is_full { return }
     let kind = r.files.name(node).to_owned()
     if kind == "g" {
         let at = r.files.first(node)
@@ -158,12 +164,12 @@ fn Reader.shape(mut r: Reader, node: Node, holder: Node, here: u64, nesting: u64
         return
     }
     let trees = r.files.trees.len()
-    let object: Option<Node> = if kind == "frame" { r.open_object(node) } else { .None }
+    let object: Option<odf.Node> = if kind == "frame" { r.open_object(node) } else { .None }
     r.shown(node, holder, kind, object, here, nesting)
     r.close_objects(trees)
 }
 
-fn Reader.shown(mut r: Reader, node: Node, holder: Node, kind: str, object: Option<Node>, here: u64, nesting: u64) {
+fn Reader.shown(mut r: Reader, node: odf.Node, holder: odf.Node, kind: str, object: Option<odf.Node>, here: u64, nesting: u64) {
     if object is .Some(inside) { if r.write_equation(inside) { return } }
     let look = r.styles.attributes(r.files, r.scope, .Graphic, r.files.attr(node, "style-name"))
     let .Some(content) = r.content(node, kind, object, look, nesting) else {
@@ -200,12 +206,12 @@ fn Area.turn(mut a: Area, by: Transform) -> i64 {
     let x = a.width.to_f64() / 2.0
     let y = a.height.to_f64() / 2.0
     let (sin, cos) = std.f64.sin_cos(by.turn)
-    a.x = by.x + rounded(x * cos + y * sin - x)
-    a.y = by.y + rounded(y * cos - x * sin - y)
-    rounded((0.0 - by.turn) * (180.0 / std.f64.PI) * 60000.0)
+    a.x = by.x + odf.rounded(x * cos + y * sin - x)
+    a.y = by.y + odf.rounded(y * cos - x * sin - y)
+    odf.rounded((0.0 - by.turn) * (180.0 / std.f64.PI) * 60000.0)
 }
 
-fn Reader.has_text(r: Reader, node: Node) -> bool {
+fn Reader.has_text(r: Reader, node: odf.Node) -> bool {
     let at = r.files.first(node)
     while at is .Some(inside) {
         if r.files.name(inside) == "p" || r.files.name(inside) == "list" { return true }
@@ -217,12 +223,15 @@ fn Reader.has_text(r: Reader, node: Node) -> bool {
 fn is_line(kind: str) -> bool { kind == "line" || kind == "connector" || kind == "measure" }
 
 /// What a drawing shows. None for a picture that can't be read.
-fn Reader.content(mut r: Reader, node: Node, kind: str, object: Option<Node>, look: Attributes, nesting: u64) -> Option<Content> {
-    let said = Said { width: above_zero(r.files.emu(node, "width")), height: above_zero(r.files.emu(node, "height")) }
+fn Reader.content(mut r: Reader, node: odf.Node, kind: str, object: Option<odf.Node>, look: odf.Attributes, nesting: u64) -> Option<Content> {
+    let said = odf.Said { width: above_zero(r.files.emu(node, "width")), height: above_zero(r.files.emu(node, "height")) }
     if kind != "frame" {
         let shape = shape_look(look, if is_line(kind) || kind == "polyline" { .Line } else { .Area })
         if r.has_text(node) { shape.text = .Some(r.box_text(node, nesting)) }
-        shape.preset = r.outline_of(node, kind, said)?
+        shape.preset = match odf.outline_of(r.files, mut r.styles.work, node, kind, said)? {
+            .Named(name) => name
+            .Xml(xml) => r.sign_for(xml)
+        }
         return .Some(Content { shown: .Shape(shape), width: said.width ?? INCH, height: said.height ?? INCH })
     }
     if r.files.child(node, "text-box") is .Some(inside) {
@@ -243,7 +252,7 @@ fn Reader.content(mut r: Reader, node: Node, kind: str, object: Option<Node>, lo
     .Some(Content { shown: .Shape(shape), width, height: said.height ?? 3 * INCH })
 }
 
-fn Reader.box_text(mut r: Reader, node: Node, nesting: u64) -> str {
+fn Reader.box_text(mut r: Reader, node: odf.Node, nesting: u64) -> str {
     let saved = r.begin_inner()
     r.blocks(node, nesting + 1)
     let text = r.end_inner(move saved, nesting)
@@ -251,7 +260,7 @@ fn Reader.box_text(mut r: Reader, node: Node, nesting: u64) -> str {
 }
 
 /// The first picture of a frame that can be shown. The best one comes first.
-fn Reader.picture_in(mut r: Reader, node: Node, look: Attributes, said: Said) -> Option<Content> {
+fn Reader.picture_in(mut r: Reader, node: odf.Node, look: odf.Attributes, said: odf.Said) -> Option<Content> {
     let at = r.files.first(node)
     while at is .Some(image) {
         at = r.files.next(image)
@@ -279,7 +288,7 @@ fn Reader.picture_in(mut r: Reader, node: Node, look: Attributes, said: Said) ->
 }
 
 /// Where a drawing goes, or none for one in the line of text.
-fn Reader.anchor(mut r: Reader, holder: Node, node: Node, area: Area) -> Option<doc_files.wml.Anchor> {
+fn Reader.anchor(mut r: Reader, holder: odf.Node, node: odf.Node, area: Area) -> Option<doc_files.wml.Anchor> {
     let look = r.styles.attributes(r.files, r.scope, .Graphic, r.files.attr(holder, "style-name"))
     let kind = r.files.attr(holder, "anchor-type") ?? (look.get("anchor-type") ?? "").to_owned()
     if kind == "as-char" { return .None }
@@ -311,19 +320,19 @@ fn Reader.anchor(mut r: Reader, holder: Node, node: Node, area: Area) -> Option<
         },
         is_behind: wrap == "run-through" && look.is("run-through", "background"),
         distance: doc_files.wml.Sides {
-            top: look.length("margin-top", "margin", 0), left: look.length("margin-left", "margin", 0),
-            bottom: look.length("margin-bottom", "margin", 0), right: look.length("margin-right", "margin", 0),
+            top: length_of(look, "margin-top", "margin", 0), left: length_of(look, "margin-left", "margin", 0),
+            bottom: length_of(look, "margin-bottom", "margin", 0), right: length_of(look, "margin-right", "margin", 0),
         },
-        order: whole(r.files.attr(node, "z-index") ?? "", 4294967295) ?? 0,
+        order: odf.whole(r.files.attr(node, "z-index") ?? "", 4294967295) ?? 0,
     })
 }
 
 /// The length that the first of two attributes says that is there.
-fn Attributes.length(a: Attributes, name: str, other: str, usual: i64) -> i64 {
-    if a.either(name, other) is .Some(raw) { doc_odt.emu(raw) ?? usual } else { usual }
+fn length_of(a: odf.Attributes, name: str, other: str, usual: i64) -> i64 {
+    if a.either(name, other) is .Some(raw) { odf.emu(raw) ?? usual } else { usual }
 }
 
-fn horizontal_place(look: Attributes, x: i64) -> doc_files.wml.Place {
+fn horizontal_place(look: odf.Attributes, x: i64) -> doc_files.wml.Place {
     let from = match look.get("horizontal-rel") ?? "" {
         "page" => "page"
         "page-content" => "margin"
@@ -343,7 +352,7 @@ fn horizontal_place(look: Attributes, x: i64) -> doc_files.wml.Place {
     doc_files.wml.Place { from, position }
 }
 
-fn vertical_place(look: Attributes, y: i64) -> doc_files.wml.Place {
+fn vertical_place(look: odf.Attributes, y: i64) -> doc_files.wml.Place {
     let from = match look.get("vertical-rel") ?? "" {
         "page" => "page"
         "page-content" => "margin"
@@ -353,7 +362,7 @@ fn vertical_place(look: Attributes, y: i64) -> doc_files.wml.Place {
     vertical_place_from(look, from, y)
 }
 
-fn vertical_place_from(look: Attributes, from: str, y: i64) -> doc_files.wml.Place {
+fn vertical_place_from(look: odf.Attributes, from: str, y: i64) -> doc_files.wml.Place {
     let is_in_para = from == "paragraph"
     let position: doc_files.wml.Position = match look.get("vertical-pos") ?? "" {
         // Word counts from the top of a paragraph and has no other place in it.
@@ -365,14 +374,14 @@ fn vertical_place_from(look: Attributes, from: str, y: i64) -> doc_files.wml.Pla
     doc_files.wml.Place { from: from.clone(), position }
 }
 
-fn insets(look: Attributes) -> doc_files.wml.Sides {
+fn insets(look: odf.Attributes) -> doc_files.wml.Sides {
     doc_files.wml.Sides {
-        top: look.length("padding-top", "padding", 0), left: look.length("padding-left", "padding", 0),
-        bottom: look.length("padding-bottom", "padding", 0), right: look.length("padding-right", "padding", 0),
+        top: length_of(look, "padding-top", "padding", 0), left: length_of(look, "padding-left", "padding", 0),
+        bottom: length_of(look, "padding-bottom", "padding", 0), right: length_of(look, "padding-right", "padding", 0),
     }
 }
 
-fn text_place(look: Attributes) -> str {
+fn text_place(look: odf.Attributes) -> str {
     match look.either("textarea-vertical-align", "vertical-align") ?? "" {
         "middle" => "ctr"
         "bottom" => "b"
@@ -380,23 +389,23 @@ fn text_place(look: Attributes) -> str {
     }
 }
 
-fn Attributes.color(a: Attributes, name: str) -> Option<drawing.Color> { doc_odt.color(a.get(name)?) }
+fn color_of(a: odf.Attributes, name: str) -> Option<drawing.Color> { odf.color(a.get(name)?) }
 
-fn fill(look: Attributes) -> Option<drawing.Color> {
+fn fill(look: odf.Attributes) -> Option<drawing.Color> {
     match look.get("fill") ?? "" {
         "none" => .None
-        "solid" => look.color("fill-color")
+        "solid" => color_of(look, "fill-color")
         "gradient" => {
             // The colors run into each other, and the first one stands for them.
-            let own = look.color("fill-color")
-            if own.is_some() { own } else { look.color("start-color") }
+            let own = color_of(look, "fill-color")
+            if own.is_some() { own } else { color_of(look, "start-color") }
         }
-        _ => look.color("background-color")
+        _ => color_of(look, "background-color")
     }
 }
 
 /// The look of a text box, which has a border like a paragraph.
-fn frame_look(look: Attributes) -> doc_files.wml.Shape {
+fn frame_look(look: odf.Attributes) -> doc_files.wml.Shape {
     let out = doc_files.wml.Shape { fill: fill(look), insets: insets(look), align: text_place(look) }
     if look.either("border", "border-top") is .Some(raw) {
         let line = border(raw)
@@ -412,17 +421,17 @@ fn frame_look(look: Attributes) -> doc_files.wml.Shape {
 @derive(Copy, Eq)
 enum Outside { Line, Area }
 
-fn shape_look(look: Attributes, outside: Outside) -> doc_files.wml.Shape {
+fn shape_look(look: odf.Attributes, outside: Outside) -> doc_files.wml.Shape {
     let out = doc_files.wml.Shape { insets: insets(look), align: text_place(look) }
     let stroke = look.get("stroke") ?? "solid"
     if stroke != "none" {
-        let color = look.color("stroke-color") ?? drawing.Color.rgb(0, 0, 0)
-        out.line = .Some(doc_files.wml.Outline { color, width: std.num.max(look.length("stroke-width", "stroke-width", 0), THIN) })
+        let color = color_of(look, "stroke-color") ?? drawing.Color.rgb(0, 0, 0)
+        out.line = .Some(doc_files.wml.Outline { color, width: std.num.max(length_of(look, "stroke-width", "stroke-width", 0), THIN) })
     }
     if stroke == "dash" { out.dash = .Some("dash") }
     if outside == .Area && !look.is("fill", "none") {
         let own = fill(look)
-        out.fill = if own.is_some() { own } else { look.color("fill-color") }
+        out.fill = if own.is_some() { own } else { color_of(look, "fill-color") }
     }
     out
 }

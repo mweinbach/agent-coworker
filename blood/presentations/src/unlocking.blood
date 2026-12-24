@@ -2,24 +2,28 @@
 namespace presentations
 
 const NO_PASSWORD: str = "The new file has no password."
-/// No password helps with these, so this is no question for one.
-const LOCKED_SLIDES: str = "This is an OpenDocument presentation (.odp) with a password. Save it as a .pptx file without a password first to open it here."
 
 /// Whether a file could not be opened because it has a password, which [[unlock]] takes.
-pub fn Error.needs_password(e: Error) -> bool { e.message == slide_older.PASSWORD }
+pub fn Error.needs_password(e: Error) -> bool { e.message == slide_older.PASSWORD || e.message == slide_odp.PASSWORD }
 
 /// Whether the password for [[unlock]] was another one.
 pub fn Error.has_wrong_password(e: Error) -> bool { e.message == office_locks.WRONG_PASSWORD }
 
 /// Opens a file with its password, and gives a new one without it for all other functions here. What is in a newer file stays byte
-/// for byte as it is, with its macros and what the author restricted. An older one is converted as by [[convert_file]], and keeps its
-/// macros, so the new one is a `.pptm` when `slide_files.Deck.has_macros` says so. A note says that the password is gone, so nobody
-/// should write the new file over the old one without asking. A file that has no password is treated like the others.
+/// for byte as it is, with its macros and what the author restricted. One of an older or OpenDocument format is converted as by
+/// [[convert_file]]. An older one keeps its macros, so the new one is a `.pptm` when `slide_files.Deck.has_macros` says so. A note
+/// says that the password is gone, so nobody should write the new file over the old one without asking. A file that has no password
+/// is treated like the others.
 pub fn unlock(
     mut fonts: drawing_text.TextFonts, bytes: [u8], password: str, today: str, progress: office_files.Progress,
 ) -> Converted needs { drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
-    let made = if is_old(bytes) {
+    let made = if slide_odp.is_odp(bytes) {
+        let office_locks.Unlocked { bytes: inner, notes } = without_lock(bytes, .Some(password.clone()), progress)?
+        let own = open_other(inner, today, progress)?
+        for note in own.notes { notes.push(note.clone()) }
+        Converted { bytes: save(own.deck)?, notes }
+    } else if is_old(bytes) {
         let own = open_old(mut fonts, bytes, today, .Some(password.clone()), progress)?
         Converted { bytes: save(own.deck)?, notes: own.notes }
     } else {

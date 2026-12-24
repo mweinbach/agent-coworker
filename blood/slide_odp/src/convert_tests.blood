@@ -1,0 +1,128 @@
+/// What is in the new file, for a presentation as LibreOffice writes them and one as PowerPoint does.
+namespace slide_odp
+
+test "slides, masters and notes" {
+    provide { std.sys.Host } {
+        let bytes = fixture("areas.fodp")?
+        assert is_odp(bytes) && !is_locked(bytes)
+        let made = convert(bytes, TODAY)?
+        let deck = made.deck
+        assert deck.slides()?.len() == 4
+        let main = content_of(deck, "ppt/presentation.xml")
+        assert missing(main, ["<p:sldSz cx=\"10080000\" cy=\"5670000\"/>", "<p:notesSz cx=\"7560000\" cy=\"10692000\"/>", "name=\"Short\""]) == ""
+        let master = content_of(deck, "ppt/slideMasters/slideMaster1.xml")
+        assert missing(master, ["<a:gradFill", "type=\"title\"", "type=\"body\"", "type=\"dt\"", "type=\"ftr\"", "type=\"sldNum\"", "sz=\"4400\" b=\"1\"", "<a:srgbClr val=\"204A87\"/>"]) == ""
+        let first = content_of(deck, "ppt/slides/slide1.xml")
+        assert missing(first, ["The first slide", "type=\"subTitle\"", "b=\"1\" i=\"1\" u=\"sng\"", "<a:srgbClr val=\"C9211E\"/>", "baseline=\"", "lang=\"de-DE\"", "31 January", "Our footer", "type=\"slidenum\""]) == ""
+        assert deck.speaker_notes("ppt/slides/slide1.xml") == "Say hello.\nThen wait."
+        assert content_of(deck, "ppt/comments/comment1.xml").contains("dt=\"2026-01-31T12:34:56.000\"") && content_of(deck, "ppt/commentAuthors.xml").contains("name=\"Cleo Example\" initials=\"CE\"")
+        assert missing(content_of(deck, "docProps/core.xml"), ["<dc:title>Areas &amp; more</dc:title>", "<dc:creator>Ann Example</dc:creator>", "<cp:keywords>one, two</cp:keywords>", "2026-02-01T08:30:15Z"]) == ""
+        assert content_of(deck, "ppt/presProps.xml").contains("loop=\"1\"")
+        assert made.notes == [Remark.Hatches.text(), Remark.LinkedMedia.text(), Remark.Scripts.text(), Remark.Shows.text()]
+    }
+}
+
+test "lists, fields, links and tabs" {
+    provide { std.sys.Host } {
+        let deck = convert(fixture("areas.fodp")?, TODAY)?.deck
+        let own = content_of(deck, "ppt/slides/slide2.xml")
+        assert own.contains("show=\"0\"") && own.contains("showMasterSp=\"0\"")
+        assert missing(own, ["type=\"arabicPeriod\" startAt=\"3\"", "type=\"alphaLcParenR\"", "lvl=\"1\"", "rtl=\"1\"", "<a:tab pos=\"1800000\" algn=\"r\"/>", "<a:spcPct val=\"150000\"/>", "two   gaps", "type=\"slidenum\"", TODAY]) == ""
+        assert count_in(own, "<a:hlinkClick ") == 2 && own.contains("ppaction://hlinksldjump")
+        let links = content_of(deck, "ppt/slides/_rels/slide2.xml.rels")
+        assert links.contains("https://example.com/a?b=1&amp;c=2") && !links.contains("javascript")
+    }
+}
+
+test "transitions and animations" {
+    provide { std.sys.Host } {
+        let deck = convert(fixture("areas.fodp")?, TODAY)?.deck
+        assert content_of(deck, "ppt/slides/slide1.xml").contains("<p:fade/>")
+        let own = content_of(deck, "ppt/slides/slide2.xml")
+        assert missing(own, ["advTm=\"7000\"", "<p:push dir=\"", "presetID=\"10\" presetClass=\"entr\"", "<p:pRg st=\"0\" end=\"0\"/>", "<p:pRg st=\"1\" end=\"1\"/>", "presetID=\"1\" presetClass=\"exit\"", "<p:animRot by=\"21600000\">", "nodeType=\"afterEffect\"", "build=\"p\""]) == ""
+        // Slides without any have none.
+        assert !content_of(deck, "ppt/slides/slide3.xml").contains("<p:timing>")
+    }
+}
+
+test "shapes, lines and pictures" {
+    provide { std.sys.Host } {
+        let own = content_of(convert(fixture("areas.fodp")?, TODAY)?.deck, "ppt/slides/slide3.xml")
+        assert missing(own, ["name=\"A &amp; B\" descr=\"A red box\" title=\"Red\"", "ppaction://hlinkshowjump?jump=nextslide", "path=\"circle\"", "<a:outerShdw", "<a:pattFill prst=\"wdUpDiag\">", "<a:alpha val=\"40000\"/>", "<p:grpSp>", "rot=\"18900000\"", "<a:alphaModFix amt=\"50000\"/>", "type=\"triangle\""]) == ""
+        // One end of a connector let go of a shape that is missing.
+        assert count_in(own, "<a:stCxn ") == 1 && count_in(own, "<a:endCxn ") == 1
+        // The crop is half of the four by three points of the picture's size at 96 dots per inch.
+        assert own.contains("<a:srcRect r=\"")
+        // The formulas of shapes are worked out.
+        assert missing(own, ["<a:prstGeom prst=\"rightArrow\">", "<a:pt x=\"100000\" y=\"0\"/></a:lnTo><a:lnTo><a:pt x=\"100000\" y=\"50000\"/>"]) == ""
+    }
+}
+
+test "tables, charts, equations and films" {
+    provide { std.sys.Host } {
+        let deck = convert(fixture("areas.fodp")?, TODAY)?.deck
+        let own = content_of(deck, "ppt/slides/slide4.xml")
+        assert missing(own, ["firstRow=\"1\" bandRow=\"1\"", "<a:gridCol w=\"2880000\"/>", "gridSpan=\"2\"", "hMerge=\"1\"", "rowSpan=\"2\"", "vMerge=\"1\"", "<a:srgbClr val=\"DDDDDD\"/>", "<a14:m ", "<m:sSup>", "<mc:Fallback>", "<a:videoFile r:link="]) == ""
+        let chart = content_of(deck, "ppt/charts/chart1.xml")
+        assert missing(chart, ["<c:barChart>", "Fruit", "Apples", "<c:v>5</c:v>"]) == ""
+        assert deck.package.has("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+    }
+}
+
+test "a file of PowerPoint" {
+    provide { std.sys.Host } {
+        let bytes = fixture("powerpoint.odp")?
+        assert is_odp(bytes)
+        let made = convert(bytes, TODAY)?
+        assert made.notes == []
+        let own = content_of(made.deck, "ppt/slides/slide2.xml")
+        assert missing(own, ["Points", "name=\"Rounded 3\"", "Two colors", "Head", "<a:srgbClr val=\"C00000\"/>"]) == ""
+        // PowerPoint says the margin of lists with the paragraph and again with the list, and each arc for both ways around.
+        assert missing(own, ["marL=\"685800\"", "<a:moveTo><a:pt x=\"0\" y=\"152403\"/></a:moveTo>"]) == ""
+        assert !own.contains("<a:pt x=\"0\" y=\"0\"/>") && count_in(own, "<a:cubicBezTo>") == 1
+        assert made.deck.speaker_notes("ppt/slides/slide2.xml") == "Said aloud"
+        assert content_of(made.deck, "ppt/slides/slide1.xml").contains("<p:wipe")
+        assert made.deck.slides()?.len() == 2 && made.deck.package.has("ppt/slideMasters/slideMaster2.xml")
+    }
+}
+
+test "a file with a password" {
+    provide { std.sys.Host } {
+        let bytes = fixture("locked.odp")?
+        assert is_odp(bytes) && is_locked(bytes) && outcome(bytes) == PASSWORD
+        let progress = office_files.Progress.new()
+        assert (try unlock(bytes, .Some("Grüße 2"), progress)).err() is .Some(e) && e.message == office_locks.WRONG_PASSWORD
+        assert (try unlock(bytes, .None, progress)).is_err()
+        let open = unlock(bytes, .Some("Grüße 1"), progress) catch { office_locks.Error { message } => fail error(message) }
+        let made = convert(open.bytes, TODAY)?
+        assert content_of(made.deck, "ppt/slides/slide1.xml").contains("A locked slide") && made.deck.package.has("ppt/media/image1.png")
+        assert !is_locked(open.bytes)
+    }
+}
+
+test "the automatic color of text can be read on every ground" {
+    let auto = "<style:style style:name=\"T\" style:family=\"text\"><style:text-properties style:use-window-font-color=\"true\" fo:color=\"#ff0000\" loext:opacity=\"0%\" xmlns:loext=\"urn:x\"/></style:style>"
+    let own = "$auto<style:style style:name=\"D\" style:family=\"graphic\"><style:graphic-properties draw:fill=\"solid\" draw:fill-color=\"#000060\"/></style:style>"
+    let shape = "<draw:rect draw:style-name=\"D\" svg:width=\"5cm\" svg:height=\"2cm\" svg:x=\"1cm\" svg:y=\"1cm\"><text:p><text:span text:style-name=\"T\">x</text:span></text:p></draw:rect>"
+    let dark = slide_xml(own, shape)?
+    assert dark.contains("<a:srgbClr val=\"FFFFFF\"/>") && !dark.contains("FF0000") && !dark.contains("<a:alpha")
+    let light = slide_xml(own.replace("#000060", "#ffffc0"), shape)?
+    assert !light.contains("<a:srgbClr val=\"FFFFFF\"/>") && !light.contains("<a:alpha")
+}
+
+test "what isn't a presentation" {
+    let text = std.text.from_utf8_lossy(flat("", page("")))
+    assert outcome(std.bytes.of_str(text)) == "short"
+    for other in [text.replace("opendocument.presentation", "opendocument.text"), text.replace("office:presentation>", "office:text>"), "", "PK", "<a/>"] {
+        assert (try convert(std.bytes.of_str(other), TODAY)).is_err()
+    }
+    assert !is_odp(std.bytes.of_str(text.replace("opendocument.presentation", "opendocument.text"))) && !is_odp(b"PK") && !is_odp([])
+}
+
+test "work can be stopped" {
+    provide { std.sys.Host } {
+        let progress = office_files.Progress.new()
+        progress.stop()
+        assert (try convert_with(fixture("areas.fodp")?, TODAY, progress)).err() is .Some(e) && e.message == office_files.STOPPED
+    }
+}

@@ -1,0 +1,62 @@
+/// How the presentation is shown: in a window or not, over and over, and only some of the slides.
+namespace slide_odp
+
+const MAX_SHOWS: u64 = 1000
+const MAX_SHOW_SLIDES: u64 = 100000
+
+/// A show with only some of the slides, by their parts.
+struct CustomShow { name: str, slides: Vec<str> = [] }
+
+fn Writer.custom_shows(mut w: Writer, settings: Option<odf.Node>) -> Vec<CustomShow> {
+    let out: Vec<CustomShow> = []
+    let .Some(all) = settings else { return out }
+    let left = MAX_SHOW_SLIDES
+    let at = w.files.first(all)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) || out.len() == MAX_SHOWS { break }
+        at = w.files.next(node)
+        if w.files.name(node) != "show" { continue }
+        let show = CustomShow { name: w.attr(node, "name") }
+        for name in w.attr(node, "pages").split(",") {
+            if name.trim().is_empty() { continue }
+            if left == 0 { break }
+            left -= 1
+            if w.slides.get_cloned(name.trim()) is .Some(part) { show.slides.push(part) } else { w.note(.Shows) }
+        }
+        // PowerPoint has no show without slides.
+        if show.slides.is_empty() { w.note(.Shows) } else { out.push(show) }
+    }
+    out
+}
+
+/// `links` has the link to each slide by its part.
+fn shows_xml(shows: Vec<CustomShow>, links: std.BTreeMap<str, str>) -> str {
+    if shows.is_empty() { return "" }
+    let out = "<p:custShowLst>"
+    for i in 0..shows.len() {
+        out.push("<p:custShow name=\"${escaped(shows[i].name)}\" id=\"$i\"><p:sldLst>")
+        for slide in shows[i].slides { if links.get_cloned(slide) is .Some(link) { out.push("<p:sld r:id=\"$link\"/>") } }
+        out.push("</p:sldLst></p:custShow>")
+    }
+    out.push("</p:custShowLst>")
+    out
+}
+
+fn Writer.write_settings(mut w: Writer, settings: Option<odf.Node>, shows: Vec<CustomShow>, slides: u64) fails { office_files.Error } {
+    let .Some(own) = settings else { return }
+    let f: view odf.Files = w.files
+    let attrs = text_if(f.attr_is(own, "endless", "true"), " loop=\"1\"")
+    attrs.push(" showNarration=\"1\"")
+    attrs.push(text_if(f.attr_is(own, "animations", "disabled"), " showAnimation=\"0\""))
+    attrs.push(text_if(f.attr_is(own, "force-manual", "true"), " useTimings=\"0\""))
+    let kind = if f.attr_is(own, "full-screen", "false") { "<p:browse/>" } else { "<p:present/>" }
+    let which = "<p:sldAll/>"
+    let name = w.attr(own, "show")
+    for i in 0..shows.len() { if !name.is_empty() && shows[i].name == name { which = "<p:custShow id=\"$i\"/>" } }
+    if w.slides.get_cloned(w.attr(own, "start-page")) is .Some(part) {
+        for i in 2..slides + 1 { if slide_part(i) == part { which = "<p:sldRg st=\"$i\" end=\"$slides\"/>" } }
+    }
+    let part = "ppt/presProps.xml"
+    w.parts.add(part, "$PRESENTATION.presProps+xml", "<p:presentationPr ${slide_files.XMLNS}><p:showPr$attrs>$kind$which</p:showPr></p:presentationPr>")?
+    let _ = w.parts.relate(MAIN, "presProps", part)
+}

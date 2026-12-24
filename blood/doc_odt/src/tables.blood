@@ -23,10 +23,10 @@ struct Cover {
 
 /// A row, with how often it is there.
 @derive(Copy)
-struct RowUse { node: Node, is_header: bool, times: u64 }
+struct RowUse { node: odf.Node, is_header: bool, times: u64 }
 
 @derive(Copy)
-struct ColumnUse { node: Node, times: u64 }
+struct ColumnUse { node: odf.Node, times: u64 }
 
 /// A table while its cells are read.
 struct Grid {
@@ -52,7 +52,7 @@ struct Grid {
 enum Repeats { Yes, No }
 
 /// Collects columns and rows, which can be in groups.
-fn Reader.collect(mut r: Reader, node: Node, repeats: Repeats, depth: u64, mut out: Grid) {
+fn Reader.collect(mut r: Reader, node: odf.Node, repeats: Repeats, depth: u64, mut out: Grid) {
     if depth > MAX_GROUPS { return }
     let at = r.files.first(node)
     while at is .Some(part) {
@@ -75,19 +75,19 @@ fn Reader.collect(mut r: Reader, node: Node, repeats: Repeats, depth: u64, mut o
     }
 }
 
-fn cell_edge(own: Attributes, name: str) -> Option<doc_files.wml.Border> {
+fn cell_edge(own: odf.Attributes, name: str) -> Option<doc_files.wml.Border> {
     let line = border(own.either(name, "border")?)
     if line == doc_files.wml.Border.none() { .None } else { .Some(line) }
 }
 
 /// Word leaves more room than this between text and border when nobody says something.
-fn cell_padding(own: Attributes, name: str) -> Option<i64> { .Some(if own.either(name, "padding") is .Some(v) { twips(v) ?? 0 } else { 0 }) }
+fn cell_padding(own: odf.Attributes, name: str) -> Option<i64> { .Some(if own.either(name, "padding") is .Some(v) { odf.twips(v) ?? 0 } else { 0 }) }
 
 /// A background, unless it is none.
-fn visible_shade(own: Attributes) -> Option<doc_files.wml.Shade> { .Some(doc_files.wml.Shade.solid(.Color(color(own.get("background-color")?)?))) }
+fn visible_shade(own: odf.Attributes) -> Option<doc_files.wml.Shade> { .Some(doc_files.wml.Shade.solid(.Color(odf.color(own.get("background-color")?)?))) }
 
 /// How a cell looks, from the attributes of its style.
-fn cell_look(own: Attributes, below: Option<doc_files.wml.Shade>) -> doc_files.wml.Cell {
+fn cell_look(own: odf.Attributes, below: Option<doc_files.wml.Shade>) -> doc_files.wml.Cell {
     let shade = visible_shade(own)
     doc_files.wml.Cell {
         borders: doc_files.wml.Edges {
@@ -114,13 +114,13 @@ fn cell_look(own: Attributes, below: Option<doc_files.wml.Shade>) -> doc_files.w
 }
 
 /// The width of each column. They fill the width of the table, whatever they say.
-fn Reader.find_widths(mut r: Reader, table: Attributes, mut grid: Grid) {
+fn Reader.find_widths(mut r: Reader, table: odf.Attributes, mut grid: Grid) {
     let sum: i64 = 0
     let is_sized = true
     for column in grid.columns {
         let own = r.styles.attributes(r.files, r.scope, .Column, r.files.attr(column.node, "style-name"))
         if own.get("column-width").is_none() { is_sized = false }
-        let share: Option<i64> = if own.get("rel-column-width") is .Some(raw) { .Some((relative(raw, 9223372036854775807) ?? 1).to_i64()) } else { .None }
+        let share: Option<i64> = if own.get("rel-column-width") is .Some(raw) { .Some((odf.relative(raw, 9223372036854775807) ?? 1).to_i64()) } else { .None }
         let width = std.num.clamp(first_of(own.twips("column-width"), share) ?? 1, 1, 1000000)
         for _ in 0..column.times {
             grid.widths.push(width)
@@ -135,7 +135,7 @@ fn Reader.find_widths(mut r: Reader, table: Attributes, mut grid: Grid) {
     for width in mut grid.widths { width = width * whole / sum }
 }
 
-fn Reader.table(mut r: Reader, node: Node, nesting: u64) {
+fn Reader.table(mut r: Reader, node: odf.Node, nesting: u64) {
     let own = r.styles.attributes(r.files, r.scope, .Table, r.files.attr(node, "style-name"))
     let grid = Grid { shade: visible_shade(own) }
     r.collect(node, .No, 0, mut grid)
@@ -150,7 +150,7 @@ fn Reader.table(mut r: Reader, node: Node, nesting: u64) {
     if !rows.is_empty() { r.story.end_table(r.depth) }
     r.depth += 1
     for row in rows {
-        if r.is_full { break }
+        if r.styles.work.is_full { break }
         let look = r.row_look(row, base)
         for _ in 0..row.times {
             if !r.step(row.node) { break }
@@ -193,7 +193,7 @@ fn Grid.width(g: Grid, at: u64) -> i64 { if at < g.widths.len() { g.widths[at] }
 /// Whether another cell covers this column, in this row or from one above.
 fn Grid.is_covered(g: Grid, at: u64) -> bool { g.across.count > 0 || (at < g.covers.len() && g.covers[at].count > 0) }
 
-fn Reader.cells(mut r: Reader, row: Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
+fn Reader.cells(mut r: Reader, row: odf.Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
     grid.across = Cover {}
     let next = r.files.first(row)
     while next is .Some(node) {
@@ -204,7 +204,7 @@ fn Reader.cells(mut r: Reader, row: Node, mut grid: Grid, mut out: doc_files.wml
         for _ in 0..r.files.count(node, "number-columns-repeated", MAX_COLUMNS) {
             // Not every program writes the cells that are covered.
             while !is_cover && out.cells.len() < MAX_COLUMNS && grid.is_covered(out.cells.len()) { r.covered(mut grid, mut out, nesting) }
-            if out.cells.len() >= MAX_COLUMNS || r.is_full { return }
+            if out.cells.len() >= MAX_COLUMNS || r.styles.work.is_full { return }
             if is_cover && !r.has_covered_text { r.has_covered_text = r.has_words(node) }
             if is_cover { r.covered(mut grid, mut out, nesting) } else { r.cell(node, mut grid, mut out, nesting) }
         }
@@ -213,7 +213,7 @@ fn Reader.cells(mut r: Reader, row: Node, mut grid: Grid, mut out: doc_files.wml
     while out.cells.len() < grid.widths.len() && grid.is_covered(out.cells.len()) { r.covered(mut grid, mut out, nesting) }
 }
 
-fn Reader.cell(mut r: Reader, node: Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
+fn Reader.cell(mut r: Reader, node: odf.Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
     let at = out.cells.len()
     let columns = r.files.count(node, "number-columns-spanned", MAX_COLUMNS - at)
     let rows = r.files.count(node, "number-rows-spanned", MAX_ROWS)
@@ -240,7 +240,7 @@ fn Reader.cell(mut r: Reader, node: Node, mut grid: Grid, mut out: doc_files.wml
     r.story.end_cell(r.depth)
 }
 
-fn Reader.has_words(r: Reader, node: Node) -> bool { r.files.first(node).is_some() && !r.files.text_of(node).trim().is_empty() }
+fn Reader.has_words(r: Reader, node: odf.Node) -> bool { r.files.first(node).is_some() && !r.files.text_of(node).trim().is_empty() }
 
 /// A cell that another one covers.
 fn Reader.covered(mut r: Reader, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {

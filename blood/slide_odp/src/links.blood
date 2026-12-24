@@ -1,0 +1,146 @@
+/// Links and what a click does.
+namespace slide_odp
+
+const MAX_ADDRESS: u64 = 4096
+
+/// An address that every reader accepts, or none for one that nobody should follow.
+fn address_of(raw: str) -> Option<str> {
+    let target = raw.trim().clone()
+    if target.is_empty() || target.len() > MAX_ADDRESS { return .None }
+    // What is beside the presentation is one folder up for the files in it.
+    if target.starts_with("../") { target = target[3..].clone() }
+    let out = ""
+    for c in target.chars() {
+        if c == ' ' {
+            out.push("%20")
+        } else if c < 0x80 && "\"<>\\^`{|}".contains(std.text.from_scalar(c)) {
+            out.push("%${hex_of(drawing.Color.rgb(c.to_u8(), 0, 0))[0..2]}")
+        } else if c >= 0x20 && !(c >= 0x7f && c <= 0x9f) { out.push(std.text.from_scalar(c)) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Whether a link runs something instead of leading somewhere.
+fn is_script(raw: str) -> bool {
+    let start = std.text.ascii_lower_str(raw.trim().clone())
+    for name in ["javascript:", "vbscript:", "vnd.sun.star.script:", "macro:", "data:", "service:", "slot:", ".uno:"] { if start.starts_with(name) { return true } }
+    false
+}
+
+/// The slide that a link such as `#Slide 2` leads to.
+fn Writer.slide_named(w: Writer, raw: str) -> Option<str> {
+    let name = raw.clone()
+    // LibreOffice adds what kind of thing it is.
+    for end in ["|page", "|slide"] { if name.ends_with(end) { name = name[..name.len() - end.len()].clone() } }
+    if w.slides.get_cloned(name) is .Some(part) { return .Some(part) }
+    if w.slides.get_cloned(plain_address(name)) is .Some(part) { return .Some(part) }
+    .None
+}
+
+/// An address without its `%20` and the like.
+fn plain_address(raw: str) -> str {
+    let b: [u8] = raw
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len {
+        if b[at] == '%' && at + 2 < b.len + 0 && at + 3 <= b.len {
+            let (high, low) = (hex_digit(b[at + 1]), hex_digit(b[at + 2]))
+            if high < 16 && low < 16 {
+                out.push(high * 16 + low)
+                at += 3
+                continue
+            }
+        }
+        out.push(b[at])
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+fn click_xml(id: str, action: str, tip: str) -> str {
+    "<a:hlinkClick r:id=\"$id\"${if action.is_empty() { "" } else { " action=\"$action\"" }}${if tip.is_empty() { "" } else { " tooltip=\"${escaped(tip)}\"" }}/>"
+}
+
+/// The `a:hlinkClick` of a link. None when it leads nowhere.
+fn Writer.link_to(mut w: Writer, mut s: Sheet, raw: str, tip: str) -> Option<str> {
+    let target = raw.trim().clone()
+    if target.is_empty() { return .None }
+    if is_script(target) {
+        w.note(.Scripts)
+        return .None
+    }
+    if target.starts_with("#") {
+        let .Some(part) = w.slide_named(target[1..]) else {
+            // Links to a shape on a slide lead to nothing here.
+            if s.ids.contains(target[1..].clone()) || target.len() == 1 { return .None }
+            w.note(.Actions)
+            return .None
+        }
+        return .Some(w.slide_link(s.part, part, tip))
+    }
+    let url = address_of(target)?
+    .Some(click_xml(w.parts.relate_outside(s.part, "hyperlink", url), "", tip))
+}
+
+fn Writer.slide_link(mut w: Writer, owner: str, part: str, tip: str) -> str {
+    click_xml(w.parts.relate(owner, "slide", part), "ppaction://hlinksldjump", tip)
+}
+
+fn jump_xml(where: str) -> str { click_xml("", "ppaction://hlinkshowjump?jump=$where", "") }
+
+/// What a click on a shape does, from its event listeners or from a link around it.
+fn Writer.click_of(mut w: Writer, mut s: Sheet, node: odf.Node) -> str {
+    let .Some(all) = w.files.child(node, "event-listeners") else { return "" }
+    let at = w.files.first(all)
+    while at is .Some(event) {
+        if !w.work.step(w.files, event) { break }
+        at = w.files.next(event)
+        if w.attr(event, "event-name") != "dom:click" { continue }
+        if w.files.name(event) == "event-listener" && w.files.attr(event, "action").is_none() {
+            w.note(.Scripts)
+            continue
+        }
+        if w.files.child(event, "sound").is_some() { w.note(.Sounds) }
+        let href = w.attr(event, "href")
+        let found: Option<str> = match w.attr(event, "action") {
+            "none" | "" => .None
+            "next-page" => .Some(jump_xml("nextslide"))
+            "previous-page" => .Some(jump_xml("previousslide"))
+            "first-page" => .Some(jump_xml("firstslide"))
+            "last-page" => .Some(jump_xml("lastslide"))
+            "last-visited-page" => .Some(jump_xml("lastslideviewed"))
+            "stop" => .Some(jump_xml("endshow"))
+            "show" => w.link_to(mut s, href, "")
+            "execute" => {
+                w.note(.Programs)
+                .None
+            }
+            "sound" => {
+                w.note(.Sounds)
+                .None
+            }
+            _ => {
+                w.note(.Actions)
+                .None
+            }
+        }
+        if found is .Some(xml) { return xml.clone() }
+    }
+    ""
+}
+
+test "addresses are what every program accepts" {
+    assert address_of(" http://example.com/a b ") == .Some("http://example.com/a%20b")
+    assert address_of("../other file.odp") == .Some("other%20file.odp")
+    assert address_of("http://example.com/<\"é\x07") == .Some("http://example.com/%3C%22é")
+    assert address_of(" ").is_none()
+    assert is_script(" JavaScript:alert(1)") && !is_script("https://example.com/javascript:")
+    assert plain_address("Slide%202%") == "Slide 2%"
+}

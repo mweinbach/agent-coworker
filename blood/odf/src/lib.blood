@@ -1,0 +1,10 @@
+/// `odf`: what the readers of OpenDocument files (`doc_odt`, `slide_odp`) have in common.
+///
+/// - [[Files]] holds the XML files as trees, and a [[Node]] is a place in one. [[Work]] counts what reading costs, so that a
+///   small file can't keep it busy for hours. Everything that goes through a file takes both.
+/// - [[is_flat]] and [[unflatten]] are for files that are one XML file, and [[picture_inside]] for the pictures in them.
+/// - [[points]], [[emu]], [[share]], [[color]] and others read values.
+/// - [[outline_of]] gives the outline of a shape, by its name in newer documents or drawn point by point, with the formulas of
+///   shapes that people made themselves. [[own_shape]] keeps more of those: their parts without fill or line and the area for text.
+/// - [[equation]] turns MathML into Office Math, and [[chart_of]] a chart into one of Office with a workbook.
+namespace odf

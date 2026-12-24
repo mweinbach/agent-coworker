@@ -16,7 +16,7 @@ priv const VARIANTS: [str; 3] = ["", "-left", "-first"]
 priv const KINDS: [doc_files.wml.BandKind; 2] = [.Header, .Footer]
 
 /// The headers or the footers of a page style: for all pages, the left ones, and the first one.
-struct Bands { nodes: Vec<Option<Node>>, places: Vec<Option<u64>> }
+struct Bands { nodes: Vec<Option<odf.Node>>, places: Vec<Option<u64>> }
 
 /// A page style.
 struct Master {
@@ -46,15 +46,15 @@ struct Masters {
 struct Columns { count: u64 = 1, gap: i64 = 720, has_line: bool = false, uneven: Vec<doc_files.wml.Column> = [] }
 
 /// The share of the width that a column has.
-fn column_share(f: Files, part: Node) -> f64 { (relative(f.attr(part, "rel-width") ?? "", 4294967295) ?? 1).to_f64() }
+fn column_share(f: odf.Files, part: odf.Node) -> f64 { (odf.relative(f.attr(part, "rel-width") ?? "", 4294967295) ?? 1).to_f64() }
 
-fn column_indent(f: Files, part: Node, name: str) -> i64 { twips(f.attr(part, name) ?? "") ?? 0 }
+fn column_indent(f: odf.Files, part: odf.Node, name: str) -> i64 { odf.twips(f.attr(part, name) ?? "") ?? 0 }
 
 /// Reads the columns inside of the properties of a page or section.
-fn Columns.read(f: Files, properties: Node, width: i64) -> Columns {
+fn Columns.read(f: odf.Files, properties: odf.Node, width: i64) -> Columns {
     let .Some(node) = f.child(properties, "columns") else { return Columns {} }
     let count = f.count(node, "column-count", MAX_PAGE_COLUMNS)
-    let parts: Vec<Node> = []
+    let parts: Vec<odf.Node> = []
     let shares = 0.0
     let at = f.first(node)
     while at is .Some(part) {
@@ -77,7 +77,7 @@ fn Columns.read(f: Files, properties: Node, width: i64) -> Columns {
     // Rounding makes a difference of a few twentieths of a point.
     let is_even = true
     for c in uneven { if (c.width - uneven[0].width).abs() >= 30 { is_even = false } }
-    let gap = twips(f.attr(node, "column-gap") ?? "")
+    let gap = odf.twips(f.attr(node, "column-gap") ?? "")
     if gap.is_none() && !uneven.is_empty() { gap = .Some(uneven[0].space) }
     if is_even { uneven = [] }
     Columns { count, gap: gap ?? 0, has_line: f.child(node, "column-sep").is_some(), uneven }
@@ -90,7 +90,7 @@ fn Columns.apply(c: Columns, mut page: doc_files.wml.Section) {
     page.uneven = c.uneven.clone()
 }
 
-fn page_edge(own: Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
+fn page_edge(own: odf.Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
     let line = border(own.either(name, "border")?)
     if line.style == "nil" { return .None }
     line.space = if own.either(padding, "padding") is .Some(v) { border_space(v) ?? 0 } else { 0 }
@@ -98,26 +98,26 @@ fn page_edge(own: Attributes, name: str, padding: str) -> Option<doc_files.wml.B
 }
 
 /// The size of a page, if it is one that Word takes.
-fn page_size(own: Attributes, name: str, usual: i64) -> i64 {
+fn page_size(own: odf.Attributes, name: str, usual: i64) -> i64 {
     let size = own.twips(name) ?? 0
     if size >= 1440 && size <= 31680 { size } else { usual }
 }
 
-fn page_margin(own: Attributes, name: str) -> i64 { std.num.max(first_of(own.twips(name), own.twips("margin")) ?? USUAL_MARGIN, 0) }
+fn page_margin(own: odf.Attributes, name: str) -> i64 { std.num.max(first_of(own.twips(name), own.twips("margin")) ?? USUAL_MARGIN, 0) }
 
 /// How high the header or footer of a page is, with the room to the text.
-fn band_height(f: Files, layout: Node, style: str, gap: str) -> i64 {
+fn band_height(f: odf.Files, layout: odf.Node, style: str, gap: str) -> i64 {
     let .Some(holder) = f.child(layout, style) else { return 0 }
     let .Some(node) = f.child(holder, "header-footer-properties") else { return 0 }
-    let own = Attributes.of(f, node)
+    let own = odf.Attributes.of(f, node)
     std.num.max(first_of(own.twips("height"), own.twips("min-height")) ?? 0, LINE) + (own.twips(gap) ?? 0)
 }
 
 /// The size, margins, and so on of a page style.
-fn read_page(f: Files, layout: Node) -> doc_files.wml.Section {
+fn read_page(f: odf.Files, layout: odf.Node) -> doc_files.wml.Section {
     let out = doc_files.wml.Section {}
     let .Some(node) = f.child(layout, "page-layout-properties") else { return out }
-    let own = Attributes.of(f, node)
+    let own = odf.Attributes.of(f, node)
     out.width = page_size(own, "page-width", out.width)
     out.height = page_size(own, "page-height", out.height)
     out.is_landscape = own.is("print-orientation", "landscape")
@@ -146,7 +146,7 @@ fn read_page(f: Files, layout: Node) -> doc_files.wml.Section {
 /// The width of the text on a page.
 fn room_on(page: doc_files.wml.Section) -> i64 { page.width - page.margins.left - page.margins.right }
 
-fn read_bands(f: Files, master: Node, kind: str) -> Bands {
+fn read_bands(f: odf.Files, master: odf.Node, kind: str) -> Bands {
     let out = Bands { nodes: [], places: [.None, .None, .None] }
     for variant in VARIANTS {
         let found = f.child(master, "$kind$variant")
@@ -159,11 +159,11 @@ fn read_bands(f: Files, master: Node, kind: str) -> Bands {
 fn Masters.none() -> Masters { Masters { all: [], known: std.BTreeMap.new() } }
 
 /// Reads the page styles in the file with the common styles.
-fn Masters.read(f: Files) -> Masters {
+fn Masters.read(f: odf.Files) -> Masters {
     let out = Masters.none()
     if f.trees.len() < 2 { return out }
-    let layouts: std.BTreeMap<str, Node> = std.BTreeMap.new()
-    let nodes: Vec<Node> = []
+    let layouts: std.BTreeMap<str, odf.Node> = std.BTreeMap.new()
+    let nodes: Vec<odf.Node> = []
     let group = f.first(f.root(1))
     while group is .Some(g) {
         let holds_masters = f.name(g) == "master-styles"
@@ -179,7 +179,7 @@ fn Masters.read(f: Files) -> Masters {
         group = f.next(g)
     }
     for node in nodes {
-        let layout: Option<Node> = if f.attr(node, "page-layout-name") is .Some(name) { layouts.get_cloned(name) } else { .None }
+        let layout: Option<odf.Node> = if f.attr(node, "page-layout-name") is .Some(name) { layouts.get_cloned(name) } else { .None }
         let name = f.attr(node, "name") ?? ""
         let master = Master {
             name: name.clone(), next: f.attr(node, "next-style-name"),

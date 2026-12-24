@@ -1,0 +1,325 @@
+/// Master pages with their designs, and the layouts that slides make of them.
+namespace slide_odp
+
+const COLOR_MAP: str = "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>"
+const KEEP_MAP: str = "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
+/// The colors of a new presentation of PowerPoint, for files without colors of their own.
+const USUAL_COLORS: [str; 12] = ["000000", "FFFFFF", "44546A", "E7E6E6", "4472C4", "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47", "0563C1", "954F72"]
+const COLOR_NAMES: [str; 12] = ["dark1", "light1", "dark2", "light2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hyperlink", "followed-hyperlink"]
+
+/// A line at the bottom of slides that the master has, such as the date.
+struct FooterFrame { kind: SlotKind, node: odf.Node, place: Place, base: Base }
+
+struct MasterPage {
+    node: Option<odf.Node>
+    name: str
+    part: str
+    is_dark: bool = false
+    title: Base
+    body: Base
+    subtitle: Option<Base> = .None
+    title_node: Option<odf.Node> = .None
+    body_node: Option<odf.Node> = .None
+    subtitle_node: Option<odf.Node> = .None
+    footers: Vec<FooterFrame> = []
+    layouts: Vec<Layout> = []
+    /// The XML before and after the list of layouts, which are known at the end.
+    head: str = ""
+    tail: str = ""
+}
+
+struct Layout { key: str, part: str, slots: Vec<Slot> }
+
+/// The kind of placeholder that a class of the master stands for in the styles, such as `Default-title`.
+fn Writer.named_stand(mut w: Writer, master: str, end: str) -> Stand {
+    let chain = w.chain(.Common, .Slot, "$master-$end")
+    w.stand(.Masters, chain, "")
+}
+
+/// The stand of a frame of a master. PowerPoint writes how each level looks into the text of the frame.
+fn Writer.frame_stand(mut w: Writer, node: odf.Node) -> Stand {
+    let chain = w.shape_chain(.Masters, node)
+    let out = w.stand(.Masters, chain, w.attr(node, "text-style-name"))
+    if !w.is_from_powerpoint { return out }
+    let .Some(box) = w.files.child(node, "text-box") else { return out }
+    let list = ListStyle.none()
+    let has_list = false
+    let seen: Vec<bool> = Vec.filled(LEVELS, false)
+    w.levels_in(box, 0, .None, mut out, mut list, mut has_list, mut seen)
+    // Levels that the text doesn't show look like the ones above them.
+    for level in 1..LEVELS {
+        if !seen[level] && seen[level - 1] {
+            out.looks[level] = out.looks[level - 1]
+            list.levels[level] = list.levels[level - 1].clone()
+            seen[level] = true
+        }
+    }
+    if has_list {
+        w.lists.push(list)
+        out.list = .Some(w.lists.len() - 1)
+    }
+    out
+}
+
+fn Writer.levels_in(mut w: Writer, parent: odf.Node, depth: u64, own_list: Option<u64>, mut out: Stand, mut list: ListStyle, mut has_list: bool, mut seen: Vec<bool>) {
+    if depth > LEVELS { return }
+    let at = w.files.first(parent)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { return }
+        at = w.files.next(node)
+        let kind = w.files.name(node).to_owned()
+        if kind == "list" {
+            let named = own_list
+            if w.files.attr(node, "style-name") is .Some(name) { named = w.list_named(.Masters, name) }
+            let next = w.files.first(node)
+            while next is .Some(item) {
+                next = w.files.next(item)
+                w.levels_in(item, depth + 1, named, mut out, mut list, mut has_list, mut seen)
+            }
+        }
+        if kind != "p" && kind != "h" { continue }
+        let level = if depth == 0 { 0 } else { depth - 1 }
+        if level >= LEVELS || seen[level] { continue }
+        seen[level] = true
+        let look = w.look_named(out.looks[level], .Masters, .Para, w.files.attr(node, "style-name"))
+        if w.files.child(node, "span") is .Some(span) { look = w.look_named(look, .Masters, .Text, w.files.attr(span, "style-name")) }
+        out.looks[level] = look
+        if depth > 0 && own_list is .Some(number) {
+            has_list = true
+            list.levels[level] = w.lists[number].levels[level].clone()
+        }
+    }
+}
+
+/// The colors of a master's theme, for what people add later.
+fn Writer.theme_colors(mut w: Writer, node: Option<odf.Node>) -> [str; 12] {
+    let out = USUAL_COLORS
+    let .Some(master) = node else { return out }
+    let .Some(theme) = w.files.child(master, "theme") else { return out }
+    let .Some(colors) = w.files.child(theme, "theme-colors") else { return out }
+    let at = w.files.first(colors)
+    while at is .Some(color) {
+        if !w.work.step(w.files, color) { break }
+        at = w.files.next(color)
+        let name = w.attr(color, "name")
+        for i in 0..12 { if COLOR_NAMES[i] == name { if odf.color(w.attr(color, "color")) is .Some(own) { out[i] = hex_of(own) } } }
+    }
+    out
+}
+
+/// What is behind a page. None when the page says nothing about it.
+fn Writer.background(mut w: Writer, part: str, scope: Scope, own: odf.Attributes) -> Option<Fill> {
+    let kind = own.get("fill")?
+    if kind == "none" { return .None }
+    let fill = w.fill(part, scope, own, "none", w.width, w.height)
+    if fill.is_nothing { .None } else { .Some(fill) }
+}
+
+fn background_xml(fill: Fill) -> str { "<p:bg><p:bgPr>${fill.xml}<a:effectLst/></p:bgPr></p:bg>" }
+
+/// Reads and writes a master, all but its list of layouts.
+fn Writer.master(mut w: Writer, node: Option<odf.Node>, number: u64, plain: Base) -> MasterPage {
+    let name = if node is .Some(own) { w.attr(own, "name") } else { "Default" }
+    let part = "ppt/slideMasters/slideMaster$number.xml"
+    let title = w.named_stand(name, "title")
+    let body = w.named_stand(name, "outline1")
+    let subtitle: Option<Stand> = if w.chain(.Common, .Slot, "$name-subtitle").is_empty() { .None } else { .Some(w.named_stand(name, "subtitle")) }
+    let holders: Vec<Holder> = []
+    let ground: Option<Fill> = .None
+    if node is .Some(own) {
+        holders = w.holders(own)
+        let page = w.chain(.Masters, .Page, w.attr(own, "style-name"))
+        ground = w.background(part, .Masters, w.attributes(page, .Page, "drawing-page-properties"))
+        if ground.is_none() {
+            let under = w.chain(.Common, .Slot, "$name-background")
+            if !under.is_empty() { ground = w.background(part, .Common, w.attributes(under, .Slot, "graphic-properties")) }
+        }
+    }
+    let fill = ground ?? Fill { xml: solid_xml(WHITE, 100000), is_nothing: false, is_dark: .Some(false) }
+    let dark = fill.is_dark ?? false
+    let s = Sheet.new(part, .Masters, .Master, plain)
+    s.is_dark = dark
+    s.plain.is_dark = false
+    let out = MasterPage { node, name, part: part.clone(), is_dark: dark, title: plain.clone(), body: plain.clone() }
+    for holder in holders {
+        match holder.kind {
+            .Title => if out.title_node.is_none() {
+                title = w.frame_stand(holder.node)
+                out.title_node = .Some(holder.node)
+            }
+            .Content => if out.body_node.is_none() {
+                body = w.frame_stand(holder.node)
+                out.body_node = .Some(holder.node)
+            }
+            .Subtitle => if out.subtitle_node.is_none() {
+                subtitle = .Some(w.frame_stand(holder.node))
+                out.subtitle_node = .Some(holder.node)
+            }
+            _ => {}
+        }
+    }
+    title.is_dark = dark
+    body.is_dark = dark
+    out.title = w.base_of(title)
+    out.body = w.base_of(body)
+    if subtitle is .Some(own) {
+        own.is_dark = dark
+        out.subtitle = .Some(w.base_of(own))
+    }
+
+    let shapes = ""
+    if node is .Some(own) { shapes = w.shapes(mut s, own, "", 0).0 }
+    if out.title_node is .Some(own) { shapes.push(w.master_slot(mut s, own, .Title, "title", 0)) }
+    if out.body_node is .Some(own) { shapes.push(w.master_slot(mut s, own, .Content, "body", 1)) }
+    for (kind, tag, index) in [(SlotKind.Date, "dt", 2u64), (SlotKind.Footer, "ftr", 3), (SlotKind.Number, "sldNum", 4)] {
+        for holder in holders {
+            if holder.kind != kind { continue }
+            let stand = w.frame_stand(holder.node)
+            stand.is_dark = dark
+            let base = w.base_of(stand)
+            out.footers.push(FooterFrame { kind, node: holder.node, place: w.frame_place(holder.node), base: base.clone() })
+            shapes.push(w.master_footer(mut s, holder.node, kind, tag, index, base))
+            break
+        }
+    }
+    let title_levels = w.levels_xml(part, out.title, .None)
+    let body_levels = w.levels_xml(part, out.body, .None)
+    let other_levels = w.levels_xml(part, plain, .None)
+    let styles = "<p:txStyles>${wrapped("p:titleStyle", title_levels)}${wrapped("p:bodyStyle", body_levels)}${wrapped("p:otherStyle", other_levels)}</p:txStyles>"
+    let theme = "ppt/theme/theme$number.xml"
+    let heading = w.looks.all[out.title.looks[0]].chars.latin.font.clone()
+    let words = w.looks.all[out.body.looks[0]].chars.latin.font.clone()
+    let source = slide_files.theme_xml(if out.name.is_empty() { "Design" } else { out.name }, w.theme_colors(node), if heading.is_empty() { "Arial" } else { heading }, if words.is_empty() { "Arial" } else { words })
+    w.parts.add(theme, slide_files.THEME_TYPE, source) catch { office_files.Error { .. } => { w.work.is_full = true } }
+    out.head = "<p:sldMaster ${slide_files.XMLNS} preserve=\"1\"><p:cSld${if out.name.is_empty() { "" } else { " name=\"${escaped(out.name)}\"" }}>${background_xml(fill)}<p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld>$COLOR_MAP"
+    out.tail = "$styles</p:sldMaster>"
+    out
+}
+
+fn wrapped(tag: str, inside: str) -> str { if inside.is_empty() { "<$tag/>" } else { "<$tag>$inside</$tag>" } }
+
+/// A placeholder of the master or a layout. Its text only says what it is for.
+struct NewSlot {
+    id: u64
+    name: str
+    /// Its `p:ph`.
+    role: str
+    /// Where it is and how it is filled. Empty when it follows the master.
+    look: str = ""
+    body: str = "<a:bodyPr/>"
+    levels: str = ""
+    text: str
+}
+
+fn NewSlot.xml(n: NewSlot) -> str {
+    let list = if n.levels.is_empty() { "<a:lstStyle/>" } else { "<a:lstStyle>${n.levels}</a:lstStyle>" }
+    let looks = if n.look.is_empty() { "<p:spPr/>" } else { "<p:spPr>${n.look}</p:spPr>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"${n.id}\" name=\"${escaped(n.name)}\"/><p:cNvSpPr>$LOCKED</p:cNvSpPr><p:nvPr>${n.role}</p:nvPr></p:nvSpPr>$looks<p:txBody>${n.body}$list${n.text}</p:txBody></p:sp>"
+}
+
+/// Where a placeholder is, and how its text sits.
+fn Writer.slot_look(mut w: Writer, s: Sheet, scope: Scope, node: odf.Node) -> (str, str) {
+    let (family, _) = w.shape_style(node)
+    let chain = w.shape_chain(scope, node)
+    let own = w.attributes(chain, family, "graphic-properties")
+    let place = w.frame_place(node)
+    let fill = w.fill(s.part, scope, own, "none", place.width, place.height)
+    let line = w.line(scope, own, "none", false)
+    ("${place.xml("a:xfrm")}${preset_xml("rect", [])}${fill.xml}$line${effects(own)}", w.body_xml(own, Box { kind: "frame", is_frame: true }))
+}
+
+fn Writer.master_slot(mut w: Writer, mut s: Sheet, node: odf.Node, kind: SlotKind, tag: str, index: u64) -> str {
+    let (look, body) = w.slot_look(s, .Masters, node)
+    let id = s.new_id()
+    NewSlot { id, name: "${if kind == .Title { "Title" } else { "Text" }} Placeholder $id", role: "<p:ph type=\"$tag\"${if index > 0 { " idx=\"$index\"" } else { "" }}/>", look, body, text: prompt_xml(kind) }.xml()
+}
+
+fn Writer.master_footer(mut w: Writer, mut s: Sheet, node: odf.Node, kind: SlotKind, tag: str, index: u64, base: Base) -> str {
+    let (look, body) = w.slot_look(s, .Masters, node)
+    let id = s.new_id()
+    let levels = w.levels_xml(s.part, base, .Some(s.plain))
+    let text = match kind {
+        .Number => "<a:p><a:fld id=\"$NUMBER_ID\" type=\"slidenum\"><a:rPr/><a:t>\u{2039}#\u{203a}</a:t></a:fld></a:p>"
+        _ => "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+    }
+    NewSlot { id, name: "${footer_name(kind)} Placeholder $id", role: "<p:ph type=\"$tag\" sz=\"quarter\" idx=\"$index\"/>", look, body, levels, text }.xml()
+}
+
+fn footer_name(kind: SlotKind) -> str {
+    match kind {
+        .Date => "Date"
+        .Footer => "Footer"
+        _ => "Slide Number"
+    }
+}
+
+/// The layout for a slide with these placeholders. The first slide of a kind says where they are.
+fn Writer.layout_for(mut w: Writer, mut master: MasterPage, plain: Base, page: Option<odf.Node>, scope: Scope, arrangement: str) -> u64 fails { office_files.Error } {
+    let holders: Vec<Holder> = if page is .Some(node) { w.holders(node) } else { [] }
+    let titles: Vec<odf.Node> = []
+    let subtitles: Vec<odf.Node> = []
+    let contents: Vec<odf.Node> = []
+    for holder in holders {
+        match holder.kind {
+            .Title => if titles.is_empty() { titles.push(holder.node) }
+            .Subtitle => if subtitles.len() < 1 { subtitles.push(holder.node) }
+            .Content => if contents.len() < 30 { contents.push(holder.node) }
+            _ => {}
+        }
+    }
+    let shown = ""
+    if w.styles.definition(scope, .Arrangement, arrangement) is .Some(node) { shown = w.attr(node, "display-name") }
+    let key = "${titles.len()}/${subtitles.len()}/${contents.len()}/$shown"
+    for i in 0..master.layouts.len() { if master.layouts[i].key == key { return i } }
+
+    let number = w.next_layout
+    w.next_layout += 1
+    let part = "ppt/slideLayouts/slideLayout$number.xml"
+    let (name, kind) = layout_name(titles.len() > 0, subtitles.len(), contents.len())
+    if !shown.is_empty() { name = shown }
+    let s = Sheet.new(part, scope, .Layout, plain)
+    s.is_dark = master.is_dark
+    let slots: Vec<Slot> = []
+    let shapes = ""
+    for node in titles {
+        let (look, body) = w.slot_look(s, scope, node)
+        let id = s.new_id()
+        let tag = if kind == "title" { "ctrTitle" } else { "title" }
+        slots.push(Slot { kind: .Title, tag, place: w.frame_place(node), base: master.title.clone() })
+        shapes.push(NewSlot { id, name: "Title $id", role: slots[slots.len() - 1].xml(), look, body, text: prompt_xml(.Title) }.xml())
+    }
+    let index: u64 = 1
+    for node in subtitles {
+        let (look, body) = w.slot_look(s, scope, node)
+        let id = s.new_id()
+        let base = if master.subtitle is .Some(own) { own.clone() } else { master.body.clone() }
+        let levels = w.levels_xml(part, base, .Some(master.body))
+        slots.push(Slot { kind: .Subtitle, tag: "subTitle", index, place: w.frame_place(node), base })
+        shapes.push(NewSlot { id, name: "Subtitle $id", role: slots[slots.len() - 1].xml(), look, body, levels, text: prompt_xml(.Subtitle) }.xml())
+        index += 1
+    }
+    for node in contents {
+        if index == DATE_INDEX { index = NUMBER_INDEX + 1 }
+        let (look, body) = w.slot_look(s, scope, node)
+        let id = s.new_id()
+        slots.push(Slot { kind: .Content, tag: "", index, place: w.frame_place(node), base: master.body.clone() })
+        shapes.push(NewSlot { id, name: "Content Placeholder $id", role: slots[slots.len() - 1].xml(), look, body, text: prompt_xml(.Content) }.xml())
+        index += 1
+    }
+    for footer in master.footers {
+        let (tag, own) = match footer.kind {
+            .Date => ("dt", DATE_INDEX)
+            .Footer => ("ftr", FOOTER_INDEX)
+            _ => ("sldNum", NUMBER_INDEX)
+        }
+        let id = s.new_id()
+        slots.push(Slot { kind: footer.kind, tag, size: "half", index: own, place: footer.place, base: footer.base.clone() })
+        let text = if footer.kind == .Number { "<a:p><a:fld id=\"$NUMBER_ID\" type=\"slidenum\"><a:rPr/><a:t>\u{2039}#\u{203a}</a:t></a:fld></a:p>" } else { "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>" }
+        shapes.push(NewSlot { id, name: "${footer_name(footer.kind)} Placeholder $id", role: slots[slots.len() - 1].xml(), text }.xml())
+    }
+    let source = "<p:sldLayout ${slide_files.XMLNS}${if kind.is_empty() { "" } else { " type=\"$kind\"" }} preserve=\"1\"><p:cSld name=\"${escaped(name)}\"><p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld>$KEEP_MAP</p:sldLayout>"
+    w.parts.add(part, "$PRESENTATION.slideLayout+xml", source)?
+    let _ = w.parts.relate(part, "slideMaster", master.part)
+    master.layouts.push(Layout { key, part, slots })
+    master.layouts.len() - 1
+}

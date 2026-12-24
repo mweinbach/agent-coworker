@@ -14,21 +14,30 @@ pub struct Opened {
     pub slides: Vec<slide_files.SlideRef>
     /// What did not come along from an older file, in sentences.
     pub notes: Vec<str>
-    /// Whether the file has the format of PowerPoint 97 to 2003. It stays as it is, and `deck` is a new one.
+    /// Whether the file has the format of PowerPoint 97 to 2003 or OpenDocument. It stays as it is, and `deck` is a new one.
     pub is_old: bool
+    /// Whether it is an OpenDocument presentation: `.odp`, `.otp` or `.fodp`.
+    pub is_open_document: bool
 }
 
-/// Whether a file has the format of PowerPoint 97 to 2003, whatever its name says.
-pub fn is_old(bytes: [u8]) -> bool { slide_older.is_old(bytes) && !office_locks.is_locked_package(bytes) }
+/// Whether a file has the format of PowerPoint 97 to 2003 or OpenDocument, whatever its name says.
+pub fn is_old(bytes: [u8]) -> bool { slide_older.is_old(bytes) && !office_locks.is_locked_package(bytes) || slide_odp.is_odp(bytes) }
 
-/// The ending that a file with an old one, such as `ppt`, gets when it is saved in the new format.
+/// The ending that a file with an old one, such as `ppt` or `odp`, gets when it is saved in the new format.
 pub fn new_extension(old: str) -> Option<str> { slide_files.new_extension(old) }
 
 /// Opens a file of any format. `today` is the date that fields of an older file show, such as `7/25/2026`.
 pub fn open(bytes: [u8], today: str) -> Opened fails { Error } {
+    if slide_odp.is_odp(bytes) { return open_other(bytes, today, office_files.Progress.new())? }
     if is_old(bytes) { return opened_old(converted(bytes, today, .None, drawing_raster.NoVectors {}, office_files.Progress.new())?)? }
     if office_locks.is_locked_package(bytes) { return open_new(without_lock(bytes, .None, office_files.Progress.new())?.bytes)? }
     open_new(bytes)?
+}
+
+/// Opens an OpenDocument presentation, which has no lock.
+fn open_other(bytes: [u8], today: str, progress: office_files.Progress) -> Opened fails { Error } {
+    let slide_odp.Converted { deck, notes } = slide_odp.convert_with(bytes, today, progress) catch { office_files.Error { message } => fail plain(message) }
+    Opened { slides: slides_of(deck)?, deck, notes, is_old: true, is_open_document: true }
 }
 
 /// Opens a file of a newer format, which has no lock.
@@ -37,12 +46,12 @@ fn open_new(bytes: [u8]) -> Opened fails { Error } {
     let package = office_files.Package.open(bytes.to_vec(), .Slide) catch { office_files.Error { message } => fail plain(message) }
     check_package(package)?
     let deck = slide_files.Deck.of(package) catch { office_files.Error { message } => fail plain(message) }
-    Opened { slides: slides_of(deck)?, deck, notes: [], is_old: false }
+    Opened { slides: slides_of(deck)?, deck, notes: [], is_old: false, is_open_document: false }
 }
 
 /// Like [[open]], and pictures of old Macs (PICT) in an older file become PNG files. Office can't show them anymore.
 pub fn open_with_fonts(mut fonts: drawing_text.TextFonts, bytes: [u8], today: str) -> Opened needs { drawing_fonts.FontFiles } fails { Error } {
-    if !is_old(bytes) { return open(bytes, today)? }
+    if !is_old(bytes) || slide_odp.is_odp(bytes) { return open(bytes, today)? }
     open_old(mut fonts, bytes, today, .None, office_files.Progress.new())?
 }
 
@@ -60,7 +69,7 @@ fn open_old(
 
 fn opened_old(move made: slide_older.Converted) -> Opened fails { Error } {
     let slide_older.Converted { deck, notes } = move made
-    Opened { slides: slides_of(deck)?, deck, notes, is_old: true }
+    Opened { slides: slides_of(deck)?, deck, notes, is_old: true, is_open_document: false }
 }
 
 fn slides_of(deck: slide_files.Deck) -> Vec<slide_files.SlideRef> fails { Error } { deck.slides() catch { office_files.Error { message } => fail plain(message) } }

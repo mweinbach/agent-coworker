@@ -54,8 +54,8 @@ fn deck_with_marked_chart(entries: str) -> slide_files.Deck fails { office_files
     let chart = hostile_chart("barChart", "<c:numLit><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numLit>", "", "").replace("</c:chartSpace>", "<c:userShapes r:id=\"rId1\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"/></c:chartSpace>")
     slide_files.part_with(mut deck.package, "ppt/charts/c.xml", CHART_TYPE, chart)?
     slide_files.part_with(mut deck.package, "ppt/drawings/drawing1.xml", "application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml", "<c:userShapes xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:cdr=\"http://schemas.openxmlformats.org/drawingml/2006/chartDrawing\" ${slide_files.XMLNS}>$entries</c:userShapes>")?
-    let _ = deck.package.relate(slide_part(1), "chart", .Part("ppt/charts/c.xml"))?
-    let _ = deck.package.relate("ppt/charts/c.xml", "chartUserShapes", .Part("ppt/drawings/drawing1.xml"))?
+    deck.package.put_relation(slide_part(1), "rId2", "chart", .Part("ppt/charts/c.xml"))?
+    deck.package.put_relation("ppt/charts/c.xml", "rId1", "chartUserShapes", .Part("ppt/drawings/drawing1.xml"))?
     deck
 }
 
@@ -88,7 +88,7 @@ test "a chart that lies on itself comes to an end" {
     let to = "<cdr:to><cdr:x>1</cdr:x><cdr:y>1</cdr:y></cdr:to>"
     let frame = frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId1\"/>")
     let deck = deck_with_marked_chart("${on_chart("relSizeAnchor", to, frame)}${on_chart("relSizeAnchor", to, frame)}")?
-    let _ = deck.package.relate("ppt/drawings/drawing1.xml", "chart", .Part("ppt/charts/c.xml"))?
+    deck.package.put_relation("ppt/drawings/drawing1.xml", "rId1", "chart", .Part("ppt/charts/c.xml"))?
     let slide = draw_one(mut deck, 1)?
     assert slide.shapes.len() == 1 && count_of(slide.page.ops) < 400_000
 }
@@ -223,7 +223,7 @@ test "a whole deck is drawn slide by slide, with its pictures" {
     let picture = drawing_raster.encode_png(drawing.Picture { width: 2, height: 1, rgba: [255, 0, 0, 255, 0, 0, 255, 255] })?
     let deck = deck_with(["", shape_at("2", place_of(0.0, 0.0, 10.0, 10.0), "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch/></a:blipFill>", ""), ""])?
     deck.package.set("ppt/media/p.png", picture)
-    assert deck.package.relate(slide_part(2), "image", .Part("ppt/media/p.png"))? == "rId2"
+    deck.package.put_relation(slide_part(2), "rId2", "image", .Part("ppt/media/p.png"))?
     let hidden = deck.package.text(slide_part(3))?.replace("<p:sld ", "<p:sld show=\"0\" ")
     deck.package.set(slide_part(3), std.bytes.of_str(hidden))
     provide { drawing_fonts.FontFiles.Nothing } {

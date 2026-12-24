@@ -163,6 +163,8 @@ test "old and unknown endings are explained" {
     assert failure_of(try deck.set_file_kind("")).contains("Presentations end in")
     deck.set_file_kind("a.b.POTX")?
     assert new_extension("PPS") == .Some("ppsx") && new_extension("pptx").is_none()
+    assert new_extension("odp") == .Some("pptx") && new_extension("OTP") == .Some("potx") && new_extension("fodp") == .Some("pptx")
+    assert failure_of(try deck.set_file_kind("a.odp")).contains("not saved in the .odp format. Use a name that ends in .pptx.")
 }
 
 test "part names may differ in case" {

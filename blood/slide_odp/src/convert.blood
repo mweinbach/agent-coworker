@@ -1,0 +1,262 @@
+/// Opens a file, and makes a presentation of it.
+namespace slide_odp
+
+/// What [[convert]] says about a file with a password, which [[unlock]] takes.
+pub const PASSWORD: str = "The presentation has a password. Save it without one first."
+
+/// What the type of the file ends with.
+const KIND: str = "opendocument.presentation"
+const MANIFEST: str = "META-INF/manifest.xml"
+const MAX_MASTERS: u64 = 300
+/// The least and the most that PowerPoint takes for the side of a slide.
+const MIN_SIDE: i64 = 914400
+const MAX_SIDE: i64 = 51206400
+
+/// A new presentation, and what did not come along.
+pub struct Converted {
+    pub deck: slide_files.Deck,
+    /// Sentences for people, in a fixed order.
+    pub notes: Vec<str>,
+}
+
+fn damaged() -> office_files.Error { error("The .odp file is damaged.") }
+
+/// The archive, when it holds an OpenDocument presentation. A flat file gets one.
+fn open(bytes: [u8]) -> Option<office_files.Archive> {
+    if !std.bytes.starts_with(bytes, b"PK") { return if odf.is_flat(bytes, KIND) { odf.unflatten(bytes, KIND) } else { .None } }
+    // Files of Office begin with this part, and larger ones take a while to open.
+    if bytes.len > 60 && std.bytes.starts_with(bytes[30..], b"[Content_Types].xml") { return .None }
+    let archive = office_files.Archive.open(bytes.to_vec(), .Office) catch { office_files.Error { .. } => return .None }
+    if archive.contains(MAIN) { return .None }
+    let kind = odf.part_text(mut archive, "mimetype") ?? ""
+    // Archives without this file say it in their list of files.
+    if kind.trim().is_empty() { kind = odf.part_text(mut archive, MANIFEST) ?? "" }
+    if kind.contains(KIND) { .Some(archive) } else { .None }
+}
+
+/// Whether a file is an OpenDocument presentation (`.odp`, `.otp` or `.fodp`), going by its contents.
+pub fn is_odp(bytes: [u8]) -> bool { odf.is_flat(bytes, KIND) || open(bytes).is_some() }
+
+/// Makes a new presentation from the bytes of an `.odp`, `.otp` or `.fodp`. `today` is the date that fields show until a
+/// program updates them, such as `7/25/2026`.
+pub fn convert(bytes: [u8], today: str) -> Converted fails { office_files.Error } { convert_with(bytes, today, office_files.Progress.new())? }
+
+/// Like [[convert]]. `progress` counts slides and can stop it, and then it fails with `office_files.STOPPED`.
+pub fn convert_with(bytes: [u8], today: str, progress: office_files.Progress) -> Converted fails { office_files.Error } {
+    let .Some(archive) = open(bytes) else { fail damaged() }
+    if office_locks.is_locked_manifest(odf.part_text(mut archive, MANIFEST) ?? "") { fail error(PASSWORD) }
+    let text = archive.read_text("content.xml")? ?? fail damaged()
+    let content = odf.tree_of(move text) ?? fail damaged()
+    progress.add(0)?
+    let files = odf.Files { trees: [move content] }
+    let remarks: std.BTreeSet<Remark> = std.BTreeSet.new()
+    // A presentation without its styles still has its text.
+    if odf.part_text(mut archive, "styles.xml") is .Some(shared) {
+        if odf.tree_of(shared) is .Some(tree) { files.trees.push(move tree) } else { let _ = remarks.insert(.Damaged) }
+    }
+    let about = About.read(odf.tree_of(odf.part_text(mut archive, "meta.xml") ?? ""))
+    if has_macros(archive) { let _ = remarks.insert(.Macros) }
+    let work = odf.Work {}
+    let styles = Styles.read(files, mut work)
+    let w = Writer { files, archive, styles, work, remarks, today: today.clone(), is_from_powerpoint: about.is_from_powerpoint }
+    let _ = w.looks.add(Look {})
+    w.write(about, progress)?
+    let notes: Vec<str> = []
+    for remark in w.remarks.to_vec_cloned() { notes.push(remark.text()) }
+    Converted { deck: slide_files.Deck.of(w.parts.finish()?)?, notes }
+}
+
+/// Whether the file has code of its own, and not only the empty libraries that some programs write.
+fn has_macros(archive: office_files.Archive) -> bool {
+    for name in archive.names() {
+        let file = office_files.file_of(name)
+        if name.starts_with("Scripts/") && !file.is_empty() { return true }
+        if !name.starts_with("Basic/") || !file.ends_with(".xml") { continue }
+        match file {
+            "script-lb.xml" | "script-lc.xml" | "dialog-lb.xml" | "dialog-lc.xml" => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// An element of the file by the names on the way to it, in this tree.
+fn Writer.reach(w: Writer, file: u64, names: Vec<str>) -> Option<odf.Node> {
+    if file >= w.files.trees.len() { return .None }
+    let at = w.files.root(file)
+    for name in names { at = w.files.child(at, name)? }
+    .Some(at)
+}
+
+/// The size of a page by the name of its layout.
+fn Writer.page_size(mut w: Writer, name: str) -> Option<(i64, i64)> {
+    let node = w.styles.definition(.Masters, .Page, name) ?? w.styles.definition(.Slides, .Page, name)?
+    let own = w.files.child(node, "page-layout-properties")?
+    let (width, height) = (w.files.emu(own, "page-width")?, w.files.emu(own, "page-height")?)
+    if width <= 0 || height <= 0 { return .None }
+    .Some((std.num.clamp(width, MIN_SIDE, MAX_SIDE), std.num.clamp(height, MIN_SIDE, MAX_SIDE)))
+}
+
+/// The master pages of the file, and which of them slides use.
+fn Writer.master_nodes(mut w: Writer, slides: Vec<odf.Node>) -> Vec<odf.Node> {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for slide in slides { let _ = used.insert(w.attr(slide, "master-page-name")) }
+    let all: Vec<odf.Node> = []
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    let count: u64 = 0
+    for file in 0..std.num.min(w.files.trees.len(), 2) {
+        let .Some(holder) = w.reach(file, ["master-styles"]) else { continue }
+        let at = w.files.first(holder)
+        while at is .Some(node) {
+            if !w.work.step(w.files, node) { break }
+            at = w.files.next(node)
+            if w.files.name(node) != "master-page" { continue }
+            let name = w.attr(node, "name")
+            if !known.insert(name.clone()) { continue }
+            if used.contains(name) { count += 1 }
+            all.push(node)
+        }
+    }
+    if all.len() <= MAX_MASTERS { return all }
+    w.note(.Masters)
+    let out: Vec<odf.Node> = []
+    let others = if count < MAX_MASTERS { MAX_MASTERS - count } else { 0 }
+    for node in all {
+        if out.len() == MAX_MASTERS { break }
+        if !used.contains(w.attr(node, "name")) {
+            if others == 0 { continue }
+            others -= 1
+        }
+        out.push(node)
+    }
+    out
+}
+
+fn Writer.write(mut w: Writer, about: About, progress: office_files.Progress) fails { office_files.Error } {
+    let slides: Vec<odf.Node> = []
+    let .Some(holder) = w.reach(0, ["body", "presentation"]) else { fail damaged() }
+    let next = w.files.first(holder)
+    while next is .Some(node) {
+        if !w.work.step(w.files, node) { break }
+        next = w.files.next(node)
+        if w.files.name(node) != "page" { continue }
+        if slides.len() >= slide_files.MAX_SLIDES { fail error("The presentation has more than ${slide_files.MAX_SLIDES} slides.") }
+        slides.push(node)
+    }
+    progress.expect(slides.len())
+    let nodes = w.master_nodes(slides)
+
+    // All slides have one size in the new format: that of the first one's master.
+    let sizes: std.BTreeMap<str, (i64, i64)> = std.BTreeMap.new()
+    for node in nodes { if w.page_size(w.attr(node, "page-layout-name")) is .Some(size) { let _ = sizes.insert(w.attr(node, "name"), size) } }
+    let first: Option<(i64, i64)> = if slides.is_empty() { .None } else { sizes.get_cloned(w.attr(slides[0], "master-page-name")) }
+    if first.is_none() && !nodes.is_empty() { first = sizes.get_cloned(w.attr(nodes[0], "name")) }
+    if first is .Some((width, height)) {
+        w.width = width
+        w.height = height
+    }
+    for slide in slides {
+        if sizes.get_cloned(w.attr(slide, "master-page-name")) is .Some((width, height)) { if (width - w.width).abs() > 3600 || (height - w.height).abs() > 3600 { w.note(.PageSizes) } }
+    }
+
+    w.slide_count = slides.len()
+    w.read_names(slides)
+    let look = w.usual_look()
+    let stand = Stand { looks: Vec.filled(LEVELS, look) }
+    let book = Book { plain: w.base_of(stand) }
+    w.read_fields(mut book, holder)
+    if book.settings is .Some(own) { book.has_no_clicks = w.files.attr_is(own, "transition-on-click", "disabled") }
+
+    if nodes.is_empty() { book.masters.push(w.master(.None, 1, book.plain)) }
+    for i in 0..nodes.len() {
+        progress.add(0)?
+        let own = w.master(.Some(nodes[i]), i + 1, book.plain)
+        w.check()?
+        w.written += own.head.len()
+        let _ = book.by_name.insert(own.name.clone(), i)
+        book.masters.push(move own)
+    }
+    for i in 0..slides.len() {
+        w.write_slide(mut book, slides[i], i + 1)?
+        progress.add(1)?
+    }
+    w.write_main(mut book, about, slides.len())?
+    w.check()?
+}
+
+/// Writes the list of everything, and what could only be known at the end.
+fn Writer.write_main(mut w: Writer, mut book: Book, about: About, slides: u64) fails { office_files.Error } {
+    let out = "<p:presentation ${slide_files.XMLNS} saveSubsetFonts=\"1\"><p:sldMasterIdLst>"
+    let id: u64 = 2147483648
+    let plain = book.plain.clone()
+    for i in 0..book.masters.len() {
+        // PowerPoint wants a layout in every master.
+        if book.masters[i].layouts.is_empty() {
+            let own = book.masters[i].node
+            let _ = w.layout_for(mut book.masters[i], plain, own, .Masters, if own is .Some(node) { w.attr(node, "presentation-page-layout-name") } else { "" })?
+        }
+        let master: view MasterPage = book.masters[i]
+        let link = w.parts.relate(MAIN, "slideMaster", master.part)
+        out.push("<p:sldMasterId id=\"$id\" r:id=\"$link\"/>")
+        id += 1
+        let list = ""
+        for layout in master.layouts {
+            list.push("<p:sldLayoutId id=\"$id\" r:id=\"${w.parts.relate(master.part, "slideLayout", layout.part)}\"/>")
+            id += 1
+        }
+        let _ = w.parts.relate(master.part, "theme", "ppt/theme/theme${i + 1}.xml")
+        w.parts.add(master.part, "$PRESENTATION.slideMaster+xml", "${master.head}<p:sldLayoutIdLst>$list</p:sldLayoutIdLst>${master.tail}")?
+    }
+    out.push("</p:sldMasterIdLst>")
+    if book.notes.is_some() { out.push("<p:notesMasterIdLst><p:notesMasterId r:id=\"${w.parts.relate(MAIN, "notesMaster", NOTES_MASTER)}\"/></p:notesMasterIdLst>") }
+    let links: std.BTreeMap<str, str> = std.BTreeMap.new()
+    out.push("<p:sldIdLst>")
+    for number in 1..slides + 1 {
+        let part = slide_part(number)
+        let link = w.parts.relate(MAIN, "slide", part)
+        out.push("<p:sldId id=\"${255 + number}\" r:id=\"$link\"/>")
+        let _ = links.insert(part, link)
+    }
+    let (width, height) = (NOTES_WIDTH, NOTES_HEIGHT)
+    if book.masters[0].node is .Some(master) {
+        if w.files.child(master, "notes") is .Some(notes) {
+            if w.page_size(w.attr(notes, "page-layout-name")) is .Some((wide, tall)) {
+                width = wide
+                height = tall
+            }
+        }
+    }
+    let shows = w.custom_shows(book.settings)
+    let levels = w.levels_xml(MAIN, book.plain, .None)
+    out.push("</p:sldIdLst><p:sldSz cx=\"${w.width}\" cy=\"${w.height}\"/><p:notesSz cx=\"$width\" cy=\"$height\"/>${shows_xml(shows, links)}${wrapped("p:defaultTextStyle", levels)}</p:presentation>")
+    w.parts.add(MAIN, "$PRESENTATION.presentation.main+xml", out)?
+    let _ = w.parts.relate(MAIN, "theme", "ppt/theme/theme1.xml")
+    let _ = w.parts.relate("", "officeDocument", MAIN)
+    w.write_authors()?
+    w.write_settings(book.settings, shows, slides)?
+    if !about.xml.is_empty() {
+        let part = "docProps/core.xml"
+        w.parts.add(part, "application/vnd.openxmlformats-package.core-properties+xml", about.xml)?
+        let _ = w.parts.relate("", CORE_LINK, part)
+    }
+}
+
+/// Whether a file is an OpenDocument presentation with a password.
+pub fn is_locked(bytes: [u8]) -> bool {
+    if !std.bytes.starts_with(bytes, b"PK") { return false }
+    let .Some(archive) = open(bytes) else { return false }
+    office_locks.is_locked_manifest(odf.part_text(mut archive, MANIFEST) ?? "")
+}
+
+/// The same file without its password. One that has none stays as it is.
+pub fn unlock(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> office_locks.Unlocked fails { office_locks.Error } {
+    if !is_locked(bytes) { return office_locks.Unlocked { bytes: bytes.to_vec(), notes: [] } }
+    try {
+        let package = office_files.Package.open(bytes.to_vec(), .Slide)?
+        let office_locks.UnlockedPackage { package: own, notes } = office_locks.unlock_open_document(package, password, progress)?
+        return office_locks.Unlocked { bytes: own.save()?, notes }
+    } catch {
+        office_files.Error { message } => fail office_locks.Error { message }
+        office_locks.Error { message } => fail office_locks.Error { message }
+    }
+}

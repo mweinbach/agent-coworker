@@ -1,0 +1,507 @@
+/// Text of shapes: paragraphs, runs, fields and links.
+///
+/// Everything is written as what differs from what the text gets anyway, from the master or from the presentation.
+namespace slide_odp
+
+/// Spaces that one element can stand for.
+const MAX_SPACES: u64 = 1000
+/// Elements in each other in a paragraph.
+const MAX_NESTING: u64 = 60
+const NUMBER_ID: str = "{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}"
+
+/// What text inherits in the new file, for each level.
+struct Base {
+    looks: Vec<u64>
+    marks: Vec<Mark>
+    /// The margins and first indents, with those of the lists.
+    places: Vec<(i64, i64)>
+    /// Whether it is on dark ground, where text without a color is white.
+    is_dark: bool = false
+}
+
+/// What the text of a shape starts from.
+struct Stand {
+    /// The look of each level, as places in [[Looks.all]].
+    looks: Vec<u64>
+    /// The list that paragraphs in a list without a name have.
+    list: Option<u64> = .None
+    is_dark: bool = false
+}
+
+/// The text of a shape as it stands in its `txBody`.
+struct Written {
+    xml: str = ""
+    count: u64 = 0
+    has_text: bool = false
+    /// Whether an equation is in it, which older programs have to get as text.
+    has_math: bool = false
+}
+
+/// A paragraph that is being written.
+struct Line {
+    out: str = ""
+    /// Text that has the same look, and is not written yet.
+    text: str = ""
+    look: u64 = 0
+    link: str = ""
+    level: u64 = 0
+    is_after_space: bool = true
+    has_text: bool = false
+}
+
+/// A text that is being written.
+struct Story {
+    stand: Stand
+    base: Base
+    scope: Scope
+    counters: Counters
+    out: Written = Written {}
+}
+
+fn script_of(c: u32) -> Option<Script> {
+    if c < 0x41 || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c < 0xaa) || (c >= 0x2000 && c < 0x2c00) { return .None }
+    if (c >= 0x590 && c < 0x900) || (c >= 0x900 && c < 0x1100) || (c >= 0x1780 && c < 0x18b0) || (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00) { return .Some(.Complex) }
+    if (c >= 0x1100 && c < 0x1200) || (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xac00 && c < 0xd7b0) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xff00 && c < 0xffe0) || (c >= 0x20000 && c < 0x40000) {
+        return .Some(.Asian)
+    }
+    .Some(.Latin)
+}
+
+/// The text cut where its kind of script changes. Signs and spaces go with what is before them.
+fn by_script(text: str) -> Vec<(Script, str)> {
+    let out: Vec<(Script, str)> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let own: Option<Script> = .None
+    for c in text.chars() {
+        let size = std.text.from_scalar(c).len()
+        if script_of(c) is .Some(script) {
+            if own is .Some(before) {
+                if before != script {
+                    out.push((before, text[from..at].clone()))
+                    from = at
+                }
+            }
+            own = .Some(script)
+        }
+        at += size
+    }
+    out.push((own ?? .Latin, text[from..].clone()))
+    out
+}
+
+fn Chars.face(c: Chars, script: Script) -> view Face {
+    match script {
+        .Latin => c.latin
+        .Asian => c.asian
+        .Complex => c.complex
+    }
+}
+
+/// Whether text of all scripts gets the same size and weight, which is all that a run can say.
+fn Chars.is_even(c: Chars) -> bool {
+    c.latin.size == c.asian.size && c.latin.size == c.complex.size && c.latin.is_bold == c.asian.is_bold && c.latin.is_bold == c.complex.is_bold
+        && c.latin.is_italic == c.asian.is_italic && c.latin.is_italic == c.complex.is_italic
+}
+
+fn font_xml(tag: str, name: str) -> str { "<a:$tag typeface=\"${escaped(name)}\"/>" }
+
+/// What text has before a style says something about it, and how much of it has to be written.
+@derive(Copy)
+struct Under<T> { own: view T, is_dark: bool = false, is_nothing: bool = false }
+
+/// The properties of a run without its tag: attributes, and then elements.
+fn chars_xml(own: Chars, dark: bool, under: Under<Chars>, script: Script) -> (str, str) {
+    let (attributes, inside) = ("", "")
+    let is_all = under.is_nothing
+    let base: view Chars = under.own
+    let (face, below): (view Face, view Face) = (own.face(script), base.face(script))
+    if !face.language.is_empty() && (is_all || face.language != below.language || script != .Latin) { attributes.push(" lang=\"${face.language}\"") }
+    if is_all || face.size != below.size { attributes.push(" sz=\"${face.size}\"") }
+    if is_all || face.is_bold != below.is_bold { attributes.push(" b=\"${bit(face.is_bold)}\"") }
+    if is_all || face.is_italic != below.is_italic { attributes.push(" i=\"${bit(face.is_italic)}\"") }
+    if is_all || own.underline != base.underline { attributes.push(" u=\"${own.underline}\"") }
+    if is_all || own.strike != base.strike { attributes.push(" strike=\"${own.strike}\"") }
+    if is_all || own.has_kerning != base.has_kerning { attributes.push(" kern=\"${if own.has_kerning { "1200" } else { "0" }}\"") }
+    if is_all || own.caps != base.caps { attributes.push(" cap=\"${own.caps}\"") }
+    if is_all || own.spacing != base.spacing { attributes.push(" spc=\"${own.spacing}\"") }
+    if is_all || own.baseline != base.baseline { attributes.push(" baseline=\"${own.baseline}\"") }
+    let color = own.ink.on(dark)
+    if own.has_outline {
+        // Only the edges of the letters are drawn.
+        inside.push("<a:ln w=\"9525\">${solid_xml(color, own.alpha)}</a:ln><a:noFill/>")
+    } else {
+        if base.has_outline { inside.push("<a:ln><a:noFill/></a:ln>") }
+        if is_all || base.has_outline || own.alpha != base.alpha || color != base.ink.on(under.is_dark) { inside.push(solid_xml(color, own.alpha)) }
+    }
+    if own.has_shadow && !base.has_shadow {
+        inside.push("<a:effectLst><a:outerShdw dist=\"25400\" dir=\"2700000\" algn=\"tl\" rotWithShape=\"0\"><a:srgbClr val=\"808080\"/></a:outerShdw></a:effectLst>")
+    } else if base.has_shadow && !own.has_shadow { inside.push("<a:effectLst/>") }
+    // PowerPoint has no word for no highlight, so one from below couldn't be taken off. Levels never have one for this reason.
+    if own.ground is .Some(ground) { inside.push("<a:highlight>${color_xml(ground, 100000)}</a:highlight>") }
+    if own.underline != "none" { if own.underline_color is .Some(ink) { inside.push("<a:uFill>${solid_xml(ink.on(dark), 100000)}</a:uFill>") } }
+    if !own.latin.font.is_empty() && (is_all || own.latin.font != base.latin.font) { inside.push(font_xml("latin", own.latin.font)) }
+    if !own.asian.font.is_empty() && (is_all || own.asian.font != base.asian.font) { inside.push(font_xml("ea", own.asian.font)) }
+    if !own.complex.font.is_empty() && (is_all || own.complex.font != base.complex.font) { inside.push(font_xml("cs", own.complex.font)) }
+    (attributes, inside)
+}
+
+fn tagged(tag: str, attributes: str, inside: str) -> str {
+    if inside.is_empty() { "<a:$tag$attributes/>" } else { "<a:$tag$attributes>$inside</a:$tag>" }
+}
+
+fn spacing_xml(tag: str, hundredths: i64) -> str { "<a:$tag><a:spcPts val=\"$hundredths\"/></a:$tag>" }
+
+/// The height of lines for text of this size.
+fn line_xml(line: LineHeight, size: i64) -> str {
+    let usual = size.to_f64() * 1.2
+    let inside = match line {
+        .Share(by) => "<a:spcPct val=\"$by\"/>"
+        .Exact(value) => "<a:spcPts val=\"$value\"/>"
+        .AtLeast(value) => if value.to_f64() > usual { "<a:spcPts val=\"$value\"/>" } else { "<a:spcPct val=\"100000\"/>" }
+        .More(value) => "<a:spcPct val=\"${std.num.clamp(nearest((usual + value.to_f64()) / usual * 100000.0, 1e9), 100000, 13200000)}\"/>"
+    }
+    "<a:lnSpc>$inside</a:lnSpc>"
+}
+
+fn Mark.xml(m: Mark, start: u64, picture: str) -> str {
+    let tag = match m.kind {
+        .None => return "<a:buNone/>"
+        .Sign(sign) => "<a:buChar char=\"${escaped(sign)}\"/>"
+        .Number(kind) => "<a:buAutoNum type=\"$kind\"${if start > 1 { " startAt=\"$start\"" } else { "" }}/>"
+        .Picture(_) => if picture.is_empty() { "<a:buChar char=\"\u{2022}\"/>" } else { "<a:buBlip>$picture</a:buBlip>" }
+    }
+    let color = if m.color is .Some(c) { "<a:buClr>${color_xml(c, 100000)}</a:buClr>" } else { "<a:buClrTx/>" }
+    let size = if m.size == 100000 { "<a:buSzTx/>" } else { "<a:buSzPct val=\"${m.size}\"/>" }
+    let font = if m.font is .Some(name) { font_xml("buFont", name) } else { "<a:buFontTx/>" }
+    "$color$size$font$tag"
+}
+
+/// The margin and first indent of a paragraph with this level of a list.
+fn Writer.indents(w: Writer, para: Para, level: Option<ListLevel>, has_mark: bool) -> (i64, i64) {
+    let (left, first) = (para.left, para.first)
+    if level is .Some(own) {
+        if own.place is .Some(place) {
+            left = place.0
+            first = place.1
+        } else if !w.is_from_powerpoint {
+            // PowerPoint gives the same margin once more in its lists.
+            left += own.before + own.room
+            if has_mark { first -= own.room }
+        }
+    }
+    left = std.num.clamp(left, 0, MAX_MARGIN)
+    (left, std.num.clamp(first, 0 - left, MAX_MARGIN))
+}
+
+/// The attributes and elements of a paragraph. `mark` is empty when it is the one that it has anyway.
+fn Writer.para_xml(w: Writer, own: Look, place: (i64, i64), mark: str, under: Under<Look>, under_place: (i64, i64)) -> (str, str) {
+    let (attributes, inside) = ("", "")
+    let is_all = under.is_nothing
+    let (p, b): (view Para, view Para) = (own.para, under.own.para)
+    let (left, first) = place
+    let (under_left, under_first) = under_place
+    if is_all || left != under_left { attributes.push(" marL=\"$left\"") }
+    if is_all || p.right != b.right { attributes.push(" marR=\"${std.num.max(p.right, 0)}\"") }
+    if is_all || first != under_first { attributes.push(" indent=\"$first\"") }
+    if is_all || p.align != b.align { attributes.push(" algn=\"${p.align}\"") }
+    if is_all || p.tab_size != b.tab_size { attributes.push(" defTabSz=\"${p.tab_size}\"") }
+    if is_all || p.is_rtl != b.is_rtl { attributes.push(" rtl=\"${bit(p.is_rtl)}\"") }
+    if is_all || p.place != b.place { attributes.push(" fontAlgn=\"${p.place}\"") }
+    if is_all || p.hangs != b.hangs { attributes.push(" hangingPunct=\"${bit(p.hangs)}\"") }
+    if is_all || p.line != b.line { inside.push(line_xml(p.line, own.chars.latin.size)) }
+    if is_all || p.before != b.before { inside.push(spacing_xml("spcBef", p.before)) }
+    if is_all || p.after != b.after { inside.push(spacing_xml("spcAft", p.after)) }
+    inside.push(mark)
+    if p.tabs != b.tabs || (!p.tabs.is_empty() && left != under_left) {
+        // The file counts from the start of the paragraph's text, and PowerPoint from the edge of the shape.
+        let from = if w.is_from_powerpoint { 0 } else { left }
+        let tabs = ""
+        for tab in p.tabs { tabs.push("<a:tab pos=\"${length_in(tab.position + from)}\" algn=\"${tab.align}\"/>") }
+        inside.push(tagged("tabLst", "", tabs))
+    }
+    (attributes, inside)
+}
+
+/// The levels of a style for the text of a master, a layout or a shape, as far as they differ from others.
+fn Writer.levels_xml(mut w: Writer, owner: str, levels: Base, under: Option<view Base>) -> str {
+    let out = ""
+    let usual = Look {}
+    for i in 0..LEVELS {
+        let look = w.looks.all[levels.looks[i]].clone()
+        // See [[chars_xml]].
+        look.chars.ground = .None
+        let picture = w.mark_picture(owner, levels.marks[i])
+        let mark = levels.marks[i].xml(1, picture)
+        let below: Under<Look> = Under { own: usual, is_nothing: true }
+        let place: (i64, i64) = (0, 0)
+        if under is .Some(base) {
+            below = Under { own: w.looks.all[base.looks[i]], is_dark: base.is_dark }
+            place = base.places[i]
+            if levels.marks[i].is_same(base.marks[i]) { mark = "" }
+        }
+        let (attributes, inside) = w.para_xml(look, levels.places[i], mark, below, place)
+        let (letters, more) = chars_xml(look.chars, levels.is_dark, Under { own: below.own.chars, is_dark: below.is_dark, is_nothing: below.is_nothing }, .Latin)
+        if !letters.is_empty() || !more.is_empty() { inside.push(tagged("defRPr", letters, more)) }
+        if !attributes.is_empty() || !inside.is_empty() { out.push(tagged("lvl${i + 1}pPr", attributes, inside)) }
+    }
+    out
+}
+
+/// A run at this level with its properties under this name.
+fn Writer.run_look(w: Writer, story: Story, tag: str, look: u64, level: u64, script: Script, link: str) -> str {
+    let base: view Chars = w.looks.all[story.base.looks[level]].chars
+    let under = Under { own: base, is_dark: story.base.is_dark }
+    let (attributes, inside) = chars_xml(w.looks.all[look].chars, story.stand.is_dark, under, script)
+    tagged(tag, attributes, "$inside$link")
+}
+
+/// Writes the text that waits.
+fn Writer.flush(mut w: Writer, story: Story, mut line: Line) {
+    if line.text.is_empty() { return }
+    let text = std.mem.take(mut line.text)
+    let chars: view Chars = w.looks.all[line.look].chars
+    if chars.is_hidden {
+        w.note(.HiddenText)
+        return
+    }
+    let pieces = by_script(text)
+    if chars.is_even() { pieces = [(pieces[0].0, text)] }
+    for (script, piece) in pieces {
+        line.out.push("<a:r>${w.run_look(story, "rPr", line.look, line.level, script, line.link)}<a:t>${escaped(piece)}</a:t></a:r>")
+    }
+    line.has_text = true
+}
+
+/// Adds text as it is.
+fn Writer.put(mut w: Writer, story: Story, mut line: Line, text: str, look: u64, link: str) {
+    if text.is_empty() { return }
+    if line.look != look || line.link != link {
+        w.flush(story, mut line)
+        line.look = look
+        line.link = link.clone()
+    }
+    line.text.push(text)
+}
+
+/// Text of the file. Line ends and spaces in it are one space, and none at the start.
+fn Writer.words(mut w: Writer, story: Story, mut line: Line, text: str, look: u64, link: str) {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if odf.is_blank(text.byte(at)) {
+            if !line.is_after_space { out.push(" ") }
+            line.is_after_space = true
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < text.len() && !odf.is_blank(text.byte(end)) { end += 1 }
+        out.push(text[at..end])
+        line.is_after_space = false
+        at = end
+    }
+    w.put(story, mut line, out, look, link)
+}
+
+/// A field that programs keep up to date.
+fn Writer.field(mut w: Writer, story: Story, mut line: Line, kind: str, text: str, look: u64, link: str) {
+    w.flush(story, mut line)
+    let shown = if text.trim().is_empty() { " " } else { text.trim().clone() }
+    line.out.push("<a:fld id=\"$NUMBER_ID\" type=\"$kind\">${w.run_look(story, "rPr", look, line.level, .Latin, link)}<a:t>${escaped(shown)}</a:t></a:fld>")
+    line.has_text = true
+    line.is_after_space = false
+}
+
+fn Writer.inline(mut w: Writer, mut s: Sheet, story: Story, mut line: Line, parent: odf.Node, look: u64, link: str, nesting: u64) {
+    if nesting > MAX_NESTING {
+        w.note(.TooDeep)
+        return
+    }
+    let at = w.files.trees[parent.file].first_child(parent.id)
+    while at is .Some(id) {
+        let node = odf.Node { file: parent.file, id }
+        if !w.work.step(w.files, node) { return }
+        at = w.files.trees[parent.file].next(id)
+        if w.files.trees[parent.file].is_text(id) {
+            let text = w.files.trees[parent.file].plain(id)
+            w.words(story, mut line, text, look, link)
+        } else if w.files.trees[parent.file].is_element(id) {
+            w.piece(mut s, story, mut line, node, look, link, nesting + 1)
+        }
+    }
+}
+
+fn Writer.piece(mut w: Writer, mut s: Sheet, story: Story, mut line: Line, node: odf.Node, look: u64, link: str, nesting: u64) {
+    let kind = w.files.name(node).to_owned()
+    match kind {
+        "span" => {
+            let own = w.look_named(look, story.scope, .Text, w.files.attr(node, "style-name"))
+            w.inline(mut s, story, mut line, node, own, link, nesting)
+        }
+        "a" => {
+            let to = w.link_to(mut s, w.files.attr(node, "href") ?? "", "")
+            w.inline(mut s, story, mut line, node, look, to ?? link, nesting)
+        }
+        "s" => {
+            let count = odf.whole(w.files.attr(node, "c") ?? "", std.u64.MAX) ?? 1
+            w.put(story, mut line, std.text.repeat(" ", std.num.min(count, MAX_SPACES)), look, link)
+            line.is_after_space = false
+        }
+        "tab" => {
+            w.put(story, mut line, "\t", look, link)
+            line.is_after_space = false
+        }
+        "line-break" => {
+            w.flush(story, mut line)
+            line.out.push("<a:br>${w.run_look(story, "rPr", look, line.level, .Latin, "")}</a:br>")
+            line.is_after_space = false
+        }
+        "page-number" => {
+            // The number of the slide before or after this one can only be text.
+            if w.files.attr(node, "select-page") is .Some(other) {
+                if other != "current" {
+                    w.inline(mut s, story, mut line, node, look, link, nesting)
+                    return
+                }
+            }
+            w.field(story, mut line, "slidenum", if s.number > 0 { "${s.number}" } else { "\u{2039}#\u{203a}" }, look, link)
+        }
+        "date" | "time" => {
+            if w.files.attr_is(node, "fixed", "true") || w.files.attr(node, "date-adjust").is_some() || w.files.attr(node, "time-adjust").is_some() {
+                w.inline(mut s, story, mut line, node, look, link, nesting)
+                return
+            }
+            let format = w.date_kind(story.scope, w.files.attr(node, "data-style-name") ?? "", kind == "time")
+            let text = if format == "datetime1" { w.today.clone() } else { w.files.text_of(node) }
+            w.field(story, mut line, format, text, look, link)
+        }
+        "date-time" => {
+            if s.date.kind.is_empty() { w.put(story, mut line, s.date.text, look, link) } else { w.field(story, mut line, s.date.kind, s.date.text, look, link) }
+            line.is_after_space = false
+        }
+        "footer" | "header" => {
+            let text = if kind == "footer" { s.footer.clone() } else { s.header.clone() }
+            w.put(story, mut line, text, look, link)
+            line.is_after_space = false
+        }
+        "annotation" => w.comment(mut s, node)
+        "note" => { w.note(.Footnotes) }
+        "ruby" => {
+            if w.files.child(node, "ruby-base") is .Some(base) { w.inline(mut s, story, mut line, base, look, link, nesting) }
+            if !(w.files.text_in(node, "ruby-text") ?? "").trim().is_empty() { w.note(.Ruby) }
+        }
+        "event-listeners" | "script" | "title" | "desc" | "annotation-end" | "soft-page-break" | "bookmark" | "bookmark-start" | "bookmark-end" => {}
+        "frame" | "custom-shape" | "g" | "rect" | "line" | "ellipse" | "circle" | "path" | "polygon" | "polyline" | "connector" | "control" => {
+            w.note(.ShapesInText)
+        }
+        _ => w.inline(mut s, story, mut line, node, look, link, nesting)
+    }
+}
+
+/// How a paragraph stands in its list.
+@derive(Copy)
+struct InList { list: Option<u64> = .None, depth: u64 = 0, has_mark: bool = false }
+
+fn Writer.paragraph(mut w: Writer, mut s: Sheet, mut story: Story, node: odf.Node, place: InList) {
+    let level = std.num.min(if place.depth > 0 { place.depth - 1 } else { 0 }, LEVELS - 1)
+    let look = w.look_named(story.stand.looks[level], story.scope, .Para, w.files.attr(node, "style-name"))
+    let own_level: Option<ListLevel> = .None
+    if place.depth > 0 {
+        if place.list is .Some(list) { own_level = w.lists[list].levels[level].clone() }
+    }
+    let mark = Mark {}
+    let start: u64 = 1
+    let has_mark = place.has_mark && w.looks.all[look].para.has_number
+    if has_mark {
+        if own_level is .Some(own) {
+            mark = own.mark.clone()
+            if own.is_odd { w.note(.ListNumbers) }
+            if mark.kind is .Number(kind) { start = story.counters.number(level, kind, own.start) } else { story.counters.interrupt(level) }
+        }
+    } else { story.counters.interrupt(level) }
+    let indents = w.indents(w.looks.all[look].para, own_level, has_mark && own_level.is_some())
+    let is_same = mark.is_same(story.base.marks[level]) && start == 1
+    let picture = if is_same { "" } else { w.mark_picture(s.part, mark) }
+    let signs = if is_same { "" } else { mark.xml(start, picture) }
+    let base: view Look = w.looks.all[story.base.looks[level]]
+    let under = Under { own: base }
+    let (attributes, inside) = w.para_xml(w.looks.all[look], indents, signs, under, story.base.places[level])
+    if level > 0 { attributes.push(" lvl=\"$level\"") }
+    if s.current != 0 { for name in w.names_of(node) { let _ = s.paragraphs.insert(name.clone(), (s.current, story.out.count)) } }
+
+    let line = Line { look, level }
+    w.inline(mut s, story, mut line, node, look, "", 0)
+    w.flush(story, mut line)
+    if !line.has_text { line.out.push(w.run_look(story, "endParaRPr", line.look, level, .Latin, "")) }
+    let props = if attributes.is_empty() && inside.is_empty() { "" } else { tagged("pPr", attributes, inside) }
+    story.out.xml.push("<a:p>$props${line.out}</a:p>")
+    story.out.count += 1
+    if line.has_text { story.out.has_text = true }
+    w.written += line.out.len()
+}
+
+fn Writer.blocks(mut w: Writer, mut s: Sheet, mut story: Story, parent: odf.Node, place: InList, nesting: u64) {
+    if nesting > MAX_NESTING {
+        w.note(.TooDeep)
+        return
+    }
+    let at = w.files.first(parent)
+    // Only the first paragraph of an item has a mark.
+    let mark = place.has_mark
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { return }
+        at = w.files.next(node)
+        match w.files.name(node) {
+            "p" | "h" => {
+                w.paragraph(mut s, mut story, node, InList { list: place.list, depth: place.depth, has_mark: mark })
+                mark = false
+            }
+            "list" => w.list(mut s, mut story, node, place, nesting + 1)
+            "section" | "numbered-paragraph" | "index-body" | "table-of-content" => w.blocks(mut s, mut story, node, place, nesting + 1)
+            "table" => {
+                w.note(.TablesInText)
+                w.table_lines(mut s, mut story, node, nesting + 1)
+            }
+            "frame" | "custom-shape" | "g" | "rect" | "line" | "ellipse" | "circle" | "path" | "polygon" | "polyline" | "connector" | "control" => {
+                w.note(.ShapesInText)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Writer.list(mut w: Writer, mut s: Sheet, mut story: Story, node: odf.Node, outer: InList, nesting: u64) {
+    if nesting > MAX_LIST_DEPTH {
+        w.note(.TooDeep)
+        return
+    }
+    let list = outer.list
+    if w.files.attr(node, "style-name") is .Some(name) { if w.list_named(story.scope, name) is .Some(own) { list = .Some(own) } }
+    if list.is_none() { list = story.stand.list }
+    let level = std.num.min(outer.depth, LEVELS - 1)
+    let goes_on = w.files.attr_is(node, "continue-numbering", "true") || w.files.attr(node, "continue-list").is_some()
+    if !goes_on && !w.is_from_powerpoint { story.counters.numbers[level] = .None }
+    let at = w.files.first(node)
+    while at is .Some(item) {
+        if !w.work.step(w.files, item) { return }
+        at = w.files.next(item)
+        let kind = w.files.name(item)
+        if kind != "list-item" && kind != "list-header" { continue }
+        if odf.whole(w.files.attr(item, "start-value") ?? "", 32767) is .Some(start) { story.counters.numbers[level] = .Some(start) }
+        let own = list
+        if w.files.attr(item, "style-override") is .Some(name) { if w.list_named(story.scope, name) is .Some(other) { own = .Some(other) } }
+        w.blocks(mut s, mut story, item, InList { list: own, depth: outer.depth + 1, has_mark: kind == "list-item" }, nesting + 1)
+    }
+}
+
+/// The paragraphs of an element. There is always one, as PowerPoint wants it.
+fn Writer.text(mut w: Writer, mut s: Sheet, node: odf.Node, scope: Scope, stand: Stand, base: Base) -> Written {
+    let story = Story { stand: stand.clone(), base: base.clone(), scope, counters: Counters.new() }
+    w.blocks(mut s, mut story, node, InList {}, 0)
+    if story.out.count == 0 {
+        story.out.xml = "<a:p>${w.run_look(story, "endParaRPr", stand.looks[0], 0, .Latin, "")}</a:p>"
+        story.out.count = 1
+    }
+    story.out.clone()
+}

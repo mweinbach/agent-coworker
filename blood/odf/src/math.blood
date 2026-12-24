@@ -1,5 +1,5 @@
 /// Equations, which are documents in MathML inside of the file. They become Word's own.
-namespace doc_odt
+namespace odf
 
 priv const MATH: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
 /// Parts of an equation inside of each other.
@@ -13,8 +13,18 @@ priv const CLOSING: str = ")]}|\u{2016}\u{27e9}\u{232a}\u{2309}\u{230b}\u{27e7}"
 /// What a sum doesn't go over any more.
 priv const ENDS_SUM: str = "=<>\u{2264}\u{2265}\u{2260}\u{2248}\u{2261}\u{221d}\u{2192}\u{21d2}\u{21d4}+-\u{2212}\u{b1}\u{2213},;"
 
-/// The equation in an element `math`. None when there is nothing in it.
-fn Reader.equation(mut r: Reader, node: Node) -> Option<str> {
+@derive(Copy)
+priv struct MathReader { files: view Files, work: Work }
+
+/// The equation in an element `math`, as Office Math for Word. None when there is nothing in it.
+pub fn equation(f: Files, mut work: Work, node: Node) -> Option<str> {
+    let r = MathReader { files: f, work }
+    let made = r.equation(node)
+    work = r.work
+    made
+}
+
+priv fn MathReader.equation(mut r: MathReader, node: Node) -> Option<str> {
     let left = MAX_EQUATION
     let inside = r.math_row(node, 0, mut left)
     if !inside.contains("<m:t ") && !inside.contains("<m:chr ") { return .None }
@@ -22,7 +32,7 @@ fn Reader.equation(mut r: Reader, node: Node) -> Option<str> {
 }
 
 /// The parts of an element, one after the other.
-fn Reader.math_row(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+priv fn MathReader.math_row(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> str {
     let parts = r.math_parts(node)
     if parts.is_empty() {
         // Some programs put the text right into the row.
@@ -32,11 +42,11 @@ fn Reader.math_row(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str 
     r.math_list(parts, depth, mut left)
 }
 
-fn Reader.math_parts(mut r: Reader, node: Node) -> Vec<Node> {
+priv fn MathReader.math_parts(mut r: MathReader, node: Node) -> Vec<Node> {
     let out: Vec<Node> = []
     let at = r.files.first(node)
     while at is .Some(part) {
-        if !r.step(part) { break }
+        if !r.work.step(r.files, part) { break }
         at = r.files.next(part)
         let name = r.files.name(part)
         if name != "annotation" && name != "annotation-xml" { out.push(part) }
@@ -44,7 +54,7 @@ fn Reader.math_parts(mut r: Reader, node: Node) -> Vec<Node> {
     out
 }
 
-fn Reader.math_list(mut r: Reader, parts: Vec<Node>, depth: u64, mut left: u64) -> str {
+priv fn MathReader.math_list(mut r: MathReader, parts: Vec<Node>, depth: u64, mut left: u64) -> str {
     let first: u64 = 0
     let end = parts.len()
     let open = r.bracket_at(parts, 0, OPENING)
@@ -74,7 +84,7 @@ fn Reader.math_list(mut r: Reader, parts: Vec<Node>, depth: u64, mut left: u64) 
 }
 
 /// The text of a sign that is one of these.
-fn Reader.bracket_at(r: Reader, parts: Vec<Node>, at: u64, of: str) -> Option<str> {
+priv fn MathReader.bracket_at(r: MathReader, parts: Vec<Node>, at: u64, of: str) -> Option<str> {
     if at >= parts.len() { return .None }
     if r.files.name(parts[at]) != "mo" { return .None }
     let text = r.files.text_of(parts[at]).trim().clone()
@@ -84,7 +94,7 @@ fn Reader.bracket_at(r: Reader, parts: Vec<Node>, at: u64, of: str) -> Option<st
 }
 
 /// Whether the first bracket of these belongs to the last one.
-fn Reader.is_one_pair(r: Reader, parts: Vec<Node>, open: str, close: str) -> bool {
+priv fn MathReader.is_one_pair(r: MathReader, parts: Vec<Node>, open: str, close: str) -> bool {
     if open.is_empty() && close.is_empty() { return false }
     let depth: i64 = 0
     for i in 0..parts.len() - 1 {
@@ -107,14 +117,14 @@ priv fn fence(open: str, close: str, between: str, insides: Vec<str>) -> str {
 
 priv fn value(tag: str, given: str) -> str { "<m:$tag m:val=\"${office_files.escape_attribute(given, .Word)}\"/>" }
 
-fn Reader.ends_sum(r: Reader, node: Node, is_first: bool) -> bool {
+priv fn MathReader.ends_sum(r: MathReader, node: Node, is_first: bool) -> bool {
     if is_first || r.files.name(node) != "mo" { return false }
     let text = r.files.text_of(node).trim().clone()
     is_one_sign(text) && ENDS_SUM.contains(text)
 }
 
 /// A sum, a product or an integral with what is above and below it, up to the part that it goes over.
-fn Reader.large_sign(mut r: Reader, node: Node, depth: u64, mut left: u64) -> Option<str> {
+priv fn MathReader.large_sign(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> Option<str> {
     let kind = r.files.name(node).to_owned()
     let (has_sub, has_sup): (bool, bool) = match kind {
         "mo" => (false, false)
@@ -139,18 +149,18 @@ fn Reader.large_sign(mut r: Reader, node: Node, depth: u64, mut left: u64) -> Op
 }
 
 /// One part of an equation. Text that is too deep, or in something unknown, is still there.
-fn Reader.math_part(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
-    if r.is_full { return "" }
+priv fn MathReader.math_part(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> str {
+    if r.work.is_full { return "" }
     let out = r.math_inside(node, depth, mut left)
     if out.len() > left {
-        r.is_full = true
+        r.work.is_full = true
         return ""
     }
     left -= out.len()
     out
 }
 
-fn Reader.math_inside(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+priv fn MathReader.math_inside(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> str {
     let kind = r.files.name(node).to_owned()
     if depth >= MAX_DEPTH { return math_run(r.files.text_of(node), "") }
     match kind {
@@ -214,7 +224,7 @@ fn Reader.math_inside(mut r: Reader, node: Node, depth: u64, mut left: u64) -> s
 }
 
 /// A sign right above or below something, such as a hat, an arrow or a brace.
-fn Reader.accent(mut r: Reader, parts: Vec<Node>, is_above: bool, depth: u64, mut left: u64) -> Option<str> {
+priv fn MathReader.accent(mut r: MathReader, parts: Vec<Node>, is_above: bool, depth: u64, mut left: u64) -> Option<str> {
     if r.files.name(parts[1]) != "mo" { return .None }
     let sign = r.files.text_of(parts[1]).trim().clone()
     if sign is "\u{23de}" | "\u{23df}" | "\u{23dc}" | "\u{23dd}" {
@@ -244,7 +254,7 @@ fn Reader.accent(mut r: Reader, parts: Vec<Node>, is_above: bool, depth: u64, mu
 }
 
 /// A sign with others at its corners: first those behind it, and then those in front of it.
-fn Reader.scripts(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+priv fn MathReader.scripts(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> str {
     let parts = r.math_parts(node)
     if parts.is_empty() { return "" }
     let out = r.math_part(parts[0], depth + 1, mut left)
@@ -261,7 +271,7 @@ fn Reader.scripts(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
         at += 2
         if sub.is_empty() && sup.is_empty() { continue }
         if out.len() + sub.len() + sup.len() > left {
-            r.is_full = true
+            r.work.is_full = true
             return ""
         }
         // All that is there is written once more each time.
@@ -279,7 +289,7 @@ fn Reader.scripts(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
     out
 }
 
-fn Reader.math_table(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+priv fn MathReader.math_table(mut r: MathReader, node: Node, depth: u64, mut left: u64) -> str {
     let rows = ""
     let most: u64 = 1
     for row in r.math_parts(node) {
@@ -289,7 +299,7 @@ fn Reader.math_table(mut r: Reader, node: Node, depth: u64, mut left: u64) -> st
         for cell in cells { rows.push("<m:e>${r.math_row(cell, depth + 1, mut left)}</m:e>") }
         rows.push("</m:mr>")
         if rows.len() > left {
-            r.is_full = true
+            r.work.is_full = true
             return ""
         }
     }

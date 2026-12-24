@@ -1,0 +1,417 @@
+/// Animations: which effect of PowerPoint each of the file becomes, when it starts, and what it moves.
+namespace slide_odp
+
+/// Effects on one slide. More than this only makes a file slow.
+const MAX_EFFECTS: u64 = 2000
+/// Elements of animations in each other.
+const MAX_MOTION_DEPTH: u64 = 12
+
+/// An effect as the file has it.
+struct Move {
+    start: slide_motion.Start
+    /// What a click has to hit for it. None in the main sequence.
+    cause: Option<str>
+    node: odf.Node
+}
+
+/// What an effect is in PowerPoint, and whether it looks the same.
+struct Known { name: str, direction: str = "", is_same: bool = true }
+
+fn exactly(name: str) -> Known { Known { name: name.clone() } }
+
+fn roughly(name: str, direction: str) -> Known { Known { name: name.clone(), direction: direction.clone(), is_same: false } }
+
+/// An entrance or exit, by the last part of its name in the file.
+fn known_entrance(name: str) -> Known {
+    match name {
+        "appear" | "disappear" => exactly("appear")
+        "fly-in" | "fly-out" => exactly("fly")
+        "venetian-blinds" => exactly("blinds")
+        "box" | "circle" | "diamond" | "plus" | "split" | "wheel" | "wipe" | "zoom" | "swivel" | "checkerboard" | "bounce" | "float" => exactly(name)
+        "dissolve-in" | "dissolve" => exactly("dissolve")
+        "random-bars" => exactly("random_bars")
+        "fade-in" | "fade-out" | "fade" => exactly("fade")
+        "fade-in-and-zoom" | "fade-out-and-zoom" => exactly("zoom")
+        "fade-in-and-swivel" | "fade-out-and-swivel" => exactly("swivel")
+        "turn-and-grow" | "turn-and-shrink" => exactly("grow_turn")
+        "ascend" => Known { name: "float", direction: "up" }
+        "descend" => Known { name: "float", direction: "down" }
+        "rise-up" | "curve-up" | "foldup" | "glide" => roughly("float", "up")
+        "sink-down" | "curve-down" => roughly("float", "down")
+        "crawl-in" | "crawl-out" | "peek-in" | "peek-out" | "ease-in" | "ease-out" | "movie-credits" | "whip" | "sling" | "swish" | "breaks" | "boomerang" => roughly("fly", "")
+        "wedge" => roughly("wheel", "1")
+        "diagonal-squares" => roughly("wipe", "")
+        "spiral-in" | "spiral-out" | "stretchy" | "collapse" | "expand" | "compress" | "magnify" | "contract" => roughly("zoom", "")
+        "spin-in" | "spin-out" | "center-revolve" | "pinwheel" | "flip" => roughly("grow_turn", "")
+        _ => roughly("fade", "")
+    }
+}
+
+/// An emphasis, by the last part of its name.
+fn known_emphasis(name: str) -> Known {
+    match name {
+        "fill-color" => exactly("fill_color")
+        "font-color" => exactly("font_color")
+        "line-color" => exactly("line_color")
+        "grow-and-shrink" => exactly("grow_shrink")
+        "spin" | "transparency" | "darken" | "lighten" | "desaturate" | "teeter" | "wave" => exactly(name)
+        "bold-flash" => exactly("bold_flash")
+        "bold-reveal" => exactly("bold_reveal")
+        "reveal-underline" => exactly("underline")
+        "complementary-color" => exactly("complementary_color")
+        "complementary-color-2" | "contrasting-color" => roughly("complementary_color", "")
+        "color-over-by-word" | "color-over-by-letter" | "color-wave" | "style-emphasis" => roughly("font_color", "")
+        "color-blend" | "grow-with-color" => roughly("object_color", "")
+        "vertical-highlight" | "flicker" => roughly("color_pulse", "")
+        "flash-bulb" => exactly("pulse")
+        _ => roughly("pulse", "")
+    }
+}
+
+/// The direction that an effect of PowerPoint has for one of the file. Files that were .pptx before have its numbers.
+fn way_of(kind: slide_motion.EffectKind, sub: str) -> Option<str> {
+    let all = kind.directions()
+    let wanted = match sub {
+        "downward" => "down"
+        "upward" => "up"
+        "horizontal" | "vertical" | "across" | "in" | "out" => sub.clone()
+        "left-to-bottom" | "right-to-bottom" => "from_top"
+        "left-to-top" | "right-to-top" => "from_bottom"
+        _ => sub.replace("-", "_")
+    }
+    for one in all { if one.name == wanted { return .Some(one.name.clone()) } }
+    let number = odf.whole(sub, 1000)?
+    for one in all { if one.number == number { return .Some(one.name.clone()) } }
+    .None
+}
+
+/// All effects of a slide in their order.
+fn Writer.moves(mut w: Writer, page: odf.Node) -> Vec<Move> {
+    let out: Vec<Move> = []
+    let at = w.files.first(page)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { break }
+        at = w.files.next(node)
+        let kind = w.files.name(node)
+        if kind == "par" || kind == "seq" { w.moves_in(node, .None, 0, mut out) }
+        // Files of before 2005 have another list of effects.
+        if kind == "animations" && w.files.first(node).is_some() { w.note(.Animations) }
+    }
+    out
+}
+
+fn Writer.moves_in(mut w: Writer, parent: odf.Node, cause: Option<str>, depth: u64, mut out: Vec<Move>) {
+    if depth > MAX_MOTION_DEPTH { return }
+    let at = w.files.first(parent)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) || out.len() == MAX_EFFECTS { return }
+        at = w.files.next(node)
+        let kind = w.files.name(node)
+        if kind != "par" && kind != "seq" && kind != "iterate" { continue }
+        let begin = w.attr(node, "begin")
+        // How the slide itself comes in, see [[Writer.slide_change]].
+        if begin.ends_with(".begin") { continue }
+        let own = cause.clone()
+        if begin.ends_with(".click") { own = .Some(begin[..begin.len() - 6].clone()) }
+        match w.attr(node, "node-type") {
+            "on-click" => out.push(Move { start: .Click, cause: own, node })
+            "with-previous" => out.push(Move { start: .With, cause: own, node })
+            "after-previous" => out.push(Move { start: .After, cause: own, node })
+            _ => w.moves_in(node, own, depth + 1, mut out)
+        }
+    }
+}
+
+/// What the steps of an effect say together.
+struct Steps {
+    target: str = ""
+    /// Which part of the target: all of it, only the text, or only what is behind it.
+    item: str = ""
+    seconds: f64 = 0.0
+    color: Option<drawing.Color> = .None
+    path: str = ""
+    /// By how much it grows, turns or gets clear.
+    scale: Option<f64> = .None
+    turn: Option<f64> = .None
+    opacity: Option<f64> = .None
+    has_sound: bool = false
+    command: str = ""
+}
+
+/// The first of two numbers, such as `0.5,0.5`.
+fn first_number(raw: str) -> Option<f64> {
+    let end = raw.find(",") catch { NotFound => raw.len() }
+    let out = odf.number(raw[..end].trim())?
+    if std.f64.is_finite(out) && out.abs() < 1e6 { .Some(out) } else { .None }
+}
+
+fn Writer.steps_of(mut w: Writer, effect: odf.Node) -> Steps {
+    let out = Steps { target: w.attr(effect, "targetElement"), item: w.attr(effect, "sub-item") }
+    let at = w.files.first(effect)
+    while at is .Some(step) {
+        if !w.work.step(w.files, step) { break }
+        at = w.files.next(step)
+        let kind = w.files.name(step).to_owned()
+        if kind == "audio" {
+            out.has_sound = true
+            continue
+        }
+        if kind == "command" { out.command = w.attr(step, "command") }
+        if out.target.is_empty() {
+            out.target = w.attr(step, "targetElement")
+            out.item = w.attr(step, "sub-item")
+        }
+        let end = (seconds_in(w.attr(step, "begin")) ?? 0.0) + (seconds_in(w.attr(step, "dur")) ?? 0.0)
+        out.seconds = std.f64.max(out.seconds, std.f64.min(end, 3600.0))
+        match kind {
+            "animateColor" => if out.color.is_none() { out.color = odf.color(w.attr(step, "to")) }
+            "set" => {
+                let name = w.attr(step, "attributeName")
+                if name == "opacity" {
+                    out.opacity = odf.share(w.attr(step, "to"))
+                    if out.opacity.is_none() { out.opacity = first_number(w.attr(step, "to")) }
+                }
+                if name.ends_with("color") && out.color.is_none() { out.color = odf.color(w.attr(step, "to")) }
+            }
+            "animateMotion" => if out.path.is_empty() { out.path = w.attr(step, "path") }
+            "animateTransform" => {
+                let (by, to) = (first_number(w.attr(step, "by")), first_number(w.attr(step, "to")))
+                if w.files.attr_is(step, "type", "rotate") { out.turn = if by.is_some() { by } else { to } } else if w.files.attr_is(step, "type", "scale") {
+                    out.scale = if to is .Some(own) { .Some(own * 100.0) } else if by is .Some(own) { .Some((1.0 + own) * 100.0) } else { .None }
+                }
+            }
+            "transitionFilter" => if out.color.is_none() { out.color = odf.color(w.attr(step, "fadeColor")) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A path for a shape to move along, as PowerPoint writes it. None for one that goes nowhere.
+fn motion_path(raw: str) -> Option<str> {
+    let out = ""
+    let count: u64 = 0
+    for mark in odf.path_marks(raw) {
+        if count > 20000 { return .None }
+        count += 1
+        match mark {
+            .Move(a) => out.push("M ${share_text(a.x)} ${share_text(a.y)} ")
+            .Line(a) => out.push("L ${share_text(a.x)} ${share_text(a.y)} ")
+            .Curve(a, b, c) => out.push("C ${share_text(a.x)} ${share_text(a.y)} ${share_text(b.x)} ${share_text(b.y)} ${share_text(c.x)} ${share_text(c.y)} ")
+            .Close => out.push("Z ")
+            .End => {}
+        }
+    }
+    if count < 2 { return .None }
+    slide_motion.clean_path("${out}E")
+}
+
+/// A number of a path. Lines that end far outside of the slide are cut.
+fn share_text(value: f64) -> str {
+    let millionths = nearest(value * 1000000.0, 100000000.0)
+    let size = millionths.abs()
+    let rest = "${1000000 + size % 1000000}"
+    "${if millionths < 0 { "-" } else { "" }}${size / 1000000}.${rest[1..]}"
+}
+
+/// What an effect moves: the number of a shape, and which part of it.
+fn Writer.target_of(w: Writer, s: Sheet, steps: Steps, spreads: bool) -> Option<(u64, slide_motion.Part)> {
+    if s.paragraphs.get_cloned(steps.target) is .Some((shape, number)) { return if s.there.contains(shape) { .Some((shape, .Paragraphs(number, number))) } else { .None } }
+    let id = s.ids.get_cloned(steps.target)?
+    if !s.there.contains(id) { return .None }
+    if s.texts.get_cloned(id) is .Some(count) {
+        if steps.item == "text" && !spreads { return .Some((id, .Paragraphs(0, std.num.max(count, 1) - 1))) }
+        if steps.item == "background" { return .Some((id, .Body)) }
+    }
+    .Some((id, .Whole))
+}
+
+/// The numbers of the shapes that can have text, among what PowerPoint lists with its animations.
+fn text_shapes(tree: office_files.Xml) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in tree.find_all(tree.root(), "nvSpPr") {
+        if tree.child(id, "cNvPr") is .Some(own) { if tree.attr(own, "id") is .Some(number) { let _ = out.insert(number) } }
+    }
+    out
+}
+
+/// The effects of the slide in PowerPoint's form, by what starts them.
+struct Sequences { causes: Vec<Option<str>> = [], lists: Vec<Vec<slide_motion.Entry>> = [] }
+
+fn Sequences.add(mut q: Sequences, cause: Option<str>, entry: slide_motion.Entry) {
+    for i in 0..q.causes.len() {
+        if q.causes[i] == cause {
+            q.lists[i].push(entry)
+            return
+        }
+    }
+    q.causes.push(cause.clone())
+    q.lists.push([entry])
+}
+
+/// The lists of builds of shapes: the next number of each, and which paragraph was the last.
+struct Builds { next: std.BTreeMap<u64, u64> = std.BTreeMap.new(), last: std.BTreeMap<u64, u64> = std.BTreeMap.new() }
+
+/// Paragraphs that come one after the other are one build.
+fn Builds.group(mut b: Builds, shape: u64, part: slide_motion.Part) -> u64 {
+    let next = b.next.get_cloned(shape) ?? 0
+    if part is .Paragraphs(from, to) {
+        if from == to {
+            if b.last.get_cloned(shape) is .Some(before) {
+                if from > before {
+                    let _ = b.last.insert(shape, from)
+                    return next - 1
+                }
+            }
+            let _ = b.last.insert(shape, from)
+            let _ = b.next.insert(shape, next + 1)
+            return next
+        }
+    }
+    let _ = b.last.remove(shape)
+    let _ = b.next.insert(shape, next + 1)
+    next
+}
+
+/// Adds the effects of a slide to it.
+fn Writer.add_effects(mut w: Writer, s: Sheet, moves: Vec<Move>, mut tree: office_files.Xml) fails { office_files.Error } {
+    let all = Sequences {}
+    let builds = Builds {}
+    let texts = text_shapes(tree)
+    for one in moves {
+        let node = one.node
+        let steps = w.steps_of(node)
+        if steps.has_sound { w.note(.Sounds) }
+        let class = w.attr(node, "preset-class")
+        // Films and sounds play by themselves, see [[Writer.with_motion]].
+        if class == "media-call" || (!steps.command.is_empty() && class.is_empty()) {
+            w.note(.Animations)
+            continue
+        }
+        let spread: Option<slide_motion.SpreadWish> = match w.attr(node, "iterate-type") {
+            "by-word" => .Some(slide_motion.SpreadWish { unit: .Word, share: 0.1 })
+            "by-letter" => .Some(slide_motion.SpreadWish { unit: .Letter, share: 0.1 })
+            _ => .None
+        }
+        if spread is .Some(own) {
+            let wait = seconds_in(w.attr(node, "iterate-interval")) ?? 0.0
+            if steps.seconds > 0.0 { spread = .Some(slide_motion.SpreadWish { unit: own.unit, share: std.f64.clamp(wait / steps.seconds, 0.0, 1.0) }) }
+        }
+        let .Some((shape, part)) = w.target_of(s, steps, spread.is_some()) else {
+            w.note(.AnimatedNothing)
+            continue
+        }
+        let name = w.attr(node, "preset-id")
+        let (short, own_class) = split_name(name, class)
+        let known = match own_class {
+            .Emphasis => known_emphasis(short)
+            .Path => Known { name: "custom_path" }
+            _ => known_entrance(short)
+        }
+        if name.contains("physics") {
+            w.note(.Physics)
+            known = if own_class == .Emphasis { exactly("pulse") } else { exactly("fly") }
+        } else if !known.is_same { w.note(.Animations) }
+        let kind_class: slide_motion.Class = if own_class == .Exit { .Entrance } else { own_class }
+        let kind = slide_motion.EffectKind.find(known.name, .Some(kind_class)) ?? fail error("There is no effect '${known.name}'.")
+        if own_class == .Exit && !kind.leaves { kind = slide_motion.EffectKind.find("fade", .Some(.Entrance)) ?? fail error("There is no effect 'fade'.") }
+        let wish = slide_motion.Wish.new(kind, own_class)
+        if way_of(kind, w.attr(node, "preset-sub-type")) is .Some(way) { wish.direction = way } else if way_of(kind, known.direction) is .Some(way) { wish.direction = way }
+        if steps.seconds > 0.0 && kind.name != "appear" { wish.seconds = std.f64.max(steps.seconds, 0.001) }
+        if own_class == .Path {
+            wish.path = motion_path(steps.path)
+            if wish.path.is_none() {
+                w.note(.Animations)
+                continue
+            }
+        }
+        if kind.needs_color {
+            if steps.color is .Some(color) { wish.color = .Some(color_xml(color, 100000)) } else {
+                w.note(.Animations)
+                wish.color = .Some(color_xml(drawing.Color.rgb(255, 0, 0), 100000))
+            }
+        }
+        match kind.name {
+            "grow_shrink" => if steps.scale is .Some(size) { wish.amount = .Some(std.f64.clamp(size, 1.0, 10000.0)) }
+            "spin" => if steps.turn is .Some(turn) { if turn != 0.0 { wish.amount = .Some(std.f64.clamp(turn.abs(), 1.0, 36000.0)) } }
+            "transparency" => if steps.opacity is .Some(shown) { wish.amount = .Some(std.f64.clamp((1.0 - shown) * 100.0, 0.0, 100.0)) }
+            _ => {}
+        }
+        if kind.name == "spin" { if steps.turn is .Some(turn) { if turn < 0.0 && kind.directions().len() > 1 { wish.direction = kind.directions()[1].name.clone() } } }
+        let group: Option<u64> = if texts.contains("$shape") { .Some(builds.group(shape, part)) } else { .None }
+        let id = slide_motion.new_effect(mut tree, wish, "$shape", part, group)?
+        let entry = slide_motion.Entry { start: one.start, delay: seconds_in(w.attr(node, "begin")) ?? 0.0, length: wish.seconds, node: id }
+        if spread.is_some() { entry.set_spread(mut tree, spread) }
+        match w.attr(node, "repeatCount") {
+            "" => {}
+            "indefinite" => entry.set_repeat(mut tree, .UntilEnd)?
+            raw => if first_number(raw) is .Some(count) { if count > 0.0 && count != 1.0 { entry.set_repeat(mut tree, .Times(std.f64.min(count, 10000.0)))? } }
+        }
+        let cause: Option<str> = .None
+        if one.cause is .Some(target) {
+            let from = s.ids.get_cloned(target) ?? 0
+            if !s.there.contains(from) {
+                w.note(.AnimatedNothing)
+                continue
+            }
+            cause = .Some("$from")
+        }
+        all.add(cause, entry)
+    }
+    // The main sequence comes first.
+    for i in 0..all.causes.len() { if all.causes[i].is_none() { slide_motion.put_entries(mut tree, .None, all.lists[i])? } }
+    for i in 0..all.causes.len() { if all.causes[i] is .Some(shape) { slide_motion.put_entries(mut tree, .Some(slide_motion.Cause.click(shape)), all.lists[i])? } }
+}
+
+/// The last part of the name of an effect and its class, such as `fly-in` and the class for entrances of `ooo-entrance-fly-in`.
+fn split_name(name: str, class: str) -> (str, slide_motion.Class) {
+    let known: slide_motion.Class = match class {
+        "exit" => .Exit
+        "emphasis" => .Emphasis
+        "motion-path" => .Path
+        _ => .Entrance
+    }
+    for start in ["ooo-entrance-", "ooo-exit-", "ooo-emphasis-", "ooo-motionpath-"] { if name.starts_with(start) { return (name[start.len()..].clone(), known) } }
+    (name.clone(), known)
+}
+
+/// Adds how a slide comes in, its animations, and how its sounds and films play.
+fn Writer.with_motion(mut w: Writer, s: Sheet, page: odf.Node, own: odf.Attributes, has_no_clicks: bool, move source: str) -> str fails { office_files.Error } {
+    let chain = w.chain(.Slides, .Page, w.attr(page, "style-name"))
+    let change = w.slide_change(page, own, chain, has_no_clicks)
+    let moves = w.moves(page)
+    if change.is_none() && moves.is_empty() && s.played.is_empty() { return move source }
+    let tree = office_files.Xml.parse(move source, .Slide)?
+    if change is .Some(wish) { wish.write(mut tree)? }
+    if !moves.is_empty() { w.add_effects(s, moves, mut tree)? }
+    for media in s.played {
+        let now = slide_motion.Timeline.read(slide_files.root_of(tree), slide_files.Scheme.new(slide_files.Theme.plain(), .None))
+        // Impress plays them as soon as their slide is there.
+        let wish = slide_motion.MediaWish { start: .Some(.Automatic), volume: media.volume, is_muted: .Some(media.is_muted), loops: .Some(media.loops) }
+        wish.write(mut tree, slide_motion.Media { shape: "${media.shape}", is_video: media.is_video, file: .Missing, start: .OnClick }, now)?
+    }
+    tree.write()?
+}
+
+test "paths of files become those of PowerPoint" {
+    assert motion_path("M0.05-0.04h0.1v-0.1") == slide_motion.clean_path("M 0.05 -0.04 L 0.15 -0.04 L 0.15 -0.14 E")
+    assert motion_path("").is_none() && motion_path("nonsense").is_none() && motion_path("M0 0").is_none()
+    assert share_text(-0.5) == "-0.500000" && share_text(1.25) == "1.250000" && share_text(0.0 / 0.0) == "0.000000"
+}
+
+test "all effects exist in PowerPoint" {
+    for name in ["appear", "fly-in", "venetian-blinds", "wheel", "dissolve", "random-bars", "fade-in-and-zoom", "turn-and-grow", "ascend", "sink-down", "peek-in", "wedge", "collapse", "pinwheel", "unknown", "bounce"] {
+        assert slide_motion.EffectKind.find(known_entrance(name).name, .Some(.Entrance)).is_some()
+    }
+    for name in ["fill-color", "line-color", "spin", "teeter", "bold-flash", "bold-reveal", "reveal-underline", "contrasting-color", "color-blend", "flicker", "unknown", "color-wave", "transparency", "grow-and-shrink"] {
+        assert slide_motion.EffectKind.find(known_emphasis(name).name, .Some(.Emphasis)).is_some()
+    }
+    let .Some(fly) = slide_motion.EffectKind.find("fly", .Some(.Entrance)) else { assert false }
+    assert way_of(fly, "from-top-left") == .Some("from_top_left") && way_of(fly, "2") == .Some("from_right") && way_of(fly, "odd").is_none()
+}
+
+test "paragraphs that come one after the other are one build" {
+    let b = Builds {}
+    assert b.group(3, .Paragraphs(0, 0)) == 0 && b.group(3, .Paragraphs(1, 1)) == 0 && b.group(4, .Whole) == 0
+    assert b.group(3, .Paragraphs(0, 0)) == 1 && b.group(3, .Whole) == 2 && b.group(3, .Paragraphs(1, 1)) == 3
+}

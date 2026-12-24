@@ -37,3 +37,21 @@ fn all_ids(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
     let tree = ed.deck.package.open_xml(part)?
     std.text.join([own.id.clone() for own in list_shapes(ed.deck.package.trees[tree])], " ")
 }
+
+test "slides can be copied from an OpenDocument presentation" {
+    provide { std.sys.Host } {
+        let files = Files.new()
+        files.today = "7/25/2026"
+        files.add("other.odp", old_file("interop/slide_odp/powerpoint.odp")?)
+        files.add("areas.fodp", old_file("interop/slide_odp/areas.fodp")?)
+        files.add("locked.odp", old_file("interop/slide_odp/locked.odp")?)
+        let ed = build("[{ 'layout': 'blank' }]")?
+        let _ = refuse_or(mut ed, json_of("[{ 'op': 'copy_slides', 'from_file': 'other.odp', 'all': true }, { 'op': 'copy_slides', 'from_file': 'areas.fodp', 'all': true }]")?, files)?
+        assert faults(mut ed)? == "" && ed.slide_count()? == 7
+        assert told(shown(mut ed, 3)?, "title") == "Points"
+        let version = ed.version()
+        let refused = (try refuse_or(mut ed, json_of("[{ 'op': 'copy_slides', 'from_file': 'locked.odp', 'all': true }]")?, files)).err()
+        assert refused is .Some(e) && e.message.contains("Cannot copy from 'locked.odp': ${slide_odp.PASSWORD}")
+        assert ed.version() == version
+    }
+}

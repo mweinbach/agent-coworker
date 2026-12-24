@@ -12,7 +12,7 @@ priv const MAX_OBJECT_LINES: u64 = 2000
 priv const MAX_GAP: u64 = 5
 
 /// The first element of the object in a frame. Its file is one more of the trees until [[Reader.close_objects]].
-fn Reader.open_object(mut r: Reader, frame: Node) -> Option<Node> {
+fn Reader.open_object(mut r: Reader, frame: odf.Node) -> Option<odf.Node> {
     let holder = r.files.child(frame, "object")?
     // Some programs write the object right here.
     if r.files.first(holder) is .Some(inside) { return .Some(inside) }
@@ -22,41 +22,45 @@ fn Reader.open_object(mut r: Reader, frame: Node) -> Option<Node> {
     if name.is_empty() { return .None }
     name.push("/content.xml")
     if !r.pictures.archive.contains(name) { return .None }
-    let text = part_text(mut r.pictures.archive, name)?
+    let text = odf.part_text(mut r.pictures.archive, name)?
     // One object can be used many times, and is read each time.
     r.styles.work.add(1000 + text.len())
-    if r.styles.work.is_over() {
-        r.is_full = true
-        return .None
-    }
-    let tree = tree_of(text)?
+    if r.styles.work.is_full { return .None }
+    let tree = odf.tree_of(text)?
     r.files.trees.push(move tree)
     .Some(r.files.root(r.files.trees.len() - 1))
 }
 
 fn Reader.close_objects(mut r: Reader, trees: u64) { r.files.trees.truncate(trees) }
 
+/// Makes a chart of an object, and gives its number. None for other objects, and for charts that Word can't show like this.
+fn Reader.chart(mut r: Reader, object: odf.Node) -> Option<u64> {
+    let own = odf.chart_of(r.files, mut r.styles.work, object)?
+    if own.has_depth { r.has_deep_charts = true }
+    r.pictures.media.add_chart(own.xml, own.workbook)
+}
+
 /// Writes an object that is an equation, and says whether it was one.
-fn Reader.write_equation(mut r: Reader, object: Node) -> bool {
+fn Reader.write_equation(mut r: Reader, object: odf.Node) -> bool {
     if r.files.name(object) != "math" { return false }
-    let .Some(xml) = r.equation(object) else { return false }
+    let .Some(xml) = odf.equation(r.files, mut r.styles.work, object) else { return false }
     r.put(xml)
     true
 }
 
 /// What is inside of an object: the element `chart`, `spreadsheet`, `text` and so on.
-priv fn Files.object_body(f: Files, object: Node) -> Option<Node> { f.first(f.child(object, "body")?) }
+priv fn object_body(f: odf.Files, object: odf.Node) -> Option<odf.Node> { f.first(f.child(object, "body")?) }
 
 /// The title of a chart, for its picture.
-fn Reader.object_title(r: Reader, object: Node) -> Option<str> {
-    let body = r.files.object_body(object)?
+fn Reader.object_title(r: Reader, object: odf.Node) -> Option<str> {
+    let body = object_body(r.files, object)?
     let title = r.files.text_in(r.files.child(body, "chart")?, "title")?
     if title.trim().is_empty() { .None } else { .Some(title.trim().clone()) }
 }
 
 /// The text of a box for an object without a picture that can be shown. None when there is no text in it either.
-fn Reader.object_text(mut r: Reader, object: Node, width: i64) -> Option<str> {
-    let body = r.files.object_body(object)?
+fn Reader.object_text(mut r: Reader, object: odf.Node, width: i64) -> Option<str> {
+    let body = object_body(r.files, object)?
     let lines: Vec<str> = []
     let after: Vec<str> = []
     let tables: Vec<Vec<Vec<str>>> = []
@@ -109,11 +113,11 @@ priv fn Reader.line(mut r: Reader, text: str, here: u64) {
 }
 
 /// The paragraphs of a text or a drawing.
-priv fn Reader.lines_in(mut r: Reader, body: Node) -> Vec<str> {
+priv fn Reader.lines_in(mut r: Reader, body: odf.Node) -> Vec<str> {
     let out: Vec<str> = []
     let at: Option<office_files.NodeId> = .Some(body.id)
     while at is .Some(id) {
-        let node = Node { file: body.file, id }
+        let node = odf.Node { file: body.file, id }
         if !r.step(node) || out.len() == MAX_OBJECT_LINES { break }
         at = r.files.trees[body.file].next_inside(body.id, id)
         if !r.files.trees[body.file].is_element(id) { continue }
@@ -124,14 +128,14 @@ priv fn Reader.lines_in(mut r: Reader, body: Node) -> Vec<str> {
 }
 
 /// The texts of a table, without what is empty behind the last ones.
-priv fn Reader.values_of(mut r: Reader, table: Node) -> Vec<Vec<str>> {
+priv fn Reader.values_of(mut r: Reader, table: odf.Node) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
     let gap: u64 = 0
     r.add_values(table, 0, mut gap, mut out)
     out
 }
 
-priv fn Reader.add_values(mut r: Reader, node: Node, depth: u64, mut gap: u64, mut out: Vec<Vec<str>>) {
+priv fn Reader.add_values(mut r: Reader, node: odf.Node, depth: u64, mut gap: u64, mut out: Vec<Vec<str>>) {
     let at = r.files.first(node)
     while at is .Some(part) {
         if !r.step(part) || out.len() >= MAX_OBJECT_ROWS { return }
@@ -153,7 +157,7 @@ priv fn Reader.add_values(mut r: Reader, node: Node, depth: u64, mut gap: u64, m
     }
 }
 
-priv fn Reader.values_in(mut r: Reader, row: Node) -> Vec<str> {
+priv fn Reader.values_in(mut r: Reader, row: odf.Node) -> Vec<str> {
     let out: Vec<str> = []
     let at = r.files.first(row)
     // The cells with text so far.
@@ -181,7 +185,7 @@ priv fn Reader.values(mut r: Reader, rows: Vec<Vec<str>>, width: i64, here: u64)
     r.depth += 1
     let line = doc_files.wml.Border { style: "single", size: 4, space: 0, color: .Auto }
     for row in rows {
-        if r.is_full { break }
+        if r.styles.work.is_full { break }
         let out = doc_files.wml.Row {}
         for i in 0..columns {
             out.cells.push(doc_files.wml.Cell {

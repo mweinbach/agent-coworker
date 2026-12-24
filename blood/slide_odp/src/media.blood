@@ -1,0 +1,180 @@
+/// The pictures of a file. Each is read and written once.
+namespace slide_odp
+
+/// Pictures in the file, and the most that one may unpack to.
+const MAX_PICTURES: u64 = 20000
+const MAX_UNPACKED: u64 = 67108864
+/// A clear picture of one point, for programs that can't show what is over it.
+const CLEAR_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII="
+/// 96 points to the inch.
+const POINT: i64 = 9525
+const SVG_EXTENSION: str = "<a:extLst><a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><asvg:svgBlip xmlns:asvg=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" r:embed=\""
+
+/// A picture in the new file.
+struct Kept {
+    part: str
+    is_svg: bool = false
+    /// Its own size, if it says one.
+    size: Option<(i64, i64)> = .None
+}
+
+/// The name of a file in the archive, from a link to it. Empty for links that lead out of it.
+fn inside_name(href: str) -> str {
+    let name = href.trim().clone()
+    if name.starts_with("vnd.sun.star.Package:") { name = name[21..].clone() }
+    while name.starts_with("./") { name = name[2..].clone() }
+    while name.ends_with("/") { name = name[..name.len() - 1].clone() }
+    if name.contains(":") || name.starts_with("/") || name.starts_with("..") || name.starts_with("#") { "" } else { name }
+}
+
+fn be32(b: [u8], at: u64) -> u64 { if at + 4 > b.len { 0 } else { b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64() } }
+
+fn le16(b: [u8], at: u64) -> u64 { if at + 2 > b.len { 0 } else { b[at].to_u64() + b[at + 1].to_u64() * 256 } }
+
+fn le32(b: [u8], at: u64) -> u64 { le16(b, at) + le16(b, at + 2) * 65536 }
+
+/// Points to the inch that a PNG, JPEG or BMP says, if they are sensible.
+fn density(b: [u8]) -> f64 {
+    let found = 0.0
+    if std.bytes.starts_with(b, b"\x89PNG") {
+        let at: u64 = 8
+        for _ in 0..32 {
+            let length = be32(b, at)
+            if at + 21 > b.len { break }
+            if std.bytes.eq(b[at + 4..at + 8], b"pHYs") {
+                if b[at + 16] == 1 { found = be32(b, at + 8).to_f64() * 0.0254 }
+                break
+            }
+            if std.bytes.eq(b[at + 4..at + 8], b"IDAT") { break }
+            at += 12 + length
+        }
+    } else if std.bytes.starts_with(b, b"\xff\xd8\xff\xe0") && b.len > 18 && std.bytes.eq(b[6..10], b"JFIF") {
+        let across = (b[14].to_u64() * 256 + b[15].to_u64()).to_f64()
+        found = match b[13] {
+            1 => across
+            2 => across * 2.54
+            _ => 0.0
+        }
+    } else if std.bytes.starts_with(b, b"BM") { found = le32(b, 38).to_f64() * 0.0254 }
+    if found >= 20.0 && found <= 5000.0 { found } else { 96.0 }
+}
+
+/// The size of a picture as it would be printed.
+fn natural_size(b: [u8]) -> Option<(i64, i64)> {
+    if std.bytes.starts_with(b, b"\x01\x00\x00\x00") {
+        // Hundredths of a millimeter
+        let (l, t, r, d) = (le32(b, 24), le32(b, 28), le32(b, 32), le32(b, 36))
+        if r > l && d > t && r - l < 1000000 && d - t < 1000000 { return .Some((((r - l) * 360).to_i64(), ((d - t) * 360).to_i64())) }
+        return .None
+    }
+    if std.bytes.starts_with(b, b"\xd7\xcd\xc6\x9a") {
+        let (l, t, r, d, per) = (le16(b, 6), le16(b, 8), le16(b, 10), le16(b, 12), le16(b, 14))
+        if r > l && d > t && per > 0 { return .Some((((r - l) * 914400 / per).to_i64(), ((d - t) * 914400 / per).to_i64())) }
+        return .None
+    }
+    let size = if std.bytes.starts_with(b, b"BM") { office_files.PixelSize { width: std.num.min(le32(b, 18), 65535).to_u32(), height: std.num.min(le32(b, 22), 65535).to_u32() } } else { office_files.image_size(b)? }
+    if size.width == 0 || size.height == 0 { return .None }
+    let per = 914400.0 / density(b)
+    .Some((nearest(size.width.to_f64() * per, 2e9), nearest(size.height.to_f64() * per, 2e9)))
+}
+
+fn is_svg(b: [u8]) -> bool {
+    let head = b[..std.num.min(b.len, 2000)]
+    std.bytes.find(head, 0, head.len, b"<svg") < head.len && std.bytes.find(head, 0, head.len, b"<") < 200
+}
+
+/// Writes the bytes of a picture, as PNG when PowerPoint doesn't know their format.
+fn Writer.store(mut w: Writer, move bytes: Vec<u8>) -> Option<Kept> {
+    if bytes.is_empty() { return .None }
+    let packed = drawing_raster.unpacked(bytes) catch { drawing_raster.Error { .. } => .None }
+    if packed is .Some(inner) {
+        if inner.len() > MAX_UNPACKED { return .None }
+        bytes = inner.clone()
+    }
+    if std.bytes.starts_with(bytes, b"VCLMTF") {
+        w.note(.StarPictures)
+        return .None
+    }
+    let number = w.next_media
+    let size = natural_size(bytes)
+    let (extension, kind) = ("", "")
+    let has_svg = false
+    if drawing_raster.picture_type(bytes) is .Some(known) {
+        extension = known.extension()
+        kind = known.content_type()
+    } else if is_svg(bytes) {
+        extension = "svg"
+        kind = "image/svg+xml"
+        has_svg = true
+    } else {
+        let picture = drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return .None }
+        w.work.add(picture.width * picture.height / 64)
+        bytes = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => return .None }
+        extension = "png"
+        kind = "image/png"
+        if size.is_none() { size = natural_size(bytes) }
+    }
+    let part = "ppt/media/image$number.$extension"
+    w.parts.add_media(part, kind, move bytes) catch { office_files.Error { .. } => return .None }
+    w.next_media += 1
+    .Some(Kept { part, is_svg: has_svg, size })
+}
+
+/// The picture with this name in the file. None when it isn't there or can't be shown.
+fn Writer.picture(mut w: Writer, href: str) -> Option<Kept> {
+    if w.pictures.get_cloned(href) is .Some(found) { return found }
+    let name = inside_name(href)
+    if name.is_empty() || !w.archive.contains(name) || w.pictures.len() >= MAX_PICTURES { return .None }
+    let bytes = w.archive.read(name) catch { office_files.Error { .. } => [] }
+    let is_star = std.bytes.starts_with(bytes, b"VCLMTF")
+    let made = w.store(move bytes)
+    if made.is_none() && !is_star { w.note(.BrokenPictures) }
+    let _ = w.pictures.insert(href.clone(), made.clone())
+    made
+}
+
+/// Keeps a picture that is written right in the file, and gives the name for [[Writer.picture]].
+fn Writer.keep_inline(mut w: Writer, data: odf.Node) -> Option<str> {
+    let name = "inside:${data.file}:${std.text.show(data.id)}"
+    if w.pictures.get_cloned(name) is .Some(found) { return if found.is_some() { .Some(name) } else { .None } }
+    let made: Option<Kept> = .None
+    if odf.picture_inside(w.files, mut w.work, data) is .Some(bytes) { made = w.store(bytes.clone()) }
+    if made.is_none() { w.note(.BrokenPictures) }
+    let _ = w.pictures.insert(name.clone(), made.clone())
+    if made.is_some() { .Some(name) } else { .None }
+}
+
+/// The name of the picture of an element such as `draw:image`. Empty when it has none.
+fn Writer.picture_name(mut w: Writer, node: odf.Node) -> str {
+    if w.files.child(node, "binary-data") is .Some(data) { return w.keep_inline(data) ?? "" }
+    w.attr(node, "href")
+}
+
+/// A clear picture behind one that only newer programs show.
+fn Writer.clear_picture(mut w: Writer) -> Option<Kept> {
+    if w.pictures.get_cloned("clear:") is .Some(found) { return found }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(CLEAR_PNG), .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    let made = w.store(move bytes)
+    let _ = w.pictures.insert("clear:", made.clone())
+    made
+}
+
+/// The `a:blip` of a picture. `inside` are its changes. `better` is the same picture as SVG.
+fn Writer.blip(mut w: Writer, owner: str, kept: Kept, inside: str, better: Option<Kept>) -> str {
+    let (shown, svg) = (kept.clone(), better.clone())
+    if kept.is_svg {
+        svg = .Some(kept.clone())
+        shown = w.clear_picture() ?? kept.clone()
+    }
+    let more = inside.clone()
+    if svg is .Some(own) { more.push("$SVG_EXTENSION${w.parts.relate(owner, "image", own.part)}\"/></a:ext></a:extLst>") }
+    let id = w.parts.relate(owner, "image", shown.part)
+    if more.is_empty() { "<a:blip r:embed=\"$id\"/>" } else { "<a:blip r:embed=\"$id\">$more</a:blip>" }
+}
+
+/// The `a:blip` of a picture that is the bullet of a list. Empty for others.
+fn Writer.mark_picture(mut w: Writer, owner: str, mark: Mark) -> str {
+    let .Picture(name) = mark.kind else { return "" }
+    let .Some(kept) = w.picture(name) else { return "" }
+    w.blip(owner, kept, "", .None)
+}

@@ -102,10 +102,3 @@ test "charts that Word can't show like this are pictures, and odd ones do no har
 }
 
 fn plot_of_many(count: u64) -> str { repeated("<chart:series $TEA/>", count) }
-
-test "areas of cells" {
-    assert chart_area("local-table.$$B$$2:.$$C$$9") == .Some(CellArea { top: 1, left: 1, bottom: 8, right: 2 })
-    assert chart_area("'local-table'.C9:'local-table'.B2") == .Some(CellArea { top: 1, left: 1, bottom: 8, right: 2 })
-    assert chart_area("local-table.AA1") == .Some(CellArea { top: 0, left: 26, bottom: 0, right: 26 })
-    for odd in ["", "x.B2", "local-table.2B", "local-table.B", "local-table.b2"] { assert chart_area(odd).is_none() }
-}

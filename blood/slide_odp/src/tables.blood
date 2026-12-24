@@ -1,0 +1,304 @@
+/// Tables, with everything that their styles say written into each cell.
+namespace slide_odp
+
+const MAX_COLUMNS: u64 = 200
+const MAX_CELLS: u64 = 10000
+const TABLE_SPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/table"
+
+struct Column { width: i64 = 0, cell_style: str = "" }
+
+/// A place in the grid. Those that another cell covers have no node.
+@derive(Copy)
+struct Cell { node: Option<odf.Node> = .None, across: u64 = 1, down: u64 = 1, is_covered_left: bool = false, is_covered_up: bool = false }
+
+struct Row { height: i64 = 0, cell_style: str = "", cells: Vec<Cell> = [] }
+
+struct Grid { columns: Vec<Column> = [], rows: Vec<Row> = [], is_cut: bool = false }
+
+fn Writer.read_grid(mut w: Writer, scope: Scope, parent: odf.Node, depth: u64, mut grid: Grid) {
+    if depth > 8 { return }
+    let at = w.files.first(parent)
+    while at is .Some(part) {
+        if !w.work.step(w.files, part) { return }
+        at = w.files.next(part)
+        match w.files.name(part) {
+            "table-column" => {
+                let chain = w.chain(scope, .Column, w.attr(part, "style-name"))
+                let own = w.attributes(chain, .Column, "table-column-properties")
+                let column = Column { width: std.num.clamp(length_of(own, "column-width") ?? 0, 0, MAX_LENGTH), cell_style: w.attr(part, "default-cell-style-name") }
+                for _ in 0..w.files.count(part, "number-columns-repeated", MAX_COLUMNS) {
+                    if grid.columns.len() == MAX_COLUMNS {
+                        grid.is_cut = true
+                        break
+                    }
+                    grid.columns.push(column.clone())
+                }
+            }
+            "table-row" => {
+                let row = w.read_row(scope, part, mut grid)
+                for _ in 0..w.files.count(part, "number-rows-repeated", MAX_CELLS) {
+                    if (grid.rows.len() + 1) * std.num.max(std.num.max(grid.columns.len(), row.cells.len()), 1) > MAX_CELLS {
+                        grid.is_cut = true
+                        break
+                    }
+                    grid.rows.push(row.clone())
+                }
+            }
+            "table-columns" | "table-header-columns" | "table-column-group" | "table-rows" | "table-header-rows" | "table-row-group" => w.read_grid(scope, part, depth + 1, mut grid)
+            _ => {}
+        }
+    }
+}
+
+fn Writer.read_row(mut w: Writer, scope: Scope, node: odf.Node, mut grid: Grid) -> Row {
+    let chain = w.chain(scope, .Row, w.attr(node, "style-name"))
+    let own = w.attributes(chain, .Row, "table-row-properties")
+    let height = length_of(own, "row-height") ?? (length_of(own, "min-row-height") ?? 0)
+    let out = Row { height: std.num.clamp(height, 0, MAX_LENGTH), cell_style: w.attr(node, "default-cell-style-name") }
+    let at = w.files.first(node)
+    while at is .Some(cell) {
+        if !w.work.step(w.files, cell) { break }
+        at = w.files.next(cell)
+        let name = w.files.name(cell)
+        if name != "table-cell" && name != "covered-table-cell" { continue }
+        let made = Cell { node: .Some(cell), across: w.files.count(cell, "number-columns-spanned", MAX_COLUMNS), down: w.files.count(cell, "number-rows-spanned", MAX_CELLS) }
+        for _ in 0..w.files.count(cell, "number-columns-repeated", MAX_COLUMNS) {
+            if out.cells.len() == MAX_COLUMNS {
+                grid.is_cut = true
+                break
+            }
+            out.cells.push(made)
+        }
+    }
+    out
+}
+
+/// Makes all rows as long as the columns, and marks what larger cells cover.
+fn Grid.settle(mut g: Grid) {
+    let count = g.columns.len()
+    for row in g.rows { count = std.num.max(count, row.cells.len()) }
+    for _ in g.columns.len()..count { g.columns.push(Column {}) }
+    for row in mut g.rows { for _ in row.cells.len()..count { row.cells.push(Cell {}) } }
+    let covered: Vec<bool> = Vec.filled(count * g.rows.len(), false)
+    for r in 0..g.rows.len() {
+        for c in 0..count {
+            if covered[r * count + c] { continue }
+            let across = std.num.clamp(g.rows[r].cells[c].across, 1, count - c)
+            let down = std.num.clamp(g.rows[r].cells[c].down, 1, g.rows.len() - r)
+            // A cell ends where another one covers its place already.
+            for i in 1..across {
+                if covered[r * count + c + i] {
+                    across = i
+                    break
+                }
+            }
+            g.rows[r].cells[c].across = across
+            g.rows[r].cells[c].down = down
+            for y in 0..down {
+                for x in 0..across {
+                    if x == 0 && y == 0 { continue }
+                    covered[(r + y) * count + c + x] = true
+                    g.rows[r + y].cells[c + x] = Cell { is_covered_left: x > 0, is_covered_up: y > 0 }
+                }
+            }
+            covered[r * count + c] = true
+        }
+    }
+}
+
+/// The styles of a table template for its parts, by their names.
+struct Template { parts: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new() }
+
+fn Writer.template(mut w: Writer, scope: Scope, name: str) -> Template {
+    let out = Template {}
+    if name.is_empty() { return out }
+    let .Some(node) = w.styles.definition(scope, .Template, name) else { return out }
+    let at = w.files.first(node)
+    while at is .Some(part) {
+        if !w.work.step(w.files, part) { break }
+        at = w.files.next(part)
+        let chain = w.chain(scope, .Cell, w.attr(part, "style-name"))
+        if !chain.is_empty() { let _ = out.parts.insert(w.files.name(part).to_owned(), chain) }
+    }
+    out
+}
+
+/// Which parts of the template a table uses.
+@derive(Copy)
+struct Uses { first_row: bool, last_row: bool, first_column: bool, last_column: bool, rows: bool, columns: bool }
+
+/// The chains of styles for a cell, strongest first.
+fn cell_chains(own: Vec<u64>, template: Template, uses: Uses, row: u64, column: u64, rows: u64, columns: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [own.clone()]
+    let names: Vec<str> = []
+    if uses.first_row && row == 0 { names.push("first-row") }
+    if uses.last_row && row + 1 == rows { names.push("last-row") }
+    if uses.first_column && column == 0 { names.push("first-column") }
+    if uses.last_column && column + 1 == columns { names.push("last-column") }
+    // Rows count from zero here, so that the one after the first is odd.
+    if uses.rows { names.push(if row % 2 == 0 { "even-rows" } else { "odd-rows" }) }
+    if uses.columns { names.push(if column % 2 == 0 { "even-columns" } else { "odd-columns" }) }
+    names.push("body")
+    for name in names { if template.parts.get_view(name) is .Some(chain) { out.push(chain.to_owned()) } }
+    out
+}
+
+fn border_xml(tag: str, raw: str) -> str {
+    let words: Vec<str> = []
+    for piece in raw.split(" ") { if !piece.is_empty() { words.push(piece.clone()) } }
+    if words.is_empty() || words[0] == "none" || words.contains("hidden") || words.contains("none") { return "" }
+    let (width, color, style) = (9525i64, BLACK, "solid")
+    for piece in words {
+        if odf.color(piece) is .Some(found) { color = found } else if odf.emu(piece) is .Some(length) { width = std.num.clamp(length, 0, 20116800) } else { style = piece.clone() }
+    }
+    if width == 0 { return "" }
+    let dash = match style {
+        "dotted" => "<a:prstDash val=\"sysDot\"/>"
+        "dashed" => "<a:prstDash val=\"dash\"/>"
+        "dash-dot" => "<a:prstDash val=\"dashDot\"/>"
+        "dash-dot-dot" => "<a:prstDash val=\"lgDashDotDot\"/>"
+        _ => "<a:prstDash val=\"solid\"/>"
+    }
+    "<a:$tag w=\"$width\"${if style.contains("double") { " cmpd=\"dbl\"" } else { "" }}>${solid_xml(color, 100000)}$dash</a:$tag>"
+}
+
+/// The look and place of what is in a cell, and its fill.
+fn Writer.cell_xml(mut w: Writer, mut s: Sheet, cell: odf.Node, chains: Vec<Vec<u64>>, width: i64, height: i64) -> (str, str) {
+    let own = odf.Attributes {}
+    for chain in chains {
+        for at in chain {
+            let node = w.styles.defs[at].node
+            for kind in ["graphic-properties", "table-cell-properties", "paragraph-properties"] { add_properties(w.files, mut w.work, node, kind, mut own) }
+        }
+    }
+    let fill = w.fill(s.part, s.scope, own, if own.get("fill-color").is_some() { "solid" } else { "none" }, width, height)
+    if fill.is_nothing && own.get("fill").is_none() {
+        if color_of(own, "background-color") is .Some(color) { fill = Fill { xml: solid_xml(color, 100000), is_nothing: false, is_dark: .Some(is_dark(color)) } }
+    }
+    let look = w.usual_look()
+    let i = chains.len()
+    while i > 0 {
+        i -= 1
+        look = w.look_under(look, chains[i])
+    }
+    let list: Option<u64> = .None
+    if chains.len() > 0 { list = w.list_of_styles(s.scope, chains[0]) }
+    let stand = Stand { looks: Vec.filled(LEVELS, look), list, is_dark: fill.is_dark ?? s.is_dark }
+    let base = s.plain.clone()
+    let text = w.text(mut s, cell, s.scope, stand, base)
+
+    let looks = ""
+    let padding = said(own, "padding")
+    for (tag, name, usual) in [("marL", "padding-left", USUAL_INSET), ("marR", "padding-right", USUAL_INSET), ("marT", "padding-top", USUAL_SMALL_INSET), ("marB", "padding-bottom", USUAL_SMALL_INSET)] {
+        looks.push(" $tag=\"${std.num.clamp(odf.emu(own.get(name) ?? padding) ?? usual, 0, MAX_LENGTH)}\"")
+    }
+    if own.is("writing-mode", "tb-rl") { looks.push(" vert=\"eaVert\"") } else if own.is("writing-mode", "bt-lr") { looks.push(" vert=\"vert270\"") }
+    match own.either("textarea-vertical-align", "vertical-align") ?? "" {
+        "middle" => looks.push(" anchor=\"ctr\"")
+        "bottom" => looks.push(" anchor=\"b\"")
+        _ => {}
+    }
+    let lines = ""
+    let around = said(own, "border")
+    for (tag, name) in [("lnL", "border-left"), ("lnR", "border-right"), ("lnT", "border-top"), ("lnB", "border-bottom"), ("lnTlToBr", "diagonal-tl-br"), ("lnBlToTr", "diagonal-bl-tr")] {
+        lines.push(border_xml(tag, own.get(name) ?? (if name.starts_with("border") { around } else { "" })))
+    }
+    ("<a:txBody><a:bodyPr/><a:lstStyle/>${text.xml}</a:txBody>", "<a:tcPr$looks>$lines${fill.xml}</a:tcPr>")
+}
+
+fn Writer.table(mut w: Writer, mut s: Sheet, shape: Shape, table: odf.Node, place: Place) -> Option<Shown> {
+    let grid = Grid {}
+    w.read_grid(s.scope, table, 0, mut grid)
+    grid.settle()
+    if grid.is_cut { w.note(.TableSize) }
+    let (rows, columns) = (grid.rows.len(), grid.columns.len())
+    if rows == 0 || columns == 0 { return .None }
+    if place.turn != 0 { w.note(.TurnedTables) }
+
+    // Columns and rows without a size share what is left of the frame.
+    let (used, open): (i64, i64) = (0, 0)
+    for column in grid.columns { if column.width > 0 { used += column.width } else { open += 1 } }
+    for column in mut grid.columns { if column.width == 0 { column.width = std.num.max((place.width - used) / std.num.max(open, 1), 91440) } }
+    used = 0
+    open = 0
+    for row in grid.rows { if row.height > 0 { used += row.height } else { open += 1 } }
+    for row in mut grid.rows { if row.height == 0 { row.height = std.num.max((place.height - used) / std.num.max(open, 1), 91440) } }
+    let (width, height): (i64, i64) = (0, 0)
+    let sides = ""
+    for column in grid.columns {
+        width = std.num.min(width + column.width, MAX_LENGTH)
+        sides.push("<a:gridCol w=\"${column.width}\"/>")
+    }
+    let name = w.attr(table, "template-name")
+    let template = w.template(s.scope, name)
+    let uses = Uses {
+        first_row: w.files.attr_is(table, "use-first-row-styles", "true"), last_row: w.files.attr_is(table, "use-last-row-styles", "true"), first_column: w.files.attr_is(table, "use-first-column-styles", "true"),
+        last_column: w.files.attr_is(table, "use-last-column-styles", "true"), rows: w.files.attr_is(table, "use-banding-rows-styles", "true"), columns: w.files.attr_is(table, "use-banding-columns-styles", "true"),
+    }
+    let out = ""
+    for r in 0..rows {
+        if w.work.is_full { break }
+        let tall = grid.rows[r].height
+        height = std.num.min(height + tall, MAX_LENGTH)
+        out.push("<a:tr h=\"$tall\">")
+        for c in 0..columns {
+            let cell: view Cell = grid.rows[r].cells[c]
+            let spans = ""
+            if cell.across > 1 { spans.push(" gridSpan=\"${cell.across}\"") }
+            if cell.down > 1 { spans.push(" rowSpan=\"${cell.down}\"") }
+            if cell.is_covered_left { spans.push(" hMerge=\"1\"") }
+            if cell.is_covered_up { spans.push(" vMerge=\"1\"") }
+            let .Some(node) = cell.node else {
+                out.push("<a:tc$spans><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>")
+                continue
+            }
+            let style = w.attr(node, "style-name")
+            if style.is_empty() { style = grid.rows[r].cell_style.clone() }
+            if style.is_empty() { style = grid.columns[c].cell_style.clone() }
+            let own = w.chain(s.scope, .Cell, style)
+            let (text, looks) = w.cell_xml(mut s, node, cell_chains(own, template, uses, r, c, rows, columns), grid.columns[c].width, tall)
+            out.push("<a:tc$spans>$text$looks</a:tc>")
+        }
+        out.push("</a:tr>")
+    }
+    let chain = w.chain(s.scope, .Table, w.attr(table, "style-name"))
+    let own = w.attributes(chain, .Table, "table-properties")
+    // The colors are with the cells. This tells readers which cells are the heads.
+    let looks = "<a:tblPr"
+    if own.is("writing-mode", "rl-tb") { looks.push(" rtl=\"1\"") }
+    if uses.first_row { looks.push(" firstRow=\"1\"") }
+    if uses.first_column { looks.push(" firstCol=\"1\"") }
+    if uses.last_row { looks.push(" lastRow=\"1\"") }
+    if uses.last_column { looks.push(" lastCol=\"1\"") }
+    if uses.rows { looks.push(" bandRow=\"1\"") }
+    if uses.columns { looks.push(" bandCol=\"1\"") }
+    looks.push("/>")
+    let box = Place { x: place.x, y: place.y, width, height }
+    let role = if shape.slot is .Some(at) { s.slots[at].xml() } else { "" }
+    let xml = graphic_frame(w.about(shape, "Table"), role, box, TABLE_SPACE, "<a:tbl>$looks<a:tblGrid>$sides</a:tblGrid>$out</a:tbl>")
+    .Some(Shown { xml, box })
+}
+
+/// A table inside of text: each paragraph of each cell in its own line.
+fn Writer.table_lines(mut w: Writer, mut s: Sheet, mut story: Story, node: odf.Node, nesting: u64) {
+    if nesting > MAX_NESTING {
+        w.note(.TooDeep)
+        return
+    }
+    let at = w.files.first(node)
+    while at is .Some(part) {
+        if !w.work.step(w.files, part) { return }
+        at = w.files.next(part)
+        let name = w.files.name(part)
+        if name == "table-cell" { w.blocks(mut s, mut story, part, InList {}, nesting + 1) } else if name.starts_with("table-") { w.table_lines(mut s, mut story, part, nesting + 1) }
+    }
+}
+
+test "cells cover each other only once" {
+    let g = Grid { columns: [Column {}, Column {}], rows: [Row { cells: [Cell { across: 9, down: 9 }] }, Row { cells: [Cell { across: 2 }, Cell {}] }, Row {}] }
+    g.settle()
+    assert g.rows[0].cells[0].across == 2 && g.rows[0].cells[0].down == 3
+    assert g.rows[1].cells[0].is_covered_up && !g.rows[1].cells[0].is_covered_left && g.rows[2].cells[1].is_covered_left
+    assert border_xml("lnL", "0.5pt solid #ff0000") == "<a:lnL w=\"6350\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill><a:prstDash val=\"solid\"/></a:lnL>"
+    assert border_xml("lnL", "none") == "" && border_xml("lnL", "0cm solid #000000") == ""
+}

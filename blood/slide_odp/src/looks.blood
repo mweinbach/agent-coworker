@@ -1,0 +1,418 @@
+/// How text looks: what styles change, and what comes out when several of them go over each other.
+namespace slide_odp
+
+const MAX_TABS: u64 = 64
+/// Looks that are kept. A file with more has styles that nobody made by hand.
+const MAX_LOOKS: u64 = 200000
+
+/// A color, or black on light and white on dark ground.
+@derive(Copy, Eq, Show)
+enum Ink { Auto, Own(drawing.Color) }
+
+fn Ink.on(i: Ink, dark: bool) -> drawing.Color {
+    match i {
+        .Own(c) => c
+        .Auto => if dark { WHITE } else { BLACK }
+    }
+}
+
+/// A size in hundredths of a point, or as a share of the one below.
+@derive(Copy, Eq, Show)
+enum Size { Points(i64), Share(f64) }
+
+/// How letters of one kind of script look: Latin and the like, East Asian, or complex ones such as Arabic.
+@derive(Eq, Show)
+struct Face { font: str = "", size: i64 = 1800, is_bold: bool = false, is_italic: bool = false, language: str = "" }
+
+struct FaceChange {
+    font: Option<str> = .None
+    size: Option<Size> = .None
+    is_bold: Option<bool> = .None
+    is_italic: Option<bool> = .None
+    language: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+enum Script { Latin, Asian, Complex }
+
+/// How text looks, with nothing left open.
+@derive(Eq, Show)
+struct Chars {
+    latin: Face = Face {}
+    asian: Face = Face {}
+    complex: Face = Face {}
+    underline: str = "none"
+    underline_color: Option<Ink> = .None
+    strike: str = "noStrike"
+    ink: Ink = .Auto
+    alpha: i64 = 100000
+    ground: Option<drawing.Color> = .None
+    caps: str = "none"
+    /// Hundredths of a point between letters.
+    spacing: i64 = 0
+    /// How far it is raised, in thousandths of a percent.
+    baseline: i64 = 0
+    has_kerning: bool = false
+    has_outline: bool = false
+    has_shadow: bool = false
+    is_hidden: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum LineHeight {
+    /// Thousandths of a percent.
+    Share(i64)
+    /// Hundredths of a point.
+    Exact(i64)
+    AtLeast(i64)
+    /// More room between lines than usual.
+    More(i64)
+}
+
+@derive(Eq, Show)
+struct Tab { position: i64, align: str }
+
+@derive(Eq, Show)
+struct Para {
+    left: i64 = 0
+    right: i64 = 0
+    first: i64 = 0
+    /// Hundredths of a point.
+    before: i64 = 0
+    after: i64 = 0
+    line: LineHeight = .Share(100000)
+    align: str = "l"
+    is_rtl: bool = false
+    tabs: Vec<Tab> = []
+    /// What programs of this format use.
+    tab_size: i64 = 450000
+    hangs: bool = true
+    /// Where smaller letters stand in the line.
+    place: str = "auto"
+    has_number: bool = true
+}
+
+@derive(Eq, Show)
+struct Look { chars: Chars = Chars {}, para: Para = Para {} }
+
+/// What a style changes about text.
+struct Change {
+    latin: FaceChange = FaceChange {}
+    asian: FaceChange = FaceChange {}
+    complex: FaceChange = FaceChange {}
+    underline: Option<str> = .None
+    underline_color: Option<Ink> = .None
+    strike: Option<str> = .None
+    ink: Option<Ink> = .None
+    alpha: Option<i64> = .None
+    ground: Option<Option<drawing.Color>> = .None
+    caps: Option<str> = .None
+    spacing: Option<i64> = .None
+    baseline: Option<i64> = .None
+    has_kerning: Option<bool> = .None
+    has_outline: Option<bool> = .None
+    has_shadow: Option<bool> = .None
+    is_hidden: Option<bool> = .None
+    left: Option<i64> = .None
+    right: Option<i64> = .None
+    first: Option<i64> = .None
+    before: Option<i64> = .None
+    after: Option<i64> = .None
+    line: Option<LineHeight> = .None
+    align: Option<str> = .None
+    is_rtl: Option<bool> = .None
+    tabs: Option<Vec<Tab>> = .None
+    tab_size: Option<i64> = .None
+    hangs: Option<bool> = .None
+    place: Option<str> = .None
+    has_number: Option<bool> = .None
+    /// The name of the list style that the style says.
+    list: Option<str> = .None
+    has_relief: bool = false
+}
+
+/// Hundredths of a point.
+fn hundredths(raw: str) -> Option<i64> { .Some(odf.rounded(odf.points(raw)? * 100.0)) }
+
+fn is_yes(value: str) -> bool { value == "true" || value == "always" }
+
+fn is_bold(value: str) -> bool { value == "bold" || (odf.whole(value, 4294967295) ?? 0) >= 600 }
+
+/// A language such as `en-US`. None when the text has none.
+fn language_of(own: odf.Attributes, end: str) -> Option<str> {
+    let tag = said(own, "rfc-language-tag$end")
+    if tag.is_empty() {
+        let (language, country) = (own.get("language$end")?.to_owned(), said(own, "country$end"))
+        if language == "none" || language == "zxx" || language.is_empty() { return .Some("") }
+        tag = if country.is_empty() || country == "none" { language } else { "$language-$country" }
+    }
+    if tag.len() > 35 { return .None }
+    for i in 0..tag.len() { if !std.text.is_ascii_alnum(tag.byte(i)) && tag.byte(i) != '-' { return .None } }
+    .Some(tag)
+}
+
+fn FaceChange.read(own: odf.Attributes, fonts: std.BTreeMap<str, str>, end: str) -> FaceChange {
+    let out = FaceChange { language: language_of(own, end) }
+    if own.get("font-name$end") is .Some(name) {
+        out.font = .Some(fonts.get_cloned(name.to_owned()) ?? name.to_owned())
+    } else if own.get("font-family$end") is .Some(name) { out.font = font_family(name) }
+    if own.get("font-size$end") is .Some(size) {
+        if odf.share(size) is .Some(by) { out.size = .Some(.Share(by)) } else if hundredths(size) is .Some(value) {
+            if value > 0 { out.size = .Some(.Points(std.num.clamp(value, 100, 400000))) }
+        }
+    }
+    if own.get("font-weight$end") is .Some(v) { out.is_bold = .Some(is_bold(v)) }
+    if own.get("font-style$end") is .Some(v) { out.is_italic = .Some(v != "normal") }
+    out
+}
+
+fn Face.apply(mut f: Face, c: FaceChange) {
+    if c.font is .Some(v) { f.font = v.clone() }
+    if c.size is .Some(size) {
+        f.size = match size {
+            .Points(v) => v
+            .Share(by) => std.num.clamp(nearest(f.size.to_f64() * by, 1e9), 100, 400000)
+        }
+    }
+    if c.is_bold is .Some(v) { f.is_bold = v }
+    if c.is_italic is .Some(v) { f.is_italic = v }
+    if c.language is .Some(v) { f.language = v.clone() }
+}
+
+fn underline_of(style: str, own: odf.Attributes) -> str {
+    let width = said(own, "text-underline-width")
+    let is_heavy = width == "bold" || width == "thick"
+    let is_double = own.is("text-underline-type", "double")
+    match style {
+        "none" => "none"
+        "dotted" => if is_heavy { "dottedHeavy" } else { "dotted" }
+        "dash" => if is_heavy { "dashHeavy" } else { "dash" }
+        "long-dash" => if is_heavy { "dashLongHeavy" } else { "dashLong" }
+        "dot-dash" => if is_heavy { "dotDashHeavy" } else { "dotDash" }
+        "dot-dot-dash" => if is_heavy { "dotDotDashHeavy" } else { "dotDotDash" }
+        "wave" => if is_double { "wavyDbl" } else if is_heavy { "wavyHeavy" } else { "wavy" }
+        _ => if own.is("text-underline-mode", "skip-white-space") { "words" } else if is_double { "dbl" } else if is_heavy { "heavy" } else { "sng" }
+    }
+}
+
+fn ink_of(raw: str) -> Ink { if odf.color(raw) is .Some(c) { .Own(c) } else { .Auto } }
+
+/// `super 58%`, or how far as a share of the size, such as `-33% 58%`.
+fn baseline_of(raw: str) -> i64 {
+    let up = ""
+    for word in std.text.split_whitespace(raw) {
+        up = word.clone()
+        break
+    }
+    if up == "super" { return 30000 }
+    if up == "sub" { return -25000 }
+    std.num.clamp(nearest((odf.share(up) ?? 0.0) * 100000.0, 1e9), -100000, 100000)
+}
+
+fn Change.read_text(mut c: Change, own: odf.Attributes, fonts: std.BTreeMap<str, str>) {
+    c.latin = FaceChange.read(own, fonts, "")
+    c.asian = FaceChange.read(own, fonts, "-asian")
+    c.complex = FaceChange.read(own, fonts, "-complex")
+    if own.get("text-underline-style") is .Some(style) { c.underline = .Some(underline_of(style, own)) }
+    if own.get("text-underline-color") is .Some(v) { if odf.color(v) is .Some(color) { c.underline_color = .Some(.Own(color)) } }
+    if own.either("text-line-through-style", "text-line-through-type") is .Some(line) {
+        c.strike = .Some(if line == "none" { "noStrike" } else if own.is("text-line-through-type", "double") { "dblStrike" } else { "sngStrike" })
+    }
+    if own.get("color") is .Some(v) { c.ink = .Some(ink_of(v)) }
+    if own.is("use-window-font-color", "true") { c.ink = .Some(.Auto) }
+    // A new color is one that can't be seen through.
+    if c.ink.is_some() { c.alpha = .Some(100000) }
+    if own.get("opacity") is .Some(v) { c.alpha = .Some(part_of_whole(odf.share(v) ?? 1.0)) }
+    if own.get("background-color") is .Some(v) { c.ground = .Some(odf.color(v)) }
+    if own.get("text-transform") is .Some(v) { c.caps = .Some(if v == "uppercase" { "all" } else { "none" }) }
+    if own.get("font-variant") is .Some(v) { if v == "small-caps" { c.caps = .Some("small") } else if c.caps.is_none() { c.caps = .Some("none") } }
+    if own.get("letter-spacing") is .Some(v) { c.spacing = .Some(std.num.clamp(hundredths(v) ?? 0, -400000, 400000)) }
+    if own.get("text-position") is .Some(v) { c.baseline = .Some(baseline_of(v)) }
+    if own.get("letter-kerning") is .Some(v) { c.has_kerning = .Some(is_yes(v)) }
+    if own.get("text-outline") is .Some(v) { c.has_outline = .Some(is_yes(v)) }
+    if own.get("text-shadow") is .Some(v) { c.has_shadow = .Some(v != "none") }
+    if own.get("display") is .Some(v) { c.is_hidden = .Some(v == "none") }
+    c.has_relief = (own.get("font-relief") ?? "none") != "none"
+}
+
+fn line_height(own: odf.Attributes) -> Option<LineHeight> {
+    if own.get("line-height") is .Some(raw) {
+        if odf.share(raw) is .Some(by) { return .Some(.Share(std.num.clamp(nearest(by * 100000.0, 1e9), 1000, 13200000))) }
+        if hundredths(raw) is .Some(value) { if value > 0 { return .Some(.Exact(std.num.min(value, 158400))) } }
+        return .Some(.Share(100000))
+    }
+    if own.get("line-height-at-least") is .Some(raw) { return .Some(.AtLeast(std.num.clamp(hundredths(raw)?, 0, 158400))) }
+    if own.get("line-spacing") is .Some(raw) { return .Some(.More(std.num.clamp(hundredths(raw)?, 0, 158400))) }
+    .None
+}
+
+fn margin(own: odf.Attributes, name: str) -> Option<i64> {
+    let value = odf.emu(own.either(name, "margin")?)?
+    .Some(std.num.clamp(value, 0 - MAX_MARGIN, MAX_MARGIN))
+}
+
+fn gap(own: odf.Attributes, name: str) -> Option<i64> { .Some(std.num.clamp(hundredths(own.either(name, "margin")?)?, 0, 158400)) }
+
+fn Change.read_para(mut c: Change, own: odf.Attributes) {
+    c.left = margin(own, "margin-left")
+    c.right = margin(own, "margin-right")
+    if own.get("text-indent").is_some() { c.first = margin(own, "text-indent") }
+    c.before = gap(own, "margin-top")
+    c.after = gap(own, "margin-bottom")
+    c.line = line_height(own)
+    if own.get("writing-mode") is .Some(mode) { if mode != "page" { c.is_rtl = .Some(mode.starts_with("rl")) } }
+    if own.get("text-align") is .Some(v) {
+        c.align = .Some(match v {
+            "center" => "ctr"
+            "justify" => if own.is("text-align-last", "justify") { "dist" } else { "just" }
+            "end" => "end"
+            "right" => "r"
+            "start" => "start"
+            _ => "l"
+        })
+    }
+    if length_of(own, "tab-stop-distance") is .Some(v) { if v > 0 { c.tab_size = .Some(v) } }
+    if own.get("punctuation-wrap") is .Some(v) { c.hangs = .Some(v == "hanging") }
+    if own.get("vertical-align") is .Some(v) {
+        c.place = .Some(match v {
+            "top" => "t"
+            "middle" => "ctr"
+            "bottom" => "b"
+            "baseline" => "base"
+            _ => "auto"
+        })
+    }
+    if own.get("enable-numbering") is .Some(v) { c.has_number = .Some(v == "true") }
+}
+
+fn read_tabs(f: odf.Files, stops: odf.Node) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    let at = f.first(stops)
+    while at is .Some(stop) {
+        at = f.next(stop)
+        if out.len() == MAX_TABS { break }
+        let .Some(position) = f.emu(stop, "position") else { continue }
+        let align = match f.attr(stop, "type") ?? "" {
+            "center" => "ctr"
+            "right" => "r"
+            "char" => "dec"
+            _ => "l"
+        }
+        out.push(Tab { position: std.num.clamp(position, 0, MAX_LENGTH), align })
+    }
+    out.sort_by { a, b => a.position.cmp(b.position) }
+    out
+}
+
+fn Change.read(f: odf.Files, style: odf.Node, fonts: std.BTreeMap<str, str>) -> Change {
+    let out = Change { list: f.attr(style, "list-style-name") }
+    let at = f.first(style)
+    while at is .Some(part) {
+        at = f.next(part)
+        if f.name(part) == "text-properties" {
+            out.read_text(odf.Attributes.of(f, part), fonts)
+        } else if f.name(part) == "paragraph-properties" {
+            out.read_para(odf.Attributes.of(f, part))
+            if f.child(part, "tab-stops") is .Some(stops) { out.tabs = .Some(read_tabs(f, stops)) }
+        }
+    }
+    out
+}
+
+fn Look.apply(mut l: Look, c: Change) {
+    l.chars.latin.apply(c.latin)
+    l.chars.asian.apply(c.asian)
+    l.chars.complex.apply(c.complex)
+    if c.underline is .Some(v) {
+        l.chars.underline = v.clone()
+        l.chars.underline_color = c.underline_color
+    }
+    if c.strike is .Some(v) { l.chars.strike = v.clone() }
+    if c.ink is .Some(v) { l.chars.ink = v }
+    if c.alpha is .Some(v) { l.chars.alpha = v }
+    // LibreOffice writes `0%` with the automatic color, which means nothing.
+    if l.chars.ink is .Auto { l.chars.alpha = 100000 }
+    if c.ground is .Some(v) { l.chars.ground = v }
+    if c.caps is .Some(v) { l.chars.caps = v.clone() }
+    if c.spacing is .Some(v) { l.chars.spacing = v }
+    if c.baseline is .Some(v) { l.chars.baseline = v }
+    if c.has_kerning is .Some(v) { l.chars.has_kerning = v }
+    if c.has_outline is .Some(v) { l.chars.has_outline = v }
+    if c.has_shadow is .Some(v) { l.chars.has_shadow = v }
+    if c.is_hidden is .Some(v) { l.chars.is_hidden = v }
+    if c.left is .Some(v) { l.para.left = v }
+    if c.right is .Some(v) { l.para.right = v }
+    if c.first is .Some(v) { l.para.first = v }
+    if c.before is .Some(v) { l.para.before = v }
+    if c.after is .Some(v) { l.para.after = v }
+    if c.line is .Some(v) { l.para.line = v }
+    if c.is_rtl is .Some(v) { l.para.is_rtl = v }
+    if c.align is .Some(v) {
+        l.para.align = match v {
+            "start" => if l.para.is_rtl { "r" } else { "l" }
+            "end" => if l.para.is_rtl { "l" } else { "r" }
+            _ => v.clone()
+        }
+    }
+    if c.tabs is .Some(v) { l.para.tabs = v.clone() }
+    if c.tab_size is .Some(v) { l.para.tab_size = v }
+    if c.hangs is .Some(v) { l.para.hangs = v }
+    if c.place is .Some(v) { l.para.place = v.clone() }
+    if c.has_number is .Some(v) { l.para.has_number = v }
+}
+
+/// All looks that came up, each once, so that the many paragraphs with the same styles cost little.
+struct Looks {
+    all: Vec<Look> = []
+    changes: Vec<Change> = []
+    /// What comes out when a style goes over a look.
+    known: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new()
+    has_relief: bool = false
+}
+
+fn Looks.add(mut l: Looks, move look: Look) -> u64 {
+    if l.all.len() >= MAX_LOOKS { l.all.truncate(MAX_LOOKS - 1) }
+    l.all.push(look)
+    l.all.len() - 1
+}
+
+/// What a style itself says about text.
+fn Writer.change_of(mut w: Writer, def: u64) -> u64 {
+    if w.styles.defs[def].change is .Some(at) { return at }
+    w.work.add(20 + w.files.weight(w.styles.defs[def].node))
+    let made = Change.read(w.files, w.styles.defs[def].node, w.styles.fonts)
+    if made.has_relief { w.looks.has_relief = true }
+    w.looks.changes.push(made)
+    w.styles.defs[def].change = .Some(w.looks.changes.len() - 1)
+    w.looks.changes.len() - 1
+}
+
+/// The look with one style over it.
+fn Writer.look_with(mut w: Writer, look: u64, def: u64) -> u64 {
+    if w.looks.known.get_cloned((look, def)) is .Some(at) { return at }
+    let change = w.change_of(def)
+    let made = w.looks.all[look].clone()
+    made.apply(w.looks.changes[change])
+    w.work.add(4)
+    let at = w.looks.add(made)
+    if at < MAX_LOOKS - 1 { let _ = w.looks.known.insert((look, def), at) }
+    at
+}
+
+/// The look with a chain of styles over it, whose nearest one comes first in the chain.
+fn Writer.look_under(mut w: Writer, look: u64, chain: Vec<u64>) -> u64 {
+    let out = look
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        out = w.look_with(out, chain[i])
+    }
+    out
+}
+
+/// The look with a style by its name.
+fn Writer.look_named(mut w: Writer, look: u64, scope: Scope, family: Family, name: Option<str>) -> u64 {
+    let .Some(own) = name else { return look }
+    let chain = w.styles.chain(mut w.work, scope, family, own)
+    w.look_under(look, chain)
+}

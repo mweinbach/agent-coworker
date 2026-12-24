@@ -1,0 +1,43 @@
+/// Shapes that are drawn with their formulas, with all that DrawingML has words for.
+namespace odf
+
+/// A shape as `a:custGeom`, with the area for its text, and with parts that aren't filled or have no line. None when it has no
+/// points.
+pub fn own_shape(files: Files, mut work: Work, geometry: Node, said: Said) -> Option<str> {
+    let path = files.attr(geometry, "enhanced-path") ?? ""
+    if path.is_empty() { return .None }
+    let f = Formulas.read(files, mut work, geometry, said)
+    work.add(path.len() / 16)
+    let all = ""
+    // `N` ends a part with a look of its own.
+    for part in path.split("N") {
+        let marks = f.marks(part)
+        if marks.len() < 2 || work.is_full { continue }
+        all.push(paths(mut work, marks, f.view_box, "${if part.contains("F") { " fill=\"none\"" } else { "" }}${if part.contains("S") { " stroke=\"0\"" } else { "" }}"))
+    }
+    if all.is_empty() { return .None }
+    let (guides, area) = f.text_area(files.attr(geometry, "text-areas") ?? "")
+    .Some("<a:custGeom><a:avLst/>$guides<a:ahLst/><a:cxnLst/>$area<a:pathLst>$all</a:pathLst></a:custGeom>")
+}
+
+/// The first area for text, as shares of the width and height.
+priv fn Formulas.text_area(mut f: Formulas, raw: str) -> (str, str) {
+    let whole = ("<a:gdLst/>", "<a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/>")
+    let n: [f64; 4] = [0.0; 4]
+    let at: u64 = 0
+    for i in 0..4 {
+        while at < raw.len() && (is_blank(raw.byte(at)) || raw.byte(at) == ',') { at += 1 }
+        n[i] = f.parameter(raw, mut at) ?? return whole
+    }
+    let box: ViewBox = f.view_box
+    let part = [(n[0] - box.x) / box.width, (n[1] - box.y) / box.height, (n[2] - box.x) / box.width, (n[3] - box.y) / box.height]
+    for share in part { if !std.f64.is_finite(share) || share.abs() > 10.0 { return whole } }
+    if part[2] <= part[0] || part[3] <= part[1] { return whole }
+    let guides = ""
+    let names = ["l", "t", "r", "b"]
+    for i in 0..4 { guides.push("<a:gd name=\"${names[i]}0\" fmla=\"*/ ${if i % 2 == 0 { "w" } else { "h" }} ${rounded(part[i] * 100000.0)} 100000\"/>") }
+    ("<a:gdLst>$guides</a:gdLst>", "<a:rect l=\"l0\" t=\"t0\" r=\"r0\" b=\"b0\"/>")
+}
+
+/// The numbers that people set with the handles of a shape.
+pub fn modifiers(files: Files, geometry: Node) -> Vec<f64> { numbers(files.attr(geometry, "modifiers") ?? "") }

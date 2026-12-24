@@ -26,6 +26,8 @@ Package {
         Dep { name: "office_previews" }
         Dep { name: "slide_motion" }
         Dep { name: "slide_older" }
+        Dep { name: "odf" }
+        Dep { name: "slide_odp" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_math" }
         Dep { name: "drawing_charts" }

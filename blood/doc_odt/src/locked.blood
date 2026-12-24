@@ -13,7 +13,7 @@ priv const LOCK: str = "<w:sdt><w:sdtPr><w:lock w:val=\"sdtContentLocked\"/></w:
 priv const UNLOCK: str = "</w:sdtContent></w:sdt>"
 
 /// Whether a part is protected and gets a control of its own. One in another that is protected needs none.
-fn Reader.begin_lock(mut r: Reader, node: Node, is_cell: bool) -> bool {
+fn Reader.begin_lock(mut r: Reader, node: odf.Node, is_cell: bool) -> bool {
     if !r.files.attr_is(node, "protected", "true") { return false }
     if !(r.files.attr(node, "protection-key") ?? "").trim().is_empty() { r.has_section_password = true }
     if r.is_locked { return false }

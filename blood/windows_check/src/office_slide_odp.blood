@@ -1,0 +1,13 @@
+namespace windows_check
+
+/// The biggest entry points of `slide_odp` and `odf`, so that they are compiled.
+fn check_slide_odp() {
+    check_open_deck([]) catch { office_files.Error { .. } => return }
+}
+
+priv fn check_open_deck(bytes: [u8]) fails { office_files.Error } {
+    if !slide_odp.is_odp(bytes) || slide_odp.is_locked(bytes) || !odf.is_flat(bytes, "presentation") { return }
+    let made = slide_odp.convert_with(bytes, "1/1/2026", office_files.Progress.new())?
+    let open = slide_odp.unlock(bytes, .Some("a"), office_files.Progress.new()) catch { office_locks.Error { .. } => return }
+    let _ = (made.notes.len(), made.deck.save()?, slide_odp.convert(open.bytes, "1/1/2026")?.notes)
+}

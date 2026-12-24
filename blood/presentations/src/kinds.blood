@@ -4,7 +4,6 @@ namespace presentations
 const NO_PRESENTATION: str = "The file is not a presentation. It may be a web page or a text export."
 const TOO_MUCH: str = "This presentation holds too much data to open here. Split it into smaller files."
 const APPLE: str = "This is a file of an Apple app such as Keynote. Export it as a PowerPoint file there to open it here."
-const OPEN_SLIDES: str = "This is an OpenDocument presentation (.odp). Save it as a .pptx file first to open it here."
 const OPEN_DOCUMENT: str = "application/vnd.oasis.opendocument."
 /// Bytes of a small part that are looked at.
 const MAX_MIME: u64 = 200
@@ -39,10 +38,9 @@ fn unread_file(bytes: [u8], why: str) -> Error {
     plain(why)
 }
 
-/// Refuses a package that says that it is something else.
+/// Refuses a package that says that it is something else. OpenDocument presentations were converted before.
 fn check_package(package: office_files.Package) fails { Error } {
     let mime = open_document_kind(package)
-    if mime.starts_with("presentation") { fail error(if office_locks.is_locked_open_document(package) { LOCKED_SLIDES } else { OPEN_SLIDES }) }
     if mime.starts_with("text") { fail wrong_kind("a text document") }
     if mime.starts_with("spreadsheet") { fail wrong_kind("a spreadsheet") }
     if mime.starts_with("graphics") { fail wrong_kind("a drawing") }

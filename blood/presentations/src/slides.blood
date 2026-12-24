@@ -14,11 +14,13 @@ pub struct Slides {
     /// See [[Opened.notes]].
     pub notes: Vec<str>
     pub is_old: bool
+    /// See [[Opened.is_open_document]].
+    pub is_open_document: bool
 }
 
 pub fn Slides.new(move opened: Opened, move drawer: slide_layout.Drawer) -> Slides {
-    let Opened { deck, slides, notes, is_old } = move opened
-    Slides { deck, drawer, all: slides, notes, is_old }
+    let Opened { deck, slides, notes, is_old, is_open_document } = move opened
+    Slides { deck, drawer, all: slides, notes, is_old, is_open_document }
 }
 
 pub fn Slides.len(s: Slides) -> u64 { s.all.len() }

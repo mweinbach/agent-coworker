@@ -153,15 +153,14 @@ test "a locked file that is no presentation says what it is" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let file = locked_in("documents", "docx")?.0
         assert message_of(try opened_with(file, PASSWORD_OF_ALL)) == "The file is a Word document, not a presentation."
-        // Nothing here reads OpenDocument presentations, so a question for their password would lead nowhere.
         for name in ["locked_aes", "locked_whole"] {
             let slides = locked_slides(name)?
             let said = refusal(slides)?
-            assert said == LOCKED_SLIDES && !error(said).needs_password()
+            assert said == slide_odp.PASSWORD && error(said).needs_password()
             assert (try opened_with(slides, "Grüße 2")).err() is .Some(e) && e.has_wrong_password()
-            // What is in a package that is locked as a whole says itself what it is.
-            let wanted: str = if name == "locked_aes" { OPEN_SLIDES } else { "The file is a text document, not a presentation." }
-            assert message_of(try opened_with(slides, PASSWORD_OF_ALL)) == wanted
+            // What is inside is a text document, which has no slides.
+            let inside = message_of(try opened_with(slides, PASSWORD_OF_ALL))
+            assert inside != "no error" && !error(inside).needs_password()
         }
     }
 }

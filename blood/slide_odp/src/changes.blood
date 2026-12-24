@@ -1,0 +1,233 @@
+/// How a slide takes the place of the one before.
+namespace slide_odp
+
+/// Seconds of a slide change by its speed.
+fn seconds_of_speed(raw: str) -> Option<f64> {
+    match raw {
+        "fast" => .Some(0.5)
+        "medium" => .Some(0.75)
+        "slow" => .Some(1.5)
+        _ => .None
+    }
+}
+
+/// Seconds in a text such as `0.5s`, `500ms`, `PT1.5S`, `PT00H01M02S` or `2min`. None for one that waits for something else.
+fn seconds_in(raw: str) -> Option<f64> {
+    let text = raw.trim()
+    let out: f64 = 0.0
+    if text.starts_with("P") {
+        let from = text.find("T") catch { NotFound => return .None }
+        let start = from + 1
+        for at in from + 1..text.len() {
+            let unit: f64 = match text.byte(at) {
+                'H' => 3600.0
+                'M' => 60.0
+                'S' => 1.0
+                _ => continue
+            }
+            out += odf.number(text[start..at].clone().replace(",", "."))? * unit
+            start = at + 1
+        }
+    } else {
+        for (end, unit) in [("ms", 0.001f64), ("min", 60.0), ("s", 1.0), ("h", 3600.0), ("", 1.0)] {
+            if !text.ends_with(end) { continue }
+            out = odf.number(text[..text.len() - end.len()])? * unit
+            break
+        }
+    }
+    if std.f64.is_finite(out) && out >= 0.0 { .Some(std.f64.min(out, 86399.0)) } else { .None }
+}
+
+/// A slide change of PowerPoint, and whether it looks the same.
+struct SlideChange { name: str, direction: str = "", is_same: bool = true }
+
+fn same(name: str, direction: str) -> Option<SlideChange> { .Some(SlideChange { name: name.clone(), direction: direction.clone() }) }
+
+fn similar(name: str, direction: str) -> Option<SlideChange> { .Some(SlideChange { name: name.clone(), direction: direction.clone(), is_same: false }) }
+
+/// One of two directions.
+fn either(is_first: bool, first: str, second: str) -> str { if is_first { first.clone() } else { second.clone() } }
+
+/// Where something comes from, by a name such as `fromTopLeft`. The other way around when it runs backwards.
+fn side_of(sub: str, is_back: bool) -> str {
+    match sub {
+        "fromTop" | "topToBottom" => either(is_back, "from_bottom", "from_top")
+        "fromBottom" => either(is_back, "from_top", "from_bottom")
+        "fromRight" => either(is_back, "from_left", "from_right")
+        "fromTopLeft" => either(is_back, "from_bottom_right", "from_top_left")
+        "fromTopRight" => either(is_back, "from_bottom_left", "from_top_right")
+        "fromBottomLeft" => either(is_back, "from_top_right", "from_bottom_left")
+        "fromBottomRight" => either(is_back, "from_top_left", "from_bottom_right")
+        _ => either(is_back, "from_right", "from_left")
+    }
+}
+
+/// A slide change by its kind in SMIL.
+fn change_of(kind: str, sub: str, is_back: bool) -> Option<SlideChange> {
+    match kind {
+        "" | "none" => .None
+        "fade" => same("fade", if sub == "fadeOverColor" { "through_black" } else { "smoothly" })
+        "dissolve" => same("dissolve", "")
+        "barWipe" => if sub == "fadeOverColor" { same("cut", "through_black") } else { same("wipe", side_of(sub, is_back)) }
+        "blindsWipe" => same("blinds", if sub == "horizontal" { "horizontal" } else { "vertical" })
+        "fourBoxWipe" => same("shape", "plus")
+        "irisWipe" => if sub == "diamond" { same("shape", "diamond") } else { same("zoom", either(is_back, "in", "out")) }
+        "ellipseWipe" => same("shape", "circle")
+        "pinWheelWipe" => {
+            let spokes = match sub {
+                "oneBlade" => "1"
+                "threeBlade" => "3"
+                "fourBlade" => "4"
+                "eightBlade" => "8"
+                _ => "2"
+            }
+            if is_back { same("wheel_reverse", spokes) } else { same("wheel", spokes) }
+        }
+        "clockWipe" => if is_back { similar("wheel_reverse", "1") } else { similar("wheel", "1") }
+        "fanWipe" | "doubleFanWipe" => if sub == "centerTop" { same("wedge", "") } else { similar("wedge", "") }
+        "checkerBoardWipe" => same("checkerboard", if sub == "down" { "down" } else { "across" })
+        "randomBarWipe" => same("random_bars", if sub == "horizontal" { "horizontal" } else { "vertical" })
+        "pushWipe" => if sub == "combHorizontal" { same("comb", "horizontal") } else if sub == "combVertical" { same("comb", "vertical") } else { same("push", side_of(sub, is_back)) }
+        "slideWipe" => if is_back { same("uncover", side_of(sub, true)) } else { same("cover", side_of(sub, false)) }
+        "waterfallWipe" => same("strips", if sub.ends_with("Right") { either(is_back, "from_bottom_left", "from_top_right") } else { either(is_back, "from_bottom_right", "from_top_left") })
+        "barnDoorWipe" => same("split", if sub == "horizontal" { either(is_back, "horizontal_in", "horizontal_out") } else { either(is_back, "vertical_in", "vertical_out") })
+        "zoom" => if sub == "rotateIn" || sub == "rotateInVer" { same("newsflash", "") } else { similar("zoom", "in") }
+        "random" => same("random", "")
+        "miscShapeWipe" | "miscDiagonalWipe" => match sub {
+            "cornersOut" => similar("cube", "from_right")
+            "cornersIn" => similar("box", "from_right")
+            "leftToRight" => similar("flip", "from_right")
+            "vertical" => similar("vortex", "from_right")
+            _ => similar("fade", "smoothly")
+        }
+        "boxWipe" | "diagonalWipe" | "singleSweepWipe" => similar("strips", either(is_back, "from_bottom_right", "from_top_left"))
+        _ => similar("fade", "smoothly")
+    }
+}
+
+/// A slide change by the older names, such as `move-from-left`.
+fn older_change(style: str) -> Option<SlideChange> {
+    if style.is_empty() || style == "none" { return .None }
+    let side = "from_left"
+    for (end, from) in [
+        ("upperleft", "from_top_left"), ("upperright", "from_top_right"), ("lowerleft", "from_bottom_left"), ("lowerright", "from_bottom_right"),
+        ("left", "from_left"), ("right", "from_right"), ("top", "from_top"), ("bottom", "from_bottom"),
+    ] {
+        if style.ends_with(end) {
+            side = from.clone()
+            break
+        }
+    }
+    let is_corner = side.len() > 11
+    if style.starts_with("fade-from-center") { return same("zoom", "out") }
+    if style.starts_with("fade-to-center") { return same("zoom", "in") }
+    if style.starts_with("fade-from") { return if is_corner { same("strips", side) } else { same("wipe", side) } }
+    if style.starts_with("move-from") { return same("cover", side) }
+    if style.starts_with("uncover-to") { return same("uncover", side) }
+    if style.starts_with("roll-from") || style.starts_with("stretch-from") { return if is_corner { similar("cover", side) } else { similar("push", side) } }
+    match style {
+        "vertical-stripes" | "vertical-checkerboard" => if style == "vertical-stripes" { same("blinds", "vertical") } else { same("checkerboard", "down") }
+        "horizontal-stripes" | "horizontal-checkerboard" => if style == "horizontal-stripes" { same("blinds", "horizontal") } else { same("checkerboard", "across") }
+        "vertical-lines" => same("random_bars", "vertical")
+        "horizontal-lines" => same("random_bars", "horizontal")
+        "open-vertical" => same("split", "vertical_out")
+        "open-horizontal" => same("split", "horizontal_out")
+        "close-vertical" => same("split", "vertical_in")
+        "close-horizontal" => same("split", "horizontal_in")
+        "clockwise" => similar("wheel", "1")
+        "counterclockwise" => similar("wheel_reverse", "1")
+        "dissolve" => same("dissolve", "")
+        "random" => same("random", "")
+        _ => similar("fade", "smoothly")
+    }
+}
+
+/// The first element below that has this name.
+fn Writer.below(mut w: Writer, node: odf.Node, name: str, depth: u64) -> Option<odf.Node> {
+    if depth == 0 { return .None }
+    let at = w.files.first(node)
+    while at is .Some(child) {
+        if !w.work.step(w.files, child) { return .None }
+        if w.files.name(child) == name { return .Some(child) }
+        if w.below(child, name, depth - 1) is .Some(found) { return .Some(found) }
+        at = w.files.next(child)
+    }
+    .None
+}
+
+/// How this slide comes and goes. None when it only waits for a click and just appears.
+fn Writer.slide_change(mut w: Writer, page: odf.Node, own: odf.Attributes, chain: Vec<u64>, has_no_clicks: bool) -> Option<slide_motion.NewTransition> {
+    let (kind, sub, is_back) = (said(own, "type"), said(own, "subtype"), own.is("direction", "reverse"))
+    let seconds = seconds_of_speed(said(own, "transition-speed"))
+    let has_sound = w.styles.part(w.files, chain, "sound").is_some()
+    // Newer files say it once more with the animations, with a time of its own.
+    let at = w.files.first(page)
+    while at is .Some(node) {
+        if !w.work.step(w.files, node) { break }
+        at = w.files.next(node)
+        if w.files.name(node) != "par" { continue }
+        let next = w.files.first(node)
+        while next is .Some(part) {
+            if !w.work.step(w.files, part) { break }
+            next = w.files.next(part)
+            if !w.attr(part, "begin").ends_with(".begin") { continue }
+            if w.below(part, "audio", 3).is_some() { has_sound = true }
+            let .Some(filter) = w.below(part, "transitionFilter", 3) else { continue }
+            kind = w.attr(filter, "type")
+            sub = w.attr(filter, "subtype")
+            // LibreOffice adds the names of those that only PowerPoint has.
+            if sub == "leftToRight" && kind == "miscShapeWipe" { if w.attr(filter, "coext:subtype") == "airplane" { kind = "airplane" } }
+            is_back = w.files.attr_is(filter, "direction", "reverse")
+            if seconds_in(w.attr(filter, "dur")) is .Some(length) { seconds = .Some(length) }
+        }
+    }
+    if has_sound { w.note(.Sounds) }
+    let change = if kind == "airplane" { same("airplane", "from_right") } else if kind.is_empty() { older_change(said(own, "transition-style")) } else { change_of(kind, sub, is_back) }
+    let after: Option<slide_motion.Advance> = .None
+    if own.is("transition-type", "automatic") { after = .Some(.After(seconds_in(said(own, "duration")) ?? 0.0)) }
+    if change.is_none() && after.is_none() && !has_no_clicks { return .None }
+    let out = slide_motion.NewTransition { after, on_click: if has_no_clicks { .Some(false) } else { .None } }
+    if change is .Some(found) {
+        if !found.is_same { w.note(.Transitions) }
+        out.duration = .Some(std.f64.clamp(seconds ?? 0.75, 0.01, 59.0))
+        out.kind = .Some(slide_motion.TransitionChoice { name: found.name, direction: usual_way(found.name, found.direction) })
+    }
+    .Some(out)
+}
+
+/// The direction as the transition has it, or its first one when it doesn't know this one.
+fn usual_way(name: str, wanted: str) -> str {
+    let .Some(info) = slide_motion.TransitionInfo.of(name) else { return "" }
+    if info.directions.contains(wanted) { return wanted.clone() }
+    if info.directions.is_empty() { "" } else { info.directions[0].clone() }
+}
+
+test "times are read in all their forms" {
+    assert seconds_in("0.5s") == .Some(0.5) && seconds_in("250ms") == .Some(0.25) && seconds_in("PT1.001S") == .Some(1.001)
+    assert seconds_in("PT00H01M02S") == .Some(62.0) && seconds_in("3") == .Some(3.0) && seconds_in("id1.click").is_none()
+    assert seconds_in("next").is_none() && seconds_in("").is_none() && seconds_in("PT").is_some() && seconds_in("1e300s") == .Some(86399.0)
+}
+
+test "all slide changes exist in PowerPoint" {
+    let kinds = [
+        "fade", "dissolve", "barWipe", "blindsWipe", "fourBoxWipe", "irisWipe", "ellipseWipe", "pinWheelWipe", "clockWipe", "fanWipe", "doubleFanWipe",
+        "checkerBoardWipe", "randomBarWipe", "pushWipe", "slideWipe", "waterfallWipe", "barnDoorWipe", "zoom", "random", "miscShapeWipe", "boxWipe", "other",
+    ]
+    let subs = [
+        "", "fadeOverColor", "crossfade", "horizontal", "vertical", "diamond", "rectangle", "oneBlade", "eightBlade", "centerTop", "down", "combHorizontal",
+        "combVertical", "fromTopLeft", "fromBottomRight", "horizontalRight", "rotateIn", "cornersOut", "cornersIn", "leftToRight", "fromTop",
+    ]
+    for kind in kinds {
+        for sub in subs {
+            for is_back in [false, true] {
+                let .Some(found) = change_of(kind, sub, is_back) else { assert false }
+                assert slide_motion.TransitionInfo.of(found.name).is_some()
+            }
+        }
+    }
+    for style in ["fade-from-upperleft", "move-from-top", "uncover-to-lowerright", "roll-from-left", "clockwise", "close-horizontal", "melt", "vertical-checkerboard"] {
+        let .Some(found) = older_change(style) else { assert false }
+        assert usual_way(found.name, found.direction) == found.direction
+    }
+    assert change_of("none", "", false).is_none() && older_change("none").is_none()
+}

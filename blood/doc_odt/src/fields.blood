@@ -1,7 +1,7 @@
 /// Fields, tables of contents, and marks for an index.
 namespace doc_odt
 
-fn Reader.is_field(r: Reader, node: Node, kind: str) -> bool {
+fn Reader.is_field(r: Reader, node: odf.Node, kind: str) -> bool {
     match kind {
         "page-number" | "page-count" | "sequence" | "bookmark-ref" | "reference-ref" | "word-count" | "character-count" => true
         "date" | "time" | "title" | "subject" | "keywords" | "file-name" => !r.files.attr_is(node, "fixed", "true")
@@ -10,7 +10,7 @@ fn Reader.is_field(r: Reader, node: Node, kind: str) -> bool {
 }
 
 /// The code of a field, or none when only what it shows is known.
-fn Reader.field_code(mut r: Reader, node: Node, kind: str) -> Option<str> {
+fn Reader.field_code(mut r: Reader, node: odf.Node, kind: str) -> Option<str> {
     match kind {
         "page-number" => {
             let page = r.files.attr(node, "select-page") ?? ""
@@ -50,7 +50,7 @@ fn Reader.field_code(mut r: Reader, node: Node, kind: str) -> Option<str> {
 /// How a date is written, in Word's letters. Nothing for a style that isn't there.
 priv fn Reader.date_picture(mut r: Reader, name: str) -> str {
     if name.is_empty() { return "" }
-    let style: Option<Node> = .None
+    let style: Option<odf.Node> = .None
     for file in 0..std.num.min(r.files.trees.len(), 2) {
         for group in ["automatic-styles", "styles"] {
             let .Some(holder) = r.files.child(r.files.root(file), group) else { continue }
@@ -103,12 +103,12 @@ priv fn Reader.date_picture(mut r: Reader, name: str) -> str {
 }
 
 /// Goes through a table of contents, an index or a list of pictures. It is a field in Word, so that it can be made anew there.
-fn Reader.index(mut r: Reader, node: Node, kind: str, nesting: u64) {
+fn Reader.index(mut r: Reader, node: odf.Node, kind: str, nesting: u64) {
     let source = r.files.child(node, "$kind-source")
     let code = match kind {
         "table-of-content" => {
             let levels: u64 = 9
-            if source is .Some(s) { levels = std.num.clamp(whole(r.files.attr(s, "outline-level") ?? "", 255) ?? 9, 1, 9) }
+            if source is .Some(s) { levels = std.num.clamp(odf.whole(r.files.attr(s, "outline-level") ?? "", 255) ?? 9, 1, 9) }
             " TOC \\o \"1-$levels\" \\h \\z "
         }
         "illustration-index" | "table-index" => {
@@ -119,8 +119,8 @@ fn Reader.index(mut r: Reader, node: Node, kind: str, nesting: u64) {
         _ => ""
     }
     let .Some(body) = r.files.child(node, "index-body") else { return }
-    let first: Option<Node> = .None
-    let last: Option<Node> = .None
+    let first: Option<odf.Node> = .None
+    let last: Option<odf.Node> = .None
     let at = r.files.first(body)
     while at is .Some(part) {
         if !r.step(part) { return }
@@ -144,12 +144,12 @@ fn Reader.index(mut r: Reader, node: Node, kind: str, nesting: u64) {
 }
 
 /// The text between the marks around a word for the index.
-priv fn Reader.marked_text(mut r: Reader, start: Node, end: str) -> str {
+priv fn Reader.marked_text(mut r: Reader, start: odf.Node, end: str) -> str {
     let id = r.files.attr(start, "id") ?? ""
     let out = ""
     let at = r.files.trees[start.file].next(start.id)
     while at is .Some(place) {
-        let node = Node { file: start.file, id: place }
+        let node = odf.Node { file: start.file, id: place }
         if !r.step(node) || out.len() > 1000 { break }
         at = r.files.trees[start.file].next(place)
         if r.files.trees[start.file].is_text(place) { out.push(r.files.trees[start.file].plain(place)) } else if r.files.trees[start.file].is_element(place) {
@@ -162,7 +162,7 @@ priv fn Reader.marked_text(mut r: Reader, start: Node, end: str) -> str {
 }
 
 /// A word that the index has. It is a field that nobody sees.
-fn Reader.index_mark(mut r: Reader, node: Node, kind: str, here: u64) {
+fn Reader.index_mark(mut r: Reader, node: odf.Node, kind: str, here: u64) {
     let word = r.files.attr(node, "string-value") ?? ""
     if kind == "alphabetical-index-mark-start" { word = r.marked_text(node, "alphabetical-index-mark-end") }
     let entry: Vec<str> = []
@@ -178,7 +178,7 @@ fn Reader.index_mark(mut r: Reader, node: Node, kind: str, here: u64) {
 }
 
 /// Small text over other text, which says how that is spoken.
-fn Reader.ruby(mut r: Reader, node: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+fn Reader.ruby(mut r: Reader, node: odf.Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
     let .Some(base) = r.files.child(node, "ruby-base") else { return }
     let over = (r.files.text_in(node, "ruby-text") ?? "").trim().clone()
     let under = r.files.text_of(base).trim().clone()

@@ -1,0 +1,397 @@
+/// Frames: boxes of text, pictures, tables, objects of other programs, sounds and films.
+namespace slide_odp
+
+const MEDIA_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/media"
+const CHART_SPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+/// Lines of an object that are shown when there is no picture of it.
+const MAX_OBJECT_LINES: u64 = 200
+/// Trees of objects are read one at a time, and never inside of each other.
+const PICTURE_LOCKS: str = "<a:picLocks noChangeAspect=\"1\"/>"
+
+/// What is in a frame, by kind.
+struct Contents {
+    text: Option<odf.Node> = .None
+    table: Option<odf.Node> = .None
+    object: Option<odf.Node> = .None
+    media: Option<odf.Node> = .None
+    images: Vec<odf.Node> = []
+    has_other: bool = false
+    is_cut: bool = false
+}
+
+fn Writer.contents(mut w: Writer, frame: odf.Node) -> Contents {
+    let out = Contents {}
+    let at = w.files.first(frame)
+    while at is .Some(part) {
+        if !w.work.step(w.files, part) { break }
+        at = w.files.next(part)
+        match w.files.name(part) {
+            "text-box" => if out.text.is_none() { out.text = .Some(part) }
+            "table" => if out.table.is_none() { out.table = .Some(part) }
+            "object" | "object-ole" => if out.object.is_none() { out.object = .Some(part) }
+            "plugin" => if out.media.is_none() { out.media = .Some(part) }
+            "image" => if out.images.len() < 8 { out.images.push(part) }
+            "applet" | "floating-frame" => out.has_other = true
+            "contour-polygon" | "contour-path" => out.is_cut = true
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where a frame is, with the size that its content has when it doesn't say its own.
+fn Writer.frame_place(mut w: Writer, node: odf.Node) -> Place {
+    let size = w.said_size(node)
+    let (width, height) = (size.width, size.height)
+    if width.is_none() || height.is_none() {
+        let inside = w.contents(node)
+        if inside.text is .Some(text) {
+            if width.is_none() { width = some_length(w.files.emu(text, "min-width")) }
+            // The height is only the least one when it grows with the text.
+            if height.is_none() { height = some_length(w.files.emu(text, "min-height")) }
+        }
+        if inside.images.len() > 0 {
+            let name = w.picture_name(inside.images[0])
+            if w.picture(name) is .Some(kept) {
+                if kept.size is .Some((wide, high)) {
+                    if width.is_none() { width = .Some(wide) }
+                    if height.is_none() { height = .Some(high) }
+                }
+            }
+        }
+    }
+    w.place_of(node, width ?? 1828800, height ?? 370800)
+}
+
+fn Writer.frame(mut w: Writer, mut s: Sheet, shape: Shape) -> Option<Shown> {
+    let inside = w.contents(shape.node)
+    let class = w.attr(shape.node, "class")
+    // Placeholders of masters are written by [[Writer.master]].
+    if !class.is_empty() && s.role != .Slide && s.role != .Notes { return .None }
+    let own = shape.clone()
+    own.slot = s.take_slot(class)
+    let is_empty = w.files.attr_is(shape.node, "placeholder", "true")
+    if is_empty && own.slot.is_some() {
+        if class != "title" && class != "outline" && class != "subtitle" && class != "text" { inside = Contents {} }
+    } else if is_empty && inside.text.is_none() { return .None }
+    let place = w.frame_place(shape.node)
+
+    if inside.table is .Some(table) { return w.table(mut s, own, table, place) }
+    if inside.media is .Some(media) { return w.media(mut s, own, media, inside, place) }
+    if inside.object is .Some(object) { return w.object(mut s, own, object, inside, place) }
+    if inside.text.is_some() || (is_empty && own.slot.is_some()) {
+        let geometry = Geometry { xml: preset_xml("rect", []) }
+        let short = std.num.min(place.width, place.height)
+        let radius = w.files.emu(inside.text ?? shape.node, "corner-radius") ?? 0
+        if radius > 0 && short > 0 { geometry.xml = preset_xml("roundRect", [("adj", std.num.clamp(nearest(radius.to_f64() / short.to_f64() * 100000.0, 1e9), 0, 50000))]) }
+        return .Some(w.finished_shape(mut s, own, place, geometry, Box { kind: "frame", is_frame: true }, false))
+    }
+    if inside.has_other { w.note(.Programs) }
+    w.picture_frame(mut s, own, inside, place)
+}
+
+/// Sides that are cut off a picture, as `rect(1cm, 2cm, 0cm, auto)` says: from the top around to the right.
+fn cut_of(raw: str, size: (i64, i64)) -> str {
+    let open = raw.find("(") catch { NotFound { .. } => return "" }
+    let close = raw.find_from(")", open) catch { NotFound { .. } => return "" }
+    let sides: Vec<f64> = []
+    for piece in raw[open + 1..close].clone().replace(",", " ").split(" ") { if !piece.is_empty() { sides.push((odf.emu(piece) ?? 0).to_f64()) } }
+    let (width, height) = size
+    if sides.len() != 4 || width <= 0 || height <= 0 { return "" }
+    let across = [sides[3] / width.to_f64(), sides[1] / width.to_f64()]
+    let down = [sides[0] / height.to_f64(), sides[2] / height.to_f64()]
+    // Nothing would be left of the picture.
+    if across[0] + across[1] >= 0.999 || down[0] + down[1] >= 0.999 { return "" }
+    let out = ""
+    for (name, by) in [("l", across[0]), ("t", down[0]), ("r", across[1]), ("b", down[1])] {
+        let share = nearest(by * 100000.0, 1000000.0)
+        if share != 0 { out.push(" $name=\"$share\"") }
+    }
+    if out.is_empty() { "" } else { "<a:srcRect$out/>" }
+}
+
+/// Changes of a picture's colors, inside of its `a:blip`.
+fn Writer.picture_changes(mut w: Writer, own: odf.Attributes) -> str {
+    let out = ""
+    let alpha = opacity_of(own, "image-opacity")
+    if alpha < 100000 { out.push("<a:alphaModFix amt=\"$alpha\"/>") }
+    let light = share_of(own, "luminance") ?? 0.0
+    let contrast = share_of(own, "contrast") ?? 0.0
+    match said(own, "color-mode") {
+        "greyscale" => out.push("<a:grayscl/>")
+        "mono" => out.push("<a:biLevel thresh=\"50000\"/>")
+        "watermark" => {
+            light += 0.5
+            contrast -= 0.7
+        }
+        _ => {}
+    }
+    let (bright, strong) = (std.num.clamp(nearest(light * 100000.0, 1e9), -100000, 100000), std.num.clamp(nearest(contrast * 100000.0, 1e9), -100000, 100000))
+    if bright != 0 || strong != 0 { out.push("<a:lum bright=\"$bright\" contrast=\"$strong\"/>") }
+    for name in ["red", "green", "blue"] { if (share_of(own, name) ?? 0.0) != 0.0 { w.note(.PictureLooks) } }
+    if own.get("gamma") is .Some(gamma) { if (odf.share(gamma) ?? (odf.number(gamma) ?? 1.0)) != 1.0 { w.note(.PictureLooks) } }
+    out
+}
+
+/// The first of the pictures that can be shown, and the same as SVG.
+fn Writer.best_picture(mut w: Writer, images: Vec<odf.Node>) -> (Option<Kept>, Option<Kept>) {
+    let shown: Option<Kept> = .None
+    let better: Option<Kept> = .None
+    let saved = w.remarks.clone()
+    for image in images {
+        let name = w.picture_name(image)
+        let .Some(kept) = w.picture(name) else { continue }
+        if kept.is_svg { if better.is_none() { better = .Some(kept) } } else if shown.is_none() { shown = .Some(kept) }
+    }
+    // What is wrong with one doesn't matter when another one shows the same.
+    if shown.is_some() || better.is_some() { w.remarks = saved }
+    if shown.is_none() { (better, .None) } else { (shown, better) }
+}
+
+fn Writer.picture_frame(mut w: Writer, mut s: Sheet, shape: Shape, inside: Contents, place: Place) -> Option<Shown> {
+    let (shown, better) = w.best_picture(inside.images)
+    if inside.is_cut { w.note(.CutPictures) }
+    let .Some(kept) = shown else { return w.missing_picture(mut s, shape, inside, place) }
+    let changes = w.picture_changes(shape.own)
+    let blip = w.blip(s.part, kept, changes, better)
+    let cut = if kept.size is .Some(size) { cut_of(said(shape.own, "clip"), size) } else { "" }
+    let turned = place
+    let mirror = said(shape.own, "mirror")
+    if mirror.contains("horizontal") { turned.flips_across = !turned.flips_across }
+    if mirror.contains("vertical") { turned.flips_down = !turned.flips_down }
+    let xml = w.pic_xml(mut s, shape, turned, "$blip$cut", if shape.slot is .Some(at) { s.slots[at].xml() } else { "" })
+    // PowerPoint has no text in pictures.
+    let words = if inside.images.is_empty() { "" } else { w.text_over(mut s, Shape { node: inside.images[0], kind: "image", id: shape.id, own: shape.own.clone(), chain: shape.chain.clone() }, place, "ctr") }
+    .Some(Shown { xml: "$xml$words", box: place.seen() })
+}
+
+fn Writer.pic_xml(mut w: Writer, mut s: Sheet, shape: Shape, place: Place, blip: str, role: str) -> str {
+    let own: view odf.Attributes = shape.own
+    let fill = w.fill(s.part, s.scope, own, "none", place.width, place.height)
+    let line = w.line(s.scope, own, "none", false)
+    let paint = if fill.is_nothing { "" } else { fill.xml }
+    let about = w.about(shape, "Picture")
+    "<p:pic><p:nvPicPr>$about<p:cNvPicPr>$PICTURE_LOCKS</p:cNvPicPr>${if role.is_empty() { "<p:nvPr/>" } else { "<p:nvPr>$role</p:nvPr>" }}</p:nvPicPr><p:blipFill>$blip<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}$paint$line${effects(own)}</p:spPr></p:pic>"
+}
+
+/// A picture that can't be shown keeps its place, with its address when it is stored somewhere else.
+fn Writer.missing_picture(mut w: Writer, mut s: Sheet, shape: Shape, inside: Contents, place: Place) -> Option<Shown> {
+    if inside.images.is_empty() { return .None }
+    let href = w.attr(inside.images[0], "href")
+    if inside_name(href).is_empty() && !href.trim().is_empty() && !is_script(href) {
+        if address_of(href) is .Some(url) {
+            w.note(.LinkedPictures)
+            let id = w.parts.relate_outside(s.part, "image", url)
+            let xml = w.pic_xml(mut s, shape, place, "<a:blip r:link=\"$id\"/>", if shape.slot is .Some(at) { s.slots[at].xml() } else { "" })
+            return .Some(Shown { xml, box: place.seen() })
+        }
+    }
+    if !inside_name(href).is_empty() && !w.archive.contains(inside_name(href)) { w.note(.BrokenPictures) }
+    let words = w.text_over(mut s, Shape { node: inside.images[0], kind: "image", id: shape.id, own: shape.own.clone(), chain: shape.chain.clone() }, place, "ctr")
+    if words.is_empty() { .None } else { .Some(Shown { xml: words, box: place.seen() }) }
+}
+
+/// The first element of an object. Its file is one more of the trees until [[Writer.close_object]].
+fn Writer.open_object(mut w: Writer, holder: odf.Node) -> Option<odf.Node> {
+    if w.files.first(holder) is .Some(inside) {
+        let name = w.files.name(inside)
+        if name == "math" || name == "document" || name == "document-content" { return .Some(inside) }
+    }
+    let name = inside_name(w.attr(holder, "href"))
+    if name.is_empty() { return .None }
+    name.push("/content.xml")
+    if !w.archive.contains(name) { return .None }
+    let text = odf.part_text(mut w.archive, name)?
+    // One object can be used many times, and is read each time.
+    w.work.add(1000 + text.len())
+    if w.work.is_full { return .None }
+    let tree = odf.tree_of(text)?
+    w.files.trees.push(move tree)
+    .Some(w.files.root(w.files.trees.len() - 1))
+}
+
+fn Writer.object(mut w: Writer, mut s: Sheet, shape: Shape, holder: odf.Node, inside: Contents, place: Place) -> Option<Shown> {
+    let trees = w.files.trees.len()
+    let object = w.open_object(holder)
+    let out: Option<Shown> = .None
+    let lines: Vec<str> = []
+    if object is .Some(root) {
+        if w.files.name(root) == "math" {
+            out = w.equation(mut s, shape, root, place)
+        } else {
+            out = w.chart(mut s, shape, root, place)
+            if out.is_none() { lines = w.object_lines(root) }
+        }
+    }
+    w.files.trees.truncate(trees)
+    if out.is_some() { return out }
+    let (shown, _) = w.best_picture(inside.images)
+    if shown.is_some() {
+        w.note(.Objects)
+        return w.picture_frame(mut s, shape, inside, place)
+    }
+    w.note(.LostObjects)
+    let words = ""
+    for line in lines { words.push("<a:p><a:r><a:rPr sz=\"1200\"/><a:t>${escaped(line)}</a:t></a:r></a:p>") }
+    if words.is_empty() { words = "<a:p><a:endParaRPr sz=\"1200\"/></a:p>" }
+    w.written += words.len()
+    let edge = "<a:ln w=\"9525\">${solid_xml(drawing.Color.rgb(128, 128, 128), 100000)}</a:ln>"
+    let xml = "<p:sp><p:nvSpPr>${w.about(shape, "Object")}<p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}<a:noFill/>$edge</p:spPr><p:txBody><a:bodyPr wrap=\"square\"><a:normAutofit/></a:bodyPr><a:lstStyle/>$words</p:txBody></p:sp>"
+    .Some(Shown { xml, box: place.seen() })
+}
+
+/// The text of an object, a line for each paragraph and each row.
+fn Writer.object_lines(mut w: Writer, root: odf.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let row: Vec<str> = []
+    let at: Option<office_files.NodeId> = .Some(root.id)
+    while at is .Some(id) {
+        let node = odf.Node { file: root.file, id }
+        if !w.work.step(w.files, node) || out.len() == MAX_OBJECT_LINES { break }
+        at = w.files.trees[root.file].next_inside(root.id, id)
+        if !w.files.trees[root.file].is_element(id) { continue }
+        match w.files.name(node) {
+            "table-row" => {
+                if !row.is_empty() { out.push(std.text.join(row, "\t")) }
+                row = []
+            }
+            "table-cell" => if row.len() < 40 { row.push(w.files.text_of(node).trim().clone()) }
+            "p" | "h" => {
+                let is_in_cell = w.files.trees[root.file].ancestor(id, "table:table-cell").is_some()
+                let text = w.files.text_of(node).trim().clone()
+                if !is_in_cell && !text.is_empty() { out.push(text) }
+            }
+            _ => {}
+        }
+    }
+    if !row.is_empty() { out.push(std.text.join(row, "\t")) }
+    let kept: Vec<str> = []
+    for line in out { if !line.trim().is_empty() { kept.push(line.clone()) } }
+    kept
+}
+
+fn graphic_frame(about: str, role: str, place: Place, uri: str, inside: str) -> str {
+    let box = Place { x: place.x, y: place.y, width: place.width, height: place.height }
+    "<p:graphicFrame><p:nvGraphicFramePr>$about<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr>${if role.is_empty() { "<p:nvPr/>" } else { "<p:nvPr>$role</p:nvPr>" }}</p:nvGraphicFramePr>${box.xml("p:xfrm")}<a:graphic><a:graphicData uri=\"$uri\">$inside</a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+fn Writer.chart(mut w: Writer, mut s: Sheet, shape: Shape, root: odf.Node, place: Place) -> Option<Shown> {
+    let made = odf.chart_of(w.files, mut w.work, root)?
+    if made.has_depth { w.note(.DeepCharts) }
+    let number = w.next_chart
+    let part = "ppt/charts/chart$number.xml"
+    w.parts.add(part, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", made.xml) catch { office_files.Error { .. } => return .None }
+    w.next_chart += 1
+    let book = "ppt/embeddings/Microsoft_Excel_Worksheet$number.xlsx"
+    let _ = w.parts.relate(part, "package", book)
+    w.parts.add_media(book, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", made.workbook.clone()) catch { office_files.Error { .. } => return .None }
+    if place.turn != 0 { w.note(.TurnedTables) }
+    let id = w.parts.relate(s.part, "chart", part)
+    let role = if shape.slot is .Some(at) { s.slots[at].xml() } else { "" }
+    let xml = graphic_frame(w.about(shape, "Chart"), role, place, CHART_SPACE, "<c:chart xmlns:c=\"$CHART_SPACE\" r:id=\"$id\"/>")
+    .Some(Shown { xml, box: place })
+}
+
+/// An equation becomes one of PowerPoint, as large as the picture of it was.
+fn Writer.equation(mut w: Writer, mut s: Sheet, shape: Shape, root: odf.Node, place: Place) -> Option<Shown> {
+    let source = odf.equation(w.files, mut w.work, root)?
+    let tree = office_files.Xml.parse(source, .Word) catch { office_files.Error { .. } => return .None }
+    let math = drawing_math.read(tree, tree.root())
+    if math.is_empty() { return .None }
+    // A line is a little more than a point size high.
+    let lines = std.num.max(math.lines.len(), 1).to_f64()
+    let size = std.num.clamp(nearest(place.height.to_f64() / 12700.0 / lines / 1.4 * 100.0, 1e9), 1000, 4800)
+    let color = solid_xml(if s.is_dark { WHITE } else { BLACK }, 100000)
+    let look = drawing_math.XmlLook { flavor: .Slide, attributes: " lang=\"en-US\" sz=\"$size\"", before_font: color.clone() }
+    let formula = "<a14:m xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\">${math.to_xml(look)}</a14:m>"
+    let about = w.about(shape, "Equation")
+    let start = "<p:sp><p:nvSpPr>$about<p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>${place.xml("a:xfrm")}${preset_xml("rect", [])}<a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"none\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"ctr\" anchorCtr=\"1\"><a:noAutofit/></a:bodyPr><a:lstStyle/>"
+    let plain = ""
+    for line in math.to_text().split("\n") { plain.push("<a:p><a:r><a:rPr lang=\"en-US\" sz=\"$size\">$color</a:rPr><a:t>${escaped(line)}</a:t></a:r></a:p>") }
+    let _ = s.texts.insert(shape.id, 1)
+    .Some(Shown { xml: with_other("$start<a:p>$formula</a:p></p:txBody></p:sp>", "$start$plain</p:txBody></p:sp>"), box: place.seen() })
+}
+
+/// Sounds by the end of their names.
+fn is_sound(name: str) -> bool {
+    match office_files.extension_of(std.text.ascii_lower_str(name)) {
+        "mp3" | "wav" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "flac" | "wma" | "aif" | "aiff" | "au" | "mid" | "midi" | "ac3" | "amr" => true
+        _ => false
+    }
+}
+
+/// A sound or film.
+fn Writer.media(mut w: Writer, mut s: Sheet, shape: Shape, plugin: odf.Node, inside: Contents, place: Place) -> Option<Shown> {
+    let href = w.attr(plugin, "href")
+    let mime = w.attr(plugin, "mime-type")
+    if !mime.is_empty() && !mime.contains("media") && !mime.starts_with("video/") && !mime.starts_with("audio/") {
+        // Something else that a program of its own shows.
+        w.note(.Programs)
+        return w.picture_frame(mut s, shape, inside, place)
+    }
+    let name = inside_name(href)
+    let is_video = !is_sound(href)
+    let (link, newer) = ("", "")
+    if !name.is_empty() && w.archive.contains(name) {
+        let part = w.media_parts.get_cloned(name) ?? ""
+        if part.is_empty() {
+            let bytes = w.archive.read(name) catch { office_files.Error { .. } => [] }
+            if bytes.is_empty() {
+                w.note(.LostMedia)
+                return w.picture_frame(mut s, shape, inside, place)
+            }
+            let (extension, kind) = (office_files.extension_of(std.text.ascii_lower_str(name)).to_owned(), if is_video { "video/unknown" } else { "audio/unknown" })
+            if slide_motion.probe(bytes) is .Some(found) {
+                extension = found.extension.clone()
+                kind = found.content_type.clone()
+                is_video = found.is_video
+            } else { w.note(.MediaKinds) }
+            if extension.is_empty() || extension.len() > 8 { extension = "bin" }
+            part = "ppt/media/media${w.next_media}.$extension"
+            w.next_media += 1
+            w.parts.add_media(part, kind, move bytes) catch { office_files.Error { .. } => {
+                w.note(.LostMedia)
+                return .None
+            } }
+            let _ = w.media_parts.insert(name.clone(), part.clone())
+        }
+        link = w.parts.relate(s.part, if is_video { "video" } else { "audio" }, part)
+        newer = "r:embed=\"${w.parts.relate(s.part, MEDIA_LINK, part)}\""
+    } else if name.is_empty() && !is_script(href) && address_of(href) is .Some(url) {
+        w.note(.LinkedMedia)
+        link = w.parts.relate_outside(s.part, if is_video { "video" } else { "audio" }, url)
+        newer = "r:link=\"${w.parts.relate_outside(s.part, MEDIA_LINK, url)}\""
+    } else {
+        w.note(.LostMedia)
+        return w.picture_frame(mut s, shape, inside, place)
+    }
+    let played = Played { shape: shape.id, is_video }
+    let at = w.files.first(plugin)
+    while at is .Some(param) {
+        if !w.work.step(w.files, param) { break }
+        at = w.files.next(param)
+        let value = w.attr(param, "value")
+        match w.attr(param, "name") {
+            "Loop" => played.loops = value == "true"
+            "Mute" => played.is_muted = value == "true"
+            "VolumeDB" => if odf.number(value) is .Some(level) { played.volume = .Some(std.f64.clamp(std.f64.pow(10.0, std.f64.clamp(level, -60.0, 0.0) / 20.0), 0.0, 1.0)) }
+            _ => {}
+        }
+    }
+    s.played.push(played)
+    let (shown, better) = w.best_picture(inside.images)
+    let poster = shown ?? w.clear_picture()?
+    let blip = w.blip(s.part, poster, "", better)
+    let own = shape.clone()
+    own.click = "<a:hlinkClick r:id=\"\" action=\"ppaction://media\"/>"
+    let tag = if is_video { "videoFile" } else { "audioFile" }
+    let role = "<a:$tag r:link=\"$link\"/><p:extLst><p:ext uri=\"{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}\"><p14:media xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" $newer/></p:ext></p:extLst>"
+    .Some(Shown { xml: w.pic_xml(mut s, own, place, blip, role), box: place.seen() })
+}
+
+test "sides that are cut off are shares of the picture" {
+    assert cut_of("rect(1cm, 2cm, 0cm, 0cm)", (3600000, 1800000)) == "<a:srcRect t=\"20000\" r=\"20000\"/>"
+    assert cut_of("rect(0cm 0cm 0cm 0cm)", (3600000, 1800000)) == ""
+    assert cut_of("rect(9cm 9cm 9cm 9cm)", (3600000, 1800000)) == ""
+    assert cut_of("rect(1cm", (1, 1)) == "" && cut_of(")(", (1, 1)) == ""
+}

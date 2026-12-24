@@ -64,7 +64,7 @@ struct Marks {
 
 /// The presentation that is being written.
 struct Writer {
-    parts: Parts = Parts {},
+    parts: slide_files.Parts = slide_files.Parts.new(),
     remarks: std.BTreeSet<Remark> = std.BTreeSet.new(),
     budget: Budget = Budget { left: MAX_PIECES },
     /// Media that is written, by its place in the file. None for what can't be read.

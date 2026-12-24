@@ -1,0 +1,71 @@
+/// OpenDocument presentations. `slide_odp` looks closer at what becomes of each part of them.
+namespace presentations
+
+fn slides_of_kind(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } { sample("interop/slide_odp/$name")? }
+
+test "OpenDocument presentations become ones that PowerPoint opens" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        for (name, new, count) in [("areas.fodp", "new.pptx", 4u64), ("powerpoint.odp", "new.ppsx", 2), ("powerpoint.odp", "new.potx", 2)] {
+            let bytes = slides_of_kind(name)?
+            assert is_old(bytes)
+            let made = convert_file(mut fonts, bytes, new, TODAY)?
+            assert std.text.join(powerpoint_problems(made.bytes), "\n") == ""
+            let again = open(made.bytes, TODAY)?
+            assert !is_old(made.bytes) && !again.is_old && !again.is_open_document && again.slides.len() == count
+            // Nothing is lost on the way through a file.
+            assert to_text(made.bytes, TODAY, quiet())? == to_text(bytes, TODAY, quiet())?
+        }
+    }
+}
+
+test "reading, drawing and a PDF of an OpenDocument presentation" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let bytes = slides_of_kind("areas.fodp")?
+        let fonts = new_fonts()
+        let opened = open(bytes, TODAY)?
+        assert opened.is_old && opened.is_open_document && !opened.notes.is_empty()
+        let read = read_file(mut fonts, bytes, ReadRequest { slides: .Some("1-4"), options: ReadOptions { formatting: true } }, TODAY, quiet())?
+        assert told(read, "slide_count") == "4" && told(read, "old_format").contains("OpenDocument")
+        for note in opened.notes { assert read.encode().contains(note) }
+        let drawn = draw_slides(mut fonts, bytes, DrawRequest { dpi: 40.0 }, TODAY, quiet())?
+        assert drawn.total == 4 && drawn.slides.len() == 4
+        let pdf = to_pdf(mut fonts, bytes, "Show.fodp", "1-2", TODAY, quiet())?
+        assert std.bytes.starts_with(pdf.bytes, b"%PDF-") && pdf.page_count == 2
+        assert to_text(slides_of_kind("powerpoint.odp")?, TODAY, quiet())?.contains("Notes: Said aloud")
+    }
+}
+
+test "changes to an OpenDocument presentation go to a new file" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        for (name, count) in [("areas.fodp", 4u64), ("powerpoint.odp", 2)] {
+            let bytes = slides_of_kind(name)?
+            for ending in ["pptx", "odp", "fodp"] { assert message_of(try check_in_place(bytes, "Show.$ending")).contains("Pass 'output' with a name that ends in .pptx") }
+            // Every slide can be copied and changed.
+            let operations = "{'op': 'add_slide', 'title': 'More'}"
+            for i in 1..=count { operations.push(", {'op': 'duplicate_slide', 'slide': $i}, {'op': 'set_notes', 'slide': $i, 'text': 'New'}") }
+            let new = change(bytes, "Show.pptx", "[$operations]")?
+            assert std.text.join(powerpoint_problems(new.bytes), "\n") == ""
+            assert open(new.bytes, TODAY)?.slides.len() == count * 2 + 1
+            assert to_text(new.bytes, TODAY, quiet())?.contains("Notes: New")
+        }
+    }
+}
+
+test "an OpenDocument presentation with a password" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let bytes = slides_of_kind("locked.odp")?
+        let said = refusal(bytes)?
+        assert said == slide_odp.PASSWORD && error(said).needs_password()
+        assert (try opened_with(bytes, "Grüße 2")).err() is .Some(e) && e.has_wrong_password() && !e.message.contains("Grüße")
+        let new = opened_with(bytes, PASSWORD_OF_ALL)?
+        assert std.text.join(powerpoint_problems(new.bytes), "\n") == "" && !is_old(new.bytes)
+        assert new.notes[new.notes.len() - 1] == NO_PASSWORD && !open(new.bytes, TODAY)?.slides.is_empty()
+        // One without a password opens with any.
+        assert opened_with(slides_of_kind("powerpoint.odp")?, "x")?.notes == [NO_PASSWORD.clone()]
+        let progress = quiet()
+        progress.stop()
+        let fonts = new_fonts()
+        assert (try unlock(mut fonts, bytes, PASSWORD_OF_ALL, TODAY, progress)).err() is .Some(stopped) && stopped.message == office_files.STOPPED
+    }
+}

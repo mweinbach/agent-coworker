@@ -1,0 +1,230 @@
+/// The styles of a presentation by their names, and what they are based on.
+namespace slide_odp
+
+/// Styles count up to this many based on each other, nearest first.
+const MAX_CHAIN: u64 = 32
+const FAMILIES: u64 = 9
+
+/// Where a style was made. Both files of a presentation have styles of their own, with names that can be the same, and see the
+/// common ones.
+@derive(Copy, Eq, Ord, Show)
+enum Scope { Slides, Masters, Common }
+
+fn Scope.place(s: Scope) -> u64 { match s { .Slides => 0, .Masters => 1, .Common => 2 } }
+
+/// `Slot` is for the placeholders of slides, which the format calls `presentation`.
+@derive(Copy, Eq, Ord, Show)
+enum Family { Shape, Slot, Page, Para, Text, Table, Column, Row, Cell }
+
+fn family_of(name: str) -> Option<Family> {
+    match name {
+        "graphic" => .Some(.Shape)
+        "presentation" => .Some(.Slot)
+        "drawing-page" => .Some(.Page)
+        "paragraph" => .Some(.Para)
+        "text" => .Some(.Text)
+        "table" => .Some(.Table)
+        "table-column" => .Some(.Column)
+        "table-row" => .Some(.Row)
+        "table-cell" => .Some(.Cell)
+        _ => .None
+    }
+}
+
+fn Family.place(f: Family) -> u64 {
+    match f {
+        .Shape => 0
+        .Slot => 1
+        .Page => 2
+        .Para => 3
+        .Text => 4
+        .Table => 5
+        .Column => 6
+        .Row => 7
+        .Cell => 8
+    }
+}
+
+fn table_of(scope: Scope, family: Family) -> u64 { scope.place() * FAMILIES + family.place() }
+
+struct Def {
+    node: odf.Node,
+    scope: Scope,
+    family: Family,
+    name: str,
+    parent: Option<str>,
+    /// What it says about text, as a place in [[Looks.changes]], once somebody asked.
+    change: Option<u64> = .None
+}
+
+/// Definitions that styles use by their names, such as gradients.
+@derive(Copy, Eq, Ord, Show)
+enum Kind { Gradient, Hatch, Picture, Opacity, Dash, Marker, List, Page, Template, Arrangement, DateFormat }
+
+fn kind_of(name: str) -> Option<Kind> {
+    match name {
+        "gradient" | "linearGradient" | "radialGradient" => .Some(.Gradient)
+        "hatch" => .Some(.Hatch)
+        "fill-image" => .Some(.Picture)
+        "opacity" => .Some(.Opacity)
+        "stroke-dash" => .Some(.Dash)
+        "marker" => .Some(.Marker)
+        "list-style" => .Some(.List)
+        "page-layout" => .Some(.Page)
+        "table-template" => .Some(.Template)
+        "presentation-page-layout" => .Some(.Arrangement)
+        "date-style" | "time-style" => .Some(.DateFormat)
+        _ => .None
+    }
+}
+
+struct Styles {
+    defs: Vec<Def> = []
+    /// The places of the styles by their names, for each scope and family.
+    known: Vec<std.BTreeMap<str, u64>> = []
+    /// What every style of a family starts with.
+    defaults: Vec<Option<odf.Node>> = Vec.filled(FAMILIES, .None)
+    named: std.BTreeMap<(Scope, Kind, str), odf.Node> = std.BTreeMap.new()
+    /// The names of fonts by the names that styles have for them.
+    fonts: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+fn Styles.read(f: odf.Files, mut work: odf.Work) -> Styles {
+    let s = Styles {}
+    for _ in 0..3 * FAMILIES { s.known.push(std.BTreeMap.new()) }
+    // Common styles are in the second file, and those of the first go over them.
+    let file = f.trees.len()
+    while file > 0 {
+        file -= 1
+        let group = f.first(f.root(file))
+        while group is .Some(g) {
+            group = f.next(g)
+            match f.name(g) {
+                "styles" => s.read_group(f, mut work, g, .Common)
+                "automatic-styles" => s.read_group(f, mut work, g, if file == 0 { .Slides } else { .Masters })
+                "font-face-decls" => s.read_fonts(f, mut work, g)
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+fn Styles.read_group(mut s: Styles, f: odf.Files, mut work: odf.Work, group: odf.Node, scope: Scope) {
+    let at = f.first(group)
+    while at is .Some(node) {
+        if !work.step(f, node) { return }
+        at = f.next(node)
+        let tag = f.name(node)
+        let family = family_of(f.attr(node, "family") ?? "")
+        if tag == "style" {
+            if family is .Some(own) { s.add(f, node, scope, own) }
+        } else if tag == "default-style" {
+            if family is .Some(own) { s.defaults[own.place()] = .Some(node) }
+        } else if kind_of(tag) is .Some(kind) {
+            if f.attr(node, "name") is .Some(name) { let _ = s.named.insert((scope, kind, name), node) }
+        }
+    }
+}
+
+fn Styles.add(mut s: Styles, f: odf.Files, node: odf.Node, scope: Scope, family: Family) {
+    let .Some(name) = f.attr(node, "name") else { return }
+    let table = table_of(scope, family)
+    let def = Def { node, scope, family, name: name.clone(), parent: f.attr(node, "parent-style-name") }
+    // The last one with a name counts.
+    if s.known[table].get_cloned(name) is .Some(at) {
+        s.defs[at] = def
+        return
+    }
+    let _ = s.known[table].insert(name, s.defs.len())
+    s.defs.push(def)
+}
+
+/// The first font of a list of them.
+fn font_family(raw: str) -> Option<str> {
+    let end = raw.find(",") catch { NotFound => raw.len() }
+    let name = raw[..end].trim().replace("'", "").replace("\"", "").trim().clone()
+    if name.is_empty() || name.len() > 200 { .None } else { .Some(name) }
+}
+
+fn Styles.read_fonts(mut s: Styles, f: odf.Files, mut work: odf.Work, group: odf.Node) {
+    let at = f.first(group)
+    while at is .Some(node) {
+        if !work.step(f, node) { return }
+        at = f.next(node)
+        if f.attr(node, "name") is .Some(name) {
+            if font_family(f.attr(node, "font-family") ?? "") is .Some(family) { let _ = s.fonts.insert(name, family) }
+        }
+    }
+}
+
+/// A definition by its name, as this part of the file sees it.
+fn Styles.definition(s: Styles, scope: Scope, kind: Kind, name: str) -> Option<odf.Node> {
+    let own = s.named.get_cloned((scope, kind, name.clone()))
+    if own.is_some() { return own }
+    let common = s.named.get_cloned((.Common, kind, name.clone()))
+    // Some programs write the lists of the masters right to the common styles, or the other way around.
+    if common.is_some() || scope == .Masters { common } else { s.named.get_cloned((.Masters, kind, name.clone())) }
+}
+
+/// A style by its name. Placeholders and shapes may use each other's.
+fn Styles.find(s: Styles, scope: Scope, family: Family, name: str) -> Option<u64> {
+    for from in [scope, Scope.Common] {
+        let own = s.known[table_of(from, family)].get_cloned(name)
+        if own.is_some() { return own }
+    }
+    match family {
+        .Slot => s.known[table_of(.Common, .Shape)].get_cloned(name)
+        .Shape => s.known[table_of(.Common, .Slot)].get_cloned(name)
+        _ => .None
+    }
+}
+
+/// A style and all that it is based on, nearest first. Empty when there is no such style.
+fn Styles.chain(s: Styles, mut work: odf.Work, scope: Scope, family: Family, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = s.find(scope, family, name)
+    while next is .Some(at) {
+        if out.len() == MAX_CHAIN || out.contains(at) { break }
+        out.push(at)
+        next = if s.defs[at].parent is .Some(parent) { s.find(s.defs[at].scope, s.defs[at].family, parent) } else { .None }
+    }
+    work.add(1 + out.len())
+    out
+}
+
+/// The name of the first common style of a chain.
+fn Styles.common_name(s: Styles, chain: Vec<u64>) -> Option<str> {
+    for at in chain { if s.defs[at].scope == .Common { return .Some(s.defs[at].name.clone()) } }
+    .None
+}
+
+/// All properties of a chain of one kind, such as `graphic-properties`, over those that every style starts with.
+fn Styles.properties(s: Styles, f: odf.Files, mut work: odf.Work, chain: Vec<u64>, family: Family, kind: str) -> odf.Attributes {
+    let out = odf.Attributes {}
+    for at in chain { add_properties(f, mut work, s.defs[at].node, kind, mut out) }
+    let usual = if family == .Slot { s.defaults[Family.Shape.place()] } else { s.defaults[family.place()] }
+    if usual is .Some(node) { add_properties(f, mut work, node, kind, mut out) }
+    out
+}
+
+fn add_properties(f: odf.Files, mut work: odf.Work, style: odf.Node, kind: str, mut out: odf.Attributes) {
+    let at = f.first(style)
+    while at is .Some(part) {
+        work.add(1 + f.weight(part))
+        at = f.next(part)
+        if f.name(part) == kind { out.add(f, part) }
+    }
+}
+
+/// The first element with this name in the properties of a chain.
+fn Styles.part(s: Styles, f: odf.Files, chain: Vec<u64>, name: str) -> Option<odf.Node> {
+    for def in chain {
+        let at = f.first(s.defs[def].node)
+        while at is .Some(part) {
+            if f.child(part, name) is .Some(found) { return .Some(found) }
+            at = f.next(part)
+        }
+    }
+    .None
+}

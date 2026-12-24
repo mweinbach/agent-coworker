@@ -387,11 +387,15 @@ fn Editor.other_deck(mut ed: Editor, mut a: Args, files: Files) -> Option<FileDo
     let known = ed.batch.sources.remove(path)
     let deck = if move known is .Some(own) { own } else {
         let bytes = file_of(files, path, "file")?
-        let made = slide_older.open_any(bytes.view_of(), files.today) catch { office_files.Error { message } => fail error("Cannot copy from '$path': $message") }
-        made.deck
+        any_deck(bytes.view_of(), files.today) catch { office_files.Error { message } => fail error("Cannot copy from '$path': $message") }
     }
     let version = deck.version()
     .Some(FileDonor { path, version, donor: Donor.of(deck) })
+}
+
+/// The deck of a file of any format.
+priv fn any_deck(bytes: [u8], today: str) -> slide_files.Deck fails { office_files.Error } {
+    if slide_odp.is_odp(bytes) { slide_odp.convert(bytes, today)?.deck } else { slide_older.open_any(bytes, today)?.deck }
 }
 
 /// A deck from a file, and its state before anything was copied from it.

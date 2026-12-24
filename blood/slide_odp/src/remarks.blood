@@ -1,0 +1,64 @@
+/// What a person should know about the new presentation.
+namespace slide_odp
+
+/// What did not come along into the new format, or looks different there.
+@derive(Copy, Eq, Ord, Show)
+enum Remark {
+    PageSizes, Skew, Controls, ThreeD, Measures, Captions, Hatches, FillPlaces, Stretched, Relief, Ruby, Footnotes, HiddenText, ShapesInText,
+    TablesInText, ListNumbers, TurnedTables, TableSize, StarPictures, BrokenPictures, LinkedPictures, PictureLooks, CutPictures,
+    Objects, LostObjects, DeepCharts, Programs, LinkedMedia, LostMedia, MediaKinds, Actions, Scripts, Sounds, Transitions, Animations, Physics, AnimatedNothing, Shows,
+    NotesHeaders, Protected, Macros, TooDeep, Shapes, Masters, Damaged, Styles,
+}
+
+fn Remark.text(r: Remark) -> str {
+    match r {
+        .PageSizes => "The slides had different sizes. PowerPoint has one size for all, which is that of the first."
+        .Skew => "Shapes that were slanted are straight now."
+        .Controls => "Form controls became shapes that only look like them."
+        .ThreeD => "3D objects are left out, and shapes with depth are flat now."
+        .Measures => "Dimension lines are usual lines with arrows and text now. They no longer measure."
+        .Captions => "Callouts with a line may look a little different."
+        .Hatches => "Hatched areas have a similar pattern of PowerPoint now."
+        .FillPlaces => "Some pictures and colors that fill shapes sit a little different."
+        .Stretched => "Text that was stretched to the size of its shape has its usual size now."
+        .Relief => "Embossed and engraved text is flat now."
+        .Ruby => "Small text above other text, as for the reading of Japanese, is left out."
+        .Footnotes => "Footnotes on slides are left out."
+        .HiddenText => "Hidden text is left out."
+        .ShapesInText => "Pictures and shapes inside of text are left out."
+        .TablesInText => "Tables inside of text became lines of text."
+        .ListNumbers => "Some lists have other signs around their numbers now."
+        .TurnedTables => "Tables and charts that were turned are straight now."
+        .TableSize => "Some tables are too large for PowerPoint. The rows and columns at their end are left out."
+        .StarPictures => "Some pictures are in a format that only OpenOffice and LibreOffice know. They are left out."
+        .BrokenPictures => "Some pictures are damaged or in an unknown format, and are left out."
+        .LinkedPictures => "Pictures that are stored outside of this file show only where PowerPoint finds them."
+        .PictureLooks => "Some pictures had changed colors, which are left out."
+        .CutPictures => "Pictures that were cut out along a line show whole."
+        .Objects => "Objects of other programs became pictures and can no longer be edited."
+        .LostObjects => "Some objects of other programs have no picture that can be shown. Their text or a frame stands for them."
+        .DeepCharts => "Charts with depth are flat now."
+        .Programs => "Buttons that started another program do nothing."
+        .LinkedMedia => "Some sounds and films are stored outside of this file. They play as long as they stay where they are."
+        .LostMedia => "Some sounds and films are missing in the file, and are left out."
+        .MediaKinds => "Some sounds and films are in a format that PowerPoint may not play."
+        .Actions => "Some buttons did something that PowerPoint doesn't know, and do nothing now."
+        .Scripts => "Links that ran a script are left out."
+        .Sounds => "Sounds of slide changes, animations and clicks are left out."
+        .Transitions => "Some slide transitions have no counterpart in PowerPoint and became a similar one."
+        .Animations => "Some animations have no counterpart in PowerPoint and became simpler ones."
+        .Physics => "Animations with falling and bouncing objects became simpler ones."
+        .AnimatedNothing => "Some animations belonged to nothing on their slide, and are left out."
+        .Shows => "Some slides of custom shows are missing in the file, and are left out."
+        .NotesHeaders => "Headers and footers of notes pages are left out."
+        .Protected => "Some shapes were protected from changes. They can be changed in the new file."
+        .Macros => "The macros are left out. PowerPoint doesn't run macros of OpenDocument files."
+        .TooDeep => "Some groups or lists were too deep in each other, and what was inside is left out."
+        .Shapes => "Some slides have more shapes than PowerPoint can hold. Those at the end are left out."
+        .Masters => "This presentation has more designs than PowerPoint can hold. Some are left out."
+        .Damaged => "The styles of this file are damaged, so it may look different."
+        .Styles => "Some shapes have no size or place in the file, and are left out."
+    }
+}
+
+fn Writer.note(mut w: Writer, r: Remark) { let _ = w.remarks.insert(r) }

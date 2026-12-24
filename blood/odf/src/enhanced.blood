@@ -1,5 +1,5 @@
 /// The outlines of shapes that people made themselves: points that are worked out with formulas.
-namespace doc_odt
+namespace odf
 
 priv const MAX_FORMULAS: u64 = 2000
 /// Formulas that use each other, and parentheses in one.
@@ -18,27 +18,35 @@ struct Formulas {
     size: Spot = Spot {}
 }
 
-fn Reader.enhanced(mut r: Reader, geometry: Node, said: Said) -> Vec<Drawn> {
-    let path = r.files.attr(geometry, "enhanced-path") ?? ""
+/// The points of an `enhanced-geometry`. None when there are no words for them.
+fn enhanced(files: Files, mut work: Work, geometry: Node, said: Said) -> Vec<Drawn> {
+    let path = files.attr(geometry, "enhanced-path") ?? ""
     if path.is_empty() { return [] }
-    let f = Formulas {
-        given: numbers(r.files.attr(geometry, "modifiers") ?? ""), view_box: ViewBox.of(r.files.attr(geometry, "viewBox") ?? "", said),
-        size: Spot { x: (said.width ?? INCH).to_f64() / 360.0, y: (said.height ?? INCH).to_f64() / 360.0 },
-    }
-    let at = r.files.first(geometry)
-    let count: u64 = 0
-    while at is .Some(part) {
-        if !r.step(part) || count == MAX_FORMULAS { break }
-        at = r.files.next(part)
-        if r.files.name(part) != "equation" { continue }
-        count += 1
-        if r.files.attr(part, "name") is .Some(name) { let _ = f.texts.insert(name, r.files.attr(part, "formula") ?? "") }
-    }
-    r.styles.work.add(path.len() / 16)
+    let f = Formulas.read(files, mut work, geometry, said)
+    work.add(path.len() / 16)
     f.marks(path)
 }
 
-priv fn Formulas.marks(mut f: Formulas, path: str) -> Vec<Drawn> {
+fn Formulas.read(files: Files, mut work: Work, geometry: Node, said: Said) -> Formulas {
+    // Shapes from old files of Office can have no box, and then it is the usual one.
+    let box = files.attr(geometry, "viewBox") ?? "0 0 21600 21600"
+    let f = Formulas {
+        given: numbers(files.attr(geometry, "modifiers") ?? ""), view_box: ViewBox.of(box, said),
+        size: Spot { x: (said.width ?? INCH).to_f64() / 360.0, y: (said.height ?? INCH).to_f64() / 360.0 },
+    }
+    let at = files.first(geometry)
+    let count: u64 = 0
+    while at is .Some(part) {
+        if !work.step(files, part) || count == MAX_FORMULAS { break }
+        at = files.next(part)
+        if files.name(part) != "equation" { continue }
+        count += 1
+        if files.attr(part, "name") is .Some(name) { let _ = f.texts.insert(name, files.attr(part, "formula") ?? "") }
+    }
+    f
+}
+
+fn Formulas.marks(mut f: Formulas, path: str) -> Vec<Drawn> {
     let out: Vec<Drawn> = []
     let command: u8 = 0
     let here = Spot {}
@@ -114,6 +122,8 @@ priv fn Formulas.marks(mut f: Formulas, path: str) -> Vec<Drawn> {
                 here = f.arc(mut out, Spot { x: n[0], y: n[1] }, n[2], n[3], n[4] * std.f64.PI / 180.0, sweep, .Some(command == 'U'))
             }
             _ => {
+                // Office writes each arc for both ways around, and the one that isn't meant has no size.
+                if n[0] == n[2] || n[1] == n[3] { continue }
                 let middle = Spot { x: (n[0] + n[2]) / 2.0, y: (n[1] + n[3]) / 2.0 }
                 let a = std.num.max((n[2] - n[0]).abs() / 2.0, 0.000001)
                 let b = std.num.max((n[3] - n[1]).abs() / 2.0, 0.000001)
@@ -143,7 +153,7 @@ priv fn Formulas.arc(f: Formulas, mut out: Vec<Drawn>, middle: Spot, a: f64, b: 
 }
 
 /// A number, the result of a formula such as `?f0`, or a name.
-priv fn Formulas.parameter(mut f: Formulas, path: str, mut at: u64) -> Option<f64> {
+fn Formulas.parameter(mut f: Formulas, path: str, mut at: u64) -> Option<f64> {
     while at < path.len() && (is_blank(path.byte(at)) || path.byte(at) == ',') { at += 1 }
     if at >= path.len() { return .None }
     f.atom(path, mut at, 0)

@@ -1,13 +1,13 @@
-/// Flat OpenDocument files (`.fodt`): one XML file with all that an `.odt` has in its archive.
+/// Flat OpenDocument files (`.fodt`, `.fodp`): one XML file with all that an `.odt` or `.odp` has in its archive.
 ///
-/// They are taken apart into the files of an archive, so that everything else in the package reads them the same way.
-namespace doc_odt
+/// They are taken apart into the files of an archive, so that everything else reads them the same way.
+namespace odf
 
 /// Text of this size is packed, so that a large file stays below the limit for archives.
 priv const PACKED_FROM: u64 = 16777216
 
-/// Whether a file is OpenDocument text in one XML file.
-fn is_flat(bytes: [u8]) -> bool {
+/// Whether a file is an OpenDocument file of a kind in one XML file. The kind is what its type ends with, such as `opendocument.text`.
+pub fn is_flat(bytes: [u8], kind: str) -> bool {
     let start: u64 = if std.bytes.starts_with(bytes, b"\xef\xbb\xbf") { 3 } else { 0 }
     let is_wide = std.bytes.starts_with(bytes, b"\xff\xfe") || std.bytes.starts_with(bytes, b"\xfe\xff")
     while start < bytes.len && std.text.is_ascii_space(bytes[start]) { start += 1 }
@@ -17,28 +17,28 @@ fn is_flat(bytes: [u8]) -> bool {
     let head = bytes[from..std.num.min(bytes.len, from + 65536)].to_vec()
     if is_wide {
         let text = office_files.decode_text(move head) catch { office_files.Error { .. } => return false }
-        return has_flat_root(text)
+        return has_flat_root(text, kind)
     }
-    has_flat_root(std.text.from_utf8_lossy(head))
+    has_flat_root(std.text.from_utf8_lossy(head), kind)
 }
 
-priv fn has_flat_root(text: str) -> bool {
+priv fn has_flat_root(text: str, kind: str) -> bool {
     let r = office_files.XmlReader.from_place(text, after_doctype(text))
     loop {
         match r.next() catch { office_files.Error { .. } => return false } {
-            .Start | .Empty => return r.local() == "document" && attribute_of(r, "mimetype").contains("opendocument.text")
+            .Start | .Empty => return r.local() == "document" && (r.rel_id("mimetype") ?? (r.attr("mimetype") ?? "")).contains(kind)
             .Done => return false
             _ => {}
         }
     }
 }
 
-/// The archive that the same document would be in.
-fn unflatten(bytes: [u8]) -> Option<office_files.Archive> {
+/// The archive that the same file would be in.
+pub fn unflatten(bytes: [u8], kind: str) -> Option<office_files.Archive> {
     let text = office_files.decode_text(bytes.to_vec()) catch { office_files.Error { .. } => return .None }
     let others = without_body(text)
     let w = office_files.ArchiveWriter.new()
-    w.add("mimetype", b"application/vnd.oasis.opendocument.text", false)
+    w.add("mimetype", std.bytes.of_str("application/vnd.oasis.$kind"), false)
     w.add("content.xml", std.bytes.of_str(text), text.len() > PACKED_FROM)
     for name in ["styles.xml", "meta.xml", "settings.xml"] { w.add(name, std.bytes.of_str(others), others.len() > PACKED_FROM) }
     let file = office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { .. } => return .None }
@@ -62,9 +62,9 @@ priv fn without_body(text: str) -> str {
     }
 }
 
-/// The picture that is written right in the document, as flat files have them.
-fn Reader.picture_inside(mut r: Reader, data: Node) -> Option<Kept> {
-    let x: view office_files.Xml = r.files.trees[data.file]
+/// The picture that is written right in the file, as flat files have them. The digits come from the texts in `data`.
+pub fn picture_inside(f: Files, mut work: Work, data: Node) -> Option<Vec<u8>> {
+    let x: view office_files.Xml = f.trees[data.file]
     let digits: Vec<u8> = []
     let at = x.first_child(data.id)
     while at is .Some(id) {
@@ -74,8 +74,6 @@ fn Reader.picture_inside(mut r: Reader, data: Node) -> Option<Kept> {
         let b: [u8] = text
         for i in 0..b.len { if !std.text.is_ascii_space(b[i]) { digits.push(b[i]) } }
     }
-    r.styles.work.add(digits.len() / 256)
-    let bytes = std.enc.base64_decode_vec_with(digits, .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
-    let size = office_files.image_size(bytes)
-    .Some(Kept { media: r.pictures.media.add(move bytes)?, size })
+    work.add(digits.len() / 256)
+    .Some(std.enc.base64_decode_vec_with(digits, .Standard, .Lenient) catch { std.Malformed { .. } => return .None })
 }

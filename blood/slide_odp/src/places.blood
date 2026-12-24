@@ -1,0 +1,151 @@
+/// Where shapes are, and how they are turned.
+namespace slide_odp
+
+/// Transforms in one attribute.
+const MAX_TRANSFORMS: u64 = 64
+
+/// Maps a point to `(a*x + c*y + e, b*x + d*y + f)`.
+@derive(Copy, Show)
+struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+/// First this one, and then the other.
+fn Matrix.then(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * n.a + m.b * n.c,
+        b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c,
+        d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e,
+        f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+fn Matrix.spot(m: Matrix, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+/// Where a shape is in its page or group, before it is turned around its middle.
+@derive(Copy, Eq, Show)
+struct Place { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0, turn: i64 = 0, flips_across: bool = false, flips_down: bool = false }
+
+/// Reads `draw:transform`, whose steps are done one after the other.
+fn matrix_of(raw: str) -> Matrix {
+    let out = Matrix {}
+    let at: u64 = 0
+    for _ in 0..MAX_TRANSFORMS {
+        let open = raw.find_from("(", at) catch { NotFound { .. } => break }
+        let close = raw.find_from(")", open) catch { NotFound { .. } => break }
+        let name = raw[at..open].clone().replace(",", " ").trim().clone()
+        let given: Vec<str> = []
+        for piece in raw[open + 1..close].clone().replace(",", " ").split(" ") { if !piece.is_empty() { given.push(piece.clone()) } }
+        at = close + 1
+        let count = given.len()
+        if count == 0 { continue }
+        let n: Vec<f64> = []
+        for piece in given { n.push(odf.number(piece) ?? 0.0) }
+        let step = Matrix {}
+        match name {
+            "rotate" => {
+                // The format turns to the left, and in radians when nothing else is said.
+                let by = 0.0 - degrees_of(given[0], 180.0 / std.f64.PI) * std.f64.PI / 180.0
+                step = Matrix { a: std.f64.cos(by), b: std.f64.sin(by), c: 0.0 - std.f64.sin(by), d: std.f64.cos(by) }
+            }
+            "translate" => step = Matrix { e: emu_of(given[0]), f: if count > 1 { emu_of(given[1]) } else { 0.0 } }
+            "scale" => step = Matrix { a: n[0], d: if count > 1 { n[1] } else { n[0] } }
+            "skewX" => step = Matrix { c: 0.0 - std.f64.tan(degrees_of(given[0], 180.0 / std.f64.PI) * std.f64.PI / 180.0) }
+            "skewY" => step = Matrix { b: std.f64.tan(degrees_of(given[0], 180.0 / std.f64.PI) * std.f64.PI / 180.0) }
+            "matrix" => if count == 6 { step = Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: emu_of(given[4]), f: emu_of(given[5]) } }
+            _ => {}
+        }
+        out = out.then(step)
+    }
+    out
+}
+
+fn emu_of(raw: str) -> f64 { (odf.emu(raw) ?? 0).to_f64() }
+
+/// Where a box of this size ends up, and whether it was slanted.
+fn Matrix.place(m: Matrix, width: i64, height: i64) -> (Place, bool) {
+    let (w, h) = (width.to_f64(), height.to_f64())
+    let across = std.f64.sqrt(m.a * m.a + m.b * m.b)
+    let area = m.a * m.d - m.b * m.c
+    let down = if across > 1e-9 { area.abs() / across } else { std.f64.sqrt(m.c * m.c + m.d * m.d) }
+    let slant = m.a * m.c + m.b * m.d
+    let (x, y) = m.spot(w / 2.0, h / 2.0)
+    let (new_width, new_height) = (nearest(w * across, 2147483647.0), nearest(h * down, 2147483647.0))
+    let out = Place {
+        x: length_in(nearest(x, 4e9) - new_width / 2),
+        y: length_in(nearest(y, 4e9) - new_height / 2),
+        width: new_width,
+        height: new_height,
+        turn: turn_of(std.f64.atan2(m.b, m.a)),
+        flips_down: area < 0.0,
+    }
+    (out, !(slant.abs() <= 0.002 * std.num.max(across * down, 1e-9)))
+}
+
+/// The box from one corner to another.
+fn box_of(x1: i64, y1: i64, x2: i64, y2: i64) -> Place {
+    Place { x: std.num.min(x1, x2), y: std.num.min(y1, y2), width: std.num.min((x2 - x1).abs(), MAX_LENGTH), height: std.num.min((y2 - y1).abs(), MAX_LENGTH), flips_across: x2 < x1, flips_down: y2 < y1 }
+}
+
+fn Place.xml(p: Place, tag: str) -> str {
+    let turned = ""
+    if p.turn != 0 { turned.push(" rot=\"${p.turn}\"") }
+    if p.flips_across { turned.push(" flipH=\"1\"") }
+    if p.flips_down { turned.push(" flipV=\"1\"") }
+    "<$tag$turned><a:off x=\"${p.x}\" y=\"${p.y}\"/><a:ext cx=\"${p.width}\" cy=\"${p.height}\"/></$tag>"
+}
+
+/// The box of a turned shape as it is seen: a quarter turn swaps its sides.
+fn Place.seen(p: Place) -> Place {
+    let quarter = (p.turn + 2700000) % FULL_TURN / 5400000
+    if quarter % 2 == 0 { return Place { x: p.x, y: p.y, width: p.width, height: p.height } }
+    Place { x: length_in(p.x + (p.width - p.height) / 2), y: length_in(p.y + (p.height - p.width) / 2), width: p.height, height: p.width }
+}
+
+/// The smallest box around both.
+fn Place.with(p: Place, other: Place) -> Place {
+    let (left, top) = (std.num.min(p.x, other.x), std.num.min(p.y, other.y))
+    let (right, bottom) = (std.num.max(p.x + p.width, other.x + other.width), std.num.max(p.y + p.height, other.y + other.height))
+    Place { x: left, y: top, width: std.num.min(right - left, MAX_LENGTH), height: std.num.min(bottom - top, MAX_LENGTH) }
+}
+
+/// The size that an element says. None for one without.
+fn Writer.said_size(w: Writer, node: odf.Node) -> odf.Said {
+    let width = w.files.emu(node, "width")
+    let height = w.files.emu(node, "height")
+    odf.Said { width: some_length(width), height: some_length(height) }
+}
+
+fn some_length(value: Option<i64>) -> Option<i64> {
+    let length = value?
+    if length > 0 { .Some(std.num.min(length, MAX_LENGTH)) } else { .None }
+}
+
+/// Where an element says that it is.
+fn Writer.place_of(mut w: Writer, node: odf.Node, width: i64, height: i64) -> Place {
+    let x = length_in(w.files.emu(node, "x") ?? 0)
+    let y = length_in(w.files.emu(node, "y") ?? 0)
+    let raw = w.attr(node, "transform")
+    if raw.is_empty() { return Place { x, y, width, height } }
+    let (place, is_slanted) = Matrix { e: x.to_f64(), f: y.to_f64() }.then(matrix_of(raw)).place(width, height)
+    if is_slanted { w.note(.Skew) }
+    place
+}
+
+test "transforms are done one after the other" {
+    // Turned to the left by a quarter, around the corner, and then moved.
+    let m = matrix_of("rotate (1.5707963267949) translate (10cm 20cm)")
+    let (place, is_slanted) = m.place(3600000, 1800000)
+    assert !is_slanted && place.turn == 16200000 && !place.flips_down
+    assert place.width == 3600000 && place.height == 1800000
+    let seen = place.seen()
+    assert (seen.x - 3600000).abs() < 3 && (seen.y - 3600000).abs() < 3
+    assert seen.width == 1800000 && seen.height == 3600000
+
+    let (_, slanted) = matrix_of("skewX(0.5) translate(1cm,1cm)").place(1000000, 1000000)
+    assert slanted
+    let (large, _) = matrix_of("scale(1e300) matrix(1 2 3").place(1000000, 1000000)
+    assert large.width <= MAX_LENGTH
+    let (mirrored, _) = matrix_of("scale(-1 1)").place(1000000, 1000000)
+    assert mirrored.flips_down && mirrored.turn == 10800000
+}

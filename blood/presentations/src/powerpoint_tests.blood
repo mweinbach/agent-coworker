@@ -126,6 +126,8 @@ fn FileCheck.check_part(mut c: FileCheck, name: str) fails { office_files.Error 
             continue
         }
         if !name.starts_with("ppt/") { continue }
+        // Equations have elements with the same names.
+        if tree.full_name(e).starts_with("m:") { continue }
         for i in 0..ORDERS.len() / 2 { if ORDERS[2 * i] == tag { c.check_order(name, tree, e, ORDERS[2 * i + 1]) } }
         if tag == "cNvPr" {
             let id = tree.attr(e, "id") ?? ""

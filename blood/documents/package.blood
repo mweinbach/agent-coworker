@@ -1,0 +1,24 @@
+/// `documents`: Word documents of all formats: opening, reading as text for models, pages, and changes.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "documents"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "office_files" }
+        Dep { name: "doc_files" }
+        Dep { name: "doc_edit" }
+        Dep { name: "doc_layout" }
+        Dep { name: "doc_older" }
+        Dep { name: "doc_odt" }
+        Dep { name: "doc_rtf" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

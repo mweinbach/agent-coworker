@@ -1,0 +1,22 @@
+/// `doc_session`: a Word document that is open in the app, with its caret, selection, undo and pages.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "doc_session"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "office_files" }
+        Dep { name: "office_html" }
+        Dep { name: "doc_files" }
+        Dep { name: "doc_edit" }
+        Dep { name: "doc_layout" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

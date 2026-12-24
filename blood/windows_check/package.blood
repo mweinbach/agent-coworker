@@ -43,6 +43,8 @@ Package {
         Dep { name: "sheet_ods" }
         Dep { name: "slide_edit" }
         Dep { name: "slide_shows" }
+        Dep { name: "doc_session" }
+        Dep { name: "documents" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

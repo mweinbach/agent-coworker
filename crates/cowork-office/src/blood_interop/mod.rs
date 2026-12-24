@@ -12,6 +12,7 @@ mod doc_odt;
 mod doc_older;
 mod doc_rtf;
 mod doc_session;
+mod documents;
 mod drawing;
 mod fonts;
 mod formulas;

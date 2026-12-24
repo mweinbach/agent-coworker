@@ -1,0 +1,4 @@
+namespace windows_check
+
+/// The biggest entry points of `documents`, so that they are compiled.
+fn check_documents() {}

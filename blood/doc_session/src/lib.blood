@@ -1,0 +1,5 @@
+/// `doc_session`: a Word document that is open in the app, with its caret, selection, undo and pages.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_session

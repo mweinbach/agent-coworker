@@ -13,6 +13,7 @@ pub fn XlsxFile.reread_sheet(mut f: XlsxFile, index: u64, mut sheet: sheet_model
     new.visibility = f.sheets[index].visibility
     new.part = f.sheets[index].part.clone()
     new.truncated = sheet.truncated
+    f.charts.start(f.styles.palette)
     if f.sheets[index].has_grid {
         let place = f.open_text(index)?
         let changes = f.changes()

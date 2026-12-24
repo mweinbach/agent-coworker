@@ -349,6 +349,7 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
     }
     let own = sheet_model.Area.cell(row, col)
     b.guard_cells(index, own)?
+    b.guard_filled(index, own)?
     if !b.editor.book.sheets[index].tables.is_empty() {
         if b.header_input(index, row, col, input) is .Some(text) { return b.write(ask, id, row, col, .Text(text))? }
     }

@@ -8,8 +8,8 @@ const MAX_GIVEN: u64 = 2_000
 /// A cell style that a macro made or changed. `look` has the keys of the "format" operation.
 struct OwnStyle { name: str, look: std.json.Value, is_deleted: bool = false }
 
-/// Cells that got a style.
-struct GivenStyle { sheet: u32, area: sheet_model.Area, name: str }
+/// Cells that got a style. They are held, so that they go along when rows and columns move.
+struct GivenStyle { range: Range, name: str }
 
 /// The parts in [[STYLE_PART]].
 const STYLE_FONT: u32 = 0
@@ -188,7 +188,10 @@ fn cell_style_get(mut m: vba.Machine<Excel>, range: Range) -> vba.Value fails { 
     let first = m.app.book.ranges.first(range)?
     let sheet = m.app.book.ranges.sheet(range)?
     let given: Option<str> = .None
-    for own in m.app.given_styles { if own.sheet == sheet && own.area.covers(first) { given = .Some(own.name.clone()) } }
+    for own in m.app.given_styles {
+        if (m.app.book.ranges.sheet(own.range) catch { vba.Fault { .. } => continue }) != sheet { continue }
+        if m.app.book.ranges.areas(own.range).any({ a => a.covers(first) }) { given = .Some(own.name.clone()) }
+    }
     if given is .Some(name) { return style_value(mut m, name)? }
     let own = common(mut m, range) { s => .Text((s.cell_style ?? "Normal").clone()) }?
     if own is .Text(id) { return style_value(mut m, m.heap.str_of(id).to_owned())? }
@@ -199,8 +202,16 @@ fn remember_style(mut m: vba.Machine<Excel>, range: Range, name: str) fails { vb
     let sheet = m.app.book.ranges.sheet(range)?
     for area in m.app.book.ranges.all(range)? {
         let kept: Vec<GivenStyle> = []
-        for own in std.mem.take(mut m.app.given_styles) { if own.sheet != sheet || !area.covers(own.area) { kept.push(own.clone()) } }
-        if kept.len() < MAX_GIVEN { kept.push(GivenStyle { sheet, area, name: name.clone() }) }
+        for own in std.mem.take(mut m.app.given_styles) {
+            // Without cells they were deleted.
+            let is_other = (m.app.book.ranges.sheet(own.range) catch { vba.Fault { .. } => sheet }) != sheet
+            if is_other || !m.app.book.ranges.areas(own.range).all({ a => area.covers(a) }) { kept.push(own.clone()) } else { m.app.book.ranges.let_go(own.range) }
+        }
+        if kept.len() < MAX_GIVEN {
+            let cells = m.app.book.ranges.add_one(sheet, area, .Cells)?
+            m.app.book.ranges.hold(cells)
+            kept.push(GivenStyle { range: cells, name: name.clone() })
+        }
         m.app.given_styles = kept
     }
 }

@@ -80,12 +80,18 @@ test "more random macros about lists see what their operations make" { provide {
 /// The note of macros that need a sheet with a protection. It lets macros sort, filter, and insert rows, and locks all but A1:F9.
 const LOCK: str = "' on a protected sheet"
 
+/// The note of macros that need a table without a row of names. Its first row is data then.
+const NO_NAMES: str = "' on a table without names"
+
 /// Runs a macro on the workbook with lists. Gives what it printed and its error, and what the operations make of it otherwise.
 fn on_lists(code: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
     let bytes = list_book()?
     if code.contains(LOCK) {
         let ops = r#"[{"op":"format","range":"Data!A1:F9","locked":false},{"op":"protect_sheet","sheet":"Data","allow":["sort","filter","insert_rows"]}]"#
         bytes = with_ops(move bytes, std.json.Value.parse(ops)?)?
+    }
+    if code.contains(NO_NAMES) {
+        bytes = damaged(bytes, "xl/tables", " displayName=", " headerRowCount=\"0\" displayName=") catch { office_files.Error { .. } => [] }
     }
     let heard = Heard {}
     let whole = "Dim t As ListObject, d As Worksheet, i As Long, r As Range, s As String\nSet d = Worksheets(\"Data\"): Set t = Worksheets(\"Other\").ListObjects(1)\n$code"
@@ -252,6 +258,116 @@ test "series skip weekends, and a search that fails puts the cell back" {
     }
 }
 
+test "the first row of a table without names is data" {
+    provide { std.sys.Host } {
+        let show = "\nFor i = 1 To t.ListRows.Count: s = s & t.ListRows(i).Range(1, 1).Value & \" \": Next: Debug.Print Trim(s)"
+        assert wrong_prints([
+            (
+                "$NO_NAMES\nt.Parent.Range(\"B2\").Value = \"Clips\": Debug.Print t.ListColumns(1).Name & \" \" & t.ListColumns(\"Count\").Index\nOn Error Resume Next: t.ListColumns(1).Name = \"New\": Debug.Print \"\" & Err.Number$show",
+                "Item 2\n1004\nClips Nuts Bolts Nails Tacks"
+            )
+            (
+                "$NO_NAMES\nt.Parent.Range(\"B2\").Value = \"Pins\": t.Sort.SortFields.Add t.ListColumns(1).Range: t.Sort.Apply$show",
+                "Bolts Nails Nuts Pins Tacks"
+            )
+        ])? == ""
+    }
+}
+
+test "a filter goes on hiding the right rows when they move" {
+    provide { std.sys.Host } {
+        let start = "t.Range.AutoFilter 2, \">4\"\n"
+        let show = "\nFor i = 3 To t.Range.Rows.Count + 1: If Not t.Parent.Rows(i).Hidden Then s = s & t.Parent.Cells(i, 2).Value & \",\"\nNext: Debug.Print s"
+        let list: Vec<(str, str)> = [
+            ("t.Sort.SortFields.Add t.ListColumns(1).Range: t.Sort.Apply", "Bolts,Nuts,Tacks,")
+            ("t.ListRows(1).Delete", "Bolts,Tacks,")
+            ("t.ShowTotals = True: t.ListRows(1).Delete", "Bolts,Tacks,Total,")
+            ("t.ListRows.Add 1", ",Nuts,Bolts,Tacks,")
+            ("t.ListRows.Add", "Nuts,Bolts,Tacks,,")
+            ("t.Range.RemoveDuplicates 2, xlYes", "Nuts,Bolts,")
+        ]
+        for own in mut list {
+            own.0 = "$start${own.0}$show"
+        }
+        assert wrong_prints(list)? == ""
+        assert wrong_prints([(
+            "d.Range(\"A1:F10\").AutoFilter 1, \"P*\": d.Range(\"A1:F10\").Sort d.Range(\"C1\"), xlDescending, Header:=xlYes\nFor i = 2 To 10: If d.Rows(i).Hidden = (d.Cells(i, 1).Value Like \"P*\") Then s = s & i\nNext: Debug.Print \"wrong\" & s",
+            "wrong"
+        )])? == ""
+    }
+}
+
+/// What a list in H:J shows after a macro, row by row: the region, the item, the value and the level.
+const SHOW_TOTALS: str = "\ns = \"\": For i = 2 To d.Cells(99, 10).End(xlUp).Row: s = s & d.Cells(i, 8).Value & \"/\" & d.Cells(i, 9).Value & \"/\" & d.Cells(i, 10).Value & \"/\" & d.Rows(i).OutlineLevel & \" \": Next: Debug.Print Trim(s)"
+
+test "totals inside of totals leave out the rows that are totals already" {
+    provide { std.sys.Host } {
+        let start = "d.Range(\"H1:J1\").Value = Array(\"Region\", \"Item\", \"Sold\"): d.Range(\"H2:J2\").Value = Array(\"E\", \"G\", 1): d.Range(\"H3:J3\").Value = Array(\"E\", \"H\", 2): d.Range(\"H4:J4\").Value = Array(\"W\", \"H\", 4)\n"
+        assert wrong_prints([
+            (
+                "${start}d.Range(\"H1:J4\").Subtotal 1, xlSum, 3: d.Range(\"H1\").CurrentRegion.Subtotal 2, xlSum, 3, False$SHOW_TOTALS",
+                "E/G/1/4 /G Total/1/3 E/H/2/4 /H Total/2/3 E Total//3/2 W/H/4/4 /H Total/4/3 W Total//4/2 Grand Total//7/1"
+            )
+            (
+                "${start}d.Range(\"H1:J4\").Subtotal 1, xlSum, 3, , , 0: d.Range(\"H1\").CurrentRegion.Subtotal 2, xlSum, 3, False, , 0$SHOW_TOTALS",
+                "Grand Total//7/1 E Total//3/2 /G Total/1/3 E/G/1/4 /H Total/2/3 E/H/2/4 W Total//4/2 /H Total/4/3 W/H/4/4"
+            )
+            (
+                "${start}d.Range(\"H1:J4\").Subtotal 1, xlSum, 3: d.Range(\"H1\").CurrentRegion.Subtotal 1, xlCount, 3, False$SHOW_TOTALS",
+                "E/G/1/4 E/H/2/4 E Count//2/3 E Total//3/2 W/H/4/4 W Count//1/3 W Total//4/2 Grand Total//7/1 Grand Count//3/1"
+            )
+            // Groups that would be too deep add no rows.
+            (
+                "${start}On Error Resume Next: d.Range(\"2:4\").OutlineLevel = 7: d.Range(\"H1:J4\").Subtotal 1, xlSum, 3: Debug.Print Err.Number & \" \" & d.Cells(99, 10).End(xlUp).Row",
+                "1004 4"
+            )
+        ])? == ""
+    }
+}
+
+test "a list that has only totals gets no new ones" {
+    provide { std.sys.Host } {
+        assert wrong_prints([(
+            "On Error Resume Next: d.Range(\"A20:A21\").Formula = \"=SUBTOTAL(9,A25:A26)\": d.Range(\"A20:A21\").Subtotal 1, xlSum, 1\nDebug.Print Err.Number & \" \" & d.Range(\"A20\").Formula & d.Range(\"A21\").Formula",
+            "1004 =SUBTOTAL(9,A25:A26)=SUBTOTAL(9,A26:A27)"
+        )])? == ""
+    }
+}
+
+test "an error in the sources is seen in what is put together" {
+    provide { std.sys.Host } {
+        assert wrong_prints([(
+            "d.Range(\"C3\").Formula = \"=NA()\": d.Range(\"H1\").Consolidate Array(\"Data!R2C3:R4C3\", \"Data!R2C3:R4C3\"), xlSum\nDebug.Print d.Range(\"H1\").Text & \" \" & d.Range(\"H2\").Text & \" \" & d.Range(\"H3\").Text",
+            "8 #N/A 14"
+        )])? == ""
+    }
+}
+
+test "a growing series with a small step falls to its end" {
+    provide { std.sys.Host } {
+        assert wrong_prints([(
+            "d.Range(\"H1\").Value = 100: d.Range(\"H1\").DataSeries xlColumns, xlGrowth, Step:=0.5, Stop:=10\nDebug.Print d.Range(\"H2\").Value & \" \" & d.Range(\"H4\").Value & \" \" & d.Range(\"H5\").Value & \".\"",
+            "50 12.5 ."
+        )])? == ""
+    }
+}
+
+test "a filter that a protected sheet keeps can be taken away later" {
+    provide { std.sys.Host } {
+        let filter = "d.Range(\"H1\").Value = \"City\": d.Range(\"H2\").Value = \"Rome\"\n"
+        assert wrong_prints([
+            (
+                "${filter}d.Range(\"A1:F10\").AdvancedFilter xlFilterInPlace, d.Range(\"H1:H2\"): d.Protect\nOn Error Resume Next: d.ShowAllData: Debug.Print Err.Number & \" \" & d.FilterMode & \" \" & d.Rows(3).Hidden\nErr.Clear: d.Unprotect: d.ShowAllData: Debug.Print Err.Number & \" \" & d.FilterMode & \" \" & d.Rows(3).Hidden",
+                "1004 True True\n0 False False"
+            )
+            (
+                "${filter}d.Range(\"A1:F10\").AutoFilter 3, \">3\": d.Protect AllowFiltering:=True\nOn Error Resume Next: d.Range(\"A1:F10\").AdvancedFilter xlFilterInPlace, d.Range(\"H1:H2\"): Debug.Print Err.Number & \" \" & d.FilterMode",
+                "1004 True"
+            )
+        ])? == ""
+    }
+}
+
 test "a protected sheet keeps its lists, and nothing is left half done" {
     provide { std.sys.Host } {
         let start = "$LOCK\nOn Error Resume Next\n"
@@ -373,5 +489,83 @@ test "macros that want all memory for lists get an answer" {
             ("d.Range(\"H1:J60000\").Formula = \"=ROW()\": d.Range(\"H1:J60000\").Subtotal 1, xlSum, Array(2, 3)", "The list has too many groups. Sort it first.")
             ("d.Range(\"A1:F10\").Sort d.Range(\"A1\"), OrderCustom:=1, Key2:=String(100000, \",\")", "\",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,")
         ])? == ""
+    }
+}
+
+test "formulas elsewhere follow the totals of a table whose rows come and go" {
+    provide { std.sys.Host } {
+        let start = "Set t = Worksheets(\"Other\").ListObjects(1): t.ShowTotals = True: t.TotalsRowRange.Interior.Color = 255
+Worksheets(\"Other\").Range(\"E7\").AddComment \"sum\"
+Set d = Worksheets(\"More\"): d.Range(\"A1\").Formula = \"=Other!E7\"
+"
+        let end = "
+Debug.Print d.Range(\"A1\").Formula; d.Range(\"A1\").Value; t.TotalsRowRange.Interior.Color; Worksheets(\"Other\").Comments(1).Parent.Address"
+        let wrong = wrong_prints([
+            ("${start}t.ListRows.Add$end", "=Other!E8 29  255 $$E$$8")
+            ("${start}t.ListRows.Add 2$end", "=Other!E8 29  255 $$E$$8")
+            ("${start}t.ListRows(1).Delete$end", "=Other!E6 21.5  255 $$E$$6")
+            ("${start}t.DataBodyRange.Delete$end", "=Other!E4 0  255 $$E$$4")
+        ])?
+        assert wrong == ""
+    }
+}
+
+test "a statement about lists that is not possible changes nothing" {
+    provide { std.sys.Host } {
+        let subtotals = "d.Range(\"A1:F10\").Sort d.Range(\"A1\"), Header:=xlYes: d.Range(\"H2:H4\").FormulaArray = \"=C2:C4\": Set r = d.Range(\"A10\")
+On Error Resume Next
+d.Range(\"A1:F10\").Subtotal 1, xlSum, Array(3)
+Debug.Print Err.Number & \" \" & d.UsedRange.Address & \" \" & r.Address & \" \" & d.Rows(9).OutlineLevel"
+        let above = "On Error Resume Next
+Worksheets(\"Other\").ListObjects.Add xlSrcRange, Worksheets(\"Other\").Range(\"E4:H8\"), , xlNo
+Debug.Print Err.Number & \" \" & Worksheets(\"Other\").Range(\"H4\").Value & \" \" & Worksheets(\"Other\").Range(\"E5\").Formula"
+        let own_sheet = "On Error Resume Next
+Set v = ActiveWorkbook.PivotCaches.Create(xlDatabase, \"Nothing\").CreatePivotTable(\"\")
+Debug.Print Err.Number & \" \" & Worksheets.Count & \" \" & ActiveSheet.Name"
+        assert wrong_prints([(subtotals, "1004 $$A$$1:$$H$$10 $$A$$10 1"), (above, "1004  =C5*D5"), (own_sheet, "1004 3 Data")])? == ""
+    }
+}
+
+test "an AdvancedFilter that a protected sheet refuses changes nothing" {
+    provide { std.sys.Host } {
+        let start = "d.Range(\"H1\").Value = \"City\": d.Range(\"H2\").Value = \"Bonn\"
+"
+        let copy = "${start}d.Range(\"J1:O30\").Locked = False: d.Range(\"J3\").Value = \"old\": d.Range(\"J40\").Value = \"kept\": d.Protect
+On Error Resume Next
+d.Range(\"A1:F10\").AdvancedFilter xlFilterCopy, d.Range(\"H1:H2\"), d.Range(\"J1\")
+Debug.Print Err.Number & \" [\" & d.Range(\"J1\").Value & d.Range(\"J3\").Value & \"]\""
+        let hidden = "s = \"\": For i = 2 To 10: s = s & -d.Rows(i).Hidden: Next
+"
+        let in_place = "${start}d.Range(\"A1:F10\").AdvancedFilter xlFilterInPlace, d.Range(\"H1:H2\"): d.Range(\"A1:F10\").AutoFilter 3, \">3\"
+${hidden}x = s: d.Protect AllowFormattingRows:=True
+On Error Resume Next
+d.Range(\"A1:F10\").AdvancedFilter xlFilterInPlace, d.Range(\"H1:H2\")
+Debug.Print Err.Number;: ${hidden}Debug.Print (s = x) & \" \" & (InStr(s, \"1\") > 0)"
+        assert wrong_prints([(copy, "1004 [old]"), (in_place, " 1004 True True")])? == ""
+    }
+}
+
+/// Lets a table of the workbook with lists end with another row, and gives the cells that it has then.
+fn stock_until(mut m: vba.Machine<Excel>, last: u32) -> str fails { vba.Fault } {
+    let key = list_table_key(mut m, { r => no_answer(r) }, "Stock")?
+    let t = table_at(mut m, { r => no_answer(r) }, key)?
+    if last > 0 { m.app.book.resize_table({ r => no_answer(r) }, t, sheet_model.Area.new(1, 1, last, 4))? }
+    "${table_at(mut m, { r => no_answer(r) }, key)?.area}"
+}
+
+test "a table that waits to grow is as before when a statement is taken back" {
+    provide { std.sys.Host } {
+        let program = code_of(modules_with("Sub Main()\nEnd Sub"))
+        let m = program.start(list_book()?, "Test.xlsm", { r => no_answer(r) }, FIXTURE_LIMITS, 7)?
+        assert stock_until(mut m, 2000)? == "B2:E2001"
+        let start = m.app.book.begin({ r => no_answer(r) })?
+        // This changes the operation from before instead of adding one.
+        assert stock_until(mut m, 2001)? == "B2:E2002"
+        assert m.app.book.log.len() == start.logged
+        m.app.book.take_back({ r => no_answer(r) }, move start)?
+        assert stock_until(mut m, 0)? == "B2:E2001"
+        let ops = m.app.book.finish({ r => no_answer(r) })?
+        assert ops.len() == 1
+        assert field_text(ops[0], "range") == .Some("Other!B2:E2001")
     }
 }

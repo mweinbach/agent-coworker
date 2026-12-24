@@ -63,6 +63,15 @@ Debug.Print Err.Number; h.Range.Address")? == "$$H$$3Note$$H$$5Page|424 $$H$$4"
     }
 }
 
+test "the style that a macro gave follows its cell" {
+    provide { std.sys.Host } {
+        assert told_by("Range(\"H2\").Style = \"Good\": Range(\"H5\").Style = \"Bad\"
+Rows(1).Insert: Rows(6).Delete: Columns(1).Insert
+Range(\"I2\").Style = \"Total\"
+Debug.Print Range(\"I3\").Style.Name; \" \"; Range(\"I2\").Style.Name; \" \"; Range(\"I6\").Style.Name")? == "Good Total Normal"
+    }
+}
+
 test "rules for looks are the ones that are there" {
     provide { std.sys.Host } {
         // A place in the list is that of a rule that was not deleted.

@@ -81,10 +81,10 @@ fn table_design_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t:
             let op = new_op("delete_table")
             op.text("name", own.name)
             m.app.book.apply(ask, move op.done())?
-            m.app.sheet_state.lists.tables[t.key].is_gone = true
             if name == "delete" { clear_area(mut m, ask, CopyEnd { id: t.id, area: t.area }, "all")? } else if has_style {
                 vba.note(mut m, "Cells of a table that was turned into a range lose the colors of its style.")
             }
+            m.app.sheet_state.lists.tables[t.key].is_gone = true
             .Empty
         }
         _ => { fail no_member() }

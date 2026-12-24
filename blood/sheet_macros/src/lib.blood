@@ -50,6 +50,7 @@
 ///   are not guarded.
 /// - `Style.Borders(xlTop)` is one side. In Rust it is all of them.
 /// - Changing a part of an array formula fails at that statement. In Rust it fails only at the end of the macro.
+/// - So does writing into the cells of a pivot table, which fills them itself.
 /// - There are more limits: 256 MB for written texts, 200,000 operations and looks that wait, 16 MB of settings, 64 MB for ranges, 32
 ///   MB for words of things, and 256 MB for pasted texts. Precedents and dependents have at most 4,000,000 areas, and SpecialCells looks
 ///   at as many cells.
@@ -78,6 +79,7 @@
 /// - An operation for a table that is not there is refused while a sheet is protected. In Rust the sheet that is shown counts.
 /// - A statement of a range that is not possible, such as a merge that reaches into a table, leaves everything as it was. In Rust what was
 ///   done before the error stays, and values and contents are lost.
+/// - The same is true for statements about tables, sorting, filters, subtotals and new pivot tables.
 /// - Values, formulas, ClearContents and Replace for cells of which one is locked write none of them, and merged cells are as open as
 ///   their first one. Locked cells can't be cleared when they are empty either, also not in rows that are locked as a whole.
 /// - Cells of a protected sheet can't be inserted or deleted, only whole rows and columns when the protection allows it, as in Excel.
@@ -99,7 +101,8 @@
 /// - `FormatConditions(1)` after `FormatConditions.Delete` is the first rule that is still there, and a rule after its `Delete` fails with
 ///   424.
 /// - A rule for typing that is wrong leaves nothing behind. In Rust the error can be handled, but the macro fails at its end.
-/// - Notes, links and their objects go along when rows and columns move.
+/// - Notes, links and their objects go along when rows and columns move, and so does what `Range.Style` tells about cells that a macro
+///   gave a style.
 /// - `BarColor` is only for data bars. In Rust it ends in a panic for other rules.
 /// - `AllowEditRanges.Add` gives the range of the sheet that its cells are on.
 /// - A header or footer has at most 255 characters, as Excel calls a file with a longer one damaged.
@@ -122,6 +125,15 @@
 ///   its groups are right. Texts that it and AdvancedFilter copy have at most 64 MB.
 /// - A series of weekdays is right when it starts on a weekend and in workbooks that count from 1904. GoalSeek puts back what the cell
 ///   had when it finds nothing.
+/// - Subtotals with `Replace:=False` go between the totals that are there, one level deeper, with one grand total for each function. In
+///   Rust the old totals are groups too, with totals that are 0. A list that has only totals is an error, and groups that would be too
+///   deep add no rows.
+/// - A filter is applied again after a sort, after rows of a table come and go, and after RemoveDuplicates, unless the sheet is
+///   protected. In Rust the same rows of the sheet stay hidden, whatever is in them then.
+/// - A table without a row of names knows its columns, and sorts its first row too. Its columns can't be renamed. In Rust this writes
+///   over the data in its first row.
+/// - Consolidate shows an error of its sources. In Rust the cell stays empty.
+/// - A growing series with a step below 1 falls to its end. In Rust it writes nothing.
 /// - What a protected sheet refuses is refused before a part of the list is written.
 ///
 /// And with shapes and charts:

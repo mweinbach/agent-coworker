@@ -787,6 +787,7 @@ fn guard_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
     // Looking at the locks costs as much as writing.
     if m.app.book.is_guarded(index) { vba.charge_steps(mut m, ask, cells / 8 + lookup * cells)? }
     m.app.book.guard_writes(m.app.book.ranges.sheet(range)?, areas)?
+    for area in areas { m.app.book.guard_filled(index, area)? }
     lookup
 }
 

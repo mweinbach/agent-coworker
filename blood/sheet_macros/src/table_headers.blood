@@ -101,6 +101,7 @@ fn Book.settle_header(mut b: Book, ask: vba.Request -> vba.Reply, index: u64, at
 fn put_column_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64, name: str) fails { vba.Fault } {
     let col = column_of(t, at)?
     let table = name_in_book(m, t)
+    if t.header_rows == 0 { fail vba.Fault.application("Table \"$table\" shows no names. Its columns cannot be renamed here.") }
     let place = "${m.app.book.sheet_name(t.id)?}!${sheet_model.cell_name(t.area.top, col)}"
     if sheet_model.trim(name).is_empty() { fail vba.Fault.application("$place is a header of table \"$table\" and needs plain text.") }
     vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?

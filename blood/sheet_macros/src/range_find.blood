@@ -269,7 +269,11 @@ fn replace(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Rang
     let found = matches(mut m, ask, range, search)?
     let lookup = m.app.book.lookup_steps(index_of(m, range)?)
     vba.charge_steps(mut m, ask, found.len() * (1 + lookup))?
-    for at in found { m.app.book.guard_writes(sheet, [sheet_model.Area.cell(at.row, at.col)])? }
+    for at in found {
+        let cell = sheet_model.Area.cell(at.row, at.col)
+        m.app.book.guard_writes(sheet, [cell])?
+        m.app.book.guard_filled(m.app.book.index(sheet)?, cell)?
+    }
     for at in found {
         vba.charge_steps(mut m, ask, 1 + lookup)?
         let index = m.app.book.index(sheet)?

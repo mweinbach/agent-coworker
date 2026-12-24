@@ -12,7 +12,7 @@ const MAX_GAPS: u64 = 4000000
 const EMU_PER_POINT: f64 = 12700.0
 
 /// Points without a value that may still be made.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Gaps { left: u64 = MAX_GAPS }
 
 /// The values that a file keeps for one part of a series.

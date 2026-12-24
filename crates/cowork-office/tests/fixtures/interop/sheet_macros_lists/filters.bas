@@ -144,6 +144,7 @@ Sub T_applying_again()
     ActiveSheet.AutoFilter.Sort.SortFields.Add Range("C2:C10"), , xlDescending
     ActiveSheet.AutoFilter.Sort.SetRange Range("A1:F10")
     ActiveSheet.AutoFilter.Sort.Header = xlYes
+    ActiveSheet.AutoFilter.ShowAllData
     ActiveSheet.AutoFilter.Sort.Apply
     Debug.Print Range("A2").Value, Range("C2").Value
 End Sub

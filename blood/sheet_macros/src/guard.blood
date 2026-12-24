@@ -118,7 +118,7 @@ fn Book.guard_writes(b: Book, id: u32, areas: [sheet_model.Area]) fails { vba.Fa
 fn Book.lookup_steps(b: Book, index: u64) -> u64 {
     let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
     let ranges = if b.is_guarded(index) { sheet.edit_ranges.len() } else { 0 }
-    (sheet.merges.len() + sheet.tables.len() + ranges + b.arrays.len()) / PLACES_OF_STEP
+    (sheet.merges.len() + sheet.tables.len() + sheet.pivots.len() + ranges + b.arrays.len()) / PLACES_OF_STEP
 }
 
 /// Places in a list that are looked through in one step.

@@ -19,6 +19,7 @@ const TOTAL_FUNCTIONS: [TotalFunction; 11] = [
 ]
 /// Groups of one call, each of which adds a row.
 const MAX_TOTALS: u64 = 10_000
+const NO_ROWS_FOR_TOTALS: str = "The list has no rows below its names."
 
 fn total_function(number: i32) -> u64 fails { vba.Fault } {
     for i in 0..TOTAL_FUNCTIONS.len { if TOTAL_FUNCTIONS[i].number == number { return i } }
@@ -57,18 +58,40 @@ fn add_subtotals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range
         if !columns.contains(col) { columns.push(col) }
     }
     let starts_pages = truth_of(mut m, ask, given[4], false)?
-    if truth_of(mut m, ask, given[3], true)? { area.bottom -= remove_totals(mut m, ask, id, area)? }
+    // The totals that stay, between which the new ones go.
+    let old: Vec<u32> = []
+    if area.top < area.bottom {
+        // The names of the columns stay, also when one of them is a total itself.
+        let below = sheet_model.Area.new(area.top + 1, area.left, area.bottom, area.right)
+        old = rows_with_totals(mut m, ask, id, below)?
+        if old.len() == below.rows().to_u64() { fail vba.Fault.application(NO_ROWS_FOR_TOTALS) }
+        if truth_of(mut m, ask, given[3], true)? {
+            delete_totals(mut m, ask, id, area, old)?
+            area.bottom -= old.len().to_u32()
+            old.clear()
+        }
+    }
+    let is_nested = !old.is_empty()
     m.app.book.calculate()
-    let groups = total_groups(mut m, ask, id, area, by)?
-    if groups.is_empty() { fail vba.Fault.application("The list has no rows below its names.") }
+    let groups = total_groups(mut m, ask, id, area, by, old)?
+    if groups.is_empty() { fail vba.Fault.application(NO_ROWS_FOR_TOTALS) }
     vba.charge_steps(mut m, ask, area.cells())?
     let t = NewTotals { id, by, columns, code: TOTAL_FUNCTIONS[kind].code }
     let word = TOTAL_FUNCTIONS[kind].word.clone()
+    let has_grand = has_total_named(mut m, ask, id, area, old, "Grand $word")?
+    // Nothing is written when the groups would become too deep.
+    let levels: Vec<i32> = []
+    for group in groups {
+        let level: i32 = 0
+        for row in group.first..group.last + 1 { level = std.num.max(level, level_at(m.app.book.editor.book.sheets[index], false, row)) }
+        if level + (if is_nested { 1 } else { 2 }) >= MAX_LEVEL { fail vba.Fault.application(TOO_DEEP) }
+        levels.push(level)
+    }
     let last = area.bottom
     let count = groups.len().to_u32()
     if last.to_u64() + groups.len() + 1 >= sheet_model.MAX_ROWS.to_u64() { fail no_room_for_totals() }
     // From the end, so that the rows before keep their place.
-    if is_below { add_total(mut m, ask, t, last + 1, "Grand $word", RowSpan { first: area.top + 1, last })? }
+    if is_below && !has_grand { add_total(mut m, ask, t, last + 1, "Grand $word", RowSpan { first: area.top + 1, last })? }
     let pages: Vec<u32> = []
     for i in 0..groups.len() {
         let before = groups.len() - 1 - i
@@ -78,15 +101,19 @@ fn add_subtotals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range
         let rows = RowSpan { first: group.first + shift, last: group.last + shift }
         add_total(mut m, ask, t, row, "${group.label} $word".trim(), rows)?
         change_lines(mut m, ask, id, Lines { is_columns: false, first: rows.first, last: rows.last }, .Deeper)?
+        // A new row is as deep as its neighbors, which can be a total around this one.
+        if is_nested { set_level(mut m, ask, id, Lines { is_columns: false, first: row, last: row }, levels[before])? }
         // The totals of the groups before this one push it down.
         let starts_page = if is_below { before + 1 < groups.len() } else { before > 0 }
         if starts_page { pages.push(row + before.to_u32() + 1) }
     }
-    if !is_below { add_total(mut m, ask, t, area.top + 1, "Grand $word", RowSpan { first: area.top + 2, last: last + count + 1 })? }
-    // The groups with their totals are one more group, which the grand total closes.
-    let first = area.top + if is_below { 1 } else { 2 }
+    if !is_below && !has_grand { add_total(mut m, ask, t, area.top + 1, "Grand $word", RowSpan { first: area.top + 2, last: last + count + 1 })? }
     set_summary(mut m, ask, id, Summary { of_columns: false, is_after: is_below })?
-    change_lines(mut m, ask, id, Lines { is_columns: false, first, last: first + (last - area.top) + count - 1 }, .Deeper)?
+    if !is_nested {
+        // The groups with their totals are one more group, which the grand total closes.
+        let first = area.top + if is_below { 1 } else { 2 }
+        change_lines(mut m, ask, id, Lines { is_columns: false, first, last: first + (last - area.top) + count - 1 }, .Deeper)?
+    }
     if starts_pages {
         let breaks = breaks_on(mut m, ask, id, .Rows)?
         for row in pages { breaks.push(row) }
@@ -95,14 +122,31 @@ fn add_subtotals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range
     .Bool(true)
 }
 
-/// Rows next to each other with the same text in a column.
-fn total_groups(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, by: u32) -> Vec<TotalGroup> fails { vba.Fault } {
+/// Whether one of the rows with totals has a label.
+fn has_total_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, rows: [u32], label: str) -> bool fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, rows.len * area.cols().to_u64())?
+    let index = m.app.book.index(id)?
+    for row in rows {
+        for col in area.left..area.right + 1 {
+            if m.app.book.editor.book.sheets[index].value(row, col) is .Text(own) { if is_same_text(own, label) { return true } }
+        }
+    }
+    false
+}
+
+/// Rows next to each other with the same text in a column. Rows with totals, which are in order, belong to none and end a group.
+fn total_groups(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, by: u32, totals: [u32]) -> Vec<TotalGroup> fails { vba.Fault } {
     vba.charge_steps(mut m, ask, area.rows().to_u64())?
     let out: Vec<TotalGroup> = []
+    let next: u64 = 0
     for row in area.top + 1..area.bottom + 1 {
+        if next < totals.len && totals[next] == row {
+            next += 1
+            continue
+        }
         let label = shown_text(mut m.app.book, id, row, by)?
         let n = out.len()
-        if n > 0 && sheet_formulas.same_name(out[n - 1].label, label) {
+        if n > 0 && out[n - 1].last + 1 == row && sheet_formulas.same_name(out[n - 1].label, label) {
             out[n - 1].last = row
             continue
         }
@@ -139,12 +183,13 @@ fn remove_subtotals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ra
     m.app.book.guard_part(id, "")?
     let area = m.app.book.ranges.first(range)?
     if area.cells() == 1 { area = region_of(mut m, ask, m.app.book.index(id)?, area)? }
-    let _ = remove_totals(mut m, ask, id, area)?
+    let rows = rows_with_totals(mut m, ask, id, area)?
+    delete_totals(mut m, ask, id, area, rows)?
     .Bool(true)
 }
 
-/// Deletes the rows with SUBTOTAL formulas about cells of the list, and gives their number.
-fn remove_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area) -> u32 fails { vba.Fault } {
+/// The rows with SUBTOTAL formulas about cells of the list.
+fn rows_with_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area) -> Vec<u32> fails { vba.Fault } {
     let index = m.app.book.index(id)?
     let rows: Vec<u32> = []
     let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
@@ -164,13 +209,16 @@ fn remove_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u
         }
     }
     vba.charge_steps(mut m, ask, looked + rows.len() * 8)?
-    if rows.is_empty() { return 0 }
+    rows
+}
+
+fn delete_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, rows: Vec<u32>) fails { vba.Fault } {
+    if rows.is_empty() { return }
     set_level(mut m, ask, id, lines_in(area, false), 0)?
     for i in 0..rows.len() {
         vba.check(mut m, ask)?
         m.app.book.shift(ask, id, sheet_formulas.Shift { columns: false, at: rows[rows.len() - 1 - i], count: 1, delete: true })?
     }
-    rows.len().to_u32()
 }
 
 // Consolidation
@@ -277,8 +325,8 @@ fn consolidate(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
     for i in 0..rows.list.len() { m.app.book.write(ask, id, (top + i).to_u32(), start.left, .Text(rows.list[i].clone()))? }
     for i in 0..columns.list.len() { m.app.book.write(ask, id, start.top, (left + i).to_u32(), .Text(columns.list[i].clone()))? }
     for own in results {
-        // Text alone gives nothing to add up.
-        if own.value is .Error(_) { continue }
+        // Text alone gives nothing to add up. An error in the sources has to be seen.
+        if own.value is .Error(_) && !own.has_error { continue }
         let value = written(mut m, ask, own.value)?
         m.app.book.write(ask, id, (top + own.place / RESULT_COLUMN).to_u32(), (left + own.place % RESULT_COLUMN).to_u32(), value)?
     }
@@ -286,7 +334,7 @@ fn consolidate(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
 }
 
 @derive(Copy)
-struct ConsolidatedValue { place: u64, value: vba.Value }
+struct ConsolidatedValue { place: u64, value: vba.Value, has_error: bool }
 
 /// The results of parts in their order. They are read before the first is written, since the target may touch the sources.
 fn consolidated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, kind: u64, parts: [ResultPart]) -> Vec<ConsolidatedValue> fails { vba.Fault } {
@@ -298,14 +346,16 @@ fn consolidated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, kind: 
     while at < parts.len {
         let result = parts[at].result
         let places: Vec<sheet_formulas.Place> = []
+        let has_error = false
         while at < parts.len && parts[at].result == result {
             places.push(sheet_formulas.Place { sheet: parts[at].sheet, area: sheet_model.Area.cell(parts[at].row, parts[at].col) })
+            if m.app.book.editor.book.sheets[parts[at].sheet.to_u64()].value(parts[at].row, parts[at].col) is .Error(_) { has_error = true }
             at += 1
         }
         vba.charge_steps(mut m, ask, 4)?
         if out.len() >= MAX_RESULTS { fail too_many_parts() }
         let answer = calculator.call(m.app.book.editor.book, key, TOTAL_FUNCTIONS[kind].name, [sheet_formulas.Argument.Cells(places)])
-        out.push(ConsolidatedValue { place: result, value: answer_value(mut m, answer)? })
+        out.push(ConsolidatedValue { place: result, value: answer_value(mut m, answer)?, has_error })
     }
     out
 }

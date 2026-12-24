@@ -190,7 +190,12 @@ struct Beginning {
     touched: Vec<sheet_formulas.Place>
     /// The cells of ranges, when the statement moves whole rows or columns more than once.
     ranges: Vec<KnownRange>
+    /// The operation before it that [[Book.grow_waiting]] can change.
+    grown: Option<GrownBefore> = .None
 }
+
+/// An operation that gives a table other cells, as it was at a time.
+struct GrownBefore { last: GrownTable, op: std.json.Value }
 
 /// The cells of a range at a time.
 struct KnownRange { slot: u32, turn: u32, areas: Vec<sheet_model.Area> }
@@ -199,12 +204,14 @@ struct KnownRange { slot: u32, turn: u32, areas: Vec<sheet_model.Area> }
 fn Book.begin(mut b: Book, ask: vba.Request -> vba.Reply) -> Beginning fails { vba.Fault } {
     b.settle_headers(ask)?
     b.flush()
-    Beginning { logged: b.log.len(), touched: b.touched.clone(), ranges: [] }
+    let grown: Option<GrownBefore> = .None
+    if b.grown is .Some(last) && b.is_waiting(last.at) { grown = .Some(GrownBefore { last, op: b.log[last.at].clone() }) }
+    Beginning { logged: b.log.len(), touched: b.touched.clone(), ranges: [], grown }
 }
 
 /// Makes the workbook what it was at the beginning of a statement.
 fn Book.take_back(mut b: Book, ask: vba.Request -> vba.Reply, move start: Beginning) fails { vba.Fault } {
-    let Beginning { logged, touched, ranges } = start
+    let Beginning { logged, touched, ranges, grown } = start
     b.written.clear()
     b.typed_texts.clear()
     b.looks.clear()
@@ -213,7 +220,14 @@ fn Book.take_back(mut b: Book, ask: vba.Request -> vba.Reply, move start: Beginn
     b.writes += 1
     b.touched = touched
     b.ranges.put_back(ranges)
-    if b.applied > logged { b.rewind(ask, logged)? } else { b.run_ops(ask, .None)? }
+    let from = logged
+    b.grown = .None
+    if grown is .Some(own) {
+        from = std.num.min(from, own.last.at)
+        b.grown = .Some(own.last)
+        b.log[from] = own.op
+    }
+    if b.applied > from { b.rewind(ask, from)? } else { b.run_ops(ask, .None)? }
 }
 
 /// Undoes a statement that failed, and gives its error.
@@ -515,6 +529,8 @@ fn Book.copy_target(b: Book, from: u64, source: sheet_model.Area, to: u64, targe
     if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() { return .None }
     let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
     if filled.cells() > MAX_LOOK || (from == to && source.intersect(filled).is_some()) { return .None }
+    // The file refuses to fill cells of a pivot table, which the macro has to hear at once.
+    if what != "formats" && b.editor.book.sheets[to].pivots.any({ p => p.frame().touches(filled) }) { return .None }
     // What the names of the columns become is up to the file.
     if what != "formats" { for own in b.editor.book.sheets[to].tables { if own.header_rows > 0 && row_of(own.area, own.area.top).touches(filled) { return .None } } }
     for place in b.arrays {

@@ -107,7 +107,10 @@ fn result_text(name: str, outcome: Result<Outcome, vba.Fault>, heard: Heard, boo
 
 /// Macros whose changes are the same as in Rust in other operations: here a statement that needs several of them has its own, so
 /// that it can be taken back. Their cells are compared.
-const OTHER_OPS: [str; 3] = ["errors", "merge", "tables_of_the_file"]
+const OTHER_OPS: [str; 6] = ["errors", "merge", "tables_of_the_file", "subtotals", "subtotals_replaced", "subtotals_of_many_kinds"]
+
+/// Macros that ask for the name of a shape whose sheet was deleted. Rust still gives it, while Excel fails, as Blood does.
+const LOST_NAMES: [(str, str); 3] = [("gone", "Box"), ("kept 8 (run Lost)", "Rectangle 11"), ("kept 8 (run Lost)", "Chart 10")]
 
 /// Compares what Blood and Rust made, and adds what differs.
 fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
@@ -115,6 +118,7 @@ fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: s
         if key == "ops" && is_in(name, OTHER_OPS) { continue }
         let a = if made.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
         let b = if wanted.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
+        if key == "lines" { for own in LOST_NAMES { if own.0 == name { b = b.replace("\"${own.1}\",\"fine\"", "\"424 The sheet was deleted.\"") } } }
         if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }
     }
 }

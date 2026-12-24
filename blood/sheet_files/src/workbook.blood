@@ -55,6 +55,8 @@ pub struct XlsxFile {
     /// The local time as a serial number of the workbook, for filters such as "this month" that decide what slicers show. Set it
     /// before [[XlsxFile.read]] when that matters.
     pub now: f64 = 0.0
+    /// The charts of the sheet that was read again last.
+    priv charts: sheet_parts.KnownCharts = sheet_parts.KnownCharts.new()
     priv styles_tree: Option<u64> = .None
     /// Stands for the styles of a workbook that has none.
     priv blank: office_files.Xml
@@ -464,7 +466,7 @@ fn XlsxFile.read_parts(mut f: XlsxFile, mut sheet: sheet_model.Sheet) fails { Er
                 if table is .Some(own) { sheet.tables.push(own) }
             }
             "drawing" => {
-                sheet_parts.read_drawings(f.package, link.path, f.styles.palette, mut sheet) catch { sheet_parts.Error { message } => fail error(message) }
+                sheet_parts.read_drawings_with(f.package, link.path, f.styles.palette, mut f.charts, mut sheet) catch { sheet_parts.Error { message } => fail error(message) }
                 let x = f.package.read_xml(link.path) catch { office_files.Error { message } => fail error(message) }
                 read_buttons(x, x.root(), mut sheet)
             }

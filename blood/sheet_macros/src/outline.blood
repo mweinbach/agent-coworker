@@ -5,6 +5,7 @@ const OUTLINE_RIGHT: i32 = -4152
 const OUTLINE_LEFT: i32 = -4131
 /// The deepest level as Excel counts, where lines without a group are 1.
 const MAX_LEVEL: i32 = 8
+const TOO_DEEP: str = "Groups can be at most 8 levels deep."
 /// Rows whose levels are changed in the workbook in memory at once.
 const MAX_LEVELED: u32 = 10_000
 /// Groups that AutoOutline can make.
@@ -145,7 +146,7 @@ fn change_lines(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u3
     let runs: Vec<LevelRun> = []
     for at in lines.first..lines.last + 1 {
         let level = changed_level(level_at(m.app.book.editor.book.sheets[index], lines.is_columns, at), change)
-        if level >= MAX_LEVEL { fail vba.Fault.application("Groups can be at most 8 levels deep.") }
+        if level >= MAX_LEVEL { fail vba.Fault.application(TOO_DEEP) }
         let n = runs.len()
         if n > 0 && runs[n - 1].level == level { runs[n - 1].lines.last = at } else {
             runs.push(LevelRun { lines: Lines { is_columns: lines.is_columns, first: at, last: at }, level })

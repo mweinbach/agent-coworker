@@ -193,6 +193,8 @@ fn fill_progression(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id
     let format = m.app.book.editor.book.style(m.app.book.editor.book.sheets[index].style_at(cells.top, cells.left)).number_format.clone()
     let date1904 = m.app.book.editor.book.date1904
     let value = start
+    // A growing series gets smaller with a step between 0 and 1.
+    let is_falling = if p.kind == 2 { start * p.step < start } else { p.step < 0.0 }
     let values: Vec<f64> = []
     for count in 1..cells.cells() {
         value = match p.kind {
@@ -201,7 +203,7 @@ fn fill_progression(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id
             _ => start + p.step * count.to_f64()
         }
         if !std.f64.is_finite(value) { break }
-        if p.stop is .Some(end) { if (if p.step < 0.0 { value < end } else { value > end }) { break } }
+        if p.stop is .Some(end) { if (if is_falling { value < end } else { value > end }) { break } }
         values.push(value)
     }
     if values.is_empty() { return }

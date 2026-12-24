@@ -86,13 +86,32 @@ struct WaitingShapes {
 @derive(Copy)
 struct AddedShape { shape: u32, sheet: u32, at: u64 }
 
-/// Left, top, width, and height in points.
+/// Left, top, width, and height in points, all before the shape is turned.
 @derive(Copy, Eq, Show)
-struct Spot { left: f64 = 0.0, top: f64 = 0.0, width: f64 = 0.0, height: f64 = 0.0 }
+struct Spot {
+    left: f64 = 0.0
+    top: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Whether its turn puts the shape on its side: see [[sheet_model.is_on_side]].
+    is_on_side: bool = false
+}
 
 const SIDES: [str; 4] = ["left", "top", "width", "height"]
 
 fn Spot.side(s: Spot, name: str) -> f64 { match name { "left" => s.left, "top" => s.top, "width" => s.width, _ => s.height } }
+
+/// Where a shape is after its turn, as cells below it see it. The same again leads back.
+fn Spot.turned(s: Spot) -> Spot {
+    if !s.is_on_side { return s }
+    Spot { left: s.left + (s.width - s.height) / 2.0, top: s.top + (s.height - s.width) / 2.0, width: s.height, height: s.width, is_on_side: true }
+}
+
+/// The smallest left or top of a shape that doesn't leave the sheet. This is below zero for a wide shape that stands upright.
+fn Spot.least(s: Spot, name: str) -> f64 {
+    if !s.is_on_side { return 0.0 }
+    if name == "left" { (s.height - s.width) / 2.0 } else { (s.width - s.height) / 2.0 }
+}
 
 fn Spot.set_side(mut s: Spot, name: str, points: f64) {
     match name {
@@ -146,6 +165,8 @@ fn DrawingThings.list_again(mut d: DrawingThings, at: u32) {
 
 fn known_shape(e: Excel, at: u32) -> view KnownShape fails { vba.Fault } {
     if at.to_u64() >= e.drawings.known.len() || e.drawings.known[at.to_u64()].is_deleted { fail shape_gone() }
+    // It can have gone with its sheet.
+    let _ = e.book.index(e.drawings.known[at.to_u64()].sheet)?
     e.drawings.known[at.to_u64()]
 }
 
@@ -404,11 +425,8 @@ fn spot_of(mut b: Book, sheet: u64, d: sheet_model.Drawing) -> Spot {
     }
     let rows = std.num.min(last_row.to_u64(), own.rows.len())
     b.work += (rows + last_col.to_u64()) / CELLS_OF_STEP
-    if sheet_model.is_on_side(d.setup.rotation) {
-        let (width, height) = (out.width, out.height)
-        out = Spot { left: out.left + (width - height) / 2.0, top: out.top + (height - width) / 2.0, width: height, height: width }
-    }
-    out
+    out.is_on_side = sheet_model.is_on_side(d.setup.rotation)
+    out.turned()
 }
 
 /// Where a shape is, as the operations take it: a cell, and how far the shape is from its corner.
@@ -443,7 +461,11 @@ fn spot_of_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u
     spot_of(mut m.app.book, place.sheet, own)
 }
 
-fn move_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, place: Spot) fails { vba.Fault } {
+/// Moves a shape, but not out of the sheet.
+fn move_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, wanted: Spot) fails { vba.Fault } {
+    let place = wanted
+    place.left = std.f64.max(place.left, place.least("left"))
+    place.top = std.f64.max(place.top, place.least("top"))
     let sheet = sheet_of_shape(m.app, at)?
     let index = m.app.book.index(sheet)?
     let fields = spot_fields(mut m.app.book, index, place)
@@ -480,6 +502,8 @@ fn change_shape_with(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, a
         if is_doubtful { return prove_change(mut m, ask, sheet, own.at, move old)? }
         let next = own
         if place.is_some() { next.place = place }
+        // A turn can push the shape away from the edge of the sheet.
+        for f in fields { if f.key == "rotation" { next.place = .None } }
         m.app.drawings.open = .Some(next)
         return
     }

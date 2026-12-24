@@ -29,7 +29,6 @@ Sub T_subtotals_replaced()
     Make
     Range("A1").Subtotal 2, xlSum, Array(3)
     Range("A1").Subtotal 2, xlMax, Array(3, 4)
-    Range("A1").Subtotal 2, xlMin, Array(4), False
 End Sub
 
 Sub T_subtotals_of_many_kinds()

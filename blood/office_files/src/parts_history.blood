@@ -85,6 +85,13 @@ pub fn Package.part_version(p: Package, name: str) -> u64 {
     number ^ (tree.state_number() << 34)
 }
 
+/// The number of [[Package.part_version]], or nothing while the tree of the part has changes that no version marks yet.
+pub fn Package.settled_version(p: Package, name: str) -> Option<u64> {
+    let at = p.find(name)?
+    if p.parts[at].tree != NONE && p.trees[p.parts[at].tree.to_u64()].history.has_changes { return .None }
+    .Some(p.part_version(name))
+}
+
 /// The names of the parts that aren't as they were at a version, new and removed ones too. None for a version that is gone.
 pub fn Package.changed_parts(p: Package, version: PackageVersion) -> Option<Vec<str>> {
     let place = p.place_of(version)?

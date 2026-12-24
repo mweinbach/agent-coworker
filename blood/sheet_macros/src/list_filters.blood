@@ -177,6 +177,26 @@ fn set_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32,
     m.app.book.apply(ask, move op.done())?
 }
 
+/// Filters again after rows of a list moved, since rows are hidden and not what is in them. A protected sheet that keeps its filter
+/// stays as it is.
+fn filter_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    if (try m.app.book.guard_part(id, "filter")).is_err() { return }
+    // Whether there is a filter was known before the rows moved, but not where it is now.
+    let index = m.app.book.index(id)?
+    let has_rules = !m.app.book.editor.book.sheets[index].filter_rules.is_empty()
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].tables.len() / TABLES_OF_STEP)?
+    for own in m.app.book.editor.book.sheets[index].tables { if !own.filter_rules.is_empty() { has_rules = true } }
+    if !has_rules { return }
+    m.app.book.refresh_for_names(ask)?
+    if sheet_filter(m.app.book, id)? is .Some(own) {
+        if own.area.touches(area) && filter_rules(m.app.book, own).len > 0 { set_filter(mut m, ask, id, own.area, [])? }
+    }
+    for at in 0..m.app.book.editor.book.sheets[index].tables.len() {
+        let own = table_filter(m.app.book, id, at)?
+        if own.area.touches(area) && filter_rules(m.app.book, own).len > 0 { set_filter(mut m, ask, id, own.area, [])? }
+    }
+}
+
 /// Takes the rules of a filter away, so all its rows are shown.
 fn show_all_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, f: FilterAt) fails { vba.Fault } {
     let columns = columns_without_rules(f.area, filter_rules(m.app.book, f))
@@ -192,18 +212,24 @@ fn is_list_filtered(m: vba.Machine<Excel>, id: u32) -> bool fails { vba.Fault } 
 
 /// Shows all rows of a sheet that a filter hides, also one made by AdvancedFilter.
 fn clear_list_filters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32) fails { vba.Fault } {
+    // The rows of an AdvancedFilter stay hidden when the other filters cannot go.
+    let index = m.app.book.index(id)?
+    let has_rules = !m.app.book.editor.book.sheets[index].filter_rules.is_empty()
+    for own in m.app.book.editor.book.sheets[index].tables { if !own.filter_rules.is_empty() { has_rules = true } }
+    if has_rules { m.app.book.guard_part(id, "filter")? }
     for i in 0..m.app.sheet_state.lists.filtered.len() {
         let own = m.app.sheet_state.lists.filtered[i]
         if own.sheet != id { continue }
-        let _ = m.app.sheet_state.lists.filtered.try_remove(i)
         let area: Option<sheet_model.Area> = .None
         for part in m.app.book.ranges.areas(own.range) { if area.is_none() { area = .Some(part) } }
-        m.app.book.ranges.let_go(own.range)
         if area is .Some(rows) {
             let first = std.num.min(rows.top + 1, rows.bottom)
             vba.charge_steps(mut m, ask, rows.rows().to_u64())?
             m.app.book.size_rows(ask, id, first, rows.bottom, NewSize { hidden: .Some(false) })?
         }
+        // It is forgotten only when its rows are there again, which a protected sheet refuses.
+        let _ = m.app.sheet_state.lists.filtered.try_remove(i)
+        m.app.book.ranges.let_go(own.range)
         break
     }
     if sheet_filter(m.app.book, id)? is .Some(own) { show_all_rows(mut m, ask, own)? }

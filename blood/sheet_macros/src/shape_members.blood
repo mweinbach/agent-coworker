@@ -365,7 +365,7 @@ fn shape_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, 
             let by = number_of(mut m, ask, given[0])?
             let place = spot_of_shape(mut m, ask, at)?
             let side = if name == "incrementleft" { "left" } else { "top" }
-            place.set_side(side, std.f64.clamp(place.side(side) + by, 0.0, 100_000.0))
+            place.set_side(side, std.f64.min(place.side(side) + by, 100_000.0))
             move_shape(mut m, ask, at, place)?
             .Empty
         }
@@ -374,7 +374,7 @@ fn shape_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, 
             .Empty
         }
         "topleftcell" | "bottomrightcell" => {
-            let place = spot_of_shape(mut m, ask, at)?
+            let place = spot_of_shape(mut m, ask, at)?.turned()
             let index = m.app.book.index(sheet)?
             let is_end = name == "bottomrightcell"
             let (x, y) = if is_end { (place.left + place.width, place.top + place.height) } else { (place.left, place.top) }
@@ -413,7 +413,7 @@ fn scale_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32
     if !(size >= 0.0 && size <= 100_000.0) { fail vba.Fault.new(5) }
     // It can stay at its start, its middle, or its end.
     let share = if from == 1 { 0.5 } else if from == 2 { 1.0 } else { 0.0 }
-    place.set_side(start_name, std.f64.max(place.side(start_name) - (size - old) * share, 0.0))
+    place.set_side(start_name, place.side(start_name) - (size - old) * share)
     place.set_side(size_name, size)
     move_shape(mut m, ask, at, place)?
 }
@@ -465,8 +465,10 @@ fn shape_fact(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32,
 fn shape_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str, value: vba.Value) fails { vba.Fault } {
     match name {
         "left" | "top" | "width" | "height" => {
-            let points = points_of(mut m, ask, value)?
+            let points = number_of(mut m, ask, value)?
             let place = spot_of_shape(mut m, ask, at)?
+            let least = if name == "left" || name == "top" { std.f64.min(place.least(name), 0.0) } else { 0.0 }
+            if !(points >= least && points <= 100_000.0) { fail vba.Fault.new(5) }
             let old = place.side(name)
             if (name == "width" || name == "height") && keeps_ratio(mut m, ask, at)? && old > 0.0 {
                 let other = if name == "width" { "height" } else { "width" }

@@ -91,7 +91,26 @@ fn forget_lists(mut m: vba.Machine<Excel>) {
 
 fn is_a_list(t: vba.Thing) -> bool { t.kind >= SHEET_THINGS && t.kind <= LAST_OF_LISTS }
 
+/// Whether a member needs several operations. All of them are possible, or none is done.
+fn has_several_steps(kind: u32, name: str) -> bool {
+    match kind {
+        TABLES | TABLE_ROWS | TABLE_COLUMNS => name == "add"
+        TABLE_ROW | TABLE_COLUMN => name == "delete"
+        TABLE => is_in(name, ["resize", "delete", "unlist"])
+        SORT => name == "apply"
+        FILTER => is_in(name, ["showalldata", "applyfilter"])
+        _ => false
+    }
+}
+
 fn list_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if !has_several_steps(t.kind, name) { return list_step(mut m, ask, t, name, mut args)? }
+    let start = m.app.book.begin(ask)?
+    let done = try list_step(mut m, ask, t, name, mut args)
+    match done { .Ok(value) => value, .Err(fault) => { fail m.app.book.gave_up(ask, move start, fault)? } }
+}
+
+fn list_step(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     match t.kind {
         TABLES => tables_get(mut m, ask, t.id, name, mut args)?
         TABLE => table_get(mut m, ask, t.a, name, mut args)?
@@ -112,6 +131,13 @@ fn list_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thi
 }
 
 fn list_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    if t.kind != TABLE && t.kind != TABLE_COLUMN { return list_put_step(mut m, ask, t, name, value)? }
+    let start = m.app.book.begin(ask)?
+    let done = try list_put_step(mut m, ask, t, name, value)
+    if done is .Err(fault) { fail m.app.book.gave_up(ask, move start, fault)? }
+}
+
+fn list_put_step(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
     match t.kind {
         TABLE => table_put(mut m, ask, t.a, name, value)?
         TABLE_COLUMN => table_column_put(mut m, ask, t, name, value)?
@@ -144,8 +170,22 @@ fn list_type(kind: u32) -> str {
 
 fn is_same_list(a: vba.Thing, b: vba.Thing) -> bool { a.kind == TABLE && b.kind == TABLE && a.a == b.a }
 
+/// Members of a range about lists that need several operations. The others look at all cells and rights before the first change.
+const STEPS_OF_LISTS: [str; 4] = ["sort", "autofilter", "subtotal", "removesubtotal"]
+
 /// Members of a range that are about lists.
 fn list_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    if !is_in(name, STEPS_OF_LISTS) { return list_range_step(mut m, ask, range, name, mut args)? }
+    let start = m.app.book.begin(ask)?
+    if is_in(name, ["subtotal", "removesubtotal"]) {
+        vba.charge_steps(mut m, ask, m.app.book.ranges.slots.len() / 8)?
+        start.ranges = m.app.book.ranges.known(m.app.book.ranges.sheet(range)?)
+    }
+    let done = try list_range_step(mut m, ask, range, name, mut args)
+    match done { .Ok(value) => value, .Err(fault) => { fail m.app.book.gave_up(ask, move start, fault)? } }
+}
+
+fn list_range_step(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     match name {
         "listobject" => .Some(table_of_range(mut m, ask, range)?)
         "sort" => .Some(range_sort(mut m, ask, range, mut args)?)
@@ -186,6 +226,7 @@ fn list_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shee
 fn Book.guard_list(b: Book, id: u32, area: sheet_model.Area) fails { vba.Fault } {
     let index = b.index(id)?
     b.guard_cells(index, area)?
+    b.guard_filled(index, area)?
     if b.arrays.any({ own => own.sheet.to_u64() == index && own.area.touches(area) }) {
         fail vba.Fault.application("A part of an array formula cannot be changed.")
     }

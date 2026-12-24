@@ -156,6 +156,7 @@ fn sort_area(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
     if s.match_case { op.truth("match_case", true) }
     if s.is_across { op.truth("across", true) }
     m.app.book.apply(ask, move op.done())?
+    if !s.is_across { filter_again(mut m, ask, id, area)? }
 }
 
 fn push_line(mut item: std.json.ObjectBuilder, line: u32, is_across: bool) {
@@ -192,7 +193,7 @@ fn sort_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thi
         let table = table_at(mut m, ask, t.a - 1)?
         let range = m.app.book.ranges.add_one(table.id, table_filter(m.app.book, table.id, table.at)?.area, .Cells)?
         set_sorted(mut m, at, range)
-        m.app.sheet_state.lists.sorting[at].header = 1
+        m.app.sheet_state.lists.sorting[at].header = if table.header_rows > 0 { 1 } else { 2 }
     }
     match name {
         "sortfields" => new_object(mut m, vba.Thing { kind: SORT_FIELDS, id: t.id, a: t.a })

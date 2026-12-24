@@ -364,6 +364,7 @@ fn Excel.forget_objects(mut e: Excel) {
     for (_, own) in e.selections.entries_cloned() { e.book.ranges.hold(own) }
     if e.clipboard is .Some(own) { e.book.ranges.hold(own.range) }
     if e.events is .Some(own) { if own.selection is .Some(range) { e.book.ranges.hold(range) } }
+    for own in e.given_styles { e.book.ranges.hold(own.range) }
     e.sheet_state.hold_again(mut e.book.ranges)
     e.book.ranges.free_unheld()
 }

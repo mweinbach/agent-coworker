@@ -352,9 +352,11 @@ test "the number of a part is another one after each change, and the same after 
     let place = p.open_xml("b.xml")?
     assert p.part_version("b.xml") == tree
     let root = p.trees[place].root()
+    assert p.settled_version("b.xml") == .Some(tree) && p.settled_version("c.png") == .None
     p.trees[place].set_attr(root, "a", "1")
+    assert p.settled_version("b.xml") == .None
     let _ = p.version()
-    assert p.part_version("b.xml") != tree
+    assert p.part_version("b.xml") != tree && p.settled_version("b.xml") == .Some(p.part_version("b.xml"))
     p.remove("a.png")?
     assert p.part_version("a.png") == 0
     assert p.restore(start)

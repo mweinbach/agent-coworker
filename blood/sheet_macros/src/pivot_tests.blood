@@ -82,3 +82,27 @@ test "the macros that are measured work" {
     } }, vba.PERSON, 7)
     assert match done { .Ok(out) => "${out.ops.len()}", .Err(fault) => fault.text } == "3"
 }
+
+test "a macro hears at once that the cells of a pivot table are not for it" {
+    provide { std.sys.Host } {
+        let book = pivot_book()?
+        // What fails changes nothing, and what was done before stays. Row 6 is empty, between the filter and the table.
+        for (code, wanted) in [
+            ("d.Range(\"B6\") = 1", " 0 ")
+            ("d.Range(\"B10\") = 1", " 1004 ")
+            ("d.Range(\"A1:J9\").Value = 7", " 1004 ")
+            ("d.Range(\"A9:B9\").Formula = \"=1\"", " 1004 ")
+            ("d.Range(\"I1:J2\").Copy d.Range(\"F12\")", " 1004 ")
+            ("d.Range(\"I1:J2\").Copy: d.Range(\"F12\").PasteSpecial xlPasteValues", " 1004 ")
+            ("d.Range(\"A1:J20\").Replace \"North\", \"N\"", " 1004 ")
+            ("d.Range(\"D1\").Value = 1: d.Range(\"D1:D9\").DataSeries", " 1004 ")
+            ("d.Range(\"A10\").Font.Bold = True", " 0 ")
+            // A new one, before anything else happened to it.
+            ("ActiveWorkbook.PivotCaches.Create(1, \"Orders\").CreatePivotTable d.Range(\"L20\"): d.Range(\"K18:N22\").Value = 1", " 1004 ")
+        ] {
+            let all = "Set d = Sheets(\"Other\")\nd.Range(\"I1\").Value = 3\nOn Error Resume Next\n$code\nDebug.Print Err.Number; d.Range(\"I1\").Value; d.Range(\"A10\").Value"
+            let told = told_with(book, "Dim d\n$all", FIXTURE_LIMITS)
+            assert "$code:$told".starts_with("$code:$wanted 3 North|") && told.ends_with(" operations")
+        }
+    }
+}

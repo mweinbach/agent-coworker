@@ -164,6 +164,8 @@ fn advanced_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ran
 
 /// Shows these rows of a list, which are in order, and hides the others.
 fn hide_others(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, rows: [u32]) fails { vba.Fault } {
+    // Another filter stays when these rows cannot be hidden.
+    m.app.book.guard_part(id, "format_rows")?
     clear_list_filters(mut m, ask, id)?
     let next: u64 = 0
     let start = area.top + 1
@@ -242,7 +244,10 @@ fn copy_fitting(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, list: 
         formats.push(m.app.book.editor.book.style(style).number_format.clone())
     }
     let target_index = m.app.book.index(to)?
-    m.app.book.guard_list(to, sheet_model.Area.new(place.top, place.left, last, place.left + width - 1))?
+    let end = last
+    if m.app.book.editor.book.sheets[target_index].stored_area() is .Some(used) { end = std.num.max(end, used.bottom) }
+    m.app.book.guard_list(to, sheet_model.Area.new(place.top, place.left, end, place.left + width - 1))?
+    if !rows.is_empty() && formats.any({ f => f != "General" }) { m.app.book.guard_part(to, "format_cells")? }
     if m.app.book.editor.book.sheets[target_index].stored_area() is .Some(used) && used.bottom > place.top {
         // What an earlier filter left there goes away.
         clear_contents(mut m, ask, to, sheet_model.Area.new(place.top + 1, place.left, used.bottom, place.left + width - 1))?

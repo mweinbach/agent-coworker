@@ -268,3 +268,14 @@ fn Book.is_in_fixed_pivot(b: Book, index: u64, area: sheet_model.Area) -> bool {
     if sheet.protection is .Some(own) { if own.allows("pivot_tables") { return false } }
     sheet.pivots.any { p => p.frame().whole().touches(area) }
 }
+
+/// Fails when an area has cells of a pivot table, which fills them itself. The operations refuse that as well, but values are only
+/// applied later, where the macro can no longer handle the error and all of its changes are lost.
+fn Book.guard_filled(b: Book, index: u64, area: sheet_model.Area) fails { vba.Fault } {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    for pivot in sheet.pivots {
+        if !pivot.frame().touches(area) { continue }
+        let what = "${sheet_parts.full_name(sheet.name, area)} ${if area.is_cell() { "is" } else { "has cells that are" }}"
+        fail vba.Fault.application("$what part of the pivot table \"${pivot.name}\", which fills its cells itself. Change its fields or its data instead.")
+    }
+}

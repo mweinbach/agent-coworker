@@ -45,6 +45,31 @@ test "a turned shape keeps its own width and height, and its place is the one be
     }
 }
 
+test "a shape on its side reaches the edge of the sheet, and its cells are those below it" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let make = "Set o = Sheets(\"Other\").Shapes\nSet s = o.AddShape(1, 100, 100, 160, 40)\ns.Rotation = 90\n"
+        // It covers 160 to 200 points from the left, and 40 to 200 from the top.
+        assert drawn_told(book, "${make}Debug.Print s.TopLeftCell.Address(0, 0); \" \"; s.BottomRightCell.Address(0, 0)").starts_with("B3 B12")
+        // Its left side is 60 points further to the right than the one before the turn. What is told is also what is saved.
+        for (change, wanted) in [
+            ("s.IncrementLeft -130", "-30  100 ")
+            ("s.IncrementLeft -500", "-60  100 ")
+            ("s.Left = -60", "-60  100 ")
+            ("s.IncrementTop -500", " 100  60 ")
+            ("s.ScaleWidth 1.5, msoFalse, 2", " 20  100 ")
+            ("s.ScaleWidth 2, msoFalse, 2", "-60  140 ")
+        ] {
+            let told = drawn_told(book, "$make$change\nDebug.Print s.Left; s.Top\nv = o.Count\nDebug.Print s.Left; s.Top")
+            assert told.starts_with("$wanted|$wanted|")
+        }
+        assert drawn_told(book, "${make}s.Left = -61").starts_with("Invalid procedure call")
+        // One that would hang over the edge after a turn is moved, and the macro sees that.
+        let code = "Set s = Sheets(\"Other\").Shapes.AddShape(1, 0, 0, 40, 160)\nv = s.Left\ns.Rotation = 90\nDebug.Print s.Left; s.Top"
+        assert drawn_told(book, code).starts_with(" 60  0 |")
+    }
+}
+
 test "a wrong look of a shape fails where it is set, and the macro can go on" {
     provide { std.sys.Host } {
         let book = drawn_book()?
@@ -90,6 +115,16 @@ x = x & \",\" & TypeName(s) & s.Font.Bold
 Next
 Debug.Print c.SeriesCollection(1).DataLabels.Count; x"
         assert drawn_told(book, code) == " 4 ,DataLabelFalse,DataLabelTrue,DataLabelFalse,DataLabelFalse|2 operations"
+    }
+}
+
+test "a shape is gone with its sheet" {
+    provide { std.sys.Host } {
+        let code = "Set s = Sheets(\"Other\").Shapes(\"Box\"): Set t = Sheets(\"Other\").Shapes(\"Small\").Chart: Application.DisplayAlerts = False: Sheets(\"Other\").Delete
+On Error Resume Next
+x = s.Name: Debug.Print Err.Number: Err.Clear
+x = t.Name: Debug.Print Err.Number"
+        assert drawn_told(drawn_book()?, code) == " 424 | 424 |1 operations"
     }
 }
 

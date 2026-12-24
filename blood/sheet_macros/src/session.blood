@@ -123,7 +123,7 @@ fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move byt
     m.title = file_name.clone()
     m.app.copy_later(.None)
     m.app.styles.clear()
-    m.app.given_styles.clear()
+    for own in std.mem.take(mut m.app.given_styles) { m.app.book.ranges.let_go(own.range) }
     m.app.last_find = .None
     m.app.chosen_sheets.clear()
     m.app.caller = .None

@@ -189,6 +189,21 @@ fn new_cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sourc
 
 fn create_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, at: vba.Value, name: vba.Value) -> vba.Value fails { vba.Fault } {
     settle_pivot(mut m, ask)?
+    let start = m.app.book.begin(ask)?
+    let (ids, active) = (m.app.book.ids.clone(), m.app.active)
+    let done = try place_pivot(mut m, ask, source, at, name)
+    match done {
+        .Ok(value) => value
+        .Err(fault) => {
+            // The sheet that was made for it goes again.
+            m.app.book.ids = ids
+            m.app.active = active
+            fail m.app.book.gave_up(ask, move start, fault)?
+        }
+    }
+}
+
+fn place_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, at: vba.Value, name: vba.Value) -> vba.Value fails { vba.Fault } {
     let op = new_op("create_pivot")
     op.text("source", source)
     if range_of_value(m.heap, at) is .Some(range) {

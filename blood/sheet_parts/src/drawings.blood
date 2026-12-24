@@ -94,6 +94,44 @@ fn content_of(x: office_files.Xml, anchor: office_files.NodeId) -> Option<office
 /// Slicers get only their name: the parts with the rest are read later. The buttons with macros in the same part are for the
 /// package that knows macros.
 pub fn read_drawings(p: office_files.Package, part: str, palette: Palette, mut sheet: sheet_model.Sheet) fails { Error } {
+    let known = KnownCharts.new()
+    read_drawings_with(p, part, palette, mut known, mut sheet)?
+}
+
+/// A chart as it was read, with all that tells whether its part would be read the same way again.
+struct KnownChart {
+    version: u64,
+    gaps: Gaps,
+    gaps_after: Gaps,
+    /// Bytes of [[MAX_CHART_BYTES]].
+    size: u64,
+    chart: sheet_model.Chart,
+}
+
+/// The charts of a sheet as they were read, by their parts. After a change to one drawing all of them are read again, and most
+/// of that work is in charts that nobody touched.
+pub struct KnownCharts {
+    priv palette: Option<Palette> = .None
+    priv last: std.BTreeMap<str, KnownChart> = std.BTreeMap.new()
+    priv now: std.BTreeMap<str, KnownChart> = std.BTreeMap.new()
+}
+
+/// Keeps nothing until [[KnownCharts.start]].
+pub fn KnownCharts.new() -> KnownCharts { KnownCharts {} }
+
+/// Starts to read the drawings of a sheet. Charts that are read from now on are kept for the time after this one.
+pub fn KnownCharts.start(mut known: KnownCharts, palette: Palette) {
+    let is_same = if known.palette is .Some(own) { own == palette } else { false }
+    if !is_same { known.palette = .Some(palette.clone()) }
+    known.last = if is_same { std.mem.take(mut known.now) } else { std.BTreeMap.new() }
+    known.now = std.BTreeMap.new()
+}
+
+/// Reads the drawings in a part like [[read_drawings]], but takes charts whose parts are as they were from the last time.
+/// [[KnownCharts.start]] comes first.
+pub fn read_drawings_with(
+    p: office_files.Package, part: str, palette: Palette, mut known: KnownCharts, mut sheet: sheet_model.Sheet,
+) fails { Error } {
     if !p.has(part) { return }
     let x = part_xml(p, part)?
     let links = Links.new(p.relations(part) catch { office_files.Error { message } => fail Error { message } })
@@ -108,7 +146,7 @@ pub fn read_drawings(p: office_files.Package, part: str, palette: Palette, mut s
         } else {
             match x.tag(content) {
                 "pic" => read_picture(x, content, links)
-                "graphicFrame" => read_frame(p, x, content, links, palette, mut gaps, mut room)?
+                "graphicFrame" => read_frame(p, x, content, links, palette, mut known, mut gaps, mut room)?
                 "sp" | "cxnSp" => .Shape(std.Box.new(read_shape(x, content, palette)))
                 _ => .Other("a group of shapes")
             }
@@ -123,18 +161,34 @@ fn part_xml(p: office_files.Package, part: str) -> office_files.Xml fails { Erro
 }
 
 fn read_frame(
-    p: office_files.Package, x: office_files.Xml, content: office_files.NodeId, links: Links, palette: Palette, mut gaps: Gaps, mut room: u64,
+    p: office_files.Package, x: office_files.Xml, content: office_files.NodeId, links: Links, palette: Palette, mut known: KnownCharts,
+    mut gaps: Gaps, mut room: u64,
 ) -> sheet_model.DrawingKind fails { Error } {
     let id: Option<str> = .None
     if x.path(content, ["graphic", "graphicData", "chart"]) is .Some(chart) { id = x.rel_id(chart, "id") }
     let .Some(part) = links.part(id) else { return .Other("a diagram") }
     if !p.has(part) { return .Other("a chart whose data is missing") }
+    let version: Option<u64> = if known.palette.is_some() { p.settled_version(part) } else { .None }
+    if version is .Some(present) && known.last.remove(part) is .Some(same) {
+        if same.version == present && same.gaps == gaps && same.size <= room {
+            room -= same.size
+            gaps = same.gaps_after
+            let chart = same.chart.clone()
+            known.now.insert("$part", same)
+            return .Chart(std.Box.new(chart))
+        }
+    }
     let own = part_xml(p, part)?
     // About as many as the bytes that it was read from.
     let size = own.node_count() * 16
     if size > room { return .Other("a chart that is too large") }
     room -= size
-    .Chart(std.Box.new(read_chart_within(own, own.root(), part, palette, mut gaps)))
+    let before = gaps
+    let chart = read_chart_within(own, own.root(), part, palette, mut gaps)
+    if version is .Some(present) {
+        known.now.insert("$part", KnownChart { version: present, gaps: before, gaps_after: gaps, size, chart: chart.clone() })
+    }
+    .Chart(std.Box.new(chart))
 }
 
 fn read_picture(x: office_files.Xml, id: office_files.NodeId, links: Links) -> sheet_model.DrawingKind {

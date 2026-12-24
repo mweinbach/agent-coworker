@@ -49,3 +49,59 @@ test "a change to the frame of a sheet is read again without its rows" {
     assert book.sheets[0].name == "B"
     assert book.sheets[0].rows.value_at(0, 0) == .Number(5.0)
 }
+
+/// The parts of the charts that a model shows, for a sheet.
+fn charts_of(sheet: sheet_model.Sheet) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in sheet.drawings { if d.kind is .Chart(chart) { out.push(chart.view().part.clone()) } }
+    out
+}
+
+/// Whether a sheet that is read again is the one that a new reading of the saved file has.
+fn is_read_right(mut f: XlsxFile, index: u64, mut book: sheet_model.Workbook) -> bool fails { Error } {
+    f.reread_sheet(index, mut book.sheets[index])?
+    let other = open_file(f.save()?)?
+    let wanted = other.read(office_files.Progress.new())?
+    book.sheets[index].drawings == wanted.sheets[index].drawings
+}
+
+test "charts that are kept for the next reading are never old" {
+    provide { std.sys.Host } {
+        let f = open_file(office_fixtures.bytes("$CASES/made/budget.xlsx")?)?
+        let book = f.read(office_files.Progress.new())?
+        let index: u64 = 0
+        while index < book.sheets.len() && charts_of(book.sheets[index]).is_empty() { index += 1 }
+        assert index < book.sheets.len()
+        let part = charts_of(book.sheets[index])[0]
+        assert is_read_right(mut f, index, mut book)? && is_read_right(mut f, index, mut book)?
+        let first = book.sheets[index].drawings.clone()
+        let start = f.package.version()
+        // A change in the tree of the chart shows at once, and after a version of it.
+        let tree = f.package.open_xml(part)?
+        let areas = f.package.trees[tree].all(f.package.trees[tree].root(), "chart")
+        let plot = f.package.trees[tree].child(areas[0], "plotArea") ?? fail error("no plot")
+        f.package.trees[tree].detach(plot)
+        assert is_read_right(mut f, index, mut book)? && book.sheets[index].drawings != first
+        let changed = book.sheets[index].drawings.clone()
+        let _ = f.package.version()
+        assert is_read_right(mut f, index, mut book)? && is_read_right(mut f, index, mut book)?
+        assert book.sheets[index].drawings == changed
+        assert f.package.restore(start)
+        assert is_read_right(mut f, index, mut book)? && book.sheets[index].drawings == first
+        // So does another content of the part.
+        f.package.set(part, "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>")
+        assert is_read_right(mut f, index, mut book)? && book.sheets[index].drawings != first
+        // And another theme, whose colors charts take.
+        assert f.package.restore(start)
+        assert is_read_right(mut f, index, mut book)?
+        let old = f.styles.palette.clone()
+        for i in 0..12 { f.styles.palette.theme.colors[i] = drawing.Color.rgb(1, 2, 3) }
+        f.reread_sheet(index, mut book.sheets[index])?
+        let kept = book.sheets[index].drawings.clone()
+        f.charts = sheet_parts.KnownCharts.new()
+        f.reread_sheet(index, mut book.sheets[index])?
+        assert book.sheets[index].drawings == kept && kept != first
+        f.styles.palette = old
+        assert is_read_right(mut f, index, mut book)?
+    }
+}

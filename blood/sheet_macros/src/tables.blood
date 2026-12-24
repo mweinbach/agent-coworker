@@ -297,8 +297,9 @@ fn table_columns_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, k
 
 fn column_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, name: str) -> Option<u64> fails { vba.Fault } {
     vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?
-    // The cells of the header are up to date when the list is not.
+    // The cells of the header are up to date when the list is not. Without a header the first row is data.
     for col in t.area.left..=t.area.right {
+        if t.header_rows == 0 { break }
         if m.app.book.editor.book.sheets[t.index].rows.cell(t.area.top, col).is_none() { continue }
         if sheet_formulas.same_name(shown_text(mut m.app.book, t.id, t.area.top, col)?, name) { return .Some((col - t.area.left).to_u64()) }
     }
@@ -317,7 +318,11 @@ fn table_column_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, th
     let t = table_at(mut m, ask, thing.a)?
     let col = column_of(t, thing.b)?
     match name {
-        "" | "name" => cell_value(mut m, t.id, t.area.top, col, false)?
+        "" | "name" => {
+            if t.header_rows > 0 { return cell_value(mut m, t.id, t.area.top, col, false)? }
+            let own = m.app.book.editor.book.sheets[t.index].tables[t.at].columns.get_cloned(thing.b) ?? ""
+            new_text(mut m, own)
+        }
         "index" => .Long(thing.b.to_i32() + 1)
         "range" => cells_value(mut m, t.id, sheet_model.Area.new(t.area.top, col, t.area.bottom, col))?
         "databodyrange" => {
@@ -384,47 +389,6 @@ fn is_free(b: Book, index: u64, area: sheet_model.Area) -> bool {
 /// One row of an area.
 fn row_of(area: sheet_model.Area, row: u32) -> sheet_model.Area { sheet_model.Area.new(row, area.left, row, area.right) }
 
-/// What the row with totals had, while it is away.
-struct KeptTotals {
-    /// A row far below that has its looks in the meantime.
-    looks: Option<sheet_model.Area> = .None
-    contents: Vec<(u32, Written)> = []
-}
-
-/// Takes the row with totals away, since rows of a table cannot move together with it.
-fn take_totals_off(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt) -> KeptTotals fails { vba.Fault } {
-    let kept = KeptTotals {}
-    let old = row_of(t.area, t.area.bottom)
-    for col in old.left..=old.right {
-        if m.app.book.editor.book.sheets[t.index].rows.cell(old.top, col) is .Some(cell) { kept.contents.push((col, content_of(m.app.book, t.index, cell, 0))) }
-    }
-    let last = old.bottom
-    if m.app.book.editor.book.sheets[t.index].stored_area() is .Some(used) { last = std.num.max(last, used.bottom) }
-    if last + 3 < sheet_model.MAX_ROWS {
-        let away = row_of(old, last + 3)
-        m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: old }, CopyEnd { id: t.id, area: away }, "formats")?
-        kept.looks = .Some(away)
-    }
-    change_table(mut m, ask, name_in_book(m, t), "totals", .Bool { value: false })?
-    kept
-}
-
-/// Puts the row with totals back below the rows of a table.
-fn put_totals_back(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, kept: KeptTotals) fails { vba.Fault } {
-    show_totals(mut m, ask, name_in_book(m, table_at(mut m, ask, key)?))?
-    m.app.book.refresh(ask)?
-    let t = table_at(mut m, ask, key)?
-    if kept.looks is .Some(away) {
-        m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: away }, CopyEnd { id: t.id, area: row_of(t.area, t.area.bottom) }, "formats")?
-        clear_area(mut m, ask, CopyEnd { id: t.id, area: away }, "all")?
-    }
-    for (col, content) in kept.contents {
-        // The totals that the table knows are there again.
-        let now: Written = if m.app.book.editor.book.sheets[t.index].rows.cell(t.area.bottom, col) is .Some(cell) { content_of(m.app.book, t.index, cell, 0) } else { .Empty }
-        if now != content { m.app.book.write(ask, t.id, t.area.bottom, col, content)? }
-    }
-}
-
 /// Where a new row of a table goes, and whether the cells below the table always make room.
 @derive(Copy)
 struct NewRow { at: u32, pushes: bool }
@@ -438,26 +402,27 @@ fn add_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: Ta
     // The table ends one row further down.
     let below = row_of(t.area, t.area.bottom + 1)
     if new.pushes || !is_free(m.app.book, t.index, below) { push_away(mut m, ask, t.id, below, true)? }
-    if t.totals_rows == 0 {
-        insert_table_row(mut m, ask, t, new.at)?
-        return
+    insert_table_row(mut m, ask, t, new.at)?
+    let row = t.area.top + t.header_rows + new.at
+    if row > t.area.bottom - t.totals_rows { return }
+    filter_again(mut m, ask, t.id, t.area)?
+    // The new row can be seen, whatever the filter says about empty cells.
+    if is_line_hidden(m.app.book.editor.book.sheets[m.app.book.index(t.id)?], false, row) {
+        m.app.book.size_rows(ask, t.id, row, row, NewSize { hidden: .Some(false) })?
     }
-    let kept = take_totals_off(mut m, ask, t)?
-    // The totals come back in any case.
-    let work = try { insert_table_row(mut m, ask, table_at(mut m, ask, t.key)?, new.at)? }
-    put_totals_back(mut m, ask, t.key, kept)?
-    work?
 }
 
-/// Adds a row to a table without totals, below which there is an empty row.
+/// Adds a row to a table below which there is an empty row.
 fn insert_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u32) fails { vba.Fault } {
     let row = t.area.top + t.header_rows + at
-    let end = t.area.bottom + 1
+    let end = t.area.bottom + 1 - t.totals_rows
     let new = row_of(t.area, row)
     let grown = t.area
     grown.bottom += 1
+    // The totals go down with the end of the table, which leaves the row above them empty.
+    if t.totals_rows > 0 { m.app.book.resize_table(ask, t, grown)? }
     if row < end {
-        let rest = sheet_model.Area.new(row, t.area.left, t.area.bottom, t.area.right)
+        let rest = sheet_model.Area.new(row, t.area.left, end - 1, t.area.right)
         move_area(mut m, ask, CopyEnd { id: t.id, area: rest }, CopyEnd { id: t.id, area: sheet_model.Area.cell(row + 1, t.area.left) })?
     }
     let now = table_at(mut m, ask, t.key)?
@@ -514,22 +479,17 @@ fn delete_rows_of_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply
         if data.rows() == 1 { return true }
         gone.top += 1
     }
-    if t.totals_rows == 0 {
-        close_table_rows(mut m, ask, t, gone)?
-        return true
-    }
-    let kept = take_totals_off(mut m, ask, t)?
-    let work = try { close_table_rows(mut m, ask, table_at(mut m, ask, key)?, gone)? }
-    put_totals_back(mut m, ask, key, kept)?
-    work?
+    close_table_rows(mut m, ask, t, gone)?
+    filter_again(mut m, ask, sheet, t.area)?
     true
 }
 
-/// Moves the rows of a table without totals that are below others over them, and makes it shorter.
+/// Moves the rows of a table that are below others over them, and makes it shorter.
 fn close_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, gone: sheet_model.Area) fails { vba.Fault } {
     let sheet = t.id
-    if gone.bottom < t.area.bottom {
-        let rest = sheet_model.Area.new(gone.bottom + 1, gone.left, t.area.bottom, gone.right)
+    let last = t.area.bottom - t.totals_rows
+    if gone.bottom < last {
+        let rest = sheet_model.Area.new(gone.bottom + 1, gone.left, last, gone.right)
         move_area(mut m, ask, CopyEnd { id: sheet, area: rest }, CopyEnd { id: sheet, area: sheet_model.Area.cell(gone.top, gone.left) })?
     } else {
         clear_area(mut m, ask, CopyEnd { id: sheet, area: gone }, "all")?

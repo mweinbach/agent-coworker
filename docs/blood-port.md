@@ -32,7 +32,7 @@ The sizes include tests. We counted them on 23 December 2026.
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference`. Done | 46,600 |
 | 6 | The rest of `cowork-providers` | 83,400 |
 | 7a | `cowork-sandbox`, `cowork-env`, `cowork-mcp`. Done | 50,800 |
-| 7b | `cowork-office`. Needs only step 5, so it can run alongside the rest | 258,800 |
+| 7b | `cowork-office`. Done | 258,800 |
 | 7c | `cowork-tools`. Needs 7a and 7b | 48,000 |
 | 8 | `cowork-harness`, `cowork-server` | 183,400 |
 | 9 | `cowork-cli`, `cowork-release` | 7,500 |

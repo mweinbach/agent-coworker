@@ -233,3 +233,31 @@ test "a list that a TIFF names thousands of times is read once" {
     file.push_bytes(Vec.zeroed_u8(list * 4))
     try_picture(file)
 }
+
+test "a PNG that claims a huge size and has next to no rows is not mended" {
+    // Four rows of white. The size is within the limit for pictures.
+    let rows: Vec<u8> = []
+    for _ in 0..4 {
+        rows.push(0)
+        for _ in 0..32 { rows.push(255) }
+    }
+    for (height, opens) in [(6u32, true), (8_257_648, false)] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(b"\x89PNG\r\n\x1a\n")
+        let head = std.bytes.Bytes.new()
+        head.push_u32_be(8)
+        head.push_u32_be(height)
+        head.push_bytes([8u8, 6, 0, 0, 0])
+        put_chunk(mut bytes, b"IHDR", head)
+        put_chunk(mut bytes, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 3))
+        // The file ends within the checksum of the rows.
+        let cut = bytes.view_of()[0..bytes.len() - 2]
+        // Mending the huge one would take 260 MB, for a picture that nothing can show.
+        assert mended_png(cut).is_some() == opens
+        let made = try decode(cut)
+        match move made {
+            .Ok(picture) => { assert opens && picture.height == 6 && pixel(picture, 0, 3) == [255u8, 255, 255, 255] }
+            .Err(e) => { assert !opens && e.message == "The picture is damaged." }
+        }
+    }
+}

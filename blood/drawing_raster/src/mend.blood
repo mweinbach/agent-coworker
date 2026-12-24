@@ -261,6 +261,9 @@ fn mended_scan(
     .Some(ended(w.out))
 }
 
+/// A picture that needs more bytes than this must have at least a thousandth of them.
+const MAX_EMPTY: u64 = 4 * 1024 * 1024
+
 /// A PNG with the rows that are left, and nothing in the others. Nothing when the start is missing.
 fn mended_png(data: [u8]) -> Option<Vec<u8>> {
     if data.len < 33 || !std.bytes.eq(data[12..16], b"IHDR") { return .None }
@@ -302,6 +305,8 @@ fn mended_png(data: [u8]) -> Option<Vec<u8>> {
     // What came out before a mistake stays.
     let read = try std.compress.deflate.inflate_zlib_prefix_into(packed, options, mut rows)
     if read.is_err() && rows.is_empty() { return .None }
+    // A damaged start can claim any size. There is nothing to see in a huge picture with next to no rows, and it takes a lot of memory.
+    if size > MAX_EMPTY && rows.len() < size / 1000 { return .None }
     if rows.len() < size { rows.push_bytes(Vec.zeroed_u8(size - rows.len())) }
     put_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(rows, 0))
     put_chunk(mut out, b"IEND", b"")

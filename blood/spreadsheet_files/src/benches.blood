@@ -54,7 +54,7 @@ fn bench_file(mut b: std.perf.Bencher, name: str, step: BenchStep) -> u64 {
             std.sys.Fs.make_dir_all(cwd)?
             std.sys.Fs.write(config.join(cwd, name), if name == "a.csv" { bench_csv(100_000) } else { bench_xlsx(100_000)? })?
             let set = protocol.SpreadsheetOperation.Cell { sheet_name: .None, address: "B5", raw_input: "7" }
-            let request = PatchRequest { cwd: cwd.clone(), cowork_home: config.join(root, "home"), path: name.clone(), operations: [.Sheet(set)] }
+            let request = PatchRequest { cwd: cwd.clone(), cowork_home: config.join(root, "home"), path: name.clone(), operations: [set] }
             let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
             while b.step() {
                 match step {

@@ -76,6 +76,11 @@ fn Editor.odd_pivot(mut e: Editor) -> str fails { Error } {
         let wrong = odd_table(table, cache, records)
         if !wrong.is_empty() { return "$part: $wrong" }
     }
+    for part in p.names() {
+        if !part.starts_with("xl/slicerCaches/slicerCache") { continue }
+        let x = p.read_xml(part) catch { office_files.Error { message } => fail error(message) }
+        if x.path(x.root(), ["data", "tabular", "items"]) is .Some(list) { if x.elements(list).len() == 0 { return "$part: a slicer without buttons" } }
+    }
     ""
 }
 

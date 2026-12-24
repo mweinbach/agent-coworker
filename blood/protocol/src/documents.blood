@@ -93,6 +93,9 @@ pub enum SpreadsheetOperation {
     },
     Edit { operation: SpreadsheetEdit },
     Restore { @wire.Json(non_empty) content: str },
+    /// Puts a whole changed file in place that is too large to send. The app wrote it with `spreadsheet_files.stage`.
+    /// The schema of Rust lacks it, although the server there takes it.
+    Replace { @wire.Json(non_empty) path: str, size: u64 },
 }
 
 @derive(wire.Json)

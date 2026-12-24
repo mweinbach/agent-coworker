@@ -357,12 +357,14 @@ fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<Piv
         } else { found.pivot.clone() }
         let follows = false
         if !own_part.is_empty() { follows = follow(links, change.cache, jobs[0], found.sheet, mut new)? }
+        if list_sliced(links, change.cache, found.sheet, mut new) { follows = true }
         if is_changed || follows {
             jobs.push(PivotJob { sheet: found.sheet, old: .Some(found.pivot.clone()), new })
         } else {
             others.push(FoundPivot { sheet: found.sheet, pivot: new })
         }
     }
+    for job in mut jobs { let _ = list_sliced(links, change.cache, job.sheet, mut job.new) }
     let lists = change.list_items(jobs)
     let frames: Vec<OldFrame> = []
     for job in jobs { if job.old is .Some(old) { frames.push(OldFrame { sheet: job.sheet, frame: old.frame() }) } }

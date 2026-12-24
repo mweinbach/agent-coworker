@@ -143,6 +143,17 @@ test "one slicer filters several pivot tables" {
     assert lines_after(e.grid("Pivot", "H1:I4"), 1) == "Desk|2 / Lamp|4 / Grand Total|6"
 }
 
+test "a pivot table that joins a slicer lists the items for it" {
+    provide { std.sys.Host } {
+        // The second operation sees the table as the first one left it.
+        let e = open_book(sample("edit-pivots")?)?
+        assert e.failure(r#"{"op":"change_slicer","slicer":"Region","pivots":["PivotTable2","PivotTable1"]},{"op":"refresh_pivot","name":"PivotTable2"}"#) == ""
+        let wrong = e.odd_pivot()?
+        assert wrong == ""
+        assert e.shown_buttons() == "+North +South"
+    }
+}
+
 test "a slicer takes over pivot tables that were there before its own" {
     let e = sales()?
     for i in 0..3 { e.pivots_with_ops("{\"op\":\"create_pivot\",\"source\":\"Data!A1:E${6 - i}\",\"at\":\"Notes!A${1 + i * 9}\",\"rows\":[\"Region\"],\"values\":[\"Sales\"]}")? }

@@ -1,24 +1,5 @@
-/// What a save does, as the grid says it, and as the engine of `sheet_edit` takes it.
+/// What a save does as the engine of `sheet_edit` takes it.
 namespace spreadsheet_files
-
-/// One step of [[patch]].
-pub enum Operation {
-    Sheet(protocol.SpreadsheetOperation)
-    /// Puts a whole changed file in place that is too large to send. The app wrote it with [[stage]]. Such an operation stands
-    /// alone.
-    Replace { path: str, size: u64 }
-}
-
-/// Reads `{"type":"replace","path":"..","size":1}`, or an operation of the protocol, which doesn't have that one.
-pub fn Operation.from_json(v: std.json.Value) -> Operation fails { wire.Invalid } {
-    if v.get_view("type") is .Some(own) { if own.as_str() is .Some(word) { if word == "replace" {
-        wire.check_keys(v, false, ["type", "path", "size"])?
-        return Operation.Replace {
-            path: wire.required<str>(v, "path", wire.Rules.none())?, size: wire.required<u64>(v, "size", wire.Rules.none())?
-        }
-    } } }
-    Operation.Sheet(wire.decode<protocol.SpreadsheetOperation>(v)?)
-}
 
 /// What is wrong with a format before anything is read.
 fn format_problem(style: protocol.CellFormat) -> Option<str> {
@@ -66,10 +47,9 @@ fn Args.finish(move a: Args, sheet: Option<str>) -> std.json.Value {
 fn only_workbooks(what: str) -> Error { failure(.UnsupportedFormat, "$what XLSX files.") }
 
 /// The operation as the engine writes it. Text files keep what was typed as it is.
-fn Translator.engine_op(mut t: Translator, op: Operation, bytes: [u8]) -> std.json.Value fails { Error } {
-    let .Sheet(own) = op else { fail not_alone() }
-    match own {
-        .Restore { .. } => fail not_alone()
+fn Translator.engine_op(mut t: Translator, op: protocol.SpreadsheetOperation, bytes: [u8]) -> std.json.Value fails { Error } {
+    match op {
+        .Restore { .. } | .Replace { .. } => fail not_alone()
         .Edit { operation } => {
             let args = Args.of(operation.op)
             for (key, value) in operation.args.entries() { args.own.push(key, value) }

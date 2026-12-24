@@ -83,6 +83,22 @@ fn follow(links: [SlicerLink], cache: sheet_model.PivotCache, own: PivotJob, she
     changes
 }
 
+/// Lists the items of the fields that have a slicer, which takes its buttons from there. A pivot table that joined a slicer
+/// without a field of it in its layout had none. Says whether that is new.
+fn list_sliced(links: [SlicerLink], cache: sheet_model.PivotCache, sheet: u64, mut pivot: sheet_model.Pivot) -> bool {
+    if pivot.why_fixed(cache).is_some() { return false }
+    let is_new = false
+    for link in links {
+        if link.is_timeline || !link.has(sheet, pivot.name) { continue }
+        let field = cache.field(link.field) ?? continue
+        let at = field.to_u64()
+        if at >= pivot.fields.len() || !pivot.fields[at].items.is_empty() { continue }
+        sheet_pivots.fill_items(mut pivot, cache, field)
+        if !pivot.fields[at].items.is_empty() { is_new = true }
+    }
+    is_new
+}
+
 /// The first day of the first year with data, and the day after the last one.
 fn years_of(cache: sheet_model.PivotCache, field: u32, date1904: bool) -> Option<sheet_model.DaySpan> {
     let base = match cache.fields[field.to_u64()].group { .Some(group) => group.base, .None => field }

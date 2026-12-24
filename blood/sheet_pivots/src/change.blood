@@ -36,7 +36,7 @@ fn some_axes(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, names: Opt
 }
 
 /// All items of a field in their natural order, for a field that had none listed.
-fn fill_items(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) {
+pub fn fill_items(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32) {
     let at = field.to_u64()
     if !pivot.fields[at].items.is_empty() { return }
     let shown = cache.fields[at].shown_items()

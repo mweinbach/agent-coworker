@@ -8,7 +8,7 @@ pub struct PatchRequest {
     /// Has the locks that Rust uses too, and the prepared files.
     pub cowork_home: str
     pub path: str
-    pub operations: Vec<Operation>
+    pub operations: Vec<protocol.SpreadsheetOperation>
     /// The version that the changes were made to. A file with another one stays as it is.
     pub expected: Option<protocol.FileVersion> = .None
     /// The name of a new file beside this one that gets the result. This one stays as it is then.
@@ -46,7 +46,7 @@ priv fn patched(
         fail failure(.ParseError, "Spreadsheet patch batches are limited to $MAX_OPERATIONS operations.")
     }
     for i in 0..request.operations.len() {
-        let .Sheet(.Format { style, .. }) = request.operations[i] else { continue }
+        let .Format { style, .. } = request.operations[i] else { continue }
         if format_problem(style) is .Some(why) { fail at_operation(i, failure(.ParseError, why)) }
     }
     if request.operations.is_empty() { return .None }
@@ -70,8 +70,8 @@ priv fn patched(
 fn at_operation(index: u64, why: Error) -> Error { failure(why.kind, "Operation ${index + 1} failed: ${why.message}") }
 
 /// The whole file as it was made elsewhere, if that is what the operations are.
-fn is_whole(operations: [Operation]) -> bool {
-    operations.len == 1 && (operations[0] is .Replace { .. } || operations[0] is .Sheet(.Restore { .. }))
+fn is_whole(operations: [protocol.SpreadsheetOperation]) -> bool {
+    operations.len == 1 && (operations[0] is .Replace { .. } || operations[0] is .Restore { .. })
 }
 
 priv fn patch_locked(
@@ -136,11 +136,11 @@ fn is_other_type(bytes: [u8], path: str) -> bool {
 
 fn is_type_of(bytes: [u8], name: str) -> bool { (try sheet_older.fit_file_kind(bytes, name)) is .Ok(.Unchanged) }
 
-fn no_kind_message(path: str, first: Operation) -> str {
+fn no_kind_message(path: str, first: protocol.SpreadsheetOperation) -> str {
     if sheet_older.has_old_name(path) { return OLD_FILE }
     match first {
-        .Sheet(.Format { .. }) => "Formatting supports XLSX files."
-        .Sheet(.Merge { .. }) => "Merging supports XLSX files."
+        .Format { .. } => "Formatting supports XLSX files."
+        .Merge { .. } => "Merging supports XLSX files."
         _ => "Editing supports CSV, TSV, XLSX, and XLSM files."
     }
 }
@@ -151,7 +151,7 @@ priv fn changed_bytes(
     progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
     let translator = Translator { is_text: kind == .Csv, usual_size: .None }
-    let operations: view Vec<Operation> = request.operations
+    let operations: view Vec<protocol.SpreadsheetOperation> = request.operations
     let list: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(operations.len())
     for i in 0..operations.len() { list.push(translator.engine_op(operations[i], bytes) catch { e => fail at_operation(i, e) }) }
     let ops = sheet_edit.parse_ops(std.json.Value.List { items: list.items }) catch {
@@ -167,7 +167,7 @@ priv fn changed_bytes(
 priv fn whole_file(request: PatchRequest, kind: protocol.WorkbookKind) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     match request.operations[0] {
         .Replace { path, size } => prepared_bytes(request.cowork_home, path, size, kind)?
-        .Sheet(.Restore { content }) => restored_bytes(content, kind)?
+        .Restore { content } => restored_bytes(content, kind)?
         _ => fail not_alone()
     }
 }

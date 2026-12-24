@@ -21,10 +21,10 @@ fn Desk.bytes(d: Desk, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sy
 /// The names in the workspace.
 fn Desk.names(d: Desk) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(d.ws)?.map { entry => entry.name.clone() } }
 
-fn ops_of(json: str) -> Vec<Operation> fails { std.json.Bad, wire.Invalid } {
+fn ops_of(json: str) -> Vec<protocol.SpreadsheetOperation> fails { std.json.Bad, wire.Invalid } {
     let std.json.Value.List { items } = std.json.Value.parse(json)? else { return [] }
-    let out: Vec<Operation> = []
-    for i in 0..items.len() { out.push(Operation.from_json(items[i])?) }
+    let out: Vec<protocol.SpreadsheetOperation> = []
+    for i in 0..items.len() { out.push(wire.decode<protocol.SpreadsheetOperation>(items[i])?) }
     out
 }
 

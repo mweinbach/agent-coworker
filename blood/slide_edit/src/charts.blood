@@ -1,0 +1,659 @@
+/// Charts: adding them with a workbook that PowerPoint can open, and changing their data.
+namespace slide_edit
+
+const MAX_NEW_SERIES: u64 = 100
+const MAX_NEW_POINTS: u64 = 10000
+
+priv const CHART_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+priv const WORKBOOK_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+priv const CHART_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+priv const DRAWING_NAMES: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+priv const SHEET_NAMES: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const LINK_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+priv const CHART_KINDS: [str; 7] = ["column", "bar", "line", "area", "pie", "doughnut", "scatter"]
+priv const LEGENDS: [str; 5] = ["none", "bottom", "right", "top", "left"]
+
+/// A series as an operation gives it. The color is XML, or empty.
+struct NewSeries { name: str, values: Vec<Option<f64>>, xs: Option<Vec<Option<f64>>>, color: str }
+
+struct ChartData {
+    categories: Vec<str> = []
+    /// The categories as numbers or dates, with their format.
+    numbers: Option<slide_files.ChartNumbers> = .None
+    /// Whether dates count from 1904.
+    is_from_1904: bool = false
+    series: Vec<NewSeries> = []
+}
+
+/// Numbers of a series, with gaps for null.
+fn read_numbers(map: std.json.Value, key: str, name: str) -> Option<Vec<Option<f64>>> fails { office_files.Error } {
+    let .Some(list) = list_in(map, key)? else { return .None }
+    if list.len() > MAX_NEW_POINTS { fail error("A series can have at most $MAX_NEW_POINTS values.") }
+    let out: Vec<Option<f64>> = []
+    for i in 0..list.len() {
+        let v = item_of(list, i)?
+        if v.is_null() {
+            out.push(.None)
+            continue
+        }
+        let n = v.as_f64() ?? fail error("'$key' of series '$name' must hold numbers.")
+        if !drawing.is_finite(n) { fail error("'$key' of series '$name' must hold numbers.") }
+        out.push(.Some(n))
+    }
+    .Some(out)
+}
+
+fn read_series(list: std.json.Value) -> Vec<NewSeries> fails { office_files.Error } {
+    if list.len() == 0 || list.len() > MAX_NEW_SERIES { fail error("A chart needs 1 to $MAX_NEW_SERIES series.") }
+    let out: Vec<NewSeries> = []
+    for i in 0..list.len() {
+        let map = item_of(list, i)?
+        let a = Args.within(map, "Each series")?
+        let name = a.text("name")? ?? "Series ${i + 1}"
+        let values = read_numbers(map, a.see("values"), name)? ?? fail error("Series '$name' needs 'values'.")
+        let xs = read_numbers(map, a.see("x"), name)?
+        if xs is .Some(own) { if own.len() != values.len() || (own.any { v => v.is_none() }) { fail error("'x' and 'values' of series '$name' must match.") } }
+        let color = a.color("color")? ?? ""
+        a.finish()?
+        out.push(NewSeries { name, values, xs, color })
+    }
+    out
+}
+
+fn read_categories(list: std.json.Value) -> Vec<str> fails { office_files.Error } {
+    if list.len() > MAX_NEW_POINTS { fail error("A chart can have at most $MAX_NEW_POINTS categories.") }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        match item_of(list, i)? {
+            .Str { value: text } => out.push(text.clone())
+            .Number { value: n } => out.push(n.text.clone())
+            _ => fail error("'categories' must hold text or numbers.")
+        }
+    }
+    out
+}
+
+/// The letters of a column, counted from 0.
+fn column_name(column: u64) -> str {
+    let rest = column
+    let out = ""
+    loop {
+        let letter = ""
+        letter.push_char(std.text.Char((65 + rest % 26).to_u32()))
+        out = "$letter$out"
+        if rest < 26 { return out }
+        rest = rest / 26 - 1
+    }
+}
+
+/// Where a series is on the sheet: the column of its x values or categories, and that of its values.
+@derive(Copy)
+struct Columns { first: u64, values: u64 }
+
+/// Series share the first column unless each has x values of its own.
+fn ChartData.shares_first(d: ChartData) -> bool {
+    for i in 1..d.series.len() { if d.series[i].xs != d.series[0].xs { return false } }
+    true
+}
+
+fn ChartData.columns(d: ChartData, index: u64, is_shared: bool) -> Columns { if is_shared { Columns { first: 0, values: index + 1 } } else { Columns { first: index * 2, values: index * 2 + 1 } } }
+
+fn sheet_range(column: u64, count: u64) -> str {
+    let name = column_name(column)
+    "Sheet1!$$$name$$2:$$$name$$${std.num.max(count, 1) + 1}"
+}
+
+/// A number as files write it: without an exponent.
+fn plain(v: f64) -> str {
+    let text = spread_exponent(std.json.Value.from_f64(v).encode())
+    if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }
+}
+
+/// Writes out the zeros that an exponent such as the one of `1.5e-7` stands for.
+fn spread_exponent(text: str) -> str {
+    let mark = text.len()
+    for i in 0..text.len() { if text.byte(i) == 'e' || text.byte(i) == 'E' { mark = i } }
+    if mark == text.len() { return text.clone() }
+    let power = std.num.parse_i64(text[mark + 1..].clone().replace("+", "")) catch { std.Malformed { .. } => return text.clone(), std.Overflow { .. } => return text.clone() }
+    let is_negative = text.starts_with("-")
+    let digits = ""
+    let point: i64 = 0
+    let has_point = false
+    for i in (if is_negative { 1u64 } else { 0 })..mark {
+        if text.byte(i) == '.' { has_point = true } else {
+            digits.push(text[i..i + 1])
+            if !has_point { point += 1 }
+        }
+    }
+    point += power
+    let sign = if is_negative { "-" } else { "" }
+    let count = digits.len().to_i64()
+    if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$digits" }
+    if point >= count { return "$sign$digits${"0".repeat((point - count).to_u64())}" }
+    "$sign${digits[..point.to_u64()]}.${digits[point.to_u64()..]}"
+}
+
+fn words(text: str) -> str { office_files.escape(text, .Slide) }
+
+fn text_cell(at: str, text: str) -> str { "<c r=\"$at\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${words(text)}</t></is></c>" }
+
+/// The cell with a category or an x value. Empty when there is none.
+fn ChartData.first_cell(d: ChartData, index: u64, point: u64, at: str) -> str {
+    if d.series[index].xs is .Some(xs) {
+        if point >= xs.len() { return "" }
+        return if xs[point] is .Some(v) { "<c r=\"$at\"><v>${plain(v)}</v></c>" } else { "" }
+    }
+    if point >= d.categories.len() { return "" }
+    let .Some(numbers) = d.numbers else { return text_cell(at, d.categories[point]) }
+    if point < numbers.values.len() { if numbers.values[point] is .Some(v) { return "<c r=\"$at\" s=\"1\"><v>${plain(v)}</v></c>" } }
+    ""
+}
+
+/// The rows of the sheet behind a chart.
+fn ChartData.sheet_rows(d: ChartData) -> str {
+    let is_shared = d.shares_first()
+    let count = d.categories.len()
+    for own in d.series { count = std.num.max(count, own.values.len()) }
+    let names: Vec<(str, str)> = []
+    for i in 0..d.series.len() { names.push((column_name(d.columns(i, is_shared).first), column_name(d.columns(i, is_shared).values))) }
+    let out = "<row r=\"1\">"
+    for i in 0..d.series.len() {
+        let (first, values) = names[i]
+        if d.series[i].xs.is_some() && (i == 0 || !is_shared) { out.push(text_cell("${first}1", "X")) }
+        out.push(text_cell("${values}1", d.series[i].name))
+    }
+    out.push("</row>")
+    for point in 0..count {
+        let row = point + 2
+        let cells = ""
+        for i in 0..d.series.len() {
+            if i == 0 || !is_shared { cells.push(d.first_cell(i, point, "${names[i].0}$row")) }
+            if point < d.series[i].values.len() { if d.series[i].values[point] is .Some(v) { cells.push("<c r=\"${names[i].1}$row\"><v>${plain(v)}</v></c>") } }
+        }
+        if cells != "" { out.push("<row r=\"$row\">$cells</row>") }
+    }
+    out
+}
+
+/// The small workbook that PowerPoint opens for "Edit Data".
+fn ChartData.workbook(d: ChartData) -> Vec<u8> fails { office_files.Error } {
+    // Relative targets, as PowerPoint writes them.
+    let p = office_files.Package.empty(.Slide)
+    let start = office_files.XML_START
+    p.add_part("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", std.bytes.of_str("$start<workbook xmlns=\"$SHEET_NAMES\" xmlns:r=\"$LINK_NAMES\"><workbookPr date1904=\"${if d.is_from_1904 { "1" } else { "0" }}\"/><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"))?
+    p.add_part("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml", std.bytes.of_str("$start<worksheet xmlns=\"$SHEET_NAMES\"><sheetData>${d.sheet_rows()}</sheetData></worksheet>"))?
+    p.put_relation("", "rId1", "officeDocument", .Part("xl/workbook.xml"))?
+    p.put_relation("xl/workbook.xml", "rId1", "worksheet", .Part("xl/worksheets/sheet1.xml"))?
+    if d.numbers is .Some(numbers) {
+        let format = quoted(if numbers.format == "" { "General" } else { numbers.format })
+        p.add_part("xl/styles.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml", std.bytes.of_str("$start<styleSheet xmlns=\"$SHEET_NAMES\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"$format\"/></numFmts><fonts count=\"1\"><font/></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf/><xf numFmtId=\"164\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>"))?
+        p.put_relation("xl/workbook.xml", "rId2", "styles", .Part("xl/styles.xml"))?
+    }
+    p.save()?
+}
+
+fn text_reference(formula: str, values: Vec<str>) -> str {
+    let points = ""
+    for i in 0..values.len() { points.push("<c:pt idx=\"$i\"><c:v>${words(values[i])}</c:v></c:pt>") }
+    "<c:strRef><c:f>$formula</c:f><c:strCache><c:ptCount val=\"${values.len()}\"/>$points</c:strCache></c:strRef>"
+}
+
+fn number_reference(formula: str, values: Vec<Option<f64>>, format: str) -> str {
+    let points = ""
+    for i in 0..values.len() { if values[i] is .Some(v) { points.push("<c:pt idx=\"$i\"><c:v>${plain(v)}</c:v></c:pt>") } }
+    "<c:numRef><c:f>$formula</c:f><c:numCache><c:formatCode>${words(format)}</c:formatCode><c:ptCount val=\"${values.len()}\"/>$points</c:numCache></c:numRef>"
+}
+
+/// The names that may come before each part of a series.
+priv const SERIES_ORDER: [str; 14] = [
+    "idx", "order", "tx", "spPr", "invertIfNegative", "pictureOptions", "marker", "explosion", "dPt", "dLbls", "trendline", "errBars", "cat", "xVal",
+]
+
+/// The value of a setting such as `<c:symbol val="none"/>`.
+fn setting(x: office_files.Xml, parent: office_files.NodeId, tag: str) -> Option<str> { x.attr(x.child(parent, tag)?, "val") }
+
+/// The format of the numbers that a series has.
+fn format_of(x: office_files.Xml, ser: office_files.NodeId) -> Option<str> {
+    for name in ["val", "yVal"] {
+        let .Some(own) = x.child(ser, name) else { continue }
+        for e in tagged(x, own, "formatCode") { return .Some(x.all_text(e)) }
+    }
+    .None
+}
+
+/// Writes the name, categories, and values of a series, and keeps everything about its look.
+fn ChartData.fill_series(d: ChartData, mut x: office_files.Xml, ser: office_files.NodeId, index: u64, kind: slide_files.ChartKind) fails { office_files.Error } {
+    let columns = d.columns(index, d.shares_first())
+    let count = d.series[index].values.len()
+    x.remove_all(ser, ["tx"])
+    let name = x.fragment("<c:tx>${text_reference("Sheet1!$$${column_name(columns.values)}$$1", [d.series[index].name.clone()])}</c:tx>")?
+    x.insert_after_tags(ser, name, SERIES_ORDER[..2])
+    let format = format_of(x, ser) ?? "General"
+    x.remove_all(ser, ["cat", "val", "xVal", "yVal"])
+    let (first, second) = if kind == .Scatter { ("xVal", "yVal") } else { ("cat", "val") }
+    let head = ""
+    if d.series[index].xs is .Some(xs) { head = number_reference(sheet_range(columns.first, count), xs, "General") }
+        else if d.numbers is .Some(numbers) { head = number_reference(sheet_range(columns.first, count), numbers.values, numbers.format) }
+        else {
+            let names = d.categories.clone()
+            for i in names.len()..std.num.max(count, names.len()) { names.push("${i + 1}") }
+            head = text_reference(sheet_range(columns.first, names.len()), names)
+        }
+    let e = x.fragment("<c:$first>$head</c:$first>")?
+    x.insert_after_tags(ser, e, SERIES_ORDER[..12])
+    let values = x.fragment("<c:$second>${number_reference(sheet_range(columns.values, count), d.series[index].values, format)}</c:$second>")?
+    x.insert_after_tags(ser, values, SERIES_ORDER)
+    // Settings of single points that are gone.
+    drop_points(mut x, ser, "dPt", count)
+    if x.child(ser, "dLbls") is .Some(labels) { drop_points(mut x, labels, "dLbl", count) }
+}
+
+fn drop_points(mut x: office_files.Xml, parent: office_files.NodeId, tag: str, count: u64) {
+    for e in x.all(parent, tag) { if slide_files_whole(setting(x, e, "idx") ?? "") is .Some(i) { if i >= count { x.detach(e) } } }
+}
+
+/// Colors a series in the way in which its kind of chart shows color. Widths, dashes, and outlines stay.
+fn color_series(mut x: office_files.Xml, ser: office_files.NodeId, kind: slide_files.ChartKind, color: str) fails { office_files.Error } {
+    let fill = solid_xml(color)
+    let own = x.ensure_after(ser, "c:spPr", SERIES_ORDER[..3])
+    if !kind.is_line() {
+        x.remove_all(own, FILLS)
+        let e = x.fragment(fill)?
+        x.insert_after_tags(own, e, BEFORE_FILL)
+        return
+    }
+    if x.child(own, "ln").is_none() {
+        let line = x.fragment("<a:ln w=\"28575\" cap=\"rnd\">${if kind == .Scatter { "<a:noFill/>" } else { "<a:round/>" }}</a:ln>")?
+        x.insert_after_tags(own, line, BEFORE_LINE)
+    }
+    // Points without a line between them stay that way.
+    if x.child(own, "ln") is .Some(line) { if x.child(line, "noFill").is_none() {
+        x.remove_all(line, FILLS)
+        let e = x.fragment(fill)?
+        x.insert_after_tags(line, e, [])
+    } }
+    if x.child(ser, "marker") is .Some(marker) { if (setting(x, marker, "symbol") ?? "") != "none" {
+        x.remove_all(marker, ["spPr"])
+        let e = x.fragment("<c:spPr>$fill</c:spPr>")?
+        x.insert_after_tags(marker, e, ["symbol", "size"])
+    } }
+}
+
+/// The color of a series or slice that has none. After six the colors repeat in a darker shade.
+fn usual_color(index: u64) -> str {
+    let name = "accent${index % 6 + 1}"
+    if index < 6 { "<a:schemeClr val=\"$name\"/>" } else { "<a:schemeClr val=\"$name\"><a:lumMod val=\"60000\"/></a:schemeClr>" }
+}
+
+/// The title of a chart, or of an axis when it is a small one. A title at the side is turned.
+fn title_xml(text: str, size: u64, turn: str) -> str {
+    let look = "sz=\"${size * 100}\" b=\"${if size > 12 { "1" } else { "0" }}\""
+    "<c:title><c:tx><c:rich><a:bodyPr$turn/><a:lstStyle/><a:p><a:pPr><a:defRPr $look/></a:pPr><a:r><a:rPr lang=\"en-US\" $look/><a:t>${words(text)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>"
+}
+
+/// The legend at a side, or nothing for "none".
+fn legend_xml(place: str) -> str {
+    let side = match place { "bottom" => "b", "right" => "r", "top" => "t", "left" => "l", _ => return "" }
+    "<c:legend><c:legendPos val=\"$side\"/><c:overlay val=\"0\"/></c:legend>"
+}
+
+fn labels_xml(kind: slide_files.ChartKind, format: Option<str>) -> str {
+    let numbers = if format is .Some(own) { "<c:numFmt formatCode=\"${quoted(own)}\" sourceLinked=\"0\"/>" } else { "" }
+    // Doughnuts and areas have no choice of place.
+    let place = if kind == .Pie { "<c:dLblPos val=\"outEnd\"/>" } else if kind == .Line || kind == .Scatter { "<c:dLblPos val=\"t\"/>" } else { "" }
+    let (value, percent, lines) = if kind.is_round() { ("0", "1", "<c:showLeaderLines val=\"1\"/>") } else { ("1", "0", "") }
+    "<c:dLbls>$numbers$place<c:showLegendKey val=\"0\"/><c:showVal val=\"$value\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"$percent\"/><c:showBubbleSize val=\"0\"/>$lines</c:dLbls>"
+}
+
+/// What a new chart looks like.
+struct NewChart { kind: slide_files.ChartKind, stacked: str, title: Option<str>, legend: str, labels: str, format: Option<str>, x_title: Option<str>, y_title: Option<str> }
+
+/// The series of a new chart, without their data.
+fn NewChart.series_xml(c: NewChart, d: ChartData) -> str {
+    let out = ""
+    for i in 0..d.series.len() {
+        out.push("<c:ser><c:idx val=\"$i\"/><c:order val=\"$i\"/>")
+        out.push(match c.kind {
+            .Line => "<c:marker><c:symbol val=\"none\"/></c:marker>"
+            .Scatter => "<c:marker><c:symbol val=\"circle\"/><c:size val=\"8\"/></c:marker>"
+            .Column => "<c:invertIfNegative val=\"0\"/>"
+            .Bar => "<c:invertIfNegative val=\"0\"/>"
+            _ => ""
+        })
+        if c.kind.is_round() {
+            for n in 0..d.series[i].values.len() {
+                out.push("<c:dPt><c:idx val=\"$n\"/><c:bubble3D val=\"0\"/><c:spPr><a:solidFill>${usual_color(n)}</a:solidFill><a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill></a:ln></c:spPr></c:dPt>")
+            }
+        }
+        if c.kind == .Line || c.kind == .Scatter { out.push("<c:smooth val=\"0\"/>") }
+        out.push("</c:ser>")
+    }
+    out
+}
+
+priv const AXIS_LINE: str = "<c:spPr><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"><a:alpha val=\"18000\"/></a:schemeClr></a:solidFill></a:ln></c:spPr>"
+
+/// An axis of a new chart. The first one has the names, or the x values.
+fn NewChart.axis_xml(c: NewChart, which: AxisPlace) -> str {
+    let is_scatter = c.kind == .Scatter
+    let is_first = which == .First
+    let is_value = !is_first || is_scatter
+    let tag = if is_value { "valAx" } else { "catAx" }
+    let (id, cross) = if is_first { ("111111111", "222222222") } else { ("222222222", "111111111") }
+    // Horizontal bars have their names at the side, and read from the top down.
+    let is_bar = c.kind == .Bar
+    let place = if is_first == is_bar { "l" } else { "b" }
+    let grid = if is_value && !is_first { "<c:majorGridlines>$AXIS_LINE</c:majorGridlines>" } else { "" }
+    let title = ""
+    if (if is_first { c.x_title } else { c.y_title }) is .Some(text) { title = title_xml(text, 12, if place == "l" { " rot=\"-5400000\" vert=\"horz\"" } else { "" }) }
+    let format = if is_value { "<c:numFmt formatCode=\"${quoted(if c.stacked == "percent" { "0%" } else { c.format ?? "General" })}\" sourceLinked=\"0\"/>" } else { "" }
+    let line = if is_value && !is_scatter { "<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>" } else { AXIS_LINE }
+    let order = if is_bar && !is_value { "maxMin" } else { "minMax" }
+    let crosses = if is_bar && is_value { "max" } else { "autoZero" }
+    // Below zero, names would be on top of the bars unless they stay at the edge.
+    let labels = if is_value { "nextTo" } else { "low" }
+    let tail = if !is_value { "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>" } else { "<c:crossBetween val=\"${if is_scatter || c.kind == .Area { "midCat" } else { "between" }}\"/>" }
+    "<c:$tag><c:axId val=\"$id\"/><c:scaling><c:orientation val=\"$order\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"$place\"/>$grid$title$format<c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"$labels\"/>$line<c:crossAx val=\"$cross\"/><c:crosses val=\"$crosses\"/>$tail</c:$tag>"
+}
+
+@derive(Copy, Eq)
+enum AxisPlace { First, Second }
+
+/// A whole chart part, without the data of the series.
+fn NewChart.xml(c: NewChart, d: ChartData) -> str {
+    let is_clustered = c.kind == .Column || c.kind == .Bar
+    let grouping = if c.stacked == "stacked" { "stacked" } else if c.stacked == "percent" { "percentStacked" } else if is_clustered { "clustered" } else { "standard" }
+    let body = "${c.series_xml(d)}${c.labels}"
+    let axes = "<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>"
+    let plain_colors = "<c:varyColors val=\"0\"/>"
+    let plot = match c.kind {
+        .Area => "<c:areaChart><c:grouping val=\"$grouping\"/>$plain_colors$body$axes</c:areaChart>"
+        .Pie => "<c:pieChart><c:varyColors val=\"1\"/>$body<c:firstSliceAng val=\"0\"/></c:pieChart>"
+        .Doughnut => "<c:doughnutChart><c:varyColors val=\"1\"/>$body<c:firstSliceAng val=\"0\"/><c:holeSize val=\"60\"/></c:doughnutChart>"
+        .Scatter => "<c:scatterChart><c:scatterStyle val=\"lineMarker\"/>$plain_colors$body$axes</c:scatterChart>"
+        .Line => "<c:lineChart><c:grouping val=\"$grouping\"/>$plain_colors$body<c:marker val=\"1\"/>$axes</c:lineChart>"
+        _ => "<c:barChart><c:barDir val=\"${if c.kind == .Bar { "bar" } else { "col" }}\"/><c:grouping val=\"$grouping\"/>$plain_colors$body<c:gapWidth val=\"60\"/><c:overlap val=\"${if grouping == "clustered" { "-10" } else { "100" }}\"/>$axes</c:barChart>"
+    }
+    let sides = if c.kind.is_round() { "" } else { "${c.axis_xml(.First)}${c.axis_xml(.Second)}" }
+    let title = if c.title is .Some(text) { title_xml(text, 16, "") } else { "" }
+    "<c:chartSpace xmlns:c=\"$CHART_NAMES\" xmlns:a=\"$DRAWING_NAMES\" xmlns:r=\"$LINK_NAMES\"><c:date1904 val=\"0\"/><c:roundedCorners val=\"0\"/><c:chart>$title<c:autoTitleDeleted val=\"${if c.title.is_none() { "1" } else { "0" }}\"/><c:plotArea><c:layout/>$plot$sides</c:plotArea>${legend_xml(c.legend)}<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz=\"1200\" b=\"0\"><a:solidFill><a:schemeClr val=\"tx1\"><a:lumMod val=\"75000\"/><a:lumOff val=\"25000\"/></a:schemeClr></a:solidFill></a:defRPr></a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr></c:chartSpace>"
+}
+
+/// Series beyond the end of `kinds` have its last kind.
+fn ChartData.check(d: ChartData, kinds: Vec<slide_files.ChartKind>) fails { office_files.Error } {
+    for i in 0..d.series.len() {
+        let own: view NewSeries = d.series[i]
+        let is_scatter = !kinds.is_empty() && kinds[std.num.min(i, kinds.len() - 1)] == .Scatter
+        if is_scatter {
+            if own.xs.is_none() { fail error("Series '${own.name}' of a scatter chart needs 'x' values.") }
+            continue
+        }
+        if own.xs.is_some() { fail error("'x' is only for scatter charts. Use 'categories'.") }
+        if !d.categories.is_empty() && own.values.len() != d.categories.len() {
+            fail error("Series '${own.name}' has ${own.values.len()} values, but there are ${d.categories.len()} categories.")
+        }
+    }
+}
+
+/// The part of the chart in a shape.
+fn Editor.chart_of(ed: Editor, spot: Spot) -> Option<str> {
+    let x = ed.deck.package.trees[spot.tree]
+    let id = x.rel_id(x.path(spot.node, ["graphic", "graphicData", "chart"])?, "id")?
+    let links = slide_files.Links.of(ed.deck.package, spot.part)
+    let own = links.get(id)?
+    if own.is_external || own.path == "" { .None } else { .Some(own.path.clone()) }
+}
+
+/// Gives a chart a new workbook, in the part that it uses already when that is one.
+fn Editor.put_workbook(mut ed: Editor, chart: str, data: ChartData) fails { office_files.Error } {
+    let bytes = data.workbook()?
+    let tree = ed.tree_at(chart)?
+    let root = ed.deck.package.trees[tree].root()
+    let old: Option<office_files.Relation> = .None
+    if ed.deck.package.trees[tree].child(root, "externalData") is .Some(e) { if ed.deck.package.trees[tree].rel_id(e, "id") is .Some(id) { old = found_link(slide_files.Links.of(ed.deck.package, chart), id) } }
+    if old is .Some(own) { if !own.is_external && own.path.ends_with(".xlsx") {
+        ed.deck.package.set(own.path, bytes)
+        return
+    } }
+    let target = ed.deck.package.free_name("ppt/embeddings/Microsoft_Excel_Worksheet", "xlsx")
+    ed.deck.package.set(target, bytes)
+    ed.deck.package.set_default_type("xlsx", WORKBOOK_TYPE)?
+    let id = ed.deck.package.relate(chart, "package", .Part(target))?
+    ed.deck.package.trees[tree].remove_all(root, ["externalData"])
+    let link = ed.deck.package.trees[tree].fragment("<c:externalData xmlns:r=\"$LINK_NAMES\" r:id=\"${quoted(id)}\"><c:autoUpdate val=\"0\"/></c:externalData>")?
+    if (ed.deck.package.trees[tree].attr(root, "xmlns:r") ?? "") == LINK_NAMES { ed.deck.package.trees[tree].remove_attr(link, "xmlns:r") }
+    ed.deck.package.trees[tree].insert_after_tags(root, link, ["date1904", "lang", "roundedCorners", "AlternateContent", "style", "clrMapOvr", "pivotFmts", "protection", "chart", "spPr", "txPr"])
+    if old is .Some(own) {
+        ed.deck.package.remove_relation(chart, own.id)?
+        if !own.is_external && own.path != "" { ed.drop_unused([(own.path.clone(), own.word().to_owned())])? }
+    }
+}
+
+/// A length that a chart needs when no placeholder gives it.
+fn chart_length(v: Option<f64>, usual: Option<f64>, key: str) -> f64 fails { office_files.Error } { v ?? usual ?? fail error("'$key' is required (in points), or 'placeholder'.") }
+
+fn Editor.add_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let part = ed.slide(map, mut a)?.part
+    let kind: slide_files.ChartKind = match a.choice("type", CHART_KINDS)? ?? "column" {
+        "bar" => .Bar
+        "line" => .Line
+        "area" => .Area
+        "pie" => .Pie
+        "doughnut" => .Doughnut
+        "scatter" => .Scatter
+        _ => .Column
+    }
+    let data = ChartData {}
+    if list_in(map, a.see("categories"))? is .Some(list) { data.categories = read_categories(list)? }
+    data.series = read_series(list_in(map, a.see("series"))? ?? fail error("'series' is required."))?
+    data.check([kind])?
+    let look = NewChart {
+        kind, stacked: a.choice("stacked", ["none", "stacked", "percent"])? ?? "none", title: a.text("title")?,
+        legend: a.choice("legend", LEGENDS)? ?? if data.series.len() > 1 || kind.is_round() { "bottom" } else { "none" },
+        labels: "", format: a.text("number_format")?, x_title: a.text("x_title")?, y_title: a.text("y_title")?,
+    }
+    if a.flag("data_labels")? ?? false { look.labels = labels_xml(kind, look.format) }
+    let taken = ed.taken(part, mut a)?
+    let usual: [Option<f64>; 4] = if taken is .Some(own) { [.Some(own.rect.x), .Some(own.rect.y), .Some(own.rect.w), .Some(own.rect.h)] } else { [.None, .None, .None, .None] }
+    let rect = drawing.Rect.new(
+        chart_length(a.number("x")?, usual[0], "x")?, chart_length(a.number("y")?, usual[1], "y")?,
+        chart_length(a.size("width")?, usual[2], "width")?, chart_length(a.size("height")?, usual[3], "height")?,
+    )
+    let role = if taken is .Some(own) { ed.role_xml(own.spot) } else { "" }
+    let chart = ed.new_chart(look, data)?
+    let link = ed.deck.package.relate(part, "chart", .Part(chart))?
+    let id = ed.free_number(ed.tree_at(part)?)?
+    let name = quoted(a.text("name")? ?? "Chart $id")
+    let about = quoted(a.text("alt_text")? ?? "")
+    let frame = frame_xml(rect).replace("a:xfrm>", "p:xfrm>")
+    if taken is .Some(own) { ed.remove_shape(own.spot)? }
+    let spot = ed.add_shape_xml(part, "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"$id\" name=\"$name\" descr=\"$about\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr>$role</p:nvPr></p:nvGraphicFramePr>$frame<a:graphic><a:graphicData uri=\"$CHART_NAMES\"><c:chart xmlns:c=\"$CHART_NAMES\" r:id=\"${quoted(link)}\"/></a:graphicData></a:graphic></p:graphicFrame>")?
+    ed.remember(mut a, Named { part, shape: .Some(spot.id.clone()) })?
+    ed.placed(spot)?
+}
+
+/// Adds the part of a new chart with its workbook, and gives its name.
+fn Editor.new_chart(mut ed: Editor, look: NewChart, data: ChartData) -> str fails { office_files.Error } {
+    let chart = ed.deck.package.free_name("ppt/charts/chart", "xml")
+    slide_files.part_with(mut ed.deck.package, chart, CHART_TYPE, look.xml(data))?
+    let tree = ed.tree_at(chart)?
+    let all = tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "ser")
+    for i in 0..all.len() {
+        if !look.kind.is_round() { color_series(mut ed.deck.package.trees[tree], all[i], look.kind, if data.series[i].color == "" { usual_color(i) } else { data.series[i].color })? }
+        data.fill_series(mut ed.deck.package.trees[tree], all[i], i, look.kind)?
+        if look.format is .Some(format) {
+            for name in ["val", "yVal"] {
+                let .Some(own) = ed.deck.package.trees[tree].child(all[i], name) else { continue }
+                for e in tagged(ed.deck.package.trees[tree], own, "formatCode") { ed.deck.package.trees[tree].set_text(e, format) }
+            }
+        }
+    }
+    ed.put_workbook(chart, data)?
+    chart
+}
+
+/// What a chart had before its data changes.
+struct OldChart { kinds: Vec<slide_files.ChartKind>, categories: Vec<str>, numbers: Option<slide_files.ChartNumbers>, is_from_1904: bool, has_bubbles: bool, count: u64 }
+
+fn OldChart.read(x: office_files.Xml) -> OldChart fails { office_files.Error } {
+    let .Some(chart) = slide_files.Chart.read(slide_files.root_of(x)) else { fail error("This chart type cannot be edited.") }
+    let kinds: Vec<slide_files.ChartKind> = []
+    let has_bubbles = false
+    for i in 0..chart.groups.len() {
+        if chart.groups[i].kind == .Bubble { has_bubbles = true }
+        for _ in 0..chart.groups[i].series.len() { kinds.push(chart.groups[i].kind) }
+    }
+    let count = kinds.len()
+    // The last group takes the series that are left over.
+    if !chart.groups.is_empty() { kinds.push(chart.groups[chart.groups.len() - 1].kind) }
+    let is_from_1904 = false
+    if x.child(x.root(), "date1904") is .Some(e) { is_from_1904 = x.flag(e, "val") != .Some(false) }
+    OldChart { kinds, categories: chart.categories.clone(), numbers: chart.category_numbers.clone(), is_from_1904, has_bubbles, count }
+}
+
+fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let chart = ed.chart_of(spot) ?? fail error("This shape is not a chart.")
+    let tree = ed.tree_at(chart)?
+    let old = OldChart.read(ed.deck.package.trees[tree])?
+    let categories = list_in(map, a.see("categories"))?
+    let series = list_in(map, a.see("series"))?
+    let out = ed.about(spot)
+    declare_chart(mut ed.deck.package.trees[tree])
+    if series is .Some(list) {
+        if old.has_bubbles { fail error("The data of bubble charts cannot be edited.") }
+        let data = ChartData { is_from_1904: old.is_from_1904, series: read_series(list)?, categories: old.categories.clone(), numbers: old.numbers.clone() }
+        if categories is .Some(names) {
+            data.categories = read_categories(names)?
+            if old.numbers is .Some(numbers) {
+                let values: Vec<Option<f64>> = []
+                for i in 0..names.len() { values.push(item_of(names, i)?.as_f64()) }
+                // Names can't take the place of numbers or dates one by one.
+                data.numbers = if (values.any { v => v.is_none() }) { .None } else { .Some(slide_files.ChartNumbers { values, format: numbers.format.clone() }) }
+            }
+        }
+        data.check(old.kinds)?
+        data.write_all(mut ed.deck.package.trees[tree])?
+        ed.put_workbook(chart, data)?
+        let points: u64 = 0
+        for own in data.series { points = std.num.max(points, own.values.len()) }
+        out = out.count("series", data.series.len()).count("series_before", old.count).count("points", points)
+        out.put("note", text_value("The chart's embedded workbook now holds only this data. Formulas or other sheets it had are gone."))
+    } else if categories.is_some() { fail error("Give 'series' too when you change 'categories'.") }
+    let title = a.text("title")?
+    let legend = a.choice("legend", LEGENDS)?
+    let labels = a.flag("data_labels")?
+    let format = a.text("number_format")?
+    if series.is_none() && title.is_none() && legend.is_none() && labels.is_none() { fail error("Give 'series', 'title', 'legend', or 'data_labels'.") }
+    look_chart(mut ed.deck.package.trees[tree], title, legend)?
+    if labels is .Some(is_on) { label_chart(mut ed.deck.package.trees[tree], if is_on { .Some(format) } else { .None })? }
+    out
+}
+
+/// Makes the usual prefixes mean what new elements of a chart need.
+fn declare_chart(mut x: office_files.Xml) {
+    for (name, uri) in [("xmlns:c", CHART_NAMES), ("xmlns:a", DRAWING_NAMES)] { if !x.has_attr(x.root(), name) { x.set_attr(x.root(), name, uri) } }
+}
+
+/// Changes the title and the legend of a chart.
+fn look_chart(mut x: office_files.Xml, title: Option<str>, legend: Option<str>) fails { office_files.Error } {
+    let .Some(space) = x.child(x.root(), "chart") else { fail error("The chart is empty.") }
+    if title is .Some(text) {
+        x.remove_all(space, ["title"])
+        if text != "" {
+            let e = x.fragment(title_xml(text, 16, ""))?
+            x.insert_after_tags(space, e, [])
+        }
+        let gone = x.ensure_after(space, "c:autoTitleDeleted", ["title"])
+        x.set_attr(gone, "val", if text == "" { "1" } else { "0" })
+    }
+    if legend is .Some(place) {
+        x.remove_all(space, ["legend"])
+        let xml = legend_xml(place)
+        if xml != "" {
+            let e = x.fragment(xml)?
+            x.insert_after_tags(space, e, ["title", "autoTitleDeleted", "pivotFmts", "view3D", "floor", "sideWall", "backWall", "plotArea"])
+        }
+    }
+}
+
+/// The names that come before the settings of all series in a group.
+priv const GROUP_ORDER: [str; 8] = ["barDir", "grouping", "varyColors", "radarStyle", "scatterStyle", "wireframe", "ofPieType", "ser"]
+
+/// Shows the values at the points in a number format, or hides them.
+fn label_chart(mut x: office_files.Xml, shown: Option<Option<str>>) fails { office_files.Error } {
+    let .Some(plot) = x.path(x.root(), ["chart", "plotArea"]) else { return }
+    for group in x.elements(plot) {
+        if !x.local(group).ends_with("Chart") { continue }
+        let kind: slide_files.ChartKind = match x.local(group) {
+            "pieChart" | "pie3DChart" | "ofPieChart" => .Pie
+            "doughnutChart" => .Doughnut
+            "lineChart" => .Line
+            "scatterChart" => .Scatter
+            _ => .Column
+        }
+        x.remove_all(group, ["dLbls"])
+        for ser in x.all(group, "ser") { x.remove_all(ser, ["dLbls"]) }
+        if shown is .Some(format) {
+            let e = x.fragment(labels_xml(kind, format))?
+            x.insert_after_tags(group, e, GROUP_ORDER)
+        }
+    }
+}
+
+/// Puts new data into the series that a chart has, and adds and removes series as needed.
+fn ChartData.write_all(d: ChartData, mut x: office_files.Xml) fails { office_files.Error } {
+    if !x.full_name(x.root()).starts_with("c:") { fail error("This chart uses unusual XML names and cannot be edited.") }
+    let plot = x.path(x.root(), ["chart", "plotArea"]) ?? fail error("The chart is empty.")
+    let index: u64 = 0
+    let last: Option<office_files.NodeId> = .None
+    let template: Option<office_files.NodeId> = .None
+    for group in x.elements(plot) {
+        if !x.local(group).ends_with("Chart") { continue }
+        last = .Some(group)
+        let kind = slide_files.ChartKind.of(at(x, group)) ?? .Column
+        template = .None
+        for ser in x.all(group, "ser") {
+            if index >= d.series.len() {
+                x.detach(ser)
+                continue
+            }
+            d.fill_series(mut x, ser, index, kind)?
+            if d.series[index].color != "" { color_series(mut x, ser, kind, d.series[index].color)? }
+            template = .Some(ser)
+            index += 1
+        }
+    }
+    let .Some(group) = last else { fail error("The chart is empty.") }
+    if index < d.series.len() {
+        let kind = slide_files.ChartKind.of(at(x, group)) ?? .Column
+        let .Some(own) = template else { fail error("The chart has no series to copy the look of.") }
+        for i in index..d.series.len() {
+            let ser = x.clone_subtree(own)?
+            x.remove_all(ser, ["dPt", "extLst", "trendline", "errBars"])
+            for name in ["idx", "order"] {
+                let e = x.ensure_after(ser, "c:$name", ["idx"])
+                x.set_attr(e, "val", "$i")
+            }
+            color_series(mut x, ser, kind, if d.series[i].color == "" { usual_color(i) } else { d.series[i].color })?
+            d.fill_series(mut x, ser, i, kind)?
+            x.insert_after_tags(group, ser, GROUP_ORDER)
+        }
+    }
+    drop_empty_groups(mut x, plot)
+}
+
+/// Groups without series, and axes that only they used, would make the file invalid.
+fn drop_empty_groups(mut x: office_files.Xml, plot: office_files.NodeId) {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for group in x.elements(plot) {
+        if !x.local(group).ends_with("Chart") { continue }
+        if x.child(group, "ser").is_none() {
+            x.detach(group)
+            continue
+        }
+        for e in x.all(group, "axId") { if x.attr(e, "val") is .Some(id) { used.insert(id) } }
+    }
+    for e in x.elements(plot) { if x.local(e).ends_with("Ax") && !used.contains(setting(x, e, "axId") ?? "") { x.detach(e) } }
+}

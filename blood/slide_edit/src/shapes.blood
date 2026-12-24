@@ -1,0 +1,770 @@
+/// Adding, moving, and formatting shapes, lines, and pictures.
+namespace slide_edit
+
+const MAX_PICTURE_BYTES: u64 = 52428800
+
+const BEFORE_FILL: [str; 3] = ["xfrm", "custGeom", "prstGeom"]
+const BEFORE_LINE: [str; 9] = ["xfrm", "custGeom", "prstGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"]
+priv const BEFORE_EFFECTS: [str; 10] = ["xfrm", "custGeom", "prstGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "ln"]
+
+/// Everyday names of shapes with PowerPoint's own.
+priv const SHAPE_NAMES: [(str, str); 20] = [
+    ("rectangle", "rect"), ("rounded_rectangle", "roundRect"), ("oval", "ellipse"), ("circle", "ellipse"), ("arrow", "rightArrow"),
+    ("right_arrow", "rightArrow"), ("left_arrow", "leftArrow"), ("up_arrow", "upArrow"), ("down_arrow", "downArrow"), ("star", "star5"),
+    ("callout", "wedgeRoundRectCallout"), ("speech_bubble", "wedgeRoundRectCallout"), ("pentagon_arrow", "homePlate"), ("cylinder", "can"),
+    ("right_triangle", "rtTriangle"), ("cross", "plus"), ("ring", "donut"), ("process", "flowChartProcess"), ("decision", "flowChartDecision"),
+    ("terminator", "flowChartTerminator"),
+]
+
+/// PowerPoint's name for a shape.
+fn preset_name(name: str) -> str fails { office_files.Error } {
+    let own = name.clone()
+    for (word, real) in SHAPE_NAMES { if word == name { own = "$real" } }
+    if !slide_files.is_preset(own) { fail error("There is no shape '$name'. Use one of: ${joined(slide_files.preset_names())}.") }
+    own
+}
+
+/// Where a new shape goes. The height can follow from its text.
+@derive(Copy)
+struct Placement { x: f64, y: f64, width: f64, height: Option<f64> }
+
+fn missing_length(key: str) -> office_files.Error { error("'$key' is required (in points).") }
+
+fn Placement.read(mut a: Args) -> Placement fails { office_files.Error } {
+    let x = a.number("x")? ?? fail missing_length("x")
+    let y = a.number("y")? ?? fail missing_length("y")
+    let width = a.size("width")? ?? fail missing_length("width")
+    Placement { x, y, width, height: a.size("height")? }
+}
+
+/// The start of the properties of a new shape: its position.
+fn frame_xml(rect: drawing.Rect) -> str {
+    "<a:xfrm><a:off x=\"${slide_files.to_emu(rect.x)}\" y=\"${slide_files.to_emu(rect.y)}\"/><a:ext cx=\"${slide_files.to_emu(rect.w)}\" cy=\"${slide_files.to_emu(rect.h)}\"/></a:xfrm>"
+}
+
+/// The size of a picture, in pixels.
+@derive(Copy)
+struct PixelSize { w: f64, h: f64 }
+
+/// A picture in the deck.
+struct StoredImage { part: str, size: PixelSize }
+
+/// What to cut off a picture so that it fills a box of another shape without stretching. None when it fits.
+fn cover(image: PixelSize, rect: drawing.Rect) -> Option<str> {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return .None }
+    let (picture, target) = (image.w / image.h, rect.w / rect.h)
+    if std.f64.abs(picture - target) < 0.01 { return .None }
+    if picture > target {
+        let cut = whole_text((1.0 - target / picture) / 2.0 * 100000.0)
+        return .Some("<a:srcRect l=\"$cut\" r=\"$cut\"/>")
+    }
+    let cut = whole_text((1.0 - picture / target) / 2.0 * 100000.0)
+    .Some("<a:srcRect t=\"$cut\" b=\"$cut\"/>")
+}
+
+/// The types of pictures that PowerPoint shows, by how their files start.
+priv fn picture_type(bytes: Vec<u8>) -> Option<(str, str)> {
+    if bytes.len() < 4 { return .None }
+    let head = (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+    if head == 0x89504e47 { return .Some(("png", "image/png")) }
+    if head >> 16 == 0xffd8 { return .Some(("jpeg", "image/jpeg")) }
+    if head == 0x47494638 { return .Some(("gif", "image/gif")) }
+    if head >> 16 == 0x424d { return .Some(("bmp", "image/bmp")) }
+    if head == 0x49492a00 || head == 0x4d4d002a { return .Some(("tiff", "image/tiff")) }
+    if head == 0x01000000 { return .Some(("emf", "image/x-emf")) }
+    if head == 0xd7cdc69a { return .Some(("wmf", "image/x-wmf")) }
+    .None
+}
+
+/// The first 24 digits of the hash of some bytes, for the name of a part.
+fn digest_of(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes))[..24].clone() }
+
+/// A file that an operation names.
+fn file_of(files: Files, path: str, what: str) -> view Vec<u8> from { files } fails { office_files.Error } {
+    let .Some(bytes) = files.get(path) else { fail error("The $what '$path' was not found.") }
+    bytes
+}
+
+/// Checks a picture, and stores it once.
+fn Editor.store_picture(mut ed: Editor, mut a: Args, files: Files) -> StoredImage needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let path = a.text("path")?
+    let data = a.text("data")?
+    if path is .Some(name) { if data.is_none() { return ed.store_picture_bytes(file_of(files, name, "picture")?)? } }
+    let .Some(text) = data else { fail error("Give the picture's file in 'path'.") }
+    if path.is_some() { fail error("Give the picture's file in 'path'.") }
+    let from: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == ',' { from = i + 1 } }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text[from..].trim()), .Standard) catch { std.Malformed { .. } => fail error("'data' is not valid base64.") }
+    ed.store_picture_bytes(bytes)?
+}
+
+fn Editor.store_picture_bytes(mut ed: Editor, bytes: Vec<u8>) -> StoredImage needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if bytes.len() > MAX_PICTURE_BYTES { fail error("The picture is larger than 50 MiB.") }
+    let own = drawing_pictures.stored(bytes, mut ed.drawer.fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be used: $message") }
+    let size = PixelSize { w: std.num.max(own.picture.width, 1).to_f64(), h: std.num.max(own.picture.height, 1).to_f64() }
+    let .Some(kind) = picture_type(bytes) else { fail error("PowerPoint cannot show this kind of picture. Use PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF.") }
+    let (extension, mime) = kind
+    let part = "ppt/media/image-${digest_of(bytes)}.$extension"
+    if !ed.deck.package.has(part) {
+        ed.deck.package.set(part, bytes)
+        ed.deck.package.set_default_type(extension, mime)?
+    }
+    StoredImage { part, size }
+}
+
+/// Puts an element into another one that may be written without content.
+fn with_child(xml: str, child: str) -> str {
+    if xml.ends_with("/>") {
+        let name = xml[1..xml.find(" ") catch { std.NotFound { .. } => xml.len() - 2 }]
+        return "${xml[..xml.len() - 2]}>$child</$name>"
+    }
+    let end = xml.len()
+    while end > 0 {
+        end -= 1
+        if xml.byte(end) == '<' { return "${xml[..end]}$child${xml[end..]}" }
+    }
+    xml.clone()
+}
+
+fn solid_xml(color: str) -> str { "<a:solidFill>$color</a:solidFill>" }
+
+/// Reads a fill as XML: "none", a color, a gradient, or a picture.
+fn Editor.fill(mut ed: Editor, part: str, value: std.json.Value, files: Files) -> str needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if value.as_str() is .Some(text) { return if text == "none" { "<a:noFill/>" } else { solid_xml(color_xml(text)?) } }
+    if !value.is_object() { fail error("'fill' must be \"none\", a color, or an object.") }
+    let a = Args.within(value, "'fill'")?
+    if a.text("picture")? is .Some(path) {
+        let bytes = file_of(files, path, "picture")?
+        a.finish()?
+        let own = ed.store_picture_bytes(bytes)?
+        let id = ed.deck.package.relate(part, "image", .Part(own.part))?
+        return "<a:blipFill dpi=\"0\" rotWithShape=\"1\"><a:blip r:embed=\"${quoted(id)}\"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"
+    }
+    let transparency = a.number("transparency")? ?? 0.0
+    if !(transparency >= 0.0 && transparency <= 100.0) { fail error("'transparency' is a percentage from 0 to 100.") }
+    let alpha = if transparency > 0.0 { "<a:alpha val=\"${whole_text((100.0 - transparency) * 1000.0)}\"/>" } else { "" }
+    let color = a.text("color")?
+    let colors = list_in(value, a.see("colors"))?
+    let out = ""
+    if color is .Some(text) && colors.is_none() { out = solid_xml(seen_through(color_xml(text)?, alpha)) } else if colors is .Some(list) && color.is_none() {
+        if list.len() < 2 || list.len() > 10 { fail error("A gradient needs 2 to 10 'colors'.") }
+        out.push("<a:gradFill rotWithShape=\"1\"><a:gsLst>")
+        for i in 0..list.len() {
+            let .Some(text) = item_of(list, i)?.as_str() else { fail error("Each color must be text.") }
+            out.push("<a:gs pos=\"${i * 100000 / (list.len() - 1)}\">${seen_through(color_xml(text)?, alpha)}</a:gs>")
+        }
+        out.push("</a:gsLst><a:lin ang=\"${whole_text(std.f64.rem_euclid(a.number("angle")? ?? 90.0, 360.0) * 60000.0)}\" scaled=\"0\"/></a:gradFill>")
+    } else { fail error("'fill' needs 'color', 'colors' (a gradient), or 'picture'.") }
+    a.finish()?
+    out
+}
+
+fn seen_through(color: str, alpha: str) -> str { if alpha == "" { color.clone() } else { with_child(color, alpha) } }
+
+/// The element with the look of a shape, added when it is missing.
+priv fn look_of(mut x: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    if x.is(shape, "grpSp") { return x.ensure_after(shape, "p:grpSpPr", ["nvGrpSpPr"]) }
+    if !x.is(shape, "sp") && !x.is(shape, "pic") && !x.is(shape, "cxnSp") {
+        fail error("Tables, charts, and diagrams have no fill of their own. Format table cells with set_table_cells.")
+    }
+    x.ensure_after(shape, "p:spPr", BEFORE_PROPERTIES)
+}
+
+/// Applies `fill`, `line`, and `shadow` to a shape. False when there is none of them.
+fn Editor.paint(mut ed: Editor, spot: Spot, map: std.json.Value, mut a: Args, files: Files) -> bool needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let fill: Option<str> = .None
+    if given(map, a.see("fill")) is .Some(value) { fill = .Some(ed.fill(spot.part, value, files)?) }
+    let line: Option<LineFormat> = .None
+    if given(map, a.see("line")) is .Some(value) { line = .Some(LineFormat.read(value)?) }
+    let shadow = a.flag("shadow")?
+    if fill.is_none() && line.is_none() && shadow.is_none() { return false }
+    let links = links_in(ed.deck.package.trees[spot.tree], spot.node)
+    ed.change(spot) { mut x, shape =>
+        try {
+            let own = look_of(mut x, shape)?
+            if fill is .Some(xml) {
+                if x.is(shape, "cxnSp") { fail error("A line has no fill. Use 'line' with a color.") }
+                x.remove_all(own, FILLS)
+                let e = x.fragment(xml)?
+                x.insert_after_tags(own, e, BEFORE_FILL)
+            }
+            if line is .Some(format) {
+                let ln = x.ensure_after(own, "a:ln", BEFORE_LINE)
+                format.write(mut x, ln)?
+            }
+            if shadow is .Some(is_on) {
+                x.remove_all(own, ["effectLst", "effectDag"])
+                let e = x.fragment(if is_on { SHADOW } else { "<a:effectLst/>" })?
+                x.insert_after_tags(own, e, BEFORE_EFFECTS)
+            }
+        }
+    }?
+    ed.drop_links(spot.part, links)?
+    true
+}
+
+priv const SHADOW: str = "<a:effectLst><a:outerShdw blurRad=\"101600\" dist=\"38100\" dir=\"5400000\" algn=\"t\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"><a:alpha val=\"25000\"/></a:srgbClr></a:outerShdw></a:effectLst>"
+
+/// The answer of an operation that changes how a shape looks.
+fn Editor.about(mut ed: Editor, spot: Spot) -> Answer { Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id) }
+
+fn Editor.format_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let changed = ed.paint(spot, map, mut a, files)?
+    if a.text("geometry")? is .Some(name) {
+        let kind = preset_name(name)?
+        ed.change(spot) { mut x, shape =>
+            try {
+                if !x.is(shape, "sp") && !x.is(shape, "pic") { fail error("Only shapes and pictures have a geometry.") }
+                let own = x.ensure_after(shape, "p:spPr", BEFORE_PROPERTIES)
+                x.remove_all(own, ["custGeom", "prstGeom"])
+                let e = x.fragment("<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom>")?
+                x.insert_after_tags(own, e, ["xfrm"])
+            }
+        }?
+        changed = true
+    }
+    if a.number("corner_radius")? is .Some(radius) {
+        let placed = ed.placed_of(spot)? ?? fail hidden_shape(spot.id)
+        let side = std.f64.max(std.f64.min(placed.rect.w, placed.rect.h), 1.0)
+        let share = std.f64.min(std.f64.max(radius, 0.0) / side * 100000.0, 50000.0)
+        ed.change(spot) { mut x, shape =>
+            try {
+                let own = x.path(shape, ["spPr", "prstGeom"])
+                let is_round = if own is .Some(e) { x.attr_is(e, "prst", "roundRect") } else { false }
+                let .Some(geometry) = own else { fail not_round() }
+                if !is_round { fail not_round() }
+                let list = x.ensure_after(geometry, "a:avLst", [])
+                x.clear(list)
+                let e = x.fragment("<a:gd name=\"adj\" fmla=\"val ${whole_text(share)}\"/>")?
+                x.append(list, e)
+            }
+        }?
+        changed = true
+    }
+    if !changed { fail error("Say what to change: 'fill', 'line', 'shadow', 'geometry', or 'corner_radius'. Use format_text for text.") }
+    ed.about(spot)
+}
+
+priv fn not_round() -> office_files.Error { error("'corner_radius' works on rounded rectangles. Set 'geometry' to 'roundRect' too.") }
+
+fn Editor.set_position(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let to = Move { x: a.number("x")?, y: a.number("y")?, width: a.size("width")?, height: a.size("height")? }
+    let rotation = a.number("rotation")?
+    let flips = [a.flag("flip_horizontal")?, a.flag("flip_vertical")?]
+    if to.is_empty() && rotation.is_none() && flips[0].is_none() && flips[1].is_none() { fail error("Give at least one of x, y, width, height, or rotation.") }
+    // Turning needs a position to turn around, which a placeholder may only inherit.
+    ed.resize(spot, to)?
+    if rotation.is_some() || flips[0].is_some() || flips[1].is_some() {
+        ed.change(spot) { mut x, shape =>
+            try {
+                let xfrm = xfrm_of(mut x, shape)?
+                if rotation is .Some(angle) { turn(mut x, xfrm, angle) }
+                flip(mut x, xfrm, flips)
+            }
+        }?
+    }
+    if to.width.is_some() || to.height.is_some() { ed.refit(spot) }
+    ed.placed(spot)?
+}
+
+/// Adds a finished shape, then its name, description, and `ref`.
+fn Editor.add_named(mut ed: Editor, part: str, xml: str, mut a: Args) -> Spot fails { office_files.Error } {
+    let name = a.text("name")?
+    let about = a.text("alt_text")?
+    let spot = ed.add_shape_xml(part, xml)?
+    if properties_of(ed.deck.package.trees[spot.tree], spot.node) is .Some(own) {
+        if name is .Some(text) { ed.deck.package.trees[spot.tree].set_attr(own, "name", text) }
+        if about is .Some(text) { ed.deck.package.trees[spot.tree].set_attr(own, "descr", text) }
+    }
+    ed.remember(mut a, Named { part: part.clone(), shape: .Some(spot.id.clone()) })?
+    spot
+}
+
+fn Editor.add_text_box(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slide = ed.slide(map, mut a)?
+    let place = Placement.read(mut a)?
+    let rect = drawing.Rect.new(place.x, place.y, place.width, place.height ?? 30.0)
+    let tree = ed.tree_at(slide.part)?
+    let id = ed.free_number(tree)?
+    let fit = if place.height.is_some() { "" } else { "<a:spAutoFit/>" }
+    let spot = ed.add_named(slide.part, "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Text $id\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>${frame_xml(rect)}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\" rtlCol=\"0\">$fit</a:bodyPr><a:lstStyle/><a:p/></p:txBody></p:sp>", mut a)?
+    let _ = ed.paint(spot, map, mut a, files)?
+    ed.fill_new(spot, .Some(need(map, a.see("text"))?), mut a)?
+    ed.placed(spot)?
+}
+
+/// The text of a shape that was just added.
+fn Editor.fill_new(mut ed: Editor, spot: Spot, value: Option<view std.json.Value>, mut a: Args) fails { office_files.Error } {
+    let settings = BoxFormat.read(mut a)?
+    if value is .Some(own) {
+        let text = ed.read_words(spot.part, own, mut a)?
+        ed.write_words(spot, text, settings)?
+    } else {
+        // Read them anyway, so that a typing mistake is reported.
+        let _ = RunFormat.read(mut a)?
+        let _ = ParagraphFormat.read(mut a)?
+        ed.refit(spot)
+    }
+}
+
+fn Editor.add_shape(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slide = ed.slide(map, mut a)?
+    let kind = preset_name(a.text("geometry")? ?? "rect")?
+    let place = Placement.read(mut a)?
+    let height = place.height ?? fail missing_length("height")
+    let tree = ed.tree_at(slide.part)?
+    let id = ed.free_number(tree)?
+    // Text on a shape without a fill needs the text color of the page, not the one for dark fills.
+    let is_bare = if given(map, "fill") is .Some(fill) { (fill.as_str() ?? "") == "none" } else { false }
+    let text = if is_bare { "tx1" } else { "lt1" }
+    let rect = drawing.Rect.new(place.x, place.y, place.width, height)
+    let spot = ed.add_named(slide.part, "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${frame_xml(rect)}<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr><p:style><a:lnRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:lnRef><a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:fillRef><a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"$text\"/></a:fontRef></p:style><p:txBody><a:bodyPr rtlCol=\"0\" anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody></p:sp>", mut a)?
+    let _ = ed.paint(spot, map, mut a, files)?
+    ed.fill_new(spot, given(map, a.see("text")), mut a)?
+    if !a.has("color") { ed.use_dark_text(spot)? }
+    ed.placed(spot)?
+}
+
+/// Light text on a light fill can't be read, so such a shape gets the text color of the page.
+fn Editor.use_dark_text(mut ed: Editor, spot: Spot) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    // Without words there is no color to compare, and nothing to draw for.
+    if ed.deck.package.trees[spot.tree].child(spot.node, "txBody") is .Some(body) { if ed.deck.package.trees[spot.tree].all_text(body).trim().is_empty() { return } }
+    let look = color_key(ed.deck.package.trees[spot.tree], spot)
+    let name = ed.batch.colors.get_cloned(look) ?? ed.readable_color(spot)?
+    if name != "" { ed.set_font_color(spot, name)? }
+    if look != "" { ed.batch.colors.insert(move look, name) }
+}
+
+/// What the colors of a new shape come from. Empty when its words have colors of their own.
+fn color_key(x: office_files.Xml, spot: Spot) -> str {
+    let out = "${spot.part}\n"
+    for part in x.elements(spot.node) {
+        if x.is(part, "style") { out.push(x.outer(part)) }
+        if x.is(part, "spPr") { for own in x.elements(part) { if x.local(own).ends_with("Fill") { out.push(x.outer(own)) } } }
+        if x.is(part, "txBody") {
+            let text = x.outer(part)
+            for mark in ["Fill", "hlinkClick", "lvl="] { if text.contains(mark) { return "" } }
+        }
+    }
+    out
+}
+
+/// The font color with which the words of a shape can be read. Empty for the one that it has.
+fn Editor.readable_color(mut ed: Editor, spot: Spot) -> str needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let own = ed.drawn_box(spot)? ?? fail hidden_shape(spot.id)
+    let .Some(fill) = own.fill else { return "" }
+    let .Some(color) = text_color(own) else { return "" }
+    if slide_files.contrast(fill, color) >= 3.0 { return "" }
+    ed.set_font_color(spot, "tx1")?
+    // On a dark page the text color is light as well.
+    if ed.drawn_box(spot)? is .Some(turned) { if text_color(turned) is .Some(now) { if slide_files.contrast(fill, now) >= slide_files.contrast(fill, color) { return "tx1" } } }
+    "lt1"
+}
+
+priv fn text_color(own: slide_layout.ShapeBox) -> Option<drawing.Color> { if own.text is .Some(fit) { fit.color } else { .None } }
+
+fn Editor.set_font_color(mut ed: Editor, spot: Spot, name: str) fails { office_files.Error } {
+    ed.change(spot) { mut x, shape => { if x.path(shape, ["style", "fontRef", "schemeClr"]) is .Some(e) { x.set_attr(e, "val", name) }
+        .Ok(()) } }?
+}
+
+/// The number that a shape gives the connection point in the middle of a side: top, left, bottom, right. None when the shape
+/// has its points elsewhere, so that PowerPoint does not lead the line another way.
+fn connection_site(x: office_files.Xml, shape: office_files.NodeId, side: u64) -> Option<u64> {
+    if x.is(shape, "graphicFrame") { return .Some(side) }
+    if !x.is(shape, "sp") && !x.is(shape, "pic") || has_path(x, shape, ["spPr", "custGeom"]) { return .None }
+    let kind = if x.path(shape, ["spPr", "prstGeom"]) is .Some(own) { x.attr(own, "prst") ?? "" } else { "rect" }
+    if is_one_of(kind, [
+        "rect", "roundRect", "diamond", "plus", "flowChartProcess", "flowChartDecision", "flowChartAlternateProcess", "flowChartTerminator",
+        "flowChartPredefinedProcess",
+    ]) { return .Some(side) }
+    // Circles also have points at the corners.
+    if kind == "ellipse" || kind == "flowChartConnector" { .Some(side * 2) } else { .None }
+}
+
+fn middle_of(r: drawing.Rect) -> drawing.Point { drawing.Point.at(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// An end of a new line: the shape that it leads to, or None for a point.
+struct LineEnd { shape: str, x: str, y: str, held: Option<Spot> = .None, bounds: drawing.Rect = drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, at: drawing.Point = drawing.Point { x: 0.0, y: 0.0 }, side: u64 = 0 }
+
+fn LineEnd.glue(e: LineEnd, x: office_files.Xml, name: str) -> str {
+    let .Some(spot) = e.held else { return "" }
+    if spot.id.contains("#") { return "" }
+    if connection_site(x, spot.node, e.side) is .Some(site) { "<a:$name id=\"${quoted(spot.id)}\" idx=\"$site\"/>" } else { "" }
+}
+
+fn Editor.add_line(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slide = ed.slide(map, mut a)?
+    let style = a.choice("style", ["straight", "elbow", "curved"])? ?? "straight"
+    let ends = [LineEnd { shape: "from_shape", x: "x1", y: "y1" }, LineEnd { shape: "to_shape", x: "x2", y: "y2" }]
+    for i in 0..2 {
+        let .Some(value) = given(map, a.see(ends[i].shape)) else { continue }
+        let spot = ed.shape_at(map, mut a, value)?
+        if spot.part != slide.part { fail error("'${ends[i].shape}' is on another slide.") }
+        ends[i].bounds = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).bounds()
+        ends[i].held = .Some(spot)
+    }
+    for i in 0..2 {
+        if ends[i].held.is_none() {
+            let missing = "Give '${ends[i].x}' and '${ends[i].y}', or '${ends[i].shape}'."
+            ends[i].at = drawing.Point.at(a.number(ends[i].x)? ?? fail error(missing), a.number(ends[i].y)? ?? fail error(missing))
+            continue
+        }
+        let r = ends[i].bounds
+        let toward = if ends[1 - i].held.is_some() { middle_of(ends[1 - i].bounds) } else { drawing.Point.at(a.number(ends[1 - i].x)? ?? 0.0, a.number(ends[1 - i].y)? ?? 0.0) }
+        let own = middle_of(r)
+        // Leave from the side that faces the other end. Sides count from the top, counterclockwise.
+        let is_sideways = std.f64.abs(toward.x - own.x) * std.f64.max(r.h, 1.0) >= std.f64.abs(toward.y - own.y) * std.f64.max(r.w, 1.0)
+        let (point, side) = if is_sideways { if toward.x >= own.x { (drawing.Point.at(r.x + r.w, own.y), 3u64) } else { (drawing.Point.at(r.x, own.y), 1u64) } }
+            else if toward.y >= own.y { (drawing.Point.at(own.x, r.y + r.h), 2u64) } else { (drawing.Point.at(own.x, r.y), 0u64) }
+        ends[i].at = point
+        ends[i].side = side
+    }
+    let (from, to) = (ends[0].at, ends[1].at)
+    let rect = drawing.Rect.new(std.f64.min(from.x, to.x), std.f64.min(from.y, to.y), std.f64.abs(to.x - from.x), std.f64.abs(to.y - from.y))
+    let (goes_right, goes_down) = (to.x >= from.x, to.y >= from.y)
+    let is_upright = style != "straight" && (if ends[0].held.is_some() { ends[0].side % 2 == 0 } else { rect.h > rect.w })
+    let turned = ""
+    if is_upright {
+        // Bent lines leave sideways, so one that leaves downward is turned a quarter.
+        let own = middle_of(rect)
+        turned = if goes_right { if goes_down { " rot=\"5400000\" flipV=\"1\"" } else { " rot=\"16200000\"" } } else if goes_down { " rot=\"5400000\"" } else { " rot=\"16200000\" flipV=\"1\"" }
+        rect = drawing.Rect.new(own.x - rect.h / 2.0, own.y - rect.w / 2.0, rect.h, rect.w)
+    } else {
+        if !goes_right { turned.push(" flipH=\"1\"") }
+        if !goes_down { turned.push(" flipV=\"1\"") }
+    }
+    let kind = match style { "elbow" => "bentConnector3", "curved" => "curvedConnector3", _ => "line" }
+    let tree = ed.tree_at(slide.part)?
+    let glue = "${ends[0].glue(ed.deck.package.trees[tree], "stCxn")}${ends[1].glue(ed.deck.package.trees[tree], "endCxn")}"
+    let id = ed.free_number(tree)?
+    let spot = ed.add_named(slide.part, "<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"$id\" name=\"Line $id\"/><p:cNvCxnSpPr>$glue</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm$turned${frame_xml(rect)["<a:xfrm".len()..]}<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom><a:ln w=\"19050\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></p:spPr></p:cxnSp>", mut a)?
+    let format = LineFormat.fields(mut a)?
+    ed.change(spot) { mut x, shape =>
+        try {
+            let own = look_of(mut x, shape)?
+            let ln = x.ensure_after(own, "a:ln", BEFORE_LINE)
+            format.write(mut x, ln)?
+        }
+    }?
+    ed.placed(spot)?
+}
+
+/// Where a new picture goes.
+struct PictureSpot { rect: drawing.Rect, role: str = "", old: Option<Spot> = .None }
+
+/// The placeholder that a picture fills.
+fn Editor.picture_holder(mut ed: Editor, part: str, name: str) -> PictureSpot needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let own = name.clone()
+    if ed.batch.names.get_cloned(name) is .Some(named) { if named.shape is .Some(id) { own = id.clone() } }
+    let spot = ed.spot(part, ed.id_now(part, own))?
+    ed.own_ids(mut spot)?
+    let role: Option<office_files.NodeId> = ed.deck.package.trees[spot.tree].path(spot.node, ["nvSpPr", "nvPr", "ph"])
+    let .Some(ph) = role else { fail error("The shape '${spot.id}' is not a placeholder.") }
+    let rect = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).rect
+    PictureSpot { rect, role: ed.deck.package.trees[spot.tree].outer(ph), old: .Some(spot) }
+}
+
+/// The place that an operation gives a picture or a video, or the middle of the slide.
+fn Editor.free_place(ed: Editor, mut a: Args, size: PixelSize) -> drawing.Rect fails { office_files.Error } {
+    let page = ed.deck.size()
+    let (width, height) = (a.size("width")?, a.size("height")?)
+    let ratio = size.w / size.h
+    let (w, h) = (size.w * 0.75, size.h * 0.75)
+    if width is .Some(own) {
+        w = own
+        h = height ?? own / ratio
+    } else if height is .Some(own) {
+        w = own * ratio
+        h = own
+    } else {
+        let scale = std.f64.min(std.f64.min(page.w * 0.8 / w, page.h * 0.8 / h), 1.0)
+        w *= scale
+        h *= scale
+    }
+    drawing.Rect.new(a.number("x")? ?? (page.w - w) / 2.0, a.number("y")? ?? (page.h - h) / 2.0, w, h)
+}
+
+fn Editor.add_picture(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slide = ed.slide(map, mut a)?
+    let picture = ed.store_picture(mut a, files)?
+    let link = ed.deck.package.relate(slide.part, "image", .Part(picture.part))?
+    let wanted = a.choice("fit", ["contain", "cover", "stretch"])?
+    let place: Option<PictureSpot> = .None
+    if given(map, a.see("placeholder")) is .Some(value) {
+        let name: str = match value { .Number { value: number } => number.text.clone(), .Str { value: text } => text.clone(), _ => "" }
+        place = .Some(ed.picture_holder(slide.part, name)?)
+    }
+    let own = place ?? PictureSpot { rect: ed.free_place(mut a, picture.size)? }
+    // After the placeholder was found, as that gives shapes that share a number new ones.
+    let tree = ed.tree_at(slide.part)?
+    let id = ed.free_number(tree)?
+    // A placeholder is filled from edge to edge. Elsewhere the whole picture shows if nothing else is said.
+    let fit = wanted ?? if own.old.is_some() { "cover" } else { "contain" }
+    let crop = "<a:srcRect/>"
+    let rect = own.rect
+    if fit == "cover" { crop = cover(picture.size, rect) ?? crop } else if fit == "contain" {
+        let scale = std.f64.min(rect.w / picture.size.w, rect.h / picture.size.h)
+        let (w, h) = (picture.size.w * scale, picture.size.h * scale)
+        rect = drawing.Rect.new(rect.x + (rect.w - w) / 2.0, rect.y + (rect.h - h) / 2.0, w, h)
+    }
+    if own.old is .Some(old) { ed.remove_shape(old)? }
+    let spot = ed.add_named(slide.part, "<p:pic><p:nvPicPr><p:cNvPr id=\"$id\" name=\"Picture $id\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>${own.role}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"${quoted(link)}\"/>$crop<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${frame_xml(rect)}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", mut a)?
+    ed.placed(spot)?
+}
+
+fn Editor.replace_picture(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    if !ed.deck.package.trees[spot.tree].is(spot.node, "pic") { fail error("This shape is not a picture. Use add_picture.") }
+    let links = links_in(ed.deck.package.trees[spot.tree], spot.node)
+    let picture = ed.store_picture(mut a, files)?
+    let link = ed.deck.package.relate(spot.part, "image", .Part(picture.part))?
+    let rect = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).rect
+    let crop = cover(picture.size, rect)
+    ed.change(spot) { mut x, shape =>
+        try {
+            let fill = x.child(shape, "blipFill") ?? fail error("The picture has no image.")
+            let blip = x.ensure_after(fill, "a:blip", [])
+            show_picture(mut x, blip, link)
+            x.remove_all(fill, ["srcRect"])
+            if crop is .Some(xml) {
+                let e = x.fragment(xml)?
+                x.insert_after_tags(fill, e, ["blip"])
+            }
+        }
+    }?
+    ed.drop_links(spot.part, links)?
+    ed.placed(spot)?
+}
+
+/// Points a `blip` at another picture of the deck.
+fn show_picture(mut x: office_files.Xml, blip: office_files.NodeId, link: str) {
+    for own in x.attrs(blip) { if own.name.ends_with(":link") || own.name.ends_with(":embed") { x.remove_attr(blip, own.name) } }
+    x.set_attr(blip, "r:embed", link)
+    // An SVG version of the old picture would be shown instead of the new one.
+    x.remove_all(blip, ["extLst"])
+}
+
+/// The outermost block with versions of a shape that a node is in, at or below `top`.
+fn version_block(x: office_files.Xml, top: office_files.NodeId, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let out: Option<office_files.NodeId> = .None
+    let next: Option<office_files.NodeId> = .Some(node)
+    while next is .Some(e) {
+        if x.is(e, "AlternateContent") { out = .Some(e) }
+        next = if e == top { .None } else { x.parent(e) }
+    }
+    out
+}
+
+/// Gives the shapes in a copy numbers of their own, from `next` on. Versions of one shape share a number. Adds the first new
+/// number for each old one to `numbers`.
+fn renumber(mut x: office_files.Xml, top: office_files.NodeId, mut next: u64, mut numbers: std.BTreeMap<str, str>) {
+    let last: Option<office_files.NodeId> = .None
+    let shared: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for e in tagged(x, top, "cNvPr") {
+        let block = version_block(x, top, e)
+        if block.is_none() || block != last { shared = std.BTreeMap.new() }
+        last = block
+        let old = x.attr(e, "id") ?? ""
+        let new = shared.get_cloned(old) ?? ""
+        if new == "" {
+            new = "$next"
+            next = std.num.min(next + 1, 4294967295)
+            let _ = shared.insert(old.clone(), new.clone())
+        }
+        if !numbers.contains(old) { let _ = numbers.insert(old, new.clone()) }
+        x.set_attr(e, "id", new)
+    }
+}
+
+/// Attaches copied lines to the copies of their shapes, and to nothing else.
+fn reconnect(mut x: office_files.Xml, top: office_files.NodeId, numbers: std.BTreeMap<str, str>) {
+    for line in tagged(x, top, "cNvCxnSpPr") {
+        for e in x.elements(line) {
+            if !x.is(e, "stCxn") && !x.is(e, "endCxn") { continue }
+            if numbers.get_cloned(x.attr(e, "id") ?? "") is .Some(new) { x.set_attr(e, "id", new) } else { x.detach(e) }
+        }
+    }
+}
+
+fn Editor.duplicate_shape(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let now = ed.placed_of(spot)? ?? fail hidden_shape(spot.id)
+    let tree = ed.edited(spot.part)?
+    let is_inside = !groups_above(ed.deck.package.trees[tree], spot.node).is_empty()
+    let next = ed.free_number(tree)?
+    let copy = ed.deck.package.trees[tree].clone_subtree(spot.node)?
+    ed.copy_charts(spot.part, tree, copy)?
+    // A second title or body would fight over the same place in the layout.
+    ed.detach_all(spot.part, tree, copy)?
+    let numbers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    renumber(mut ed.deck.package.trees[tree], copy, mut next, mut numbers)
+    // Lines connect the copies that they were copied with, not the shapes left behind.
+    reconnect(mut ed.deck.package.trees[tree], copy, numbers)
+    let made = ed.add_top(spot.part, copy)?
+    ed.copy_motion(spot.part, numbers)?
+    ed.remember(mut a, Named { part: spot.part.clone(), shape: .Some(made.id.clone()) })?
+    let rect = drawing.Rect.new(a.number("x")? ?? now.rect.x + 12.0, a.number("y")? ?? now.rect.y + 12.0, now.rect.w, now.rect.h)
+    ed.change(made) { mut x, shape =>
+        try {
+            let xfrm = xfrm_of(mut x, shape)?
+            write_rect(mut x, xfrm, rect)
+            // The copy is outside of the groups that the shape is in, so it takes over their turn.
+            if is_inside {
+                turn(mut x, xfrm, now.rotation)
+                flip(mut x, xfrm, [.Some(now.flip.across), .Some(now.flip.down)])
+            }
+        }
+    }?
+    ed.placed(made)?
+}
+
+/// Takes a shape off its slide with its links and animations.
+fn Editor.remove_shape(mut ed: Editor, spot: Spot) fails { office_files.Error } {
+    let own = spot.clone()
+    ed.own_ids(mut own)?
+    let tree = ed.edited(own.part)?
+    let node = whole(ed.deck.package.trees[tree], own.node)
+    let links = links_in(ed.deck.package.trees[tree], node)
+    let gone = shape_numbers(ed.deck.package.trees[tree], node)
+    ed.deck.package.trees[tree].detach(node)
+    ed.leave_lines(tree, mut gone)
+    ed.drop_steps(own.part, gone)?
+    ed.drop_links(own.part, links)?
+}
+
+/// Takes lines off shapes that are gone. Leaves only those numbers in `gone` that no other shape has.
+fn Editor.leave_lines(mut ed: Editor, tree: u64, mut gone: Vec<str>) {
+    let left: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in shape_numbers(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root()) { let _ = left.insert(id.clone()) }
+    let really: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in gone { if !left.contains(id) { really.insert(id.clone()) } }
+    gone = really.to_vec_cloned()
+    if gone.is_empty() { return }
+    for line in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "cNvCxnSpPr") {
+        for e in ed.deck.package.trees[tree].elements(line) {
+            if !ed.deck.package.trees[tree].is(e, "stCxn") && !ed.deck.package.trees[tree].is(e, "endCxn") { continue }
+            if really.contains(ed.deck.package.trees[tree].attr(e, "id") ?? "") { ed.deck.package.trees[tree].detach(e) }
+        }
+    }
+}
+
+fn Editor.delete_shape(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let found = ed.named_shapes(map, mut a)?
+    if found.is_empty() { fail error("'shapes' is empty.") }
+    let ids: Vec<str> = []
+    for own in found {
+        ids.push(own.id.clone())
+        // Deleting a group already took the shapes in it, and an earlier one may have given this one another number.
+        let tree = ed.tree_at(own.part)?
+        if !ed.deck.package.trees[tree].is_attached(own.node) { continue }
+        ed.remove_shape(Spot { part: own.part.clone(), tree, node: own.node, id: ed.id_now(own.part, own.id) })?
+    }
+    Answer {}.text("slide", ed.slide_id(found[0].part)).with("deleted", texts_value(ids))
+}
+
+/// The shapes that an operation names: those in `shapes`, or the one in `shape`.
+fn Editor.named_shapes(mut ed: Editor, map: std.json.Value, mut a: Args) -> Vec<Spot> fails { office_files.Error } {
+    let out: Vec<Spot> = []
+    if list_in(map, a.see("shapes"))? is .Some(list) {
+        for i in 0..list.len() { out.push(ed.shape_at(map, mut a, item_of(list, i)?)?) }
+        return out
+    }
+    out.push(ed.shape(map, mut a)?)
+    out
+}
+
+fn Editor.set_alt_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let text = a.text("text")?
+    let name = a.text("name")?
+    if text.is_none() && name.is_none() { fail error("Give 'text' (what the shape shows) or 'name'.") }
+    ed.change(spot) { mut x, shape =>
+        try {
+            let own = properties_of(x, shape) ?? fail error("The shape has no name.")
+            if text is .Some(about) { x.set_attr(own, "descr", about) }
+            if name is .Some(called) { x.set_attr(own, "name", called) }
+        }
+    }?
+    ed.about(spot)
+}
+
+/// The first empty placeholder of a kind on a slide that shows.
+fn Editor.empty_placeholder(mut ed: Editor, part: str, kinds: [str]) -> Option<Spot> {
+    let tree = ed.tree_at(part) catch { office_files.Error { .. } => return .None }
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)) else { continue }
+        if !is_one_of(holder.kind, kinds) || !ed.deck.package.trees[tree].is(own.node, "sp") || has_words(ed.deck.package.trees[tree], own.node) { continue }
+        let spot = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
+        let place = ed.plain_place(spot) catch { office_files.Error { .. } => continue }
+        if place.is_some() { return .Some(spot) }
+    }
+    .None
+}
+
+/// Whether the text of a shape has more than blanks.
+fn has_words(x: office_files.Xml, shape: office_files.NodeId) -> bool {
+    if x.child(shape, "txBody") is .Some(body) { for p in x.all(body, "p") { if !words_in(x, p).trim().is_empty() { return true } } }
+    false
+}
+
+/// How a line or an outline looks. What is left out stays as it is.
+struct LineFormat {
+    is_none: bool = false
+    color: Option<str> = .None
+    width: Option<f64> = .None
+    dash: Option<str> = .None
+    start: Option<str> = .None
+    end: Option<str> = .None
+}
+
+priv const ARROWS: [str; 6] = ["none", "triangle", "arrow", "stealth", "diamond", "oval"]
+priv const LINE_FILLS: [str; 4] = ["noFill", "solidFill", "gradFill", "pattFill"]
+priv const LINE_ORDER: [str; 11] = ["noFill", "solidFill", "gradFill", "pattFill", "prstDash", "custDash", "round", "bevel", "miter", "headEnd", "tailEnd"]
+
+/// Reads `line`: "none", a color, or an object.
+fn LineFormat.read(value: std.json.Value) -> LineFormat fails { office_files.Error } {
+    if value.as_str() is .Some(text) {
+        if text == "none" { return LineFormat { is_none: true } }
+        return LineFormat { color: .Some(color_xml(text)?) }
+    }
+    let a = Args.within(value, "'line'")?
+    let out = LineFormat.fields(mut a)?
+    a.finish()?
+    out
+}
+
+fn LineFormat.fields(mut a: Args) -> LineFormat fails { office_files.Error } {
+    let dash = a.choice("dash", ["solid", "dash", "dot", "dash_dot"])?
+    // The operation for lines keeps 'width' free, as a line has no box to size.
+    let width = a.size("thickness")?
+    let out = LineFormat { width, color: a.color("color")?, start: a.choice("start_arrow", ARROWS)?, end: a.choice("end_arrow", ARROWS)? }
+    if dash is .Some(own) { out.dash = .Some(match own { "dot" => "sysDot", "dash_dot" => "dashDot", _ => own }) }
+    out
+}
+
+fn LineFormat.write(f: LineFormat, mut x: office_files.Xml, ln: office_files.NodeId) fails { office_files.Error } {
+    let fill: Option<str> = if f.is_none { .Some("<a:noFill/>") } else if f.color is .Some(color) { .Some(solid_xml(color)) } else { .None }
+    if fill is .Some(xml) {
+        x.remove_all(ln, LINE_FILLS)
+        let e = x.fragment(xml)?
+        x.insert_after_tags(ln, e, [])
+    }
+    if f.width is .Some(width) { x.set_attr(ln, "w", slide_files.to_emu(width)) }
+    if f.dash is .Some(dash) {
+        x.remove_all(ln, ["prstDash", "custDash"])
+        let e = x.element("a:prstDash")
+        x.set_attr(e, "val", dash)
+        x.insert_after_tags(ln, e, LINE_FILLS)
+    }
+    for (name, before, kind) in [("headEnd", 9u64, f.start.clone()), ("tailEnd", 10, f.end.clone())] {
+        if kind is .Some(own) {
+            x.remove_all(ln, [name.clone()])
+            let e = x.element("a:$name")
+            x.set_attr(e, "type", own)
+            x.insert_after_tags(ln, e, LINE_ORDER[..before])
+        }
+    }
+}

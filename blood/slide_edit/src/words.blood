@@ -1,0 +1,742 @@
+/// Text: paragraphs, runs, and their formatting.
+namespace slide_edit
+
+const MAX_TEXT: u64 = 200000
+const MAX_PARAGRAPHS: u64 = 5000
+
+const RUN_CHILDREN: [str; 18] = [
+    "ln", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "effectLst", "effectDag", "highlight", "uLnTx", "uLn",
+    "uFillTx", "uFill", "latin", "ea", "cs", "sym",
+]
+const FILLS: [str; 6] = ["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"]
+const BULLETS: [str; 4] = ["buNone", "buAutoNum", "buChar", "buBlip"]
+const PARAGRAPH_ORDER: [str; 17] = [
+    "lnSpc", "spcBef", "spcAft", "buClrTx", "buClr", "buSzTx", "buSzPct", "buSzPts", "buFontTx", "buFont", "buNone", "buAutoNum", "buChar",
+    "buBlip", "tabLst", "defRPr", "extLst",
+]
+const FITS: [str; 3] = ["noAutofit", "normAutofit", "spAutoFit"]
+
+/// The place of a name in a list, or 0.
+fn place_in(names: [str], name: str) -> u64 {
+    for i in 0..names.len { if names[i] == name { return i } }
+    0
+}
+
+/// A number without decimals.
+fn whole_text(v: f64) -> str { "${std.f64.round_ties_even(std.f64.clamp(if drawing.is_finite(v) { v } else { 0.0 }, -1e15, 1e15)).to_i64()}" }
+
+/// Character formatting. Fields left out stay as they are. Colors are XML, see [[color_xml]].
+struct RunFormat {
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    underline: Option<bool> = .None
+    strike: Option<bool> = .None
+    size: Option<f64> = .None
+    color: Option<str> = .None
+    /// Empty takes the highlight away.
+    highlight: Option<str> = .None
+    font: Option<str> = .None
+    baseline: Option<i64> = .None
+    link: Option<str> = .None
+    /// The link as the file writes it. Empty takes a link away.
+    resolved: Option<str> = .None
+}
+
+fn RunFormat.read(mut a: Args) -> RunFormat fails { office_files.Error } {
+    let out = RunFormat {}
+    out.size = a.number("size")?
+    if out.size is .Some(s) { if !(s >= 1.0 && s <= 4000.0) { fail error("'size' must be between 1 and 4000 points.") } }
+    if a.choice("script", ["super", "sub", "normal"])? is .Some(script) {
+        out.baseline = .Some(if script == "super" { 30000 } else if script == "sub" { -25000 } else { 0 })
+    }
+    if a.text("highlight")? is .Some(text) { out.highlight = if text == "none" { .Some("") } else { a.color("highlight")? } }
+    out.bold = a.flag("bold")?
+    out.italic = a.flag("italic")?
+    out.underline = a.flag("underline")?
+    out.strike = a.flag("strike")?
+    out.color = a.color("color")?
+    out.font = a.text("font")?
+    if a.text("link")? is .Some(link) { out.link = .Some(link.trim()) }
+    out
+}
+
+fn RunFormat.is_empty(f: RunFormat) -> bool {
+    f.bold.is_none() && f.italic.is_none() && f.underline.is_none() && f.strike.is_none() && f.size.is_none() && f.color.is_none()
+        && f.highlight.is_none() && f.font.is_none() && f.baseline.is_none() && f.link.is_none()
+}
+
+/// The first of two that is there.
+fn first_of<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a.is_some() { a.clone() } else { b.clone() } }
+
+/// Fields that are set here win over `base`.
+fn RunFormat.over(own: RunFormat, base: RunFormat) -> RunFormat {
+    RunFormat {
+        bold: first_of(own.bold, base.bold), italic: first_of(own.italic, base.italic), underline: first_of(own.underline, base.underline),
+        strike: first_of(own.strike, base.strike), size: first_of(own.size, base.size), color: first_of(own.color, base.color),
+        highlight: first_of(own.highlight, base.highlight), font: first_of(own.font, base.font),
+        baseline: first_of(own.baseline, base.baseline), link: first_of(own.link, base.link), resolved: first_of(own.resolved, base.resolved),
+    }
+}
+
+/// Writes the formatting into the properties of a run.
+fn RunFormat.write(f: RunFormat, mut x: office_files.Xml, own: office_files.NodeId) fails { office_files.Error } {
+    if f.bold is .Some(on) { x.set_attr(own, "b", if on { "1" } else { "0" }) }
+    if f.italic is .Some(on) { x.set_attr(own, "i", if on { "1" } else { "0" }) }
+    if f.underline is .Some(on) { x.set_attr(own, "u", if on { "sng" } else { "none" }) }
+    if f.strike is .Some(on) { x.set_attr(own, "strike", if on { "sngStrike" } else { "noStrike" }) }
+    if f.size is .Some(size) { x.set_attr(own, "sz", whole_text(size * 100.0)) }
+    if f.baseline is .Some(baseline) { x.set_attr(own, "baseline", "$baseline") }
+    if f.color is .Some(color) {
+        x.remove_all(own, FILLS)
+        let fill = x.fragment("<a:solidFill>$color</a:solidFill>")?
+        x.insert_after_tags(own, fill, ["ln"])
+    }
+    if f.highlight is .Some(color) {
+        x.remove_all(own, ["highlight"])
+        if color != "" {
+            let mark = x.fragment("<a:highlight>$color</a:highlight>")?
+            x.insert_after_tags(own, mark, RUN_CHILDREN[..9])
+        }
+    }
+    if f.font is .Some(name) {
+        let font = if name == "heading" { "+mj-lt" } else if name == "body" { "+mn-lt" } else { name.clone() }
+        for (tag, before) in [("latin", 14u64), ("cs", 16)] {
+            x.remove_all(own, [tag.clone()])
+            if tag == "latin" || !font.starts_with("+") {
+                let e = x.element("a:$tag")
+                x.set_attr(e, "typeface", font)
+                x.insert_after_tags(own, e, RUN_CHILDREN[..before])
+            }
+        }
+    }
+    if f.resolved is .Some(link) {
+        x.remove_all(own, ["hlinkClick"])
+        if link != "" {
+            let e = x.fragment(link)?
+            x.insert_after_tags(own, e, RUN_CHILDREN)
+        }
+    }
+}
+
+@derive(Eq)
+enum Mark { None, Dot, Character(str), Number(str) }
+
+/// Paragraph formatting. Fields left out stay as they are.
+struct ParagraphFormat {
+    align: Option<str> = .None
+    level: Option<u64> = .None
+    bullet: Option<Mark> = .None
+    line_spacing: Option<f64> = .None
+    space_before: Option<f64> = .None
+    space_after: Option<f64> = .None
+}
+
+fn read_mark(v: std.json.Value) -> Mark fails { office_files.Error } {
+    if v.as_bool() is .Some(on) { return if on { .Dot } else { .None } }
+    let .Some(text) = v.as_str() else { fail error("'bullet' must be true, false, or text.") }
+    match text {
+        "none" => .None
+        "number" => .Number("arabicPeriod")
+        "letter" => .Number("alphaLcPeriod")
+        "roman" => .Number("romanUcPeriod")
+        _ => {
+            if text == "" || count_chars(text) > 2 { fail error("'bullet' must be true, false, 'number', 'letter', 'roman', or one character.") }
+            .Character(text)
+        }
+    }
+}
+
+fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+fn ParagraphFormat.read(mut a: Args) -> ParagraphFormat fails { office_files.Error } {
+    let out = ParagraphFormat {}
+    if a.choice("align", ["left", "center", "right", "justify"])? is .Some(align) {
+        out.align = .Some(match align { "center" => "ctr", "right" => "r", "justify" => "just", _ => "l" })
+    }
+    out.level = a.count("level")?
+    if out.level is .Some(level) { if level < 1 || level > 9 { fail error("'level' must be between 1 and 9.") } }
+    if given(a.map, a.see("bullet")) is .Some(v) { out.bullet = .Some(read_mark(v)?) }
+    out.line_spacing = a.size("line_spacing")?
+    if out.line_spacing is .Some(s) { if !(s >= 0.1 && s <= 10.0) { fail error("'line_spacing' counts lines, such as 1.2.") } }
+    out.space_before = a.size("space_before")?
+    out.space_after = a.size("space_after")?
+    out
+}
+
+fn ParagraphFormat.is_empty(f: ParagraphFormat) -> bool {
+    f.align.is_none() && f.level.is_none() && f.bullet.is_none() && f.line_spacing.is_none() && f.space_before.is_none() && f.space_after.is_none()
+}
+
+fn ParagraphFormat.over(own: ParagraphFormat, base: ParagraphFormat) -> ParagraphFormat {
+    ParagraphFormat {
+        align: first_of(own.align, base.align), level: first_of(own.level, base.level), bullet: first_of(own.bullet, base.bullet),
+        line_spacing: first_of(own.line_spacing, base.line_spacing), space_before: first_of(own.space_before, base.space_before),
+        space_after: first_of(own.space_after, base.space_after),
+    }
+}
+
+/// Puts a setting of a paragraph in its place, over the one that is there.
+fn put_setting(mut x: office_files.Xml, own: office_files.NodeId, tag: str, xml: str) fails { office_files.Error } {
+    x.remove_all(own, [tag.clone()])
+    let e = x.fragment(xml)?
+    x.insert_after_tags(own, e, PARAGRAPH_ORDER[..place_in(PARAGRAPH_ORDER, tag)])
+}
+
+/// Writes the formatting into a paragraph.
+fn ParagraphFormat.write(f: ParagraphFormat, mut x: office_files.Xml, p: office_files.NodeId) fails { office_files.Error } {
+    if f.is_empty() { return }
+    let own = x.ensure_after(p, "a:pPr", [])
+    if f.align is .Some(align) { x.set_attr(own, "algn", align) }
+    if f.level is .Some(level) {
+        // Own margins would override those of the level.
+        for name in ["marL", "indent"] { x.remove_attr(own, name) }
+        if level == 1 { x.remove_attr(own, "lvl") } else { x.set_attr(own, "lvl", "${level - 1}") }
+    }
+    if f.line_spacing is .Some(v) { put_setting(mut x, own, "lnSpc", "<a:lnSpc><a:spcPct val=\"${whole_text(v * 100000.0)}\"/></a:lnSpc>")? }
+    if f.space_before is .Some(v) { put_setting(mut x, own, "spcBef", "<a:spcBef><a:spcPts val=\"${whole_text(v * 100.0)}\"/></a:spcBef>")? }
+    if f.space_after is .Some(v) { put_setting(mut x, own, "spcAft", "<a:spcAft><a:spcPts val=\"${whole_text(v * 100.0)}\"/></a:spcAft>")? }
+    let .Some(mark) = f.bullet else { return }
+    x.remove_all(own, BULLETS)
+    let bullet = x.element(match mark { .None => "a:buNone", .Dot | .Character(_) => "a:buChar", .Number(_) => "a:buAutoNum" })
+    match mark {
+        .None => {
+            x.set_attr(own, "marL", "0")
+            x.set_attr(own, "indent", "0")
+        }
+        .Dot => x.set_attr(bullet, "char", "•")
+        .Character(c) => x.set_attr(bullet, "char", c)
+        .Number(kind) => x.set_attr(bullet, "type", kind)
+    }
+    if mark != .None {
+        x.remove_all(own, ["buFontTx", "buFont"])
+        put_setting(mut x, own, "buFont", "<a:buFont typeface=\"${if mark is .Number(_) { "+mj-lt" } else { "Arial" }}\"/>")?
+        // A bullet needs room to hang in.
+        if !((x.number(own, "indent") ?? 0.0) < 0.0) {
+            let level = std.f64.clamp(x.number(own, "lvl") ?? 0.0, 0.0, 1000.0).to_u64()
+            x.set_attr(own, "marL", "${285750 + level * 342900}")
+            x.set_attr(own, "indent", "-285750")
+        }
+    }
+    x.insert_after_tags(own, bullet, PARAGRAPH_ORDER[..place_in(PARAGRAPH_ORDER, "buNone")])
+}
+
+struct NewPiece { text: str, format: RunFormat }
+
+struct NewParagraph { pieces: Vec<NewPiece> = [], format: ParagraphFormat = ParagraphFormat {} }
+
+/// Adds one paragraph for each line of a text.
+fn push_lines(mut out: Vec<NewParagraph>, text: str, run: RunFormat, format: ParagraphFormat) {
+    for line in text.replace("\r\n", "\n").split("\n") {
+        out.push(NewParagraph { pieces: [NewPiece { text: "$line", format: run.clone() }], format: format.clone() })
+    }
+}
+
+/// Reads `text`: a string with one paragraph for each line, or a list of paragraphs.
+fn read_text(value: std.json.Value) -> Vec<NewParagraph> fails { office_files.Error } {
+    let out: Vec<NewParagraph> = []
+    if value.as_str() is .Some(text) { push_lines(mut out, text, RunFormat {}, ParagraphFormat {}) } else if value.is_array() {
+        for i in 0..value.len() {
+            let item = item_of(value, i)?
+            if item.as_str() is .Some(text) {
+                push_lines(mut out, text, RunFormat {}, ParagraphFormat {})
+                continue
+            }
+            out.append_move(read_paragraph(item, i + 1)?)
+        }
+    } else {
+        fail error("'text' must be a string or a list of paragraphs such as {\"text\": \"…\", \"level\": 2}.")
+    }
+    let length: u64 = 0
+    for i in 0..out.len() { for j in 0..out[i].pieces.len() { length += out[i].pieces[j].text.len() } }
+    if length > MAX_TEXT || out.len() > MAX_PARAGRAPHS { fail error("The text is too long for one shape.") }
+    if out.is_empty() { push_lines(mut out, "", RunFormat {}, ParagraphFormat {}) }
+    out
+}
+
+/// Reads one item of a list of paragraphs, which can have several lines.
+fn read_paragraph(item: std.json.Value, number: u64) -> Vec<NewParagraph> fails { office_files.Error } {
+    let out: Vec<NewParagraph> = []
+    let a = Args.within(item, "Paragraph $number")?
+    let run = RunFormat.read(mut a)?
+    let format = ParagraphFormat.read(mut a)?
+    let text = a.text("text")?
+    let runs = list_in(item, a.see("runs"))?
+    if text is .Some(own) && runs.is_none() { push_lines(mut out, own, run, format) } else if runs is .Some(list) && text.is_none() {
+        let p = NewParagraph { format }
+        for j in 0..list.len() {
+            let b = Args.within(item_of(list, j)?, "Each run")?
+            let words = b.need_text("text")?
+            p.pieces.push(NewPiece { text: words, format: RunFormat.read(mut b)?.over(run) })
+            b.finish()?
+        }
+        out.push(p)
+    } else { fail error("Each paragraph needs either 'text' or 'runs'.") }
+    a.finish()?
+    out
+}
+
+/// Applies formatting that covers all of a text, under what each paragraph sets itself.
+fn put_defaults(mut text: Vec<NewParagraph>, run: RunFormat, format: ParagraphFormat) {
+    for p in mut text {
+        p.format = p.format.over(format)
+        for piece in mut p.pieces { piece.format = piece.format.over(run) }
+    }
+}
+
+/// How an old paragraph looked: its level from 1, and its settings, which are not in the tree anymore.
+@derive(Copy)
+struct OldLook { level: u64, paragraph: Option<office_files.NodeId>, run: Option<office_files.NodeId> }
+
+fn old_look(mut x: office_files.Xml, p: office_files.NodeId) -> OldLook {
+    let run: Option<office_files.NodeId> = .None
+    for e in x.elements(p) { if run.is_none() && (x.is(e, "r") || x.is(e, "fld")) { run = x.child(e, "rPr") } }
+    if run.is_none() { run = x.child(p, "endParaRPr") }
+    if run is .Some(own) {
+        x.remove_all(own, ["hlinkClick", "hlinkMouseOver"])
+        for name in ["err", "dirty", "smtClean"] { x.remove_attr(own, name) }
+    }
+    let settings = x.child(p, "pPr")
+    let level: u64 = 1
+    if settings is .Some(own) { if x.number(own, "lvl") is .Some(l) { level = std.f64.clamp(l, 0.0, 8.0).to_u64() + 1 } }
+    OldLook { level, paragraph: settings, run }
+}
+
+/// New properties for a run, from those of an old one.
+fn template(mut x: office_files.Xml, look: Option<OldLook>, tag: str) -> office_files.NodeId fails { office_files.Error } {
+    let out: Option<office_files.NodeId> = .None
+    if look is .Some(own) { if own.run is .Some(run) { out = .Some(x.clone_subtree(run)?) } }
+    let e = out ?? x.element("a:$tag")
+    x.rename(e, "a:$tag")
+    if !x.has_attr(e, "lang") { x.set_attr(e, "lang", "en-US") }
+    e
+}
+
+/// Puts new paragraphs into a text body, and keeps the look of those that they replace.
+fn write_text(mut x: office_files.Xml, body: office_files.NodeId, text: Vec<NewParagraph>) fails { office_files.Error } {
+    let old: Vec<OldLook> = []
+    for p in x.all(body, "p") {
+        old.push(old_look(mut x, p))
+        x.detach(p)
+    }
+    for i in 0..text.len() {
+        // Text starts at the level of the first old paragraph unless it names one. The look comes from the old paragraph in
+        // the same place, or else from the last one, at that level.
+        let level = text[i].format.level ?? (if old.is_empty() { 1 } else { old[0].level })
+        let look: Option<OldLook> = .None
+        if i < old.len() { if old[i].level == level { look = .Some(old[i]) } }
+        for j in 0..old.len() { if look.is_none() && old[old.len() - 1 - j].level == level { look = .Some(old[old.len() - 1 - j]) } }
+        let has_level = look.is_some()
+        if look.is_none() && !old.is_empty() { look = .Some(old[0]) }
+        let p = x.element("a:p")
+        if look is .Some(own) { if own.paragraph is .Some(settings) {
+            let copy = x.clone_subtree(settings)?
+            x.append(p, copy)
+        } }
+        let format = text[i].format.clone()
+        if has_level { format.level = .None }
+        format.write(mut x, p)?
+        write_pieces(mut x, p, text[i].pieces, look)?
+        x.append(body, p)
+    }
+}
+
+fn write_pieces(mut x: office_files.Xml, p: office_files.NodeId, pieces: Vec<NewPiece>, look: Option<OldLook>) fails { office_files.Error } {
+    let wrote = false
+    for piece in pieces {
+        let is_next = false
+        for line in piece.text.replace("\u{b}", "\n").split("\n") {
+            let own = template(mut x, look, "rPr")?
+            piece.format.write(mut x, own)?
+            if is_next {
+                let br = x.element("a:br")
+                let copy = x.clone_subtree(own)?
+                x.append(br, copy)
+                x.append(p, br)
+            }
+            is_next = true
+            if line == "" { continue }
+            let run = new_run(mut x, own, line)
+            x.append(p, run)
+            wrote = true
+        }
+    }
+    if wrote { return }
+    let end = template(mut x, look, "endParaRPr")?
+    if !pieces.is_empty() { pieces[0].format.write(mut x, end)? }
+    x.append(p, end)
+}
+
+/// A run with its properties, which stand nowhere yet.
+fn new_run(mut x: office_files.Xml, properties: office_files.NodeId, text: str) -> office_files.NodeId {
+    let run = x.element("a:r")
+    x.append(run, properties)
+    let t = x.element("a:t")
+    x.set_text(t, text)
+    x.append(run, t)
+    run
+}
+
+/// Empties a text body but keeps the look of its first paragraph.
+fn clear_text(mut x: office_files.Xml, body: office_files.NodeId) fails { office_files.Error } { write_text(mut x, body, [NewParagraph {}])? }
+
+/// Gives all of a text body the formatting of the first of `words`.
+fn format_all(mut x: office_files.Xml, body: office_files.NodeId, words: Vec<NewParagraph>) fails { office_files.Error } {
+    if words.is_empty() { return }
+    for p in x.all(body, "p") {
+        if !words[0].pieces.is_empty() { if !words[0].pieces[0].format.is_empty() { format_paragraph(mut x, p, words[0].pieces[0].format)? } }
+        words[0].format.write(mut x, p)?
+    }
+}
+
+/// The text body of a shape, added when it has none.
+fn body_of(mut x: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    if x.is(shape, "sp") {
+        if x.child(shape, "txBody") is .Some(body) { return body }
+        let body = x.fragment("<p:txBody><a:bodyPr anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody>")?
+        x.insert_after_tags(shape, body, ["nvSpPr", "spPr", "style"])
+        return body
+    }
+    if x.is(shape, "graphicFrame") { fail error("This is a table, chart, or diagram. Use set_table_cells or set_chart_data.") }
+    if x.is(shape, "grpSp") { fail error("This is a group. Use the id of a shape inside it.") }
+    if x.is(shape, "pic") { fail error("A picture cannot hold text. Add a text box instead.") }
+    fail error("A line cannot hold text. Add a text box instead.")
+}
+
+fn run_words(x: office_files.Xml, run: office_files.NodeId) -> str { if x.child(run, "t") is .Some(t) { x.text(t) } else { "" } }
+
+/// Splits runs so that a part of a paragraph is in runs of its own, and gives those. Bytes count as in [[slide_files.piece_text]].
+fn split_range(mut x: office_files.Xml, p: office_files.NodeId, from: u64, to: u64) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let out: Vec<office_files.NodeId> = []
+    let place: u64 = 0
+    for run in x.elements(p) {
+        if x.is(run, "br") { place += 1 }
+        if !x.is(run, "r") && !x.is(run, "fld") { continue }
+        let text = run_words(x, run)
+        let (start, end) = (place, place + text.len())
+        place = end
+        // What cuts a letter counts from where the letter starts.
+        let a = text.floor_char_boundary(std.num.clamp(from, start, end) - start)
+        let b = text.floor_char_boundary(std.num.clamp(to, start, end) - start)
+        if a >= b { continue }
+        out.push(run)
+        // Fields hold one value and can't be split.
+        if x.is(run, "fld") || (a == 0 && b == text.len()) { continue }
+        for (part_from, part_to, is_before) in [(0u64, a, true), (b, text.len(), false)] {
+            if part_from >= part_to { continue }
+            let piece = x.clone_subtree(run)?
+            if x.child(piece, "t") is .Some(t) { x.set_text(t, text[part_from..part_to]) }
+            if is_before { x.insert_before(run, piece) } else { x.insert_after(run, piece) }
+        }
+        if x.child(run, "t") is .Some(t) { x.set_text(t, text[a..b]) }
+    }
+    out
+}
+
+/// Formats some of the runs of a paragraph.
+fn format_range(mut x: office_files.Xml, p: office_files.NodeId, from: u64, to: u64, format: RunFormat) fails { office_files.Error } {
+    if from >= to { return }
+    for run in split_range(mut x, p, from, to)? {
+        let own = x.ensure_after(run, "a:rPr", [])
+        format.write(mut x, own)?
+    }
+}
+
+fn format_paragraph(mut x: office_files.Xml, p: office_files.NodeId, format: RunFormat) fails { office_files.Error } {
+    for e in x.elements(p) {
+        if x.is(e, "r") || x.is(e, "fld") || x.is(e, "br") {
+            let own = x.ensure_after(e, "a:rPr", [])
+            format.write(mut x, own)?
+        } else if x.is(e, "endParaRPr") { format.write(mut x, e)? }
+    }
+    if !format.is_empty() && x.child(p, "r").is_none() && x.child(p, "endParaRPr").is_none() {
+        let end = x.element("a:endParaRPr")
+        format.write(mut x, end)?
+        x.append(p, end)
+    }
+}
+
+/// How texts are compared in a search.
+@derive(Copy, Eq)
+enum Case { Same, Any }
+
+fn small(c: std.text.Char) -> str {
+    let out = ""
+    out.push_char(c)
+    std.text.lower(out)
+}
+
+/// The end of `find` in a text when it starts at a place.
+fn match_end(text: str, from: u64, find: Vec<std.text.Char>) -> Option<u64> {
+    let place = from
+    for wanted in find {
+        if place >= text.len() { return .None }
+        let own = std.text.decode_char(text, place)
+        if own.c != wanted && small(own.c) != small(wanted) { return .None }
+        place += own.len
+    }
+    .Some(place)
+}
+
+/// Finds every place where `find` is in a text.
+fn matches_of(text: str, find: str, case: Case) -> Vec<slide_files.Span> {
+    let out: Vec<slide_files.Span> = []
+    if find == "" { return out }
+    let place: u64 = 0
+    if case == .Same {
+        loop {
+            let at = text.find_from(find, place) catch { std.NotFound { .. } => return out }
+            place = at + find.len()
+            out.push(slide_files.Span { from: at, to: place })
+        }
+    }
+    let wanted: Vec<std.text.Char> = []
+    for c in find.chars() { wanted.push(c) }
+    while place < text.len() {
+        if match_end(text, place, wanted) is .Some(end) {
+            out.push(slide_files.Span { from: place, to: end })
+            place = end
+        } else { place = place + std.text.decode_char(text, place).len }
+    }
+    out
+}
+
+fn words_in(x: office_files.Xml, p: office_files.NodeId) -> str { slide_files.paragraph_text(at(x, p)) }
+
+/// Replaces text in a paragraph. Each new text looks like the old one that it replaces.
+fn replace_in(mut x: office_files.Xml, p: office_files.NodeId, find: str, with: str, case: Case) -> u64 fails { office_files.Error } {
+    let found = matches_of(words_in(x, p), find, case)
+    // From the end, so that the places before stay right.
+    for i in 0..found.len() {
+        let span = found[found.len() - 1 - i]
+        let is_first = true
+        for run in split_range(mut x, p, span.from, span.to)? {
+            if x.child(run, "t") is .Some(t) {
+                x.set_text(t, if is_first { with } else { "" })
+                is_first = false
+            }
+        }
+    }
+    if !found.is_empty() { for run in x.all(p, "r") { if x.child(run, "t") is .Some(t) { if x.text(t) == "" { x.detach(run) } } } }
+    found.len()
+}
+
+/// How text sits in its shape.
+struct BoxFormat {
+    anchor: Option<str> = .None
+    fit: Option<str> = .None
+    wrap: Option<bool> = .None
+    margins: Option<[f64; 4]> = .None
+    columns: Option<u64> = .None
+}
+
+priv const WRONG_MARGINS: str = "'margins' must be one number, or [left, top, right, bottom]."
+
+fn margin_of(v: std.json.Value) -> f64 fails { office_files.Error } {
+    let n = v.as_f64() ?? -1.0
+    if !(n >= 0.0 && n <= 1000.0) { fail error(WRONG_MARGINS) }
+    n
+}
+
+fn BoxFormat.read(mut a: Args) -> BoxFormat fails { office_files.Error } {
+    let out = BoxFormat {}
+    if a.choice("vertical_align", ["top", "middle", "bottom"])? is .Some(to) { out.anchor = .Some(match to { "middle" => "ctr", "bottom" => "b", _ => "t" }) }
+    if a.choice("autofit", ["none", "shrink_text", "resize_shape"])? is .Some(fit) {
+        out.fit = .Some(match fit { "shrink_text" => "a:normAutofit", "resize_shape" => "a:spAutoFit", _ => "a:noAutofit" })
+    }
+    if given(a.map, a.see("margins")) is .Some(v) {
+        if v.is_array() && v.len() == 4 {
+            out.margins = .Some([margin_of(item_of(v, 0)?)?, margin_of(item_of(v, 1)?)?, margin_of(item_of(v, 2)?)?, margin_of(item_of(v, 3)?)?])
+        } else {
+            let one = margin_of(v)?
+            out.margins = .Some([one, one, one, one])
+        }
+    }
+    out.columns = a.count("columns")?
+    if out.columns is .Some(n) { if n < 1 || n > 16 { fail error("'columns' must be between 1 and 16.") } }
+    out.wrap = a.flag("wrap")?
+    out
+}
+
+fn BoxFormat.is_empty(f: BoxFormat) -> bool { f.anchor.is_none() && f.fit.is_none() && f.wrap.is_none() && f.margins.is_none() && f.columns.is_none() }
+
+fn BoxFormat.write(f: BoxFormat, mut x: office_files.Xml, body: office_files.NodeId) {
+    if f.is_empty() { return }
+    let e = x.ensure_after(body, "a:bodyPr", [])
+    if f.anchor is .Some(anchor) { x.set_attr(e, "anchor", anchor) }
+    if f.wrap is .Some(wrap) { x.set_attr(e, "wrap", if wrap { "square" } else { "none" }) }
+    if f.margins is .Some(margins) {
+        for (i, name) in [(0u64, "lIns"), (1, "tIns"), (2, "rIns"), (3, "bIns")] { x.set_attr(e, name, slide_files.to_emu(margins[i])) }
+    }
+    if f.columns is .Some(columns) {
+        x.set_attr(e, "numCol", "$columns")
+        if columns > 1 && !x.has_attr(e, "spcCol") { x.set_attr(e, "spcCol", slide_files.to_emu(18.0)) }
+    }
+    if f.fit is .Some(fit) {
+        x.remove_all(e, FITS)
+        let own = x.element(fit)
+        x.insert_after_tags(e, own, ["prstTxWarp"])
+    }
+}
+
+/// Turns a link into what the file stores. An empty link takes one away.
+fn Editor.resolve_link(mut ed: Editor, part: str, mut format: RunFormat) fails { office_files.Error } {
+    let .Some(link) = format.link else { return }
+    if link == "" || link == "none" {
+        format.resolved = .Some("")
+        return
+    }
+    if link.starts_with("slide:") {
+        let slide = ed.slide_at(text_value(link[6..].clone()))?
+        let id = ed.deck.package.relate(part, "slide", .Part(slide.part))?
+        format.resolved = .Some("<a:hlinkClick r:id=\"${quoted(id)}\" action=\"ppaction://hlinksldjump\"/>")
+        return
+    }
+    let end = link.find(":") catch { std.NotFound { .. } => link.len() }
+    if end == link.len() || !is_one_of(std.text.ascii_lower_str(link[..end].clone()), ["http", "https", "mailto", "tel"]) {
+        fail error("'$link' is not a link. Use https://…, mailto:…, or slide:3 for a slide in this deck.")
+    }
+    let id = ed.deck.package.relate(part, "hyperlink", .Address(link.clone()))?
+    format.resolved = .Some("<a:hlinkClick r:id=\"${quoted(id)}\"/>")
+}
+
+/// A text for an attribute.
+fn quoted(text: str) -> str { office_files.escape_attribute(text, .Slide) }
+
+/// Reads `text` with the formatting next to it, ready for a part.
+fn Editor.read_words(mut ed: Editor, part: str, value: std.json.Value, mut a: Args) -> Vec<NewParagraph> fails { office_files.Error } {
+    let text = read_text(value)?
+    put_defaults(mut text, RunFormat.read(mut a)?, ParagraphFormat.read(mut a)?)
+    for p in mut text { for piece in mut p.pieces { ed.resolve_link(part, mut piece.format)? } }
+    text
+}
+
+fn Editor.set_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let text = ed.read_words(spot.part, need(map, a.see("text"))?, mut a)?
+    let settings = BoxFormat.read(mut a)?
+    ed.write_words(spot, text, settings)?
+    Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id).count("paragraphs", text.len())
+}
+
+/// Gives a shape new text.
+fn Editor.write_words(mut ed: Editor, spot: Spot, text: Vec<NewParagraph>, settings: BoxFormat) fails { office_files.Error } {
+    ed.note_words(spot)
+    ed.change(spot) { mut x, shape =>
+        try {
+            let body = body_of(mut x, shape)?
+            write_text(mut x, body, text)?
+            settings.write(mut x, body)
+        }
+    }?
+    ed.refit(spot)
+}
+
+/// The table in a frame.
+fn table_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<office_files.NodeId> { x.path(shape, ["graphic", "graphicData", "tbl"]) }
+
+/// What [[Editor.format_text]] changes.
+struct TextWish { run: RunFormat, paragraph: ParagraphFormat, settings: BoxFormat, find: str = "", only: Option<Vec<u64>> = .None }
+
+/// Formats a text body, and tells how many paragraphs that changed.
+fn TextWish.write(w: TextWish, mut x: office_files.Xml, body: office_files.NodeId) -> u64 fails { office_files.Error } {
+    w.settings.write(mut x, body)
+    let count: u64 = 0
+    let number: u64 = 0
+    for p in x.all(body, "p") {
+        number += 1
+        if w.only is .Some(only) { if !only.contains(number) { continue } }
+        if w.find != "" {
+            let found = matches_of(words_in(x, p), w.find, .Same)
+            if found.is_empty() { continue }
+            for span in found { format_range(mut x, p, span.from, span.to, w.run)? }
+        } else { format_paragraph(mut x, p, w.run)? }
+        w.paragraph.write(mut x, p)?
+        count += 1
+    }
+    count
+}
+
+fn Editor.format_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let wish = TextWish { run: RunFormat.read(mut a)?, paragraph: ParagraphFormat.read(mut a)?, settings: BoxFormat.read(mut a)? }
+    if wish.run.is_empty() && wish.paragraph.is_empty() && wish.settings.is_empty() {
+        fail error("Say what to change, such as 'bold', 'size', 'color', or 'align'.")
+    }
+    ed.resolve_link(spot.part, mut wish.run)?
+    wish.find = a.text("find")? ?? ""
+    if list_in(map, a.see("paragraphs"))? is .Some(list) {
+        let only: Vec<u64> = []
+        for i in 0..list.len() { only.push(item_of(list, i)?.as_u64() ?? fail error("'paragraphs' must be a list of numbers, counting from 1.")) }
+        wish.only = .Some(only)
+    }
+    let changed = ed.change(spot) { mut x, shape =>
+        try {
+            // A table takes the formatting in every cell.
+            if table_of(x, shape) is .Some(own) {
+                let sum: u64 = 0
+                for body in tagged(x, own, "txBody") { sum += wish.write(mut x, body)? }
+                sum
+            } else {
+                let body = body_of(mut x, shape)?
+                wish.write(mut x, body)?
+            }
+        }
+    }?
+    if changed == 0 && wish.settings.is_empty() {
+        if wish.find != "" { fail error("The shape's text does not contain '${wish.find}'.") }
+        fail error("The shape has no such paragraph.")
+    }
+    ed.refit(spot)
+    Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id).count("paragraphs", changed)
+}
+
+fn Editor.replace_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let find = a.need_text("find")?
+    let with = a.need_text("replace")?
+    if find == "" { fail error("'find' cannot be empty.") }
+    let case: Case = if a.flag("match_case")? ?? true { .Same } else { .Any }
+    let include_notes = a.flag("notes")? ?? false
+    let is_whole = !a.has("slide") && !a.has("slides") && !a.has("all")
+    let slides = if is_whole { ed.all_slides()? } else { ed.picked_slides(map, mut a)? }
+    let total: u64 = 0
+    let places: Vec<std.json.Value> = []
+    for slide in slides {
+        let parts: Vec<str> = [slide.part.clone()]
+        if include_notes { if slide_files.linked_part(ed.deck.package, slide.part, "notesSlide") is .Some(notes) { parts.push(notes) } }
+        for part in parts {
+            let count = ed.replace_on(part, find, with, case, part == slide.part)?
+            if count == 0 { continue }
+            total += count
+            places.push(Answer {}.text("slide", slide.id).count("count", count).value())
+        }
+    }
+    if total == 0 {
+        fail error("'$find' was not found. Text can be split over lines; check it with slides_read, or set match_case to false.")
+    }
+    Answer {}.count("count", total).with("slides", list_value(places))
+}
+
+/// Replaces text everywhere in a part, and tells how often.
+fn Editor.replace_on(mut ed: Editor, part: str, find: str, with: str, case: Case, is_slide: bool) -> u64 fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    let found: Vec<office_files.NodeId> = []
+    let own = ed.deck.package.trees[tree]
+    for p in tagged(own, own.root(), "p") { if !matches_of(words_in(own, p), find, case).is_empty() { found.push(p) } }
+    if found.is_empty() { return 0 }
+    let shapes: Vec<Spot> = []
+    if is_slide {
+        for one in list_shapes(own) {
+            let .Some(body) = own.child(one.node, "txBody") else { continue }
+            if (found.any { p => own.parent(p) == .Some(body) }) { shapes.push(Spot { part: part.clone(), tree, node: one.node, id: one.id.clone() }) }
+        }
+    }
+    let _ = ed.edited(part)?
+    let count: u64 = 0
+    for p in found { count += replace_in(mut ed.deck.package.trees[tree], p, find, with, case)? }
+    for spot in shapes { ed.refit(spot) }
+    count
+}

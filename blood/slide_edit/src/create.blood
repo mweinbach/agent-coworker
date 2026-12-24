@@ -1,0 +1,311 @@
+/// Builds a new deck from an outline.
+namespace slide_edit
+
+/// Slides of a new deck.
+priv const MAX_OUTLINE: u64 = 1000
+
+priv const LAYOUTS: [str; 13] = [
+    "title", "section", "content", "two_columns", "three_columns", "picture", "big_number", "quote", "table", "chart", "closing",
+    "title_only", "blank",
+]
+
+/// The name and the look of a theme, for tool descriptions.
+pub struct Theme { pub name: str, pub about: str }
+
+/// The themes that a new deck can have.
+pub fn themes() -> Vec<Theme> {
+    let out: Vec<Theme> = []
+    for own in slide_files.DESIGNS { out.push(Theme { name: "${own.name}", about: "${own.about}" }) }
+    out
+}
+
+/// A deck that was made from an outline, ready to be edited, and what the answer says about each slide.
+pub struct Created { pub editor: Editor, pub slides: Vec<std.json.Value> }
+
+/// Builds a deck. `now` is the time that its properties say it was made at, such as `2026-01-31T12:00:00Z`.
+pub fn create(outline: std.json.Value, files: Files, move drawer: slide_layout.Drawer, now: str) -> Created needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let a = Args.of(outline)
+    let names: Vec<str> = []
+    for own in slide_files.DESIGNS { names.push("${own.name}") }
+    let theme = a.choice("theme", names)? ?? names[0].clone()
+    let slides = list_in(outline, a.see("slides"))? ?? fail error("'slides' must be a list with at least one slide.")
+    if slides.len() == 0 { fail error("'slides' must be a list with at least one slide.") }
+    if slides.len() > MAX_OUTLINE { fail error("A new deck can have at most $MAX_OUTLINE slides.") }
+    let title = a.text("title")? ?? title_in(slides) ?? ""
+    let chosen: u64 = 0
+    for i in 0..slide_files.DESIGNS.len() { if slide_files.DESIGNS[i].name == theme { chosen = i } }
+    let ed = Editor.new(slide_files.blank(slide_files.DESIGNS[chosen], title, now)?, drawer)
+    let _ = ed.begin()
+    if given(outline, a.see("size")) is .Some(size) { if (size.as_str() ?? "") != "16:9" { let _ = ed.apply("set_slide_size", Answer {}.with("size", size.to_owned()).value(), files)? } }
+    if given(outline, a.see("colors")) is .Some(colors) { let _ = ed.apply("set_theme_colors", Answer {}.with("colors", colors.to_owned()).value(), files)? }
+    if given(outline, a.see("fonts")) is .Some(fonts) {
+        if !fonts.is_object() { fail error("'fonts' must be an object with 'heading' and 'body'.") }
+        let _ = ed.apply("set_theme_fonts", fonts, files)?
+    }
+    let numbers = a.flag("slide_numbers")? ?? slides.len() > 1
+    let footer = a.text("footer")?
+    a.finish()?
+    let out: Vec<std.json.Value> = []
+    for i in 0..slides.len() {
+        let slide = item_of(slides, i)?
+        let own = Args.within(slide, "Each slide")?
+        let layout = own.text("layout")? ?? "content"
+        let id = ed.build_slide(slide, mut own, files) catch { office_files.Error { message } => fail error("Slide ${i + 1} ($layout): $message") }
+        own.finish() catch { office_files.Error { message } => fail error("Slide ${i + 1} ($layout): $message") }
+        out.push(Answer {}.text("slide", id).count("position", i + 1).text("layout", layout).value())
+    }
+    if numbers || footer.is_some() {
+        let fields = Answer {}.flag("all", true).flag("slide_numbers", numbers)
+        if footer is .Some(text) { fields.put("footer", text_value(text)) }
+        let _ = ed.apply("set_footer", fields.value(), files)?
+    }
+    ed.fit_text()
+    ed.end()
+    Created { editor: ed, slides: out }
+}
+
+fn title_in(slides: std.json.Value) -> Option<str> { slides.at_view(0)?.get_view("title")?.as_str() }
+
+/// Where something goes on a new slide.
+enum Hole { Title, Index(str) }
+
+/// The slide that is being built.
+struct Page { id: str, part: str }
+
+/// Does an operation on the slide, unless it names another one.
+fn Editor.on_page(mut ed: Editor, page: Page, op: str, move fields: Answer, files: Files) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let own: Answer = move fields
+    if !own.names.contains("slide") { own.put("slide", text_value(page.id)) }
+    let _ = ed.apply(op, own.value(), files)?
+}
+
+fn Editor.start_page(mut ed: Editor, layout: str, files: Files) -> Page needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let done = ed.apply("add_slide", Answer {}.text("layout", layout).value(), files)?
+    let id = if done.get_view("slide") is .Some(own) { own.as_str() ?? "" } else { "" }
+    let i = ed.find_slide(.Some(id.clone()), "") ?? fail error("The slide was not added.")
+    let part = if ed.slides is .Some(all) { all[i].part.clone() } else { "" }
+    Page { id, part }
+}
+
+/// The shape of a placeholder that the slide got from its layout.
+fn Editor.hole_at(mut ed: Editor, page: Page, hole: Hole) -> str fails { office_files.Error } {
+    let tree = ed.tree_at(page.part)?
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)) else { continue }
+        let is_wanted = match hole { .Title => holder.is_title(), .Index(index) => holder.index == index && !holder.is_title() }
+        if is_wanted { return own.id.clone() }
+    }
+    fail error("The layout has no place for this.")
+}
+
+/// The fields of an object, to add others to them.
+fn fields_of(value: std.json.Value) -> Answer {
+    let out = Answer {}
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            out.names.push("${keys.get(i)}")
+            out.values.push(values.get(i).clone())
+        }
+        _ => {}
+    }
+    out
+}
+
+/// An object as it is, or a list as the main field of the object.
+fn fields_with(value: std.json.Value, what: str, main: str) -> Answer fails { office_files.Error } {
+    if value.is_object() { return fields_of(value) }
+    if value.is_array() { return Answer {}.with(main, value.clone()) }
+    fail error("'$what' must be an object with '$main'.")
+}
+
+/// Adds a field when there is none with this name.
+fn Answer.usual(mut a: Answer, name: str, move value: std.json.Value) { if !a.names.contains(name) { a.put(name, value) } }
+
+/// A plain string is prose and gets no bullets. A list gets the layout's bullets.
+fn prose(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            let lines: Vec<std.json.Value> = []
+            for line in text.split("\n") { lines.push(Answer {}.text("text", line).flag("bullet", false).value()) }
+            list_value(lines)
+        }
+        .Number { value: n } => text_value(n.text)
+        _ => value.clone()
+    }
+}
+
+/// Fills a placeholder with what a field of the outline has, if it is there.
+fn Editor.fill_from(mut ed: Editor, page: Page, hole: Hole, map: std.json.Value, mut a: Args, key: str, files: Files) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if given(map, a.see(key)) is .Some(value) { ed.fill_hole(page, hole, value, files)? }
+}
+
+/// Fills a placeholder with text, or with a table, chart, or picture.
+fn Editor.fill_hole(mut ed: Editor, page: Page, hole: Hole, value: std.json.Value, files: Files) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let shape = ed.hole_at(page, hole)?
+    if !value.is_object() {
+        ed.on_page(page, "set_text", Answer {}.text("shape", shape).with("text", prose(value)), files)?
+        return
+    }
+    let a = Args.of(value)
+    if given(value, a.see("chart")) is .Some(chart) {
+        let fields = fields_with(chart, "chart", "series")?
+        fields.put("placeholder", text_value(shape))
+        ed.on_page(page, "add_chart", fields, files)?
+    } else if given(value, a.see("table")) is .Some(table) {
+        let fields = fields_with(table, "table", "rows")?
+        fields.put("placeholder", text_value(shape))
+        fields.usual("style", text_value("minimal"))
+        fields.usual("vertical_align", text_value("middle"))
+        let rows: u64 = 0
+        for i in 0..fields.names.len() { if fields.names[i] == "rows" && fields.values[i].is_array() { rows = fields.values[i].len() } }
+        // Few rows can be read from further away.
+        fields.usual("size", std.json.Value.from_u64(if rows <= 8 { 16 } else { 14 }))
+        ed.on_page(page, "add_table", fields, files)?
+    } else if a.text("picture")? is .Some(path) {
+        let fields = Answer {}.text("placeholder", shape).text("path", path).text("fit", a.text("fit")? ?? "contain").text("alt_text", a.text("alt_text")? ?? "")
+        ed.on_page(page, "add_picture", fields, files)?
+    } else {
+        let text = given(value, a.see("body")) ?? fail error("Give text, or an object with 'body', 'table', 'chart', or 'picture'.")
+        ed.on_page(page, "set_text", Answer {}.text("shape", shape).with("text", prose(text)), files)?
+    }
+    a.finish()?
+}
+
+/// A column with a heading of its own, when it has one.
+fn Editor.fill_column(mut ed: Editor, page: Page, value: std.json.Value, heading: str, body: str, files: Files) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if !value.is_object() {
+        ed.fill_hole(page, .Index(body.clone()), value, files)?
+        return
+    }
+    let rest = Answer {}
+    let all = fields_of(value)
+    for i in 0..all.names.len() {
+        if all.names[i] == "heading" { ed.fill_hole(page, .Index(heading.clone()), all.values[i], files)? } else { rest.put(all.names[i], all.values[i].clone()) }
+    }
+    ed.fill_hole(page, .Index(body.clone()), rest.value(), files)?
+}
+
+/// Builds a slide of the outline, and gives its id.
+fn Editor.build_slide(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> str needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let layout = a.choice("layout", LAYOUTS)? ?? "content"
+    let page = match layout {
+        "title" | "section" | "closing" | "content" => {
+            let own = ed.start_page(match layout { "title" => "Title Slide", "section" => "Section Header", "closing" => "Closing", _ => "Title and Content" }, files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            ed.fill_from(own, .Index("1"), map, mut a, if layout == "title" { "subtitle" } else { "body" }, files)?
+            own
+        }
+        "two_columns" => {
+            let left = need(map, a.see("left"))?
+            let right = need(map, a.see("right"))?
+            let is_headed = left.get_view("heading").is_some() || right.get_view("heading").is_some()
+            let own = ed.start_page(if is_headed { "Comparison" } else { "Two Content" }, files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            ed.fill_column(own, left, if is_headed { "1" } else { "" }, if is_headed { "2" } else { "1" }, files)?
+            ed.fill_column(own, right, if is_headed { "3" } else { "" }, if is_headed { "4" } else { "2" }, files)?
+            own
+        }
+        "three_columns" => {
+            let wrong = "'columns' must be a list of up to 3 objects with 'heading' and 'body'."
+            let columns = list_in(map, a.see("columns"))? ?? fail error(wrong)
+            if columns.len() == 0 || columns.len() > 3 { fail error(wrong) }
+            let own = ed.start_page("Three Columns", files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            for i in 0..columns.len() { ed.fill_column(own, item_of(columns, i)?, "${10 + i * 2}", "${11 + i * 2}", files)? }
+            own
+        }
+        "picture" => {
+            let own = ed.start_page("Picture with Caption", files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            ed.fill_from(own, .Index("1"), map, mut a, "body", files)?
+            let picture = a.need_text("picture")?
+            let shape = ed.hole_at(own, .Index("13"))?
+            let fields = Answer {}.text("placeholder", shape).text("path", picture).text("fit", a.text("fit")? ?? "cover").text("alt_text", a.text("alt_text")? ?? "")
+            ed.on_page(own, "add_picture", fields, files)?
+            own
+        }
+        "big_number" => {
+            if list_in(map, a.see("numbers"))? is .Some(numbers) { ed.build_numbers(numbers, map, mut a, files)? } else {
+                let own = ed.start_page("Big Number", files)?
+                ed.fill_from(own, .Title, map, mut a, "title", files)?
+                ed.fill_hole(own, .Index("10"), need(map, a.see("number"))?, files)?
+                ed.fill_from(own, .Index("11"), map, mut a, "body", files)?
+                own
+            }
+        }
+        "quote" => {
+            let own = ed.start_page("Quote", files)?
+            ed.fill_hole(own, .Index("10"), need(map, a.see("quote"))?, files)?
+            ed.fill_from(own, .Index("11"), map, mut a, "source", files)?
+            own
+        }
+        "table" | "chart" => {
+            let value = Answer {}.with(layout, need(map, a.see(layout))?.to_owned()).value()
+            let own = ed.start_page(if a.has("body") { "Content with Notes" } else { "Title and Content" }, files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            ed.fill_hole(own, .Index("1"), value, files)?
+            ed.fill_from(own, .Index("2"), map, mut a, "body", files)?
+            own
+        }
+        "title_only" => {
+            let own = ed.start_page("Title Only", files)?
+            ed.fill_from(own, .Title, map, mut a, "title", files)?
+            own
+        }
+        _ => ed.start_page("Blank", files)?
+    }
+    if given(map, a.see("background")) is .Some(fill) { ed.on_page(page, "set_background", Answer {}.with("fill", fill.to_owned()), files)? }
+    if given(map, a.see("notes")) is .Some(text) { ed.on_page(page, "set_notes", Answer {}.with("text", text.to_owned()), files)? }
+    if list_in(map, a.see("add"))? is .Some(extras) {
+        for i in 0..extras.len() {
+            let extra = item_of(extras, i)?
+            let op = if extra.get_view("op") is .Some(own) { own.as_str() ?? "" } else { "" }
+            if !op.starts_with("add_") || op == "add_slide" { fail error("'add' takes operations such as add_text_box, add_shape, add_picture, add_line, add_table, and add_chart.") }
+            ed.on_page(page, op, fields_of(extra), files) catch { office_files.Error { message } => fail error("Item ${i + 1} of 'add' ($op): $message") }
+        }
+    }
+    ed.drop_empty(page)?
+    page.id
+}
+
+/// Several numbers side by side, each with what it means below.
+fn Editor.build_numbers(mut ed: Editor, numbers: std.json.Value, map: std.json.Value, mut a: Args, files: Files) -> Page needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if numbers.len() == 0 || numbers.len() > 4 { fail error("'numbers' takes 1 to 4 entries.") }
+    let page = ed.start_page("Title Only", files)?
+    ed.fill_from(page, .Title, map, mut a, "title", files)?
+    let slide = ed.deck.size()
+    let (left, gap, count) = (54.0f64, 28.0f64, numbers.len().to_f64())
+    let width = (slide.w - left * 2.0 - gap * (count - 1.0)) / count
+    let size: f64 = match numbers.len() { 1 => 80.0, 2 => 66.0, 3 => 54.0, _ => 44.0 }
+    let middle = slide.h * 0.52
+    for i in 0..numbers.len() {
+        let item = item_of(numbers, i)?
+        let own = Args.within(item, "Each entry of 'numbers'")?
+        let number = match need(item, own.see("number"))? {
+            .Number { value: n } => n.text.clone()
+            .Str { value: text } => text.clone()
+            _ => fail error("'number' must be text such as \"42%\".")
+        }
+        let label = need(item, own.see("label"))?
+        let x = left + (width + gap) * i.to_f64()
+        let big = Answer {}.number("x", x).number("y", middle - size * 1.4).number("width", width).number("height", size * 1.4).text("text", number).number("size", size).flag("bold", true)
+        big = big.text("font", "heading").text("color", "accent1").text("vertical_align", "bottom").text("autofit", "shrink_text").flag("wrap", true).text("name", "Number ${i + 1}")
+        ed.on_page(page, "add_text_box", big, files)?
+        let small = Answer {}.number("x", x).number("y", middle + 4.0).number("width", width).count("height", 90).with("text", label.to_owned()).count("size", 18).text("autofit", "shrink_text").text("name", "Label ${i + 1}")
+        ed.on_page(page, "add_text_box", small, files)?
+        own.finish()?
+    }
+    page
+}
+
+/// Placeholders nothing was put in would show as gaps while editing.
+fn Editor.drop_empty(mut ed: Editor, page: Page) fails { office_files.Error } {
+    let tree = ed.tree_at(page.part)?
+    let gone: Vec<Spot> = []
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        if slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)).is_none() || !is_waiting(ed.deck.package.trees[tree], own.node) { continue }
+        let spot = Spot { part: page.part.clone(), tree, node: own.node, id: own.id.clone() }
+        if ed.plain_place(spot)?.is_some() { gone.push(spot) }
+    }
+    for own in gone { ed.remove_shape(own)? }
+}

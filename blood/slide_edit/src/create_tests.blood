@@ -1,0 +1,16 @@
+namespace slide_edit
+
+test "a new deck has every layout and reads back" {
+    let ed = build("[ { 'layout': 'title', 'title': 'Plan', 'subtitle': 'For the board' }, { 'title': 'Points', 'body': ['One', { 'text': 'Two', 'level': 2 }], 'notes': 'Say hello' }, { 'layout': 'two_columns', 'title': 'Both', 'left': { 'heading': 'A', 'body': ['x'] }, 'right': { 'heading': 'B', 'body': 'y' } }, { 'layout': 'chart', 'title': 'Trend', 'chart': { 'type': 'line', 'categories': ['a', 'b'], 'series': [{ 'name': 'S', 'values': [1, 2.5] }] } }, { 'layout': 'table', 'title': 'Costs', 'table': [['Item', 'Cost'], ['Rent', 10]] }, { 'layout': 'picture', 'title': 'Site', 'picture': 'photo.png' }, { 'layout': 'big_number', 'title': 'Growth', 'number': '42%', 'body': 'since May' }, { 'layout': 'quote', 'quote': 'It works.', 'source': 'A user' }, { 'layout': 'closing', 'title': 'Thanks' } ]")?
+    assert faults(mut ed)? == ""
+    assert issues_of(mut ed)? == ""
+    assert titles(mut ed)?.starts_with("Plan | Points | Both | ")
+    let points = shown(mut ed, 2)?
+    assert told(points, "notes") == "Say hello"
+    assert told(points, "shapes.1.paragraphs") == "[{'text':'One','level':1},{'text':'Two','level':2}]"
+    let chart = shown(mut ed, 4)?
+    assert told(chart, "shapes.1.type") == "chart"
+    assert told(chart, "shapes.1.data") == "[['','S'],['a','1'],['b','2.5']]"
+    assert told(shown(mut ed, 5)?, "shapes.1.rows") == "[['Item','Cost'],['Rent','10']]"
+    assert told(shown(mut ed, 6)?, "shapes.1.type") == "picture"
+}

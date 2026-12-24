@@ -1,0 +1,275 @@
+/// Where shapes are, moving them, and lines that stay attached to the shapes they connect.
+namespace slide_edit
+
+/// The groups around a shape, from the outside.
+fn groups_above(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next = x.parent(node)
+    while next is .Some(e) {
+        if x.is(e, "grpSp") { out.push(e) }
+        next = x.parent(e)
+    }
+    out.reverse()
+    out
+}
+
+fn is_hidden_shape(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    if properties_of(x, node) is .Some(own) { x.flag(own, "hidden") == .Some(true) } else { false }
+}
+
+/// Where a shape is on the slide, as a drawing would report it. None when it is hidden or has no place. The height of a table
+/// depends on its text, so only a table has to be drawn for this.
+fn Editor.placed_of(mut ed: Editor, spot: Spot) -> Option<slide_files.Placed> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let place = ed.plain_place(spot)?
+    if place.is_none() || table_of(ed.deck.package.trees[spot.tree], spot.node).is_none() { return place }
+    if ed.drawn_box(spot)? is .Some(own) { .Some(own.placed) } else { .None }
+}
+
+/// The same from the file alone, where a table is as high as its rows say at least.
+fn Editor.plain_place(mut ed: Editor, spot: Spot) -> Option<slide_files.Placed> fails { office_files.Error } {
+    let space = slide_files.Space.root()
+    let above = groups_above(ed.deck.package.trees[spot.tree], spot.node)
+    if above.len() > slide_files.MAX_GROUP_DEPTH || is_hidden_shape(ed.deck.package.trees[spot.tree], spot.node) { return .None }
+    for group in above {
+        if is_hidden_shape(ed.deck.package.trees[spot.tree], group) { return .None }
+        if ed.deck.package.trees[spot.tree].path(group, ["grpSpPr", "xfrm"]) is .Some(own) {
+            if slide_files.read_xfrm(at(ed.deck.package.trees[spot.tree], own)) is .Some(place) { space = space.inside(place) }
+        }
+    }
+    let .Some(xfrm) = ed.own_place(spot)? else { return .None }
+    .Some(space.place(xfrm))
+}
+
+/// The position that a shape has itself, or inherits from its layout or master.
+fn Editor.own_place(mut ed: Editor, spot: Spot) -> Option<slide_files.Xfrm> fails { office_files.Error } {
+    let path: [str; 2] = match ed.deck.package.trees[spot.tree].local(spot.node) { "graphicFrame" => ["xfrm", ""], "grpSp" => ["grpSpPr", "xfrm"], _ => ["spPr", "xfrm"] }
+    let own = if path[1] == "" { ed.deck.package.trees[spot.tree].child(spot.node, path[0]) } else { ed.deck.package.trees[spot.tree].path(spot.node, path) }
+    if own is .Some(e) { if slide_files.read_xfrm(at(ed.deck.package.trees[spot.tree], e)) is .Some(place) { return .Some(place) } }
+    if path[0] == "grpSpPr" { return .None }
+    if path[1] == "" && !has_path(ed.deck.package.trees[spot.tree], spot.node, ["graphic", "graphicData"]) { return .None }
+    let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[spot.tree], spot.node)) else { return .None }
+    let chain = ed.chain(spot.part)?
+    for parent in chain.parents(ed.deck, holder) { if slide_files.own_xfrm(ed.deck.at(parent)) is .Some(place) { return .Some(place) } }
+    .None
+}
+
+/// A line that is attached to shapes, and where all of them were.
+struct Joint { line: Spot, placed: slide_files.Placed, ends: [Option<Held>; 2] }
+
+/// What an end of a line is attached to.
+struct Held { id: str, placed: slide_files.Placed }
+
+priv const JOINTS: [str; 2] = ["stCxn", "endCxn"]
+
+/// The id of the shape at an end of a line.
+fn held_at(x: office_files.Xml, line: office_files.NodeId, end: str) -> Option<str> { x.attr(x.path(line, ["nvCxnSpPr", "cNvCxnSpPr", end.clone()])?, "id") }
+
+/// The first shape with an id.
+fn listed(all: Vec<Listed>, id: str) -> Option<office_files.NodeId> {
+    for own in all { if own.id == id { return .Some(own.node) } }
+    .None
+}
+
+/// Remembers where the lines of a slide are, and what they are attached to, before the first shape moves.
+fn Editor.before_move(mut ed: Editor, part: str) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if ed.batch.before.contains(part) { return }
+    let tree = ed.tree_at(part)?
+    let out: Vec<Joint> = []
+    let all = list_shapes(ed.deck.package.trees[tree])
+    for own in all {
+        if !ed.deck.package.trees[tree].is(own.node, "cxnSp") { continue }
+        let names = [held_at(ed.deck.package.trees[tree], own.node, JOINTS[0]), held_at(ed.deck.package.trees[tree], own.node, JOINTS[1])]
+        if names[0].is_none() && names[1].is_none() { continue }
+        let line = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
+        let .Some(placed) = ed.placed_of(line)? else { continue }
+        let ends: [Option<Held>; 2] = [.None, .None]
+        for i in 0..2 { if names[i] is .Some(id) { if listed(all, id) is .Some(node) {
+            if ed.placed_of(Spot { part: part.clone(), tree, node, id: id.clone() })? is .Some(where_it_was) { ends[i] = .Some(Held { id: id.clone(), placed: where_it_was }) }
+        } } }
+        out.push(Joint { line, placed, ends })
+    }
+    let _ = ed.batch.before.insert(part.clone(), out)
+}
+
+/// Takes the ends of attached lines along with the shapes that moved.
+fn Editor.follow(mut ed: Editor) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if ed.batch.before.is_empty() { return }
+    let before = std.mem.replace(mut ed.batch.before, std.BTreeMap.new())
+    for part in before.keys_cloned() {
+        let .Some(joints) = before.get_view(part) else { continue }
+        if joints.is_empty() || !ed.deck.package.has(part) { continue }
+        let tree = ed.tree_at(part)?
+        let all = list_shapes(ed.deck.package.trees[tree])
+        // Where everything is now, before any line moves: lines can be attached to lines.
+        let moves: Vec<(Spot, slide_files.Placed, [drawing.Point; 2])> = []
+        for joint in joints.view_of() {
+            let .Some(node) = listed(all, joint.line.id) else { continue }
+            let line = Spot { part: part.clone(), tree, node, id: joint.line.id.clone() }
+            let .Some(now) = ed.placed_of(line)? else { continue }
+            let own = [now.start(), now.end()]
+            let old = [joint.placed.start(), joint.placed.end()]
+            let ends = own
+            for i in 0..2 {
+                let .Some(held) = joint.ends[i] else { continue }
+                if (held_at(ed.deck.package.trees[tree], node, JOINTS[i]) ?? "") != held.id { continue }
+                let .Some(shape) = listed(all, held.id) else { continue }
+                let .Some(to) = ed.placed_of(Spot { part: part.clone(), tree, node: shape, id: held.id.clone() })? else { continue }
+                if to != held.placed { ends[i] = held.placed.carry(old[i], to) }
+            }
+            if !is_near(own[0], ends[0]) || !is_near(own[1], ends[1]) { moves.push((line, now, ends)) }
+        }
+        for (line, now, ends) in moves {
+            // A line inside of a turned group stays where it is.
+            ed.place_line(line, now.rotation, ends) catch { office_files.Error { .. } => continue }
+        }
+    }
+}
+
+fn is_near(a: drawing.Point, b: drawing.Point) -> bool { std.f64.hypot(a.x - b.x, a.y - b.y) < 0.05 }
+
+/// Runs a line between two points on the slide. It keeps its turn, so bent lines still leave from the same side.
+fn Editor.place_line(mut ed: Editor, line: Spot, rotation: f64, ends: [drawing.Point; 2]) fails { office_files.Error } {
+    let (across, down) = turned_back(ends[1].x - ends[0].x, ends[1].y - ends[0].y, rotation)
+    let (w, h) = (std.f64.abs(across), std.f64.abs(down))
+    let rect = drawing.Rect.new((ends[0].x + ends[1].x - w) / 2.0, (ends[0].y + ends[1].y - h) / 2.0, w, h)
+    let own = within_groups(ed.deck.package.trees[line.tree], line.node, rect)?
+    ed.change(line) { mut x, shape =>
+        try {
+            let xfrm = xfrm_of(mut x, shape)?
+            write_rect(mut x, xfrm, own)
+            flip(mut x, xfrm, [.Some(across < -0.01), .Some(down < -0.01)])
+        }
+    }?
+}
+
+/// A step on the slide as a shape sees it that is turned.
+fn turned_back(across: f64, down: f64, rotation: f64) -> (f64, f64) {
+    let angle = -rotation * std.f64.PI / 180.0
+    let (s, c) = (std.f64.sin(angle), std.f64.cos(angle))
+    (across * c - down * s, across * s + down * c)
+}
+
+/// Converts a place on the slide to the coordinates that a shape in groups uses.
+fn within_groups(x: office_files.Xml, node: office_files.NodeId, rect: drawing.Rect) -> drawing.Rect fails { office_files.Error } {
+    let out = rect
+    for group in groups_above(x, node) {
+        let .Some(xfrm) = x.path(group, ["grpSpPr", "xfrm"]) else { continue }
+        if (x.number(xfrm, "rot") ?? 0.0) != 0.0 || x.flag(xfrm, "flipH") == .Some(true) || x.flag(xfrm, "flipV") == .Some(true) {
+            fail error("The shape is in a rotated or flipped group. Move the group instead.")
+        }
+        let .Some(own) = slide_files.read_xfrm(at(x, xfrm)) else { continue }
+        let (from, inner) = (own.placed.rect, own.child)
+        let sx = if from.w > 0.0 { inner.w / from.w } else { 1.0 }
+        let sy = if from.h > 0.0 { inner.h / from.h } else { 1.0 }
+        out = drawing.Rect.new(inner.x + (out.x - from.x) * sx, inner.y + (out.y - from.y) * sy, out.w * sx, out.h * sy)
+    }
+    out
+}
+
+/// The element that holds the position of a shape, added when it is missing.
+fn xfrm_of(mut x: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { office_files.Error } {
+    if x.is(shape, "graphicFrame") { return x.ensure_after(shape, "p:xfrm", ["nvGraphicFramePr"]) }
+    if x.is(shape, "grpSp") {
+        let own = x.ensure_after(shape, "p:grpSpPr", ["nvGrpSpPr"])
+        return x.ensure_after(own, "a:xfrm", [])
+    }
+    if !x.is(shape, "sp") && !x.is(shape, "pic") && !x.is(shape, "cxnSp") { fail error("This shape cannot be moved.") }
+    let own = x.ensure_after(shape, "p:spPr", BEFORE_PROPERTIES)
+    x.ensure_after(own, "a:xfrm", [])
+}
+
+const BEFORE_PROPERTIES: [str; 4] = ["nvSpPr", "nvPicPr", "nvCxnSpPr", "blipFill"]
+
+/// Turns a shape to an angle in degrees.
+fn turn(mut x: office_files.Xml, xfrm: office_files.NodeId, rotation: f64) {
+    let angle = std.f64.round(std.f64.rem_euclid(rotation, 360.0) * 60000.0)
+    if angle == 0.0 || angle >= 21600000.0 { x.remove_attr(xfrm, "rot") } else { x.set_attr(xfrm, "rot", whole_text(angle)) }
+}
+
+/// Mirrors a shape from left to right and from top to bottom, or stops doing so.
+fn flip(mut x: office_files.Xml, xfrm: office_files.NodeId, flips: [Option<bool>; 2]) {
+    for i in 0..2 {
+        let name = if i == 0 { "flipH" } else { "flipV" }
+        if flips[i] is .Some(is_on) { if is_on { x.set_attr(xfrm, name, "1") } else { x.remove_attr(xfrm, name) } }
+    }
+}
+
+/// Writes a position. The inside of a group keeps its own coordinates, so it scales along.
+fn write_rect(mut x: office_files.Xml, xfrm: office_files.NodeId, rect: drawing.Rect) {
+    let old = rect
+    old.x = 0.0
+    old.y = 0.0
+    if x.child(xfrm, "off") is .Some(e) {
+        old.x = emu_attr(x, e, "x")
+        old.y = emu_attr(x, e, "y")
+    }
+    if x.child(xfrm, "ext") is .Some(e) {
+        old.w = emu_attr(x, e, "cx")
+        old.h = emu_attr(x, e, "cy")
+    }
+    put_pair(mut x, xfrm, "a:off", drawing.Point.at(rect.x, rect.y))
+    put_pair(mut x, xfrm, "a:ext", drawing.Point.at(rect.w, rect.h))
+    let is_group = if x.parent(xfrm) is .Some(own) { x.is(own, "grpSpPr") } else { false }
+    if !is_group { return }
+    if x.child(xfrm, "chOff").is_none() { put_pair(mut x, xfrm, "a:chOff", drawing.Point.at(old.x, old.y)) }
+    if x.child(xfrm, "chExt").is_none() { put_pair(mut x, xfrm, "a:chExt", drawing.Point.at(old.w, old.h)) }
+}
+
+priv const PLACES: [str; 4] = ["off", "ext", "chOff", "chExt"]
+
+/// Writes a place or a size of an `xfrm`.
+fn put_pair(mut x: office_files.Xml, xfrm: office_files.NodeId, name: str, value: drawing.Point) {
+    let e = x.ensure_after(xfrm, name, PLACES[..place_in(PLACES, name[2..])])
+    let (first, second) = if name.ends_with("xt") { ("cx", "cy") } else { ("x", "y") }
+    x.set_attr(e, first, slide_files.to_emu(value.x))
+    x.set_attr(e, second, slide_files.to_emu(value.y))
+}
+
+/// Gives a shape its own position when it only inherits one.
+fn pin(mut x: office_files.Xml, shape: office_files.NodeId, rect: drawing.Rect) fails { office_files.Error } {
+    let xfrm = xfrm_of(mut x, shape)?
+    if x.child(xfrm, "off").is_none() || x.child(xfrm, "ext").is_none() { write_rect(mut x, xfrm, rect) }
+}
+
+/// Changes one shape. A version of it for older programs gets the same change where it can.
+fn Editor.change<R>(mut ed: Editor, spot: Spot, work: (mut office_files.Xml, office_files.NodeId) -> std.Result<R, office_files.Error>) -> R fails { office_files.Error } {
+    let tree = ed.edited(spot.part)?
+    let all = twins(ed.deck.package.trees[tree], spot.node)
+    let done = work(mut ed.deck.package.trees[tree], spot.node)?
+    for i in 1..all.len() {
+        // A version for older programs is often a plain picture that this change does not suit.
+        let _ = work(mut ed.deck.package.trees[tree], all[i])
+    }
+    done
+}
+
+/// Changes of a position. What is left out stays as it is drawn.
+@derive(Copy)
+struct Move { x: Option<f64> = .None, y: Option<f64> = .None, width: Option<f64> = .None, height: Option<f64> = .None }
+
+fn Move.is_empty(m: Move) -> bool { m.x.is_none() && m.y.is_none() && m.width.is_none() && m.height.is_none() }
+
+/// Moves or sizes a shape.
+fn Editor.resize(mut ed: Editor, spot: Spot, to: Move) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    ed.before_move(spot.part)?
+    let grid: Option<slide_layout.Grid> = .None
+    let now = drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+    if table_of(ed.deck.package.trees[spot.tree], spot.node).is_some() {
+        let own = ed.drawn_box(spot)? ?? fail hidden_shape(spot.id)
+        now = own.placed.rect
+        grid = own.grid
+    } else { now = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).rect }
+    let rect = drawing.Rect.new(to.x ?? now.x, to.y ?? now.y, to.width ?? now.w, to.height ?? now.h)
+    let own = within_groups(ed.deck.package.trees[spot.tree], spot.node, rect)?
+    ed.change(spot) { mut x, shape =>
+        try {
+            let xfrm = xfrm_of(mut x, shape)?
+            write_rect(mut x, xfrm, own)
+            if grid is .Some(sizes) { if table_of(x, shape) is .Some(table) {
+                let wider: Option<f64> = if to.width is .Some(w) { .Some(w / std.f64.max(now.w, 1.0)) } else { .None }
+                let taller: Option<f64> = if to.height is .Some(h) { .Some(h / std.f64.max(now.h, 1.0)) } else { .None }
+                scale_table(mut x, table, sizes, [wider, taller])
+            } }
+        }
+    }?
+}

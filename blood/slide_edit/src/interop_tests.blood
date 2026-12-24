@@ -1,0 +1,277 @@
+/// Compares changes with those of the Rust program. See `crates/cowork-office/src/blood_interop/slide_edit.rs`.
+namespace slide_edit
+
+/// What two values differ in. Numbers may be a bit off, as Rust counts in single precision.
+fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> str {
+    if made.is_object() && wanted.is_object() {
+        for key in keys_in(wanted) {
+            let (.Some(a), .Some(b)) = (made.get_view(key), wanted.get_view(key)) else { return "$path.$key is missing" }
+            let found = json_difference(a, b, "$path.$key")
+            if found != "" { return found }
+        }
+        for key in keys_in(made) { if wanted.get_view(key).is_none() { return "$path.$key is new: ${made.encode()}" } }
+        return ""
+    }
+    if made.is_array() && wanted.is_array() {
+        if made.len() != wanted.len() { return "$path has ${made.len()} items, not ${wanted.len()}: ${made.encode()} ${wanted.encode()}" }
+        for i in 0..wanted.len() {
+            let (.Some(a), .Some(b)) = (made.at_view(i), wanted.at_view(i)) else { continue }
+            let found = json_difference(a, b, "$path.$i")
+            if found != "" { return found }
+        }
+        return ""
+    }
+    if made.as_f64() is .Some(a) { if wanted.as_f64() is .Some(b) { if std.f64.abs(a - b) <= 0.011 + std.f64.abs(b) * 0.00001 { return "" } } }
+    if made.encode() == wanted.encode() { "" } else { "$path is ${made.encode()}, not ${wanted.encode()}" }
+}
+
+fn keys_in(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, values } => ["${keys.get(i)}" for i in 0..values.len()]
+        _ => []
+    }
+}
+
+fn is_near_number(a: str, b: str) -> bool {
+    if a == b { return true }
+    let one = std.num.parse_f64(a) catch { std.Malformed { .. } => return false }
+    let other = std.num.parse_f64(b) catch { std.Malformed { .. } => return false }
+    std.f64.abs(one - other) <= 4.0 + std.f64.abs(other) * 0.000002 && std.f64.abs(other) >= 100.0
+}
+
+/// Text of elements where Rust writes the numbers of cells shorter or longer: only the value counts.
+fn is_same_text(a: str, b: str) -> bool {
+    if a == b { return true }
+    let one = std.num.parse_f64(a) catch { std.Malformed { .. } => return false }
+    let other = std.num.parse_f64(b) catch { std.Malformed { .. } => return false }
+    one == other
+}
+
+/// Like [[tree_difference]], for trees that two programs made.
+fn likeness(a: office_files.Xml, b: office_files.Xml) -> str {
+    let (one, other): (Option<office_files.NodeId>, Option<office_files.NodeId>) = (.Some(a.root()), .Some(b.root()))
+    loop {
+        let (.Some(p), .Some(q)) = (one, other) else { return if one.is_none() == other.is_none() { "" } else if one is .Some(own) { "there is more: ${a.outer(own)}" } else if other is .Some(own) { "this is missing: ${b.outer(own)}" } else { "" } }
+        if a.is_element(p) != b.is_element(q) { return "${around_node(a, p)} instead of ${around_node(b, q)}" }
+        if a.is_element(p) {
+            if a.full_name(p) != b.full_name(q) { return "${around_node(a, p)} instead of ${around_node(b, q)}" }
+            let (mine, yours) = (a.attrs(p), b.attrs(q))
+            for own in yours {
+                let .Some(value) = a.attr(p, own.name) else { return "${own.name}=${own.value} is missing in ${around_node(a, p)}" }
+                if !is_near_number(value, own.value) { return "${own.name} is $value, not ${own.value}, in ${around_node(a, p)}" }
+            }
+            if mine.len() != yours.len() { return "${around_node(a, p)} has other attributes than ${around_node(b, q)}" }
+        } else if !is_same_text(a.plain(p), b.plain(q)) { return "text '${a.plain(p)}' instead of '${b.plain(q)}'" }
+        one = a.next_inside(a.root(), p)
+        other = b.next_inside(b.root(), q)
+    }
+}
+
+fn around_node(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let near = if x.parent(id) is .Some(p) { p } else { id }
+    let text = x.outer(near)
+    let own = x.outer(id)
+    "${own[..own.floor_char_boundary(std.num.min(own.len(), 200))]} in ${text[..text.floor_char_boundary(std.num.min(text.len(), 700))]}"
+}
+
+/// What a part says, and those of a workbook in it, named like in Rust.
+struct Contents { all: std.BTreeMap<str, Vec<u8>> }
+
+fn Contents.of(d: slide_files.Deck) -> Contents fails { office_files.Error } {
+    let out = Contents { all: std.BTreeMap.new() }
+    let file = office_files.Package.open(d.save()?, .Slide)?
+    for name in file.names() {
+        let bytes = file.read(name)?
+        if name.ends_with(".xlsx") {
+            let book = office_files.Package.open(bytes, .Sheet)?
+            for inner in book.names() { out.all.insert("$name!$inner", book.read(inner)?) }
+        } else { out.all.insert(name.clone(), bytes) }
+    }
+    out
+}
+
+@overflow(wrap)
+fn sum_of(bytes: [u8]) -> str {
+    let sum: u64 = 0xcbf29ce484222325
+    for b in bytes { sum = (sum ^ b.to_u64()) * 0x100000001b3 }
+    let hex = ""
+    for i in 0..16u64 { hex.push("0123456789abcdef"[(sum >> (60 - i * 4)) % 16..(sum >> (60 - i * 4)) % 16 + 1]) }
+    "${bytes.len} bytes, $hex"
+}
+
+/// Relations and types in the order of their names, as the order in the file says nothing.
+fn settled(name: str, text: str) -> str fails { office_files.Error } {
+    if !name.ends_with(".rels") && name != "[Content_Types].xml" { return text.clone() }
+    let x = office_files.Xml.parse(text.clone(), .Slide)?
+    let all: Vec<str> = [x.outer(e) for e in x.elements(x.root())]
+    all.sort()
+    "<r>${std.text.join(all, "\n")}</r>"
+}
+
+/// The drawn picture for a video or sound has its name from its bytes, which another PNG writer makes otherwise. Gives the
+/// names there and here, when there is one such picture.
+fn drawn_names(before: Contents, after: Contents, wanted: std.json.Value) -> Option<(str, str)> {
+    let mine = [n.clone() for n in after.all.keys_cloned() if is_drawn(n) && !before.all.contains(n) && wanted.get_view(n).is_none()]
+    let yours = [n.clone() for n in keys_in(wanted) if is_drawn(n) && !after.all.contains(n)]
+    if mine.len() == 1 && yours.len() == 1 { .Some((yours[0].clone(), mine[0].clone())) } else { .None }
+}
+
+fn is_drawn(name: str) -> bool { name.starts_with("ppt/media/image-") && name.ends_with(".png") }
+
+/// How the parts differ from what Rust made. Empty when they are the same.
+fn parts_difference(before: Contents, after: Contents, wanted: std.json.Value) -> str fails { office_files.Error } {
+    let drawn = drawn_names(before, after, wanted)
+    let (there, here): (str, str) = if drawn is .Some(both) { both } else { ("", "") }
+    for name in after.all.keys_cloned() {
+        if name == "docProps/core.xml" || name == here || wanted.get_view(name).is_some() || before.all.get_cloned(name) == after.all.get_cloned(name) { continue }
+        return "$name is only changed here: ${(after.all.get_cloned(name) ?? []).to_str() catch { std.Malformed { .. } => "bytes" }}"
+    }
+    for name in before.all.keys_cloned() { if !after.all.contains(name) && wanted.get_view(name).is_none() { return "$name is only gone here" } }
+    for name in keys_in(wanted) {
+        if name == there { continue }
+        let .Some(value) = wanted.get_view(name) else { continue }
+        let own = after.all.get_cloned(name)
+        if value.is_null() {
+            if own.is_some() { return "$name is still there" }
+            continue
+        }
+        let .Some(bytes) = own else { return "$name is missing" }
+        let text = value.as_str() ?? ""
+        if there != "" { text = text.replace(there["ppt/media/".len()..], here["ppt/media/".len()..]) }
+        if !name.ends_with(".xml") && !name.ends_with(".rels") {
+            if sum_of(bytes) != text { return "$name is ${sum_of(bytes)}, not $text" }
+            continue
+        }
+        let mine = settled(name, bytes.to_str() catch { std.Malformed { .. } => return "$name is no text" })?
+        let yours = settled(name, text)?
+        if name.ends_with(".rels") || name == "[Content_Types].xml" {
+            if mine != yours { return "$name: ${office_fixtures.difference(mine, yours)}" }
+            continue
+        }
+        let found = likeness(office_files.Xml.parse(mine, .Slide)?, office_files.Xml.parse(yours, .Slide)?)
+        if found != "" { return "$name: $found" }
+    }
+    ""
+}
+
+struct Bench { decks: Vec<Vec<u8>>, files: Files }
+
+fn count_in(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(own) { own.as_u64() ?? 0 } else { 0 } }
+
+fn texts_in(v: std.json.Value) -> Vec<str> { [if v.at_view(i) is .Some(own) { own.as_str() ?? "" } else { "" } for i in 0..v.len()] }
+
+fn numbers_of(v: std.json.Value) -> Vec<u64> { [if v.at_view(i) is .Some(own) { own.as_u64() ?? 0 } else { 0 } for i in 0..v.len()] }
+
+/// Does what one case says. Gives the answer.
+fn act(b: Bench, mut ed: Editor, case: std.json.Value) -> std.json.Value fails { office_files.Error } {
+    if case.get_view("ops") is .Some(operations) {
+        return provide { drawing_fonts.FontFiles.Nothing } { list_value(ed.edit(operations, b.files)?) }
+    }
+    if case.get_view("clip") is .Some(own) {
+        let from = Editor.new(slide_files.Deck.open(b.decks[count_in(own, "deck")].clone())?, test_drawer())
+        let same = count_in(own, "deck") == count_in(case, "deck")
+        if same {
+            from.deck.package.origin = 5
+            ed.deck.package.origin = 5
+        }
+        let clip = if own.get_view("shapes") is .Some(list) { Clip.shapes(mut from, id_at(mut from, count_in(own, "slide"))?, texts_in(list))? } else {
+            let ids: Vec<str> = []
+            if own.get_view("slides") is .Some(list) { for position in numbers_of(list) { ids.push(id_at(mut from, position)?) } }
+            Clip.slides(mut from, ids)?
+        }
+        let slide = id_at(mut ed, count_in(case, "on"))?
+        let words = clip.text()
+        return provide { drawing_fonts.FontFiles.Nothing } { Answer {}.text("text", words).with("new", texts_value(ed.paste(mut clip, slide)?)).value() }
+    }
+    let own = case.get_view("words") ?? fail error("The case says nothing.")
+    let of = slide_files.WordsOf { shape: told(own, "shape") }
+    if own.get_view("cell") is .Some(cell) { if cell.is_array() { of.cell = .Some(slide_files.CellPlace { row: numbers_of(cell)[0], column: numbers_of(cell)[1] }) } }
+    let slide = id_at(mut ed, count_in(own, "slide"))?
+    if own.get_view("format") is .Some(format) {
+        let span: Vec<u64> = if own.get_view("span") is .Some(v) { numbers_of(v) } else { [0, 0] }
+        provide { drawing_fonts.FontFiles.Nothing } { ed.format_words(slide, of, slide_files.Span { from: span[0], to: span[1] }, format)? }
+        return .Null
+    }
+    let sources: Vec<Source> = []
+    if own.get_view("sources") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(one) {
+        sources.push(Source { at: numbers_of(one)[0], is_old: one.at_view(1) == .Some(std.json.Value.Bool(true)) })
+    } } }
+    provide { drawing_fonts.FontFiles.Nothing } { ed.retype(slide, of, told(own, "text"), sources)? }
+    .Null
+}
+
+/// How one case comes out otherwise than in Rust. Empty when it is the same.
+fn case_difference(b: Bench, case: std.json.Value, wanted: std.json.Value) -> str fails { office_files.Error } {
+    if wanted.get_view("panic").is_some() { return "" }
+    let error: Option<str> = if wanted.get_view("error") is .Some(own) { own.as_str() } else { .None }
+    if case.get_view("create") is .Some(outline) {
+        let made = provide { drawing_fonts.FontFiles.Nothing } { try create(outline, b.files, test_drawer(), NOW) }
+        return match made {
+            .Ok(done) => {
+                if error is .Some(message) { return "It was made. Rust says '$message'" }
+                if wanted.get_view("answer") is .Some(answer) {
+                    let found = json_difference(list_value(done.slides.clone()), answer, "answer")
+                    if found != "" { return found }
+                }
+                parts_difference(Contents { all: std.BTreeMap.new() }, Contents.of(done.editor.deck)?, wanted.get_view("parts") ?? std.json.Value.Null)?
+            }
+            .Err(e) => if (error ?? "") == e.message { "" } else { "It says '${e.message}', and Rust ${error ?? "made it"}" }
+        }
+    }
+    let ed = Editor.new(slide_files.Deck.open(b.decks[count_in(case, "deck")].clone())?, test_drawer())
+    let before = Contents.of(ed.deck)?
+    let done = try act(b, mut ed, case)
+    match done {
+        .Ok(answer) => {
+            if error is .Some(message) { return "It was done. Rust says '$message'" }
+            if wanted.get_view("answer") is .Some(own) {
+                let found = json_difference(answer, own, "answer")
+                if found != "" { return found }
+            }
+            parts_difference(before, Contents.of(ed.deck)?, wanted.get_view("parts") ?? std.json.Value.Null)?
+        }
+        .Err(e) => if (error ?? "") == e.message { "" } else { "It says '${e.message}', and Rust '${error ?? "did it"}'" }
+    }
+}
+
+priv const AREA: str = "interop/slide_edit"
+
+fn kept_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } { office_fixtures.bytes("$AREA/$name") catch { std.sys.IoError { .. } => fail error("There is no file $name.") } }
+
+fn json_file(bytes: [u8]) -> std.json.Value fails { office_files.Error } {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail error("This is no text.") }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail error("This is no JSON.") }
+}
+
+fn bench_of() -> Bench needs { std.sys.Fs } fails { office_files.Error } {
+    let files = Files.new()
+    files.today = "7/25/2026"
+    files.add("photo.png", kept_file("photo.png")?)
+    files.add("talk.wav", sound())
+    files.add("notes.txt", std.bytes.of_str("These are only words."))
+    let decks = [kept_file(name)? for name in texts_in(json_file(kept_file("decks.json")?)?)]
+    files.add("other.pptx", decks[1].clone())
+    files.add("other.ppt", old_file("deck.ppt")?)
+    Bench { decks, files }
+}
+
+fn unpacked(bytes: [u8]) -> std.json.Value fails { office_files.Error } {
+    let text = std.compress.gzip.decompress(bytes, 1000000000) catch { _ => fail error("This is not packed.") }
+    json_file(text)?
+}
+
+/// Every case that comes out otherwise than in Rust, up to `most`.
+fn case_differences(cases: std.json.Value, results: std.json.Value, most: u64) -> str needs { std.sys.Fs } fails { office_files.Error } {
+    let b = bench_of()?
+    if cases.len() != results.len() { return "There are ${cases.len()} cases and ${results.len()} results." }
+    let out: Vec<str> = []
+    for i in 0..cases.len() {
+        let (.Some(case), .Some(wanted)) = (cases.at_view(i), results.at_view(i)) else { continue }
+        let found = case_difference(b, case, wanted)?
+        if found != "" { out.push("$i ${case.encode()}\n    $found") }
+        if out.len() >= most { return std.text.join(out, "\n") }
+    }
+    std.text.join(out, "\n")
+}
+
+test "changes come out as in Rust" { provide { std.sys.Host } { assert case_differences(json_file(kept_file("cases.json")?)?, unpacked(kept_file("results.json.gz")?)?, 1)? == "" } }

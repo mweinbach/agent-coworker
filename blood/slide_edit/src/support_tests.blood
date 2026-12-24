@@ -1,0 +1,344 @@
+/// What the tests of this package share: decks from outlines, and a reader that tells what is on a slide.
+namespace slide_edit
+
+const NOW: str = "2026-01-02T03:04:05Z"
+
+fn test_drawer() -> slide_layout.Drawer { slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())) }
+
+/// Reads JSON. Tests write it with single quotes.
+fn json_of(text: str) -> std.json.Value fails { office_files.Error } { std.json.Value.parse(text.replace("'", "\"")) catch { std.json.Bad { .. } => fail error("This is not JSON: $text") } }
+
+fn photo(width: f64, height: f64) -> Vec<u8> fails { office_files.Error } {
+    let page = drawing.Page { width, height, background: drawing.Color.rgb(10, 120, 200), ops: [] }
+    let picture = drawing_raster.rasterize(page, drawing.Pictures.new(), drawing_raster.NoFonts {}, drawing_raster.Options { scale: 1.0, max_side: 4000 }) catch { drawing_raster.Error { message } => fail error(message) }
+    drawing_raster.encode_png(picture) catch { drawing_raster.Error { message } => fail error(message) }
+}
+
+/// A sound of five seconds.
+fn sound() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("RIFF\0\0\0\0WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(8000)
+    out.push_u32_le(16000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(80000)
+    out.resize_u8(out.len() + 80000, 0)
+    out
+}
+
+fn test_files() -> Files fails { office_files.Error } {
+    let out = Files.new()
+    out.add("photo.png", photo(40.0, 20.0)?)
+    out.add("talk.wav", sound())
+    out.add("notes.txt", std.bytes.of_str("These are only words."))
+    out
+}
+
+/// A new deck, saved and opened again.
+fn themed(theme: str, slides: str) -> Editor fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = create(json_of("{'title': 'Test', 'theme': '$theme', 'slides': $slides}")?, test_files()?, test_drawer(), NOW)?
+        let ed: Editor = made.editor
+        reopen(mut ed)?
+        ed
+    }
+}
+
+fn build(slides: str) -> Editor fails { office_files.Error } { themed("clean", slides)? }
+
+fn reopen(mut ed: Editor) fails { office_files.Error } {
+    ed.deck = slide_files.Deck.open(ed.deck.save()?)?
+    ed.forget()
+    ed.batch = Batch.new()
+}
+
+/// Everything in the deck, to compare two states of it.
+fn snapshot(ed: Editor) -> std.BTreeMap<str, Vec<u8>> fails { office_files.Error } {
+    let out: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    for name in ed.deck.package.names() { out.insert(name.clone(), ed.deck.package.read(name)?) }
+    out
+}
+
+/// The first difference between two states. Empty when there is none.
+fn differs(a: std.BTreeMap<str, Vec<u8>>, b: std.BTreeMap<str, Vec<u8>>) -> str {
+    for name in a.keys_cloned() {
+        let .Some(other) = b.get_view(name) else { return "$name is gone" }
+        if a.get_view(name) is .Some(own) { if own.view_of() != other.view_of() { return "$name is different" } }
+    }
+    for name in b.keys_cloned() { if !a.contains(name) { return "$name is new" } }
+    ""
+}
+
+/// Compares two trees node by node, whatever their numbers are.
+fn tree_difference(a: office_files.Xml, b: office_files.Xml) -> str {
+    let (one, other): (Option<office_files.NodeId>, Option<office_files.NodeId>) = (.Some(a.root()), .Some(b.root()))
+    loop {
+        let .Some(p) = one else { return if other.is_some() { "there is more" } else { "" } }
+        let .Some(q) = other else { return "there is less" }
+        if a.is_element(p) != b.is_element(q) || (a.is_element(p) && (a.full_name(p) != b.full_name(q) || a.child_count(p) != b.child_count(q))) { return "${a.full_name(p)} and ${b.full_name(q)}" }
+        if a.is_element(p) {
+            let (mine, yours) = (a.attrs(p), b.attrs(q))
+            if mine.len() != yours.len() { return "attributes of ${a.full_name(p)}" }
+            for i in 0..mine.len() { if mine[i].name != yours[i].name || mine[i].value != yours[i].value { return "attribute ${mine[i].name} of ${a.full_name(p)}" } }
+        } else if a.plain(p) != b.plain(q) { return "text ${a.plain(p)}" }
+        one = a.next_inside(a.root(), p)
+        other = b.next_inside(b.root(), q)
+    }
+}
+
+/// What is wrong with the deck: relations that lead nowhere, parts without a type or a link to them, numbers that two shapes
+/// have, and trees that aren't what a program reads from the saved file. Empty when it is sound.
+fn faults(mut ed: Editor) -> str fails { office_files.Error } {
+    let names = ed.deck.package.names()
+    let linked: std.BTreeSet<str> = std.BTreeSet.new()
+    let owners: Vec<str> = [""]
+    for name in names { if !name.ends_with(".rels") && name != "[Content_Types].xml" { owners.push(name.clone()) } }
+    for name in owners {
+        for own in ed.deck.package.relations(name)? {
+            if own.is_external { continue }
+            if own.path != "" && !ed.deck.package.has(own.path) { return "$name links to ${own.path}, which is missing" }
+            let _ = linked.insert(std.text.lower(own.path))
+        }
+    }
+    for name in owners {
+        if name == "" { continue }
+        if ed.deck.package.type_of(name)?.is_none() { return "$name has no type" }
+        if !linked.contains(std.text.lower(name)) { return "nothing links to $name" }
+    }
+    stale(mut ed)?
+}
+
+/// What the editor holds that isn't in the saved file. Empty when all is.
+fn stale(mut ed: Editor) -> str fails { office_files.Error } {
+    let fresh = slide_files.Deck.open(ed.deck.save()?)?
+    for name in ed.deck.package.names() {
+        if !name.ends_with(".xml") || name == "[Content_Types].xml" { continue }
+        let (one, other) = (try ed.deck.package.open_xml(name), try fresh.package.open_xml(name))
+        if one is .Ok(a) { if other is .Ok(b) {
+            let found = tree_difference(ed.deck.package.trees[a], fresh.package.trees[b])
+            if found != "" { return "$name reads differently: $found" }
+        } else { return "$name can't be read again" } }
+    }
+    let slides = ed.deck.slides()?
+    if ed.slides is .Some(known) {
+        if known.len() != slides.len() { return "the list of slides is old" }
+        for i in 0..known.len() { if known[i].id != slides[i].id || known[i].part != slides[i].part { return "slide ${i + 1} is another one" } }
+    }
+    ""
+}
+
+/// Applies operations, and checks that they can be undone and done again, and that the saved deck is sound. Then goes on with
+/// the saved one.
+fn edited(mut ed: Editor, operations: str) -> std.json.Value fails { office_files.Error } {
+    let old = snapshot(ed)?
+    let before = ed.version()
+    let done: Vec<std.json.Value> = provide { drawing_fonts.FontFiles.Nothing } { ed.edit(json_of(operations)?, test_files()?)? }
+    let after = ed.version()
+    let new = snapshot(ed)?
+    if !ed.restore(before) { fail error("The state before is gone.") }
+    let undone = differs(old, snapshot(ed)?)
+    if undone != "" { fail error("Undoing left something: $undone") }
+    if !ed.restore(after) { fail error("The state after is gone.") }
+    let again = differs(new, snapshot(ed)?)
+    if again != "" { fail error("Doing it again left something: $again") }
+    let wrong = faults(mut ed)?
+    if wrong != "" { fail error(wrong) }
+    reopen(mut ed)?
+    list_value(done)
+}
+
+/// The error of operations that can't be done, which must not leave anything.
+fn refused(mut ed: Editor, operations: str) -> str fails { office_files.Error } {
+    let old = snapshot(ed)?
+    let result = try refuse_or(mut ed, json_of(operations)?, test_files()?)
+    let left = differs(old, snapshot(ed)?)
+    if left != "" { return "It left something: $left" }
+    match result {
+        .Ok(_) => "It was done."
+        .Err(e) => e.message.clone()
+    }
+}
+
+fn refuse_or(mut ed: Editor, operations: std.json.Value, files: Files) -> Vec<std.json.Value> fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } { ed.edit(operations, files)? }
+}
+
+/// A value inside of another, such as `shapes.1.text`: text as it is, everything else as JSON with single quotes, and `-` for what isn't there.
+fn told(v: std.json.Value, path: str) -> str {
+    let mark = path.find(".") catch { std.NotFound { .. } => path.len() }
+    let name = path[..mark].clone()
+    let rest = if mark < path.len() { path[mark + 1..].clone() } else { "" }
+    let inner = if v.is_array() { v.at_view(std.num.parse_u64(name) catch { std.Malformed { .. } => return "-", std.Overflow { .. } => return "-" }) } else { v.get_view(name) }
+    let .Some(own) = inner else { return "-" }
+    if rest != "" { return told(own, rest) }
+    own.as_str() ?? own.encode().replace("\"", "'")
+}
+
+fn part_at(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let all = ed.deck.slides()?
+    if position == 0 || position > all.len() { fail error("There is no slide $position.") }
+    all[position - 1].part.clone()
+}
+
+fn id_at(mut ed: Editor, position: u64) -> str fails { office_files.Error } { ed.deck.slides()?[position - 1].id.clone() }
+
+fn drawn(mut ed: Editor, position: u64) -> slide_layout.DrawnSlide fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    provide { drawing_fonts.FontFiles.Nothing } { ed.drawer.draw(mut ed.deck, part, position, slide_layout.DrawOptions {})? }
+}
+
+fn boxed(mut ed: Editor, position: u64, id: str) -> slide_layout.ShapeBox fails { office_files.Error } {
+    for own in drawn(mut ed, position)?.shapes { if own.id == id { return own.clone() } }
+    fail error("There is no shape $id.")
+}
+
+fn rounded(v: f64) -> f64 { std.f64.round(v * 10.0) / 10.0 }
+
+/// Where a shape is, such as `100 100 60 40`.
+fn place(mut ed: Editor, position: u64, id: str) -> str fails { office_files.Error } {
+    let r = boxed(mut ed, position, id)?.placed.rect
+    "${number_value(rounded(r.x)).encode()} ${number_value(rounded(r.y)).encode()} ${number_value(rounded(r.w)).encode()} ${number_value(rounded(r.h)).encode()}"
+}
+
+fn xml_at(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    ed.deck.package.text(part)?
+}
+
+/// Adds shapes as XML on top of the others.
+fn draw_in(mut ed: Editor, position: u64, source: str) fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    let tree = ed.deck.package.open_xml(part)?
+    let list = shape_list_of(ed.deck.package.trees[tree]) ?? fail error("There are no shapes.")
+    let node = ed.deck.package.trees[tree].fragment(source)?
+    ed.deck.package.trees[tree].append(list, node)
+}
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// How many parts have this in their name.
+fn count_parts(ed: Editor, what: str) -> u64 {
+    let n: u64 = 0
+    for name in ed.deck.package.names() { if name.contains(what) && !name.ends_with(".rels") { n += 1 } }
+    n
+}
+
+/// The rows of a chart as they are in its sheet, with the names on top.
+fn chart_rows(root: slide_files.Element) -> std.json.Value {
+    let names: Vec<std.json.Value> = [text_value("")]
+    let columns: Vec<Vec<str>> = []
+    let labels: Vec<str> = []
+    for e in root.tree.find_all(root.id, "ser") {
+        let ser = slide_files.Element { tree: root.tree, id: e }
+        names.push(text_value(if ser.tree.find(ser.id, "v") is .Some(own) { ser.tree.all_text(own) } else { "" }))
+        for (place, tag) in [(0u64, "cat"), (1, "val")] {
+            let own: Vec<str> = []
+            if ser.child(tag) is .Some(holder) {
+                for pt in root.tree.find_all(holder.id, "pt") {
+                    let index = std.num.parse_u64(root.tree.attr(pt, "idx") ?? "0") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                    while own.len() <= index { own.push("") }
+                    own[index] = root.tree.all_text(pt)
+                }
+            }
+            if place == 1 { columns.push(own) } else if own.len() > labels.len() { labels = own }
+        }
+    }
+    let rows: Vec<std.json.Value> = [list_value(names)]
+    for i in 0..labels.len() {
+        let row: Vec<std.json.Value> = [text_value(labels[i])]
+        for own in columns { row.push(text_value(own.get_cloned(i) ?? "")) }
+        rows.push(list_value(row))
+    }
+    list_value(rows)
+}
+
+/// The rows of a table. A cell that another one covers is null.
+fn table_rows(tbl: slide_files.Element) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for tr in tbl.tree.all(tbl.id, "tr") {
+        let row: Vec<std.json.Value> = []
+        for tc in tbl.tree.all(tr, "tc") {
+            let cell = slide_files.Element { tree: tbl.tree, id: tc }
+            let is_covered = cell.attr("hMerge") == .Some("1") || cell.attr("vMerge") == .Some("1")
+            row.push(if is_covered { std.json.Value.Null } else if cell.child("txBody") is .Some(body) { text_value(slide_files.body_text(body)) } else { text_value("") })
+        }
+        rows.push(list_value(row))
+    }
+    list_value(rows)
+}
+
+/// What is on a slide, much like the tool that reads slides tells it.
+fn shown(mut ed: Editor, position: u64) -> std.json.Value fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    let slide = drawn(mut ed, position)?
+    let tree = ed.deck.package.open_xml(part)?
+    let shapes: Vec<std.json.Value> = []
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        let known: Option<slide_layout.ShapeBox> = .None
+        for one in slide.shapes { if one.id == own.id { known = .Some(one.clone()) } }
+        let out = Answer {}.text("id", own.id)
+        let element = at(ed.deck.package.trees[tree], own.node)
+        if known is .Some(one) {
+            out = out.text("type", one.kind).text("name", one.name).number("x", rounded(one.placed.rect.x)).number("y", rounded(one.placed.rect.y)).number("width", rounded(one.placed.rect.w)).number("height", rounded(one.placed.rect.h))
+            if one.text is .Some(fit) {
+                out = out.number("text_size", fit.smallest)
+                if fit.color is .Some(color) { out = out.text("text_color", "${color.r} ${color.g} ${color.b}") }
+            }
+        }
+        if element.child("txBody") is .Some(body) {
+            out = out.text("text", slide_files.body_text(body))
+            let paragraphs: Vec<std.json.Value> = []
+            for p in body.tree.all(body.id, "p") {
+                let level = std.num.parse_u64(body.tree.attr(body.tree.child(p, "pPr") ?? p, "lvl") ?? "0") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                paragraphs.push(Answer {}.text("text", slide_files.paragraph_text(slide_files.Element { tree: body.tree, id: p })).count("level", level + 1).value())
+            }
+            out = out.with("paragraphs", list_value(paragraphs))
+        }
+        if element.path(["graphic", "graphicData", "tbl"]) is .Some(tbl) { out = out.with("rows", table_rows(tbl)) }
+        let chart: Option<str> = .None
+        if element.path(["graphic", "graphicData", "chart"]) is .Some(link) { chart = element.tree.rel_id(link.id, "id") }
+        if chart is .Some(id) {
+            let name = (ed.deck.package.relation(part, id)? ?? fail error("The chart is gone.")).path
+            let own = ed.deck.package.read_xml(name)?
+            out = out.with("data", chart_rows(slide_files.root_of(own)))
+        }
+        shapes.push(out.value())
+    }
+    let chain = ed.deck.chain(part)?
+    let out = Answer {}.with("shapes", list_value(shapes)).text("notes", ed.deck.speaker_notes(part)).text("background", "${slide.background.r} ${slide.background.g} ${slide.background.b}")
+    let title = slide_files.slide_title(chain.slide_root(ed.deck)) ?? "-"
+    out = out.text("title", title)
+    let layout = slide_files.linked_part(ed.deck.package, part, "slideLayout") ?? ""
+    for own in ed.deck.layouts() { if own.part == layout { out = out.text("layout", own.name) } }
+    match slide_motion.Motion.of(ed.deck, chain).json() {
+        .Object { keys, values } => for i in 0..keys.len() { out.put(keys.get(i), values.get(i).clone()) }
+        _ => {}
+    }
+    out.value()
+}
+
+fn shape_in(slide: std.json.Value, id: str) -> std.json.Value {
+    let .Some(all) = slide.get_view("shapes") else { return .Null }
+    for i in 0..all.len() { if all.at_view(i) is .Some(own) { if told(own, "id") == id { return own.to_owned() } } }
+    .Null
+}
+
+fn titles(mut ed: Editor) -> str fails { office_files.Error } {
+    let out: Vec<str> = []
+    for own in ed.deck.slides()? {
+        let tree = ed.deck.package.open_xml(own.part)?
+        out.push(slide_files.slide_title(slide_files.root_of(ed.deck.package.trees[tree])) ?? "-")
+    }
+    std.text.join(out, " | ")
+}
+
+fn issues_of(mut ed: Editor) -> str fails { office_files.Error } {
+    let out: Vec<str> = []
+    for i in 0..ed.deck.slides()?.len() { for own in drawn(mut ed, i + 1)?.check() { out.push("${own.kind.name()} ${std.text.join(own.shapes, " ")}") } }
+    std.text.join(out, ", ")
+}

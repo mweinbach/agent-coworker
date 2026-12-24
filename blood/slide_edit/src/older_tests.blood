@@ -1,0 +1,39 @@
+/// Decks that were converted from the old format.
+namespace slide_edit
+
+fn old_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } { office_fixtures.bytes(name) catch { std.sys.IoError { .. } => fail error("There is no file $name.") } }
+
+test "a converted deck can be edited" {
+    provide { std.sys.Host } {
+        let bytes = old_file("deck.ppt")?
+        let old = slide_older.convert(bytes, "7/25/2026")?
+        let first_deck: slide_files.Deck = old.deck
+        let ed = Editor.new(first_deck, test_drawer())
+        let count = ed.slide_count()?
+        let first = ""
+        let part = part_at(mut ed, 1)?
+        let tree = ed.deck.package.open_xml(part)?
+        for own in list_shapes(ed.deck.package.trees[tree]) { if first == "" && ed.deck.package.trees[tree].child(own.node, "txBody").is_some() { first = own.id.clone() } }
+        let files = Files.new()
+        files.today = "7/25/2026"
+        files.add("other.ppt", bytes)
+        let _ = refuse_or(mut ed, json_of("[{ 'op': 'set_text', 'slide': 1, 'shape': '$first', 'text': 'New plan' }, { 'op': 'add_slide', 'title': 'More' }, { 'op': 'duplicate_slide', 'slide': 1, 'position': 2 }, { 'op': 'copy_slides', 'from_file': 'other.ppt', 'all': true }]")?, files)?
+        assert faults(mut ed)? == ""
+        assert ed.slide_count()? == count * 2 + 2
+        assert told(shape_in(shown(mut ed, 1)?, first), "text") == "New plan"
+        assert told(shape_in(shown(mut ed, 2)?, first), "text") == "New plan"
+        assert told(shown(mut ed, count + 2)?, "title") == "More"
+        // Every slide and every shape can be changed and taken away.
+        while ed.slide_count()? > 1 { let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 1 }]")? }
+        let again = clip_of(mut ed, 1, all_ids(mut ed, 1)?)?
+        let other = build("[{ 'layout': 'blank' }]")?
+        let _ = paste_on(mut other, mut again, 1)?
+        assert faults(mut other)? == ""
+    }
+}
+
+fn all_ids(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    let tree = ed.deck.package.open_xml(part)?
+    std.text.join([own.id.clone() for own in list_shapes(ed.deck.package.trees[tree])], " ")
+}

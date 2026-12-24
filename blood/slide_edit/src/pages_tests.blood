@@ -1,0 +1,168 @@
+namespace slide_edit
+
+/// Shapes that need care: a group that stretches what is in it, one shape in two versions, and something unknown.
+const GROUPED: str = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"20\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"2540000\" cy=\"1270000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"1270000\" cy=\"635000\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"21\" name=\"Inner\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"127000\" y=\"127000\"/><a:ext cx=\"254000\" cy=\"254000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:sp></p:grpSp>"
+const TWO_VERSIONS: str = "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\"><p:sp><p:nvSpPr><p:cNvPr id=\"21\" name=\"New\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"127000\" cy=\"127000\"/></a:xfrm></p:spPr></p:sp></mc:Choice><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id=\"21\" name=\"Old\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"127000\" cy=\"127000\"/></a:xfrm></p:spPr></p:sp></mc:Fallback></mc:AlternateContent>"
+const UNKNOWN: str = "<x:odd xmlns:x=\"urn:x\" note=\"a &amp; b\">kept</x:odd>"
+
+fn unusual() -> Editor fails { office_files.Error } {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }]")?
+    for source in [GROUPED, TWO_VERSIONS, UNKNOWN] { draw_in(mut ed, 1, source)? }
+    ed
+}
+
+test "the embedded workbook matches the chart" {
+    let ed = build("[{ 'layout': 'chart', 'title': 'T', 'chart': { 'categories': ['Q1', 'Q2'], 'series': [{ 'name': 'Sales', 'values': [3, null] }] } }]")?
+    let done = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '4', 'categories': ['Q1', 'Q2', 'Q3'], 'series': [{ 'name': 'Sales', 'values': [3, 4, 5] }, { 'name': 'Costs', 'values': [1, 1, 2] }] }]")?
+    assert told(done, "0.series") == "2"
+    let book = ""
+    for name in ed.deck.package.names() { if name.ends_with(".xlsx") { book = name.clone() } }
+    let sheets = office_files.Package.open(ed.deck.package.read(book)?, .Sheet)?
+    let sheet = sheets.read_xml("xl/worksheets/sheet1.xml")?
+    let cells: Vec<str> = []
+    for e in sheet.find_all(sheet.root(), "c") { cells.push("${sheet.attr(e, "r") ?? ""} ${sheet.all_text(e)}") }
+    for wanted in ["C1 Costs", "A4 Q3", "C4 2"] { assert cells.contains("$wanted") }
+    assert told(shown(mut ed, 1)?, "shapes.1.data.3") == "['Q3','5','2']"
+}
+
+test "a failed batch changes nothing" {
+    let ed = build("[{ 'title': 'Keep', 'body': 'me' }]")?
+    let wrong = refused(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '2', 'text': 'Changed' }, { 'op': 'set_text', 'slide': 1, 'shape': '99', 'text': 'x' }]")?
+    assert wrong.starts_with("Operation 2 (set_text)")
+    assert wrong.contains("Its shapes are: 2, 3")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '2', 'txt': 'x' }]")?.contains("'text' is required")
+    assert refused(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '2', 'text': 'x', 'colour': 'red' }]")?.contains("Unknown field colour")
+    assert refused(mut ed, "[{ 'op': 'delete_slide', 'slide': 1 }]")?.contains("at least one slide")
+    assert refused(mut ed, "[{ 'op': 'paint', 'slide': 1 }]")?.starts_with("Operation 1 (paint): There is no such operation. Use one of: add_slide, ")
+}
+
+test "slides can be copied, moved and deleted" {
+    let ed = build("[{ 'title': 'One', 'notes': 'n1' }, { 'layout': 'chart', 'title': 'Two', 'chart': { 'categories': ['a'], 'series': [{ 'values': [1] }] } }, { 'title': 'Three', 'body': [{ 'text': 'to two', 'link': 'slide:2' }] }]")?
+    let _ = edited(mut ed, """
+        [
+            { "op": "duplicate_slide", "slide": 2, "ref": "copy" },
+            { "op": "set_text", "slide": "copy", "shape": "2", "text": "Copy" },
+            { "op": "set_chart_data", "slide": "copy", "shape": "4", "series": [{ "values": [7] }] },
+            { "op": "move_slide", "slide": "copy", "position": 1 },
+            { "op": "duplicate_slide", "slide": "s256", "position": 5 }
+        ]
+        """)?
+    assert titles(mut ed)? == "Copy | One | Two | Three | One"
+    assert told(shown(mut ed, 1)?, "shapes.1.data.1.1") == "7"
+    assert told(shown(mut ed, 3)?, "shapes.1.data.1.1") == "1"
+    assert told(shown(mut ed, 5)?, "notes") == "n1"
+
+    // The link to a deleted slide goes, but its words stay.
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slides': ['s257', 1] }]")?
+    assert titles(mut ed)? == "One | Three | One"
+    assert told(shown(mut ed, 2)?, "shapes.1.text") == "to two"
+    assert count_parts(ed, "chart") == 0 && count_parts(ed, "embeddings") == 0
+}
+
+test "edits find the shape that drawing named" {
+    let ed = unusual()?
+    let seen = [s.id.clone() for s in drawn(mut ed, 1)?.shapes]
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let found = [s.id.clone() for s in list_shapes(ed.deck.package.trees[tree])]
+    assert found.contains("21#2")
+    seen.sort()
+    found.sort()
+    assert seen == found
+}
+
+test "shapes in groups move in slide coordinates" {
+    let ed = unusual()?
+    let done = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '21', 'x': 200, 'y': 150, 'width': 60 }, { 'op': 'set_position', 'slide': 1, 'shape': '21#2', 'x': 30, 'height': 40 }]")?
+    assert "${told(done, "0.x")} ${told(done, "0.y")} ${told(done, "0.width")} ${told(done, "0.height")}" == "200 150 60 40"
+    // Both versions of the second shape moved, and what is unknown stayed.
+    let source = xml_at(mut ed, 1)?
+    assert count_of(source, "<a:off x=\"381000\" y=\"0\"/>") == 2
+    assert source.contains(UNKNOWN)
+}
+
+test "deleting a shape removes its picture and animation" {
+    let ed = build("[{ 'layout': 'picture', 'title': 'T', 'picture': 'photo.png' }]")?
+    let id = told(shown(mut ed, 1)?, "shapes.1.id")
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let timing = ed.deck.package.trees[tree].fragment("<p:timing><p:tnLst><p:par><p:cTn id=\"1\"><p:childTnLst><p:seq><p:cTn id=\"2\" nodeType=\"mainSeq\"><p:childTnLst><p:par><p:cTn id=\"3\"><p:childTnLst><p:set><p:cBhvr><p:cTn id=\"4\"/><p:tgtEl><p:spTgt spid=\"$id\"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>")?
+    let root = ed.deck.package.trees[tree].root()
+    ed.deck.package.trees[tree].append(root, timing)
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '$id' }]")?
+    assert !xml_at(mut ed, 1)?.contains("spTgt")
+    assert count_parts(ed, "media") == 0
+}
+
+test "a new layout takes over the text" {
+    let ed = build("[{ 'layout': 'two_columns', 'title': 'T', 'left': ['l'], 'right': ['r'] }]")?
+    let _ = edited(mut ed, "[{ 'op': 'set_layout', 'slide': 1, 'layout': 'Title and Content' }]")?
+    let read = shown(mut ed, 1)?
+    assert told(read, "layout") == "Title and Content"
+    assert told(shape_in(read, "3"), "width") == "852"
+    // The second column has no place in the new layout and stays where it was.
+    assert told(shape_in(read, "4"), "text") == "r"
+    assert told(shape_in(read, "4"), "x") == "492"
+}
+
+test "deck settings reach every slide" {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }]")?
+    let _ = edited(mut ed, """
+        [
+            { "op": "set_theme_colors", "colors": { "background1": "#101010", "text1": "#F0F0F0" } },
+            { "op": "set_theme_fonts", "heading": "Georgia" },
+            { "op": "set_slide_size", "size": "4:3" },
+            { "op": "set_footer", "slide_numbers": true, "footer": "Draft" }
+        ]
+        """)?
+    let read = shown(mut ed, 1)?
+    assert told(read, "background") == "16 16 16"
+    assert told(shape_in(read, "2"), "text_color") == "240 240 240"
+    assert told(shape_in(read, "2"), "width") == "639"
+    assert ed.deck.size().w == 720.0
+    let part = part_at(mut ed, 1)?
+    assert ed.deck.package.text("ppt/theme/theme1.xml")?.contains("<a:latin typeface=\"Georgia\"")
+    assert ed.deck.package.text(part)?.contains(">Draft<")
+}
+
+test "part names may differ in case" {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }]")?
+    // Only the entry is spelled another way, not what links to it.
+    let part = part_at(mut ed, 1)?
+    let bytes = ed.deck.package.read(part)?
+    let links = ed.deck.package.relations(part)?
+    ed.deck.package.remove(part)?
+    ed.deck.package.set("ppt/slides/Slide1.xml", bytes)
+    let again: Vec<office_files.NewRelation> = []
+    for own in links { again.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to: .Part(own.path.clone()) }) }
+    ed.deck.package.set_relations("ppt/slides/Slide1.xml", again)?
+    reopen(mut ed)?
+    let count = ed.deck.package.names().len()
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '2', 'text': 'New' }]")?
+    assert titles(mut ed)? == "New"
+    assert ed.deck.package.names().len() == count
+}
+
+test "reading a part again does not use up the limit" {
+    let ed = build("[{ 'layout': 'picture', 'title': 'T', 'picture': 'photo.png' }]")?
+    let picture = ""
+    for name in ed.deck.package.names() { if name.contains("media") { picture = name.clone() } }
+    // Zeros pack well, so the file stays small. PNG allows data after its end.
+    let bytes = ed.deck.package.read(picture)?
+    let long = std.bytes.Bytes.new()
+    long.push_bytes(bytes)
+    let zeros = "\0"
+    while zeros.len() < 33554432 { zeros.push(zeros.clone()) }
+    long.push_str(zeros)
+    ed.deck.package.set(picture, long.into_vec())
+    reopen(mut ed)?
+    let part = part_at(mut ed, 1)?
+    for i in 0..30u64 {
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let slide = ed.drawer.draw(mut ed.deck, part, 1, slide_layout.DrawOptions {})?
+            assert std.text.show(slide.page).contains("Picture")
+            let _ = ed.edit(json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '2', 'x': ${50 + i} }]")?, test_files()?)?
+        }
+    }
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }]")?
+}

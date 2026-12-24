@@ -1,0 +1,302 @@
+/// Typing: text that is edited in place keeps the formatting of every character that stays.
+namespace slide_edit
+
+/// Where a typed character takes its look from: a place in the text before typing.
+@derive(Copy, Eq)
+pub struct Source {
+    /// In bytes, like every place in [[slide_files.Words]].
+    pub at: u64
+    /// Whether it is that very character, and not a new one beside it.
+    pub is_old: bool
+}
+
+/// The text body of a shape or of a cell of a table, added when it has none.
+fn words_place(mut x: office_files.Xml, shape: office_files.NodeId, of: slide_files.WordsOf) -> office_files.NodeId fails { office_files.Error } {
+    let .Some(place) = of.cell else { return body_of(mut x, shape)? }
+    let .Some(table) = table_of(x, shape) else { fail error("This shape is not a table.") }
+    let rows = x.all(table, "tr")
+    if place.row >= rows.len() { fail no_cell(place) }
+    let cells = x.all(rows[place.row], "tc")
+    if place.column >= cells.len() { fail no_cell(place) }
+    let cell = cells[place.column]
+    if x.child(cell, "txBody") is .Some(body) { return body }
+    let body = x.fragment("<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>")?
+    x.insert_after_tags(cell, body, [])
+    body
+}
+
+fn no_cell(place: slide_files.CellPlace) -> office_files.Error {
+    error("The table has no cell at row ${after(place.row)}, column ${after(place.column)}.")
+}
+
+/// The number after another one, when there is one.
+fn after(n: u64) -> u64 { if n == std.u64.MAX { n } else { n + 1 } }
+
+/// A run, field or break of a text, with the bytes that it covers.
+@derive(Copy)
+struct OldPiece { from: u64, to: u64, node: office_files.NodeId }
+
+struct OldParagraph { from: u64, to: u64, settings: Option<office_files.NodeId>, end: Option<office_files.NodeId>, pieces: Vec<OldPiece> }
+
+/// The text that typing changes. Its elements are not in the tree anymore, but new ones are copied from them.
+struct OldText { all: Vec<OldParagraph> }
+
+fn OldText.read(x: office_files.Xml, body: office_files.NodeId) -> OldText fails { office_files.Error } {
+    let out: Vec<OldParagraph> = []
+    let place: u64 = 0
+    for p in x.all(body, "p") {
+        if !out.is_empty() { place += 1 }
+        let own = OldParagraph { from: place, to: place, settings: x.child(p, "pPr"), end: x.child(p, "endParaRPr"), pieces: [] }
+        for e in x.elements(p) {
+            if slide_files.piece_text(at(x, e)) is .Some(text) {
+                own.pieces.push(OldPiece { from: place, to: place + text.len(), node: e })
+                place += text.len()
+            } else if !x.is(e, "pPr") && !x.is(e, "endParaRPr") {
+                fail error("This text holds an equation or another object, so it cannot be edited here.")
+            }
+        }
+        own.to = place
+        out.push(own)
+    }
+    OldText { all: out }
+}
+
+/// The paragraph that a place is in, or the last one.
+fn OldText.paragraph_at(t: OldText, place: u64) -> Option<u64> {
+    if t.all.is_empty() { return .None }
+    let (low, high) = (0u64, t.all.len() - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if t.all[middle].to >= place { high = middle } else { low = middle + 1 }
+    }
+    .Some(low)
+}
+
+/// A piece by its paragraph and its place there.
+@derive(Copy, Eq)
+struct PieceAt { paragraph: u64, piece: u64 }
+
+/// The piece that a place is in, or the last one of its paragraph.
+fn OldText.piece_at(t: OldText, place: u64) -> Option<PieceAt> {
+    let paragraph = t.paragraph_at(place)?
+    let count = t.all[paragraph].pieces.len()
+    if count == 0 { return .None }
+    let (low, high) = (0u64, count - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if t.all[paragraph].pieces[middle].to > place { high = middle } else { low = middle + 1 }
+    }
+    .Some(PieceAt { paragraph, piece: low })
+}
+
+fn OldText.piece(t: OldText, own: PieceAt) -> OldPiece { t.all[own.paragraph].pieces[own.piece] }
+
+/// Whether a character was a line break inside of a paragraph.
+fn OldText.is_break(t: OldText, x: office_files.Xml, source: Source) -> bool {
+    if !source.is_old { return false }
+    let .Some(found) = t.piece_at(source.at) else { return false }
+    let own = t.piece(found)
+    x.is(own.node, "br") && own.from <= source.at && source.at < own.to
+}
+
+/// The properties that a character had.
+fn OldText.properties(t: OldText, x: office_files.Xml, place: u64) -> Option<office_files.NodeId> {
+    if t.piece_at(place) is .Some(found) { return x.child(t.piece(found).node, "rPr") }
+    t.all[t.paragraph_at(place)?].end
+}
+
+/// A copy of the properties that a character had, under another name.
+fn OldText.copy_properties(t: OldText, mut x: office_files.Xml, place: u64, name: str) -> office_files.NodeId fails { office_files.Error } {
+    let .Some(own) = t.properties(x, place) else { return x.element(name) }
+    let copy = x.clone_subtree(own)?
+    x.rename(copy, name)
+    copy
+}
+
+/// A character that is typed: where it is in the new text, and where its look comes from.
+@derive(Copy)
+struct Typed { from: u64, to: u64, is_line: bool, source: Source }
+
+/// The characters of a new paragraph, and the old one that it goes on from.
+struct TypedLine { own: Option<u64>, all: Vec<Typed> = [] }
+
+/// Cuts the new text into paragraphs. A line break that was one before stays inside of its paragraph.
+fn OldText.lines(t: OldText, x: office_files.Xml, text: str, sources: Vec<Source>) -> Vec<TypedLine> {
+    let out: Vec<TypedLine> = [TypedLine { own: .Some(0) }]
+    let place: u64 = 0
+    for source in sources {
+        if place >= text.len() { break }
+        let next = place + std.text.decode_char(text, place).len
+        let is_line = text.byte(place) == 10
+        if is_line && !t.is_break(x, source) {
+            let own: Option<u64> = .None
+            if t.paragraph_at(source.at) is .Some(p) { own = .Some(if source.is_old { p + 1 } else { p }) }
+            out.push(TypedLine { own })
+        } else {
+            let last = out.len() - 1
+            out[last].all.push(Typed { from: place, to: next, is_line, source })
+        }
+        place = next
+    }
+    out
+}
+
+/// Writes a text into a text body. `sources` has one entry for each character.
+fn retype_body(mut x: office_files.Xml, body: office_files.NodeId, text: str, sources: Vec<Source>) fails { office_files.Error } {
+    let old = OldText.read(x, body)?
+    let lines = old.lines(x, text, sources)
+    for p in x.all(body, "p") { x.detach(p) }
+    let before: Option<Source> = .None
+    for line in lines {
+        let from = line.own
+        if !line.all.is_empty() { from = old.paragraph_at(line.all[0].source.at) }
+        // A paragraph after the last one looks like that one.
+        if from is .Some(i) { from = if old.all.is_empty() { .None } else { .Some(std.num.min(i, old.all.len() - 1)) } }
+        let p = x.element("a:p")
+        if from is .Some(i) { if old.all[i].settings is .Some(settings) {
+            let copy = x.clone_subtree(settings)?
+            x.append(p, copy)
+        } }
+        if !line.all.is_empty() {
+            before = .Some(line.all[line.all.len() - 1].source)
+            write_line(mut x, p, old, text, line.all)?
+            if from is .Some(i) { if old.all[i].end is .Some(end) {
+                let copy = x.clone_subtree(end)?
+                x.append(p, copy)
+            } }
+        } else {
+            let end: Option<office_files.NodeId> = .None
+            if from is .Some(i) { if old.all[i].from == old.all[i].to { end = old.all[i].end } }
+            let copy = if end is .Some(own) { x.clone_subtree(own)? } else {
+                // A paragraph that lost its words keeps their look.
+                let place = if from is .Some(i) { old.all[i].from } else { 0 }
+                if before is .Some(near) { if old.paragraph_at(near.at) == line.own { place = near.at } }
+                old.copy_properties(mut x, place, "a:endParaRPr")?
+            }
+            x.append(p, copy)
+        }
+        x.append(body, p)
+    }
+}
+
+/// Writes the characters of a paragraph. Those that come from one old run stay in one.
+fn write_line(mut x: office_files.Xml, p: office_files.NodeId, old: OldText, text: str, all: Vec<Typed>) fails { office_files.Error } {
+    let i: u64 = 0
+    while i < all.len() {
+        let own = all[i]
+        let piece = old.piece_at(own.source.at)
+        if own.is_line {
+            let br = x.element("a:br")
+            if old.properties(x, own.source.at).is_some() {
+                let copy = old.copy_properties(mut x, own.source.at, "a:rPr")?
+                x.append(br, copy)
+            }
+            x.append(p, br)
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < all.len() {
+            if all[end].is_line || old.piece_at(all[end].source.at) != piece { break }
+            end += 1
+        }
+        let is_old = true
+        for j in i..end { if !all[j].source.is_old { is_old = false } }
+        let words = text[own.from..all[end - 1].to]
+        i = end
+        // A field such as the number of the slide stays one only while nobody changes its text.
+        if is_old { if piece is .Some(found) {
+            let node = old.piece(found).node
+            if x.is(node, "fld") && (slide_files.piece_text(at(x, node)) ?? "") == words {
+                let copy = x.clone_subtree(node)?
+                x.append(p, copy)
+                continue
+            }
+        } }
+        let properties = old.copy_properties(mut x, own.source.at, "a:rPr")?
+        let run = new_run(mut x, properties, words)
+        x.append(p, run)
+    }
+}
+
+/// Formats a part of a text, which can go over paragraphs.
+fn format_span(mut x: office_files.Xml, body: office_files.NodeId, span: slide_files.Span, run: RunFormat, paragraph: ParagraphFormat) fails { office_files.Error } {
+    let place: u64 = 0
+    for p in x.all(body, "p") {
+        let (from, to) = (place, place + words_in(x, p).len())
+        place = to + 1
+        if span.from > to || span.to < from { continue }
+        if span.from <= from && span.to >= to { format_paragraph(mut x, p, run)? }
+            else { format_range(mut x, p, std.num.max(span.from, from) - from, std.num.min(span.to, to) - from, run)? }
+        paragraph.write(mut x, p)?
+    }
+}
+
+/// A shape on a slide that someone types into.
+fn Editor.typed_spot(mut ed: Editor, slide: str, of: slide_files.WordsOf) -> Spot fails { office_files.Error } {
+    let own = ed.slide_at(text_value(slide))?
+    ed.spot(own.part, of.shape)?
+}
+
+/// Gives the versions of a shape for older programs the same words.
+fn Editor.share_words(mut ed: Editor, spot: Spot, of: slide_files.WordsOf, body: office_files.NodeId) {
+    let all = twins(ed.deck.package.trees[spot.tree], spot.node)
+    for i in 1..all.len() {
+        let other = words_place(mut ed.deck.package.trees[spot.tree], all[i], of) catch { office_files.Error { .. } => continue }
+        let copy = ed.deck.package.trees[spot.tree].clone_subtree(body) catch { office_files.Error { .. } => continue }
+        ed.deck.package.trees[spot.tree].replace(other, copy)
+    }
+    ed.refit(spot)
+}
+
+/// Replaces the words of a shape or of a cell. `sources` says for each character of `text` which old character it is or
+/// follows, so that formatting stays where it was. Changes nothing when it fails.
+pub fn Editor.retype(mut ed: Editor, slide: str, of: slide_files.WordsOf, text: str, sources: Vec<Source>) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if sources.len() != count_chars(text) { fail error("The text and its formatting do not match.") }
+    ed.check_unsigned()?
+    let before = ed.begin()
+    try { ed.type_words(slide, of, text, sources)? } catch {
+        office_files.Error { message } => {
+            ed.undo(before)
+            fail error(message)
+        }
+    }
+    ed.end()
+}
+
+fn Editor.type_words(mut ed: Editor, slide: str, of: slide_files.WordsOf, text: str, sources: Vec<Source>) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.typed_spot(slide, of)?
+    let tree = ed.edited(spot.part)?
+    if of.cell.is_none() { ed.note_words(spot) }
+    let body = words_place(mut ed.deck.package.trees[tree], spot.node, of)?
+    retype_body(mut ed.deck.package.trees[tree], body, text, sources)?
+    ed.share_words(spot, of, body)
+    ed.fit_text()
+}
+
+/// Formats a part of the words of a shape or of a cell, with the fields of `format_text`. Changes nothing when it fails.
+pub fn Editor.format_words(mut ed: Editor, slide: str, of: slide_files.WordsOf, span: slide_files.Span, format: std.json.Value) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let a = Args.within(format, "The formatting")?
+    let run = RunFormat.read(mut a)?
+    let paragraph = ParagraphFormat.read(mut a)?
+    a.finish()?
+    ed.check_unsigned()?
+    let before = ed.begin()
+    try { ed.look_words(slide, of, span, mut run, paragraph)? } catch {
+        office_files.Error { message } => {
+            ed.undo(before)
+            fail error(message)
+        }
+    }
+    ed.end()
+}
+
+fn Editor.look_words(mut ed: Editor, slide: str, of: slide_files.WordsOf, span: slide_files.Span, mut run: RunFormat, paragraph: ParagraphFormat) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.typed_spot(slide, of)?
+    ed.resolve_link(spot.part, mut run)?
+    let tree = ed.edited(spot.part)?
+    let body = words_place(mut ed.deck.package.trees[tree], spot.node, of)?
+    format_span(mut ed.deck.package.trees[tree], body, span, run, paragraph)?
+    ed.share_words(spot, of, body)
+    ed.fit_text()
+}

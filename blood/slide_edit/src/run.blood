@@ -1,0 +1,91 @@
+/// Which function does which operation, and the files that operations name.
+namespace slide_edit
+
+fn Editor.run(mut ed: Editor, name: str, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    match name {
+        "add_slide" => ed.add_slide(map, mut a)?
+        "duplicate_slide" => ed.duplicate_slide(map, mut a)?
+        "copy_slides" => ed.copy_slides(map, mut a, files)?
+        "delete_slide" => ed.delete_slide(map, mut a)?
+        "move_slide" => ed.move_slide(map, mut a)?
+        "set_layout" => ed.set_layout(map, mut a)?
+        "hide_slide" => ed.hide_slide(map, mut a)?
+        "set_notes" => ed.set_notes(map, mut a)?
+        "set_background" => ed.set_background(map, mut a, files)?
+        "set_transition" => ed.set_transition(map, mut a, files)?
+        "add_animation" => ed.add_animation(map, mut a, files)?
+        "change_animation" => ed.change_animation(map, mut a, files)?
+        "move_animation" => ed.move_animation(map, mut a)?
+        "remove_animation" => ed.remove_animation(map, mut a)?
+        "set_footer" => ed.set_footer(map, mut a)?
+        "set_text" => ed.set_text(map, mut a)?
+        "format_text" => ed.format_text(map, mut a)?
+        "replace_text" => ed.replace_text(map, mut a)?
+        "add_text_box" => ed.add_text_box(map, mut a, files)?
+        "add_shape" => ed.add_shape(map, mut a, files)?
+        "add_line" => ed.add_line(map, mut a)?
+        "add_picture" => ed.add_picture(map, mut a, files)?
+        "replace_picture" => ed.replace_picture(map, mut a, files)?
+        "add_media" => ed.add_media(map, mut a, files)?
+        "set_media" => ed.set_media(map, mut a, files)?
+        "add_table" => ed.add_table(map, mut a, files)?
+        "set_table_cells" => ed.set_table_cells(map, mut a, files)?
+        "insert_table_rows" => ed.insert_lines(map, mut a, .Rows, files)?
+        "delete_table_rows" => ed.delete_lines(map, mut a, .Rows)?
+        "insert_table_columns" => ed.insert_lines(map, mut a, .Columns, files)?
+        "delete_table_columns" => ed.delete_lines(map, mut a, .Columns)?
+        "merge_table_cells" => ed.merge_table_cells(map, mut a)?
+        "add_chart" => ed.add_chart(map, mut a)?
+        "set_chart_data" => ed.set_chart_data(map, mut a)?
+        "set_position" => ed.set_position(map, mut a)?
+        "format_shape" => ed.format_shape(map, mut a, files)?
+        "order_shape" => ed.order_shape(map, mut a)?
+        "duplicate_shape" => ed.duplicate_shape(map, mut a)?
+        "copy_shapes" => ed.copy_shapes(map, mut a, files)?
+        "delete_shape" => ed.delete_shape(map, mut a)?
+        "align_shapes" => ed.align_shapes(map, mut a)?
+        "distribute_shapes" => ed.distribute_shapes(map, mut a)?
+        "group_shapes" => ed.group_shapes(map, mut a)?
+        "ungroup_shapes" => ed.ungroup_shapes(map, mut a)?
+        "set_alt_text" => ed.set_alt_text(map, mut a)?
+        "set_slide_size" => ed.set_slide_size(mut a)?
+        "set_theme_colors" => ed.set_theme_colors(map, mut a)?
+        "set_theme_fonts" => ed.set_theme_fonts(mut a)?
+        _ => fail error("There is no such operation. Use one of: ${joined(OPERATIONS)}.")
+    }
+}
+
+/// The pictures, sounds, and decks that operations, or the outline of a new deck, name.
+pub fn file_paths(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    collect_paths(value, mut out, mut seen)
+    out
+}
+
+fn collect_paths(value: std.json.Value, mut out: Vec<str>, mut seen: std.BTreeSet<str>) {
+    for i in 0..if value.is_array() { value.len() } else { 0 } { if value.at_view(i) is .Some(item) { collect_paths(item, mut out, mut seen) } }
+    match value {
+        .Object { keys, .. } => {
+            let op = if value.get_view("op") is .Some(own) { own.as_str() ?? "" } else { "" }
+            let is_step = value.get_view("op") is .Some(_) && op != ""
+            for i in 0..keys.len() {
+                let .Some(inner) = value.get_view(keys.get(i)) else { continue }
+                let .Some(path) = inner.as_str() else {
+                    collect_paths(inner, mut out, mut seen)
+                    continue
+                }
+                let is_file = match keys.get(i) {
+                    // The path of an animation is a line on the slide.
+                    "path" => op != "add_animation" && op != "change_animation"
+                    "picture" | "poster" | "from_file" => true
+                    "sound" => is_step && path != "none" && path != slide_motion.STOP
+                    "captions" => is_step && path != "none"
+                    _ => false
+                }
+                if is_file && seen.insert(path.clone()) { out.push(path) }
+            }
+        }
+        _ => {}
+    }
+}

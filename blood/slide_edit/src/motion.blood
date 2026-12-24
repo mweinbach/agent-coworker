@@ -1,0 +1,770 @@
+/// Animations and transitions, and keeping them right while shapes and paragraphs come and go.
+namespace slide_edit
+
+/// One line of the animation list, with where its effects are in their sequence.
+struct Line { trigger: Option<slide_motion.Cause>, from: u64, count: u64 }
+
+fn Line.end(l: Line) -> u64 { l.from + l.count }
+
+/// The lines that people and agents see, see `slide_motion.Timeline.rows`.
+fn lines_of(timeline: slide_motion.Timeline) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for row in timeline.rows() {
+        let trigger: Option<slide_motion.Cause> = if row.trigger is .Some(i) { .Some(timeline.triggers[i].cause.clone()) } else { .None }
+        let from: u64 = 0
+        if !out.is_empty() { if out[out.len() - 1].trigger == trigger { from = out[out.len() - 1].end() } }
+        out.push(Line { trigger, from, count: row.effects.len() })
+    }
+    out
+}
+
+/// The longest wait or effect, in seconds.
+priv const MAX_WAIT: f64 = 3600.0
+
+/// What an edit says about when an effect runs.
+@derive(Copy)
+struct Timing {
+    start: Option<slide_motion.Start> = .None
+    delay: Option<f64> = .None
+    duration: Option<f64> = .None
+    repeat: Option<slide_motion.Repeat> = .None
+}
+
+fn start_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for own in slide_motion.STARTS { out.push(own.name()) }
+    out
+}
+
+fn Timing.read(map: std.json.Value, mut a: Args) -> Timing fails { office_files.Error } {
+    let out = Timing {}
+    if a.choice("start", start_names())? is .Some(name) { for own in slide_motion.STARTS { if own.name() == name { out.start = .Some(own) } } }
+    out.delay = a.size("delay")?
+    out.duration = a.size("duration")?
+    for (name, value) in [("delay", out.delay), ("duration", out.duration)] { if (value ?? 0.0) > MAX_WAIT { fail error("'$name' is in seconds and can be at most 3600.") } }
+    if given(map, a.see("repeat")) is .Some(value) { out.repeat = .Some(read_repeat(value)?) }
+    out
+}
+
+fn read_repeat(value: std.json.Value) -> slide_motion.Repeat fails { office_files.Error } {
+    if value.as_str() is .Some(text) {
+        if text == "until_click" { return .UntilClick }
+        if text == "until_end" { return .UntilEnd }
+    } else if value.as_f64() is .Some(times) { if times >= 0.5 && times <= 1000.0 { return .Times(times) } }
+    fail error("'repeat' must be a number from 0.5 to 1000, \"until_click\", or \"until_end\".")
+}
+
+/// Changes effects that took `old` seconds.
+fn Timing.write(t: Timing, mut x: office_files.Xml, mut entries: Vec<slide_motion.Entry>, old: f64) fails { office_files.Error } {
+    // Paragraphs follow the first one as a click, together, or in turn.
+    if t.start is .Some(start) {
+        let is_joined = false
+        for i in 0..entries.len() {
+            entries[i].start = if i > 0 && is_joined { .With } else { start }
+            is_joined = i == 0 && entries[i].is_body(x)
+        }
+    }
+    for i in 0..entries.len() {
+        if t.delay is .Some(delay) { entries[i].delay = delay }
+        if t.duration is .Some(duration) {
+            entries[i].stretch(mut x, old, std.f64.max(duration, 0.001))
+            if old > 0.0 { entries[i].length *= duration / old }
+        }
+        if t.repeat is .Some(repeat) { entries[i].set_repeat(mut x, repeat)? }
+    }
+}
+
+/// How words, letters, and the end of a movement are timed. What is missing stays.
+@derive(Copy)
+struct Detail {
+    /// `.Some(.None)` moves the text as one.
+    spread: Option<Option<slide_motion.SpreadWish>> = .None
+    /// The share of the time in which it swings.
+    bounce: Option<f64> = .None
+}
+
+/// How the effect was that a [[Detail]] is about.
+struct Before { spread: Option<slide_motion.SpreadWish> = .None, kind: str = "", bounce: f64 = 0.0 }
+
+fn Before.of(timeline: slide_motion.Timeline, row: slide_motion.Row) -> Before {
+    let out = Before {}
+    let .Some(first) = timeline.first_of(row) else { return out }
+    if timeline.spread_of(row) is .Some(own) { out.spread = .Some(slide_motion.SpreadWish { unit: own.unit, share: if first.pace.duration > 0.0 { own.gap / first.pace.duration } else { 0.1 } }) }
+    if first.known() is .Some(known) { out.kind = known.kind.name.clone() }
+    out.bounce = first.bounce
+    out
+}
+
+/// `kind` and `seconds` are how the effect will be.
+fn Detail.read(mut a: Args, old: Option<Before>, kind: Option<slide_motion.EffectKind>, seconds: f64) -> Detail fails { office_files.Error } {
+    let words: Vec<str> = ["whole"]
+    for own in slide_motion.UNITS { words.push(own.name()) }
+    let unit = a.choice("text_by", words)?
+    let delay = a.size("text_delay")?
+    if (delay ?? 0.0) > 100.0 { fail error("'text_delay' is in percent and can be at most 100.") }
+    let out = Detail {}
+    let was: Option<slide_motion.SpreadWish> = if old is .Some(own) { own.spread } else { .None }
+    let old_kind = if old is .Some(own) { own.kind.clone() } else { "" }
+    // An effect that is new here goes through the text in its own way.
+    let usual: Option<slide_motion.SpreadWish> = .None
+    if kind is .Some(own) { if own.name != old_kind { usual = own.spread() } }
+    if unit.is_none() && delay.is_none() { if usual is .Some(own) { out.spread = .Some(.Some(own)) } } else if (unit ?? "") == "whole" { out.spread = .Some(.None) } else {
+        let base: Option<slide_motion.SpreadWish> = if was.is_some() { was } else { usual }
+        let chosen: Option<slide_motion.Unit> = if base is .Some(own) { .Some(own.unit) } else { .None }
+        for own in slide_motion.UNITS { if own.name() == (unit ?? "") { chosen = .Some(own) } }
+        let by = chosen ?? fail error("Give 'text_by', word or letter, with 'text_delay'.")
+        let share = if base is .Some(own) { own.share } else { 0.1 }
+        if delay is .Some(percent) { share = percent / 100.0 }
+        out.spread = .Some(.Some(slide_motion.SpreadWish { unit: by, share }))
+    }
+    let can_bounce = if kind is .Some(own) { own.can_bounce() } else { false }
+    if a.size("bounce_end")? is .Some(own) {
+        if own > 0.0 && !can_bounce { fail error("'bounce_end' is only for fly, spin, grow_shrink, and paths.") }
+        if own > seconds { fail error("'bounce_end' can't take longer than the animation.") }
+        out.bounce = .Some(std.f64.min(own / std.f64.max(seconds, 0.001), 0.95))
+    } else if old is .Some(own) { if own.bounce > 0.0 && can_bounce { out.bounce = .Some(own.bounce) } }
+    out
+}
+
+fn Detail.write(d: Detail, mut x: office_files.Xml, entries: Vec<slide_motion.Entry>) {
+    for entry in entries {
+        if d.spread is .Some(spread) { entry.set_spread(mut x, spread) }
+        if d.bounce is .Some(share) { entry.set_bounce(mut x, share) }
+    }
+}
+
+fn class_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for own in slide_motion.CLASSES { out.push(own.name()) }
+    out
+}
+
+/// The fields that say which effect it is. `old` is what it was before.
+fn read_effect(mut a: Args, old: Option<slide_motion.Wish>) -> slide_motion.Wish fails { office_files.Error } {
+    let class: Option<slide_motion.Class> = .None
+    if a.choice("kind", class_names())? is .Some(name) { for own in slide_motion.CLASSES { if own.name() == name { class = .Some(own) } } }
+    let wish = if a.text("effect")? is .Some(name) {
+        // Without a kind, a new effect comes in or leaves as the old one did.
+        let was: Option<slide_motion.Class> = if old is .Some(own) { .Some(own.class) } else { .None }
+        let first: Option<slide_motion.Class> = if class.is_some() { class } else { was }
+        let kind: Option<slide_motion.EffectKind> = if first.is_some() { slide_motion.EffectKind.find(name, first) } else { .None }
+        if kind.is_none() { kind = slide_motion.EffectKind.find(name, class) }
+        let found = kind ?? fail unknown_effect(name, class)
+        let own = class ?? (if was == .Some(.Exit) && found.leaves { slide_motion.Class.Exit } else { found.class })
+        slide_motion.Wish.new(found, own)
+    } else {
+        let own = old.clone() ?? fail error("'effect' is required, such as fade or fly.")
+        if class is .Some(other) { if other != own.class {
+            own.kind = slide_motion.EffectKind.find(own.kind.name, .Some(other)) ?? fail unknown_effect(own.kind.name, .Some(other))
+            own.class = other
+        } }
+        own
+    }
+    if a.text("direction")? is .Some(direction) {
+        let known: Vec<str> = []
+        for own in wish.kind.directions() { known.push(own.name.clone()) }
+        if !known.contains(direction) {
+            if known.len() == 1 && known[0] == "" { fail error("The effect ${wish.kind.name} has no direction.") }
+            fail error("'direction' must be one of: ${joined(known)}.")
+        }
+        wish.direction = direction
+    }
+    if a.color("color")? is .Some(color) { wish.color = .Some(color) }
+    // Each of these fits one effect, and the message for another says which.
+    for (field, effect, most) in [("size", "grow_shrink", 1000u64), ("degrees", "spin", 3600), ("transparency", "transparency", 100)] {
+        let .Some(amount) = a.size(field)? else { continue }
+        if wish.kind.name != effect { fail error("'$field' is only for the effect $effect.") }
+        if amount > most.to_f64() { fail error("'$field' must be from 0 to $most.") }
+        wish.amount = .Some(amount)
+    }
+    if a.text("path")? is .Some(path) {
+        if wish.kind.name != "custom_path" { fail error("'path' is only for the effect custom_path.") }
+        wish.path = .Some(slide_motion.clean_path(path) ?? fail error("'path' must be written like 'M 0 0 L 0.25 0.1 C 0.3 0.1 0.4 0.2 0.5 0', in shares of the slide from where the shape is."))
+    }
+    wish
+}
+
+fn unknown_effect(name: str, class: Option<slide_motion.Class>) -> office_files.Error {
+    let known: Vec<str> = []
+    for kind in slide_motion.effect_kinds() {
+        let fits = match class { .None => true, .Some(.Exit) => kind.leaves, .Some(own) => kind.class == own }
+        if fits { known.push(kind.name.clone()) }
+    }
+    error("There is no such effect '$name' of this kind. Use one of: ${joined(known)}.")
+}
+
+fn Editor.timeline(mut ed: Editor, part: str) -> slide_motion.Timeline fails { office_files.Error } {
+    let chain = ed.chain(part)?
+    let tree = ed.tree_at(part)?
+    slide_motion.Timeline.read(slide_files.root_of(ed.deck.package.trees[tree]), chain.scheme)
+}
+
+/// The effects of a sequence as a flat list, and the timeline that says what they are.
+struct Sequence { timeline: slide_motion.Timeline, entries: Vec<slide_motion.Entry> }
+
+fn Editor.sequence(mut ed: Editor, part: str, trigger: Option<slide_motion.Cause>) -> Sequence fails { office_files.Error } {
+    let timeline = ed.timeline(part)?
+    let tree = ed.tree_at(part)?
+    let entries = timeline.entries(ed.deck.package.trees[tree], trigger)?
+    Sequence { timeline, entries }
+}
+
+/// The effect of an entry.
+fn Sequence.effect(s: Sequence, trigger: Option<slide_motion.Cause>, i: u64) -> view slide_motion.Effect fails { office_files.Error } {
+    let places = s.timeline.effects_of(trigger)
+    if i >= places.len() { fail error("There is no such animation.") }
+    s.timeline.effect(places[i]) ?? fail error("There is no such animation.")
+}
+
+fn Editor.put_sequence(mut ed: Editor, part: str, trigger: Option<slide_motion.Cause>, entries: Vec<slide_motion.Entry>) fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    slide_motion.put_entries(mut ed.deck.package.trees[tree], trigger, entries)?
+}
+
+/// A line of the list by the number in `animation`.
+struct Chosen { number: u64, line: Line }
+
+fn chosen_line(mut a: Args, timeline: slide_motion.Timeline) -> Chosen fails { office_files.Error } {
+    let number = a.count("animation")? ?? fail error("'animation' is required: a number from the list in slides_read.")
+    let all = lines_of(timeline)
+    if number == 0 || number > all.len() {
+        if all.is_empty() { fail error("This slide has no animations.") }
+        fail error("There is no animation $number. The slide has ${all.len()}.")
+    }
+    Chosen { number, line: Line { trigger: all[number - 1].trigger.clone(), from: all[number - 1].from, count: all[number - 1].count } }
+}
+
+/// Which paragraphs of a shape have words.
+fn full_paragraphs(x: office_files.Xml, shape: office_files.NodeId) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if x.child(shape, "txBody") is .Some(body) { for p in x.all(body, "p") { out.push(!x.all_text(p).trim().is_empty()) } }
+    out
+}
+
+/// The parts of a shape that an effect moves: all of it, or its paragraphs in turn.
+fn Editor.moving_parts(mut ed: Editor, spot: Spot, by_paragraph: bool) -> Vec<slide_motion.Part> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if !by_paragraph { return [.Whole] }
+    let out: Vec<slide_motion.Part> = []
+    if ed.deck.package.trees[spot.tree].is(spot.node, "sp") {
+        let full = full_paragraphs(ed.deck.package.trees[spot.tree], spot.node)
+        for i in 0..full.len() { if full[i] { out.push(.Paragraphs(i, i)) } }
+    }
+    if out.is_empty() { fail error("This shape has no paragraphs. Leave out 'by_paragraph'.") }
+    if (ed.drawn_box(spot)? ?? fail hidden_shape(spot.id)).kind != "text" { put_at(mut out, 0, .Body) }
+    out
+}
+
+/// New effects for a shape, all starting as the first does.
+fn Editor.new_effects(mut ed: Editor, spot: Spot, wish: slide_motion.Wish, parts: Vec<slide_motion.Part>, group: Option<u64>) -> Vec<slide_motion.Entry> fails { office_files.Error } {
+    let tree = ed.edited(spot.part)?
+    // Only shapes that can have text are listed with their groups.
+    let own: Option<u64> = .None
+    if ed.deck.package.trees[tree].is(spot.node, "sp") { own = .Some(group ?? slide_motion.next_group(ed.deck.package.trees[tree], spot.id)) }
+    let out: Vec<slide_motion.Entry> = []
+    for part in parts { out.push(slide_motion.Entry { start: .Click, length: wish.seconds, node: slide_motion.new_effect(mut ed.deck.package.trees[tree], wish, spot.id, part, own)? }) }
+    out
+}
+
+/// A shape that can be animated: groups move as a whole.
+fn Editor.animated(mut ed: Editor, map: std.json.Value, mut a: Args) -> Spot needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    if ed.placed_of(spot)?.is_none() { fail hidden_shape(spot.id) }
+    let above = groups_above(ed.deck.package.trees[spot.tree], spot.node)
+    if !above.is_empty() {
+        for own in list_shapes(ed.deck.package.trees[spot.tree]) { if own.node == above[above.len() - 1] { fail error("This shape is in the group '${own.id}'. Animate the group instead.") } }
+    }
+    if spot.id.contains("#") { fail error("Two shapes on this slide share a number. Move or format this one first, and use the new id.") }
+    spot
+}
+
+fn Editor.add_animation(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.animated(map, mut a)?
+    ed.follow_words()
+    let wish = read_effect(mut a, .None)?
+    let timing = Timing.read(map, mut a)?
+    if timing.duration is .Some(seconds) { wish.seconds = std.f64.max(seconds, 0.001) }
+    timing.duration = .None
+    if timing.start.is_none() { timing.start = .Some(.Click) }
+    let parts = ed.moving_parts(spot, a.flag("by_paragraph")? == .Some(true))?
+    let trigger = ed.cause(map, mut a, spot.part, .None)?
+    let new = ed.new_effects(spot, wish, parts, .None)?
+    timing.write(mut ed.deck.package.trees[spot.tree], mut new, wish.seconds)?
+    Detail.read(mut a, .None, .Some(wish.kind.clone()), wish.seconds)?.write(mut ed.deck.package.trees[spot.tree], new)
+    ed.give_sound(mut a, files, spot.part, new)?
+    let old = ed.sequence(spot.part, trigger)?
+    let place = old.entries.len()
+    if a.count("position")? is .Some(position) { place = start_of_line(old.timeline, trigger, position, place)? }
+    let all = old.entries[..place].to_vec()
+    for entry in new { all.push(entry) }
+    for entry in old.entries[place..] { all.push(entry) }
+    ed.put_sequence(spot.part, trigger, all)?
+    ed.settle_waits(spot.part, trigger)?
+    ed.remember(mut a, Named { part: spot.part.clone(), shape: .Some(spot.id.clone()) })?
+    ed.told(spot.part, trigger, place)?
+}
+
+/// Writes the waits again, once it is known how long repeats, words, and letters take.
+fn Editor.settle_waits(mut ed: Editor, part: str, trigger: Option<slide_motion.Cause>) fails { office_files.Error } {
+    let own = ed.sequence(part, trigger)?
+    ed.put_sequence(part, trigger, own.entries)?
+}
+
+/// What starts an animation when it is not the next click. `old` is what did before.
+fn Editor.cause(mut ed: Editor, map: std.json.Value, mut a: Args, part: str, old: Option<slide_motion.Cause>) -> Option<slide_motion.Cause> fails { office_files.Error } {
+    let bookmark = a.text("bookmark")?
+    let trigger = given(map, a.see("trigger"))
+    if trigger.is_none() && bookmark.is_none() { return old.clone() }
+    let shape = ""
+    if trigger is .Some(value) {
+        if bookmark.is_none() && (value.as_str() ?? "") == "none" { return .None }
+        shape = ed.shape_at(map, mut a, value)?.id
+    } else if old is .Some(own) { shape = own.shape.clone() } else { fail error("Give the video or sound that has the bookmark in 'trigger'.") }
+    if bookmark is .Some(name) {
+        let media = ed.media_of(part, shape)?
+        if !(media.bookmarks.any { own => own.name == name }) { fail error("This video or sound has no bookmark '$name'. Set its bookmarks with set_media first.") }
+    }
+    .Some(slide_motion.Cause { shape, bookmark })
+}
+
+fn Editor.change_animation(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let part = ed.slide(map, mut a)?.part
+    ed.follow_words()
+    let old = ed.timing_links(part)?
+    let out = ed.change_line(map, mut a, files, part)?
+    ed.drop_links(part, old)?
+    out
+}
+
+/// The relations that the animations of a slide use, such as sounds.
+fn Editor.timing_links(mut ed: Editor, part: str) -> Vec<str> fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    if slide_motion.timing_of(slide_files.root_of(ed.deck.package.trees[tree])) is .Some(own) { links_in(ed.deck.package.trees[tree], own.id) } else { [] }
+}
+
+priv const EFFECT_FIELDS: [str; 8] = ["effect", "kind", "direction", "color", "size", "degrees", "transparency", "path"]
+
+fn Editor.change_line(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files, part: str) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let chosen = chosen_line(mut a, ed.timeline(part)?)?
+    let trigger = chosen.line.trigger.clone()
+    let own = ed.sequence(part, trigger)?
+    let (from, end) = (chosen.line.from, chosen.line.end())
+    let (list, first) = (own.entries.clone(), own.effect(trigger, from)?.to_owned())
+    let node = at(ed.deck.package.trees[tree], list[from].node)
+    let was = slide_motion.Wish.of(first, node)
+    let kind: Option<slide_motion.EffectKind> = if was is .Some(wish) { .Some(wish.kind.clone()) } else { .None }
+    let timing = Timing.read(map, mut a)?
+    let seconds = timing.duration ?? first.pace.duration
+    let by_paragraph = a.flag("by_paragraph")?
+    let is_other = by_paragraph.is_some()
+    for name in EFFECT_FIELDS { if given(map, name).is_some() { is_other = true } }
+    let changed = list[from..end].to_vec()
+    if is_other {
+        if first.class == .Media { fail error("This step plays a video or sound. Change it with set_media.") }
+        if was.is_none() && given(map, "effect").is_none() { fail error("This effect can't be changed here. Give 'effect' to replace it.") }
+        let wish = read_effect(mut a, was)?
+        // Another effect has another usual length, unless the old one was set on purpose.
+        if was is .Some(before) { if before.kind == wish.kind || before.seconds != before.kind.duration { wish.seconds = before.seconds } }
+        if timing.duration is .Some(length) { wish.seconds = std.f64.max(length, 0.001) }
+        timing.duration = .None
+        kind = .Some(wish.kind.clone())
+        seconds = wish.seconds
+        let was_split = first.part != .Whole
+        let spot = ed.spot(part, first.shape)?
+        let parts: Vec<slide_motion.Part> = []
+        if by_paragraph is .Some(split) { parts = ed.moving_parts(spot, split)? } else { for i in from..end { parts.push(own.effect(trigger, i)?.part) } }
+        let new = ed.new_effects(spot, wish, parts, list[from].group(ed.deck.package.trees[tree]))?
+        for i in 0..new.len() {
+            let old = list[from + std.num.min(i, chosen.line.count - 1)]
+            new[i].start = old.start
+            new[i].delay = old.delay
+            new[i].keep_timing(mut ed.deck.package.trees[tree], old)?
+        }
+        if by_paragraph is .Some(split) { if split != was_split && timing.start.is_none() { timing.start = .Some(first.start) } }
+        timing.write(mut ed.deck.package.trees[tree], mut new, wish.seconds)?
+        changed = new
+    } else { timing.write(mut ed.deck.package.trees[tree], mut changed, first.pace.duration)? }
+    let rows = own.timeline.rows()
+    Detail.read(mut a, .Some(Before.of(own.timeline, rows[chosen.number - 1])), kind, seconds)?.write(mut ed.deck.package.trees[tree], changed)
+    ed.give_sound(mut a, files, part, changed)?
+    let other = ed.cause(map, mut a, part, trigger)?
+    let all = list[..from].to_vec()
+    if other == trigger { for entry in changed { all.push(entry) } }
+    for entry in list[end..] { all.push(entry) }
+    ed.put_sequence(part, trigger, all)?
+    if other == trigger {
+        ed.settle_waits(part, trigger)?
+        return ed.told(part, trigger, from)?
+    }
+    // It goes to the end of what the other click starts.
+    let next = ed.sequence(part, other)?.entries
+    let place = next.len()
+    for entry in changed { next.push(entry) }
+    ed.put_sequence(part, other, next)?
+    ed.settle_waits(part, other)?
+    ed.told(part, other, place)?
+}
+
+/// Sets or takes away the sound of new or changed effects.
+fn Editor.give_sound(mut ed: Editor, mut a: Args, files: Files, part: str, entries: Vec<slide_motion.Entry>) fails { office_files.Error } {
+    let .Some(sound) = ed.wanted_sound(mut a, files, part)? else { return }
+    let tree = ed.edited(part)?
+    for entry in entries { entry.set_sound(mut ed.deck.package.trees[tree], sound)? }
+}
+
+fn Editor.move_animation(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let part = ed.slide(map, mut a)?.part
+    ed.follow_words()
+    let timeline = ed.timeline(part)?
+    let own = chosen_line(mut a, timeline)?.line
+    let to = a.count("position")? ?? fail error("'position' is required.")
+    let list = ed.sequence(part, own.trigger)?.entries
+    // The place counts without the effect itself.
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    let sizes: Vec<u64> = []
+    for line in lines_of(timeline) {
+        if line.trigger == own.trigger && line.from == own.from { continue }
+        if line.trigger == own.trigger {
+            if first.is_none() { first = .Some(count) }
+            sizes.push(line.count)
+        }
+        count += 1
+    }
+    let before = first ?? 0
+    if to < before + 1 || to - 1 - before > sizes.len() { fail error("This animation can move to positions ${before + 1} to ${before + sizes.len() + 1}.") }
+    let place: u64 = 0
+    for i in 0..to - 1 - before { place += sizes[i] }
+    let rest = list[..own.from].to_vec()
+    for entry in list[own.end()..] { rest.push(entry) }
+    let all = rest[..place].to_vec()
+    for entry in list[own.from..own.end()] { all.push(entry) }
+    for entry in rest[place..] { all.push(entry) }
+    ed.put_sequence(part, own.trigger, all)?
+    ed.told(part, own.trigger, place)?
+}
+
+fn Editor.remove_animation(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    ed.follow_words()
+    if a.flag("all")? == .Some(true) {
+        let slides = if a.has("slide") { one_text(ed.slide(map, mut a)?.part.clone()) } else { ed.slide_parts()? }
+        for part in slides {
+            let old = ed.timing_links(part)?
+            let tree = ed.edited(part)?
+            slide_motion.clear(mut ed.deck.package.trees[tree])?
+            ed.drop_links(part, old)?
+        }
+        return Answer {}.count("slides", slides.len())
+    }
+    let part = ed.slide(map, mut a)?.part
+    let timeline = ed.timeline(part)?
+    let gone: Vec<Line> = []
+    if given(map, a.see("shape")) is .Some(value) {
+        let id = ed.shape_at(map, mut a, value)?.id
+        let rows = timeline.rows()
+        let lines = lines_of(timeline)
+        for i in 0..rows.len() {
+            let .Some(first) = timeline.first_of(rows[i]) else { continue }
+            if first.shape == id && first.class != .Media { gone.push(Line { trigger: lines[i].trigger.clone(), from: lines[i].from, count: lines[i].count }) }
+        }
+        if gone.is_empty() { fail error("This shape has no animations.") }
+    } else { gone.push(chosen_line(mut a, timeline)?.line.clone()) }
+    let old = ed.timing_links(part)?
+    // From the last to the first, so that the others keep their places.
+    for i in 0..gone.len() {
+        let line: view Line = gone[gone.len() - 1 - i]
+        let list = ed.sequence(part, line.trigger)?.entries
+        let left = list[..line.from].to_vec()
+        for entry in list[line.end()..] { left.push(entry) }
+        ed.put_sequence(part, line.trigger, left)?
+    }
+    ed.drop_links(part, old)?
+    Answer {}.text("slide", ed.slide_id(part)).count("removed", gone.len())
+}
+
+/// The parts of all slides.
+fn Editor.slide_parts(mut ed: Editor) -> Vec<str> fails { office_files.Error } {
+    let out: Vec<str> = []
+    for own in ed.all_slides()? { out.push(own.part.clone()) }
+    out
+}
+
+/// Says which number the animation at a place of a sequence has now.
+fn Editor.told(mut ed: Editor, part: str, trigger: Option<slide_motion.Cause>, place: u64) -> Answer fails { office_files.Error } {
+    let timeline = ed.timeline(part)?
+    let number: std.json.Value = .Null
+    let lines = lines_of(timeline)
+    for i in 0..lines.len() { if lines[i].trigger == trigger && lines[i].from <= place && place < lines[i].end() { number = std.json.Value.from_u64(i + 1) } }
+    let shape: std.json.Value = .Null
+    let places = timeline.effects_of(trigger)
+    if place < places.len() { if timeline.effect(places[place]) is .Some(own) { shape = text_value(own.shape) } }
+    Answer {}.text("slide", ed.slide_id(part)).with("animation", number).with("shape", shape)
+}
+
+/// Where in a sequence a new line has to go to get a number in the whole list.
+fn start_of_line(timeline: slide_motion.Timeline, trigger: Option<slide_motion.Cause>, position: u64, end: u64) -> u64 fails { office_files.Error } {
+    let lines = lines_of(timeline)
+    if position == 0 || position > lines.len() + 1 { fail error("'position' must be from 1 to ${lines.len() + 1}.") }
+    if position <= lines.len() { if lines[position - 1].trigger == trigger { return lines[position - 1].from } }
+    end
+}
+
+fn transition_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for own in slide_motion.transitions() { out.push(own.name.clone()) }
+    out
+}
+
+/// Reads all of a transition but its sound, which is a relation of each slide.
+fn read_transition(mut a: Args) -> slide_motion.NewTransition fails { office_files.Error } {
+    let out = slide_motion.NewTransition {}
+    let names = transition_names()
+    let known: Option<slide_motion.TransitionInfo> = if a.choice("type", names)? is .Some(name) { slide_motion.TransitionInfo.of(name) } else { .None }
+    // A direction without a type is no mistake, and changes nothing.
+    let _ = a.see("direction")
+    if known is .Some(own) {
+        let direction = ""
+        if !own.directions.is_empty() { direction = a.choice("direction", own.directions)? ?? own.directions[0].clone() }
+        out.kind = .Some(slide_motion.TransitionChoice { name: own.name.clone(), direction })
+    }
+    let speed: Option<f64> = match a.choice("speed", ["slow", "medium", "fast"])? { .Some(word) => .Some(match word { "slow" => 1.5, "fast" => 0.5, _ => 0.75 }), .None => .None }
+    let duration = a.size("duration")?
+    out.duration = if duration.is_some() { duration } else { speed }
+    if (out.duration ?? 0.0) > 60.0 { fail error("'duration' can be at most 60 seconds.") }
+    let after = a.size("advance_after_seconds")?
+    if a.flag("advance_by_itself")? == .Some(false) { out.after = .Some(.Never) } else if after is .Some(seconds) { out.after = .Some(.After(seconds)) }
+    out.on_click = a.flag("advance_on_click")?
+    out.loops = a.flag("loop_sound")?
+    if out.kind.is_none() && out.duration.is_none() && out.on_click.is_none() && out.after.is_none() && out.loops.is_none() && !a.has("sound") {
+        fail error("'type' must be one of: ${joined(names)}.")
+    }
+    out
+}
+
+fn Editor.set_transition(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer fails { office_files.Error } {
+    let slides = ed.picked_slides(map, mut a)?
+    let new = read_transition(mut a)?
+    for slide in slides {
+        new.sound = ed.wanted_sound(mut a, files, slide.part)?
+        let tree = ed.edited(slide.part)?
+        let old: Vec<str> = []
+        if slide_motion.transition_of(slide_files.root_of(ed.deck.package.trees[tree])) is .Some(own) { old = links_in(ed.deck.package.trees[tree], own.id) }
+        new.write(mut ed.deck.package.trees[tree])?
+        ed.drop_links(slide.part, old)?
+    }
+    Answer {}.count("slides", slides.len())
+}
+
+/// Whether an element is about one of these shapes, at or below it.
+fn is_about(x: office_files.Xml, top: office_files.NodeId, gone: std.BTreeSet<str>) -> bool {
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(e) {
+        if (x.is(e, "spTgt") || x.is(e, "bmkTgt")) && gone.contains(x.attr(e, "spid") ?? "") { return true }
+        next = x.next_inside(top, e)
+    }
+    false
+}
+
+fn is_time_group(x: office_files.Xml, node: office_files.NodeId) -> bool { x.is(node, "par") || x.is(node, "seq") || x.is(node, "excl") }
+
+/// Removes the steps that animate shapes that are gone, and what is empty then.
+fn Editor.drop_steps(mut ed: Editor, part: str, gone: Vec<str>) fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    if gone.is_empty() || slide_motion.timing_of(slide_files.root_of(ed.deck.package.trees[tree])).is_none() { return }
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in gone { ids.insert(id.clone()) }
+    let _ = ed.edited(part)?
+    let .Some(timing) = slide_motion.open_timing(mut ed.deck.package.trees[tree]) else { return }
+    prune_steps(mut ed.deck.package.trees[tree], timing, ids)
+    let has_steps = ed.deck.package.trees[tree].find(timing, "spTgt").is_some()
+    for node in tagged(ed.deck.package.trees[tree], timing, "cTn") { if ed.deck.package.trees[tree].attr_is(node, "nodeType", "mainSeq") { has_steps = true } }
+    if !has_steps { ed.deck.package.trees[tree].detach(timing) }
+    slide_motion.close_timing(mut ed.deck.package.trees[tree])?
+}
+
+fn prune_steps(mut x: office_files.Xml, timing: office_files.NodeId, gone: std.BTreeSet<str>) {
+    if x.child(timing, "tnLst") is .Some(top) {
+        // Lists from the outside to the inside, so that going backwards finds the inner ones done.
+        let lists: Vec<office_files.NodeId> = [top]
+        let at_list: u64 = 0
+        while at_list < lists.len() {
+            for step in x.elements(lists[at_list]) {
+                if !is_time_group(x, step) {
+                    if is_about(x, step, gone) { x.detach(step) }
+                    continue
+                }
+                let .Some(own) = x.child(step, "cTn") else { continue }
+                // A step can wait for a click on a shape that is gone.
+                let waits = false
+                for e in x.elements(own) { if !x.is(e, "childTnLst") && is_about(x, e, gone) { waits = true } }
+                if waits { x.detach(step) } else if x.child(own, "childTnLst") is .Some(list) { lists.push(list) }
+            }
+            at_list += 1
+        }
+        for i in 0..lists.len() {
+            let list = lists[lists.len() - 1 - i]
+            if x.first_element(list).is_some() { continue }
+            if list == top { x.detach(list) } else if x.parent(list) is .Some(node) { if x.parent(node) is .Some(step) { x.detach(step) } }
+        }
+    }
+    if x.child(timing, "bldLst") is .Some(builds) {
+        for e in x.elements(builds) { if gone.contains(x.attr(e, "spid") ?? "") { x.detach(e) } }
+        if x.first_element(builds).is_none() { x.detach(builds) }
+    }
+}
+
+/// Points the effects of copied shapes at the copies.
+fn rename_targets(mut x: office_files.Xml, top: office_files.NodeId, numbers: std.BTreeMap<str, str>) {
+    for e in elements_in(x, top) {
+        if !x.is(e, "spTgt") { continue }
+        if numbers.get_cloned(x.attr(e, "spid") ?? "") is .Some(new) { x.set_attr(e, "spid", new) }
+    }
+}
+
+/// Gives the copies of shapes on their own slide the animations and media settings of the originals. `numbers` leads from
+/// the old numbers to the new ones.
+fn Editor.copy_motion(mut ed: Editor, part: str, numbers: std.BTreeMap<str, str>) fails { office_files.Error } {
+    let origin = Donor.itself()
+    let tree = ed.tree_at(part)?
+    ed.bring_motion(mut origin, slide_files.OpenPart { part: part.clone(), tree }, part, numbers)?
+}
+
+/// Takes the animations and media settings of copied shapes along from the slide that they were on.
+fn Editor.bring_motion(mut ed: Editor, mut from: Donor, source: slide_files.OpenPart, part: str, numbers: std.BTreeMap<str, str>) fails { office_files.Error } {
+    let timeline_there = ed.donor_timeline(mut from, source)?
+    let .Some(timeline) = timeline_there else { return }
+    let triggers: Vec<Option<slide_motion.Cause>> = [.None]
+    for own in timeline.triggers { if !triggers.contains(.Some(own.cause.clone())) { triggers.push(.Some(own.cause.clone())) } }
+    let tree = ed.edited(part)?
+    // Everything is read before the first change, as both slides can be the same.
+    let found: Vec<(Option<slide_motion.Cause>, Vec<slide_motion.Entry>)> = []
+    for trigger in triggers {
+        let new: Option<slide_motion.Cause> = .None
+        if trigger is .Some(cause) {
+            // A shape that did not come along starts nothing.
+            let .Some(shape) = numbers.get_cloned(cause.shape) else { continue }
+            new = .Some(slide_motion.Cause { shape, bookmark: cause.bookmark.clone() })
+        }
+        // A list in an unusual form stays behind, and the shapes come without it.
+        let entries = timeline.entries(from.deck(ed.deck).package.trees[source.tree], trigger) catch { office_files.Error { .. } => continue }
+        let places = timeline.effects_of(trigger)
+        let own: Vec<slide_motion.Entry> = []
+        for i in 0..entries.len() {
+            let .Some(effect) = timeline.effect(places[i]) else { continue }
+            if !numbers.contains(effect.shape) { continue }
+            let entry = entries[i]
+            entry.node = ed.fetch(from, slide_files.Place { tree: source.tree, id: entries[i].node }, tree)?
+            own.push(entry)
+        }
+        if !own.is_empty() { found.push((new, own)) }
+    }
+    let media = ed.fetch_media(from, source.tree, tree, numbers)?
+    for (trigger, own) in found {
+        for entry in own {
+            rename_targets(mut ed.deck.package.trees[tree], entry.node, numbers)
+            ed.bring_links(mut from, source.part, part, entry.node)?
+        }
+        let now = ed.sequence(part, trigger) catch { office_files.Error { .. } => continue }
+        let all = now.entries.clone()
+        for entry in own { all.push(entry) }
+        ed.put_sequence(part, trigger, all)?
+    }
+    if media.is_empty() { return }
+    let list = slide_motion.root_list(mut ed.deck.package.trees[tree])?
+    for node in media { ed.deck.package.trees[tree].append(list, node) }
+    slide_motion.tidy(mut ed.deck.package.trees[tree])?
+}
+
+/// Copies of the settings of the media that is copied, for its new numbers.
+fn Editor.fetch_media(mut ed: Editor, from: Donor, there: u64, tree: u64, numbers: std.BTreeMap<str, str>) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let old: Vec<(office_files.NodeId, str)> = []
+    let done: std.BTreeSet<str> = std.BTreeSet.new()
+    if slide_motion.timing_of(slide_files.root_of(from.deck(ed.deck).package.trees[there])) is .Some(timing) {
+        if timing.path(["tnLst", "par", "cTn", "childTnLst"]) is .Some(list) {
+            for own in list.elements() {
+                let .Some(target) = own.path(["cMediaNode", "tgtEl", "spTgt"]) else { continue }
+                let shape = target.attr("spid") ?? ""
+                if numbers.get_cloned(shape) is .Some(new) { if done.insert(shape) { old.push((own.id, new)) } }
+            }
+        }
+    }
+    let out: Vec<office_files.NodeId> = []
+    for (id, new) in old {
+        let node = ed.fetch(from, slide_files.Place { tree: there, id }, tree)?
+        if ed.deck.package.trees[tree].path(node, ["cMediaNode", "tgtEl", "spTgt"]) is .Some(target) { ed.deck.package.trees[tree].set_attr(target, "spid", new) }
+        out.push(node)
+    }
+    out
+}
+
+/// Remembers which paragraphs of a shape have words, before the first change, when effects move single ones.
+fn Editor.note_words(mut ed: Editor, spot: Spot) {
+    for own in ed.batch.former { if own.tree == spot.tree && own.node == spot.node { return } }
+    let .Some(timing) = slide_motion.timing_of(slide_files.root_of(ed.deck.package.trees[spot.tree])) else { return }
+    if ed.deck.package.trees[spot.tree].find(timing.id, "pRg").is_none() { return }
+    ed.batch.former.push(FormerWords { part: spot.part.clone(), tree: spot.tree, node: spot.node, full: full_paragraphs(ed.deck.package.trees[spot.tree], spot.node) })
+}
+
+/// Keeps the animations of paragraphs in step with the text.
+fn Editor.follow_words(mut ed: Editor) {
+    if ed.batch.former.is_empty() { return }
+    let all = std.mem.replace(mut ed.batch.former, [])
+    // The text stands without this, so a list in an unusual form stays as it is.
+    for own in all { leave(try ed.follow_one(own)) }
+}
+
+fn covers(part: slide_motion.Part, n: u64) -> bool { if part is .Paragraphs(from, to) { from <= n && n <= to } else { false } }
+
+fn Editor.follow_one(mut ed: Editor, before: FormerWords) fails { office_files.Error } {
+    if !ed.deck.package.has(before.part) { return }
+    let tree = ed.edited(before.part)?
+    if tree != before.tree || !ed.deck.package.trees[tree].is_attached(before.node) { return }
+    let new = full_paragraphs(ed.deck.package.trees[tree], before.node)
+    if new == before.full { return }
+    let id = number_of(ed.deck.package.trees[tree], before.node) ?? ""
+    let own = ed.sequence(before.part, .None)?
+    let parts: Vec<slide_motion.Part> = []
+    let is_split: Vec<bool> = []
+    for i in 0..own.entries.len() {
+        let effect = own.effect(.None, i)?
+        parts.push(effect.part)
+        is_split.push(effect.shape == id && effect.part is .Paragraphs(_, _))
+    }
+    if !(is_split.any { yes => yes }) { return }
+    let out: Vec<slide_motion.Entry> = []
+    for line in lines_of(own.timeline) {
+        if line.trigger.is_some() { continue }
+        let sample: Option<u64> = .None
+        for i in line.from..line.end() { if is_split[i] { sample = .Some(i) } }
+        let .Some(like) = sample else {
+            for i in line.from..line.end() { out.push(own.entries[i]) }
+            continue
+        }
+        let row: Vec<slide_motion.Entry> = []
+        for i in line.from..line.end() {
+            let stays = if parts[i] is .Paragraphs(from, _) { from < new.len() && new[from] } else { true }
+            if stays { row.push(own.entries[i]) }
+        }
+        // Only when every paragraph moved do new ones move too.
+        let is_all = true
+        let moved: Vec<bool> = Vec.filled(std.num.max(new.len(), before.full.len()), false)
+        for n in 0..moved.len() { for i in line.from..line.end() { if covers(parts[i], n) { moved[n] = true } } }
+        for n in 0..before.full.len() { if before.full[n] && !moved[n] { is_all = false } }
+        if is_all {
+            for n in 0..new.len() {
+                if !new[n] || moved[n] { continue }
+                let entry = own.entries[like]
+                entry.node = ed.deck.package.trees[tree].clone_subtree(own.entries[like].node)?
+                for e in tagged(ed.deck.package.trees[tree], entry.node, "pRg") {
+                    ed.deck.package.trees[tree].set_attr(e, "st", "$n")
+                    ed.deck.package.trees[tree].set_attr(e, "end", "$n")
+                }
+                let place = row.len()
+                for i in 0..row.len() { if (row[row.len() - 1 - i].paragraph(ed.deck.package.trees[tree]) ?? 0) > n { place = row.len() - 1 - i } }
+                put_at(mut row, place, entry)
+            }
+        }
+        for entry in row { out.push(entry) }
+    }
+    ed.put_sequence(before.part, .None, out)?
+}

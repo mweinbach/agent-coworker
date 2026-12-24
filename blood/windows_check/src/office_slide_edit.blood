@@ -1,4 +1,25 @@
 namespace windows_check
 
 /// The biggest entry points of `slide_edit`, so that they are compiled.
-fn check_slide_edit() {}
+fn check_slide_edit() {
+    edit_a_deck() catch { office_files.Error { .. } => return }
+}
+
+priv fn edit_a_deck() fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = slide_edit.Files.new()
+        let nothing = std.json.Value.Null
+        let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+        let made = slide_edit.create(nothing, files, drawer, "2026-01-01T00:00:00Z")?
+        let _ = (slide_edit.themes(), slide_edit.file_paths(nothing), made.slides.len())
+        let slide = made.editor.all_slides()?[0].id.clone()
+        let before = made.editor.version()
+        let _ = made.editor.edit(nothing, files)?
+        let of = slide_files.WordsOf { shape: "2" }
+        made.editor.retype(slide, of, "", [])?
+        made.editor.format_words(slide, of, slide_files.Span { from: 0, to: 0 }, nothing)?
+        let clips = [slide_edit.Clip.shapes(mut made.editor, slide, ["2"])?, slide_edit.Clip.slides(mut made.editor, [slide.clone()])?]
+        for clip in mut clips { let _ = made.editor.paste(mut clip, slide)? }
+        let _ = made.editor.restore(before)
+    }
+}

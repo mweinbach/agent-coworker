@@ -1,5 +1,51 @@
 /// `slide_edit`: changes to a presentation by operations, all or nothing, and new presentations.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// ```blood
+/// let editor = Editor.new(slide_files.Deck.open(bytes)?, drawer)
+/// let before = editor.version()
+/// let answers = editor.edit(operations, files)?
+/// let slide = editor.drawer.draw(mut editor.deck, part, 1, slide_layout.DrawOptions {})?
+/// editor.restore(before)
+/// ```
+///
+/// Keep one [[Editor]] for an open deck, with the [[slide_layout.Drawer]] that also draws its slides: text that has to fit its
+/// shape is measured with it. [[Editor.edit]] takes the JSON that models write, a list of objects such as
+/// `{"op": "set_text", "slide": 1, "shape": "2", "text": "Hello"}`, see [[OPERATIONS]]. When one of them can't be done the deck
+/// stays as it was, and the error says which one and why. A `ref` names a new slide or shape for the operations after it.
+/// [[file_paths]] tells which files the caller has to read into [[Files]] first.
+///
+/// For editors: [[Editor.retype]] and [[Editor.format_words]] change text in place, one key at a time, and [[Clip]] with
+/// [[Editor.paste]] is the clipboard. [[Editor.version]] and [[Editor.restore]] are for undoing. A change costs what it touches,
+/// not what the deck has. [[create]] makes a deck from an outline, with one of the [[themes]].
+///
+/// What isn't understood stays in the file as it is. Only the parts that change are written again. The limits are those of Rust:
+/// 1,000 operations in a call, 10,000 slides, 200,000 bytes and 5,000 paragraphs of text, tables with 500 rows and 100 columns,
+/// charts with 100 series of 10,000 values, pictures with 50 MiB, and 1,000 slides in an outline.
+///
+/// Different from Rust on purpose. Bugs there:
+/// - Deleting one of several slides that share a part keeps the part for the others.
+/// - A slide that is named twice in `delete_slide` counts once, and is mentioned once.
+/// - Copying parts that own each other in a circle ends.
+/// - Numbers as large as they get, for ids of slides and for rows, columns, counts and positions, don't overflow.
+/// - When two copied shapes share the data of one SmartArt diagram, both find its drawing.
+/// - A picture for a placeholder never gets the number of another shape, also when shapes of the slide shared theirs.
+/// - Prefixes of names keep their meaning in shapes that are pasted into another deck or leave their group.
+/// - Links in the footers that a layout gives to a slide are left out, as the slide doesn't have them.
+/// - `replace_picture` also drops an `embed` that has another prefix, instead of having two.
+/// - Characters that XML can't hold are gone before text is measured, not only when it is saved.
+/// - Paragraphs that are animated follow the text also when the shape was made in the same call.
+///
+/// Decisions:
+/// - Numbers are counted in double precision, so places can be a few EMU off, and `200.25` is rounded up in answers. Whole
+///   numbers in answers have no `.0`.
+/// - Numbers for cells and categories keep the text of the JSON: `12.50` stays `12.50`. The same goes for numbers in errors.
+/// - A chart with a negative width or height is refused, like other shapes.
+/// - Versions of one shape for older programs share one number in copies, as they do in the original. Changes to a table in such
+///   a block are made to each version.
+/// - Text starts to shrink from the step that it is at, and all shapes of a slide are measured with one drawing.
+/// - A paste without anything that moves leaves the animations of the slide untouched. Rust numbers them anew.
+/// - Whether a deck is the one that a [[Clip]] is from is told by `deck.package.origin`, which the caller sets, see [[Editor.new]].
+/// - A slide without a layout that is copied within its deck keeps its placeholders, and is put on the first layout.
+/// - Pictures that are drawn for videos and sounds are packed otherwise, so they have other names.
+/// - The answer of `set_theme_colors` lists the colors as they were given. Rust sorts them by name.
 namespace slide_edit

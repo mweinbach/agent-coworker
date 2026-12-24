@@ -1,0 +1,319 @@
+/// Video and sound: their files, how they play, and their captions.
+namespace slide_edit
+
+/// The link that newer programs use beside the older one.
+const MEDIA_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/media"
+priv const TRACK_LINK: str = "http://schemas.microsoft.com/office/2017/04/relationships/track"
+/// The side of the picture that stands for a sound.
+priv const ICON: f64 = 48.0
+/// The longest time in a file, a day in seconds.
+priv const DAY: f64 = 86400.0
+
+/// The bookmarks that an edit lists, in the order in which they come.
+fn read_bookmarks(map: std.json.Value, mut a: Args) -> Option<Vec<slide_motion.Bookmark>> fails { office_files.Error } {
+    let .Some(list) = list_in(map, a.see("bookmarks"))? else { return .None }
+    if list.len() > slide_motion.MAX_BOOKMARKS { fail error("A video or sound can have ${slide_motion.MAX_BOOKMARKS} bookmarks.") }
+    let out: Vec<slide_motion.Bookmark> = []
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..list.len() {
+        let own = Args.within(item_of(list, i)?, "A bookmark")?
+        let name = (own.text("name")? ?? "").trim()
+        if name == "" { name = "Bookmark ${i + 1}" }
+        let time = own.size("time")? ?? fail error("A bookmark needs a 'time' in seconds.")
+        own.finish()?
+        if time > DAY { fail error("'time' is in seconds.") }
+        if !names.insert(name.clone()) { fail error("Two bookmarks have the name '$name'.") }
+        // Those with the same time stay in the order in which they were given.
+        let place = out.len()
+        while place > 0 && out[place - 1].at > time { place -= 1 }
+        put_at(mut out, place, slide_motion.Bookmark { name, at: time })
+    }
+    .Some(out)
+}
+
+priv fn seconds_of(mut a: Args, name: str) -> Option<f64> fails { office_files.Error } {
+    let value = a.size(name)?
+    if (value ?? 0.0) > DAY { fail error("'$name' is in seconds.") }
+    value
+}
+
+/// The fields that both adding and changing media take.
+fn read_media_wish(map: std.json.Value, mut a: Args) -> slide_motion.MediaWish fails { office_files.Error } {
+    let names: Vec<str> = []
+    for own in slide_motion.MEDIA_STARTS { names.push(own.name()) }
+    let out = slide_motion.MediaWish {}
+    if a.choice("start", names)? is .Some(name) { for own in slide_motion.MEDIA_STARTS { if own.name() == name { out.start = .Some(own) } } }
+    if a.size("volume")? is .Some(volume) {
+        if volume > 100.0 { fail error("'volume' must be from 0 to 100.") }
+        out.volume = .Some(volume / 100.0)
+    }
+    out.is_muted = a.flag("muted")?
+    out.loops = a.flag("loop")?
+    out.hides_when_stopped = a.flag("hide_when_stopped")?
+    out.full_screen = a.flag("full_screen")?
+    out.rewinds = a.flag("rewind")?
+    out.across_slides = a.flag("across_slides")?
+    out.trim = slide_motion.NewEnds { start: seconds_of(mut a, "trim_start")?, end: seconds_of(mut a, "trim_end")? }
+    out.fade = slide_motion.NewEnds { start: seconds_of(mut a, "fade_in")?, end: seconds_of(mut a, "fade_out")? }
+    out.bookmarks = read_bookmarks(map, mut a)?
+    out
+}
+
+/// What is left of a file of `all` seconds. Fails when that is nothing.
+priv fn left_of(all: f64, start: f64, end: f64) -> f64 fails { office_files.Error } {
+    if start + end >= all {
+        let tenths = std.f64.round(std.f64.min(all, 1e12) * 10.0).to_u64()
+        fail error("The file is only ${tenths / 10}.${tenths % 10} seconds long, so nothing would be left.")
+    }
+    all - start - end
+}
+
+/// A picture for media that has none: a dark frame with a triangle, or a speaker.
+fn stand_in(is_video: bool, size: PixelSize) -> Vec<u8> fails { office_files.Error } {
+    let scale = 640.0 / std.f64.max(size.w, size.h)
+    let w = if is_video { std.f64.max(size.w * scale, 1.0) } else { 128.0 }
+    let h = if is_video { std.f64.max(size.h * scale, 1.0) } else { 128.0 }
+    let path = drawing.Path {}
+    if is_video {
+        let (x, y, r) = (w / 2.0, h / 2.0, std.f64.min(h, w) * 0.12)
+        path.move_to(x - r * 0.7, y - r)
+        path.line_to(x + r, y)
+        path.line_to(x - r * 0.7, y + r)
+    } else {
+        path.move_to(16.0, 48.0)
+        for (x, y) in [(40.0f64, 48.0f64), (72.0, 20.0), (72.0, 108.0), (40.0, 80.0), (16.0, 80.0)] { path.line_to(x, y) }
+        path.close()
+        for x in [86.0f64, 102.0f64] {
+            let half = x - 66.0
+            path.move_to(x, 64.0 - half)
+            path.line_to(x + 7.0, 64.0 - half)
+            path.line_to(x + 7.0, 64.0 + half)
+            path.line_to(x, 64.0 + half)
+            path.close()
+        }
+    }
+    if is_video { path.close() }
+    let ink = if is_video { drawing.WHITE } else { drawing.Color.rgb(0x5b, 0x63, 0x70) }
+    let page = drawing.Page { width: w, height: h, background: if is_video { drawing.Color.rgb(0x1f, 0x23, 0x2a) } else { drawing.WHITE.with_alpha(0.0) } }
+    page.ops.push(.Path(drawing.PathOp { path, fill: .Some(.Solid(ink)) }))
+    try {
+        let picture = drawing_raster.rasterize(page, drawing.Pictures.new(), drawing_raster.NoFonts {}, drawing_raster.Options { scale: 1.0, max_side: 1280 })?
+        drawing_raster.encode_png(picture)?
+    } catch { drawing_raster.Error { message } => fail error(message) }
+}
+
+/// A link to a file beside the presentation, as an address.
+fn file_link(raw: str) -> str fails { office_files.Error } {
+    let path = raw.trim().replace("\\", "/")
+    let is_wrong = path == "" || path.contains("://") || path.starts_with("/") || (path.len() > 1 && path.byte(1) == ':')
+    for c in path.chars() { if c < 32 || (c >= 127 && c < 160) { is_wrong = true } }
+    if is_wrong { fail error("'link' must be a file's path as seen from the presentation's folder. Web addresses can't be used.") }
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let is_plain = std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+        if is_plain { out.push(path[i..i + 1]) } else {
+            out.push("%")
+            for digit in [b / 16, b % 16] { out.push(HEX_DIGITS[digit.to_u64()..digit.to_u64() + 1]) }
+        }
+    }
+    out
+}
+
+/// The part of a path after its last slash or backslash.
+fn last_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// What follows the last dot of a name, in small letters. All of it when there is none.
+fn extension_of(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { from = i + 1 } }
+    std.text.ascii_lower_str(name[from..].clone())
+}
+
+/// Whether a linked file is a video by its name, since it may be too large to look into.
+fn is_video_name(path: str) -> bool fails { office_files.Error } {
+    let own = extension_of(path)
+    if is_one_of(own, ["mp4", "m4v", "mov", "webm", "wmv", "avi", "mpg", "mpeg"]) { return true }
+    if is_one_of(own, ["mp3", "m4a", "wav", "aac", "aiff", "aif", "wma"]) { return false }
+    fail error("Link to a video or sound file, such as MP4, MOV, MP3, M4A, or WAV.")
+}
+
+fn Editor.media_of(mut ed: Editor, part: str, id: str) -> slide_motion.Media fails { office_files.Error } {
+    let timeline = ed.timeline(part)?
+    let tree = ed.tree_at(part)?
+    for own in slide_motion.read_media(ed.deck.package, part, slide_files.root_of(ed.deck.package.trees[tree]), timeline) { if own.shape == id { return own.clone() } }
+    fail error("This shape has no video or sound. Use add_media.")
+}
+
+/// Stores a file once. Returns its part.
+priv fn Editor.store_media_file(mut ed: Editor, bytes: Vec<u8>, found: slide_motion.Probe) -> str fails { office_files.Error } {
+    let target = "ppt/media/media-${digest_of(bytes)}.${found.extension}"
+    if !ed.deck.package.has(target) {
+        ed.deck.package.set(target, bytes)
+        ed.deck.package.set_default_type(found.extension, found.content_type)?
+    }
+    target
+}
+
+/// What 'sound' of a transition or animation asks for on a slide.
+fn Editor.wanted_sound(mut ed: Editor, mut a: Args, files: Files, part: str) -> Option<slide_motion.NewSound> fails { office_files.Error } {
+    let .Some(path) = a.text("sound")? else { return .None }
+    if path == "none" { return .Some(.Silent) }
+    if path == slide_motion.STOP { return .Some(.Stop) }
+    let bytes = file_of(files, path, "file")?
+    let wrong = "PowerPoint takes only WAV files for the sound of a transition or animation. Convert the file, or use add_media."
+    let found = slide_motion.probe(bytes.view_of()) ?? fail error(wrong)
+    if found.extension != "wav" { fail error(wrong) }
+    let target = ed.store_media_file(bytes, found)?
+    let link = ed.deck.package.relate(part, "audio", .Part(target))?
+    .Some(.Play { link, name: last_name(path) })
+}
+
+/// The file of new media, and both links to it that programs look for.
+struct MediaLinks { found: slide_motion.Probe, link: str, media: str, is_outside: bool = false }
+
+priv fn Editor.link_media(mut ed: Editor, mut a: Args, files: Files, part: str) -> MediaLinks fails { office_files.Error } {
+    let path = a.text("path")?
+    let outside = a.text("link")?
+    if path is .Some(name) { if outside.is_none() {
+        let bytes = file_of(files, name, "file")?
+        let found = slide_motion.probe(bytes.view_of()) ?? fail error("PowerPoint can't play this kind of file. Use MP4, MOV, M4V, M4A, MP3, or WAV.")
+        let target = ed.store_media_file(bytes, found)?
+        let link = ed.deck.package.relate(part, if found.is_video { "video" } else { "audio" }, .Part(target.clone()))?
+        let media = ed.deck.package.relate(part, MEDIA_LINK, .Part(target))?
+        return MediaLinks { found, link, media }
+    } } else if outside is .Some(name) {
+        let is_video = is_video_name(name)?
+        let address = file_link(name)?
+        let link = ed.deck.package.relate(part, if is_video { "video" } else { "audio" }, .Address(address.clone()))?
+        let media = ed.deck.package.relate(part, MEDIA_LINK, .Address(address.clone()))?
+        return MediaLinks { found: slide_motion.Probe { is_video, extension: "", content_type: "" }, link, media, is_outside: true }
+    }
+    fail error("Give the video or sound file in 'path', or a file to leave outside of the presentation in 'link'.")
+}
+
+fn Editor.add_media(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let part = ed.slide(map, mut a)?.part
+    let wish = read_media_wish(map, mut a)?
+    let own = ed.link_media(mut a, files, part)?
+    let is_video = own.found.is_video
+    // What the file says itself counts more.
+    let length = a.size("length")?
+    let seconds = if own.found.seconds.is_some() { own.found.seconds } else { length }
+    if seconds is .Some(all) { wish.length = .Some(left_of(all, wish.trim.start ?? 0.0, wish.trim.end ?? 0.0)?) }
+    let page = ed.deck.size()
+    let width = a.size("width")?
+    let height = a.size("height")?
+    let usual = if is_video { PixelSize { w: 1280.0, h: 720.0 } } else { PixelSize { w: ICON, h: ICON } }
+    if own.found.size is .Some(size) { if size.w > 0.0 && size.h > 0.0 { usual = PixelSize { w: size.w, h: size.h } } }
+    let ratio = usual.w / usual.h
+    let scale = if is_video { std.f64.min(page.w * 0.6 / usual.w, page.h * 0.6 / usual.h) } else { 1.0 }
+    let w = width ?? (if height is .Some(tall) { tall * ratio } else { usual.w * scale })
+    let h = height ?? (if width is .Some(wide) { wide / ratio } else { usual.h * scale })
+    let x = a.number("x")? ?? (page.w - w) / 2.0
+    let y = a.number("y")? ?? (page.h - h) / 2.0
+    let picture = if a.text("poster")? is .Some(path) { ed.store_picture_bytes(file_of(files, path, "picture")?)? } else {
+        ed.store_picture_bytes(stand_in(is_video, PixelSize { w: std.f64.max(w, 1.0), h: std.f64.max(h, 1.0) })?)?
+    }
+    let image = ed.deck.package.relate(part, "image", .Part(picture.part))?
+    let tree = ed.edited(part)?
+    let id = ed.free_number(tree)?
+    let name = if is_video { "Video" } else { "Sound" }
+    let xml = "<p:pic><p:nvPicPr><p:cNvPr id=\"$id\" name=\"$name $id\"><a:hlinkClick r:id=\"\" action=\"ppaction://media\"/></p:cNvPr><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"${quoted(image)}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${frame_xml(drawing.Rect.new(x, y, w, h))}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+    let spot = ed.add_named(part, xml, mut a)?
+    slide_motion.NewSource { is_video, link: own.link, media: own.media, is_outside: own.is_outside }.mark(mut ed.deck.package.trees[tree], spot.node)?
+    ed.write_media(spot, wish)?
+    ed.set_captions(mut a, files, spot)?
+    ed.placed(spot)?.with("seconds", if seconds is .Some(all) { number_value(all) } else { .Null })
+}
+
+priv fn Editor.write_media(mut ed: Editor, spot: Spot, wish: slide_motion.MediaWish) fails { office_files.Error } {
+    if wish.changes_shape() {
+        ed.give_new_form(spot)?
+        ed.change(spot) { mut x, shape => try { wish.write_shape(mut x, shape)? } }?
+    }
+    let timeline = ed.timeline(spot.part)?
+    let media = ed.media_of(spot.part, spot.id)?
+    let tree = ed.edited(spot.part)?
+    wish.write(mut ed.deck.package.trees[tree], media, timeline)?
+}
+
+/// Adds the captions in one language, or takes all of them away.
+priv fn Editor.set_captions(mut ed: Editor, mut a: Args, files: Files, spot: Spot) fails { office_files.Error } {
+    let path = a.text("captions")?
+    let label = a.text("captions_label")?
+    let language = a.text("captions_language")?
+    let .Some(file) = path else {
+        if label.is_some() || language.is_some() { fail error("Give the file with the captions in 'captions'.") }
+        return
+    }
+    ed.give_new_form(spot)?
+    let new: slide_motion.NewCaptions = .Remove
+    if file != "none" {
+        let bytes = file_of(files, file, "file")?
+        if slide_motion.captions(bytes.view_of()).is_empty() { fail error("Captions must be a WebVTT file (.vtt) with at least one line.") }
+        let words = label.clone() ?? language.clone() ?? "Captions"
+        let all: Vec<u8> = bytes.to_owned()
+        all.push_str(words)
+        let name = std.text.ascii_upper_str(std.enc.hex_32(std.crypto.sha256(all))[..32].clone())
+        let target = "ppt/media/captions-${name[..24]}.vtt"
+        ed.deck.package.set(target, bytes.view_of())
+        ed.deck.package.set_default_type("vtt", "text/vtt")?
+        let link = ed.deck.package.relate(spot.part, TRACK_LINK, .Part(target))?
+        new = .Add { link, id: "{${name[..8]}-${name[8..12]}-${name[12..16]}-${name[16..20]}-${name[20..]}}", label: words, language }
+    }
+    let old = links_in(ed.deck.package.trees[spot.tree], spot.node)
+    ed.change(spot) { mut x, shape => try { new.write(mut x, shape)? } }?
+    ed.drop_links(spot.part, old)?
+}
+
+/// Older programs only say which file it is, and not which part of it plays.
+priv fn Editor.give_new_form(mut ed: Editor, spot: Spot) fails { office_files.Error } {
+    if slide_motion.has_new_form(at(ed.deck.package.trees[spot.tree], spot.node)) { return }
+    let own = ed.media_of(spot.part, spot.id)?
+    let is_outside = !(own.file is .Inside(_))
+    let media = match own.file {
+        .Inside(file) => ed.deck.package.relate(spot.part, MEDIA_LINK, .Part(file))?
+        .Linked(address) => ed.deck.package.relate(spot.part, MEDIA_LINK, .Address(address.clone()))?
+        .Online(address) => ed.deck.package.relate(spot.part, MEDIA_LINK, .Address(address.clone()))?
+        .Missing => fail error("The file of this video or sound is missing.")
+    }
+    let source = slide_motion.NewSource { is_video: own.is_video, link: "", media, is_outside }
+    ed.change(spot) { mut x, shape => try { source.add_new_form(mut x, shape)? } }?
+}
+
+/// Bookmarks that start animations have to stay.
+priv fn Editor.check_bookmarks(mut ed: Editor, spot: Spot, new: Vec<slide_motion.Bookmark>) fails { office_files.Error } {
+    for trigger in ed.timeline(spot.part)?.triggers {
+        if trigger.cause.shape != spot.id { continue }
+        let .Some(name) = trigger.cause.bookmark else { continue }
+        if !(new.any { own => own.name == name }) { fail error("An animation starts at the bookmark '$name'. Change what starts that animation first.") }
+    }
+}
+
+fn Editor.set_media(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let media = ed.media_of(spot.part, spot.id)?
+    let wish = read_media_wish(map, mut a)?
+    if wish.full_screen.is_some() && !media.is_video { fail error("Only a video can fill the screen.") }
+    if wish.bookmarks is .Some(new) { ed.check_bookmarks(spot, new)? }
+    let is_empty = wish == slide_motion.MediaWish {}
+    if media.file is .Inside(file) {
+        let found = slide_motion.probe(ed.deck.package.read(file)?)
+        if found is .Some(own) { if own.seconds is .Some(all) { wish.length = .Some(left_of(all, wish.trim.start ?? media.trim.start, wish.trim.end ?? media.trim.end)?) } }
+    }
+    if a.text("poster")? is .Some(path) {
+        let picture = ed.store_picture_bytes(file_of(files, path, "picture")?)?
+        let link = ed.deck.package.relate(spot.part, "image", .Part(picture.part))?
+        let old = links_in(ed.deck.package.trees[spot.tree], spot.node)
+        ed.change(spot) { mut x, shape => try { x.set_attr(x.path(shape, ["blipFill", "blip"]) ?? fail error("This shape has no picture."), "r:embed", link) } }?
+        ed.drop_links(spot.part, old)?
+    } else if !a.has("captions") && is_empty { fail error("Give at least one setting, such as 'start', 'volume', or 'loop'.") }
+    ed.write_media(spot, wish)?
+    ed.set_captions(mut a, files, spot)?
+    Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id)
+}

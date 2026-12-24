@@ -1,0 +1,517 @@
+/// The deck that is being edited, and what an edit has to remember.
+namespace slide_edit
+
+/// Operations in one batch.
+const MAX_OPERATIONS: u64 = 1000
+
+/// Every operation, for messages and tool descriptions.
+pub const OPERATIONS: [str; 48] = [
+    "add_slide", "duplicate_slide", "copy_slides", "delete_slide", "move_slide", "set_layout", "hide_slide", "set_notes", "set_background",
+    "set_transition", "add_animation", "change_animation", "move_animation", "remove_animation", "set_footer", "set_text", "format_text",
+    "replace_text", "add_text_box", "add_shape", "add_line", "add_picture", "replace_picture", "add_media", "set_media", "add_table",
+    "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns", "delete_table_columns", "merge_table_cells",
+    "add_chart", "set_chart_data", "set_position", "format_shape", "order_shape", "duplicate_shape", "copy_shapes", "delete_shape",
+    "align_shapes", "distribute_shapes", "group_shapes", "ungroup_shapes", "set_alt_text", "set_slide_size", "set_theme_colors",
+    "set_theme_fonts",
+]
+
+/// Pictures, media, and decks that operations may use, by the path that they name. See [[file_paths]].
+pub struct Files {
+    priv all: std.BTreeMap<str, Vec<u8>>
+    /// The date that fields of decks from before 2007 show, such as `7/25/2026`. Only copying from one needs it.
+    pub today: str = ""
+}
+
+pub fn Files.new() -> Files { Files { all: std.BTreeMap.new() } }
+
+pub fn Files.add(mut f: Files, path: str, move bytes: Vec<u8>) { let _ = f.all.insert(path.clone(), bytes) }
+
+pub fn Files.get(f: Files, path: str) -> Option<view Vec<u8>> { f.all.get_view(path) }
+
+/// What a `ref` stands for: a slide by its part, or a shape on it.
+struct Named { part: str, shape: Option<str> = .None }
+
+/// A shape that an operation is about. Its element stays the same whatever changes around it.
+struct Spot { part: str, tree: u64, node: office_files.NodeId, id: str }
+
+/// Which paragraphs of a shape had words before they changed.
+struct FormerWords { part: str, tree: u64, node: office_files.NodeId, full: Vec<bool> }
+
+/// A shape that got another number, because it shared the one that it had.
+struct Renamed { part: str, old: str, new: str }
+
+/// What is known only while operations are applied that belong together.
+struct Batch {
+    names: std.BTreeMap<str, Named>
+    /// Shapes whose text or size changed, by slide part and id.
+    refit: std.BTreeSet<(str, str)>
+    /// The new ids of shapes that shared theirs.
+    renamed: std.BTreeMap<(str, str), str>
+    /// Those that the answer to this operation has to mention.
+    unsaid: Vec<Renamed> = []
+    /// Where lines and what they connect were, before the first shape of a slide moved.
+    before: std.BTreeMap<str, Vec<Joint>>
+    former: Vec<FormerWords> = []
+    /// The font color that new shapes got, by their look, while nothing else changes. See [[Editor.use_dark_text]].
+    colors: std.BTreeMap<str, str>
+    /// Decks that operations copied from, by their path.
+    sources: std.BTreeMap<str, slide_files.Deck>
+}
+
+fn Batch.new() -> Batch {
+    Batch { names: std.BTreeMap.new(), refit: std.BTreeSet.new(), renamed: std.BTreeMap.new(), before: std.BTreeMap.new(), colors: std.BTreeMap.new(), sources: std.BTreeMap.new() }
+}
+
+/// Changes a presentation.
+///
+/// Make one when a deck is opened and keep it, with its [[Editor.drawer]], which measures the text that has to fit its shape
+/// and draws the slides as well. The deck is always the present one:
+///
+///     let editor = Editor.new(slide_files.Deck.open(bytes)?, drawer)
+///     let before = editor.version()
+///     let answers = editor.edit(operations, files)?
+///     let slide = editor.drawer.draw(mut editor.deck, part, 1, slide_layout.DrawOptions {})?
+///     editor.restore(before)
+pub struct Editor {
+    pub deck: slide_files.Deck
+    pub drawer: slide_layout.Drawer
+    batch: Batch
+    /// The state of the deck that the fields below are about.
+    seen: Option<office_files.PackageVersion> = .None
+    slides: Option<Vec<slide_files.SlideRef>> = .None
+    chains: std.BTreeMap<str, slide_files.Chain>
+}
+
+/// An editor for a deck. Give `deck.package.origin` a number of its own for each file that is opened or made: only then does a
+/// paste into the deck that a [[Clip]] is from keep the layouts of slides and links to slides.
+pub fn Editor.new(move deck: slide_files.Deck, move drawer: slide_layout.Drawer) -> Editor {
+    Editor { deck, drawer, batch: Batch.new(), chains: std.BTreeMap.new() }
+}
+
+/// Marks the present state, to go back to it with [[Editor.restore]].
+pub fn Editor.version(mut ed: Editor) -> office_files.PackageVersion { ed.deck.version() }
+
+/// Goes to a state that [[Editor.version]] marked, back or forward. False when it is gone.
+pub fn Editor.restore(mut ed: Editor, version: office_files.PackageVersion) -> bool {
+    ed.forget()
+    ed.deck.restore(version)
+}
+
+/// Forgets what is known of the deck.
+fn Editor.forget(mut ed: Editor) {
+    ed.seen = .None
+    ed.slides = .None
+    ed.chains = std.BTreeMap.new()
+}
+
+/// Refuses a presentation that no edit can be saved in.
+pub fn Editor.check_unsigned(ed: Editor) fails { office_files.Error } {
+    if ed.deck.package.is_signed() {
+        fail error("This presentation is digitally signed, and any change would break the signature. Remove the signature in PowerPoint first.")
+    }
+}
+
+/// Marks the state before a change. What is known of the deck counts only when nobody else changed it.
+fn Editor.begin(mut ed: Editor) -> office_files.PackageVersion {
+    let before = ed.deck.version()
+    if ed.seen != .Some(before) { ed.forget() }
+    ed.batch = Batch.new()
+    before
+}
+
+/// Ends a change that was successful.
+fn Editor.end(mut ed: Editor) {
+    ed.batch = Batch.new()
+    ed.seen = .Some(ed.deck.version())
+}
+
+/// Undoes a change that failed.
+fn Editor.undo(mut ed: Editor, before: office_files.PackageVersion) {
+    ed.batch = Batch.new()
+    let _ = ed.restore(before)
+}
+
+/// Applies operations in order: a list of JSON objects. When one fails nothing changes. Gives what each one did.
+pub fn Editor.edit(mut ed: Editor, operations: std.json.Value, files: Files) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    if operations.len() > MAX_OPERATIONS { fail error("One call takes at most $MAX_OPERATIONS operations. Split them up.") }
+    ed.check_unsigned()?
+    let before = ed.begin()
+    let done = ed.run_all(operations, files) catch {
+        office_files.Error { message } => {
+            ed.undo(before)
+            fail error(message)
+        }
+    }
+    ed.end()
+    done
+}
+
+fn Editor.run_all(mut ed: Editor, operations: std.json.Value, files: Files) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out: Vec<std.json.Value> = []
+    for i in 0..operations.len() {
+        let operation = item_of(operations, i)?
+        if !operation.is_object() { fail error("Operation ${i + 1} must be an object.") }
+        let name = ""
+        if operation.get_view("op") is .Some(op) { name = op.as_str() ?? "" }
+        if name == "" { fail error("Operation ${i + 1} needs an 'op' field.") }
+        out.push(ed.apply(name, operation, files) catch { office_files.Error { message } => fail error("Operation ${i + 1} ($name): $message") })
+    }
+    ed.fit_text()
+    out
+}
+
+fn Editor.apply(mut ed: Editor, name: str, map: std.json.Value, files: Files) -> std.json.Value needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let a = Args.of(map)
+    let _ = a.see("op")
+    // Shapes that move together count as one step for the lines between them.
+    if name != "set_position" { ed.follow()? }
+    // Animations of paragraphs count them, so they have to be right before anything else than text changes.
+    if !is_one_of(name, ["set_text", "format_text", "replace_text"]) { ed.follow_words() }
+    if name != "add_shape" && !ed.batch.colors.is_empty() { ed.batch.colors.clear() }
+    let done = ed.run(name, map, mut a, files)?
+    a.finish()?
+    let renamed = Answer {}
+    for one in ed.batch.unsaid { if ed.node_of(one.part, one.new).is_some() { renamed.put(one.old, text_value(one.new)) } }
+    ed.batch.unsaid = []
+    if !renamed.names.is_empty() { done.put("new_ids", renamed.value()) }
+    let out = Answer {}.text("op", name)
+    for i in 0..done.names.len() { out.put(done.names[i], done.values[i].clone()) }
+    out.value()
+}
+
+/// Remembers `ref`, so that later operations can use what this one made.
+fn Editor.remember(mut ed: Editor, mut a: Args, move named: Named) fails { office_files.Error } {
+    if a.text("ref")? is .Some(name) { if ed.batch.names.replace(name.clone(), named).is_some() { fail error("The ref '$name' is used twice.") } }
+}
+
+/// The slides of the deck. After a change to their list, [[Editor.list_changed]] has to come.
+fn Editor.slide_count(mut ed: Editor) -> u64 fails { office_files.Error } {
+    if ed.slides.is_none() { ed.slides = .Some(ed.deck.slides()?) }
+    if ed.slides is .Some(all) { all.len() } else { 0 }
+}
+
+/// The slides of the deck in their order. They are kept from one change to the next, so this is quicker than reading them.
+pub fn Editor.all_slides(mut ed: Editor) -> Vec<slide_files.SlideRef> fails { office_files.Error } {
+    let _ = ed.slide_count()?
+    ed.slides.clone() ?? []
+}
+
+fn Editor.list_changed(mut ed: Editor) { ed.slides = .None }
+
+/// The place of the first slide with an id or a part. Slides can share one part.
+fn Editor.find_slide(ed: Editor, id: Option<str>, part: str) -> Option<u64> {
+    let .Some(all) = ed.slides else { return .None }
+    for i in 0..all.len() { if (if id is .Some(own) { all[i].id == own } else { all[i].part == part }) { return .Some(i) } }
+    .None
+}
+
+fn Editor.slide_id(mut ed: Editor, part: str) -> str {
+    let _ = ed.slide_count() catch { office_files.Error { .. } => return "" }
+    let .Some(i) = ed.find_slide(.None, part) else { return "" }
+    if ed.slides is .Some(all) { all[i].id.clone() } else { "" }
+}
+
+/// A slide that an operation names, with its place in the deck.
+struct SlideAt { index: u64, id: str, part: str }
+
+fn Editor.slide_at(mut ed: Editor, value: std.json.Value) -> SlideAt fails { office_files.Error } {
+    let count = ed.slide_count()?
+    let index: Option<u64> = .None
+    let wanted: Option<u64> = .None
+    if value.is_number() {
+        let .Some(n) = value.as_u64() else { fail error("'slide' must be 1 or more.") }
+        wanted = .Some(n)
+    } else if value.as_str() is .Some(raw) {
+        let text = raw.trim()
+        if ed.batch.names.get_view(text) is .Some(named) { index = ed.find_slide(.None, named.part) } else { index = ed.find_slide(.Some(text.clone()), "") }
+        if index.is_none() {
+            wanted = .Some(slide_files_whole(text) ?? fail error("There is no slide '$text'. Use an id from slides_read such as 's256', or a position such as 3."))
+        }
+    } else { fail error("'slide' must be a slide id or a position.") }
+    if wanted is .Some(n) {
+        if n == 0 || n > count { fail error("There is no slide $n. The deck has $count.") }
+        index = .Some(n - 1)
+    }
+    let .Some(all) = ed.slides else { fail error("The deck has no slides.") }
+    let i = index ?? 0
+    SlideAt { index: i, id: all[i].id.clone(), part: all[i].part.clone() }
+}
+
+/// A whole number, with nothing else in the text.
+fn slide_files_whole(text: str) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.is_empty() || digits.len() > 20 { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    .Some(std.num.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+fn Editor.slide(mut ed: Editor, map: std.json.Value, mut a: Args) -> SlideAt fails { office_files.Error } { ed.slide_at(need(map, a.see("slide"))?)? }
+
+/// The slides that an operation works on: one, a list, or all of them.
+fn Editor.picked_slides(mut ed: Editor, map: std.json.Value, mut a: Args) -> Vec<slide_files.SlideRef> fails { office_files.Error } {
+    if a.flag("all")? == .Some(true) { return ed.all_slides()? }
+    let out: Vec<slide_files.SlideRef> = []
+    if list_in(map, a.see("slides"))? is .Some(list) {
+        for i in 0..list.len() {
+            let own = ed.slide_at(item_of(list, i)?)?
+            out.push(slide_files.SlideRef { id: own.id, part: own.part })
+        }
+        return out
+    }
+    let own = ed.slide(map, mut a)?
+    out.push(slide_files.SlideRef { id: own.id, part: own.part })
+    out
+}
+
+/// The tree of a part.
+fn Editor.tree_at(mut ed: Editor, part: str) -> u64 fails { office_files.Error } { ed.deck.package.open_xml(part)? }
+
+fn Editor.node_of(mut ed: Editor, part: str, id: str) -> Option<office_files.NodeId> {
+    let tree = ed.tree_at(part) catch { office_files.Error { .. } => return .None }
+    node_in(ed.deck.package.trees[tree], id)
+}
+
+fn node_in(x: office_files.Xml, id: str) -> Option<office_files.NodeId> {
+    for own in list_shapes(x) { if own.id == id { return .Some(own.node) } }
+    .None
+}
+
+fn no_shape(id: str) -> office_files.Error { error("There is no shape '$id'.") }
+
+/// A shape by its id on a slide.
+fn Editor.spot(mut ed: Editor, part: str, id: str) -> Spot fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    let .Some(node) = node_in(ed.deck.package.trees[tree], id) else { fail no_shape(id) }
+    Spot { part: part.clone(), tree, node, id: id.clone() }
+}
+
+/// The shape that `value` names.
+fn Editor.shape_at(mut ed: Editor, map: std.json.Value, mut a: Args, value: std.json.Value) -> Spot fails { office_files.Error } {
+    let id: str = match value {
+        .Number { value: number } => number.text.clone()
+        .Str { value: text } => text.trim()
+        _ => fail error("'shape' must be a shape id from slides_read.")
+    }
+    if ed.batch.names.get_cloned(id) is .Some(named) {
+        let .Some(own) = named.shape else { fail error("'$id' names a slide, not a shape.") }
+        let _ = a.see("slide")
+        return ed.spot(named.part, own)?
+    }
+    let slide = ed.slide(map, mut a)?
+    let now = ed.id_now(slide.part, id)
+    let tree = ed.tree_at(slide.part)?
+    let all = list_shapes(ed.deck.package.trees[tree])
+    for own in all { if own.id == now { return Spot { part: slide.part.clone(), tree, node: own.node, id: now.clone() } } }
+    let known: Vec<str> = []
+    for own in all { if known.len() < 60 { known.push(own.id.clone()) } }
+    fail error("Slide ${slide.index + 1} has no shape '$now'. Its shapes are: ${joined(known)}.")
+}
+
+fn Editor.shape(mut ed: Editor, map: std.json.Value, mut a: Args) -> Spot fails { office_files.Error } {
+    let key = a.see("shape")
+    ed.shape_at(map, mut a, need(map, key)?)?
+}
+
+/// The id of a shape that was known as `id` when the batch began.
+fn Editor.id_now(ed: Editor, part: str, id: str) -> str { ed.batch.renamed.get_cloned((part.clone(), id.clone())) ?? id.clone() }
+
+/// Gives shapes that share a number with this one, or with a shape in it, numbers of their own. The ids of the others count
+/// repeats, so they would change when this one goes or moves.
+fn Editor.own_ids(mut ed: Editor, mut spot: Spot) fails { office_files.Error } {
+    spot.id = ed.id_now(spot.part, spot.id)
+    let all = list_shapes(ed.deck.package.trees[spot.tree])
+    let is_plain = true
+    for own in all { if own.id.contains("#") { is_plain = false } }
+    if is_plain { return }
+    let shared = shape_numbers(ed.deck.package.trees[spot.tree], spot.node)
+    let next = ed.free_number(spot.tree)?
+    let tree = ed.edited(spot.part)?
+    for own in all {
+        let .Some(mark) = own.id.find_byte_from(0) { b => b == '#' } else { continue }
+        if !shared.contains(own.id[..mark]) { continue }
+        let new = "$next"
+        next = std.num.min(next + 1, 4294967295)
+        for twin in twins(ed.deck.package.trees[tree], own.node) {
+            if properties_of(ed.deck.package.trees[tree], twin) is .Some(about) { ed.deck.package.trees[tree].set_attr(about, "id", new) }
+        }
+        if ed.batch.refit.remove((spot.part.clone(), own.id.clone())) { ed.batch.refit.insert((spot.part.clone(), new.clone())) }
+        for name in ed.batch.names.keys_cloned() {
+            let .Some(named) = ed.batch.names.get_cloned(name) else { continue }
+            if named.part == spot.part && named.shape == .Some(own.id.clone()) {
+                let _ = ed.batch.names.insert(name.clone(), Named { part: named.part, shape: .Some(new.clone()) })
+            }
+        }
+        ed.batch.unsaid.push(Renamed { part: spot.part.clone(), old: own.id.clone(), new: new.clone() })
+        let _ = ed.batch.renamed.insert((spot.part.clone(), own.id.clone()), new.clone())
+        if own.node == spot.node { spot.id = new }
+    }
+}
+
+/// The tree of a slide, layout or master, ready for new elements: the prefixes that they use mean what they should.
+fn Editor.edited(mut ed: Editor, part: str) -> u64 fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    declare(mut ed.deck.package.trees[tree])?
+    tree
+}
+
+priv const NAMESPACES: [(str, str, str); 3] = [
+    ("xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main", "http://purl.oclc.org/ooxml/drawingml/main"),
+    ("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships", "http://purl.oclc.org/ooxml/officeDocument/relationships"),
+    ("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main"),
+]
+
+fn declare(mut x: office_files.Xml) fails { office_files.Error } {
+    let own = x.attrs(x.root())
+    let is_strict = false
+    for a in own { if a.name.starts_with("xmlns") && a.value.contains("purl.oclc.org") { is_strict = true } }
+    for (key, usual, strict) in NAMESPACES {
+        let uri: Option<str> = .None
+        for a in own { if a.name == key { uri = .Some(a.value.clone()) } }
+        if uri is .Some(v) {
+            if v != usual && v != strict { fail error("This file uses unusual XML names and cannot be edited.") }
+        } else { x.set_attr(x.root(), key, if is_strict { strict } else { usual }) }
+    }
+}
+
+/// The element that holds the shapes of a slide.
+fn Editor.shape_list(ed: Editor, tree: u64) -> office_files.NodeId fails { office_files.Error } {
+    ed.deck.package.trees[tree].path(ed.deck.package.trees[tree].root(), ["cSld", "spTree"]) ?? fail error("The slide has no shape list.")
+}
+
+/// A number that no shape of a slide has.
+fn Editor.free_number(ed: Editor, tree: u64) -> u64 fails { office_files.Error } {
+    let highest: u64 = 1
+    for id in shape_numbers(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root()) {
+        let n = slide_files_whole(id) ?? 0
+        if n <= 4294967295 { highest = std.num.max(highest, n) }
+    }
+    if highest + 1 >= 2147483647 { fail error("The slide has no shape numbers left.") }
+    highest + 1
+}
+
+/// Puts a shape on top of the others, and tells where it is.
+fn Editor.add_top(mut ed: Editor, part: str, node: office_files.NodeId) -> Spot fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let list = ed.shape_list(tree)?
+    // Extensions stay last.
+    if ed.deck.package.trees[tree].child(list, "extLst") is .Some(last) { ed.deck.package.trees[tree].insert_before(last, node) }
+        else { ed.deck.package.trees[tree].append(list, node) }
+    Spot { part: part.clone(), tree, node, id: number_of(ed.deck.package.trees[tree], node) ?? "" }
+}
+
+/// Puts a new shape on top, from its XML.
+fn Editor.add_shape_xml(mut ed: Editor, part: str, xml: str) -> Spot fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let node = ed.deck.package.trees[tree].fragment(xml)?
+    ed.add_top(part, node)?
+}
+
+/// What a slide inherits from. It stays right while the slide changes.
+fn Editor.chain(mut ed: Editor, part: str) -> slide_files.Chain fails { office_files.Error } {
+    if ed.chains.get_cloned(part) is .Some(known) { return known }
+    let made = ed.deck.chain(part)?
+    let _ = ed.chains.insert(part.clone(), made.clone())
+    made
+}
+
+/// The slide as it is drawn now.
+fn Editor.drawn(mut ed: Editor, part: str) -> slide_layout.DrawnSlide needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    ed.drawer.draw(mut ed.deck, part, 1, slide_layout.DrawOptions { prompts: true })?
+}
+
+/// A shape as it is drawn now. None when it is hidden or has no size.
+fn Editor.drawn_box(mut ed: Editor, spot: Spot) -> Option<slide_layout.ShapeBox> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slide = ed.drawn(spot.part)?
+    for own in slide.shapes { if own.id == spot.id { return .Some(own.clone()) } }
+    .None
+}
+
+fn hidden_shape(id: str) -> office_files.Error { error("The shape '$id' is hidden or has no size.") }
+
+/// A shape whose text or size changed has to fit again at the end.
+fn Editor.refit(mut ed: Editor, spot: Spot) { let _ = ed.batch.refit.insert((spot.part.clone(), spot.id.clone())) }
+
+/// The place and the shape of the placeholder that a new table or chart replaces.
+struct Taken { rect: drawing.Rect, spot: Spot }
+
+fn Editor.taken(mut ed: Editor, part: str, mut a: Args) -> Option<Taken> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let .Some(name) = a.text("placeholder")? else { return .None }
+    let missing = "There is no placeholder '$name' on this slide."
+    let now = ed.id_now(part, name)
+    let spot = ed.spot(part, now) catch { office_files.Error { .. } => fail error(missing) }
+    ed.own_ids(mut spot) catch { office_files.Error { .. } => fail error(missing) }
+    let placed = ed.placed_of(spot)? ?? fail error(missing)
+    .Some(Taken { rect: placed.rect, spot })
+}
+
+/// What an operation on one shape reports: where it is now.
+fn Editor.placed(mut ed: Editor, spot: Spot) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out = Answer {}.text("slide", ed.slide_id(spot.part)).text("shape", spot.id)
+    if ed.placed_of(spot)? is .Some(placed) {
+        out.put("x", tenth(placed.rect.x))
+        out.put("y", tenth(placed.rect.y))
+        out.put("width", tenth(placed.rect.w))
+        out.put("height", tenth(placed.rect.h))
+    }
+    out
+}
+
+/// Removes relations that only an element used which is gone, and parts that nothing leads to anymore. `links` are those of
+/// the element, see [[links_in]].
+fn Editor.drop_links(mut ed: Editor, part: str, links: Vec<str>) fails { office_files.Error } {
+    if links.is_empty() { return }
+    let tree = ed.tree_at(part)?
+    let known = slide_files.Links.of(ed.deck.package, part)
+    let gone: Vec<(str, str)> = []
+    for id in links {
+        let .Some(own) = known.get(id) else { continue }
+        if uses_link(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), id) { continue }
+        ed.deck.package.remove_relation(part, id)?
+        if !own.is_external && own.path != "" { gone.push((own.path.clone(), own.word().to_owned())) }
+    }
+    ed.drop_unused(gone)?
+}
+
+/// How many relations lead to each part.
+struct Uses { counts: std.BTreeMap<str, u64> }
+
+fn Editor.count_uses(ed: Editor) -> Uses {
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for name in ed.deck.package.names() {
+        if name.contains("_rels/") { continue }
+        for own in slide_files.relations_of(ed.deck.package, name) { if !own.is_external && own.path != "" && own.path != name { let _ = counts.insert(own.path.clone(), (counts.get_cloned(own.path) ?? 0) + 1) } }
+    }
+    Uses { counts }
+}
+
+/// These belong to the deck, not to one slide.
+priv const SHARED: [str; 7] = ["slide", "slideLayout", "slideMaster", "notesMaster", "handoutMaster", "theme", "officeDocument"]
+
+/// Deletes parts, and what only they used, once nothing leads to them. Each comes with the word of the relation that did.
+fn Editor.drop_unused(mut ed: Editor, wanted: Vec<(str, str)>) fails { office_files.Error } {
+    if wanted.is_empty() { return }
+    let uses = ed.count_uses()
+    for (part, kind) in wanted { ed.drop_part(part, kind, mut uses)? }
+}
+
+fn Editor.drop_part(mut ed: Editor, part: str, kind: str, mut uses: Uses) fails { office_files.Error } {
+    let open: Vec<(str, str)> = [(part.clone(), kind.clone())]
+    while open.try_pop() is .Some(next) {
+        let (name, word) = next
+        if is_one_of(word, SHARED) || !ed.deck.package.has(name) || (uses.counts.get_cloned(name) ?? 0) > 0 { continue }
+        open.append_move(ed.take_part(name, mut uses)?)
+    }
+}
+
+/// Deletes a part whatever leads to it, and gives those that it led to.
+fn Editor.take_part(mut ed: Editor, name: str, mut uses: Uses) -> Vec<(str, str)> fails { office_files.Error } {
+    let out: Vec<(str, str)> = []
+    for own in slide_files.relations_of(ed.deck.package, name) {
+        if own.is_external || own.path == "" || own.path == name { continue }
+        let count = uses.counts.get_cloned(own.path) ?? 0
+        let _ = uses.counts.insert(own.path.clone(), if count > 0 { count - 1 } else { 0 })
+        out.push((own.path.clone(), own.word().to_owned()))
+    }
+    ed.deck.package.remove(name)?
+    out
+}

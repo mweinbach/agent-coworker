@@ -1,0 +1,378 @@
+/// Bringing parts, links and layouts over from another deck, or from elsewhere in the same one.
+namespace slide_edit
+
+/// What an [[Editor]] knows of one deck. Two decks trade places while one function works on the other.
+struct Seat {
+    deck: slide_files.Deck
+    batch: Batch
+    seen: Option<office_files.PackageVersion> = .None
+    slides: Option<Vec<slide_files.SlideRef>> = .None
+    chains: std.BTreeMap<str, slide_files.Chain>
+}
+
+/// The deck that something is copied from, and what came along so far, by its name there.
+struct Donor {
+    /// None when it is the deck that is being edited.
+    seats: Vec<Seat>
+    parts: std.BTreeMap<str, str>
+    slides: std.BTreeMap<str, str>
+    layouts: std.BTreeMap<str, str>
+    /// The ids of its slides by their part, when it is the same file.
+    ids: std.BTreeMap<str, str>
+    /// Table styles that were looked at, and SmartArt whose drawing came along.
+    done: std.BTreeSet<str>
+}
+
+fn Donor.new(move seats: Vec<Seat>) -> Donor {
+    Donor { seats, parts: std.BTreeMap.new(), slides: std.BTreeMap.new(), layouts: std.BTreeMap.new(), ids: std.BTreeMap.new(), done: std.BTreeSet.new() }
+}
+
+/// The deck that is being edited, as its own donor.
+fn Donor.itself() -> Donor { Donor.new([]) }
+
+fn Donor.of(move deck: slide_files.Deck) -> Donor { Donor.new([Seat { deck, batch: Batch.new(), chains: std.BTreeMap.new() }]) }
+
+fn Donor.deck(d: Donor, own: slide_files.Deck) -> view slide_files.Deck from { d, own } {
+    if d.seats.is_empty() { own } else { d.seats[0].deck }
+}
+
+/// Whether both decks came from one opened file.
+fn Donor.is_same(d: Donor, own: slide_files.Deck) -> bool { d.seats.is_empty() || d.seats[0].deck.package.is_same_file(own.package) }
+
+/// Lets the editor work on the deck of the donor, or go back. Nothing happens when that is the same deck.
+fn Editor.trade(mut ed: Editor, mut with: Donor) {
+    if with.seats.is_empty() { return }
+    std.mem.swap(mut ed.deck, mut with.seats[0].deck)
+    std.mem.swap(mut ed.batch, mut with.seats[0].batch)
+    std.mem.swap(mut ed.seen, mut with.seats[0].seen)
+    std.mem.swap(mut ed.slides, mut with.seats[0].slides)
+    std.mem.swap(mut ed.chains, mut with.seats[0].chains)
+}
+
+/// Copies an element of a tree of the donor into a tree of the edited deck.
+fn Editor.fetch(mut ed: Editor, from: Donor, place: slide_files.Place, tree: u64) -> office_files.NodeId fails { office_files.Error } {
+    if !from.seats.is_empty() { return ed.deck.package.trees[tree].import(from.seats[0].deck.package.trees[place.tree], place.id)? }
+    ed.carry(place, tree)?
+}
+
+/// The animations of a slide of the donor. None when it has none.
+fn Editor.donor_timeline(mut ed: Editor, mut from: Donor, source: slide_files.OpenPart) -> Option<slide_motion.Timeline> fails { office_files.Error } {
+    if slide_motion.timing_of(slide_files.root_of(from.deck(ed.deck).package.trees[source.tree])).is_none() { return .None }
+    ed.trade(mut from)
+    let made = try ed.timeline(source.part)
+    ed.trade(mut from)
+    .Some(made?)
+}
+
+fn Editor.check_form(ed: Editor, from: Donor) fails { office_files.Error } {
+    if ed.deck.package.is_strict() != from.deck(ed.deck).package.is_strict() { fail error("One of the two decks is saved as Strict Open XML. Save it as a normal .pptx first.") }
+}
+
+/// Parts that are the deck's own and never come along with a shape.
+priv const DECK_PARTS: [str; 8] = ["slide", "slideLayout", "slideMaster", "notesSlide", "notesMaster", "handoutMaster", "officeDocument", "comments"]
+
+fn is_deck_part(own: office_files.Relation) -> bool {
+    for kind in DECK_PARTS { if own.is(kind) { return true } }
+    false
+}
+
+/// Takes out links whose target did not come along.
+fn drop_dead(mut x: office_files.Xml, top: office_files.NodeId, dead: std.BTreeSet<str>) {
+    if dead.is_empty() { return }
+    for e in elements_in(x, top) {
+        let is_dead = false
+        for a in x.attrs(e) {
+            if !a.name.contains(":") || a.name.starts_with("xmlns") || !dead.contains(a.value) { continue }
+            is_dead = true
+            x.remove_attr(e, a.name)
+        }
+        if is_dead && e != top && is_one_of(x.local(e), ["hlinkClick", "hlinkHover", "hlinkMouseOver"]) { x.detach(e) }
+    }
+}
+
+/// Points links at their copies.
+fn rename_links(mut x: office_files.Xml, top: office_files.NodeId, new: std.BTreeMap<str, str>) {
+    if new.is_empty() { return }
+    for e in elements_in(x, top) {
+        for a in x.attrs(e) {
+            if !a.name.contains(":") || a.name.starts_with("xmlns") { continue }
+            if new.get_cloned(a.value) is .Some(link) { if link != a.value { x.change_attr(e, a.name, link) } }
+        }
+    }
+}
+
+/// Copies what an element links to and points it at the copies.
+fn Editor.bring_links(mut ed: Editor, mut from: Donor, source: str, part: str, node: office_files.NodeId) fails { office_files.Error } {
+    let tree = ed.edited(part)?
+    let links = links_in(ed.deck.package.trees[tree], node)
+    if links.is_empty() { return }
+    let known = slide_files.Links.of(from.deck(ed.deck).package, source)
+    let new: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let dead: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in links {
+        let .Some(own) = known.get(id) else { continue }
+        let .Some(to) = ed.bring_target(mut from, own)? else {
+            dead.insert(id.clone())
+            continue
+        }
+        if own.is("diagramData") { if to is .Part(data) { ed.bring_drawing(mut from, known, part, data)? } }
+        let _ = new.insert(id.clone(), ed.deck.package.relate(part, own.kind, to)?)
+    }
+    drop_dead(mut ed.deck.package.trees[tree], node, dead)
+    rename_links(mut ed.deck.package.trees[tree], node, new)
+}
+
+/// Where a copied link leads. None when it leads nowhere.
+fn Editor.bring_target(mut ed: Editor, mut from: Donor, own: office_files.Relation) -> Option<office_files.To> fails { office_files.Error } {
+    if own.is_external || own.path == "" { return .Some(target_of(own)) }
+    if own.is("slide") {
+        if from.slides.get_cloned(own.path) is .Some(new) { return .Some(.Part(new)) }
+        // Within a deck, links go on to lead to the same slide.
+        if !from.is_same(ed.deck) { return .None }
+        let id = ed.slide_id(own.path)
+        let is_there = id != "" && (from.seats.is_empty() || (from.ids.get_cloned(own.path) ?? "") == id)
+        return if is_there { .Some(target_of(own)) } else { .None }
+    }
+    if is_deck_part(own) || !from.deck(ed.deck).package.has(own.path) { return .None }
+    .Some(.Part(ed.bring_part(mut from, own.path)?))
+}
+
+fn is_media_type(kind: str) -> bool { kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/") }
+
+/// The copy of a part, and whether it is new.
+struct Brought { name: str, is_new: bool }
+
+/// Copies one part without what it leads to. Media is stored once.
+fn Editor.bring_one(mut ed: Editor, mut from: Donor, part: str) -> Brought fails { office_files.Error } {
+    if from.parts.get_cloned(part) is .Some(name) { return Brought { name, is_new: false } }
+    let kind = from.deck(ed.deck).package.type_of(part)? ?? ""
+    let made = if is_media_type(kind) { ed.bring_media_part(from, part, kind)? } else {
+        let name = ed.name_like(part)?
+        if !from.seats.is_empty() { ed.deck.package.set(name, from.seats[0].deck.package.read(part)?) } else { ed.deck.package.copy_part(part, name)? }
+        if kind != "" { ed.deck.package.set_type(name, kind)? }
+        Brought { name, is_new: true }
+    }
+    let _ = from.parts.insert(part.clone(), made.name.clone())
+    made
+}
+
+fn Editor.bring_media_part(mut ed: Editor, from: Donor, part: str, kind: str) -> Brought fails { office_files.Error } {
+    if from.seats.is_empty() { return Brought { name: part.clone(), is_new: false } }
+    let bytes = from.seats[0].deck.package.read(part)?
+    if ed.deck.package.has(part) { if ed.deck.package.read(part)? == bytes { return Brought { name: part.clone(), is_new: false } } }
+    if !part.contains(".") { fail error("A part has no file type.") }
+    let extension = extension_of(part)
+    let name = "ppt/media/image-${digest_of(bytes)}.$extension"
+    if ed.deck.package.has(name) { return Brought { name, is_new: false } }
+    ed.deck.package.set(name, bytes)
+    ed.deck.package.set_default_type(extension, kind)?
+    ed.deck.package.set_type(name, kind)?
+    Brought { name, is_new: true }
+}
+
+/// Copies a part with everything below it, and gives its name here.
+fn Editor.bring_part(mut ed: Editor, mut from: Donor, part: str) -> str fails { office_files.Error } {
+    let first = ed.bring_one(mut from, part)?
+    let open: Vec<(str, str)> = []
+    if first.is_new { open.push((part.clone(), first.name.clone())) }
+    while open.try_pop() is .Some(next) {
+        let (old, name) = next
+        let all: Vec<office_files.NewRelation> = []
+        for own in slide_files.relations_of(from.deck(ed.deck).package, old) {
+            let to = target_of(own)
+            if !own.is_external && own.path != "" {
+                if is_deck_part(own) || !from.deck(ed.deck).package.has(own.path) { continue }
+                let made = ed.bring_one(mut from, own.path)?
+                if made.is_new { open.push((own.path.clone(), made.name.clone())) }
+                to = .Part(made.name)
+            }
+            all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to })
+        }
+        if !all.is_empty() { ed.deck.package.set_relations(name, all)? }
+    }
+    first.name
+}
+
+/// SmartArt keeps a finished drawing beside its data. Only the data says where, by a link of the slide.
+fn Editor.bring_drawing(mut ed: Editor, mut from: Donor, known: slide_files.Links, part: str, data: str) fails { office_files.Error } {
+    if !from.done.insert("drawing of $data") { return }
+    let tree = ed.tree_at(data)?
+    let root = ed.deck.package.trees[tree].root()
+    let marks = tagged(ed.deck.package.trees[tree], root, "dataModelExt")
+    if marks.is_empty() { return }
+    let .Some(old) = ed.deck.package.trees[tree].attr(marks[0], "relId") else { return }
+    let .Some(own) = known.get(old) else { return }
+    let .Some(to) = ed.bring_target(mut from, own)? else { return }
+    let link = ed.deck.package.relate(part, own.kind, to)?
+    for e in marks { ed.deck.package.trees[tree].set_attr(e, "relId", link) }
+}
+
+/// Copies the table styles that tables in an element use and this deck does not have.
+fn Editor.bring_table_styles(mut ed: Editor, mut from: Donor, tree: u64, top: office_files.NodeId) fails { office_files.Error } {
+    if from.is_same(ed.deck) { return }
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tagged(ed.deck.package.trees[tree], top, "tableStyleId") {
+        let id = ed.deck.package.trees[tree].text(e).trim()
+        if from.done.insert("style $id") { wanted.insert(id) }
+    }
+    if wanted.is_empty() { return }
+    if from.seats.is_empty() { return }
+    let .Some(part) = slide_files.linked_part(from.seats[0].deck.package, from.seats[0].deck.main, "tableStyles") else { return }
+    let styles = from.seats[0].deck.package.read_xml(part)?
+    for style in styles.all(styles.root(), "tblStyle") {
+        let id = styles.attr(style, "styleId") ?? ""
+        if !wanted.contains(id) { continue }
+        // The copy declares what the new list may not know.
+        let bare = office_files.Xml.parse("<a:tblStyleLst xmlns:a=\"${quoted(styles.attr(styles.root(), "xmlns:a") ?? "")}\"/>", .Slide)?
+        let copy = bare.import(styles, style)?
+        share_ignorable(mut bare, copy, styles)
+        ed.keep_table_style(id, bare.outer(copy))?
+    }
+}
+
+/// The attribute of a root that lists prefixes that a program may skip, and what is in it.
+fn ignorable_of(x: office_files.Xml) -> Option<(str, Vec<str>)> {
+    for a in x.attrs(x.root()) { if a.name.ends_with(":Ignorable") { return .Some((a.name.clone(), blank_words(a.value))) } }
+    .None
+}
+
+/// Says of the prefixes of an element that came from another part that programs may skip them, when that part said so.
+fn share_ignorable(mut x: office_files.Xml, node: office_files.NodeId, from: office_files.Xml) {
+    let .Some(there) = ignorable_of(from) else { return }
+    if x.is_text(node) { return }
+    let (key, words) = there
+    if x.has_attr(node, key) { return }
+    let known: Vec<str> = if ignorable_of(x) is .Some(own) { own.1.clone() } else { [] }
+    let list: Vec<str> = []
+    for word in words {
+        if known.contains(word) || list.contains(word) { continue }
+        let is_used = false
+        for e in elements_in(x, node) {
+            if x.full_name(e).starts_with("$word:") || x.raw(e).contains(" $word:") || (x.is(e, "Choice") && x.raw(e).contains(word)) { is_used = true }
+        }
+        if is_used { list.push(word.clone()) }
+    }
+    if list.is_empty() { return }
+    let mark = key.find(":") catch { std.NotFound { .. } => return }
+    let name = "xmlns:${key[..mark]}"
+    let .Some(uri) = from.attr(from.root(), name) else { return }
+    if x.attr(x.root(), name) != .Some(uri.clone()) { x.set_attr(node, name, uri) }
+    x.set_attr(node, key, std.text.join(list, " "))
+}
+
+/// What tells layouts of different decks apart.
+struct Facts { name: str = "", kind: str = "" }
+
+fn Facts.of(x: office_files.Xml) -> Facts {
+    let out = Facts {}
+    if x.child(x.root(), "cSld") is .Some(own) { out.name = std.text.lower((x.attr(own, "name") ?? "").trim()) }
+    let kind = x.attr(x.root(), "type") ?? ""
+    if kind != "cust" { out.kind = kind }
+    out
+}
+
+/// The layout of this deck for a slide of another one: the one with the same name, else one of the same type, else a copy of
+/// the slide's own.
+fn Editor.layout_for(mut ed: Editor, mut from: Donor, slide: str) -> str fails { office_files.Error } {
+    let layouts = ed.deck.layouts()
+    let .Some(source) = slide_files.linked_part(from.deck(ed.deck).package, slide, "slideLayout") else {
+        if layouts.is_empty() { fail error("The deck has no layouts.") }
+        return layouts[0].part.clone()
+    }
+    if from.layouts.get_cloned(source) is .Some(done) { return done }
+    let found = ""
+    if from.is_same(ed.deck) { for own in layouts { if own.part == source { found = source.clone() } } }
+    if found == "" {
+        let wanted = Facts.of(from.deck(ed.deck).package.read_xml(source)?)
+        let best: u64 = 4
+        for own in layouts {
+            let tree = ed.tree_at(own.part) catch { office_files.Error { .. } => continue }
+            let facts = Facts.of(ed.deck.package.trees[tree])
+            let is_named = facts.name != "" && facts.name == wanted.name
+            let rank: u64 = if is_named && facts.kind == wanted.kind { 1 } else if is_named { 2 } else if facts.kind != "" && facts.kind == wanted.kind { 3 } else { 4 }
+            if rank < best {
+                best = rank
+                found = own.part.clone()
+            }
+        }
+    }
+    if found == "" { found = ed.bring_layout(mut from, source)? }
+    let _ = from.layouts.insert(source, found.clone())
+    found
+}
+
+/// The relations of a copied part, and those of them that lead nowhere now.
+struct Moved { all: Vec<office_files.NewRelation> = [], dead: std.BTreeSet<str> }
+
+/// What the relations of a part of the donor are for its copy. `fixed` says where those of some kinds lead.
+fn Editor.move_relations(mut ed: Editor, mut from: Donor, source: str, fixed: Vec<(str, str)>) -> Moved fails { office_files.Error } {
+    let out = Moved { dead: std.BTreeSet.new() }
+    for own in slide_files.relations_of(from.deck(ed.deck).package, source) {
+        // Comments belong to the discussion of the first slide.
+        if own.is("comments") { continue }
+        let to: Option<office_files.To> = .None
+        let is_fixed = false
+        if !own.is_external { for (kind, part) in fixed { if own.is(kind) {
+            is_fixed = true
+            if part != "" { to = .Some(.Part(part.clone())) }
+        } } }
+        if !is_fixed { to = ed.bring_target(mut from, own)? }
+        if to is .Some(place) { out.all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to: place }) } else { out.dead.insert(own.id.clone()) }
+    }
+    out
+}
+
+/// Adds a part that is a copy of one of the donor, with what it leads to.
+fn Editor.bring_page(mut ed: Editor, mut from: Donor, source: str, part: str, fixed: Vec<(str, str)>) fails { office_files.Error } {
+    let kind = from.deck(ed.deck).package.type_of(source)? ?? ""
+    let page = from.deck(ed.deck).package.read_xml(source)?
+    let moved = ed.move_relations(mut from, source, fixed)?
+    let root = page.root()
+    drop_dead(mut page, root, moved.dead)
+    let _ = ed.deck.package.set_xml(part, page)?
+    ed.deck.package.set_type(part, kind)?
+    ed.deck.package.set_relations(part, moved.all)?
+}
+
+/// Adds a layout of another deck under this deck's master, whose colors and fonts it takes on.
+fn Editor.bring_layout(mut ed: Editor, mut from: Donor, source: str) -> str fails { office_files.Error } {
+    let main = ed.deck.main.clone()
+    let layouts = ed.deck.layouts()
+    let found: Option<str> = if layouts.is_empty() { .None } else { slide_files.linked_part(ed.deck.package, layouts[0].part, "slideMaster") }
+    let master = found ?? slide_files.linked_part(ed.deck.package, main, "slideMaster") ?? fail error("The deck has no slide master.")
+    let part = ed.deck.package.free_name("ppt/slideLayouts/slideLayout", "xml")
+    ed.bring_page(mut from, source, part, [("slideMaster", master.clone())])?
+    ed.deck.package.set_type(part, "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml")?
+    // Masters and layouts share one series of numbers, which starts here.
+    let highest: u64 = 2147483648
+    let owners = ed.deck.package.all_related(main, "slideMaster")?
+    owners.push(main)
+    for owner in owners {
+        let tree = ed.tree_at(owner)?
+        let root = ed.deck.package.trees[tree].root()
+        for tag in ["sldMasterId", "sldLayoutId"] { for e in tagged(ed.deck.package.trees[tree], root, tag) {
+            let n = slide_files_whole(ed.deck.package.trees[tree].attr(e, "id") ?? "") ?? 0
+            if n <= 4294967295 { highest = std.num.max(highest, n) }
+        } }
+    }
+    if highest >= 4294967295 { fail error("The deck has no layout numbers left.") }
+    let link = ed.deck.package.relate(master, "slideLayout", .Part(part.clone()))?
+    let tree = ed.edited(master)?
+    let root = ed.deck.package.trees[tree].root()
+    let list = ed.deck.package.trees[tree].ensure_after(root, "p:sldLayoutIdLst", ["cSld", "clrMap"])
+    let e = ed.deck.package.trees[tree].fragment("<p:sldLayoutId id=\"${highest + 1}\" r:id=\"${quoted(link)}\"/>")?
+    ed.deck.package.trees[tree].append(list, e)
+    part
+}
+
+/// Copies the notes of a slide of the donor for its copy. Gives an empty name when there are none.
+fn Editor.bring_notes(mut ed: Editor, mut from: Donor, source: str, slide: str) -> str fails { office_files.Error } {
+    if !from.deck(ed.deck).package.has(source) { return "" }
+    let main = ed.deck.main.clone()
+    let master = slide_files.linked_part(ed.deck.package, main, "notesMaster") ?? ""
+    if master == "" { master = ed.new_notes_master()? }
+    let part = ed.deck.package.free_name("ppt/notesSlides/notesSlide", "xml")
+    ed.bring_page(mut from, source, part, [("slide", slide.clone()), ("notesMaster", master)])?
+    ed.deck.package.set_type(part, NOTES_TYPE)?
+    part
+}

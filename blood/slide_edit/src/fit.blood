@@ -1,0 +1,162 @@
+/// Text that has to fit its shape: it shrinks, or the shape grows, as the shape's own settings ask for.
+namespace slide_edit
+
+/// How the text and the size of a shape follow each other.
+@derive(Copy, Eq)
+enum Fit { None, Text, Shape }
+
+/// PowerPoint shrinks in steps like these, with the lines closer to each other along the way.
+priv const STEPS: [(f64, f64); 11] = [
+    (100.0, 0.0), (92.5, 0.0), (92.5, 10.0), (85.0, 10.0), (77.5, 15.0), (70.0, 20.0), (62.5, 20.0), (55.0, 20.0), (47.5, 20.0),
+    (40.0, 20.0), (25.0, 20.0),
+]
+
+/// How a shape fits, and the step that its text is at now, when it is one of [[STEPS]].
+@derive(Copy)
+struct FitNow { fit: Fit, step: Option<u64> = .None }
+
+/// A shape whose text shrinks. The step is not less than `loose`, and `tight` does.
+struct Shrinking { spot: Spot, loose: u64, tight: u64, next: u64 }
+
+/// A change stands without what follows from it, so a failure there only leaves the shape as it is.
+fn leave(done: Result<(), office_files.Error>) { match done { .Ok(_) | .Err(_) => {} } }
+
+/// Shrinks text, or grows shapes, and then moves lines along. The changes stand without this, so a shape that can't be
+/// fitted keeps its size.
+fn Editor.fit_text(mut ed: Editor) needs { drawing_fonts.FontFiles } {
+    let wanted = std.mem.replace(mut ed.batch.refit, std.BTreeSet.new())
+    let part = ""
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for (own, id) in wanted.to_vec_cloned() {
+        if own != part {
+            leave(try ed.fit_part(part, ids))
+            part = own.clone()
+            ids = std.BTreeSet.new()
+        }
+        ids.insert(id.clone())
+    }
+    leave(try ed.fit_part(part, ids))
+    ed.follow_words()
+    leave(try ed.follow())
+}
+
+/// Fits shapes of one slide. They don't depend on each other, so one drawing tells about all of them.
+fn Editor.fit_part(mut ed: Editor, part: str, ids: std.BTreeSet<str>) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    // Later operations may have removed the slide or the shape.
+    if ids.is_empty() || !ed.deck.package.has(part) { return }
+    let tree = ed.tree_at(part)?
+    let found: Vec<(Spot, FitNow)> = []
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        if !ids.contains(own.id) { continue }
+        let spot = Spot { part: part.clone(), tree, node: own.node, id: own.id.clone() }
+        let now = ed.autofit(spot) catch { office_files.Error { .. } => continue }
+        if now.fit != .None { found.push((spot, now)) }
+    }
+    if found.is_empty() { return }
+    let texts = ed.text_fits(part)?
+    let open: Vec<Shrinking> = []
+    for (spot, now) in found {
+        let .Some(own) = texts.get_view(spot.id) else { continue }
+        if now.fit == .Shape {
+            leave(try ed.grow(spot, own))
+            continue
+        }
+        let one = Shrinking { spot: spot.clone(), loose: 0, tight: STEPS.len - 1, next: 5 }
+        if now.step is .Some(step) { one.learn(step, own.fits()) }
+        open.push(one)
+    }
+    if open.is_empty() { return }
+    loop {
+        let is_done = true
+        for one in open { if one.loose < one.tight {
+            is_done = false
+            ed.set_font_scale(one.spot, one.next)?
+        } }
+        if is_done { break }
+        let drawn = ed.text_fits(part)?
+        for one in mut open { if one.loose < one.tight {
+            let fits = if drawn.get_view(one.spot.id) is .Some(own) { own.fits() } else { true }
+            one.learn(one.next, fits)
+        } }
+    }
+    for one in open { ed.set_font_scale(one.spot, one.tight)? }
+}
+
+/// Takes in whether the text fits at a step. The next one to try is beside it at first, as an edit seldom changes much.
+fn Shrinking.learn(mut s: Shrinking, step: u64, fits: bool) {
+    let is_first = s.loose == 0 && s.tight == STEPS.len - 1
+    if fits { s.tight = std.num.min(s.tight, step) } else { s.loose = std.num.max(s.loose, std.num.min(step + 1, s.tight)) }
+    s.next = if !is_first { (s.loose + s.tight) / 2 } else if fits { if s.tight > 0 { s.tight - 1 } else { 0 } } else { s.loose }
+}
+
+/// How high the text of a shape is, and how much room it has.
+@derive(Copy)
+struct TextRoom { height: f64, room: f64, own: f64, is_empty: bool }
+
+fn TextRoom.fits(t: TextRoom) -> bool { t.height <= t.room + 0.5 }
+
+/// The texts of all shapes of a slide that are drawn.
+fn Editor.text_fits(mut ed: Editor, part: str) -> std.BTreeMap<str, TextRoom> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out: std.BTreeMap<str, TextRoom> = std.BTreeMap.new()
+    let slide = ed.drawn(part)?
+    for own in slide.shapes {
+        if own.text is .Some(text) { let _ = out.insert(own.id.clone(), TextRoom { height: text.height, room: text.room, own: own.placed.rect.h, is_empty: text.is_empty }) }
+    }
+    out
+}
+
+/// Makes a shape as high as its text needs.
+fn Editor.grow(mut ed: Editor, spot: Spot, text: TextRoom) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let height = text.own + text.height - text.room
+    if std.f64.abs(height - text.own) < 0.5 || text.is_empty { return }
+    height = std.f64.max(height, 1.0)
+    ed.before_move(spot.part)?
+    // Its own height grows in the coordinates of the group, so the group may be turned.
+    let scale = height / text.own
+    ed.change(spot) { mut x, shape =>
+        try {
+            let own = x.path(shape, ["spPr", "xfrm", "ext"]) ?? fail error("The shape has no height of its own.")
+            if !drawing.is_finite(scale) { fail error("The shape has no height of its own.") }
+            x.set_attr(own, "cy", slide_files.to_emu(emu_attr(x, own, "cy") * scale))
+        }
+    } catch { office_files.Error { .. } => ed.resize(spot, Move { height: .Some(height) })? }
+}
+
+/// How the text and the size of a shape follow each other, with what it inherits.
+fn Editor.autofit(mut ed: Editor, spot: Spot) -> FitNow fails { office_files.Error } {
+    // A table or picture in a placeholder doesn't follow the text settings of the placeholder.
+    let .Some(body) = ed.deck.package.trees[spot.tree].child(spot.node, "txBody") else { return FitNow { fit: .None } }
+    if ed.deck.package.trees[spot.tree].child(body, "bodyPr") is .Some(own) { if fit_in(ed.deck.package.trees[spot.tree], own) is .Some(found) { return found } }
+    let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[spot.tree], spot.node)) else { return FitNow { fit: .None } }
+    let chain = ed.chain(spot.part)?
+    for parent in chain.parents(ed.deck, holder) {
+        let .Some(own) = ed.deck.package.trees[parent.tree].path(parent.id, ["txBody", "bodyPr"]) else { continue }
+        if fit_in(ed.deck.package.trees[parent.tree], own) is .Some(found) { return found }
+    }
+    FitNow { fit: .None }
+}
+
+fn fit_in(x: office_files.Xml, own: office_files.NodeId) -> Option<FitNow> {
+    if x.child(own, "normAutofit") is .Some(e) {
+        let (scale, less) = (x.number(e, "fontScale") ?? 100000.0, x.number(e, "lnSpcReduction") ?? 0.0)
+        for i in 0..STEPS.len { if STEPS[i].0 * 1000.0 == scale && STEPS[i].1 * 1000.0 == less { return .Some(FitNow { fit: .Text, step: .Some(i) }) } }
+        return .Some(FitNow { fit: .Text })
+    }
+    if x.child(own, "spAutoFit").is_some() { return .Some(FitNow { fit: .Shape }) }
+    if x.child(own, "noAutofit").is_some() { return .Some(FitNow { fit: .None }) }
+    .None
+}
+
+fn Editor.set_font_scale(mut ed: Editor, spot: Spot, step: u64) fails { office_files.Error } {
+    let (scale, less) = STEPS[step]
+    ed.change(spot) { mut x, shape =>
+        try {
+            let body = x.path(shape, ["txBody", "bodyPr"]) ?? fail error("The shape has no text.")
+            x.remove_all(body, ["noAutofit", "spAutoFit"])
+            let fit = x.ensure_after(body, "a:normAutofit", ["prstTxWarp"])
+            for (name, value, plain) in [("fontScale", scale, 100.0f64), ("lnSpcReduction", less, 0.0f64)] {
+                if value == plain { x.remove_attr(fit, name) } else { x.set_attr(fit, name, whole_text(value * 1000.0)) }
+            }
+        }
+    }?
+}

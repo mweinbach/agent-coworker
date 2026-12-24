@@ -44,7 +44,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `doc_session` | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | Done |
 | `slide_motion`, `slide_older` | `slides/motion`, `slides/ppt` | Done |
 | `slide_layout` | `slides/`: `draw`, `chart`, `paint`, `text`, `table`, `words` and `check` | Done |
-| `slide_edit` | `slides/edit` and `create` | 3 |
+| `slide_edit` | `slides/edit` and `create` | Done |
 | `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | Done |
 | `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session`, `guard` | 4 |
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |

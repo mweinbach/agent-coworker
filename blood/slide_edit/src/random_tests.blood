@@ -1,0 +1,418 @@
+/// Random operations, some of them wrong, on decks that have a bit of everything. Whatever happens, undoing leads back, the
+/// deck stays sound, and its trees are what a program reads from the saved file.
+namespace slide_edit
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+fn Dice.next(mut d: Dice, most: u64) -> u64 {
+    d.state = (d.state % 0x100000000 * 1664525 + 1013904223) % 0x100000000
+    (d.state >> 12) % most
+}
+
+fn Dice.pick(mut d: Dice, all: str) -> str {
+    let words: Vec<str> = all.split(" ")
+    words[d.next(words.len())].clone()
+}
+
+/// What each operation takes, with the kind of each value. Fields after the bar are only there at times.
+priv const FORMS: [str; 62] = [
+    "add_slide layout:layout | title:text body:text notes:text position:place",
+    "duplicate_slide slide:slide | position:place",
+    "copy_slides slides:slides | position:place",
+    "copy_slides from_file:deck all:yes | position:place",
+    "delete_slide slide:slide",
+    "delete_slide slides:slides",
+    "move_slide slide:slide position:place",
+    "set_layout slide:slide layout:layout",
+    "hide_slide slide:slide | hidden:flag",
+    "set_notes slide:slide text:text",
+    "set_background fill:fill | slide:slide",
+    "set_transition slide:slide | type:transition duration:seconds speed:speed advance_after_seconds:seconds advance_by_itself:flag advance_on_click:flag sound:sound loop_sound:flag",
+    "set_transition all:yes type:transition | sound:sound",
+    "add_animation slide:slide shape:shape effect:effect | kind:kind start:start delay:seconds duration:seconds repeat:place by_paragraph:flag trigger:shape position:place text_by:text_by sound:sound",
+    "add_animation slide:slide shape:shape effect:effect | by_paragraph:flag start:start",
+    "add_animation slide:slide shape:shape effect:effect | bounce_end:seconds color:color path:path degrees:number size:number",
+    "add_animation slide:slide shape:shape effect:effect | by_paragraph:flag trigger:shape",
+    "change_animation slide:slide animation:place | effect:effect start:start delay:seconds duration:seconds by_paragraph:flag trigger:shape text_by:text_by sound:sound",
+    "move_animation slide:slide animation:place position:place",
+    "remove_animation slide:slide animation:place",
+    "remove_animation slide:slide shape:shape",
+    "set_footer | slide_numbers:flag footer:text date:text slide:slide",
+    "set_text slide:slide shape:shape text:text | bold:flag size:size color:color align:align bullet:bullet autofit:autofit level:place link:link",
+    "set_text slide:slide shape:shape text:text",
+    "format_text slide:slide shape:shape | bold:flag italic:flag size:size color:color align:align bullet:bullet autofit:autofit link:link find:word paragraphs:places columns:place margins:number wrap:flag font:font highlight:color script:script line_spacing:number",
+    "replace_text find:word replace:text | match_case:flag notes:flag slide:slide",
+    "add_text_box slide:slide x:number y:number width:number text:text | height:number fill:fill line:line name:word",
+    "add_shape slide:slide x:number y:number width:number height:number | geometry:geometry text:text fill:fill line:line shadow:flag alt_text:text",
+    "add_line slide:slide x1:number y1:number x2:number y2:number | style:line_style color:color thickness:number dash:dash start_arrow:arrow end_arrow:arrow",
+    "add_line slide:slide from_shape:shape to_shape:shape | style:line_style",
+    "add_picture slide:slide path:picture | x:number y:number width:number height:number fit:fit alt_text:text",
+    "add_picture slide:slide path:picture placeholder:shape | fit:fit",
+    "replace_picture slide:slide shape:pic path:picture",
+    "add_media slide:slide path:media | x:number y:number width:number start:media_start volume:number muted:flag loop:flag trim_start:seconds trim_end:seconds fade_in:seconds across_slides:flag bookmarks:bookmarks",
+    "add_media slide:slide link:media_link | trim_start:seconds",
+    "set_media slide:slide shape:pic | start:media_start volume:number muted:flag loop:flag trim_start:seconds bookmarks:bookmarks poster:picture",
+    "add_table slide:slide rows:rows | x:number y:number width:number height:number style:table_style header_row:flag total_row:flag column_widths:numbers border:line",
+    "set_table_cells slide:slide shape:table values:rows | row:place column:place style:table_style banded_rows:flag row_heights:numbers",
+    "set_table_cells slide:slide shape:table cells:cells",
+    "insert_table_rows slide:slide shape:table | position:place count:place",
+    "delete_table_rows slide:slide shape:table position:place | count:place",
+    "insert_table_columns slide:slide shape:table | position:place values:rows",
+    "delete_table_columns slide:slide shape:table position:place | count:place",
+    "merge_table_cells slide:slide shape:table row:place column:place rows:place columns:place",
+    "add_chart slide:slide type:chart_type categories:words series:series x:number y:number width:number height:number | stacked:stacked title:word legend:legend data_labels:flag number_format:format",
+    "set_chart_data slide:slide shape:chart | categories:words series:series title:word legend:legend data_labels:flag number_format:format",
+    "set_position slide:slide shape:shape | x:number y:number width:number height:number rotation:number flip_horizontal:flag flip_vertical:flag",
+    "set_position slide:slide shape:shape x:number y:number",
+    "format_shape slide:slide shape:shape | fill:fill line:line shadow:flag geometry:geometry autofit:autofit",
+    "order_shape slide:slide shapes:shapes to:order",
+    "duplicate_shape slide:slide shape:shape | x:number y:number",
+    "copy_shapes slide:slide shapes:shapes | to_slide:slide x:number y:number",
+    "copy_shapes from_file:deck slide:place shapes:shapes to_slide:slide",
+    "delete_shape slide:slide shapes:shapes",
+    "align_shapes slide:slide shapes:shapes to:side | relative_to:relative",
+    "distribute_shapes slide:slide shapes:shapes direction:way | relative_to:relative",
+    "group_shapes slide:slide shapes:shapes | name:word",
+    "ungroup_shapes slide:slide shape:group",
+    "set_alt_text slide:slide shape:shape text:text | name:word",
+    "set_slide_size size:page | scale_content:flag",
+    "set_theme_colors colors:theme_colors | name:word",
+    "set_theme_fonts | heading:font body:font name:word",
+]
+
+/// Values that no field expects, or few.
+const ODD: str = "null -1 0 1e300 -1e300 1e-300 \"\" \"x\" [] {} true 4294967296 9007199254740993 \"99999999999999999999\" [null] [[]] \"none\" 0.5 \"-3\" \"‹#›\""
+
+@derive(Copy)
+struct Table { rows: u64, columns: u64 }
+
+fn Dice.quoted(mut d: Dice, all: str) -> str { "\"${d.pick(all)}\"" }
+
+fn Dice.many(mut d: Dice, kind: str, slide: Target) -> str {
+    let out: Vec<str> = []
+    for _ in 0..d.next(4) + 1 { out.push(d.value(kind, slide)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// A slide by its position, its shapes, and how many slides there are.
+struct Target { slide: u64, shapes: Vec<str>, slides: u64, kinds: std.BTreeMap<str, Vec<str>> }
+
+fn Target.of(x: office_files.Xml, slide: u64, slides: u64) -> Target {
+    let out = Target { slide, slides, shapes: [], kinds: std.BTreeMap.new() }
+    for own in list_shapes(x) {
+        out.shapes.push(own.id.clone())
+        let kind = if table_of(x, own.node).is_some() { "table" } else if x.is(own.node, "graphicFrame") { "chart" } else if x.is(own.node, "grpSp") { "group" } else { "${x.local(own.node)}" }
+        let known = out.kinds.get_cloned(kind) ?? []
+        known.push(own.id.clone())
+        out.kinds.insert(kind, known)
+    }
+    out
+}
+
+fn Dice.value(mut d: Dice, kind: str, t: Target) -> str {
+    if d.next(60) == 0 { return d.pick(ODD) }
+    match kind {
+        "slide" => if d.next(12) == 0 { "${d.next(t.slides) + 1}" } else { "${t.slide}" }
+        "slides" => d.many("any_slide", t)
+        "any_slide" => "${d.next(t.slides) + 1}"
+        "shape" => if t.shapes.is_empty() { "\"2\"" } else { "\"${t.shapes[d.next(t.shapes.len())]}\"" }
+        "table" | "chart" | "group" | "pic" => {
+            let own = t.kinds.get_cloned(kind) ?? []
+            if own.is_empty() { d.value("shape", t) } else { "\"${own[d.next(own.len())]}\"" }
+        }
+        "shapes" => d.many("shape", t)
+        "place" => "${d.next(5) + 1}"
+        "places" => d.many("place", t)
+        "yes" => "true"
+        "flag" => d.pick("true false")
+        "number" => d.pick("0 1 -20 12.5 40 100 200.25 333 700 960 5000")
+        "numbers" => d.many("number", t)
+        "seconds" => d.pick("0 0.25 1 2 4.5 30")
+        "size" => d.pick("1 8 12 18.5 40 200")
+        "layout" => d.quoted("Blank Title_Only title_and_content Two_Content Section_Header quote").replace("_", " ")
+        "text" => match d.next(9) {
+            0 => "\"\""
+            1 => "\"One\\nTwo\\n\\nThree\""
+            2 => "\"é 漢字 👩‍👩‍👧 ש & <b> \\u0001 \\t]]>\""
+            3 => "[{ \"text\": \"Big\", \"size\": 40, \"bold\": true }, \"plain\", { \"runs\": [{ \"text\": \"a \" }, { \"text\": \"next\", \"link\": \"slide:1\" }] }]"
+            4 => "\"A longer text that has to go over several lines in most of the boxes, and that needs a smaller size in some of them, so that it fits.\""
+            5 => "[{ \"text\": \"web\", \"link\": \"https://example.com/?a=1&b=2\" }, { \"text\": \"in\", \"level\": 3, \"bullet\": \"number\" }]"
+            _ => d.quoted("Plan Costs One Two x")
+        }
+        "word" => d.quoted("Plan One o T x Two & longer")
+        "words" => d.many("word", t)
+        "color" => d.quoted("#FF0000 accent1 text2 accent2_lighter_40% background1 none").replace("_", " ")
+        "fill" => match d.next(5) { 0 => "{ \"colors\": [\"accent1\", \"#00FF00\"], \"angle\": 45 }", 1 => "{ \"picture\": \"photo.png\" }", 2 => "{ \"color\": \"accent3\", \"transparency\": 50 }", _ => d.value("color", t) }
+        "line" => if d.next(2) == 0 { "{ \"color\": \"accent2\", \"thickness\": 2, \"dash\": \"dash\" }" } else { d.value("color", t) }
+        "transition" => d.quoted("fade push none morph vortex wipe cut")
+        "speed" => d.quoted("slow medium fast")
+        "sound" => d.quoted("talk.wav none stop_previous")
+        "effect" => d.quoted("fade fly appear spin zoom wipe grow_shrink custom_path fill_color bounce pulse")
+        "kind" => d.quoted("entrance exit emphasis path")
+        "start" => d.quoted("on_click with_previous after_previous")
+        "text_by" => d.quoted("whole word letter")
+        "path" => "\"M 0 0 L 0.1 0.1\""
+        "align" => d.quoted("left center right justify")
+        "bullet" => d.pick("true false \"number\" \"-\"")
+        "autofit" => d.quoted("none shrink_text resize_shape")
+        "link" => d.quoted("https://example.com slide:1 slide:2 none mailto:a@example.com")
+        "font" => d.quoted("heading body Arial")
+        "script" => d.quoted("super sub normal")
+        "geometry" => d.quoted("rectangle oval star rounded_rectangle arrow cloud roundRect")
+        "line_style" => d.quoted("straight elbow curved")
+        "dash" => d.quoted("solid dash dot dash_dot")
+        "arrow" => d.quoted("none triangle oval")
+        "picture" => d.quoted("photo.png photo.png photo.png notes.txt ../photo.png")
+        "fit" => d.quoted("contain cover stretch")
+        "media" => d.quoted("talk.wav talk.wav notes.txt")
+        "media_link" => d.quoted("a/b.mp4 c.mov ../d.mp4 https://example.com/a.mp4")
+        "media_start" => d.quoted("on_click automatic in_sequence")
+        "bookmarks" => d.pick("[] [{\"name\":\"A\",\"time\":1}] [{\"time\":2},{\"time\":1}]")
+        "rows" => {
+            let size = Table { rows: d.next(4) + 1, columns: d.next(4) + 1 }
+            let rows: Vec<str> = []
+            for _ in 0..size.rows {
+                let cells: Vec<str> = []
+                for _ in 0..size.columns { cells.push(match d.next(5) { 0 => "null", 1 => "12.5", 2 => "{ \"text\": \"b\", \"bold\": true, \"fill\": \"accent1\" }", _ => d.value("word", t) }) }
+                rows.push("[${std.text.join(cells, ", ")}]")
+            }
+            "[${std.text.join(rows, ", ")}]"
+        }
+        "cells" => "[{ \"row\": ${d.next(4) + 1}, \"column\": ${d.next(4) + 1}, \"text\": \"cell\", \"fill\": \"accent2\" }]"
+        "table_style" => d.quoted("medium minimal grid none")
+        "chart_type" => d.quoted("column bar line area pie doughnut scatter")
+        "series" => {
+            let rows: Vec<str> = []
+            let x = if d.next(3) == 0 { ", \"x\": [1, 2, 3]" } else { "" }
+            let last = if d.next(2) == 0 && x == "" { ", 7" } else { "" }
+            for i in 0..d.next(3) + 1 { rows.push("{ \"name\": \"S$i\", \"values\": [${d.next(9)}, null, ${d.next(9)}.5$last]$x }") }
+            "[${std.text.join(rows, ", ")}]"
+        }
+        "stacked" => d.quoted("none stacked percent")
+        "legend" => d.quoted("none top bottom left right")
+        "format" => d.quoted("0% 0.00 General")
+        "order" => d.quoted("front back forward backward")
+        "side" => d.quoted("left center right top middle bottom")
+        "relative" => d.quoted("selection slide")
+        "way" => d.quoted("horizontal vertical")
+        "page" => d.quoted("16:9 4:3 16:10")
+        "theme_colors" => "{ \"accent1\": \"#112233\", \"text1\": \"#000000\" }"
+        "deck" => "\"other.pptx\""
+        _ => "null"
+    }
+}
+
+fn Dice.operation(mut d: Dice, form: str, t: Target) -> str {
+    let words: Vec<str> = form.split(" ")
+    let out = "{ \"op\": \"${words[0]}\""
+    let is_rare = false
+    for i in 1..words.len() {
+        if words[i] == "|" {
+            is_rare = true
+            continue
+        }
+        if (is_rare && d.next(3) > 0) || d.next(150) == 0 { continue }
+        let pair: Vec<str> = words[i].split(":")
+        out.push(", \"${pair[0]}\": ${d.value(pair[1], t)}")
+    }
+    "$out }"
+}
+
+/// Decks to start from.
+fn sample(kind: u64) -> Editor fails { office_files.Error } {
+    match kind {
+        0 => unusual()?
+        1 => furnished()?.0
+        2 => combined()?.0
+        3 => {
+            // Two slides that share one part, a shape without a place, and two shapes with one number.
+            let ed = build("[{ 'title': 'One', 'body': ['a', 'b'], 'notes': 'n' }, { 'title': 'Two', 'body': 'c' }]")?
+            draw_in(mut ed, 1, "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Twin\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p/></p:txBody></p:sp>")?
+            draw_in(mut ed, 2, "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"30\" name=\"Flat\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>${growing("31", "in a flat group")}$TWO_VERSIONS</p:grpSp>")?
+            let main = ed.deck.main.clone()
+            let list = ed.deck.package.open_xml(main)?
+            let ids = ed.deck.package.trees[list].child(ed.deck.package.trees[list].root(), "sldIdLst") ?? fail error("There is no list.")
+            let first = ed.deck.package.trees[list].elements(ids)[0]
+            let copy = ed.deck.package.trees[list].clone_subtree(first)?
+            ed.deck.package.trees[list].set_attr(copy, "id", "900")
+            ed.deck.package.trees[list].append(ids, copy)
+            reopen(mut ed)?
+            ed
+        }
+        4 => {
+            let m = marked()?
+            let ed: Editor = m.ed
+            let _ = edited(mut ed, "[{ 'op': 'add_table', 'slide': 1, 'rows': [['a', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']], 'x': 40, 'y': 200, 'width': 300, 'ref': 't' }, { 'op': 'merge_table_cells', 'slide': 1, 'shape': 't', 'row': 1, 'column': 1, 'rows': 2, 'columns': 2 }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'trigger': '${m.media}', 'bookmark': 'Second' }]")?
+            ed
+        }
+        _ => hostile()?
+    }
+}
+
+/// Slides that no program writes: shapes without numbers or places, numbers that aren't any, groups in groups, a table whose
+/// spans don't fit, and a picture that isn't there.
+priv const HOSTILE: str = "<p:sp><p:nvSpPr><p:cNvPr id=\"x\"/></p:nvSpPr><p:spPr><a:xfrm rot=\"NaN\"><a:off x=\"1e99\" y=\"-9\"/><a:ext cx=\"-5\" cy=\"99999999999999999999\"/></a:xfrm><a:prstGeom prst=\"nope\"/></p:spPr><p:txBody><a:p><a:pPr lvl=\"77\" marL=\"-9999999999\"/><a:r><a:rPr sz=\"-3\"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr h=\"1\"><a:tc gridSpan=\"9999\" rowSpan=\"0\"/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"77\" name=\"T\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"1270000\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w=\"-4\"/><a:gridCol w=\"99999999999999\"/></a:tblGrid><a:tr h=\"x\"><a:tc gridSpan=\"4294967296\" rowSpan=\"18446744073709551615\"/><a:tc hMerge=\"1\"/><a:tc vMerge=\"1\"/></a:tr><a:tr h=\"0\"/><a:tr h=\"5\"><a:tc rowSpan=\"3\"><a:txBody/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:pic><p:nvPicPr><p:cNvPr id=\"78\" name=\"P\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId999\"/></p:blipFill><p:spPr/></p:pic>"
+
+fn hostile() -> Editor fails { office_files.Error } {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }, { 'title': 'U', 'body': 'c' }]")?
+    draw_in(mut ed, 1, "<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>$HOSTILE</p:grpSp>")?
+    let (deep, ends) = ("", "")
+    for i in 0..150 {
+        deep.push("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"${i + 100}\" name=\"g\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>")
+        ends.push("</p:grpSp>")
+    }
+    draw_in(mut ed, 2, "$deep${growing("90", "Deep")}$ends")?
+    reopen(mut ed)?
+    ed
+}
+
+/// A deck with some of its XML changed at random: elements that go, come twice or stand elsewhere, and other values.
+fn damaged(kind: u64, seed: u64) -> Editor fails { office_files.Error } {
+    let ed = sample(kind)?
+    let d = Dice { state: seed * 31337 + kind + 5 }
+    let names: Vec<str> = []
+    for name in ed.deck.package.names() { if name.ends_with(".xml") && name != "[Content_Types].xml" && !name.contains("docProps") && (!name.contains("slideLayout") || d.next(6) == 0) { names.push(name.clone()) } }
+    for _ in 0..d.next(12) + 1 {
+        let tree = ed.deck.package.open_xml(names[d.next(names.len())])?
+        let all = elements_in(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root())
+        let e = all[d.next(all.len())]
+        let other = all[d.next(all.len())]
+        let list = ed.deck.package.trees[tree].attrs(e)
+        match d.next(6) {
+            0 => if e != ed.deck.package.trees[tree].root() { ed.deck.package.trees[tree].detach(e) }
+            1 => if e != ed.deck.package.trees[tree].root() {
+                let copy = ed.deck.package.trees[tree].clone_subtree(e)?
+                ed.deck.package.trees[tree].insert_after(e, copy)
+            }
+            2 => if !ed.deck.package.trees[tree].is_inside(other, e) && e != ed.deck.package.trees[tree].root() && e != other {
+                ed.deck.package.trees[tree].detach(e)
+                ed.deck.package.trees[tree].append(other, e)
+            }
+            3 => if !list.is_empty() { ed.deck.package.trees[tree].remove_attr(e, list[d.next(list.len())].name) }
+            _ => if !list.is_empty() {
+                let name = list[d.next(list.len())].name.clone()
+                if !name.starts_with("xmlns") { ed.deck.package.trees[tree].set_attr(e, name, d.pick("0 -1 x 1 2 rId1 rId2 rId99 99999999999999999999 1e9 true none 4294967296 -2147483649 256 tx1 3")) }
+            }
+        }
+    }
+    reopen(mut ed)?
+    ed
+}
+
+struct Outcome { done: u64 = 0, refused: Vec<str> = [], fault: str = "" }
+
+/// Tries `rounds` batches on one deck.
+fn shake(start: u64, seed: u64, rounds: u64) -> Outcome fails { office_files.Error } { shaken(sample(start)?, Course { start, seed, rounds, is_sound: start < 5 })? }
+
+/// How to go on with a deck, and whether it was sound to begin with.
+@derive(Copy)
+struct Course { start: u64, seed: u64, rounds: u64, is_sound: bool }
+
+fn shaken(move deck: Editor, c: Course) -> Outcome fails { office_files.Error } {
+    let (start, seed, rounds) = (c.start, c.seed, c.rounds)
+    let ed: Editor = deck
+    let d = Dice { state: seed * 7919 + start * 104729 + 17 }
+    let files = test_files()?
+    files.add("other.pptx", furnished()?.0.deck.save()?)
+    let out = Outcome {}
+    let clip: Vec<Clip> = []
+    for round in 0..rounds {
+        let slides = ed.deck.slides()?
+        if slides.is_empty() {
+            // Nothing is left of the deck but its frame. A new slide goes in, or is refused.
+            let _ = provide { drawing_fonts.FontFiles.Nothing } { try ed.edit(json_of("[{ 'op': 'add_slide', 'title': 'New' }]")?, files) }
+            return out
+        }
+        let slide = d.next(slides.len())
+        let part = slides[slide].part.clone()
+        let tree = ed.deck.package.open_xml(part)?
+        let target = Target.of(ed.deck.package.trees[tree], slide + 1, slides.len())
+        let operations: Vec<str> = []
+        for _ in 0..d.next(3) + 1 { operations.push(d.operation(FORMS[d.next(FORMS.len)], target)) }
+        let what = "[${std.text.join(operations, ", ")}]"
+        let old = snapshot(ed)?
+        let before = ed.version()
+        let is_paste = d.next(12) == 0
+        if is_paste && !clip.is_empty() { what = "a paste on slide ${slide + 1}" }
+        let list = std.json.Value.parse(if what.starts_with("[") { what } else { "[]" }) catch { std.json.Bad { .. } => fail error("The test wrote this: $what") }
+        let tried = provide { drawing_fonts.FontFiles.Nothing } {
+            if is_paste && !clip.is_empty() { try { let _ = ed.paste(mut clip[0], slides[slide].id)? } } else { try { let _ = ed.edit(list, files)? } }
+        }
+        let after = ed.version()
+        let new = snapshot(ed)?
+        match tried {
+            .Ok(_) => out.done += 1
+            .Err(e) => {
+                out.refused.push(e.message.clone())
+                let left = differs(old, new)
+                if left != "" { out.fault = "Refused with '${e.message}', but $left" }
+            }
+        }
+        if out.fault == "" { out.fault = if c.is_sound { faults(mut ed)? } else { stale(mut ed)? } }
+        if out.fault == "" && ed.restore(before) {
+            let undone = differs(old, snapshot(ed)?)
+            if undone != "" { out.fault = "undone, but $undone" }
+            let _ = ed.restore(after)
+            let again = differs(new, snapshot(ed)?)
+            if again != "" { out.fault = "done again, but $again" }
+        }
+        if out.fault != "" {
+            out.fault = "deck $start, seed $seed, round $round: ${out.fault} after $what"
+            return out
+        }
+        for i in 0..std.num.min(ed.deck.slides()?.len(), 3) { let _ = try drawn(mut ed, i + 1) }
+        if d.next(8) == 0 && !target.shapes.is_empty() {
+            let now = ed.deck.slides()?
+            let made = if d.next(2) == 0 { try Clip.slides(mut ed, [now[0].id.clone()]) } else {
+                let at = ed.deck.package.open_xml(now[0].part)?
+                let ids: Vec<str> = [own.id.clone() for own in list_shapes(ed.deck.package.trees[at])]
+                try Clip.shapes(mut ed, now[0].id, ids)
+            }
+            if made is .Ok(own) {
+                clip.clear()
+                clip.push(own)
+            }
+        }
+        if ed.deck.slides()?.len() > 14 || d.next(10) == 0 { reopen(mut ed)? }
+        if ed.deck.slides()?.len() > 14 { return out }
+    }
+    out
+}
+
+/// Which seeds to try, for longer runs than the usual one.
+fn shake_all(from: u64, count: u64, rounds: u64) -> str fails { office_files.Error } {
+    let done: u64 = 0
+    for seed in from..from + count { for start in 0..5u64 {
+        let own = shake(start, seed, rounds)?
+        if own.fault != "" { return own.fault.clone() }
+        done += own.done
+    } }
+    if done < count * rounds { return "Only $done batches were done." }
+    ""
+}
+
+test "random operations leave sound decks and can be undone" { assert shake_all(1, 2, 25)? == "" }
+
+/// Runs on damaged decks. Those that can't be opened are left out.
+fn shake_damaged(from: u64, count: u64, rounds: u64) -> str {
+    let opened: u64 = 0
+    for seed in from..from + count {
+        let start = seed % 6
+        let made = try damaged(start, seed)
+        if made is .Ok(ed) {
+            let own = try shaken(ed, Course { start: start + 100, seed, rounds, is_sound: false })
+            match own {
+                .Ok(out) => {
+                    if out.fault != "" { return out.fault.clone() }
+                    opened += 1
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if opened * 2 < count { return "Only $opened of $count damaged decks were used." }
+    ""
+}
+
+test "damaged decks are edited without harm" { assert shake_damaged(1, 12, 6) == "" }

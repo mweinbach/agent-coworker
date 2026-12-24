@@ -1,0 +1,131 @@
+/// Writes what a placeholder inherits into the shape itself, for copies that leave the layout.
+namespace slide_edit
+
+/// Settings of which an element has at most one, between bars.
+priv const CHOICES: [str; 13] = [
+    "|custGeom|prstGeom|", "|noFill|solidFill|gradFill|blipFill|pattFill|grpFill|", "|prstDash|custDash|", "|round|bevel|miter|",
+    "|effectLst|effectDag|", "|noAutofit|normAutofit|spAutoFit|", "|sp3d|flatTx|", "|buNone|buAutoNum|buChar|buBlip|", "|buClrTx|buClr|",
+    "|buSzTx|buSzPct|buSzPts|", "|buFontTx|buFont|", "|uLnTx|uLn|", "|uFillTx|uFill|",
+]
+
+priv const SHAPE_ORDER: [str; 14] = [
+    "xfrm", "custGeom", "prstGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "ln", "effectLst", "effectDag",
+    "scene3d", "sp3d",
+]
+priv const OUTLINE_ORDER: [str; 11] = ["noFill", "solidFill", "gradFill", "pattFill", "prstDash", "custDash", "round", "bevel", "miter", "headEnd", "tailEnd"]
+priv const BODY_ORDER: [str; 7] = ["prstTxWarp", "noAutofit", "normAutofit", "spAutoFit", "scene3d", "sp3d", "flatTx"]
+priv const LEVEL_ORDER: [str; 10] = ["defPPr", "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr", "lvl9pPr"]
+
+/// The names that the schema puts before one in an element. None for what it puts last, such as extensions, which belong to
+/// their own element.
+priv fn names_before(parent: str, name: str) -> Option<Vec<str>> {
+    let all: Vec<str> = []
+    match parent {
+        "spPr" => for own in SHAPE_ORDER { all.push("$own") }
+        "ln" => for own in OUTLINE_ORDER { all.push("$own") }
+        "bodyPr" => for own in BODY_ORDER { all.push("$own") }
+        "lstStyle" => for own in LEVEL_ORDER { all.push("$own") }
+        "defRPr" => for own in RUN_CHILDREN { all.push("$own") }
+        _ => for own in PARAGRAPH_ORDER { all.push("$own") }
+    }
+    for i in 0..all.len() { if all[i] == name { return .Some(all.slice(0, i)) } }
+    .None
+}
+
+/// Whether an element has a setting that stands instead of this one.
+priv fn has_rival(x: office_files.Xml, own: office_files.NodeId, name: str) -> bool {
+    for group in CHOICES { if group.contains("|$name|") { for e in x.elements(own) { if group.contains("|${x.local(e)}|") { return true } } } }
+    false
+}
+
+/// Where an element inherits from, and the part that its links belong to.
+struct Heir { tree: u64, node: office_files.NodeId, part: str, from: slide_files.Place, owner: str }
+
+/// Adds the settings that an element does not have itself.
+fn Editor.inherit(mut ed: Editor, first: Heir) fails { office_files.Error } {
+    let open: Vec<Heir> = [first.clone()]
+    while open.try_pop() is .Some(heir) {
+        for a in ed.deck.package.trees[heir.from.tree].attrs(heir.from.id) {
+            if !ed.deck.package.trees[heir.tree].has_attr(heir.node, a.name) { ed.deck.package.trees[heir.tree].set_attr(heir.node, a.name, a.value) }
+        }
+        for child in ed.deck.package.trees[heir.from.tree].elements(heir.from.id) {
+            let name: str = "${ed.deck.package.trees[heir.from.tree].local(child)}"
+            if ed.deck.package.trees[heir.tree].child(heir.node, name) is .Some(same) {
+                if name == "ln" || name == "defRPr" || name == "defPPr" || name.starts_with("lvl") {
+                    open.push(Heir { tree: heir.tree, node: same, part: heir.part.clone(), from: slide_files.Place { tree: heir.from.tree, id: child }, owner: heir.owner.clone() })
+                }
+                continue
+            }
+            let .Some(before) = names_before(ed.deck.package.trees[heir.tree].local(heir.node), name) else { continue }
+            if has_rival(ed.deck.package.trees[heir.tree], heir.node, name) { continue }
+            let copy = ed.carry(slide_files.Place { tree: heir.from.tree, id: child }, heir.tree)?
+            ed.adopt_links(heir, copy)?
+            ed.deck.package.trees[heir.tree].insert_after_tags(heir.node, copy, before)
+        }
+    }
+}
+
+/// Pictures are named by links of the part that they were in.
+fn Editor.adopt_links(mut ed: Editor, heir: Heir, copy: office_files.NodeId) fails { office_files.Error } {
+    for e in elements_in(ed.deck.package.trees[heir.tree], copy) {
+        for a in ed.deck.package.trees[heir.tree].attrs(e) {
+            if !a.name.starts_with("r:") { continue }
+            let .Some(own) = found_link(slide_files.Links.of(ed.deck.package, heir.owner), a.value) else { continue }
+            if own.is_external || own.path == "" { continue }
+            let id = ed.deck.package.relate(heir.part, own.word(), .Part(own.path.clone()))?
+            ed.deck.package.trees[heir.tree].change_attr(e, a.name, id)
+        }
+    }
+}
+
+/// Makes every placeholder at or below a node an ordinary shape that looks the same.
+fn Editor.detach_all(mut ed: Editor, part: str, tree: u64, top: office_files.NodeId) fails { office_files.Error } {
+    for e in elements_in(ed.deck.package.trees[tree], top) { ed.leave_layout(part, tree, e)? }
+}
+
+/// Makes a placeholder an ordinary shape that looks the same. Leaves anything else alone.
+fn Editor.leave_layout(mut ed: Editor, part: str, tree: u64, shape: office_files.NodeId) fails { office_files.Error } {
+    if !is_shape(ed.deck.package.trees[tree], shape) { return }
+    let .Some(holder) = slide_files.Placeholder.of(at(ed.deck.package.trees[tree], shape)) else { return }
+    if role_of(ed.deck.package.trees[tree], shape) is .Some(role) { ed.deck.package.trees[tree].remove_all(role, ["ph"]) }
+    if !ed.deck.package.trees[tree].is(shape, "sp") && !ed.deck.package.trees[tree].is(shape, "pic") { return }
+    let chain = ed.chain(part)?
+    let parents = chain.parents(ed.deck, holder)
+    let own = ed.deck.package.trees[tree].ensure_after(shape, "p:spPr", BEFORE_PROPERTIES)
+    for parent in parents {
+        let .Some(from) = ed.deck.package.trees[parent.tree].child(parent.id, "spPr") else { continue }
+        ed.inherit(Heir { tree, node: own, part: part.clone(), from: slide_files.Place { tree: parent.tree, id: from }, owner: chain.part_of(parent) })?
+    }
+    if ed.deck.package.trees[tree].child(shape, "style").is_none() {
+        for parent in parents {
+            let .Some(from) = ed.deck.package.trees[parent.tree].child(parent.id, "style") else { continue }
+            let e = ed.carry(slide_files.Place { tree: parent.tree, id: from }, tree)?
+            ed.deck.package.trees[tree].insert_after_tags(shape, e, ["nvSpPr", "nvPicPr", "blipFill", "spPr"])
+            break
+        }
+    }
+    let .Some(body) = ed.deck.package.trees[tree].child(shape, "txBody") else { return }
+    for (tag, before) in [("bodyPr", 0u64), ("lstStyle", 1)] {
+        let node = ed.deck.package.trees[tree].ensure_after(body, "a:$tag", ["bodyPr"][..before])
+        for parent in parents {
+            let .Some(from) = ed.deck.package.trees[parent.tree].path(parent.id, ["txBody", tag.clone()]) else { continue }
+            ed.inherit(Heir { tree, node, part: part.clone(), from: slide_files.Place { tree: parent.tree, id: from }, owner: chain.part_of(parent) })?
+        }
+        if tag == "bodyPr" { continue }
+        if chain.text_style(ed.deck, holder) is .Some(from) { ed.inherit(Heir { tree, node, part: part.clone(), from, owner: chain.part_of(from) })? }
+    }
+}
+
+/// The element that says which placeholder a shape is: its `nvPr`.
+fn role_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<office_files.NodeId> { x.child(slide_files.non_visual(at(x, shape))?.id, "nvPr") }
+
+/// Copies an element of another part of the deck, or of the same one. Prefixes keep their meaning.
+fn Editor.carry(mut ed: Editor, from: slide_files.Place, tree: u64) -> office_files.NodeId fails { office_files.Error } {
+    if from.tree == tree { return ed.deck.package.trees[tree].clone_subtree(from.id)? }
+    // The tree steps aside for a moment, as both are in one list.
+    let other = office_files.Xml.parse("<a/>", .Slide)?
+    std.mem.swap(mut ed.deck.package.trees[from.tree], mut other)
+    let made = try ed.deck.package.trees[tree].import(other, from.id)
+    std.mem.swap(mut ed.deck.package.trees[from.tree], mut other)
+    made?
+}

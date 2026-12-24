@@ -1,0 +1,275 @@
+/// Animations and transitions through the operations.
+namespace slide_edit
+
+/// A slide with a title, three points and a box, and the ids of the three.
+struct Moving { ed: Editor, title: str, body: str, box: str }
+
+fn moving() -> Moving fails { office_files.Error } {
+    let ed = build("[{ 'title': 'Plan', 'body': ['One', 'Two', 'Three'] }, { 'title': 'Next', 'body': ['Four'] }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_shape', 'slide': 1, 'x': 100, 'y': 100, 'width': 60, 'height': 40, 'fill': 'accent1', 'text': 'Box' }]")?
+    let now = shown(mut ed, 1)?
+    let shapes = now.get_view("shapes") ?? fail error("There are no shapes.")
+    let (title, body) = ("", "")
+    for i in 0..shapes.len() {
+        if told(shapes, "$i.text") == "Plan" { title = told(shapes, "$i.id") }
+        if told(shapes, "$i.text").starts_with("One") { body = told(shapes, "$i.id") }
+    }
+    Moving { ed, title, body, box: told(done, "0.shape") }
+}
+
+/// One thing about all animations of a slide, such as `fade | spin`.
+fn moves(mut ed: Editor, position: u64, what: str) -> str fails { office_files.Error } {
+    let now = shown(mut ed, position)?
+    let .Some(all) = now.get_view("animations") else { return "" }
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(told(all, "$i.$what")) }
+    std.text.join(out, " | ")
+}
+
+fn begins(mut ed: Editor, only: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, 1)?
+    let own = slide_motion.Motion.of(ed.deck, ed.deck.chain(part)?).timeline
+    if only > 0 { own = own.only(only) }
+    let out: Vec<str> = []
+    for place in own.effects() { if own.effect(place) is .Some(e) { out.push(number_value(std.f64.round(e.begin * 1000.0) / 1000.0).encode()) } }
+    std.text.join(out, " ")
+}
+
+test "every effect can be added and reads back" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    for kind in slide_motion.effect_kinds() {
+        let before = ed.deck.save()?
+        let extra = if kind.needs_color { ", 'color': 'accent2'" } else if kind.name == "custom_path" { ", 'path': 'M 0 0 L 0.1 0.1'" } else { "" }
+        let done = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': '${kind.name}', 'kind': '${kind.class.name()}', 'start': 'after_previous', 'duration': 1.5, 'delay': 0.25$extra }]")?
+        assert told(done, "0.animation") == "1"
+        assert "${kind.name} ${moves(mut ed, 1, "effect")?}" == "${kind.name} ${kind.name}"
+        assert moves(mut ed, 1, "kind")? == kind.class.name()
+        assert moves(mut ed, 1, "start")? == "after_previous"
+        assert moves(mut ed, 1, "delay")? == "0.25"
+        let taken = moves(mut ed, 1, "duration")?
+        let duration = std.num.parse_f64(taken) catch { std.Malformed { .. } => 0.0 }
+        assert std.f64.abs(duration - 1.5) < 0.05 || is_one_of(kind.name, ["appear", "transparency"])
+        ed.deck = slide_files.Deck.open(before)?
+        ed.forget()
+    }
+}
+
+test "transitions and animations have sounds" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'all': true, 'type': 'vortex', 'sound': 'talk.wav', 'loop_sound': true }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'sound': 'talk.wav' }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'spin', 'sound': 'stop_previous' }]")?
+    let now = shown(mut ed, 1)?
+    assert told(now, "transition.sound") == "talk.wav"
+    assert told(now, "transition.loop_sound") == "true"
+    assert moves(mut ed, 1, "sound")? == "talk.wav | stop_previous"
+    // One copy of the file serves every slide.
+    assert count_parts(ed, ".wav") == 1
+    for name in ed.deck.package.names() { if name.ends_with(".wav") { assert ed.deck.package.read(name)? == sound() } }
+    // PowerPoint starts the sound by the number of its effect.
+    let source = xml_at(mut ed, 1)?
+    let x = office_files.Xml.parse(source, .Slide)?
+    let found: u64 = 0
+    for list in tagged(x, x.root(), "subTnLst") {
+        let .Some(owner) = x.parent(list) else { continue }
+        for tn in tagged(x, list, "tn") {
+            assert x.attr(tn, "val") == x.attr(owner, "id")
+            found += 1
+        }
+    }
+    assert found == 2
+
+    // Other changes leave the sound alone, and a new effect keeps it.
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'slide': 1, 'type': 'fade', 'loop_sound': false }, { 'op': 'change_animation', 'slide': 1, 'animation': 1, 'effect': 'wipe' }, { 'op': 'change_animation', 'slide': 1, 'animation': 2, 'sound': 'none' }]")?
+    let next = shown(mut ed, 1)?
+    assert told(next, "transition.sound") == "talk.wav"
+    assert told(next, "transition.loop_sound") == "-"
+    assert moves(mut ed, 1, "sound")? == "talk.wav | -"
+
+    // A copied slide brings its sounds, and the file goes with the last use.
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }]")?
+    assert moves(mut ed, 2, "sound")? == "talk.wav | -"
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'all': true, 'sound': 'none' }, { 'op': 'remove_animation', 'all': true }]")?
+    assert count_parts(ed, ".wav") == 0
+    assert refused(mut ed, "[{ 'op': 'set_transition', 'slide': 1, 'loop_sound': true }]")?.contains("needs a sound")
+    assert refused(mut ed, "[{ 'op': 'set_transition', 'slide': 1, 'sound': 'notes.txt' }]")?.contains("WAV")
+}
+
+test "animations move, change and go" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let done = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade' }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.title}', 'effect': 'fly', 'direction': 'from_left', 'start': 'with_previous' }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'spin', 'degrees': 90, 'repeat': 3 }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'kind': 'exit', 'position': 2 }]")?
+    assert told(done, "3.animation") == "2"
+    assert moves(mut ed, 1, "effect")? == "fade | fade | fly | spin"
+    let moved = edited(mut ed, "[{ 'op': 'move_animation', 'slide': 1, 'animation': 4, 'position': 1 }, { 'op': 'change_animation', 'slide': 1, 'animation': 4, 'direction': 'from_top', 'duration': 2 }, { 'op': 'change_animation', 'slide': 1, 'animation': 2, 'effect': 'wipe', 'start': 'after_previous' }]")?
+    assert told(moved, "0.animation") == "1"
+    assert moves(mut ed, 1, "effect")? == "spin | wipe | fade | fly"
+    let all = shown(mut ed, 1)?
+    assert told(all, "animations.0.repeat") == "3"
+    assert told(all, "animations.0.duration") == "2"
+    assert told(all, "animations.1.start") == "after_previous"
+    assert told(all, "animations.1.kind") == "entrance"
+    assert told(all, "animations.3.direction") == "from_top"
+    assert told(all, "animations.3.duration") == "2"
+    assert told(all, "animations.3.start") == "with_previous"
+
+    let _ = edited(mut ed, "[{ 'op': 'remove_animation', 'slide': 1, 'shape': '${m.box}' }]")?
+    assert moves(mut ed, 1, "effect")? == "fly"
+    let _ = edited(mut ed, "[{ 'op': 'remove_animation', 'slide': 1, 'animation': 1 }]")?
+    assert !xml_at(mut ed, 1)?.contains("p:timing")
+
+    assert refused(mut ed, "[{ 'op': 'remove_animation', 'slide': 1, 'animation': 1 }]")?.contains("no animations")
+    assert refused(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'degrees': 3 }]")?.contains("only for the effect spin")
+    assert refused(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'wipe', 'direction': 'in' }]")?.contains("from_bottom, from_left")
+}
+
+test "an animation can wait for a click on a shape and stop doing so" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.body}', 'effect': 'fade', 'by_paragraph': true }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'zoom' }]")?
+    let done = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': 1, 'trigger': '${m.box}', 'duration': 2 }]")?
+    assert told(done, "0.animation") == "2"
+    assert moves(mut ed, 1, "effect")? == "zoom | fade"
+    assert moves(mut ed, 1, "trigger")? == "- | ${m.box}"
+    assert moves(mut ed, 1, "duration")?.ends_with(" | 2")
+    assert moves(mut ed, 1, "by_paragraph")? == "- | true"
+    let _ = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': 2, 'trigger': 'none' }]")?
+    assert !xml_at(mut ed, 1)?.contains("interactiveSeq")
+    assert moves(mut ed, 1, "effect")? == "zoom | fade"
+    // One of them alone starts at once, its paragraphs in turn.
+    assert begins(mut ed, 2)? == "0 2 4"
+    assert begins(mut ed, 9)? == ""
+}
+
+test "paragraph animations follow the text" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.body}', 'effect': 'fade', 'by_paragraph': true }]")?
+    assert moves(mut ed, 1, "by_paragraph")? == "true"
+    assert count_of(xml_at(mut ed, 1)?, "presetClass") == 3
+    for (lines, wanted) in [("One\\nTwo\\nThree\\nFour\\nFive", 5u64), ("One", 1)] {
+        let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '${m.body}', 'text': '$lines' }]")?
+        assert count_of(xml_at(mut ed, 1)?, "presetClass") == wanted
+        assert moves(mut ed, 1, "effect")? == "fade"
+    }
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '${m.body}', 'text': 'One\\nTwo\\nThree' }, { 'op': 'change_animation', 'slide': 1, 'animation': 1, 'by_paragraph': false }]")?
+    assert count_of(xml_at(mut ed, 1)?, "presetClass") == 1
+    assert moves(mut ed, 1, "by_paragraph")? == "-"
+}
+
+test "copies bring their animations" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'zoom', 'sound': 'talk.wav' }, { 'op': 'duplicate_shape', 'slide': 1, 'shape': '${m.box}' }, { 'op': 'duplicate_slide', 'slide': 1 }]")?
+    assert moves(mut ed, 1, "effect")? == "zoom | zoom"
+    assert moves(mut ed, 2, "effect")? == "zoom | zoom"
+    let clip = clip_of(mut ed, 1, m.box)?
+    let other = build("[{ 'title': 'Other' }]")?
+    let ids = paste_on(mut other, mut clip, 1)?
+    assert moves(mut other, 1, "shape")? == ids[0]
+    // The sound comes along with its file.
+    assert moves(mut other, 1, "sound")?.ends_with(".wav")
+    let (part, found) = (part_at(mut other, 1)?, 0u64)
+    for own in slide_files.relations_of(other.deck.package, part) { if own.path.ends_with(".wav") {
+        assert other.deck.package.read(own.path)? == sound()
+        found += 1
+    } }
+    assert found > 0
+}
+
+test "only files are asked for and not the path of an animation" {
+    let operations = json_of("[{ 'op': 'add_animation', 'shape': '2', 'effect': 'custom_path', 'path': 'M 0 0 L 0.1 0' }, { 'op': 'change_animation', 'animation': 1, 'path': 'M 0 0 L 0.2 0', 'sound': 'bell.wav' }, { 'op': 'set_transition', 'sound': 'stop_previous' }, { 'op': 'set_transition', 'sound': 'none' }, { 'op': 'set_transition', 'sound': 'door.wav' }, { 'op': 'add_media', 'path': 'talk.mp4', 'poster': 'talk.png' }, { 'op': 'add_media', 'link': 'long.mp4' }]")?
+    assert std.text.join(file_paths(operations), " ") == "bell.wav door.wav talk.mp4 talk.png"
+}
+
+test "transitions are set for one slide or all" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'all': true, 'type': 'push', 'direction': 'from_left', 'duration': 1.2 }, { 'op': 'set_transition', 'slide': 2, 'type': 'morph', 'advance_after_seconds': 5 }]")?
+    assert told(shown(mut ed, 1)?, "transition.direction") == "from_left"
+    let second = shown(mut ed, 2)?
+    assert told(second, "transition.type") == "morph"
+    assert told(second, "transition.advance_after_seconds") == "5"
+    // Only the time changes, and the kind stays.
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'slide': 2, 'duration': 3 }]")?
+    let again = shown(mut ed, 2)?
+    assert told(again, "transition.type") == "morph"
+    assert told(again, "transition.duration") == "3"
+    let _ = edited(mut ed, "[{ 'op': 'set_transition', 'all': true, 'type': 'none', 'advance_by_itself': false }]")?
+    assert !xml_at(mut ed, 1)?.contains("transition") && !xml_at(mut ed, 2)?.contains("transition")
+}
+
+test "letters and swings are set by operations" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_text_box', 'slide': 1, 'x': 100, 'y': 100, 'width': 400, 'text': 'One underlined word\\nTwo', 'ref': 'words' }, { 'op': 'add_animation', 'slide': 1, 'shape': 'words', 'effect': 'fly', 'duration': 1, 'text_by': 'letter', 'text_delay': 20, 'bounce_end': 0.25 }, { 'op': 'add_animation', 'slide': 1, 'shape': 'words', 'effect': 'spin', 'start': 'after_previous' }]")?
+    let id = told(done, "0.shape")
+    let now = shown(mut ed, 1)?
+    assert told(now, "animations.0.text_by") == "letter"
+    assert told(now, "animations.0.text_delay") == "20"
+    assert told(now, "animations.0.bounce_end") == "0.25"
+    // What follows waits for the last of the 20 letters.
+    assert begins(mut ed, 0)? == "0 4.8"
+    // Only newer programs know the swing, so the timing is there twice.
+    let source = xml_at(mut ed, 1)?
+    assert source.contains("p14:bounceEnd") && source.contains("<mc:Fallback>")
+
+    // Another direction keeps both. Then the text moves as one again.
+    let _ = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': 1, 'direction': 'from_left' }]")?
+    assert moves(mut ed, 1, "text_by")? == "letter | -"
+    assert moves(mut ed, 1, "bounce_end")? == "0.25 | -"
+    let _ = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': 1, 'text_by': 'whole', 'bounce_end': 0 }]")?
+    assert moves(mut ed, 1, "text_by")? == "- | -"
+    assert moves(mut ed, 1, "bounce_end")? == "- | -"
+    assert begins(mut ed, 0)? == "0 1"
+    assert !xml_at(mut ed, 1)?.contains("AlternateContent")
+    assert refused(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '$id', 'effect': 'fade', 'bounce_end': 0.1 }]")?.contains("bounce_end")
+}
+
+test "odd texts keep animations by letter and word whole" {
+    let seed: u32 = 7
+    let letters = ["a", " ", "\\t", "fi", "é", "e\u{301}", "漢", "ש", "\u{200d}", "👩‍👩‍👧", "\\n", "\u{a0}", "-"]
+    for kind in ["letter", "word"] {
+        let ed = build("[{ 'layout': 'blank' }]")?
+        let done = edited(mut ed, "[{ 'op': 'add_text_box', 'slide': 1, 'x': 100, 'y': 100, 'width': 400, 'text': 'Start', 'ref': 'words' }, { 'op': 'add_animation', 'slide': 1, 'shape': 'words', 'effect': 'fade', 'text_by': '$kind' }]")?
+        for round in 0..12 {
+            let text = "x"
+            for _ in 0..(round * 5) {
+                seed = (seed.to_u64() * 1664525 + 1013904223 & 0xffffffff).to_u32()
+                text.push(letters[(seed >> 16).to_u64() % letters.len()])
+            }
+            let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '${told(done, "0.shape")}', 'text': '$text', 'italic': ${round % 2 == 0} }]")?
+            assert moves(mut ed, 1, "text_by")? == kind
+            let part = part_at(mut ed, 1)?
+            let own = ed.timeline(part)?
+            for place in own.effects() { if own.effect(place) is .Some(e) { assert e.length() >= 0.0 && e.length() < 1000.0 } }
+        }
+    }
+}
+
+/// One effect of a layout or master on a shape.
+fn effect_on(id: str, start: str) -> str {
+    "<p:par><p:cTn presetID=\"1\" presetClass=\"entr\" presetSubtype=\"0\" fill=\"hold\" nodeType=\"$start\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn dur=\"1\" fill=\"hold\"/><p:tgtEl><p:spTgt spid=\"$id\"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set></p:childTnLst></p:cTn></p:par>"
+}
+
+test "what a master moves comes before what is added to the slide" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let part = part_at(mut ed, 1)?
+    let master = ed.deck.chain(part)?.master ?? fail error("There is no master.")
+    let tree = ed.deck.package.open_xml(master.part)?
+    let list = shape_list_of(ed.deck.package.trees[tree]) ?? fail error("There are no shapes.")
+    let shape = ed.deck.package.trees[tree].fragment("<p:sp><p:nvSpPr><p:cNvPr id=\"900\" name=\"Band\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"900000\" cy=\"900000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:sp>")?
+    ed.deck.package.trees[tree].append(list, shape)
+    let steps = "<p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst>${effect_on("900", "afterEffect")}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"
+    let timing = ed.deck.package.trees[tree].fragment("<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst>$steps</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>")?
+    let root = ed.deck.package.trees[tree].root()
+    ed.deck.package.trees[tree].append(root, timing)
+    reopen(mut ed)?
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.title}', 'effect': 'fade', 'start': 'after_previous' }]")?
+    let chain = ed.deck.chain(part)?
+    let own = slide_motion.Motion.of(ed.deck, chain).timeline
+    let all = slide_motion.inherited_timeline(ed.deck, chain).then(own)
+    let seen: Vec<str> = []
+    for place in all.effects() { if all.effect(place) is .Some(e) { seen.push(e.shape.clone()) } }
+    assert std.text.join(seen, " ") == "master:900 ${m.title}"
+}

@@ -1,0 +1,154 @@
+namespace slide_edit
+
+/// The words of a shape, and how they look.
+fn words_at(mut ed: Editor, position: u64, of: slide_files.WordsOf) -> slide_files.Words fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let slide = ed.drawer.draw(mut ed.deck, part, position, slide_layout.DrawOptions { words: .Some(of.clone()) })?
+        slide.words ?? fail error("There are no words in ${of.shape}.")
+    }
+}
+
+/// Types over the first difference between two texts, as an editor reports it.
+fn type_over(mut ed: Editor, slide: str, of: slide_files.WordsOf, old: str, new: str) fails { office_files.Error } {
+    let (before, after) = (char_places(old), char_places(new))
+    let head: u64 = 0
+    while head < before.len() && head < after.len() && char_at(old, before[head]) == char_at(new, after[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < before.len() - head && tail < after.len() - head && char_at(old, before[before.len() - 1 - tail]) == char_at(new, after[after.len() - 1 - tail]) { tail += 1 }
+    let sources: Vec<Source> = []
+    for i in 0..after.len() {
+        sources.push(if i < head { Source { at: before[i], is_old: true } } else if i >= after.len() - tail { Source { at: before[i + before.len() - after.len()], is_old: true } }
+            else { Source { at: if head == 0 { 0 } else { before[head - 1] }, is_old: false } })
+    }
+    provide { drawing_fonts.FontFiles.Nothing } { ed.retype(slide, of, new, sources)? }
+}
+
+fn char_places(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..text.len() { if text.is_char_boundary(i) { out.push(i) } }
+    out
+}
+
+fn char_at(text: str, at: u64) -> u32 { std.text.decode_char(text, at).c }
+
+fn look_in(words: slide_files.Words, from: u64, to: u64) -> slide_files.Look { words.look_at(slide_files.Span { from, to }) }
+
+/// The error of typing that can't be done.
+fn mistyped(mut ed: Editor, of: slide_files.WordsOf, text: str, sources: Vec<Source>) -> str {
+    provide { drawing_fonts.FontFiles.Nothing } { try { ed.retype("1", of, text, sources)? } catch { office_files.Error { message } => return message } }
+    ""
+}
+
+test "new text keeps the look of the old" {
+    let ed = build("[{ 'title': 'T', 'body': [{ 'text': 'Lead', 'bold': true, 'color': '#FF0000' }, { 'text': 'Sub', 'level': 2, 'italic': true }] }]")?
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '3', 'text': ['New lead', { 'text': 'New sub', 'level': 2 }, { 'text': 'Plain', 'bold': false }] }]")?
+    let words = words_at(mut ed, 1, slide_files.WordsOf { shape: "3" })?
+    assert words.text == "New lead\nNew sub\nPlain"
+    assert look_in(words, 0, 1).bold && look_in(words, 0, 1).color == drawing.Color.rgb(255, 0, 0)
+    assert words.paragraphs[1].level == 2 && look_in(words, 9, 10).italic
+    assert words.paragraphs[2].level == 1 && !look_in(words, 17, 18).bold
+}
+
+test "text is replaced across runs" {
+    let ed = build("[{ 'title': 'T', 'body': [{ 'runs': [{ 'text': 'Acme ' }, { 'text': 'Corp', 'bold': true }, { 'text': ' grew. acme corp' }] }] }]")?
+    let done = edited(mut ed, "[{ 'op': 'replace_text', 'find': 'ACME CORP', 'replace': 'Öl & Co', 'match_case': false }]")?
+    assert told(done, "0.count") == "2"
+    assert told(shape_in(shown(mut ed, 1)?, "3"), "text") == "Öl & Co grew. Öl & Co"
+}
+
+test "long text shrinks and boxes grow" {
+    let long = "A sentence that is long enough to need some room. ".repeat(40)
+    let ed = build("[{ 'title': 'T', 'body': '$long' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'add_text_box', 'slide': 1, 'x': 10, 'y': 10, 'width': 200, 'text': 'one two three four five six seven eight nine ten eleven twelve' }]")?
+    assert (boxed(mut ed, 1, "3")?.text ?? fail error("There is no text.")).smallest < 19.0
+    assert boxed(mut ed, 1, "4")?.placed.rect.h > 60.0
+    assert !issues_of(mut ed)?.contains("text_overflow")
+}
+
+test "typing keeps the formatting of the rest" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, """
+        [{
+            "op": "add_text_box", "slide": 1, "x": 40, "y": 40, "width": 400,
+            "text": [
+                { "runs": [{ "text": "One " }, { "text": "red", "color": "#FF0000", "bold": true }] },
+                { "text": "Two", "align": "right", "size": 30 },
+                { "text": "Three", "italic": true }
+            ]
+        }]
+        """)?
+    let of = slide_files.WordsOf { shape: told(done, "0.shape") }
+    let red = drawing.Color.rgb(255, 0, 0)
+    let old = words_at(mut ed, 1, of)?
+    assert old.text == "One red\nTwo\nThree"
+
+    // Into the middle of a run, then a new paragraph, then two paragraphs into one.
+    type_over(mut ed, "1", of, old.text, "One big red\nTwo\nThree")?
+    type_over(mut ed, "1", of, "One big red\nTwo\nThree", "One big red\nTwo\nHalf\nThree")?
+    let now = words_at(mut ed, 1, of)?
+    assert look_in(now, 4, 5).color == look_in(old, 0, 1).color
+    assert look_in(now, 10, 11).color == red
+    assert look_in(now, 10, 11).bold && !look_in(now, 0, 1).bold
+    assert look_in(now, 18, 19).size == 30.0
+    assert now.paragraphs[2].align == .Right
+    assert now.look_at(now.paragraphs[3].span).italic
+    type_over(mut ed, "1", of, now.text, "One big redTwo\nHalf\nThree")?
+    now = words_at(mut ed, 1, of)?
+    assert now.paragraphs.len() == 3
+    assert now.paragraphs[0].align == old.paragraphs[0].align
+    assert look_in(now, 12, 13).size == 30.0
+
+    // Formatting part of the text leaves the rest alone.
+    provide { drawing_fonts.FontFiles.Nothing } { ed.format_words("1", of, slide_files.Span { from: 4, to: 8 }, json_of("{ 'underline': true, 'align': 'center' }")?)? }
+    now = words_at(mut ed, 1, of)?
+    assert look_in(now, 4, 5).underline && !look_in(now, 0, 1).underline
+    assert now.paragraphs[0].align == .Center
+    assert now.paragraphs[1].align == .Right
+
+    // Emptying a box keeps its look for what comes next.
+    provide { drawing_fonts.FontFiles.Nothing } { ed.retype("1", of, "", [])? }
+    assert words_at(mut ed, 1, of)?.text == ""
+    assert mistyped(mut ed, of, "ab", []).contains("do not match")
+    assert faults(mut ed)? == ""
+}
+
+test "table cells can be typed in" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_table', 'slide': 1, 'rows': [['A', 'B'], ['1', '']], 'x': 40, 'y': 60, 'width': 400 }]")?
+    let of = slide_files.WordsOf { shape: told(done, "0.shape"), cell: .Some(slide_files.CellPlace { row: 0, column: 1 }), hide: true }
+    let head = words_at(mut ed, 1, of)?
+    assert head.text == "B"
+    assert look_in(head, 0, 0).bold && head.area.x > 240.0 && head.area.y >= 60.0
+    of.cell = .Some(slide_files.CellPlace { row: 1, column: 1 })
+    let new = Source { at: 0, is_old: false }
+    provide { drawing_fonts.FontFiles.Nothing } { ed.retype("1", of, "42", [new, new])? }
+    assert words_at(mut ed, 1, of)?.text == "42"
+    of.cell = .Some(slide_files.CellPlace { row: 5, column: 0 })
+    assert mistyped(mut ed, of, "", []).contains("row 6")
+}
+
+/// A box at (100, 100), 200 points wide, that grows with its text.
+fn growing(id: str, text: str) -> str {
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Box\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"2540000\" cy=\"381000\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap=\"square\"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz=\"1800\"/><a:t>$text</a:t></a:r></a:p></p:txBody></p:sp>"
+}
+
+fn turned(inner: str) -> str {
+    "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"40\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot=\"900000\" flipH=\"1\"><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"2540000\" cy=\"381000\"/><a:chOff x=\"1270000\" y=\"1270000\"/><a:chExt cx=\"2540000\" cy=\"381000\"/></a:xfrm></p:grpSpPr>$inner</p:grpSp>"
+}
+
+test "a box in a turned group grows with its text" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    draw_in(mut ed, 1, turned(growing("50", "Hi")))?
+    let before = boxed(mut ed, 1, "50")?.placed.rect
+    let long = "Words that need a second and a third line in this box"
+    let _ = edited(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '50', 'text': '$long' }]")?
+    let after = boxed(mut ed, 1, "50")?
+    let fit = after.text ?? fail error("There is no text.")
+    assert (fit.height - fit.room).abs() < 1.0
+    assert after.placed.rect.h > before.h + 20.0 && (after.placed.rect.w - before.w).abs() < 0.1
+    let of = slide_files.WordsOf { shape: "50" }
+    type_over(mut ed, "1", of, long, "$long, and a fourth")?
+    assert words_at(mut ed, 1, of)?.text == "$long, and a fourth"
+    let _ = edited(mut ed, "[{ 'op': 'set_theme_fonts', 'body': 'Arial' }, { 'op': 'set_slide_size', 'size': '4:3' }]")?
+}

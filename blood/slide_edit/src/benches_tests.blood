@@ -1,0 +1,162 @@
+/// How quick changes are. `blood bench -k slide_edit`. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/slide_edit.rs` measures the same in Rust.
+namespace slide_edit
+
+fn spoken(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// An outline with this many slides, each with a title, a list and a shape.
+fn long_outline(count: u64) -> str {
+    let slides: Vec<str> = []
+    for i in 0..count { slides.push("{\"title\":\"Slide $i\",\"body\":[\"One point\",\"Another point\",{\"text\":\"Deeper\",\"level\":2}],\"add\":[{\"op\":\"add_shape\",\"x\":700,\"y\":400,\"width\":100,\"height\":60,\"text\":\"Box\"}]}") }
+    "{\"theme\":\"clean\",\"fonts\":{\"heading\":\"Noto Sans\",\"body\":\"Noto Sans\"},\"slides\":[${std.text.join(slides, ",")}]}"
+}
+
+fn many_shapes() -> str {
+    let all: Vec<str> = []
+    for i in 0..1000 { all.push("{\"op\":\"add_shape\",\"slide\":1,\"x\":${i % 40 * 23 + 5},\"y\":${i / 40 * 20 + 5},\"width\":20,\"height\":16,\"text\":\"ab\"}") }
+    "[${std.text.join(all, ",")}]"
+}
+
+fn big_table() -> str {
+    let rows: Vec<str> = []
+    for r in 0..50 {
+        let cells: Vec<str> = []
+        for c in 0..20 { cells.push("\"${r * c}\"") }
+        rows.push("[${std.text.join(cells, ",")}]")
+    }
+    "[{\"op\":\"add_table\",\"slide\":1,\"rows\":[${std.text.join(rows, ",")}],\"x\":20,\"y\":20,\"width\":900,\"height\":480}]"
+}
+
+@derive(Copy, Eq)
+enum Workload { Long, Shapes, Table }
+
+fn loaded(w: Workload) -> Editor needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let done = create(spoken(long_outline(if w == .Long { 200 } else { 2 })), Files.new(), test_drawer(), NOW)?
+    let ed: Editor = done.editor
+    if w != .Long { let _ = ed.edit(spoken(if w == .Shapes { many_shapes() } else { big_table() }), Files.new())? }
+    let deck: slide_files.Deck = slide_files.Deck.open(ed.deck.save()?)?
+    Editor.new(deck, test_drawer())
+}
+
+/// What one step does: with [[Task.Undo]], a letter that is typed is taken back.
+@derive(Copy, Eq)
+enum Task { Letter, Move, Color, Undo }
+
+/// Does one kind of change again and again.
+fn repeated(mut b: std.perf.Bencher, w: Workload, task: Task) -> u64 {
+    let count: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        try {
+            let ed = loaded(w)?
+            let slides = ed.deck.slides()?
+            let slide = if w == .Long { slides[99].id.clone() } else { slides[0].id.clone() }
+            // The last shape of the slide, which is the table where there is one.
+            let part = if w == .Long { slides[99].part.clone() } else { slides[0].part.clone() }
+            let all = list_shapes(ed.deck.package.trees[ed.deck.package.open_xml(part)?])
+            let last = all[all.len() - 1].id.clone()
+            let of = slide_files.WordsOf { shape: last.clone(), cell: if w == .Table { .Some(slide_files.CellPlace { row: 25, column: 10 }) } else { .None } }
+            let files = Files.new()
+            let place = "\"slide\":\"$slide\",\"shape\":\"$last\""
+            let color = if w == .Table { "\"op\":\"set_table_cells\",$place,\"cells\":[{\"row\":26,\"column\":11,\"fill\":" } else { "\"op\":\"format_shape\",$place,\"fill\":" }
+            let end = if w == .Table { "}]" } else { "" }
+            while b.step() {
+                count += 1
+                match task {
+                    .Move => { let _ = ed.edit(spoken("[{\"op\":\"set_position\",$place,\"x\":${count % 100},\"y\":${count % 70}}]"), files)? }
+                    .Color => { let _ = ed.edit(spoken("[{$color\"#0000${if count % 2 == 0 { "FF" } else { "AA" }}\"$end}]"), files)? }
+                    .Letter | .Undo => {
+                        let before = ed.version()
+                        ed.retype(slide, of, if count % 2 == 0 { "xy" } else { "xz" }, [Source { at: 0, is_old: true }, Source { at: 0, is_old: false }])?
+                        if task == .Undo { let _ = ed.restore(before) }
+                    }
+                }
+            }
+        } catch { office_files.Error { .. } => count = 0 }
+    }
+    assert count > 0
+    count
+}
+
+/// Typing a letter in a deck with 200 slides.
+pub fn bench_long_letter(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Long, .Letter) }
+
+/// Typing a letter in a deck with 200 slides, and taking it back.
+pub fn bench_long_undo(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Long, .Undo) }
+
+/// Moving a shape in a deck with 200 slides.
+pub fn bench_long_move(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Long, .Move) }
+
+/// Changing a color in a deck with 200 slides.
+pub fn bench_long_color(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Long, .Color) }
+
+/// Typing a letter on a slide with 1,000 shapes.
+pub fn bench_shapes_letter(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Shapes, .Letter) }
+
+/// Moving a shape on a slide with 1,000 shapes.
+pub fn bench_shapes_move(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Shapes, .Move) }
+
+/// Changing a color on a slide with 1,000 shapes.
+pub fn bench_shapes_color(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Shapes, .Color) }
+
+/// Typing a letter in a table with 1,000 cells.
+pub fn bench_table_letter(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Table, .Letter) }
+
+/// Moving a table with 1,000 cells.
+pub fn bench_table_move(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Table, .Move) }
+
+/// Changing the color of a cell in a table with 1,000.
+pub fn bench_table_color(mut b: std.perf.Bencher) -> u64 { repeated(mut b, .Table, .Color) }
+
+/// What happens to a deck in one large step.
+@derive(Copy, Eq)
+enum Heavy { Moves, Adds, Copies, Creates }
+
+fn heavy(mut b: std.perf.Bencher, h: Heavy) -> u64 {
+    let count: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        try {
+            let ed = loaded(if h == .Moves { .Shapes } else { .Long })?
+            let slides = ed.deck.slides()?
+            let files = Files.new()
+            let text = many_shapes()
+            if h == .Moves {
+                let all = list_shapes(ed.deck.package.trees[ed.deck.package.open_xml(slides[0].part)?])
+                let moves: Vec<str> = []
+                for i in 0..1000 { moves.push("{\"op\":\"set_position\",\"slide\":1,\"shape\":\"${all[all.len() - 1 - i].id}\",\"x\":${i % 90},\"y\":7}") }
+                text = "[${std.text.join(moves, ",")}]"
+            }
+            let operations = spoken(text)
+            let outline = spoken(long_outline(100))
+            let picked: Vec<str> = [slides[i].id.clone() for i in 0..std.num.min(slides.len(), 100)]
+            let clip = Clip.slides(mut ed, picked)?
+            let other = loaded(.Table)?
+            let first = other.deck.slides()?[0].id.clone()
+            let start = ed.version()
+            let there = other.version()
+            while b.step() {
+                count += 1
+                match h {
+                    .Moves | .Adds => { let _ = ed.edit(operations, files)? }
+                    .Copies => { let _ = other.paste(mut clip, first)? }
+                    .Creates => { let made = create(outline, files, test_drawer(), NOW)?; count += made.slides.len() }
+                }
+                let _ = ed.restore(start)
+                let _ = other.restore(there)
+            }
+        } catch { office_files.Error { .. } => count = 0 }
+    }
+    assert count > 0
+    count
+}
+
+/// 1,000 moves in one batch, on a slide with 1,000 shapes.
+pub fn bench_batch_moves(mut b: std.perf.Bencher) -> u64 { heavy(mut b, .Moves) }
+
+/// 1,000 new shapes in one batch, in a deck with 200 slides.
+pub fn bench_batch_adds(mut b: std.perf.Bencher) -> u64 { heavy(mut b, .Adds) }
+
+/// Copying 100 slides from another deck.
+pub fn bench_copy_slides(mut b: std.perf.Bencher) -> u64 { heavy(mut b, .Copies) }
+
+/// Making a deck with 100 slides from an outline.
+pub fn bench_create(mut b: std.perf.Bencher) -> u64 { heavy(mut b, .Creates) }

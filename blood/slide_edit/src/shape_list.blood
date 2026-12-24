@@ -1,0 +1,140 @@
+/// Finding shapes in the tree of a slide.
+namespace slide_edit
+
+/// A shape of a slide, with the id that a drawing of it reports: its number, and `#2` and so on after one that is there twice.
+struct Listed { id: str, node: office_files.NodeId }
+
+fn at(x: office_files.Xml, node: office_files.NodeId) -> slide_files.Element { slide_files.Element { tree: x, id: node } }
+
+/// The element with the shapes of a slide, layout or master.
+fn shape_list_of(x: office_files.Xml) -> Option<office_files.NodeId> { .Some(slide_files.shape_tree(slide_files.root_of(x))?.id) }
+
+/// The branch of `mc:AlternateContent` that is drawn.
+fn branch_of(x: office_files.Xml, block: office_files.NodeId) -> Option<office_files.NodeId> {
+    if x.child(block, "Choice") is .Some(choice) { if slide_files.can_draw(at(x, choice)) { return .Some(choice) } }
+    x.child(block, "Fallback")
+}
+
+fn is_shape(x: office_files.Xml, node: office_files.NodeId) -> bool { slide_files.is_shape(at(x, node)) }
+
+/// Every shape of a slide, also those in groups, in the order in which they are drawn.
+fn list_shapes(x: office_files.Xml) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let ids = slide_files.ShapeIds.new()
+    // Where to go on at each level.
+    let open: Vec<office_files.NodeId> = []
+    if shape_list_of(x) is .Some(top) { if x.first_element(top) is .Some(first) { open.push(first) } }
+    while open.try_pop() is .Some(e) {
+        if x.next_element(e) is .Some(next) { open.push(next) }
+        let inner: Option<office_files.NodeId> = .None
+        if x.is(e, "AlternateContent") {
+            if branch_of(x, e) is .Some(branch) { inner = x.first_element(branch) }
+        } else if is_shape(x, e) {
+            out.push(Listed { id: ids.next(slide_files.own_id(at(x, e))), node: e })
+            if x.is(e, "grpSp") { inner = x.first_element(e) }
+        }
+        if inner is .Some(first) { open.push(first) }
+    }
+    out
+}
+
+/// The element that names a shape: its `cNvPr`.
+fn properties_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<office_files.NodeId> {
+    x.child(slide_files.non_visual(at(x, shape))?.id, "cNvPr")
+}
+
+/// The number of a shape as the file has it.
+fn number_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<str> { x.attr(properties_of(x, shape)?, "id") }
+
+/// Whether an element is a branch of a block that holds a shape in several versions.
+fn is_branch(x: office_files.Xml, node: office_files.NodeId) -> bool { x.is(node, "Choice") || x.is(node, "Fallback") }
+
+/// Everything that belongs to a shape: the whole block when the file also has a version of it for older programs.
+fn whole(x: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId {
+    let .Some(branch) = x.parent(shape) else { return shape }
+    if is_branch(x, branch) { x.parent(branch) ?? shape } else { shape }
+}
+
+/// The shape itself, or each version of it when the node holds several.
+fn versions(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> {
+    if !x.is(node, "AlternateContent") { return [node] }
+    let out: Vec<office_files.NodeId> = []
+    for branch in x.elements(node) { for e in x.elements(branch) { if slide_files.non_visual(at(x, e)).is_some() { out.push(e) } } }
+    out
+}
+
+/// The numbers of the shapes in a node, without what is inside of groups.
+fn numbers_in(x: office_files.Xml, node: office_files.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    for shape in versions(x, node) { if number_of(x, shape) is .Some(number) { out.push(number) } }
+    out
+}
+
+/// A shape, and the same shape in the other branches when it is there for older programs too.
+fn twins(x: office_files.Xml, shape: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = [shape]
+    let .Some(branch) = x.parent(shape) else { return out }
+    let .Some(block) = x.parent(branch) else { return out }
+    if !x.is(block, "AlternateContent") { return out }
+    let number = number_of(x, shape) ?? ""
+    if number == "" { return out }
+    for other in x.elements(block) {
+        if other == branch { continue }
+        for e in x.elements(other) { if (number_of(x, e) ?? "") == number { out.push(e) } }
+    }
+    out
+}
+
+/// The children of a shape list, group or branch that a program draws, or could draw.
+fn is_in_order(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    is_shape(x, node) || x.is(node, "AlternateContent") || x.is(node, "contentPart")
+}
+
+/// Whether a tag names something in the attribute of another namespace, such as a relation.
+fn uses_link(x: office_files.Xml, top: office_files.NodeId, id: str) -> bool {
+    let is_plain = office_files.escape_attribute(id, .Slide) == id
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(e) {
+        if x.is_element(e) && (!is_plain || x.raw(e).contains(id)) {
+            for a in x.attrs(e) { if a.value == id && a.name.contains(":") && !a.name.starts_with("xmlns") { return true } }
+        }
+        next = x.next_inside(top, e)
+    }
+    false
+}
+
+/// Every id that an element, or what is in it, may use for a relation.
+fn links_in(x: office_files.Xml, top: office_files.NodeId) -> Vec<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(e) {
+        // Office always names the namespace of relations "r", but any prefix is allowed.
+        if x.is_element(e) && x.raw(e).contains(":") { for a in x.attrs(e) { if a.name.contains(":") && !a.name.starts_with("xmlns") { out.insert("${a.value}") } } }
+        next = x.next_inside(top, e)
+    }
+    out.to_vec_cloned()
+}
+
+/// The numbers of all shapes at or below an element, also in what isn't drawn.
+fn shape_numbers(x: office_files.Xml, top: office_files.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in tagged(x, top, "cNvPr") { if x.attr(e, "id") is .Some(id) { out.push(id) } }
+    out
+}
+
+/// The elements with a name at or below an element.
+fn tagged(x: office_files.Xml, top: office_files.NodeId, tag: str) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next: Option<office_files.NodeId> = .Some(top)
+    while next is .Some(e) {
+        if x.is(e, tag) { out.push(e) }
+        next = x.next_inside(top, e)
+    }
+    out
+}
+
+/// The element at the end of a path that starts below another one.
+fn has_path(x: office_files.Xml, node: office_files.NodeId, tags: [str]) -> bool { x.path(node, tags).is_some() }
+
+/// An attribute with a length, in points.
+fn emu_attr(x: office_files.Xml, node: office_files.NodeId, name: str) -> f64 { slide_files.points_of(x.attr(node, name) ?? "") }

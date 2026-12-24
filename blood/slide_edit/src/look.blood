@@ -1,0 +1,205 @@
+/// Settings for the whole deck: the size of the slides, and the colors and fonts of the theme.
+namespace slide_edit
+
+/// The names that operations use for theme colors, with those of the theme.
+priv const SLOTS: [(str, str); 6] = [
+    ("text1", "dk1"), ("background1", "lt1"), ("text2", "dk2"), ("background2", "lt2"), ("hyperlink", "hlink"), ("followed_hyperlink", "folHlink"),
+]
+
+/// How much a page grows.
+@derive(Copy)
+struct Growth { across: f64, down: f64, text: f64 }
+
+/// Scales the shapes at the top of a slide for a page of another size.
+fn scale_shapes(mut x: office_files.Xml, list: office_files.NodeId, by: Growth) {
+    for top in x.elements(list) {
+        let targets: Vec<office_files.NodeId> = []
+        if x.is(top, "AlternateContent") { for branch in x.elements(top) { targets.append_move(x.elements(branch)) } } else { targets.push(top) }
+        for shape in targets { scale_shape(mut x, shape, by) }
+    }
+}
+
+fn scale_shape(mut x: office_files.Xml, shape: office_files.NodeId, by: Growth) {
+    if std.f64.abs(by.text - 1.0) > 0.001 { scale_letters(mut x, shape, by.text) }
+    let is_table = !tagged(x, shape, "tbl").is_empty()
+    if is_table {
+        for (tag, name, share) in [("gridCol", "w", by.across), ("tr", "h", by.down)] {
+            for e in tagged(x, shape, tag) { x.set_attr(e, name, slide_files.to_emu(emu_attr(x, e, name) * share)) }
+        }
+    }
+    let found = if x.is(shape, "graphicFrame") { x.child(shape, "xfrm") } else { x.path(shape, [if x.is(shape, "grpSp") { "grpSpPr" } else { "spPr" }, "xfrm"]) }
+    let .Some(xfrm) = found else { return }
+    // Pictures and drawings keep their proportions.
+    let keeps = x.is(shape, "pic") || x.is(shape, "grpSp") || (x.is(shape, "graphicFrame") && !is_table)
+    let even = std.f64.min(by.across, by.down)
+    let (w, h) = if x.child(xfrm, "ext") is .Some(e) { (emu_attr(x, e, "cx"), emu_attr(x, e, "cy")) } else { (0.0f64, 0.0f64) }
+    let (new_w, new_h) = if keeps { (w * even, h * even) } else { (w * by.across, h * by.down) }
+    if x.child(xfrm, "off") is .Some(e) {
+        x.set_attr(e, "x", slide_files.to_emu(emu_attr(x, e, "x") * by.across + (w * by.across - new_w) / 2.0))
+        x.set_attr(e, "y", slide_files.to_emu(emu_attr(x, e, "y") * by.down + (h * by.down - new_h) / 2.0))
+    }
+    if x.child(xfrm, "ext") is .Some(e) {
+        x.set_attr(e, "cx", slide_files.to_emu(new_w))
+        x.set_attr(e, "cy", slide_files.to_emu(new_h))
+    }
+}
+
+/// Scales the size of all text below an element.
+fn scale_letters(mut x: office_files.Xml, top: office_files.NodeId, by: f64) {
+    for tag in ["rPr", "endParaRPr", "defRPr"] {
+        for e in tagged(x, top, tag) { if x.number(e, "sz") is .Some(size) { x.set_attr(e, "sz", whole_text(std.f64.round(size * by / 50.0) * 50.0)) } }
+    }
+}
+
+fn page_length(mut a: Args, key: str) -> f64 fails { office_files.Error } {
+    let v = a.size(key)? ?? 0.0
+    if !(v >= 72.0 && v <= 4032.0) { fail error("Give 'size', or 'width' and 'height' from 72 to 4032 points ('$key').") }
+    v
+}
+
+/// All shapes of the deck have to fit their text again.
+fn Editor.refit_all(mut ed: Editor) fails { office_files.Error } {
+    for slide in ed.all_slides()? {
+        let tree = ed.tree_at(slide.part)?
+        for own in list_shapes(ed.deck.package.trees[tree]) { ed.batch.refit.insert((slide.part.clone(), own.id.clone())) }
+    }
+}
+
+/// The masters of the deck.
+fn Editor.masters(ed: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in slide_files.relations_of(ed.deck.package, ed.deck.main) { if own.is("slideMaster") && !own.is_external && !out.contains(own.path) { out.push(own.path.clone()) } }
+    out
+}
+
+fn Editor.set_slide_size(mut ed: Editor, mut a: Args) -> Answer fails { office_files.Error } {
+    let (width, height) = (960.0f64, 540.0f64)
+    match a.choice("size", ["16:9", "16:10", "4:3"])? {
+        .Some(size) => if size == "16:10" { height = 600.0 } else if size == "4:3" { width = 720.0 }
+        .None => {
+            width = page_length(mut a, "width")?
+            height = page_length(mut a, "height")?
+        }
+    }
+    let scales = a.flag("scale_content")? ?? true
+    let old = ed.deck.size()
+    let main = ed.deck.main.clone()
+    let tree = ed.edited(main)?
+    let root = ed.deck.package.trees[tree].root()
+    let size = ed.deck.package.trees[tree].ensure_after(root, "p:sldSz", ["sldMasterIdLst", "notesMasterIdLst", "handoutMasterIdLst", "sldIdLst"])
+    ed.deck.package.trees[tree].set_attr(size, "cx", slide_files.to_emu(width))
+    ed.deck.package.trees[tree].set_attr(size, "cy", slide_files.to_emu(height))
+    ed.deck.package.trees[tree].remove_attr(size, "type")
+    if scales {
+        let (across, down) = (width / old.w, height / old.h)
+        // Text changes its size only when the page grows or shrinks in both directions.
+        let text = if (across < 0.999 && down < 0.999) || (across > 1.001 && down > 1.001) { std.f64.min(across, down) } else { 1.0 }
+        let parts: std.BTreeSet<str> = std.BTreeSet.new()
+        for slide in ed.all_slides()? { parts.insert(slide.part.clone()) }
+        for layout in ed.deck.layouts() { parts.insert(layout.part.clone()) }
+        for master in ed.masters() { parts.insert(master.clone()) }
+        for part in parts.to_vec_cloned() {
+            let own = ed.edited(part)?
+            let top = ed.deck.package.trees[own].root()
+            if ed.deck.package.trees[own].path(top, ["cSld", "spTree"]) is .Some(list) { scale_shapes(mut ed.deck.package.trees[own], list, Growth { across, down, text }) }
+            if text != 1.0 { if ed.deck.package.trees[own].child(top, "txStyles") is .Some(styles) { scale_letters(mut ed.deck.package.trees[own], styles, text) } }
+        }
+        ed.refit_all()?
+    }
+    Answer {}.number("width", width).number("height", height).flag("content_scaled", scales)
+}
+
+/// The themes of all masters.
+fn Editor.theme_parts(ed: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    for master in ed.masters() { if slide_files.linked_part(ed.deck.package, master, "theme") is .Some(theme) { if !out.contains(theme) { out.push(theme) } } }
+    out
+}
+
+/// The tree of a theme. A theme doesn't use the names of slides, so nothing has to be declared besides "a".
+fn Editor.theme_tree(mut ed: Editor, part: str) -> u64 fails { office_files.Error } {
+    let tree = ed.tree_at(part)?
+    if !ed.deck.package.trees[tree].full_name(ed.deck.package.trees[tree].root()).starts_with("a:") { fail error("The theme uses unusual XML names and cannot be edited.") }
+    // The known chains have the colors from before.
+    ed.chains = std.BTreeMap.new()
+    tree
+}
+
+priv const WRONG_COLORS: str = "'colors' must be an object such as {\"accent1\": \"#2563EB\"}."
+
+fn Editor.set_theme_colors(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let names: Vec<str> = []
+    let wanted: Vec<(str, str)> = []
+    match need(map, a.see("colors"))? {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let name: view str = keys.get(i)
+            let value: view std.json.Value = values.get(i)
+            wanted.push(theme_color(name.to_owned(), value)?)
+            names.push("$name")
+        }
+        _ => fail error(WRONG_COLORS)
+    }
+    if names.is_empty() { fail error(WRONG_COLORS) }
+    let title = a.text("name")?
+    let themes = ed.theme_parts()
+    if themes.is_empty() { fail error("The deck has no theme.") }
+    for part in themes {
+        let tree = ed.theme_tree(part)?
+        let root = ed.deck.package.trees[tree].root()
+        let scheme = ed.deck.package.trees[tree].path(root, ["themeElements", "clrScheme"]) ?? fail error("The theme has no colors.")
+        if title is .Some(name) { ed.deck.package.trees[tree].set_attr(scheme, "name", name) }
+        for (slot, color) in wanted {
+            let own = ed.deck.package.trees[tree].ensure_after(scheme, "a:$slot", slide_files.COLOR_SLOTS[..place_in(slide_files.COLOR_SLOTS, slot)])
+            ed.deck.package.trees[tree].clear(own)
+            let e = ed.deck.package.trees[tree].element("a:srgbClr")
+            ed.deck.package.trees[tree].set_attr(e, "val", color)
+            ed.deck.package.trees[tree].append(own, e)
+        }
+    }
+    Answer {}.with("colors", texts_value(names))
+}
+
+/// The theme's own name of a color, and its value.
+fn theme_color(name: str, value: std.json.Value) -> (str, str) fails { office_files.Error } {
+    let slot = name.clone()
+    for (word, own) in SLOTS { if word == name { slot = own.clone() } }
+    if !is_one_of(slot, slide_files.COLOR_SLOTS) {
+        fail error("There is no theme color '$name'. Use text1, background1, text2, background2, accent1 to accent6, hyperlink, or followed_hyperlink.")
+    }
+    let text = value.as_str() ?? ""
+    let plain: view str = text[0..]
+    while plain.starts_with("#") { plain = plain[1..] }
+    if plain.len() == 6 { if drawing.Color.from_hex(plain) is .Some(color) { return (slot, hex_of(color)) } }
+    fail error("'$name' must be a color such as #2563EB.")
+}
+
+fn Editor.set_theme_fonts(mut ed: Editor, mut a: Args) -> Answer fails { office_files.Error } {
+    let (heading, body) = (a.text("heading")?, a.text("body")?)
+    if heading.is_none() && body.is_none() { fail error("Give 'heading', 'body', or both.") }
+    for part in ed.theme_parts() {
+        let tree = ed.theme_tree(part)?
+        let root = ed.deck.package.trees[tree].root()
+        let scheme = ed.deck.package.trees[tree].path(root, ["themeElements", "fontScheme"]) ?? fail error("The theme has no fonts.")
+        if heading is .Some(font) { put_font(mut ed.deck.package.trees[tree], scheme, "majorFont", font.trim()) }
+        if body is .Some(font) { put_font(mut ed.deck.package.trees[tree], scheme, "minorFont", font.trim()) }
+    }
+    ed.refit_all()?
+    Answer {}.with("heading", text_or_null(heading)).with("body", text_or_null(body))
+}
+
+fn text_or_null(text: Option<str>) -> std.json.Value { if text is .Some(own) { text_value(own) } else { .Null } }
+
+/// Writes a font of the theme.
+fn put_font(mut x: office_files.Xml, scheme: office_files.NodeId, name: str, font: str) {
+    if font == "" { return }
+    let own = x.ensure_after(scheme, "a:$name", if name == "minorFont" { ["majorFont"][..1] } else { ["majorFont"][..0] })
+    let latin = x.ensure_after(own, "a:latin", [])
+    for a in x.attrs(latin) { x.remove_attr(latin, a.name) }
+    x.set_attr(latin, "typeface", font)
+    for (script, before) in [("ea", 1u64), ("cs", 2)] {
+        if x.child(own, script).is_some() { continue }
+        let e = x.element("a:$script")
+        x.set_attr(e, "typeface", "")
+        x.insert_after_tags(own, e, ["latin", "ea"][..before])
+    }
+}

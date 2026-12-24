@@ -1,0 +1,198 @@
+/// Sound and video, their bookmarks, captions, and what is cut off, also when the file is outside.
+namespace slide_edit
+
+/// A slide with a box and a sound that has two bookmarks, and their ids.
+struct Marked { ed: Editor, box: str, media: str }
+
+fn marked() -> Marked fails { office_files.Error } {
+    let ed = build("[{ 'title': 'Plan' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_shape', 'slide': 1, 'x': 100, 'y': 100, 'width': 60, 'height': 40, 'fill': 'accent1' }, { 'op': 'add_media', 'slide': 1, 'path': 'talk.wav', 'bookmarks': [{ 'name': 'Second', 'time': 3 }, { 'time': 1.5 }] }]")?
+    Marked { ed, box: told(done, "0.shape"), media: told(done, "1.shape") }
+}
+
+fn media_at(mut ed: Editor, position: u64) -> Vec<slide_motion.Media> fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    slide_motion.Motion.of(ed.deck, ed.deck.chain(part)?).media
+}
+
+/// Cuts a text at a mark that has to be in it.
+fn halves(text: str, mark: str) -> (str, str) fails { office_files.Error } {
+    let at = text.find(mark) catch { std.NotFound { .. } => fail error("There is no $mark.") }
+    (text[..at].clone(), text[at..].clone())
+}
+
+test "sound is stored once and plays as asked" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let done = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade' }, { 'op': 'add_media', 'slide': 1, 'path': 'talk.wav', 'start': 'automatic', 'volume': 40, 'loop': true, 'trim_start': 1 }, { 'op': 'add_media', 'slide': 2, 'path': 'talk.wav', 'across_slides': true }]")?
+    assert told(done, "1.seconds") == "5"
+    assert count_parts(ed, ".wav") == 1
+    let now = shown(mut ed, 1)?
+    assert told(now, "media.0.start") == "automatic"
+    assert told(now, "media.0.volume") == "40"
+    assert told(now, "media.0.loop") == "true"
+    assert told(now, "media.0.trim_start") == "1"
+    // It starts with the slide, and the box still waits for a click.
+    assert moves(mut ed, 1, "effect")?.starts_with("play | fade")
+    assert moves(mut ed, 1, "duration")?.starts_with("4 | ")
+    assert told(shown(mut ed, 1)?, "animations.1.start") == "on_click"
+    let first = told(done, "1.shape")
+    let _ = edited(mut ed, "[{ 'op': 'set_media', 'slide': 1, 'shape': '$first', 'start': 'on_click', 'loop': false, 'muted': true, 'trim_start': 0 }, { 'op': 'duplicate_shape', 'slide': 1, 'shape': '$first' }]")?
+    let media = media_at(mut ed, 1)?
+    assert media.len() == 2
+    let ids: Vec<str> = []
+    for own in media {
+        assert own.is_muted && !own.loops && own.trim.start == 0.0 && own.trim.end == 0.0
+        assert own.start.name() == "on_click"
+        assert std.f64.abs(own.volume - 0.4) < 0.001
+        ids.push("'${own.shape}'")
+    }
+    // Nothing of a sound stays when its last picture goes.
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shapes': [${std.text.join(ids, ", ")}] }, { 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, ".wav") == 0
+    assert moves(mut ed, 1, "effect")? == "fade"
+}
+
+test "linked files stay outside and web addresses are refused" {
+    let m = moving()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_media', 'slide': 1, 'link': 'clips/my talk.mp4', 'width': 320 }]")?
+    assert told(shown(mut ed, 1)?, "media.0.linked_file") == "clips/my%20talk.mp4"
+    for link in ["https://example.com/a.mp4", "/etc/a.mp4", "C:/a.mp4", "notes.txt", "../../a.mp4", "\\\\\\\\server\\\\a.mp4"] {
+        assert refused(mut ed, "[{ 'op': 'add_media', 'slide': 1, 'link': '$link' }]")? != "It was done." || link.starts_with("..")
+    }
+    assert refused(mut ed, "[{ 'op': 'add_media', 'slide': 1, 'path': 'notes.txt' }]")?.contains("can't play this kind")
+}
+
+test "a bookmark starts an animation" {
+    let m = marked()?
+    let ed: Editor = m.ed
+    assert told(shown(mut ed, 1)?, "media.0.bookmarks") == "[{'name':'Bookmark 2','time':1.5},{'name':'Second','time':3}]"
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'trigger': '${m.media}', 'bookmark': 'Second' }, { 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'spin' }]")?
+    let effects = moves(mut ed, 1, "effect")?
+    assert effects.starts_with("spin | ") && effects.contains("fade")
+    let fade: u64 = 0
+    let names: Vec<str> = effects.split(" | ")
+    for i in 0..names.len() { if names[i] == "fade" { fade = i } }
+    let now = shown(mut ed, 1)?
+    assert told(now, "animations.0.trigger") == "-"
+    assert told(now, "animations.$fade.trigger") == m.media
+    assert told(now, "animations.$fade.bookmark") == "Second"
+    let rows = told(now, "animations")
+    // Older programs get a form without it, which still has the rest.
+    let (new, plain) = halves(xml_at(mut ed, 1)?, "<mc:Fallback>")?
+    assert new.contains("bmkTgt") && new.contains("Requires=\"p14\"")
+    assert plain.contains("<p:timing") && !plain.contains("p14:")
+    assert plain.contains("presetID=\"8\"") && !plain.contains("presetID=\"10\"")
+
+    // The bookmark has to stay, and one that is not there starts nothing.
+    assert refused(mut ed, "[{ 'op': 'set_media', 'slide': 1, 'shape': '${m.media}', 'bookmarks': [] }]")?.contains("Second")
+    assert refused(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'trigger': '${m.media}', 'bookmark': 'Third' }]")?.contains("Third")
+    // A copy of the slide has all of it, with one wrapper.
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }]")?
+    assert told(shown(mut ed, 1)?, "animations") == rows
+    assert told(shown(mut ed, 2)?, "animations") == rows
+    let number = told(now, "animations.$fade.animation")
+    let _ = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': $number, 'trigger': 'none' }, { 'op': 'set_media', 'slide': 1, 'shape': '${m.media}', 'bookmarks': [] }, { 'op': 'delete_shape', 'slide': 2, 'shape': '${m.media}' }]")?
+    // Nothing needs the second form any more.
+    for position in [1u64, 2] {
+        let source = xml_at(mut ed, position)?
+        assert !source.contains("Fallback") && !source.contains("bmk")
+    }
+}
+
+test "copies of shapes keep their bookmarks" {
+    let m = marked()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fade', 'trigger': '${m.media}', 'bookmark': 'Second' }]")?
+    let clip = clip_of(mut ed, 1, "${m.box} ${m.media}")?
+    let other = build("[{ 'title': 'Other' }]")?
+    let ids = paste_on(mut other, mut clip, 1)?
+    assert count_of(moves(mut other, 1, "effect")?, "fade") == 1
+    assert moves(mut other, 1, "bookmark")?.contains("Second")
+    let triggers = moves(mut other, 1, "trigger")?
+    assert ids.any { id => triggers.split(" | ").contains(id) }
+}
+
+/// PowerPoint writes the whole timing twice when an effect ends with a bounce.
+test "timing that is written twice is played and changed once" {
+    let m = marked()?
+    let ed: Editor = m.ed
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.box}', 'effect': 'fly' }]")?
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let old = ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "timing") ?? fail error("Nothing moves.")
+    let new = ed.deck.package.trees[tree].clone_subtree(old)?
+    for e in tagged(ed.deck.package.trees[tree], new, "anim") { ed.deck.package.trees[tree].set_attr(e, "p14:bounceEnd", "40000") }
+    let both = ed.deck.package.trees[tree].fragment("<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" Requires=\"p14\"/><mc:Fallback/></mc:AlternateContent>")?
+    let holders = ed.deck.package.trees[tree].elements(both)
+    ed.deck.package.trees[tree].insert_before(old, both)
+    ed.deck.package.trees[tree].detach(old)
+    ed.deck.package.trees[tree].append(holders[0], new)
+    ed.deck.package.trees[tree].append(holders[1], old)
+    reopen(mut ed)?
+    assert moves(mut ed, 1, "effect")?.starts_with("fly")
+    let _ = edited(mut ed, "[{ 'op': 'change_animation', 'slide': 1, 'animation': 1, 'delay': 2 }]")?
+    assert moves(mut ed, 1, "delay")?.starts_with("2")
+    let source = xml_at(mut ed, 1)?
+    assert count_of(source, "<p:timing") == 2
+    let (first, plain) = halves(source, "<mc:Fallback>")?
+    assert first.contains("p14:bounceEnd") && !plain.contains("bounceEnd")
+    assert first.contains("delay=\"2000\"") && plain.contains("delay=\"2000\"")
+}
+
+test "a file outside can be cut too" {
+    let ed = build("[{ 'title': 'Plan' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_media', 'slide': 1, 'link': 'clips/talk.mp4', 'trim_start': 2, 'fade_out': 1 }]")?
+    let now = shown(mut ed, 1)?
+    assert told(now, "media.0.linked_file") == "clips/talk.mp4"
+    assert told(now, "media.0.trim_start") == "2"
+    assert told(now, "media.0.fade_out") == "1"
+
+    // An older program only wrote the first of the two forms.
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    for own in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "nvPr") { ed.deck.package.trees[tree].remove_all(own, ["extLst"]) }
+    reopen(mut ed)?
+    let _ = edited(mut ed, "[{ 'op': 'set_media', 'slide': 1, 'shape': '${told(done, "0.shape")}', 'trim_end': 3, 'bookmarks': [{ 'name': 'A', 'time': 4 }] }]")?
+    let next = shown(mut ed, 1)?
+    assert told(next, "media.0.linked_file") == "clips/talk.mp4"
+    assert told(next, "media.0.trim_start") == "-"
+    assert told(next, "media.0.trim_end") == "3"
+    assert told(next, "media.0.bookmarks.0.name") == "A"
+}
+
+fn caption_file(line: str) -> Vec<u8> { std.bytes.of_str("WEBVTT\n\n00:01.000 --> 00:02.000\n$line\n") }
+
+test "captions are added by language and stay through edits" {
+    let m = marked()?
+    let ed: Editor = m.ed
+    let files = Files.new()
+    files.add("en.vtt", caption_file("Hello"))
+    files.add("de.vtt", caption_file("Hallo"))
+    files.add("plan.txt", std.bytes.of_str("These are only words."))
+    let operations: Vec<str> = []
+    for (file, label) in [("plan.txt", "A"), ("de.vtt", "English"), ("de.vtt", "Deutsch"), ("en.vtt", "English")] {
+        operations.push("{ 'op': 'set_media', 'slide': 1, 'shape': '${m.media}', 'captions': '$file', 'captions_label': '$label', 'captions_language': 'en' }")
+    }
+    let wrong = try refuse_or(mut ed, json_of("[${operations[0]}]")?, files)
+    assert wrong.is_err()
+    let _ = refuse_or(mut ed, json_of("[${operations[1]}, ${operations[2]}, ${operations[3]}]")?, files)?
+    assert count_parts(ed, ".vtt") == 2
+    let _ = edited(mut ed, "[{ 'op': 'set_media', 'slide': 1, 'shape': '${m.media}', 'bookmarks': [], 'trim_start': 1 }, { 'op': 'duplicate_slide', 'slide': 1 }]")?
+    for position in [1u64, 2] {
+        let all = media_at(mut ed, position)?
+        assert !all[0].captions_on_slide && all[0].bookmarks.is_empty()
+        assert std.text.join([c.label.clone() for c in all[0].captions], " ") == "Deutsch English"
+        match all[0].captions[1].file {
+            .Inside(file) => {
+                let own = slide_motion.captions(ed.deck.package.read(file)?)
+                assert own.len() == 1 && own[0].text == "Hello"
+            }
+            _ => fail error("The captions are not in the deck.")
+        }
+    }
+    let _ = edited(mut ed, "[{ 'op': 'set_media', 'slide': 1, 'shape': '${m.media}', 'captions': 'none' }, { 'op': 'set_media', 'slide': 2, 'shape': '${m.media}', 'captions': 'none' }]")?
+    assert count_parts(ed, ".vtt") == 0
+    assert told(shown(mut ed, 1)?, "media.0.captions") == "-"
+}

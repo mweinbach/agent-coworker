@@ -1,0 +1,454 @@
+namespace slide_edit
+
+/// A clip with shapes of a slide, with their ids separated by spaces.
+fn clip_of(mut ed: Editor, position: u64, ids: str) -> Clip fails { office_files.Error } {
+    let slide = id_at(mut ed, position)?
+    Clip.shapes(mut ed, slide, ids.split(" "))?
+}
+
+/// Pastes, checks that it can be undone, and goes on with the saved deck.
+fn paste_on(mut ed: Editor, mut clip: Clip, position: u64) -> Vec<str> fails { office_files.Error } {
+    let old = snapshot(ed)?
+    let before = ed.version()
+    let slide = id_at(mut ed, position)?
+    let ids: Vec<str> = provide { drawing_fonts.FontFiles.Nothing } { ed.paste(mut clip, slide)? }
+    let after = ed.version()
+    let new = snapshot(ed)?
+    if !ed.restore(before) || differs(old, snapshot(ed)?) != "" { fail error("It can't be undone: ${differs(old, snapshot(ed)?)}") }
+    if !ed.restore(after) || differs(new, snapshot(ed)?) != "" { fail error("It can't be done again.") }
+    let wrong = faults(mut ed)?
+    if wrong != "" { fail error(wrong) }
+    reopen(mut ed)?
+    ids
+}
+
+fn copied(mut ed: Editor) -> Editor fails { office_files.Error } { Editor.new(slide_files.Deck.open(ed.deck.save()?)?, test_drawer()) }
+
+/// Three boxes of different sizes, a picture, and a line between the first two.
+fn furnished() -> (Editor, Vec<str>) fails { office_files.Error } {
+    let ed = themed("slate", "[{ 'layout': 'blank' }, { 'layout': 'blank' }]")?
+    let done = edited(mut ed, """
+        [
+            { "op": "add_shape", "slide": 1, "x": 100, "y": 100, "width": 60, "height": 40, "text": "One", "fill": "accent1", "ref": "a" },
+            { "op": "add_shape", "slide": 1, "x": 300, "y": 160, "width": 100, "height": 20, "text": "Two", "ref": "b" },
+            { "op": "add_shape", "slide": 1, "x": 200, "y": 300, "width": 30, "height": 80, "text": "Three" },
+            { "op": "add_picture", "slide": 1, "path": "photo.png", "x": 500, "y": 300, "width": 80, "alt_text": "A photo" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b" }
+        ]
+        """)?
+    let ids: Vec<str> = []
+    for i in 0..5 { ids.push(told(done, "$i.shape")) }
+    (ed, ids)
+}
+
+test "shapes bring what they need into another deck" {
+    let source = themed("slate", "[{ 'layout': 'chart', 'title': 'Trend', 'chart': { 'type': 'line', 'categories': ['a', 'b'], 'series': [{ 'name': 'S', 'values': [1, 2.5] }] } }, { 'layout': 'table', 'title': 'Costs', 'table': [['Item', 'Cost'], ['Rent', 10]] }]")?
+    let done = edited(mut source, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 10, 'y': 10, 'width': 50 }, { 'op': 'add_text_box', 'slide': 1, 'x': 10, 'y': 60, 'width': 200, 'text': [{ 'runs': [{ 'text': 'site', 'link': 'https://example.com/' }] }] }]")?
+    let (picture, words) = (told(done, "0.shape"), told(done, "1.shape"))
+    let before = snapshot(source)?
+    let target = themed("midnight", "[{ 'layout': 'blank' }]")?
+
+    let clip = clip_of(mut source, 1, "4 $picture $words")?
+    assert clip.text() == "site"
+    let new = paste_on(mut target, mut clip, 1)?
+    assert new.len() == 3
+    let read = shown(mut target, 1)?
+    assert told(shape_in(read, new[0]), "data") == "[['','S'],['a','1'],['b','2.5']]"
+    assert told(shape_in(read, new[1]), "type") == "picture"
+    let has_link = false
+    let part = part_at(mut target, 1)?
+    for own in target.deck.package.relations(part)? { if own.is_external && own.target == "https://example.com/" { has_link = true } }
+    assert has_link && xml_at(mut target, 1)?.contains("hlinkClick")
+    assert count_parts(target, "embeddings/") == 1
+    for (old, i) in [("4", 0u64), (picture.clone(), 1), (words.clone(), 2)] { assert place(mut source, 1, old)? == place(mut target, 1, new[i])? }
+
+    // The chart is a chart of its own, and the picture is stored once.
+    let more = paste_on(mut target, mut clip, 1)?
+    assert count_parts(target, "embeddings/") == 2
+    assert count_parts(target, "ppt/media/") == 1
+    let _ = edited(mut target, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '${more[0]}', 'series': [{ 'name': 'S', 'values': [7, 8] }] }]")?
+    assert told(shape_in(shown(mut target, 1)?, new[0]), "data.1") == "['a','1']"
+
+    // A table brings the style it names.
+    let table = clip_of(mut source, 2, "4")?
+    let ids = paste_on(mut target, mut table, 1)?
+    assert target.deck.package.text("ppt/tableStyles.xml")?.contains("styleName=\"Minimal\"")
+    assert told(shape_in(shown(mut target, 1)?, ids[0]), "rows.1") == "['Rent','10']"
+    assert differs(before, snapshot(source)?) == ""
+}
+
+test "copies step aside only where they would cover the original" {
+    let (ed, ids) = furnished()?
+    let clip = clip_of(mut ed, 1, "${ids[0]} ${ids[1]}")?
+    let first = paste_on(mut ed, mut clip, 1)?
+    assert place(mut ed, 1, first[0])? == "112 112 60 40"
+    assert place(mut ed, 1, first[1])? == "312 172 100 20"
+    let second = paste_on(mut ed, mut clip, 1)?
+    assert place(mut ed, 1, second[0])? == "124 124 60 40"
+    // On another slide they stay where they were.
+    let there = paste_on(mut ed, mut clip, 2)?
+    assert place(mut ed, 2, there[0])? == "100 100 60 40"
+    // So do shapes that were cut.
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shapes': ['${ids[0]}', '${ids[1]}', '${first[0]}', '${first[1]}', '${second[0]}', '${second[1]}'] }]")?
+    let back = paste_on(mut ed, mut clip, 1)?
+    assert place(mut ed, 1, back[1])? == "300 160 100 20"
+}
+
+test "copied lines connect the copies" {
+    let (ed, ids) = furnished()?
+    let clip = clip_of(mut ed, 1, "${ids[4]} ${ids[0]} ${ids[1]}")?
+    let new = paste_on(mut ed, mut clip, 2)?
+    // From back to front, whatever order they were chosen in.
+    let source = xml_at(mut ed, 2)?
+    assert source.contains("<a:stCxn id=\"${new[0]}\"")
+    assert source.contains("<a:endCxn id=\"${new[1]}\"")
+    // Without its shapes a line is loose.
+    let line = clip_of(mut ed, 1, ids[4])?
+    let _ = paste_on(mut ed, mut line, 2)?
+    assert count_of(xml_at(mut ed, 2)?, "<a:stCxn") == 1
+}
+
+test "a title stays a title where there is room for one" {
+    let ed = themed("slate", "[{ 'title': 'First', 'body': 'b' }, { 'title': 'Second', 'body': 'c' }, { 'layout': 'blank' }]")?
+    let clip = clip_of(mut ed, 1, "2")?
+    let with_title = copied(mut ed)?
+    let new = paste_on(mut with_title, mut clip, 2)?
+    assert boxed(mut with_title, 2, new[0])?.placeholder.is_none()
+    assert titles(mut with_title)? == "First | Second | -"
+    let of = slide_files.WordsOf { shape: "2" }
+    let old = look_in(words_at(mut ed, 1, of)?, 0, 5)
+    of.shape = new[0].clone()
+    assert old == look_in(words_at(mut with_title, 2, of)?, 0, 5)
+
+    // An empty title is filled, and a missing one comes back.
+    let _ = edited(mut ed, "[{ 'op': 'add_slide', 'layout': 'Title Only', 'position': 4 }]")?
+    let filled = paste_on(mut ed, mut clip, 4)?
+    assert titles(mut ed)? == "First | Second | - | First"
+    let count: u64 = 0
+    for own in drawn(mut ed, 4)?.shapes { if own.placeholder is .Some(holder) { if holder.is_title() { count += 1 } } }
+    assert count == 1
+    assert (boxed(mut ed, 4, filled[0])?.placeholder ?? fail error("It isn't a title.")).is_title()
+}
+
+test "links to slides survive only within a deck" {
+    let ed = themed("slate", "[{ 'layout': 'blank' }, { 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_text_box', 'slide': 1, 'x': 10, 'y': 60, 'width': 200, 'text': [{ 'runs': [{ 'text': 'next', 'link': 'slide:2' }] }] }]")?
+    // The caller tells decks apart, by a number.
+    ed.deck.package.origin = 7
+    let clip = clip_of(mut ed, 1, told(done, "0.shape"))?
+    let slide = id_at(mut ed, 2)?
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = ed.paste(mut clip, slide)? }
+    assert xml_at(mut ed, 2)?.contains("hlinkClick")
+    let other = themed("midnight", "[{ 'layout': 'blank' }]")?
+    let _ = paste_on(mut other, mut clip, 1)?
+    assert !xml_at(mut other, 1)?.contains("hlinkClick")
+
+    // Slides copied together go on to link to each other.
+    let ids: Vec<str> = [id_at(mut ed, 1)?, id_at(mut ed, 2)?]
+    let slides = Clip.slides(mut ed, ids)?
+    let more = themed("midnight", "[{ 'layout': 'blank' }]")?
+    let _ = paste_on(mut more, mut slides, 1)?
+    let (second, third) = (part_at(mut more, 2)?, part_at(mut more, 3)?)
+    assert more.deck.package.related(second, "slide")? == .Some(third)
+}
+
+test "smart art brings its finished drawing" {
+    let ed = themed("slate", "[{ 'layout': 'blank' }]")?
+    let owner = part_at(mut ed, 1)?
+    let kind = "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"
+    for (name, source) in [("drawing1", "<dgm:x xmlns:dgm=\"urn:d\"/>"), ("layout1", "<dgm:x xmlns:dgm=\"urn:d\"/>"),
+        ("data1", "<dgm:dataModel xmlns:dgm=\"urn:d\"><dgm:extLst><a:ext xmlns:a=\"urn:a\" uri=\"u\"><dsp:dataModelExt xmlns:dsp=\"urn:s\" relId=\"rId77\"/></a:ext></dgm:extLst></dgm:dataModel>")] {
+        ed.deck.package.add_part("ppt/diagrams/$name.xml", kind, std.bytes.of_str(source))?
+    }
+    ed.deck.package.put_relation(owner, "rId77", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", .Part("ppt/diagrams/drawing1.xml"))?
+    let data = ed.deck.package.relate(owner, "diagramData", .Part("ppt/diagrams/data1.xml"))?
+    let layout = ed.deck.package.relate(owner, "diagramLayout", .Part("ppt/diagrams/layout1.xml"))?
+    draw_in(mut ed, 1, "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"9\" name=\"Art\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"1270000\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"><dgm:relIds xmlns:dgm=\"urn:d\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:dm=\"$data\" r:lo=\"$layout\"/></a:graphicData></a:graphic></p:graphicFrame>")?
+    let clip = clip_of(mut ed, 1, "9")?
+    let target = themed("midnight", "[{ 'layout': 'blank' }]")?
+    let _ = paste_on(mut target, mut clip, 1)?
+    let slide = part_at(mut target, 1)?
+    let name = target.deck.package.related(slide, "diagramData")? ?? fail error("There is no data.")
+    let own = target.deck.package.read_xml(name)?
+    let link = own.attr(own.find(own.root(), "dataModelExt") ?? own.root(), "relId") ?? ""
+    let drawing = target.deck.package.relation(slide, link)? ?? fail error("There is no drawing.")
+    assert drawing.is("diagramDrawing") && target.deck.package.has(drawing.path)
+}
+
+test "copies keep what is unknown and its names" {
+    let ed = unusual()?
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let root = ed.deck.package.trees[tree].root()
+    ed.deck.package.trees[tree].set_attr(root, "xmlns:q", "urn:source")
+    draw_in(mut ed, 1, growing("70", "Hi").replace("<p:nvPr/>", "<p:nvPr><q:mark q:is=\"1\"/></p:nvPr>"))?
+    reopen(mut ed)?
+    let target = themed("midnight", "[{ 'layout': 'blank' }]")?
+    let there = part_at(mut target, 1)?
+    let own = target.deck.package.open_xml(there)?
+    let top = target.deck.package.trees[own].root()
+    target.deck.package.trees[own].set_attr(top, "xmlns:q", "urn:other")
+    let clip = clip_of(mut ed, 1, "70 21#2 20")?
+    let new = paste_on(mut target, mut clip, 1)?
+    let source = xml_at(mut target, 1)?
+    assert source.contains("<q:mark q:is=\"1\"/>")
+    let fresh = target.deck.package.read_xml(there)?
+    let mark = fresh.find(fresh.root(), "mark") ?? fail error("The mark is gone.")
+    let is_known = false
+    for e in fresh.ancestors(mark) { if fresh.attr(e, "xmlns:q") == .Some("urn:source") { is_known = true } }
+    assert is_known
+    // Both versions of a shape have its new number, which nothing else has.
+    let choice = fresh.find(fresh.root(), "Choice") ?? fail error("The newer version is gone.")
+    let number = fresh.attr(fresh.find(choice, "cNvPr") ?? choice, "id") ?? ""
+    let older = fresh.find(fresh.root(), "Fallback") ?? fail error("The older version is gone.")
+    assert fresh.attr(fresh.find(older, "cNvPr") ?? older, "id") == .Some(number.clone())
+    assert new.contains(number)
+    assert count_of(source, "cNvPr id=\"$number\"") == 2
+}
+
+fn form_text(own: slide_layout.ShapeBox) -> str {
+    let fill = if own.fill is .Some(c) { "${c.r} ${c.g} ${c.b}" } else { "none" }
+    "${own.placed.rotation} ${own.placed.flip.across} ${own.placed.flip.down} $fill"
+}
+
+test "a shape copied out of a group looks the same" {
+    let ed = themed("slate", "[{ 'layout': 'blank' }]")?
+    let inner = growing("50", "Hi").replace("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr>", "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:grpFill/></p:spPr>")
+    draw_in(mut ed, 1, turned(inner).replace("</a:xfrm></p:grpSpPr>", "</a:xfrm><a:solidFill><a:srgbClr val=\"AA0000\"/></a:solidFill></p:grpSpPr>"))?
+    let old = boxed(mut ed, 1, "50")?
+    assert old.fill == .Some(drawing.Color.rgb(170, 0, 0))
+    let clip = clip_of(mut ed, 1, "50")?
+    let other = copied(mut ed)?
+    let new = paste_on(mut other, mut clip, 1)?
+    assert form_text(boxed(mut other, 1, new[0])?) == form_text(old)
+
+    // The same when the group is taken apart.
+    let done = edited(mut ed, "[{ 'op': 'ungroup_shapes', 'slide': 1, 'shape': '40' }]")?
+    assert told(done, "0.shapes") == "['50']"
+    let free = boxed(mut ed, 1, "50")?
+    assert free.parent.is_none() && form_text(free) == form_text(old)
+    assert (free.placed.rect.x - old.placed.rect.x).abs() < 0.1 && (free.placed.rect.y - old.placed.rect.y).abs() < 0.1
+}
+
+fn layout_of(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    slide_files.linked_part(ed.deck.package, part, "slideLayout") ?? ""
+}
+
+test "slides fit the layouts of their new deck" {
+    let source = themed("slate", "[{ 'title': 'Points', 'body': ['One', 'Two'], 'notes': 'Say hello' }, { 'layout': 'picture', 'title': 'Site', 'picture': 'photo.png' }]")?
+    let _ = edited(mut source, "[{ 'op': 'set_slide_size', 'size': '4:3' }]")?
+    // The second slide's layout has another name and no type there.
+    let layout = layout_of(mut source, 2)?
+    let tree = source.deck.package.open_xml(layout)?
+    let root = source.deck.package.trees[tree].root()
+    source.deck.package.trees[tree].remove_attr(root, "type")
+    let page = source.deck.package.trees[tree].child(root, "cSld") ?? root
+    source.deck.package.trees[tree].set_attr(page, "name", "Postcard")
+    reopen(mut source)?
+    let target = themed("midnight", "[{ 'title': 'Here' }, { 'title': 'Last' }]")?
+    let layouts = target.deck.layouts().len()
+    let chosen: Vec<str> = [id_at(mut source, 2)?, id_at(mut source, 1)?]
+    let clip = Clip.slides(mut source, chosen)?
+    assert clip.text().starts_with("Points\nOne\nTwo") && clip.text().contains("\n\nSite")
+    let new = paste_on(mut target, mut clip, 1)?
+    assert titles(mut target)? == "Here | Points | Site | Last"
+    assert new[0] == id_at(mut target, 2)? && new[1] == id_at(mut target, 3)?
+    assert told(shown(mut target, 2)?, "notes") == "Say hello"
+
+    // The first uses the layout with the same name, and the other brought its own along.
+    let all = target.deck.layouts()
+    assert all.len() == layouts + 1 && all[layouts].name == "Postcard"
+    assert layout_of(mut target, 2)? == layout_of(mut target, 1)?
+    let brought = layout_of(mut target, 3)?
+    let master = target.deck.package.related(brought, "slideMaster")? ?? ""
+    assert count_parts(target, "slideMasters/slideMaster") == 1
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for part in [master, target.deck.main.clone()] {
+        let x = target.deck.package.read_xml(part)?
+        for e in elements_in(x, x.root()) { if x.is(e, "sldLayoutId") || x.is(e, "sldMasterId") { assert ids.insert(x.attr(e, "id") ?? "") } }
+    }
+    // Copied for a page of another shape, everything is still on it.
+    assert target.deck.size().w == 960.0
+    assert issues_of(mut target)? == ""
+    // The same layout is not brought twice.
+    let _ = paste_on(mut target, mut clip, 1)?
+    assert target.deck.layouts().len() == layouts + 1
+}
+
+test "content without a place in the layout stays" {
+    let source = themed("slate", "[{ 'layout': 'two_columns', 'title': 'Both', 'left': ['left words'], 'right': ['right words'] }]")?
+    let target = themed("midnight", "[{ 'title': 'Here' }]")?
+    // This deck's layout of the same name has one column only.
+    let wanted = layout_of(mut source, 1)?
+    let name = ""
+    for own in source.deck.layouts() { if own.part == wanted { name = own.name.clone() } }
+    let own = ""
+    for one in target.deck.layouts() { if one.name == name { own = one.part.clone() } }
+    let tree = target.deck.package.open_xml(own)?
+    let last: Option<office_files.NodeId> = .None
+    for one in list_shapes(target.deck.package.trees[tree]) { if target.deck.package.trees[tree].outer(one.node).contains("idx=\"2\"") { last = .Some(one.node) } }
+    target.deck.package.trees[tree].detach(last ?? fail error("There is no second column."))
+    let chosen: Vec<str> = [id_at(mut source, 1)?]
+    let clip = Clip.slides(mut source, chosen)?
+    let _ = paste_on(mut target, mut clip, 1)?
+    let read = shown(mut target, 2)?.encode()
+    assert read.contains("left words") && read.contains("right words")
+    let loose: Vec<drawing.Rect> = []
+    for one in drawn(mut target, 2)?.shapes { if one.placeholder.is_none() { loose.push(one.placed.rect) } }
+    assert loose.len() == 1
+    let is_there = false
+    for one in drawn(mut source, 1)?.shapes { if (one.placed.rect.x - loose[0].x).abs() < 0.01 && (one.placed.rect.w - loose[0].w).abs() < 0.01 { is_there = true } }
+    assert is_there
+}
+
+test "operations copy from another file" {
+    let source = themed("slate", "[{ 'title': 'Theirs', 'body': 'b' }, { 'layout': 'picture', 'title': 'Site', 'picture': 'photo.png' }]")?
+    let operations = json_of("""
+        [
+            { "op": "copy_slides", "from_file": "other.pptx", "slide": 2, "position": 1, "ref": "site" },
+            { "op": "set_text", "slide": "site", "shape": "2", "text": "Our site" },
+            { "op": "copy_shapes", "from_file": "other.pptx", "slide": 2, "shapes": ["5"], "to_slide": 2, "x": 5, "y": 6, "ref": "photo" },
+            { "op": "set_alt_text", "shape": "photo", "text": "Seen before" },
+            { "op": "copy_slides", "slides": [1, 2] }
+        ]
+        """)?
+    let paths = file_paths(operations)
+    assert paths.len() == 1 && paths[0] == "other.pptx"
+    let files = test_files()?
+    files.add("other.pptx", source.deck.save()?)
+    files.add("old.pptx", [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+    let ed = themed("midnight", "[{ 'title': 'Ours', 'body': 'b' }]")?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let done = list_value(ed.edit(operations, files)?)
+        assert faults(mut ed)? == ""
+        assert titles(mut ed)? == "Our site | Ours | Our site | Ours"
+        assert told(done, "0.slides.0.position") == "1"
+        assert told(done, "2.shapes.0.copy_of") == "5"
+        assert told(done, "2.shapes.0.x") == "5" && told(done, "2.shapes.0.y") == "6"
+        assert count_parts(ed, "ppt/media/") == 1
+        for (operation, wanted) in [
+            ("{ 'op': 'copy_slides', 'from_file': 'gone.pptx', 'all': true }", "was not found"),
+            ("{ 'op': 'copy_slides', 'from_file': 'old.pptx', 'all': true }", "Cannot copy from 'old.pptx'"),
+            ("{ 'op': 'copy_shapes', 'from_file': 'other.pptx', 'slide': 1, 'shape': '2' }", "'to_slide' is required"),
+            ("{ 'op': 'copy_shapes', 'from_file': 'other.pptx', 'slide': 1, 'shape': '99', 'to_slide': 1 }", "Its shapes are: 2, 3"),
+            ("{ 'op': 'copy_shapes', 'slide': 2, 'shapes': ['2', '3'], 'ref': 'both' }", "can name one copy"),
+        ] {
+            let result = try refuse_or(mut ed, json_of("[$operation]")?, files)
+            let message = match result { .Ok(_) => "It was done.", .Err(e) => e.message.clone() }
+            assert message.contains(wanted)
+        }
+    }
+}
+
+test "decks of two kinds do not mix" {
+    let ed = themed("midnight", "[{ 'title': 'Ours', 'body': 'b' }]")?
+    let strict = themed("slate", "[{ 'title': 'Theirs', 'body': 'b' }]")?
+    let text = strict.deck.package.text("_rels/.rels")?.replace("http://schemas.openxmlformats.org/officeDocument/2006/relationships/", "http://purl.oclc.org/ooxml/officeDocument/relationships/")
+    strict.deck.package.set("_rels/.rels", std.bytes.of_str(text))
+    reopen(mut strict)?
+    let chosen: Vec<str> = [id_at(mut strict, 1)?]
+    let clip = Clip.slides(mut strict, chosen)?
+    let slide = id_at(mut ed, 1)?
+    let message = ""
+    provide { drawing_fonts.FontFiles.Nothing } { try { let _ = ed.paste(mut clip, slide)? } catch { office_files.Error { message: own } => message = own } }
+    assert message.contains("Strict Open XML")
+}
+
+/// The numbers of three shapes: `x`, `y`, the right and bottom ends, and the middles.
+fn spots_after(state: office_files.PackageVersion, mut ed: Editor, ids: Vec<str>, operation: str, what: str) -> str fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = ed.edit(json_of("[$operation]")?, Files.new())? }
+    let out: Vec<str> = []
+    for i in 0..3 {
+        let r = boxed(mut ed, 1, ids[i])?.placed.rect
+        let v = match what { "x" => r.x, "y" => r.y, "right" => r.x + r.w, "bottom" => r.y + r.h, "center" => r.x + r.w / 2.0, _ => r.y + r.h / 2.0 }
+        out.push(number_value(rounded(v)).encode())
+    }
+    if !ed.restore(state) { fail error("The state is gone.") }
+    std.text.join(out, " ")
+}
+
+test "shapes line up and spread out" {
+    let (ed, ids) = furnished()?
+    let three = "'slide': 1, 'shapes': ['${ids[0]}', '${ids[1]}', '${ids[2]}']"
+    let state = ed.version()
+    for (operation, what, wanted) in [
+        ("{ 'op': 'align_shapes', $three, 'to': 'left' }", "x", "100 100 100"),
+        ("{ 'op': 'align_shapes', $three, 'to': 'right' }", "x", "340 300 370"),
+        ("{ 'op': 'align_shapes', $three, 'to': 'center' }", "center", "250 250 250"),
+        ("{ 'op': 'align_shapes', $three, 'to': 'middle' }", "middle", "240 240 240"),
+        ("{ 'op': 'align_shapes', $three, 'to': 'bottom', 'relative_to': 'slide' }", "bottom", "540 540 540"),
+        // 300 wide with 190 filled leaves two gaps of 55.
+        ("{ 'op': 'distribute_shapes', $three, 'direction': 'horizontal', 'relative_to': 'selection' }", "x", "100 300 215"),
+        ("{ 'op': 'distribute_shapes', $three, 'direction': 'vertical', 'relative_to': 'slide' }", "y", "100 240 360"),
+    ] { assert spots_after(state, mut ed, ids, operation, what)? == wanted }
+
+    assert refused(mut ed, "[{ 'op': 'distribute_shapes', 'slide': 1, 'shapes': ['${ids[0]}', '${ids[1]}'], 'direction': 'horizontal' }]")?.contains("at least three")
+    // One shape alone is lined up with the slide.
+    assert spots_after(state, mut ed, ids, "{ 'op': 'align_shapes', 'slide': 1, 'shape': '${ids[0]}', 'to': 'center' }", "x")? == "450 300 200"
+
+    // A turned shape is lined up by what is seen of it, and lines go along.
+    let _ = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '${ids[1]}', 'rotation': 90 }, { 'op': 'align_shapes', 'slide': 1, 'shapes': ['${ids[0]}', '${ids[1]}'], 'to': 'left' }]")?
+    let there = boxed(mut ed, 1, ids[1])?.bounds()
+    assert std.f64.round(there.x) == 100.0
+    let end = ends_of(mut ed, ids[4])?[1]
+    assert there.x - 0.1 <= end.x && end.x <= there.x + there.w + 0.1
+}
+
+/// Where the five shapes are and how they are turned.
+fn looks(mut ed: Editor, ids: Vec<str>) -> str fails { office_files.Error } {
+    let out: Vec<str> = []
+    for id in ids {
+        let own = boxed(mut ed, 1, id)?
+        out.push("${place(mut ed, 1, id)?} ${rounded(own.placed.rotation)} ${own.placed.flip.across} ${own.placed.flip.down}")
+    }
+    std.text.join(out, "; ")
+}
+
+test "groups can be made and taken apart" {
+    let (ed, ids) = furnished()?
+    let before = looks(mut ed, ids)?
+    assert refused(mut ed, "[{ 'op': 'group_shapes', 'slide': 1, 'shapes': ['${ids[0]}'] }]")?.contains("at least two")
+    assert refused(mut ed, "[{ 'op': 'ungroup_shapes', 'slide': 1, 'shape': '${ids[0]}' }]")?.contains("not a group")
+    let done = edited(mut ed, "[{ 'op': 'group_shapes', 'slide': 1, 'shapes': ['${ids[2]}', '${ids[0]}'], 'name': 'Pair', 'ref': 'pair' }]")?
+    let id = told(done, "0.shape")
+    assert told(done, "0.grouped") == "['${ids[0]}','${ids[2]}']"
+    assert looks(mut ed, ids)? == before
+    assert place(mut ed, 1, id)? == "100 100 130 280"
+    assert boxed(mut ed, 1, ids[0])?.parent == .Some(id.clone())
+    // It takes the place of its front shape, so it is above the second one and below the picture.
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let order = [own.id.clone() for own in list_shapes(ed.deck.package.trees[tree])]
+    assert std.text.join(order, " ").ends_with("${ids[1]} $id ${ids[0]} ${ids[2]} ${ids[3]} ${ids[4]}")
+
+    // Turned, mirrored, and stretched, then taken apart, everything stays where it was drawn.
+    let _ = edited(mut ed, "[{ 'op': 'set_position', 'slide': 1, 'shape': '$id', 'x': 200, 'width': 260, 'height': 560, 'rotation': 30, 'flip_horizontal': true }]")?
+    let moved = looks(mut ed, ids)?
+    let free = edited(mut ed, "[{ 'op': 'ungroup_shapes', 'slide': 1, 'shape': '$id' }]")?
+    assert told(free, "0.shapes") == "['${ids[0]}','${ids[2]}']"
+    assert looks(mut ed, ids)? == moved
+    assert !xml_at(mut ed, 1)?.contains("grpSp>")
+
+    let other = themed("slate", "[{ 'title': 'T', 'body': 'b' }]")?
+    assert refused(mut other, "[{ 'op': 'group_shapes', 'slide': 1, 'shapes': ['2', '3'] }]")?.contains("placeholder")
+}
+
+/// The order of the five shapes after an operation, by their place in `ids`.
+fn order_after(mut ed: Editor, ids: Vec<str>, to: str, chosen: [u64; 2]) -> str fails { office_files.Error } {
+    let state = ed.version()
+    provide { drawing_fonts.FontFiles.Nothing } { let _ = ed.edit(json_of("[{ 'op': 'order_shape', 'slide': 1, 'shapes': ['${ids[chosen[0]]}', '${ids[chosen[1]]}'], 'to': '$to' }]")?, Files.new())? }
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    let out = ""
+    for own in list_shapes(ed.deck.package.trees[tree]) { for i in 0..ids.len() { if ids[i] == own.id { out.push("$i") } } }
+    if !ed.restore(state) { fail error("The state is gone.") }
+    out
+}
+
+test "several shapes change their order together" {
+    let (ed, ids) = furnished()?
+    for (to, a, b, wanted) in [("front", 2u64, 0u64, "13402"), ("back", 2, 4, "24013"), ("forward", 0, 1, "20134"), ("forward", 3, 4, "01234"), ("backward", 0, 1, "01234"), ("backward", 2, 3, "02314")] {
+        assert order_after(mut ed, ids, to, [a, b])? == wanted
+    }
+}

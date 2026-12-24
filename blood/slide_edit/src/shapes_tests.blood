@@ -1,0 +1,202 @@
+namespace slide_edit
+
+/// How the words of a shape look, and how they fit it.
+fn look_of_words(mut ed: Editor, position: u64, id: str) -> str fails { office_files.Error } {
+    let words = words_at(mut ed, position, slide_files.WordsOf { shape: id.clone() })?
+    let out = ""
+    for p in words.paragraphs { out.push("${std.text.show(p)} ${std.text.show(words.look_at(p.span))}; ") }
+    let own = boxed(mut ed, position, id)?
+    if own.text is .Some(fit) { out.push("${rounded(fit.height)} ${rounded(fit.room)} ${fit.lines}") }
+    if own.fill is .Some(fill) { out.push(" ${fill.r} ${fill.g} ${fill.b}") }
+    out
+}
+
+test "copies of placeholders look the same" {
+    let ed = build("[{ 'title': 'My title', 'body': ['First', { 'text': 'Sub', 'level': 2 }] }]")?
+    let done = edited(mut ed, "[{ 'op': 'duplicate_shape', 'slide': 1, 'shape': '2' }, { 'op': 'duplicate_shape', 'slide': 1, 'shape': '3' }]")?
+    for (i, old) in [(0u64, "2"), (1, "3")] {
+        let new = told(done, "$i.shape")
+        assert look_of_words(mut ed, 1, old)? == look_of_words(mut ed, 1, new)?
+        assert boxed(mut ed, 1, new)?.placeholder.is_none()
+    }
+}
+
+test "a copy from a turned group is turned" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    draw_in(mut ed, 1, turned(growing("50", "Hi")))?
+    let done = edited(mut ed, "[{ 'op': 'duplicate_shape', 'slide': 1, 'shape': '50' }]")?
+    let old = boxed(mut ed, 1, "50")?.placed
+    let new = boxed(mut ed, 1, told(done, "0.shape"))?.placed
+    assert new.rotation == 15.0 && new.flip.across && !new.flip.down
+    assert new.rotation == old.rotation && new.flip == old.flip
+}
+
+fn texts_on(mut ed: Editor) -> str fails { office_files.Error } {
+    let slide = shown(mut ed, 1)?
+    let out: Vec<str> = []
+    if slide.get_view("shapes") is .Some(all) { for i in 0..all.len() { out.push(told(all, "$i.text")) } }
+    std.text.join(out, " ")
+}
+
+test "shapes that share an id stay apart when they change" {
+    let start = build("[{ 'layout': 'blank' }]")?
+    for text in ["one", "two", "three"] { draw_in(mut start, 1, growing("4", text))? }
+    let state = start.version()
+    for operations in ["[{ 'op': 'delete_shape', 'slide': 1, 'shapes': ['4', '4#2'] }]", "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '4' }, { 'op': 'delete_shape', 'slide': 1, 'shape': '4#2' }]"] {
+        let ed = Editor.new(slide_files.Deck.open(start.deck.save()?)?, test_drawer())
+        let done = edited(mut ed, operations)?
+        assert texts_on(mut ed)? == "three"
+        assert told(shown(mut ed, 1)?, "shapes.0.id") == told(done, "0.new_ids.4#3")
+    }
+    assert start.restore(state)
+    let done = edited(mut start, """
+        [
+            { "op": "order_shape", "slide": 1, "shape": "4#2", "to": "front" },
+            { "op": "order_shape", "slide": 1, "shape": "4", "to": "front" },
+            { "op": "set_text", "slide": 1, "shape": "4", "text": "ONE" },
+            { "op": "set_text", "slide": 1, "shape": "4#2", "text": "TWO" }
+        ]
+        """)?
+    assert texts_on(mut start)? == "three TWO ONE"
+    assert told(shape_in(shown(mut start, 1)?, told(done, "0.shape")), "text") == "TWO"
+}
+
+fn ends_of(mut ed: Editor, id: str) -> [drawing.Point; 2] fails { office_files.Error } {
+    let own = boxed(mut ed, 1, id)?.placed
+    [own.start(), own.end()]
+}
+
+fn are_near(a: [drawing.Point; 2], b: [drawing.Point; 2]) -> bool { std.f64.hypot(a[0].x - b[0].x, a[0].y - b[0].y) < 0.1 && std.f64.hypot(a[1].x - b[1].x, a[1].y - b[1].y) < 0.1 }
+
+test "lines follow the shapes they connect" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, """
+        [
+            { "op": "add_shape", "slide": 1, "x": 50, "y": 50, "width": 80, "height": 40, "ref": "a" },
+            { "op": "add_shape", "slide": 1, "x": 300, "y": 200, "width": 80, "height": 40, "ref": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b", "style": "elbow" }
+        ]
+        """)?
+    let ids: Vec<str> = []
+    for i in 0..4 { ids.push(told(done, "$i.shape")) }
+    let start: [drawing.Point; 2] = [drawing.Point.at(90.0, 90.0), drawing.Point.at(340.0, 200.0)]
+    assert are_near(ends_of(mut ed, ids[2])?, start)
+
+    // Past the other shape, so that the line turns around.
+    let state = ed.version()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let _ = ed.edit(json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '${ids[0]}', 'x': 500, 'y': 400 }]")?, Files.new())?
+        for i in 2..4 { assert are_near(ends_of(mut ed, ids[i])?, [drawing.Point.at(540.0, 440.0), start[1]]) }
+        assert ed.restore(state)
+        // Growing and turning count too.
+        let _ = ed.edit(json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '${ids[1]}', 'x': 200, 'y': 200, 'width': 80, 'height': 80, 'rotation': 90 }]")?, Files.new())?
+        assert are_near(ends_of(mut ed, ids[2])?, [start[0], drawing.Point.at(280.0, 240.0)])
+        assert ed.restore(state)
+
+        // Everything together, as an editor nudges a selection, in any order and many times.
+        let elbow = ends_of(mut ed, ids[3])?
+        for _ in 0..20 {
+            let moves: Vec<str> = []
+            for i in [3u64, 0, 2, 1] {
+                let r = boxed(mut ed, 1, ids[i])?.placed.rect
+                moves.push("{ 'op': 'set_position', 'slide': 1, 'shape': '${ids[i]}', 'x': ${r.x + 1.0}, 'y': ${r.y} }")
+            }
+            let _ = ed.edit(json_of("[${std.text.join(moves, ", ")}]")?, Files.new())?
+        }
+        assert are_near(ends_of(mut ed, ids[2])?, [drawing.Point.at(110.0, 90.0), drawing.Point.at(360.0, 200.0)])
+        assert are_near(ends_of(mut ed, ids[3])?, [drawing.Point.at(elbow[0].x + 20.0, elbow[0].y), drawing.Point.at(elbow[1].x + 20.0, elbow[1].y)])
+        assert (boxed(mut ed, 1, ids[0])?.placed.rect.x - 70.0).abs() < 0.001
+    }
+}
+
+test "table edits keep merged cells whole" {
+    let ed = build("[{ 'layout': 'table', 'title': 'T', 'table': [['a', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']] }]")?
+    let _ = edited(mut ed, """
+        [
+            { "op": "merge_table_cells", "slide": 1, "shape": "4", "row": 1, "column": 1, "rows": 2, "columns": 2 },
+            { "op": "insert_table_rows", "slide": 1, "shape": "4", "position": 2 },
+            { "op": "insert_table_columns", "slide": 1, "shape": "4", "position": 2, "values": [[null, null, null, "new"]] },
+            { "op": "delete_table_rows", "slide": 1, "shape": "4", "position": 1 }
+        ]
+        """)?
+    assert told(shape_in(shown(mut ed, 1)?, "4"), "rows") == "[['a\\nb\\nd\\ne',null,null,''],[null,null,null,'f'],['g','new','h','i']]"
+}
+
+const CHART: str = "ppt/charts/chart1.xml"
+
+/// A column chart with a line over it and dates along the bottom, and the id of its shape.
+fn combined() -> (Editor, str) fails { office_files.Error } {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': 'column', 'x': 40, 'y': 40, 'width': 400, 'height': 300, 'categories': ['a', 'b'], 'series': [{ 'name': 'S', 'values': [1, 2] }] }]")?
+    let source = ed.deck.package.text(CHART)?
+    let from = source.find("<c:cat>") catch { std.NotFound { .. } => fail error("There are no categories.") }
+    let to = source.find("</c:cat>") catch { std.NotFound { .. } => fail error("There are no categories.") }
+    let dates = "<c:cat><c:numRef><c:f>Sheet1!$$A$$2:$$A$$3</c:f><c:numCache><c:formatCode>m/d/yyyy</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>45292</c:v></c:pt><c:pt idx=\"1\"><c:v>45323</c:v></c:pt></c:numCache></c:numRef>"
+    let line = "</c:barChart><c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/><c:ser><c:idx val=\"1\"/><c:order val=\"1\"/><c:tx><c:v>L</c:v></c:tx><c:spPr><a:ln w=\"38100\"><a:solidFill><a:srgbClr val=\"00AA00\"/></a:solidFill><a:prstDash val=\"dash\"/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker><c:val><c:numRef><c:f>Sheet1!$$C$$2:$$C$$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>3</c:v></c:pt><c:pt idx=\"1\"><c:v>4</c:v></c:pt></c:numCache></c:numRef></c:val><c:smooth val=\"0\"/></c:ser><c:marker val=\"1\"/><c:axId val=\"111111111\"/><c:axId val=\"222222222\"/></c:lineChart>"
+    let changed = "${source[..from]}$dates${source[to..]}".replace("</c:barChart>", line)
+    ed.deck.package.set(CHART, std.bytes.of_str(changed))
+    reopen(mut ed)?
+    (ed, told(done, "0.shape"))
+}
+
+test "a combined chart keeps its lines and dates" {
+    let (ed, id) = combined()?
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'series': [{ 'name': 'S', 'values': [5, 6] }, { 'name': 'L', 'values': [7, 8], 'color': '#0000FF' }, { 'name': 'New', 'values': [1, 1] }] }]")?
+    let own = ed.deck.package.read_xml(CHART)?
+    let plot = own.path(own.root(), ["chart", "plotArea"]) ?? fail error("There is no plot.")
+    let lines = own.all(own.child(plot, "lineChart") ?? plot, "ser")
+    assert lines.len() == 2
+    assert own.outer(own.child(lines[0], "spPr") ?? plot) == "<c:spPr><a:ln w=\"38100\"><a:solidFill><a:srgbClr val=\"0000FF\"/></a:solidFill><a:prstDash val=\"dash\"/></a:ln></c:spPr>"
+    let added = own.child(lines[1], "spPr") ?? plot
+    assert own.child(added, "solidFill").is_none()
+    assert own.path(added, ["ln", "solidFill", "schemeClr"]).is_some()
+    for ser in own.find_all(plot, "ser") {
+        let dates = own.path(ser, ["cat", "numRef", "numCache"]) ?? fail error("The dates are gone.")
+        assert own.all_text(own.child(dates, "formatCode") ?? dates) == "m/d/yyyy"
+        assert own.all_text(own.child(dates, "pt") ?? dates) == "45292"
+    }
+    let book = ""
+    for name in ed.deck.package.names() { if name.ends_with(".xlsx") { book = name.clone() } }
+    let sheets = office_files.Package.open(ed.deck.package.read(book)?, .Sheet)?
+    assert sheets.text("xl/worksheets/sheet1.xml")?.contains("<c r=\"A2\" s=\"1\"><v>45292</v></c>")
+    assert sheets.text("xl/styles.xml")?.contains("m/d/yyyy")
+}
+
+test "columns are named like in a spreadsheet" {
+    for (index, name) in [(0u64, "A"), (25, "Z"), (26, "AA"), (51, "AZ"), (52, "BA"), (701, "ZZ"), (702, "AAA")] { assert column_name(index) == name }
+}
+
+test "numbers in charts have no exponent" {
+    for (value, wanted) in [(1.0f64, "1"), (2.5, "2.5"), (-3.0, "-3"), (1.5e-7, "0.00000015"), (1e21, "1000000000000000000000"), (-1.25e22, "-12500000000000000000000"), (0.0, "0")] { assert plain(value) == wanted }
+}
+
+/// The theme color of the words on each shape of a slide that has a style.
+fn style_colors(mut ed: Editor, position: u64) -> str fails { office_files.Error } {
+    let part = part_at(mut ed, position)?
+    let tree = ed.deck.package.open_xml(part)?
+    let out: Vec<str> = []
+    for e in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "fontRef") {
+        if ed.deck.package.trees[tree].child(e, "schemeClr") is .Some(color) { out.push(ed.deck.package.trees[tree].attr(color, "val") ?? "") }
+    }
+    std.text.join(out, " ")
+}
+
+test "words on new shapes can be read, also when many come at once" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let shape = "'op': 'add_shape', 'slide': 1, 'x': 10, 'y': 10, 'width': 90, 'height': 40"
+    let _ = edited(mut ed, "[{ $shape, 'text': 'a', 'fill': '#FFFFFF' }, { $shape, 'text': 'b', 'fill': '#FFFFFF' }, { $shape, 'text': 'c' }, { $shape, 'text': 'd', 'fill': '#101010' }, { $shape, 'text': 'e', 'fill': '#FFFFFF' }, { 'op': 'set_theme_colors', 'colors': { 'text1': '#FFFFFF', 'background1': '#000000' } }, { $shape, 'text': 'f', 'fill': '#FFFFFF' }]")?
+    assert style_colors(mut ed, 1)? == "tx1 tx1 lt1 lt1 tx1 lt1"
+}
+
+test "a picture for a placeholder has a number of its own" {
+    let ed = build("[{ 'layout': 'content', 'title': 'T', 'body': 'x' }]")?
+    draw_in(mut ed, 1, growing("2", "twin"))?
+    let done = edited(mut ed, "[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'placeholder': '2' }]")?
+    let new = told(done, "0.shape")
+    assert boxed(mut ed, 1, new)?.kind == "picture"
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let part = part_at(mut ed, 1)?
+    let tree = ed.deck.package.open_xml(part)?
+    for own in list_shapes(ed.deck.package.trees[tree]) { assert ids.insert(own.id.clone()) && !own.id.contains("#") }
+}

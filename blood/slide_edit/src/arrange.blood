@@ -1,0 +1,303 @@
+/// Lining shapes up, spacing them evenly, ordering, and grouping them.
+namespace slide_edit
+
+/// A shape that an operation is about, with everything that belongs to it: see [[whole]].
+struct Pick { spot: Spot, node: office_files.NodeId }
+
+/// The upright rectangle around rectangles.
+fn union_of(all: Vec<drawing.Rect>) -> Option<drawing.Rect> {
+    if all.is_empty() { return .None }
+    let out = all[0]
+    for r in all {
+        let (x, y) = (std.f64.min(out.x, r.x), std.f64.min(out.y, r.y))
+        let (right, bottom) = (std.f64.max(out.x + out.w, r.x + r.w), std.f64.max(out.y + out.h, r.y + r.h))
+        out = drawing.Rect.new(x, y, right - x, bottom - y)
+    }
+    .Some(out)
+}
+
+/// Fills a shape that borrows the fill of its group with that fill, which is XML.
+fn take_fill(mut x: office_files.Xml, shape: office_files.NodeId, fill: str) fails { office_files.Error } {
+    let is_group = x.is(shape, "grpSp")
+    if is_group && x.find(shape, "grpFill").is_none() { return }
+    let .Some(own) = x.child(shape, if is_group { "grpSpPr" } else { "spPr" }) else { return }
+    if fill_in(x, own) is .Some(old) {
+        if !x.is(old, "grpFill") { return }
+        let e = x.fragment(fill)?
+        x.replace(old, e)
+    } else if is_group {
+        // Shapes in this group look through it to the one around it.
+        let e = x.fragment(fill)?
+        x.insert_after_tags(own, e, ["xfrm"])
+    }
+}
+
+/// The first fill among the properties of a shape.
+fn fill_in(x: office_files.Xml, own: office_files.NodeId) -> Option<office_files.NodeId> {
+    for e in x.elements(own) { if is_one_of(x.local(e), FILLS) { return .Some(e) } }
+    .None
+}
+
+/// The fill that a group gives to the shapes in it, as XML.
+fn fill_of_group(x: office_files.Xml, group: office_files.NodeId) -> Option<str> {
+    for e in x.elements(x.child(group, "grpSpPr")?) { if is_one_of(x.local(e), FILLS) && !x.is(e, "grpFill") { return .Some(x.outer(e)) } }
+    .None
+}
+
+/// The shapes that an operation names, from back to front. A shape goes with its group when both are named.
+fn Editor.picked(mut ed: Editor, map: std.json.Value, mut a: Args) -> Vec<Pick> fails { office_files.Error } {
+    let found = ed.named_shapes(map, mut a)?
+    if found.is_empty() { fail error("'shapes' is empty.") }
+    check_one_slide(found)?
+    for spot in mut found { ed.own_ids(mut spot)? }
+    ed.outermost(found)
+}
+
+fn check_one_slide(found: Vec<Spot>) fails { office_files.Error } {
+    for spot in found { if spot.part != found[0].part { fail error("The shapes must be on one slide.") } }
+}
+
+/// Those of some shapes of one slide that are not inside of another one of them, from back to front.
+fn Editor.outermost(ed: Editor, found: Vec<Spot>) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    if found.is_empty() { return out }
+    let tree = found[0].tree
+    let chosen: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for spot in found { chosen.insert(whole(ed.deck.package.trees[tree], spot.node)) }
+    let nodes: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for spot in found { nodes.insert(spot.node) }
+    for own in list_shapes(ed.deck.package.trees[tree]) {
+        if !nodes.contains(own.node) { continue }
+        let node = whole(ed.deck.package.trees[tree], own.node)
+        let is_inside = false
+        let next = ed.deck.package.trees[tree].parent(node)
+        while next is .Some(e) {
+            if chosen.contains(e) { is_inside = true }
+            next = ed.deck.package.trees[tree].parent(e)
+        }
+        if !is_inside { out.push(Pick { spot: Spot { part: found[0].part.clone(), tree, node: own.node, id: own.id.clone() }, node }) }
+    }
+    out
+}
+
+/// A shape with its place, which moves.
+struct Mover { spot: Spot, placed: slide_files.Placed, across: f64 = 0.0, down: f64 = 0.0 }
+
+fn Editor.movers(mut ed: Editor, picked: Vec<Pick>) -> Vec<Mover> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out: Vec<Mover> = []
+    for own in picked { out.push(Mover { spot: own.spot.clone(), placed: ed.placed_of(own.spot)? ?? fail hidden_shape(own.spot.id) }) }
+    out
+}
+
+fn bounds_of(all: Vec<Mover>) -> drawing.Rect fails { office_files.Error } {
+    let rects: Vec<drawing.Rect> = []
+    for own in all { rects.push(own.placed.bounds()) }
+    union_of(rects) ?? fail error("'shapes' is empty.")
+}
+
+/// Moves shapes, and says where they are now.
+fn Editor.shift(mut ed: Editor, all: Vec<Mover>) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let out: Vec<std.json.Value> = []
+    for own in all {
+        let (x, y) = (own.placed.rect.x + own.across, own.placed.rect.y + own.down)
+        if std.f64.abs(own.across) > 0.005 || std.f64.abs(own.down) > 0.005 { ed.resize(own.spot, Move { x: .Some(x), y: .Some(y) })? }
+        out.push(Answer {}.text("shape", own.spot.id).with("x", tenth(x)).with("y", tenth(y)).value())
+    }
+    Answer {}.text("slide", if all.is_empty() { "" } else { ed.slide_id(all[0].spot.part) }).with("shapes", list_value(out))
+}
+
+/// Whether to arrange shapes in the slide, instead of among themselves.
+fn is_on_slide(mut a: Args, usual: bool) -> bool fails { office_files.Error } {
+    if a.choice("relative_to", ["selection", "slide"])? is .Some(to) { to == "slide" } else { usual }
+}
+
+fn Editor.align_shapes(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let picked = ed.picked(map, mut a)?
+    let to = a.choice("to", ["left", "center", "right", "top", "middle", "bottom"])? ?? fail error("'to' is required.")
+    let shapes = ed.movers(picked)?
+    let size = ed.deck.size()
+    let frame = if is_on_slide(mut a, shapes.len() <= 1)? { drawing.Rect.new(0.0, 0.0, size.w, size.h) } else { bounds_of(shapes)? }
+    let share = match to { "left" | "top" => 0.0, "center" | "middle" => 0.5, _ => 1.0 }
+    for shape in mut shapes {
+        let own = shape.placed.bounds()
+        if is_one_of(to, ["left", "center", "right"]) { shape.across = frame.x + (frame.w - own.w) * share - own.x } else { shape.down = frame.y + (frame.h - own.h) * share - own.y }
+    }
+    ed.shift(shapes)?
+}
+
+/// Along one direction: where a rectangle starts, and how long it is.
+fn span_of(r: drawing.Rect, is_across: bool) -> (f64, f64) { if is_across { (r.x, r.w) } else { (r.y, r.h) } }
+
+fn in_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn Editor.distribute_shapes(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let picked = ed.picked(map, mut a)?
+    let is_across = (a.choice("direction", ["horizontal", "vertical"])? ?? fail error("'direction' is required.")) == "horizontal"
+    let fills_slide = is_on_slide(mut a, false)?
+    if picked.len() < (if fills_slide { 1 } else { 3 }) { fail error("Give at least three shapes, or 'relative_to': 'slide' to spread them over the slide.") }
+    let shapes = ed.movers(picked)?
+    shapes.sort_by { p, q =>
+        let ((from, size), (other, other_size)) = (span_of(p.placed.bounds(), is_across), span_of(q.placed.bounds(), is_across))
+        in_order(from + size / 2.0, other + other_size / 2.0)
+    }
+    let filled = 0.0
+    for shape in shapes { filled += span_of(shape.placed.bounds(), is_across).1 }
+    let page = ed.deck.size()
+    let count = shapes.len().to_f64()
+    let (from, room) = span_of(bounds_of(shapes)?, is_across)
+    let gap = if fills_slide { ((if is_across { page.w } else { page.h }) - filled) / (count + 1.0) } else { (room - filled) / (count - 1.0) }
+    let place = if fills_slide { gap } else { from }
+    for shape in mut shapes {
+        let (now, size) = span_of(shape.placed.bounds(), is_across)
+        if is_across { shape.across = place - now } else { shape.down = place - now }
+        place += size + gap
+    }
+    ed.shift(shapes)?
+}
+
+fn Editor.order_shape(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let picked = ed.picked(map, mut a)?
+    let to = a.choice("to", ["front", "back", "forward", "backward"])? ?? fail error("'to' is required.")
+    // The first to move is the one that ends up furthest, so that the shapes keep their order.
+    if to == "back" || to == "forward" { picked.reverse() }
+    let along: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for own in picked { along.insert(own.node) }
+    let done: Vec<Answer> = []
+    for own in picked { done.push(ed.order_one(own, to, along)?) }
+    let slide = ed.slide_id(picked[0].spot.part)
+    if a.has("shapes") {
+        let out: Vec<std.json.Value> = []
+        for one in move done { out.push(one.value()) }
+        return Answer {}.text("slide", slide).with("shapes", list_value(out))
+    }
+    done[0].clone().text("slide", slide)
+}
+
+/// Moves one shape among its neighbors, but not past another one that moves along. Tells its position from the back.
+fn Editor.order_one(mut ed: Editor, own: Pick, to: str, along: std.BTreeSet<office_files.NodeId>) -> Answer fails { office_files.Error } {
+    let tree = ed.edited(own.spot.part)?
+    let parent = ed.deck.package.trees[tree].parent(own.node) ?? fail error("There is no such shape.")
+    let all: Vec<office_files.NodeId> = []
+    let rank: u64 = 0
+    for e in ed.deck.package.trees[tree].elements(parent) {
+        if !is_in_order(ed.deck.package.trees[tree], e) { continue }
+        if e == own.node { rank = all.len() }
+        all.push(e)
+    }
+    let last = std.num.max(all.len(), 1) - 1
+    let target = match to { "front" => last, "back" => 0, "forward" => std.num.min(rank + 1, last), _ => if rank > 0 { rank - 1 } else { 0 } }
+    if (to == "forward" || to == "backward") && along.contains(all[target]) { target = rank }
+    if target != rank {
+        ed.deck.package.trees[tree].detach(own.node)
+        if target > rank { ed.deck.package.trees[tree].insert_after(all[target], own.node) } else { ed.deck.package.trees[tree].insert_before(all[target], own.node) }
+    }
+    Answer {}.text("shape", own.spot.id).count("position", target + 1).count("of", last + 1)
+}
+
+fn Editor.group_shapes(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let picked = ed.picked(map, mut a)?
+    if picked.len() < 2 { fail error("Give at least two shapes to group.") }
+    let tree = ed.edited(picked[0].spot.part)?
+    let parent = ed.deck.package.trees[tree].parent(picked[0].node)
+    let rects: Vec<drawing.Rect> = []
+    for own in picked { if ed.deck.package.trees[tree].parent(own.node) != parent { fail error("The shapes are in different groups. Ungroup those first.") } }
+    for own in picked { rects.push(place_to_group(ed.deck.package.trees[tree], own.spot)?) }
+    let rect = union_of(rects) ?? fail error("'shapes' is empty.")
+    let id = "${ed.free_number(tree)?}"
+    let name = a.text("name")? ?? "Group $id"
+    let frame = frame_xml(rect)
+    // Inside, everything keeps the coordinates that it has.
+    let inner = frame["<a:xfrm>".len()..frame.len() - "</a:xfrm>".len()].clone().replace("<a:off", "<a:chOff").replace("<a:ext", "<a:chExt")
+    let group = ed.deck.package.trees[tree].fragment("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"$id\" name=\"${quoted(name)}\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${frame[..frame.len() - "</a:xfrm>".len()]}$inner</a:xfrm></p:grpSpPr></p:grpSp>")?
+    // The group takes the place of the shape that was in front.
+    ed.deck.package.trees[tree].insert_after(picked[picked.len() - 1].node, group)
+    let ids: Vec<str> = []
+    for own in picked {
+        ids.push(own.spot.id.clone())
+        ed.deck.package.trees[tree].detach(own.node)
+        ed.deck.package.trees[tree].append(group, own.node)
+        // A chart that filled a placeholder is still marked as one that can't be grouped.
+        for e in tagged(ed.deck.package.trees[tree], own.node, "graphicFrameLocks") { ed.deck.package.trees[tree].remove_attr(e, "noGrp") }
+    }
+    let part = picked[0].spot.part.clone()
+    // As in PowerPoint, only the whole group can be animated from now on.
+    ed.drop_steps(part, ids)?
+    ed.remember(mut a, Named { part: part.clone(), shape: .Some(id.clone()) })?
+    ed.placed(Spot { part, tree, node: group, id })?.with("grouped", texts_value(ids))
+}
+
+/// The upright rectangle around a shape that goes into a group.
+fn place_to_group(x: office_files.Xml, spot: Spot) -> drawing.Rect fails { office_files.Error } {
+    if slide_files.Placeholder.of(at(x, spot.node)).is_some() {
+        fail error("${called(x, spot)} is a placeholder, and PowerPoint does not group those. Group a copy of it instead.")
+    }
+    if table_of(x, spot.node).is_some() { fail error("${called(x, spot)} is a table, and PowerPoint does not group those.") }
+    let xfrm = match x.local(spot.node) { "graphicFrame" => x.child(spot.node, "xfrm"), "grpSp" => x.path(spot.node, ["grpSpPr", "xfrm"]), _ => x.path(spot.node, ["spPr", "xfrm"]) }
+    if xfrm is .Some(e) { if slide_files.read_xfrm(at(x, e)) is .Some(own) { return slide_files.around(own.placed.rect, own.placed.rotation) } }
+    fail error("The shape '${spot.id}' has no position.")
+}
+
+fn Editor.ungroup_shapes(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let picked = ed.picked(map, mut a)?
+    let freed: Vec<str> = []
+    for own in picked { freed.append_move(ed.ungroup(own)?) }
+    Answer {}.text("slide", ed.slide_id(picked[0].spot.part)).with("shapes", texts_value(freed))
+}
+
+/// Takes a group apart. Its shapes stay where they are drawn. Gives their ids.
+fn Editor.ungroup(mut ed: Editor, pick: Pick) -> Vec<str> fails { office_files.Error } {
+    let (group, id) = (pick.spot.node, pick.spot.id.clone())
+    let tree = ed.edited(pick.spot.part)?
+    if !ed.deck.package.trees[tree].is(group, "grpSp") { fail error("The shape '$id' is not a group.") }
+    if ed.deck.package.trees[tree].path(group, ["nvGrpSpPr", "cNvGrpSpPr", "grpSpLocks"]) is .Some(locks) {
+        if ed.deck.package.trees[tree].flag(locks, "noUngrp") == .Some(true) { fail error("The group '$id' is locked against ungrouping.") }
+    }
+    if pick.node != group { fail error("The group '$id' has a second version for older programs and cannot be taken apart.") }
+    let own: Option<slide_files.Xfrm> = .None
+    if ed.deck.package.trees[tree].path(group, ["grpSpPr", "xfrm"]) is .Some(e) { own = slide_files.read_xfrm(at(ed.deck.package.trees[tree], e)) }
+    let is_nested = ed.deck.package.trees[tree].parent(group) != shape_list_of(ed.deck.package.trees[tree])
+    // In a group around this one, "the fill of the group" goes on to mean that of the outer group.
+    let fill = fill_of_group(ed.deck.package.trees[tree], group)
+    if fill.is_none() && !is_nested { fill = .Some("<a:noFill/>") }
+    let ids: Vec<str> = []
+    for e in ed.deck.package.trees[tree].elements(group) {
+        if is_one_of(ed.deck.package.trees[tree].local(e), ["nvGrpSpPr", "grpSpPr", "extLst"]) { continue }
+        for shape in versions(ed.deck.package.trees[tree], e) {
+            if fill is .Some(xml) { take_fill(mut ed.deck.package.trees[tree], shape, xml)? }
+            if own is .Some(outer) { release(mut ed.deck.package.trees[tree], shape, outer) }
+        }
+        let numbers = numbers_in(ed.deck.package.trees[tree], e)
+        if !numbers.is_empty() { ids.push(numbers[0].clone()) }
+        keep_names(mut ed.deck.package.trees[tree], e, e, false)
+        ed.deck.package.trees[tree].detach(e)
+        ed.deck.package.trees[tree].insert_before(group, e)
+    }
+    let links = links_in(ed.deck.package.trees[tree], group)
+    ed.deck.package.trees[tree].detach(group)
+    ed.drop_steps(pick.spot.part, [id])?
+    ed.drop_links(pick.spot.part, links)?
+    ids
+}
+
+/// Gives a shape that leaves a group the place where it was drawn.
+fn release(mut x: office_files.Xml, shape: office_files.NodeId, outer: slide_files.Xfrm) {
+    let xfrm = xfrm_of(mut x, shape) catch { office_files.Error { .. } => return }
+    let .Some(inner) = slide_files.read_xfrm(at(x, xfrm)) else { return }
+    let now = outer.release(inner)
+    write_rect(mut x, xfrm, now.rect)
+    turn(mut x, xfrm, now.rotation)
+    flip(mut x, xfrm, [.Some(now.flip.across), .Some(now.flip.down)])
+}
+
+/// A shape in a message: its name for people, and its id for the next operation.
+fn called(x: office_files.Xml, spot: Spot) -> str {
+    let name = if properties_of(x, spot.node) is .Some(own) { x.attr(own, "name") ?? "" } else { "" }
+    if name.trim().is_empty() { "The shape '${spot.id}'" } else { "'$name' (shape ${spot.id})" }
+}
+
+/// What a shape without text is about: its description, or its name.
+fn label_of(x: office_files.Xml, shape: office_files.NodeId) -> Option<str> {
+    let own = properties_of(x, shape)?
+    for name in ["descr", "name"] { if x.attr(own, name) is .Some(text) { if !text.trim().is_empty() { return .Some(text) } } }
+    .None
+}

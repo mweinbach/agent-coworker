@@ -1,0 +1,5 @@
+/// `spreadsheet_files`: the files behind the spreadsheet grid of the app, with their versions and checks.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace spreadsheet_files

@@ -46,6 +46,7 @@ mod slide_layout;
 mod slide_motion;
 mod slide_older;
 mod slide_shows;
+mod spreadsheet_files;
 mod text;
 mod vba;
 mod vba_projects;

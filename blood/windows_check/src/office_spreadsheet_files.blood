@@ -1,0 +1,4 @@
+namespace windows_check
+
+/// The biggest entry points of `spreadsheet_files`, so that they are compiled.
+fn check_spreadsheet_files() {}

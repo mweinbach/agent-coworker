@@ -44,4 +44,5 @@ priv fn check_office() {
     check_presentations()
     check_shown_forms()
     check_sheet_macros()
+    check_spreadsheet_files()
 }

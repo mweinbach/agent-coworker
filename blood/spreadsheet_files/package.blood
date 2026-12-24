@@ -1,0 +1,26 @@
+/// `spreadsheet_files`: the files behind the spreadsheet grid of the app, with their versions and checks.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "spreadsheet_files"
+    src: "src"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "config_core" }
+        Dep { name: "office_files" }
+        Dep { name: "office_previews" }
+        Dep { name: "protocol" }
+        Dep { name: "sheet_edit" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_older" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "vba_projects" }
+        Dep { name: "wire" }
+        Dep { name: "workbooks" }
+    ]
+    test_caps: [.Env]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

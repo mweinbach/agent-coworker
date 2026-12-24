@@ -83,6 +83,7 @@ Workspace {
         "presentations",
         "macro_forms",
         "sheet_macros",
+        "spreadsheet_files",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

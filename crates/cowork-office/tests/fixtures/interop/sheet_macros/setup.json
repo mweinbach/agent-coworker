@@ -1,0 +1,8 @@
+{"sheets": ["Data", "Other"], "ops": [
+{"op": "set", "range": "Data!A1:E5", "values": [["Name", "City", "Units", "Price", "Total"], ["Pears", "Rome", 4, 2.5, "=C2*D2"], ["Apples", "Oslo", 10, 1.25, "=C3*D3"], ["Plums", "Rome", 7, 3, "=C4*D4"], ["Figs", "Bonn", 1, 8, "=C5*D5"]]},
+{"op": "set", "range": "Other!B2", "values": [["2026-03-04", true, "#N/A"], ["=SUM(Data!C2:C5)", "=B2+1", "long text here"]]},
+{"op": "format", "range": "Data!A1:E1", "bold": true, "fill": "#DDEEFF"},
+{"op": "format", "range": "Data!D2:E5", "number_format": "0.00"},
+{"op": "define_name", "name": "Prices", "refers_to": "Data!$D$2:$D$5"},
+{"op": "merge", "range": "Other!B6:C7"}
+]}

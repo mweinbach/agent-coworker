@@ -1,0 +1,162 @@
+/// Application.OnTime and Application.OnKey: macros that start later, or with a key.
+///
+/// Both work only while a person has macros turned on for the workbook, and end with that.
+namespace sheet_macros
+
+/// More than these are refused.
+const MAX_TIMERS: u64 = 100
+const MAX_KEYS: u64 = 300
+/// Times that differ by less than this are the same, half a second as a part of a day.
+const SAME_TIME: f64 = 0.5 / 86_400.0
+
+/// A macro that starts at a time of its own. It is left out when it could not start until `latest`.
+struct Timer { at: f64, latest: Option<f64>, name: str }
+
+/// A key that a macro took over. No macro takes the key away without doing anything.
+struct KeyMacro { key: Key, name: str }
+
+struct Schedule { timers: Vec<Timer> = [], keys: Vec<KeyMacro> = [] }
+
+/// A key with the keys that are held, such as `^+a` or `{F5}` in a macro.
+@derive(Eq, Show)
+pub struct Key {
+    /// Control, or Command on a Mac.
+    pub control: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    /// One character in lower case, or the name of a key in upper case, such as F5 or ENTER.
+    pub name: str = ""
+}
+
+/// Reads a key as Application.OnKey writes it.
+pub fn Key.parse(text: str) -> Option<Key> {
+    let key = Key {}
+    let at: u64 = 0
+    while at < text.len() {
+        let own = std.text.decode_char(text, at)
+        let first = text[at..at + own.len]
+        at += own.len
+        // The last character is the key itself.
+        if at == text.len() {
+            key.name = if first == "~" { "ENTER" } else { std.text.lower(first) }
+            return .Some(key)
+        }
+        match first {
+            "^" | "*" => key.control = true
+            "+" => key.shift = true
+            "%" => key.alt = true
+            "{" => {
+                if !text.ends_with("}") { return .None }
+                let name = text[at..text.len() - 1]
+                key.name = if std.text.char_count(name) == 1 { std.text.lower(name) } else { known_key(std.text.upper(name)) }
+                return .Some(key)
+            }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+fn known_key(name: str) -> str {
+    match name {
+        "RETURN" => "ENTER"
+        "BS" | "BKSP" => "BACKSPACE"
+        "DEL" => "DELETE"
+        "ESCAPE" => "ESC"
+        "INS" => "INSERT"
+        _ => name.clone()
+    }
+}
+
+/// The keys that macros took over.
+fn Excel.keys(e: Excel) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for own in e.schedule.keys { out.push(own.key.clone()) }
+    out
+}
+
+/// Milliseconds until the next macro should start.
+fn Excel.next_timer(e: Excel, now: f64) -> Option<u64> {
+    let first: Option<f64> = .None
+    for timer in e.schedule.timers { if timer.at < (first ?? std.f64.MAX) { first = .Some(timer.at) } }
+    let .Some(at) = first else { return .None }
+    .Some(std.num.clamp((at - now) * 86_400_000.0, 0.0, 1.0e15).to_u64())
+}
+
+fn check_schedule(mut m: vba.Machine<Excel>, what: str) fails { vba.Fault } {
+    if m.app.events is .None { fail vba.refuse(mut m, "$what before macros are turned on for the workbook") }
+}
+
+/// A time for later. One without a day is the next one.
+fn later_time(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: vba.Value, now: f64) -> f64 fails { vba.Fault } {
+    let own = vba.plain(mut m, ask, given)?
+    let time = vba.to_date(m.heap, own, m.heap.this_year)?
+    if time >= 1.0 { return time }
+    let day = std.f64.floor(now)
+    if day + time < now - SAME_TIME { day + 1.0 + time } else { day + time }
+}
+
+fn on_time(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    check_schedule(mut m, "start later (Application.OnTime)")?
+    let given = args.bind(["earliesttime", "procedure", "latesttime", "schedule"])?
+    let now = time_now(ask)
+    let at = later_time(mut m, ask, given[0], now)?
+    let latest: Option<f64> = .None
+    if !given[2].is_missing() { latest = .Some(later_time(mut m, ask, given[2], now)?) }
+    let name = text_of(mut m, ask, given[1])?
+    let is_on = truth_of(mut m, ask, given[3], true)?
+    if !is_on {
+        for i in 0..m.app.schedule.timers.len() {
+            if std.f64.abs(m.app.schedule.timers[i].at - at) < SAME_TIME && is_same_text(m.app.schedule.timers[i].name, name) {
+                let _ = m.app.schedule.timers.remove(i) catch { std.NotFound { .. } => { return .Empty } }
+                return .Empty
+            }
+        }
+        fail vba.Fault.application("\"$name\" is not planned for this time.")
+    }
+    if m.app.schedule.timers.len() >= MAX_TIMERS { fail vba.Fault.application("Too many macros are planned for later.") }
+    m.app.schedule.timers.push(Timer { at, latest, name })
+    .Empty
+}
+
+fn on_key(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    check_schedule(mut m, "take over keys (Application.OnKey)")?
+    let given = args.bind(["key", "procedure"])?
+    let text = text_of(mut m, ask, given[0])?
+    let key = Key.parse(text) ?? fail vba.Fault.application("\"$text\" is not a key for OnKey.")
+    for i in 0..m.app.schedule.keys.len() {
+        if m.app.schedule.keys[i].key != key { continue }
+        let _ = m.app.schedule.keys.remove(i) catch { std.NotFound { .. } => { break } }
+        break
+    }
+    if m.app.schedule.keys.len() >= MAX_KEYS { fail vba.Fault.application("Too many keys were taken over.") }
+    // Without a macro the key does again what it does in the app.
+    if !given[1].is_missing() {
+        let name = text_of(mut m, ask, given[1])?
+        m.app.schedule.keys.push(KeyMacro { key, name })
+    }
+    .Empty
+}
+
+/// Runs the macros whose time has come.
+fn run_timers(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    let now = time_now(ask) + SAME_TIME
+    let due: Vec<Timer> = []
+    let rest: Vec<Timer> = []
+    for timer in std.mem.take(mut m.app.schedule.timers) { if timer.at <= now { due.push(timer.clone()) } else { rest.push(timer.clone()) } }
+    m.app.schedule.timers = rest
+    due.sort_by() { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    for timer in due {
+        if now > (timer.latest ?? now) + SAME_TIME { continue }
+        let _ = run_named(mut m, ask, timer.name, [])?
+    }
+}
+
+/// Runs the macro of a key.
+fn run_key(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: Key) fails { vba.Fault } {
+    for own in m.app.schedule.keys.clone() {
+        if own.key != key { continue }
+        if !own.name.is_empty() { let _ = run_named(mut m, ask, own.name, [])? }
+        return
+    }
+}

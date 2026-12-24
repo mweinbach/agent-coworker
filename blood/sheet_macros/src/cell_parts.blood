@@ -1,0 +1,408 @@
+/// What a cell has besides its value: formulas that fill areas, the cells before and after it, its letters, and the look that
+/// people see.
+namespace sheet_macros
+
+// The parts that [[CELL_PART]] means, in the lowest eight bits of its detail. Letters have the first one, counted from one, and
+// their number after that.
+const LETTERS: u64 = 1
+const LETTERS_FONT: u64 = 2
+/// What the cell looks like with its conditional formats.
+const SHOWN: u64 = 3
+const SHOWN_FONT: u64 = 4
+const SHOWN_FILL: u64 = 5
+/// The marks for likely mistakes, which are not drawn here.
+const ERRORS: u64 = 6
+const ERROR: u64 = 7
+
+/// Letters by the first one, counted from one, and their number. No cell has more than so many.
+@derive(Copy)
+struct Span { start: u32, length: u32 }
+
+const MOST_LETTERS: u32 = 0xff_ffff
+
+fn Span.detail(s: Span, part: u64) -> u64 { part | s.start.to_u64() << 8 | s.length.to_u64() << 32 }
+
+fn span_of(detail: u64) -> Span { Span { start: ((detail >> 8) & 0xff_ffff).to_u32(), length: ((detail >> 32) & 0xff_ffff).to_u32() } }
+
+fn cell_part_type(detail: u64) -> str {
+    match detail & 255 {
+        LETTERS => "Characters"
+        LETTERS_FONT | SHOWN_FONT => "Font"
+        SHOWN => "DisplayFormat"
+        SHOWN_FILL => "Interior"
+        ERRORS => "Errors"
+        _ => "Error"
+    }
+}
+
+fn no_cells() -> vba.Fault { vba.Fault.application("No cells were found.") }
+
+/// Whether a formula has references in the form R1C1. Macros may write arrays either way.
+fn has_r1c1(formula: str) -> bool {
+    let upper = std.text.upper(formula)
+    if upper.contains("R[") || upper.contains("C[") { return true }
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => { return true } }
+    for token in tokens { if token.tok is .Reference(_) { return false } }
+    true
+}
+
+/// Members about formulas that fill several cells.
+fn array_get(mut m: vba.Machine<Excel>, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let (fixed, spilled): (Option<sheet_model.Area>, Option<sheet_model.Area>) = (.None, .None)
+    if m.app.book.array_at(id, area.top, area.left)? is .Some(found) { if found.spills { spilled = .Some(found.area) } else { fixed = .Some(found.area) } }
+    match name {
+        "hasarray" | "hasspill" => {
+            let .Some(own) = (if name == "hasarray" { fixed } else { spilled }) else { return .Bool(false) }
+            if own.covers(area) { .Bool(true) } else { .Null }
+        }
+        "currentarray" => cells_value(mut m, id, fixed ?? fail no_cells())?
+        "spillingtorange" => {
+            let own = spilled ?? fail no_cells()
+            if own.top != area.top || own.left != area.left { fail no_cells() }
+            cells_value(mut m, id, own)?
+        }
+        _ => {
+            let own = spilled ?? fail no_cells()
+            cells_value(mut m, id, sheet_model.Area.cell(own.top, own.left))?
+        }
+    }
+}
+
+/// Writes one formula that fills a range.
+fn put_array(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, value: vba.Value) fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let text = text_of(mut m, ask, value)?
+    if !text.starts_with("=") || text.len() < 2 { return write_values(mut m, ask, range, value)? }
+    let formula = text[1..text.len()].clone()
+    if has_r1c1(formula) { formula = from_r1c1(formula, area.top, area.left) }
+    let op = new_op("set")
+    op.text("range", m.app.book.name(m.app.book.ranges.sheet(range)?, area)?)
+    op.text("value", "=$formula")
+    op.truth("array", true)
+    m.app.book.apply(ask, move op.done())?
+}
+
+struct FormulaUse { own: sheet_model.Area, uses: Vec<sheet_model.Area>, is_done: bool = false }
+
+/// The most areas that the formulas of a sheet may name for one question.
+const MAX_USES: u64 = 4_000_000
+
+/// The cells that a range is calculated from, or those calculated from it, on the same sheet.
+fn related(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    m.app.book.calculate()
+    let index = m.app.book.index(id)?
+    let formulas = formula_uses(m.app.book, index)?
+    let is_before = name.ends_with("precedents")
+    let is_direct = name.starts_with("direct")
+    let frontier = m.app.book.ranges.all(range)?
+    let found: Vec<sheet_model.Area> = []
+    let left = formulas.len()
+    while !frontier.is_empty() {
+        vba.charge_steps(mut m, ask, left * frontier.len() / 4 + 1)?
+        let next: Vec<sheet_model.Area> = []
+        for f in mut formulas {
+            if f.is_done { continue }
+            let is_hit = if is_before { touches_any(frontier, f.own) } else { any_touch(f.uses, frontier) }
+            if !is_hit { continue }
+            f.is_done = true
+            left -= 1
+            if is_before { for area in f.uses { next.push(area) } } else { next.push(f.own) }
+        }
+        vba.charge_steps(mut m, ask, next.len() * (found.len() + 1) / 4)?
+        for area in next { add_wider(mut found, area) }
+        frontier = if is_direct { [] } else { next }
+    }
+    if found.is_empty() { fail no_cells() }
+    found.sort_by() { a, b => if a.top != b.top { a.top.cmp(b.top) } else { a.left.cmp(b.left) } }
+    vba.charge_steps(mut m, ask, found.len() * found.len() / 16)?
+    areas_value(mut m, id, joined_areas(found), .Cells)?
+}
+
+fn formula_uses(b: Book, index: u64) -> Vec<FormulaUse> fails { vba.Fault } {
+    let out: Vec<FormulaUse> = []
+    let count: u64 = 0
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, b.moment)
+    let sheet = b.editor.book.sheets[index]
+    for place in sheet.rows.iter() {
+        for cell in sheet.rows.row(place).cells {
+            let .Some(formula) = sheet.rows.formula(cell) else { continue }
+            let key = sheet_formulas.Key.new(index.to_u32(), place.number, cell.column())
+            let uses: Vec<sheet_model.Area> = []
+            for use in calculator.cells_used(b.editor.book, key, formula.to_owned()) { if use.sheet.to_u64() == index { uses.push(use.area) } }
+            count += uses.len() + 1
+            if count > MAX_USES { fail vba.Fault.application("The sheet has too many formulas for this.") }
+            out.push(FormulaUse { own: sheet.rows.array(cell) ?? sheet_model.Area.cell(place.number, cell.column()), uses })
+        }
+    }
+    out
+}
+
+fn touches_any(list: [sheet_model.Area], area: sheet_model.Area) -> bool {
+    for own in list { if own.touches(area) { return true } }
+    false
+}
+
+fn any_touch(a: [sheet_model.Area], b: [sheet_model.Area]) -> bool {
+    for own in a { if touches_any(b, own) { return true } }
+    false
+}
+
+/// Adds an area unless it is inside of another one, and takes away those that are inside of it.
+fn add_wider(mut list: Vec<sheet_model.Area>, area: sheet_model.Area) {
+    for own in list { if own.covers(area) { return } }
+    let kept: Vec<sheet_model.Area> = []
+    for own in list { if !area.covers(own) { kept.push(own) } }
+    kept.push(area)
+    list = kept
+}
+
+/// Puts areas next to each other together, as a list of single cells is easier to read as one.
+fn joined_areas(areas: [sheet_model.Area]) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for area in areas {
+        for a in mut out {
+            let is_below = a.left == area.left && a.right == area.right && area.top >= a.top && area.top <= a.bottom + 1
+            let is_right = a.top == area.top && a.bottom == area.bottom && area.left >= a.left && area.left <= a.right + 1
+            if !is_below && !is_right { continue }
+            a = a.union(area)
+            break
+        } else { out.push(area) }
+    }
+    out
+}
+
+fn letters_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["start", "length"])?
+    let start = long_of(mut m, ask, given[0], 1)?
+    let length = long_of(mut m, ask, given[1], std.i32.MAX)?
+    let most = MOST_LETTERS.to_i32()
+    let span = Span {
+        start: if start < 1 { 1 } else if start > most { MOST_LETTERS } else { start.to_u32() }
+        length: if length < 0 { 0 } else if length > most { MOST_LETTERS } else { length.to_u32() }
+    }
+    new_object(mut m, range_thing(CELL_PART, range, span.detail(LETTERS)))
+}
+
+/// The text of a cell in parts with one look each.
+fn cell_runs(mut m: vba.Machine<Excel>, range: Range) -> Vec<sheet_model.RichRun> fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let .Some(cell) = m.app.book.cell(id, area.top, area.left)? else { return [] }
+    let index = m.app.book.index(id)?
+    if m.app.book.editor.book.sheets[index].rows.extra(cell) is .Some(extra) { if !extra.rich.is_empty() { return extra.rich.clone() } }
+    let text = ""
+    if cell.kind == .Text { text = m.app.book.editor.book.sheets[index].rows.text(cell).to_owned() } else { text = shown_text(mut m.app.book, id, area.top, area.left)? }
+    [sheet_model.RichRun { text }]
+}
+
+fn cell_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, detail: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if name == "parent" { return range_value(mut m, range) }
+    match detail & 255 {
+        LETTERS => letters_get(mut m, ask, range, span_of(detail), name, mut args)?
+        LETTERS_FONT => letters_font(mut m, range, span_of(detail), name)?
+        SHOWN => {
+            match name {
+                "font" => new_object(mut m, range_thing(CELL_PART, range, SHOWN_FONT))
+                "interior" => new_object(mut m, range_thing(CELL_PART, range, SHOWN_FILL))
+                // Conditional formats change nothing else here.
+                _ => range_get(mut m, ask, range, name, mut args)?
+            }
+        }
+        SHOWN_FONT => {
+            let style = shown_style(mut m, ask, range)?
+            trait_value(mut m, font_trait(style.font, name) ?? fail no_member())
+        }
+        SHOWN_FILL => {
+            let style = shown_style(mut m, ask, range)?
+            trait_value(mut m, fill_trait(style.fill, name) ?? fail no_member())
+        }
+        ERRORS => {
+            if !name.is_empty() && name != "item" { fail no_member() }
+            let _ = args.all()
+            new_object(mut m, range_thing(CELL_PART, range, ERROR))
+        }
+        _ => {
+            if name != "ignore" && name != "value" { fail no_member() }
+            .Bool(false)
+        }
+    }
+}
+
+fn letters_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, span: Span, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" | "text" | "caption" | "count" => {
+            let inside = ""
+            let count: u32 = 0
+            let at: u32 = 0
+            for run in cell_runs(mut m, range)? {
+                for c in run.text.chars() {
+                    at += 1
+                    if at < span.start || at - span.start >= span.length { continue }
+                    std.text.push_char(mut inside, c)
+                    count += 1
+                }
+            }
+            if name == "count" { .Long(count.to_i32()) } else { m.heap.text(move inside) }
+        }
+        "font" => new_object(mut m, range_thing(CELL_PART, range, span.detail(LETTERS_FONT)))
+        "delete" => replace_letters(mut m, ask, range, span, "")?
+        "insert" => {
+            let given = args.bind(["string"])?
+            let text = text_of(mut m, ask, given[0])?
+            replace_letters(mut m, ask, range, span, text)?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn letters_font(mut m: vba.Machine<Excel>, range: Range, span: Span, name: str) -> vba.Value fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    let style = m.app.book.editor.book.sheets[index].style_at(area.top, area.left)
+    let base = m.app.book.editor.book.style(style).font.clone()
+    let first = span.start.to_u64() - 1
+    let last = first + span.length.to_u64()
+    let at: u64 = 0
+    let found: Option<Trait> = .None
+    for run in cell_runs(mut m, range)? {
+        let end = at + std.text.char_count(run.text)
+        if end > first && at < last {
+            let own = (if run.font is .Some(font) { font_trait(font, name) } else { font_trait(base, name) }) ?? fail no_member()
+            if found is .Some(known) { if known != own { return .Null } }
+            found = .Some(own)
+        }
+        at = end
+    }
+    if found is .Some(own) { return trait_value(mut m, own) }
+    trait_value(mut m, font_trait(base, name) ?? fail no_member())
+}
+
+fn cell_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, detail: u64, name: str, value: vba.Value) fails { vba.Fault } {
+    match detail & 255 {
+        LETTERS => {
+            if !name.is_empty() && name != "text" && name != "caption" { fail no_member() }
+            let text = text_of(mut m, ask, value)?
+            let _ = replace_letters(mut m, ask, range, span_of(detail), text)?
+        }
+        LETTERS_FONT => {
+            let look = font_look(mut m, ask, name, value)?
+            if !look.is_empty() { look_letters(mut m, ask, range, span_of(detail), look)? }
+        }
+        ERROR => {
+            if name != "ignore" { fail no_member() }
+            let _ = truth_of(mut m, ask, value, false)?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn look_letters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, span: Span, look: [LookPart]) fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let first = sheet_model.Area.cell(area.top, area.left)
+    let is_text = if m.app.book.cell(id, first.top, first.left)? is .Some(cell) { cell.kind == .Text && !cell.has_formula() } else { false }
+    let count: u64 = 0
+    for run in cell_runs(mut m, range)? { count += std.text.char_count(run.text) }
+    let is_all = span.start == 1 && span.length.to_u64() >= count
+    if is_all || !is_text {
+        // Numbers and results have one look for all of their letters.
+        let own = m.app.book.ranges.add_one(id, first, .Cells)?
+        for part in look { sheet_macros.look(mut m, ask, own, part.key, part.value)? }
+        return
+    }
+    if span.start.to_u64() > count || span.length == 0 { return }
+    let op = new_op("format_text")
+    for part in look { op.put(part.key, part.value) }
+    op.text("range", m.app.book.name(id, first)?)
+    op.count("start", span.start.to_u64())
+    op.count("length", std.num.min(span.length.to_u64(), count))
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Puts other letters in the place of some, and keeps the looks of the rest.
+fn replace_letters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, span: Span, new: str) -> vba.Value fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let first = span.start.to_u64() - 1
+    let last = first + span.length.to_u64()
+    let out: Vec<sheet_model.RichRun> = []
+    let at: u64 = 0
+    let is_placed = false
+    for run in cell_runs(mut m, range)? {
+        let text = ""
+        for c in run.text.chars() {
+            if at == first && !is_placed {
+                text.push(new)
+                is_placed = true
+            }
+            if at < first || at >= last { std.text.push_char(mut text, c) }
+            at += 1
+        }
+        out.push(sheet_model.RichRun { text, font: run.font.clone() })
+    }
+    if !is_placed {
+        if out.is_empty() { out.push(sheet_model.RichRun { text: "" }) }
+        let end = out.len() - 1
+        out[end].text.push(new)
+    }
+    let text = ""
+    let has_looks = false
+    for run in out {
+        text.push(run.text)
+        if run.font.is_some() { has_looks = true }
+    }
+    if !has_looks {
+        m.app.book.write(ask, id, area.top, area.left, .Typed(text))?
+        return .Bool(true)
+    }
+    m.app.book.write(ask, id, area.top, area.left, .Text(text))?
+    let start: u32 = 1
+    for run in out {
+        let count = std.text.char_count(run.text).to_u32()
+        if run.font is .Some(font) { if count > 0 { look_letters(mut m, ask, range, Span { start, length: count }, whole_look(font))? } }
+        start += count
+    }
+    .Bool(true)
+}
+
+/// What [[shown_style]] knows from the last cell, for as long as no cell changes.
+struct ShownLooks { looks: sheet_layout.Looks, sheet: u32 = NO_SHEET, stamp: (u64, u64) }
+
+/// The look of the first cell with everything that changes it.
+fn shown_style(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> sheet_model.Style fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    // Conditional formats of the macro are only in the log so far.
+    m.app.book.refresh(ask)?
+    m.app.book.calculate()
+    let index = m.app.book.index(id)?
+    let stamp = m.app.book.stamp()
+    if m.app.shown.sheet != id || m.app.shown.stamp != stamp {
+        let cells: u64 = if m.app.book.editor.book.sheets[index].stored_area() is .Some(a) { a.cells() } else { 0 }
+        vba.charge_steps(mut m, ask, std.num.min(cells, 1_048_576) / 16)?
+        m.app.shown.looks.update(m.app.book.editor.book, index.to_u32(), m.app.book.moment)
+        m.app.shown.sheet = id
+        m.app.shown.stamp = stamp
+    }
+    if m.app.shown.looks.at(m.app.book.editor.book, area.top, area.left) is .Some(own) { return own.style.clone() }
+    m.app.book.editor.book.style(m.app.book.editor.book.sheets[index].style_at(area.top, area.left)).to_owned()
+}
+
+/// Everything about a font, with the keys of the "format_text" operation.
+fn whole_look(font: sheet_model.Font) -> Vec<LookPart> {
+    let script = if font.script == 0 { "none" } else if font.script > 0 { "super" } else { "sub" }
+    let color = if font.color is .Some(own) { hex_text(own) } else { "none" }
+    [
+        LookPart { key: "bold", value: .Bool { value: font.bold } }
+        LookPart { key: "italic", value: .Bool { value: font.italic } }
+        LookPart { key: "underline", value: .Bool { value: font.underline } }
+        LookPart { key: "strike", value: .Bool { value: font.strike } }
+        LookPart { key: "font", value: json_text(font.name) }
+        LookPart { key: "size", value: std.json.Value.from_f64(font.size) }
+        LookPart { key: "script", value: json_text(script) }
+        LookPart { key: "color", value: json_text(color) }
+    ]
+}

@@ -1,0 +1,95 @@
+/// Runs of macros from the file to the operations, and what stays in memory.
+namespace sheet_macros
+
+const RUN_LIMITS: vba.Limits = vba.Limits { steps: 20_000_000, milliseconds: 60_000 }
+
+fn book_with(code: str) -> Vec<u8> fails { sheet_files.Error, office_files.Error, vba_projects.Error } {
+    with_modules(sheet_files.blank_xlsx(["Data", "Other"])?, [("ThisWorkbook", .Document, ""), ("Module1", .Standard, code.clone())])?
+}
+
+test "a message without a title has the name of the workbook" {
+    let bytes = book_with("Sub Main()\nMsgBox \"a\"\nMsgBox \"b\", , \"Own\"\nx = InputBox(\"c\")\nEnd Sub")?
+    for (file, title) in [("Orders.xlsm", "Orders.xlsm"), ("", "Message")] {
+        let titles: Vec<str> = []
+        let _ = run_macro(bytes.clone(), file, "Main", { (r: vba.Request) -> vba.Reply => match r {
+            .Now => .Date(46_000.5)
+            .IsStopped => .Bool(false)
+            .Elapsed => .Count(0)
+            .Message(message) => { titles.push(message.title.clone()); .Button(.Some(message.default)) }
+            .Question(question) => { titles.push(question.title.clone()); .Text(.Some("")) }
+            _ => .Done
+        } }, RUN_LIMITS, 7)?
+        assert std.text.join(titles, "|") == "$title|Own|$title"
+    }
+}
+
+test "a person can stop a macro that ignores errors" {
+    let bytes = book_with("Sub Main()\nOn Error Resume Next\nDo\nCells(1, 1).Value = Cells(1, 1).Value + 1\nCells(0, 0).Value = 1\nLoop\nEnd Sub")?
+    let asked: u64 = 0
+    let done = try run_macro(move bytes, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => { asked += 1; .Bool(asked > 20) }
+        .Elapsed => .Count(0)
+        _ => .Done
+    } }, vba.PERSON, 7)
+    let .Err(fault) = done else { assert false; return }
+    assert fault.kind == .Stopped
+}
+
+/// Runs code, and gives the machine as it is afterwards.
+fn machine_after(code: str) -> vba.Machine<Excel> fails { vba.Fault, sheet_files.Error } {
+    let heard = Heard {}
+    let program = code_of([("ThisWorkbook", .Document, ""), ("Module1", .Standard, code.clone())])
+    let bytes = sheet_files.blank_xlsx(["Data", "Other"])?
+    let m = program.start(move bytes, "Test.xlsm", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)?
+    vba.begin(mut m) { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }?
+    let work = try { let _ = run_task(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, program.macros, .Run("Main"))? }
+    vba.finish(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move work)?
+    m
+}
+
+/// The ranges that something still holds.
+fn held(m: vba.Machine<Excel>) -> u64 {
+    let out: u64 = 0
+    for slot in m.app.book.ranges.slots { if slot.holders > 0 { out += 1 } }
+    out
+}
+
+test "ranges that nobody holds are forgotten" {
+    let used = machine_after("Sub Main()\nDim i As Long, r As Range\nFor i = 1 To 5000\nSet r = Range(\"A1:B2\").Offset(i, 0)\nr.Cells(1, 1).Value = r.Row\nNext\nEnd Sub")?
+    assert held(used) == 0
+    assert used.app.book.ranges.slots.len() < 20
+    // What a module holds stays, also in a list, and until it lets go.
+    let kept = machine_after("Dim a As Range, c As Collection\nSub Main()\nDim i As Long\nSet c = New Collection\nSet a = Range(\"C5\")\nFor i = 1 To 50\nc.Add Union(Cells(i, 1), Cells(i * 2, 3))\nNext\nEnd Sub")?
+    assert held(kept) == 51
+    let gone = machine_after("Dim a As Range, c As Collection\nSub Main()\nDim i As Long\nSet c = New Collection\nSet a = Range(\"C5\")\nFor i = 1 To 50\nc.Add Cells(i, 1)\nNext\nSet a = Nothing\nSet c = Nothing\nEnd Sub")?
+    assert held(gone) == 0
+}
+
+fn quiet_answer(r: vba.Request) -> vba.Reply {
+    match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => .Count(0)
+        .Exchange(_, _) => .Text(.None)
+        _ => .Done
+    }
+}
+
+fn task(bytes: Vec<u8>, name: str) -> Task { Task { bytes: bytes.clone(), file_name: "Test.xlsm", sheet: "Data", what: .Run(name.clone()) } }
+
+fn saved_value(move bytes: Vec<u8>, at: str) -> str fails { sheet_edit.Error } { cells_in(move bytes)?.get_cloned(at) ?? "" }
+
+test "a session goes on after a macro that failed" {
+    let bytes = book_with("Dim n As Long, r As Range\nSub First()\nSet r = Range(\"A2\")\nn = n + 1\nr.Value = n\nEnd Sub\nSub Wrong()\nn = n + 1\nRange(\"A2\").Value = 99\nErr.Raise 5\nEnd Sub\nSub Again()\nr.Offset(1).Value = r.Value + n\nEnd Sub")?
+    let s = new_session(false, RUN_LIMITS, 7)
+    let first = s.perform({ r => quiet_answer(r) }, task(bytes, "First")).result?
+    let after = with_ops(bytes.clone(), json_list(first.ops))?
+    assert saved_value(after.clone(), "Data!A2")? == "1"
+    assert s.perform({ r => quiet_answer(r) }, task(after, "Wrong")).result.is_err()
+    // What it wrote is gone with it. The variables of the modules stay, as in Rust: only `End` resets them.
+    let again = s.perform({ r => quiet_answer(r) }, task(after, "First")).result?
+    let last = with_ops(move after, json_list(again.ops))?
+    let end = s.perform({ r => quiet_answer(r) }, task(last, "Again")).result?
+    assert saved_value(with_ops(move last, json_list(end.ops))?, "Data!A3")? == "6"
+}

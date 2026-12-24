@@ -1,0 +1,221 @@
+/// The window: what part of the sheet it shows and how.
+namespace sheet_macros
+
+/// The views of a window by their number in Excel, for the operation and in the file.
+const VIEWS: [str; 3] = ["normal", "page_breaks", "page_layout"]
+const FILE_VIEWS: [str; 3] = ["normal", "pageBreakPreview", "pageLayout"]
+
+/// The place and size of a usual window, in points, which macros use to place forms.
+fn window_size(name: str) -> f64 {
+    match name {
+        "width" | "usablewidth" => 1000.0
+        "height" | "usableheight" => 600.0
+        _ => 0.0
+    }
+}
+
+/// Adds a setting to the last operation when that is of the same kind and about the same sheet. Recorded macros set many of
+/// them in a row.
+fn set_on_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, kind: str, sheet: u32, key: str, value: std.json.Value) fails { vba.Fault } {
+    let name = m.app.book.sheet_name(sheet)?
+    if m.app.book.last_logged() is .Some(at) {
+        if field_is(m.app.book.log[at], "op", kind) && field_is(m.app.book.log[at], "sheet", name) {
+            m.app.book.revise_field(ask, at, key, value)?
+            return
+        }
+    }
+    let op = new_op(kind)
+    op.text("sheet", name)
+    op.put(key, value)
+    let _ = m.app.book.note(move op.done())?
+}
+
+/// The first cell that shows, or the first one that scrolls when others stay in place.
+fn corner(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> CellAt fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let index = m.app.book.index(m.app.active)?
+    let sheet = m.app.book.editor.book.sheets[index]
+    CellAt { row: std.num.max(sheet.view.top, sheet.frozen_rows), col: std.num.max(sheet.view.left, sheet.frozen_cols) }
+}
+
+fn scroll_to(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, row: u32, col: u32) fails { vba.Fault } {
+    let cell = sheet_model.cell_name(std.num.min(row, sheet_model.MAX_ROWS - 1), std.num.min(col, sheet_model.MAX_COLS - 1))
+    set_on_sheet(mut m, ask, "sheet_view", m.app.active, "corner", json_text(cell))?
+}
+
+/// Moves what the window shows. A large step is about what fits on a screen.
+fn scroll(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rows: i64, cols: i64, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["down", "up", "toright", "toleft"])?
+    let by: Vec<i64> = []
+    for value in given { by.push(long_of(mut m, ask, value, 0)?.to_i64()) }
+    let at = corner(mut m, ask)?
+    let row = scrolled(at.row, (by[0] - by[1]) * rows, sheet_model.MAX_ROWS)
+    let col = scrolled(at.col, (by[2] - by[3]) * cols, sheet_model.MAX_COLS)
+    scroll_to(mut m, ask, row, col)?
+    .Empty
+}
+
+fn scrolled(at: u32, by: i64, limit: u32) -> u32 { std.num.clamp(at.to_i64() + by, 0, limit.to_i64() - 1).to_u32() }
+
+fn window_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let active = m.app.active
+    let index = m.app.book.index(active)?
+    match name {
+        "displaygridlines" => .Bool(!m.app.book.editor.book.sheets[index].hide_gridlines)
+        "displayheadings" => .Bool(!m.app.book.editor.book.sheets[index].view.hide_headings)
+        "displayzeros" => .Bool(!m.app.book.editor.book.sheets[index].view.hide_zeros)
+        "displayformulas" => .Bool(m.app.book.editor.book.sheets[index].view.show_formulas)
+        "displayworkbooktabs" | "displayoutline" | "displayhorizontalscrollbar" | "displayverticalscrollbar" | "visible" => .Bool(true)
+        "freezepanes" | "split" => .Bool(m.app.book.editor.book.sheets[index].frozen_rows != 0 || m.app.book.editor.book.sheets[index].frozen_cols != 0)
+        "splitrow" => setting_value(mut m, name) ?? .Long(m.app.book.editor.book.sheets[index].frozen_rows.to_i32())
+        "splitcolumn" => setting_value(mut m, name) ?? .Long(m.app.book.editor.book.sheets[index].frozen_cols.to_i32())
+        "scrollrow" => .Long(corner(mut m, ask)?.row.to_i32() + 1)
+        "scrollcolumn" => .Long(corner(mut m, ask)?.col.to_i32() + 1)
+        "zoom" => .Long((m.app.book.editor.book.sheets[index].view.zoom ?? 100).to_i32())
+        "view" => {
+            let own = m.app.book.editor.book.sheets[index].view.mode ?? ""
+            for i in 0..FILE_VIEWS.len() { if FILE_VIEWS[i] == own { return .Long(i.to_i32() + 1) } }
+            .Long(1)
+        }
+        "windowstate" => .Long(-4143)
+        "count" | "index" | "windownumber" | "type" => .Long(1)
+        "" | "item" => {
+            let _ = args.all()
+            new_object(mut m, thing(WINDOW))
+        }
+        "left" | "top" | "width" | "height" | "usablewidth" | "usableheight" => .Double(window_size(name))
+        "tabratio" => .Double(0.6)
+        "panes" => {
+            if args.is_empty() { return new_object(mut m, thing(PANES)) }
+            panes_get(mut m, ask, "item", mut args)?
+        }
+        "activepane" => new_object(mut m, thing(PANES))
+        "activesheet" => sheet_value(mut m, active)
+        "activecell" | "selection" | "activechart" => application_get(mut m, ask, name, mut args)?
+        "rangeselection" => {
+            let range = m.app.selection()?
+            range_value(mut m, range)
+        }
+        "visiblerange" => {
+            // About what fits into a window of the usual size.
+            let at = corner(mut m, ask)?
+            let last_row = std.num.min(at.row + 29, sheet_model.MAX_ROWS - 1)
+            let last_col = std.num.min(at.col + 14, sheet_model.MAX_COLS - 1)
+            cells_value(mut m, active, sheet_model.Area.new(at.row, at.col, last_row, last_col))?
+        }
+        "selectedsheets" => chosen_sheets(mut m)?
+        "caption" => new_text(mut m, m.app.file_name)
+        "smallscroll" => scroll(mut m, ask, 1, 1, mut args)?
+        "largescroll" => scroll(mut m, ask, 30, 15, mut args)?
+        "scrollintoview" | "activate" | "activatenext" | "activateprevious" | "scrollworkbooktabs" => {
+            let _ = args.all()
+            .Empty
+        }
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        "close" => { fail vba.refuse(mut m, "close workbooks (Window.Close)") }
+        "newwindow" => { fail vba.refuse(mut m, "open other windows (Window.NewWindow)") }
+        "printout" | "printpreview" => { fail vba.refuse(mut m, "print (Window.PrintOut)") }
+        _ => { fail no_member() }
+    }
+}
+
+fn window_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) fails { vba.Fault } {
+    let active = m.app.active
+    let sheet = m.app.book.sheet_name(active)?
+    let shown = match name {
+        "displaygridlines" => "gridlines"
+        "displayheadings" => "headings"
+        "displayzeros" => "zeros"
+        "displayformulas" => "formulas"
+        "displayworkbooktabs" => "tabs"
+        _ => ""
+    }
+    if !shown.is_empty() {
+        let is_shown = truth_of(mut m, ask, value, true)?
+        set_on_sheet(mut m, ask, "sheet_view", active, shown, .Bool { value: is_shown })?
+        return
+    }
+    match name {
+        "zoom" => {
+            let own = vba.plain(mut m, ask, value)?
+            // True fits the selection, which depends on the size of the window.
+            if own is .Bool(_) { return }
+            let zoom = vba.to_long(m.heap, own)?
+            if zoom < 10 || zoom > 400 { fail vba.Fault.application("Zoom is between 10 and 400 percent.") }
+            set_on_sheet(mut m, ask, "sheet_view", active, "zoom", std.json.Value.from_i64(zoom.to_i64()))?
+        }
+        "view" => {
+            let at = long_of(mut m, ask, value, 1)?
+            if at < 1 || at > 3 { fail vba.Fault.new(5) }
+            set_on_sheet(mut m, ask, "sheet_view", active, "mode", json_text(VIEWS[at.to_u64() - 1]))?
+        }
+        "scrollrow" | "scrollcolumn" => {
+            let at = long_of(mut m, ask, value, 1)?
+            if at < 1 { fail vba.Fault.new(1004) }
+            let old = corner(mut m, ask)?
+            let new = at.to_u32() - 1
+            if name == "scrollrow" { scroll_to(mut m, ask, new, old.col)? } else { scroll_to(mut m, ask, old.row, new)? }
+        }
+        "splitrow" | "splitcolumn" => {
+            let count = std.num.max(long_of(mut m, ask, value, 0)?, 0)
+            m.app.set(m.heap, name, .Long(count))?
+        }
+        "freezepanes" => {
+            let is_frozen = truth_of(mut m, ask, value, false)?
+            let rows = m.app.take_split("splitrow")
+            let cols = m.app.take_split("splitcolumn")
+            if rows == 0 && cols == 0 {
+                // Without a split, everything above and before the cell stays.
+                let first = m.app.book.ranges.first(m.app.selection()?)?
+                rows = first.top
+                cols = first.left
+            }
+            let op = new_op("freeze")
+            op.text("sheet", sheet)
+            op.count("rows", if is_frozen { rows.to_u64() } else { 0 })
+            op.count("columns", if is_frozen { cols.to_u64() } else { 0 })
+            m.app.book.apply(ask, move op.done())?
+        }
+        "split" => {
+            // A split that stays in place is all that there is.
+            if truth_of(mut m, ask, value, false)? { return }
+            m.app.unset("splitrow")
+            m.app.unset("splitcolumn")
+        }
+        "windowstate" | "width" | "height" | "left" | "top" | "caption" | "tabratio" | "visible" | "enableresize" | "displayoutline" | "displayrulers"
+        | "displayhorizontalscrollbar" | "displayverticalscrollbar" | "displaywhitespace" | "autofilterdategrouping" | "displayrighttoleft" => {}
+        _ => { fail no_member() }
+    }
+}
+
+/// The rows or columns of a split that was asked for, which is used only once.
+fn Excel.take_split(mut e: Excel, name: str) -> u32 {
+    let own = e.setting(name)
+    e.unset(name)
+    if own is .Some(value) { if value is .Long(count) { return count.to_u32() } }
+    0
+}
+
+/// A window that is not split has one pane, which is the window itself.
+fn panes_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(1)
+        "" | "item" => {
+            let _ = args.all()
+            new_object(mut m, thing(PANES))
+        }
+        "scrollrow" | "scrollcolumn" | "visiblerange" | "smallscroll" | "largescroll" | "activate" | "index" => window_get(mut m, ask, name, mut args)?
+        "parent" => new_object(mut m, thing(WINDOW))
+        _ => { fail no_member() }
+    }
+}
+
+/// The sheets that are selected together, or the one that is shown.
+fn chosen_sheets(mut m: vba.Machine<Excel>) -> vba.Value fails { vba.Fault } {
+    let out: Vec<u32> = []
+    // The order of the tabs counts, not the one in which they were selected.
+    for id in m.app.book.ids { if m.app.chosen_sheets.contains(id) { out.push(id) } }
+    if !out.contains(m.app.active) { out = [m.app.active] }
+    sheets_value(mut m, out)?
+}

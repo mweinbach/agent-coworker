@@ -1,0 +1,212 @@
+/// References in the form R1C1, which name cells by their distance from the formula.
+namespace sheet_macros
+
+/// Writes a formula with R1C1 references, as seen from a cell.
+fn to_r1c1(formula: str, row: u32, col: u32) -> str {
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => { return formula.clone() } }
+    let out = ""
+    for token in tokens {
+        let .Reference(reference) = token.tok else {
+            out.push(token.raw(formula))
+            continue
+        }
+        push_sheet_of(mut out, token.raw(formula))
+        push_r1c1(mut out, reference.first, row, col)
+        if reference.last is .Some(last) {
+            out.push(":")
+            push_r1c1(mut out, last, row, col)
+        }
+    }
+    out
+}
+
+/// The sheet before a reference with its exclamation mark, if it has one.
+fn push_sheet_of(mut out: str, raw: str) {
+    for i in 0..raw.len() {
+        let at = raw.len() - 1 - i
+        if raw.byte(at) == '!' {
+            out.push(raw[0..at + 1])
+            return
+        }
+    }
+}
+
+fn push_r1c1(mut out: str, c: sheet_formulas.Corner, row: u32, col: u32) {
+    if c.row is .Some(own) { push_distance(mut out, "R", own, c.row_fixed, row) }
+    if c.col is .Some(own) { push_distance(mut out, "C", own, c.col_fixed, col) }
+}
+
+fn push_distance(mut out: str, letter: str, value: u32, is_fixed: bool, own: u32) {
+    out.push(letter)
+    if is_fixed {
+        out.push("${value + 1}")
+    } else if value != own {
+        out.push("[${value.to_i64() - own.to_i64()}]")
+    }
+}
+
+/// A cell by its row and column.
+@derive(Copy, Eq, Show, Default)
+struct CellAt { row: u32 = 0, col: u32 = 0 }
+
+/// Writes a formula for a cell whose rows were turned into columns. What was a row below it is then a column beside it, and
+/// cells with a fixed row and column stay the same.
+fn turned(formula: str, from: CellAt, to: CellAt) -> str {
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => { return formula.clone() } }
+    let out = ""
+    for token in tokens {
+        let .Reference(reference) = token.tok else {
+            out.push(token.raw(formula))
+            continue
+        }
+        push_sheet_of(mut out, token.raw(formula))
+        let new = turned_reference(reference, from, to)
+        if new is .Some(r) { r.push(mut out) } else { out.push(sheet_formulas.LOST) }
+    }
+    out
+}
+
+fn turned_reference(r: sheet_formulas.Reference, from: CellAt, to: CellAt) -> Option<sheet_formulas.Reference> {
+    let .Some(first) = turned_corner(r.first, from, to) else { return .None }
+    let out = sheet_formulas.Reference { first }
+    if r.last is .Some(own) {
+        let .Some(last) = turned_corner(own, from, to) else { return .None }
+        out.last = .Some(last)
+    }
+    .Some(out)
+}
+
+fn turned_corner(c: sheet_formulas.Corner, from: CellAt, to: CellAt) -> Option<sheet_formulas.Corner> {
+    if c.row_fixed && c.col_fixed { return .Some(c) }
+    let out = sheet_formulas.Corner { row_fixed: c.col_fixed, col_fixed: c.row_fixed }
+    if c.col is .Some(col) {
+        let new = if c.col_fixed { col.to_i64() } else { col.to_i64() - from.col.to_i64() + to.row.to_i64() }
+        if new < 0 || new >= sheet_model.MAX_ROWS.to_i64() { return .None }
+        out.row = .Some(new.to_u32())
+    }
+    if c.row is .Some(row) {
+        let new = if c.row_fixed { row.to_i64() } else { row.to_i64() - from.row.to_i64() + to.col.to_i64() }
+        if new < 0 || new >= sheet_model.MAX_COLS.to_i64() { return .None }
+        out.col = .Some(new.to_u32())
+    }
+    .Some(out)
+}
+
+/// Reads a formula with R1C1 references and writes it for a cell in the usual form.
+fn from_r1c1(formula: str, row: u32, col: u32) -> str {
+    let out = ""
+    let at: u64 = 0
+    let before = std.text.Char(' ')
+    while at < formula.len() {
+        let c = std.text.decode_char(formula, at)
+        // Text and quoted sheet names stay as they are.
+        if c.c == '"' || c.c == '\'' {
+            let end = at + 1
+            while end < formula.len() && formula.byte(end).to_u32() != c.c { end += 1 }
+            end = std.num.min(end + 1, formula.len())
+            out.push(formula[at..end])
+            at = end
+            before = c.c
+            continue
+        }
+        if !is_word_char(before) && before != '\\' {
+            if read_r1c1(formula, at, row, col) is .Some(found) {
+                found.reference.push(mut out)
+                at = found.end
+                before = std.text.Char('A')
+                continue
+            }
+        }
+        out.push(formula[at..at + c.len])
+        before = c.c
+        at += c.len
+    }
+    out
+}
+
+fn is_word_char(c: std.text.Char) -> bool {
+    if c == '_' || c == '.' { return true }
+    if c < 128 { return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') }
+    std.text.is_alphanumeric(c)
+}
+
+@derive(Copy)
+struct FoundReference { reference: sheet_formulas.Reference, end: u64 }
+
+/// Reads an area such as `R1C1:R[2]C`. Rows or columns on their own are whole ones.
+fn read_r1c1(text: str, start: u64, row: u32, col: u32) -> Option<FoundReference> {
+    let .Some(first) = read_r1c1_corner(text, start, row, col) else { return .None }
+    let out = FoundReference { reference: sheet_formulas.Reference { first: first.corner }, end: first.end }
+    if first.end < text.len() && text.byte(first.end) == ':' {
+        if read_r1c1_corner(text, first.end + 1, row, col) is .Some(last) {
+            out.reference.last = .Some(last.corner)
+            out.end = last.end
+            return .Some(out)
+        }
+    }
+    if first.corner.row.is_none() || first.corner.col.is_none() { out.reference.last = .Some(first.corner) }
+    .Some(out)
+}
+
+@derive(Copy)
+struct FoundCorner { corner: sheet_formulas.Corner, end: u64 }
+
+@derive(Copy)
+struct FoundPart { value: u32, is_fixed: bool, end: u64 }
+
+fn read_r1c1_corner(text: str, start: u64, row: u32, col: u32) -> Option<FoundCorner> {
+    let out = FoundCorner { corner: sheet_formulas.Corner {}, end: start }
+    if read_r1c1_part(text, start, 'r', row, sheet_model.MAX_ROWS) is .Some(part) {
+        out.corner.row = .Some(part.value)
+        out.corner.row_fixed = part.is_fixed
+        out.end = part.end
+    }
+    if read_r1c1_part(text, out.end, 'c', col, sheet_model.MAX_COLS) is .Some(part) {
+        out.corner.col = .Some(part.value)
+        out.corner.col_fixed = part.is_fixed
+        out.end = part.end
+    }
+    if out.end == start { return .None }
+    // A longer word, such as ROUND or COUNT, or the name of a function is not a reference.
+    if out.end < text.len() {
+        let next = std.text.decode_char(text, out.end).c
+        if is_word_char(next) || next == '(' || next == '!' || next == '[' { return .None }
+    }
+    .Some(out)
+}
+
+/// The most digits of a number that can still be in a sheet, with room for the distance.
+const MAX_DIGITS: u64 = 9
+
+fn read_r1c1_part(text: str, start: u64, letter: u8, own: u32, limit: u32) -> Option<FoundPart> {
+    if start >= text.len() || (text.byte(start) | 0x20) != letter { return .None }
+    let at = start + 1
+    let value = own.to_i64()
+    let is_fixed = false
+    if at < text.len() && text.byte(at) == '[' {
+        let end = at + 1
+        while end < text.len() && text.byte(end) != ']' { end += 1 }
+        if end == text.len() { return .None }
+        let inner = text[at + 1..end].trim()
+        if inner.len() > MAX_DIGITS + 1 { return .None }
+        let distance = std.num.parse_i64(inner) catch {
+            std.Malformed { .. } => { return .None }
+            std.Overflow { .. } => { return .None }
+        }
+        value += distance
+        at = end + 1
+    } else {
+        let end = at
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        if end > at {
+            if end - at > MAX_DIGITS { return .None }
+            let number: i64 = 0
+            for i in at..end { number = number * 10 + (text.byte(i) - '0').to_i64() }
+            value = number - 1
+            is_fixed = true
+            at = end
+        }
+    }
+    if value < 0 || value >= limit.to_i64() { return .None }
+    .Some(FoundPart { value: value.to_u32(), is_fixed, end: at })
+}

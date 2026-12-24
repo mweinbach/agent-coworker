@@ -1,0 +1,885 @@
+/// What a range tells about itself: its place, its values, and the ranges around it. Also what a macro gives it.
+namespace sheet_macros
+
+const LEFT: i32 = -4159
+const RIGHT: i32 = -4161
+const UP: i32 = -4162
+const DOWN: i32 = -4121
+/// Cells that are looked at to tell whether all of them look the same.
+const MAX_SAME: u64 = 20_000
+/// Days between the two ways to count dates.
+const DAYS_1904: f64 = 1462.0
+/// The bytes of a value in an array.
+const ARRAY_VALUE_BYTES: u64 = 16
+const TOO_MANY_CELLS: str = "The range has too many cells to read at once."
+
+/// Which parts of an address get a `$`.
+@derive(Copy)
+struct Fixed { rows: bool = true, cols: bool = true }
+
+fn Fixed.row(f: Fixed, row: u32) -> str { if f.rows { "$$${row + 1}" } else { "${row + 1}" } }
+
+fn Fixed.col(f: Fixed, col: u32) -> str { if f.cols { "$$${sheet_model.col_name(col)}" } else { sheet_model.col_name(col) } }
+
+/// An address such as `$A$1:$B$2`.
+fn address_text(area: sheet_model.Area, f: Fixed) -> str {
+    if area.is_all_cols() { return "${f.row(area.top)}:${f.row(area.bottom)}" }
+    if area.is_all_rows() { return "${f.col(area.left)}:${f.col(area.right)}" }
+    let first = "${f.col(area.left)}${f.row(area.top)}"
+    if area.is_cell() { return first }
+    "$first:${f.col(area.right)}${f.row(area.bottom)}"
+}
+
+fn whole_rows(area: sheet_model.Area) -> sheet_model.Area { sheet_model.Area.new(area.top, 0, area.bottom, sheet_model.MAX_COLS - 1) }
+
+fn whole_columns(area: sheet_model.Area) -> sheet_model.Area { sheet_model.Area.new(0, area.left, sheet_model.MAX_ROWS - 1, area.right) }
+
+fn outside() -> vba.Fault { vba.Fault.application("The range would be outside of the sheet.") }
+
+fn shifted(v: u32, by: i64, limit: u32) -> u32 fails { vba.Fault } {
+    let new = v.to_i64() + by
+    if new < 0 || new >= limit.to_i64() { fail outside() }
+    new.to_u32()
+}
+
+fn moved(area: sheet_model.Area, rows: i64, cols: i64) -> sheet_model.Area fails { vba.Fault } {
+    sheet_model.Area {
+        top: shifted(area.top, rows, sheet_model.MAX_ROWS)?
+        bottom: shifted(area.bottom, rows, sheet_model.MAX_ROWS)?
+        left: shifted(area.left, cols, sheet_model.MAX_COLS)?
+        right: shifted(area.right, cols, sheet_model.MAX_COLS)?
+    }
+}
+
+/// The place of the sheet of a range among the sheets.
+fn index_of(m: vba.Machine<Excel>, range: Range) -> u64 fails { vba.Fault } { m.app.book.index(m.app.book.ranges.sheet(range)?)? }
+
+fn range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" => {
+            if !args.is_empty() { return range_item(mut m, ask, range, mut args)? }
+            return range_values(mut m, ask, range, true)?
+        }
+        "value" => { return range_values(mut m, ask, range, true)? }
+        "value2" => { return range_values(mut m, ask, range, false)? }
+        "cells" => {
+            if args.is_empty() { return areas_value(mut m, m.app.book.ranges.sheet(range)?, m.app.book.ranges.all(range)?, .Cells)? }
+            return cell_item(mut m, ask, range, mut args)?
+        }
+        "item" | "_default" => { return range_item(mut m, ask, range, mut args)? }
+        "offset" => {
+            let given = args.bind(["rowoffset", "columnoffset"])?
+            let rows = long_of(mut m, ask, given[0], 0)?.to_i64()
+            let cols = long_of(mut m, ask, given[1], 0)?.to_i64()
+            let areas = m.app.book.ranges.all(range)?
+            for area in mut areas { area = moved(area, rows, cols)? }
+            return areas_value(mut m, m.app.book.ranges.sheet(range)?, areas, m.app.book.ranges.by(range))?
+        }
+        "font" => { return new_object(mut m, range_thing(FONT, range, 0)) }
+        "interior" => { return new_object(mut m, range_thing(INTERIOR, range, 0)) }
+        "borders" => {
+            if args.is_empty() { return new_object(mut m, range_thing(BORDERS, range, 0)) }
+            let given = args.bind(["index"])?
+            let side = long_of(mut m, ask, given[0], 0)?
+            return new_object(mut m, range_thing(BORDERS, range, side_detail(.Some(side))))
+        }
+        _ => {}
+    }
+    if place_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if size_get(mut m, range, name)? is .Some(found) { return found }
+    if look_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if sheet_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if drawing_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if pivot_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    range_do(mut m, ask, range, name, mut args)?
+}
+
+/// Members about where the cells are, and ranges next to them.
+fn place_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "row" => .Some(.Long((m.app.book.ranges.first(range)?.top + 1).to_i32()))
+        "column" => .Some(.Long((m.app.book.ranges.first(range)?.left + 1).to_i32()))
+        "count" | "countlarge" => {
+            let count = m.app.book.ranges.size(range)?
+            if count <= std.i32.MAX.to_u64() { return .Some(.Long(count.to_i32())) }
+            if name == "count" { fail vba.Fault.new(6) }
+            .Some(.LongLong(count.to_i64()))
+        }
+        "address" | "addresslocal" => .Some(address_of(mut m, ask, range, mut args)?)
+        "worksheet" | "parent" => .Some(sheet_value(mut m, m.app.book.ranges.sheet(range)?))
+        "areas" => .Some(new_object(mut m, range_thing(AREAS, range, 0)))
+        "rows" => .Some(range_lines(mut m, ask, range, .Rows, mut args)?)
+        "columns" => .Some(range_lines(mut m, ask, range, .Columns, mut args)?)
+        "range" => {
+            let given = args.bind(["cell1", "cell2"])?
+            .Some(inner_range(mut m, ask, range, given[0], given[1])?)
+        }
+        "resize" => {
+            let given = args.bind(["rowsize", "columnsize"])?
+            let area = m.app.book.ranges.first(range)?
+            let rows = long_of(mut m, ask, given[0], area.rows().to_i32())?
+            let cols = long_of(mut m, ask, given[1], area.cols().to_i32())?
+            if rows < 1 || cols < 1 { fail vba.Fault.application("A range needs at least one row and one column.") }
+            area.bottom = shifted(area.top, rows.to_i64() - 1, sheet_model.MAX_ROWS)?
+            area.right = shifted(area.left, cols.to_i64() - 1, sheet_model.MAX_COLS)?
+            .Some(cells_value(mut m, m.app.book.ranges.sheet(range)?, area)?)
+        }
+        "end" => {
+            let given = args.bind(["direction"])?
+            let direction = long_of(mut m, ask, given[0], 0)?
+            let area = m.app.book.ranges.first(range)?
+            let index = index_of(m, range)?
+            let found = end_of(m.app.book.editor.book.sheets[index], CellAt { row: area.top, col: area.left }, direction)?
+            .Some(cells_value(mut m, m.app.book.ranges.sheet(range)?, sheet_model.Area.cell(found.row, found.col))?)
+        }
+        "currentregion" => {
+            let index = index_of(m, range)?
+            let area = region_of(mut m, ask, index, m.app.book.ranges.first(range)?)?
+            vba.charge_steps(mut m, ask, std.num.min(area.cells(), 1_000_000) / 16)?
+            .Some(cells_value(mut m, m.app.book.ranges.sheet(range)?, area)?)
+        }
+        "entirerow" | "entirecolumn" => {
+            let is_rows = name == "entirerow"
+            let areas = m.app.book.ranges.all(range)?
+            for area in mut areas { area = if is_rows { whole_rows(area) } else { whole_columns(area) } }
+            .Some(areas_value(mut m, m.app.book.ranges.sheet(range)?, areas, if is_rows { .Rows } else { .Columns })?)
+        }
+        "next" | "previous" => {
+            let first = m.app.book.ranges.first(range)?
+            let area = moved(sheet_model.Area.cell(first.top, first.left), 0, if name == "next" { 1 } else { -1 })?
+            .Some(cells_value(mut m, m.app.book.ranges.sheet(range)?, area)?)
+        }
+        "mergecells" => {
+            let area = m.app.book.ranges.first(range)?
+            let (inside, touches) = (false, false)
+            for own in m.app.book.editor.book.sheets[index_of(m, range)?].merges {
+                if own.covers(area) { inside = true }
+                if own.touches(area) { touches = true }
+            }
+            .Some(if touches && !inside { .Null } else { .Bool(inside) })
+        }
+        "mergearea" => {
+            let area = m.app.book.ranges.first(range)?
+            let merged = m.app.book.editor.book.sheets[index_of(m, range)?].merge_at(area.top, area.left)
+            .Some(cells_value(mut m, m.app.book.ranges.sheet(range)?, merged ?? sheet_model.Area.cell(area.top, area.left))?)
+        }
+        "hasarray" | "hasspill" | "currentarray" | "spillingtorange" | "spillparent" => .Some(array_get(mut m, range, name)?)
+        "precedents" | "directprecedents" | "dependents" | "directdependents" => .Some(related(mut m, ask, range, name)?)
+        "name" => {
+            let own = full_address(m, range)?
+            m.app.book.refresh_for_names(ask)?
+            let found: Option<(str, u32)> = .None
+            for n in m.app.book.editor.book.names {
+                if found.is_some() || n.name.starts_with("_xlnm.") || n.formula != own { continue }
+                found = .Some((n.name.clone(), if n.sheet is .Some(at) { m.app.book.ids[at.to_u64()] } else { NO_SHEET }))
+            }
+            let .Some((defined, sheet)) = found else { fail vba.Fault.application("The range has no name.") }
+            .Some(name_value(mut m, defined, sheet)?)
+        }
+        "id" => {
+            let key = id_key(m, range)?
+            .Some(setting_value(mut m, key) ?? new_text(mut m, ""))
+        }
+        _ => .None
+    }
+}
+
+/// How large the cells are.
+fn size_get(mut m: vba.Machine<Excel>, range: Range, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "hidden" | "columnwidth" | "rowheight" | "left" | "top" | "width" | "height" => {}
+        _ => { return .None }
+    }
+    let area = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    .Some(size_of(m.app.book.editor.book.sheets[index], area, name))
+}
+
+fn size_of(sheet: sheet_model.Sheet, area: sheet_model.Area, name: str) -> vba.Value {
+    match name {
+        "hidden" => {
+            if area.is_all_rows() { return .Bool(if sheet.column(area.left) is .Some(c) { c.hidden } else { false }) }
+            .Bool(if sheet.rows.get(area.top) is .Some(r) { r.hidden } else { false })
+        }
+        "columnwidth" => {
+            let first = shown_width(sheet, area.left)
+            for col in area.left..std.num.min(area.right + 1, area.left + 1000) { if shown_width(sheet, col) != first { return .Null } }
+            .Double(std.f64.round(first * 100.0) / 100.0)
+        }
+        "rowheight" => {
+            let first = row_height(sheet, area.top)
+            // Rows that the file doesn't know are all as high as each other.
+            let last = std.num.min(area.bottom, area.top + 9_999)
+            let known: u32 = 0
+            for place in sheet.rows.range(area.top, last) {
+                if row_height(sheet, place.number) != first { return .Null }
+                known += 1
+            }
+            if known < last - area.top + 1 && usual_height(sheet) != first { return .Null }
+            .Double(first)
+        }
+        "left" => .Double(columns_size(sheet, 0, area.left))
+        "width" => .Double(columns_size(sheet, area.left, area.right + 1))
+        "top" => .Double(rows_size(sheet, 0, area.top))
+        _ => .Double(rows_size(sheet, area.top, area.bottom + 1))
+    }
+}
+
+/// The width of a column in characters as people see it. The file counts the space around the text, which people do not.
+fn shown_width(sheet: sheet_model.Sheet, col: u32) -> f64 {
+    let width = sheet.default_col_width ?? 9.140625
+    if sheet.column(col) is .Some(own) { if own.width is .Some(v) { width = v } }
+    std.num.max(width - 0.7109375, 0.0)
+}
+
+/// The points that the columns from one to before another one take.
+fn columns_size(sheet: sheet_model.Sheet, from: u32, to: u32) -> f64 {
+    let sum = 0.0
+    for col in from..to { sum += sheet.column_points(col) }
+    sum
+}
+
+fn rows_size(sheet: sheet_model.Sheet, from: u32, to: u32) -> f64 {
+    if from >= to { return 0.0 }
+    let sum = 0.0
+    let known: u32 = 0
+    for place in sheet.rows.range(from, to - 1) {
+        known += 1
+        sum += height_of(sheet, sheet.rows.row(place))
+    }
+    sum + (to - from - known).to_f64() * usual_height(sheet)
+}
+
+fn usual_height(sheet: sheet_model.Sheet) -> f64 { sheet.default_row_height ?? 15.0 }
+
+fn row_height(sheet: sheet_model.Sheet, row: u32) -> f64 {
+    let .Some(own) = sheet.rows.get(row) else { return usual_height(sheet) }
+    height_of(sheet, own)
+}
+
+fn height_of(sheet: sheet_model.Sheet, row: sheet_model.Row) -> f64 { if row.hidden { 0.0 } else { row.height ?? usual_height(sheet) } }
+
+/// How the cells look, and parts of them.
+fn look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "formula" | "formulalocal" | "formula2" | "formulaarray" => .Some(range_formulas(mut m, ask, range, false)?)
+        "formular1c1" | "formula2r1c1" | "formular1c1local" => .Some(range_formulas(mut m, ask, range, true)?)
+        "text" | "phonetic" => {
+            let area = m.app.book.ranges.first(range)?
+            let id = m.app.book.ranges.sheet(range)?
+            .Some(new_text(mut m, shown_text(mut m.app.book, id, area.top, area.left)?))
+        }
+        "hasformula" => .Some(all_have_formulas(m, range)?)
+        "numberformat" | "numberformatlocal" => .Some(common(mut m, range) { s => .Text(s.number_format.clone()) }?)
+        "locked" => .Some(common(mut m, range) { s => .Bool(!s.unlocked) }?)
+        "formulahidden" => .Some(common(mut m, range) { s => .Bool(s.hides_formula) }?)
+        "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "indentlevel" | "orientation" => .Some(alignment_get(mut m, range, name)?)
+        "style" => .Some(cell_style_get(mut m, range)?)
+        "characters" => .Some(letters_of(mut m, ask, range, mut args)?)
+        "displayformat" => .Some(new_object(mut m, range_thing(CELL_PART, range, SHOWN)))
+        "errors" => .Some(new_object(mut m, range_thing(CELL_PART, range, ERRORS)))
+        "phonetics" => .Some(new_object(mut m, thing(DECORATION)))
+        _ => .None
+    }
+}
+
+/// The text of a cell as it is shown, after its formulas were calculated.
+fn shown_text(mut b: Book, id: u32, row: u32, col: u32) -> str fails { vba.Fault } {
+    let .Some(cell) = b.cell(id, row, col)? else { return "" }
+    let index = b.index(id)?
+    b.editor.book.shown(b.editor.book.sheets[index], cell, mut b.formats).text
+}
+
+fn areas_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(range)?
+    match name {
+        "count" => .Long(areas.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = place_of(long_of(mut m, ask, given[0], 0)?, areas.len())?
+            areas_value(mut m, m.app.book.ranges.sheet(range)?, [areas[at]], m.app.book.ranges.by(range))?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn address_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["rowabsolute", "columnabsolute", "referencestyle", "external", "relativeto"])?
+    let fixed = Fixed { rows: truth_of(mut m, ask, given[0], true)?, cols: truth_of(mut m, ask, given[1], true)? }
+    let is_r1c1 = long_of(mut m, ask, given[2], 1)? == -4150
+    let is_external = truth_of(mut m, ask, given[3], false)?
+    let text = ""
+    if is_external {
+        let sheet = m.app.book.sheet_name(m.app.book.ranges.sheet(range)?)?
+        text = "'[${m.app.file_name}]${sheet.replace("'", "''")}'!"
+    }
+    let areas = m.app.book.ranges.all(range)?
+    for i in 0..areas.len() {
+        if i > 0 { text.push(",") }
+        let own = address_text(areas[i], fixed)
+        text.push(if is_r1c1 { to_r1c1(own, 0, 0) } else { own })
+    }
+    m.heap.text(move text)
+}
+
+/// The full address of a range for formulas, such as `Sheet1!$A$1,Sheet1!$C$3`.
+fn full_address(m: vba.Machine<Excel>, range: Range) -> str fails { vba.Fault } {
+    let sheet = m.app.book.sheet_name(m.app.book.ranges.sheet(range)?)?
+    let quoted = sheet_formulas.quote_sheet(sheet)
+    let out = ""
+    let areas = m.app.book.ranges.all(range)?
+    for i in 0..areas.len() {
+        if i > 0 { out.push(",") }
+        out.push("$quoted!${address_text(areas[i], Fixed {})}")
+    }
+    out
+}
+
+/// The cells of a row count along it, and not from row to row.
+fn cell_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let found = item_area(mut m, ask, m.app.book.ranges.first(range)?, .Cells, mut args)?
+    cells_value(mut m, m.app.book.ranges.sheet(range)?, found)?
+}
+
+/// `range(3)` counts along the rows, and `range(2, 3)` names a row and a column. Both can lie outside of the range.
+fn range_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let by = m.app.book.ranges.by(range)
+    let found = item_area(mut m, ask, m.app.book.ranges.first(range)?, by, mut args)?
+    // With a row and a column it is always one cell.
+    let is_line = args.values.len() + args.names.len() == 1
+    areas_value(mut m, m.app.book.ranges.sheet(range)?, [found], if is_line { by } else { .Cells })?
+}
+
+fn item_area(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, area: sheet_model.Area, by: By, mut args: vba.Args) -> sheet_model.Area fails { vba.Fault } {
+    let given = args.bind(["rowindex", "columnindex"])?
+    let row = long_of(mut m, ask, given[0], 1)?.to_i64() - 1
+    let first = sheet_model.Area.cell(area.top, area.left)
+    if given[1].is_missing() {
+        match by {
+            .Rows => {
+                return moved(sheet_model.Area.new(area.top, area.left, area.top, area.right), row, 0)?
+            }
+            .Columns => {
+                return moved(sheet_model.Area.new(area.top, area.left, area.bottom, area.left), 0, row)?
+            }
+            .Cells => {}
+        }
+        let cols = area.cols().to_i64()
+        let down = std.i64.div_floor(row, cols)
+        return moved(first, down, row - down * cols)?
+    }
+    let col = vba.plain(mut m, ask, given[1])?
+    if col is .Text(id) {
+        let .Some(at) = sheet_model.parse_col(m.heap.str_of(id)) else { fail vba.Fault.new(13) }
+        return moved(first, row, at.to_i64())?
+    }
+    moved(first, row, vba.to_long(m.heap, col)?.to_i64() - 1)?
+}
+
+/// One cell, row, or column of a range, by its place from 0 among all of them.
+fn range_unit(mut m: vba.Machine<Excel>, range: Range, at: u64) -> vba.Value fails { vba.Fault } {
+    let by = m.app.book.ranges.by(range)
+    let left = at
+    for i in 0..m.app.book.ranges.count(range)? {
+        let area = m.app.book.ranges.area_at(range, i)
+        let own = units(area, by)
+        if left >= own {
+            left -= own
+            continue
+        }
+        let place = left.to_u32()
+        let found = area
+        match by {
+            .Rows => {
+                found.top = area.top + place
+                found.bottom = found.top
+            }
+            .Columns => {
+                found.left = area.left + place
+                found.right = found.left
+            }
+            .Cells => {
+                let cols = area.cols()
+                found = sheet_model.Area.cell(area.top + place / cols, area.left + place % cols)
+            }
+        }
+        return areas_value(mut m, m.app.book.ranges.sheet(range)?, [found], by)?
+    }
+    fail vba.Fault.new(9)
+}
+
+/// `Rows` and `Columns` of a range, all of them or some.
+fn range_lines(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, by: By, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    if args.is_empty() { return areas_value(mut m, id, m.app.book.ranges.all(range)?, by)? }
+    let given = args.bind(["index"])?
+    let index = vba.plain(mut m, ask, given[0])?
+    let area = m.app.book.ranges.first(range)?
+    let first: u32 = 0
+    let last: u32 = 0
+    if index is .Text(text) {
+        // `Rows("2:5")` and `Columns("A:C")`
+        let full = m.heap.str_of(text).to_owned().replace("$", "")
+        if !full.contains(":") { full = "$full:$full" }
+        let .Some(lines) = sheet_model.Area.parse(full) else { fail vba.Fault.application("\"$full\" are no rows or columns.") }
+        if by == .Rows {
+            first = lines.top
+            last = lines.bottom
+        } else {
+            first = lines.left
+            last = lines.right
+        }
+    } else {
+        let at = vba.to_long(m.heap, index)?
+        if at < 1 { fail vba.Fault.application("Rows and columns count from 1.") }
+        first = (at - 1).to_u32()
+        last = first
+    }
+    let more = (last - first).to_i64()
+    if by == .Rows {
+        area.bottom = area.top
+        area = moved(area, first.to_i64(), 0)?
+        area.bottom = shifted(area.top, more, sheet_model.MAX_ROWS)?
+    } else {
+        area.right = area.left
+        area = moved(area, 0, first.to_i64())?
+        area.right = shifted(area.left, more, sheet_model.MAX_COLS)?
+    }
+    areas_value(mut m, id, [area], by)?
+}
+
+/// `range.Range("B2")` counts from the first cell of the range.
+fn inner_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, first: vba.Value, last: vba.Value) -> vba.Value fails { vba.Fault } {
+    let found = range_between(mut m, ask, m.app.book.ranges.sheet(range)?, first, last)?
+    if first is .Object(_) { return range_value(mut m, found) }
+    let own = m.app.book.ranges.first(range)?
+    let areas = m.app.book.ranges.all(found)?
+    for area in mut areas { area = moved(area, own.top.to_i64(), own.left.to_i64())? }
+    areas_value(mut m, m.app.book.ranges.sheet(range)?, areas, .Cells)?
+}
+
+// Values
+
+/// The value of one cell.
+fn cell_value(mut m: vba.Machine<Excel>, id: u32, row: u32, col: u32, reads_dates: bool) -> vba.Value fails { vba.Fault } {
+    let .Some(cell) = m.app.book.cell(id, row, col)? else { return .Empty }
+    let index = m.app.book.index(id)?
+    value_in(mut m, index, cell, reads_dates)
+}
+
+/// The value of a cell that is up to date.
+fn value_in(mut m: vba.Machine<Excel>, index: u64, cell: sheet_model.Cell, reads_dates: bool) -> vba.Value {
+    if cell.number() is .Some(v) {
+        if reads_dates && cell.style != 0 && is_date_style(mut m.app.book, cell.style) {
+            return .Date(v + if m.app.book.editor.book.date1904 { DAYS_1904 } else { 0.0 })
+        }
+        return .Double(v)
+    }
+    match cell.kind {
+        .Text => new_text(mut m, m.app.book.editor.book.sheets[index].rows.text(cell))
+        .Bool => .Bool(cell.bool() ?? false)
+        .Error => .Error(error_number(cell.error() ?? .Value))
+        _ => .Empty
+    }
+}
+
+fn is_date_style(mut b: Book, style: u32) -> bool {
+    let at = b.formats.place(b.editor.book.style(style).number_format)
+    b.formats.at(at).is_date()
+}
+
+fn range_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, reads_dates: bool) -> vba.Value fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    let area = m.app.book.ranges.first(range)?
+    if area.is_cell() { return cell_value(mut m, id, area.top, area.left, reads_dates)? }
+    let items = start_table(mut m, ask, area)?
+    m.app.book.calculate()
+    let index = m.app.book.index(id)?
+    let rows = area.rows().to_u64()
+    // Only rows and cells that are there are looked at.
+    let places: Vec<sheet_model.RowPlace> = []
+    for place in m.app.book.editor.book.sheets[index].rows.range(area.top, area.bottom) { places.push(place) }
+    for place in places {
+        let i = m.app.book.editor.book.sheets[index].rows.row(place).place(area.left)
+        while i < m.app.book.editor.book.sheets[index].rows.row(place).cells.len() {
+            let cell = m.app.book.editor.book.sheets[index].rows.row(place).cells[i]
+            if cell.column() > area.right { break }
+            items[(place.number - area.top).to_u64() + (cell.column() - area.left).to_u64() * rows] = value_in(mut m, index, cell, reads_dates)
+            i += 1
+        }
+    }
+    m.heap.new_table(rows, move items)?
+}
+
+/// Empty values for all cells of an area, one column after the other, after a look at whether that is too many.
+fn start_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, area: sheet_model.Area) -> Vec<vba.Value> fails { vba.Fault } {
+    if area.cells() > 2 * MAX_WRITE { fail vba.Fault.application(TOO_MANY_CELLS) }
+    m.heap.check(area.cells() * ARRAY_VALUE_BYTES)?
+    vba.charge_steps(mut m, ask, area.cells() / 8)?
+    Vec.filled(area.cells(), vba.Value.Empty)
+}
+
+fn formula_of(mut m: vba.Machine<Excel>, index: u64, at: CellAt, is_r1c1: bool) -> vba.Value {
+    let .Some(cell) = m.app.book.editor.book.sheets[index].rows.cell(at.row, at.col) else { return new_text(mut m, "") }
+    if m.app.book.editor.book.sheets[index].rows.formula(cell) is .Some(formula) {
+        let text = "="
+        text.push(if is_r1c1 { to_r1c1(formula.to_owned(), at.row, at.col) } else { formula.to_owned() })
+        return m.heap.text(move text)
+    }
+    match cell.kind {
+        .Number => new_text(mut m, sheet_model.general(cell.number() ?? 0.0))
+        .Bool => new_text(mut m, if cell.bool() ?? false { "TRUE" } else { "FALSE" })
+        .Error => new_text(mut m, (cell.error() ?? .Value).name())
+        .Text => new_text(mut m, m.app.book.editor.book.sheets[index].rows.text(cell))
+        .Empty => new_text(mut m, "")
+    }
+}
+
+fn range_formulas(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, is_r1c1: bool) -> vba.Value fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    if area.is_cell() { return formula_of(mut m, index, CellAt { row: area.top, col: area.left }, is_r1c1) }
+    let items = start_table(mut m, ask, area)?
+    let i: u64 = 0
+    for col in area.left..=area.right {
+        for row in area.top..=area.bottom {
+            items[i] = formula_of(mut m, index, CellAt { row, col }, is_r1c1)
+            i += 1
+        }
+    }
+    m.heap.new_table(area.rows().to_u64(), move items)?
+}
+
+/// A part of a look that cells can have in common.
+@derive(Eq, Show)
+enum Trait {
+    /// The cell itself has several, as text with different letters.
+    Mixed
+    Bool(bool)
+    Long(i32)
+    Double(f64)
+    Text(str)
+    /// The part is missing, as the object that a member gives.
+    Nothing
+}
+
+fn trait_value(mut m: vba.Machine<Excel>, t: Trait) -> vba.Value {
+    match t {
+        .Mixed => .Null
+        .Bool(v) => .Bool(v)
+        .Long(v) => .Long(v)
+        .Double(v) => .Double(v)
+        .Text(text) => new_text(mut m, text)
+        .Nothing => .Nothing
+    }
+}
+
+/// The looks of a range, each once, in the order of the cells. Only so many cells are looked at.
+fn styles_in(b: Book, range: Range) -> Vec<u32> fails { vba.Fault } {
+    let index = b.index(b.ranges.sheet(range)?)?
+    let found: Vec<u32> = []
+    let left = MAX_SAME
+    for i in 0..b.ranges.count(range)? {
+        let area = b.ranges.area_at(range, i)
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let style = b.editor.book.sheets[index].style_at(row, col)
+                if found.is_empty() || found[found.len() - 1] != style { if !found.contains(style) { found.push(style) } }
+                left -= 1
+                if left == 0 { return found }
+            }
+        }
+    }
+    found
+}
+
+/// What the looks of all cells of a range have in common, or Null when they differ.
+fn common(mut m: vba.Machine<Excel>, range: Range, read: |sheet_model.Style| -> Trait) -> vba.Value fails { vba.Fault } {
+    let styles = styles_in(m.app.book, range)?
+    let first = read(m.app.book.editor.book.style(styles[0]))
+    for i in 1..styles.len() { if read(m.app.book.editor.book.style(styles[i])) != first { return .Null } }
+    trait_value(mut m, first)
+}
+
+fn all_have_formulas(m: vba.Machine<Excel>, range: Range) -> vba.Value fails { vba.Fault } {
+    let index = index_of(m, range)?
+    let first: Option<bool> = .None
+    let left = MAX_SAME
+    for area in m.app.book.ranges.all(range)? {
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let own = if m.app.book.editor.book.sheets[index].rows.cell(row, col) is .Some(cell) { cell.has_formula() } else { false }
+                if first is .Some(known) { if known != own { return .Null } } else { first = .Some(own) }
+                left -= 1
+                if left == 0 { return .Bool(own) }
+            }
+        }
+    }
+    .Bool(first ?? false)
+}
+
+/// Gives all cells of a range a look, with a key of the "format" operation.
+fn look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, key: str, value: std.json.Value) fails { vba.Fault } {
+    let fields = std.json.object()
+    fields.push(key, value)
+    looks(mut m, ask, range, fields.finish())?
+}
+
+/// The same with several keys.
+fn looks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, value: std.json.Value) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        vba.charge_steps(mut m, ask, std.num.min(area.cells(), 200_000) / 8)?
+        m.app.book.look(ask, id, area, value.clone())?
+    }
+}
+
+fn range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    if !args.is_empty() {
+        match name {
+            "" | "item" | "cells" | "_default" => {
+                // `range(1, 2) = 5`
+                let by = if name == "cells" { By.Cells } else { m.app.book.ranges.by(range) }
+                let found = item_area(mut m, ask, m.app.book.ranges.first(range)?, by, mut args)?
+                let cell = m.app.book.ranges.add_one(m.app.book.ranges.sheet(range)?, found, .Cells)?
+                write_values(mut m, ask, cell, value)?
+                return
+            }
+            _ => {}
+        }
+    }
+    match name {
+        "" | "value" | "value2" | "cells" => write_values(mut m, ask, range, value)?
+        "formula" | "formula2" | "formulalocal" => write_formulas(mut m, ask, range, value, false)?
+        "formular1c1" | "formula2r1c1" | "formular1c1local" => write_formulas(mut m, ask, range, value, true)?
+        "formulaarray" => put_array(mut m, ask, range, value)?
+        "id" => {
+            let key = id_key(m, range)?
+            let text = new_text(mut m, text_of(mut m, ask, value)?)
+            m.app.set(m.heap, key, text)?
+        }
+        "numberformat" | "numberformatlocal" => look(mut m, ask, range, "number_format", json_text(text_of(mut m, ask, value)?))?
+        "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "indentlevel" | "orientation" => {
+            alignment_put(mut m, ask, range, name, value)?
+        }
+        "style" => cell_style_put(mut m, ask, range, value)?
+        "columnwidth" | "usestandardwidth" => {
+            let width = if name == "columnwidth" { number_of(mut m, ask, value)? } else { 8.43 }
+            if !(width >= 0.0 && width <= 255.0) { fail vba.Fault.application("A column width is between 0 and 255.") }
+            let id = m.app.book.ranges.sheet(range)?
+            let stored = std.num.min(width + 0.7109375, 255.0)
+            for area in m.app.book.ranges.all(range)? { m.app.book.size_columns(id, area.left, area.right, NewSize { size: .Some(stored) })? }
+        }
+        "rowheight" => {
+            let height = number_of(mut m, ask, value)?
+            if !(height >= 0.0 && height <= 409.5) { fail vba.Fault.application("A row height is between 0 and 409.") }
+            let id = m.app.book.ranges.sheet(range)?
+            for area in m.app.book.ranges.all(range)? { m.app.book.size_rows(ask, id, area.top, area.bottom, NewSize { size: .Some(height) })? }
+        }
+        "hidden" => {
+            let new = NewSize { hidden: .Some(truth_of(mut m, ask, value, false)?) }
+            let id = m.app.book.ranges.sheet(range)?
+            for area in m.app.book.ranges.all(range)? {
+                if area.is_all_rows() {
+                    m.app.book.size_columns(id, area.left, area.right, new)?
+                } else if area.is_all_cols() {
+                    m.app.book.size_rows(ask, id, area.top, area.bottom, new)?
+                } else {
+                    fail vba.Fault.application("Only whole rows and columns can be hidden.")
+                }
+            }
+        }
+        "mergecells" => if truth_of(mut m, ask, value, false)? { merge(mut m, ask, range, false)? } else { unmerge(mut m, ask, range)? }
+        "name" => {
+            let defined = text_of(mut m, ask, value)?
+            let formula = "=${full_address(m, range)?}"
+            let _ = define_name(mut m, ask, defined, formula, NO_SHEET, false)?
+        }
+        "locked" => look(mut m, ask, range, "locked", .Bool { value: truth_of(mut m, ask, value, false)? })?
+        "formulahidden" => look(mut m, ask, range, "hide_formula", .Bool { value: truth_of(mut m, ask, value, false)? })?
+        "font" | "interior" | "borders" => { fail vba.Fault.new(450) }
+        _ => {
+            if put_sheet_range(mut m, ask, range, name, value)? { return }
+            if put_drawing_range(mut m, ask, range, name, value)? { return }
+            if put_pivot_range(mut m, ask, range, name, value)? { return }
+            fail no_member()
+        }
+    }
+}
+
+/// A value as a cell takes it.
+fn written(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> Written fails { vba.Fault } {
+    match value {
+        .Double(v) => .Number(v, .None)
+        .Empty | .Null | .Missing => .Empty
+        .Text(id) => .Typed(m.heap.str_of(id).to_owned())
+        .Bytes(_) => .Typed(vba.to_str(m.heap, value)?)
+        .Bool(v) => .Bool(v)
+        .Error(code) => .Typed((error_of(code) ?? fail vba.Fault.new(13)).name())
+        .Date(v) => {
+            let serial = v - if m.app.book.editor.book.date1904 { DAYS_1904 } else { 0.0 }
+            let format = if v < 1.0 && v >= 0.0 { "h:mm:ss AM/PM" } else if std.f64.fract(v) == 0.0 { "m/d/yyyy" } else { "m/d/yyyy h:mm" }
+            .Number(serial, .Some(format.clone()))
+        }
+        .Currency(_) => .Number(vba.to_double(m.heap, value)?, .Some("$$#,##0.00"))
+        .Object(_) => {
+            let own = vba.plain(mut m, ask, value)?
+            if own is .Object(_) { fail vba.Fault.new(13) }
+            written(mut m, ask, own)?
+        }
+        _ => {
+            if !value.is_number() { fail vba.Fault.new(13) }
+            .Number(vba.to_double(m.heap, value)?, .None)
+        }
+    }
+}
+
+/// Puts a value in every cell, or the values of an array in the cells they belong to.
+fn write_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let id = m.app.book.ranges.sheet(range)?
+    let first = m.app.book.ranges.first(range)?
+    if m.app.book.ranges.count(range)? == 1 && first.is_cell() && !(value is .Array(_)) {
+        let input = written(mut m, ask, value)?
+        m.app.book.write(ask, id, first.top, first.left, input)?
+        return
+    }
+    let grid: Option<Grid> = if value is .Array(array) { .Some(grid_of(m.heap, array)?) } else { .None }
+    for area in m.app.book.ranges.all(range)? {
+        if area.cells() > MAX_WRITE { fail vba.Fault.application("Too many cells at once. Name the cells that need a value.") }
+        vba.charge_steps(mut m, ask, area.cells() / 4)?
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let item = value
+                if grid is .Some(g) {
+                    let r = if g.rows == 1 { 0 } else { (row - area.top).to_u64() }
+                    let c = if g.cols == 1 { 0 } else { (col - area.left).to_u64() }
+                    if r >= g.rows || c >= g.cols {
+                        // Cells that the array does not reach say so.
+                        m.app.book.write(ask, id, row, col, .Typed("#N/A"))?
+                        continue
+                    }
+                    item = grid_value(m.heap, g, r, c)
+                }
+                let input = written(mut m, ask, item)?
+                m.app.book.write(ask, id, row, col, input)?
+            }
+        }
+    }
+}
+
+/// Where the name that a web page would give a cell is kept while the macro runs.
+fn id_key(m: vba.Machine<Excel>, range: Range) -> str fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    "id ${m.app.book.ranges.sheet(range)?} ${area.top} ${area.left}"
+}
+
+fn write_formulas(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, given: vba.Value, is_r1c1: bool) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let formula = ""
+    if value is .Text(id) {
+        let text = m.heap.str_of(id)
+        if text.len() > 1 && text.starts_with("=") { formula = text[1..text.len()].clone() }
+    }
+    if formula.is_empty() {
+        write_values(mut m, ask, range, value)?
+        return
+    }
+    let id = m.app.book.ranges.sheet(range)?
+    let origin = m.app.book.ranges.first(range)?
+    for area in m.app.book.ranges.all(range)? {
+        if area.cells() > MAX_WRITE { fail vba.Fault.application("Too many cells at once. Name the cells that need a formula.") }
+        vba.charge_steps(mut m, ask, area.cells())?
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let text = "="
+                if is_r1c1 {
+                    text.push(from_r1c1(formula, row, col))
+                } else {
+                    // One formula for many cells is that of the first one.
+                    let (down, right) = (row.to_i64() - origin.top.to_i64(), col.to_i64() - origin.left.to_i64())
+                    text.push(sheet_formulas.copy_shift(formula, down, right))
+                }
+                m.app.book.write(ask, id, row, col, .Typed(text))?
+            }
+        }
+    }
+}
+
+// Ways through a sheet
+
+fn has_content(sheet: sheet_model.Sheet, row: u32, col: u32) -> bool { if sheet.rows.cell(row, col) is .Some(c) { c.has_content() } else { false } }
+
+/// Where Ctrl and an arrow key lead: to the end of the filled cells, or to the next filled one.
+fn end_of(sheet: sheet_model.Sheet, at: CellAt, direction: i32) -> CellAt fails { vba.Fault } {
+    let is_forward = direction == DOWN || direction == RIGHT
+    let filled: Vec<u32> = []
+    let (own, last) = (at.row, sheet_model.MAX_ROWS - 1)
+    match direction {
+        DOWN => for p in sheet.rows.range(at.row, last) { if is_filled_at(sheet.rows.row(p), at.col) { filled.push(p.number) } }
+        UP => for p in sheet.rows.range(0, at.row) { if is_filled_at(sheet.rows.row(p), at.col) { filled.push(p.number) } }
+        LEFT | RIGHT => {
+            own = at.col
+            last = sheet_model.MAX_COLS - 1
+            if sheet.rows.get(at.row) is .Some(data) {
+                let cells = if direction == RIGHT { data.cells_in(at.col, last) } else { data.cells_in(0, at.col) }
+                for c in cells { if c.has_content() { filled.push(c.column()) } }
+            }
+        }
+        _ => { fail vba.Fault.new(5) }
+    }
+    if !is_forward { filled.reverse() }
+    // From the cell on in the direction, without the cell itself.
+    let is_filled = !filled.is_empty() && filled[0] == own
+    let i: u64 = if is_filled { 1 } else { 0 }
+    let found = if is_forward { last } else { 0 }
+    if i < filled.len() {
+        found = filled[i]
+        if is_filled && is_next(own, found) {
+            i += 1
+            while i < filled.len() && is_next(found, filled[i]) {
+                found = filled[i]
+                i += 1
+            }
+        }
+    }
+    if direction == DOWN || direction == UP { CellAt { row: found, col: at.col } } else { CellAt { row: at.row, col: found } }
+}
+
+fn is_next(a: u32, b: u32) -> bool { a + 1 == b || b + 1 == a }
+
+/// The filled cells around an area, up to empty rows and columns.
+fn region_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, index: u64, start: sheet_model.Area) -> sheet_model.Area fails { vba.Fault } {
+    let area = sheet_model.Area.cell(start.top, start.left)
+    while true {
+        let before = area
+        // Going round again looks at all rows once more, so it counts.
+        vba.charge_steps(mut m, ask, 1 + area.rows().to_u64() / 8)?
+        area = wider_region(m.app.book.editor.book.sheets[index], area)
+        if area == before { return area }
+    }
+    area
+}
+
+fn has_filled(sheet: sheet_model.Sheet, row: u32, left: u32, right: u32) -> bool {
+    if sheet.rows.get(row) is .Some(data) { for c in data.cells_in(left, right) { if c.has_content() { return true } } }
+    false
+}
+
+fn wider_region(sheet: sheet_model.Sheet, start: sheet_model.Area) -> sheet_model.Area {
+    let area = start
+    let left = if area.left > 0 { area.left - 1 } else { 0 }
+    let right = std.num.min(area.right + 1, sheet_model.MAX_COLS - 1)
+    while area.top > 0 && has_filled(sheet, area.top - 1, left, right) { area.top -= 1 }
+    while area.bottom + 1 < sheet_model.MAX_ROWS && has_filled(sheet, area.bottom + 1, left, right) { area.bottom += 1 }
+    // The rows at the edges count too, since cells can touch at their corners.
+    let top = if area.top > 0 { area.top - 1 } else { 0 }
+    let bottom = std.num.min(area.bottom + 1, sheet_model.MAX_ROWS - 1)
+    for place in sheet.rows.range(top, bottom) {
+        while area.left > 0 && is_filled_at(sheet.rows.row(place), area.left - 1) { area.left -= 1 }
+        while area.right + 1 < sheet_model.MAX_COLS && is_filled_at(sheet.rows.row(place), area.right + 1) { area.right += 1 }
+    }
+    area
+}
+
+fn is_filled_at(data: sheet_model.Row, col: u32) -> bool { if data.cell(col) is .Some(c) { c.has_content() } else { false } }

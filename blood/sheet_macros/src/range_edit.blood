@@ -1,0 +1,465 @@
+/// What a range does: select, copy, clear, insert, delete, and merge.
+namespace sheet_macros
+
+const NO_COPIED_CELLS: str = "There are no copied cells to paste. Macros cannot use the clipboard."
+const NO_ROOM: str = "The copied cells do not fit there."
+
+fn range_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    match name {
+        "select" | "activate" => {
+            let _ = args.all()
+            if id != m.app.active { fail vba.Fault.application("Select the sheet before its cells.") }
+            let first = m.app.book.ranges.first(range)?
+            if name == "activate" {
+                if m.app.selections.get_cloned(id) is .Some(old) {
+                    let known = m.app.book.ranges.areas(old)
+                    // The cell can already be the active one of a larger selection.
+                    if !known.is_empty() && known[0].covers(first) && known[0].top == first.top && known[0].left == first.left { return .Bool(true) }
+                }
+            }
+            select_range(mut m, range)?
+        }
+        "copy" | "cut" => {
+            let given = args.bind(["destination"])?
+            let is_cut = name == "cut"
+            if given[0].is_missing() {
+                m.app.copy_later(.Some(Copied { range, is_cut }))
+                forget_copied_shape(mut m)
+                return .Bool(true)
+            }
+            let target = range_argument(m, given[0])?
+            if is_cut { move_cells(mut m, ask, range, target)? } else { copy_range(mut m, ask, range, target, "all")? }
+        }
+        "pastespecial" => paste_special(mut m, ask, range, mut args)?
+        "clear" => clear_cells(mut m, ask, range, "all")?
+        "clearformats" => clear_cells(mut m, ask, range, "formats")?
+        "clearcontents" => { for area in m.app.book.ranges.all(range)? { clear_contents(mut m, ask, id, area)? } }
+        "insert" => insert_cells(mut m, ask, range, mut args)?
+        "delete" => delete_cells(mut m, ask, range, mut args)?
+        "autofill" => auto_fill(mut m, ask, range, mut args)?
+        "filldown" | "fillup" | "fillright" | "fillleft" => fill_range(mut m, ask, range, name)?
+        "find" | "findnext" | "findprevious" => { return find(mut m, ask, range, name, mut args)? }
+        "replace" => replace(mut m, ask, range, mut args)?
+        "specialcells" => { return special_cells(mut m, ask, range, mut args)? }
+        "merge" => {
+            let given = args.bind(["across"])?
+            merge(mut m, ask, range, truth_of(mut m, ask, given[0], false)?)?
+            return .Empty
+        }
+        "unmerge" => {
+            unmerge(mut m, ask, range)?
+            return .Empty
+        }
+        "autofit" => {
+            let by = m.app.book.ranges.by(range)
+            for area in m.app.book.ranges.all(range)? {
+                let is_rows = by == .Rows || area.is_all_cols() && by != .Columns
+                let op = new_op(if is_rows { "rows" } else { "columns" })
+                let lines = if is_rows { whole_rows(area) } else { whole_columns(area) }
+                op.text(if is_rows { "rows" } else { "columns" }, m.app.book.name(id, lines)?)
+                op.text(if is_rows { "height" } else { "width" }, "auto")
+                m.app.book.apply(ask, move op.done())?
+            }
+        }
+        "borderaround" => {
+            let given = args.bind(["linestyle", "weight", "colorindex", "color", "themecolor"])?
+            for side: i32 in 7..=10 {
+                borders_put(mut m, ask, range, .Some(side), "linestyle", .Long(1))?
+                let names: Vec<str> = ["linestyle", "weight", "colorindex", "color"]
+                for i in 0..names.len() { if !given[i].is_missing() { borders_put(mut m, ask, range, .Some(side), names[i], given[i])? } }
+            }
+        }
+        "calculate" => {
+            m.app.book.calculate()
+            return .Empty
+        }
+        "show" | "dirty" => { return .Empty }
+        "printout" | "printpreview" => { fail vba.refuse(mut m, "print (Range.PrintOut)") }
+        "exportasfixedformat" => { fail vba.refuse(mut m, "write other files (Range.ExportAsFixedFormat)") }
+        "speak" => { fail vba.refuse(mut m, "speak (Range.Speak)") }
+        "justify" => { fail vba.Fault.application("Text cannot be spread over several cells here. Wrap it with Range.WrapText.") }
+        "copypicture" => { fail vba.Fault.application("Cells cannot be copied as a picture here. Copy the cells with Range.Copy.") }
+        // Arrows between cells and marks on mistakes are not drawn here.
+        "showdependents" | "showprecedents" | "showerrors" | "setphonetic" => { let _ = args.all() }
+        _ => { fail no_member() }
+    }
+    .Bool(true)
+}
+
+/// The cells that an argument has to be.
+fn range_argument(m: vba.Machine<Excel>, value: vba.Value) -> Range fails { vba.Fault } {
+    if !value.is_object() { fail vba.Fault.with(424, "A range is needed here.") }
+    range_of_value(m.heap, value) ?? fail vba.Fault.new(13)
+}
+
+fn select_range(mut m: vba.Machine<Excel>, range: Range) fails { vba.Fault } {
+    let _ = m.app.book.ranges.first(range)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    m.app.active = sheet
+    m.app.choose(sheet, range)
+    leave_drawings(mut m)
+    if !m.app.chosen_sheets.contains(sheet) { m.app.chosen_sheets = [sheet] }
+}
+
+/// Where copied cells go: the whole target when they fit into it several times, or else as many cells as there are.
+fn target_of(source: sheet_model.Area, target: sheet_model.Area) -> sheet_model.Area fails { vba.Fault } {
+    let fits = target.rows() % source.rows() == 0 && target.cols() % source.cols() == 0
+    // Whole rows and columns of cells that are not are only their start.
+    let is_whole = target.is_all_rows() && !source.is_all_rows() || target.is_all_cols() && !source.is_all_cols()
+    if fits && !is_whole { return target }
+    let bottom = target.top + (source.rows() - 1)
+    let right = target.left + (source.cols() - 1)
+    if bottom >= sheet_model.MAX_ROWS || right >= sheet_model.MAX_COLS { fail vba.Fault.application(NO_ROOM) }
+    sheet_model.Area.new(target.top, target.left, bottom, right)
+}
+
+/// The areas that are copied. Rows that a filter hides stay out.
+fn copied_areas(mut m: vba.Machine<Excel>, range: Range) -> Vec<sheet_model.Area> fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(range)?
+    if !is_filter_on(m, m.app.book.ranges.sheet(range)?)? { return areas }
+    visible_rows(m.app.book.editor.book.sheets[index_of(m, range)?], areas)
+}
+
+/// Whether all areas have the same columns, or the same rows.
+fn is_stacked(areas: [sheet_model.Area]) -> bool {
+    for a in areas { if a.left != areas[0].left || a.right != areas[0].right { return false } }
+    true
+}
+
+fn is_beside(areas: [sheet_model.Area]) -> bool {
+    for a in areas { if a.top != areas[0].top || a.bottom != areas[0].bottom { return false } }
+    true
+}
+
+@derive(Copy)
+struct CopyPlace { source: sheet_model.Area, target: sheet_model.Area }
+
+/// Copies areas that share their rows or their columns so that they end up next to each other.
+fn copy_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, from: Range, to: Range, what: str) fails { vba.Fault } {
+    let areas = copied_areas(mut m, from)?
+    let source_sheet = m.app.book.ranges.sheet(from)?
+    let target_sheet = m.app.book.ranges.sheet(to)?
+    let targets = m.app.book.ranges.all(to)?
+    vba.charge_steps(mut m, ask, areas.len() * targets.len())?
+    let stacked = is_stacked(areas)
+    if areas.len() > 1 && !stacked && !is_beside(areas) {
+        fail vba.Fault.application("Areas can only be copied together when they have the same rows or columns.")
+    }
+    let places: Vec<CopyPlace> = []
+    for target in targets {
+        if areas.len() == 1 {
+            places.push(CopyPlace { source: areas[0], target: target_of(areas[0], target)? })
+            continue
+        }
+        let row = target.top
+        let col = target.left
+        for source in areas {
+            if row >= sheet_model.MAX_ROWS || col >= sheet_model.MAX_COLS { fail vba.Fault.application(NO_ROOM) }
+            let place = target_of(source, sheet_model.Area.cell(row, col))?
+            places.push(CopyPlace { source, target: place })
+            if stacked { row = place.bottom + 1 } else { col = place.right + 1 }
+        }
+    }
+    for own in places {
+        vba.charge_steps(mut m, ask, std.num.min(own.target.cells(), 200_000) / 4)?
+        m.app.book.copy_cells(ask, CopyEnd { id: source_sheet, area: own.source }, CopyEnd { id: target_sheet, area: own.target }, what)?
+        if what == "all" && own.source.is_all_rows() { copy_widths(mut m, source_sheet, own.source, target_sheet, own.target.left)? }
+    }
+}
+
+fn copy_widths(mut m: vba.Machine<Excel>, from: u32, source: sheet_model.Area, to: u32, left: u32) fails { vba.Fault } {
+    let index = m.app.book.index(from)?
+    for col in source.left..=source.right {
+        let place = left + (col - source.left)
+        if place >= sheet_model.MAX_COLS { return }
+        let width: Option<f64> = .None
+        if m.app.book.editor.book.sheets[index].column(col) is .Some(span) { width = span.width }
+        if width.is_some() { m.app.book.size_columns(to, place, place, NewSize { size: width })? }
+    }
+}
+
+fn move_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, from: Range, to: Range) fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(from)?
+    if areas.len() != 1 { fail vba.Fault.application("Only one area can be cut at a time.") }
+    let first = m.app.book.ranges.first(to)?
+    let target = target_of(areas[0], sheet_model.Area.cell(first.top, first.left))?
+    let old = m.app.book.ranges.sheet(from)?
+    let new = m.app.book.ranges.sheet(to)?
+    if old == new && areas[0] == target { return }
+    move_area(mut m, ask, CopyEnd { id: old, area: areas[0] }, CopyEnd { id: new, area: sheet_model.Area.cell(target.top, target.left) })?
+}
+
+fn move_area(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, from: CopyEnd, to: CopyEnd) fails { vba.Fault } {
+    let op = new_op("move")
+    op.text("from", m.app.book.name(from.id, from.area)?)
+    op.text("to", m.app.book.name(to.id, to.area)?)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Whole rows and columns end with the last cell that holds something.
+fn used_part(m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) -> sheet_model.Area fails { vba.Fault } {
+    if !area.is_all_rows() && !area.is_all_cols() { return area }
+    let used = m.app.book.editor.book.sheets[m.app.book.index(sheet)?].stored_area() ?? sheet_model.Area.cell(0, 0)
+    let bottom = if area.is_all_rows() { std.num.max(used.bottom, area.top) } else { area.bottom }
+    let right = if area.is_all_cols() { std.num.max(used.right, area.left) } else { area.right }
+    sheet_model.Area.new(area.top, area.left, bottom, right)
+}
+
+fn clear_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, what: str) fails { vba.Fault } {
+    remember_style(mut m, range, "Normal")?
+    let sheet = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        clear_area(mut m, ask, CopyEnd { id: sheet, area }, what)?
+        if what == "all" { remove_notes(mut m, ask, sheet, area)? }
+    }
+}
+
+fn clear_area(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: CopyEnd, what: str) fails { vba.Fault } {
+    let op = new_op("clear")
+    op.text("range", m.app.book.name(at.id, at.area)?)
+    op.text("what", what)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// The cells of an area that hold something.
+fn filled_cells(m: vba.Machine<Excel>, index: u64, area: sheet_model.Area) -> Vec<CellAt> {
+    let out: Vec<CellAt> = []
+    for place in m.app.book.editor.book.sheets[index].rows.range(area.top, area.bottom) {
+        for cell in m.app.book.editor.book.sheets[index].rows.row(place).cells_in(area.left, area.right) {
+            if cell.has_content() { out.push(CellAt { row: place.number, col: cell.column() }) }
+        }
+    }
+    out
+}
+
+fn merge(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, across: bool) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        // Only the first cell with something in it stays.
+        if across {
+            keep_first_of_rows(mut m, ask, id, area)?
+        } else {
+            keep_first(mut m, ask, id, area, filled_cells(m, m.app.book.index(id)?, area))?
+        }
+        let op = new_op("merge")
+        op.text("range", m.app.book.name(id, area)?)
+        op.truth("across", across)
+        m.app.book.apply(ask, move op.done())?
+    }
+}
+
+/// The same for each row on its own.
+fn keep_first_of_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let filled = filled_cells(m, m.app.book.index(id)?, area)
+    let at: u64 = 0
+    while at < filled.len() {
+        let row = filled[at].row
+        let own: Vec<CellAt> = []
+        while at < filled.len() && filled[at].row == row {
+            own.push(filled[at])
+            at += 1
+        }
+        keep_first(mut m, ask, id, sheet_model.Area.new(row, area.left, row, area.right), own)?
+    }
+}
+
+/// Empties an area that becomes one cell, which keeps only the first content.
+fn keep_first(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, filled: [CellAt]) fails { vba.Fault } {
+    if filled.len == 0 { return }
+    vba.charge_steps(mut m, ask, filled.len)?
+    let kept = filled[0]
+    if kept.row != area.top || kept.col != area.left {
+        let from = CopyEnd { id, area: sheet_model.Area.cell(kept.row, kept.col) }
+        m.app.book.copy_cells(ask, from, CopyEnd { id, area: sheet_model.Area.cell(area.top, area.left) }, "contents")?
+    }
+    for at in filled { if at.row != area.top || at.col != area.left { m.app.book.write(ask, id, at.row, at.col, .Empty)? } }
+}
+
+fn unmerge(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        // Merged cells that only touch the range are taken apart as well.
+        let index = m.app.book.index(id)?
+        vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].merges.len() / 8 + 1)?
+        let whole: Option<sheet_model.Area> = .None
+        for own in m.app.book.editor.book.sheets[index].merges { if own.touches(area) { whole = .Some((whole ?? own).union(own)) } }
+        let .Some(found) = whole else { continue }
+        let op = new_op("unmerge")
+        op.text("range", m.app.book.name(id, found.union(area))?)
+        m.app.book.apply(ask, move op.done())?
+    }
+}
+
+fn clear_contents(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    if m.app.book.editor.book.sheets[index].pivots.any({ p => p.frame().touches(area) }) {
+        // Whole pivot tables go with their cells.
+        clear_area(mut m, ask, CopyEnd { id, area }, "contents")?
+        return
+    }
+    let filled = filled_cells(m, index, area)
+    vba.charge_steps(mut m, ask, filled.len())?
+    for at in filled { m.app.book.write(ask, id, at.row, at.col, .Empty)? }
+}
+
+/// The areas of a range from the end, so that the others keep their place.
+fn areas_from_end(m: vba.Machine<Excel>, range: Range) -> Vec<sheet_model.Area> fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(range)?
+    areas.sort_by() { a, b => if a.top != b.top { b.top.cmp(a.top) } else { b.left.cmp(a.left) } }
+    areas
+}
+
+/// Rows or columns that are added or removed.
+fn whole_lines(area: sheet_model.Area, is_delete: bool) -> sheet_formulas.Shift {
+    let columns = !area.is_all_cols()
+    sheet_formulas.Shift {
+        columns, at: if columns { area.left } else { area.top }, count: if columns { area.cols() } else { area.rows() }, delete: is_delete
+    }
+}
+
+fn insert_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["shift", "copyorigin"])?
+    let is_from_after = long_of(mut m, ask, given[1], 0)? == 1
+    let id = m.app.book.ranges.sheet(range)?
+    let copied = m.app.clipboard
+    let is_pasted = false
+    for area in areas_from_end(m, range)? {
+        vba.charge_steps(mut m, ask, 1)?
+        let is_columns = area.is_all_rows()
+        if area.is_all_cols() || area.is_all_rows() {
+            m.app.book.shift(ask, id, whole_lines(area, false))?
+        } else {
+            let is_down = match long_of(mut m, ask, given[0], if area.rows() > area.cols() { -4161 } else { -4121 })? {
+                -4121 | -4162 => true
+                -4161 | -4159 => false
+                _ => { fail vba.Fault.new(1004) }
+            }
+            push_away(mut m, ask, id, area, is_down)?
+            is_columns = !is_down
+        }
+        if is_from_after && copied.is_none() { look_like_next(mut m, ask, id, area, is_columns)? }
+        if copied is .Some(own) {
+            let place = m.app.book.ranges.add_one(id, sheet_model.Area.cell(area.top, area.left), .Cells)?
+            if own.is_cut {
+                let old = m.app.book.ranges.first(own.range)?
+                let old_sheet = m.app.book.ranges.sheet(own.range)?
+                move_cells(mut m, ask, own.range, place)?
+                if old.is_all_cols() || old.is_all_rows() { m.app.book.shift(ask, old_sheet, whole_lines(old, true))? }
+                is_pasted = true
+            } else {
+                copy_range(mut m, ask, own.range, place, "all")?
+            }
+        }
+    }
+    if is_pasted { m.app.copy_later(.None) }
+}
+
+/// Gives new cells the looks of those after them instead of those before.
+fn look_like_next(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, is_columns: bool) fails { vba.Fault } {
+    let used = used_part(m, id, area)?
+    if is_columns {
+        if area.right + 1 >= sheet_model.MAX_COLS { return }
+        let next = sheet_model.Area.new(used.top, area.right + 1, used.bottom, area.right + 1)
+        let own = sheet_model.Area.new(used.top, area.left, used.bottom, area.right)
+        m.app.book.copy_cells(ask, CopyEnd { id, area: next }, CopyEnd { id, area: own }, "formats")?
+    } else {
+        if area.bottom + 1 >= sheet_model.MAX_ROWS { return }
+        let next = sheet_model.Area.new(area.bottom + 1, used.left, area.bottom + 1, used.right)
+        let own = sheet_model.Area.new(area.top, used.left, area.bottom, used.right)
+        m.app.book.copy_cells(ask, CopyEnd { id, area: next }, CopyEnd { id, area: own }, "formats")?
+    }
+}
+
+/// Makes room for new cells by moving those after them.
+fn push_away(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, is_down: bool) fails { vba.Fault } {
+    if m.app.book.editor.book.sheets[m.app.book.index(id)?].stored_area() is .Some(used) {
+        let bottom = if is_down { used.bottom } else { area.bottom }
+        let right = if is_down { area.right } else { used.right }
+        if bottom >= area.top && right >= area.left {
+            let to = if is_down { moved(sheet_model.Area.cell(area.top, area.left), area.rows().to_i64(), 0)? } else {
+                moved(sheet_model.Area.cell(area.top, area.left), 0, area.cols().to_i64())?
+            }
+            move_area(mut m, ask, CopyEnd { id, area: sheet_model.Area.new(area.top, area.left, bottom, right) }, CopyEnd { id, area: to })?
+        }
+    }
+    // New cells look like those before them.
+    if is_down {
+        if area.top == 0 { return }
+        let before = sheet_model.Area.new(area.top - 1, area.left, area.top - 1, area.right)
+        m.app.book.copy_cells(ask, CopyEnd { id, area: before }, CopyEnd { id, area }, "formats")?
+    } else {
+        if area.left == 0 { return }
+        let before = sheet_model.Area.new(area.top, area.left - 1, area.bottom, area.left - 1)
+        m.app.book.copy_cells(ask, CopyEnd { id, area: before }, CopyEnd { id, area }, "formats")?
+    }
+}
+
+fn delete_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["shift"])?
+    let id = m.app.book.ranges.sheet(range)?
+    let areas = areas_from_end(m, range)?
+    if areas.all({ a => a.is_all_cols() }) || areas.all({ a => a.is_all_rows() }) {
+        // Rows that lie next to each other go at once.
+        let joined: Vec<sheet_model.Area> = []
+        for area in areas {
+            let n = joined.len()
+            if n > 0 {
+                let last = joined[n - 1]
+                let is_next = if area.is_all_cols() { area.bottom + 1 == last.top } else { area.right + 1 == last.left }
+                if is_next || area.touches(last) {
+                    joined[n - 1] = last.union(area)
+                    continue
+                }
+            }
+            joined.push(area)
+        }
+        for area in joined {
+            vba.charge_steps(mut m, ask, 1)?
+            m.app.book.shift(ask, id, whole_lines(area, true))?
+        }
+        return
+    }
+    for area in areas {
+        vba.charge_steps(mut m, ask, 1)?
+        if area.is_all_cols() || area.is_all_rows() {
+            m.app.book.shift(ask, id, whole_lines(area, true))?
+            continue
+        }
+        if delete_table_rows(mut m, ask, id, area)? { continue }
+        let is_up = match long_of(mut m, ask, given[0], if area.rows() > area.cols() { -4159 } else { -4162 })? {
+            -4162 | -4121 => true
+            -4159 | -4161 => false
+            _ => { fail vba.Fault.new(1004) }
+        }
+        close_gap(mut m, ask, id, area, is_up)?
+    }
+}
+
+/// Takes cells away and moves those after them into their place.
+fn close_gap(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, is_up: bool) fails { vba.Fault } {
+    clear_area(mut m, ask, CopyEnd { id, area }, "all")?
+    let .Some(used) = m.app.book.editor.book.sheets[m.app.book.index(id)?].stored_area() else { return }
+    let top = if is_up { area.bottom + 1 } else { area.top }
+    let left = if is_up { area.left } else { area.right + 1 }
+    let bottom = if is_up { used.bottom } else { area.bottom }
+    let right = if is_up { area.right } else { used.right }
+    if top > bottom || left > right { return }
+    let to = sheet_model.Area.cell(area.top, area.left)
+    move_area(mut m, ask, CopyEnd { id, area: sheet_model.Area.new(top, left, bottom, right) }, CopyEnd { id, area: to })?
+}
+
+/// The rows of areas that are not hidden.
+fn visible_rows(sheet: sheet_model.Sheet, areas: [sheet_model.Area]) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for area in areas {
+        let start = area.top
+        for place in sheet.rows.range(area.top, area.bottom) {
+            if !sheet.rows.row(place).hidden { continue }
+            if place.number > start { out.push(sheet_model.Area.new(start, area.left, place.number - 1, area.right)) }
+            start = place.number + 1
+        }
+        if start <= area.bottom { out.push(sheet_model.Area.new(start, area.left, area.bottom, area.right)) }
+    }
+    out
+}

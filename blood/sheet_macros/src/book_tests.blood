@@ -1,0 +1,81 @@
+namespace sheet_macros
+
+fn open_book() -> Book fails { sheet_files.Error, sheet_edit.Error } {
+    let bytes = sheet_files.blank_xlsx(["Data", "Other"])?
+    Book.open(move bytes, sheet_formulas.Moment { now: 46000.0 })?
+}
+
+fn area_of(text: str) -> sheet_model.Area { sheet_model.Area.parse(text) ?? sheet_model.Area {} }
+
+fn log_text(b: Book) -> str {
+    let out: Vec<str> = []
+    for op in b.log { if !op.is_null() { out.push(op.encode()) } }
+    std.text.join(out, "\n")
+}
+
+/// What a cell shows without its format.
+fn shown_at(mut b: Book, id: u32, at: str) -> str fails { vba.Fault } {
+    let area = area_of(at)
+    let index = b.index(id)?
+    let .Some(_) = b.cell(id, area.top, area.left)? else { return "-" }
+    std.text.show(b.editor.book.sheets[index].rows.value_at(area.top, area.left))
+}
+
+fn write_all(mut b: Book, id: u32, list: [(str, str)]) fails { vba.Fault } {
+    for i in 0..list.len {
+        let area = area_of(list[i].0)
+        b.write({ r => no_answer(r) }, id, area.top, area.left, .Typed(list[i].1.clone()))?
+    }
+}
+
+fn no_answer(_r: vba.Request) -> vba.Reply { .Done }
+
+test "written cells become few operations" {
+    let b = open_book()?
+    let id = b.ids[0]
+    for row in 0u32..4 {
+        for col in 0u32..2 { b.write({ r => no_answer(r) }, id, row, col, .Number((row * 2 + col).to_f64(), .None))? }
+    }
+    write_all(mut b, id, [("D1", "=SUM(A1:B4)"), ("D3", "007"), ("D3", "'007"), ("F9", "12%")])?
+    assert shown_at(mut b, id, "D1")? == std.text.show(sheet_model.Value.Number(28.0))
+    let ops = b.finish({ r => no_answer(r) })?
+    assert ops.len() == 3
+    let wanted: Vec<str> = [
+        r#"{"number_format":"0%","op":"format","range":"Data!F9"}"#
+        r#"{"op":"set","range":"Data!A2","values":[[2.0,3.0],[4.0,5.0]],"as_typed":true}"#
+        r#"{"op":"set","sheet":"Data","cells":{"A1":0.0,"B1":1.0,"D1":"=SUM(A1:B4)","D3":"'007","A4":6.0,"B4":7.0,"F9":0.12},"as_typed":true}"#
+    ]
+    assert log_text(b) == std.text.join(wanted, "\n")
+}
+
+test "rows that move give the same in the draft and the file" {
+    let b = open_book()?
+    let id = b.ids[0]
+    write_all(mut b, id, [("A1", "1"), ("A2", "2"), ("A3", "=A1+A2"), ("B5", "=SUM(A1:A3)")])?
+    write_all(mut b, b.ids[1], [("A1", "=Data!A3")])?
+    let range = b.ranges.add_one(id, area_of("A2:A3"), .Cells)?
+    b.shift({ r => no_answer(r) }, id, sheet_formulas.Shift { columns: false, at: 1, count: 2, delete: false })?
+    assert b.applied == 0
+    assert "${b.ranges.first(range)?}" == "A4:A5"
+    write_all(mut b, id, [("A2", "10")])?
+    let seen = "${shown_at(mut b, id, "A5")?} ${shown_at(mut b, id, "B7")?} ${shown_at(mut b, b.ids[1], "A1")?}"
+    let _ = b.finish({ r => no_answer(r) })?
+    assert b.draft.is_open == false
+    let after = "${shown_at(mut b, id, "A5")?} ${shown_at(mut b, id, "B7")?} ${shown_at(mut b, b.ids[1], "A1")?}"
+    assert seen == after
+}
+
+test "formulas that lose cells are calculated in the draft" {
+    let b = open_book()?
+    let (id, other) = (b.ids[0], b.ids[1])
+    b.apply({ r => no_answer(r) }, std.json.Value.parse(r#"{"op":"define_name","name":"Lost","refers_to":"=Data!$A$3"}"#)?)?
+    write_all(mut b, id, [("A1", "1"), ("A2", "2"), ("A3", "4"), ("C1", "=SUM(A1:A3)"), ("D1", "=A3+A1"), ("E1", "=Lost")])?
+    write_all(mut b, other, [("A1", "=SUM(Data!A2:A3)")])?
+    assert "${shown_at(mut b, id, "C1")?} ${shown_at(mut b, id, "D1")?}" == "Value.Number { 0: 7.0 } Value.Number { 0: 5.0 }"
+    assert "${shown_at(mut b, id, "E1")?} ${shown_at(mut b, other, "A1")?}" == "Value.Number { 0: 4.0 } Value.Number { 0: 6.0 }"
+    b.shift({ r => no_answer(r) }, id, sheet_formulas.Shift { columns: false, at: 2, count: 1, delete: true })?
+    assert b.applied < b.log.len()
+    let lost = "Value.Error { 0: ErrorKind.Ref }"
+    assert "${shown_at(mut b, id, "C1")?} ${shown_at(mut b, other, "A1")?}" == "Value.Number { 0: 3.0 } Value.Number { 0: 2.0 }"
+    assert "${shown_at(mut b, id, "D1")?} ${shown_at(mut b, id, "E1")?}" == "$lost $lost"
+}

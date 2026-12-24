@@ -1,0 +1,189 @@
+/// Macros that stay in memory while their workbook is open, so that events, forms that stay open, and variables of modules go on
+/// where they were.
+///
+/// The app sends one task after the other, each with the file as it is then. What a task changed comes back as operations, like after
+/// a single run.
+namespace sheet_macros
+
+/// Something to do for the macros of a workbook.
+pub struct Task {
+    /// The file as it is now, an `.xlsx` or `.xlsm`.
+    pub bytes: Vec<u8>
+    /// The name that the file has now.
+    pub file_name: str
+    /// The sheet that is shown, and the cells that are chosen on it.
+    pub sheet: str = ""
+    pub selection: Vec<sheet_model.Area> = []
+    pub what: What
+}
+
+pub enum What {
+    /// Runs a macro by its name.
+    Run(str)
+    /// Runs what listens to an event.
+    Event(Event)
+    /// Runs the macros whose time has come.
+    Timer
+    /// Runs the macro that took over a key.
+    Key(Key)
+    /// Runs what a person did in a form that stays open while no macro runs.
+    Form(macro_forms.Action)
+}
+
+/// What became of a task.
+pub struct Reply {
+    pub result: Result<Outcome, vba.Fault>
+    /// Whether a procedure of an event said no, such as to closing the workbook.
+    pub is_canceled: bool = false
+    /// The keys that macros took over.
+    pub keys: Vec<Key> = []
+    /// Milliseconds until a macro wants to start by itself: send [[What.Timer]] then.
+    pub next_timer: Option<u64> = .None
+}
+
+/// The macros of an open workbook at work. The app keeps it in a task of its own, as [[Session.perform]] takes as long as the macros
+/// do, and as the people that they ask.
+pub struct Session {
+    has_events: bool
+    limits: vba.Limits
+    seed: u64
+    program: Option<Program> = .None
+    machine: Option<vba.Machine<Excel>> = .None
+    /// Whether the workbook in memory is still that of the file.
+    is_current: bool = false
+    /// Whether the code changed, after which nothing runs any more.
+    pub has_ended: bool = false
+}
+
+/// `has_events` says whether a person turned macros on for the workbook. Without that only what a person starts runs. Nobody should
+/// be able to guess the `seed`.
+pub fn new_session(has_events: bool, limits: vba.Limits, seed: u64) -> Session { Session { has_events, limits, seed } }
+
+/// Does a task. When its answer has changes, the app has to apply them before it sends the next one.
+pub fn Session.perform(mut s: Session, ask: vba.Request -> vba.Reply, move task: Task) -> Reply {
+    s.perform_or_fail(ask, move task) catch { fault => Reply { result: .Err(fault) } }
+}
+
+fn code_changed() -> vba.Fault { vba.Fault.of_kind(.Changed, 0, "The macros in this file changed. Turn them on again to use them.") }
+
+fn Session.perform_or_fail(mut s: Session, ask: vba.Request -> vba.Reply, move task: Task) -> Reply fails { vba.Fault } {
+    if s.has_ended { fail code_changed() }
+    let Task { bytes, file_name, sheet, selection, what } = task
+    let program = if std.mem.replace(mut s.program, .None) is .Some(own) { own } else { Program.read(bytes)? }
+    let is_start = false
+    let m = if std.mem.replace(mut s.machine, .None) is .Some(own) { own } else {
+        is_start = true
+        let new = program.start(bytes.clone(), file_name, ask, s.limits, s.seed) catch {
+            fault => {
+                s.program = .Some(program)
+                fail fault
+            }
+        }
+        if s.has_events { new.app.turn_on_events(heard_events(sources_of(program.project))) }
+        new
+    }
+    if !is_start {
+        let is_same = bytes == m.app.book.bytes
+        if !is_same && !program.is_in(bytes) {
+            s.has_ended = true
+            fail code_changed()
+        }
+        if !is_same || !s.is_current || file_name != m.app.file_name {
+            open_again(mut m, ask, move bytes, file_name, program.project) catch {
+                fault => {
+                    s.is_current = false
+                    s.program = .Some(program)
+                    s.machine = .Some(m)
+                    fail fault
+                }
+            }
+        }
+    }
+    let reply = perform_task(mut m, ask, program.macros, sheet, selection, what)
+    if s.has_events && is_start && what is .Event(.Open) {
+        if reply.result is .Ok(done) {
+            let told = done.clone()
+            for b in m.broken { told.notes.push("Code that cannot run here. ${b.shown()}") }
+            reply.result = .Ok(told)
+        }
+    }
+    // The workbook in memory serves as long as the file is the same.
+    s.is_current = reply.result.is_ok() && !m.app.book.is_changed()
+    s.program = .Some(program)
+    s.machine = .Some(m)
+    reply
+}
+
+/// Takes the file as it is now. Variables, settings, what is selected, and what listens stay.
+fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move bytes: Vec<u8>, file_name: str, project: vba_projects.Project) fails { vba.Fault } {
+    let moment = sheet_formulas.Moment { now: time_now(ask), seed: m.app.book.moment.seed }
+    m.app.book.open_again(move bytes, moment) catch { sheet_edit.Error { message } => fail problem(message) }
+    m.app.file_name = file_name.clone()
+    m.title = file_name.clone()
+    m.app.copy_later(.None)
+    m.app.styles.clear()
+    m.app.given_styles.clear()
+    m.app.last_find = .None
+    m.app.chosen_sheets.clear()
+    m.app.caller = .None
+    m.app.open_fill = .None
+    m.app.shown = ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }
+    m.app.openings += 1
+    m.app.forms.forget_cells()
+    m.app.active = first_sheet(m.app.book)
+    m.app.find_modules(project)
+    m.app.book.track(m.app.events.is_some())
+}
+
+/// Does what a task asks for. True when a procedure of an event said no.
+fn run_task(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, macros: Vec<vba.Macro>, what: What) -> bool fails { vba.Fault } {
+    let is_no = false
+    match what {
+        .Run(name) => run_by_name(mut m, ask, macros, name)?
+        .Event(event) => is_no = happened(mut m, ask, event)?
+        .Timer => run_timers(mut m, ask)?
+        .Key(key) => run_key(mut m, ask, key)?
+        .Form(action) => macro_forms.act_on(mut m, ask, action)?
+    }
+    // What a form shows is part of what was done.
+    macro_forms.publish(mut m, ask)?
+    is_no
+}
+
+fn perform_task(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, macros: Vec<vba.Macro>, sheet: str, selection: [sheet_model.Area], what: What) -> Reply {
+    let is_canceled = false
+    let result = try {
+        vba.begin(mut m, ask)?
+        m.app.book.moment.now = time_now(ask)
+        m.app.look_at(sheet, selection)?
+        let done = try run_task(mut m, ask, macros, what)
+        if done is .Ok(is_no) { is_canceled = is_no }
+        let end: Result<(), vba.Fault> = match done { .Ok(_) => .Ok(()), .Err(fault) => .Err(fault) }
+        vba.finish(mut m, ask, move end)?
+        outcome(mut m, ask)?
+    }
+    if result.is_err() {
+        is_canceled = false
+        m.app.is_inside = false
+        m.app.forgive()
+        // A form whose code failed or was stopped is closed. One that was open besides stays.
+        if what is .Event(_) {} else { macro_forms.close_all(mut m, ask) }
+    }
+    Reply { result, is_canceled, keys: m.app.keys(), next_timer: m.app.next_timer(time_now(ask)) }
+}
+
+/// Takes over which sheet is shown and which cells are chosen on it.
+fn Excel.look_at(mut e: Excel, sheet: str, areas: [sheet_model.Area]) fails { vba.Fault } {
+    e.book.ranges.sweep(0)
+    let .Some(id) = e.book.id_named(sheet) else { return }
+    e.active = id
+    if areas.len > 0 {
+        let is_known = false
+        if e.selections.get_cloned(id) is .Some(own) { is_known = e.book.ranges.areas(own) == areas.to_vec() }
+        if !is_known {
+            let range = e.book.ranges.add(id, areas, .Cells)?
+            e.choose(id, range)
+        }
+    }
+    e.see()
+}

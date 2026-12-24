@@ -1,0 +1,78 @@
+/// Small helpers for operations, which are JSON as the app takes them.
+namespace sheet_macros
+
+/// An operation that is being written.
+struct OpBuilder { fields: std.json.ObjectBuilder }
+
+fn new_op(name: str) -> OpBuilder {
+    let o = OpBuilder { fields: std.json.object() }
+    o.text("op", name)
+    o
+}
+
+fn OpBuilder.put(mut o: OpBuilder, key: str, value: std.json.Value) { o.fields.push(key, value) }
+
+fn OpBuilder.text(mut o: OpBuilder, key: str, value: str) { o.fields.push(key, .Str { value: value.clone() }) }
+
+fn OpBuilder.count(mut o: OpBuilder, key: str, value: u64) { o.fields.push(key, std.json.Value.from_u64(value)) }
+
+fn OpBuilder.number(mut o: OpBuilder, key: str, value: f64) { o.fields.push(key, std.json.Value.from_f64(value)) }
+
+fn OpBuilder.truth(mut o: OpBuilder, key: str, value: bool) { o.fields.push(key, .Bool { value }) }
+
+fn OpBuilder.done(move o: OpBuilder) -> std.json.Value {
+    let OpBuilder { fields } = o
+    fields.finish()
+}
+
+fn json_list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+/// The text of a field, or none when it is missing or something else.
+fn field_text(op: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = op.get_view(key) else { return .None }
+    value.as_str()
+}
+
+fn field_is(op: std.json.Value, key: str, wanted: str) -> bool {
+    let .Some(value) = op.get_view(key) else { return false }
+    let .Some(text) = value.as_str_view() else { return false }
+    text == wanted
+}
+
+/// Whether a field is there with anything but null.
+fn has_field(op: std.json.Value, key: str) -> bool {
+    let .Some(value) = op.get_view(key) else { return false }
+    !value.is_null()
+}
+
+/// Gives a field of an object a value. A new field goes to the end.
+fn set_field(mut op: std.json.Value, key: str, value: std.json.Value) {
+    let old = std.mem.replace(mut op, .Null)
+    let .Object { keys, values } = old else { return }
+    let out = std.json.object()
+    let is_known = false
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            is_known = true
+            out.push(key, value)
+        } else {
+            out.push(keys[i], values[i])
+        }
+    }
+    if !is_known { out.push(key, value) }
+    op = out.finish()
+}
+
+/// Whether two operations say the same about a field, which can be missing in both.
+fn same_field(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    let .Some(x) = a.get_view(key) else { return b.get_view(key).is_none() }
+    let .Some(y) = b.get_view(key) else { return false }
+    x == y
+}
+
+fn is_in(text: str, list: [str]) -> bool {
+    for one in list { if one == text { return true } }
+    false
+}

@@ -1,0 +1,101 @@
+/// Which cells an operation gives new contents, for the events that tell macros about them and for the protection of sheets.
+namespace sheet_macros
+
+/// Cells of a sheet. Without a name it is the one that is shown.
+@derive(Eq, Show)
+struct NamedPlace { sheet: Option<str>, area: sheet_model.Area }
+
+/// A field of an operation that names cells. The sheet can be in a field of its own.
+fn place_in(op: std.json.Value, key: str) -> Option<NamedPlace> {
+    let .Some(text) = field_text(op, key) else { return .None }
+    let range = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { return .None } }
+    let .Some(area) = sheet_model.Area.parse(range.cells) else { return .None }
+    let sheet = range.sheet.clone()
+    if sheet.is_none() { sheet = field_text(op, "sheet") }
+    .Some(NamedPlace { sheet, area })
+}
+
+/// An area that starts at the first cell of another one.
+fn sized(area: sheet_model.Area, rows: u64, cols: u64) -> sheet_model.Area {
+    let out = area
+    out.bottom = std.num.min(area.top.to_u64() + std.num.max(rows, 1) - 1, sheet_model.MAX_ROWS.to_u64() - 1).to_u32()
+    out.right = std.num.min(area.left.to_u64() + std.num.max(cols, 1) - 1, sheet_model.MAX_COLS.to_u64() - 1).to_u32()
+    out
+}
+
+/// How many rows or columns a copy fills: the whole target when it fits into that evenly.
+fn copied_size(to: u32, from: u32) -> u64 { if to % from == 0 { to.to_u64() } else { from.to_u64() } }
+
+/// The number of a column that is given as a number or in letters, counted from 1.
+fn column_in(value: std.json.Value) -> Option<u64> {
+    if value.as_str() is .Some(letters) {
+        let .Some(area) = sheet_model.Area.parse("${letters}1") else { return .None }
+        return .Some(area.left.to_u64() + 1)
+    }
+    value.as_u64()
+}
+
+/// The cells whose contents an operation changes. Looks, sizes, and drawings are not contents.
+fn changed_cells(op: std.json.Value) -> Vec<NamedPlace> {
+    let out: Vec<NamedPlace> = []
+    let is_look = field_is(op, "what", "formats")
+    let name = field_text(op, "op") ?? ""
+    match name {
+        "set" => {
+            if op.get_view("cells") is .Some(cells) {
+                if cells is .Object { keys, .. } {
+                    for key in keys.view_of() {
+                        let range = sheet_parts.split_range(key) catch { sheet_parts.Error { .. } => { continue } }
+                        let .Some(area) = sheet_model.Area.parse(range.cells) else { continue }
+                        let sheet = range.sheet.clone()
+                        if sheet.is_none() { sheet = field_text(op, "sheet") }
+                        out.push(NamedPlace { sheet, area })
+                    }
+                    return out
+                }
+            }
+            let .Some(place) = place_in(op, "range") else { return out }
+            if op.get_view("values") is .Some(values) {
+                if values is .List { items } {
+                    let cols: u64 = 1
+                    for row in items.view_of() { if row is .List { items: own } { cols = std.num.max(cols, own.len()) } }
+                    place.area = sized(place.area, items.len(), cols)
+                }
+            }
+            out.push(place)
+        }
+        "clear" if !is_look => { if place_in(op, "range") is .Some(place) { out.push(place) } }
+        "sort" | "replace" | "remove_duplicates" | "subtotal" => { if place_in(op, "range") is .Some(place) { out.push(place) } }
+        "copy" if !is_look => {
+            let .Some(from) = place_in(op, "from") else { return out }
+            let .Some(to) = place_in(op, "to") else { return out }
+            to.area = sized(to.area, copied_size(to.area.rows(), from.area.rows()), copied_size(to.area.cols(), from.area.cols()))
+            out.push(to)
+        }
+        "move" => {
+            let .Some(from) = place_in(op, "from") else { return out }
+            let .Some(to) = place_in(op, "to") else { return out }
+            to.area = sized(to.area, from.area.rows().to_u64(), from.area.cols().to_u64())
+            out.push(from)
+            out.push(to)
+        }
+        "insert_rows" | "delete_rows" | "insert_columns" | "delete_columns" => {
+            let .Some(given) = op.get_view("at") else { return out }
+            let is_rows = name.ends_with("rows")
+            let .Some(at) = (if is_rows { given.as_u64() } else { column_in(given) }) else { return out }
+            let limit = if is_rows { sheet_model.MAX_ROWS } else { sheet_model.MAX_COLS }
+            if at == 0 || at > limit.to_u64() { return out }
+            let count: u64 = 1
+            if op.get_view("count") is .Some(own) { count = std.num.clamp(own.as_u64() ?? 1, 1, sheet_model.MAX_ROWS.to_u64()) }
+            let first = (at - 1).to_u32()
+            let area = if is_rows {
+                sized(sheet_model.Area.cell(first, 0), count, sheet_model.MAX_COLS.to_u64())
+            } else {
+                sized(sheet_model.Area.cell(0, first), sheet_model.MAX_ROWS.to_u64(), count)
+            }
+            out.push(NamedPlace { sheet: field_text(op, "sheet"), area })
+        }
+        _ => {}
+    }
+    out
+}

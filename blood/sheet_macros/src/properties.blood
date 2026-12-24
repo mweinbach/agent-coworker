@@ -1,0 +1,156 @@
+/// What a workbook says about itself. Who wrote it stays out of reach of macros.
+namespace sheet_macros
+
+fn property_value(mut m: vba.Machine<Excel>, is_custom: bool, word: u64) -> vba.Value {
+    new_object(mut m, vba.Thing { kind: PROPERTY, id: if is_custom { 1 } else { 0 }, a: word })
+}
+
+/// What Type says about a property.
+fn property_kind(value: vba.Value) -> i32 {
+    match value {
+        .Bool(_) => 2
+        .Date(_) => 3
+        .Integer(_) | .Long(_) => 1
+        .Double(v) => if is_small_whole(v) { 1 } else { 5 }
+        _ => 4
+    }
+}
+
+fn is_small_whole(v: f64) -> bool { v == std.f64.floor(v) && std.f64.abs(v) < 2.0e9 }
+
+fn property_json(mut m: vba.Machine<Excel>, value: vba.Value) -> std.json.Value fails { vba.Fault } {
+    match value {
+        .Bool(v) => .Bool { value: v }
+        // Dates are kept as the text that people read.
+        .Text(_) | .Date(_) | .Empty => json_text(vba.to_str(m.heap, value)?)
+        _ => {
+            let number = vba.to_double(m.heap, value)?
+            if is_small_whole(number) { std.json.Value.from_i64(number.to_i64()) } else { std.json.Value.from_f64(number) }
+        }
+    }
+}
+
+/// The place of a property that people added.
+fn custom_place(e: Excel, name: str) -> Option<u64> {
+    for i in 0..e.book.editor.book.properties.custom.len() {
+        if is_same_text(e.book.editor.book.properties.custom[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+fn property(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, is_custom: bool, name: str) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    if is_custom {
+        let at = custom_place(m.app, name) ?? fail vba.Fault.with(5, "There is no property \"$name\".")
+        return from_model(mut m.heap, m.app.book.editor.book.properties.custom[at].value)
+    }
+    for i in 0..sheet_model.PROPERTY_TEXTS.len() {
+        if sheet_model.PROPERTY_TEXTS[i].name == name { return new_text(mut m, m.app.book.editor.book.properties.texts[i]) }
+    }
+    fail vba.refuse(mut m, "read who wrote the file and when (document properties)")
+}
+
+fn property_names(e: Excel, is_custom: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_custom {
+        for own in e.book.editor.book.properties.custom { out.push(own.name.clone()) }
+    } else {
+        for own in sheet_model.PROPERTY_TEXTS { out.push(own.name.clone()) }
+    }
+    out
+}
+
+fn properties_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, is_custom: bool, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => {
+            m.app.book.refresh(ask)?
+            .Long(property_names(m.app, is_custom).len().to_i32())
+        }
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let own = ""
+            if index is .Text(id) {
+                own = m.heap.str_of(id).to_owned()
+                if !is_custom { own = std.text.lower(own) }
+            } else {
+                m.app.book.refresh(ask)?
+                let names = property_names(m.app, is_custom)
+                own = names[place_of(vba.to_long(m.heap, index)?, names.len())?].clone()
+            }
+            // Asking for it tells whether it is there.
+            let _ = property(mut m, ask, is_custom, own)?
+            let word = m.app.word(own)?
+            property_value(mut m, is_custom, word)
+        }
+        "add" => {
+            if !is_custom { fail no_member() }
+            let given = args.bind(["name", "linktocontent", "type", "value", "linksource"])?
+            if truth_of(mut m, ask, given[1], false)? { fail vba.Fault.with(438, "Properties cannot be linked to cells here. Give a value.") }
+            let own = text_of(mut m, ask, given[0])?
+            m.app.book.refresh(ask)?
+            if custom_place(m.app, own).is_some() { fail vba.Fault.application("There is a property \"$own\" already. Change its Value.") }
+            let value = vba.plain(mut m, ask, given[3])?
+            let kept: vba.Value = match long_of(mut m, ask, given[2], 4)? {
+                1 => .Long(vba.to_long(m.heap, value)?)
+                2 => .Bool(vba.to_bool(m.heap, value)?)
+                3 => .Date(vba.to_date(m.heap, value, m.heap.this_year)?)
+                5 => .Double(vba.to_double(m.heap, value)?)
+                _ => {
+                    let text = vba.to_str(m.heap, value)?
+                    new_text(mut m, text)
+                }
+            }
+            let written = property_json(mut m, kept)?
+            set_custom_property(mut m, ask, own, written)?
+            let word = m.app.word(own)?
+            property_value(mut m, true, word)
+        }
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        _ => { fail no_member() }
+    }
+}
+
+fn set_custom_property(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: std.json.Value) fails { vba.Fault } {
+    // The file has the name as it was first written.
+    let own = name.clone()
+    if custom_place(m.app, name) is .Some(at) { own = m.app.book.editor.book.properties.custom[at].name.clone() }
+    let custom = std.json.object()
+    custom.push(own, value)
+    let op = new_op("document_properties")
+    op.put("custom", custom.finish())
+    m.app.book.apply(ask, move op.done())?
+}
+
+fn property_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let is_custom = t.id == 1
+    let own = m.app.word_at(t.a)
+    match name {
+        "" | "value" => property(mut m, ask, is_custom, own)?
+        // The names of the usual ones start with a capital letter in Excel.
+        "name" => new_text(mut m, if is_custom { own } else { capital(own) })
+        "type" => .Long(property_kind(property(mut m, ask, is_custom, own)?))
+        "linktocontent" => .Bool(false)
+        "delete" => {
+            if !is_custom { fail no_member() }
+            let _ = property(mut m, ask, true, own)?
+            set_custom_property(mut m, ask, own, .Null)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn property_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    if name != "" && name != "value" { fail no_member() }
+    let own = m.app.word_at(t.a)
+    let value = vba.plain(mut m, ask, given)?
+    if t.id == 1 {
+        let written = property_json(mut m, value)?
+        set_custom_property(mut m, ask, own, written)?
+        return
+    }
+    let op = new_op("document_properties")
+    op.text(own, vba.to_str(m.heap, value)?)
+    m.app.book.apply(ask, move op.done())?
+}

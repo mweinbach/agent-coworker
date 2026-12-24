@@ -1,0 +1,278 @@
+/// AutoFill, and copying one edge of a range to the rest of it.
+namespace sheet_macros
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// Copies the cells at one edge of a range to the rest of it.
+fn fill_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, direction: str) fails { vba.Fault } {
+    let id = m.app.book.ranges.sheet(range)?
+    for a in m.app.book.ranges.all(range)? {
+        let is_up_or_down = direction == "filldown" || direction == "fillup"
+        if (if is_up_or_down { a.rows() } else { a.cols() }) == 1 { continue }
+        let (from, to) = match direction {
+            "filldown" => (sheet_model.Area.new(a.top, a.left, a.top, a.right), sheet_model.Area.new(a.top + 1, a.left, a.bottom, a.right))
+            "fillup" => (sheet_model.Area.new(a.bottom, a.left, a.bottom, a.right), sheet_model.Area.new(a.top, a.left, a.bottom - 1, a.right))
+            "fillright" => (sheet_model.Area.new(a.top, a.left, a.bottom, a.left), sheet_model.Area.new(a.top, a.left + 1, a.bottom, a.right))
+            _ => (sheet_model.Area.new(a.top, a.right, a.bottom, a.right), sheet_model.Area.new(a.top, a.left, a.bottom, a.right - 1))
+        }
+        vba.charge_steps(mut m, ask, std.num.min(to.cells(), 200_000) / 4)?
+        m.app.book.copy_cells(ask, CopyEnd { id, area: from }, CopyEnd { id, area: to }, "all")?
+    }
+}
+
+/// Lines of the fill that are copied, both from the first to the last one.
+@derive(Copy)
+struct FillPart { from: u32, to: u32, first: u32, last: u32 }
+
+/// Some lines of an area, which are rows when the fill goes up or down.
+fn lines_of(area: sheet_model.Area, first: u32, last: u32, is_down: bool) -> sheet_model.Area {
+    if is_down { sheet_model.Area.new(first, area.left, last, area.right) } else { sheet_model.Area.new(area.top, first, area.bottom, last) }
+}
+
+fn auto_fill(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["destination", "type"])?
+    let target = range_argument(m, given[0])?
+    let kind = long_of(mut m, ask, given[1], 0)?
+    let from = m.app.book.ranges.first(range)?
+    let all = m.app.book.ranges.first(target)?
+    let id = m.app.book.ranges.sheet(range)?
+    let is_down = all.rows() > from.rows()
+    let fits = if is_down { from.left == all.left && from.right == all.right && (from.top == all.top || from.bottom == all.bottom) } else {
+        from.top == all.top && from.bottom == all.bottom && (from.left == all.left || from.right == all.right)
+    }
+    if !fits || !all.covers(from) || m.app.book.ranges.sheet(target)? != id {
+        fail vba.Fault.application("The destination has to start with the range and go on in one direction.")
+    }
+    if from == all { return }
+    // Counted along the direction of the fill.
+    let start = if is_down { from.top } else { from.left }
+    let end = if is_down { from.bottom } else { from.right }
+    let first = if is_down { all.top } else { all.left }
+    let last = if is_down { all.bottom } else { all.right }
+    let count = end - start + 1
+    let what = match kind { 3 => "formats", 4 => "contents", _ => "all" }
+    // The pattern is repeated so that it goes on from the cells it was taken from.
+    let parts: Vec<FillPart> = []
+    if last > end {
+        let whole = (last - end) / count * count
+        if whole > 0 { parts.push(FillPart { from: start, to: end, first: end + 1, last: end + whole }) }
+        if end + whole < last { parts.push(FillPart { from: start, to: start + (last - end - whole) - 1, first: end + whole + 1, last }) }
+    }
+    if first < start {
+        let whole = (start - first) / count * count
+        let rest = start - first - whole
+        if rest > 0 { parts.push(FillPart { from: end + 1 - rest, to: end, first, last: first + rest - 1 }) }
+        if whole > 0 { parts.push(FillPart { from: start, to: end, first: first + rest, last: start - 1 }) }
+    }
+    for p in parts {
+        let source = CopyEnd { id, area: lines_of(from, p.from, p.to, is_down) }
+        m.app.book.copy_cells(ask, source, CopyEnd { id, area: lines_of(from, p.first, p.last, is_down) }, what)?
+    }
+    if kind == 1 || kind == 3 { return }
+    vba.charge_steps(mut m, ask, all.cells())?
+    let first_line = if is_down { from.left } else { from.top }
+    let last_line = if is_down { from.right } else { from.bottom }
+    for line in first_line..=last_line {
+        let source: Vec<vba.Value> = []
+        let has_formula = false
+        for at in start..=end {
+            let row = if is_down { at } else { line }
+            let col = if is_down { line } else { at }
+            source.push(cell_value(mut m, id, row, col, true)?)
+            if m.app.book.cell(id, row, col)? is .Some(cell) { if cell.has_formula() { has_formula = true } }
+            if has_formula { break }
+        }
+        if has_formula { continue }
+        let .Some(series) = series_of(m.heap, source, kind) else { continue }
+        for at in first..=last {
+            if at >= start && at <= end { continue }
+            let new: Written = match series_at(series, at.to_i64() - start.to_i64()) {
+                .Number(v) => .Number(v, .None)
+                // The format was copied, so only the number is needed.
+                .Date(v) => if m.app.book.editor.book.date1904 { written(mut m, ask, .Date(v))? } else { .Number(v, .None) }
+                .Text(text) => .Text(text)
+            }
+            m.app.book.write(ask, id, if is_down { at } else { line }, if is_down { line } else { at }, new)?
+        }
+    }
+}
+
+/// How a fill goes on.
+enum Series {
+    /// The first number, the step, and whether they are dates.
+    Numbers(f64, f64, bool)
+    /// The first number and the factor.
+    Growth(f64, f64)
+    /// The first date and the step in months.
+    Months(f64, i64)
+    Weekdays(f64)
+    /// Text that ends with a number: the text before it, the first number, and the step.
+    Text(str, i64, i64)
+    /// Names of months or days, the place of the first one, and whether they are short.
+    Names(NameList, u64, bool)
+}
+
+@derive(Copy, Eq)
+enum NameList { Months, Days }
+
+fn NameList.count(l: NameList) -> u64 { if l == .Months { 12 } else { 7 } }
+
+fn NameList.name(l: NameList, at: u64) -> str { if l == .Months { MONTHS[at] } else { DAYS[at] } }
+
+/// One value of a series.
+enum SeriesValue { Number(f64), Date(f64), Text(str) }
+
+fn series_of(h: vba.Heap, cells: [vba.Value], kind: i32) -> Option<Series> {
+    if cells.len == 0 { return .None }
+    let is_date = cells[0] is .Date(_)
+    let numbers: Vec<f64> = []
+    for own in cells {
+        match own {
+            .Double(v) | .Date(v) => numbers.push(v)
+            _ => break
+        }
+    }
+    if numbers.len() == cells.len { return number_series(numbers, is_date, kind) }
+    let .Text(id) = cells[0] else { return .None }
+    let text = h.str_of(id).to_owned()
+    if cells.len == 1 {
+        for list in [NameList.Months, NameList.Days] {
+            for is_short in [false, true] {
+                for at in 0..list.count() {
+                    let name = list.name(at)
+                    if is_same_text(if is_short { name[0..3].clone() } else { name }, text) { return .Some(.Names(list, at, is_short)) }
+                }
+            }
+        }
+    }
+    let .Some(own) = ending_number(text) else { return .None }
+    let step: i64 = 1
+    if cells.len > 1 {
+        let .Text(next) = cells[1] else { return .None }
+        let .Some(other) = ending_number(h.str_of(next)) else { return .None }
+        if other.start != own.start { return .None }
+        step = other.number - own.number
+    }
+    .Some(.Text(own.start, own.number, step))
+}
+
+fn number_series(numbers: [f64], is_date: bool, kind: i32) -> Option<Series> {
+    let first = numbers[0]
+    let count = numbers.len
+    if is_date {
+        match kind {
+            7 => { return .Some(.Months(first, 1)) }
+            8 => { return .Some(.Months(first, 12)) }
+            6 => { return .Some(.Weekdays(first)) }
+            _ => {}
+        }
+    }
+    if kind == 10 && count > 1 && first != 0.0 { return .Some(.Growth(first, numbers[1] / first)) }
+    if count == 1 { return if is_date || kind == 2 || kind == 5 || kind == 9 { .Some(.Numbers(first, 1.0, is_date)) } else { .None } }
+    // The line that fits best, which goes through all cells when they are even.
+    let n = count.to_f64()
+    let sum = 0.0
+    for v in numbers { sum += v }
+    let mean_x = (n - 1.0) / 2.0
+    let mean_y = sum / n
+    let above = 0.0
+    let below = 0.0
+    for i in 0..count {
+        let x = i.to_f64() - mean_x
+        above += x * (numbers[i] - mean_y)
+        below += x * x
+    }
+    let step = above / below
+    .Some(.Numbers(mean_y - step * mean_x, step, is_date))
+}
+
+fn series_at(series: Series, at: i64) -> SeriesValue {
+    match series {
+        .Numbers(first, step, is_date) => {
+            // Fifteen digits, so that steps of 0.1 do not end in 0.30000000000000004.
+            let value = rounded_15(first + step * at.to_f64())
+            if is_date { .Date(value) } else { .Number(value) }
+        }
+        .Growth(first, factor) => .Number(first * whole_power(factor, at))
+        .Months(first, step) => .Date(months_later(first, step * at) ?? first)
+        .Weekdays(first) => .Date(weekday_after(first, at))
+        .Text(start, first, step) => .Text("$start${plain_sum(first, step, at)}")
+        .Names(list, first, is_short) => {
+            let count = list.count().to_i64()
+            let name = list.name(mod_floor(first.to_i64() + at, count).to_u64())
+            .Text(if is_short { name[0..3].clone() } else { name })
+        }
+    }
+}
+
+/// `first + step * at`, which stays at the end of the numbers when it is too large.
+fn plain_sum(first: i64, step: i64, at: i64) -> i64 {
+    let v = first.to_f64() + step.to_f64() * at.to_f64()
+    if v >= 9.2e18 { return std.i64.MAX }
+    if v <= -9.2e18 { return std.i64.MIN }
+    first + step * at
+}
+
+fn rounded_15(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return v }
+    std.num.parse_f64(std.text.fmt_f64_sci(v, 14)) catch { std.Malformed { .. } => v }
+}
+
+fn whole_power(factor: f64, power: i64) -> f64 {
+    let base = factor
+    let left = if power < 0 { -power } else { power }
+    let out = 1.0
+    while true {
+        if left % 2 == 1 { out *= base }
+        left /= 2
+        if left == 0 { break }
+        base *= base
+    }
+    if power < 0 { 1.0 / out } else { out }
+}
+
+/// The same day some months later, or the last one of that month.
+fn months_later(serial: f64, months: i64) -> Option<f64> {
+    let p = vba.date_parts(serial)
+    let all = p.year * 12 + p.month - 1 + months
+    let year = std.i64.div_floor(all, 12)
+    let month = mod_floor(all, 12) + 1
+    if year < 100 || year > 9999 { return .None }
+    let .Some(end) = vba.date_from_parts(year, month + 1, 0) else { return .None }
+    let .Some(day) = vba.date_from_parts(year, month, std.num.min(p.day, vba.date_parts(end).day)) else { return .None }
+    let time = std.f64.abs(std.f64.fract(serial))
+    .Some(if day < 0.0 { day - time } else { day + time })
+}
+
+/// Day 1 is a Sunday, and 7 and 0 are Saturdays.
+fn is_weekend(date: f64) -> bool { mod_floor(std.f64.floor(date).to_i64(), 7) < 2 }
+
+fn weekday_after(first: f64, at: i64) -> f64 {
+    let step = if at > 0 { 1.0 } else { -1.0 }
+    let date = first
+    while at != 0 && is_weekend(date) { date -= step }
+    date += (at / 5 * 7).to_f64()
+    let left = at % 5
+    if left < 0 { left = -left }
+    for _ in 0..left {
+        date += step
+        while is_weekend(date) { date += step }
+    }
+    date
+}
+
+struct EndingNumber { start: str, number: i64 }
+
+fn ending_number(text: str) -> Option<EndingNumber> {
+    let start = text.len()
+    while start > 0 && text.byte(start - 1) >= '0' && text.byte(start - 1) <= '9' { start -= 1 }
+    let digits = text[start..text.len()]
+    // Zeros in front, as in a part number, would be lost.
+    if digits.is_empty() || digits.len() > 1 && digits.starts_with("0") { return .None }
+    let number = std.num.parse_i64(digits) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    .Some(EndingNumber { start: text[0..start].clone(), number })
+}
+
+/// The rest of a division, which is never below 0.
+fn mod_floor(a: i64, b: i64) -> i64 { a - std.i64.div_floor(a, b) * b }

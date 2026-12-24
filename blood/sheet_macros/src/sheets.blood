@@ -1,0 +1,508 @@
+/// The workbook, its sheets, and what one sheet can do.
+namespace sheet_macros
+
+/// The sheets of a list, which a word has as numbers with commas between them.
+fn listed_sheets(e: Excel, word: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in e.word_at(word).split(",") { out.push((std.num.parse_u64(part) catch { std.Malformed { .. } => NO_SHEET.to_u64(), std.Overflow { .. } => NO_SHEET.to_u64() }).to_u32()) }
+    out
+}
+
+fn sheets_value(mut m: vba.Machine<Excel>, sheets: [u32]) -> vba.Value fails { vba.Fault } {
+    let text = ""
+    for i in 0..sheets.len() {
+        if i > 0 { text.push(",") }
+        std.text.push_u64(mut text, sheets[i].to_u64())
+    }
+    let word = m.app.word(text)?
+    new_object(mut m, vba.Thing { kind: SHEETS, id: LISTED_SHEETS, a: word })
+}
+
+/// `Sheets` and the like of the workbook, or one of them.
+fn sheet_list(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, which: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let t = vba.Thing { kind: SHEETS, id: which }
+    if args.is_empty() { return new_object(mut m, t) }
+    sheets_get(mut m, ask, t, "item", mut args)?
+}
+
+/// A sheet that is only a chart has no cells to work with, so it is not offered among the worksheets.
+fn is_chart_sheet(sheet: sheet_model.Sheet) -> bool { sheet.part.contains("chartsheets") }
+
+fn sheets_of(e: Excel, t: vba.Thing) -> Vec<u32> {
+    if t.id == LISTED_SHEETS { return listed_sheets(e, t.a) }
+    let out: Vec<u32> = []
+    for i in 0..e.book.ids.len() {
+        let is_chart = is_chart_sheet(e.book.editor.book.sheets[i])
+        if t.id == ALL_SHEETS || (t.id == CHART_SHEETS) == is_chart { out.push(e.book.ids[i]) }
+    }
+    out
+}
+
+fn workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" | "name" | "fullname" => new_text(mut m, m.app.file_name)
+        "path" => new_text(mut m, "")
+        "codename" => new_text(mut m, m.app.shown_module(m.app.workbook_module))
+        "sheets" => sheet_list(mut m, ask, ALL_SHEETS, mut args)?
+        "worksheets" => sheet_list(mut m, ask, WORKSHEETS, mut args)?
+        "charts" => sheet_list(mut m, ask, CHART_SHEETS, mut args)?
+        "activesheet" => sheet_value(mut m, m.app.active)
+        "names" => {
+            if args.is_empty() { return new_object(mut m, vba.Thing { kind: NAMES, id: NO_SHEET }) }
+            names_get(mut m, ask, NO_SHEET, "item", mut args)?
+        }
+        "windows" => {
+            let _ = args.all()
+            new_object(mut m, thing(WINDOW))
+        }
+        "date1904" => .Bool(m.app.book.editor.book.date1904)
+        "hasvbproject" | "saved" => .Bool(true)
+        "readonly" | "protectwindows" | "haspassword" | "isaddin" | "multiuserediting" => .Bool(false)
+        "protectstructure" => .Bool(m.app.book.editor.book.lock.structure)
+        "fileformat" => .Long(52)
+        "styles" => {
+            if args.is_empty() { return new_object(mut m, thing(STYLES)) }
+            styles_get(mut m, ask, "item", mut args)?
+        }
+        "theme" => new_object(mut m, thing(THEME))
+        "colors" => {
+            let given = args.bind(["index"])?
+            let color = indexed(long_of(mut m, ask, given[0], 1)?)?
+            color_number(drawing.Color.from_hex(color) ?? BLACK)
+        }
+        "customviews" => { fail vba.refuse(mut m, "keep views of a workbook (Workbook.CustomViews)") }
+        "parent" => new_object(mut m, thing(APPLICATION))
+        "activate" => .Empty
+        "save" => {
+            vba.note(mut m, "The workbook is saved when the macro has finished.")
+            .Empty
+        }
+        "close" => { fail vba.refuse(mut m, "close workbooks (Workbook.Close)") }
+        "saveas" | "savecopyas" | "exportasfixedformat" => { fail vba.refuse(mut m, "write other files (Workbook.$name)") }
+        "printout" | "printpreview" => { fail vba.refuse(mut m, "print (Workbook.PrintOut)") }
+        "sendmail" | "sendforreview" | "followhyperlink" => { fail vba.refuse(mut m, "use the internet or mail (Workbook.$name)") }
+        "connections" | "queries" | "updatelink" | "linksources" => { fail vba.refuse(mut m, "load data from outside (Workbook.$name)") }
+        "vbproject" => { fail vba.refuse(mut m, "change macros (Workbook.VBProject)") }
+        "builtindocumentproperties" | "customdocumentproperties" => {
+            let is_custom = name.starts_with("custom")
+            if args.is_empty() { return new_object(mut m, vba.Thing { kind: PROPERTIES, id: if is_custom { 1 } else { 0 } }) }
+            properties_get(mut m, ask, is_custom, "item", mut args)?
+        }
+        "title" | "subject" | "keywords" | "comments" => {
+            let word = m.app.word(name)?
+            property_get(mut m, ask, vba.Thing { kind: PROPERTY, a: word }, "")?
+        }
+        _ => {
+            if sheet_workbook_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            if pivot_workbook_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            fail no_member()
+        }
+    }
+}
+
+fn workbook_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) fails { vba.Fault } {
+    match name {
+        "saved" | "checkcompatibility" | "updatelinks" | "forcefullcalculation" | "savelinkvalues" | "removepersonalinformation" | "showpivottablefieldlist" => {}
+        "title" | "subject" | "keywords" | "comments" => {
+            let word = m.app.word(name)?
+            property_put(mut m, ask, vba.Thing { kind: PROPERTY, a: word }, "", value)?
+        }
+        "colors" | "precisionasdisplayed" | "date1904" => { fail vba.Fault.with(438, "Workbook.$name cannot be changed here.") }
+        _ => { fail no_member() }
+    }
+}
+
+/// A sheet by its number from 1 or its name, among those that a thing stands for.
+fn sheet_at(mut m: vba.Machine<Excel>, sheets: [u32], index: vba.Value) -> u32 fails { vba.Fault } {
+    let found: Option<u32> = .None
+    if index is .Text(text) {
+        if m.app.book.id_named(m.heap.str_of(text)) is .Some(id) { if sheets.any({ s => s == id }) { found = .Some(id) } }
+    } else {
+        let at = vba.to_long(m.heap, index)?
+        if at >= 1 && at.to_u64() <= sheets.len() { found = .Some(sheets[at.to_u64() - 1]) }
+    }
+    if found is .Some(id) { return id }
+    fail vba.Fault.with(9, "There is no sheet \"${vba.to_str(m.heap, index)?}\".")
+}
+
+fn sheets_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let sheets = sheets_of(m.app, t)
+    match name {
+        "count" => .Long(sheets.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            if index is .Array(names) {
+                let listed: Vec<u32> = []
+                for i in 0..m.heap.arrays[names.to_u64()].value.items.len() {
+                    let own = vba.plain(mut m, ask, m.heap.arrays[names.to_u64()].value.items[i])?
+                    listed.push(sheet_at(mut m, sheets, own)?)
+                }
+                return sheets_value(mut m, listed)?
+            }
+            let id = sheet_at(mut m, sheets, index)?
+            sheet_value(mut m, id)
+        }
+        "add" | "add2" => add_sheets(mut m, ask, t.id == CHART_SHEETS, mut args)?
+        "select" => {
+            if sheets.is_empty() { return .Empty }
+            for id in sheets { let _ = sheet_get(mut m, ask, id, "activate", mut args)? }
+            show_sheet(mut m, sheets[0])
+            m.app.chosen_sheets = sheets
+            .Empty
+        }
+        "fillacrosssheets" => fill_sheets(mut m, ask, sheets, mut args)?
+        // The macro recorder writes page breaks this way.
+        "hpagebreaks" | "vpagebreaks" => {
+            if sheets.is_empty() { fail vba.Fault.new(9) }
+            sheet_get(mut m, ask, sheets[0], name, mut args)?
+        }
+        "delete" | "move" | "copy" | "printout" | "printpreview" => {
+            // Each one goes right after the given sheet, so the last one has to go first.
+            if name == "move" || name == "copy" {
+                if try { args.bind(["before", "after"])? } is .Ok(given) { if given[0].is_missing() { sheets.reverse() } }
+            }
+            for id in sheets { let _ = sheet_get(mut m, ask, id, name, mut args)? }
+            .Empty
+        }
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        _ => { fail no_member() }
+    }
+}
+
+fn add_sheets(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, is_chart: bool, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["before", "after", "count", if is_chart { "newlayout" } else { "type" }])?
+    if is_chart {
+        let position = position_of(mut m, given[0], given[1])?
+        return add_chart_sheet(mut m, ask, .Some(position))?
+    }
+    let count = long_of(mut m, ask, given[2], 1)?
+    let kind = vba.plain(mut m, ask, given[3])?
+    if kind is .Text(_) { fail vba.refuse(mut m, "use other files (Sheets.Add with a template)") }
+    if !kind.is_missing() && vba.to_long(m.heap, kind)? != -4167 {
+        fail vba.Fault.application("Only sheets with cells can be added. Add a chart with Shapes.AddChart2.")
+    }
+    if count < 1 || count > 255 { fail vba.Fault.new(5) }
+    let first = position_of(mut m, given[0], given[1])?
+    let last = vba.Value.Nothing
+    for position in first..first + count.to_u64() {
+        let id = m.app.book.add_sheet(ask, free_name(m.app.book, "Sheet"), position)?
+        show_sheet(mut m, id)
+        last = sheet_value(mut m, id)
+    }
+    last
+}
+
+/// Where a sheet goes that is put before or after another one. Without either, it goes before the active sheet.
+fn position_of(mut m: vba.Machine<Excel>, before: vba.Value, after: vba.Value) -> u64 fails { vba.Fault } {
+    if before.is_missing() && after.is_missing() { return m.app.book.index(m.app.active)? }
+    let value = if before.is_missing() { after } else { before }
+    let t = m.heap.thing_of(value) ?? fail vba.Fault.new(13)
+    if t.kind != SHEET { fail vba.Fault.new(13) }
+    m.app.book.index(t.id)? + if before.is_missing() { 1 } else { 0 }
+}
+
+/// A name for a new sheet that no sheet has.
+fn free_name(b: Book, base: str) -> str {
+    let number: u64 = 1
+    // One more try than there are sheets always finds one.
+    while b.editor.book.sheet_index("$base$number").is_some() { number += 1 }
+    "$base$number"
+}
+
+fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    match name {
+        "cells" => {
+            let whole = sheet_model.Area.whole_sheet()
+            if args.is_empty() { return cells_value(mut m, id, whole)? }
+            let found = item_area(mut m, ask, whole, .Cells, mut args)?
+            cells_value(mut m, id, found)?
+        }
+        "range" => {
+            let given = args.bind(["cell1", "cell2"])?
+            let range = range_between(mut m, ask, id, given[0], given[1])?
+            range_value(mut m, range)
+        }
+        "rows" | "columns" => {
+            let whole = m.app.book.ranges.add_one(id, sheet_model.Area.whole_sheet(), .Cells)?
+            range_lines(mut m, ask, whole, if name == "rows" { .Rows } else { .Columns }, mut args)?
+        }
+        "name" => new_text(mut m, m.app.book.editor.book.sheets[index].name)
+        "codename" => new_text(mut m, m.app.shown_module(m.app.sheet_modules.get_cloned(id) ?? ""))
+        "index" => .Long(index.to_i32() + 1)
+        "type" => .Long(-4167)
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        "visible" => .Long(match m.app.book.editor.book.sheets[index].visibility { .Visible => -1, .Hidden => 0, .VeryHidden => 2 })
+        "usedrange" => {
+            let used = m.app.book.editor.book.sheets[index].stored_area()
+            cells_value(mut m, id, used ?? sheet_model.Area.cell(0, 0))?
+        }
+        "activate" | "select" => {
+            let replaces = true
+            if name == "select" {
+                let given = args.bind(["replace"])?
+                replaces = truth_of(mut m, ask, given[0], true)?
+            }
+            choose_sheet(mut m, id, if name == "activate" { .Activate } else if replaces { .Select } else { .Add })?
+            .Empty
+        }
+        "calculate" => {
+            m.app.book.calculate()
+            .Empty
+        }
+        "delete" => {
+            before_delete(mut m, ask, id)?
+            m.app.book.delete_sheet(ask, id)?
+            if m.app.active == id { m.app.active = m.app.book.ids[std.num.min(index, m.app.book.ids.len() - 1)] }
+            .Bool(true)
+        }
+        "move" => {
+            let given = args.bind(["before", "after"])?
+            if given[0].is_missing() && given[1].is_missing() { fail vba.refuse(mut m, "make other workbooks (Worksheet.Move without a place)") }
+            let position = position_of(mut m, given[0], given[1])?
+            // The sheet leaves a gap where it was.
+            if position > index { position -= 1 }
+            m.app.book.move_sheet(ask, id, position)?
+            show_sheet(mut m, id)
+            .Empty
+        }
+        "copy" => {
+            let given = args.bind(["before", "after"])?
+            if given[0].is_missing() && given[1].is_missing() { fail vba.refuse(mut m, "make other workbooks (Worksheet.Copy without a place)") }
+            let position = position_of(mut m, given[0], given[1])?
+            let new = m.app.book.copy_sheet(ask, id, copy_name(m.app.book, m.app.book.sheet_name(id)?), position)?
+            show_sheet(mut m, new)
+            .Empty
+        }
+        "enableselection" => setting_value(mut m, selection_key(id)) ?? .Long(0)
+        "tab" => new_object(mut m, vba.Thing { kind: TAB, id })
+        "names" => {
+            if args.is_empty() { return new_object(mut m, vba.Thing { kind: NAMES, id }) }
+            names_get(mut m, ask, id, "item", mut args)?
+        }
+        "displaypagebreaks" => .Bool(false)
+        "enableformatconditionscalculation" | "enablecalculation" => .Bool(true)
+        "scrollarea" => setting_value(mut m, "scrollarea $id") ?? new_text(mut m, "")
+        "setbackgroundpicture" => { fail vba.refuse(mut m, "use other files (Worksheet.SetBackgroundPicture)") }
+        "autofiltermode" => .Bool(m.app.book.editor.book.sheets[index].auto_filter.is_some())
+        "filtermode" => .Bool(is_filter_on(m, id)?)
+        "paste" => {
+            let given = args.bind(["destination", "link"])?
+            if given[0].is_missing() && paste_shape(mut m, ask, id)? { return .Empty }
+            let target = if given[0] is .Object(_) { range_of_value(m.heap, given[0]) ?? fail vba.Fault.new(13) } else { m.app.selection()? }
+            paste(mut m, ask, target)?
+            .Empty
+        }
+        "evaluate" => {
+            let given = args.bind(["name"])?
+            let text = text_of(mut m, ask, given[0])?
+            let active = std.mem.replace(mut m.app.active, id)
+            let result = evaluate_text(mut m, ask, text) catch {
+                fault => {
+                    m.app.active = active
+                    fail fault
+                }
+            }
+            m.app.active = active
+            result
+        }
+        "next" => if index + 1 < m.app.book.ids.len() { sheet_value(mut m, m.app.book.ids[index + 1]) } else { .Nothing }
+        "previous" => if index > 0 { sheet_value(mut m, m.app.book.ids[index - 1]) } else { .Nothing }
+        "standardwidth" => .Double(m.app.book.editor.book.sheets[index].default_col_width ?? 8.43)
+        "standardheight" => .Double(m.app.book.editor.book.sheets[index].default_row_height ?? 15.0)
+        "oleobjects" => { fail vba.refuse(mut m, "use controls and embedded files (Worksheet.OLEObjects)") }
+        "saveas" | "exportasfixedformat" => { fail vba.refuse(mut m, "write other files (Worksheet.$name)") }
+        "printout" | "printpreview" => { fail vba.refuse(mut m, "print (Worksheet.PrintOut)") }
+        "querytables" => { fail vba.refuse(mut m, "load data from outside (Worksheet.QueryTables)") }
+        "checkboxes" | "optionbuttons" | "dropdowns" | "listboxes" | "spinners" | "scrollbars" | "groupboxes" | "labels" | "editboxes" => {
+            fail vba.Fault.with(438, "Of the form controls, macros can only use buttons here (Worksheet.Buttons).")
+        }
+        _ => {
+            if sheet_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
+            if drawing_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
+            if pivot_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
+            fail no_member()
+        }
+    }
+}
+
+/// Where the setting of a sheet for what can be selected on it is kept.
+fn selection_key(sheet: u32) -> str { "enableselection $sheet" }
+
+/// How a sheet is chosen: brought to the front of those that are selected together, selected alone, or added to the others.
+@derive(Copy, Eq)
+enum Choice { Activate, Select, Add }
+
+fn choose_sheet(mut m: vba.Machine<Excel>, id: u32, how: Choice) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    if m.app.book.editor.book.sheets[index].visibility != .Visible { fail vba.Fault.application("A hidden sheet cannot be selected.") }
+    // Sheets that are selected together stay so when another of them comes to the front.
+    if how == .Activate && m.app.chosen_sheets.contains(id) {
+        m.app.active = id
+        leave_shapes(mut m)
+        return
+    }
+    if how != .Add {
+        show_sheet(mut m, id)
+        return
+    }
+    for own in [m.app.active, id] { if !m.app.chosen_sheets.contains(own) { m.app.chosen_sheets.push(own) } }
+}
+
+fn sheet_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    let sheet = m.app.book.sheet_name(id)?
+    match name {
+        "name" => {
+            let new = text_of(mut m, ask, value)?
+            if new == sheet { return }
+            let op = new_op("rename_sheet")
+            op.text("sheet", sheet)
+            op.text("name", new)
+            m.app.book.apply(ask, move op.done())?
+        }
+        "visible" => {
+            let own = vba.plain(mut m, ask, value)?
+            let state = if own is .Bool(shown) { if shown { -1 } else { 0 } } else { vba.to_long(m.heap, own)? }
+            // Anything else is hidden so that only a macro can show it again.
+            let is_shown = state == -1
+            let op = new_op("sheet_view")
+            op.text("sheet", sheet)
+            op.truth("hidden", !is_shown)
+            if state == 2 { op.truth("very_hidden", true) }
+            m.app.book.apply(ask, move op.done())?
+            if is_shown || m.app.active != id { return }
+            for i in 0..m.app.book.ids.len() {
+                if m.app.book.editor.book.sheets[i].visibility == .Visible {
+                    m.app.active = m.app.book.ids[i]
+                    break
+                }
+            }
+        }
+        "autofiltermode" => {
+            // It can only be turned off this way.
+            if truth_of(mut m, ask, value, false)? || m.app.book.editor.book.sheets[index].auto_filter.is_none() { return }
+            clear_filter(mut m, ask, id)?
+            let op = new_op("auto_filter")
+            op.text("sheet", sheet)
+            op.truth("remove", true)
+            m.app.book.apply(ask, move op.done())?
+        }
+        "enableselection" => {
+            let own = vba.plain(mut m, ask, value)?
+            m.app.set(m.heap, selection_key(id), own)?
+        }
+        "scrollarea" => {
+            let own = vba.plain(mut m, ask, value)?
+            m.app.set(m.heap, "scrollarea $id", own)?
+            vba.note(mut m, "A sheet can be scrolled everywhere, whatever its ScrollArea is.")
+        }
+        "displaypagebreaks" | "enablecalculation" | "enableautofilter" | "enableoutlining" | "enableformatconditionscalculation" | "enablepivottable" => {}
+        _ => { fail no_member() }
+    }
+}
+
+fn tab_get(m: vba.Machine<Excel>, id: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let color = m.app.book.editor.book.sheets[m.app.book.index(id)?].tab_color
+    match name {
+        "color" => if color is .Some(own) { color_number(own) } else { .Bool(false) }
+        "colorindex" => .Long(index_of_color(color, NONE))
+        "tintandshade" => .Double(0.0)
+        _ => { fail no_member() }
+    }
+}
+
+fn tab_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, name: str, given: vba.Value) fails { vba.Fault } {
+    let sheet = m.app.book.sheet_name(id)?
+    let value = vba.plain(mut m, ask, given)?
+    let color = "none"
+    match name {
+        "color" => {
+            let is_off = if value is .Bool(v) { !v } else { false }
+            if !is_off { color = color_text(m.heap, value)? }
+        }
+        "colorindex" => color = indexed(vba.to_long(m.heap, value)?)?
+        "themecolor" => color = theme_color(mut m, ask, value)?
+        "tintandshade" => {
+            let amount = vba.to_double(m.heap, value)?
+            let .Some(own) = m.app.book.editor.book.sheets[m.app.book.index(id)?].tab_color else { return }
+            if amount == 0.0 { return }
+            color = hex_text(tint(own, amount))
+        }
+        _ => { fail no_member() }
+    }
+    let op = new_op("sheet_view")
+    op.text("sheet", sheet)
+    op.text("tab_color", color)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// The name of a copy of a sheet, which has at most 31 characters.
+fn copy_name(b: Book, source: str) -> str {
+    let number: u64 = 2
+    while true {
+        let end = " ($number)"
+        let out = ""
+        let room = 31 - end.len()
+        for c in source.chars() {
+            if room == 0 { break }
+            std.text.push_char(mut out, c)
+            room -= 1
+        }
+        out.push(end)
+        if b.editor.book.sheet_index(out).is_none() { return out }
+        number += 1
+    }
+    ""
+}
+
+/// Makes a sheet the active one, and the only one that is selected.
+fn show_sheet(mut m: vba.Machine<Excel>, id: u32) {
+    m.app.active = id
+    leave_drawings(mut m)
+    m.app.chosen_sheets = [id]
+}
+
+/// Sheets.FillAcrossSheets: puts the cells of one sheet on the others as well.
+fn fill_sheets(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheets: [u32], mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["range", "type"])?
+    let range = range_argument(m, given[0])?
+    let what = match long_of(mut m, ask, given[1], -4104)? {
+        -4104 => "all"
+        2 => "contents"
+        -4122 => "formats"
+        _ => { fail vba.Fault.new(5) }
+    }
+    let from = m.app.book.ranges.sheet(range)?
+    for id in sheets {
+        if id == from { continue }
+        for area in m.app.book.ranges.all(range)? { m.app.book.copy_cells(ask, CopyEnd { id: from, area }, CopyEnd { id, area }, what)? }
+    }
+    .Empty
+}
+
+/// `Range("A1")`, `Range("A1", "B5")`, or `Range(Cells(1, 1), Cells(5, 2))`.
+fn range_between(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, first: vba.Value, last: vba.Value) -> Range fails { vba.Fault } {
+    let start = named_range(mut m, ask, sheet, first)?
+    if last.is_missing() { return start }
+    let own = m.app.book.ranges.sheet(start)?
+    let end = named_range(mut m, ask, own, last)?
+    if own != m.app.book.ranges.sheet(end)? || own != sheet { fail vba.Fault.application("The cells are on another sheet than the range.") }
+    let area = m.app.book.ranges.first(start)?.union(m.app.book.ranges.first(end)?)
+    m.app.book.ranges.add_one(sheet, area, .Cells)?
+}
+
+/// A range itself, or the one that a text names.
+fn named_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, value: vba.Value) -> Range fails { vba.Fault } {
+    if range_of_value(m.heap, value) is .Some(range) { return range }
+    let text = text_of(mut m, ask, value)?
+    sheet_range(mut m, ask, sheet, text)?
+}
+
+/// A length in points from a value.
+fn points_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> f64 fails { vba.Fault } {
+    let points = number_of(mut m, ask, value)?
+    if !(points >= 0.0 && points <= 100_000.0) { fail vba.Fault.new(5) }
+    points
+}

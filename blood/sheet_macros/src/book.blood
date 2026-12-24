@@ -1,0 +1,568 @@
+/// The workbook that a macro reads and changes, and the operations that make the same changes to the file.
+///
+/// The workbook is open in a [[sheet_edit.Editor]], and every change of a macro is an operation in the log. Most are applied at
+/// once. The most frequent ones are not, as a macro can write a hundred thousand cells one by one:
+///
+/// - Values, formulas, and looks go into the workbook of the editor directly, as a draft, and are kept beside it. [[Book.flush]]
+///   makes a few operations of them, with many cells in each.
+/// - Sizes of rows and columns go into the draft and into the log.
+///
+/// Before any other operation, [[Book.catch_up]] takes the draft back, so that the editor has its workbook as it was, and applies
+/// the operations that it has not seen. A macro never sees a difference.
+namespace sheet_macros
+
+/// Cells that one statement may write.
+const MAX_WRITE: u64 = 1_000_000
+/// Cells that the macro may add in all.
+const MAX_NEW_CELLS: u64 = 3_000_000
+/// Areas whose looks are changed cell by cell. Larger ones go through the file.
+const MAX_LOOK: u64 = 200_000
+/// More changed places than this are taken as one large one.
+const MAX_TOUCHED: u64 = 1_000
+/// Cells in one operation that writes a block.
+const MAX_BLOCK: u64 = 100_000
+/// How many cells the search for the kind of a typed formula may look at.
+const ARRAY_WORK: u64 = 1_000_000
+/// States of the editor that are kept, to change an operation that was applied already, and the most bytes they take.
+const MAX_POINTS: u64 = 32
+const MAX_HISTORY: u64 = 64_000_000
+/// Operations in the log, with those that were taken out again.
+const MAX_LOG: u64 = 200_000
+/// Bytes of all texts that are written into cells, also of those that are gone.
+const MAX_TEXTS: u64 = 256_000_000
+
+pub struct Book {
+    /// The file as the macro found it.
+    bytes: Vec<u8>
+    /// Its workbook is what the macro sees. Only the functions of this type may change it.
+    editor: sheet_edit.Editor
+    /// A number for each sheet that stays the same when sheets move.
+    ids: Vec<u32> = []
+    next_id: u32 = 0
+    log: Vec<std.json.Value> = []
+    /// How many operations the editor has seen.
+    applied: u64 = 0
+    /// States of the editor, each with how many operations it had seen.
+    points: Vec<EditorPoint> = []
+    draft: Draft = Draft {}
+    formulas: sheet_formulas.Formulas
+    formats: sheet_model.FormatCache
+    /// Written cells that are not in the log yet. A cell can be there more than once, and the last one counts.
+    written: Vec<WrittenCell> = []
+    /// When the list of them is tidied up.
+    written_limit: u64 = 4096
+    /// What was typed for cells whose value does not say it.
+    typed_texts: Vec<str> = []
+    /// Looks that are not in the log yet.
+    looks: Vec<WaitingLook> = []
+    /// What changed since the formulas were calculated.
+    stale: Vec<sheet_formulas.Place> = []
+    /// Formulas that the macro wrote since then.
+    typed: Vec<sheet_formulas.Key> = []
+    /// Areas that one formula fills, by the place of their sheet.
+    arrays: Vec<sheet_formulas.Place> = []
+    /// Sheets with formulas that can fill an area, also when that is one cell now.
+    array_sheets: Vec<u32> = []
+    /// Whether a formula may fill more or fewer cells when it is calculated.
+    has_spills: bool = false
+    /// What style a style becomes with a look, by both numbers and the edges.
+    styles: std.BTreeMap<(u32, u32, u8), u32>
+    look_ids: std.BTreeMap<str, u32>
+    ranges: Ranges = Ranges {}
+    new_cells: u64 = 0
+    text_bytes: u64 = 0
+    /// The protected sheets that this macro, or one before it, may change all the same.
+    trusted: Vec<u32> = []
+    /// The cells that got new contents, by the number of their sheet, while events want to know about them.
+    is_tracking: bool = false
+    touched: Vec<sheet_formulas.Place> = []
+    /// How many cells were written.
+    writes: u64 = 0
+    /// Steps that the macro has to pay for, as an operation takes much longer than a line of code.
+    work: u64 = 0
+    /// The time for formulas.
+    moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+}
+
+/// What the workbook of the editor was before values and looks went into it.
+@derive(Default)
+struct Draft {
+    is_open: bool = false
+    /// How many styles there were.
+    styles: u64 = 0
+    /// What is around the rows of the sheets where that is different now.
+    sheets: Vec<Option<SheetBefore>> = []
+    names: Option<Vec<sheet_model.DefinedName>> = .None
+}
+
+@derive(Copy)
+struct EditorPoint { applied: u64, version: sheet_edit.EditorVersion }
+
+/// `cell` is as it was written, for the sheet with the number `id`.
+@derive(Copy)
+struct WrittenCell { id: u32, row: u32, cell: sheet_model.Cell, typed: u32 = NOT_TYPED }
+
+const NOT_TYPED: u32 = 0xffff_ffff
+
+struct WaitingLook { id: u32, area: sheet_model.Area, look: std.json.Value }
+
+/// What a macro puts in a cell.
+enum Written {
+    Empty
+    /// A number, and the format it gets when the cell has none.
+    Number(f64, Option<str>)
+    Bool(bool)
+    /// Text that stays text.
+    Text(str)
+    /// Text that is read as if a person typed it.
+    Typed(str)
+}
+
+/// What macros remember of the sheets of a workbook while its file is changed and opened again: the number, the part, and the
+/// name of each.
+struct KnownSheet { id: u32, part: str, name: str }
+
+fn limit_of_cells() -> vba.Fault { vba.Fault.limit("The macro fills too many cells.") }
+
+fn too_many_changes() -> vba.Fault { vba.Fault.limit("The macro makes too many changes.") }
+
+/// The error of an operation, without what the editor says around it for lists of operations.
+fn plain_error(text: str) -> vba.Fault {
+    let out = text.clone()
+    if out.starts_with("Operation ") {
+        let end = out.find("): ") catch { NotFound { .. } => 0 }
+        if end > 0 { out = out[end + 3..out.len()].clone() }
+    }
+    if out.ends_with(" Nothing was changed.") { out = out[0..out.len() - 21].clone() }
+    vba.Fault.application(out)
+}
+
+fn Book.open(move bytes: Vec<u8>, moment: sheet_formulas.Moment) -> Book fails { sheet_edit.Error } {
+    let editor = sheet_edit.Editor.open(bytes.clone(), moment.now, office_files.Progress.new())?
+    let b = Book {
+        bytes, editor, formulas: sheet_formulas.Formulas.new(), formats: sheet_model.FormatCache.new(), styles: std.BTreeMap.new()
+        look_ids: std.BTreeMap.new(), moment
+    }
+    b.number_sheets([])
+    b.scan()
+    b
+}
+
+/// Opens the file as it is now, and keeps the numbers of the sheets and all ranges.
+fn Book.open_again(mut b: Book, move bytes: Vec<u8>, moment: sheet_formulas.Moment) fails { sheet_edit.Error } {
+    let known: Vec<KnownSheet> = []
+    for i in 0..b.ids.len() {
+        if i < b.editor.book.sheets.len() {
+            known.push(KnownSheet { id: b.ids[i], part: b.editor.book.sheets[i].part.clone(), name: b.editor.book.sheets[i].name.clone() })
+        }
+    }
+    let new = Book.open(move bytes, moment)?
+    new.next_id = b.next_id
+    new.ranges = std.mem.take(mut b.ranges)
+    new.trusted = std.mem.take(mut b.trusted)
+    new.is_tracking = b.is_tracking
+    new.number_sheets(known)
+    b = new
+}
+
+/// Gives the sheets the numbers that they had before.
+fn Book.number_sheets(mut b: Book, known: [KnownSheet]) {
+    let is_taken: Vec<bool> = []
+    for _ in 0..known.len { is_taken.push(false) }
+    let found: Vec<Option<u32>> = []
+    for sheet in b.editor.book.sheets {
+        let own: Option<u32> = .None
+        for i in 0..known.len {
+            if own.is_some() || is_taken[i] || known[i].part != sheet.part { continue }
+            own = .Some(known[i].id)
+            is_taken[i] = true
+        }
+        found.push(own)
+    }
+    b.ids.clear()
+    for at in 0..found.len() {
+        let own = found[at]
+        for i in 0..known.len {
+            if own.is_some() || is_taken[i] || known[i].name != b.editor.book.sheets[at].name { continue }
+            own = .Some(known[i].id)
+            is_taken[i] = true
+        }
+        if own is .Some(id) { b.ids.push(id) } else { b.ids.push(b.new_id()) }
+    }
+}
+
+fn Book.new_id(mut b: Book) -> u32 {
+    b.next_id += 1
+    b.next_id - 1
+}
+
+/// Another value after every change of cells.
+fn Book.stamp(b: Book) -> (u64, u64) { (b.log.len(), b.writes) }
+
+/// Whether anything was changed, so that the file is not the same any more.
+fn Book.is_changed(b: Book) -> bool { !b.log.is_empty() || !b.written.is_empty() || !b.looks.is_empty() }
+
+/// The place of a sheet, which can have been deleted.
+fn Book.index(b: Book, id: u32) -> u64 fails { vba.Fault } {
+    for i in 0..b.ids.len() { if b.ids[i] == id { return i } }
+    fail vba.Fault.with(424, "The sheet was deleted.")
+}
+
+fn Book.has_sheet(b: Book, id: u32) -> bool {
+    for own in b.ids { if own == id { return true } }
+    false
+}
+
+/// The number of the sheet with a name.
+fn Book.id_named(b: Book, name: str) -> Option<u32> {
+    let .Some(at) = b.editor.book.sheet_index(name) else { return .None }
+    .Some(b.ids[at.to_u64()])
+}
+
+fn Book.sheet_name(b: Book, id: u32) -> str fails { vba.Fault } { b.editor.book.sheets[b.index(id)?].name.clone() }
+
+/// Cells with the name of their sheet, as operations want them.
+fn Book.name(b: Book, id: u32, area: sheet_model.Area) -> str fails { vba.Fault } {
+    sheet_parts.full_name(b.editor.book.sheets[b.index(id)?].name, area)
+}
+
+// Cells that change, for events
+
+/// Starts or stops to keep the cells that change.
+fn Book.track(mut b: Book, is_on: bool) {
+    b.is_tracking = is_on
+    b.touched.clear()
+}
+
+/// Keeps cells that change. Those next to each other become one area.
+fn Book.remember_touched(mut b: Book, id: u32, area: sheet_model.Area) {
+    if !b.is_tracking { return }
+    let n = b.touched.len()
+    if n > 0 && b.touched[n - 1].sheet == id {
+        let last = b.touched[n - 1].area
+        let joined = last.union(area)
+        if n >= MAX_TOUCHED || joined.cells() <= last.cells() + area.cells() {
+            b.touched[n - 1].area = joined
+            // Whole rows that are complete are joined too.
+            if n > 1 && b.touched[n - 2].sheet == id {
+                let before = b.touched[n - 2].area
+                if before.union(joined).cells() == before.cells() + joined.cells() {
+                    b.touched[n - 2].area = before.union(joined)
+                    b.touched.truncate(n - 1)
+                }
+            }
+            return
+        }
+    }
+    b.touched.push(sheet_formulas.Place { sheet: id, area })
+}
+
+/// The cells that an operation will change, by the numbers of their sheets.
+fn Book.places_of(b: Book, op: std.json.Value) -> Vec<sheet_formulas.Place> {
+    let out: Vec<sheet_formulas.Place> = []
+    if !b.is_tracking { return out }
+    for place in changed_cells(op) {
+        if b.named_index(place.sheet) is .Some(at) { out.push(sheet_formulas.Place { sheet: b.ids[at], area: place.area }) }
+    }
+    out
+}
+
+// The draft
+
+/// Gets the workbook of the editor ready to be changed here.
+fn Book.start_draft(mut b: Book) {
+    if b.draft.is_open { return }
+    b.draft = Draft { is_open: true, styles: b.editor.book.styles.len() }
+    for sheet in mut b.editor.book.sheets {
+        sheet.rows.start_watching()
+        b.draft.sheets.push(.None)
+    }
+}
+
+/// Gives the editor its workbook back as it was.
+fn Book.drop_draft(mut b: Book) {
+    if !b.draft.is_open { return }
+    let draft = std.mem.take(mut b.draft)
+    for i in 0..b.editor.book.sheets.len() {
+        if b.editor.book.sheets[i].rows.stop_watching() is .Some(before) { let _ = b.editor.book.sheets[i].rows.go_back(before) }
+        let before = std.mem.replace(mut draft.sheets[i], .None)
+        if before is .Some(own) { own.put_back(mut b.editor.book.sheets[i]) }
+    }
+    let names = std.mem.replace(mut draft.names, .None)
+    if names is .Some(own) { b.editor.book.names = own }
+    b.editor.book.styles.truncate(draft.styles)
+    b.forget_work()
+}
+
+/// Forgets what was only true for the draft.
+fn Book.forget_work(mut b: Book) {
+    b.stale.clear()
+    b.typed.clear()
+    b.styles.clear()
+    b.look_ids.clear()
+}
+
+/// Looks for formulas that fill several cells.
+fn Book.scan(mut b: Book) {
+    b.has_spills = false
+    b.arrays.clear()
+    b.array_sheets.clear()
+    for i in 0..b.editor.book.sheets.len() {
+        let sheet: view sheet_model.Sheet = b.editor.book.sheets[i]
+        for block in sheet.rows.blocks() {
+            if !block.has_extras() { continue }
+            for at in 0..block.len() {
+                for cell in block.row(at).cells {
+                    if cell.extra_id == 0 { continue }
+                    if sheet.rows.extra(cell) is .Some(extra) {
+                        if extra.spills { b.has_spills = true }
+                        if extra.array is .Some(area) {
+                            if area.cells() > 1 { b.arrays.push(sheet_formulas.Place { sheet: i.to_u32(), area }) }
+                            if !is_place_in(b.array_sheets, i.to_u32()) { b.array_sheets.push(i.to_u32()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Cells
+
+fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col: u32, input: Written) fails { vba.Fault } {
+    let index = b.index(id)?
+    // Only the first cell of merged cells holds something.
+    if !b.editor.book.sheets[index].merges.is_empty() {
+        if b.editor.book.sheets[index].merge_at(row, col) is .Some(m) { if m.top != row || m.left != col { return } }
+    }
+    let own = sheet_model.Area.cell(row, col)
+    b.guard_cells(index, own)?
+    if b.editor.book.sheets[index].rows.cell(row, col).is_none() {
+        b.new_cells += 1
+        if b.new_cells > MAX_NEW_CELLS { fail limit_of_cells() }
+    }
+    for i in 0..b.arrays.len() {
+        if b.arrays[i].sheet.to_u64() != index || !b.arrays[i].area.contains(row, col) { continue }
+        // Lets the file take apart a formula that fills several cells before one of them is written.
+        let op = new_op("clear")
+        op.text("range", b.name(id, own)?)
+        op.text("what", "contents")
+        b.apply(ask, move op.done())?
+        break
+    }
+    b.start_draft()
+    let style = b.editor.book.sheets[index].style_at(row, col)
+    let cell = sheet_model.Cell.at(col)
+    cell.style = style
+    let typed = NOT_TYPED
+    let new_format: Option<str> = .None
+    match input {
+        .Empty => {}
+        .Number(v, format) => {
+            cell.set_number(v)
+            new_format = format.clone()
+        }
+        .Bool(v) => cell.set_bool(v)
+        .Text(text) => cell.set_text(b.text_id(index, text)?)
+        .Typed(text) => {
+            if is_longer(text, sheet_model.MAX_CELL_CHARS) {
+                fail vba.Fault.application("A cell can hold at most ${sheet_model.MAX_CELL_CHARS} characters.")
+            }
+            let at = b.formats.place(b.editor.book.style(style).number_format)
+            match sheet_model.parse_typed(text, b.formats.at(at), b.editor.book.date1904) {
+                .Empty => {}
+                .Formula(formula) => {
+                    sheet_formulas.check(formula) catch {
+                        sheet_formulas.Error { message } => fail vba.Fault.application("The formula =$formula cannot be used. $message")
+                    }
+                    cell.formula_id = b.formula_id(index, col, formula)?
+                }
+                .Value { value, format } => {
+                    match value {
+                        .Number(v) => cell.set_number(v)
+                        .Bool(v) => cell.set_bool(v)
+                        .Error(kind) => {
+                            cell.set_error(kind)
+                            typed = b.typed_texts.len().to_u32()
+                            b.typed_texts.push(text.clone())
+                        }
+                        .Text(own) => cell.set_text(b.text_id(index, own)?)
+                        .Empty => {}
+                    }
+                    new_format = format.clone()
+                }
+                .Text(own) => cell.set_text(b.text_id(index, own)?)
+            }
+        }
+    }
+    b.editor.book.sheets[index].rows.put(row, cell)
+    if cell.has_formula() { b.typed.push(sheet_formulas.Key.new(index.to_u32(), row, col)) }
+    b.touch(index, own)
+    b.remember_touched(id, own)
+    b.writes += 1
+    b.keep_written(WrittenCell { id, row, cell, typed })
+    if new_format is .Some(format) {
+        let at = b.formats.place(b.editor.book.style(style).number_format)
+        if b.formats.at(at).is_general() {
+            let look = std.json.object()
+            look.push("number_format", json_text(format))
+            b.look(ask, id, own, move look.finish())?
+        }
+    }
+}
+
+/// Whether a text has more characters than this.
+fn is_longer(text: str, limit: u64) -> bool { text.len() > limit && std.text.char_count(text) > limit }
+
+/// The number of a formula in the rows of a sheet.
+fn Book.formula_id(mut b: Book, index: u64, col: u32, formula: str) -> u32 fails { vba.Fault } {
+    b.count_text(formula)?
+    let cell = b.editor.book.sheets[index].rows.pack(col, sheet_model.CellData { formula: .Some(formula.clone()) })
+    cell.formula_id
+}
+
+/// The number of a text in the rows of a sheet.
+fn Book.text_id(mut b: Book, index: u64, text: str) -> u32 fails { vba.Fault } {
+    b.count_text(text)?
+    b.editor.book.sheets[index].rows.add_text(text)
+}
+
+/// Rows keep all texts that cells had, so a macro may not write new ones without an end.
+fn Book.count_text(mut b: Book, text: str) fails { vba.Fault } {
+    b.text_bytes += text.len()
+    if b.text_bytes > MAX_TEXTS { fail vba.Fault.limit("The macro uses too much memory.") }
+}
+
+fn Book.keep_written(mut b: Book, w: WrittenCell) {
+    let n = b.written.len()
+    if n > 0 {
+        let last = b.written[n - 1]
+        if last.id == w.id && last.row == w.row && last.cell.col == w.cell.col {
+            b.written[n - 1] = w
+            return
+        }
+    }
+    b.written.push(w)
+    if n >= b.written_limit {
+        b.tidy_written()
+        b.written_limit = std.num.max(b.written.len() * 2, 4096)
+    }
+}
+
+fn is_written_before(a: WrittenCell, b: WrittenCell) -> Ordering {
+    if a.id != b.id { return a.id.cmp(b.id) }
+    if a.row != b.row { return a.row.cmp(b.row) }
+    a.cell.col.cmp(b.cell.col)
+}
+
+/// Puts the written cells in order, each once.
+fn Book.tidy_written(mut b: Book) {
+    let is_sorted = true
+    for i in 1..b.written.len() { if is_written_before(b.written[i - 1], b.written[i]) != .Less { is_sorted = false } }
+    if is_sorted { return }
+    b.written.sort_by() { x, y => is_written_before(x, y) }
+    let kept: u64 = 0
+    for i in 0..b.written.len() {
+        let is_last = i + 1 == b.written.len() || is_written_before(b.written[i], b.written[i + 1]) != .Equal
+        if is_last {
+            b.written[kept] = b.written[i]
+            kept += 1
+        }
+    }
+    b.written.truncate(kept)
+}
+
+/// Marked areas that are kept apart, besides one for each sheet.
+const MAX_STALE: u64 = 4_096
+
+/// Marks cells that formulas have to be calculated for.
+fn Book.touch(mut b: Book, index: u64, area: sheet_model.Area) {
+    let n = b.stale.len()
+    if n > 0 && b.stale[n - 1].sheet.to_u64() == index {
+        let last = b.stale[n - 1].area
+        let is_below = last.left == area.left && last.right == area.right && area.top == last.bottom + 1
+        let is_beside = last.top == area.top && last.bottom == area.bottom && area.left == last.right + 1
+        if is_below || is_beside || last.covers(area) || area.covers(last) {
+            b.stale[n - 1].area = last.union(area)
+            return
+        }
+    }
+    if n >= MAX_STALE + b.editor.book.sheets.len() { b.join_stale() }
+    b.stale.push(sheet_formulas.Place { sheet: index.to_u32(), area })
+}
+
+/// Makes one area for each sheet of all that are marked.
+fn Book.join_stale(mut b: Book) {
+    let joined: Vec<sheet_formulas.Place> = []
+    for place in std.mem.take(mut b.stale) {
+        for own in mut joined {
+            if own.sheet != place.sheet { continue }
+            own.area = own.area.union(place.area)
+            break
+        } else { joined.push(place) }
+    }
+    b.stale = joined
+}
+
+/// Brings the values of formulas up to date.
+fn Book.calculate(mut b: Book) {
+    if b.stale.is_empty() && b.typed.is_empty() { return }
+    b.work += OP_STEPS
+    b.start_draft()
+    let typed = std.mem.take(mut b.typed)
+    if !typed.is_empty() {
+        let calc = sheet_formulas.Calculator.new(ARRAY_WORK, b.moment)
+        for key in typed {
+            let index = key.sheet.to_u64()
+            let .Some(cell) = b.editor.book.sheets[index].rows.cell(key.row, key.col) else { continue }
+            let .Some(own) = b.editor.book.sheets[index].rows.formula(cell) else { continue }
+            let formula = "$own"
+            if calc.array_need(b.editor.book, key, formula) == .No { continue }
+            let extra = sheet_model.CellExtra { array: .Some(sheet_model.Area.cell(key.row, key.col)), spills: true }
+            b.editor.book.sheets[index].rows.set_extra(key.row, key.col, move extra)
+        }
+    }
+    let stale = std.mem.take(mut b.stale)
+    let _ = sheet_formulas.recalculate(mut b.editor.book, stale, b.moment, mut b.formulas)
+    if !typed.is_empty() { b.scan() }
+}
+
+/// The area that one formula fills together with a cell, and whether it grows with the result.
+@derive(Copy, Eq, Show)
+struct FilledArea { area: sheet_model.Area, spills: bool }
+
+fn Book.array_at(mut b: Book, id: u32, row: u32, col: u32) -> Option<FilledArea> fails { vba.Fault } {
+    b.calculate()
+    let index = b.index(id)?
+    let found: Option<sheet_model.Area> = .None
+    if b.editor.book.sheets[index].rows.cell(row, col) is .Some(cell) { found = b.editor.book.sheets[index].rows.array(cell) }
+    if found.is_none() {
+        for place in b.arrays { if place.sheet.to_u64() == index && place.area.contains(row, col) && found.is_none() { found = .Some(place.area) } }
+    }
+    let .Some(area) = found else { return .None }
+    let out = FilledArea { area, spills: false }
+    if b.editor.book.sheets[index].rows.cell(area.top, area.left) is .Some(first) {
+        if b.editor.book.sheets[index].rows.extra(first) is .Some(extra) { out.spills = extra.spills }
+    }
+    .Some(out)
+}
+
+/// Gets ready to read cells of a sheet: calculates when what is there can depend on something that changed.
+@inline
+fn Book.settle_cell(mut b: Book, index: u64, row: u32, col: u32) {
+    if b.stale.is_empty() { return }
+    // A cell without a formula can still be filled by one next to it.
+    let can_be_filled = b.has_spills || !b.typed.is_empty()
+    let is_waiting = match b.editor.book.sheets[index].rows.cell(row, col) {
+        .Some(cell) => cell.has_formula() || (cell.is_empty() && can_be_filled)
+        .None => can_be_filled
+    }
+    if is_waiting { b.calculate() }
+}
+
+/// A cell with its current value.
+fn Book.cell(mut b: Book, id: u32, row: u32, col: u32) -> Option<sheet_model.Cell> fails { vba.Fault } {
+    let index = b.index(id)?
+    b.settle_cell(index, row, col)
+    b.editor.book.sheets[index].rows.cell(row, col)
+}

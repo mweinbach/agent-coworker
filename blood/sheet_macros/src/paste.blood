@@ -1,0 +1,330 @@
+/// PasteSpecial: values, looks, notes, and the like, which can be turned or added to what is there.
+namespace sheet_macros
+
+const PASTE_ALL: i32 = -4104
+const PASTE_VALUES: i32 = -4163
+const PASTE_FORMATS: i32 = -4122
+const PASTE_FORMULAS: i32 = -4123
+const PASTE_WIDTHS: i32 = 8
+const PASTE_NOTES: i32 = -4144
+const PASTE_CHECKS: i32 = 6
+const NO_OPERATION: i32 = -4142
+/// Cells that are turned from rows into columns one by one.
+const MAX_TURNED: u64 = 5_000
+/// Cells whose borders are put back one by one.
+const MAX_BORDERS: u64 = 20_000
+/// Bytes of text and formulas that wait to be pasted.
+const MAX_PASTED_BYTES: u64 = 256_000_000
+
+/// Puts the copied cells into a range.
+fn paste(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, target: Range) fails { vba.Fault } {
+    let own = m.app.clipboard ?? fail vba.Fault.application(NO_COPIED_CELLS)
+    if !own.is_cut {
+        copy_range(mut m, ask, own.range, target, "all")?
+        return
+    }
+    let moved_cells = try move_cells(mut m, ask, own.range, target)
+    // Cut cells can be pasted once. They are held until now.
+    m.app.copy_later(.None)
+    if moved_cells is .Err(fault) { fail fault }
+}
+
+/// How values are pasted.
+@derive(Copy)
+struct PasteHow { operation: i32 = NO_OPERATION, skips_empty: bool = false, turns: bool = false, keeps_formulas: bool = false }
+
+fn paste_special(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, target: Range, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["paste", "operation", "skipblanks", "transpose"])?
+    let what = long_of(mut m, ask, given[0], PASTE_ALL)?
+    let how = PasteHow { operation: long_of(mut m, ask, given[1], NO_OPERATION)? }
+    how.skips_empty = truth_of(mut m, ask, given[2], false)?
+    how.turns = truth_of(mut m, ask, given[3], false)?
+    let own = m.app.clipboard ?? fail vba.Fault.application(NO_COPIED_CELLS)
+    let source = own.range
+    let has_operation = how.operation != NO_OPERATION
+    let is_plain = !has_operation && !how.skips_empty && !how.turns
+    match what {
+        PASTE_WIDTHS => {
+            let from = m.app.book.ranges.first(source)?
+            let left = m.app.book.ranges.first(target)?.left
+            copy_widths(mut m, m.app.book.ranges.sheet(source)?, from, m.app.book.ranges.sheet(target)?, left)?
+        }
+        7 if is_plain => paste_without_borders(mut m, ask, source, target)?
+        PASTE_ALL | 13 | 14 if is_plain => copy_range(mut m, ask, source, target, "all")?
+        PASTE_FORMATS if !how.turns => copy_range(mut m, ask, source, target, "formats")?
+        PASTE_FORMULAS if is_plain => copy_range(mut m, ask, source, target, "contents")?
+        PASTE_VALUES if is_plain => paste_values(mut m, ask, source, target, how)?
+        11 | 12 if !how.turns && !has_operation => {
+            if what == 11 { copy_range(mut m, ask, source, target, "contents")? } else { paste_values(mut m, ask, source, target, how)? }
+            paste_number_formats(mut m, ask, source, target)?
+        }
+        PASTE_ALL | PASTE_VALUES | PASTE_FORMULAS | PASTE_FORMATS | 11 | 12 => {
+            if how.turns && what != PASTE_VALUES && what != 12 { turn_looks(mut m, ask, source, target)? }
+            if what != PASTE_FORMATS {
+                how.keeps_formulas = what != PASTE_VALUES && what != 12
+                paste_values(mut m, ask, source, target, how)?
+            }
+        }
+        PASTE_NOTES if !how.turns => paste_notes(mut m, ask, source, target)?
+        PASTE_CHECKS if !how.turns => paste_checks(mut m, ask, source, target)?
+        _ => { fail vba.Fault.new(1004) }
+    }
+    // The pasted cells are selected, as after pasting by hand.
+    if m.app.book.ranges.sheet(target)? == m.app.active { select_range(mut m, target)? }
+}
+
+/// Gives cells the looks of other cells whose rows are its columns.
+fn turn_looks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range) fails { vba.Fault } {
+    let area = m.app.book.ranges.first(source)?
+    let first = m.app.book.ranges.first(target)?
+    let from = m.app.book.ranges.sheet(source)?
+    let to = m.app.book.ranges.sheet(target)?
+    if area.cells() > MAX_TURNED { fail vba.Fault.application("So many cells can only be turned as values (xlPasteValues).") }
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let place = CellAt { row: first.top + (col - area.left), col: first.left + (row - area.top) }
+            if place.row >= sheet_model.MAX_ROWS || place.col >= sheet_model.MAX_COLS { fail vba.Fault.application(NO_ROOM) }
+            vba.charge_steps(mut m, ask, 1)?
+            let end = CopyEnd { id: to, area: sheet_model.Area.cell(place.row, place.col) }
+            m.app.book.copy_cells(ask, CopyEnd { id: from, area: sheet_model.Area.cell(row, col) }, end, "formats")?
+        }
+    }
+}
+
+fn paste_number_formats(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range) fails { vba.Fault } {
+    let from = m.app.book.ranges.first(source)?
+    let to = m.app.book.ranges.sheet(target)?
+    for given in m.app.book.ranges.all(target)? {
+        let area = used_part(m, to, target_of(from, given)?)?
+        vba.charge_steps(mut m, ask, area.cells())?
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let old_index = index_of(m, source)?
+                let index = m.app.book.index(to)?
+                let at = CellAt { row: from.top + (row - area.top) % from.rows(), col: from.left + (col - area.left) % from.cols() }
+                let format = m.app.book.editor.book.style(m.app.book.editor.book.sheets[old_index].style_at(at.row, at.col)).number_format.clone()
+                if m.app.book.editor.book.style(m.app.book.editor.book.sheets[index].style_at(row, col)).number_format == format { continue }
+                m.app.book.look(ask, to, sheet_model.Area.cell(row, col), format_look(format))?
+            }
+        }
+    }
+}
+
+/// A cell that waits to be pasted, with its formula when that is pasted as well.
+struct PastedCell { value: sheet_model.Value = .Empty, formula: Option<str> = .None }
+
+/// Cells that wait to be pasted, one row after the other.
+struct PastedCells { rows: Vec<Vec<PastedCell>> = [], bytes: u64 = 0 }
+
+/// Reads the cells that are copied. Formulas are as they have to be at the first cell of the target.
+fn cells_to_paste(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, origin: CellAt, how: PasteHow) -> PastedCells fails { vba.Fault } {
+    m.app.book.calculate()
+    let out = PastedCells {}
+    let areas = copied_areas(mut m, source)?
+    let sheet = m.app.book.ranges.sheet(source)?
+    let index = m.app.book.index(sheet)?
+    let beside = areas.len() > 1 && is_beside(areas)
+    let count: u64 = 0
+    for given in areas {
+        let area = used_part(m, sheet, given)?
+        count += area.cells()
+        if area.cells() > MAX_WRITE || count > 4 * MAX_WRITE { fail vba.Fault.application("Too many cells at once.") }
+        vba.charge_steps(mut m, ask, area.cells())?
+        for row in area.top..=area.bottom {
+            let line: Vec<PastedCell> = []
+            for col in area.left..=area.right {
+                let own = PastedCell {}
+                if m.app.book.editor.book.sheets[index].rows.cell(row, col) is .Some(cell) {
+                    own.value = m.app.book.editor.book.sheets[index].rows.value(cell)
+                    if own.value is .Text(text) { out.bytes += text.len() }
+                    if how.keeps_formulas {
+                        if m.app.book.editor.book.sheets[index].rows.formula(cell) is .Some(found) {
+                            let formula = found.to_owned()
+                            let new = if how.turns {
+                                turned(formula, CellAt { row, col }, CellAt { row: origin.row + (col - area.left), col: origin.col + (row - area.top) })
+                            } else {
+                                sheet_formulas.copy_shift(formula, origin.row.to_i64() - area.top.to_i64(), origin.col.to_i64() - area.left.to_i64())
+                            }
+                            out.bytes += new.len()
+                            own.formula = .Some(new)
+                        }
+                    }
+                }
+                line.push(own)
+            }
+            if out.bytes > MAX_PASTED_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+            let at = (row - area.top).to_u64()
+            if beside && at < out.rows.len() { for own in line { out.rows[at].push(own.clone()) } } else { out.rows.push(line) }
+        }
+    }
+    if how.turns {
+        let turned_rows: Vec<Vec<PastedCell>> = []
+        let columns = if out.rows.is_empty() { 0 } else { out.rows[0].len() }
+        for col in 0..columns {
+            let line: Vec<PastedCell> = []
+            for row in out.rows { if col < row.len() { line.push(row[col].clone()) } else { line.push(PastedCell {}) } }
+            turned_rows.push(line)
+        }
+        out.rows = turned_rows
+    }
+    out
+}
+
+/// Pastes values, which can be turned or added to what is there.
+fn paste_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range, how: PasteHow) fails { vba.Fault } {
+    let first = m.app.book.ranges.first(target)?
+    let origin = CellAt { row: first.top, col: first.left }
+    let cells = cells_to_paste(mut m, ask, source, origin, how)?
+    if cells.rows.is_empty() || cells.rows[0].is_empty() { return }
+    // Turned rows can be more than a sheet has columns.
+    if cells.rows.len() > sheet_model.MAX_ROWS.to_u64() || cells.rows[0].len() > sheet_model.MAX_COLS.to_u64() { fail vba.Fault.application(NO_ROOM) }
+    let size = sheet_model.Area.new(0, 0, cells.rows.len().to_u32() - 1, cells.rows[0].len().to_u32() - 1)
+    let sheet = m.app.book.ranges.sheet(target)?
+    for given in m.app.book.ranges.all(target)? {
+        let place = target_of(size, given)?
+        vba.charge_steps(mut m, ask, std.num.min(place.cells(), 1 << 30))?
+        for row in place.top..=place.bottom {
+            for col in place.left..=place.right {
+                let r = (row - place.top) % size.rows()
+                let c = (col - place.left) % size.cols()
+                if c.to_u64() >= cells.rows[r.to_u64()].len() { continue }
+                let own = cells.rows[r.to_u64()][c.to_u64()]
+                if how.skips_empty && own.value is .Empty { continue }
+                if own.formula is .Some(formula) {
+                    if how.operation == NO_OPERATION {
+                        // Written for the first place, and moved along to the others.
+                        let down = row.to_i64() - r.to_i64() - origin.row.to_i64()
+                        let right = col.to_i64() - c.to_i64() - origin.col.to_i64()
+                        m.app.book.write(ask, sheet, row, col, .Typed("=${sheet_formulas.copy_shift(formula, down, right)}"))?
+                        continue
+                    }
+                }
+                let new = combined(m, sheet, CellAt { row, col }, how.operation, own.value)?
+                m.app.book.write(ask, sheet, row, col, new)?
+            }
+        }
+    }
+}
+
+/// The value of a cell as a macro would write it.
+fn written_value(value: sheet_model.Value) -> Written {
+    match value {
+        .Empty => .Empty
+        .Number(v) => .Number(v, .None)
+        .Text(text) => .Typed(text.clone())
+        .Bool(v) => .Bool(v)
+        .Error(kind) => .Typed(kind.name())
+    }
+}
+
+/// What a cell holds after a value was added to it, or put in its place.
+fn combined(m: vba.Machine<Excel>, id: u32, at: CellAt, operation: i32, value: sheet_model.Value) -> Written fails { vba.Fault } {
+    if operation < 2 || operation > 5 {
+        // Copied text stays text, even when it looks like a number.
+        if value is .Text(text) { return .Text(text.clone()) }
+        return written_value(value)
+    }
+    let index = m.app.book.index(id)?
+    let old: sheet_model.Value = .Empty
+    let known: Option<str> = .None
+    if m.app.book.editor.book.sheets[index].rows.cell(at.row, at.col) is .Some(cell) {
+        old = m.app.book.editor.book.sheets[index].rows.value(cell)
+        if m.app.book.editor.book.sheets[index].rows.formula(cell) is .Some(formula) { known = .Some(formula.to_owned()) }
+    }
+    let number = match value {
+        .Empty => 0.0
+        .Number(v) => v
+        _ => { return written_value(old) }
+    }
+    if known is .Some(formula) {
+        let sign = match operation { 2 => "+", 3 => "-", 4 => "*", _ => "/" }
+        return .Typed("=($formula)$sign${sheet_model.general(number)}")
+    }
+    let base = match old {
+        .Empty => 0.0
+        .Number(v) => v
+        _ => { return written_value(old) }
+    }
+    if operation == 5 && number == 0.0 { return .Typed("#DIV/0!") }
+    let result = match operation { 2 => base + number, 3 => base - number, 4 => base * number, _ => base / number }
+    if std.f64.is_finite(result) { .Number(result, .None) } else { .Typed("#DIV/0!") }
+}
+
+/// A note that is pasted.
+struct PastedNote { at: CellAt, text: str, author: str }
+
+fn paste_notes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range) fails { vba.Fault } {
+    let from = m.app.book.ranges.first(source)?
+    let index = index_of(m, source)?
+    let notes: Vec<PastedNote> = []
+    for own in m.app.book.editor.book.sheets[index].comments {
+        if from.contains(own.row, own.col) { notes.push(PastedNote { at: CellAt { row: own.row, col: own.col }, text: own.text.clone(), author: own.author.clone() }) }
+    }
+    let sheet = m.app.book.ranges.sheet(target)?
+    for given in m.app.book.ranges.all(target)? {
+        let place = target_of(from, given)?
+        for note in notes {
+            let row = place.top + (note.at.row - from.top)
+            while row <= place.bottom {
+                let col = place.left + (note.at.col - from.left)
+                while col <= place.right {
+                    vba.charge_steps(mut m, ask, 1)?
+                    let op = new_op("note")
+                    op.text("range", m.app.book.name(sheet, sheet_model.Area.cell(row, col))?)
+                    op.text("text", note.text)
+                    op.text("author", note.author)
+                    m.app.book.apply(ask, move op.done())?
+                    col += from.cols()
+                }
+                row += from.rows()
+            }
+        }
+    }
+}
+
+fn paste_checks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range) fails { vba.Fault } {
+    let from = m.app.book.ranges.first(source)?
+    for given in m.app.book.ranges.all(target)? {
+        let place = target_of(from, given)?
+        let op = new_op("copy")
+        op.text("what", "validation")
+        op.text("from", m.app.book.name(m.app.book.ranges.sheet(source)?, from)?)
+        op.text("to", m.app.book.name(m.app.book.ranges.sheet(target)?, place)?)
+        m.app.book.apply(ask, move op.done())?
+    }
+}
+
+/// The borders that a cell had.
+@derive(Copy)
+struct OldBorders { at: CellAt, borders: sheet_model.Borders }
+
+/// Pastes everything but the borders, which the target keeps.
+fn paste_without_borders(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: Range, target: Range) fails { vba.Fault } {
+    let from = m.app.book.ranges.first(source)?
+    let sheet = m.app.book.ranges.sheet(target)?
+    let old: Vec<OldBorders> = []
+    for given in m.app.book.ranges.all(target)? {
+        let place = used_part(m, sheet, target_of(from, given)?)?
+        if place.cells() > MAX_BORDERS { fail vba.Fault.application("So many cells cannot be pasted without their borders.") }
+        vba.charge_steps(mut m, ask, place.cells())?
+        let index = m.app.book.index(sheet)?
+        for row in place.top..=place.bottom {
+            for col in place.left..=place.right {
+                let style = m.app.book.editor.book.sheets[index].style_at(row, col)
+                old.push(OldBorders { at: CellAt { row, col }, borders: m.app.book.editor.book.style(style).borders })
+            }
+        }
+    }
+    copy_range(mut m, ask, source, target, "all")?
+    for own in old {
+        let style = m.app.book.editor.book.sheets[m.app.book.index(sheet)?].style_at(own.at.row, own.at.col)
+        if m.app.book.editor.book.style(style).borders == own.borders { continue }
+        let sides = std.json.object()
+        sides.push("left", edge_text(own.borders.left))
+        sides.push("right", edge_text(own.borders.right))
+        sides.push("top", edge_text(own.borders.top))
+        sides.push("bottom", edge_text(own.borders.bottom))
+        let look = looks_of([LookPart { key: "borders", value: sides.finish() }])
+        m.app.book.look(ask, sheet, sheet_model.Area.cell(own.at.row, own.at.col), look)?
+    }
+}

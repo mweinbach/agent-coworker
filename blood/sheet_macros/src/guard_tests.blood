@@ -1,0 +1,159 @@
+namespace sheet_macros
+
+/// A workbook whose first sheet has a protection, with "D1:D9" open to everybody and "A1" without a lock.
+fn protected_book(own: str) -> Book fails { sheet_files.Error, sheet_edit.Error, vba.Fault, std.json.Bad } {
+    let b = open_book()?
+    let ops = [
+        r#"{"op":"set","range":"Data!A1","values":[[1,2],[3,4]]}"#
+        r#"{"op":"format","range":"Data!A1","locked":false}"#
+        r#"{"op":"allow_edits","sheet":"Data","name":"Open","range":"D1:D9"}"#
+        own.clone()
+    ]
+    for op in ops { if !op.is_empty() { b.apply({ r => no_answer(r) }, std.json.Value.parse(op)?)? } }
+    b
+}
+
+/// What a macro hears about an operation, or an empty text when nothing keeps it from it.
+fn refusal(b: Book, op: str) -> str fails { std.json.Bad } {
+    let own = std.json.Value.parse(op)?
+    b.guard(own) catch { vba.Fault { text, .. } => { return text.clone() } }
+    ""
+}
+
+const LOCKED: str = "\"Data\" is protected, so this cannot be changed. Take the protection off first with Worksheet.Unprotect."
+
+/// Operations with what a sheet has to allow for them. Nothing allows those with an empty text.
+fn guarded_ops() -> Vec<(str, str)> {
+    [
+        (r#"{"op":"format","range":"Data!B2","bold":true}"#, "format_cells")
+        (r#"{"op":"format_text","range":"Data!B2","runs":[]}"#, "format_cells")
+        (r#"{"op":"conditional_format","range":"Data!B2"}"#, "format_cells")
+        (r#"{"op":"clear_conditional_formats","range":"Data!B2"}"#, "format_cells")
+        (r#"{"op":"clear","range":"Data!A1","what":"formats"}"#, "format_cells")
+        (r#"{"op":"columns","columns":"Data!B:B","width":20}"#, "format_columns")
+        (r#"{"op":"rows","rows":"Data!2:2","height":20}"#, "format_rows")
+        (r#"{"op":"insert_rows","sheet":"Data","at":2}"#, "insert_rows")
+        (r#"{"op":"insert_columns","sheet":"Data","at":"B"}"#, "insert_columns")
+        (r#"{"op":"link","range":"Data!A1","url":"https://example.com"}"#, "insert_links")
+        (r#"{"op":"auto_filter","range":"Data!A1:B2"}"#, "filter")
+        (r#"{"op":"filter","sheet":"Data","column":"A"}"#, "filter")
+        (r#"{"op":"create_pivot","source":"Other!A1:B2","to":"Data!A20"}"#, "pivot_tables")
+        (r#"{"op":"change_pivot","sheet":"Data","name":"P"}"#, "pivot_tables")
+        (r#"{"op":"delete_pivot","sheet":"Data","name":"P"}"#, "pivot_tables")
+        (r#"{"op":"refresh_pivot","sheet":"Data","name":"P"}"#, "pivot_tables")
+        (r#"{"op":"add_slicer","sheet":"Data","field":"F"}"#, "objects")
+        (r#"{"op":"add_picture","sheet":"Data"}"#, "objects")
+        (r#"{"op":"note","range":"Data!A1","text":"x"}"#, "objects")
+        (r#"{"op":"add_shape","sheet":"Data"}"#, "objects")
+        (r#"{"op":"change_shape","sheet":"Data"}"#, "objects")
+        (r#"{"op":"delete_drawing","sheet":"Data"}"#, "objects")
+        (r#"{"op":"place_drawing","sheet":"Data"}"#, "objects")
+        (r#"{"op":"copy_drawing","sheet":"Data"}"#, "objects")
+        (r#"{"op":"paste_drawing","sheet":"Data"}"#, "objects")
+        (r#"{"op":"add_chart","sheet":"Data"}"#, "objects")
+        (r#"{"op":"change_chart","sheet":"Data"}"#, "objects")
+        (r#"{"op":"format_chart","sheet":"Data"}"#, "objects")
+        (r#"{"op":"merge","range":"Data!A1:A1"}"#, "")
+        (r#"{"op":"unmerge","range":"Data!A1"}"#, "")
+        (r#"{"op":"validation","range":"Data!A1"}"#, "")
+        (r#"{"op":"clear_validation","range":"Data!A1"}"#, "")
+        (r#"{"op":"add_table","range":"Data!A1:B2"}"#, "")
+        (r#"{"op":"resize_table","sheet":"Data","name":"T"}"#, "")
+        (r#"{"op":"change_table","sheet":"Data","name":"T"}"#, "")
+        (r#"{"op":"add_table_column","sheet":"Data","name":"T"}"#, "")
+        (r#"{"op":"delete_table_column","sheet":"Data","name":"T"}"#, "")
+        (r#"{"op":"delete_table","sheet":"Data","name":"T"}"#, "")
+        (r#"{"op":"outline","rows":"Data!2:3"}"#, "")
+        (r#"{"op":"allow_edits","sheet":"Data","name":"More"}"#, "")
+    ]
+}
+
+test "a protected sheet keeps macros from everything that it does not allow" {
+    let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data"}"#)?
+    for (op, _) in guarded_ops() { assert "$op: ${refusal(b, op)?}" == "$op: $LOCKED" }
+    // The same operations on the other sheet are possible.
+    for (op, _) in guarded_ops() {
+        let other = op.replace("Data", "Other")
+        assert "$other: ${refusal(b, other)?}" == "$other: "
+    }
+}
+
+test "an operation that is not known to be harmless is refused" {
+    let free: Vec<str> = [
+        // The cells of these are guarded.
+        "set", "clear", "copy", "move"
+        "add_sheet", "rename_sheet", "delete_sheet", "move_sheet", "sheet_view", "copy_sheet", "protect_sheet", "unprotect_sheet", "protect_workbook"
+        "unprotect_workbook", "document_properties", "freeze", "define_name", "delete_name", "page_setup"
+    ]
+    let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data"}"#)?
+    let names: Vec<str> = ["new_one"]
+    for own in sheet_edit.USAGE { names.push(own.name.clone()) }
+    for name in names {
+        let wanted = if free.contains(name) { "" } else { LOCKED }
+        assert "$name: ${refusal(b, "{\"op\":\"$name\",\"sheet\":\"Data\"}")?}" == "$name: $wanted"
+    }
+}
+
+test "what a protected sheet allows is possible" {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for (_, part) in guarded_ops() { if !part.is_empty() { names.insert(part.clone()) } }
+    for name in names.to_vec_cloned() {
+        let b = protected_book("{\"op\":\"protect_sheet\",\"sheet\":\"Data\",\"allow\":[\"$name\"]}")?
+        for (op, part) in guarded_ops() {
+            let wanted = if part == name { "" } else { LOCKED }
+            assert "$name, $op: ${refusal(b, op)?}" == "$name, $op: $wanted"
+        }
+    }
+}
+
+test "locked cells stay as they are" {
+    let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data","allow":["delete_rows","sort"]}"#)?
+    assert refusal(b, r#"{"op":"set","range":"Data!B1","values":[[1]]}"#)? == LOCKED
+    assert refusal(b, r#"{"op":"set","sheet":"data","cells":{"A1":1,"B1":2}}"#)? == LOCKED
+    assert refusal(b, r#"{"op":"clear","range":"Data!B2"}"#)? == LOCKED
+    // A cell without a lock, and cells that everybody may change.
+    assert refusal(b, r#"{"op":"set","sheet":"Data","cells":{"A1":1,"D3":2}}"#)? == ""
+    assert refusal(b, r#"{"op":"set","range":"Data!D9","values":[[1]]}"#)? == ""
+    assert refusal(b, r#"{"op":"set","range":"Data!D9","values":[[1],[2]]}"#)? == LOCKED
+    // Rows may be deleted and cells sorted only where nothing is locked.
+    assert refusal(b, r#"{"op":"delete_rows","sheet":"Data","at":1}"#)? == LOCKED
+    assert refusal(b, r#"{"op":"sort","range":"Data!A1:B2","by":[{"column":"A"}]}"#)? == LOCKED
+    assert refusal(b, r#"{"op":"sort","range":"Data!D1:D9","by":[{"column":"D"}]}"#)? == ""
+    // Without a sheet the one that is shown counts.
+    assert refusal(b, r#"{"op":"set","range":"B1","values":[[1]]}"#)? == LOCKED
+}
+
+test "the cells that a macro writes are guarded too" {
+    let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data"}"#)?
+    let id = b.ids[0]
+    assert try { b.write({ r => no_answer(r) }, id, 0, 1, .Empty)? } is .Err(_)
+    assert try { b.write({ r => no_answer(r) }, id, 0, 0, .Number(5.0, .None))? } is .Ok(_)
+    assert try { b.shift({ r => no_answer(r) }, id, sheet_formulas.Shift { columns: false, at: 1, count: 1, delete: false })? } is .Err(_)
+    assert try { b.size_columns(id, 0, 0, NewSize { size: .Some(9.0) })? } is .Err(_)
+    assert try { b.size_rows({ r => no_answer(r) }, id, 0, 0, NewSize { size: .Some(9.0) })? } is .Err(_)
+    let bold = std.json.Value.parse(r#"{"bold":true}"#)?
+    assert try { b.look({ r => no_answer(r) }, id, area_of("A1"), bold)? } is .Err(_)
+    let to = CopyEnd { id, area: area_of("B5") }
+    assert try { b.copy_cells({ r => no_answer(r) }, CopyEnd { id: b.ids[1], area: area_of("A1") }, to, "all")? } is .Err(_)
+    // A sheet that lets macros through is as if it had no protection.
+    b.trust(id, true)
+    assert refusal(b, r#"{"op":"merge","range":"Data!A1:B2"}"#)? == ""
+    b.write({ r => no_answer(r) }, id, 0, 1, .Number(5.0, .None))?
+    b.trust(id, false)
+    assert refusal(b, r#"{"op":"merge","range":"Data!A1:B2"}"#)? == LOCKED
+}
+
+test "the sheets of a protected workbook stay" {
+    let b = protected_book(r#"{"op":"protect_workbook"}"#)?
+    let list: Vec<str> = [
+        r#"{"op":"add_sheet","name":"New"}"#
+        r#"{"op":"delete_sheet","sheet":"Other"}"#
+        r#"{"op":"rename_sheet","sheet":"Other","name":"New"}"#
+        r#"{"op":"move_sheet","sheet":"Other","to":0}"#
+        r#"{"op":"copy_sheet","sheet":"Other","name":"New"}"#
+        r#"{"op":"sheet_view","sheet":"Other","hidden":true}"#
+    ]
+    for op in list { assert "$op: ${refusal(b, op)?}" == "$op: $SHEETS_LOCKED" }
+    assert refusal(b, r#"{"op":"sheet_view","sheet":"Other","zoom":50}"#)? == ""
+    assert refusal(b, r#"{"op":"set","range":"Data!B1","values":[[1]]}"#)? == ""
+}

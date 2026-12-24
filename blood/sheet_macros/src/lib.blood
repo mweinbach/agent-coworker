@@ -1,5 +1,58 @@
 /// `sheet_macros`: runs the macros of a workbook, on the objects of Excel.
 ///
+/// [[run_macro]] runs one macro on a file and gives an [[Outcome]]: the operations of `sheet_edit` that do the same, for the app to
+/// apply as one step to undo. A workbook that is open in the app has a [[Session]], which does one [[Task]] after the other: macros,
+/// events, times, keys, and forms that stay open. It is a plain value and starts no thread. [[Session.perform]] takes as long as the
+/// macros and the people that they ask, so the app calls it in a task of its own. Everything outside is asked for through `ask`, see
+/// `vba.Host`. The topic [[TEXT_WIDTH]] asks for the width of a text, and those of `macro_forms` show forms.
+///
+/// **The workbook.** [[Book]] has an editor of `sheet_edit` that stays open. An operation goes to the log, and to the editor only when
+/// something needs what the editor knows. Values, looks, rows that move, and copies are worked out in a draft: the workbook of the
+/// editor, changed in place, with what is needed to take it all back. So a cell that is written costs no call of the editor. At the
+/// end, or when an operation needs it, the draft is dropped, and the editor applies the log. Written cells and looks wait in a list of
+/// their own, and become few operations when they are written down.
+///
+/// Members use the functions of [[Book]] for changes: `write`, `look`, `shift`, `copy_cells`, `size_rows`, and `apply` for any other
+/// operation. Before they read values of formulas they call `calculate`, and `refresh` before they read what only the editor
+/// keeps up to date. `note` with `revise` is for something that changes the same operation over and over, such as a chart.
+///
+/// **Things.** A `vba.Thing` is a few numbers. `things.blood` has the kinds and what the numbers mean. A thing with cells has a place in
+/// [[Ranges]], where all areas move with the rows. A new object holds its place, [[Excel.dropped]] lets it go, and what nobody holds at
+/// the end of the outermost member is free again. Whoever keeps a [[Range]] in the state has to `hold` it, and `let_go` when it is
+/// replaced. Words that a thing needs are in [[Excel.words]].
+///
+/// **More things and members.** `dispatch.blood` is the one place that leads from a kind to its functions. The files `sheet_things`,
+/// `drawing_things` and `pivot_things` belong to those who add the rest: each has its block of a hundred kinds, its own state in
+/// [[Excel]], and functions that the core calls already, for members of a range, a sheet, the workbook and the application, for the
+/// type of a thing, for two that are the same, and for what happens around it. They answer `None` or `false` for what they don't know.
+/// Members that are missing fail with [[later]]. To add one, take its name off the list there, and write it in a file of its own.
+/// Names of members come in lower case. Take arguments with `args.bind`, and end with `fail no_member()`, which becomes an error with
+/// the names of the object and the member.
+///
+/// **Safety.** [[Book.guard]] looks at each operation before it is applied, and stops what a protected sheet or workbook doesn't allow.
+/// An operation that [[part_of]] doesn't name is refused on a protected sheet. A new one that only changes contents must be in
+/// [[changed_cells]] too, and has a test in `guard_tests.blood`. Work that grows with the workbook or
+/// with an argument has to count, with `vba.charge_steps` or [[Book.work]], and lists that a macro can make longer need a limit.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - `Cells(0, 1) = 1` and other default values that are put give the real error, not 438.
+/// - An operation that the guard doesn't know is refused on a protected sheet. In Rust it goes through, so that slicers, for example,
+///   are not guarded.
+/// - `Style.Borders(xlTop)` is one side. In Rust it is all of them.
+/// - Changing a part of an array formula fails at that statement. In Rust it fails only at the end of the macro.
+/// - There are more limits: 256 MB for written texts, 200,000 operations and looks that wait, 16 MB of settings, 64 MB for ranges, 32
+///   MB for words of things, and 256 MB for pasted texts. Precedents and dependents have at most 4,000,000 areas, and SpecialCells looks
+///   at as many cells.
+/// - Regions, unions, searches, pastes, calculations, and each operation count steps. In Rust some of them take long for free.
+/// - Patterns of Find and Replace take time in proportion to the text, and a text that Replace made ends at about 1,000,000 bytes.
+/// - Events can start each other at most 90 deep, not 100, like in `vba`.
+/// - Settings such as `Application.StatusBar` and `Application.Caption` keep no arrays and objects: error 13.
+/// - The start and the length for `Characters` are at most 16,777,215.
+/// - The time that `Application.Wait` sleeps is known from what it asked for.
+/// - The width of a text for AutoFit is asked from the host. Without an answer it is a guess by the number of letters.
+/// - Formulas in a circle keep the value they had when they were calculated last, which can be another one before the macro ends.
+/// - [[run_macro]] takes only `.xlsx` and `.xlsm`. The app changes older files to those first.
+/// - A session has no thread, gives the time of the next macro in milliseconds, and keeps the variables when a file can't be opened.
+/// - An error of a macro that a list or a box of a form starts by its cells is only swallowed when it is a usual one.
+/// - What a message names, such as an address that is no range, is cut like the text of a message box.
 namespace sheet_macros

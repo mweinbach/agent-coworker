@@ -1,0 +1,163 @@
+/// Lists the macros of a workbook and runs one.
+namespace sheet_macros
+
+/// What a macro did.
+pub struct Outcome {
+    /// The changes, as the operations of `sheet_edit`. The app applies them to its own copy, as one step to undo.
+    pub ops: Vec<std.json.Value> = []
+    /// The sheet to show, and what is selected on it.
+    pub sheet: str = ""
+    pub selection: Option<sheet_model.Area> = .None
+    /// What was left out or is different here.
+    pub notes: Vec<str> = []
+    /// What the macro asked for and did not get, and went on without.
+    pub refused: Vec<str> = []
+}
+
+/// The modules of a project for `vba`.
+pub fn sources_of(project: vba_projects.Project) -> Vec<vba.Source> {
+    let out: Vec<vba.Source> = []
+    for own in project.modules {
+        out.push(vba.Source {
+            name: own.name.clone(), kind: match own.kind { .Standard => .Standard, .Class => .Class, .Document => .Document, .Form => .Form }
+            text: own.source.clone(), is_predeclared: own.is_predeclared, default_member: own.default_member.clone(), enumerator: own.enumerator.clone()
+        })
+    }
+    out
+}
+
+/// The macros that a person can start, in the order of the modules.
+pub fn macros(project: vba_projects.Project) -> Vec<vba.Macro> { vba.macros(sources_of(project)) }
+
+fn problem(text: str) -> vba.Fault { vba.Fault.of_kind(.Invalid, 0, text) }
+
+/// Runs a macro on a copy of the workbook in memory. Nothing is stored: the changes come back as operations, and only when the macro
+/// reached its end. Events stay off.
+///
+/// The file must be an `.xlsx` or `.xlsm`. `name` is as `Update` or `Module1.Update`. `ask` leads to the person and the clock, as in
+/// `{ r => vba.answer(r) }`, and its answers can take as long as they want. Nobody should be able to guess the `seed`.
+pub fn run_macro(move bytes: Vec<u8>, file_name: str, name: str, ask: vba.Request -> vba.Reply, limits: vba.Limits, seed: u64) -> Outcome fails { vba.Fault } {
+    let program = Program.read(bytes)?
+    program.run(move bytes, file_name, name, ask, limits, seed)?
+}
+
+/// The code of a workbook, ready to run.
+struct Program {
+    /// The project as the file has it.
+    content: Vec<u8>
+    project: vba_projects.Project
+    forms: Vec<vba_projects.Form> = []
+    macros: Vec<vba.Macro>
+}
+
+fn Program.read(bytes: Vec<u8>) -> Program fails { vba.Fault } {
+    let found = read_code(bytes) catch { vba_projects.Error { message } => fail problem(message) }
+    let .Some(program) = found else { fail problem("This file has no macros.") }
+    program
+}
+
+fn read_code(bytes: Vec<u8>) -> Option<Program> fails { vba_projects.Error } {
+    let .Some(content) = vba_projects.workbook_project(bytes.clone())? else { return .None }
+    let .Some(project) = vba_projects.parse_project(content.clone())? else { return .None }
+    let forms = vba_projects.read_forms(content.clone())?
+    .Some(Program { content, macros: macros(project), forms, project })
+}
+
+/// Whether a later version of the file has the same macros.
+fn Program.is_in(mut p: Program, bytes: Vec<u8>) -> bool {
+    try {
+        let .Some(content) = vba_projects.workbook_project(bytes.clone())? else { return false }
+        if content == p.content { return true }
+        // Another program can write the same code in another way.
+        let .Some(project) = vba_projects.parse_project(content.clone())? else { return false }
+        if project != p.project || vba_projects.read_forms(content.clone())? != p.forms { return false }
+        p.content = content
+        true
+    } catch { vba_projects.Error { .. } => false }
+}
+
+/// Opens the workbook, and makes the machine for its code.
+fn Program.start(p: Program, move bytes: Vec<u8>, file_name: str, ask: vba.Request -> vba.Reply, limits: vba.Limits, seed: u64) -> vba.Machine<Excel> fails { vba.Fault } {
+    let moment = sheet_formulas.Moment { now: time_now(ask), seed }
+    let book = Book.open(move bytes, moment) catch { sheet_edit.Error { message } => fail problem(message) }
+    if book.ids.is_empty() { fail problem("The workbook has no sheets.") }
+    let excel = new_excel(move book, file_name)
+    for own in p.project.modules {
+        // A class is no place for macros.
+        if own.kind == .Class || own.kind == .Form { continue }
+        excel.modules.push(OwnModule { name: own.name.clone(), kind: if own.kind == .Document { .Document } else { .Standard } })
+    }
+    excel.forms = macro_forms.Forms.new(p.forms.clone())
+    excel.find_modules(p.project)
+    let m = vba.new_machine(move excel, sources_of(p.project), p.project.constants, limits, seed)
+    m.title = file_name.clone()
+    m
+}
+
+/// Runs one macro of the code on a workbook, which need not have the code itself.
+fn Program.run(p: Program, move bytes: Vec<u8>, file_name: str, name: str, ask: vba.Request -> vba.Reply, limits: vba.Limits, seed: u64) -> Outcome fails { vba.Fault } {
+    let m = p.start(move bytes, file_name, ask, limits, seed)?
+    vba.begin(mut m, ask)?
+    let work = try {
+        let _ = run_task(mut m, ask, p.macros, .Run(name.clone()))?
+        // Forms that stay open get the answers that are left.
+        macro_forms.do_events(mut m, ask)?
+        macro_forms.publish(mut m, ask)?
+    }
+    vba.finish(mut m, ask, move work)?
+    outcome(mut m, ask)?
+}
+
+/// Takes a name out of a list.
+fn take_name(mut names: Vec<str>, name: str) -> Option<str> {
+    for i in 0..names.len() {
+        if names[i] != name { continue }
+        return names.try_remove(i)
+    }
+    .None
+}
+
+/// Finds the modules of the workbook and of its sheets.
+fn Excel.find_modules(mut e: Excel, project: vba_projects.Project) {
+    let documents: Vec<str> = []
+    for own in project.modules { if own.kind == .Document { documents.push(std.text.lower(own.name)) } }
+    let own = std.text.lower(e.book.editor.book.code_name ?? "ThisWorkbook")
+    let _ = take_name(mut documents, own)
+    // Its name can be translated, but it is the first one.
+    e.workbook_module = own
+    let known: Vec<Option<str>> = []
+    for sheet in e.book.editor.book.sheets {
+        known.push(if sheet.code_name is .Some(name) { take_name(mut documents, std.text.lower(name)) } else { .None })
+    }
+    e.sheet_modules.clear()
+    // Files that other programs wrote can lack the names, and have the modules in order.
+    let next: u64 = 0
+    for i in 0..known.len() {
+        let name = std.text.lower(e.book.editor.book.sheets[i].code_name ?? e.book.editor.book.sheets[i].name)
+        if known[i] is .Some(found) { name = found.clone() } else if next < documents.len() {
+            name = documents[next].clone()
+            next += 1
+        }
+        e.sheet_modules.insert(e.book.ids[i], name)
+    }
+}
+
+/// Runs a macro by its name.
+fn run_by_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, macros: Vec<vba.Macro>, name: str) fails { vba.Fault } {
+    let .Some(wanted) = vba.find_macro(macros, name) else { fail problem("There is no macro \"$name\".") }
+    for b in m.broken {
+        if b.module != wanted.module { continue }
+        let fault = problem(b.text)
+        fault.place = .Some(vba.Place { module: b.module.clone(), procedure: wanted.name.clone(), line: b.line })
+        fail fault
+    }
+    vba.start(mut m, ask, std.text.lower(wanted.module), std.text.lower(wanted.name))?
+}
+
+/// What was done, once the code ended well.
+fn outcome(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> Outcome fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let ops = m.app.book.finish(ask)?
+    let (sheet, selection) = m.app.view()
+    Outcome { ops, sheet, selection, notes: std.mem.take(mut m.notes), refused: std.mem.take(mut m.refused) }
+}

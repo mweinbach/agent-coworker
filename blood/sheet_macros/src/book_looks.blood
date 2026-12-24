@@ -1,0 +1,184 @@
+/// Looks of cells, and the operations that values and looks become.
+namespace sheet_macros
+
+/// Styles that are compared when a new one is made. Another copy of one does no harm in a draft.
+const MAX_COMPARED: u64 = 2_000
+
+/// Changes the looks of an area, with the keys of the "format" operation.
+fn Book.look(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, move look: std.json.Value) fails { vba.Fault } {
+    let index = b.index(id)?
+    b.guard_part(id, "format_cells")?
+    if field_text(look, "number_format") is .Some(format) {
+        let at = b.formats.place(format)
+        // A formula in a cell for text is text, so formulas from before have to go first.
+        if b.formats.at(at).is_text() { b.flush() }
+    }
+    if area.cells() > MAX_LOOK {
+        set_field(mut look, "op", json_text("format"))
+        set_field(mut look, "range", json_text(b.name(id, area)?))
+        b.apply(ask, move look)?
+        return
+    }
+    if b.looks.len() >= MAX_LOG { fail too_many_changes() }
+    let key = look.encode()
+    let number = b.look_ids.len().to_u32()
+    if b.look_ids.get_cloned(key) is .Some(own) { number = own } else { b.look_ids.insert(key, number) }
+    b.start_draft()
+    let has_last = false
+    let last: (u32, u32, u8) = (0, 0, 0)
+    let last_style: u32 = 0
+    for row in area.top..area.bottom + 1 {
+        for col in area.left..area.right + 1 {
+            let edges = sheet_edit.CellEdges { top: row == area.top, bottom: row == area.bottom, left: col == area.left, right: col == area.right }
+            let old = b.editor.book.sheets[index].style_at(row, col)
+            let place = (old, number, edge_bits(edges))
+            if !has_last || place != last {
+                last_style = b.style_with(place, look, edges)?
+                last = place
+                has_last = true
+            }
+            b.editor.book.sheets[index].rows.set_style(row, col, last_style)
+        }
+    }
+    b.remember_look(id, area, move look)
+}
+
+fn edge_bits(e: sheet_edit.CellEdges) -> u8 {
+    let out: u8 = 0
+    if e.top { out |= 1 }
+    if e.bottom { out |= 2 }
+    if e.left { out |= 4 }
+    if e.right { out |= 8 }
+    out
+}
+
+/// The number of the style that another one becomes with a look.
+fn Book.style_with(mut b: Book, place: (u32, u32, u8), look: std.json.Value, edges: sheet_edit.CellEdges) -> u32 fails { vba.Fault } {
+    if b.styles.get_cloned(place) is .Some(style) { return style }
+    let new = sheet_edit.restyled(b.editor.book.style(place.0), look, edges) catch { sheet_edit.Error { message } => fail vba.Fault.application(message) }
+    let count = b.editor.book.styles.len()
+    let found: Option<u64> = .None
+    for i in 0..std.num.min(count, MAX_COMPARED) { if found.is_none() && b.editor.book.styles[i] == new { found = .Some(i) } }
+    let style = count
+    if found is .Some(at) { style = at } else { b.editor.book.styles.push(new) }
+    b.styles.insert(place, style.to_u32())
+    style.to_u32()
+}
+
+fn Book.remember_look(mut b: Book, id: u32, area: sheet_model.Area, move look: std.json.Value) {
+    let has_borders = look.get_view("borders").is_some()
+    let n = b.looks.len()
+    if n > 0 && b.looks[n - 1].id == id && b.looks[n - 1].area == area && !(has_borders && b.looks[n - 1].look.get_view("borders").is_some()) {
+        if look is .Object { keys, values } {
+            for i in 0..keys.len() { set_field(mut b.looks[n - 1].look, keys[i], values[i]) }
+        }
+        return
+    }
+    // Loops give cell after cell the same look, which is one look for all of them.
+    if n >= 2 && b.looks[n - 1].id == b.looks[n - 2].id {
+        let last = b.looks[n - 1].area
+        let before = b.looks[n - 2].area
+        let is_below = last.left == before.left && last.right == before.right && last.top == before.bottom + 1
+        let is_beside = last.top == before.top && last.bottom == before.bottom && last.left == before.right + 1
+        if (is_below || is_beside) && b.looks[n - 1].look.get_view("borders").is_none() && b.looks[n - 1].look == b.looks[n - 2].look {
+            b.looks.truncate(n - 1)
+            b.looks[n - 2].area = before.union(last)
+        }
+    }
+    b.looks.push(WaitingLook { id, area, look })
+}
+
+/// Cells next to each other that are written at once: rows of the same width, by their places in the list.
+@derive(Copy)
+struct CellBlock { first: u64, width: u64, rows: u64 }
+
+/// Writes down the values and looks that are only in the draft so far.
+fn Book.flush(mut b: Book) {
+    for own in std.mem.take(mut b.looks) {
+        // A sheet that is gone needs no looks.
+        let range = b.name(own.id, own.area) catch { vba.Fault { .. } => { continue } }
+        let op = own.look.clone()
+        set_field(mut op, "op", json_text("format"))
+        set_field(mut op, "range", json_text(range))
+        b.log.push(op)
+    }
+    if b.written.is_empty() { return }
+    b.tidy_written()
+    let cells = std.mem.take(mut b.written)
+    b.written_limit = 4096
+    let blocks: Vec<CellBlock> = []
+    let at: u64 = 0
+    while at < cells.len() {
+        let first = cells[at]
+        let width: u64 = 1
+        while at + width < cells.len() && cells[at + width].id == first.id && cells[at + width].row == first.row && cells[at + width].cell.column().to_u64() == first.cell.column().to_u64() + width {
+            width += 1
+        }
+        let is_joined = false
+        let n = blocks.len()
+        if n > 0 {
+            let last = blocks[n - 1]
+            let top = cells[last.first]
+            if top.id == first.id && top.cell.col == first.cell.col && top.row.to_u64() + last.rows == first.row.to_u64() && last.width == width && last.rows * width < MAX_BLOCK {
+                blocks[n - 1].rows += 1
+                is_joined = true
+            }
+        }
+        if !is_joined { blocks.push(CellBlock { first: at, width, rows: 1 }) }
+        at += width
+    }
+    // Small blocks of a sheet are one operation together, after all others.
+    let single: Vec<CellBlock> = []
+    for block in blocks {
+        if block.rows * block.width < 4 {
+            single.push(block)
+            continue
+        }
+        let first = cells[block.first]
+        let range = b.name(first.id, sheet_model.Area.cell(first.row, first.cell.column())) catch { vba.Fault { .. } => { continue } }
+        let rows: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(block.rows)
+        for r in 0..block.rows {
+            let own: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(block.width)
+            for c in 0..block.width { own.push(b.written_json(cells[block.first + r * block.width + c])) }
+            rows.push(json_list(move own))
+        }
+        let op = new_op("set")
+        op.text("range", range)
+        op.fields.push("values", json_list(move rows))
+        op.truth("as_typed", true)
+        b.log.push(op.done())
+    }
+    let i: u64 = 0
+    while i < single.len() {
+        let id = cells[single[i].first].id
+        let own = std.json.object()
+        while i < single.len() && cells[single[i].first].id == id {
+            for k in 0..single[i].rows * single[i].width {
+                let w = cells[single[i].first + k]
+                own.push(sheet_model.cell_name(w.row, w.cell.column()), b.written_json(w))
+            }
+            i += 1
+        }
+        let sheet = b.sheet_name(id) catch { vba.Fault { .. } => { continue } }
+        let op = new_op("set")
+        op.text("sheet", sheet)
+        op.fields.push("cells", own.finish())
+        op.truth("as_typed", true)
+        b.log.push(op.done())
+    }
+    b.typed_texts.clear()
+}
+
+/// What was written into a cell, for an operation that takes it as if it was typed.
+fn Book.written_json(b: Book, w: WrittenCell) -> std.json.Value {
+    if w.typed != NOT_TYPED { return json_text(b.typed_texts[w.typed.to_u64()]) }
+    let index = b.index(w.id) catch { vba.Fault { .. } => { return .Null } }
+    let rows: view sheet_model.Rows = b.editor.book.sheets[index].rows
+    if rows.formula(w.cell) is .Some(formula) { return .Str { value: "=$formula" } }
+    match w.cell.kind {
+        .Number => std.json.Value.from_f64(w.cell.number() ?? 0.0)
+        .Bool => .Bool { value: w.cell.bool() ?? false }
+        .Text => { let text = rows.text(w.cell); .Str { value: "'$text" } }
+        _ => .Null
+    }
+}

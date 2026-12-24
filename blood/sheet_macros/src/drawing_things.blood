@@ -1,0 +1,82 @@
+/// Charts, shapes, pictures, text boxes, and buttons.
+///
+/// They are not here yet. Each function below is called at the right place already, so they only have to be filled in. Kinds of things
+/// from [[DRAWING_THINGS]] on belong here, see `things.blood`. A `None` or `false` says that there is no such member.
+namespace sheet_macros
+
+/// What charts and shapes have to remember while macros run: the active chart, the chosen shapes, and the copied one.
+@derive(Copy)
+struct DrawingThings {}
+
+const LATER_DRAWINGS: [str; 9] = [
+    "chartobjects", "shapes", "buttons", "textboxes", "pictures", "drawingobjects", "lines", "rectangles", "ovals"
+]
+
+/// Members of a range.
+fn drawing_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    let _ = m.app.book.ranges.first(range)?
+    .None
+}
+
+fn put_drawing_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    let _ = m.app.book.ranges.first(range)?
+    false
+}
+
+/// Members of a sheet.
+fn drawing_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    if is_in(name, LATER_DRAWINGS) { fail later("Worksheet", name) }
+    .None
+}
+
+/// Members of the application: the active chart.
+fn drawing_application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    let _ = m.app.book.index(m.app.active)?
+    if name == "activechart" { .Some(.Nothing) } else { .None }
+}
+
+/// Adds a sheet with only a chart, at a place in the order of the sheets.
+fn add_chart_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, position: Option<u64>) -> vba.Value fails { vba.Fault } {
+    fail later("Charts", "add")
+}
+
+/// Members of the kinds of things that belong here.
+fn get_drawing_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    fail no_member()
+}
+
+fn put_drawing_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    fail no_member()
+}
+
+fn drawing_thing_type(e: Excel, t: vba.Thing) -> str { "Object" }
+
+/// Whether a thing is also of another class than [[drawing_thing_type]] says. The class is in lower case.
+fn is_a_drawing_thing(e: Excel, t: vba.Thing, class: str) -> bool { false }
+
+/// Whether two things of the same kind, whose numbers differ, are the same.
+fn is_same_drawing_thing(e: Excel, a: vba.Thing, b: vba.Thing) -> bool { false }
+
+/// The chosen shapes, which `Selection` gives instead of the cells.
+fn chosen_shapes(mut m: vba.Machine<Excel>) -> Option<vba.Value> { .None }
+
+/// No shape is chosen any more, as another sheet came to the front.
+fn leave_shapes(mut m: vba.Machine<Excel>) {}
+
+/// No shape is chosen, and no chart is active any more, as cells were selected.
+fn leave_drawings(mut m: vba.Machine<Excel>) {}
+
+/// Cells were copied, or nothing is any more, so the shape that was copied before is forgotten.
+fn forget_copied_shape(mut m: vba.Machine<Excel>) {}
+
+/// Pastes the copied shape into a sheet. Says whether there was one.
+fn paste_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> bool fails { vba.Fault } {
+    let _ = m.app.book.index(sheet)?
+    false
+}
+
+/// Tells the macros what a person did to a chart. Says whether a macro canceled it.
+fn chart_happened(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, action: ChartAction) -> bool fails { vba.Fault } {
+    let _ = m.app.book.index(sheet)?
+    false
+}

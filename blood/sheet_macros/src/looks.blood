@@ -1,0 +1,367 @@
+/// Fonts, fills, borders, and alignment.
+namespace sheet_macros
+
+/// A member of Font, or none when there is no such member.
+fn font_trait(font: sheet_model.Font, name: str) -> Option<Trait> {
+    match name {
+        "bold" => .Some(.Bool(font.bold))
+        "italic" => .Some(.Bool(font.italic))
+        "strikethrough" => .Some(.Bool(font.strike))
+        "underline" => .Some(.Long(if font.underline { 2 } else { NONE }))
+        "" | "name" => .Some(.Text(font.name.clone()))
+        "size" => .Some(.Double(font.size))
+        "color" => .Some(.Long(color_code(font.color ?? BLACK)))
+        "colorindex" => .Some(.Long(index_of_color(font.color, AUTOMATIC)))
+        "fontstyle" => {
+            let style = if font.bold && font.italic { "Bold Italic" } else if font.bold { "Bold" } else if font.italic { "Italic" } else { "Regular" }
+            .Some(.Text(style.clone()))
+        }
+        "superscript" => .Some(.Bool(font.script > 0))
+        "subscript" => .Some(.Bool(font.script < 0))
+        "tintandshade" => .Some(.Double(0.0))
+        _ => .None
+    }
+}
+
+/// A member of Interior, or none when there is no such member.
+fn fill_trait(fill: Option<sheet_model.CellFill>, name: str) -> Option<Trait> {
+    let color: Option<drawing.Color> = .None
+    if fill is .Some(own) { color = own.color() }
+    match name {
+        "color" => .Some(.Long(color_code(color ?? WHITE)))
+        "colorindex" => .Some(.Long(index_of_color(color, NONE)))
+        "pattern" => {
+            let .Some(own) = fill else { return .Some(.Long(NONE)) }
+            .Some(.Long(if own is .Solid(_) { 1 } else { 4000 }))
+        }
+        "tintandshade" | "patterntintandshade" => .Some(.Double(0.0))
+        // Patterns are read as one color.
+        "patterncolor" => .Some(.Long(0))
+        "patterncolorindex" => .Some(.Long(AUTOMATIC))
+        _ => .None
+    }
+}
+
+/// How a line looks by its style and its weight in Excel.
+fn line_name(style: i32, weight: i32) -> str fails { vba.Fault } {
+    let is_heavy = weight == -4138
+    match style {
+        -4119 => "double"
+        -4118 => "dotted"
+        -4115 => if is_heavy { "mediumDashed" } else { "dashed" }
+        4 => if is_heavy { "mediumDashDot" } else { "dashDot" }
+        5 => if is_heavy { "mediumDashDotDot" } else { "dashDotDot" }
+        13 => "slantDashDot"
+        _ => {
+            match weight {
+                1 => "hair"
+                -4138 => "medium"
+                4 => "thick"
+                2 => "thin"
+                _ => { fail vba.Fault.new(5) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct LineNumbers { style: i32, weight: i32 }
+
+fn line_numbers(style: sheet_model.LineStyle) -> LineNumbers {
+    let (own, weight): (i32, i32) = match style {
+        .Hair => (1, 1)
+        .Dotted => (-4118, 2)
+        .Dashed => (-4115, 2)
+        .DashDot => (4, 2)
+        .DashDotDot => (5, 2)
+        .Thin => (1, 2)
+        .Medium => (1, -4138)
+        .MediumDashed => (-4115, -4138)
+        .MediumDashDot => (4, -4138)
+        .MediumDashDotDot => (5, -4138)
+        .SlantDashDot => (13, -4138)
+        .Double => (-4119, 4)
+        .Thick => (1, 4)
+    }
+    LineNumbers { style: own, weight }
+}
+
+fn font_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    if name == "themecolor" {
+        let color = font_get(mut m, ask, range, "color")?
+        return theme_index(m, color)?
+    }
+    if font_trait(sheet_model.Font {}, name).is_none() { fail no_member() }
+    common(mut m, range) { s => font_trait(s.font, name) ?? .Mixed }?
+}
+
+fn font_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) fails { vba.Fault } {
+    if name == "tintandshade" {
+        // It makes the color that was set before lighter or darker.
+        let amount = number_of(mut m, ask, value)?
+        let color = font_get(mut m, ask, range, "color")?
+        if amount == 0.0 || color is .Null { return }
+        look(mut m, ask, range, "color", json_text(hex_text(tint(color_of(m.heap, color)?, amount))))?
+        return
+    }
+    for part in font_look(mut m, ask, name, value)? { look(mut m, ask, range, part.key, part.value)? }
+}
+
+/// A key of the "format" operation with its value.
+struct LookPart { key: str, value: std.json.Value }
+
+fn text_part(key: str, value: str) -> Vec<LookPart> { [LookPart { key: key.clone(), value: json_text(value) }] }
+
+fn truth_part(key: str, value: bool) -> Vec<LookPart> { [LookPart { key: key.clone(), value: .Bool { value } }] }
+
+/// What a member of Font changes, with the keys of the "format" operation.
+fn font_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, given: vba.Value) -> Vec<LookPart> fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    match name {
+        "bold" | "italic" => truth_part(name, truth_of(mut m, ask, value, false)?)
+        "strikethrough" => truth_part("strike", truth_of(mut m, ask, value, false)?)
+        "underline" => {
+            if value is .Bool(v) { return truth_part("underline", v) }
+            truth_part("underline", vba.to_long(m.heap, value)? != NONE)
+        }
+        "name" => text_part("font", text_of(mut m, ask, value)?)
+        "size" => [LookPart { key: "size", value: std.json.Value.from_f64(number_of(mut m, ask, value)?) }]
+        "color" => text_part("color", color_text(m.heap, value)?)
+        "colorindex" => text_part("color", indexed(vba.to_long(m.heap, value)?)?)
+        "themecolor" => text_part("color", theme_color(mut m, ask, value)?)
+        "fontstyle" => {
+            let style = std.text.lower(text_of(mut m, ask, value)?)
+            let out = truth_part("bold", style.contains("bold"))
+            out.push(LookPart { key: "italic", value: .Bool { value: style.contains("italic") } })
+            out
+        }
+        // These come with recorded macros and are nearly always the usual ones.
+        "tintandshade" | "themefont" | "outlinefont" | "shadow" => []
+        "superscript" | "subscript" => {
+            let is_on = truth_of(mut m, ask, value, false)?
+            text_part("script", if !is_on { "none" } else if name == "superscript" { "super" } else { "sub" })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn interior_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    if name == "themecolor" {
+        let color = interior_get(mut m, ask, range, "color")?
+        return theme_index(m, color)?
+    }
+    if name == "gradient" && has_gradient(m, range)? { return new_object(mut m, range_thing(GRADIENT, range, 0)) }
+    if fill_trait(.None, name).is_none() { fail no_member() }
+    common(mut m, range) { s => fill_trait(s.fill, name) ?? .Mixed }?
+}
+
+fn interior_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    if pattern_put(mut m, ask, range, name, value)? { return }
+    if name == "tintandshade" {
+        // It makes the color that was set before lighter or darker.
+        let amount = number_of(mut m, ask, value)?
+        let color = interior_get(mut m, ask, range, "color")?
+        let index = interior_get(mut m, ask, range, "colorindex")?
+        if amount == 0.0 || color is .Null { return }
+        if index is .Long(v) { if v == NONE { return } }
+        look(mut m, ask, range, "fill", json_text(hex_text(tint(color_of(m.heap, color)?, amount))))?
+        return
+    }
+    if fill_look(mut m, ask, name, value)? is .Some(fill) { look(mut m, ask, range, "fill", json_text(fill))? }
+}
+
+/// The fill that a member of Interior asks for.
+fn fill_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, given: vba.Value) -> Option<str> fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    match name {
+        "color" => .Some(color_text(m.heap, value)?)
+        "colorindex" => .Some(indexed(vba.to_long(m.heap, value)?)?)
+        "themecolor" => .Some(theme_color(mut m, ask, value)?)
+        "pattern" => {
+            match vba.to_long(m.heap, value)? {
+                NONE => .Some("none")
+                1 => .None
+                _ => { fail vba.Fault.application("Only plain colors can be set here.") }
+            }
+        }
+        "tintandshade" | "patterntintandshade" | "patterncolorindex" | "patterncolor" => .None
+        _ => { fail no_member() }
+    }
+}
+
+/// The line at a side of a cell, by the number of the side in Excel. For all sides it is the left one, if all are there.
+fn edge_at(style: sheet_model.Style, side: Option<i32>) -> Option<sheet_model.Edge> {
+    let b = style.borders
+    match side ?? 0 {
+        5 => b.diagonal_down
+        6 => b.diagonal_up
+        7 | 1 => b.left
+        8 | 3 => b.top
+        9 | 4 | 12 => b.bottom
+        10 | 2 | 11 => b.right
+        _ => if b.left.is_some() && b.right.is_some() && b.top.is_some() { b.bottom } else { .None }
+    }
+}
+
+fn borders_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, side: Option<i32>, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if side.is_none() && (name.is_empty() || name == "item") {
+        let given = args.bind(["index"])?
+        let own = long_of(mut m, ask, given[0], 0)?
+        return new_object(mut m, range_thing(BORDERS, range, side_detail(.Some(own))))
+    }
+    if name == "count" { return .Long(6) }
+    if border_trait(sheet_model.Style {}, side, name).is_none() { fail no_member() }
+    common(mut m, range) { s => border_trait(s, side, name) ?? .Mixed }?
+}
+
+fn border_trait(style: sheet_model.Style, side: Option<i32>, name: str) -> Option<Trait> {
+    let edge = edge_at(style, side)
+    let numbers = LineNumbers { style: NONE, weight: 2 }
+    let color: Option<drawing.Color> = .None
+    if edge is .Some(own) {
+        numbers = line_numbers(own.style)
+        color = .Some(own.color)
+    }
+    match name {
+        "" | "linestyle" => .Some(.Long(numbers.style))
+        "weight" => .Some(.Long(numbers.weight))
+        "color" => .Some(.Long(color_code(color ?? BLACK)))
+        "colorindex" => .Some(.Long(index_of_color(color, NONE)))
+        _ => .None
+    }
+}
+
+/// What the borders have now, or something else when they have none or differ.
+fn known_border(mut m: vba.Machine<Excel>, range: Range, side: Option<i32>, name: str, default: i32) -> i32 fails { vba.Fault } {
+    if common(mut m, range, { s => border_trait(s, side, name) ?? .Mixed })? is .Long(v) { if v != NONE { return v } }
+    default
+}
+
+fn borders_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, side: Option<i32>, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    // What was set before stays, such as the color when only the weight changes.
+    let style = known_border(mut m, range, side, "linestyle", 1)?
+    let weight = known_border(mut m, range, side, "weight", 2)?
+    let color = known_border(mut m, range, side, "color", 0)?
+    match name {
+        "" | "linestyle" | "value" => style = vba.to_long(m.heap, value)?
+        "weight" => weight = vba.to_long(m.heap, value)?
+        "color" => color = vba.to_long(m.heap, value)?
+        "colorindex" => {
+            let index = vba.to_long(m.heap, value)?
+            let found = indexed(index)?
+            color = color_code(drawing.Color.from_hex(found) ?? BLACK)
+        }
+        "themecolor" => color = color_code(drawing.Color.from_hex(theme_color(mut m, ask, value)?) ?? BLACK)
+        "tintandshade" => {
+            let amount = number_of(mut m, ask, value)?
+            if amount == 0.0 { return }
+            if common(mut m, range, { s => border_trait(s, side, "linestyle") ?? .Mixed })? is .Long(v) { if v == NONE { return } }
+            color = color_code(tint(color_of(m.heap, .Long(color))?, amount))
+        }
+        _ => { fail no_member() }
+    }
+    let line = "none"
+    if style != NONE && style != 0 { line = "${line_name(style, weight)?} ${color_text(m.heap, .Long(color))?}" }
+    draw_borders(mut m, ask, range, side, line)?
+}
+
+/// Draws a line such as `thin #000000` on one side or on all of them.
+fn draw_borders(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, side: Option<i32>, line: str) fails { vba.Fault } {
+    let keys: Vec<str> = []
+    if side is .Some(own) {
+        match own {
+            7 => keys = ["left"]
+            8 => keys = ["top"]
+            9 => keys = ["bottom"]
+            10 => keys = ["right"]
+            11 => keys = ["inside_vertical"]
+            12 => keys = ["inside_horizontal"]
+            // Numbers from old versions mean the side of every cell.
+            1 => keys = ["left", "inside_vertical"]
+            2 => keys = ["right", "inside_vertical"]
+            3 => keys = ["top", "inside_horizontal"]
+            4 => keys = ["bottom", "inside_horizontal"]
+            5 | 6 => {
+                if line == "none" { return }
+                fail vba.Fault.application("Diagonal lines cannot be drawn here.")
+            }
+            _ => { fail vba.Fault.new(5) }
+        }
+    } else {
+        keys = ["all"]
+    }
+    let sides = std.json.object()
+    for key in keys { sides.push(key, json_text(line)) }
+    look(mut m, ask, range, "borders", sides.finish())?
+}
+
+fn alignment_trait(align: sheet_model.Alignment, name: str) -> Trait {
+    match name {
+        "horizontalalignment" => {
+            .Long(match align.horizontal {
+                .General => 1
+                .Left => -4131
+                .Center => -4108
+                .Right => -4152
+                .Fill => 5
+                .Justify => -4130
+                .CenterAcross => 7
+            })
+        }
+        "verticalalignment" => .Long(match align.vertical { .Top => -4160, .Center => -4108, .Bottom => -4107 })
+        "wraptext" => .Bool(align.wrap)
+        "shrinktofit" => .Bool(align.shrink)
+        "indentlevel" => .Long(align.indent.to_i32())
+        _ => .Long(match align.rotation { 0 => -4128, 255 => -4166, _ => align.rotation.to_i32() })
+    }
+}
+
+fn alignment_get(mut m: vba.Machine<Excel>, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    common(mut m, range) { s => alignment_trait(s.align, name) }?
+}
+
+fn alignment_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, given: vba.Value) fails { vba.Fault } {
+    let part = alignment_look(mut m, ask, name, given)?
+    look(mut m, ask, range, part.key, part.value)?
+}
+
+/// What a member for the place of the text changes, with the key of the "format" operation.
+fn alignment_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, given: vba.Value) -> LookPart fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    match name {
+        "horizontalalignment" => {
+            let align = match vba.to_long(m.heap, value)? {
+                1 => "general"
+                -4131 => "left"
+                -4108 => "center"
+                -4152 => "right"
+                5 => "fill"
+                -4130 | -4117 => "justify"
+                7 => "center_across"
+                _ => { fail vba.Fault.new(5) }
+            }
+            LookPart { key: "align", value: json_text(align) }
+        }
+        "verticalalignment" => {
+            let align = match vba.to_long(m.heap, value)? {
+                -4160 => "top"
+                -4108 | -4130 | -4117 => "center"
+                -4107 => "bottom"
+                _ => { fail vba.Fault.new(5) }
+            }
+            LookPart { key: "valign", value: json_text(align) }
+        }
+        "wraptext" => LookPart { key: "wrap", value: .Bool { value: truth_of(mut m, ask, value, false)? } }
+        "shrinktofit" => LookPart { key: "shrink", value: .Bool { value: truth_of(mut m, ask, value, false)? } }
+        "indentlevel" => {
+            let indent = long_of(mut m, ask, value, 0)?
+            LookPart { key: "indent", value: std.json.Value.from_i64(if indent < 0 { 0 } else if indent > 250 { 250 } else { indent.to_i64() }) }
+        }
+        _ => {
+            let rotation = match vba.to_long(m.heap, value)? { -4128 => 0, -4171 => 90, -4170 => -90, -4166 => 255, degrees => degrees }
+            LookPart { key: "rotation", value: std.json.Value.from_i64(rotation.to_i64()) }
+        }
+    }
+}

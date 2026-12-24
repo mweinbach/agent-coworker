@@ -1,0 +1,407 @@
+/// Excel for macros: what it knows while they run, and how [[vba.Application]] reaches the things in the other files.
+///
+/// `dispatch.blood` leads from a kind of thing to the functions for it.
+namespace sheet_macros
+
+/// The number that all objects say as their creator, which doesn't matter to a macro.
+const CREATOR: i32 = 1_480_803_660
+
+/// Everything that macros have of Excel. The machine keeps it in `app`.
+pub struct Excel {
+    book: Book
+    /// The name of the file, without its folder.
+    file_name: str
+    /// The project, for the names of its modules as people see them.
+    modules: Vec<OwnModule> = []
+    /// The names of the module of the workbook and of those of the sheets, in lower case.
+    workbook_module: str = ""
+    sheet_modules: std.BTreeMap<u32, str>
+    /// The number of the sheet that is shown.
+    active: u32 = 0
+    /// The cells that are selected on each sheet. All are held.
+    selections: std.BTreeMap<u32, Range>
+    clipboard: Option<Copied> = .None
+    /// Settings that change nothing here, but that a macro may read again.
+    settings: std.BTreeMap<str, Kept>
+    setting_bytes: u64 = 0
+    /// Names that things have a number for, and lists of sheets as numbers with commas between them.
+    words: Words
+    /// What conditional formats make of the cells.
+    shown: ShownLooks
+    /// What FindNext looks for.
+    last_find: Option<Search> = .None
+    /// The sheets that are selected together.
+    chosen_sheets: Vec<u32> = []
+    open_fill: Option<OpenFill> = .None
+    /// Cell styles that the macro made or changed, and the cells that got one.
+    styles: Vec<OwnStyle> = []
+    given_styles: Vec<GivenStyle> = []
+    /// The name of the shape or button whose click started the macro, when it is known.
+    pub caller: Option<str> = .None
+    /// How often the workbook was opened. A thing that is known by its place in what one task did keeps the number, to see that it is gone.
+    openings: u32 = 0
+    /// Whether a member is at work, which tells what it did when it is done.
+    is_inside: bool = false
+    /// Nothing unless a person turned macros on for the workbook.
+    events: Option<Events> = .None
+    schedule: Schedule = Schedule {}
+    /// What the files of the others keep.
+    sheet_state: SheetThings
+    drawings: DrawingThings
+    pivots: PivotThings
+    /// The forms of the project, see `forms.blood`.
+    forms: macro_forms.Forms
+}
+
+/// A module that is no class, whose macros `Application.Run` finds.
+struct OwnModule { name: str, kind: vba.ModuleKind }
+
+/// Cells that were copied or cut. They are held.
+@derive(Copy)
+struct Copied { range: Range, is_cut: bool }
+
+/// A value that outlives the memory of the macro, as the End statement empties that.
+struct Kept { value: vba.Value, text: Option<str> = .None }
+
+/// Settings that a macro can make, and the bytes in all of them.
+const MAX_SETTING_BYTES: u64 = 16_000_000
+
+/// The sheet that is shown when the workbook opens.
+fn first_sheet(b: Book) -> u32 {
+    if b.ids.is_empty() { NO_SHEET } else { b.ids[std.num.min(b.editor.book.active.to_u64(), b.ids.len() - 1)] }
+}
+
+fn new_excel(move book: Book, file_name: str) -> Excel {
+    let active = first_sheet(book)
+    Excel {
+        book, file_name: file_name.clone(), active, sheet_modules: std.BTreeMap.new(), selections: std.BTreeMap.new()
+        settings: std.BTreeMap.new(), words: Words.new(), shown: ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }, sheet_state: SheetThings {}
+        drawings: DrawingThings {}, pivots: PivotThings {}, forms: macro_forms.Forms.new([])
+    }
+}
+
+fn Excel.word(mut e: Excel, text: str) -> u64 fails { vba.Fault } { e.words.add(text)?.to_u64() }
+
+fn Excel.word_at(e: Excel, at: u64) -> str { e.words.get(at.to_u32()) }
+
+/// Keeps cells in the place of others.
+fn Excel.choose(mut e: Excel, sheet: u32, range: Range) {
+    e.book.ranges.hold(range)
+    if e.selections.get_cloned(sheet) is .Some(old) { e.book.ranges.let_go(old) }
+    e.selections.insert(sheet, range)
+}
+
+fn Excel.copy_later(mut e: Excel, new: Option<Copied>) {
+    if new is .Some(own) { e.book.ranges.hold(own.range) }
+    if e.clipboard is .Some(old) { e.book.ranges.let_go(old.range) }
+    e.clipboard = new
+}
+
+/// The selected cells of the sheet that is shown.
+fn Excel.selection(mut e: Excel) -> Range fails { vba.Fault } {
+    if e.selections.get_cloned(e.active) is .Some(own) { if !e.book.ranges.areas(own).is_empty() { return own } }
+    e.book.ranges.add_one(e.active, sheet_model.Area.cell(0, 0), .Cells)?
+}
+
+/// The sheet to show after the macro, and the cells that are selected on it.
+fn Excel.view(e: Excel) -> (str, Option<sheet_model.Area>) {
+    let name = e.book.sheet_name(e.active) ?? ""
+    let .Some(own) = e.selections.get_cloned(e.active) else { return (name, .None) }
+    let areas = e.book.ranges.areas(own)
+    (name, areas.get_cloned(0))
+}
+
+// Settings
+
+/// Gives a setting a value, as a macro can read it again. It must be plain.
+fn Excel.set(mut e: Excel, h: vba.Heap, key: str, value: vba.Value) fails { vba.Fault } {
+    let kept = Kept { value }
+    match value {
+        .Text(id) => kept = Kept { value: .Empty, text: .Some(h.str_of(id).to_owned()) }
+        .Bytes(_) => kept = Kept { value: .Empty, text: .Some(vba.to_str(h, value)?) }
+        .Decimal(_) => kept = Kept { value: .Double(vba.to_double(h, value)?) }
+        .Array(_) | .Record(_) | .Object(_) | .Ref(_) => { fail vba.Fault.new(13) }
+        _ => {}
+    }
+    e.unset(key)
+    let size = key.len() + 64
+    if kept.text is .Some(text) { size += text.len() }
+    if e.setting_bytes + size > MAX_SETTING_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+    e.setting_bytes += size
+    e.settings.insert(key.clone(), kept)
+}
+
+fn Excel.unset(mut e: Excel, key: str) {
+    let .Some(old) = e.settings.remove(key) else { return }
+    let size = key.len() + 64
+    if old.text is .Some(text) { size += text.len() }
+    e.setting_bytes -= std.num.min(size, e.setting_bytes)
+}
+
+fn Excel.setting(e: Excel, key: str) -> Option<vba.Value> {
+    let .Some(own) = e.settings.get_view(key) else { return .None }
+    if own.text.is_some() { .None } else { .Some(own.value) }
+}
+
+/// The value of a setting for a macro, or none.
+fn setting_value(mut m: vba.Machine<Excel>, key: str) -> Option<vba.Value> {
+    let text: Option<str> = .None
+    if m.app.settings.get_view(key) is .Some(own) {
+        if own.text.is_none() { return .Some(own.value) }
+        text = own.text.clone()
+    }
+    let .Some(found) = text else { return .None }
+    .Some(m.heap.text(move found))
+}
+
+// Objects
+
+/// Makes an object for a macro. Everything that a macro gets has to be made here, as cells are held for as long as an object with
+/// them exists.
+fn new_object(mut m: vba.Machine<Excel>, t: vba.Thing) -> vba.Value {
+    if t.kind & HOLDS != 0 { m.app.book.ranges.hold(range_in(t)) }
+    m.heap.new_thing(t)
+}
+
+fn range_value(mut m: vba.Machine<Excel>, range: Range) -> vba.Value { new_object(mut m, range_thing(RANGE, range, 0)) }
+
+/// A range of one area.
+fn cells_value(mut m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) -> vba.Value fails { vba.Fault } {
+    let range = m.app.book.ranges.add_one(sheet, area, .Cells)?
+    range_value(mut m, range)
+}
+
+fn areas_value(mut m: vba.Machine<Excel>, sheet: u32, areas: [sheet_model.Area], by: By) -> vba.Value fails { vba.Fault } {
+    let range = m.app.book.ranges.add(sheet, areas, by)?
+    range_value(mut m, range)
+}
+
+fn sheet_value(mut m: vba.Machine<Excel>, id: u32) -> vba.Value { new_object(mut m, vba.Thing { kind: SHEET, id }) }
+
+// Members that begin and end
+
+/// What to do when a member is done: `is_first` when it is not used by another one, with the ranges that were there before.
+@derive(Copy)
+struct Entry { is_first: bool, ranges: u64 }
+
+fn enter(mut m: vba.Machine<Excel>) -> Entry {
+    let was_inside = std.mem.replace(mut m.app.is_inside, true)
+    Entry { is_first: !was_inside, ranges: m.app.book.ranges.fresh.len() }
+}
+
+/// Comes after a member. The outermost one tells the events what it did.
+fn leave(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, entry: Entry, is_ok: bool) fails { vba.Fault } {
+    if !entry.is_first { return }
+    m.app.is_inside = false
+    m.app.book.ranges.sweep(entry.ranges)
+    if m.app.book.work > 0 { vba.charge_steps(mut m, ask, std.mem.replace(mut m.app.book.work, 0))? }
+    if is_ok && m.app.events.is_some() { tell_events(mut m, ask)? }
+}
+
+/// Says which member is missing.
+fn named_fault(m: vba.Machine<Excel>, fault: vba.Fault, t: vba.Thing, name: str) -> vba.Fault {
+    if fault.number != 438 || fault.text != vba.message(438) { return fault.clone() }
+    let own = name_of_type(m.app, t)
+    vba.Fault.with(438, if name.is_empty() { "$own has no value of its own." } else { "$own.$name cannot be used here." })
+}
+
+fn get_and_tell(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let entry = enter(mut m)
+    let value = get_member(mut m, ask, t, name, mut args) catch {
+        fault => {
+            leave(mut m, ask, entry, false)?
+            fail named_fault(m, fault, t, name)
+        }
+    }
+    leave(mut m, ask, entry, true)?
+    value
+}
+
+fn put_and_tell(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    let entry = enter(mut m)
+    put_member(mut m, ask, t, name, mut args, value) catch {
+        fault => {
+            leave(mut m, ask, entry, false)?
+            fail named_fault(m, fault, t, name)
+        }
+    }
+    leave(mut m, ask, entry, true)?
+}
+
+/// Everything that For Each goes through, for things that count their items from 1.
+fn items_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> Vec<vba.Value> fails { vba.Fault } {
+    let none = vba.Args.new([])
+    let found = get_and_tell(mut m, ask, t, "count", mut none)?
+    let count = vba.to_long(m.heap, found)?
+    let out: Vec<vba.Value> = []
+    if count <= 0 { return out }
+    vba.charge_steps(mut m, ask, count.to_u64())?
+    for at in 1..count + 1 {
+        let args = vba.Args.new([.Long(at)])
+        out.push(get_and_tell(mut m, ask, t, "item", mut args)?)
+    }
+    out
+}
+
+impl vba.Application for Excel {
+    fn is_global(name: str) -> bool { is_in(name, GLOBALS) }
+
+    fn application(m: vba.Machine<Excel>) -> vba.Thing { thing(APPLICATION) }
+
+    fn is_class(name: str) -> bool { is_in(name, CLASSES) || macro_forms.is_class(name) }
+
+    fn is_own(m: vba.Machine<Excel>, module: str, name: str) -> bool {
+        let lower = std.text.lower(module)
+        if lower == m.app.workbook_module { return is_in(name, OWN_OF_WORKBOOK) }
+        if m.app.sheet_of_module(lower).is_some() { return is_in(name, OWN_OF_SHEET) || is_in(name, MORE_OF_SHEET) }
+        macro_forms.is_own(m.app.forms, module, name)
+    }
+
+    fn document(m: vba.Machine<Excel>, module: str) -> Option<vba.Thing> {
+        let lower = std.text.lower(module)
+        if lower == m.app.workbook_module { return .Some(thing(WORKBOOK)) }
+        let .Some(id) = m.app.sheet_of_module(lower) else { return .None }
+        if m.app.book.has_sheet(id) { .Some(vba.Thing { kind: SHEET, id }) } else { .None }
+    }
+
+    fn code_name(m: vba.Machine<Excel>, t: vba.Thing) -> Option<str> { m.app.module_of(t) }
+
+    fn is_a(m: vba.Machine<Excel>, t: vba.Thing, class: str) -> bool {
+        if macro_forms.is_ours(t) { return macro_forms.is_a(m, t, class) }
+        if class == "object" || std.text.lower(name_of_type(m.app, t)) == class { return true }
+        match block_of(t.kind) {
+            1 => is_a_sheet_thing(t, class)
+            2 => is_a_drawing_thing(m.app, t, class)
+            3 => is_a_pivot_thing(t, class)
+            _ => t.kind == SHEETS && class == "worksheets"
+        }
+    }
+
+    fn is_same(m: vba.Machine<Excel>, a: vba.Thing, b: vba.Thing) -> bool { m.app.is_same_thing(a, b) }
+
+    fn type_name(m: vba.Machine<Excel>, t: vba.Thing) -> str { if macro_forms.is_ours(t) { macro_forms.type_name(m, t) } else { name_of_type(m.app, t) } }
+
+    fn get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+        if macro_forms.is_ours(t) { return macro_forms.get(mut m, ask, t, name, mut args)? }
+        get_and_tell(mut m, ask, t, name, mut args)?
+    }
+
+    fn put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+        if macro_forms.is_ours(t) { return macro_forms.put(mut m, ask, t, name, mut args, value)? }
+        put_and_tell(mut m, ask, t, name, mut args, value)?
+    }
+
+    fn count(mut m: vba.Machine<Excel>, t: vba.Thing) -> Option<u64> fails { vba.Fault } {
+        if t.kind == RANGE { .Some(m.app.book.ranges.size(range_in(t))?) } else { .None }
+    }
+
+    fn item(mut m: vba.Machine<Excel>, t: vba.Thing, at: u64) -> vba.Value fails { vba.Fault } {
+        let entry = m.app.book.ranges.fresh.len()
+        let out = range_unit(mut m, range_in(t), at)?
+        m.app.book.ranges.sweep(entry)
+        out
+    }
+
+    fn items(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> Vec<vba.Value> fails { vba.Fault } {
+        if macro_forms.is_ours(t) { macro_forms.items(mut m, ask, t)? } else { items_of(mut m, ask, t)? }
+    }
+
+    fn evaluate(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, text: str) -> vba.Value fails { vba.Fault } {
+        let entry = enter(mut m)
+        let out = evaluate_text(mut m, ask, text) catch {
+            fault => {
+                leave(mut m, ask, entry, false)?
+                fail fault
+            }
+        }
+        leave(mut m, ask, entry, false)?
+        out
+    }
+
+    fn is_function(name: str) -> bool { macro_forms.is_function(name) }
+
+    fn call(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+        macro_forms.call(mut m, ask, name, mut args)?
+    }
+
+    fn financial(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, values: Vec<vba.Value>) -> vba.Value fails { vba.Fault } {
+        let given = values.clone()
+        while !given.is_empty() && given[given.len() - 1].is_missing() { given.truncate(given.len() - 1) }
+        let found = worksheet_function(mut m, ask, name, given, false)?
+        if found is .Error(_) { fail vba.Fault.new(5) }
+        found
+    }
+
+    fn do_events(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+        m.app.book.moment.now = time_now(ask)
+        macro_forms.do_events(mut m, ask)?
+    }
+
+    fn new_form(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, module: str, object: u32, is_default: bool) -> vba.Thing fails { vba.Fault } {
+        macro_forms.new_form(mut m, ask, module, object, is_default)?
+    }
+
+    fn set_inside(mut m: vba.Machine<Excel>, is_inside: bool) -> bool { std.mem.replace(mut m.app.is_inside, is_inside) }
+
+    fn publish(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { macro_forms.publish(mut m, ask)? }
+
+    fn dropped(mut m: vba.Machine<Excel>, t: vba.Thing) {
+        if t.kind & HOLDS != 0 { m.app.book.ranges.let_go(range_in(t)) } else if macro_forms.is_ours(t) { macro_forms.dropped(mut m, t) }
+    }
+
+    fn forget(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+        m.app.forget_objects()
+        macro_forms.forget(mut m, ask)?
+    }
+}
+
+/// The date and time of the person.
+fn time_now(ask: vba.Request -> vba.Reply) -> f64 { if ask(.Now) is .Date(v) { v } else { 0.0 } }
+
+/// Lets go of all cells that objects had, which the End statement took away at once. What Excel itself holds stays.
+fn Excel.forget_objects(mut e: Excel) {
+    e.book.ranges.let_go_all()
+    for (_, own) in e.selections.entries_cloned() { e.book.ranges.hold(own) }
+    if e.clipboard is .Some(own) { e.book.ranges.hold(own.range) }
+    if e.events is .Some(own) { if own.selection is .Some(range) { e.book.ranges.hold(range) } }
+    e.sheet_state.hold_again(mut e.book.ranges)
+    e.book.ranges.free_unheld()
+}
+
+fn Excel.sheet_of_module(e: Excel, lower: str) -> Option<u32> {
+    for id in e.book.ids { if e.sheet_modules.get_view(id) is .Some(name) { if name == lower { return .Some(id) } } }
+    .None
+}
+
+/// The name of the module of a workbook or sheet, in lower case.
+fn Excel.module_of(e: Excel, t: vba.Thing) -> Option<str> {
+    if t.kind == WORKBOOK { return .Some(e.workbook_module.clone()) }
+    if t.kind == SHEET { return e.sheet_modules.get_cloned(t.id) }
+    .None
+}
+
+/// The name of a module as people see it, from the one in lower case.
+fn Excel.shown_module(e: Excel, lower: str) -> str {
+    for own in e.modules { if std.text.lower(own.name) == lower { return own.name.clone() } }
+    ""
+}
+
+/// Whether two things are the same one.
+fn Excel.is_same_thing(e: Excel, a: vba.Thing, b: vba.Thing) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        APPLICATION | WORKBOOK => true
+        SHEET => a.id == b.id
+        RANGE => a.id == b.id && a.a == b.a
+        NAME => a == b
+        STYLE => std.text.eq_ignore_ascii_case(e.word_at(a.a), e.word_at(b.a))
+        _ => {
+            match block_of(a.kind) {
+                1 => is_same_sheet_thing(a, b)
+                2 => is_same_drawing_thing(e, a, b)
+                3 => is_same_pivot_thing(a, b)
+                _ => false
+            }
+        }
+    }
+}

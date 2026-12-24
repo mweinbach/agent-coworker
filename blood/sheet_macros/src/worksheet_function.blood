@@ -1,0 +1,118 @@
+/// Functions of a sheet that a macro calls, and formulas that it evaluates.
+namespace sheet_macros
+
+/// Cells that one call may read.
+const FUNCTION_WORK: u64 = 50_000_000
+const MAX_FORMULA_ARRAY: u64 = 1_000_000
+
+/// An argument for a function of a sheet.
+fn function_argument(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> sheet_formulas.Argument fails { vba.Fault } {
+    match value {
+        .Missing => { return .Missing }
+        .Array(array) => {
+            if m.heap.arrays[array.to_u64()].value.items.len() > MAX_FORMULA_ARRAY {
+                fail vba.Fault.application("The array is too large for a function of a sheet.")
+            }
+            let g = grid_of(m.heap, array)?
+            let data: Vec<sheet_model.Value> = []
+            for row in 0..g.rows {
+                for col in 0..g.cols {
+                    let own = vba.plain(mut m, ask, grid_value(m.heap, g, row, col))?
+                    data.push(to_model(m.heap, own)?)
+                }
+            }
+            if data.is_empty() { fail vba.Fault.new(13) }
+            return .Values(sheet_formulas.Array { rows: g.rows.to_u32(), cols: g.cols.to_u32(), data })
+        }
+        _ => {}
+    }
+    if range_of_value(m.heap, value) is .Some(range) {
+        let sheet = index_of(m, range)?.to_u32()
+        let places: Vec<sheet_formulas.Place> = []
+        for area in m.app.book.ranges.all(range)? { places.push(sheet_formulas.Place { sheet, area }) }
+        return .Cells(places)
+    }
+    let own = vba.plain(mut m, ask, value)?
+    .Value(to_model(m.heap, own)?)
+}
+
+fn active_key(m: vba.Machine<Excel>) -> sheet_formulas.Key fails { vba.Fault } { sheet_formulas.Key.new(m.app.book.index(m.app.active)?.to_u32(), 0, 0) }
+
+/// An answer as a macro gets it. Cells of other sheets than the first are left out.
+fn answer_value(mut m: vba.Machine<Excel>, answer: Option<sheet_formulas.Answer>) -> vba.Value fails { vba.Fault } {
+    let .Some(found) = answer else { fail vba.Fault.application("This cannot be calculated here.") }
+    match found {
+        .Cells(places) => {
+            let range = range_of_places(mut m, places)?
+            range_value(mut m, range)
+        }
+        .Values(array) => {
+            if array.data.len() == 1 { return from_model(mut m.heap, array.data[0]) }
+            m.heap.check(array.data.len() * ARRAY_VALUE_BYTES)?
+            let items: Vec<vba.Value> = []
+            for col in 0..array.cols { for row in 0..array.rows { items.push(from_model(mut m.heap, array.at(row, col))) } }
+            // One row of results is a plain list.
+            if array.rows == 1 { return m.heap.new_list(1, move items)? }
+            m.heap.new_table(array.rows.to_u64(), move items)?
+        }
+    }
+}
+
+fn range_of_places(mut m: vba.Machine<Excel>, places: [sheet_formulas.Place]) -> Range fails { vba.Fault } {
+    if places.is_empty() { fail vba.Fault.new(1004) }
+    let index = places[0].sheet
+    let areas: Vec<sheet_model.Area> = []
+    for p in places { if p.sheet == index { areas.push(p.area) } }
+    m.app.book.ranges.add(m.app.book.ids[index.to_u64()], areas, .Cells)?
+}
+
+/// Calls a function of a sheet. `raises` says whether an error of the function stops the macro, as with WorksheetFunction, or is
+/// given back, as with Application.
+fn worksheet_function(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, values: [vba.Value], raises: bool) -> vba.Value fails { vba.Fault } {
+    // Names with a dot are written with an underscore, as in Percentile_Inc.
+    let function = std.text.upper(name).replace("_", ".")
+    if !sheet_formulas.is_supported(function) { fail vba.Fault.with(438, "The function $function is not available to macros here.") }
+    let arguments: Vec<sheet_formulas.Argument> = []
+    for value in values { arguments.push(function_argument(mut m, ask, value)?) }
+    m.app.book.calculate()
+    let key = active_key(m)?
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let answer = calculator.call(m.app.book.editor.book, key, function, move arguments)
+    vba.check(mut m, ask)?
+    let result = answer_value(mut m, answer)?
+    // INDEX and others give a cell, of which the value is wanted.
+    if range_of_value(m.heap, result) is .Some(range) { if m.app.book.ranges.first(range)?.is_cell() { result = vba.plain(mut m, ask, result)? } }
+    if raises && result is .Error(_) { fail vba.Fault.application("The function $function found no result.") }
+    result
+}
+
+/// The value or the cells of a formula, as `[A1]` and Evaluate give them.
+fn evaluate_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: str) -> vba.Value fails { vba.Fault } {
+    let text = without_equals(given.trim())
+    if try { sheet_range(mut m, ask, m.app.active, text)? } is .Ok(range) { return range_value(mut m, range) }
+    sheet_formulas.check(text) catch { sheet_formulas.Error { message } => fail vba.Fault.application(message) }
+    m.app.book.calculate()
+    let key = active_key(m)?
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let answer = calculator.answer(m.app.book.editor.book, key, text)
+    vba.check(mut m, ask)?
+    answer_value(mut m, answer)?
+}
+
+/// The range that an address or a name stands for, as seen from a sheet.
+fn sheet_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, given: str) -> Range fails { vba.Fault } {
+    let text = given.trim()
+    if sheet_model.Area.parse(text) is .Some(area) { return m.app.book.ranges.add_one(sheet, area, .Cells)? }
+    // Addresses with a comma are several areas.
+    let formula = "($text)"
+    if !sheet_formulas.is_reference(formula) { fail not_a_range(text) }
+    // Charts and tables that were just made can give the formula its meaning.
+    m.app.book.refresh_for_names(ask)?
+    let key = sheet_formulas.Key.new(m.app.book.index(sheet)?.to_u32(), 0, 0)
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let answer = calculator.answer(m.app.book.editor.book, key, formula)
+    if answer is .Some(found) { if found is .Cells(places) { return range_of_places(mut m, places)? } }
+    fail not_a_range(text)
+}
+
+fn not_a_range(text: str) -> vba.Fault { vba.Fault.application("\"${vba.short(text)}\" is not a range.") }

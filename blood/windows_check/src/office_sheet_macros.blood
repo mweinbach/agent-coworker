@@ -1,4 +1,13 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_macros`, so that they are compiled.
-fn check_sheet_macros() {}
+fn check_sheet_macros() {
+    let _key = sheet_macros.Key.parse("^+k")
+    let _width = sheet_macros.text_question("{}")
+    let s = sheet_macros.new_session(true, vba.ASSISTANT, 1)
+    provide { NoPerson } {
+        reached(try sheet_macros.run_macro([], "Test.xlsm", "Main", { r => vba.answer(r) }, vba.ASSISTANT, 1))
+        let task = sheet_macros.Task { bytes: [], file_name: "Test.xlsm", what: .Event(.Open) }
+        reached(s.perform({ r => vba.answer(r) }, task).result)
+    }
+}

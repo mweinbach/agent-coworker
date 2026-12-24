@@ -1,0 +1,315 @@
+/// Rust ran the same macros, see `crates/cowork-office/src/blood_interop/sheet_macros.rs`.
+namespace sheet_macros
+
+const RESULTS: str = "interop/sheet_macros"
+
+/// The limits of the fixtures.
+const FIXTURE_LIMITS: vba.Limits = vba.Limits { steps: 20_000_000, milliseconds: 60_000 }
+
+/// What a macro printed and showed.
+@derive(Default)
+struct Heard { lines: Vec<str> = [], shown: Vec<str> = [] }
+
+/// Answers a macro as the host of the fixtures does.
+fn usual_answer(r: vba.Request, mut heard: Heard) -> vba.Reply {
+    match r {
+        .Print(line) => { heard.lines.push(line.clone()); .Done }
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => .Count(0)
+        .Message(message) => { heard.shown.push(message.text.clone()); .Button(.Some(message.default)) }
+        .Question(question) => { heard.shown.push(question.text.clone()); .Text(.Some(question.default.clone())) }
+        .Exchange(_, _) => .Text(.None)
+        _ => .Done
+    }
+}
+
+fn with_ops(move bytes: Vec<u8>, ops: std.json.Value) -> Vec<u8> fails { sheet_edit.Error } {
+    let editor = sheet_edit.Editor.open(move bytes, 46_000.5, office_files.Progress.new())?
+    let _ = editor.edit(sheet_edit.parse_ops(ops)?, sheet_formulas.Moment { now: 46_000.5 }, { _text, _font => 0.0 })?
+    editor.save()?
+}
+
+/// The workbook that `setup.json` describes.
+fn fixture_book() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let setup = office_fixtures.json("$RESULTS/setup.json")?
+    let names: Vec<str> = []
+    let list = setup.get("sheets")?
+    for i in 0..list.len() { names.push(list.at(i)?.as_str() ?? "") }
+    with_ops(sheet_files.blank_xlsx(names)?, setup.get("ops")?)?
+}
+
+/// Every cell with its formula and value.
+fn cells_in(move bytes: Vec<u8>) -> std.BTreeMap<str, str> fails { sheet_edit.Error } {
+    let editor = sheet_edit.Editor.open(move bytes, 46_000.5, office_files.Progress.new())?
+    let formats = sheet_model.FormatCache.new()
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for sheet in editor.book.sheets {
+        for place in sheet.rows.iter() {
+            for cell in sheet.rows.row(place).cells {
+                let text = if sheet.rows.formula(cell) is .Some(f) { "=$f " } else { "" }
+                text.push(editor.book.shown(sheet, cell, mut formats).text)
+                if !text.is_empty() { out.insert("${sheet.name}!${sheet_model.cell_name(place.number, cell.column())}", text) }
+            }
+        }
+    }
+    out
+}
+
+fn code_of(modules: [(str, vba_projects.ModuleKind, str)]) -> Program {
+    let project = vba_projects.Project { name: "VBAProject", modules: [], constants: "" }
+    for m in modules { project.modules.push(vba_projects.Module { name: m.0.clone(), kind: m.1, source: m.2.clone() }) }
+    Program { content: [], macros: macros(project), project }
+}
+
+/// JSON with sorted keys, and with numbers and texts for the same value alike.
+fn tidy_json(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(tidy_json(items[i])) }
+            "[${std.text.join(out, ",")}]"
+        }
+        .Object { keys, values } => {
+            let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+            for i in 0..keys.len() { out.insert(keys[i].clone(), tidy_json(values[i])) }
+            let parts: Vec<str> = []
+            for (k, own) in out.entries_cloned() { parts.push("${std.json.encode(k)}:$own") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => if v.as_f64() is .Some(x) { sheet_model.general(x) } else { v.encode() }
+    }
+}
+
+/// What a macro did, as the fixtures have it.
+fn result_text(name: str, outcome: Result<Outcome, vba.Fault>, heard: Heard, book: Vec<u8>, before: std.BTreeMap<str, str>) -> std.json.Value fails { sheet_edit.Error, std.json.Bad } {
+    let out = std.json.object()
+    out.push("name", json_text(name))
+    out.push("lines", std.json.Value.parse(std.json.encode(heard.lines))?)
+    out.push("shown", std.json.Value.parse(std.json.encode(heard.shown))?)
+    match outcome {
+        .Err(fault) => out.push("fault", json_text(fault.shown()))
+        .Ok(done) => {
+            let after = if done.ops.is_empty() { before.clone() } else { cells_in(with_ops(book.clone(), json_list(move done.ops.clone()))?)? }
+            let changed = std.json.object()
+            for (key, text) in after.entries_cloned() { if (before.get_cloned(key) ?? "") != text { changed.push(key, json_text(text)) } }
+            for key in before.keys_cloned() { if !after.contains(key) { changed.push(key, json_text("")) } }
+            out.push("ops", json_list(move done.ops.clone()))
+            out.push("cells", changed.finish())
+            out.push("sheet", json_text(done.sheet))
+            out.push("selection", if done.selection is .Some(area) { json_text("$area") } else { .Null })
+            out.push("notes", std.json.Value.parse(std.json.encode(done.notes))?)
+            out.push("refused", std.json.Value.parse(std.json.encode(done.refused))?)
+        }
+    }
+    out.finish()
+}
+
+/// Compares what Blood and Rust made, and adds what differs.
+fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
+    for key in ["lines", "shown", "fault", "ops", "cells", "sheet", "selection", "notes", "refused", "canceled", "keys", "timer"] {
+        let a = if made.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
+        let b = if wanted.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
+        if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }
+    }
+}
+
+fn samples() -> Vec<(str, vba_projects.ModuleKind, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [
+        ("Samples", .Standard, office_fixtures.text("$RESULTS/samples/samples.bas")?)
+        ("Order", .Class, office_fixtures.text("$RESULTS/samples/Order.cls")?)
+        ("OrderBook", .Class, office_fixtures.text("$RESULTS/samples/OrderBook.cls")?)
+    ]
+}
+
+/// The modules that every workbook here has, with the code of a standard module.
+fn modules_with(code: str) -> Vec<(str, vba_projects.ModuleKind, str)> {
+    [("ThisWorkbook", .Document, ""), ("Sheet1", .Document, ""), ("Sheet2", .Document, ""), ("Module1", .Standard, code.clone())]
+}
+
+/// Runs a macro on a workbook, and adds what differs from Rust.
+fn run_and_compare(program: Program, macro_name: str, book: Vec<u8>, before: std.BTreeMap<str, str>, wanted: std.json.Value, mut wrong: str) {
+    let name = if wanted.get_view("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let heard = Heard {}
+    let outcome = try program.run(book.clone(), "Test.xlsm", macro_name, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, FIXTURE_LIMITS, 7)
+    let made: Option<std.json.Value> = try result_text(name, outcome, heard, book, before)
+    match made {
+        .Some(own) => compare(name, own, wanted, mut wrong)
+        .None => wrong.push("$name: the operations cannot be applied\n")
+    }
+}
+
+/// Runs all macros of a file, and gives the differences.
+fn differences_in(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let book = fixture_book()?
+    let before = cells_in(book.clone())?
+    let modules = modules_with(office_fixtures.text("$RESULTS/$file.bas")?)
+    if file == "samples" { for m in samples()? { modules.push(m.clone()) } }
+    let program = code_of(modules)
+    let all = office_fixtures.json("$RESULTS/$file.json")?
+    let wrong = ""
+    for i in 0..all.len() {
+        let wanted = all.at(i)?
+        run_and_compare(program, "T_${wanted.get("name")?.as_str() ?? ""}", book, before, wanted, mut wrong)
+    }
+    wrong
+}
+
+/// Runs the macros of random pieces.
+fn differences_of_random_macros() -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let book = fixture_book()?
+    let before = cells_in(book.clone())?
+    let all = office_fixtures.json("$RESULTS/random.json")?
+    let wrong = ""
+    for i in 0..all.len() {
+        let wanted = all.at(i)?
+        let code = wanted.get("code")?.as_str() ?? ""
+        let own = ""
+        run_and_compare(code_of(modules_with(code)), "Main", book, before, wanted, mut own)
+        if !own.is_empty() { wrong.push("$own  $code\n") }
+    }
+    wrong
+}
+
+/// The parts of a text, each with the line that starts it and what follows.
+fn parts_of(text: str, start: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let rest = "\n$text"
+    for part in rest.split("\n$start ")[1..] {
+        let end = part.find("\n") catch { std.NotFound => part.len() }
+        out.push((part[..end].clone(), if end < part.len() { part[end + 1..].trim() } else { "" }))
+    }
+    out
+}
+
+/// The first word, and the rest.
+fn split_word(text: str) -> (str, str) {
+    let at = text.find(" ") catch { std.NotFound => return (text.clone(), "") }
+    (text[..at].clone(), text[at + 1..].clone())
+}
+
+fn event_of(words: str) -> Event {
+    let (name, rest) = split_word(words)
+    let cell = sheet_model.Area.parse(rest) ?? sheet_model.Area.cell(0, 0)
+    match name {
+        "open" => .Open
+        "close" => .BeforeClose
+        "save" => .BeforeSave
+        "saved" => .AfterSave
+        "activated" => .Activated(rest)
+        "delete" => .BeforeDelete(rest)
+        "click" => .BeforeDoubleClick(cell.top, cell.left)
+        "menu" => .BeforeRightClick
+        "link" => .FollowHyperlink(cell.top, cell.left)
+        _ => .Selected
+    }
+}
+
+fn on_or_off(v: bool) -> std.json.Value { if v { .Bool { value: true } } else { .Bool { value: false } } }
+
+/// Workbooks with macros that stay open.
+fn differences_of_sessions() -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error, office_files.Error, vba_projects.Error } {
+    let blank = fixture_book()?
+    let all = office_fixtures.json("$RESULTS/sessions.json")?
+    let wrong = ""
+    let at = 0
+    for part in parts_of(office_fixtures.text("$RESULTS/sessions.txt")?, "==") {
+        let is_on = !part.0.ends_with(" off")
+        let modules = modules_with("")
+        let steps: Vec<(str, str)> = []
+        for own in parts_of(part.1, "--") {
+            let (word, rest) = split_word(own.0)
+            if word != "module" { steps.push(own.clone()); continue }
+            let (name, kind) = split_word(rest)
+            let is_known = false
+            for i in 0..modules.len() { if modules[i].0 == name { modules[i].2 = own.1.clone(); is_known = true } }
+            if !is_known { modules.push((name, if kind == "class" { .Class } else { .Standard }, own.1.clone())) }
+        }
+        let bytes = with_modules(blank, modules)?
+        let (sheet, file_name) = ("Data", "Test.xlsm")
+        let selection: Vec<sheet_model.Area> = [sheet_model.Area.cell(0, 0)]
+        let session = new_session(is_on, FIXTURE_LIMITS, 7)
+        for step in steps {
+            let (word, rest) = split_word(step.0)
+            let what: What = .Timer
+            match word {
+                "run" => what = .Run(rest)
+                "event" => what = .Event(event_of(rest))
+                "key" => what = .Key(Key.parse(rest) ?? Key {})
+                "edit" | "file" => {
+                    let ops = std.json.Value.parse(step.1)?
+                    bytes = with_ops(move bytes, ops)?
+                    if word == "file" { continue }
+                    let list: Vec<std.json.Value> = []
+                    for i in 0..ops.len() { list.push(ops.at(i)?) }
+                    what = .Event(.Edited(list))
+                }
+                "look" => {
+                    let (to, cells) = split_word(rest)
+                    sheet = to
+                    selection = []
+                    for c in cells.split(",") { selection.push(sheet_model.Area.parse(c) ?? sheet_model.Area.cell(0, 0)) }
+                    continue
+                }
+                "name" => { file_name = rest; continue }
+                "code" => {
+                    modules[3].2 = step.1.clone()
+                    bytes = with_modules(blank, modules)?
+                    continue
+                }
+                _ => {}
+            }
+            let wanted = all.at(at)?
+            at += 1
+            let name = wanted.get("name")?.as_str() ?? ""
+            let heard = Heard {}
+            let task = Task { bytes: bytes.clone(), file_name: file_name.clone(), sheet: sheet.clone(), selection: selection.clone(), what }
+            let reply = session.perform({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move task)
+            let before = cells_in(bytes.clone())?
+            let made = result_text(name, reply.result, heard, bytes, before)?
+            let keys: Vec<std.json.Value> = []
+            for k in reply.keys { keys.push(json_list([on_or_off(k.control), on_or_off(k.shift), on_or_off(k.alt), json_text(k.name)])) }
+            made = with_fields(made, [("canceled", on_or_off(reply.is_canceled)), ("keys", json_list(move keys)), ("timer", on_or_off(reply.next_timer.is_some()))])
+            compare("$name (${step.0})", made, wanted, mut wrong)
+            if reply.result is .Ok(done) { if !done.ops.is_empty() { bytes = with_ops(move bytes, json_list(done.ops.clone()))? } }
+        }
+    }
+    wrong
+}
+
+fn with_fields(v: std.json.Value, fields: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i], values[i]) } }
+    for f in fields { out.push(f.0, f.1) }
+    out.finish()
+}
+
+test "cells are as in Rust" { provide { std.sys.Host } { assert differences_in("cells")? == "" } }
+
+test "ranges are as in Rust" { provide { std.sys.Host } { assert differences_in("ranges")? == "" } }
+
+test "changes of ranges are as in Rust" { provide { std.sys.Host } { assert differences_in("edit")? == "" } }
+
+test "searches are as in Rust" { provide { std.sys.Host } { assert differences_in("find")? == "" } }
+
+test "looks are as in Rust" { provide { std.sys.Host } { assert differences_in("looks")? == "" } }
+
+test "sheets are as in Rust" { provide { std.sys.Host } { assert differences_in("sheets")? == "" } }
+
+test "the application: as in Rust" { provide { std.sys.Host } { assert differences_in("application")? == "" } }
+
+test "functions of cells: as in Rust" { provide { std.sys.Host } { assert differences_in("functions")? == "" } }
+
+test "names: as in Rust" { provide { std.sys.Host } { assert differences_in("names")? == "" } }
+
+test "windows: as in Rust" { provide { std.sys.Host } { assert differences_in("windows")? == "" } }
+
+test "properties of the file: as in Rust" { provide { std.sys.Host } { assert differences_in("properties")? == "" } }
+
+test "whole macros of people: as in Rust" { provide { std.sys.Host } { assert differences_in("samples")? == "" } }
+
+test "macros of random pieces: as in Rust" { provide { std.sys.Host } { assert differences_of_random_macros()? == "" } }
+
+test "workbooks that stay open: as in Rust" { provide { std.sys.Host } { assert differences_of_sessions()? == "" } }
+
+test "macros of the tests in Rust: as in Rust" { provide { std.sys.Host } { assert differences_in("tests")? == "" } }

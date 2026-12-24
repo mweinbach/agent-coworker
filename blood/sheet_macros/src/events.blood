@@ -1,0 +1,389 @@
+/// Events: tells the procedures of the workbook what happened to it.
+///
+/// Nothing here is used unless a person turned macros on for the workbook. What macros change is noticed after each member of Excel
+/// that they use, so that one statement gives one event.
+namespace sheet_macros
+
+/// Something that a person did to the open workbook.
+pub enum Event {
+    /// Macros were turned on, which is when the workbook opens for them.
+    Open
+    BeforeClose
+    BeforeSave
+    AfterSave
+    /// The operations of an edit. They are part of the workbook already.
+    Edited(Vec<std.json.Value>)
+    /// Other cells were chosen. The task says which.
+    Selected
+    /// Another sheet is shown than the one with this name.
+    Activated(str)
+    /// The sheet with this name is about to be deleted.
+    BeforeDelete(str)
+    /// The row and the column of the cell, both from 0.
+    BeforeDoubleClick(u32, u32)
+    BeforeRightClick
+    /// The cell with the link, as above.
+    FollowHyperlink(u32, u32)
+    Chart(ChartAction)
+}
+
+/// Something that happened to a chart, by its name and its place from 0 among those with that name.
+pub struct ChartAction { pub name: str, pub nth: u64 = 0, pub what: ChartEvent }
+
+@derive(Copy, Eq, Show)
+pub enum ChartEvent { Activate, Deactivate, BeforeDoubleClick, BeforeRightClick, Resize }
+
+/// What is known about events while macros are on.
+struct Events {
+    /// The events that code listens to, see [[heard_events]].
+    names: Vec<str>
+    /// The sheet, the chosen cells, which are held, and the sheets that events were last about.
+    sheet: u32 = 0
+    selection: Option<Range> = .None
+    sheets: Vec<u32> = []
+}
+
+/// The names of the events that code listens to, in lower case and without the object before them.
+///
+/// This looks only at the lines that start a procedure or declare a variable, as the machine has what is in them for itself.
+pub fn heard_events(modules: [vba.Source]) -> Vec<str> {
+    let out: Vec<str> = []
+    for source in modules {
+        let sources: Vec<str> = if source.kind == .Document { ["workbook", "worksheet", "chart"] } else { [] }
+        let procedures: Vec<str> = []
+        for line in source.text.lines() {
+            let words = declared_words(line)
+            for i in 0..words.len() { if words[i] == "withevents" && i + 1 < words.len() { sources.push(words[i + 1].clone()) } }
+            if words.len() > 1 && words[0] == "sub" { procedures.push(words[1].clone()) }
+        }
+        for name in procedures {
+            if source.kind == .Standard && (name == "auto_open" || name == "auto_close") { add_name_once(mut out, name) }
+            for own in sources {
+                if name.len() > own.len() + 1 && name.starts_with(own) && name.byte(own.len()) == '_' {
+                    add_name_once(mut out, name[own.len() + 1..name.len()].clone())
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The words of a line that declares something, in lower case and without what comes first about who may use it.
+fn declared_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = line.trim()
+    // Longer than any declaration, so that a file cannot make this slow.
+    if own.len() > 4_000 { return out }
+    let word = ""
+    for c in own.chars() {
+        if c == '\'' || c == '"' { break }
+        if c == ' ' || c == '\t' || c == '(' || c == ')' || c == ',' || c == ':' {
+            add_word(mut out, mut word)
+        } else {
+            std.text.push_char(mut word, c)
+        }
+    }
+    add_word(mut out, mut word)
+    out
+}
+
+fn add_word(mut out: Vec<str>, mut word: str) {
+    let own = std.text.lower(std.mem.take(mut word))
+    if own.is_empty() { return }
+    if out.is_empty() && (own == "public" || own == "private" || own == "friend" || own == "static") { return }
+    out.push(own)
+}
+
+fn add_name_once(mut out: Vec<str>, name: str) { if !is_in(name, out) { out.push(name.clone()) } }
+
+/// Whether code listens to an event of a sheet, there or for all sheets of the workbook.
+pub fn is_heard(names: [str], event: str) -> bool { is_in(event, names) || is_in("sheet$event", names) || is_in("workbook$event", names) }
+
+/// Lets events happen from now on.
+fn Excel.turn_on_events(mut e: Excel, names: Vec<str>) {
+    e.book.track(true)
+    e.events = .Some(Events { names: names.clone() })
+    e.see()
+}
+
+/// Turns events on again after code failed that had turned them off for a moment.
+fn Excel.forgive(mut e: Excel) { e.unset("enableevents") }
+
+/// Takes what is there now as known.
+fn Excel.see(mut e: Excel) {
+    if e.events is .None { return }
+    let chosen = e.selections.get_cloned(e.active)
+    if chosen is .Some(range) { e.book.ranges.hold(range) }
+    let .Some(own) = std.mem.replace(mut e.events, .None) else { return }
+    if own.selection is .Some(range) { e.book.ranges.let_go(range) }
+    own.sheet = e.active
+    own.selection = chosen
+    own.sheets = e.book.ids.clone()
+    e.events = .Some(own)
+    e.book.touched.clear()
+}
+
+fn Excel.hears(e: Excel, event: str) -> bool { if e.events is .Some(own) { is_heard(own.names, event) } else { false } }
+
+/// Whether macros are on and did not turn events off themselves.
+fn Excel.has_events(e: Excel) -> bool {
+    if e.events is .None { return false }
+    if e.setting("enableevents") is .Some(own) { if own is .Bool(is_on) { return is_on } }
+    true
+}
+
+/// Whether something happened that events are about.
+fn Excel.has_news(e: Excel) -> bool {
+    let .Some(own) = e.events else { return false }
+    if !e.book.touched.is_empty() || own.sheet != e.active || own.sheets.len() != e.book.ids.len() { return true }
+    let now = e.selections.get_cloned(e.active)
+    if own.selection is .Some(a) { if now is .Some(b) { a != b } else { true } } else { now.is_some() }
+}
+
+/// The cells of one sheet that changed.
+struct Touched { sheet: u32, areas: Vec<sheet_model.Area> }
+
+/// Puts areas together by their sheet, in the order of the numbers of the sheets.
+fn add_touched(mut list: Vec<Touched>, sheet: u32, area: sheet_model.Area) {
+    for i in 0..list.len() {
+        if list[i].sheet == sheet {
+            list[i].areas.push(area)
+            return
+        }
+        if list[i].sheet > sheet {
+            put_between(mut list, i, Touched { sheet, areas: [area] })
+            return
+        }
+    }
+    list.push(Touched { sheet, areas: [area] })
+}
+
+/// Runs the procedures for what the last member of Excel did.
+fn tell_events(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if !m.app.has_news() { return }
+    if !m.app.has_events() {
+        m.app.see()
+        return
+    }
+    let old_sheet: u32 = 0
+    let old_sheets: Vec<u32> = []
+    let old_areas: Option<Vec<sheet_model.Area>> = .None
+    if m.app.events is .Some(own) {
+        old_sheet = own.sheet
+        old_sheets = own.sheets.clone()
+        if own.selection is .Some(range) { old_areas = .Some(m.app.book.ranges.areas(range)) }
+    }
+    let touched = std.mem.take(mut m.app.book.touched)
+    m.app.see()
+    let by_sheet: Vec<Touched> = []
+    for place in touched { add_touched(mut by_sheet, place.sheet, place.area) }
+    for own in by_sheet { cells_changed(mut m, ask, own)? }
+    if !by_sheet.is_empty() { calculated(mut m, ask)? }
+    for id in m.app.book.ids.clone() {
+        if old_sheets.contains(id) { continue }
+        let sheet = sheet_value(mut m, id)
+        let _ = raise_workbook(mut m, ask, "newsheet", [sheet])?
+    }
+    let active = m.app.active
+    if active != old_sheet {
+        sheet_shown(mut m, ask, old_sheet, active)?
+        return
+    }
+    let .Some(range) = m.app.selections.get_cloned(active) else { return }
+    if old_areas is .Some(old) { if old == m.app.book.ranges.areas(range) { return } }
+    cells_chosen(mut m, ask)?
+}
+
+fn cells_changed(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: Touched) fails { vba.Fault } {
+    if !m.app.hears("change") || !m.app.book.has_sheet(own.sheet) { return }
+    let target = areas_value(mut m, own.sheet, own.areas, .Cells)?
+    let _ = raise_sheet(mut m, ask, own.sheet, "change", [target])?
+}
+
+/// Formulas follow each change, so every sheet that has some was calculated.
+fn calculated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if !m.app.hears("calculate") { return }
+    m.app.book.calculate()
+    let ids: Vec<u32> = []
+    for i in 0..m.app.book.ids.len() { if has_formulas(m.app.book.editor.book.sheets[i]) { ids.push(m.app.book.ids[i]) } }
+    for id in ids { let _ = raise_sheet(mut m, ask, id, "calculate", [])? }
+}
+
+fn has_formulas(sheet: sheet_model.Sheet) -> bool {
+    for place in sheet.rows.iter() { for cell in sheet.rows.row(place).cells { if cell.has_formula() { return true } } }
+    false
+}
+
+fn sheet_shown(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, from: u32, to: u32) fails { vba.Fault } {
+    if m.app.book.has_sheet(from) { let _ = raise_sheet(mut m, ask, from, "deactivate", [])? }
+    let _ = raise_sheet(mut m, ask, to, "activate", [])?
+}
+
+fn cells_chosen(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if !m.app.hears("selectionchange") { return }
+    let range = m.app.selection()?
+    let sheet = m.app.book.ranges.sheet(range)?
+    let target = range_value(mut m, range)
+    let _ = raise_sheet(mut m, ask, sheet, "selectionchange", [target])?
+}
+
+/// Runs the procedures for an event of a sheet: those of the sheet, then those that listen to all sheets of the workbook, and then
+/// those that listen to Application. What they leave in the arguments comes back.
+fn raise_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, event: str, values: Vec<vba.Value>) -> Vec<vba.Value> fails { vba.Fault } {
+    if !m.app.has_events() || !m.app.hears(event) { return values.clone() }
+    let own = vba.Thing { kind: SHEET, id: sheet }
+    let first = raise(mut m, ask, own, event, values)?
+    let all: Vec<vba.Value> = [sheet_value(mut m, sheet)]
+    for v in first { all.push(v) }
+    all = raise(mut m, ask, thing(WORKBOOK), "sheet$event", all)?
+    all = raise(mut m, ask, thing(APPLICATION), "sheet$event", all)?
+    all.slice(1, all.len())
+}
+
+fn raise_workbook(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, event: str, values: Vec<vba.Value>) -> Vec<vba.Value> fails { vba.Fault } {
+    if !m.app.has_events() || !m.app.hears(event) { return values.clone() }
+    let first = raise(mut m, ask, thing(WORKBOOK), event, values)?
+    let all: Vec<vba.Value> = [new_object(mut m, thing(WORKBOOK))]
+    for v in first { all.push(v) }
+    all = raise(mut m, ask, thing(APPLICATION), "workbook$event", all)?
+    all.slice(1, all.len())
+}
+
+/// Runs what listens to an event of one object.
+fn raise(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: vba.Thing, event: str, values: Vec<vba.Value>) -> Vec<vba.Value> fails { vba.Fault } {
+    let calls: Vec<vba.Listener> = []
+    if m.app.module_of(source) is .Some(module) {
+        let prefixes: Vec<str> = if source.kind == WORKBOOK { ["workbook"] } else { ["worksheet", "chart"] }
+        for prefix in prefixes {
+            if vba.document_listener(m, module, "${prefix}_$event") is .Some(own) {
+                calls.push(own)
+                break
+            }
+        }
+    }
+    for own in source_listeners(mut m, ask, event, source)? { calls.push(own) }
+    let args = vba.Args.new(values.clone())
+    for v in args.values { m.heap.hold(v) }
+    let result = try call_all(mut m, ask, calls, mut args)
+    for v in values { m.heap.let_go(v) }
+    if result is .Err(fault) { fail fault }
+    args.values.clone()
+}
+
+/// The answers in the arguments are true or false, whatever a procedure puts there, and objects stay what they are.
+fn call_all(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, calls: [vba.Listener], mut args: vba.Args) fails { vba.Fault } {
+    for own in calls {
+        let before = args.values.clone()
+        let result = try vba.call_listener(mut m, ask, own, mut args)
+        let after = args.values.clone()
+        args.values = before.clone()
+        if result is .Err(fault) { fail fault }
+        for i in 0..before.len() { if before[i] is .Bool(_) { args.values[i] = .Bool(vba.to_bool(m.heap, after[i])?) } }
+    }
+}
+
+/// The procedures of variables declared WithEvents that have this thing in them.
+fn source_listeners(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, event: str, source: vba.Thing) -> Vec<vba.Listener> fails { vba.Fault } {
+    let known: Vec<u32> = []
+    let _ = vba.listeners(mut m, ask, event, { (id: u32) -> bool => {
+        known.push(id)
+        false
+    } })?
+    if known.is_empty() { return [] }
+    let same: Vec<u32> = []
+    for id in known { if m.heap.thing_of(.Object(id)) is .Some(t) { if m.app.is_same_thing(t, source) { same.push(id) } } }
+    vba.listeners(mut m, ask, event, { (id: u32) -> bool => same.contains(id) })?
+}
+
+/// Runs the procedures for something that a person did. True when one of them said no.
+fn happened(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, event: Event) -> bool fails { vba.Fault } {
+    let active = m.app.active
+    let no: vba.Value = .Bool(false)
+    match event {
+        .Open => {
+            let _ = raise_workbook(mut m, ask, "open", [])?
+            let _ = raise_workbook(mut m, ask, "activate", [])?
+            run_automatic(mut m, ask, "auto_open")?
+        }
+        .BeforeClose => {
+            if is_no(raise_workbook(mut m, ask, "beforeclose", [no])?) { return true }
+            run_automatic(mut m, ask, "auto_close")?
+            let _ = raise_workbook(mut m, ask, "deactivate", [])?
+        }
+        // The first one says whether a dialog asks for the name.
+        .BeforeSave => { return is_no(raise_workbook(mut m, ask, "beforesave", [no, no])?) }
+        .AfterSave => { let _ = raise_workbook(mut m, ask, "aftersave", [.Bool(true)])? }
+        .Edited(ops) => edited(mut m, ask, ops)?
+        .Selected => cells_chosen(mut m, ask)?
+        // The sheet may be gone, but another one is shown in any case.
+        .Activated(from) => sheet_shown(mut m, ask, m.app.book.id_named(from) ?? NO_SHEET, active)?
+        .BeforeDelete(name) => { if m.app.book.id_named(name) is .Some(id) { before_delete(mut m, ask, id)? } }
+        .BeforeDoubleClick(row, col) => {
+            let target = cells_value(mut m, active, cell_of(row, col)?)?
+            return is_no(raise_sheet(mut m, ask, active, "beforedoubleclick", [target, no])?)
+        }
+        .BeforeRightClick => {
+            let range = m.app.selection()?
+            let target = range_value(mut m, range)
+            return is_no(raise_sheet(mut m, ask, active, "beforerightclick", [target, no])?)
+        }
+        .FollowHyperlink(row, col) => {
+            let link = link_value(mut m, active, cell_of(row, col)?)?
+            let _ = raise_sheet(mut m, ask, active, "followhyperlink", [link])?
+        }
+        .Chart(own) => { return chart_happened(mut m, ask, active, own)? }
+    }
+    false
+}
+
+fn cell_of(row: u32, col: u32) -> sheet_model.Area fails { vba.Fault } {
+    if row >= sheet_model.MAX_ROWS || col >= sheet_model.MAX_COLS { fail vba.Fault.new(9) }
+    sheet_model.Area.cell(row, col)
+}
+
+/// Whether the last argument of an event says no.
+fn is_no(values: [vba.Value]) -> bool {
+    if values.len == 0 { return false }
+    if values[values.len - 1] is .Bool(v) { v } else { false }
+}
+
+fn edited(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ops: [std.json.Value]) fails { vba.Fault } {
+    let by_sheet: Vec<Touched> = []
+    let added: Vec<u32> = []
+    for op in ops {
+        for place in changed_cells(op) {
+            let sheet = m.app.active
+            if place.sheet is .Some(name) { sheet = m.app.book.id_named(name) ?? NO_SHEET }
+            if sheet == NO_SHEET { continue }
+            let is_known = false
+            for own in by_sheet { if own.sheet == sheet { is_known = own.areas.any { a => a.covers(place.area) } } }
+            if !is_known { add_touched(mut by_sheet, sheet, place.area) }
+        }
+        if field_is(op, "op", "add_sheet") {
+            let id = if field_text(op, "name") is .Some(name) { m.app.book.id_named(name) } else { std.Option.Some(m.app.active) }
+            if id is .Some(own) { added.push(own) }
+        }
+    }
+    for own in by_sheet { cells_changed(mut m, ask, own)? }
+    for id in added {
+        let sheet = sheet_value(mut m, id)
+        let _ = raise_workbook(mut m, ask, "newsheet", [sheet])?
+    }
+    if !by_sheet.is_empty() { calculated(mut m, ask)? }
+}
+
+/// Tells that a sheet is about to be deleted, which nothing can prevent.
+fn before_delete(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) fails { vba.Fault } {
+    let _ = raise_sheet(mut m, ask, sheet, "beforedelete", [])?
+}
+
+/// Runs a procedure that has its name from old versions of Excel.
+fn run_automatic(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str) fails { vba.Fault } {
+    for i in 0..m.app.modules.len() {
+        if m.app.modules[i].kind != .Standard || !m.app.has_events() { continue }
+        let .Some(own) = vba.document_listener(m, std.text.lower(m.app.modules[i].name), name) else { continue }
+        let none = vba.Args.new([])
+        vba.call_listener(mut m, ask, own, mut none)?
+    }
+}

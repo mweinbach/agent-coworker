@@ -1,0 +1,86 @@
+/// The one place that leads from a kind of thing to the functions for it.
+///
+/// Things of the core are named here. All others go by their number to `sheet_things.blood`, `drawing_things.blood`, or
+/// `pivot_things.blood`, which name the functions for their own kinds. Things of forms never come here, see `forms.blood`.
+namespace sheet_macros
+
+fn get_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    leave_pivot(mut m, ask, t, name)?
+    if name == "application" { return m.heap.new_thing(thing(APPLICATION)) }
+    // Who made it does not matter to a macro.
+    if name == "creator" { return .Long(CREATOR) }
+    match block_of(t.kind) {
+        1 => { return get_sheet_thing(mut m, ask, t, name, mut args)? }
+        2 => { return get_drawing_thing(mut m, ask, t, name, mut args)? }
+        3 => { return get_pivot_thing(mut m, ask, t, name, mut args)? }
+        _ => {}
+    }
+    match t.kind {
+        RANGE => range_get(mut m, ask, range_in(t), name, mut args)?
+        SHEET => sheet_get(mut m, ask, t.id, name, mut args)?
+        APPLICATION => application_get(mut m, ask, name, mut args)?
+        WORKSHEET_FUNCTION => worksheet_function(mut m, ask, name, args.all(), true)?
+        WORKBOOKS => workbooks_get(mut m, ask, name, mut args)?
+        WORKBOOK => workbook_get(mut m, ask, name, mut args)?
+        WINDOW => window_get(mut m, ask, name, mut args)?
+        PANES => panes_get(mut m, ask, name, mut args)?
+        SHEETS => sheets_get(mut m, ask, t, name, mut args)?
+        TAB => tab_get(m, t.id, name)?
+        AREAS => areas_get(mut m, ask, range_in(t), name, mut args)?
+        CELL_PART => cell_part_get(mut m, ask, range_in(t), t.b, name, mut args)?
+        FONT => font_get(mut m, ask, range_in(t), name)?
+        INTERIOR => interior_get(mut m, ask, range_in(t), name)?
+        BORDERS => borders_get(mut m, ask, range_in(t), side_of(t.b), name, mut args)?
+        GRADIENT => gradient_get(mut m, range_in(t), name)?
+        STOPS => stops_get(mut m, ask, range_in(t), name, mut args)?
+        STOP => stop_get(mut m, ask, range_in(t), t.b, name)?
+        NAMES => names_get(mut m, ask, t.id, name, mut args)?
+        NAME => name_get(mut m, ask, t, name)?
+        PROPERTIES => properties_get(mut m, ask, t.id == 1, name, mut args)?
+        PROPERTY => property_get(mut m, ask, t, name)?
+        STYLES => styles_get(mut m, ask, name, mut args)?
+        STYLE => style_get(mut m, ask, t, name)?
+        STYLE_PART => style_part_get(mut m, ask, t, name, mut args)?
+        THEME => theme_get(mut m, ask, name, mut args)?
+        THEME_COLOR => theme_color_get(m, t.id, name)?
+        DECORATION => {
+            let _ = args.all()
+            m.heap.new_thing(thing(DECORATION))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn put_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    leave_pivot(mut m, ask, t, name)?
+    match block_of(t.kind) {
+        1 => { return put_sheet_thing(mut m, ask, t, name, mut args, value)? }
+        2 => { return put_drawing_thing(mut m, ask, t, name, mut args, value)? }
+        3 => { return put_pivot_thing(mut m, ask, t, name, mut args, value)? }
+        _ => {}
+    }
+    match t.kind {
+        RANGE => range_put(mut m, ask, range_in(t), name, mut args, value)?
+        SHEET => sheet_put(mut m, ask, t.id, name, value)?
+        APPLICATION => application_put(mut m, ask, name, value)?
+        WORKBOOK => workbook_put(mut m, ask, name, value)?
+        WINDOW | PANES => window_put(mut m, ask, name, value)?
+        SHEETS => {
+            if t.id != LISTED_SHEETS { fail no_member() }
+            for id in listed_sheets(m.app, t.a) { sheet_put(mut m, ask, id, name, value)? }
+        }
+        TAB => tab_put(mut m, ask, t.id, name, value)?
+        CELL_PART => cell_part_put(mut m, ask, range_in(t), t.b, name, value)?
+        FONT => font_put(mut m, ask, range_in(t), name, value)?
+        INTERIOR => interior_put(mut m, ask, range_in(t), name, value)?
+        BORDERS => borders_put(mut m, ask, range_in(t), side_of(t.b), name, value)?
+        GRADIENT => gradient_put(mut m, ask, range_in(t), name, value)?
+        STOP => stop_put(mut m, ask, range_in(t), t.b, name, value)?
+        NAME => name_put(mut m, ask, t, name, value)?
+        PROPERTY => property_put(mut m, ask, t, name, value)?
+        STYLE => style_put(mut m, ask, t, name, value)?
+        STYLE_PART => style_part_put(mut m, ask, t, name, value)?
+        DECORATION => {}
+        _ => { fail no_member() }
+    }
+}

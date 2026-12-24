@@ -1,0 +1,119 @@
+/// Colors as macros and operations name them.
+namespace sheet_macros
+
+const AUTOMATIC: i32 = -4105
+/// What Excel says for no line, no fill, and the like.
+const NONE: i32 = -4142
+
+const BLACK: drawing.Color = drawing.Color { r: 0, g: 0, b: 0, a: 255 }
+const WHITE: drawing.Color = drawing.Color { r: 255, g: 255, b: 255, a: 255 }
+
+/// The 56 colors that have a number in Excel.
+const PALETTE: [u32; 56] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080
+    0x008080, 0xC0C0C0, 0x808080, 0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF
+    0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF, 0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF
+    0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696, 0x003366, 0x339966, 0x003300, 0x333300
+    0x993300, 0x993366, 0x333399, 0x333333
+]
+
+const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// A color such as `#1A2B3C`, as operations take it.
+fn hex_text(c: drawing.Color) -> str {
+    let out = "#"
+    for part in [c.r, c.g, c.b] {
+        let (high, low) = ((part >> 4).to_u64(), (part & 15).to_u64())
+        out.push(HEX_DIGITS[high..high + 1])
+        out.push(HEX_DIGITS[low..low + 1])
+    }
+    out
+}
+
+fn palette_color(v: u32) -> drawing.Color { drawing.Color.rgb((v >> 16).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()) }
+
+/// The color with a number, as the "format" operation takes it.
+fn indexed(index: i32) -> str fails { vba.Fault } {
+    if index == NONE || index == AUTOMATIC || index == 0 { return "none" }
+    hex_text(palette_color(PALETTE[place_of(index, PALETTE.len())?]))
+}
+
+/// The number of the color of Excel that is closest.
+fn index_of_color(color: Option<drawing.Color>, none: i32) -> i32 {
+    let .Some(own) = color else { return none }
+    let best: i64 = std.i64.MAX
+    let at: i32 = 0
+    for i in 0..PALETTE.len() {
+        let c = palette_color(PALETTE[i])
+        let (r, g, b) = (c.r.to_i64() - own.r.to_i64(), c.g.to_i64() - own.g.to_i64(), c.b.to_i64() - own.b.to_i64())
+        let distance = r * r + g * g + b * b
+        if distance < best {
+            best = distance
+            at = i.to_i32() + 1
+        }
+    }
+    at
+}
+
+/// A color as the turn around the wheel in degrees, how full it is, and how light.
+@derive(Copy)
+struct Hsl { hue: f64 = 0.0, full: f64 = 0.0, light: f64 }
+
+fn to_hsl(c: drawing.Color) -> Hsl {
+    let (r, g, b) = (c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0)
+    let most = std.num.max(std.num.max(r, g), b)
+    let least = std.num.min(std.num.min(r, g), b)
+    let light = (most + least) / 2.0
+    let spread = most - least
+    if spread == 0.0 { return Hsl { light } }
+    let full = spread / (1.0 - std.f64.abs(2.0 * light - 1.0))
+    let hue = if most == r { std.f64.rem_euclid((g - b) / spread, 6.0) } else if most == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 }
+    Hsl { hue: hue * 60.0, full, light }
+}
+
+fn from_hsl(c: Hsl) -> drawing.Color {
+    let chroma = (1.0 - std.f64.abs(2.0 * c.light - 1.0)) * c.full
+    let x = chroma * (1.0 - std.f64.abs(std.f64.rem_euclid(c.hue / 60.0, 2.0) - 1.0))
+    let base = c.light - chroma / 2.0
+    let turn = std.f64.floor(c.hue / 60.0).to_u64() % 6
+    let (r, g, b): (f64, f64, f64) = match turn {
+        0 => (chroma, x, 0.0)
+        1 => (x, chroma, 0.0)
+        2 => (0.0, chroma, x)
+        3 => (0.0, x, chroma)
+        4 => (x, 0.0, chroma)
+        _ => (chroma, 0.0, x)
+    }
+    drawing.Color.rgb(part_of_color(r + base), part_of_color(g + base), part_of_color(b + base))
+}
+
+fn part_of_color(v: f64) -> u8 { std.f64.clamp(std.f64.round(v * 255.0), 0.0, 255.0).to_u8() }
+
+/// Makes a color lighter above zero and darker below, as the shades of a theme do.
+fn tint(color: drawing.Color, amount: f64) -> drawing.Color {
+    if amount == 0.0 || !std.f64.is_finite(amount) { return color }
+    let own = to_hsl(color)
+    own.light = if amount < 0.0 { own.light * (1.0 + std.num.max(amount, -1.0)) } else { own.light + (1.0 - own.light) * std.num.min(amount, 1.0) }
+    from_hsl(own)
+}
+
+fn is_same_color(a: drawing.Color, b: drawing.Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b }
+
+/// A color of the theme, as an operation takes it, from the number that macros have for it.
+fn theme_color(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> str fails { vba.Fault } {
+    // The numbers of macros start at 1, and otherwise they are those of the file. What macros call the first dark color is the
+    // usual color of the paper.
+    let index = long_of(mut m, ask, value, 0)?
+    let at = place_of(index, m.app.book.editor.book.theme.colors.len())?
+    hex_text(m.app.book.editor.book.theme.colors[at])
+}
+
+/// The number of a color in the theme, or Null for other colors.
+fn theme_index(m: vba.Machine<Excel>, color: vba.Value) -> vba.Value fails { vba.Fault } {
+    if color is .Null { return .Null }
+    let own = color_of(m.heap, color)?
+    for i in 0..m.app.book.editor.book.theme.colors.len() {
+        if is_same_color(m.app.book.editor.book.theme.colors[i], own) { return .Long(i.to_i32() + 1) }
+    }
+    .Null
+}

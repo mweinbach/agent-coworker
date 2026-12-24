@@ -1,0 +1,442 @@
+/// The cell styles of a workbook. Cells get their looks, so they stay when a style changes later.
+namespace sheet_macros
+
+const MAX_STYLES: u64 = 1_000
+/// Places that got a style, which are kept so that a macro can ask for it.
+const MAX_GIVEN: u64 = 2_000
+
+/// A cell style that a macro made or changed. `look` has the keys of the "format" operation.
+struct OwnStyle { name: str, look: std.json.Value, is_deleted: bool = false }
+
+/// Cells that got a style.
+struct GivenStyle { sheet: u32, area: sheet_model.Area, name: str }
+
+/// The parts in [[STYLE_PART]].
+const STYLE_FONT: u32 = 0
+const STYLE_INTERIOR: u32 = 1
+const STYLE_BORDERS: u32 = 2
+
+const MONEY: str = "_($$* #,##0.00_);_($$* \\(#,##0.00\\);_($$* \"-\"??_);_(@_)"
+const WHOLE_MONEY: str = "_($$* #,##0_);_($$* \\(#,##0\\);_($$* \"-\"_);_(@_)"
+
+fn style_value(mut m: vba.Machine<Excel>, name: str) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(name)?
+    new_object(mut m, vba.Thing { kind: STYLE, a: word })
+}
+
+fn format_look(format: str) -> std.json.Value { looks_of(text_part("number_format", format)) }
+
+/// Keys and values as one object.
+fn looks_of(parts: [LookPart]) -> std.json.Value {
+    let out = std.json.object()
+    for part in parts { out.push(part.key, part.value) }
+    out.finish()
+}
+
+fn no_look() -> std.json.Value { std.json.object().finish() }
+
+/// What a cell style has for its fill, its letters, and its lines, as short as it goes.
+struct UsualStyle { name: str, look: str }
+
+/// The cell styles that Excel offers in every workbook, besides those for numbers.
+const USUAL_STYLES: [UsualStyle; 18] = [
+    UsualStyle { name: "good", look: r##"{"fill":"#C6EFCE","color":"#006100"}"## }
+    UsualStyle { name: "bad", look: r##"{"fill":"#FFC7CE","color":"#9C0006"}"## }
+    UsualStyle { name: "neutral", look: r##"{"fill":"#FFEB9C","color":"#9C5700"}"## }
+    UsualStyle { name: "input", look: r##"{"fill":"#FFCC99","color":"#3F3F76"}"## }
+    UsualStyle { name: "output", look: r##"{"fill":"#F2F2F2","color":"#3F3F3F","bold":true}"## }
+    UsualStyle { name: "calculation", look: r##"{"fill":"#F2F2F2","color":"#FA7D00","bold":true}"## }
+    UsualStyle { name: "check cell", look: r##"{"fill":"#A5A5A5","color":"#FFFFFF","bold":true}"## }
+    UsualStyle { name: "linked cell", look: r##"{"color":"#FA7D00","borders":{"bottom":"double #FF8001"}}"## }
+    UsualStyle { name: "note", look: r##"{"fill":"#FFFFCC"}"## }
+    UsualStyle { name: "warning text", look: r##"{"color":"#FF0000"}"## }
+    UsualStyle { name: "explanatory text", look: r##"{"color":"#7F7F7F","italic":true}"## }
+    UsualStyle { name: "title", look: r##"{"size":18,"color":"#44546A"}"## }
+    UsualStyle { name: "heading 1", look: r##"{"size":15,"bold":true,"color":"#44546A","borders":{"bottom":"thick #4472C4"}}"## }
+    UsualStyle { name: "heading 2", look: r##"{"size":13,"bold":true,"color":"#44546A","borders":{"bottom":"thick #A2B8E1"}}"## }
+    UsualStyle { name: "heading 3", look: r##"{"bold":true,"color":"#44546A","borders":{"bottom":"medium #8EA9DB"}}"## }
+    UsualStyle { name: "heading 4", look: r##"{"bold":true,"color":"#44546A"}"## }
+    UsualStyle { name: "total", look: r##"{"bold":true,"borders":{"top":"thin #4472C4","bottom":"double #4472C4"}}"## }
+    UsualStyle { name: "normal", look: "{}" }
+]
+
+fn built_in(name: str) -> Option<std.json.Value> {
+    let lower = std.text.lower(name)
+    match lower {
+        "percent" => { return .Some(format_look("0%")) }
+        "currency" => { return .Some(format_look(MONEY)) }
+        "currency [0]" => { return .Some(format_look(WHOLE_MONEY)) }
+        "comma" => { return .Some(format_look(MONEY.replace("$$* ", "* "))) }
+        "comma [0]" => { return .Some(format_look(WHOLE_MONEY.replace("$$* ", "* "))) }
+        _ => {}
+    }
+    for own in USUAL_STYLES { if own.name == lower { return .Some(std.json.Value.parse(own.look) catch { std.json.Bad { .. } => { return .None } }) } }
+    .None
+}
+
+/// The styles with the colors of the theme, such as "Accent1" and "40% - Accent1".
+fn accent(name: str, colors: [drawing.Color]) -> Option<std.json.Value> {
+    let own = std.text.lower(name)
+    let share: u64 = 100
+    let mark = own.find("% - ") catch { std.NotFound { .. } => own.len() }
+    if mark < own.len() {
+        share = std.num.parse_u64(own[0..mark]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        own = own[mark + 4..own.len()].clone()
+    }
+    if !own.starts_with("accent") { return .None }
+    let number = std.num.parse_u64(own[6..own.len()]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if number < 1 || number > 6 || colors.len <= 3 + number { return .None }
+    let color = colors[3 + number]
+    let (fill, text) = match share {
+        100 => (color, colors[0])
+        20 | 40 | 60 => (tint(color, 1.0 - share.to_f64() / 100.0), colors[1])
+        _ => { return .None }
+    }
+    .Some(looks_of([LookPart { key: "fill", value: json_text(hex_text(fill)) }, LookPart { key: "color", value: json_text(hex_text(text)) }]))
+}
+
+fn edge_text(edge: Option<sheet_model.Edge>) -> std.json.Value {
+    if edge is .Some(own) { json_text("${own.style.name()} ${hex_text(own.color)}") } else { json_text("none") }
+}
+
+fn color_or_none(color: Option<drawing.Color>) -> std.json.Value { if color is .Some(own) { json_text(hex_text(own)) } else { json_text("none") } }
+
+/// The look of a style of the file, with only the parts that the style decides about.
+fn look_of_style(named: sheet_model.NamedStyle) -> std.json.Value {
+    let own = named.style
+    let out = std.json.object()
+    if named.has.number { out.push("number_format", json_text(own.number_format)) }
+    if named.has.font {
+        out.push("font", json_text(own.font.name))
+        out.push("size", std.json.Value.from_f64(own.font.size))
+        out.push("bold", .Bool { value: own.font.bold })
+        out.push("italic", .Bool { value: own.font.italic })
+        out.push("underline", .Bool { value: own.font.underline })
+        out.push("strike", .Bool { value: own.font.strike })
+        out.push("color", color_or_none(own.font.color))
+    }
+    if named.has.fill {
+        let fill = own.fill.clone()
+        if fill is .Some(.Gradient { degrees, stops }) {
+            let colors: Vec<std.json.Value> = []
+            for stop in stops { colors.push(json_text(hex_text(stop.color))) }
+            let g = std.json.object()
+            g.push("angle", std.json.Value.from_f64(degrees))
+            g.push("colors", json_list(move colors))
+            out.push("gradient", g.finish())
+        } else {
+            let color: Option<drawing.Color> = .None
+            if fill is .Some(solid) { color = solid.color() }
+            out.push("fill", color_or_none(color))
+        }
+    }
+    if named.has.border {
+        let b = own.borders
+        let lines = std.json.object()
+        lines.push("left", edge_text(b.left))
+        lines.push("right", edge_text(b.right))
+        lines.push("top", edge_text(b.top))
+        lines.push("bottom", edge_text(b.bottom))
+        lines.push("inside_vertical", edge_text(if b.left.is_some() { b.left } else { b.right }))
+        lines.push("inside_horizontal", edge_text(if b.top.is_some() { b.top } else { b.bottom }))
+        out.push("borders", lines.finish())
+    }
+    if named.has.alignment {
+        out.push("align", json_text(match own.align.horizontal {
+            .General => "general"
+            .Left => "left"
+            .Center => "center"
+            .Right => "right"
+            .Fill => "fill"
+            .Justify => "justify"
+            .CenterAcross => "center_across"
+        }))
+        out.push("valign", json_text(match own.align.vertical { .Top => "top", .Center => "center", .Bottom => "bottom" }))
+        out.push("wrap", .Bool { value: own.align.wrap })
+    }
+    out.finish()
+}
+
+/// The place of a style that a macro made or changed.
+fn own_style(e: Excel, name: str) -> Option<u64> {
+    for i in 0..e.styles.len() { if is_same_text(e.styles[i].name, name) { return .Some(i) } }
+    .None
+}
+
+/// The names of all styles that the workbook has now.
+fn style_names(e: Excel) -> Vec<str> {
+    let out: Vec<str> = []
+    for own in e.book.editor.book.named_styles { if own_style(e, own.name).is_none() { out.push(own.name.clone()) } }
+    for own in e.styles { if !own.is_deleted { out.push(own.name.clone()) } }
+    out
+}
+
+fn missing_style(name: str) -> vba.Fault { vba.Fault.application("There is no cell style \"$name\". Add it first with Workbook.Styles.Add.") }
+
+fn style_look(e: Excel, name: str) -> std.json.Value fails { vba.Fault } {
+    if own_style(e, name) is .Some(at) {
+        if e.styles[at].is_deleted { fail missing_style(name) }
+        return e.styles[at].look.clone()
+    }
+    for own in e.book.editor.book.named_styles { if is_same_text(own.name, name) { return look_of_style(own) } }
+    if built_in(name) is .Some(look) { return look }
+    accent(name, e.book.editor.book.theme.colors) ?? fail missing_style(name)
+}
+
+/// Range.Style: the style that cells have in the file, or that the macro gave them.
+fn cell_style_get(mut m: vba.Machine<Excel>, range: Range) -> vba.Value fails { vba.Fault } {
+    let first = m.app.book.ranges.first(range)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    let given: Option<str> = .None
+    for own in m.app.given_styles { if own.sheet == sheet && own.area.covers(first) { given = .Some(own.name.clone()) } }
+    if given is .Some(name) { return style_value(mut m, name)? }
+    let own = common(mut m, range) { s => .Text((s.cell_style ?? "Normal").clone()) }?
+    if own is .Text(id) { return style_value(mut m, m.heap.str_of(id).to_owned())? }
+    own
+}
+
+fn remember_style(mut m: vba.Machine<Excel>, range: Range, name: str) fails { vba.Fault } {
+    let sheet = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        let kept: Vec<GivenStyle> = []
+        for own in std.mem.take(mut m.app.given_styles) { if own.sheet != sheet || !area.covers(own.area) { kept.push(own.clone()) } }
+        if kept.len() < MAX_GIVEN { kept.push(GivenStyle { sheet, area, name: name.clone() }) }
+        m.app.given_styles = kept
+    }
+}
+
+/// Gives cells the look of a style.
+fn cell_style_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, value: vba.Value) fails { vba.Fault } {
+    let name = text_of(mut m, ask, value)?
+    let look = style_look(m.app, name)?
+    vba.charge_steps(mut m, ask, m.app.book.ranges.count(range)? * (m.app.given_styles.len() / 8 + 1))?
+    remember_style(mut m, range, name)?
+    if is_same_text(name, "normal") {
+        clear_cells(mut m, ask, range, "formats")?
+        // The usual look is in the cells already, except for what the macro changed in it.
+        if own_style(m.app, "normal").is_none() { return }
+    }
+    looks(mut m, ask, range, look)?
+}
+
+fn styles_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(style_names(m.app).len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            if index is .Text(id) {
+                let own = m.heap.str_of(id).to_owned()
+                let _ = style_look(m.app, own)?
+                return style_value(mut m, own)?
+            }
+            let names = style_names(m.app)
+            style_value(mut m, names[place_of(vba.to_long(m.heap, index)?, names.len())?])?
+        }
+        "add" => {
+            let given = args.bind(["name", "basedon"])?
+            let own = text_of(mut m, ask, given[0])?
+            if own.trim().is_empty() || is_longer(own, 255) { fail vba.Fault.application("The name of a style has 1 to 255 characters.") }
+            if (try style_look(m.app, own)).is_ok() { fail vba.Fault.application("There is a cell style \"$own\" already.") }
+            let look = no_look()
+            if given[1].is_object() {
+                let range = range_of_value(m.heap, given[1]) ?? fail vba.Fault.new(13)
+                let first = m.app.book.ranges.first(range)?
+                let index = index_of(m, range)?
+                let at = m.app.book.editor.book.sheets[index].style_at(first.top, first.left)
+                look = look_of_style(sheet_model.NamedStyle.whole(own, m.app.book.editor.book.style(at).to_owned()))
+            }
+            vba.note(mut m, "New cell styles are not in the list of styles. Cells have their looks as plain formatting.")
+            keep_style(mut m.app, own, look)?
+            style_value(mut m, own)?
+        }
+        "merge" => { fail vba.refuse(mut m, "use other workbooks (Styles.Merge)") }
+        _ => { fail no_member() }
+    }
+}
+
+fn keep_style(mut e: Excel, name: str, look: std.json.Value) fails { vba.Fault } {
+    if own_style(e, name) is .Some(at) {
+        e.styles[at].look = look.clone()
+        e.styles[at].is_deleted = false
+        return
+    }
+    if e.styles.len() >= MAX_STYLES { fail vba.Fault.limit("The macro makes too many cell styles.") }
+    e.styles.push(OwnStyle { name: name.clone(), look: look.clone() })
+}
+
+/// Changes the look of a style for the cells that get it from now on.
+fn change_style(mut m: vba.Machine<Excel>, name: str, new: [LookPart]) fails { vba.Fault } {
+    let look = style_look(m.app, name)?
+    if own_style(m.app, name).is_none() { vba.note(mut m, "Cells that have a cell style already keep their look when a macro changes the style.") }
+    for part in new {
+        let own = part.value.clone()
+        // Lines are added to those that are there.
+        if part.value is .Object { keys, values } {
+            if look.get_view(part.key) is .Some(old) {
+                if old.is_object() {
+                    own = old.to_owned()
+                    for i in 0..keys.len() { set_field(mut own, keys[i], values[i]) }
+                }
+            }
+        }
+        set_field(mut look, part.key, own)
+    }
+    keep_style(mut m.app, name, look)?
+}
+
+fn style_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let own = m.app.word_at(t.a)
+    let look = style_look(m.app, own)?
+    match name {
+        "" | "name" | "namelocal" | "value" => new_text(mut m, own)
+        "builtin" => .Bool(built_in(own).is_some() || accent(own, m.app.book.editor.book.theme.colors).is_some())
+        "numberformat" | "numberformatlocal" => new_text(mut m, field_text(look, "number_format") ?? "General")
+        "font" => new_object(mut m, vba.Thing { kind: STYLE_PART, id: STYLE_FONT, a: t.a })
+        "interior" => new_object(mut m, vba.Thing { kind: STYLE_PART, id: STYLE_INTERIOR, a: t.a })
+        "borders" => new_object(mut m, vba.Thing { kind: STYLE_PART, id: STYLE_BORDERS, a: t.a })
+        "includenumber" | "includefont" | "includealignment" | "includeborder" | "includepatterns" | "includeprotection" => .Bool(true)
+        "delete" => {
+            keep_style(mut m.app, own, no_look())?
+            if own_style(m.app, own) is .Some(at) { m.app.styles[at].is_deleted = true }
+            .Empty
+        }
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        _ => { fail no_member() }
+    }
+}
+
+fn style_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let own = m.app.word_at(t.a)
+    let value = vba.plain(mut m, ask, given)?
+    let look: Vec<LookPart> = match name {
+        "numberformat" | "numberformatlocal" => text_part("number_format", text_of(mut m, ask, value)?)
+        "locked" => truth_part("locked", truth_of(mut m, ask, value, true)?)
+        "formulahidden" => truth_part("hide_formula", truth_of(mut m, ask, value, false)?)
+        "wraptext" => truth_part("wrap", truth_of(mut m, ask, value, false)?)
+        "shrinktofit" => truth_part("shrink", truth_of(mut m, ask, value, false)?)
+        "horizontalalignment" => text_part("align", match vba.to_long(m.heap, value)? {
+            -4131 => "left"
+            -4108 => "center"
+            -4152 => "right"
+            5 => "fill"
+            -4130 | -4117 => "justify"
+            7 => "center_across"
+            _ => "general"
+        })
+        "verticalalignment" => text_part("valign", match vba.to_long(m.heap, value)? {
+            -4160 => "top"
+            -4108 | -4130 | -4117 => "center"
+            _ => "bottom"
+        })
+        "includenumber" | "includefont" | "includealignment" | "includeborder" | "includepatterns" | "includeprotection" => {
+            if !truth_of(mut m, ask, value, true)? { leave_out(mut m, own, name)? }
+            return
+        }
+        _ => { fail no_member() }
+    }
+    change_style(mut m, own, look)?
+}
+
+/// Takes a part out of a style, so that cells keep what they have there.
+fn leave_out(mut m: vba.Machine<Excel>, own: str, name: str) fails { vba.Fault } {
+    let without: Vec<str> = match name {
+        "includenumber" => ["number_format"]
+        "includefont" => ["font", "size", "bold", "italic", "underline", "strike", "color"]
+        "includealignment" => ["align", "valign", "wrap", "shrink"]
+        "includeborder" => ["borders"]
+        "includepatterns" => ["fill", "gradient"]
+        _ => ["locked", "hide_formula"]
+    }
+    let look = style_look(m.app, own)?
+    let out = std.json.object()
+    if look is .Object { keys, values } { for i in 0..keys.len() { if !is_in(keys[i], without) { out.push(keys[i], values[i]) } } }
+    keep_style(mut m.app, own, out.finish())?
+}
+
+fn style_part_type(t: vba.Thing) -> str { "StyleFormat" }
+
+fn field_truth(look: std.json.Value, key: str) -> bool {
+    let .Some(value) = look.get_view(key) else { return false }
+    value.as_bool() ?? false
+}
+
+fn field_color(look: std.json.Value, key: str, usual: drawing.Color) -> vba.Value {
+    if field_text(look, key) is .Some(text) { return color_number(drawing.Color.from_hex(text) ?? usual) }
+    color_number(usual)
+}
+
+fn style_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let look = style_look(m.app, m.app.word_at(t.a))?
+    if t.id == STYLE_BORDERS {
+        if t.b != 0 || name != "" && name != "item" { fail no_member() }
+        let given = args.bind(["index"])?
+        let side = long_of(mut m, ask, given[0], 0)?
+        return new_object(mut m, vba.Thing { kind: STYLE_PART, id: STYLE_BORDERS, a: t.a, b: side_detail(.Some(side)) })
+    }
+    if t.id == STYLE_INTERIOR {
+        if name != "color" { fail no_member() }
+        return field_color(look, "fill", WHITE)
+    }
+    match name {
+        "bold" | "italic" => .Bool(field_truth(look, name))
+        "strikethrough" => .Bool(field_truth(look, "strike"))
+        "underline" => .Long(if field_truth(look, "underline") { 2 } else { -4142 })
+        "" | "name" => new_text(mut m, field_text(look, "font") ?? m.app.book.editor.book.style(0).font.name.clone())
+        "size" => {
+            if look.get_view("size") is .Some(own) { if own.as_f64() is .Some(size) { return .Double(size) } }
+            .Double(m.app.book.editor.book.style(0).font.size)
+        }
+        "color" => field_color(look, "color", BLACK)
+        _ => { fail no_member() }
+    }
+}
+
+fn style_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let own = m.app.word_at(t.a)
+    if t.id == STYLE_FONT {
+        let look = font_look(mut m, ask, name, given)?
+        change_style(mut m, own, look)?
+        return
+    }
+    if t.id == STYLE_INTERIOR {
+        if fill_look(mut m, ask, name, given)? is .Some(fill) { change_style(mut m, own, text_part("fill", fill))? }
+        return
+    }
+    // Borders of a style are on every cell that has it.
+    let value = vba.plain(mut m, ask, given)?
+    let sides: Vec<str> = ["left", "right", "top", "bottom", "inside_vertical", "inside_horizontal"]
+    if side_of(t.b) is .Some(side) {
+        sides = match side {
+            1 | 7 | -4131 => ["left", "inside_vertical"]
+            2 | 10 | -4152 => ["right", "inside_vertical"]
+            3 | 8 | -4160 => ["top", "inside_horizontal"]
+            4 | 9 | -4107 => ["bottom", "inside_horizontal"]
+            _ => { return }
+        }
+    }
+    let old = "none"
+    let look = style_look(m.app, own)?
+    if look.get_view("borders") is .Some(borders) { old = field_text(borders, sides[0]) ?? "none" }
+    let words = old.split(" ")
+    let kind = if words[0] == "none" { "thin" } else { words[0].clone() }
+    let color = if words.len() > 1 { words[1].clone() } else { "#000000" }
+    let line = match name {
+        "" | "linestyle" | "value" | "weight" => {
+            let number = vba.to_long(m.heap, value)?
+            let style = if name == "weight" { 1 } else { number }
+            if style == -4142 || style == 0 { "none" } else { "${line_name(style, if name == "weight" { number } else { 2 })?} $color" }
+        }
+        "color" => "$kind ${color_text(m.heap, value)?}"
+        "themecolor" => "$kind ${theme_color(mut m, ask, value)?}"
+        "colorindex" => {
+            let found = indexed(vba.to_long(m.heap, value)?)?
+            "$kind ${if found == "none" { "#000000" } else { found }}"
+        }
+        "tintandshade" => { return }
+        _ => { fail no_member() }
+    }
+    let lines: Vec<LookPart> = []
+    for side in sides { lines.push(LookPart { key: side.clone(), value: json_text(line) }) }
+    change_style(mut m, own, [LookPart { key: "borders", value: looks_of(lines) }])?
+}

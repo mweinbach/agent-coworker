@@ -10,12 +10,10 @@ Package {
         Dep { name: "office_files" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_layout" }
         Dep { name: "sheet_parts" }
-        Dep { name: "sheet_pivots" }
         Dep { name: "sheet_files" }
-        Dep { name: "sheet_drawings" }
         Dep { name: "sheet_edit" }
-        Dep { name: "sheet_older" }
         Dep { name: "vba" }
         Dep { name: "vba_projects" }
         Dep { name: "macro_forms" }

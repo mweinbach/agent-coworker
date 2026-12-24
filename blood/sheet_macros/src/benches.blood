@@ -1,0 +1,104 @@
+/// How long macros take. `crates/cowork-office/src/blood_interop/sheet_macros.rs` measures the same in Rust.
+namespace sheet_macros
+
+fn ops_from(text: str) -> Vec<sheet_edit.EditOp> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { return [] } }
+    sheet_edit.parse_ops(v) catch { sheet_edit.Error { .. } => { return [] } }
+}
+
+/// A file with a project of these modules.
+fn with_modules(book: Vec<u8>, modules: [(str, vba_projects.ModuleKind, str)]) -> Vec<u8> fails { office_files.Error, vba_projects.Error } {
+    with_project(book, vba_projects.sample_project(modules)?)?
+}
+
+fn with_project(book: Vec<u8>, project: Vec<u8>) -> Vec<u8> fails { office_files.Error } {
+    let part = "xl/vbaProject.bin"
+    let package = office_files.Package.open(book.clone(), .Sheet)?
+    if package.has(part) { package.set(part, project) } else {
+        package.add_part(part, "application/vnd.ms-office.vbaProject", project)?
+        let _ = package.add_relation("xl/workbook.xml", "vbaProject", .Part(part))?
+        package.set_type("xl/workbook.xml", "application/vnd.ms-excel.sheet.macroEnabled.main+xml")?
+    }
+    package.save()?
+}
+
+fn bench_editor() -> sheet_edit.Editor fails { sheet_files.Error, sheet_edit.Error } {
+    let bytes = sheet_files.blank_xlsx(["Data"])?
+    let e = sheet_edit.Editor.open(move bytes, 46000.0, office_files.Progress.new())?
+    let rows: Vec<str> = []
+    for i in 0..5000 { rows.push("[$i,\"text $i\",\"=A${i + 1}*2\"]") }
+    let ops = ops_from("[{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[${std.text.join(rows, ",")}],\"as_typed\":true}]")
+    let _ = e.edit(ops, sheet_formulas.Moment {}) { _t, _f => 1.0 }?
+    e
+}
+
+/// One inserted row, as an operation of its own.
+pub fn bench_edit_insert_row(mut b: std.perf.Bencher) -> u64 {
+    let e = bench_editor() catch { sheet_files.Error { .. } | sheet_edit.Error { .. } => { return 0 } }
+    let ops = ops_from("[{\"op\":\"insert_rows\",\"sheet\":\"Data\",\"at\":2,\"count\":1}]")
+    let acc: u64 = 0
+    while b.step() {
+        let r = e.edit(ops, sheet_formulas.Moment {}) { _t, _f => 1.0 } catch { sheet_edit.Error { .. } => { return 0 } }
+        acc = acc.wrapping_add(r.steps.len())
+    }
+    acc
+}
+
+pub fn bench_edit_copy_cell(mut b: std.perf.Bencher) -> u64 {
+    let e = bench_editor() catch { sheet_files.Error { .. } | sheet_edit.Error { .. } => { return 0 } }
+    let ops = ops_from("[{\"op\":\"copy\",\"from\":\"Data!C3\",\"to\":\"Data!E7\",\"what\":\"all\"}]")
+    let acc: u64 = 0
+    while b.step() {
+        let r = e.edit(ops, sheet_formulas.Moment {}) { _t, _f => 1.0 } catch { sheet_edit.Error { .. } => { return 0 } }
+        acc = acc.wrapping_add(r.steps.len())
+    }
+    acc
+}
+
+/// A workbook with a macro. The large one has 5,000 rows.
+fn bench_file(is_large: bool, code: str) -> Vec<u8> fails { sheet_files.Error, sheet_edit.Error, office_files.Error, vba_projects.Error } {
+    let bytes = sheet_files.blank_xlsx(["Data"])?
+    if is_large {
+        let e = bench_editor()?
+        bytes = e.save()?
+    }
+    let head = "Sub Main()\nDim i As Long, x As Double, ws As Worksheet\nSet ws = Worksheets(\"Data\")\n"
+    with_modules(bytes, [("Module1", .Standard, "$head$code\nEnd Sub")])?
+}
+
+/// Runs a macro from the file to the operations.
+fn bench_macro(mut b: std.perf.Bencher, is_large: bool, code: str) -> u64 {
+    let bytes = bench_file(is_large, code) catch {
+        sheet_files.Error { .. } | sheet_edit.Error { .. } | office_files.Error { .. } | vba_projects.Error { .. } => { return 0 }
+    }
+    assert !bytes.is_empty()
+    let acc: u64 = 0
+    while b.step() {
+        let done = run_macro(bytes.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+            .Now => .Date(46_000.5)
+            .IsStopped => .Bool(false)
+            .Elapsed => .Count(0)
+            .Exchange(_, _) => .Text(.None)
+            _ => .Done
+        } }, vba.PERSON, 7) catch { vba.Fault { .. } => { return 0 } }
+        acc = acc.wrapping_add(done.ops.len())
+    }
+    acc
+}
+
+pub fn bench_macro_write(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, false, "For i = 1 To 100000\nws.Cells(i, 1).Value = i\nNext") }
+
+pub fn bench_macro_read(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, false, "For i = 1 To 100000\nx = x + ws.Cells(i, 1).Value\nNext") }
+
+pub fn bench_macro_array(mut b: std.perf.Bencher) -> u64 {
+    let fill = "Dim a(1 To 10000, 1 To 10)\nDim j As Long\nFor i = 1 To 10000\nFor j = 1 To 10\na(i, j) = i + j\nNext\nNext"
+    bench_macro(mut b, false, "$fill\nws.Range(\"A1:J10000\").Value = a")
+}
+
+pub fn bench_macro_steps(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, false, "For i = 1 To 1000000\nx = x + i * 2\nNext") }
+
+pub fn bench_macro_insert(mut b: std.perf.Bencher) -> u64 { bench_macro(mut b, true, "For i = 1 To 1000\nws.Rows(5).Insert\nNext") }
+
+pub fn bench_macro_insert_and_write(mut b: std.perf.Bencher) -> u64 {
+    bench_macro(mut b, true, "For i = 1 To 1000\nws.Rows(5).Insert\nws.Cells(5, 1).Value = i\nNext")
+}

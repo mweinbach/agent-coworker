@@ -1,0 +1,142 @@
+/// What protected sheets and workbooks keep a macro from changing.
+///
+/// Protection guards against mistakes. The person and the assistant can still change everything in the app, while a macro is
+/// stopped where Excel stops it. Every operation goes through [[Book.guard]] before it changes anything.
+namespace sheet_macros
+
+/// Areas are checked cell by cell up to this size, and larger ones by what is stored in them.
+const MAX_CHECKED: u64 = 1_000_000
+
+const SHEETS_LOCKED: str = "The workbook is protected, so its sheets stay as they are. Take the protection off first with Workbook.Unprotect."
+
+fn sheet_locked(name: str) -> vba.Fault {
+    vba.Fault.application("\"$name\" is protected, so this cannot be changed. Take the protection off first with Worksheet.Unprotect.")
+}
+
+/// What has to be allowed for an operation that does more than to change the contents of cells. Nothing that a sheet can allow lets
+/// those with an empty text through, and an operation that is not named here is one of these.
+fn part_of(op: str) -> Option<str> {
+    match op {
+        "format" | "format_text" | "conditional_format" | "clear_conditional_formats" => .Some("format_cells")
+        "columns" => .Some("format_columns")
+        "rows" => .Some("format_rows")
+        "insert_columns" | "insert_rows" | "delete_columns" | "delete_rows" | "sort" => .Some(op.clone())
+        "link" => .Some("insert_links")
+        "auto_filter" | "filter" => .Some("filter")
+        "create_pivot" | "change_pivot" | "refresh_pivot" | "delete_pivot" | "slice" => .Some("pivot_tables")
+        "note" | "add_picture" | "add_slicer" | "change_slicer" | "add_shape" | "change_shape" | "delete_drawing" | "place_drawing" | "copy_drawing" | "paste_drawing" | "add_chart" | "change_chart"
+            | "format_chart" => .Some("objects")
+        // Only the cells count, see [[changed_cells]].
+        "set" | "clear" | "copy" | "move" => .None
+        // These are about the workbook, or possible on every sheet. A password is asked for where protection is taken off.
+        "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" | "sheet_view" | "freeze" | "page_setup" | "define_name" | "delete_name"
+            | "document_properties" | "protect_sheet" | "unprotect_sheet" | "protect_workbook" | "unprotect_workbook" => .None
+        _ => .Some("")
+    }
+}
+
+/// Whether the sheet at a place is protected against the macro.
+fn Book.is_guarded(b: Book, index: u64) -> bool {
+    b.editor.book.sheets[index].protection.is_some() && !b.is_trusted(b.ids[index])
+}
+
+/// Lets macros change a protected sheet, or keeps them from it again.
+fn Book.trust(mut b: Book, id: u32, is_trusted: bool) {
+    b.trusted.retain { t => t != id }
+    if is_trusted { b.trusted.push(id) }
+}
+
+fn Book.is_trusted(b: Book, id: u32) -> bool {
+    for t in b.trusted { if t == id { return true } }
+    false
+}
+
+/// Fails unless a protected sheet allows something, by its name in the operations.
+fn Book.guard_part(b: Book, id: u32, part: str) fails { vba.Fault } {
+    let index = b.index(id)?
+    if !b.is_guarded(index) { return }
+    if b.editor.book.sheets[index].protection is .Some(own) { if own.allows(part) { return } }
+    fail sheet_locked(b.editor.book.sheets[index].name)
+}
+
+/// Fails when cells are locked on a protected sheet.
+fn Book.guard_cells(b: Book, index: u64, area: sheet_model.Area) fails { vba.Fault } {
+    if !b.is_guarded(index) || b.is_open(index, area) { return }
+    fail sheet_locked(b.editor.book.sheets[index].name)
+}
+
+fn Book.is_unlocked(b: Book, style: u32) -> bool { b.editor.book.style(style).unlocked }
+
+/// Whether everybody may change these cells of a protected sheet.
+fn Book.is_open(b: Book, index: u64, area: sheet_model.Area) -> bool {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    for range in sheet.edit_ranges {
+        if range.has_password { continue }
+        for own in range.areas { if own.covers(area) { return true } }
+    }
+    if area.cells() <= MAX_CHECKED {
+        for row in area.top..area.bottom + 1 {
+            for col in area.left..area.right + 1 { if !b.is_unlocked(sheet.style_at(row, col)) { return false } }
+        }
+        return true
+    }
+    for col in area.left..area.right + 1 {
+        let style: u32 = 0
+        if sheet.column(col) is .Some(span) { style = span.style ?? 0 }
+        if !b.is_unlocked(style) { return false }
+    }
+    for place in sheet.rows.range(area.top, area.bottom) {
+        for cell in sheet.rows.row(place).cells_in(area.left, area.right) { if !b.is_unlocked(cell.style) { return false } }
+    }
+    true
+}
+
+/// The place of a sheet by its name, or of the one that is shown.
+fn Book.named_index(b: Book, sheet: Option<str>) -> Option<u64> {
+    let .Some(name) = sheet else { return .Some(b.editor.book.active.to_u64()) }
+    let .Some(at) = b.editor.book.sheet_index(name) else { return .None }
+    .Some(at.to_u64())
+}
+
+/// The sheet that an operation is about when it does not change the contents of cells.
+fn Book.guarded_index(b: Book, op: std.json.Value, name: str) -> Option<u64> {
+    for key in ["range", "columns", "rows", "to", "at"] {
+        let .Some(text) = field_text(op, key) else { continue }
+        let range = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { continue } }
+        if range.sheet.is_some() { return b.named_index(range.sheet) }
+    }
+    let sheet = field_text(op, "sheet")
+    if sheet.is_none() && name.contains("table") {
+        if field_text(op, "name") is .Some(table) {
+            for i in 0..b.editor.book.sheets.len() {
+                for own in b.editor.book.sheets[i].tables { if std.text.eq_ignore_ascii_case(own.name, table) { return .Some(i) } }
+            }
+        }
+    }
+    b.named_index(sheet)
+}
+
+/// Fails when an operation is not possible because of protection.
+fn Book.guard(b: Book, op: std.json.Value) fails { vba.Fault } {
+    let name = field_text(op, "op") ?? ""
+    let changes_sheets = match name {
+        "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" => true
+        "sheet_view" => has_field(op, "hidden")
+        _ => false
+    }
+    if changes_sheets && b.editor.book.lock.structure { fail vba.Fault.application(SHEETS_LOCKED) }
+    let has_protection = false
+    for sheet in b.editor.book.sheets { if sheet.protection.is_some() { has_protection = true } }
+    if !has_protection { return }
+    let part = part_of(name)
+    // Taking a look from other cells, or away, is formatting too.
+    if part.is_none() && field_is(op, "what", "formats") { part = .Some("format_cells") }
+    if part is .Some(own) {
+        if b.guarded_index(op, name) is .Some(index) { b.guard_part(b.ids[index], own)? }
+        // Rows and columns that may be removed still keep their locked cells.
+        if !name.starts_with("delete_") && name != "sort" { return }
+    }
+    for place in changed_cells(op) {
+        if b.named_index(place.sheet) is .Some(index) { b.guard_cells(index, place.area)? }
+    }
+}

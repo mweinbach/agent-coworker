@@ -1,0 +1,321 @@
+== changes
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Intersect(Target, Me.Columns(1)) Is Nothing Then Exit Sub
+    Application.EnableEvents = False
+    Target.Offset(0, 1).Value = "changed " & Target.Address(False, False)
+    Application.EnableEvents = True
+End Sub
+-- edit
+[{"op": "set", "range": "Data!A2", "value": 5}]
+-- edit
+[{"op": "set", "range": "Other!A2", "value": 5}]
+-- edit
+[{"op": "format", "range": "Data!A2", "bold": true}]
+-- edit
+[{"op": "set", "range": "Data!A3:A4", "values": [[1], [2]]}, {"op": "set", "range": "Data!C9", "value": 1}]
+== before off
+-- module ThisWorkbook
+Private Sub Workbook_Open()
+MsgBox 1
+End Sub
+Private Sub Workbook_SheetChange(ByVal s As Object, ByVal t As Range)
+MsgBox 2
+End Sub
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+MsgBox 3
+Cancel = True
+End Sub
+-- module Module1
+Sub Main()
+Range("A1") = 1
+Sheets(2).Activate
+End Sub
+Sub Later()
+Application.OnTime Now, "Main"
+End Sub
+Sub KeyLater()
+Application.OnKey "^q", "Main"
+End Sub
+Sub Auto_Open()
+MsgBox 4
+End Sub
+-- event open
+-- event close
+-- edit
+[{"op": "set", "range": "Data!A2", "value": 5}]
+-- run Main
+-- run Later
+-- run KeyLater
+-- run None
+== order
+-- module ThisWorkbook
+Private Sub Workbook_Open()
+Debug.Print "open"
+Start
+End Sub
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "workbook " & Sh.Name
+End Sub
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+Debug.Print "sheet " & Target.Address
+End Sub
+-- module Watcher class
+Public WithEvents App As Application
+Public WithEvents Page As Worksheet
+Private Sub App_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "app"
+End Sub
+Private Sub Page_Change(ByVal Target As Range)
+Debug.Print "class"
+End Sub
+-- module Module1
+Dim watch As New Watcher
+Sub Start()
+Set watch.App = Application
+Set watch.Page = Sheets("Data")
+End Sub
+Sub Auto_Open()
+Debug.Print "auto"
+End Sub
+Sub Auto_Close()
+Debug.Print "auto close"
+End Sub
+-- event open
+-- edit
+[{"op": "set", "range": "Data!A2:B2", "values": [[1, 2]]}]
+-- edit
+[{"op": "set", "range": "Other!A2", "value": 1}]
+-- event close
+== causes
+-- module ThisWorkbook
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+Debug.Print "show " & Sh.Name
+End Sub
+Private Sub Workbook_NewSheet(ByVal Sh As Object)
+Debug.Print "new"
+End Sub
+Private Sub Workbook_SheetBeforeDelete(ByVal Sh As Object)
+Debug.Print "delete " & Sh.Name
+End Sub
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+Debug.Print "change " & Target.Address(0, 0)
+End Sub
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+Debug.Print "select " & Target.Address(0, 0)
+End Sub
+Private Sub Worksheet_Deactivate()
+Debug.Print "leave"
+End Sub
+Private Sub Worksheet_Calculate()
+Debug.Print "calculate"
+End Sub
+-- module Module1
+Sub Main()
+    Range("A1:B2").Value = 1
+    Range("C1").Formula = "=A1+1"
+    Range("D4").Select
+    Application.EnableEvents = False
+    Range("A1").Value = 2
+    Range("A9").Select
+    Application.EnableEvents = True
+    Range("A1:A2").Copy Range("F1")
+    Sheets.Add
+    Application.DisplayAlerts = False
+    Sheets("Other").Delete
+End Sub
+Sub More()
+    Rows(2).Delete
+    Columns(3).Insert
+    Range("A1:C3").ClearContents
+    Range("A1").Font.Bold = True
+    Range("A1").Replace "x", "y"
+    Range("B1").Value = "x": Range("B1:B2").Replace "x", "y"
+    Range("B1").AutoFill Range("B1:B3")
+    Range("B1").Cut Range("B9")
+    Range("B9,A4").Value = 3
+    Sheets("Data").Range("A1").Activate
+End Sub
+-- run Main
+-- run More
+== endless
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+Target.Value = Target.Value + 1
+End Sub
+-- edit
+[{"op": "set", "range": "Data!A2", "value": 5}]
+== failed
+-- module Sheet1
+Private Sub Worksheet_Change(ByVal Target As Range)
+Application.EnableEvents = False
+Target.Offset(0, 1).Value = 1 / Target.Value
+Application.EnableEvents = True
+End Sub
+-- edit
+[{"op": "set", "range": "Data!A1", "value": 0}]
+-- edit
+[{"op": "set", "range": "Data!A1", "value": 4}]
+== no
+-- module ThisWorkbook
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+Cancel = (Range("A1") = "")
+End Sub
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+Range("B1") = "saved": Debug.Print SaveAsUI
+End Sub
+Private Sub Workbook_AfterSave(ByVal Success As Boolean)
+Debug.Print "after", Success
+End Sub
+Private Sub Workbook_SheetBeforeRightClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
+Debug.Print Sh.Name, Target.Address: Cancel = True
+End Sub
+-- module Sheet1
+Private Sub Worksheet_BeforeDoubleClick(ByVal Target As Range, Cancel As Boolean)
+If Target.Column = 3 Then Target.Value = "x": Cancel = True
+End Sub
+Private Sub Worksheet_BeforeDelete()
+Debug.Print "delete"
+End Sub
+-- edit
+[{"op": "clear", "range": "Data!A1"}]
+-- event close
+-- edit
+[{"op": "set", "range": "Data!A1", "value": 5}]
+-- event close
+-- event save
+-- event saved
+-- event click B4
+-- event click C4
+-- event menu
+-- event delete Data
+-- event delete Nowhere
+== chosen
+-- module ThisWorkbook
+Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "chosen", Sh.Name, Target.Address, Selection.Address, ActiveCell.Address
+End Sub
+Private Sub Workbook_SheetDeactivate(ByVal Sh As Object)
+Debug.Print "leave", Sh.Name, ActiveSheet.Name
+End Sub
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+Debug.Print "show", Sh.Name
+End Sub
+-- look Data B2:C3
+-- event selected
+-- look Data B2:C3,E5
+-- event selected
+-- event selected
+-- look Other D4
+-- event activated Data
+-- event activated Gone
+-- look Nowhere A1
+-- event selected
+== variables
+-- module Module1
+Public count As Long
+Dim page As Worksheet, cell As Range, fonts As Object
+Static Sub Main()
+Dim own As Long
+count = count + 1: own = own + 1
+If page Is Nothing Then
+    Set page = Sheets(Sheets.Count)
+    Set cell = page.Range("B2")
+    Set fonts = cell.Font
+End If
+Debug.Print count, own, page.Name, cell.Address, fonts.Bold, ActiveWorkbook.Name, Application.EnableEvents
+Application.EnableEvents = False
+Application.StatusBar = "at " & count
+End Sub
+Sub Finish()
+End
+End Sub
+Sub Bar()
+Debug.Print Application.StatusBar, cell.Value
+End Sub
+Sub Fails()
+count = 50
+cell.Value = 7
+Err.Raise 5
+End Sub
+-- run Main
+-- run Main
+-- file
+[{"op": "add_sheet", "name": "First", "position": 1}, {"op": "rename_sheet", "sheet": "Other", "name": "Renamed"}, {"op": "insert_rows", "sheet": "Renamed", "at": 1}]
+-- run Main
+-- name New.xlsm
+-- run Main
+-- run Bar
+-- run Fails
+-- run Main
+-- run Bar
+-- file
+[{"op": "delete_sheet", "sheet": "Renamed"}]
+-- run Main
+-- run Finish
+-- run Main
+== code
+-- module ThisWorkbook
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "old"
+End Sub
+-- edit
+[{"op": "set", "range": "Data!A1", "values": [[1]]}]
+-- code
+Sub Main()
+Debug.Print "new"
+End Sub
+-- run Main
+== broken
+-- module Module1
+Sub Broken()
+If Then
+End Sub
+-- module Module2
+Sub Fine()
+Debug.Print "fine"
+End Sub
+-- event open
+-- run Fine
+-- run Broken
+== times
+-- module Module1
+Dim ticks As Long
+Sub Plan()
+    Application.OnTime Now, "Module1.Tick"
+    Application.OnTime Now + TimeSerial(1, 0, 0), "Tick"
+    Application.OnTime Now + TimeSerial(2, 0, 0), "Tick"
+    Application.OnKey "^+t", "Tick"
+    Application.OnKey "{F5}", "Tick"
+    Application.OnKey "%x", ""
+End Sub
+Sub Tick()
+ticks = ticks + 1
+Debug.Print "tick" & ticks
+End Sub
+Sub Unplan()
+Application.OnKey "^+t"
+Application.OnTime TimeValue("03:04:05"), "Tick", , False
+End Sub
+Sub Wrong()
+On Error Resume Next
+Application.OnKey "{NONE}", "Tick": Debug.Print Err.Number, Err.Description: Err.Clear
+Application.OnKey "ab", "Tick": Debug.Print Err.Number, Err.Description: Err.Clear
+Application.OnKey "^c", "Nothing1": Debug.Print Err.Number, Err.Description: Err.Clear
+Application.OnTime "x", "Tick": Debug.Print Err.Number, Err.Description: Err.Clear
+Application.OnTime Now, "Nothing1": Debug.Print Err.Number, Err.Description: Err.Clear
+Application.OnTime Now
+Debug.Print Err.Number, Err.Description
+End Sub
+-- run Plan
+-- timer
+-- key ^+t
+-- key {F5}
+-- key %x
+-- key ^z
+-- run Unplan
+-- key ^+t
+-- run Wrong
+-- timer

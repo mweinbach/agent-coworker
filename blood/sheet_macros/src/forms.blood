@@ -1,0 +1,69 @@
+/// The one place where the forms of `macro_forms` are joined with Excel.
+///
+/// Things with the kinds of `macro_forms` go there, past all that the members of Excel do around them, as code of the workbook runs
+/// while a form is shown. Here is only what cells have for lists and controls, and the member of the state.
+namespace sheet_macros
+
+impl macro_forms.HasForms for Excel {
+    fn forms(m: vba.Machine<Excel>) -> view macro_forms.Forms { m.app.forms }
+
+    fn change_forms(mut m: vba.Machine<Excel>, work: (mut macro_forms.Forms, mut vba.Heap) -> ()) { work(mut m.app.forms, mut m.heap) }
+
+    fn cells_stamp(m: vba.Machine<Excel>) -> u64 {
+        let (log, writes) = m.app.book.stamp()
+        (log << 32).wrapping_add(writes)
+    }
+
+    fn source_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, has_heads: bool) -> Option<macro_forms.SourceRows> fails { vba.Fault } {
+        let entry = enter(mut m)
+        let found = try rows_of_source(mut m, ask, source, has_heads)
+        leave(mut m, ask, entry, false)?
+        match found { .Ok(rows) => rows, .Err(fault) => { fail fault } }
+    }
+
+    fn source_value(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str) -> vba.Value fails { vba.Fault } {
+        let entry = enter(mut m)
+        let found = try value_of_source(mut m, ask, source)
+        leave(mut m, ask, entry, false)?
+        match found { .Ok(value) => value, .Err(fault) => { fail fault } }
+    }
+
+    fn put_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, value: vba.Value) fails { vba.Fault } {
+        let entry = enter(mut m)
+        let done = try write_source(mut m, ask, source, value)
+        leave(mut m, ask, entry, done.is_ok())?
+        if done is .Err(fault) { fail fault }
+    }
+}
+
+fn value_of_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str) -> vba.Value fails { vba.Fault } {
+    let range = sheet_range(mut m, ask, m.app.active, source)?
+    range_values(mut m, ask, range, true)?
+}
+
+fn write_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, value: vba.Value) fails { vba.Fault } {
+    let range = sheet_range(mut m, ask, m.app.active, source)?
+    let none = vba.Args.new([])
+    put_and_tell(mut m, ask, range_thing(RANGE, range, 0), "value", mut none, value)?
+}
+
+/// Cells that are gone leave an empty list, as in Excel.
+fn rows_of_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, has_heads: bool) -> Option<macro_forms.SourceRows> fails { vba.Fault } {
+    let range = sheet_range(mut m, ask, m.app.active, source) catch {
+        fault => {
+            if fault.kind == .Error { return .None }
+            fail fault
+        }
+    }
+    let value = range_values(mut m, ask, range, true)?
+    let heads: Vec<str> = []
+    let area = m.app.book.ranges.first(range)?
+    if has_heads && area.top > 0 {
+        let id = m.app.book.ranges.sheet(range)?
+        for col in area.left..std.num.min(area.right, area.left + 99) + 1 {
+            let head = cell_value(mut m, id, area.top - 1, col, true)?
+            heads.push(vba.to_str(m.heap, head)?)
+        }
+    }
+    .Some(macro_forms.SourceRows { value, heads })
+}

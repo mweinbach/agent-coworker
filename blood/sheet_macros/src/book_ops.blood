@@ -1,0 +1,668 @@
+/// Operations: how they get to the editor and into the log, and those whose result is worked out in the draft.
+namespace sheet_macros
+
+/// What the draft changed around the rows of a sheet, as it was before.
+struct SheetBefore {
+    columns: Vec<sheet_model.ColumnSpan>
+    merges: Vec<sheet_model.Area>
+    conditional: Vec<sheet_model.CondRule>
+    validations: Vec<sheet_model.Validation>
+    auto_filter: Option<sheet_model.Area>
+    tables: Vec<sheet_model.Table>
+    links: Vec<sheet_model.AreaText>
+    link_tips: Vec<sheet_model.AreaText>
+    comments: Vec<sheet_model.Comment>
+    edit_ranges: Vec<sheet_model.EditRange>
+}
+
+fn SheetBefore.of(s: sheet_model.Sheet) -> SheetBefore {
+    SheetBefore {
+        columns: s.columns.clone(), merges: s.merges.clone(), conditional: s.conditional.clone(), validations: s.validations.clone()
+        auto_filter: s.auto_filter, tables: s.tables.clone(), links: s.links.clone(), link_tips: s.link_tips.clone(), comments: s.comments.clone()
+        edit_ranges: s.edit_ranges.clone()
+    }
+}
+
+fn SheetBefore.put_back(move b: SheetBefore, mut s: sheet_model.Sheet) {
+    let SheetBefore { columns, merges, conditional, validations, auto_filter, tables, links, link_tips, comments, edit_ranges } = b
+    s.columns = columns
+    s.merges = merges
+    s.conditional = conditional
+    s.validations = validations
+    s.auto_filter = auto_filter
+    s.tables = tables
+    s.links = links
+    s.link_tips = link_tips
+    s.comments = comments
+    s.edit_ranges = edit_ranges
+}
+
+/// Gets a sheet ready for changes around its rows.
+fn Book.draft_sheet(mut b: Book, index: u64) {
+    b.start_draft()
+    if b.draft.sheets[index].is_none() { b.draft.sheets[index] = .Some(SheetBefore.of(b.editor.book.sheets[index])) }
+}
+
+// The editor
+
+/// How many of the operations in a list were fine, and what was wrong with the next one.
+struct WrongOp { at: u64, message: str }
+
+/// Applies operations, all or none.
+fn Book.edit(mut b: Book, ask: vba.Request -> vba.Reply, list: [std.json.Value]) fails { WrongOp } {
+    b.work += list.len * OP_STEPS
+    let ops: Vec<sheet_edit.EditOp> = []
+    for i in 0..list.len {
+        let own = sheet_edit.parse_ops(json_list([list[i].clone()])) catch { sheet_edit.Error { message } => fail WrongOp { at: i, message } }
+        for op in own { ops.push(op.clone()) }
+    }
+    if ops.is_empty() { return }
+    let _ = b.editor.edit(ops, b.moment) { text, font => text_width(text, font) { r => ask(r) } } catch {
+        sheet_edit.Error { message } => fail WrongOp { at: failed_op(message) ?? ops.len() - 1, message }
+    }
+}
+
+/// The place that an error of the editor names, as in `Operation 3 (set): …`.
+fn failed_op(message: str) -> Option<u64> {
+    if !message.starts_with("Operation ") { return .None }
+    let end = message.find(" (") catch { NotFound { .. } => { return .None } }
+    if end <= 10 { return .None }
+    let number = std.num.parse_u64(message[10..end].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if number == 0 { .None } else { .Some(number - 1) }
+}
+
+/// The steps that an operation counts.
+const OP_STEPS: u64 = 500
+
+/// For each row that stays in the workbook when others come or go.
+const STEPS_OF_ROW: u64 = 8
+
+/// For each cell that a copy fills.
+const STEPS_OF_COPY: u64 = 4
+
+/// Applies what the editor has not seen, with one more operation.
+fn Book.run_ops(mut b: Book, ask: vba.Request -> vba.Reply, more: Option<std.json.Value>) fails { vba.Fault } {
+    b.flush()
+    let waiting: Vec<std.json.Value> = []
+    for i in b.applied..b.log.len() { if !b.log[i].is_null() { waiting.push(b.log[i].clone()) } }
+    let count = waiting.len()
+    if b.log.len() > MAX_LOG { fail too_many_changes() }
+    b.drop_draft()
+    if more is .Some(op) { waiting.push(op.clone()) }
+    if waiting.is_empty() {
+        b.applied = b.log.len()
+        return
+    }
+    b.keep_point()
+    b.edit(ask, waiting) catch {
+        WrongOp { at, message } => {
+            // Everything before the new operation still counts.
+            if more.is_some() && at == count && count > 0 {
+                let _ = waiting.pop() catch { NotFound { .. } => std.json.Value.Null }
+                b.edit(ask, waiting) catch { WrongOp { message, .. } => fail plain_error(message) }
+                b.applied = b.log.len()
+            }
+            b.scan()
+            fail plain_error(message)
+        }
+    }
+    if more is .Some(op) { b.log.push(op.clone()) }
+    b.applied = b.log.len()
+    b.scan()
+}
+
+/// Remembers the state of the editor, to change an operation after this one later.
+fn Book.keep_point(mut b: Book) {
+    let n = b.points.len()
+    if n > 0 && b.points[n - 1].applied == b.applied { return }
+    b.points.push(EditorPoint { applied: b.applied, version: b.editor.version() })
+    if n >= MAX_POINTS || b.editor.history_bytes() > MAX_HISTORY {
+        let kept = b.points.len() / 2
+        let points: Vec<EditorPoint> = []
+        for i in kept..b.points.len() { points.push(b.points[i]) }
+        b.points = points
+        b.editor.forget_before(b.points[0].version)
+    }
+}
+
+/// Applies the operations in the log that the file has not seen.
+fn Book.catch_up(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    b.run_ops(ask, .None)?
+    if b.log.len() > sheet_edit.MAX_OPS { fail too_many_changes() }
+}
+
+/// Applies an operation. Nothing changed when it fails.
+fn Book.apply(mut b: Book, ask: vba.Request -> vba.Reply, move op: std.json.Value) fails { vba.Fault } {
+    b.guard(op)?
+    let places = b.places_of(op)
+    b.run_ops(ask, .Some(op))?
+    if b.log.len() > sheet_edit.MAX_OPS { fail too_many_changes() }
+    for place in places { b.remember_touched(place.sheet, place.area) }
+    // The numbers of new sheets are put in their place by the caller.
+    while b.ids.len() < b.editor.book.sheets.len() { b.ids.push(b.new_id()) }
+}
+
+/// Writes an operation down whose effect the workbook in memory doesn't show yet, and gives its place. It must not depend on
+/// values or looks that are written later.
+fn Book.note(mut b: Book, move op: std.json.Value) -> u64 fails { vba.Fault } {
+    if b.log.len() >= MAX_LOG { fail too_many_changes() }
+    b.log.push(op)
+    b.log.len() - 1
+}
+
+/// Replaces an operation in the log. Null takes it out. When the editor has applied it already, it goes back to before that and
+/// applies what follows again.
+fn Book.revise(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, move op: std.json.Value) fails { vba.Fault } {
+    b.log[at] = op
+    if at >= b.applied { return }
+    b.drop_draft()
+    // The last state that had not seen the operation.
+    while !b.points.is_empty() {
+        let last = b.points.pop() catch { NotFound { .. } => { break } }
+        if last.applied > at { continue }
+        if b.editor.restore(last.version) {
+            b.applied = last.applied
+            b.run_ops(ask, .None)?
+            return
+        }
+    }
+    let new = sheet_edit.Editor.open(b.bytes.clone(), b.moment.now, office_files.Progress.new()) catch {
+        sheet_edit.Error { message } => fail plain_error(message)
+    }
+    b.editor = new
+    b.applied = 0
+    b.formulas = sheet_formulas.Formulas.new()
+    b.points.clear()
+    b.run_ops(ask, .None)?
+}
+
+/// Gives an operation in the log another value for a key.
+fn Book.revise_field(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, key: str, value: std.json.Value) fails { vba.Fault } {
+    let op = b.log[at].clone()
+    set_field(mut op, key, value)
+    b.revise(ask, at, move op)?
+}
+
+/// The place of the last operation, when it can still be changed at no cost.
+fn Book.last_logged(b: Book) -> Option<u64> {
+    let n = b.log.len()
+    if n > b.applied { .Some(n - 1) } else { .None }
+}
+
+/// Whether an operation is only written down so far.
+fn Book.is_waiting(b: Book, at: u64) -> bool { at >= b.applied }
+
+/// Makes the workbook show operations that were only written down.
+fn Book.refresh(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if b.applied == b.log.len() && b.written.is_empty() && b.looks.is_empty() { return }
+    b.catch_up(ask)?
+}
+
+/// The same, but only when names or tables may have been added that way.
+fn Book.refresh_for_names(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    for i in b.applied..b.log.len() {
+        let name = field_text(b.log[i], "op") ?? ""
+        if is_in(name, ["add_table", "define_name", "resize_table"]) {
+            b.refresh(ask)?
+            return
+        }
+    }
+}
+
+/// All operations, after making sure that they can be applied.
+fn Book.finish(mut b: Book, ask: vba.Request -> vba.Reply) -> Vec<std.json.Value> fails { vba.Fault } {
+    b.catch_up(ask)?
+    let out: Vec<std.json.Value> = []
+    for op in b.log { if !op.is_null() { out.push(op.clone()) } }
+    if out.len() > sheet_edit.MAX_OPS { fail too_many_changes() }
+    out
+}
+
+/// The topic of the question for the width of a text, which [[text_question]] reads.
+pub const TEXT_WIDTH: str = "text_width"
+
+/// A text whose width in points the host is asked for, as an answer in digits.
+@derive(Eq, Show)
+pub struct TextQuestion { pub text: str, pub font: str, pub size: f64, pub bold: bool, pub italic: bool }
+
+/// What a host is asked with the topic [[TEXT_WIDTH]].
+pub fn text_question(content: str) -> Option<TextQuestion> {
+    let v = std.json.Value.parse(content) catch { std.json.Bad { .. } => { return .None } }
+    let size = 11.0
+    if v.get_view("size") is .Some(own) { size = own.as_f64() ?? size }
+    let (bold, italic) = (false, false)
+    if v.get_view("bold") is .Some(own) { bold = own.as_bool() ?? false }
+    if v.get_view("italic") is .Some(own) { italic = own.as_bool() ?? false }
+    .Some(TextQuestion { text: field_text(v, "text") ?? "", font: field_text(v, "font") ?? "", size, bold, italic })
+}
+
+/// The width of a text in points, from the host, which knows the fonts. `text_question` reads what it is asked.
+fn text_width(text: str, font: sheet_model.Font, ask: vba.Request -> vba.Reply) -> f64 {
+    let size = font.size
+    let usual = std.text.char_count(text).to_f64() * size * 0.55
+    let question = std.json.object()
+    question.push("text", json_text(text))
+    question.push("font", json_text(font.name))
+    question.push("size", std.json.Value.from_f64(size))
+    question.push("bold", .Bool { value: font.bold })
+    question.push("italic", .Bool { value: font.italic })
+    let answer = ask(.Exchange(TEXT_WIDTH, question.finish().encode()))
+    let .Text(found) = answer else { return usual }
+    let .Some(width) = found else { return usual }
+    let value = std.num.parse_f64(width) catch { std.Malformed { .. } => usual }
+    if value >= 0.0 && value < 1_000_000.0 { value } else { usual }
+}
+
+// Rows and columns that come and go
+
+/// Adds or removes whole rows or columns.
+fn Book.shift(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, shift: sheet_formulas.Shift) fails { vba.Fault } {
+    let index = b.index(id)?
+    let name = b.editor.book.sheets[index].name.clone()
+    let kind = if shift.delete { if shift.columns { "delete_columns" } else { "delete_rows" } } else { if shift.columns { "insert_columns" } else { "insert_rows" } }
+    let new = new_op(kind)
+    new.text("sheet", name)
+    new.count("at", shift.at.to_u64() + 1)
+    new.count("count", shift.count.to_u64())
+    let op = new.done()
+    if b.can_shift_here(index, shift) {
+        b.guard(op)?
+        b.flush()
+        for place in b.places_of(op) { b.remember_touched(place.sheet, place.area) }
+        let _ = b.note(move op)?
+        b.shift_here(index, shift)
+    } else {
+        b.apply(ask, move op)?
+    }
+    b.ranges.shift(id, shift)
+}
+
+/// Whether rows can move in the draft, with the same result as in the file.
+fn Book.can_shift_here(b: Book, index: u64, shift: sheet_formulas.Shift) -> bool {
+    if shift.columns { return false }
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    let (at, end) = (shift.at.to_u64(), shift.at.to_u64() + shift.count.to_u64())
+    let last = (sheet.rows.last() ?? 0).to_u64()
+    if !shift.delete && last + shift.count.to_u64() >= sheet_model.MAX_ROWS.to_u64() { return false }
+    // Pivot tables move with the rows, or refuse to be split.
+    if !sheet.pivots.is_empty() || is_place_in(b.array_sheets, index.to_u32()) { return false }
+    // The file refuses some changes to tables, and gives other tables new rows.
+    for table in sheet.tables {
+        let first = table.area.top.to_u64() + table.header_rows.to_u64()
+        let below = table.area.bottom.to_u64() + 1
+        let rest = if below > table.totals_rows.to_u64() { below - table.totals_rows.to_u64() } else { 0 }
+        let is_kept = at >= below || end <= table.area.top.to_u64() || (at > first && end <= rest)
+        if !is_kept { return false }
+    }
+    true
+}
+
+fn is_place_in(list: [u32], wanted: u32) -> bool {
+    for own in list { if own == wanted { return true } }
+    false
+}
+
+/// Areas after rows or columns moved. Those that are gone are left out.
+fn moved_areas(areas: [sheet_model.Area], shift: sheet_formulas.Shift) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for i in 0..areas.len { if shift.area(areas[i]) is .Some(area) { out.push(area) } }
+    out
+}
+
+fn moved_texts(list: [sheet_model.AreaText], shift: sheet_formulas.Shift) -> Vec<sheet_model.AreaText> {
+    let out: Vec<sheet_model.AreaText> = []
+    for own in list { if shift.area(own.area) is .Some(area) { out.push(sheet_model.AreaText { area, text: own.text.clone() }) } }
+    out
+}
+
+/// Rows that get the look of the one above them.
+const MAX_STYLED_ROWS: u32 = 10_000
+
+fn Book.shift_here(mut b: Book, index: u64, shift: sheet_formulas.Shift) {
+    let moved = 0
+    for sheet in b.editor.book.sheets { moved += sheet.rows.len() }
+    b.work += OP_STEPS + moved * STEPS_OF_ROW
+    b.draft_sheet(index)
+    if b.draft.names.is_none() { b.draft.names = .Some(b.editor.book.names.clone()) }
+    let name = b.editor.book.sheets[index].name.clone()
+    let lost = b.shift_formulas(index, name, shift)
+    let is_name_lost = false
+    for known in mut b.editor.book.names {
+        let out = ""
+        if !sheet_formulas.structure_shift_into(mut out, known.formula, name, false, shift) { continue }
+        if shift.delete && out.contains("#REF!") { is_name_lost = true }
+        known.formula = out
+    }
+    move_rows(mut b.editor.book.sheets[index], shift)
+    for own in lost { b.touch_lost(own) }
+    // Any formula can use the name.
+    if is_name_lost { for i in 0..b.editor.book.sheets.len() { b.touch(i, sheet_model.Area.whole_sheet()) } }
+}
+
+/// Moves the rows of a sheet and what is around them. Its formulas follow elsewhere.
+fn move_rows(mut sheet: sheet_model.Sheet, shift: sheet_formulas.Shift) {
+    if shift.delete { sheet.rows.delete_rows(shift.at, shift.count) } else { sheet.rows.insert_rows(shift.at, shift.count) }
+    if !shift.delete && shift.at > 0 { add_styled_rows(mut sheet.rows, shift) }
+    sheet.merges = moved_areas(sheet.merges, shift)
+    sheet.merges.retain { m => m.cells() > 1 }
+    for rule in mut sheet.conditional { rule.areas = moved_areas(rule.areas, shift) }
+    for check in mut sheet.validations { check.areas = moved_areas(check.areas, shift) }
+    for range in mut sheet.edit_ranges { range.areas = moved_areas(range.areas, shift) }
+    if sheet.auto_filter is .Some(area) { sheet.auto_filter = shift.area(area) }
+    for table in mut sheet.tables { table.area = shift.area(table.area) ?? table.area }
+    sheet.links = moved_texts(sheet.links, shift)
+    sheet.link_tips = moved_texts(sheet.link_tips, shift)
+    let comments: Vec<sheet_model.Comment> = []
+    for own in sheet.comments {
+        let .Some(row) = shift.position(own.row) else { continue }
+        let new = own.clone()
+        new.row = row
+        comments.push(new)
+    }
+    sheet.comments = comments
+}
+
+/// New rows look like the row above, as in the file.
+fn add_styled_rows(mut rows: sheet_model.Rows, shift: sheet_formulas.Shift) {
+    let .Some(above) = rows.get(shift.at - 1) else { return }
+    let new = above.to_owned()
+    let next: u8 = 0
+    if rows.get(shift.at + shift.count) is .Some(own) { next = own.level }
+    new.hidden = false
+    new.collapsed = false
+    new.level = std.num.min(new.level, next)
+    let cells: Vec<sheet_model.Cell> = []
+    for own in new.cells {
+        if own.style == 0 { continue }
+        let cell = sheet_model.Cell.at(own.column())
+        cell.style = own.style
+        cells.push(cell)
+    }
+    new.cells = cells
+    if new.cells.is_empty() && new.height.is_none() && new.level == 0 && new.style.is_none() && !new.custom_height { return }
+    for row in shift.at..shift.at + std.num.min(shift.count, MAX_STYLED_ROWS) { rows.put_row(row, new.clone()) }
+}
+
+/// Lets the formulas follow rows that move, and marks what has to be calculated again.
+/// Gives the sheets with formulas that lost what they refer to.
+fn Book.shift_formulas(mut b: Book, index: u64, name: str, shift: sheet_formulas.Shift) -> Vec<u64> {
+    let lost: Vec<u64> = []
+    for i in 0..b.editor.book.sheets.len() {
+        let is_own = i == index
+        let is_lost = false
+        b.editor.book.sheets[i].rows.change_formulas() { formula, mut out =>
+            if !is_own && !formula.contains("!") { return false }
+            let is_other = sheet_formulas.structure_shift_into(mut out, formula, name, is_own, shift)
+            if is_other && shift.delete && out.contains("#REF!") { is_lost = true }
+            is_other
+        }
+        if is_lost { lost.push(i) }
+    }
+    let own = index.to_u32()
+    let stale: Vec<sheet_formulas.Place> = []
+    for place in b.stale {
+        if place.sheet != own { stale.push(place) } else if shift.area(place.area) is .Some(area) { stale.push(sheet_formulas.Place { sheet: own, area }) }
+    }
+    b.stale = stale
+    let typed: Vec<sheet_formulas.Key> = []
+    for key in b.typed {
+        if key.sheet != own { typed.push(key) }
+        else if shift.position(key.row) is .Some(row) { typed.push(sheet_formulas.Key.new(own, row, key.col)) }
+    }
+    b.typed = typed
+    let rest = sheet_model.Area.whole_sheet()
+    // What ended in the rows that are gone ends above them now.
+    rest.top = if shift.delete && shift.at > 0 { shift.at - 1 } else { shift.at }
+    b.touch(index, rest)
+    lost
+}
+
+/// Marks the formulas of a sheet that lost what they refer to: nothing that is left leads to them.
+fn Book.touch_lost(mut b: Book, index: u64) {
+    let rows: view sheet_model.Rows = b.editor.book.sheets[index].rows
+    let places: Vec<sheet_model.Area> = []
+    for place in rows.iter() {
+        for cell in rows.row(place).cells {
+            if !cell.has_formula() { continue }
+            if rows.formula(cell) is .Some(formula) && formula.contains("#REF!") { places.push(sheet_model.Area.cell(place.number, cell.column())) }
+        }
+    }
+    for area in places { b.touch(index, area) }
+}
+
+// Copies
+
+/// Copies cells as the "copy" operation does. `what` is `all`, `values`, `formats`, or `contents`.
+fn Book.copy_cells(mut b: Book, ask: vba.Request -> vba.Reply, from: CopyEnd, to: CopyEnd, what: str) fails { vba.Fault } {
+    let new = new_op("copy")
+    new.text("from", b.name(from.id, from.area)?)
+    new.text("to", b.name(to.id, to.area)?)
+    new.text("what", what)
+    let op = new.done()
+    let source = b.index(from.id)?
+    let target = b.index(to.id)?
+    let filled = b.copy_target(source, from.area, target, to.area, what)
+    if filled is .Some(area) {
+        b.guard(op)?
+        b.flush()
+        for place in b.places_of(op) { b.remember_touched(place.sheet, place.area) }
+        let _ = b.note(op.clone())?
+        b.copy_here(source, from.area, target, area, what)?
+    } else {
+        b.apply(ask, op.clone())?
+    }
+}
+
+/// Cells to copy from, or to.
+@derive(Copy)
+struct CopyEnd { id: u32, area: sheet_model.Area }
+
+/// The cells that a copy fills, or none when only the file can do it.
+fn Book.copy_target(b: Book, from: u64, source: sheet_model.Area, to: u64, target: sheet_model.Area, what: str) -> Option<sheet_model.Area> {
+    let whole = source.is_all_rows() || source.is_all_cols() || target.is_all_rows() || target.is_all_cols()
+    if whole { return .None }
+    let rows = if target.rows() % source.rows() == 0 { target.rows() } else { source.rows() }
+    let cols = if target.cols() % source.cols() == 0 { target.cols() } else { source.cols() }
+    let bottom = target.top.to_u64() + rows.to_u64() - 1
+    let right = target.left.to_u64() + cols.to_u64() - 1
+    if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() { return .None }
+    let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
+    if filled.cells() > MAX_LOOK || (from == to && source.intersect(filled).is_some()) { return .None }
+    for place in b.arrays {
+        if place.sheet.to_u64() == from && place.area.intersect(source).is_some() { return .None }
+        if place.sheet.to_u64() == to && place.area.intersect(filled).is_some() { return .None }
+    }
+    for own in b.editor.book.sheets[to].merges { if own.intersect(filled).is_some() { return .None } }
+    if what == "all" { for own in b.editor.book.sheets[from].merges { if own.intersect(source).is_some() { return .None } } }
+    .Some(filled)
+}
+
+fn Book.copy_here(mut b: Book, from: u64, source: sheet_model.Area, to: u64, target: sheet_model.Area, what: str) fails { vba.Fault } {
+    if what == "values" { b.calculate() }
+    b.work += target.cells() * STEPS_OF_COPY
+    b.start_draft()
+    let keeps_style = what == "values" || what == "contents"
+    for row in target.top..target.bottom + 1 {
+        let old_row = source.top + (row - target.top) % source.rows()
+        for col in target.left..target.right + 1 {
+            let old_col = source.left + (col - target.left) % source.cols()
+            let old = b.editor.book.sheets[from].rows.cell(old_row, old_col)
+            let known = b.editor.book.sheets[to].rows.cell(row, col)
+            let own_style = b.editor.book.sheets[to].style_at(row, col)
+            let style = if keeps_style { own_style } else { b.editor.book.sheets[from].style_at(old_row, old_col) }
+            let is_empty = true
+            if old is .Some(cell) { is_empty = cell.is_empty() && !cell.has_formula() }
+            if known.is_none() {
+                if (is_empty || what == "formats") && style == own_style { continue }
+                b.new_cells += 1
+                if b.new_cells > MAX_NEW_CELLS { fail limit_of_cells() }
+            }
+            let cell = sheet_model.Cell.at(col)
+            if what == "formats" {
+                if known is .Some(own) { cell = own }
+            } else if old is .Some(own) {
+                cell = b.moved_cell(from, own, to, col)
+                cell.formula_id = 0
+                if own.has_formula() && what != "values" {
+                    let formula = "${b.editor.book.sheets[from].rows.formula(own) ?? ""}"
+                    let new = sheet_formulas.copy_shift(formula, row.to_i64() - old_row.to_i64(), col.to_i64() - old_col.to_i64())
+                    cell.formula_id = b.formula_id(to, col, new)?
+                    b.typed.push(sheet_formulas.Key.new(to.to_u32(), row, col))
+                }
+            }
+            cell.style = style
+            b.editor.book.sheets[to].rows.put(row, cell)
+        }
+    }
+    if what != "formats" { b.touch(to, target) }
+}
+
+/// The value of a cell for the rows of another sheet, or of the same one.
+fn Book.moved_cell(mut b: Book, from: u64, cell: sheet_model.Cell, to: u64, col: u32) -> sheet_model.Cell {
+    let out = cell
+    out.col = col.to_u16()
+    out.extra_id = 0
+    if from != to && cell.kind == .Text {
+        let text = "${b.editor.book.sheets[from].rows.text(cell)}"
+        out.set_text(b.editor.book.sheets[to].rows.add_text(text))
+    }
+    out
+}
+
+// Sheets
+
+/// Puts the number of the newest sheet where the sheet is, and gives it.
+fn Book.place_new(mut b: Book, position: u64) -> u32 {
+    let id = b.ids.pop() catch { NotFound { .. } => b.new_id() }
+    put_between(mut b.ids, position, id)
+    id
+}
+
+/// Adds a sheet before the one at `position`, counted from zero.
+fn Book.add_sheet(mut b: Book, ask: vba.Request -> vba.Reply, name: str, position: u64) -> u32 fails { vba.Fault } {
+    let op = new_op("add_sheet")
+    op.text("name", name)
+    op.count("position", position + 1)
+    b.apply(ask, move op.done())?
+    b.place_new(position)
+}
+
+/// Copies a sheet with everything on it. The copy goes before the one at `position`.
+fn Book.copy_sheet(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, name: str, position: u64) -> u32 fails { vba.Fault } {
+    let op = new_op("copy_sheet")
+    op.text("sheet", b.sheet_name(id)?)
+    op.text("name", name)
+    op.count("position", position + 1)
+    b.apply(ask, move op.done())?
+    b.place_new(position)
+}
+
+fn Book.delete_sheet(mut b: Book, ask: vba.Request -> vba.Reply, id: u32) fails { vba.Fault } {
+    let index = b.index(id)?
+    let op = new_op("delete_sheet")
+    op.text("sheet", b.sheet_name(id)?)
+    b.apply(ask, move op.done())?
+    let _ = b.ids.try_remove(index)
+}
+
+fn Book.move_sheet(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, position: u64) fails { vba.Fault } {
+    let index = b.index(id)?
+    let op = new_op("move_sheet")
+    op.text("sheet", b.sheet_name(id)?)
+    op.count("position", position + 1)
+    b.apply(ask, move op.done())?
+    let _ = b.ids.try_remove(index)
+    put_between(mut b.ids, position, id)
+}
+
+// Sizes of rows and columns
+
+/// The size that rows or columns get, and whether they are hidden. What is none stays as it is.
+@derive(Copy)
+struct NewSize { size: Option<f64> = .None, hidden: Option<bool> = .None }
+
+/// Sets the size of columns in the workbook in memory and writes it down.
+fn Book.size_columns(mut b: Book, id: u32, first: u32, last: u32, new: NewSize) fails { vba.Fault } {
+    let made = new_op("columns")
+    made.text("columns", b.name(id, sheet_model.Area.new(0, first, sheet_model.MAX_ROWS - 1, last))?)
+    if new.size is .Some(width) { made.number("width", width) }
+    if new.hidden is .Some(hidden) { made.truth("hidden", hidden) }
+    let op = made.done()
+    b.guard(op)?
+    let index = b.index(id)?
+    b.draft_sheet(index)
+    let spans: Vec<sheet_model.ColumnSpan> = []
+    let next = first
+    for span in std.mem.take(mut b.editor.book.sheets[index].columns) {
+        if span.last < first || span.first > last {
+            spans.push(span)
+            continue
+        }
+        if span.first < first { spans.push(sized_span(span, span.first, first - 1, NewSize {})) }
+        if span.last > last { spans.push(sized_span(span, last + 1, span.last, NewSize {})) }
+        let (start, end) = (std.num.max(span.first, first), std.num.min(span.last, last))
+        if start > next { spans.push(sized_span(sheet_model.ColumnSpan { first: next, last }, next, start - 1, new)) }
+        spans.push(sized_span(span, start, end, new))
+        next = end + 1
+    }
+    if next <= last && next < sheet_model.MAX_COLS { spans.push(sized_span(sheet_model.ColumnSpan { first: next, last }, next, last, new)) }
+    spans.sort_by() { x, y => x.first.cmp(y.first) }
+    b.editor.book.sheets[index].columns = spans
+    let _ = b.note(move op)?
+}
+
+fn sized_span(old: sheet_model.ColumnSpan, first: u32, last: u32, new: NewSize) -> sheet_model.ColumnSpan {
+    let out = old
+    out.first = first
+    out.last = last
+    if new.size.is_some() { out.width = new.size }
+    out.hidden = new.hidden ?? out.hidden
+    out
+}
+
+/// The same for rows.
+fn Book.size_rows(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, first: u32, last: u32, new: NewSize) fails { vba.Fault } {
+    let made = new_op("rows")
+    made.text("rows", b.name(id, sheet_model.Area.new(first, 0, last, sheet_model.MAX_COLS - 1))?)
+    if new.size is .Some(height) { made.number("height", height) }
+    if new.hidden is .Some(hidden) { made.truth("hidden", hidden) }
+    let op = made.done()
+    if (last - first).to_u64() > MAX_LOOK {
+        b.apply(ask, move op)?
+        return
+    }
+    b.guard(op)?
+    let index = b.index(id)?
+    b.start_draft()
+    for row in first..last + 1 {
+        b.editor.book.sheets[index].rows.edit_row(row) { mut own =>
+            if new.size is .Some(height) {
+                own.height = .Some(height)
+                own.custom_height = true
+            }
+            own.hidden = new.hidden ?? own.hidden
+        }
+    }
+    // Rows that are hidden one after the other are one operation.
+    if first > 0 {
+        if b.last_logged() is .Some(at) {
+            if b.joined_rows(b.log[at], op, first) is .Some(area) {
+                area.bottom = last
+                let name = b.name(id, area)?
+                set_field(mut b.log[at], "rows", json_text(name))
+                return
+            }
+        }
+    }
+    let _ = b.note(move op)?
+}
+
+/// The rows of an operation, when another one does the same to the rows from `next` on.
+fn Book.joined_rows(b: Book, old: std.json.Value, new: std.json.Value, next: u32) -> Option<sheet_model.Area> {
+    if !field_is(old, "op", "rows") || !same_field(old, new, "height") || !same_field(old, new, "hidden") { return .None }
+    let ends = sheet_parts.split_range(field_text(old, "rows") ?? "") catch { sheet_parts.Error { .. } => { return .None } }
+    let others = sheet_parts.split_range(field_text(new, "rows") ?? "") catch { sheet_parts.Error { .. } => { return .None } }
+    if ends.sheet.is_none() || ends.sheet != others.sheet { return .None }
+    let .Some(area) = sheet_model.Area.parse(ends.cells) else { return .None }
+    if area.bottom + 1 == next { .Some(area) } else { .None }
+}

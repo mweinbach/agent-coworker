@@ -1,0 +1,436 @@
+/// Application, the workbooks, and the functions that build ranges.
+namespace sheet_macros
+
+struct Refusal { name: str, what: str }
+
+/// Members of Application that would reach outside of the workbook.
+const REFUSED: [Refusal; 26] = [
+    Refusal { name: "templatespath", what: "use folders (Application.TemplatesPath)" }
+    Refusal { name: "startuppath", what: "use folders (Application.StartupPath)" }
+    Refusal { name: "librarypath", what: "use folders (Application.LibraryPath)" }
+    Refusal { name: "userlibrarypath", what: "use folders (Application.UserLibraryPath)" }
+    Refusal { name: "quit", what: "close the app (Application.Quit)" }
+    Refusal { name: "sendkeys", what: "press keys (Application.SendKeys)" }
+    Refusal { name: "getopenfilename", what: "choose files (Application.GetOpenFilename)" }
+    Refusal { name: "getsaveasfilename", what: "choose files (Application.GetSaveAsFilename)" }
+    Refusal { name: "filedialog", what: "choose files (Application.FileDialog)" }
+    Refusal { name: "findfile", what: "choose files (Application.FindFile)" }
+    Refusal { name: "executeexcel4macro", what: "run old macros (Application.ExecuteExcel4Macro)" }
+    Refusal { name: "dialogs", what: "open the dialogs of Excel (Application.Dialogs)" }
+    Refusal { name: "commandbars", what: "change the menus of Excel (Application.CommandBars)" }
+    Refusal { name: "vbe", what: "change macros (Application.VBE)" }
+    Refusal { name: "addins", what: "use add-ins (Application.AddIns)" }
+    Refusal { name: "addins2", what: "use add-ins (Application.AddIns2)" }
+    Refusal { name: "comaddins", what: "use add-ins (Application.COMAddIns)" }
+    Refusal { name: "registerxll", what: "load libraries (Application.RegisterXLL)" }
+    Refusal { name: "ddeinitiate", what: "talk to other programs (Application.DDEInitiate)" }
+    Refusal { name: "activatemicrosoftapp", what: "start programs (Application.ActivateMicrosoftApp)" }
+    Refusal { name: "username", what: "read who uses the computer (Application.UserName)" }
+    Refusal { name: "organizationname", what: "read who uses the computer (Application.OrganizationName)" }
+    Refusal { name: "operatingsystem", what: "read the settings of the computer (Application.OperatingSystem)" }
+    Refusal { name: "defaultfilepath", what: "use folders (Application.DefaultFilePath)" }
+    Refusal { name: "path", what: "use folders (Application.Path)" }
+    Refusal { name: "speech", what: "speak (Application.Speech)" }
+]
+
+struct Setting { name: str, first: vba.Value }
+
+/// Settings that a macro can change and read again. They have no effect here.
+const SETTINGS: [Setting; 42] = [
+    Setting { name: "alertbeforeoverwriting", first: .Bool(true) }
+    Setting { name: "autoformatasyoutypereplacehyperlinks", first: .Bool(true) }
+    Setting { name: "autorecover", first: .Bool(false) }
+    Setting { name: "celldraganddrop", first: .Bool(true) }
+    Setting { name: "copyobjectswithcells", first: .Bool(true) }
+    Setting { name: "displayclipboardwindow", first: .Bool(false) }
+    Setting { name: "displaydocumentactiontaskpane", first: .Bool(false) }
+    Setting { name: "displayexcel4menus", first: .Bool(false) }
+    Setting { name: "displayfunctiontooltips", first: .Bool(true) }
+    Setting { name: "displayscrollbars", first: .Bool(true) }
+    Setting { name: "editdirectlyincell", first: .Bool(true) }
+    Setting { name: "extendlist", first: .Bool(true) }
+    Setting { name: "fixeddecimal", first: .Bool(false) }
+    Setting { name: "fixeddecimalplaces", first: .Long(2) }
+    Setting { name: "moveafterreturn", first: .Bool(true) }
+    Setting { name: "moveafterreturndirection", first: .Long(-4121) }
+    Setting { name: "sheetsinnewworkbook", first: .Long(1) }
+    Setting { name: "usesystemseparators", first: .Bool(true) }
+    Setting { name: "screenupdating", first: .Bool(true) }
+    Setting { name: "enableevents", first: .Bool(true) }
+    Setting { name: "displayalerts", first: .Bool(true) }
+    Setting { name: "displaystatusbar", first: .Bool(true) }
+    Setting { name: "displayformulabar", first: .Bool(true) }
+    Setting { name: "displayfullscreen", first: .Bool(false) }
+    Setting { name: "displaycommentindicator", first: .Long(-1) }
+    Setting { name: "displaypagebreaks", first: .Bool(false) }
+    Setting { name: "asktoupdatelinks", first: .Bool(true) }
+    Setting { name: "interactive", first: .Bool(true) }
+    Setting { name: "enableanimations", first: .Bool(true) }
+    Setting { name: "enablecancelkey", first: .Long(1) }
+    Setting { name: "printcommunication", first: .Bool(true) }
+    Setting { name: "visible", first: .Bool(true) }
+    Setting { name: "calculatebeforesave", first: .Bool(true) }
+    Setting { name: "iteration", first: .Bool(false) }
+    Setting { name: "maxiterations", first: .Long(100) }
+    Setting { name: "maxchange", first: .Double(0.001) }
+    Setting { name: "calculation", first: .Long(-4105) }
+    Setting { name: "cursor", first: .Long(-4143) }
+    Setting { name: "referencestyle", first: .Long(1) }
+    Setting { name: "windowstate", first: .Long(-4143) }
+    Setting { name: "statusbar", first: .Bool(false) }
+    Setting { name: "caption", first: .Bool(false) }
+]
+
+fn refusal_of(name: str) -> Option<str> {
+    for r in REFUSED { if r.name == name { return .Some(r.what.clone()) } }
+    .None
+}
+
+fn first_setting(name: str) -> Option<vba.Value> {
+    for s in SETTINGS { if s.name == name { return .Some(s.first) } }
+    .None
+}
+
+/// What `Application.International` says for 3 to 28.
+const COUNTRY_TEXTS: [str; 26] = [
+    ".", ",", ",", "R", "C", "r", "c", "[", "]", "{", "}", ",", ";", "@", "/", ":", "y", "m", "d", "h", "m", "s", "$$", "General", "", ""
+]
+
+/// What the settings of a country are, which are those of the United States here.
+fn international(mut m: vba.Machine<Excel>, index: i32) -> vba.Value fails { vba.Fault } {
+    match index {
+        // The country of Excel, and the one of the computer.
+        1 | 2 => .Long(1)
+        27 | 29 | 30 => .Long(2)
+        // The order of a date is month, day, and year.
+        28 | 32 => .Long(0)
+        33 | 35 => .Bool(false)
+        _ => {
+            if index >= 3 && index <= 26 { return new_text(mut m, COUNTRY_TEXTS[index.to_u64() - 3]) }
+            if index >= 37 && index <= 43 { return .Bool(true) }
+            fail vba.Fault.new(1004)
+        }
+    }
+}
+
+/// Application.Goto, with a range, a name, or an address with rows and columns by number.
+fn go_to(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["reference", "scroll"])?
+    if given[0].is_missing() { fail vba.Fault.application("Give the place to go to, such as \"R5C3\".") }
+    let range = Range { slot: 0, turn: 0 }
+    if given[0].is_object() {
+        range = range_of_value(m.heap, given[0]) ?? fail vba.Fault.new(13)
+    } else {
+        let whole = text_of(mut m, ask, given[0])?
+        let text = without_equals(whole)
+        // Recorded macros give rows and columns by number. Others give a name.
+        let active = m.app.active
+        let found = try sheet_range(mut m, ask, active, from_r1c1(text, 0, 0))
+        range = match found {
+            .Ok(own) => own
+            .Err(_) => sheet_range(mut m, ask, active, text)?
+        }
+    }
+    let sheet = m.app.book.ranges.sheet(range)?
+    if m.app.active != sheet { choose_sheet(mut m, sheet, .Activate)? }
+    select_range(mut m, range)?
+    if truth_of(mut m, ask, given[1], false)? {
+        let first = m.app.book.ranges.first(range)?
+        scroll_to(mut m, ask, first.top, first.left)?
+    }
+    .Bool(true)
+}
+
+fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if refusal_of(name) is .Some(what) { fail vba.refuse(mut m, what) }
+    if first_setting(name) is .Some(first) { return setting_value(mut m, name) ?? first }
+    let active = m.app.active
+    match name {
+        "" | "name" => new_text(mut m, "Microsoft Excel")
+        "version" => new_text(mut m, "16.0")
+        "build" | "calculationstate" => .Long(0)
+        "pathseparator" => new_text(mut m, "/")
+        "decimalseparator" => new_text(mut m, ".")
+        "thousandsseparator" => new_text(mut m, ",")
+        "ready" => .Bool(true)
+        "ismac" => .Bool(false)
+        "activeworkbook" | "thisworkbook" => new_object(mut m, thing(WORKBOOK))
+        "workbooks" => new_object(mut m, thing(WORKBOOKS))
+        "activesheet" => sheet_value(mut m, active)
+        "inchestopoints" | "centimeterstopoints" => {
+            let is_inches = name == "inchestopoints"
+            let given = args.bind([if is_inches { "inches" } else { "centimeters" }])?
+            .Double(number_of(mut m, ask, given[0])? * if is_inches { 72.0 } else { 72.0 / 2.54 })
+        }
+        "activewindow" => new_object(mut m, thing(WINDOW))
+        "windows" => {
+            let _ = args.all()
+            new_object(mut m, thing(WINDOW))
+        }
+        "worksheets" | "sheets" | "charts" | "names" => workbook_get(mut m, ask, name, mut args)?
+        "range" | "cells" | "rows" | "columns" => sheet_get(mut m, ask, active, name, mut args)?
+        "selection" => {
+            if chosen_shapes(mut m) is .Some(chosen) { return chosen }
+            let range = m.app.selection()?
+            range_value(mut m, range)
+        }
+        "activecell" => {
+            let range = m.app.selection()?
+            let first = m.app.book.ranges.first(range)?
+            cells_value(mut m, active, sheet_model.Area.cell(first.top, first.left))?
+        }
+        "worksheetfunction" => new_object(mut m, thing(WORKSHEET_FUNCTION))
+        "cutcopymode" => if m.app.clipboard is .Some(own) { .Long(if own.is_cut { 2 } else { 1 }) } else { .Bool(false) }
+        "union" => union_of(mut m, ask, mut args)?
+        "intersect" => intersection_of(mut m, ask, mut args)?
+        "evaluate" => {
+            let given = args.bind(["name"])?
+            let text = text_of(mut m, ask, given[0])?
+            evaluate_text(mut m, ask, text)?
+        }
+        "calculate" | "calculatefull" | "calculatefullrebuild" => {
+            m.app.book.moment.now = time_now(ask)
+            m.app.book.calculate()
+            .Empty
+        }
+        "volatile" => {
+            let _ = args.all()
+            .Empty
+        }
+        "wait" => {
+            let given = args.bind(["time"])?
+            pause(mut m, ask, given[0])?
+        }
+        "goto" => go_to(mut m, ask, mut args)?
+        "inputbox" => ask_for_input(mut m, ask, mut args)?
+        "ontime" => on_time(mut m, ask, mut args)?
+        "onkey" => on_key(mut m, ask, mut args)?
+        "run" => {
+            let values = args.all()
+            if values.is_empty() { fail vba.Fault.new(449) }
+            let own = text_of(mut m, ask, values[0])?
+            run_named(mut m, ask, own, values.slice(1, values.len()))?
+        }
+        "convertformula" => {
+            let given = args.bind(["formula", "fromreferencestyle", "toreferencestyle", "toabsolute", "relativeto"])?
+            let whole = text_of(mut m, ask, given[0])?
+            let plain = without_equals(whole)
+            let converted = plain.clone()
+            let at = sheet_model.Area.cell(0, 0)
+            if given[4].is_object() { at = m.app.book.ranges.first(range_of_value(m.heap, given[4]) ?? fail vba.Fault.new(13))? }
+            let from = long_of(mut m, ask, given[1], 1)?
+            let to = long_of(mut m, ask, given[2], 1)?
+            if from == 1 && to == -4150 { converted = to_r1c1(plain, at.top, at.left) }
+            if from == -4150 && to == 1 { converted = from_r1c1(plain, at.top, at.left) }
+            new_text(mut m, "=$converted")
+        }
+        "caller" => {
+            let .Some(own) = m.app.caller.clone() else { return .Error(2023) }
+            new_text(mut m, own)
+        }
+        "international" => {
+            let given = args.bind(["index"])?
+            let index = long_of(mut m, ask, given[0], 0)?
+            international(mut m, index)?
+        }
+        "left" | "top" | "width" | "height" | "usablewidth" | "usableheight" => .Double(window_size(name))
+        "selectedsheets" => chosen_sheets(mut m)?
+        "standardfont" => new_text(mut m, m.app.book.editor.book.style(0).font.name)
+        "standardfontsize" => .Double(m.app.book.editor.book.style(0).font.size)
+        _ => {
+            if sheet_application_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            if drawing_application_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            // Every function of a sheet can also be called here. It gives errors as values.
+            if sheet_formulas.is_supported(std.text.upper(name)) { return worksheet_function(mut m, ask, name, args.all(), false)? }
+            fail no_member()
+        }
+    }
+}
+
+fn application_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) fails { vba.Fault } {
+    if name == "cutcopymode" {
+        m.app.copy_later(.None)
+        forget_copied_shape(mut m)
+        return
+    }
+    if first_setting(name).is_some() {
+        let own = vba.plain(mut m, ask, value)?
+        m.app.set(m.heap, name, own)?
+        return
+    }
+    if name == "decimalseparator" || name == "thousandsseparator" {
+        vba.note(mut m, "Numbers keep the point and the commas that they have here.")
+        return
+    }
+    if refusal_of(name) is .Some(what) { fail vba.refuse(mut m, what) }
+    fail no_member()
+}
+
+/// Waits for a time of the day, as long as the macro may still run.
+fn pause(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: vba.Value) -> vba.Value fails { vba.Fault } {
+    let own = vba.plain(mut m, ask, given)?
+    let until = vba.to_date(m.heap, own, m.heap.this_year)?
+    let now = time_now(ask)
+    if until < 1.0 { until += std.f64.floor(now) }
+    let left = (std.num.clamp((until - now) * 86_400_000.0, 0.0, 3_600_000.0)).to_u64()
+    while left > 0 {
+        vba.check(mut m, ask)?
+        let part = std.num.min(left, 50)
+        let _ignored = ask(.Sleep(part))
+        left -= part
+    }
+    .Bool(true)
+}
+
+/// Application.InputBox, which checks what was typed.
+fn ask_for_input(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["prompt", "title", "default", "left", "top", "helpfile", "helpcontextid", "type"])?
+    let kind = long_of(mut m, ask, given[7], 2)?
+    let default = ""
+    if given[2].is_object() && kind & 8 != 0 {
+        if range_of_value(m.heap, given[2]) is .Some(range) { default = "${m.app.book.ranges.first(range)?}" }
+    } else if !given[2].is_missing() {
+        default = text_of(mut m, ask, given[2])?
+    }
+    let asked = vba.short(text_of(mut m, ask, given[0])?)
+    let title = if given[1].is_missing() { "Input" } else { vba.short(text_of(mut m, ask, given[1])?) }
+    default = vba.short(default)
+    let text = asked.clone()
+    while true {
+        let reply = vba.wait_for(mut m, ask, .Question(vba.Question { title: title.clone(), text: text.clone(), default: default.clone() }))?
+        let .Text(typed) = reply else { return .Bool(false) }
+        let .Some(answer) = typed else { return .Bool(false) }
+        let own = answer.trim()
+        let problem = "Type a number."
+        if kind & 8 != 0 {
+            let active = m.app.active
+            let found = try sheet_range(mut m, ask, active, without_equals(own))
+            if found is .Ok(range) { return range_value(mut m, range) }
+            problem = "Type cells, such as A1:B5."
+        } else if kind & 2 != 0 || kind == 0 {
+            return new_text(mut m, answer)
+        } else {
+            if kind & 1 != 0 { if number_in(mut m, own) is .Some(number) { return .Double(number) } }
+            if kind & 4 != 0 {
+                if is_same_text(own, "true") { return .Bool(true) }
+                if is_same_text(own, "false") { return .Bool(false) }
+                problem = "Type TRUE or FALSE."
+            }
+        }
+        text = "$asked\n\n$problem"
+        default = vba.short(answer)
+    }
+    .Empty
+}
+
+/// The number that a text says, as the language reads it.
+fn number_in(mut m: vba.Machine<Excel>, text: str) -> Option<f64> {
+    if text.is_empty() { return .None }
+    let own = new_text(mut m, text)
+    let found = try vba.to_double(m.heap, own)
+    if found is .Ok(v) { .Some(v) } else { .None }
+}
+
+/// Runs a macro by its name, such as `Module1.Update`.
+fn run_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: str, values: [vba.Value]) -> vba.Value fails { vba.Fault } {
+    let name = given.clone()
+    let mark = std.text.rfind(given, "!") catch { std.NotFound { .. } => given.len() }
+    if mark < given.len() {
+        let file = std.text.trim_matches(given[0..mark].clone(), "'")
+        if !is_same_text(file, m.app.file_name) { fail vba.refuse(mut m, "run macros of other workbooks (Application.Run)") }
+        name = given[mark + 1..given.len()].clone()
+    }
+    let lower = std.text.lower(name)
+    let module: Option<str> = .None
+    let dot = std.text.rfind(lower, ".") catch { std.NotFound { .. } => lower.len() }
+    if dot < lower.len() {
+        module = .Some(lower[0..dot].clone())
+        lower = lower[dot + 1..lower.len()].clone()
+    }
+    for i in 0..m.app.modules.len() {
+        let own = std.text.lower(m.app.modules[i].name)
+        if module is .Some(wanted) { if wanted != own { continue } }
+        if vba.call_module(mut m, ask, own, lower, vba.Args.new(values.to_vec()))? is .Some(found) { return found }
+    }
+    fail vba.Fault.application("There is no macro \"$name\".")
+}
+
+/// The cells of some ranges, which are all on one sheet.
+struct RangeList { sheet: u32, ranges: Vec<Vec<sheet_model.Area>> }
+
+fn ranges_in(mut m: vba.Machine<Excel>, mut args: vba.Args) -> RangeList fails { vba.Fault } {
+    let sheet: Option<u32> = .None
+    let out: Vec<Vec<sheet_model.Area>> = []
+    for value in args.all() {
+        if value.is_missing() { continue }
+        if !value.is_object() { fail vba.Fault.new(5) }
+        let range = range_of_value(m.heap, value) ?? fail vba.Fault.new(13)
+        let own = m.app.book.ranges.sheet(range)?
+        if (sheet ?? own) != own { fail other_sheets() }
+        sheet = .Some(own)
+        out.push(m.app.book.ranges.all(range)?)
+    }
+    RangeList { sheet: sheet ?? fail vba.Fault.new(449), ranges: out }
+}
+
+fn other_sheets() -> vba.Fault { vba.Fault.application("The ranges are on different sheets.") }
+
+fn union_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = ranges_in(mut m, mut args)?
+    let areas: Vec<sheet_model.Area> = []
+    for list in given.ranges {
+        for area in list {
+            vba.charge_steps(mut m, ask, areas.len() / 8 + 1)?
+            if areas.any({ a => a.covers(area) }) { continue }
+            let kept: Vec<sheet_model.Area> = []
+            for a in areas { if !area.covers(a) { kept.push(a) } }
+            areas = kept
+            // Cells that are added one after the other become one area.
+            let last = areas.len()
+            if last > 0 && is_after(areas[last - 1], area) { areas[last - 1] = areas[last - 1].union(area) } else { areas.push(area) }
+        }
+    }
+    areas_value(mut m, given.sheet, areas, .Cells)?
+}
+
+/// Whether cells are right below or right of others, with the same width or height.
+fn is_after(a: sheet_model.Area, b: sheet_model.Area) -> bool {
+    a.left == b.left && a.right == b.right && a.bottom + 1 == b.top || a.top == b.top && a.bottom == b.bottom && a.right + 1 == b.left
+}
+
+fn intersection_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = ranges_in(mut m, mut args) catch {
+        fault => {
+            // Ranges on different sheets have nothing in common.
+            if fault.number == 1004 { return .Nothing }
+            fail fault
+        }
+    }
+    let areas = given.ranges[0].clone()
+    for i in 1..given.ranges.len() {
+        vba.charge_steps(mut m, ask, areas.len() * given.ranges[i].len())?
+        let both: Vec<sheet_model.Area> = []
+        for a in areas { for b in given.ranges[i] { if a.intersect(b) is .Some(own) { both.push(own) } } }
+        if both.len() > MAX_AREAS { fail vba.Fault.limit("The macro uses too much memory.") }
+        areas = both
+    }
+    if areas.is_empty() { return .Nothing }
+    areas_value(mut m, given.sheet, areas, .Cells)?
+}
+
+fn workbooks_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(1)
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let is_this = if index is .Text(id) { is_same_text(m.heap.str_of(id), m.app.file_name) } else { vba.to_long(m.heap, index)? == 1 }
+            if !is_this { fail vba.refuse(mut m, "use other workbooks (Workbooks)") }
+            new_object(mut m, thing(WORKBOOK))
+        }
+        "open" | "opentext" | "openxml" | "opendatabase" => { fail vba.refuse(mut m, "open other workbooks (Workbooks.Open)") }
+        "add" => { fail vba.refuse(mut m, "make other workbooks (Workbooks.Add)") }
+        "close" => { fail vba.refuse(mut m, "close workbooks (Workbooks.Close)") }
+        _ => { fail no_member() }
+    }
+}

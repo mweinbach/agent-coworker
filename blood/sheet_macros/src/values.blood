@@ -1,0 +1,140 @@
+/// Values of macros, as cells and formulas have them and the other way round, and what members do with their arguments.
+namespace sheet_macros
+
+/// Says that a thing has no such member. The one who asked adds the names.
+fn no_member() -> vba.Fault { vba.Fault.new(438) }
+
+/// The text of an argument, where a cell means its value.
+fn text_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, v: vba.Value) -> str fails { vba.Fault } {
+    let found = vba.plain(mut m, ask, v)?
+    vba.to_str(m.heap, found)?
+}
+
+fn long_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, v: vba.Value, default: i32) -> i32 fails { vba.Fault } {
+    if v is .Missing { return default }
+    let found = vba.plain(mut m, ask, v)?
+    vba.to_long(m.heap, found)?
+}
+
+fn truth_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, v: vba.Value, default: bool) -> bool fails { vba.Fault } {
+    if v is .Missing { return default }
+    let found = vba.plain(mut m, ask, v)?
+    vba.to_bool(m.heap, found)?
+}
+
+fn number_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, v: vba.Value) -> f64 fails { vba.Fault } {
+    let found = vba.plain(mut m, ask, v)?
+    vba.to_double(m.heap, found)?
+}
+
+/// A place from 0 in a list of `count` for an index from 1, or error 9.
+fn place_of(index: i32, count: u64) -> u64 fails { vba.Fault } {
+    if index < 1 || index.to_u64() > count { fail vba.Fault.new(9) }
+    index.to_u64() - 1
+}
+
+fn new_text(mut m: vba.Machine<Excel>, text: str) -> vba.Value { m.heap.text(text.clone()) }
+
+/// The numbers of a color as VBA puts them in one number.
+fn color_code(c: drawing.Color) -> i32 { c.r.to_i32() + c.g.to_i32() * 256 + c.b.to_i32() * 65_536 }
+
+fn color_number(c: drawing.Color) -> vba.Value { .Long(color_code(c)) }
+
+/// Recorded macros have more bits, which say where Excel took the color from.
+fn color_of(h: vba.Heap, value: vba.Value) -> drawing.Color fails { vba.Fault } {
+    let v = (vba.to_long(h, value)?.to_i64() & 0xff_ffff).to_u32()
+    drawing.Color.rgb((v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8())
+}
+
+fn color_text(h: vba.Heap, value: vba.Value) -> str fails { vba.Fault } { hex_text(color_of(h, value)?) }
+
+@derive(Copy)
+struct ErrorCode { kind: sheet_model.ErrorKind, number: i32 }
+
+const ERROR_NUMBERS: [ErrorCode; 9] = [
+    ErrorCode { kind: .Null, number: 2000 }
+    ErrorCode { kind: .Div0, number: 2007 }
+    ErrorCode { kind: .Value, number: 2015 }
+    ErrorCode { kind: .Ref, number: 2023 }
+    ErrorCode { kind: .Name, number: 2029 }
+    ErrorCode { kind: .Num, number: 2036 }
+    ErrorCode { kind: .Na, number: 2042 }
+    ErrorCode { kind: .Spill, number: 2045 }
+    ErrorCode { kind: .Calc, number: 2050 }
+]
+
+fn error_number(kind: sheet_model.ErrorKind) -> i32 {
+    for code in ERROR_NUMBERS { if code.kind == kind { return code.number } }
+    2015
+}
+
+fn error_of(number: i32) -> Option<sheet_model.ErrorKind> {
+    for code in ERROR_NUMBERS { if code.number == number { return .Some(code.kind) } }
+    .None
+}
+
+/// The value of a cell or formula as a macro gets it.
+fn from_model(mut h: vba.Heap, value: sheet_model.Value) -> vba.Value {
+    match value {
+        .Empty => .Empty
+        .Number(v) => .Double(v)
+        .Text(text) => h.text(text.clone())
+        .Bool(v) => .Bool(v)
+        .Error(kind) => .Error(error_number(kind))
+    }
+}
+
+/// A value of a macro as a cell or a formula holds it. It must be plain.
+fn to_model(h: vba.Heap, value: vba.Value) -> sheet_model.Value fails { vba.Fault } {
+    match value {
+        .Empty | .Null | .Missing | .Nothing => .Empty
+        .Bool(v) => .Bool(v)
+        .Text(id) => .Text(h.str_of(id).to_owned())
+        .Bytes(_) => .Text(vba.to_str(h, value)?)
+        .Error(code) => .Error(error_of(code) ?? fail vba.Fault.new(13))
+        _ => .Number(vba.to_double(h, value)?)
+    }
+}
+
+/// How an array of a macro lies on a sheet. A list is one row.
+@derive(Copy)
+struct Grid { array: u32, rows: u64, cols: u64 }
+
+fn grid_of(h: vba.Heap, array: u32) -> Grid fails { vba.Fault } {
+    let count = h.arrays[array.to_u64()].value.dimensions.len()
+    if count == 0 { fail vba.Fault.new(13) }
+    if count > 2 { fail vba.Fault.with(13, "Only arrays with one or two dimensions can be used here.") }
+    let first = h.arrays[array.to_u64()].value.dimensions[0].count.to_u64()
+    if count == 1 { return Grid { array, rows: 1, cols: first } }
+    Grid { array, rows: first, cols: h.arrays[array.to_u64()].value.dimensions[1].count.to_u64() }
+}
+
+/// The value at a place of an array, whose first dimension counts fastest.
+@inline
+fn grid_value(h: vba.Heap, g: Grid, row: u64, col: u64) -> vba.Value { h.arrays[g.array.to_u64()].value.items[row + col * g.rows] }
+
+/// Whether a text is the same as another one without regard to the case of plain letters.
+fn is_same_text(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// A word as people see it at the start of a sentence.
+fn capital(word: str) -> str {
+    if word.is_empty() || word.byte(0) < 'a' || word.byte(0) > 'z' { return word.clone() }
+    "${std.text.upper(word[..1])}${word[1..]}"
+}
+
+/// Puts something in a list before what is at a place, or at the end.
+fn put_between<T>(mut list: Vec<T>, place: u64, move item: T) {
+    list.push(move item)
+    let at = list.len() - 1
+    while at > place {
+        list.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+/// A formula without the signs at its start that make it one.
+fn without_equals(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == '=' { at += 1 }
+    text[at..text.len()].clone()
+}

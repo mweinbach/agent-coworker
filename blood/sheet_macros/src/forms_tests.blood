@@ -1,0 +1,123 @@
+/// Forms whose lists and controls have the real cells of a workbook.
+namespace sheet_macros
+
+/// A person who does one thing after the other in the form that is in front. A name that is empty means the form.
+struct FormPerson { lines: Vec<str> = [], deeds: Vec<(str, macro_forms.Act)> = [], next: u64 = 0, screen: macro_forms.Screen, number: u64 = 0 }
+
+fn FormPerson.action(mut p: FormPerson) -> Option<macro_forms.Action> {
+    if p.next >= p.deeds.len() || p.screen.forms.is_empty() { return .None }
+    let (name, act) = p.deeds[p.next].clone()
+    p.next += 1
+    let form = p.screen.forms[p.screen.forms.len() - 1]
+    let control: Option<u32> = if form.named(name) is .Some(part) { .Some(part.id) } else { .None }
+    assert name.is_empty() || control.is_some()
+    p.number += 1
+    .Some(macro_forms.Action { number: p.number, form: form.id, control, act })
+}
+
+fn FormPerson.answer(mut p: FormPerson, r: vba.Request) -> vba.Reply {
+    match r {
+        .Print(line) => { p.lines.push(line.clone()); .Done }
+        .Message(message) => .Button(.Some(message.default))
+        .Question(question) => .Text(.Some(question.default.clone()))
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => .Count(0)
+        .Exchange(topic, content) => {
+            if topic == macro_forms.CAN_SHOW { return .Text(.Some("yes")) }
+            if topic == macro_forms.SHOW { assert p.screen.take(content); return .Text(.None) }
+            if topic != macro_forms.WAIT && topic != macro_forms.NEXT { return .Text(.None) }
+            let .Some(action) = p.action() else { return .Text(.None) }
+            .Text(.Some(action.encode()))
+        }
+        _ => .Done
+    }
+}
+
+/// What was printed since the last time, with one space between words.
+fn FormPerson.said(mut p: FormPerson) -> str {
+    let words: Vec<str> = []
+    for line in std.mem.take(mut p.lines) { for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } } }
+    std.text.join(words, " ")
+}
+
+fn new_form_person(move deeds: Vec<(str, macro_forms.Act)>) -> FormPerson { FormPerson { deeds, screen: macro_forms.Screen.new() } }
+
+fn form_control(name: str, move kind: vba_projects.ControlKind, tab_index: i16) -> vba_projects.Control {
+    let c = vba_projects.Control.new(name, move kind)
+    c.width = 72.0
+    c.height = 18.0
+    c.tab_index = tab_index
+    c
+}
+
+/// A list that shows `H2:I4` with heads, and gives the second column to `F1`.
+fn price_box(tab_index: i16) -> vba_projects.Control {
+    let c = form_control("Linked", .ComboBox(vba_projects.List { column_count: 2, bound_column: 2, column_heads: true }), tab_index)
+    c.row_source = "Data!H2:I4"
+    c.control_source = "=Data!F1"
+    c
+}
+
+fn text_control(name: str, source: str, tab_index: i16) -> vba_projects.Control {
+    let c = form_control(name, .TextBox(vba_projects.TextBox {}), tab_index)
+    c.control_source = source.clone()
+    c
+}
+
+fn button_control(name: str, tab_index: i16) -> vba_projects.Control { form_control(name, .CommandButton(vba_projects.CommandButton {}), tab_index) }
+
+fn form_book(move controls: Vec<vba_projects.Control>, form_code: str, code: str) -> Vec<u8> fails { sheet_files.Error, sheet_edit.Error, office_files.Error, vba_projects.Error, std.json.Bad } {
+    let ops = "[{\"op\": \"set\", \"range\": \"Data!H1:I4\", \"values\": [[\"Name\", \"Price\"], [\"Pears\", 2], [\"Apples\", 3], [\"Figs\", 5]]}]"
+    let bytes = with_ops(sheet_files.blank_xlsx(["Data"])?, std.json.Value.parse(ops)?)?
+    let form = vba_projects.Form { name: "Entry", caption: "New order", width: 200.0, height: 150.0, controls }
+    let modules: Vec<(str, vba_projects.ModuleKind, str)> = [("ThisWorkbook", .Document, ""), ("Sheet1", .Document, ""), ("Entry", .Form, form_code.clone()), ("Module1", .Standard, code.clone())]
+    with_project(bytes, vba_projects.sample_project_with_forms(modules, [form])?)?
+}
+
+test "lists are filled from cells, and what is chosen goes to a cell" {
+    let form_code = "Private Sub UserForm_Initialize()\nMany.List = Range(\"H2:I4\").Value\nDebug.Print Linked.ListCount, Linked.List(1, 0), Linked.Value\nEnd Sub
+Private Sub OK_Click()\nDebug.Print Linked.Value, Linked.Text, Linked.ListIndex, Many.List(2, 1), Range(\"F1\").Value\nOn Error Resume Next\nLinked.AddItem \"x\"\nDebug.Print Err.Number\nEnd Sub"
+    let many = form_control("Many", .ListBox(vba_projects.List {}), 1)
+    let bytes = form_book([many, price_box(2), button_control("OK", 3)], form_code, "Sub Main()\nEntry.Show\nDebug.Print \"closed\"\nEnd Sub")?
+    let p = new_form_person([("Linked", .Choose(.Some(1))), ("OK", .Click), ("", .Close)])
+    let done = run_macro(bytes.clone(), "a.xlsm", "Main", { (r: vba.Request) -> vba.Reply => p.answer(r) }, FIXTURE_LIMITS, 7)?
+    assert p.said() == "3 Apples 3 Apples 1 5 3 70 closed"
+    let cells = cells_in(with_ops(bytes, json_list(done.ops))?)?
+    assert cells.get_cloned("Data!F1") == .Some("3")
+}
+
+test "a form that stays open follows the cells, and changes them" {
+    let form_code = "Private Sub Note_AfterUpdate()\nDebug.Print \"note\", Range(\"B1\").Value\nEnd Sub
+Private Sub Fill_Click()\nRange(\"H3\").Value = \"Plums\"\nRange(\"A1:A3\").Value = Linked.List(0, 1)\nEnd Sub
+Private Sub Fails_Click()\nRange(\"A9\").Value = 1\nErr.Raise 5\nEnd Sub"
+    let sheet_code = "Sub Main()\nRange(\"B1\").Value = \"from the cell\"\nEntry.Show vbModeless\nEnd Sub\nSub Told()\nDebug.Print Entry.Note.Text, Entry.Linked.List(0, 0)\nEnd Sub"
+    let bytes = form_book([text_control("Note", "B1", 0), price_box(1), button_control("Fill", 2), button_control("Fails", 3)], form_code, sheet_code)?
+    let p = new_form_person([("Note", .Text { text: "typed", start: 5, length: 0 }), ("Fill", .Click), ("Fails", .Click)])
+    let session = new_session(true, FIXTURE_LIMITS, 7)
+    let steps: [str; 8] = ["Main", "act", "act", "file", "Told", "Told", "act", "Told"]
+    let told = ""
+    for step in steps {
+        if step == "file" {
+            bytes = with_ops(bytes, std.json.Value.parse("[{\"op\": \"set\", \"range\": \"Data!H2\", \"value\": \"Kiwis\"}]")?)?
+            continue
+        }
+        let what: What = .Run(step.clone())
+        if step == "act" { if p.action() is .Some(action) { what = .Form(action) } }
+        let reply = session.perform({ (r: vba.Request) -> vba.Reply => p.answer(r) }, Task { bytes: bytes.clone(), file_name: "a.xlsm", sheet: "Data", what })
+        match reply.result {
+            .Ok(done) => {
+                told.push("$step: ${done.ops.len()} ${p.said()} ${p.screen.forms.len()} | ")
+                if !done.ops.is_empty() { bytes = with_ops(bytes, json_list(done.ops.clone()))? }
+            }
+            .Err(fault) => told.push("$step: ${fault.number} ${p.screen.forms.len()} | ")
+        }
+        if step == "Main" { assert p.screen.forms[0].named("Note") is .Some(_) }
+    }
+    // The box gets its text to the cell when the focus leaves it, and the list has the new row once the forms are shown again.
+    assert told == "Main: 1  1 | act: 0  1 | act: 1 note typed 1 | Told: 0 typed Pears 1 | Told: 0 typed Kiwis 1 | act: 5 0 | Told: 0 typed Kiwis 0 | "
+    let cells = cells_in(bytes)?
+    assert cells.get_cloned("Data!A3") == .Some("2")
+    assert cells.get_cloned("Data!B1") == .Some("typed")
+    assert !cells.contains("Data!A9")
+}

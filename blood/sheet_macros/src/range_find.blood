@@ -1,0 +1,440 @@
+/// Looks for cells by their content or their kind.
+namespace sheet_macros
+
+const LOOK_IN_VALUES: i32 = -4163
+const LOOK_IN_FORMULAS: i32 = -4123
+/// Areas that a list of special cells may have.
+const MAX_AREAS: u64 = 100_000
+
+/// Text with `*` for any text and `?` for any character. A `~` takes their meaning away.
+struct Pattern {
+    parts: Vec<PatternPart> = []
+    ignores_case: bool = false
+    has_any_text: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum PatternPart { Char(u32), One, Many }
+
+fn folded(c: std.text.Char, ignores_case: bool) -> u32 { if ignores_case { std.text.lower_char(c) } else { c } }
+
+fn Pattern.new(text: str, ignores_case: bool) -> Pattern fails { vba.Fault } {
+    let out = Pattern { ignores_case }
+    let is_escaped = false
+    for c in text.chars() {
+        if is_escaped {
+            is_escaped = false
+            if c != '*' && c != '?' && c != '~' { out.parts.push(.Char('~')) } else {
+                out.parts.push(.Char(c))
+                continue
+            }
+        }
+        match c {
+            '~' => is_escaped = true
+            '?' => out.parts.push(.One)
+            '*' => {
+                out.has_any_text = true
+                if out.parts.is_empty() || out.parts[out.parts.len() - 1] != .Many { out.parts.push(.Many) }
+            }
+            _ => out.parts.push(.Char(folded(c, ignores_case)))
+        }
+        if out.parts.len() > 256 { break }
+    }
+    if is_escaped { out.parts.push(.Char('~')) }
+    if out.parts.len() > 255 { fail vba.Fault.application("The text to look for is longer than 255 characters.") }
+    out
+}
+
+fn Pattern.chars(p: Pattern, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() { out.push(folded(c, p.ignores_case)) }
+    out
+}
+
+/// Where matches can end, counted from 0 as the places between characters. They start at the first place, or anywhere.
+fn Pattern.ends(p: Pattern, text: [u32], is_anywhere: bool) -> Vec<bool> {
+    let here: Vec<bool> = Vec.filled(text.len + 1, is_anywhere)
+    here[0] = true
+    for part in p.parts {
+        if part == .Many {
+            let is_reached = false
+            for own in mut here {
+                if own { is_reached = true }
+                own = is_reached
+            }
+            continue
+        }
+        let before = false
+        for at in 0..here.len() {
+            let own = here[at]
+            here[at] = before && (if part is .Char(c) { text[at - 1] == c } else { true })
+            before = own
+        }
+    }
+    here
+}
+
+/// The places where a match can start, seen from the end of the text.
+fn Pattern.starts(p: Pattern, text: [u32]) -> Vec<bool> {
+    let here: Vec<bool> = Vec.filled(text.len + 1, true)
+    for i in 0..p.parts.len() {
+        let part = p.parts[p.parts.len() - 1 - i]
+        let n = here.len()
+        if part == .Many {
+            let is_reached = false
+            for back in 0..n {
+                if here[n - 1 - back] { is_reached = true }
+                here[n - 1 - back] = is_reached
+            }
+            continue
+        }
+        let after = false
+        for back in 0..n {
+            let at = n - 1 - back
+            let own = here[at]
+            here[at] = after && (if part is .Char(c) { text[at] == c } else { true })
+            after = own
+        }
+    }
+    here
+}
+
+fn Pattern.is_whole(p: Pattern, text: str) -> bool {
+    let ends = p.ends(p.chars(text), false)
+    ends[ends.len() - 1]
+}
+
+/// Whether the text has a match with at least one character.
+fn Pattern.is_in(p: Pattern, text: str) -> bool {
+    if p.parts.is_empty() || text.is_empty() { return false }
+    if p.parts.len() == 1 && p.has_any_text { return true }
+    p.ends(p.chars(text), true).any { e => e }
+}
+
+/// The work of looking through a text.
+fn Pattern.work(p: Pattern, text: str) -> u64 { text.len() * (p.parts.len() + 1) / 16 }
+
+/// Replaces every match in a text, each as long as it can be. Text that no cell can hold ends early.
+fn replaced(p: Pattern, text: str, new: str) -> str {
+    let own: Vec<std.text.Char> = []
+    for c in text.chars() { own.push(c) }
+    let same = p.chars(text)
+    let starts = p.starts(same)
+    let out = ""
+    let at: u64 = 0
+    while at < own.len() {
+        let length: u64 = 0
+        if starts[at] && !p.parts.is_empty() {
+            length = p.parts.len()
+            // With a `*` there is only one match, as it takes everything up to the last place where one can end.
+            if p.has_any_text {
+                let ends = p.ends(same[at..same.len()], false)
+                length = 0
+                for i in 0..ends.len() { if ends[i] { length = i } }
+            }
+        }
+        if length == 0 {
+            std.text.push_char(mut out, own[at])
+            at += 1
+        } else {
+            out.push(new)
+            at += length
+        }
+        if out.len() > 1_000_000 { break }
+    }
+    out
+}
+
+/// What the last search looked for, so that it can go on.
+struct Search {
+    pattern: Pattern
+    /// A date is found by its value, however it is shown.
+    date: Option<f64> = .None
+    looks_in: i32
+    is_whole: bool = false
+    by_columns: bool = false
+    is_backward: bool = false
+}
+
+/// Whether a cell comes before another one in the order of a search.
+fn is_before(a: CellAt, b: CellAt, by_columns: bool) -> bool {
+    if by_columns { a.col < b.col || a.col == b.col && a.row < b.row } else { a.row < b.row || a.row == b.row && a.col < b.col }
+}
+
+fn find(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let known = m.app.last_find.clone()
+    let search = Search { pattern: Pattern {}, looks_in: LOOK_IN_FORMULAS }
+    let given_after: vba.Value = .Missing
+    if name == "find" {
+        let given = args.bind(["what", "after", "lookin", "lookat", "searchorder", "searchdirection", "matchcase", "matchbyte", "searchformat"])?
+        let what = vba.plain(mut m, ask, given[0])?
+        // What is not said is as in the last search, as in Excel.
+        let was_whole = false
+        if known is .Some(own) {
+            search.looks_in = own.looks_in
+            was_whole = own.is_whole
+        }
+        search.looks_in = long_of(mut m, ask, given[2], search.looks_in)?
+        let has_case = truth_of(mut m, ask, given[6], false)?
+        search.pattern = Pattern.new(vba.to_str(m.heap, what)?, !has_case)?
+        if what is .Date(date) { search.date = .Some(date) }
+        search.is_whole = long_of(mut m, ask, given[3], if was_whole { 1 } else { 2 })? == 1
+        search.by_columns = long_of(mut m, ask, given[4], 1)? == 2
+        search.is_backward = long_of(mut m, ask, given[5], 1)? == 2
+        given_after = given[1]
+    } else {
+        let given = args.bind(["after"])?
+        let .Some(own) = known else { fail vba.Fault.application("Look for something first (Range.Find).") }
+        search = own
+        search.is_backward = name == "findprevious"
+        given_after = given[0]
+    }
+    let start = m.app.book.ranges.first(if given_after.is_missing() { range } else { range_argument(m, given_after)? })?
+    let after = CellAt { row: start.top, col: start.left }
+    let found = matches(mut m, ask, range, search)?
+    // The search goes on behind a cell, starts over at the end, and looks at that cell last.
+    let next: Option<CellAt> = .None
+    if search.is_backward {
+        for i in 0..found.len() {
+            let own = found[found.len() - 1 - i]
+            if is_before(own, after, search.by_columns) {
+                next = .Some(own)
+                break
+            }
+        }
+        if next.is_none() && !found.is_empty() { next = .Some(found[found.len() - 1]) }
+    } else {
+        for own in found {
+            if is_before(after, own, search.by_columns) {
+                next = .Some(own)
+                break
+            }
+        }
+        if next.is_none() && !found.is_empty() { next = .Some(found[0]) }
+    }
+    m.app.last_find = .Some(search)
+    let .Some(own) = next else { return .Nothing }
+    cells_value(mut m, m.app.book.ranges.sheet(range)?, sheet_model.Area.cell(own.row, own.col))?
+}
+
+/// The cells that fit, in the order of the search.
+fn matches(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, search: Search) -> Vec<CellAt> fails { vba.Fault } {
+    m.app.book.calculate()
+    let index = index_of(m, range)?
+    let found: Vec<CellAt> = []
+    for area in m.app.book.ranges.all(range)? {
+        let places: Vec<sheet_model.RowPlace> = []
+        for place in m.app.book.editor.book.sheets[index].rows.range(area.top, area.bottom) { places.push(place) }
+        for place in places {
+            let work: u64 = 0
+            let i = m.app.book.editor.book.sheets[index].rows.row(place).place(area.left)
+            while i < m.app.book.editor.book.sheets[index].rows.row(place).cells.len() {
+                let cell = m.app.book.editor.book.sheets[index].rows.row(place).cells[i]
+                i += 1
+                if cell.column() > area.right { break }
+                work += 4
+                if !cell.has_content() { continue }
+                let fits = if search.date is .Some(date) { (cell.number() ?? std.f64.MAX) == date } else {
+                    let text = cell_text(mut m.app.book, index, cell, search.looks_in == LOOK_IN_VALUES)
+                    work += search.pattern.work(text)
+                    if search.is_whole { search.pattern.is_whole(text) } else { search.pattern.is_in(text) }
+                }
+                if fits { found.push(CellAt { row: place.number, col: cell.column() }) }
+            }
+            vba.charge_steps(mut m, ask, work)?
+        }
+    }
+    let by_columns = search.by_columns
+    found.sort_by() { a, b => if is_before(a, b, by_columns) { .Less } else if is_before(b, a, by_columns) { .Greater } else { .Equal } }
+    let out: Vec<CellAt> = []
+    for own in found { if out.is_empty() || out[out.len() - 1] != own { out.push(own) } }
+    out
+}
+
+/// A cell as it is shown, or as a person would type it.
+fn cell_text(mut b: Book, index: u64, cell: sheet_model.Cell, is_shown: bool) -> str {
+    if is_shown { return b.editor.book.shown(b.editor.book.sheets[index], cell, mut b.formats).text.clone() }
+    b.editor.book.input(b.editor.book.sheets[index], cell, mut b.formats)
+}
+
+fn replace(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["what", "replacement", "lookat", "searchorder", "matchcase", "matchbyte", "searchformat", "replaceformat"])?
+    let what = text_of(mut m, ask, given[0])?
+    let new = text_of(mut m, ask, given[1])?
+    let was_whole = if m.app.last_find is .Some(own) { own.is_whole } else { false }
+    let has_case = truth_of(mut m, ask, given[4], false)?
+    let search = Search { pattern: Pattern.new(what, !has_case)?, looks_in: LOOK_IN_FORMULAS }
+    search.is_whole = long_of(mut m, ask, given[2], if was_whole { 1 } else { 2 })? == 1
+    let sheet = m.app.book.ranges.sheet(range)?
+    for at in matches(mut m, ask, range, search)? {
+        vba.charge_steps(mut m, ask, 1)?
+        let index = m.app.book.index(sheet)?
+        let .Some(cell) = m.app.book.editor.book.sheets[index].rows.cell(at.row, at.col) else { continue }
+        let text = new.clone()
+        if !search.is_whole {
+            let old = cell_text(mut m.app.book, index, cell, false)
+            vba.charge_steps(mut m, ask, 2 * search.pattern.work(old))?
+            text = replaced(search.pattern, old, new)
+        }
+        m.app.book.write(ask, sheet, at.row, at.col, .Typed(text))?
+    }
+}
+
+fn special_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["type", "value"])?
+    let kind = long_of(mut m, ask, given[0], 0)?
+    // Numbers 1, text 2, logical values 4, and errors 16.
+    let wanted = long_of(mut m, ask, given[1], 23)?
+    let id = m.app.book.ranges.sheet(range)?
+    m.app.book.calculate()
+    let index = m.app.book.index(id)?
+    let used = m.app.book.editor.book.sheets[index].stored_area()
+    if kind == 11 {
+        let last = used ?? sheet_model.Area.cell(0, 0)
+        return cells_value(mut m, id, sheet_model.Area.cell(last.bottom, last.right))?
+    }
+    let own = m.app.book.ranges.all(range)?
+    // From one cell, the whole sheet is searched.
+    if own.len() == 1 && own[0].is_cell() { own = if used is .Some(area) { [area] } else { [] } }
+    let areas: Vec<sheet_model.Area> = []
+    if kind == 12 {
+        for area in visible_rows(m.app.book.editor.book.sheets[index], own) {
+            for part in visible_columns(m.app.book.editor.book.sheets[index], area) { areas.push(part) }
+            vba.charge_steps(mut m, ask, 1)?
+        }
+    } else {
+        let first = m.app.book.ranges.first(range)?
+        let rule = special_rule(m.app.book.editor.book.sheets[index], kind, wanted, CellAt { row: first.top, col: first.left })?
+        let count: u64 = 0
+        for given_area in own {
+            let .Some(whole) = used else { break }
+            let .Some(area) = given_area.intersect(whole) else { continue }
+            count += area.cells()
+            if count > MAX_WRITE * 4 { fail vba.Fault.application("The range has too many cells to look through.") }
+            for row in area.top..=area.bottom {
+                let near = rule.near(row)
+                vba.charge_steps(mut m, ask, area.cols().to_u64() * (near.len() + 1) / 4 + rule.areas.len() / 8)?
+                add_special(mut areas, m.app.book.editor.book.sheets[index], rule, near, sheet_model.Area.new(row, area.left, row, area.right))
+                if areas.len() > MAX_AREAS { fail vba.Fault.application("The cells are in too many places.") }
+            }
+        }
+    }
+    if areas.is_empty() { fail no_cells() }
+    areas_value(mut m, id, areas, .Cells)?
+}
+
+/// Which cells are of a kind of SpecialCells.
+struct SpecialRule {
+    kind: i32
+    wanted: i32
+    /// Areas that make a cell fit, each with the number of its rule.
+    areas: Vec<RuleArea> = []
+    /// The rules that a cell needs all of, and no others. Used for the same conditions as another cell has.
+    own: Option<Vec<u64>> = .None
+}
+
+@derive(Copy)
+struct RuleArea { rule: u64, area: sheet_model.Area }
+
+fn special_rule(sheet: sheet_model.Sheet, kind: i32, wanted: i32, first: CellAt) -> SpecialRule fails { vba.Fault } {
+    let out = SpecialRule { kind, wanted }
+    match kind {
+        2 | LOOK_IN_FORMULAS | 4 => {}
+        -4144 => { for own in sheet.comments { out.areas.push(RuleArea { rule: 0, area: sheet_model.Area.cell(own.row, own.col) }) } }
+        -4174 => { for own in sheet.validations { for area in own.areas { out.areas.push(RuleArea { rule: 0, area }) } } }
+        -4172 => { for own in sheet.conditional { for area in own.areas { out.areas.push(RuleArea { rule: 0, area }) } } }
+        // The same rules as the first cell has.
+        -4175 => {
+            for own in sheet.validations {
+                if !own.areas.any({ a => a.contains(first.row, first.col) }) { continue }
+                for area in own.areas { out.areas.push(RuleArea { rule: 0, area }) }
+            }
+        }
+        -4173 => {
+            let same: Vec<u64> = []
+            for i in 0..sheet.conditional.len() {
+                for area in sheet.conditional[i].areas { out.areas.push(RuleArea { rule: i, area }) }
+                if sheet.conditional[i].areas.any({ a => a.contains(first.row, first.col) }) { same.push(i) }
+            }
+            out.own = .Some(same)
+        }
+        _ => { fail vba.Fault.application("Cells of this kind cannot be found here.") }
+    }
+    out
+}
+
+/// The areas that have cells in a row.
+fn SpecialRule.near(r: SpecialRule, row: u32) -> Vec<RuleArea> {
+    let out: Vec<RuleArea> = []
+    for own in r.areas { if own.area.top <= row && own.area.bottom >= row { out.push(own) } }
+    out
+}
+
+fn SpecialRule.fits(r: SpecialRule, near: [RuleArea], cell: Option<sheet_model.Cell>, col: u32) -> bool {
+    match r.kind {
+        4 => { return if cell is .Some(own) { !own.has_content() } else { true } }
+        2 | LOOK_IN_FORMULAS => {
+            let .Some(own) = cell else { return false }
+            if own.has_formula() != (r.kind == LOOK_IN_FORMULAS) { return false }
+            return r.wanted & (match own.kind { .Empty => 0, .Number => 1, .Text => 2, .Bool => 4, .Error => 16 }) != 0
+        }
+        _ => {}
+    }
+    let .Some(same) = r.own else {
+        for own in near { if own.area.left <= col && own.area.right >= col { return true } }
+        return false
+    }
+    if same.is_empty() { return false }
+    let count: u64 = 0
+    let last: Option<u64> = .None
+    // The areas of one rule are next to each other.
+    for own in near {
+        if own.area.left > col || own.area.right < col { continue }
+        if !same.contains(own.rule) { return false }
+        if last is .Some(known) { if known == own.rule { continue } }
+        last = .Some(own.rule)
+        count += 1
+    }
+    count == same.len()
+}
+
+/// Adds the cells of one row that fit.
+fn add_special(mut areas: Vec<sheet_model.Area>, sheet: sheet_model.Sheet, rule: SpecialRule, near: [RuleArea], line: sheet_model.Area) {
+    let start: Option<u32> = .None
+    for col in line.left..=line.right {
+        if rule.fits(near, sheet.rows.cell(line.top, col), col) {
+            if start.is_none() { start = .Some(col) }
+        } else if start is .Some(first) {
+            join_run(mut areas, sheet_model.Area.new(line.top, first, line.top, col - 1))
+            start = .None
+        }
+    }
+    if start is .Some(first) { join_run(mut areas, sheet_model.Area.new(line.top, first, line.top, line.right)) }
+}
+
+/// Adds cells of a row to the area above when both have the same columns.
+fn join_run(mut areas: Vec<sheet_model.Area>, run: sheet_model.Area) {
+    // The row above can have several parts, which are the last ones in the list.
+    for back in 0..std.num.min(areas.len(), 50) {
+        let at = areas.len() - 1 - back
+        let own = areas[at]
+        if own.bottom + 1 == run.top && own.left == run.left && own.right == run.right {
+            areas[at] = own.union(run)
+            return
+        }
+    }
+    areas.push(run)
+}
+
+fn visible_columns(sheet: sheet_model.Sheet, area: sheet_model.Area) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    let start = area.left
+    // The columns of a sheet are sorted.
+    for own in sheet.columns {
+        if !own.hidden || own.last < start || own.first > area.right { continue }
+        if own.first > start { out.push(sheet_model.Area.new(area.top, start, area.bottom, own.first - 1)) }
+        start = own.last + 1
+    }
+    if start <= area.right { out.push(sheet_model.Area.new(area.top, start, area.bottom, area.right)) }
+    out
+}

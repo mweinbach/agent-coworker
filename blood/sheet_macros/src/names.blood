@@ -1,0 +1,233 @@
+/// Defined names, of the whole workbook or of one sheet.
+namespace sheet_macros
+
+/// Names that Excel gives to a part of a sheet have this before them in the file.
+const OWN_NAME: str = "_xlnm."
+
+/// A name as the file has it, with the number of the sheet that it belongs to, or [[NO_SHEET]].
+struct KnownName { name: str, sheet: u32 = NO_SHEET }
+
+/// A name with the text before its exclamation mark, as in `Data!Rate`.
+struct SplitName { sheet: Option<str> = .None, name: str }
+
+fn split_name(text: str) -> SplitName {
+    let found = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => { return SplitName { name: text.clone() } } }
+    SplitName { sheet: found.sheet, name: found.cells }
+}
+
+fn name_value(mut m: vba.Machine<Excel>, name: str, sheet: u32) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(name)?
+    new_object(mut m, vba.Thing { kind: NAME, id: sheet, a: word })
+}
+
+/// The number of the sheet of a name.
+fn owner_of(b: Book, own: sheet_model.DefinedName) -> u32 { if own.sheet is .Some(at) { b.ids[at.to_u64()] } else { NO_SHEET } }
+
+fn plain_name(name: str) -> str { if name.starts_with(OWN_NAME) { name[OWN_NAME.len()..name.len()].clone() } else { name.clone() } }
+
+/// The places in the workbook of all names that belong to a sheet, or of all.
+fn names_in(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> Vec<u64> fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let out: Vec<u64> = []
+    for i in 0..m.app.book.editor.book.names.len() {
+        if m.app.book.editor.book.names[i].name.starts_with(OWN_NAME) { continue }
+        if sheet == NO_SHEET || owner_of(m.app.book, m.app.book.editor.book.names[i]) == sheet { out.push(i) }
+    }
+    out
+}
+
+fn known_name(m: vba.Machine<Excel>, at: u64) -> KnownName {
+    KnownName { name: m.app.book.editor.book.names[at].name.clone(), sheet: owner_of(m.app.book, m.app.book.editor.book.names[at]) }
+}
+
+/// A name by its text. One of the sheet comes before one of the workbook.
+fn find_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, text: str, sheet: u32) -> Option<KnownName> fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let split = split_name(text)
+    let given: Option<u32> = .None
+    if split.sheet is .Some(name) { given = m.app.book.editor.book.sheet_index(name) }
+    let own = given
+    if own.is_none() && sheet != NO_SHEET && m.app.book.has_sheet(sheet) { own = .Some(m.app.book.index(sheet)?.to_u32()) }
+    let active = m.app.book.index(m.app.active)?.to_u32()
+    let first = named_at(m, split.name, own)
+    if first is .Some(at) { return .Some(known_name(m, at)) }
+    let second: Option<u64> = .None
+    if own.is_none() { second = named_at(m, split.name, .Some(active)) } else if given.is_none() { second = named_at(m, split.name, .None) }
+    if second is .Some(at) { .Some(known_name(m, at)) } else { .None }
+}
+
+fn named_at(m: vba.Machine<Excel>, name: str, place: Option<u32>) -> Option<u64> {
+    for i in 0..m.app.book.editor.book.names.len() {
+        if m.app.book.editor.book.names[i].sheet != place { continue }
+        if is_same_text(plain_name(m.app.book.editor.book.names[i].name), name) { return .Some(i) }
+    }
+    .None
+}
+
+fn owner_value(mut m: vba.Machine<Excel>, sheet: u32) -> vba.Value { if sheet == NO_SHEET { new_object(mut m, thing(WORKBOOK)) } else { sheet_value(mut m, sheet) } }
+
+fn names_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(names_in(mut m, ask, sheet)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index", "indexlocal", "refersto"])?
+            let found: Option<KnownName> = .None
+            if given[0].is_missing() && !given[2].is_missing() {
+                let formula = name_formula(mut m, ask, given[2])?
+                let wanted = without_equals(formula)
+                for at in names_in(mut m, ask, sheet)? { if found.is_none() && m.app.book.editor.book.names[at].formula == wanted { found = .Some(known_name(m, at)) } }
+            } else {
+                let index = vba.plain(mut m, ask, given[0])?
+                if index is .Text(text) {
+                    let own = m.heap.str_of(text).to_owned()
+                    found = find_name(mut m, ask, own, sheet)?
+                } else {
+                    let at = vba.to_long(m.heap, index)?
+                    let names = names_in(mut m, ask, sheet)?
+                    if at >= 1 && at.to_u64() <= names.len() { found = .Some(known_name(m, names[at.to_u64() - 1])) }
+                }
+            }
+            let .Some(own) = found else { fail vba.Fault.application("There is no such name.") }
+            name_value(mut m, own.name, own.sheet)?
+        }
+        "add" => add_name(mut m, ask, sheet, mut args)?
+        "parent" => owner_value(mut m, sheet)
+        _ => { fail no_member() }
+    }
+}
+
+fn add_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind([
+        "name", "refersto", "visible", "macrotype", "shortcutkey", "category", "namelocal", "referstolocal", "categorylocal"
+        "referstor1c1", "referstor1c1local"
+    ])?
+    let name = text_of(mut m, ask, if given[0].is_missing() { given[6] } else { given[0] })?
+    let refers = if given[1].is_missing() { given[7] } else { given[1] }
+    let r1c1 = if given[9].is_missing() { given[10] } else { given[9] }
+    let formula = ""
+    if !refers.is_missing() {
+        formula = name_formula(mut m, ask, refers)?
+    } else if r1c1.is_missing() {
+        fail vba.Fault.new(449)
+    } else if r1c1 is .Text(text) {
+        // A range means itself here as well.
+        formula = "=${from_r1c1(without_equals(m.heap.str_of(text)), 0, 0)}"
+    } else {
+        formula = name_formula(mut m, ask, r1c1)?
+    }
+    let is_shown = truth_of(mut m, ask, given[2], true)?
+    let own = define_name(mut m, ask, name, formula, sheet, !is_shown)?
+    name_value(mut m, own.name, own.sheet)?
+}
+
+/// What a name stands for, as a formula.
+fn name_formula(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> str fails { vba.Fault } {
+    if range_of_value(m.heap, value) is .Some(range) { return "=${full_address(m, range)?}" }
+    let text = text_of(mut m, ask, value)?
+    // Without an equals sign it is a text or a number.
+    if text.starts_with("=") { return text }
+    if is_number_text(mut m, text) { "=$text" } else { "=\"${text.replace("\"", "\"\"")}\"" }
+}
+
+/// Whether macros would calculate with a text as with a number.
+fn is_number_text(mut m: vba.Machine<Excel>, text: str) -> bool {
+    let value = new_text(mut m, text)
+    let result = try { vba.to_double(m.heap, value)? }
+    result.is_ok()
+}
+
+/// Defines a name and gives it as the file has it, with the sheet that it belongs to.
+fn define_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, text: str, given: str, sheet: u32, is_hidden: bool) -> KnownName fails { vba.Fault } {
+    let split = split_name(text)
+    let own = sheet
+    if split.sheet is .Some(prefix) {
+        let .Some(index) = m.app.book.editor.book.sheet_index(prefix) else { fail vba.Fault.application("There is no sheet \"$prefix\" for the name.") }
+        own = m.app.book.ids[index.to_u64()]
+    }
+    // A reference without a sheet is to the active one.
+    let formula = given.clone()
+    if sheet_model.Area.parse(without_equals(given)) is .Some(area) {
+        let range = m.app.book.ranges.add_one(m.app.active, area, .Cells)?
+        formula = "=${full_address(m, range)?}"
+    }
+    let op = new_op("define_name")
+    op.text("name", split.name)
+    op.text("refers_to", formula)
+    if own != NO_SHEET { op.text("sheet", m.app.book.sheet_name(own)?) }
+    if is_hidden { op.truth("hidden", true) }
+    m.app.book.apply(ask, move op.done())?
+    KnownName { name: split.name, sheet: own }
+}
+
+/// The name that an object stands for.
+fn defined(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> sheet_model.DefinedName fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let name = m.app.word_at(t.a)
+    let index: Option<u32> = if t.id == NO_SHEET { .None } else { .Some(m.app.book.index(t.id)?.to_u32()) }
+    for own in m.app.book.editor.book.names { if own.sheet == index && is_same_text(own.name, name) { return own.clone() } }
+    fail vba.Fault.with(424, "The name \"$name\" was deleted.")
+}
+
+fn name_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let found = defined(mut m, ask, t)?
+    let shown = plain_name(found.name)
+    match name {
+        "name" | "namelocal" => {
+            if t.id == NO_SHEET { return new_text(mut m, shown) }
+            let sheet = sheet_formulas.quote_sheet(m.app.book.sheet_name(t.id)?)
+            new_text(mut m, "$sheet!$shown")
+        }
+        "" | "refersto" | "referstolocal" | "value" => new_text(mut m, "=${found.formula}")
+        "referstor1c1" | "referstor1c1local" => new_text(mut m, "=${to_r1c1(found.formula, 0, 0)}")
+        "referstorange" => {
+            let from = if t.id == NO_SHEET { m.app.active } else { t.id }
+            let range = sheet_range(mut m, ask, from, found.formula) catch { vba.Fault { .. } => fail vba.Fault.application("The name \"$shown\" is not a range.") }
+            range_value(mut m, range)
+        }
+        "visible" => .Bool(!found.hidden)
+        "comment" => new_text(mut m, found.comment)
+        "validworkbookparameter" => .Bool(false)
+        "index" => {
+            let names = names_in(mut m, ask, NO_SHEET)?
+            for i in 0..names.len() {
+                let own = known_name(m, names[i])
+                if own.name == found.name && own.sheet == t.id { return .Long(i.to_i32() + 1) }
+            }
+            .Long(0)
+        }
+        "parent" => owner_value(mut m, t.id)
+        "delete" => {
+            let op = new_op("delete_name")
+            op.text("name", found.name)
+            if t.id != NO_SHEET { op.text("sheet", m.app.book.sheet_name(t.id)?) }
+            m.app.book.apply(ask, move op.done())?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn name_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    let found = defined(mut m, ask, t)?
+    let op = new_op("define_name")
+    op.text("name", found.name)
+    if t.id != NO_SHEET { op.text("sheet", m.app.book.sheet_name(t.id)?) }
+    match name {
+        "" | "refersto" | "value" | "referstolocal" => {
+            let formula = name_formula(mut m, ask, value)?
+            define_name(mut m, ask, found.name, formula, t.id, found.hidden)?
+            return
+        }
+        "referstor1c1" => {
+            let text = text_of(mut m, ask, value)?
+            let formula = "=${from_r1c1(without_equals(text), 0, 0)}"
+            define_name(mut m, ask, found.name, formula, t.id, found.hidden)?
+            return
+        }
+        "comment" => op.text("comment", text_of(mut m, ask, value)?)
+        "visible" => op.truth("hidden", !truth_of(mut m, ask, value, true)?)
+        "name" | "namelocal" => { fail vba.Fault.with(438, "Names keep their text here. Add the new name with Names.Add and delete the old one.") }
+        _ => { fail no_member() }
+    }
+    m.app.book.apply(ask, move op.done())?
+}

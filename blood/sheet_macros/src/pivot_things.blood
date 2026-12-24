@@ -1,0 +1,62 @@
+/// Pivot tables and slicers.
+///
+/// They are not here yet. Each function below is called at the right place already, so they only have to be filled in. Kinds of things
+/// from [[PIVOT_THINGS]] on belong here, see `things.blood`. A `None` or `false` says that there is no such member.
+namespace sheet_macros
+
+/// What pivot tables have to remember while macros run: the one whose changes are not applied yet.
+@derive(Copy)
+struct PivotThings {
+    /// Whether changes wait for [[settle_pivot]].
+    is_open: bool = false
+}
+
+/// Members of a range.
+fn pivot_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    if name == "pivottable" || name == "pivotfield" || name == "pivotitem" { fail later("Range", name) }
+    .None
+}
+
+fn put_pivot_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    let _ = m.app.book.ranges.first(range)?
+    false
+}
+
+/// Members of a sheet.
+fn pivot_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    if name == "pivottables" || name == "pivottablewizard" { fail later("Worksheet", name) }
+    .None
+}
+
+fn pivot_workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    if name == "pivotcaches" || name == "refreshall" { fail later("Workbook", name) }
+    .None
+}
+
+/// Members of the kinds of things that belong here.
+fn get_pivot_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    fail no_member()
+}
+
+fn put_pivot_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    fail no_member()
+}
+
+fn pivot_thing_type(t: vba.Thing) -> str { "Object" }
+
+/// Whether a thing is also of another class than [[pivot_thing_type]] says. The class is in lower case.
+fn is_a_pivot_thing(t: vba.Thing, class: str) -> bool { false }
+
+/// Whether two things of the same kind, whose numbers differ, are the same.
+fn is_same_pivot_thing(a: vba.Thing, b: vba.Thing) -> bool { false }
+
+/// Applies the changes of the open pivot table before a member of something else is used. Naming another part of the same or another
+/// pivot table does not count.
+fn leave_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) fails { vba.Fault } {
+    if m.app.pivots.is_open && block_of(t.kind) != 3 { settle_pivot(mut m, ask)? }
+}
+
+/// Applies the changes of the open pivot table at the end of a macro.
+fn settle_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if m.app.pivots.is_open { fail later("PivotTable", "Update") }
+}

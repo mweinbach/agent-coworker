@@ -1,0 +1,104 @@
+/// Macros that want too much, and macros that make no sense. None may trap, and all have to end.
+namespace sheet_macros
+
+/// Runs a macro on the workbook of the fixtures without what is printed, and tells how it ended.
+fn ending(code: str, limits: vba.Limits) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let bytes = fixture_book()?
+    let clock: u64 = 0
+    let done = try code_of(modules_with("Sub Main()\nDim i As Long, j As Long, r As Range, c As New Collection, s As String, v\n$code\nEnd Sub")).run(move bytes, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => { clock += 1; .Count(clock) }
+        .Message(message) => .Button(.Some(message.default))
+        .Question(question) => .Text(.Some(question.default.clone()))
+        .Exchange(_, _) => .Text(.None)
+        _ => .Done
+    } }, limits, 7)
+    match done { .Ok(out) => "fine with ${out.ops.len()}", .Err(fault) => if fault.kind == .Limit { "limit: ${fault.text}" } else { fault.text } }
+}
+
+const FEW: vba.Limits = vba.Limits { steps: 100_000, milliseconds: 60_000 }
+
+const SOME: vba.Limits = vba.Limits { steps: 3_000_000, milliseconds: 60_000 }
+
+/// The macros that end in another way than expected.
+fn wrong_endings(limits: vba.Limits, list: [(str, str)]) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let out = ""
+    for (code, wanted) in list {
+        let own = clipped(ending(code, limits)?)
+        if own != wanted { out.push("$code\n    $own\n") }
+    }
+    out
+}
+
+test "macros that never end are stopped" {
+    provide { std.sys.Host } {
+        assert wrong_endings(FEW, [
+            ("Do: Range(\"A1\").Value = 1: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Range(\"A1\").Font.Bold = Not Range(\"A1\").Font.Bold: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Rows(3).Insert: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Set r = Range(\"A1:B2\").Offset(1): Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: c.Add Range(\"A1:B2\"): Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Sheets.Add: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Names.Add \"name_\" & i, \"=1\": i = i + 1: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Range(\"A1\").Copy Range(\"B9\"): Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: v = Evaluate(\"SUM(A1:C99)\"): Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Application.StatusBar = \"x\" & i: i = i + 1: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: Range(\"A1\").Select: Range(\"B1\").Activate: Loop", "limit: The macro takes too many steps. It may never end.")
+            ("Do: ActiveWorkbook.Styles.Add \"s\" & i: i = i + 1: Loop", "limit: The macro makes too many cell styles.")
+        ])? == ""
+    }
+}
+
+test "macros that want all cells get an answer" {
+    provide { std.sys.Host } {
+        assert wrong_endings(FEW, [
+            ("v = Cells.Value", "The range has too many cells to read at once.")
+            ("Cells.Value = 1", "Too many cells at once. Name the cells that need a value.")
+            ("Cells.Formula = \"=A1\"", "Too many cells at once. Name the cells that need a formula.")
+            ("Cells.Font.Bold = True: Debug.Print Range(\"XFD9\").Font.Bold", "fine with 1")
+            ("Cells.Copy Sheets(2).Range(\"A1\")", "fine with 1")
+            ("Cells.Clear: Cells.ClearContents: Cells.ClearFormats", "fine with 2")
+            ("Cells.Replace \"a\", \"b\": Set r = Cells.Find(\"nothing\")", "fine with 1")
+            ("Cells.Insert", "A1 would be pushed off the sheet.")
+            ("Cells.Delete", "fine with 1")
+            ("Cells.Merge", "A:XFD has too many cells for one operation. Give the exact range.")
+            ("For Each r In Cells: i = i + 1: Next", "limit: The macro takes too many steps. It may never end.")
+            ("Debug.Print Cells.Count", "Overflow.")
+            ("Debug.Print Cells.CountLarge, Cells.Address, Cells.Rows.Count", "fine with 0")
+            ("Cells.Interior.Color = vbRed: Columns.ColumnWidth = 9: Rows.RowHeight = 12: Cells.EntireColumn.AutoFit", "fine with 4")
+            ("Columns(1).Value = \"x\": Columns(1).FillDown: Range(\"A1\").AutoFill Columns(1)", "Too many cells at once. Name the cells that need a value.")
+            ("Range(\"A1:A1048576\").Formula = \"=ROW()\"", "Too many cells at once. Name the cells that need a formula.")
+            ("v = Range(\"A1:Z99999\").Value: v = Range(\"A1:Z99999\").Formula", "The range has too many cells to read at once.")
+            ("Set r = Cells.SpecialCells(xlCellTypeBlanks): Debug.Print r.Address", "No cells were found.")
+            ("Cells.Borders.LineStyle = xlContinuous", "fine with 1")
+            ("Cells.NumberFormat = \"0.00\": Cells.Style = \"Good\"", "fine with 2")
+            ("Cells.Cut Sheets(2).Range(\"A1\")", "fine with 1")
+            ("Set r = Cells.Precedents", "fine with 0")
+            ("v = Join(WorksheetFunction.Transpose(Columns(1).Value), \"\")", "limit: The macro takes too many steps. It may never end.")
+        ])? == ""
+    }
+}
+
+test "macros that want all memory get an answer" {
+    provide { std.sys.Host } {
+        assert wrong_endings(SOME, [
+            ("s = String(32767, \"x\"): For i = 1 To 100000: Cells(i, 1).Value = s: Next", "limit: The macro uses too much memory.")
+            ("s = String(32768, \"x\"): Cells(1, 1).Value = s", "A cell can hold at most 32767 characters.")
+            ("Range(\"A1:Z4000\").Value = String(32767, \"x\"): v = Range(\"A1:Z4000\").Value", "limit: The macro uses too much memory.")
+            ("Set r = Range(\"A1\"): For i = 1 To 99999: Set r = Union(r, Cells(i * 2, 1)): Next", "limit: The macro takes too many steps. It may never end.")
+            ("Set r = Range(\"A1:A2\"): For i = 1 To 100000: c.Add r.Offset(i, 0): Next: Rows(1).Insert", "fine with 1")
+            ("For i = 1 To 100000: Cells(i, 1).Formula = \"=SUM(A\" & i + 1 & \":A100000)\": Next", "fine with 1")
+            ("For i = 1 To 100000: Cells(1, i).Value = 1: Next", "The range would be outside of the sheet.")
+            ("s = \"A1\": For i = 1 To 20: s = s & \",\" & s: Next: Set r = Range(s)", "\"A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A1,A")
+            ("s = \"1\": For i = 1 To 18: s = s & \"+\" & s: Next: Range(\"A1\").Formula = \"=\" & s", "A cell can hold at most 32767 characters.")
+            ("Range(\"A1\").Formula = \"=\" & String(5000, \"(\") & \"1\" & String(5000, \")\")", "The formula =(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((")
+            ("Range(\"A1\").Formula = \"=REPT(\"\"x\"\",32767)\": Range(\"A1\").Copy Range(\"A2:Z9999\"): Debug.Print Len(Range(\"Z9999\").Value)", "fine with 2")
+            ("Range(\"A1\").Value = Array(): Range(\"A1\").Value = Array(Array(1, 2), 3)", "Type mismatch.")
+            ("Range(\"A1:B2\").Value = c", "Type mismatch.")
+        ])? == ""
+    }
+}
+
+/// The start of a text.
+fn clipped(text: str) -> str { if text.len() > 80 { text[..text.floor_char_boundary(80)].clone() } else { text.clone() } }

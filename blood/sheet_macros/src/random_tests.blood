@@ -1,0 +1,169 @@
+/// Macros of random pieces: none may trap, and the workbook that they see has to be the one that their operations make.
+namespace sheet_macros
+
+const PIECES: [str; 74] = [
+    "Range", "Cells", "Rows", "Columns", "ActiveSheet", "Selection", "Offset", "Resize", "Value", "Formula", "Delete", "Insert", "Copy", "Cut", "Font"
+    "Bold", "Find", "Array", "Text", "Clear", "\"a\"", "\"A1:B2\"", "\"C3\"", "\"B2:C3,E5\"", "\"=A1*2\"", "\"=SUM(C2:C5)\"", "1", "2.5", "-1", "0", "="
+    "(", ")", ",", ".", ":", "&", "+", "*", "Empty", "Nothing", "True", "Null", "xlUp", "xlDown", "xlToLeft", "[A1]", "Worksheets", "Union", "End", "Is"
+    "Not", "Merge", "UnMerge", "AutoFill", "Name", "Replace", "Count", "Address", "Row", "Column", "Select", "Activate", "\n", "Sheets(2)", "NumberFormat"
+    "\"0.00\"", "Interior", "Color", "vbRed", "EntireRow", "CurrentRegion", "UsedRange", "Hidden"
+]
+
+/// Statements that work, on what the workbook of the fixtures has. `#` is a number from 1 to 9.
+const WHOLE: [str; 34] = [
+    "Cells(#, #).Value = #"
+    "Cells(#, #).Value = \"a#\""
+    "Cells(#, #).Value = Empty"
+    "Cells(#, #).Formula = \"=A#+B#\""
+    "Cells(#, #).Formula = \"=SUM(A#:C9)\""
+    "Cells(#, #).FormulaR1C1 = \"=R[-1]C&RC[-1]\""
+    "Range(\"A#:C#\").Value = #"
+    "Range(\"B#:D#\").Formula = \"=$$A1*#\""
+    "Rows(#).Insert"
+    "Rows(#).Resize(#).Insert"
+    "Rows(#).Delete"
+    "Columns(#).Insert"
+    "Columns(#).Delete"
+    "Range(\"A#:B#\").Insert xlDown"
+    "Range(\"B#:C#\").Delete xlUp"
+    "Range(\"B#:C#\").Delete xlToLeft"
+    "Range(\"A#:B#\").Copy Cells(#, #)"
+    "Range(\"A#:B#\").Copy Sheets(2).Cells(#, #)"
+    "Range(\"A#:B#\").Cut Cells(#, #)"
+    "Range(\"A#:B#\").Copy: Cells(#, #).PasteSpecial xlPasteValues"
+    "Range(\"A#:B#\").Copy: Cells(#, #).PasteSpecial xlPasteFormats"
+    "Range(\"A#:C#\").Font.Bold = True"
+    "Range(\"B#:D#\").Interior.Color = vbRed"
+    "Range(\"A#:B#\").Borders.LineStyle = xlContinuous"
+    "Cells(#, #).NumberFormat = \"0.0#\""
+    "Rows(#).Font.Italic = True"
+    "Range(\"A#:B#\").Merge"
+    "Cells.UnMerge"
+    "Range(\"A#:B#\").ClearContents"
+    "Range(\"A#:B#\").Clear"
+    "Rows(#).Hidden = True: Columns(#).ColumnWidth = #: Rows(#).RowHeight = 2#"
+    "Range(\"A1:C9\").Replace \"#\", \"#\""
+    "Range(\"A#:A9\").FillDown: Range(\"B#\").AutoFill Range(\"B#:B9\")"
+    "Sheets(2).Cells(#, #).Formula = \"=Data!B#\": Sheets(\"Data\").Name = \"New#\": Sheets(1).Name = \"Data\""
+]
+
+@derive(Copy)
+struct Dice { seed: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, limit: u64) -> u64 {
+    d.seed = d.seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (d.seed >> 33) % limit
+}
+
+/// A statement with its numbers.
+fn Dice.statement(mut d: Dice) -> str {
+    let out = ""
+    for c in WHOLE[d.next(WHOLE.len)].chars() { if c == '#' { out.push("${d.next(9) + 1}") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// The parts of a look that are not as usual.
+fn look_text(style: sheet_model.Style) -> str {
+    let out: Vec<str> = []
+    if style.font.bold { out.push("bold") }
+    if style.font.italic { out.push("italic") }
+    if style.fill is .Some(fill) { out.push(std.text.show(fill)) }
+    if style.borders != (sheet_model.Borders {}) { out.push(std.text.show(style.borders)) }
+    if style.number_format != "General" { out.push(style.number_format.clone()) }
+    std.text.join(out, " ")
+}
+
+/// What there is in a workbook, by its places. Where no cell is, the look of the row or the column counts.
+fn state_of(book: sheet_model.Workbook) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let looks: Vec<str> = []
+    for own in book.styles { looks.push(look_text(own)) }
+    for sheet in book.sheets {
+        for row in 0u32..24 {
+            for col in 0u32..16 {
+                let text = ""
+                if sheet.rows.cell(row, col) is .Some(cell) {
+                    if sheet.rows.formula(cell) is .Some(f) { text.push("=$f ") }
+                    if !cell.is_empty() { text.push(std.text.show(sheet.rows.value(cell))) }
+                }
+                text.push(looks[sheet.style_at(row, col).to_u64()])
+                if !text.is_empty() { out.insert("${sheet.name}!${sheet_model.cell_name(row, col)}", text) }
+            }
+        }
+        for place in sheet.rows.iter() { if sheet.rows.row(place).hidden { out.insert("${sheet.name}!${place.number + 1}", "hidden") } }
+        for area in sheet.merges { out.insert("${sheet.name}!$area merged", "") }
+        for col in 0u32..16 { out.insert("${sheet.name}!${sheet_model.col_name(col)} wide", "${sheet.column_points(col)}") }
+    }
+    out
+}
+
+/// The cells of a workbook whose values depend on when they were calculated: those in and after a circle keep what they had.
+fn cells_in_circles(book: sheet_model.Workbook) -> Vec<str> {
+    let copy = book.clone()
+    let out: Vec<str> = []
+    let formulas = sheet_formulas.Formulas.new()
+    for own in sheet_formulas.recalculate_all(mut copy, sheet_formulas.Moment { now: 46_000.5 }, mut formulas).kept {
+        out.push("${book.sheets[own.key.sheet.to_u64()].name}!${sheet_model.cell_name(own.key.row, own.key.col)}")
+    }
+    out
+}
+
+fn first_difference(a: std.BTreeMap<str, str>, b: std.BTreeMap<str, str>, unsure: Vec<str>) -> str {
+    for (key, text) in a.entries_cloned() {
+        if unsure.contains(key) { continue }
+        let other = b.get_cloned(key) ?? "nothing"
+        if other != text { return "$key: $text, but $other" }
+    }
+    for (key, text) in b.entries_cloned() { if !a.contains(key) && !unsure.contains(key) { return "$key: nothing, but $text" } }
+    ""
+}
+
+/// Runs a macro, and tells what differs between what it saw at the end and what its operations make.
+fn difference_of(bytes: Vec<u8>, code: str) -> str fails { sheet_edit.Error, vba.Fault } {
+    let program = code_of(modules_with("Sub Main()\nOn Error Resume Next\n$code\nEnd Sub"))
+    let heard = Heard {}
+    let ask_limits = vba.Limits { steps: 300_000, milliseconds: 60_000 }
+    let m = program.start(bytes.clone(), "Test.xlsm", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, ask_limits, 7)?
+    vba.begin(mut m) { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }?
+    let work = try { let _ = run_task(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, program.macros, .Run("Main"))? }
+    vba.finish(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move work)?
+    m.app.book.calculate()
+    let seen = state_of(m.app.book.editor.book)
+    let ops = m.app.book.finish({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) })?
+    let kept = state_of(m.app.book.editor.book)
+    let unsure = cells_in_circles(m.app.book.editor.book)
+    if ops.is_empty() { return first_difference(seen, kept, unsure) }
+    let saved = with_ops(bytes.clone(), json_list(ops))?
+    let again = state_of(sheet_edit.Editor.open(move saved, 46_000.5, office_files.Progress.new())?.book)
+    let first = first_difference(seen, again, unsure)
+    if !first.is_empty() { return "draft and file: $first" }
+    let second = first_difference(kept, again, unsure)
+    if second.is_empty() { "" } else { "editor and file: $second" }
+}
+
+test "macros of random statements see what their operations make" {
+    provide { std.sys.Host } {
+        let bytes = fixture_book()?
+        let dice = Dice { seed: 5 }
+        let wrong = ""
+        for round in 0..300 {
+            let list: Vec<str> = []
+            for _ in 0..2 + dice.next(6) { list.push(dice.statement()) }
+            if round % 3 == 0 {
+                // A piece in the wrong place.
+                let at = dice.next(list.len())
+                let words = list[at].split(" ")
+                words[dice.next(words.len())] = PIECES[dice.next(PIECES.len)].clone()
+                list[at] = std.text.join(words, " ")
+            }
+            let code = std.text.join(list, "\n")
+            let found = difference_of(bytes, code) catch {
+                vba.Fault { kind, text, .. } => if kind == .Limit || kind == .Invalid { "" } else { text.clone() }
+                sheet_edit.Error { message } => message.clone()
+            }
+            if !found.is_empty() { wrong.push("$found\n$code\n\n") }
+        }
+        assert wrong == ""
+    }
+}

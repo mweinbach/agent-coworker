@@ -1,0 +1,215 @@
+/// The cells that ranges of macros mean.
+///
+/// A range can have several areas, and all of them move when rows or columns are added or removed before them, also those of
+/// ranges in variables. So a [[vba.Thing]] has only the place of its cells in [[Ranges]], and everything that needs cells, such as
+/// the font of a range, has the same place.
+///
+/// A place counts who holds it: every object of the macro, and the workbook for what is selected or copied. When nobody holds it
+/// any more it is used again for other cells. It has a number that changes each time, so that something old never means the
+/// new cells by mistake.
+namespace sheet_macros
+
+/// How a range counts and what it gives one by one.
+@derive(Copy, Eq, Show)
+enum By { Cells, Rows, Columns }
+
+/// A range that is held by an object, or by something else that called [[Ranges.hold]].
+@derive(Copy, Eq, Show)
+struct Range { slot: u32, turn: u32 }
+
+struct RangeSlot {
+    /// The number of the sheet.
+    sheet: u32 = 0
+    by: By = .Cells
+    turn: u32 = 0
+    holders: u32 = 0
+    /// How many areas there are. None when all cells were deleted.
+    count: u32 = 0
+    first: sheet_model.Area = sheet_model.Area {}
+    more: Vec<sheet_model.Area> = []
+}
+
+/// The most bytes that the ranges of a macro may use.
+const MAX_RANGE_BYTES: u64 = 64_000_000
+const SLOT_BYTES: u64 = 80
+const AREA_BYTES: u64 = 16
+
+@derive(Default)
+struct Ranges {
+    slots: Vec<RangeSlot> = []
+    free: Vec<u32> = []
+    /// Ranges that were added since the work of the outermost member began. Those that nobody holds in the end go again.
+    fresh: Vec<Range> = []
+    /// Areas after the first ones, of all slots.
+    more: u64 = 0
+}
+
+fn Ranges.bytes(r: Ranges) -> u64 { r.slots.len() * SLOT_BYTES + r.more * AREA_BYTES }
+
+/// Puts cells in a free place that nobody holds yet. It is taken back by [[Ranges.sweep]] unless somebody holds it.
+fn Ranges.add(mut r: Ranges, sheet: u32, areas: [sheet_model.Area], by: By) -> Range fails { vba.Fault } {
+    if areas.len == 1 { return r.add_one(sheet, areas[0], by)? }
+    if areas.len == 0 { fail lost_cells() }
+    let out = r.add_one(sheet, areas[0], by)?
+    if r.bytes() + areas.len * AREA_BYTES > MAX_RANGE_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+    let at = out.slot.to_u64()
+    for i in 1..areas.len { r.slots[at].more.push(areas[i]) }
+    r.slots[at].count = areas.len.to_u32()
+    r.more += areas.len - 1
+    out
+}
+
+fn Ranges.add_one(mut r: Ranges, sheet: u32, area: sheet_model.Area, by: By) -> Range fails { vba.Fault } {
+    let at: u32 = 0
+    if r.free.is_empty() {
+        if r.bytes() + SLOT_BYTES > MAX_RANGE_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+        at = r.slots.len().to_u32()
+        r.slots.push(RangeSlot {})
+    } else {
+        at = r.free.pop() catch { NotFound { .. } => 0 }
+    }
+    let i = at.to_u64()
+    r.slots[i].sheet = sheet
+    r.slots[i].by = by
+    r.slots[i].count = 1
+    r.slots[i].first = area
+    let out = Range { slot: at, turn: r.slots[i].turn }
+    r.fresh.push(out)
+    out
+}
+
+/// Takes back the ranges that were added after the first `from` ones, and that nobody holds.
+fn Ranges.sweep(mut r: Ranges, from: u64) {
+    for i in from..r.fresh.len() {
+        let own = r.fresh[i]
+        if r.is_alive(own) && r.slots[own.slot.to_u64()].holders == 0 { r.let_go(own) }
+    }
+    if from < r.fresh.len() { r.fresh.truncate(from) }
+}
+
+@inline
+fn Ranges.is_alive(r: Ranges, range: Range) -> bool {
+    let at = range.slot.to_u64()
+    at < r.slots.len() && r.slots[at].turn == range.turn
+}
+
+fn Ranges.hold(mut r: Ranges, range: Range) { if r.is_alive(range) { r.slots[range.slot.to_u64()].holders += 1 } }
+
+/// Says that one that held a range does not need it any more.
+fn Ranges.let_go(mut r: Ranges, range: Range) {
+    if !r.is_alive(range) { return }
+    let at = range.slot.to_u64()
+    if r.slots[at].holders > 1 {
+        r.slots[at].holders -= 1
+        return
+    }
+    r.more -= r.slots[at].more.len()
+    let turn = if r.slots[at].turn == std.u32.MAX { 0 } else { r.slots[at].turn + 1 }
+    r.slots[at] = RangeSlot { turn }
+    r.free.push(range.slot)
+}
+
+fn lost_cells() -> vba.Fault { vba.Fault.with(424, "The cells of the range were deleted.") }
+
+/// The number of the sheet of a range.
+fn Ranges.sheet(r: Ranges, range: Range) -> u32 fails { vba.Fault } {
+    if !r.is_alive(range) { fail lost_cells() }
+    r.slots[range.slot.to_u64()].sheet
+}
+
+fn Ranges.by(r: Ranges, range: Range) -> By { if r.is_alive(range) { r.slots[range.slot.to_u64()].by } else { .Cells } }
+
+/// The first area. A range whose cells were all deleted has none.
+fn Ranges.first(r: Ranges, range: Range) -> sheet_model.Area fails { vba.Fault } {
+    if !r.is_alive(range) { fail lost_cells() }
+    let at = range.slot.to_u64()
+    if r.slots[at].count == 0 { fail lost_cells() }
+    r.slots[at].first
+}
+
+/// How many areas there are, which is never 0.
+fn Ranges.count(r: Ranges, range: Range) -> u64 fails { vba.Fault } {
+    let _ = r.first(range)?
+    r.slots[range.slot.to_u64()].count.to_u64()
+}
+
+/// How many cells, rows, or columns there are in all areas.
+fn Ranges.size(r: Ranges, range: Range) -> u64 fails { vba.Fault } {
+    let by = r.by(range)
+    let out = units(r.first(range)?, by)
+    for area in r.slots[range.slot.to_u64()].more { out += units(area, by) }
+    out
+}
+
+fn units(area: sheet_model.Area, by: By) -> u64 {
+    match by { .Cells => area.cells(), .Rows => area.rows().to_u64(), .Columns => area.cols().to_u64() }
+}
+
+/// One of the areas of a range that has as many.
+fn Ranges.area_at(r: Ranges, range: Range, at: u64) -> sheet_model.Area {
+    let slot = range.slot.to_u64()
+    if at == 0 { r.slots[slot].first } else { r.slots[slot].more[at - 1] }
+}
+
+fn Ranges.all(r: Ranges, range: Range) -> Vec<sheet_model.Area> fails { vba.Fault } {
+    let out = [r.first(range)?]
+    for area in r.slots[range.slot.to_u64()].more { out.push(area) }
+    out
+}
+
+/// The areas as they are, also when there are none.
+fn Ranges.areas(r: Ranges, range: Range) -> Vec<sheet_model.Area> { r.all(range) catch { vba.Fault { .. } => [] } }
+
+/// Forgets who holds what. Everything that is still needed has to be held again before [[Ranges.free_unheld]].
+fn Ranges.let_go_all(mut r: Ranges) { for slot in mut r.slots { slot.holders = 0 } }
+
+fn Ranges.free_unheld(mut r: Ranges) {
+    r.fresh.clear()
+    r.free.clear()
+    for i in 0..r.slots.len() {
+        if r.slots[i].holders > 0 { continue }
+        r.more -= r.slots[i].more.len()
+        let turn = if r.slots[i].turn == std.u32.MAX { 0 } else { r.slots[i].turn + 1 }
+        r.slots[i] = RangeSlot { turn }
+        r.free.push(i.to_u32())
+    }
+}
+
+/// Lets all ranges of a sheet follow rows or columns that were added or removed.
+fn Ranges.shift(mut r: Ranges, sheet: u32, shift: sheet_formulas.Shift) {
+    for slot in mut r.slots {
+        if slot.sheet != sheet || slot.count == 0 { continue }
+        if slot.more.is_empty() {
+            match shift.area(slot.first) { .Some(area) => { slot.first = area }, .None => { slot.count = 0 } }
+            continue
+        }
+        let new: Vec<sheet_model.Area> = []
+        if shift.area(slot.first) is .Some(area) { new.push(area) }
+        for own in slot.more { if shift.area(own) is .Some(area) { new.push(area) } }
+        r.more -= slot.more.len()
+        slot.more.clear()
+        slot.count = new.len().to_u32()
+        for i in 0..new.len() { if i == 0 { slot.first = new[0] } else { slot.more.push(new[i]) } }
+        r.more += slot.more.len()
+    }
+}
+
+/// Texts and lists that things name by a number, such as the name of a style. Each is kept once, for as long as the workbook is
+/// open, so there are never more than a macro can name.
+struct Words { places: std.BTreeMap<str, u32>, list: Vec<str>, bytes: u64 = 0 }
+
+const MAX_WORD_BYTES: u64 = 32_000_000
+
+fn Words.new() -> Words { Words { places: std.BTreeMap.new(), list: [] } }
+
+fn Words.add(mut w: Words, text: str) -> u32 fails { vba.Fault } {
+    if w.places.get_cloned(text) is .Some(at) { return at }
+    w.bytes += text.len() * 2 + 64
+    if w.bytes > MAX_WORD_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+    let at = w.list.len().to_u32()
+    w.places.insert(text.clone(), at)
+    w.list.push(text.clone())
+    at
+}
+
+fn Words.get(w: Words, at: u32) -> str { w.list.get_cloned(at.to_u64()) ?? "" }

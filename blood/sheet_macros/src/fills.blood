@@ -1,0 +1,254 @@
+/// Fills with a pattern or with colors that run into each other, and the colors of the theme.
+namespace sheet_macros
+
+const LINEAR: i32 = 4000
+const RECTANGULAR: i32 = 4001
+const MAX_STOPS: u64 = 10
+const NO_GRADIENT: str = "The cells have no gradient. Set Interior.Pattern to xlPatternLinearGradient first."
+
+struct PatternName { number: i32, name: str }
+
+/// The patterns by their number in Excel.
+const PATTERNS: [PatternName; 17] = [
+    PatternName { number: -4124, name: "gray125" }
+    PatternName { number: -4125, name: "mediumGray" }
+    PatternName { number: -4126, name: "darkGray" }
+    PatternName { number: 17, name: "gray125" }
+    PatternName { number: 18, name: "gray0625" }
+    PatternName { number: -4128, name: "darkHorizontal" }
+    PatternName { number: -4166, name: "darkVertical" }
+    PatternName { number: -4121, name: "darkDown" }
+    PatternName { number: -4162, name: "darkUp" }
+    PatternName { number: 9, name: "darkGrid" }
+    PatternName { number: 10, name: "darkTrellis" }
+    PatternName { number: 11, name: "lightHorizontal" }
+    PatternName { number: 12, name: "lightVertical" }
+    PatternName { number: 13, name: "lightDown" }
+    PatternName { number: 14, name: "lightUp" }
+    PatternName { number: 15, name: "lightGrid" }
+    PatternName { number: 16, name: "lightTrellis" }
+]
+
+/// The colors of the theme by their number in the list of a theme.
+const SCHEME: [u32; 12] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11]
+
+@derive(Copy)
+struct ColorStop { at: f64, color: drawing.Color }
+
+/// The fill that a macro puts together part by part.
+struct OpenFill {
+    sheet: u32
+    areas: Vec<sheet_model.Area>
+    pattern: Option<str> = .None
+    /// The color of the lines or dots, and the one behind them.
+    lines: Option<str> = .None
+    back: Option<str> = .None
+    is_gradient: bool = false
+    angle: f64 = 0.0
+    stops: Vec<ColorStop> = []
+}
+
+/// The keys of the "format" operation for what is known so far, or none while colors are missing.
+fn OpenFill.look(o: OpenFill) -> Option<std.json.Value> {
+    let fields = std.json.object()
+    if !o.is_gradient {
+        let .Some(pattern) = o.pattern else { return .None }
+        fields.push("pattern", json_text(pattern))
+        fields.push("pattern_color", json_text(o.lines ?? "#000000"))
+        if o.back is .Some(back) { fields.push("fill", json_text(back)) }
+        return .Some(fields.finish())
+    }
+    if o.stops.len() < 2 { return .None }
+    let stops = o.stops.clone()
+    stops.sort_by() { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let colors: Vec<std.json.Value> = []
+    for stop in stops { colors.push(json_text(hex_text(stop.color))) }
+    let gradient = std.json.object()
+    gradient.push("angle", std.json.Value.from_f64(o.angle))
+    gradient.push("colors", json_list(move colors))
+    fields.push("gradient", gradient.finish())
+    .Some(fields.finish())
+}
+
+/// The unfinished fill of a range, unless the macro went on to other cells.
+fn open_fill_of(m: vba.Machine<Excel>, range: Range) -> Option<OpenFill> fails { vba.Fault } {
+    let areas = m.app.book.ranges.all(range)?
+    let .Some(open) = m.app.open_fill else { return .None }
+    if open.sheet == m.app.book.ranges.sheet(range)? && open.areas == areas { .Some(open.clone()) } else { .None }
+}
+
+fn keep_fill(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, move open: OpenFill) fails { vba.Fault } {
+    if open.look() is .Some(look) { looks(mut m, ask, range, look)? }
+    m.app.open_fill = .Some(open)
+}
+
+/// Takes over what a member of Interior says about a pattern or a gradient. False when it is about a plain color.
+fn pattern_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    if name == "pattern" { return start_pattern(mut m, ask, range, vba.to_long(m.heap, value)?)? }
+    let is_lines = name.starts_with("pattern")
+    // Without a pattern the color of its lines has no effect.
+    let .Some(found) = open_fill_of(m, range)? else { return is_lines }
+    let open = found
+    let old = if is_lines { open.lines.clone() } else { open.back.clone() }
+    let color = match if is_lines { name[7..name.len()] } else { name } {
+        "color" => color_text(m.heap, value)?
+        "colorindex" => indexed(vba.to_long(m.heap, value)?)?
+        "themecolor" => theme_color(mut m, ask, value)?
+        "tintandshade" => {
+            let amount = vba.to_double(m.heap, value)?
+            let .Some(text) = old else { return true }
+            let .Some(own) = drawing.Color.from_hex(text) else { return true }
+            if amount == 0.0 { return true }
+            hex_text(tint(own, amount))
+        }
+        _ => { return false }
+    }
+    let new: Option<str> = if color == "none" { .None } else { .Some(color) }
+    if is_lines { open.lines = new } else { open.back = new }
+    keep_fill(mut m, ask, range, move open)?
+    true
+}
+
+fn start_pattern(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, number: i32) -> bool fails { vba.Fault } {
+    let pattern: Option<str> = .None
+    for p in PATTERNS { if p.number == number && pattern.is_none() { pattern = .Some(p.name.clone()) } }
+    let is_gradient = number == LINEAR || number == RECTANGULAR
+    if number == RECTANGULAR { vba.note(mut m, "Colors that spread from the middle of cells run from side to side instead.") }
+    if pattern.is_none() && !is_gradient {
+        m.app.open_fill = .None
+        if number == NONE || number == 1 || number == AUTOMATIC { return false }
+        fail vba.Fault.new(5)
+    }
+    // The color of the cells so far stays behind the lines.
+    let old = interior_get(mut m, ask, range, "color")?
+    let index = interior_get(mut m, ask, range, "colorindex")?
+    let has_fill = if index is .Long(v) { v != NONE } else { true }
+    let back: Option<str> = if has_fill && old is .Long(_) { .Some(color_text(m.heap, old)?) } else { .None }
+    let areas = m.app.book.ranges.all(range)?
+    let open = OpenFill { sheet: m.app.book.ranges.sheet(range)?, areas, pattern, back, is_gradient }
+    keep_fill(mut m, ask, range, move open)?
+    true
+}
+
+fn has_gradient(m: vba.Machine<Excel>, range: Range) -> bool fails { vba.Fault } { gradient_of(m, range)?.is_some() }
+
+fn gradient_of(m: vba.Machine<Excel>, range: Range) -> Option<OpenFill> fails { vba.Fault } {
+    if open_fill_of(m, range)? is .Some(open) { if open.is_gradient { return .Some(open.clone()) } }
+    let first = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    let style = m.app.book.editor.book.sheets[index].style_at(first.top, first.left)
+    let .Some(fill) = m.app.book.editor.book.style(style).fill else { return .None }
+    let .Gradient { degrees, stops } = fill else { return .None }
+    let own: Vec<ColorStop> = []
+    for stop in stops { own.push(ColorStop { at: stop.at, color: stop.color }) }
+    .Some(OpenFill { sheet: m.app.book.ranges.sheet(range)?, areas: m.app.book.ranges.all(range)?, is_gradient: true, angle: degrees, stops: own })
+}
+
+fn known_gradient(m: vba.Machine<Excel>, range: Range) -> OpenFill fails { vba.Fault } {
+    gradient_of(m, range)? ?? fail vba.Fault.application(NO_GRADIENT)
+}
+
+fn gradient_get(mut m: vba.Machine<Excel>, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    let open = known_gradient(m, range)?
+    match name {
+        "degree" => .Double(open.angle)
+        "colorstops" => new_object(mut m, range_thing(STOPS, range, 0))
+        _ => { fail no_member() }
+    }
+}
+
+fn gradient_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) fails { vba.Fault } {
+    let open = known_gradient(m, range)?
+    match name {
+        "degree" => {
+            open.angle = std.f64.rem_euclid(number_of(mut m, ask, value)?, 360.0)
+            keep_fill(mut m, ask, range, move open)?
+        }
+        // The place that a spreading gradient starts from.
+        "rectangleleft" | "rectangleright" | "rectangletop" | "rectanglebottom" => {}
+        _ => { fail no_member() }
+    }
+}
+
+fn stops_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let open = known_gradient(m, range)?
+    match name {
+        "count" => .Long(open.stops.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = place_of(long_of(mut m, ask, given[0], 1)?, open.stops.len())?
+            new_object(mut m, range_thing(STOP, range, at))
+        }
+        "clear" => {
+            open.stops.clear()
+            keep_fill(mut m, ask, range, move open)?
+            .Empty
+        }
+        "add" => {
+            let given = args.bind(["position"])?
+            let position = number_of(mut m, ask, given[0])?
+            if !(position >= 0.0 && position <= 1.0) || open.stops.len() >= MAX_STOPS {
+                fail vba.Fault.application("A gradient has up to $MAX_STOPS colors at places from 0 to 1.")
+            }
+            let at = open.stops.len()
+            open.stops.push(ColorStop { at: position, color: WHITE })
+            keep_fill(mut m, ask, range, move open)?
+            new_object(mut m, range_thing(STOP, range, at))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn no_stop() -> vba.Fault { vba.Fault.with(424, "The color was deleted.") }
+
+fn stop_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, at: u64, name: str) -> vba.Value fails { vba.Fault } {
+    let open = known_gradient(m, range)?
+    if at >= open.stops.len() { fail no_stop() }
+    match name {
+        "color" => color_number(open.stops[at].color)
+        "position" => .Double(open.stops[at].at)
+        "tintandshade" => .Double(0.0)
+        "delete" => {
+            let _ = open.stops.remove(at) catch { NotFound { .. } => fail no_stop() }
+            keep_fill(mut m, ask, range, move open)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn stop_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, at: u64, name: str, given: vba.Value) fails { vba.Fault } {
+    let open = known_gradient(m, range)?
+    let value = vba.plain(mut m, ask, given)?
+    if at >= open.stops.len() { fail no_stop() }
+    match name {
+        "color" => open.stops[at].color = color_of(m.heap, value)?
+        "themecolor" => open.stops[at].color = drawing.Color.from_hex(theme_color(mut m, ask, value)?) ?? BLACK
+        "tintandshade" => open.stops[at].color = tint(open.stops[at].color, vba.to_double(m.heap, value)?)
+        "position" => open.stops[at].at = std.f64.clamp(vba.to_double(m.heap, value)?, 0.0, 1.0)
+        _ => { fail no_member() }
+    }
+    keep_fill(mut m, ask, range, move open)?
+}
+
+/// Workbook.Theme and its colors.
+fn theme_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "themecolorscheme" => new_object(mut m, thing(THEME))
+        "count" => .Long(SCHEME.len().to_i32())
+        "" | "item" | "colors" => {
+            let given = args.bind(["index"])?
+            let at = place_of(long_of(mut m, ask, given[0], 1)?, SCHEME.len())?
+            new_object(mut m, vba.Thing { kind: THEME_COLOR, id: SCHEME[at] })
+        }
+        "load" | "save" => { fail vba.refuse(mut m, "use other files (ThemeColorScheme.$name)") }
+        _ => { fail no_member() }
+    }
+}
+
+fn theme_color_get(m: vba.Machine<Excel>, at: u32, name: str) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" | "rgb" => color_number(m.app.book.editor.book.theme.colors[at.to_u64()])
+        _ => { fail no_member() }
+    }
+}

@@ -1,5 +1,5 @@
 /// Metafiles of Windows (EMF and WMF), which older Office files hold for charts, formulas and drawings. Their records are
-/// played into drawing steps. EMF+ is skipped: most files that have it repeat the picture in plain EMF.
+/// played into drawing steps. The records of EMF+ are only played when a file has no plain ones that say the same.
 namespace drawing_pictures
 
 const MAX_RECORDS: u64 = 200_000
@@ -81,6 +81,13 @@ struct LogFont {
     strike: bool = false
     /// In degrees, counterclockwise.
     angle: f64 = 0.0
+    /// What bytes of text mean, as a page of `code_pages`.
+    page: u16 = code_pages.WESTERN
+}
+
+/// Text in single bytes, or in one and two for Chinese, Japanese and Korean.
+fn text_of_page(bytes: [u8], page: u16) -> str {
+    if page == code_pages.WESTERN { windows_text(bytes) } else { code_pages.decode_page(bytes, page) }
 }
 
 /// Reads a `LOGFONT` with numbers of 32 bits (EMF) or 16 bits (WMF).
@@ -88,6 +95,7 @@ fn LogFont.read(data: [u8], width: Width) -> Option<LogFont> {
     let numbers = if width == .Long { (le_i32(data, 0)?, le_i32(data, 8)?, le_i32(data, 16)?) } else { (le_i16(data, 0)?, le_i16(data, 4)?, le_i16(data, 8)?) }
     let flags: u64 = if width == .Long { 20 } else { 10 }
     let name = rest(data, flags + 8)?
+    let page = code_pages.page_of_charset(byte_at(data, flags + 3)?.to_u8()) ?? code_pages.WESTERN
     let family = if width == .Long {
         let units: Vec<u32> = []
         for i in 0..32 {
@@ -99,8 +107,10 @@ fn LogFont.read(data: [u8], width: Width) -> Option<LogFont> {
     } else {
         let end: u64 = 0
         while end < 32 && end < name.len && name[end] != 0 { end += 1 }
-        windows_text(name[0..end])
+        text_of_page(name[0..end], if page == code_pages.SYMBOLS { code_pages.WESTERN } else { page })
     }
+    // Some fonts say that they have symbols, but their letters are letters.
+    if page == code_pages.SYMBOLS && !drawing_raster.is_symbol_family(family) { page = code_pages.WESTERN }
     .Some(LogFont {
         family
         height: numbers.0
@@ -108,6 +118,7 @@ fn LogFont.read(data: [u8], width: Width) -> Option<LogFont> {
         emphasis: drawing_fonts.Emphasis { bold: numbers.2 >= 600.0, italic: byte_at(data, flags)? != 0 }
         underline: byte_at(data, flags + 1)? != 0
         strike: byte_at(data, flags + 2)? != 0
+        page
     })
 }
 
@@ -115,6 +126,7 @@ enum Object {
     Pen(Pen)
     Brush(Brush)
     Font(LogFont)
+    Region(Draft)
     /// Takes a place, but nothing is drawn with it, such as a palette.
     Other
 }
@@ -134,6 +146,10 @@ struct State {
     opaque: bool = true
     align: u64 = 0
     even_odd: bool = true
+    /// Whether arcs go clockwise.
+    clockwise: bool = false
+    /// Whether nothing at all is drawn, which a file can ask for.
+    hidden: bool = false
     position: drawing.Point = drawing.Point {}
     /// Places in [[Player.clip_paths]], so that a saved state stays small.
     clips: Vec<u64> = []
@@ -163,7 +179,11 @@ struct Player {
     /// The points of clips that were copied into groups.
     clip_points: u64 = 0
     pixels: u64 = 0
+    /// The pixels of pictures that there was no room for.
+    wasted: u64 = 0
     mask: Option<Mask> = .None
+    /// The characters of glyphs for each face that was asked for them.
+    letters: std.BTreeMap<u64, std.BTreeMap<u32, u32>> = std.BTreeMap.new<u64, std.BTreeMap<u32, u32>>()
 }
 
 /// From units of the file to points.
@@ -266,7 +286,7 @@ fn Player.select(mut p: Player, index: u64) {
             .Pen(pen) => p.state.pen = pen.clone()
             .Brush(brush) => p.state.brush = brush
             .Font(font) => p.state.font = font.clone()
-            .Other => {}
+            .Region(_) | .Other => {}
         }
     }
 }
@@ -299,8 +319,16 @@ fn Player.read_bitmap(mut p: Player, header: [u8], pixels: [u8], alpha: Alpha) -
         if !p.has_room(n) { return .None }
         return if alpha == .Used { bitmap_with_alpha(header, pixels) } else { bitmap(header, pixels) }
     }
-    let picture = bitmap(header, pixels)?
-    if p.has_room(picture.width * picture.height) { .Some(picture) } else { .None }
+    p.kept_if_room(if p.wasted < MAX_FILE_PIXELS { bitmap(header, pixels) } else { .None })
+}
+
+/// A PNG or JPEG only says while it's decoded how large it is. After too many that had no room, no more are tried.
+fn Player.kept_if_room(mut p: Player, move picture: Option<drawing.Picture>) -> Option<drawing.Picture> {
+    let found = move picture?
+    let pixels = found.width * found.height
+    if p.has_room(pixels) { return .Some(found) }
+    p.wasted += pixels
+    .None
 }
 
 fn Player.packed_bitmap(mut p: Player, data: [u8]) -> Option<drawing.Picture> {
@@ -357,7 +385,7 @@ fn Player.draw(mut p: Player, move draft: Draft, parts: Parts, mut pictures: dra
 fn Player.paint(mut p: Player, move path: drawing.Path, parts: Parts, mut pictures: drawing.Pictures) {
     let fill: Option<drawing.Fill> = if parts.fill { p.fill(mut pictures) } else { .None }
     let stroke: Option<drawing.Stroke> = if parts.line { p.stroke() } else { .None }
-    if fill.is_none() && stroke.is_none() { return }
+    if (fill.is_none() && stroke.is_none()) || p.state.hidden { return }
     p.push(mut pictures, .Path(drawing.PathOp { path, fill, even_odd: p.state.even_odd, stroke }))
 }
 
@@ -449,35 +477,67 @@ enum ArcShape { Open, Chord, Pie }
 @derive(Copy)
 struct ArcEnds { from: drawing.Point, to: drawing.Point }
 
-/// An arc in a box, counterclockwise on the screen.
-fn Player.arc(mut p: Player, s: Sides, ends: ArcEnds, shape: ArcShape, mut pictures: drawing.Pictures) {
-    let (cx, cy) = ((s.l + s.r) / 2.0, (s.t + s.b) / 2.0)
+/// Part of an ellipse, by its middle, radii and angles. These count clockwise on the screen, in radians.
+@derive(Copy)
+struct Bow { center: drawing.Point, rx: f64, ry: f64, start: f64, sweep: f64 }
+
+/// An arc in a box, counterclockwise on the screen unless the file says otherwise. None for a box without an area.
+fn bow_in(s: Sides, ends: ArcEnds, clockwise: bool) -> Option<Bow> {
+    let center = drawing.Point.at((s.l + s.r) / 2.0, (s.t + s.b) / 2.0)
     let (rx, ry) = (std.f64.abs(s.r - s.l) / 2.0, std.f64.abs(s.b - s.t) / 2.0)
-    if rx <= 0.0 || ry <= 0.0 { return }
-    let start = std.f64.atan2((ends.from.y - cy) / ry, (ends.from.x - cx) / rx)
-    let sweep = std.f64.atan2((ends.to.y - cy) / ry, (ends.to.x - cx) / rx) - start
-    if sweep >= -0.0001 { sweep -= std.f64.TAU }
-    let step = sweep / 8.0
+    if rx <= 0.0 || ry <= 0.0 { return .None }
+    let start = std.f64.atan2((ends.from.y - center.y) / ry, (ends.from.x - center.x) / rx)
+    let sweep = std.f64.atan2((ends.to.y - center.y) / ry, (ends.to.x - center.x) / rx) - start
+    if clockwise {
+        if sweep <= 0.0001 { sweep += std.f64.TAU }
+    } else if sweep >= -0.0001 {
+        sweep -= std.f64.TAU
+    }
+    .Some(Bow { center, rx, ry, start, sweep })
+}
+
+fn Bow.at(b: Bow, angle: f64) -> drawing.Point { drawing.Point.at(b.center.x + b.rx * std.f64.cos(angle), b.center.y + b.ry * std.f64.sin(angle)) }
+
+/// The curves of a bow, three points for each.
+fn Bow.curves(b: Bow) -> Vec<drawing.Point> {
+    let (cx, cy, rx, ry) = (b.center.x, b.center.y, b.rx, b.ry)
+    let step = b.sweep / 8.0
     let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let out: Vec<drawing.Point> = Vec.with_capacity(24)
+    for i in 0..8 {
+        let (sin_a, cos_a) = std.f64.sin_cos(b.start + step * i.to_f64())
+        let (sin_b, cos_b) = std.f64.sin_cos(b.start + step * (i + 1).to_f64())
+        out.push(drawing.Point.at(cx + rx * (cos_a - k * sin_a), cy + ry * (sin_a + k * cos_a)))
+        out.push(drawing.Point.at(cx + rx * (cos_b + k * sin_b), cy + ry * (sin_b - k * cos_b)))
+        out.push(drawing.Point.at(cx + rx * cos_b, cy + ry * sin_b))
+    }
+    out
+}
+
+fn Bow.draft(b: Bow, shape: ArcShape) -> Draft {
     let path = Draft {}
-    let first = drawing.Point.at(cx + rx * std.f64.cos(start), cy + ry * std.f64.sin(start))
+    let first = b.at(b.start)
     if shape == .Pie {
-        path.move_to(drawing.Point.at(cx, cy))
+        path.move_to(b.center)
         path.line_to(first)
     } else {
         path.move_to(first)
     }
-    for i in 0..8 {
-        let (sin_a, cos_a) = std.f64.sin_cos(start + step * i.to_f64())
-        let (sin_b, cos_b) = std.f64.sin_cos(start + step * (i + 1).to_f64())
-        path.cubic_to(
-            drawing.Point.at(cx + rx * (cos_a - k * sin_a), cy + ry * (sin_a + k * cos_a)),
-            drawing.Point.at(cx + rx * (cos_b + k * sin_b), cy + ry * (sin_b - k * cos_b)),
-            drawing.Point.at(cx + rx * cos_b, cy + ry * sin_b),
-        )
-    }
+    let points = b.curves()
+    for i in 0..points.len() / 3 { path.cubic_to(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]) }
     if shape != .Open { path.close() }
-    p.draw(move path, Parts { fill: shape != .Open, line: true }, mut pictures)
+    path
+}
+
+fn Player.arc(mut p: Player, s: Sides, ends: ArcEnds, shape: ArcShape, mut pictures: drawing.Pictures) {
+    let .Some(bow) = bow_in(s, ends, p.state.clockwise) else { return }
+    p.draw(bow.draft(shape), Parts { fill: shape != .Open, line: true }, mut pictures)
+}
+
+/// A line from the current point to a bow and then along it, and it ends there.
+fn Player.line_and_bow(mut p: Player, bow: Bow, mut pictures: drawing.Pictures) {
+    p.extend([bow.at(bow.start)], false, mut pictures)
+    p.extend(bow.curves(), true, mut pictures)
 }
 
 @derive(Copy, Eq)
@@ -496,6 +556,41 @@ fn Player.clip(mut p: Player, move clip: Option<drawing.Path>, how: ClipChange, 
 
 fn Player.clip_box(mut p: Player, s: Sides, mut pictures: drawing.Pictures) { p.clip(box_path(s.sorted(), p.transform()), .Add, mut pictures) }
 
+/// Leaves out a box from now on.
+fn Player.clip_out(mut p: Player, s: Sides, mut pictures: drawing.Pictures) {
+    let .Some(inner) = s.sorted() else { return }
+    if inner.w == 0.0 || inner.h == 0.0 { return }
+    let t = p.transform()
+    let corners = [t.apply(drawing.Point.at(inner.x, inner.y)), t.apply(drawing.Point.at(inner.x + inner.w, inner.y)), t.apply(drawing.Point.at(inner.x + inner.w, inner.y + inner.h)), t.apply(drawing.Point.at(inner.x, inner.y + inner.h))]
+    // Both ways around count against each other, so the box is a hole.
+    let area = (corners[1].x - corners[0].x) * (corners[2].y - corners[0].y) - (corners[1].y - corners[0].y) * (corners[2].x - corners[0].x)
+    let path = Draft {}
+    path.add_box(drawing.Rect.new(-1.0e6, -1.0e6, 2.0e6, 2.0e6))
+    path.move_to(corners[0])
+    for i in 1..4 { path.line_to(corners[if area > 0.0 { 4 - i } else { i }]) }
+    path.close()
+    p.clip((move path).finished(drawing.Transform {}), .Add, mut pictures)
+}
+
+/// Moves what limits the drawing.
+fn Player.move_clips(mut p: Player, by: drawing.Point, mut pictures: drawing.Pictures) {
+    let t = p.transform()
+    p.move_clips_between(t.apply(drawing.Point {}), t.apply(by), mut pictures)
+}
+
+/// The same with the way from one point of the page to another.
+fn Player.move_clips_between(mut p: Player, from: drawing.Point, to: drawing.Point, mut pictures: drawing.Pictures) {
+    if p.state.clips.is_empty() { return }
+    p.flush(mut pictures)
+    for i in 0..p.state.clips.len() {
+        let moved = p.clip_paths[p.state.clips[i]].transformed(drawing.Transform.translate(to.x - from.x, to.y - from.y))
+        p.points += moved.segments.len()
+        if p.points > MAX_POINTS { return }
+        p.state.clips[i] = p.clip_paths.len()
+        p.clip_paths.push(moved)
+    }
+}
+
 const SRC_AND: u64 = 0x0088_00c6
 const SRC_PAINT: u64 = 0x00ee_0086
 const SRC_INVERT: u64 = 0x0066_0046
@@ -505,7 +600,12 @@ const PATTERN_COPY: u64 = 0x00f0_0021
 
 /// Draws a picture into the box `to` in units of the file. `how` says how it is mixed with what is below.
 fn Player.picture(mut p: Player, move picture: drawing.Picture, crop: Option<drawing.Rect>, to: drawing.Rect, how: u64, mut pictures: drawing.Pictures) {
-    let place = drawing.Transform { sx: to.w, sy: to.h, tx: to.x, ty: to.y }.then(p.transform())
+    p.picture_at(move picture, crop, drawing.Transform { sx: to.w, sy: to.h, tx: to.x, ty: to.y }.then(p.transform()), how, mut pictures)
+}
+
+/// The same for the box from 0 to 1 of `place`, which goes to the page.
+fn Player.picture_at(mut p: Player, move picture: drawing.Picture, crop: Option<drawing.Rect>, place: drawing.Transform, how: u64, mut pictures: drawing.Pictures) {
+    if p.state.hidden { return }
     if how == SRC_AND {
         // A mask that is black where the next picture goes.
         p.draw_mask(mut pictures)
@@ -549,9 +649,59 @@ fn Player.fill_back(mut p: Player, s: Sides, mut pictures: drawing.Pictures) {
     p.state.brush = brush
 }
 
+/// Cuts the steps from `first` on at a box, such as a text at the edge of its cell.
+fn Player.cut(mut p: Player, first: u64, s: Sides) {
+    if first >= p.pending.len() { return }
+    let .Some(clip) = box_path(s.sorted(), p.transform()) else { return }
+    let ops = p.pending[first..p.pending.len()].to_vec()
+    p.pending.truncate(first)
+    p.pending.push(.Group(drawing.GroupOp { clip: .Some(clip), ops }))
+}
+
+/// A dot of one unit.
+fn Player.dot(mut p: Player, at: drawing.Point, color: drawing.Color, mut pictures: drawing.Pictures) {
+    let brush = p.state.brush
+    p.state.brush = .Solid(color)
+    p.fill_box(drawing.Rect.new(at.x, at.y, 1.0, 1.0), PATTERN_COPY, mut pictures)
+    p.state.brush = brush
+}
+
+/// Fonts of Windows whose first glyphs are the characters from the space on, in order. Those that are made to replace them,
+/// such as Liberation Sans, have the same order.
+const ORDERED_FONTS: [str; 12] = [
+    "arial", "times new roman", "courier new", "verdana", "tahoma", "georgia", "trebuchet ms", "comic sans ms", "arial narrow", "arial black", "segoe ui"
+    "microsoft sans serif"
+]
+
+/// The text of glyphs that a file has by their numbers. These count in the font that the file was made with, so they mean
+/// something if that's here, or if it's one with a known order. Empty otherwise.
+fn Player.text_of_glyphs(mut p: Player, glyphs: [u32], named: str, emphasis: drawing_fonts.Emphasis, mut fonts: drawing_text.TextFonts) -> str needs { drawing_fonts.FontFiles } {
+    let family = std.text.lower(named.trim())
+    let out = ""
+    if fonts.book.has_family(family) {
+        let face = fonts.book.face(family, emphasis)
+        if !p.letters.contains(face.at) {
+            let found = std.BTreeMap.new<u32, u32>()
+            // Letters and signs come before the characters for private use and old forms.
+            for c in 0x20u32..0xffff {
+                if c >= 0xd800 && c < 0xe000 { continue }
+                if fonts.book.glyph_of(face, c) is .Some(glyph) { if !found.contains(glyph) { found.insert(glyph, c) } }
+            }
+            p.letters.insert(face.at, found)
+        }
+        if p.letters.get_view(face.at) is .Some(found) { for g in glyphs { if found.get_cloned(g) is .Some(c) { out.push_scalar(c) } } }
+    } else {
+        let is_ordered = false
+        for f in ORDERED_FONTS { if f == family { is_ordered = true } }
+        if !is_ordered { return "" }
+        for g in glyphs { if g >= 3 && g <= 97 { out.push_scalar(g + 29) } }
+    }
+    out
+}
+
 /// Draws one line of text. `advance` is how wide the file says it is.
 fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<f64>, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
-    if text.trim_view().is_empty() || p.recording.is_some() { return }
+    if text.trim_view().is_empty() || p.recording.is_some() || p.state.hidden { return }
     let t = p.transform()
     let font: view LogFont = p.state.font
     let (family, height, angle) = (font.family.clone(), font.height, font.angle)
@@ -599,8 +749,18 @@ fn metafile_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: d
     let made = if is_emf(bytes) { start_emf(bytes) } else { start_wmf(bytes) }
     let .Some(start) = move made else { fail Error { message: "The metafile is damaged." } }
     let Start { player, width, height, at } = move start
-    if is_emf(bytes) { play_emf(mut player, bytes, mut fonts, mut pictures) } else { play_wmf(mut player, bytes, at, mut fonts, mut pictures) }
-    player.finish(width, height, mut pictures)?
+    if !is_emf(bytes) {
+        play_wmf(mut player, bytes, at, mut fonts, mut pictures)
+        return player.finish(width, height, mut pictures)?
+    }
+    play_emf(mut player, bytes, .Played, mut fonts, mut pictures)
+    let page: Option<drawing.Page> = try { .Some(player.finish(width, height, mut pictures)?) } catch { Error { .. } => .None }
+    if move page is .Some(page) { return page }
+    // The plain records may still have something.
+    let .Some(again) = start_emf(bytes) else { fail Error { message: "The metafile is damaged." } }
+    let Start { player: second, .. } = move again
+    play_emf(mut second, bytes, .Ignored, mut fonts, mut pictures)
+    second.finish(width, height, mut pictures)?
 }
 
 /// A player before the first record, the size of the page, and where the records begin.

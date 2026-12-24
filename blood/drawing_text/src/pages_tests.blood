@@ -218,3 +218,17 @@ test "glyphs that are pictures are read before a page is drawn, and fade with th
         }
     }
 }
+
+test "a PDF has only the letters that it needs" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let pictures = drawing.Pictures.new()
+        for (family, text) in [("Calibri", "office affluent"), ("Arial", "\u{5e9}\u{5dc}\u{5d5}\u{5dd} and"), ("Times New Roman", "e\u{301}t\u{e9}")] {
+            let page = drawing.Page { width: 300.0, height: 100.0 }
+            layout_paragraph(mut fonts, [TextRun { text: text.clone(), style: TextStyle { family: family.clone(), size: 12.0 } }], ParagraphOptions {}).draw(drawing.Point.at(10.0, 10.0), mut page.ops)
+            let size = fonts.book.font(fonts.book.face(family, drawing_fonts.Emphasis {})).bytes().len
+            let pdf = pages_to_pdf(mut fonts, [page_of(page)], pictures, drawing_pdf.Info {})?
+            assert size > 100_000 && pdf.len() < 5000
+        }
+    }
+}

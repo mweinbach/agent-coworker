@@ -122,14 +122,21 @@ pub struct PictureOp {
 }
 
 @derive(Eq, Show)
-pub struct GroupOp { pub transform: Transform = Transform {}, pub clip: Option<Path> = .None, pub opacity: f64 = 1.0, pub ops: Vec<Op> }
+pub struct GroupOp {
+    pub transform: Transform = Transform {}
+    pub clip: Option<Path> = .None
+    pub opacity: f64 = 1.0
+    pub ops: Vec<Op>
+    /// The parts of the document that the steps belong to, from the outside in. See [[Tag]].
+    pub tags: Vec<Tag> = []
+}
 
 /// The outline of `ops` in one color, blurred. Put it before the steps that it belongs to, which it doesn't draw. With no
 /// offset it makes a glow. `blur` is the points over which the edge fades.
 @derive(Eq, Show)
 pub struct ShadowOp { pub ops: Vec<Op>, pub color: Color, pub offset: Point = Point {}, pub blur: f64 = 0.0 }
 
-/// An area to click, with a web address, or `#` and the name of a [[Page]]. Draws nothing.
+/// An area to click, with a web address, or `#` and the name of a [[Page]] or a [[Place]]. Draws nothing.
 @derive(Eq, Show)
 pub struct LinkOp { pub rect: Rect, pub url: str }
 
@@ -165,6 +172,10 @@ pub struct Page {
     pub ops: Vec<Op> = []
     /// A link to `#name` goes to the page with this name.
     pub name: Option<str> = .None
+    /// Other places for links.
+    pub places: Vec<Place> = []
+    /// The lines of the outline that lead to this page, in their order.
+    pub bookmarks: Vec<Bookmark> = []
 }
 
 /// The text on the page in the order of drawing, for tests and search.
@@ -215,4 +226,6 @@ pub struct LaidOut {
     pub total: u64 = 0
     /// What the drawing leaves out or replaces, in plain words.
     pub notes: Vec<str> = []
+    /// The language of most of the text, such as `en-US`. Empty when nobody knows.
+    pub language: str = ""
 }

@@ -169,32 +169,174 @@ fn ReadPdf.check(p: ReadPdf) fails { BadPdf } {
         }
         let form = d.any({ t => t.is(.Name, "Form") || t.is(.Name, "PatternType") }) && object.has_stream
         if form { p.check_drawing(object.dict, object.stream)? }
-        if d.any({ t => t.is(.Name, "Contents") }) {
+        if after_name(d.to_vec(), "Contents") is .Some(at) && d[at].kind == .Word {
             let .Some(contents) = p.objects.get_view(number_after(object.dict, "Contents") ?? 0) else { fail wrong("no contents") }
             p.check_drawing(object.dict, contents.stream)?
         }
     }
+    p.check_use()?
+    p.check_structure()?
+}
+
+/// Checks that every object is needed by another one.
+fn ReadPdf.check_use(p: ReadPdf) fails { BadPdf } {
+    let seen = std.BTreeMap.new<u64, bool>()
+    let open: Vec<u64> = [p.root]
+    if p.info is .Some(id) { open.push(id) }
+    while open.try_pop() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.insert(id, true)
+        let .Some(object) = p.objects.get_view(id) else { fail wrong("gone") }
+        for i in 2..object.dict.len() { if object.dict[i].is(.Word, "R") { open.push(token_number(object.dict[i - 2])) } }
+    }
+    for id in p.objects.keys_cloned() {
+        let .Some(object) = p.objects.get_view(id) else { fail wrong("gone") }
+        // Those of the file itself are found by their places.
+        if object.dict.view_of().any({ t => t.is(.Name, "XRef") || t.is(.Name, "ObjStm") }) { continue }
+        if !seen.contains(id) { fail wrong("nobody needs object $id") }
+    }
+}
+
+/// The token after a key of the dictionary itself, not of one that's in it.
+fn after_key(d: Vec<Token>, key: str) -> Option<u64> {
+    let i: u64 = 1
+    while i + 1 < d.len() {
+        if d[i].is(.Name, key) { return .Some(i + 1) }
+        i += 1
+        let depth: u64 = 0
+        loop {
+            if d[i].kind == .Open { depth += 1 }
+            if d[i].kind == .Close { depth -= 1 }
+            i += 1
+            if depth == 0 { break }
+        }
+        if i + 1 < d.len() && d[i + 1].is(.Word, "R") { i += 2 }
+    }
+    .None
+}
+
+/// The numbers behind a name whose value is a list of references.
+fn ReadPdf.refs(p: ReadPdf, id: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(object) = p.objects.get_view(id) else { return out }
+    let at = after_key(object.dict, name) ?? return out
+    if !object.dict[at].is(.Open, "[") { return [token_number(object.dict[at])] }
+    let depth: u64 = 0
+    for i in at..object.dict.len() {
+        if object.dict[i].kind == .Open { depth += 1 }
+        if object.dict[i].kind == .Close { depth -= 1; if depth == 0 { break } }
+        if depth == 1 && object.dict[i].is(.Word, "R") { out.push(token_number(object.dict[i - 2])) }
+    }
+    out
+}
+
+/// The stretches of a page as (number, name), in the order in which they are drawn.
+fn ReadPdf.stretches(p: ReadPdf, page: u64) -> Vec<(u64, str)> fails { BadPdf } {
+    let out: Vec<(u64, str)> = []
+    let .Some(object) = p.objects.get_view(page) else { fail wrong("no page") }
+    let .Some(contents) = p.objects.get_view(number_after(object.dict, "Contents") ?? 0) else { fail wrong("no contents") }
+    let tokens = pdf_tokens(contents.stream)?
+    for i in 2..tokens.len() { if tokens[i].is(.Name, "MCID") { out.push((token_number(tokens[i + 1]), tokens[i - 2].str())) } }
+    out
+}
+
+/// Checks that the structure and the pages say the same about each other.
+fn ReadPdf.check_structure(p: ReadPdf) fails { BadPdf } {
+    let root = p.refs(p.root, "StructTreeRoot")
+    let pages = p.pages()
+    if root.is_empty() {
+        for page in pages { if !p.stretches(page)?.is_empty() { fail wrong("a stretch without a structure") } }
+        return
+    }
+    let .Some(tree) = p.objects.get_view(root[0]) else { fail wrong("no structure") }
+    let at = after_name(tree.dict, "Nums") ?? fail wrong("no way back")
+    let back: Vec<u64> = []
+    while !tree.dict[at + 1].is(.Close, "]") {
+        if token_number(tree.dict[at + 1]) != back.len() || !tree.dict[at + 4].is(.Word, "R") { fail wrong("the way back has gaps") }
+        back.push(token_number(tree.dict[at + 2]))
+        at += 4
+    }
+    if number_after(tree.dict, "ParentTreeNextKey") != .Some(back.len()) { fail wrong("a wrong next number") }
+    // Every stretch belongs to the part that has it, and to no other.
+    let owners = std.BTreeMap.new<(u64, u64), u64>()
+    let links = std.BTreeMap.new<u64, u64>()
+    let (parents, open): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [(root[0], p.refs(root[0], "K")[0])])
+    while open.try_pop() is .Some((above, id)) {
+        parents.push((id, above))
+        if parents.len() > p.objects.len() { fail wrong("a part is in itself") }
+        let .Some(part) = p.objects.get_view(id) else { fail wrong("no part") }
+        if p.refs(id, "P") != [above] { fail wrong("part $id has another parent") }
+        let on = number_after(part.dict, "Pg") ?? 0
+        let k = after_key(part.dict, "K") ?? fail wrong("no kids")
+        k += 1
+        while !part.dict[k].is(.Close, "]") {
+            if part.dict[k].is(.Open, "<<") {
+                let page = token_number(part.dict[k + (if part.dict[k + 2].is(.Name, "MCR") { 4u64 } else { 8 })])
+                if part.dict[k + 2].is(.Name, "MCR") { owners.insert((page, token_number(part.dict[k + 8])), id) }
+                else { links.insert(token_number(part.dict[k + 4]), id) }
+                while !part.dict[k].is(.Close, ">>") { k += 1 }
+                k += 1
+            } else if part.dict[k + 2].is(.Word, "R") {
+                open.push((id, token_number(part.dict[k])))
+                k += 3
+            } else {
+                owners.insert((on, token_number(part.dict[k])), id)
+                k += 1
+            }
+        }
+    }
+    let count: u64 = 0
+    for i in 0..pages.len() {
+        let .Some(page) = p.objects.get_view(pages[i]) else { fail wrong("no page") }
+        if number_after(page.dict, "StructParents") != .Some(i) { fail wrong("a page has a wrong number") }
+        let stretches = p.stretches(pages[i])?
+        let .Some(list) = p.objects.get_view(back[i]) else { fail wrong("no list") }
+        if list.dict.len() != stretches.len() * 3 + 2 { fail wrong("page $i has more stretches than its list") }
+        for k in 0..stretches.len() {
+            let owner = token_number(list.dict[1 + k * 3])
+            if stretches[k].0 != k || owners.get_cloned((pages[i], k)) != .Some(owner) { fail wrong("stretch $k of page $i belongs to another part") }
+            count += 1
+        }
+        for link in p.refs(pages[i], "Annots") {
+            let .Some(object) = p.objects.get_view(link) else { fail wrong("no link") }
+            let key = number_after(object.dict, "StructParent") ?? fail wrong("a link without a part")
+            if links.get_cloned(link) != .Some(back[key]) { fail wrong("a link belongs to another part") }
+        }
+    }
+    if count != owners.len() { fail wrong("a part has a stretch that isn't there") }
 }
 
 fn ReadPdf.check_drawing(p: ReadPdf, dict: Vec<Token>, stream: Vec<u8>) fails { BadPdf } {
-    let (saved, text, marked): (u64, u64, u64) = (0, 0, 0)
+    let (saved, text): (u64, u64) = (0, 0)
+    // For each open stretch, whether it's in a text, and how many states were saved.
+    let marks: Vec<(u64, u64)> = []
+    let tagged = after_name(dict, "StructParents").is_some()
     let tokens = pdf_tokens(stream)?
     for i in 0..tokens.len() {
         let t = tokens[i]
-        if t.kind == .Name && t.bytes.len() > 1 && t.bytes[1] >= '0' && t.bytes[1] <= '9' {
+        // The names of stretches have a dictionary, or are only a name.
+        if t.kind == .Name && !tokens[i + 1].is(.Open, "<<") && t.bytes.len() > 1 && t.bytes[1] >= '0' && t.bytes[1] <= '9' {
             let at = after_name(dict, t.str()) ?? fail wrong("${t.str()} isn't among the resources")
             if token_number(dict[at]) != (std.num.parse_u64(t.str()[1..t.bytes.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }) { fail wrong("another resource") }
         }
         if t.kind != .Word { continue }
         if t.is(.Word, "q") { saved += 1 }
         if t.is(.Word, "BT") { text += 1 }
-        if t.is(.Word, "BDC") { marked += 1 }
+        if t.is(.Word, "BDC") || t.is(.Word, "BMC") {
+            // One for the structure, and in it one for the text that is copied.
+            if marks.len() > 1 || (marks.len() == 1 && (text == 0 || marks[0].0 == 1)) { fail wrong("too deep") }
+            marks.push((text, saved))
+        }
+        if tagged && marks.is_empty() && ["f", "f*", "S", "TJ", "Do", "sh"].any({ op => t.is(.Word, op) }) { fail wrong("something is drawn and nobody says what it is") }
         if t.is(.Word, "Q") { if saved == 0 || text > 0 { fail wrong("Q too much") }; saved -= 1 }
-        if t.is(.Word, "ET") { if text == 0 || marked > 0 { fail wrong("ET too much") }; text -= 1 }
-        if t.is(.Word, "EMC") { if marked == 0 { fail wrong("EMC too much") }; marked -= 1 }
-        if text > 1 || marked > 1 { fail wrong("too deep") }
+        if t.is(.Word, "ET") { if text == 0 || (!marks.is_empty() && marks[marks.len() - 1].0 == 1) { fail wrong("ET too much") }; text -= 1 }
+        if t.is(.Word, "EMC") {
+            let mark = marks.try_pop() ?? fail wrong("EMC too much")
+            if mark != (text, saved) { fail wrong("a stretch ends elsewhere") }
+        }
+        if text > 1 { fail wrong("too deep") }
     }
-    if saved + text + marked != 0 { fail wrong("something stays open") }
+    if saved + text + marks.len() != 0 { fail wrong("something stays open") }
 }
 
 /// Objects whose dictionary has a name with this value.
@@ -224,7 +366,7 @@ fn ReadPdf.text(p: ReadPdf, page: u64) -> str {
 fn ReadPdf.add_text(p: ReadPdf, dict: Vec<Token>, stream: Vec<u8>, mut out: str) {
     let tokens: Vec<Token> = try { pdf_tokens(stream)? } catch { BadPdf.Wrong { .. } => [] }
     let map = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
-    let (size, hidden): (u64, bool) = (2, false)
+    let (size, hidden, marks): (u64, bool, Vec<bool>) = (2, false, [])
     for i in 0..tokens.len() {
         let t = tokens[i]
         if t.is(.Word, "Tf") {
@@ -233,10 +375,11 @@ fn ReadPdf.add_text(p: ReadPdf, dict: Vec<Token>, stream: Vec<u8>, mut out: str)
             map = p.unicode(number_after(font.dict, "ToUnicode") ?? 0)
         } else if t.is(.Name, "ActualText") {
             push_wide(mut out, tokens[i + 1].bytes[2..tokens[i + 1].bytes.len()])
-        } else if t.is(.Word, "BDC") {
-            hidden = true
+        } else if t.is(.Word, "BDC") || t.is(.Word, "BMC") {
+            marks.push(hidden)
+            hidden = hidden || (i > 3 && tokens[i - 3].is(.Name, "ActualText"))
         } else if t.is(.Word, "EMC") {
-            hidden = false
+            hidden = marks.try_pop() ?? false
         } else if t.is(.Word, "TJ") && !hidden {
             let from = i - 1
             while !tokens[from].is(.Open, "[") { from -= 1 }

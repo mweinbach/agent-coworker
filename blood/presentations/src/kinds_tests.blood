@@ -200,11 +200,12 @@ test "a page of notes that all slides share is read once" {
 
 test "a file that unpacks to too much is refused in plain words" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
-        let zeros: Vec<u8> = Vec.filled(60 * 1024 * 1024, 0u8)
+        let zeros: Vec<u8> = Vec.filled(7 * 1024 * 1024, 0u8)
         let archive = office_files.Archive.open(made("a.pptx", "[{'title': 'T'}]")?, .Office)?
         let out = office_files.ArchiveWriter.new()
         for name in archive.names() { out.add(name, archive.read(name)?, true) }
-        for i in 0..5u64 { out.add("ppt/media/image$i.png", zeros, true) }
+        // Pictures don't count, as they're only unpacked when somebody needs them.
+        for i in 0..40u64 { out.add("ppt/slides/more$i.xml", zeros, true) }
         assert message_of(try open(out.finish([])?, TODAY)) == TOO_MUCH
     }
 }

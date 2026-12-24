@@ -1,6 +1,16 @@
 /// `drawing_pdf`: writes pages as a PDF. [[write]] does that for all of them, and [[PageWriter]] for one after the other.
 ///
+/// When a page has tags (see `drawing.Tag`), the PDF has a structure: what is a heading, a list, a table, a picture with its
+/// description or a link, and in which order all of it is read. What has no tag then is a paragraph if it's text, a picture
+/// without a description if it's a picture, and decoration if it's a line or a fill. A group that shines through is one
+/// stretch as a whole, so tags in it count for nothing. The file says that it's for everybody (PDF/UA) if it has a title and a
+/// language, every picture has a description, and no level of the headings is missing. Nobody checks whether tables have
+/// header cells, or whether the descriptions are good.
+///
 /// Different from Rust on purpose:
+/// - The structure, the outline from `drawing.Page.bookmarks`, links to a `drawing.Place`, and the language. Rust has only
+///   links to pages. Without tags, bookmarks and a language, the file is the same as before.
+/// - A group with an opacity of 0 leaves nothing in the file but its links. Rust keeps its pictures.
 /// - Each picture is in the file once, as large as its largest use needs. Rust stores one for each size.
 /// - The original JPEG of a picture is kept, without its notes such as the place of a photo. A picture that is made smaller
 ///   is a new JPEG if that takes less space. Rust always makes a new one.
@@ -17,7 +27,12 @@
 /// - A glyph number that no font can have is left out. Rust panics.
 namespace drawing_pdf
 
-pub struct Info { pub title: Option<str> = .None, pub author: Option<str> = .None }
+pub struct Info {
+    pub title: Option<str> = .None
+    pub author: Option<str> = .None
+    /// The language of most of the text, such as `en-US`. Empty when nobody knows.
+    pub language: str = ""
+}
 
 @derive(Eq, Show)
 pub struct Error { pub message: str }

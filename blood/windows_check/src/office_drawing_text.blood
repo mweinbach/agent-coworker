@@ -10,7 +10,11 @@ fn check_drawing_text() {
         layout.draw(drawing.Point {}, mut page.ops)
         let pictures = drawing.Pictures.new()
         let _ = drawing_text.page_to_png(mut fonts, page, pictures, drawing_raster.Options {}) catch { drawing_raster.Error { .. } => [] }
+        page.ops.push(drawing.tagged([drawing.Tag.of(.Paragraph)], fonts.stand_up(page.ops)))
+        reached(try fonts.embed("Own", drawing_fonts.Emphasis {}, [], ""))
+        fonts.drop_embedded()
+        let _ = drawing_text.picture_in_colors(fonts.book, drawing.FaceId { at: 0 }, 1, drawing.BLACK)
         let pages = [drawing.LaidOutPage { index: 0, label: "", page }]
-        let _ = drawing_text.pages_to_pdf(mut fonts, pages, pictures, drawing_pdf.Info {}) catch { drawing_pdf.Error { .. } => [] }
+        let _ = drawing_text.pages_to_pdf(mut fonts, pages, pictures, drawing_pdf.Info { language: "en" }) catch { drawing_pdf.Error { .. } => [] }
     }
 }

@@ -67,17 +67,40 @@ test "large sheets open as workbooks unless they are bombs" {
     w.add("xl/worksheets/sheet1.xml", spaces, true)
     let bomb = ArchiveWriter.finish(move w, b"")?
     assert open_error(bomb, .Workbook) == "Office package part xl/worksheets/sheet1.xml unpacks to far more than its size in the file."
+}
+
+test "a large plain picture opens, and only one that is too large can't be read" {
+    // A scan of a page as a white bitmap, which packs a thousand times.
+    let white: Vec<u8> = Vec.filled(MAX_BINARY_PART + 5000, 255)
     let w = ArchiveWriter.new()
-    w.add("xl/media/image1.png", spaces, true)
-    let other = ArchiveWriter.finish(move w, b"")?
-    assert open_error(other, .Workbook) == "Office package part xl/media/image1.png exceeds the 67108864-byte limit."
+    w.add("word/document.xml", "<w:document/>", true)
+    for i in 0..5 { w.add("word/media/image$i.bmp", white, true) }
+    let file = ArchiveWriter.finish(move w, b"")?
+    assert file.len() < 1_000_000
+    for family in [Family.Office, .Document, .Workbook] {
+        let a = Archive.open(file.clone(), family)?
+        assert a.read("word/media/image1.bmp")?.len() == white.len()
+        assert a.read_text("word/document.xml")? == .Some("<w:document/>")
+    }
+
+    let directory = std.bytes.rfind(file, b"PK\x01\x02") ?? 0
+    file.put_u32_le(directory + 24, (MAX_MEDIA_PART + 1).to_u32())
+    let a = Archive.open(move file, .Document)?
+    assert why_read(mut a, "word/media/image4.bmp") == "Office package part word/media/image4.bmp exceeds the 268435456-byte limit."
+    // The other pictures and the text are still there.
+    assert a.read("word/media/image0.bmp")?.len() == white.len()
+    assert a.read_text("word/document.xml")? == .Some("<w:document/>")
 }
 
 test "repeated reads have a limit" {
-    let a = Archive.open(zip_of([("word/media/a.bin", "abcdef")]), .Office)?
-    a.total_read = Family.max_total(.Office) * 2 - 10
+    let a = Archive.open(zip_of([("word/media/a.bin", "abcdef"), ("word/document.xml", "text")]), .Office)?
+    a.media_read = Family.max_total(.Office) * 2 - 10
     assert std.bytes.eq(a.read("word/media/a.bin")?, b"abcdef")
     assert why_read(mut a, "word/media/a.bin") == "Office package exceeds the 536870912-byte cumulative read limit."
+    assert a.read_text("word/document.xml")? == .Some("text")
+    a.total_read = Family.max_total(.Office) * 2 - 5
+    assert why_read(mut a, "word/document.xml") == ""
+    assert why_read(mut a, "word/document.xml") == "Office package exceeds the 536870912-byte cumulative read limit."
 }
 
 test "names that leave the package are refused" {

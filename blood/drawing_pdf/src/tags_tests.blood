@@ -1,0 +1,235 @@
+namespace drawing_pdf
+
+fn text_at(text: str, x: f64, y: f64) -> drawing.Op {
+    let run = letters(text, [1])
+    run.x = x
+    run.y = y
+    run.width = 10.0
+    .Glyphs(run)
+}
+
+fn tagged_page(ops: Vec<drawing.Op>, places: Vec<drawing.Place>, bookmarks: Vec<drawing.Bookmark>) -> drawing.LaidOutPage {
+    drawing.LaidOutPage { index: 0, label: "", page: drawing.Page { width: 200.0, height: 100.0, ops: ops.clone(), places: places.clone(), bookmarks: bookmarks.clone() } }
+}
+
+fn as_pdf(pages: Vec<drawing.LaidOutPage>, info: Info) -> ReadPdf fails { Error, BadPdf } {
+    let pictures = drawing.Pictures.new()
+    let _ = pictures.add(drawing.StoredPicture { picture: plain_picture(3, 2, [10, 20, 30, 255]) })
+    read_pdf(write(pages, pictures, TestFonts { bytes: tiny_font() }, mut SampleShadows {}, info)?)?
+}
+
+/// The structure as text, such as `Document(P(0) Figure(1))`, with the numbers of the stretches.
+fn ReadPdf.outline_of(p: ReadPdf, id: u64) -> str {
+    let .Some(part) = p.objects.get_view(id) else { return "?" }
+    let out = part.dict[after_key(part.dict, "S") ?? 0].str()
+    let k = (after_key(part.dict, "K") ?? 0) + 1
+    out.push("(")
+    let first = true
+    while !part.dict[k].is(.Close, "]") {
+        if !first { out.push(" ") }
+        first = false
+        if part.dict[k].is(.Open, "<<") {
+            out.push(if part.dict[k + 2].is(.Name, "MCR") { "+${part.dict[k + 8].str()}" } else { "link" })
+            while !part.dict[k].is(.Close, ">>") { k += 1 }
+            k += 1
+        } else if part.dict[k + 2].is(.Word, "R") {
+            out.push(p.outline_of(token_number(part.dict[k])))
+            k += 3
+        } else {
+            out.push(part.dict[k].str())
+            k += 1
+        }
+    }
+    out.push(")")
+    out
+}
+
+fn ReadPdf.structure(p: ReadPdf) -> str {
+    let root = p.refs(p.root, "StructTreeRoot")
+    if root.is_empty() { "" } else { p.outline_of(p.refs(root[0], "K")[0]) }
+}
+
+fn line_at(y: f64) -> drawing.Op { .Path(drawing.PathOp { path: triangle(5.0, y, 5.0), fill: .Some(.Solid(drawing.BLACK)) }) }
+
+fn picture_at(x: f64, y: f64) -> drawing.Op { .Picture(drawing.PictureOp { picture: drawing.PictureId { at: 0 }, rect: drawing.Rect.new(x, y, 10.0, 10.0) }) }
+
+fn link_to(url: str, x: f64, y: f64) -> drawing.Op { .Link(drawing.LinkOp { rect: drawing.Rect.new(x, y, 30.0, 12.0), url: url.clone() }) }
+
+const HEADING: drawing.Role = .Heading(1)
+
+test "a PDF says what its parts are" {
+    let ops: Vec<drawing.Op> = [
+        drawing.tagged([drawing.Tag.of(.PageHeader)], [text_at("H", 10.0, 8.0)])
+        drawing.tagged([drawing.Tag.of(HEADING)], [text_at("A", 10.0, 20.0), line_at(22.0)])
+        drawing.tagged([drawing.Tag.of(.Paragraph)], [text_at("B", 10.0, 30.0), text_at("C", 20.0, 30.0)])
+        drawing.tagged([drawing.Tag.of(.List(.Number)), drawing.Tag.of(.ListItem)], [
+            drawing.tagged([drawing.Tag.of(.Label)], [text_at("1", 10.0, 40.0)])
+            text_at("D", 20.0, 40.0)
+        ])
+        drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(1), drawing.Tag.of(.HeaderCell(.Column))], [text_at("E", 10.0, 50.0)])
+        drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(1), drawing.Tag { role: .HeaderCell(.Column), columns: 2 }], [])
+        drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(2), drawing.Tag.of(.Cell)], [text_at("F", 10.0, 60.0)])
+        drawing.tagged([drawing.Tag.of(.Figure).describe("A blue box")], [picture_at(50.0, 60.0), line_at(70.0)])
+        drawing.tagged([drawing.Tag.of(.Decoration)], [picture_at(80.0, 60.0)])
+        drawing.tagged([drawing.Tag.of(.Paragraph).speak("de")], [])
+    ]
+    let pdf = as_pdf([tagged_page(ops, [], [])], Info { title: .Some("T"), language: "en-US" })?
+    assert pdf.structure() == "Document(H1(0) P(1) L(LI(Lbl(2) LBody(3))) Table(TR(TH(4) TH()) TR(TD(5))) Figure(6))"
+    assert pdf.text(pdf.pages()[0]) == "HABC1DEF"
+    for (name, value) in [("Lang", "en-US"), ("Alt", "A blue box"), ("ColSpan", "2"), ("Scope", "Column"), ("ListNumbering", "Decimal"), ("DisplayDocTitle", "true"), ("Marked", "true")] {
+        if name == "Lang" || name == "Alt" { assert pdf.has_text(name, value) } else { assert pdf.count(name, value) > 0 }
+    }
+}
+
+/// Whether an object has a text with this value.
+fn ReadPdf.has_text(p: ReadPdf, name: str, value: str) -> bool {
+    let found = false
+    p.objects.for_each({ _, o => if after_name(o.dict, name) is .Some(at) {
+        let text = ""
+        let bytes = o.dict[at].bytes.clone()
+        if bytes.len() > 1 && bytes[0] == 0xfe { push_wide(mut text, bytes[2..bytes.len()]) } else { text = o.dict[at].str() }
+        if text == value { found = true }
+    } })
+    found
+}
+
+test "a paragraph and a table go on over pages" {
+    let cell = drawing.Tag.of(.Cell)
+    let first: Vec<drawing.Op> = [
+        drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(1), cell.clone()], [text_at("A", 10.0, 50.0)])
+        drawing.tagged([drawing.Tag.of(.Paragraph).number(9)], [text_at("B", 10.0, 60.0)])
+    ]
+    let second: Vec<drawing.Op> = [
+        drawing.tagged([drawing.Tag.of(.Paragraph).number(9)], [text_at("C", 10.0, 10.0)])
+        drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(2), cell.clone()], [text_at("D", 10.0, 50.0)])
+    ]
+    let pdf = as_pdf([tagged_page([text_at("0", 10.0, 10.0)], [], []), tagged_page(first, [], []), tagged_page(second, [], [])], Info {})?
+    assert pdf.structure() == "Document(P(0) Table(TR(TD(0)) TR(TD(1))) P(1 +0))"
+}
+
+test "the order of reading can differ from the order of drawing" {
+    let first = drawing.Tag.of(.Paragraph)
+    let (last, early) = (first.clone(), first.clone())
+    last.order = 1
+    early.order = -1
+    let pdf = as_pdf([tagged_page([
+        drawing.tagged([last.clone()], [text_at("A", 10.0, 10.0)])
+        drawing.tagged([first.clone()], [text_at("B", 10.0, 20.0)])
+        drawing.tagged([first.clone()], [text_at("C", 10.0, 30.0)])
+        drawing.tagged([early.clone()], [text_at("D", 10.0, 40.0)])
+    ], [], [])], Info {})?
+    assert pdf.structure() == "Document(P(3) P(1) P(2) P(0))"
+}
+
+test "links are parts, wherever the step of the link is" {
+    let paragraph: Vec<drawing.Op> = [
+        text_at("A", 10.0, 20.0)
+        text_at("B", 50.0, 20.0)
+        text_at("C", 90.0, 20.0)
+        link_to("https://a.example/", 48.0, 10.0)
+        link_to("#there", 88.0, 40.0)
+        text_at("D", 90.0, 50.0)
+        link_to("#nowhere", 10.0, 60.0)
+        text_at("E", 12.0, 70.0)
+        link_to("https://b.example/", 150.0, 60.0)
+        picture_at(155.0, 61.0)
+    ]
+    let ops: Vec<drawing.Op> = [
+        drawing.tagged([drawing.Tag.of(.Paragraph)], paragraph.clone())
+        drawing.tagged([drawing.Tag.of(.PageFooter)], [text_at("F", 10.0, 90.0), link_to("https://c.example/", 8.0, 80.0)])
+    ]
+    let pdf = as_pdf([tagged_page(ops, [], []), tagged_page([], [drawing.Place { name: "there", at: drawing.Point.at(20.0, 30.0) }], [])], Info {})?
+    assert pdf.structure() == "Document(P(0 Link(1 link) 2 Link(3 link) 4 Link(Figure(5) link)) P(Link(link)))"
+    assert pdf.has_text("Contents", "B")
+    assert pdf.has_text("Contents", "https://b.example/")
+    // To the place on the second page, with y up.
+    let at = pdf.pages()[1]
+    let is_there = false
+    pdf.objects.for_each({ _, o => if after_name(o.dict, "Dest") is .Some(i) { is_there = token_number(o.dict[i + 1]) == at && o.dict[i + 5].str() == "20" && o.dict[i + 6].str() == "70" } })
+    assert is_there
+}
+
+test "clips, groups that shine through and turned text keep the marks whole" {
+    let clip = triangle(0.0, 0.0, 90.0)
+    let inside: Vec<drawing.Op> = [
+        text_at("A", 10.0, 20.0)
+        .Group(drawing.GroupOp { transform: drawing.Transform.rotate(10.0), clip: .Some(clip.clone()), ops: [text_at("B", 10.0, 30.0), line_at(20.0), text_at("C", 10.0, 40.0)] })
+        .Group(drawing.GroupOp { opacity: 0.5, ops: [text_at("D", 10.0, 30.0), drawing.tagged([drawing.Tag.of(HEADING)], [text_at("E", 10.0, 40.0)])] })
+        .Group(drawing.GroupOp { opacity: 0.5, ops: [line_at(1.0)] })
+        .Group(drawing.GroupOp { clip: .Some(drawing.Path {}), ops: [text_at("X", 10.0, 40.0)], tags: [drawing.Tag.of(HEADING)] })
+        text_at("F", 10.0, 20.0)
+    ]
+    let pdf = as_pdf([tagged_page([drawing.tagged([drawing.Tag.of(.Paragraph)], inside)], [], [])], Info {})?
+    assert pdf.structure() == "Document(P(0 1 2 3 4))"
+    assert pdf.text(pdf.pages()[0]) == "ABCDEF"
+}
+
+test "parts in wrong places and very deep ones do no harm" {
+    let deep: Vec<drawing.Tag> = []
+    for i in 0..300u64 { deep.push(drawing.Tag.of(if i % 2 == 0 { .Section } else { .List(.Bullet) })) }
+    let ops: Vec<drawing.Op> = [
+        drawing.tagged([drawing.Tag.of(.Cell)], [text_at("A", 10.0, 20.0)])
+        drawing.tagged([drawing.Tag.of(.ListItem), drawing.Tag.of(.Row)], [text_at("B", 10.0, 20.0)])
+        drawing.tagged([drawing.Tag.of(.Label)], [text_at("C", 10.0, 20.0)])
+        drawing.tagged([drawing.Tag.of(.Heading(77))], [text_at("D", 10.0, 20.0)])
+        drawing.tagged([drawing.Tag.of(.Note)], [text_at("E", 10.0, 20.0)])
+        drawing.tagged([drawing.Tag.of(.Note)], [text_at("F", 10.0, 20.0)])
+        picture_at(1.0, 1.0)
+        drawing.tagged(deep, [text_at("G", 10.0, 20.0)])
+    ]
+    let pdf = as_pdf([tagged_page(ops, [], [])], Info {})?
+    assert pdf.structure().starts_with("Document(Div(0) Div(LBody(Div(P(1)))) Span(2) H6(3) Note(4) Note(5) Figure(6) Sect(")
+    assert pdf.text(pdf.pages()[0]) == "ABCDEFG"
+}
+
+/// What the file says about itself in its newer form.
+fn says_for_all(ops: Vec<drawing.Op>, info: Info) -> bool fails { Error, BadPdf } {
+    let pdf = as_pdf([tagged_page(ops, [], [])], info)?
+    let .Some(meta) = pdf.objects.get_view(pdf.refs(pdf.root, "Metadata")[0]) else { fail wrong("no notes") }
+    find_bytes(meta.stream, "<pdfuaid:part>1<", 0).is_some()
+}
+
+test "a PDF is for everybody only if nothing is missing" {
+    let heading: Vec<drawing.Op> = [drawing.tagged([drawing.Tag.of(HEADING)], [text_at("A", 10.0, 20.0)])]
+    let info = Info { title: .Some("T"), language: "en" }
+    assert says_for_all(heading, info)?
+    assert !says_for_all(heading, Info { title: .Some("T") })?
+    assert !says_for_all(heading, Info { language: "en" })?
+    assert !says_for_all([text_at("A", 10.0, 20.0)], info)?
+    assert !says_for_all([drawing.tagged([drawing.Tag.of(.Heading(2))], [text_at("A", 10.0, 20.0)])], info)?
+    assert !says_for_all([drawing.tagged([drawing.Tag.of(.Figure)], [picture_at(1.0, 1.0)])], info)?
+    assert says_for_all([drawing.tagged([drawing.Tag.of(.Figure).describe("x")], [picture_at(1.0, 1.0)])], info)?
+}
+
+test "the outline has levels" {
+    let lines: Vec<drawing.Bookmark> = []
+    for (title, level) in [("A", 1u64), ("B", 2), ("C", 4), ("D", 2), ("E", 1)] { lines.push(drawing.Bookmark { title: title.clone(), level, at: drawing.Point.at(0.0, 10.0) }) }
+    let pdf = as_pdf([tagged_page([text_at("x", 1.0, 1.0)], [], lines)], Info {})?
+    // Without tags there's no structure, but an outline.
+    assert pdf.structure() == ""
+    let root = pdf.refs(pdf.root, "Outlines")
+    assert root.len() == 1
+    let out = ""
+    pdf.list_lines(root[0], mut out)
+    assert out == "(A(B(C)D)E)"
+}
+
+fn ReadPdf.list_lines(p: ReadPdf, above: u64, mut out: str) {
+    let next = p.refs(above, "First")
+    if next.is_empty() { return }
+    out.push("(")
+    while !next.is_empty() {
+        for name in ["A", "B", "C", "D", "E"] { if p.objects.get_view(next[0]) is .Some(o) { if after_name(o.dict, "Title") is .Some(at) { if o.dict[at].str() == name { out.push(name) } } } }
+        p.list_lines(next[0], mut out)
+        next = p.refs(next[0], "Next")
+    }
+    out.push(")")
+}
+
+test "a group that nobody can see leaves nothing in the file but its links" {
+    let hidden: drawing.Op = .Group(drawing.GroupOp { opacity: 0.0, ops: [picture_at(5.0, 5.0), text_at("A", 10.0, 20.0), .Group(drawing.GroupOp { ops: [link_to("https://a.example/", 48.0, 10.0)] })] })
+    let pdf = as_pdf([tagged_page([hidden], [], [])], Info {})?
+    assert pdf.count("Subtype", "Image") == 0
+    assert pdf.count("Subtype", "Link") == 1
+    assert pdf.text(pdf.pages()[0]) == ""
+}

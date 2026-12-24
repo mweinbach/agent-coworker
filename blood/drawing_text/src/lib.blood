@@ -22,6 +22,11 @@
 /// - A font with several scripts shapes each of them by its own rules. Rust takes the rules of the first for all.
 /// - Text that can't be shaped is shown with the plain glyphs of its characters. Rust leaves it out.
 /// - Old Arabic symbol fonts are used for their own letters.
+/// - A character with the selector for emoji, and a digit with a key around it, are taken from a font of emoji, and what a joiner
+///   puts together stays in one font. Rust shows such keys as a digit and a box.
+/// - Text for columns can be turned so that Chinese, Japanese and Korean stand upright: [[TextFonts.stand_up]]. Marks have the
+///   forms for lines, moved to where they are in a column, and not those that a font has for columns.
+/// - Fonts that come with a document can be used: [[TextFonts.embed]].
 /// - Numbers that make no sense count as nothing, and leaders have a limit.
 namespace drawing_text
 

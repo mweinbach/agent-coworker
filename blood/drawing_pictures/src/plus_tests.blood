@@ -1,0 +1,259 @@
+/// EMF+, in files that have nothing else.
+namespace drawing_pictures
+
+fn reals(values: [f64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_le(v.to_f32().to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn plus_record(kind: i64, flags: i64, body: [u8]) -> Vec<u8> {
+    let padded = body.to_vec()
+    while padded.len() % 4 != 0 { padded.push(0) }
+    all_of([small_ints([kind, flags]), ints([padded.len().to_i64() + 12, padded.len().to_i64()]), padded])
+}
+
+fn plus_thing(id: i64, kind: i64, body: [u8]) -> Vec<u8> { plus_record(0x4008, kind * 256 + id, all_of([ints([0xdbc0_1002]), body.to_vec()])) }
+
+/// A comment with records.
+fn plus_comment(records: [u8]) -> Vec<u8> { emf_part(70, all_of([ints([records.len.to_i64() + 4]), b"EMF+".to_vec(), records.to_vec()])) }
+
+/// The header of EMF+. With 1 the plain records say the same.
+fn plus_header(dual: i64) -> Vec<u8> { plus_record(0x4001, dual, ints([0xdbc0_1002, 0, 100, 100])) }
+
+fn plus_of(records: Vec<Vec<u8>>) -> Vec<u8> { emf_of([plus_comment(all_of([plus_header(0), all_of(records), plus_record(0x4002, 0, [])]))]) }
+
+const RED: i64 = 0xffff_0000
+const BLUE: i64 = 0xff00_00ff
+
+/// Fills a box with a color.
+fn plus_box(color: i64, box: [i64]) -> Vec<u8> { plus_record(0x400a, 0xc000, all_of([ints([color, 1]), small_ints(box)])) }
+
+/// A pen with nothing but a width, or with more parts before its brush.
+fn plus_pen_of(id: i64, flags: i64, unit: i64, width: f64, more: [u8], color: i64) -> Vec<u8> {
+    plus_thing(id, 2, all_of([ints([0, flags, unit]), reals([width]), more.to_vec(), ints([0xdbc0_1002, 0, color])]))
+}
+
+/// A path with points of 16 bits.
+fn plus_path_of(id: i64, points: [i64], types: [u8]) -> Vec<u8> { plus_thing(id, 3, all_of([ints([types.len.to_i64(), 0x4000]), small_ints(points), types.to_vec()])) }
+
+fn plus_font_of(id: i64, size: f64, unit: i64, style: i64) -> Vec<u8> {
+    plus_thing(id, 6, all_of([reals([size]), ints([unit, style, 0, 5]), b"A\x00r\x00i\x00a\x00l\x00".to_vec()]))
+}
+
+fn plus_pixels(bytes: [u8]) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = test_fonts()
+    decode(bytes, mut fonts)?
+}
+
+/// The color at a place of the file, which has 200 by 100 of them.
+fn seen(p: drawing.Picture, x: u64, y: u64) -> Vec<u8> { pixel_at(p, (x * 2 + 1) * p.width / 400, (y * 2 + 1) * p.height / 200) }
+
+/// Everything at once, for a look at it.
+fn sample_plus() -> Vec<u8> {
+    let gradient = plus_thing(1, 1, all_of([ints([4, 4, 0]), reals([10.0, 10.0, 40.0, 30.0]), ints([RED, BLUE, 0, 0, 3]), reals([0.0, 0.5, 1.0]), ints([RED, 0xffff_ff00, BLUE])]))
+    let round = plus_thing(2, 1, all_of([ints([3, 0, 0, 0xffff_ffff]), reals([75.0, 25.0]), ints([1, BLUE, 4]), reals([55.0, 10.0, 95.0, 10.0, 95.0, 40.0, 55.0, 40.0])]))
+    let hatch = plus_thing(3, 1, ints([1, 5, RED, 0xffff_ffff]))
+    let tile = plus_thing(4, 1, all_of([ints([2, 2, 0]), reals([4.0, 0.0, 0.0, 4.0, 0.0, 0.0]), ints([0, 1, 2, 2, 8, 0x26_200a, 0, RED, BLUE, BLUE, RED])]))
+    let arrow = plus_pen_of(5, 0x24, 0, 2.0, ints([0x14, 1]), 0xff00_8000)
+    let path = plus_path_of(6, [10, 60, 30, 50, 40, 90, 50, 60, 10, 90], [0, 3, 3, 3, 0x81])
+    let picture = plus_thing(7, 5, ints([1, 2, 1, 8, 0x26_200a, 0, RED, BLUE]))
+    let format = plus_thing(9, 7, all_of([ints([0, 0, 1, 1, 0, 0, 0, 0]), reals([0.0, 0.0, 0.0, 1.0]), ints([0, 0, 0])]))
+    plus_of([
+        gradient, round, hatch, tile, arrow, path, picture, plus_font_of(8, 9.0, 3, 0), format,
+        plus_record(0x400a, 0x4000, all_of([ints([1, 1]), small_ints([10, 10, 40, 30])])),
+        plus_record(0x400e, 0x4000, all_of([ints([2]), small_ints([55, 10, 40, 30])])),
+        plus_record(0x4010, 0x4000, all_of([ints([3]), reals([0.0, 270.0]), small_ints([100, 10, 40, 30])])),
+        plus_record(0x400a, 0x4000, all_of([ints([4, 1]), small_ints([150, 10, 40, 30])])),
+        plus_record(0x4014, 0x8006, ints([0xff80_80ff])), plus_record(0x4015, 6, ints([5])),
+        plus_record(0x4018, 0x4005, all_of([reals([0.5]), ints([0, 3, 4]), small_ints([60, 90, 70, 60, 80, 90, 95, 55])])),
+        plus_record(0x401b, 0x4007, all_of([ints([0, 2]), reals([0.0, 0.0, 2.0, 1.0]), ints([3]), small_ints([110, 50, 130, 60, 100, 70])])),
+        plus_record(0x401c, 0x8008, all_of([ints([-0x100_0000, 9, 11]), reals([140.0, 50.0, 50.0, 40.0]), b"H\x00e\x00l\x00l\x00o\x00 \x00t\x00h\x00e\x00r\x00e\x00".to_vec()])),
+        plus_record(0x4036, 0x8008, all_of([ints([RED, 1, 0, 3]), b"a\x00b\x00c\x00".to_vec(), reals([100.0, 90.0, 110.0, 90.0, 120.0, 90.0])])),
+    ])
+}
+
+fn is_like(c: [u8], r: u8, g: u8, b: u8) -> bool {
+    let near = true
+    for (made, wanted) in [(c[0], r), (c[1], g), (c[2], b), (c[3], 255u8)] { near = near && std.num.max(made, wanted) - std.num.min(made, wanted) < 40 }
+    near
+}
+
+test "all kinds of records of EMF+ are drawn" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let p = plus_pixels(sample_plus())?
+        show("plus", p)?
+        let wrong = ""
+        // The gradients, the pattern, the pixels, the path, the turned picture, and nothing next to them.
+        for (x, y, r, g, b) in [
+            (11u64, 20u64, 255u8, 0u8, 0u8), (30, 20, 255, 255, 0), (48, 20, 20, 20, 230), (75, 25, 255, 255, 255), (57, 25, 25, 25, 255), (158, 14, 200, 0, 55),
+            (154, 14, 55, 0, 200), (20, 70, 128, 128, 255), (107, 63, 255, 0, 0), (123, 66, 0, 0, 255),
+        ] {
+            let c = seen(p, x, y)
+            if !is_like(c, r, g, b) { wrong.push("$x $y: ${c[0]} ${c[1]} ${c[2]} ${c[3]}; ") }
+        }
+        assert wrong == ""
+        for (x, y) in [(5u64, 5u64), (52, 25), (135, 14), (145, 25), (55, 80)] { assert seen(p, x, y)[3] == 0 }
+        let fonts = test_fonts()
+        let pictures = drawing.Pictures.new()
+        let .Some(page) = to_page(sample_plus(), mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+        assert page.text().contains("Hello") && page.text().contains("abc")
+    }
+}
+
+/// Which of the places 10, 30, 50… on a line are red, as a row of digits.
+fn red_places(records: Vec<Vec<u8>>) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let p = plus_pixels(plus_of(records))?
+    let out = ""
+    for i in 0..10 { out.push(if is_like(seen(p, i * 20 + 10, 50), 255, 0, 0) { "1" } else { "0" }) }
+    out
+}
+
+fn plus_clip_to(how: i64, x: f64, w: f64) -> Vec<u8> { plus_record(0x4032, how * 256, reals([x, 0.0, w, 100.0])) }
+
+test "clips of EMF+ are combined in all ways" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let all = plus_box(RED, [0, 0, 200, 100])
+        // The left half and then the middle: replaced, both, either, without the new one, and only the new one.
+        for (how, wanted) in [(0i64, "0011111100"), (1, "0011100000"), (2, "1111111100"), (4, "1100000000"), (5, "0000011100")] {
+            assert red_places([plus_clip_to(0, 0.0, 100.0), plus_clip_to(how, 40.0, 120.0), all.clone()])? == wanted
+        }
+        assert red_places([plus_clip_to(0, 0.0, 100.0), plus_record(0x4031, 0, []), all.clone()])? == "1111111111"
+        assert red_places([plus_clip_to(0, 0.0, 100.0), plus_record(0x4035, 0, reals([40.0, 0.0])), all.clone()])? == "0011111000"
+        // Two boxes that don't meet leave nothing, and what is left out of everything leaves the rest.
+        assert red_places([plus_clip_to(0, 0.0, 40.0), plus_clip_to(1, 100.0, 40.0), all.clone(), plus_record(0x4031, 0, []), plus_box(RED, [180, 0, 20, 100])])? == "0000000001"
+        assert red_places([plus_clip_to(4, 40.0, 120.0), all.clone()])? == "1100000011"
+    }
+}
+
+test "regions of EMF+ are filled and clip" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // A box without another one.
+        let nodes = all_of([ints([2, 4, 0x1000_0000]), reals([0.0, 0.0, 160.0, 100.0]), ints([0x1000_0000]), reals([40.0, 0.0, 40.0, 100.0])])
+        let area = plus_thing(1, 4, nodes)
+        assert red_places([area.clone(), plus_record(0x4013, 0x8001, ints([RED]))])? == "1100111100"
+        assert red_places([area.clone(), plus_record(0x4034, 1, []), plus_box(RED, [0, 0, 200, 100])])? == "1100111100"
+        let nothing = plus_thing(1, 4, ints([0, 0x1000_0002]))
+        assert red_places([nothing, plus_record(0x4034, 1, []), plus_box(RED, [0, 0, 200, 100]), plus_record(0x4031, 0, []), plus_box(RED, [0, 0, 20, 100])])? == "1000000000"
+    }
+}
+
+test "transforms, states and containers of EMF+" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let one = plus_box(RED, [0, 0, 20, 100])
+        let move_by = plus_record(0x402d, 0, reals([40.0, 0.0]))
+        let twice = plus_record(0x402e, 0, reals([2.0, 1.0]))
+        assert red_places([move_by.clone(), twice.clone(), one.clone()])? == "0011000000"
+        // Added after what is there instead of before it.
+        assert red_places([move_by.clone(), plus_record(0x402e, 0x2000, reals([2.0, 1.0])), one.clone()])? == "0000110000"
+        assert red_places([move_by.clone(), plus_record(0x402b, 0, []), one.clone()])? == "1000000000"
+        assert red_places([plus_record(0x402a, 0, reals([1.0, 0.0, 0.0, 1.0, 60.0, 0.0])), one.clone()])? == "0001000000"
+        assert red_places([plus_record(0x402f, 0, reals([180.0])), plus_record(0x402d, 0x2000, reals([100.0, 100.0])), one.clone()])? == "0000100000"
+        assert red_places([plus_record(0x4025, 0, ints([7])), move_by.clone(), one.clone(), plus_record(0x4026, 0, ints([7])), one.clone()])? == "1010000000"
+        // The device has 100 dots in an inch, so this is 72 points, and then a tenth of an inch for each unit.
+        assert red_places([plus_record(0x4030, 3, reals([1.0])), plus_box(RED, [0, 0, 72, 72])])? == "1111100000"
+        assert red_places([plus_record(0x4030, 4, reals([0.1])), plus_box(RED, [2, 0, 2, 10])])? == "0100000000"
+        // From 10 by 10 pixels to the right half, inside of the clip around it.
+        let container = plus_record(0x4027, 0x200, all_of([reals([100.0, 0.0, 100.0, 100.0, 0.0, 0.0, 10.0, 10.0]), ints([3])]))
+        assert red_places([container.clone(), plus_box(RED, [0, 0, 4, 10]), plus_record(0x4029, 0, ints([3])), one.clone()])? == "1000011000"
+        assert red_places([plus_clip_to(0, 0.0, 120.0), container, plus_record(0x4031, 0, []), plus_box(RED, [0, 0, 4, 10])])? == "0000010000"
+    }
+}
+
+test "the plain records of an EMF with EMF+ count once" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let red = plus_comment(all_of([plus_header(0), plus_box(RED, [0, 0, 100, 100])]))
+        let blue = all_of([emf_part(39, ints([2, 0, 0x00ff_0000, 0])), emf_part(37, ints([2])), emf_part(37, ints([0x8000_0008])), emf_part(43, ints([100, 0, 200, 100]))])
+        let alone = plus_pixels(emf_of([red.clone(), blue.clone()]))?
+        assert seen(alone, 50, 50) == [255, 0, 0, 255] && seen(alone, 150, 50)[3] == 0
+        // With the plain ones asked for, until the next record of EMF+.
+        let both = plus_pixels(emf_of([red, plus_comment(plus_record(0x4004, 0, [])), blue.clone(), plus_comment(plus_record(0x4003, 0, [])), emf_part(43, ints([0, 0, 200, 100]))]))?
+        assert seen(both, 50, 50) == [255, 0, 0, 255] && seen(both, 150, 50) == [0, 0, 255, 255]
+        // Plain ones that say the same, and EMF+ that says nothing.
+        let dual = plus_pixels(emf_of([plus_comment(all_of([plus_header(1), plus_box(RED, [0, 0, 200, 100])])), blue.clone()]))?
+        assert seen(dual, 50, 50)[3] == 0 && seen(dual, 150, 50) == [0, 0, 255, 255]
+        assert seen(plus_pixels(emf_of([plus_comment(plus_header(0)), blue]))?, 150, 50) == [0, 0, 255, 255]
+    }
+}
+
+fn plus_piece(data: [u8], flags: i64, sizes: [i64]) -> Vec<u8> { all_of([small_ints([0x4008, flags]), ints(sizes), data.to_vec()]) }
+
+test "an object of EMF+ in several records" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let brush = ints([0xdbc0_1002, 0, RED])
+        let box = plus_record(0x400a, 0x4000, all_of([ints([1, 1]), small_ints([0, 0, 200, 100])]))
+        // The size of the data first, as files have it, and that of the object first, as the description says.
+        assert red_places([plus_piece(brush[0..8], 0x8101, [24, 12, 12]), plus_piece(brush[8..12], 0x101, [16, 4]), box.clone()])? == "1111111111"
+        assert red_places([plus_piece(brush[0..8], 0x8101, [24, 12, 8]), plus_piece(brush[8..12], 0x8101, [20, 12, 4]), box.clone()])? == "1111111111"
+        assert red_places([plus_piece(brush[0..8], 0x8101, [24, 12, 12]), plus_piece(brush[8..12], 0x101, [20, 8, 12]), box])? == "1111111111"
+    }
+}
+
+test "EMF+ that is cut, damaged or promises too much" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let bytes = sample_plus()
+        for end in 0..bytes.len() { if end % 5 == 0 { try_page(bytes[0..end], mut fonts) } }
+        let d = Dice { state: 21 }
+        for round in 0..3000 {
+            let bad = bytes.clone()
+            for _ in 0..1 + d.next(4) {
+                // The numbers behind the head of the EMF, mostly.
+                let at = if round % 8 == 0 { d.next(bad.len()) } else { 108 + d.next(bad.len() - 108) }
+                bad[at] = match d.next(4) { 0 => 0, 1 => 255, 2 => 0x7f, _ => d.next(256).to_u8() }
+            }
+            try_page(bad, mut fonts)
+        }
+        let huge: i64 = 0xffff_ffff
+        let box = plus_box(RED, [0, 0, 200, 100])
+        for bad in [
+            plus_record(0x400a, 0xc000, ints([RED, huge, 0, 0])), plus_record(0x400c, 0xc000, ints([RED, huge, 0, 0])), plus_record(0x400d, 0x800, ints([huge, 0])),
+            plus_record(0x4018, 0, all_of([reals([1.0]), ints([huge, huge, huge])])), plus_record(0x4018, 0, all_of([reals([1.0]), ints([0, 1, 2]), reals([0.0, 0.0, 1.0, 1.0])])),
+            plus_record(0x4017, 0, all_of([reals([1.0]), ints([0])])), plus_record(0x4019, 0, ints([0])), plus_record(0x4036, 0x8000, ints([RED, 1, 0, huge])),
+            plus_record(0x401c, 0x8000, ints([RED, 0, huge, 0, 0, 0, 0])), plus_thing(1, 3, ints([huge, 0x800, 0])), plus_thing(1, 3, all_of([ints([100, 0x800]), Vec.zeroed_u8(300)])),
+            plus_thing(1, 5, ints([1, 65535, 65535, 0x7fff_ffff, 0x26_200a, 0, 0])), plus_thing(1, 5, ints([1, 8, 8, 8, 0x3_0803, 0, 0, huge, 0])),
+            // A format whose number and bits don't fit together.
+            plus_thing(1, 5, all_of([ints([1, 4, 4, 1, 0x100 + 14, 0]), Vec.zeroed_u8(64)])), plus_thing(1, 5, ints([1, 1, 1, 4, 0x20_00ff, 0, 0])),
+            plus_thing(1, 1, ints([4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, huge])), plus_thing(1, 1, ints([3, 0, 0, 0, 0, 0, huge, 0])), plus_thing(1, 2, ints([0, 0x100, 0, 0, huge])),
+            plus_record(0x4026, 0, ints([99])), plus_record(0x4029, 0, ints([99])), plus_record(0x4027, 0x200, Vec.zeroed_u8(36)), plus_record(0x4030, 0xff, reals([0.0])),
+        ] {
+            let page = plus_pixels(plus_of([box.clone(), bad.clone(), box.clone()]))?
+            assert seen(page, 100, 50) == [255, 0, 0, 255]
+        }
+    }
+}
+
+test "EMF+ that goes on and on" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        // A path of 20,000 points and a region of it that are drawn and combined again and again.
+        let points: Vec<i64> = []
+        for i in 0..20_000i64 {
+            points.push(i * 7919 % 200)
+            points.push(i * 104_729 % 100)
+        }
+        let types = Vec.zeroed_u8(20_000)
+        for i in 1..20_000 { types[i] = 1 }
+        let records: Vec<Vec<u8>> = [plus_path_of(1, points, types), plus_pen_of(2, 0, 0, 1.0, [], RED)]
+        for i in 0..2000i64 {
+            records.push(plus_record(0x4033, 0x101 + (i % 5) * 256, []))
+            records.push(plus_record(0x4014, 0x8001, ints([RED])))
+            records.push(plus_record(0x4015, 1, ints([2])))
+        }
+        try_page(plus_of(records), mut fonts)
+        // Regions in regions, and transforms that grow without end.
+        let deep: Vec<i64> = [1000]
+        for _ in 0..5000 { deep.push(1) }
+        let growing: Vec<Vec<u8>> = [plus_box(BLUE, [0, 0, 200, 100]), plus_thing(1, 4, ints(deep)), plus_record(0x4034, 1, [])]
+        for i in 0..400i64 {
+            growing.push(plus_record(0x402e, 0, reals([1.0e30, 1.0e30])))
+            growing.push(plus_record(0x4027, 0x200, all_of([reals([1.0e30, 0.0, 1.0e30, 1.0, 0.0, 0.0, 1.0e-30, 1.0]), ints([i])])))
+            growing.push(plus_box(RED, [1, 1, 5, 5]))
+        }
+        growing.push(plus_thing(3, 5, ints([1, 1, 1, 4, 0x26_200a, 0, RED])))
+        growing.push(plus_record(0x401a, 0x4003, all_of([ints([0, 2]), reals([0.0, 0.0, 1.0, 1.0]), small_ints([0, 0, 9, 9])])))
+        try_page(plus_of(growing), mut fonts)
+        // What came before is drawn anyway.
+        assert seen(plus_pixels(plus_of(growing))?, 100, 50) == [0, 0, 255, 255]
+    }
+}

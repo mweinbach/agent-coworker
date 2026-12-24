@@ -1,0 +1,109 @@
+/// Which fonts draw a text that its own font can't draw, or shouldn't.
+namespace drawing_text
+
+/// The font of the program with only these characters, in rising order. They all look like A.
+priv fn font_of(family: str, chars: Vec<u32>) -> Vec<u8> {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let glyph = book.glyph_of(drawing.FaceId { at: 0 }, 'A') ?? 0
+    let map = std.bytes.Bytes.new()
+    for n in [0u16, 1, 3, 10, 0, 12, 12, 0] { map.push_u16_be(n) }
+    for n in [16 + chars.len() * 12, 0, chars.len()] { map.push_u32_be(n.to_u32()) }
+    for c in chars { for n in [c, c, glyph] { map.push_u32_be(n) } }
+    remade(family, [(drawing_fonts.tag_of("cmap"), map.into_vec())])
+}
+
+/// The parts of a text with the families that draw them.
+priv fn drawn_with(mut fonts: TextFonts, family: str, text: str) -> str needs { drawing_fonts.FontFiles } {
+    let layout = layout_paragraph(mut fonts, [TextRun { text: text.clone(), style: TextStyle { family: family.clone(), size: 20.0 } }], ParagraphOptions {})
+    let page = drawing.Page { width: 100.0, height: 90.0 }
+    layout.draw(drawing.Point.at(5.0, 5.0), mut page.ops)
+    let out = ""
+    for op in page.ops { if op is .Glyphs(run) { out.push("${fonts.book.get(run.face).family}(${run.text})") } }
+    out
+}
+
+test "a character with the selector for emoji, a key and what is joined are pictures" {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("text.ttf", font_of("Text", [32, '#', '1', 0x263a, 0x2640, 0x2764]))
+    files.insert("emoji.ttf", font_of("Noto Color Emoji", [32, '#', '1', 0x200d, 0x20e3, 0x2640, 0x2764, 0xfe0f, 0x1f3c3, 0x1f525, 0x1f600]))
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let installed = drawing_fonts.list_fonts("text.ttf")
+        for f in drawing_fonts.list_fonts("emoji.ttf") { installed.push(f.clone()) }
+        let fonts = TextFonts.new(drawing_fonts.FontBook.new(installed))
+        for (text, wanted) in [
+            ("1 #", "Text(1 #)"), ("1\u{20e3}", "Noto Color Emoji(1\u{20e3})"), ("1\u{fe0f}\u{20e3}1", "Noto Color Emoji(1\u{fe0f}\u{20e3})Text(1)")
+            ("\u{2764}", "Text(\u{2764})"), ("\u{2764}\u{fe0f}", "Noto Color Emoji(\u{2764}\u{fe0f})"), ("\u{2764}\u{fe0e}", "Text(\u{2764}\u{fe0e})")
+            ("\u{2764}\u{fe0f}\u{200d}\u{1f525}", "Noto Color Emoji(\u{2764}\u{fe0f}\u{200d}\u{1f525})")
+            // The sign for women is in both, and belongs to the runner.
+            ("\u{1f3c3}\u{200d}\u{2640}", "Noto Color Emoji(\u{1f3c3}\u{200d}\u{2640})"), ("\u{2640}", "Text(\u{2640})")
+            // The font of emoji doesn't have it.
+            ("\u{263a}\u{fe0f}", "Text(\u{263a}\u{fe0f})")
+        ] {
+            assert drawn_with(mut fonts, "Text", text) == wanted
+        }
+    }
+}
+
+test "a font that comes with a document draws its text until it's dropped" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        assert drawn_with(mut fonts, "Mine", "AB") == "Noto Sans(AB)"
+        fonts.embed("Mine", drawing_fonts.PLAIN, font_of("Whatever", ['A', 'B']), "")?
+        assert drawn_with(mut fonts, "mine", "AB") == "Mine(AB)"
+        assert drawn_with(mut fonts, "Mine", "AC") == "Mine(A)Noto Sans(C)"
+        fonts.drop_embedded()
+        assert drawn_with(mut fonts, "Mine", "AB") == "Noto Sans(AB)"
+        // The next document has another one with this name.
+        fonts.embed("Mine", drawing_fonts.PLAIN, font_of("Whatever", ['B']), "")?
+        assert drawn_with(mut fonts, "Mine", "AB") == "Noto Sans(A)Mine(B)"
+    }
+}
+
+test "characters stand upright in a column, and Latin words and brackets lie" {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("a.ttf", font_of("Text", [32, 'a', 'b', 0x3001, 0x300c, 0x3063, 0x30fc, 0x4e2d, 0x65e5]))
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("a.ttf")))
+        let layout = layout_paragraph(mut fonts, [TextRun { text: "ab\u{65e5}\u{4e2d}\u{300c}\u{30fc}\u{3063}\u{3001} a", style: TextStyle { family: "Text", size: 20.0 } }], ParagraphOptions {})
+        let ops: Vec<drawing.Op> = []
+        layout.draw(drawing.Point.at(5.0, 50.0), mut ops)
+        let inner = drawing.Op.Group(drawing.GroupOp { ops, tags: [drawing.Tag.of(.Paragraph)] })
+        let up = fonts.stand_up([inner])
+        let .Group(all) = up[0] else {
+            assert false
+            return
+        }
+        assert all.tags.len() == 1
+        let (said, x) = ("", 5.0f64)
+        for op in all.ops {
+            match op {
+                .Glyphs(run) => {
+                    assert (run.x - x).abs() < 0.001
+                    x += run.width
+                    said.push("${run.text}|")
+                }
+                .Group(g) => {
+                    let .Glyphs(run) = g.ops[0] else { continue }
+                    assert (run.x - x).abs() < 0.001
+                    x += run.width
+                    said.push("^${run.text}|")
+                    // After all is turned to the right, it isn't turned any more.
+                    let whole = g.transform.then(drawing.Transform.rotate(90.0))
+                    let (a, b) = (whole.apply(drawing.Point.at(0.0, 0.0)), whole.apply(drawing.Point.at(1.0, 0.0)))
+                    assert (b.x - a.x - 1.0).abs() < 0.001 && (b.y - a.y).abs() < 0.001
+                    // The first ones stay in their squares.
+                    let middle = drawing.Point.at(run.x + run.width / 2.0, run.y - 7.6)
+                    let there = g.transform.apply(middle)
+                    if run.text == "\u{65e5}" { assert (there.x - middle.x).abs() + (there.y - middle.y).abs() < 0.001 }
+                }
+                _ => {}
+            }
+        }
+        assert said == "ab|^\u{65e5}|^\u{4e2d}|\u{300c}\u{30fc}|^\u{3063}|^\u{3001}| a|"
+        // Without such characters nothing changes.
+        let plain = layout_paragraph(mut fonts, [TextRun { text: "ab a", style: TextStyle { family: "Text", size: 20.0 } }], ParagraphOptions {})
+        let steps: Vec<drawing.Op> = []
+        plain.draw(drawing.Point.at(5.0, 50.0), mut steps)
+        assert fonts.stand_up(steps) == steps
+    }
+}

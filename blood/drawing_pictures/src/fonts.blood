@@ -12,7 +12,7 @@ impl drawing_raster.GlyphSource for BookFonts {
         let f = fonts.book.get(face)
         .Some(drawing_raster.FaceStyle {
             units_per_em: fonts.book.units_per_em(face), x_scale: f.x_scale, fake_bold: f.fake_bold, fake_italic: f.fake_italic,
-            has_pictures: fonts.book.font(face).has_pictures(),
+            has_pictures: fonts.book.font(face).has_pictures() || fonts.book.font(face).has_colors(),
         })
     }
     fn outline(fonts: BookFonts, face: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { fonts.book.outline(face, glyph) }
@@ -29,12 +29,13 @@ const MAX_GLYPH_PICTURES: u64 = 256 * 1024 * 1024
 fn read_glyph_pictures(ops: [drawing.Op], mut book: drawing_fonts.FontBook, depth: u64) -> std.BTreeMap<u64, drawing_raster.GlyphPicture> needs { drawing_fonts.FontFiles } {
     let out = std.BTreeMap.new<u64, drawing_raster.GlyphPicture>()
     let bytes: u64 = 0
-    let found: Vec<(drawing.FaceId, u32)> = []
+    let found: Vec<(drawing.FaceId, u32, drawing.Color)> = []
     find_glyphs(ops, book, depth, mut found)
-    for (face, glyph) in found {
+    for (face, glyph, color) in found {
         let key = glyph_key(face, glyph)
         if bytes > MAX_GLYPH_PICTURES || out.contains(key) { continue }
         let made = book.picture(face, glyph)
+        if made.is_none() { made = drawing_text.picture_in_colors(book, face, glyph, color) }
         if move made is .Some(g) {
             let drawing_fonts.GlyphPicture { data, place } = move g
             let picture: Option<drawing.Picture> = match move data { .Png(png) => decoded(png), .Pixels(p) => .Some(move p) }
@@ -48,11 +49,11 @@ fn read_glyph_pictures(ops: [drawing.Op], mut book: drawing_fonts.FontBook, dept
 }
 
 /// The glyphs of all faces that have pictures.
-fn find_glyphs(ops: [drawing.Op], book: drawing_fonts.FontBook, depth: u64, mut out: Vec<(drawing.FaceId, u32)>) {
+fn find_glyphs(ops: [drawing.Op], book: drawing_fonts.FontBook, depth: u64, mut out: Vec<(drawing.FaceId, u32, drawing.Color)>) {
     if depth == 0 { return }
     for op in ops {
         match op {
-            .Glyphs(run) => if book.font(run.face).has_pictures() { for g in run.glyphs { out.push((run.face, g.id)) } }
+            .Glyphs(run) => if book.font(run.face).has_pictures() || book.font(run.face).has_colors() { for g in run.glyphs { out.push((run.face, g.id, run.color)) } }
             .Group(g) => find_glyphs(g.ops, book, depth - 1, mut out)
             .Shadow(s) => find_glyphs(s.ops, book, depth - 1, mut out)
             _ => {}

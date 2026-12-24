@@ -1,0 +1,623 @@
+/// The records of EMF+, the metafiles of GDI+. Newer programs write only them, and Office does for charts and SmartArt.
+namespace drawing_pictures
+
+/// What the drawing depends on, apart from the objects.
+struct PlusState {
+    world: drawing.Transform = drawing.Transform {}
+    unit: u64 = 2
+    scale: f64 = 1.0
+    /// From the pixels of a container to those of the device.
+    base: drawing.Transform = drawing.Transform {}
+    /// How many of the clips belong to what is around the container.
+    kept_clips: u64 = 0
+    clips: Vec<u64> = []
+}
+
+struct SavedPlus { index: u64, state: PlusState }
+
+/// An object that is spread over several records.
+struct PlusPart { id: u64, kind: u64, size: u64, data: std.bytes.Bytes }
+
+struct Plus {
+    /// Whether the file has records of EMF+ that count, because no plain ones say the same.
+    leads: bool = false
+    /// Whether plain ones say the same.
+    is_dual: bool = false
+    /// Whether plain records count until the next one of EMF+.
+    is_plain: bool = false
+    /// The clips of the plain records.
+    plain_clips: Vec<u64> = []
+    state: PlusState = PlusState {}
+    saved: Vec<SavedPlus> = []
+    objects: std.BTreeMap<u64, PlusObject> = std.BTreeMap.new<u64, PlusObject>()
+    unfinished: Option<PlusPart> = .None
+}
+
+/// The records in a comment of an EMF, if it has some.
+fn plus_records(r: [u8]) -> Option<[u8]> {
+    let size = le_u32(r, 8)?
+    if size < 4 || !std.bytes.eq(part(r, 12, 4)?, b"EMF+") { return .None }
+    part(r, 16, size - 4)
+}
+
+fn Player.play_plus(mut p: Player, mut plus: Plus, bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let (kind, flags) = (le_u16(bytes, at) ?? 0, le_u16(bytes, at + 2) ?? 0)
+        let (size, length) = (le_u32(bytes, at + 4) ?? 0, le_u32(bytes, at + 8) ?? 0)
+        // Objects that are used again and again count each time.
+        if size < 12 || p.points > MAX_POINTS { return }
+        let whole = part(bytes, at, size) ?? rest(bytes, at) ?? []
+        let data = part(whole, 12, length) ?? rest(whole, 12) ?? []
+        if kind == 0x4001 {
+            plus.is_dual = flags & 1 != 0
+            plus.leads = !plus.is_dual
+        }
+        if plus.is_dual { return }
+        if plus.is_plain {
+            p.flush(mut pictures)
+            p.state.clips = std.mem.take(mut plus.plain_clips)
+            plus.is_plain = false
+        }
+        if kind == 0x4008 {
+            p.plus_part(mut plus, flags, whole, data, mut pictures)
+        } else {
+            p.plus_finish(mut plus, mut pictures)
+            // A record that makes no sense is skipped.
+            let _ = if kind == 0x401c {
+                p.plus_string(plus, flags, data, mut fonts, mut pictures)
+            } else if kind == 0x4036 {
+                p.plus_letters(plus, flags, data, mut fonts, mut pictures)
+            } else if kind >= 0x4009 && kind < 0x401c {
+                p.plus_shape(plus, kind, flags, data, mut pictures)
+            } else {
+                p.plus_change(mut plus, kind, flags, data, mut pictures)
+            }
+        }
+        at += size
+    }
+}
+
+/// Takes an object as it is when no more of it comes.
+fn Player.plus_finish(mut p: Player, mut plus: Plus, mut pictures: drawing.Pictures) {
+    let before = std.mem.take(mut plus.unfinished)
+    if move before is .Some(b) { p.plus_keep(mut plus, b.id, b.kind, b.data, mut pictures) }
+}
+
+/// Adds to the objects, or to one that isn't complete yet.
+fn Player.plus_part(mut p: Player, mut plus: Plus, flags: u64, whole: [u8], data: [u8], mut pictures: drawing.Pictures) {
+    let (id, kind, goes_on) = (flags & 255, (flags >> 8) & 127, flags & 0x8000 != 0)
+    let is_next = if plus.unfinished is .Some(b) { b.id == id && b.kind == kind } else { false }
+    if !is_next { p.plus_finish(mut plus, mut pictures) }
+    let part = std.mem.take(mut plus.unfinished) ?? PlusPart { id, kind, size: 0, data: std.bytes.Bytes.new() }
+    if !goes_on && !is_next {
+        p.plus_keep(mut plus, id, kind, data, mut pictures)
+        return
+    }
+    if goes_on {
+        // Files have the size of the data before that of the object, though the description says the other order.
+        let (first, second) = (le_u32(whole, 8) ?? 0, le_u32(whole, 12) ?? 0)
+        part.size = if first + 12 == whole.len && second + 16 != whole.len { second } else { first }
+        part.data.push_bytes(rest(whole, 16) ?? [])
+    } else {
+        // The last part may have the size of the object, too.
+        let repeats = le_u32(data, 0) == .Some(part.size) && part.data.len() + data.len == part.size + 4
+        part.data.push_bytes(if repeats { data[4..data.len] } else { data })
+    }
+    if goes_on && part.data.len() < part.size {
+        plus.unfinished = .Some(part)
+    } else {
+        p.plus_keep(mut plus, id, kind, part.data, mut pictures)
+    }
+}
+
+fn Player.plus_keep(mut p: Player, mut plus: Plus, id: u64, kind: u64, data: [u8], mut pictures: drawing.Pictures) {
+    let made = p.plus_object(kind, data, mut pictures)
+    // One that can't be read must not leave the old one in its place.
+    if move made is .Some(object) { plus.objects.insert(id, object) } else { let _ = plus.objects.remove(id) }
+}
+
+/// How many pixels of the device one of a unit is, across and down.
+fn Player.plus_unit(p: Player, unit: u64) -> drawing.Point {
+    let inches = match unit { 3 => 1.0 / 72.0, 4 => 1.0, 5 => 1.0 / 300.0, 6 => 1.0 / 25.4, _ => { return drawing.Point.at(1.0, 1.0) } }
+    drawing.Point.at(p.per_mm.x * 25.4 * inches, p.per_mm.y * 25.4 * inches)
+}
+
+/// From units of the drawing to points.
+fn Player.plus_transform(p: Player, plus: Plus) -> drawing.Transform {
+    let s: view PlusState = plus.state
+    let by = p.plus_unit(s.unit)
+    s.world.then(drawing.Transform.scale(by.x * s.scale, by.y * s.scale)).then(s.base).then(p.to_page)
+}
+
+/// Plain records count from here on, inside of the clips of now.
+fn Player.plus_plain(mut p: Player, mut plus: Plus, mut pictures: drawing.Pictures) {
+    p.flush(mut pictures)
+    plus.plain_clips = p.state.clips.clone()
+    plus.is_plain = true
+}
+
+/// The records that change what comes after them.
+fn Player.plus_change(mut p: Player, mut plus: Plus, kind: u64, flags: u64, data: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let f = Feed { data }
+    match kind {
+        0x4004 => p.plus_plain(mut plus, mut pictures)
+        0x4025 => p.plus_save(mut plus, f.number()?)
+        0x4026 | 0x4029 => p.plus_restore(mut plus, f.number()?, mut pictures)
+        0x4027 => {
+            let (to, from) = (f.rect(.Real)?, f.rect(.Real)?)
+            p.plus_save(mut plus, f.number()?)
+            let by = p.plus_unit(flags >> 8)
+            let (across, down) = (from.w * by.x, from.h * by.y)
+            if across == 0.0 || down == 0.0 { return .None }
+            let (sx, sy) = (to.w / across, to.h / down)
+            let inside = drawing.Transform { sx, sy, tx: to.x - from.x * by.x * sx, ty: to.y - from.y * by.y * sy }
+            p.plus_enter(mut plus, inside)
+        }
+        0x4028 => {
+            p.plus_save(mut plus, f.number()?)
+            p.plus_enter(mut plus, drawing.Transform {})
+        }
+        0x402a => plus.state.world = f.transform()?
+        0x402b => plus.state.world = drawing.Transform {}
+        0x402c | 0x402d | 0x402e | 0x402f => {
+            let change = match kind {
+                0x402c => f.transform()?
+                0x402f => drawing.Transform.rotate(f.real()?)
+                _ => {
+                    let x = f.real()?
+                    if kind == 0x402d { drawing.Transform.translate(x, f.real()?) } else { drawing.Transform.scale(x, f.real()?) }
+                }
+            }
+            let world = plus.state.world
+            plus.state.world = if flags & 0x2000 != 0 { world.then(change) } else { change.then(world) }
+        }
+        0x4030 => {
+            plus.state.unit = flags & 255
+            plus.state.scale = f.real()?
+        }
+        0x4031 => {
+            p.flush(mut pictures)
+            p.state.clips.truncate(plus.state.kept_clips)
+        }
+        0x4032 => {
+            let path = Draft {}
+            path.add_box(real_box(f.rect(.Real)?)?)
+            p.plus_clip(plus, PlusRegion { paths: [path] }, (flags >> 8) & 15, mut pictures)
+        }
+        0x4033 => { if plus.objects.get_view(flags & 255) is .Some(.Path(path)) { p.plus_clip(plus, PlusRegion { paths: [path.clone()] }, (flags >> 8) & 15, mut pictures) } }
+        0x4034 => {
+            if plus.objects.get_view(flags & 255) is .Some(.Region(area)) {
+                let paths: Vec<Draft> = []
+                for d in area.paths { paths.push(d.clone()) }
+                p.plus_clip(plus, PlusRegion { paths }, (flags >> 8) & 15, mut pictures)
+            }
+        }
+        0x4035 => {
+            let by = drawing.Point.at(f.real()?, f.real()?)
+            let t = p.plus_transform(plus)
+            p.move_clips_between(t.apply(drawing.Point {}), t.apply(by), mut pictures)
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// A container has its own transform, and can't draw outside of the clips around it.
+fn Player.plus_enter(p: Player, mut plus: Plus, inside: drawing.Transform) {
+    let by = p.plus_unit(plus.state.unit)
+    let s: view PlusState = plus.state
+    let base = inside.then(s.world).then(drawing.Transform.scale(by.x * s.scale, by.y * s.scale)).then(s.base)
+    plus.state = PlusState { base, kept_clips: p.state.clips.len() }
+}
+
+fn Player.plus_save(p: Player, mut plus: Plus, index: u64) {
+    if plus.saved.len() >= MAX_SAVED { return }
+    let state = plus.state.clone()
+    state.clips = p.state.clips.clone()
+    plus.saved.push(SavedPlus { index, state })
+}
+
+/// Back to the state with this number. Those that were saved after it are gone.
+fn Player.plus_restore(mut p: Player, mut plus: Plus, index: u64, mut pictures: drawing.Pictures) {
+    let at = plus.saved.len()
+    while at > 0 && plus.saved[at - 1].index != index { at -= 1 }
+    if at == 0 { return }
+    p.flush(mut pictures)
+    plus.state = plus.saved[at - 1].state.clone()
+    p.state.clips = std.mem.take(mut plus.state.clips)
+    plus.saved.truncate(at - 1)
+}
+
+/// Combines the clip with a region, by the numbers of GDI+: replace, both, either, only one, without the new one, and the
+/// new one without the old one.
+fn Player.plus_clip(mut p: Player, plus: Plus, area: PlusRegion, how: u64, mut pictures: drawing.Pictures) {
+    let t = p.plus_transform(plus)
+    let added: Vec<Draft> = []
+    for d in area.paths {
+        if !p.allows(d.path.segments.len()) { return }
+        let made = d.clone().finished(t)
+        added.push(Draft { path: if move made is .Some(path) { path } else { nowhere() } })
+    }
+    p.flush(mut pictures)
+    let kept = plus.state.kept_clips
+    let old: Vec<Draft> = []
+    for i in kept..p.state.clips.len() { old.push(Draft { path: p.clip_paths[p.state.clips[i]].clone() }) }
+    let all = if how == 0 { PlusRegion { paths: added } } else { joined_regions(PlusRegion { paths: old }, PlusRegion { paths: added }, how) }
+    p.state.clips.truncate(kept)
+    for d in all.paths {
+        let path = if d.path.segments.is_empty() { nowhere() } else { d.path.clone() }
+        if p.state.clips.len() < MAX_CLIPS && p.allows(path.segments.len()) {
+            p.state.clips.push(p.clip_paths.len())
+            p.clip_paths.push(path)
+        }
+    }
+}
+
+/// A clip that nothing on the page is inside of.
+fn nowhere() -> drawing.Path {
+    let d = Draft {}
+    d.add_box(drawing.Rect.new(-9.0e6, -9.0e6, 1.0, 1.0))
+    d.path
+}
+
+/// A brush by its number, or a color.
+fn Plus.brush(plus: Plus, flags: u64, v: u64) -> Option<PlusBrush> {
+    if flags & 0x8000 != 0 { return .Some(.Solid(plus_color(v))) }
+    if plus.objects.get_view(v) is .Some(.Brush(b)) { .Some(b.clone()) } else { .None }
+}
+
+fn plus_fill(brush: PlusBrush, t: drawing.Transform, mut pictures: drawing.Pictures) -> drawing.Fill {
+    match brush {
+        .Solid(color) => .Solid(color)
+        .Hatch(name, front, back) => drawing_raster.pattern_fill(PLUS_HATCHES[name], front, back, mut pictures) ?? .Solid(between_colors(front, back, 0.5))
+        .Texture(b, place) => {
+            let all = place.then(t)
+            let (at, by) = (all.apply(drawing.Point {}), scales(all))
+            .Tile { picture: b.id, tile: drawing.Rect.new(at.x, at.y, std.f64.max(b.w * by.x, 0.01), std.f64.max(b.h * by.y, 0.01)), smooth: true }
+        }
+        .Linear(l) => {
+            let all = l.transform.then(t)
+            let (from, to) = (all.apply(drawing.Point.at(l.box.x, l.box.y)), all.apply(drawing.Point.at(l.box.x + l.box.w, l.box.y)))
+            // Colors change at a right angle to the sides, also when the transform slants them.
+            let (across, down) = (0.0 - all.sy, all.kx)
+            let size = across * across + down * down
+            if size > 0.0 {
+                let part = ((to.x - from.x) * across + (to.y - from.y) * down) / size
+                to = drawing.Point.at(from.x + across * part, from.y + down * part)
+            }
+            .Linear { from, to, stops: l.stops.clone() }
+        }
+        .Radial(r) => {
+            let all = r.transform.then(t)
+            let by = scales(all)
+            .Radial { center: all.apply(r.center), radius: std.f64.max(r.radius * (by.x + by.y) / 2.0, 0.01), stops: r.stops.clone() }
+        }
+    }
+}
+
+/// Draws with a brush.
+fn Player.plus_paint(mut p: Player, plus: Plus, draft: Draft, by: Option<PlusBrush>, even_odd: bool, mut pictures: drawing.Pictures) {
+    let .Some(brush) = by else { return }
+    if !p.allows(draft.path.segments.len()) { return }
+    let t = p.plus_transform(plus)
+    let made = draft.clone().finished(t)
+    let .Some(path) = move made else { return }
+    let fill = plus_fill(brush, t, mut pictures)
+    p.push(mut pictures, .Path(drawing.PathOp { path, fill: .Some(fill), even_odd }))
+}
+
+/// Draws with a pen, by its number.
+fn Player.plus_line(mut p: Player, plus: Plus, draft: Draft, id: u64, mut pictures: drawing.Pictures) {
+    let .Some(.Pen(pen)) = plus.objects.get_view(id) else { return }
+    if !p.allows(draft.path.segments.len()) { return }
+    let t = p.plus_transform(plus)
+    let thinnest = scales(p.to_page).x
+    let by = p.plus_unit(pen.unit)
+    let scale = if pen.unit == 0 { std.f64.sqrt(std.f64.abs(t.sx * t.sy - t.kx * t.ky)) } else { by.x * thinnest }
+    let width = std.f64.max(std.f64.max(pen.width * scale, thinnest), 0.25)
+    let dash: Vec<f64> = []
+    for d in pen.dash { dash.push(d * width) }
+    let made = draft.clone().finished(t)
+    let .Some(path) = move made else { return }
+    let tips = Draft {}
+    if pen.start is .Some(a) { add_tip(mut path, a, width, .Start, mut tips) }
+    if pen.end is .Some(a) { add_tip(mut path, a, width, .End, mut tips) }
+    p.push(mut pictures, .Path(drawing.PathOp { path, stroke: .Some(drawing.Stroke { color: pen.color, width, dash, cap: pen.cap, join: pen.join }) }))
+    let arrows = (move tips).finished(drawing.Transform {})
+    if move arrows is .Some(path) { p.push(mut pictures, .Path(drawing.PathOp { path, fill: .Some(.Solid(pen.color)) })) }
+}
+
+@derive(Copy, Eq)
+enum Side { Start, End }
+
+/// Adds an arrow at one side of a path to `tips`, and makes a straight line there shorter so that it ends inside of it.
+fn add_tip(mut path: drawing.Path, arrow: Arrow, width: f64, side: Side, mut tips: Draft) {
+    let n = path.segments.len()
+    if n < 2 || path.segments[n - 1] == .Close { return }
+    let at = if side == .Start { 1 } else { n - 1 }
+    let .Some(before) = ending(path.segments[at - 1]) else { return }
+    let .Some(after) = ending(path.segments[at]) else { return }
+    let (tip, away) = if side == .Start { (before, after) } else { (after, before) }
+    match path.segments[at] {
+        .Quad(c, _) => away = c
+        .Cubic(a, b, _) => away = if side == .Start { a } else { b }
+        _ => {}
+    }
+    let (x, y) = (away.x - tip.x, away.y - tip.y)
+    let long = std.f64.sqrt(x * x + y * y)
+    if long < 1.0e-6 { return }
+    let (x, y, across, down) = (x / long, y / long, arrow.length * width, arrow.width * width / 2.0)
+    tips.move_to(tip)
+    tips.line_to(drawing.Point.at(tip.x + x * across - y * down, tip.y + y * across + x * down))
+    tips.line_to(drawing.Point.at(tip.x + x * across + y * down, tip.y + y * across - x * down))
+    tips.close()
+    if path.segments[at] is .Line(_) {
+        let short = std.f64.min(across * 0.9, long)
+        let inner = drawing.Point.at(tip.x + x * short, tip.y + y * short)
+        if side == .Start { path.segments[0] = .Move(inner) } else { path.segments[at] = .Line(inner) }
+    }
+}
+
+fn ending(s: drawing.Segment) -> Option<drawing.Point> { match s { .Move(p) | .Line(p) | .Quad(_, p) | .Cubic(_, _, p) => .Some(p), .Close => .None } }
+
+fn lines_through(points: [drawing.Point], closed: bool) -> Draft {
+    let d = Draft {}
+    for i in 0..points.len { if i == 0 { d.move_to(points[0]) } else { d.line_to(points[i]) } }
+    if closed && points.len > 0 { d.close() }
+    d
+}
+
+/// A soft curve through all points from `from` to `to`.
+fn curve_through(points: [drawing.Point], tension: f64, closed: bool, from: u64, to: u64) -> Draft {
+    let d = Draft {}
+    let n = points.len
+    if n < 2 { return d }
+    let k = clamped(tension, 100.0) / 3.0
+    d.move_to(points[from])
+    for i in from..to {
+        let (a, b) = (points[i % n], points[(i + 1) % n])
+        let before = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { a }
+        let after = if closed || i + 2 < n { points[(i + 2) % n] } else { b }
+        d.cubic_to(drawing.Point.at(a.x + (b.x - before.x) * k, a.y + (b.y - before.y) * k), drawing.Point.at(b.x - (after.x - a.x) * k, b.y - (after.y - a.y) * k), b)
+    }
+    if closed { d.close() }
+    d
+}
+
+/// Part of the ellipse in a box, with angles in degrees that count clockwise.
+fn plus_bow(box: drawing.Rect, start: f64, sweep: f64, shape: ArcShape) -> Draft {
+    let turn = std.f64.PI / 180.0
+    let (rx, ry) = (box.w / 2.0, box.h / 2.0)
+    if rx <= 0.0 || ry <= 0.0 { return Draft {} }
+    let all = clamped(sweep, 360.0)
+    let from = clamped(start, 1.0e6)
+    // The angles are those of the lines from the middle, not of a circle that is made flat.
+    let (a, b) = (flat_angle(from * turn, rx, ry), flat_angle((from + all) * turn, rx, ry))
+    Bow { center: drawing.Point.at(box.x + rx, box.y + ry), rx, ry, start: a, sweep: b - a }.draft(shape)
+}
+
+fn flat_angle(angle: f64, rx: f64, ry: f64) -> f64 {
+    let turns = std.f64.round(angle / std.f64.TAU) * std.f64.TAU
+    let rest = angle - turns
+    turns + std.f64.atan2(std.f64.sin(rest) * rx, std.f64.cos(rest) * ry)
+}
+
+/// The records that draw shapes and pictures.
+fn Player.plus_shape(mut p: Player, plus: Plus, kind: u64, flags: u64, data: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let f = Feed { data }
+    let points = PlusPoints.of(flags)
+    let id = flags & 255
+    match kind {
+        0x4009 => {
+            let color = f.color()?
+            // Clear paints over everything, whatever the transform is.
+            let page = Draft {}
+            page.add_box(drawing.Rect.new(-1.0, -1.0, MAX_SIDE + 2.0, MAX_SIDE + 2.0))
+            if color.a > 0 { p.push(mut pictures, .Path(drawing.PathOp { path: page.path, fill: .Some(.Solid(color)) })) }
+        }
+        0x400a | 0x400b => {
+            let brush: Option<PlusBrush> = if kind == 0x400a { plus.brush(flags, f.number()?) } else { .None }
+            let count = f.number()?
+            if !f.holds(count, if points == .Short { 8 } else { 16 }) { return .None }
+            let path = Draft {}
+            for _ in 0..count { if real_box(f.rect(points)?) is .Some(box) { path.add_box(box) } }
+            if kind == 0x400a { p.plus_paint(plus, path, brush, false, mut pictures) } else { p.plus_line(plus, path, id, mut pictures) }
+        }
+        0x400c => {
+            let brush = plus.brush(flags, f.number()?)
+            let count = f.number()?
+            p.plus_paint(plus, lines_through(f.points(count, points)?, true), brush, true, mut pictures)
+        }
+        0x400d => {
+            let count = f.number()?
+            p.plus_line(plus, lines_through(f.points(count, points)?, flags & 0x2000 != 0), id, mut pictures)
+        }
+        0x400e | 0x400f => {
+            let brush: Option<PlusBrush> = if kind == 0x400e { plus.brush(flags, f.number()?) } else { .None }
+            let path = Draft {}
+            path.add_ellipse(real_box(f.rect(points)?)?)
+            if kind == 0x400e { p.plus_paint(plus, path, brush, true, mut pictures) } else { p.plus_line(plus, path, id, mut pictures) }
+        }
+        0x4010 | 0x4011 | 0x4012 => {
+            let brush: Option<PlusBrush> = if kind == 0x4010 { plus.brush(flags, f.number()?) } else { .None }
+            let (start, sweep) = (f.real()?, f.real()?)
+            let path = plus_bow(real_box(f.rect(points)?)?, start, sweep, if kind == 0x4012 { .Open } else { .Pie })
+            if kind == 0x4010 { p.plus_paint(plus, path, brush, true, mut pictures) } else { p.plus_line(plus, path, id, mut pictures) }
+        }
+        0x4013 => {
+            let brush = plus.brush(flags, f.number()?)
+            if plus.objects.get_view(id) is .Some(.Region(area)) { p.plus_region_paint(plus, area, brush, mut pictures) }
+        }
+        0x4014 => {
+            let brush = plus.brush(flags, f.number()?)
+            if plus.objects.get_view(id) is .Some(.Path(path)) { p.plus_paint(plus, path, brush, true, mut pictures) }
+        }
+        0x4015 => {
+            let pen = f.number()?
+            if plus.objects.get_view(id) is .Some(.Path(path)) { p.plus_line(plus, path, pen, mut pictures) }
+        }
+        0x4016 | 0x4017 => {
+            let brush: Option<PlusBrush> = if kind == 0x4016 { plus.brush(flags, f.number()?) } else { .None }
+            let (tension, count) = (f.real()?, f.number()?)
+            let through = f.points(count, points)?
+            let path = curve_through(through, tension, true, 0, through.len())
+            if kind == 0x4016 { p.plus_paint(plus, path, brush, flags & 0x2000 == 0, mut pictures) } else { p.plus_line(plus, path, id, mut pictures) }
+        }
+        0x4018 => {
+            let (tension, from, pieces, count) = (f.real()?, f.number()?, f.number()?, f.number()?)
+            let through = f.points(count, points)?
+            if from + pieces >= count { return .None }
+            p.plus_line(plus, curve_through(through, tension, false, from, from + pieces), id, mut pictures)
+        }
+        0x4019 => {
+            let count = f.number()?
+            let through = f.points(count, points)?
+            let path = Draft {}
+            if count >= 4 { path.move_to(through[0]) }
+            for i in 0..std.num.max(count, 1) - 1 { if i % 3 == 2 { path.cubic_to(through[i - 1], through[i], through[i + 1]) } }
+            p.plus_line(plus, path, id, mut pictures)
+        }
+        0x401a | 0x401b => {
+            let .Some(.Picture(picture)) = plus.objects.get_view(id) else { return .None }
+            f.at += 8
+            let from = f.rect(.Real)?
+            let place = if kind == 0x401a {
+                let to = f.rect(points)?
+                drawing.Transform { sx: to.w, sy: to.h, tx: to.x, ty: to.y }
+            } else {
+                // Where the top left, top right and bottom left corners go.
+                if f.number()? != 3 { return .None }
+                let c = f.points(3, points)?
+                drawing.Transform { sx: c[1].x - c[0].x, ky: c[1].y - c[0].y, kx: c[2].x - c[0].x, sy: c[2].y - c[0].y, tx: c[0].x, ty: c[0].y }
+            }
+            let crop = area_of(picture.w, picture.h, from)
+            let transform = place.then(p.plus_transform(plus))
+            if !is_near(transform.apply(drawing.Point.at(0.0, 0.0))) || !is_near(transform.apply(drawing.Point.at(1.0, 1.0))) { return .None }
+            p.push(mut pictures, .Group(drawing.GroupOp { transform, ops: [.Picture(drawing.PictureOp { picture: picture.id, rect: drawing.Rect.new(0.0, 0.0, 1.0, 1.0), crop })] }))
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Fills a region: its last path, cut by the ones before.
+fn Player.plus_region_paint(mut p: Player, plus: Plus, area: PlusRegion, brush: Option<PlusBrush>, mut pictures: drawing.Pictures) {
+    let before = p.state.clips.clone()
+    let whole = Draft {}
+    whole.add_box(drawing.Rect.new(-1.0e6, -1.0e6, 2.0e6, 2.0e6))
+    let n = std.num.min(area.paths.len(), MAX_CLIPS)
+    for i in 1..n { p.plus_clip(plus, PlusRegion { paths: [area.paths[i].clone()] }, 1, mut pictures) }
+    p.plus_paint(plus, if n > 0 { area.paths[0].clone() } else { whole }, brush, false, mut pictures)
+    if n > 1 {
+        p.flush(mut pictures)
+        p.state.clips = before
+    }
+}
+
+/// The size of letters in units of the drawing.
+fn Player.plus_size(p: Player, plus: Plus, font: PlusFont) -> f64 {
+    if font.unit == 0 { return font.size }
+    font.size * p.plus_unit(font.unit).y / std.f64.max(std.f64.abs(p.plus_unit(plus.state.unit).y * plus.state.scale), 1.0e-9)
+}
+
+/// Text in a box, with lines that are broken where it ends.
+fn Player.plus_string(mut p: Player, plus: Plus, flags: u64, data: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<()> needs { drawing_fonts.FontFiles } {
+    let f = Feed { data }
+    let brush = plus.brush(flags, f.number()?)?
+    let (format_id, count) = (f.number()?, std.num.min(f.number()?, MAX_TEXT))
+    let box = f.rect(.Real)?
+    let text = text_of_units(utf16_of(f.bytes(count * 2)?))
+    let .Some(.Font(font)) = plus.objects.get_view(flags & 255) else { return .None }
+    let format = if plus.objects.get_view(format_id) is .Some(.Format(found)) { found } else { PlusFormat {} }
+    let t = p.plus_transform(plus)
+    let scale = scales(t).y
+    let em = p.plus_size(plus, font)
+    let size = em * scale
+    if text.trim_view().is_empty() || !(size >= 0.1 && size <= MAX_SIDE) { return .None }
+    let style = drawing_text.TextStyle {
+        family: font.family.clone(), size, emphasis: font.emphasis, underline: font.underline, strike: font.strike, color: brush.main_color(),
+    }
+    let runs = [drawing_text.TextRun { text, style }]
+    let margin = std.f64.max(em * format.margin, 0.0)
+    let right_to_left = format.flags & 1 != 0
+    let layout = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions { right_to_left })
+    let room = (box.w - margin * 2.0) * scale
+    // A font that stands in may be a little wider, and must not break a line for that.
+    if box.w > 0.0 && room > 0.0 && format.flags & 0x1000 == 0 && layout.width > room * 1.08 {
+        layout = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions { width: .Some(room), right_to_left })
+    }
+    let height = layout.height / scale
+    let y = box.y + match format.down { 1 => (box.h - height) / 2.0, 2 => box.h - height, _ => 0.0 }
+    let ops: Vec<drawing.Op> = []
+    let place = drawing.Transform.scale(1.0 / scale, 1.0 / scale).then(drawing.Transform.translate(box.x, y)).then(t)
+    // The near side is the right one for text from right to left.
+    let across = if right_to_left { 2 - std.num.min(format.across, 2) } else { format.across }
+    for i in 0..layout.lines.len() {
+        let (left, top, width) = (layout.lines[i].x, layout.lines[i].top, layout.lines[i].width / scale)
+        let x = match across { 1 => (box.w - width) / 2.0, 2 => box.w - margin - width, _ => margin }
+        layout.draw_lines(i, i + 1, drawing.Point.at(x * scale - left, top), mut ops)
+    }
+    p.push(mut pictures, .Group(drawing.GroupOp { transform: place, ops }))
+    .Some(())
+}
+
+fn utf16_of(bytes: [u8]) -> Vec<u32> {
+    let units: Vec<u32> = Vec.with_capacity(bytes.len / 2)
+    for i in 0..bytes.len / 2 { units.push(std.bytes.load_u16_le(bytes, i * 2).to_u32()) }
+    units
+}
+
+/// Letters that each have a place, on their baseline. They are drawn word by word, so that they stay words.
+fn Player.plus_letters(mut p: Player, plus: Plus, flags: u64, data: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<()> needs { drawing_fonts.FontFiles } {
+    let f = Feed { data }
+    let brush = plus.brush(flags, f.number()?)?
+    let (options, has_matrix, count) = (f.number()?, f.number()?, f.number()?)
+    if count == 0 || count > MAX_TEXT { return .None }
+    let .Some(.Font(font)) = plus.objects.get_view(flags & 255) else { return .None }
+    let units = utf16_of(f.bytes(count * 2)?)
+    // Only the first one has a place if the others follow from it.
+    let places = f.points(if options & 4 != 0 { 1 } else { count }, .Real)?
+    let shape = if has_matrix != 0 { f.transform() ?? drawing.Transform {} } else { drawing.Transform {} }
+    let t = p.plus_transform(plus)
+    let scale = scales(t).y
+    let em = p.plus_size(plus, font)
+    let size = em * scale
+    if !(size >= 0.1 && size <= MAX_SIDE) { return .None }
+    let style = drawing_text.TextStyle {
+        family: font.family.clone(), size, emphasis: font.emphasis, underline: font.underline, strike: font.strike, color: brush.main_color(),
+    }
+    let ops: Vec<drawing.Op> = []
+    let from: u64 = 0
+    while from < count {
+        let end = from + 1
+        while end < count {
+            if places.len() == count {
+                let (a, b) = (places[end - 1], places[end])
+                if units[end - 1] == 32 || b.x <= a.x || b.x - a.x > em * 2.0 || std.f64.abs(b.y - a.y) > em * 0.01 { break }
+            }
+            end += 1
+        }
+        let word = units[from..end]
+        let text = if options & 1 != 0 { text_of_units(word) } else { p.text_of_glyphs(word, font.family, font.emphasis, mut fonts) }
+        let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: text.clone(), style: style.clone() }], drawing_text.ParagraphOptions {})
+        let first = from
+        from = end
+        if text.trim_view().is_empty() || layout.lines.is_empty() { continue }
+        let line: view drawing_text.Line = layout.lines[0]
+        // The places of the file count more than those of a font that stands in.
+        let stretch: f64 = 1.0
+        if places.len() == count && end - first > 1 && line.clusters.len() == end - first {
+            let natural = line.clusters[end - first - 1].x - line.clusters[0].x
+            if natural > 0.0 { stretch = (places[end - 1].x - places[first].x) * scale / natural }
+            if !(stretch >= 0.4 && stretch <= 2.5) { stretch = 1.0 }
+        }
+        let at = places[if places.len() == count { first } else { 0 }]
+        let inner: Vec<drawing.Op> = []
+        layout.draw(drawing.Point.at(0.0, 0.0 - line.baseline), mut inner)
+        let transform = drawing.Transform.scale(stretch / scale, 1.0 / scale).then(shape).then(drawing.Transform.translate(at.x, at.y)).then(t)
+        ops.push(.Group(drawing.GroupOp { transform, ops: inner }))
+    }
+    for op in ops { p.push(mut pictures, op.clone()) }
+    .Some(())
+}

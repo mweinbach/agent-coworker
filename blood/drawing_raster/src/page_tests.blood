@@ -238,3 +238,19 @@ test "what steps cover" {
     let .Some(area) = op_area(.Shadow(drawing.ShadowOp { ops: [square], color: drawing.BLACK, blur: 8.0 })) else { fail Error { message: "none" } }
     assert area.x < 2.0 && area.x + area.w > 38.0
 }
+
+test "a picture that can't be shown leaves the rest of the page" {
+    let pictures = drawing.Pictures.new()
+    let _ = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 9, height: 9, rgba: [1, 2] } })
+    for id in [0u64, 99] {
+        let picture = drawing.PictureId { at: id }
+        let bad: drawing.Op = .Picture(drawing.PictureOp { picture, rect: drawing.Rect.new(0.0, 0.0, 100.0, 100.0) })
+        let tile: drawing.Fill = .Tile { picture, tile: drawing.Rect.new(0.0, 0.0, 5.0, 5.0), smooth: true }
+        let p = shown_with([
+            red_square(0.0, 0.0, 20.0), bad.clone(), .Path(drawing.PathOp { path: box_path(0.0, 0.0, 100.0, 100.0), fill: .Some(tile) }),
+            within(diamond(), [bad, red_square(40.0, 40.0, 20.0)]), red_square(80.0, 80.0, 20.0),
+        ], pictures)?
+        for at in [10u64, 50, 90] { assert pixel(p, at, at) == RED_PIXEL }
+        assert pixel(p, 30, 30) == WHITE_PIXEL
+    }
+}

@@ -1,0 +1,123 @@
+/// How the notes of a camera say that a photo has to be turned.
+namespace drawing_raster
+
+/// How to turn a photo that was taken with the camera on its side: first mirrored, then turned clockwise. These are the
+/// `flipH` and `rot` of a picture in an Office file.
+///
+/// Office shows the pixels of a picture as they are, whatever its notes say. It's when a photo is inserted that it reads
+/// them, and writes how to turn the picture into the document. Code that inserts pictures has to do the same.
+@derive(Copy, Eq, Show)
+pub struct Orientation {
+    /// 0, 90, 180 or 270.
+    pub degrees: u64 = 0
+    pub mirrored: bool = false
+}
+
+/// Whether there is nothing to do.
+pub fn Orientation.is_plain(how: Orientation) -> bool { how.degrees % 360 == 0 && !how.mirrored }
+
+/// By the number in Exif and TIFF.
+fn orientation_of(number: u64) -> Orientation {
+    match number {
+        2 => Orientation { mirrored: true }
+        3 => Orientation { degrees: 180 }
+        4 => Orientation { degrees: 180, mirrored: true }
+        5 => Orientation { degrees: 270, mirrored: true }
+        6 => Orientation { degrees: 90 }
+        7 => Orientation { degrees: 90, mirrored: true }
+        8 => Orientation { degrees: 270 }
+        _ => Orientation {}
+    }
+}
+
+/// What the notes of a JPEG, PNG, WebP or TIFF say. Nothing to do when there are none, or when they are damaged.
+pub fn orientation(bytes: [u8]) -> Orientation { orientation_of(orientation_number(bytes) ?? 1) }
+
+fn orientation_number(bytes: [u8]) -> Option<u64> {
+    match picture_type(bytes) {
+        .Some(.Tiff) => note_of_orientation(bytes)
+        .Some(.Jpeg) => {
+            let at: u64 = 2
+            while at + 4 <= bytes.len && bytes[at] == 0xff {
+                let marker = bytes[at + 1]
+                if marker == 0xff {
+                    at += 1
+                    continue
+                }
+                // The notes stand before the picture.
+                if marker == 0xda || marker == 0xd9 { return .None }
+                let size = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+                if size < 2 || at + 2 + size > bytes.len { return .None }
+                let body = bytes[at + 4..at + 2 + size]
+                if marker == 0xe1 && starts_with(body, b"Exif\x00\x00") { return note_of_orientation(body[6..body.len]) }
+                at += 2 + size
+            }
+            .None
+        }
+        .Some(.Png) => {
+            let at: u64 = 8
+            while at + 12 <= bytes.len {
+                let size = std.bytes.load_u32_be(bytes, at).to_u64()
+                if at + 12 + size > bytes.len { return .None }
+                if std.bytes.eq(bytes[at + 4..at + 8], b"eXIf") { return note_of_orientation(bytes[at + 8..at + 8 + size]) }
+                at += 12 + size
+            }
+            .None
+        }
+        _ => {
+            if !starts_with(bytes, b"RIFF") || bytes.len < 12 { return .None }
+            let at: u64 = 12
+            while at + 8 <= bytes.len {
+                let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+                if at + 8 + size > bytes.len { return .None }
+                if std.bytes.eq(bytes[at..at + 4], b"EXIF") {
+                    let body = bytes[at + 8..at + 8 + size]
+                    return note_of_orientation(if starts_with(body, b"Exif\x00\x00") { body[6..body.len] } else { body })
+                }
+                at += 8 + size + size % 2
+            }
+            .None
+        }
+    }
+}
+
+/// The orientation in the first directory of a TIFF, which is also how Exif stores its notes.
+fn note_of_orientation(b: [u8]) -> Option<u64> {
+    if b.len < 8 { return .None }
+    let little = starts_with(b, b"II")
+    if !little && !starts_with(b, b"MM") { return .None }
+    let short = if little { std.bytes.load_u16_le(b, 2) } else { std.bytes.load_u16_be(b, 2) }
+    if short != 42 { return .None }
+    let start = (if little { std.bytes.load_u32_le(b, 4) } else { std.bytes.load_u32_be(b, 4) }).to_u64()
+    if start + 2 > b.len { return .None }
+    let count = (if little { std.bytes.load_u16_le(b, start) } else { std.bytes.load_u16_be(b, start) }).to_u64()
+    for i in 0..count {
+        let at = start + 2 + i * 12
+        if at + 12 > b.len { return .None }
+        let tag = if little { std.bytes.load_u16_le(b, at) } else { std.bytes.load_u16_be(b, at) }
+        if tag == 0x112 { return .Some((if little { std.bytes.load_u16_le(b, at + 8) } else { std.bytes.load_u16_be(b, at + 8) }).to_u64()) }
+    }
+    .None
+}
+
+/// The picture with its pixels moved, for a place that has no way to say how a picture is turned.
+pub fn upright(picture: drawing.Picture, how: Orientation) -> drawing.Picture {
+    if !is_whole(picture) || how.is_plain() { return picture.clone() }
+    let (w, h) = (picture.width, picture.height)
+    let sideways = how.degrees == 90 || how.degrees == 270
+    let (to_w, to_h) = if sideways { (h, w) } else { (w, h) }
+    let out = Vec.zeroed_u8(w * h * 4)
+    for y in 0..to_h {
+        for x in 0..to_w {
+            let (from_x, from_y) = match how.degrees {
+                90 => (y, h - 1 - x)
+                180 => (w - 1 - x, h - 1 - y)
+                270 => (w - 1 - y, x)
+                _ => (x, y)
+            }
+            let column = if how.mirrored { w - 1 - from_x } else { from_x }
+            out.put_u32_le((y * to_w + x) * 4, std.bytes.load_u32_le(picture.rgba, (from_y * w + column) * 4))
+        }
+    }
+    drawing.Picture { width: to_w, height: to_h, rgba: out }
+}

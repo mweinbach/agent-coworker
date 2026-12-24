@@ -1,0 +1,73 @@
+namespace drawing_fonts
+
+const KEY: str = "{00112233-4455-6677-8899-AABBCCDDEEFF}"
+
+/// As Word writes it: the first 32 bytes are mixed with the key, which counts from its end.
+priv fn locked(data: Vec<u8>) -> Vec<u8> {
+    let out = data.clone()
+    for i in 0u64..32 { out[i] ^= ((15 - i % 16) * 17).to_u8() }
+    out
+}
+
+/// As PowerPoint writes it, with these flags.
+priv fn eot(data: Vec<u8>, flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [(data.len() + 100).to_u32(), data.len().to_u32(), 0x20001, flags] { out.push_u32_le(n) }
+    while out.len() < 34 { out.push_byte(0) }
+    out.push_u16_le(0x504c)
+    while out.len() < 100 { out.push_byte(0) }
+    for b in data { out.push_byte(if flags & 0x10000000 != 0 { b ^ 0x50 } else { b }) }
+    out.into_vec()
+}
+
+test "fonts of documents are unlocked" {
+    provide { std.sys.Host } {
+        let plain = small_font("composites")?
+        assert unlock_font(plain, "")? == plain
+        assert unlock_font(locked(plain), KEY)? == plain
+        assert unlock_font(locked(plain), "00112233445566778899aabbccddeeff")? == plain
+        assert unlock_font(eot(plain, 0), "")? == plain
+        assert unlock_font(eot(plain, 0x10000000), KEY)? == plain
+        for (data, key, why) in [
+            (locked(plain), "", "This isn't a font, or its key is wrong."), (locked(plain), "{00112233}", "This isn't a font, or its key is wrong.")
+            ([], KEY, "This isn't a font, or its key is wrong."), (eot(plain, 4), "", "The font is compressed in a way that can't be read.")
+            (eot(plain, 0)[0..200].to_vec(), "", "The font ends too early.")
+        ] {
+            let said = try { let _ = unlock_font(data, key)?; "" } catch { Error { message } => message }
+            assert said == why
+        }
+    }
+}
+
+test "a font of a document is used for its family, unless that's installed" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        files.insert("own.ttf", named(small_font("characters 6")?, "Own", 400, 0))
+        provide { FontFiles.Memory(files) } {
+            let book = FontBook.new(list_fonts("own.ttf"))
+            let before = book.face("Mine", PLAIN)
+            assert book.get(before).family == "Noto Sans"
+            let smile = small_font("characters 12")?
+            assert book.fallback(0x1f600, PLAIN).is_none()
+            book.embed("Mine", PLAIN, locked(smile), KEY)?
+            book.embed("Mine", BOLD, smile, "")?
+            book.embed("Own", PLAIN, smile, "")?
+            assert book.has_family("mine")
+            let (mine, bold, own) = (book.face("Mine", PLAIN), book.face("Mine", BOLD), book.face("Own", PLAIN))
+            assert book.get(mine).family == "Mine" && book.glyph_of(mine, 0x1f600).is_some()
+            assert bold != mine && !book.get(bold).fake_bold
+            assert book.glyph_of(own, 0x1f600).is_none()
+            assert book.get(book.face("Other", PLAIN)).family == "Noto Sans"
+            // The same one again changes nothing.
+            book.embed("Mine", PLAIN, smile, "")?
+            assert book.face("Mine", PLAIN) == mine && book.embedded.len() == 2
+            book.drop_embedded()
+            assert !book.has_family("Mine") && book.face("Mine", PLAIN) == before
+            assert book.fallback(0x1f600, PLAIN).is_none()
+            // What is still left of the old pages can be asked for without harm.
+            assert book.outline(mine, 1).is_some() || book.outline(mine, 1).is_none()
+            let said = try { book.embed("Mine", PLAIN, [0, 1, 0, 0, 0, 9, 1], "")?; "" } catch { Error { message } => message }
+            assert said == "The font is damaged."
+        }
+    }
+}

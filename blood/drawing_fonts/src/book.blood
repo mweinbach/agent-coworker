@@ -40,9 +40,13 @@ struct Characters { table: Vec<u8>, map: Charmap }
 /// The fonts that are installed and those of the program, and which one to use for what. It loads a file when a font of it is
 /// needed for the first time.
 pub struct FontBook {
-    /// The four of the program are at the end.
     priv installed: Vec<Installed>
+    /// Where the four of the program start in it. Those of a document come after them.
+    priv bundled: u64
+    priv embedded: Vec<EmbeddedFont>
     priv by_family: std.BTreeMap<str, Vec<u64>>
+    /// Fonts by their other names, which count only when no family is called that.
+    priv by_other_name: std.BTreeMap<str, Vec<u64>>
     priv loaded: Vec<Loaded>
     priv fonts: Vec<Font>
     priv characters: std.BTreeMap<u64, Characters>
@@ -66,17 +70,14 @@ pub fn FontBook.new(move installed: Vec<Installed>) -> FontBook {
         })
     }
     let by_family = std.BTreeMap.new<str, Vec<u64>>()
+    let by_other_name = std.BTreeMap.new<str, Vec<u64>>()
     for i in 0..installed.len() {
-        for f in installed[i].families {
-            let key = std.text.lower(f)
-            let all = by_family.get_cloned(key) ?? []
-            if !all.contains(i) { all.push(i) }
-            by_family.insert(key, all)
-        }
+        for f in installed[i].families { add_name(mut by_family, f, i) }
+        for f in installed[i].names { add_name(mut by_other_name, f, i) }
     }
     let count = installed.len()
     let book = FontBook {
-        installed, by_family, loaded: Vec.filled<Loaded>(count, .NotYet), fonts: [], characters: std.BTreeMap.new<u64, Characters>()
+        installed, bundled: count - BUNDLED, embedded: [], by_family, by_other_name, loaded: Vec.filled<Loaded>(count, .NotYet), fonts: [], characters: std.BTreeMap.new<u64, Characters>()
         faces: [], made: std.BTreeMap.new<u64, drawing.FaceId>(), by_name: std.BTreeMap.new<str, drawing.FaceId>()
         by_character: std.BTreeMap.new<u64, Option<drawing.FaceId>>(), places: std.BTreeMap.new<u64, Option<drawing.Rect>>()
     }
@@ -85,15 +86,26 @@ pub fn FontBook.new(move installed: Vec<Installed>) -> FontBook {
     book
 }
 
+fn add_name(mut names: std.BTreeMap<str, Vec<u64>>, name: str, nth: u64) {
+    let key = std.text.lower(name)
+    let all = names.get_cloned(key) ?? []
+    if !all.contains(nth) { all.push(nth) }
+    names.insert(key, all)
+}
+
 /// Only the fonts of the program, so that pictures of pages are the same on every computer.
 pub fn FontBook.bundled_only() -> FontBook { FontBook.new([]) }
 
 /// Whether this family is installed. When it isn't, another one stands in for it.
-pub fn FontBook.has_family(b: FontBook, family: str) -> bool { b.by_family.contains(std.text.lower(family.trim())) }
+pub fn FontBook.has_family(b: FontBook, family: str) -> bool {
+    let name = std.text.lower(family.trim())
+    b.by_family.contains(name) || b.by_other_name.contains(name)
+}
 
 /// The best installed font of a family for normal or bold, and upright or italic, by the rules of CSS.
 fn FontBook.find(b: FontBook, family: str, emphasis: Emphasis) -> Option<u64> {
-    let all = b.by_family.get_view(std.text.lower(family))?
+    let name = std.text.lower(family)
+    let all = b.by_family.get_view(name) ?? b.by_other_name.get_view(name)?
     let want: u64 = if emphasis.bold { 700 } else { 400 }
     let best: Option<u64> = .None
     let best_rank: (u64, u64, u64) = (0, 0, 0)
@@ -163,10 +175,20 @@ fn FontBook.find_face(mut b: FontBook, name: str, emphasis: Emphasis) -> drawing
     for (other, x_scale) in substitutes(name) {
         if b.try_family(other, emphasis, x_scale) is .Some(id) { return id }
     }
-    for other in [generic_family(name), BUNDLED_FAMILY] {
-        if b.try_family(other, emphasis, 1.0) is .Some(id) { return id }
+    let last = emphasis
+    // Such as a heavy font of a family that has none here.
+    if without_weight(name) is .Some((base, is_bold)) {
+        let like = Emphasis { bold: emphasis.bold || is_bold, italic: emphasis.italic }
+        if b.try_family(base, like, 1.0) is .Some(id) { return id }
+        for (other, x_scale) in substitutes(base) {
+            if b.try_family(other, like, x_scale) is .Some(id) { return id }
+        }
+        last = like
     }
-    b.bundled(emphasis)
+    for other in [generic_family(name), BUNDLED_FAMILY] {
+        if b.try_family(other, last, 1.0) is .Some(id) { return id }
+    }
+    b.bundled(last)
 }
 
 fn FontBook.try_family(mut b: FontBook, family: str, emphasis: Emphasis, x_scale: f64) -> Option<drawing.FaceId> needs { FontFiles } {
@@ -175,7 +197,7 @@ fn FontBook.try_family(mut b: FontBook, family: str, emphasis: Emphasis, x_scale
 
 /// The face of the program, whatever is installed under the same name.
 fn FontBook.bundled(mut b: FontBook, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
-    let nth = b.installed.len() - BUNDLED + emphasis.nth()
+    let nth = b.bundled + emphasis.nth()
     b.use_font(nth, emphasis, 1.0) ?? drawing.FaceId { at: 0 }
 }
 
@@ -186,7 +208,7 @@ fn FontBook.load(mut b: FontBook, nth: u64) -> Option<u64> needs { FontFiles } {
         .Broken => return .None
         .NotYet => {}
     }
-    let first_bundled = b.installed.len() - BUNDLED
+    let first_bundled = b.bundled
     let font = if nth >= first_bundled {
         open_bundled(nth - first_bundled)
     } else {
@@ -243,8 +265,20 @@ fn FontBook.find_fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Opt
         if b.has_character(nth, char) && b.use_font(nth, emphasis, 1.0) is .Some(id) { return .Some(id) }
     }
     if char < 32 || (char >= 127 && char < 160) { return .None }
-    for nth in 0..b.installed.len() {
+    for family in later_fallbacks(char) {
+        let .Some(nth) = b.find(family, emphasis) else { continue }
         if b.has_character(nth, char) && b.use_font(nth, emphasis, 1.0) is .Some(id) { return .Some(id) }
+    }
+    // Names that start with a dot are hidden by the system, as such fonts are for its own menus.
+    for want_hidden in [false, true] {
+        for nth in 0..b.installed.len() {
+            let family = b.installed[nth].families[0].clone()
+            if family.starts_with(".") != want_hidden || is_last_resort(family) { continue }
+            if !b.has_character(nth, char) { continue }
+            // The first font of a family can be its thinnest.
+            if b.find(family, emphasis) is .Some(best) && b.has_character(best, char) { nth = best }
+            if b.use_font(nth, emphasis, 1.0) is .Some(id) { return .Some(id) }
+        }
     }
     .None
 }
@@ -257,7 +291,7 @@ fn FontBook.has_character(mut b: FontBook, nth: u64, char: u32) -> bool needs { 
         .Broken => return false
         .NotYet => {}
     }
-    if nth >= b.installed.len() - BUNDLED { return b.load(nth) is .Some(at) && b.fonts[at].glyph_of(char).is_some() }
+    if nth >= b.bundled { return b.load(nth) is .Some(at) && b.fonts[at].glyph_of(char).is_some() }
     // The fonts of one file often share the table. It's kept for the first of them.
     let first = nth
     while first > 0 && b.installed[first - 1].path == b.installed[nth].path && b.installed[first - 1].characters == b.installed[nth].characters {

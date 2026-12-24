@@ -1,0 +1,475 @@
+/// The structure of a document: what its parts are and in which order they are read, for those who hear a PDF or read it on
+/// a small screen.
+namespace drawing_pdf
+
+/// Parts inside of parts. Deeper ones belong to the last one that has room.
+const DEEPEST_PART: u64 = 64
+
+/// More parts than this are left out. What they have belongs to the part around them.
+const MOST_TAGS: u64 = 4_000_000
+
+@derive(Copy)
+enum Kid {
+    /// Another part.
+    Part(u64)
+    /// A stretch of a page, by the number of the page and its own number there.
+    Stretch(u64, u64)
+    /// A link, by the page and the number of its object.
+    Link(u64, u64)
+}
+
+struct Part {
+    tag: drawing.Tag
+    kind: PartKind
+    parent: u64
+    depth: u64
+    kids: Vec<Kid> = []
+    /// Where a figure is. On one page, as more can't be said.
+    area: Bounds = Bounds {}
+    area_page: u64 = 0
+}
+
+/// What a part is in the PDF. Most are what the layout said, and a few come from here.
+@derive(Copy, Eq)
+enum PartKind { Said, Document, Link, ItemBody, OwnParagraph, OwnFigure }
+
+/// What the steps that come next are.
+@derive(Copy, Eq)
+enum Meaning {
+    /// Nobody knows, as the document has no tags, or it was said already.
+    Unknown
+    Decoration
+    Header
+    Footer
+    Part(u64)
+}
+
+struct Structure {
+    /// Whether the PDF has a structure. A document without a single tag has none.
+    is_on: bool = false
+    parts: Vec<Part> = []
+    /// Parts with a number of their own, by the part around them.
+    numbered: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new<(u64, u64), u64>()
+    /// For each page, the parts of its stretches.
+    pages: Vec<Vec<u64>> = []
+    /// The parts of links, in the order of their numbers.
+    links: Vec<u64> = []
+    /// Where the steps go. One of `Part` and the kinds of decoration.
+    now: Meaning = .Unknown
+    /// Inside of a drawing that is one stretch as a whole.
+    in_drawing: bool = false
+    languages: bool = false
+}
+
+fn Structure.start(mut s: Structure) {
+    s.is_on = true
+    s.parts.push(Part { tag: drawing.Tag.of(.Section), kind: .Document, parent: 0, depth: 0 })
+    s.now = .Part(0)
+}
+
+fn Structure.add(mut s: Structure, parent: u64, kind: PartKind, tag: drawing.Tag) -> u64 {
+    if s.parts.len() >= MOST_TAGS || s.parts[parent].depth >= DEEPEST_PART { return parent }
+    let at = s.parts.len()
+    let depth = s.parts[parent].depth + 1
+    s.parts.push(Part { tag: tag.clone(), kind, parent, depth })
+    s.parts[parent].kids.push(.Part(at))
+    at
+}
+
+/// The part that comes last in another one, if it's of this kind, or a new one.
+fn Structure.last_or_new(mut s: Structure, parent: u64, kind: PartKind, role: drawing.Role) -> u64 {
+    let n = s.parts[parent].kids.len()
+    if n > 0 { if s.parts[parent].kids[n - 1] is .Part(at) { if s.parts[at].kind == kind { return at } } }
+    s.add(parent, kind, drawing.Tag.of(role))
+}
+
+/// Goes into a part that the layout names.
+fn Structure.enter(mut s: Structure, tag: drawing.Tag) {
+    let .Part(parent) = s.now else { return }
+    match tag.role {
+        .Decoration => { s.now = .Decoration; return }
+        .PageHeader => { s.now = .Header; return }
+        .PageFooter => { s.now = .Footer; return }
+        _ => {}
+    }
+    if tag.id != 0 { if s.numbered.get_cloned((parent, tag.id)) is .Some(at) { s.now = .Part(at); return } }
+    let around = parent
+    // An item is its label and its text.
+    if s.is_role(parent, .ListItem) && tag.role != .Label { around = s.last_or_new(parent, .ItemBody, .Section) }
+    let at = s.add(around, .Said, tag)
+    if tag.id != 0 { s.numbered.insert((parent, tag.id), at) }
+    s.now = .Part(at)
+}
+
+fn Structure.is_role(s: Structure, at: u64, role: drawing.Role) -> bool { s.parts[at].kind == .Said && s.parts[at].tag.role == role }
+
+/// Whether a part has other parts in it, and no text of its own.
+fn Structure.holds_parts(s: Structure, at: u64) -> bool {
+    if s.parts[at].kind == .Document { return true }
+    if s.parts[at].kind != .Said { return false }
+    match s.parts[at].tag.role { .Section | .List(_) | .Table | .Row | .Contents => true, _ => false }
+}
+
+/// Whether lines and fills in a part are what it shows.
+fn Structure.is_drawing(s: Structure, at: u64) -> bool {
+    s.parts[at].kind == .OwnFigure || s.is_role(at, .Figure) || s.is_role(at, .Formula)
+}
+
+/// What text is that comes next.
+fn Structure.for_text(mut s: Structure) -> Meaning {
+    let .Part(at) = s.now else { return s.now }
+    if s.is_role(at, .ListItem) { return .Part(s.last_or_new(at, .ItemBody, .Section)) }
+    if s.holds_parts(at) { .Part(s.last_or_new(at, .OwnParagraph, .Paragraph)) } else { .Part(at) }
+}
+
+fn Structure.for_shape(s: Structure) -> Meaning {
+    let .Part(at) = s.now else { return s.now }
+    if s.is_drawing(at) { .Part(at) } else { .Decoration }
+}
+
+/// A picture that nobody describes still is one, and a check of the PDF then says that the description is missing.
+fn Structure.for_picture(mut s: Structure) -> Meaning {
+    let .Part(at) = s.now else { return s.now }
+    if s.is_drawing(at) { .Part(at) } else { .Part(s.add(at, .OwnFigure, drawing.Tag.of(.Figure))) }
+}
+
+/// The part for a link, next to what is read before it. The lines of a link that goes on are one.
+fn Structure.for_link(mut s: Structure, url: str) -> u64 {
+    // Links of a header can't be decoration, as people can follow them.
+    let parent: u64 = if s.now is .Part(at) { at } else { 0 }
+    if s.is_role(parent, .ListItem) { parent = s.last_or_new(parent, .ItemBody, .Section) }
+    else if s.holds_parts(parent) { parent = s.last_or_new(parent, .OwnParagraph, .Paragraph) }
+    let n = s.parts[parent].kids.len()
+    if n > 0 { if s.parts[parent].kids[n - 1] is .Part(at) { if s.parts[at].kind == .Link && s.parts[at].tag.text == url { return at } } }
+    s.add(parent, .Link, drawing.Tag.of(.Span).describe(url))
+}
+
+/// Begins a stretch of the page, unless the one that is open means the same.
+fn Writer.mean(mut w: Writer, mut c: Canvas, meaning: Meaning) {
+    if !w.structure.is_on || w.structure.in_drawing || c.meaning == meaning { return }
+    w.end_meaning(mut c)
+    c.leave()
+    match meaning {
+        .Unknown => { return }
+        .Decoration => c.out.push_str("/Artifact BMC\n")
+        .Header => c.out.push_str("/Artifact<</Type/Pagination/Subtype/Header>>BDC\n")
+        .Footer => c.out.push_str("/Artifact<</Type/Pagination/Subtype/Footer>>BDC\n")
+        .Part(at) => {
+            let page = w.structure.pages.len() - 1
+            let number = w.structure.pages[page].len()
+            w.structure.pages[page].push(at)
+            w.structure.parts[at].kids.push(.Stretch(page, number))
+            c.out.push_byte('/')
+            c.out.push_str(w.structure.name_of(at))
+            c.out.push_str("<</MCID ")
+            c.out.push_u64(number)
+            c.out.push_str(">>BDC\n")
+        }
+    }
+    c.meaning = meaning
+    c.covered_before = c.covered
+    c.covered = Bounds {}
+}
+
+/// Ends the open stretch of the page.
+fn Writer.end_meaning(mut w: Writer, mut c: Canvas) {
+    if c.meaning == .Unknown { return }
+    c.leave()
+    c.out.push_str("EMC\n")
+    if c.meaning is .Part(from) {
+        let page = w.structure.pages.len() - 1
+        let at = from
+        // A drawing also covers what its parts do.
+        while at != 0 {
+            let (area, on) = (w.structure.parts[at].area, w.structure.parts[at].area_page)
+            if w.structure.is_drawing(at) && (area.is_empty() || on == page) {
+                w.structure.parts[at].area = area.with(c.covered)
+                w.structure.parts[at].area_page = page
+            }
+            at = w.structure.parts[at].parent
+        }
+    }
+    c.covered = c.covered.with(c.covered_before)
+    c.meaning = .Unknown
+}
+
+/// The name of a part in the PDF.
+fn Structure.name_of(s: Structure, at: u64) -> str {
+    let part: view Part = s.parts[at]
+    match part.kind {
+        .Document => { return "Document" }
+        .Link => { return "Link" }
+        .ItemBody => { return "LBody" }
+        .OwnParagraph => { return "P" }
+        .OwnFigure => { return "Figure" }
+        .Said => {}
+    }
+    let parent = part.parent
+    match part.tag.role {
+        .Section => "Sect"
+        .Paragraph => "P"
+        .Heading(level) => match level { 0 | 1 => "H1", 2 => "H2", 3 => "H3", 4 => "H4", 5 => "H5", _ => "H6" }
+        .List(_) => "L"
+        // Parts that make no sense where they are would make the whole structure wrong.
+        .ListItem => if s.is_list(parent) { "LI" } else { "Div" }
+        .Label => if s.is_role(parent, .ListItem) || s.is_role(parent, .Note) || s.is_role(parent, .ContentsItem) { "Lbl" } else { "Span" }
+        .Table => "Table"
+        .Row => if s.is_role(parent, .Table) { "TR" } else { "Div" }
+        .Cell => if s.is_role(parent, .Row) && s.is_role(s.parts[parent].parent, .Table) { "TD" } else { "Div" }
+        .HeaderCell(_) => if s.is_role(parent, .Row) && s.is_role(s.parts[parent].parent, .Table) { "TH" } else { "Div" }
+        .Figure => "Figure"
+        .Formula => "Formula"
+        .Caption => "Caption"
+        .Quote => "BlockQuote"
+        .Code => "Code"
+        .Note => "Note"
+        .Contents => "TOC"
+        .ContentsItem => if s.is_role(parent, .Contents) { "TOCI" } else { "P" }
+        .Span | .Decoration | .PageHeader | .PageFooter => "Span"
+    }
+}
+
+fn Structure.is_list(s: Structure, at: u64) -> bool {
+    if s.parts[at].kind != .Said { return false }
+    if s.parts[at].tag.role is .List(_) { true } else { false }
+}
+
+/// The parts that are written. Empty ones say nothing, except for cells, which keep the others in their columns.
+fn Structure.kept(s: Structure) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(s.parts.len(), false)
+    out[0] = true
+    // Parts come after the one around them.
+    for k in 0..s.parts.len() {
+        let i = s.parts.len() - 1 - k
+        if s.parts[i].kind == .Said { match s.parts[i].tag.role { .Cell | .HeaderCell(_) => out[i] = true, _ => {} } }
+        for kid in s.parts[i].kids { if kid is .Part(_) {} else { out[i] = true } }
+        if out[i] { out[s.parts[i].parent] = true }
+    }
+    out
+}
+
+/// Writes the structure, and gives the number of its object.
+fn write_structure(mut f: File, s: Structure, page_ids: [u64]) -> u64 {
+    let root = f.new_id()
+    let kept = s.kept()
+    let ids: Vec<u64> = Vec.with_capacity(s.parts.len())
+    for i in 0..s.parts.len() { ids.push(if kept[i] { f.new_id() } else { 0 }) }
+    let body = std.bytes.Bytes.new()
+    let notes: Vec<u64> = []
+    for i in 0..s.parts.len() {
+        if !kept[i] { continue }
+        body.clear()
+        let part: view Part = s.parts[i]
+        body.push_str("<</Type/StructElem/S/")
+        body.push_str(s.name_of(i))
+        body.push_str("/P ")
+        push_ref(mut body, if i == 0 { root } else { ids[part.parent] })
+        // Its page, so that its stretches need only their numbers.
+        let page: Option<u64> = .None
+        for kid in part.kids {
+            if kid is .Stretch(on, _) { page = .Some(on); break }
+        }
+        if page is .Some(on) { body.push_str("/Pg "); push_ref(mut body, page_ids[on]) }
+        push_part_facts(mut body, s, i)
+        if s.is_role(i, .Note) {
+            // Notes need names of their own.
+            body.push_str("/ID")
+            push_string(mut body, note_name(notes.len()))
+            notes.push(ids[i])
+        }
+        body.push_str("/K[")
+        for kid in s.in_order(i) {
+            match kid {
+                .Part(at) => if kept[at] { push_ref(mut body, ids[at]); body.push_byte(' ') }
+                .Stretch(on, number) => if page == .Some(on) { body.push_u64(number); body.push_byte(' ') } else {
+                    body.push_str("<</Type/MCR/Pg ")
+                    push_ref(mut body, page_ids[on])
+                    body.push_str("/MCID ")
+                    body.push_u64(number)
+                    body.push_str(">>")
+                }
+                .Link(on, id) => {
+                    body.push_str("<</Type/OBJR/Obj ")
+                    push_ref(mut body, id)
+                    body.push_str("/Pg ")
+                    push_ref(mut body, page_ids[on])
+                    body.push_str(">>")
+                }
+            }
+        }
+        body.push_str("]>>")
+        f.object(ids[i], body)
+    }
+    // From stretches and links back to their parts.
+    let numbers = std.bytes.Bytes.new()
+    for i in 0..s.pages.len() {
+        body.clear()
+        body.push_byte('[')
+        for at in s.pages[i] { push_ref(mut body, ids[at]); body.push_byte(' ') }
+        body.push_byte(']')
+        let id = f.new_id()
+        f.object(id, body)
+        numbers.push_u64(i)
+        numbers.push_byte(' ')
+        push_ref(mut numbers, id)
+        numbers.push_byte(' ')
+    }
+    for i in 0..s.links.len() {
+        numbers.push_u64(page_ids.len + i)
+        numbers.push_byte(' ')
+        push_ref(mut numbers, ids[s.links[i]])
+        numbers.push_byte(' ')
+    }
+    body.clear()
+    body.push_str("<</Type/StructTreeRoot/K ")
+    push_ref(mut body, ids[0])
+    body.push_str("/ParentTreeNextKey ")
+    body.push_u64(page_ids.len + s.links.len())
+    body.push_str("/ParentTree<</Nums[")
+    body.push_bytes(numbers)
+    body.push_str("]>>")
+    if !notes.is_empty() {
+        body.push_str("/IDTree<</Kids[<</Limits[")
+        push_string(mut body, note_name(0))
+        push_string(mut body, note_name(notes.len() - 1))
+        body.push_str("]/Names[")
+        for i in 0..notes.len() { push_string(mut body, note_name(i)); push_ref(mut body, notes[i]); body.push_byte(' ') }
+        body.push_str("]>>]>>")
+    }
+    body.push_str(">>")
+    f.object(root, body)
+    root
+}
+
+/// Names that sort like their numbers.
+fn note_name(i: u64) -> str {
+    let digits = "${10_000_000 + i}"
+    "note${digits[1..]}"
+}
+
+/// The kids of a part as they are read.
+fn Structure.in_order(s: Structure, at: u64) -> Vec<Kid> {
+    let kids = s.parts[at].kids.clone()
+    if !kids.view_of().any({ kid => s.order_of(kid) != 0 }) { return kids }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..kids.len() { order.push((s.order_of(kids[i]), i)) }
+    order.sort()
+    [kids[one.1] for one in order]
+}
+
+fn Structure.order_of(s: Structure, kid: Kid) -> i64 { if kid is .Part(at) { s.parts[at].tag.order } else { 0 } }
+
+/// What a part says about itself.
+fn push_part_facts(mut body: std.bytes.Bytes, s: Structure, i: u64) {
+    let part: view Part = s.parts[i]
+    if part.kind == .OwnFigure { push_area(mut body, part.area) }
+    if part.kind != .Said { return }
+    if !part.tag.language.is_empty() { body.push_str("/Lang"); push_text(mut body, part.tag.language) }
+    if !part.tag.text.trim_view().is_empty() { body.push_str("/Alt"); push_text(mut body, part.tag.text) }
+    match part.tag.role {
+        .Figure | .Formula => push_area(mut body, part.area)
+        .List(marker) => body.push_str(match marker { .Bullet => "/A<</O/List/ListNumbering/Disc>>", .Number => "/A<</O/List/ListNumbering/Decimal>>" })
+        .Cell => push_cell_facts(mut body, part.tag, "")
+        .HeaderCell(scope) => push_cell_facts(mut body, part.tag, match scope { .Column => "/Scope/Column", .Row => "/Scope/Row", .Both => "/Scope/Both" })
+        _ => {}
+    }
+}
+
+fn push_area(mut body: std.bytes.Bytes, area: Bounds) {
+    if area.is_empty() { return }
+    body.push_str("/A<</O/Layout/BBox")
+    push_box(mut body, area)
+    body.push_str(">>")
+}
+
+fn push_cell_facts(mut body: std.bytes.Bytes, tag: drawing.Tag, scope: str) {
+    if tag.columns < 2 && tag.rows < 2 && scope.is_empty() { return }
+    body.push_str("/A<</O/Table")
+    body.push_str(scope)
+    if tag.columns > 1 { body.push_str("/ColSpan "); body.push_u64(tag.columns) }
+    if tag.rows > 1 { body.push_str("/RowSpan "); body.push_u64(tag.rows) }
+    body.push_str(">>")
+}
+
+/// Whether nothing is missing that a listener needs, as far as the pages say: every picture has a description, and headings
+/// go down one level at a time.
+fn Structure.is_complete(s: Structure) -> bool {
+    if !s.is_on { return false }
+    let level: u64 = 0
+    for i in 0..s.parts.len() {
+        if s.parts[i].kind == .Said && !s.parts[i].kids.is_empty() { if s.parts[i].tag.role is .Heading(n) {
+            let own = std.num.clamp(n, 1, 6)
+            if own > level + 1 { return false }
+            level = own
+        } }
+        if s.is_drawing(i) && !s.parts[i].kids.is_empty() && s.parts[i].tag.text.trim_view().is_empty() { return false }
+    }
+    true
+}
+
+/// The lines of the outline: their level, title, page and place.
+struct OutlineLine { level: u64, title: str, page: u64, at: drawing.Point }
+
+/// Lines of the outline that are kept.
+const MOST_LINES: u64 = 100_000
+
+/// Writes the outline, and gives the number of its object.
+fn write_outline(mut f: File, lines: Vec<OutlineLine>, page_ids: [u64]) -> u64 {
+    let root = f.new_id()
+    let ids: Vec<u64> = [f.new_id() for _ in lines]
+    let n = lines.len()
+    let none = std.u64.MAX
+    // For each line, the one that it's below, its neighbors, and its first and last one.
+    let (parent, before, after): (Vec<u64>, Vec<u64>, Vec<u64>) = (Vec.filled(n, none), Vec.filled(n, none), Vec.filled(n, none))
+    let (first, last, count): (Vec<u64>, Vec<u64>, Vec<u64>) = (Vec.filled(n + 1, none), Vec.filled(n + 1, none), Vec.filled(n + 1, 0u64))
+    let open: Vec<u64> = []
+    for i in 0..n {
+        while !open.is_empty() && lines[open[open.len() - 1]].level >= lines[i].level { let _ = open.try_pop() }
+        // `n` stands for the root.
+        let around = if open.is_empty() { n } else { open[open.len() - 1] }
+        parent[i] = around
+        if last[around] == none { first[around] = i } else {
+            before[i] = last[around]
+            after[last[around]] = i
+        }
+        last[around] = i
+        count[around] += 1
+        open.push(i)
+    }
+    let body = std.bytes.Bytes.new()
+    for i in 0..n {
+        body.clear()
+        body.push_str("<</Title")
+        push_text(mut body, lines[i].title)
+        body.push_str("/Parent ")
+        push_ref(mut body, if parent[i] == n { root } else { ids[parent[i]] })
+        for (name, other) in [("/Prev ", before[i]), ("/Next ", after[i]), ("/First ", first[i]), ("/Last ", last[i])] {
+            if other != none { body.push_str(name); push_ref(mut body, ids[other]) }
+        }
+        // Below zero, so that what is below is folded.
+        if count[i] > 0 { body.push_str("/Count -${count[i]}") }
+        push_destination(mut body, page_ids[lines[i].page], lines[i].at)
+        body.push_str(">>")
+        f.object(ids[i], body)
+    }
+    body.clear()
+    body.push_str("<</Type/Outlines/First ")
+    push_ref(mut body, ids[first[n]])
+    body.push_str("/Last ")
+    push_ref(mut body, ids[last[n]])
+    body.push_str("/Count ${count[n]}>>")
+    f.object(root, body)
+    root
+}
+
+/// Where a link or a line goes: a page, and a place on it with y up.
+fn push_destination(mut body: std.bytes.Bytes, page: u64, place: drawing.Point) {
+    let at = if drawing.is_finite(place.x) && drawing.is_finite(place.y) { place } else { drawing.Point.at(0.0, LARGEST_PAGE) }
+    body.push_str("/Dest[")
+    push_ref(mut body, page)
+    body.push_str("/XYZ ")
+    push_number(mut body, at.x, 4)
+    body.push_byte(' ')
+    push_number(mut body, at.y, 4)
+    body.push_str(" 0]")
+}

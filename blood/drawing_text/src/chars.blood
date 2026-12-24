@@ -15,6 +15,17 @@ fn joins_previous(c: u32) -> bool {
         || (c >= 0xe0100 && c <= 0xe01ef)
 }
 
+/// Whether a character is a picture because of what follows it at `next`: the selector for emoji, as in a red heart, or a
+/// key around a digit.
+fn wants_emoji(b: [u8], next: u64, c: u32) -> bool {
+    if next + 3 > b.len { return false }
+    let has_selector = b[next] == 0xef && b[next + 1] == 0xb8 && b[next + 2] == 0x8f
+    if c >= 0xa0 { return has_selector }
+    if !((c >= '0' && c <= '9') || c == '#' || c == '*') { return false }
+    let key = if has_selector { next + 3 } else { next }
+    key + 3 <= b.len && b[key] == 0xe2 && b[key + 1] == 0x83 && b[key + 2] == 0xa3
+}
+
 /// White space, also the kinds that don't end a line.
 fn is_white(c: u32) -> bool {
     if c < 0x85 { return c == 32 || (c >= 9 && c <= 13) }

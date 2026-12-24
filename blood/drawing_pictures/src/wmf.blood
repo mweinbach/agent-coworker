@@ -74,6 +74,7 @@ fn wmf_box(r: [u8], i: u64) -> Option<drawing.Rect> { .Some(drawing.Rect.new(wor
 fn Player.wmf_record(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
     match kind {
         0x0102 => p.state.opaque = le_u16(r, 6)? == 2
+        0x0104 => p.state.hidden = le_u16(r, 6)? == 11
         0x0106 => p.state.even_odd = le_u16(r, 6)? != 2
         0x012e => p.state.align = le_u16(r, 6)?
         0x0201 => p.state.back_color = le_color(r, 6)?
@@ -85,9 +86,17 @@ fn Player.wmf_record(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pi
             p.state.window.x += by.x
             p.state.window.y += by.y
         }
+        0x0410 => {
+            let (y, x) = ((word(r, 1)?, word(r, 0)?), (word(r, 3)?, word(r, 2)?))
+            if x.1 == 0.0 || y.1 == 0.0 { return .None }
+            p.state.window_size = drawing.Point.at(p.state.window_size.x * (x.0 / x.1), p.state.window_size.y * (y.0 / y.1))
+        }
         0x0213 => p.extend([wmf_point(r, 0)?], false, mut pictures)
         0x0214 => p.state.position = wmf_point(r, 0)?
+        0x0220 => p.move_clips(wmf_point(r, 0)?, mut pictures)
+        0x0415 => p.clip_out(wmf_sides(r, 0)?, mut pictures)
         0x0416 => p.clip_box(wmf_sides(r, 0)?, mut pictures)
+        0x041f => p.dot(wmf_point(r, 2)?, le_color(r, 6)?, mut pictures)
         0x0418 => p.ellipse(wmf_sides(r, 0)?, mut pictures)
         0x041b => p.rectangle(wmf_sides(r, 0)?, mut pictures)
         0x061c => p.round_rectangle(wmf_sides(r, 2)?, wmf_point(r, 0)?, mut pictures)
@@ -122,11 +131,54 @@ fn Player.wmf_record(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pi
             let picture = p.packed_bitmap(rest(r, 10)?)
             p.insert_next(.Brush(if move picture is .Some(picture) { picture_brush(move picture, mut pictures) } else { .Nothing }))
         }
-        // Palettes, regions and old bitmaps take a place too.
-        0x00f7 | 0x06ff | 0x01f9 | 0x02fd | 0x06fe => p.insert_next(.Other)
+        0x06ff => p.insert_next(if wmf_region(r) is .Some(path) { .Region(path) } else { .Other })
+        0x0228 | 0x0429 | 0x012b => p.wmf_paint_region(kind, r, mut pictures)?
+        0x012c => {
+            if p.objects.get_view(le_u16(r, 6)?) is .Some(.Region(path)) {
+                // Its boxes are in pixels of the device, and those of the page are what comes closest.
+                let made = path.clone().finished(p.transform())
+                p.clip(move made, .Replace, mut pictures)
+            }
+        }
+        // Palettes and old bitmaps take a place too.
+        0x00f7 | 0x01f9 | 0x02fd | 0x06fe => p.insert_next(.Other)
+        0x0922 | 0x0b23 => p.wmf_old_blit(kind, r, mut pictures)?
+        0x0d33 => {
+            let picture = p.packed_bitmap(rest(r, 24)?)?
+            let to = wmf_box(r, 5)?
+            let crop = source_area(picture, drawing.Rect.new(word(r, 4)?, picture.height.to_f64() - word(r, 3)? - to.h, to.w, to.h))
+            p.picture(move picture, crop, to, 0, mut pictures)
+        }
         0x0940 | 0x0b41 | 0x0f43 => p.wmf_blit(kind, r, mut pictures)?
         _ => {}
     }
+    .Some(())
+}
+
+/// A region, which is made of rows with the left and right sides of boxes.
+fn wmf_region(r: [u8]) -> Option<Draft> {
+    let rows = le_u16(r, 16)?
+    let path = Draft {}
+    let at: u64 = 28
+    for _ in 0..rows {
+        let (sides, top, bottom) = (le_u16(r, at)?, le_i16(r, at + 2)?, le_i16(r, at + 4)?)
+        for i in 0..sides / 2 { if (Sides { l: le_i16(r, at + 6 + i * 4)?, t: top, r: le_i16(r, at + 8 + i * 4)?, b: bottom }).sorted() is .Some(box) { path.add_box(box) } }
+        at += 8 + sides * 2
+    }
+    .Some(path)
+}
+
+/// `FillRegion`, `FrameRegion` and `PaintRegion`. A frame is only drawn around a region of one box.
+fn Player.wmf_paint_region(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let .Some(.Region(found)) = p.objects.get_view(le_u16(r, 6)?) else { return .None }
+    let path = found.clone()
+    let brush = p.state.brush
+    if kind != 0x012b { p.select(le_u16(r, 8)?) }
+    if kind == 0x0429 {
+        if !path.add_hole(word(r, 3)?, word(r, 2)?) { return .None }
+    }
+    p.draw(move path, Parts { fill: true }, mut pictures)
+    p.state.brush = brush
     .Some(())
 }
 
@@ -148,10 +200,57 @@ fn Player.wmf_blit(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pict
     .Some(())
 }
 
+/// `BitBlt` and `StretchBlt`, whose pictures are as the first screens had them.
+fn Player.wmf_old_blit(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let how = le_u32(r, 6)?
+    let stretched = kind == 0x0b23
+    let words: u64 = if stretched { 10 } else { 8 }
+    if r.len <= 6 + (words + 1) * 2 {
+        // One unused word comes before the size.
+        p.fill_box(wmf_box(r, words - 3)?, how, mut pictures)
+        return .Some(())
+    }
+    let to = wmf_box(r, words - 4)?
+    let source = if stretched { wmf_box(r, 2)? } else { drawing.Rect.new(word(r, 3)?, word(r, 2)?, to.w, to.h) }
+    let picture = p.old_bitmap(rest(r, 6 + words * 2)?)?
+    let crop = source_area(picture, source)
+    p.picture(move picture, crop, to, how, mut pictures)
+    .Some(())
+}
+
+/// A bitmap without colors of its own: black and white, or with 16, 24 or 32 bits for a pixel. Rows have an even number of
+/// bytes, and the first is on top.
+fn Player.old_bitmap(mut p: Player, d: [u8]) -> Option<drawing.Picture> {
+    let (width, height, row, planes, bits) = (le_u16(d, 2)?, le_u16(d, 4)?, le_u16(d, 6)?, byte_at(d, 8)?, byte_at(d, 9)?)
+    if planes != 1 || width == 0 || height == 0 || !p.has_room(width * height) { return .None }
+    if bits != 1 && bits != 16 && bits != 24 && bits != 32 { return .None }
+    if (width * bits + 7) / 8 > row { return .None }
+    let data = part(d, 10, row * height)?
+    let rgba = std.bytes.Bytes.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * row + x * bits / 8
+            let color: (u8, u8, u8) = match bits {
+                1 => {
+                    let v: u8 = if data[at].to_u64() & (128 >> (x % 8)) != 0 { 255 } else { 0 }
+                    (v, v, v)
+                }
+                16 => {
+                    let v = std.bytes.load_u16_le(data, at).to_u64()
+                    ((((v >> 10) & 31) * 255 / 31).to_u8(), (((v >> 5) & 31) * 255 / 31).to_u8(), ((v & 31) * 255 / 31).to_u8())
+                }
+                _ => (data[at + 2], data[at + 1], data[at])
+            }
+            for c in [color.0, color.1, color.2, 255] { rgba.push_byte(c) }
+        }
+    }
+    .Some(drawing.Picture { width, height, rgba: rgba.into_vec() })
+}
+
 fn Player.wmf_text(mut p: Player, kind: u64, r: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<()> needs { drawing_fonts.FontFiles } {
     if kind == 0x0521 {
         let count = std.num.min(le_u16(r, 6)?, MAX_TEXT)
-        let text = windows_text(part(r, 8, count)?)
+        let text = text_of_page(part(r, 8, count)?, p.state.font.page)
         let after = 8 + count + count % 2
         p.text(text, drawing.Point.at(le_i16(r, after + 2)?, le_i16(r, after)?), .None, mut fonts, mut pictures)
         return .Some(())
@@ -164,7 +263,7 @@ fn Player.wmf_text(mut p: Player, kind: u64, r: [u8], mut fonts: drawing_text.Te
         if options & 2 != 0 { p.fill_back(Sides { l: le_i16(r, 14)?, t: le_i16(r, 16)?, r: le_i16(r, 18)?, b: le_i16(r, 20)? }, mut pictures) }
         offset += 8
     }
-    let text = windows_text(part(r, offset, count)?)
+    let text = text_of_page(part(r, offset, count)?, p.state.font.page)
     let widths = offset + count + count % 2
     let advance: f64 = 0.0
     for i in 0..count {
@@ -174,6 +273,9 @@ fn Player.wmf_text(mut p: Player, kind: u64, r: [u8], mut fonts: drawing_text.Te
         }
         advance += w
     }
+    p.draw_mask(mut pictures)
+    let first = p.pending.len()
     p.text(text, at, if advance > 0.0 { .Some(advance) } else { .None }, mut fonts, mut pictures)
+    if options & 4 != 0 { p.cut(first, Sides { l: le_i16(r, 14)?, t: le_i16(r, 16)?, r: le_i16(r, 18)?, b: le_i16(r, 20)? }) }
     .Some(())
 }

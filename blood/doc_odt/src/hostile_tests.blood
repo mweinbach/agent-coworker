@@ -123,9 +123,9 @@ test "pictures that unpack to more than the file may have" {
     let big: Vec<u8> = Vec.filled(60000000, 0)
     let made = read(zipped_as(content, "Pictures/a.png", big))?
     assert made.notes == ["300 pictures are left out because they can't be read."]
-    // The package refuses this one before anything is unpacked.
+    // A picture of any size doesn't keep the text from being read.
     let bigger: Vec<u8> = Vec.filled(office_files.MAX_BINARY_PART + 1, 0)
-    assert !is_odt(zipped_as(content, "Pictures/a.png", bigger))
+    assert is_odt(zipped_as(content, "Pictures/a.png", bigger))
 }
 
 test "a picture that is there a thousand times is in the document once" {

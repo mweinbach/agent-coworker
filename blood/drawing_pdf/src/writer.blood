@@ -16,15 +16,14 @@ const LONGEST_ADDRESS: u64 = 2048
 /// Acrobat's limit for the side of a page.
 const LARGEST_PAGE: f64 = 14400.0
 
-/// A page that links can go to, counted from zero, and its height.
+/// A place that links can go to: a page, counted from zero, and a point on it with y up.
 @derive(Copy)
-struct NamedPage { at: u64, height: f64 }
+struct NamedPlace { page: u64, at: drawing.Point }
 
 struct Writer {
     file: File = File.new()
     page_ids: Vec<u64> = []
-    /// The places of pages by their names.
-    names: std.BTreeMap<str, NamedPage> = std.BTreeMap.new<str, NamedPage>()
+    names: std.BTreeMap<str, NamedPlace> = std.BTreeMap.new<str, NamedPlace>()
     pictures: Vec<UsedPicture> = []
     /// Places in `pictures`, by the number of a picture and by what's in it.
     picture_places: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
@@ -34,9 +33,14 @@ struct Writer {
     fonts: Vec<UsedFont> = []
     font_places: std.BTreeMap<(u64, u64, u64), u64> = std.BTreeMap.new<(u64, u64, u64), u64>()
     /// The links of the page that's being written.
-    links: Vec<(Bounds, str)> = []
+    links: Vec<PageLink> = []
+    structure: Structure = Structure {}
+    outline: Vec<OutlineLine> = []
     work: RunWork = RunWork {}
 }
+
+/// An area to click. In a document with a structure it has a part there, and a text that says what it is.
+struct PageLink { area: Bounds, url: str, part: Option<u64> = .None, text: str = "" }
 
 fn page_side(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.clamp(v, 1.0, LARGEST_PAGE) } else { 1.0 } }
 
@@ -46,12 +50,19 @@ fn write_page<F: Fonts, S: Shadows>(
     let (width, height) = (page_side(page.width), page_side(page.height))
     // From here on y goes up.
     let base = drawing.Transform { sy: -1.0, ty: height }
+    if at == 0 && !w.structure.is_on && drawing.has_tags(page.ops) { w.structure.start() }
+    if w.structure.is_on { w.structure.pages.push([]) }
+    for line in page.bookmarks {
+        if w.outline.len() < MOST_LINES { w.outline.push(OutlineLine { level: line.level, title: line.title.clone(), page: at, at: up(line.at, height) }) }
+    }
     let c = Canvas.new(Bounds { right: width, high: height })
     let back = page.background
     if back.a > 0 && back != drawing.WHITE && drawing.Rect.new(0.0, 0.0, width, height).to_path() is .Some(whole) {
+        w.mean(mut c, .Decoration)
         fill_path(mut w, mut c, whole, .Solid(back), false, base, pictures)
     }
     write_ops(mut w, mut c, page.ops, base, 0, pictures, fonts, mut shadows)
+    w.end_meaning(mut c)
     c.leave()
     let contents = w.file.new_id()
     w.file.stream(contents, "", c.out)
@@ -68,31 +79,42 @@ fn write_page<F: Fonts, S: Shadows>(
     let links = std.mem.take(mut w.links)
     if !links.is_empty() {
         body.push_str("/Annots[")
-        for link in links { push_ref(mut body, w.annotation(link.0, link.1)); body.push_byte(' ') }
+        for link in links { push_ref(mut body, w.annotation(link, at)); body.push_byte(' ') }
         body.push_byte(']')
+        // Goes from link to link as they are read.
+        if w.structure.is_on { body.push_str("/Tabs/S") }
     }
+    if w.structure.is_on { body.push_str("/StructParents "); body.push_u64(at) }
     body.push_str(">>")
     w.file.object(w.page_ids[at], body)
 }
 
-fn Writer.annotation(mut w: Writer, area: Bounds, url: str) -> u64 {
+/// A point of the page as PDF counts it.
+fn up(p: drawing.Point, height: f64) -> drawing.Point { drawing.Point.at(p.x, height - p.y) }
+
+fn Writer.annotation(mut w: Writer, link: PageLink, page: u64) -> u64 {
+    let (area, url) = (link.area, link.url.clone())
     let body = std.bytes.Bytes.new()
     body.push_str("<</Type/Annot/Subtype/Link/F 4/Border[0 0 0]/Rect")
     push_box(mut body, area)
     if url.starts_with("#") {
-        let page = w.names.get_cloned(url[1..url.len()].clone()) ?? NamedPage { at: 0, height: 1.0 }
-        body.push_str("/Dest[")
-        push_ref(mut body, w.page_ids[page.at])
-        body.push_str("/XYZ 0 ")
-        push_number(mut body, page_side(page.height), 4)
-        body.push_str(" 0]")
+        let place = w.names.get_cloned(url[1..url.len()].clone()) ?? NamedPlace { page: 0, at: drawing.Point {} }
+        push_destination(mut body, w.page_ids[place.page], place.at)
     } else {
         body.push_str("/A<</S/URI/URI")
         push_address(mut body, url)
         body.push_str(">>")
     }
-    body.push_str(">>")
     let id = w.file.new_id()
+    if link.part is .Some(part) {
+        body.push_str("/Contents")
+        push_text(mut body, if link.text.trim_view().is_empty() { url.clone() } else { link.text.trim() })
+        body.push_str("/StructParent ")
+        body.push_u64(w.page_ids.len() + w.structure.links.len())
+        w.structure.links.push(part)
+        w.structure.parts[part].kids.push(.Link(page, id))
+    }
+    body.push_str(">>")
     w.file.object(id, body)
     id
 }
@@ -138,20 +160,34 @@ fn is_plain(t: drawing.Transform) -> bool {
 fn write_ops<F: Fonts, S: Shadows>(
     mut w: Writer, mut c: Canvas, ops: [drawing.Op], t: drawing.Transform, depth: u64, pictures: drawing.Pictures, fonts: F, mut shadows: S
 ) {
-    for op in ops {
-        match op {
+    let links: Vec<LinkArea> = if w.structure.is_on && !w.structure.in_drawing { link_areas(w, ops) } else { [] }
+    for i in 0..ops.len {
+        match ops[i] {
             .Path(one) => {
+                w.mean(mut c, w.structure.for_shape())
                 if one.fill is .Some(fill) { fill_path(mut w, mut c, one.path, fill, one.even_odd, t, pictures) }
                 if one.stroke is .Some(stroke) { stroke_path(mut w, mut c, one.path, stroke, t) }
             }
-            .Glyphs(run) => write_run(mut w, mut c, run, t, fonts)
-            .Picture(one) => write_picture(mut w, mut c, one, t, pictures)
+            .Glyphs(run) => {
+                if w.structure.is_on { w.mean_text(mut c, mut links, run) }
+                write_run(mut w, mut c, run, t, fonts)
+            }
+            .Picture(one) => {
+                if w.structure.is_on && !w.structure.in_drawing { w.mean_picture(mut c, mut links, one) }
+                write_picture(mut w, mut c, one, t, pictures)
+            }
             .Group(group) => write_group(mut w, mut c, group, t, depth, pictures, fonts, mut shadows)
-            .Shadow(shadow) => write_shadow(mut w, mut c, shadow, t, mut shadows)
+            .Shadow(shadow) => {
+                w.mean(mut c, w.structure.for_shape())
+                write_shadow(mut w, mut c, shadow, t, mut shadows)
+            }
             .Link(link) => {
                 if !w.is_target(link.url) || link.rect.to_path().is_none() { continue }
                 let area = Bounds.of_rect(link.rect).moved(t)
-                if drawing.is_finite(area.left + area.right + area.low + area.high) { w.links.push((area, link.url.clone())) }
+                if drawing.is_finite(area.left + area.right + area.low + area.high) {
+                    let part: Option<u64> = if w.structure.is_on { .Some(w.link_part(mut links, i, link.url)) } else { .None }
+                    w.links.push(PageLink { area, url: link.url.clone(), part, text: if part.is_some() { text_in(ops, link.rect) } else { "" } })
+                }
             }
         }
     }
@@ -162,23 +198,37 @@ fn write_group<F: Fonts, S: Shadows>(
 ) {
     let inner = group.transform.then(t)
     if depth >= DEEPEST_GROUP || !is_plain(inner) { return }
+    let before = w.structure.now
+    if w.structure.is_on && !w.structure.in_drawing { for tag in group.tags { w.structure.enter(tag) } }
     let clipped = group.clip.is_some()
+    if clipped { w.end_meaning(mut c) }
     if group.clip is .Some(clip) {
         // A clip without an area hides everything.
-        let .Some(area) = path_bounds(clip) else { return }
-        if area.is_empty() { return }
+        let area = path_bounds(clip) ?? Bounds {}
+        if area.is_empty() {
+            w.structure.now = before
+            return
+        }
         c.clip(clip, area, inner)
     }
     let opacity = thousandths(group.opacity)
-    if opacity == 1000 {
+    if opacity == 0 {
+        // Nothing to see, but one can still click on it.
+        write_ops(mut w, mut c, links_of(group.ops, depth), inner, depth + 1, pictures, fonts, mut shadows)
+    } else if opacity == 1000 {
         write_ops(mut w, mut c, group.ops, inner, depth + 1, pictures, fonts, mut shadows)
     } else {
         // As one picture, so that what overlaps in the group doesn't show through.
         let own = Canvas.new(c.visible)
+        // It's one stretch as a whole.
+        if w.structure.is_on && !w.structure.in_drawing { w.mean(mut c, w.meaning_of(group.ops)) }
+        let inside = w.structure.in_drawing
+        w.structure.in_drawing = true
         write_ops(mut w, mut own, group.ops, inner, depth + 1, pictures, fonts, mut shadows)
+        w.structure.in_drawing = inside
         own.leave()
         let covered = own.covered
-        if opacity > 0 && !covered.is_empty() {
+        if !covered.is_empty() {
             let entries = std.bytes.Bytes.new()
             entries.push_str("/Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceRGB/I true>>/BBox")
             push_box(mut entries, Bounds { left: covered.left - 1.0, low: covered.low - 1.0, right: covered.right + 1.0, high: covered.high + 1.0 })
@@ -191,7 +241,121 @@ fn write_group<F: Fonts, S: Shadows>(
             c.covered = c.covered.with(covered)
         }
     }
-    if clipped { c.unclip() }
+    if clipped {
+        w.end_meaning(mut c)
+        c.unclip()
+    }
+    w.structure.now = before
+}
+
+/// Only the links of steps.
+fn links_of(ops: [drawing.Op], depth: u64) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    if depth >= DEEPEST_GROUP { return out }
+    for op in ops {
+        match op {
+            .Link(_) => out.push(op.clone())
+            .Group(g) => {
+                let inner = links_of(g.ops, depth + 1)
+                if !inner.is_empty() { out.push(.Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, tags: g.tags.clone(), ops: inner })) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A link among the steps, and its part of the document once it has one.
+struct LinkArea { area: Bounds, at: u64, url: str, part: Option<u64> = .None }
+
+fn link_areas(w: Writer, ops: [drawing.Op]) -> Vec<LinkArea> {
+    let out: Vec<LinkArea> = []
+    for i in 0..ops.len {
+        if ops[i] is .Link(link) { if w.is_target(link.url) { out.push(LinkArea { area: Bounds.of_rect(link.rect), at: i, url: link.url.clone() }) } }
+    }
+    out
+}
+
+fn has_point(area: Bounds, x: f64, y: f64) -> bool { x >= area.left && x <= area.right && y >= area.low && y <= area.high }
+
+/// Whether the middle of a text is in the area of a link.
+fn is_inside(run: drawing.GlyphRun, area: Bounds) -> bool { has_point(area, run.x + run.width / 2.0, run.y - run.size * 0.2) }
+
+/// The part of the link that is step `at`. What it covers can come before the link or after it.
+fn Writer.link_part(mut w: Writer, mut links: Vec<LinkArea>, at: u64, url: str) -> u64 {
+    for k in 0..links.len() {
+        if links[k].at != at { continue }
+        if links[k].part is .Some(part) { return part }
+        let part = w.structure.for_link(url)
+        links[k].part = .Some(part)
+        return part
+    }
+    w.structure.for_link(url)
+}
+
+/// What a text is: that of a link that is above it, or what the group says. Dots that lead to a number aren't read.
+fn Writer.mean_text(mut w: Writer, mut c: Canvas, mut links: Vec<LinkArea>, run: drawing.GlyphRun) {
+    if w.structure.in_drawing { return }
+    if run.text.is_empty() {
+        w.mean(mut c, w.structure.for_shape())
+        return
+    }
+    if w.structure.now is .Part(_) {
+        for k in 0..links.len() {
+            if !is_inside(run, links[k].area) { continue }
+            let (at, url) = (links[k].at, links[k].url.clone())
+            w.mean(mut c, .Part(w.link_part(mut links, at, url)))
+            return
+        }
+    }
+    w.mean(mut c, w.structure.for_text())
+}
+
+fn Writer.mean_picture(mut w: Writer, mut c: Canvas, mut links: Vec<LinkArea>, op: drawing.PictureOp) {
+    let before = w.structure.now
+    if before is .Part(around) && !w.structure.is_drawing(around) {
+        for k in 0..links.len() {
+            if !has_point(links[k].area, op.rect.x + op.rect.w / 2.0, op.rect.y + op.rect.h / 2.0) { continue }
+            let (at, url) = (links[k].at, links[k].url.clone())
+            w.structure.now = .Part(w.link_part(mut links, at, url))
+            break
+        }
+    }
+    w.mean(mut c, w.structure.for_picture())
+    w.structure.now = before
+}
+
+/// The text that a link covers.
+fn text_in(ops: [drawing.Op], area: drawing.Rect) -> str {
+    let out = ""
+    for op in ops { if op is .Glyphs(run) { if is_inside(run, Bounds.of_rect(area)) && out.len() < 1000 { out.push(run.text) } } }
+    out
+}
+
+/// What steps are as a whole.
+fn Writer.meaning_of(mut w: Writer, ops: [drawing.Op]) -> Meaning {
+    if w.structure.now is .Part(_) {} else { return w.structure.now }
+    let (text, picture) = contents_of(ops, 0)
+    if text { w.structure.for_text() } else if picture { w.structure.for_picture() } else { w.structure.for_shape() }
+}
+
+/// Whether there is text among the steps, and whether there is a picture.
+fn contents_of(ops: [drawing.Op], depth: u64) -> (bool, bool) {
+    let (text, picture) = (false, false)
+    if depth > DEEPEST_GROUP { return (text, picture) }
+    for op in ops {
+        match op {
+            .Glyphs(run) => text = text || !run.text.trim_view().is_empty()
+            .Picture(_) => picture = true
+            .Group(g) => {
+                let inner = contents_of(g.ops, depth + 1)
+                text = text || inner.0
+                picture = picture || inner.1
+            }
+            _ => {}
+        }
+    }
+    (text, picture)
 }
 
 /// How much `t` enlarges, if it's the same in all directions.

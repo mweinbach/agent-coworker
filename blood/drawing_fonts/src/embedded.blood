@@ -1,0 +1,125 @@
+// Fonts that come with a document.
+
+namespace drawing_fonts
+
+/// Why a font of a document can't be used.
+pub struct Error { pub message: str }
+
+/// The most that one font of a document may take, and all of them together. The biggest Chinese ones have 40 MiB.
+const MAX_EMBEDDED_FONT: u64 = 134217728
+const MAX_EMBEDDED_FONTS: u64 = 402653184
+/// More fonts than any document has.
+const MAX_EMBEDDED_COUNT: u64 = 256
+
+/// How Office marks a font of a presentation, 34 bytes from its start.
+const EOT_MAGIC: u64 = 0x504c
+/// What such a font says about itself.
+const EOT_COMPRESSED: u64 = 0x4
+const EOT_MIXED: u64 = 0x10000000
+
+/// A font as a document has it, as the file of a font: `.odttf` of Word with its key (`w:fontKey`), `.fntdata` of PowerPoint,
+/// and plain fonts, which need no key. What it is counts, not its name.
+///
+/// Word mixes the first bytes with the key, so that nobody installs the font by accident. Fonts of PowerPoint that are
+/// compressed (MicroType Express) can't be read.
+pub fn unlock_font(data: [u8], key: str) -> Vec<u8> fails { Error } {
+    if data.len > MAX_EMBEDDED_FONT { fail Error { message: "The font is too large." } }
+    if is_font_file(data) { return data.to_vec() }
+    if data.len >= 82 && le16(data, 34) == EOT_MAGIC { return unlock_eot(data)? }
+    let digits: Vec<u8> = []
+    let text: [u8] = key
+    for c in text {
+        if c >= '0' && c <= '9' { digits.push(c - '0') }
+        if c >= 'a' && c <= 'f' { digits.push(c - 'a' + 10) }
+        if c >= 'A' && c <= 'F' { digits.push(c - 'A' + 10) }
+    }
+    if digits.len() == 32 && data.len >= 32 {
+        let out = data.to_vec()
+        for i in 0u64..32 {
+            // The key counts from its end.
+            let k = (15 - i % 16) * 2
+            out[i] ^= (digits[k] << 4) | digits[k + 1]
+        }
+        if is_font_file(out) { return out }
+    }
+    fail Error { message: "This isn't a font, or its key is wrong." }
+}
+
+fn is_font_file(d: [u8]) -> bool {
+    let magic = be32(d, 0) ?? 0
+    is_font_magic(magic) || magic == TTCF_TAG
+}
+
+fn le16(d: [u8], at: u64) -> u64 { if at + 2 > d.len { 0 } else { d[at].to_u64() | (d[at + 1].to_u64() << 8) } }
+
+fn le32(d: [u8], at: u64) -> u64 { le16(d, at) | (le16(d, at + 2) << 16) }
+
+/// The font in an "Embedded OpenType" file, where it comes last.
+fn unlock_eot(d: [u8]) -> Vec<u8> fails { Error } {
+    let (size, len, flags) = (le32(d, 0), le32(d, 4), le32(d, 12))
+    if flags & EOT_COMPRESSED != 0 { fail Error { message: "The font is compressed in a way that can't be read." } }
+    // Some programs count the bytes before the font wrongly, but it's always at the end.
+    let end = if size <= d.len && size >= len + 82 { size } else { d.len }
+    if len + 82 > end { fail Error { message: "The font ends too early." } }
+    let out = d[end - len..end].to_vec()
+    if flags & EOT_MIXED != 0 { for b in mut out { b ^= 0x50 } }
+    if !is_font_file(out) { fail Error { message: "This isn't a font." } }
+    out
+}
+
+/// A font of a document in the book.
+@derive(Copy)
+struct EmbeddedFont { nth: u64, len: u64 }
+
+/// Adds a font of a document, as [[unlock_font]] reads it, for a family and one of its four looks. Nothing changes when the
+/// family is installed, as Office takes that one as well, or when the same font is there already.
+///
+/// Add the fonts before the text is laid out, and call [[FontBook.drop_embedded]] before the next document, which can have
+/// others with the same name. With `TextFonts`, use its functions of these names.
+pub fn FontBook.embed(mut b: FontBook, family: str, emphasis: Emphasis, data: [u8], key: str) fails { Error } {
+    let name = std.text.lower(family.trim())
+    if name.is_empty() { fail Error { message: "The font has no name." } }
+    for nth in b.by_family.get_cloned(name) ?? b.by_other_name.get_cloned(name) ?? [] { if nth < b.bundled + BUNDLED { return } }
+    let bytes = unlock_font(data, key)?
+    let len = bytes.len()
+    let total = len
+    for e in b.embedded {
+        total += e.len
+        if e.len == len && b.installed[e.nth].is_for(name, emphasis) && b.loaded[e.nth] is .At(at) && b.fonts[at].bytes() == bytes.view_of() { return }
+    }
+    if total > MAX_EMBEDDED_FONTS || b.embedded.len() >= MAX_EMBEDDED_COUNT { fail Error { message: "The document has too many fonts." } }
+    let .Some(font) = Font.open(move bytes, 0) else { fail Error { message: "The font is damaged." } }
+    let nth = b.installed.len()
+    b.installed.push(Installed {
+        path: "", index: 0, families: [family.trim().clone()], weight: if emphasis.bold { 700 } else { 400 }, style: if emphasis.italic { .Italic } else { .Normal }
+        width: 5, characters: Part { at: 0, len: 0 }
+    })
+    b.loaded.push(.At(b.fonts.len()))
+    b.fonts.push(font)
+    b.embedded.push(EmbeddedFont { nth, len })
+    add_name(mut b.by_family, name, nth)
+    b.forget_choices()
+}
+
+fn Installed.is_for(f: Installed, name: str, emphasis: Emphasis) -> bool {
+    std.text.lower(f.families[0]) == name && (f.weight == 700) == emphasis.bold && (f.style == .Italic) == emphasis.italic
+}
+
+/// Forgets the fonts of the document and frees their memory. Pages that were laid out with them can't be drawn any more.
+pub fn FontBook.drop_embedded(mut b: FontBook) {
+    if b.embedded.is_empty() { return }
+    for e in b.embedded {
+        let _ = b.by_family.remove(std.text.lower(b.installed[e.nth].families[0]))
+        // Faces that something still has lead to a font that is always there.
+        if b.loaded[e.nth] is .At(at) && open_bundled(0) is .Some(plain) { b.fonts[at] = plain }
+        b.loaded[e.nth] = .Broken
+        b.installed[e.nth].families = [""]
+    }
+    b.embedded.clear()
+    b.forget_choices()
+}
+
+fn FontBook.forget_choices(mut b: FontBook) {
+    b.by_name.clear()
+    b.by_character.clear()
+}

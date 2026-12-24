@@ -137,9 +137,22 @@ fn face_of(mut f: FontReader, look: RunLook, style: TextStyle, c: u32) -> (drawi
     (other, f.place(other))
 }
 
+/// The face for a character that has to be a picture, as what follows it says, when a font of emoji has it.
+fn emoji_face(mut f: FontReader, style: TextStyle, c: u32) -> Option<(drawing.FaceId, u64)> {
+    let face = f.fallback(0x1f600, style.emphasis)?
+    let place = f.place(face)
+    if f.fonts.glyph(place, c) != 0 { .Some((face, place)) } else { .None }
+}
+
 /// Text that will be shaped in one go. Its characters are in [[Work.chars]].
 @derive(Copy)
 struct OpenItem { start: u64, face: drawing.FaceId, place: u64, level: u8, writing: u32 }
+
+/// The face of the character of `size` bytes at `at`, which can depend on the one after it.
+fn face_for(mut f: FontReader, look: RunLook, style: TextStyle, b: [u8], at: u64, c: u32, size: u64) -> (drawing.FaceId, u64) {
+    if wants_emoji(b, at + size, c) && emoji_face(mut f, style, c) is .Some(found) { return found }
+    face_of(mut f, look, style, c)
+}
 
 /// Makes the clusters of `from..to`, a part of the text without line breaks of its own.
 fn shape_piece(
@@ -188,8 +201,10 @@ fn shape_piece(
         if open is .Some(item) {
             let (face, place, writing) = (item.face, item.place, item.writing)
             joined = item.level == level && at - item.start < 0x4000_0000
-            if joined && !joins_previous(c) {
-                let found = face_of(mut f, look, styles[run], c)
+            // What comes after a joiner is one picture with what is before it, if the font has both.
+            let goes_on = w.chars.len() > 0 && w.chars[w.chars.len() - 1].c == 0x200d && c >= 0x2190 && f.fonts.glyph(place, c) != 0
+            if joined && !joins_previous(c) && !goes_on {
+                let found = face_for(mut f, look, styles[run], b, at, c, size)
                 face = found.0
                 place = found.1
                 joined = face == item.face
@@ -203,7 +218,7 @@ fn shape_piece(
             if joined { open = .Some(OpenItem { writing, ..item }) } else { shape_item(mut f, mut w, s, styles[run], look, item, at) }
         }
         if !joined {
-            let (face, place) = face_of(mut f, look, styles[run], c)
+            let (face, place) = face_for(mut f, look, styles[run], b, at, c, size)
             open = .Some(OpenItem { start: at, face, place, level, writing: writing_of(c) })
             w.chars.clear()
         }

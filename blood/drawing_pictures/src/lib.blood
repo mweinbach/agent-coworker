@@ -3,7 +3,15 @@
 /// `decode` gives the pixels of any picture, `to_page` the steps of one made of shapes (for PDFs), and `stored` keeps the
 /// packed data of a JPEG.
 ///
+/// Metafiles: EMF, WMF, and EMF+ (GDI+), which is only played when the file has no plain records that say the same. Left out
+/// are: inverting what is below, filling up to a color, raster operations other than copying, masks and the like, frames of
+/// regions with several boxes, metafiles inside of EMF+, its picture effects and attributes, round and square ends that are
+/// larger than the line, and lines made of several. A gradient from the edge to the middle of a shape is a circle.
+///
 /// Different from Rust on purpose:
+/// - Metafiles: Rust skips EMF+, so files with nothing else are empty there. It also skips clips that leave out or move,
+///   regions that are filled, arcs by angle, lists of points with types, pictures placed by corners or without scaling,
+///   lists of texts, and text as numbers of glyphs. Text in bytes is always western there, and never cut at its box.
 /// - Limits: all bitmaps of a metafile together have at most 64 million pixels, and a clip that is copied again and again
 ///   stops growing. A metafile inside a bitmap of a metafile is not read.
 /// - SVG stops quietly at limits on steps, points, letters, covered area, and pictures for layers, where Rust goes on or

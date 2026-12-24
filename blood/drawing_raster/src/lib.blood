@@ -17,14 +17,20 @@
 /// - Glyphs that are pictures fade with the color of their text, as in our PDFs. Rust always draws them opaque.
 /// - TIFF: also palettes, gray with 2 and 4 bits or with alpha, JPEG with luma and chroma, fax with one or two dimensions,
 ///   and colors that were multiplied by alpha are divided again. A damaged strip leaves the others.
+/// - TIFF with CIELAB, with luma and chroma outside of JPEG, with a whole JPEG of older programs, with any colors in planes of
+///   their own, and with 32 bits or fractions of 16. Rust reads none of them. ICO shows its largest picture.
+/// - Bitmaps with run lengths that go too far, and those that are cut, show what they have.
 /// - A cut or damaged JPEG or PNG shows what is left of it. Rust can do so for most cut JPEGs, but not when a
 ///   PNG is cut inside its pixels. For a PDF, such a JPEG is stored as pixels.
 /// - A page without colors becomes a gray PNG, which is smaller and faster to write.
 /// - The share in the name of a pattern (`pct250`) stops at 100. A huge one overflows in Rust.
 /// - Patterns and pictures live in `drawing.Pictures`.
 ///
-/// Not read, as in Rust: ICO, TIFF with Lab, subsampled raw YCbCr or old-style JPEG, and BigTIFF. Orientation in Exif or TIFF
-/// is not followed.
+/// Not read, as in Office: BigTIFF, TIFF with WebP, LZMA or Zstandard inside, JPEG with arithmetic coding or 12 bits. JPEG XR,
+/// HEIC and AVIF aren't read either. Color profiles are ignored, and the first page or frame is the one that shows.
+///
+/// Notes of a camera about how to turn a photo aren't followed when it is drawn, as in Office. [[orientation]] is for the
+/// code that inserts photos.
 namespace drawing_raster
 
 /// Why something could not be done, in plain words.

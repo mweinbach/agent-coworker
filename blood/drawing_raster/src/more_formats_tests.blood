@@ -1,0 +1,168 @@
+/// Kinds of pictures that Rust doesn't read, made here byte by byte.
+namespace drawing_raster
+
+/// A TIFF with these numbers for its tags, and one strip for each part.
+fn tiff_with(tags: [(u16, [u32; 4], u64)], parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"II*\x00")
+    out.push_u32_le(0)
+    let places: Vec<u32> = []
+    for part in parts {
+        places.push(out.len().to_u32())
+        out.push_bytes(part)
+    }
+    // Lists that don't fit into their tag come first.
+    let lists: Vec<(u16, u32, u32)> = []
+    for i in 0..tags.len {
+        let (tag, values, count) = tags[i]
+        if count == 1 {
+            lists.push((tag, 1, values[0]))
+            continue
+        }
+        lists.push((tag, count.to_u32(), out.len().to_u32()))
+        for k in 0..count { out.push_u32_le(values[k]) }
+    }
+    let at = out.len().to_u32()
+    for place in places { out.push_u32_le(place) }
+    lists.push((273, places.len().to_u32(), if places.len() == 1 { places[0] } else { at }))
+    let at = out.len().to_u32()
+    for part in parts { out.push_u32_le(part.len().to_u32()) }
+    lists.push((279, places.len().to_u32(), if places.len() == 1 { parts[0].len().to_u32() } else { at }))
+    out.put_u32_le(4, out.len().to_u32())
+    out.push_u16_le(lists.len().to_u16())
+    for (tag, count, value) in lists {
+        out.push_u16_le(tag)
+        out.push_u16_le(4)
+        out.push_u32_le(count)
+        out.push_u32_le(value)
+    }
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+fn tag_of(tag: u16, value: u32) -> (u16, [u32; 4], u64) { (tag, [value, 0, 0, 0], 1) }
+
+/// The color of a pixel as one number.
+fn color_at(p: drawing.Picture, i: u64) -> u64 { std.bytes.load_u32_be(p.rgba, i * 4).to_u64() }
+
+fn is_near_color(p: drawing.Picture, i: u64, wanted: [u8; 4]) -> bool {
+    for k in 0..4 { if (p.rgba[i * 4 + k].to_i64() - wanted[k].to_i64()) * (p.rgba[i * 4 + k].to_i64() - wanted[k].to_i64()) > 9 { return false } }
+    true
+}
+
+test "TIFF with luma and shared chroma" {
+    // Four pixels in a square have one color. Three by three pixels, so the last blocks are cut.
+    let red: [u8; 6] = [76, 76, 76, 76, 85, 255]
+    let white: [u8; 6] = [255, 255, 0, 0, 128, 128]
+    let raw: Vec<u8> = []
+    for part in [red, white, white, red] { raw.push_bytes(part) }
+    let file = tiff_with([tag_of(256, 3), tag_of(257, 3), tag_of(258, 8), tag_of(259, 1), tag_of(262, 6), tag_of(277, 3), tag_of(278, 3)], [raw])
+    let made = decode(file)?
+    assert is_near_color(made, 0, [255, 0, 0, 255]) && is_near_color(made, 4, [255, 0, 0, 255]) && is_near_color(made, 8, [255, 0, 0, 255])
+    assert is_near_color(made, 2, [255, 255, 255, 255]) && is_near_color(made, 5, [0, 0, 0, 255]) && is_near_color(made, 6, [255, 255, 255, 255])
+}
+
+test "TIFF with colors as an eye sees them" {
+    for (photometric, middle) in [(8u32, 0u8), (9, 128)] {
+        let raw: Vec<u8> = [255, middle, middle, 0, middle, middle, 136, middle + 81, middle + 70, 137, middle, middle]
+        let made = decode(tiff_with([tag_of(256, 4), tag_of(257, 1), tag_of(258, 8), tag_of(262, photometric), tag_of(277, 3)], [raw]))?
+        assert is_near_color(made, 0, [255, 255, 255, 255]) && is_near_color(made, 1, [0, 0, 0, 255])
+        assert is_near_color(made, 2, [255, 0, 0, 255]) && is_near_color(made, 3, [128, 128, 128, 255])
+    }
+}
+
+test "TIFF with ink on planes of its own, and with wide numbers" {
+    let planes: Vec<Vec<u8>> = [[0, 255], [255, 0], [255, 0], [0, 0]]
+    let made = decode(tiff_with([tag_of(256, 2), tag_of(257, 1), tag_of(258, 8), tag_of(262, 5), tag_of(277, 4), tag_of(284, 2)], planes))?
+    assert color_at(made, 0) == 0xff0000ff && color_at(made, 1) == 0x00ffffff
+    // The black ink is gone, but the others are there.
+    let cut = planes.clone()
+    cut[3] = []
+    assert color_at(decode(tiff_with([tag_of(256, 2), tag_of(257, 1), tag_of(258, 8), tag_of(262, 5), tag_of(277, 4), tag_of(284, 2)], cut))?, 1) & 0xff == 255
+
+    let wide: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 128, 255, 255, 255, 255]
+    let made = decode(tiff_with([tag_of(256, 3), tag_of(257, 1), tag_of(258, 32), tag_of(262, 1)], [wide]))?
+    assert color_at(made, 0) == 0xff && color_at(made, 1) == 0x808080ff && color_at(made, 2) == 0xffffffff
+    // Halves: 0, 0.5, 1 and -1.
+    let halves: Vec<u8> = [0, 0, 0, 0x38, 0, 0x3c, 0, 0xbc]
+    let made = decode(tiff_with([tag_of(256, 4), tag_of(257, 1), tag_of(258, 16), tag_of(262, 1), tag_of(339, 3)], [halves]))?
+    assert color_at(made, 0) == 0xff && color_at(made, 1) == 0x808080ff && color_at(made, 2) == 0xffffffff && color_at(made, 3) == 0xff
+}
+
+test "TIFF with a whole JPEG of an old program" {
+    let rgba: Vec<u8> = []
+    for _ in 0..64 { for c in [200u8, 30, 30, 255] { rgba.push(c) } }
+    let jpeg = image.jpeg_encode(image.Image { w: 8, h: 8, pixels: rgba }, 95)?
+    let file = tiff_with([tag_of(256, 8), tag_of(257, 8), tag_of(258, 8), tag_of(259, 6), tag_of(262, 6), tag_of(277, 3), tag_of(513, 8), tag_of(514, jpeg.len().to_u32())], [jpeg])
+    assert is_near_color(decode(file)?, 20, [200, 30, 30, 255])
+    for cut in 0..file.len() / 7 { let _ = try decode(file[..cut * 7]) }
+}
+
+fn bmp_with(w: u32, h: u32, bits: u16, packing: u32, pixels: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BM")
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(54 + 16)
+    out.push_u32_le(40)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u16_le(1)
+    out.push_u16_le(bits)
+    out.push_u32_le(packing)
+    for _ in 0..3 { out.push_u32_le(0) }
+    out.push_u32_le(4)
+    out.push_u32_le(0)
+    // Black, red, green and blue.
+    out.push_bytes([0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0])
+    out.push_bytes(pixels)
+    out.into_vec()
+}
+
+test "bitmaps that Windows shows although their rows are too long or cut" {
+    // From the bottom: five red in a row of three, then a green, a jump, and a blue on the next row.
+    let made = decode(bmp_with(3, 3, 8, 1, [5, 1, 0, 0, 1, 2, 0, 2, 1, 1, 1, 3, 0, 1]))?
+    assert color_at(made, 6) == 0xff0000ff && color_at(made, 8) == 0xff0000ff && color_at(made, 3) == 0x00ff00ff
+    assert color_at(made, 2) == 0x0000ffff && color_at(made, 0) == 0xff
+    // Four bits, with numbers that aren't repeated, and no end.
+    let made = decode(bmp_with(3, 1, 4, 2, [0, 4, 0x12, 0x31]))?
+    assert color_at(made, 0) == 0xff0000ff && color_at(made, 1) == 0x00ff00ff && color_at(made, 2) == 0x0000ffff
+    // The upper row is missing.
+    let made = decode(bmp_with(1, 2, 8, 0, [1, 0, 0, 0]))?
+    assert color_at(made, 1) == 0xff0000ff && color_at(made, 0) == 0xff
+    for cut in 0..70u64 { let _ = try decode(bmp_with(3, 3, 8, 1, [5, 1, 0, 0])[..cut]) }
+}
+
+test "icons show their largest picture" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 24, 0])
+    out.push_u32_le(40 + 16 + 8)
+    out.push_u32_le(22)
+    let inner = bmp_with(2, 4, 24, 0, [])
+    out.push_bytes(inner[14..54])
+    out.put_u32_le(22 + 32, 0)
+    // Blue and red below, green and white above, and a mask that hides the first of the upper row.
+    out.push_bytes([255, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 255, 0, 0])
+    out.push_bytes([0, 0, 0, 0, 0x80, 0, 0, 0])
+    let made = decode(out)?
+    assert made.width == 2 && made.height == 2
+    assert color_at(made, 2) == 0x0000ffff && color_at(made, 3) == 0xff0000ff && color_at(made, 1) == 0xffffffff
+    assert made.rgba[3] == 0
+    for cut in 0..out.len() { let _ = try decode(out.view_of()[..cut]) }
+}
+
+test "a small bitmap that claims to be large isn't mended" {
+    for (bits, packing) in [(8u16, 1u32), (4, 2), (24, 0)] {
+        let b = std.bytes.Bytes.zeroed(400)
+        b.put_u32_le(10, 54)
+        b.put_u32_le(14, 40)
+        b.put_u32_le(18, 40)
+        b.put_u32_le(22, 2)
+        b.put_u16_le(28, bits)
+        b.put_u32_le(30, packing)
+        let small = mended_bmp(b)
+        assert small.is_some() == (packing != 0)
+        b.put_u32_le(22, 100_000)
+        assert mended_bmp(b).is_none()
+    }
+}

@@ -38,6 +38,8 @@ pub struct Archive {
     priv family: Family,
     priv comment: Range,
     priv total_read: u64,
+    /// Bytes of pictures and the like that were read.
+    priv media_read: u64 = 0,
 }
 
 pub fn Archive.empty(family: Family) -> Archive {
@@ -56,6 +58,9 @@ pub fn Archive.open(move bytes: Vec<u8>, family: Family) -> Archive fails { Erro
         count += 1
         if count > MAX_ENTRIES { fail error("Office package exceeds the $MAX_ENTRIES-entry limit.") }
         if entries[i].is_folder { continue }
+        if places.contains(name) { fail error("Office package contains the part $name more than once.") }
+        places.insert(name.clone(), i)
+        if is_media(name) { continue }
         let size = entries[i].size
         let limit = family.max_part(name)
         if size > limit { fail error("Office package part $name exceeds the $limit-byte limit.") }
@@ -66,8 +71,6 @@ pub fn Archive.open(move bytes: Vec<u8>, family: Family) -> Archive fails { Erro
         if total > family.max_total() {
             fail error("Office package exceeds the ${family.max_total()}-byte uncompressed-size limit.")
         }
-        if places.contains(name) { fail error("Office package contains the part $name more than once.") }
-        places.insert(move name, i)
     }
     Archive { bytes, entries, places, family, comment, total_read: 0 }
 }
@@ -238,6 +241,9 @@ pub fn Archive.unpack(a: Archive, at: u64) -> Vec<u8> fails { Error } {
     let name: view str = a.entries[at].name
     let size = a.entries[at].size
     let method = a.entries[at].method
+    if is_media(name) && size > MAX_MEDIA_PART {
+        fail error("Office package part $name exceeds the $MAX_MEDIA_PART-byte limit.")
+    }
     if a.entries[at].flags & 1 != 0 { fail error("Failed reading Office part $name: it is encrypted.") }
     let out: Vec<u8> = []
     if method == 0 {
@@ -260,13 +266,16 @@ fn wrong_size(name: str) -> Error {
     error("Office package part $name decompressed size does not match its declared size.")
 }
 
-/// Reads a part. All reads together, repeated ones too, may give no more than twice what the package may unpack to.
+/// Reads a part. All reads together, repeated ones too, may give no more than twice what the package may unpack to. Pictures
+/// and the like are counted apart, so that they never keep the text from being read.
 pub fn Archive.read(mut a: Archive, name: str) -> Vec<u8> fails { Error } {
     check_entry_name(name)?
     let .Some(at) = a.find(name) else { fail error("Missing Office package part: $name") }
     let most = a.family.max_total() * 2
-    if a.entries[at].size > most - a.total_read { fail error("Office package exceeds the $most-byte cumulative read limit.") }
-    a.total_read += a.entries[at].size
+    let media = is_media(name)
+    let before = if media { a.media_read } else { a.total_read }
+    if a.entries[at].size > most - before { fail error("Office package exceeds the $most-byte cumulative read limit.") }
+    if media { a.media_read += a.entries[at].size } else { a.total_read += a.entries[at].size }
     a.unpack(at)?
 }
 

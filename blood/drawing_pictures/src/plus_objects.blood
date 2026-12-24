@@ -1,0 +1,545 @@
+/// The objects of EMF+: brushes, pens, paths, regions, pictures, fonts and formats, which its records name by a number.
+namespace drawing_pictures
+
+/// Points in a file of EMF+.
+@derive(Copy, Eq)
+enum PlusPoints { Real, Short, Relative }
+
+/// What the flags of a record say about its points.
+fn PlusPoints.of(flags: u64) -> PlusPoints { if flags & 0x800 != 0 { .Relative } else if flags & 0x4000 != 0 { .Short } else { .Real } }
+
+/// Reads one number after the other.
+@derive(Copy)
+struct Feed { data: [u8], at: u64 = 0 }
+
+fn Feed.number(mut f: Feed) -> Option<u64> {
+    let v = le_u32(f.data, f.at)?
+    f.at += 4
+    .Some(v)
+}
+
+fn Feed.real(mut f: Feed) -> Option<f64> {
+    let v = le_f32(f.data, f.at)?
+    f.at += 4
+    .Some(v)
+}
+
+fn Feed.color(mut f: Feed) -> Option<drawing.Color> { .Some(plus_color(f.number()?)) }
+
+fn Feed.transform(mut f: Feed) -> Option<drawing.Transform> {
+    let t = le_transform(f.data, f.at)?
+    f.at += 24
+    .Some(t)
+}
+
+fn Feed.bytes(mut f: Feed, len: u64) -> Option<[u8]> {
+    let b = part(f.data, f.at, len)?
+    f.at += len
+    .Some(b)
+}
+
+/// Whether so many things of this size can still come.
+fn Feed.holds(f: Feed, count: u64, size: u64) -> bool { f.at <= f.data.len && count <= (f.data.len - f.at) / size }
+
+fn Feed.reals(mut f: Feed, count: u64) -> Option<Vec<f64>> {
+    if !f.holds(count, 4) { return .None }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count { out.push(f.real()?) }
+    .Some(out)
+}
+
+/// A number of 7 or 15 bits.
+fn Feed.step(mut f: Feed) -> Option<f64> {
+    let a = byte_at(f.data, f.at)?.to_f64()
+    f.at += 1
+    if a < 128.0 { return .Some(if a >= 64.0 { a - 128.0 } else { a }) }
+    let v = (a - 128.0) * 256.0 + byte_at(f.data, f.at)?.to_f64()
+    f.at += 1
+    .Some(if v >= 16384.0 { v - 32768.0 } else { v })
+}
+
+fn Feed.points(mut f: Feed, count: u64, kind: PlusPoints) -> Option<Vec<drawing.Point>> {
+    if !f.holds(count, match kind { .Real => 8, .Short => 4, .Relative => 2 }) { return .None }
+    let out: Vec<drawing.Point> = Vec.with_capacity(count)
+    let last = drawing.Point {}
+    for _ in 0..count {
+        match kind {
+            .Real => {
+                let x = f.real()?
+                last = drawing.Point.at(x, f.real()?)
+            }
+            .Short => {
+                last = drawing.Point.at(le_i16(f.data, f.at)?, le_i16(f.data, f.at + 2)?)
+                f.at += 4
+            }
+            .Relative => {
+                let x = f.step()?
+                last = drawing.Point.at(last.x + x, last.y + f.step()?)
+            }
+        }
+        out.push(last)
+    }
+    .Some(out)
+}
+
+fn Feed.rect(mut f: Feed, kind: PlusPoints) -> Option<drawing.Rect> {
+    let p = f.points(2, if kind == .Short { .Short } else { .Real })?
+    .Some(drawing.Rect.new(p[0].x, p[0].y, p[1].x, p[1].y))
+}
+
+fn plus_color(v: u64) -> drawing.Color {
+    drawing.Color { r: ((v >> 16) & 255).to_u8(), g: ((v >> 8) & 255).to_u8(), b: (v & 255).to_u8(), a: ((v >> 24) & 255).to_u8() }
+}
+
+fn between_colors(a: drawing.Color, b: drawing.Color, t: f64) -> drawing.Color {
+    let k = std.f64.max(std.f64.min(t, 1.0), 0.0)
+    let mix = drawing.Color {
+        r: mixed_shade(a.r, b.r, k), g: mixed_shade(a.g, b.g, k), b: mixed_shade(a.b, b.b, k), a: mixed_shade(a.a, b.a, k),
+    }
+    mix
+}
+
+fn mixed_shade(a: u8, b: u8, t: f64) -> u8 { std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u8() }
+
+/// A gradient along the top of a box, moved by a transform.
+struct PlusLinear { box: drawing.Rect, transform: drawing.Transform, stops: Vec<drawing.GradientStop> }
+
+/// A gradient from the edge of a shape to its middle. The stops count from the middle.
+struct PlusRadial { center: drawing.Point, radius: f64, transform: drawing.Transform, stops: Vec<drawing.GradientStop> }
+
+enum PlusBrush {
+    Solid(drawing.Color)
+    /// The number of a pattern in [[PLUS_HATCHES]].
+    Hatch(u64, drawing.Color, drawing.Color)
+    Texture(BrushPicture, drawing.Transform)
+    Linear(PlusLinear)
+    Radial(PlusRadial)
+}
+
+/// A color for what can't have a gradient, such as lines and letters.
+fn PlusBrush.main_color(b: PlusBrush) -> drawing.Color {
+    match b {
+        .Solid(c) => c
+        .Hatch(_, c, _) => c
+        .Texture(_, _) => drawing.Color.rgb(128, 128, 128)
+        .Linear(l) => if l.stops.is_empty() { drawing.BLACK } else { between_colors(l.stops[0].color, l.stops[l.stops.len() - 1].color, 0.5) }
+        .Radial(r) => if r.stops.is_empty() { drawing.BLACK } else { r.stops[r.stops.len() - 1].color }
+    }
+}
+
+const PLUS_HATCHES: [str; 53] = [
+    "horz", "vert", "dnDiag", "upDiag", "cross", "diagCross", "pct5", "pct10", "pct20", "pct25", "pct30", "pct40", "pct50", "pct60", "pct70", "pct75", "pct80", "pct90"
+    "ltDnDiag", "ltUpDiag", "dkDnDiag", "dkUpDiag", "wdDnDiag", "wdUpDiag", "ltVert", "ltHorz", "narVert", "narHorz", "dkVert", "dkHorz", "dashDnDiag", "dashUpDiag"
+    "dashHorz", "dashVert", "smConfetti", "lgConfetti", "zigZag", "wave", "diagBrick", "horzBrick", "weave", "plaid", "divot", "dotGrid", "dotDmnd", "shingle", "trellis"
+    "sphere", "smGrid", "smCheck", "lgCheck", "openDmnd", "solidDmnd"
+]
+
+/// The line at the end of another one.
+@derive(Copy)
+struct Arrow { width: f64, length: f64 }
+
+struct PlusPen {
+    color: drawing.Color
+    /// In the unit after it, which is 0 for units of the drawing.
+    width: f64
+    unit: u64
+    dash: Vec<f64> = []
+    cap: drawing.LineCap = .Butt
+    join: drawing.LineJoin = .Miter
+    start: Option<Arrow> = .None
+    end: Option<Arrow> = .None
+}
+
+struct PlusFont { family: str, size: f64, unit: u64, emphasis: drawing_fonts.Emphasis, underline: bool, strike: bool }
+
+@derive(Copy)
+struct PlusFormat { flags: u64 = 0, across: u64 = 0, down: u64 = 0, margin: f64 = 0.166_667 }
+
+/// What is inside of all of these paths, or everything.
+struct PlusRegion { paths: Vec<Draft> = [] }
+
+enum PlusObject {
+    Brush(PlusBrush)
+    Pen(PlusPen)
+    Path(Draft)
+    Region(PlusRegion)
+    Picture(BrushPicture)
+    Font(PlusFont)
+    Format(PlusFormat)
+}
+
+fn Player.plus_object(mut p: Player, kind: u64, data: [u8], mut pictures: drawing.Pictures) -> Option<PlusObject> {
+    let f = Feed { data, at: 4 }
+    match kind {
+        1 => .Some(.Brush(p.plus_brush(mut f, mut pictures)?))
+        2 => .Some(.Pen(p.plus_pen(mut f, mut pictures)?))
+        3 => .Some(.Path(p.plus_path(mut f)?))
+        4 => {
+            let _ = f.number()?
+            .Some(.Region(p.plus_region(mut f, 0)?))
+        }
+        5 => .Some(.Picture(kept_picture(p.plus_picture(mut f)?, mut pictures)))
+        6 => {
+            let (size, unit, style) = (f.real()?, f.number()?, f.number()?)
+            let _ = f.number()?
+            let name = f.number()?
+            let units: Vec<u32> = []
+            for i in 0..std.num.min(name, 64) { units.push(le_u16(data, f.at + i * 2)?.to_u32()) }
+            let emphasis = drawing_fonts.Emphasis { bold: style & 1 != 0, italic: style & 2 != 0 }
+            .Some(.Font(PlusFont { family: text_of_units(units), size: std.f64.abs(size), unit, emphasis, underline: style & 4 != 0, strike: style & 8 != 0 }))
+        }
+        7 => {
+            let flags = f.number()?
+            let _ = f.number()?
+            let (across, down) = (f.number()?, f.number()?)
+            f.at += 16
+            .Some(.Format(PlusFormat { flags, across, down, margin: clamped(f.real()?, 1.0) }))
+        }
+        _ => .None
+    }
+}
+
+fn Player.plus_brush(mut p: Player, mut f: Feed, mut pictures: drawing.Pictures) -> Option<PlusBrush> {
+    match f.number()? {
+        0 => .Some(.Solid(f.color()?))
+        1 => {
+            let style = std.num.min(f.number()?, PLUS_HATCHES.len - 1)
+            let front = f.color()?
+            .Some(.Hatch(style, front, f.color()?))
+        }
+        2 => {
+            let flags = f.number()?
+            let _ = f.number()?
+            let transform = if flags & 2 != 0 { f.transform()? } else { drawing.Transform {} }
+            // The picture is an object of its own, with a version.
+            f.at += 4
+            .Some(.Texture(kept_picture(p.plus_picture(mut f)?, mut pictures), transform))
+        }
+        3 => {
+            let flags = f.number()?
+            let _ = f.number()?
+            let middle = f.color()?
+            let at = f.points(1, .Real)?
+            let count = f.number()?
+            if !f.holds(count, 4) || count == 0 { return .None }
+            let edge = f.color()?
+            for _ in 1..count { let _ = f.color()? }
+            let size = f.number()?
+            let points = if flags & 1 != 0 {
+                let inner = Feed { data: f.bytes(size)?, at: 4 }
+                p.plus_path(mut inner)?.ends()
+            } else {
+                f.points(size, .Real)?
+            }
+            let (low, high) = (at[0], at[0])
+            for q in points {
+                low = drawing.Point.at(std.f64.min(low.x, q.x), std.f64.min(low.y, q.y))
+                high = drawing.Point.at(std.f64.max(high.x, q.x), std.f64.max(high.y, q.y))
+            }
+            // Of a box it is a circle that touches the sides, more or less.
+            let radius = (high.x - low.x + high.y - low.y) / 4.0
+            let transform = if flags & 2 != 0 { f.transform()? } else { drawing.Transform {} }
+            let stops: Vec<drawing.GradientStop> = []
+            for s in plus_stops(mut f, flags, edge, middle)? { stops.push(drawing.GradientStop { offset: 1.0 - s.offset, color: s.color }) }
+            stops.reverse()
+            .Some(.Radial(PlusRadial { center: at[0], radius, transform, stops }))
+        }
+        4 => {
+            let flags = f.number()?
+            let _ = f.number()?
+            let box = f.rect(.Real)?
+            let start = f.color()?
+            let end = f.color()?
+            f.at += 8
+            let transform = if flags & 2 != 0 { f.transform()? } else { drawing.Transform {} }
+            .Some(.Linear(PlusLinear { box, transform, stops: plus_stops(mut f, flags, start, end)? }))
+        }
+        _ => .None
+    }
+}
+
+const MAX_STOPS: u64 = 1000
+
+/// The colors of a gradient from `start` to `end`, unless it has more of its own.
+fn plus_stops(mut f: Feed, flags: u64, start: drawing.Color, end: drawing.Color) -> Option<Vec<drawing.GradientStop>> {
+    let stops: Vec<drawing.GradientStop> = []
+    if flags & 0x1c != 0 {
+        let count = f.number()?
+        if count > MAX_STOPS { return .None }
+        let places = f.reals(count)?
+        if flags & 4 != 0 {
+            for at in places { stops.push(drawing.GradientStop { offset: at, color: f.color()? }) }
+        } else {
+            for i in 0..count { stops.push(drawing.GradientStop { offset: places[i], color: between_colors(start, end, f.real()?) }) }
+        }
+        let last: f64 = 0.0
+        for s in mut stops {
+            last = std.f64.max(last, std.f64.min(s.offset, 1.0))
+            s.offset = last
+        }
+    }
+    if stops.len() < 2 { stops = [drawing.GradientStop { offset: 0.0, color: start }, drawing.GradientStop { offset: 1.0, color: end }] }
+    .Some(stops)
+}
+
+fn plus_dash(style: u64) -> Vec<f64> { match style { 1 => [3.0, 1.0], 2 => [1.0, 1.0], 3 => [3.0, 1.0, 1.0, 1.0], 4 => [3.0, 1.0, 1.0, 1.0, 1.0, 1.0], _ => [] } }
+
+fn plus_join(join: u64) -> drawing.LineJoin { match join { 1 => .Bevel, 2 => .Round, _ => .Miter } }
+
+fn Player.plus_pen(mut p: Player, mut f: Feed, mut pictures: drawing.Pictures) -> Option<PlusPen> {
+    let _ = f.number()?
+    let (flags, unit, width) = (f.number()?, f.number()?, f.real()?)
+    let pen = PlusPen { color: drawing.BLACK, width: std.f64.abs(width), unit }
+    if flags & 1 != 0 { let _ = f.transform()? }
+    let (start, end) = (0u64, 0u64)
+    if flags & 2 != 0 { start = f.number()? }
+    if flags & 4 != 0 { end = f.number()? }
+    if flags & 8 != 0 { pen.join = plus_join(f.number()?) }
+    if flags & 0x10 != 0 { let _ = f.number()? }
+    if flags & 0x20 != 0 { pen.dash = plus_dash(f.number()?) }
+    if flags & 0x40 != 0 { let _ = f.number()? }
+    if flags & 0x80 != 0 { let _ = f.number()? }
+    if flags & 0x100 != 0 {
+        let count = f.number()?
+        pen.dash = f.reals(count)?
+        pen.dash.truncate(32)
+        for d in mut pen.dash { d = std.f64.max(d, 0.0) }
+    }
+    if flags & 0x200 != 0 { let _ = f.number()? }
+    if flags & 0x400 != 0 {
+        let count = f.number()?
+        let _ = f.reals(count)?
+    }
+    if flags & 0x800 != 0 {
+        let size = f.number()?
+        pen.start = custom_arrow(f.bytes(size)?)
+    } else {
+        pen.start = plain_arrow(start)
+    }
+    if flags & 0x1000 != 0 {
+        let size = f.number()?
+        pen.end = custom_arrow(f.bytes(size)?)
+    } else {
+        pen.end = plain_arrow(end)
+    }
+    pen.cap = match if start == 1 || start == 2 { start } else { end } { 1 => .Square, 2 => .Round, _ => .Butt }
+    f.at += 4
+    pen.color = p.plus_brush(mut f, mut pictures)?.main_color()
+    .Some(pen)
+}
+
+/// The arrow of GDI+, by the number of a cap.
+fn plain_arrow(cap: u64) -> Option<Arrow> { if cap == 0x14 { .Some(Arrow { width: 2.0, length: 1.732 }) } else { .None } }
+
+/// A cap that a program made: an arrow with sizes, or a shape of its own, which is shown as an arrow of the usual size.
+fn custom_arrow(d: [u8]) -> Option<Arrow> {
+    if le_u32(d, 4)? != 1 { return .Some(Arrow { width: 3.0, length: 3.0 }) }
+    let scale = clamped(le_f32(d, 40) ?? 1.0, 100.0)
+    .Some(Arrow { width: std.f64.abs(clamped(le_f32(d, 8)?, 100.0) * scale), length: std.f64.abs(clamped(le_f32(d, 12)?, 100.0) * scale) })
+}
+
+fn Player.plus_path(mut p: Player, mut f: Feed) -> Option<Draft> {
+    let (count, flags) = (f.number()?, f.number()?)
+    if !f.holds(count, 2) || !p.allows(count) { return .None }
+    let kind = PlusPoints.of(flags)
+    let points = f.points(count, kind)?
+    let types: Vec<u8> = Vec.with_capacity(count)
+    if kind == .Relative {
+        while types.len() < count {
+            let pair = f.bytes(2)?
+            let run = pair[0].to_u64() & 63
+            if run == 0 { return .None }
+            for _ in 0..std.num.min(run, count - types.len()) { types.push(pair[1]) }
+        }
+    } else {
+        types = f.bytes(count)?.to_vec()
+    }
+    let path = Draft {}
+    let i: u64 = 0
+    while i < count {
+        match types[i] & 7 {
+            0 => path.move_to(points[i])
+            3 => {
+                if i + 2 >= count { break }
+                path.cubic_to(points[i], points[i + 1], points[i + 2])
+                i += 2
+            }
+            _ => path.line_to(points[i])
+        }
+        if types[i] & 0x80 != 0 { path.close() }
+        i += 1
+    }
+    .Some(path)
+}
+
+/// Where the parts of a path end.
+fn Draft.ends(d: Draft) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    for s in d.path.segments {
+        match s {
+            .Move(a) | .Line(a) | .Quad(_, a) | .Cubic(_, _, a) => out.push(a)
+            .Close => {}
+        }
+    }
+    out
+}
+
+/// Twice the area, which is negative for a path the other way around.
+fn turning(points: [drawing.Point]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..points.len {
+        let (a, b) = (points[i], points[(i + 1) % points.len])
+        sum += a.x * b.y - a.y * b.x
+    }
+    sum
+}
+
+/// Everything but a path. Its middle may count as outside when it crosses itself.
+fn all_but(d: Draft) -> Draft {
+    let far = 1.0e7
+    let out = Draft {}
+    let corners = [drawing.Point.at(0.0 - far, 0.0 - far), drawing.Point.at(far, 0.0 - far), drawing.Point.at(far, far), drawing.Point.at(0.0 - far, far)]
+    let backwards = turning(d.ends()) > 0.0
+    for i in 0..4 {
+        let c = corners[if backwards { 3 - i } else { i }]
+        if i == 0 { out.move_to(c) } else { out.line_to(c) }
+    }
+    out.close()
+    out.add(d.path)
+    out
+}
+
+/// Regions are trees. What can't be said with paths shows more than it should, and not less.
+fn Player.plus_region(mut p: Player, mut f: Feed, depth: u64) -> Option<PlusRegion> {
+    if depth > 32 { return .None }
+    let how = f.number()?
+    match how {
+        0x1000_0000 => {
+            let path = Draft {}
+            if real_box(f.rect(.Real)?) is .Some(box) { path.add_box(box) }
+            .Some(PlusRegion { paths: [path] })
+        }
+        0x1000_0001 => {
+            let size = f.number()?
+            let inner = Feed { data: f.bytes(size)?, at: 4 }
+            .Some(PlusRegion { paths: [p.plus_path(mut inner)?] })
+        }
+        0x1000_0002 => .Some(PlusRegion { paths: [Draft {}] })
+        0x1000_0003 => .Some(PlusRegion {})
+        1 | 2 | 3 | 4 | 5 => {
+            let left = p.plus_region(mut f, depth + 1)?
+            let right = p.plus_region(mut f, depth + 1)?
+            .Some(joined_regions(move left, move right, how))
+        }
+        _ => .None
+    }
+}
+
+fn real_box(r: drawing.Rect) -> Option<drawing.Rect> { sorted_box(drawing.Point.at(r.x, r.y), drawing.Point.at(r.x + r.w, r.y + r.h)) }
+
+/// By the numbers of the nodes of a region: both, either, only one, the left without the right, and the right without the left.
+fn joined_regions(move left: PlusRegion, move right: PlusRegion, how: u64) -> PlusRegion {
+    let all: Vec<Draft> = []
+    match how {
+        1 => {
+            for d in left.paths { all.push(d.clone()) }
+            for d in right.paths { all.push(d.clone()) }
+        }
+        2 | 3 => {
+            if left.paths.len() == 1 && right.paths.len() == 1 {
+                let both = left.paths[0].clone()
+                both.add(right.paths[0].path)
+                all.push(both)
+            }
+        }
+        _ => {
+            let (kept, cut) = if how == 4 { (left, right) } else { (right, left) }
+            for d in kept.paths { all.push(d.clone()) }
+            if cut.paths.len() == 1 && !cut.paths[0].path.segments.is_empty() { all.push(all_but(cut.paths[0])) }
+            // Everything is cut away.
+            if cut.paths.is_empty() { all = [Draft {}] }
+        }
+    }
+    PlusRegion { paths: all }
+}
+
+/// Keeps a picture once, however often it is drawn.
+fn kept_picture(move picture: drawing.Picture, mut pictures: drawing.Pictures) -> BrushPicture {
+    let (w, h) = (picture.width.to_f64(), picture.height.to_f64())
+    BrushPicture { id: pictures.add(drawing.StoredPicture { picture }), w, h }
+}
+
+/// The bits of a pixel in each format, by its number.
+const PLUS_BITS: [u64; 15] = [0, 1, 4, 8, 16, 16, 16, 16, 24, 32, 32, 32, 48, 64, 64]
+
+fn Player.plus_picture(mut p: Player, mut f: Feed) -> Option<drawing.Picture> {
+    // Metafiles in metafiles aren't read.
+    if f.number()? != 1 { return .None }
+    let (width, height, row, format, kind) = (f.number()?, f.number()?, f.number()?, f.number()?, f.number()?)
+    if kind == 1 {
+        let data = rest(f.data, f.at)?
+        return p.kept_if_room(if p.wasted < MAX_FILE_PIXELS { decoded(data) } else { .None })
+    }
+    let bits = (format >> 8) & 255
+    if width == 0 || height == 0 || width > 65535 || height > 65535 || bits == 0 || (format & 255) >= 15 || PLUS_BITS[format & 255] != bits || (width * bits + 7) / 8 > row { return .None }
+    let palette: Vec<drawing.Color> = []
+    if format & 0x1_0000 != 0 {
+        let _ = f.number()?
+        let count = f.number()?
+        if count > 256 { return .None }
+        for _ in 0..count { palette.push(f.color()?) }
+    }
+    if !f.holds(height, row) || !p.has_room(width * height) { return .None }
+    let data = f.bytes(row * height)?
+    let rgba = std.bytes.Bytes.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let c = plus_pixel(data[y * row..(y + 1) * row], x, format, palette)?
+            for v in [c.r, c.g, c.b, c.a] { rgba.push_byte(v) }
+        }
+    }
+    .Some(drawing.Picture { width, height, rgba: rgba.into_vec() })
+}
+
+/// One pixel of a row, by the number of its format.
+fn plus_pixel(d: [u8], x: u64, format: u64, palette: [drawing.Color]) -> Option<drawing.Color> {
+    let index = format & 255
+    match index {
+        1 | 2 | 3 => {
+            let bits: u64 = match index { 1 => 1, 2 => 4, _ => 8 }
+            let in_byte = 8 / bits
+            let v = (d[x / in_byte].to_u64() >> (8 - bits - (x % in_byte) * bits)) & ((1u64 << bits) - 1)
+            .Some(if v < palette.len { palette[v] } else { drawing.BLACK })
+        }
+        4 => .Some(drawing.Color.rgb(d[x * 2 + 1], d[x * 2 + 1], d[x * 2 + 1]))
+        5 | 6 | 7 => {
+            let v = le_u16(d, x * 2)?
+            if index == 6 { return .Some(drawing.Color.rgb(wide(v >> 11, 31), wide((v >> 5) & 63, 63), wide(v & 31, 31))) }
+            let c = drawing.Color.rgb(wide((v >> 10) & 31, 31), wide((v >> 5) & 31, 31), wide(v & 31, 31))
+            if index == 7 && v & 0x8000 == 0 { c.a = 0 }
+            .Some(c)
+        }
+        8 => .Some(drawing.Color.rgb(d[x * 3 + 2], d[x * 3 + 1], d[x * 3]))
+        9 => .Some(drawing.Color.rgb(d[x * 4 + 2], d[x * 4 + 1], d[x * 4]))
+        10 => .Some(drawing.Color { r: d[x * 4 + 2], g: d[x * 4 + 1], b: d[x * 4], a: d[x * 4 + 3] })
+        11 => {
+            let a = d[x * 4 + 3]
+            .Some(drawing.Color { r: divided(d[x * 4 + 2], a), g: divided(d[x * 4 + 1], a), b: divided(d[x * 4], a), a })
+        }
+        // Thirteen bits for each color, without a curve.
+        12 => .Some(drawing.Color.rgb(deep(d, x * 6 + 4)?, deep(d, x * 6 + 2)?, deep(d, x * 6)?))
+        13 | 14 => {
+            let c = drawing.Color { r: deep(d, x * 8 + 4)?, g: deep(d, x * 8 + 2)?, b: deep(d, x * 8)?, a: (std.num.min(le_u16(d, x * 8 + 6)?, 8192) * 255 / 8192).to_u8() }
+            .Some(c)
+        }
+        _ => .None
+    }
+}
+
+fn wide(v: u64, most: u64) -> u8 { (v * 255 / most).to_u8() }
+
+/// A linear color from 0 to 8192 as one of a screen.
+fn deep(d: [u8], at: u64) -> Option<u8> {
+    let v = std.num.min(le_u16(d, at)?, 8192).to_f64() / 8192.0
+    .Some(std.f64.round(255.0 * if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }).to_u8())
+}

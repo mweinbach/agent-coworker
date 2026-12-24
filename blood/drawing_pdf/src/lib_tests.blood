@@ -369,8 +369,9 @@ test "a JPEG is stored as it is, without its notes" {
     assert find_bytes(clean.bytes, "SECRET", 0).is_none() && find_bytes(clean.bytes, "after", 0).is_none()
     let decoded = image.decode(clean.bytes, image.Caps {})?
     assert decoded.pixels == image.decode(bytes, image.Caps {})?.pixels
-    // Others would show it in another way.
-    assert clean_jpeg(test_jpeg(camera_notes(6))?, 32, 16).is_none()
+    // A photo that a camera wants to have turned keeps its file too. Without the notes, no viewer turns it.
+    let .Some(lying) = clean_jpeg(test_jpeg(camera_notes(6))?, 32, 16) else { assert false; return }
+    assert lying.bytes == clean.bytes
     assert clean_jpeg(bytes, 16, 32).is_none()
     let pictures = drawing.Pictures.new()
     let picture = drawing.Picture { width: 32, height: 16, rgba: decoded.pixels.clone() }
@@ -405,7 +406,7 @@ test "pictures without a loss are the same when they are read" {
         let f = File.new()
         let id = f.new_id()
         write_exact(mut f, id, p)
-        let root = f.shared("<</Type/Catalog>>")
+        let root = f.shared("<</Type/Catalog/Picture $id 0 R>>")
         let pdf = read_pdf(File.finish(move f, root, .None, ("00", "00")))?
         for i in 0..p.width * p.height { assert read_pixel(pdf, id, p.width, i) == pixel(p, i) }
     }
@@ -455,4 +456,58 @@ test "large pictures are reduced to what can be seen" {
     assert small.width == 143 && small.height == 72 && is_picture(small)
     assert pixel(small, 0) == drawing.Color.rgb(200, 0, 0) && pixel(small, 142) == drawing.BLACK
     assert spare_pixels(small, 10.0, std.f64.NAN) == 1 && spare_pixels(small, 0.0, 0.0) == 64
+}
+
+test "a picture that can't be shown leaves the rest of the page" {
+    let before = drawing.Op.Glyphs(letters("be", [1, 2]))
+    let after = drawing.Op.Glyphs(letters("af", [1, 2]))
+    // One whose pixels are missing, one that isn't there, and the same as a pattern and in a group.
+    for id in [1u64, 99] {
+        let picture = drawing.PictureId { at: id }
+        let bad: drawing.Op = .Picture(drawing.PictureOp { picture, rect: drawing.Rect.new(0.0, 0.0, 50.0, 50.0) })
+        let tile: drawing.Fill = .Tile { picture, tile: drawing.Rect.new(0.0, 0.0, 5.0, 5.0), smooth: true }
+        let ops: Vec<drawing.Op> = [
+            before.clone(), bad.clone(), .Path(drawing.PathOp { path: triangle(0.0, 0.0, 50.0), fill: .Some(tile) }),
+            .Group(drawing.GroupOp { opacity: 0.5, ops: [bad, after.clone()] }), after.clone(),
+        ]
+        assert first_text(write_ops_of(ops, TestFonts { bytes: tiny_font() })?)? == "beafaf"
+    }
+}
+
+test "text from right to left is copied in the order of reading" {
+    let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"
+    let run = letters(text, [1, 2, 1, 2])
+    // The last letter is drawn first.
+    for i in 0..4 { run.glyphs[i].text = (3 - i) * 2 }
+    let made = first_text(write_ops_of([.Glyphs(run)], TestFonts { bytes: tiny_font() })?)?
+    // A viewer turns letters that are drawn from right to left around, so either order in the file is right.
+    assert made == text || made == "\u{5dd}\u{5d5}\u{5dc}\u{5e9}"
+}
+
+test "a thousand pages with tags, bookmarks and the same picture" {
+    let pictures = drawing.Pictures.new()
+    let rgba: Vec<u8> = []
+    for i in 0u64..100 * 50 { for v in [(i * 7 % 256).to_u8(), (i * 13 % 251).to_u8(), (i / 50).to_u8(), 255u8] { rgba.push(v) } }
+    let logo = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 100, height: 50, rgba } })
+    let pages: Vec<drawing.LaidOutPage> = []
+    for n in 0u64..1000 {
+        let page = drawing.Page { width: 500.0, height: 700.0 }
+        // On some pages it is larger than on others.
+        let wide = 50.0 + (n % 3).to_f64() * 20.0
+        let shown: drawing.Op = .Picture(drawing.PictureOp { picture: logo, rect: drawing.Rect.new(10.0, 10.0, wide, wide / 2.0) })
+        page.ops.push(drawing.tagged([drawing.Tag.of(.Figure).describe("A logo")], [shown]))
+        for line in 0u64..8 {
+            let run = letters("page $n line $line", [1, 2, 1, 2, 3, 1, 2, 1, 2, 1, 2, 1])
+            run.y = 100.0 + line.to_f64() * 12.0
+            page.ops.push(drawing.tagged([drawing.Tag.of(if line == 0 { .Heading(1) } else { .Paragraph })], [.Glyphs(run)]))
+        }
+        page.bookmarks.push(drawing.Bookmark { title: "Page $n" })
+        pages.push(drawing.LaidOutPage { index: n, label: "", page })
+    }
+    let made = write(pages, pictures, TestFonts { bytes: tiny_font() }, mut NoShadows {}, Info { title: .Some("Long"), language: "en" })?
+    let pdf = read_pdf(made)?
+    assert pdf.pages().len() == 1000 && pdf.count("Subtype", "Image") == 1
+    assert pdf.text(pdf.pages()[999]).starts_with("page 999 lin")
+    // About 60 bytes for a line with its tag.
+    assert made.len() < 600_000
 }

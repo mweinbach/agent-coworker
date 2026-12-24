@@ -34,11 +34,19 @@ pub fn PageWriter.new(count: u64) -> PageWriter {
     PageWriter { writer: w, tree, pages: 0, pictures: 0, fonts: 0 }
 }
 
-/// Lets links go to pages by their names. This comes before the first page. When two have the same name, the first one counts.
+/// Lets links go to pages and to places on them by their names, and looks at whether any page has tags. This comes before the
+/// first page. When two have the same name, the first one counts.
 pub fn PageWriter.name_pages(mut w: PageWriter, pages: [drawing.LaidOutPage]) {
     for i in 0..std.num.min(pages.len, w.writer.page_ids.len()) {
+        let height = page_side(pages[i].page.height)
         if pages[i].page.name is .Some(name) && !w.writer.names.contains(name) {
-            w.writer.names.insert(name.clone(), NamedPage { at: i, height: pages[i].page.height })
+            w.writer.names.insert(name.clone(), NamedPlace { page: i, at: drawing.Point.at(0.0, height) })
+        }
+        if !w.writer.structure.is_on && drawing.has_tags(pages[i].page.ops) { w.writer.structure.start() }
+    }
+    for i in 0..std.num.min(pages.len, w.writer.page_ids.len()) {
+        for place in pages[i].page.places {
+            if !w.writer.names.contains(place.name) { w.writer.names.insert(place.name.clone(), NamedPlace { page: i, at: up(place.at, page_side(pages[i].page.height)) }) }
         }
     }
 }

@@ -91,6 +91,23 @@ fn Draft.add_box(mut d: Draft, r: drawing.Rect) {
     d.close()
 }
 
+/// Leaves only a frame of a path that is one box, of this size on its sides. Whether it is one box.
+fn Draft.add_hole(mut d: Draft, across: f64, down: f64) -> bool {
+    if d.path.segments.len() != 5 { return false }
+    let corners = d.ends()
+    let (a, c) = (corners[0], corners[2])
+    let (l, t, r, b) = (a.x + across, a.y + down, c.x - across, c.y - down)
+    if l < r && t < b {
+        // The other way around than the box.
+        d.move_to(drawing.Point.at(l, t))
+        d.line_to(drawing.Point.at(l, b))
+        d.line_to(drawing.Point.at(r, b))
+        d.line_to(drawing.Point.at(r, t))
+        d.close()
+    }
+    true
+}
+
 /// The largest ellipse in a box, clockwise from the right.
 fn Draft.add_ellipse(mut d: Draft, r: drawing.Rect) {
     let (right, bottom) = (r.x + r.w, r.y + r.h)

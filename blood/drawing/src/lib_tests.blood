@@ -51,3 +51,16 @@ test "pages are selected by their place" {
     let one = PageSelection.one(2)
     assert !one.contains(1) && one.contains(2) && !one.contains(3)
 }
+
+test "tags are found in groups inside of groups" {
+    let text: Op = .Group(GroupOp { ops: [] })
+    assert !has_tags([text.clone()])
+    let one = tagged([Tag.of(.Table).number(7), Tag.of(.Cell).describe("a").speak("de")], [])
+    assert has_tags([text, .Group(GroupOp { ops: [one.clone()] })])
+    let .Group(g) = one else { assert false; return }
+    assert g.tags[0].id == 7 && g.tags[1].text == "a" && g.tags[1].language == "de" && g.opacity == 1.0
+    let deep = one.clone()
+    for _ in 0..200 { deep = .Group(GroupOp { ops: [deep.clone()] }) }
+    // Deeper than anybody draws.
+    assert !has_tags([deep])
+}

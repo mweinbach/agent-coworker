@@ -20,6 +20,8 @@
 ///   while one part is unpacked.
 /// - Archives where two names are the same are refused, also when only their case differs, and so are entries that overlap.
 ///   Rust takes the last of two equal names. Names in UTF-8 are read as such, also without the mark for it.
+/// - Pictures and other parts without XML don't count for the limits when a file is opened, however well they pack. Reading
+///   one has the limit [[MAX_MEDIA_PART]]. Rust refuses the whole file.
 /// - An archive or package lists no folders, but they count for the limit.
 /// - An entity that isn't known stays as it is, and the others in the same text are read. In Rust one bad entity leaves
 ///   the whole text as it was.

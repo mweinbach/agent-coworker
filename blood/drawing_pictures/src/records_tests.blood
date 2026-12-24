@@ -1,0 +1,182 @@
+/// Records of plain EMF and WMF that aren't in the files that Rust was compared with.
+namespace drawing_pictures
+
+/// A brush of this color that is selected, and no line.
+fn painted_with(color: i64) -> Vec<u8> { all_of([emf_part(39, ints([9, 0, color, 0])), emf_part(37, ints([9])), emf_part(37, ints([0x8000_0008]))]) }
+
+fn emf_box(l: i64, t: i64, r: i64, b: i64) -> Vec<u8> { emf_part(43, ints([l, t, r, b])) }
+
+/// Which places from 10 to 190 of the middle line have a color, by its first letter. A dot for nothing, and a question mark
+/// for any other.
+fn colors_across(p: drawing.Picture, y: u64) -> str {
+    let out = ""
+    for i in 0..10 {
+        let c = seen(p, i * 20 + 10, y)
+        out.push(if c[3] < 40 { "." } else if is_like(c, 255, 0, 0) { "r" } else if is_like(c, 0, 0, 255) { "b" } else if is_like(c, 0, 0, 0) { "k" } else if is_like(c, 255, 255, 255) { "w" } else { "?" })
+    }
+    out
+}
+
+fn across_emf(records: Vec<Vec<u8>>) -> str needs { drawing_fonts.FontFiles } fails { Error } { colors_across(plus_pixels(emf_of(records))?, 50) }
+
+fn across_wmf(records: Vec<Vec<u8>>) -> str needs { drawing_fonts.FontFiles } fails { Error } { colors_across(plus_pixels(wmf_of(records))?, 50) }
+
+/// A bitmap of two pixels, red and blue, of 24 bits.
+fn two_pixels() -> Vec<u8> { all_of([ints([40, 2, 1, 0x18_0001, 0, 8, 0, 0, 0, 0]), [0, 0, 255, 255, 0, 0, 0, 0]]) }
+
+test "clips of EMF that leave out and move" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let red = painted_with(0xff)
+        let all = emf_box(0, 0, 200, 100)
+        assert across_emf([red.clone(), emf_part(29, ints([40, 0, 100, 100])), all.clone()])? == "rr...rrrrr"
+        assert across_emf([red.clone(), emf_part(30, ints([0, 0, 60, 100])), emf_part(26, ints([80, 0])), all.clone()])? == "....rrr..."
+        // Nothing is drawn while the file says so.
+        assert across_emf([red.clone(), emf_part(20, ints([11])), all.clone(), emf_part(20, ints([13])), emf_box(0, 0, 40, 100)])? == "rr........"
+    }
+}
+
+test "regions of EMF are filled and framed" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let red = painted_with(0xff)
+        let two = ints([32, 1, 2, 32, 0, 0, 200, 100, 0, 0, 40, 100, 100, 0, 200, 100])
+        let one = ints([32, 1, 1, 16, 0, 0, 200, 100, 0, 0, 200, 100])
+        assert across_emf([red.clone(), emf_part(74, all_of([ints([0, 0, 200, 100, two.len().to_i64()]), two.clone()]))])? == "rr...rrrrr"
+        let blue = emf_part(39, ints([3, 0, 0xff_0000, 0]))
+        assert across_emf([red.clone(), blue.clone(), emf_part(71, all_of([ints([0, 0, 200, 100, two.len().to_i64(), 3]), two])), emf_box(40, 0, 80, 100)])? == "bbrr.bbbbb"
+        assert across_emf([blue, emf_part(72, all_of([ints([0, 0, 200, 100, one.len().to_i64(), 3, 40, 10]), one]))])? == "bb......bb"
+    }
+}
+
+test "lines of EMF from arcs and lists" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // A circle of 60 around 100,50, filled as a path: an arc by its angles from 0 all around.
+        let turn = all_of([ints([100, 50, 60]), reals([0.0, 360.0])])
+        let red = painted_with(0xff)
+        assert across_emf([red.clone(), emf_part(59, []), emf_part(27, ints([160, 50])), emf_part(41, turn), emf_part(60, []), emf_part(62, [])])? == "..rrrrrr.."
+        // The lower half, from the left to the right, and closed. With the other direction it is the upper half.
+        let half = ints([40, -10, 160, 110, 0, 50, 200, 50])
+        for (direction, low) in [(1i64, true), (2, false)] {
+            let p = plus_pixels(emf_of([red.clone(), emf_part(57, ints([direction])), emf_part(47, half)]))?
+            assert (colors_across(p, 80) == "..rrrrrr..") == low && (colors_across(p, 20) == "..rrrrrr..") == !low
+        }
+        // Points that each say what they are: a box that is closed by the last one.
+        let list = [emf_part(59, []), emf_part(56, all_of([ints([0, 0, 0, 0, 4, 20, 10, 100, 10, 100, 90, 20, 90]), [6, 2, 2, 3]])), emf_part(60, []), emf_part(62, [])]
+        let short = [emf_part(59, []), emf_part(92, all_of([ints([0, 0, 0, 0, 4]), small_ints([20, 10, 100, 10, 100, 90, 20, 90]), [6, 2, 2, 3]])), emf_part(60, []), emf_part(62, [])]
+        for l in [list, short] { assert across_emf([red.clone(), all_of(l.to_vec())])? == ".rrrr....." }
+    }
+}
+
+test "pictures of EMF in all places" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Placed by three corners, here turned around so that blue is on the left. Large pixels are blended.
+        let bits = two_pixels()
+        let turned = all_of([ints([0, 0, 0, 0, 200, 100, 0, 100, 200, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 128, 40, 168, 8, 0, 0, 0, 0]), bits.clone()])
+        assert across_emf([emf_part(79, turned)])? == "bbb????rrr"
+        // Two dots of the device, whatever a unit is.
+        let dots = all_of([ints([0, 0, 0, 0, 10, 0, 0, 0, 2, 1, 76, 40, 116, 8, 0, 0, 1]), bits.clone()])
+        let page = plus_pixels(emf_of([emf_part(17, ints([8])), emf_part(9, ints([20, 10])), emf_part(11, ints([200, 100])), emf_part(80, dots)]))?
+        assert seen(page, 100, 0)[3] > 200 && seen(page, 101, 0)[3] > 200 && seen(page, 104, 0)[3] == 0
+        // Red is the color that isn't drawn.
+        let clear = all_of([ints([0, 0, 0, 0, 0, 0, 200, 100, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 108, 40, 148, 8, 2, 1]), bits])
+        assert clear.len() == 100 + 48
+        assert across_emf([emf_part(116, clear)])? .ends_with("bbb")
+    }
+}
+
+/// The text of a page.
+fn words_of(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = test_fonts()
+    let pictures = drawing.Pictures.new()
+    let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { return "" }
+    page.text()
+}
+
+/// A font of EMF with a name and a character set.
+fn emf_font(name: [u8], charset: i64) -> Vec<u8> {
+    let wide = Vec.zeroed_u8(64)
+    for i in 0..name.len { wide[i * 2] = name[i] }
+    all_of([emf_part(82, all_of([ints([1, -20, 0, 0, 0, 400, charset * 0x100_0000, 0]), wide])), emf_part(37, ints([1]))])
+}
+
+fn wmf_font(charset: i64) -> Vec<u8> {
+    all_of([small_ints([0x02fb, -200, 0, 0, 0, 400, 0, charset * 256, 0, 0]), b"Arial\x00".to_vec()])
+}
+
+/// A text of bytes at 20,20.
+fn byte_text(bytes: [u8], options: i64, box: [i64]) -> Vec<u8> {
+    let padded = bytes.to_vec()
+    while padded.len() % 4 != 0 { padded.push(0) }
+    emf_part(83, all_of([ints([0, 0, 0, 0, 1, 0, 0, 20, 20, bytes.len.to_i64(), 76, options]), ints(box), ints([0]), padded]))
+}
+
+test "text of metafiles in the letters of its character set" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Russian, Greek, Turkish, Polish, Japanese and western.
+        for (charset, bytes, wanted) in [
+            (204i64, b"\xcf\xf0\xe8".to_vec(), "При"), (161, b"\xc1\xe2\xe3".to_vec(), "Αβγ"), (162, b"\xdd\xf0".to_vec(), "İğ"), (238, b"\xa3\xf3d\x9f".to_vec(), "Łódź"),
+            (128, b"\x93\xfa\x96{".to_vec(), "日本"), (0, b"\xe4\x80".to_vec(), "ä€"),
+        ] {
+            let made = words_of(emf_of([emf_font(b"Arial", charset), byte_text(bytes, 0, [0, 0, 0, 0])]))?
+            assert made == wanted
+            let line = all_of([small_ints([0x0521, bytes.len().to_i64()]), bytes.clone(), if bytes.len() % 2 == 1 { [0] } else { [] }, small_ints([100, 100])])
+            let old = words_of(wmf_of([small_ints([0x020c, 720, 1440]), wmf_font(charset), small_ints([0x012d, 0]), line]))?
+            assert old == wanted
+        }
+    }
+}
+
+test "text of EMF as numbers of glyphs, in lists and in short records" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let font = emf_font(b"Arial", 0)
+        // H and i are the glyphs 43 and 76 of Arial.
+        let numbers = emf_part(84, all_of([ints([0, 0, 0, 0, 1, 0, 0, 20, 20, 2, 76, 0x10, 0, 0, 0, 0, 0]), small_ints([43, 76])]))
+        assert words_of(emf_of([font.clone(), numbers.clone()]))? == "Hi"
+        // Of a font that isn't here nothing is known.
+        assert said_of(emf_of([emf_font(b"Nobody Sans", 0), numbers])) == "The metafile has no drawing that can be shown."
+        let list = emf_part(97, all_of([
+            ints([0, 0, 0, 0, 1, 0, 0, 2]), ints([20, 20, 2, 120, 0, 0, 0, 0, 0, 0]), ints([20, 60, 2, 124, 0, 0, 0, 0, 0, 0]), b"O\x00n\x00T\x00w\x00".to_vec(),
+        ]))
+        let both = words_of(emf_of([font.clone(), list]))?
+        assert both.contains("On") && both.contains("Tw")
+        let short = emf_part(108, all_of([ints([20, 20, 4, 0x300, 1, 0, 0]), b"Tiny".to_vec()]))
+        assert words_of(emf_of([font, short]))? == "Tiny"
+    }
+}
+
+test "text of EMF is cut at its box" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Behind the text the box is blue, and only it is.
+        let blue = all_of([emf_font(b"Arial", 0), emf_part(25, ints([0xff_0000])), emf_part(18, ints([2]))])
+        let p = plus_pixels(emf_of([blue.clone(), byte_text(b"MMMMMMMMMMMM", 4, [20, 20, 60, 40])]))?
+        assert colors_across(p, 21) == ".bb......."
+        let whole = plus_pixels(emf_of([blue, byte_text(b"MMMMMMMMMMMM", 0, [20, 20, 60, 40])]))?
+        assert colors_across(whole, 21) == ".bbbbbbbbb"
+    }
+}
+
+test "records of WMF for clips, regions and old bitmaps" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // 200 by 100 units, and a red brush without a line.
+        let start = [small_ints([0x020c, 100, 200]), small_ints([0x02fc, 0, 0xff, 0, 0]), small_ints([0x012d, 0]), small_ints([0x02fa, 5, 0, 0, 0, 0]), small_ints([0x012d, 1])]
+        let all = small_ints([0x041b, 100, 200, 0, 0])
+        // One row with two boxes, and one with a single one.
+        let two = small_ints([0x06ff, 0, 6, 0, 0, 0, 1, 4, 0, 0, 200, 100, 4, 0, 100, 0, 40, 100, 200, 4])
+        let one = small_ints([0x06ff, 0, 6, 0, 0, 0, 1, 2, 0, 0, 200, 100, 2, 0, 100, 0, 200, 2])
+        let blue = small_ints([0x02fc, 0, 0, 0xff, 0])
+        let old = all_of([small_ints([0x0b23, 0x20, 0xcc, 1, 2, 0, 0, 100, 200, 0, 0, 0, 2, 1, 6, 0x1801]), [0, 0, 255, 255, 0, 0]])
+        let cases: Vec<(Vec<Vec<u8>>, str)> = [
+            ([small_ints([0x0415, 100, 100, 0, 40]), all.clone()], "rr...rrrrr"), ([small_ints([0x0416, 100, 60, 0, 0]), small_ints([0x0220, 0, 80]), all.clone()], "....rrr..."),
+            ([small_ints([0x0410, 1, 1, 1, 2]), all.clone()], "rrrrr....."), ([small_ints([0x0104, 11]), all.clone(), small_ints([0x0104, 13]), small_ints([0x041b, 100, 40, 0, 0])], "rr........"),
+            ([two.clone(), small_ints([0x012b, 2])], "rr...rrrrr"), ([two.clone(), blue.clone(), small_ints([0x0228, 2, 3])], "bb...bbbbb"),
+            ([one, blue, small_ints([0x0429, 2, 3, 10, 40])], "bb......bb"), ([two, small_ints([0x012c, 2]), all.clone()], "rr...rrrrr"), ([old], "rrr????bbb"),
+        ]
+        for (more, wanted) in cases {
+            let records: Vec<Vec<u8>> = []
+            for r in start { records.push(r.clone()) }
+            for r in more { records.push(r.clone()) }
+            assert across_wmf(records)? == wanted
+        }
+        let dots = all_of([small_ints([0x0d33, 0, 1, 0, 0, 0, 1, 2, 0, 0]), two_pixels()])
+        assert across_wmf([small_ints([0x020c, 1, 2]), dots])? == "rrr????bbb"
+    }
+}

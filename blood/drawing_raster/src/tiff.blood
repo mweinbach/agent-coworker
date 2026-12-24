@@ -32,6 +32,11 @@ struct Tiff {
     counts: Vec<u64>
     colors: Vec<u64>
     jpeg_tables: (u64, u64)
+    /// A whole JPEG, as old files have it.
+    old_jpeg: (u64, u64)
+    /// How many pixels share one pair of colors, for luma and chroma.
+    share_x: u64
+    share_y: u64
 }
 
 fn damaged() -> Error { Error { message: "The TIFF picture is damaged." } }
@@ -68,7 +73,7 @@ fn read_tiff(data: [u8]) -> Tiff fails { Error } {
     if data.len < 14 || start < 8 || start + 2 > data.len { fail damaged() }
     let t = Tiff {
         big_endian: big, w: 0, h: 0, bits: 1, samples: 1, compression: 1, photometric: 99, extra: 0, has_extra: false, format: 1, predictor: 1,
-        planar: false, reversed: false, fax_options: 0, chunk_w: 0, chunk_h: 0, offsets: [], counts: [], colors: [], jpeg_tables: (0, 0),
+        planar: false, reversed: false, fax_options: 0, chunk_w: 0, chunk_h: 0, offsets: [], counts: [], colors: [], jpeg_tables: (0, 0), old_jpeg: (0, 0), share_x: 2, share_y: 2,
     }
     let (rows, tile_w, tile_h): (u64, u64, u64) = (0, 0, 0)
     let tiled = false
@@ -80,6 +85,15 @@ fn read_tiff(data: [u8]) -> Tiff fails { Error } {
         let tag = number(data, entry, 2, big)
         if tag == 347 {
             t.jpeg_tables = tag_place(data, entry, big)
+            continue
+        }
+        if tag == 513 || tag == 514 || tag == 530 {
+            let all = tag_numbers(data, entry, big)
+            if all.is_empty() { continue }
+            if tag == 513 { t.old_jpeg.0 = all[0] } else if tag == 514 { t.old_jpeg.1 = all[0] } else if all.len() == 2 {
+                t.share_x = all[0]
+                t.share_y = all[1]
+            }
             continue
         }
         if tag < 256 || tag > 339 || seen[tag - 256] { continue }
@@ -139,17 +153,24 @@ fn check_size(w: u64, h: u64) fails { Error } {
 
 fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
     let t = read_tiff(data)?
+    if t.compression == 6 { return decode_old_jpeg(data, t)? }
     let across = (t.w + t.chunk_w - 1) / t.chunk_w
     let down = (t.h + t.chunk_h - 1) / t.chunk_h
     let is_jpeg = t.compression == 7
     // How many samples have to be there for each pixel.
-    let needed: u64 = match t.photometric { 0 | 1 | 3 | 4 => 1, 2 => 3, 5 => 4, 6 if is_jpeg => 3, _ => { fail unsupported("these colors") } }
+    let needed: u64 = match t.photometric { 0 | 1 | 3 | 4 => 1, 2 | 6 | 8 | 9 => 3, 5 => 4, _ => { fail unsupported("these colors") } }
     if t.samples < needed || t.samples > 64 { fail unsupported("${t.samples} samples") }
-    let good_bits = match t.bits { 1 | 2 | 4 => t.samples == 1, 8 => t.format == 1, 16 => t.format == 1 && t.photometric != 3, 32 => t.format == 3 && t.photometric < 3, _ => false }
+    let good_bits = match t.bits { 1 | 2 | 4 => t.samples == 1, 8 => t.format == 1, 16 => t.format == 1 && t.photometric != 3 || t.format == 3 && t.photometric < 3, 32 => (t.format == 1 || t.format == 3) && t.photometric < 3, _ => false }
+    // Luma and chroma without JPEG: blocks with the luma of some pixels, and the two colors that they share.
+    let shares = t.photometric == 6 && !is_jpeg
+    if shares {
+        let good = (t.share_x == 1 || t.share_x == 2 || t.share_x == 4) && (t.share_y == 1 || t.share_y == 2 || t.share_y == 4)
+        if !good || t.bits != 8 || t.samples != 3 || t.planar { fail unsupported("these shared colors") }
+    }
     if !good_bits && !is_jpeg { fail unsupported("${t.bits} bits of this kind") }
     if t.photometric == 3 && t.colors.len() < 3 << t.bits && !is_jpeg { fail Error { message: "The picture palette is missing." } }
     let planes: u64 = if t.planar && t.samples > 1 { t.samples } else { 1 }
-    if planes > 1 && (is_jpeg || t.photometric == 5) { fail unsupported("these planes") }
+    if planes > 1 && is_jpeg { fail unsupported("these planes") }
     if t.chunk_w > MAX_PIXELS || t.chunk_h > MAX_PIXELS { fail damaged() }
     let pixels = t.chunk_w * t.chunk_h
     // Tiles may be larger than the picture, but not by much.
@@ -163,35 +184,41 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
     let out = Vec.zeroed_u8(t.w * t.h * 4)
     for i in 0..t.w * t.h { out[i * 4 + 3] = 255 }
     let in_chunk = if planes > 1 { 1 } else { t.samples }
-    let stride = (t.chunk_w * in_chunk * t.bits + 7) / 8
+    let blocks = (t.chunk_w + t.share_x - 1) / std.num.max(t.share_x, 1)
+    let stride = if shares { blocks * (t.share_x * t.share_y + 2) } else { (t.chunk_w * in_chunk * t.bits + 7) / 8 }
     if stride * t.chunk_h > MAX_CHUNK_BYTES { fail Error { message: "The picture is too large." } }
     let tables = if t.compression >= 2 && t.compression <= 4 { FaxTables.new() } else { FaxTables { black: [], white: [] } }
     let shown = false
-    for plane in 0..planes {
-        // Samples that nothing shows aren't unpacked.
-        if plane > needed || (plane == needed && alpha == 0) { continue }
-        for y in 0..down {
-            for x in 0..across {
-                let at = (plane * down + y) * across + x
-                let (from, count) = (t.offsets[at], t.counts[at])
-                if from >= data.len || count == 0 { continue }
-                let part = data[from..std.num.min(from + count, data.len)]
-                let (left, top) = (x * t.chunk_w, y * t.chunk_h)
-                let rows = std.num.min(t.h - top, t.chunk_h)
-                if is_jpeg {
-                    if put_jpeg(data, t, part, left, top, mut out) { shown = true }
-                    continue
-                }
-                // The last strip has only the rows that are left.
-                let raw = unpack(t, part, stride, rows, tables)?
+    for y in 0..down {
+        for x in 0..across {
+            let (left, top) = (x * t.chunk_w, y * t.chunk_h)
+            // The last strip has only the rows that are left.
+            let rows = std.num.min(t.h - top, t.chunk_h)
+            if is_jpeg {
+                let at = y * across + x
+                if put_jpeg(data, t, chunk_of(data, t, at), left, top, mut out) { shown = true }
+                continue
+            }
+            let lines = if shares { (rows + t.share_y - 1) / t.share_y } else { rows }
+            let raw: Vec<u8> = []
+            if planes == 1 {
+                raw = unpack(t, chunk_of(data, t, y * across + x), stride, lines, tables)?
                 if raw.is_empty() { continue }
-                shown = true
-                if raw.len() < stride * rows { raw.push_bytes(Vec.zeroed_u8(stride * rows - raw.len())) }
-                undo_prediction(t, mut raw, stride, rows, in_chunk)
-                for row in 0..rows {
-                    let to = ((top + row) * t.w + left) * 4
-                    let n = std.num.min(t.w - left, t.chunk_w)
-                    put_samples(t, raw[row * stride..(row + 1) * stride], if planes > 1 { plane } else { 64 }, alpha, mut out.slice_mut(to, to + n * 4))
+                if raw.len() < stride * lines { raw.push_bytes(Vec.zeroed_u8(stride * lines - raw.len())) }
+                undo_prediction(t, mut raw, stride, lines, in_chunk)
+            } else {
+                raw = together(data, t, y * across + x, across * down, std.num.min(needed + if alpha == 0 { 0 } else { 1 }, planes), stride, lines, tables)?
+                if raw.is_empty() { continue }
+            }
+            shown = true
+            let n = std.num.min(t.w - left, t.chunk_w)
+            for row in 0..rows {
+                let to = ((top + row) * t.w + left) * 4
+                if shares {
+                    put_shared(t, raw[row / t.share_y * stride..], row % t.share_y, mut out.slice_mut(to, to + n * 4))
+                } else {
+                    let line = raw.len() / rows
+                    put_samples(t, raw[row * line..(row + 1) * line], alpha, mut out.slice_mut(to, to + n * 4))
                 }
             }
         }
@@ -201,8 +228,38 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
     drawing.Picture { width: t.w, height: t.h, rgba: out }
 }
 
-/// The bytes of a strip or tile without its compression.
+/// The packed bytes of a strip or tile. Empty when they aren't in the file.
+fn chunk_of(data: [u8], t: Tiff, at: u64) -> [u8] {
+    let (from, count) = (t.offsets[at], t.counts[at])
+    if from >= data.len { return data[0..0] }
+    data[from..std.num.min(from + count, data.len)]
+}
+
+/// A strip or tile of a file that stores each sample on its own, with the samples of a pixel next to each other. Those that
+/// nothing shows stay empty. Nothing when no sample is there.
+fn together(data: [u8], t: Tiff, at: u64, chunks: u64, planes: u64, stride: u64, rows: u64, fax: FaxTables) -> Vec<u8> fails { Error } {
+    let size = t.bits / 8
+    let out = Vec.zeroed_u8(stride * rows * t.samples)
+    let found = false
+    for plane in 0..planes {
+        let raw = unpack(t, chunk_of(data, t, plane * chunks + at), stride, rows, fax)?
+        let start = plane * size
+        if raw.is_empty() {
+            // A picture without its alpha is still one.
+            if plane + 1 == planes && planes > 1 { for i in 0..stride * rows / size { for j in 0..size { out[i * size * t.samples + start + j] = 255 } } }
+            continue
+        }
+        found = true
+        if raw.len() < stride * rows { raw.push_bytes(Vec.zeroed_u8(stride * rows - raw.len())) }
+        undo_prediction(t, mut raw, stride, rows, 1)
+        for i in 0..stride * rows / size { for j in 0..size { out[i * size * t.samples + start + j] = raw[i * size + j] } }
+    }
+    if found { out } else { [] }
+}
+
+/// The bytes of a strip or tile without its compression. None when there are none.
 fn unpack(t: Tiff, packed: [u8], stride: u64, rows: u64, fax: FaxTables) -> Vec<u8> fails { Error } {
+    if packed.len == 0 { return [] }
     let size = stride * rows
     let turned: Vec<u8> = []
     if t.reversed {
@@ -357,29 +414,64 @@ fn sample_of(t: Tiff, row: [u8], i: u64) -> u32 {
         let value = (row[at / 8].to_u32() >> (8 - t.bits - at % 8).to_u32()) & most
         return if t.photometric == 3 { value } else { value * 255 / most }
     }
+    if t.bits == 16 && t.format == 3 { return byte_of(half_of(number(row, i * 2, 2, t.big_endian))).to_u32() }
     if t.bits == 16 { return (number(row, i * 2, 2, t.big_endian).to_u32() + 128) / 257 }
-    let value = std.f32.from_bits(number(row, i * 4, 4, t.big_endian).to_u32())
+    let whole = number(row, i * 4, 4, t.big_endian).to_u32()
+    if t.format == 1 { return whole >> 24 }
+    let value = std.f32.from_bits(whole)
     if value > 0.0 { (std.num.min(value, 1.0) * 255.0 + 0.5).to_u32() } else { 0 }
 }
 
-/// Writes one row of a strip or tile. `plane` says which sample it has, when each is on its own.
-fn put_samples(t: Tiff, row: [u8], plane: u64, alpha: u64, mut out: [u8]) {
-    let count = out.len / 4
-    if plane < 64 {
-        let colors: u64 = if t.photometric == 2 { 3 } else { 1 }
-        if plane > colors || (plane == colors && alpha == 0) { return }
-        for i in 0..count {
-            let v = sample_of(t, row, i)
-            if plane == colors {
-                out[i * 4 + 3] = v.to_u8()
-            } else if colors == 3 {
-                out[i * 4 + plane] = v.to_u8()
-            } else {
-                put_one(t, v, mut out, i)
-            }
-        }
-        return
+/// A fraction with 16 bits.
+fn half_of(bits: u64) -> f64 {
+    let (exponent, rest) = ((bits >> 10) & 31, (bits & 1023).to_f64())
+    let value = if exponent == 0 { rest / 16_777_216.0 } else { (1.0 + rest / 1024.0) * std.f64.exp2(exponent.to_f64() - 15.0) }
+    if bits >> 15 == 1 { 0.0 - value } else { value }
+}
+
+/// Writes one row of a picture with luma, and chroma that `share_x` times `share_y` pixels have together.
+fn put_shared(t: Tiff, blocks: [u8], line: u64, mut out: [u8]) {
+    let size = t.share_x * t.share_y + 2
+    for i in 0..out.len / 4 {
+        let at = i / t.share_x * size
+        let luma = blocks[at + line * t.share_x + i % t.share_x].to_f64()
+        let (blue, red) = (blocks[at + size - 2].to_f64() - 128.0, blocks[at + size - 1].to_f64() - 128.0)
+        out[i * 4] = byte_of((luma + 1.402 * red) / 255.0)
+        out[i * 4 + 1] = byte_of((luma - 0.344_136 * blue - 0.714_136 * red) / 255.0)
+        out[i * 4 + 2] = byte_of((luma + 1.772 * blue) / 255.0)
     }
+}
+
+/// A color of CIELAB in the light of paper (D50), with `l` up to 100.
+fn put_lab(l: f64, a: f64, b: f64, mut out: [u8], i: u64) {
+    let y = (l + 16.0) / 116.0
+    let cubes: [f64; 3] = [0.9642, 1.0, 0.8249]
+    let parts: [f64; 3] = [y + a / 500.0, y, y - b / 200.0]
+    for k in 0..3 {
+        let p = parts[k]
+        cubes[k] *= if p > 6.0 / 29.0 { p * p * p } else { (p - 4.0 / 29.0) * 108.0 / 841.0 }
+    }
+    let (x, y, z) = (cubes[0], cubes[1], cubes[2])
+    let light: [f64; 3] = [3.1339 * x - 1.6169 * y - 0.4906 * z, -0.9788 * x + 1.9161 * y + 0.0335 * z, 0.0719 * x - 0.2290 * y + 1.4052 * z]
+    for k in 0..3 {
+        let v = light[k]
+        out[i * 4 + k] = byte_of(if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 })
+    }
+}
+
+/// Reads the numbers of CIELAB: from 0 on for the light, and around 0 for the colors. With `middle`, those are around the
+/// middle of the numbers.
+fn put_lab_sample(t: Tiff, row: [u8], at: u64, middle: bool, mut out: [u8], i: u64) {
+    let wide = t.bits == 16
+    let parts: [f64; 3] = [0.0; 3]
+    for k in 0..3 { parts[k] = if wide { number(row, (at + k) * 2, 2, t.big_endian).to_f64() / 256.0 } else { row[at + k].to_f64() } }
+    for k in 1..3 { if middle { parts[k] -= 128.0 } else if parts[k] >= 128.0 { parts[k] -= 256.0 } }
+    put_lab(parts[0] * 100.0 / (if wide { 65535.0 / 256.0 } else { 255.0 }), parts[1], parts[2], mut out, i)
+}
+
+/// Writes one row of a strip or tile.
+fn put_samples(t: Tiff, row: [u8], alpha: u64, mut out: [u8]) {
+    let count = out.len / 4
     for i in 0..count {
         let at = i * t.samples
         let after = match t.photometric {
@@ -391,6 +483,10 @@ fn put_samples(t: Tiff, row: [u8], plane: u64, alpha: u64, mut out: [u8]) {
                 let light = 255 - sample_of(t, row, at + 3)
                 for c in 0..3 { out[i * 4 + c] = part(255 - sample_of(t, row, at + c), light).to_u8() }
                 at + 4
+            }
+            8 | 9 => {
+                put_lab_sample(t, row, at, t.photometric == 9, mut out, i)
+                at + 3
             }
             _ => {
                 put_one(t, sample_of(t, row, at), mut out, i)
@@ -440,4 +536,17 @@ fn put_jpeg(data: [u8], t: Tiff, part: [u8], left: u64, top: u64, mut out: Vec<u
         copy_bytes(mut out.slice_mut(to, to + n * 4), made.pixels[y * w * 4..(y * w + n) * 4])
     }
     true
+}
+
+/// Older programs put a whole JPEG into the file, or its head there and the rest into the strips.
+fn decode_old_jpeg(data: [u8], t: Tiff) -> drawing.Picture fails { Error } {
+    let (from, length) = t.old_jpeg
+    if from == 0 || from + 4 > data.len || data[from] != 0xff || data[from + 1] != 0xd8 { fail unsupported("this compression") }
+    let whole = data[from..if length > 0 && from + length <= data.len { from + length } else { data.len }]
+    let file = whole.to_vec()
+    let scan = std.bytes.find(whole, 0, whole.len, b"\xff\xda")
+    if scan >= whole.len { for i in 0..std.num.min(t.offsets.len(), t.counts.len()) { if file.len() <= data.len { file.push_bytes(chunk_of(data, t, i)) } } }
+    let made = decode_common(file) catch { Error { .. } => fail damaged() }
+    if made.width != t.w || made.height != t.h { fail damaged() }
+    made
 }

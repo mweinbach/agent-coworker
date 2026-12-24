@@ -1,0 +1,146 @@
+namespace drawing_fonts
+
+priv fn color_table() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [0u16, 2, 1, 2] { out.push_u16_be(n) }
+    out.push_u32_be(14)
+    out.push_u16_be(0)
+    // Blue, green, red and alpha.
+    for c in [0u8, 0, 255, 255, 0, 200, 0, 255] { out.push_byte(c) }
+    out.into_vec()
+}
+
+/// Version 0: glyph 1 is glyph 2 in red and then in the color of the text, and glyph 4 has only the color of the text.
+priv fn layer_table() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [0u16, 2] { out.push_u16_be(n) }
+    out.push_u32_be(14)
+    out.push_u32_be(26)
+    out.push_u16_be(3)
+    for n in [1u16, 0, 2, 4, 2, 1, 2, 0, 2, 0xffff, 2, 0xffff] { out.push_u16_be(n) }
+    out.into_vec()
+}
+
+/// Version 1 with one glyph, number 1, which has this paint. `layers` can be named by the paint.
+priv fn paint_table(paint: Vec<u8>, layers: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [1u16, 0] { out.push_u16_be(n) }
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(34)
+    out.push_u32_be((34 + 10 + paint.len()).to_u32())
+    for _ in 0..3 { out.push_u32_be(0) }
+    out.push_u32_be(1)
+    out.push_u16_be(1)
+    out.push_u32_be(10)
+    out.push_bytes(paint)
+    out.push_u32_be(layers.len().to_u32())
+    let at = 4 + layers.len() * 4
+    for one in layers {
+        out.push_u32_be(at.to_u32())
+        at += one.len()
+    }
+    for one in layers { out.push_bytes(one) }
+    out.into_vec()
+}
+
+const RED_PAINT: [u8; 5] = [2, 0, 0, 0x40, 0]
+
+/// The outline of glyph 2, filled with a paint.
+priv fn in_glyph(paint: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [10, 0, 0, 6, 0, 2]
+    for c in paint { out.push(c) }
+    out
+}
+
+priv fn with_colors(colors: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    with_tables(small_font("composites")?, [(COLR, colors.clone()), (CPAL, color_table())])
+}
+
+priv fn steps_of(colors: Vec<u8>, glyph: u32) -> Vec<drawing.Op> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let .Some(f) = Font.open(with_colors(colors)?, 0) else { return [] }
+    assert f.has_colors()
+    let .Some(all) = f.colored(Look {}, glyph, drawing.WHITE) else { return [] }
+    let .Group(g) = all[0] else { return [] }
+    // From units of the font with y up to the size of the font with y down.
+    assert g.transform.sx > 0.0 && g.transform.sy == -g.transform.sx
+    g.ops.clone()
+}
+
+priv fn fill_of(op: drawing.Op) -> Option<drawing.Fill> { if op is .Path(p) { p.fill.clone() } else { .None } }
+
+const RED: drawing.Color = drawing.Color { r: 255, g: 0, b: 0 }
+
+test "layers of a glyph have their colors" {
+    provide { std.sys.SystemFs } {
+        let steps = steps_of(layer_table(), 1)?
+        assert steps.len() == 2
+        assert fill_of(steps[0]) == .Some(.Solid(RED))
+        assert fill_of(steps[1]) == .Some(.Solid(drawing.WHITE))
+        // This one is drawn as text, as are glyphs without layers.
+        assert steps_of(layer_table(), 4)?.is_empty()
+        assert steps_of(layer_table(), 2)?.is_empty()
+    }
+}
+
+test "paints of a glyph become steps" {
+    provide { std.sys.SystemFs } {
+        let plain = steps_of(paint_table(in_glyph(RED_PAINT), []), 1)?
+        assert plain.len() == 1 && fill_of(plain[0]) == .Some(.Solid(RED))
+        let .Path(shape) = plain[0] else { assert false; return }
+        // Moved by 10 and 20.
+        let moved: Vec<u8> = [14, 0, 0, 8, 0, 10, 0, 20]
+        for c in in_glyph(RED_PAINT) { moved.push(c) }
+        let steps = steps_of(paint_table(moved, []), 1)?
+        let .Path(other) = steps[0] else { assert false; return }
+        assert other.path == shape.path.transformed(drawing.Transform.translate(10.0, 20.0))
+        // Two layers.
+        assert steps_of(paint_table([1, 2, 0, 0, 0, 0], [in_glyph(RED_PAINT), in_glyph(RED_PAINT)]), 1)?.len() == 2
+        // From red to half of the green, along x, with the lines of the same color going up.
+        let line: Vec<u8> = [4, 0, 0, 16, 0, 0, 0, 0, 0, 100, 0, 50, 0, 0, 0, 100, 0, 0, 2, 0, 0, 0, 0, 0x40, 0, 0x40, 0, 0, 1, 0x20, 0]
+        let gradient = steps_of(paint_table(in_glyph(line), []), 1)?
+        let .Some(.Linear { from, to, stops }) = fill_of(gradient[0]) else { assert false; return }
+        assert from == drawing.Point.at(0.0, 0.0) && to == drawing.Point.at(100.0, 0.0)
+        assert stops.len() == 2 && stops[0].color == RED && stops[1].color == drawing.Color { r: 0, g: 200, b: 0, a: 128 }
+    }
+}
+
+test "a paint that is in itself ends" {
+    provide { std.sys.SystemFs } {
+        // A layer list whose layers are the whole list, twice each.
+        let all: Vec<u8> = [1, 2, 0, 0, 0, 0]
+        assert steps_of(paint_table(all, [all.clone(), all.clone()]), 1)?.is_empty()
+        // The glyph itself, and a mix of the list with itself.
+        assert steps_of(paint_table([11, 0, 1], []), 1)?.is_empty()
+        let mix: Vec<u8> = [32, 0, 0, 8, 5, 0, 0, 8, 1, 2, 0, 0, 0, 0]
+        assert steps_of(paint_table(mix, [mix.clone(), all.clone()]), 1)?.is_empty()
+    }
+}
+
+test "colors of fonts with other bytes" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let random = seed * 6151 + 7
+        let line: [u8] = [0u8, 0, 2, 0, 0, 0, 0, 0x40, 0, 0x40, 0, 0, 1, 0x20, 0]
+        let paints: Vec<Vec<u8>> = [[1, 3, 0, 0, 0, 0]]
+        for format in 2u8..33 {
+            let p: Vec<u8> = [format, 0, 0, if format == 10 { 6 } else if format < 10 || format == 32 { 16 } else { 12 }]
+            for k in 0u8..12 { p.push(k * 17) }
+            for c in line { p.push(c) }
+            paints.push(in_glyph(p))
+            paints.push(p)
+        }
+        let plain = with_colors(paint_table(paints[0], paints))?
+        let .Some(tables) = read_tables(plain, 0, plain.len()) else { assert false; return }
+        let .Some(span) = table_of(tables, COLR) else { assert false; return }
+        for round in 0..3000 {
+            let bad = plain.clone()
+            for _ in 0..1 + round % 5 {
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                bad[span.at + (random >> 33) % span.len] = (random >> 24 & 255).to_u8()
+            }
+            let .Some(f) = Font.open(bad, 0) else { continue }
+            for g in 0u32..4 { if f.colored(Look {}, g, drawing.BLACK) is .Some(ops) { assert ops.len() == 1 } }
+        }
+    }
+}

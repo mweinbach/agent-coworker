@@ -122,6 +122,9 @@ struct Canvas {
     visible: Bounds
     clips: Vec<Bounds> = []
     covered: Bounds = Bounds {}
+    /// What the open stretch means, and what was drawn before it.
+    meaning: Meaning = .Unknown
+    covered_before: Bounds = Bounds {}
 }
 
 fn Canvas.new(visible: Bounds) -> Canvas { Canvas { visible } }

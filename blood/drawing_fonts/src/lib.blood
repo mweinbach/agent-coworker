@@ -19,6 +19,13 @@
 /// part of the program: `embed.sh` writes `noto_sans.blood`, which Git ignores, and its license is in
 /// `LICENSE-NotoSans.txt`.
 ///
+/// A family that isn't installed is replaced: first by one with the same widths, such as Carlito for Calibri, or one made for
+/// the same language, then by the family without a weight at its end, and then by a common one of its kind. A character that
+/// the font lacks comes from a family that is made for its script, before all others.
+///
+/// [[FontBook.embed]] adds a font that a document brings along (`w:embedRegular` with its `w:fontKey`, or `p:embeddedFont`),
+/// and [[FontBook.drop_embedded]] forgets them before the next document.
+///
 /// Fonts may be damaged. A glyph that can't be read has no outline, and nothing else goes wrong.
 ///
 /// # Different from Rust on purpose
@@ -32,5 +39,12 @@
 /// - Points aren't rounded to whole units in scaled parts of glyphs and in variable fonts.
 /// - The last glyph of a list of pictures in the fourth format is found. Rust misses it.
 /// - Noto Sans of the program is the last resort even when a broken font with that name is installed. Rust panics then.
+/// - Glyphs with colors of their own (`COLR`, version 0 and 1) have them: [[Font.colored]]. Rust draws their outlines in one
+///   color. Colors in SVG (the table `SVG `) aren't read, and such glyphs have one color, too.
+/// - Far more families have one that stands in for them, also by their names in Chinese, Japanese and Korean, and by the names
+///   that documents have for one weight, such as `Segoe UI Semibold`. Rust takes Arial for all of them.
+/// - Fonts that draw a box for every character (`LastResort`), and those that a system hides, are never or last asked for a
+///   character. Rust shows Khmer as boxes on a Mac.
+/// - Fonts of documents are read, except those of PowerPoint that are compressed (MicroType Express). Rust ignores all.
 /// - Pictures in black and white don't count in [[Font.has_pictures]], as nothing draws them.
 namespace drawing_fonts

@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: []
     deps: [
+        Dep { name: "code_pages" }
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_raster" }

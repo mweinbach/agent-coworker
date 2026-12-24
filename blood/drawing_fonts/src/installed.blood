@@ -11,6 +11,9 @@ pub struct Installed {
     pub index: u64
     /// The names of its family, in English first.
     pub families: Vec<str>
+    /// Other names that documents have for this font alone, such as `Segoe UI Semibold` for one of the family `Segoe UI`, or
+    /// `Avenir-Heavy`.
+    pub names: Vec<str> = []
     /// From 100 for thin to 900 for black, with 400 for normal text and 700 for bold.
     pub weight: u64
     pub style: Style
@@ -84,7 +87,8 @@ fn tables_in_file(path: str, start: [u8], index: u64, size: u64) -> Option<Vec<T
 /// Reads the names and the kind of a font.
 fn describe(d: [u8], name: Span, os2: Span, post: Span, fvar: Span) -> Option<Installed> {
     let families = read_families(d[name.at..name.end()])?
-    let i = Installed { path: "", index: 0, families, weight: 400, style: .Normal, width: 5, characters: Part { at: 0, len: 0 } }
+    let names = read_other_names(d[name.at..name.end()], families)
+    let i = Installed { path: "", index: 0, families, names, weight: 400, style: .Normal, width: 5, characters: Part { at: 0, len: 0 } }
     let version = be16(d, os2.at) ?? 0
     let least: [u64; 6] = [78, 86, 96, 96, 96, 100]
     if os2.len >= 78 && version <= 5 && os2.len >= least[version] {
@@ -115,6 +119,16 @@ fn read_families(d: [u8]) -> Option<Vec<str>> {
     if families.is_empty() { families = names_with(d, 1) }
     if families.is_empty() || !has_program_name(d) { return .None }
     .Some(families)
+}
+
+/// The names that programs that know only four fonts for each family have for this one, then its full name and its name for
+/// programs.
+fn read_other_names(d: [u8], families: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for id in [1u64, 4, 6] {
+        for name in names_with(d, id) { if !families.contains(name) && !all.contains(name) { all.push(name.clone()) } }
+    }
+    all
 }
 
 @derive(Copy)

@@ -1,0 +1,116 @@
+/// What the steps of a page mean, for outputs that people read with their ears, and for places to jump to.
+///
+/// A layout puts the steps that belong together into a [[GroupOp]] with [[Tag]]s:
+///
+/// ```blood
+/// drawing.tagged([Tag.of(.Heading(1))], ops)
+/// drawing.tagged([Tag.of(.Figure).describe("A dog on a beach")], ops)
+/// // A cell names all that it is in, from the outside in. The same numbers go on with the same table and row.
+/// drawing.tagged([Tag.of(.Table).number(7), Tag.of(.Row).number(3), Tag.of(.Cell)], ops)
+/// ```
+///
+/// Groups can be inside of each other, and then their tags are too. All of it is optional: a page without tags looks the
+/// same, and so does a PDF.
+namespace drawing
+
+/// How the items of a list are marked.
+@derive(Copy, Eq, Show)
+pub enum Marker { Bullet, Number }
+
+/// Where the cells are that a header is for.
+@derive(Copy, Eq, Show)
+pub enum Scope { Column, Row, Both }
+
+/// What a part of a document is.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// A part with parts in it, such as a slide, a sheet or a text box.
+    Section
+    Paragraph
+    /// From 1 on.
+    Heading(u64)
+    List(Marker)
+    /// One item. What isn't its label is its text.
+    ListItem
+    /// The bullet or number of an item.
+    Label
+    Table
+    Row
+    Cell
+    HeaderCell(Scope)
+    /// A picture, a chart or a drawing. Its tag has a description.
+    Figure
+    /// A formula. Its tag has a description, such as how one reads it aloud.
+    Formula
+    Caption
+    Quote
+    Code
+    /// A footnote, an endnote or a comment.
+    Note
+    /// A table of contents, and one of its lines.
+    Contents
+    ContentsItem
+    /// A part of a text with something of its own, such as another language.
+    Span
+    /// Something that a reader skips, such as a border, a background or a line between columns.
+    Decoration
+    /// The same, for what is at the top and at the bottom of every page.
+    PageHeader
+    PageFooter
+}
+
+/// A part of the document that steps belong to.
+@derive(Eq, Show)
+pub struct Tag {
+    pub role: Role
+    /// The same number inside of the same part goes on with that part, on the same page or on a later one. With 0, it's a
+    /// part of its own.
+    pub id: u64 = 0
+    /// What a picture shows or a formula says, for those who can't see it.
+    pub text: str = ""
+    /// A language such as `de-CH`, if it isn't that of the document.
+    pub language: str = ""
+    /// How many columns and rows a cell takes.
+    pub columns: u64 = 1
+    pub rows: u64 = 1
+    /// Parts are read in the order in which they're drawn. Those with a higher number come later than the others around
+    /// them, and those below zero earlier.
+    pub order: i64 = 0
+}
+
+pub fn Tag.of(role: Role) -> Tag { Tag { role } }
+
+pub fn Tag.number(move t: Tag, id: u64) -> Tag {
+    t.id = id
+    t
+}
+
+pub fn Tag.describe(move t: Tag, text: str) -> Tag {
+    t.text = text.clone()
+    t
+}
+
+pub fn Tag.speak(move t: Tag, language: str) -> Tag {
+    t.language = language.clone()
+    t
+}
+
+/// The steps as a part of the document. `tags` go from the outside in.
+pub fn tagged(move tags: Vec<Tag>, move ops: Vec<Op>) -> Op { .Group(GroupOp { tags, ops }) }
+
+/// A place on a page that a link to `#name` goes to.
+@derive(Eq, Show)
+pub struct Place { pub name: str, pub at: Point }
+
+/// A line in the outline that viewers show next to the pages. Those with a higher level are below the last one with a lower
+/// level.
+@derive(Eq, Show)
+pub struct Bookmark { pub title: str, pub level: u64 = 1, pub at: Point = Point {} }
+
+/// Whether any of the steps has tags.
+pub fn has_tags(ops: [Op]) -> bool { looks_for_tags(ops, 64) }
+
+fn looks_for_tags(ops: [Op], depth: u64) -> bool {
+    for op in ops { if op is .Group(g) { if !g.tags.is_empty() || (depth > 0 && looks_for_tags(g.ops, depth - 1)) { return true } } }
+    false
+}

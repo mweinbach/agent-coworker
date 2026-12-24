@@ -1,0 +1,472 @@
+/// Glyphs in several colors: the tables `COLR`, version 0 and 1, and `CPAL`.
+namespace drawing_fonts
+
+const COLR: u64 = 0x434f4c52
+const CPAL: u64 = 0x4350414c
+
+/// Paints inside of each other. Real glyphs have about ten.
+const MAX_PAINT_DEPTH: u64 = 48
+/// Paints and steps of one glyph. Real ones have up to a few hundred.
+const MAX_PAINTS: u64 = 20_000
+/// How often a gradient is repeated, and the parts of a gradient that goes around a point.
+const MAX_REPEATS: u64 = 100
+const AROUND: u64 = 180
+/// The circles for a gradient between two of them.
+const CIRCLES: u64 = 96
+
+/// Whether glyphs may have colors of their own, see [[Font.colored]].
+pub fn Font.has_colors(f: Font) -> bool { table_of(f.tables, COLR).is_some() && table_of(f.tables, CPAL).is_some() }
+
+/// The steps that draw a glyph with its own colors, as fractions of the font size from the start of the baseline, with y
+/// down. `text` is the color of the text, which some parts of a glyph have. None for a glyph without colors of its own, which
+/// is drawn by its outline.
+///
+/// Colors come from the first palette. Of a variable font, the colors and places are those without any choice. Of the ways to
+/// mix two paints, those that cut one by the shape of the other are followed, and all others put one on top of the other.
+pub fn Font.colored(f: Font, look: Look, glyph: u32, text: drawing.Color) -> Option<Vec<drawing.Op>> {
+    let table = table_of(f.tables, COLR)?
+    let p = Painter { font: f, look, table, palette: f.first_palette()?, text }
+    let ops: Vec<drawing.Op> = []
+    let found = p.find_paint(glyph.to_u64())
+    if found is .Some(at) {
+        let _ = p.paint(at, drawing.Transform.identity(), .None, 0, mut ops)
+        if p.clip_box(glyph.to_u64()) is .Some(box) { ops = [.Group(drawing.GroupOp { clip: .Some(box), ops: std.mem.take(mut ops) })] }
+    } else {
+        let (first, count) = p.find_layers(glyph.to_u64())?
+        p.layers(first, count, mut ops)
+    }
+    // A glyph that only has the color of the text needs no colors.
+    if ops.is_empty() || !p.has_own_color { return .None }
+    let scale = 1.0 / f.units_per_em.to_f64()
+    .Some([.Group(drawing.GroupOp { transform: drawing.Transform.scale(scale, -scale), ops })])
+}
+
+struct Painter {
+    font: view Font
+    look: view Look
+    table: Span
+    palette: Vec<drawing.Color>
+    text: drawing.Color
+    paints: u64 = 0
+    has_own_color: bool = false
+}
+
+/// The colors of the first palette.
+fn Font.first_palette(f: Font) -> Option<Vec<drawing.Color>> {
+    let t = table_of(f.tables, CPAL)?
+    let d: [u8] = f.data[t.at..t.end()]
+    let start = be32(d, 8)? + be16(d, 12)? * 4
+    let out: Vec<drawing.Color> = []
+    for i in 0..be16(d, 2)? {
+        let c = start + i * 4
+        out.push(drawing.Color { b: be8(d, c)?.to_u8(), g: be8(d, c + 1)?.to_u8(), r: be8(d, c + 2)?.to_u8(), a: be8(d, c + 3)?.to_u8() })
+    }
+    .Some(out)
+}
+
+fn Painter.d(p: Painter) -> [u8] from { p } { p.font.data[p.table.at..p.table.end()] }
+
+/// A color of the palette, or that of the text.
+fn Painter.color(mut p: Painter, nth: u64, alpha: f64) -> drawing.Color {
+    let c = if nth == 0xffff { p.text } else { p.palette.get_cloned(nth) ?? drawing.Color { r: 0, g: 0, b: 0, a: 0 } }
+    if nth != 0xffff { p.has_own_color = true }
+    c.a = (c.a.to_f64() * alpha.max(0.0).min(1.0)).round().to_u8()
+    c
+}
+
+/// The first layer of a glyph and how many it has, in version 0.
+fn Painter.find_layers(p: Painter, glyph: u64) -> Option<(u64, u64)> {
+    let d = p.d()
+    let (list, low, high) = (be32(d, 4)?, 0u64, be16(d, 2)?)
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, list + middle * 6)? < glyph { low = middle + 1 } else { high = middle }
+    }
+    if low >= be16(d, 2)? || be16(d, list + low * 6)? != glyph { return .None }
+    .Some((be16(d, list + low * 6 + 2)?, be16(d, list + low * 6 + 4)?))
+}
+
+fn Painter.layers(mut p: Painter, first: u64, count: u64, mut out: Vec<drawing.Op>) {
+    for i in first..first + count {
+        let d = p.d()
+        let (.Some(list), .Some(all)) = (be32(d, 8), be16(d, 12)) else { return }
+        if i >= all { return }
+        let (.Some(glyph), .Some(color)) = (be16(d, list + i * 4), be16(d, list + i * 4 + 2)) else { return }
+        let .Some(path) = p.font.outline(p.look, glyph.to_u32()) else { continue }
+        let c = p.color(color, 1.0)
+        if !path.is_empty() { out.push(.Path(drawing.PathOp { path, fill: .Some(.Solid(c)) })) }
+    }
+}
+
+/// The paint of a glyph, in version 1.
+fn Painter.find_paint(p: Painter, glyph: u64) -> Option<u64> {
+    let d = p.d()
+    if be16(d, 0)? < 1 { return .None }
+    let list = be32(d, 14)?
+    if list == 0 { return .None }
+    let count = be32(d, list)?
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, list + 4 + middle * 6)? < glyph { low = middle + 1 } else { high = middle }
+    }
+    if low >= count || be16(d, list + 4 + low * 6)? != glyph { return .None }
+    .Some(list + be32(d, list + 4 + low * 6 + 2)?)
+}
+
+/// The box that a glyph says it stays in.
+fn Painter.clip_box(p: Painter, glyph: u64) -> Option<drawing.Path> {
+    let d = p.d()
+    let list = be32(d, 22)?
+    if list == 0 { return .None }
+    for i in 0..std.num.min(be32(d, list + 1)?, 65536) {
+        let r = list + 5 + i * 7
+        if glyph < be16(d, r)? || glyph > be16(d, r + 2)? { continue }
+        let box = list + be24(d, r + 4)?
+        let (x, y) = (sbe16(d, box + 1)?.to_f64(), sbe16(d, box + 3)?.to_f64())
+        return drawing.Rect.new(x, y, sbe16(d, box + 5)?.to_f64() - x, sbe16(d, box + 7)?.to_f64() - y).to_path()
+    }
+    .None
+}
+
+/// Draws the paint at `at` in the space `t`. `shape` is what it fills, in units of the font. None when it's damaged, and then
+/// what was drawn before stays.
+fn Painter.paint(mut p: Painter, at: u64, t: drawing.Transform, shape: Option<drawing.Path>, depth: u64, mut out: Vec<drawing.Op>) -> Option<()> {
+    p.paints += 1
+    if depth > MAX_PAINT_DEPTH || p.paints > MAX_PAINTS { return .None }
+    let d = p.d()
+    let format = be8(d, at)?
+    match format {
+        1 => {
+            let (own, first) = (be32(d, 18)?, be32(d, at + 2)?)
+            let count = be32(d, own)?
+            for i in first..first + be8(d, at + 1)? {
+                if i >= count { break }
+                let layer = own + be32(p.d(), own + 4 + i * 4)?
+                let _ = p.paint(layer, t, shape, depth + 1, mut out)
+            }
+        }
+        2 | 3 => {
+            let c = p.color(be16(d, at + 1)?, be2dot14(d, at + 3)?)
+            out.push(filled(shape, .Solid(c)))
+        }
+        4 | 5 | 6 | 7 | 8 | 9 => p.gradient(format, at, t, shape, mut out)?
+        10 => {
+            let path = p.font.outline(p.look, be16(d, at + 4)?.to_u32())?
+            let inner = path.transformed(t)
+            if inner.is_empty() { return .None }
+            let child = at + be24(d, at + 1)?
+            if shape is .Some(outer) {
+                let ops: Vec<drawing.Op> = []
+                let _ = p.paint(child, t, .Some(inner), depth + 1, mut ops)
+                if !ops.is_empty() { out.push(.Group(drawing.GroupOp { clip: .Some(outer.clone()), ops })) }
+            } else {
+                let _ = p.paint(child, t, .Some(inner), depth + 1, mut out)
+            }
+        }
+        11 => p.paint(p.find_paint(be16(d, at + 1)?)?, t, shape, depth + 1, mut out)?
+        32 => p.composite(at, t, shape, depth, mut out)?
+        _ => p.paint(at + be24(d, at + 1)?, p.change(format, at)?.then(t), shape, depth + 1, mut out)?
+    }
+    .Some(())
+}
+
+/// How the paints of the formats 12 to 31 change the space of the paint in them.
+fn Painter.change(p: Painter, format: u64, at: u64) -> Option<drawing.Transform> {
+    let d = p.d()
+    let a = at + 4
+    let (move_to, center): (drawing.Transform, Option<(f64, f64)>) = match format {
+        12 | 13 => {
+            let m = at + be24(d, a)?
+            return .Some(drawing.Transform {
+                sx: be16dot16(d, m)?, ky: be16dot16(d, m + 4)?, kx: be16dot16(d, m + 8)?, sy: be16dot16(d, m + 12)?, tx: be16dot16(d, m + 16)?, ty: be16dot16(d, m + 20)?
+            })
+        }
+        14 | 15 => return .Some(drawing.Transform.translate(sbe16(d, a)?.to_f64(), sbe16(d, a + 2)?.to_f64()))
+        16 | 17 => (drawing.Transform.scale(be2dot14(d, a)?, be2dot14(d, a + 2)?), .None)
+        18 | 19 => (drawing.Transform.scale(be2dot14(d, a)?, be2dot14(d, a + 2)?), .Some(p.point(a + 4)?))
+        20 | 21 => (drawing.Transform.scale(be2dot14(d, a)?, be2dot14(d, a)?), .None)
+        22 | 23 => (drawing.Transform.scale(be2dot14(d, a)?, be2dot14(d, a)?), .Some(p.point(a + 2)?))
+        24 | 25 => (drawing.Transform.rotate(be2dot14(d, a)? * 180.0), .None)
+        26 | 27 => (drawing.Transform.rotate(be2dot14(d, a)? * 180.0), .Some(p.point(a + 2)?))
+        28 | 29 => (skewed(be2dot14(d, a)?, be2dot14(d, a + 2)?), .None)
+        30 | 31 => (skewed(be2dot14(d, a)?, be2dot14(d, a + 2)?), .Some(p.point(a + 4)?))
+        _ => return .None
+    }
+    let .Some((x, y)) = center else { return .Some(move_to) }
+    .Some(drawing.Transform.translate(-x, -y).then(move_to).then(drawing.Transform.translate(x, y)))
+}
+
+fn Painter.point(p: Painter, at: u64) -> Option<(f64, f64)> { .Some((sbe16(p.d(), at)?.to_f64(), sbe16(p.d(), at + 2)?.to_f64())) }
+
+/// Slants by angles, where 1 is half a turn. A positive one along x moves what is up to the left.
+fn skewed(x: f64, y: f64) -> drawing.Transform {
+    let (a, b) = (x.max(-0.49).min(0.49) * std.f64.PI, y.max(-0.49).min(0.49) * std.f64.PI)
+    drawing.Transform { kx: -std.f64.tan(a), ky: std.f64.tan(b) }
+}
+
+/// Larger than any glyph, for a paint that nothing cuts.
+fn everywhere() -> drawing.Path {
+    let p = drawing.Path {}
+    p.move_to(-40000.0, -40000.0)
+    p.line_to(40000.0, -40000.0)
+    p.line_to(40000.0, 40000.0)
+    p.line_to(-40000.0, 40000.0)
+    p.close()
+    p
+}
+
+fn filled(shape: Option<drawing.Path>, move fill: drawing.Fill) -> drawing.Op {
+    .Path(drawing.PathOp { path: if shape is .Some(path) { path.clone() } else { everywhere() }, fill: .Some(fill) })
+}
+
+/// The colors of a gradient with their places, in order, and how it goes on: 0 with its last color, 1 from the start, and 2
+/// back and forth.
+fn Painter.color_line(mut p: Painter, at: u64, varied: bool) -> Option<(Vec<(f64, drawing.Color)>, u64)> {
+    let size: u64 = if varied { 10 } else { 6 }
+    let extend = be8(p.d(), at)?
+    let out: Vec<(f64, drawing.Color)> = []
+    for i in 0..std.num.min(be16(p.d(), at + 1)?, 1000) {
+        let s = at + 3 + i * size
+        let (place, nth, alpha) = (be2dot14(p.d(), s)?, be16(p.d(), s + 2)?, be2dot14(p.d(), s + 4)?)
+        let c = p.color(nth, alpha)
+        out.push((place, c))
+    }
+    if out.is_empty() { return .None }
+    out.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    .Some((out, extend))
+}
+
+/// The same colors from `low` to `high`, repeated if the gradient does that.
+fn stretched(line: Vec<(f64, drawing.Color)>, extend: u64, low: f64, high: f64) -> Vec<(f64, drawing.Color)> {
+    let (first, last) = (line[0].0, line[line.len() - 1].0)
+    let size = last - first
+    if extend == 0 || extend > 2 || size < 1e-4 { return line.clone() }
+    let (from, to) = (((low - first) / size).floor(), ((high - first) / size).ceil())
+    if !(to - from >= 1.0 && to - from <= MAX_REPEATS.to_f64()) { return line.clone() }
+    let out: Vec<(f64, drawing.Color)> = []
+    let turn = from
+    while turn < to {
+        let is_back = extend == 2 && (turn / 2.0).floor() * 2.0 != turn
+        for i in 0..line.len() {
+            let (place, color) = line[if is_back { line.len() - 1 - i } else { i }]
+            let inside = if is_back { last - place } else { place - first }
+            out.push((first + turn * size + inside, color))
+        }
+        turn += 1.0
+    }
+    out
+}
+
+fn stops_of(line: Vec<(f64, drawing.Color)>, low: f64, size: f64) -> Vec<drawing.GradientStop> {
+    [drawing.GradientStop { offset: ((one.0 - low) / size).max(0.0).min(1.0), color: one.1 } for one in line]
+}
+
+/// The points of a shape, for how far a gradient reaches.
+fn points_of(shape: Option<drawing.Path>) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    if shape is .Some(path) {
+        for s in path.segments {
+            match s {
+                .Move(a) | .Line(a) => out.push(a)
+                .Quad(a, b) => { out.push(a); out.push(b) }
+                .Cubic(a, b, c) => { out.push(a); out.push(b); out.push(c) }
+                .Close => {}
+            }
+        }
+    }
+    out
+}
+
+fn color_at(line: Vec<(f64, drawing.Color)>, place: f64) -> drawing.Color {
+    if place <= line[0].0 { return line[0].1 }
+    for i in 1..line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        if place > b.0 { continue }
+        let part = if b.0 - a.0 < 1e-9 { 1.0 } else { (place - a.0) / (b.0 - a.0) }
+        return drawing.Color { r: mixed(a.1.r, b.1.r, part), g: mixed(a.1.g, b.1.g, part), b: mixed(a.1.b, b.1.b, part), a: mixed(a.1.a, b.1.a, part) }
+    }
+    line[line.len() - 1].1
+}
+
+fn mixed(a: u8, b: u8, part: f64) -> u8 { (a.to_f64() + (b.to_f64() - a.to_f64()) * part).round().max(0.0).min(255.0).to_u8() }
+
+/// The place on a gradient from 0 to 1 after it was repeated.
+fn folded(line: Vec<(f64, drawing.Color)>, extend: u64, place: f64) -> f64 {
+    let (first, last) = (line[0].0, line[line.len() - 1].0)
+    let size = last - first
+    if extend == 0 || extend > 2 || size < 1e-4 { return place }
+    let turns = (place - first) / size
+    let whole = turns.floor()
+    let rest = (turns - whole) * size
+    if extend == 2 && (whole / 2.0).floor() * 2.0 != whole { last - rest } else { first + rest }
+}
+
+fn Painter.gradient(mut p: Painter, format: u64, at: u64, t: drawing.Transform, shape: Option<drawing.Path>, mut out: Vec<drawing.Op>) -> Option<()> {
+    let varied = format % 2 == 1
+    let (line, extend) = p.color_line(at + be24(p.d(), at + 1)?, varied)?
+    let only = line[line.len() - 1]
+    match format {
+        4 | 5 => {
+            let (a, b, c) = (p.point(at + 4)?, p.point(at + 8)?, p.point(at + 12)?)
+            let from = t.apply(drawing.Point.at(a.0, a.1))
+            let (to, side) = (t.apply(drawing.Point.at(b.0, b.1)), t.apply(drawing.Point.at(c.0, c.1)))
+            // Colors are the same along the line to the third point, so the gradient goes straight across that.
+            let (ax, ay) = (side.y - from.y, from.x - side.x)
+            let length = ax * ax + ay * ay
+            if length < 1e-9 { return .None }
+            let along = ((to.x - from.x) * ax + (to.y - from.y) * ay) / length
+            let (dx, dy) = (ax * along, ay * along)
+            let square = dx * dx + dy * dy
+            if square < 1e-9 { return .None }
+            let (low, high) = (0.0f64, 1.0f64)
+            for q in points_of(shape) {
+                let place = ((q.x - from.x) * dx + (q.y - from.y) * dy) / square
+                low = low.min(place)
+                high = high.max(place)
+            }
+            let all = stretched(line, extend, low, high)
+            let (start, end) = (all[0].0, all[all.len() - 1].0)
+            if end - start < 1e-6 { out.push(filled(shape, .Solid(only.1))); return .Some(()) }
+            out.push(filled(shape, .Linear {
+                from: drawing.Point.at(from.x + dx * start, from.y + dy * start), to: drawing.Point.at(from.x + dx * end, from.y + dy * end), stops: stops_of(all, start, end - start)
+            }))
+        }
+        6 | 7 => {
+            let ((x0, y0), (x1, y1)) = (p.point(at + 4)?, p.point(at + 10)?)
+            let (r0, r1) = (be16(p.d(), at + 8)?.to_f64(), be16(p.d(), at + 14)?.to_f64())
+            let ops: Vec<drawing.Op> = []
+            // Circles become ellipses in some spaces, so this is drawn in the space of the paint.
+            let back = t.inverse()?
+            let own: Option<drawing.Path> = if shape is .Some(s) { .Some(s.transformed(back)) } else { .None }
+            if x0 == x1 && y0 == y1 && r0 != r1 {
+                let far = 0.0f64
+                for q in points_of(own) { far = far.max(std.f64.hypot(q.x - x0, q.y - y0)) }
+                let reach = (far - r0) / (r1 - r0)
+                let all = stretched(line, extend, reach.min(0.0 - r0 / (r1 - r0)), reach.max(0.0 - r0 / (r1 - r0)))
+                // From places on the gradient to distances from the center.
+                let rings: Vec<(f64, drawing.Color)> = [(r0 + (r1 - r0) * one.0, one.1) for one in all]
+                if r1 < r0 { rings.reverse() }
+                // What is before the center can't be seen.
+                let center = color_at(rings, 0.0)
+                let seen: Vec<(f64, drawing.Color)> = [(0.0, center)]
+                for one in rings { if one.0 > 0.0 { seen.push(one) } }
+                let end = seen[seen.len() - 1].0
+                if end < 1e-6 { ops.push(filled(own, .Solid(seen[seen.len() - 1].1))) } else {
+                    ops.push(filled(own, .Radial { center: drawing.Point.at(x0, y0), radius: end, stops: stops_of(seen, 0.0, end) }))
+                }
+            } else {
+                circles(line, (x0, y0, r0), (x1, y1, r1), own, mut ops)
+            }
+            if t == drawing.Transform.identity() { for op in ops { out.push(op.clone()) } } else { out.push(.Group(drawing.GroupOp { transform: t, ops })) }
+        }
+        _ => {
+            let (x, y) = p.point(at + 4)?
+            // One is taken off in the file, so that a whole turn fits into the number.
+            let (from, to) = ((be2dot14(p.d(), at + 8)? + 1.0) * 180.0, (be2dot14(p.d(), at + 10)? + 1.0) * 180.0)
+            if to - from < 1e-6 { out.push(filled(shape, .Solid(only.1))); return .Some(()) }
+            let ops: Vec<drawing.Op> = []
+            let step = 360.0 / AROUND.to_f64()
+            for i in 0..AROUND {
+                let angle = i.to_f64() * step
+                let place = folded(line, extend, (angle + step / 2.0 - from) / (to - from))
+                let wedge = drawing.Path {}
+                wedge.move_to(x, y)
+                // They overlap a little, or their edges would shine through.
+                for k in [0.0f64, step / 2.0, step * 1.5] {
+                    let turned = (angle + k) * std.f64.PI / 180.0
+                    wedge.line_to(x + std.f64.cos(turned) * 40000.0, y + std.f64.sin(turned) * 40000.0)
+                }
+                wedge.close()
+                ops.push(.Path(drawing.PathOp { path: wedge.transformed(t), fill: .Some(.Solid(color_at(line, place))) }))
+            }
+            out.push(.Group(drawing.GroupOp { clip: shape.clone(), ops }))
+        }
+    }
+    .Some(())
+}
+
+/// A gradient from one circle to another one that has another center, as many circles.
+fn circles(line: Vec<(f64, drawing.Color)>, a: (f64, f64, f64), b: (f64, f64, f64), shape: Option<drawing.Path>, mut out: Vec<drawing.Op>) {
+    let ops: Vec<drawing.Op> = []
+    let apart = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+    let grows = b.2 >= a.2
+    // When one is in the other, all around has the color of the larger one.
+    if (b.2 - a.2).abs() >= apart { ops.push(filled(.None, .Solid(line[if grows { line.len() - 1 } else { 0 }].1))) }
+    for i in 0..CIRCLES + 1 {
+        let step = i.to_f64() / CIRCLES.to_f64()
+        // The smaller ones are on top.
+        let place = if grows { 1.0 - step } else { step }
+        let r = a.2 + (b.2 - a.2) * place
+        if r > 0.0 { ops.push(.Path(drawing.PathOp { path: circle(a.0 + (b.0 - a.0) * place, a.1 + (b.1 - a.1) * place, r), fill: .Some(.Solid(color_at(line, place))) })) }
+    }
+    out.push(.Group(drawing.GroupOp { clip: shape.clone(), ops }))
+}
+
+fn circle(x: f64, y: f64, r: f64) -> drawing.Path {
+    let k = r * 0.5522847498
+    let p = drawing.Path {}
+    p.move_to(x + r, y)
+    p.cubic_to(drawing.Point.at(x + r, y + k), drawing.Point.at(x + k, y + r), drawing.Point.at(x, y + r))
+    p.cubic_to(drawing.Point.at(x - k, y + r), drawing.Point.at(x - r, y + k), drawing.Point.at(x - r, y))
+    p.cubic_to(drawing.Point.at(x - r, y - k), drawing.Point.at(x - k, y - r), drawing.Point.at(x, y - r))
+    p.cubic_to(drawing.Point.at(x + k, y - r), drawing.Point.at(x + r, y - k), drawing.Point.at(x + r, y))
+    p.close()
+    p
+}
+
+/// Mixes two paints.
+fn Painter.composite(mut p: Painter, at: u64, t: drawing.Transform, shape: Option<drawing.Path>, depth: u64, mut out: Vec<drawing.Op>) -> Option<()> {
+    let d = p.d()
+    let (top, mode, below) = (at + be24(d, at + 1)?, be8(d, at + 4)?, at + be24(d, at + 5)?)
+    // Which are drawn, the first one first, and by which one all is cut.
+    let (order, cut): (Vec<u64>, Option<u64>) = match mode {
+        0 => return .Some(())
+        1 => ([top], .None)
+        2 => ([below], .None)
+        4 => ([top, below], .None)
+        5 => ([top], .Some(below))
+        6 => ([below], .Some(top))
+        9 => ([below, top], .Some(below))
+        10 => ([top, below], .Some(top))
+        _ => ([below, top], .None)
+    }
+    let ops: Vec<drawing.Op> = []
+    for one in order { let _ = p.paint(one, t, shape, depth + 1, mut ops) }
+    if ops.is_empty() { return .Some(()) }
+    if cut is .Some(by) {
+        let area = drawing.Path {}
+        if p.shape_of(by, t, depth + 1, mut area) is .Some(_) {
+            if !area.is_empty() { out.push(.Group(drawing.GroupOp { clip: .Some(area), ops })) }
+            return .Some(())
+        }
+    }
+    for op in ops { out.push(op.clone()) }
+    .Some(())
+}
+
+/// Adds the outlines that a paint is in. None when it goes on without an end.
+fn Painter.shape_of(mut p: Painter, at: u64, t: drawing.Transform, depth: u64, mut out: drawing.Path) -> Option<()> {
+    p.paints += 1
+    if depth > MAX_PAINT_DEPTH || p.paints > MAX_PAINTS { return .None }
+    let d = p.d()
+    match be8(d, at)? {
+        1 => {
+            let (list, first) = (be32(d, 18)?, be32(d, at + 2)?)
+            for i in first..first + be8(d, at + 1)? {
+                let one = list + be32(p.d(), list + 4 + i * 4)?
+                p.shape_of(one, t, depth + 1, mut out)?
+            }
+        }
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => return .None
+        10 => for s in p.font.outline(p.look, be16(d, at + 4)?.to_u32())?.transformed(t).segments { out.segments.push(s) }
+        11 => p.shape_of(p.find_paint(be16(d, at + 1)?)?, t, depth + 1, mut out)?
+        32 => {
+            let (top, below) = (at + be24(d, at + 1)?, at + be24(d, at + 5)?)
+            p.shape_of(top, t, depth + 1, mut out)?
+            p.shape_of(below, t, depth + 1, mut out)?
+        }
+        _ => p.shape_of(at + be24(d, at + 1)?, p.change(be8(d, at)?, at)?.then(t), depth + 1, mut out)?
+    }
+    .Some(())
+}

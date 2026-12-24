@@ -1,0 +1,76 @@
+/// Text with glyphs that have colors of their own.
+namespace drawing_text
+
+/// The font of the program with this name and these tables instead of its own.
+priv fn remade(family: str, move tables: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let data = book.font(drawing.FaceId { at: 0 }).bytes()
+    let names = std.bytes.Bytes.new()
+    let size = (family.len() * 2).to_u16()
+    for n in [0u16, 2, 30, 3, 1, 0x409, 1, size, 0, 3, 1, 0x409, 6, size, 0] { names.push_u16_be(n) }
+    for c in family.chars() { names.push_u16_be(c.to_u16()) }
+    tables.push((drawing_fonts.tag_of("name"), names.into_vec()))
+    let own: Vec<u64> = [t.0 for t in tables]
+    let count = data[4].to_u64() * 256 + data[5].to_u64()
+    for k in 0..count {
+        let r = 12 + k * 16
+        let tag = std.bytes.load_u32_be(data, r).to_u64()
+        let (from, len) = (std.bytes.load_u32_be(data, r + 8).to_u64(), std.bytes.load_u32_be(data, r + 12).to_u64())
+        if !own.contains(tag) { tables.push((tag, data[from..from + len].to_vec())) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..4])
+    out.push_u16_be(tables.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let at = 12 + tables.len() * 16
+    for (tag, bytes) in tables {
+        for n in [tag, 0, at, bytes.len()] { out.push_u32_be(n.to_u32()) }
+        at += bytes.len()
+    }
+    for (_, bytes) in tables { out.push_bytes(bytes) }
+    out.into_vec()
+}
+
+/// The font of the program, named "Bright", whose letter A is itself in red with a green I on top.
+priv fn bright_font() -> Vec<u8> {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let id = drawing.FaceId { at: 0 }
+    let (a, i) = (book.glyph_of(id, 'A') ?? 0, book.glyph_of(id, 'I') ?? 0)
+    let (colors, layers) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for n in [0u16, 2, 1, 2, 0, 14, 0] { colors.push_u16_be(n) }
+    for c in [0u8, 0, 255, 255, 0, 200, 0, 255] { colors.push_byte(c) }
+    for n in [0u16, 1, 0, 14, 0, 20, 2, a.to_u16(), 0, 2, a.to_u16(), 0, i.to_u16(), 1] { layers.push_u16_be(n) }
+    remade("Bright", [(drawing_fonts.tag_of("COLR"), layers.into_vec()), (drawing_fonts.tag_of("CPAL"), colors.into_vec())])
+}
+
+test "glyphs with colors have them on the page and in a PDF, and stay text" {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("bright.ttf", bright_font())
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("bright.ttf")))
+        let layout = layout_paragraph(mut fonts, [TextRun { text: "AB", style: TextStyle { family: "Bright", size: 60.0 } }], ParagraphOptions {})
+        let page = drawing.Page { width: 100.0, height: 90.0 }
+        layout.draw(drawing.Point.at(5.0, 5.0), mut page.ops)
+        let pictures = drawing.Pictures.new()
+        let shown = page_to_picture(mut fonts, page, pictures, drawing_raster.Options { scale: 1.0 })?
+        let (red, green, dark): (u64, u64, u64) = (0, 0, 0)
+        for i in 0..shown.width * shown.height {
+            let (r, g, b) = (shown.rgba[i * 4], shown.rgba[i * 4 + 1], shown.rgba[i * 4 + 2])
+            if r > 200 && g < 60 && b < 60 { red += 1 }
+            if g > 150 && r < 60 && b < 60 { green += 1 }
+            if r < 60 && g < 60 && b < 60 { dark += 1 }
+        }
+        assert red > 100
+        assert green > 50
+        // The other letter has the color of the text.
+        assert dark > 200
+        // The letter is as wide as its font says, unlike an emoji that is a picture.
+        let id = fonts.book.face("Bright", drawing_fonts.PLAIN)
+        assert layout.lines[0].width == measure(mut fonts, "A", TextStyle { family: "Bright", size: 60.0 }) + measure(mut fonts, "B", TextStyle { family: "Bright", size: 60.0 })
+        let glyph = fonts.book.glyph_of(id, 'A') ?? 0
+        assert picture_in_colors(fonts.book, id, glyph, drawing.BLACK).is_some()
+        assert picture_in_colors(fonts.book, id, glyph + 1, drawing.BLACK).is_none()
+        let pdf = unpacked(pages_to_pdf(mut fonts, [page_of(page)], pictures, drawing_pdf.Info {})?)
+        assert holds(pdf, "/Subtype/Image") && holds(pdf, "/Type3") && holds(pdf, "<0041>")
+    }
+}

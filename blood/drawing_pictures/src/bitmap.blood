@@ -81,8 +81,9 @@ fn bitmap_with_alpha(header: [u8], pixels: [u8]) -> Option<drawing.Picture> {
 fn divided(c: u8, a: u8) -> u8 { std.num.min(c.to_u64() * 255 / std.num.max(a.to_u64(), 1), 255).to_u8() }
 
 /// The part of a picture that a box in pixels takes, or nothing for all of it.
-fn source_area(picture: drawing.Picture, r: drawing.Rect) -> Option<drawing.Rect> {
-    let (w, h) = (picture.width.to_f64(), picture.height.to_f64())
+fn source_area(picture: drawing.Picture, r: drawing.Rect) -> Option<drawing.Rect> { area_of(picture.width.to_f64(), picture.height.to_f64(), r) }
+
+fn area_of(w: f64, h: f64, r: drawing.Rect) -> Option<drawing.Rect> {
     let whole = r.x == 0.0 && r.y == 0.0 && r.w == w && r.h == h
     if whole || r.w <= 0.0 || r.h <= 0.0 || r.x < 0.0 || r.y < 0.0 || r.x + r.w > w || r.y + r.h > h { return .None }
     .Some(drawing.Rect.new(r.x / w, r.y / h, r.w / w, r.h / h))

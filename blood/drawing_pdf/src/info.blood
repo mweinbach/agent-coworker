@@ -2,18 +2,28 @@ namespace drawing_pdf
 
 /// Writes what the file says about itself, and closes it.
 fn close_file(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
-    let Writer { file: f, .. } = move w
+    let Writer { file: f, structure, outline, page_ids, .. } = move w
     // Both come from what's in the file, as the same pages have to give the same bytes.
     let instance = short_hash(f.out, f.small)
     let document = if info.title is .Some(title) && info.author is .Some(author) { short_hash(title, author) } else { instance.clone() }
+    let is_for_all = structure.is_complete() && !(info.title ?? "").trim_view().is_empty() && !info.language.is_empty()
     let meta = f.new_id()
-    f.stored_stream(meta, "/Type/Metadata/Subtype/XML", "", xmp(info, pages, document, instance))
+    f.stored_stream(meta, "/Type/Metadata/Subtype/XML", "", xmp(info, pages, document, instance, is_for_all))
+    let parts: Option<u64> = if structure.is_on { .Some(write_structure(mut f, structure, page_ids)) } else { .None }
+    let lines: Option<u64> = if outline.is_empty() { .None } else { .Some(write_outline(mut f, outline, page_ids)) }
     let root = f.new_id()
     let body = std.bytes.Bytes.new()
     body.push_str("<</Type/Catalog/Pages ")
     push_ref(mut body, tree)
     body.push_str("/Metadata ")
     push_ref(mut body, meta)
+    if !info.language.is_empty() { body.push_str("/Lang"); push_text(mut body, info.language) }
+    if parts is .Some(id) {
+        body.push_str("/MarkInfo<</Marked true>>/StructTreeRoot ")
+        push_ref(mut body, id)
+        if info.title.is_some() { body.push_str("/ViewerPreferences<</DisplayDocTitle true>>") }
+    }
+    if lines is .Some(id) { body.push_str("/PageMode/UseOutlines/Outlines "); push_ref(mut body, id) }
     body.push_str(">>")
     f.object(root, body)
     let about: Option<u64> = .None
@@ -42,12 +52,16 @@ fn short_hash(a: [u8], b: [u8]) -> str {
 }
 
 /// The same as `/Info`, in the form that newer programs read.
-fn xmp(info: Info, pages: u64, document: str, instance: str) -> std.bytes.Bytes {
+fn xmp(info: Info, pages: u64, document: str, instance: str, is_for_all: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>")
     out.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
     out.push_str("<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"")
-    out.push_str(" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\" xmlns:xmpTPg=\"http://ns.adobe.com/xap/1.0/t/pg/\">")
+    out.push_str(" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\" xmlns:xmpTPg=\"http://ns.adobe.com/xap/1.0/t/pg/\"")
+    // Says that everybody can use the document (PDF/UA), which is only so when nothing is missing.
+    if is_for_all { out.push_str(" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"") }
+    out.push_str(">")
+    if is_for_all { out.push_str("<pdfuaid:part>1</pdfuaid:part>") }
     out.push_str("<dc:format>application/pdf</dc:format>")
     if info.title is .Some(title) {
         out.push_str("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">")

@@ -11,7 +11,8 @@ struct CleanJpeg {
     height: u64
 }
 
-/// The bytes of a JPEG without what a PDF doesn't need, such as where a photo was taken. Nothing if a viewer could show
+/// The bytes of a JPEG without what a PDF doesn't need, such as where a photo was taken, or how to turn it: Office doesn't
+/// do that by itself, see `drawing_raster.orientation`. Nothing if a viewer could show
 /// it in another way than its decoded pixels, or if it's damaged.
 fn clean_jpeg(bytes: [u8], width: u64, height: u64) -> Option<CleanJpeg> {
     if bytes.len < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return .None }
@@ -47,8 +48,6 @@ fn clean_jpeg(bytes: [u8], width: u64, height: u64) -> Option<CleanJpeg> {
         } else if marker == 0xee && body.len >= 12 && starts_with(body, "Adobe") {
             adobe = true
             keep = true
-        } else if marker == 0xe1 && is_turned(body) {
-            return .None
         } else if marker < 0xe0 {
             // Ways to compress that a PDF can't have.
             return .None
@@ -75,26 +74,4 @@ fn starts_with(bytes: [u8], what: str) -> bool {
     if bytes.len < with.len { return false }
     for i in 0..with.len { if bytes[i] != with[i] { return false } }
     true
-}
-
-/// Whether the camera notes say to turn the picture. A PDF viewer doesn't read them.
-fn is_turned(body: [u8]) -> bool {
-    if !starts_with(body, "Exif") || body.len < 14 { return false }
-    let notes = body[6..body.len]
-    let little = notes[0] == 'I'
-    let start = exif_number(notes, 4, 4, little)
-    if start + 2 > notes.len { return false }
-    for i in 0..exif_number(notes, start, 2, little) {
-        let at = start + 2 + i * 12
-        if at + 12 > notes.len { return false }
-        if exif_number(notes, at, 2, little) == 0x112 { return exif_number(notes, at + 8, 2, little) != 1 }
-    }
-    false
-}
-
-fn exif_number(notes: [u8], at: u64, count: u64, little: bool) -> u64 {
-    let value: u64 = 0
-    if at + count > notes.len { return 0 }
-    for i in 0..count { value = (value << 8) | notes[if little { at + count - 1 - i } else { at + i }].to_u64() }
-    value
 }

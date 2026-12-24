@@ -58,6 +58,19 @@ fn remember(mut recent: Vec<KnownFace>, move known: KnownFace) {
     recent.push(known)
 }
 
+/// Adds a font that comes with a document, see [[drawing_fonts.FontBook.embed]]: `data` is the part of the file, and `key` the
+/// `w:fontKey` of Word or empty. Do this before the text is laid out.
+pub fn TextFonts.embed(mut f: TextFonts, family: str, emphasis: drawing_fonts.Emphasis, data: [u8], key: str) fails { drawing_fonts.Error } {
+    f.book.embed(family, emphasis, data, key)?
+    f.recent.clear()
+}
+
+/// Forgets the fonts of the last document, whose pages can't be drawn after that.
+pub fn TextFonts.drop_embedded(mut f: TextFonts) {
+    f.book.drop_embedded()
+    f.recent.clear()
+}
+
 /// The place of a face in `shapers` and `maps`. Its tables are read the first time.
 fn TextFonts.place(mut f: TextFonts, id: drawing.FaceId) -> u64 {
     if id.at < f.places.len() && f.places[id.at] != NOT_READ { return f.places[id.at] }

@@ -1,0 +1,141 @@
+// Text in columns from top to bottom.
+
+namespace drawing_text
+
+/// How a character stands in a column.
+@derive(Copy, Eq)
+enum Stance {
+    /// It lies on its side, as Latin letters do, and as brackets and long marks of Japanese should.
+    Lies
+    Stands
+    /// It stands, and is in the other corner of its square, as commas and full stops are.
+    StandsInCorner
+    /// It stands, and what is lower in a line is further right in a column, as small letters of Japanese are.
+    StandsAside
+}
+
+/// By the "vertical orientation" of Unicode, as far as characters of a text need it.
+fn stance_of(c: u32) -> Stance {
+    if c < 0x1100 { return if c == 0xa9 || c == 0xae || c == 0xb1 || c == 0xd7 || c == 0xf7 { .Stands } else { .Lies } }
+    if c <= 0x11ff { return .Stands }
+    if c < 0x2e80 {
+        let stands = c == 0x2016 || (c >= 0x203b && c <= 0x203c) || (c >= 0x2047 && c <= 0x2049) || (c >= 0x2100 && c <= 0x218f) || (c >= 0x2460 && c <= 0x24ff)
+            || (c >= 0x25a0 && c <= 0x2767) || (c >= 0x2776 && c <= 0x2793)
+        return if stands { .Stands } else { .Lies }
+    }
+    match c {
+        0x3001 | 0x3002 | 0xff0c | 0xff0e => return .StandsInCorner
+        0x301c | 0x3030 | 0x30a0 | 0x30fc | 0xff08 | 0xff09 | 0xff0d | 0xff1a | 0xff1b | 0xff3b | 0xff3d | 0xff3f | 0xffe3 => return .Lies
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308e | 0x3095 | 0x3096 => return .StandsAside
+        0x30a1 | 0x30a3 | 0x30a5 | 0x30a7 | 0x30a9 | 0x30c3 | 0x30e3 | 0x30e5 | 0x30e7 | 0x30ee | 0x30f5 | 0x30f6 => return .StandsAside
+        _ => {}
+    }
+    if c >= 0x31f0 && c <= 0x31ff { return .StandsAside }
+    // Brackets, comparisons, and letters of half the width.
+    if (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301f) || (c >= 0xff1c && c <= 0xff1e) || (c >= 0xff5b && c <= 0xffdf) || (c >= 0xffe8 && c <= 0xffef) {
+        return .Lies
+    }
+    if is_east_asian(c) || (c >= 0xa000 && c <= 0xa4cf) || (c >= 0x1f000 && c <= 0x1faff) { .Stands } else { .Lies }
+}
+
+/// Text for a column of Chinese, Japanese or Korean, such as `eaVert` of a shape or `tbRl` of a cell or page: the same steps
+/// with the characters turned that stand upright there.
+///
+/// Lay the text out in lines as usual, with the height of the column as the width, put the steps through this, and turn all
+/// of it by 90 degrees to the right. So the first line is the column on the right, and Latin words lie on their side. Text
+/// that is turned as a whole, such as `vert` and `vert270`, doesn't need this.
+pub fn TextFonts.stand_up(f: TextFonts, ops: [drawing.Op]) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    for op in ops {
+        match op {
+            .Glyphs(run) => f.stand_up_run(run, mut out)
+            .Group(g) => out.push(.Group(drawing.GroupOp { ops: f.stand_up(g.ops), transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, tags: g.tags.clone() }))
+            .Shadow(s) => out.push(.Shadow(drawing.ShadowOp { ops: f.stand_up(s.ops), color: s.color, offset: s.offset, blur: s.blur }))
+            _ => out.push(op.clone())
+        }
+    }
+    out
+}
+
+fn TextFonts.stand_up_run(f: TextFonts, run: drawing.GlyphRun, mut out: Vec<drawing.Op>) {
+    let count = run.glyphs.len()
+    let stances: Vec<Stance> = Vec.with_capacity(count)
+    let any = false
+    for g in run.glyphs {
+        let stance: Stance = if g.text < run.text.len() && run.text.is_char_boundary(g.text) { stance_of(std.text.decode_char(run.text, g.text).c) } else { .Lies }
+        if stance != .Lies { any = true }
+        stances.push(stance)
+    }
+    if !any {
+        out.push(.Glyphs(run.clone()))
+        return
+    }
+    let from: u64 = 0
+    while from < count {
+        let end = from + 1
+        // Glyphs that lie stay together, and so do those of one character.
+        while end < count && ((stances[from] == .Lies && stances[end] == .Lies) || run.glyphs[end].text == run.glyphs[from].text) { end += 1 }
+        let part = part_of(run, from, end)
+        if stances[from] == .Lies { out.push(.Glyphs(part)) } else { out.push(f.turned(part, stances[from])) }
+        from = end
+    }
+}
+
+/// Some of the glyphs of a run as a run of their own, with their text.
+fn part_of(run: drawing.GlyphRun, from: u64, end: u64) -> drawing.GlyphRun {
+    let (first, last) = (run.text.len(), 0u64)
+    for g in run.glyphs[from..end] {
+        first = std.num.min(first, g.text)
+        last = std.num.max(last, g.text)
+    }
+    // The text goes on to where that of another glyph starts.
+    let text_end = run.text.len()
+    for g in [if from > 0 { from - 1 } else { from }, if end < run.glyphs.len() { end } else { from }] {
+        let other = run.glyphs[g].text
+        if other > last { text_end = std.num.min(text_end, other) }
+    }
+    let x = run.glyphs[from].x
+    let glyphs: Vec<drawing.Glyph> = []
+    let width: f64 = 0.0
+    for g in run.glyphs[from..end] {
+        glyphs.push(drawing.Glyph { x: g.x - x, text: g.text - first, ..g })
+        width += g.advance
+    }
+    let is_whole = first <= text_end && run.text.is_char_boundary(first) && run.text.is_char_boundary(text_end)
+    drawing.GlyphRun {
+        face: run.face, size: run.size, color: run.color, x: run.x + x, y: run.y, width, glyphs, text: if is_whole { run.text[first..text_end].clone() } else { "" }
+    }
+}
+
+/// How far the middle of a square with a character is above the baseline, as a part of the size.
+const MIDDLE: f64 = 0.38
+
+/// A character turned to the left around the middle of its square, so that it stands after all is turned to the right.
+fn TextFonts.turned(f: TextFonts, run: drawing.GlyphRun, stance: Stance) -> drawing.Op {
+    let middle = drawing.Point.at(run.x + run.width / 2.0, run.y - run.size * MIDDLE)
+    let (dx, dy) = (0.0f64, 0.0f64)
+    if stance != .Stands && f.middle_of(run) is .Some(ink) {
+        let (right, down) = (ink.x - middle.x, ink.y - middle.y)
+        // A comma in the middle of its square stays there, as in Taiwan. So does what a font put aside already.
+        if stance == .StandsAside {
+            dx = down - right
+            dy = 0.0 - down
+        } else if right < 0.0 && down > 0.0 {
+            dx = -2.0 * right
+            dy = -2.0 * down
+        }
+    }
+    let there = drawing.Transform.translate(dx, dy).then(drawing.Transform.rotate_at(-90.0, middle))
+    .Group(drawing.GroupOp { transform: there, ops: [.Glyphs(run.clone())] })
+}
+
+/// The middle of what the first glyph draws.
+fn TextFonts.middle_of(f: TextFonts, run: drawing.GlyphRun) -> Option<drawing.Point> {
+    let place = if run.face.at < f.places.len() { f.places[run.face.at] } else { NOT_READ }
+    if place == NOT_READ { return .None }
+    let glyphs = FaceGlyphs { font: f.book.font(run.face), look: f.book.get(run.face).look, map: f.maps[place] }
+    let ink = drawing_shaping.Glyphs.extents(glyphs, run.glyphs[0].id)?
+    let scale = run.size / f.book.units_per_em(run.face)
+    let (x, y) = (ink.x_bearing.to_f64() + ink.width.to_f64() / 2.0, ink.y_bearing.to_f64() + ink.height.to_f64() / 2.0)
+    .Some(drawing.Point.at(run.x + run.glyphs[0].x + x * scale * f.book.get(run.face).x_scale, run.y + run.glyphs[0].y - y * scale))
+}

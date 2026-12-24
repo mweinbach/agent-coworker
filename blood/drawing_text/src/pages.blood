@@ -56,11 +56,13 @@ fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) n
     for op in ops {
         match op {
             .Glyphs(run) => {
-                if !f.book.font(run.face).has_pictures() { continue }
+                let has_colors = f.book.font(run.face).has_colors()
+                if !has_colors && !f.book.font(run.face).has_pictures() { continue }
                 for g in run.glyphs {
                     let key = picture_key(run.face, g.id)
                     if f.pictures.contains(key) { continue }
                     let found = f.book.picture(run.face, g.id)
+                    if found.is_none() && has_colors { found = picture_in_colors(f.book, run.face, g.id, run.color) }
                     if found is .Some(p) { f.picture_bytes += match p.data { .Png(bytes) => bytes.len(), .Pixels(picture) => picture.rgba.len() } }
                     f.pictures.insert(key, move found)
                 }
@@ -70,6 +72,34 @@ fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) n
             _ => {}
         }
     }
+}
+
+/// Pixels for the size of the font, when glyphs with colors become pictures. That's sharp for letters of an inch in print.
+const COLOR_GLYPH_PIXELS: f64 = 256.0
+
+/// The picture of a glyph with its own colors. Parts with the color of the text have that of the first text with the glyph.
+pub fn picture_in_colors(book: drawing_fonts.FontBook, face: drawing.FaceId, glyph: u32, color: drawing.Color) -> Option<drawing_fonts.GlyphPicture> {
+    let one = book.get(face)
+    let ops = book.font(face).colored(one.look, glyph, color)?
+    let area = drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+    for op in ops { area = drawing_raster.op_area(op) ?? return .None }
+    // No glyph is larger than this many letters, whatever its font says.
+    let (left, top) = (std.f64.clamp(area.x, -4.0, 4.0), std.f64.clamp(area.y, -4.0, 4.0))
+    let (right, low) = (std.f64.clamp(area.x + area.w, -4.0, 4.0), std.f64.clamp(area.y + area.h, -4.0, 4.0))
+    if !(right - left > 0.001 && low - top > 0.001) { return .None }
+    // Whole pixels, so that the picture is exactly where the outline would be.
+    let step = 1.0 / COLOR_GLYPH_PIXELS
+    let (x, y) = ((left / step).floor() * step, (top / step).floor() * step)
+    let (w, h) = (((right - x) / step).ceil() * step, ((low - y) / step).ceil() * step)
+    let page = drawing.Page {
+        width: w, height: h, background: drawing.Color { a: 0, ..drawing.WHITE },
+        ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - x, 0.0 - y), ops })],
+    }
+    let options = drawing_raster.Options { scale: COLOR_GLYPH_PIXELS, max_side: 2048 }
+    let picture = drawing_raster.rasterize(page, drawing.Pictures.new(), drawing_raster.NoFonts {}, options) catch { drawing_raster.Error { .. } => return .None }
+    // A page can have hundreds of them, so they're kept packed.
+    let packed = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => return .None }
+    .Some(drawing_fonts.GlyphPicture { data: .Png(packed), place: drawing.Rect.new(x, y, w, h) })
 }
 
 /// The pixels of a glyph that was read before.
@@ -87,7 +117,7 @@ pub impl drawing_raster.GlyphSource for TextFonts {
         let one = f.book.get(face)
         .Some(drawing_raster.FaceStyle {
             units_per_em: f.book.units_per_em(face), x_scale: one.x_scale, fake_bold: one.fake_bold, fake_italic: one.fake_italic,
-            has_pictures: f.book.font(face).has_pictures(),
+            has_pictures: f.book.font(face).has_pictures() || f.book.font(face).has_colors(),
         })
     }
 

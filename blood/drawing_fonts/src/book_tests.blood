@@ -213,6 +213,91 @@ test "a character that the font lacks comes from another one, and broken files a
     }
 }
 
+test "fonts are found by the names that documents have for one of them" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        for (path, one, full, program, weight) in [
+            ("n", "Ship", "Ship", "Ship-Regular", 400u16), ("l", "Ship Light", "Ship Light", "Ship-Light", 300), ("s", "Ship Semibold", "Ship Semibold", "Ship-Semibold", 600)
+        ] {
+            files.insert(path.clone(), with_tables(small_font("composites")?, [
+                (NAME, name_table([(3, 1, 0x409, 1, one.clone()), (3, 1, 0x409, 16, "Ship"), (3, 1, 0x409, 4, full.clone()), (3, 1, 0x409, 6, program.clone())]))
+                (OS2, os2_table(weight, 5, 0))
+            ]))
+        }
+        provide { FontFiles.Memory(files) } {
+            let installed: Vec<Installed> = []
+            for path in ["n", "l", "s"] { for i in list_fonts(path) { installed.push(i.clone()) } }
+            assert installed[1].names == ["Ship Light", "Ship-Light"]
+            let book = FontBook.new(installed)
+            assert book.find("ship", PLAIN) == .Some(0)
+            assert book.find("ship", BOLD) == .Some(2)
+            for (name, nth) in [("Ship Light", 1u64), ("ship-light", 1), ("Ship Semibold", 2), ("Ship-Regular", 0)] {
+                assert book.has_family(name)
+                assert book.find(name, PLAIN) == .Some(nth)
+            }
+            // This weight is missing, and the closest one is taken.
+            assert book.face("Ship Black", PLAIN) == book.face("Ship", BOLD)
+            assert book.face("Ship Thin", PLAIN) == book.face("Ship", PLAIN)
+        }
+    }
+}
+
+/// The family that stands in for another one, when all of these are installed.
+priv fn chosen(wanted: str, families: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    let plain = small_font("composites")?
+    let installed: Vec<Installed> = []
+    for f in families { files.insert(f.clone(), with_tables(plain, [(NAME, name_table([(3, 1, 0x409, 1, f.clone()), (3, 1, 0x409, 6, "Any")]))])) }
+    provide { FontFiles.Memory(files) } {
+        for f in families { for i in list_fonts(f) { installed.push(i.clone()) } }
+        let book = FontBook.new(installed)
+        let id = book.face(wanted, PLAIN)
+        book.get(id).family.clone()
+    }
+}
+
+test "a font that is missing is replaced by one of its kind" {
+    provide { std.sys.Host } {
+        let latin: Vec<str> = ["Arial", "Times New Roman", "Courier New", "DejaVu Sans", "Gelasio", "Liberation Sans Narrow"]
+        let asian: Vec<str> = ["Arial", "Songti SC", "Hiragino Mincho ProN", "Hiragino Sans", "PingFang SC", "Noto Serif CJK TC", "Apple SD Gothic Neo", "AppleMyungjo", "Kaiti SC"]
+        for (wanted, found) in [
+            ("Georgia", "Gelasio"), ("Verdana", "DejaVu Sans"), ("Arial Narrow", "Liberation Sans Narrow"), ("Palatino Linotype", "Times New Roman")
+            ("Cambria Math", "Times New Roman"), ("Bodoni MT", "Times New Roman"), ("Lucida Console", "Courier New"), ("Whatever", "Arial")
+        ] {
+            assert chosen(wanted, latin)? == found
+        }
+        for (wanted, found) in [
+            ("SimSun", "Songti SC"), ("宋体", "Songti SC"), ("ＭＳ 明朝", "Hiragino Mincho ProN"), ("MS PGothic", "Hiragino Sans"), ("ＭＳ Ｐゴシック", "Hiragino Sans")
+            ("微软雅黑", "PingFang SC"), ("新細明體", "Noto Serif CJK TC"), ("맑은 고딕", "Apple SD Gothic Neo"), ("Batang", "AppleMyungjo"), ("楷体_GB2312", "Kaiti SC")
+        ] {
+            assert chosen(wanted, asian)? == found
+        }
+    }
+}
+
+test "a script takes a font that is made for it, and never one that draws boxes" {
+    provide { std.sys.Host } {
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        let all: Vec<str> = [".LastResort", ".Hidden", "Adobe Blank", "Any Letters", "Khmer MN"]
+        let data = small_font("characters 12")?
+        for f in all { files.insert(f.clone(), named(data, f, 400, 0)) }
+        provide { FontFiles.Memory(files) } {
+            let installed: Vec<Installed> = []
+            for f in all { for i in list_fonts(f) { installed.push(i.clone()) } }
+            assert installed.len() == 5
+            assert later_fallbacks(0x1780)[1] == "Khmer MN"
+            let book = FontBook.new(installed.clone())
+            let id = book.fallback(0x1f600, PLAIN) ?? drawing.FaceId { at: 0 }
+            assert book.get(id).family == "Any Letters"
+            let hidden = FontBook.new(installed[0..3].to_vec())
+            let id = hidden.fallback(0x1f600, PLAIN) ?? drawing.FaceId { at: 0 }
+            assert hidden.get(id).family == ".Hidden"
+            let boxes = FontBook.new(installed[0..1].to_vec())
+            assert boxes.fallback(0x1f600, PLAIN).is_none()
+        }
+    }
+}
+
 /// The same font with this table under a name that nobody asks for.
 priv fn without(data: Vec<u8>, tag: u64) -> Vec<u8> {
     let out = data.clone()

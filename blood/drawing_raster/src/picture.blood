@@ -54,8 +54,8 @@ pub fn PictureType.content_type(t: PictureType) -> str {
 
 fn starts_with(bytes: [u8], head: [u8]) -> bool { bytes.len >= head.len && std.bytes.eq(bytes[0..head.len], head) }
 
-/// Decodes a picture made of pixels, chosen by content rather than file name: PNG, JPEG, GIF (first frame), BMP, WebP and TIFF
-/// (first page). `drawing_pictures.decode` reads those made of shapes too.
+/// Decodes a picture made of pixels, chosen by content rather than file name: PNG, JPEG, GIF (first frame), BMP, WebP, TIFF
+/// (first page) and ICO (largest one). `drawing_pictures.decode` reads those made of shapes too.
 pub fn decode(bytes: [u8]) -> drawing.Picture fails { Error } {
     if unpacked(bytes)? is .Some(inner) { return decode_plain(inner)? }
     decode_plain(bytes)?
@@ -90,7 +90,7 @@ fn decode_or_draw<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture
 fn is_made_of_pixels(bytes: [u8]) -> bool {
     match picture_type(bytes) {
         .Some(.Tiff) | .Some(.Png) | .Some(.Jpeg) | .Some(.Gif) | .Some(.Bmp) => true
-        _ => bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+        _ => is_icon(bytes) || bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
     }
 }
 
@@ -117,17 +117,19 @@ pub fn unpacked(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
 }
 
 fn decode_plain(bytes: [u8]) -> drawing.Picture fails { Error } {
+    if is_icon(bytes) { if decode_icon(bytes) is .Some(picture) { return picture } }
     if !is_made_of_pixels(bytes) { fail Error { message: "The picture format is not supported." } }
     if picture_type(bytes) is .Some(.Tiff) { decode_tiff(bytes)? } else { decode_common(bytes)? }
 }
 
-/// A damaged JPEG or PNG gives the part of the picture that is left.
+/// A damaged JPEG, PNG or BMP gives the part of the picture that is left.
 fn decode_common(bytes: [u8]) -> drawing.Picture fails { Error } {
     let read = try { return read_common(bytes)? } catch { e => e.message.clone() }
     if read != DAMAGED { fail Error { message: read } }
     let mended: Option<Vec<u8>> = match picture_type(bytes) {
         .Some(.Jpeg) => mended_jpeg(bytes)
         .Some(.Png) => mended_png(bytes)
+        .Some(.Bmp) => mended_bmp(bytes)
         _ => .None
     }
     let .Some(mended) = mended else { fail Error { message: read } }

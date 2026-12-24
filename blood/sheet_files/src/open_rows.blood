@@ -1,0 +1,421 @@
+/// Rows that are taken apart so that they can change.
+///
+/// Only the rows that change become cells. What is new goes behind the text of the block, so that a change of one cell copies
+/// nothing else, not even in a row with thousands of cells.
+namespace sheet_files
+
+/// The address of a cell that has none that can be used.
+const NO_ROW: u32 = 0xFFFF_FFFF
+
+/// Where a cell is in the text, and the address that is written there.
+@derive(Copy)
+struct CellPlace { col: u32, own_row: u32, own_col: u32, from: u64, to: u64 }
+
+/// A row that was taken apart.
+struct RowParts {
+    /// The attributes as they are written, with a space before each.
+    attrs: str
+    cells: Vec<CellPlace>
+    /// What follows the cells, such as extensions.
+    rest: str = ""
+    is_changed: bool = false
+    /// Whether cells came or went, or have other columns.
+    has_other_cells: bool = false
+}
+
+@derive(Copy)
+struct OpenRow {
+    number: u32
+    /// The number that is written in the text.
+    own: u32
+    /// Where white space and comments before it start.
+    gap: u64
+    from: u64
+    to: u64
+    /// Its place among the parts, plus one.
+    parts: u32 = 0
+}
+
+/// The rows of one block.
+@derive(std.Default)
+struct OpenRows {
+    text: str = ""
+    rows: Vec<OpenRow> = []
+    parts: Vec<RowParts> = []
+    /// What stands after the last row.
+    tail_from: u64 = 0
+    tail_to: u64 = 0
+    /// Bytes of the text that nothing uses anymore.
+    waste: u64 = 0
+}
+
+/// Roughly the memory that they take.
+fn OpenRows.size(o: OpenRows) -> u64 { o.text.len() + o.rows.len() * 32 + o.parts.len() * 256 }
+
+/// The end of a cell whose start tag ends at `at`.
+fn cell_end(text: str, start: u64, at: u64, to: u64, tags: Tags) -> u64 fails { Error } {
+    let s = Scan.part(text, at, to)
+    let cell_tag: [u8] = tags.cell
+    loop {
+        while s.at < to && s.data[s.at] != '<' { s.at += 1 }
+        if s.at + 1 >= to { fail unreadable_cells("A cell does not end.") }
+        if s.close(cell_tag) { return s.at }
+        let c = s.data[s.at + 1]
+        // Cells inside of a cell and comments are for the reader that knows all of XML.
+        if c == '!' || c == '?' || s.open(cell_tag) { break }
+        s.at += 1
+    }
+    end_of_element(text, start, to)?
+}
+
+/// The end of the element, comment or text that starts at `start`.
+fn end_of_element(text: str, start: u64, to: u64) -> u64 fails { Error } {
+    let r = office_files.XmlReader.from_place(text, start)
+    let event = r.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+    if event == .Start { r.skip() catch { office_files.Error { message } => fail unreadable_cells(message) } }
+    if r.to > to || r.to <= start { fail unreadable_cells("A cell does not end.") }
+    r.to
+}
+
+/// The start tag of a row or a cell.
+@derive(Copy)
+struct TagSpan {
+    /// Where the attributes start, and where the tag ends.
+    from: u64
+    to: u64
+    is_closed: bool
+    /// The value of `r`.
+    address_from: u64 = 0
+    address_to: u64 = 0
+}
+
+/// Reads a start tag after its name.
+@inline
+fn read_tag(mut s: Scan) -> TagSpan fails { Error } {
+    let tag = TagSpan { from: s.at, to: 0, is_closed: false }
+    loop {
+        match s.attribute() {
+            .Attribute => if s.key_to - s.key_from == 1 && s.data[s.key_from] == 'r' {
+                tag.address_from = s.from
+                tag.address_to = s.value_to
+            }
+            .End => break
+            .Closed => {
+                tag.is_closed = true
+                break
+            }
+            .Odd => fail unreadable_cells("A tag is written in an unusual way.")
+        }
+    }
+    tag.to = s.at
+    tag
+}
+
+/// Finds the rows in a text. The text has rows that are in order and have numbers.
+fn OpenRows.new(move text: str, tags: Tags) -> OpenRows fails { Error } {
+    let rows: Vec<OpenRow> = []
+    let s = Scan.new(text)
+    let row_tag: [u8] = tags.row
+    let cell_tag: [u8] = tags.cell
+    let to = text.len()
+    let gap: u64 = 0
+    loop {
+        s.skip_space()
+        if s.at >= to { break }
+        let start = s.at
+        if !s.open(row_tag) {
+            s.at = end_of_element(text, start, to)?
+            continue
+        }
+        let tag = read_tag(mut s)?
+        let number = row_of(s.data[tag.address_from..tag.address_to]) ?? fail unreadable_cells("A row has no number.")
+        if !tag.is_closed {
+            loop {
+                s.skip_space()
+                let at = s.at
+                if s.open(cell_tag) {
+                    let cell = read_tag(mut s)?
+                    if !cell.is_closed { s.at = cell_end(text, at, cell.to, to, tags)? }
+                } else if s.close(row_tag) {
+                    break
+                } else {
+                    s.at = end_of_element(text, at, to)?
+                }
+            }
+        }
+        rows.push(OpenRow { number, own: number, gap, from: start, to: s.at })
+        gap = s.at
+    }
+    OpenRows { text, rows, tail_from: gap, tail_to: to }
+}
+
+/// The place of the first row that is not above `number`.
+fn OpenRows.place(o: OpenRows, number: u32) -> u64 {
+    let n = o.rows.len()
+    if n == 0 || o.rows[0].number >= number { return 0 }
+    let guess = (number - o.rows[0].number).to_u64()
+    if guess < n && o.rows[guess].number == number { return guess }
+    let (low, high) = (0u64, n)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if o.rows[middle].number < number { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn OpenRows.find(o: OpenRows, number: u32) -> Option<u64> {
+    let at = o.place(number)
+    if at < o.rows.len() && o.rows[at].number == number { .Some(at) } else { .None }
+}
+
+/// The address in the value of `r`.
+@inline
+fn read_address(b: [u8], text: str, tag: TagSpan) -> Option<(u32, u32)> {
+    let raw = b[tag.address_from..tag.address_to]
+    let letters: u64 = 0
+    while letters < raw.len && raw[letters] >= 'A' && raw[letters] <= 'Z' { letters += 1 }
+    if col_of(raw) is .Some(col) && row_of(raw[letters..]) is .Some(row) { return .Some((row, col)) }
+    let area = sheet_model.Area.parse(office_files.unescape(text[tag.address_from..tag.address_to]))?
+    .Some((area.top, area.left))
+}
+
+/// Takes the row in `text[from..to]` apart.
+fn RowParts.new(text: str, from: u64, to: u64, tags: Tags) -> RowParts fails { Error } {
+    let s = Scan.part(text, from, to)
+    let row_tag: [u8] = tags.row
+    let cell_tag: [u8] = tags.cell
+    if !s.open(row_tag) { fail unreadable_cells("A row does not start.") }
+    let tag = read_tag(mut s)?
+    let parts = RowParts { attrs: plain_attributes(text[from..tag.to])?, cells: [] }
+    if tag.is_closed { return parts }
+    let next_col: u32 = 0
+    loop {
+        s.skip_space()
+        let at = s.at
+        if s.open(cell_tag) {
+            let cell = read_tag(mut s)?
+            if !cell.is_closed { s.at = cell_end(text, at, cell.to, to, tags)? }
+            let place = CellPlace { col: next_col, own_row: NO_ROW, own_col: 0, from: at, to: s.at }
+            if read_address(s.data, text, cell) is .Some((row, col)) {
+                place.own_row = row
+                place.own_col = col
+                place.col = col
+            }
+            if place.col < next_col || place.col >= sheet_model.MAX_COLS { fail unreadable_cells("A row has cells out of order.") }
+            next_col = place.col + 1
+            parts.cells.push(place)
+        } else if s.close(row_tag) {
+            return parts
+        } else {
+            s.at = end_of_element(text, at, to)?
+            parts.rest.push(text[at..s.at])
+        }
+    }
+}
+
+/// The parts of the row at a place in the list. The row is taken apart for them if it isn't yet.
+fn OpenRows.parts_at(mut o: OpenRows, at: u64, tags: Tags) -> u64 fails { Error } {
+    let row = o.rows[at]
+    if row.parts == 0 {
+        let parts = RowParts.new(o.text, row.from, row.to, tags)?
+        o.parts.push(parts)
+        o.rows[at].parts = o.parts.len().to_u32()
+    }
+    o.rows[at].parts.to_u64() - 1
+}
+
+/// The place of a row in the list, which gets an empty one when it isn't there.
+fn OpenRows.make_row(mut o: OpenRows, number: u32) -> u64 {
+    let at = o.place(number)
+    if at < o.rows.len() && o.rows[at].number == number { return at }
+    o.parts.push(RowParts { attrs: "", cells: [], is_changed: true })
+    let row = OpenRow { number, own: number, gap: 0, from: 0, to: 0, parts: o.parts.len().to_u32() }
+    insert_item(mut o.rows, at, row)
+    at
+}
+
+/// Puts something in between. `at` is a place in the list or its end.
+fn insert_item<T>(mut list: Vec<T>, at: u64, move x: T) {
+    if at == list.len() {
+        list.push(x)
+        return
+    }
+    let done = try list.insert(at, x)
+    assert done.is_ok()
+}
+
+/// The place of a cell in its row, or where it belongs.
+fn RowParts.place(p: RowParts, col: u32) -> u64 {
+    let n = p.cells.len()
+    if n == 0 || p.cells[0].col >= col { return 0 }
+    let guess = (col - p.cells[0].col).to_u64()
+    if guess < n && p.cells[guess].col == col { return guess }
+    let (low, high) = (0u64, n)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if p.cells[middle].col < col { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn RowParts.find(p: RowParts, col: u32) -> Option<u64> {
+    let at = p.place(col)
+    if at < p.cells.len() && p.cells[at].col == col { .Some(at) } else { .None }
+}
+
+/// Puts a cell into the row whose parts are at `parts`. `row` is where the row is on the sheet.
+fn OpenRows.put_cell(mut o: OpenRows, parts: u64, row: u32, col: u32, cell: CellText, prefix: str) {
+    let out = std.bytes.Bytes.new()
+    cell.push(mut out, prefix, sheet_model.cell_name(row, col))
+    let from = o.text.len()
+    o.text.push(written(move out))
+    let place = CellPlace { col, own_row: row, own_col: col, from, to: o.text.len() }
+    let at = o.parts[parts].place(col)
+    if at < o.parts[parts].cells.len() && o.parts[parts].cells[at].col == col {
+        let old = o.parts[parts].cells[at]
+        o.waste += old.to - old.from
+        o.parts[parts].cells[at] = place
+        o.parts[parts].is_changed = true
+        return
+    }
+    insert_item(mut o.parts[parts].cells, at, place)
+    o.parts[parts].is_changed = true
+    o.parts[parts].has_other_cells = true
+}
+
+/// Writes all rows, `moved` rows further down than their numbers say.
+fn OpenRows.write(o: OpenRows, moved: i64, tags: Tags, mut out: std.bytes.Bytes) fails { Error } {
+    for row in o.rows {
+        let number = (row.number.to_i64() + moved).to_u32()
+        out.push_str(o.text[row.gap..row.from])
+        if row.parts == 0 || number == row.own && !o.parts[row.parts.to_u64() - 1].is_changed {
+            if number == row.own { out.push_str(o.text[row.from..row.to]) } else { let _ = push_moved_row(mut out, o.text, row.from, number, tags)? }
+            continue
+        }
+        o.push_row(mut out, row.parts.to_u64() - 1, number, tags)?
+    }
+    out.push_str(o.text[o.tail_from..o.tail_to])
+}
+
+/// Writes a row that was taken apart.
+fn OpenRows.push_row(o: OpenRows, mut out: std.bytes.Bytes, parts: u64, number: u32, tags: Tags) fails { Error } {
+    let own: view RowParts = o.parts[parts]
+    out.push_byte('<')
+    out.push_str(tags.row)
+    let attrs = with_attr(own.attrs, "r", .Some("${number + 1}"))
+    // A hint of the first and last column, which is wrong once cells were added or removed.
+    if own.has_other_cells { attrs = with_attr(attrs, "spans", .None) }
+    out.push_str(attrs)
+    if own.cells.is_empty() && own.rest.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte('>')
+    for cell in own.cells {
+        if cell.own_row == number && cell.own_col == cell.col {
+            out.push_str(o.text[cell.from..cell.to])
+        } else {
+            push_moved_cell(mut out, o.text, cell.from, cell.to, number, cell.col, tags)?
+        }
+    }
+    out.push_str(own.rest)
+    out.push_str("</")
+    out.push_str(tags.row)
+    out.push_byte('>')
+}
+
+/// Adds a cell from a text with another address.
+@inline
+fn push_moved_cell(mut out: std.bytes.Bytes, text: str, from: u64, to: u64, row: u32, col: u32, tags: Tags) fails { Error } {
+    let s = Scan.part(text, from, to)
+    if !s.open(tags.cell) { fail unreadable_cells("A cell does not start.") }
+    let name_end = s.at
+    let tag = read_tag(mut s)?
+    if tag.address_from == 0 {
+        out.push_bytes(s.data[from..name_end])
+        out.push_str(" r=\"")
+        push_address(mut out, row, col)
+        out.push_byte('"')
+        out.push_bytes(s.data[name_end..to])
+        return
+    }
+    out.push_bytes(s.data[from..tag.address_from])
+    push_address(mut out, row, col)
+    out.push_bytes(s.data[tag.address_to..to])
+}
+
+@inline
+fn push_address(mut out: std.bytes.Bytes, row: u32, col: u32) {
+    if col >= 702 { out.push_byte('A' + ((col - 702) / 676).to_u8()) }
+    if col >= 26 { out.push_byte('A' + ((col - 26) / 26 % 26).to_u8()) }
+    out.push_byte('A' + (col % 26).to_u8())
+    out.push_u64(row.to_u64() + 1)
+}
+
+/// Adds the row that starts at `from` with another number, and its cells with their new addresses. Gives the end of the row.
+fn push_moved_row(mut out: std.bytes.Bytes, text: str, from: u64, number: u32, tags: Tags) -> u64 fails { Error } {
+    let to = text.len()
+    let s = Scan.part(text, from, to)
+    let row_tag: [u8] = tags.row
+    let cell_tag: [u8] = tags.cell
+    if !s.open(row_tag) { fail unreadable_cells("A row does not start.") }
+    let tag = read_tag(mut s)?
+    out.push_bytes(s.data[from..tag.address_from])
+    out.push_u64(number.to_u64() + 1)
+    // What is before `copied` is written.
+    let copied = tag.address_to
+    let next_col: u32 = 0
+    if !tag.is_closed {
+        loop {
+            s.skip_space()
+            let at = s.at
+            if s.open(cell_tag) {
+                let name_end = s.at
+                let cell = read_tag(mut s)?
+                if !cell.is_closed { s.at = cell_end(text, at, cell.to, to, tags)? }
+                let col = next_col
+                if read_address(s.data, text, cell) is .Some((_, own)) { col = own }
+                next_col = col + 1
+                if cell.address_from == 0 {
+                    out.push_bytes(s.data[copied..name_end])
+                    out.push_str(" r=\"")
+                    push_address(mut out, number, col)
+                    out.push_byte('"')
+                    copied = name_end
+                } else {
+                    out.push_bytes(s.data[copied..cell.address_from])
+                    push_address(mut out, number, col)
+                    copied = cell.address_to
+                }
+            } else if s.close(row_tag) {
+                break
+            } else {
+                s.at = end_of_element(text, at, to)?
+            }
+        }
+    }
+    out.push_bytes(s.data[copied..s.at])
+    s.at
+}
+
+/// Adds rows, `moved` rows further down than their text says.
+fn push_moved_rows(mut out: std.bytes.Bytes, text: str, moved: i64, tags: Tags) fails { Error } {
+    let s = Scan.new(text)
+    let row_tag: [u8] = tags.row
+    let to = text.len()
+    loop {
+        let gap = s.at
+        s.skip_space()
+        let start = s.at
+        if start < to && !s.open(row_tag) {
+            s.at = end_of_element(text, start, to)?
+            out.push_str(text[gap..s.at])
+            continue
+        }
+        out.push_str(text[gap..start])
+        if start >= to { return }
+        let tag = read_tag(mut s)?
+        let own = row_of(s.data[tag.address_from..tag.address_to]) ?? fail unreadable_cells("A row has no number.")
+        s.at = push_moved_row(mut out, text, start, (own.to_i64() + moved).to_u32(), tags)?
+    }
+}

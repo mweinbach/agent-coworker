@@ -1,0 +1,158 @@
+/// Puts the rows of an area in another order, for sorting.
+namespace sheet_files
+
+/// Where the rows of a range go.
+@derive(Eq, Show)
+pub struct Order {
+    priv top: u32
+    /// The new row of each old one.
+    priv to: Vec<u32>
+}
+
+/// From the old rows in their new order. They start at `top` and each comes once.
+pub fn Order.new(top: u32, rows: [u32]) -> Order {
+    let to: Vec<u32> = Vec.filled(rows.len, top)
+    for i in 0..rows.len { to[(rows[i] - top).to_u64()] = top + i.to_u32() }
+    Order { top, to }
+}
+
+/// The new row of a row, which is the same outside the range.
+pub fn Order.place(o: Order, row: u32) -> u32 {
+    if row < o.top || (row - o.top).to_u64() >= o.to.len() { return row }
+    o.to[(row - o.top).to_u64()]
+}
+
+pub fn Order.moves(o: Order, row: u32) -> bool { o.place(row) != row }
+
+/// The rows that go somewhere else, from old to new.
+pub fn Order.moved(o: Order) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..o.to.len() {
+        let row = o.top + i.to_u32()
+        if o.to[i] != row { out.push((row, o.to[i])) }
+    }
+    out
+}
+
+/// The cells of a row on their way to another one.
+@derive(Copy)
+struct MovedRow { to: u32, from: u64, end: u64 }
+
+/// Moves the cells of an area to other rows. The rest of the rows stays. Formulas are as far from the cells that they name as
+/// before: `shift` gets their text and the number of rows that they moved.
+pub fn SheetText.reorder(mut s: SheetText, area: sheet_model.Area, order: Order, shift: |str, i64| -> str) fails { Error } {
+    s.must_be_loaded()?
+    if s.places.is_empty() { return }
+    let start = s.place_of(area.top)
+    let end = s.place_of(area.bottom) + 1
+    let (text, rows) = s.take_rows(start, end, area, order, shift)?
+    if rows.is_empty() && !order.moves_any() { return }
+    rows.sort_by { a, b => a.to.cmp(b.to) }
+    let next: u64 = 0
+    for at in start..end {
+        s.renumber(at)?
+        let was_open = s.blocks[s.places[at].block.to_u64()].held is .Open
+        let block = s.open_block(at)?
+        for i in s.blocks[block].rows.place(area.top)..s.blocks[block].rows.rows.len() {
+            let row = s.blocks[block].rows.rows[i].number
+            if row > area.bottom { break }
+            if order.moves(row) { s.blocks[block].rows.clear_cells(i, area, s.tags)? }
+        }
+        // Rows without a block of their own belong to the one before them.
+        let limit = if at + 1 < s.places.len() { s.places[at + 1].first(s.blocks[s.places[at + 1].block.to_u64()]) } else { std.u32.MAX }
+        while next < rows.len() && (rows[next].to < limit || at + 1 == end) {
+            s.blocks[block].rows.add_cells(rows[next].to, text[rows[next].from..rows[next].end].clone(), s.tags)?
+            next += 1
+        }
+        s.fit_ends(block)
+        if !was_open { s.close(block)? }
+    }
+}
+
+fn Order.moves_any(o: Order) -> bool {
+    for i in 0..o.to.len() { if o.to[i] != o.top + i.to_u32() { return true } }
+    false
+}
+
+/// The cells of an area whose rows move, each row as an element.
+fn SheetText.take_rows(
+    s: SheetText, start: u64, end: u64, area: sheet_model.Area, order: Order, shift: |str, i64| -> str,
+) -> (str, Vec<MovedRow>) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let rows: Vec<MovedRow> = []
+    for at in start..end {
+        let block = s.places[at].block.to_u64()
+        let own = OpenRows.new(s.block_text(block, 0)?, s.tags)?
+        for i in 0..own.rows.len() {
+            let row = (own.rows[i].number.to_i64() + s.places[at].moved).to_u32()
+            if row < area.top || row > area.bottom || !order.moves(row) { continue }
+            let to = order.place(row)
+            let parts = RowParts.new(own.text, own.rows[i].from, own.rows[i].to, s.tags)?
+            let from = out.len()
+            out.push_byte('<')
+            out.push_str(s.tags.row)
+            out.push_byte('>')
+            let is_empty = true
+            for cell in parts.cells {
+                if cell.col < area.left || cell.col > area.right { continue }
+                is_empty = false
+                if s.blocks[block].has_formulas && push_shifted(mut out, own.text, cell, to, row, shift, s)? { continue }
+                push_moved_cell(mut out, own.text, cell.from, cell.to, to, cell.col, s.tags)?
+            }
+            if is_empty {
+                out.truncate(from)
+                continue
+            }
+            out.push_str("</")
+            out.push_str(s.tags.row)
+            out.push_byte('>')
+            rows.push(MovedRow { to, from, end: out.len() })
+        }
+    }
+    (written(move out), rows)
+}
+
+/// Adds a cell with a formula, which moves. False for a cell without one.
+fn push_shifted(
+    mut out: std.bytes.Bytes, text: str, place: CellPlace, to: u32, from: u32, shift: |str, i64| -> str, s: SheetText,
+) -> bool fails { Error } {
+    let bytes: [u8] = text
+    if std.bytes.find(bytes, place.from, place.to, "<${s.tags.formula}") == place.to { return false }
+    let cell = CellText.parse(text[place.from..place.to].clone())?
+    let .Some(formula) = cell.formula else { return false }
+    if sheet_model.trim(formula.text).is_empty() { return false }
+    formula.text = shift(formula.text, to.to_i64() - from.to_i64())
+    cell.formula = .Some(formula)
+    cell.push(mut out, s.prefix, sheet_model.cell_name(to, place.col))
+    true
+}
+
+/// Takes the cells of an area out of a row.
+fn OpenRows.clear_cells(mut o: OpenRows, at: u64, area: sheet_model.Area, tags: Tags) fails { Error } {
+    let parts = o.parts_at(at, tags)?
+    let left = o.parts[parts].place(area.left)
+    let right = o.parts[parts].place(area.right + 1)
+    if left == right { return }
+    let cells = o.parts[parts].cells.slice(0, left)
+    for i in right..o.parts[parts].cells.len() { cells.push(o.parts[parts].cells[i]) }
+    o.parts[parts].cells = cells
+    o.parts[parts].is_changed = true
+    o.parts[parts].has_other_cells = true
+}
+
+/// Puts the cells of the row element `text` into a row where nothing is at their columns.
+fn OpenRows.add_cells(mut o: OpenRows, row: u32, text: str, tags: Tags) fails { Error } {
+    let own = RowParts.new(text, 0, text.len(), tags)?
+    let base = o.text.len()
+    o.text.push(text)
+    let parts = o.parts_at(o.make_row(row), tags)?
+    let place = o.parts[parts].place(if own.cells.is_empty() { 0 } else { own.cells[0].col })
+    let cells = o.parts[parts].cells.slice(0, place)
+    for cell in own.cells {
+        cells.push(CellPlace { col: cell.col, own_row: cell.own_row, own_col: cell.own_col, from: base + cell.from, to: base + cell.to })
+    }
+    for i in place..o.parts[parts].cells.len() { cells.push(o.parts[parts].cells[i]) }
+    o.parts[parts].cells = cells
+    o.parts[parts].is_changed = true
+    o.parts[parts].has_other_cells = true
+}

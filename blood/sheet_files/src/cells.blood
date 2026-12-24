@@ -1,0 +1,711 @@
+/// Turns the rows of a sheet as text into cells of the model.
+///
+/// Nearly all cells look the same, and a sheet can have millions, so those are read right from the text. A cell with anything
+/// unusual becomes a small tree.
+namespace sheet_files
+
+/// Shared formulas are short in the file and long once each cell has its own.
+const MAX_SHARED_FORMULA_BYTES: u64 = 256 << 20
+/// Runs of rich text that are copied into the sheets of a workbook.
+const MAX_COPIED_RUNS: u64 = 10_000_000
+/// How the rows of a sheet are kept. Tests use small sizes, where every change meets the ends of blocks.
+@derive(Copy)
+struct BlockSizes {
+    /// How much text goes into a block. Larger blocks pack better, and smaller ones make a change to one cell faster.
+    block: u64 = 262_144
+    /// Memory for rows that are taken apart, and after how many blocks that is looked at.
+    open: u64 = 268_435_456
+    opened: u64 = 64
+    /// Memory for text that changed and is not packed.
+    plain: u64 = 536_870_912
+}
+
+/// The names of the tags in the rows of a sheet, with the prefix that the sheet uses.
+struct Tags { row: str, cell: str, value: str, formula: str, item: str, text: str }
+
+fn Tags.new(prefix: str) -> Tags {
+    Tags { row: "${prefix}row", cell: "${prefix}c", value: "${prefix}v", formula: "${prefix}f", item: "${prefix}is", text: "${prefix}t" }
+}
+
+/// What the cells of a sheet refer to.
+@derive(Copy)
+struct Context {
+    strings: view SharedStrings
+    styles: view sheet_parts.StyleSheet
+    tables: [sheet_model.Table]
+    date1904: bool
+}
+
+/// Rows that follow each other in a text.
+@derive(Copy, Eq, Show)
+struct Stretch {
+    from: u64
+    to: u64
+    first: u32
+    last: u32
+    has_formulas: bool = false
+    /// Whether a formula has settings of its own, such as those of an array.
+    has_marks: bool = false
+    bounds: Bounds = Bounds {}
+}
+
+/// The smallest area with all cells. Without a cell its left side is right of the other.
+@derive(Copy, Eq, Show)
+struct Bounds {
+    top: u32 = std.u32.MAX
+    left: u32 = std.u32.MAX
+    bottom: u32 = 0
+    right: u32 = 0
+}
+
+/// Adds the first and last cell of a row that is below all rows before.
+@inline
+fn Bounds.add(mut b: Bounds, row: u32, first: u32, last: u32) {
+    if b.top > row { b.top = row }
+    if b.bottom < row { b.bottom = row }
+    if b.left > first { b.left = first }
+    if b.right < last { b.right = last }
+}
+
+/// A formula that other cells share.
+struct Master { row: u32, col: u32, text: str, times: u32 }
+
+@derive(Copy)
+struct Follower { row: u32, col: u32, master: u32, is_done: bool }
+
+/// Collects rows with what their formulas need from elsewhere.
+struct CellReader {
+    sizes: BlockSizes = BlockSizes {}
+    rows: sheet_model.Rows
+    stretches: Vec<Stretch> = []
+    /// Where the rows start in the text.
+    start: u64 = 0
+    masters: Vec<Master> = []
+    /// By the id in the file.
+    ids: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    /// The same for ids that are small numbers, plus one.
+    small_ids: Vec<u32> = []
+    followers: Vec<Follower> = []
+    shared_bytes: u64 = 0
+    /// For each shared text its number in the rows, with the number of the reading, so that this list serves all sheets.
+    known: Vec<u64> = []
+    reading: u32 = 0
+    known_extras: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    copied_runs: u64 = 0
+    /// Cells that can still be read.
+    left: u64
+    is_cut: bool = false
+    /// Whether a row has no number that can be used.
+    lacks_numbers: bool = false
+    scratch: str = ""
+}
+
+fn CellReader.new(left: u64) -> CellReader { CellReader { rows: sheet_model.Rows {}, left } }
+
+/// How the reading of rows ended.
+@derive(Copy, Eq, Show)
+enum ReadEnd {
+    Done
+    /// The rows or cells are not one after the other, or have other names. They have to be put in order first.
+    Unordered
+}
+
+fn unreadable_cells(why: str) -> Error { error("The sheet's cells cannot be read. $why") }
+
+fn unreadable(e: office_files.Error) -> Error { unreadable_cells(e.message) }
+
+/// Where a formula stands in its text: without white space at the ends and equals signs before it.
+fn formula_span(text: str) -> (u64, u64) {
+    let from = text.len() - sheet_model.trim_start(text).len()
+    let to = std.num.max(sheet_model.trim_end(text).len(), from)
+    let b: [u8] = text
+    while from < to && b[from] == '=' { from += 1 }
+    (from, to)
+}
+
+/// Reads the rows in `text[from..to]`.
+fn CellReader.read(mut r: CellReader, text: str, from: u64, to: u64, tags: Tags, about: Context) -> ReadEnd fails { Error } {
+    let b: [u8] = text
+    let s = Scan.part(b, from, to)
+    r.start = from
+    let next_row: u32 = 0
+    let usual_cells: u64 = 0
+    let row_tag: [u8] = tags.row
+    let cell_tag: [u8] = tags.cell
+    loop {
+        s.skip_space()
+        if s.at >= to {
+            r.end_stretch(to)
+            return .Done
+        }
+        let start = s.at
+        if !s.open(row_tag) {
+            // Comments and the like can stand between rows.
+            if start + 1 < to && b[start] == '<' && (b[start + 1] == '!' || b[start + 1] == '?') {
+                let x = office_files.XmlReader.from_place(text, start)
+                let _ = x.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+                s.at = std.num.min(x.to, to)
+                continue
+            }
+            return .Unordered
+        }
+        let row = sheet_model.Row {}
+        let style: Option<u32> = .None
+        let has_style = false
+        let number: Option<u32> = .None
+        let is_closed = false
+        loop {
+            match s.attribute() {
+                .Attribute => {
+                    if s.is_key(b"r") {
+                        number = row_of(s.value())
+                    } else if s.is_key(b"s") {
+                        style = match count_of(s.value()) { .Some(n) => .Some(low_bits(n)), .None => .None }
+                    } else if s.is_key(b"customFormat") {
+                        has_style = is_true(s.value())
+                    } else {
+                        set_row_attribute(mut row, text[s.key_from..s.key_to], text[s.from..s.value_to])
+                    }
+                }
+                .End => break
+                .Closed => {
+                    is_closed = true
+                    break
+                }
+                .Odd => return .Unordered
+            }
+        }
+        if has_style { row.style = style }
+        if number.is_none() {
+            r.lacks_numbers = true
+            if next_row >= sheet_model.MAX_ROWS { fail unreadable_cells("It has too many rows.") }
+        }
+        let index = number ?? next_row
+        if index < next_row { return .Unordered }
+        next_row = index + 1
+        r.start_row(start, index)
+        if !is_closed {
+            // Rows of one sheet mostly have the same number of cells.
+            row.cells.reserve(usual_cells)
+            let next_col: u32 = 0
+            loop {
+                s.skip_space()
+                let at = s.at
+                if s.open(cell_tag) {
+                    let (cell, is_known) = r.read_cell(mut s, text, at, index, next_col, tags, about)?
+                    if !is_known { return .Unordered }
+                    next_col = cell.column() + 1
+                    if r.left == 0 {
+                        r.is_cut = true
+                        break
+                    }
+                    r.left -= 1
+                    row.cells.push(cell)
+                } else if s.close(row_tag) {
+                    break
+                } else {
+                    if at >= to { return .Unordered }
+                    // What follows the cells, such as extensions.
+                    let x = office_files.XmlReader.from_place(text, at)
+                    let event = x.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+                    if event == .End || (event == .Start || event == .Empty) && x.local() == "c" { return .Unordered }
+                    x.skip() catch { office_files.Error { message } => fail unreadable_cells(message) }
+                    if x.to > to { return .Unordered }
+                    s.at = x.to
+                }
+            }
+            usual_cells = row.cells.len()
+            if usual_cells > 0 {
+                r.stretches[r.stretches.len() - 1].bounds.add(index, row.cells[0].column(), row.cells[usual_cells - 1].column())
+            }
+        }
+        r.rows.put_row(index, row)
+        r.end_stretch(s.at)
+        if r.is_cut { return .Done }
+    }
+}
+
+/// Adds a row to the last stretch, or starts a new one with it.
+@inline
+fn CellReader.start_row(mut r: CellReader, at: u64, row: u32) {
+    let n = r.stretches.len()
+    if n == 0 || at - r.stretches[n - 1].from >= r.sizes.block {
+        // What stands between two rows belongs to the first one.
+        r.end_stretch(at)
+        r.stretches.push(Stretch { from: if n == 0 { r.start } else { at }, to: at, first: row, last: row })
+    } else {
+        r.stretches[n - 1].last = row
+    }
+}
+
+@inline
+fn CellReader.end_stretch(mut r: CellReader, to: u64) {
+    if !r.stretches.is_empty() { r.stretches[r.stretches.len() - 1].to = to }
+}
+
+/// The attributes of a row that matter, without its number and its style.
+fn set_row_attribute(mut row: sheet_model.Row, name: str, value: str) {
+    match name {
+        "ht" => {
+            row.height = match office_files.number_of(value) { .Some(points) => .Some(row_height(points)), .None => .None }
+        }
+        "customHeight" => row.custom_height = is_true(value)
+        "hidden" => row.hidden = is_true(value)
+        "collapsed" => row.collapsed = is_true(value)
+        "outlineLevel" => {
+            row.level = match count_of(value) { .Some(n) if n <= 255 => std.num.min(n, 7).to_u8(), _ => 0 }
+        }
+        _ => {}
+    }
+}
+
+/// Points as they can be the height of a row. Files are read with the precision that the app keeps.
+fn row_height(points: f64) -> f64 { std.f64.clamp(points, 0.0, 409.5) }
+
+/// Reads one cell, whose tag starts at `start`. False when it doesn't come after the ones before it.
+@inline
+fn CellReader.read_cell(
+    mut r: CellReader, mut s: Scan, text: str, start: u64, row: u32, next_col: u32, tags: Tags, about: Context,
+) -> (sheet_model.Cell, bool) fails { Error } {
+    let b: [u8] = text
+    let col: Option<u32> = .None
+    let style: u32 = 0
+    let (kind_from, kind_to) = (0u64, 0u64)
+    let is_plain = true
+    let is_closed = false
+    loop {
+        match s.attribute() {
+            .Attribute => {
+                if s.key_to - s.key_from == 1 {
+                    let key = b[s.key_from]
+                    if key == 'r' {
+                        col = col_of(s.value())
+                        if col.is_none() && sheet_model.Area.parse(office_files.unescape(text[s.from..s.value_to])) is .Some(area) {
+                            col = .Some(area.left)
+                        }
+                    } else if key == 's' {
+                        style = low_bits(count_of(s.value()) ?? 0)
+                    } else if key == 't' {
+                        kind_from = s.from
+                        kind_to = s.value_to
+                    }
+                } else if s.is_key(b"cm") {
+                    // Only the tree knows what this is for.
+                    is_plain = false
+                }
+            }
+            .End => break
+            .Closed => {
+                is_closed = true
+                break
+            }
+            .Odd => {
+                is_plain = false
+                break
+            }
+        }
+    }
+    let at = col ?? next_col
+    if at < next_col { return (sheet_model.Cell {}, false) }
+    if at >= sheet_model.MAX_COLS { fail unreadable_cells("A row has too many cells.") }
+    let cell = sheet_model.Cell { col: at.to_u16(), style }
+    if is_plain && is_closed { return (cell, true) }
+    if is_plain && r.plain_cell(mut s, text, b[kind_from..kind_to], row, tags, about, mut cell) { return (cell, true) }
+    // The tree reads the whole cell once more.
+    let x = office_files.XmlReader.from_place(text, start)
+    let event = x.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+    if event == .Start { x.skip() catch { office_files.Error { message } => fail unreadable_cells(message) } }
+    if x.to > s.to { fail unreadable_cells("A cell does not end.") }
+    s.at = x.to
+    let tree = office_files.Xml.parse(text[start..x.to].clone(), .Sheet) catch {
+        office_files.Error { message } => fail unreadable_cells(message)
+    }
+    let made = sheet_model.Cell { col: at.to_u16() }
+    r.read_tree(tree, row, about, mut made)
+    (made, true)
+}
+
+/// Reads what is in a cell when that is at most one plain formula and one value.
+@inline
+fn CellReader.plain_cell(
+    mut r: CellReader, mut s: Scan, text: str, kind: [u8], row: u32, tags: Tags, about: Context, mut cell: sheet_model.Cell,
+) -> bool {
+    let b: [u8] = text
+    s.skip_space()
+    let has_formula = false
+    let (formula_from, formula_to) = (0u64, 0u64)
+    let (id_from, id_to) = (0u64, 0u64)
+    let is_shared = false
+    if s.open(tags.formula) {
+        let is_closed = false
+        let has_id = false
+        loop {
+            match s.attribute() {
+                .Attribute => {
+                    if s.is_key(b"t") {
+                        if !s.is_value(b"shared") { return false }
+                        is_shared = true
+                    } else if s.is_key(b"si") {
+                        has_id = true
+                        id_from = s.from
+                        id_to = s.value_to
+                    } else if !s.is_key(b"ref") {
+                        return false
+                    }
+                }
+                .End => break
+                .Closed => {
+                    is_closed = true
+                    break
+                }
+                .Odd => return false
+            }
+        }
+        if is_shared != has_id { return false }
+        for i in id_from..id_to { if b[i] == '&' { return false } }
+        if !is_closed {
+            if !s.text_of(tags.formula) { return false }
+            formula_from = s.from
+            formula_to = s.value_to
+        }
+        has_formula = true
+        s.skip_space()
+    }
+    let has_value = false
+    let (from, to) = (0u64, 0u64)
+    let is_inline = std.bytes.eq(kind, b"inlineStr")
+    if s.open(tags.value) {
+        if is_inline { return false }
+        let is_closed = s.skip_attributes() ?? return false
+        if !is_closed {
+            if !s.text_of(tags.value) { return false }
+            from = s.from
+            to = s.value_to
+        }
+        has_value = true
+        s.skip_space()
+    } else if is_inline && s.open(tags.item) {
+        let is_closed = s.skip_attributes() ?? return false
+        if is_closed || !s.plain_item(tags.item, tags.text) { return false }
+        from = s.from
+        to = s.value_to
+        has_value = true
+        s.skip_space()
+    }
+    if !s.close(tags.cell) { return false }
+    if is_inline {
+        if has_value { r.set_text(mut cell, text[from..to]) }
+    } else if has_value || has_formula {
+        r.set_value(mut cell, kind, text[from..to], Holds { value: has_value, formula: has_formula }, about)
+    }
+    if has_formula {
+        let last = r.stretches.len() - 1
+        r.stretches[last].has_formulas = true
+        let raw = text[formula_from..formula_to]
+        if is_shared {
+            r.stretches[last].has_marks = true
+            r.shared_formula(mut cell, row, text[id_from..id_to], raw, about)
+        } else if is_literal_formula(b[formula_from..formula_to]) {
+            r.set_formula(mut cell, row, raw, about)
+        } else {
+            let own = office_files.plain_text(raw)
+            r.set_formula(mut cell, row, own, about)
+        }
+    }
+    true
+}
+
+@inline
+fn is_literal_formula(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] == '&' || b[i] == '\r' { return false } }
+    true
+}
+
+/// Puts text as it stands between tags into a cell.
+@inline
+fn CellReader.set_text(mut r: CellReader, mut cell: sheet_model.Cell, raw: str) {
+    if is_literal(raw) {
+        cell.set_text(r.rows.add_text(raw))
+    } else {
+        let own = plain_of(raw)
+        cell.set_text(r.rows.add_text(own))
+    }
+}
+
+/// Which elements a cell has inside.
+@derive(Copy)
+struct Holds { value: bool, formula: bool }
+
+/// Reads a value. `raw` is as it stands between tags, and empty when there is none.
+@inline
+fn CellReader.set_value(
+    mut r: CellReader, mut cell: sheet_model.Cell, kind: [u8], raw: str, holds: Holds, about: Context,
+) {
+    let b: [u8] = raw
+    if kind.len == 1 && kind[0] == 's' {
+        if holds.value && count_of(b) is .Some(index) { r.set_shared(mut cell, index, about) }
+        return
+    }
+    if kind.len == 0 || (kind.len == 1 && kind[0] == 'n') {
+        if holds.value { if quick_number(b) is .Some(number) { cell.set_number(number) } else { r.set_odd_number(mut cell, raw) } }
+        return
+    }
+    if std.bytes.eq(kind, b"str") {
+        if holds.value { r.set_text(mut cell, raw) } else if holds.formula { cell.set_text(0) }
+        return
+    }
+    if !holds.value { return }
+    if kind.len == 1 && kind[0] == 'b' {
+        let value = trimmed(b)
+        cell.set_bool(std.bytes.eq(value, b"1") || std.bytes.eq(value, b"true"))
+    } else if kind.len == 1 && kind[0] == 'e' {
+        let own = office_files.plain_text(raw)
+        match sheet_model.ErrorKind.parse(sheet_model.trim(own)) {
+            .Some(e) => cell.set_error(e)
+            .None => cell.set_text(r.rows.add_text(own))
+        }
+    } else if kind.len == 1 && kind[0] == 'd' {
+        let own = office_files.plain_text(raw)
+        let text = sheet_model.trim(own)
+        let end = text.len()
+        while end > 0 && text.byte(end - 1) == 'Z' { end -= 1 }
+        match sheet_model.parse_date_time(text[..end], about.date1904) {
+            .Some(typed) => cell.set_number(typed.value)
+            .None => cell.set_text(r.rows.add_text(own))
+        }
+    } else {
+        r.set_odd_number(mut cell, raw)
+    }
+}
+
+/// A number that is written as most are, exactly. Up to 15 digits and a power of ten below 1e22 are both exact as floats, so
+/// one division rounds as the full way would.
+@inline
+fn quick_number(b: [u8]) -> Option<f64> {
+    if b.len == 0 || b.len > 17 { return .None }
+    let at: u64 = 0
+    let is_negative = b[0] == '-'
+    if is_negative { at = 1 }
+    let n: u64 = 0
+    let digits: u64 = 0
+    let decimals: u64 = 0
+    let has_point = false
+    while at < b.len {
+        let c = b[at]
+        if c >= '0' && c <= '9' {
+            n = n * 10 + (c - '0').to_u64()
+            digits += 1
+            if has_point { decimals += 1 }
+        } else if c == '.' && !has_point {
+            has_point = true
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    if digits == 0 || digits > 15 { return .None }
+    let value = n.to_f64()
+    if decimals > 0 { value = value / POWERS[decimals] }
+    .Some(if is_negative { -value } else { value })
+}
+
+const POWERS: [f64; 16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+fn CellReader.set_odd_number(mut r: CellReader, mut cell: sheet_model.Cell, raw: str) {
+    let own = office_files.plain_text(raw)
+    let text = sheet_model.trim(own)
+    if text.is_empty() { return }
+    if office_files.number_of(text) is .Some(number) { cell.set_number(number) } else { cell.set_text(r.rows.add_text(text)) }
+}
+
+/// Puts a shared text into a cell.
+@inline
+fn CellReader.set_shared(mut r: CellReader, mut cell: sheet_model.Cell, index: u64, about: Context) {
+    if index >= about.strings.len() { return }
+    let known = r.known[index]
+    if known >> 32 == r.reading.to_u64() {
+        cell.set_text(low_bits(known))
+    } else {
+        let id = r.rows.add_text(about.strings.get(index) ?? "")
+        r.known[index] = r.reading.to_u64() << 32 | id.to_u64()
+        cell.set_text(id)
+    }
+    if about.strings.rich.is_empty() { return }
+    let .Some(runs) = about.strings.runs(index) else { return }
+    if r.known_extras.get_cloned(index) is .Some(id) {
+        cell.extra_id = id
+        return
+    }
+    r.copied_runs += runs.len()
+    if r.copied_runs > MAX_COPIED_RUNS { return }
+    cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: runs.to_owned() })
+    r.known_extras.insert(index, cell.extra_id)
+}
+
+/// Puts a formula from the file into a cell.
+fn CellReader.set_formula(mut r: CellReader, mut cell: sheet_model.Cell, row: u32, raw: str, about: Context) {
+    let (from, to) = formula_span(raw)
+    if from == to { return }
+    let text = raw[from..to]
+    if is_same_in_file(text) {
+        r.put_formula(mut cell, row, text, about)
+    } else {
+        let own = text.clone()
+        let shown = sheet_formulas.from_file(own)
+        r.put_formula(mut cell, row, shown, about)
+    }
+}
+
+/// Whether the app shows a formula as the file has it, which is so for nearly all.
+@inline
+fn is_same_in_file(text: str) -> bool { !text.contains("_xl") && !text.contains("[#This Row]") }
+
+/// Puts a formula as the app shows it into a cell. Inside of a table it leaves out the name of the table when it means its
+/// own row, as in `[@Price]`.
+fn CellReader.put_formula(mut r: CellReader, mut cell: sheet_model.Cell, row: u32, text: str, about: Context) {
+    if about.tables.len == 0 || !text.contains("[@") {
+        cell.formula_id = r.rows.add_text(text)
+        return
+    }
+    let own = "$text"
+    for table in about.tables {
+        if table.area.contains(row, cell.column()) && own.contains("[@") { own = sheet_formulas.inside_table(own, table.name) }
+    }
+    cell.formula_id = r.rows.add_text(own)
+}
+
+/// The place of an id of shared formulas in the list of masters, which gets an empty one for a new id.
+fn CellReader.master_of(mut r: CellReader, id: str) -> u32 {
+    let b: [u8] = id
+    let number: u64 = 0
+    let is_small = b.len > 0 && b.len < 6 && (b.len == 1 || b[0] != '0')
+    for i in 0..b.len {
+        if !is_small || !is_digit(b[i]) {
+            is_small = false
+            break
+        }
+        number = number * 10 + (b[i] - '0').to_u64()
+    }
+    if is_small {
+        r.small_ids.reserve(number + 1 - std.num.min(number, r.small_ids.len()))
+        while r.small_ids.len() <= number { r.small_ids.push(0) }
+        if r.small_ids[number] != 0 { return r.small_ids[number] - 1 }
+        r.small_ids[number] = r.masters.len().to_u32() + 1
+    } else {
+        if r.ids.get_cloned(id) is .Some(at) { return at }
+        r.ids.insert("$id", r.masters.len().to_u32())
+    }
+    r.masters.push(Master { row: 0, col: 0, text: "", times: 0 })
+    r.masters.len().to_u32() - 1
+}
+
+/// A formula that names a shared one. With text of its own it is the one that others follow.
+fn CellReader.shared_formula(mut r: CellReader, mut cell: sheet_model.Cell, row: u32, id: str, raw: str, about: Context) {
+    let at = r.master_of(id)
+    let place = at.to_u64()
+    let plain = office_files.plain_text(raw)
+    let (from, to) = formula_span(plain)
+    if from < to {
+        let own = sheet_formulas.from_file(plain[from..to].clone())
+        r.put_formula(mut cell, row, own, about)
+        let times = r.masters[place].times + 1
+        r.masters[place] = Master { row, col: cell.column(), text: own, times }
+        return
+    }
+    let is_done = r.masters[place].times == 1 && r.follow(mut cell, row, place, about)
+    r.followers.push(Follower { row, col: cell.column(), master: at, is_done })
+}
+
+/// Gives a cell its own copy of a shared formula, unless there are too many already.
+fn CellReader.follow(mut r: CellReader, mut cell: sheet_model.Cell, row: u32, place: u64, about: Context) -> bool {
+    if r.shared_bytes > MAX_SHARED_FORMULA_BYTES { return false }
+    let shown = std.mem.take(mut r.scratch)
+    let size = r.masters[place].text.len()
+    r.shared_bytes += size
+    let rows = row.to_i64() - r.masters[place].row.to_i64()
+    let cols = cell.column().to_i64() - r.masters[place].col.to_i64()
+    if !sheet_formulas.copy_shift_into(mut shown, r.masters[place].text, rows, cols) {
+        shown.clear()
+        shown.push(r.masters[place].text)
+    }
+    r.put_formula(mut cell, row, shown, about)
+    r.scratch = shown
+    true
+}
+
+/// Completes the formulas that came before the one they share, or whose shared one came twice. The last one counts.
+fn CellReader.finish_shared(mut r: CellReader, about: Context) {
+    let followers = std.mem.take(mut r.followers)
+    for f in followers {
+        let place = f.master.to_u64()
+        if r.masters[place].times == 0 || (f.is_done && r.masters[place].times == 1) { continue }
+        let .Some(cell) = r.rows.cell(f.row, f.col) else { continue }
+        cell.formula_id = 0
+        if r.follow(mut cell, f.row, place, about) { r.rows.edit_row(f.row) { mut row => row.put(cell) } }
+    }
+}
+
+fn CellReader.has_too_many_formulas(r: CellReader) -> bool { r.shared_bytes > MAX_SHARED_FORMULA_BYTES }
+
+/// Reads a cell from its tree.
+fn CellReader.read_tree(mut r: CellReader, x: office_files.Xml, row: u32, about: Context, mut cell: sheet_model.Cell) {
+    let e = x.root()
+    cell.style = low_bits(x.whole(e, "s") ?? 0)
+    let kind = x.attr(e, "t") ?? ""
+    let formula = x.child(e, "f")
+    if kind == "inlineStr" {
+        if x.child(e, "is") is .Some(item) {
+            let own = read_text_item(x, item, about.styles)
+            cell.set_text(r.rows.add_text(own.text))
+            if !own.runs.is_empty() { cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: own.runs }) }
+        }
+    } else {
+        let raw = ""
+        let value = x.child(e, "v")
+        // The value is written once more as it would stand between tags.
+        if value is .Some(v) { raw = office_files.escape(x.text(v), .Sheet) }
+        r.set_value(mut cell, kind, raw, Holds { value: value.is_some(), formula: formula.is_some() }, about)
+    }
+    let .Some(f) = formula else { return }
+    let last = r.stretches.len() - 1
+    r.stretches[last].has_formulas = true
+    if !x.attrs(f).is_empty() { r.stretches[last].has_marks = true }
+    let text = x.text(f)
+    match (x.attr(f, "t") ?? "") {
+        "shared" => {
+            let raw = office_files.escape(text, .Sheet)
+            r.shared_formula(mut cell, row, x.attr(f, "si") ?? "", raw, about)
+            return
+        }
+        "array" => {
+            let extra = r.extra_of(cell)
+            let own = sheet_model.Area.cell(row, cell.column())
+            let area = sheet_model.Area.parse(x.attr(f, "ref") ?? "") ?? own
+            extra.array = .Some(if area.contains(row, cell.column()) { area } else { own })
+            extra.spills = x.has_attr(e, "cm")
+            cell.extra_id = r.rows.add_extra(extra)
+        }
+        "dataTable" => {
+            let first = x.attr(f, "r1") ?? ""
+            let made = if office_files.flag_of(x.attr(f, "dt2D") ?? "") ?? false {
+                "TABLE($first,${x.attr(f, "r2") ?? ""})"
+            } else if office_files.flag_of(x.attr(f, "dtr") ?? "") ?? false {
+                "TABLE($first,)"
+            } else {
+                "TABLE(,$first)"
+            }
+            cell.formula_id = r.rows.add_text(made)
+            return
+        }
+        _ => {}
+    }
+    r.set_formula(mut cell, row, text, about)
+}
+
+/// A copy of what is rare about a cell, to add to it.
+fn CellReader.extra_of(mut r: CellReader, cell: sheet_model.Cell) -> sheet_model.CellExtra {
+    let .Some(extra) = r.rows.extra(cell) else { return sheet_model.CellExtra {} }
+    r.copied_runs += extra.rich.len()
+    if r.copied_runs > MAX_COPIED_RUNS { return sheet_model.CellExtra { array: extra.array, spills: extra.spills } }
+    extra.to_owned()
+}

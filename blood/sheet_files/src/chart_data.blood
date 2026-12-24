@@ -1,0 +1,295 @@
+/// Which cells a chart shows, found in a block of cells with its labels and names.
+namespace sheet_files
+
+/// How many cells are looked at to find where a block of cells ends. Only sheets that are made for it have so many.
+const MAX_LOOKS: u64 = 100_000_000
+
+const MAX_CHART_LINES: u64 = 256
+const MAX_CHART_LENGTH: u32 = 100_000
+
+@derive(Copy, Eq)
+enum CellContent { Empty, Text, Date, Number }
+
+/// What is known about how a chart shows its cells.
+@derive(Copy, Eq, Show)
+pub struct ChartShape {
+    pub is_scatter: bool = false
+    /// Whether each series is a column. The longer side runs along the chart when nothing is said, as in Excel.
+    pub in_columns: Option<bool> = .None
+}
+
+/// Cells of a sheet, and the sheet's place in the workbook.
+@derive(Eq, Show)
+pub struct ChartBlocks { pub sheet: u32, pub areas: Vec<sheet_model.Area> }
+
+/// Splits `Data!A1:B7, D1:D7` at its commas. Parts without a sheet are on the one before.
+pub fn range_parts(ranges: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_quoted = false
+    let from: u64 = 0
+    for at in 0..=ranges.len() {
+        let is_end = at == ranges.len()
+        if !is_end {
+            let b = ranges.byte(at)
+            if b == '\'' { is_quoted = !is_quoted }
+            if b != ',' || is_quoted { continue }
+        }
+        let part = sheet_model.trim(ranges[from..at].clone())
+        if !part.is_empty() { out.push("$part") }
+        from = at + 1
+    }
+    out
+}
+
+/// Looks at the cells beside a block, and remembers which of them are empty.
+@derive(Copy)
+struct BlockSide { line: Option<u32> = .None, first: u32 = 0, last: u32 = 0 }
+
+/// Whether something is in this row or column between two cells.
+fn BlockSide.has(mut s: BlockSide, sheet: sheet_model.Sheet, line: u32, from: u32, to: u32, is_col: bool, mut looks: u64) -> bool {
+    if s.line != .Some(line) { s = BlockSide { line: .Some(line), first: from, last: from } }
+    let at = from
+    while at <= to {
+        // What is known to be empty: from `first` up to `last`.
+        if at >= s.first && at < s.last {
+            at = s.last
+            continue
+        }
+        if looks == MAX_LOOKS { return false }
+        looks += 1
+        let cell = if is_col { sheet.cell(at, line) } else { sheet.cell(line, at) }
+        if cell is .Some(own) { if own.kind != .Empty { return true } }
+        at += 1
+    }
+    s.first = from
+    s.last = to + 1
+    false
+}
+
+/// The filled cells around one cell.
+pub fn block_around(sheet: sheet_model.Sheet, row: u32, col: u32) -> sheet_model.Area {
+    let area = sheet_model.Area.cell(row, col)
+    let .Some(used) = sheet.used_area() else { return area }
+    let looks: u64 = 0
+    let above = BlockSide {}
+    let below = BlockSide {}
+    let before = BlockSide {}
+    let after = BlockSide {}
+    loop {
+        // One step out on every side, as long as something is there.
+        let wide = sheet_model.Area {
+            top: if area.top > 0 { area.top - 1 } else { 0 }
+            left: if area.left > 0 { area.left - 1 } else { 0 }
+            bottom: std.num.min(area.bottom + 1, std.num.max(used.bottom, area.bottom))
+            right: std.num.min(area.right + 1, std.num.max(used.right, area.right))
+        }
+        let next = area
+        if wide.top != area.top && above.has(sheet, wide.top, wide.left, wide.right, false, mut looks) { next.top = wide.top }
+        if wide.left != area.left && before.has(sheet, wide.left, wide.top, wide.bottom, true, mut looks) { next.left = wide.left }
+        if wide.bottom != area.bottom && below.has(sheet, wide.bottom, wide.left, wide.right, false, mut looks) { next.bottom = wide.bottom }
+        if wide.right != area.right && after.has(sheet, wide.right, wide.top, wide.bottom, true, mut looks) { next.right = wide.right }
+        if next == area { return area }
+        area = next
+    }
+}
+
+/// The cells of a chart's block by line, which is a column with the values of one series, or a row.
+@derive(Copy)
+struct ChartLines { is_down: bool, start: u32, end: u32 }
+
+fn ChartLines.place(c: ChartLines, line: u32, at: u32) -> (u32, u32) { if c.is_down { (at, line) } else { (line, at) } }
+
+fn ChartLines.along(c: ChartLines, line: u32, from: u32) -> sheet_model.Area {
+    let (top, left) = c.place(line, from)
+    let (bottom, right) = c.place(line, c.end)
+    sheet_model.Area.new(top, left, bottom, right)
+}
+
+fn ChartLines.look(c: ChartLines, book: sheet_model.Workbook, sheet: sheet_model.Sheet, mut formats: sheet_model.FormatCache, line: u32, at: u32) -> CellContent {
+    let (row, col) = c.place(line, at)
+    let .Some(cell) = sheet.cell(row, col) else { return .Empty }
+    match cell.kind {
+        .Empty => .Empty
+        .Text => if is_blank_text(sheet.rows.text(cell)) { .Empty } else { .Text }
+        .Number => {
+            let format = formats.place(book.style(cell.style).number_format)
+            if formats.at(format).is_date() { .Date } else { .Number }
+        }
+        _ => .Number
+    }
+}
+
+fn is_blank_text(text: str) -> bool { sheet_model.trim(text).is_empty() }
+
+/// Finds the labels, names, and values in blocks of cells that lie side by side or one below the other.
+pub fn read_block(book: sheet_model.Workbook, sheet: u32, blocks: [sheet_model.Area], shape: ChartShape) -> sheet_model.ChartData fails { Error } {
+    if sheet.to_u64() >= book.sheets.len() { fail error("There is no such sheet.") }
+    let own = book.sheets[sheet.to_u64()]
+    let used = own.used_area() ?? fail error("The sheet is empty.")
+    let areas: Vec<sheet_model.Area> = []
+    for area in blocks {
+        let is_open = area.is_all_rows() || area.is_all_cols()
+        areas.push(if is_open { area.intersect(used) ?? fail error("There is nothing in $area.") } else { area })
+    }
+    if areas.is_empty() { fail error("Give the range of the data.") }
+    let first = areas[0]
+    let has_same_rows = true
+    let has_same_cols = true
+    for a in areas {
+        has_same_rows = has_same_rows && a.top == first.top && a.bottom == first.bottom
+        has_same_cols = has_same_cols && a.left == first.left && a.right == first.right
+    }
+    let is_down = if areas.len() == 1 { shape.in_columns ?? (first.rows() >= first.cols()) } else { has_same_rows }
+    if !is_down && !has_same_cols { fail error("The parts of the range have to cover the same rows or the same columns.") }
+
+    let lines: Vec<u32> = []
+    for a in areas {
+        let last = if is_down { a.right } else { a.bottom }
+        let line = if is_down { a.left } else { a.top }
+        while line <= last && lines.len() < MAX_CHART_LINES {
+            lines.push(line)
+            line += 1
+        }
+    }
+    let c = ChartLines { is_down, start: if is_down { first.top } else { first.left }, end: if is_down { first.bottom } else { first.right } }
+    if c.end - c.start > MAX_CHART_LENGTH { fail error("The range is too long for a chart.") }
+    let formats = sheet_model.FormatCache.new()
+    let start = c.start
+    let has_rest = c.end > start
+    let corner = c.look(book, own, mut formats, lines[0], start)
+    let is_corner_empty = lines.len() > 1 && corner == .Empty
+    let has_labels = lines.len() > 1 && (shape.is_scatter || (!has_rest && corner == .Text))
+    if lines.len() > 1 && !has_labels && has_rest {
+        for at in start + 1..=c.end {
+            let content = c.look(book, own, mut formats, lines[0], at)
+            if content == .Text || content == .Date || (is_corner_empty && content != .Empty) {
+                has_labels = true
+                break
+            }
+        }
+    }
+    let values: Vec<u32> = []
+    let from_line: u64 = if has_labels { 1 } else { 0 }
+    for i in from_line..lines.len() {
+        // An empty column between others is only space.
+        for at in start..=c.end {
+            if c.look(book, own, mut formats, lines[i], at) == .Empty { continue }
+            values.push(lines[i])
+            break
+        }
+    }
+    let has_names = false
+    if has_rest {
+        let is_all = true
+        for line in values {
+            let content = c.look(book, own, mut formats, line, start)
+            let is_name = match content {
+                .Text => true
+                .Date => c.look(book, own, mut formats, line, start + 1) == .Number
+                .Number => is_corner_empty && has_labels
+                .Empty => false
+            }
+            has_names = has_names || is_name
+            is_all = is_all && (is_name || content == .Empty)
+        }
+        has_names = has_names && is_all
+    }
+    if values.is_empty() { fail error("The range has no values for a chart.") }
+    let from = if has_names { start + 1 } else { start }
+    let data = sheet_model.ChartData { categories: if has_labels { .Some(c.along(lines[0], from)) } else { .None } }
+    for line in values {
+        let (row, col) = c.place(line, start)
+        let is_named = has_names && c.look(book, own, mut formats, line, start) != .Empty
+        let name: Option<sheet_model.Area> = if is_named { .Some(sheet_model.Area.cell(row, col)) } else { .None }
+        data.series.push(sheet_model.SeriesArea { name, values: c.along(line, from) })
+    }
+    data
+}
+
+/// The range that a chart was made from, when all it shows comes from one block.
+pub fn range_of(book: sheet_model.Workbook, own_sheet: str, chart: sheet_model.Chart) -> Option<str> {
+    let found = find_blocks(book, chart, .ByShape)?
+    let name = book.sheets[found.sheet.to_u64()].name
+    let texts: Vec<str> = []
+    for area in found.areas { texts.push("$area") }
+    if name != own_sheet && !texts.is_empty() { texts[0] = sheet_parts.full_name(name, found.areas[0]) }
+    .Some(std.text.join(texts, ", "))
+}
+
+/// The blocks of cells that a chart shows, whichever way its series run.
+pub fn blocks_of(book: sheet_model.Workbook, chart: sheet_model.Chart) -> Option<ChartBlocks> { find_blocks(book, chart, .AnyWay) }
+
+/// Whether the shape of the blocks alone has to say which way the series run.
+@derive(Copy, Eq)
+enum BlockSearch { ByShape, AnyWay }
+
+fn find_blocks(book: sheet_model.Workbook, chart: sheet_model.Chart, search: BlockSearch) -> Option<ChartBlocks> {
+    let sheet: Option<u32> = .None
+    let data = sheet_model.ChartData {}
+    let is_scatter = false
+    let has_names = false
+    for plot in chart.plots {
+        is_scatter = is_scatter || plot.kind is .Scatter(_)
+        for series in plot.series {
+            let categories: Option<sheet_model.Area> = .None
+            if series.categories_ref is .Some(reference) { categories = .Some(read_reference(book, reference, mut sheet)?) }
+            if data.series.is_empty() { data.categories = categories } else if data.categories != categories { return .None }
+            let name: Option<sheet_model.Area> = .None
+            if series.name_ref is .Some(reference) {
+                name = .Some(read_reference(book, reference, mut sheet)?)
+                has_names = true
+            } else if !series.name.is_empty() {
+                return .None
+            }
+            let .Some(reference) = series.values_ref else { return .None }
+            data.series.push(sheet_model.SeriesArea { name, values: read_reference(book, reference, mut sheet)? })
+        }
+    }
+    let own = sheet?
+    // With one value for each series, only trying tells which way they run.
+    for is_down in [true, false] {
+        let .Some(areas) = blocks_from(data, is_down, has_names) else { continue }
+        let shape = ChartShape { is_scatter, in_columns: if search == .ByShape { .None } else { .Some(is_down) } }
+        let read = read_block(book, own, areas, shape) catch { Error { .. } => continue }
+        if read == data { return .Some(ChartBlocks { sheet: own, areas }) }
+    }
+    .None
+}
+
+/// The cells that a formula such as `Data!$A$2:$A$9` names, all of which have to be on one sheet.
+fn read_reference(book: sheet_model.Workbook, reference: str, mut sheet: Option<u32>) -> Option<sheet_model.Area> {
+    let range = sheet_parts.split_range(reference) catch { sheet_parts.Error { .. } => return .None }
+    let index = book.sheet_index(range.sheet?)?
+    let area = sheet_model.Area.parse(range.cells.replace("$$", ""))?
+    if sheet.is_none() { sheet = .Some(index) }
+    if sheet == .Some(index) { .Some(area) } else { .None }
+}
+
+/// Joins the lines of a chart, and the names before them, to blocks.
+priv fn blocks_from(data: sheet_model.ChartData, is_down: bool, has_names: bool) -> Option<Vec<sheet_model.Area>> {
+    let lines: Vec<sheet_model.Area> = []
+    if data.categories is .Some(area) { lines.push(area) }
+    for series in data.series { lines.push(series.values) }
+    let blocks: Vec<sheet_model.Area> = []
+    for line in lines {
+        let own = line
+        if has_names && is_down {
+            if own.top == 0 { return .None }
+            own.top -= 1
+        } else if has_names {
+            if own.left == 0 { return .None }
+            own.left -= 1
+        }
+        if !blocks.is_empty() {
+            let last = blocks[blocks.len() - 1]
+            let is_beside = is_down && last.right + 1 == own.left && last.top == own.top && last.bottom == own.bottom
+            let is_below = !is_down && last.bottom + 1 == own.top && last.left == own.left && last.right == own.right
+            if is_beside || is_below {
+                blocks[blocks.len() - 1] = last.union(own)
+                continue
+            }
+        }
+        blocks.push(own)
+    }
+    .Some(blocks)
+}

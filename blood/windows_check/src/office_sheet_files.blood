@@ -1,4 +1,47 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_files`, so that they are compiled.
-fn check_sheet_files() {}
+fn check_sheet_files() {
+    check_open_workbook() catch { sheet_files.Error { .. } => return }
+    check_workbook_parts_of_slicers() catch { sheet_files.Error { .. } => return }
+}
+
+fn check_open_workbook() fails { sheet_files.Error } {
+    let progress = office_files.Progress.new()
+    let f = sheet_files.XlsxFile.open(sheet_files.blank_xlsx(["Data"])?, progress)?
+    let book = f.read(progress)?
+    let _ = f.frame(0, [0])?
+    let version = f.version()
+    let place = f.open_text(0)?
+    let cell = f.texts[place].cell(0, 0)? ?? sheet_files.CellText {}
+    cell.set_shared(f.add_string("a")?)
+    f.texts[place].set_cell(0, 0, cell)?
+    f.texts[place].insert_rows(0, 1)?
+    f.texts[place].delete_rows(0, 1)?
+    f.texts[place].insert_cols(0, 1)?
+    f.texts[place].delete_cols(0, 1)?
+    let _ = f.texts[place].formulas(.All)?
+    let _ = f.texts[place].change_formulas() { own => Option.Some("$own+1") }?
+    f.texts[place].reorder(sheet_model.Area { top: 0, left: 0, bottom: 1, right: 1 }, sheet_files.Order.new(0, [1, 0])) { own, _ => own.clone() }?
+    let _ = f.change_styles()?
+    let formats = f.formats()
+    f.add_formats(formats)?
+    let _ = f.save()?
+    let _ = f.restore(version)
+    f.forget_before(version)
+    let _ = f.cost_since(version)
+    let _ = sheet_files.to_xlsx(book)?
+    let shape = sheet_files.ChartShape {}
+    let _ = sheet_files.read_block(book, 0, [sheet_files.block_around(book.sheets[0], 0, 0)], shape)?
+}
+
+fn check_workbook_parts_of_slicers() fails { sheet_files.Error } {
+    let source = sheet_files.SlicerSource { name: "Slicer_a", field: "a" }
+    let cache = sheet_files.new_cache(.Pivot, source, 1)?
+    sheet_files.set_items(mut cache, [sheet_files.SlicerItem { number: 0 }])
+    let timeline = sheet_files.new_cache(.Timeline, source, 1)?
+    sheet_files.set_state(mut timeline, sheet_files.TimelineState {})
+    let _ = sheet_files.new_table_cache(source, 1, 1)?
+    let _ = sheet_files.new_views(.Table)?
+    let _ = sheet_files.slicer_drawing(.Table, "a")
+}

@@ -1,0 +1,227 @@
+/// One cell as the file has it, for those who change cells.
+namespace sheet_files
+
+/// A cell in the form of the file. What isn't known about it stays as it is written.
+///
+///     let cell = file.texts[at].cell(row, col)? ?? CellText {}
+///     cell.set_attr("s", "3")
+///     cell.value = .Some("12")
+///     file.texts[at].set_cell(row, col, cell)?
+@derive(Eq, Show)
+pub struct CellText {
+    /// The attributes as they are written, each with a space before it. The address in it doesn't count.
+    pub attrs: str = ""
+    pub formula: Option<FormulaText> = .None
+    /// What `v` says.
+    pub value: Option<str> = .None
+    /// Everything else in the cell as it is written, such as the text of an inline string.
+    pub rest: str = ""
+}
+
+/// The formula of a cell in the form of the file, see [[sheet_formulas.to_file]].
+@derive(Eq, Show)
+pub struct FormulaText {
+    /// As in [[CellText]]: ` t="shared" si="0"`.
+    pub attrs: str = ""
+    pub text: str = ""
+}
+
+/// The value of an attribute in text such as ` s="1" t="s"`.
+fn find_attr(attrs: str, name: str) -> Option<str> {
+    let s = Scan.new(attrs)
+    while s.attribute() == .Attribute { if s.is_key(name) { return .Some(office_files.unescape(attrs[s.from..s.value_to])) } }
+    .None
+}
+
+/// Puts an attribute into such a text, or takes it away.
+fn with_attr(attrs: str, name: str, value: Option<str>) -> str {
+    let s = Scan.new(attrs)
+    loop {
+        let from = s.at
+        if s.attribute() != .Attribute { break }
+        if !s.is_key(name) { continue }
+        let new = ""
+        if value is .Some(own) { new = " $name=\"${office_files.escape_attribute(own, .Sheet)}\"" }
+        return "${attrs[..from]}$new${attrs[s.at..]}"
+    }
+    match value { .Some(own) => "$attrs $name=\"${office_files.escape_attribute(own, .Sheet)}\"", .None => "$attrs" }
+}
+
+pub fn CellText.attr(c: CellText, name: str) -> Option<str> { find_attr(c.attrs, name) }
+
+pub fn CellText.set_attr(mut c: CellText, name: str, value: str) { c.attrs = with_attr(c.attrs, name, .Some("$value")) }
+
+pub fn CellText.remove_attr(mut c: CellText, name: str) { c.attrs = with_attr(c.attrs, name, .None) }
+
+pub fn FormulaText.attr(f: FormulaText, name: str) -> Option<str> { find_attr(f.attrs, name) }
+
+pub fn FormulaText.set_attr(mut f: FormulaText, name: str, value: str) { f.attrs = with_attr(f.attrs, name, .Some("$value")) }
+
+pub fn FormulaText.remove_attr(mut f: FormulaText, name: str) { f.attrs = with_attr(f.attrs, name, .None) }
+
+/// The index of its style.
+pub fn CellText.style(c: CellText) -> u32 {
+    let .Some(own) = c.attr("s") else { return 0 }
+    low_bits(count_of(own) ?? 0)
+}
+
+/// Sets its style. Style 0 needs no attribute.
+pub fn CellText.set_style(mut c: CellText, style: u32) { if style == 0 { c.remove_attr("s") } else { c.set_attr("s", "$style") } }
+
+/// Whether nothing is known about the cell.
+pub fn CellText.is_blank(c: CellText) -> bool {
+    c.formula.is_none() && c.value.is_none() && c.rest.is_empty() && (c.attrs.is_empty() || with_attr(c.attrs, "r", .None).is_empty())
+}
+
+/// Takes away the value and the formula, with all that belongs to them. The style and unknown attributes stay.
+pub fn CellText.clear(mut c: CellText) {
+    c.formula = .None
+    c.value = .None
+    c.rest = ""
+    c.remove_attr("t")
+    c.remove_attr("cm")
+    c.remove_attr("vm")
+}
+
+/// Sets a number, in place of any other value. The formula stays.
+pub fn CellText.set_number(mut c: CellText, number: f64) {
+    c.set_plain("", sheet_parts.format_number(number))
+}
+
+pub fn CellText.set_bool(mut c: CellText, is_on: bool) { c.set_plain("b", if is_on { "1" } else { "0" }) }
+
+pub fn CellText.set_error(mut c: CellText, kind: sheet_model.ErrorKind) { c.set_plain("e", kind.name()) }
+
+/// Sets the number of a shared text, see [[XlsxFile.add_string]].
+pub fn CellText.set_shared(mut c: CellText, index: u64) { c.set_plain("s", "$index") }
+
+/// Sets the text that a formula gives.
+pub fn CellText.set_result_text(mut c: CellText, text: str) { c.set_plain("str", sheet_parts.escape_text(text)) }
+
+fn CellText.set_plain(mut c: CellText, kind: str, value: str) {
+    if kind.is_empty() { c.remove_attr("t") } else { c.set_attr("t", kind) }
+    c.value = .Some("$value")
+    c.drop_inline()
+}
+
+/// An inline string isn't there beside another value.
+fn CellText.drop_inline(mut c: CellText) {
+    if c.rest.is_empty() { return }
+    let r = office_files.XmlReader.from_place(c.rest, 0)
+    let out = ""
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => return }
+        if event == .Done { break }
+        let from = r.from
+        let is_it = (event == .Start || event == .Empty) && r.local() == "is"
+        r.skip() catch { office_files.Error { .. } => return }
+        if !is_it { out.push(c.rest[from..r.to]) }
+    }
+    c.rest = out
+}
+
+/// Takes the text of a cell apart.
+fn CellText.parse(text: str) -> CellText fails { Error } {
+    let cell = CellText {}
+    let r = office_files.XmlReader.from_place(text, 0)
+    let event = r.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+    cell.attrs = plain_attributes(text[r.from..r.to])?
+    if event != .Start { return cell }
+    loop {
+        event = r.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+        if event == .Done || event == .End { break }
+        let from = r.from
+        if event == .Start || event == .Empty {
+            let tag_to = r.to
+            let is_formula = r.local() == "f" && cell.formula.is_none()
+            if is_formula || r.local() == "v" && cell.value.is_none() {
+                let own = ""
+                if event == .Start { own = r.inner_text() catch { office_files.Error { message } => fail unreadable_cells(message) } }
+                if is_formula {
+                    cell.formula = .Some(FormulaText { attrs: plain_attributes(text[from..tag_to])?, text: own })
+                } else {
+                    cell.value = .Some(own)
+                }
+                continue
+            }
+            r.skip() catch { office_files.Error { message } => fail unreadable_cells(message) }
+        } else if event == .Text {
+            continue
+        }
+        cell.rest.push(text[from..r.to])
+    }
+    cell
+}
+
+/// The attributes of a start tag, each with one space before it.
+fn plain_attributes(tag: str) -> str fails { Error } {
+    let b: [u8] = tag
+    let from: u64 = 1
+    while from < b.len && !is_space(b[from]) && b[from] != '>' && b[from] != '/' { from += 1 }
+    let out = ""
+    let s = Scan.part(b, from, b.len)
+    loop {
+        match s.attribute() {
+            .Attribute => {
+                out.push(" ")
+                out.push(tag[s.key_from..s.key_to])
+                out.push("=")
+                out.push(tag[s.from - 1..s.value_to + 1])
+            }
+            .End | .Closed => return out
+            .Odd => break
+        }
+    }
+    let whole = if is_at(b, b.len - 2, b"/>") { "$tag" } else { "${tag[..tag.len() - 1]}/>" }
+    let x = office_files.Xml.parse(whole, .Sheet) catch { office_files.Error { message } => fail unreadable_cells(message) }
+    let made = std.bytes.Bytes.new()
+    for own in x.attrs(x.root()) { push_attribute(mut made, own.name, own.value) }
+    written(move made)
+}
+
+/// Adds the text of a cell. `address` is where it stands.
+fn CellText.push(c: CellText, mut out: std.bytes.Bytes, prefix: str, address: str) {
+    out.push_byte('<')
+    out.push_str(prefix)
+    out.push_byte('c')
+    if find_attr(c.attrs, "r").is_some() {
+        out.push_str(with_attr(c.attrs, "r", .Some("$address")))
+    } else {
+        // The address comes first, as in all files.
+        push_attribute(mut out, "r", address)
+        out.push_str(c.attrs)
+    }
+    if c.formula.is_none() && c.value.is_none() && c.rest.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte('>')
+    if c.formula is .Some(f) { push_text_element(mut out, prefix, ElementText { name: "f", attrs: f.attrs.clone() }, f.text) }
+    if c.value is .Some(v) { push_text_element(mut out, prefix, ElementText { name: "v" }, v) }
+    out.push_str(c.rest)
+    out.push_str("</")
+    out.push_str(prefix)
+    out.push_str("c>")
+}
+
+/// The start of an element: its name, and its attributes with a space before each.
+struct ElementText { name: str, attrs: str = "" }
+
+fn push_text_element(mut out: std.bytes.Bytes, prefix: str, element: ElementText, text: str) {
+    let name = element.name
+    out.push_byte('<')
+    out.push_str(prefix)
+    out.push_str(name)
+    out.push_str(element.attrs)
+    if text.is_empty() && name == "f" {
+        out.push_str("/>")
+        return
+    }
+    if name == "v" && (text.trim().len() != text.len() || text.contains("\n")) { out.push_str(" xml:space=\"preserve\"") }
+    out.push_byte('>')
+    office_files.push_escaped(mut out, text, .Sheet, false)
+    out.push_str("</")
+    out.push_str(prefix)
+    out.push_str(name)
+    out.push_byte('>')
+}

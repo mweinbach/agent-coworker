@@ -1,0 +1,475 @@
+/// Opens an .xlsx file, and reads the workbook in it.
+namespace sheet_files
+
+/// Cells that are read from one workbook.
+pub const MAX_CELLS: u64 = 20_000_000
+const MAX_SHEETS: u64 = 1_000
+/// The text of all sheets together. Sheets can share one part, so this is more than the file has.
+const MAX_SHEET_BYTES: u64 = 2048 << 20
+
+/// The order of what is in a workbook, as the format prescribes it.
+pub const WORKBOOK_ORDER: [str; 19] = [
+    "fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups", "externalReferences",
+    "definedNames", "calcPr", "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing",
+    "fileRecoveryPr", "webPublishObjects", "extLst",
+]
+
+/// A sheet of an open file.
+@derive(Eq, Show)
+pub struct SheetFile {
+    pub name: str
+    pub visibility: sheet_model.Visibility = .Visible
+    pub part: str
+    /// False for sheets that hold only a chart or a macro.
+    pub has_grid: bool = true
+    /// The place of its part in [[XlsxFile.texts]], once that was read. Sheets can share one.
+    pub text: Option<u64> = .None
+}
+
+/// An open .xlsx: its package and the parts that nearly every change touches.
+///
+/// [[XlsxFile.read]] gives the workbook. After that, a change goes into both of them:
+///
+/// - cells and rows through [[SheetText]], after [[XlsxFile.open_text]]
+/// - everything else of a sheet in [[SheetText.frame]]
+/// - styles with [[XlsxFile.styles]] and [[XlsxFile.change_styles]], texts with [[XlsxFile.add_string]]
+/// - the workbook itself, and all other parts, in the trees of the package
+///
+/// [[XlsxFile.version]] marks a state of all of this, and [[XlsxFile.restore]] goes back to it. [[XlsxFile.save]] writes what
+/// changed and takes over the rest as it is packed.
+pub struct XlsxFile {
+    pub package: office_files.Package
+    pub workbook_part: str
+    /// The tree of the workbook in [[Package.trees]].
+    pub workbook: u64
+    pub styles_part: str
+    pub styles: sheet_parts.StyleSheet
+    pub sheets: Vec<SheetFile> = []
+    /// The parts of the sheets. None is ever taken out, also when its sheet is.
+    pub texts: Vec<SheetText> = []
+    /// Whether the workbook has more cells than were read.
+    pub is_cut: bool = false
+    /// How many cells are read, less only in tests.
+    priv most_cells: u64 = MAX_CELLS
+    priv sizes: BlockSizes = BlockSizes {}
+    /// The local time as a serial number of the workbook, for filters such as "this month" that decide what slicers show. Set it
+    /// before [[XlsxFile.read]] when that matters.
+    pub now: f64 = 0.0
+    priv styles_tree: Option<u64> = .None
+    /// Stands for the styles of a workbook that has none.
+    priv blank: office_files.Xml
+    priv strings_part: Option<str> = .None
+    priv strings: SharedStrings = SharedStrings {}
+    /// How many of the strings the present state has.
+    priv string_count: u64 = 0
+    /// How many of them are in the package.
+    priv saved_strings: u64 = 0
+    priv string_index: sheet_model.Texts = sheet_model.Texts {}
+    /// The number of a string for each text in the index.
+    priv string_numbers: Vec<u32> = []
+    priv packed_strings: Option<PackedStrings> = .None
+    priv states: Vec<FileState> = []
+    priv at: u64 = 0
+    priv next_state: u64 = 1
+}
+
+/// The words of an error from the package.
+fn from_package(e: office_files.Error) -> Error { error(e.message) }
+
+fn from_parts(e: sheet_parts.Error) -> Error { error(e.message) }
+
+/// The part with the workbook, or where it is usually when the file does not say.
+pub fn workbook_part(p: office_files.Package) -> str fails { Error } {
+    for link in p.relations("") catch { office_files.Error { message } => fail error(message) } {
+        if link.is_external || !link.is("officeDocument") { continue }
+        if p.has(link.path) { return "${link.path}" }
+        break
+    }
+    "xl/workbook.xml"
+}
+
+fn find_link(links: [office_files.Relation], kind: str) -> Option<str> {
+    for i in 0..links.len { if !links[i].is_external && links[i].is(kind) { return .Some("${links[i].path}") } }
+    .None
+}
+
+/// Opens a file. The sheets are looked at when they are read.
+pub fn XlsxFile.open(move bytes: Vec<u8>, progress: office_files.Progress) -> XlsxFile fails { Error } {
+    let package = office_files.Package.open(move bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    XlsxFile.from_package(move package, progress)?
+}
+
+/// Takes an open package that holds a workbook.
+pub fn XlsxFile.from_package(move package: office_files.Package, progress: office_files.Progress) -> XlsxFile fails { Error } {
+    progress.expect(package.cell_bytes())
+    let main = workbook_part(package)?
+    if !package.has(main) { fail error("The file has no workbook in it.") }
+    let workbook = package.open_xml(main) catch { office_files.Error { message } => fail error(message) }
+    if package.trees[workbook].local(package.trees[workbook].root()) != "workbook" { fail error("The file is not an Excel workbook.") }
+    let links = package.relations(main) catch { office_files.Error { message } => fail error(message) }
+    let theme = sheet_model.Theme.usual()
+    if find_link(links, "theme") is .Some(part) && package.has(part) {
+        let x = package.read_xml(part) catch { office_files.Error { message } => fail error(message) }
+        theme = sheet_parts.read_theme(x)
+    }
+    let blank = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let styles_part = find_link(links, "styles") ?? "xl/styles.xml"
+    let styles_tree: Option<u64> = .None
+    if package.has(styles_part) { styles_tree = .Some(package.open_xml(styles_part) catch { office_files.Error { message } => fail error(message) }) }
+    let styles = match styles_tree {
+        .Some(tree) => sheet_parts.StyleSheet.new(package.trees[tree], theme)
+        .None => sheet_parts.StyleSheet.new(blank, theme)
+    }
+    let strings_part = find_link(links, "sharedStrings")
+    if strings_part.is_none() && package.has(USUAL_STRINGS) { strings_part = .Some(USUAL_STRINGS) }
+    let strings = SharedStrings {}
+    if strings_part is .Some(part) && package.has(part) {
+        let text = package.text(part) catch { office_files.Error { message } => fail error(message) }
+        strings = read_strings(text, styles)?
+        progress.add(text.len()) catch { office_files.Error { message } => fail error(message) }
+    }
+    let count = strings.len()
+    let f = XlsxFile {
+        package, workbook_part: main, workbook, styles_part, styles, styles_tree, blank, strings_part, strings
+        string_count: count, saved_strings: count
+    }
+    f.list_sheets(links)?
+    f
+}
+
+fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails { Error } {
+    let x: view office_files.Xml = f.package.trees[f.workbook]
+    let list = x.child(x.root(), "sheets") ?? fail error("The workbook has no sheets.")
+    let sheets: Vec<SheetFile> = []
+    for e in x.all(list, "sheet") {
+        if sheets.len() == MAX_SHEETS { break }
+        let id = x.rel_id(e, "id")
+        let own: Option<u64> = .None
+        for i in 0..links.len {
+            if id is .Some(wanted) && links[i].id == wanted && !links[i].is_external {
+                own = .Some(i)
+                break
+            }
+        }
+        let part = match own { .Some(i) => "${links[i].path}", .None => "xl/worksheets/sheet${sheets.len() + 1}.xml" }
+        let is_grid = match own { .Some(i) => links[i].is("worksheet"), .None => true }
+        sheets.push(SheetFile {
+            name: x.attr(e, "name") ?? ""
+            visibility: match (x.attr(e, "state") ?? "") { "hidden" => .Hidden, "veryHidden" => .VeryHidden, _ => .Visible }
+            part: part.clone()
+            has_grid: is_grid && f.package.has(part)
+        })
+    }
+    if sheets.is_empty() { fail error("The workbook has no sheets.") }
+    f.sheets = sheets
+}
+
+/// The tree of the styles, to read it together with [[XlsxFile.styles]].
+pub fn XlsxFile.styles_xml(f: XlsxFile) -> view office_files.Xml {
+    match f.styles_tree { .Some(tree) => f.package.trees[tree], .None => f.blank }
+}
+
+/// The texts that the cells of all sheets share.
+pub fn XlsxFile.strings(f: XlsxFile) -> view SharedStrings { f.strings }
+
+/// Whether dates count from 1904 instead of 1900.
+pub fn XlsxFile.date1904(f: XlsxFile) -> bool {
+    let x: view office_files.Xml = f.package.trees[f.workbook]
+    is_on_in(x, x.child(x.root(), "workbookPr"), "date1904", false)
+}
+
+/// What the sheets of a workbook share while they are read.
+struct Reading {
+    changes: Vec<sheet_model.StyleChange>
+    known: Vec<u64>
+    count: u32 = 0
+    /// Cells that may still be read.
+    left: u64
+    bytes: u64 = 0
+    copied_runs: u64 = 0
+}
+
+/// Reads the workbook as it is now.
+pub fn XlsxFile.read(mut f: XlsxFile, progress: office_files.Progress) -> sheet_model.Workbook fails { Error } {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    f.read_frame(mut book)?
+    let reading = Reading { changes: f.changes(), known: Vec.filled(f.string_count, 0), left: f.most_cells }
+    f.is_cut = false
+    for index in 0..f.sheets.len() {
+        let sheet = sheet_model.Sheet.named(f.sheets[index].name)
+        sheet.visibility = f.sheets[index].visibility
+        sheet.part = f.sheets[index].part.clone()
+        if f.sheets[index].has_grid {
+            let name = f.sheets[index].name.clone()
+            f.read_grid(index, mut reading, mut sheet, mut book.notes, progress) catch { Error { message } => fail error("Sheet \"$name\": $message") }
+        } else {
+            f.read_parts(mut sheet)?
+            if sheet.drawings.is_empty() { book.notes.push("Sheet \"${sheet.name}\" is not a grid of cells.") }
+        }
+        book.sheets.push(sheet)
+    }
+    f.read_pivots(mut book)?
+    if f.is_cut { book.notes.push("Only the first ${f.most_cells} cells were read.") }
+    if f.states.is_empty() { let _ = f.version() }
+    book
+}
+
+/// Reads the pivot tables, and then the slicers that filter these and the tables.
+fn XlsxFile.read_pivots(f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
+    let x: view office_files.Xml = f.package.trees[f.workbook]
+    let formats = f.formats()
+    sheet_pivots.read_all(f.package, x, f.workbook_part, formats, mut book) catch { sheet_pivots.Error { message } => fail error(message) }
+    read_slicers(f.package, x, f.workbook_part, mut book, f.now)?
+}
+
+/// The looks that rules name.
+fn XlsxFile.changes(mut f: XlsxFile) -> Vec<sheet_model.StyleChange> {
+    match f.styles_tree { .Some(tree) => f.styles.changes(f.package.trees[tree]), .None => f.styles.changes(f.blank) }
+}
+
+/// Reads what isn't in a sheet.
+fn XlsxFile.read_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
+    let x: view office_files.Xml = f.package.trees[f.workbook]
+    let root = x.root()
+    book.date1904 = f.date1904()
+    if x.child(root, "workbookPr") is .Some(own) { book.code_name = x.attr(own, "codeName") }
+    if x.path(root, ["bookViews", "workbookView"]) is .Some(view_id) {
+        book.active = std.num.min(x.whole(view_id, "activeTab") ?? 0, f.sheets.len() - 1).to_u32()
+    }
+    if x.child(root, "definedNames") is .Some(names) {
+        let list = x.all(names, "definedName")
+        for i in 0..std.num.min(list.len(), MAX_LIST) {
+            let .Some(name) = x.attr(list[i], "name") else { continue }
+            let text = x.all_text(list[i])
+            book.names.push(sheet_model.DefinedName {
+                name
+                sheet: match x.whole(list[i], "localSheetId") { .Some(n) if n <= 0xFFFF_FFFF => .Some(n.to_u32()), _ => .None }
+                formula: sheet_formulas.from_file(text.trim().clone())
+                hidden: is_on(x, list[i], "hidden", false)
+                comment: x.attr(list[i], "comment") ?? ""
+            })
+        }
+    }
+    book.lock = sheet_parts.read_lock(x, root)
+    book.properties = read_properties(f.package)?
+    book.theme = f.styles.palette.theme.clone()
+    if f.styles_tree is .Some(tree) {
+        book.styles = f.styles.cell_styles(f.package.trees[tree])
+        book.named_styles = f.styles.named_styles(f.package.trees[tree])
+    } else {
+        book.styles = f.styles.cell_styles(f.blank)
+        book.named_styles = f.styles.named_styles(f.blank)
+    }
+}
+
+/// The text of a sheet's part as it is now.
+fn XlsxFile.grid_text(f: XlsxFile, index: u64) -> str fails { Error } {
+    if f.sheets[index].text is .Some(place) && f.texts[place].is_loaded() { return f.texts[place].to_text()? }
+    f.package.text(f.sheets[index].part) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The text of another sheet with the same part.
+fn XlsxFile.shared_text(f: XlsxFile, part: str) -> Option<u64> {
+    for sheet in f.sheets { if sheet.text.is_some() && sheet.part == part { return sheet.text } }
+    .None
+}
+
+fn XlsxFile.read_grid(
+    mut f: XlsxFile, index: u64, mut reading: Reading, mut sheet: sheet_model.Sheet, mut notes: Vec<str>, progress: office_files.Progress,
+) fails { Error } {
+    let text = f.grid_text(index)?
+    reading.bytes += text.len()
+    if reading.bytes > MAX_SHEET_BYTES { fail error("The workbook has too many cells to open.") }
+    let rows = RowsPlace { from: 0, to: 0, is_tag: true }
+    let is_new = false
+    if f.sheets[index].text.is_none() { f.sheets[index].text = f.shared_text(f.sheets[index].part) }
+    let place = f.sheets[index].text ?? f.texts.len()
+    if place == f.texts.len() {
+        let (made, found) = SheetText.new(text)?
+        made.sizes = f.sizes
+        f.texts.push(made)
+        f.sheets[index].text = .Some(place)
+        rows = found
+        is_new = true
+    } else {
+        rows = find_rows(text)? ?? rows
+    }
+    read_settings(f.texts[place].frame, f.styles.palette, mut sheet)
+    read_rules(f.texts[place].frame, f.styles.palette, reading.changes, mut sheet)
+    f.read_filter(place, mut sheet)
+    f.read_parts(mut sheet)?
+    if !rows.is_tag { f.read_rows(text, rows, place, is_new, mut reading, mut sheet, mut notes)? }
+    if is_new { f.texts[place].start() }
+    f.read_links(place, mut sheet)?
+    progress.add(text.len()) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn XlsxFile.read_filter(mut f: XlsxFile, place: u64, mut sheet: sheet_model.Sheet) {
+    let x: view office_files.Xml = f.texts[place].frame
+    let .Some(filter) = x.child(x.root(), "autoFilter") else { return }
+    sheet.filter_rules = if f.styles_tree is .Some(tree) {
+        sheet_parts.read_columns(x, filter, mut f.styles, f.package.trees[tree])
+    } else {
+        sheet_parts.read_columns(x, filter, mut f.styles, f.blank)
+    }
+}
+
+/// Reads the rows into a sheet, whose tables are known. A new part also remembers where its rows are.
+fn XlsxFile.read_rows(
+    mut f: XlsxFile, text: str, rows: RowsPlace, place: u64, is_new: bool, mut reading: Reading, mut sheet: sheet_model.Sheet,
+    mut notes: Vec<str>,
+) fails { Error } {
+    let about = Context { strings: f.strings, styles: f.styles, tables: sheet.tables, date1904: f.date1904() }
+    let tags = Tags.new(f.texts[place].prefix)
+    let r = f.new_reader(mut reading)
+    let end = r.read(text, rows.from, rows.to, tags, about)?
+    let is_untidy = false
+    if end == .Unordered {
+        reading.known = std.mem.take(mut r.known)
+        r = f.new_reader(mut reading)
+        let (tidy, is_cut) = tidy_rows(text, rows.from, rows.to, f.texts[place].prefix, reading.left)?
+        if r.read(tidy, 0, tidy.len(), tags, about)? == .Unordered { fail unreadable_cells("Its rows are not in order.") }
+        r.is_cut = r.is_cut || is_cut
+        is_untidy = true
+    }
+    r.finish_shared(about)
+    if is_new {
+        f.texts[place].is_untidy = is_untidy || r.is_cut || r.lacks_numbers
+        if !f.texts[place].is_untidy { f.texts[place].set_stretches(r.stretches) }
+    }
+    if r.is_cut {
+        f.is_cut = true
+        sheet.truncated = true
+    }
+    if r.has_too_many_formulas() { notes.push("Sheet \"${sheet.name}\" has too many formulas. Some show only their value.") }
+    reading.left = r.left
+    reading.known = std.mem.take(mut r.known)
+    reading.copied_runs = r.copied_runs
+    sheet.rows = std.mem.take(mut r.rows)
+}
+
+fn XlsxFile.new_reader(f: XlsxFile, mut reading: Reading) -> CellReader {
+    reading.count += 1
+    let r = CellReader.new(reading.left)
+    r.sizes = f.sizes
+    r.known = std.mem.take(mut reading.known)
+    r.reading = reading.count
+    r.copied_runs = reading.copied_runs
+    r
+}
+
+fn XlsxFile.read_links(f: XlsxFile, place: u64, mut sheet: sheet_model.Sheet) fails { Error } {
+    let x: view office_files.Xml = f.texts[place].frame
+    let .Some(list) = x.child(x.root(), "hyperlinks") else { return }
+    let targets: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for link in f.package.relations(sheet.part) catch { office_files.Error { message } => fail error(message) } {
+        if !targets.contains(link.id) { targets.insert(link.id.clone(), if link.path == "" { link.target.clone() } else { link.path.clone() }) }
+    }
+    let links = x.all(list, "hyperlink")
+    for i in 0..std.num.min(links.len(), MAX_LIST) {
+        let .Some(area) = area_of(x, links[i], "ref") else { continue }
+        let address: Option<str> = .None
+        if x.rel_id(links[i], "id") is .Some(id) { address = targets.get_cloned(id) }
+        if x.attr(links[i], "location") is .Some(location) { address = .Some("${address ?? ""}#$location") }
+        let .Some(own) = address else { continue }
+        sheet.links.push(sheet_model.AreaText { area, text: own })
+        if x.attr(links[i], "tooltip") is .Some(tip) && !tip.is_empty() { sheet.link_tips.push(sheet_model.AreaText { area, text: tip }) }
+    }
+}
+
+/// Reads tables, drawings and comments, which have parts of their own.
+fn XlsxFile.read_parts(mut f: XlsxFile, mut sheet: sheet_model.Sheet) fails { Error } {
+    // These add to the notes, so they are read after them.
+    let boxes: Vec<str> = []
+    let talks: Vec<str> = []
+    for link in f.package.relations(sheet.part) catch { office_files.Error { message } => fail error(message) } {
+        if link.is_external || link.path == "" || !f.package.has(link.path) { continue }
+        match link.word() {
+            "vmlDrawing" => boxes.push(link.path.clone())
+            "threadedComment" => talks.push(link.path.clone())
+            "table" => {
+                let x = f.package.read_xml(link.path) catch { office_files.Error { message } => fail error(message) }
+                let table = if f.styles_tree is .Some(tree) {
+                    read_table(x, link.path, mut f.styles, f.package.trees[tree])
+                } else {
+                    read_table(x, link.path, mut f.styles, f.blank)
+                }
+                if table is .Some(own) { sheet.tables.push(own) }
+            }
+            "drawing" => {
+                sheet_parts.read_drawings(f.package, link.path, f.styles.palette, mut sheet) catch { sheet_parts.Error { message } => fail error(message) }
+                let x = f.package.read_xml(link.path) catch { office_files.Error { message } => fail error(message) }
+                read_buttons(x, x.root(), mut sheet)
+            }
+            "comments" => {
+                let x = f.package.read_xml(link.path) catch { office_files.Error { message } => fail error(message) }
+                sheet_parts.read_comments(x, x.root(), mut sheet)
+            }
+            _ => {}
+        }
+    }
+    if sheet.comments.is_empty() { return }
+    for part in boxes {
+        // Older programs write boxes that are not quite XML. They only say where notes are.
+        let x = f.package.read_xml(part) catch { office_files.Error { .. } => continue }
+        sheet_parts.read_boxes(x, x.root(), mut sheet)
+    }
+    if talks.is_empty() { return }
+    let people = sheet_parts.read_people(f.package, f.workbook_part) catch { sheet_parts.Error { message } => fail error(message) }
+    for part in talks {
+        let x = f.package.read_xml(part) catch { office_files.Error { message } => fail error(message) }
+        sheet_parts.read_talks(x, x.root(), people, mut sheet)
+    }
+}
+
+/// Makes the rows of a sheet ready to change, and gives the place of its part in [[XlsxFile.texts]]. This reads the part from
+/// the package again when it wasn't needed since it was read.
+pub fn XlsxFile.open_text(mut f: XlsxFile, sheet: u64) -> u64 fails { Error } {
+    if !f.sheets[sheet].has_grid { fail error("Sheet \"${f.sheets[sheet].name}\" is not a grid of cells.") }
+    if f.sheets[sheet].text.is_none() { f.sheets[sheet].text = f.shared_text(f.sheets[sheet].part) }
+    if f.sheets[sheet].text is .Some(place) {
+        if !f.texts[place].is_loaded() { f.texts[place].load(f.grid_text(sheet)?)? }
+        return place
+    }
+    let made = SheetText.from_text(f.grid_text(sheet)?)?
+    made.is_ahead = false
+    made.states[0].is_ahead = false
+    let place = f.add_text(made)
+    f.sheets[sheet].text = .Some(place)
+    place
+}
+
+/// A sheet without its cells, in a workbook with the styles: the sizes of its columns, and those of some rows (counted from
+/// 0). It is enough to tell where on the sheet something is, and far cheaper than [[XlsxFile.read]].
+pub fn XlsxFile.frame(mut f: XlsxFile, sheet: u64, rows: Vec<u32>) -> sheet_model.Workbook fails { Error } {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles = if f.styles_tree is .Some(tree) { f.styles.cell_styles(f.package.trees[tree]) } else { f.styles.cell_styles(f.blank) }
+    let own = sheet_model.Sheet.named(f.sheets[sheet].name)
+    if f.sheets[sheet].has_grid {
+        let place = f.open_text(sheet)?
+        read_settings(f.texts[place].frame, f.styles.palette, mut own)
+        for row in rows {
+            let .Some(text) = f.texts[place].row_attr(row, "ht")? else { continue }
+            let .Some(height) = office_files.number_of(text) else { continue }
+            own.rows.edit_row(row) { mut data => data.height = .Some(row_height(height)) }
+        }
+    }
+    book.sheets.push(own)
+    book
+}
+
+/// Adds the part of a new sheet, or a copy of another one. It is written into the part of the sheet that names this place.
+pub fn XlsxFile.add_text(mut f: XlsxFile, move text: SheetText) -> u64 {
+    f.texts.push(text)
+    f.texts.len() - 1
+}
+
+/// Takes the text of a sheet's part, ready to change.
+pub fn SheetText.from_text(move text: str) -> SheetText fails { Error } {
+    let (made, _) = SheetText.new(text)?
+    made.is_untidy = true
+    made.is_ahead = true
+    made.load(text)?
+    made.start()
+    made
+}

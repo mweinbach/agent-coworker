@@ -1,0 +1,68 @@
+/// What a workbook says about itself: its title and similar texts, and properties that people add.
+///
+/// Who wrote it is not read.
+namespace sheet_files
+
+const MAX_PROPERTIES: u64 = 1_000
+const MAX_PROPERTY_CHARS: u64 = 32_767
+
+pub fn read_properties(p: office_files.Package) -> sheet_model.Properties fails { Error } {
+    let own = sheet_model.Properties {}
+    let links = p.relations("") catch { office_files.Error { message } => fail error(message) }
+    for link in links {
+        let is_core = link.is("core-properties")
+        if link.path == "" || (!is_core && !link.is("custom-properties")) { continue }
+        // A workbook can be used without them.
+        let x = p.read_xml(link.path) catch { office_files.Error { .. } => continue }
+        if is_core { read_property_texts(x, mut own) } else { own.custom = read_custom(x) }
+    }
+    own
+}
+
+fn read_property_texts(x: office_files.Xml, mut own: sheet_model.Properties) {
+    for i in 0..own.texts.len {
+        own.texts[i] = ""
+        let name = office_files.local_name(sheet_model.PROPERTY_TEXTS[i].element)
+        if x.child(x.root(), name) is .Some(e) { own.texts[i] = first_chars(x.text(e), MAX_PROPERTY_CHARS) }
+    }
+}
+
+/// A text without what is after its first characters.
+fn first_chars(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let b: [u8] = text
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < b.len {
+        // Only the first byte of a character counts.
+        if b[at] & 0xC0 != 0x80 {
+            if count == most { break }
+            count += 1
+        }
+        at += 1
+    }
+    text[..at].clone()
+}
+
+fn read_custom(x: office_files.Xml) -> Vec<sheet_model.Property> {
+    let out: Vec<sheet_model.Property> = []
+    let list = x.all(x.root(), "property")
+    for i in 0..std.num.min(list.len(), MAX_PROPERTIES) {
+        let .Some(name) = x.attr(list[i], "name") else { continue }
+        let .Some(e) = x.first_element(list[i]) else { continue }
+        out.push(sheet_model.Property { name, value: read_property_value(x, e) })
+    }
+    out
+}
+
+fn read_property_value(x: office_files.Xml, e: office_files.NodeId) -> sheet_model.Value {
+    let text = x.text(e)
+    match x.local(e) {
+        "i1" | "i2" | "i4" | "i8" | "int" | "ui1" | "ui2" | "ui4" | "ui8" | "uint" | "r4" | "r8" | "decimal" => {
+            match office_files.number_of(text) { .Some(n) => .Number(n), .None => .Text(text) }
+        }
+        "bool" => .Bool(text.trim() == "true" || text.trim() == "1")
+        "empty" | "null" => .Empty
+        _ => .Text(text)
+    }
+}

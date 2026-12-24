@@ -26,7 +26,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | Done |
 | `sheet_pivots` | `sheets/pivot/` | Done |
 | `sheet_older` | `sheets/older/*.rs` (what the older formats share, with a new `.xlsx` as the result) and `older/xlsb/` | Done |
-| `sheet_files` | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `chart_data`, `slicers/`, and `vba/buttons.rs` | 3 |
+| `sheet_files` | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `chart_data`, `slicers/`, and `vba/buttons.rs` | Done |
 | `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | Done |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | Done |
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |

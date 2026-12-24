@@ -1,0 +1,178 @@
+/// The list of texts that the cells of all sheets share.
+namespace sheet_files
+
+const MAX_STRINGS: u64 = 4_000_000
+const TOO_MANY_TEXTS: str = "The workbook has too many texts."
+
+/// The shared texts of a workbook, one after the other. Cells name them by their number.
+///
+/// New texts come at the end. Going back to an older state only hides those that came later.
+pub struct SharedStrings {
+    all: str = ""
+    ends: Vec<u64> = []
+    /// The runs of the texts whose parts look different.
+    rich: std.BTreeMap<u64, Vec<sheet_model.RichRun>> = std.BTreeMap.new()
+}
+
+/// How many there are.
+@inline
+pub fn SharedStrings.len(s: SharedStrings) -> u64 { s.ends.len() }
+
+@inline
+pub fn SharedStrings.is_empty(s: SharedStrings) -> bool { s.ends.is_empty() }
+
+/// The text with a number.
+@inline
+pub fn SharedStrings.get(s: SharedStrings, index: u64) -> Option<view str> {
+    if index >= s.ends.len() { return .None }
+    let from: u64 = if index == 0 { 0 } else { s.ends[index - 1] }
+    .Some(s.all[from..s.ends[index]])
+}
+
+/// The runs of the text with a number, when parts of it look different.
+pub fn SharedStrings.runs(s: SharedStrings, index: u64) -> Option<view Vec<sheet_model.RichRun>> { s.rich.get_view(index) }
+
+fn SharedStrings.push(mut s: SharedStrings, text: str, move runs: Vec<sheet_model.RichRun>) {
+    if !runs.is_empty() { s.rich.insert(s.ends.len(), runs) }
+    s.all.push(text)
+    s.ends.push(s.all.len())
+}
+
+/// Leaves only the first ones.
+fn SharedStrings.truncate(mut s: SharedStrings, count: u64) {
+    if count >= s.ends.len() { return }
+    for i in count..s.ends.len() { if !s.rich.is_empty() { let _ = s.rich.remove(i) } }
+    s.ends.truncate(count)
+    s.all = if count == 0 { "" } else { s.all[..s.ends[count - 1]].clone() }
+}
+
+/// A text with its runs.
+@derive(Eq, Show)
+pub struct SharedText { pub text: str = "", pub runs: Vec<sheet_model.RichRun> = [] }
+
+/// The text of a string item such as `si` or `is`, and its runs when parts of it look different.
+pub fn read_text_item(x: office_files.Xml, item: office_files.NodeId, styles: sheet_parts.StyleSheet) -> SharedText {
+    let made = SharedText {}
+    let has_runs = false
+    let has_font = false
+    let at = x.first_element(item)
+    while at is .Some(e) {
+        at = x.next_element(e)
+        if x.is(e, "t") {
+            made.text.push(x.text(e))
+        } else if x.is(e, "r") {
+            let text = ""
+            if x.child(e, "t") is .Some(t) { text = sheet_parts.unescape_text(x.text(t)) }
+            made.text.push(text)
+            let font: Option<sheet_model.Font> = .None
+            if x.child(e, "rPr") is .Some(look) { font = .Some(styles.read_font(x, look)) }
+            has_runs = true
+            has_font = has_font || font.is_some()
+            made.runs.push(sheet_model.RichRun { text, font })
+        }
+    }
+    if !has_runs { made.text = sheet_parts.unescape_text(made.text) }
+    if !has_font { made.runs.clear() }
+    made
+}
+
+/// What stands between tags, without its entities and codes.
+fn plain_of(text: str) -> str {
+    let out = office_files.plain_text(text)
+    if out.contains("_x") { sheet_parts.unescape_text(out) } else { out }
+}
+
+/// Whether text between tags is what it says.
+@inline
+fn is_literal(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] == '&' || b[i] == '_' || b[i] == '\r' { return false } }
+    true
+}
+
+fn unreadable_texts(why: str) -> Error { error("The workbook's texts cannot be read. $why") }
+
+/// Reads the part with the shared texts.
+fn read_strings(text: str, styles: sheet_parts.StyleSheet) -> SharedStrings fails { Error } {
+    let b: [u8] = text
+    let out = SharedStrings {}
+    let prefix = list_prefix(text)
+    let (item, plain) = ("${prefix}si", "${prefix}t")
+    let s = Scan.new(b)
+    // The name of the list once it started. An item that isn't counted would give all cells below it the text of another one,
+    // so nothing here may be out of place.
+    let list = ""
+    let is_over = false
+    loop {
+        s.skip_space()
+        if s.at == b.len { break }
+        if out.len() > MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
+        let start = s.at
+        if list != "" && !is_over && s.open(item) {
+            let is_closed = s.skip_attributes()
+            if is_closed is .Some(true) {
+                out.push("", [])
+                continue
+            }
+            if is_closed.is_some() && s.plain_item(item, plain) {
+                let inside = b[s.from..s.value_to]
+                if is_literal(inside) { out.push(text[s.from..s.value_to], []) } else { out.push(plain_of(text[s.from..s.value_to]), []) }
+                continue
+            }
+        }
+        // Anything else goes through the reader that knows all of XML.
+        let r = office_files.XmlReader.from_place(text, start)
+        let event = r.next() catch { office_files.Error { message } => fail unreadable_texts(message) }
+        match event {
+            .Start | .Empty if is_over => fail unreadable_texts("Something follows the list.")
+            .Start if list == "" => list = r.name().to_owned()
+            .Empty if list == "" => is_over = true
+            .Empty => if r.local() == "si" { out.push("", []) }
+            .Start => {
+                let is_item = r.local() == "si"
+                r.skip() catch { office_files.Error { message } => fail unreadable_texts(message) }
+                if is_item {
+                    let x = office_files.Xml.parse(text[start..r.to].clone(), .Sheet) catch {
+                        office_files.Error { message } => fail unreadable_texts(message)
+                    }
+                    let own = read_text_item(x, x.root(), styles)
+                    out.push(own.text, own.runs)
+                }
+            }
+            .End => {
+                if is_over || r.name() != list { fail unreadable_texts("An element ends that did not start.") }
+                is_over = true
+            }
+            _ => {}
+        }
+        s.at = r.to
+    }
+    if !is_over { fail unreadable_texts("The list does not end.") }
+    if out.len() > MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
+    out
+}
+
+/// After the start of an item, takes its text when it has nothing else.
+fn Scan.plain_item(mut s: Scan, item: [u8], plain: [u8]) -> bool {
+    if !s.open(plain) { return false }
+    let is_closed = s.skip_attributes() ?? return false
+    if is_closed {
+        s.from = s.at
+        s.value_to = s.at
+    } else if !s.text_of(plain) {
+        return false
+    }
+    s.close(item)
+}
+
+/// The prefix of the first element, with its colon.
+fn list_prefix(text: str) -> str {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => return "" }
+        if event == .Done { return "" }
+        if event == .Start || event == .Empty {
+            let name = r.name()
+            return name[..name.len() - r.local().len()].clone()
+        }
+    }
+}

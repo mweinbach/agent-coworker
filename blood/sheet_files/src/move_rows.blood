@@ -1,0 +1,333 @@
+/// Moves rows and columns of a sheet as text, and changes its formulas.
+namespace sheet_files
+
+/// Puts empty rows above a row. Rows that would leave the sheet are gone. Formulas and areas are not changed.
+pub fn SheetText.insert_rows(mut s: SheetText, at: u32, count: u32) fails { Error } {
+    s.must_be_loaded()?
+    if count == 0 || s.places.is_empty() { return }
+    let by = std.num.min(count, sheet_model.MAX_ROWS)
+    s.drop_rows_from(std.num.max(at, sheet_model.MAX_ROWS - by))?
+    if s.places.is_empty() { return }
+    for i in s.place_of(at)..s.places.len() {
+        let block = s.places[i].block.to_u64()
+        let (top, bottom) = (s.places[i].first(s.blocks[block]), s.places[i].last(s.blocks[block]))
+        if top >= at {
+            s.places[i].moved += by.to_i64()
+            s.is_changed = true
+            s.is_ahead = true
+        } else if bottom >= at {
+            // The numbers in the text of a block have to stay on the sheet, also when it moved up before.
+            if s.blocks[block].last >= sheet_model.MAX_ROWS - by { s.renumber(i)? }
+            block = s.open_block(i)?
+            let from = (at.to_i64() - s.places[i].moved).to_u32()
+            for k in s.blocks[block].rows.place(from)..s.blocks[block].rows.rows.len() { s.blocks[block].rows.rows[k].number += by }
+            s.blocks[block].last += by
+        }
+    }
+}
+
+/// Takes out all rows from one on.
+fn SheetText.drop_rows_from(mut s: SheetText, row: u32) fails { Error } {
+    while !s.places.is_empty() {
+        let at = s.places.len() - 1
+        let block = s.places[at].block.to_u64()
+        if s.places[at].last(s.blocks[block]) < row { return }
+        s.is_changed = true
+        s.is_ahead = true
+        if s.places[at].first(s.blocks[block]) >= row {
+            s.places.truncate(at)
+            continue
+        }
+        block = s.open_block(at)?
+        let keep = s.blocks[block].rows.place((row.to_i64() - s.places[at].moved).to_u32())
+        s.blocks[block].rows.rows.truncate(keep)
+        if keep == 0 { s.places.truncate(at) } else { s.fit_ends(block) }
+    }
+}
+
+/// Sets the first and last row of an open block that isn't empty.
+fn SheetText.fit_ends(mut s: SheetText, block: u64) {
+    let n = s.blocks[block].rows.rows.len()
+    s.blocks[block].first = s.blocks[block].rows.rows[0].number
+    s.blocks[block].last = s.blocks[block].rows.rows[n - 1].number
+}
+
+/// Takes rows out, and moves up those below. Formulas and areas are not changed.
+pub fn SheetText.delete_rows(mut s: SheetText, at: u32, count: u32) fails { Error } {
+    s.must_be_loaded()?
+    if count == 0 || s.places.is_empty() { return }
+    let end = at.to_u64() + count.to_u64()
+    let kept: Vec<Place> = []
+    for i in 0..s.places.len() {
+        let block = s.places[i].block.to_u64()
+        let top = s.places[i].first(s.blocks[block]).to_u64()
+        let bottom = s.places[i].last(s.blocks[block]).to_u64()
+        if bottom < at.to_u64() {
+            kept.push(s.places[i])
+            continue
+        }
+        s.is_changed = true
+        s.is_ahead = true
+        if top >= end {
+            kept.push(Place { block: s.places[i].block, moved: s.places[i].moved - count.to_i64() })
+            continue
+        }
+        if top >= at.to_u64() && bottom < end { continue }
+        block = s.open_block(i)?
+        // The rows that stay get the numbers of today.
+        let moved = s.places[i].moved
+        let rows: Vec<OpenRow> = []
+        for row in s.blocks[block].rows.rows {
+            let next = row
+            next.number = (row.number.to_i64() + moved).to_u32()
+            if next.number >= at && next.number.to_u64() < end { continue }
+            if next.number >= at { next.number -= count }
+            rows.push(next)
+        }
+        if rows.is_empty() { continue }
+        s.blocks[block].rows.rows = rows
+        s.fit_ends(block)
+        kept.push(Place { block: s.places[i].block })
+    }
+    s.places = kept
+}
+
+/// Puts empty columns left of a column. Cells that would leave the sheet are gone. Formulas and areas are not changed.
+pub fn SheetText.insert_cols(mut s: SheetText, at: u32, count: u32) fails { Error } {
+    let by = std.num.min(count, sheet_model.MAX_COLS)
+    s.each_row_apart() { mut parts =>
+        let from = parts.place(at)
+        if from < parts.cells.len() {
+            for i in from..parts.cells.len() { parts.cells[i].col += by }
+            parts.cells.truncate(parts.place(sheet_model.MAX_COLS))
+            parts.is_changed = true
+            parts.has_other_cells = true
+        }
+    }?
+}
+
+/// Takes columns out, and moves the ones right of them to the left. Formulas and areas are not changed.
+pub fn SheetText.delete_cols(mut s: SheetText, at: u32, count: u32) fails { Error } {
+    let by = std.num.min(count, sheet_model.MAX_COLS)
+    s.each_row_apart() { mut parts =>
+        let (from, to) = (parts.place(at), parts.place(at + by))
+        if from < parts.cells.len() {
+            let cells: Vec<CellPlace> = Vec.with_capacity(parts.cells.len())
+            for i in 0..parts.cells.len() {
+                if i >= from && i < to { continue }
+                let cell = parts.cells[i]
+                if i >= to { cell.col -= by }
+                cells.push(cell)
+            }
+            parts.cells = cells
+            parts.is_changed = true
+            parts.has_other_cells = true
+        }
+    }?
+}
+
+/// Changes all rows, one block after the other.
+fn SheetText.each_row_apart(mut s: SheetText, change: |mut RowParts| -> ()) fails { Error } {
+    s.must_be_loaded()?
+    for at in 0..s.places.len() {
+        let was_open = s.blocks[s.places[at].block.to_u64()].held is .Open
+        let block = s.open_block(at)?
+        for i in 0..s.blocks[block].rows.rows.len() {
+            let parts = s.blocks[block].rows.parts_at(i, s.tags)?
+            change(mut s.blocks[block].rows.parts[parts])
+        }
+        if !was_open { s.close(block)? }
+    }
+}
+
+/// A formula of a sheet, in the form of the file.
+@derive(Eq, Show)
+pub struct FileFormula { pub row: u32, pub col: u32, pub formula: FormulaText }
+
+/// Which formulas [[SheetText.formulas]] gives.
+@derive(Copy, Eq, Show)
+pub enum FormulaChoice {
+    All
+    /// Those with settings of their own: shared formulas, arrays, and what-if tables.
+    Marked
+}
+
+/// The formulas of the cells from top to bottom.
+pub fn SheetText.formulas(mut s: SheetText, choice: FormulaChoice) -> Vec<FileFormula> fails { Error } {
+    s.must_be_loaded()?
+    let out: Vec<FileFormula> = []
+    for at in 0..s.places.len() {
+        let block = s.places[at].block.to_u64()
+        if !s.blocks[block].has_formulas || (choice == .Marked && !s.blocks[block].has_marks) { continue }
+        let text = s.block_text(block, 0)?
+        if has_markup(text) {
+            for own in s.odd_formulas(text, s.places[at].moved)? {
+                let formula = own.cell.formula.clone() ?? continue
+                if choice == .All || !formula.attrs.is_empty() { out.push(FileFormula { row: own.row, col: own.col, formula }) }
+            }
+            continue
+        }
+        let walk = FormulaWalk { at: 0 }
+        while walk.next(text, s.tags)? {
+            let attrs = plain_attributes(text[walk.from..walk.inside].clone())?
+            if choice == .Marked && attrs.is_empty() { continue }
+            out.push(FileFormula {
+                row: (walk.row.to_i64() + s.places[at].moved).to_u32()
+                col: walk.col
+                formula: FormulaText { attrs, text: office_files.plain_text(text[walk.inside..walk.to]) }
+            })
+        }
+    }
+    out
+}
+
+/// Whether there are comments or raw text in some rows, where a tag isn't always one.
+fn has_markup(text: str) -> bool { std.bytes.find(text, 0, text.len(), "<!") < text.len() }
+
+/// A cell with a formula that was read as XML.
+struct FormulaCell { row: u32, col: u32, cell: CellText }
+
+/// The cells with formulas in the text of a block with such markup.
+fn SheetText.odd_formulas(s: SheetText, text: str, moved: i64) -> Vec<FormulaCell> fails { Error } {
+    let out: Vec<FormulaCell> = []
+    let own = OpenRows.new(text.clone(), s.tags)?
+    for row in own.rows {
+        let parts = RowParts.new(own.text, row.from, row.to, s.tags)?
+        for place in parts.cells {
+            let cell = CellText.parse(own.text[place.from..place.to].clone())?
+            if cell.formula.is_some() { out.push(FormulaCell { row: (row.number.to_i64() + moved).to_u32(), col: place.col, cell }) }
+        }
+    }
+    out
+}
+
+/// Goes from one cell with a formula to the next, or from each cell to the next.
+@derive(Copy)
+struct FormulaWalk {
+    at: u64
+    wants_all: bool = false
+    is_in_row: bool = false
+    next_row: u32 = 0
+    next_col: u32 = 0
+    /// The address of the cell.
+    row: u32 = 0
+    col: u32 = 0
+    /// Where the tag of the formula starts, where its text starts and where that ends.
+    from: u64 = 0
+    inside: u64 = 0
+    to: u64 = 0
+}
+
+fn FormulaWalk.next(mut w: FormulaWalk, text: str, tags: Tags) -> bool fails { Error } {
+    let to = text.len()
+    let s = Scan.part(text, w.at, to)
+    let row_tag: [u8] = tags.row
+    let cell_tag: [u8] = tags.cell
+    let formula_tag: [u8] = tags.formula
+    loop {
+        s.skip_space()
+        if s.at >= to { return false }
+        let start = s.at
+        if !w.is_in_row {
+            if s.open(row_tag) {
+                let tag = read_tag(mut s)?
+                w.row = row_of(s.data[tag.address_from..tag.address_to]) ?? w.next_row
+                w.next_row = w.row + 1
+                w.next_col = 0
+                w.is_in_row = !tag.is_closed
+            } else {
+                s.at = end_of_element(text, start, to)?
+            }
+            continue
+        }
+        if s.open(cell_tag) {
+            let tag = read_tag(mut s)?
+            w.col = w.next_col
+            if read_address(s.data, text, tag) is .Some((_, col)) { w.col = col }
+            w.next_col = w.col + 1
+            if tag.is_closed {
+                if !w.wants_all { continue }
+                w.at = s.at
+                return true
+            }
+            s.skip_space()
+            let from = s.at
+            // The formula comes first in nearly all cells.
+            let end = cell_end(text, start, tag.to, to, tags)?
+            if w.wants_all {
+                w.at = end
+                return true
+            }
+            while !s.open(formula_tag) {
+                s.at += 1
+                while s.at < end && s.data[s.at] != '<' { s.at += 1 }
+                if s.at >= end { break }
+                from = s.at
+            }
+            let is_found = s.at < end
+            w.at = end
+            if is_found {
+                let own = read_tag(mut s)?
+                w.from = from
+                w.inside = own.to
+                w.to = own.to
+                if !own.is_closed {
+                    let close = "</${tags.formula}"
+                    w.to = std.bytes.find(s.data, own.to, end, close)
+                    if w.to == end { fail unreadable_cells("A formula does not end.") }
+                }
+                return true
+            }
+            s.at = end
+        } else if s.close(row_tag) {
+            w.is_in_row = false
+        } else {
+            s.at = end_of_element(text, start, to)?
+        }
+    }
+}
+
+/// Changes the text of formulas, in the form of the file, and gives the cells whose formula is another one now. `change`
+/// gives nothing for a formula that stays. Followers of a shared formula have no text, so it doesn't get them.
+pub fn SheetText.change_formulas(mut s: SheetText, change: |str| -> Option<str>) -> Vec<(u32, u32)> fails { Error } {
+    s.must_be_loaded()?
+    let changed: Vec<(u32, u32)> = []
+    for at in 0..s.places.len() {
+        let block = s.places[at].block.to_u64()
+        if !s.blocks[block].has_formulas { continue }
+        let text = s.block_text(block, 0)?
+        if has_markup(text) {
+            for own in s.odd_formulas(text, s.places[at].moved)? {
+                let formula = own.cell.formula.clone() ?? continue
+                if sheet_model.trim(formula.text).is_empty() { continue }
+                let .Some(new) = change(formula.text) else { continue }
+                if new == formula.text { continue }
+                let cell = own.cell.clone()
+                formula.text = new
+                cell.formula = .Some(formula)
+                s.set_cell(own.row, own.col, cell)?
+                changed.push((own.row, own.col))
+            }
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        let copied: u64 = 0
+        let walk = FormulaWalk { at: 0 }
+        while walk.next(text, s.tags)? {
+            if walk.inside == walk.to { continue }
+            let old = office_files.plain_text(text[walk.inside..walk.to])
+            if sheet_model.trim(old).is_empty() { continue }
+            let .Some(new) = change(old) else { continue }
+            if new == old { continue }
+            if copied == 0 { out.reserve(text.len() + 1024) }
+            out.push_str(text[copied..walk.inside])
+            office_files.push_escaped(mut out, new, .Sheet, false)
+            copied = walk.to
+            changed.push(((walk.row.to_i64() + s.places[at].moved).to_u32(), walk.col))
+        }
+        if copied == 0 { continue }
+        out.push_str(text[copied..])
+        s.set_block_text(at, written(move out))
+    }
+    changed
+}

@@ -1,5 +1,36 @@
 /// `sheet_files`: reads workbooks from .xlsx files, keeps what it doesn't know, and writes the parts that changed.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// See docs/blood-office.md.
+///
+/// - [[XlsxFile]] is an open workbook. [[XlsxFile.read]] gives the `Workbook`. After that, each change goes into both, and
+///   [[XlsxFile.save]] writes the parts that changed.
+/// - [[SheetText]] has the rows of a sheet as text, in blocks of which only the ones that change are taken apart.
+///   [[CellText]] is one of its cells.
+/// - [[blank_xlsx]], [[to_xlsx]] and [[new_package]] make new files.
+/// - [[read_block]] and [[range_of]] find what a chart shows in the cells, and [[read_slicers]] and [[new_cache]] read and
+///   write slicers and timelines.
+///
+/// Sheets are read one after the other on one thread. That is as quick as Rust on many: reading is mostly one pass over the
+/// text. Only packing a sheet that changed everywhere would gain from more threads.
+///
+/// ## Different from Rust on purpose
+///
+/// - A sheet of which only the first cells are read keeps the others when it is changed and saved. Rust drops them.
+/// - Margins of headers and footers come back in a new file. Rust writes 0.3 for all.
+/// - A part that two sheets share changes for both. Rust keeps two copies, and the one that is saved last wins.
+/// - Rows whose cells stay in their columns keep their `spans`. Rust drops it for all.
+/// - A list of texts with tags that don't match is refused. Rust skips the text, and then all later ones are wrong.
+/// - A wrong tag in the rows is refused. Rust doesn't compare the names of end tags there.
+/// - From `office_files`: an attribute that comes twice is read, an unknown entity stays while the rest of its text is
+///   read, and relations without a type are left out.
+/// - Sizes have more digits, as they are 64 bits long.
+/// - Limits, so that a small file can't take all memory: 2 GB of sheets in all, 256 MB of copies of shared formulas,
+///   10 million copied runs of rich text and choices of slicers, and 100,000 rules on 1 million areas in a sheet.
+/// - The time of filters such as "this month" in slicers comes from the caller, see [[XlsxFile.now]].
 namespace sheet_files
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }

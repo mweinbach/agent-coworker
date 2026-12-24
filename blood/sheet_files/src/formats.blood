@@ -1,0 +1,71 @@
+/// The number formats of a workbook for its pivot tables.
+namespace sheet_files
+
+/// Number formats as `sheet_pivots` asks for them. It has a copy of the workbook's own, so that a pivot table can be written
+/// while the styles are read. Give it to [[XlsxFile.add_formats]] after writing, which adds what is new to the styles.
+///
+///     let formats = file.formats()
+///     sheet_pivots.write_table(mut tree, pivot, cache, changes, mut formats)?
+///     file.add_formats(formats)?
+pub struct BookFormats {
+    priv codes: std.BTreeMap<u32, str> = std.BTreeMap.new()
+    priv ids: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv next: u32 = 164
+    priv added: Vec<AddedFormat> = []
+}
+
+struct AddedFormat { id: u32, code: str }
+
+/// The first number of 32 bits that no program gives out by itself.
+const LAST_FORMAT: u32 = 65_535
+
+fn BookFormats.note(mut f: BookFormats, id: u32, code: str) {
+    if !f.codes.contains(id) { f.codes.insert(id, code.clone()) }
+    if !f.ids.contains(code) { f.ids.insert(code.clone(), id) }
+}
+
+pub impl sheet_pivots.Formats for BookFormats {
+    fn code(formats: BookFormats, id: u32) -> str {
+        if formats.codes.get_cloned(id) is .Some(own) { return own }
+        sheet_model.builtin_format(id) ?? "General"
+    }
+
+    fn id(mut formats: BookFormats, code: str) -> u32 {
+        if sheet_model.builtin_id(code) is .Some(id) { return id }
+        if formats.ids.get_cloned(code) is .Some(id) { return id }
+        // The same number that the styles will give it.
+        let id = formats.next
+        if id > LAST_FORMAT {
+            id = 164
+            while formats.codes.contains(id) { id += 1 }
+        } else {
+            formats.next += 1
+        }
+        formats.note(id, code)
+        formats.added.push(AddedFormat { id, code: code.clone() })
+        id
+    }
+}
+
+/// The number formats of the workbook as they are now.
+pub fn XlsxFile.formats(f: XlsxFile) -> BookFormats {
+    let out = BookFormats {}
+    let x = f.styles_xml()
+    let .Some(list) = x.child(x.root(), "numFmts") else { return out }
+    for e in x.all(list, "numFmt") {
+        let id = x.whole(e, "numFmtId") ?? continue
+        if id > 0xFFFF_FFFF { continue }
+        out.note(id.to_u32(), x.attr(e, "formatCode") ?? continue)
+        if id < 0xFFFF_FFFF { out.next = std.num.max(out.next, id.to_u32() + 1) }
+    }
+    out
+}
+
+/// Adds the formats that are new to the styles.
+pub fn XlsxFile.add_formats(mut f: XlsxFile, formats: BookFormats) fails { Error } {
+    if formats.added.is_empty() { return }
+    let tree = f.change_styles()?
+    for own in formats.added {
+        if f.styles.format_id(mut f.package.trees[tree], own.code) != own.id.to_u64() { fail error("The styles of the workbook changed in the meantime.") }
+    }
+}

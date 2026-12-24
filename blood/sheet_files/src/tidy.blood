@@ -1,0 +1,174 @@
+/// Puts rows in order whose text is unusual: out of order, twice, without numbers, or with other prefixes.
+namespace sheet_files
+
+@derive(Copy)
+struct LooseRow { row: u32, from: u64, to: u64 }
+
+@derive(Copy)
+struct LooseCell { row: u32, col: u32, from: u64, to: u64 }
+
+/// Something in a row that is no cell.
+@derive(Copy)
+struct LooseRest { row: u32, from: u64, to: u64 }
+
+/// The rows in `text[from..to]` one after the other, each with all of its cells in their order and with their addresses. The
+/// last one of two cells with the same address counts. The number of a row decides where its cells are, whatever they say.
+///
+/// Cells after the first `most` are left out, and the flag says whether there were more.
+fn tidy_rows(text: str, from: u64, to: u64, prefix: str, most: u64) -> (str, bool) fails { Error } {
+    let rows: Vec<LooseRow> = []
+    let cells: Vec<LooseCell> = []
+    let rests: Vec<LooseRest> = []
+    let is_cut = false
+    let next_row: u32 = 0
+    let next_col: u32 = 0
+    let is_in_row = false
+    let r = office_files.XmlReader.from_place(text, from)
+    loop {
+        let event = r.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+        if event == .Done || r.from >= to { break }
+        if event == .End {
+            if r.local() == "row" { is_in_row = false }
+            continue
+        }
+        if event != .Start && event != .Empty { continue }
+        if !is_in_row {
+            if r.local() != "row" { continue }
+            let number: Option<u32> = .None
+            if r.attr("r") is .Some(own) { number = row_of(own) }
+            let row = number ?? next_row
+            if row >= sheet_model.MAX_ROWS { fail unreadable_cells("It has too many rows.") }
+            next_row = row + 1
+            next_col = 0
+            rows.push(LooseRow { row, from: r.from, to: r.to })
+            is_in_row = event == .Start
+            continue
+        }
+        let start = r.from
+        let row = next_row - 1
+        if r.local() != "c" {
+            r.skip() catch { office_files.Error { message } => fail unreadable_cells(message) }
+            rests.push(LooseRest { row, from: start, to: r.to })
+            continue
+        }
+        if cells.len() == most {
+            is_cut = true
+            break
+        }
+        let col = next_col
+        if r.attr("r") is .Some(own) && sheet_model.Area.parse(own) is .Some(area) { col = area.left }
+        if col >= sheet_model.MAX_COLS { fail unreadable_cells("A row has too many cells.") }
+        next_col = col + 1
+        r.skip() catch { office_files.Error { message } => fail unreadable_cells(message) }
+        cells.push(LooseCell { row, col, from: start, to: r.to })
+    }
+    rows.sort_by { a, b => if a.row != b.row { a.row.cmp(b.row) } else { a.from.cmp(b.from) } }
+    cells.sort_by { a, b =>
+        if a.row != b.row { a.row.cmp(b.row) } else if a.col != b.col { a.col.cmp(b.col) } else { a.from.cmp(b.from) }
+    }
+    rests.sort_by { a, b => if a.row != b.row { a.row.cmp(b.row) } else { a.from.cmp(b.from) } }
+    let out = std.bytes.Bytes.with_capacity(to - from + rows.len() * 16)
+    let (cell_at, rest_at) = (0u64, 0u64)
+    for i in 0..rows.len() {
+        let row = rows[i].row
+        if i > 0 && rows[i - 1].row == row { continue }
+        out.push_byte('<')
+        out.push_str(prefix)
+        out.push_str("row")
+        push_attributes(mut out, text[rows[i].from..rows[i].to], "r", "${row + 1}")?
+        out.push_byte('>')
+        while cell_at < cells.len() && cells[cell_at].row == row {
+            let own = cells[cell_at]
+            cell_at += 1
+            if cell_at < cells.len() && cells[cell_at].row == row && cells[cell_at].col == own.col { continue }
+            push_cell(mut out, text[own.from..own.to], prefix, row, own.col)?
+        }
+        while rest_at < rests.len() && rests[rest_at].row == row {
+            out.push_str(text[rests[rest_at].from..rests[rest_at].to])
+            rest_at += 1
+        }
+        out.push_str("</")
+        out.push_str(prefix)
+        out.push_str("row>")
+    }
+    (written(move out), is_cut)
+}
+
+/// The text in a buffer that was filled from texts.
+fn written(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
+
+/// Adds the attributes of the start tag in `tag`, with another value for one of them, which comes last when it is new.
+fn push_attributes(mut out: std.bytes.Bytes, tag: str, name: str, value: str) fails { Error } {
+    let b: [u8] = tag
+    let from: u64 = 1
+    while from < b.len && !is_space(b[from]) && b[from] != '>' && b[from] != '/' { from += 1 }
+    let s = Scan.part(b, from, b.len)
+    let start = out.len()
+    let copied = from
+    let is_done = false
+    loop {
+        let before = s.at
+        match s.attribute() {
+            .Attribute => if !is_done && s.is_key(name) {
+                out.push_bytes(b[copied..s.from])
+                out.push_str(value)
+                copied = s.value_to
+                is_done = true
+            }
+            .End | .Closed => {
+                let end = before
+                while end > copied && is_space(b[end - 1]) { end -= 1 }
+                out.push_bytes(b[copied..end])
+                break
+            }
+            .Odd => {
+                // The tree knows all ways to write attributes.
+                out.truncate(start)
+                is_done = false
+                let whole = if is_at(b, b.len - 2, b"/>") { "$tag" } else { "${tag[..tag.len() - 1]}/>" }
+                let x = office_files.Xml.parse(whole, .Sheet) catch { office_files.Error { message } => fail unreadable_cells(message) }
+                for own in x.attrs(x.root()) {
+                    if own.name == name {
+                        push_attribute(mut out, name, value)
+                        is_done = true
+                    } else {
+                        push_attribute(mut out, own.name, own.value)
+                    }
+                }
+                break
+            }
+        }
+    }
+    if !is_done { push_attribute(mut out, name, value) }
+}
+
+fn push_attribute(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    out.push_str(office_files.escape_attribute(value, .Sheet))
+    out.push_byte('"')
+}
+
+/// Adds the text of a cell with another address.
+fn push_cell(mut out: std.bytes.Bytes, cell: str, prefix: str, row: u32, col: u32) fails { Error } {
+    let b: [u8] = cell
+    let r = office_files.XmlReader.from_place(cell, 0)
+    let event = r.next() catch { office_files.Error { message } => fail unreadable_cells(message) }
+    let tag_end = r.to
+    out.push_byte('<')
+    out.push_str(prefix)
+    out.push_byte('c')
+    push_attributes(mut out, cell[..tag_end], "r", sheet_model.cell_name(row, col))?
+    if event != .Start {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte('>')
+    let end = b.len
+    while end > tag_end && b[end - 1] != '<' { end -= 1 }
+    if end > tag_end { out.push_bytes(b[tag_end..end - 1]) }
+    out.push_str("</")
+    out.push_str(prefix)
+    out.push_str("c>")
+}

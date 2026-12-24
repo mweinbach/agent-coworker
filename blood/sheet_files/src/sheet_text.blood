@@ -1,0 +1,552 @@
+/// The part of a sheet: a tree for everything but the rows, and the rows as text in blocks.
+///
+/// A sheet can have hundreds of megabytes of rows. So only a block that changes is taken apart, and the others are neither
+/// read, nor written, nor packed again.
+namespace sheet_files
+
+/// The order the format prescribes for what is in a sheet.
+pub const ORDER: [str; 39] = [
+    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection", "protectedRanges",
+    "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
+    "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks",
+    "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF",
+    "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst",
+]
+
+/// Where the text of a block is.
+enum Held {
+    /// A stretch of the whole part, see [[SheetText.whole]].
+    Whole { from: u64, to: u64 }
+    Text(str)
+    Packed(office_files.Packed)
+    /// Packed only to take less memory, and once more before it goes into a file.
+    Draft(office_files.Packed)
+    /// Taken apart, see [[Block.rows]].
+    Open
+}
+
+/// Some rows that follow each other. Its rows have the numbers of its text.
+struct Block {
+    held: Held
+    rows: OpenRows = OpenRows {}
+    /// Whether nothing changed in the rows since they were taken apart. Reading a cell takes them apart, too.
+    is_same: bool = false
+    /// Then this is what held them before, or `Open` when that is the text in `rows`.
+    source: Held = .Open
+    first: u32
+    last: u32
+    has_formulas: bool
+    has_marks: bool
+    /// Where its cells are, unless it changed.
+    bounds: Option<Bounds> = .None
+    /// Who made it, see [[SheetText.epoch]].
+    epoch: u64
+}
+
+/// A block, and how far its rows moved since its text was written.
+@derive(Copy, Eq)
+struct Place { block: u32, moved: i64 = 0 }
+
+/// What [[SheetText.restore]] goes back to.
+struct SheetState { state: u64, places: Vec<Place>, frame: office_files.XmlVersion, is_ahead: bool, epoch: u64 }
+
+/// The part of a sheet.
+///
+/// `frame` is its tree without the rows. It can be changed like any other tree, see [[ORDER]]. The rows are changed with the
+/// functions here, which take the text from the package when they are first needed: call [[XlsxFile.open_text]] before.
+pub struct SheetText {
+    pub frame: office_files.Xml
+    priv tags: Tags
+    priv sizes: BlockSizes = BlockSizes {}
+    priv prefix: str
+    /// The whole part, which the blocks point into. Empty until something changes, and after saving.
+    priv whole: str = ""
+    priv is_loaded: bool = false
+    /// Whether the rows have to be put in order before they can change.
+    priv is_untidy: bool = false
+    /// Every block that a state of the sheet has. New ones come at the end.
+    priv blocks: Vec<Block> = []
+    /// The blocks from top to bottom.
+    priv places: Vec<Place> = []
+    priv states: Vec<SheetState> = []
+    /// The state that was made or restored last.
+    priv at: u64 = 0
+    priv next_state: u64 = 1
+    /// Only blocks of the present epoch may change. Others belong to an older state, too.
+    priv epoch: u64 = 1
+    priv is_changed: bool = false
+    /// Whether the part in the package is older than this.
+    priv is_ahead: bool = false
+    /// The blocks that are taken apart.
+    priv open: Vec<u32> = []
+    priv plain_bytes: u64 = 0
+}
+
+/// Where the rows are in a part.
+@derive(Copy, Eq, Show)
+struct RowsPlace {
+    from: u64
+    to: u64
+    /// Whether the text between the two is a tag such as `<sheetData/>` instead of rows.
+    is_tag: bool
+}
+
+/// Finds the content of `sheetData`.
+fn find_rows(text: str) -> Option<RowsPlace> fails { Error } {
+    let r = office_files.XmlReader.new(text)
+    loop {
+        let event = r.next() catch { office_files.Error { message } => fail error("The sheet cannot be read. $message") }
+        if event == .Done { return .None }
+        if event == .Empty && r.depth() == 1 && r.local() == "sheetData" {
+            return .Some(RowsPlace { from: r.from, to: r.to, is_tag: true })
+        }
+        if event == .Start && r.depth() == 2 && r.local() == "sheetData" {
+            let from = r.to
+            let to = std.bytes.find(text, from, text.len(), "</${r.name()}")
+            if to == text.len() { fail error("The sheet's cells do not end.") }
+            return .Some(RowsPlace { from, to, is_tag: false })
+        }
+    }
+}
+
+/// The tree of everything but the rows, and where the rows are.
+fn SheetText.new(text: str) -> (SheetText, RowsPlace) fails { Error } {
+    let found = find_rows(text)?
+    let rows = found ?? RowsPlace { from: text.len(), to: text.len(), is_tag: true }
+    let frame = if rows.is_tag { "$text" } else { "${text[..rows.from]}${text[rows.to..]}" }
+    let x = office_files.Xml.parse(frame, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let full = x.full_name(x.root())
+    let prefix = full[..full.len() - office_files.local_name(full).len()].clone()
+    (SheetText { frame: x, tags: Tags.new(prefix), prefix }, rows)
+}
+
+/// The prefix of the names in this part, with its colon. Mostly there is none.
+pub fn SheetText.prefix(s: SheetText) -> view str { s.prefix }
+
+/// Remembers where the rows are that were read.
+fn SheetText.set_stretches(mut s: SheetText, stretches: [Stretch]) {
+    s.blocks = []
+    s.places = []
+    for piece in stretches {
+        s.places.push(Place { block: s.blocks.len().to_u32() })
+        s.blocks.push(Block {
+            held: .Whole { from: piece.from, to: piece.to }, first: piece.first, last: piece.last
+            has_formulas: piece.has_formulas, has_marks: piece.has_marks, bounds: .Some(piece.bounds), epoch: 0
+        })
+    }
+}
+
+pub fn SheetText.is_loaded(s: SheetText) -> bool { s.is_loaded }
+
+/// Takes the text of the part, so that rows can change.
+fn SheetText.load(mut s: SheetText, move text: str) fails { Error } {
+    if s.is_loaded { return }
+    if s.is_untidy {
+        let stretches: Vec<Stretch> = []
+        if find_rows(text)? is .Some(place) && !place.is_tag {
+            stretches = stretches_of(text, place.from, place.to, s.tags, s.sizes)? ?? {
+                text = tidy_rows(text, place.from, place.to, s.prefix, std.u64.MAX)?.0
+                stretches_of(text, 0, text.len(), s.tags, s.sizes)? ?? fail unreadable_cells("Its rows are not in order.")
+            }
+        }
+        s.set_stretches(stretches)
+        // Until now only the frame can have changed.
+        for state in mut s.states { state.places = s.places.clone() }
+        s.is_untidy = false
+    }
+    s.whole = text
+    s.is_loaded = true
+}
+
+/// Divides rows into blocks. None when they are not in order, or have no numbers.
+fn stretches_of(text: str, from: u64, to: u64, tags: Tags, sizes: BlockSizes) -> Option<Vec<Stretch>> fails { Error } {
+    let r = CellReader.new(std.u64.MAX)
+    r.sizes = sizes
+    let none = SharedStrings {}
+    let theme = sheet_model.Theme.usual()
+    let x = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let styles = sheet_parts.StyleSheet.new(x, theme)
+    let about = Context { strings: none, styles, tables: [], date1904: false }
+    if r.read(text, from, to, tags, about)? == .Unordered || r.lacks_numbers { return .None }
+    .Some(r.stretches)
+}
+
+fn SheetText.must_be_loaded(s: SheetText) fails { Error } {
+    if !s.is_loaded { fail error("The sheet has to be opened before it is changed.") }
+}
+
+// Blocks
+
+fn Place.first(p: Place, b: Block) -> u32 { (b.first.to_i64() + p.moved).to_u32() }
+
+fn Place.last(p: Place, b: Block) -> u32 { (b.last.to_i64() + p.moved).to_u32() }
+
+/// The place of the last block that starts at a row or above it, or the first one.
+fn SheetText.place_of(s: SheetText, row: u32) -> u64 {
+    let (low, high) = (0u64, s.places.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        let p = s.places[middle]
+        if p.first(s.blocks[p.block.to_u64()]) <= row { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}
+
+/// The text of a block with the numbers that it has.
+fn SheetText.block_text(s: SheetText, block: u64, moved: i64) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    s.push_block(mut out, block, moved)?
+    written(move out)
+}
+
+/// Adds the text of a block, `moved` rows further down.
+fn SheetText.push_block(s: SheetText, mut out: std.bytes.Bytes, block: u64, moved: i64) fails { Error } {
+    match s.blocks[block].held {
+        .Whole { from, to } => {
+            if moved == 0 {
+                out.push_str(s.whole[from..to])
+            } else {
+                let text = s.whole[from..to].clone()
+                push_moved_rows(mut out, text, moved, s.tags)?
+            }
+        }
+        .Text(text) => if moved == 0 { out.push_str(text) } else { push_moved_rows(mut out, text, moved, s.tags)? }
+        .Packed(packed) | .Draft(packed) => {
+            let text = text_of_packed(packed)
+            if moved == 0 { out.push_str(text) } else { push_moved_rows(mut out, text, moved, s.tags)? }
+        }
+        .Open => {
+            if s.blocks[block].is_same && moved == 0 { out.push_str(s.blocks[block].rows.text) } else { s.blocks[block].rows.write(moved, s.tags, mut out)? }
+        }
+    }
+}
+
+fn text_of_packed(packed: office_files.Packed) -> str {
+    let bytes = packed.unpack()
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move bytes))
+}
+
+/// Makes sure that the block at a place belongs only to the present state, and gives its number.
+fn SheetText.own_block(mut s: SheetText, at: u64) -> u64 fails { Error } {
+    s.is_changed = true
+    s.is_ahead = true
+    let block = s.places[at].block.to_u64()
+    if s.blocks[block].epoch == s.epoch {
+        s.blocks[block].bounds = .None
+        return block
+    }
+    let own = s.blocks.len()
+    if s.blocks[block].held is .Open && s.blocks[block].is_same {
+        // The older state gets back what it had, and this one the rows that are taken apart already.
+        let rows = std.mem.take(mut s.blocks[block].rows)
+        s.give_back(block, rows.text)
+        s.add_own(at, .Open)
+        s.blocks[own].rows = rows
+        s.blocks[own].is_same = true
+        s.open.push(own.to_u32())
+        return own
+    }
+    s.close(block)?
+    let text = s.block_text(block, 0)?
+    s.add_own(at, .Open)
+    s.keep_text(own, move text)
+    own
+}
+
+/// Puts a new block that belongs only to the present state in place of the one there.
+fn SheetText.add_own(mut s: SheetText, at: u64, move held: Held) {
+    let old = s.places[at].block.to_u64()
+    s.blocks.push(Block {
+        held, first: s.blocks[old].first, last: s.blocks[old].last, has_formulas: s.blocks[old].has_formulas
+        has_marks: s.blocks[old].has_marks, epoch: s.epoch
+    })
+    s.places[at].block = (s.blocks.len() - 1).to_u32()
+}
+
+/// Gives the block at a place other text, without a look at the old one when an older state has that, too.
+fn SheetText.set_block_text(mut s: SheetText, at: u64, move text: str) {
+    s.is_changed = true
+    s.is_ahead = true
+    let block = s.places[at].block.to_u64()
+    if s.blocks[block].epoch == s.epoch {
+        s.empty_block(block)
+        s.blocks[block].bounds = .None
+    } else {
+        s.add_own(at, .Open)
+        block = s.blocks.len() - 1
+    }
+    s.keep_text(block, move text)
+}
+
+/// Holds a block as before it was taken apart, when nothing changed in it.
+fn SheetText.give_back(mut s: SheetText, block: u64, text: str) {
+    s.blocks[block].is_same = false
+    let source = std.mem.replace(mut s.blocks[block].source, .Open)
+    if source is .Open { s.keep_text(block, text.clone()) } else { s.blocks[block].held = source }
+}
+
+/// Puts a block back into text when it was taken apart.
+fn SheetText.close(mut s: SheetText, block: u64) fails { Error } {
+    if !(s.blocks[block].held is .Open) { return }
+    if s.blocks[block].is_same {
+        let rows = std.mem.take(mut s.blocks[block].rows)
+        s.give_back(block, rows.text)
+        return
+    }
+    let text = s.block_text(block, 0)?
+    s.blocks[block].rows = OpenRows {}
+    s.keep_text(block, move text)
+}
+
+/// Gives a block its text. When much text isn't packed already, this one is.
+fn SheetText.keep_text(mut s: SheetText, block: u64, move text: str) {
+    s.plain_bytes += text.len()
+    s.blocks[block].held = if s.plain_bytes > s.sizes.plain { .Draft(office_files.Packed.quick(text)) } else { .Text(text) }
+}
+
+/// Takes the block at a place apart to change it, and gives its number.
+fn SheetText.open_block(mut s: SheetText, at: u64) -> u64 fails { Error } {
+    let block = s.own_block(at)?
+    if s.blocks[block].held is .Open {
+        let waste = s.blocks[block].rows.waste
+        if waste < 1 << 20 || waste < s.blocks[block].rows.text.len() / 2 {
+            s.blocks[block].is_same = false
+            s.blocks[block].source = .Open
+            return block
+        }
+        s.close(block)?
+    }
+    s.take_apart(block)?
+    s.blocks[block].is_same = false
+    s.blocks[block].source = .Open
+    block
+}
+
+/// Takes the rows of a block apart. That alone changes nothing, whichever states have the block.
+fn SheetText.take_apart(mut s: SheetText, block: u64) fails { Error } {
+    let text = ""
+    if s.blocks[block].held is .Text(_) {
+        if std.mem.replace(mut s.blocks[block].held, .Open) is .Text(own) { text = own.clone() }
+        s.plain_bytes -= std.num.min(text.len(), s.plain_bytes)
+    } else {
+        text = s.block_text(block, 0)?
+    }
+    s.blocks[block].rows = OpenRows.new(move text, s.tags)?
+    s.blocks[block].source = std.mem.replace(mut s.blocks[block].held, .Open)
+    s.blocks[block].is_same = true
+    s.make_room(block)?
+}
+
+/// Closes the other blocks when they take too much memory.
+fn SheetText.make_room(mut s: SheetText, block: u64) fails { Error } {
+    s.open.push(block.to_u32())
+    if s.open.len() % s.sizes.opened != 0 { return }
+    let size: u64 = 0
+    let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    for at in s.open {
+        if seen.insert(at) { size += s.blocks[at.to_u64()].rows.size() }
+    }
+    if size < s.sizes.open { return }
+    let old = std.mem.take(mut s.open)
+    for at in old { if at.to_u64() != block { s.close(at.to_u64())? } }
+    s.open.push(block.to_u32())
+}
+
+// Cells and rows
+
+/// The block of a row that is there, taken apart, and the place of the row in it.
+fn SheetText.find_row(mut s: SheetText, row: u32) -> Option<(u64, u64)> fails { Error } {
+    s.must_be_loaded()?
+    if s.places.is_empty() { return .None }
+    let at = s.place_of(row)
+    let block = s.places[at].block.to_u64()
+    if row < s.places[at].first(s.blocks[block]) || row > s.places[at].last(s.blocks[block]) { return .None }
+    let number = (row.to_i64() - s.places[at].moved).to_u32()
+    if !(s.blocks[block].held is .Open) { s.take_apart(block)? }
+    match s.blocks[block].rows.find(number) { .Some(place) => .Some((block, place)), .None => .None }
+}
+
+/// The block and the parts of a row that is about to change. The row is added when it isn't there.
+fn SheetText.row_to_change(mut s: SheetText, row: u32) -> (u64, u64) fails { Error } {
+    s.must_be_loaded()?
+    if row >= sheet_model.MAX_ROWS { fail unreadable_cells("It has too many rows.") }
+    let at = if s.places.is_empty() { 0 } else { s.place_of(row) }
+    if s.places.is_empty() { let _ = s.frame.ensure(s.frame.root(), "sheetData", ORDER) }
+    if s.is_past_full_block(at, row) {
+        // A long list of new rows does not become one huge block.
+        let place = if s.places.is_empty() { 0 } else { at + 1 }
+        s.blocks.push(Block { held: .Open, first: row, last: row, has_formulas: false, has_marks: false, epoch: s.epoch })
+        insert_item(mut s.places, place, Place { block: (s.blocks.len() - 1).to_u32() })
+        s.is_changed = true
+        s.is_ahead = true
+        at = place
+        s.make_room(s.blocks.len() - 1)?
+    }
+    let block = s.open_block(at)?
+    let number = row.to_i64() - s.places[at].moved
+    if number < 0 || number >= sheet_model.MAX_ROWS.to_i64() {
+        // The rows of this block came from far away. They get the numbers that they have now.
+        s.renumber(at)?
+        number = row.to_i64()
+        block = s.open_block(at)?
+    }
+    let own = number.to_u32()
+    let place = s.blocks[block].rows.make_row(own)
+    s.blocks[block].first = std.num.min(s.blocks[block].first, own)
+    s.blocks[block].last = std.num.max(s.blocks[block].last, own)
+    let parts = s.blocks[block].rows.parts_at(place, s.tags)?
+    (block, parts)
+}
+
+fn SheetText.is_past_full_block(s: SheetText, at: u64, row: u32) -> bool {
+    if s.places.is_empty() { return true }
+    let block = s.places[at].block.to_u64()
+    if row <= s.places[at].last(s.blocks[block]) { return false }
+    match s.blocks[block].held {
+        .Whole { from, to } => to - from >= s.sizes.block
+        .Text(text) => text.len() >= s.sizes.block
+        .Packed(packed) | .Draft(packed) => packed.len() >= s.sizes.block
+        .Open => s.blocks[block].rows.text.len() >= s.sizes.block
+    }
+}
+
+/// Writes the rows of a block with the numbers that they have now.
+fn SheetText.renumber(mut s: SheetText, at: u64) fails { Error } {
+    let block = s.own_block(at)?
+    let moved = s.places[at].moved
+    if moved == 0 { return }
+    let text = s.block_text(block, moved)?
+    s.empty_block(block)
+    s.blocks[block].first = (s.blocks[block].first.to_i64() + moved).to_u32()
+    s.blocks[block].last = (s.blocks[block].last.to_i64() + moved).to_u32()
+    s.places[at].moved = 0
+    s.keep_text(block, move text)
+}
+
+/// A cell as the file has it, with its address of today.
+pub fn SheetText.cell(mut s: SheetText, row: u32, col: u32) -> Option<CellText> fails { Error } {
+    let (block, place) = s.find_row(row)? ?? return .None
+    let parts = s.blocks[block].rows.parts_at(place, s.tags)?
+    let at = s.blocks[block].rows.parts[parts].find(col) ?? return .None
+    let own = s.blocks[block].rows.parts[parts].cells[at]
+    let cell = CellText.parse(s.blocks[block].rows.text[own.from..own.to].clone())?
+    cell.set_attr("r", sheet_model.cell_name(row, col))
+    .Some(cell)
+}
+
+/// Whether the file has a cell here, also when it holds only a style.
+pub fn SheetText.has_cell(mut s: SheetText, row: u32, col: u32) -> bool fails { Error } {
+    let (block, place) = s.find_row(row)? ?? return false
+    let parts = s.blocks[block].rows.parts_at(place, s.tags)?
+    s.blocks[block].rows.parts[parts].find(col).is_some()
+}
+
+/// Puts a cell into the sheet, in place of the one that is there.
+pub fn SheetText.set_cell(mut s: SheetText, row: u32, col: u32, cell: CellText) fails { Error } {
+    if col >= sheet_model.MAX_COLS { fail unreadable_cells("A row has too many cells.") }
+    let (block, parts) = s.row_to_change(row)?
+    s.blocks[block].rows.put_cell(parts, row, col, cell, s.prefix)
+    if cell.formula is .Some(f) {
+        s.blocks[block].has_formulas = true
+        if !f.attrs.is_empty() { s.blocks[block].has_marks = true }
+    }
+}
+
+/// Takes a cell out. Its row stays.
+pub fn SheetText.remove_cell(mut s: SheetText, row: u32, col: u32) fails { Error } {
+    if !s.has_cell(row, col)? { return }
+    let (block, parts) = s.row_to_change(row)?
+    let at = s.blocks[block].rows.parts[parts].find(col) ?? return
+    s.blocks[block].rows.parts[parts].cells.remove_copy(at) catch { NotFound { .. } => return }
+    s.blocks[block].rows.parts[parts].is_changed = true
+    s.blocks[block].rows.parts[parts].has_other_cells = true
+}
+
+pub fn SheetText.has_row(mut s: SheetText, row: u32) -> bool fails { Error } { s.find_row(row)?.is_some() }
+
+/// The attributes of a row as they are written, such as ` r="3" ht="20"`. None for a row that isn't there.
+pub fn SheetText.row_attrs(mut s: SheetText, row: u32) -> Option<str> fails { Error } {
+    let (block, place) = s.find_row(row)? ?? return .None
+    let parts = s.blocks[block].rows.parts_at(place, s.tags)?
+    .Some(with_attr(s.blocks[block].rows.parts[parts].attrs, "r", .Some("${row + 1}")))
+}
+
+/// Gives a row other attributes, in the form of [[SheetText.row_attrs]]. Its number stays right by itself.
+pub fn SheetText.set_row_attrs(mut s: SheetText, row: u32, attrs: str) fails { Error } {
+    let (block, parts) = s.row_to_change(row)?
+    s.blocks[block].rows.parts[parts].attrs = "$attrs"
+    s.blocks[block].rows.parts[parts].is_changed = true
+}
+
+/// An attribute of a row.
+pub fn SheetText.row_attr(mut s: SheetText, row: u32, name: str) -> Option<str> fails { Error } {
+    let .Some(attrs) = s.row_attrs(row)? else { return .None }
+    find_attr(attrs, name)
+}
+
+/// Sets an attribute of a row, or takes it away. The row is added when it isn't there.
+pub fn SheetText.set_row_attr(mut s: SheetText, row: u32, name: str, value: Option<str>) fails { Error } {
+    let (block, parts) = s.row_to_change(row)?
+    let new = with_attr(s.blocks[block].rows.parts[parts].attrs, name, value)
+    s.blocks[block].rows.parts[parts].attrs = new
+    s.blocks[block].rows.parts[parts].is_changed = true
+}
+
+/// The columns of the cells that the file has in a row, from left to right.
+pub fn SheetText.cols_in(mut s: SheetText, row: u32) -> Vec<u32> fails { Error } {
+    let cols: Vec<u32> = []
+    let (block, place) = s.find_row(row)? ?? return cols
+    let parts = s.blocks[block].rows.parts_at(place, s.tags)?
+    for cell in s.blocks[block].rows.parts[parts].cells { cols.push(cell.col) }
+    cols
+}
+
+/// The smallest area with all cells of the file, also those that hold only a style.
+pub fn SheetText.bounds(mut s: SheetText) -> Option<sheet_model.Area> fails { Error } {
+    let all = Bounds {}
+    for p in s.places {
+        let own = s.bounds_of(p.block.to_u64())?
+        if own.left > own.right { continue }
+        all.add((own.top.to_i64() + p.moved).to_u32(), own.left, own.right)
+        all.add((own.bottom.to_i64() + p.moved).to_u32(), own.left, own.right)
+    }
+    if all.left > all.right { return .None }
+    .Some(sheet_model.Area { top: all.top, left: all.left, bottom: all.bottom, right: all.right })
+}
+
+/// Where the cells of a block are, by the numbers of its text.
+fn SheetText.bounds_of(mut s: SheetText, block: u64) -> Bounds fails { Error } {
+    if s.blocks[block].bounds is .Some(known) { return known }
+    let own = Bounds {}
+    let walk = FormulaWalk { at: 0, wants_all: true }
+    let text = s.block_text(block, 0)?
+    while walk.next(text, s.tags)? { own.add(walk.row, walk.col, walk.col) }
+    s.blocks[block].bounds = .Some(own)
+    own
+}
+
+/// The numbers of the rows that the file has from one row to another.
+pub fn SheetText.rows_in(mut s: SheetText, from: u32, to: u32) -> Vec<u32> fails { Error } {
+    s.must_be_loaded()?
+    let rows: Vec<u32> = []
+    if s.places.is_empty() { return rows }
+    for at in s.place_of(from)..s.places.len() {
+        let block = s.places[at].block.to_u64()
+        if s.places[at].first(s.blocks[block]) > to { break }
+        if !(s.blocks[block].held is .Open) { s.take_apart(block)? }
+        for row in s.blocks[block].rows.rows {
+            let number = (row.number.to_i64() + s.places[at].moved).to_u32()
+            if number >= from && number <= to { rows.push(number) }
+        }
+    }
+    rows
+}
+
+/// The rows and columns of the cells that the file has in an area.
+pub fn SheetText.cells_in(mut s: SheetText, area: sheet_model.Area) -> Vec<(u32, u32)> fails { Error } {
+    let cells: Vec<(u32, u32)> = []
+    for row in s.rows_in(area.top, area.bottom)? {
+        for col in s.cols_in(row)? { if col >= area.left && col <= area.right { cells.push((row, col)) } }
+    }
+    cells
+}

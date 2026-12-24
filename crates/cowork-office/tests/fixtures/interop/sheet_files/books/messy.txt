@@ -1,0 +1,20 @@
+@@ [Content_Types].xml
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>
+@@ xl/_rels/workbook.xml.rels
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="a" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="worksheets/one.xml"/><Relationship Id="b" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="worksheets/one.xml"/><Relationship Id="c" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="worksheets/gone.xml"/></Relationships>
+@@ xl/workbook.xml
+<x:workbook xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main" xmlns:rel="http://purl.oclc.org/ooxml/officeDocument/relationships"><x:workbookPr date1904="maybe"/><x:bookViews><x:workbookView activeTab="70"/></x:bookViews><x:sheets><x:sheet name="One" rel:id="a"/><x:sheet name="Same" rel:id="b"/><x:sheet name="Gone" rel:id="c"/><x:sheet rel:id="none"/><x:sheet name="Usual"/></x:sheets></x:workbook>
+@@ xl/sharedStrings.xml
+<!-- a list --><x:sst xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main"><x:si><x:t>one</x:t></x:si><!-- between --><x:si><x:t><![CDATA[<two>]]></x:t></x:si><x:si ><x:t >three</x:t ></x:si ><x:si><x:rPh sb="0" eb="1"><x:t>no</x:t></x:rPh><x:t>four</x:t></x:si></x:sst>
+@@ xl/worksheets/one.xml
+<x:worksheet xmlns:x="http://purl.oclc.org/ooxml/spreadsheetml/main"><x:dimension ref="Z99"/><x:sheetData>
+  <x:row r="5"><x:c r="C5"><x:v>5</x:v></x:c><x:c r="A5"><x:v>1</x:v></x:c><x:c r="B5" t="s"><x:v>1</x:v></x:c></x:row>
+  <x:row r="2" ht="12"><x:c><x:v>21</x:v></x:c><x:c t="s"><x:v>2</x:v></x:c><x:c r="E2"><x:v>25</x:v></x:c><x:c><x:v>26</x:v></x:c></x:row>
+  <x:row><x:c r="B7"><x:v>32</x:v></x:c></x:row>
+  <x:row r="5" ht="33"><x:c r="A5"><x:v>99</x:v></x:c><x:c r="D5"><!-- c --><x:f>A5 + <![CDATA[1]]></x:f><x:v>7</x:v></x:c></x:row>
+  <x:row r="6"><x:c r="A6" t="s"><x:v>3</x:v></x:c><x:c r="A6" t="s"><x:v>0</x:v></x:c><x:extLst><x:ext uri="u"/></x:extLst></x:row>
+  <x:row r="0"><x:c r="A0"><x:v>4</x:v></x:c></x:row>
+  <x:row r="1048576"><x:c r="XFD1048576"><x:v>1</x:v></x:c></x:row>
+</x:sheetData><x:mergeCells><x:mergeCell ref="A1:XFD1048576"/><x:mergeCell ref="$B$2:$C$3"/><x:mergeCell ref="A:A"/><x:mergeCell ref="2:3"/><x:mergeCell ref="zz"/></x:mergeCells></x:worksheet>
+@@ xl/worksheets/sheet5.xml
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2" s="4000000000"><f t="shared" si="3"/><v>2</v></c><c r="B2" s="2"><f t="shared" si="4"/></c><c r="C2"><f t="shared" ref="C2:C3" si="4">A1+1</f></c><c r="D2"><f t="shared" si="4"/></c><c r="E2"><f t="shared" ref="E2" si="4">$A1*2</f></c><c r="F2"><f t="shared" si="4"/></c></row><row r="3"><c r="A3" t="s"><v>99999999999</v></c><c r="B3" t="s"><v>-1</v></c><c r="C3" t="s"><v>x</v></c><c r="D3" t="b"><v>true</v></c><c r="E3" t="b"><v>2</v></c><c r="F3" t="e"><v>#ODD!</v></c><c r="G3" t="what"><v>5</v></c><c r="H3" t="n"><v>five</v></c><c r="I3"><v> 6 </v></c><c r="J3"><v>0x10</v></c><c r="K3"><v>1e5</v></c><c r="L3"><v>.5</v></c><c r="M3"><v>nan</v></c><c r="N3"><v>-0</v></c><c r="O3"><v/></c><c r="P3" t="inlineStr"/><c r="Q3" t="d"><v>nope</v></c><c r="R3"><f>=1+1</f></c><c r="S3"><f>  </f><v>3</v></c><c r="T3"><f t="array" ref="A1:B1">1</f></c><c r="U3"><f t="array">2</f></c></row><row r="4" ht="x" outlineLevel="99" hidden="on" collapsed="off" s="1" customFormat="0"/><row r="5" ht="1e9" customHeight="1" s="1" customFormat="1"/></sheetData></worksheet>

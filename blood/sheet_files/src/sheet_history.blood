@@ -1,0 +1,261 @@
+/// Undo for the part of a sheet, and writing it.
+namespace sheet_files
+
+/// A state of a sheet's part, for [[SheetText.restore]].
+@derive(Copy, Eq, Show)
+pub struct SheetVersion { priv state: u64 }
+
+/// Starts to remember what changes.
+fn SheetText.start(mut s: SheetText) { let _ = s.version() }
+
+/// Marks the present state, to go back to it with [[SheetText.restore]]. This copies no rows, and later changes need memory
+/// for the blocks of rows that they change. Without a change since the last version it gives that one.
+pub fn SheetText.version(mut s: SheetText) -> SheetVersion {
+    let frame = s.frame.version()
+    if !s.states.is_empty() {
+        if !s.is_changed && s.states[s.at].frame == frame { return SheetVersion { state: s.states[s.at].state } }
+        s.is_ahead = true
+        if s.at + 1 < s.states.len() {
+            // What was undone can't be done again after another change.
+            s.states.truncate(s.at + 1)
+            s.free_blocks()
+        }
+    }
+    s.states.push(SheetState { state: s.next_state, places: s.places.clone(), frame, is_ahead: s.is_ahead, epoch: s.epoch })
+    s.at = s.states.len() - 1
+    s.next_state += 1
+    s.epoch += 1
+    s.is_changed = false
+    SheetVersion { state: s.states[s.at].state }
+}
+
+fn SheetText.state_of(s: SheetText, version: SheetVersion) -> Option<u64> {
+    for i in 0..s.states.len() { if s.states[i].state == version.state { return .Some(i) } }
+    .None
+}
+
+/// Whether everything is as it was at a version. False for a version that is gone.
+pub fn SheetText.is_at(s: SheetText, version: SheetVersion) -> bool {
+    if s.is_changed { return false }
+    let .Some(place) = s.state_of(version) else { return false }
+    place == s.at && s.frame.is_at(s.states[place].frame)
+}
+
+/// Whether [[SheetText.restore]] can go to a version. A change of the frame takes away what was undone at once.
+fn SheetText.can_restore(s: SheetText, version: SheetVersion) -> bool {
+    let .Some(place) = s.state_of(version) else { return false }
+    place <= s.at || s.states[place].frame == s.states[s.at].frame || s.frame.is_at(s.states[s.at].frame)
+}
+
+/// Goes to a version, back or forward. Changes since the last version are lost, unless [[SheetText.version]] marks them first.
+/// False, with nothing changed, for a version that is gone.
+pub fn SheetText.restore(mut s: SheetText, version: SheetVersion) -> bool {
+    if !s.can_restore(version) { return false }
+    let place = s.state_of(version) ?? return false
+    if !s.frame.is_at(s.states[s.at].frame) {
+        // The frame can't go to any later state again.
+        let count = s.at + 1
+        while count < s.states.len() && s.states[count].frame == s.states[s.at].frame { count += 1 }
+        if count < s.states.len() {
+            s.states.truncate(count)
+            s.free_blocks()
+        }
+    }
+    if !s.frame.restore(s.states[place].frame) { return false }
+    s.places = s.states[place].places.clone()
+    s.is_ahead = s.states[place].is_ahead
+    s.at = place
+    if s.is_changed {
+        for block in 0..s.blocks.len() { if s.blocks[block].epoch == s.epoch { s.empty_block(block) } }
+    }
+    s.is_changed = false
+    true
+}
+
+/// Frees what only versions before this one need. Those can't be restored anymore.
+pub fn SheetText.forget_before(mut s: SheetText, version: SheetVersion) {
+    let .Some(place) = s.state_of(version) else { return }
+    if place == 0 || s.at < place { return }
+    s.frame.forget_before(s.states[place].frame)
+    s.states = s.states.slice(place, s.states.len())
+    s.at -= place
+    s.free_blocks()
+}
+
+/// Roughly the bytes that are kept for going from this version to the present state and back.
+pub fn SheetText.cost_since(s: SheetText, version: SheetVersion) -> u64 {
+    let .Some(place) = s.state_of(version) else { return 0 }
+    let cost = s.frame.cost_since(s.states[place].frame)
+    for i in place..s.states.len() { cost += s.states[i].places.len() * 16 }
+    let at = s.blocks.len()
+    while at > 0 && s.blocks[at - 1].epoch > s.states[place].epoch {
+        at -= 1
+        cost += 100 + match s.blocks[at].held {
+            .Whole { .. } => 0
+            .Text(text) => text.len()
+            .Packed(packed) | .Draft(packed) => packed.packed_len()
+            .Open => s.blocks[at].rows.size()
+        }
+    }
+    cost
+}
+
+/// Forgets what a block holds, because no state has it.
+fn SheetText.empty_block(mut s: SheetText, block: u64) {
+    if s.blocks[block].held is .Text(text) { s.plain_bytes -= std.num.min(s.plain_bytes, text.len()) }
+    s.blocks[block].held = .Text("")
+    s.blocks[block].rows = OpenRows {}
+    s.blocks[block].is_same = false
+    s.blocks[block].source = .Open
+}
+
+/// Forgets the blocks that no state has.
+fn SheetText.free_blocks(mut s: SheetText) {
+    let is_used: Vec<bool> = Vec.filled(s.blocks.len(), false)
+    for p in s.places { is_used[p.block.to_u64()] = true }
+    for state in s.states { for p in state.places { is_used[p.block.to_u64()] = true } }
+    for block in 0..s.blocks.len() { if !is_used[block] { s.empty_block(block) } }
+}
+
+/// Whether the part in the package is older than this one.
+pub fn SheetText.is_ahead(s: SheetText) -> bool {
+    s.is_ahead || s.is_changed || (!s.states.is_empty() && !s.frame.is_at(s.states[s.at].frame))
+}
+
+/// Divides the blocks that became large, so that the next change doesn't copy so much.
+fn SheetText.split_large(mut s: SheetText) fails { Error } {
+    let places: Vec<Place> = []
+    let is_split = false
+    for i in 0..s.places.len() {
+        let block = s.places[i].block.to_u64()
+        let size = match s.blocks[block].held {
+            .Whole { .. } => 0
+            .Text(text) => text.len()
+            .Packed(packed) | .Draft(packed) => packed.len()
+            .Open => s.blocks[block].rows.text.len() - s.blocks[block].rows.waste
+        }
+        if size <= 4 * s.sizes.block || s.blocks[block].first == s.blocks[block].last {
+            places.push(s.places[i])
+            continue
+        }
+        is_split = true
+        s.close(block)?
+        let whole = OpenRows.new(s.block_text(block, 0)?, s.tags)?
+        let start: u64 = 0
+        for at in 0..whole.rows.len() {
+            let is_last = at + 1 == whole.rows.len()
+            if !is_last && whole.rows[at].to - whole.rows[start].gap < s.sizes.block { continue }
+            let to = if is_last { whole.tail_to } else { whole.rows[at].to }
+            let made = Block {
+                held: .Open, first: whole.rows[start].number, last: whole.rows[at].number
+                has_formulas: s.blocks[block].has_formulas, has_marks: s.blocks[block].has_marks, epoch: s.blocks[block].epoch
+            }
+            s.blocks.push(made)
+            s.keep_text(s.blocks.len() - 1, whole.text[whole.rows[start].gap..to].clone())
+            places.push(Place { block: (s.blocks.len() - 1).to_u32(), moved: s.places[i].moved })
+            start = at + 1
+        }
+    }
+    if is_split { s.replace_places(places) }
+}
+
+/// Changes how the blocks of the present state are kept, not what they say.
+fn SheetText.replace_places(mut s: SheetText, places: Vec<Place>) {
+    s.places = places.clone()
+    if !s.is_changed && !s.states.is_empty() { s.states[s.at].places = places.clone() }
+}
+
+/// The text before the rows and after them.
+fn SheetText.ends(s: SheetText) -> (str, str) fails { Error } {
+    let text = s.frame.write() catch { office_files.Error { message } => fail error(message) }
+    let found = find_rows(text)? ?? {
+        if !s.places.is_empty() { fail error("The sheet has no place for its cells.") }
+        return (text, "")
+    }
+    if !found.is_tag { return ("${text[..found.from]}", "${text[found.to..]}") }
+    if s.places.is_empty() { return (text, "") }
+    let tag = text[found.from..found.to]
+    let end = tag.len() - 2
+    ("${text[..found.from]}${sheet_model.trim_end(tag[..end])}>", "</${s.prefix}sheetData>${text[found.to..]}")
+}
+
+/// The part as text.
+pub fn SheetText.to_text(s: SheetText) -> str fails { Error } {
+    s.must_be_loaded()?
+    let (head, tail) = s.ends()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    for p in s.places { s.push_block(mut out, p.block.to_u64(), p.moved)? }
+    out.push_str(tail)
+    written(move out)
+}
+
+/// The part as it goes into a file. Blocks that were packed before are used again.
+fn SheetText.pack(mut s: SheetText) -> office_files.Packed fails { Error } {
+    s.must_be_loaded()?
+    s.split_large()?
+    let (head, tail) = s.ends()?
+    let area = s.bounds()? ?? sheet_model.Area {}
+    let out = office_files.Packed.new(with_dimension(head, area, s.prefix)?)
+    let places: Vec<Place> = []
+    for i in 0..s.places.len() {
+        let p = s.places[i]
+        let block = p.block.to_u64()
+        if s.blocks[block].is_same { s.close(block)? }
+        if p.moved == 0 && s.blocks[block].held is .Packed(packed) {
+            out.append(packed)
+            places.push(p)
+            continue
+        }
+        let packed = office_files.Packed.new(s.block_text(block, p.moved)?)
+        out.append(packed)
+        if p.moved == 0 {
+            s.empty_block(block)
+            s.blocks[block].held = .Packed(packed)
+            places.push(p)
+        } else {
+            let own = Block {
+                held: .Packed(packed), first: p.first(s.blocks[block]), last: p.last(s.blocks[block])
+                has_formulas: s.blocks[block].has_formulas, has_marks: s.blocks[block].has_marks, bounds: .Some(s.bounds_of(block)?.moved(p.moved)), epoch: s.blocks[block].epoch
+            }
+            // A block of an older state stays as it is, as others may have it at another place.
+            s.blocks.push(own)
+            places.push(Place { block: (s.blocks.len() - 1).to_u32() })
+        }
+    }
+    s.replace_places(places)
+    s.drop_whole()
+    out.close(tail)
+    out
+}
+
+/// Frees the text of the part as it was read. Older states that need some of it get it packed.
+fn SheetText.drop_whole(mut s: SheetText) {
+    if s.whole.is_empty() { return }
+    for block in 0..s.blocks.len() {
+        if s.blocks[block].held is .Whole { from, to } {
+            s.blocks[block].held = .Draft(office_files.Packed.quick(s.whole[from..to]))
+        }
+        if s.blocks[block].source is .Whole { .. } { s.blocks[block].source = .Open }
+    }
+    s.whole = ""
+}
+
+fn Bounds.moved(b: Bounds, by: i64) -> Bounds {
+    if b.left > b.right { return b }
+    Bounds { top: (b.top.to_i64() + by).to_u32(), left: b.left, bottom: (b.bottom.to_i64() + by).to_u32(), right: b.right }
+}
+
+/// Corrects what a part says about where its cells are, if it says that. `head` is what stands before the rows.
+fn with_dimension(head: str, area: sheet_model.Area, prefix: str) -> str fails { Error } {
+    let name = "<${prefix}dimension"
+    let from = std.bytes.find(head, 0, head.len(), name)
+    if from == head.len() { return head.clone() }
+    let start = from + name.len()
+    let end = std.bytes.find_byte(head, start, head.len(), '>')
+    let tag = head[from..end]
+    let is_closed = tag.ends_with("/")
+    let own = if is_closed { head[start..end - 1] } else { head[start..end] }
+    let attrs = with_attr(plain_attributes("<c$own/>")?, "ref", .Some("$area"))
+    "${head[..start]}$attrs${if is_closed { "/" } else { "" }}${head[end..]}"
+}

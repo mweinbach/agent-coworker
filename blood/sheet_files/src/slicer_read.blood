@@ -1,0 +1,407 @@
+/// Slicers and timelines: reads their parts, and finds what they filter.
+namespace sheet_files
+
+const EMU_PER_POINT: f64 = 12_700.0
+const NO_DATA: str = "Its pivot table or table is no longer in the workbook."
+const DATA_MODEL: str = "It filters a data model or an OLAP cube, which only Excel can calculate."
+const TOO_MANY_CHOICES: str = "The slicers of the workbook have too many choices to show them all."
+
+/// What the choices of all slicers may take together. A choice counts as one, with more for long texts, and so does a row that
+/// is looked at for a slicer on a table.
+const MAX_CHOICES: u64 = 10_000_000
+
+/// The settings that newer versions keep in an extension with this element inside.
+pub fn extension(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    let list = x.child(id, "extLst")?
+    for ext in x.all(list, "ext") { if x.child(ext, name) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+/// The numbers that slicers use for the sheets of a workbook, with their names.
+pub fn sheet_ids(workbook: office_files.Xml) -> std.BTreeMap<str, str> {
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let .Some(list) = workbook.child(workbook.root(), "sheets") else { return ids }
+    for e in workbook.all(list, "sheet") { ids.insert(workbook.attr(e, "sheetId") ?? continue, workbook.attr(e, "name") ?? continue) }
+    ids
+}
+
+fn text_attr(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> { .Some(sheet_parts.unescape_text(x.attr(id, name)?)) }
+
+/// A slicer or timeline as one of the parts of the workbook describes it.
+struct CacheEntry {
+    part: str
+    field: str
+    targets: sheet_model.SlicerTargets = .None
+    face: sheet_model.SlicerFace
+    obstacle: Option<str> = .Some(NO_DATA)
+}
+
+/// Places of what slicers name, and what they may still take.
+struct SlicerIndex {
+    /// The sheet with a number.
+    sheets: std.BTreeMap<str, u32>
+    /// The pivot tables of each sheet by their names in small letters.
+    pivots: std.BTreeMap<(u32, str), u32> = std.BTreeMap.new()
+    tables: std.BTreeMap<u64, (u32, u32)> = std.BTreeMap.new()
+    left: u64 = MAX_CHOICES
+}
+
+fn SlicerIndex.new(workbook: office_files.Xml, book: sheet_model.Workbook) -> SlicerIndex {
+    let exact: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let lower: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let index = SlicerIndex { sheets: std.BTreeMap.new() }
+    for i in 0..book.sheets.len() {
+        let sheet = book.sheets[i]
+        let number = i.to_u32()
+        if !exact.contains(sheet.name) { exact.insert(sheet.name.clone(), number) }
+        let own = std.text.lower(sheet.name)
+        if !lower.contains(own) { lower.insert(own, number) }
+        for at in 0..sheet.pivots.len() {
+            let key = (number, std.text.lower(sheet.pivots[at].name))
+            if !index.pivots.contains(key) { index.pivots.insert(key, at.to_u32()) }
+        }
+        for at in 0..sheet.tables.len() { if !index.tables.contains(sheet.tables[at].id) { index.tables.insert(sheet.tables[at].id, (number, at.to_u32())) } }
+    }
+    for (id, name) in sheet_ids(workbook).entries_cloned() {
+        let place = exact.get_cloned(name)
+        if place.is_none() { place = lower.get_cloned(std.text.lower(name)) }
+        if place is .Some(at) { index.sheets.insert(id.clone(), at) }
+    }
+    index
+}
+
+/// Whether there is room for choices. Once there is none, nothing more gets some.
+fn SlicerIndex.take(mut index: SlicerIndex, items: Vec<sheet_model.SlicerChoice>) -> bool {
+    let cost: u64 = 0
+    for item in items { cost += 1 + item.text.len() / 64 }
+    index.take_rows(cost)
+}
+
+fn SlicerIndex.take_rows(mut index: SlicerIndex, cost: u64) -> bool {
+    let has_room = cost <= index.left
+    index.left = if has_room { index.left - cost } else { 0 }
+    has_room
+}
+
+/// A pivot table by its sheet and its place there.
+@derive(Copy)
+struct PivotAt { sheet: u64, pivot: u64 }
+
+/// The pivot tables that a cache names.
+fn pivots_of(x: office_files.Xml, index: SlicerIndex) -> Vec<PivotAt> {
+    let out: Vec<PivotAt> = []
+    let .Some(list) = x.child(x.root(), "pivotTables") else { return out }
+    let names = x.all(list, "pivotTable")
+    for i in 0..std.num.min(names.len(), sheet_model.MAX_SLICERS) {
+        let sheet = index.sheets.get_cloned(x.attr(names[i], "tabId") ?? continue) ?? continue
+        let name = text_attr(x, names[i], "name") ?? continue
+        let at = index.pivots.get_cloned((sheet, std.text.lower(name))) ?? continue
+        out.push(PivotAt { sheet: sheet.to_u64(), pivot: at.to_u64() })
+    }
+    out
+}
+
+/// Puts choices with data first or leaves the others out, as the slicer wants it.
+fn arrange(move items: Vec<sheet_model.SlicerChoice>, cross_filter: Option<str>, hides_empty: bool) -> Vec<sheet_model.SlicerChoice> {
+    let way = cross_filter ?? ""
+    let out: Vec<sheet_model.SlicerChoice> = Vec.with_capacity(items.len())
+    let last: Vec<sheet_model.SlicerChoice> = []
+    for item in move items {
+        let own = item
+        if way == "none" { own.empty = false }
+        if own.empty && hides_empty { continue }
+        if own.empty && way != "showItemsWithNoData" { last.push(own) } else { out.push(own) }
+    }
+    for item in move last { out.push(item) }
+    out
+}
+
+fn buttons(move items: Vec<sheet_model.SlicerChoice>) -> sheet_model.SlicerFace {
+    .Buttons(sheet_model.SlicerButtons { columns: 1, row_height: sheet_model.SLICER_ROW_HEIGHT, items })
+}
+
+/// The number of an item in a list of a slicer.
+fn item_number(x: office_files.Xml, e: office_files.NodeId, count: u64) -> Option<u32> {
+    let number = x.whole(e, "x")?
+    if number < count { .Some(number.to_u32()) } else { .None }
+}
+
+fn pivot_choices(x: office_files.Xml, list: office_files.NodeId, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, mut left: u64) -> Vec<sheet_model.SlicerChoice> {
+    let at = field.to_u64()
+    let own = pivot.fields[at].items
+    let places: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    for i in 0..own.len() { places.insert(own[i].item, i.to_u32()) }
+    let count = cache.fields[at].shown_items().len
+    let formats: Option<sheet_model.LabelFormats> = .Some(sheet_model.LabelFormats.new(cache.fields[at].format))
+    let out: Vec<sheet_model.SlicerChoice> = []
+    for e in x.all(list, "i") {
+        let number = item_number(x, e, count) ?? continue
+        let item = sheet_model.PivotItem { item: number }
+        if places.get_cloned(number) is .Some(place) { item = own[place.to_u64()].clone() }
+        let text = pivot.item_name(cache, field, item, formats)
+        let cost = 1 + text.len() / 64
+        if cost > left {
+            left = 0
+            return []
+        }
+        left -= cost
+        out.push(sheet_model.SlicerChoice { text, chosen: is_on(x, e, "s", false), empty: is_on(x, e, "nd", false) })
+    }
+    out
+}
+
+/// The buttons of a slicer on a data model, which come with their names.
+fn model_choices(x: office_files.Xml, data: office_files.NodeId) -> Vec<sheet_model.SlicerChoice> {
+    let chosen: std.BTreeSet<str> = std.BTreeSet.new()
+    if x.child(data, "selections") is .Some(list) { for s in x.all(list, "selection") { chosen.insert(x.attr(s, "n") ?? continue) } }
+    let filled: Option<office_files.NodeId> = .None
+    if x.child(data, "levels") is .Some(levels) { for level in x.all(levels, "level") { if x.child(level, "ranges") is .Some(own) { filled = .Some(own) } } }
+    let out: Vec<sheet_model.SlicerChoice> = []
+    let .Some(ranges) = filled else { return out }
+    // The top of the hierarchy stands for all of them.
+    let has_all = true
+    for range in x.all(ranges, "range") {
+        for e in x.all(range, "i") {
+            let name = x.attr(e, "n") ?? ""
+            let is_chosen = chosen.contains(name)
+            has_all = has_all && !is_chosen
+            out.push(sheet_model.SlicerChoice { text: text_attr(x, e, "c") ?? name, chosen: is_chosen, empty: is_on(x, e, "nd", false) })
+        }
+    }
+    if has_all { for item in mut out { item.chosen = true } }
+    out
+}
+
+/// One value of a column of a table.
+struct ColumnEntry { choice: sheet_model.SlicerChoice, lower: str, number: Option<f64> }
+
+fn compare_entries(a: ColumnEntry, b: ColumnEntry) -> Ordering {
+    let (first, second) = (a.lower.is_empty(), b.lower.is_empty())
+    if first != second { return if first { .Greater } else { .Less } }
+    if a.number is .Some(m) {
+        let .Some(n) = b.number else { return .Less }
+        if m < n { return .Less }
+        if m > n { return .Greater }
+    } else if b.number.is_some() {
+        return .Greater
+    }
+    a.lower.cmp(b.lower)
+}
+
+/// The values in a column of a table, and which of them its filters let through. `now` is as for [[XlsxFile.now]].
+fn table_choices(book: sheet_model.Workbook, sheet: sheet_model.Sheet, table: sheet_model.Table, column: u32, now: f64) -> Vec<sheet_model.SlicerChoice> {
+    let .Some(data) = table.data_area() else { return [] }
+    if column >= sheet_model.MAX_COLS - data.left { return [] }
+    let has_data = sheet_parts.passing(book, sheet, table, now) { own => own != column }
+    let chosen = sheet_parts.passing(book, sheet, table, now) { own => own == column }
+    let col = data.left + column
+    let formats = sheet_model.FormatCache.new()
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let entries: Vec<ColumnEntry> = []
+    for row in data.top..=data.bottom {
+        let cell = sheet.cell(row, col)
+        let text = sheet_parts.shown(book, sheet, cell, mut formats)
+        let lower = std.text.lower(text)
+        let place = places.get_cloned(lower) ?? entries.len()
+        if place == entries.len() {
+            places.insert(lower.clone(), place)
+            let number: Option<f64> = if cell is .Some(own) { own.number() } else { .None }
+            entries.push(ColumnEntry { choice: sheet_model.SlicerChoice { text, chosen: false, empty: true }, lower, number })
+        }
+        let at = (row - data.top).to_u64()
+        if chosen[at] { entries[place].choice.chosen = true }
+        if has_data[at] { entries[place].choice.empty = false }
+    }
+    entries.sort_by { a, b => compare_entries(a, b) }
+    let out: Vec<sheet_model.SlicerChoice> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let choice = entry.choice
+        if choice.text.is_empty() { choice.text = "(blank)" }
+        out.push(choice)
+    }
+    out
+}
+
+fn CacheEntry.fill(mut entry: CacheEntry, move items: Vec<sheet_model.SlicerChoice>, mut index: SlicerIndex) {
+    if index.take(items) {
+        entry.face = buttons(move items)
+    } else {
+        entry.face = buttons([])
+        entry.obstacle = .Some(TOO_MANY_CHOICES)
+    }
+}
+
+fn table_cache(x: office_files.Xml, own: office_files.NodeId, mut entry: CacheEntry, hides_empty: bool, mut index: SlicerIndex, book: sheet_model.Workbook, now: f64) {
+    let .Some((sheet, at)) = index.tables.get_cloned(x.whole(own, "tableId") ?? return) else { return }
+    let table = book.sheets[sheet.to_u64()].tables[at.to_u64()]
+    let id = x.whole(own, "column") ?? return
+    let column: u64 = 0
+    while column < table.column_ids.len() && table.column_ids[column] != id { column += 1 }
+    if column == table.column_ids.len() { return }
+    if column < table.columns.len() { entry.field = table.columns[column].clone() }
+    entry.targets = .Table(table.name.clone())
+    entry.obstacle = .None
+    for rule in table.filter_rules {
+        if rule.rule is .Other { entry.obstacle = .Some("The table has a filter that only Excel can work out.") }
+    }
+    let items: Vec<sheet_model.SlicerChoice> = []
+    if index.take_rows(table.area.rows().to_u64()) {
+        items = table_choices(book, book.sheets[sheet.to_u64()], table, column.to_u32(), now)
+    }
+    if x.attr_is(own, "sortOrder", "descending") { items.reverse() }
+    entry.fill(arrange(move items, x.attr(own, "crossFilter"), hides_empty), mut index)
+    if index.left == 0 { entry.obstacle = .Some(TOO_MANY_CHOICES) }
+}
+
+fn slicer_cache(x: office_files.Xml, part: str, mut index: SlicerIndex, mut book: sheet_model.Workbook, now: f64) -> CacheEntry {
+    let root = x.root()
+    let entry = CacheEntry { part: part.clone(), field: text_attr(x, root, "sourceName") ?? "", face: buttons([]) }
+    let hides_empty = extension(x, root, "slicerCacheHideItemsWithNoData").is_some()
+    if extension(x, root, "tableSlicerCache") is .Some(own) {
+        table_cache(x, own, mut entry, hides_empty, mut index, book, now)
+        return entry
+    }
+    let data = x.child(root, "data")
+    if data is .Some(own) {
+        if x.child(own, "olap") is .Some(model) {
+            entry.obstacle = .Some(DATA_MODEL)
+            entry.fill(arrange(model_choices(x, model), x.attr(model, "crossFilter"), hides_empty), mut index)
+            return entry
+        }
+    }
+    let places = pivots_of(x, index)
+    let field = connect(mut entry, places, mut book) ?? return entry
+    let tabular = x.child(data ?? return entry, "tabular") ?? return entry
+    let items: Vec<sheet_model.SlicerChoice> = []
+    if x.child(tabular, "items") is .Some(list) {
+        let pivot = book.sheets[places[0].sheet].pivots[places[0].pivot]
+        items = pivot_choices(x, list, pivot, book.pivot_caches[pivot.cache.to_u64()], field, mut index.left)
+    }
+    entry.face = buttons(arrange(move items, x.attr(tabular, "crossFilter"), hides_empty))
+    if index.left == 0 { entry.obstacle = .Some(TOO_MANY_CHOICES) }
+    entry
+}
+
+/// Notes the pivot tables in the entry, and in them that something filters by the field. Gives the number of the field.
+fn connect(mut entry: CacheEntry, places: Vec<PivotAt>, mut book: sheet_model.Workbook) -> Option<u32> {
+    let names: Vec<sheet_model.PivotName> = []
+    let found: Option<u32> = .None
+    for place in places {
+        let pivot = book.sheets[place.sheet].pivots[place.pivot]
+        names.push(sheet_model.PivotName { sheet: book.sheets[place.sheet].name.clone(), name: pivot.name.clone() })
+        let cache = book.pivot_caches[pivot.cache.to_u64()]
+        let field = cache.field(entry.field) ?? continue
+        if found.is_none() { found = .Some(field) }
+        if pivot.why_fixed(cache) is .Some(reason) {
+            entry.obstacle = .Some(reason)
+        } else if found == .Some(field) && entry.obstacle == .Some(NO_DATA) {
+            entry.obstacle = .None
+        }
+        if !pivot.sliced.contains(field) { book.sheets[place.sheet].pivots[place.pivot].sliced.push(field) }
+    }
+    if names.is_empty() { return .None }
+    entry.targets = .Pivots(names)
+    // The first pivot table has the names of the items.
+    let field = found?
+    let first = book.sheets[places[0].sheet].pivots[places[0].pivot]
+    let at = field.to_u64()
+    if at < first.fields.len() && at < book.pivot_caches[first.cache.to_u64()].fields.len() { .Some(field) } else { .None }
+}
+
+/// The days of `selection` or `bounds`.
+fn state_days(x: office_files.Xml, name: str, date1904: bool) -> Option<sheet_model.DaySpan> {
+    let e = x.path(x.root(), ["state", name.clone()])?
+    let first = sheet_pivots.serial(x.attr(e, "startDate")?, date1904)?
+    let last = sheet_pivots.serial(x.attr(e, "endDate")?, date1904)?
+    .Some(sheet_model.DaySpan { first, last })
+}
+
+fn timeline_cache(x: office_files.Xml, part: str, index: SlicerIndex, mut book: sheet_model.Workbook) -> CacheEntry {
+    let bounds = state_days(x, "bounds", book.date1904) ?? sheet_model.DaySpan { first: 0.0, last: 0.0 }
+    let line = sheet_model.Timeline { first: bounds.first, end: bounds.last, scroll: bounds.first, date1904: book.date1904 }
+    if state_days(x, "selection", book.date1904) is .Some(days) { if days.first <= days.last { line.chosen = .Some(days) } }
+    let entry = CacheEntry { part: part.clone(), field: text_attr(x, x.root(), "sourceName") ?? "", face: .Timeline(line) }
+    let _ = connect(mut entry, pivots_of(x, index), mut book)
+    entry
+}
+
+/// The look of one slicer, with the choices of its cache.
+fn slicer_view(x: office_files.Xml, e: office_files.NodeId, part: str, cache: CacheEntry, date1904: bool, mut index: SlicerIndex) -> Option<sheet_model.Slicer> {
+    let name = text_attr(x, e, "name")?
+    let slicer = sheet_model.Slicer.named(name)
+    if text_attr(x, e, "caption") is .Some(caption) { slicer.caption = caption }
+    slicer.shows_caption = is_on(x, e, "showCaption", true) && is_on(x, e, "showHeader", true)
+    slicer.style = x.attr(e, "style")
+    slicer.part = part.clone()
+    slicer.cache_part = cache.part.clone()
+    slicer.field = cache.field.clone()
+    slicer.targets = cache.targets.clone()
+    slicer.obstacle = cache.obstacle.clone()
+    match cache.face {
+        .Buttons(own) => {
+            let made = sheet_model.SlicerButtons { columns: std.num.clamp(x.whole(e, "columnCount") ?? 1, 1, sheet_model.MAX_SLICER_COLUMNS.to_u64()).to_u32() }
+            let height = if x.number(e, "rowHeight") is .Some(size) { size / EMU_PER_POINT } else { sheet_model.SLICER_ROW_HEIGHT }
+            made.row_height = std.num.clamp(height, 6.0, 400.0)
+            if index.take(own.items) { made.items = own.items.clone() } else { slicer.obstacle = .Some(TOO_MANY_CHOICES) }
+            slicer.face = .Buttons(made)
+        }
+        .Timeline(own) => {
+            let line = own
+            line.level = sheet_model.TimelineLevel.from_number(std.num.min(x.whole(e, "level") ?? 2, 3)) ?? .Months
+            if x.attr(e, "scrollPosition") is .Some(day) { line.scroll = sheet_pivots.serial(day, date1904) ?? line.first }
+            slicer.face = .Timeline(line)
+        }
+    }
+    .Some(slicer)
+}
+
+/// Fills in the slicers and timelines among the drawings, and tells pivot tables which of their fields these filter. What
+/// cannot be read stays an empty box. `now` is the local time as a serial number, for filters such as "this month".
+pub fn read_slicers(package: office_files.Package, workbook: office_files.Xml, workbook_part: str, mut book: sheet_model.Workbook, now: f64) fails { Error } {
+    let index = SlicerIndex { sheets: std.BTreeMap.new() }
+    let caches: std.BTreeMap<str, CacheEntry> = std.BTreeMap.new()
+    let left = sheet_model.MAX_SLICERS
+    for link in links_of(package, workbook_part)? {
+        if link.is_external || !(link.is("slicerCache") || link.is("timelineCache")) || left == 0 { continue }
+        if left == sheet_model.MAX_SLICERS { index = SlicerIndex.new(workbook, book) }
+        left -= 1
+        if !package.has(link.path) { continue }
+        let x = package.read_xml(link.path) catch { office_files.Error { .. } => continue }
+        let name = x.attr(x.root(), "name") ?? continue
+        let is_slicer = link.is("slicerCache")
+        caches.insert(name, if is_slicer { slicer_cache(x, link.path, mut index, mut book, now) } else { timeline_cache(x, link.path, index, mut book) })
+    }
+    if left == sheet_model.MAX_SLICERS { return }
+    let views: std.BTreeMap<str, sheet_model.Slicer> = std.BTreeMap.new()
+    for i in 0..book.sheets.len() {
+        if book.sheets[i].part.is_empty() { continue }
+        for link in links_of(package, book.sheets[i].part)? {
+            if link.is_external || !(link.is("slicer") || link.is("timeline")) || !package.has(link.path) { continue }
+            let x = package.read_xml(link.path) catch { office_files.Error { .. } => continue }
+            for e in x.elements(x.root()) {
+                if views.len() >= sheet_model.MAX_SLICERS { break }
+                let .Some(cache) = caches.get_view(x.attr(e, "cache") ?? continue) else { continue }
+                let slicer = slicer_view(x, e, link.path, cache, book.date1904, mut index) ?? continue
+                views.insert(std.text.lower(slicer.name), slicer)
+            }
+        }
+    }
+    for i in 0..book.sheets.len() {
+        for at in 0..book.sheets[i].drawings.len() {
+            let .Slicer(own) = book.sheets[i].drawings[at].kind else { continue }
+            let .Some(known) = views.get_view(std.text.lower(own.view().name)) else { continue }
+            let made = known.to_owned()
+            if made.face is .Buttons(shown) {
+                if !index.take(shown.items) {
+                    made.face = buttons([])
+                    made.obstacle = .Some(TOO_MANY_CHOICES)
+                }
+            }
+            book.sheets[i].drawings[at].kind = .Slicer(std.Box.new(made))
+        }
+    }
+}
+
+fn links_of(package: office_files.Package, owner: str) -> Vec<office_files.Relation> fails { Error } {
+    package.relations(owner) catch { office_files.Error { message } => fail error(message) }
+}

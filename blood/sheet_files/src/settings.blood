@@ -1,0 +1,402 @@
+/// How a sheet looks and prints: what stands around its rows.
+namespace sheet_files
+
+/// Entries of a list that are read, such as links.
+const MAX_LIST: u64 = 100_000
+/// Rules of all conditional formats of a sheet, and the areas that they have together.
+const MAX_RULES: u64 = 100_000
+const MAX_RULE_AREAS: u64 = 1_000_000
+
+/// Whether an attribute says yes. `missing` is for when it isn't there, and anything odd means no.
+fn is_on(x: office_files.Xml, id: office_files.NodeId, name: str, missing: bool) -> bool {
+    match x.attr(id, name) { .Some(value) => office_files.flag_of(value) ?? false, .None => missing }
+}
+
+/// The same for an element that can be missing.
+fn is_on_in(x: office_files.Xml, id: Option<office_files.NodeId>, name: str, missing: bool) -> bool {
+    match id { .Some(e) => is_on(x, e, name, missing), .None => missing }
+}
+
+fn points(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<f64> {
+    .Some(row_height(x.number(id, name)?))
+}
+
+fn width_of(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<f64> {
+    .Some(std.f64.clamp(x.number(id, name)?, 0.0, 255.0))
+}
+
+/// A whole number that is at most `most`, or `missing`.
+fn count_at_most(x: office_files.Xml, id: office_files.NodeId, name: str, missing: u32, most: u32) -> u32 {
+    match x.whole(id, name) { .Some(n) => std.num.min(n, most.to_u64()).to_u32(), .None => missing }
+}
+
+fn area_of(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<sheet_model.Area> { sheet_model.Area.parse(x.attr(id, name)?) }
+
+/// Reads everything about a sheet that isn't about single cells.
+fn read_settings(x: office_files.Xml, palette: sheet_parts.Palette, mut sheet: sheet_model.Sheet) {
+    let root = x.root()
+    if x.path(root, ["sheetViews", "sheetView"]) is .Some(view) { read_view(x, view, mut sheet) }
+    if x.child(root, "sheetFormatPr") is .Some(format) {
+        sheet.default_row_height = points(x, format, "defaultRowHeight")
+        sheet.default_col_width = width_of(x, format, "defaultColWidth")
+        if sheet.default_col_width.is_none() && x.number(format, "baseColWidth") is .Some(digits) {
+            // The base width counts only the digits, and Excel adds five pixels around them.
+            sheet.default_col_width = .Some(std.f64.clamp(digits + 5.0 / 7.0, 0.0, 255.0))
+        }
+    }
+    if x.child(root, "cols") is .Some(cols) { read_cols(x, cols, mut sheet) }
+    if x.child(root, "mergeCells") is .Some(merges) {
+        let list = x.all(merges, "mergeCell")
+        for i in 0..std.num.min(list.len(), MAX_LIST) {
+            let .Some(area) = area_of(x, list[i], "ref") else { continue }
+            if area.cells() > 1 { sheet.merges.push(area) }
+        }
+    }
+    let fits = false
+    if x.child(root, "sheetPr") is .Some(own) {
+        if x.child(own, "outlinePr") is .Some(outline) {
+            sheet.summary_above = !is_on(x, outline, "summaryBelow", true)
+            sheet.summary_left = !is_on(x, outline, "summaryRight", true)
+        }
+        sheet.code_name = x.attr(own, "codeName")
+        if x.child(own, "tabColor") is .Some(color) { sheet.tab_color = palette.color(x, color) }
+        fits = is_on_in(x, x.child(own, "pageSetUpPr"), "fitToPage", false)
+    }
+    if x.child(root, "autoFilter") is .Some(filter) { sheet.auto_filter = area_of(x, filter, "ref") }
+    read_page(x, fits, mut sheet.page)
+    sheet.protection = sheet_parts.read_protection(x, root)
+    sheet.edit_ranges = sheet_parts.read_edit_ranges(x, root)
+}
+
+fn read_view(x: office_files.Xml, view: office_files.NodeId, mut sheet: sheet_model.Sheet) {
+    sheet.hide_gridlines = !is_on(x, view, "showGridLines", true)
+    sheet.right_to_left = is_on(x, view, "rightToLeft", false)
+    let zoom: Option<u32> = .None
+    if x.whole(view, "zoomScale") is .Some(percent) && percent != 100 { zoom = .Some(std.num.clamp(percent, 10, 400).to_u32()) }
+    let mode = x.attr(view, "view")
+    if mode is .Some(name) && name == "normal" { mode = .None }
+    sheet.view = sheet_model.View {
+        zoom, mode
+        hide_headings: !is_on(x, view, "showRowColHeaders", true)
+        hide_zeros: !is_on(x, view, "showZeros", true)
+        show_formulas: is_on(x, view, "showFormulas", false)
+    }
+    let pane = x.child(view, "pane")
+    // With panes, the part that scrolls has its own corner.
+    if area_of(x, pane ?? view, "topLeftCell") is .Some(corner) {
+        sheet.view.top = corner.top
+        sheet.view.left = corner.left
+    }
+    let .Some(own) = pane else { return }
+    let state = x.attr(own, "state") ?? ""
+    if state != "frozen" && state != "frozenSplit" { return }
+    sheet.frozen_rows = std.f64.clamp(x.number(own, "ySplit") ?? 0.0, 0.0, (sheet_model.MAX_ROWS - 1).to_f64()).to_u32()
+    sheet.frozen_cols = std.f64.clamp(x.number(own, "xSplit") ?? 0.0, 0.0, (sheet_model.MAX_COLS - 1).to_f64()).to_u32()
+}
+
+fn read_cols(x: office_files.Xml, cols: office_files.NodeId, mut sheet: sheet_model.Sheet) {
+    let list = x.all(cols, "col")
+    let most = sheet_model.MAX_COLS.to_u64()
+    let spans: Vec<sheet_model.ColumnSpan> = []
+    for i in 0..std.num.min(list.len(), most) {
+        let e = list[i]
+        let .Some(first) = x.whole(e, "min") else { continue }
+        let .Some(last) = x.whole(e, "max") else { continue }
+        first = std.num.clamp(first, 1, most) - 1
+        last = std.num.clamp(last, 1, most) - 1
+        if last < first { continue }
+        spans.push(sheet_model.ColumnSpan {
+            first: first.to_u32()
+            last: last.to_u32()
+            width: width_of(x, e, "width")
+            hidden: is_on(x, e, "hidden", false)
+            level: count_at_most(x, e, "outlineLevel", 0, 7).to_u8()
+            collapsed: is_on(x, e, "collapsed", false)
+            style: match x.whole(e, "style") { .Some(n) => .Some(low_bits(n)), .None => .None }
+        })
+    }
+    spans.sort_by { a, b => a.first.cmp(b.first) }
+    for span in spans {
+        let n = sheet.columns.len()
+        if n == 0 || span.first > sheet.columns[n - 1].last { sheet.columns.push(span) }
+    }
+}
+
+fn read_page(x: office_files.Xml, fits: bool, mut page: sheet_model.PageSetup) {
+    let root = x.root()
+    let setup = x.child(root, "pageSetup")
+    if fits { page.fit = .Some(sheet_model.PageFit { across: 1, down: 1 }) }
+    if setup is .Some(own) {
+        page.landscape = x.attr_is(own, "orientation", "landscape")
+        page.paper = count_at_most(x, own, "paperSize", 1, 1000)
+        page.scale = std.num.max(count_at_most(x, own, "scale", 100, 400), 10)
+        page.over_then_down = x.attr_is(own, "pageOrder", "overThenDown")
+        page.black_and_white = is_on(x, own, "blackAndWhite", false)
+        page.draft = is_on(x, own, "draft", false)
+        if x.whole(own, "firstPageNumber").is_some() && is_on(x, own, "useFirstPageNumber", false) {
+            page.first_page = .Some(count_at_most(x, own, "firstPageNumber", 1, 32_767))
+        }
+        if fits {
+            page.fit = .Some(sheet_model.PageFit {
+                across: count_at_most(x, own, "fitToWidth", 1, 32_767), down: count_at_most(x, own, "fitToHeight", 1, 32_767)
+            })
+        }
+    }
+    if x.child(root, "pageMargins") is .Some(margins) {
+        let usual = page.margins
+        page.margins = sheet_model.Margins {
+            left: inches(x, margins, "left", usual.left)
+            right: inches(x, margins, "right", usual.right)
+            top: inches(x, margins, "top", usual.top)
+            bottom: inches(x, margins, "bottom", usual.bottom)
+            header: inches(x, margins, "header", usual.header)
+            footer: inches(x, margins, "footer", usual.footer)
+        }
+    }
+    if x.child(root, "printOptions") is .Some(options) {
+        page.gridlines = is_on(x, options, "gridLines", false)
+        page.headings = is_on(x, options, "headings", false)
+        page.center_horizontally = is_on(x, options, "horizontalCentered", false)
+        page.center_vertically = is_on(x, options, "verticalCentered", false)
+    }
+    page.row_breaks = read_breaks(x, "rowBreaks")
+    page.col_breaks = read_breaks(x, "colBreaks")
+    if x.child(root, "headerFooter") is .Some(texts) {
+        if x.child(texts, "oddHeader") is .Some(header) { page.header = x.text(header) }
+        if x.child(texts, "oddFooter") is .Some(footer) { page.footer = x.text(footer) }
+    }
+}
+
+fn inches(x: office_files.Xml, id: office_files.NodeId, name: str, usual: f64) -> f64 {
+    match x.number(id, name) { .Some(n) => std.f64.clamp(n, 0.0, 20.0), .None => usual }
+}
+
+fn read_breaks(x: office_files.Xml, name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(list) = x.child(x.root(), name) else { return out }
+    let breaks = x.all(list, "brk")
+    for i in 0..std.num.min(breaks.len(), MAX_LIST) { if x.whole(breaks[i], "id") is .Some(at) { out.push(low_bits(at)) } }
+    out.sort()
+    out
+}
+
+/// Reads the conditional formats and what may be typed into cells. `changes` are the looks that the rules name.
+fn read_rules(x: office_files.Xml, palette: sheet_parts.Palette, changes: [sheet_model.StyleChange], mut sheet: sheet_model.Sheet) {
+    let root = x.root()
+    let left = RuleLimit {}
+    let blocks = x.all(root, "conditionalFormatting")
+    for i in 0..std.num.min(blocks.len(), MAX_LIST) {
+        let areas = sheet_parts.read_areas(x.attr(blocks[i], "sqref") ?? "")
+        let rules = x.all(blocks[i], "cfRule")
+        for k in 0..std.num.min(rules.len(), 1000) {
+            if !left.take(areas.len()) { break }
+            let change = sheet_model.StyleChange {}
+            if x.whole(rules[k], "dxfId") is .Some(look) && look < changes.len { change = changes[look].clone() }
+            sheet.conditional.push(sheet_model.CondRule {
+                areas: areas.clone()
+                kind: read_condition(x, rules[k], palette)
+                priority: std.f64.clamp(x.number(rules[k], "priority") ?? 0.0, -1e18, 1e18).to_i64()
+                stop: is_on(x, rules[k], "stopIfTrue", false)
+                change
+            })
+        }
+    }
+    read_newer_rules(x, mut left, mut sheet)
+    sheet.conditional.sort_by { a, b => a.priority.cmp(b.priority) }
+    if x.child(root, "dataValidations") is .Some(list) {
+        let rules = x.all(list, "dataValidation")
+        for i in 0..std.num.min(rules.len(), MAX_LIST) { sheet.validations.push(read_validation(x, rules[i])) }
+    }
+}
+
+/// What the rules of one sheet may still take. The areas of a block count for each of its rules.
+@derive(Copy)
+struct RuleLimit { rules: u64 = MAX_RULES, areas: u64 = MAX_RULE_AREAS }
+
+fn RuleLimit.take(mut l: RuleLimit, areas: u64) -> bool {
+    if l.rules == 0 || l.areas < areas { return false }
+    l.rules -= 1
+    l.areas -= areas
+    true
+}
+
+/// Rules that refer to other sheets are only in the extension list.
+fn read_newer_rules(x: office_files.Xml, mut left: RuleLimit, mut sheet: sheet_model.Sheet) {
+    let root = x.root()
+    let usual = prefix_of(x, root).clone()
+    let at = x.next_inside(root, root)
+    while at is .Some(e) {
+        at = x.next_inside(root, e)
+        if !x.is_element(e) || x.local(e) != "conditionalFormatting" || prefix_of(x, e) == usual { continue }
+        let areas = ""
+        if x.child(e, "sqref") is .Some(own) { areas = x.text(own) }
+        for rule in x.elements(e) {
+            if x.local(rule) != "cfRule" { continue }
+            let kind = x.attr(rule, "type") ?? ""
+            // Data bars are there a second time with more settings.
+            if kind == "dataBar" { continue }
+            let own = sheet_parts.read_areas(areas)
+            if !left.take(own.len()) { return }
+            sheet.conditional.push(sheet_model.CondRule { areas: own, kind: .Other(kind), priority: std.i64.MAX })
+        }
+    }
+}
+
+/// The prefix of an element's name, without its colon.
+fn prefix_of(x: office_files.Xml, id: office_files.NodeId) -> view str {
+    let full = x.full_name(id)
+    let at = std.bytes.find_byte(full, 0, full.len(), ':')
+    if at == full.len() { full[..0] } else { full[..at] }
+}
+
+fn read_value_object(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.CondValue {
+    let value = x.attr(id, "val") ?? ""
+    let number = office_files.number_of(value)
+    let kind = x.attr(id, "type") ?? ""
+    if kind == "min" || kind == "autoMin" { return .Min }
+    if kind == "max" || kind == "autoMax" { return .Max }
+    if number is .Some(n) {
+        if kind == "percent" { return .Percent(n) }
+        if kind == "percentile" { return .Percentile(n) }
+        if kind == "num" { return .Number(n) }
+    }
+    .Formula(sheet_formulas.from_file(value))
+}
+
+/// The limits of a scale, a bar or a set of icons.
+fn read_limits(x: office_files.Xml, id: Option<office_files.NodeId>, most: u64) -> Vec<sheet_model.CondValue> {
+    let out: Vec<sheet_model.CondValue> = []
+    let .Some(own) = id else { return out }
+    for e in x.all(own, "cfvo") {
+        if out.len() == most { break }
+        out.push(read_value_object(x, e))
+    }
+    out
+}
+
+fn read_condition(x: office_files.Xml, rule: office_files.NodeId, palette: sheet_parts.Palette) -> sheet_model.CondKind {
+    let formulas: Vec<str> = []
+    for e in x.all(rule, "formula") {
+        // The format has at most three.
+        if formulas.len() == 3 { break }
+        formulas.push(sheet_formulas.from_file(x.text(e)))
+    }
+    let kind = x.attr(rule, "type") ?? ""
+    let text = x.attr(rule, "text") ?? ""
+    match kind {
+        "cellIs" => .CellIs { operator: x.attr(rule, "operator") ?? "", formulas }
+        "expression" => .Expression(if formulas.is_empty() { "" } else { formulas[0].clone() })
+        "colorScale" => {
+            let scale = x.child(rule, "colorScale")
+            let limits = read_limits(x, scale, 3)
+            let colors: Vec<office_files.NodeId> = []
+            if scale is .Some(own) { colors = x.all(own, "color") }
+            let stops: Vec<sheet_model.ColorPoint> = []
+            for i in 0..std.num.min(limits.len(), colors.len()) {
+                stops.push(sheet_model.ColorPoint { at: limits[i].clone(), color: palette.color(x, colors[i]) ?? drawing.BLACK })
+            }
+            .ColorScale(stops)
+        }
+        "dataBar" => {
+            let bar = x.child(rule, "dataBar")
+            let limits = read_limits(x, bar, 2)
+            let color: Option<drawing.Color> = .None
+            if bar is .Some(own) { if x.child(own, "color") is .Some(e) { color = palette.color(x, e) } }
+            .DataBar {
+                low: if limits.len() > 0 { limits[0].clone() } else { .Min }
+                high: if limits.len() > 1 { limits[1].clone() } else { .Max }
+                color: color ?? USUAL_BAR
+                show_value: is_on_in(x, bar, "showValue", true)
+            }
+        }
+        "iconSet" => {
+            let icons = x.child(rule, "iconSet")
+            let name: Option<str> = .None
+            if icons is .Some(own) { name = x.attr(own, "iconSet") }
+            .IconSet {
+                name: name ?? "3TrafficLights1"
+                thresholds: read_limits(x, icons, 5)
+                reverse: is_on_in(x, icons, "reverse", false)
+                show_value: is_on_in(x, icons, "showValue", true)
+            }
+        }
+        "top10" => .Top {
+            rank: count_at_most(x, rule, "rank", 10, 1000), percent: is_on(x, rule, "percent", false), bottom: is_on(x, rule, "bottom", false)
+        }
+        "aboveAverage" => .AboveAverage {
+            above: is_on(x, rule, "aboveAverage", true)
+            or_equal: is_on(x, rule, "equalAverage", false)
+            deviations: count_at_most(x, rule, "stdDev", 0, 3)
+        }
+        "duplicateValues" => .Duplicates { unique: false }
+        "uniqueValues" => .Duplicates { unique: true }
+        "containsText" => .Text { operator: "contains", text }
+        "notContainsText" => .Text { operator: "notContains", text }
+        "beginsWith" | "endsWith" => .Text { operator: kind, text }
+        "containsBlanks" => .Blanks(true)
+        "notContainsBlanks" => .Blanks(false)
+        "containsErrors" => .Errors(true)
+        "notContainsErrors" => .Errors(false)
+        // Files store the matching formula next to rules such as "last week".
+        _ => if formulas.is_empty() { .Other(kind) } else { .Expression(formulas[0].clone()) }
+    }
+}
+
+const USUAL_BAR: drawing.Color = drawing.Color { r: 0x63, g: 0x8E, b: 0xC6 }
+
+fn read_validation(x: office_files.Xml, rule: office_files.NodeId) -> sheet_model.Validation {
+    sheet_model.Validation {
+        areas: sheet_parts.read_areas(x.attr(rule, "sqref") ?? "")
+        kind: x.attr(rule, "type") ?? "none"
+        operator: x.attr(rule, "operator") ?? "between"
+        formula1: formula_in(x, rule, "formula1")
+        formula2: formula_in(x, rule, "formula2")
+        alert: x.attr(rule, "errorStyle") ?? "stop"
+        ignore_blank: is_on(x, rule, "allowBlank", false)
+        hide_dropdown: is_on(x, rule, "showDropDown", false)
+        show_message: is_on(x, rule, "showInputMessage", false)
+        show_error: is_on(x, rule, "showErrorMessage", false)
+        title: sheet_parts.unescape_text(x.attr(rule, "promptTitle") ?? "")
+        message: sheet_parts.unescape_text(x.attr(rule, "prompt") ?? "")
+        error_title: sheet_parts.unescape_text(x.attr(rule, "errorTitle") ?? "")
+        error: sheet_parts.unescape_text(x.attr(rule, "error") ?? "")
+    }
+}
+
+fn formula_in(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<str> {
+    .Some(sheet_formulas.from_file(x.text(x.child(id, name)?)))
+}
+
+/// A table from its own part. None when it has no name, no area or no columns.
+fn read_table(
+    x: office_files.Xml, part: str, mut styles: sheet_parts.StyleSheet, styles_xml: office_files.Xml,
+) -> Option<sheet_model.Table> {
+    let root = x.root()
+    let columns = x.child(root, "tableColumns")?
+    let area = area_of(x, root, "ref")?
+    let name = x.attr(root, "displayName") ?? x.attr(root, "name")?
+    let style = x.child(root, "tableStyleInfo")
+    let table = sheet_model.Table {
+        name, area
+        header_rows: count_at_most(x, root, "headerRowCount", 1, 1)
+        totals_rows: count_at_most(x, root, "totalsRowCount", 0, 1)
+        row_stripes: is_on_in(x, style, "showRowStripes", false)
+        col_stripes: is_on_in(x, style, "showColumnStripes", false)
+        first_column: is_on_in(x, style, "showFirstColumn", false)
+        last_column: is_on_in(x, style, "showLastColumn", false)
+        part: part.clone()
+        id: x.whole(root, "id") ?? 0
+    }
+    if style is .Some(own) { table.style = x.attr(own, "name") }
+    for e in x.all(columns, "tableColumn") {
+        if table.columns.len() == sheet_model.MAX_COLS.to_u64() { break }
+        table.columns.push(sheet_parts.unescape_text(x.attr(e, "name") ?? ""))
+        table.totals.push(x.attr(e, "totalsRowFunction") ?? "")
+        table.column_ids.push(x.whole(e, "id") ?? 0)
+    }
+    if x.child(root, "autoFilter") is .Some(filter) {
+        table.shows_filter = true
+        table.filter_rules = sheet_parts.read_columns(x, filter, mut styles, styles_xml)
+    }
+    .Some(table)
+}

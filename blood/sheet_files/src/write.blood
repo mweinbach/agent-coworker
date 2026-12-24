@@ -1,0 +1,287 @@
+/// New .xlsx files: an empty one to build on, and copies of workbooks that were read from other formats.
+namespace sheet_files
+
+const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const RELATIONSHIPS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const NEW_BOOK_PART: str = "xl/workbook.xml"
+const NEW_STYLES_PART: str = "xl/styles.xml"
+const FILTER_NAME: str = "_xlnm._FilterDatabase"
+
+/// How much text of rows is packed at once.
+const ROWS_PIECE: u64 = 1_048_576
+
+/// An .xlsx with empty sheets.
+pub fn blank_xlsx(sheets: [str]) -> Vec<u8> fails { Error } {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.theme = sheet_parts.new_theme()
+    for name in sheets { book.sheets.push(sheet_model.Sheet.named(name)) }
+    to_xlsx(book)?
+}
+
+/// A workbook as a new .xlsx, with its values, formulas, looks, and sizes. Pictures, charts, and other things on top of the
+/// cells are not part of it.
+pub fn to_xlsx(book: sheet_model.Workbook) -> Vec<u8> fails { Error } {
+    let made = new_package(book)?
+    made.save() catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The same as a package that is open, for those who go on with it.
+pub fn new_package(book: sheet_model.Workbook) -> office_files.Package fails { Error } {
+    write_book(book) catch {
+        office_files.Error { message } => fail error(message)
+        sheet_parts.Error { message } => fail error(message)
+    }
+}
+
+fn style_change<T>(move value: Option<T>) -> sheet_parts.Change<T> { match move value { .Some(own) => .Set(own), .None => .Keep } }
+
+fn fill_color(style: sheet_model.Style) -> Option<drawing.Color> {
+    let .Some(fill) = style.fill else { return .None }
+    fill.color()
+}
+
+fn style_patch(style: sheet_model.Style) -> sheet_parts.StylePatch {
+    let font = style.font
+    let align = style.align
+    let script: i8 = if font.script > 0 { 1 } else { -1 }
+    sheet_parts.StylePatch {
+        bold: .Some(font.bold)
+        italic: .Some(font.italic)
+        underline: .Some(font.underline)
+        strike: .Some(font.strike)
+        font: .Some(font.name.clone())
+        size: .Some(std.f64.round(font.size * 100.0) / 100.0)
+        color: style_change(font.color)
+        fill: style_change(fill_color(style))
+        number_format: .Some(style.number_format.clone())
+        horizontal: .Some(align.horizontal)
+        vertical: .Some(align.vertical)
+        wrap: .Some(align.wrap)
+        shrink: .Some(align.shrink)
+        indent: .Some(align.indent)
+        rotation: .Some(align.rotation)
+        script: if font.script == 0 { .None } else { .Some(script) }
+        locked: if style.unlocked { .Some(false) } else { .None }
+        hides_formula: if style.hides_formula { .Some(true) } else { .None }
+        left: style_change(style.borders.left)
+        right: style_change(style.borders.right)
+        top: style_change(style.borders.top)
+        bottom: style_change(style.borders.bottom)
+    }
+}
+
+/// An attribute with a space before it.
+fn attr_text(name: str, value: str) -> str { " $name=\"${office_files.escape_attribute(value, .Sheet)}\"" }
+
+fn write_book(book: sheet_model.Workbook) -> office_files.Package fails { office_files.Error, sheet_parts.Error } {
+    let p = office_files.Package.empty(.Sheet)
+    let owner = NEW_BOOK_PART
+    let _ = p.relate("", "officeDocument", .Part(owner.clone()))?
+
+    let styles_xml = office_files.Xml.parse(sheet_parts.blank_styles(book.theme), .Sheet)?
+    let styles = sheet_parts.StyleSheet.new(styles_xml, book.theme.clone())
+    let numbers: Vec<u32> = Vec.with_capacity(book.styles.len())
+    for i in 0..book.styles.len() {
+        let is_usual = i == 0 && book.styles[i] == sheet_model.Style {}
+        numbers.push(if is_usual { 0 } else { low_bits(styles.patched(mut styles_xml, 0, style_patch(book.styles[i]))?) })
+    }
+
+    let list = ""
+    let names = ""
+    for i in 0..book.sheets.len() {
+        let sheet = book.sheets[i]
+        let part = "xl/worksheets/sheet${i + 1}.xml"
+        p.set_packed(part, new_sheet(book, i, numbers))
+        p.set_type(part, "$TYPES.worksheet+xml")?
+        let id = p.relate(owner, "worksheet", .Part(part.clone()))?
+        let state = match sheet.visibility {
+            .Visible => ""
+            .Hidden => " state=\"hidden\""
+            .VeryHidden => " state=\"veryHidden\""
+        }
+        list.push("<sheet${attr_text("name", sheet.name)} sheetId=\"${i + 1}\"$state r:id=\"$id\"/>")
+        if sheet.auto_filter is .Some(a) {
+            let corner = "$$${sheet_model.col_name(a.left)}$$${a.top + 1}"
+            let end = "$$${sheet_model.col_name(a.right)}$$${a.bottom + 1}"
+            let target = office_files.escape("${sheet_formulas.quote_sheet(sheet.name)}!$corner:$end", .Sheet)
+            names.push("<definedName name=\"$FILTER_NAME\" localSheetId=\"$i\" hidden=\"1\">$target</definedName>")
+        }
+    }
+    for name in book.names {
+        if name.name.starts_with(FILTER_NAME) { continue }
+        let place = if name.sheet is .Some(at) { " localSheetId=\"$at\"" } else { "" }
+        let hidden = if name.hidden { " hidden=\"1\"" } else { "" }
+        let formula = office_files.escape(sheet_formulas.to_file(name.formula, .None), .Sheet)
+        names.push("<definedName${attr_text("name", name.name)}$place$hidden>$formula</definedName>")
+    }
+
+    let text = "${office_files.XML_START}<workbook xmlns=\"$MAIN\" xmlns:r=\"$RELATIONSHIPS\">"
+    text.push(if book.date1904 { "<workbookPr date1904=\"1\"/>" } else { "<workbookPr/>" })
+    text.push("<bookViews><workbookView activeTab=\"${book.active}\"/></bookViews><sheets>$list</sheets>")
+    if !names.is_empty() { text.push("<definedNames>$names</definedNames>") }
+    text.push("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>")
+    p.add_part(owner, "$TYPES.sheet.main+xml", std.bytes.of_str(text))?
+    p.add_part(NEW_STYLES_PART, "$TYPES.styles+xml", std.bytes.of_str(styles_xml.write()?))?
+    let _ = p.relate(owner, "styles", .Part(NEW_STYLES_PART.clone()))?
+    let theme = "xl/theme/theme1.xml"
+    p.add_part(theme, "application/vnd.openxmlformats-officedocument.theme+xml", std.bytes.of_str(sheet_parts.theme_xml(book.theme)))?
+    let _ = p.relate(owner, "theme", .Part(theme))?
+    p
+}
+
+/// The number that a style has in the new file.
+fn new_style(styles: [u32], style: u32) -> u32 { if style.to_u64() < styles.len { styles[style.to_u64()] } else { 0 } }
+
+/// What comes before the rows.
+fn new_sheet_head(book: sheet_model.Workbook, sheet: sheet_model.Sheet, is_active: bool, styles: [u32]) -> str {
+    let out = "${office_files.XML_START}<worksheet xmlns=\"$MAIN\" xmlns:r=\"$RELATIONSHIPS\">"
+    if sheet.tab_color is .Some(color) {
+        let own = sheet_parts.to_hex(color)
+        out.push("<sheetPr><tabColor rgb=\"FF${own[1..]}\"/></sheetPr>")
+    }
+    out.push("<dimension ref=\"${sheet.stored_area() ?? sheet_model.Area {}}\"/><sheetViews><sheetView")
+    if sheet.hide_gridlines { out.push(" showGridLines=\"0\"") }
+    if sheet.right_to_left { out.push(" rightToLeft=\"1\"") }
+    if is_active { out.push(" tabSelected=\"1\"") }
+    out.push(" workbookViewId=\"0\"")
+    let rows = sheet.frozen_rows
+    let cols = sheet.frozen_cols
+    if rows == 0 && cols == 0 {
+        out.push("/>")
+    } else {
+        out.push("><pane")
+        if cols > 0 { out.push(" xSplit=\"$cols\"") }
+        if rows > 0 { out.push(" ySplit=\"$rows\"") }
+        let active = if rows == 0 { "topRight" } else if cols == 0 { "bottomLeft" } else { "bottomRight" }
+        out.push(" topLeftCell=\"${sheet_model.cell_name(rows, cols)}\" activePane=\"$active\" state=\"frozen\"/></sheetView>")
+    }
+    out.push("</sheetViews><sheetFormatPr")
+    if sheet.default_col_width is .Some(width) { out.push(" defaultColWidth=\"${sheet_parts.format_number(width)}\"") }
+    out.push(" defaultRowHeight=\"${sheet_parts.format_number(sheet.default_row_height ?? 15.0)}\"/>")
+    if !sheet.columns.is_empty() {
+        out.push("<cols>")
+        for span in sheet.columns {
+            let width = span.width ?? (sheet.default_col_width ?? sheet_model.DEFAULT_COLUMN_CHARS)
+            out.push("<col min=\"${span.first + 1}\" max=\"${span.last + 1}\" width=\"${sheet_parts.format_number(width)}\"")
+            let own = if span.style is .Some(style) { new_style(styles, style) } else { 0 }
+            if own > 0 { out.push(" style=\"$own\"") }
+            if span.hidden { out.push(" hidden=\"1\"") }
+            if span.level > 0 { out.push(" outlineLevel=\"${span.level}\"") }
+            if span.collapsed { out.push(" collapsed=\"1\"") }
+            if span.width.is_some() { out.push(" customWidth=\"1\"") }
+            out.push("/>")
+        }
+        out.push("</cols>")
+    }
+    out.push("<sheetData>")
+    out
+}
+
+/// What comes after the rows.
+fn new_sheet_tail(sheet: sheet_model.Sheet) -> str {
+    let out = "</sheetData>"
+    if sheet.auto_filter is .Some(area) { out.push("<autoFilter ref=\"$area\"/>") }
+    if !sheet.merges.is_empty() {
+        out.push("<mergeCells count=\"${sheet.merges.len()}\">")
+        for area in sheet.merges { out.push("<mergeCell ref=\"$area\"/>") }
+        out.push("</mergeCells>")
+    }
+    let m = sheet.page.margins
+    let sides = [("left", m.left), ("right", m.right), ("top", m.top), ("bottom", m.bottom), ("header", m.header), ("footer", m.footer)]
+    out.push("<pageMargins")
+    for (name, size) in sides { out.push(" $name=\"${sheet_parts.format_number(size)}\"") }
+    let turned = if sheet.page.landscape { "landscape" } else { "portrait" }
+    out.push("/><pageSetup paperSize=\"${sheet.page.paper}\" orientation=\"$turned\"/></worksheet>")
+    out
+}
+
+/// The part of a sheet. It is packed while it is written, since its text can be far larger than the workbook in memory.
+fn new_sheet(book: sheet_model.Workbook, index: u64, styles: [u32]) -> office_files.Packed {
+    let sheet = book.sheets[index]
+    let head = new_sheet_head(book, sheet, index == book.active.to_u64(), styles)
+    let made = office_files.Packed.new(std.bytes.of_str(head))
+    let out = std.bytes.Bytes.new()
+    for place in sheet.rows.iter() {
+        push_new_row(mut out, sheet, place, styles)
+        if out.len() >= ROWS_PIECE {
+            made.append(office_files.Packed.quick(out))
+            out.clear()
+        }
+    }
+    out.push_str(new_sheet_tail(sheet))
+    made.close(out)
+    made
+}
+
+fn push_new_row(mut out: std.bytes.Bytes, sheet: sheet_model.Sheet, place: sheet_model.RowPlace, styles: [u32]) {
+    let row = sheet.rows.row(place)
+    out.push_str("<row r=\"")
+    out.push_u64(place.number.to_u64() + 1)
+    out.push_byte('"')
+    if row.style is .Some(style) {
+        out.push_str(" s=\"")
+        out.push_u64(new_style(styles, style).to_u64())
+        out.push_str("\" customFormat=\"1\"")
+    }
+    if row.height is .Some(height) { out.push_str(" ht=\"${sheet_parts.format_number(height)}\"") }
+    if row.custom_height { out.push_str(" customHeight=\"1\"") }
+    if row.hidden { out.push_str(" hidden=\"1\"") }
+    if row.level > 0 { out.push_str(" outlineLevel=\"${row.level}\"") }
+    if row.collapsed { out.push_str(" collapsed=\"1\"") }
+    out.push_byte('>')
+    for cell in row.cells { push_new_cell(mut out, sheet, place.number, cell, styles) }
+    out.push_str("</row>")
+}
+
+fn push_new_cell(mut out: std.bytes.Bytes, sheet: sheet_model.Sheet, row: u32, cell: sheet_model.Cell, styles: [u32]) {
+    let col = cell.col.to_u32()
+    out.push_str("<c r=\"")
+    out.push_str(sheet_model.cell_name(row, col))
+    out.push_byte('"')
+    let style = new_style(styles, cell.style)
+    if style > 0 {
+        out.push_str(" s=\"")
+        out.push_u64(style.to_u64())
+        out.push_byte('"')
+    }
+    let has_formula = cell.formula_id != 0
+    out.push_str(match cell.kind {
+        .Empty | .Number => ">"
+        .Bool => " t=\"b\">"
+        .Error => " t=\"e\">"
+        .Text => if has_formula { " t=\"str\">" } else { " t=\"inlineStr\">" }
+    })
+    if sheet.rows.formula(cell) is .Some(formula) {
+        let attrs = if sheet.rows.array(cell) is .Some(area) { " t=\"array\" ref=\"$area\"" } else { "" }
+        let table: Option<str> = .None
+        for t in sheet.tables {
+            if t.area.contains(row, col) {
+                table = .Some(t.name.clone())
+                break
+            }
+        }
+        push_text_element(mut out, "", ElementText { name: "f", attrs }, sheet_formulas.to_file(formula.to_owned(), table))
+    }
+    match sheet.rows.value(cell) {
+        .Empty => {}
+        .Number(v) => {
+            out.push_str("<v>")
+            out.push_str(sheet_parts.format_number(v))
+            out.push_str("</v>")
+        }
+        .Bool(v) => out.push_str(if v { "<v>1</v>" } else { "<v>0</v>" })
+        .Error(e) => {
+            out.push_str("<v>")
+            out.push_str(e.name())
+            out.push_str("</v>")
+        }
+        .Text(text) => {
+            let own = sheet_parts.escape_text(text)
+            let element = ElementText { name: if has_formula { "v" } else { "t" }, attrs: if has_formula { "" } else { space_of(text) } }
+            if !has_formula { out.push_str("<is>") }
+            push_text_element(mut out, "", element, own)
+            if !has_formula { out.push_str("</is>") }
+        }
+    }
+    out.push_str("</c>")
+}

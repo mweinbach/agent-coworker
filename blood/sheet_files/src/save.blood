@@ -1,0 +1,296 @@
+/// Changes to an open workbook: its shared texts and styles, undo, and saving.
+namespace sheet_files
+
+const USUAL_STRINGS: str = "xl/sharedStrings.xml"
+const TYPES: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+const UNREADABLE_STRINGS: str = "The workbook's list of texts cannot be read."
+
+/// A state of an open workbook, for [[XlsxFile.restore]].
+@derive(Copy, Eq, Show)
+pub struct FileVersion { priv state: u64 }
+
+struct FileState {
+    state: u64
+    package: office_files.PackageVersion
+    texts: Vec<SheetVersion>
+    sheets: Vec<SheetFile>
+    string_count: u64
+    styles_tree: Option<u64>
+}
+
+/// The list of texts as it is in the package, ready for more.
+struct PackedStrings { head: office_files.Packed, tail: str, prefix: str }
+
+// Texts
+
+/// The number of a shared text that has only this content. It is added when it isn't there.
+pub fn XlsxFile.add_string(mut f: XlsxFile, text: str) -> u64 fails { Error } {
+    if f.string_count < f.strings.len() {
+        // Texts of states that were undone. After this change there is no way back to those.
+        f.strings.truncate(f.string_count)
+        if f.at + 1 < f.states.len() { f.states.truncate(f.at + 1) }
+    }
+    if f.string_numbers.is_empty() {
+        for i in 0..f.string_count {
+            if f.strings.runs(i).is_none() { f.index_string(i, f.strings.get(i) ?? "") }
+        }
+    }
+    let id = f.string_index.add(text).to_u64()
+    if id < f.string_numbers.len() && f.string_numbers[id] != 0 {
+        let known = f.string_numbers[id].to_u64() - 1
+        if f.strings.get(known) is .Some(old) && old == text { return known }
+    }
+    if f.string_count >= MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
+    let number = f.string_count
+    f.strings.push(text, [])
+    f.index_string(number, text)
+    f.string_count += 1
+    number
+}
+
+/// Remembers the number of a text, unless an earlier one is the same.
+fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
+    let id = f.string_index.add(text).to_u64()
+    f.string_numbers.reserve(id + 1 - std.num.min(id, f.string_numbers.len()))
+    while f.string_numbers.len() <= id { f.string_numbers.push(0) }
+    let old = f.string_numbers[id].to_u64()
+    if old == 0 || old > f.string_count { f.string_numbers[id] = (number + 1).to_u32() }
+}
+
+/// The package's list of texts with the new ones.
+fn XlsxFile.pack_strings(mut f: XlsxFile) -> office_files.Packed fails { Error } {
+    if f.packed_strings.is_none() { f.packed_strings = .Some(f.start_of_strings()?) }
+    let .Some(start) = f.packed_strings else { fail error(UNREADABLE_STRINGS) }
+    let out = std.bytes.Bytes.new()
+    for i in f.saved_strings..f.string_count {
+        out.push_str("<${start.prefix}si>")
+        push_text_element(mut out, start.prefix, ElementText { name: "t", attrs: space_of(f.strings.get(i) ?? "") }, f.strings.get(i) ?? "")
+        out.push_str("</${start.prefix}si>")
+    }
+    let packed = start.head.clone()
+    packed.append(office_files.Packed.new(out))
+    packed.close(start.tail)
+    packed
+}
+
+/// The attribute that a text needs so that nobody takes away the white space at its ends.
+fn space_of(text: str) -> str { if text.trim().len() != text.len() || text.contains("\n") { " xml:space=\"preserve\"" } else { "" } }
+
+fn XlsxFile.start_of_strings(f: XlsxFile) -> PackedStrings fails { Error } {
+    let text = "${office_files.XML_START}<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"></sst>"
+    if f.strings_part is .Some(part) && f.package.has(part) {
+        text = f.package.text(part) catch { office_files.Error { message } => fail error(message) }
+    }
+    let r = office_files.XmlReader.new(text)
+    let tag: (u64, u64) = (0, 0)
+    let is_closed = false
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => fail error(UNREADABLE_STRINGS) }
+        if event == .Done { fail error(UNREADABLE_STRINGS) }
+        if event != .Start && event != .Empty { continue }
+        tag = (r.from, r.to)
+        is_closed = event == .Empty
+        break
+    }
+    let full = r.name()
+    let prefix = full[..full.len() - office_files.local_name(full).len()].clone()
+    // The counts are optional, and wrong now.
+    let attrs = plain_attributes(text[tag.0..tag.1].clone())?
+    let without = with_attr(with_attr(attrs, "count", .None), "uniqueCount", .None)
+    let made = PackedStrings { head: office_files.Packed.new(""), tail: "", prefix: prefix.clone() }
+    if is_closed {
+        made.head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>")
+        made.tail = "</${prefix}sst>${text[tag.1..]}"
+    } else {
+        let end = std.bytes.rfind(text, "</${prefix}sst") ?? fail error(UNREADABLE_STRINGS)
+        if end < tag.1 { fail error(UNREADABLE_STRINGS) }
+        made.head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>${text[tag.1..end]}")
+        made.tail = text[end..].clone()
+    }
+    made
+}
+
+// Styles
+
+/// The place of the styles in [[Package.trees]], to change them with [[XlsxFile.styles]]. A workbook without styles gets the
+/// part for them.
+pub fn XlsxFile.change_styles(mut f: XlsxFile) -> u64 fails { Error } {
+    if f.styles_tree is .Some(tree) { return tree }
+    let tree = f.add_styles() catch { office_files.Error { message } => fail error(message) }
+    f.styles_tree = .Some(tree)
+    tree
+}
+
+fn XlsxFile.add_styles(mut f: XlsxFile) -> u64 fails { office_files.Error } {
+    if !f.package.has(f.styles_part) {
+        f.package.add_part(f.styles_part, "$TYPES.styles+xml", f.blank.write()?)?
+        let _ = f.package.relate(f.workbook_part, "styles", .Part(f.styles_part.clone()))?
+    }
+    f.package.open_xml(f.styles_part)?
+}
+
+// Undo
+
+/// Marks the present state of everything, to go back to it with [[XlsxFile.restore]]. This copies nothing large. Without a
+/// change since the last version it gives that one.
+pub fn XlsxFile.version(mut f: XlsxFile) -> FileVersion {
+    let package = f.package.version()
+    let texts: Vec<SheetVersion> = Vec.with_capacity(f.texts.len())
+    for text in mut f.texts { texts.push(text.version()) }
+    if !f.states.is_empty() {
+        let last: view FileState = f.states[f.at]
+        // Reading a part changes nothing, so there can be more texts than before.
+        let is_same = last.package == package && last.string_count == f.string_count && last.sheets == f.sheets && is_start_of(last.texts, texts)
+        if is_same { return FileVersion { state: last.state } }
+        f.states.truncate(f.at + 1)
+    }
+    f.states.push(FileState {
+        state: f.next_state, package, texts, sheets: f.sheets.clone(), string_count: f.string_count, styles_tree: f.styles_tree
+    })
+    f.next_state += 1
+    f.at = f.states.len() - 1
+    FileVersion { state: f.states[f.at].state }
+}
+
+fn is_start_of(all: [SheetVersion], more: [SheetVersion]) -> bool {
+    if more.len < all.len { return false }
+    for i in 0..all.len { if all[i] != more[i] { return false } }
+    true
+}
+
+fn XlsxFile.place_of(f: XlsxFile, version: FileVersion) -> Option<u64> {
+    for i in 0..f.states.len() { if f.states[i].state == version.state { return .Some(i) } }
+    .None
+}
+
+/// Whether everything is as it was at a version. False for a version that is gone.
+pub fn XlsxFile.is_at(f: XlsxFile, version: FileVersion) -> bool {
+    let .Some(place) = f.place_of(version) else { return false }
+    let state: view FileState = f.states[place]
+    if state.string_count != f.string_count || state.sheets != f.sheets || !f.package.is_at(state.package) { return false }
+    for i in 0..state.texts.len() { if !f.texts[i].is_at(state.texts[i]) { return false } }
+    true
+}
+
+/// Goes to a version, back or forward. Changes since the last version are lost, unless [[XlsxFile.version]] marks them first.
+/// The model of the workbook is not a part of this: see [[sheet_model.Rows.go_back]]. False, with nothing changed, for a
+/// version that is gone: after a change, those that were undone can't come back.
+pub fn XlsxFile.restore(mut f: XlsxFile, version: FileVersion) -> bool {
+    let .Some(place) = f.place_of(version) else { return false }
+    for i in 0..f.states[place].texts.len() { if !f.texts[i].can_restore(f.states[place].texts[i]) { return false } }
+    if !f.package.restore(f.states[place].package) { return false }
+    for i in 0..f.states[place].texts.len() {
+        let own = f.states[place].texts[i]
+        let _ = f.texts[i].restore(own)
+    }
+    f.sheets = f.states[place].sheets.clone()
+    f.string_count = f.states[place].string_count
+    f.styles_tree = f.states[place].styles_tree
+    f.at = place
+    true
+}
+
+/// Frees what only versions before this one need. Those can't be restored anymore.
+pub fn XlsxFile.forget_before(mut f: XlsxFile, version: FileVersion) {
+    let .Some(place) = f.place_of(version) else { return }
+    if place == 0 || f.at < place { return }
+    f.package.forget_before(f.states[place].package)
+    for i in 0..f.states[place].texts.len() {
+        let own = f.states[place].texts[i]
+        f.texts[i].forget_before(own)
+    }
+    f.states = f.states.slice(place, f.states.len())
+    f.at -= place
+}
+
+/// Roughly the bytes that are kept for going from this version to the present state and back.
+pub fn XlsxFile.cost_since(f: XlsxFile, version: FileVersion) -> u64 {
+    let .Some(place) = f.place_of(version) else { return 0 }
+    let state: view FileState = f.states[place]
+    let cost = f.package.cost_since(state.package)
+    for i in 0..state.texts.len() { cost += f.texts[i].cost_since(state.texts[i]) }
+    cost
+}
+
+// Saving
+
+/// A part that goes into the file in place of the one in the package.
+struct NewPart { name: str, content: office_files.Packed }
+
+/// The file as it is now. Nothing about the open workbook changes, and what didn't change is taken over as it is packed.
+/// Without any change these are the bytes that were opened.
+pub fn XlsxFile.save(mut f: XlsxFile) -> Vec<u8> fails { Error } {
+    let version = f.version()
+    let bytes = f.write_file() catch { Error { message } => {
+        let _ = f.restore(version)
+        fail error(message)
+    } }
+    let _ = f.restore(version)
+    bytes
+}
+
+fn XlsxFile.write_file(mut f: XlsxFile) -> Vec<u8> fails { Error } {
+    let parts: Vec<NewPart> = []
+    let is_done: Vec<bool> = Vec.filled(f.texts.len(), false)
+    for sheet in f.sheets {
+        let .Some(place) = sheet.text else { continue }
+        if is_done[place] || !f.texts[place].is_ahead() { continue }
+        is_done[place] = true
+        if !f.texts[place].is_loaded() {
+            // Only something around the rows changed.
+            let text = f.package.text(sheet.part) catch { office_files.Error { message } => fail error(message) }
+            f.texts[place].load(text)?
+        }
+        parts.push(NewPart { name: sheet.part.clone(), content: f.texts[place].pack()? })
+    }
+    if parts.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() { return f.saved()? }
+    f.remove_order() catch { office_files.Error { message } => fail error(message) }
+    if f.string_count > f.saved_strings {
+        let part = (f.strings_part ?? USUAL_STRINGS).clone()
+        parts.push(NewPart { name: part.clone(), content: f.pack_strings()? })
+        if !f.package.has(part) { f.add_string_part(part) catch { office_files.Error { message } => fail error(message) } }
+    }
+    let bytes = f.saved()?
+    if parts.is_empty() { return bytes }
+    with_parts(move bytes, parts) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn XlsxFile.saved(f: XlsxFile) -> Vec<u8> fails { Error } {
+    f.package.save() catch { office_files.Error { message } => fail error(message) }
+}
+
+fn XlsxFile.add_string_part(mut f: XlsxFile, part: str) fails { office_files.Error } {
+    f.package.add_part(part, "$TYPES.sharedStrings+xml", "<sst/>")?
+    let _ = f.package.relate(f.workbook_part, "sharedStrings", .Part(part.clone()))?
+}
+
+/// The list of formulas in the order of calculation is optional, and wrong once formulas change.
+fn XlsxFile.remove_order(mut f: XlsxFile) fails { office_files.Error } {
+    for link in f.package.remove_relations(f.workbook_part, ["calcChain"])? {
+        if link.path != "" && f.package.has(link.path) { f.package.remove(link.path)? }
+    }
+    if f.package.has("xl/calcChain.xml") { f.package.remove("xl/calcChain.xml")? }
+}
+
+/// A file with other contents for some of its parts.
+fn with_parts(move bytes: Vec<u8>, parts: [NewPart]) -> Vec<u8> fails { office_files.Error } {
+    let archive = office_files.Archive.open(move bytes, .Workbook)?
+    let out = office_files.ArchiveWriter.new()
+    for i in 0..parts.len {
+        if parts[i].content.len() > office_files.MAX_CELLS_PART { fail office_files.Error { message: "The file would become too large to open again." } }
+    }
+    let is_written: Vec<bool> = Vec.filled(parts.len, false)
+    for at in 0..archive.entries().len {
+        let name = archive.entries()[at].name.clone()
+        let own: Option<u64> = .None
+        for i in 0..parts.len { if std.text.ascii_lower_str(parts[i].name) == std.text.ascii_lower_str(name) { own = .Some(i) } }
+        if own is .Some(i) {
+            out.add_packed(name, parts[i].content)
+            is_written[i] = true
+        } else {
+            out.add_entry(archive, at)
+        }
+    }
+    for i in 0..parts.len { if !is_written[i] { fail office_files.Error { message: "The file has no part ${parts[i].name}." } } }
+    out.finish(archive.comment())?
+}

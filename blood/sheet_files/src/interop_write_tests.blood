@@ -1,0 +1,370 @@
+/// Books, charts, slicers and changed sheets as Rust writes and reads them.
+///
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/sheet_files.rs`.
+namespace sheet_files
+
+const MADE: [str; 7] = ["table", "pivots", "budget", "ods", "xls", "xls_macros", "xlsb"]
+
+/// The parts of a file that are text.
+fn text_parts(move bytes: Vec<u8>) -> Vec<PartText> fails { office_files.Error } {
+    let archive = office_files.Archive.open(move bytes, .Workbook)?
+    let out: Vec<PartText> = []
+    for at in 0..archive.entries().len {
+        let name = archive.entries()[at].name.clone()
+        let own = archive.unpack(at)?
+        let text = std.text.from_utf8(own) catch { std.Malformed { .. } => continue }
+        out.push(PartText { name, text })
+    }
+    out
+}
+
+fn part_of(parts: Vec<PartText>, name: str) -> str {
+    for part in parts { if part.name == name { return part.text.clone() } }
+    "(none)"
+}
+
+/// Changes bytes anywhere in an XML text, also in its tags. None when it is no text anymore.
+fn scramble(source: str, mut random: Random) -> Option<str> {
+    if source.is_empty() { return .None }
+    let bytes = std.bytes.of_str(source)
+    let at = random.below(bytes.len())
+    let kind = random.below(3)
+    let marks = "<>/=\"' &;c1rvf"
+    let out = std.bytes.Bytes.new()
+    if kind == 0 {
+        bytes[at] = marks.byte(random.below(14))
+        out.push_bytes(bytes)
+    } else if kind == 1 {
+        out.push_bytes(bytes[0..at])
+        out.push_bytes(bytes[at + 1..bytes.len()])
+    } else {
+        let end = std.num.min(at + random.below(40), bytes.len())
+        let to = random.below(bytes.len())
+        out.push_bytes(bytes[0..to])
+        out.push_bytes(bytes[at..end])
+        out.push_bytes(bytes[to..bytes.len()])
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+fn damaged_parts(parts: Vec<PartText>, mut random: Random) -> Vec<PartText> {
+    let out = parts.clone()
+    for _ in 0..1 + random.below(2) {
+        let at = random.below(out.len())
+        if random.below(2) == 0 {
+            out[at].text = changed(out[at].text, mut random)
+        } else if scramble(out[at].text, mut random) is .Some(text) {
+            out[at].text = text
+        }
+    }
+    out
+}
+
+/// Whether all parts are XML without a mistake. Rust forgives some mistakes, and `office_files` others.
+fn are_whole(parts: Vec<PartText>) -> bool {
+    for part in parts {
+        let _ = office_files.Xml.parse(part.text.clone(), .Sheet) catch { office_files.Error { .. } => return false }
+        let rest = part.text.clone()
+        for known in ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#"] { rest = rest.replace(known, "") }
+        if rest.contains("&") { return false }
+        for tag in part.text.split("<") {
+            if tag.starts_with("Relationship ") && !tag.contains(" Type=") { return false }
+            let names: std.BTreeSet<str> = std.BTreeSet.new()
+            let pieces = tag.split("=\"")
+            for i in 0..pieces.len() - 1 {
+                let words = pieces[i].trim().split(" ")
+                if !names.insert(words[words.len() - 1].clone()) { return false }
+            }
+        }
+    }
+    true
+}
+
+test "books of Rust are read" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/made.json")?
+        for i in 0..MADE.len() {
+            let made = std.text.join(read_lines(office_fixtures.bytes("$CASES/made/${MADE[i]}.xlsx")?), "\n")
+            d.check(MADE[i], made, all.at(i)?.at(1)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+test "damaged workbooks are read as Rust does" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/damaged.json")?
+        let random = Random { state: 0x1234_5678_9abc_def1 }
+        let at: u64 = 0
+        let forgiven: u64 = 0
+        for i in 0..2 + MADE.len() {
+            let name = if i == 0 { "features" } else if i == 1 { "messy" } else { MADE[i - 2] }
+            let parts = if i < 2 { parts_of(office_fixtures.text("$CASES/books/$name.txt")?) } else { text_parts(office_fixtures.bytes("$CASES/made/$name.xlsx")?)? }
+            for round in 0..500u64 {
+                let own = damaged_parts(parts, mut random)
+                let made = std.text.join(read_lines(packed_parts(own)?), "\n")
+                let wanted = all.at(at)?.as_str() ?? "?"
+                at += 1
+                if hash_of(made) != wanted && !are_whole(own) { forgiven += 1 } else { d.check("$name round $round", made, wanted) }
+            }
+        }
+        assert d.report() == ""
+        // Not more than when this was written.
+        assert forgiven <= 163
+    }
+}
+
+/// Rust forgets the margins of headers and footers.
+fn without_margins(text: str) -> str {
+    let from = text.find("<pageMargins ") catch { std.NotFound => return text.clone() }
+    let to = text.find_from("/>", from) catch { std.NotFound => text.len() }
+    "${text[..from]}${text[to..]}"
+}
+
+test "new workbooks are written as Rust does" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/written.json")?
+        let at: u64 = 0
+        for i in 0..3 + MADE.len() {
+            let name = if i == 0 { "blank" } else if i == 1 { "features" } else if i == 2 { "messy" } else { MADE[i - 3] }
+            let bytes = if i == 0 {
+                blank_xlsx(["Sheet1", "B & \"C\""])?
+            } else if i < 3 {
+                to_xlsx(read_book(packed_parts(parts_of(office_fixtures.text("$CASES/books/$name.txt")?))?)?)?
+            } else {
+                to_xlsx(read_book(office_fixtures.bytes("$CASES/made/$name.xlsx")?)?)?
+            }
+            let parts = text_parts(move bytes)?
+            while at < all.len() && all.at(at)?.at(0)?.as_str() == .Some(name.clone()) {
+                let part = all.at(at)?.at(1)?.as_str() ?? "?"
+                d.check("$name $part", without_margins(part_of(parts, part)), all.at(at)?.at(2)?.as_str() ?? "?")
+                at += 1
+            }
+        }
+        assert d.report() == "" && at == all.len()
+    }
+}
+
+/// A sheet with random numbers, texts, dates, and holes.
+fn grid(mut random: Random) -> Vec<u8> fails { Error } {
+    let rows = ""
+    let holes = 2 + random.below(6)
+    for r in 1..=9u64 {
+        rows.push("<row r=\"$r\">")
+        for c in "A B C D E F G".split(" ") {
+            let kind = random.below(holes + 4)
+            let cell = match kind {
+                0 => "<c r=\"$c$r\" t=\"inlineStr\"><is><t>t$r</t></is></c>"
+                1 => "<c r=\"$c$r\" s=\"1\"><v>${45000 + r}</v></c>"
+                2 => "<c r=\"$c$r\" t=\"inlineStr\"><is><t> </t></is></c>"
+                _ if kind < holes => "<c r=\"$c$r\"><v>$r</v></c>"
+                _ => ""
+            }
+            rows.push(cell)
+        }
+        rows.push("</row>")
+    }
+    packed_parts([
+        PartText { name: "xl/workbook.xml", text: "<workbook><sheets><sheet name=\"My data\"/><sheet name=\"B\"/></sheets></workbook>" }
+        PartText { name: "xl/styles.xml", text: "<styleSheet><cellXfs><xf/><xf numFmtId=\"14\"/></cellXfs></styleSheet>" }
+        PartText { name: "xl/worksheets/sheet1.xml", text: "<worksheet><sheetData>$rows</sheetData></worksheet>" }
+        PartText { name: "xl/worksheets/sheet2.xml", text: "<worksheet/>" }
+    ])?
+}
+
+const RANGES: [str; 14] = [
+    "A1:C5", "A1:G9", "B2:B7", "A1:A4, C1:C4", "A1:D1, A3:D3", "A:D", "2:4", "C3", "B1:F2", "A1:B2, D1:D3", "'My data'!A1:B3, D1:D3", "A2:G2",
+    "J1:K9", "D4:E9",
+]
+
+fn say_area(area: Option<sheet_model.Area>) -> str { if area is .Some(own) { "$own" } else { "-" } }
+
+fn absolute(area: sheet_model.Area) -> str { "'My data'!$area" }
+
+fn absolute_or(area: Option<sheet_model.Area>) -> Option<str> { if area is .Some(own) { .Some(absolute(own)) } else { .None } }
+
+/// The chart of some data, which leads back to it, mostly.
+fn chart_of(data: sheet_model.ChartData, is_scatter: bool, mut random: Random) -> sheet_model.Chart {
+    let series: Vec<sheet_model.Series> = []
+    for s in data.series {
+        series.push(sheet_model.Series { name_ref: absolute_or(s.name), categories_ref: absolute_or(data.categories), values_ref: .Some(absolute(s.values)) })
+    }
+    match random.below(8) {
+        0 => series.reverse()
+        1 => series[0].values_ref = .Some("B!A1:A3")
+        2 => series[0].name_ref = .None
+        _ => {}
+    }
+    sheet_model.Chart { plots: [sheet_model.Plot { kind: if is_scatter { .Scatter(true) } else { .Pie(0.0) }, series }] }
+}
+
+test "the data of charts is found as Rust does" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/charts.json")?
+        let random = Random { state: 77 }
+        for round in 0..400u64 {
+            let book = read_book(grid(mut random)?)?
+            let said: Vec<str> = []
+            for ranges in RANGES {
+                let areas: Vec<sheet_model.Area> = []
+                for part in range_parts(ranges) {
+                    let cells = part.split("!")
+                    areas.push(sheet_model.Area.parse(cells[cells.len() - 1]) ?? sheet_model.Area {})
+                }
+                let kind = random.below(6)
+                let in_columns: Option<bool> = if kind % 3 == 0 { .None } else { .Some(kind % 3 == 1) }
+                let shape = ChartShape { is_scatter: kind > 2, in_columns }
+                let data = read_block(book, 0, areas, shape) catch { Error { message } => {
+                    said.push(message)
+                    continue
+                } }
+                let series: Vec<str> = []
+                for s in data.series { series.push("${say_area(s.name)}=${s.values}") }
+                said.push("${say_area(data.categories)}; ${std.text.join(series, ", ")}")
+                let chart = chart_of(data, shape.is_scatter, mut random)
+                for name in ["My data", "B"] { said.push(range_of(book, name, chart) ?? "-") }
+                said.push(if blocks_of(book, chart) is .Some(own) { "${own.sheet} ${say_areas(own.areas)}" } else { "-" })
+            }
+            for _ in 0..12u64 {
+                let row = random.below(12).to_u32()
+                said.push("${block_around(book.sheets[0], row, random.below(9).to_u32())}")
+            }
+            d.check("round $round", std.text.join(said, "\n"), all.at(round)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+struct SlicerTexts { names: Vec<str> = [], texts: Vec<str> = [] }
+
+fn SlicerTexts.add(mut t: SlicerTexts, name: str, text: str) {
+    t.names.push(name.clone())
+    t.texts.push(text.clone())
+}
+
+fn SlicerTexts.add_tree(mut t: SlicerTexts, name: str, x: office_files.Xml) fails { office_files.Error } { t.add(name, x.write()?) }
+
+fn as_text(text: str) -> str { "${office_files.XML_START}<text is=\"$text\"/>" }
+
+fn push_slicer_kind(mut t: SlicerTexts, name: str, kind: SlicerKind) fails { Error, office_files.Error } {
+    let (cache, view_part) = (kind.cache_part(), kind.view_part())
+    t.add("$name types", as_text(cache.mime_type))
+    t.add("$name types", as_text(view_part.mime_type))
+    t.add("$name links", as_text(cache.link))
+    t.add("$name links", as_text(view_part.link))
+    t.add("$name stems", as_text(cache.stem))
+    t.add("$name stems", as_text(view_part.stem))
+    let old = "<x:worksheet xmlns:x=\"m\"><x:sheetData/><x:extLst><x:ext uri=\"other\"><a/></x:ext></x:extLst></x:worksheet>"
+    for i in 0..2u64 {
+        let about = if i == 0 { "new" } else { "old" }
+        let x = office_files.Xml.parse(if i == 0 { "<worksheet xmlns=\"m\"><sheetData/></worksheet>" } else { old.clone() }, .Sheet)?
+        add_cache_entry(mut x, kind, "r:id", "rId1")?
+        add_cache_entry(mut x, kind, "r:id", "rId2")?
+        add_view_entry(mut x, kind, "r:id", "rId3")?
+        t.add_tree("$name $about added", x)?
+        assert has_view_entry(x, kind, "rId3") && !has_view_entry(x, kind, "rId1")
+        remove_entries(mut x, "rId2")
+        remove_entries(mut x, "rId3")
+        t.add_tree("$name $about without two", x)?
+        remove_entries(mut x, "rId1")
+        t.add_tree("$name $about without all", x)?
+        assert cache_number(mut x, 12)? == 12 && cache_number(mut x, 13)? == 12
+        t.add_tree("$name $about number", x)?
+    }
+    let x = new_cache(kind, SlicerSource { name: "Slicer_A", field: "My \"field\" _x0041_" }, 5)?
+    t.add_tree("$name cache", x)?
+    let pivots = [SlicedPivot { tab_id: "4", name: "A & B" }, SlicedPivot { tab_id: "7", name: "x_x0041_" }]
+    set_pivots(mut x, pivots)
+    set_items(mut x, [SlicerItem { number: 0, chosen: true }, SlicerItem { number: 3, empty: true }, SlicerItem { number: 1, chosen: true, empty: true }])
+    set_state(mut x, TimelineState {
+        chosen: .Some(sheet_model.DaySpan { first: 45000.0, last: 45030.0 })
+        filter: .Some(TimelineFilter { id: 3, pivot: SlicedPivot { tab_id: "4", name: "A & B" } })
+        bounds: .Some(sheet_model.DaySpan { first: 44000.0, last: 46000.0 })
+    })
+    t.add_tree("$name cache with all", x)?
+    set_state(mut x, TimelineState { filter: .Some(TimelineFilter { id: 3, pivot: SlicedPivot { tab_id: "4", name: "A & B" } }) })
+    set_pivots(mut x, [SlicedPivot { tab_id: "7", name: "x_x0041_" }])
+    set_items(mut x, [])
+    t.add_tree("$name cache with less", x)?
+    let views = new_views(kind)?
+    let _ = add_view(mut views, kind, SlicerLabels { name: "One <1>", cache: "Slicer_A", caption: "Caption & more" })
+    t.add_tree("$name views", views)?
+    t.add_tree("$name drawing", office_files.Xml.parse("${office_files.XML_START}${slicer_drawing(kind, "One <1>")}", .Sheet)?)?
+}
+
+test "the parts of slicers are written as Rust does" {
+    provide { std.sys.Host } {
+        let t = SlicerTexts {}
+        push_slicer_kind(mut t, "pivot", .Pivot)?
+        push_slicer_kind(mut t, "table", .Table)?
+        push_slicer_kind(mut t, "timeline", .Timeline)?
+        t.add_tree("table cache", new_table_cache(SlicerSource { name: "Slicer_B", field: "A & B" }, 3, 2)?)?
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/slicers.json")?
+        assert all.len() == t.names.len()
+        for i in 0..all.len() {
+            assert all.at(i)?.at(0)?.as_str() == .Some(t.names[i].clone())
+            d.check(t.names[i], t.texts[i], all.at(i)?.at(1)?.as_str() ?? "?")
+        }
+        assert d.report() == ""
+    }
+}
+
+/// A sheet without formulas, where the text after a change depends only on that change.
+fn plain_sheet(mut random: Random) -> str {
+    let rows = ""
+    let row: u64 = 0
+    for i in 0..60u64 {
+        row += 1
+        if random.below(4) == 0 { row += random.below(4) }
+        let look = match random.below(4) { 0 => "", 1 => " y=\"30\" w=\"1\"", 2 => " z=\"1\"", _ => " x=\"&amp;\"" }
+        rows.push("<row r=\"$row\"$look><c r=\"A$row\"><v>${(i * 37) % 60}</v></c>")
+        for c in "B C D E".split(" ") {
+            let cell = match random.below(5) {
+                0 => "<c r=\"$c$row\" t=\"inlineStr\"><is><t>t&lt;$row</t></is></c>"
+                1 => "<c r=\"$c$row\" cm=\"1\"/>"
+                2 => "<c r=\"$c$row\" cm=\"1\"><v>$i</v><extLst><ext uri=\"u\"/></extLst></c>"
+                _ => ""
+            }
+            rows.push(cell)
+        }
+        rows.push("</row>")
+    }
+    "<worksheet><sheetData>$rows</sheetData></worksheet>"
+}
+
+test "the text of sheets changes as in Rust" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let all = office_fixtures.json("$CASES/edits.json")?
+        let random = Random { state: 99 }
+        for book in 0..40u64 {
+            let s = SheetText.from_text(plain_sheet(mut random))?
+            for step in 0..12u64 {
+                let kind = random.below(6)
+                let at = random.below(70).to_u32()
+                let count = (1 + random.below(5)).to_u32()
+                match kind {
+                    0 => s.insert_rows(at, count)?
+                    1 => s.delete_rows(at, count)?
+                    2 => s.insert_cols(2, count)?
+                    3 => s.delete_cols(3, 1)?
+                    _ => {
+                        let col = [1u32, 2, 5, 7][random.below(4)]
+                        let cell = s.cell(at, col)? ?? CellText {}
+                        cell.clear()
+                        cell.set_number(count.to_f64())
+                        s.set_cell(at, col, cell)?
+                    }
+                }
+                d.check("book $book step $step", s.to_text()?, all.at(book * 12 + step)?.as_str() ?? "?")
+            }
+        }
+        assert d.report() == ""
+    }
+}

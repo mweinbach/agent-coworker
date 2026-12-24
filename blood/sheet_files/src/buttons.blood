@@ -1,0 +1,58 @@
+/// Buttons and shapes on a sheet that run a macro.
+namespace sheet_files
+
+const MAX_BUTTONS: u64 = 2_000
+const MAX_BUTTON_NAME: u64 = 512
+
+/// Finds them in the drawing of a sheet. Buttons from the form tools are in there as hidden shapes, since the file describes
+/// them a second time elsewhere.
+pub fn read_buttons(x: office_files.Xml, root: office_files.NodeId, mut sheet: sheet_model.Sheet) {
+    for entry in x.elements(root) {
+        let .Some(anchor) = anchor_in(x, entry) else { continue }
+        let found: Option<str> = .None
+        let text = ""
+        let at: Option<office_files.NodeId> = .Some(anchor)
+        while at is .Some(e) {
+            at = x.next_inside(anchor, e)
+            if !x.is_element(e) { continue }
+            if found.is_none() && x.attr(e, "macro") is .Some(name) && !name.trim().is_empty() { found = .Some(name) }
+            // More than this isn't kept, and white space at the start doesn't count.
+            if text.len() > 8 * MAX_BUTTON_NAME && !text.trim().is_empty() { continue }
+            if x.local(e) == "p" && !text.is_empty() { text.push("\n") }
+            if x.local(e) == "t" { text.push(x.text(e)) }
+        }
+        let .Some(name) = found else { continue }
+        let .Some(clean) = clean_macro_name(name) else { continue }
+        if sheet.buttons.len() >= MAX_BUTTONS { return }
+        sheet.buttons.push(sheet_model.MacroButton {
+            macro_name: clean
+            text: first_chars(text.trim(), MAX_BUTTON_NAME)
+            anchor: sheet_parts.read_anchor(x, anchor)
+            is_drawing: sheet_parts.is_shown(x, anchor)
+        })
+    }
+}
+
+/// The place of a drawing: the entry itself, or the one inside of a choice for newer programs.
+fn anchor_in(x: office_files.Xml, entry: office_files.NodeId) -> Option<office_files.NodeId> {
+    if x.local(entry).ends_with("Anchor") { return .Some(entry) }
+    for choice in x.elements(entry) {
+        for e in x.elements(choice) { if x.local(e).ends_with("Anchor") { return .Some(e) } }
+    }
+    .None
+}
+
+/// The macro without the number that stands for the workbook itself. Macros of other files, and formulas in place of a macro,
+/// are left out.
+fn clean_macro_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let from: u64 = 0
+    if std.bytes.rfind_byte(trimmed, '!') is .Some(at) {
+        if trimmed[..at] != "[0]" { return .None }
+        from = at + 1
+    }
+    let name = trimmed[from..]
+    if name.is_empty() || name.len() > MAX_BUTTON_NAME { return .None }
+    for c in name.chars() { if c != '_' && c != '.' && !std.text.is_alphanumeric(c) { return .None } }
+    .Some(name.clone())
+}

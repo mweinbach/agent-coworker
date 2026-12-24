@@ -1,0 +1,349 @@
+/// Whole workbooks: undo, saving, files from strangers, and the small readers.
+namespace sheet_files
+
+const BOOK: str = "<workbook xmlns=\"m\" xmlns:r=\"r\"><sheets><sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+const BOOK_LINKS: str = "<Relationships xmlns=\"p\"><Relationship Id=\"rId1\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+
+/// A workbook with one sheet and other parts.
+fn book_with(sheet: str, more: Vec<PartText>) -> Vec<u8> fails { Error } {
+    let parts: Vec<PartText> = [
+        PartText { name: "xl/workbook.xml", text: BOOK }
+        PartText { name: "xl/_rels/workbook.xml.rels", text: BOOK_LINKS }
+        PartText { name: "xl/worksheets/sheet1.xml", text: sheet.clone() }
+    ]
+    for part in more { parts.push(part.clone()) }
+    packed_parts(parts)?
+}
+
+fn read_with(sheet: str, more: Vec<PartText>) -> sheet_model.Workbook fails { Error } { read_book(book_with(sheet, more)?)? }
+
+fn open_file(move bytes: Vec<u8>) -> XlsxFile fails { Error } { XlsxFile.open(move bytes, office_files.Progress.new())? }
+
+fn lines_of(mut f: XlsxFile) -> str fails { Error } { std.text.join(book_lines(f.read(office_files.Progress.new())?), "\n") }
+
+/// A formula, number, text or empty cell.
+fn random_cell(mut f: XlsxFile, old: Option<CellText>, mut random: Random) -> CellText fails { Error } {
+    let cell = if old is .Some(own) { own.clone() } else { CellText {} }
+    match random.below(6) {
+        0 => cell.set_style(random.below(3).to_u32())
+        1 => {
+            cell.clear()
+            cell.set_shared(f.add_string("text ${random.below(50)} & <more> ")?)
+        }
+        2 => {
+            cell.clear()
+            cell.formula = .Some(FormulaText { text: "A${1 + random.below(9)}&\"<\"" })
+            cell.set_result_text("a_x0041_<")
+        }
+        3 => {
+            cell.clear()
+            cell.set_bool(true)
+        }
+        _ => {
+            cell.clear()
+            cell.set_number(random.below(1000).to_f64() / 8.0)
+        }
+    }
+    cell
+}
+
+fn set_scale(mut x: office_files.Xml, scale: u64) {
+    let e = x.ensure(x.root(), "pageSetup", ORDER)
+    x.set_attr(e, "scale", "$scale")
+}
+
+fn random_edit(mut f: XlsxFile, mut random: Random) fails { Error } {
+    let sheet = random.below(f.sheets.len())
+    if !f.sheets[sheet].has_grid { return }
+    let place = f.open_text(sheet)?
+    let row = random.below(if random.below(3) == 0 { 3000 } else { 14 }).to_u32()
+    let col = random.below(9).to_u32()
+    let count = (1 + random.below(3)).to_u32()
+    match random.below(14) {
+        0 => f.texts[place].insert_rows(row, count)?
+        1 => f.texts[place].delete_rows(row, count)?
+        2 => f.texts[place].insert_cols(col, 1)?
+        3 => f.texts[place].delete_cols(col, 1)?
+        4 => f.texts[place].remove_cell(row, col)?
+        5 => f.texts[place].set_row_attr(row, "ht", .Some("$count"))?
+        6 => {
+            let order = Order.new(2, [5, 4, 3, 2])
+            f.texts[place].reorder(sheet_model.Area { top: 2, left: 1, bottom: 5, right: 6 }, order) { formula, by => "$formula&$by" }?
+        }
+        7 => set_scale(mut f.texts[place].frame, 50 + random.below(90))
+        8 => {
+            let tree = f.change_styles()?
+            let root = f.package.trees[tree].root()
+            f.package.trees[tree].set_attr(root, "odd", "$row")
+        }
+        9 => {
+            let _ = f.texts[place].change_formulas() { own => .Some("$own+1") }?
+        }
+        _ => {
+            let old = f.texts[place].cell(row, col)?
+            let cell = random_cell(mut f, old, mut random)?
+            f.texts[place].set_cell(row, col, cell)?
+        }
+    }
+}
+
+/// The text of all sheets that were opened, and the trees.
+fn texts_of(mut f: XlsxFile) -> str fails { Error, office_files.Error } {
+    let out: Vec<str> = ["${f.string_count}"]
+    for sheet in 0..f.sheets.len() { if f.sheets[sheet].has_grid { out.push(f.texts[f.open_text(sheet)?].to_text()?) } }
+    if f.styles_tree is .Some(tree) { out.push(f.package.trees[tree].write()?) }
+    std.text.join(out, "\n")
+}
+
+struct Marked { version: FileVersion, texts: str }
+
+/// Random changes with undo, where the saved file has to read like the open one.
+fn change_a_lot(move bytes: Vec<u8>, sizes: BlockSizes, mut random: Random) -> str fails { Error, office_files.Error } {
+    let old_parts = text_parts(bytes.clone())?
+    let f = open_file(move bytes)?
+    f.sizes = sizes
+    let _ = lines_of(mut f)?
+    let first = texts_of(mut f)?
+    let marks: Vec<Marked> = [Marked { version: f.version(), texts: first }]
+    let at: u64 = 0
+    for step in 0..60u64 {
+        let kind = random.below(10)
+        if kind < 6 {
+            for _ in 0..1 + random.below(3) { random_edit(mut f, mut random)? }
+            let version = f.version()
+            if version == marks[at].version { continue }
+            marks.truncate(at + 1)
+            marks.push(Marked { version, texts: texts_of(mut f)? })
+            at += 1
+            continue
+        }
+        if kind < 9 {
+            // Sometimes with a change that nobody marked, which is lost.
+            if kind == 8 { random_edit(mut f, mut random)? }
+            let to = random.below(marks.len())
+            if !f.restore(marks[to].version) {
+                // An added text took away what was undone.
+                if to <= at { return "step $step: version $to of ${marks.len()} is gone" }
+                marks.truncate(at + 1)
+                if !f.restore(marks[at].version) { return "step $step: the present version is gone" }
+                to = at
+            }
+            at = to
+            if texts_of(mut f)? != marks[at].texts { return "step $step: undo gives something else" }
+            if !f.is_at(marks[at].version) { return "step $step: it is not at its version" }
+            continue
+        }
+        if random.below(2) == 0 {
+            f.forget_before(marks[at].version)
+            marks = marks.slice(at, marks.len())
+            at = 0
+        }
+        let saved = f.save()?
+        if texts_of(mut f)? != marks[at].texts { return "step $step: saving changes something" }
+        let again = open_file(saved.clone())?
+        let (own, new) = (lines_of(mut f)?, lines_of(mut again)?)
+        if own != new { return "step $step: ${office_fixtures.difference(own, new)}" }
+        if f.version() != marks[at].version { return "step $step: reading changes something" }
+        let parts = text_parts(saved)?
+        for old in old_parts {
+            let is_ours = old.name.contains("worksheets/sheet") || old.name.contains("worksheets/one") || old.name.contains("sharedStrings") || old.name.contains("styles")
+            let is_links = old.name.contains("calcChain") || old.name.starts_with("[") || old.name.contains("workbook.xml.rels")
+            if !is_ours && !is_links && part_of(parts, old.name) != old.text { return "step $step: ${old.name} is another one" }
+        }
+    }
+    ""
+}
+
+test "random changes can be undone, and are in the saved file" {
+    provide { std.sys.Host } {
+        let random = Random { state: 4242 }
+        for round in 0..12u64 {
+            // Half of them with a few rows in each block, and too little memory for these.
+            let sizes = if round % 2 == 0 { BlockSizes { block: 300, open: 3000, opened: 4, plain: 4000 } } else { BlockSizes {} }
+            for name in ["features", "messy", "budget", "pivots", "table"] {
+                let is_text = name == "features" || name == "messy"
+                let bytes = if is_text { packed_parts(parts_of(office_fixtures.text("$CASES/books/$name.txt")?))? } else { office_fixtures.bytes("$CASES/made/$name.xlsx")? }
+                let said = change_a_lot(move bytes, sizes, mut random)?
+                assert "$name $round $said" == "$name $round "
+            }
+        }
+    }
+}
+
+test "a file without changes is saved as it was" {
+    provide { std.sys.Host } {
+        for name in MADE {
+            let bytes = office_fixtures.bytes("$CASES/made/$name.xlsx")?
+            let f = open_file(bytes.clone())?
+            let _ = lines_of(mut f)?
+            for sheet in 0..f.sheets.len() { if f.sheets[sheet].has_grid { let _ = f.open_text(sheet)? } }
+            assert f.save()? == bytes
+        }
+    }
+}
+
+test "an added text can be undone and is not written twice" {
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>"), [])?)?
+    let _ = lines_of(mut f)?
+    let start = f.version()
+    assert f.add_string("a")? == 0 && f.add_string(" b")? == 1 && f.add_string("a")? == 0
+    let place = f.open_text(0)?
+    let cell = CellText {}
+    cell.set_shared(1)
+    f.texts[place].set_cell(0, 1, cell)?
+    let changed = f.version()
+    let parts = text_parts(f.save()?)?
+    assert part_of(parts, "xl/sharedStrings.xml").ends_with("<si><t>a</t></si><si><t xml:space=\"preserve\"> b</t></si></sst>")
+    assert part_of(parts, "xl/_rels/workbook.xml.rels").contains("sharedStrings.xml")
+    assert f.restore(start) && part_of(text_parts(f.save()?)?, "xl/sharedStrings.xml") == "(none)"
+    assert f.restore(changed) && f.restore(start)
+    assert f.add_string("c")? == 0 && !f.restore(changed)
+}
+
+test "plain and unusual lists give the same texts" {
+    let list = "<?xml version=\"1.0\"?><sst count=\"4\"><si><t>one &amp; two</t></si><si/>\n<si><t xml:space=\"preserve\"> _x000D_</t></si><si><r><rPr><b/></rPr><t>a</t></r><r><t>b</t></r></si><si><t/></si></sst>"
+    let theme = sheet_model.Theme.usual()
+    let styles = sheet_parts.StyleSheet.new(office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet)?, theme)
+    let plain = read_strings(list, styles)?
+    let texts: Vec<str> = []
+    for i in 0..plain.len() { texts.push((plain.get(i) ?? "?").to_owned()) }
+    assert texts == ["one & two", "", " \r", "ab", ""] && plain.runs(3).is_some() && plain.runs(0).is_none()
+    let compared: u64 = 0
+    for at in 0..list.len() {
+        for new in ["", "<", ">", "\"", "/", " ", "<si>", "</t>", "&"] {
+            let text = "${list[..at]}$new${list[at + 1..]}"
+            let own = read_strings(text, styles) catch { Error { .. } => continue }
+            let x = office_files.Xml.parse(text.clone(), .Sheet) catch { office_files.Error { .. } => continue }
+            let items = x.all(x.root(), "si")
+            assert items.len() == own.len()
+            for i in 0..items.len() { assert read_text_item(x, items[i], styles).text == (own.get(i) ?? "?") }
+            compared += 1
+        }
+    }
+    assert compared > 400
+}
+
+/// The rows of a sheet as they were read, or nothing when it can't be.
+fn row_lines(rows: str) -> Option<str> {
+    let texts = PartText { name: "xl/sharedStrings.xml", text: "<sst><si><t>first</t></si></sst>" }
+    let book = read_with(sheet_with(rows), [texts]) catch { Error { .. } => return .None }
+    .Some(std.text.join(book_lines(book), "\n"))
+}
+
+test "plain and unusual text give the same cells" {
+    assert row_lines(ODD_ROWS).is_some()
+    let random = Random { state: 5 }
+    let compared: u64 = 0
+    for round in 0..4_000u64 {
+        let rows = ODD_ROWS
+        for _ in 0..round % 4 { rows = scramble(rows, mut random) ?? rows.clone() }
+        // A comment in each cell makes all of them unusual.
+        let fast = row_lines(rows) ?? continue
+        let slow = row_lines(rows.replace("</c>", "<!----></c>")) ?? continue
+        assert fast == slow
+        compared += 1
+    }
+    assert compared > 1_000
+}
+
+test "shapes and form buttons name their macro" {
+    let place = "<from><col>1</col><colOff>0</colOff><row>2</row><rowOff>0</rowOff></from><to><col>3</col><colOff>0</colOff><row>4</row><rowOff>0</rowOff></to>"
+    let shapes: Vec<str> = []
+    for one in [("[0]!Module1.Update", "", "Update"), ("[0]!Clean", " hidden=\"1\"", "Clean up"), ("", "", "Plain"), ("'Other.xlsm'!Run", "", "Other")] {
+        let (name, hidden, text) = one
+        let names = "<nvSpPr><cNvPr id=\"2\" name=\"B\"$hidden/></nvSpPr>"
+        shapes.push("<twoCellAnchor>$place<sp macro=\"$name\">$names<txBody><p><r><t>$text</t></r></p></txBody></sp></twoCellAnchor>")
+    }
+    let wrapped = "<AlternateContent><Choice>${shapes[1]}</Choice><Fallback/></AlternateContent>"
+    let x = office_files.Xml.parse("<wsDr>${shapes[0]}$wrapped${shapes[2]}${shapes[3]}</wsDr>", .Sheet)?
+    let sheet = sheet_model.Sheet.named("A")
+    read_buttons(x, x.root(), mut sheet)
+    assert sheet.buttons.len() == 2
+    assert sheet.buttons[0].macro_name == "Module1.Update" && sheet.buttons[0].text == "Update" && sheet.buttons[0].is_drawing
+    assert sheet.buttons[1].macro_name == "Clean" && sheet.buttons[1].text == "Clean up" && !sheet.buttons[1].is_drawing
+    assert sheet.buttons[0].anchor.start.row == 2 && sheet.buttons[0].anchor.start.col == 1
+}
+
+fn grid_of(rows: Vec<str>) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    for r in 0..rows.len() {
+        let cells = rows[r].split(",")
+        for c in 0..cells.len() {
+            if cells[c] == "" { continue }
+            let number: Option<f64> = try { std.num.parse_f64(cells[c])? }.ok()
+            sheet.rows.set_value(r.to_u32(), c.to_u32(), if number is .Some(n) { .Number(n) } else { .Text(cells[c].clone()) })
+        }
+    }
+    book.sheets.push(sheet)
+    book
+}
+
+fn chart_words(rows: Vec<str>, ranges: str, is_scatter: bool) -> str {
+    let areas: Vec<sheet_model.Area> = []
+    for part in range_parts(ranges) { areas.push(sheet_model.Area.parse(part) ?? sheet_model.Area {}) }
+    let data = read_block(grid_of(rows), 0, areas, ChartShape { is_scatter }) catch { Error { message } => return message }
+    let series: Vec<str> = []
+    for s in data.series { series.push("${say_area(s.name)}=${s.values}") }
+    "${say_area(data.categories)}; ${std.text.join(series, ", ")}"
+}
+
+test "labels, names and values are told apart" {
+    let plan: Vec<str> = ["Month,Plan,,Actual", "Jan,5,,6", "Feb,7,,4"]
+    assert chart_words(plan, "A1:B3", false) == "A2:A3; B1=B2:B3"
+    assert chart_words(plan, "A1:D3", false) == "B1:D1; A2=B2:D2, A3=B3:D3"
+    assert chart_words(plan, "A1:A3, D1:D3", false) == "A2:A3; D1=D2:D3"
+    assert chart_words(plan, "A:D", false) == "B1:D1; A2=B2:D2, A3=B3:D3"
+    assert chart_words(plan, "B2:B3", false) == "-; -=B2:B3"
+    assert chart_words(plan, "A1:B2, D1:D3", false) == "The parts of the range have to cover the same rows or the same columns."
+    assert chart_words(plan, "F1:G9", false) == "The range has no values for a chart."
+    // Numbers name the series when the corner is empty, and are values otherwise.
+    let years: Vec<str> = [",2025,2026", "a,1,2", "b,3,4", "c,5,6"]
+    assert chart_words(years, "A1:C4", false) == "A2:A4; B1=B2:B4, C1=C2:C4"
+    assert chart_words(years, "B1:C4", false) == "-; -=B1:B4, -=C1:C4"
+    assert chart_words(years, "B1:C4", true) == "B1:B4; -=C1:C4"
+}
+
+test "the block around a cell ends at empty rows and columns" {
+    let book = grid_of(["a,b,,x", "1,,,", ",2,,", ",,,", "z,,,"])
+    let sheet = book.sheets[0]
+    assert "${block_around(sheet, 0, 0)} ${block_around(sheet, 2, 1)} ${block_around(sheet, 4, 0)} ${block_around(sheet, 9, 9)}" == "A1:B3 A1:B3 A5 J10"
+}
+
+test "margins of headers and footers are kept in a new file" {
+    let book = read_with("<worksheet><sheetData/><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"0.1\" footer=\"0.2\"/></worksheet>", [])?
+    let again = read_book(to_xlsx(book)?)?
+    assert again.sheets[0].page.margins == book.sheets[0].page.margins && small(again.sheets[0].page.margins.footer) == "0.200"
+}
+
+test "the frame of a sheet has its columns and the rows that are asked for" {
+    let sheet = "<worksheet><cols><col min=\"2\" max=\"2\" width=\"20\" customWidth=\"1\"/></cols><sheetData><row r=\"2\" ht=\"33\"/><row r=\"3\" ht=\"500\"/><row r=\"4\"><c r=\"A4\"><v>1</v></c></row></sheetData></worksheet>"
+    let f = open_file(book_with(sheet, [])?)?
+    let whole = f.read(office_files.Progress.new())?
+    let book = f.frame(0, [0, 1, 2, 3])?
+    let own: view sheet_model.Sheet = book.sheets[0]
+    assert own.name == "A" && own.columns == whole.sheets[0].columns && book.styles == whole.styles
+    assert own.rows.cell_count() == 0 && own.rows.len() == 2
+    for row in [1u32, 2] {
+        let .Some(data) = own.rows.get(row) else { fail error("no row") }
+        assert data.height == (if row == 1 { Option.Some(33.0) } else { .Some(409.5) })
+    }
+    assert f.frame(0, [])?.sheets[0].rows.is_empty()
+}
+
+test "what was undone is gone after a change around the rows, and nothing else happens" {
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>"), [])?)?
+    let _ = f.read(office_files.Progress.new())?
+    let place = f.open_text(0)?
+    let first = f.version()
+    f.texts[place].set_cell(0, 0, number_cell("2")?)?
+    set_scale(mut f.texts[place].frame, 50)
+    let second = f.version()
+    assert f.restore(first)
+    set_scale(mut f.texts[place].frame, 70)
+    let now = f.texts[place].to_text()?
+    assert !f.restore(second)
+    assert f.texts[place].to_text()? == now
+    assert f.restore(first) && !f.restore(second)
+    assert !f.texts[place].to_text()?.contains("pageSetup")
+}

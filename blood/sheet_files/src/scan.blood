@@ -1,0 +1,204 @@
+/// Reads plain tags one after the other. It knows no comments and no CDATA: who uses it reads what is unusual in another way.
+namespace sheet_files
+
+/// What [[Scan.attribute]] came to.
+@derive(Copy, Eq)
+enum TagPart {
+    /// The key and the value of the scan are those of an attribute.
+    Attribute
+    /// `>`
+    End
+    /// `/>`
+    Closed
+    /// This is no usual tag.
+    Odd
+}
+
+@derive(Copy)
+struct Scan {
+    data: [u8]
+    at: u64 = 0
+    /// Where the scan ends.
+    to: u64
+    key_from: u64 = 0
+    key_to: u64 = 0
+    from: u64 = 0
+    value_to: u64 = 0
+}
+
+fn Scan.new(data: [u8]) -> Scan { Scan { data, to: data.len } }
+
+fn Scan.part(data: [u8], from: u64, to: u64) -> Scan { Scan { data, at: from, to } }
+
+@inline
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+@inline
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+fn Scan.skip_space(mut s: Scan) { while s.at < s.to && is_space(s.data[s.at]) { s.at += 1 } }
+
+/// Whether these bytes are at a place.
+@inline
+fn is_at(b: [u8], at: u64, wanted: [u8]) -> bool {
+    if at + wanted.len > b.len { return false }
+    for i in 0..wanted.len { if b[at + i] != wanted[i] { return false } }
+    true
+}
+
+/// Steps over the start of a tag with this name, up to its attributes.
+@inline
+fn Scan.open(mut s: Scan, name: [u8]) -> bool {
+    let end = s.at + 1 + name.len
+    if end >= s.to || s.data[s.at] != '<' || !is_at(s.data, s.at + 1, name) { return false }
+    let c = s.data[end]
+    if c != ' ' && c != '>' && c != '/' && !is_space(c) { return false }
+    s.at = end
+    true
+}
+
+/// Steps over an end tag with this name.
+@inline
+fn Scan.close(mut s: Scan, name: [u8]) -> bool {
+    let end = s.at + 2 + name.len
+    if end >= s.to || s.data[s.at] != '<' || s.data[s.at + 1] != '/' || !is_at(s.data, s.at + 2, name) { return false }
+    while end < s.to && is_space(s.data[end]) { end += 1 }
+    if end == s.to || s.data[end] != '>' { return false }
+    s.at = end + 1
+    true
+}
+
+/// Goes to the next attribute, or to the end of the tag.
+@inline
+fn Scan.attribute(mut s: Scan) -> TagPart {
+    s.skip_space()
+    let b = s.data
+    let at = s.at
+    if at >= s.to { return .Odd }
+    if b[at] == '>' {
+        s.at = at + 1
+        return .End
+    }
+    if b[at] == '/' && at + 1 < s.to && b[at + 1] == '>' {
+        s.at = at + 2
+        return .Closed
+    }
+    s.key_from = at
+    while at < s.to && b[at] != '=' {
+        let c = b[at]
+        if c == '>' || c == '/' || c == '<' || c == '"' || c == '\'' { return .Odd }
+        at += 1
+    }
+    if at == s.key_from || at + 1 >= s.to { return .Odd }
+    s.key_to = at
+    while s.key_to > s.key_from && is_space(b[s.key_to - 1]) { s.key_to -= 1 }
+    let quote = b[at + 1]
+    if quote != '"' && quote != '\'' { return .Odd }
+    s.from = at + 2
+    at = s.from
+    while at < s.to && b[at] != quote { at += 1 }
+    if at >= s.to { return .Odd }
+    s.value_to = at
+    s.at = at + 1
+    .Attribute
+}
+
+/// Whether the attribute has this name.
+@inline
+fn Scan.is_key(s: Scan, name: [u8]) -> bool { s.key_to - s.key_from == name.len && is_at(s.data, s.key_from, name) }
+
+/// Whether the value of the attribute is this.
+@inline
+fn Scan.is_value(s: Scan, value: [u8]) -> bool { s.value_to - s.from == value.len && is_at(s.data, s.from, value) }
+
+@inline
+fn Scan.value(s: Scan) -> [u8] { s.data[s.from..s.value_to] }
+
+/// Steps over all attributes. None when the tag is unusual, and else whether it also closes its element.
+fn Scan.skip_attributes(mut s: Scan) -> Option<bool> {
+    loop {
+        match s.attribute() {
+            .Attribute => {}
+            .End => return .Some(false)
+            .Closed => return .Some(true)
+            .Odd => return .None
+        }
+    }
+}
+
+/// Takes the text up to the end tag of an element that has only text. It is the value afterwards, with its entities.
+@inline
+fn Scan.text_of(mut s: Scan, name: [u8]) -> bool {
+    let from = s.at
+    let at = from
+    while at < s.to && s.data[at] != '<' { at += 1 }
+    s.at = at
+    if !s.close(name) { return false }
+    s.from = from
+    s.value_to = at
+    true
+}
+
+/// Bytes without ASCII white space at their ends.
+@inline
+fn trimmed(b: [u8]) -> [u8] {
+    let (from, to) = (0u64, b.len)
+    while from < to && is_space(b[from]) { from += 1 }
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    b[from..to]
+}
+
+/// A whole number, as [[sheet_model.parse_count]] reads it.
+fn count_of(raw: [u8]) -> Option<u64> {
+    let b = trimmed(raw)
+    let from: u64 = if b.len > 0 && b[0] == '+' { 1 } else { 0 }
+    if b.len == from || b.len > 20 { return .None }
+    let n: u64 = 0
+    for i in from..b.len {
+        if !is_digit(b[i]) { return .None }
+        let digit = (b[i] - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// A number that fits a style or an index of 32 bits. Larger ones are cut as the format's programs do.
+@inline
+fn low_bits(n: u64) -> u32 { (n & 0xFFFF_FFFF).to_u32() }
+
+/// The row, counted from zero, in the number of a row.
+fn row_of(raw: [u8]) -> Option<u32> {
+    let b = trimmed(raw)
+    if b.len == 0 || b.len > 7 { return .None }
+    let row: u32 = 0
+    for i in 0..b.len {
+        if !is_digit(b[i]) { return .None }
+        row = row * 10 + (b[i] - '0').to_u32()
+    }
+    if row == 0 || row > sheet_model.MAX_ROWS { .None } else { .Some(row - 1) }
+}
+
+/// The column in the usual address of a cell, or none when it is written in another way.
+@inline
+fn col_of(b: [u8]) -> Option<u32> {
+    let i: u64 = 0
+    let col: u32 = 0
+    while i < b.len && i < 4 && b[i] >= 'A' && b[i] <= 'Z' {
+        col = col * 26 + (b[i] - 'A').to_u32() + 1
+        i += 1
+    }
+    if i == 0 || i == b.len || col > sheet_model.MAX_COLS { return .None }
+    while i < b.len {
+        if !is_digit(b[i]) { return .None }
+        i += 1
+    }
+    .Some(col - 1)
+}
+
+/// Whether a flag is on.
+fn is_true(raw: [u8]) -> bool {
+    let b = trimmed(raw)
+    std.bytes.eq(b, b"1") || std.bytes.eq(b, b"true") || std.bytes.eq(b, b"on")
+}

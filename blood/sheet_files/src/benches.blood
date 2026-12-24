@@ -1,0 +1,82 @@
+/// How quick a sheet with 50,000 rows and 8 columns is read, changed and saved. `blood bench -k sheet_files`.
+/// The `speed` test in `crates/cowork-office/src/blood_interop/sheet_files.rs` measures the editor in Rust with any file.
+namespace sheet_files
+
+const BENCH_ROWS: u64 = 50_000
+
+fn bench_file() -> Vec<u8> fails { office_files.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<worksheet><sheetData>")
+    let seed: u64 = 7
+    for r in 1..=BENCH_ROWS {
+        seed = seed * 48271 % 2147483647
+        let price = seed % 10_000_000
+        out.push_str("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"B$r\" t=\"s\"><v>${seed % 1000}</v></c><c r=\"C$r\" s=\"2\"><v>${44000 + seed % 2000}</v></c>")
+        out.push_str("<c r=\"D$r\"><v>${price / 1000}.${price % 1000}</v></c><c r=\"E$r\"><v>${seed % 100}</v></c><c r=\"F$r\"><f>D$r*E$r</f><v>$price</v></c>")
+        out.push_str("<c r=\"G$r\" t=\"s\"><v>${seed % 999}</v></c><c r=\"H$r\"><v>${seed % 77_777}</v></c></row>")
+    }
+    out.push_str("</sheetData></worksheet>")
+    let strings = "<sst>"
+    for i in 0..1000 { strings.push("<si><t>north river stone $i</t></si>") }
+    let w = office_files.ArchiveWriter.new()
+    w.add("xl/workbook.xml", std.bytes.of_str("<workbook><sheets><sheet name=\"Data\" sheetId=\"1\"/></sheets></workbook>"), true)
+    w.add("xl/sharedStrings.xml", std.bytes.of_str("$strings</sst>"), true)
+    w.add("xl/worksheets/sheet1.xml", out, true)
+    w.finish([])?
+}
+
+fn bench_open() -> XlsxFile fails { Error, office_files.Error } {
+    let f = XlsxFile.open(bench_file()?, office_files.Progress.new())?
+    let _ = f.read(office_files.Progress.new())?
+    let _ = f.open_text(0)?
+    // The first time packs everything.
+    f.texts[0].set_cell(0, 0, CellText {})?
+    let _ = f.save()?
+    f
+}
+
+pub fn bench_read(mut b: std.perf.Bencher) -> u64 {
+    let bytes = bench_file() catch { office_files.Error { .. } => return 0 }
+    let cells: u64 = 0
+    while b.step() {
+        let f = XlsxFile.open(bytes.clone(), office_files.Progress.new()) catch { Error { .. } => return 0 }
+        let book = f.read(office_files.Progress.new()) catch { Error { .. } => return 0 }
+        cells += book.sheets[0].rows.cell_count()
+    }
+    cells
+}
+
+@derive(Copy)
+enum BenchChange { Cell, Row }
+
+fn BenchChange.make(c: BenchChange, mut f: XlsxFile) fails { Error } {
+    match c {
+        .Cell => {
+            let cell = f.texts[0].cell(25_000, 3)? ?? CellText {}
+            cell.set_number(5.0)
+            f.texts[0].set_cell(25_000, 3, cell)?
+        }
+        .Row => {
+            f.texts[0].insert_rows(0, 1)?
+            let shift = sheet_formulas.Shift { at: 0, count: 1 }
+            let _ = f.texts[0].change_formulas() { own => .Some(sheet_formulas.structure_shift(own, "Data", true, shift)) }?
+        }
+    }
+}
+
+fn bench_change(mut b: std.perf.Bencher, change: BenchChange) -> u64 {
+    let f = bench_open() catch { Error { .. } | office_files.Error { .. } => return 0 }
+    let version = f.version()
+    let size: u64 = 0
+    while b.step() {
+        change.make(mut f) catch { Error { .. } => return 0 }
+        let bytes = f.save() catch { Error { .. } => return 0 }
+        size += bytes.len()
+        let _ = f.restore(version)
+    }
+    size
+}
+
+pub fn bench_change_save_and_undo_one_cell(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, .Cell) }
+
+pub fn bench_insert_save_and_undo_a_row(mut b: std.perf.Bencher) -> u64 { bench_change(mut b, .Row) }

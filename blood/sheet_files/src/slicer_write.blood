@@ -1,0 +1,352 @@
+/// The parts that a slicer or timeline is made of, and the entries that lead to them.
+namespace sheet_files
+
+const X14: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+const X15: str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+/// The extension of a pivot cache with the number that slicers know it by.
+const CACHE_NUMBER: str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}"
+const TABLE_CACHE: str = "{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}"
+
+/// What a box filters, which decides how the file stores it.
+@derive(Copy, Eq, Show)
+pub enum SlicerKind { Pivot, Table, Timeline }
+
+/// The names in the file for one kind.
+struct SlicerNames {
+    /// The types of the part with the choices and the one with the look, and those of their relations.
+    cache_type: str
+    view_type: str
+    cache_link: str
+    view_link: str
+    /// The start of the names of these parts.
+    cache_stem: str
+    view_stem: str
+    caches: ExtensionList
+    views: ExtensionList
+}
+
+/// A list in an extension: the number of the extension, the names of the list and of its entries, and the namespace of the
+/// list, which can differ from that of its entries.
+struct ExtensionList { uri: str, list: str, entry: str, space: str }
+
+fn SlicerKind.names(kind: SlicerKind) -> SlicerNames {
+    match kind {
+        .Timeline => SlicerNames {
+            cache_type: "application/vnd.ms-excel.timelineCache+xml"
+            view_type: "application/vnd.ms-excel.timeline+xml"
+            cache_link: "http://schemas.microsoft.com/office/2011/relationships/timelineCache"
+            view_link: "http://schemas.microsoft.com/office/2011/relationships/timeline"
+            cache_stem: "xl/timelineCaches/timelineCache"
+            view_stem: "xl/timelines/timeline"
+            caches: ExtensionList { uri: "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}", list: "x15:timelineCacheRefs", entry: "x15:timelineCacheRef", space: X15 }
+            views: ExtensionList { uri: "{7E03D99C-DC04-49d9-9315-930204A7B6E9}", list: "x15:timelineRefs", entry: "x15:timelineRef", space: X15 }
+        }
+        _ => SlicerNames {
+            cache_type: "application/vnd.ms-excel.slicerCache+xml"
+            view_type: "application/vnd.ms-excel.slicer+xml"
+            cache_link: "http://schemas.microsoft.com/office/2007/relationships/slicerCache"
+            view_link: "http://schemas.microsoft.com/office/2007/relationships/slicer"
+            cache_stem: "xl/slicerCaches/slicerCache"
+            view_stem: "xl/slicers/slicer"
+            caches: if kind == .Pivot {
+                ExtensionList { uri: "{BBE1A952-AA13-448e-AADC-164F8A28A991}", list: "x14:slicerCaches", entry: "x14:slicerCache", space: X14 }
+            } else {
+                ExtensionList { uri: "{46BE6895-7355-4a93-B00E-2C351335B9C9}", list: "x15:slicerCaches", entry: "x14:slicerCache", space: X15 }
+            }
+            views: ExtensionList {
+                uri: if kind == .Pivot { "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}" } else { "{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}" }
+                list: "x14:slicerList"
+                entry: "x14:slicer"
+                space: X14
+            }
+        }
+    }
+}
+
+/// Where the workbook and the sheet name the parts of a new box, for [[Package.add_part]] and [[Package.relate]].
+@derive(Eq, Show)
+pub struct SlicerPart { pub mime_type: str, pub link: str, pub stem: str }
+
+/// The part with the choices, which belongs to the workbook.
+pub fn SlicerKind.cache_part(kind: SlicerKind) -> SlicerPart {
+    let own = kind.names()
+    SlicerPart { mime_type: own.cache_type.clone(), link: own.cache_link.clone(), stem: own.cache_stem.clone() }
+}
+
+/// The part with the look, which belongs to the sheet.
+pub fn SlicerKind.view_part(kind: SlicerKind) -> SlicerPart {
+    let own = kind.names()
+    SlicerPart { mime_type: own.view_type.clone(), link: own.view_link.clone(), stem: own.view_stem.clone() }
+}
+
+fn has_uri(x: office_files.Xml, e: office_files.NodeId, uri: str) -> bool {
+    let .Some(own) = x.attr(e, "uri") else { return false }
+    std.text.lower(own) == std.text.lower(uri)
+}
+
+/// Where new parts of an element go: its `extLst`, which is added at the end when it has none.
+fn extensions(mut x: office_files.Xml, parent: office_files.NodeId) -> office_files.NodeId {
+    if x.child(parent, "extLst") is .Some(own) { return own }
+    let own = x.element_like(parent, "extLst")
+    x.append(parent, own)
+    own
+}
+
+/// Adds an extension around an element that is written with its own prefix.
+fn add_extension(mut x: office_files.Xml, own: ExtensionList, holder: str) -> office_files.NodeId fails { Error } {
+    let root = x.root()
+    let list = extensions(mut x, root)
+    let ext = x.element_like(root, "ext")
+    let prefix = if own.space == X14 { "x14" } else { "x15" }
+    x.set_attr(ext, "uri", own.uri)
+    x.set_attr(ext, "xmlns:$prefix", own.space)
+    let inner = x.fragment(holder) catch { office_files.Error { message } => fail error(message) }
+    x.append(ext, inner)
+    x.append(list, ext)
+    inner
+}
+
+/// Adds an entry with a relationship to one of the lists of a workbook or sheet. `link` is the name that the attribute has
+/// there, such as `r:id`.
+fn add_entry(mut x: office_files.Xml, own: ExtensionList, link: str, id: str) fails { Error } {
+    let holder: Option<office_files.NodeId> = .None
+    let is_known = false
+    if x.child(x.root(), "extLst") is .Some(list) {
+        for ext in x.elements(list) {
+            if !has_uri(x, ext, own.uri) { continue }
+            is_known = true
+            holder = x.first_element(ext)
+            break
+        }
+    }
+    if !is_known {
+        let other = if own.list.starts_with("x15:") && own.entry.starts_with("x14:") { " xmlns:x14=\"$X14\"" } else { "" }
+        holder = .Some(add_extension(mut x, own, "<${own.list}$other/>")?)
+    }
+    let .Some(list) = holder else { return }
+    // Another program may have other prefixes for the same names.
+    let name = if x.first_element(list) is .Some(first) { "${x.full_name(first)}" } else { own.entry.clone() }
+    let entry = x.fragment("<$name${attr_text(link, id)}/>") catch { office_files.Error { message } => fail error(message) }
+    x.append(list, entry)
+}
+
+/// Lists the choices of a box in the workbook. `link` is the name of the attribute with the relationship: mostly `r:id`.
+pub fn add_cache_entry(mut workbook: office_files.Xml, kind: SlicerKind, link: str, id: str) fails { Error } {
+    let names = kind.names()
+    add_entry(mut workbook, names.caches, link, id)?
+}
+
+/// Lists the look of a box in the frame of its sheet.
+pub fn add_view_entry(mut sheet: office_files.Xml, kind: SlicerKind, link: str, id: str) fails { Error } {
+    let names = kind.names()
+    add_entry(mut sheet, names.views, link, id)?
+}
+
+/// Whether a sheet lists this relationship among its boxes of one kind.
+pub fn has_view_entry(sheet: office_files.Xml, kind: SlicerKind, id: str) -> bool {
+    let .Some(list) = sheet.child(sheet.root(), "extLst") else { return false }
+    let names = kind.names()
+    for ext in sheet.elements(list) {
+        if !has_uri(sheet, ext, names.views.uri) { continue }
+        for holder in sheet.elements(ext) { for e in sheet.elements(holder) { if sheet.rel_id(e, "id") == .Some(id.clone()) { return true } } }
+    }
+    false
+}
+
+/// Takes the entries with this relationship out of the lists of a workbook or sheet.
+pub fn remove_entries(mut x: office_files.Xml, id: str) {
+    let root = x.root()
+    let list = x.child(root, "extLst") ?? return
+    for ext in x.elements(list) {
+        let is_ours = false
+        for kind in [SlicerKind.Pivot, SlicerKind.Table, SlicerKind.Timeline] {
+            let names = kind.names()
+            is_ours = is_ours || has_uri(x, ext, names.caches.uri) || has_uri(x, ext, names.views.uri)
+        }
+        if !is_ours { continue }
+        let is_used = false
+        for holder in x.elements(ext) {
+            for e in x.elements(holder) { if x.rel_id(e, "id") == .Some(id.clone()) { x.detach(e) } }
+            is_used = is_used || x.first_element(holder).is_some()
+        }
+        if !is_used { x.detach(ext) }
+    }
+    if x.first_element(list).is_none() { x.detach(list) }
+}
+
+/// The number that slicers know the data of a pivot table by. It gets the free one when it has none.
+pub fn cache_number(mut x: office_files.Xml, free: u64) -> u64 fails { Error } {
+    if extension(x, x.root(), "pivotCacheDefinition") is .Some(own) { if x.whole(own, "pivotCacheId") is .Some(number) { return number } }
+    let own = ExtensionList { uri: CACHE_NUMBER, list: "", entry: "", space: X14 }
+    let _ = add_extension(mut x, own, "<x14:pivotCacheDefinition pivotCacheId=\"$free\"/>")?
+    free
+}
+
+/// A pivot table by the number that the workbook has for its sheet, and its name.
+@derive(Eq, Show)
+pub struct SlicedPivot { pub tab_id: str, pub name: str }
+
+/// Pivot tables as a cache lists them.
+pub fn set_pivots(mut x: office_files.Xml, pivots: [SlicedPivot]) {
+    let root = x.root()
+    let list = x.element_like(root, "pivotTables")
+    for pivot in pivots {
+        let e = x.element_like(root, "pivotTable")
+        x.set_attr(e, "tabId", pivot.tab_id)
+        x.set_attr(e, "name", sheet_parts.escape_text(pivot.name))
+        x.append(list, e)
+    }
+    x.remove_all(root, ["pivotTables"])
+    x.insert_ordered(root, list, ["pivotTables", "data", "state", "extLst"])
+}
+
+fn new_tree(text: str) -> office_files.Xml fails { Error } {
+    office_files.Xml.parse("${office_files.XML_START}$text", .Sheet) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// What a new slicer or timeline filters by: its own name in formulas, and the field or column.
+@derive(Eq, Show)
+pub struct SlicerSource { pub name: str, pub field: str }
+
+fn SlicerSource.attrs(s: SlicerSource) -> str { "${attr_text("name", s.name)}${attr_text("sourceName", sheet_parts.escape_text(s.field))}" }
+
+/// The choices of a new slicer or timeline on pivot tables. Its items are added once they are known.
+pub fn new_cache(kind: SlicerKind, source: SlicerSource, number: u64) -> office_files.Xml fails { Error } {
+    let own = source.attrs()
+    if kind == .Timeline {
+        let state = "<state minimalRefreshVersion=\"6\" lastRefreshVersion=\"6\" pivotCacheId=\"$number\" filterType=\"unknown\"/>"
+        return new_tree("<timelineCacheDefinition xmlns=\"$X15\"$own>$state</timelineCacheDefinition>")?
+    }
+    new_tree("<slicerCacheDefinition xmlns=\"$X14\"$own><data><tabular pivotCacheId=\"$number\"/></data></slicerCacheDefinition>")?
+}
+
+/// The choices of a slicer on a column of a table, which the filter of the table holds. `table` and `column` are their numbers
+/// in the file.
+pub fn new_table_cache(source: SlicerSource, table: u64, column: u64) -> office_files.Xml fails { Error } {
+    let own = "<x15:tableSlicerCache tableId=\"$table\" column=\"$column\"/>"
+    let ext = "<x:ext uri=\"$TABLE_CACHE\" xmlns:x15=\"$X15\">$own</x:ext>"
+    new_tree("<slicerCacheDefinition xmlns=\"$X14\" xmlns:x=\"$MAIN\"${source.attrs()}><extLst>$ext</extLst></slicerCacheDefinition>")?
+}
+
+/// An item of the data with whether it is chosen and whether it has data.
+@derive(Copy, Eq, Show)
+pub struct SlicerItem { pub number: u32, pub chosen: bool = false, pub empty: bool = false }
+
+/// Writes the items of a slicer on pivot tables into its choices.
+pub fn set_items(mut x: office_files.Xml, items: [SlicerItem]) {
+    let tabular = x.path(x.root(), ["data", "tabular"]) ?? return
+    let list = x.element_like(tabular, "items")
+    x.set_attr(list, "count", "${items.len}")
+    for item in items {
+        let e = x.element_like(tabular, "i")
+        x.set_attr(e, "x", "${item.number}")
+        if item.chosen { x.set_attr(e, "s", "1") }
+        if item.empty { x.set_attr(e, "nd", "1") }
+        x.append(list, e)
+    }
+    x.remove_all(tabular, ["items"])
+    x.insert_ordered(tabular, list, ["items", "extLst"])
+}
+
+/// The filter that a timeline makes: its number, and the pivot table that has it.
+@derive(Eq, Show)
+pub struct TimelineFilter { pub id: u64, pub pivot: SlicedPivot }
+
+/// The chosen days of a timeline with the filter that they make, and the days it covers when these change.
+@derive(Eq, Show)
+pub struct TimelineState {
+    pub chosen: Option<sheet_model.DaySpan> = .None
+    pub filter: Option<TimelineFilter> = .None
+    pub bounds: Option<sheet_model.DaySpan> = .None
+    pub date1904: bool = false
+}
+
+fn put_days(mut x: office_files.Xml, state: office_files.NodeId, name: str, days: sheet_model.DaySpan, date1904: bool) {
+    let e = x.element_like(state, name)
+    x.set_attr(e, "startDate", sheet_pivots.iso_date(days.first, date1904))
+    x.set_attr(e, "endDate", sheet_pivots.iso_date(days.last, date1904))
+    x.insert_ordered(state, e, ["selection", "bounds", "extLst"])
+}
+
+/// Writes what a timeline shows into its choices.
+pub fn set_state(mut x: office_files.Xml, new: TimelineState) {
+    let state = x.child(x.root(), "state") ?? return
+    x.remove_all(state, ["selection"])
+    for name in ["filterId", "filterPivotName", "filterTabId", "singleRangeFilterState"] { x.remove_attr(state, name) }
+    x.set_attr(state, "filterType", if new.chosen.is_some() { "dateBetween" } else { "unknown" })
+    if new.chosen is .Some(chosen) {
+        put_days(mut x, state, "selection", chosen, new.date1904)
+        x.set_attr(state, "singleRangeFilterState", "1")
+        if new.filter is .Some(filter) {
+            x.set_attr(state, "filterId", "${filter.id}")
+            x.set_attr(state, "filterPivotName", sheet_parts.escape_text(filter.pivot.name))
+            x.set_attr(state, "filterTabId", filter.pivot.tab_id)
+        }
+    }
+    if new.bounds is .Some(bounds) {
+        x.remove_all(state, ["bounds"])
+        put_days(mut x, state, "bounds", bounds, new.date1904)
+    }
+}
+
+/// The list for the boxes of a sheet, still without one.
+pub fn new_views(kind: SlicerKind) -> office_files.Xml fails { Error } {
+    if kind == .Timeline { return new_tree("<timelines xmlns=\"$X15\"/>")? }
+    new_tree("<slicers xmlns=\"$X14\"/>")?
+}
+
+/// The names of a box: its own, the one of its choices, and what stands above it.
+@derive(Eq, Show)
+pub struct SlicerLabels { pub name: str, pub cache: str, pub caption: str }
+
+/// Adds a box to such a list, and gives its element.
+pub fn add_view(mut x: office_files.Xml, kind: SlicerKind, labels: SlicerLabels) -> office_files.NodeId {
+    let root = x.root()
+    let e = x.element_like(root, if kind == .Timeline { "timeline" } else { "slicer" })
+    x.set_attr(e, "name", sheet_parts.escape_text(labels.name))
+    x.set_attr(e, "cache", labels.cache)
+    x.set_attr(e, "caption", sheet_parts.escape_text(labels.caption))
+    if kind == .Timeline {
+        let level = "${sheet_model.TimelineLevel.Months.number()}"
+        x.set_attr(e, "level", level)
+        x.set_attr(e, "selectionLevel", level)
+    } else {
+        x.set_attr(e, "rowHeight", "${slicer_row_height(sheet_model.SLICER_ROW_HEIGHT)}")
+    }
+    x.append(root, e)
+    e
+}
+
+/// The height of a button in points as the file has it.
+pub fn slicer_row_height(points: f64) -> i64 { std.f64.round(points * EMU_PER_POINT).to_i64() }
+
+/// What stands in the drawing for a box, with a plain one for programs that do not know it. It goes into the anchor of a
+/// drawing with [[Xml.fragment]].
+pub fn slicer_drawing(kind: SlicerKind, name: str) -> str {
+    let slicer = "http://schemas.microsoft.com/office/drawing/2010/slicer"
+    let timeline = "http://schemas.microsoft.com/office/drawing/2012/timeslicer"
+    let (prefix, tag, space, alias, needed) = match kind {
+        .Pivot => ("sle", "slicer", slicer, "a14", "http://schemas.microsoft.com/office/drawing/2010/main")
+        .Table => ("sle", "slicer", slicer, "sle15", "http://schemas.microsoft.com/office/drawing/2012/slicer")
+        .Timeline => ("tsle", "timeslicer", timeline.clone(), "tsle", timeline)
+    }
+    let own = attr_text("name", sheet_parts.escape_text(name))
+    let place = "<a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>"
+    let frame_names = "<xdr:nvGraphicFramePr><xdr:cNvPr id=\"1\"$own/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>"
+    let graphic = "<a:graphic><a:graphicData uri=\"$space\"><${prefix}:$tag xmlns:${prefix}=\"$space\"$own/></a:graphicData></a:graphic>"
+    let frame = "<xdr:graphicFrame macro=\"\">$frame_names<xdr:xfrm>$place</xdr:xfrm>$graphic</xdr:graphicFrame>"
+    let what = if kind == .Timeline {
+        "This shape is a timeline. Timelines work in Excel 2013 and later."
+    } else {
+        "This shape is a slicer. Slicers work in Excel 2010 and later."
+    }
+    let line = "<a:ln w=\"1\"><a:solidFill><a:prstClr val=\"gray\"/></a:solidFill></a:ln>"
+    let look = "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:prstClr val=\"white\"/></a:solidFill>$line"
+    let text = "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"1100\"/><a:t>$what</a:t></a:r></a:p>"
+    let shape_names = "<xdr:nvSpPr><xdr:cNvPr id=\"1\"$own/><xdr:cNvSpPr/></xdr:nvSpPr>"
+    let body = "<xdr:txBody><a:bodyPr vertOverflow=\"clip\"/><a:lstStyle/>$text</xdr:txBody>"
+    let shape = "<xdr:sp macro=\"\" textlink=\"\">$shape_names<xdr:spPr><a:xfrm>$place</a:xfrm>$look</xdr:spPr>$body</xdr:sp>"
+    let spaces = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    let choice = "<mc:Choice xmlns:${alias}=\"$needed\" Requires=\"$alias\">$frame</mc:Choice>"
+    "<mc:AlternateContent $spaces>$choice<mc:Fallback>$shape</mc:Fallback></mc:AlternateContent>"
+}

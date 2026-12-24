@@ -1,0 +1,119 @@
+/// Files that are made to take all the time or memory there is.
+namespace sheet_files
+
+fn repeated(piece: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(piece.len() * count)
+    for _ in 0..count { out.push_str(piece) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn message_of(move bytes: Vec<u8>) -> str { try { let _ = read_book(move bytes)?; "" } catch { Error { message } => message } }
+
+test "hundreds of thousands of merged cells can overlap" {
+    let merges = "${repeated("<mergeCell ref=\"A1:XFD1048576\"/>", 100_000)}${repeated("<mergeCell ref=\"B2:C1048576\"/>", 100_000)}"
+    let book = read_with("<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><mergeCells>$merges</mergeCells></worksheet>", [])?
+    assert book.sheets[0].merges.len() == MAX_LIST
+    assert book.sheets[0].rows.cell_count() == 1
+}
+
+test "a thousand rules, checks, and links for the whole sheet" {
+    let area = "A1:XFD1048576"
+    let areas = repeated("$area ", 50)
+    let rule = "<conditionalFormatting sqref=\"$areas\"><cfRule type=\"expression\" priority=\"1\"><formula>A1&gt;1</formula></cfRule></conditionalFormatting>"
+    let check = "<dataValidation type=\"list\" sqref=\"$areas\"><formula1>$$A:$$XFD</formula1></dataValidation>"
+    let filter = "<autoFilter ref=\"$area\"><filterColumn colId=\"4294967295\"><filters blank=\"1\"/></filterColumn></autoFilter>"
+    let source = "<worksheet><cols><col min=\"1\" max=\"4294967295\" width=\"1e999\"/><col min=\"5\" max=\"2\" width=\"-3\"/></cols><sheetData><row r=\"3\" ht=\"1e999\"><c r=\"A3\" s=\"4294967295\"><v>1e999</v></c></row></sheetData>$filter${repeated(rule, 1000)}<dataValidations>${repeated(check, 1000)}</dataValidations><hyperlinks>${repeated("<hyperlink ref=\"$area\" location=\"A1\"/>", 1000)}</hyperlinks></worksheet>"
+    let bytes = book_with(source, [])?
+    let book = read_book(bytes.clone())?
+    assert book.sheets[0].conditional.len() == 1000
+    assert book.sheets[0].validations.len() == 1000
+    assert book.sheets[0].links.len() == 1000
+    // All of it stays when a cell changes.
+    let f = open_file(move bytes)?
+    let _ = f.read(office_files.Progress.new())?
+    let place = f.open_text(0)?
+    f.texts[place].set_cell(0, 0, number_cell("7")?)?
+    let archive = office_files.Archive.open(f.save()?, .Workbook)?
+    let wanted = source.replace("<sheetData>", "<sheetData><row r=\"1\"><c r=\"A1\"><v>7</v></c></row>")
+    assert archive.read_text("xl/worksheets/sheet1.xml")? == .Some(wanted)
+}
+
+test "names that name themselves, relations in circles, and a part that two sheets share" {
+    let sheets = "<sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"C\" sheetId=\"9\" r:id=\"rId2\"/><sheet name=\"D\" r:id=\"none\"/>"
+    let names = "<definedName name=\"X\">X</definedName><definedName name=\"Y\" localSheetId=\"99\">Z+X</definedName><definedName name=\"Z\">Y</definedName><definedName>1</definedName>"
+    let circle = "<Relationships xmlns=\"p\"><Relationship Id=\"rId1\" Type=\"x/worksheet\" Target=\"sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"x/drawing\" Target=\"sheet1.xml\"/><Relationship Id=\"rId3\" Type=\"x/table\" Target=\"../workbook.xml\"/><Relationship Id=\"rId4\" Type=\"x/comments\" Target=\"sheet1.xml\"/><Relationship Id=\"rId5\" Type=\"x/vmlDrawing\" Target=\"../../xl/worksheets/./sheet1.xml\"/></Relationships>"
+    let parts: Vec<PartText> = [
+        PartText { name: "xl/workbook.xml", text: "<workbook xmlns=\"m\" xmlns:r=\"r\"><sheets>$sheets</sheets><definedNames>$names</definedNames></workbook>" }
+        PartText { name: "xl/_rels/workbook.xml.rels", text: "<Relationships xmlns=\"p\"><Relationship Id=\"rId1\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"x/worksheet\" Target=\"workbook.xml\"/></Relationships>" }
+        PartText { name: "xl/worksheets/sheet1.xml", text: "<worksheet><dimension ref=\"XFD1048576:A1\"/><sheetData><row r=\"2\"><c r=\"B2\"><f>X</f></c></row></sheetData></worksheet>" }
+        PartText { name: "xl/worksheets/_rels/sheet1.xml.rels", text: circle }
+        PartText { name: "xl/worksheets/sheet4.xml", text: "<worksheet/>" }
+    ]
+    let f = open_file(packed_parts(parts)?)?
+    let book = f.read(office_files.Progress.new())?
+    assert book.names.len() == 3
+    assert book.sheets.len() == 4
+    assert book.sheets[0].rows.cell_count() == 1 && book.sheets[1].rows.cell_count() == 1
+    // Both sheets show what the part says after a change.
+    let place = f.open_text(0)?
+    assert f.open_text(1)? == place
+    f.texts[place].set_cell(4, 0, number_cell("3")?)?
+    let again = read_book(f.save()?)?
+    assert again.sheets[0].rows.cell_count() == 2 && again.sheets[1].rows.cell_count() == 2
+}
+
+/// A workbook whose sheet has this many megabytes of empty rows, which pack to nearly nothing.
+fn swollen(megabytes: u64) -> Vec<u8> fails { Error, office_files.Error } {
+    let archive = office_files.Archive.open(book_with("<worksheet/>", [])?, .Workbook)?
+    let sheet = office_files.Packed.new("<worksheet><sheetData>")
+    let piece = office_files.Packed.new(repeated("<row/>          ", 65_536))
+    for _ in 0..megabytes { sheet.append(piece) }
+    sheet.close("</sheetData></worksheet>")
+    let w = office_files.ArchiveWriter.new()
+    for i in 0..2 { w.add_entry(archive, i) }
+    w.add_packed("xl/worksheets/sheet1.xml", sheet)
+    w.finish([])?
+}
+
+test "a sheet that swells when it is unpacked is refused" {
+    let small = swollen(8)?
+    assert message_of(move small) == ""
+    for megabytes in [700u64, 1100] {
+        let bytes = swollen(megabytes)?
+        assert bytes.len() < 8 << 20
+        assert message_of(move bytes).starts_with("Office package part xl/worksheets/sheet1.xml ")
+    }
+}
+
+test "reading stops at a number of cells and the rest stays" {
+    let rows = ""
+    for r in 1..41 { rows.push("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"C$r\"><f>A$r</f><v>$r</v></c></row>") }
+    let theme = sheet_model.Theme.usual()
+    let x = office_files.Xml.parse(sheet_parts.blank_styles(theme), .Sheet)?
+    let about = Context { strings: SharedStrings {}, styles: sheet_parts.StyleSheet.new(x, theme), tables: [], date1904: false }
+    for most in [0u64, 1, 2, 7, 79, 80, 100] {
+        let r = CellReader.new(most)
+        assert r.read(rows, 0, rows.len(), Tags.new(""), about)? == .Done
+        assert r.rows.cell_count() == std.num.min(most, 80)
+        assert r.is_cut == (most < 80)
+        assert r.left == most - std.num.min(most, 80)
+        let (tidy, is_cut) = tidy_rows(rows, 0, rows.len(), "", most)?
+        assert is_cut == (most < 80)
+        assert tidy.split("<c ").len() - 1 == std.num.min(most, 80)
+    }
+}
+
+test "a sheet that was read in part keeps the rest when it changes" {
+    let rows = ""
+    for r in 1..41 { rows.push("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"C$r\"><v>2</v></c></row>") }
+    let f = open_file(book_with(sheet_with(rows), [])?)?
+    f.most_cells = 11
+    let book = f.read(office_files.Progress.new())?
+    assert f.is_cut && book.sheets[0].truncated
+    assert book.notes == ["Only the first 11 cells were read."]
+    assert book.sheets[0].rows.cell_count() == 11
+    let place = f.open_text(0)?
+    f.texts[place].set_cell(0, 0, number_cell("7")?)?
+    let archive = office_files.Archive.open(f.save()?, .Workbook)?
+    assert archive.read_text("xl/worksheets/sheet1.xml")? == .Some(sheet_with(rows.replace("<c r=\"A1\"><v>1</v>", "<c r=\"A1\"><v>7</v>")))
+}

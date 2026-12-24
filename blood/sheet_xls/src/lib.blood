@@ -1,5 +1,24 @@
 /// `sheet_xls`: reads .xls workbooks of Excel 5 to 2003, and makes new workbooks of them.
 ///
+/// [[convert_xls]] reads a whole file: [[Links]], [[Globals]] and formats first, then each sheet with [[SheetCells]], [[SheetReader]],
+/// [[RuleReader]], [[ListReader]] and [[ShapeReader]], and the charts that its shapes hold. What `sheet_older` has in common for the
+/// older formats becomes the new file. [[convert_xls_with]] can also draw the pictures of older Macs.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - It says itself that a file has a password, and takes the progress that Rust has as a global. A long file can be stopped.
+/// - A damaged container is read as far as `office_files` can, which is more often than in Rust.
+/// - Pictures of older Macs (PICT) stay as they are, unless [[convert_xls_with]] gets something that draws them.
+/// - A point of a chart has one label. For a damaged file Rust writes several with one number, and Excel refuses that.
+/// - A sheet or a view that has several records about its panes has the first one. Rust writes them all.
+/// - A rule keeps its formulas when the newer record about it is cut short.
+/// - Parts of newer versions inside of charts, and the theme, are copied as they stand in the file, with their own quotes.
+/// - Areas that end before they start are left out or turned. In Rust their size is a number below zero.
+/// - A number that lies exactly between two shortest texts gets the even digit, as in all packages. It is the same number.
+/// - Limits for damaged files: 64 MiB of settings for the workbook and for each sheet, 65,000 fonts and 65,000 number formats,
+///   2,000,000 pieces of shared texts with fonts (later ones are plain), 200,000 fonts in the shapes of a sheet, 1,024
+///   page breaks and filters, 64 MiB for a picture and 1 GiB for all, and 64 MiB for a chart (without it, a note says
+///   so). When notes need more than 64 MiB or a drawing more than 256 MiB, the workbook is refused as too large.
+/// - A workbook whose cells or shared texts become larger than what can be opened again is refused at once.
+/// - Sheets can't read the same bytes over and over, as in Rust, and charts, labels, names and links are found without a search
+///   through all of them, which takes Rust quadratic time.
 namespace sheet_xls

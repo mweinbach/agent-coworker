@@ -1,0 +1,160 @@
+/// Whole workbooks, compared with those that Rust makes. See `crates/cowork-office/src/blood_interop/sheet_xls.rs`.
+namespace sheet_xls
+
+const INTEROP: str = "interop/sheet_xls/"
+
+/// Numbers that look random and are the same in Rust.
+@derive(Copy)
+struct Noise { state: u64 }
+
+fn Noise.pick(mut n: Noise, limit: u64) -> u64 {
+    n.state = n.state * 1103515245 + 12345 & 0xFFFFFFFF
+    (n.state >> 8) % limit
+}
+
+fn hex_of(bytes: [u8]) -> str fails { std.Malformed } {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str()?
+}
+
+/// A part as text. The points of a picture can be packed in many ways, so they are compared as they are when unpacked.
+fn part_shown(name: str, bytes: Vec<u8>) -> str fails { std.Malformed } {
+    if name.ends_with(".png") {
+        let picture = drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return hex_of(bytes)? }
+        return "${picture.width} by ${picture.height}: ${hex_of(picture.rgba)?}"
+    }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => hex_of(bytes)? }
+}
+
+/// The parts of a new workbook by their names, but for its macros, which can be packed in many ways as well.
+fn parts_shown(made: sheet_older.Converted) -> std.BTreeMap<str, str> fails { office_files.Error, std.Malformed } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    for name in package.names() {
+        if name != "xl/vbaProject.bin" { out.insert(name.clone(), part_shown(name, package.read(name)?)?) }
+    }
+    out
+}
+
+/// A checksum of a new workbook and its notes.
+fn sum_of(made: sheet_older.Converted) -> str fails { office_files.Error, std.Malformed } {
+    let all = std.bytes.Bytes.new()
+    all.push_str(std.text.join(made.notes, "\n"))
+    for (name, text) in parts_shown(made)?.entries_cloned() {
+        all.push_str(name)
+        all.push_str(text)
+    }
+    office_files.sha256_hex(all)[0..12].clone()
+}
+
+/// The files that become new workbooks here: two that Excel made, and those of the tests in Rust.
+fn interop_files(all: std.json.Value) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let files: Vec<Vec<u8>> = [office_fixtures.bytes("workbook.xls")?, office_fixtures.bytes("macros.xls")?]
+    // Long runs of zeros and ones are short in the fixtures.
+    let zeros = ""
+    let ones = ""
+    for _ in 0..64 {
+        zeros.push("A")
+        ones.push("/")
+    }
+    for i in 2..all.len() {
+        let text = "${all.at(i)?.at(0)?.as_str() ?? ""}".replace("*", zeros).replace("-", ones)
+        files.push(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?)
+    }
+    files
+}
+
+test "workbooks become the same workbooks as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}workbooks.json")?
+        let files = interop_files(all)?
+        assert files.len() == 32
+        let report = ""
+        for i in 0..files.len() {
+            let entry = all.at(i)?
+            let keeps_macros = entry.at(1)?.as_bool() ?? false
+            let made = convert_xls(files[i].clone(), keeps_macros, office_files.Progress.new()) catch {
+                sheet_older.Error { message } => {
+                    report.push("$i: $message\n")
+                    continue
+                }
+            }
+            if made.has_macros != (entry.at(2)?.as_bool() ?? false) { report.push("$i: macros\n") }
+            let notes = office_fixtures.difference(std.json.encode(made.notes), entry.at(3)?.encode())
+            if notes != "" { report.push("$i notes: $notes\n") }
+            if entry.at(4)?.as_str() is .Some(sum) {
+                if sum_of(made)? != sum { report.push("$i is different\n") }
+                continue
+            }
+            let parts = parts_shown(made)?
+            if parts.len() != entry.at(4)?.len() { report.push("$i has ${parts.len()} parts\n") }
+            for k in 0..entry.at(4)?.len() {
+                let name = "${entry.at(4)?.at(k)?.at(0)?.as_str() ?? ""}"
+                let wanted = "${entry.at(4)?.at(k)?.at(1)?.as_str() ?? ""}"
+                let difference = office_fixtures.difference(parts.get_cloned(name) ?? "(missing)", wanted)
+                if difference != "" { report.push("$i $name: $difference\n") }
+            }
+        }
+        assert report == ""
+    }
+}
+
+/// Damages the records of a workbook where they are in the file, as Rust does.
+fn damage_in_place(mut n: Noise, mut file: Vec<u8>, at: u64, length: u64) {
+    match n.pick(6) {
+        0 => {
+            let start = n.pick(length)
+            let size = std.num.min(n.pick(200), length - start)
+            for i in start..length { file[at + i] = if i + size < length { file[at + i + size] } else { 0 } }
+        }
+        1 => {
+            let start = n.pick(length - 4)
+            for i in 0..4 { file[at + start + i] = 255 }
+        }
+        2 => {
+            let start = n.pick(length)
+            let size = std.num.min(n.pick(200), length - start)
+            let kept = file[at + start..at + length - size].to_vec()
+            for i in 0..kept.len() { file[at + start + size + i] = kept[i] }
+        }
+        _ => {
+            for _ in 0..n.pick(8) + 1 {
+                let place = n.pick(length)
+                file[at + place] = n.pick(256).to_u8()
+            }
+        }
+    }
+}
+
+/// Converts one part of the damaged workbooks, and says what differs from Rust.
+fn compare_damaged(share: u64, shares: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+    let files = interop_files(office_fixtures.json("${INTEROP}workbooks.json")?)?
+    let all = office_fixtures.json("${INTEROP}damaged.json")?
+    let report = ""
+    for seed in 0..all.len() - 1 {
+        if seed % shares != share { continue }
+        let noise = Noise { state: seed * 48271 + 11 }
+        let number = seed % files.len()
+        let file = files[number].clone()
+        let at = all.at(0)?.at(number)?.at(0)?.as_u64() ?? 0
+        let length = all.at(0)?.at(number)?.at(1)?.as_u64() ?? 0
+        for _ in 0..noise.pick(3) + 1 { damage_in_place(mut noise, mut file, at, length) }
+        let made = try { sum_of(convert_xls(file, true, office_files.Progress.new())?)? } catch {
+            sheet_older.Error { message } => message
+            office_files.Error { message } => message
+            std.Malformed { .. } => "no text"
+        }
+        // There is nothing to compare with where Rust stops, or where this differs on purpose.
+        if all.at(seed + 1)?.as_str() is .Some(wanted) { if made != wanted { report.push("$seed: $made, not $wanted\n") } }
+    }
+    report
+}
+
+test "damaged workbooks become the same as in Rust, first part" { provide { std.sys.Host } { assert compare_damaged(0, 2)? == "" } }
+
+test "damaged workbooks become the same as in Rust, second part" { provide { std.sys.Host } { assert compare_damaged(1, 2)? == "" } }

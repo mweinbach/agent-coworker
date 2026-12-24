@@ -1,0 +1,340 @@
+/// How the parts of a chart are drawn: lines, fills and text.
+namespace sheet_xls
+
+/// What a part looks like when the chart leaves that to Excel.
+@derive(Copy, Eq)
+enum Usual {
+    Chart,
+    Plot,
+    /// Text, which has no box then.
+    Text,
+    /// A bar, slice or area with the number of its series or point.
+    Filled(u64),
+    /// A line with the number of its series.
+    Line(u64),
+}
+
+/// The colors that Excel gives one series after the other, as numbers of the palette.
+fn Usual.color(usual: Usual) -> u64 {
+    match usual {
+        .Filled(i) => (16 + i) % 56 + 8
+        .Line(i) => (24 + i) % 56 + 8
+        _ => 9
+    }
+}
+
+const FILL_PATTERNS: [str; 17] = [
+    "pct50", "pct75", "pct25", "dkHorz", "dkVert", "dkDnDiag", "dkUpDiag", "smCheck", "trellis", "ltHorz", "ltVert", "ltDnDiag", "ltUpDiag",
+    "smGrid", "openDmnd", "pct10", "pct5",
+]
+const MARKERS: [str; 10] = ["none", "square", "diamond", "triangle", "x", "star", "dot", "dash", "circle", "plus"]
+/// The markers that Excel gives one series after the other.
+const USUAL_MARKERS: [u16; 9] = [2, 1, 3, 4, 5, 8, 9, 7, 6]
+
+fn color_xml(rgb: [u8; 3]) -> str { "<a:srgbClr val=\"${sheet_older.rgb_text(rgb)}\"/>" }
+
+fn solid(rgb: [u8; 3]) -> str { "<a:solidFill>${color_xml(rgb)}</a:solidFill>" }
+
+fn read_rgb(mut r: sheet_older.ByteReader) -> Option<[u8; 3]> {
+    let raw = r.u32()?
+    .Some([(raw & 0xFF).to_u8(), (raw >> 8 & 0xFF).to_u8(), (raw >> 16 & 0xFF).to_u8()])
+}
+
+/// Elements of a drawing deeper than this are not taken over.
+const MAX_XML_LEVELS: u64 = 128
+
+/// Whether an element and what is in it only has names of drawings, and links to nothing.
+fn is_plain(xml: office_files.Xml, id: office_files.NodeId, level: u64) -> bool {
+    if level > MAX_XML_LEVELS || (level > 1 && !xml.full_name(id).starts_with("a:")) { return false }
+    for own in xml.attrs(id) { if own.name.starts_with("r:") { return false } }
+    let next = xml.first_element(id)
+    while next is .Some(child) {
+        if !is_plain(xml, child, level + 1) { return false }
+        next = xml.next_element(child)
+    }
+    true
+}
+
+/// The content of a record with XML that Excel 2007 and later add, when it needs nothing else.
+fn read_xml(mut r: sheet_older.ByteReader) -> Option<str> {
+    let length = r.len32()?
+    let bytes = r.take(length)?
+    let end = bytes.len
+    while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+    let text = std.text.from_utf8_slice(bytes[..end]) catch { std.Malformed { .. } => return .None }
+    let xml = office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => return .None }
+    if !is_plain(xml, xml.root(), 1) { return .None }
+    let out = ""
+    let next = xml.first_element(xml.root())
+    while next is .Some(child) {
+        out.push(xml.outer(child))
+        next = xml.next_element(child)
+    }
+    .Some(out)
+}
+
+/// The look in XML for one part of the element.
+fn Chart.shape_xml(c: Chart, node: u64, part: u16) -> Option<str> {
+    let at = c.child(node, SHAPE_XML)
+    while at != NOTHING {
+        let joined = c.joined(at)
+        if after_header(joined) is .Some(own) {
+            let r = own
+            if r.u16() == .Some(part) && r.skip(6).is_some() && read_xml(mut r) is .Some(xml) { return .Some("<c:spPr>$xml</c:spPr>") }
+        }
+        at = c.tree.nodes[at].same
+    }
+    .None
+}
+
+fn Chart.palette(c: Chart, usual: Usual) -> [u8; 3] { c.globals.colors.get_cloned(usual.color()) ?? [0, 0, 0] }
+
+/// The line of a part, or none when it says nothing.
+fn Chart.line(c: Chart, node: u64, usual: Usual) -> Option<str> {
+    let r = sheet_older.ByteReader.new(c.data(node))
+    let color = read_rgb(mut r) ?? [0, 0, 0]
+    let dash = r.u16() ?? 0
+    let weight = r.i16() ?? 0
+    // Without this, or when it says so, the line is up to Excel.
+    if (r.u16() ?? 1) & 1 != 0 {
+        let own: [u8; 3] = match usual {
+            .Line(_) => c.palette(usual)
+            .Text => return .None
+            .Plot => [0x80, 0x80, 0x80]
+            _ => [0, 0, 0]
+        }
+        return .Some("<a:ln w=\"12700\">${solid(own)}</a:ln>")
+    }
+    if dash == 5 { return .Some("<a:ln><a:noFill/></a:ln>") }
+    let width = match weight {
+        -1 => "3175"
+        1 => "25400"
+        2 => "38100"
+        _ => "12700"
+    }
+    let name = match dash {
+        1 => "lgDash"
+        2 => "sysDash"
+        3 => "lgDashDot"
+        4 => "lgDashDotDot"
+        _ => "solid"
+    }
+    let share = match dash {
+        6 => "75"
+        7 => "50"
+        8 => "25"
+        _ => ""
+    }
+    let fill = if share.is_empty() { solid(color) } else { "<a:solidFill><a:srgbClr val=\"${sheet_older.rgb_text(color)}\"><a:alpha val=\"${share}000\"/></a:srgbClr></a:solidFill>" }
+    .Some("<a:ln w=\"$width\">$fill<a:prstDash val=\"$name\"/></a:ln>")
+}
+
+/// The fill of a part. `rich` is the record with a gradient or a picture.
+fn Chart.fill(c: Chart, area: u64, rich: u64, usual: Usual, mut ink: ChartInk) -> Option<str> {
+    if rich != NOTHING {
+        if !ink.fills.contains(rich) { ink.fills.insert(rich, c.rich_fill(rich, mut ink.lost_picture)) }
+        if ink.fills.get_cloned(rich) is .Some(.Some(xml)) { return .Some(xml.clone()) }
+    }
+    let r = sheet_older.ByteReader.new(c.data(area))
+    let front = read_rgb(mut r) ?? [0, 0, 0]
+    let back = read_rgb(mut r) ?? [0, 0, 0]
+    let pattern = r.u16() ?? 0
+    if (r.u16() ?? 1) & 1 != 0 {
+        return match usual {
+            .Text => .None
+            .Plot => .Some(solid([0xC0, 0xC0, 0xC0]))
+            .Chart => .Some(solid([0xFF, 0xFF, 0xFF]))
+            _ => .Some(solid(c.palette(usual)))
+        }
+    }
+    if pattern == 0 { return .Some("<a:noFill/>") }
+    if pattern == 1 { return .Some(solid(front)) }
+    let place = pattern.to_u64() - 2
+    let name = if place < FILL_PATTERNS.len() { FILL_PATTERNS[place].clone() } else { "pct50" }
+    .Some("<a:pattFill prst=\"$name\"><a:fgClr>${color_xml(front)}</a:fgClr><a:bgClr>${color_xml(back)}</a:bgClr></a:pattFill>")
+}
+
+/// A gradient, texture or picture. Pictures are left out, and `lost_picture` says so then.
+fn Chart.rich_fill(c: Chart, node: u64, mut lost_picture: bool) -> Option<str> {
+    let file = c.joined(node)
+    let props = slide_older.Props.new()
+    let next = slide_older.record_at(file, 0, file.len())
+    while next is .Some(table) {
+        props.read(file, table)
+        next = slide_older.record_at(file, table.end, file.len())
+    }
+    let look = slide_older.Look { file, layers: [props], palette: c.globals.colors.clone() }
+    let of = slide_older.SurfaceOf { kind: 1 }
+    let picture = slide_older.FillPicture {}
+    let wanted = slide_older.wanted_picture(look, of)
+    if wanted == .Pattern && slide_older.fill_record([], look) is .Some(record) {
+        if slide_older.read_picture(file, record, MAX_PATTERN) is .Some(own) { picture.pattern = slide_older.pattern_of(own) ?? "" }
+    }
+    if wanted != .Nothing && picture.pattern.is_empty() { lost_picture = true }
+    let surface = slide_older.surface(look, of, picture)
+    if surface.shows_background { return .None }
+    // The line comes after the fill, and has a record of its own here.
+    let end = surface.xml.find("<a:ln") catch { NotFound => surface.xml.len() }
+    if end == 0 { .None } else { .Some(surface.xml[..end].clone()) }
+}
+
+fn Chart.frame_look(c: Chart, node: u64, usual: Usual, mut ink: ChartInk) -> str {
+    if c.shape_xml(node, 0) is .Some(xml) { return xml }
+    c.parts_look(c.child(node, AREA_FORMAT), c.child(node, RICH_FILL), c.child(node, LINE_FORMAT), usual, mut ink)
+}
+
+/// The look that some records say together.
+fn Chart.parts_look(c: Chart, area: u64, rich: u64, line: u64, usual: Usual, mut ink: ChartInk) -> str {
+    let fill = c.fill(area, rich, usual, mut ink) ?? ""
+    "<c:spPr>$fill${c.line(line, usual) ?? ""}</c:spPr>"
+}
+
+/// The first child of either node that has this kind.
+fn Chart.child_or(c: Chart, own: u64, base: u64, kind: u16) -> u64 {
+    let found = c.child(own, kind)
+    if found == NOTHING { c.child(base, kind) } else { found }
+}
+
+/// The look of a series or a point. What it doesn't say is taken from `base`, the look of its group.
+fn Chart.series_look(c: Chart, own: u64, base: u64, usual: Usual, mut ink: ChartInk) -> str {
+    if c.shape_xml(own, 0) is .Some(xml) { return xml }
+    let line = c.child_or(own, base, LINE_FORMAT)
+    if usual is .Filled(_) { return c.parts_look(c.child_or(own, base, AREA_FORMAT), c.child_or(own, base, RICH_FILL), line, usual, mut ink) }
+    "<c:spPr>${c.line(line, usual) ?? ""}</c:spPr>"
+}
+
+/// The marks at the points of a line.
+fn Chart.marker(c: Chart, own: u64, base: u64, series: u64) -> str {
+    let r = sheet_older.ByteReader.new(c.data(c.child_or(own, base, MARKER_FORMAT)))
+    let usual = c.palette(.Line(series))
+    let line = read_rgb(mut r) ?? usual
+    let fill = read_rgb(mut r) ?? usual
+    let shape = r.u16() ?? 0
+    let flags = r.u16() ?? 1
+    let is_whole = r.skip(4).is_some()
+    let size = if is_whole { r.u32() ?? 100 } else { 100 }
+    if flags & 1 != 0 || !is_whole {
+        line = usual
+        fill = usual
+        shape = USUAL_MARKERS[series % 9]
+        flags = 0
+    }
+    if shape == 0 { return "<c:marker><c:symbol val=\"none\"/></c:marker>" }
+    let name = if shape < 10 { MARKERS[shape.to_u64()].clone() } else { "square" }
+    let look = c.shape_xml(own, 1) ?? marker_look(line, fill, flags)
+    "<c:marker><c:symbol val=\"$name\"/><c:size val=\"${std.num.clamp(size / 20, 2, 72)}\"/>$look</c:marker>"
+}
+
+fn marker_look(line: [u8; 3], fill: [u8; 3], flags: u16) -> str {
+    let inside = if flags & 0x10 == 0 { solid(fill) } else { "<a:noFill/>" }
+    let around = if flags & 0x20 == 0 { solid(line) } else { "<a:noFill/>" }
+    "<c:spPr>$inside<a:ln w=\"9525\">$around</a:ln></c:spPr>"
+}
+
+/// What text that has the same look everywhere looks like. `xml` is the record of newer versions about it.
+@derive(Copy)
+struct TextLook { font: Option<u16> = .None, rotation: Option<u16> = .None, xml: u64 = NOTHING }
+
+fn Chart.text_look(c: Chart, look: TextLook) -> str {
+    if c.newer_text_look(look.xml) is .Some(own) { return "<c:txPr>$own</c:txPr>" }
+    let own = c.font_look("a:defRPr", look.font)
+    if own.is_empty() { own = "<a:defRPr/>" }
+    "<c:txPr><a:bodyPr${turn_text(look.rotation)}/><a:lstStyle/><a:p><a:pPr>$own</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>"
+}
+
+fn Chart.newer_text_look(c: Chart, node: u64) -> Option<str> {
+    if node == NOTHING { return .None }
+    let joined = c.joined(node)
+    let r = after_header(joined)?
+    r.skip(4)?
+    read_xml(mut r)
+}
+
+/// The look of letters with a font of the workbook. Nothing when there is no such font.
+fn Chart.font_look(c: Chart, tag: str, font: Option<u16>) -> str {
+    let .Some(number) = font else { return "" }
+    let at = font_index(number)
+    if at >= c.globals.looks.fonts.len() { return "" }
+    sheet_older.run_look(tag, c.globals.looks.fonts[at], c.globals.colors)
+}
+
+/// Text that is written in the chart itself, with the look of each part.
+fn Chart.rich_text(c: Chart, node: u64, text: str) -> str {
+    let usual = c.u16(c.child(node, TEXT_FONT), 0)
+    if usual.is_none() { usual = c.font }
+    let units = std.utf16.utf8_to_utf16(text)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<a:bodyPr${turn_text(c.u16(node, 30))}/><a:lstStyle/><a:p>")
+    let runs = c.child(node, TEXT_RUNS)
+    let count = (c.u16(runs, 0) ?? 0).to_u64()
+    let from: u64 = 0
+    let font = usual
+    for i in 0..=count {
+        // The last run goes to the end of the text, and so does one before a record that is cut short.
+        let next: Option<u16> = if i < count { c.u16(runs, 2 + i * 4) } else { .None }
+        let next_font = c.u16(runs, 4 + i * 4)
+        if next_font.is_none() { next = .None }
+        let to = std.num.min((next ?? 0xFFFF).to_u64(), units.len())
+        if next.is_none() { to = units.len() }
+        if from < to { push_parts(std.utf16.utf16_to_utf8_lossy(units[from..to]), c.font_look("a:rPr", font), mut out) }
+        let .Some(at) = next else { break }
+        from = at.to_u64()
+        font = if next_font == .Some(0) { usual } else { next_font }
+    }
+    out.push_str("</a:p>")
+    out.into_str_lossy()
+}
+
+/// Text as runs with one look, in a new paragraph for each line.
+fn push_parts(text: str, look: str, mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        let is_end = i == text.len()
+        if !is_end && text.byte(i) != '\n' && text.byte(i) != '\r' { continue }
+        if i > from { out.push_str("<a:r>$look<a:t>${escaped(text[from..i])}</a:t></a:r>") }
+        if !is_end { out.push_str("</a:p><a:p>") }
+        from = i + 1
+    }
+}
+
+/// The title that is linked to the chart or an axis, among the children of a node.
+fn Chart.linked_text(c: Chart, parent: u64, link: u16, mut ink: ChartInk) -> Option<str> {
+    let node = c.child(parent, CHART_TEXT)
+    while node != NOTHING {
+        if c.u16(c.child(node, TEXT_LINK), 0) == .Some(link) && (c.u16(node, 24) ?? 0x40) & 0x40 == 0 { break }
+        node = c.tree.nodes[node].same
+    }
+    let text = c.own_text(node)?
+    let formula: Option<str> = .None
+    if c.first_source(node) is .Some(source) { formula = source.formula.clone() }
+    let out = "<c:title><c:tx>"
+    if formula is .Some(own) { out.push("<c:strRef>${text_cache(own, text)}</c:strRef>") } else { out.push("<c:rich>${c.rich_text(node, text)}</c:rich>") }
+    out.push("</c:tx><c:layout/><c:overlay val=\"0\"/>")
+    let frame = c.child(node, FRAME)
+    if frame != NOTHING { out.push(c.frame_look(frame, .Text, mut ink)) }
+    if formula.is_some() { out.push(c.text_look(TextLook { font: c.u16(c.child(node, TEXT_FONT), 0), rotation: c.u16(node, 30), xml: c.child(node, TEXT_XML) })) }
+    out.push("</c:title>")
+    .Some(out)
+}
+
+/// The text stored next to a name or in a label.
+fn Chart.own_text(c: Chart, node: u64) -> Option<str> {
+    let r = sheet_older.ByteReader.new(c.data(c.child(node, SERIES_TEXT)))
+    r.skip(2)?
+    let count = r.u8()?.to_u64()
+    let text = c.globals.letters.read(mut r, count)?
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+fn text_cache(formula: str, text: str) -> str {
+    "<c:f>${escaped(formula)}</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>${escaped(text)}</c:v></c:pt></c:strCache>"
+}
+
+/// How text is turned, as attributes.
+fn turn_text(rotation: Option<u16>) -> str {
+    let own = (rotation ?? 0).to_i32()
+    if own == 255 { return " rot=\"0\" vert=\"wordArtVert\"" }
+    if own == 0 || own > 180 { return "" }
+    let degrees = if own <= 90 { -own } else { own - 90 }
+    " rot=\"${degrees * 60000}\" vert=\"horz\""
+}

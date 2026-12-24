@@ -1,0 +1,339 @@
+/// The cells of a sheet in an .xls.
+namespace sheet_xls
+
+/// What the number of a cell is.
+@derive(Copy, Eq)
+enum ValueKind {
+    Empty,
+    /// The bits of a number.
+    Number,
+    /// A place in the texts of the workbook.
+    Shared,
+    /// A place in the texts of the sheet.
+    Text,
+    /// A place in the texts of the sheet that have looks of their own.
+    Rich,
+    Bool,
+    /// The code of an error.
+    Error,
+    /// A formula, by its place.
+    Formula,
+}
+
+/// The value of a cell or of a formula.
+@derive(Copy)
+struct Value { kind: ValueKind = .Empty, bits: u64 = 0 }
+
+/// A cell with its row in the upper half of the place. There are millions of them, so they are small.
+@derive(Copy)
+struct Cell { place: u32, look: u16, kind: ValueKind, bits: u64 }
+
+/// The tokens of a formula in the stream, with the end of what belongs to them, and its result.
+@derive(Copy)
+struct FormulaCell { at: u64, size: u16, end: u64, result: Value }
+
+/// A row's look, with the number of its old format.
+@derive(Copy)
+struct RowEntry { look: sheet_older.RowLook, format: Option<u16> }
+
+struct SheetCells {
+    cells: Vec<Cell> = []
+    formulas: Vec<FormulaCell> = []
+    texts: Vec<str> = []
+    rich: Vec<sheet_older.Element> = []
+    common: sheet_older.Commons = sheet_older.Commons.new()
+    rows: std.BTreeMap<u16, RowEntry> = std.BTreeMap.new()
+    /// The cell with the formula that the records after it belong to.
+    last: Option<sheet_older.CellAt> = .None
+    /// Whether each cell comes after the one before it.
+    is_sorted: bool = true
+    is_cut: bool = false
+}
+
+/// The start of a cell: where it is and what it looks like.
+@derive(Copy)
+struct CellStart { row: u16, col: u16, look: u16 }
+
+fn read_start(mut r: sheet_older.ByteReader) -> Option<CellStart> {
+    let row = r.u16()?
+    let col = r.u16()?
+    .Some(CellStart { row, col, look: r.u16()? })
+}
+
+fn CellStart.at(s: CellStart) -> sheet_older.CellAt { sheet_older.CellAt { row: s.row.to_u32(), col: s.col.to_u32() } }
+
+fn number_of(value: f64) -> Value { Value { kind: .Number, bits: std.f64.to_bits(value) } }
+
+fn error_or_bool(value: u8, is_error: bool) -> Value { Value { kind: if is_error { .Error } else { .Bool }, bits: value.to_u64() } }
+
+/// Adds a cell. `left` is how many more the workbook may have.
+fn SheetCells.add(mut s: SheetCells, start: CellStart, value: Value, mut left: u64) {
+    if left == 0 {
+        s.is_cut = true
+        return
+    }
+    left -= 1
+    let place = start.row.to_u32() << 16 | start.col.to_u32()
+    if s.is_sorted && !s.cells.is_empty() && s.cells[s.cells.len() - 1].place > place { s.is_sorted = false }
+    s.cells.push(Cell { place, look: start.look, kind: value.kind, bits: value.bits })
+}
+
+fn SheetCells.add_text(mut s: SheetCells, move text: str) -> Value {
+    s.texts.push(text)
+    Value { kind: .Text, bits: s.texts.len() - 1 }
+}
+
+/// Whether records of this kind are about cells and rows.
+fn is_about_cells(kind: u16) -> bool {
+    match kind {
+        0x0006 | 0x00BD | 0x00BE | 0x00D6 | 0x00FD | 0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0207 | 0x0208 | 0x0221 | 0x0236 | 0x027E | 0x04BC => true
+        _ => false
+    }
+}
+
+/// Reads a record that is about cells. `left` is how many more the workbook may have.
+fn SheetCells.read(mut s: SheetCells, record: Record, mut globals: Globals, mut left: u64) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x0203 => {
+            let start = read_start(mut r)?
+            s.add(start, number_of(r.f64()?), mut left)
+        }
+        0x027E => {
+            let start = read_start(mut r)?
+            s.add(start, number_of(sheet_older.packed_number(r.u32()?)), mut left)
+        }
+        0x00BD | 0x00BE => {
+            let row = r.u16()?
+            let col = r.u16()?
+            // The last column follows the cells.
+            let size: u64 = if record.kind == 0x00BD { 6 } else { 2 }
+            let count = if r.left() < 2 { 0 } else { (r.left() - 2) / size }
+            for _ in 0..count {
+                let start = CellStart { row, col, look: r.u16()? }
+                s.add(start, if size == 6 { number_of(sheet_older.packed_number(r.u32()?)) } else { Value {} }, mut left)
+                if col == 0xFFFF { break }
+                col += 1
+            }
+        }
+        0x00FD => {
+            let start = read_start(mut r)?
+            let number = r.u32()?.to_u64()
+            s.add(start, if number < globals.string_count { Value { kind: .Shared, bits: number } } else { Value {} }, mut left)
+        }
+        0x0201 => s.add(read_start(mut r)?, Value {}, mut left)
+        FORMULA => s.read_formula(record, mut left)?
+        0x0208 => s.read_row(mut r)?
+        0x0204 | 0x00D6 => {
+            let start = read_start(mut r)?
+            let value = s.read_text(record.kind == 0x00D6, mut r, mut globals)?
+            s.add(start, value, mut left)
+        }
+        0x0205 => {
+            let start = read_start(mut r)?
+            let value = r.u8()?
+            s.add(start, error_or_bool(value, r.u8()? != 0), mut left)
+        }
+        0x0207 => {
+            let text = read_result(record, globals.letters)?
+            if s.formulas.is_empty() { return .None }
+            s.formulas[s.formulas.len() - 1].result = s.add_text(text)
+        }
+        0x04BC => {
+            let area = read_small_area(mut r)?
+            r.skip(2)?
+            let tokens = read_tokens(mut r)?
+            s.common.add_shared(s.last?, area, tokens)
+        }
+        0x0221 => {
+            let area = read_small_area(mut r)?
+            r.skip(6)?
+            s.common.add_array(area, read_tokens(mut r)?)
+        }
+        0x0236 => {
+            let area = read_small_area(mut r)?
+            let flags = r.u16()? >> 2
+            let first = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
+            let second = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
+            s.common.add_table(sheet_older.WhatIf { area, first, second, flags })
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+fn SheetCells.read_row(mut s: SheetCells, mut r: sheet_older.ByteReader) -> Option<()> {
+    let row = r.u16()?
+    r.skip(4)?
+    let height = r.u16()?
+    r.skip(4)?
+    let flags = r.u16()?.to_u32()
+    let more = r.u16()?
+    let look = sheet_older.RowLook {
+        has_own_height: has_bit(flags, 6)
+        is_hidden: has_bit(flags, 5)
+        level: (flags & 7).to_u8()
+        is_collapsed: has_bit(flags, 4)
+        is_thick_top: more >> 12 & 1 != 0
+        is_thick_bottom: more >> 13 & 1 != 0
+    }
+    if height & 0x8000 == 0 { look.height = .Some(height.to_f64() / 20.0) }
+    s.rows.insert(row, RowEntry { look, format: if has_bit(flags, 7) { .Some(more & 0xFFF) } else { .None } })
+    .Some(())
+}
+
+/// Text of the cell's own, plain or with other looks for some characters.
+fn SheetCells.read_text(mut s: SheetCells, is_rich: bool, mut r: sheet_older.ByteReader, mut globals: Globals) -> Option<Value> {
+    let count = r.len16()?
+    let text = globals.letters.read(mut r, count)?
+    if !is_rich { return .Some(s.add_text(text)) }
+    let fonts: Vec<FontStart> = []
+    let is_old = globals.letters.is_old()
+    for _ in 0..text_length(mut r, globals.letters)? {
+        if is_old {
+            let at = r.u8()?.to_u64()
+            fonts.push(FontStart { at, font: r.u8()?.to_u16() })
+        } else {
+            let at = r.len16()?
+            fonts.push(FontStart { at, font: r.u16()? })
+        }
+    }
+    match globals.rich("is", text, fonts, .None) {
+        .Plain(own) => .Some(s.add_text(own))
+        .Parts(item) => {
+            s.rich.push(item)
+            .Some(Value { kind: .Rich, bits: s.rich.len() - 1 })
+        }
+    }
+}
+
+/// The text that is the result of a formula.
+fn read_result(record: Record, letters: Letters) -> Option<str> {
+    if letters.is_old() {
+        let r = record.reader()
+        let count = r.len16()?
+        return letters.read(mut r, count)
+    }
+    let j = Joined.new(record)
+    let count = j.u16()?.to_u64()
+    let is_wide = j.u8()? & 1 != 0
+    j.text(count, is_wide)
+}
+
+fn read_tokens(mut r: sheet_older.ByteReader) -> Option<sheet_older.Tokens> {
+    let size = r.len16()?
+    let all = r.rest()
+    if size > all.len { return .None }
+    .Some(sheet_older.Tokens { tokens: all[..size], extra: all[size..] })
+}
+
+fn SheetCells.read_formula(mut s: SheetCells, record: Record, mut left: u64) -> Option<()> {
+    let r = record.reader()
+    let start = read_start(mut r)?
+    let raw = record.data[r.at..std.num.min(r.at + 8, record.data.len)]
+    r.skip(14)?
+    let result = Value {}
+    if raw[6] == 0xFF && raw[7] == 0xFF {
+        match raw[0] {
+            0 => { result = s.add_text("") }
+            1 => { result = error_or_bool(raw[2], false) }
+            2 => { result = error_or_bool(raw[2], true) }
+            _ => {}
+        }
+    } else {
+        result = Value { kind: .Number, bits: std.bytes.load_u64_le(raw, 0) }
+    }
+    let first = record.place + 4
+    let formula = FormulaCell { at: first, size: 0, end: first, result }
+    // The number of a formula that is too damaged to read is kept.
+    if r.u16() is .Some(size) && size.to_u64() <= r.left() {
+        formula = FormulaCell { at: first + r.at, size, end: first + record.data.len, result }
+    }
+    s.last = .Some(start.at())
+    if left > 0 { s.formulas.push(formula) }
+    if s.formulas.is_empty() { return .None }
+    s.add(start, Value { kind: .Formula, bits: s.formulas.len() - 1 }, mut left)
+    .Some(())
+}
+
+/// Puts the cells in order. Of several for one place, the first stays the first.
+fn SheetCells.sort(mut s: SheetCells) {
+    if s.is_sorted { return }
+    s.cells.sort_by() { (a: Cell, b: Cell) -> Ordering => a.place.cmp(b.place) }
+    s.is_sorted = true
+}
+
+/// What the cells are written with: the bytes of the file, the new number of each cell format, and the bytes that the sheet may
+/// have.
+@derive(Copy)
+struct CellSource { stream: [u8], looks: [u32], version: sheet_older.Version, most: u64 }
+
+fn CellSource.look(c: CellSource, old: u16) -> u32 { if old.to_u64() < c.looks.len { c.looks[old.to_u64()] } else { 0 } }
+
+/// Writes the cells into the new sheet.
+fn SheetCells.write(
+    mut s: SheetCells, source: CellSource, names: sheet_older.NameLinks, progress: office_files.Progress, mut out: sheet_older.Cells,
+) fails { sheet_older.Error, office_files.Error } {
+    s.sort()
+    let rows: Vec<RowNumber> = []
+    s.rows.for_each() { number, entry => rows.push(RowNumber { number: number.to_u32(), entry }) }
+    let next: u64 = 0
+    let row: u32 = 0xFFFFFFFF
+    for i in 0..s.cells.len() {
+        if i % RECORDS_PER_LOOK == 0 {
+            progress.add(0)?
+            if out.size() > source.most { fail error(TOO_LARGE) }
+        }
+        let cell = s.cells[i]
+        if cell.place >> 16 != row {
+            row = cell.place >> 16
+            while next < rows.len() && rows[next].number < row {
+                rows[next].write(source, mut out)
+                next += 1
+            }
+            if next < rows.len() && rows[next].number == row {
+                rows[next].write(source, mut out)
+                next += 1
+            } else {
+                out.row(row, sheet_older.RowLook {})
+            }
+        }
+        let col = cell.place & 0xFFFF
+        let value = Value { kind: cell.kind, bits: cell.bits }
+        let formula: Option<sheet_older.Formula> = .None
+        if cell.kind == .Formula {
+            let own = s.formulas[cell.bits]
+            value = own.result
+            let middle = own.at + own.size.to_u64()
+            let tokens = sheet_older.Tokens { tokens: source.stream[own.at..middle], extra: source.stream[middle..own.end] }
+            formula = s.common.written(names, source.version, sheet_older.CellAt { row, col }, tokens)
+        }
+        out.cell(col, source.look(cell.look), s.content(value), formula)
+    }
+    while next < rows.len() {
+        rows[next].write(source, mut out)
+        next += 1
+    }
+    if out.size() > source.most { fail error(TOO_LARGE) }
+}
+
+@derive(Copy)
+struct RowNumber { number: u32, entry: RowEntry }
+
+fn RowNumber.write(r: RowNumber, source: CellSource, mut out: sheet_older.Cells) {
+    let look = r.entry.look
+    if r.entry.format is .Some(old) { look.style = .Some(source.look(old)) }
+    out.row(r.number, look)
+}
+
+fn SheetCells.content(s: SheetCells, value: Value) -> sheet_older.Content {
+    match value.kind {
+        .Empty | .Formula => .Empty
+        .Number => .Number(std.f64.from_bits(value.bits))
+        .Shared => .Shared(value.bits.to_u32())
+        .Text => .Text(s.texts[value.bits].clone())
+        .Rich => .Rich(s.rich[value.bits].clone())
+        .Bool => .Bool(value.bits != 0)
+        .Error => .Error(sheet_older.error_name(value.bits.to_u8()))
+    }
+}

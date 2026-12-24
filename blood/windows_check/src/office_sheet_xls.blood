@@ -1,4 +1,7 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_xls`, so that they are compiled.
-fn check_sheet_xls() {}
+fn check_sheet_xls() {
+    let made = sheet_xls.convert_xls(b"\xD0\xCF", true, office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
+    let _ = made
+}

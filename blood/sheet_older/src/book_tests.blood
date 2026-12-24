@@ -139,3 +139,15 @@ test "links lead to addresses and files" {
 test "elements with nothing inside have one tag" {
     assert without_empty_pairs("<a x=\"></a>\"><b></b><c/><d>e</d><f> </f><g><h></h></g></a>") == "<a x=\"></a>\"><b/><c/><d>e</d><f> </f><g><h/></g></a>"
 }
+
+test "readers in other packages start with nothing" {
+    // The fields of these are private in part, so only their `new` can make them elsewhere.
+    let links = NameLinks.new()
+    assert links.books.is_empty() && !links.is_cut && NameLinks.sheet(links, 0).is_none()
+    let connections = Connections.new()
+    assert connections.add("chart", "xl/charts/chart1.xml") == "rId1"
+    let commons = Commons.new()
+    let cell = CellAt { row: 2, col: 1 }
+    commons.add_shared(cell, sheet_model.Area.cell(2, 1), Tokens { tokens: [0x1Eu8, 7, 0], extra: [] })
+    assert commons.written(links, .Xls, cell, Tokens { tokens: [1u8, 2, 0, 1, 0], extra: [] }).is_some() && commons.unread == 0
+}

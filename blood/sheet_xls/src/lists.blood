@@ -1,0 +1,349 @@
+/// Filters, sorting, and tables of an .xls.
+namespace sheet_xls
+
+/// Columns with a filter that are kept for one sheet. It has at most 256.
+const MAX_FILTERS: u64 = 1024
+
+struct RawTable {
+    table: sheet_older.Table
+    has_filter: bool
+    columns: Vec<sheet_older.FilterColumn> = []
+    sorting: sheet_older.Sorting = sheet_older.Sorting {}
+}
+
+/// What the sorting that is read is for: a kind, and the number of a table.
+@derive(Copy)
+struct Sorted { kind: u16, id: u32 }
+
+struct ListReader {
+    /// Whether the sheet has buttons for filters.
+    has_filter: bool = false
+    columns: Vec<sheet_older.FilterColumn> = []
+    tables: Vec<RawTable> = []
+    /// The first table with each number.
+    known: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    sorting: sheet_older.Sorting = sheet_older.Sorting {}
+    sorted: Option<Sorted> = .None
+}
+
+enum Operand {
+    None,
+    Value(str),
+    /// Text that comes after both comparisons, with its length.
+    Later(u64),
+    Blanks,
+    Others,
+}
+
+struct RawTest { operand: Operand, operator: u8 }
+
+fn read_test(mut r: sheet_older.ByteReader) -> Option<RawTest> {
+    let kind = r.u8()?
+    let operator = r.u8()?
+    let own = sheet_older.ByteReader.new(r.take(8)?)
+    let operand: Operand = match kind {
+        2 => .Value(sheet_older.number_text(sheet_older.packed_number(own.u32()?)))
+        4 => .Value(sheet_older.number_text(own.f64()?))
+        6 => {
+            own.skip(4)?
+            .Later(own.u8()?.to_u64())
+        }
+        8 => {
+            let code = own.u8()?
+            .Value(if own.u8()? != 0 { sheet_older.error_name(code) } else if code == 0 { "FALSE" } else { "TRUE" })
+        }
+        0x0C => .Blanks
+        0x0E => .Others
+        _ => .None
+    }
+    .Some(RawTest { operand, operator })
+}
+
+/// Reads a filter of one or two comparisons, which is all that Excel 2003 has.
+fn read_filter(mut r: sheet_older.ByteReader, letters: Letters) -> Option<sheet_older.FilterColumn> {
+    let index = r.u16()?.to_u32()
+    let flags = r.u16()?
+    let tests: Vec<RawTest> = [read_test(mut r)?, read_test(mut r)?]
+    if flags >> 4 & 1 != 0 {
+        return .Some(sheet_older.FilterColumn { index, filter: .Some(.Top { is_top: flags >> 5 & 1 != 0, is_percent: flags >> 6 & 1 != 0, count: flags >> 7 }) })
+    }
+    let found: Vec<sheet_older.FilterTest> = []
+    for i in 0..tests.len() {
+        match tests[i].operand {
+            .None => {}
+            .Value(value) => found.push(sheet_older.FilterTest { operator: tests[i].operator, value: value.clone() })
+            .Later(count) => found.push(sheet_older.FilterTest { operator: tests[i].operator, value: letters.read(mut r, count)? })
+            .Blanks => found.push(sheet_older.FilterTest { operator: 2, value: "" })
+            .Others => found.push(sheet_older.FilterTest { operator: 5, value: " " })
+        }
+    }
+    if found.is_empty() { return .Some(sheet_older.FilterColumn { index }) }
+    if found.len() == 1 && found[0].operator == 2 && found[0].value.is_empty() {
+        return .Some(sheet_older.FilterColumn { index, filter: .Some(.Values { blanks: true, texts: [], dates: [] }) })
+    }
+    .Some(sheet_older.FilterColumn { index, filter: .Some(.Tests { joins: flags & 3 == 0, tests: found }) })
+}
+
+fn ListReader.read(mut s: ListReader, record: Record, globals: Globals) -> Option<()> {
+    match record.kind {
+        0x9D => { s.has_filter = true }
+        0x9E => {
+            s.has_filter = true
+            let r = record.reader()
+            if s.columns.len() < MAX_FILTERS { s.columns.push(read_filter(mut r, globals.letters)?) }
+        }
+        0x872 | 0x878 => s.read_table(record, globals)?
+        0x877 => s.read_table_more(record)?
+        0x87E => s.read_newer_filter(record, globals.looks)?
+        0x87F => s.read_sort_key(record)?
+        0x895 => {
+            let r = record.newer()
+            let flags = r.u16()?
+            let area = read_wide_area(mut r)?
+            r.skip(4)?
+            let sorted = Sorted { kind: flags >> 3 & 7, id: r.u32()? }
+            s.sorted = .Some(sorted)
+            s.set_sorting(sorted, sheet_older.Sorting { area: .Some(area), by_column: flags & 1 != 0, minds_case: flags & 2 != 0 })?
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// The table that a sorting is for. None within for that of the sheet itself.
+fn ListReader.sorted_table(s: ListReader, sorted: Sorted) -> Option<Option<u64>> {
+    if sorted.kind != 1 && sorted.kind != 3 { return .Some(.None) }
+    .Some(.Some(s.known.get_cloned(sorted.id)?))
+}
+
+fn ListReader.set_sorting(mut s: ListReader, sorted: Sorted, move sorting: sheet_older.Sorting) -> Option<()> {
+    if s.sorted_table(sorted)? is .Some(at) { s.tables[at].sorting = sorting } else { s.sorting = sorting }
+    .Some(())
+}
+
+fn ListReader.read_sort_key(mut s: ListReader, record: Record) -> Option<()> {
+    let r = record.newer()
+    let sorted = s.sorted?
+    let flags = r.u16()?
+    // Colors and icons are left out.
+    if flags >> 1 & 15 != 0 { return .None }
+    let area = read_wide_area(mut r)?
+    r.skip(8)?
+    let count = r.len32()?
+    let list: Option<str> = if count > 0 { .Some(r.text(count)?) } else { .None }
+    let key = sheet_older.SortKey { area, is_descending: flags & 1 != 0, list }
+    if s.sorted_table(sorted)? is .Some(at) { s.tables[at].sorting.keys.push(key) } else { s.sorting.keys.push(key) }
+    .Some(())
+}
+
+fn ListReader.read_newer_filter(mut s: ListReader, record: Record, looks: RawLooks) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    let index = r.u16()?.to_u32()
+    let hides_button = r.u32()? != 0
+    let kind = r.u32()?
+    let changing = r.u32()?
+    let values = r.u32()?
+    let dates = r.u32()?
+    r.skip(6)?
+    let id = r.u32()?
+    r.skip(16)?
+    let filter: Option<sheet_older.Filter> = .None
+    if kind == 1 || kind == 2 {
+        let change = read_old_change(mut r, looks)?
+        let _ = extend_change(mut r, mut change)
+        filter = .Some(.Look { change, of: if kind == 1 { .Fill } else { .Font } })
+    } else if kind == 3 {
+        let set = r.u32()?
+        let icon = r.u32()?
+        filter = .Some(.Icon { set, icon: if icon == 0xFFFFFFFF { .None } else { .Some(icon) } })
+    } else if changing != 0 {
+        filter = .Some(.Changing(changing))
+    } else if values != 0 || dates != 0 {
+        filter = .Some(read_values(mut r, values, dates)?)
+    }
+    let column = sheet_older.FilterColumn { index, hides_button, filter }
+    if id == 0 || id == 0xFFFFFFFF {
+        s.has_filter = true
+        replace_column(mut s.columns, column)
+    } else {
+        replace_column(mut s.tables[s.known.get_cloned(id)?].columns, column)
+    }
+    .Some(())
+}
+
+/// Adds a column in place of an older one, which has less to say.
+fn replace_column(mut columns: Vec<sheet_older.FilterColumn>, move column: sheet_older.FilterColumn) {
+    for i in 0..columns.len() {
+        if columns[i].index != column.index { continue }
+        let old = columns.remove(i) catch { NotFound { .. } => return }
+        if column.filter.is_none() { column.filter = std.mem.take(mut old.filter) }
+        break
+    }
+    if columns.len() < MAX_FILTERS { columns.push(column) }
+}
+
+fn ListReader.read_table(mut s: ListReader, record: Record, globals: Globals) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    r.skip(7)?
+    let count = r.u16()?
+    r.skip(6)?
+    let area: Option<sheet_model.Area> = .None
+    for i in 0..count {
+        let .Some(own) = read_area(mut r) else { break }
+        if i == 0 { area = .Some(own) }
+    }
+    let source = r.u32()?
+    let id = r.u32()?
+    let has_header = r.u32()? != 0
+    let has_totals = r.u32()? != 0
+    r.skip(12)?
+    let flags = r.u32()?
+    r.skip(12 + 4 + 16)?
+    // A single cell that is connected to an XML file.
+    if has_bit(flags, 9) { return .Some(()) }
+    let name = r.long_text()?
+    let columns = std.num.min(r.u16()?, 256)
+    if has_bit(flags, 14) { let _ = r.long_text()? }
+    if has_bit(flags, 20) { let _ = r.long_text()? }
+    let own = RawTable { table: sheet_older.Table { name, area: area?, has_header, has_totals }, has_filter: has_bit(flags, 1) }
+    for index in 0..columns { read_column(mut r, mut own, index.to_u32(), source, globals)? }
+    if !s.known.contains(id) {
+        s.known.insert(id, s.tables.len())
+        s.tables.push(own)
+    }
+    .Some(())
+}
+
+fn ListReader.read_table_more(mut s: ListReader, record: Record) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    let kind = r.u16()?
+    let at = s.known.get_cloned(r.u32()?)?
+    if kind == 1 {
+        let flags = r.u16()?.to_u32()
+        for bit in 0..4u32 { s.tables[at].table.parts[bit.to_u64()] = has_bit(flags, bit) }
+        s.tables[at].table.style = unless_empty(r.long_text()?)
+    } else if kind == 2 {
+        let name = r.long_text()?
+        if !name.is_empty() { s.tables[at].table.name = name }
+        s.tables[at].table.comment = unless_empty(r.long_text() ?? "")
+    }
+    .Some(())
+}
+
+fn unless_empty(move text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text) } }
+
+/// The filter of the sheet itself, and its tables.
+struct Lists { filter: Option<sheet_older.Element>, tables: Vec<sheet_older.Table> }
+
+/// Finishes the lists. `area` is where the filter of the sheet is.
+fn ListReader.build(mut s: ListReader, area: Option<sheet_model.Area>, mut looks: sheet_older.Looks) -> Lists {
+    let sorting = s.sorting.element()
+    let filter: Option<sheet_older.Element> = if s.has_filter && area is .Some(own) { .Some(sheet_older.auto_filter(own, std.mem.take(mut s.columns), sorting, mut looks)) } else { sorting }
+    let tables: Vec<sheet_older.Table> = []
+    for i in 0..s.tables.len() {
+        let table = s.tables[i].table.clone()
+        if s.tables[i].has_filter && table.has_header {
+            let own = table.area
+            if table.has_totals && own.rows() > 1 { own.bottom -= 1 }
+            table.filter = .Some(sheet_older.auto_filter(own, std.mem.take(mut s.tables[i].columns), .None, mut looks))
+        }
+        table.sorting = s.tables[i].sorting.element()
+        tables.push(table)
+    }
+    Lists { filter, tables }
+}
+
+fn read_wide_area(mut r: sheet_older.ByteReader) -> Option<sheet_model.Area> {
+    let top = r.u32()?
+    let bottom = r.u32()?
+    let left = r.u32()?
+    let right = r.u32()?
+    if top > bottom || left > right || bottom > 0xFFFF || right > 0xFF { return .None }
+    .Some(sheet_model.Area.new(top, left, bottom, right))
+}
+
+fn read_values(mut r: sheet_older.ByteReader, values: u32, dates: u32) -> Option<sheet_older.Filter> {
+    let texts: Vec<str> = []
+    let blanks = false
+    for _ in 0..values {
+        let own = read_test(mut r)?
+        match own.operand {
+            .Value(value) => texts.push(value.clone())
+            .Later(count) => texts.push(r.text(count)?)
+            .Blanks => { blanks = true }
+            _ => {}
+        }
+    }
+    let groups: Vec<sheet_older.DateGroup> = []
+    for _ in 0..dates {
+        let year = r.u16()?
+        let month = r.u16()?
+        let day = (r.u32()? & 0xFFFF).to_u16()
+        let parts: [u16; 6] = [year, month, day, r.u16()?, r.u16()?, r.u16()?]
+        r.skip(6)?
+        groups.push(sheet_older.DateGroup { parts, count: r.u32()?.to_u64() + 1 })
+    }
+    .Some(.Values { blanks, texts, dates: groups })
+}
+
+fn read_column(mut r: sheet_older.ByteReader, mut own: RawTable, index: u32, source: u32, globals: Globals) -> Option<()> {
+    r.skip(12)?
+    let total = r.u32()?
+    let total_look = r.len32()?
+    r.skip(4)?
+    let flags = r.u32()?
+    let new_look = r.len32()?
+    r.skip(4)?
+    let name = r.long_text()?
+    // Since Excel 2007 the caption is only written when the name is from a data source.
+    let caption = r.long_text()?
+    r.skip(total_look)?
+    r.skip(new_look)?
+    if has_bit(flags, 0) {
+        let size = r.len32()?
+        r.skip(2)?
+        let filter = sheet_older.ByteReader.new(r.take(size)?)
+        if read_filter(mut filter, globals.letters) is .Some(column) {
+            column.index = index
+            column.hides_button = has_bit(flags, 1)
+            own.columns.push(column)
+        }
+    }
+    // Where the values are in an XML file.
+    if has_bit(flags, 2) {
+        for _ in 0..r.u16()? {
+            r.skip(8)?
+            let _ = r.long_text()?
+        }
+    }
+    if has_bit(flags, 3) {
+        let size = r.len16()?
+        r.skip(size)?
+    }
+    let total_formula: Option<str> = .None
+    if has_bit(flags, 7) {
+        let size = r.len16()?
+        total_formula = marked_text(globals, r.take(size)?, sheet_older.CellAt {})
+        if has_bit(flags, 8) { return .None }
+    }
+    let total_text: Option<str> = if has_bit(flags, 10) { .Some(r.long_text()?) } else { .None }
+    // A list on a web server has more that isn't known.
+    if source == 1 { return .None }
+    if source == 3 { r.skip(4)? }
+    if !own.table.has_header {
+        let size = r.len32()?
+        r.skip(size)?
+        if has_bit(flags, 9) { let _ = r.long_text()? }
+    }
+    own.table.columns.push(sheet_older.Column {
+        name: if caption.is_empty() { name } else { caption }
+        // A formula of its own that can't be read stays in the cell.
+        total: if total == 9 && total_formula.is_none() { 0 } else { total }
+        total_text
+        total_formula
+    })
+    .Some(())
+}

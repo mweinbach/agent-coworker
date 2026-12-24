@@ -40,6 +40,8 @@ pub struct Commons {
     pub unread: u64 = 0
 }
 
+pub fn Commons.new() -> Commons { Commons {} }
+
 pub fn Commons.add_shared(mut c: Commons, first: CellAt, area: sheet_model.Area, formula: Tokens) { c.shared.insert(first, Common.new(area, formula)) }
 
 pub fn Commons.add_array(mut c: Commons, area: sheet_model.Area, formula: Tokens) {

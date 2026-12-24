@@ -1,0 +1,193 @@
+/// What an .xls says about the things that lie over its cells: the drawing itself, objects, texts and notes.
+namespace sheet_xls
+
+/// Shapes that one sheet may have.
+const MAX_SHAPES: u64 = 50000
+/// Pieces of text in shapes that may have fonts of their own, for one sheet.
+const MAX_SHAPE_FONTS: u64 = 200000
+/// Bytes that the notes of a sheet may have, with their looks. Many notes can name the same text.
+const MAX_NOTE_BYTES: u64 = 64 << 20
+
+/// The kinds of objects that need something of their own.
+const NOTE: u16 = 0x19
+const CHART: u16 = 5
+const BUTTON: u16 = 7
+const PICTURE_OBJECT: u16 = 8
+
+/// The text of a shape, and the fonts from some characters on.
+struct ShapeText { text: str, fonts: Vec<FontStart> = [], flags: u16, rotation: u16 }
+
+/// A piece of the text with one font.
+struct TextPiece { text: str, font: Option<u16> }
+
+/// The text in pieces that have one font each.
+fn ShapeText.pieces(t: ShapeText) -> Vec<TextPiece> {
+    let units = std.utf16.utf8_to_utf16(t.text)
+    let out: Vec<TextPiece> = []
+    let from: u64 = 0
+    let font: Option<u16> = .None
+    for i in 0..=t.fonts.len() {
+        let at = if i < t.fonts.len() { std.num.clamp(t.fonts[i].at, from, units.len()) } else { units.len() }
+        if from < at { out.push(TextPiece { text: std.utf16.utf16_to_utf8_lossy(units[from..at]), font }) }
+        from = at
+        font = if i < t.fonts.len() { .Some(t.fonts[i].font) } else { .None }
+    }
+    out
+}
+
+/// About how much room the text takes in the new workbook.
+fn ShapeText.cost(t: ShapeText) -> u64 { t.text.len() + t.fonts.len() * 256 }
+
+/// What a shape is to Excel.
+struct Object {
+    /// How much of the drawing comes before it, which tells the shape it belongs to.
+    place: u64
+    kind: u16
+    id: u16
+    flags: u16
+    /// Whether it is a file of another program.
+    is_embedded: bool = false
+    /// Where the formula with the name of its macro starts and ends in the stream.
+    action: Option<(u64, u64)> = .None
+    text: Option<ShapeText> = .None
+    /// Where the records of its chart start.
+    chart: Option<u64> = .None
+}
+
+/// Whether it is a control of a form, which newer workbooks keep in another way.
+fn Object.is_control(o: Object) -> bool { o.kind >= 0x0B && o.kind <= 0x14 }
+
+/// The cell of a note, and the object with its text.
+struct NotePlace { at: sheet_older.CellAt, is_shown: bool, object: u16, author: str }
+
+/// A note from before Excel 97, with its text.
+struct OldNote { at: sheet_older.CellAt, text: str }
+
+struct ShapeReader {
+    /// The drawing, which many records share.
+    bytes: Vec<u8> = []
+    objects: Vec<Object> = []
+    notes: Vec<NotePlace> = []
+    old_notes: Vec<OldNote> = []
+    fonts_left: u64 = MAX_SHAPE_FONTS
+}
+
+fn read_cell(mut r: sheet_older.ByteReader) -> Option<sheet_older.CellAt> {
+    let row = r.u16()?.to_u32()
+    .Some(sheet_older.CellAt { row, col: r.u16()?.to_u32() })
+}
+
+/// Reads a record if it is about shapes and notes.
+fn ShapeReader.read(mut s: ShapeReader, record: Record, letters: Letters) -> Option<()> {
+    match record.kind {
+        0xEC => {
+            s.bytes.push_bytes(record.data)
+            push_pieces(mut s.bytes, record.more)
+        }
+        0x5D => {
+            let object = read_object(record, s.bytes.len())
+            // Long drawings go on after the objects in them.
+            push_pieces(mut s.bytes, record.more)
+            s.objects.push(object?)
+        }
+        0x1B6 => {
+            if s.objects.is_empty() { return .None }
+            let last = s.objects.len() - 1
+            s.objects[last].text = .Some(read_shape_text(record, mut s.fonts_left)?)
+        }
+        0x1C => {
+            if letters.is_old() { return s.read_old_note(record, letters) }
+            let r = record.reader()
+            let at = read_cell(mut r)?
+            let is_shown = r.u16()? & 2 != 0
+            let object = r.u16()?
+            let count = r.len16()?
+            s.notes.push(NotePlace { at, is_shown, object, author: letters.read(mut r, count) ?? "" })
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Before Excel 97, notes had their text in the record and no box of their own.
+fn ShapeReader.read_old_note(mut s: ShapeReader, record: Record, letters: Letters) -> Option<()> {
+    let r = record.reader()
+    let at = read_cell(mut r)?
+    r.skip(2)?
+    let count = r.left()
+    let text = letters.read(mut r, count)?
+    // Long texts go on in a record without a cell.
+    if at.row != 0xFFFF {
+        s.old_notes.push(OldNote { at, text })
+    } else if s.old_notes.is_empty() {
+        return .None
+    } else {
+        let last = s.old_notes.len() - 1
+        s.old_notes[last].text.push(text)
+    }
+    .Some(())
+}
+
+fn ShapeReader.is_empty(s: ShapeReader) -> bool { s.bytes.is_empty() && s.objects.is_empty() && s.notes.is_empty() && s.old_notes.is_empty() }
+
+/// The chart that starts here belongs to the object before it.
+fn ShapeReader.add_chart(mut s: ShapeReader, place: u64) {
+    if s.objects.is_empty() { return }
+    let last = s.objects.len() - 1
+    if s.objects[last].kind == CHART { s.objects[last].chart = .Some(place) }
+}
+
+fn read_object(record: Record, place: u64) -> Option<Object> {
+    let r = record.reader()
+    let out: Option<Object> = .None
+    while r.left() >= 4 {
+        let kind = r.u16()?
+        let size = r.len16()?
+        // Where the part starts in the stream, which is after the header of the record.
+        let start = record.place + 4 + r.at
+        let part = sheet_older.ByteReader.new(r.take(std.num.min(size, r.left()))?)
+        // The rest of a list has no length that can be trusted.
+        if kind == 0 || kind == 0x13 { break }
+        if kind == 0x15 && out.is_none() {
+            let own = part.u16()?
+            let id = part.u16()?
+            out = .Some(Object { place, kind: own, id, flags: part.u16()? })
+        } else if std.mem.take(mut out) is .Some(object) {
+            let changed = object.clone()
+            if kind == 0x04 {
+                let count = part.len16()? & 0x7FFF
+                part.skip(4)?
+                let from = start + part.at
+                let is_there = part.take(count).is_some() && count > 0
+                changed.action = if is_there { .Some((from, from + count)) } else { .None }
+            } else if kind == 0x09 {
+                changed.is_embedded = object.kind == PICTURE_OBJECT
+            }
+            out = .Some(changed)
+        }
+    }
+    out
+}
+
+fn read_shape_text(record: Record, mut fonts_left: u64) -> Option<ShapeText> {
+    let r = record.reader()
+    let flags = r.u16()?
+    let rotation = r.u16()?
+    r.skip(6)?
+    let count = r.u16()?
+    let runs = (r.u16()? / 8).to_u64()
+    let out = ShapeText { text: "", flags, rotation }
+    if count == 0 { return .Some(out) }
+    let more = Joined.after(record)
+    let is_wide = more.u8()? & 1 != 0
+    out.text = more.text(count.to_u64(), is_wide)?
+    if runs > fonts_left { return .Some(out) }
+    fonts_left -= runs
+    for _ in 0..runs {
+        let .Some(at) = more.u16() else { break }
+        let .Some(font) = more.u16() else { break }
+        let _ = more.skip(4)
+        if at < count { out.fonts.push(FontStart { at: at.to_u64(), font }) }
+    }
+    .Some(out)
+}

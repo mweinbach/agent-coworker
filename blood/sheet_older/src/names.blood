@@ -61,6 +61,8 @@ pub struct NameLinks {
     pub tables: std.BTreeMap<u32, TableName> = std.BTreeMap.new()
 }
 
+pub fn NameLinks.new() -> NameLinks { NameLinks {} }
+
 pub fn NameLinks.add(mut links: NameLinks, move source: Source) {
     let index = links.books.len()
     if index >= MAX_BOOKS {

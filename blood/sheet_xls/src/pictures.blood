@@ -1,0 +1,107 @@
+/// The pictures of a workbook, which its sheets share, and how they get into the new one.
+namespace sheet_xls
+
+/// The most that one picture may unpack to, and all of them.
+const MAX_PICTURE: u64 = 64 << 20
+const MAX_ALL_PICTURES: u64 = 1 << 30
+/// Bytes that damaged pictures may unpack to before no more of them are tried.
+const MAX_WASTED: u64 = 8 << 30
+/// Deflate never packs better than this.
+const BEST_PACKING: u64 = 1032
+/// The kind of a picture as older Macs made them, which Office can't show anymore.
+const MAC_PICTURE: u16 = 0xF01C
+
+/// What the drawings of all sheets have in common.
+struct Shelf {
+    /// The pictures by their number, counted from zero.
+    pictures: Vec<Option<slide_older.Record>> = []
+    /// What shapes look like that don't say it.
+    defaults: slide_older.Props = slide_older.Props.new()
+}
+
+fn Shelf.read(file: [u8]) -> Shelf {
+    let .Some(group) = slide_older.record_at(file, 0, file.len) else { return Shelf {} }
+    let shelf = Shelf { pictures: slide_older.pictures_of(file, group, slide_older.Record.empty(0)) }
+    let next = group.first(file)
+    while next is .Some(part) {
+        if part.kind == 0xF00B { shelf.defaults.read(file, part) }
+        next = group.after(file, part)
+    }
+    shelf
+}
+
+/// The pictures that are in the new workbook already, by their place in the drawings.
+struct Store {
+    /// The name of the part. None for pictures that can't be read.
+    known: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new()
+    /// The pattern in two colors that a picture is.
+    patterns: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new()
+    /// Pictures of older Macs that were drawn again.
+    drawn: std.BTreeMap<u64, Vec<u8>> = std.BTreeMap.new()
+    count: u64 = 0
+    left: u64 = MAX_ALL_PICTURES
+    wasted: u64 = 0
+}
+
+/// Reads a picture, as long as the workbook hasn't too many of them.
+fn Store.read(mut s: Store, file: [u8], record: slide_older.Record) -> Option<slide_older.NewPicture> {
+    if s.drawn.remove(record.start) is .Some(bytes) { return .Some(slide_older.NewPicture { extension: "png", kind: "image/png", bytes }) }
+    let most = std.num.min(MAX_PICTURE, s.left)
+    if record.len() > most || s.wasted > MAX_WASTED { return .None }
+    let .Some(picture) = slide_older.read_picture(file, record, most) else {
+        s.wasted += std.num.min(record.len() * BEST_PACKING, MAX_PICTURE)
+        return .None
+    }
+    s.left -= std.num.min(picture.bytes.len(), s.left)
+    .Some(picture)
+}
+
+/// The part with a picture, which is added when it is needed first.
+fn Store.part(mut s: Store, file: [u8], record: slide_older.Record, mut book: sheet_older.Book) -> Option<str> {
+    if s.known.get_cloned(record.start) is .Some(known) { return known.clone() }
+    let part: Option<str> = .None
+    if s.read(file, record) is .Some(picture) {
+        s.count += 1
+        let name = "xl/media/image${s.count}.${picture.extension}"
+        book.add_part(name, picture.kind, picture.bytes)
+        part = .Some(name)
+    }
+    s.known.insert(record.start, part.clone())
+    part
+}
+
+fn Store.pattern(mut s: Store, file: [u8], record: slide_older.Record) -> Option<str> {
+    if s.patterns.get_cloned(record.start) is .Some(known) { return known.clone() }
+    let pattern: Option<str> = .None
+    if s.read(file, record) is .Some(picture) { pattern = slide_older.pattern_of(picture) }
+    s.patterns.insert(record.start, pattern.clone())
+    pattern
+}
+
+/// Forgets the pictures from a place on, where the next sheet has others.
+fn Store.forget_from(mut s: Store, place: u64) {
+    let known: Vec<u64> = []
+    s.known.for_each_range(.Included(place), .Unbounded) { at, _ => known.push(at) }
+    for at in known { let _ = s.known.remove(at) }
+    let patterns: Vec<u64> = []
+    s.patterns.for_each_range(.Included(place), .Unbounded) { at, _ => patterns.push(at) }
+    for at in patterns { let _ = s.patterns.remove(at) }
+}
+
+/// Draws the pictures of older Macs again, as far as `vectors` knows them.
+fn Store.redraw<V: drawing_raster.VectorPictures>(mut s: Store, file: [u8], shelf: Shelf, vectors: V) {
+    for i in 0..shelf.pictures.len() {
+        let .Some(record) = shelf.pictures[i] else { continue }
+        if record.kind != MAC_PICTURE || s.drawn.contains(record.start) { continue }
+        let .Some(old) = s.read(file, record) else { continue }
+        if old.extension == "png" {
+            s.drawn.insert(record.start, old.bytes)
+            continue
+        }
+        let picture = drawing_raster.decode_with(old.bytes, vectors) catch { drawing_raster.Error { .. } => continue }
+        let made = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => continue }
+        if made.len() > s.left { continue }
+        s.left -= made.len()
+        s.drawn.insert(record.start, made)
+    }
+}

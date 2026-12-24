@@ -28,6 +28,8 @@ pub struct Connections {
     priv count: u64 = 0
 }
 
+pub fn Connections.new() -> Connections { Connections {} }
+
 fn Connections.add_one(mut c: Connections, kind: str, target: str, is_external: bool) -> str {
     c.count += 1
     while c.taken.contains("rId${c.count}") { c.count += 1 }

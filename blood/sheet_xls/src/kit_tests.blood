@@ -1,0 +1,197 @@
+/// Puts small .xls files together, record by record, for the tests of this package.
+namespace sheet_xls
+
+/// Bytes that are made up.
+struct Data { bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Data.new() -> Data { Data {} }
+
+fn Data.n8(move d: Data, numbers: [u8]) -> Data {
+    d.bytes.push_bytes(numbers)
+    d
+}
+
+fn Data.n16(move d: Data, numbers: [u16]) -> Data {
+    for i in 0..numbers.len { d.bytes.push_u16_le(numbers[i]) }
+    d
+}
+
+fn Data.n32(move d: Data, numbers: [u32]) -> Data {
+    for i in 0..numbers.len { d.bytes.push_u32_le(numbers[i]) }
+    d
+}
+
+fn Data.real(move d: Data, number: f64) -> Data {
+    d.bytes.push_u64_le(number.to_bits())
+    d
+}
+
+/// Narrow text after the byte that says so.
+fn Data.text(move d: Data, text: str) -> Data {
+    d.bytes.push_byte(0)
+    d.bytes.push_str(text)
+    d
+}
+
+fn Data.short_text(move d: Data, text: str) -> Data { d.n8([text.len().to_u8()]).text(text) }
+
+fn Data.long_text(move d: Data, text: str) -> Data { d.n16([text.len().to_u16()]).text(text) }
+
+fn Data.record(move d: Data, kind: u16) -> Vec<u8> { made_record(kind, d.bytes) }
+
+fn made_record(kind: u16, data: [u8]) -> Vec<u8> {
+    let out = Data.new().n16([kind, data.len.to_u16()]).n8(data)
+    out.bytes.into_vec()
+}
+
+fn joined_bytes(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..parts.len { out.push_bytes(parts[i]) }
+    out
+}
+
+fn made_start(version: u16, kind: u16) -> Vec<u8> { Data.new().n16([version, kind, 0x0DBB, 0x07CC]).n32([0, 0x0600]).record(BEGIN) }
+
+struct TestSheet {
+    name: str = "Data"
+    /// Zero for cells and two for a chart.
+    kind: u8 = 0
+    records: Vec<u8> = []
+}
+
+struct TestBook {
+    version: u16 = 0x600
+    /// Records in front of the list of sheets, and after it.
+    before: Vec<u8> = []
+    after: Vec<u8> = []
+    sheets: Vec<TestSheet> = []
+}
+
+fn listed_sheet(version: u16, place: u64, sheet: TestSheet) -> Vec<u8> {
+    let own = Data.new().n32([place.to_u32()]).n8([0, sheet.kind])
+    if version < 0x600 { return own.n8([sheet.name.len().to_u8()]).n8(std.bytes.of_str(sheet.name)).record(0x85) }
+    own.short_text(sheet.name).record(0x85)
+}
+
+/// The records of the whole workbook.
+fn TestBook.stream(book: TestBook) -> Vec<u8> {
+    let list: u64 = 0
+    for sheet in book.sheets { list += listed_sheet(book.version, 0, sheet).len() }
+    let out = joined_bytes([made_start(book.version, 5), book.before.clone()])
+    let place = out.len() + list + book.after.len() + 4
+    let contents: Vec<u8> = []
+    for sheet in book.sheets {
+        out.push_bytes(listed_sheet(book.version, place + contents.len(), sheet))
+        contents.push_bytes(made_start(book.version, if sheet.kind == 2 { 0x20 } else { 0x10 }))
+        contents.push_bytes(sheet.records)
+        contents.push_bytes(made_record(EOF, []))
+    }
+    out.push_bytes(book.after)
+    out.push_bytes(made_record(EOF, []))
+    out.push_bytes(contents)
+    out
+}
+
+fn TestBook.file(book: TestBook) -> Vec<u8> fails { office_files.Error } { container(if book.version < 0x600 { "Book" } else { "Workbook" }, book.stream())? }
+
+fn container(name: str, stream: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put(name, stream)?
+    file.write()?
+}
+
+/// A workbook with the usual looks and one sheet with these records.
+fn one_sheet(records: [Vec<u8>]) -> TestBook { TestBook { before: usual_formats(), after: own_links(), sheets: [TestSheet { records: joined_bytes(records) }] } }
+
+fn made_font(size: u16, weight: u16, color: u16, name: str) -> Vec<u8> {
+    Data.new().n16([size * 20, 0, color, weight, 0]).n8([0, 2, 0, 0]).short_text(name).record(0x31)
+}
+
+/// A format of cells. The styles come before those of cells.
+fn made_format(kind: u16, font: u16, number: u16) -> Vec<u8> { Data.new().n16([font, number, kind]).n8([0x20, 0, 0, 0xFC]).n32([0, 0]).n16([0x20C0]).record(0xE0) }
+
+fn usual_formats() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..4 { out.push_bytes(made_font(10, 400, 0x7FFF, "Arial")) }
+    out.push_bytes(made_font(14, 700, 10, "Times New Roman"))
+    out.push_bytes(Data.new().n16([164]).long_text("0.0 \"kg\"").record(0x41E))
+    for _ in 0..15 { out.push_bytes(made_format(0xFFF5, 0, 0)) }
+    out.push_bytes(made_format(1, 0, 0))
+    out.push_bytes(made_format(1, 5, 0))
+    out.push_bytes(made_format(1, 0, 164))
+    out
+}
+
+/// The workbook itself among the ones that formulas use, and its only sheet.
+fn own_links() -> Vec<u8> { joined_bytes([Data.new().n16([1, 0x0401]).record(0x1AE), Data.new().n16([1, 0, 0, 0]).record(0x17)]) }
+
+fn number_cell(row: u16, col: u16, number: f64) -> Vec<u8> { Data.new().n16([row, col, 15]).real(number).record(0x203) }
+
+fn label_cell(row: u16, col: u16, text: str) -> Vec<u8> { Data.new().n16([row, col, 15]).long_text(text).record(0x204) }
+
+fn formula_cell(row: u16, col: u16, number: f64, tokens: [u8]) -> Vec<u8> {
+    Data.new().n16([row, col, 15]).real(number).n8([0, 0, 0, 0, 0, 0]).n16([tokens.len.to_u16()]).n8(tokens).record(FORMULA)
+}
+
+/// A piece of a drawing. The low four bits of `head` are its version, and the rest its instance.
+fn piece_of(head: u16, kind: u16, content: [u8]) -> Vec<u8> { Data.new().n16([head, kind]).n32([content.len.to_u32()]).n8(content).bytes.into_vec() }
+
+/// A shape over cells from one corner to the other, each with a column and a row.
+fn made_shape(id: u32, kind: u16, corners: [u16; 4]) -> Vec<u8> {
+    let anchor = Data.new().n16([0, corners[0], 0, corners[1], 0, corners[2], 0, corners[3], 0])
+    piece_of(15, 0xF004, joined_bytes([
+        piece_of(kind << 4 | 2, 0xF00A, Data.new().n32([1024 + id, 0xA00]).bytes), piece_of(0, 0xF010, anchor.bytes), piece_of(0, 0xF011, []),
+    ]))
+}
+
+/// What a shape is to Excel.
+fn made_object(kind: u16, id: u16) -> Vec<u8> { Data.new().n16([0x15, 0x12, kind, id, 0x6011]).n8([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).n32([0]).record(0x5D) }
+
+/// The pieces around the shapes of a drawing, which say that `size` bytes of shapes follow.
+fn drawing_start(size: u64) -> Vec<u8> {
+    let base = piece_of(15, 0xF004, joined_bytes([piece_of(1, 0xF009, Data.new().n32([0, 0, 0, 0]).bytes), piece_of(2, 0xF00A, Data.new().n32([1024, 5]).bytes)]))
+    let head = piece_of(16, 0xF008, Data.new().n32([2, 2048]).bytes)
+    let inner = (base.len() + size).to_u32()
+    joined_bytes([
+        Data.new().n16([15, 0xF002]).n32([head.len().to_u32() + 8 + inner]).bytes.into_vec(), head, Data.new().n16([15, 0xF003]).n32([inner]).bytes.into_vec(), base,
+    ])
+}
+
+/// The text of a shape.
+fn shape_text(text: str) -> Vec<u8> {
+    let count = text.len().to_u16()
+    joined_bytes([
+        Data.new().n16([0x212, 0, 0, 0, 0, count, 16]).n32([0]).record(0x1B6), Data.new().text(text).record(CONTINUE), Data.new().n16([0, 0, 0, 0, count, 0, 0, 0]).record(CONTINUE),
+    ])
+}
+
+/// A note on a cell, whose box has a number.
+fn made_note(row: u16, col: u16, id: u16) -> Vec<u8> { Data.new().n16([row, col, 0, id]).long_text("Ann").n8([0]).record(0x1C) }
+
+/// A record of a chart with others that say more about it.
+fn chart_part(own: Vec<u8>, inner: [Vec<u8>]) -> Vec<u8> { joined_bytes([own.clone(), made_record(LIST_START, []), joined_bytes(inner), made_record(LIST_END, [])]) }
+
+/// How a conversion ends: its message, or "done".
+fn outcome(move file: Vec<u8>) -> str {
+    let made = convert_xls(file, true, office_files.Progress.new()) catch { sheet_older.Error { message } => return message }
+    if made.bytes.len() > 1000 { "done" } else { "too short" }
+}
+
+/// The same for the records of a workbook.
+fn stream_outcome(stream: [u8]) -> str fails { office_files.Error } { outcome(container("Workbook", stream)?) }
+
+fn converted(book: TestBook) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } { convert_xls(book.file()?, true, office_files.Progress.new())? }
+
+fn part_of(made: sheet_older.Converted, name: str) -> str fails { office_files.Error } { office_files.Package.open(made.bytes.clone(), .Sheet)?.text(name)? }
+
+fn first_sheet(made: sheet_older.Converted) -> str fails { office_files.Error } { part_of(made, "xl/worksheets/sheet1.xml")? }
+
+/// The part of a text from `start` until `end`, which are not in it.
+fn between(text: str, start: str, end: str) -> str {
+    let from = text.find(start) catch { std.NotFound { .. } => return "(no $start)" }
+    let to = text.find_from(end, from + start.len()) catch { std.NotFound { .. } => return "(no $end)" }
+    text[from + start.len()..to].clone()
+}
+
+/// How often something is in a text.
+fn count_of(text: str, words: str) -> u64 { text.split(words).len() - 1 }

@@ -1,0 +1,681 @@
+/// The series of a chart, and the groups in which they are drawn.
+namespace sheet_xls
+
+/// Points that get a color of their own, as the slices of a pie do.
+const MAX_COLORED: u64 = 256
+/// The format and the label of a whole series are stored under this number of a point.
+const WHOLE_SERIES: u16 = 0xFFFF
+
+// The values that the chart remembers, by what they are for.
+const VALUES_KIND: u16 = 1
+const CATEGORIES_KIND: u16 = 2
+const BUBBLES_KIND: u16 = 3
+
+@derive(Copy, Eq)
+enum Family { Bar, Line, Pie, Doughnut, Area, Scatter, Bubble, Radar, Surface }
+
+/// Series that are drawn the same way on the same axes.
+@derive(Copy)
+struct SeriesGroup {
+    node: u64
+    /// The record that says how they are drawn.
+    kind: u64
+    /// Which of the two pairs of axes has their values.
+    axes: u64
+    family: Family = .Radar
+    /// Whether it has depth.
+    is_solid: bool = false
+    /// Whether bars lie on their side.
+    is_flat: bool = false
+    stacking: Stacking = .Standard
+}
+
+@derive(Copy, Eq)
+enum Stacking { Standard, Clustered, Stacked, Percent }
+
+fn Stacking.name(stacking: Stacking) -> str {
+    match stacking {
+        .Standard => "standard"
+        .Clustered => "clustered"
+        .Stacked => "stacked"
+        .Percent => "percentStacked"
+    }
+}
+
+/// Where the values of a series are.
+struct ValueSource { id: u8, formula: Option<str> = .None, number: Option<u16> = .None }
+
+/// What a label shows.
+struct ShownParts {
+    key: bool = false
+    value: bool = false
+    category: bool = false
+    series: bool = false
+    percent: bool = false
+    bubble: bool = false
+    separator: str = ""
+}
+
+/// A series while it is written.
+@derive(Copy)
+struct SeriesPlace {
+    index: u64
+    node: u64
+    /// Its own look, and that of its group.
+    own: u64
+    base: u64
+    /// Whether it is drawn as a line.
+    is_line: bool
+    /// Whether each point has a color of its own.
+    is_varied: bool
+}
+
+fn SeriesPlace.usual(place: SeriesPlace, color: u64) -> Usual { if place.is_line { .Line(color) } else { .Filled(color) } }
+
+fn SeriesGroup.has_axes(group: SeriesGroup) -> bool { group.family != .Pie && group.family != .Doughnut }
+
+/// Whether both axes have numbers.
+fn SeriesGroup.has_number_x(group: SeriesGroup) -> bool { group.family == .Scatter || group.family == .Bubble }
+
+/// Whether the series stand one behind the other, on an axis of their own.
+fn SeriesGroup.has_depth(group: SeriesGroup) -> bool {
+    if !group.is_solid { return false }
+    match group.family {
+        .Bar => group.stacking == .Standard
+        .Area => group.stacking == .Standard
+        .Line => group.stacking == .Standard
+        .Surface => true
+        _ => false
+    }
+}
+
+/// The name of the place of a label, where charts of this kind have it.
+fn SeriesGroup.label_place(group: SeriesGroup, code: u16) -> str {
+    let is_bar = group.family == .Bar
+    let is_pie = group.family == .Pie
+    let is_spot = group.family == .Line || group.has_number_x()
+    if group.is_solid && !is_pie { return "" }
+    match code {
+        1 if is_pie || (is_bar && group.stacking == .Clustered) => "outEnd"
+        2 if is_pie || is_bar => "inEnd"
+        3 if is_pie || is_bar || is_spot => "ctr"
+        4 if is_bar => "inBase"
+        5 if is_spot => "t"
+        6 if is_spot => "b"
+        7 if is_spot => "l"
+        8 if is_spot => "r"
+        0 if is_pie => "bestFit"
+        9 if is_pie => "bestFit"
+        _ => ""
+    }
+}
+
+fn SeriesGroup.name(group: SeriesGroup, is_split: bool) -> str {
+    match group.family {
+        .Bar => if group.is_solid { "bar3DChart" } else { "barChart" }
+        .Line => if group.is_solid { "line3DChart" } else { "lineChart" }
+        .Pie => if is_split { "ofPieChart" } else if group.is_solid { "pie3DChart" } else { "pieChart" }
+        .Doughnut => "doughnutChart"
+        .Area => if group.is_solid { "area3DChart" } else { "areaChart" }
+        .Scatter => "scatterChart"
+        .Bubble => "bubbleChart"
+        .Radar => "radarChart"
+        .Surface => if group.is_solid { "surface3DChart" } else { "surfaceChart" }
+    }
+}
+
+/// The two bytes that a node may have at a place, or nothing set.
+fn Chart.flags(c: Chart, node: u64, at: u64) -> u16 { c.u16(node, at) ?? 0 }
+
+/// The record in a group that says how its series are drawn.
+fn Chart.group_kind(c: Chart, node: u64) -> u64 {
+    let at = c.tree.nodes[node].first
+    while at != NOTHING {
+        match c.tree.nodes[at].kind {
+            BARS => return at
+            LINES => return at
+            PIE => return at
+            AREAS => return at
+            SCATTER => return at
+            RADAR => return at
+            RADAR_AREA => return at
+            SURFACE => return at
+            PIE_OF_PIE => return at
+            _ => {}
+        }
+        at = c.tree.nodes[at].next
+    }
+    NOTHING
+}
+
+fn Chart.family(c: Chart, kind: u64) -> Family {
+    match c.tree.nodes[kind].kind {
+        BARS => .Bar
+        LINES => .Line
+        PIE => if c.flags(kind, 2) > 0 { .Doughnut } else { .Pie }
+        PIE_OF_PIE => .Pie
+        AREAS => .Area
+        SCATTER => if c.flags(kind, 4) & 1 != 0 { .Bubble } else { .Scatter }
+        SURFACE => .Surface
+        _ => .Radar
+    }
+}
+
+fn Chart.stacking(c: Chart, group: SeriesGroup) -> Stacking {
+    let is_bar = group.family == .Bar
+    let flags = if is_bar { c.flags(group.kind, 4) >> 1 } else { c.flags(group.kind, 0) }
+    if flags & 2 != 0 { return .Percent }
+    if flags & 1 != 0 { return .Stacked }
+    if is_bar && (!group.is_solid || c.flags(c.child(group.node, VIEW_3D), 12) & 2 != 0) { .Clustered } else { .Standard }
+}
+
+/// All groups, those on the first axes first.
+fn Chart.groups(c: Chart) -> Vec<SeriesGroup> {
+    let out: Vec<SeriesGroup> = []
+    let axes: u64 = 0
+    let around = c.child(c.top, AXES)
+    while around != NOTHING && axes < 2 {
+        let node = c.child(around, GROUP_OF_SERIES)
+        while node != NOTHING {
+            let kind = c.group_kind(node)
+            if kind != NOTHING {
+                let group = SeriesGroup { node, kind, axes, family: c.family(kind), is_solid: c.has(node, VIEW_3D) }
+                group.is_flat = group.family == .Bar && c.flags(kind, 4) & 1 != 0
+                group.stacking = c.stacking(group)
+                out.push(group)
+            }
+            node = c.tree.nodes[node].same
+        }
+        around = c.tree.nodes[around].same
+        axes += 1
+    }
+    out
+}
+
+fn Chart.source(c: Chart, node: u64) -> Option<ValueSource> {
+    let r = sheet_older.ByteReader.new(c.data(node))
+    let id = r.u8()?
+    let kind = r.u8()?
+    let flags = r.u16()?
+    let number = r.u16()?
+    let count = r.len16()?
+    let tokens = r.take(count)?
+    let source = ValueSource { id }
+    if kind == 2 { source.formula = c.formula(tokens) }
+    if flags & 1 != 0 { source.number = .Some(number) }
+    .Some(source)
+}
+
+fn Chart.first_source(c: Chart, node: u64) -> Option<ValueSource> {
+    let at = c.child(node, DATA_SOURCE)
+    while at != NOTHING {
+        if c.source(at) is .Some(source) { return .Some(source.clone()) }
+        at = c.tree.nodes[at].same
+    }
+    .None
+}
+
+/// The first source of a series for one kind of its values.
+fn Chart.source_of(c: Chart, node: u64, id: u8) -> Option<ValueSource> {
+    let at = c.child(node, DATA_SOURCE)
+    while at != NOTHING {
+        // Only a whole source counts.
+        if c.u8(at, 0) == .Some(id) { if c.source(at) is .Some(source) { return .Some(source.clone()) } }
+        at = c.tree.nodes[at].same
+    }
+    .None
+}
+
+/// Everything between the layout and the frame of the plot area.
+fn Chart.write_groups(c: Chart, groups: Vec<SeriesGroup>, mut ink: ChartInk) {
+    for i in 0..groups.len() {
+        if ink.is_full() { return }
+        c.write_group(groups[i], c.by_group.get_cloned(i) ?? [], mut ink)
+    }
+    c.write_axes(groups, mut ink)
+}
+
+fn Chart.write_group(c: Chart, group: SeriesGroup, series: Vec<u64>, mut ink: ChartInk) {
+    let code = c.tree.nodes[group.kind].kind
+    let is_split = code == PIE_OF_PIE
+    let name = group.name(is_split)
+    ink.out.push_str("<c:$name>")
+    match group.family {
+        .Bar => {
+            ink.value("barDir", if group.is_flat { "bar" } else { "col" })
+            ink.value("grouping", group.stacking.name())
+        }
+        .Line => ink.value("grouping", group.stacking.name())
+        .Area => ink.value("grouping", group.stacking.name())
+        .Scatter => ink.value("scatterStyle", "lineMarker")
+        .Radar => ink.value("radarStyle", if code == RADAR_AREA { "filled" } else { "marker" })
+        .Surface => ink.flag("wireframe", c.flags(group.kind, 0) & 1 == 0)
+        .Pie => { if is_split { ink.value("ofPieType", if c.u8(group.kind, 0) == .Some(2) { "bar" } else { "pie" }) } }
+        _ => {}
+    }
+    let is_varied = c.flags(group.node, 16) & 1 != 0
+    if group.family != .Surface { ink.flag("varyColors", is_varied) }
+    is_varied = is_varied && (series.len() == 1 || !group.has_axes())
+    let base = c.child(group.node, DATA_FORMAT)
+    let is_line = !group.is_solid && (group.family == .Line || group.family == .Scatter || code == RADAR)
+    for index in series {
+        if ink.is_full() { return }
+        let node = c.series[index]
+        c.write_series(group, SeriesPlace { index, node, own: c.whole_format(node), base, is_line, is_varied }, mut ink)
+    }
+    c.group_settings(group, is_split, mut ink)
+    if group.has_axes() { ink.out.push_str(axis_numbers(group)) }
+    ink.out.push_str("</c:$name>")
+}
+
+/// The format of a whole series.
+fn Chart.whole_format(c: Chart, node: u64) -> u64 {
+    let at = c.child(node, DATA_FORMAT)
+    while at != NOTHING && c.u16(at, 0) != .Some(WHOLE_SERIES) { at = c.tree.nodes[at].same }
+    at
+}
+
+/// The settings of a group after its series.
+fn Chart.group_settings(c: Chart, group: SeriesGroup, is_split: bool, mut ink: ChartInk) {
+    let kind = group.kind
+    match group.family {
+        .Bar => {
+            ink.value("gapWidth", "${std.num.min(c.flags(kind, 2), 500)}")
+            if group.is_solid {
+                ink.value("gapDepth", "${std.num.min(c.u16(c.child(group.node, VIEW_3D), 10) ?? 150, 500)}")
+            } else {
+                // The old files count the overlap the other way around.
+                let overlap = -std.num.clamp(sheet_older.signed16(c.flags(kind, 0)), -100, 100)
+                if overlap != 0 { ink.value("overlap", "$overlap") }
+                c.group_line(group, 2, "serLines", mut ink)
+            }
+        }
+        .Line => {
+            c.group_line(group, 0, "dropLines", mut ink)
+            if !group.is_solid {
+                c.group_line(group, 1, "hiLowLines", mut ink)
+                c.drop_bars(group, mut ink)
+                ink.flag("marker", true)
+            }
+        }
+        .Area => c.group_line(group, 0, "dropLines", mut ink)
+        .Pie => {
+            if is_split {
+                let _ = c.pie_of_pie(kind, mut ink)
+            } else if !group.is_solid {
+                ink.value("firstSliceAng", "${std.num.min(c.flags(kind, 0), 360)}")
+            }
+        }
+        .Doughnut => {
+            ink.value("firstSliceAng", "${std.num.min(c.flags(kind, 0), 360)}")
+            ink.value("holeSize", "${std.num.clamp(c.flags(kind, 2), 10, 90)}")
+        }
+        .Bubble => {
+            ink.value("bubbleScale", "${std.num.min(c.flags(kind, 0), 300)}")
+            ink.flag("showNegBubbles", c.flags(kind, 4) & 2 != 0)
+            ink.value("sizeRepresents", if c.flags(kind, 2) == 2 { "w" } else { "area" })
+        }
+        _ => {}
+    }
+}
+
+/// A line between the series or down from them.
+fn Chart.group_line(c: Chart, group: SeriesGroup, id: u16, name: str, mut ink: ChartInk) {
+    let at = c.child(group.node, GROUP_LINE)
+    while at != NOTHING {
+        let next = c.tree.nodes[at].next
+        // The last record of a group can't be followed by its look.
+        if next != NOTHING && c.u16(at, 0) == .Some(id) {
+            let look = c.line(if c.tree.nodes[next].kind == LINE_FORMAT { next } else { NOTHING }, .Chart) ?? ""
+            ink.out.push_str("<c:$name><c:spPr>$look</c:spPr></c:$name>")
+            return
+        }
+        at = c.tree.nodes[at].same
+    }
+}
+
+/// The bars between the first and the last line of a stock chart.
+fn Chart.drop_bars(c: Chart, group: SeriesGroup, mut ink: ChartInk) {
+    let up = c.child(group.node, DROP_BAR)
+    let down = c.tree.nodes[up].same
+    if down == NOTHING { return }
+    let first = c.frame_look(up, .Chart, mut ink)
+    let second = c.frame_look(down, .Chart, mut ink)
+    ink.out.push_str("<c:upDownBars><c:gapWidth val=\"${std.num.min(c.u16(up, 0) ?? 150, 500)}\"/><c:upBars>$first</c:upBars><c:downBars>$second</c:downBars></c:upDownBars>")
+}
+
+fn Chart.write_series(c: Chart, group: SeriesGroup, place: SeriesPlace, mut ink: ChartInk) {
+    let index = place.index
+    let node = place.node
+    let order = index
+    if c.u16(place.own, 4) is .Some(own) { order = own.to_u64() }
+    ink.out.push_str("<c:ser><c:idx val=\"$index\"/><c:order val=\"$order\"/>")
+    if c.own_text(node) is .Some(name) {
+        let formula: Option<str> = .None
+        if c.source_of(node, 0) is .Some(source) { formula = source.formula.clone() }
+        if formula is .Some(own) { ink.out.push_str("<c:tx><c:strRef>${text_cache(own, name)}</c:strRef></c:tx>") } else { ink.out.push_str("<c:tx><c:v>${escaped(name)}</c:v></c:tx>") }
+    }
+    let look = c.series_look(place.own, place.base, place.usual(order), mut ink)
+    ink.out.push_str(look)
+    match group.family {
+        .Bar => ink.flag("invertIfNegative", c.flags(c.child_or(place.own, place.base, AREA_FORMAT), 10) & 2 != 0)
+        .Bubble => ink.flag("invertIfNegative", c.flags(c.child_or(place.own, place.base, AREA_FORMAT), 10) & 2 != 0)
+        .Pie => explosion(c.flags(c.child_or(place.own, place.base, PIE_FORMAT), 0), mut ink)
+        .Doughnut => explosion(c.flags(c.child_or(place.own, place.base, PIE_FORMAT), 0), mut ink)
+        _ => { if place.is_line { ink.out.push_str(c.marker(place.own, place.base, order)) } }
+    }
+    if group.family != .Surface {
+        c.write_points(group, place, mut ink)
+        c.write_labels(group, place, mut ink)
+    }
+    let can_trend = !group.is_solid && group.has_axes() && group.family != .Radar && group.family != .Surface
+    if can_trend { c.write_additions(group, index, mut ink) }
+    c.write_values(if group.has_number_x() { "xVal" } else { "cat" }, index, SeriesValues { node, id: 2, kind: CATEGORIES_KIND, count_at: 4 }, mut ink)
+    c.write_values(if group.has_number_x() { "yVal" } else { "val" }, index, SeriesValues { node, id: 1, kind: VALUES_KIND, count_at: 6 }, mut ink)
+    let shape = c.flags(c.child_or(place.own, place.base, SERIES_FORMAT), 0)
+    match group.family {
+        .Bar => { if group.is_solid && c.u16(c.child_or(place.own, place.base, BAR_SHAPE), 0) is .Some(own) { ink.value("shape", bar_shape(own)) } }
+        .Line => { if !group.is_solid { ink.flag("smooth", shape & 1 != 0) } }
+        .Scatter => ink.flag("smooth", shape & 1 != 0)
+        .Bubble => {
+            c.write_values("bubbleSize", index, SeriesValues { node, id: 3, kind: BUBBLES_KIND, count_at: 10 }, mut ink)
+            ink.flag("bubble3D", shape & 2 != 0)
+        }
+        _ => {}
+    }
+    ink.out.push_str("</c:ser>")
+}
+
+/// How far a slice is pulled out.
+fn explosion(share: u16, mut ink: ChartInk) { if share > 0 { ink.value("explosion", "${std.num.min(share, 400)}") } }
+
+/// Points that look different from their series, and all of them when each has a color of its own.
+fn Chart.write_points(c: Chart, group: SeriesGroup, place: SeriesPlace, mut ink: ChartInk) {
+    // The first format of a point counts.
+    let formats: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let at = c.child(place.node, DATA_FORMAT)
+    while at != NOTHING {
+        if c.u16(at, 0) is .Some(point) && point != WHOLE_SERIES && !formats.contains(point.to_u64()) { formats.insert(point.to_u64(), at) }
+        at = c.tree.nodes[at].same
+    }
+    if place.is_varied { for point in 0..std.num.min(c.flags(place.node, 6).to_u64(), MAX_COLORED) { if !formats.contains(point) { formats.insert(point, NOTHING) } } }
+    let base = if place.own == NOTHING { place.base } else { place.own }
+    let series = c.flags(place.own, 4).to_u64()
+    for (point, format) in formats.entries_cloned() {
+        if ink.is_full() { return }
+        let color = if place.is_varied { point } else { series }
+        ink.out.push_str("<c:dPt><c:idx val=\"$point\"/>")
+        if group.family == .Bar || group.family == .Bubble { ink.flag("invertIfNegative", false) }
+        if place.is_line { ink.out.push_str(c.marker(format, base, color)) }
+        ink.flag("bubble3D", false)
+        if !group.has_axes() { explosion(c.flags(c.child(format, PIE_FORMAT), 0), mut ink) }
+        let look = c.series_look(format, base, place.usual(color), mut ink)
+        ink.out.push_str(look)
+        ink.out.push_str("</c:dPt>")
+    }
+}
+
+/// A label of a point: its text, or else what the look of the point says about it.
+@derive(Copy)
+struct PointLabel { text: u64 = NOTHING, flags: u16 = 0 }
+
+fn Chart.write_labels(c: Chart, group: SeriesGroup, place: SeriesPlace, mut ink: ChartInk) {
+    let whole: u64 = NOTHING
+    let points: std.BTreeMap<u16, PointLabel> = std.BTreeMap.new()
+    let texts: Vec<PointText> = c.labels.get_cloned(place.index) ?? []
+    for own in texts {
+        if own.point == WHOLE_SERIES {
+            if whole == NOTHING { whole = own.node }
+        } else if !points.contains(own.point) {
+            points.insert(own.point, PointLabel { text: own.node })
+        }
+    }
+    let simple = c.flags(c.child(if place.own == NOTHING { place.base } else { place.own }, ATTACHED_LABEL), 0)
+    // Points can also have simple labels without any text.
+    let at = c.child(place.node, DATA_FORMAT)
+    while at != NOTHING {
+        let point = c.u16(at, 0) ?? WHOLE_SERIES
+        if point != WHOLE_SERIES && c.u16(c.child(at, ATTACHED_LABEL), 0) is .Some(flags) && flags != simple && !points.contains(point) { points.insert(point, PointLabel { flags }) }
+        at = c.tree.nodes[at].same
+    }
+    if whole == NOTHING && points.is_empty() && simple == 0 { return }
+    ink.out.push_str("<c:dLbls>")
+    for (point, label) in points.entries_cloned() {
+        if ink.is_full() { return }
+        ink.out.push_str("<c:dLbl><c:idx val=\"$point\"/>")
+        if label.text == NOTHING {
+            if label.flags == 0 { ink.flag("delete", true) } else { simple_label(label.flags).write(mut ink) }
+        } else if c.flags(label.text, 24) & 0x40 != 0 {
+            ink.flag("delete", true)
+        } else {
+            let is_automatic = c.flags(label.text, 24) & 0x10 != 0
+            if !is_automatic && c.own_text(label.text) is .Some(own) { ink.out.push_str("<c:tx><c:rich>${c.rich_text(label.text, own)}</c:rich></c:tx>") }
+            c.write_label(group, label.text, mut ink)
+        }
+        ink.out.push_str("</c:dLbl>")
+    }
+    if whole != NOTHING && c.flags(whole, 24) & 0x40 == 0 { c.write_label(group, whole, mut ink) } else { simple_label(simple).write(mut ink) }
+    if !group.has_axes() { ink.flag("showLeaderLines", c.tree.nodes[group.kind].kind == PIE && c.flags(group.kind, 4) & 2 != 0) }
+    ink.out.push_str("</c:dLbls>")
+}
+
+/// The look of a label, its place, and what it shows.
+fn Chart.write_label(c: Chart, group: SeriesGroup, text: u64, mut ink: ChartInk) {
+    if c.first_source(text) is .Some(source) && source.number is .Some(number) && c.globals.looks.number_code(number) is .Some(code) { ink.out.push_str("<c:numFmt formatCode=\"${escaped(code)}\" sourceLinked=\"0\"/>") }
+    let frame = c.child(text, FRAME)
+    if frame != NOTHING {
+        let look = c.frame_look(frame, .Text, mut ink)
+        ink.out.push_str(look)
+    }
+    let font = c.u16(c.child(text, TEXT_FONT), 0)
+    if font.is_some() { ink.out.push_str(c.text_look(TextLook { font, rotation: c.u16(text, 30), xml: c.child(text, TEXT_XML) })) }
+    let place = group.label_place(c.flags(text, 28) & 0xF)
+    if !place.is_empty() { ink.value("dLblPos", place) }
+    let flags = c.flags(text, 24).to_u32()
+    let shown = ShownParts {
+        key: has_bit(flags, 1),
+        value: has_bit(flags, 2),
+        category: has_bit(flags, 14) || has_bit(flags, 11),
+        percent: has_bit(flags, 12) || has_bit(flags, 11),
+        bubble: has_bit(flags, 13),
+    }
+    let data = c.data(c.child(text, LABEL_PARTS))
+    let r = sheet_older.ByteReader.new(data[std.num.min(NEWER_HEADER, data.len)..])
+    if r.u16() is .Some(parts) {
+        shown.series = parts & 1 != 0
+        shown.category = parts & 2 != 0
+        shown.value = parts & 4 != 0
+        shown.percent = parts & 8 != 0
+        shown.bubble = parts & 16 != 0
+        shown.separator = r.long_text() ?? ""
+    }
+    shown.write(mut ink)
+}
+
+fn ShownParts.write(shown: ShownParts, mut ink: ChartInk) {
+    ink.flag("showLegendKey", shown.key)
+    ink.flag("showVal", shown.value)
+    ink.flag("showCatName", shown.category)
+    ink.flag("showSerName", shown.series)
+    ink.flag("showPercent", shown.percent)
+    ink.flag("showBubbleSize", shown.bubble)
+    if !shown.separator.is_empty() { ink.out.push_str("<c:separator>${escaped(shown.separator)}</c:separator>") }
+}
+
+fn simple_label(own: u16) -> ShownParts {
+    let flags = own.to_u32()
+    ShownParts {
+        value: has_bit(flags, 0),
+        category: has_bit(flags, 4) || has_bit(flags, 2),
+        series: has_bit(flags, 6),
+        percent: has_bit(flags, 1) || has_bit(flags, 2),
+        bubble: has_bit(flags, 5),
+    }
+}
+
+/// Which values of a series are meant.
+@derive(Copy)
+struct SeriesValues {
+    node: u64
+    /// The number of their source.
+    id: u8
+    /// What the chart remembers them as.
+    kind: u16
+    /// Where the series says how many there are.
+    count_at: u64
+}
+
+fn Chart.write_values(c: Chart, name: str, series: u64, wanted: SeriesValues, mut ink: ChartInk) { if c.values(series, wanted) is .Some(own) { ink.out.push_str("<c:$name>$own</c:$name>") } }
+
+/// The cells with some values of a series, and what was in them.
+fn Chart.values(c: Chart, series: u64, wanted: SeriesValues) -> Option<str> {
+    let source = c.source_of(wanted.node, wanted.id)?
+    if series > 0xFFFF { return .None }
+    let known: Vec<CachedPoint> = c.tree.values.get_cloned(wanted.kind.to_u32() << 16 | series.to_u32()) ?? []
+    if source.formula.is_none() && known.is_empty() { return .None }
+    let is_text = false
+    if wanted.kind == CATEGORIES_KIND { for point in known { if point.text.is_some() { is_text = true } } }
+    let code = "General"
+    if source.number is .Some(number) && c.globals.looks.number_code(number) is .Some(own) { code = own }
+    let kind = if is_text { "str" } else { "num" }
+    let out = std.bytes.Bytes.new()
+    if source.formula is .Some(formula) { out.push_str("<c:${kind}Ref><c:f>${escaped(formula)}</c:f><c:${kind}Cache>") } else { out.push_str("<c:${kind}Lit>") }
+    if !is_text { out.push_str("<c:formatCode>${escaped(code)}</c:formatCode>") }
+    let count = c.flags(wanted.node, wanted.count_at).to_u64()
+    for point in known { count = std.num.max(count, point.at.to_u64() + 1) }
+    out.push_str("<c:ptCount val=\"$count\"/>")
+    for point in known {
+        if point.text is .Some(text) {
+            if is_text { out.push_str("<c:pt idx=\"${point.at}\"><c:v>${escaped(text)}</c:v></c:pt>") }
+        } else {
+            out.push_str("<c:pt idx=\"${point.at}\"><c:v>${sheet_older.decimal(point.number)}</c:v></c:pt>")
+        }
+    }
+    out.push_str(if source.formula.is_some() { "</c:${kind}Cache></c:${kind}Ref>" } else { "</c:${kind}Lit>" })
+    .Some(out.into_str_lossy())
+}
+
+/// The bars that show how far a value may be off.
+@derive(Copy)
+struct ErrorBar { at: u64 = 0, node: u64 = NOTHING, amount: u8 = 0, has_ends: bool = false, number: f64 = 0.0 }
+
+/// Trendlines and error bars, which are series of their own in the old files.
+fn Chart.write_additions(c: Chart, group: SeriesGroup, index: u64, mut ink: ChartInk) {
+    let own: Vec<u64> = c.by_parent.get_cloned(index) ?? []
+    // The first bar of each side: right, left, up and down.
+    let bars: [ErrorBar; 4] = [ErrorBar {}, ErrorBar {}, ErrorBar {}, ErrorBar {}]
+    for at in own {
+        if ink.is_full() { return }
+        let node = c.series[at]
+        let trend = c.child(node, TREND)
+        if trend != NOTHING {
+            let look = c.series_look(c.child(node, DATA_FORMAT), NOTHING, .Chart, mut ink)
+            ink.out.push_str(trend_line(c.data(trend), look, c.own_text(node)) ?? "")
+        }
+        let bar = c.child(node, ERROR_BAR)
+        if bar == NOTHING { continue }
+        let side = (c.u8(bar, 0) ?? 0).to_u64()
+        if side == 0 || side > 4 || bars[side - 1].node != NOTHING { continue }
+        let data = c.data(bar)
+        if data.len < 12 { continue }
+        bars[side - 1] = ErrorBar { at, node, amount: data[1], has_ends: data[2] != 0, number: std.f64.from_bits(std.bytes.load_u64_le(data, 4)) }
+    }
+    if group.has_number_x() { c.error_bars("x", bars[0], bars[1], mut ink) }
+    c.error_bars("y", bars[2], bars[3], mut ink)
+}
+
+fn Chart.error_bars(c: Chart, direction: str, plus: ErrorBar, minus: ErrorBar, mut ink: ChartInk) {
+    let first = if plus.node == NOTHING { minus } else { plus }
+    if first.node == NOTHING { return }
+    let side = if plus.node == NOTHING { "minus" } else if minus.node == NOTHING { "plus" } else { "both" }
+    let amount = match first.amount {
+        1 => "percentage"
+        3 => "stdDev"
+        4 => "cust"
+        5 => "stdErr"
+        _ => "fixedVal"
+    }
+    ink.out.push_str("<c:errBars><c:errDir val=\"$direction\"/><c:errBarType val=\"$side\"/><c:errValType val=\"$amount\"/>")
+    ink.flag("noEndCap", !first.has_ends)
+    if first.amount == 4 {
+        for (name, bar) in [("plus", plus), ("minus", minus)] { if bar.node != NOTHING { c.write_values(name, bar.at, SeriesValues { node: bar.node, id: 1, kind: VALUES_KIND, count_at: 6 }, mut ink) } }
+    } else if first.number.is_finite() {
+        ink.value("val", sheet_older.decimal(first.number))
+    }
+    let look = c.series_look(c.child(first.node, DATA_FORMAT), NOTHING, .Chart, mut ink)
+    ink.out.push_str(look)
+    ink.out.push_str("</c:errBars>")
+}
+
+fn trend_line(data: [u8], look: str, name: Option<str>) -> Option<str> {
+    let r = sheet_older.ByteReader.new(data)
+    let code = r.u8()?
+    let order = r.u8()?
+    let crossing = r.f64()?
+    let has_equation = r.u8()? != 0
+    let has_fit = r.u8()? != 0
+    let forward = r.f64()?
+    let backward = r.f64()?
+    let kind = match code {
+        0 => if order < 2 { "linear" } else { "poly" }
+        1 => "exp"
+        2 => "log"
+        3 => "power"
+        _ => "movingAvg"
+    }
+    let out = "<c:trendline>"
+    if name is .Some(own) { out.push("<c:name>${escaped(own)}</c:name>") }
+    out.push(look)
+    out.push(chart_value("trendlineType", kind))
+    if kind == "poly" { out.push("<c:order val=\"${std.num.clamp(order, 2, 6)}\"/>") }
+    if kind == "movingAvg" { out.push("<c:period val=\"${std.num.max(order, 2)}\"/>") }
+    if forward.is_finite() && forward > 0.0 { out.push(chart_value("forward", sheet_older.decimal(forward))) }
+    if backward.is_finite() && backward > 0.0 { out.push(chart_value("backward", sheet_older.decimal(backward))) }
+    if crossing.is_finite() && code < 2 { out.push(chart_value("intercept", sheet_older.decimal(crossing))) }
+    out.push(chart_flag("dispRSqr", has_fit))
+    out.push(chart_flag("dispEq", has_equation))
+    out.push("</c:trendline>")
+    .Some(out)
+}
+
+/// The settings of a pie with a second one next to it.
+fn Chart.pie_of_pie(c: Chart, node: u64, mut ink: ChartInk) -> Option<()> {
+    let r = sheet_older.ByteReader.new(c.data(node))
+    r.skip(1)?
+    let is_automatic = r.u8()? != 0
+    let split = r.u16()?
+    let count = r.i16()?
+    let share = r.i16()?
+    let size = r.i16()?
+    let gap = r.i16()?
+    let limit = r.f64()?
+    ink.value("gapWidth", "${std.num.clamp(gap, 0, 500)}")
+    if !is_automatic {
+        let position: Option<f64> = match split {
+            0 => .Some(count.to_f64())
+            1 => .Some(limit)
+            2 => .Some(share.to_f64())
+            _ => .None
+        }
+        ink.value("splitType", match split {
+            0 => "pos"
+            1 => "val"
+            2 => "percent"
+            _ => "auto"
+        })
+        if position is .Some(own) && own.is_finite() { ink.value("splitPos", sheet_older.decimal(own)) }
+    }
+    ink.value("secondPieSize", "${std.num.clamp(size, 5, 200)}")
+    .Some(())
+}
+
+fn bar_shape(shape: u16) -> str {
+    match shape {
+        0x0001 => "cylinder"
+        0x0100 => "pyramid"
+        0x0101 => "cone"
+        0x0200 => "pyramidToMax"
+        0x0201 => "coneToMax"
+        _ => "box"
+    }
+}

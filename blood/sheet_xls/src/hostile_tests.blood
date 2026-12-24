@@ -1,0 +1,379 @@
+/// Files that somebody made to do harm, or that are damaged. None of them may stop the program, take forever or need much memory.
+namespace sheet_xls
+
+test "files that end anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let whole = built_file(2)?
+        for size in 0..whole.len() / 16 { assert is_known_end(outcome(whole[..size * 16].to_vec())) }
+    }
+}
+
+/// Whether a conversion ended as it should: with a workbook, or with a message that says what is wrong.
+fn is_known_end(end: str) -> bool {
+    end == "done" || end.contains("cannot be read") || end == NO_WORKBOOK || end == TOO_LARGE || end == sheet_older.PASSWORD_PROTECTED || end == "The workbook has no sheets."
+}
+
+/// The records of one of the workbooks of the tests.
+fn stream_of(number: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed, office_files.Error } {
+    let file = office_files.CompoundFile.open(built_file(number)?)?
+    file.read(if file.is_stream("Book") { "Book" } else { "Workbook" })?
+}
+
+/// Cuts a workbook off at every place from one on, in steps.
+fn cut_off(number: u64, from: u64, step: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed, office_files.Error } {
+    let stream = stream_of(number)?
+    let done: u64 = 0
+    let size = from
+    while size < stream.len() {
+        let end = stream_outcome(stream[..size])?
+        assert is_known_end(end)
+        if end == "done" { done += 1 }
+        size += step
+    }
+    done
+}
+
+test "shapes and settings that end anywhere" { provide { std.sys.Host } { assert cut_off(2, 0, 2)? > 500 } }
+
+test "charts that end anywhere" { provide { std.sys.Host } { assert cut_off(3, 1, 7)? > 500 } }
+
+test "rules, lists and old records that end anywhere" { provide { std.sys.Host } { assert cut_off(5, 0, 1)? + cut_off(6, 0, 1)? + cut_off(4, 0, 1)? > 500 } }
+
+/// Shared texts of all forms: narrow, wide, with fonts and with what is only for East Asia.
+fn shared_texts() -> Vec<u8> {
+    let d = Data.new().n32([5, 5]).long_text("plain one").n16([4]).n8([1]).n16([0x20AC, 0xD83D, 0xDE00, 0x41])
+    let rich = d.n16([6]).n8([8]).n16([2]).n8(b"fonts!").n16([1, 1, 4, 2])
+    let asian = rich.n16([3]).n8([5]).n32([6]).n16([0x65E5, 0x672C, 0x8A9E]).n8([1, 2, 3, 4, 5, 6])
+    asian.long_text("last").bytes.into_vec()
+}
+
+/// A workbook whose shared texts are these records.
+fn book_of_texts(texts: Vec<u8>) -> TestBook {
+    let cells: Vec<Vec<u8>> = []
+    for i in 0..6u16 { cells.push(Data.new().n16([i, 0, 15]).n32([i.to_u32()]).record(0xFD)) }
+    let book = one_sheet(cells)
+    book.after = joined_bytes([own_links(), texts.clone()])
+    book
+}
+
+fn shared_part(texts: Vec<u8>) -> str fails { sheet_older.Error, office_files.Error } {
+    let made = converted(book_of_texts(texts))?
+    // Without a text there is no part for them.
+    let part = part_of(made, "xl/sharedStrings.xml") catch { office_files.Error { .. } => return "" }
+    between(part, "<si>", "</sst>")
+}
+
+test "shared texts go on in the next record at every place" {
+    let whole = shared_texts()
+    let expected = shared_part(made_record(0xFC, whole))?
+    assert expected.contains("plain one") && expected.contains("€😀A") && expected.contains("日本語") && expected.contains("last")
+    let same: u64 = 0
+    for at in 1..whole.len() {
+        // As it is, which is right between the letters of nothing, and with the byte that says how wide the letters are.
+        let plain = shared_part(joined_bytes([made_record(0xFC, whole[..at]), made_record(CONTINUE, whole[at..])]))?
+        for kind in [0u8, 1] {
+            let next: Vec<u8> = [kind]
+            next.push_bytes(whole[at..])
+            let marked = shared_part(joined_bytes([made_record(0xFC, whole[..at]), made_record(CONTINUE, next)]))?
+            if marked == expected || plain == expected { same += 1 }
+        }
+    }
+    // Every place where a file may do so gives the same texts.
+    assert same > whole.len()
+    // One byte in each record, which leaves none for the letters.
+    let pieces: Vec<Vec<u8>> = [made_record(0xFC, whole[..1])]
+    for i in 1..whole.len() { pieces.push(made_record(CONTINUE, whole[i..i + 1])) }
+    assert outcome(book_of_texts(joined_bytes(pieces)).file()?) == "done"
+}
+
+test "numbers that go on in the next record are whole" {
+    let data = Data.new().n32([0x12345678]).bytes
+    for at in 0..=4u64 {
+        let stream = joined_bytes([made_record(1, data.view_of()[..at]), made_record(CONTINUE, []), made_record(CONTINUE, data.view_of()[at..])])
+        let place: u64 = 0
+        let .Some(record) = next_record(stream, mut place) else { return assert false }
+        let j = Joined.new(record)
+        assert j.u32() == .Some(0x12345678)
+        assert j.u8().is_none() && j.u32().is_none() && j.skip(1).is_none() && j.bytes(9).len() == 0
+        let k = Joined.new(record)
+        assert k.skip(3).is_some() && k.u8() == .Some(0x12) && k.skip(0).is_some()
+    }
+}
+
+test "texts that don't exist are empty, and counts that lie are not believed" {
+    let cells: Vec<Vec<u8>> = [Data.new().n16([0, 0, 15]).n32([0xFFFFFFFF]).record(0xFD), Data.new().n16([1, 0, 15]).n32([7]).record(0xFD), number_cell(2, 0, 1.0)]
+    let book = one_sheet(cells)
+    // Four billion texts, and one with 65,535 fonts and four billion bytes for East Asia.
+    let liar = Data.new().n32([0xFFFFFFFF, 0xFFFFFFFF]).n16([2]).n8([0x0C]).n16([0xFFFF]).n32([0xFFFFFFFF]).n8(b"ab").record(0xFC)
+    book.after = joined_bytes([own_links(), liar])
+    let made = converted(book)?
+    assert first_sheet(made)?.contains("<v>1</v>") && made.bytes.len() < 100000
+}
+
+test "a million empty records take no time" {
+    let stream: Vec<u8> = Vec.with_capacity(9000000)
+    for _ in 0..1000000 { stream.push_bytes([0u8, 0, 0, 0]) }
+    let records: Vec<Vec<u8>> = [stream.clone(), number_cell(0, 0, 3.0)]
+    assert first_sheet(converted(one_sheet(records))?)?.contains("<v>3</v>")
+    // Records that continue others, which are looked through for each kind of reader.
+    let more = made_record(0xFC, Data.new().n32([1, 1]).bytes)
+    for _ in 0..500000 { more.push_bytes([0x3Cu8, 0, 0, 0]) }
+    more.push_bytes(made_record(CONTINUE, Data.new().long_text("found").bytes))
+    assert shared_part(more)?.contains("found")
+    let book = one_sheet([number_cell(0, 0, 3.0)])
+    book.before.push_bytes(stream)
+    assert outcome(book.file()?) == "done"
+}
+
+test "sheets that begin inside of each other" {
+    // The second sheet starts in the first one, and the third one before all of them.
+    let cells: Vec<u8> = []
+    for row in 0..50u16 { cells.push_bytes(number_cell(row, 0, 1.0)) }
+    let sizes = joined_bytes([made_start(0x600, 5), usual_formats(), made_record(EOF, [])]).len() + 3 * listed_sheet(0x600, 0, TestSheet {}).len()
+    let stream = joined_bytes([made_start(0x600, 5), usual_formats()])
+    for place in [sizes, sizes + 20 + 18 * 40, sizes + 20 + 18 * 48 + 3] { stream.push_bytes(listed_sheet(0x600, place, TestSheet { name: "S$place" })) }
+    stream.push_bytes(made_record(EOF, []))
+    stream.push_bytes(joined_bytes([made_start(0x600, 0x10), cells, made_record(EOF, [])]))
+    assert stream_outcome(stream)? == "done" || stream_outcome(stream)? == DAMAGED
+    // Beginnings in beginnings, without an end.
+    let deep: Vec<u8> = []
+    for _ in 0..50000 { deep.push_bytes(made_start(0x600, 0x20)) }
+    assert outcome(one_sheet([deep.clone()]).file()?) == "done"
+    let chart = TestBook { before: usual_formats(), sheets: [TestSheet { name: "Chart", kind: 2, records: deep }] }
+    assert outcome(chart.file()?) == "done"
+}
+
+test "formulas that need more than there is, or go in without an end, leave their values" {
+    let deep: Vec<u8> = [0x1E, 1, 0]
+    for _ in 0..8000 { deep.push(0x15) }
+    let long: Vec<u8> = [0x1E, 1, 0]
+    for _ in 0..2000 { long.push_bytes([0x1Eu8, 1, 0, 3]) }
+    // A choice between a million ways, a text that doubles with each token, and an array that isn't there.
+    let formulas: [Vec<u8>; 10] = [
+        [3], [0x1E, 1, 0, 8], [0x22, 0xFF, 4, 0], deep, long, [0x1E], [0x19, 4, 0xFF, 0xFF], [0x17, 0xFF, 0, 65], [0x60, 0, 0, 0, 0, 0, 0, 0], [0x29, 0xFF, 0xFF],
+    ]
+    let cells: Vec<Vec<u8>> = []
+    for i in 0..10u64 { cells.push(formula_cell(i.to_u16(), 0, 4.0, formulas[i])) }
+    // The length of the tokens is more than the record has.
+    cells.push(Data.new().n16([10, 0, 15]).real(4.0).n8([0, 0, 0, 0, 0, 0]).n16([0xFFFF]).n8([0x1E]).record(FORMULA))
+    let made = converted(one_sheet(cells))?
+    assert count_of(first_sheet(made)?, "<v>4</v>") == 11
+    assert made.notes[made.notes.len() - 1].contains("could not be read")
+    assert made.bytes.len() < 200000
+}
+
+/// A formula for the cells of two rows and two columns.
+fn common_formula(row: u16, tokens: [u8]) -> Vec<u8> { Data.new().n16([row, row + 1]).n8([0, 1, 0, 4]).n16([tokens.len.to_u16()]).n8(tokens).record(0x4BC) }
+
+/// A cell whose formula is the one that starts at another cell.
+fn common_cell(row: u16, col: u16, first: [u8; 2]) -> Vec<u8> { formula_cell(row, col, 9.0, [1, first[0], 0, first[1], 0]) }
+
+test "shared formulas that name themselves or each other leave their values" {
+    let made = converted(one_sheet([
+        // The first one is itself, and the next two are each other.
+        common_cell(0, 0, [0, 0]), common_formula(0, [1, 0, 0, 0, 0]), common_cell(0, 1, [0, 0]), common_cell(2, 0, [2, 0]), common_formula(2, [1, 4, 0, 0, 0]),
+        common_cell(4, 0, [4, 0]), common_formula(4, [1, 2, 0, 0, 0]),
+        // One that isn't there, and an area that goes back.
+        common_cell(6, 0, [200, 9]), common_cell(7, 0, [7, 0]), Data.new().n16([9, 7]).n8([4, 0, 0, 4]).n16([3]).n8([0x1E, 1, 0]).record(0x4BC),
+    ]))?
+    assert count_of(first_sheet(made)?, "<v>9</v>") == 6
+    assert made.notes[made.notes.len() - 1].contains("could not be read")
+}
+
+/// A name with this formula.
+fn made_name(name: str, tokens: [u8]) -> Vec<u8> {
+    Data.new().n16([0]).n8([0, name.len().to_u8()]).n16([tokens.len.to_u16(), 0, 0]).n8([0, 0, 0, 0]).text(name).n8(tokens).record(0x18)
+}
+
+test "names of names and links to links are only text" {
+    let book = one_sheet([formula_cell(0, 0, 1.0, [0x23, 1, 0, 0, 0]), formula_cell(1, 0, 1.0, [0x23, 9, 0, 0, 0]), formula_cell(2, 0, 1.0, [0x39, 1, 0, 1, 0, 0, 0])])
+    book.after.push_bytes(made_name("One", [0x23, 2, 0, 0, 0]))
+    book.after.push_bytes(made_name("Two", [0x23, 1, 0, 0, 0]))
+    book.after.push_bytes(made_name("Self", [0x23, 3, 0, 0, 0]))
+    let made = converted(book)?
+    let names = part_of(made, "xl/workbook.xml")?
+    assert names.contains("name=\"One\">Two<") && names.contains("name=\"Two\">One<") && names.contains("name=\"Self\">Self<")
+    assert first_sheet(made)?.contains("<f>One</f>")
+    // Books that name themselves as the place of others, sheets that don't exist, and places without a book.
+    let odd = one_sheet([formula_cell(0, 0, 1.0, [0x3A, 0, 0, 0, 0, 0, 0]), formula_cell(1, 0, 1.0, [0x3A, 1, 0, 0, 0, 0, 0]), formula_cell(2, 0, 1.0, [0x3A, 0xFF, 0xFF, 0, 0, 0, 0])])
+    let outside = Data.new().n16([2]).long_text("\u{1}Book.xls").long_text("Loop").long_text("Loop").record(0x1AE)
+    odd.after = joined_bytes([outside, Data.new().n16([3, 0, 7, 9, 0, 1, 0, 77, 0, 0]).record(0x17), Data.new().n16([0xFFFF, 0, 0]).record(0x17), Data.new().n16([0xFFFF, 0xFFFF]).record(0x59)])
+    assert outcome(odd.file()?) == "done"
+}
+
+test "many books, places and names end somewhere" {
+    let more: Vec<u8> = []
+    for i in 0..70000 { more.push_bytes(Data.new().n16([1]).long_text("\u{1}B$i.xls").long_text("S").record(0x1AE)) }
+    for _ in 0..40 {
+        let places = Data.new().n16([1300])
+        for i in 0..1300u16 { places.bytes.push_bytes(Data.new().n16([i, 0, 0]).bytes) }
+        more.push_bytes(places.record(0x17))
+    }
+    for i in 0..20000 { more.push_bytes(made_name("N$i", [0x3A, 1, 0, 0, 0, 0, 0])) }
+    let book = one_sheet([formula_cell(0, 0, 1.0, [0x3A, 1, 0, 0, 0, 0, 0])])
+    book.after = more
+    assert outcome(book.file()?).len() > 3
+}
+
+test "formats based on themselves or on nothing" {
+    let book = one_sheet([])
+    // The parent of the 16th format is itself, that of the 17th the 18th, and that of the 18th none that is there.
+    for parent in [18u16, 20, 19, 0xFFE] { book.before.push_bytes(made_format(parent << 4 | 1, 999, 999)) }
+    for i in 0..4u16 { book.sheets[0].records.push_bytes(Data.new().n16([i, 0, 18 + i]).real(1.0).record(0x203)) }
+    book.sheets[0].records.push_bytes(Data.new().n16([4, 0, 0xFFFF]).real(1.0).record(0x203))
+    let made = converted(book)?
+    assert count_of(first_sheet(made)?, "<v>1</v>") == 5
+    let styles = part_of(made, "xl/styles.xml")?
+    assert !styles.contains("fontId=\"999\"") && !styles.contains("4094")
+}
+
+test "areas that go backwards are turned, and too many are little work" {
+    let areas = Data.new().n16([1000])
+    for _ in 0..1000 { areas.bytes.push_bytes(Data.new().n16([9, 2, 7, 3]).bytes) }
+    let one = areas.record(0xE5)
+    let records: Vec<Vec<u8>> = [number_cell(0, 0, 1.0), Data.new().n16([2, 5, 2, 6, 0, 0xFFFF, 0, 0, 0xFFFF]).record(0xE5)]
+    for _ in 0..200 { records.push(one.clone()) }
+    assert outcome(one_sheet(records).file()?).len() > 3
+    // Columns, rows and cells that go backwards.
+    let odd = one_sheet([
+        Data.new().n16([9, 2, 2560, 15, 0, 0]).record(0x7D), Data.new().n16([0, 0xFFFF, 2560, 15, 0, 0]).record(0x7D), Data.new().n16([2, 9, 1, 900, 0, 0, 0x160, 15]).record(0x208),
+        Data.new().n16([3, 9, 15, 15, 2]).record(0xBE), Data.new().n16([4, 0]).n16([15]).n32([1]).n16([0xFFFF]).record(0xBD), number_cell(0xFFFF, 0xFFFF, 1.0),
+        Data.new().n16([9, 2, 2, 1]).record(0x200), Data.new().n16([9, 2, 0]).record(0x1D),
+    ])
+    assert outcome(odd.file()?) == "done"
+}
+
+/// A sheet with this drawing.
+fn drawn_sheet(shapes: [u8], objects: Vec<u8>) -> TestBook {
+    let records: Vec<Vec<u8>> = [number_cell(0, 0, 1.0)]
+    let all = joined_bytes([drawing_start(shapes.len), shapes.to_vec()])
+    // A long drawing goes on in further records.
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + 8000, all.len())
+        records.push(made_record(if at == 0 { 0xEC } else { CONTINUE }, all[at..end]))
+        at = end
+    }
+    records.push(objects.clone())
+    one_sheet(records)
+}
+
+test "drawings in groups in groups" {
+    // Each group starts with its own shape and has the next group in it. Their lengths are of what is there, or a lie.
+    let shape = made_shape(1, 1, [1, 1, 3, 3])
+    for lie in [false, true] {
+        let inner = shape.clone()
+        for _ in 0..1500 {
+            let own = joined_bytes([piece_of(15, 0xF004, joined_bytes([piece_of(1, 0xF009, Data.new().n32([0, 0, 9, 9]).bytes), piece_of(2, 0xF00A, Data.new().n32([1024, 0x201]).bytes)])), inner])
+            inner = Data.new().n16([15, 0xF003]).n32([if lie { 0xFFFFFFF0 } else { own.len().to_u32() }]).n8(own).bytes.into_vec()
+        }
+        assert outcome(drawn_sheet(inner, made_object(30, 1)).file()?) == "done"
+    }
+}
+
+/// The store with one picture, whose bytes are like this.
+fn store_of(kind: u16, picture: [u8]) -> Vec<u8> {
+    let blip = piece_of(if kind == 6 { 0x6E00 } else { 0x3D40 }, 0xF018 + kind, picture)
+    let entry = Data.new().n8([kind.to_u8(), kind.to_u8()]).n8([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]).n16([0]).n32([blip.len().to_u32(), 1, 0]).n8([0, 0, 0, 0]).n8(blip)
+    let all = piece_of(15, 0xF000, piece_of(31, 0xF001, piece_of(kind << 4 | 2, 0xF007, entry.bytes)))
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + 8000, all.len())
+        out.push_bytes(made_record(if at == 0 { 0xEB } else { CONTINUE }, all[at..end]))
+        at = end
+    }
+    out
+}
+
+/// A shape that is the first picture of the store.
+fn picture_shape() -> Vec<u8> {
+    let own = made_shape(2, PICTURE_SHAPE, [3, 4, 4, 8])
+    piece_of(15, 0xF004, joined_bytes([piece_of(0x13, 0xF00B, Data.new().n16([0x4104]).n32([1]).bytes), own[8..].to_vec()]))
+}
+
+test "pictures that claim to be huge or unpack to very much" {
+    // A drawing of 200 MB that is packed into little, and what it says about its size.
+    let packed: Vec<u8> = []
+    let zeros: Vec<u8> = Vec.with_capacity(200000000)
+    for _ in 0..25000000u32 { zeros.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0]) }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(zeros, 1, mut scratch, mut packed)
+    let head = Data.new().n8([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    for size in [10u32, 0xFFFFFFFF] {
+        let own = Data.new().n8(head.bytes).n32([size, 0, 0, 9, 9, 9, 9, packed.len().to_u32() + 2]).n8([0, 0xFE, 0x78, 0x9C]).n8(packed)
+        let book = drawn_sheet(picture_shape(), made_object(PICTURE_OBJECT, 2))
+        book.after.push_bytes(store_of(2, own.bytes))
+        let made = converted(book)?
+        assert made.bytes.len() < 1000000
+    }
+    // A PNG of four billion by four billion points.
+    let png = Data.new().n8(head.bytes).n8([1, 0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 255, 255, 255, 255, 255, 255, 255, 255, 8, 6, 0, 0, 0, 0, 0, 0, 0])
+    let book = drawn_sheet(picture_shape(), made_object(PICTURE_OBJECT, 2))
+    book.after.push_bytes(store_of(6, png.bytes))
+    assert outcome(book.file()?) == "done"
+}
+
+test "charts without an end, in lists in lists" {
+    let open: Vec<u8> = []
+    for _ in 0..30000 {
+        open.push_bytes(Data.new().n16([1, 1, 3, 3, 1, 0]).record(SERIES))
+        open.push_bytes(made_record(LIST_START, []))
+    }
+    let book = TestBook { before: usual_formats(), sheets: [TestSheet { name: "Chart", kind: 2, records: open.clone() }, TestSheet {}] }
+    assert outcome(book.file()?) == "done"
+    // More series than a chart can have, that all say something about each other.
+    let many: Vec<Vec<u8>> = []
+    for i in 0..5000u16 {
+        let name = Data.new().n16([0]).short_text("S$i").record(SERIES_TEXT)
+        many.push(chart_part(Data.new().n16([1, 1, 3, 3, 1, 0]).record(SERIES), [name, Data.new().n16([i / 2]).record(SERIES_PARENT), Data.new().n16([0]).record(SERIES_GROUP)]))
+    }
+    let bars = Data.new().n16([0, 80, 0]).record(BARS)
+    many.push(chart_part(Data.new().n16([0]).n32([0, 0, 0, 0]).record(AXES), [chart_part(Data.new().n32([0, 0, 0, 0]).n16([0, 0]).record(GROUP_OF_SERIES), [bars])]))
+    let large = TestBook { before: usual_formats(), sheets: [TestSheet { name: "Chart", kind: 2, records: chart_part(Data.new().n32([0, 0, 0, 0]).record(CHART_ITSELF), many) }] }
+    assert outcome(large.file()?) == "done"
+}
+
+test "many notes with one long text end the work" {
+    let text = ""
+    for _ in 0..3000 { text.push("0123456789") }
+    let objects = joined_bytes([made_object(NOTE, 6), shape_text(text)])
+    let book = drawn_sheet(made_shape(6, 202, [2, 1, 4, 5]), objects)
+    for row in 0..5000u16 { book.sheets[0].records.push_bytes(made_note(row, 1, 6)) }
+    assert outcome(book.file()?) == TOO_LARGE
+}
+
+test "work that somebody stopped ends" {
+    let progress = office_files.Progress.new()
+    progress.stop()
+    let file = one_sheet([number_cell(0, 0, 1.0)]).file()?
+    let end = ""
+    try { let _ = convert_xls(file, true, progress)? } catch { sheet_older.Error { message } => { end = message } }
+    assert end == office_files.STOPPED
+}
+
+test "records in any order never stop the reader" {
+    provide { std.sys.Host } {
+        for number in [2u64, 3, 5, 6] {
+            let stream = stream_of(number)?
+            let places: Vec<(u64, u64)> = []
+            let at: u64 = 0
+            while at < stream.len() {
+                let from = at
+                if next_piece(stream, mut at).is_none() { break }
+                places.push((from, at))
+            }
+            for round in 0..60u64 {
+                let noise = Noise { state: round * 48271 + number }
+                let out: Vec<u8> = []
+                // The first records stay in front, so that it is still a workbook.
+                let kept = noise.pick(places.len()) + 1
+                for i in 0..places.len() {
+                    let place = if i < kept { places[i] } else { places[noise.pick(places.len())] }
+                    out.push_bytes(stream[place.0..place.1])
+                }
+                assert is_known_end(stream_outcome(out)?)
+            }
+        }
+    }
+}

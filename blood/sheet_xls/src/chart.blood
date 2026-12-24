@@ -1,0 +1,341 @@
+/// Charts of an .xls as parts of the new workbook.
+namespace sheet_xls
+
+/// The largest chart that is written. Charts of real workbooks have a thousandth of it.
+const MAX_CHART: u64 = 64 << 20
+/// The most that the picture of a pattern in a chart may unpack to.
+const MAX_PATTERN: u64 = 1 << 20
+
+const CHART_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+
+/// A chart while its new part is written.
+struct Chart {
+    stream: [u8]
+    globals: view Globals
+    tree: ChartTree
+    /// The record of the chart itself.
+    top: u64
+    /// The font of all text that has none of its own.
+    font: Option<u16> = .None
+    series: Vec<u64> = []
+    /// The numbers of the series that are drawn together, and of those that only add to another one.
+    by_group: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    by_parent: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    /// The labels of each series: which point they are for, and their text.
+    labels: std.BTreeMap<u64, Vec<PointText>> = std.BTreeMap.new()
+}
+
+@derive(Copy)
+struct PointText { point: u16, node: u64 }
+
+/// What was written so far.
+struct ChartInk {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Set when a fill has a picture, which the new chart doesn't get.
+    lost_picture: bool = false
+    /// The fills that were read, by their node. Many points can take that of their series.
+    fills: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new()
+}
+
+fn ChartInk.is_full(ink: ChartInk) -> bool { ink.out.len() > MAX_CHART }
+
+/// An element that only has a value.
+fn chart_value(name: str, value: str) -> str { "<c:$name val=\"$value\"/>" }
+
+fn chart_flag(name: str, is_on: bool) -> str { "<c:$name val=\"${if is_on { 1u8 } else { 0u8 }}\"/>" }
+
+fn ChartInk.value(mut ink: ChartInk, name: str, value: str) { ink.out.push_str(chart_value(name, value)) }
+
+fn ChartInk.flag(mut ink: ChartInk, name: str, is_on: bool) { ink.out.push_str(chart_flag(name, is_on)) }
+
+/// Reads the chart that starts at a place of the stream, and gives the name of its new part.
+fn add_chart(stream: [u8], place: u64, globals: Globals, mut book: sheet_older.Book) -> Option<str> {
+    let at = place
+    if next_record(stream, mut at)?.kind != BEGIN { return .None }
+    let tree = read_chart(stream, at)
+    let top = tree.child(TOP, CHART_ITSELF)
+    if top == NOTHING { return .None }
+    if tree.has_shapes { book.note("Shapes that were drawn inside of charts are left out.") }
+    let c = Chart { stream, globals, tree, top }
+    c.font = c.usual_font()
+    c.index()
+    let ink = ChartInk {}
+    c.write(book.properties.attribute("date1904").is_some(), mut ink)
+    if ink.is_full() {
+        book.note("Charts with too much in them are left out.")
+        return .None
+    }
+    if ink.lost_picture { book.note("Pictures that fill parts of charts are left out.") }
+    let part = book.part_name("xl/charts/chart", "xml")
+    book.add_part(part, sheet_older.CHART_TYPE, ink.out)
+    .Some(part)
+}
+
+/// The contents of a node.
+fn Chart.data(c: Chart, node: u64) -> [u8] { c.stream[c.tree.nodes[node].start..c.tree.nodes[node].end] }
+
+fn Chart.child(c: Chart, node: u64, kind: u16) -> u64 { c.tree.child(node, kind) }
+
+fn Chart.has(c: Chart, node: u64, kind: u16) -> bool { c.tree.child(node, kind) != NOTHING }
+
+/// All children with this kind.
+fn Chart.all(c: Chart, node: u64, kind: u16) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = c.tree.child(node, kind)
+    while at != NOTHING {
+        out.push(at)
+        at = c.tree.nodes[at].same
+    }
+    out
+}
+
+/// The two bytes at a place in the record.
+fn Chart.u16(c: Chart, node: u64, at: u64) -> Option<u16> {
+    let own = c.tree.nodes[node]
+    if own.end - own.start < at + 2 { return .None }
+    .Some(std.bytes.load_u16_le(c.stream, own.start + at))
+}
+
+fn Chart.u8(c: Chart, node: u64, at: u64) -> Option<u8> {
+    let own = c.tree.nodes[node]
+    if own.end - own.start <= at { return .None }
+    .Some(c.stream[own.start + at])
+}
+
+/// The number at a place in the record, unless it is none.
+fn Chart.number(c: Chart, node: u64, at: u64) -> Option<f64> {
+    let own = c.tree.nodes[node]
+    if own.end - own.start < at + 8 { return .None }
+    let number = std.f64.from_bits(std.bytes.load_u64_le(c.stream, own.start + at))
+    if number.is_finite() { .Some(number) } else { .None }
+}
+
+/// The contents of a node with those of the records that continue it.
+fn Chart.joined(c: Chart, node: u64) -> Vec<u8> {
+    let own = c.tree.nodes[node]
+    let out = c.stream[own.start..own.end].to_vec()
+    push_pieces(mut out, c.stream[own.end..own.all_end])
+    out
+}
+
+/// The font that the chart gives to text without its own. The last one counts.
+fn Chart.usual_font(c: Chart) -> Option<u16> {
+    let font: Option<u16> = .None
+    let is_usual = false
+    let at = c.tree.nodes[c.top].first
+    while at != NOTHING {
+        let kind = c.tree.nodes[at].kind
+        if kind == DEFAULT_TEXT {
+            is_usual = (c.u16(at, 0) ?? 0) >= 2
+        } else if kind == CHART_TEXT && is_usual {
+            is_usual = false
+            if c.u16(c.child(at, TEXT_FONT), 0) is .Some(own) { font = .Some(own) }
+        }
+        at = c.tree.nodes[at].next
+    }
+    font
+}
+
+fn push_to(mut lists: std.BTreeMap<u64, Vec<u64>>, key: u64, value: u64) {
+    let list: Vec<u64> = lists.remove(key) ?? []
+    list.push(value)
+    lists.insert(key, list)
+}
+
+/// Notes which series, additions and labels belong together, so that nothing has to look for them again and again.
+fn Chart.index(mut c: Chart) {
+    c.series = c.all(c.top, SERIES)
+    for i in 0..c.series.len() {
+        let parent = c.child(c.series[i], SERIES_PARENT)
+        if parent != NOTHING {
+            if c.u16(parent, 0) is .Some(own) && own > 0 { push_to(mut c.by_parent, own.to_u64() - 1, i) }
+            continue
+        }
+        push_to(mut c.by_group, (c.u16(c.child(c.series[i], SERIES_GROUP), 0) ?? 0).to_u64(), i)
+    }
+    for text in c.all(c.top, CHART_TEXT) {
+        let link = c.child(text, TEXT_LINK)
+        if c.u16(link, 0) != .Some(4) { continue }
+        let .Some(series) = c.u16(link, 2) else { continue }
+        let .Some(point) = c.u16(link, 4) else { continue }
+        let list: Vec<PointText> = c.labels.remove(series.to_u64()) ?? []
+        list.push(PointText { point, node: text })
+        c.labels.insert(series.to_u64(), list)
+    }
+}
+
+fn Chart.write(c: Chart, is_1904: bool, mut ink: ChartInk) {
+    let groups = c.groups()
+    ink.out.push_str(CHART_HEAD)
+    ink.flag("date1904", is_1904)
+    ink.flag("roundedCorners", false)
+    ink.out.push_str("<c:chart>")
+    let title = c.linked_text(c.top, 1, mut ink)
+    if title is .Some(own) { ink.out.push_str(own) }
+    ink.flag("autoTitleDeleted", title.is_none())
+    for group in groups {
+        let view_node = c.child(group.node, VIEW_3D)
+        if view_node == NOTHING { continue }
+        ink.out.push_str(c.view_3d(view_node) ?? "")
+        c.walls(mut ink)
+        break
+    }
+    ink.out.push_str("<c:plotArea>")
+    ink.out.push_str(c.plot_layout())
+    c.write_groups(groups, mut ink)
+    let table = c.child(c.top, DATA_TABLE)
+    if table != NOTHING {
+        let flags = c.u16(table, 0) ?? 0
+        ink.out.push_str("<c:dTable>")
+        for (bit, name) in [(0u32, "showHorzBorder"), (1, "showVertBorder"), (2, "showOutline"), (3, "showKeys")] { ink.flag(name, has_bit(flags.to_u32(), bit)) }
+        ink.out.push_str("</c:dTable>")
+    }
+    // The frame after the record that says it belongs to the plot area.
+    let frame = c.tree.nodes[c.child(c.child(c.top, AXES), PLOT_AREA)].next
+    if c.tree.nodes[frame].kind == FRAME {
+        let look = c.frame_look(frame, .Plot, mut ink)
+        ink.out.push_str(look)
+    }
+    ink.out.push_str("</c:plotArea>")
+    for group in groups {
+        let legend = c.child(group.node, LEGEND)
+        if legend == NOTHING { continue }
+        c.write_legend(legend, mut ink)
+        break
+    }
+    let settings = c.child(c.top, CHART_SETTINGS)
+    ink.flag("plotVisOnly", (c.u16(settings, 0) ?? 2) & 2 != 0)
+    ink.value("dispBlanksAs", match (c.u16(settings, 2) ?? 0) & 0xFF {
+        1 => "zero"
+        2 => "span"
+        _ => "gap"
+    })
+    ink.out.push_str("</c:chart>")
+    let own = c.child(c.top, FRAME)
+    let look = if own == NOTHING { "<c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>" } else { c.frame_look(own, .Chart, mut ink) }
+    ink.out.push_str(look)
+    ink.out.push_str(c.text_look(TextLook { font: c.font }))
+    ink.out.push_str("</c:chartSpace>")
+}
+
+fn Chart.plot_layout(c: Chart) -> str {
+    // The newer record has more exact numbers.
+    if c.newer_layout(c.child(c.top, PLOT_LAYOUT)) is .Some(own) { return own.clone() }
+    let flags = c.u16(c.child(c.top, CHART_SETTINGS), 0) ?? 0
+    // Both bits together mean that someone moved the plot area.
+    if flags & 0x18 == 0x18 && c.read_place(c.child(c.child(c.top, AXES), PART_PLACE)) is .Some(place) {
+        if place[2] > 0.0 && place[3] > 0.0 { return layout_xml("inner", [.Some(place[0]), .Some(place[1]), .Some(place[2]), .Some(place[3])]) }
+    }
+    "<c:layout/>"
+}
+
+fn Chart.write_legend(c: Chart, legend: u64, mut ink: ChartInk) {
+    let kind = c.u8(legend, 16) ?? 3
+    ink.out.push_str("<c:legend>")
+    ink.value("legendPos", match kind {
+        0 => "b"
+        1 => "tr"
+        2 => "t"
+        4 => "l"
+        _ => "r"
+    })
+    for i in 0..c.series.len() {
+        // An entry of the legend that someone removed.
+        let entry = c.child(c.series[i], LEGEND_ENTRY)
+        while entry != NOTHING {
+            if c.u16(entry, 0) == .Some(0xFFFF) && (c.u16(entry, 2) ?? 0) & 1 != 0 {
+                ink.out.push_str("<c:legendEntry><c:idx val=\"$i\"/><c:delete val=\"1\"/></c:legendEntry>")
+                break
+            }
+            entry = c.tree.nodes[entry].same
+        }
+    }
+    if kind == 7 && c.read_place(c.child(legend, PART_PLACE)) is .Some(place) { ink.out.push_str(layout_xml("", [.Some(place[0]), .Some(place[1]), .None, .None])) }
+    ink.flag("overlay", false)
+    let frame = c.child(legend, FRAME)
+    if frame != NOTHING {
+        let look = c.frame_look(frame, .Chart, mut ink)
+        ink.out.push_str(look)
+    }
+    let text = c.child(legend, CHART_TEXT)
+    if text != NOTHING { ink.out.push_str(c.text_look(TextLook { font: c.u16(c.child(text, TEXT_FONT), 0), xml: c.child(legend, TEXT_XML) })) }
+    ink.out.push_str("</c:legend>")
+}
+
+/// A formula of the chart, with the parentheses that several areas need.
+fn Chart.formula(c: Chart, tokens: [u8]) -> Option<str> {
+    let version: sheet_older.Version = if c.globals.letters.is_old() { .Old } else { .Xls }
+    let text = sheet_older.formula_text(c.globals.links.names, version, sheet_older.Tokens { tokens, extra: [] }, sheet_older.CellAt {}, .Marked)?
+    if text.starts_with("(") { return .Some(text) }
+    let is_quoted = false
+    for i in 0..text.len() {
+        if text.byte(i) == '\'' { is_quoted = !is_quoted }
+        if text.byte(i) == ',' && !is_quoted { return .Some("($text)") }
+    }
+    .Some(text)
+}
+
+/// Where a part of the chart is, as shares of the whole.
+fn Chart.read_place(c: Chart, node: u64) -> Option<[f64; 4]> {
+    let place: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let .Some(raw) = c.u16(node, 4 + i * 4) else {
+            // The size may be missing.
+            if i < 2 { return .None }
+            break
+        }
+        place[i] = sheet_older.signed16(raw).to_f64() / 4000.0
+    }
+    if place[0] >= 0.0 && place[0] <= 1.0 && place[1] >= 0.0 && place[1] <= 1.0 { .Some(place) } else { .None }
+}
+
+fn Chart.newer_layout(c: Chart, node: u64) -> Option<str> {
+    let data = c.data(node)
+    let r = sheet_older.ByteReader.new(data[std.num.min(NEWER_HEADER, data.len)..])
+    r.skip(4)?
+    let is_inner = r.u16()? & 1 != 0
+    r.skip(8)?
+    let modes = [r.u16()?, r.u16()?, r.u16()?, r.u16()?]
+    let numbers: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let is_whole = true
+    for i in 0..4 {
+        let number = r.f64()?
+        // A share of the chart, or for the size also one from the edge.
+        let is_known = (modes[i] == 2 || (i >= 2 && modes[i] == 1)) && number >= 0.0 && number <= 1.0
+        let start = if modes[i] == 2 && i >= 2 { numbers[i - 2] } else { 0.0 }
+        if is_known && number - start >= 0.0 { numbers[i] = number - start } else { is_whole = false }
+    }
+    if !is_whole { return .None }
+    .Some(layout_xml(if is_inner { "inner" } else { "outer" }, [.Some(numbers[0]), .Some(numbers[1]), .Some(numbers[2]), .Some(numbers[3])]))
+}
+
+/// `target` says what the numbers are about. It can be empty.
+fn layout_xml(target: str, numbers: [Option<f64>; 4]) -> str {
+    let out = "<c:layout><c:manualLayout>"
+    if !target.is_empty() { out.push(chart_value("layoutTarget", target)) }
+    out.push("<c:xMode val=\"edge\"/><c:yMode val=\"edge\"/>")
+    let names = ["x", "y", "w", "h"]
+    for i in 0..4 { if numbers[i] is .Some(number) { out.push(chart_value(names[i], sheet_older.decimal(number))) } }
+    out.push("</c:manualLayout></c:layout>")
+    out
+}
+
+fn Chart.view_3d(c: Chart, node: u64) -> Option<str> {
+    let data = c.data(node)
+    let r = sheet_older.ByteReader.new(data)
+    let rotation = r.i16()?
+    let elevation = r.i16()?
+    let distance = r.i16()?.to_i32()
+    let height = r.i16()?
+    let depth = r.i16()?
+    r.skip(2)?
+    let flags = r.u16()?
+    let out = "<c:view3D><c:rotX val=\"${std.num.clamp(elevation, -90, 90)}\"/>"
+    if flags & 4 == 0 { out.push("<c:hPercent val=\"${std.num.clamp(height, 5, 500)}\"/>") }
+    out.push("<c:rotY val=\"${std.num.clamp(rotation, 0, 360)}\"/><c:depthPercent val=\"${std.num.clamp(depth, 20, 2000)}\"/>")
+    out.push(chart_flag("rAngAx", flags & 1 == 0))
+    // The new files have twice the angle.
+    if flags & 1 != 0 { out.push("<c:perspective val=\"${std.num.clamp(distance, 0, 100) * 2}\"/>") }
+    out.push("</c:view3D>")
+    .Some(out)
+}

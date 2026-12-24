@@ -1,0 +1,243 @@
+/// The records of an .xls: a number for the kind, a length, and the contents.
+namespace sheet_xls
+
+const FORMULA: u16 = 0x0006
+const EOF: u16 = 0x000A
+const CONTINUE: u16 = 0x003C
+const BEGIN: u16 = 0x0809
+
+/// The newer records repeat their kind and more at the start.
+const NEWER_HEADER: u64 = 12
+
+/// A record, and the ones after it that continue it because it was too long.
+@derive(Copy)
+struct Record {
+    kind: u16
+    /// Where it starts in the stream.
+    place: u64
+    data: [u8]
+    /// The records that continue it, with their headers.
+    more: [u8]
+    /// Both, one behind the other.
+    all: [u8]
+}
+
+/// The kind and the contents of one record, without what continues it.
+@derive(Copy)
+struct Piece { kind: u16, data: [u8] }
+
+/// The record at a place, which moves behind it. The last one of a damaged file can be cut short.
+fn next_piece(stream: [u8], mut at: u64) -> Option<Piece> {
+    if at > stream.len || stream.len - at < 4 { return .None }
+    let kind = std.bytes.load_u16_le(stream, at)
+    let start = at + 4
+    let size = std.num.min(std.bytes.load_u16_le(stream, at + 2).to_u64(), stream.len - start)
+    at = start + size
+    .Some(Piece { kind, data: stream[start..at] })
+}
+
+/// The record at a place with all that continues it. The place moves behind it.
+fn next_record(stream: [u8], mut at: u64) -> Option<Record> {
+    let place = at
+    let first = next_piece(stream, mut at)?
+    let start = at
+    loop {
+        let after = at
+        let .Some(piece) = next_piece(stream, mut after) else { break }
+        if piece.kind != CONTINUE { break }
+        at = after
+    }
+    .Some(Record { kind: first.kind, place, data: first.data, more: stream[start..at], all: stream[start - first.data.len..at] })
+}
+
+fn Record.reader(r: Record) -> sheet_older.ByteReader { sheet_older.ByteReader.new(r.data) }
+
+/// The contents of one of the newer records, without its header.
+fn Record.newer(r: Record) -> sheet_older.ByteReader { sheet_older.ByteReader.new(r.data[std.num.min(NEWER_HEADER, r.data.len)..]) }
+
+/// How many bytes the record and what continues it have.
+fn Record.size(r: Record) -> u64 { r.data.len + r.more.len + 4 }
+
+/// Everything in one piece.
+fn Record.joined(r: Record) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(r.data.len + r.more.len)
+    out.push_bytes(r.data)
+    push_pieces(mut out, r.more)
+    out
+}
+
+/// Adds the contents of all records of a list.
+fn push_pieces(mut out: Vec<u8>, more: [u8]) {
+    let at: u64 = 0
+    while next_piece(more, mut at) is .Some(piece) { out.push_bytes(piece.data) }
+}
+
+/// Reads what stands after the header of a newer record that was joined. None when there is no header.
+fn after_header(joined: [u8]) -> Option<sheet_older.ByteReader> {
+    if joined.len < NEWER_HEADER { return .None }
+    .Some(sheet_older.ByteReader.new(joined[NEWER_HEADER..]))
+}
+
+/// Reads across the end of a record into the ones that continue it.
+@derive(Copy)
+struct Joined {
+    /// The contents of the record, and then the ones that continue it, with their headers.
+    all: [u8]
+    at: u64
+    /// Where the record that is read now ends. The next one starts there.
+    end: u64
+}
+
+fn Joined.new(record: Record) -> Joined { Joined { all: record.all, at: 0, end: record.data.len } }
+
+/// Only what continues a record.
+fn Joined.after(record: Record) -> Joined {
+    let j = Joined { all: record.more, at: 0, end: 0 }
+    let _ = j.next()
+    j
+}
+
+/// What is left of the record that is read now.
+fn Joined.left(j: Joined) -> u64 { j.end - j.at }
+
+/// Goes on with the next record.
+fn Joined.next(mut j: Joined) -> Option<()> {
+    let end = j.end
+    let size = next_piece(j.all, mut end)?.data.len
+    j.at = end - size
+    j.end = end
+    .Some(())
+}
+
+fn Joined.fill(mut j: Joined) -> Option<()> {
+    while j.at == j.end { j.next()? }
+    .Some(())
+}
+
+fn Joined.u8(mut j: Joined) -> Option<u8> {
+    j.fill()?
+    j.at += 1
+    .Some(j.all[j.at - 1])
+}
+
+fn Joined.u16(mut j: Joined) -> Option<u16> {
+    if j.left() >= 2 {
+        j.at += 2
+        return .Some(std.bytes.load_u16_le(j.all, j.at - 2))
+    }
+    let low = j.u8()?.to_u16()
+    .Some(low | j.u8()?.to_u16() << 8)
+}
+
+fn Joined.u32(mut j: Joined) -> Option<u32> {
+    let low = j.u16()?.to_u32()
+    .Some(low | j.u16()?.to_u32() << 16)
+}
+
+fn Joined.skip(mut j: Joined, count: u64) -> Option<()> {
+    let left = count
+    while left > 0 {
+        j.fill()?
+        let own = std.num.min(left, j.left())
+        j.at += own
+        left -= own
+    }
+    .Some(())
+}
+
+/// Bytes that can go on in the next record, or those that are there.
+fn Joined.bytes(mut j: Joined, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < count && j.fill().is_some() {
+        let own = std.num.min(count - out.len(), j.left())
+        out.push_bytes(j.all[j.at..j.at + own])
+        j.at += own
+    }
+    out
+}
+
+/// Text with this many characters. Where it goes on in the next record, that one says anew whether its characters are wide.
+fn Joined.text(mut j: Joined, count: u64, is_wide: bool) -> Option<str> {
+    let size: u64 = if is_wide { 2 } else { 1 }
+    // Most texts are in one piece.
+    if j.left() / size >= count {
+        let from = j.at
+        j.at += count * size
+        if !is_wide { return plain_text(j.all[from..j.at]) }
+        let r = sheet_older.ByteReader.new(j.all[from..j.at])
+        return r.wide(count)
+    }
+    let units: Vec<u16> = []
+    let left = count
+    let wide = is_wide
+    loop {
+        let own = std.num.min(left, if wide { j.left() / 2 } else { j.left() })
+        for i in 0..own { units.push(if wide { std.bytes.load_u16_le(j.all, j.at + 2 * i) } else { j.all[j.at + i].to_u16() }) }
+        left -= own
+        if left == 0 {
+            j.at += if wide { own * 2 } else { own }
+            return .Some(std.utf16.utf16_to_utf8_lossy(units))
+        }
+        j.next()?
+        wide = j.u8()? & 1 != 0
+    }
+}
+
+/// Text whose bytes are the first 256 characters of Unicode.
+fn plain_text(bytes: [u8]) -> Option<str> {
+    if std.bytes.is_ascii(bytes) { return .Some(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }) }
+    let r = sheet_older.ByteReader.new(bytes)
+    r.narrow(bytes.len)
+}
+
+/// Areas as many records list them: a count, and then rows and columns of two bytes each.
+fn read_areas(mut r: sheet_older.ByteReader) -> Vec<sheet_model.Area> {
+    let areas: Vec<sheet_model.Area> = []
+    for _ in 0..r.len16() ?? 0 {
+        let .Some(area) = read_area(mut r) else { break }
+        areas.push(area)
+    }
+    areas
+}
+
+fn read_area(mut r: sheet_older.ByteReader) -> Option<sheet_model.Area> {
+    if r.left() < 8 { return .None }
+    let top = r.u16()?.to_u32()
+    let bottom = r.u16()?.to_u32()
+    let left = r.u16()?.to_u32()
+    .Some(whole_area(sheet_model.Area.new(top, left, bottom, r.u16()?.to_u32())))
+}
+
+/// An area with one byte for each column.
+fn read_small_area(mut r: sheet_older.ByteReader) -> Option<sheet_model.Area> {
+    if r.left() < 6 { return .None }
+    let top = r.u16()?.to_u32()
+    let bottom = r.u16()?.to_u32()
+    let left = r.u8()?.to_u32()
+    .Some(whole_area(sheet_model.Area.new(top, left, bottom, r.u8()?.to_u32())))
+}
+
+/// Whole rows and columns stay whole, although the new sheets are larger.
+fn whole_area(area: sheet_model.Area) -> sheet_model.Area {
+    let out = area
+    if out.top == 0 && out.bottom == 0xFFFF { out.bottom = sheet_model.MAX_ROWS - 1 }
+    if out.left == 0 && out.right == 0xFF { out.right = sheet_model.MAX_COLS - 1 }
+    out.left = std.num.min(out.left, sheet_model.MAX_COLS - 1)
+    out.right = std.num.min(out.right, sheet_model.MAX_COLS - 1)
+    out
+}
+
+/// Whether a flag is set.
+fn has_bit(flags: u32, bit: u32) -> bool { flags >> bit & 1 != 0 }
+
+/// Sets an attribute to 1 if something is on.
+fn set_if(mut e: sheet_older.Element, name: str, is_on: bool) { if is_on { e.set(name, "1") } }
+
+fn push_some(mut e: sheet_older.Element, part: Option<sheet_older.Element>) { if part is .Some(own) { e.push(own.clone()) } }
+
+/// Four digits, such as `00AF`, the way older versions wrote passwords.
+fn short_password(check: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(check.to_u64(), 4, .Upper)
+    out.into_str_lossy()
+}

@@ -1,0 +1,406 @@
+/// Shapes, pictures, charts and notes that lie over the cells of an .xls, in the drawing of the new sheet.
+namespace sheet_xls
+
+const PICTURE_SHAPE: u16 = 75
+/// The largest XML that can be read again. No drawing of a real workbook comes near.
+const MAX_DRAWING: u64 = 256 << 20
+
+const RECTANGLE: str = "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>"
+/// The look of a button, which Windows drew in the older versions.
+const BUTTON_LOOK: str = "<a:solidFill><a:srgbClr val=\"F0F0F0\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"808080\"/></a:solidFill></a:ln>"
+
+/// Where a shape is, in English Metric Units or in those of its group.
+@derive(Copy)
+struct Frame { left: f64, top: f64, width: f64, height: f64 }
+
+/// What the shapes of a sheet are made from.
+struct Canvas {
+    /// The drawings of the workbook, and then the one of this sheet.
+    file: [u8]
+    stream: [u8]
+    grid: view Grid
+    globals: view Globals
+    shelf: view Shelf
+    shapes: view Vec<slide_older.Shape>
+    objects: view Vec<Object>
+    /// The objects by where the shape ends that they belong to.
+    places: view std.BTreeMap<u64, u64>
+}
+
+/// What the new drawing is made of so far.
+struct Sketch {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    links: sheet_older.Connections = sheet_older.Connections.new()
+    store: Store
+    is_too_large: bool = false
+}
+
+/// Adds everything to the sheet. The drawing of the sheet stands behind those of the workbook in the meantime, so that places in
+/// both are places in the same bytes.
+fn ShapeReader.write(
+    mut s: ShapeReader, stream: [u8], grid: Grid, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book,
+) fails { sheet_older.Error, office_files.Error } {
+    let base = globals.drawings.len()
+    globals.drawings.push_bytes(s.bytes)
+    s.bytes = []
+    let sketch = Sketch { store: std.mem.replace(mut shared.pictures, Store {}) }
+    let notes = s.draw(stream, grid, globals, shared.shelf, base, progress, mut sketch, mut book)?
+    globals.drawings.truncate(base)
+    sketch.store.forget_from(base)
+    shared.pictures = std.mem.replace(mut sketch.store, Store {})
+    if sketch.is_too_large { fail error(TOO_LARGE) }
+    let out = std.mem.replace(mut sketch.out, std.bytes.Bytes.new())
+    if !out.is_empty() { book.add_shapes(mut sheet, out.into_str_lossy(), sketch.links)? }
+    book.add_notes(mut sheet, notes, .Needed)
+}
+
+/// Draws all shapes, and gives the notes.
+fn ShapeReader.draw(
+    s: ShapeReader, stream: [u8], grid: Grid, globals: Globals, shelf: Shelf, base: u64, progress: office_files.Progress, mut sketch: Sketch, mut book: sheet_older.Book,
+) -> Vec<sheet_older.Note> fails { sheet_older.Error, office_files.Error } {
+    let file: [u8] = globals.drawings
+    let budget = slide_older.Budget { left: MAX_SHAPES * 4 }
+    let root = slide_older.Record.empty(0)
+    if slide_older.record_at(file, base, file.len) is .Some(own) && own.kind == 0xF002 { root = own }
+    let drawing = slide_older.Drawing.of(file, root, mut budget)
+    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..s.objects.len() { places.insert(s.objects[i].place + base, i) }
+    let canvas = Canvas { file, stream, grid, globals, shelf, shapes: drawing.shapes, objects: s.objects, places }
+    let notes = canvas.notes(s, drawing.order)?
+    if globals.letters.is_old() && !s.objects.is_empty() { book.note("Pictures, shapes, and charts from before Excel 97 are left out.") }
+    for i in 0..s.objects.len() {
+        if s.objects[i].is_embedded {
+            book.note("Files that were embedded in sheets are pictures now, and cannot be opened.")
+            break
+        }
+    }
+    for i in 0..drawing.items.len() {
+        if i % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        canvas.anchored(drawing.items[i], mut sketch, mut book)
+        if sketch.is_too_large { break }
+    }
+    notes
+}
+
+/// The object that a shape is to Excel.
+fn Canvas.object(c: Canvas, shape: slide_older.Shape) -> Option<u64> { c.places.get_cloned(shape.client?.end) }
+
+fn Canvas.look(c: Canvas, shape: slide_older.Shape) -> slide_older.Look {
+    slide_older.Look { file: c.file, layers: [shape.props, c.shelf.defaults], palette: c.globals.colors.clone() }
+}
+
+fn Canvas.font(c: Canvas, number: Option<u16>) -> Option<view sheet_older.Font> { c.globals.looks.fonts.get_view(font_index(number?)) }
+
+/// The notes with their texts and the places of their boxes.
+fn Canvas.notes(c: Canvas, s: ShapeReader, order: [u64]) -> Vec<sheet_older.Note> fails { sheet_older.Error } {
+    // The shape of each note by the number of its object. Of several, the last one.
+    let boxes: std.BTreeMap<u16, u64> = std.BTreeMap.new()
+    for at in order {
+        let .Some(object) = c.object(c.shapes[at]) else { continue }
+        if c.objects[object].kind == NOTE { boxes.insert(c.objects[object].id, at) }
+    }
+    let out: Vec<sheet_older.Note> = []
+    let left = MAX_NOTE_BYTES
+    // Only the first note of each cell counts.
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..s.notes.len() {
+        if !seen.insert(cell_key(s.notes[i].at)) { continue }
+        out.push(c.note(s.notes[i], boxes.get_cloned(s.notes[i].object), mut left)?)
+    }
+    for i in 0..s.old_notes.len() {
+        if !seen.insert(cell_key(s.old_notes[i].at)) { continue }
+        out.push(sheet_older.Note { at: s.old_notes[i].at, text: [sheet_older.TextPart { text: s.old_notes[i].text.clone() }] })
+    }
+    out
+}
+
+fn cell_key(at: sheet_older.CellAt) -> u64 { at.row.to_u64() << 32 | at.col.to_u64() }
+
+fn Canvas.note(c: Canvas, note: NotePlace, shape: Option<u64>, mut left: u64) -> sheet_older.Note fails { sheet_older.Error } {
+    let out = sheet_older.Note { at: note.at, author: note.author.clone(), is_shown: note.is_shown }
+    let .Some(at) = shape else { return out }
+    if c.object(c.shapes[at]) is .Some(object) && c.objects[object].text is .Some(text) {
+        let cost = text.cost()
+        if cost > left { fail error(TOO_LARGE) }
+        left -= cost
+        for piece in text.pieces() {
+            let look: Option<sheet_older.Element> = if c.font(piece.font) is .Some(font) { .Some(font.element(.Run)) } else { .None }
+            out.text.push(sheet_older.TextPart { text: piece.text.clone(), look })
+        }
+    }
+    if c.shapes[at].client_anchor is .Some(anchor) && c.grid.corners(anchor.bytes(c.file)) is .Some(corners) {
+        let from = corners.from.pixels()
+        let to = corners.to.pixels()
+        out.place = .Some([from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]])
+    }
+    if c.look(c.shapes[at]).get(slide_older.FILL_COLOR) is .Some(value) {
+        let red = (value & 0xFF).to_u8()
+        match value >> 24 {
+            0 => { out.fill = .Some([red, (value >> 8 & 0xFF).to_u8(), (value >> 16 & 0xFF).to_u8()]) }
+            8 => { out.fill = c.globals.colors.get_cloned(red.to_u64()) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A shape directly on the sheet, with what is in it.
+fn Canvas.anchored(c: Canvas, item: slide_older.Item, mut sketch: Sketch, mut book: sheet_older.Book) {
+    if c.shapes[item.shape].is_deleted() || c.shapes[item.shape].is_background() { return }
+    let .Some(anchor) = c.shapes[item.shape].client_anchor else { return }
+    let bytes = anchor.bytes(c.file)
+    let .Some(corners) = c.grid.corners(bytes) else { return }
+    let moves = match bytes[0] & 3 {
+        0 => "twoCell"
+        2 => "oneCell"
+        _ => "absolute"
+    }
+    let start = sketch.out.len()
+    sketch.out.push_str("<xdr:twoCellAnchor editAs=\"$moves\">${corners.from.to_xml("from")}${corners.to.to_xml("to")}")
+    let inner = sketch.out.len()
+    c.item(item, c.frame(corners, c.shapes[item.shape].rotation()), 1.0, mut sketch, mut book)
+    if sketch.out.len() == inner {
+        sketch.out.truncate(start)
+        return
+    }
+    sketch.out.push_str("<xdr:clientData/></xdr:twoCellAnchor>")
+}
+
+fn Canvas.frame(c: Canvas, corners: Corners, rotation: f64) -> Frame {
+    let from = c.grid.point(corners.from)
+    let to = c.grid.point(corners.to)
+    let width = std.f64.max(to.x - from.x, 0.0)
+    let height = std.f64.max(to.y - from.y, 0.0)
+    // Shapes on their side are stored as they look then.
+    let is_sideways = (rotation >= 45.0 && rotation < 135.0) || (rotation >= 225.0 && rotation < 315.0)
+    if !is_sideways { return Frame { left: from.x, top: from.y, width, height } }
+    Frame { left: from.x + (width - height) / 2.0, top: from.y + (height - width) / 2.0, width: height, height: width }
+}
+
+/// `scale` is how many English Metric Units one unit of the frame has, for sizes of letters.
+fn Canvas.item(c: Canvas, item: slide_older.Item, frame: Frame, scale: f64, mut sketch: Sketch, mut book: sheet_older.Book) {
+    if sketch.out.len() > MAX_DRAWING { sketch.is_too_large = true }
+    if sketch.is_too_large { return }
+    let .Some(members) = item.members else {
+        c.shape(c.shapes[item.shape], frame, scale, mut sketch, mut book)
+        return
+    }
+    if c.shapes[item.shape].is_deleted() { return }
+    let .Some(space) = c.shapes[item.shape].space else { return }
+    let start = sketch.out.len()
+    sketch.out.push_str("<xdr:grpSp><xdr:nvGrpSpPr>${c.name(c.shapes[item.shape], "Group")}<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${placed(c.shapes[item.shape], frame)}")
+    sketch.out.push_str("<a:chOff x=\"${space.left}\" y=\"${space.top}\"/><a:chExt cx=\"${space.width()}\" cy=\"${space.height()}\"/></a:xfrm></xdr:grpSpPr>")
+    let inner = sketch.out.len()
+    let own = scale * frame.width / std.num.max(space.width(), 1).to_f64()
+    for i in 0..members.len() {
+        // Groups inside of others have their place among the members too.
+        let .Some(area) = c.shapes[members[i].shape].area() else { continue }
+        let place = Frame { left: area.left.to_f64(), top: area.top.to_f64(), width: area.width().to_f64(), height: area.height().to_f64() }
+        c.item(members[i], place, own, mut sketch, mut book)
+    }
+    if sketch.out.len() == inner { sketch.out.truncate(start) } else { sketch.out.push_str("</xdr:grpSp>") }
+}
+
+/// The id of the link to a picture.
+fn Canvas.link(c: Canvas, record: Option<slide_older.Record>, mut sketch: Sketch, mut book: sheet_older.Book) -> Option<str> {
+    let .Some(part) = sketch.store.part(c.file, record?, mut book) else {
+        book.note("Some pictures are left out because they cannot be read.")
+        return .None
+    }
+    .Some(sketch.links.add("image", part))
+}
+
+/// The fill, line and shadow of a shape.
+fn Canvas.surface(c: Canvas, look: slide_older.Look, kind: u16, mut sketch: Sketch, mut book: sheet_older.Book) -> str {
+    let of = slide_older.SurfaceOf { kind }
+    let picture = slide_older.FillPicture {}
+    let wanted = slide_older.wanted_picture(look, of)
+    if wanted != .Nothing {
+        let record = slide_older.fill_record(c.shelf.pictures, look)
+        if wanted == .Pattern && record is .Some(own) { picture.pattern = sketch.store.pattern(c.file, own) ?? "" }
+        if picture.pattern.is_empty() { picture.link = c.link(record, mut sketch, mut book) ?? "" }
+    }
+    slide_older.surface(look, of, picture).xml
+}
+
+fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, mut sketch: Sketch, mut book: sheet_older.Book) {
+    if shape.is_deleted() { return }
+    let object = c.object(shape)
+    let kind: u16 = 0
+    let has_text = false
+    let is_control = false
+    let action = ""
+    if object is .Some(at) {
+        kind = c.objects[at].kind
+        has_text = c.objects[at].text.is_some()
+        is_control = c.objects[at].is_control()
+        if kind == NOTE { return }
+        if kind == CHART {
+            if c.objects[at].chart is .Some(place) { c.chart(place, shape, frame, mut sketch, mut book) }
+            return
+        }
+        // Some of them Excel makes itself, for lists of values and for filters.
+        if is_control {
+            let is_own = c.objects[at].flags & 0x100 == 0
+            if is_own { book.note("Form controls are now plain shapes, or left out when they had no text.") }
+            if !is_own || !has_text { return }
+        }
+        action = c.action(c.objects[at]) ?? ""
+    }
+    let look = c.look(shape)
+    if shape.kind == PICTURE_SHAPE {
+        c.picture(shape, look, frame, action, mut sketch, mut book)
+        return
+    }
+    let place = placed(shape, frame)
+    let is_text_art = (shape.kind >= 24 && shape.kind <= 31) || (shape.kind >= 136 && shape.kind <= 175)
+    if is_text_art && look.own().text(c.file, slide_older.ART_TEXT) is .Some(text) {
+        let surface = c.surface(look, shape.kind, mut sketch, mut book)
+        let art = ArtText { kind: shape.kind, text: text.clone(), width: frame.width * scale / sheet_older.POINT, height: frame.height * scale / sheet_older.POINT, surface }
+        sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>${c.name(shape, "WordArt")}<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>$RECTANGLE<a:noFill/></xdr:spPr><xdr:txBody>")
+        sketch.out.push_str(art_body(look, art))
+        sketch.out.push_str("</xdr:txBody></xdr:sp>")
+        return
+    }
+    let is_line = shape.kind == 20 || (shape.kind >= 32 && shape.kind <= 40)
+    if is_line && !has_text {
+        // Lines have no fill, and don't say so.
+        let surface = slide_older.surface(look, slide_older.SurfaceOf { kind: shape.kind }, slide_older.FillPicture {}).xml
+        let own = if surface.starts_with("<a:noFill/>") { surface[11..].clone() } else { surface }
+        sketch.out.push_str("<xdr:cxnSp macro=\"$action\"><xdr:nvCxnSpPr>${c.name(shape, "Line")}<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$place</a:xfrm>")
+        sketch.out.push_str(slide_older.geometry_xml(look, shape.kind, frame.width, frame.height))
+        sketch.out.push_str("$own</xdr:spPr></xdr:cxnSp>")
+        return
+    }
+    let label = match shape.kind {
+        _ if kind == BUTTON => "Button"
+        202 => "Text Box"
+        1 => "Rectangle"
+        3 => "Oval"
+        0 => "Freeform"
+        _ => "Shape"
+    }
+    let text_box = if label == "Text Box" { " txBox=\"1\"" } else { "" }
+    sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>${c.name(shape, label)}<xdr:cNvSpPr$text_box/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>")
+    if kind == BUTTON {
+        sketch.out.push_str("$RECTANGLE$BUTTON_LOOK")
+    } else if is_control {
+        sketch.out.push_str("$RECTANGLE<a:noFill/><a:ln><a:noFill/></a:ln>")
+    } else {
+        sketch.out.push_str(slide_older.geometry_xml(look, shape.kind, frame.width, frame.height))
+        let surface = c.surface(look, shape.kind, mut sketch, mut book)
+        sketch.out.push_str(surface)
+    }
+    sketch.out.push_str("</xdr:spPr>")
+    if object is .Some(at) && c.objects[at].text is .Some(text) { c.text_body(text, look, mut sketch.out) }
+    sketch.out.push_str("</xdr:sp>")
+}
+
+fn Canvas.picture(c: Canvas, shape: slide_older.Shape, look: slide_older.Look, frame: Frame, action: str, mut sketch: Sketch, mut book: sheet_older.Book) {
+    let .Some(number) = look.get(slide_older.PICTURE) else { return }
+    let .Some(id) = c.link(slide_older.picture_number(c.shelf.pictures, number), mut sketch, mut book) else { return }
+    let surface = c.surface(look, shape.kind, mut sketch, mut book)
+    sketch.out.push_str("<xdr:pic macro=\"$action\"><xdr:nvPicPr>${c.name(shape, "Picture")}<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>")
+    sketch.out.push_str("${slide_older.picture_fill(look, id, "xdr")}<xdr:spPr>${placed(shape, frame)}</a:xfrm>$RECTANGLE$surface</xdr:spPr></xdr:pic>")
+}
+
+/// The part of a drawing that shows a chart. `id` is the one of the link to it.
+fn chart_graphic(id: str) -> str {
+    "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"$id\"/></a:graphicData></a:graphic></xdr:graphicFrame>"
+}
+
+fn Canvas.chart(c: Canvas, place: u64, shape: slide_older.Shape, frame: Frame, mut sketch: Sketch, mut book: sheet_older.Book) {
+    let .Some(part) = add_chart(c.stream, place, c.globals, mut book) else { return }
+    let id = sketch.links.add("chart", part)
+    // The same place with the name that it has here.
+    let own = placed(shape, frame)
+    sketch.out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>${c.name(shape, "Chart")}<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:${own[3..]}</xdr:xfrm>${chart_graphic(id)}")
+}
+
+/// The macro that a click on the shape runs.
+fn Canvas.action(c: Canvas, object: Object) -> Option<str> {
+    let (from, to) = object.action?
+    let name = marked_text(c.globals, c.stream[from..to], sheet_older.CellAt {})?
+    // A macro in another workbook keeps the number of that workbook.
+    .Some(if name.starts_with("[") { escaped(name) } else { "[0]!${escaped(name)}" })
+}
+
+fn Canvas.name(c: Canvas, shape: slide_older.Shape, kind: str) -> str {
+    let number = std.num.max(shape.id, 1)
+    let name = shape.props.text(c.file, slide_older.NAME) ?? "$kind ${number % 1024}"
+    let out = "<xdr:cNvPr id=\"$number\" name=\"${escaped(name)}\""
+    if shape.props.text(c.file, slide_older.DESCRIPTION) is .Some(words) { out.push(" descr=\"${escaped(words)}\"") }
+    if c.look(shape).flag(slide_older.SHAPE_FLAGS, 1) == .Some(true) { out.push(" hidden=\"1\"") }
+    out.push("/>")
+    out
+}
+
+/// How far the text is from an edge of its shape.
+fn inset(look: slide_older.Look, id: u16, usual: i32) -> i32 { std.num.clamp(look.int(id) ?? usual, 0, 9525000) }
+
+fn Canvas.text_body(c: Canvas, text: ShapeText, look: slide_older.Look, mut out: std.bytes.Bytes) {
+    let anchor = match text.flags >> 4 & 7 {
+        2 => "ctr"
+        3 => "b"
+        4 | 7 => "just"
+        _ => "t"
+    }
+    let align = match text.flags >> 1 & 7 {
+        2 => "ctr"
+        3 => "r"
+        4 => "just"
+        7 => "dist"
+        _ => "l"
+    }
+    let turn = match text.rotation {
+        1 => "wordArtVert"
+        2 => "vert270"
+        3 => "vert"
+        _ => "horz"
+    }
+    let wrap = if look.get(slide_older.WRAP) == .Some(2) { "none" } else { "square" }
+    out.push_str("<xdr:txBody><a:bodyPr vertOverflow=\"clip\" vert=\"$turn\" wrap=\"$wrap\" lIns=\"${inset(look, slide_older.TEXT_LEFT, 91440)}\" tIns=\"${inset(look, slide_older.TEXT_TOP, 45720)}\"")
+    out.push_str(" rIns=\"${inset(look, slide_older.TEXT_RIGHT, 91440)}\" bIns=\"${inset(look, slide_older.TEXT_BOTTOM, 45720)}\" anchor=\"$anchor\"/><a:lstStyle/>")
+    let start = "<a:p><a:pPr algn=\"$align\"/>"
+    out.push_str(start)
+    for piece in text.pieces() {
+        let own = if c.font(piece.font) is .Some(font) { sheet_older.run_look("a:rPr", font, c.globals.colors) } else { "" }
+        push_lines(piece.text, own, "</a:p>$start", mut out)
+    }
+    out.push_str("</a:p></xdr:txBody>")
+}
+
+/// Text as runs with one look. `between` ends a paragraph and starts the next one.
+fn push_lines(text: str, look: str, between: str, mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        if from > 0 { out.push_str(between) }
+        if end > from {
+            let to = end
+            while to > from && text.byte(to - 1) == '\r' { to -= 1 }
+            out.push_str("<a:r>$look<a:t>")
+            office_files.push_escaped(mut out, text[from..to], .Sheet, false)
+            out.push_str("</a:t></a:r>")
+        }
+        if end == text.len() { return }
+        from = end + 1
+    }
+}
+
+/// The place of a shape. The element is still open.
+fn placed(shape: slide_older.Shape, frame: Frame) -> str {
+    let out = "<a:xfrm"
+    let rotation = turn_of(shape.rotation())
+    if rotation != 0 { out.push(" rot=\"$rotation\"") }
+    let (flips_across, flips_down) = shape.flips()
+    if flips_across { out.push(" flipH=\"1\"") }
+    if flips_down { out.push(" flipV=\"1\"") }
+    out.push("><a:off x=\"${whole_text(frame.left)}\" y=\"${whole_text(frame.top)}\"/><a:ext cx=\"${whole_text(frame.width)}\" cy=\"${whole_text(frame.height)}\"/>")
+    out
+}
+
+/// The drawing that is one chart, for a sheet that is nothing else.
+fn whole_chart(id: str) -> str {
+    "<xdr:absoluteAnchor><xdr:pos x=\"0\" y=\"0\"/><xdr:ext cx=\"8600000\" cy=\"5900000\"/><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"Chart 1\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>${chart_graphic(id)}<xdr:clientData/></xdr:absoluteAnchor>"
+}

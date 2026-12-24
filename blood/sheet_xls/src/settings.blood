@@ -1,0 +1,339 @@
+/// The settings of a sheet in an .xls, such as its views, columns and paper.
+namespace sheet_xls
+
+/// More page breaks than Excel accepts on a sheet.
+const MAX_BREAKS: u64 = 1024
+
+/// An area as the key of a map.
+@derive(Copy, Eq, Ord)
+struct AreaKey { top: u32, left: u32, bottom: u32, right: u32 }
+
+fn AreaKey.of(area: sheet_model.Area) -> AreaKey { AreaKey { top: area.top, left: area.left, bottom: area.bottom, right: area.right } }
+
+struct SheetReader {
+    own: sheet_older.Settings = sheet_older.Settings {}
+    /// The last link of each area.
+    links: std.BTreeMap<AreaKey, u64> = std.BTreeMap.new()
+}
+
+/// The view that the records after it are about.
+fn SheetReader.has_view(s: SheetReader) -> Option<u64> { if s.own.views.is_empty() { .None } else { .Some(s.own.views.len() - 1) } }
+
+/// Reads a record if it is about settings.
+fn SheetReader.read(mut s: SheetReader, record: Record, letters: Letters) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x0C => s.calculate("iterateCount", r.u16()?, 100)
+        0x0D => {
+            let mode = r.u16()?
+            if mode != 1 { s.own.calculation.set("calcMode", if mode == 0 { "manual" } else { "autoNoTable" }) }
+        }
+        0x0F => if r.u16()? == 0 { s.own.calculation.set("refMode", "R1C1") }
+        0x10 => {
+            let delta = r.f64()?
+            if delta.is_finite() && delta != 0.001 { s.own.calculation.set("iterateDelta", sheet_older.decimal(delta)) }
+        }
+        0x11 => s.calculate("iterate", r.u16()?, 0)
+        0x12 => if r.u16()? != 0 { s.own.is_protected = true }
+        0x13 => {
+            let password = r.u16()?
+            if password != 0 { s.own.protection.set("password", short_password(password)) }
+        }
+        0x63 => if r.u16()? != 0 { s.own.protection.set("objects", "1") }
+        0xDD => if r.u16()? != 0 { s.own.protection.set("scenarios", "1") }
+        0x867 => s.read_permissions(record)?
+        0x14 | 0x15 | 0x1A | 0x1B | 0x26 | 0x27 | 0x28 | 0x29 | 0x2A | 0x2B | 0x83 | 0x84 | 0x89C | 0xA1 => s.read_page(record, letters)?
+        0x1D => s.read_selection(mut r)?
+        0x41 => s.read_pane(mut r)?
+        0xA0 => {
+            let part = r.u16()?.to_f64()
+            let scale = part / r.u16()?.to_f64() * 100.0
+            if scale >= 10.0 && scale <= 400.0 { s.own.views[s.has_view()?].set("zoomScale", "${rounded_even(scale)}") }
+        }
+        0x23E => s.read_view(mut r)?
+        0x55 => { s.own.base_width = .Some(r.u16()?) }
+        0x99 => { s.own.usual_width = .Some(r.u16()?.to_f64() / 256.0) }
+        0x7D => s.read_columns(mut r)?
+        0x80 => {
+            r.skip(4)?
+            let rows = r.u16()?.to_u32()
+            s.own.levels = sheet_older.GroupLevels { rows, cols: r.u16()?.to_u32() }
+        }
+        0x81 => s.read_properties(r.u16()?.to_u32())
+        0x225 => {
+            s.own.has_row_height = true
+            s.read_row_format(mut r)?
+        }
+        0xE5 => for area in read_areas(mut r) { s.own.merges.push(area) }
+        0x1B8 => s.read_link(record)?
+        0x800 => s.read_tip(mut r)?
+        0x862 => s.own.properties.push(tab_color(record)?)
+        0x1BA => {
+            let name = r.long_text()?
+            if !name.is_empty() { s.own.properties.set("codeName", name) }
+        }
+        0x9B => s.own.properties.set("filterMode", "1")
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// A positive number without its fraction. One in the middle goes to the even one.
+fn rounded_even(value: f64) -> u32 {
+    let whole = std.f64.floor(value)
+    let rest = value - whole
+    let out = whole.to_u32()
+    if rest > 0.5 || (rest == 0.5 && out % 2 == 1) { out + 1 } else { out }
+}
+
+fn SheetReader.calculate(mut s: SheetReader, name: str, value: u16, usual: u16) { if value != usual { s.own.calculation.set(name, "$value") } }
+
+/// What a flag is called, and what it is unless the file says otherwise.
+struct Flag { bit: u32, name: str, usual: bool = false }
+
+/// Sets the flags that are not as usual.
+fn set_unusual(mut e: sheet_older.Element, flags: u32, known: [Flag]) {
+    for i in 0..known.len { if has_bit(flags, known[i].bit) != known[i].usual { e.set(known[i].name, if known[i].usual { "0" } else { "1" }) } }
+}
+
+const ALLOWED: [Flag; 11] = [
+    Flag { bit: 2, name: "formatCells" },
+    Flag { bit: 3, name: "formatColumns" },
+    Flag { bit: 4, name: "formatRows" },
+    Flag { bit: 5, name: "insertColumns" },
+    Flag { bit: 6, name: "insertRows" },
+    Flag { bit: 7, name: "insertHyperlinks" },
+    Flag { bit: 8, name: "deleteColumns" },
+    Flag { bit: 9, name: "deleteRows" },
+    Flag { bit: 11, name: "sort" },
+    Flag { bit: 12, name: "autoFilter" },
+    Flag { bit: 13, name: "pivotTables" },
+]
+
+/// What people may do in a protected sheet.
+fn SheetReader.read_permissions(mut s: SheetReader, record: Record) -> Option<()> {
+    let r = record.newer()
+    if r.u16()? != 2 { return .None }
+    r.skip(1)?
+    if r.u32()? != 0xFFFFFFFF { return .None }
+    let allowed = r.u32()?
+    for i in 0..ALLOWED.len() { if has_bit(allowed, ALLOWED[i].bit) { s.own.protection.set(ALLOWED[i].name, "0") } }
+    if !has_bit(allowed, 10) { s.own.protection.set("selectLockedCells", "1") }
+    if !has_bit(allowed, 14) { s.own.protection.set("selectUnlockedCells", "1") }
+    .Some(())
+}
+
+/// Reads a record about how the sheet is printed.
+fn SheetReader.read_page(mut s: SheetReader, record: Record, letters: Letters) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x14 | 0x15 => {
+            if r.is_empty() { return .None }
+            let count = text_length(mut r, letters)?
+            s.own.page.texts[(record.kind - 0x14).to_u64()] = letters.read(mut r, count)?
+        }
+        0x1A | 0x1B => for _ in 0..r.u16()? {
+            let place = r.u16()?.to_u32()
+            let ends: Option<sheet_older.BreakEnds> = .None
+            if !letters.is_old() {
+                let from = r.u16()?.to_u32()
+                ends = .Some(sheet_older.BreakEnds { from, to: r.u16()?.to_u32() })
+            }
+            let own = sheet_older.Break { place, ends, is_own: true }
+            if record.kind == 0x1A { push_break(mut s.own.page.col_breaks, own) } else { push_break(mut s.own.page.row_breaks, own) }
+        }
+        0x26 => { s.own.page.margins.left = .Some(r.f64()?) }
+        0x27 => { s.own.page.margins.right = .Some(r.f64()?) }
+        0x28 => { s.own.page.margins.top = .Some(r.f64()?) }
+        0x29 => { s.own.page.margins.bottom = .Some(r.f64()?) }
+        0x2A => { s.own.page.prints_headings = r.u16()? != 0 }
+        0x2B => { s.own.page.prints_grid = r.u16()? != 0 }
+        0x83 => { s.own.page.is_centered_across = r.u16()? != 0 }
+        0x84 => { s.own.page.is_centered_down = r.u16()? != 0 }
+        0x89C => s.read_other_headers(record)?
+        _ => s.read_setup(mut r)?
+    }
+    .Some(())
+}
+
+fn push_break(mut list: Vec<sheet_older.Break>, own: sheet_older.Break) { if list.len() < MAX_BREAKS { list.push(own) } }
+
+/// The headers and footers of even pages and of the first one.
+fn SheetReader.read_other_headers(mut s: SheetReader, record: Record) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    // Views that someone saved have an identifier here.
+    for byte in r.take(16)? { if byte != 0 { return .None } }
+    let flags = r.u16()?.to_u32()
+    s.own.page.has_even = has_bit(flags, 0)
+    s.own.page.has_first = has_bit(flags, 1)
+    s.own.page.keeps_size = !has_bit(flags, 2)
+    s.own.page.ignores_margins = !has_bit(flags, 3)
+    let counts = [r.u16()?, r.u16()?, r.u16()?, r.u16()?]
+    for i in 0..4u64 { if counts[i] > 0 { s.own.page.texts[i + 2] = r.long_text()? } }
+    .Some(())
+}
+
+fn SheetReader.read_setup(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let paper = sheet_older.Paper {}
+    paper.size = r.u16()?
+    paper.scale = r.u16()?
+    paper.first_page = r.i16()?
+    paper.fit_width = r.u16()?
+    paper.fit_height = r.u16()?
+    paper.flags = r.u16()?
+    paper.dots_across = r.u16()?
+    paper.dots_down = r.u16()?
+    s.own.page.margins.header = .Some(r.f64()?)
+    s.own.page.margins.footer = .Some(r.f64()?)
+    paper.copies = r.u16()?
+    s.own.page.setup = .Some(paper.element())
+    .Some(())
+}
+
+fn SheetReader.read_pane(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let across = r.u16()?.to_f64()
+    let down = r.u16()?.to_f64()
+    let first = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
+    let active = r.u16()?
+    let at = s.has_view()?
+    let is_frozen = s.own.views[at].attribute("frozen").is_some()
+    s.own.views[at].remove("frozen")
+    let pane: sheet_older.Node = .Element(sheet_older.Pane { across, down, first, active, is_frozen }.element())
+    if place_of(s.own.views[at], "pane") is .Some(old) {
+        s.own.views[at].children[old] = pane
+    } else {
+        // It comes before the selections.
+        s.own.views[at].children.push(pane)
+        for i in 0..s.own.views[at].children.len() { s.own.views[at].children.swap(i, s.own.views[at].children.len() - 1) }
+    }
+    .Some(())
+}
+
+fn SheetReader.read_selection(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let pane = r.u8()?.to_u32()
+    let cell = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
+    let active = r.u16()?
+    let count = r.u16()?
+    let at = s.has_view()?
+    let others: u64 = 0
+    for i in 0..s.own.views[at].children.len() { if s.own.views[at].children[i] is .Element(own) && own.name == "selection" { others += 1 } }
+    if others >= 4 { return .Some(()) }
+    let areas: Vec<sheet_model.Area> = []
+    for _ in 0..count {
+        let .Some(area) = read_small_area(mut r) else { break }
+        areas.push(area)
+    }
+    if areas.is_empty() { return .Some(()) }
+    let e = sheet_older.Element.new("selection")
+    if sheet_older.pane_name(pane) is .Some(name) && name != "topLeft" { e.set("pane", name) }
+    e.set("activeCell", cell.name())
+    if active > 0 && active < count { e.set("activeCellId", "$active") }
+    e.set("sqref", sheet_older.area_list(areas))
+    s.own.views[at].push(e)
+    .Some(())
+}
+
+const VIEW_FLAGS: [Flag; 7] = [
+    Flag { bit: 0, name: "showFormulas" },
+    Flag { bit: 1, name: "showGridLines", usual: true },
+    Flag { bit: 2, name: "showRowColHeaders", usual: true },
+    Flag { bit: 4, name: "showZeros", usual: true },
+    Flag { bit: 6, name: "rightToLeft" },
+    Flag { bit: 9, name: "tabSelected" },
+    Flag { bit: 7, name: "showOutlineSymbols", usual: true },
+]
+
+fn SheetReader.read_view(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let flags = r.u16()?.to_u32()
+    let first = sheet_older.CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() }
+    let color = r.u16()?
+    let e = sheet_older.Element.new("sheetView")
+    set_unusual(mut e, flags, VIEW_FLAGS)
+    // The next record says where, and takes this away again.
+    if has_bit(flags, 3) { e.set("frozen", "1") }
+    if has_bit(flags, 11) { e.set("view", "pageBreakPreview") }
+    if first.row > 0 || first.col > 0 { e.set("topLeftCell", first.name()) }
+    if !has_bit(flags, 5) && color <= 64 {
+        e.set("defaultGridColor", "0")
+        e.set("colorId", "$color")
+    }
+    let _ = r.skip(2)
+    if r.u16() is .Some(preview) && r.u16() is .Some(normal) {
+        if preview >= 10 && preview <= 400 { e.set("zoomScaleSheetLayoutView", "$preview") }
+        if normal >= 10 && normal <= 400 { e.set("zoomScaleNormal", "$normal") }
+    }
+    // Only as many as there are windows are written. The last one takes what belongs to the rest.
+    if s.own.views.len() > MAX_WINDOWS { s.own.views.truncate(MAX_WINDOWS) }
+    s.own.views.push(e)
+    .Some(())
+}
+
+fn SheetReader.read_columns(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let first = r.u16()?.to_u32() + 1
+    let last = r.u16()?.to_u32() + 1
+    let width = r.u16()?.to_f64() / 256.0
+    let look = r.u16()?.to_u32()
+    let flags = r.u16()?
+    // The last column stands for all that newer sheets have after it.
+    if last >= 256 { last = sheet_model.MAX_COLS }
+    if first <= last { s.own.columns.push(sheet_older.ColumnSpan { first, last, width, look, flags }) }
+    .Some(())
+}
+
+const OUTLINE_FLAGS: [Flag; 3] = [Flag { bit: 5, name: "applyStyles" }, Flag { bit: 6, name: "summaryBelow", usual: true }, Flag { bit: 7, name: "summaryRight", usual: true }]
+const PROPERTY_FLAGS: [Flag; 2] = [Flag { bit: 14, name: "transitionEvaluation" }, Flag { bit: 15, name: "transitionEntry" }]
+
+fn SheetReader.read_properties(mut s: SheetReader, flags: u32) {
+    s.own.is_dialog = has_bit(flags, 4)
+    set_unusual(mut s.own.outline, flags, OUTLINE_FLAGS)
+    s.own.fits_page = has_bit(flags, 8)
+    set_unusual(mut s.own.properties, flags, PROPERTY_FLAGS)
+    if !has_bit(flags, 0) { s.own.page.shows_breaks = .Some(false) }
+}
+
+const ROW_FLAGS: [Flag; 4] = [Flag { bit: 0, name: "customHeight" }, Flag { bit: 1, name: "zeroHeight" }, Flag { bit: 2, name: "thickTop" }, Flag { bit: 3, name: "thickBottom" }]
+
+/// Settings of rows without their own.
+fn SheetReader.read_row_format(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    let flags = r.u16()?.to_u32()
+    s.own.row_format.set("defaultRowHeight", sheet_older.decimal(r.u16()?.to_f64() / 20.0))
+    set_unusual(mut s.own.row_format, flags, ROW_FLAGS)
+    .Some(())
+}
+
+fn SheetReader.read_link(mut s: SheetReader, record: Record) -> Option<()> {
+    let joined = record.joined()
+    if joined.len() < 24 { return .None }
+    let start = record.reader()
+    let area = read_area(mut start)?
+    let r = sheet_older.ByteReader.new(joined[24..])
+    let link = sheet_older.Link.read(area, mut r)?
+    s.links.insert(AreaKey.of(area), s.own.links.len())
+    s.own.links.push(link)
+    .Some(())
+}
+
+/// The text that a link shows below the mouse.
+fn SheetReader.read_tip(mut s: SheetReader, mut r: sheet_older.ByteReader) -> Option<()> {
+    r.skip(2)?
+    let area = read_area(mut r)?
+    let tip = r.wide(r.left() / 2)?
+    let end = tip.len()
+    while end > 0 && tip.byte(end - 1) == 0 { end -= 1 }
+    s.own.links[s.links.get_cloned(AreaKey.of(area))?].tip = .Some(tip[..end].clone())
+    .Some(())
+}
+
+/// The color of a sheet's tab.
+fn tab_color(record: Record) -> Option<sheet_older.Element> {
+    let r = after_header(record.data)?
+    let size = r.u32()?
+    let plain = r.u32()? & 0x7F
+    if size >= 0x28 {
+        r.skip(4)?
+        return .Some(read_color(mut r)?.element("tabColor"))
+    }
+    if plain == 0x7F { return .None }
+    .Some(sheet_older.Color.indexed(plain).element("tabColor"))
+}

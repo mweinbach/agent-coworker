@@ -1,0 +1,237 @@
+/// The tests of the reader in Rust.
+namespace sheet_xls
+
+/// One of the workbooks that the tests in Rust build. Its parts are compared one by one in `interop_tests.blood`.
+fn built_file(number: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+    interop_files(office_fixtures.json("${INTEROP}workbooks.json")?)?[number].clone()
+}
+
+fn converted_file(move file: Vec<u8>) -> sheet_older.Converted fails { sheet_older.Error } { convert_xls(file, true, office_files.Progress.new())? }
+
+test "text goes on in the next record" {
+    let stream = joined_bytes([
+        made_record(1, b"abc"), made_record(CONTINUE, [1, 'd', 0, 0xAC, 0x20]), made_record(CONTINUE, [0, 'e', 'f']), made_record(EOF, []),
+    ])
+    let at: u64 = 0
+    let .Some(first) = next_record(stream, mut at) else { return assert false }
+    let .Some(last) = next_record(stream, mut at) else { return assert false }
+    assert last.kind == EOF && next_record(stream, mut at).is_none()
+    let joined = Joined.new(first)
+    assert joined.text(7, false) == .Some("abcd€ef")
+    assert joined.u8().is_none()
+    assert first.joined().len() == 11
+}
+
+test "a record can be cut short" {
+    let at: u64 = 0
+    let .Some(record) = next_record([6, 0, 9, 0, 1, 2], mut at) else { return assert false }
+    assert record.data.len == 2 && record.data[1] == 2
+    assert next_record([6, 0, 9, 0, 1, 2], mut at).is_none()
+    let far: u64 = 5
+    assert next_record([1], mut far).is_none()
+}
+
+test "addresses are spelled out" {
+    assert address_of("\u{1}\u{1}CMy Files\u{3}Book 1.xls") == "file:///C:\\My%20Files\\Book%201.xls"
+    assert address_of("\u{1}\u{1}@server\u{3}share\u{3}a.xls") == "file:///\\\\server\\share\\a.xls"
+    assert address_of("\u{1}Book.xls") == "Book.xls"
+    assert address_of("\u{1}\u{4}up\u{3}Book.xls") == "../up/Book.xls"
+    assert address_of("\u{1}\u{5}\u{14}http://a.example/b.xls") == "http://a.example/b.xls"
+    // Marks with nothing after them.
+    assert address_of("\u{1}\u{1}") == "file:///" && address_of("\u{5}") == "" && address_of("") == ""
+}
+
+test "shapes, pictures, notes and charts come along" {
+    provide { std.sys.Host } {
+        let made = converted_file(built_file(2)?)?
+        assert made.notes.len() == 0
+        let drawing = part_of(made, "xl/drawings/drawing1.xml")?
+        assert drawing.contains("Hello") && drawing.contains("Run") && !drawing.contains("Check")
+        assert count_of(drawing, "<xdr:twoCellAnchor") == 5
+        assert between(drawing, "<a:solidFill><a:srgbClr val=\"", "\"") == "FFFFCC"
+        assert drawing.contains("macro=\"[0]!Click\"")
+        assert drawing.contains("<a:blip r:embed=\"rId1\"")
+        let notes = part_of(made, "xl/comments1.xml")?
+        assert notes.contains("Check this") && notes.contains("<author>Ann</author>")
+        assert between(part_of(made, "xl/charts/chart1.xml")?, "<c:title>", "</c:title>").contains("Weights &amp; sizes")
+        // The second sheet is only a chart.
+        assert part_of(made, "xl/workbook.xml")?.contains("name=\"Chart1\"")
+        assert part_of(made, "xl/chartsheets/sheet1.xml")?.contains("<drawing ")
+    }
+}
+
+test "values, formulas and formats are read" {
+    provide { std.sys.Host } {
+        let made = converted_file(office_fixtures.bytes("workbook.xls")?)?
+        let book = part_of(made, "xl/workbook.xml")?
+        assert book.contains("name=\"Sales\"") && book.contains("name=\"Notes &amp; more\"")
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<f>SUM(C2:C5)</f><v>99579.93</v>")
+        assert part_of(made, "xl/worksheets/sheet2.xml")?.contains("<mergeCell ref=\"C4:D4\"/>")
+        assert part_of(made, "xl/sharedStrings.xml")?.contains("First line\nSecond   line")
+    }
+}
+
+test "shared and array formulas keep their areas" {
+    // The cells of a shared formula only point at its first one.
+    let tokens: Vec<u8> = [0x4C, 0, 0, 0xFF, 0xC0, 0x1E, 2, 0, 5]
+    let shared = Data.new().n16([0, 2]).n8([1, 1, 0, 3]).n16([9]).n8(tokens).record(0x4BC)
+    let array_tokens: Vec<u8> = [0x65, 0, 0, 2, 0, 0, 0xC0, 0, 0xC0, 0x65, 0, 0, 2, 0, 0, 0xC0, 0, 0xC0, 5]
+    let array = Data.new().n16([4, 4]).n8([2, 3]).n16([0, 0, 0, 19]).n8(array_tokens).record(0x221)
+    let made = converted(one_sheet([
+        number_cell(0, 0, 7.0), formula_cell(0, 1, 14.0, [1, 0, 0, 1, 0]), shared, number_cell(1, 0, 7.0), formula_cell(1, 1, 14.0, [1, 0, 0, 1, 0]),
+        number_cell(2, 0, 7.0), formula_cell(2, 1, 14.0, [1, 0, 0, 1, 0]), formula_cell(4, 2, 49.0, [1, 4, 0, 2, 0]), array, formula_cell(4, 3, 49.0, [1, 4, 0, 2, 0]),
+    ]))?
+    let sheet = first_sheet(made)?
+    assert sheet.contains("<f t=\"shared\" ref=\"B1:B3\" si=\"0\">A1*2</f><v>14</v>")
+    assert count_of(sheet, "<f t=\"shared\" si=\"0\"/><v>14</v>") == 2
+    assert sheet.contains("<f t=\"array\" ref=\"C5:D5\">A1:A3*A1:A3</f><v>49</v>")
+    assert between(sheet, "<c r=\"D5\"", "</c>").ends_with("><v>49</v>")
+    assert made.notes.len() == 0
+}
+
+test "formulas with unknown parts keep their value" {
+    let made = converted(one_sheet([formula_cell(0, 0, 5.0, [0x7F, 1, 2]), formula_cell(1, 0, 6.0, [5])]))?
+    assert !first_sheet(made)?.contains("<f") && first_sheet(made)?.contains("<v>5</v>")
+    assert made.notes[0] == "2 formulas could not be read. The last value stays instead."
+}
+
+test "settings of the sheet come along" {
+    provide { std.sys.Host } {
+        let made = converted_file(built_file(5)?)?
+        let sheet = first_sheet(made)?
+        for words in [
+            "topLeftCell=\"B4\"", "state=\"frozen\"", "<mergeCell ref=\"A6:C6\"/>", "<sheetProtection sheet=\"1\"", "scale=\"80\"",
+            "<conditionalFormatting sqref=\"B2:B4\">", "operator=\"greaterThan\"", "<formula>20</formula>", "type=\"list\"", "ht=\"45\"",
+        ] { assert sheet.contains(words) }
+        assert between(sheet, "<col ", "/>").contains("min=\"2\"") && between(sheet, "<col ", "/>").contains("hidden=\"1\"")
+        assert between(part_of(made, "xl/styles.xml")?, "<dxf>", "</dxf>").contains("<fill>")
+    }
+}
+
+test "workbooks from before Excel 97 are read" {
+    provide { std.sys.Host } {
+        let made = converted_file(built_file(6)?)?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("Café") || part_of(made, "xl/sharedStrings.xml")?.contains("Café")
+        assert sheet.contains("<f>SUM(B1:B2)</f><v>3.5</v>")
+        assert part_of(made, "xl/styles.xml")?.contains("formatCode=\"0.00\"") || sheet.contains("s=\"2\"")
+        assert part_of(made, "xl/comments1.xml")?.contains("Warm")
+    }
+}
+
+test "protected and damaged workbooks say so" {
+    assert outcome(container("EncryptedPackage", b"x")?) == sheet_older.PASSWORD_PROTECTED
+    // Three ways to encrypt the records.
+    for own in [[1u8, 0, 1, 0], [0u8, 0, 1, 2], [1u8, 0, 2, 0]] {
+        let locked = TestBook { before: made_record(0x2F, own), sheets: [TestSheet {}] }
+        assert outcome(locked.file()?) == sheet_older.PASSWORD_PROTECTED
+    }
+    assert outcome(container("WordDocument", b"x")?) == NO_WORKBOOK
+    assert outcome(container("Workbook", b"nothing")?).contains("cannot be read")
+    assert outcome([]).contains("cannot be read")
+}
+
+test "sheets that share their records are refused" {
+    // Many entries of the list that all point at the same large sheet.
+    let stream = made_start(0x600, 5)
+    let entry = listed_sheet(0x600, 0, TestSheet { name: "S" }).len()
+    let place = stream.len() + entry * 40 + 4
+    for _ in 0..40 { stream.push_bytes(listed_sheet(0x600, place, TestSheet { name: "S" })) }
+    stream.push_bytes(made_record(EOF, []))
+    stream.push_bytes(made_start(0x600, 0x10))
+    for row in 0..500u16 { stream.push_bytes(number_cell(row, 0, 1.0)) }
+    stream.push_bytes(made_record(EOF, []))
+    assert stream_outcome(stream)? == DAMAGED
+}
+
+/// The ways to draw series, in the order of the sheets in the workbook of the tests.
+const KINDS: [str; 15] = [
+    "barChart", "bar3DChart", "lineChart", "line3DChart", "pieChart", "pie3DChart", "doughnutChart", "ofPieChart", "areaChart", "area3DChart", "scatterChart",
+    "bubbleChart", "radarChart", "surfaceChart", "surface3DChart",
+]
+
+test "every kind of chart has its element" {
+    provide { std.sys.Host } {
+        let made = converted_file(built_file(3)?)?
+        assert made.notes.len() == 0
+        for i in 0..KINDS.len {
+            let name = KINDS[i]
+            let chart = part_of(made, "xl/charts/chart${i + 1}.xml")?
+            let group = between(chart, "<c:$name>", "</c:$name>")
+            assert count_of(group, "<c:ser>") == 2
+            let known: u64 = 0
+            for axis in ["catAx", "valAx", "serAx", "dateAx"] { known += count_of(chart, "<c:$axis>") }
+            assert count_of(group, "<c:axId ") == known
+            assert (known == 0) == (name.contains("ie") || name.contains("dough"))
+        }
+    }
+}
+
+test "series keep their values, trends and errors" {
+    provide { std.sys.Host } {
+        let chart = part_of(converted_file(built_file(3)?)?, "xl/charts/chart1.xml")?
+        let first = between(chart, "<c:ser>", "</c:ser>")
+        for words in ["trendlineType val=\"linear\"", "forward val=\"2\"", "errBarType val=\"plus\"", "errValType val=\"percentage\""] { assert first.contains(words) }
+        let values = between(first, "<c:val>", "</c:val>")
+        assert values.contains("<c:f>Data!$$B$$2:$$B$$4</c:f>") && count_of(values, "<c:pt ") == 3
+        // The bars lie on their side, one on the other.
+        for words in ["<c:barDir val=\"bar\"/>", "<c:grouping val=\"stacked\"/>", "<c:overlap val=\"100\"/>"] { assert chart.contains(words) }
+    }
+}
+
+/// Adds a project with macros to an .xls, as Excel has it there.
+fn with_project(move file: Vec<u8>, move project: Vec<u8>) -> Vec<u8> fails { office_files.Error } {
+    let out = office_files.CompoundFile.open(file)?
+    let from = office_files.CompoundFile.open(project)?
+    out.make_storage("_VBA_PROJECT_CUR")?
+    for entry in from.walk("") {
+        let path = "_VBA_PROJECT_CUR/${entry.path}"
+        if entry.is_storage { out.make_storage(path)? } else { out.put(path, from.read(entry.path)?)? }
+    }
+    out.write()?
+}
+
+fn project_of(made: sheet_older.Converted) -> Vec<u8> fails { office_files.Error } { office_files.Package.open(made.bytes.clone(), .Sheet)?.read("xl/vbaProject.bin")? }
+
+test "macros go into the new file when it can have them" {
+    provide { std.sys.Host } {
+        let old = office_fixtures.bytes("macros.xls")?
+        let made = converted_file(old.clone())?
+        assert made.has_macros && vba_projects.extract_project(old.clone())? == .Some(project_of(made)?)
+        let plain = convert_xls(old, false, office_files.Progress.new())?
+        assert !plain.has_macros && plain.notes[0].starts_with("The macros are left out.")
+        assert !office_files.Package.open(plain.bytes.clone(), .Sheet)?.has("xl/vbaProject.bin")
+    }
+}
+
+test "forms go into the new file" {
+    provide { std.sys.Host } {
+        let form = vba_projects.Form { name: "Entry" }
+        let project = vba_projects.sample_project_with_forms([("Entry", .Form, "")], [form])?
+        let made = converted_file(with_project(office_fixtures.bytes("workbook.xls")?, project.clone())?)?
+        let forms = vba_projects.read_forms(project_of(made)?)?
+        assert forms.len() == 1 && forms == vba_projects.read_forms(project)?
+    }
+}
+
+/// Draws one dark point for each picture that isn't made of pixels.
+@derive(Copy)
+struct DarkPoints {}
+
+impl drawing_raster.VectorPictures for DarkPoints {
+    fn draw(_vectors: DarkPoints, _bytes: [u8]) -> Option<drawing.Picture> fails { drawing_raster.Error } { .Some(drawing.Picture { width: 1, height: 1, rgba: [0, 0, 0, 255] }) }
+}
+
+test "pictures of older Macs are drawn again by who can" {
+    let drawn = std.compress.deflate.deflate_zlib(b"a picture of an older Mac")
+    let own = Data.new().n8([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).n32([25, 0, 0, 90, 90, 900, 900, drawn.len().to_u32()]).n8([0, 0xFE]).n8(drawn)
+    let book = drawn_sheet(picture_shape(), made_object(PICTURE_OBJECT, 2))
+    book.after.push_bytes(store_of(4, own.bytes))
+    let plain = office_files.Package.open(converted(book)?.bytes.clone(), .Sheet)?
+    assert plain.has("xl/media/image1.pict") && !plain.has("xl/media/image1.png")
+    let made = convert_xls_with(book.file()?, true, office_files.Progress.new(), DarkPoints {})?
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    assert drawing_raster.decode(package.read("xl/media/image1.png")?)?.width == 1
+    assert !package.has("xl/media/image1.pict")
+}

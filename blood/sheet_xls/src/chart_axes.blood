@@ -1,0 +1,304 @@
+/// The axes of a chart.
+namespace sheet_xls
+
+/// The number by which charts know their first axis.
+const FIRST_AXIS: u64 = 5000
+
+@derive(Copy, Eq)
+enum AxisRole { Category, Value, Series }
+
+fn AxisRole.number(role: AxisRole, axes: u64) -> u64 {
+    FIRST_AXIS + axes * 10 + match role {
+        .Category => 0
+        .Value => 1
+        .Series => 2
+    }
+}
+
+/// Where one axis meets another.
+@derive(Copy)
+enum Crossing { Usual, End, At(f64) }
+
+fn Crossing.xml(crossing: Crossing) -> str {
+    match crossing {
+        .Usual => chart_value("crosses", "autoZero")
+        .End => chart_value("crosses", "max")
+        .At(place) => chart_value("crossesAt", sheet_older.decimal(place))
+    }
+}
+
+struct Axis {
+    /// The record about it. Without one the axis isn't shown.
+    node: u64
+    role: AxisRole
+    /// Which of the two pairs it belongs to.
+    axes: u64
+    /// The side of the chart that it is on.
+    side: str
+    title: str = ""
+    crossing: Crossing = .Usual
+    crosses: AxisRole = .Category
+    is_between: bool = false
+}
+
+/// The numbers of the axes that a group uses.
+fn axis_numbers(group: SeriesGroup) -> str {
+    let out = "<c:axId val=\"${AxisRole.Category.number(group.axes)}\"/><c:axId val=\"${AxisRole.Value.number(group.axes)}\"/>"
+    if group.has_depth() { out.push("<c:axId val=\"${AxisRole.Series.number(group.axes)}\"/>") }
+    out
+}
+
+/// The axis with a role among those of a pair.
+fn Chart.axis(c: Chart, pair: u64, role: u16) -> u64 {
+    let at = c.child(pair, AXIS)
+    while at != NOTHING && c.u16(at, 0) != .Some(role) { at = c.tree.nodes[at].same }
+    at
+}
+
+/// Where the axis of the values meets the categories.
+fn Chart.value_crossing(c: Chart, axis: u64, is_second: bool) -> Crossing {
+    let values = c.child(axis, VALUE_RANGE)
+    if values != NOTHING { return c.crossing_at_value(values) }
+    let range = c.child(axis, CATEGORY_RANGE)
+    if range == NOTHING { return if is_second { .End } else { .Usual } }
+    if c.flags(range, 6) & 2 != 0 { return .End }
+    let place = c.flags(range, 0)
+    if place > 1 { .At(place.to_f64()) } else { .Usual }
+}
+
+fn Chart.crossing_at_value(c: Chart, range: u64) -> Crossing {
+    let flags = c.flags(range, 40)
+    if flags & 0x80 != 0 { return .End }
+    if flags & 0x10 == 0 && c.number(range, 32) is .Some(place) { return .At(place) }
+    .Usual
+}
+
+fn Chart.write_axes(c: Chart, groups: Vec<SeriesGroup>, mut ink: ChartInk) {
+    let pair = c.child(c.top, AXES)
+    for index in 0u64..2 {
+        if pair == NOTHING { return }
+        for group in groups {
+            if group.axes != index || !group.has_axes() { continue }
+            c.write_pair(pair, group, mut ink)
+            break
+        }
+        pair = c.tree.nodes[pair].same
+    }
+}
+
+/// The axes of one pair, as the first group on them needs them.
+fn Chart.write_pair(c: Chart, pair: u64, group: SeriesGroup, mut ink: ChartInk) {
+    let axes = group.axes
+    let is_second = axes == 1
+    let category = c.axis(pair, 0)
+    let values = c.axis(pair, 1)
+    let range = c.child(values, VALUE_RANGE)
+    let first = Axis {
+        node: category,
+        role: .Category,
+        axes,
+        side: if group.is_flat { "l" } else { "b" },
+        title: c.linked_text(pair, 3, mut ink) ?? "",
+        crossing: if range == NOTHING { .Usual } else { c.crossing_at_value(range) },
+        crosses: .Value,
+    }
+    if group.has_number_x() { c.number_axis(first, mut ink) } else { c.category_axis(first, mut ink) }
+    let is_between = !group.has_number_x()
+    if c.u16(c.child(category, CATEGORY_RANGE), 6) is .Some(flags) { is_between = flags & 1 != 0 }
+    let second = Axis {
+        node: values,
+        role: .Value,
+        axes,
+        side: if group.is_flat { if is_second { "t" } else { "b" } } else { if is_second { "r" } else { "l" } },
+        title: c.linked_text(pair, 2, mut ink) ?? "",
+        crossing: c.value_crossing(category, is_second),
+        is_between,
+    }
+    c.number_axis(second, mut ink)
+    if !group.has_depth() { return }
+    let third = Axis { node: c.axis(pair, 2), role: .Series, axes, side: "b", title: c.linked_text(pair, 7, mut ink) ?? "" }
+    ink.out.push_str("<c:serAx>")
+    c.common_parts(third, "", "", mut ink)
+    ink.out.push_str("</c:serAx>")
+}
+
+fn Chart.number_axis(c: Chart, axis: Axis, mut ink: ChartInk) {
+    let range = c.child(axis.node, VALUE_RANGE)
+    let flags = (c.u16(range, 40) ?? 0x1F).to_u32()
+    let is_log = flags & 0x20 != 0
+    let limits = ""
+    for (name, bit, at) in [("max", 1u32, 8u64), ("min", 0, 0)] {
+        if has_bit(flags, bit) { continue }
+        let .Some(number) = c.number(range, at) else { continue }
+        // A logarithmic axis stores the powers of ten.
+        if is_log { number = std.f64.pow(10.0, number) }
+        if number.is_finite() { limits.push(chart_value(name, sheet_older.decimal(number))) }
+    }
+    ink.out.push_str("<c:valAx>")
+    c.common_parts(axis, if is_log { "<c:logBase val=\"10\"/>" } else { "" }, limits, mut ink)
+    ink.value("crossBetween", if axis.is_between { "between" } else { "midCat" })
+    for (name, bit, at) in [("majorUnit", 2u32, 16u64), ("minorUnit", 3, 24)] { if !has_bit(flags, bit) && c.number(range, at) is .Some(number) && number > 0.0 { ink.value(name, sheet_older.decimal(number)) } }
+    let units = c.child(axis.node, DISPLAY_UNITS)
+    if units != NOTHING { ink.out.push_str(display_units(c.data(units)) ?? "") }
+    ink.out.push_str("</c:valAx>")
+}
+
+fn Chart.time_unit(c: Chart, dates: u64, at: u64) -> str {
+    match c.flags(dates, at) {
+        1 => "months"
+        2 => "years"
+        _ => "days"
+    }
+}
+
+fn Chart.category_axis(c: Chart, axis: Axis, mut ink: ChartInk) {
+    let dates = c.child(axis.node, DATE_AXIS)
+    let flags = (c.u16(dates, 16) ?? 0x80).to_u32()
+    let is_dates = flags & 0x10 != 0
+    let limits = ""
+    if is_dates { for (name, bit, at) in [("max", 1u32, 2u64), ("min", 0, 0)] { if !has_bit(flags, bit) && c.u16(dates, at) is .Some(number) { limits.push(chart_value(name, "$number")) } } }
+    let name = if is_dates { "dateAx" } else { "catAx" }
+    ink.out.push_str("<c:$name>")
+    c.common_parts(axis, "", limits, mut ink)
+    ink.flag("auto", flags & 0x80 != 0)
+    let labels = c.child(axis.node, CATEGORY_LABELS)
+    let offset = std.num.min(c.u16(labels, 4) ?? 100, 1000)
+    if is_dates {
+        ink.value("lblOffset", "$offset")
+        if flags & 0x20 == 0 { ink.value("baseTimeUnit", c.time_unit(dates, 12)) }
+        for (kind, bit, at) in [("major", 2u32, 4u64), ("minor", 3, 8)] {
+            let step = c.flags(dates, at)
+            if has_bit(flags, bit) || step == 0 { continue }
+            ink.value("${kind}Unit", "$step")
+            ink.value("${kind}TimeUnit", c.time_unit(dates, at + 2))
+        }
+    } else {
+        ink.value("lblAlgn", match c.flags(labels, 6) {
+            1 => "l"
+            3 => "r"
+            _ => "ctr"
+        })
+        ink.value("lblOffset", "$offset")
+        let range = c.child(axis.node, CATEGORY_RANGE)
+        for (at, step_name) in [(2u64, "tickLblSkip"), (4, "tickMarkSkip")] {
+            let step = c.flags(range, at)
+            if step > 1 { ink.value(step_name, "$step") }
+        }
+        ink.flag("noMultiLvlLbl", false)
+    }
+    ink.out.push_str("</c:$name>")
+}
+
+/// What all kinds of axes have in common. `before` and `after` are the parts of the scale around its direction.
+fn Chart.common_parts(c: Chart, axis: Axis, before: str, after: str, mut ink: ChartInk) {
+    let node = axis.node
+    let is_reversed = c.flags(c.child(node, CATEGORY_RANGE), 6) & 4 != 0
+    if c.u16(c.child(node, VALUE_RANGE), 40) is .Some(flags) { is_reversed = flags & 0x40 != 0 }
+    ink.value("axId", "${axis.role.number(axis.axes)}")
+    ink.out.push_str("<c:scaling>$before<c:orientation val=\"${if is_reversed { "maxMin" } else { "minMax" }}\"/>$after</c:scaling>")
+    ink.flag("delete", node == NOTHING)
+    ink.value("axPos", axis.side)
+    if c.axis_line(node, 1) is .Some(look) { ink.out.push_str("<c:majorGridlines>$look</c:majorGridlines>") }
+    if c.axis_line(node, 2) is .Some(look) { ink.out.push_str("<c:minorGridlines>$look</c:minorGridlines>") }
+    ink.out.push_str(axis.title)
+    let code: Option<str> = .None
+    if c.u16(c.child(node, NUMBER_FORMAT), 0) is .Some(id) { code = c.globals.looks.number_code(id) }
+    ink.out.push_str("<c:numFmt formatCode=\"${escaped(code ?? "General")}\" sourceLinked=\"${if code.is_none() { 1u8 } else { 0u8 }}\"/>")
+    let ticks = c.child(node, TICKS)
+    ink.value("majorTickMark", tick_name(c.u8(ticks, 0) ?? 2))
+    ink.value("minorTickMark", tick_name(c.u8(ticks, 1) ?? 0))
+    ink.value("tickLblPos", match c.u8(ticks, 2) ?? 3 {
+        0 => "none"
+        1 => "low"
+        2 => "high"
+        _ => "nextTo"
+    })
+    ink.out.push_str(c.axis_line(node, 0) ?? "")
+    if node != NOTHING {
+        let font = c.u16(c.child(node, TEXT_FONT), 0)
+        if font.is_none() { font = c.font }
+        let is_turned = (c.u16(ticks, 24) ?? 0x20) & 0x20 == 0
+        ink.out.push_str(c.text_look(TextLook { font, rotation: if is_turned { c.u16(ticks, 28) } else { .None }, xml: c.child(node, TEXT_XML) }))
+    }
+    ink.value("crossAx", "${axis.crosses.number(axis.axes)}")
+    ink.out.push_str(axis.crossing.xml())
+}
+
+fn tick_name(code: u8) -> str {
+    match code {
+        0 => "none"
+        1 => "in"
+        2 => "out"
+        _ => "cross"
+    }
+}
+
+/// The record about the axis itself, its gridlines or its walls, by number.
+fn Chart.line_place(c: Chart, node: u64, id: u16) -> u64 {
+    let at = c.child(node, AXIS_LINE)
+    while at != NOTHING && c.u16(at, 0) != .Some(id) { at = c.tree.nodes[at].same }
+    at
+}
+
+/// The look of the axis itself or of its gridlines, by number.
+fn Chart.axis_line(c: Chart, node: u64, id: u16) -> Option<str> {
+    let at = c.line_place(node, id)
+    if at == NOTHING { return .None }
+    if c.shape_xml(node, id) is .Some(xml) { return .Some(xml) }
+    let line = c.tree.nodes[at].next
+    if c.tree.nodes[line].kind != LINE_FORMAT { line = NOTHING }
+    // Someone can switch off the line of an axis and keep the rest.
+    let is_off = id == 0 && (c.u16(line, 8) ?? 4) & 4 == 0
+    if is_off && c.u16(line, 4) == .Some(5) { return .Some("<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>") }
+    .Some("<c:spPr>${c.line(line, .Chart)?}</c:spPr>")
+}
+
+/// The floor and the walls of a chart with depth.
+fn Chart.walls(c: Chart, mut ink: ChartInk) {
+    let pair = c.child(c.top, AXES)
+    if pair == NOTHING { return }
+    let floor = c.wall_look(c.axis(pair, 1), mut ink)
+    ink.out.push_str("<c:floor><c:thickness val=\"0\"/>$floor</c:floor>")
+    let wall = c.wall_look(c.axis(pair, 0), mut ink)
+    for name in ["sideWall", "backWall"] { ink.out.push_str("<c:$name><c:thickness val=\"0\"/>$wall</c:$name>") }
+}
+
+fn Chart.wall_look(c: Chart, axis: u64, mut ink: ChartInk) -> str {
+    if c.shape_xml(axis, 3) is .Some(xml) { return xml }
+    let at = c.line_place(axis, 3)
+    if at == NOTHING { return "" }
+    // What comes after that record is about the wall.
+    let area: u64 = NOTHING
+    let rich: u64 = NOTHING
+    let line: u64 = NOTHING
+    at = c.tree.nodes[at].next
+    while at != NOTHING {
+        let kind = c.tree.nodes[at].kind
+        if kind == AREA_FORMAT && area == NOTHING { area = at }
+        if kind == RICH_FILL && rich == NOTHING { rich = at }
+        if kind == LINE_FORMAT && line == NOTHING { line = at }
+        at = c.tree.nodes[at].next
+    }
+    c.parts_look(area, rich, line, .Plot, mut ink)
+}
+
+/// The unit in which an axis shows its numbers.
+fn display_units(data: [u8]) -> Option<str> {
+    let names = ["hundreds", "thousands", "tenThousands", "hundredThousands", "millions", "tenMillions", "hundredMillions", "billions", "trillions"]
+    let r = sheet_older.ByteReader.new(data)
+    r.skip(4)?
+    let kind = r.i16()?
+    let own = r.f64()?
+    let has_label = r.u16()? & 2 != 0
+    let out = "<c:dispUnits>"
+    if kind >= 1 && kind <= 9 {
+        out.push(chart_value("builtInUnit", names[kind.to_u64() - 1]))
+    } else if kind < 0 && own.is_finite() && own > 0.0 {
+        out.push(chart_value("custUnit", sheet_older.decimal(own)))
+    } else {
+        return .None
+    }
+    if has_label { out.push("<c:dispUnitsLbl><c:layout/></c:dispUnitsLbl>") }
+    out.push("</c:dispUnits>")
+    .Some(out)
+}

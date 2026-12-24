@@ -1,0 +1,149 @@
+/// One sheet of an .xls, and the order in which its parts are read.
+namespace sheet_xls
+
+/// What the sheets of a workbook have in common while they are read.
+struct Shared {
+    version: sheet_older.Version
+    /// The new number of each cell format.
+    looks: Vec<u32>
+    /// The pictures that the drawings of the sheets share, and those of them that are in the new workbook.
+    shelf: Shelf = Shelf {}
+    pictures: Store = Store {}
+    /// Cells that the workbook may still have.
+    cells: u64 = sheet_older.MAX_CELLS
+    /// Bytes for cells that the new workbook may still have.
+    text: u64
+    /// Bytes that may still be read, so that sheets can't share theirs over and over.
+    bytes: u64
+}
+
+/// Reads this many bytes, if they weren't all read already.
+fn Shared.spend(mut s: Shared, bytes: u64) fails { sheet_older.Error } {
+    if bytes > s.bytes { fail error(DAMAGED) }
+    s.bytes -= bytes
+}
+
+/// What the new workbook doesn't get, by the record that says it is there.
+fn left_out(kind: u16) -> Option<str> {
+    match kind {
+        0xAF => .Some("The scenarios of sheets are left out. Their cells keep the values they have now.")
+        0xE9 => .Some("Pictures behind the cells of sheets are left out.")
+        0x1AA => .Some("Views of sheets that people saved are left out.")
+        0x1AD => .Some("Cells with data from outside keep their values, but cannot be refreshed.")
+        0x866 => .Some("Pictures in headers and footers are left out.")
+        _ => .None
+    }
+}
+
+fn visibility_of(state: u8) -> sheet_older.Visibility {
+    match state {
+        1 => .Hidden
+        2 => .VeryHidden
+        _ => .Shown
+    }
+}
+
+/// Reads a sheet and adds it to the workbook. `index` is its place in the list of sheets.
+fn read_sheet(
+    stream: [u8], entry: Entry, index: u64, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
+) fails { sheet_older.Error, office_files.Error } {
+    let sheet = sheet_older.Sheet.new(.Cells)
+    let settings = SheetReader {}
+    let cells = SheetCells {}
+    let rules = RuleReader {}
+    let lists = ListReader {}
+    let shapes = ShapeReader {}
+    let sizes = Sizes {}
+    let depth: u64 = 0
+    let in_view = false
+    let size: u64 = 0
+    let count: u64 = 0
+    let at = entry.place
+    let _ = next_record(stream, mut at)
+    let start = at
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if record.kind == EOF {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        if record.kind == BEGIN {
+            if depth == 0 { shapes.add_chart(record.place) }
+            depth += 1
+            continue
+        }
+        // A chart inside of the sheet, or a view that someone saved with settings of its own.
+        if depth == 0 && !in_view && is_about_cells(record.kind) {
+            let _ = cells.read(record, mut globals, mut shared.cells)
+            if record.kind == 0x208 { let _ = sizes.read(record) }
+            continue
+        }
+        if left_out(record.kind) is .Some(lost) { book.note(lost) }
+        if record.kind == 0x1AA { in_view = true }
+        if record.kind == 0x1AB { in_view = false }
+        if depth > 0 || in_view { continue }
+        size += record.size()
+        if size > MAX_SETTINGS { continue }
+        let _ = settings.read(record, globals.letters)
+        let _ = rules.read(record, globals)
+        let _ = lists.read(record, globals)
+        let _ = sizes.read(record)
+        let _ = shapes.read(record, globals.letters)
+    }
+    shared.spend(at - std.num.min(start, at))?
+    if cells.is_cut { book.note("Only the first cells were read, because the workbook has too many.") }
+    if size > MAX_SETTINGS { book.note("Some settings of the sheet \"${entry.name}\" are left out, because it has too many.") }
+    let own = std.mem.replace(mut settings.own, sheet_older.Settings {})
+    if own.is_dialog { book.note("The dialog sheet \"${entry.name}\" is empty now. Newer workbooks do not have such sheets.") }
+    own.write(mut sheet, shared.looks, mut book)
+    let built = lists.build(globals.links.filter_area(index, shared.version), mut book.looks)
+    if std.mem.take(mut built.filter) is .Some(filter) { sheet.add(filter.clone()) }
+    rules.write(mut sheet, mut book)
+    book.add_tables(mut sheet, built.tables)
+    let source = CellSource { stream, looks: shared.looks, version: shared.version, most: std.num.min(shared.text, office_files.MAX_CELLS_PART) }
+    cells.write(source, globals.links.names, progress, mut sheet.cells)?
+    shared.text -= std.num.min(sheet.cells.size(), shared.text)
+    book.unread += cells.common.unread
+    if !shapes.is_empty() { shapes.write(stream, sizes.grid(), mut globals, mut shared, progress, mut sheet, mut book)? }
+    book.add_sheet(entry.name, visibility_of(entry.state), sheet)
+}
+
+/// Reads a sheet that is one large chart.
+fn read_chart_sheet(
+    stream: [u8], entry: Entry, mut globals: Globals, mut shared: Shared, progress: office_files.Progress, mut book: sheet_older.Book,
+) fails { sheet_older.Error, office_files.Error } {
+    let sheet = sheet_older.Sheet.new(.Chart)
+    let settings = SheetReader {}
+    let depth: u64 = 0
+    let size: u64 = 0
+    let count: u64 = 0
+    let at = entry.place
+    let _ = next_record(stream, mut at)
+    let start = at
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if record.kind == BEGIN {
+            depth += 1
+        } else if record.kind == EOF {
+            if depth == 0 { break }
+            depth -= 1
+        } else if depth == 0 {
+            size += record.size()
+            if size <= MAX_SETTINGS { let _ = settings.read(record, globals.letters) }
+        }
+    }
+    shared.spend(at - std.num.min(start, at))?
+    let own = std.mem.replace(mut settings.own, sheet_older.Settings {})
+    own.write_chart(mut sheet, book)
+    if add_chart(stream, entry.place, globals, mut book) is .Some(part) {
+        let links = sheet_older.Connections.new()
+        let id = links.add("chart", part)
+        book.add_shapes(mut sheet, whole_chart(id), links)?
+    } else {
+        book.note("The chart on the sheet \"${entry.name}\" could not be read.")
+    }
+    book.add_sheet(entry.name, visibility_of(entry.state), sheet)
+}

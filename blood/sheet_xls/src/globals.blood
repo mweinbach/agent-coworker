@@ -1,0 +1,319 @@
+/// The part of an .xls that all sheets share.
+namespace sheet_xls
+
+const MAX_WINDOWS: u64 = 16
+/// Bytes that the workbook may have besides its texts and pictures, and a sheet besides its cells. All of it is kept in memory
+/// until it is written, in far more room than the file has for it.
+const MAX_SETTINGS: u64 = 64 << 20
+/// Pieces of text with looks of their own in the whole workbook. A few bytes for each become hundreds in the new one. Texts after
+/// them are plain.
+const MAX_RICH_PIECES: u64 = 2000000
+
+/// How the text of a workbook is stored.
+@derive(Copy)
+struct Letters {
+    /// The code page of the bytes before Excel 97. None since then.
+    page: Option<u16> = .None
+}
+
+fn Letters.is_old(l: Letters) -> bool { l.page.is_some() }
+
+/// Text with this many characters, whose length was read already.
+fn Letters.read(l: Letters, mut r: sheet_older.ByteReader, count: u64) -> Option<str> {
+    let .Some(page) = l.page else { return r.text(count) }
+    .Some(code_pages.decode_page(r.take(count)?, page))
+}
+
+@derive(Copy, Eq)
+enum EntryKind {
+    Cells,
+    Chart,
+    /// A sheet with macros from before Visual Basic.
+    Macros,
+    /// Visual Basic, which Excel 95 shows as a sheet.
+    Code,
+}
+
+/// A sheet in the list of the workbook.
+struct Entry {
+    place: u64
+    state: u8
+    kind: EntryKind
+    name: str
+}
+
+fn Entry.is_kept(e: Entry) -> bool { e.kind == .Cells || e.kind == .Chart }
+
+/// Text of a cell: plain, or with looks for some of its characters.
+enum Rich { Plain(str), Parts(sheet_older.Element) }
+
+/// From which character on a font counts.
+@derive(Copy)
+struct FontStart { at: u64, font: u16 }
+
+struct Globals {
+    letters: Letters = Letters {}
+    looks: RawLooks = RawLooks {}
+    links: Links = Links {}
+    string_count: u64 = 0
+    sheets: Vec<Entry> = []
+    /// The windows with their settings.
+    windows: Vec<sheet_older.Element> = []
+    sharing: Option<sheet_older.Element> = .None
+    protection: Option<sheet_older.Element> = .None
+    /// The pictures of all sheets.
+    drawings: Vec<u8> = []
+    /// The colors that shapes and charts name by number.
+    colors: Vec<[u8; 3]> = []
+    is_exact: bool = true
+    /// The records of pivot tables were seen.
+    has_pivots: bool = false
+    /// Pieces of text that may still have looks of their own.
+    pieces: u64 = MAX_RICH_PIECES
+}
+
+/// Reads everything before the first sheet. The shared texts and the settings of the workbook go right into `book`.
+fn read_globals(stream: [u8], progress: office_files.Progress, mut book: sheet_older.Book) -> Globals fails { sheet_older.Error, office_files.Error } {
+    let at: u64 = 0
+    let first = next_record(stream, mut at)
+    let version: u16 = 0
+    if first is .Some(record) && record.kind == BEGIN {
+        let r = record.reader()
+        version = r.u16() ?? 0
+    } else {
+        fail error(TOO_OLD)
+    }
+    let g = Globals {}
+    if version < 0x0600 { g.letters.page = .Some(code_pages.WESTERN) }
+    let size: u64 = 0
+    let count: u64 = 0
+    while next_record(stream, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if record.kind == EOF { break }
+        // Everything after this one is encrypted.
+        if record.kind == 0x2F { fail error(sheet_older.PASSWORD_PROTECTED) }
+        match record.kind {
+            0xFC => {
+                let written: u64 = 0
+                let _ = g.read_strings(record, mut written, mut book.strings)
+                if written > office_files.MAX_CELLS_PART { fail error(TOO_LARGE) }
+            }
+            0xEB => {
+                g.drawings.push_bytes(record.data)
+                push_pieces(mut g.drawings, record.more)
+            }
+            _ => {
+                size += record.size()
+                if size <= MAX_SETTINGS { let _ = g.read(record, mut book) }
+            }
+        }
+    }
+    if size > MAX_SETTINGS { book.note("Some settings of the workbook are left out, because it has too many.") }
+    g.string_count = book.strings.count()
+    g.colors = g.looks.colors()
+    g
+}
+
+fn Globals.read(mut g: Globals, record: Record, mut book: sheet_older.Book) -> Option<()> {
+    let kind = record.kind
+    if (kind >= 0xB0 && kind <= 0xB9) || kind == 0xD5 {
+        g.has_pivots = true
+        return .Some(())
+    }
+    let r = record.reader()
+    match kind {
+        0x0E => { g.is_exact = r.u16()? != 0 }
+        0x12 | 0x13 | 0x19 => g.protect(kind, r.u16()?)
+        0x22 => if r.u16()? == 1 { book.properties.set("date1904", "1") }
+        0x31 => g.looks.read_font(record, g.letters)?
+        0x3D => g.read_window(mut r)?
+        0x40 => if r.u16()? != 0 { book.properties.set("backupFile", "1") }
+        0x42 => {
+            let page = r.u16()?
+            if g.letters.is_old() { g.letters.page = .Some(if page == 0x8000 { 10_000 } else { page }) }
+        }
+        0x5B => g.read_sharing(mut r)?
+        0x85 => g.read_sheet(mut r)?
+        0x8D => match r.u16()? {
+            1 => book.properties.set("showObjects", "placeholders")
+            2 => book.properties.set("showObjects", "none")
+            _ => {}
+        }
+        0x92 => g.looks.read_palette(record)
+        0xDA => if r.u16()? & 1 != 0 { book.properties.set("saveExternalLinkValues", "0") }
+        0xE0 => g.looks.read_format(mut r, g.letters)?
+        0x1B7 => if r.u16()? != 0 { book.properties.set("refreshAllConnections", "1") }
+        0x1BA => {
+            let name = r.long_text()?
+            if !name.is_empty() { book.properties.set("codeName", name) }
+        }
+        0x293 => g.looks.read_style(mut r, g.letters)?
+        0x41E => g.looks.read_number(mut r, g.letters)?
+        0x87D => g.looks.read_more(record)?
+        0x88D => g.looks.read_change(record)
+        0x88E => g.looks.read_table_styles(record)?
+        0x88F => g.looks.read_table_style(record)?
+        0x890 => g.looks.read_table_style_part(record)?
+        0x892 => g.looks.read_more_style(record)?
+        0x896 => { book.theme = read_theme(record)? }
+        _ => g.links.read(record, g.letters)?
+    }
+    .Some(())
+}
+
+fn Globals.protect(mut g: Globals, kind: u16, value: u16) {
+    if value == 0 { return }
+    let e = std.mem.take(mut g.protection) ?? sheet_older.Element.new("workbookProtection")
+    match kind {
+        0x12 => e.set("lockStructure", "1")
+        0x13 => e.set("workbookPassword", short_password(value))
+        _ => e.set("lockWindows", "1")
+    }
+    g.protection = .Some(e)
+}
+
+fn Globals.read_window(mut g: Globals, mut r: sheet_older.ByteReader) -> Option<()> {
+    if g.windows.len() >= MAX_WINDOWS { return .None }
+    let places = [r.i16()?, r.i16()?, r.i16()?, r.i16()?]
+    let flags = r.u16()?.to_u32()
+    let active = r.u16()?
+    let first = r.u16()?
+    r.skip(2)?
+    let share = std.num.min(r.u16()?, 1_000)
+    let e = sheet_older.Element.new("workbookView")
+    if has_bit(flags, 0) { e.set("visibility", "hidden") }
+    set_if(mut e, "minimized", has_bit(flags, 1))
+    for (bit, name) in [(3u32, "showHorizontalScroll"), (4, "showVerticalScroll"), (5, "showSheetTabs")] { if !has_bit(flags, bit) { e.set(name, "0") } }
+    let names = ["xWindow", "yWindow", "windowWidth", "windowHeight"]
+    for i in 0..4 { e.set(names[i], "${places[i]}") }
+    e.set("tabRatio", "$share")
+    e.set("firstSheet", "$first")
+    e.set("activeTab", "$active")
+    g.windows.push(e)
+    .Some(())
+}
+
+fn Globals.read_sharing(mut g: Globals, mut r: sheet_older.ByteReader) -> Option<()> {
+    let is_advised = r.u16()? != 0
+    let password = r.u16()?
+    let count = r.len16()?
+    let e = sheet_older.Element.new("fileSharing")
+    set_if(mut e, "readOnlyRecommended", is_advised)
+    if count > 0 && g.letters.read(mut r, count) is .Some(user) { e.set("userName", user) }
+    if password != 0 { e.set("reservationPassword", short_password(password)) }
+    if is_advised || password != 0 { g.sharing = .Some(e) }
+    .Some(())
+}
+
+fn Globals.read_sheet(mut g: Globals, mut r: sheet_older.ByteReader) -> Option<()> {
+    let place = r.len32()?
+    let state = r.u8()? & 3
+    let kind: EntryKind = match r.u8()? {
+        1 => .Macros
+        2 => .Chart
+        6 => .Code
+        _ => .Cells
+    }
+    let count = r.u8()?.to_u64()
+    // One more than the workbook may have is enough to refuse it.
+    if g.sheets.len() <= MAX_SHEETS { g.sheets.push(Entry { place, state, kind, name: g.letters.read(mut r, count)? }) }
+    .Some(())
+}
+
+/// The theme of the workbook, which is in a package of its own. None when Excel has it built in.
+fn read_theme(record: Record) -> Option<Option<Vec<u8>>> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    if r.u32()? != 0 { return .None }
+    let package = office_files.Package.open(r.rest().to_vec(), .Sheet) catch { office_files.Error { .. } => return .None }
+    let text = ""
+    for name in package.names() {
+        if !name.ends_with(".xml") || !name.contains("theme/theme") { continue }
+        text = package.text(name) catch { office_files.Error { .. } => return .None }
+        let _ = office_files.Xml.parse(text.clone(), .Sheet) catch { office_files.Error { .. } => return .None }
+        break
+    }
+    if text.is_empty() { return .None }
+    // Its pictures would need parts of their own.
+    let theme: Option<Vec<u8>> = if has_link(text) { .None } else { .Some(std.bytes.of_str(text)) }
+    .Some(theme)
+}
+
+/// Whether an element of the XML has an attribute that links to another part.
+fn has_link(xml: str) -> bool {
+    for start in [" r:", "\n r:", "\tr:", "\nr:", "\rr:"] { if xml.contains(start) { return true } }
+    false
+}
+
+/// Reads the texts that cells refer to by number. `written` counts about how many bytes they have in the new workbook.
+fn Globals.read_strings(mut g: Globals, record: Record, mut written: u64, mut out: sheet_older.Strings) -> Option<()> {
+    let j = Joined.new(record)
+    j.skip(4)?
+    for _ in 0..j.u32()? {
+        let length = j.u16()?.to_u64()
+        let flags = j.u8()?
+        let runs: u16 = if flags & 8 != 0 { j.u16()? } else { 0 }
+        let more: u64 = if flags & 4 != 0 { j.u32()?.to_u64() } else { 0 }
+        let text = j.text(length, flags & 1 != 0)?
+        written += text.len() + 16
+        if written > office_files.MAX_CELLS_PART { return .None }
+        if runs == 0 && more == 0 {
+            out.add(text)
+            continue
+        }
+        let fonts: Vec<FontStart> = []
+        for _ in 0..runs {
+            let at = j.u16()?.to_u64()
+            fonts.push(FontStart { at, font: j.u16()? })
+        }
+        let sounds: Option<Vec<sheet_older.Element>> = .None
+        if more < 65536 {
+            let own = j.bytes(more)
+            sounds = read_sounds(own)
+        } else {
+            j.skip(more)?
+        }
+        match g.rich("si", text, fonts, sounds) {
+            .Plain(own) => out.add(own)
+            .Parts(item) => out.add_element(item)
+        }
+    }
+    .Some(())
+}
+
+/// Text with other looks from some characters on.
+fn Globals.rich(mut g: Globals, name: str, text: str, fonts: [FontStart], sounds: Option<Vec<sheet_older.Element>>) -> Rich {
+    let count = fonts.len + (if sounds is .Some(list) { list.len() } else { 0 })
+    if count == 0 || count > g.pieces { return .Plain(text.clone()) }
+    g.pieces -= count
+    let looks: Vec<sheet_older.LookStart> = []
+    for start in fonts {
+        let place = font_index(start.font)
+        let look: Option<sheet_older.Element> = if place < g.looks.fonts.len() { .Some(g.looks.fonts[place].element(.Run)) } else { .None }
+        looks.push(sheet_older.LookStart { at: start.at, look })
+    }
+    let item = sheet_older.rich_text(name, sheet_older.split_looks(text, looks))
+    if sounds is .Some(list) { for i in 0..list.len() { item.push(list[i].clone()) } }
+    .Parts(item)
+}
+
+/// How Japanese text is read aloud.
+fn read_sounds(bytes: [u8]) -> Option<Vec<sheet_older.Element>> {
+    let r = sheet_older.ByteReader.new(bytes)
+    if r.u16()? != 1 { return .None }
+    r.skip(2)?
+    let font = r.u16()?
+    let flags = r.u16()?
+    let count = r.len16()?
+    r.skip(2)?
+    let length = r.len16()?
+    let sounds = r.wide(length)?
+    let runs: Vec<sheet_older.SoundRun> = []
+    for _ in 0..count {
+        let from = r.len16()?
+        let start = r.len16()?
+        runs.push(sheet_older.SoundRun { from, start, length: r.len16()? })
+    }
+    sheet_older.reading_aid(sounds, runs, font_index(font), flags)
+}

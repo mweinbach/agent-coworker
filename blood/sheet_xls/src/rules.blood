@@ -1,0 +1,285 @@
+/// Conditional formats and data validation of an .xls.
+namespace sheet_xls
+
+/// A rule, and what it changes about cells.
+struct OwnRule { rule: sheet_older.Rule, change: Option<sheet_older.Change> = .None }
+
+/// Ranges with their rules.
+struct RuleGroup { areas: Vec<sheet_model.Area>, rules: Vec<OwnRule> = [] }
+
+struct RuleReader {
+    groups: Vec<RuleGroup> = []
+    /// The first group with each number.
+    known: std.BTreeMap<u16, u64> = std.BTreeMap.new()
+    validations: Vec<sheet_older.Validation> = []
+    /// The group that the next rule is for, if it isn't the last one.
+    target: Option<u64> = .None
+    /// Whether any rule says in which order it applies.
+    has_order: bool = false
+}
+
+/// The text of a formula that counts from a cell.
+fn marked_text(globals: Globals, tokens: [u8], cell: sheet_older.CellAt) -> Option<str> {
+    sheet_older.formula_text(globals.links.names, .Xls, sheet_older.Tokens { tokens, extra: [] }, cell, .Marked)
+}
+
+/// The color of a scale, a bar, or a tab.
+fn read_color(mut r: sheet_older.ByteReader) -> Option<sheet_older.Color> {
+    let kind = (r.u32()? & 0xFFFF).to_u16()
+    let value = r.u32()?
+    .Some(sheet_older.Color.of_kind(kind, value, r.f64()?))
+}
+
+/// Reads a change with its length in front. The inner one is none if there is nothing to change.
+fn read_rule_change(mut r: sheet_older.ByteReader, looks: RawLooks) -> Option<Option<sheet_older.Change>> {
+    let size = r.len32()?
+    if size == 0 {
+        r.skip(2)?
+        return .Some(.None)
+    }
+    let own = sheet_older.ByteReader.new(r.take(size)?)
+    let change = read_old_change(mut own, looks)?
+    let _ = extend_change(mut own, mut change)
+    .Some(.Some(change))
+}
+
+/// Reads a record if it is about rules.
+fn RuleReader.read(mut s: RuleReader, record: Record, globals: Globals) -> Option<()> {
+    match record.kind {
+        0x1B0 | 0x879 => {
+            let r = record.reader()
+            if record.kind == 0x879 { r.skip(NEWER_HEADER)? }
+            r.skip(2)?
+            let id = r.u16()? >> 1
+            r.skip(8)?
+            if !s.known.contains(id) { s.known.insert(id, s.groups.len()) }
+            s.groups.push(RuleGroup { areas: read_areas(mut r) })
+            s.target = .None
+            .Some(())
+        }
+        0x1B1 => s.read_old(record, globals)
+        0x87A => s.read_new(record, globals)
+        0x87B => s.read_more(record, globals)
+        0x1BE => s.read_validation(record, globals)
+        _ => .None
+    }
+}
+
+fn RuleReader.read_old(mut s: RuleReader, record: Record, globals: Globals) -> Option<()> {
+    if s.groups.is_empty() { return .None }
+    let last = s.groups.len() - 1
+    // The place of a rule that can't be read is kept, because later records count them.
+    let own = old_rule(record, globals, sheet_older.first_cell(s.groups[last].areas)) ?? OwnRule { rule: sheet_older.Rule { template: 1 } }
+    s.groups[last].rules.push(own)
+    .Some(())
+}
+
+fn old_rule(record: Record, globals: Globals, cell: sheet_older.CellAt) -> Option<OwnRule> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let kind = r.u8()?
+    let operator = r.u8()?.to_u32()
+    let first = r.len16()?
+    let second = r.len16()?
+    if r.left() < first + second { return .None }
+    let look = sheet_older.ByteReader.new(r.take(r.left() - first - second)?)
+    let change = read_old_change(mut look, globals.looks)
+    let formulas: Vec<str> = []
+    if first > 0 { formulas.push(marked_text(globals, r.take(first)?, cell)?) }
+    if second > 0 { formulas.push(marked_text(globals, r.take(second)?, cell)?) }
+    .Some(OwnRule { rule: sheet_older.Rule { template: if kind == 2 { 1 } else { 0 }, operator, stops: true, formulas }, change })
+}
+
+fn RuleReader.read_new(mut s: RuleReader, record: Record, globals: Globals) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    if s.groups.is_empty() { return .None }
+    let place = s.target ?? s.groups.len() - 1
+    let cell = sheet_older.first_cell(s.groups[place].areas)
+    let kind = r.u8()?
+    let rule = sheet_older.Rule { operator: r.u8()?.to_u32() }
+    let first = r.len16()?
+    let second = r.len16()?
+    let change = read_rule_change(mut r, globals.looks)?
+    if first > 0 { rule.formulas.push(marked_text(globals, r.take(first)?, cell)?) }
+    if second > 0 { rule.formulas.push(marked_text(globals, r.take(second)?, cell)?) }
+    let size = r.len16()?
+    r.skip(size)?
+    rule.stops = r.u8()? & 2 != 0
+    rule.priority = r.u16()?.to_i32()
+    rule.template = r.u16()?.to_u32()
+    read_parameters(mut r, mut rule)?
+    // The kind decides what follows, whatever the template says.
+    rule.template = match kind {
+        1 => 0
+        3 => 2
+        4 => 3
+        5 => 5
+        6 => 4
+        _ => if rule.template == 0 { 1 } else { rule.template }
+    }
+    match kind {
+        3 => { rule.visual = .Some(read_scale(mut r, globals, cell)?) }
+        4 => { rule.visual = .Some(read_bar(mut r, globals, cell)?) }
+        6 => { rule.visual = .Some(read_icons(mut r, globals, cell)?) }
+        _ => {}
+    }
+    s.groups[place].rules.push(OwnRule { rule, change })
+    s.has_order = true
+    s.target = .None
+    .Some(())
+}
+
+/// What Excel 2007 adds to a rule of an older kind, or to the ranges of one.
+fn RuleReader.read_more(mut s: RuleReader, record: Record, globals: Globals) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    let is_new = r.u32()? != 0
+    let target = s.known.get_cloned(r.u16()?)?
+    if is_new {
+        s.target = .Some(target)
+        return .Some(())
+    }
+    let index = r.len16()?
+    if index >= s.groups[target].rules.len() { return .None }
+    let rule = sheet_older.Rule { operator: r.u8()?.to_u32() }
+    rule.template = r.u8()?.to_u32()
+    rule.priority = r.u16()?.to_i32()
+    rule.stops = r.u8()? & 2 != 0
+    if r.u8()? != 0 {
+        let change = read_rule_change(mut r, globals.looks)?
+        if change.is_some() { s.groups[target].rules[index].change = change }
+    }
+    let _ = read_parameters(mut r, mut rule)
+    rule.formulas = std.mem.take(mut s.groups[target].rules[index].rule.formulas)
+    s.groups[target].rules[index].rule = rule
+    s.has_order = true
+    .Some(())
+}
+
+fn RuleReader.read_validation(mut s: RuleReader, record: Record, globals: Globals) -> Option<()> {
+    let joined = record.joined()
+    let r = sheet_older.ByteReader.new(joined)
+    let own = sheet_older.Validation { flags: r.u32()? }
+    own.prompt_title = read_message(mut r)?
+    own.error_title = read_message(mut r)?
+    own.prompt = read_message(mut r)?
+    own.error = read_message(mut r)?
+    let size = r.len16()?
+    r.skip(2)?
+    let first = r.at
+    r.skip(size)?
+    let formulas = [joined[first..r.at], joined[0..0]]
+    size = r.len16()?
+    r.skip(2)?
+    let second = r.at
+    r.skip(size)?
+    formulas[1] = joined[second..r.at]
+    own.areas = read_areas(mut r)
+    let cell = sheet_older.first_cell(own.areas)
+    let is_list = own.flags & 0x80 != 0
+    for tokens in formulas {
+        if tokens.len == 0 { continue }
+        let text = marked_text(globals, tokens, cell)?
+        own.formulas.push(if is_list { text.replace("\0", ",") } else { text })
+    }
+    s.validations.push(own)
+    .Some(())
+}
+
+/// A text of data validation. An empty one is stored as one character with the number zero.
+fn read_message(mut r: sheet_older.ByteReader) -> Option<str> {
+    let text = r.long_text()?
+    .Some(if text == "\0" { "" } else { text })
+}
+
+/// Adds everything to the sheet.
+fn RuleReader.write(mut s: RuleReader, mut sheet: sheet_older.Sheet, mut book: sheet_older.Book) {
+    let next: i32 = 1
+    let has_order = s.has_order
+    for group in mut s.groups {
+        let rules: Vec<sheet_older.Rule> = []
+        let own = std.mem.take(mut group.rules)
+        for k in 0..own.len() {
+            if !own[k].rule.is_whole() { continue }
+            let rule = own[k].rule.clone()
+            if own[k].change is .Some(change) { rule.change = book.looks.add_change(change) }
+            if !has_order {
+                rule.priority = next
+                next += 1
+            }
+            rules.push(rule)
+        }
+        if sheet_older.conditional_formats(group.areas, rules) is .Some(formats) { sheet.add(formats) }
+    }
+    let list = sheet_older.Element.new("dataValidations")
+    for i in 0..s.validations.len() { if !s.validations[i].areas.is_empty() { list.push(s.validations[i].element()) } }
+    sheet.add_list(list, true)
+}
+
+fn read_parameters(mut r: sheet_older.ByteReader, mut rule: sheet_older.Rule) -> Option<()> {
+    let size = r.u8()?.to_u64()
+    let own = sheet_older.ByteReader.new(r.take(size)?)
+    if rule.template == 5 {
+        let flags = own.u8()?
+        rule.is_top = flags & 1 != 0
+        rule.is_percent = flags & 2 != 0
+    }
+    rule.parameter = own.u16()?.to_u32()
+    .Some(())
+}
+
+fn read_mark(mut r: sheet_older.ByteReader, globals: Globals, cell: sheet_older.CellAt) -> Option<sheet_older.Mark> {
+    let mark = sheet_older.Mark { kind: r.u8()?.to_u32() }
+    let size = r.len16()?
+    if size > 0 {
+        mark.formula = .Some(marked_text(globals, r.take(size)?, cell)?)
+    } else if mark.kind != 2 && mark.kind != 3 {
+        mark.number = r.f64()?
+    }
+    .Some(mark)
+}
+
+fn read_scale(mut r: sheet_older.ByteReader, globals: Globals, cell: sheet_older.CellAt) -> Option<sheet_older.Element> {
+    r.skip(3)?
+    let count = std.num.min(r.u8()?, 3)
+    let tones = std.num.min(r.u8()?, 3)
+    r.skip(1)?
+    let marks: Vec<sheet_older.Mark> = []
+    for _ in 0..count {
+        marks.push(read_mark(mut r, globals, cell)?)
+        r.skip(8)?
+    }
+    let colors: Vec<sheet_older.Color> = []
+    for _ in 0..tones {
+        r.skip(8)?
+        colors.push(read_color(mut r)?)
+    }
+    if marks.len() < 2 || marks.len() != colors.len() { return .None }
+    .Some(sheet_older.color_scale(marks, colors))
+}
+
+fn read_bar(mut r: sheet_older.ByteReader, globals: Globals, cell: sheet_older.CellAt) -> Option<sheet_older.Element> {
+    r.skip(3)?
+    let flags = r.u8()?
+    let shortest = r.u8()?
+    let lengths = sheet_older.BarLengths { shortest, longest: r.u8()? }
+    let color = read_color(mut r)?
+    let marks: Vec<sheet_older.Mark> = [read_mark(mut r, globals, cell)?, read_mark(mut r, globals, cell)?]
+    .Some(sheet_older.data_bar(marks, color, lengths, flags & 2 != 0))
+}
+
+fn read_icons(mut r: sheet_older.ByteReader, globals: Globals, cell: sheet_older.CellAt) -> Option<sheet_older.Element> {
+    r.skip(3)?
+    let count = std.num.min(r.u8()?, 5)
+    let set = r.u8()?.to_u32()
+    let flags = r.u8()?
+    let marks: Vec<sheet_older.Mark> = []
+    for _ in 0..count {
+        let mark = read_mark(mut r, globals, cell)?
+        mark.includes_equal = r.u8()? != 0
+        r.skip(4)?
+        marks.push(mark)
+    }
+    sheet_older.icon_set(set, marks, sheet_older.IconLook { shows_value: flags & 1 == 0, is_reversed: flags & 4 != 0 })
+}

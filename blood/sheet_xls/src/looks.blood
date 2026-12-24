@@ -1,0 +1,581 @@
+/// Fonts, formats, and cell styles of an .xls.
+namespace sheet_xls
+
+/// The cell format that a cell without its own has.
+const USUAL: u64 = 15
+/// Parts of looks of each kind that are read. Excel writes far fewer.
+const MAX_LOOK_PARTS: u64 = 65000
+
+/// The records about looks, in the order of the file.
+struct RawLooks {
+    fonts: Vec<sheet_older.Font> = []
+    numbers: std.BTreeMap<u16, str> = std.BTreeMap.new()
+    formats: Vec<RawFormat> = []
+    styles: Vec<sheet_older.NamedStyle> = []
+    palette: Vec<[u8; 3]> = []
+    changes: Vec<sheet_older.Change> = []
+    table_styles: Vec<sheet_older.Element> = []
+    default_table: Option<str> = .None
+    default_pivot: Option<str> = .None
+}
+
+struct RawFormat {
+    is_style: bool
+    parent: u64
+    font: u64
+    number: u16
+    align: sheet_older.Align
+    is_locked: bool
+    is_hidden: bool
+    is_quoted: bool
+    has_button: bool = false
+    used: u8 = 0
+    border: sheet_older.Border = sheet_older.Border {}
+    fill: sheet_older.Fill = sheet_older.Fill {}
+    /// What Excel 2007 and later add: a color of the theme, and more.
+    font_color: Option<sheet_older.Color> = .None
+    scheme: Option<u8> = .None
+}
+
+/// Which font of the list a number stands for. Number 4 is never used.
+fn font_index(number: u16) -> u64 { if number > 4 { number.to_u64() - 1 } else { number.to_u64() } }
+
+/// A color by its number in the palette, which has seven bits in these records.
+fn palette_color(index: u32) -> Option<sheet_older.Color> { .Some(sheet_older.Color.indexed(index & 0x7F)) }
+
+fn edge_of(line: u32, index: u32) -> Option<sheet_older.Edge> { .Some(sheet_older.Edge { line, color: palette_color(index) }) }
+
+fn RawLooks.read_font(mut looks: RawLooks, record: Record, letters: Letters) -> Option<()> {
+    if looks.fonts.len() >= MAX_LOOK_PARTS { return .None }
+    let r = record.reader()
+    let size = r.u16()?.to_f64() / 20.0
+    let flags = r.u16()?.to_u32()
+    let color = r.u16()?
+    let weight = r.u16()?
+    let script = r.u16()?
+    let underline = r.u8()?
+    let family = r.u8()?
+    let charset = r.u8()?
+    r.skip(1)?
+    let count = r.u8()?.to_u64()
+    looks.fonts.push(sheet_older.Font {
+        name: letters.read(mut r, count)?
+        size
+        bold: weight >= 600
+        italic: has_bit(flags, 1)
+        strike: has_bit(flags, 3)
+        outline: has_bit(flags, 4)
+        shadow: has_bit(flags, 5)
+        condense: has_bit(flags, 6)
+        extend: has_bit(flags, 7)
+        underline
+        script
+        family
+        charset
+        color: if color == 0x7FFF { .None } else { .Some(sheet_older.Color.indexed(color.to_u32())) }
+    })
+    .Some(())
+}
+
+/// A count of characters, which has one byte before Excel 97.
+fn text_length(mut r: sheet_older.ByteReader, letters: Letters) -> Option<u64> { if letters.is_old() { .Some(r.u8()?.to_u64()) } else { r.len16() } }
+
+fn RawLooks.read_number(mut looks: RawLooks, mut r: sheet_older.ByteReader, letters: Letters) -> Option<()> {
+    let id = r.u16()?
+    let count = text_length(mut r, letters)?
+    looks.numbers.insert(id, letters.read(mut r, count)?)
+    .Some(())
+}
+
+/// The code of a number format, of the workbook or built in.
+fn RawLooks.number_code(looks: RawLooks, id: u16) -> Option<str> {
+    if looks.numbers.get_cloned(id) is .Some(code) { return .Some(code) }
+    sheet_model.builtin_format(id.to_u32())
+}
+
+fn RawLooks.read_palette(mut looks: RawLooks, record: Record) {
+    if record.data.len < 2 { return }
+    looks.palette = []
+    for i in 0..std.num.min((record.data.len - 2) / 4, 56) {
+        let at = 2 + 4 * i
+        looks.palette.push([record.data[at], record.data[at + 1], record.data[at + 2]])
+    }
+}
+
+/// The colors by the numbers that records use: the palette, and then those of Windows.
+fn RawLooks.colors(looks: RawLooks) -> Vec<[u8; 3]> {
+    let colors: Vec<[u8; 3]> = []
+    for i in 0..0x52u64 {
+        if i >= 8 && i < 8 + looks.palette.len() {
+            colors.push(looks.palette[i - 8])
+            continue
+        }
+        colors.push(match i {
+            0x41 | 0x4E => [255, 255, 255]
+            0x50 => [255, 255, 225]
+            _ => if i < 64 && sheet_model.indexed_color(i) is .Some(color) { [color.r, color.g, color.b] } else { [0, 0, 0] }
+        })
+    }
+    colors
+}
+
+const OLD_TURNS: [u16; 4] = [0, 255, 90, 180]
+
+fn RawLooks.read_format(mut looks: RawLooks, mut r: sheet_older.ByteReader, letters: Letters) -> Option<()> {
+    if looks.formats.len() >= MAX_LOOK_PARTS { return .None }
+    let font = font_index(r.u16()?)
+    let number = r.u16()?
+    let flags = r.u16()?
+    let align = r.u8()?
+    let format = RawFormat {
+        is_style: flags & 4 != 0
+        parent: (flags >> 4).to_u64()
+        font
+        number
+        align: sheet_older.Align {
+            horizontal: .Some(align & 7)
+            is_wrapped: .Some(align & 8 != 0)
+            vertical: .Some(align >> 4 & 7)
+            justifies_last: .Some(align & 0x80 != 0)
+        }
+        is_locked: flags & 1 != 0
+        is_hidden: flags & 2 != 0
+        is_quoted: flags & 8 != 0
+    }
+    if letters.is_old() { format.read_old(mut r)? } else { format.read_new(mut r)? }
+    looks.formats.push(format)
+    .Some(())
+}
+
+/// The rest of a format of Excel 5 and 95.
+fn RawFormat.read_old(mut f: RawFormat, mut r: sheet_older.ByteReader) -> Option<()> {
+    let more = r.u8()?
+    let area = r.u32()?
+    let lines = r.u32()?
+    f.align.rotation = .Some(OLD_TURNS[(more & 3).to_u64()])
+    f.used = more >> 2
+    f.fill = sheet_older.Fill { pattern: .Some(area >> 16 & 0x3F), front: palette_color(area), back: palette_color(area >> 7) }
+    f.border.bottom = edge_of(area >> 22 & 7, area >> 25)
+    f.border.top = edge_of(lines & 7, lines >> 9)
+    f.border.left = edge_of(lines >> 3 & 7, lines >> 16)
+    f.border.right = edge_of(lines >> 6 & 7, lines >> 23)
+    .Some(())
+}
+
+/// The rest of a format of Excel 97 and later.
+fn RawFormat.read_new(mut f: RawFormat, mut r: sheet_older.ByteReader) -> Option<()> {
+    f.align.rotation = .Some(r.u8()?.to_u16())
+    let more = r.u8()?
+    f.align.indent = .Some((more & 15).to_u16())
+    f.align.shrinks = .Some(more & 16 != 0)
+    f.align.reading_order = .Some(more >> 6)
+    f.used = r.u8()? >> 2
+    let sides = r.u32()?
+    let others = r.u32()?
+    let fill = r.u16()?.to_u32()
+    f.border.left = edge_of(sides & 15, sides >> 16)
+    f.border.right = edge_of(sides >> 4 & 15, sides >> 23)
+    f.border.top = edge_of(sides >> 8 & 15, others)
+    f.border.bottom = edge_of(sides >> 12 & 15, others >> 7)
+    f.border.diagonal = edge_of(others >> 21 & 15, others >> 14)
+    f.border.is_down = has_bit(sides, 30)
+    f.border.is_up = has_bit(sides, 31)
+    f.fill = sheet_older.Fill { pattern: .Some(others >> 26), front: palette_color(fill), back: palette_color(fill >> 7) }
+    f.has_button = has_bit(fill, 14)
+    .Some(())
+}
+
+/// The looks that Excel 2007 and later keep apart, because older ones do not have them.
+fn RawLooks.read_more(mut looks: RawLooks, record: Record) -> Option<()> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    r.skip(2)?
+    let index = r.len16()?
+    r.skip(2)?
+    let count = r.u16()?
+    if index >= looks.formats.len() { return .None }
+    for _ in 0..count {
+        let part = next_part(mut r)?
+        let data = part.data
+        let _ = looks.formats[index].extend(part.kind, mut data)
+    }
+    .Some(())
+}
+
+/// A part of the newer looks, with its kind and its length in front.
+@derive(Copy)
+struct LookPart { kind: u16, data: sheet_older.ByteReader }
+
+fn next_part(mut r: sheet_older.ByteReader) -> Option<LookPart> {
+    let kind = r.u16()?
+    let size = r.len16()?
+    if size < 4 { return .None }
+    .Some(LookPart { kind, data: sheet_older.ByteReader.new(r.take(size - 4)?) })
+}
+
+fn RawFormat.extend(mut f: RawFormat, kind: u16, mut r: sheet_older.ByteReader) -> Option<()> {
+    match kind {
+        0x04 => { f.fill.front = .Some(sheet_older.Color.read_full(mut r)?) }
+        0x05 => { f.fill.back = .Some(sheet_older.Color.read_full(mut r)?) }
+        0x06 => { f.fill.gradient = .Some(read_gradient(mut r)?) }
+        0x07 => { f.border.top = recolored(f.border.top, sheet_older.Color.read_full(mut r)?) }
+        0x08 => { f.border.bottom = recolored(f.border.bottom, sheet_older.Color.read_full(mut r)?) }
+        0x09 => { f.border.left = recolored(f.border.left, sheet_older.Color.read_full(mut r)?) }
+        0x0A => { f.border.right = recolored(f.border.right, sheet_older.Color.read_full(mut r)?) }
+        0x0B => { f.border.diagonal = recolored(f.border.diagonal, sheet_older.Color.read_full(mut r)?) }
+        0x0D => { f.font_color = .Some(sheet_older.Color.read_full(mut r)?) }
+        0x0E => { f.scheme = .Some(r.u8()?) }
+        0x0F => { f.align.indent = .Some(r.u16()?) }
+        _ => {}
+    }
+    .Some(())
+}
+
+fn recolored(edge: Option<sheet_older.Edge>, color: sheet_older.Color) -> Option<sheet_older.Edge> {
+    let .Some(own) = edge else { return .None }
+    .Some(sheet_older.Edge { line: own.line, color: .Some(color) })
+}
+
+fn read_gradient(mut r: sheet_older.ByteReader) -> Option<sheet_older.Gradient> {
+    let gradient = sheet_older.Gradient.read(mut r)?
+    for _ in 0..std.num.min(r.len32()?, sheet_older.MAX_STOPS) {
+        let kind = r.u16()?
+        let value = r.u32()?
+        let place = r.f64()?
+        gradient.stops.push(sheet_older.Stop { place, color: sheet_older.Color.of_kind(kind, value, r.f64()?) })
+    }
+    .Some(gradient)
+}
+
+fn RawLooks.read_style(mut looks: RawLooks, mut r: sheet_older.ByteReader, letters: Letters) -> Option<()> {
+    if looks.styles.len() >= MAX_LOOK_PARTS { return .None }
+    let format = r.u16()?
+    let base = (format & 0xFFF).to_u64()
+    if format & 0x8000 != 0 {
+        let number = r.u8()?
+        let level = r.u8()?
+        looks.styles.push(sheet_older.NamedStyle { name: sheet_older.style_name(number, level)?, base, builtin: .Some(sheet_older.Builtin { number, level }) })
+        return .Some(())
+    }
+    let count = text_length(mut r, letters)?
+    looks.styles.push(sheet_older.NamedStyle { name: letters.read(mut r, count)?, base })
+    .Some(())
+}
+
+/// More about the cell style before it, such as which of Excel's own styles it is.
+fn RawLooks.read_more_style(mut looks: RawLooks, record: Record) -> Option<()> {
+    let r = record.newer()
+    let flags = r.u8()?
+    r.skip(1)?
+    let number = r.u8()?
+    let level = r.u8()?
+    let count = r.len16()?
+    let name = r.wide(count)?
+    if looks.styles.is_empty() { return .None }
+    let last = looks.styles.len() - 1
+    if looks.styles[last].name != name { return .None }
+    if flags & 1 != 0 { looks.styles[last].builtin = .Some(sheet_older.Builtin { number, level }) }
+    looks.styles[last].is_hidden = flags & 2 != 0
+    looks.styles[last].is_custom = flags & 4 != 0
+    .Some(())
+}
+
+fn RawLooks.read_change(mut looks: RawLooks, record: Record) {
+    if looks.changes.len() >= MAX_LOOK_PARTS { return }
+    // Table styles name them by number, so the place of a damaged one is kept.
+    looks.changes.push(change_of(record) ?? sheet_older.Change {})
+}
+
+fn change_of(record: Record) -> Option<sheet_older.Change> {
+    let joined = record.joined()
+    let r = after_header(joined)?
+    r.skip(2)?
+    sheet_older.read_change(mut r)
+}
+
+fn RawLooks.read_table_styles(mut looks: RawLooks, record: Record) -> Option<()> {
+    let r = record.newer()
+    r.skip(4)?
+    let table = r.len16()?
+    let pivot = r.len16()?
+    looks.default_table = .Some(r.wide(table)?)
+    looks.default_pivot = .Some(r.wide(pivot)?)
+    .Some(())
+}
+
+fn RawLooks.read_table_style(mut looks: RawLooks, record: Record) -> Option<()> {
+    if looks.table_styles.len() >= MAX_LOOK_PARTS { return .None }
+    let r = record.newer()
+    let flags = r.u16()?
+    r.skip(4)?
+    let count = r.len16()?
+    let style = sheet_older.Element.new("tableStyle").with("name", r.wide(count)?)
+    if flags & 2 == 0 { style.set("pivot", "0") }
+    if flags & 4 == 0 { style.set("table", "0") }
+    looks.table_styles.push(style)
+    .Some(())
+}
+
+fn RawLooks.read_table_style_part(mut looks: RawLooks, record: Record) -> Option<()> {
+    let r = record.newer()
+    let kind = r.u32()?
+    let size = r.u32()?
+    let part = sheet_older.table_part(kind, size, r.u32()?)?
+    if looks.table_styles.is_empty() { return .None }
+    looks.table_styles[looks.table_styles.len() - 1].push(part)
+    .Some(())
+}
+
+/// Puts everything into the styles of the new workbook. Returns the new number of each cell format.
+fn RawLooks.build(mut raw: RawLooks, mut looks: sheet_older.Looks) -> Vec<u32> {
+    raw.numbers.for_each() { id, code =>
+        // The numbers below this one are Excel's own and are written only if they differ.
+        let built_in: Option<str> = if id < 164 { sheet_model.builtin_format(id.to_u32()) } else { .None }
+        let is_known = if built_in is .Some(own) { is_same_word(own, code) } else { false }
+        if !is_known { looks.numbers.insert(id.to_u32(), if is_same_word(code, "general") { "General" } else { code.clone() }) }
+    }
+    if !raw.palette.is_empty() {
+        looks.palette = raw.colors()
+        looks.palette.truncate(64)
+    }
+    looks.fonts = []
+    for i in 0..raw.fonts.len() { looks.fonts.push(raw.fonts[i].element(.Styles)) }
+    let built = raw.built_formats(mut looks)
+    let bases: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..built.len() {
+        if !raw.formats[i].is_style { continue }
+        bases.insert(i, looks.bases.len())
+        looks.bases.push(built[i].element())
+    }
+    // The new workbook has the usual format first. Formats that only styles have are at the end, in case a cell of a damaged file
+    // names one.
+    let order: Vec<u64> = []
+    let has_usual = USUAL < built.len() && !raw.formats[USUAL].is_style
+    if has_usual { order.push(USUAL) }
+    for i in 0..built.len() { if !raw.formats[i].is_style && !(has_usual && i == USUAL) { order.push(i) } }
+    for i in 0..built.len() { if raw.formats[i].is_style { order.push(i) } }
+    let numbers: Vec<u32> = []
+    for _ in 0..built.len() { numbers.push(0) }
+    for i in order {
+        let parent = if raw.formats[i].is_style { i } else { raw.formats[i].parent }
+        built[i].parent = .Some(bases.get_cloned(parent) ?? 0)
+        numbers[i] = looks.cells.len().to_u32()
+        looks.cells.push(built[i].element())
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..raw.styles.len() {
+        let .Some(base) = bases.get_cloned(raw.styles[i].base) else { continue }
+        if !names.insert(std.text.lower(raw.styles[i].name)) { continue }
+        raw.styles[i].base = base
+        looks.styles.push(raw.styles[i].element())
+    }
+    for i in 0..raw.changes.len() { looks.changes.push(raw.changes[i].element()) }
+    raw.changes = []
+    looks.table_styles = sheet_older.table_styles(std.mem.take(mut raw.table_styles), raw.default_table, raw.default_pivot)
+    numbers
+}
+
+/// The formats with the new numbers of their parts, without the styles they come from.
+fn RawLooks.built_formats(raw: RawLooks, mut looks: sheet_older.Looks) -> Vec<sheet_older.Format> {
+    let themed: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let built: Vec<sheet_older.Format> = []
+    for i in 0..raw.formats.len() {
+        let own: view RawFormat = raw.formats[i]
+        let font = if own.font < raw.fonts.len() { own.font } else { 0 }
+        if (own.font_color.is_some() || own.scheme.is_some()) && font < raw.fonts.len() {
+            let changed = raw.fonts[font].clone()
+            if own.font_color.is_some() { changed.color = own.font_color }
+            if own.scheme is .Some(scheme) { changed.scheme = scheme }
+            let e = changed.element(.Styles)
+            let text = e.to_xml()
+            font = if themed.get_cloned(text) is .Some(known) { known } else {
+                themed.insert(text, looks.fonts.len())
+                looks.fonts.push(e)
+                looks.fonts.len() - 1
+            }
+        }
+        built.push(sheet_older.Format {
+            number: own.number.to_u32()
+            font
+            fill: looks.add_fill(own.fill)
+            border: looks.add_border(own.border)
+            align: own.align
+            is_locked: own.is_locked
+            is_hidden: own.is_hidden
+            is_quoted: own.is_quoted
+            has_button: own.has_button
+            used: own.used & 0x3F
+        })
+    }
+    built
+}
+
+/// Whether two texts differ at most in small and capital letters of English.
+fn is_same_word(a: str, b: str) -> bool { a.len() == b.len() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// What a conditional format of an .xls changes.
+@derive(Copy)
+struct ChangeFlags { flags: u32, more: u16 }
+
+/// Whether something changes. Most flags say that a value stays as it is.
+fn ChangeFlags.changes(c: ChangeFlags, bit: u32) -> bool { !has_bit(c.flags, bit) }
+
+/// Reads what a conditional format of an .xls changes.
+fn read_old_change(mut r: sheet_older.ByteReader, looks: RawLooks) -> Option<sheet_older.Change> {
+    let c = ChangeFlags { flags: r.u32()?, more: r.u16()? }
+    let change = sheet_older.Change {}
+    if has_bit(c.flags, 25) {
+        if c.more & 1 != 0 {
+            let size = r.len16()?
+            if size < 2 { return .None }
+            let own = sheet_older.ByteReader.new(r.take(size - 2)?)
+            change.number = sheet_older.number_format(.None, own.long_text())
+        } else {
+            r.skip(1)?
+            let id = r.u8()?.to_u16()
+            change.number = sheet_older.number_format(.Some(id.to_u32()), looks.number_code(id))
+        }
+    }
+    if has_bit(c.flags, 26) { change.font = read_changed_font(r.take(118)?) }
+    if has_bit(c.flags, 27) { change.align = c.read_align(r.take(8)?) }
+    if has_bit(c.flags, 28) {
+        let sides = r.u32()?
+        let others = r.u32()?
+        change.border = .Some(c.border(sides, others).element(true))
+    }
+    if has_bit(c.flags, 29) {
+        let fill = r.u32()?
+        let own = sheet_older.Fill {}
+        if c.changes(16) { own.pattern = .Some(fill >> 10 & 0x3F) }
+        if c.changes(17) { own.front = palette_color(fill >> 16) }
+        if c.changes(18) { own.back = palette_color(fill >> 23) }
+        change.fill = .Some(own.element())
+    }
+    if has_bit(c.flags, 30) {
+        let protection = r.u16()?
+        let e = sheet_older.Element.new("protection")
+        if c.changes(8) { e.set("locked", if protection & 1 != 0 { "1" } else { "0" }) }
+        if c.changes(9) { e.set("hidden", if protection & 2 != 0 { "1" } else { "0" }) }
+        change.protection = .Some(e)
+    }
+    .Some(change)
+}
+
+/// Reads eight bytes about where text is.
+fn ChangeFlags.read_align(c: ChangeFlags, bytes: [u8]) -> Option<sheet_older.Element> {
+    let r = sheet_older.ByteReader.new(bytes)
+    let align = r.u8()?
+    let rotation = r.u8()?.to_u16()
+    let indent = r.u8()?
+    r.skip(1)?
+    let relative = r.i32()?
+    let own = sheet_older.Align {}
+    if c.changes(0) { own.horizontal = .Some(align & 7) }
+    if c.changes(1) { own.vertical = .Some(align >> 4 & 7) }
+    if c.changes(2) { own.is_wrapped = .Some(align & 8 != 0) }
+    if c.changes(3) { own.rotation = .Some(rotation) }
+    if c.changes(4) { own.justifies_last = .Some(align & 0x80 != 0) }
+    if c.changes(5) { if relative == 255 { own.indent = .Some((indent & 15).to_u16()) } else { own.relative_indent = .Some(relative) } }
+    if c.changes(6) { own.shrinks = .Some(indent & 16 != 0) }
+    if c.changes(31) && c.more & 0x8000 != 0 { own.reading_order = .Some(indent >> 6) }
+    own.element()
+}
+
+fn ChangeFlags.border(c: ChangeFlags, sides: u32, others: u32) -> sheet_older.Border {
+    let own = sheet_older.Border {}
+    if c.changes(10) { own.left = edge_of(sides & 15, sides >> 16) }
+    if c.changes(11) { own.right = edge_of(sides >> 4 & 15, sides >> 23) }
+    if c.changes(12) { own.top = edge_of(sides >> 8 & 15, others) }
+    if c.changes(13) { own.bottom = edge_of(sides >> 12 & 15, others >> 7) }
+    if c.changes(14) || c.changes(15) { own.diagonal = edge_of(others >> 21 & 15, others >> 14) }
+    own.is_down = has_bit(sides, 30) && c.changes(14)
+    own.is_up = has_bit(sides, 31) && c.changes(15)
+    own
+}
+
+fn value_element(name: str, value: str) -> sheet_older.Element { sheet_older.Element.new(name).with("val", value) }
+
+fn read_changed_font(bytes: [u8]) -> Option<sheet_older.Element> {
+    let r = sheet_older.ByteReader.new(bytes)
+    let parts: Vec<sheet_older.Element> = []
+    let name = sheet_older.ByteReader.new(r.take(64)?)
+    let count = name.u8()?.to_u64()
+    if count > 0 && name.text(count) is .Some(own) { parts.push(value_element("name", own)) }
+    let size = r.i32()?
+    if size >= 20 && size <= 8_191 { parts.push(value_element("sz", sheet_older.decimal(size.to_f64() / 20.0))) }
+    let flags = r.u32()?
+    let weight = r.u16()?
+    let script = r.u16()?
+    let underline = r.u8()?
+    r.skip(3)?
+    let color = r.i32()?
+    r.skip(4)?
+    let kept = r.u32()?
+    let keeps_script = r.u32()? != 0
+    let keeps_line = r.u32()? != 0
+    let keeps_weight = r.u32()? != 0
+    if !keeps_weight && weight != 0xFFFF { parts.push(value_element("b", if weight >= 600 { "1" } else { "0" })) }
+    for (bit, tag) in [(1u32, "i"), (7, "strike")] { if !has_bit(kept, bit) { parts.push(value_element(tag, if has_bit(flags, bit) { "1" } else { "0" })) } }
+    if !keeps_script && script != 0xFFFF { parts.push(value_element("vertAlign", sheet_older.script_name(script) ?? "baseline")) }
+    if !keeps_line && underline != 0xFF { parts.push(value_element("u", sheet_older.underline_name(underline) ?? "none")) }
+    if color >= 0 && color < 0x7FFF { parts.push(sheet_older.Color.indexed(color.to_u32()).element("color")) }
+    sheet_older.font_element(parts)
+}
+
+/// Adds the newer colors that follow a change in the records of Excel 2007.
+fn extend_change(mut r: sheet_older.ByteReader, mut change: sheet_older.Change) -> Option<()> {
+    r.skip(6)?
+    for _ in 0..r.u16()? {
+        let part = next_part(mut r)?
+        let data = part.data
+        let _ = extend_part(part.kind, mut data, mut change)
+    }
+    .Some(())
+}
+
+const SIDES: [str; 5] = ["top", "bottom", "left", "right", "diagonal"]
+
+fn extend_part(kind: u16, mut r: sheet_older.ByteReader, mut change: sheet_older.Change) -> Option<()> {
+    match kind {
+        0x04 | 0x05 => {
+            let color = sheet_older.Color.read_full(mut r)?
+            let fill = std.mem.take(mut change.fill) ?? sheet_older.Fill {}.element()
+            // A gradient has no such colors.
+            if place_of(fill, "patternFill") is .Some(at) { recolor(mut fill.children[at], if kind == 0x04 { "fgColor" } else { "bgColor" }, color) }
+            change.fill = .Some(fill)
+        }
+        0x06 => { change.fill = .Some(sheet_older.Fill { gradient: .Some(read_gradient(mut r)?) }.element()) }
+        0x07 | 0x08 | 0x09 | 0x0A | 0x0B => {
+            let color = sheet_older.Color.read_full(mut r)?
+            let border = std.mem.take(mut change.border)?
+            if place_of(border, SIDES[(kind - 0x07).to_u64()]) is .Some(at) { recolor(mut border.children[at], "color", color) }
+            change.border = .Some(border)
+        }
+        0x0D => {
+            let color = sheet_older.Color.read_full(mut r)?
+            let font: sheet_older.Node = .Element(std.mem.take(mut change.font) ?? sheet_older.Element.new("font"))
+            recolor(mut font, "color", color)
+            if move font is .Element(own) { change.font = .Some(own) }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Where the first child with this name is.
+fn place_of(e: sheet_older.Element, name: str) -> Option<u64> {
+    for i in 0..e.children.len() { if e.children[i] is .Element(own) && own.name == name { return .Some(i) } }
+    .None
+}
+
+/// Gives an element another color, in the place of the old one if there is one.
+fn recolor(mut node: sheet_older.Node, name: str, color: sheet_older.Color) {
+    match move std.mem.replace(mut node, .Text("")) {
+        .Element(e) => {
+            let own = color.element(name)
+            if place_of(e, name) is .Some(at) { e.children[at] = .Element(own) } else { e.push(own) }
+            node = .Element(e)
+        }
+        other => { node = other }
+    }
+}

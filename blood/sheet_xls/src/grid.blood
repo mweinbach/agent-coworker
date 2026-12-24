@@ -1,0 +1,105 @@
+/// Where the rows and columns of a sheet in an .xls are, for things that lie over the cells.
+namespace sheet_xls
+
+const COLS: u64 = 256
+const ROWS: u64 = 65_536
+
+@derive(Copy)
+struct ColumnSize { first: u64, last: u64, width: f64 }
+
+/// The sizes that a sheet has, in English Metric Units.
+struct Sizes {
+    columns: Vec<ColumnSize> = []
+    /// One for each row once any row has its own, and -1 for those that have none.
+    rows: Vec<f64> = []
+    usual_width: Option<f64> = .None
+    usual_height: Option<f64> = .None
+}
+
+fn width_of(raw: u32) -> f64 { sheet_model.chars_to_points(raw.to_f64() / 256.0) * sheet_older.POINT }
+
+fn height_of(raw: u16) -> f64 { (raw & 0x7FFF).to_f64() / 20.0 * sheet_older.POINT }
+
+fn Sizes.read(mut s: Sizes, record: Record) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x7D => {
+            let first = r.len16()?
+            let last = r.len16()?
+            let width = r.u16()?.to_u32()
+            r.skip(2)?
+            let is_hidden = r.u16()? & 1 != 0
+            if s.columns.len() < COLS { s.columns.push(ColumnSize { first, last, width: if is_hidden { 0.0 } else { width_of(width) } }) }
+        }
+        0x55 => {
+            let chars = std.num.min(r.u16()?, 255).to_u32()
+            if s.usual_width.is_none() { s.usual_width = .Some(width_of(chars * 256 + 183)) }
+        }
+        0x99 => { s.usual_width = .Some(width_of(r.u16()?.to_u32())) }
+        0x208 => {
+            let row = r.len16()?
+            r.skip(4)?
+            let height = r.u16()?
+            r.skip(4)?
+            let is_hidden = r.u16()? >> 5 & 1 != 0
+            if s.rows.is_empty() { for _ in 0..ROWS { s.rows.push(-1.0) } }
+            s.rows[row] = if is_hidden { 0.0 } else { height_of(height) }
+        }
+        0x225 => {
+            r.skip(2)?
+            s.usual_height = .Some(height_of(r.u16()?))
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// The left edges of all columns and the tops of all rows, and where the last ones end.
+struct Grid { x: Vec<f64>, y: Vec<f64> }
+
+fn Sizes.grid(s: Sizes) -> Grid {
+    let widths: Vec<f64> = []
+    let usual = s.usual_width ?? width_of(2_231)
+    for _ in 0..COLS { widths.push(usual) }
+    for column in s.columns { for i in column.first..std.num.min(column.last + 1, COLS) { widths[i] = column.width } }
+    let heights: Vec<f64> = Vec.with_capacity(ROWS)
+    let height = s.usual_height ?? 12.75 * sheet_older.POINT
+    for i in 0..ROWS { heights.push(if s.rows.is_empty() || s.rows[i] < 0.0 { height } else { s.rows[i] }) }
+    Grid { x: edges(widths), y: edges(heights) }
+}
+
+fn edges(sizes: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(sizes.len + 1)
+    let at: f64 = 0.0
+    out.push(at)
+    for size in sizes {
+        at += size
+        out.push(at)
+    }
+    out
+}
+
+@derive(Copy)
+struct Corners { from: sheet_older.Corner, to: sheet_older.Corner }
+
+/// The two corners of a shape. The file has them in shares of the row and the column.
+fn Grid.corners(g: Grid, anchor: [u8]) -> Option<Corners> {
+    let r = sheet_older.ByteReader.new(anchor)
+    r.skip(2)?
+    let from = g.corner(mut r)?
+    .Some(Corners { from, to: g.corner(mut r)? })
+}
+
+fn Grid.corner(g: Grid, mut r: sheet_older.ByteReader) -> Option<sheet_older.Corner> {
+    let col = std.num.min(r.len16()?, COLS - 1)
+    let across = std.num.min(r.u16()?.to_f64() / 1_024.0, 1.0)
+    let row = std.num.min(r.len16()?, ROWS - 1)
+    let down = std.num.min(r.u16()?.to_f64() / 256.0, 1.0)
+    .Some(sheet_older.Corner { col, row, dx: across * (g.x[col + 1] - g.x[col]), dy: down * (g.y[row + 1] - g.y[row]) })
+}
+
+/// A place in English Metric Units from the top left corner of the sheet.
+@derive(Copy)
+struct Point { x: f64, y: f64 }
+
+fn Grid.point(g: Grid, corner: sheet_older.Corner) -> Point { Point { x: g.x[corner.col] + corner.dx, y: g.y[corner.row] + corner.dy } }

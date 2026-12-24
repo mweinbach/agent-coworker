@@ -1,0 +1,91 @@
+/// What a model asks about a workbook.
+namespace workbooks
+
+/// Bytes of cells in one answer, and how many cells a search names.
+const MAX_ANSWER: u64 = 40_000
+const MAX_MATCHES: u64 = 200
+const MAX_MERGES: u64 = 100
+
+/// A question of a model. One without anything asks for an overview.
+pub struct Question {
+    /// Cells such as `Budget!A1:F40` or `Budget!A:C`, or only the name of a sheet.
+    pub range: Option<str> = .None
+    /// The sheet, when the range names none.
+    pub sheet: Option<str> = .None
+    pub show: sheet_parts.GridText = .Values
+    /// Whether the formats of the cells are told too.
+    pub with_formats: bool = false
+    /// Finds the cells with this text instead.
+    pub find: Option<str> = .None
+}
+
+/// A sheet and some of its cells, as a range names them.
+@derive(Eq, Show)
+pub struct Place { pub sheet: Option<str> = .None, pub area: Option<sheet_model.Area> = .None }
+
+/// Takes a range and the name of a sheet apart. A range may also be only the name of a sheet of the workbook.
+pub fn place_of(book: sheet_model.Workbook, range: Option<str>, sheet: Option<str>) -> Place fails { Error } {
+    let .Some(text) = range else { return Place { sheet: sheet.clone() } }
+    if book.sheet_index(text.trim()).is_some() && sheet_model.Area.parse(text).is_none() { return Place { sheet: .Some(text.trim().clone()) } }
+    let parts = sheet_parts.split_range(text) catch { sheet_parts.Error { message } => fail error(message) }
+    let area = sheet_model.Area.parse(parts.cells) ?? fail error("\"$text\" is not a range. Write it like \"Budget!A1:F40\" or \"Budget!A:C\".")
+    Place { sheet: if parts.sheet.is_some() { parts.sheet } else { sheet.clone() }, area: .Some(area) }
+}
+
+/// The place of a sheet in the workbook. A workbook with one sheet needs no name.
+pub fn find_sheet(book: sheet_model.Workbook, name: Option<str>) -> u32 fails { Error } {
+    if name is .Some(own) { return book.sheet_index(own) ?? fail unknown_sheet(book, own) }
+    if book.sheets.len() == 1 { return 0 }
+    let names: Vec<str> = []
+    for s in book.sheets {
+        if names.len() == 30 { break }
+        names.push(s.name.clone())
+    }
+    fail error("Say which sheet, as in \"Budget!A1:F40\". The sheets are ${std.text.join(names, ", ")}.")
+}
+
+/// Answers a question about a workbook as text. Of a large sheet, only the cells that fit into the answer are looked at.
+pub fn answer(book: sheet_model.Workbook, question: Question) -> str fails { Error } {
+    let place = place_of(book, question.range, question.sheet)?
+    if question.find is .Some(query) {
+        let only: Option<sheet_parts.Within> = .None
+        if place.sheet.is_some() || place.area.is_some() {
+            only = .Some(sheet_parts.Within { sheet: find_sheet(book, place.sheet)?, area: place.area ?? sheet_model.Area.whole_sheet() })
+        }
+        return sheet_parts.find_text(book, query, only, MAX_MATCHES)
+    }
+    if place.sheet.is_none() && place.area.is_none() { return overview(book) }
+    let sheet = book.sheets[find_sheet(book, place.sheet)?.to_u64()]
+    let used = sheet.used_area() ?? return "Sheet \"${sheet.name}\" is empty."
+    let area = place.area ?? used
+    let part = sheet_parts.grid(book, sheet, area, question.show, MAX_ANSWER)
+    let out = "Sheet \"${sheet.name}\", used range $used. "
+    if part.shown is .Some(shown) {
+        out.push("Cells $shown, separated by tabs, without empty rows:\n${part.text.trim_end()}\n")
+        if !part.complete {
+            let rest = sheet_model.Area { top: shown.bottom + 1, bottom: std.num.min(area.bottom, used.bottom), left: shown.left, right: shown.right }
+            out.push("This answer is full. Read $rest for the rest, or fewer columns.\n")
+        }
+    } else {
+        out.push("$area is empty.\n")
+    }
+    let merges: Vec<str> = []
+    for m in sheet.merges {
+        if merges.len() == MAX_MERGES { break }
+        if m.intersect(area).is_some() { merges.push("$m") }
+    }
+    if !merges.is_empty() { out.push("Merged: ${std.text.join(merges, ", ")}\n") }
+    if question.with_formats { out.push(sheet_parts.formats(book, sheet, area)) }
+    for note in book.notes { out.push("Note: $note\n") }
+    out
+}
+
+/// Every sheet with its size, tables, charts, errors and first rows.
+fn overview(book: sheet_model.Workbook) -> str {
+    sheet_parts.overview(book) { pivot => pivot_words(book, pivot) }
+}
+
+fn pivot_words(book: sheet_model.Workbook, pivot: sheet_model.Pivot) -> str {
+    let at = pivot.cache.to_u64()
+    if at < book.pivot_caches.len() { sheet_pivots.describe(pivot, book.pivot_caches[at]) } else { "" }
+}

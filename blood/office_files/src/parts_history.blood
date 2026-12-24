@@ -71,6 +71,20 @@ pub fn Package.restore(mut p: Package, version: PackageVersion) -> bool {
     true
 }
 
+/// A number for the content of a part, which is another one after every change of it, and the same again after an undo. It
+/// costs nothing, so it is for those who keep something that they made of a part, such as a decoded picture. Zero for a part
+/// that isn't there. Changes in the tree of a part count from the next [[Package.version]] on.
+pub fn Package.part_version(p: Package, name: str) -> u64 {
+    let .Some(at) = p.find(name) else { return 0 }
+    let content = p.parts[at].content
+    let kind: u64 = match content.held { .Gone => 0, .Entry => 1, .Bytes => 2, .Packed => 3 }
+    let number = (kind << 32) | content.at.to_u64()
+    if p.parts[at].tree == NONE { return number }
+    let tree: view Xml = p.trees[p.parts[at].tree.to_u64()]
+    // The first state is how the part was read.
+    number ^ (tree.state_number() << 34)
+}
+
 /// The names of the parts that aren't as they were at a version, new and removed ones too. None for a version that is gone.
 pub fn Package.changed_parts(p: Package, version: PackageVersion) -> Option<Vec<str>> {
     let place = p.place_of(version)?

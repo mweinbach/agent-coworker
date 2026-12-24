@@ -1,0 +1,296 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/workbooks.rs`.
+namespace workbooks
+
+const CASES: str = "interop/workbooks/"
+/// The font that the packages bring along. Others are different on other computers.
+const OWN_FONT: str = "Noto Sans"
+/// Of a workbook with more cells only their number is compared.
+const MAX_CELLS: u64 = 100_000
+
+struct OldFile { name: str, bytes: Vec<u8> }
+
+fn xlsb_files() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad } {
+    let files: Vec<Vec<u8>> = [office_fixtures.bytes("macros.xlsb")?]
+    let all = office_fixtures.json("interop/sheet_older/workbooks.json")?
+    for i in 1..all.len() { files.push(base64_of("${all.at(i)?.at(0)?.as_str() ?? ""}")?) }
+    files
+}
+
+/// Every whole file, in the order of the fixture.
+fn old_files() -> Vec<OldFile> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, office_files.Error } {
+    let out: Vec<OldFile> = []
+    let xls = xls_files(office_fixtures.json("interop/sheet_xls/workbooks.json")?)?
+    for i in 0..xls.len() { out.push(OldFile { name: "$i.xls", bytes: xls[i].clone() }) }
+    let xlsb = xlsb_files()?
+    for i in 0..xlsb.len() { out.push(OldFile { name: "$i.xlsb", bytes: xlsb[i].clone() }) }
+    out.push(OldFile { name: "workbook.ods", bytes: office_fixtures.bytes("workbook.ods")? })
+    let all = file_cases()?
+    // The last one repeats cells without an end.
+    for i in 2..all.len() - 1 { out.push(OldFile { name: "${all[i].name}.ods", bytes: ods_file(ods_parts(all, all[i]))? }) }
+    out
+}
+
+fn count_cells(book: sheet_model.Workbook) -> u64 {
+    let count: u64 = 0
+    for sheet in book.sheets { for place in sheet.rows.iter() { count += sheet.rows.row(place).cells.len() } }
+    count
+}
+
+const NOON: Clock = Clock { seconds: 1_790_000_000, seed: 7 }
+
+/// All values after everything was calculated.
+fn calculated_values(mut book: sheet_model.Workbook) -> str {
+    let formulas = sheet_formulas.Formulas.new()
+    let _ = sheet_formulas.recalculate_all(mut book, NOON.moment(book.date1904), mut formulas)
+    let out = ""
+    for sheet in book.sheets {
+        for place in sheet.rows.iter() { for c in sheet.rows.row(place).cells { out.push("${sheet_model.Area.cell(place.number, c.col.to_u32())} ${say_value(sheet.rows.value(c))}\n") } }
+    }
+    out
+}
+
+/// What is in a file: everything that is read, its text, and its values after they were calculated.
+fn facts_of(move bytes: Vec<u8>, name: str) -> Vec<str> {
+    let book = read(bytes, name, NOON, office_files.Progress.new()) catch { Error { message } => return [message] }
+    let count = count_cells(book)
+    if count > MAX_CELLS { return ["$count"] }
+    let out: Vec<str> = [hash_of(std.text.join(book_lines(book), "\n")), hash_of(sheet_parts.workbook_text(book))]
+    out.push(hash_of(calculated_values(mut book)))
+    out
+}
+
+/// A text or a number of a fixture as text.
+fn said(v: std.json.Value) -> str { if v.as_str() is .Some(text) { text.clone() } else { v.encode() } }
+
+test "files of older formats are read, calculated and saved as text as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let files = old_files()?
+        let all = office_fixtures.json("${CASES}read.json")?
+        assert all.len() == files.len()
+        let report = ""
+        for i in 0..files.len() {
+            let (own, wanted) = (files[i].clone(), all.at(i)?)
+            let made: Vec<str> = [own.name.clone()]
+            for fact in facts_of(own.bytes.clone(), own.name) { made.push(fact.clone()) }
+            let saved = try { save_as(own.bytes, own.name, "out.csv", .None, NOON, office_files.Progress.new(), mut fonts)? }
+            if saved is .Ok(s) {
+                made.push(hash_of(std.text.from_utf8(s.bytes.clone())?))
+                made.push(hash_of(std.text.join(s.notes, "\n")))
+            }
+            for k in 0..std.num.max(made.len(), wanted.len()) {
+                let a = if k < made.len() { made[k].clone() } else { "nothing" }
+                let b = if k < wanted.len() { said(wanted.at(k)?) } else { "nothing" }
+                // There is nothing where Rust can't calculate, or gets something else tomorrow.
+                if !is_same_message(a, b) && b != "null" { report.push("${own.name} fact $k: $a, not $b\n") }
+            }
+        }
+        assert report == ""
+    }
+}
+
+/// A new file with the own font in the place of all others.
+fn with_own_font(xlsx: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let package = office_files.Package.open(xlsx.to_vec(), .Sheet)?
+    for name in package.names() {
+        if !name.ends_with(".xml") { continue }
+        let content = package.read(name)?
+        let text = std.text.from_utf8(content) catch { std.Malformed { .. } => continue }
+        package.set(name, std.bytes.of_str(own_font_text(text)))
+    }
+    package.save()?
+}
+
+fn own_font_text(source: str) -> str {
+    let text = ""
+    // The own font has no letters of Asia.
+    for c in source.chars() { text.push_scalar(if c > 0x2FFF { 'x' } else { c }) }
+    // What is around a page has a font that no file names.
+    text = text.replace("oddHeader", "evenHeader").replace("oddFooter", "evenFooter").replace(" headings=\"1\"", "")
+    for start in ["<name val=\"", "<rFont val=\"", " typeface=\""] {
+        let pieces = text.split(start)
+        let out = pieces[0].clone()
+        for i in 1..pieces.len() {
+            let piece = pieces[i]
+            // Names such as `+mn-lt` stand for a font of the theme.
+            let end = if piece.starts_with("+") { 0 } else { piece.find("\"") ?? 0 }
+            out.push(start)
+            if end > 0 { out.push(OWN_FONT) }
+            out.push(piece[end..])
+        }
+        text = out
+    }
+    text
+}
+
+/// What is on a page, as Rust sums it up.
+struct Summary { steps: u64 = 0, words: str = "", x: f64 = 0.0, y: f64 = 0.0 }
+
+fn Summary.color(mut s: Summary, c: drawing.Color) { s.words.push("${sheet_parts.to_hex(c)} ${c.a};") }
+
+fn Summary.point(mut s: Summary, t: drawing.Transform, x: f64, y: f64) {
+    let p = t.apply(drawing.Point.at(x, y))
+    s.x += p.x
+    s.y += p.y
+}
+
+fn Summary.path(mut s: Summary, t: drawing.Transform, path: drawing.Path) {
+    let count: u64 = 0
+    for segment in path.segments {
+        match segment {
+            .Move(a) => {
+                if count == 0 { s.point(t, a.x, a.y) }
+                count += 1
+            }
+            .Line(_) => count += 1
+            .Quad(_, _) => count += 2
+            .Cubic(_, _, _) => count += 3
+            .Close => {}
+        }
+    }
+    s.words.push("path ${std.num.min(count, 20)};")
+}
+
+fn Summary.add(mut s: Summary, ops: [drawing.Op], t: drawing.Transform) {
+    for op in ops {
+        s.steps += 1
+        match op {
+            .Group(g) => {
+                s.steps -= 1
+                s.add(g.ops, g.transform.then(t))
+            }
+            .Path(p) => {
+                if p.fill.is_none() && p.stroke.is_none() {
+                    s.steps -= 1
+                    continue
+                }
+                s.path(t, p.path)
+                if p.fill is .Some(.Solid(c)) { s.color(c) }
+                if p.stroke is .Some(stroke) { s.color(stroke.color) }
+            }
+            .Glyphs(run) => {
+                s.point(t, run.x, run.y)
+                s.words.push("text ${run.text};")
+                s.color(run.color)
+            }
+            .Picture(p) => {
+                s.point(t, p.rect.x, p.rect.y)
+                s.words.push("picture;")
+            }
+            .Shadow(_) => s.words.push("shadow;")
+            .Link(l) => {
+                s.point(t, l.rect.x, l.rect.y)
+                s.words.push("link ${l.url};")
+            }
+        }
+    }
+}
+
+fn is_close(a: f64, b: std.json.Value, slack: f64) -> bool { (a - (b.as_f64() ?? 1.0e300)).abs() <= slack }
+
+/// What differs between some pages and those that Rust drew.
+fn pages_difference(made: drawing.LaidOut, wanted: std.json.Value) -> str fails { std.NotFound } {
+    let out = ""
+    if said(wanted.at(0)?) != "${made.total}" { out.push("${made.total} pages, not ${said(wanted.at(0)?)}\n") }
+    let pages = wanted.at(1)?
+    if pages.len() != made.pages.len() { return "$out${made.pages.len()} drawn pages, not ${pages.len()}\n" }
+    for i in 0..pages.len() {
+        let own = made.pages[i].clone()
+        let other = pages.at(i)?
+        let sum = Summary {}
+        sum.add(own.page.ops, drawing.Transform.identity())
+        if own.label != said(other.at(0)?) { out.push("${own.label}, not ${said(other.at(0)?)}\n") }
+        if !is_close(own.page.width * own.page.height, other.at(1)?, 20.0) { out.push("page $i has another size\n") }
+        if "${sum.steps}" != said(other.at(2)?) || hash_of(sum.words) != said(other.at(3)?) { out.push("page $i has ${sum.steps} steps, not ${said(other.at(2)?)}: ${sum.words}\n") }
+        let slack = 1.0 + 0.03 * sum.steps.to_f64()
+        if !is_close(sum.x, other.at(4)?, slack) || !is_close(sum.y, other.at(5)?, slack) { out.push("page $i has other places: ${sum.x} ${sum.y}, not ${other.encode()}\n") }
+    }
+    if hash_of(std.text.join(made.notes, "\n")) != said(wanted.at(2)?) { out.push("other notes: ${std.text.join(made.notes, " ")}\n") }
+    out
+}
+
+test "pages of older files are drawn as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let files = old_files()?
+        let all = office_fixtures.json("${CASES}drawn.json")?
+        assert all.len() == files.len()
+        let report = ""
+        for i in 0..files.len() {
+            let made = convert(files[i].bytes.clone(), files[i].name, .Keep, office_files.Progress.new()) catch { Error { .. } => .None }
+            let .Some(new) = made else {
+                if all.at(i)?.len() > 0 { report.push("${files[i].name} can't be converted\n") }
+                continue
+            }
+            let file = with_own_font(new.bytes)?
+            let own = open(file, "a.xlsx", NOON, office_files.Progress.new()) catch {
+                Error { message } => {
+                    if !is_same_message(message, said(all.at(i)?.at(1)?)) { report.push("${files[i].name}: $message\n") }
+                    continue
+                }
+            }
+            let drawn = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 3 }, NOON)
+            // Rust stops at some charts. It draws the lines of rows that are nearly closed, and text of these that nobody sees.
+            if all.at(i)?.at(1)?.len() == 0 || files[i].name == "8.xls" || files[i].name == "31.xls" { continue }
+            let difference = pages_difference(drawn, all.at(i)?.at(1)?)?
+            if difference != "" { report.push("== ${files[i].name}\n$difference") }
+        }
+        assert report == ""
+    }
+}
+
+/// Whether an own message stands for one of Rust, which has other words for damaged XML and text.
+fn is_same_message(own: str, other: str) -> bool {
+    if own == other { return true }
+    if own.contains("Invalid UTF-8 text") { return other.contains("Invalid UTF-8 text") }
+    own.contains("The XML ") && (other.contains("cannot be read. ") || other.contains("is not valid XML") || other.contains("Invalid XML") || other == "The workbook has no sheets.")
+}
+
+/// Compares what is read from a damaged file. There is nothing to compare with where Rust stops.
+fn check_damaged(mut report: str, seed: u64, move bytes: Vec<u8>, name: str, wanted: std.json.Value) fails { std.NotFound } {
+    let made = facts_of(bytes, name)
+    if wanted.as_str() is .Some(message) {
+        if !is_same_message(made[0], message) { report.push("$seed: ${made[0]}, not $message\n") }
+        return
+    }
+    // Rust takes what it can read of XML that is damaged.
+    if made[0].contains("The XML ") { return }
+    for k in 0..wanted.len() {
+        let other = said(wanted.at(k)?)
+        if other == "null" { continue }
+        if k >= made.len() || made[k] != other { report.push("$seed fact $k: ${made[std.num.min(k, made.len() - 1)]}, not $other\n") }
+    }
+}
+
+test "damaged .xls files are read as in Rust" {
+    provide { std.sys.Host } {
+        let files = xls_files(office_fixtures.json("interop/sheet_xls/workbooks.json")?)?
+        let places = office_fixtures.json("interop/sheet_xls/damaged.json")?
+        let all = office_fixtures.json("${CASES}damaged_xls.json")?
+        let report = ""
+        for seed in 0..all.len() {
+            check_damaged(mut report, seed, damaged_xls(files, places, seed)?, "d$seed.xls", all.at(seed)?)?
+        }
+        assert report == ""
+    }
+}
+
+test "damaged .xlsb files are read as in Rust" {
+    provide { std.sys.Host } {
+        let files = xlsb_files()?
+        let all = office_fixtures.json("${CASES}damaged_xlsb.json")?
+        let report = ""
+        for seed in 0..all.len() { check_damaged(mut report, seed, damaged_xlsb(files[seed % files.len()], seed)?, "d$seed.xlsb", all.at(seed)?)? }
+        assert report == ""
+    }
+}
+
+test "damaged .ods files are read as in Rust" {
+    provide { std.sys.Host } {
+        let cases = file_cases()?
+        let all = office_fixtures.json("${CASES}damaged_ods.json")?
+        let report = ""
+        for seed in 0..all.len() { check_damaged(mut report, seed, ods_file(damaged_ods(cases, seed))?, "d$seed.ods", all.at(seed)?)? }
+        assert report == ""
+    }
+}

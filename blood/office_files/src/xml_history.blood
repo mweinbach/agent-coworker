@@ -108,6 +108,9 @@ pub fn Xml.is_at(x: Xml, version: XmlVersion) -> bool {
     !x.history.has_changes && x.history.states[x.history.at] == version.state
 }
 
+/// The number of the last version that was marked or restored, and zero for the tree as it was read.
+fn Xml.state_number(x: Xml) -> u64 { x.history.states[x.history.at] }
+
 /// Goes to a version, back or forward. Changes since the last version are lost, unless [[Xml.version]] marks them first.
 /// Nodes keep their ids. False for a version that is gone: after a change, those that were undone can't come back.
 pub fn Xml.restore(mut x: Xml, version: XmlVersion) -> bool {

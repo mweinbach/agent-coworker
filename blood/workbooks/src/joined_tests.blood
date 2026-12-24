@@ -1,0 +1,89 @@
+/// Files of older formats go through everything: they are converted, read, calculated, drawn, saved and read again.
+namespace workbooks
+
+fn lines_of(book: sheet_model.Workbook) -> str { std.text.join(book_lines(book), "\n") }
+
+/// What goes wrong on the way. Empty when Excel would open the new file and it says the same when it is read again.
+fn way_through(move bytes: Vec<u8>, name: str, mut fonts: drawing_text.TextFonts) -> str needs { drawing_fonts.FontFiles } {
+    let own = open_with_fonts(bytes, name, NOON, office_files.Progress.new(), mut fonts) catch {
+        Error { message } => return if message == "" { "a failure without words" } else { "" }
+    }
+    let out = ""
+    let before = lines_of(own.book)
+    let .Some(file) = own.file else { return "no file" }
+    let saved = file.save() catch { sheet_files.Error { message } => return "can't be saved: $message" }
+    for problem in excel_problems(saved) { out.push("$problem\n") }
+    let again = open(saved.clone(), "a.xlsx", NOON, office_files.Progress.new()) catch { Error { message } => return "can't be read again: $message" }
+    // What the conversion leaves out is not in the new file.
+    again.book.notes = own.book.notes.clone()
+    let difference = office_fixtures.difference(lines_of(again.book), before)
+    if difference != "" { out.push("is another one: $difference\n") }
+    let formulas = sheet_formulas.Formulas.new()
+    let _ = sheet_formulas.recalculate_all(mut own.book, NOON.moment(own.book.date1904), mut formulas)
+    let drawn = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 2 }, NOON)
+    if drawn.pages.is_empty() { out.push("has no page\n") }
+    // A new file of the values and looks alone.
+    if count_cells(own.book) < MAX_CELLS {
+        let plain = sheet_files.to_xlsx(own.book) catch { sheet_files.Error { message } => return "${out}can't be written: $message" }
+        for problem in excel_problems(plain) { out.push("written: $problem\n") }
+    }
+    out
+}
+
+/// Files with damage, and those that tests made of records with any numbers, name things that they don't have. The new
+/// files say the same, as in Rust, and Excel may have to repair them.
+fn is_made_up(problem: str) -> bool {
+    for words in [
+        "The number format ", "names xfId", "has row ", "has a rule with a look that is missing", "has the id 10", "<workbookProtection> twice", "has more about a rule", "has the formula =",
+    ] {
+        if problem.contains(words) { return true }
+    }
+    false
+}
+
+test "files of older formats go through everything" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let report = ""
+        for file in old_files()? {
+            let said = way_through(file.bytes.clone(), file.name, mut fonts)
+            if file.name.ends_with(".xls") || file.name == "2.xlsb" {
+                let left: Vec<str> = []
+                for line in said.lines() { if !is_made_up(line) { left.push(line.clone()) } }
+                said = std.text.join(left, "\n")
+            }
+            if said != "" { report.push("== ${file.name}\n$said") }
+        }
+        assert report == ""
+    }
+}
+
+/// Everything that goes wrong with files of a kind that are damaged, apart from what they name and don't have.
+fn damaged_way(mut report: str, seed: u64, move bytes: Vec<u8>, name: str, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    for line in way_through(bytes, name, mut fonts).lines() { if !is_made_up(line) { report.push("$seed $name: $line\n") } }
+}
+
+test "damaged .xls and .xlsb files go through everything" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let report = ""
+        let xls = xls_files(office_fixtures.json("interop/sheet_xls/workbooks.json")?)?
+        let places = office_fixtures.json("interop/sheet_xls/damaged.json")?
+        let xlsb = xlsb_files()?
+        for seed in 0..100u64 {
+            damaged_way(mut report, seed, damaged_xls(xls, places, seed)?, "damaged.xls", mut fonts)
+            damaged_way(mut report, seed, damaged_xlsb(xlsb[seed % xlsb.len()], seed)?, "damaged.xlsb", mut fonts)
+        }
+        assert report == ""
+    }
+}
+
+test "damaged .ods files go through everything" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let report = ""
+        let cases = file_cases()?
+        for seed in 0..200u64 { damaged_way(mut report, seed, ods_file(damaged_ods(cases, seed))?, "damaged.ods", mut fonts) }
+        assert report == ""
+    }
+}

@@ -1,0 +1,144 @@
+/// Which format a file has. The content decides, as exports are often saved with the name of another format.
+namespace workbooks
+
+const NO_SPREADSHEET: str = "The file is not a spreadsheet. It may be a web page or a text export."
+const NO_WORKBOOK: str = "The file has no workbook in it."
+const TOO_OLD: str = "This Excel file is older than Excel 5, and cannot be read."
+const OPEN_DOCUMENT: str = "application/vnd.oasis.opendocument."
+/// Bytes of a small part that are looked at.
+const MAX_MIME: u64 = 200
+
+/// The format of a file. Fails with a sentence for the person when it is no workbook, such as a letter or slides, which have the
+/// same containers.
+pub fn kind(bytes: [u8], file_name: str) -> sheet_model.FileKind fails { Error } {
+    if office_files.is_compound(bytes) {
+        check_compound(bytes.to_vec())?
+        return .Xls
+    }
+    if is_zip(bytes) { return kind_of_package(open_package(bytes.to_vec())?)? }
+    check_text(bytes, file_name)?
+    .Csv
+}
+
+/// Whether a file has one of the older formats, or that of another program, whatever its name says. Such a file is converted
+/// when it is opened, and stays as it is.
+pub fn is_old(bytes: [u8], file_name: str) -> bool {
+    let own = kind(bytes, file_name) catch { Error { .. } => return false }
+    is_old_kind(own)
+}
+
+fn is_old_kind(kind: sheet_model.FileKind) -> bool {
+    match kind {
+        .Xls | .Xlsb | .Ods => true
+        .Xlsx | .Csv => false
+    }
+}
+
+/// Refuses to write over a file of an older format, or one with the name of one.
+pub fn check_in_place(bytes: [u8], file_name: str) fails { Error } {
+    if sheet_older.has_old_name(file_name) || is_old(bytes, file_name) {
+        fail error("This file has an older format and stays as it is. Pass 'output' with a name that ends in .xlsx, or in .xlsm to keep its macros.")
+    }
+}
+
+/// The picture or other part of a file that a drawing names. An open workbook has [[OpenBook.part]].
+pub fn part_bytes(bytes: [u8], part: str) -> Option<Vec<u8>> {
+    if !is_zip(bytes) { return .None }
+    let package = office_files.Package.open(bytes.to_vec(), .Sheet) catch { office_files.Error { .. } => return .None }
+    part_of(package, part)
+}
+
+fn part_of(package: office_files.Package, part: str) -> Option<Vec<u8>> {
+    .Some(package.read(part) catch { office_files.Error { .. } => return .None })
+}
+
+fn is_zip(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"PK") }
+
+fn open_package(move bytes: Vec<u8>) -> office_files.Package fails { Error } {
+    office_files.Package.open(bytes, .Sheet) catch { office_files.Error { message } => fail plain(message) }
+}
+
+/// The end of a name in small letters, without its point.
+fn extension_of(name: str) -> str {
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        let c = name.byte(at)
+        if c == '.' {
+            let own = name[at + 1..].clone()
+            return std.text.ascii_lower_str(own)
+        }
+        if c == '/' || c == '\\' { break }
+    }
+    ""
+}
+
+/// The name of a file without its folder and its end.
+fn stem_of(name: str) -> str {
+    let from = name.len()
+    while from > 0 && name.byte(from - 1) != '/' && name.byte(from - 1) != '\\' { from -= 1 }
+    let to = name.len()
+    while to > from && name.byte(to - 1) != '.' { to -= 1 }
+    // A name such as `.xlsx` has nothing else.
+    if to <= from + 1 { name[from..].clone() } else { name[from..to - 1].clone() }
+}
+
+/// Refuses what is neither text nor a file that is called one.
+fn check_text(bytes: [u8], file_name: str) fails { Error } {
+    if std.bytes.starts_with(bytes, b"%PDF-") { fail error("The file is a PDF, not a spreadsheet.") }
+    match extension_of(file_name) {
+        "csv" | "tsv" | "tab" | "txt" => {}
+        _ => {
+            if std.bytes.starts_with(bytes, b"{\\rtf") { fail wrong_kind("a text document") }
+            // The first record of Excel 2 to 4, which had no container yet.
+            if bytes.len >= 4 && bytes[0] == 9 && bytes[3] == 0 && (bytes[1] == 0 || bytes[1] == 2 || bytes[1] == 4) { fail error(TOO_OLD) }
+            fail error(NO_SPREADSHEET)
+        }
+    }
+}
+
+fn wrong_kind(what: str) -> Error { error("The file is $what, not a spreadsheet.") }
+
+/// Refuses a compound file without a workbook. One with a password can't be looked into, so it passes.
+fn check_compound(move bytes: Vec<u8>) fails { Error } {
+    // One that is damaged gets its sentence from who reads it.
+    let file = office_files.CompoundFile.open(bytes) catch { office_files.Error { .. } => return }
+    for name in ["Workbook", "Book", "EncryptedPackage", "EncryptionInfo"] { if file.is_stream(name) { return } }
+    if file.is_stream("WordDocument") { fail wrong_kind("a Word document") }
+    if file.is_stream("PowerPoint Document") { fail wrong_kind("a PowerPoint presentation") }
+    fail error(NO_WORKBOOK)
+}
+
+/// Which workbook is in a ZIP file.
+fn kind_of_package(package: office_files.Package) -> sheet_model.FileKind fails { Error } {
+    if sheet_ods.is_ods(package) {
+        let what = open_document_kind(package)
+        if what != "" { fail wrong_kind(what) }
+        return .Ods
+    }
+    let links = package.relations("") catch { office_files.Error { message } => fail plain(message) }
+    for link in links {
+        if !link.is("officeDocument") { continue }
+        if std.text.ascii_lower_str(if link.is_external { link.target } else { link.path }).ends_with(".bin") { return .Xlsb }
+        if link.is_external { continue }
+        let own = package.type_of(link.path) catch { office_files.Error { .. } => .None }
+        let type_name = own ?? ""
+        if type_name.contains("wordprocessingml") || type_name.contains("ms-word") { fail wrong_kind("a Word document") }
+        if type_name.contains("presentationml") || type_name.contains("ms-powerpoint") { fail wrong_kind("a PowerPoint presentation") }
+    }
+    if package.has("Index/Document.iwa") { fail error("This is a file of an Apple app such as Numbers. Export it as an Excel file there to open it here.") }
+    .Xlsx
+}
+
+/// What an OpenDocument file is that is no spreadsheet. Empty for a spreadsheet, and for one that doesn't say.
+fn open_document_kind(package: office_files.Package) -> str {
+    let bytes = part_of(package, "mimetype") ?? return ""
+    if bytes.len() > MAX_MIME { return "" }
+    let mime = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return "" }
+    if !mime.starts_with(OPEN_DOCUMENT) { return "" }
+    let own = mime[OPEN_DOCUMENT.len()..].clone()
+    if own.starts_with("text") { return "a text document" }
+    if own.starts_with("presentation") { return "a presentation" }
+    if own.starts_with("graphics") { return "a drawing" }
+    ""
+}

@@ -1,5 +1,37 @@
-/// `workbooks`: workbooks of all formats: opening, reading as text for models, and pages.
+/// `workbooks`: workbooks of all formats: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv and .tsv. It joins the packages for the single
+/// formats, and has one function for each thing that the tools for models and the app do with a file.
+///
+/// - [[open]] and [[open_with_fonts]] open a file of any format as an [[OpenBook]]: the workbook, the .xlsx behind it, and the
+///   pictures. [[read]] gives only the workbook, [[to_text]] its text, and [[answer]] answers a [[Question]] of a model.
+/// - [[OpenBook.pages]], [[OpenBook.range]] and [[OpenBook.to_pdf]] draw it.
+/// - [[kind]], [[is_old]] and [[check_in_place]] say what a file is, and [[convert]] and [[convert_with_fonts]] make an .xlsx of
+///   an older one.
+/// - [[save_as]] saves a file in another format without changing its content.
+///
+/// Editing joins in two places. An editor on the screen changes [[OpenBook.book]] and [[OpenBook.file]] together. The tool that
+/// changes a file starts with [[draft]], which gives an .xlsx to change and refuses what can't be saved, and ends with
+/// [[text_file]] when the output is a text file. Only [[Draft.is_text]] has a way of its own: it changes the text itself.
+///
+/// The time, the first of the random numbers, and what can stop the work are parameters, see [[Clock]] and
+/// `office_files.Progress`. Only functions that measure or draw text need the service `drawing_fonts.FontFiles`.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A Word document, slides, a PDF and other files that are no workbook get a sentence that says what they are. [[kind]] fails
+///   for them, and [[convert]] does too, where Rust gives nothing.
+/// - A file that unpacks to more than the limits says that the workbook holds too much data, wherever it is opened. In Rust some
+///   callers get the name of a part.
+/// - XML that is damaged is refused as in `sheet_files`. Rust takes what it can read of some.
+/// - A new workbook with the name of an old one can be saved in its own format under a right name. Rust refuses every name.
+/// - A range may be only the name of a sheet, as the description of the tool says.
+/// - A PDF of some pages draws only those, and it knows the number of all pages in a workbook with more than 2,000.
+/// - A file that is saved in its own format without a change comes back as it is.
+/// - A text file that is too large to be read whole can't be saved as another text file, as the rest would be missing.
+/// - Pictures of old Macs are drawn up to 150 million points in one file. The others stay as they are.
+/// - Without fonts, the columns of a text file have the usual width.
 namespace workbooks
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }

@@ -1,0 +1,277 @@
+/// Checks a file for what makes Excel say that it has to repair it.
+namespace workbooks
+
+const STYLES_ORDER: [str; 11] = [
+    "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst",
+]
+const TABLE_ORDER: [str; 5] = ["autoFilter", "sortState", "tableColumns", "tableStyleInfo", "extLst"]
+/// Parts that Excel only opens with their own type, by the relation that leads to them.
+const PART_TYPES: [str; 24] = [
+    "worksheet", "spreadsheetml.worksheet+xml", "chartsheet", "spreadsheetml.chartsheet+xml", "styles", "spreadsheetml.styles+xml",
+    "sharedStrings", "spreadsheetml.sharedStrings+xml", "theme", "officedocument.theme+xml", "drawing", "officedocument.drawing+xml",
+    "chart", "drawingml.chart+xml", "comments", "spreadsheetml.comments+xml", "table", "spreadsheetml.table+xml",
+    "externalLink", "spreadsheetml.externalLink+xml", "vbaProject", "ms-office.vbaProject", "vmlDrawing", "vmlDrawing",
+]
+
+struct FileCheck { package: office_files.Package, problems: Vec<str> = [] }
+
+fn FileCheck.say(mut c: FileCheck, what: str) { if c.problems.len() < 40 { c.problems.push(what.clone()) } }
+
+/// What is wrong with a new workbook. Empty when Excel would open it as it is.
+fn excel_problems(xlsx: [u8]) -> Vec<str> {
+    let package = office_files.Package.open(xlsx.to_vec(), .Sheet) catch { office_files.Error { message } => return [message] }
+    let c = FileCheck { package }
+    c.check_all() catch { office_files.Error { message } => c.say("Damaged: $message") }
+    c.problems
+}
+
+fn FileCheck.check_all(mut c: FileCheck) fails { office_files.Error } {
+    let names = c.package.names()
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in names {
+        if !known.insert(std.text.ascii_lower_str(name)) { c.say("$name is there twice") }
+        c.check_part(name)?
+    }
+    c.check_types()?
+    let main: Option<str> = .None
+    for link in c.package.relations("")? { if link.is("officeDocument") { main = .Some(link.path.clone()) } }
+    let .Some(book) = main else {
+        c.say("There is no workbook")
+        return
+    }
+    if !(c.package.type_of(book)? ?? "").ends_with("main+xml") { c.say("The workbook has another type") }
+    c.check_book(book)?
+}
+
+/// Its relations lead somewhere, and the ids that it uses are there.
+fn FileCheck.check_part(mut c: FileCheck, name: str) fails { office_files.Error } {
+    if name == office_files.CONTENT_TYPES || name.ends_with(".rels") { return }
+    if c.package.type_of(name)?.is_none() { c.say("$name has no type") }
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for link in c.package.relations(name)? {
+        if !ids.insert(link.id.clone()) { c.say("$name has ${link.id} twice") }
+        if link.is_external || link.path == "" { continue }
+        if !c.package.has(link.path) {
+            c.say("$name leads to ${link.path}, which is missing")
+            continue
+        }
+        let kind = c.package.type_of(link.path)? ?? ""
+        for i in 0..PART_TYPES.len() / 2 {
+            if link.is(PART_TYPES[2 * i]) && !kind.contains(PART_TYPES[2 * i + 1]) { c.say("$name leads to ${link.path} as ${link.word()}, which is $kind") }
+        }
+    }
+    if !name.ends_with(".xml") && !name.ends_with(".vml") { return }
+    let tree = c.package.read_xml(name)?
+    for use in tree.relation_uses(tree.root()) { if use.id != "" && !ids.contains(use.id) { c.say("$name uses ${use.name}=${use.id}, which is missing") } }
+}
+
+/// Every type belongs to a part, and once.
+fn FileCheck.check_types(mut c: FileCheck) fails { office_files.Error } {
+    let tree = c.package.read_xml(office_files.CONTENT_TYPES)?
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.elements(tree.root()) {
+        let name = tree.attr(e, "PartName") ?? ".${tree.attr(e, "Extension") ?? ""}"
+        if !known.insert(std.text.ascii_lower_str(name)) { c.say("The type of $name is there twice") }
+        if name.starts_with("/") && !c.package.has(name[1..]) { c.say("$name has a type and is missing") }
+    }
+}
+
+/// What is in an element, in its order.
+fn FileCheck.check_order(mut c: FileCheck, where: str, tree: office_files.Xml, parent: office_files.NodeId, order: [str]) {
+    let last: u64 = 0
+    for e in tree.elements(parent) {
+        let name = "${tree.local(e)}"
+        let at = order.len
+        for i in 0..order.len { if order[i] == name { at = i } }
+        if at == order.len {
+            if name != "AlternateContent" { c.say("$where can't have <$name>") }
+            continue
+        }
+        if at < last { c.say("$where has <$name> too late") }
+        if at == last && at > 0 && name != "conditionalFormatting" { c.say("$where has <$name> twice") }
+        last = std.num.max(last, at)
+    }
+}
+
+/// What sheets count on.
+struct BookCounts { strings: u64 = 0, formats: u64 = 0, changes: u64 = 0, sheets: u64 = 0, tables: std.BTreeSet<str> = std.BTreeSet.new() }
+
+fn count_of(tree: office_files.Xml, tag: str) -> u64 {
+    for e in tree.elements(tree.root()) { if tree.local(e) == tag { return tree.elements(e).len() } }
+    0
+}
+
+fn FileCheck.check_book(mut c: FileCheck, main: str) fails { office_files.Error } {
+    let tree = c.package.read_xml(main)?
+    c.check_order("The workbook", tree, tree.root(), sheet_files.WORKBOOK_ORDER)
+    let counts = BookCounts {}
+    if c.package.related(main, "sharedStrings")? is .Some(part) {
+        let own = c.package.read_xml(part)?
+        counts.strings = own.elements(own.root()).len()
+    }
+    if c.package.related(main, "styles")? is .Some(part) { c.check_styles(part, mut counts)? } else { c.say("There are no styles") }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let shown: u64 = 0
+    for e in tree.find_all(tree.root(), "sheet") {
+        counts.sheets += 1
+        let name = tree.attr(e, "name") ?? ""
+        if name == "" || !names.insert(std.text.ascii_lower_str(name)) { c.say("The sheet \"$name\" is there twice or has no name") }
+        let length: u64 = 0
+        for letter in name.chars() {
+            length += if letter > 0xFFFF { 2 } else { 1 }
+            if letter == '[' || letter == ']' || letter == ':' || letter == '*' || letter == '?' || letter == '/' || letter == '\\' { c.say("The sheet \"$name\" has a letter that isn't allowed") }
+        }
+        if length > 31 || name.starts_with("'") || name.ends_with("'") { c.say("A sheet can't be called \"$name\"") }
+        if !ids.insert(tree.attr(e, "sheetId") ?? "") { c.say("The id of \"$name\" is there twice") }
+        if (tree.attr(e, "state") ?? "visible") == "visible" { shown += 1 }
+        let link = c.package.relation(main, tree.attr(e, "id") ?? tree.rel_id(e, "id") ?? "")?
+        if link is .Some(own) && c.package.has(own.path) { c.check_sheet(own.path, own.is("worksheet"), mut counts)? } else { c.say("The sheet \"$name\" has no part") }
+    }
+    if shown == 0 { c.say("No sheet is shown") }
+    for e in tree.find_all(tree.root(), "workbookView") {
+        for key in ["activeTab", "firstSheet"] { if (tree.whole(e, key) ?? 0) >= counts.sheets { c.say("$key is not a sheet") } }
+    }
+    let defined: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.find_all(tree.root(), "definedName") {
+        let name = tree.attr(e, "name") ?? ""
+        let place = tree.attr(e, "localSheetId") ?? "-"
+        if name == "" || !defined.insert("${std.text.ascii_lower_str(name)} $place") { c.say("The name \"$name\" is there twice or empty") }
+        if place != "-" && (tree.whole(e, "localSheetId") ?? 1_000_000) >= counts.sheets { c.say("The name \"$name\" belongs to no sheet") }
+        if tree.text(e) == "" { c.say("The name \"$name\" stands for nothing") }
+    }
+}
+
+fn FileCheck.check_styles(mut c: FileCheck, part: str, mut counts: BookCounts) fails { office_files.Error } {
+    let tree = c.package.read_xml(part)?
+    c.check_order("styles", tree, tree.root(), STYLES_ORDER)
+    let numbers: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.find_all(tree.root(), "numFmt") {
+        let is_change = if tree.parent(e) is .Some(p) { tree.local(p) == "dxf" } else { false }
+        if !is_change && !numbers.insert(tree.attr(e, "numFmtId") ?? "") { c.say("A number format is there twice") }
+    }
+    for list in ["cellStyleXfs", "cellXfs"] {
+        for e in tree.elements(tree.root()) {
+            if tree.local(e) != list { continue }
+            for xf in tree.elements(e) {
+                for (key, other) in [("fontId", "fonts"), ("fillId", "fills"), ("borderId", "borders"), ("xfId", "cellStyleXfs")] {
+                    let at = tree.whole(xf, key) ?? 0
+                    if at >= count_of(tree, other) && at > 0 { c.say("$list names $key $at, which is missing") }
+                }
+                let format = tree.whole(xf, "numFmtId") ?? 0
+                if format >= 164 && !numbers.contains("$format") { c.say("The number format $format is missing") }
+            }
+        }
+    }
+    counts.formats = count_of(tree, "cellXfs")
+    counts.changes = count_of(tree, "dxfs")
+    if counts.formats > 65_490 { c.say("There are too many formats") }
+}
+
+fn FileCheck.check_sheet(mut c: FileCheck, part: str, has_cells: bool, mut counts: BookCounts) fails { office_files.Error } {
+    let tree = c.package.read_xml(part)?
+    if has_cells {
+        c.check_order(part, tree, tree.root(), sheet_files.ORDER)
+        c.check_cells(part, tree, counts)
+        c.check_merges(part, tree)
+        let last: u64 = 0
+        for e in tree.find_all(tree.root(), "col") {
+            let (first, end) = (tree.whole(e, "min") ?? 0, tree.whole(e, "max") ?? 0)
+            if first <= last || end < first || end > 16_384 { c.say("$part has columns $first to $end after $last") }
+            last = end
+        }
+        let linked: std.BTreeSet<str> = std.BTreeSet.new()
+        for e in tree.find_all(tree.root(), "id") { let _ = linked.insert(tree.text(e)) }
+        for e in tree.find_all(tree.root(), "cfRule") {
+            if (tree.whole(e, "dxfId") ?? 0) >= std.num.max(counts.changes, 1) { c.say("$part has a rule with a look that is missing") }
+            // What newer versions add to a rule names that rule instead.
+            if tree.attr(e, "id") is .Some(id) {
+                if !linked.contains(id) { c.say("$part has more about a rule that is missing") }
+            } else if (tree.whole(e, "priority") ?? 0) == 0 { c.say("$part has a rule without a priority") }
+        }
+    }
+    for name in c.package.all_related(part, "table")? { if c.package.has(name) { c.check_table(name, mut counts)? } }
+    let notes = c.package.all_related(part, "comments")?
+    if notes.len() > 1 { c.say("$part has notes twice") }
+    for name in notes {
+        let own = c.package.read_xml(name)?
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        let authors = own.find_all(own.root(), "author").len()
+        for e in own.find_all(own.root(), "comment") {
+            let cell = own.attr(e, "ref") ?? ""
+            if sheet_model.Area.parse(cell).is_none() || !known.insert(cell.clone()) { c.say("$name has the note of \"$cell\" twice, or no cell") }
+            if (own.whole(e, "authorId") ?? 0) >= authors { c.say("$name has a note without an author") }
+        }
+    }
+    let drawings = c.package.all_related(part, "drawing")?
+    for name in drawings {
+        let own = c.package.read_xml(name)?
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        for at in own.descendants(own.root()) { if own.is_element(at) && own.local(at) == "cNvPr" && !known.insert(own.attr(at, "id") ?? "") { c.say("$name has the id ${own.attr(at, "id") ?? "-"} twice") } }
+    }
+}
+
+/// Rows and cells go up, and what they name is there.
+fn FileCheck.check_cells(mut c: FileCheck, part: str, tree: office_files.Xml, counts: BookCounts) {
+    let last_row: u64 = 0
+    for row in tree.find_all(tree.root(), "row") {
+        let number = tree.whole(row, "r") ?? 0
+        if number <= last_row || number > 1_048_576 { c.say("$part has row $number after $last_row") }
+        last_row = number
+        if (tree.whole(row, "s") ?? 0) >= std.num.max(counts.formats, 1) { c.say("$part has a row with a format that is missing") }
+        let last_col: i64 = -1
+        for cell in tree.elements(row) {
+            let name = tree.attr(cell, "r") ?? ""
+            let .Some(area) = sheet_model.Area.parse(name) else {
+                c.say("$part has a cell \"$name\"")
+                continue
+            }
+            if area.top.to_u64() + 1 != number || area.left.to_i64() <= last_col { c.say("$part has $name in row $number, or too late") }
+            last_col = area.left.to_i64()
+            if (tree.whole(cell, "s") ?? 0) >= std.num.max(counts.formats, 1) { c.say("$name has a format that is missing") }
+            let text: Option<str> = if tree.child(cell, "v") is .Some(v) { .Some(tree.text(v)) } else { .None }
+            match tree.attr(cell, "t") ?? "n" {
+                "s" => if (std.num.parse_u64(text ?? "") ?? std.u64.MAX) >= counts.strings { c.say("$name has a text that is missing") }
+                "n" => if text is .Some(own) { if sheet_model.parse_float(own).is_none() { c.say("$name has the number \"$own\"") } }
+                "b" => if text != .Some("0") && text != .Some("1") { c.say("$name is neither true nor false") }
+                "e" => if !(text ?? "").starts_with("#") { c.say("$name has the error \"${text ?? ""}\"") }
+                "str" | "inlineStr" => if (text ?? "").len() > 4 * 32_767 { c.say("$name has too much text") }
+                _ => c.say("$name has a type that isn't known")
+            }
+            if tree.child(cell, "f") is .Some(f) { if tree.text(f).starts_with("=") || tree.text(f).len() > 3 * 8192 { c.say("$name has the formula ${tree.text(f)}") } }
+        }
+    }
+}
+
+fn FileCheck.check_merges(mut c: FileCheck, part: str, tree: office_files.Xml) {
+    let areas: Vec<sheet_model.Area> = []
+    for e in tree.find_all(tree.root(), "mergeCell") {
+        let name = tree.attr(e, "ref") ?? ""
+        let .Some(area) = sheet_model.Area.parse(name) else {
+            c.say("$part merges \"$name\"")
+            continue
+        }
+        if areas.len() < 2000 { for other in areas { if other.intersect(area).is_some() { c.say("$part merges $name and $other") } } }
+        if area.cells() < 2 { c.say("$part merges only $name") }
+        areas.push(area)
+    }
+    for e in tree.find_all(tree.root(), "mergeCells") { if tree.elements(e).is_empty() { c.say("$part merges nothing") } }
+}
+
+fn FileCheck.check_table(mut c: FileCheck, name: str, mut counts: BookCounts) fails { office_files.Error } {
+    let tree = c.package.read_xml(name)?
+    let root = tree.root()
+    c.check_order(name, tree, root, TABLE_ORDER)
+    for key in ["id", "displayName"] {
+        let own = std.text.ascii_lower_str(tree.attr(root, key) ?? "")
+        if own == "" || !counts.tables.insert("$key $own") { c.say("$name has the $key \"$own\", which is there twice") }
+    }
+    let .Some(area) = sheet_model.Area.parse(tree.attr(root, "ref") ?? "") else {
+        c.say("$name has no cells")
+        return
+    }
+    let columns = tree.find_all(root, "tableColumn")
+    if columns.len() != (area.right - area.left).to_u64() + 1 { c.say("$name has ${columns.len()} columns for $area") }
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in columns { for key in ["id", "name"] { if !known.insert("$key ${std.text.ascii_lower_str(tree.attr(e, key) ?? "")}") { c.say("$name has a column twice: ${tree.attr(e, key) ?? ""}") } } }
+}

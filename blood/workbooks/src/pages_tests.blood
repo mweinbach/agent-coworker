@@ -1,0 +1,162 @@
+/// Pages, ranges, PDF files and answers of a workbook, and input that is made to hurt.
+namespace workbooks
+
+/// Rows of numbers in a text file, which is a few hundred pages long.
+fn long_text(rows: u64) -> Vec<u8> {
+    let text = std.bytes.Bytes.new()
+    for i in 0..rows { text.push_str("$i,name $i,${i * 7}\n") }
+    text.into_vec()
+}
+
+test "only the chosen pages are drawn" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let own = open_with_fonts(long_text(40_000), "long.csv", NOON, going(), mut fonts)?
+        let none = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 0 }, NOON)
+        assert none.pages.is_empty() && none.total > 502
+        let far = own.pages(mut fonts, drawing.PageSelection { first: 500, count: 3 }, NOON)
+        assert far.total == none.total && far.pages.len() == 3 && far.pages[0].index == 500 && far.pages[0].label.contains("501")
+        // They are the same as when more are drawn.
+        let more = own.pages(mut fonts, drawing.PageSelection { first: 498, count: 5 }, NOON)
+        assert more.pages[2].page.ops.len() == far.pages[0].page.ops.len() && more.pages[2].label == far.pages[0].label
+        let behind = own.pages(mut fonts, drawing.PageSelection { first: 1_000_000, count: 3 }, NOON)
+        assert behind.pages.is_empty() && behind.total == none.total
+    }
+}
+
+test "a range is drawn with its headings" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let own = open_with_fonts(office_fixtures.bytes("workbook.xls")?, "a.xls", NOON, going(), mut fonts)?
+        let place = place_of(own.book, .Some("Sales!A1:C3"), .None)?
+        let all = drawing.PageSelection { first: 0, count: 1 }
+        assert own.range(mut fonts, place.sheet, place.area, all, NOON)?.pages.len() == 1
+        assert own.range(mut fonts, .None, .None, all, NOON)?.pages.len() == 1
+        let missing = try { own.range(mut fonts, .Some("None"), .None, all, NOON)? }
+        assert words(missing).contains("None")
+    }
+}
+
+fn first_pages(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(i) }
+    out
+}
+
+test "a workbook as a PDF" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let own = open_with_fonts(long_text(400), "/a/The plan.csv", NOON, going(), mut fonts)?
+        let all = own.to_pdf(mut fonts, NOON) { total => .Ok(first_pages(total)) }?
+        assert all.pages > 4 && std.bytes.starts_with(all.bytes, b"%PDF-")
+        let two = own.to_pdf(mut fonts, NOON) { _ => .Ok([3, 1]) }?
+        assert two.pages == 2 && two.bytes.len() < all.bytes.len()
+        let twice = own.to_pdf(mut fonts, NOON) { _ => .Ok([1, 1, 1]) }?
+        assert twice.pages == 3
+        let empty = try { own.to_pdf(mut fonts, NOON) { _ => .Ok([]) }? }
+        assert words(empty) == "There are no pages to save."
+        let behind = try { own.to_pdf(mut fonts, NOON) { total => .Ok([total]) }? }
+        assert words(behind) == "There are only ${all.pages} pages."
+        let refused = try { own.to_pdf(mut fonts, NOON) { _ => .Err(error("'pages' is not valid.")) }? }
+        assert words(refused) == "'pages' is not valid."
+    }
+}
+
+test "a model asks about a workbook" {
+    provide { std.sys.Host } {
+        let book = read(office_fixtures.bytes("workbook.xls")?, "a.xls", NOON, going())?
+        assert answer(book, Question {})?.contains("Sales")
+        let some = answer(book, Question { range: .Some("Sales!A1:B2") })?
+        assert some.starts_with("Sheet \"Sales\", used range ") && some.contains("North") && !some.contains("Revenue")
+        assert answer(book, Question { range: .Some("A1:B2"), sheet: .Some("sales") })? == some
+        assert answer(book, Question { range: .Some("Sales") })?.contains("Revenue")
+        assert answer(book, Question { range: .Some("Sales!ZZ900") })?.contains("ZZ900 is empty.")
+        assert answer(book, Question { range: .Some("Sales!A1:D2"), with_formats: true })?.len() > some.len()
+        assert answer(book, Question { find: .Some("north") })?.contains("Sales")
+        assert answer(book, Question { find: .Some("north"), range: .Some("Sales!A1:A3") })?.contains("A2")
+        let bad = try { answer(book, Question { range: .Some("Sales!#") })? }
+        assert words(bad).contains("is not a range")
+        let missing = try { answer(book, Question { range: .Some("Nothing!A1") })? }
+        assert words(missing).starts_with("There is no sheet \"Nothing\". The sheets are ")
+        if book.sheets.len() > 1 {
+            let which = try { answer(book, Question { range: .Some("A1") })? }
+            assert words(which).starts_with("Say which sheet")
+        }
+    }
+}
+
+test "an answer about a large sheet is short and says what is left" {
+    let book = read(long_text(200_000), "long.csv", NOON, going())?
+    let started = std.perf.now_ns()
+    let some = answer(book, Question { range: .Some("A:C") })?
+    assert some.len() < MAX_ANSWER + 1000 && some.contains("This answer is full. Read A")
+    let far = answer(book, Question { range: .Some("A199000:C199002") })?
+    assert far.contains("name 198999\t") && far.len() < 300
+    // Writing all of it would take far longer.
+    assert std.perf.now_ns() - started < 2_000_000_000
+}
+
+fn is_quiet(bytes: [u8], name: str, mut fonts: drawing_text.TextFonts) -> bool needs { drawing_fonts.FontFiles } {
+    let own = open_with_fonts(bytes.to_vec(), name, NOON, going(), mut fonts) catch { Error { message } => return message != "" }
+    let formulas = sheet_formulas.Formulas.new()
+    let _ = sheet_formulas.recalculate_all(mut own.book, NOON.moment(own.book.date1904), mut formulas)
+    for first in [0u64, 500, 1_000_000_000_000] { let _ = own.pages(mut fonts, drawing.PageSelection { first, count: 2 }, NOON) }
+    let _ = own.range(mut fonts, .None, .None, drawing.PageSelection { first: 0, count: 2 }, NOON) catch { Error { message } => return message != "" }
+    let _ = answer(own.book, Question {}) catch { Error { message } => return message != "" }
+    true
+}
+
+test "cells and rows that are repeated without an end" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let all = file_cases()?
+        // The last one is left out of the comparison, as Rust doesn't end with it.
+        assert is_quiet(ods_file(ods_parts(all, all[all.len() - 1]))?, "a.ods", mut fonts)
+        for file in old_files()? { if file.name == "matrix formulas.ods" || file.name == "repeats.ods" { assert is_quiet(file.bytes, file.name, mut fonts) } }
+    }
+}
+
+/// A small .xlsx whose sheet says this.
+fn sheet_with(xml: str) -> Vec<u8> fails { sheet_files.Error, office_files.Error } {
+    let package = office_files.Package.open(sheet_files.blank_xlsx(["A"])?, .Sheet)?
+    package.set("xl/worksheets/sheet1.xml", std.bytes.of_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">$xml</worksheet>"))
+    package.save()?
+}
+
+test "sheets that are as large as they can be" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let many = ""
+        for i in 0..20_000 { many.push("<mergeCell ref=\"A${i * 3 + 1}:XFD${i * 3 + 2}\"/>") }
+        for xml in [
+            "<sheetData/><mergeCells count=\"1\"><mergeCell ref=\"A1:XFD1048576\"/></mergeCells>",
+            "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><v>1</v></c></row></sheetData>",
+            "<sheetFormatPr defaultRowHeight=\"409\" customHeight=\"1\"/><cols><col min=\"1\" max=\"16384\" width=\"255\"/></cols><sheetData><row r=\"1048576\"><c r=\"XFD1048576\"><v>1</v></c></row></sheetData>",
+            "<sheetData><row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:XFD1048576\">1+1</f><v>2</v></c></row></sheetData>",
+            "<sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(A2:XFD1048576)+COUNTBLANK(B:XFD)</f></c></row></sheetData>",
+            "<sheetData/><conditionalFormatting sqref=\"A1:XFD1048576\"><cfRule type=\"duplicateValues\" priority=\"1\"/></conditionalFormatting>",
+            "<sheetData/><mergeCells>$many</mergeCells>",
+        ] {
+            let started = std.perf.now_ns()
+            let bytes = sheet_with(xml)?
+            assert is_quiet(bytes, "a.xlsx", mut fonts)
+            assert std.perf.now_ns() - started < 20_000_000_000
+        }
+    }
+}
+
+test "text with one row, one column, and none" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let commas = std.bytes.Bytes.new()
+        for _ in 0..300_000 { commas.push_str(",") }
+        let lines = std.bytes.Bytes.new()
+        for _ in 0..1_200_000 { lines.push_str("\n") }
+        let quote = std.bytes.Bytes.new()
+        quote.push_str("\"")
+        for _ in 0..300_000 { quote.push_str("a\n") }
+        for bytes in [commas.into_vec(), lines.into_vec(), quote.into_vec(), [], [0, 0, 0], [0xFF, 0xFE], [0xFF, 0xFE, 1], [0xEF, 0xBB, 0xBF]] {
+            assert is_quiet(bytes, "a.csv", mut fonts)
+        }
+    }
+}

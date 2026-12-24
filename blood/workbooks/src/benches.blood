@@ -1,0 +1,45 @@
+/// How quick whole files are. `blood bench -k workbooks`. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/workbooks.rs` measures the same steps in Rust, with a file.
+namespace workbooks
+
+const BENCH_ROWS: u64 = 100_000
+const BENCH_CLOCK: Clock = Clock { seconds: 1_790_000_000, seed: 7 }
+
+/// 100,000 rows of eight columns.
+fn bench_text() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..BENCH_ROWS { out.push_str("${i + 1},North,${i * 37 % 10_007}.25,${i * 7919 % 1000},Item ${i % 5000},${45_000 + i % 700},0.5,${i * 3}\n") }
+    out.into_vec()
+}
+
+fn bench_xlsx() -> Vec<u8> fails { Error, sheet_files.Error } {
+    sheet_files.to_xlsx(read(bench_text(), "a.csv", BENCH_CLOCK, office_files.Progress.new())?)?
+}
+
+/// Reads a file again and again, and gives how many bytes of text it has.
+fn bench_to_text(mut b: std.perf.Bencher, bytes: [u8], name: str) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let text = to_text(bytes.to_vec(), name, BENCH_CLOCK, office_files.Progress.new()) catch { Error { .. } => return 0 }
+        acc += text.len()
+    }
+    acc
+}
+
+pub fn bench_csv_to_text(mut b: std.perf.Bencher) -> u64 { bench_to_text(mut b, bench_text(), "a.csv") }
+
+pub fn bench_xlsx_to_text(mut b: std.perf.Bencher) -> u64 {
+    let bytes = bench_xlsx() catch { Error { .. } | sheet_files.Error { .. } => return 0 }
+    bench_to_text(mut b, bytes, "a.xlsx")
+}
+
+/// Pages 500 to 502 of a workbook that is open.
+pub fn bench_pages_far_down(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let own = open_with_fonts(bench_text(), "a.csv", BENCH_CLOCK, office_files.Progress.new(), mut fonts) catch { Error { .. } => return 0 }
+        while b.step() { acc += own.pages(mut fonts, drawing.PageSelection { first: 499, count: 3 }, BENCH_CLOCK).pages.len() }
+    }
+    acc
+}

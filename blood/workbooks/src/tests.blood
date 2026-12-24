@@ -1,0 +1,335 @@
+/// The functions of the package. How whole files are read is in `interop_tests.blood`.
+namespace workbooks
+
+fn going() -> office_files.Progress { office_files.Progress.new() }
+
+/// What a failure says, or nothing.
+fn words<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+fn kind_words(bytes: [u8], name: str) -> str {
+    let own = kind(bytes, name) catch { Error { message } => return message }
+    "$own"
+}
+
+/// A ZIP file with these parts.
+fn zip_of(parts: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let archive = office_files.ArchiveWriter.new()
+    for (name, text) in parts { archive.add(name, std.bytes.of_str(text), true) }
+    archive.finish([])?
+}
+
+const TYPES_HEAD: str = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+const RELS_HEAD: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+const DOCUMENT_RELATION: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+
+/// The beginning of an Office file whose document has this type.
+fn office_file(main: str, content_type: str) -> Vec<u8> fails { office_files.Error } {
+    zip_of([
+        ("[Content_Types].xml", "$TYPES_HEAD<Override PartName=\"/$main\" ContentType=\"$content_type\"/></Types>"),
+        ("_rels/.rels", "$RELS_HEAD<Relationship Id=\"rId1\" Type=\"$DOCUMENT_RELATION\" Target=\"$main\"/></Relationships>"),
+        (main.clone(), "<a/>"),
+    ])?
+}
+
+test "the content decides about the format" {
+    provide { std.sys.Host } {
+        let xls = office_fixtures.bytes("workbook.xls")?
+        for name in ["a.xls", "a.xlsx", "a.csv", "a"] { assert kind(xls, name)? == .Xls && is_old(xls, name) }
+        assert kind(office_fixtures.bytes("macros.xlsb")?, "a.xls")? == .Xlsb
+        assert kind(office_fixtures.bytes("workbook.ods")?, "a.xlsx")? == .Ods
+        let xlsx = sheet_files.blank_xlsx(["A"])?
+        assert kind(xlsx, "a.xls")? == .Xlsx && !is_old(xlsx, "a.xls")
+        for name in ["a.csv", "A.TSV", "a.tab", "/b.xls/a.txt"] { assert kind("1,2", name)? == .Csv }
+        assert kind("", "a.csv")? == .Csv
+    }
+}
+
+test "files that are no workbook say what they are" {
+    provide { std.sys.Host } {
+        assert kind_words(office_fixtures.bytes("macros.doc")?, "a.xls") == "The file is a Word document, not a spreadsheet."
+        assert kind_words(office_fixtures.bytes("deck.ppt")?, "a.xls") == "The file is a PowerPoint presentation, not a spreadsheet."
+        let word = office_file("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")?
+        let slides = office_file("ppt/presentation.xml", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml")?
+        assert kind_words(word, "a.xlsx") == "The file is a Word document, not a spreadsheet."
+        assert kind_words(slides, "a.xlsx") == "The file is a PowerPoint presentation, not a spreadsheet."
+        for (mime, wanted) in [("text", "a text document"), ("presentation", "a presentation"), ("graphics", "a drawing"), ("text-template", "a text document")] {
+            let file = zip_of([("mimetype", "application/vnd.oasis.opendocument.$mime"), ("content.xml", "<office:document-content/>")])?
+            assert kind_words(file, "a.ods") == "The file is $wanted, not a spreadsheet."
+        }
+        assert kind_words("%PDF-1.7", "a.csv") == "The file is a PDF, not a spreadsheet."
+        assert kind_words("{\\rtf1 a}", "a.xls") == "The file is a text document, not a spreadsheet."
+        assert kind_words("<html><table>", "a.xls") == NO_SPREADSHEET
+        assert kind_words("", "a.xlsx") == NO_SPREADSHEET
+        assert kind_words([9, 4, 6, 0, 0, 0, 16, 0], "a.xls") == TOO_OLD
+        assert kind_words(zip_of([("Index/Document.iwa", "a"), ("Data/a", "b")])?, "a.numbers").starts_with("This is a file of an Apple app")
+        // Those who open such a file hear the same, and nobody gets an empty workbook.
+        for (name, wanted) in [("macros.doc", "a Word document"), ("deck.ppt", "a PowerPoint presentation"), ("made-by-textutil.doc", "a Word document")] {
+            let bytes = office_fixtures.bytes(name)?
+            let own = try { read(bytes.clone(), "a.xls", NOON, going())? }
+            assert words(own) == "The file is $wanted, not a spreadsheet."
+            let new = try { convert(bytes, "a.xls", .Keep, going())? }
+            assert words(new) == "The file is $wanted, not a spreadsheet."
+        }
+        for bytes in [word, slides, zip_of([("a.txt", "b")])?, zip_of([("content.xml", "<office:document-content/>")])?] {
+            let own = try { read(bytes.clone(), "a.xlsx", NOON, going())? }
+            assert words(own).len() > 20 && words(own).ends_with(".")
+        }
+    }
+}
+
+test "compound files without a workbook, and damaged ones" {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Something", [1, 2, 3])?
+    let bytes = file.write()?
+    assert kind_words(bytes, "a.xls") == NO_WORKBOOK
+    let own = try { read(bytes.clone(), "a.xls", NOON, going())? }
+    assert words(own) == NO_WORKBOOK
+    // The first eight bytes alone.
+    let cut = try { read(bytes[0..8].to_vec(), "a.xls", NOON, going())? }
+    assert words(cut).len() > 10
+    let whole = sheet_files.blank_xlsx(["A"])?
+    let half = try { read(whole[0..300].to_vec(), "a.xlsx", NOON, going())? }
+    assert words(half).len() > 10
+}
+
+test "older files stay as they are" {
+    provide { std.sys.Host } {
+        let xls = office_fixtures.bytes("workbook.xls")?
+        let xlsx = sheet_files.blank_xlsx(["A"])?
+        for (bytes, name, passes) in [(xls.clone(), "a.xls", false), (xls, "a.xlsx", false), (xlsx.clone(), "a.xls", false), (xlsx, "a.xlsx", true), (std.bytes.of_str("1,2"), "a.csv", true)] {
+            let own = try { check_in_place(bytes, name)? }
+            assert (words(own) == "") == passes
+        }
+        assert convert(std.bytes.of_str("1,2"), "a.csv", .Keep, going())?.is_none()
+        assert convert(sheet_files.blank_xlsx(["A"])?, "a.xls", .Keep, going())?.is_none()
+    }
+}
+
+test "names of files" {
+    assert extension_of("/a.b/Plan.XLS") == "xls" && extension_of("/a.b/Plan") == "" && extension_of("c:\\a.b\\c") == "" && extension_of(".csv") == "csv"
+    assert stem_of("/a.b/Plan 1.2.xls") == "Plan 1.2" && stem_of("/a.b/Plan") == "Plan" && stem_of(".xlsx") == ".xlsx" && stem_of("") == "" && stem_of("a/") == ""
+}
+
+test "macros of older files are kept" {
+    provide { std.sys.Host } {
+        for name in ["macros.xls", "macros.xlsb"] {
+            let own = open(office_fixtures.bytes(name)?, name, NOON, going())?
+            assert own.has_macros() && own.needs_new_name()
+            let .Some(file) = own.file else { fail Error { message: "no file" } }
+            // They are still there after the new file was saved and read.
+            let again = open(file.save()?, "a.xlsm", NOON, going())?
+            assert again.has_macros() && !again.needs_new_name()
+            let made = convert(office_fixtures.bytes(name)?, name, .Drop, going())? ?? fail error("nothing")
+            assert !made.has_macros
+            let plain = open(made.bytes.clone(), "a.xlsx", NOON, going())?
+            assert !plain.has_macros() && excel_problems(made.bytes).is_empty()
+        }
+        assert !open(office_fixtures.bytes("workbook.xls")?, "a.xls", NOON, going())?.has_macros()
+        // A new workbook with the name of an old one can't be saved under it.
+        let renamed = open(sheet_files.blank_xlsx(["A"])?, "a.xls", NOON, going())?
+        assert renamed.needs_new_name() && renamed.left_out.is_none() && renamed.book.kind == .Xlsx
+    }
+}
+
+test "forms of an .xls go into the new file" {
+    provide { std.sys.Host } {
+        let form = vba_projects.Form { name: "Entry" }
+        let project = vba_projects.sample_project_with_forms([("Entry", .Form, "")], [form])?
+        let old = office_files.CompoundFile.open(office_fixtures.bytes("workbook.xls")?)?
+        let from = office_files.CompoundFile.open(project.clone())?
+        old.make_storage("_VBA_PROJECT_CUR")?
+        for entry in from.walk("") {
+            let path = "_VBA_PROJECT_CUR/${entry.path}"
+            if entry.is_storage { old.make_storage(path)? } else { old.put(path, from.read(entry.path)?)? }
+        }
+        let own = open(old.write()?, "a.xls", NOON, going())?
+        assert vba_projects.read_forms(own.part("xl/vbaProject.bin") ?? [])? == vba_projects.read_forms(project)?
+    }
+}
+
+/// A sheet with 30,000 rows, as an .xlsx and as text.
+fn long_files() -> Vec<(str, Vec<u8>)> fails { Error, sheet_files.Error } {
+    let text = ""
+    for _ in 0..30_000 { text.push("1,two,3.5\n") }
+    let book = read(std.bytes.of_str(text), "a.csv", NOON, going())?
+    [("a.xlsx", sheet_files.to_xlsx(book)?), ("a.csv", std.bytes.of_str(text))]
+}
+
+test "reading reports all of its work" {
+    for (name, bytes) in long_files()? {
+        let progress = going()
+        assert progress.share().is_none()
+        let book = read(bytes.clone(), name, NOON, progress)?
+        assert book.sheets[0].rows.len() == 30_000
+        assert (progress.share() ?? 0.0) > 0.99
+    }
+}
+
+test "everything that takes long can be stopped" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let files = long_files()?
+        for name in ["workbook.xls", "macros.xlsb", "workbook.ods"] { files.push((name.clone(), office_fixtures.bytes(name)?)) }
+        let progress = going()
+        progress.stop()
+        for (name, bytes) in files {
+            let made = try { read(bytes.clone(), name, NOON, progress)? }
+            assert words(made) == office_files.STOPPED
+            let seen = try { open_with_fonts(bytes.clone(), name, NOON, progress, mut fonts)? }
+            assert words(seen) == office_files.STOPPED
+            let text = try { to_text(bytes.clone(), name, NOON, progress)? }
+            assert words(text) == office_files.STOPPED
+        }
+    }
+}
+
+test "an open workbook gives the pictures of its parts with their versions" {
+    provide { std.sys.Host } {
+        let own = open(office_fixtures.bytes("workbook.xls")?, "a.xls", NOON, going())?
+        let .Some(file) = own.file else { fail Error { message: "no file" } }
+        let png = drawing_raster.encode_png(drawing.Picture { width: 1, height: 1, rgba: [1, 2, 3, 255] })?
+        file.package.set("xl/media/a.png", png)
+        own.file = .Some(file)
+        assert own.part("xl/media/a.png") == .Some(png.clone()) && own.part("xl/media/b.png").is_none()
+        let first = sheet_layout.PictureFiles.version(own, "xl/media/a.png")
+        assert first != 0 && first == sheet_layout.PictureFiles.version(own, "xl/media/a.png")
+        let .Some(changed) = own.file else { fail Error { message: "no file" } }
+        changed.package.set("xl/media/a.png", [1, 2, 3])
+        own.file = .Some(changed.clone())
+        assert first != sheet_layout.PictureFiles.version(own, "xl/media/a.png")
+        let text = open(std.bytes.of_str("1,2"), "a.csv", NOON, going())?
+        assert text.part("a").is_none() && sheet_layout.PictureFiles.version(text, "a") == 0 && !text.has_macros()
+        assert part_bytes("1,2", "a").is_none() && part_bytes(changed.package.save()?, "xl/media/a.png") == .Some([1, 2, 3])
+    }
+}
+
+/// The names of the pictures in a file.
+fn media_of(o: OpenBook) -> Vec<str> {
+    let out: Vec<str> = []
+    if o.file is .Some(file) { for name in file.package.names() { if name.starts_with("xl/media/") { out.push(name.clone()) } } }
+    out
+}
+
+test "pictures of old Macs become ones that Office shows" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let bytes = office_fixtures.bytes("${CASES}pict.xls")?
+        let plain = open(bytes.clone(), "a.xls", NOON, going())?
+        assert media_of(plain) == ["xl/media/image1.pict"]
+        let seen = open_with_fonts(bytes.clone(), "a.xls", NOON, going(), mut fonts)?
+        assert media_of(seen) == ["xl/media/image1.png"]
+        let drawn = drawing_raster.decode(seen.part("xl/media/image1.png") ?? [])?
+        let own = drawing_pictures.decode(plain.part("xl/media/image1.pict") ?? [], mut fonts)?
+        assert drawn.width == own.width && drawn.height == own.height && drawn.width > 10
+        let converted = convert_with_fonts(bytes.clone(), "a.xls", .Keep, going(), mut fonts)? ?? fail error("nothing")
+        assert excel_problems(converted.bytes).is_empty()
+        let saved = save_as(bytes, "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
+        assert saved.bytes == converted.bytes
+        // Both show it, as the layout knows such pictures too.
+        for file in [plain, seen] { assert file.pages(mut fonts, drawing.PageSelection { first: 0, count: 1 }, NOON).pictures.len() == 1 }
+    }
+}
+
+/// What a file becomes under another name, as text.
+fn saved_text(source: str, text: str, output: str) -> str fails { Error, std.Malformed } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        std.text.from_utf8(save_as(std.bytes.of_str(text), source, output, .None, NOON, going(), mut fonts)?.bytes)?
+    }
+}
+
+/// Why a file can't be saved under another name.
+fn refusal(bytes: [u8], source: str, output: str) -> str {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let made = try { save_as(bytes.to_vec(), source, output, .None, NOON, going(), mut fonts)? }
+        words(made)
+    }
+}
+
+test "text files change their kind" {
+    let tabs = saved_text("a.csv", "id,name\n001,\"Red, big\"\n", "a.tsv")?
+    assert tabs == "id\tname\n001\tRed, big\n"
+    assert saved_text("a.tsv", tabs, "b.csv")? == "id,name\n001,\"Red, big\"\n"
+    // The same kind is the same file, with all that is odd in it.
+    assert saved_text("a.csv", "a;\"b\";1.50\r\n\r\n", "b.csv")? == "a;\"b\";1.50\r\n\r\n"
+}
+
+test "a text file becomes a workbook and back" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let source = "id,name,price\n001,Desk,10.50\n002,Lamp,4.00\n"
+        let made = save_as(std.bytes.of_str(source), "stock.csv", "stock.xlsx", .None, NOON, going(), mut fonts)?
+        assert excel_problems(made.bytes).is_empty()
+        let own = open(made.bytes.clone(), "stock.xlsx", NOON, going())?
+        assert own.book.sheets[0].name == "stock" && own.book.sheets[0].value(1, 0) == sheet_model.Value.text("001")
+        let back = save_as(made.bytes, "stock.xlsx", "b.csv", .None, NOON, going(), mut fonts)?
+        assert std.text.from_utf8(back.bytes)? == source
+        assert back.notes == ["Text files hold values as they are shown, without formulas and formatting."]
+        for other in ["b.xlsm", "b.xls", "b.ods", "b"] { assert refusal(source, "a.csv", other).contains("ends in .xlsx") }
+    }
+}
+
+test "old workbooks become new ones" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let source = office_fixtures.bytes("workbook.xls")?
+        assert refusal(source, "a.xls", "b.xls").contains("ends in .xlsx")
+        let saved = save_as(source.clone(), "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
+        assert excel_problems(saved.bytes).is_empty()
+        let first = save_as(saved.bytes.clone(), "b.xlsx", "b.tsv", .None, NOON, going(), mut fonts)?
+        let text = std.text.from_utf8(first.bytes)?
+        assert text.starts_with("Region\tDate\tRevenue\tShare\nNorth\t2026-01-15\t") && text.contains("\t25.0%\n")
+        // The same comes from the old file at once.
+        assert save_as(source.clone(), "a.xls", "b.tsv", .None, NOON, going(), mut fonts)?.bytes == first.bytes
+        assert refusal(saved.bytes, "b.xlsx", "b.xlsm").contains("cannot be saved as .xlsm")
+        assert refusal(saved.bytes, "b.xlsx", "b.pdf").contains("has to end in .xlsx")
+        assert refusal(source, "a.xls", "b.xlsm") == "The file has no macros. End the output in .xlsx."
+        // A workbook that is going to get its first macro can become one that holds it.
+        let ready = draft(source.clone(), "a.xls", "b.xltm", .Changes, NOON, going(), mut fonts)?
+        assert sheet_older.fit_file_kind(ready.bytes, "b.xltm")? is .Unchanged
+        let grown = draft(saved.bytes.clone(), "b.xlsx", "b.xlsm", .Changes, NOON, going(), mut fonts)?
+        assert sheet_older.fit_file_kind(grown.bytes, "b.xlsm")? is .Unchanged
+        // The macros of an old file go along into a file that holds them, and only there.
+        let macros = office_fixtures.bytes("macros.xls")?
+        let with_code = save_as(macros.clone(), "a.xls", "b.xlsm", .None, NOON, going(), mut fonts)?
+        assert vba_projects.workbook_has_project(with_code.bytes)
+        let without = save_as(macros, "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
+        assert !vba_projects.workbook_has_project(without.bytes) && without.notes[0].starts_with("The macros are left out.")
+        // A new workbook that is called like an old one can still be saved by its own type.
+        let same = save_as(saved.bytes.clone(), "a.xls", "b.xlsx", .None, NOON, going(), mut fonts)?
+        assert same.bytes == saved.bytes
+        assert refusal(saved.bytes, "a.xls", "b.xlsm").contains("A .xlsx workbook")
+    }
+}
+
+test "one sheet of a workbook becomes a text file" {
+    let book = read(std.bytes.of_str("1,2\n"), "First.csv", NOON, going())?
+    let hidden = book.sheets[0].clone()
+    hidden.name = "Hidden"
+    hidden.visibility = .Hidden
+    let last = book.sheets[0].clone()
+    last.name = "Last"
+    last.rows.set_value(0, 0, sheet_model.Value.text("x"))
+    let all = sheet_model.Workbook.new(.Xlsx)
+    all.styles = book.styles.clone()
+    all.sheets = [hidden, last, book.sheets[0].clone()]
+    let made = text_file(all, .None, "a.csv")?
+    assert std.text.from_utf8(made.bytes)? == "x,2\n" && made.notes[0].contains("only the sheet \"Last\"")
+    assert std.text.from_utf8(text_file(all, .Some("first"), "a.tsv")?.bytes)? == "1\t2\n"
+    let missing = try { text_file(all, .Some("None"), "a.csv")? }
+    assert words(missing) == "There is no sheet \"None\". The sheets are \"Hidden\", \"Last\", \"First\"."
+    let empty = try { text_file(sheet_model.Workbook.new(.Xlsx), .None, "a.csv")? }
+    assert words(empty) == NO_WORKBOOK
+}
+
+test "text without fonts has usual widths" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let source = std.bytes.of_str("a very long name of a column that needs room,2\nb,3\n")
+        let plain = open(source.clone(), "a.csv", NOON, going())?
+        let seen = open_with_fonts(source, "a.csv", NOON, going(), mut fonts)?
+        assert seen.book.sheets[0].column_points(0) > plain.book.sheets[0].column_points(0) * 2.0
+        assert seen.book.sheets[0].rows.cell_count() == 4
+    }
+}

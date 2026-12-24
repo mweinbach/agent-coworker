@@ -10,17 +10,19 @@ Package {
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_raster" }
+        Dep { name: "drawing_pdf" }
         Dep { name: "drawing_pictures" }
         Dep { name: "office_files" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_parts" }
+        Dep { name: "sheet_pivots" }
         Dep { name: "sheet_files" }
         Dep { name: "sheet_layout" }
         Dep { name: "sheet_older" }
         Dep { name: "sheet_xls" }
         Dep { name: "sheet_ods" }
-        Dep { name: "slide_older" }
+        Dep { name: "vba_projects" }
     ]
     test_caps: [.Fs]
     test_deps: [

@@ -277,7 +277,7 @@ fn has_link(ops: [drawing.Op]) -> bool {
 
 test "links that run code are left out" {
     provide { drawing_fonts.FontFiles.Nothing } {
-        for (address, stays) in [("https://example.com", true), ("javascript:alert(1)", false), (" JavaScript:x", false), ("data:text/html,x", false), ("vbscript:x", false)] {
+        for (address, stays) in [("https://example.com", true), ("javascript:alert(1)", false), (" JavaScript:x", false), ("data:text/html,x", false), ("vbscript:x", false), ("Data", true), ("data.xlsx", true)] {
             let book = block_book(2, 2)
             book.sheets[0].links.push(sheet_model.AreaText { area: area_of("A1"), text: address.clone() })
             assert has_link(printed(book).pages[0].page.ops) == stays

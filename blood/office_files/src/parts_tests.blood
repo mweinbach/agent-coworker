@@ -334,3 +334,29 @@ test "a part that could not be read again is not saved" {
     let e = try { p.save()? }
     assert e is .Err(Error { message: "The file would become too large to open again." })
 }
+
+test "the number of a part is another one after each change, and the same after an undo" {
+    let w = ArchiveWriter.new()
+    w.add("a.png", "one", true)
+    w.add("b.xml", "<b/>", true)
+    let p = Package.open(w.finish([])?, .Sheet)?
+    let (first, tree) = (p.part_version("A.png"), p.part_version("b.xml"))
+    assert first != 0 && tree != 0 && first != tree
+    assert p.part_version("c.png") == 0
+    let start = p.version()
+    p.set("a.png", "two")
+    let second = p.part_version("a.png")
+    p.set("a.png", "one")
+    assert first != second && second != p.part_version("a.png") && first != p.part_version("a.png")
+    // Opening a part changes nothing.
+    let place = p.open_xml("b.xml")?
+    assert p.part_version("b.xml") == tree
+    let root = p.trees[place].root()
+    p.trees[place].set_attr(root, "a", "1")
+    let _ = p.version()
+    assert p.part_version("b.xml") != tree
+    p.remove("a.png")?
+    assert p.part_version("a.png") == 0
+    assert p.restore(start)
+    assert p.part_version("a.png") == first && p.part_version("b.xml") == tree
+}

@@ -1,0 +1,61 @@
+/// Pages, pictures of ranges, and PDF files.
+namespace workbooks
+
+/// The most pages that are drawn at once.
+const MAX_PAGES: u64 = 2000
+
+/// Draws some pages of the workbook as it is printed. Only those that are chosen are drawn, and `total` counts all of them.
+pub fn OpenBook.pages(
+    o: OpenBook, mut fonts: drawing_text.TextFonts, selection: drawing.PageSelection, clock: Clock,
+) -> drawing.LaidOut needs { drawing_fonts.FontFiles } {
+    sheet_layout.draw_pages(o.book, mut fonts, o, o.name, selection, clock.moment(o.book.date1904))
+}
+
+/// Draws cells with the headings of their rows and columns, cut into several pictures when they don't fit into one. Without a
+/// sheet it is the active one, and without an area all that there is to see.
+pub fn OpenBook.range(
+    o: OpenBook, mut fonts: drawing_text.TextFonts, sheet: Option<str>, area: Option<sheet_model.Area>, selection: drawing.PageSelection, clock: Clock,
+) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
+    sheet_layout.draw_range(o.book, mut fonts, o, sheet, area, selection, clock.moment(o.book.date1904)) catch {
+        sheet_layout.Error { message } => fail error(message)
+    }
+}
+
+pub struct Pdf {
+    pub bytes: Vec<u8>
+    /// How many pages it has.
+    pub pages: u64
+    /// What the drawing leaves out or replaces, in plain words.
+    pub notes: Vec<str> = []
+}
+
+/// The workbook as a PDF that is called like the file. `choose` gets the number of all pages and says which are wanted, counted
+/// from zero, in the order that they get. Of a range of more than 2,000 pages, only the first ones are there.
+pub fn OpenBook.to_pdf(
+    o: OpenBook, mut fonts: drawing_text.TextFonts, clock: Clock, choose: |u64| -> Result<Vec<u64>, Error>,
+) -> Pdf needs { drawing_fonts.FontFiles } fails { Error } {
+    let total = o.pages(mut fonts, drawing.PageSelection { first: 0, count: 0 }, clock).total
+    let chosen = choose(total)?
+    if chosen.is_empty() { fail error("There are no pages to save.") }
+    let (first, last) = (chosen[0], chosen[0])
+    let is_in_order = true
+    for i in 0..chosen.len() {
+        let at = chosen[i]
+        if at >= total { fail error("There are only $total pages.") }
+        if at != chosen[0] + i { is_in_order = false }
+        first = std.num.min(first, at)
+        last = std.num.max(last, at)
+    }
+    let drawn = o.pages(mut fonts, drawing.PageSelection { first, count: std.num.min(last - first + 1, MAX_PAGES) }, clock)
+    let notes = std.mem.take(mut drawn.notes)
+    if last - first >= MAX_PAGES { notes.push("Only $MAX_PAGES pages are drawn at once.") }
+    let pages: Vec<drawing.LaidOutPage> = []
+    if is_in_order {
+        pages = std.mem.take(mut drawn.pages)
+    } else {
+        for at in chosen { if at - first < drawn.pages.len() { pages.push(drawn.pages[at - first].clone()) } }
+    }
+    let info = drawing_pdf.Info { title: .Some(stem_of(o.name)) }
+    let bytes = drawing_text.pages_to_pdf(mut fonts, pages, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
+    Pdf { bytes, pages: pages.len(), notes }
+}

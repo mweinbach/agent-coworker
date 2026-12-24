@@ -128,12 +128,14 @@ fn Painter.draw<S: PictureFiles>(
 fn runs_code(url: str) -> bool {
     let start = ""
     // Browsers skip spaces and control characters in the name of a protocol.
-    for c in url.chars() {
+    let has_protocol = for c in url.chars() {
         if c <= ' ' { continue }
-        if c == ':' { break }
+        if c == ':' { break true }
         if c >= 0x7f || start.len() > 12 { return false }
         start.push_scalar(c)
-    }
+    } else { false }
+    // A file can be called `Data`.
+    if !has_protocol { return false }
     let name = std.text.ascii_lower_str(start)
     name == "javascript" || name == "vbscript" || name == "data"
 }

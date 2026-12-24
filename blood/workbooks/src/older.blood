@@ -1,0 +1,94 @@
+/// Workbooks of older formats, and of other programs, as .xlsx.
+namespace workbooks
+
+/// What happens to the macros of a workbook. Only an .xlsm, .xltm and .xlam can have some.
+@derive(Copy, Eq, Show)
+pub enum Macros { Keep, Drop }
+
+/// The most points that the pictures of old Macs in one workbook may have together. More of them stay as they are.
+const MAX_DRAWN_POINTS: u64 = 150_000_000
+
+/// Turns a workbook of an older format into an .xlsx, or an .xlsm when it has macros and keeps them. None for a file that isn't
+/// old, and a failure for one that is no workbook. [[open]] does this by itself.
+pub fn convert(move bytes: Vec<u8>, file_name: str, macros: Macros, progress: office_files.Progress) -> Option<sheet_older.Converted> fails { Error } {
+    let found = look_at(bytes, file_name)?
+    found.converted(macros, progress)?
+}
+
+/// Like [[convert]], and pictures of old Macs (PICT) in an .xls become PNG files. Office can't show them anymore.
+pub fn convert_with_fonts(
+    move bytes: Vec<u8>, file_name: str, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> Option<sheet_older.Converted> needs { drawing_fonts.FontFiles } fails { Error } {
+    let found = look_at(bytes, file_name)?
+    found.converted_with_fonts(macros, progress, mut fonts)?
+}
+
+fn Found.converted(mut f: Found, macros: Macros, progress: office_files.Progress) -> Option<sheet_older.Converted> fails { Error } {
+    match f.kind {
+        .Xls => {
+            let bytes = std.mem.take(mut f.bytes)
+            .Some(convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?)
+        }
+        .Xlsb => {
+            let package = f.take_package()?
+            .Some(sheet_older.convert_xlsb_package(package, macros == .Keep, progress) catch { sheet_older.Error { message } => fail plain(message) })
+        }
+        .Ods => {
+            let package = f.take_package()?
+            .Some(sheet_ods.convert_ods_package(package, progress) catch { sheet_older.Error { message } => fail plain(message) })
+        }
+        .Xlsx | .Csv => .None
+    }
+}
+
+/// Only an .xls can have pictures of old Macs.
+fn Found.converted_with_fonts(
+    mut f: Found, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> Option<sheet_older.Converted> needs { drawing_fonts.FontFiles } fails { Error } {
+    if f.kind != .Xls { return f.converted(macros, progress)? }
+    let bytes = std.mem.take(mut f.bytes)
+    let made = convert_xls(bytes, macros, progress, drawing_raster.NoVectors {})?
+    // Drawing needs the files of fonts, which nobody has while a file is converted. So the pictures are drawn after the first
+    // time, and it is converted once more with them. Nearly no file has any.
+    let drawn = drawn_pictures(made.bytes, mut fonts)
+    if drawn.files.is_empty() { return .Some(made) }
+    .Some(convert_xls(bytes, macros, progress, drawn)?)
+}
+
+fn convert_xls<V: drawing_raster.VectorPictures>(
+    bytes: [u8], macros: Macros, progress: office_files.Progress, vectors: V,
+) -> sheet_older.Converted fails { Error } {
+    sheet_xls.convert_xls_with(bytes.to_vec(), macros == .Keep, progress, vectors) catch {
+        sheet_older.Error { message } => fail xls_error(message, bytes)
+    }
+}
+
+/// Pictures that were drawn before, as PNG files by the hash of what they were made of.
+struct DrawnPictures { files: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new() }
+
+fn hash_of_bytes(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+impl drawing_raster.VectorPictures for DrawnPictures {
+    fn draw(d: DrawnPictures, bytes: [u8]) -> Option<drawing.Picture> fails { drawing_raster.Error } {
+        let .Some(file) = d.files.get_view(hash_of_bytes(bytes)) else { return .None }
+        .Some(drawing_raster.decode(file[..])?)
+    }
+}
+
+/// Draws the pictures of old Macs in a new workbook.
+fn drawn_pictures(xlsx: [u8], mut fonts: drawing_text.TextFonts) -> DrawnPictures needs { drawing_fonts.FontFiles } {
+    let out = DrawnPictures {}
+    let package = office_files.Package.open(xlsx.to_vec(), .Sheet) catch { office_files.Error { .. } => return out }
+    let left = MAX_DRAWN_POINTS
+    for name in package.names() {
+        if !name.ends_with(".pict") { continue }
+        let .Some(bytes) = part_of(package, name) else { continue }
+        let picture = drawing_pictures.decode(bytes, mut fonts) catch { drawing_pictures.Error { .. } => continue }
+        let points = picture.width * picture.height
+        if points > left { break }
+        left -= points
+        let file = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => continue }
+        out.files.insert(hash_of_bytes(bytes), file)
+    }
+    out
+}

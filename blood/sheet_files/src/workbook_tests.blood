@@ -347,3 +347,11 @@ test "what was undone is gone after a change around the rows, and nothing else h
     assert f.restore(first) && !f.restore(second)
     assert !f.texts[place].to_text()?.contains("pageSetup")
 }
+
+test "a workbook that is stopped says only that" {
+    let progress = office_files.Progress.new()
+    let f = XlsxFile.open(blank_xlsx(["A"])?, progress)?
+    progress.stop()
+    let made = try { f.read(progress)? }
+    assert made.err() == .Some(error(office_files.STOPPED))
+}

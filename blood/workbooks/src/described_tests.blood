@@ -1,0 +1,285 @@
+/// A workbook as lines of text, the same as in `crates/cowork-office/src/blood_interop/workbooks.rs`.
+namespace workbooks
+
+/// FNV-1a.
+@overflow(wrap)
+fn hash_of(text: str) -> str {
+    let state: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..text.len() { state = (state ^ text.byte(i).to_u64()) * 0x100_0000_01b3 }
+    std.text.fmt_hex_u64(state, 16)
+}
+
+fn small(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v.to_f32().to_f64(), 3) }
+
+fn small_or(v: Option<f64>) -> str { if v is .Some(own) { small(own) } else { "-" } }
+
+fn text_or(v: Option<str>) -> str { if v is .Some(own) { own.clone() } else { "-" } }
+
+fn number_or(v: Option<u32>) -> str { if v is .Some(own) { "$own" } else { "-" } }
+
+fn say_color(c: Option<drawing.Color>) -> str { if c is .Some(color) { sheet_parts.to_hex(color) } else { "-" } }
+
+fn say_bits(all: [bool]) -> str {
+    let out = ""
+    for yes in all { out.push(if yes { "1" } else { "0" }) }
+    out
+}
+
+fn say_number(v: f64) -> str { std.text.fmt_hex_u64(v.to_bits(), 16) }
+
+/// A text with its breaks and quotation marks as in JSON.
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+fn quoted_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for text in all { out.push(quoted(text)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+fn joined(all: Vec<u32>, between: str) -> str {
+    let out: Vec<str> = []
+    for n in all { out.push("$n") }
+    std.text.join(out, between)
+}
+
+fn say_areas(all: Vec<sheet_model.Area>) -> str {
+    let out: Vec<str> = []
+    for area in all { out.push("$area") }
+    std.text.join(out, " ")
+}
+
+fn say_value(v: sheet_model.Value) -> str {
+    match v {
+        .Empty => "-"
+        .Number(n) => "n${say_number(n)}"
+        .Text(t) => "t${quoted(t)}"
+        .Bool(b) => "b$b"
+        .Error(e) => e.name()
+    }
+}
+
+fn say_cell(rows: sheet_model.Rows, c: sheet_model.Cell) -> str {
+    let out = "${c.style} ${say_value(rows.value(c))}"
+    if rows.formula(c) is .Some(formula) { out.push(" =$formula") }
+    let .Some(extra) = rows.extra(c) else { return out }
+    if extra.array is .Some(array) { out.push(" array $array ${extra.spills}") }
+    for run in extra.rich {
+        let font = "-"
+        if run.font is .Some(f) { font = "${f.name} ${small(f.size)} ${say_bits([f.bold, f.italic, f.underline, f.strike])} ${say_color(f.color)}" }
+        let count: u64 = 0
+        for _ in run.text.chars() { count += 1 }
+        out.push(" [$count $font]")
+    }
+    out
+}
+
+fn say_limit(v: sheet_model.CondValue) -> str {
+    match v {
+        .Min => "min"
+        .Max => "max"
+        .Number(n) => "num ${say_number(n)}"
+        .Percent(n) => "percent ${say_number(n)}"
+        .Percentile(n) => "percentile ${say_number(n)}"
+        .Formula(f) => "formula $f"
+    }
+}
+
+fn say_condition(kind: sheet_model.CondKind) -> str {
+    match kind {
+        .CellIs { operator, formulas } => "is $operator ${std.text.join(formulas, " ; ")}"
+        .Expression(formula) => "formula $formula"
+        .ColorScale(stops) => {
+            let all: Vec<str> = []
+            for stop in stops { all.push("${say_limit(stop.at)} ${sheet_parts.to_hex(stop.color)}") }
+            "scale ${std.text.join(all, ", ")}"
+        }
+        .DataBar { low, high, color, show_value } => "bar ${say_limit(low)}, ${say_limit(high)} ${sheet_parts.to_hex(color)} $show_value"
+        .IconSet { name, thresholds, reverse, show_value } => {
+            let all: Vec<str> = []
+            for limit in thresholds { all.push(say_limit(limit)) }
+            "icons $name ${std.text.join(all, ", ")} $reverse $show_value"
+        }
+        .Top { rank, percent, bottom } => "top $rank $percent $bottom"
+        .AboveAverage { above, or_equal, deviations } => "average $above $or_equal $deviations"
+        .Duplicates { unique } => "duplicates $unique"
+        .Text { operator, text } => "text $operator $text"
+        .Blanks(yes) => "blanks $yes"
+        .Errors(yes) => "errors $yes"
+        .Other(name) => "other $name"
+    }
+}
+
+fn say_flag(v: Option<bool>) -> str { if v is .Some(yes) { if yes { "1" } else { "0" } } else { "-" } }
+
+fn say_rule(r: sheet_model.CondRule) -> str {
+    let c = r.change
+    let flags = "${say_flag(c.bold)}${say_flag(c.italic)}${say_flag(c.underline)}${say_flag(c.strike)}"
+    let priority = std.num.min(r.priority, 1_000_000_000_000_000_000i64)
+    "rule ${say_areas(r.areas)} ${say_condition(r.kind)} $priority ${r.stop} $flags ${say_color(c.color)}"
+}
+
+fn say_rule_color(c: Option<drawing.Color>) -> str {
+    let .Some(own) = c else { return "None" }
+    "Some([${own.r}, ${own.g}, ${own.b}])"
+}
+
+/// Rules of a filter as Rust shows them for debugging.
+fn say_filters(all: Vec<sheet_model.FilterColumn>) -> str {
+    let out: Vec<str> = []
+    for column in all {
+        let said = match column.rule {
+            .Values { values, dates, has_blanks } => {
+                let own: Vec<str> = []
+                for date in dates { own.push("[${joined(date, ", ")}]") }
+                "Values { values: ${quoted_list(values)}, dates: [${std.text.join(own, ", ")}], has_blanks: $has_blanks }"
+            }
+            .Conditions { conditions, is_any } => "Conditions(${quoted_list(conditions)}, $is_any)"
+            .Top { count, is_top, is_percent } => "Top { count: $count, is_top: $is_top, is_percent: $is_percent }"
+            .Fill(c) => "Fill(${say_rule_color(c)})"
+            .FontColor(c) => "FontColor(${say_rule_color(c)})"
+            .Period(p) => {
+                let name = p.file_name()
+                let first = ""
+                first.push_scalar((name.byte(0) - 32).to_u32())
+                match p {
+                    .Quarter(n) => "Period(Quarter($n))"
+                    .Month(n) => "Period(Month($n))"
+                    _ => "Period($first${name[1..name.len()]})"
+                }
+            }
+            .Average { is_above } => "Average { is_above: $is_above }"
+            .Other => "Other"
+        }
+        out.push("${column.col}: $said")
+    }
+    std.text.join(out, "; ")
+}
+
+fn say_table(t: sheet_model.Table) -> str {
+    let flags = say_bits([t.row_stripes, t.col_stripes, t.first_column, t.last_column, t.shows_filter])
+    let ids: Vec<str> = []
+    for id in t.column_ids { ids.push("$id") }
+    let numbers = "${t.id} ${t.area} ${t.header_rows} ${t.totals_rows}"
+    let lists = "${std.text.join(t.columns, ",")} | ${std.text.join(t.totals, ",")} | ${std.text.join(ids, ",")}"
+    "table ${t.name} $numbers ${text_or(t.style)} $flags ${t.part} | $lists | ${say_filters(t.filter_rules)}"
+}
+
+fn say_slicer(s: sheet_model.Slicer) -> str {
+    let targets = match s.targets {
+        .None => "nothing"
+        .Table(name) => "table $name"
+        .Pivots(all) => {
+            let names: Vec<str> = []
+            for p in all { names.push("${p.sheet}!${p.name}") }
+            std.text.join(names, ", ")
+        }
+    }
+    let face = match s.face {
+        .Buttons(own) => {
+            let items: Vec<str> = []
+            for item in own.items { items.push("${item.text}${say_bits([item.chosen, item.empty])}") }
+            "${own.columns} ${small(own.row_height)} ${std.text.join(items, "|")}"
+        }
+        .Timeline(t) => {
+            let chosen = if t.chosen is .Some(days) { "${say_number(days.first)}-${say_number(days.last)}" } else { "-" }
+            "${t.level.name()} $chosen ${say_number(t.first)} ${say_number(t.end)} ${say_number(t.scroll)} ${t.date1904}"
+        }
+    }
+    let names = "${s.name} ${s.caption} ${s.shows_caption} ${text_or(s.style)} ${s.field}"
+    "$names [$targets] [$face] ${s.part} ${s.cache_part} ${text_or(s.obstacle)}"
+}
+
+fn push_settings(s: sheet_model.Sheet, mut out: Vec<str>) {
+    let visibility = match s.visibility {
+        .Visible => "Visible"
+        .Hidden => "Hidden"
+        .VeryHidden => "VeryHidden"
+    }
+    let part = if s.part.contains("/") { s.part.clone() } else { "-" }
+    out.push("sheet ${s.name} ${text_or(s.code_name)} $visibility $part")
+    let flags = say_bits([s.summary_above, s.summary_left, s.hide_gridlines, s.right_to_left, s.truncated])
+    let filter = if s.auto_filter is .Some(area) { "$area" } else { "-" }
+    let frozen = "${s.frozen_rows} ${s.frozen_cols}"
+    let sizes = "${small_or(s.default_col_width)} ${small_or(s.default_row_height)}"
+    out.push("sizes $sizes freeze $frozen $flags ${say_color(s.tab_color)} filter $filter ${say_filters(s.filter_rules)}")
+    for c in s.columns {
+        out.push("columns ${c.first} ${c.last} ${small_or(c.width)} ${c.hidden} ${c.level} ${c.collapsed} ${number_or(c.style)}")
+    }
+    let v = s.view
+    out.push("view ${number_or(v.zoom)} ${say_bits([v.hide_headings, v.hide_zeros, v.show_formulas])} ${text_or(v.mode)} ${v.top} ${v.left}")
+    let p = s.page
+    let turned = [p.landscape, p.gridlines, p.headings, p.center_horizontally, p.center_vertically, p.over_then_down, p.black_and_white, p.draft]
+    let fit = if p.fit is .Some(f) { "${f.across}x${f.down}" } else { "-" }
+    let m = p.margins
+    let margins = "${small(m.left)},${small(m.right)},${small(m.top)},${small(m.bottom)} ${small(m.header)},${small(m.footer)}"
+    let breaks = "${joined(p.row_breaks, ",")} ${joined(p.col_breaks, ",")}"
+    let words = "${quoted(p.header)} ${quoted(p.footer)}"
+    out.push("page ${p.paper} ${p.scale} $fit $margins ${say_bits(turned)} ${number_or(p.first_page)} $breaks $words")
+}
+
+fn push_sheet(s: sheet_model.Sheet, mut out: Vec<str>) {
+    push_settings(s, mut out)
+    if !s.merges.is_empty() { out.push("merges ${say_areas(s.merges)}") }
+    if s.protection is .Some(p) {
+        let allowed: Vec<str> = []
+        for i in 0..sheet_model.PROTECTION_PARTS.len() {
+            if p.allowed[i] { allowed.push(sheet_model.PROTECTION_PARTS[i].name.clone()) }
+        }
+        out.push("protection ${p.password.is_some()} ${std.text.join(allowed, ",")}")
+    }
+    for r in s.edit_ranges { out.push("range ${r.name} ${say_areas(r.areas)} ${r.has_password}") }
+    for t in s.tables { out.push(say_table(t)) }
+    for p in s.pivots { out.push("pivot ${p.name} ${p.area} ${p.part}") }
+    for r in s.conditional { out.push(say_rule(r)) }
+    for v in s.validations {
+        let flags = say_bits([v.ignore_blank, v.hide_dropdown, v.show_message, v.show_error])
+        let formulas = "${text_or(v.formula1)} ${text_or(v.formula2)}"
+        let words = "${quoted(v.title)} ${quoted(v.message)} ${quoted(v.error_title)} ${quoted(v.error)}"
+        out.push("validation ${say_areas(v.areas)} ${v.kind} ${v.operator} $formulas ${v.alert} $flags | $words")
+    }
+    for i in 0..s.drawings.len() + s.hidden_drawings.len() {
+        let d = if i < s.drawings.len() { s.drawings[i].clone() } else { s.hidden_drawings[i - s.drawings.len()].clone() }
+        let kind = match d.kind {
+            .Picture { part, .. } => "picture $part"
+            .Chart(chart) => "chart ${chart.view().plots.len()}"
+            .Shape(shape) => "shape ${shape.view().outline} ${quoted(shape.view().text)}"
+            .Slicer(slicer) => "slicer ${say_slicer(slicer.view())}"
+            .Other(what) => "other $what"
+        }
+        out.push("drawing ${d.name} ${d.anchor.start.row} ${d.anchor.start.col} $kind")
+    }
+    for b in s.buttons { out.push("button ${b.macro_name} ${quoted(b.text)} ${b.anchor.start.row} ${b.anchor.start.col} ${b.is_drawing}") }
+    for link in s.links { out.push("link ${link.area} ${link.text}") }
+    for link in s.link_tips { out.push("tip ${link.area} ${link.text}") }
+    for c in s.comments {
+        let talk: Vec<str> = []
+        for r in c.talk { talk.push("${r.author}: ${r.text} ${r.date} ${r.is_done}") }
+        let size = if c.size is .Some(own) { "${small(own.width)}x${small(own.height)}" } else { "-" }
+        out.push("comment ${c.row} ${c.col} ${c.author} ${quoted(c.text)} ${c.is_shown} $size | ${std.text.join(talk, " / ")}")
+    }
+    for place in s.rows.iter() {
+        let row = s.rows.row(place)
+        let flags = say_bits([row.custom_height, row.hidden, row.collapsed])
+        out.push("row ${place.number + 1} ${small_or(row.height)} $flags ${row.level} ${number_or(row.style)}")
+        for c in row.cells { out.push("${sheet_model.Area.cell(place.number, c.col.to_u32())} ${say_cell(s.rows, c)}") }
+    }
+}
+
+/// Everything about a workbook that is read here, and not in the packages below.
+fn book_lines(book: sheet_model.Workbook) -> Vec<str> {
+    let out: Vec<str> = []
+    let colors = ""
+    for c in book.theme.colors { colors.push(sheet_parts.to_hex(c)) }
+    let theme = "${book.theme.major_font} ${book.theme.minor_font} $colors"
+    let styles = "${book.styles.len()} ${book.named_styles.len()}"
+    out.push("book ${book.date1904} ${book.active} ${text_or(book.code_name)} styles $styles theme $theme")
+    out.push("lock ${book.lock.structure} ${book.lock.password.is_some()}")
+    let texts: Vec<str> = []
+    for text in book.properties.texts { texts.push(text.clone()) }
+    out.push("texts ${quoted(std.text.join(texts, "|"))}")
+    for p in book.properties.custom { out.push("property ${p.name} ${say_value(p.value)}") }
+    for n in book.names { out.push("name ${n.name} ${number_or(n.sheet)} ${n.formula} ${n.hidden} ${n.comment}") }
+    for sheet in book.sheets { push_sheet(sheet, mut out) }
+    for note in book.notes { out.push("note $note") }
+    out
+}

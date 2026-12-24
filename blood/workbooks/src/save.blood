@@ -1,0 +1,139 @@
+/// Saving a workbook as a file of another format.
+namespace workbooks
+
+/// What the changes to a workbook do to its macros. A workbook without any can get its first ones.
+@derive(Copy, Eq, Show)
+pub enum MacroChange { None, Changes }
+
+/// A workbook before its changes, in the format in which it is changed.
+pub struct Draft {
+    /// An .xlsx, or the text file for one that stays a text file.
+    pub bytes: Vec<u8>
+    pub is_text: bool = false
+    /// What the new file leaves out.
+    pub notes: Vec<str> = []
+}
+
+/// A finished file.
+pub struct Saved {
+    pub bytes: Vec<u8>
+    /// What the new file leaves out, in plain words.
+    pub notes: Vec<str> = []
+}
+
+fn is_text_name(extension: str) -> bool { extension == "csv" || extension == "tsv" }
+
+/// The end of the name that belongs to the type of a workbook, for one that is called something else.
+fn own_extension(bytes: [u8]) -> str {
+    for own in ["xlsx", "xlsm", "xltx", "xltm", "xlam"] {
+        let fitted = sheet_older.fit_file_kind(bytes, "a.$own") catch { sheet_older.Error { .. } => return "xlsx" }
+        if fitted is .Unchanged { return own.clone() }
+    }
+    "xlsx"
+}
+
+/// Gets a file ready for changes that end up in a file called `output`, and refuses what can't become one: an .xlsx can't be
+/// saved as .xlsm, as the two store macros differently, but an older workbook can become either.
+///
+/// After that, [[text_file]] makes a text file of the changed workbook, and the .xlsx of the editor is the new file otherwise.
+pub fn draft(
+    move bytes: Vec<u8>, source: str, output: str, change: MacroChange, clock: Clock, progress: office_files.Progress,
+    mut fonts: drawing_text.TextFonts,
+) -> Draft needs { drawing_fonts.FontFiles } fails { Error } {
+    let (from, to) = (extension_of(source), extension_of(output))
+    let is_office = sheet_older.is_workbook(output)
+    let is_text = is_text_name(to)
+    let found = look_at(bytes.clone(), source)?
+    if found.kind == .Csv && is_text { return Draft { bytes, is_text: true } }
+    if found.kind == .Xlsx {
+        if !is_office && !is_text { fail error("The output has to end in .xlsx, .csv, or .tsv.") }
+        if is_text { return Draft { bytes } }
+        // The name of the file may be that of another format, and then its content says what it is.
+        if !sheet_older.is_workbook(source) { from = own_extension(bytes) }
+        if from == to { return Draft { bytes } }
+        let gets_macros = from == "xlsx" && to == "xlsm" || from == "xltx" && to == "xltm"
+        if change == .Changes && gets_macros { return Draft { bytes: fitted(bytes, output)? } }
+        fail error("A .$from workbook cannot be saved as .$to, because the two store macros and templates differently. End the output in .$from.")
+    }
+    if is_old_kind(found.kind) && (is_office || is_text) {
+        let macros: Macros = if sheet_older.can_hold_macros(output) { .Keep } else { .Drop }
+        let new = found.converted_with_fonts(macros, progress, mut fonts)? ?? fail error("The file cannot be converted.")
+        if macros == .Keep && !new.has_macros && change == .None { fail error("The file has no macros. End the output in .xlsx.") }
+        let made = new.bytes.clone()
+        return Draft { bytes: if is_office { fitted(made, output)? } else { made }, notes: new.notes }
+    }
+    if to != "xlsx" { fail error("A .$from file cannot be changed in its own format. Save the result as a new file that ends in .xlsx.") }
+    let own = open_with_fonts(bytes, source, clock, progress, mut fonts)?
+    for sheet in own.book.sheets { if sheet.truncated { fail error("The file is too large to convert.") } }
+    let made = sheet_files.to_xlsx(own.book) catch { sheet_files.Error { message } => fail plain(message) }
+    Draft { bytes: made, notes: own.book.notes }
+}
+
+/// A workbook with the type that belongs to its name.
+fn fitted(move bytes: Vec<u8>, output: str) -> Vec<u8> fails { Error } {
+    let made = sheet_older.fit_file_kind(bytes, output) catch { sheet_older.Error { message } => fail plain(message) }
+    match made { .Unchanged => bytes, .New(own) => own }
+}
+
+/// One sheet of a workbook as a text file, with tabs when its name ends in .tsv. Without a name of a sheet, it is the first one
+/// that is shown.
+pub fn text_file(book: sheet_model.Workbook, sheet: Option<str>, output: str) -> Saved fails { Error } {
+    if book.sheets.is_empty() { fail error(NO_WORKBOOK) }
+    let index: u64 = 0
+    if sheet is .Some(name) {
+        index = (book.sheet_index(name) ?? fail unknown_sheet(book, name)).to_u64()
+    } else {
+        for i in 0..book.sheets.len() {
+            if book.sheets[i].visibility == .Visible {
+                index = i
+                break
+            }
+        }
+    }
+    let notes: Vec<str> = []
+    if book.sheets.len() > 1 {
+        notes.push("The text file holds only the sheet \"${book.sheets[index].name}\", because it has no room for others.")
+    }
+    notes.push("Text files hold values as they are shown, without formulas and formatting.")
+    let bytes = sheet_parts.write_csv(book, book.sheets[index], output, .Shown) catch { sheet_parts.Error { message } => fail error(message) }
+    Saved { bytes, notes }
+}
+
+/// Another kind of text file from one, such as .tsv from .csv. All digits stay.
+fn other_text_file(move bytes: Vec<u8>, source: str, output: str, progress: office_files.Progress) -> Saved fails { Error } {
+    let own = open_text(bytes, source, progress)?
+    let sheet = own.book.sheets[0]
+    if sheet.truncated { fail error("The file is too large to convert.") }
+    let saved = Saved { bytes: [] }
+    if sheet.rows.formula_count() > 0 { saved.notes.push("Text files hold values, so only the results of the formulas were saved.") }
+    saved.bytes = sheet_parts.write_csv(own.book, sheet, output, .Exact) catch { sheet_parts.Error { message } => fail error(message) }
+    saved
+}
+
+/// Saves a file as another one without changing its content, in the format that the name `output` stands for: a workbook as
+/// .xlsx or .xlsm, or one of its sheets as .csv or .tsv. A file that already has the format comes back as it is.
+pub fn save_as(
+    move bytes: Vec<u8>, source: str, output: str, sheet: Option<str>, clock: Clock, progress: office_files.Progress,
+    mut fonts: drawing_text.TextFonts,
+) -> Saved needs { drawing_fonts.FontFiles } fails { Error } {
+    let made = draft(bytes, source, output, .None, clock, progress, mut fonts)?
+    if made.is_text {
+        if extension_of(source) == extension_of(output) { return Saved { bytes: made.bytes } }
+        return other_text_file(made.bytes, source, output, progress)?
+    }
+    if !is_text_name(extension_of(output)) { return Saved { bytes: made.bytes, notes: made.notes } }
+    let own = open(made.bytes, "book.xlsx", clock, progress)?
+    let saved = text_file(own.book, sheet, output)?
+    let notes = made.notes
+    for note in saved.notes { notes.push(note.clone()) }
+    Saved { bytes: saved.bytes, notes }
+}
+
+fn unknown_sheet(book: sheet_model.Workbook, name: str) -> Error {
+    let names: Vec<str> = []
+    for s in book.sheets {
+        if names.len() == 30 { break }
+        names.push("\"${s.name}\"")
+    }
+    error("There is no sheet \"$name\". The sheets are ${std.text.join(names, ", ")}.")
+}

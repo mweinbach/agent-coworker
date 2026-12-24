@@ -201,7 +201,10 @@ pub fn XlsxFile.read(mut f: XlsxFile, progress: office_files.Progress) -> sheet_
         sheet.part = f.sheets[index].part.clone()
         if f.sheets[index].has_grid {
             let name = f.sheets[index].name.clone()
-            f.read_grid(index, mut reading, mut sheet, mut book.notes, progress) catch { Error { message } => fail error("Sheet \"$name\": $message") }
+            f.read_grid(index, mut reading, mut sheet, mut book.notes, progress) catch {
+                // Who stopped it compares with this text.
+                Error { message } => fail error(if message == office_files.STOPPED { message } else { "Sheet \"$name\": $message" })
+            }
         } else {
             f.read_parts(mut sheet)?
             if sheet.drawings.is_empty() { book.notes.push("Sheet \"${sheet.name}\" is not a grid of cells.") }

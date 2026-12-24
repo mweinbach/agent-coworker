@@ -16,7 +16,13 @@ const NO_WORKBOOK: str = "The file has no workbook in it."
 /// `office_files.STOPPED`.
 pub fn convert_xlsb(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
     if is_encrypted(bytes) { fail error(PASSWORD_PROTECTED) }
-    convert_package(office_files.Package.open(bytes, .Sheet)?, keeps_macros, progress) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
+    let package = office_files.Package.open(bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    convert_xlsb_package(package, keeps_macros, progress)?
+}
+
+/// The same for a file that is open already.
+pub fn convert_xlsb_package(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
+    convert_package(package, keeps_macros, progress) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
 }
 
 /// Whether the bytes are a package with a password, which is a compound file with the package in it.

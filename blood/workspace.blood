@@ -80,6 +80,7 @@ Workspace {
         "sheet_drawings",
         "sheet_edit",
         "workbooks",
+        "presentations",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

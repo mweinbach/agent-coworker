@@ -21,6 +21,7 @@ mod office_files;
 mod office_html;
 mod pdf;
 mod pictures;
+mod presentations;
 mod previews;
 mod raster;
 mod shaping;

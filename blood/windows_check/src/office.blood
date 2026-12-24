@@ -41,4 +41,5 @@ priv fn check_office() {
     check_sheet_drawings()
     check_sheet_edit()
     check_workbooks()
+    check_presentations()
 }

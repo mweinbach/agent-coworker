@@ -1,0 +1,5 @@
+/// `presentations`: presentations of all formats: opening, reading as text for models, pages, PDF, and changes.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace presentations

@@ -1,0 +1,27 @@
+/// `presentations`: presentations of all formats: opening, reading as text for models, pages, PDF, and changes.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "presentations"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_pdf" }
+        Dep { name: "drawing_pictures" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_text" }
+        Dep { name: "office_files" }
+        Dep { name: "slide_edit" }
+        Dep { name: "slide_files" }
+        Dep { name: "slide_layout" }
+        Dep { name: "slide_motion" }
+        Dep { name: "slide_older" }
+        Dep { name: "slide_shows" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

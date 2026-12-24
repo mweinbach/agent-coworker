@@ -21,6 +21,7 @@ struct StyleEntry {
     kind: doc_files.wml.StyleKind,
     id: str,
     name: str,
+    is_locked: bool,
     base: Option<i64>,
     next: Option<i64>,
     para: doc_files.wml.Para,
@@ -37,6 +38,7 @@ struct NewStyle {
     is_other: bool = false,
     base: Option<i64> = .None,
     next: Option<i64> = .None,
+    is_locked: bool = false,
 }
 
 /// How a list differs in one of its uses, while its group is read.
@@ -134,6 +136,7 @@ fn Tables.add_style(mut t: Tables, new: NewStyle, text: str, look: ParaLook, cha
         kind: if new.is_character { .Character } else { .Paragraph },
         id,
         name,
+        is_locked: new.is_locked,
         base: if new.base == .Some(new.number) { .None } else { new.base },
         next: if new.is_character || new.next == .Some(new.number) { .None } else { new.next },
         para: look.para.clone(),
@@ -219,6 +222,7 @@ fn Tables.style(t: Tables, entry: StyleEntry, is_first: bool) -> doc_files.wml.S
         kind: entry.kind,
         id: entry.id.clone(),
         name: entry.name.clone(),
+        is_locked: entry.is_locked,
         based_on: if base is .Some(at) { .Some(t.styles[at].id.clone()) } else { .None },
         next: if next is .Some(at) { .Some(t.styles[at].id.clone()) } else { .None },
         is_default: if is_character { entry.name == "Default Paragraph Font" } else { is_first },

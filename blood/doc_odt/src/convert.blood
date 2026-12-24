@@ -15,16 +15,16 @@ fn damaged() -> doc_files.Error { doc_files.Error { message: "The .odt file is d
 /// A part with text, or none when it isn't there or can't be read.
 fn part_text(mut archive: office_files.Archive, name: str) -> Option<str> { archive.read_text(name) catch { office_files.Error { .. } => .None } }
 
-/// The archive, when it holds an OpenDocument text.
+/// The archive, when it holds an OpenDocument text. A flat file gets one.
 fn open(bytes: [u8]) -> Option<office_files.Archive> {
-    if !std.bytes.starts_with(bytes, b"PK") { return .None }
+    if !std.bytes.starts_with(bytes, b"PK") { return if is_flat(bytes) { unflatten(bytes) } else { .None } }
     let archive = office_files.Archive.open(bytes.to_vec(), .Document) catch { office_files.Error { .. } => return .None }
     if archive.contains("word/document.xml") { return .None }
     if (part_text(mut archive, "mimetype") ?? "").contains("opendocument.text") { .Some(archive) } else { .None }
 }
 
 /// Whether a file is OpenDocument text, going by its contents.
-pub fn is_odt(bytes: [u8]) -> bool { open(bytes).is_some() }
+pub fn is_odt(bytes: [u8]) -> bool { is_flat(bytes) || open(bytes).is_some() }
 
 /// The XML with the text.
 fn content_of(mut archive: office_files.Archive) -> str fails { doc_files.Error } {
@@ -39,7 +39,10 @@ pub fn plain_text(bytes: [u8]) -> str fails { doc_files.Error } {
     plain_of(content_of(mut archive)?)?
 }
 
+/// OpenOffice writes the type of the document in front of equations.
 fn tree_of(move text: str) -> Option<office_files.Xml> {
+    let start = after_doctype(text)
+    if start > 0 { text = text[start..].clone() }
     let tree = office_files.Xml.parse(move text, .Word) catch { office_files.Error { .. } => return .None }
     .Some(move tree)
 }
@@ -146,6 +149,13 @@ pub fn read(bytes: [u8]) -> Converted fails { doc_files.Error } {
     let text = r.body(body)
     if r.is_full { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
     let notes = doc_files.wml.left_out(r.skipped, r.has_objects)
+    if r.has_covered_text { notes.push("Text in table cells that are hidden behind a joined cell is left out.") }
+    if r.open_locks > 0 { notes.push("Some parts that the author protected from changes can be changed in the new document.") }
+    text.xml = r.with_signs(std.mem.take(mut text.xml))
+    for band in mut bands { band.text.xml = r.with_signs(std.mem.take(mut band.text.xml)) }
+    for i in 0..r.footnotes.len() { r.footnotes[i].xml = r.with_signs(std.mem.take(mut r.footnotes[i].xml)) }
+    for i in 0..r.endnotes.len() { r.endnotes[i].xml = r.with_signs(std.mem.take(mut r.endnotes[i].xml)) }
+    for i in 0..r.comments.len() { r.comments[i].text.xml = r.with_signs(std.mem.take(mut r.comments[i].text.xml)) }
     let parts = doc_files.wml.Parts {
         body: text, section: if body.is_some() { r.section(r.plan.last) } else { "" }, chars: r.styles.chars.clone(), styles: r.styles.write(r.files),
         lists: std.mem.take(mut r.styles.lists), list_uses: std.mem.take(mut r.uses), bands,

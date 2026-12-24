@@ -1,0 +1,328 @@
+/// Equations. Their words are those of Word's own equations with an `m` in front, in groups that are in each other the same way.
+///
+/// The text of a document can't take them in. So each one leaves a sign in it, a character of a font that there isn't, and
+/// [[Reader.with_equations]] puts the equations in the places of these signs once the text is done.
+namespace doc_rtf
+
+/// Parts of an equation in each other. The text of deeper ones belongs to the last part that fits.
+const MAX_EQUATION: u64 = 60
+/// Bytes of text in one run, or in one property.
+priv const MAX_MATH_TEXT: u64 = 20000
+priv const SIGN: str = "<w:sym w:font=\"blood-equation-"
+priv const MATH_NAMES: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\""
+
+/// What a part of an equation is.
+@derive(Copy, Eq)
+enum MathKind {
+    /// Has any parts, one after the other.
+    Row
+    /// Has fixed places for its parts.
+    Frame
+    Run
+    /// Has values that say how its part looks.
+    Props
+    Value
+    /// Isn't kept. What is in it belongs to the part around it.
+    Other
+}
+
+struct MathPart {
+    /// The name in the new document.
+    tag: str
+    kind: MathKind
+    text: str = ""
+    /// What is in it: the names of the parts, and what is in them, without their own tags.
+    names: Vec<str> = []
+    insides: Vec<str> = []
+}
+
+/// The places of a frame.
+priv fn places_of(tag: str) -> str {
+    match tag {
+        "f" => "num den"
+        "sSup" => "e sup"
+        "sSub" => "e sub"
+        "sSubSup" => "e sub sup"
+        "sPre" | "nary" => "sub sup e"
+        "rad" => "deg e"
+        "func" => "fName e"
+        "limLow" | "limUpp" => "e lim"
+        "d" | "eqArr" | "mr" | "acc" | "bar" | "box" | "borderBox" | "groupChr" | "phant" => "e"
+        "m" => "mr"
+        _ => ""
+    }
+}
+
+/// The values that a property can have, or `?` for any sign, `#` for a number and `!` for on and off. Nothing if it isn't kept.
+priv fn values_of(tag: str) -> str {
+    match tag {
+        "chr" | "begChr" | "endChr" | "sepChr" => "?"
+        "type" => "bar skw lin noBar"
+        "pos" | "vertJc" => "top bot"
+        "limLoc" => "undOvr subSup"
+        "shp" => "centered match"
+        "mcJc" => "left center right"
+        "jc" => "left right center centerGroup"
+        "count" => "#"
+        "grow" | "subHide" | "supHide" | "degHide" | "plcHide" | "hideTop" | "hideBot" | "hideLeft" | "hideRight" | "strikeH" | "strikeV" | "strikeBLTR"
+        | "strikeTLBR" | "show" | "maxDist" | "objDist" | "opEmu" | "noBreak" | "diff" | "zeroWid" | "zeroAsc" | "zeroDesc" | "transp" => "!"
+        _ => ""
+    }
+}
+
+priv fn kind_of_part(tag: str) -> MathKind {
+    match tag {
+        "oMath" | "oMathPara" | "e" | "num" | "den" | "sub" | "sup" | "deg" | "fName" | "lim" => return .Row
+        "r" => return .Run
+        "mcs" | "mc" => return .Props
+        _ => {}
+    }
+    if !places_of(tag).is_empty() { return .Frame }
+    if tag.ends_with("Pr") && !places_of(tag[0..tag.len() - 2]).is_empty() || tag is "mcPr" | "oMathParaPr" { return .Props }
+    if values_of(tag).is_empty() { .Other } else { .Value }
+}
+
+/// Begins a part of an equation. False if the word isn't about equations.
+fn Reader.begins_equation(mut r: Reader, word: str) -> bool {
+    if !word.starts_with("m") || word.len() < 2 { return false }
+    if r.limits.extent == .LikeRust { return r.begins_flat_equation(word) }
+    if word == "mmath" { return true }
+    let is_root = word is "moMath" | "moMathPara"
+    if r.state.dest != .Math && !(is_root && r.state.dest == .Text) { return false }
+    if word is "mctrlPr" | "margPr" {
+        r.state.dest = .Skip
+        return true
+    }
+    let tag = "${word[1..word.len()]}"
+    let kind = kind_of_part(tag)
+    if kind == .Other || r.math.len() >= MAX_EQUATION { return kind != .Other }
+    r.state.dest = .Math
+    if !r.begin_once(.Math) { return true }
+    r.math.push(MathPart { tag, kind })
+    true
+}
+
+/// In Rust, an equation is its text.
+priv fn Reader.begins_flat_equation(mut r: Reader, word: str) -> bool {
+    if word == "moMath" { r.has_equations = true } else if word.ends_with("Pr") { r.state.dest = .Skip } else if word != "moMathPara" { return false }
+    true
+}
+
+/// Words in an equation that begin no group.
+fn Reader.math_word(mut r: Reader, word: str, value: Option<i64>) {
+    let last = r.math.len()
+    if last > 0 {
+        let number = value ?? 0
+        let said: Option<str> = match word {
+            "mnor" => .Some("<m:nor/>")
+            "msty" => match number { 0 => .Some("<m:sty m:val=\"p\"/>"), 1 => .Some("<m:sty m:val=\"b\"/>"), 3 => .Some("<m:sty m:val=\"bi\"/>"), _ => .None }
+            "mscr" => match number {
+                1 => .Some("<m:scr m:val=\"script\"/>")
+                2 => .Some("<m:scr m:val=\"fraktur\"/>")
+                3 => .Some("<m:scr m:val=\"double-struck\"/>")
+                4 => .Some("<m:scr m:val=\"sans-serif\"/>")
+                5 => .Some("<m:scr m:val=\"monospace\"/>")
+                _ => .None
+            }
+            _ => .None
+        }
+        if said is .Some(xml) {
+            if r.math[last - 1].kind == .Run && !r.math[last - 1].names.contains(word) {
+                r.math[last - 1].names.push("$word")
+                r.math[last - 1].insides.push(xml)
+            }
+            return
+        }
+    }
+    if said(word) is .Some(text) { return r.put_math(text) }
+    // The font says which code page the text is in.
+    let _ = r.format_word(word, value)
+}
+
+fn Reader.put_math(mut r: Reader, text: str) {
+    let last = r.math.len()
+    if last == 0 { return }
+    if r.math[last - 1].text.len() + text.len() <= MAX_MATH_TEXT { r.math[last - 1].text.push(text) }
+}
+
+/// Text without what a file must not have.
+priv fn shown_math(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c >= 32 { out.push_char(c) } }
+    out
+}
+
+priv fn math_run(props: str, text: str) -> str {
+    if text.is_empty() { return "" }
+    let look = if props.is_empty() { "" } else { "<m:rPr>$props</m:rPr>" }
+    "<m:r>$look<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr><m:t xml:space=\"preserve\">${office_files.escape_attribute(text, .Word)}</m:t></m:r>"
+}
+
+/// Text that is in no run becomes one.
+priv fn MathPart.end_text(mut p: MathPart) {
+    if p.kind is .Run | .Value | .Props { return }
+    let text = shown_math(std.mem.take(mut p.text))
+    if text.trim().is_empty() { return }
+    p.names.push("r")
+    p.insides.push(math_run("", text))
+}
+
+/// The value of a property as the new document has it. None if it can't be one.
+priv fn math_value(tag: str, text: str) -> Option<str> {
+    let given = shown_math(text)
+    let value = "${given.trim()}"
+    match values_of(tag) {
+        "?" => if value.len() <= 16 { .Some(office_files.escape_attribute(value, .Word)) } else { .None }
+        "#" => {
+            let number = whole_number(value)?
+            if number >= 1 && number <= 64 { .Some("$number") } else { .None }
+        }
+        "!" => .Some(if value is "off" | "0" | "false" { "0" } else { "1" })
+        all => {
+            for one in all.split(" ") { if one == value { return .Some(value) } }
+            .None
+        }
+    }
+}
+
+/// What is in a frame, with every place that it has to have.
+priv fn frame_inside(p: MathPart) -> str {
+    let out = ""
+    for i in 0..p.names.len() { if p.names[i].ends_with("Pr") && out.is_empty() { out = "<m:${p.names[i]}>${p.insides[i]}</m:${p.names[i]}>" } }
+    let places = places_of(p.tag).split(" ")
+    // A few have as many parts as they like.
+    let is_open = p.tag is "d" | "eqArr" | "mr" | "m"
+    let rest = ""
+    for i in 0..p.names.len() { if !p.names[i].ends_with("Pr") && !places.contains(p.names[i]) { rest.push(p.insides[i]) } }
+    for k in 0..places.len() {
+        let place: view str = places[k]
+        let inside: Vec<str> = []
+        for i in 0..p.names.len() { if p.names[i] == place { inside.push(p.insides[i].clone()) } }
+        if inside.is_empty() { inside.push("") }
+        let most = if is_open { inside.len() } else { 1 }
+        for i in most..inside.len() { inside[most - 1].push(inside[i].clone()) }
+        if k + 1 == places.len() && !rest.is_empty() {
+            // The row of a matrix can't have text by itself.
+            inside[most - 1].push(if place == "mr" { "<m:e>$rest</m:e>" } else { rest.clone() })
+        }
+        for i in 0..most {
+            if place == "mr" && !inside[i].contains("<m:e>") { inside[i].push("<m:e></m:e>") }
+            out.push("<m:$place>${inside[i]}</m:$place>")
+        }
+    }
+    out
+}
+
+/// Ends the last part, and puts it into the one around it.
+fn Reader.end_math(mut r: Reader) {
+    let part = r.math.pop() catch { NotFound => return }
+    part.end_text()
+    let count = r.math.len()
+    let (name, inside) = match part.kind {
+        .Run => ("r", math_run(std.text.join(part.insides, ""), shown_math(part.text)))
+        .Value => {
+            let .Some(value) = math_value(part.tag, part.text) else { return }
+            (part.tag.clone(), "<m:${part.tag} m:val=\"$value\"/>")
+        }
+        .Props => (part.tag.clone(), std.text.join(part.insides, ""))
+        .Frame => {
+            let inside = frame_inside(part)
+            // The rows of a matrix get their tags from it.
+            if part.tag == "mr" { ("mr", inside) } else { ("", "<m:${part.tag}>$inside</m:${part.tag}>") }
+        }
+        _ => (part.tag.clone(), std.text.join(part.insides, ""))
+    }
+    if count == 0 { return r.write_equation(name, inside) }
+    if inside.is_empty() && name == "r" { return }
+    let outer = count - 1
+    let around = r.math[outer].kind
+    // Values are only in properties, and nothing else is.
+    if around is .Run | .Value || (around == .Props) != (part.kind is .Value | .Props) && !(part.kind == .Props && (around == .Frame || name == "oMathParaPr")) { return }
+    r.math[outer].end_text()
+    if part.kind == .Props && around == .Props { inside = "<m:$name>$inside</m:$name>" }
+    if name == "oMathParaPr" { inside = "<m:$name>$inside</m:$name>" }
+    if name == "oMath" && r.math[outer].tag == "oMathPara" { inside = "<m:oMath>$inside</m:oMath>" }
+    r.math[outer].names.push(move name)
+    r.math[outer].insides.push(move inside)
+}
+
+/// Leaves the sign of an equation in the text.
+priv fn Reader.write_equation(mut r: Reader, name: str, inside: str) {
+    if !inside.contains("<m:t ") { return }
+    let xml = "<m:$name $MATH_NAMES>$inside</m:$name>"
+    if name == "oMathPara" && !inside.contains("<m:oMath>") { xml = "<m:oMath $MATH_NAMES>$inside</m:oMath>" }
+    r.write_element(xml)
+}
+
+/// Makes an equation of an object, if it is one. Its data has the name of the program in front.
+fn Reader.end_object(mut r: Reader) {
+    let data = (r.pictures.pop() catch { NotFound => return }).bytes
+    let bytes: [u8] = data
+    // Two numbers, and three texts with their sizes.
+    let at: u64 = 8
+    for _ in 0..3 { at += 4 + long_at(bytes, at) }
+    let size = long_at(bytes, at)
+    if at + 4 > bytes.len { return }
+    let equation = doc_older.equation_of(bytes[at + 4..at + 4 + std.num.min(size, bytes.len - at - 4)]) ?? return
+    r.has_objects = r.had_objects
+    r.is_equation = true
+    r.write_element(equation)
+}
+
+priv fn long_at(bytes: [u8], at: u64) -> u64 { if at + 4 > bytes.len { 0 } else { std.bytes.load_u32_le(bytes, at).to_u64() } }
+
+/// Leaves the sign of an element that stands between the runs of a paragraph.
+fn Reader.write_element(mut r: Reader, move xml: str) {
+    r.number = .None
+    r.write_marker()
+    let id = r.equations.len()
+    r.written += xml.len()
+    r.equations.push(xml)
+    let top = r.top()
+    r.stories[top].shown += 1
+    let own: view CharLook = r.texts[r.state.text].look
+    let change = doc_files.wml.Change { inserted: r.stamp(own.inserted), deleted: r.stamp(own.deleted) }
+    // No other text looks like this, and neither does the sign before it. So this one gets a run of its own.
+    let look = doc_files.wml.Look.new(doc_files.wml.Chars { spacing: .Some(12345 + (id % 2).to_i64()), kern: .Some(3210) }, move change)
+    r.stories[top].story.symbol("blood-equation-$id", 0xf000, look)
+    r.check_size()
+}
+
+/// Puts the equations of a text in the places of their signs.
+fn Reader.with_equations(mut r: Reader, move xml: str) -> str {
+    if r.equations.is_empty() || !xml.contains(SIGN) { return xml }
+    let out = ""
+    // What is before this is written.
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let sign = xml.find_from(SIGN, at) catch { NotFound => break }
+        at = sign + SIGN.len()
+        let quote = xml.find_from("\"", at) catch { NotFound => break }
+        let end = xml.find_from("/></w:r>", at) catch { NotFound => break }
+        let .Some(start) = run_before(xml, sign) else { continue }
+        let .Some(id) = whole_number(xml[at..quote]) else { continue }
+        if start < from || end > quote + 40 || id < 0 || id >= r.equations.len().to_i64() { continue }
+        let known = std.mem.take(mut r.equations[id.to_u64()])
+        // A sign that a stranger put into the file stays what it is.
+        if known.is_empty() { continue }
+        out.push(xml[from..start])
+        out.push(known)
+        from = end + "/></w:r>".len()
+        at = from
+    }
+    out.push(xml[from..xml.len()])
+    out
+}
+
+/// Where the run begins that only has its look before this place.
+priv fn run_before(xml: str, end: u64) -> Option<u64> {
+    let b: [u8] = xml
+    if end < 8 || !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
+    let at = end
+    while at > 0 && at + 200 > end {
+        at -= 1
+        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
+    }
+    .None
+}

@@ -2,38 +2,64 @@
 namespace doc_edit
 
 /// Lists inside lists past this depth stay at this depth.
-priv const MAX_LEVEL: u64 = 8
+const MAX_LEVEL: u64 = 8
 
 /// The bytes that the addresses in all runs can have. Each run has its own, so much text in one long link would need more than there is. Past this, only the text stays.
 priv const MAX_LINKS: u64 = 1 << 26
 
+/// Text with this as its character style is the label of a note, whose mark belongs there. A paragraph with one of the others as
+/// its style begins or ends what the note says, which stands between other blocks. No file can have styles with such names.
+const NOTE_MARK: str = "\u{1}note"
+const NOTE_START: str = "\u{1}note start"
+const NOTE_END: str = "\u{1}note end"
+
+/// How far a quote goes in, in points, and what the style of quotes has.
+const QUOTE_INDENT: f64 = 18.0
+/// How far the style of code goes in, in points.
+const CODE_INDENT: f64 = 6.0
+/// Quotes in quotes past this depth stay at this depth.
+priv const MAX_QUOTE_DEPTH: u64 = 7
+
 /// How text looks that is being read.
 @derive(Copy, Eq)
-priv struct Marks {
+struct Marks {
     is_bold: bool = false
     is_italic: bool = false
     is_struck: bool = false
     is_code: bool = false
+    is_underlined: bool = false
+    is_raised: bool = false
+    is_lowered: bool = false
+    is_marked: bool = false
+    /// The number of the HTML link around it, or 0.
+    tag: u64 = 0
     link: Option<markdown.Span> = .None
     /// Whether `link` is an email address without `mailto:`.
     is_email: bool = false
 }
 
 @derive(Copy, Eq)
-priv struct OpenList {
+struct OpenList {
     is_ordered: bool
     start: Option<i64>
     /// The list that this one counts with: its own, or that of the same kind around it.
     part: ListPart
     /// Whether the item being read has its number.
     has_number: bool = false
+    /// Whether there was a numbered list in the item being read.
+    has_inner: bool = false
+    /// How many quotes the list is in.
+    quotes: u64 = 0
 }
+
+/// A tag inside of text whose end hasn't come yet. Only a link has an address and a number of its own.
+struct OpenTag { name: str, address: str = "", number: u64 = 0 }
 
 /// Where text goes.
 @derive(Copy, Eq)
-priv enum Aim { Runs, Code, PictureText }
+enum Aim { Runs, Code, PictureText }
 
-priv struct BlockReader {
+struct BlockReader {
     out: Vec<BlockSpec> = []
     runs: Vec<Run> = []
     /// How the last of `runs` looks.
@@ -57,26 +83,67 @@ priv struct BlockReader {
     columns: markdown.Columns = markdown.Columns {}
     level: u64 = 1
     link_bytes: u64 = 0
+    /// What the open tags of HTML say about the text.
+    tags: Vec<OpenTag> = []
+    /// How many links there were in HTML.
+    tag_count: u64 = 0
+    /// HTML that stands between other blocks.
+    html: str = ""
+    in_note: bool = false
+    /// Whether the code being read is an equation.
+    is_math: bool = false
+    /// Whether the text that comes next begins with the dollar sign of an equation.
+    is_after_equation: bool = false
+    /// How many of [[markdown.Document.equations]] were read.
+    next_equation: u64 = 0
 }
 
-/// Reads CommonMark with tables, strikethrough, and task lists.
+/// Reads CommonMark with tables, strikethrough, task lists, footnotes, and what HTML in it says.
 pub fn markdown_blocks(text: str) -> Vec<BlockSpec> {
-    let d = markdown.read(text)
+    let d = markdown.read_with_notes(text)
     let r = BlockReader {}
-    for event in d.events { r.event(d, event) }
+    for i in 0..d.events.len() { if !r.equation(d, i) { r.event(d, d.events[i]) } }
+    r.put_html()
     r.end_blocks()
     move r.out
 }
 
+/// How text looks here by its marks in Markdown.
 priv fn BlockReader.look(r: BlockReader) -> Marks { if r.looks.is_empty() { Marks {} } else { r.looks[r.looks.len() - 1] } }
 
-priv fn BlockReader.text(mut r: BlockReader, d: markdown.Document, text: str) {
+/// How text looks here with the tags around it.
+priv fn BlockReader.whole_look(r: BlockReader) -> Marks {
+    let look = r.look()
+    for tag in r.tags {
+        match tag.name {
+            "b" | "strong" => look.is_bold = true
+            "i" | "em" | "cite" | "var" | "dfn" => look.is_italic = true
+            "s" | "del" | "strike" => look.is_struck = true
+            "u" | "ins" => look.is_underlined = true
+            "code" | "kbd" | "samp" | "tt" => look.is_code = true
+            "sup" => {
+                look.is_raised = true
+                look.is_lowered = false
+            }
+            "sub" => {
+                look.is_lowered = true
+                look.is_raised = false
+            }
+            "mark" => look.is_marked = true
+            "a" => look.tag = tag.number
+            _ => {}
+        }
+    }
+    look
+}
+
+fn BlockReader.text(mut r: BlockReader, d: markdown.Document, text: str) {
     if r.aim != .Runs {
         r.aside.push(text)
         return
     }
-    let look = r.look()
-    if !r.runs.is_empty() && same_look(d, r.last, look) {
+    let look = r.whole_look()
+    if !r.runs.is_empty() && same_look(d, r.last, look) && !is_mark(r.runs[r.runs.len() - 1]) {
         let i = r.runs.len() - 1
         r.runs[i].text.push(text)
         return
@@ -87,11 +154,21 @@ priv fn BlockReader.text(mut r: BlockReader, d: markdown.Document, text: str) {
     if look.is_italic { format.italic = .Some(true) }
     if look.is_struck { format.strike = .Some(true) }
     if look.is_code { format.code = .Some(true) }
+    if look.is_underlined { format.underline = .Some(true) }
+    if look.is_raised { format.superscript = .Some(true) }
+    if look.is_lowered { format.subscript = .Some(true) }
+    if look.is_marked { format.highlight = .Some("yellow") }
     if look.link is .Some(link) {
-        r.link_bytes += link.to - link.from
-        if r.link_bytes <= MAX_LINKS { format.link = .Some(if look.is_email { "mailto:${d.text_of(link)}" } else { "${d.text_of(link)}" }) }
+        if r.may_link(link.to - link.from) { format.link = .Some(if look.is_email { "mailto:${d.text_of(link)}" } else { "${d.text_of(link)}" }) }
     }
+    if look.link is .None && look.tag != 0 { for tag in r.tags { if tag.number == look.tag && r.may_link(tag.address.len()) { format.link = .Some(tag.address.clone()) } } }
     r.runs.push(Run { text: "$text", format })
+}
+
+/// Whether there is room for another address.
+fn BlockReader.may_link(mut r: BlockReader, size: u64) -> bool {
+    r.link_bytes += size
+    r.link_bytes <= MAX_LINKS
 }
 
 priv fn same_look(d: markdown.Document, a: Marks, b: Marks) -> bool {
@@ -103,23 +180,62 @@ priv fn same_look(d: markdown.Document, a: Marks, b: Marks) -> bool {
     other == a && d.text_of(first) == d.text_of(second)
 }
 
+/// Whether a run is the label of a note.
+fn is_note_mark(run: Run) -> bool { run.format.style == .Some(NOTE_MARK) }
+
+/// How many quotes are around the text, but in the innermost list.
+priv fn BlockReader.inner_quotes(r: BlockReader) -> u64 { r.quotes - if r.lists.is_empty() { 0 } else { r.lists[r.lists.len() - 1].quotes } }
+
+/// Where text starts here, in points, when it is in lists or quotes and has no number.
+priv fn BlockReader.left(r: BlockReader) -> f64 {
+    let quotes = std.num.min(r.quotes, MAX_QUOTE_DEPTH).to_f64() * QUOTE_INDENT
+    if r.lists.is_empty() { quotes } else { quotes + list_indent(r.lists.len() - 1).to_f64() / 20.0 }
+}
+
+/// The format of a paragraph with a line at its left, as quotes have it.
+priv fn quoted(left: f64) -> ParaFormat {
+    ParaFormat { indent_left: .Some(left), border: .Some(BorderSpec { sides: ["left"], style: .Some("single"), color: .Some("A6A6A6"), width: .Some(2.25) }) }
+}
+
 /// Ends the text so far as a paragraph of its kind.
-priv fn BlockReader.end_text(mut r: BlockReader) {
+fn BlockReader.end_text(mut r: BlockReader) {
+    r.tags.clear()
     let kept = r.take_trimmed()
     if kept.is_empty() { return }
-    if !r.lists.is_empty() {
-        let last = r.lists.len() - 1
-        // Only the first paragraph of an item has the number.
-        r.items.push(ListItem { runs: kept, level: std.num.min(last, MAX_LEVEL), goes_on: r.lists[last].has_number })
-        r.lists[last].has_number = true
-    } else if r.quotes > 0 { r.out.push(.Quote(kept)) }
-    else { r.out.push(.Paragraph(ParagraphSpec { runs: kept })) }
+    let quotes = r.inner_quotes()
+    if quotes > 0 {
+        if r.quotes == 1 && r.lists.is_empty() {
+            r.out.push(.Quote(kept))
+            return
+        }
+        r.end_items()
+        // As a part of a list without a number, which knows the quotes around it.
+        let (level, text) = if r.lists.is_empty() { (0u64, 1u64) } else { (std.num.min(r.lists.len() - 1, MAX_LEVEL), 2u64) }
+        let traits = ListTraits { list: 0, quotes: std.num.min(r.quotes, MAX_QUOTE_DEPTH), text }
+        r.out.push(.List(ListSpec { items: [ListItem { runs: kept, level, goes_on: true }], part: .Some(ListPart { list: traits.packed(), level }) }))
+    } else if !r.lists.is_empty() { r.put_item(kept) } else { r.out.push(.Paragraph(ParagraphSpec { runs: kept })) }
+}
+
+/// Adds a paragraph of the innermost item. Only the first one has the number.
+priv fn BlockReader.put_item(mut r: BlockReader, move runs: Vec<Run>) {
+    let last = r.lists.len() - 1
+    r.items.push(ListItem { runs, level: std.num.min(last, MAX_LEVEL), goes_on: r.lists[last].has_number })
+    r.lists[last].has_number = true
+}
+
+/// Gives an item its number that begins with something else than text, or has nothing in it.
+priv fn BlockReader.put_empty_item(mut r: BlockReader) { if !r.lists.is_empty() && !r.lists[r.lists.len() - 1].has_number { r.put_item([]) } }
+
+/// Ends the items so far, for a block that goes between them and what follows.
+priv fn BlockReader.end_items(mut r: BlockReader) {
+    if !r.lists.is_empty() && r.lists[r.lists.len() - 1].is_ordered { r.put_empty_item() }
+    r.flush_list()
 }
 
 /// Ends the text and the list so far, for a block that goes between them and what follows.
-priv fn BlockReader.end_blocks(mut r: BlockReader) {
+fn BlockReader.end_blocks(mut r: BlockReader) {
     r.end_text()
-    r.flush_list()
+    r.end_items()
 }
 
 /// The text so far without the space at its end.
@@ -127,7 +243,8 @@ priv fn BlockReader.take_trimmed(mut r: BlockReader) -> Vec<Run> {
     let runs = r.take_runs()
     if !runs.is_empty() {
         let last = runs.len() - 1
-        runs[last].text = trimmed_end(runs[last].text)
+        // The spaces in code are a part of it.
+        if runs[last].format.code != .Some(true) { runs[last].text = trimmed_end(runs[last].text) }
     }
     let kept: Vec<Run> = []
     for run in runs { if !run.text.is_empty() { kept.push(run.clone()) } }
@@ -142,7 +259,7 @@ priv fn BlockReader.put_held(mut r: BlockReader) {
 
 priv fn BlockReader.take_runs(mut r: BlockReader) -> Vec<Run> { std.mem.take(mut r.runs) }
 
-/// Ends a list, or a part of one. A list of the other kind inside it becomes a list of its own. What follows goes on counting.
+/// Ends a list, or a part of one. A list inside it that counts by itself becomes a list of its own. What follows goes on counting.
 priv fn BlockReader.flush_list(mut r: BlockReader) {
     if r.items.is_empty() { return }
     let items = std.mem.take(mut r.items)
@@ -152,6 +269,7 @@ priv fn BlockReader.flush_list(mut r: BlockReader) {
 }
 
 priv fn BlockReader.event(mut r: BlockReader, d: markdown.Document, event: markdown.Event) {
+    if !r.html.is_empty() && !(event is .Html(_) || event is .Start(.HtmlBlock) || event is .End(.HtmlBlock)) { r.put_html() }
     match event {
         .Start(tag) => r.start(d, tag)
         .End(tag) => r.end(d, tag)
@@ -170,31 +288,29 @@ priv fn BlockReader.event(mut r: BlockReader, d: markdown.Document, event: markd
             r.out.push(.Divider)
         }
         .TaskListMarker(is_done) => r.text(d, if is_done { "\u{2612} " } else { "\u{2610} " })
-        .InlineHtml(span) => r.html(d, span)
-        .Html(span) => r.html(d, span)
+        .InlineHtml(span) => r.tag(d, d.text_of(span))
+        .Html(span) => r.html.push(d.text_of(span))
+        .NoteMark(label) => {
+            if r.aim != .Runs || r.in_note {
+                // Notes have no notes.
+                r.text(d, "[^${d.text_of(label)}]")
+                return
+            }
+            r.runs.push(Run { text: "${d.text_of(label)}", format: TextFormat { style: .Some(NOTE_MARK) } })
+        }
     }
 }
 
 priv fn BlockReader.leave(mut r: BlockReader) { let _ = r.looks.try_pop() }
 
-/// A line break is all that is taken from HTML.
-priv fn BlockReader.html(mut r: BlockReader, d: markdown.Document, span: markdown.Span) {
-    let at = span.from
-    while at < span.to && is_space_byte(d.text.byte(at)) { at += 1 }
-    if at + 3 > span.to { return }
-    if d.text.byte(at) != '<' || (d.text.byte(at + 1) | 0x20) != 'b' || (d.text.byte(at + 2) | 0x20) != 'r' { return }
-    // Other names begin like this too.
-    let is_whole = at + 3 == span.to || is_space_byte(d.text.byte(at + 3)) || d.text.byte(at + 3) is '/' | '>'
-    if is_whole { r.text(d, "\n") }
-}
-
-priv fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
 priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdown.Tag) {
     let look = r.look()
     match tag {
         .Heading(level) => {
-            r.end_blocks()
+            r.end_text()
+            if r.lists.is_empty() || r.lists[r.lists.len() - 1].has_number || r.inner_quotes() > 0 { r.end_items() } else { r.flush_list() }
             r.level = level.to_u64()
             r.in_heading = true
         }
@@ -203,24 +319,46 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
             r.quotes += 1
         }
         .IndentedCode => r.start_code()
-        .FencedCode(_) => r.start_code()
+        .FencedCode(language) => {
+            if d.text_of(language).trim() == "math" {
+                // It is text of an item or quote, if it can be read.
+                r.end_text()
+                r.is_math = true
+                r.aim = .Code
+                r.aside = ""
+            } else { r.start_code() }
+        }
         .List(start) => {
             r.end_text()
+            r.put_empty_item()
+            let first: Option<i64> = if start is .Some(n) { .Some(std.num.min(n, 32_767).to_i64()) } else { .None }
             if !r.lists.is_empty() {
-                let around = r.lists[r.lists.len() - 1]
-                if around.is_ordered == start.is_some() {
-                    around.has_number = false
-                    r.lists.push(around)
+                let last = r.lists.len() - 1
+                let around = r.lists[last]
+                // A list that starts elsewhere, or that comes after another one in the same item, has numbers of its own.
+                let counts_on = first is .None || (first == .Some(1) && !around.has_inner)
+                if first is .Some(_) { r.lists[last].has_inner = true }
+                if around.is_ordered == start.is_some() && counts_on && around.quotes == r.quotes {
+                    r.lists.push(OpenList { is_ordered: around.is_ordered, start: around.start, part: around.part, quotes: around.quotes })
                     return
                 }
                 r.flush_list()
             }
-            let first: Option<i64> = if start is .Some(n) { .Some(std.num.min(n, 32_767).to_i64()) } else { .None }
             r.list_count += 1
-            let part = ListPart { list: r.list_count, level: std.num.min(r.lists.len(), MAX_LEVEL) }
-            r.lists.push(OpenList { is_ordered: start.is_some(), start: first, part })
+            let part = ListPart { list: ListTraits { list: r.list_count, quotes: std.num.min(r.quotes, MAX_QUOTE_DEPTH) }.packed(), level: std.num.min(r.lists.len(), MAX_LEVEL) }
+            r.lists.push(OpenList { is_ordered: start.is_some(), start: first, part, quotes: r.quotes })
         }
-        .Item => { if !r.lists.is_empty() { r.lists[r.lists.len() - 1].has_number = false } }
+        .Item => {
+            if r.lists.is_empty() { return }
+            let last = r.lists.len() - 1
+            r.lists[last].has_number = false
+            r.lists[last].has_inner = false
+        }
+        .Note(label) => {
+            r.end_blocks()
+            r.in_note = true
+            r.out.push(.Paragraph(ParagraphSpec { runs: plain("${d.text_of(label)}"), style: .Some(NOTE_START) }))
+        }
         .Emphasis => {
             look.is_italic = true
             r.looks.push(look)
@@ -265,9 +403,42 @@ priv fn BlockReader.start_code(mut r: BlockReader) {
     r.aside = ""
 }
 
+/// A heading in a list or a quote is a paragraph of it with the look of one.
+priv fn BlockReader.put_heading(mut r: BlockReader, move runs: Vec<Run>) {
+    if runs.is_empty() {
+        r.put_empty_item()
+        return
+    }
+    if r.inner_quotes() > 0 {
+        r.out.push(.Paragraph(ParagraphSpec { runs, style: .Some("Heading ${r.level}"), format: quoted(r.left()) }))
+        return
+    }
+    if !r.lists.is_empty() {
+        let list = r.lists[r.lists.len() - 1]
+        if !list.has_number {
+            r.put_item(move runs)
+            let traits = ListTraits.of(list.part)
+            traits.heading = r.level
+            r.out.push(.List(ListSpec { ordered: list.is_ordered, items: std.mem.take(mut r.items), start: list.start, part: .Some(ListPart { list: traits.packed(), level: list.part.level }) }))
+            return
+        }
+    }
+    r.out.push(.Heading(HeadingSpec { runs, level: r.level }))
+}
+
+/// Puts the picture that was read where it belongs, with the text in `aside`.
+fn BlockReader.put_picture(mut r: BlockReader) {
+    let alt: Option<str> = if r.aside.is_empty() { .None } else { .Some(r.aside.clone()) }
+    let picture = BlockSpec.Image(ImageSpec { path: r.picture.clone(), alt })
+    if r.in_table || (r.in_heading && !r.runs.is_empty()) { r.held.push(picture) } else {
+        r.end_blocks()
+        r.out.push(picture)
+    }
+}
+
 priv fn BlockReader.start_row(mut r: BlockReader) { if r.in_table { r.rows.push([]) } }
 
-priv fn goes_somewhere(address: str) -> bool {
+fn goes_somewhere(address: str) -> bool {
     if address.starts_with("#") { return true }
     let colon = std.bytes.find_byte(address, 0, address.len(), ':')
     if colon == address.len() || colon > 6 { return false }
@@ -277,11 +448,20 @@ priv fn goes_somewhere(address: str) -> bool {
 priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.TagEnd) {
     match tag {
         .Paragraph => r.end_text()
-        .Item => r.end_text()
+        .Item => {
+            r.end_text()
+            r.put_empty_item()
+        }
+        .Note => {
+            r.end_blocks()
+            r.in_note = false
+            r.out.push(.Paragraph(ParagraphSpec { style: .Some(NOTE_END) }))
+        }
         .Heading(_) => {
             let runs = if r.held.is_empty() { r.take_runs() } else { r.take_trimmed() }
+            r.tags.clear()
             r.in_heading = false
-            if !runs.is_empty() { r.out.push(.Heading(HeadingSpec { runs, level: r.level })) }
+            r.put_heading(move runs)
             r.put_held()
         }
         .BlockQuote => {
@@ -289,13 +469,27 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
             r.quotes -= std.num.min(r.quotes, 1)
         }
         .CodeBlock => {
-            if r.aim == .Code { r.out.push(.Code(trimmed_end(r.aside))) }
+            let is_math = std.mem.replace(mut r.is_math, false)
+            if is_math && can_read(r.aside) {
+                r.runs.push(Run { text: "${r.aside.trim()}", format: TextFormat { style: .Some(EQUATION_ALONE) } })
+                r.aim = .Runs
+                r.end_text()
+            }
+            if r.aim == .Code {
+                if is_math { r.end_blocks() }
+                let code = trimmed_end(r.aside)
+                if r.quotes == 0 && r.lists.is_empty() { r.out.push(.Code(code)) } else {
+                    let left = r.left() + CODE_INDENT
+                    let format = if r.quotes > 0 { quoted(left) } else { ParaFormat { indent_left: .Some(left) } }
+                    r.out.push(.Paragraph(ParagraphSpec { runs: plain(code), style: .Some("Code"), format }))
+                }
+            }
             r.aim = .Runs
         }
         .List(_) => {
             r.end_text()
             let n = r.lists.len()
-            if n < 2 { r.flush_list() } else if r.lists[n - 2].is_ordered != r.lists[n - 1].is_ordered { r.flush_list() }
+            if n < 2 { r.flush_list() } else if r.lists[n - 2].part != r.lists[n - 1].part { r.flush_list() }
             let _ = r.lists.try_pop()
         }
         .Emphasis => r.leave()
@@ -305,14 +499,10 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
         .Image => {
             if r.aim != .PictureText { return }
             r.aim = .Runs
-            let alt: Option<str> = if r.aside.is_empty() { .None } else { .Some(r.aside.clone()) }
-            let picture = BlockSpec.Image(ImageSpec { path: r.picture.clone(), alt })
-            if r.in_table || (r.in_heading && !r.runs.is_empty()) { r.held.push(picture) } else {
-                r.end_blocks()
-                r.out.push(picture)
-            }
+            r.put_picture()
         }
         .TableCell => {
+            r.tags.clear()
             let runs = r.take_runs()
             if !r.rows.is_empty() {
                 let last = r.rows.len() - 1
@@ -339,3 +529,19 @@ priv fn sides(all: [markdown.Alignment]) -> Vec<Align> {
     }
     if is_said { out } else { [] }
 }
+
+/// What a list of Markdown is besides a list. It goes with the number of the list, see [[ListPart]].
+@derive(Copy, Eq)
+struct ListTraits {
+    list: u64
+    /// How many quotes it is in.
+    quotes: u64 = 0
+    /// The level of the heading that its only item is, or 0.
+    heading: u64 = 0
+    /// Whether it is no list, but text in quotes: 1, or 2 if the quotes are in an item.
+    text: u64 = 0
+}
+
+fn ListTraits.packed(t: ListTraits) -> u64 { t.list | t.quotes << 48 | t.heading << 56 | t.text << 62 }
+
+fn ListTraits.of(part: ListPart) -> ListTraits { ListTraits { list: part.list & 0xffff_ffff_ffff, quotes: part.list >> 48 & 0xff, heading: part.list >> 56 & 0x3f, text: part.list >> 62 } }

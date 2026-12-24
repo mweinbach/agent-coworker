@@ -1,0 +1,768 @@
+/// Equations of the old equation editor and of MathType. They are objects in documents of all formats, and Word can't change them
+/// any more. [[equation_of]] makes equations of Word of them.
+///
+/// Both keep an equation as records in a tree (MTEF): lines of characters, and templates such as fractions with lines in them.
+/// Versions 2 and 3 are of the equation editor, and 5 of MathType since 4.
+namespace doc_older
+
+/// Records in others, and all records of an equation. The largest that people write have some thousand.
+priv const MAX_MATH_DEPTH: u64 = 40
+priv const MAX_MATH_RECORDS: u64 = 20000
+/// Stands for a character that isn't known. No text has it.
+priv const UNKNOWN: u32 = 0xfdd0
+/// A small sign that was moved at least this far up or down is a script, in 32nds of a point.
+priv const MOVED: i64 = 48
+priv const MATH: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+
+/// The numbers of templates in version 5. Those of the older versions are turned into these.
+priv const INTERVAL: u64 = 9
+priv const ROOT: u64 = 10
+priv const FRACTION: u64 = 11
+priv const UNDER_BAR: u64 = 12
+priv const OVER_BAR: u64 = 13
+priv const ARROW: u64 = 14
+priv const INTEGRAL: u64 = 15
+priv const LARGE_SUM: u64 = 22
+priv const LIMIT: u64 = 23
+priv const BRACE: u64 = 24
+priv const BRACKET: u64 = 25
+priv const DIVISION: u64 = 26
+priv const BELOW: u64 = 27
+priv const ABOVE: u64 = 28
+priv const BOTH: u64 = 29
+priv const DIRAC: u64 = 30
+priv const VECTOR: u64 = 31
+priv const BOX: u64 = 37
+
+@derive(Copy, Eq)
+priv enum RecordKind { Line, Char, Template, Pile, Matrix }
+
+priv struct MathRecord {
+    kind: RecordKind
+    /// Whether a line is only a place where there could be one.
+    is_missing: bool = false
+    selector: u64 = 0
+    variation: u64 = 0
+    columns: u64 = 0
+    face: u8 = 0
+    code: u32 = 0
+    marks: Vec<u8> = []
+    inside: Vec<MathRecord> = []
+}
+
+@derive(Copy)
+priv struct MathReader {
+    at: u64 = 0
+    is_new: bool
+    is_bytes: bool
+    left: u64 = MAX_MATH_RECORDS
+    /// The size of the text that comes, as the number of its record. 11 and 12 are for sub- and superscripts.
+    size: u64 = 10
+    /// How far the last record was moved down, in 32nds of a point.
+    down: i64 = 0
+    /// Whether something came that isn't understood. The picture of the equation is better then.
+    is_unsure: bool = false
+}
+
+/// The equation in the data of an object, as an element `m:oMath`. None when it is none, or has something in it that isn't known.
+///
+/// These can be the bytes of the object as a compound file, or those of its stream `Equation Native` or `Ole10Native`.
+pub fn equation_of(object: [u8]) -> Option<str> {
+    if office_files.is_compound(object) {
+        let streams = open_streams(object)?
+        let data = streams.read(object, NATIVE) ?? streams.read(object, OLDER_NATIVE)?
+        return equation_of_stream(data)
+    }
+    equation_of_stream(object)
+}
+
+const NATIVE: str = "Equation Native"
+const OLDER_NATIVE: str = "\x01Ole10Native"
+
+fn equation_of_stream(data: [u8]) -> Option<str> {
+    // A head with its own size, or only the size of what follows.
+    let start: u64 = if u16_at(data, 0) == .Some(28) && u16_at(data, 2) == .Some(0) { 28 } else { 4 }
+    let size = if start == 28 { u32_at(data, 8)? } else { u32_at(data, 0)? }
+    let b = part(data, start, size)
+    let version = u8_at(b, 0)?
+    if version != 2 && version != 3 && version != 5 { return .None }
+    let r = MathReader { at: 5, is_new: version == 5, is_bytes: version == 2 }
+    if r.is_new {
+        while u8_at(b, r.at)? != 0 { r.at += 1 }
+        r.at += 2
+    }
+    let records = r.list(b, 0)
+    if r.is_unsure { return .None }
+    let inside = row_of(records)
+    if !inside.contains("<m:t ") || inside.contains("\u{fdd0}") { return .None }
+    .Some("<m:oMath $MATH>$inside</m:oMath>")
+}
+
+fn MathReader.byte(mut r: MathReader, b: [u8]) -> u64 {
+    let .Some(value) = u8_at(b, r.at) else {
+        r.is_unsure = true
+        return 0
+    }
+    r.at += 1
+    value
+}
+
+fn MathReader.short(mut r: MathReader, b: [u8]) -> u64 { r.byte(b) | r.byte(b) << 8 }
+
+/// A number that has one byte, or three when the first is 255.
+fn MathReader.number(mut r: MathReader, b: [u8]) -> u64 {
+    let first = r.byte(b)
+    if first == 255 { r.short(b) } else { first }
+}
+
+fn MathReader.name(mut r: MathReader, b: [u8]) { while r.byte(b) != 0 && !r.is_unsure {} }
+
+/// The records up to the end of a list. The last list may have no end.
+priv fn MathReader.list(mut r: MathReader, b: [u8], depth: u64) -> Vec<MathRecord> {
+    let out: Vec<MathRecord> = []
+    // The lines of a script are small without being moved.
+    let size = std.mem.replace(mut r.size, 10)
+    // Where the last sign stands that somebody made a script of by hand: its place in `out`, and its template.
+    let script: Option<(u64, u64)> = .None
+    if depth > MAX_MATH_DEPTH { r.is_unsure = true }
+    while !r.is_unsure && r.at < b.len {
+        if r.left == 0 {
+            r.is_unsure = true
+            break
+        }
+        r.left -= 1
+        let tag = r.byte(b)
+        let kind = if r.is_new { tag } else { tag & 15 }
+        if kind == 0 { break }
+        let options: u64 = if !r.is_new { tag >> 4 } else if kind <= 6 { r.byte(b) } else { 0 }
+        r.down = 0
+        if kind <= 6 && options & 8 != 0 { r.nudge(b) }
+        match kind {
+            1 => {
+                if options & 4 != 0 { r.at += 2 }
+                if options & 2 != 0 { r.ruler(b) }
+                let is_missing = options & 1 != 0
+                out.push(MathRecord { kind: .Line, is_missing, inside: if is_missing { [] } else { r.list(b, depth + 1) } })
+            }
+            2 => {
+                let down = r.down
+                let one = r.character(b, options)
+                if r.size is 11 | 12 && (down <= -MOVED || down >= MOVED) {
+                    let selector = if down < 0 { ABOVE } else { BELOW }
+                    if script is .Some((place, kind_there)) {
+                        if place + 1 == out.len() && kind_there == selector {
+                            out[place].inside[0].inside.push(one)
+                            continue
+                        }
+                    }
+                    script = .Some((out.len(), selector))
+                    out.push(MathRecord { kind: .Template, selector, inside: [MathRecord { kind: .Line, inside: [one] }] })
+                } else { out.push(one) }
+            }
+            3 => {
+                let selector = r.byte(b)
+                let variation = r.byte(b)
+                if r.is_new && variation & 128 != 0 { variation = variation & 127 | r.byte(b) << 8 }
+                let _ = r.byte(b)
+                let (known, form) = if r.is_new { (selector, variation) } else { newer(selector, variation) }
+                out.push(MathRecord { kind: .Template, selector: known, variation: form, inside: r.list(b, depth + 1) })
+            }
+            4 => {
+                r.at += 2
+                if options & 2 != 0 { r.ruler(b) }
+                out.push(MathRecord { kind: .Pile, inside: r.list(b, depth + 1) })
+            }
+            5 => {
+                r.at += 3
+                let rows = r.byte(b)
+                let columns = r.byte(b)
+                // Two bits for each line between them, and around all.
+                r.at += rows / 4 + 1 + columns / 4 + 1
+                out.push(MathRecord { kind: .Matrix, columns, inside: r.list(b, depth + 1) })
+            }
+            6 => r.at += if r.is_new { 1 } else { 2 }
+            7 => {
+                r.at -= 1
+                r.ruler(b)
+            }
+            8 => {
+                if r.is_new {
+                    let _ = r.number(b)
+                    r.at += 1
+                } else {
+                    r.at += 2
+                    r.name(b)
+                }
+            }
+            9 => {
+                let first = r.byte(b)
+                r.at += match first { 100 => 3, 101 => 2, _ => 1 }
+                r.size = 9
+            }
+            10 | 11 | 12 | 13 | 14 => r.size = kind
+            15 => { let _ = r.number(b) }
+            16 => {
+                let bits = r.byte(b)
+                r.at += if bits & 1 != 0 { 8 } else { 6 }
+                if bits & 4 != 0 { r.name(b) }
+            }
+            17 => {
+                let _ = r.number(b)
+                r.name(b)
+            }
+            18 => {
+                r.at += 1
+                r.lengths(b)
+                r.lengths(b)
+                for _ in 0..r.byte(b) { if r.byte(b) != 0 { r.at += 1 } }
+            }
+            19 => r.name(b)
+            _ => if kind >= 100 {
+                let size = r.number(b)
+                r.at += size
+            } else { r.is_unsure = true }
+        }
+    }
+    r.size = size
+    out
+}
+
+/// How far something was moved by hand.
+fn MathReader.nudge(mut r: MathReader, b: [u8]) {
+    let across = r.byte(b)
+    let down = r.byte(b)
+    if across == 128 && down == 128 {
+        r.down = i16_at(b, r.at + 2) ?? 0
+        r.at += 4
+    } else { r.down = down.to_i64() - 128 }
+}
+
+/// Places of tabs, with the tag before them.
+fn MathReader.ruler(mut r: MathReader, b: [u8]) {
+    if r.byte(b) & 15 != 7 { r.is_unsure = true }
+    let stops = r.byte(b)
+    r.at += stops * 3
+}
+
+/// A list of lengths, whose digits have half a byte each. All of 1 is the end of one, and the list ends with a whole byte.
+fn MathReader.lengths(mut r: MathReader, b: [u8]) {
+    let left = r.byte(b)
+    let is_unit = true
+    while left > 0 && !r.is_unsure {
+        let two = r.byte(b)
+        for half in [two >> 4, two & 15] {
+            if left == 0 { break }
+            if is_unit { is_unit = false } else if half == 15 {
+                left -= 1
+                is_unit = true
+            }
+        }
+    }
+}
+
+fn MathReader.character(mut r: MathReader, b: [u8], options: u64) -> MathRecord {
+    let face = (r.byte(b) & 0x7f).to_u8()
+    let out = MathRecord { kind: .Char, face }
+    if r.is_new {
+        let has_code = options & 0x20 == 0
+        if has_code { out.code = r.short(b).to_u32() }
+        let place = if options & 4 != 0 { r.byte(b) } else if options & 0x10 != 0 { r.short(b) } else { 0 }
+        if !has_code { out.code = old_char(face, place) }
+    } else {
+        out.code = if r.is_bytes { old_char(face, r.byte(b)) } else { r.short(b).to_u32() }
+    }
+    if options & (if r.is_new { 1 } else { 2 }) != 0 {
+        while !r.is_unsure {
+            let tag = r.byte(b)
+            if tag == 0 { break }
+            if (if r.is_new { tag } else { tag & 15 }) != 6 {
+                r.is_unsure = true
+                break
+            }
+            let bits = if r.is_new { r.byte(b) } else { tag >> 4 }
+            if bits & 8 != 0 { r.nudge(b) }
+            let mark = r.byte(b).to_u8()
+            // More than some would be a file made to do harm.
+            if out.marks.len() < 8 { out.marks.push(mark) }
+            // The older versions have one byte more here.
+            if !r.is_new { r.at += 1 }
+        }
+    }
+    // The parts of brackets that grow are in the template too.
+    out.code = unicode_of(face, out.code) ?? if face == 22 { 0 } else { UNKNOWN }
+    out
+}
+
+/// A character that only has its place in a font. 0xffff when it isn't known.
+priv fn old_char(face: u8, place: u64) -> u32 {
+    if place > 255 { return 0xffff }
+    match face {
+        4 | 5 | 6 => doc_files.symbol_char("Symbol", place.to_u32())
+        11 => match place {
+            'K' => 0x2026
+            'L' => 0x22ef
+            'M' => 0x22ee
+            'N' => 0x22f0
+            'O' => 0x22f1
+            'h' => 0x210f
+            'l' => 0x2113
+            'm' => 0x2213
+            'o' => 0x2218
+            _ => 0xffff
+        }
+        24 => 0xef00 + place.to_u32()
+        _ => {
+            let text = code_pages.decode_page([place.to_u8()], 1252)
+            if text.is_empty() { 0xffff } else { std.text.decode_char(text, 0).c }
+        }
+    }
+}
+
+/// The character in Unicode. The program has some of its own, spaces for the most part. 0 is one that nobody sees.
+priv fn unicode_of(face: u8, code: u32) -> Option<u32> {
+    if code < 0x20 || (code >= 0xd800 && code < 0xe000) || code >= 0xfffe { return .None }
+    if face == 24 || (code >= 0xef00 && code < 0xef10) || (code >= 0xeb00 && code < 0xeb10) {
+        return .Some(match code & 15 {
+            0 | 1 => 0
+            2 => if code == 0x22 { 0x22 } else { 0x2009 }
+            4 => 0x2005
+            5 => 0x2003
+            _ => if code >= 0xeb00 && code < 0xeb10 { 0x20 } else { 0x200a }
+        })
+    }
+    if code < 0xe000 || code >= 0xf900 { return .Some(code) }
+    match code {
+        0xe083 => .Some('+')
+        0xe091 => .Some(0x302)
+        0xe096 => .Some(0x303)
+        0xe098 => .Some(0x311)
+        0xe421 => .Some(0x2a7e)
+        0xe425 => .Some(0x2a7d)
+        _ => {
+            if code >= 0xf020 && code < 0xf100 {
+                let known = doc_files.symbol_char("Symbol", code)
+                if known < 0xe000 || known >= 0xf900 { return .Some(known) }
+            }
+            .None
+        }
+    }
+}
+
+/// A template of the versions before 5, as one of version 5.
+priv fn newer(selector: u64, variation: u64) -> (u64, u64) {
+    let sum: u64 = 0x40
+    match selector {
+        0 | 1 | 2 | 3 | 4 | 5 => (selector, if variation == 0 { 3 } else { variation })
+        6 | 7 => (selector, 3)
+        8 => (INTERVAL, 0x22)
+        9 => (INTERVAL, 0x33)
+        10 => (INTERVAL, 0x23)
+        11 => (INTERVAL, 0x12)
+        12 => (INTERVAL, 0x30)
+        13 => (ROOT, variation)
+        14 => (FRACTION, variation)
+        15 => (match variation { 0 => ABOVE, 1 => BELOW, _ => BOTH }, 0)
+        16 => (UNDER_BAR, variation)
+        17 => (OVER_BAR, variation)
+        18 | 19 | 20 => (ARROW, (selector - 17) << 4 | (if variation == 0 { 4 } else { 8 }))
+        21 | 22 | 23 => (INTEGRAL, selector - 20 | (if variation > 2 { 4 } else { 0 }))
+        24 | 25 | 26 => (INTEGRAL, selector - 23 | sum | (if selector == 24 && variation == 2 || selector > 24 && variation == 1 { 4 } else { 0 }))
+        27 => (BRACE, 1)
+        28 => (BRACE, 0)
+        29 | 31 | 33 | 35 | 37 => (16 + (selector - 29) / 2, sum)
+        30 | 32 | 34 | 36 | 38 => (16 + (selector - 30) / 2, 0)
+        39 => (LIMIT, 0)
+        40 => (DIVISION, 1)
+        41 => (FRACTION, variation | 2)
+        42 => (21, 0)
+        43 => (LARGE_SUM, sum)
+        44 => (match variation { 0 => ABOVE, 1 => BELOW, _ => BOTH }, 1)
+        45 => (DIRAC, if variation == 0 { 3 } else { variation })
+        46 => (VECTOR, 4 | variation + 1)
+        47 => (VECTOR, variation + 1)
+        48 => (BOX, 0x1e)
+        _ => (99, 0)
+    }
+}
+
+
+// ---- Writing ----
+
+/// What the parts of a row become. Text stays apart until all is known: a power takes the letter before it.
+priv struct MathPiece { xml: str = "", text: str = "", face: u8 = 0 }
+
+priv fn row_of(records: [MathRecord]) -> str {
+    let pieces: Vec<MathPiece> = []
+    push_pieces(records, mut pieces)
+    let out = ""
+    let at: u64 = 0
+    while at < pieces.len() {
+        // The name of a function belongs to what it is of, so that there is some room between them.
+        if at + 1 < pieces.len() && is_function(pieces[at]) && !is_function(pieces[at + 1]) {
+            let of = pieces[at + 1].clone()
+            let end = if of.xml.is_empty() { argument_end(of.text) } else { 0 }
+            if end > 0 || !of.xml.is_empty() {
+                let rest = if of.xml.is_empty() { "${of.text[end..of.text.len()]}" } else { "" }
+                if of.xml.is_empty() { of.text = "${of.text[0..end]}" }
+                out.push("<m:func><m:fName>${math_text(pieces[at])}</m:fName><m:e>${math_text(of)}</m:e></m:func>")
+                if !rest.is_empty() { out.push(math_text(MathPiece { text: rest, face: of.face })) }
+                at += 2
+                continue
+            }
+        }
+        out.push(math_text(pieces[at]))
+        at += 1
+    }
+    out
+}
+
+/// How much of a text a function without brackets is of: letters and digits.
+priv fn argument_end(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let is_word = next.c >= '0' && next.c <= '9' || next.c | 0x20 >= 'a' && next.c | 0x20 <= 'z' || next.c >= 0x391 && next.c <= 0x3d6
+        if !is_word { break }
+        at += next.len
+    }
+    at
+}
+
+priv fn is_function(piece: MathPiece) -> bool {
+    if !piece.xml.is_empty() { return piece.face == 2 }
+    piece.face == 2 && piece.text is "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "sinh" | "cosh" | "tanh" | "coth" | "arcsin" | "arccos" | "arctan" | "log" | "ln" | "lg" | "exp" | "det" | "arg" | "dim" | "ker" | "deg" | "gcd"
+}
+
+priv fn math_text(piece: MathPiece) -> str {
+    if !piece.xml.is_empty() { return piece.xml.clone() }
+    if piece.text.is_empty() { return "" }
+    let look = match piece.face {
+        1 | 12 => "<m:rPr><m:nor/></m:rPr>"
+        2 | 5 => "<m:rPr><m:sty m:val=\"p\"/></m:rPr>"
+        7 => "<m:rPr><m:sty m:val=\"b\"/></m:rPr>"
+        _ => ""
+    }
+    "<m:r>$look<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr><m:t xml:space=\"preserve\">${office_files.escape(piece.text, .Word)}</m:t></m:r>"
+}
+
+/// The look that counts for a character: only letters are different.
+priv fn face_of(record: MathRecord) -> u8 { if record.face is 1 | 2 | 5 | 7 | 12 { record.face } else { 3 } }
+
+priv fn push_pieces(records: [MathRecord], mut out: Vec<MathPiece>) {
+    for i in 0..records.len {
+        let record: view MathRecord = records[i]
+        match record.kind {
+            .Char => push_char(record, mut out)
+            .Line => if records.len == 1 { push_pieces(record.inside, mut out) } else { push_xml(row_of(record.inside), mut out) }
+            .Pile => push_xml(pile(record), mut out)
+            .Matrix => push_xml(matrix(record), mut out)
+            .Template => {
+                if record.selector is 27 | 28 | 29 { push_scripts(record, mut out) } else { push_xml(template(record), mut out) }
+            }
+        }
+    }
+}
+
+priv fn push_xml(move xml: str, mut out: Vec<MathPiece>) { if !xml.is_empty() { out.push(MathPiece { xml }) } }
+
+priv fn push_char(record: MathRecord, mut out: Vec<MathPiece>) {
+    if record.code == 0 { return }
+    let text = std.text.from_scalar(record.code)
+    let face = face_of(record)
+    let around: Vec<u8> = []
+    for mark in record.marks {
+        match mark {
+            5 => text.push("\u{2032}")
+            6 => text.push("\u{2033}")
+            18 => text.push("\u{2034}")
+            7 => text = "\u{2035}$text"
+            10 => text.push("\u{338}")
+            16 => text.push("\u{335}")
+            25 => text.push("\u{323}")
+            26 => text.push("\u{324}")
+            27 => text.push("\u{20e8}")
+            30 => text.push("\u{330}")
+            31 => text.push("\u{32f}")
+            32 => text.push("\u{32e}")
+            _ => around.push(mark)
+        }
+    }
+    if around.is_empty() {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].xml.is_empty() && out[last].face == face {
+                out[last].text.push(text)
+                return
+            }
+        }
+        out.push(MathPiece { text, face })
+        return
+    }
+    let inside = math_text(MathPiece { text, face })
+    for mark in around { inside = marked(mark, inside) }
+    out.push(MathPiece { xml: inside })
+}
+
+/// A sign over, under or through something.
+priv fn marked(mark: u8, inside: str) -> str {
+    match mark {
+        2 => accent("\u{307}", inside)
+        3 => accent("\u{308}", inside)
+        4 => accent("\u{20db}", inside)
+        24 => accent("\u{20dc}", inside)
+        8 => accent("\u{303}", inside)
+        9 => accent("\u{302}", inside)
+        11 => accent("\u{20d7}", inside)
+        12 => accent("\u{20d6}", inside)
+        13 => accent("\u{20e1}", inside)
+        14 => accent("\u{20d1}", inside)
+        15 => accent("\u{20d0}", inside)
+        19 => accent("\u{311}", inside)
+        20 => accent("\u{306}", inside)
+        17 => bar(inside, "top")
+        29 => bar(inside, "bot")
+        21 => struck("<m:strikeBLTR m:val=\"1\"/><m:strikeTLBR m:val=\"1\"/>", inside)
+        22 => struck("<m:strikeBLTR m:val=\"1\"/>", inside)
+        23 => struck("<m:strikeTLBR m:val=\"1\"/>", inside)
+        33 => grouped("\u{2192}", "bot", inside)
+        34 => grouped("\u{2190}", "bot", inside)
+        35 => grouped("\u{2194}", "bot", inside)
+        36 => grouped("\u{21c0}", "bot", inside)
+        37 => grouped("\u{21bc}", "bot", inside)
+        _ => "$inside"
+    }
+}
+
+priv fn accent(sign: str, inside: str) -> str { "<m:acc><m:accPr><m:chr m:val=\"$sign\"/></m:accPr><m:e>$inside</m:e></m:acc>" }
+
+priv fn bar(inside: str, place: str) -> str { "<m:bar><m:barPr><m:pos m:val=\"$place\"/></m:barPr><m:e>$inside</m:e></m:bar>" }
+
+priv fn grouped(sign: str, place: str, inside: str) -> str {
+    let other = if place == "top" { "bot" } else { "top" }
+    "<m:groupChr><m:groupChrPr><m:chr m:val=\"$sign\"/><m:pos m:val=\"$place\"/><m:vertJc m:val=\"$other\"/></m:groupChrPr><m:e>$inside</m:e></m:groupChr>"
+}
+
+priv fn struck(lines: str, inside: str) -> str {
+    "<m:borderBox><m:borderBoxPr><m:hideTop m:val=\"1\"/><m:hideBot m:val=\"1\"/><m:hideLeft m:val=\"1\"/><m:hideRight m:val=\"1\"/>$lines</m:borderBoxPr><m:e>$inside</m:e></m:borderBox>"
+}
+
+/// The lines of a template in their order. A line that is missing is empty.
+priv fn slots(record: MathRecord) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..record.inside.len() {
+        let item: view MathRecord = record.inside[i]
+        match item.kind {
+            .Line => out.push(row_of(item.inside))
+            .Pile => out.push(pile(item))
+            .Matrix => out.push(matrix(item))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn slot(all: [str], at: u64) -> str { if at < all.len { "${all[at]}" } else { "" } }
+
+/// The sign of a large operator, which comes after its lines.
+priv fn sign_of(record: MathRecord) -> Option<u32> {
+    for i in 0..record.inside.len() { if record.inside[i].kind == .Char && record.inside[i].code != 0 { return .Some(record.inside[i].code) } }
+    .None
+}
+
+/// Takes what a script belongs to: the last letter or sign of the text, a whole number, or the last part.
+priv fn take_base(mut out: Vec<MathPiece>) -> MathPiece {
+    if out.is_empty() { return MathPiece {} }
+    let last = out.pop() catch { NotFound => return MathPiece {} }
+    if !last.xml.is_empty() || last.face is 1 | 2 | 12 { return last }
+    let start: u64 = 0
+    let digits: Option<u64> = .None
+    let at: u64 = 0
+    while at < last.text.len() {
+        let next = std.text.decode_char(last.text, at)
+        let is_digit = next.c >= '0' && next.c <= '9'
+        // Signs that are on the character before them stay there.
+        let is_mark = next.c >= 0x300 && next.c < 0x370 || next.c >= 0x20d0 && next.c < 0x2100 || next.c >= 0x2032 && next.c <= 0x2034
+        if !is_mark && !(is_digit && digits.is_some()) { start = at }
+        if is_digit { if digits.is_none() { digits = .Some(at) } } else { digits = .None }
+        at += next.len
+    }
+    let base = "${last.text[start..last.text.len()]}"
+    if start > 0 { out.push(MathPiece { text: "${last.text[0..start]}", face: last.face }) }
+    MathPiece { text: base, face: last.face }
+}
+
+priv fn push_scripts(record: MathRecord, mut out: Vec<MathPiece>) {
+    let lines = slots(record)
+    let below = slot(lines, 0)
+    let above = slot(lines, 1)
+    // Some have only the line that there is.
+    if record.selector == ABOVE && lines.len() == 1 {
+        above = "$below"
+        below = ""
+    }
+    if below.is_empty() && above.is_empty() { return }
+    if record.variation & 1 != 0 {
+        out.push(MathPiece { xml: "<m:sPre><m:sub>$below</m:sub><m:sup>$above</m:sup><m:e/></m:sPre>" })
+        return
+    }
+    let base = take_base(mut out)
+    let of = math_text(base)
+    let face = base.face
+    let xml = if above.is_empty() { "<m:sSub><m:e>$of</m:e><m:sub>$below</m:sub></m:sSub>" } else if below.is_empty() {
+        "<m:sSup><m:e>$of</m:e><m:sup>$above</m:sup></m:sSup>"
+    } else { "<m:sSubSup><m:e>$of</m:e><m:sub>$below</m:sub><m:sup>$above</m:sup></m:sSubSup>" }
+    out.push(MathPiece { xml, face: if is_function(base) { face } else { 0 } })
+}
+
+priv fn pile(record: MathRecord) -> str {
+    let lines = slots(record)
+    if lines.len() == 1 { return "${lines[0]}" }
+    let out = "<m:eqArr>"
+    for line in lines { out.push("<m:e>$line</m:e>") }
+    if lines.is_empty() { "" } else { "$out</m:eqArr>" }
+}
+
+priv fn matrix(record: MathRecord) -> str {
+    let cells = slots(record)
+    let columns = std.num.max(record.columns, 1)
+    if cells.is_empty() { return "" }
+    let out = "<m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val=\"${std.num.min(columns, 64)}\"/><m:mcJc m:val=\"center\"/></m:mcPr></m:mc></m:mcs></m:mPr>"
+    let at: u64 = 0
+    while at < cells.len() {
+        out.push("<m:mr>")
+        for i in at..std.num.min(at + columns, cells.len()) { out.push("<m:e>${cells[i]}</m:e>") }
+        out.push("</m:mr>")
+        at += columns
+    }
+    "$out</m:m>"
+}
+
+priv fn fenced(open: str, close: str, insides: Vec<str>) -> str {
+    let out = "<m:d><m:dPr><m:begChr m:val=\"$open\"/><m:sepChr m:val=\"|\"/><m:endChr m:val=\"$close\"/></m:dPr>"
+    for inside in insides { out.push("<m:e>$inside</m:e>") }
+    "$out</m:d>"
+}
+
+/// Something with a text above and below it.
+priv fn with_limits(of: str, below: str, above: str) -> str {
+    let out = "$of"
+    if !below.is_empty() { out = "<m:limLow><m:e>$out</m:e><m:lim>$below</m:lim></m:limLow>" }
+    if !above.is_empty() { out = "<m:limUpp><m:e>$out</m:e><m:lim>$above</m:lim></m:limUpp>" }
+    out
+}
+
+priv fn template(record: MathRecord) -> str {
+    let lines = slots(record)
+    let main = slot(lines, 0)
+    let v = record.variation
+    let selector = record.selector
+    if selector <= 8 {
+        let (open, close) = match selector {
+            0 => ("\u{27e8}", "\u{27e9}")
+            1 => ("(", ")")
+            2 => ("{", "}")
+            3 => ("[", "]")
+            4 => ("|", "|")
+            5 => ("\u{2016}", "\u{2016}")
+            6 => ("\u{230a}", "\u{230b}")
+            7 => ("\u{2308}", "\u{2309}")
+            _ => ("\u{27e6}", "\u{27e7}")
+        }
+        return fenced(if v & 1 != 0 { "$open" } else { "" }, if v & 2 != 0 { "$close" } else { "" }, [main])
+    }
+    if selector == INTERVAL {
+        let signs = ["(", ")", "[", "]"]
+        return fenced(signs[v & 3], signs[v >> 4 & 3], [main])
+    }
+    if selector >= INTEGRAL && selector <= LARGE_SUM { return large(record, lines) }
+    match selector {
+        10 => {
+            let of = slot(lines, 1)
+            if v & 1 != 0 && !of.is_empty() { "<m:rad><m:deg>$of</m:deg><m:e>$main</m:e></m:rad>" } else { "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>$main</m:e></m:rad>" }
+        }
+        11 => {
+            let kind = if v & 2 == 0 { "" } else if v & 4 != 0 { "<m:fPr><m:type m:val=\"lin\"/></m:fPr>" } else { "<m:fPr><m:type m:val=\"skw\"/></m:fPr>" }
+            "<m:f>$kind<m:num>$main</m:num><m:den>${slot(lines, 1)}</m:den></m:f>"
+        }
+        12 | 13 => {
+            let place = if selector == UNDER_BAR { "bot" } else { "top" }
+            let out = bar(main, place)
+            if v & 1 != 0 { bar(out, place) } else { out }
+        }
+        14 => {
+            let sides = v >> 4 & 3
+            let sign = if v & 1 != 0 { "\u{21c4}" } else if v & 2 != 0 { "\u{21cc}" } else { match sides { 1 => "\u{2190}", 2 => "\u{2192}", _ => "\u{2194}" } }
+            let below = slot(lines, 1)
+            if v & 12 == 8 && lines.len() == 1 {
+                below = "$main"
+                main = ""
+            }
+            with_limits(math_text(MathPiece { text: "$sign", face: 3 }), below, main)
+        }
+        23 => with_limits(main, slot(lines, 1), slot(lines, 2))
+        24 | 25 => {
+            let is_top = v & 1 != 0
+            let sign = if selector == BRACE { if is_top { "\u{23de}" } else { "\u{23df}" } } else if is_top { "\u{23b4}" } else { "\u{23b5}" }
+            let of = grouped(sign, if is_top { "top" } else { "bot" }, main)
+            if is_top { with_limits(of, "", slot(lines, 1)) } else { with_limits(of, slot(lines, 1), "") }
+        }
+        26 => with_limits(bar(fenced(")", "", [main]), "top"), "", slot(lines, 1))
+        30 => {
+            if v & 3 == 3 { fenced("\u{27e8}", "\u{27e9}", [main, slot(lines, 1)]) } else if v & 1 != 0 { fenced("\u{27e8}", "|", [main]) } else {
+                fenced("|", "\u{27e9}", [if main.is_empty() { slot(lines, 1) } else { main }])
+            }
+        }
+        31 => {
+            let sides = v & 3
+            if v & 4 != 0 { return grouped(match sides { 1 => "\u{2190}", 2 => "\u{2192}", _ => "\u{2194}" }, "bot", main) }
+            if v & 8 != 0 { return accent(if sides == 1 { "\u{20d0}" } else { "\u{20d1}" }, main) }
+            accent(match sides { 1 => "\u{20d6}", 2 => "\u{20d7}", _ => "\u{20e1}" }, main)
+        }
+        32 => accent("\u{303}", main)
+        33 => accent("\u{302}", main)
+        34 => grouped("\u{23dc}", "top", main)
+        35 => boxed(0x14, main)
+        36 => {
+            let marks = if v & 1 != 0 { "<m:strikeH m:val=\"1\"/>" } else { "${if v & 2 != 0 { "<m:strikeBLTR m:val=\"1\"/>" } else { "" }}${if v & 4 != 0 { "<m:strikeTLBR m:val=\"1\"/>" } else { "" }}" }
+            struck(marks, main)
+        }
+        37 => boxed(v, main)
+        _ => {
+            let out = ""
+            for line in lines { out.push(line) }
+            out
+        }
+    }
+}
+
+/// A box with the sides that these bits name.
+priv fn boxed(sides: u64, inside: str) -> str {
+    let hidden = ""
+    for (bit, name) in [(8u64, "hideTop"), (16, "hideBot"), (2, "hideLeft"), (4, "hideRight")] { if sides & bit == 0 { hidden.push("<m:$name m:val=\"1\"/>") } }
+    "<m:borderBox>${if hidden.is_empty() { "" } else { "<m:borderBoxPr>$hidden</m:borderBoxPr>" }}<m:e>$inside</m:e></m:borderBox>"
+}
+
+/// A sum, an integral or the like.
+priv fn large(record: MathRecord, lines: Vec<str>) -> str {
+    let v = record.variation
+    let sign = sign_of(record) ?? 0
+    if sign < 0x2100 || sign >= 0xe000 || record.selector == INTEGRAL {
+        sign = match record.selector {
+            15 => match v & 15 { 2 => 0x222c, 3 => 0x222d, 5 => 0x222e, 6 => 0x222f, 7 => 0x2230, 9 => 0x2232, 13 => 0x2233, _ => 0x222b }
+            16 | 22 => 0x2211
+            17 => 0x220f
+            18 => 0x2210
+            19 => 0x22c3
+            20 => 0x22c2
+            _ => 0x222b
+        }
+    }
+    // The signs for unions and the like in a text are small ones.
+    if sign == 0x222a { sign = 0x22c3 }
+    if sign == 0x2229 { sign = 0x22c2 }
+    let below = slot(lines, 1)
+    let above = slot(lines, 2)
+    let hides = "${if below.is_empty() { "<m:subHide m:val=\"1\"/>" } else { "" }}${if above.is_empty() { "<m:supHide m:val=\"1\"/>" } else { "" }}"
+    let place = if v & 0x40 != 0 { "undOvr" } else { "subSup" }
+    "<m:nary><m:naryPr><m:chr m:val=\"${std.text.from_scalar(sign)}\"/><m:limLoc m:val=\"$place\"/>$hides</m:naryPr><m:sub>$below</m:sub><m:sup>$above</m:sup><m:e>${slot(lines, 0)}</m:e></m:nary>"
+}

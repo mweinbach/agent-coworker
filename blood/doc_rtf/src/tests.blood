@@ -280,12 +280,45 @@ test "files of Apple's programs look as they do there" {
     }
 }
 
-test "equations show their text and a note says so" {
+/// An equation without the parts that are always the same.
+fn math_in(xml: str) -> str {
+    let from = xml.find("<m:oMath") catch { NotFound => return "none" }
+    let end = xml.find("</w:p>") catch { NotFound => return "none" }
+    let out = "${xml[from..end]}"
+    for (long, short) in [
+        ("<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr>", ""), (" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"", ""),
+        (" xml:space=\"preserve\"", ""), ("m:", ""),
+    ] { out = out.replace(long, short) }
+    out
+}
+
+test "equations stay equations" {
     provide { std.sys.Host } {
         let made = from_rust("equation")?
-        assert words(made.parts.body.xml) == "A x=ab end"
-        assert made.notes == ["Equations show as plain text."]
+        assert made.notes.is_empty()
+        let xml: view str = made.parts.body.xml
+        assert math_in(xml) == "<oMath><r><t>x=</t></r><f><fPr><type val=\"lin\"/></fPr><num><r><t>a</t></r></num><den><r><t>b</t></r></den></f></oMath><w:r><w:t> end</w:t></w:r>"
+        assert !xml.contains("blood-equation")
     }
+    let samples: Vec<(str, str)> = [
+        (r"{\msSup{\me{\mr\mscr0\msty3 x}}{\msup{\mr 2}}}", "<sSup><e><r><rPr><sty val=\"bi\"/></rPr><t>x</t></r></e><sup><r><t>2</t></r></sup></sSup>"),
+        (r"{\mnary{\mnaryPr{\mchr \u8721?}{\mlimLoc undOvr}{\mctrlPr\b}}{\msub{\mr i}}{\msup{\mr n}}{\me{\mr i&1}}}", "<nary><naryPr><chr val=\"\u{2211}\"/><limLoc val=\"undOvr\"/></naryPr><sub><r><t>i</t></r></sub><sup><r><t>n</t></r></sup><e><r><t>i&amp;1</t></r></e></nary>"),
+        (r"{\mm{\mmPr{\mmcs{\mmc{\mmcPr{\mcount 2}{\mmcJc center}}}}}{\mmr{\me{\mr a}}{\me{\mr b}}}{\mmr{\me{\mr c}}{\me{\mr d}}}}", "<m><mPr><mcs><mc><mcPr><count val=\"2\"/><mcJc val=\"center\"/></mcPr></mc></mcs></mPr><mr><e><r><t>a</t></r></e><e><r><t>b</t></r></e></mr><mr><e><r><t>c</t></r></e><e><r><t>d</t></r></e></mr></m>"),
+        // Places that are missing, text that is in none of them, and values that there aren't.
+        (r"{\mf{\mfPr{\mtype odd}}{\mden{\mr b}}over}", "<f><fPr></fPr><num></num><den><r><t>b</t></r><r><t>over</t></r></den></f>"),
+        (r"{\md{\me x}{\me y}}", "<d><e><r><t>x</t></r></e><e><r><t>y</t></r></e></d>"),
+    ]
+    for (rtf, wanted) in samples { assert math_in(body("{\\mmath{\\*\\moMath$rtf}}\\par")?) == "<oMath>$wanted</oMath>" }
+    assert math_in(body(r"{\mmath{\*\moMathPara{\moMathParaPr{\mjc left}}{\*\moMath{\mr x}}}}\par")?) == "<oMathPara><oMathParaPr><jc val=\"left\"/></oMathParaPr><oMath><r><t>x</t></r></oMath></oMathPara>"
+    // A font with the name of the sign, and a great many groups.
+    let odd = body("{\\f9 a}{\\mmath{\\*\\moMath ${std.text.repeat("{\\me ", 5000)}x${std.text.repeat("}", 5000)}}}\\par")?
+    assert odd.contains(">x<")
+}
+
+test "what was chosen in a form is shown" {
+    let form = r"{\field{\*\fldinst{FORMDROPDOWN}{\*\formfield{\fftype2\ffres2\ffdefres0{\*\ffname Color}{\*\ffl Red}{\*\ffl Green}{\*\ffl Blue}}}}{\fldrslt}}"
+    assert words(body("I like $form.\\par")?) == "I like Blue."
+    assert words(body("I like ${form.replace("ffres2", "ffres25")}.\\par")?) == "I like Red."
 }
 
 /// The version in Rust asks for this as Markdown, which comes with another package.
@@ -337,4 +370,92 @@ test "text that was moved is there once when the change is accepted" {
     assert new.len() == 2
     assert new[1].contains("w:author=\"Ada\"") && new[1].contains("moved </w:t></w:r></w:ins>")
     assert words(xml) == "a b moved c"
+}
+
+test "text in a cell that is one with its left one stays" {
+    let xml = body(r"\trowd\cellx1000\clmgf\cellx2000\clmrg\cellx3000\clmrg\cellx4000\cellx5000\pard\intbl a\cell b\cell\cell in the merged\cell c\cell\row\trowd\cellx1000\cellx5000\pard\intbl d\cell e\cell\row\pard after\par")?
+    assert words(xml).replace("\n\n", "\n") == "a\nb\nin the merged\nc\nd\ne\nafter"
+    // No text on its own is added to the cell, and the row has one cell for the three.
+    assert xml.split("</w:tr>")[0].split("<w:tc>").len() - 1 == 3
+    assert missing(xml, ["<w:tcW w:w=\"3000\" w:type=\"dxa\"/>"]) == ""
+    // The same in a table in a cell, with the words about the row after it.
+    let inner = body(r"\trowd\cellx4000\pard\intbl\itap2 one\nestcell two\nestcell{\*\nesttableprops\trowd\clmgf\cellx1000\clmrg\cellx2000\nestrow}\pard\intbl\itap1 out\cell\row\pard after\par")?
+    assert words(inner).replace("\n\n", "\n") == "one\ntwo\nout\nafter"
+    assert count(inner, "<w:tc>") == 2
+}
+
+/// The body of a file with the names of those who changed it.
+fn changed(text: str) -> str fails { doc_files.Error } { xml_of("{\\rtf1\\ansi{\\*\\revtbl{Unknown;}{Ann;}}$text")? }
+
+test "a row that was put in or deleted says so" {
+    let by_look = changed(r"\trowd\cellx2000\pard\intbl\revised\revauth1 new\cell\row\pard\plain after\par}")?
+    let by_cells = changed(r"\trowd\cldel\cldelauth1\cellx2000\cldel\cldelauth1\cellx4000\pard\intbl old\cell older\cell\row\pard after\par}")?
+    let by_one = changed(r"\trowd\cldel\cldelauth1\cellx2000\cellx4000\pard\intbl old\cell older\cell\row\pard after\par}")?
+    assert by_look.split("<w:trPr>")[1].split("</w:trPr>")[0].contains("<w:ins ")
+    assert by_cells.split("<w:trPr>")[1].split("</w:trPr>")[0].contains("<w:del ")
+    assert by_cells.contains("w:author=\"Ann\"")
+    assert !by_one.contains("<w:del ")
+}
+
+test "the room between cells stays" {
+    let xml = body(r"\trowd\trspdl20\trspdt20\trspdr20\trspdb20\trspdfl3\trspdft3\trspdfr3\trspdfb3\cellx2000\pard\intbl a\cell\row\pard after\par")?
+    assert xml.contains("<w:tblCellSpacing w:w=\"20\" w:type=\"dxa\"/>")
+    assert !body(r"\trowd\trspdl20\cellx2000\pard\intbl a\cell\row\pard after\par")?.contains("tblCellSpacing")
+}
+
+test "an old drawing keeps all of its parts" {
+    let xml = body(r"{\*\do\dobxpage\dobypage\dodhgt8192\dpgroup\dpcount3\dptxbx{\dptxbxtext\pard first\par}\dpx0\dpy0\dpxsize500\dpysize500\dptxbx{\dptxbxtext\pard second\par}\dpx600\dpy0\dpxsize500\dpysize500\dprect\dpx0\dpy600\dpxsize400\dpysize400\dpendgroup\dpx100\dpy100\dpxsize2000\dpysize2000}text\par")?
+    assert missing(xml, [">first<", ">second<", ">text<"]) == ""
+    assert count(xml, "<w:drawing>") == 3
+}
+
+test "a bitmap of a screen is a picture" {
+    // Two rows of two pixels with 24 bits each.
+    let whole = read(std.bytes.of_str(r"{\rtf1{\pict\wbitmap0\picw2\pich2\picwgoal300\pichgoal300\wbmbitspixel24\wbmplanes1\wbmwidthbytes6 ff000000ff000000ffffffff}text\par}"))?
+    assert whole.parts.body.xml.contains("<w:drawing>")
+    assert whole.notes.is_empty()
+    // One that is shorter than it says is left out, with a note.
+    let short = read(std.bytes.of_str(r"{\rtf1{\pict\wbitmap0\picw200\pich200\wbmbitspixel24\wbmplanes1\wbmwidthbytes600 ff00}text\par}"))?
+    assert !short.parts.body.xml.contains("<w:drawing>") && short.notes.len() == 1
+}
+
+test "two equations next to each other both stay" {
+    let xml = body(r"{\mmath{\*\moMath{\mr x}}}{\mmath{\*\moMath{\mr y}}}{\mmath{\*\moMath{\mr z}}}\par")?
+    assert count(xml, "</m:oMath>") == 3 && !xml.contains("blood-equation")
+}
+
+test "the author in Unicode is no text of the document" {
+    let made = read(std.bytes.of_str(r"{\rtf1{\info{\upr{\author D?r}{\*\ud\uc0{\author D\u246 r}}}}Text {\upr{o?}{\*\ud{o\u246 ?}}}\par}"))?.parts
+    assert words(made.body.xml) == "Text o\u{f6}"
+    assert made.properties.author == "D\u{f6}r"
+}
+
+test "a star counts only at the start of a group" {
+    assert words(body(r"{\f0 a\*\cs7\cf0 b}{\*\unknown c}{ \*\unknown d}\par")?) == "ab d"
+}
+
+test "nothing is behind the end of a file" {
+    let xml = read(std.bytes.of_str("{\\rtf1 Text\\par}\u{0}\u{1}DM|x"))?.parts.body.xml
+    assert words(xml) == "Text"
+    // An end too many in the middle is a mistake, and what follows isn't lost.
+    assert words(read(std.bytes.of_str(r"{\rtf1 {One}}\par Two\par}"))?.parts.body.xml) == "One\nTwo"
+}
+
+test "equations of the old editor are equations of Word" {
+    // The name of the program, and x+2 as it writes that.
+    let data = "01050000020000000c0000004571756174696f6e2e3300000000000000000000310000001c00000002000000150000000000000000000000000000000000000003010103000a010283780002862b00028832000000"
+    let object = "{\\object\\objemb{\\*\\objclass Equation.3}{\\*\\objdata $data}{\\result {\\pict\\wmetafile8 0100}shown before}}"
+    let made = read(std.bytes.of_str("{\\rtf1 Force $object after\\par}"))?
+    assert made.notes.is_empty()
+    assert missing(made.parts.body.xml, ["Force ", ">x+2</m:t></m:r></m:oMath>", " after"]) == "" && !made.parts.body.xml.contains("shown before")
+    // Another object still shows its picture, and so does an equation that is cut off.
+    for wrong in ["${data[0..80]}", "", "01"] {
+        let other = read(std.bytes.of_str("{\\rtf1 {\\object\\objemb{\\*\\objdata $wrong}{\\result shown before}}\\par}"))?
+        assert words(other.parts.body.xml) == "shown before" && other.notes == ["Embedded objects show as pictures."]
+    }
+}
+
+test "small text over other text says how it is spoken" {
+    let xml = body(r"{\field{\*\fldinst{EQ \\* jc2 \\* \'22Font:MS Mincho\'22 \\* hps10 \\o\\ad(\\s\\up 9(over),under)}}{\fldrslt }} text\par")?
+    assert missing(xml, ["<w:ruby>", ">over</w:t></w:r></w:rt>", ">under</w:t></w:r></w:rubyBase></w:ruby></w:r>", " text"]) == "" && !xml.contains("EQ ")
 }

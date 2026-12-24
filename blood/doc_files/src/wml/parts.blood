@@ -59,8 +59,19 @@ pub struct Style {
     pub next: Option<str> = .None
     /// The style for what names none.
     pub is_default: bool = false
+    /// Can't be used where [[doc_files.Protection.limits_formatting]] is in force.
+    pub is_locked: bool = false
     pub para: Para = Para {}
     pub chars: Chars = Chars {}
+}
+
+/// Which of the styles that are built into Word are locked. It counts for those that the document doesn't have yet.
+pub struct LatentStyles {
+    pub are_locked: bool,
+    /// How many there are.
+    pub count: u64,
+    /// The names of those for which it is the other way around.
+    pub others: Vec<str> = []
 }
 
 /// Comments count from 0 in their order.
@@ -93,6 +104,7 @@ pub struct Parts {
     /// The formatting of text that nothing says more about.
     pub chars: Chars = Chars {}
     pub styles: Vec<Style> = []
+    pub latent_styles: Option<LatentStyles> = .None
     pub lists: Vec<List> = []
     pub list_uses: Vec<ListUse> = []
     pub bands: Vec<Band> = []
@@ -293,6 +305,12 @@ priv fn with_open_sections(text: str, open: Vec<u64>) -> str {
 
 fn Parts.styles_part(p: Parts) -> str {
     let out = "$HEAD<w:styles $NAMESPACES><w:docDefaults><w:rPrDefault><w:rPr>${p.chars.xml()}</w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>"
+    if p.latent_styles is .Some(latent) {
+        let (usual, other) = if latent.are_locked { ("1", "0") } else { ("0", "1") }
+        out.push("<w:latentStyles w:defLockedState=\"$usual\" w:count=\"${latent.count}\">")
+        for name in latent.others { out.push("<w:lsdException w:name=\"${escaped(name)}\" w:locked=\"$other\"/>") }
+        out.push("</w:latentStyles>")
+    }
     for s in p.styles {
         out.push(if s.kind == .Paragraph { "<w:style w:type=\"paragraph\"" } else { "<w:style w:type=\"character\"" })
         if s.is_default { out.push(" w:default=\"1\"") }
@@ -302,6 +320,7 @@ fn Parts.styles_part(p: Parts) -> str {
         text_value(mut out, "basedOn", s.based_on)
         text_value(mut out, "next", s.next)
         out.push("<w:qFormat/>")
+        if s.is_locked { out.push("<w:locked/>") }
         if s.kind == .Paragraph { out.push("<w:pPr>${s.para.xml()}</w:pPr>") }
         out.push("<w:rPr>${s.chars.xml()}</w:rPr></w:style>")
     }

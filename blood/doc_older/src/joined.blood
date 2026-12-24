@@ -1,0 +1,91 @@
+/// Cells that are one with the cell to their left. What is in them belongs to that cell, but Word empties them when it joins cells,
+/// so only other programs write text there.
+///
+/// Which cells of a row are joined is said after the row, and text can't go into a cell that is done. So such cells are noted, and if
+/// there are any, the file is read once more, with the cell to their left left open.
+namespace doc_older
+
+/// What is taken from a file.
+@derive(Copy, Eq)
+enum Scope {
+    All
+    /// As the version in Rust does, for comparisons: text in joined cells gets lost, content controls have `<` and `>` around them,
+    /// pictures in the text that can't be read aren't mentioned, and neither is text of boxes in headers that no shape holds.
+    LikeRust
+}
+
+/// Cells by the place of the mark at their end.
+struct Joined {
+    /// Those whose text goes to their left.
+    cells: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// Those that take the text of the next one.
+    open: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+@derive(Copy)
+struct OpenCell { mark: u64, has_text: bool }
+
+/// The cells so far of a row that isn't done.
+struct OpenRow {
+    cells: Vec<OpenCell> = []
+    /// What [[Walker.shown]] was when the last cell ended.
+    from: u64 = 0
+}
+
+/// Ends a cell, unless the next one is part of it.
+fn Walker.end_cell(mut w: Walker, mut story: doc_files.wml.Story, depth: u64, mark: u64) {
+    let row = w.rows.remove(depth) ?? OpenRow {}
+    row.cells.push(OpenCell { mark, has_text: w.shown > row.from })
+    row.from = w.shown
+    w.rows.insert(depth, row)
+    if !w.joined.open.contains(mark) { story.end_cell(depth) }
+}
+
+/// Whether the paragraph that ends a joined cell has nothing in it. Then it would only be an empty line in the cell to its left.
+fn Walker.is_empty_end(w: Walker, story: doc_files.wml.Story, depth: u64, mark: u64) -> bool {
+    if !w.joined.cells.contains(mark) || story.has_text() { return false }
+    if w.rows.get_view(depth) is .Some(row) { w.shown == row.from } else { false }
+}
+
+/// Notes which cells of a row have text that would be lost, and makes cells one that were read as one.
+fn Walker.join_cells(mut w: Walker, depth: u64, mut row: doc_files.wml.Row) {
+    let known = w.rows.remove(depth) ?? OpenRow {}
+    let count = std.num.min(row.cells.len(), known.cells.len())
+    let is_known = false
+    for i in 1..count { if w.joined.cells.contains(known.cells[i].mark) { is_known = true } }
+    if is_known {
+        let cells: Vec<doc_files.wml.Cell> = []
+        for i in 0..row.cells.len() {
+            let is_joined = i > 0 && i < count && w.joined.cells.contains(known.cells[i].mark)
+            if !is_joined {
+                cells.push(row.cells[i].clone())
+                continue
+            }
+            let last = cells.len() - 1
+            cells[last].width = std.i64.saturating_add(cells[last].width, row.cells[i].width)
+            cells[last].borders.right = row.cells[i].borders.right.clone()
+        }
+        row.cells = move cells
+        return
+    }
+    // The first cell after the last one that is noted or not joined.
+    let from: u64 = 1
+    for i in 1..count {
+        if !row.cells[i].is_merged_left {
+            from = i + 1
+        } else if known.cells[i].has_text {
+            // Those between are read as part of it too.
+            for k in from..=i {
+                w.found.cells.insert(known.cells[k].mark)
+                w.found.open.insert(known.cells[k - 1].mark)
+            }
+            from = i + 1
+        }
+    }
+}
+
+/// Whether something in a stretch of text shows.
+fn has_content(units: [u16]) -> bool {
+    for unit in units { if unit > 32 || unit == 1 || unit == 2 || unit == 8 { return true } }
+    false
+}

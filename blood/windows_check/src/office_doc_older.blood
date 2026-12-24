@@ -8,5 +8,6 @@ fn check_doc_older() {
 priv fn check_older_document(bytes: [u8]) fails { doc_files.Error } {
     if !doc_older.is_doc(bytes) { return }
     let made = doc_older.read(bytes)?
+    let _ = (doc_older.equation_of(bytes), doc_older.ruby_of("", doc_files.wml.Chars {}, false), doc_older.restrictions(bytes)?.notes.len())
     let _ = (made.notes.len(), made.parts.build()?, doc_older.plain_text(bytes)?)
 }

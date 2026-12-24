@@ -38,7 +38,10 @@ struct Text {
 }
 
 fn read_text(file: File) -> Text fails { doc_files.Error } {
-    let t = Text { units: [], pieces: [], paras: read_formats(file, PARA_FORMATS), chars: read_formats(file, CHAR_FORMATS), shared: [] }
+    let formats = if file.formats is .Some(known) { KnownFormats { paras: known.paras.clone(), chars: known.chars.clone() } } else {
+        KnownFormats { paras: read_formats(file, PARA_FORMATS), chars: read_formats(file, CHAR_FORMATS) }
+    }
+    let t = Text { units: [], pieces: [], paras: std.mem.take(mut formats.paras), chars: std.mem.take(mut formats.chars), shared: [] }
     t.read_pieces(file)?
     for i in 0..t.pieces.len() {
         // A piece outside the file reads as nothing, but keeps its place.

@@ -1,0 +1,200 @@
+/// Fields, tables of contents, and marks for an index.
+namespace doc_odt
+
+fn Reader.is_field(r: Reader, node: Node, kind: str) -> bool {
+    match kind {
+        "page-number" | "page-count" | "sequence" | "bookmark-ref" | "reference-ref" | "word-count" | "character-count" => true
+        "date" | "time" | "title" | "subject" | "keywords" | "file-name" => !r.files.attr_is(node, "fixed", "true")
+        _ => false
+    }
+}
+
+/// The code of a field, or none when only what it shows is known.
+fn Reader.field_code(mut r: Reader, node: Node, kind: str) -> Option<str> {
+    match kind {
+        "page-number" => {
+            let page = r.files.attr(node, "select-page") ?? ""
+            if page == "previous" || page == "next" { .None } else { .Some(" PAGE ") }
+        }
+        "page-count" => .Some(" NUMPAGES ")
+        "word-count" => .Some(" NUMWORDS ")
+        "character-count" => .Some(" NUMCHARS ")
+        // The new document has these too, so they still show the same when Word works them out again.
+        "title" => .Some(" TITLE ")
+        "subject" => .Some(" SUBJECT ")
+        "keywords" => .Some(" KEYWORDS ")
+        "file-name" => match r.files.attr(node, "display") ?? "full" {
+            "full" => .Some(" FILENAME \\p ")
+            "name-and-extension" => .Some(" FILENAME ")
+            _ => .None
+        }
+        "date" | "time" => {
+            // One that is some days off has no words in Word.
+            if (r.files.attr(node, "date-adjust") ?? (r.files.attr(node, "time-adjust") ?? "")).is_empty() {
+                let picture = r.date_picture(r.files.attr(node, "data-style-name") ?? "")
+                let code = if kind == "date" { "DATE" } else { "TIME" }
+                .Some(if picture.is_empty() { " $code " } else { " $code \\@ \"$picture\" " })
+            } else {
+                .None
+            }
+        }
+        "sequence" => .Some(" SEQ ${without_spaces(r.files.attr(node, "name") ?? "")} ")
+        _ => {
+            let name = r.files.attr(node, "ref-name")?
+            let code = if r.files.attr_is(node, "reference-format", "page") { "PAGEREF" } else { "REF" }
+            .Some(" $code ${bookmark_name(name)} \\h ")
+        }
+    }
+}
+
+/// How a date is written, in Word's letters. Nothing for a style that isn't there.
+priv fn Reader.date_picture(mut r: Reader, name: str) -> str {
+    if name.is_empty() { return "" }
+    let style: Option<Node> = .None
+    for file in 0..std.num.min(r.files.trees.len(), 2) {
+        for group in ["automatic-styles", "styles"] {
+            let .Some(holder) = r.files.child(r.files.root(file), group) else { continue }
+            let at = r.files.first(holder)
+            while at is .Some(node) {
+                if !r.step(node) || style.is_some() { break }
+                at = r.files.next(node)
+                let kind = r.files.name(node)
+                if (kind == "date-style" || kind == "time-style") && r.files.attr_is(node, "name", name) { style = .Some(node) }
+            }
+        }
+    }
+    let .Some(found) = style else { return "" }
+    let has_half_days = r.files.child(found, "am-pm").is_some()
+    let out = ""
+    let at = r.files.first(found)
+    while at is .Some(part) {
+        if !r.step(part) || out.len() > 200 { break }
+        at = r.files.next(part)
+        let is_long = r.files.attr_is(part, "style", "long")
+        match r.files.name(part) {
+            "day" => out.push(if is_long { "dd" } else { "d" })
+            "month" => {
+                let is_word = r.files.attr_is(part, "textual", "true")
+                out.push(if is_word { if is_long { "MMMM" } else { "MMM" } } else if is_long { "MM" } else { "M" })
+            }
+            "year" => out.push(if is_long { "yyyy" } else { "yy" })
+            "day-of-week" => out.push(if is_long { "dddd" } else { "ddd" })
+            "hours" => {
+                let letter = if has_half_days { "h" } else { "H" }
+                out.push(if is_long { "$letter$letter" } else { letter })
+            }
+            "minutes" => out.push(if is_long { "mm" } else { "m" })
+            "seconds" => out.push(if is_long { "ss" } else { "s" })
+            "am-pm" => out.push("am/pm")
+            "text" => {
+                // Letters in the text would be parts of the date.
+                let text = r.files.text_of(part).replace("\"", "").replace("'", "").replace("\\", "")
+                let has_letters = false
+                for c in text.chars() {
+                    let char: std.text.Char = c
+                    if std.text.is_alphanumeric(char) { has_letters = true }
+                }
+                if has_letters { out.push("'$text'") } else { out.push(text) }
+            }
+            _ => return ""
+        }
+    }
+    out.trim().clone()
+}
+
+/// Goes through a table of contents, an index or a list of pictures. It is a field in Word, so that it can be made anew there.
+fn Reader.index(mut r: Reader, node: Node, kind: str, nesting: u64) {
+    let source = r.files.child(node, "$kind-source")
+    let code = match kind {
+        "table-of-content" => {
+            let levels: u64 = 9
+            if source is .Some(s) { levels = std.num.clamp(whole(r.files.attr(s, "outline-level") ?? "", 255) ?? 9, 1, 9) }
+            " TOC \\o \"1-$levels\" \\h \\z "
+        }
+        "illustration-index" | "table-index" => {
+            let name = if source is .Some(s) { without_spaces(r.files.attr(s, "caption-sequence-name") ?? "") } else { "" }
+            if name.is_empty() { "" } else { " TOC \\h \\z \\c \"${name.replace("\"", "")}\" " }
+        }
+        "alphabetical-index" => " INDEX \\c \"1\" "
+        _ => ""
+    }
+    let .Some(body) = r.files.child(node, "index-body") else { return }
+    let first: Option<Node> = .None
+    let last: Option<Node> = .None
+    let at = r.files.first(body)
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        if r.files.name(part) != "p" { continue }
+        if first.is_none() { first = .Some(part) }
+        last = .Some(part)
+    }
+    // Fields don't begin in one text and end in another.
+    let is_field = !code.is_empty() && first.is_some() && r.closing.is_none() && r.depth == 0
+    at = r.files.first(body)
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        if is_field && first == .Some(part) {
+            r.opening = .Some(code.clone())
+            r.closing = last
+        }
+        r.block(part, nesting + 1)
+    }
+}
+
+/// The text between the marks around a word for the index.
+priv fn Reader.marked_text(mut r: Reader, start: Node, end: str) -> str {
+    let id = r.files.attr(start, "id") ?? ""
+    let out = ""
+    let at = r.files.trees[start.file].next(start.id)
+    while at is .Some(place) {
+        let node = Node { file: start.file, id: place }
+        if !r.step(node) || out.len() > 1000 { break }
+        at = r.files.trees[start.file].next(place)
+        if r.files.trees[start.file].is_text(place) { out.push(r.files.trees[start.file].plain(place)) } else if r.files.trees[start.file].is_element(place) {
+            if r.files.name(node) == end && (r.files.attr(node, "id") ?? "") == id { return out }
+            out.push(r.files.text_of(node))
+        }
+    }
+    // The end is in another paragraph, and nobody can say how much was meant.
+    ""
+}
+
+/// A word that the index has. It is a field that nobody sees.
+fn Reader.index_mark(mut r: Reader, node: Node, kind: str, here: u64) {
+    let word = r.files.attr(node, "string-value") ?? ""
+    if kind == "alphabetical-index-mark-start" { word = r.marked_text(node, "alphabetical-index-mark-end") }
+    let entry: Vec<str> = []
+    for part in [r.files.attr(node, "key1") ?? "", r.files.attr(node, "key2") ?? "", word.trim().clone()] {
+        // A colon stands between the levels.
+        if !part.is_empty() { entry.push(part.replace("\\", "").replace("\"", "\u{201d}").replace(":", "\\:")) }
+    }
+    if word.trim().is_empty() { return }
+    let was_after_space = r.is_after_space
+    r.begin_field(" XE \"${std.text.join(entry, ":")}\" ", here)
+    r.end_field(here)
+    r.is_after_space = was_after_space
+}
+
+/// Small text over other text, which says how that is spoken.
+fn Reader.ruby(mut r: Reader, node: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    let .Some(base) = r.files.child(node, "ruby-base") else { return }
+    let over = (r.files.text_in(node, "ruby-text") ?? "").trim().clone()
+    let under = r.files.text_of(base).trim().clone()
+    if over.is_empty() || under.is_empty() {
+        r.inline(base, here, para, nesting + 1)
+        return
+    }
+    let size = r.heres[here].chars.size ?? 24
+    let chars = r.heres[here].chars.clone()
+    let look = r.styles.beyond(chars, r.heres[here].run, r.heres[here].para).xml()
+    let t = if r.change.deleted.is_some() { "delText" } else { "t" }
+    chars.size = .Some(std.num.max(size / 2, 2))
+    let small = r.styles.beyond(chars, r.heres[here].run, r.heres[here].para).xml()
+    let raise = std.num.max(size - 2, 2)
+    let props = "<w:rubyPr><w:rubyAlign w:val=\"distributeSpace\"/><w:hps w:val=\"${std.num.max(size / 2, 2)}\"/><w:hpsRaise w:val=\"$raise\"/><w:hpsBaseText w:val=\"$size\"/><w:lid w:val=\"ja-JP\"/></w:rubyPr>"
+    let top = "<w:rt><w:r><w:rPr>$small</w:rPr><w:$t>${office_files.escape(over, .Word)}</w:$t></w:r></w:rt>"
+    let bottom = "<w:rubyBase><w:r><w:rPr>$look</w:rPr><w:$t>${office_files.escape(under, .Word)}</w:$t></w:r></w:rubyBase>"
+    r.put("<w:r><w:ruby>$props$top$bottom</w:ruby></w:r>")
+}

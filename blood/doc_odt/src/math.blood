@@ -1,0 +1,325 @@
+/// Equations, which are documents in MathML inside of the file. They become Word's own.
+namespace doc_odt
+
+priv const MATH: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+/// Parts of an equation inside of each other.
+priv const MAX_DEPTH: u64 = 60
+/// The bytes of one equation. Each part is written again for all that it is in.
+priv const MAX_EQUATION: u64 = 4194304
+/// Signs that go over what follows them, such as sums.
+priv const LARGE: str = "\u{2211}\u{220f}\u{2210}\u{222b}\u{222c}\u{222d}\u{222e}\u{222f}\u{2230}\u{22c0}\u{22c1}\u{22c2}\u{22c3}\u{2a01}\u{2a02}\u{2a00}\u{2a04}\u{2a06}"
+priv const OPENING: str = "([{|\u{2016}\u{27e8}\u{2329}\u{2308}\u{230a}\u{27e6}"
+priv const CLOSING: str = ")]}|\u{2016}\u{27e9}\u{232a}\u{2309}\u{230b}\u{27e7}"
+/// What a sum doesn't go over any more.
+priv const ENDS_SUM: str = "=<>\u{2264}\u{2265}\u{2260}\u{2248}\u{2261}\u{221d}\u{2192}\u{21d2}\u{21d4}+-\u{2212}\u{b1}\u{2213},;"
+
+/// The equation in an element `math`. None when there is nothing in it.
+fn Reader.equation(mut r: Reader, node: Node) -> Option<str> {
+    let left = MAX_EQUATION
+    let inside = r.math_row(node, 0, mut left)
+    if !inside.contains("<m:t ") && !inside.contains("<m:chr ") { return .None }
+    .Some("<m:oMath $MATH>$inside</m:oMath>")
+}
+
+/// The parts of an element, one after the other.
+fn Reader.math_row(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+    let parts = r.math_parts(node)
+    if parts.is_empty() {
+        // Some programs put the text right into the row.
+        let text = r.files.text_of(node)
+        return if text.trim().is_empty() || r.files.first(node).is_some() { "" } else { math_run(text.trim(), "") }
+    }
+    r.math_list(parts, depth, mut left)
+}
+
+fn Reader.math_parts(mut r: Reader, node: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let at = r.files.first(node)
+    while at is .Some(part) {
+        if !r.step(part) { break }
+        at = r.files.next(part)
+        let name = r.files.name(part)
+        if name != "annotation" && name != "annotation-xml" { out.push(part) }
+    }
+    out
+}
+
+fn Reader.math_list(mut r: Reader, parts: Vec<Node>, depth: u64, mut left: u64) -> str {
+    let first: u64 = 0
+    let end = parts.len()
+    let open = r.bracket_at(parts, 0, OPENING)
+    let close: Option<str> = if end > 1 { r.bracket_at(parts, end - 1, CLOSING) } else { .None }
+    // Brackets around everything grow with it. Those of `(a)(b)` don't belong together.
+    let is_fenced = open.is_some() && close.is_some() && r.is_one_pair(parts, open ?? "", close ?? "")
+    if is_fenced {
+        first = 1
+        end -= 1
+    }
+    let out = ""
+    let at = first
+    while at < end {
+        let next = at + 1
+        let large = r.large_sign(parts[at], depth, mut left)
+        if large is .Some(head) {
+            // It goes over what is behind it.
+            if depth < MAX_DEPTH { while next < end && !r.ends_sum(parts[next], next == at + 1) { next += 1 } }
+            let over = r.math_list(parts.slice(at + 1, next), depth + 1, mut left)
+            out.push("$head<m:e>$over</m:e></m:nary>")
+        } else {
+            out.push(r.math_part(parts[at], depth, mut left))
+        }
+        at = next
+    }
+    if is_fenced { fence(open ?? "", close ?? "", "", [out]) } else { out }
+}
+
+/// The text of a sign that is one of these.
+fn Reader.bracket_at(r: Reader, parts: Vec<Node>, at: u64, of: str) -> Option<str> {
+    if at >= parts.len() { return .None }
+    if r.files.name(parts[at]) != "mo" { return .None }
+    let text = r.files.text_of(parts[at]).trim().clone()
+    // LibreOffice writes brackets that aren't seen as nothing.
+    if text.is_empty() { return if r.files.attr_is(parts[at], "fence", "true") { .Some("") } else { .None } }
+    if is_one_sign(text) && of.contains(text) { .Some(text) } else { .None }
+}
+
+/// Whether the first bracket of these belongs to the last one.
+fn Reader.is_one_pair(r: Reader, parts: Vec<Node>, open: str, close: str) -> bool {
+    if open.is_empty() && close.is_empty() { return false }
+    let depth: i64 = 0
+    for i in 0..parts.len() - 1 {
+        if r.files.name(parts[i]) != "mo" { continue }
+        let text = r.files.text_of(parts[i]).trim().clone()
+        if text == open && (open != close || i == 0) { depth += 1 } else if text == close { depth -= 1 }
+        if depth == 0 { return false }
+    }
+    true
+}
+
+priv fn fence(open: str, close: str, between: str, insides: Vec<str>) -> str {
+    let out = "<m:d><m:dPr>${value("begChr", open)}"
+    if !between.is_empty() { out.push(value("sepChr", between)) }
+    out.push("${value("endChr", close)}</m:dPr>")
+    for one in insides { out.push("<m:e>$one</m:e>") }
+    out.push("</m:d>")
+    out
+}
+
+priv fn value(tag: str, given: str) -> str { "<m:$tag m:val=\"${office_files.escape_attribute(given, .Word)}\"/>" }
+
+fn Reader.ends_sum(r: Reader, node: Node, is_first: bool) -> bool {
+    if is_first || r.files.name(node) != "mo" { return false }
+    let text = r.files.text_of(node).trim().clone()
+    is_one_sign(text) && ENDS_SUM.contains(text)
+}
+
+/// A sum, a product or an integral with what is above and below it, up to the part that it goes over.
+fn Reader.large_sign(mut r: Reader, node: Node, depth: u64, mut left: u64) -> Option<str> {
+    let kind = r.files.name(node).to_owned()
+    let (has_sub, has_sup): (bool, bool) = match kind {
+        "mo" => (false, false)
+        "munder" | "msub" => (true, false)
+        "mover" | "msup" => (false, true)
+        "munderover" | "msubsup" => (true, true)
+        _ => return .None
+    }
+    let parts: Vec<Node> = if kind == "mo" { [node] } else { r.math_parts(node) }
+    if parts.is_empty() || parts.len() != 1 + (if has_sub { 1u64 } else { 0 }) + (if has_sup { 1u64 } else { 0 }) { return .None }
+    if r.files.name(parts[0]) != "mo" { return .None }
+    let sign = r.files.text_of(parts[0]).trim().clone()
+    if !is_one_sign(sign) || !LARGE.contains(sign) { return .None }
+    let place = if kind.starts_with("ms") || kind == "mo" { "subSup" } else { "undOvr" }
+    let out = "<m:nary><m:naryPr>${value("chr", sign)}${value("limLoc", place)}"
+    if !has_sub { out.push(value("subHide", "1")) }
+    if !has_sup { out.push(value("supHide", "1")) }
+    let sub = if has_sub { r.math_part(parts[1], depth + 1, mut left) } else { "" }
+    let sup = if has_sup { r.math_part(parts[parts.len() - 1], depth + 1, mut left) } else { "" }
+    out.push("</m:naryPr><m:sub>$sub</m:sub><m:sup>$sup</m:sup>")
+    .Some(out)
+}
+
+/// One part of an equation. Text that is too deep, or in something unknown, is still there.
+fn Reader.math_part(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+    if r.is_full { return "" }
+    let out = r.math_inside(node, depth, mut left)
+    if out.len() > left {
+        r.is_full = true
+        return ""
+    }
+    left -= out.len()
+    out
+}
+
+fn Reader.math_inside(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+    let kind = r.files.name(node).to_owned()
+    if depth >= MAX_DEPTH { return math_run(r.files.text_of(node), "") }
+    match kind {
+        "mi" => {
+            let text = r.files.text_of(node).trim().clone()
+            // One letter is slanted, and a name such as `sin` isn't.
+            let usual = if is_one_sign(text) { "italic" } else { "normal" }
+            return math_run(text, math_style(r.files.attr(node, "mathvariant") ?? (r.files.attr(node, "fontstyle") ?? usual)))
+        }
+        "mn" | "mo" => return math_run(r.files.text_of(node).trim(), math_style(r.files.attr(node, "mathvariant") ?? ""))
+        "mtext" | "ms" => return math_run(r.files.text_of(node), "<m:nor/>")
+        "mspace" => return if r.files.attr(node, "width").is_some() { math_run(" ", "") } else { "" }
+        "mtable" => return r.math_table(node, depth, mut left)
+        "mfenced" => {
+            let insides: Vec<str> = []
+            for part in r.math_parts(node) { insides.push(r.math_part(part, depth + 1, mut left)) }
+            let between = (r.files.attr(node, "separators") ?? ",").trim().clone()
+            let first = if between.is_empty() { "" } else { between[..std.text.decode_char(between, 0).len].clone() }
+            return fence(r.files.attr(node, "open") ?? "(", r.files.attr(node, "close") ?? ")", first, insides)
+        }
+        "msqrt" => return "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>${r.math_row(node, depth + 1, mut left)}</m:e></m:rad>"
+        "mphantom" => return "<m:phant><m:phantPr><m:show m:val=\"0\"/></m:phantPr><m:e>${r.math_row(node, depth + 1, mut left)}</m:e></m:phant>"
+        "menclose" => {
+            let inside = r.math_row(node, depth + 1, mut left)
+            let how = r.files.attr(node, "notation") ?? "longdiv"
+            let is_box = how.contains("box") || how.contains("circle")
+            return if is_box { "<m:borderBox><m:e>$inside</m:e></m:borderBox>" } else { inside }
+        }
+        _ => {}
+    }
+    let count: u64 = match kind {
+        "mfrac" | "msub" | "msup" | "mroot" | "munder" | "mover" => 2
+        "msubsup" | "munderover" => 3
+        "mmultiscripts" => return r.scripts(node, depth, mut left)
+        _ => return r.math_row(node, depth + 1, mut left)
+    }
+    let parts = r.math_parts(node)
+    if parts.len() != count { return r.math_list(parts, depth + 1, mut left) }
+    if r.large_sign(node, depth, mut left) is .Some(head) { return "$head<m:e/></m:nary>" }
+    if kind == "mover" || kind == "munder" { if r.accent(parts, kind == "mover", depth, mut left) is .Some(made) { return made } }
+    let base = r.math_part(parts[0], depth + 1, mut left)
+    let a = r.math_part(parts[1], depth + 1, mut left)
+    match kind {
+        "mfrac" => {
+            let look = if r.files.attr_is(node, "bevelled", "true") { "<m:fPr><m:type m:val=\"skw\"/></m:fPr>" } else { "" }
+            // One without a line has two things above each other, like a binomial.
+            if (r.files.attr(node, "linethickness") ?? "1").starts_with("0") { look = "<m:fPr><m:type m:val=\"noBar\"/></m:fPr>" }
+            "<m:f>$look<m:num>$base</m:num><m:den>$a</m:den></m:f>"
+        }
+        "msub" => "<m:sSub><m:e>$base</m:e><m:sub>$a</m:sub></m:sSub>"
+        "msup" => "<m:sSup><m:e>$base</m:e><m:sup>$a</m:sup></m:sSup>"
+        "mroot" => "<m:rad><m:deg>$a</m:deg><m:e>$base</m:e></m:rad>"
+        "munder" => "<m:limLow><m:e>$base</m:e><m:lim>$a</m:lim></m:limLow>"
+        "mover" => "<m:limUpp><m:e>$base</m:e><m:lim>$a</m:lim></m:limUpp>"
+        "msubsup" => "<m:sSubSup><m:e>$base</m:e><m:sub>$a</m:sub><m:sup>${r.math_part(parts[2], depth + 1, mut left)}</m:sup></m:sSubSup>"
+        _ => {
+            let low = "<m:limLow><m:e>$base</m:e><m:lim>$a</m:lim></m:limLow>"
+            "<m:limUpp><m:e>$low</m:e><m:lim>${r.math_part(parts[2], depth + 1, mut left)}</m:lim></m:limUpp>"
+        }
+    }
+}
+
+/// A sign right above or below something, such as a hat, an arrow or a brace.
+fn Reader.accent(mut r: Reader, parts: Vec<Node>, is_above: bool, depth: u64, mut left: u64) -> Option<str> {
+    if r.files.name(parts[1]) != "mo" { return .None }
+    let sign = r.files.text_of(parts[1]).trim().clone()
+    if sign is "\u{23de}" | "\u{23df}" | "\u{23dc}" | "\u{23dd}" {
+        let place = if is_above { "top" } else { "bot" }
+        return .Some("<m:groupChr><m:groupChrPr>${value("chr", sign)}${value("pos", place)}</m:groupChrPr><m:e>${r.math_part(parts[0], depth + 1, mut left)}</m:e></m:groupChr>")
+    }
+    if sign is "\u{af}" | "\u{203e}" | "\u{305}" | "_" | "\u{332}" | "\u{2015}" {
+        let place = if is_above { "top" } else { "bot" }
+        return .Some("<m:bar><m:barPr>${value("pos", place)}</m:barPr><m:e>${r.math_part(parts[0], depth + 1, mut left)}</m:e></m:bar>")
+    }
+    if !is_above { return .None }
+    let mark = match sign {
+        "^" | "\u{2c6}" | "\u{302}" => "\u{302}"
+        "~" | "\u{2dc}" | "\u{303}" => "\u{303}"
+        "\u{2d9}" | "\u{307}" | "." => "\u{307}"
+        "\u{a8}" | "\u{308}" => "\u{308}"
+        "\u{20db}" => "\u{20db}"
+        "\u{b4}" | "\u{301}" => "\u{301}"
+        "`" | "\u{300}" => "\u{300}"
+        "\u{2c7}" | "\u{30c}" => "\u{30c}"
+        "\u{2d8}" | "\u{306}" => "\u{306}"
+        "\u{2da}" | "\u{30a}" => "\u{30a}"
+        "\u{2192}" | "\u{20d7}" | "\u{21c0}" => "\u{20d7}"
+        _ => return .None
+    }
+    .Some("<m:acc><m:accPr>${value("chr", mark)}</m:accPr><m:e>${r.math_part(parts[0], depth + 1, mut left)}</m:e></m:acc>")
+}
+
+/// A sign with others at its corners: first those behind it, and then those in front of it.
+fn Reader.scripts(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+    let parts = r.math_parts(node)
+    if parts.is_empty() { return "" }
+    let out = r.math_part(parts[0], depth + 1, mut left)
+    let is_before = false
+    let at: u64 = 1
+    while at < parts.len() {
+        if r.files.name(parts[at]) == "mprescripts" {
+            is_before = true
+            at += 1
+            continue
+        }
+        let sub = r.math_part(parts[at], depth + 1, mut left)
+        let sup = if at + 1 < parts.len() { r.math_part(parts[at + 1], depth + 1, mut left) } else { "" }
+        at += 2
+        if sub.is_empty() && sup.is_empty() { continue }
+        if out.len() + sub.len() + sup.len() > left {
+            r.is_full = true
+            return ""
+        }
+        // All that is there is written once more each time.
+        left -= out.len()
+        out = if is_before {
+            "<m:sPre><m:sub>$sub</m:sub><m:sup>$sup</m:sup><m:e>$out</m:e></m:sPre>"
+        } else if sup.is_empty() {
+            "<m:sSub><m:e>$out</m:e><m:sub>$sub</m:sub></m:sSub>"
+        } else if sub.is_empty() {
+            "<m:sSup><m:e>$out</m:e><m:sup>$sup</m:sup></m:sSup>"
+        } else {
+            "<m:sSubSup><m:e>$out</m:e><m:sub>$sub</m:sub><m:sup>$sup</m:sup></m:sSubSup>"
+        }
+    }
+    out
+}
+
+fn Reader.math_table(mut r: Reader, node: Node, depth: u64, mut left: u64) -> str {
+    let rows = ""
+    let most: u64 = 1
+    for row in r.math_parts(node) {
+        let cells = r.math_parts(row)
+        most = std.num.max(most, cells.len())
+        rows.push("<m:mr>")
+        for cell in cells { rows.push("<m:e>${r.math_row(cell, depth + 1, mut left)}</m:e>") }
+        rows.push("</m:mr>")
+        if rows.len() > left {
+            r.is_full = true
+            return ""
+        }
+    }
+    "<m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val=\"${std.num.min(most, 64)}\"/><m:mcJc m:val=\"center\"/></m:mcPr></m:mc></m:mcs></m:mPr>$rows</m:m>"
+}
+
+/// How the letters of a variant look.
+priv fn math_style(variant: str) -> str {
+    match variant {
+        "normal" => "<m:sty m:val=\"p\"/>"
+        "bold" => "<m:sty m:val=\"b\"/>"
+        "bold-italic" => "<m:sty m:val=\"bi\"/>"
+        "double-struck" => "<m:scr m:val=\"double-struck\"/><m:sty m:val=\"p\"/>"
+        "script" => "<m:scr m:val=\"script\"/><m:sty m:val=\"p\"/>"
+        "fraktur" => "<m:scr m:val=\"fraktur\"/><m:sty m:val=\"p\"/>"
+        "sans-serif" => "<m:scr m:val=\"sans-serif\"/><m:sty m:val=\"p\"/>"
+        "monospace" => "<m:scr m:val=\"monospace\"/><m:sty m:val=\"p\"/>"
+        _ => ""
+    }
+}
+
+priv fn math_run(text: str, style: str) -> str {
+    let shown = ""
+    for c in text.chars() {
+        // Signs that say how parts belong together, which nobody sees.
+        if c >= 0x20 && c != 0x2061 && c != 0x2062 && c != 0x2063 && c != 0x2064 && c < 0xfffe { shown.push(std.text.from_scalar(c)) } else if c == '\n' || c == '\t' { shown.push(" ") }
+    }
+    if shown.is_empty() { return "" }
+    let look = if style.is_empty() { "" } else { "<m:rPr>$style</m:rPr>" }
+    "<m:r>$look<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr><m:t xml:space=\"preserve\">${office_files.escape(shown, .Word)}</m:t></m:r>"
+}
+
+priv fn is_one_sign(text: str) -> bool { !text.is_empty() && std.text.decode_char(text, 0).len == text.len() }

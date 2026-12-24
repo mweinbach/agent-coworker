@@ -80,8 +80,15 @@ fn Reader.element(mut r: Reader, node: Node, here: u64, para: Option<view doc_fi
             r.end_bookmark(node)
         }
         "change" | "change-start" | "change-end" => r.mark_change(node, here, para, nesting)
-        "polygon" | "polyline" | "path" | "regular-polygon" => r.skipped += 1
-        "ruby-text" | "desc" | "title" | "script" | "soft-page-break" => {}
+        "ruby" => r.ruby(node, here, para, nesting)
+        "alphabetical-index-mark" | "alphabetical-index-mark-start" => r.index_mark(node, kind, here)
+        "fieldmark" | "fieldmark-start" => {
+            r.field_mark(node, here)
+            r.inline(node, here, para, nesting + 1)
+        }
+        "ruby-text" | "desc" | "script" | "soft-page-break" => {}
+        // Word makes the numbers of headings itself.
+        "number" => if !r.is_numbered { r.inline(node, here, para, nesting + 1) }
         _ => {
             if is_drawing(kind) {
                 r.drawing(node, here, nesting + 1)
@@ -99,33 +106,6 @@ fn Reader.element(mut r: Reader, node: Node, here: u64, para: Option<view doc_fi
 fn Reader.sign(mut r: Reader, text: str, here: u64) {
     r.write(text, here)
     r.is_after_space = false
-}
-
-fn Reader.is_field(r: Reader, node: Node, kind: str) -> bool {
-    match kind {
-        "page-number" | "page-count" | "sequence" | "bookmark-ref" | "reference-ref" => true
-        "date" | "time" => !r.files.attr_is(node, "fixed", "true")
-        _ => false
-    }
-}
-
-/// The code of a field, or none when only what it shows is known.
-fn Reader.field_code(r: Reader, node: Node, kind: str) -> Option<str> {
-    match kind {
-        "page-number" => {
-            let page = r.files.attr(node, "select-page") ?? ""
-            if page == "previous" || page == "next" { .None } else { .Some(" PAGE ") }
-        }
-        "page-count" => .Some(" NUMPAGES ")
-        "date" => .Some(" DATE ")
-        "time" => .Some(" TIME ")
-        "sequence" => .Some(" SEQ ${without_spaces(r.files.attr(node, "name") ?? "")} ")
-        _ => {
-            let name = r.files.attr(node, "ref-name")?
-            let code = if r.files.attr_is(node, "reference-format", "page") { "PAGEREF" } else { "REF" }
-            .Some(" $code ${bookmark_name(name)} \\h ")
-        }
-    }
 }
 
 /// Word's names for sequences have no spaces.
@@ -273,17 +253,28 @@ fn Reader.mark_change(mut r: Reader, node: Node, here: u64, para: Option<view do
 
 /// Writes the paragraphs that a change took out.
 fn Reader.deleted_text(mut r: Reader, taken: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
-    let at = r.files.first(taken)
     let is_open = false
+    r.deleted_blocks(taken, here, para, nesting, mut is_open)
+    // Between blocks, all of them were paragraphs of their own.
+    if is_open && para.is_none() { r.end_para(doc_files.wml.Para {}, here, .None) }
+}
+
+/// The paragraphs of deleted text, and those in its lists and tables.
+priv fn Reader.deleted_blocks(mut r: Reader, taken: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64, mut is_open: bool) {
+    r.check_nesting(nesting)
+    let at = r.files.first(taken)
     let nothing = doc_files.wml.Para {}
     while at is .Some(part) {
         if !r.step(part) { return }
         at = r.files.next(part)
-        if r.files.name(part) != "p" && r.files.name(part) != "h" { continue }
-        if is_open { r.end_para(para ?? nothing, here, .None) }
-        r.inline(part, here, para, nesting + 1)
-        is_open = true
+        match r.files.name(part) {
+            "p" | "h" => {
+                if is_open { r.end_para(para ?? nothing, here, .None) }
+                r.inline(part, here, para, nesting + 1)
+                is_open = true
+            }
+            "change-info" => {}
+            _ => r.deleted_blocks(part, here, para, nesting + 1, mut is_open)
+        }
     }
-    // Between blocks, all of them were paragraphs of their own.
-    if is_open && para.is_none() { r.end_para(nothing, here, .None) }
 }

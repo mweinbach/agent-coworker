@@ -41,8 +41,8 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
     let name = tag_of(v, "op", "Op")?
     match name {
         "insert" => {
-            known(v, "op", ["after", "before", "at", "blocks", "markdown"])?
-            .Insert(InsertOp { after: text_at(v, "after")?, before: text_at(v, "before")?, at: text_at(v, "at")?, blocks: blocks_at(v)?, markdown: text_at(v, "markdown")? })
+            known(v, "op", ["after", "before", "at", "blocks", "markdown", "equations"])?
+            .Insert(InsertOp { after: text_at(v, "after")?, before: text_at(v, "before")?, at: text_at(v, "at")?, blocks: blocks_at(v)?, markdown: markdown_at(v)? })
         }
         "delete" => {
             known(v, "op", ["block", "to"])?
@@ -53,12 +53,21 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
             .Move(MoveOp { blocks: range_at(v)?, after: text_at(v, "after")?, before: text_at(v, "before")? })
         }
         "replace" => {
-            known(v, "op", ["block", "to", "blocks", "markdown"])?
-            .Replace(ReplaceOp { old: range_at(v)?, blocks: blocks_at(v)?, markdown: text_at(v, "markdown")? })
+            known(v, "op", ["block", "to", "blocks", "markdown", "equations"])?
+            .Replace(ReplaceOp { old: range_at(v)?, blocks: blocks_at(v)?, markdown: markdown_at(v)? })
         }
         "set_text" => {
-            known(v, "op", ["block", "text", "runs"])?
-            .SetText(SetTextOp { block: need_text(v, "block")?, text: text_at(v, "text")?, runs: if given(v, "runs") is .Some(_) { .Some(runs_at(v)?) } else { .None } })
+            known(v, "op", ["block", "text", "runs", "equations"])?
+            let op = SetTextOp { block: need_text(v, "block")?, text: text_at(v, "text")?, runs: if given(v, "runs") is .Some(_) { .Some(runs_at(v)?) } else { .None } }
+            if bit_at(v, "equations", false)? {
+                let runs = if op.runs is .Some(list) { split_equations(list)? } else { split_equations(plain(op.text ?? ""))? }
+                // Text without an equation is changed word by word.
+                if op.runs.is_some() || runs.any({ run => is_equation(run) }) {
+                    if op.runs.is_none() { op.text = .None }
+                    op.runs = .Some(runs)
+                }
+            }
+            .SetText(move op)
         }
         "replace_text" => {
             known(v, "op", ["find", "replace", "block", "to", "match_case", "whole_word", "regex", "expect"])?
@@ -309,7 +318,7 @@ priv fn range_at(v: std.json.Value) -> Blocks fails { Error } { Blocks { block: 
 priv fn part_at(v: std.json.Value) -> PartSpec fails { Error } { PartSpec { find: text_at(v, "find")?, start: count_at(v, "start")?, end: count_at(v, "end")? } }
 
 priv fn blocks_at(v: std.json.Value) -> Vec<BlockSpec> fails { Error } {
-    if v.get_view("blocks") is .Some(list) { read_blocks(list)? } else { [] }
+    if v.get_view("blocks") is .Some(list) { with_equations(read_blocks(list)?, bit_at(v, "equations", false)?)? } else { [] }
 }
 
 priv fn lines_at(v: std.json.Value, key: str) -> Vec<Vec<CellSpec>> fails { Error } {
@@ -326,13 +335,27 @@ priv fn text_or_runs(v: std.json.Value) -> Vec<Run> fails { Error } {
 }
 
 priv fn runs_at(v: std.json.Value) -> Vec<Run> fails { Error } {
-    if v.get_view("runs") is .Some(list) { list_of(list) { item => try read_run(item) }? } else { [] }
+    let out = if v.get_view("runs") is .Some(list) { list_of(list) { item => try read_run(item) }? } else { return [] }
+    if out.len() == 1 { if is_equation(out[0]) { out[0].format.style = .Some(EQUATION_ALONE) } }
+    out
 }
 
-/// A run is a text, or an object with text and formatting.
+/// Markdown, in which dollar signs mark equations if the caller says so.
+priv fn markdown_at(v: std.json.Value) -> Option<str> fails { Error } {
+    let .Some(text) = text_at(v, "markdown")? else { return .None }
+    .Some(if bit_at(v, "equations", false)? { marked_markdown(text)? } else { text })
+}
+
+/// A run is a text, or an object with text, or an equation in LaTeX, and formatting.
 priv fn read_run(v: std.json.Value) -> Run fails { Error } {
     if v.as_str() is .Some(text) { return Run { text } }
     if !v.is_object() { fail error("a run is an object with \"text\"") }
+    if given(v, "equation") is .Some(equation) {
+        let out = Run { text: "${text_of(equation)?.trim()}", format: format_beside(v, "equation")? }
+        let _ = read_latex(out.text)?
+        out.format.style = .Some(EQUATION)
+        return out
+    }
     let text: Option<str> = if v.get_view("text") is .Some(t) { t.as_str() } else { .None }
     let .Some(words) = text else { fail error("a run needs a \"text\" string") }
     Run { text: words, format: format_beside(v, "text")? }
@@ -342,14 +365,14 @@ priv fn read_run(v: std.json.Value) -> Run fails { Error } {
 /// Reads a new document.
 pub fn read_new_document(v: std.json.Value) -> NewDocument fails { Error } {
     object(v, "struct NewDocument")?
-    known(v, "", ["title", "subtitle", "author", "date", "look", "page", "header", "footer", "cover", "table_of_contents", "blocks", "markdown"])?
+    known(v, "", ["title", "subtitle", "author", "date", "look", "page", "header", "footer", "cover", "table_of_contents", "blocks", "markdown", "equations"])?
     NewDocument {
         title: text_at(v, "title")?, subtitle: text_at(v, "subtitle")?, author: text_at(v, "author")?, date: text_at(v, "date")?, look: text_at(v, "look")?,
         page: if v.get_view("page") is .Some(page) { page_spec(page)? } else { PageSpec {} },
         header: if given(v, "header") is .Some(band) { .Some(band_spec(band)?) } else { .None },
         footer: if given(v, "footer") is .Some(band) { .Some(band_spec(band)?) } else { .None },
         cover: bit_at(v, "cover", false)?, table_of_contents: bit_at(v, "table_of_contents", false)?,
-        blocks: if v.get_view("blocks") is .Some(list) { read_blocks(list)? } else { [] }, markdown: text_at(v, "markdown")?,
+        blocks: if v.get_view("blocks") is .Some(list) { with_equations(read_blocks(list)?, bit_at(v, "equations", false)?)? } else { [] }, markdown: markdown_at(v)?,
     }
 }
 

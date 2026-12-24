@@ -133,6 +133,20 @@ struct Reader {
     turn: u64 = 0
     skipped: u64 = 0
     has_objects: bool = false
+    /// What [[Reader.with_signs]] puts into the text at the end.
+    signs: Vec<str> = []
+    /// The controls of forms by their ids, once one is needed.
+    controls: Option<std.BTreeMap<str, Node>> = .None
+    /// The code of a field that begins in the next paragraph, and the paragraph that it ends in.
+    opening: Option<str> = .None
+    closing: Option<Node> = .None
+    /// Whether the paragraph has a number of a list. What the file says about the number is left out then.
+    is_numbered: bool = false
+    /// Whether there was text in a cell that another one covers.
+    has_covered_text: bool = false
+    /// Whether this is in a part that is protected, and how many of those can be changed in the new document.
+    is_locked: bool = false
+    open_locks: u64 = 0
 }
 
 fn stamp_of(f: Files, node: Node) -> doc_files.wml.Stamp {
@@ -318,6 +332,7 @@ fn Reader.raised(r: Reader, here: u64) -> doc_files.wml.Look {
 fn is_drawing(kind: str) -> bool {
     match kind {
         "frame" | "custom-shape" | "rect" | "ellipse" | "circle" | "line" | "g" | "connector" => true
+        "polygon" | "polyline" | "path" | "regular-polygon" | "caption" | "measure" | "control" | "scene" => true
         _ => false
     }
 }
@@ -330,14 +345,29 @@ fn Reader.blocks(mut r: Reader, parent: Node, nesting: u64) {
     while at is .Some(node) {
         if !r.step(node) { return }
         at = r.files.next(node)
-        let kind = r.files.name(node).to_owned()
-        match kind {
-            "p" | "h" => r.paragraph(node, .None, .No, nesting)
-            "list" => r.list(node, .None, nesting)
-            "table" => r.table(node, nesting)
-            "tracked-changes" | "forms" | "sequence-decls" | "variable-decls" | "user-field-decls" | "dde-connection-decls" | "scripts" | "table-of-content-source" | "soft-page-break" => {}
-            _ => if is_drawing(kind) { r.waiting.push(node) } else if is_change(kind) { r.change_outside(node, nesting) } else { r.blocks(node, nesting + 1) }
+        r.block(node, nesting)
+    }
+}
+
+fn Reader.block(mut r: Reader, node: Node, nesting: u64) {
+    let kind = r.files.name(node).to_owned()
+    match kind {
+        "p" | "h" => r.paragraph(node, .None, .No, nesting)
+        "list" => r.list(node, .None, nesting)
+        "numbered-paragraph" => r.numbered_paragraph(node, nesting)
+        "table" => {
+            let is_locked = r.begin_lock(node, false)
+            r.table(node, nesting)
+            if is_locked { r.end_lock(false) }
         }
+        "section" => {
+            let is_locked = r.begin_lock(node, false)
+            r.blocks(node, nesting + 1)
+            if is_locked { r.end_lock(false) }
+        }
+        "table-of-content" | "illustration-index" | "table-index" | "alphabetical-index" | "user-index" | "object-index" | "bibliography" => r.index(node, kind, nesting)
+        "tracked-changes" | "forms" | "sequence-decls" | "variable-decls" | "user-field-decls" | "dde-connection-decls" | "scripts" | "table-of-content-source" | "soft-page-break" => {}
+        _ => if is_drawing(kind) { r.waiting.push(node) } else if is_change(kind) { r.change_outside(node, nesting) } else { r.blocks(node, nesting + 1) }
     }
 }
 
@@ -377,7 +407,14 @@ fn Reader.paragraph(mut r: Reader, node: Node, list: Option<view Around>, number
         r.write(" ", here)
     }
     r.draw_waiting(here, nesting + 1)
+    if r.opening.take() is .Some(code) { r.begin_field(code, here) }
+    let was_numbered = std.mem.replace(mut r.is_numbered, para.list.is_some())
     r.inline(node, here, .Some(para), nesting + 1)
+    r.is_numbered = was_numbered
+    if r.closing == .Some(node) {
+        r.end_field(here)
+        r.closing = .None
+    }
     if r.paras[at].break_after == .Some(.Page) { r.write("\u{c}", here) }
     let section: Option<str> = if r.depth == 0 { r.section_at(node) } else { .None }
     r.end_para(para, here, section)
@@ -397,7 +434,7 @@ fn Reader.end_para(mut r: Reader, para: doc_files.wml.Para, here: u64, section: 
 }
 
 /// Whether a page break in front of it has to be said. A new section has one anyway.
-fn Reader.begins_page(r: Reader, node: Node) -> bool { !r.plan.starts.contains(node.id.index()) }
+fn Reader.begins_page(r: Reader, node: Node) -> bool { node.file != 0 || !r.plan.starts.contains(node.id.index()) }
 
 /// A paragraph without text, such as one that has to be after a table.
 fn Reader.empty_para(mut r: Reader, section: Option<str>, nesting: u64) {
@@ -501,6 +538,27 @@ fn Reader.list_item(mut r: Reader, item: Node, here: Around, nesting: u64) {
             _ => if is_change(kind) { r.change_outside(part, nesting) }
         }
     }
+}
+
+/// A paragraph with a number that isn't in a list, but says which one it goes on with.
+fn Reader.numbered_paragraph(mut r: Reader, node: Node, nesting: u64) {
+    let name = r.files.attr(node, "style-name")
+    let level = r.files.count(node, "level", LEVELS) - 1
+    let around = Around { style: name.clone(), list: .None, number: 0, level }
+    if name is .Some(n) { around.list = r.styles.list_style(r.scope, n) }
+    if around.list is .Some(list) {
+        let index = r.styles.list_styles[list].index
+        // Without a name for its list, it goes on with the last one of this style.
+        let id = r.files.attr(node, "list-id")
+        let before = if id is .Some(own) { r.list_ids.get_cloned(own) } else { r.used_lists.get_cloned(index) }
+        around.number = before ?? r.begin_list(node, list)
+        if signed(r.files.attr(node, "start-value") ?? "") is .Some(value) {
+            around.number = r.add_use(index, [doc_files.wml.LevelChange { level, start: .Some(std.num.clamp(value, 0, 32767)) }])
+        }
+        let _ = r.used_lists.insert(index, around.number)
+        if id is .Some(own) { let _ = r.list_ids.insert(own, around.number) }
+    }
+    r.list_item(node, around, nesting)
 }
 
 /// Gives a paragraph its number and the indent that comes with it.

@@ -1,0 +1,167 @@
+/// What Markdown becomes in a document.
+namespace doc_edit
+
+/// The paragraphs of the body with their labels, indents and styles.
+priv fn laid(text: str) -> str fails { Error } {
+    let d = open_file(create(NewDocument { markdown: .Some("$text") }, sample_options(false))?.bytes)?
+    let out: Vec<str> = []
+    for block in d.body_blocks() {
+        if block.table().is_some() { out.push("table") }
+        let .Some(p) = block.para() else { continue }
+        let label = if p.label is .Some(l) { if l.is_bullet { "- " } else { "${l.text} " } } else { "" }
+        let style = p.props.style ?? ""
+        let line = "${std.text.repeat(">", p.props.num_level ?? 0)}$label${p.text}"
+        if style == "ListParagraph" && p.label is .None { line = "($line)" } else if !(style is "" | "Normal" | "ListParagraph") { line = "$line <$style>" }
+        if !line.is_empty() { out.push(line) }
+    }
+    std.text.join(out, "|")
+}
+
+test "empty items in Markdown keep their number" {
+    assert laid("1. a\n2.\n3. c")? == "1. a|2. |3. c"
+    assert laid("- a\n-\n- c")? == "- a|- |- c"
+    // The number of an item that begins with something else.
+    assert laid("1. a\n2. ```\n   x\n   ```\n3. c")? == "1. a|2. |x <Code>|3. c"
+    assert laid("- - a\n- b")? == "- |>- a|- b"
+    assert laid("1. # One\n2. b\n3. ### Three")? == "1. One <Heading1>|2. b|3. Three <Heading3>"
+}
+
+test "nested lists of the same kind in Markdown have their own first number" {
+    assert laid("1. a\n\n   5. x\n   6. y\n2. b\n   1. z\n3. c")? == "1. a|>e. x|>f. y|2. b|>a. z|3. c"
+    assert laid("7. a\n   1. x\n\n      4. y\n      5. z\n   2. w\n8. b")? == "7. a|>a. x|>>iv. y|>>v. z|>b. w|8. b"
+    // Two in one item.
+    assert laid("1. a\n   1. x\n   2. y\n\n   - m\n\n   1. z\n2. b")? == "1. a|>a. x|>b. y|>- m|>a. z|2. b"
+}
+
+test "what stands in quotes and items of Markdown shows where it belongs" {
+    assert laid("> a\n>\n> - b\n> - c\n>\n> 3. d")? == "a <Quote>|- b <Quote>|- c <Quote>|3. d <Quote>"
+    assert laid("> a\n>\n> ## b\n>\n> ```\n> c\n> ```\n>\n> > d")? == "a <Quote>|b <Heading2>|c <Code>|d <Quote>"
+    let d = open_file(create(NewDocument { markdown: .Some("1. a\n\n   ```\n   x\n   ```\n\n   > q\n2. b") }, sample_options(false))?.bytes)?
+    let xml = body_xml(d)
+    // Code and a quote below the text of the item.
+    assert xml.contains("<w:ind w:left=\"660\"/>") && xml.contains("<w:ind w:left=\"900\"/>")
+}
+
+/// The runs of the first paragraph with their looks.
+priv fn looks_of(text: str) -> str {
+    let out: Vec<str> = []
+    let all = markdown_blocks(text)
+    let runs: Vec<Run> = match all[0] { .Paragraph(p) => p.runs.clone(), .Quote(runs) => runs.clone(), _ => [] }
+    for run in runs {
+        let f = run.format
+        let look = ""
+        if f.bold == .Some(true) { look.push("b") }
+        if f.italic == .Some(true) { look.push("i") }
+        if f.strike == .Some(true) { look.push("s") }
+        if f.code == .Some(true) { look.push("c") }
+        if f.underline == .Some(true) { look.push("u") }
+        if f.superscript == .Some(true) { look.push("^") }
+        if f.subscript == .Some(true) { look.push("_") }
+        if f.highlight is .Some(ink) { look.push("[$ink]") }
+        if f.link is .Some(link) { look.push("($link)") }
+        out.push(if look.is_empty() { run.text.clone() } else { "$look:${run.text}" })
+    }
+    std.text.join(out, "|")
+}
+
+test "HTML in Markdown keeps its text and its looks" {
+    assert looks_of("H<sub>2</sub>O x<sup>2</sup> <u>u</u> <b>b **c**</b> <kbd>k</kbd>") == "H|_:2|O x|^:2| |u:u| |b:b c| |c:k"
+    assert looks_of("<a href=\"https://x.y/?a&amp;b\">l</a> <a href='z.md'>m</a>") == "(https://x.y/?a&b):l| m"
+    // Ends that don't fit, and tags that never end.
+    assert looks_of("a</b> <i>b</i></i> <s>c") == "a |i:b| |s:c"
+    assert laid("<i>a\n\nb")? == "a|b"
+    assert laid("<div>\none <b>two</b>\n</div>\n\nthree")? == "one two|three"
+    assert laid("<table>\n<tr><td>a</td><td>b</td></tr>\n\n<tr><td>c</td></tr>\n</table>\n\nx")? == "table|x"
+    assert laid("<ol start=\"3\"><li>a</li><li>b</li></ol>\n\n<h2>c</h2>\n\n<hr>\n")?.starts_with("3. a|4. b|c <Heading2>")
+    assert laid("<!-- none -->\n\na <!-- b --> c")? == "a  c"
+    assert laid("a <img src=\"https://x.y/z.png\" alt=\"logo\"> b")? == "a [picture: logo] b"
+}
+
+/// The notes of a kind as text, one after the other.
+priv fn notes_in(d: doc_files.Docx, kind: str) -> str {
+    let out: Vec<str> = []
+    let notes = d.notes(kind)
+    for id in 1..20 {
+        let .Some(note) = notes.get("$id") else { continue }
+        let text: Vec<str> = []
+        for block in note.blocks { if block.para() is .Some(p) { text.push(p.text.replace(doc_files.OBJECT, "").trim()) } }
+        out.push(std.text.join(text, "/"))
+    }
+    std.text.join(out, "|")
+}
+
+test "footnotes in Markdown become notes" {
+    let text = "One[^a] and two[^e1].\n\n- item[^b]\n\n| h[^a] | i |\n|---|---|\n| 1 | 2 |\n\n[^a]: The **first**.\n\n    More of it.\n[^b]: Second\n[^e1]: At the end\n[^z]: Nobody asks\n"
+    let d = open_file(create(NewDocument { markdown: .Some(text) }, sample_options(false))?.bytes)?
+    assert notes_in(d, "footnotes") == "The first./More of it.|Second|The first./More of it."
+    assert notes_in(d, "endnotes") == "At the end"
+    let xml = body_xml(d)
+    assert !xml.contains("[^a]") && xml.contains("[^z]: ") && xml.contains("Nobody asks")
+    assert xml.contains("<w:footnoteReference w:id=\"1\"/>") && xml.contains("<w:endnoteReference w:id=\"1\"/>")
+    // Without a note, and in code, it is text.
+    assert laid("a[^1] `[^2]`\n\n[^2]: b")? == "a[^1] [^2]|[^2]: b"
+    assert laid("a[^1]\n\n[^1]:\n    - b\n")?.starts_with("a")
+}
+
+test "footnotes go into a document that has some" {
+    let bytes = create(NewDocument { markdown: .Some("One[^1]\n\n[^1]: old") }, sample_options(false))?.bytes
+    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '${ids_of(bytes)?[0]}', 'markdown': 'Two[^1]\\n\\n[^1]: new'}]", true)?
+    assert notes_in(edited.docx, "footnotes") == "old|new"
+    assert body_xml(edited.docx).contains("<w:footnoteReference w:id=\"2\"/>")
+}
+
+test "marked text, the end of a page and the spaces of code come from Markdown" {
+    assert looks_of("a <mark>b *c*</mark> `d `") == "a |[yellow]:b |i[yellow]:c| |c:d "
+    let blocks = markdown_blocks("one\n\n<!-- page break -->\n\ntwo\n<!-- page break -->\n\n<!-- a page break -->\n")
+    let count: u64 = 0
+    for block in blocks { if block == .PageBreak { count += 1 } }
+    assert blocks.len() == 4 && count == 2
+}
+
+test "emphasis in a quote of Markdown can be seen" {
+    for text in ["> > a *b*", "- x\n\n  > a *b*", "> - a *b*"] {
+        let d = open_file(create(NewDocument { markdown: .Some(text.clone()) }, sample_options(false))?.bytes)?
+        assert body_xml(d).contains("<w:i w:val=\"0\"/>")
+    }
+    let d = open_file(create(NewDocument { markdown: .Some("> a *b*") }, sample_options(false))?.bytes)?
+    assert body_xml(d).contains("<w:i w:val=\"0\"/>")
+}
+
+test "thousands of lists in Markdown take no time that grows with their square" {
+    let text = std.text.repeat("1. a\n\ntext\n\n", 8000)
+    let from = std.perf.now_ns()
+    let blocks = markdown_blocks(text)
+    let made = create(NewDocument { blocks }, sample_options(false))?
+    let taken = std.perf.now_ns() - from
+    let d = open_file(made.bytes)?
+    let all = d.body_blocks()
+    let count: u64 = 0
+    for block in all { if block.para() is .Some(p) { if p.label is .Some(l) { if l.text == "1." { count += 1 } } } }
+    assert count == 8000
+    assert taken < 5_000_000_000
+}
+
+test "a title that is more than text stays a heading" {
+    let text = "# Report[^1]\n\ntext\n\n[^1]: Who wrote it\n"
+    assert laid(text)? == "Report\u{fffc} <Heading1>|text" || laid(text)?.contains("<Heading1>|text")
+    assert notes_in(open_file(create(NewDocument { markdown: .Some(text) }, sample_options(false))?.bytes)?, "footnotes") == "Who wrote it"
+    assert laid("# Report\n\ntext")? == "Report <Title>|text"
+    assert laid("# **Report**\n\ntext")? == "Report <Title>|text"
+    assert laid("# *My* `report`\n\ntext")? == "My report <Heading1>|text"
+}
+
+test "thousands of copied lists take no time that grows with their square" {
+    let source = Editor.new(open_file(create(NewDocument { blocks: markdown_blocks(std.text.repeat("1. a\n\ntext\n\n", 8000)) }, sample_options(false))?.bytes)?, sample_options(false))
+    let ranges: Vec<CopyRange> = []
+    for block in source.docx.body_blocks() { if block.para() is .Some(p) { ranges.push(CopyRange { at: doc_files.At { tree: source.docx.main, node: p.node }, part: Stretch { start: 0, end: p.text.len() } }) } }
+    let copied = source.copy_ranges(ranges)?
+    let e = Editor.new(open_file(sample("x")?)?, sample_options(false))
+    let first = blocks_of(e.xml(e.docx.main), e.docx.body())[0]
+    let from = std.perf.now_ns()
+    e.paste(doc_files.At { tree: e.docx.main, node: first }, 0, copied, .OtherDocument)?
+    let taken = std.perf.now_ns() - from
+    let lists: std.BTreeSet<i64> = std.BTreeSet.new()
+    for block in e.docx.body_blocks() { if block.para() is .Some(p) { if p.label is .Some(_) { lists.insert(p.props.num_id ?? 0) } } }
+    assert lists.len() == 8000
+    assert taken < 5_000_000_000
+}

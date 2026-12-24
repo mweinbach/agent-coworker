@@ -35,6 +35,7 @@ priv fn start_name(document: Document, tag: Tag) -> str {
         .Paragraph => "p",
         .Heading(level) => "h$level",
         .BlockQuote => "quote",
+        .Note(label) => "note ${document.text_of(label)}",
         .IndentedCode => "code",
         .FencedCode(info) => "fence ${plain(document.text_of(info))}",
         .HtmlBlock => "html",
@@ -64,6 +65,7 @@ priv fn end_name(tag: TagEnd) -> str {
         .Paragraph => "p",
         .Heading(level) => "h$level",
         .BlockQuote => "quote",
+        .Note => "note",
         .CodeBlock => "code",
         .HtmlBlock => "html",
         .List(has_numbers) => "list $has_numbers",
@@ -81,8 +83,9 @@ priv fn end_name(tag: TagEnd) -> str {
 }
 
 /// One line for each event.
-priv fn description(text: str) -> str {
-    let document = read(text)
+priv fn description(text: str) -> str { described(read(text)) }
+
+priv fn described(document: Document) -> str {
     let out = std.bytes.Bytes.new()
     for event in document.events {
         let line = match event {
@@ -96,6 +99,7 @@ priv fn description(text: str) -> str {
             .HardBreak => "hard",
             .Rule => "rule",
             .TaskListMarker(is_done) => "task $is_done",
+            .NoteMark(label) => "mark ${document.text_of(label)}",
         }
         out.push_str(line)
         out.push_byte('\n')

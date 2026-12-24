@@ -8,5 +8,6 @@ fn check_doc_odt() {
 priv fn check_odt(bytes: [u8]) fails { doc_files.Error } {
     if !doc_odt.is_odt(bytes) { return }
     let made = doc_odt.read(bytes)?
+    let _ = doc_odt.restrictions(bytes).notes.len()
     let _ = (made.notes.len(), doc_files.wml.Parts.build(move made.parts)?, doc_odt.plain_text(bytes)?)
 }

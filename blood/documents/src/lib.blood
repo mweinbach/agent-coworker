@@ -21,8 +21,12 @@
 /// `std.tasks.PoolTasks` for that. Changes and [[page_numbers]] don't need it.
 ///
 /// Different from Rust on purpose:
-/// - An email address that is a link comes back in Markdown as `<name@example.com>`, so that Markdown stays the same when it
-///   becomes a document and is read again.
+/// - [[to_markdown]] writes Markdown that becomes the same document again: with emphasis, links, code, quotes, footnotes with all their
+///   paragraphs, lists that start at their numbers, and signs in the text escaped. It says what Markdown has no form for in comments
+///   of HTML: comments of people, tracked changes, merged cells, headers and footers, fields without a result. Rust writes only the text, with
+///   the signs of headings, lists and tables.
+/// - Text boxes in text boxes are read, equations are LaTeX that `doc_edit` makes equations of again, and charts and diagrams say their texts and values.
+/// - Tables have as many columns in Markdown as their widest row, where Rust only gives those of the first one, so that a reader loses cells.
 /// - An older workbook or presentation is named as such. Rust only says that it is no Word document.
 /// - Pages are laid out as far as they are needed. Rust lays out all of a document for the first one.
 /// - The numbers in a table of contents are looked up again when they moved the pages, up to 4 times. Rust does it once.

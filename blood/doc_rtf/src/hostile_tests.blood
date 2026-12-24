@@ -118,6 +118,17 @@ test "styles and lists that name themselves or nothing do no harm" {
     assert try_text("$many}\\pard\\s1 a\\par") == "a\n"
 }
 
+test "merged cells, old drawings, equations and bitmaps without end do no harm" {
+    let parts = repeated(r"\dprect\dpendgroup", 30000)
+    for text in [
+        repeated(r"\trowd\cellx1\clmrg\cellx2\clmrg\cellx3\intbl a\cell b\cell c\cell\row ", 10000),
+        repeated(r"{\intbl\itap2 a\nestcell b\nestcell{\*\nesttableprops\trowd\clmrg\cellx1\clmrg\cellx2\nestrow}", 5000),
+        "{\\do$parts}x\\par ",
+        repeated(r"{\mmath{\*\moMath{\mf{\mnum a", 10000),
+        repeated(r"{\pict\wbitmap0\picw30000\pich30000\wbmbitspixel32\wbmwidthbytes99999999999 ff}", 5000),
+    ] { let _ = try_text(text) }
+}
+
 test "characters that are cut in half do no harm" {
     let fonts = r"{\fonttbl{\f0\fcharset128 A;}{\f1\fcharset204 B;}{\f2\fcharset2 C;}}"
     assert try_text("$fonts\\'93\\par x") != ""

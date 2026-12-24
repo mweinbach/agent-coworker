@@ -25,7 +25,10 @@
 /// - Rows that end early are filled with empty cells up to `MAX_FILLED_CELLS` in a document, or its length if that is
 ///   more. After that they stay short. The crate counts for each table, and then puts the rest of the document into
 ///   that table.
-/// - Extensions that Rust doesn't turn on aren't there: footnotes, formulas, definition lists and others.
+/// - `read_with_notes` also reads footnotes, which Rust doesn't turn on: `[^label]` is a mark if there is a line `[^label]: ...`
+///   that stands in no list or quote. That line ends a paragraph or table before it, and what is below it and indented by four
+///   columns belongs to the note. Without a note for it, a `[^label]` is text.
+/// - Other extensions that Rust doesn't turn on aren't there: formulas, definition lists and others.
 ///
 /// The same as in Rust, though CommonMark says something else:
 /// - The end of an HTML block with `<pre>`, `<script>`, `<style>` or `<textarea>` is only the same tag in lower case.
@@ -82,6 +85,8 @@ pub enum Tag {
     /// The level, from 1 to 6.
     Heading(u8)
     BlockQuote
+    /// A footnote with this label. Only [[read_with_notes]] gives these.
+    Note(Span)
     /// Code that is indented.
     IndentedCode
     /// Code between fences, and what is after the first one.
@@ -108,6 +113,7 @@ pub enum TagEnd {
     Paragraph
     Heading(u8)
     BlockQuote
+    Note
     CodeBlock
     HtmlBlock
     /// Whether it has numbers.
@@ -144,6 +150,8 @@ pub enum Event {
     Rule
     /// At the start of an item, and whether it is done.
     TaskListMarker(bool)
+    /// The place in the text of the footnote with this label.
+    NoteMark(Span)
 }
 
 /// Markdown that was read.
@@ -153,6 +161,9 @@ pub struct Document {
     pub text: str = ""
     /// The alignments of all tables.
     pub alignments: Vec<Alignment> = []
+    /// Which of the events are a code span with a dollar sign right before and after it, as GitHub writes an equation in a line.
+    /// A dollar sign with a `\` in front doesn't count.
+    pub equations: Vec<u64> = []
 }
 
 pub fn Document.text_of(document: Document, span: Span) -> view str from { document } {
@@ -164,8 +175,12 @@ pub fn Document.alignments_of(document: Document, columns: Columns) -> [Alignmen
 }
 
 /// Reads all of a text.
-pub fn read(text: str) -> Document {
-    let reader = Reader { max_filled: std.num.max(MAX_FILLED_CELLS, text.len()) }
+pub fn read(text: str) -> Document { read_as(text, Reader { max_filled: std.num.max(MAX_FILLED_CELLS, text.len()) }) }
+
+/// Reads all of a text, with its footnotes.
+pub fn read_with_notes(text: str) -> Document { read_as(text, Reader { max_filled: std.num.max(MAX_FILLED_CELLS, text.len()), has_notes: true }) }
+
+fn read_as(text: str, move reader: Reader) -> Document {
     reader.out = std.bytes.Bytes.with_capacity(text.len())
     reader.read_blocks(text)
     write_events(text, move reader)

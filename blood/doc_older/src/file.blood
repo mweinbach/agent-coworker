@@ -25,6 +25,8 @@ priv const BOOKMARK_STARTS: u64 = 22
 priv const BOOKMARK_ENDS: u64 = 23
 priv const COMMANDS: u64 = 24
 priv const SETTINGS: u64 = 31
+/// Words that go with the document, such as its title.
+priv const ASSOCIATED: u64 = 32
 priv const PIECES: u64 = 33
 priv const COMMENT_AUTHORS: u64 = 36
 priv const COMMENT_RANGE_NAMES: u64 = 37
@@ -59,9 +61,15 @@ struct File {
     language: u16 = 0
     /// Where each document starts, and where the last one ends.
     starts: [u64; 9] = [0; 9]
+    /// The formatting of the text, when it is known without the pages of the file.
+    formats: Option<KnownFormats> = .None
+    /// What people should know about how the file was read.
+    note: str = ""
+    objects: std.BTreeMap<u64, EmbeddedObject> = std.BTreeMap.new()
 }
 
 fn open_file(bytes: [u8]) -> File fails { doc_files.Error } {
+    if early_kind(bytes) is .Some(kind) { return open_early(bytes, kind)? }
     let .Some(streams) = open_streams(bytes) else { fail damaged() }
     if streams.has("EncryptedPackage") { fail error(PASSWORD) }
     let .Some(main) = streams.read(bytes, "WordDocument") else { fail error("This is not a Word document.") }
@@ -80,6 +88,7 @@ fn open_file(bytes: [u8]) -> File fails { doc_files.Error } {
     let lengths: u64 = if f.is_old { 0x34 } else { 0x4c }
     for i in 0..8 { f.starts[i + 1] = f.starts[i] + (u32_at(main, lengths + i * 4) ?? 0) }
     f.main = main
+    f.objects = read_objects(bytes, streams)
     f
 }
 

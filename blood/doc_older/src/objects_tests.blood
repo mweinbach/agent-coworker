@@ -1,0 +1,141 @@
+/// Objects in the text: equations of older programs, and pictures that are only with their object.
+namespace doc_older
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for pair in text.split(" ") {
+        let value: u64 = 0
+        for i in 0..pair.len() { value = value * 16 + (if pair.byte(i) >= 'a' { pair.byte(i) - 'a' + 10 } else { pair.byte(i) - '0' }).to_u64() }
+        if pair.len() == 2 { out.push(value.to_u8()) }
+    }
+    out
+}
+
+/// The stream of an equation with these records.
+fn native(records: str) -> Vec<u8> {
+    let data = hex_bytes(records)
+    joined([shorts([28, 0, 2, 0]), longs([data.len().to_i64(), 0, 0, 0, 0]), data])
+}
+
+/// What there is to see of an equation, with a tag for each part.
+fn seen(records: str) -> str {
+    let xml = equation_of(native(records)) ?? return "none"
+    let out = ""
+    let at: u64 = 0
+    while at < xml.len() {
+        let end = xml.find_from(">", at) catch { NotFound => break }
+        let next = xml.find_from("<", end) catch { NotFound => xml.len() }
+        let tag = xml[at + 1..end]
+        for (name, sign) in [("m:f", "f"), ("m:num", "("), ("/m:num", ")"), ("m:den", "("), ("/m:den", ")"), ("m:sSup", "sup"), ("m:sSub", "sub"), ("m:e", "("), ("/m:e", ")"),
+            ("m:sup", "("), ("/m:sup", ")"), ("m:sub", "("), ("/m:sub", ")"), ("m:rad", "root"), ("m:nary", "nary"), ("m:mr", "row"), ("m:func", "func"), ("m:acc", "acc"), ("m:d", "d")] { if tag == name { out.push(sign) } }
+        if tag.starts_with("m:t ") { out.push(xml[end + 1..next]) }
+        if tag.starts_with("m:chr ") || tag.starts_with("m:begChr ") || tag.starts_with("m:endChr ") {
+            let quote = tag.find("\"") catch { NotFound => 0 }
+            let value = "${tag[quote..tag.len()]}"
+            out.push(value.replace("\"", "").replace("/", ""))
+        }
+        at = next
+    }
+    out
+}
+
+test "equations of the old editor become those of Word" {
+    // Version 3 has a tag with four bits of options, and two bytes for each character.
+    let head = "03 01 01 03 00 0a 01 "
+    let x = "02 83 78 00 "
+    let two = "02 88 32 00 "
+    let empty = "11 "
+    assert seen("$head$x 02 86 3d 00 03 0e 00 00 01 $two 00 01 $x 00 00 00 00") == "x=f(2)(x)"
+    // The script takes the last letter, and not all before it.
+    assert seen("${head}02 83 61 00 $x 03 0f 00 00 0b $empty 01 $two 00 00 00 00") == "asup(x)(2)"
+    assert seen("$head$two$two 03 0f 01 00 0b 01 $x 00 $empty 00 00 00") == "sub(22)(x)"
+    assert seen("${head}03 0d 00 00 01 $x 00 $empty 00 00 00") == "root(x)"
+    assert seen("${head}03 1d 01 00 01 $x 00 01 $two 00 01 02 83 6e 00 00 0d 02 86 11 22 00 00 00") == "nary\u{2211}(2)(n)(x)"
+    assert seen("${head}03 01 01 00 01 $x 00 02 96 28 00 00 00 00") == "d((x)"
+    assert seen("${head}05 00 02 00 02 01 00 00 01 $x 00 01 $two 00 00 00 00") == "row(x)row(2)"
+    assert seen("${head}22 83 78 00 06 08 00 00 02 82 73 00 02 82 69 00 02 82 6e 00 02 84 b8 03 00 00") == "acc\u{303}(x)funcsin(\u{3b8})"
+    // Some people make a power by hand: a small sign that is moved up.
+    assert seen("${head}$x 0b 82 80 20 88 32 00 0a 02 86 2b 00 00 00") == "sup(x)(2)+"
+}
+
+test "equations of the first editor and of MathType" {
+    // The first one has the places of characters in their fonts. The size comes first, and nothing else.
+    let old = joined([longs([24]), hex_bytes("02 00 01 01 00 0a 01 12 83 46 02 86 3d 12 83 49 02 84 71 02 86 b3 00 00")])
+    assert (equation_of(old) ?? "").contains("F=I\u{3b8}\u{2265}<")
+    let head = "05 01 00 06 07 44 53 4d 54 36 00 01 64 03 00 00 00 13 41 00 11 05 42 00 12 00 02 21 2f 45 8f 01 41 50 f0 02 01 00 00 0a 01 00 "
+    assert seen("${head}02 00 83 78 00 03 00 1c 00 00 0b 01 01 01 00 02 00 88 32 00 00 00 0a 02 04 86 3d 00 3d 02 00 83 79 00 00 00") == "sup(x)(2)=y"
+    assert seen("${head}03 00 0f 02 00 01 00 02 00 83 78 00 00 01 01 01 01 02 00 86 2b 22 02 00 86 2b 22 00 00 00") == "nary\u{222c}()()(x)"
+    assert seen("${head}02 01 83 78 00 06 00 02 00 02 08 98 90 90 02 ef 00 00") == "acc\u{307}(x)\u{2009}"
+}
+
+test "equations that aren't understood are left alone" {
+    assert seen("04 01 01 03 00 0a 01 02 83 78 00 00 00") == "none"
+    assert seen("03 01 01 03 00 0a 01 02 83 00 f0 00 00") == "none"
+    assert seen("03 01 01 03 00 0a 01 0f 00 00") == "none"
+    assert seen("03 01 01 03 00 0a 01 00 00") == "none"
+    assert equation_of([]).is_none() && equation_of([28, 0, 0, 0]).is_none()
+}
+
+test "damaged equations do no harm" {
+    let whole = native("03 01 01 03 00 0a 01 02 83 78 00 03 0e 00 00 01 02 88 32 00 00 01 05 00 02 00 02 01 00 00 01 02 83 78 00 00 01 00 00 00 00 03 0f 00 00 11 01 02 88 32 00 00 00 00 00")
+    for i in 28..whole.len() {
+        for value in [0u8, 1, 3, 15, 37, 127, 255] {
+            let bytes = whole.clone()
+            bytes[i] = value
+            let _ = equation_of(bytes)
+            let _ = equation_of(whole.slice(0, i))
+        }
+    }
+    let deep = native("03 01 01 03 00 0a 01")
+    for _ in 0..50000 { for b in [3u8, 14, 0, 0, 1] { deep.push(b) } }
+    put_long(mut deep, 8, 250007)
+    assert equation_of(deep).is_none()
+}
+
+/// A document with an object whose field has this result, and these streams.
+fn with_object(result: NewRun, streams: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { office_files.Error } {
+    let doc = new_doc()
+    let special = SPECIAL.to_vec()
+    let id = joined([b4(0x6a03, 123456), b1(0x080a, 1), special.clone()])
+    doc.para(BODY, [styled("Force \u{13} EMBED Equation.3 ", special), styled("\u{14}", id), result.clone(), styled("\u{15}", special), run(" (1)")])
+    let file = office_files.CompoundFile.new(.Small)
+    let made = doc.streams()
+    // The names of streams don't care about capitals.
+    file.put("worddocument", made.main)?
+    file.put("1TABLE", made.table)?
+    file.put("Data", made.data)?
+    file.make_storage("ObjectPool/_123456")?
+    for (name, bytes) in streams { file.put("ObjectPool/_123456/$name", bytes)? }
+    file.write()?
+}
+
+test "an equation that is an object is one of Word" {
+    let equation = native("03 01 01 03 00 0a 01 02 83 78 00 02 86 2b 00 02 88 32 00 00 00")
+    let xml = converted(with_object(run("shown before"), [("Equation Native", equation)])?)?.body()
+    assert has_in_order(xml, ["Force ", "<m:oMath", "x+2", "</m:oMath>", " (1)"])
+    assert !xml.contains("shown before") && !xml.contains("EMBED") && !xml.contains("blood-sign")
+}
+
+test "an object without a picture in the text has its own" {
+    let metafile: Vec<u8> = joined([shorts([1, 9, 0x300, 12, 0, 0, 3, 0, 0]), shorts([3, 0, 0])])
+    let place = joined([b4(0x6a03, 123456), b1(0x080a, 1), SPECIAL.to_vec()])
+    let object = styled("\u{1}", place)
+    for (name, head) in [("\x03META", shorts([8, 2540, 1270, 0])), ("\x02OlePres000", longs([-1, 3, 4, 1, -1, 2, 0, 2540, 1270, 24]))] {
+        let made = build(with_object(object, [(name.clone(), joined([head.clone(), metafile.clone()]))])?)?
+        assert made.notes == ["Embedded objects show as pictures."]
+        assert made.body().contains("<wp:extent cx=\"914400\" cy=\"457200\"/>")
+    }
+    let none = build(with_object(object, [("\x03META", [8, 0])])?)?
+    assert none.notes.len() == 2
+}
+
+test "small text over other text says how it is spoken" {
+    let doc = new_doc()
+    let special = SPECIAL.to_vec()
+    doc.para(BODY, [styled("\u{13} EQ \\* jc2 \\* \"Font:MS Mincho\" \\* hps11 \\o\\ad(\\s\\up 10(とうきょう),東京)\u{15}.", special)])
+    let xml = converted(doc.write()?)?.body()
+    assert missing(xml, ["<w:hps w:val=\"11\"/><w:hpsRaise w:val=\"20\"/>", ">とうきょう</w:t></w:r></w:rt><w:rubyBase>", ">東京</w:t></w:r></w:rubyBase></w:ruby></w:r>"]) == NO_NOTES
+    assert !xml.contains("EQ ")
+    let plain = doc_files.wml.Chars {}
+    for code in ["EQ \\o(a,b)", "EQ \\* jc2 \\up 10(a", "EQ \\* jc2 \\up 10(a),", "EQ \\* jc2 \\up 10(),b)", "EQ \\* jc2 \\up(a),b)) x"] { assert ruby_of(code, plain, false).is_none() }
+}

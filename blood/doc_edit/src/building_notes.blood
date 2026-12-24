@@ -1,0 +1,171 @@
+/// The footnotes and endnotes of new blocks, from Markdown. See [[NOTE_MARK]] for the form that they come in.
+namespace doc_edit
+
+priv fn is_marker(spec: BlockSpec, style: str) -> bool { if spec is .Paragraph(p) { p.style == .Some("$style") } else { false } }
+
+/// Finds what notes say among new blocks. Of notes with the same label the first one counts.
+fn NewLists.find_notes(mut lists: NewLists, specs: Vec<BlockSpec>) {
+    let from: Option<u64> = .None
+    let label = ""
+    for i in 0..specs.len() {
+        if is_marker(specs[i], NOTE_START) {
+            from = .Some(i)
+            if specs[i] is .Paragraph(p) { label = if p.runs.is_empty() { "" } else { p.runs[0].text.clone() } }
+        } else if is_marker(specs[i], NOTE_END) {
+            let .Some(start) = from else { continue }
+            from = .None
+            let key = std.text.ascii_lower_str(label)
+            if !lists.labels.contains(key) { lists.labels.insert(key, lists.notes.len()) }
+            lists.notes.push(NewNote { label: label.clone(), from: start, to: i })
+        }
+    }
+}
+
+/// The marks in the paragraphs that were made for a block: which of the runs of which paragraph they are.
+priv fn spec_runs(spec: BlockSpec) -> Vec<Vec<Run>> {
+    match spec {
+        .Paragraph(s) => [s.runs.clone()]
+        .Heading(s) => [s.runs.clone()]
+        .Quote(runs) => [runs.clone()]
+        .List(s) => {
+            let out: Vec<Vec<Run>> = []
+            for item in s.items { out.push(item.runs.clone()) }
+            out
+        }
+        .Table(s) => {
+            let out: Vec<Vec<Run>> = []
+            for row in s.rows { for cell in row { out.push(cell.runs.clone()) } }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn has_marks(spec: BlockSpec) -> bool {
+    match spec {
+        .Paragraph(s) => any_mark(s.runs)
+        .Heading(s) => any_mark(s.runs)
+        .Quote(runs) => any_mark(runs)
+        .List(s) => {
+            for item in s.items { if any_mark(item.runs) { return true } }
+            false
+        }
+        .Table(s) => {
+            for row in s.rows { for cell in row { if any_mark(cell.runs) { return true } } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn any_mark(runs: Vec<Run>) -> bool {
+    for run in runs { if is_note_mark(run) { return true } }
+    false
+}
+
+/// Puts the marks of notes, and the notes, where the text of new blocks has their labels. Only the body can have notes.
+fn Editor.put_notes(mut e: Editor, tree: u64, mut lists: NewLists, specs: Vec<BlockSpec>, which: u64, nodes: Vec<office_files.NodeId>) fails { Error } {
+    if tree != e.docx.main || !has_marks(specs[which]) { return }
+    // The paragraphs with text, which the runs of the spec went into one after the other.
+    let paras: Vec<office_files.NodeId> = []
+    for node in nodes { for para in paragraphs_in(e.xml(tree), node) { if !run_nodes(e.xml(tree), para).is_empty() { paras.push(para) } } }
+    let at: u64 = 0
+    for runs in spec_runs(specs[which]) {
+        let shown: Vec<Run> = []
+        for run in runs { if !run.text.is_empty() { shown.push(run.clone()) } }
+        if shown.is_empty() { continue }
+        if at >= paras.len() { return }
+        let made = run_nodes(e.xml(tree), paras[at])
+        at += 1
+        if made.len() != shown.len() { continue }
+        for i in 0..shown.len() { if is_note_mark(shown[i]) { e.put_note(tree, mut lists, specs, shown[i].text, made[i])? } }
+    }
+}
+
+/// What stands in a paragraph besides its properties.
+priv fn run_nodes(x: office_files.Xml, para: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for node in x.elements(para) { if !x.is(node, "pPr") { out.push(node) } }
+    out
+}
+
+/// Labels such as `e2` are for endnotes, as [[documents.to_markdown]] writes them.
+priv fn is_end_label(label: str) -> bool {
+    if label.len() < 2 || !(label.byte(0) is 'e' | 'E') { return false }
+    for i in 1..label.len() { if !(label.byte(i) >= '0' && label.byte(i) <= '9') { return false } }
+    true
+}
+
+/// Makes a note, and puts its mark in the place of a run.
+priv fn Editor.put_note(mut e: Editor, tree: u64, mut lists: NewLists, specs: Vec<BlockSpec>, label: str, run: office_files.NodeId) fails { Error } {
+    let .Some(which) = lists.labels.get_cloned(std.text.ascii_lower_str(label)) else { return }
+    let (from, to) = (lists.notes[which].from + 1, lists.notes[which].to)
+    if lists.notes[which].uses > 0 {
+        // Word has a note for each mark, so another mark gets the same note again.
+        lists.copies += to - from + 1
+        if lists.copies > MAX_COPIES { return }
+    }
+    lists.notes[which].uses += 1
+    let is_end = is_end_label(label)
+    let kind = if is_end { "endnote" } else { "footnote" }
+    let part = e.notes_part(kind)?
+    let id = (if is_end { lists.next_end } else { lists.next_foot }) ?? next_note(e.xml(part), kind)
+    if is_end { lists.next_end = .Some(id + 1) } else { lists.next_foot = .Some(id + 1) }
+    let look = "<w:rPr><w:rStyle w:val=\"${office_files.escape_attribute(e.note_style(kind, "reference", .Character)?, .Word)}\"/><w:vertAlign w:val=\"superscript\"/></w:rPr>"
+    let style = e.note_style(kind, "text", .Paragraph)?
+    let nodes: Vec<office_files.NodeId> = []
+    for i in from..to {
+        let count = nodes.len()
+        e.build(mut nodes, mut lists, part, 432.0, specs[i])?
+        let .Paragraph(p) = specs[i] else { continue }
+        if p.style is .None && count < nodes.len() { e.put_in_props(part, nodes[count], "<w:pStyle w:val=\"${office_files.escape_attribute(style, .Word)}\"/>")? }
+    }
+    if nodes.is_empty() || !e.xml(part).is(nodes[0], "p") {
+        let first = e.new_block(part, "<w:p><w:pPr><w:pStyle w:val=\"${office_files.escape_attribute(style, .Word)}\"/></w:pPr></w:p>")?
+        let rest = std.mem.take(mut nodes)
+        nodes.push(first)
+        nodes.append_move(rest)
+    }
+    if e.xml(part).is(nodes[nodes.len() - 1], "tbl") { nodes.push(e.new_block(part, "<w:p/>")?) }
+    let number = e.new_block(part, "<w:r>$look<w:${kind}Ref/></w:r>")?
+    let space = e.new_block(part, "<w:r><w:t xml:space=\"preserve\"> </w:t></w:r>")?
+    if e.xml(part).child(nodes[0], "pPr") is .Some(props) { e.docx.package.trees[part].insert_after(props, number) } else if e.xml(part).first_child(nodes[0]) is .Some(first) { e.docx.package.trees[part].insert_before(first, number) } else { e.docx.package.trees[part].append(nodes[0], number) }
+    e.docx.package.trees[part].insert_after(number, space)
+    let note = e.new_block(part, "<w:$kind w:id=\"$id\"/>")?
+    for node in nodes { e.docx.package.trees[part].append(note, node) }
+    let root = e.xml(part).root()
+    e.docx.package.trees[part].append(root, note)
+    lists.note_parts.insert(part)
+    let mark = e.new_block(tree, "<w:r>$look<w:${kind}Reference w:id=\"$id\"/></w:r>")?
+    e.docx.package.trees[tree].insert_after(run, mark)
+    e.docx.package.trees[tree].detach(run)
+}
+
+/// The style of the text or the marks of notes. A document that has none for endnotes can use that of footnotes.
+priv fn Editor.note_style(mut e: Editor, kind: str, what: str, of: doc_files.StyleKind) -> str fails { Error } {
+    let own: Option<str> = try e.style_id("$kind $what", of)
+    own ?? e.style_id("footnote $what", of)?
+}
+
+/// Notes that nothing leads to stay in the text, where they would be lost otherwise.
+fn Editor.build_lone_notes(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists: NewLists, tree: u64, room: f64, specs: Vec<BlockSpec>) fails { Error } {
+    for which in 0..lists.notes.len() {
+        if lists.notes[which].uses > 0 { continue }
+        let label = Run { text: "[^${lists.notes[which].label}]: " }
+        let (from, to) = (lists.notes[which].from + 1, lists.notes[which].to)
+        let is_first = true
+        for i in from..to {
+            let spec = specs[i].clone()
+            if is_first {
+                is_first = false
+                if spec is .Paragraph(p) {
+                    let runs: Vec<Run> = [label.clone()]
+                    for run in p.runs { runs.push(run.clone()) }
+                    spec = .Paragraph(ParagraphSpec { runs, style: p.style.clone(), format: p.format.clone() })
+                } else { out.push(e.new_paragraph(tree, "", [label.clone()])?) }
+            }
+            e.build(mut out, mut lists, tree, room, spec)?
+        }
+        if is_first { out.push(e.new_paragraph(tree, "", [label])?) }
+    }
+}

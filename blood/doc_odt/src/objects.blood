@@ -1,0 +1,198 @@
+/// Objects inside of a document: equations, charts, sheets, and other texts. Each is a document of its own in the file.
+///
+/// Equations become Word's own. The others show as the picture that the file has of them. When that can't be read, a box has
+/// their text and values.
+namespace doc_odt
+
+/// What is shown of a chart or a sheet.
+priv const MAX_OBJECT_ROWS: u64 = 500
+priv const MAX_OBJECT_COLUMNS: u64 = 40
+priv const MAX_OBJECT_LINES: u64 = 2000
+/// Empty rows in a sheet that are kept in front of others.
+priv const MAX_GAP: u64 = 5
+
+/// The first element of the object in a frame. Its file is one more of the trees until [[Reader.close_objects]].
+fn Reader.open_object(mut r: Reader, frame: Node) -> Option<Node> {
+    let holder = r.files.child(frame, "object")?
+    // Some programs write the object right here.
+    if r.files.first(holder) is .Some(inside) { return .Some(inside) }
+    let name = r.files.attr(holder, "href") ?? ""
+    while name.starts_with("./") { name = name[2..].clone() }
+    while name.ends_with("/") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() { return .None }
+    name.push("/content.xml")
+    if !r.pictures.archive.contains(name) { return .None }
+    let text = part_text(mut r.pictures.archive, name)?
+    // One object can be used many times, and is read each time.
+    r.styles.work.add(1000 + text.len())
+    if r.styles.work.is_over() {
+        r.is_full = true
+        return .None
+    }
+    let tree = tree_of(text)?
+    r.files.trees.push(move tree)
+    .Some(r.files.root(r.files.trees.len() - 1))
+}
+
+fn Reader.close_objects(mut r: Reader, trees: u64) { r.files.trees.truncate(trees) }
+
+/// Writes an object that is an equation, and says whether it was one.
+fn Reader.write_equation(mut r: Reader, object: Node) -> bool {
+    if r.files.name(object) != "math" { return false }
+    let .Some(xml) = r.equation(object) else { return false }
+    r.put(xml)
+    true
+}
+
+/// What is inside of an object: the element `chart`, `spreadsheet`, `text` and so on.
+priv fn Files.object_body(f: Files, object: Node) -> Option<Node> { f.first(f.child(object, "body")?) }
+
+/// The title of a chart, for its picture.
+fn Reader.object_title(r: Reader, object: Node) -> Option<str> {
+    let body = r.files.object_body(object)?
+    let title = r.files.text_in(r.files.child(body, "chart")?, "title")?
+    if title.trim().is_empty() { .None } else { .Some(title.trim().clone()) }
+}
+
+/// The text of a box for an object without a picture that can be shown. None when there is no text in it either.
+fn Reader.object_text(mut r: Reader, object: Node, width: i64) -> Option<str> {
+    let body = r.files.object_body(object)?
+    let lines: Vec<str> = []
+    let after: Vec<str> = []
+    let tables: Vec<Vec<Vec<str>>> = []
+    match r.files.name(body) {
+        "chart" => {
+            let chart = r.files.child(body, "chart")?
+            for name in ["title", "subtitle"] { if r.files.text_in(chart, name) is .Some(text) { lines.push(text.trim().clone()) } }
+            if r.files.child(chart, "plot-area") is .Some(area) {
+                let at = r.files.first(area)
+                while at is .Some(part) {
+                    if !r.step(part) { return .None }
+                    at = r.files.next(part)
+                    if r.files.name(part) == "axis" { if r.files.text_in(part, "title") is .Some(text) { after.push(text.trim().clone()) } }
+                }
+            }
+            if r.files.child(chart, "table") is .Some(table) { tables.push(r.values_of(table)) }
+        }
+        "spreadsheet" => {
+            let at = r.files.first(body)
+            while at is .Some(part) {
+                if !r.step(part) || tables.len() == 10 { break }
+                at = r.files.next(part)
+                if r.files.name(part) == "table" { tables.push(r.values_of(part)) }
+            }
+        }
+        _ => lines = r.lines_in(body)
+    }
+    let has_values = false
+    for table in tables { if !table.is_empty() { has_values = true } }
+    let has_lines = false
+    for line in lines { if !line.is_empty() { has_lines = true } }
+    if !has_values && !has_lines { return .None }
+
+    let saved = r.begin_inner()
+    let mark = r.marked()
+    let here = r.outside()
+    for line in lines { r.line(line, here) }
+    for table in tables { r.values(table, width, here) }
+    for line in after { r.line(line, here) }
+    r.forget(mark)
+    if tables.len() > 0 && after.is_empty() { r.empty_para(.None, 0) }
+    let text = r.end_inner(move saved, 0)
+    .Some(r.story.take_in(move text))
+}
+
+priv fn Reader.line(mut r: Reader, text: str, here: u64) {
+    if text.is_empty() { return }
+    r.write(text, here)
+    r.end_para(doc_files.wml.Para {}, here, .None)
+}
+
+/// The paragraphs of a text or a drawing.
+priv fn Reader.lines_in(mut r: Reader, body: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: Option<office_files.NodeId> = .Some(body.id)
+    while at is .Some(id) {
+        let node = Node { file: body.file, id }
+        if !r.step(node) || out.len() == MAX_OBJECT_LINES { break }
+        at = r.files.trees[body.file].next_inside(body.id, id)
+        if !r.files.trees[body.file].is_element(id) { continue }
+        let kind = r.files.name(node)
+        if kind == "p" || kind == "h" { out.push(r.files.text_of(node).trim().clone()) }
+    }
+    out
+}
+
+/// The texts of a table, without what is empty behind the last ones.
+priv fn Reader.values_of(mut r: Reader, table: Node) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let gap: u64 = 0
+    r.add_values(table, 0, mut gap, mut out)
+    out
+}
+
+priv fn Reader.add_values(mut r: Reader, node: Node, depth: u64, mut gap: u64, mut out: Vec<Vec<str>>) {
+    let at = r.files.first(node)
+    while at is .Some(part) {
+        if !r.step(part) || out.len() >= MAX_OBJECT_ROWS { return }
+        at = r.files.next(part)
+        let kind = r.files.name(part)
+        if kind != "table-row" {
+            if kind.starts_with("table-") && depth < MAX_NESTING { r.add_values(part, depth + 1, mut gap, mut out) }
+            continue
+        }
+        let times = r.files.count(part, "number-rows-repeated", MAX_OBJECT_ROWS)
+        let row = r.values_in(part)
+        if row.is_empty() {
+            gap += times
+            continue
+        }
+        if !out.is_empty() { for _ in 0..std.num.min(gap, MAX_GAP) { out.push([]) } }
+        gap = 0
+        for _ in 0..std.num.min(times, MAX_OBJECT_ROWS - std.num.min(out.len(), MAX_OBJECT_ROWS)) { out.push(row.clone()) }
+    }
+}
+
+priv fn Reader.values_in(mut r: Reader, row: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = r.files.first(row)
+    // The cells with text so far.
+    let used: u64 = 0
+    while at is .Some(cell) {
+        if !r.step(cell) || out.len() >= MAX_OBJECT_COLUMNS { break }
+        at = r.files.next(cell)
+        let text = r.files.text_of(cell).trim().clone()
+        if text.is_empty() { text = r.files.attr(cell, "value") ?? "" }
+        // Charts have this where there is no value.
+        if text == "NaN" { text = "" }
+        for _ in 0..std.num.min(r.files.count(cell, "number-columns-repeated", MAX_OBJECT_COLUMNS), MAX_OBJECT_COLUMNS - out.len()) { out.push(text.clone()) }
+        if !text.is_empty() { used = out.len() }
+    }
+    out.truncate(used)
+    out
+}
+
+/// Writes a small table.
+priv fn Reader.values(mut r: Reader, rows: Vec<Vec<str>>, width: i64, here: u64) {
+    let columns: u64 = 0
+    for row in rows { columns = std.num.max(columns, row.len()) }
+    if columns == 0 { return }
+    r.story.end_table(r.depth)
+    r.depth += 1
+    let line = doc_files.wml.Border { style: "single", size: 4, space: 0, color: .Auto }
+    for row in rows {
+        if r.is_full { break }
+        let out = doc_files.wml.Row {}
+        for i in 0..columns {
+            out.cells.push(doc_files.wml.Cell {
+                width: std.num.max(width / columns.to_i64(), 200)
+                borders: doc_files.wml.Edges { top: .Some(line.clone()), left: .Some(line.clone()), bottom: .Some(line.clone()), right: .Some(line.clone()) }
+            })
+            if i < row.len() { if !row[i].is_empty() { r.write(row[i], here) } }
+            r.end_para(doc_files.wml.Para {}, here, .None)
+            r.story.end_cell(r.depth)
+        }
+        r.story.end_row(r.depth, move out)
+    }
+    r.depth -= 1
+}

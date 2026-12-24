@@ -1,0 +1,83 @@
+/// Objects of other programs in the text. Each has a folder of its own in the file, and its name is a number that the text names.
+///
+/// Word shows a picture of an object, which is in the text for the most part. This has what the text lacks: equations, and the
+/// pictures of files that only have them with the object.
+namespace doc_older
+
+/// The bytes that are read of all equations, and of all pictures.
+priv const MAX_EQUATIONS: u64 = 2097152
+priv const MAX_OBJECT_PICTURES: u64 = 67108864
+/// The folder of all objects, and the pictures in one: a metafile with its size before it, and one with a longer head.
+priv const POOL: str = "ObjectPool"
+priv const METAFILE: str = "\x03META"
+priv const PRESENTATION: str = "\x02OlePres000"
+priv const EMU_PER_HUNDREDTH: i64 = 360
+
+struct EmbeddedObject {
+    /// An element `m:oMath`.
+    equation: Option<str> = .None
+    /// A bare Windows metafile.
+    picture: Vec<u8> = []
+    /// The size of the picture in hundredths of a millimetre.
+    width: i64 = 0
+    height: i64 = 0
+}
+
+/// All objects of a file by their numbers.
+fn read_objects(file: [u8], streams: Streams) -> std.BTreeMap<u64, EmbeddedObject> {
+    let out: std.BTreeMap<u64, EmbeddedObject> = std.BTreeMap.new()
+    let pool = streams.folders.get_cloned(plain_name(POOL)) ?? return out
+    // A damaged file can have the same entries in many folders.
+    let left = streams.list.len() / ENTRY_SIZE * 2 + 16
+    let (equations, pictures) = (MAX_EQUATIONS, MAX_OBJECT_PICTURES)
+    for folder in entries_below(streams.list, pool, mut left) {
+        if folder.kind != 1 || !folder.name.starts_with("_") { continue }
+        let number: Option<u64> = try std.num.parse_u64("${folder.name[1..folder.name.len()]}")
+        let id = number ?? continue
+        let made = EmbeddedObject {}
+        for entry in entries_below(streams.list, folder.top, mut left) {
+            if entry.kind != 2 { continue }
+            let size = entry.place.size
+            if entry.name == plain_name(NATIVE) || entry.name == plain_name(OLDER_NATIVE) {
+                if made.equation.is_some() || size > equations { continue }
+                equations -= size
+                made.equation = equation_of_stream(streams.read_place(file, entry.place))
+            } else if entry.name == plain_name(METAFILE) || entry.name == plain_name(PRESENTATION) {
+                if !made.picture.is_empty() || size > pictures { continue }
+                pictures -= size
+                made.take_picture(streams.read_place(file, entry.place), entry.name == plain_name(METAFILE))
+            }
+        }
+        if made.equation.is_some() || !made.picture.is_empty() { out.insert(id, made) }
+    }
+    out
+}
+
+/// Reads the picture of an object. Only metafiles in hundredths of a millimetre are taken, which all are that programs write.
+priv fn EmbeddedObject.take_picture(mut o: EmbeddedObject, data: [u8], is_short: bool) {
+    let at: u64 = 8
+    if is_short {
+        if !(u16_at(data, 0) == .Some(7) || u16_at(data, 0) == .Some(8)) { return }
+        o.width = i16_at(data, 2) ?? 0
+        o.height = i16_at(data, 4) ?? 0
+    } else {
+        // The kind of picture as a number, and what device it is for.
+        if u32_at(data, 0) != .Some(0xffffffff) || u32_at(data, 4) != .Some(3) { return }
+        at = 8 + std.num.max(u32_at(data, 8) ?? 0, 4)
+        o.width = i32_at(data, at + 16) ?? 0
+        o.height = i32_at(data, at + 20) ?? 0
+        at += 28
+    }
+    let picture = rest(data, at)
+    if o.width > 0 && o.height > 0 && std.bytes.starts_with(picture, b"\x01\0\x09\0") { o.picture = picture.to_vec() }
+}
+
+/// The picture of an object that has none in the text.
+fn Painter.object(mut p: Painter, file: File, id: u64) -> Option<doc_files.wml.Drawing> {
+    let object = file.objects.get_view(id)?
+    if object.picture.is_empty() || object.picture.len() > p.bytes_left { return .None }
+    p.bytes_left -= object.picture.len()
+    let sides: [i64; 4] = [0, 0, object.width, object.height]
+    let media = p.media.add(doc_files.wml.placeable(object.picture, sides, 2540))?
+    .Some(doc_files.wml.Drawing { width: object.width * EMU_PER_HUNDREDTH, height: object.height * EMU_PER_HUNDREDTH, content: .Picture(doc_files.wml.Picture { media }) })
+}

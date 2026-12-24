@@ -1,0 +1,348 @@
+/// Equations in new text, which models read and write as LaTeX.
+///
+/// In Markdown an equation is LaTeX in a code span between dollar signs, or a block of code in the language `math` when it stands
+/// alone. No other text looks like that, so it always becomes an equation of Word, if it can be read. `documents` writes them so.
+/// LaTeX between bare dollar signs, as in `$$x^2$$`, is only one when the caller says `"equations": true`, as prices have that sign too.
+namespace doc_edit
+
+/// Text with one of these as its character style is LaTeX: of an equation in a line, and of one that stands alone. No file can have styles with such names.
+const EQUATION: str = "\u{1}equation"
+const EQUATION_ALONE: str = "\u{1}equation alone"
+
+fn is_equation(run: Run) -> bool { run.format.style == .Some(EQUATION) || run.format.style == .Some(EQUATION_ALONE) }
+
+fn can_read(latex: str) -> bool {
+    let math = drawing_math.parse_latex(latex) catch { drawing_math.Error { .. } => return false }
+    !math.is_empty()
+}
+
+fn read_latex(text: str) -> drawing_math.Math fails { Error } {
+    let math = drawing_math.parse_latex(text) catch { drawing_math.Error { message } => fail error("The equation ${std.json.encode(clipped(text, 80))} can't be read as LaTeX. $message") }
+    if math.is_empty() { fail error("The equation is empty.") }
+    math
+}
+
+priv fn clipped(text: str, size: u64) -> str { if text.len() <= size { "$text" } else { "${text[0..text.floor_char_boundary(size)]}..." } }
+
+/// An equation as text for people, such as `(a+b)/2`.
+fn equation_words(latex: str) -> str {
+    let math = drawing_math.parse_latex(latex) catch { drawing_math.Error { .. } => return "$latex" }
+    math.to_text().replace("\n", " ")
+}
+
+/// The element for an equation. Its letters have the color and the size that a run in its place would have.
+fn Editor.new_equation(mut e: Editor, tree: u64, base: Base, run: Run) -> office_files.NodeId fails { Error } {
+    let math = read_latex(run.text)?
+    math.is_display = run.format.style == .Some(EQUATION_ALONE)
+    let format = run.format.clone()
+    format.style = .None
+    let model = e.new_run(tree, base, Run { text: "x", format })?
+    let look = drawing_math.XmlLook { flavor: .Word }
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    // The run may be in a link.
+    let own = if x.is(model, "r") { model } else { x.child(model, "r") ?? model }
+    if x.child(own, "rPr") is .Some(props) { for item in x.elements(props) { if is_among(x.tag(item), ["color", "sz", "szCs", "highlight"]) { look.after_font.push(x.outer(item)) } } }
+    e.new_block(tree, math.to_xml(look))?
+}
+
+// ---- LaTeX between dollar signs ----
+
+/// New blocks in whose text dollar signs mark equations, when `is_asked`.
+fn with_equations(move blocks: Vec<BlockSpec>, is_asked: bool) -> Vec<BlockSpec> fails { Error } {
+    if !is_asked { return blocks }
+    let out: Vec<BlockSpec> = Vec.with_capacity(blocks.len())
+    for block in blocks {
+        out.push(match block {
+            .Paragraph(s) => {
+                let new = s.clone()
+                new.runs = split_equations(s.runs)?
+                .Paragraph(new)
+            }
+            .Heading(s) => .Heading(HeadingSpec { runs: split_equations(s.runs)?, level: s.level })
+            .List(s) => {
+                let new = s.clone()
+                for item in mut new.items { item.runs = split_equations(item.runs)? }
+                .List(new)
+            }
+            .Table(s) => {
+                let new = s.clone()
+                for row in mut new.rows { for cell in mut row { cell.runs = split_equations(cell.runs)? } }
+                .Table(new)
+            }
+            .Quote(runs) => .Quote(split_equations(runs)?)
+            .Callout(s) => .Callout(CalloutSpec { runs: split_equations(s.runs)?, title: s.title.clone() })
+            _ => block.clone()
+        })
+    }
+    out
+}
+
+/// Runs with the equations in them as runs of their own. `\$$` is a dollar sign, and so is one without a partner, as in `$$5 and $$10`.
+fn split_equations(runs: Vec<Run>) -> Vec<Run> fails { Error } {
+    let out: Vec<Run> = []
+    for run in runs { if is_equation(run) || run.format.code == .Some(true) { out.push(run.clone()) } else { split_dollars(run, mut out)? } }
+    let is_alone = !(out.any { run => !is_equation(run) && !run.text.trim().is_empty() })
+    for run in mut out { if is_equation(run) && !is_alone { run.format.style = .Some(EQUATION) } }
+    out
+}
+
+priv fn split_dollars(run: Run, mut out: Vec<Run>) fails { Error } {
+    let text = run.text
+    let words = ""
+    // Whether two dollar signs have no others after them.
+    let is_lone = false
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at..].starts_with("\\$$") {
+            words.push("$$")
+            at += 2
+            continue
+        }
+        if text.byte(at) != '$' {
+            let next = at + 1
+            while next < text.len() && !(text.byte(next) is '$' | '\\') { next += 1 }
+            words.push(text[at..next])
+            at = next
+            continue
+        }
+        let mark: u64 = if text[at..].starts_with("$$$$") { 2 } else { 1 }
+        let found: Option<u64> = if mark == 2 && is_lone { .None } else { closing_mark(text, at + mark, text.len(), mark, "") }
+        let .Some(end) = found else {
+            if mark == 2 { is_lone = true }
+            words.push(text[at..at + mark])
+            at += mark
+            continue
+        }
+        if text[at + mark..end].trim().is_empty() {
+            words.push(text[at..end])
+            at = end
+            continue
+        }
+        if !words.is_empty() { out.push(Run { text: std.mem.replace(mut words, ""), format: run.format.clone() }) }
+        let latex = "${text[at + mark..end]}"
+        let _ = read_latex(latex)?
+        let format = run.format.clone()
+        format.style = .Some(if mark == 2 { EQUATION_ALONE } else { EQUATION })
+        out.push(Run { text: latex, format })
+        at = end + mark
+    }
+    if !words.is_empty() { out.push(Run { text: words, format: run.format.clone() }) }
+}
+
+priv fn is_gap(c: u8) -> bool { c is ' ' | '\t' | '\n' | '\r' }
+
+/// The end of an equation that starts at a place. In a line there is no space at its start and end, and no digit after it. It has none of `stops`,
+/// with which code or the next cell begins.
+priv fn closing_mark(text: str, from: u64, to: u64, mark: u64, stops: str) -> Option<u64> {
+    if from >= to { return .None }
+    if mark == 1 && is_gap(text.byte(from)) { return .None }
+    let at = from
+    while at < to {
+        let c = text.byte(at)
+        if c == '\\' {
+            at += 2
+            continue
+        }
+        for i in 0..stops.len() { if stops.byte(i) == c { return .None } }
+        if c == '$' && at > from {
+            if mark == 2 { if at + 1 < to && text.byte(at + 1) == '$' { return .Some(at) } } else {
+                let is_money = at + 1 < to && std.text.is_ascii_digit(text.byte(at + 1))
+                return if is_money || is_gap(text.byte(at - 1)) { .None } else { .Some(at) }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Markdown whose equations between dollar signs are written as those that [[markdown_blocks]] knows. Otherwise `_` and `\` in them would be signs of
+/// Markdown. What is in code stays as it is.
+fn marked_markdown(text: str) -> str fails { Error } {
+    let out = ""
+    // The signs around a block of code, and how many there are at least at its end.
+    let fence: (u8, u64) = (0, 0)
+    let at: u64 = 0
+    // Where the paragraph or table ends that was looked at last.
+    let end: u64 = 0
+    let in_table = false
+    let line_start = true
+    let start: u64 = 0
+    // Up to here, two dollar signs have no others after them.
+    let lone_until: u64 = 0
+    while at < text.len() {
+        if line_start {
+            start = at
+            line_start = false
+            let stop = std.bytes.find_byte(text, at, text.len(), '\n')
+            let (mark, count) = fence_in(text[at..stop], fence)
+            if fence.1 > 0 || count > 0 {
+                if fence.1 == 0 { fence = (mark, count) } else if count > 0 { fence = (0, 0) }
+                let next = std.num.min(stop + 1, text.len())
+                out.push(text[at..next])
+                at = next
+                line_start = true
+                continue
+            }
+            if at >= end {
+                let (next, is_table) = paragraph_at(text, at)
+                end = next
+                in_table = is_table
+            }
+        }
+        let c = text.byte(at)
+        if c == '\n' { line_start = true }
+        if c == '`' {
+            let to = code_end(text, at, end)
+            out.push(text[at..to])
+            at = to
+            continue
+        }
+        if c == '\\' && at + 1 < text.len() && text.byte(at + 1) != '\n' && text.byte(at + 1) < 128 {
+            out.push(text[at..at + 2])
+            at += 2
+            continue
+        }
+        if c != '$' {
+            let next = at + 1
+            while next < text.len() && !(text.byte(next) is '$' | '\\' | '`' | '\n') { next += 1 }
+            if c == '\n' { next = at + 1 }
+            out.push(text[at..next])
+            at = next
+            continue
+        }
+        let mark: u64 = if text[at..].starts_with("$$$$") { 2 } else { 1 }
+        let found: Option<u64> = if mark == 2 && at < lone_until { .None } else { closing_mark(text, at + mark, end, mark, if in_table { "`|" } else { "`" }) }
+        let .Some(close) = found else {
+            if mark == 2 { lone_until = if in_table { at } else { end } }
+            out.push(text[at..at + mark])
+            at += mark
+            continue
+        }
+        if text[at + mark..close].trim().is_empty() {
+            out.push(text[at..close])
+            at = close
+            continue
+        }
+        // Lines in a quote or an item each begin with its signs.
+        let before = text[start..at]
+        let latex = ""
+        for line in text[at + mark..close].clone().split("\n") {
+            if !latex.is_empty() { latex.push(" ") }
+            latex.push(after_signs(line).trim())
+        }
+        latex = "${latex.trim()}"
+        let _ = read_latex(if in_table { latex.replace("\\|", "|") } else { latex.clone() })?
+        let rest = std.bytes.find_byte(text, close + mark, text.len(), '\n')
+        if mark == 2 && is_line_head(before) && text[close + mark..rest].trim().is_empty() && !in_table {
+            let head = ""
+            for i in 0..before.len() { head.push(if before.byte(i) is '>' | '\t' { before[i..i + 1] } else { " " }) }
+            out.push("```math\n$head$latex\n$head```")
+        } else { out.push("$$`$latex`$$") }
+        at = close + mark
+        // The lines that it went over are done.
+        if text[start..at].contains("\n") { start = at }
+    }
+    out
+}
+
+/// A line without the signs of quotes and the space that it begins with.
+priv fn after_signs(line: str) -> view str from { line } {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) is '>' | ' ' | '\t' { at += 1 }
+    line[at..]
+}
+
+/// Whether there is nothing in front of a place in its line but the signs of quotes and of an item.
+priv fn is_line_head(text: str) -> bool {
+    let rest = after_signs(text)
+    if rest.is_empty() { return true }
+    if !rest.ends_with(" ") { return false }
+    let mark = rest.trim()
+    if mark is "-" | "*" | "+" { return true }
+    if mark.len() < 2 || !(mark.byte(mark.len() - 1) is '.' | ')') { return false }
+    for i in 0..mark.len() - 1 { if !std.text.is_ascii_digit(mark.byte(i)) { return false } }
+    true
+}
+
+/// Which signs of a block of code a line has, and how many. None that can't end the open one.
+priv fn fence_in(line: str, open: (u8, u64)) -> (u8, u64) {
+    let at: u64 = 0
+    // Past the signs of quotes and items.
+    while at < line.len() && (line.byte(at) is ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')' || std.text.is_ascii_digit(line.byte(at))) { at += 1 }
+    if at == line.len() { return (0, 0) }
+    let mark = line.byte(at)
+    if !(mark is '`' | '~') || !is_line_head(line[0..at]) { return (0, 0) }
+    let count: u64 = 0
+    while at + count < line.len() && line.byte(at + count) == mark { count += 1 }
+    let rest = line[at + count..]
+    if open.1 > 0 { return if mark == open.0 && count >= open.1 && rest.trim().is_empty() { (mark, count) } else { (0, 0) } }
+    if count < 3 || (mark == '`' && rest.contains("`")) { (0, 0) } else { (mark, count) }
+}
+
+/// Where the lines without an empty one between them end, and whether they are a table.
+priv fn paragraph_at(text: str, from: u64) -> (u64, bool) {
+    let at = from
+    let is_table = false
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = after_signs(text[at..stop]).trim()
+        if line.is_empty() { return (std.num.max(at, from + 1), is_table) }
+        if at > from && line.contains("-") && line.contains("|") {
+            let is_rule = true
+            for i in 0..line.len() { if !(line.byte(i) is '-' | ':' | '|' | ' ') { is_rule = false } }
+            if is_rule { is_table = true }
+        }
+        at = std.num.min(stop + 1, text.len())
+    }
+    (at, is_table)
+}
+
+/// Where the code ends that begins at a place, or the backticks there when it has no end.
+priv fn code_end(text: str, from: u64, to: u64) -> u64 {
+    let size: u64 = 0
+    while from + size < text.len() && text.byte(from + size) == '`' { size += 1 }
+    let at = from + size
+    while at < to {
+        let next = std.bytes.find_byte(text, at, to, '`')
+        let count: u64 = 0
+        while next + count < to && text.byte(next + count) == '`' { count += 1 }
+        if count == size { return next + count }
+        at = std.num.max(next + count, at + 1)
+    }
+    from + size
+}
+
+// ---- Equations in Markdown ----
+
+/// Reads an event that is a part of an equation in a line. False for all others.
+fn BlockReader.equation(mut r: BlockReader, d: markdown.Document, at: u64) -> bool {
+    match d.events[at] {
+        .Text(span) => {
+            if !r.is_after_equation { return false }
+            r.is_after_equation = false
+            r.text(d, d.text_of(span)[1..])
+            true
+        }
+        .Code(span) => {
+            if r.next_equation >= d.equations.len() || d.equations[r.next_equation] != at { return false }
+            r.next_equation += 1
+            if r.aim != .Runs || r.runs.is_empty() || at + 1 >= d.events.len() { return false }
+            let .Text(after) = d.events[at + 1] else { return false }
+            let last = r.runs.len() - 1
+            if is_mark(r.runs[last]) || !r.runs[last].text.ends_with("$$") || !d.text_of(after).starts_with("$$") { return false }
+            let latex = d.text_of(span)
+            if !can_read(latex) { return false }
+            let format = r.runs[last].format.clone()
+            format.style = .Some(EQUATION)
+            let words = "${r.runs[last].text[0..r.runs[last].text.len() - 1]}"
+            if words.is_empty() { let _ = r.runs.try_pop() } else { r.runs[last].text = words }
+            r.runs.push(Run { text: "$latex", format })
+            r.is_after_equation = true
+            true
+        }
+        _ => false
+    }
+}
+
+/// Text that stands for something else, to which no more text can be added.
+fn is_mark(run: Run) -> bool { is_note_mark(run) || is_equation(run) }

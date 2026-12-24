@@ -112,12 +112,17 @@ fn PlainText.word(mut p: PlainText, word: str, value: Option<i64>) {
 }
 
 /// The text of a file, about `limit` bytes of it at most. Cells end with ` | `.
-pub fn plain_text(bytes: [u8], limit: u64) -> str {
+pub fn plain_text(bytes: [u8], limit: u64) -> str { plain_within(bytes, limit, .All) }
+
+fn plain_within(bytes: [u8], limit: u64, extent: Extent) -> str {
     let p = PlainText {}
     let tokens = Tokens {}
     let spare = StandIns {}
+    let is_opened = false
     loop {
         let token = tokens.next(bytes)
+        let was_opened = is_opened || extent == .LikeRust
+        is_opened = token == .Open
         if token == .Text {
             let from = spare.skip(tokens.from, tokens.to)
             if !p.state.is_skipped { p.bytes.push_bytes(bytes[from..tokens.to]) }
@@ -137,8 +142,9 @@ pub fn plain_text(bytes: [u8], limit: u64) -> str {
             .Close => {
                 p.close()
                 spare.left = 0
+                if p.stack.is_empty() && extent == .All && !goes_on(bytes[tokens.at..]) { break }
             }
-            .Optional => p.state.is_skipped = true
+            .Optional => if was_opened { p.state.is_skipped = true }
             .Char(c) => if !spare.take_one() && !p.state.is_skipped { p.out.push(std.text.from_scalar(c)) }
             .Word => {
                 if tokens.word == "u" {

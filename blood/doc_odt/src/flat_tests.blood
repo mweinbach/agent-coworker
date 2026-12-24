@@ -1,0 +1,84 @@
+/// Flat files become what the same document in an archive does.
+namespace doc_odt
+
+const FLAT: str = "office:mimetype=\"application/vnd.oasis.opendocument.text\""
+
+/// What is inside of the first element of an XML file.
+fn inside_root(xml: str) -> str {
+    let from = (xml.find(">") catch { NotFound => return "" }) + 1
+    let to = std.text.rfind(xml, "</") catch { NotFound { .. } => return "" }
+    if from > to { "" } else { xml[from..to].clone() }
+}
+
+fn flat_of(parts: std.BTreeMap<str, str>) -> str {
+    let styles = inside_root(parts.get_cloned("styles.xml") ?? "")
+    "<?xml version=\"1.0\"?>\n<office:document $NAMES $FLAT>$styles${inside_root(parts.get_cloned("content.xml") ?? "")}</office:document>"
+}
+
+/// A flat file doesn't say which of its lists are for headers, so the new document has a second set that nothing uses.
+fn without_lists(all: str) -> str {
+    let out = ""
+    for part in all.split("=== ") { if !part.starts_with("word/numbering.xml") { out.push("=== $part") } }
+    out
+}
+
+test "every sample is the same document in one file" {
+    provide { std.sys.Host } {
+        let compared: u64 = 0
+        for s in samples() {
+            // The others have names of their own for the parts of XML, or objects in files of their own.
+            let content = s.parts.get_cloned("content.xml") ?? ""
+            if !content.starts_with("<office:document-content $NAMES>") || s.parts.len() != 2 { continue }
+            let flat = std.bytes.of_str(flat_of(s.parts))
+            assert is_odt(flat)
+            assert without_lists(all_of("", flat)) == without_lists(all_of("", zipped(s.parts, [])))
+            compared += 1
+        }
+        assert compared > 15
+    }
+}
+
+test "pictures, headers and what a flat file says about itself" {
+    provide { std.sys.Host } {
+        let digits = std.enc.base64_str(picture(), .Standard)
+        let lines = "\n      ${digits[..40]}\n      ${digits[40..]}\n     "
+        let meta = "<office:meta><dc:title>Plan</dc:title></office:meta><office:settings><c:config-item xmlns:c=\"c\" c:name=\"ProtectForm\">true</c:config-item></office:settings>"
+        let shared = "<office:automatic-styles><style:page-layout style:name=\"L\"/></office:automatic-styles><office:master-styles><style:master-page style:name=\"Standard\" style:page-layout-name=\"L\"><style:header><text:p>On top</text:p></style:header></style:master-page></office:master-styles>"
+        let frame = "<draw:frame text:anchor-type=\"as-char\" svg:width=\"1in\" svg:height=\"1in\"><draw:image><office:binary-data>$lines</office:binary-data></draw:image></draw:frame>"
+        let body = "<office:body><office:text><text:p>Before$frame</text:p><text:p>After</text:p></office:text></office:body>"
+        let file = std.bytes.of_str("\u{feff}<?xml version=\"1.0\"?><office:document $NAMES $FLAT>$meta$shared$body</office:document>")
+        let parts = read(file)?.parts
+        assert parts.media.items.len() == 1
+        assert parts.media.items[0].bytes == picture()
+        assert parts.body.xml.contains("<pic:pic")
+        assert parts.bands.any { b => b.text.xml.contains("On top") }
+        assert parts.properties.title == "Plan"
+        assert restrictions(file).protection.edit == .Some(.Forms)
+        // Neither the header nor the letters of the picture are text of the document.
+        assert plain_text(file)? == "Before\nAfter\n"
+    }
+}
+
+test "other XML files are no documents" {
+    let sheet = "<office:document xmlns:office=\"o\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body/></office:document>"
+    for text in ["", "<", "  ", "<a/>", sheet, "text", "<office:document", "<?xml version=\"1.0\"?>"] { assert !is_odt(std.bytes.of_str(text)) }
+    let cut = std.bytes.of_str("<office:document xmlns:office=\"o\" $FLAT><office:body><office:text>")
+    assert is_odt(cut)
+    assert problem_of(cut) == "The .odt file is damaged."
+}
+
+test "damaged flat files end" {
+    provide { std.sys.Host } {
+        let whole = std.bytes.of_str(flat_of(parts_of("", "<text:p>One<text:s/>two</text:p><table:table><table:table-row><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row></table:table>", "")))
+        let seed: u64 = 7
+        for _ in 0..400 {
+            let bytes = whole.clone()
+            for _ in 0..3 {
+                seed = std.u64.wrapping_mul(seed, 6364136223846793005) ^ 1442695040888963407
+                bytes[(seed >> 20) % bytes.len()] = ((seed >> 50) & 0x7f).to_u8()
+            }
+            let made = all_of("", bytes)
+            assert !made.is_empty()
+        }
+    }
+}

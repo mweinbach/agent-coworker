@@ -1,0 +1,147 @@
+/// What Markdown has no form for is said in the text all the same.
+namespace documents
+
+priv const NAMES_USED: str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#
+
+/// A document of this XML. The parts have the ids `r0`, `r1` and so on. Each has a name, a kind and what is in it.
+priv fn file_of(body: str, parts: Vec<(str, str, str)>) -> Vec<u8> fails { office_files.Error } {
+    let out = office_files.ArchiveWriter.new()
+    out.add("word/document.xml", bytes_of("<w:document $NAMES_USED><w:body>$body</w:body></w:document>"), true)
+    let links = ""
+    for i in 0..parts.len() {
+        let (name, kind, inside) = parts[i].clone()
+        out.add("word/$name", bytes_of(inside.replace("NAMES", NAMES_USED)), true)
+        links.push("<Relationship Id=\"r$i\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/$kind\" Target=\"$name\"/>")
+    }
+    out.add("word/_rels/document.xml.rels", bytes_of("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$links</Relationships>"), true)
+    out.finish(bytes_of(""))?
+}
+
+priv fn shown(body: str) -> str fails { office_files.Error, Error } { to_text(file_of(body, [])?)? }
+
+priv fn p(text: str) -> str { "<w:p><w:r><w:t xml:space=\"preserve\">$text</w:t></w:r></w:p>" }
+
+priv fn cell(text: str, props: str) -> str { "<w:tc><w:tcPr>$props</w:tcPr>${p(text)}</w:tc>" }
+
+test "a table has a column for each cell, also when its first row is short" {
+    let short = "<w:tbl><w:tr>${cell("one", "")}</w:tr><w:tr>${cell("a", "")}${cell("b", "")}${cell("c", "")}</w:tr></w:tbl>"
+    assert shown(short)? == "| one |  |  |\n| --- | --- | --- |\n| a | b | c |\n"
+    let merged = "<w:tbl><w:tr>${cell("wide", "<w:gridSpan w:val=\"2\"/>")}${cell("tall", "<w:vMerge w:val=\"restart\"/>")}</w:tr><w:tr>${cell("a", "")}${cell("b", "")}${cell("", "<w:vMerge/>")}</w:tr></w:tbl>"
+    assert shown(merged)? == "| wide |  | tall |\n| --- | --- | --- |\n| a | b |  |\n\n<!-- merged cells: row 1, columns 1-2; rows 1-2, column 3 -->\n"
+    let gap = "<w:tbl><w:tr>${cell("a", "")}${cell("b", "")}</w:tr><w:tr><w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>${cell("c", "")}</w:tr></w:tbl>"
+    assert shown(gap)? == "| a | b |\n| --- | --- |\n|  | c |\n"
+    let inner = "<w:tbl><w:tr><w:tc>${p("before")}<w:tbl><w:tr>${cell("1", "")}${cell("2", "")}</w:tr><w:tr>${cell("3", "")}${cell("4", "")}</w:tr></w:tbl>${p("after")}</w:tc></w:tr></w:tbl>"
+    assert shown(inner)? == "| before<br>1 \\| 2<br>3 \\| 4<br>after |\n| --- |\n"
+}
+
+priv fn shape(inside: str) -> str {
+    "<w:r><w:drawing><wp:inline><wp:extent cx=\"914400\" cy=\"914400\"/><wp:docPr id=\"1\" name=\"s\" descr=\"Note\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr/><wps:txbx><w:txbxContent>$inside</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+}
+
+test "text boxes in text boxes are read" {
+    let inner = "<w:p><w:r><w:t>outer </w:t></w:r>${shape("${p("inner one")}${p("inner two")}")}</w:p>"
+    let text = shown("<w:p>${shape(inner)}</w:p>")?
+    assert text.contains("text box: outer") && text.contains("[text box: inner one") && text.contains("[text box: inner two")
+    let table = "<w:tbl><w:tr>${cell("a", "")}${cell("b", "")}</w:tr><w:tr>${cell("", "")}${cell("c", "")}</w:tr></w:tbl>${p("after")}"
+    assert shown("<w:p>${shape(table)}</w:p>")?.contains("[text box: a | b] [text box:  | c] [text box: after]")
+    // Many of them in each other would be a file made to do harm.
+    let deep = p("deepest")
+    for _ in 0..20 { deep = "<w:p>${shape(deep)}</w:p>" }
+    let read = said(try to_text(file_of(deep, [])?))
+    assert read.contains("text box: ") && read.len() < 2000
+}
+
+test "changes and comments are said where they are" {
+    let changed = "<w:p><w:r><w:t xml:space=\"preserve\">It is </w:t></w:r><w:del w:id=\"1\" w:author=\"Ann\"><w:r><w:delText>old</w:delText></w:r></w:del><w:ins w:id=\"2\" w:author=\"Bob\"><w:r><w:t>new</w:t></w:r></w:ins></w:p>"
+    assert shown(changed)? == "It is new <!-- tracked: deletion by Ann \"old\"; insertion by Bob \"new\" -->\n"
+    let body = "<w:p><w:commentRangeStart w:id=\"0\"/><w:r><w:t>said</w:t></w:r><w:commentRangeEnd w:id=\"0\"/><w:r><w:commentReference w:id=\"0\"/></w:r></w:p>"
+    let comments = "<w:comments NAMES><w:comment w:id=\"0\" w:author=\"Ann -- A\">${p("Is it --> so?")}</w:comment></w:comments>"
+    assert to_text(file_of(body, [("comments.xml", "comments", comments)])?)? == "said <!-- comment by Ann - - A on \"said\": Is it - -> so? -->\n"
+}
+
+priv fn r(text: str) -> str { "<m:r><m:t>$text</m:t></m:r>" }
+
+priv fn e(inside: str) -> str { "<m:e>$inside</m:e>" }
+
+test "equations are LaTeX" {
+    let samples: Vec<(str, str)> = [
+        ("<m:sSup>${e(r("x"))}<m:sup>${r("2")}</m:sup></m:sSup>${r("+1")}", "x^2+1"),
+        ("<m:f><m:num>${r("a")}</m:num><m:den>${r("b+c")}</m:den></m:f>", "\\frac{a}{b+c}"),
+        ("<m:rad><m:deg>${r("3")}</m:deg>${e(r("x"))}</m:rad>", "\\sqrt[3]{x}"),
+        ("<m:nary><m:naryPr><m:chr m:val=\"\u{2211}\"/></m:naryPr><m:sub>${r("i=0")}</m:sub><m:sup>${r("n")}</m:sup>${e(r("i"))}</m:nary>", "\\sum_{i=0}^n i"),
+        ("<m:d>${e(r("x"))}</m:d>", "\\left(x\\right)"),
+        ("<m:d><m:dPr><m:begChr m:val=\"[\"/><m:endChr m:val=\"]\"/></m:dPr>${e("<m:m><m:mr>${e(r("1"))}${e(r("0"))}</m:mr><m:mr>${e(r("0"))}${e(r("1"))}</m:mr></m:m>")}</m:d>", "\\begin{bmatrix}1 & 0 \\\\ 0 & 1\\end{bmatrix}"),
+        ("<m:func><m:fName>${r("sin")}</m:fName>${e(r("\u{3b1}"))}</m:func>", "\\sin \\alpha"),
+    ]
+    for (math, wanted) in samples {
+        assert shown("<w:p><w:r><w:t xml:space=\"preserve\">So </w:t></w:r><m:oMath>$math</m:oMath></w:p>")? == "So $$`$wanted`$$\n"
+        assert shown("<w:p><m:oMathPara><m:oMath>$math</m:oMath></m:oMathPara></w:p>")? == "```math\n$wanted\n```\n"
+    }
+}
+
+test "equations of the old editor are LaTeX" {
+    let records: [u8] = [3, 1, 1, 3, 0, 10, 1, 2, 0x83, 120, 0, 2, 0x86, 43, 0, 2, 0x88, 50, 0, 0, 0]
+    let native = std.bytes.Bytes.new()
+    for n in [28u16, 0, 2, 0] { native.push_u16_le(n) }
+    native.push_u32_le(records.len.to_u32())
+    for _ in 0..16 { native.push_byte(0) }
+    native.push_bytes(records)
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Equation Native", native.clone().into_vec())?
+    for (program, wanted) in [("Equation.3", "So $$`x+2`$$ it is\n"), ("Excel.Sheet.8", "So [picture] it is\n")] {
+        let out = office_files.ArchiveWriter.new()
+        out.add("word/document.xml", bytes_of("<w:document $NAMES_USED xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:v=\"urn:schemas-microsoft-com:vml\"><w:body><w:p><w:r><w:t xml:space=\"preserve\">So </w:t></w:r><w:r><w:object><v:shape style=\"width:50pt;height:20pt\"><v:imagedata r:id=\"r1\"/></v:shape><o:OLEObject Type=\"Embed\" ProgID=\"$program\" r:id=\"r0\"/></w:object></w:r><w:r><w:t xml:space=\"preserve\"> it is</w:t></w:r></w:p></w:body></w:document>"), true)
+        out.add("word/_rels/document.xml.rels", bytes_of("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r0\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"embeddings/a.bin\"/></Relationships>"), true)
+        out.add("word/embeddings/a.bin", file.write()?, true)
+        assert to_text(out.finish(bytes_of(""))?)? == wanted
+    }
+}
+
+priv const CHART: str = r#"<c:chartSpace NAMES><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>2025</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>North</c:v></c:pt><c:pt idx="1"><c:v>South</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>1.5</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#
+
+test "a chart says its title and values" {
+    let body = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"914400\" cy=\"914400\"/><wp:docPr id=\"1\" name=\"c\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart r:id=\"r0\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    let read = to_text(file_of(body, [("chart1.xml", "chart", CHART)])?)?
+    assert read == "[chart: Sales; column chart; 2025: North = 1.5, South = 2]\n"
+}
+
+test "headers, footers and fields are said" {
+    let section = "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"r0\"/><w:footerReference w:type=\"first\" r:id=\"r1\"/></w:sectPr>"
+    let page = "<w:p><w:r><w:t xml:space=\"preserve\">Page </w:t></w:r><w:fldSimple w:instr=\" PAGE \"><w:r><w:t>4</w:t></w:r></w:fldSimple></w:p>"
+    let read = to_text(file_of("${p("text")}$section", [("header1.xml", "header", "<w:hdr NAMES>${p("Secret")}</w:hdr>"), ("footer1.xml", "footer", "<w:ftr NAMES>$page</w:ftr>")])?)?
+    assert read == "text\n\n<!-- header: Secret -->\n<!-- footer of the first page: Page {PAGE} -->\n"
+    let empty = "<w:p><w:r><w:t xml:space=\"preserve\">Dear </w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText> MERGEFIELD Name </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>"
+    assert shown(empty)? == "Dear <!-- field without a result: MERGEFIELD Name -->\n"
+}
+
+test "small text over other text is said" {
+    let one = "<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>\u{3068}\u{3046}</w:t></w:r><w:r><w:t>\u{304d}</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>\u{6771}</w:t></w:r><w:r><w:t>\u{4eac}</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+    assert shown("<w:p>$one<w:r><w:t>!</w:t></w:r>$one</w:p>")? == "\u{6771}\u{4eac}<!-- spoken: \u{3068}\u{3046}\u{304d} -->!\u{6771}\u{4eac}<!-- spoken: \u{3068}\u{3046}\u{304d} -->\n"
+}
+
+test "code, quotes and numbers of other programs are found by their looks" {
+    let mono = "<w:rPr><w:rFonts w:ascii=\"Courier New\" w:hAnsi=\"Courier New\"/></w:rPr>"
+    assert shown("<w:p><w:r><w:t xml:space=\"preserve\">Run </w:t></w:r><w:r>$mono<w:t>ls -l *</w:t></w:r></w:p>")? == "Run `ls -l *`\n"
+    let bordered = "<w:p><w:pPr><w:pBdr><w:left w:val=\"single\" w:sz=\"8\"/></w:pBdr><w:ind w:left=\"360\"/></w:pPr><w:r><w:t>said</w:t></w:r></w:p>"
+    assert shown(bordered)? == "> said\n"
+}
+
+test "a long document reads in time that grows with its length" {
+    let body = std.bytes.Bytes.new()
+    for i in 0..20000 { body.push_str("<w:p><w:r><w:t>Text $i with a_b*c and `</w:t></w:r><w:ins w:id=\"$i\" w:author=\"A\"><w:r><w:t>new</w:t></w:r></w:ins></w:p>") }
+    let read = shown(body.to_str()?)?
+    assert read.split("tracked: insertion by A").len() == 20001
+}
+
+priv fn item(list: u64, level: u64, left: u64, text: str) -> str {
+    "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"$list\"/></w:numPr><w:ind w:left=\"$left\" w:hanging=\"360\"/></w:pPr><w:r><w:t>$text</w:t></w:r></w:p>"
+}
+
+test "a list with an id of its own is in the list that it goes further in than" {
+    let numbered = "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%2.\"/></w:lvl></w:abstractNum>"
+    let dots = "<w:abstractNum w:abstractNumId=\"1\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"\u{2022}\"/></w:lvl></w:abstractNum>"
+    let numbering = "<w:numbering NAMES>$numbered$dots<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>"
+    // Word writes it like this when somebody chooses other signs for the items further in.
+    let body = "${item(1, 1, 1080, "a")}${item(2, 0, 1440, "aa")}${item(2, 0, 1440, "ab")}${item(1, 1, 1080, "b")}${item(2, 0, 720, "out")}"
+    assert to_text(file_of(body, [("numbering.xml", "numbering", numbering)])?)? == "1. a\n   - aa\n   - ab\n2. b\n\n- out\n"
+}

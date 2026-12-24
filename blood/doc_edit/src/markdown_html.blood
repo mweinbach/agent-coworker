@@ -1,0 +1,224 @@
+/// HTML in Markdown: what it says stays, and the looks that Word has too.
+namespace doc_edit
+
+/// The longest tag that is looked into.
+priv const MAX_TAG: u64 = 1 << 16
+/// Tags in tags past this depth are only taken away.
+priv const MAX_TAGS: u64 = 32
+
+priv fn is_tag_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c | 0x20 >= 'a' && c | 0x20 <= 'z') }
+
+/// A tag, or something else in `<` and `>`, inside of text.
+fn BlockReader.tag(mut r: BlockReader, d: markdown.Document, text: str) {
+    if text.len() < 3 || text.len() > MAX_TAG { return }
+    let is_end = text.byte(1) == '/'
+    let from: u64 = if is_end { 2 } else { 1 }
+    let to = from
+    while to < text.len() && is_tag_byte(text.byte(to)) { to += 1 }
+    // Other names begin like these.
+    if to == from || (to < text.len() && !is_space_byte(text.byte(to)) && !(text.byte(to) is '/' | '>')) { return }
+    let name = std.text.ascii_lower_str("${text[from..to]}")
+    if is_end {
+        let at = r.tags.len()
+        while at > 0 && r.tags[at - 1].name != name { at -= 1 }
+        if at > 0 { r.end_tag(at - 1) }
+        return
+    }
+    match name {
+        "br" => r.text(d, "\n")
+        "img" => r.tag_picture(d, text)
+        "a" => {
+            let address = attribute_of(text, "href")
+            if r.tags.len() == MAX_TAGS || !goes_somewhere(address) { return }
+            r.tag_count += 1
+            r.tags.push(OpenTag { name, address, number: r.tag_count })
+        }
+        "b" | "strong" | "i" | "em" | "cite" | "var" | "dfn" | "s" | "del" | "strike" | "u" | "ins" | "code" | "kbd" | "samp" | "tt" | "sup" | "sub" | "mark" => {
+            if r.tags.len() < MAX_TAGS { r.tags.push(OpenTag { name }) }
+        }
+        _ => {}
+    }
+}
+
+/// Takes a tag out whose end came, which can stand in others.
+priv fn BlockReader.end_tag(mut r: BlockReader, at: u64) {
+    let kept: Vec<OpenTag> = []
+    for i in 0..r.tags.len() { if i != at { kept.push(r.tags[i].clone()) } }
+    r.tags = kept
+}
+
+/// The value of an attribute in a tag, or nothing.
+priv fn attribute_of(tag: str, name: str) -> str {
+    let at: u64 = 1
+    while at < tag.len() {
+        // After the name of the tag, or a value.
+        while at < tag.len() && !is_space_byte(tag.byte(at)) && !(tag.byte(at) is '/') { at += 1 }
+        while at < tag.len() && (is_space_byte(tag.byte(at)) || tag.byte(at) is '/') { at += 1 }
+        let start = at
+        while at < tag.len() && !is_space_byte(tag.byte(at)) && !(tag.byte(at) is '=' | '>' | '/') { at += 1 }
+        let is_it = std.text.ascii_lower_str("${tag[start..at]}") == name
+        while at < tag.len() && is_space_byte(tag.byte(at)) { at += 1 }
+        if at >= tag.len() || tag.byte(at) != '=' {
+            if start == at { return "" }
+            // A name without a value.
+            at -= 1
+            continue
+        }
+        at += 1
+        while at < tag.len() && is_space_byte(tag.byte(at)) { at += 1 }
+        if at >= tag.len() { return "" }
+        let quote = tag.byte(at)
+        let from = at
+        if quote is '"' | '\'' {
+            from = at + 1
+            at = std.bytes.find_byte(tag, from, tag.len(), quote)
+        } else { while at < tag.len() && !is_space_byte(tag.byte(at)) && tag.byte(at) != '>' { at += 1 } }
+        if is_it { return "${tag[from..at]}".replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&") }
+    }
+    ""
+}
+
+/// A picture of the tag `img`. One on the web can't be loaded, so its text stays.
+priv fn BlockReader.tag_picture(mut r: BlockReader, d: markdown.Document, tag: str) {
+    if r.aim != .Runs { return }
+    let source = attribute_of(tag, "src")
+    let alt = attribute_of(tag, "alt")
+    if source.is_empty() || source.starts_with("//") || std.bytes.find_byte(source, 0, source.len(), ':') < source.len() {
+        if !alt.trim().is_empty() { r.text(d, "[picture: ${alt.trim()}]") }
+        return
+    }
+    r.picture = source
+    r.aside = alt
+    r.put_picture()
+}
+
+/// A comment that is the end of a page, as [[documents.to_markdown]] writes it.
+priv const PAGE_END: str = "<!-- page break -->"
+
+/// Adds what HTML between other blocks says.
+fn BlockReader.put_html(mut r: BlockReader) {
+    if r.html.is_empty() { return }
+    let parts = std.mem.take(mut r.html).split(PAGE_END)
+    for i in 0..parts.len() {
+        if i > 0 {
+            r.end_blocks()
+            r.out.push(.PageBreak)
+        }
+        if !parts[i].trim().is_empty() { r.put_html_part(parts[i].clone()) }
+    }
+}
+
+/// Adds the blocks of HTML.
+priv fn BlockReader.put_html_part(mut r: BlockReader, move html: str) {
+    let rich = office_html.read(html)
+    let items: Vec<ListItem> = []
+    let open: Option<office_html.ListMark> = .None
+    for block in rich.blocks {
+        if block is .Paragraph(p) {
+            if p.list is .Some(mark) {
+                let runs = r.html_runs(p)
+                if open is .Some(list) { if list.list != mark.list || list.ordered != mark.ordered || (mark.start is .Some(_) && !mark.continues) { r.put_html_list(mut items, open) } }
+                if items.is_empty() {
+                    r.end_blocks()
+                    open = .Some(mark)
+                }
+                items.push(ListItem { runs, level: std.num.min(mark.level.to_u64(), MAX_LEVEL), goes_on: mark.continues })
+                continue
+            }
+        }
+        r.put_html_list(mut items, open)
+        match block {
+            .Paragraph(p) => r.put_html_para(p)
+            .Table(table) => {
+                let cells = html_cells(mut r, table)
+                if cells.is_empty() { continue }
+                r.end_blocks()
+                r.out.push(.Table(TableSpec { rows: cells, header: table.header_rows > 0 }))
+            }
+            .Rule => {
+                r.end_blocks()
+                r.out.push(.Divider)
+            }
+        }
+    }
+    r.put_html_list(mut items, open)
+    if rich.is_cut {
+        r.end_blocks()
+        r.out.push(.Paragraph(ParagraphSpec { runs: plain("[The end of this HTML was left out, as there is too much of it.]") }))
+    }
+}
+
+priv fn BlockReader.put_html_list(mut r: BlockReader, mut items: Vec<ListItem>, open: Option<office_html.ListMark>) {
+    let .Some(mark) = open else { return }
+    if items.is_empty() { return }
+    r.list_count += 1
+    r.out.push(.List(ListSpec {
+        ordered: mark.ordered, items: std.mem.take(mut items), start: if mark.ordered { .Some(std.num.clamp(mark.start ?? 1, 0, 32_767)) } else { .None },
+        part: .Some(ListPart { list: r.list_count, level: std.num.min(mark.level.to_u64(), MAX_LEVEL) }),
+    }))
+}
+
+priv fn BlockReader.put_html_para(mut r: BlockReader, p: office_html.Paragraph) {
+    let runs = r.html_runs(p)
+    if runs_text(runs).trim().is_empty() { return }
+    match p.kind {
+        .Title => {
+            r.end_blocks()
+            r.out.push(.Heading(HeadingSpec { runs, level: 1 }))
+        }
+        .Heading(level) => {
+            r.end_blocks()
+            r.out.push(.Heading(HeadingSpec { runs, level: std.num.clamp(level.to_u64(), 1, 6) }))
+        }
+        .Quote => {
+            r.end_blocks()
+            r.out.push(.Quote(runs))
+        }
+        .Code => {
+            r.end_blocks()
+            r.out.push(.Code(trimmed_end(runs_text(runs))))
+        }
+        _ => {
+            // It is a paragraph of the list or quote around it.
+            r.runs = move runs
+            r.end_text()
+        }
+    }
+}
+
+fn html_cells(mut r: BlockReader, table: office_html.Table) -> Vec<Vec<CellSpec>> {
+    let out: Vec<Vec<CellSpec>> = []
+    for row in table.rows {
+        let cells: Vec<CellSpec> = []
+        for cell in row {
+            let runs: Vec<Run> = []
+            for block in cell.blocks {
+                if !runs.is_empty() { runs.push(Run { text: "\n" }) }
+                match block {
+                    .Paragraph(p) => runs.append_move(r.html_runs(p))
+                    // A table in a cell has no form in Markdown either.
+                    .Table(inner) => runs.push(Run { text: office_html.Rich { blocks: [.Table(inner.clone())] }.text() })
+                    .Rule => {}
+                }
+            }
+            cells.push(CellSpec { runs, columns: std.num.clamp(cell.columns, 1, MAX_COLUMNS), rows: std.num.clamp(cell.rows, 1, 1000) })
+        }
+        if !cells.is_empty() { out.push(cells) }
+    }
+    out
+}
+
+fn BlockReader.html_runs(mut r: BlockReader, p: office_html.Paragraph) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for inline in p.inlines {
+        match inline {
+            .Text(span) => {
+                let format = look_format(span.look, p.kind)
+                if span.link is .Some(link) { if goes_somewhere(link) && r.may_link(link.len()) { format.link = .Some(link.clone()) } }
+                out.push(Run { text: span.text.clone(), format })
+            }
+            .Picture(_) => {}
+        }
+    }
+    out
+}

@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_math" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_pdf" }
         Dep { name: "drawing_raster" }
@@ -18,6 +19,7 @@ Package {
         Dep { name: "doc_older" }
         Dep { name: "doc_odt" }
         Dep { name: "doc_rtf" }
+        Dep { name: "markdown" }
     ]
     test_caps: [.Fs, .Scheduler]
     test_deps: [

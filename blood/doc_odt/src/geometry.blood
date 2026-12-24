@@ -1,0 +1,535 @@
+/// The outlines of shapes. Many have a name in Word too. The others are drawn as they are.
+namespace doc_odt
+
+/// Commands and points in one outline.
+priv const MAX_MARKS: u64 = 20000
+priv const HEAD: str = "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst>"
+
+/// What newer documents call a shape. None for one that has no name there.
+pub fn known_shape(name: str) -> Option<str> {
+    .Some(match name {
+        "rectangle" | "ooxml-rect" | "mso-spt202" => "rect"
+        "round-rectangle" => "roundRect"
+        "ellipse" => "ellipse"
+        "isosceles-triangle" => "triangle"
+        "right-triangle" => "rtTriangle"
+        "parallelogram" => "parallelogram"
+        "trapezoid" => "trapezoid"
+        "diamond" => "diamond"
+        "hexagon" => "hexagon"
+        "octagon" => "octagon"
+        "pentagon" => "pentagon"
+        "cross" => "plus"
+        "right-arrow" => "rightArrow"
+        "left-arrow" => "leftArrow"
+        "up-arrow" => "upArrow"
+        "down-arrow" => "downArrow"
+        "left-right-arrow" => "leftRightArrow"
+        "up-down-arrow" => "upDownArrow"
+        "quad-arrow" => "quadArrow"
+        "striped-right-arrow" => "stripedRightArrow"
+        "notched-right-arrow" => "notchedRightArrow"
+        "circular-arrow" => "circularArrow"
+        "pentagon-right" => "homePlate"
+        "chevron" => "chevron"
+        "right-arrow-callout" => "rightArrowCallout"
+        "left-arrow-callout" => "leftArrowCallout"
+        "up-arrow-callout" => "upArrowCallout"
+        "down-arrow-callout" => "downArrowCallout"
+        "left-right-arrow-callout" => "leftRightArrowCallout"
+        "up-down-arrow-callout" => "upDownArrowCallout"
+        "quad-arrow-callout" => "quadArrowCallout"
+        "star4" => "star4"
+        "star5" => "star5"
+        "star6" => "star6"
+        "star8" => "star8"
+        "star12" => "star12"
+        "star24" => "star24"
+        "bang" => "irregularSeal2"
+        "heart" => "heart"
+        "smiley" => "smileyFace"
+        "sun" => "sun"
+        "moon" => "moon"
+        "cloud" => "cloud"
+        "lightning" => "lightningBolt"
+        "forbidden" => "noSmoking"
+        "can" => "can"
+        "cube" => "cube"
+        "ring" => "donut"
+        "block-arc" => "blockArc"
+        "frame" => "frame"
+        "paper" => "foldedCorner"
+        "quad-bevel" => "bevel"
+        "teardrop" => "teardrop"
+        "doorplate" => "plaque"
+        "vertical-scroll" => "verticalScroll"
+        "horizontal-scroll" => "horizontalScroll"
+        "left-bracket" => "leftBracket"
+        "right-bracket" => "rightBracket"
+        "left-brace" => "leftBrace"
+        "right-brace" => "rightBrace"
+        "bracket-pair" => "bracketPair"
+        "brace-pair" => "bracePair"
+        "rectangular-callout" => "wedgeRectCallout"
+        "round-rectangular-callout" => "wedgeRoundRectCallout"
+        "round-callout" => "wedgeEllipseCallout"
+        "cloud-callout" => "cloudCallout"
+        "line-callout-1" => "borderCallout1"
+        "line-callout-2" => "borderCallout2"
+        "line-callout-3" => "borderCallout3"
+        "flowchart-process" => "flowChartProcess"
+        "flowchart-alternate-process" => "flowChartAlternateProcess"
+        "flowchart-decision" => "flowChartDecision"
+        "flowchart-data" => "flowChartInputOutput"
+        "flowchart-predefined-process" => "flowChartPredefinedProcess"
+        "flowchart-internal-storage" => "flowChartInternalStorage"
+        "flowchart-document" => "flowChartDocument"
+        "flowchart-multidocument" => "flowChartMultidocument"
+        "flowchart-terminator" => "flowChartTerminator"
+        "flowchart-preparation" => "flowChartPreparation"
+        "flowchart-manual-input" => "flowChartManualInput"
+        "flowchart-manual-operation" => "flowChartManualOperation"
+        "flowchart-connector" => "flowChartConnector"
+        "flowchart-off-page-connector" => "flowChartOffpageConnector"
+        "flowchart-card" => "flowChartPunchedCard"
+        "flowchart-punched-tape" => "flowChartPunchedTape"
+        "flowchart-summing-junction" => "flowChartSummingJunction"
+        "flowchart-or" => "flowChartOr"
+        "flowchart-collate" => "flowChartCollate"
+        "flowchart-sort" => "flowChartSort"
+        "flowchart-extract" => "flowChartExtract"
+        "flowchart-merge" => "flowChartMerge"
+        "flowchart-stored-data" => "flowChartOnlineStorage"
+        "flowchart-delay" => "flowChartDelay"
+        "flowchart-sequential-access" => "flowChartMagneticTape"
+        "flowchart-magnetic-disk" => "flowChartMagneticDisk"
+        "flowchart-direct-access-storage" => "flowChartMagneticDrum"
+        "flowchart-display" => "flowChartDisplay"
+        "mso-spt17" => "wedgeRoundRectCallout"
+        "mso-spt18" | "mso-spt59" => "star16"
+        "mso-spt60" => "star32"
+        "mso-spt64" => "wave"
+        "mso-spt188" => "doubleWave"
+        "mso-spt21" => "plaque"
+        "mso-spt71" => "irregularSeal1"
+        "mso-spt89" => "leftUpArrow"
+        "mso-spt90" => "bentUpArrow"
+        "mso-spt91" => "bentArrow"
+        "mso-spt101" => "uturnArrow"
+        "mso-spt102" => "curvedRightArrow"
+        "mso-spt103" => "curvedLeftArrow"
+        "mso-spt104" => "curvedUpArrow"
+        "mso-spt105" => "curvedDownArrow"
+        "mso-spt107" => "ellipseRibbon"
+        "mso-spt108" => "ellipseRibbon2"
+        "mso-spt53" => "ribbon"
+        "mso-spt54" => "ribbon2"
+        "mso-spt182" => "leftRightUpArrow"
+        _ => {
+            if name.starts_with("mso-spt") {
+                let found = doc_files.wml.preset(whole(name[7..], 65535)?)
+                return if found == "rect" { .None } else { .Some(found) }
+            }
+            // LibreOffice keeps the names of newer documents behind this.
+            if name.starts_with("ooxml-") && is_office_shape(name[6..]) { return .Some(name[6..].clone()) }
+            return .None
+        }
+    })
+}
+
+/// The names of shapes in newer documents. Word doesn't open a file with another one.
+fn is_office_shape(name: str) -> bool {
+    match name {
+        "line" | "lineInv" | "triangle" | "rtTriangle" | "rect" | "diamond" | "parallelogram" | "trapezoid" | "nonIsoscelesTrapezoid" => true
+        "pentagon" | "hexagon" | "heptagon" | "octagon" | "decagon" | "dodecagon" | "star4" | "star5" | "star6" | "star7" | "star8" => true
+        "star10" | "star12" | "star16" | "star24" | "star32" | "roundRect" | "round1Rect" | "round2SameRect" | "round2DiagRect" => true
+        "snipRoundRect" | "snip1Rect" | "snip2SameRect" | "snip2DiagRect" | "plaque" | "ellipse" | "teardrop" | "homePlate" | "chevron" => true
+        "pieWedge" | "pie" | "blockArc" | "donut" | "noSmoking" | "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => true
+        "stripedRightArrow" | "notchedRightArrow" | "bentUpArrow" | "leftRightArrow" | "upDownArrow" | "leftUpArrow" => true
+        "leftRightUpArrow" | "quadArrow" | "leftArrowCallout" | "rightArrowCallout" | "upArrowCallout" | "downArrowCallout" => true
+        "leftRightArrowCallout" | "upDownArrowCallout" | "quadArrowCallout" | "bentArrow" | "uturnArrow" | "circularArrow" => true
+        "leftCircularArrow" | "leftRightCircularArrow" | "curvedRightArrow" | "curvedLeftArrow" | "curvedUpArrow" | "curvedDownArrow" => true
+        "swooshArrow" | "cube" | "can" | "lightningBolt" | "heart" | "sun" | "moon" | "smileyFace" | "irregularSeal1" => true
+        "irregularSeal2" | "foldedCorner" | "bevel" | "frame" | "halfFrame" | "corner" | "diagStripe" | "chord" | "arc" => true
+        "leftBracket" | "rightBracket" | "leftBrace" | "rightBrace" | "bracketPair" | "bracePair" | "straightConnector1" => true
+        "bentConnector2" | "bentConnector3" | "bentConnector4" | "bentConnector5" | "curvedConnector2" | "curvedConnector3" => true
+        "curvedConnector4" | "curvedConnector5" | "callout1" | "callout2" | "callout3" | "accentCallout1" | "accentCallout2" => true
+        "accentCallout3" | "borderCallout1" | "borderCallout2" | "borderCallout3" | "accentBorderCallout1" | "accentBorderCallout2" => true
+        "accentBorderCallout3" | "wedgeRectCallout" | "wedgeRoundRectCallout" | "wedgeEllipseCallout" | "cloudCallout" | "cloud" => true
+        "ribbon" | "ribbon2" | "ellipseRibbon" | "ellipseRibbon2" | "leftRightRibbon" | "verticalScroll" | "horizontalScroll" => true
+        "wave" | "doubleWave" | "plus" | "flowChartProcess" | "flowChartDecision" | "flowChartInputOutput" => true
+        "flowChartPredefinedProcess" | "flowChartInternalStorage" | "flowChartDocument" | "flowChartMultidocument" => true
+        "flowChartTerminator" | "flowChartPreparation" | "flowChartManualInput" | "flowChartManualOperation" | "flowChartConnector" => true
+        "flowChartPunchedCard" | "flowChartPunchedTape" | "flowChartSummingJunction" | "flowChartOr" | "flowChartCollate" => true
+        "flowChartSort" | "flowChartExtract" | "flowChartMerge" | "flowChartOfflineStorage" | "flowChartOnlineStorage" => true
+        "flowChartMagneticTape" | "flowChartMagneticDisk" | "flowChartMagneticDrum" | "flowChartDisplay" | "flowChartDelay" => true
+        "flowChartAlternateProcess" | "flowChartOffpageConnector" | "gear6" | "gear9" | "funnel" | "mathPlus" | "mathMinus" => true
+        "mathMultiply" | "mathDivide" | "mathEqual" | "mathNotEqual" | "cornerTabs" | "squareTabs" | "plaqueTabs" | "chartX" => true
+        "chartStar" | "chartPlus" => true
+        _ => false
+    }
+}
+
+/// The name for the outline of a shape: one that Word has, or a sign for one that is drawn. None for one without points.
+fn Reader.outline_of(mut r: Reader, node: Node, kind: str, said: Said) -> Option<str> {
+    match kind {
+        "line" | "measure" => return .Some("line")
+        "connector" => {
+            // One that is flat is straight anyway.
+            let is_flat = r.files.attr(node, "x1") == r.files.attr(node, "x2") || r.files.attr(node, "y1") == r.files.attr(node, "y2")
+            return .Some(match r.files.attr(node, "type") ?? "standard" {
+                "standard" => if is_flat { "line" } else { "bentConnector3" }
+                "curve" => if is_flat { "line" } else { "curvedConnector3" }
+                _ => "line"
+            })
+        }
+        "ellipse" | "circle" => return .Some(r.part_of_ellipse(node))
+        "rect" => return .Some(if r.files.attr(node, "corner-radius").is_some() { "roundRect" } else { "rect" })
+        "regular-polygon" => return .Some(regular(r.files.count(node, "corners", 1000), r.files.attr_is(node, "concave", "true")))
+        "polygon" | "polyline" => {
+            let marks = polygon(r.files.attr(node, "points") ?? "", kind == "polygon")
+            if marks.len() < 2 { return .None }
+            return .Some(r.drawn(marks, ViewBox.of(r.files.attr(node, "viewBox") ?? "", said), kind == "polygon"))
+        }
+        "path" => {
+            let marks = path_marks(r.files.attr(node, "d") ?? "")
+            let is_closed = marks.contains(Drawn.Close)
+            if marks.len() < 2 { return .None }
+            return .Some(r.drawn(marks, ViewBox.of(r.files.attr(node, "viewBox") ?? "", said), is_closed))
+        }
+        _ => {}
+    }
+    let .Some(geometry) = r.files.child(node, "enhanced-geometry") else { return .Some("rect") }
+    let name = r.files.attr(geometry, "type") ?? ""
+    if known_shape(name) is .Some(preset) { return .Some(preset) }
+    let marks = r.enhanced(geometry, said)
+    if marks.len() < 2 { return .Some("rect") }
+    .Some(r.drawn(marks, ViewBox.of(r.files.attr(geometry, "viewBox") ?? "", said), true))
+}
+
+/// A piece, a slice or the edge of an ellipse. Angles go to the left in the file, and to the right in Word.
+priv fn Reader.part_of_ellipse(mut r: Reader, node: Node) -> str {
+    let preset = match r.files.attr(node, "kind") ?? "" {
+        "section" => "pie"
+        "cut" => "chord"
+        "arc" => "arc"
+        _ => return "ellipse"
+    }
+    let from = angle(r.files.attr(node, "end-angle") ?? "")
+    let to = angle(r.files.attr(node, "start-angle") ?? "")
+    r.sign_for("<a:prstGeom prst=\"$preset\"><a:avLst><a:gd name=\"adj1\" fmla=\"val $from\"/><a:gd name=\"adj2\" fmla=\"val $to\"/></a:avLst></a:prstGeom>")
+}
+
+priv fn angle(raw: str) -> i64 {
+    let degrees = number(if raw.ends_with("deg") { raw[..raw.len() - 3] } else { raw[..] }) ?? 0.0
+    std.num.clamp(rounded((360.0 - degrees % 360.0) % 360.0 * 60000.0), 0, 21599999)
+}
+
+priv fn regular(corners: u64, is_star: bool) -> str {
+    if is_star {
+        return match corners {
+            5 => "star5"
+            6 => "star6"
+            7 => "star7"
+            8 => "star8"
+            10 => "star10"
+            12 => "star12"
+            16 => "star16"
+            24 => "star24"
+            32 => "star32"
+            _ => if corners < 5 { "star4" } else if corners < 24 { "star16" } else { "star32" }
+        }
+    }
+    match corners {
+        0 | 1 | 2 | 3 => "triangle"
+        4 => "diamond"
+        5 => "pentagon"
+        6 => "hexagon"
+        7 => "heptagon"
+        8 | 9 => "octagon"
+        10 | 11 => "decagon"
+        12 | 13 | 14 => "dodecagon"
+        _ => "ellipse"
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// A piece of an outline.
+@derive(Copy, Eq, Show)
+enum Drawn {
+    Move(Spot)
+    Line(Spot)
+    /// Two points that pull at the line, and its end.
+    Curve(Spot, Spot, Spot)
+    Close
+    /// What comes next is another part with its own area.
+    End
+}
+
+/// The part of the plane that a shape shows.
+@derive(Copy, Eq, Show)
+struct ViewBox { x: f64, y: f64, width: f64, height: f64 }
+
+fn ViewBox.of(raw: str, said: Said) -> ViewBox {
+    let n = numbers(raw)
+    if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 { return ViewBox { x: n[0], y: n[1], width: n[2], height: n[3] } }
+    // A flat line has a side of nothing.
+    if n.len() == 4 && (n[2] > 0.0 || n[3] > 0.0) { return ViewBox { x: n[0], y: n[1], width: std.num.max(n[2], 1.0), height: std.num.max(n[3], 1.0) } }
+    // Without one, it is in hundredths of a millimeter.
+    ViewBox { x: 0.0, y: 0.0, width: (said.width ?? INCH).to_f64() / 360.0, height: (said.height ?? INCH).to_f64() / 360.0 }
+}
+
+/// The numbers in a text, whatever stands between them.
+fn numbers(raw: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    while at < raw.len() && out.len() < MAX_MARKS * 2 {
+        if number_from(raw, mut at) is .Some(value) { out.push(value) } else { at += 1 }
+    }
+    out
+}
+
+/// The number that starts here, such as `-1.5e3`. Goes behind it.
+fn number_from(raw: str, mut at: u64) -> Option<f64> {
+    let end = at
+    if end < raw.len() && (raw.byte(end) == '-' || raw.byte(end) == '+') { end += 1 }
+    let has_digits = false
+    let has_point = false
+    while end < raw.len() {
+        let c = raw.byte(end)
+        if std.text.is_ascii_digit(c) { has_digits = true } else if c == '.' && !has_point { has_point = true } else { break }
+        end += 1
+    }
+    if !has_digits { return .None }
+    if end + 1 < raw.len() && (raw.byte(end) == 'e' || raw.byte(end) == 'E') {
+        let more = end + 1
+        if raw.byte(more) == '-' || raw.byte(more) == '+' { more += 1 }
+        if more < raw.len() && std.text.is_ascii_digit(raw.byte(more)) {
+            end = more
+            while end < raw.len() && std.text.is_ascii_digit(raw.byte(end)) { end += 1 }
+        }
+    }
+    let text: view str = raw[at..end]
+    let value = number(if text.starts_with("+") { text[1..] } else { text[..] }) ?? 0.0
+    at = end
+    .Some(value)
+}
+
+fn polygon(points: str, is_closed: bool) -> Vec<Drawn> {
+    let n = numbers(points)
+    let out: Vec<Drawn> = []
+    for i in 0..n.len() / 2 {
+        let spot = Spot { x: n[i * 2], y: n[i * 2 + 1] }
+        out.push(if i == 0 { .Move(spot) } else { .Line(spot) })
+    }
+    if is_closed && !out.is_empty() { out.push(.Close) }
+    out
+}
+
+/// Reads the outline of SVG, such as `M0 0L10 10z`.
+fn path_marks(d: str) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    let command: u8 = 0
+    let here = Spot {}
+    let start = Spot {}
+    // The point that the last curve was pulled to, seen from its end.
+    let pull = Spot {}
+    let at: u64 = 0
+    while at < d.len() && out.len() < MAX_MARKS {
+        let c = d.byte(at)
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+            command = c
+            at += 1
+            if c == 'z' || c == 'Z' {
+                if !out.is_empty() { out.push(.Close) }
+                here = start
+                pull = Spot {}
+            }
+            continue
+        }
+        if !std.text.is_ascii_digit(c) && c != '-' && c != '+' && c != '.' {
+            at += 1
+            continue
+        }
+        let is_relative = command >= 'a'
+        let kind = if is_relative { command - 32 } else { command }
+        let needed: u64 = match kind {
+            'M' | 'L' | 'T' => 2
+            'H' | 'V' => 1
+            'C' => 6
+            'S' | 'Q' => 4
+            'A' => 7
+            _ => return out
+        }
+        let n: [f64; 7] = [0.0; 7]
+        for i in 0..needed {
+            while at < d.len() && (is_blank(d.byte(at)) || d.byte(at) == ',') { at += 1 }
+            // The two yes and no of an arc can stand right next to each other.
+            if kind == 'A' && (i == 3 || i == 4) {
+                if at == d.len() { return out }
+                n[i] = if d.byte(at) == '1' { 1.0 } else { 0.0 }
+                at += 1
+                continue
+            }
+            n[i] = number_from(d, mut at) ?? return out
+        }
+        let from = if is_relative { here } else { Spot {} }
+        let end = here
+        let next_pull = Spot {}
+        match kind {
+            'M' => {
+                end = Spot { x: from.x + n[0], y: from.y + n[1] }
+                start = end
+                out.push(.Move(end))
+                // More points after the first are lines.
+                command = if is_relative { 'l' } else { 'L' }
+            }
+            'H' => {
+                end = Spot { x: from.x + n[0], y: here.y }
+                out.push(.Line(end))
+            }
+            'V' => {
+                end = Spot { x: here.x, y: from.y + n[0] }
+                out.push(.Line(end))
+            }
+            'L' => {
+                end = Spot { x: from.x + n[0], y: from.y + n[1] }
+                out.push(.Line(end))
+            }
+            'C' | 'S' => {
+                let first = Spot { x: here.x + pull.x, y: here.y + pull.y }
+                let i: u64 = 0
+                if kind == 'C' {
+                    first = Spot { x: from.x + n[0], y: from.y + n[1] }
+                    i = 2
+                }
+                let second = Spot { x: from.x + n[i], y: from.y + n[i + 1] }
+                end = Spot { x: from.x + n[i + 2], y: from.y + n[i + 3] }
+                next_pull = Spot { x: end.x - second.x, y: end.y - second.y }
+                out.push(.Curve(first, second, end))
+            }
+            'Q' | 'T' => {
+                let middle = Spot { x: here.x + pull.x, y: here.y + pull.y }
+                let i: u64 = 0
+                if kind == 'Q' {
+                    middle = Spot { x: from.x + n[0], y: from.y + n[1] }
+                    i = 2
+                }
+                end = Spot { x: from.x + n[i], y: from.y + n[i + 1] }
+                next_pull = Spot { x: end.x - middle.x, y: end.y - middle.y }
+                out.push(quadratic(here, middle, end))
+            }
+            _ => {
+                end = Spot { x: from.x + n[5], y: from.y + n[6] }
+                arc_to(mut out, here, n[0].abs(), n[1].abs(), n[2], n[3] != 0.0, n[4] != 0.0, end)
+            }
+        }
+        here = end
+        pull = next_pull
+    }
+    out
+}
+
+fn quadratic(from: Spot, middle: Spot, end: Spot) -> Drawn {
+    let two = 2.0 / 3.0
+    .Curve(
+        Spot { x: from.x + (middle.x - from.x) * two, y: from.y + (middle.y - from.y) * two },
+        Spot { x: end.x + (middle.x - end.x) * two, y: end.y + (middle.y - end.y) * two }, end,
+    )
+}
+
+/// An arc of SVG as curves. See its documentation, "Conversion from endpoint to center parameterization".
+priv fn arc_to(mut out: Vec<Drawn>, from: Spot, rx: f64, ry: f64, turn: f64, is_large: bool, is_right: bool, to: Spot) {
+    if rx < 0.000001 || ry < 0.000001 || from == to {
+        out.push(.Line(to))
+        return
+    }
+    let (sin, cos) = std.f64.sin_cos(turn * std.f64.PI / 180.0)
+    let dx = (from.x - to.x) / 2.0
+    let dy = (from.y - to.y) / 2.0
+    let x = cos * dx + sin * dy
+    let y = cos * dy - sin * dx
+    let (a, b) = (rx, ry)
+    let size = x * x / (a * a) + y * y / (b * b)
+    // One that is too small to reach grows.
+    if size > 1.0 {
+        a = a * size.sqrt()
+        b = b * size.sqrt()
+    }
+    let under = a * a * y * y + b * b * x * x
+    let share = std.num.max((a * a * b * b - under) / std.num.max(under, 0.000000001), 0.0).sqrt()
+    if is_large == is_right { share = 0.0 - share }
+    let cx = share * a * y / b
+    let cy = 0.0 - share * b * x / a
+    let middle = Spot { x: cos * cx - sin * cy + (from.x + to.x) / 2.0, y: sin * cx + cos * cy + (from.y + to.y) / 2.0 }
+    let first = std.f64.atan2((y - cy) / b, (x - cx) / a)
+    let last = std.f64.atan2((0.0 - y - cy) / b, (0.0 - x - cx) / a)
+    let sweep = last - first
+    if is_right && sweep < 0.0 { sweep += 2.0 * std.f64.PI }
+    if !is_right && sweep > 0.0 { sweep -= 2.0 * std.f64.PI }
+    push_arc(mut out, middle, a, b, sin, cos, first, sweep)
+}
+
+/// A part of a turned ellipse, as curves of at most a quarter each.
+fn push_arc(mut out: Vec<Drawn>, middle: Spot, a: f64, b: f64, sin: f64, cos: f64, first: f64, sweep: f64) {
+    if !std.f64.is_finite(first) || !std.f64.is_finite(sweep) { return }
+    let count = std.num.clamp((sweep.abs() / (std.f64.PI / 2.0)).ceil().to_i64(), 1, 8)
+    let step = sweep / count.to_f64()
+    let pull = 4.0 / 3.0 * (step / 4.0).tan()
+    let at = first
+    for _ in 0..count {
+        let (s1, c1) = std.f64.sin_cos(at)
+        at += step
+        let (s2, c2) = std.f64.sin_cos(at)
+        let one = turned(middle, a * (c1 - pull * s1), b * (s1 + pull * c1), sin, cos)
+        let two = turned(middle, a * (c2 + pull * s2), b * (s2 - pull * c2), sin, cos)
+        out.push(.Curve(one, two, turned(middle, a * c2, b * s2, sin, cos)))
+    }
+}
+
+priv fn turned(middle: Spot, x: f64, y: f64, sin: f64, cos: f64) -> Spot { Spot { x: middle.x + cos * x - sin * y, y: middle.y + sin * x + cos * y } }
+
+/// Keeps an outline, and gives the sign for it.
+fn Reader.drawn(mut r: Reader, marks: Vec<Drawn>, view_box: ViewBox, is_filled: bool) -> str {
+    r.styles.work.add(marks.len())
+    // Word counts in whole numbers.
+    let scale = if view_box.width >= 1000.0 && view_box.height >= 1000.0 { 1.0 } else { 1000.0 }
+    let opening = "<a:path w=\"${coordinate(view_box.width * scale)}\" h=\"${coordinate(view_box.height * scale)}\"${if is_filled { "" } else { " fill=\"none\"" }}>"
+    let out = "$HEAD$opening"
+    // An outline has to say where it starts.
+    let is_open = false
+    for mark in marks {
+        let spots: Vec<Spot> = []
+        let tag = ""
+        match mark {
+            .Move(to) => {
+                tag = "moveTo"
+                spots = [to]
+            }
+            .Line(to) => {
+                tag = if is_open { "lnTo" } else { "moveTo" }
+                spots = [to]
+            }
+            .Curve(a, b, to) => {
+                tag = if is_open { "cubicBezTo" } else { "moveTo" }
+                spots = if is_open { [a, b, to] } else { [to] }
+            }
+            .Close => if is_open { out.push("<a:close/>") }
+            .End => {
+                if is_open { out.push("</a:path>$opening") }
+                is_open = false
+            }
+        }
+        if tag.is_empty() { continue }
+        is_open = true
+        out.push("<a:$tag>")
+        for spot in spots { out.push("<a:pt x=\"${coordinate((spot.x - view_box.x) * scale)}\" y=\"${coordinate((spot.y - view_box.y) * scale)}\"/>") }
+        out.push("</a:$tag>")
+    }
+    out.push("</a:path></a:pathLst></a:custGeom>")
+    r.sign_for(out)
+}
+
+priv fn coordinate(value: f64) -> i64 { if std.f64.is_finite(value) { rounded(std.num.clamp(value, -2000000000.0, 2000000000.0)) } else { 0 } }

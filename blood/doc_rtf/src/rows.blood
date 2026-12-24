@@ -22,6 +22,13 @@ struct NewRow {
     /// The unit of the width. 2 is for fiftieths of a percent.
     width_unit: i64 = 0,
     width: i64 = 0,
+    /// The room between cells, and whether that is a length.
+    spacing: i64 = 0,
+    has_spacing: bool = false,
+    /// Cells that were put in or deleted as a tracked change, and the last of these.
+    changed: u64 = 0,
+    inserted: Option<Revision> = .None,
+    deleted: Option<Revision> = .None,
 }
 
 /// The side that a word is for, if it is one of those that say so.
@@ -93,6 +100,18 @@ fn NewRow.cell_word(mut r: NewRow, word: str, number: i64, tables: Tables) -> bo
         "clpadl" => r.cell.margins.left = .Some(number)
         "clpadb" => r.cell.margins.bottom = .Some(number)
         "clpadr" => r.cell.margins.right = .Some(number)
+        "clins" => {
+            r.changed += 1
+            r.inserted = .Some(Revision {})
+        }
+        "cldel" => {
+            r.changed += 1
+            r.deleted = .Some(Revision {})
+        }
+        "clinsauth" => r.inserted = .Some(Revision { author: number, ..r.inserted ?? Revision {} })
+        "clinsdttm" => r.inserted = .Some(Revision { time: number, ..r.inserted ?? Revision {} })
+        "cldelauth" => r.deleted = .Some(Revision { author: number, ..r.deleted ?? Revision {} })
+        "cldeldttm" => r.deleted = .Some(Revision { time: number, ..r.deleted ?? Revision {} })
         "cellx" => r.end_cell(number)
         _ => return false
     }
@@ -114,6 +133,8 @@ fn NewRow.table_word(mut r: NewRow, word: str, number: i64) -> bool {
         "trautofit" => r.row.table.has_autofit = number != 0
         "trftsWidth" => r.width_unit = number
         "trwWidth" => r.width = number
+        "trspdl" => r.spacing = number
+        "trspdfl" => r.has_spacing = number == 3
         "trpaddt" => r.padding.top = .Some(number)
         "trpaddl" => r.padding.left = .Some(number)
         "trpaddb" => r.padding.bottom = .Some(number)
@@ -185,6 +206,7 @@ fn NewRow.finish(r: NewRow, writer: Writer, most: u64) -> doc_files.wml.Row {
     }
     let table = r.row.table.clone()
     table.margins = doc_files.wml.Margins { left: .Some(r.padding.left ?? r.gap), right: .Some(r.padding.right ?? r.gap), ..r.padding }
+    table.spacing = if r.has_spacing && r.spacing > 0 { .Some(r.spacing) } else { .None }
     table.percent = if r.width_unit == 2 && r.width > 0 { .Some(r.width) } else { .None }
     if r.float is .Some(place) { if place.x.is_some() || place.y.is_some() { table.float = .Some(place.clone()) } }
     doc_files.wml.Row { left: r.row.left, cells, height: r.row.height, is_header: r.row.is_header, cant_split: r.row.cant_split, table }

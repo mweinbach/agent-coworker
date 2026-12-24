@@ -1,0 +1,66 @@
+/// Things in the new document that its writer has no words for, such as equations. Each leaves a sign in the text: a character of a
+/// font, or a kind of shape, that there isn't. [[Reader.with_signs]] puts them in the places of these signs once all is done.
+namespace doc_odt
+
+priv const NAME: str = "blood-sign-"
+priv const IN_TEXT: str = "<w:sym w:font=\""
+priv const IN_SHAPE: str = "<a:prstGeom prst=\""
+
+/// Leaves a sign for an element that stands between the runs of a paragraph.
+fn Reader.put(mut r: Reader, move xml: str) {
+    let id = r.signs.len()
+    // No other text looks like this, and neither does the sign before it. So this one gets a run of its own.
+    let look = doc_files.wml.Look.new(doc_files.wml.Chars { spacing: .Some(12345 + (id % 2).to_i64()), kern: .Some(3210) }, r.change.clone())
+    r.story.symbol(r.sign_for(xml), 0xf000, look)
+    r.is_after_space = false
+    r.check_size()
+}
+
+/// Keeps an element, and gives the name that stands for it.
+fn Reader.sign_for(mut r: Reader, move xml: str) -> str {
+    r.written += xml.len()
+    r.signs.push(xml)
+    "$NAME${r.signs.len() - 1}"
+}
+
+/// Puts what the signs in a text stand for in their places.
+fn Reader.with_signs(mut r: Reader, move raw: str) -> str {
+    let xml = with_locks(move raw)
+    if r.signs.is_empty() || !xml.contains(NAME) { return xml }
+    let out = ""
+    // What is before this is written.
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let sign = xml.find_from(NAME, at) catch { NotFound => break }
+        at = sign + NAME.len()
+        let quote = xml.find_from("\"", at) catch { NotFound => break }
+        let .Some(id) = whole(xml[at..quote], r.signs.len()) else { continue }
+        if id >= r.signs.len() { continue }
+        let is_shape = xml[..sign].ends_with(IN_SHAPE)
+        if !is_shape && !xml[..sign].ends_with(IN_TEXT) { continue }
+        let start = sign - IN_SHAPE.len()
+        if !is_shape { start = run_before(xml, sign - IN_TEXT.len()) ?? continue }
+        let last = if is_shape { "</a:prstGeom>" } else { "</w:r>" }
+        let end = (xml.find_from(last, quote) catch { NotFound => break }) + last.len()
+        if start < from { continue }
+        out.push(xml[from..start])
+        out.push(r.signs[id])
+        from = end
+        at = end
+    }
+    out.push(xml[from..xml.len()])
+    out
+}
+
+/// Where the run begins that has only its look before this place.
+priv fn run_before(xml: str, end: u64) -> Option<u64> {
+    let b: [u8] = xml
+    if !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
+    let at = end
+    while at > 0 && at + 200 > end {
+        at -= 1
+        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
+    }
+    .None
+}

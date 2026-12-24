@@ -14,6 +14,8 @@ const MAX_WORDS: u64 = 20000
 /// Characters of a mark that a paragraph brings along, and of the text around an old number.
 const MAX_MARKER: u64 = 200
 const MAX_AUTHOR: u64 = 1000
+/// Entries of a list in a form.
+const MAX_CHOICES: u64 = 100
 /// Rows that nothing was in.
 const MAX_EMPTY_ROWS: u64 = 10000
 /// Characters that stand in for one of Unicode.
@@ -30,6 +32,8 @@ enum Dest {
     Colors
     Styles
     Authors
+    /// Those who may change places in a restricted document.
+    People
     /// The definitions of lists.
     Lists
     /// A level of a list.
@@ -40,6 +44,11 @@ enum Dest {
     Shape
     ShapeValue
     Form
+    /// An entry of a list in a form, kept in [[Reader.choice]].
+    Choice
+    Math
+    /// The data of an object, kept like a picture.
+    Object
     /// Only some of the groups in it count.
     Groups
 }
@@ -54,6 +63,9 @@ enum WordsKind {
     Code
     BeginBookmark
     EndBookmark
+    BeginException
+    EndException
+    Person
     Initials
     Author
     CommentDate
@@ -85,6 +97,9 @@ enum Opened {
     Comment
     NestedRow
     OldNumber
+    Math
+    Choice
+    Object
 }
 
 /// The look of text, and what it comes to in a paragraph of the style [[TextLook.made_for]], with the styles as they were
@@ -124,14 +139,27 @@ struct Field {
     /// What was chosen in a field of a form, and what it starts with.
     chosen: Option<i64> = .None,
     usual: Option<i64> = .None,
+    /// What there is to choose from.
+    choices: Vec<str> = [],
 }
 
 /// How much came since the last row in one depth of tables.
 @derive(Copy)
 struct RowCount { cells: u64 = 0, paras: u64 = 0 }
 
+/// The cells of a row, see [[Reader.join_cells]].
+struct CellCount {
+    /// Rows before this one.
+    ended: u64 = 0,
+    has_text: Vec<bool> = [],
+    /// What [[OpenStory.shown]] was when the last cell ended.
+    from: u64 = 0,
+}
+
 /// Text that is read on its own.
 struct OpenStory {
+    /// Counts all of them, in their order.
+    id: u64 = 0,
     story: doc_files.wml.Story,
     /// For a note, which kind.
     note: Option<doc_files.wml.NoteKind> = .None,
@@ -152,12 +180,20 @@ struct OpenStory {
     empty_rows: u64 = 0,
     /// By the depth of the table.
     rows: Vec<RowCount> = [],
+    /// The same for the cells of the row that is open.
+    cells: Vec<CellCount> = [],
+    /// Grows with everything that shows.
+    shown: u64 = 0,
 }
 
 fn OpenStory.new(next_id: u64) -> OpenStory {
     let rows: Vec<RowCount> = []
-    for _ in 0..=MAX_TABLES { rows.push(RowCount {}) }
-    OpenStory { story: doc_files.wml.Story.new(next_id), rows }
+    let cells: Vec<CellCount> = []
+    for _ in 0..=MAX_TABLES {
+        rows.push(RowCount {})
+        cells.push(CellCount {})
+    }
+    OpenStory { story: doc_files.wml.Story.new(next_id), rows, cells }
 }
 
 /// The border of paragraphs that the next words are about.
@@ -178,11 +214,22 @@ enum Endings {
     Last
 }
 
+/// How much of a file is read.
+@derive(Copy, Eq)
+enum Extent {
+    All
+    /// Without what Rust leaves out, for the comparison with it: equations, the choices of forms, the text of cells that are merged with
+    /// their left ones, rows that were put in or deleted as a tracked change, the room between cells, and all but one of several old drawings.
+    /// And with what it shows by mistake: the author in Unicode, and what is behind the last group.
+    LikeRust
+}
+
 @derive(Copy)
 struct Limits {
     /// Bytes of XML in the body.
     body: u64 = doc_files.MAX_BODY,
     endings: Endings = Endings.All,
+    extent: Extent = Extent.All,
 }
 
 struct Reader {
@@ -236,10 +283,26 @@ struct Reader {
     property: str = "",
     skipped: u64 = 0,
     has_objects: bool = false,
+    /// Whether there were objects before this one, and whether this one is an equation.
+    had_objects: bool = false,
+    is_equation: bool = false,
     has_equations: bool = false,
+    /// The parts of the equation that is read, from the outermost.
+    math: Vec<MathPart> = [],
+    /// Finished equations, until the text that they are in is.
+    equations: Vec<str> = [],
+    choice: str = "",
+    /// The cells whose text goes to their left, by their rows, and those that turned out to be so.
+    joined: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new(),
+    found: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new(),
+    story_count: u64 = 0,
     comment_places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     next_comment: doc_files.wml.Comment = no_comment(),
     bookmarks: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// Places that some people may change, and those that are open, by their own numbers.
+    people: Vec<str> = [],
+    exceptions: doc_older.Exceptions = doc_older.Exceptions.new(),
+    open_exceptions: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
     /// The look of the automatic number of a note, if that was the text just before.
     number: Option<doc_files.wml.Look> = .None,
     parts: doc_files.wml.Parts = doc_files.wml.Parts {},

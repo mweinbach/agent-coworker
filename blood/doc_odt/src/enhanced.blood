@@ -1,0 +1,287 @@
+/// The outlines of shapes that people made themselves: points that are worked out with formulas.
+namespace doc_odt
+
+priv const MAX_FORMULAS: u64 = 2000
+/// Formulas that use each other, and parentheses in one.
+priv const MAX_CALLS: u64 = 40
+/// How much of an ellipse's radius its curves are pulled by.
+priv const PULL: f64 = 0.5522847498
+
+/// What a formula can use.
+struct Formulas {
+    texts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Those that are worked out. One that is being worked out is zero for itself.
+    known: std.BTreeMap<str, f64> = std.BTreeMap.new()
+    /// The numbers that handles of the shape change.
+    given: Vec<f64> = []
+    view_box: ViewBox
+    size: Spot = Spot {}
+}
+
+fn Reader.enhanced(mut r: Reader, geometry: Node, said: Said) -> Vec<Drawn> {
+    let path = r.files.attr(geometry, "enhanced-path") ?? ""
+    if path.is_empty() { return [] }
+    let f = Formulas {
+        given: numbers(r.files.attr(geometry, "modifiers") ?? ""), view_box: ViewBox.of(r.files.attr(geometry, "viewBox") ?? "", said),
+        size: Spot { x: (said.width ?? INCH).to_f64() / 360.0, y: (said.height ?? INCH).to_f64() / 360.0 },
+    }
+    let at = r.files.first(geometry)
+    let count: u64 = 0
+    while at is .Some(part) {
+        if !r.step(part) || count == MAX_FORMULAS { break }
+        at = r.files.next(part)
+        if r.files.name(part) != "equation" { continue }
+        count += 1
+        if r.files.attr(part, "name") is .Some(name) { let _ = f.texts.insert(name, r.files.attr(part, "formula") ?? "") }
+    }
+    r.styles.work.add(path.len() / 16)
+    f.marks(path)
+}
+
+priv fn Formulas.marks(mut f: Formulas, path: str) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    let command: u8 = 0
+    let here = Spot {}
+    let at: u64 = 0
+    let turns: u64 = 0
+    while at < path.len() && out.len() < MAX_MARKS {
+        let c = path.byte(at)
+        if is_blank(c) || c == ',' {
+            at += 1
+            continue
+        }
+        if c >= 'A' && c <= 'Z' {
+            command = c
+            at += 1
+            turns = 0
+            match c {
+                'Z' => out.push(.Close)
+                'N' => out.push(.End)
+                _ => {}
+            }
+            continue
+        }
+        let needed: u64 = match command {
+            'M' | 'L' | 'X' | 'Y' => 2
+            'Q' | 'G' => 4
+            'C' | 'T' | 'U' => 6
+            'A' | 'B' | 'V' | 'W' => 8
+            _ => return out
+        }
+        let n: [f64; 8] = [0.0; 8]
+        for i in 0..needed { n[i] = f.parameter(path, mut at) ?? return out }
+        match command {
+            'M' => {
+                here = Spot { x: n[0], y: n[1] }
+                out.push(.Move(here))
+                command = 'L'
+            }
+            'L' => {
+                here = Spot { x: n[0], y: n[1] }
+                out.push(.Line(here))
+            }
+            'C' => {
+                here = Spot { x: n[4], y: n[5] }
+                out.push(.Curve(Spot { x: n[0], y: n[1] }, Spot { x: n[2], y: n[3] }, here))
+            }
+            'Q' => {
+                let end = Spot { x: n[2], y: n[3] }
+                out.push(quadratic(here, Spot { x: n[0], y: n[1] }, end))
+                here = end
+            }
+            'X' | 'Y' => {
+                // A quarter of an ellipse. The next one starts the other way.
+                let end = Spot { x: n[0], y: n[1] }
+                let is_across = (command == 'X') == (turns % 2 == 0)
+                turns += 1
+                let one = Spot { x: here.x, y: here.y + (end.y - here.y) * PULL }
+                let two = Spot { x: end.x - (end.x - here.x) * PULL, y: end.y }
+                if is_across {
+                    one = Spot { x: here.x + (end.x - here.x) * PULL, y: here.y }
+                    two = Spot { x: end.x, y: end.y - (end.y - here.y) * PULL }
+                }
+                out.push(.Curve(one, two, end))
+                here = end
+            }
+            'G' => {
+                let first = n[2] * std.f64.PI / 180.0
+                let (sin, cos) = std.f64.sin_cos(first)
+                here = f.arc(mut out, Spot { x: here.x - n[0] * cos, y: here.y - n[1] * sin }, n[0], n[1], first, n[3] * std.f64.PI / 180.0, .None)
+            }
+            'T' | 'U' => {
+                let sweep = (n[5] - n[4]) * std.f64.PI / 180.0
+                if sweep < 0.0 { sweep += 2.0 * std.f64.PI }
+                here = f.arc(mut out, Spot { x: n[0], y: n[1] }, n[2], n[3], n[4] * std.f64.PI / 180.0, sweep, .Some(command == 'U'))
+            }
+            _ => {
+                let middle = Spot { x: (n[0] + n[2]) / 2.0, y: (n[1] + n[3]) / 2.0 }
+                let a = std.num.max((n[2] - n[0]).abs() / 2.0, 0.000001)
+                let b = std.num.max((n[3] - n[1]).abs() / 2.0, 0.000001)
+                let first = std.f64.atan2((n[5] - middle.y) / b, (n[4] - middle.x) / a)
+                let sweep = std.f64.atan2((n[7] - middle.y) / b, (n[6] - middle.x) / a) - first
+                let is_right = command == 'W' || command == 'V'
+                if is_right && sweep <= 0.0 { sweep += 2.0 * std.f64.PI }
+                if !is_right && sweep >= 0.0 { sweep -= 2.0 * std.f64.PI }
+                here = f.arc(mut out, middle, a, b, first, sweep, .Some(command == 'B' || command == 'V'))
+            }
+        }
+    }
+    out
+}
+
+/// An arc with a line or a move to where it starts, if it isn't there already. Gives its end.
+priv fn Formulas.arc(f: Formulas, mut out: Vec<Drawn>, middle: Spot, a: f64, b: f64, first: f64, sweep: f64, moves: Option<bool>) -> Spot {
+    let turn = std.num.clamp(sweep, -2.0 * std.f64.PI, 2.0 * std.f64.PI)
+    let (sin, cos) = std.f64.sin_cos(first)
+    if moves is .Some(is_move) {
+        let start = Spot { x: middle.x + a * cos, y: middle.y + b * sin }
+        out.push(if is_move { .Move(start) } else { .Line(start) })
+    }
+    push_arc(mut out, middle, a, b, 0.0, 1.0, first, turn)
+    let (s, c) = std.f64.sin_cos(first + turn)
+    Spot { x: middle.x + a * c, y: middle.y + b * s }
+}
+
+/// A number, the result of a formula such as `?f0`, or a name.
+priv fn Formulas.parameter(mut f: Formulas, path: str, mut at: u64) -> Option<f64> {
+    while at < path.len() && (is_blank(path.byte(at)) || path.byte(at) == ',') { at += 1 }
+    if at >= path.len() { return .None }
+    f.atom(path, mut at, 0)
+}
+
+/// A number, a formula, a number of a handle, or a name, without what is before or behind it.
+priv fn Formulas.atom(mut f: Formulas, text: str, mut at: u64, depth: u64) -> Option<f64> {
+    let c = text.byte(at)
+    if c == '?' {
+        at += 1
+        let name = name_at(text, mut at)
+        return .Some(f.named(name, depth))
+    }
+    if c == '$' {
+        at += 1
+        let from = at
+        while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+        let place = whole(text[from..at], MAX_MARKS)?
+        return .Some(if place < f.given.len() { f.given[place] } else { 0.0 })
+    }
+    if is_letter(c) {
+        let name = name_at(text, mut at)
+        return .Some(match name {
+            "pi" => std.f64.PI
+            "left" => f.view_box.x
+            "top" => f.view_box.y
+            "right" => f.view_box.x + f.view_box.width
+            "bottom" => f.view_box.y + f.view_box.height
+            "width" => f.view_box.width
+            "height" => f.view_box.height
+            "logwidth" => f.size.x
+            "logheight" => f.size.y
+            "hasstroke" | "hasfill" => 1.0
+            _ => 0.0
+        })
+    }
+    number_from(text, mut at)
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn name_at(text: str, mut at: u64) -> str {
+    let from = at
+    while at < text.len() && (is_letter(text.byte(at)) || std.text.is_ascii_digit(text.byte(at)) || text.byte(at) == '_') { at += 1 }
+    text[from..at].clone()
+}
+
+priv fn Formulas.named(mut f: Formulas, name: str, depth: u64) -> f64 {
+    if f.known.get_cloned(name) is .Some(value) { return value }
+    if depth > MAX_CALLS { return 0.0 }
+    let text = f.texts.get_cloned(name) ?? return 0.0
+    let _ = f.known.insert(name.clone(), 0.0)
+    let at: u64 = 0
+    let value = f.sum(text, mut at, depth + 1)
+    if !std.f64.is_finite(value) { value = 0.0 }
+    let _ = f.known.insert(name.clone(), value)
+    value
+}
+
+priv fn after_blanks(text: str, mut at: u64) -> u8 {
+    while at < text.len() && is_blank(text.byte(at)) { at += 1 }
+    if at < text.len() { text.byte(at) } else { 0 }
+}
+
+priv fn Formulas.sum(mut f: Formulas, text: str, mut at: u64, depth: u64) -> f64 {
+    let out = f.product(text, mut at, depth)
+    loop {
+        let c = after_blanks(text, mut at)
+        if c != '+' && c != '-' { return out }
+        at += 1
+        let next = f.product(text, mut at, depth)
+        out = if c == '+' { out + next } else { out - next }
+    }
+}
+
+priv fn Formulas.product(mut f: Formulas, text: str, mut at: u64, depth: u64) -> f64 {
+    let out = f.factor(text, mut at, depth)
+    loop {
+        let c = after_blanks(text, mut at)
+        if c != '*' && c != '/' { return out }
+        at += 1
+        let next = f.factor(text, mut at, depth)
+        out = if c == '*' { out * next } else if next == 0.0 { 0.0 } else { out / next }
+    }
+}
+
+priv fn Formulas.factor(mut f: Formulas, text: str, mut at: u64, depth: u64) -> f64 {
+    let sign: f64 = 1.0
+    let c = after_blanks(text, mut at)
+    while c == '-' || c == '+' {
+        if c == '-' { sign = 0.0 - sign }
+        at += 1
+        c = after_blanks(text, mut at)
+    }
+    if at >= text.len() || depth > MAX_CALLS {
+        at = text.len()
+        return 0.0
+    }
+    if c == '(' {
+        at += 1
+        let inside = f.sum(text, mut at, depth + 1)
+        if after_blanks(text, mut at) == ')' { at += 1 }
+        return sign * inside
+    }
+    if is_letter(c) {
+        let end = at
+        let name = name_at(text, mut end)
+        if after_blanks(text, mut end) == '(' {
+            at = end + 1
+            let n: [f64; 3] = [0.0; 3]
+            for i in 0..3u64 {
+                n[i] = f.sum(text, mut at, depth + 1)
+                let next = after_blanks(text, mut at)
+                if next == ')' || next == ',' { at += 1 }
+                if next != ',' { break }
+            }
+            return sign * function(name, n)
+        }
+    }
+    let before = at
+    let value = f.atom(text, mut at, depth) ?? 0.0
+    // Something unknown ends the formula.
+    if at == before { at = text.len() }
+    sign * value
+}
+
+priv fn function(name: str, n: [f64; 3]) -> f64 {
+    match name {
+        "abs" => n[0].abs()
+        "sqrt" => if n[0] > 0.0 { n[0].sqrt() } else { 0.0 }
+        "sin" => n[0].sin()
+        "cos" => n[0].cos()
+        "tan" => n[0].tan()
+        "atan" => std.f64.atan2(n[0], 1.0)
+        "atan2" => std.f64.atan2(n[0], n[1])
+        "min" => std.num.min(n[0], n[1])
+        "max" => std.num.max(n[0], n[1])
+        "if" => if n[0] > 0.0 { n[1] } else { n[2] }
+        _ => 0.0
+    }
+}

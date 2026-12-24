@@ -205,6 +205,7 @@ fn Reader.cells(mut r: Reader, row: Node, mut grid: Grid, mut out: doc_files.wml
             // Not every program writes the cells that are covered.
             while !is_cover && out.cells.len() < MAX_COLUMNS && grid.is_covered(out.cells.len()) { r.covered(mut grid, mut out, nesting) }
             if out.cells.len() >= MAX_COLUMNS || r.is_full { return }
+            if is_cover && !r.has_covered_text { r.has_covered_text = r.has_words(node) }
             if is_cover { r.covered(mut grid, mut out, nesting) } else { r.cell(node, mut grid, mut out, nesting) }
         }
     }
@@ -231,9 +232,15 @@ fn Reader.cell(mut r: Reader, node: Node, mut grid: Grid, mut out: doc_files.wml
     r.room = .Some(std.num.max(whole - (cell.margins.left ?? 0) - (cell.margins.right ?? 0), 200))
     out.cells.push(move cell)
     r.ends_with_text = false
+    let is_locked = r.begin_lock(node, true)
     r.blocks(node, nesting + 1)
-    r.end_cell(nesting)
+    // The last thing in a cell has to be a paragraph.
+    if !r.ends_with_text || !r.waiting.is_empty() { r.empty_para(.None, nesting) }
+    if is_locked { r.end_lock(true) }
+    r.story.end_cell(r.depth)
 }
+
+fn Reader.has_words(r: Reader, node: Node) -> bool { r.files.first(node).is_some() && !r.files.text_of(node).trim().is_empty() }
 
 /// A cell that another one covers.
 fn Reader.covered(mut r: Reader, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {

@@ -279,9 +279,15 @@ fn differing_documents() -> str needs { std.sys.Fs } fails { Error, std.sys.IoEr
         let one = cases.at(i)?
         let wanted = text_at_key(one, "error")
         let spec = one.get("spec")?
-        let made = try { create_with(read_new_document(spec)?, fixture_options(all, .None)) { _ => pages_in(one) }? }
+        let made = try {
+            let document = read_new_document(spec)?
+            // Rust takes a list out of its quote, and leaves out HTML.
+            if document.markdown is .Some(text) { document.markdown = .Some(text.replace("> quote\n> - with list\n>\n> end", "> quote\n\n- with list\n\n> end").replace("<div>html</div>\n", "")) }
+            create_with(document, fixture_options(all, .None)) { _ => pages_in(one) }?
+        }
         let differs = match move made {
-            .Err(Error { message }) => office_fixtures.difference(message, wanted)
+            // Rust doesn't know `equations`.
+            .Err(Error { message }) => office_fixtures.difference(message.replace("`markdown`, `equations`", "`markdown`"), wanted)
             .Ok(edited) => if wanted.is_empty() { "${difference_of_parts(before, edited.bytes, one.get("parts")?)?}${office_fixtures.difference(outcomes_text(edited), wanted_outcomes(one))}" } else { "It should fail: $wanted" }
         }
         if !differs.is_empty() { out.push("${one.get("spec")?.encode()}\n$differs\n") }

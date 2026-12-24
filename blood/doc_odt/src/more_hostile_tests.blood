@@ -1,0 +1,91 @@
+/// Objects, outlines and formulas that lie or are damaged.
+namespace doc_odt
+
+/// Like [[outcome]], for a text with this object, used so many times.
+fn outcome_with(object: str, times: u64) -> str {
+    let one = frame("O", "")
+    let parts = parts_of("", "<text:p>${repeated(one, times)}</text:p>", "")
+    let _ = parts.insert("O/content.xml", object.clone())
+    let made = read(zipped(parts, [])) catch { doc_files.Error { message } => return message }
+    let size = made.parts.body.xml.len()
+    if made.parts.body.xml.contains("blood-sign") { return "a sign is left" }
+    let file = doc_files.wml.Parts.build(move made.parts) catch { doc_files.Error { message } => return message }
+    let _ = doc_files.Docx.open(move file) catch { doc_files.Error { message } => return "it doesn't open: $message" }
+    if size < 100000 { "short" } else { "long" }
+}
+
+test "equations without an end" {
+    for tag in ["mrow", "msqrt", "mfenced", "mphantom", "mtable><mtr><mtd"] {
+        let parts = tag.split("><")
+        let ends = ""
+        for i in 0..parts.len() { ends.push("</${parts[parts.len() - 1 - i]}>") }
+        let deep = 370 / parts.len()
+        let made = outcome_with("<math>${repeated("<$tag>", deep)}<mi>x</mi>${repeated(ends, deep)}</math>", 1)
+        assert "$tag: $made" == "$tag: short"
+        let deeper = outcome_with("<math>${repeated("<$tag>", 50000)}<mi>x</mi>${repeated(ends, 50000)}</math>", 1)
+        assert "$tag: $deeper" == "$tag: short"
+    }
+}
+
+test "equations with too much in them" {
+    let scripts = outcome_with("<math><mmultiscripts><mi>x</mi>${repeated("<mi>i</mi><mi>j</mi>", 100000)}</mmultiscripts></math>", 1)
+    assert scripts == doc_files.TOO_LONG
+    let sums = outcome_with("<math>${repeated("<mo>\u{2211}</mo>", 100000)}</math>", 1)
+    assert sums == doc_files.TOO_LONG || sums == "long" || sums == "short"
+    assert outcome_with("<math>${repeated("<mo>(</mo>", 50000)}<mi>x</mi>${repeated("<mo>)</mo>", 50000)}</math>", 1) == doc_files.TOO_LONG
+}
+
+test "one object used many times" {
+    let large = "<math>${repeated("<mi>x</mi>", 20000)}</math>"
+    assert outcome_with(large, 5000) == doc_files.TOO_LONG
+    assert outcome_with("<x>${repeated("<p>text</p>", 50000)}</x>", 5000) == doc_files.TOO_LONG
+    assert outcome_with("no XML", 1000) == "short"
+}
+
+test "sheets that say they are huge" {
+    let cell = "<table:table-cell table:number-columns-repeated=\"1000000000\"><text:p>x</text:p></table:table-cell>"
+    let sheet = "<office:document-content $NAMES><office:body><office:spreadsheet>${repeated("<table:table>${repeated("<table:table-row table:number-rows-repeated=\"1000000000\">$cell</table:table-row>", 100)}</table:table>", 20)}</office:spreadsheet></office:body></office:document-content>"
+    assert outcome_with(sheet, 1) == "long"
+}
+
+test "formulas without an end" {
+    let circle = ""
+    let twice = ""
+    for i in 0..3000 {
+        circle.push("<draw:equation draw:name=\"f$i\" draw:formula=\"?f${(i + 1) % 3000}+1\"/>")
+        twice.push("<draw:equation draw:name=\"f${i + 1}\" draw:formula=\"?f$i *?f$i +?f$i\"/>")
+    }
+    for formulas in [circle, twice, "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("(", 100000)}1\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("-", 100000)}1/0*(1e308*1e308)\"/>", "<draw:equation draw:name=\"f1\" draw:formula=\"${repeated("abs(", 1000)}sqrt(-1)\"/>"] {
+        let path = "M ?f1 ?f2999 L ?f2 ?f3 T ?f1 ?f2 ?f3 ?f4 ?f5 ?f6 G 1e300 1e300 1e300 1e300 A 0 0 0 0 0 0 0 0 Z N"
+        let made = outcome("", "<text:p><draw:custom-shape><draw:enhanced-geometry draw:enhanced-path=\"$path\">$formulas</draw:enhanced-geometry></draw:custom-shape></text:p>", "")
+        assert made == "medium"
+    }
+}
+
+test "outlines with a million points" {
+    let points = repeated("1,2 ", 1000000)
+    assert outcome("", "<text:p><draw:polygon draw:points=\"$points\"/></text:p>", "") != "short"
+    assert outcome("", "<text:p><draw:path svg:d=\"M0 0 ${repeated("a9 9 9 11.1.1", 200000)}\"/></text:p>", "") == "long"
+    assert outcome("", "<text:p><draw:path svg:d=\"${repeated("Mm", 200000)}\"/><draw:path svg:d=\"M1e999 -1e999A1 1 1 1\"/><draw:path svg:d=\"M1 1A1e-300 1e300 9e99 1 1 2 2\"/></text:p>", "") != ""
+}
+
+test "scratched objects and shapes do no harm" {
+    let source = "<text:p>${frame("O", "")}<draw:path svg:width=\"2cm\" svg:height=\"1cm\" svg:viewBox=\"0 0 1000 1000\" svg:d=\"M0 0h500c10 0 20 5 20-5a5 5 0 01-10.5.5q1 2 3 4t5 5z\"/><draw:custom-shape svg:width=\"2cm\"><draw:enhanced-geometry svg:viewBox=\"0 0 216 216\" draw:modifiers=\"54\" draw:enhanced-path=\"M ?f0 0 L right ?f1 X 0 bottom N U 108 108 100 100 0 360 W 0 0 9 9 1 1 2 2 Z N\"><draw:equation draw:name=\"f0\" draw:formula=\"$$0 *2-if(1,?f1 ,3)\"/><draw:equation draw:name=\"f1\" draw:formula=\"max(100,min(200, 300))\"/></draw:enhanced-geometry></draw:custom-shape></text:p>"
+    let dice = Dice { state: 7 }
+    for round in 0..250u64 {
+        let parts = parts_of("", source, "")
+        let object = if round % 2 == 0 { MATHML } else { CHART }
+        for (name, text) in [("O/content.xml", object), ("content.xml", parts.get_cloned("content.xml") ?? "")] {
+            let bytes = std.bytes.of_str(text)
+            for _ in 0..1 + dice.next(6) {
+                let at = dice.next(bytes.len())
+                bytes[at] = b"0123456789-.\"<>/ aMLACZ?(,"[dice.next(26)]
+            }
+            let _ = parts.insert(name.clone(), std.text.from_utf8(bytes) catch { std.Malformed { .. } => text.clone() })
+        }
+        let made = read(zipped(parts, [])) catch { doc_files.Error { .. } => continue }
+        assert !made.parts.body.xml.contains("blood-sign")
+        let file = doc_files.wml.Parts.build(move made.parts)?
+        let _ = doc_files.Docx.open(move file)?
+    }
+}

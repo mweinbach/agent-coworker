@@ -1,16 +1,16 @@
 /// What the author of a .doc file restricted. The rest of the package doesn't look at this. Rust doesn't read any of it.
 namespace doc_older
 
-/// The words that go with a document, one of which is the password for changing the file.
-priv const ASSOCIATED: u64 = 32
+/// Which of the words that go with a document is the password for changing the file.
 priv const WRITE_PASSWORD: u64 = 17
-/// The places in the text that some people may change.
-priv const EXCEPTIONS: u64 = 142
 /// What stands in the settings since Word 2003.
 priv const SETTINGS_OF_2003: u64 = 594
 /// Whether a section isn't protected as a form, in the newer and in the older form.
 priv const IS_OPEN: u64 = 0x3006
 priv const WAS_OPEN: u64 = 139
+
+/// What to say when the file doesn't say who may change a place.
+pub const LOST_EXCEPTIONS: str = "Some places that the author left open for changes are restricted too, because the file doesn't say for whom they are."
 
 /// The restrictions of a document, and what of them can't come along.
 pub struct Restricted {
@@ -35,10 +35,7 @@ pub fn restrictions(bytes: [u8]) -> Restricted fails { doc_files.Error } {
     if p.edit == .Some(.Forms) { p.open_sections = open_sections(file) }
     p.write_password = write_password(file)
     let notes: Vec<str> = []
-    if p.is_enforced && !file.table(EXCEPTIONS).is_empty() {
-        notes.push("Places that the author left open for changes are restricted too, because they can't be taken over.")
-    }
-    if p.limits_formatting { notes.push("Which styles the author doesn't allow can't be taken over. Only other formatting is restricted.") }
+    if p.is_enforced && read_exceptions(file).lost > 0 { notes.push("$LOST_EXCEPTIONS") }
     Restricted { protection: p, notes }
 }
 

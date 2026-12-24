@@ -1,0 +1,133 @@
+/// Places in a restricted document that some people may change all the same. The format of .doc files and RTF have them in the same way.
+///
+/// The writer of the new document has no words for them, but for bookmarks, which stand at the same kinds of places. So each is written
+/// as a bookmark with a number that no other has, and [[Exceptions.fill]] makes what it is of it once a text is done.
+namespace doc_older
+
+/// The number of the first one. Other bookmarks count from 0.
+priv const FIRST: u64 = 7000000000
+priv const START: str = "<w:bookmarkStart w:id=\"7"
+priv const END: str = "<w:bookmarkEnd w:id=\"7"
+/// Digits of these numbers after the first.
+priv const DIGITS: u64 = 9
+priv const MAX_EXCEPTIONS: u64 = 100000
+
+pub struct Exceptions { priv starts: Vec<str> = [] }
+
+pub fn Exceptions.new() -> Exceptions { Exceptions {} }
+
+/// Who may change a place: a person by the place in the list of `people`, counted from 1, or a group by a number below 0. The result is
+/// an attribute of the new document. None for a number that means nothing.
+pub fn editor_of(who: i64, people: Vec<str>) -> Option<str> {
+    if who > 0 {
+        let place = who.to_u64() - 1
+        if place >= people.len() { return .None }
+        if people[place].is_empty() { return .None }
+        return .Some("w:ed=\"${office_files.escape_attribute(people[place], .Word)}\"")
+    }
+    let group = match who {
+        -1 => "everyone"
+        -2 => "administrators"
+        -3 => "contributors"
+        -4 => "owners"
+        -5 => "editors"
+        -6 => "current"
+        _ => return .None
+    }
+    .Some("w:edGrp=\"$group\"")
+}
+
+/// Begins a place, and gives its number. `editor` is from [[editor_of]], and `columns` are those of a table that it is about.
+pub fn Exceptions.begin(mut e: Exceptions, mut story: doc_files.wml.Story, editor: str, columns: Option<(u64, u64)>) -> Option<u64> {
+    let id = e.starts.len()
+    if id >= MAX_EXCEPTIONS { return .None }
+    let start = "<w:permStart w:id=\"${id + 1}\" $editor"
+    if columns is .Some((first, last)) { start.push(" w:colFirst=\"$first\" w:colLast=\"$last\"") }
+    start.push("/>")
+    e.starts.push(start)
+    story.begin_bookmark(FIRST + id, "")
+    .Some(id)
+}
+
+pub fn Exceptions.end(e: Exceptions, mut story: doc_files.wml.Story, id: u64) { if id < e.starts.len() { story.end_bookmark(FIRST + id) } }
+
+/// The number of the place that stands at `at`, behind the first digit.
+priv fn number_at(xml: str, at: u64) -> Option<u64> { if at + DIGITS > xml.len() { .None } else { try std.num.parse_u64("${xml[at..at + DIGITS]}") } }
+
+/// The numbers after each of these signs.
+priv fn numbers_after(xml: str, sign: str) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let at: u64 = 0
+    while (try xml.find_from(sign, at)) is .Ok(place) {
+        at = place + sign.len()
+        if number_at(xml, at) is .Some(id) { let _ = out.insert(id) }
+    }
+    out
+}
+
+/// Makes the places of a text what they are. One that begins or ends in another text is left out, as Word doesn't know such.
+pub fn Exceptions.fill(e: Exceptions, move xml: str) -> str {
+    if e.starts.is_empty() || !xml.contains(START) && !xml.contains(END) { return xml }
+    let started = numbers_after(xml, START)
+    let ended = numbers_after(xml, END)
+    let half = ""
+    replace_each(xml, START, mut half) { id => if ended.contains(id) && id < e.starts.len() { e.starts[id].clone() } else { "" } }
+    let out = ""
+    replace_each(half, END, mut out) { id => if started.contains(id) { "<w:permEnd w:id=\"${id + 1}\"/>" } else { "" } }
+    out
+}
+
+priv fn replace_each(xml: str, sign: str, mut out: str, new: (u64) -> str) {
+    let from: u64 = 0
+    while (try xml.find_from(sign, from)) is .Ok(place) {
+        let at = place + sign.len()
+        let .Some(id) = number_at(xml, at) else { break }
+        let end = xml.find_from("/>", at) catch { NotFound => break }
+        out.push(xml[from..place])
+        out.push(new(id))
+        from = end + 2
+    }
+    out.push(xml[from..xml.len()])
+}
+
+priv const EXCEPTION_KINDS: u64 = 141
+const EXCEPTION_STARTS: u64 = 142
+priv const EXCEPTION_ENDS: u64 = 143
+priv const PEOPLE: u64 = 144
+
+/// A place of a .doc file.
+struct ExceptionPlace { range: Range, editor: str, columns: Option<(u64, u64)> }
+
+/// The places of a .doc file, and how many can't be understood.
+struct ExceptionPlaces { list: Vec<ExceptionPlace> = [], lost: u64 = 0 }
+
+fn read_exceptions(file: File) -> ExceptionPlaces {
+    let out = ExceptionPlaces {}
+    let first = file.table(EXCEPTION_STARTS)
+    if file.is_old || first.is_empty() { return out }
+    let last = file.table(EXCEPTION_ENDS)
+    let starts = stretches(first, 4)
+    let ends = stretches(last, 0)
+    let people: Vec<str> = []
+    for person in listed_texts(file.table(PEOPLE), false) { people.push(cut_name(person.text)) }
+    // A list of texts, which are all empty. Its number of entries takes four bytes, unlike in other lists.
+    let kinds = file.table(EXCEPTION_KINDS)
+    for i in 0..std.num.min(starts.count, MAX_EXCEPTIONS) {
+        let who = u16_at(kinds, 10 + i * 10) ?? 0
+        let editor = editor_of(if who >= 0x8000 { who.to_i64() - 0x10000 } else { who.to_i64() }, people)
+        let about = starts.about(first, i)
+        let from = starts.position(first, i)
+        let to = ends.position(last, u16_at(about, 0) ?? 0)
+        if editor is .None || from is .None || to is .None || (from ?? 0) > (to ?? 0) {
+            out.lost += 1
+            continue
+        }
+        let table = u16_at(about, 2) ?? 0
+        let (left, right) = (table & 0x7f, table >> 8 & 0x3f)
+        out.list.push(ExceptionPlace {
+            range: Range { start: from ?? 0, end: to ?? 0 }, editor: editor ?? "",
+            columns: if table & 0x8000 != 0 && left < right { .Some((left, right - 1)) } else { .None },
+        })
+    }
+    out
+}

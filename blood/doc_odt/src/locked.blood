@@ -1,0 +1,106 @@
+/// Sections, tables and cells that the author protected from changes. Word has no restrictions for a part of a document, but content
+/// controls that can't be changed, which hold blocks, or a cell.
+///
+/// The writer of the new document has no words for them. So a paragraph with only a character of a font that there isn't stands
+/// before the first block and one after the last, and [[with_locks]] makes the control of them once a text is done.
+namespace doc_odt
+
+priv const FONT: str = "w:font=\"blood-lock-"
+priv const LOCK: str = "<w:sdt><w:sdtPr><w:lock w:val=\"sdtContentLocked\"/></w:sdtPr><w:sdtContent>"
+priv const UNLOCK: str = "</w:sdtContent></w:sdt>"
+
+/// Whether a part is protected and gets a control of its own. One in another that is protected needs none.
+fn Reader.begin_lock(mut r: Reader, node: Node, is_cell: bool) -> bool {
+    if r.is_locked || !r.files.attr_is(node, "protected", "true") { return false }
+    // The field of a table of contents begins or ends in it, which a control can't be in the middle of.
+    if r.opening.is_some() || r.closing.is_some() || r.story.has_text() {
+        r.open_locks += 1
+        return false
+    }
+    r.is_locked = true
+    // Tables next to each other become one.
+    r.story.end_table(r.depth)
+    r.fence(if is_cell { "cell" } else { "blocks" })
+    true
+}
+
+fn Reader.end_lock(mut r: Reader, is_cell: bool) {
+    r.is_locked = false
+    if !is_cell { r.story.end_table(r.depth) }
+    r.fence("end")
+}
+
+priv fn Reader.fence(mut r: Reader, kind: str) {
+    r.story.symbol("blood-lock-$kind", 0xf000, doc_files.wml.Look.plain())
+    r.story.end_para(r.depth, doc_files.wml.Para {}, doc_files.wml.Look.plain(), .None)
+    r.check_size()
+}
+
+/// Makes the content controls of a text.
+fn with_locks(move xml: str) -> str {
+    if !xml.contains(FONT) { return xml }
+    let b: [u8] = xml
+    let out: Vec<u8> = []
+    // What is before this is written.
+    let from: u64 = 0
+    // Whether the control that is open holds a cell. They are never in each other.
+    let open: Option<bool> = .None
+    let (before, inside) = (0u64, 0u64)
+    while (try xml.find_from(FONT, from)) is .Ok(sign) {
+        let start = paragraph_before(b, sign, from)
+        let run = place_before(b, b"<w:r>", start, sign) ?? start + 5
+        let run_end = (xml.find_from("</w:r>", sign) catch { NotFound => break }) + 6
+        let end = (xml.find_from("</w:p>", sign) catch { NotFound => break }) + 6
+        let kind = sign + FONT.len()
+        // Bookmarks and the like that began before the paragraph can stand between blocks too.
+        let marks = "${xml[start + 5..run]}${xml[run_end..end - 6]}"
+        let is_end = std.bytes.starts_with(b[kind..], b"end")
+        out.push_bytes(b[from..start])
+        from = end
+        if !is_end {
+            let is_cell = std.bytes.starts_with(b[kind..], b"cell")
+            let place = out.len()
+            // The sign is the first block of its cell.
+            if is_cell { place = place_before(out, b"<w:tc>", 0, out.len()) ?? out.len() }
+            let behind = out[place..].to_vec()
+            out.truncate(place)
+            out.push_bytes(LOCK)
+            out.push_bytes(behind)
+            before = place
+            inside = out.len()
+            out.push_bytes(marks)
+            open = .Some(is_cell)
+        } else if open.take() is .Some(is_cell) {
+            out.push_bytes(marks)
+            // A section with nothing in it. A control has to have a block.
+            if !is_cell && !xml_has_block(out, inside) {
+                let left = out[inside..].to_vec()
+                out.truncate(before)
+                out.push_bytes(left)
+                continue
+            }
+            if is_cell && std.bytes.starts_with(b[from..], b"</w:tc>") {
+                out.push_bytes("</w:tc>")
+                from += 7
+            }
+            out.push_bytes(UNLOCK)
+        }
+    }
+    out.push_bytes(b[from..])
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn xml_has_block(xml: [u8], from: u64) -> bool { std.bytes.find(xml, from, xml.len, b"<w:p") < xml.len }
+
+/// Where the paragraph of a sign begins.
+priv fn paragraph_before(b: [u8], sign: u64, from: u64) -> u64 { place_before(b, b"<w:p>", from, sign) ?? from }
+
+/// The last place of some bytes that end before `to`.
+priv fn place_before(b: [u8], what: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = to
+    while at >= from + what.len {
+        if std.bytes.starts_with(b[at - what.len..to], what) { return .Some(at - what.len) }
+        at -= 1
+    }
+    .None
+}

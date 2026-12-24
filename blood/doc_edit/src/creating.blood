@@ -31,11 +31,24 @@ pub fn new_document_images(d: NewDocument) -> Vec<str> {
 /// The level and the text of a heading.
 priv fn heading_text(block: BlockSpec) -> Option<(u64, str)> { if block is .Heading(h) { .Some((h.level, runs_text(h.runs))) } else { .None } }
 
+/// Whether a heading has more than its text: the mark of a note, a link, code, or some words that look otherwise. A title is only
+/// text, and bold for all of it says nothing.
+priv fn has_more(block: BlockSpec) -> bool {
+    let .Some(h) = heading_of(block) else { return false }
+    let plain: u64 = 0
+    for run in h.runs {
+        if run.format == (TextFormat {}) { plain += 1 } else if run.format != (TextFormat { bold: .Some(true) }) { return true }
+    }
+    plain > 0 && plain < h.runs.len()
+}
+
+priv fn heading_of(block: BlockSpec) -> Option<HeadingSpec> { if block is .Heading(h) { .Some(h.clone()) } else { .None } }
+
 /// Uses a lone heading of the first level at the top as the title, since that is what Markdown means by it, and moves the headings below it up a level.
 priv fn take_title(move blocks: Vec<BlockSpec>, mut title: Option<str>) -> Vec<BlockSpec> {
     if blocks.is_empty() { return blocks }
     let .Some(first) = heading_text(blocks[0]) else { return blocks }
-    if first.0 != 1 { return blocks }
+    if first.0 != 1 || has_more(blocks[0]) { return blocks }
     let is_same = if title is .Some(text) { text.trim() == first.1.trim() } else { false }
     if title is .Some(_) && !is_same { return blocks }
     let has_others = false

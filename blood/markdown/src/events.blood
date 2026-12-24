@@ -29,6 +29,7 @@ fn Writer.taken(mut w: Writer, out: std.bytes.Bytes) -> Span {
 fn write_events(text: str, move r: Reader) -> Document {
     let b: [u8] = text
     let w = Writer { from: r.out.len() }
+    let equations: Vec<u64> = []
     // As in the crate, which always allows about 100 KB.
     let inline = Inline { references: std.num.max(text.len(), 100_000) }
     let node: u64 = if r.tree.nodes.len() > 1 { 1 } else { 0 }
@@ -43,6 +44,7 @@ fn write_events(text: str, move r: Reader) -> Document {
             let end: TagEnd = match one.kind {
                 .Heading => .Heading(one.value.to_u8()),
                 .BlockQuote => .BlockQuote,
+                .Note => .Note,
                 .IndentedCode | .FencedCode => .CodeBlock,
                 .HtmlBlock => .HtmlBlock,
                 .List => .List(is_number_mark(one.mark)),
@@ -58,7 +60,7 @@ fn write_events(text: str, move r: Reader) -> Document {
                 .Image => .Image,
                 _ => .Paragraph,
             }
-            if one.kind == .BlockQuote || one.kind == .Item { r.containers.pop() }
+            if one.kind == .BlockQuote || one.kind == .Item || one.kind == .Note { r.containers.pop() }
             if one.kind == .TableCell { place = .Text }
             if one.kind == .TightParagraph { w.end_text(r.out) } else { w.add(r.out, .End(end)) }
             node = one.next
@@ -84,6 +86,7 @@ fn write_events(text: str, move r: Reader) -> Document {
             .Code => {
                 w.end_text(r.out)
                 push_code(mut r.out, b[0..one.to], one.from, r.containers, place)
+                if is_in_dollars(b, one.from, one.to) { equations.push(w.events.len()) }
                 w.events.push(.Code(w.taken(r.out)))
                 node = one.next
                 continue
@@ -103,11 +106,12 @@ fn write_events(text: str, move r: Reader) -> Document {
                 node = one.next
                 continue
             },
-            .SoftBreak | .HardBreak | .Rule | .TaskListMarker => {
+            .SoftBreak | .HardBreak | .Rule | .TaskListMarker | .NoteMark => {
                 w.add(r.out, match one.kind {
                     .SoftBreak => .SoftBreak,
                     .HardBreak => .HardBreak,
                     .Rule => .Rule,
+                    .NoteMark => .NoteMark(r.infos[one.value]),
                     _ => .TaskListMarker(one.mark == DONE),
                 })
                 node = one.next
@@ -115,6 +119,7 @@ fn write_events(text: str, move r: Reader) -> Document {
             },
             .Heading => .Heading(one.value.to_u8()),
             .BlockQuote => .BlockQuote,
+            .Note => .Note(r.infos[one.value]),
             .IndentedCode => .IndentedCode,
             .FencedCode => .FencedCode(r.infos[one.value]),
             .HtmlBlock => .HtmlBlock,
@@ -140,6 +145,7 @@ fn write_events(text: str, move r: Reader) -> Document {
         match one.kind {
             .BlockQuote => r.containers.push(Container { depth: 0, is_quote: true }),
             .Item => r.containers.push(Container { depth: 0, indent: one.value }),
+            .Note => r.containers.push(Container { depth: 0, indent: NOTE_INDENT }),
             .TableCell => place = .Cell,
             .Link | .Image => {
                 if r.has_emphasis(one.child) { r.find_emphasis(mut inline, text, one.child) }
@@ -156,7 +162,7 @@ fn write_events(text: str, move r: Reader) -> Document {
     }
     let events = std.mem.take(mut w.events)
     let alignments = std.mem.take(mut r.alignments)
-    Document { events, text: std.mem.take(mut r.out).into_str_lossy(), alignments }
+    Document { events, text: std.mem.take(mut r.out).into_str_lossy(), alignments, equations }
 }
 
 fn is_number_mark(mark: u8) -> bool { mark & ~LOOSE == '.' || mark & ~LOOSE == ')' }
@@ -198,6 +204,18 @@ fn push_tag(mut out: std.bytes.Bytes, b: [u8], from: u64, containers: Containers
         }
     }
     out.push_bytes(b[start..b.len()])
+}
+
+/// Whether the backticks of a code span have a dollar sign at each side.
+fn is_in_dollars(b: [u8], from: u64, to: u64) -> bool {
+    let end = past_all(b, to, '`')
+    if end >= b.len() || b[end] != '$' { return false }
+    let start = from
+    while start > 0 && b[start - 1] == '`' { start -= 1 }
+    if start == 0 || b[start - 1] != '$' { return false }
+    let slashes: u64 = 0
+    while slashes < start - 1 && b[start - 2 - slashes] == '\\' { slashes += 1 }
+    slashes % 2 == 0
 }
 
 /// Adds the text of a code span, in which each line end is a space. A space at both ends isn't a part of it. The bytes

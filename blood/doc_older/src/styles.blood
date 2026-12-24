@@ -7,7 +7,7 @@ priv const MAX_STYLES: u64 = 4096
 priv const MAX_CHAIN: u64 = 32
 
 /// The names of Word's own styles, by the number that each has in every language.
-priv const BUILT_IN: [str; 91] = [
+const BUILT_IN: [str; 91] = [
     "Normal", "heading 1", "heading 2", "heading 3", "heading 4", "heading 5", "heading 6", "heading 7", "heading 8",
     "heading 9", "index 1", "index 2", "index 3", "index 4", "index 5", "index 6", "index 7", "index 8", "index 9", "toc 1",
     "toc 2", "toc 3", "toc 4", "toc 5", "toc 6", "toc 7", "toc 8", "toc 9", "Normal Indent", "footnote text",
@@ -28,6 +28,7 @@ struct StyleEntry {
     kind: doc_files.wml.StyleKind = doc_files.wml.StyleKind.Paragraph
     id: str = ""
     name: str = ""
+    is_locked: bool = false
     base: Option<u64> = .None
     next: u64 = 0
     para_changes: Vec<u8> = []
@@ -129,7 +130,7 @@ fn read_style(entry: [u8], base_size: u64, is_old: bool, mut ids: doc_files.wml.
     let first = std.mem.take(mut parts[0])
     let is_para = kind == .Paragraph
     .Some(StyleEntry {
-        is_kept: true, kind, id: ids.next(name), name, base: if base == 0x0fff { .None } else { .Some(base) }, next: parts_and_next >> 4,
+        is_kept: true, kind, id: ids.next(name), name, is_locked: base_size >= 10 && (u16_at(entry, 8) ?? 0) & 0x0200 != 0, base: if base == 0x0fff { .None } else { .Some(base) }, next: parts_and_next >> 4,
         char_changes: if is_para { std.mem.take(mut parts[1]) } else { first.clone() }, para_changes: if is_para { first } else { [] },
     })
 }
@@ -236,7 +237,7 @@ fn Styles.write(s: Styles, lists: Lists) -> Vec<doc_files.wml.Style> {
         has_normal = has_normal || e.name == "Normal"
         out.push(doc_files.wml.Style {
             kind: e.kind, id: e.id.clone(), name: e.name.clone(), based_on, next, para, chars: e.chars.clone(),
-            is_default: e.name == "Normal" || e.name == "Default Paragraph Font",
+            is_locked: e.is_locked, is_default: e.name == "Normal" || e.name == "Default Paragraph Font",
         })
     }
     if !has_normal {

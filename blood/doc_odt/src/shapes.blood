@@ -18,7 +18,8 @@ struct Content { shown: doc_files.wml.DrawingContent, width: i64, height: i64 }
 @derive(Copy)
 struct Said { width: Option<i64>, height: Option<i64> }
 
-/// A shape of the format under the name that newer documents have for it.
+/// A shape of the format under the name that newer documents have for it. Only the ones that Rust knows, as `sheet_ods` becomes
+/// the same workbooks. [[known_shape]] has all of them.
 pub fn preset_of(name: str) -> str {
     match name {
         "round-rectangle" | "ooxml-roundRect" => "roundRect"
@@ -152,15 +153,27 @@ fn Reader.shape(mut r: Reader, node: Node, holder: Node, here: u64, nesting: u64
         }
         return
     }
+    if kind == "control" {
+        r.control(node, here)
+        return
+    }
+    let trees = r.files.trees.len()
+    let object: Option<Node> = if kind == "frame" { r.open_object(node) } else { .None }
+    r.shown(node, holder, kind, object, here, nesting)
+    r.close_objects(trees)
+}
+
+fn Reader.shown(mut r: Reader, node: Node, holder: Node, kind: str, object: Option<Node>, here: u64, nesting: u64) {
+    if object is .Some(inside) { if r.write_equation(inside) { return } }
     let look = r.styles.attributes(r.files, r.scope, .Graphic, r.files.attr(node, "style-name"))
-    let .Some(content) = r.content(node, kind, look, nesting) else {
+    let .Some(content) = r.content(node, kind, object, look, nesting) else {
         r.skipped += 1
         return
     }
     let area = Area { x: r.files.emu(node, "x") ?? 0, y: r.files.emu(node, "y") ?? 0, width: content.width, height: content.height }
     let is_flipped_h = false
     let is_flipped_v = false
-    if kind == "line" || kind == "connector" {
+    if is_line(kind) {
         let (x1, y1) = (r.files.emu(node, "x1") ?? 0, r.files.emu(node, "y1") ?? 0)
         let (x2, y2) = (r.files.emu(node, "x2") ?? 0, r.files.emu(node, "y2") ?? 0)
         is_flipped_h = x2 < x1
@@ -171,6 +184,7 @@ fn Reader.shape(mut r: Reader, node: Node, holder: Node, here: u64, nesting: u64
     if r.files.attr(node, "transform") is .Some(raw) { rotation = area.turn(transform(raw)) }
     let alt = r.files.text_in(node, "desc")
     if alt.is_none() { alt = r.files.text_in(node, "title") }
+    if alt.is_none() { if object is .Some(inside) { alt = r.object_title(inside) } }
     let drawing = doc_files.wml.Drawing {
         width: std.num.max(area.width, 1), height: std.num.max(area.height, 1), content: content.shown, rotation, is_flipped_h,
         is_flipped_v, alt: alt ?? "", anchor: r.anchor(holder, node, area),
@@ -200,22 +214,15 @@ fn Reader.has_text(r: Reader, node: Node) -> bool {
     false
 }
 
+fn is_line(kind: str) -> bool { kind == "line" || kind == "connector" || kind == "measure" }
+
 /// What a drawing shows. None for a picture that can't be read.
-fn Reader.content(mut r: Reader, node: Node, kind: str, look: Attributes, nesting: u64) -> Option<Content> {
+fn Reader.content(mut r: Reader, node: Node, kind: str, object: Option<Node>, look: Attributes, nesting: u64) -> Option<Content> {
     let said = Said { width: above_zero(r.files.emu(node, "width")), height: above_zero(r.files.emu(node, "height")) }
     if kind != "frame" {
-        let is_line = kind == "line" || kind == "connector"
-        let shape = shape_look(look, if is_line { .Line } else { .Area })
+        let shape = shape_look(look, if is_line(kind) || kind == "polyline" { .Line } else { .Area })
         if r.has_text(node) { shape.text = .Some(r.box_text(node, nesting)) }
-        shape.preset = match kind {
-            "ellipse" | "circle" => "ellipse"
-            "line" | "connector" => "line"
-            "rect" => if r.files.attr(node, "corner-radius").is_some() { "roundRect" } else { "rect" }
-            _ => {
-                let geometry = r.files.child(node, "enhanced-geometry")
-                preset_of(if geometry is .Some(g) { r.files.attr(g, "type") ?? "" } else { "" })
-            }
-        }
+        shape.preset = r.outline_of(node, kind, said)?
         return .Some(Content { shown: .Shape(shape), width: said.width ?? INCH, height: said.height ?? INCH })
     }
     if r.files.child(node, "text-box") is .Some(inside) {
@@ -225,7 +232,12 @@ fn Reader.content(mut r: Reader, node: Node, kind: str, look: Attributes, nestin
         let height = first_of(said.height, above_zero(r.files.emu(inside, "min-height"))) ?? HALF_INCH
         return .Some(Content { shown: .Shape(shape), width, height })
     }
-    r.picture_in(node, look, said)
+    let found = r.picture_in(node, look, said)
+    if found.is_some() { return found }
+    let width = said.width ?? 6 * INCH
+    let shape = frame_look(look)
+    shape.text = .Some(r.object_text(object?, width / 635)?)
+    .Some(Content { shown: .Shape(shape), width, height: said.height ?? 3 * INCH })
 }
 
 fn Reader.box_text(mut r: Reader, node: Node, nesting: u64) -> str {
@@ -240,10 +252,13 @@ fn Reader.picture_in(mut r: Reader, node: Node, look: Attributes, said: Said) ->
     let at = r.files.first(node)
     while at is .Some(image) {
         at = r.files.next(image)
-        if r.files.name(image) != "image" || r.files.child(image, "binary-data").is_some() { continue }
-        let name = r.files.attr(image, "href") ?? ""
-        while name.starts_with("./") { name = name[2..].clone() }
-        let .Some(kept) = r.pictures.get(name) else { continue }
+        if r.files.name(image) != "image" { continue }
+        let found: Option<Kept> = if r.files.child(image, "binary-data") is .Some(data) { r.picture_inside(data) } else {
+            let name = r.files.attr(image, "href") ?? ""
+            while name.starts_with("./") { name = name[2..].clone() }
+            r.pictures.get(name)
+        }
+        let .Some(kept) = found else { continue }
         if r.files.child(node, "object").is_some() || r.files.child(node, "object-ole").is_some() { r.has_objects = true }
         let (width, height) = (INCH, INCH)
         let sides = doc_files.wml.Sides {}

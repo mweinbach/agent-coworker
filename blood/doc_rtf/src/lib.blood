@@ -13,6 +13,21 @@
 /// - A row only has as many cells as have contents, and after 10,000 rows with nothing in them the others are left out.
 /// - Two characters after `\'` have to be digits, so `+5` is none. More code pages are known, see `code_pages`.
 /// - Text that was moved while changes were tracked is deleted where it was and inserted where it went. Rust shows it twice.
+/// - Equations stay equations. Rust shows them as plain text. Those that are objects of the old editor or of MathType become
+///   equations of Word, see `doc_older.equation_of`; Rust shows their picture.
+/// - Small text over other text, as Japanese has it to say how a word is spoken, stays that. Rust loses it.
+/// - A drop-down list of a form shows what was chosen.
+/// - Text in a cell that is one with its left one stands at the end of that cell, as the format says. Word itself never writes any
+///   there, and doesn't show what other programs do.
+/// - A row that was put in or deleted as a tracked change says so, and the room between cells stays.
+/// - An older drawing with several parts has all of them, and arcs. A bitmap of a screen (`\wbitmap`) is a picture.
+/// - `\*` only counts right after the `{` of a group. Rust loses the text that comes after one in the middle.
+/// - Of two versions of the same text (`\upr`), only the one in Unicode counts, also in the properties of the document. Rust puts the
+///   name of the author into the text.
+/// - What comes after the last group of the file is no text, unless there are paragraphs in it.
+/// - `\uc` counts everywhere, so no signs are left over from names and titles.
+/// - In a restricted document, the places that some people may change stay open for them, and locked styles stay locked. See
+///   `doc_older.LOST_EXCEPTIONS` for the few that the file doesn't say enough about.
 /// - The numbers for places in a group of shapes end at 2^30, and `\sl` and `\dn` with the lowest number do no harm.
 namespace doc_rtf
 

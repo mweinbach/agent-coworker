@@ -8,5 +8,6 @@ fn check_doc_rtf() {
 priv fn check_rich_text(bytes: [u8]) fails { doc_files.Error } {
     if !doc_rtf.is_rtf(bytes) { return }
     let made = doc_rtf.read(bytes)?
+    let _ = doc_rtf.restrictions(bytes).notes.len()
     let _ = (made.notes.len(), made.parts.build()?, doc_rtf.plain_text(bytes, doc_files.MAX_BODY))
 }

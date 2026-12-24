@@ -16,6 +16,8 @@ fn Reader.begin_story(mut r: Reader, kind: Opened) -> bool {
     r.set_plain()
     let next_id = std.num.max(r.stories[r.top()].story.next_id(), r.next_id)
     r.stories.push(OpenStory.new(next_id))
+    r.story_count += 1
+    r.stories[r.top()].id = r.story_count
     true
 }
 
@@ -27,6 +29,7 @@ fn Reader.end_story(mut r: Reader) -> EndedStory {
     // The body is there until the end.
     if r.stories.is_empty() { r.stories.push(OpenStory.new(0)) }
     let text = story.finish()
+    text.xml = r.exceptions.fill(r.with_equations(std.mem.take(mut text.xml)))
     r.next_id = std.num.max(r.next_id, text.next_id)
     r.written += text.xml.len()
     EndedStory { open, text }
@@ -90,6 +93,14 @@ fn Reader.end_group(mut r: Reader, kind: Opened, outer: State) {
             r.stories[r.top()].story.comment_reference(id)
         }
         .NestedRow => r.row = 0
+        .Math => r.end_math()
+        .Object => r.end_object()
+        .Choice => {
+            let top = r.top()
+            let count = r.stories[top].fields.len()
+            let choice = trimmed(r.choice).to_owned()
+            if count > 0 { if r.stories[top].fields[count - 1].choices.len() < MAX_CHOICES { r.stories[top].fields[count - 1].choices.push(move choice) } }
+        }
         // Taken over when the state of the outer group is back.
         .OldNumber => {}
     }
@@ -120,6 +131,7 @@ fn Reader.end_note(mut r: Reader, outer: State) {
     r.state = outer
     let mark: doc_files.wml.NoteMark = if is_custom { .Custom } else { .Number }
     let top = r.top()
+    r.stories[top].shown += 1
     if ended.open.number is .Some(look) { return r.stories[top].story.note_reference(kind, id, mark, look) }
     let at = r.made_look()
     r.stories[top].story.note_reference(kind, id, mark, r.texts[at].made)
@@ -170,6 +182,9 @@ fn Reader.end_words(mut r: Reader, kind: WordsKind, outer: State) {
             r.stories[top].story.begin_bookmark(id, name)
         }
         .EndBookmark => if r.bookmarks.get_cloned(name) is .Some(id) { r.stories[top].story.end_bookmark(id) }
+        .BeginException => r.begin_exception(words)
+        .EndException => r.end_exception(words)
+        .Person => if r.people.len() < MAX_WORDS { r.people.push(name.to_owned()) }
         .Initials => r.next_comment.initials = name.to_owned()
         .Author => r.next_comment.by.author = name.to_owned()
         .CommentDate => r.next_comment.by.date = if whole_number(name) is .Some(time) { doc_files.wml.date((time & 0xffffffff).to_u32()) } else { .None }
@@ -222,6 +237,15 @@ fn Reader.end_code(mut r: Reader, code: str) {
         r.stories[top].fields[count - 1].value = .Some("")
         return
     }
+    if r.limits.extent != .LikeRust {
+        let chars = r.texts[at].look.chars.clone()
+        if chars.size.is_none() { chars.size = .Some(r.tables.chars.size ?? 24) }
+        if doc_older.ruby_of(code, chars, r.texts[at].look.deleted.is_some()) is .Some(run) {
+            r.write_element(run)
+            r.stories[top].fields[count - 1].value = .Some("")
+            return
+        }
+    }
     let name: view str = field_name(code)
     if std.text.eq_ignore_ascii_case(name, "FORMCHECKBOX") {
         let field: view Field = r.stories[top].fields[count - 1]
@@ -229,6 +253,12 @@ fn Reader.end_code(mut r: Reader, code: str) {
         let is_chosen = field.chosen.is_some() && field.chosen != .Some(25)
         let is_on = (if is_chosen { field.chosen } else { field.usual }) == .Some(1)
         r.stories[top].fields[count - 1].value = .Some(if is_on { "\u{2612}" } else { "\u{2610}" })
+    }
+    if std.text.eq_ignore_ascii_case(name, "FORMDROPDOWN") {
+        let field: view Field = r.stories[top].fields[count - 1]
+        let entry = if field.chosen.is_some() && field.chosen != .Some(25) { field.chosen } else { field.usual }
+        let which = std.num.clamp(entry ?? 0, 0, 1000).to_u64()
+        if which < field.choices.len() { r.stories[top].fields[count - 1].value = .Some(field.choices[which].clone()) }
     }
     if name.is_empty() || doc_files.wml.is_plain_field(name) { return }
     r.stories[top].fields[count - 1].is_kept = true
@@ -268,6 +298,7 @@ fn Reader.short_field(mut r: Reader, code: str, result: str) {
 fn Reader.write_drawing(mut r: Reader, drawing: doc_files.wml.Drawing) {
     let at = r.made_look()
     let top = r.top()
+    r.stories[top].shown += 1
     r.stories[top].story.drawing(drawing, r.texts[at].made)
 }
 
@@ -287,8 +318,29 @@ fn Reader.end_picture(mut r: Reader, outer: State) {
     r.check_size()
 }
 
+/// Ends an older shape when the next one of the same drawing begins.
+fn Reader.split_shape(mut r: Reader, word: str) {
+    if r.limits.extent == .LikeRust || !word.starts_with("dp") || r.shapes.is_empty() { return }
+    let last = r.shapes.len() - 1
+    let is_start = word is "dprect" | "dptxbx" | "dpellipse" | "dpline" | "dparc" | "dppolyline" | "dpcallout"
+    if is_start && !r.shapes[last].has_kind { r.shapes[last].has_kind = true } else if is_start || word == "dpendgroup" {
+        let next = NewShape { from_across: r.shapes[last].from_across.clone(), from_down: r.shapes[last].from_down.clone(), order: r.shapes[last].order, is_locked: r.shapes[last].is_locked, has_kind: true }
+        // What comes after the end of a group is where the whole group is.
+        next.is_group = word == "dpendgroup"
+        r.end_shape(State {})
+        r.shapes.push(move next)
+    }
+    let place = r.shapes.len() - 1
+    if word == "dparc" { r.shapes[place].old_kind = .Some(19) }
+    if word == "dppolyline" { r.shapes[place].is_unknown = true }
+}
+
 fn Reader.end_shape(mut r: Reader, outer: State) {
     let shape = r.shapes.pop() catch { NotFound => return }
+    if shape.is_unknown && shape.text.is_none() {
+        r.skipped += 1
+        return
+    }
     if !r.shapes.is_empty() { shape.place_in(r.shapes[r.shapes.len() - 1]) }
     if outer.dest != .Text && outer.dest != .Shape { return }
     let top = r.top()

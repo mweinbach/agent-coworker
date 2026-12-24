@@ -99,8 +99,9 @@ struct Base {
     was_link: bool = false,
 }
 
-/// A new run, or a link with one in it.
+/// A new run, or a link with one in it, or an equation.
 fn Editor.new_run(mut e: Editor, tree: u64, base: Base, run: Run) -> office_files.NodeId fails { Error } {
+    if is_equation(run) { return e.new_equation(tree, base, run)? }
     let node = start_run(mut e.docx.package.trees[tree], base.node, run.text)?
     if base.was_link { e.plain_link_look(tree, node) }
     e.format_run(tree, node, run.format, .Direct)?

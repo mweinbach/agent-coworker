@@ -18,10 +18,11 @@ fn page_number(number: i64) -> Option<u16> { if number >= 0 && number < 65536 { 
 fn Reader.take_word(mut r: Reader, word: str, value: Option<i64>) {
     if r.state.dest == .Skip {
         // The same text once more, in Unicode.
-        if word == "ud" { r.state.dest = .Text }
+        if word == "ud" { r.state.dest = r.around_choice() }
         return
     }
-    if is_hidden(word) {
+    // The data of an object is looked at for an equation.
+    if is_hidden(word) && (word != "objdata" || r.limits.extent == .LikeRust) {
         r.state.dest = .Skip
         return
     }
@@ -33,6 +34,11 @@ fn Reader.take_word(mut r: Reader, word: str, value: Option<i64>) {
         return
     }
     let number = value ?? 0
+    // How many characters stand in for one of Unicode counts everywhere, and not only in text.
+    if word == "uc" && r.limits.extent == .All {
+        r.state.spare = std.num.clamp(number, 0, MAX_SPARE).to_i32()
+        return
+    }
     match r.state.dest {
         .Text => r.text_word(word, value)
         .Fonts => r.font_word(word, number)
@@ -44,12 +50,23 @@ fn Reader.take_word(mut r: Reader, word: str, value: Option<i64>) {
         .Uses => r.use_word(word, number)
         .OldNumber => r.old_number.apply(word, value, r.tables)
         .Picture => if !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].apply(word, value) }
-        .Shape => if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].apply(word, value) }
+        .Shape => {
+            r.split_shape(word)
+            if !r.shapes.is_empty() { r.shapes[r.shapes.len() - 1].apply(word, value) }
+        }
         .Form => r.form_word(word, value)
+        .Math => r.math_word(word, value)
         // The font says which code page the words are in.
         .Words => if said(word) is .Some(text) { r.put(text) } else { let _ = r.format_word(word, value) }
         _ => {}
     }
+}
+
+/// What text belongs to that is there twice, as `{\upr{old}{\*\ud{new}}}`.
+priv fn Reader.around_choice(r: Reader) -> Dest {
+    let count = r.stack.len()
+    if count < 2 || r.limits.extent == .LikeRust { return .Text }
+    r.stack[count - 2].dest
 }
 
 fn Reader.font_word(mut r: Reader, word: str, number: i64) {
@@ -86,6 +103,7 @@ fn Reader.style_word(mut r: Reader, word: str, value: Option<i64>) {
         "ts" | "tsrowd" | "ds" => r.style.is_other = true
         "sbasedon" => r.style.base = if number == 222 { .None } else { value }
         "snext" => r.style.next = value
+        "slocked" => r.style.is_locked = true
         _ => { let _ = r.format_word(word, value) }
     }
 }
@@ -206,6 +224,9 @@ fn Reader.begins_group(mut r: Reader, word: str) -> bool {
             })
         }
         "bkmkstart" => r.begin_words(.BeginBookmark)
+        "protusertbl" => r.state.dest = if r.limits.extent == .LikeRust { .Skip } else { .People }
+        "protstart" => if r.limits.extent == .LikeRust { r.state.dest = .Skip } else { r.begin_words(.BeginException) }
+        "protend" => if r.limits.extent == .LikeRust { r.state.dest = .Skip } else { r.begin_words(.EndException) }
         "bkmkend" => r.begin_words(.EndBookmark)
         "header" | "headerr" => r.begin_band(.Header, "default")
         "headerl" => r.begin_band(.Header, "even")
@@ -284,6 +305,13 @@ fn Reader.begins_field(mut r: Reader, word: str) -> bool {
         "fldrslt" => if r.state.dest != .Words { r.begin_result() }
         "fldinst" => r.begin_words(.Code)
         "formfield" => r.state.dest = .Form
+        "ffl" => {
+            // One of the entries of a list to choose from.
+            if r.state.dest != .Form || r.limits.extent == .LikeRust { return false }
+            r.choice.clear()
+            r.state.dest = .Choice
+            r.begin(.Choice)
+        }
         _ => return false
     }
     true
@@ -324,19 +352,20 @@ fn Reader.begins_shape(mut r: Reader, word: str) -> bool {
             if r.state.dest == .Words { r.state.dest = .ShapeValue }
         }
         "shptxt" | "dptxbxtext" => { let _ = r.begin_story(.BoxText) }
-        "object" => r.has_objects = true
-        "shppict" | "shpinst" | "sp" | "result" => {}
+        "object" => {
+            r.had_objects = r.has_objects
+            r.has_objects = true
+            r.is_equation = false
+        }
+        "objdata" => {
+            r.state.dest = .Object
+            if r.begin_once(.Object) { r.pictures.push(NewPicture {}) }
+        }
+        // What an object shows, which an equation has done.
+        "result" => if r.is_equation { r.state.dest = .Skip }
+        "shppict" | "shpinst" | "sp" => {}
         _ => return false
     }
-    true
-}
-
-fn Reader.begins_equation(mut r: Reader, word: str) -> bool {
-    if !word.starts_with("m") { return false }
-    if word == "moMath" { r.has_equations = true } else if word.ends_with("Pr") {
-        // How the parts of an equation are put together.
-        r.state.dest = .Skip
-    } else if word != "moMathPara" { return false }
     true
 }
 

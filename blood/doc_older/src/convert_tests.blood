@@ -342,3 +342,44 @@ test "files of Word 6 keep their formatting and code page" {
     assert count_of(xml, "<w:tc>") == 2
     assert made.text("word/numbering.xml").contains("<w:lvlText w:val=\"*\"/>")
 }
+
+test "text in a cell that is one with its left one stays" {
+    let doc = new_doc()
+    doc.row(["a", "b", "", "in the merged", "", "c"], cells([0, 1000, 2000, 3000, 4000, 5000, 6000], [0, 2, 1, 1, 1, 0]))
+    doc.row(["d", "e"], cells([0, 1000, 6000], [0, 0]))
+    doc.para(BODY, [run("after")])
+    let xml = converted(doc.write()?)?.body()
+    assert has_in_order(xml, [">a<", ">b<", ">in the merged<", ">c<", "</w:tr>", ">d<", ">e<", ">after<"])
+    // One cell for the four, with a paragraph for each text and none for the empty ones.
+    let first = xml.split("</w:tr>")[0]
+    assert count_of(first, "<w:tc>") == 3 && count_of(first, "<w:p>") == 4 && first.contains("<w:tcW w:w=\"4000\" w:type=\"dxa\"/>")
+    assert count_of(xml, "<w:tc>") == 5
+}
+
+test "the marks around a content control are no text" {
+    let doc = new_doc()
+    doc.para(BODY, [run("if a < b "), styled("<", SPECIAL), run("content"), styled(">", SPECIAL), run(" > c")])
+    assert words_of(converted(doc.write()?)?.body()) == "if a < b content > c"
+}
+
+/// The text of all runs.
+fn words_of(xml: str) -> str {
+    let out = ""
+    for part in xml.split("<w:t xml:space=\"preserve\">") { if part.contains("</w:t>") { out.push(part.split("</w:t>")[0]) } }
+    out.replace("&lt;", "<").replace("&gt;", ">")
+}
+
+test "a picture that can't be read is mentioned" {
+    let doc = new_doc()
+    doc.data = inline_picture([1000, 1000, 1000, 1000], [])
+    doc.para(BODY, [run("a"), styled("\u{1}", joined([SPECIAL.to_vec(), b4(0x6a03, 0)]))])
+    assert read(doc.write()?)?.notes.len() == 1
+}
+
+test "text of a box in a header that is in no shape is not lost" {
+    let doc = new_doc()
+    doc.para(BODY, [run("Body")])
+    doc.para(7, [run("Adrift")])
+    doc.table(HEADER_TEXT_BOXES, new_stretches([0, doc.at(7)], [zeros(22)]))
+    assert converted(doc.write()?)?.body().contains("Adrift")
+}

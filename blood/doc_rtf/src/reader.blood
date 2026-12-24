@@ -2,11 +2,24 @@
 namespace doc_rtf
 
 fn read_within(file: [u8], limits: Limits) -> Converted fails { doc_files.Error } {
+    let r = read_once(file, limits, std.BTreeMap.new())?
+    if !r.found.is_empty() && limits.extent == .All { r = read_once(file, limits, std.mem.take(mut r.found))? }
+    let made = r.finish()?
+    if limits.extent == .All { made.parts.latent_styles = read_latent(file) }
+    made
+}
+
+/// Goes through all of a file. `joined` are the cells whose text goes to their left.
+priv fn read_once(file: [u8], limits: Limits, move joined: std.BTreeMap<str, Vec<u64>>) -> Reader fails { doc_files.Error } {
     let r = Reader.new(limits)
+    r.joined = move joined
     let tokens = Tokens {}
     let spare = StandIns {}
+    let is_opened = false
     loop {
         let token = tokens.next(file)
+        let was_opened = is_opened || limits.extent == .LikeRust
+        is_opened = token == .Open
         match token {
             .Text => r.take_text(file[spare.skip(tokens.from, tokens.to)..tokens.to])
             .Byte(byte) => if !spare.take_one() { r.take_text([byte]) }
@@ -28,7 +41,8 @@ fn read_within(file: [u8], limits: Limits) -> Converted fails { doc_files.Error 
             }
             .Optional => {
                 r.flush()
-                r.is_optional = true
+                // Anywhere else in a group it means nothing.
+                if was_opened { r.is_optional = true }
             }
             .Open => {
                 spare.left = 0
@@ -40,16 +54,33 @@ fn read_within(file: [u8], limits: Limits) -> Converted fails { doc_files.Error 
                 r.flush()
                 if r.deeper > 0 { r.deeper -= 1 } else { r.close_group() }
                 r.is_optional = false
+                if r.stack.is_empty() && limits.extent == .All && !goes_on(file[tokens.at..]) { break }
             }
             .Binary => {
-                if r.state.dest == .Picture && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push(file[tokens.from..tokens.to]) }
+                if r.state.dest is .Picture | .Object && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push(file[tokens.from..tokens.to]) }
                 r.is_optional = false
             }
             .End => break
         }
         if r.is_full { fail doc_files.Error { message: doc_files.TOO_LONG } }
     }
-    r.finish()?
+    r.flush()
+    // A file that was cut off keeps what is there.
+    while !r.stack.is_empty() { r.close_group() }
+    let last = r.state
+    if r.limits.endings == .All { let _ = r.end_opened(0, last) }
+    r
+}
+
+/// Whether there is more text behind the last group. Other programs stop there. But when a group ends too often by mistake, all
+/// of the rest would be lost.
+fn goes_on(rest: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 4 <= rest.len {
+        if rest[at] == '\\' && std.bytes.starts_with(rest[at..], b"\\par") { return true }
+        at += 1
+    }
+    false
 }
 
 fn Reader.open_group(mut r: Reader) {
@@ -65,6 +96,11 @@ fn Reader.open_group(mut r: Reader) {
     r.state.number_from = r.numbers.len()
     if r.state.dest == .Styles && !is_in_style { r.begin_style() }
     if r.state.dest == .Fonts { r.begin(.Font) }
+    if r.state.dest == .People {
+        r.words.clear()
+        r.state.dest = .Words
+        r.begin(.Words(.Person))
+    }
     r.is_optional = false
 }
 
@@ -104,7 +140,7 @@ fn Reader.check_size(mut r: Reader) {
 
 fn Reader.take_text(mut r: Reader, bytes: [u8]) {
     if r.state.dest == .Skip { return }
-    if r.state.dest == .Picture && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push_digits(bytes) } else { r.bytes.push_bytes(bytes) }
+    if r.state.dest is .Picture | .Object && !r.pictures.is_empty() { r.pictures[r.pictures.len() - 1].push_digits(bytes) } else { r.bytes.push_bytes(bytes) }
 }
 
 /// Takes in the text so far. It is in the code page of the font in force.
@@ -112,7 +148,7 @@ fn Reader.flush(mut r: Reader) {
     if r.bytes.len() == 0 { return }
     let page = if r.state.dest == .Fonts { r.font_page } else { r.tables.font_page(r.text_look().look.font) }
     // Names are never in symbols.
-    if page == .Some(code_pages.SYMBOLS) && r.state.dest != .Text { page = .None }
+    if page == .Some(code_pages.SYMBOLS) && !(r.state.dest is .Text | .Math) { page = .None }
     let text = code_pages.decode_page(r.bytes.view_of(), page ?? r.page)
     r.bytes.clear()
     r.put(text)
@@ -128,6 +164,8 @@ fn Reader.put(mut r: Reader, text: str) {
         }
         .Colors => for b in std.bytes.of_str(text) { if b == ';' { r.end_color() } }
         .Authors => r.put_authors(text)
+        .Math => r.put_math(text)
+        .Choice => if r.choice.len() + text.len() <= MAX_AUTHOR { r.choice.push(text) }
         _ => {}
     }
 }
@@ -189,6 +227,7 @@ fn Reader.put_text(mut r: Reader, text: str) {
 fn Reader.write(mut r: Reader, text: str) {
     let at = r.made_look()
     let top = r.top()
+    if !trimmed(text).is_empty() { r.stories[top].shown += 1 }
     r.stories[top].story.text(text, r.texts[at].made)
 }
 
@@ -203,6 +242,7 @@ fn Reader.write_parts(mut r: Reader, text: str) {
         r.write(text[from..i])
         let at = r.made_look()
         let top = r.top()
+        r.stories[top].shown += 1
         r.stories[top].story.symbol(name, code, r.texts[at].made)
         from = i + 3
     }
@@ -316,10 +356,16 @@ fn Reader.end_para(mut r: Reader, depth: u64, section: Option<str>) {
 }
 
 fn Reader.end_cell(mut r: Reader, depth: u64) {
-    r.end_para(depth, .None)
-    if depth > MAX_TABLES { return }
+    if depth > MAX_TABLES { return r.end_para(depth, .None) }
     let top = r.top()
-    r.stories[top].story.end_cell(depth)
+    r.write_marker()
+    let has_text = r.stories[top].shown > r.stories[top].cells[depth].from
+    let cell = r.stories[top].rows[depth].cells
+    // A joined cell without anything in it leaves no empty paragraph.
+    if has_text || r.stories[top].story.has_text() || !r.is_joined(depth, cell) { r.end_para(depth, .None) }
+    if !r.is_joined(depth, cell + 1) { r.stories[top].story.end_cell(depth) }
+    r.stories[top].cells[depth].has_text.push(has_text)
+    r.stories[top].cells[depth].from = r.stories[top].shown
     r.stories[top].rows[depth].cells += 1
 }
 
@@ -340,6 +386,17 @@ fn Reader.end_row(mut r: Reader, depth: u64) {
     }
     // Text after the last cell is one more.
     let row = r.rows[at].finish(r.writer, count.cells + 1)
+    if r.limits.extent == .All {
+        // A row that was put in or deleted says so in the look of its end, or in all of its cells.
+        let own = r.text_look().look
+        let (inserted, deleted) = (own.inserted, own.deleted)
+        if inserted.is_none() && deleted.is_none() && r.rows[at].changed >= r.rows[at].ends.len() && r.rows[at].changed > 0 {
+            inserted = r.rows[at].inserted
+            deleted = r.rows[at].deleted
+        }
+        row.change = doc_files.wml.Change { inserted: r.stamp(inserted), deleted: r.stamp(deleted) }
+        r.join_cells(depth, mut row)
+    } else { row.table.spacing = .None }
     // The widths are as if the table had the whole page for itself.
     if r.writer == .Apple && depth > 1 { row.table.percent = .Some(5000) }
     r.stories[top].story.end_row(depth, move row)
@@ -353,11 +410,6 @@ fn Reader.end_section(mut r: Reader) {
 }
 
 fn Reader.finish(move r: Reader) -> Converted fails { doc_files.Error } {
-    r.flush()
-    // A file that was cut off keeps what is there.
-    while !r.stack.is_empty() { r.close_group() }
-    let last = r.state
-    if r.limits.endings == .All { let _ = r.end_opened(0, last) }
     let section = r.pages.end_section()
     let body = r.end_story().text
     if r.is_full { fail doc_files.Error { message: doc_files.TOO_LONG } }

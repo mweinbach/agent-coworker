@@ -27,11 +27,90 @@ test "restrictions are read from the settings" {
     }
 }
 
-test "protected sections and tables are mentioned, as they are lost" {
-    let body = "<text:section text:name=\"a\" text:protected=\"true\"><text:p>a</text:p></text:section><text:section text:name=\"b\" text:protected=\"false\"><text:p>protected=</text:p></text:section>"
-    assert restrictions(with_settings("", body)).notes == ["1 section or table is protected from changes by the author. That can't be taken over, so everything there can be changed in the new document."]
-    let two = "$body<table:table table:protected=\"true\"><table:table-row><table:table-cell/></table:table-row></table:table>"
-    assert restrictions(with_settings("", two)).notes == ["2 sections or tables are protected from changes by the author. That can't be taken over, so everything there can be changed in the new document."]
+/// The parts that are locked in the new document, each with its blocks as `p`, `t` and `c` for a cell, and all text of the document.
+fn locked_in(body: str) -> str fails { doc_files.Error, office_files.Error } {
+    let bytes = zipped(parts_of("", body, ""), b"")
+    let Converted { parts, notes } = read(bytes)?
+    assert notes.is_empty() && !parts.body.xml.contains("blood-lock") && restrictions(bytes).notes.is_empty()
+    let docx = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?
+    let x = docx.package.read_xml("word/document.xml")?
+    let out = ""
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(node) {
+        at = x.next_inside(x.root(), node)
+        if !x.is_element(node) { continue }
+        if x.local(node) != "sdt" { continue }
+        let .Some(content) = x.path(node, ["sdtContent"]) else { continue }
+        out.push("[")
+        for child in x.elements(content) { out.push(match x.local(child) { "tbl" => "t", "tc" => "c", "p" => "p", _ => "?" }) }
+        out.push(" ${x.all_text(content)}]")
+    }
+    assert docx.restrictions().locked_controls == out.split("[").len() - 1
+    out
+}
+
+fn protected_section(body: str) -> str { "<text:section text:name=\"a\" text:protected=\"true\">$body</text:section>" }
+
+fn small_table(own: str, cells: str) -> str { "<table:table $own><table:table-column table:number-columns-repeated=\"2\"/><table:table-row>$cells</table:table-row></table:table>" }
+
+test "protected sections and tables stay so" {
+    let two = "<text:p>a</text:p><text:p>b</text:p>"
+    assert locked_in("<text:p>x</text:p>${protected_section(two)}<text:p>y</text:p>")? == "[pp ab]"
+    assert locked_in(protected_section(two).replace("true", "false"))? == ""
+    let cells = "<table:table-cell><text:p>1</text:p></table:table-cell><table:table-cell><text:p>2</text:p></table:table-cell>"
+    let table = small_table("table:protected=\"true\"", cells)
+    // A small paragraph keeps a table from the next one.
+    assert locked_in("${small_table("", cells)}$table$table<text:p>y</text:p>")? == "[tp 12][tp 12]"
+    // What is protected in a protected part is so already.
+    assert locked_in("${protected_section("<text:p>a</text:p>${protected_section(table)}")}")? == "[ptp a12]"
+    // The end of a page setup, and marks around it.
+    let marks = "<text:bookmark-start text:name=\"m\"/>"
+    assert locked_in("<text:p>${marks}x</text:p>${protected_section("<text:p>a</text:p><text:p>b<text:bookmark-end text:name=\"m\"/></text:p>")}")? == "[pp ab]"
+    assert locked_in(protected_section(""))? == ""
+}
+
+test "protected cells stay so" {
+    let cells = "<table:table-cell table:protected=\"true\"><text:p>1</text:p><text:p>2</text:p></table:table-cell><table:table-cell><text:p>3</text:p></table:table-cell>"
+    assert locked_in(small_table("", cells))? == "[c 12]"
+    let inner = small_table("", "<table:table-cell/><table:table-cell table:protected=\"true\"/>")
+    assert locked_in(small_table("", cells.replace("<text:p>3</text:p>", inner)))? == "[c 12][c ]"
+    assert locked_in(small_table("", cells.replace("<text:p>1</text:p>", inner)))? == "[c 2]"
+    assert locked_in(small_table("table:protected=\"true\"", cells))? == "[tp 123]"
+    let joined = "<table:table-cell table:protected=\"true\" table:number-columns-spanned=\"2\"><text:p>1</text:p></table:table-cell><table:covered-table-cell/>"
+    assert locked_in(small_table("", joined))? == "[c 1]"
+}
+
+/// Blocks in each other, chosen by the digits of a number.
+fn some_blocks(mut seed: u64, depth: u64, mut words: u64) -> str {
+    let out = ""
+    for _ in 0..1 + seed % 3 {
+        seed = std.u64.wrapping_mul(seed, 6364136223846793005) ^ 0x9e37
+        let choice = seed >> 33
+        let own = if choice % 3 == 0 { "protected=\"true\"" } else { "name=\"n\"" }
+        if depth == 0 || choice % 5 < 2 {
+            out.push("<text:p>w$words</text:p>")
+            words += 1
+        } else if choice % 5 == 2 { out.push("<text:section text:$own>${some_blocks(mut seed, depth - 1, mut words)}</text:section>") } else {
+            let first = "<table:table-cell table:$own>${some_blocks(mut seed, depth - 1, mut words)}</table:table-cell>"
+            let table = if choice % 7 == 0 { "table:protected=\"true\"" } else { "" }
+            out.push(small_table(table, "$first<table:table-cell>${some_blocks(mut seed, depth - 1, mut words)}</table:table-cell>"))
+        }
+    }
+    out
+}
+
+test "nothing is lost around protected parts in each other" {
+    let controls: u64 = 0
+    for number in 1u64..=300 {
+        let seed = number
+        let words: u64 = 0
+        let body = some_blocks(mut seed, 4, mut words)
+        controls += locked_in(body)?.split("[").len() - 1
+        let xml = read(zipped(parts_of("", body, ""), b""))?.parts.body.xml.clone()
+        let at: u64 = 0
+        for i in 0..words { at = xml.find_from(">w$i<", at)? }
+    }
+    assert controls > 200
 }
 
 test "files that can't be read have no restrictions" {

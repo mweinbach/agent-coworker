@@ -2,7 +2,7 @@
 namespace doc_rtf
 
 /// The tests of Rust take less than the program does.
-const LIKE_RUST: Limits = Limits { body: 8388608, endings: Endings.Last }
+const LIKE_RUST: Limits = Limits { body: 8388608, endings: Endings.Last, extent: Extent.LikeRust }
 
 /// Damaged files for each of the others.
 const DAMAGED: u64 = 40
@@ -89,7 +89,7 @@ fn made_of(bytes: [u8], limits: Limits) -> Made {
 }
 
 /// The text without the formatting. Rust loses text at the very end of a file, so a group ends after it.
-fn text_like_rust(bytes: [u8]) -> str { plain_text(spliced(bytes, bytes.len, bytes.len, b"  }"), doc_files.MAX_BODY) }
+fn text_like_rust(bytes: [u8]) -> str { plain_within(spliced(bytes, bytes.len, bytes.len, b"  }"), doc_files.MAX_BODY, .LikeRust) }
 
 /// Files whose plain text differs on purpose, see the end of the text about this package.
 fn has_other_text(file: str) -> bool { file == "rust_code_pages" || file == "unicode" || file == "unicode_words" || file == "deep" }

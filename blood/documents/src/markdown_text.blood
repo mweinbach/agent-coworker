@@ -1,0 +1,551 @@
+// The text of a paragraph as Markdown that reads the same again.
+//
+// Text is a list of [[Atom]]s here. [[write_atoms]] writes them with as few signs as it can and reads that again. Where it doesn't
+// say the same, it is written again with the tags of HTML in the place of `*`, and then with every sign escaped.
+
+namespace documents
+
+@derive(Copy, Eq, Show)
+enum AtomKind {
+    Text,
+    /// A code span.
+    Code,
+    /// The end of a line.
+    Break,
+    /// The mark of a note, as `[^1]`.
+    Mark,
+    /// An equation as LaTeX, in a code span between dollar signs.
+    Math,
+    /// A comment of HTML, which nobody sees who looks at the document. It says what Markdown has no form for.
+    Comment,
+}
+
+const BOLD: u32 = 1
+const ITALIC: u32 = 2
+const STRUCK: u32 = 4
+const UNDERLINED: u32 = 8
+const RAISED: u32 = 16
+const LOWERED: u32 = 32
+const MARKED: u32 = 64
+/// The looks that can't be seen on white space.
+priv const UNSEEN: u32 = 55
+/// The looks that Markdown has signs for.
+priv const SIGNED: u32 = 7
+
+/// All looks, with their tags of HTML.
+priv const LOOKS: [(u32, str); 7] = [(1, "b"), (2, "i"), (4, "s"), (8, "u"), (16, "sup"), (32, "sub"), (64, "mark")]
+
+/// A stretch of text that looks the same.
+@derive(Eq, Show)
+struct Atom {
+    kind: AtomKind
+    text: str
+    looks: u32 = 0
+    /// Where it leads, or nothing.
+    link: str = ""
+}
+
+/// Where a text goes.
+@derive(Copy, Eq, Show)
+enum Spot { Paragraph, Heading, Cell }
+
+/// How carefully text is written.
+@derive(Copy, Eq, Show)
+enum Care {
+    /// With `*` and few escapes.
+    Light,
+    /// With tags of HTML, which work inside of words and next to punctuation too.
+    Tags,
+    /// With tags, and an escape for every sign that could mean something.
+    Full,
+}
+
+fn Atom.of(text: str) -> Atom { Atom { kind: .Text, text: "$text" } }
+
+fn Atom.comment(text: str) -> Atom { Atom { kind: .Comment, text: comment_line(text) } }
+
+fn comment_line(text: str) -> str { "<!-- ${comment_text(text)} -->" }
+
+/// A text that can't end the comment that it is in.
+fn comment_text(text: str) -> str {
+    let out = ""
+    let is_line = false
+    for c in text.chars() {
+        if c == '-' && is_line { out.push(" ") }
+        // A line of its own could end the paragraph.
+        if std.text.is_whitespace(c) { out.push(" ") } else { out.push_char(c) }
+        is_line = c == '-'
+    }
+    "${trimmed(out)}"
+}
+
+priv fn is_space(c: u8) -> bool { c is ' ' | '\t' }
+
+priv fn is_letter(c: u8) -> bool { c | 0x20 >= 'a' && c | 0x20 <= 'z' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_punctuation(c: u8) -> bool { c > ' ' && c < 127 && !is_letter(c) && !is_digit(c) }
+
+/// Where the white space of a text ends that it begins with, and where that starts that it ends with.
+priv fn edges(text: str) -> (u64, u64) {
+    let end = end_of(text)
+    if end == 0 { return (text.len(), text.len()) }
+    let start: u64 = 0
+    while start < end {
+        let d = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(d.c) { break }
+        start += d.len
+    }
+    (start, end)
+}
+
+/// Adds an atom, to the last one if it looks the same.
+fn push_atom(mut out: Vec<Atom>, move atom: Atom) {
+    if atom.kind != .Break && atom.text.is_empty() { return }
+    if !out.is_empty() && (atom.kind is .Text | .Code) {
+        let last = out.len() - 1
+        if out[last].kind == atom.kind && out[last].looks == atom.looks && out[last].link == atom.link {
+            out[last].text.push(atom.text)
+            return
+        }
+    }
+    out.push(atom)
+}
+
+/// The atoms as Markdown can say them: without white space at the ends of lines, and with looks only on white space that is in the midst of others with them.
+fn settled_atoms(atoms: Vec<Atom>) -> Vec<Atom> {
+    // Text with white space at its edges in up to three parts, so that the edges can look otherwise.
+    let parts: Vec<Atom> = []
+    for atom in atoms {
+        if atom.kind != .Text || atom.looks & UNSEEN == 0 {
+            push_atom(mut parts, atom.clone())
+            continue
+        }
+        let (start, end) = edges(atom.text)
+        for (from, to) in [(0u64, start), (start, end), (end, atom.text.len())] {
+            if to > from { parts.push(Atom { kind: .Text, text: "${atom.text[from..to]}", looks: atom.looks, link: atom.link.clone() }) }
+        }
+    }
+    let count = parts.len()
+    // What the text before and after each part looks like.
+    let before: Vec<u32> = []
+    let seen: u32 = 0
+    for part in parts {
+        before.push(seen)
+        if part.kind == .Code || (part.kind == .Text && end_of(part.text) > 0) { seen = part.looks } else if part.kind is .Mark | .Math | .Comment { seen = 0 }
+    }
+    let out: Vec<Atom> = []
+    let after: Vec<u32> = Vec.filled(count, 0)
+    seen = 0
+    for k in 0..count {
+        let i = count - 1 - k
+        after[i] = seen
+        if parts[i].kind == .Code || (parts[i].kind == .Text && end_of(parts[i].text) > 0) { seen = parts[i].looks } else if parts[i].kind is .Mark | .Math | .Comment { seen = 0 }
+    }
+    for i in 0..count {
+        let part = parts[i].clone()
+        match part.kind {
+            .Text => if end_of(part.text) == 0 { part.looks = part.looks & (before[i] & after[i] | ~UNSEEN) }
+            .Break => part.looks = before[i] & after[i] & SIGNED
+            .Mark | .Math | .Comment => part.looks = 0
+            .Code => {}
+        }
+        if part.kind == .Break { trim_last(mut out) }
+        push_atom(mut out, part)
+    }
+    // A comment at the start of a line would take the line with it.
+    let is_moved = true
+    while is_moved {
+        is_moved = false
+        for i in 1..std.num.max(out.len(), 1) {
+            if out[i].kind != .Comment || out[i - 1].kind != .Break { continue }
+            let other = out[i - 1].clone()
+            out[i - 1] = out[i].clone()
+            out[i] = other
+            is_moved = true
+        }
+    }
+    // Nobody sees a line without text at the end.
+    loop {
+        trim_last(mut out)
+        if out.is_empty() { break }
+        if out[out.len() - 1].kind != .Break { break }
+        let _ = out.try_pop()
+    }
+    out
+}
+
+/// Takes the white space away that a line ends with.
+priv fn trim_last(mut out: Vec<Atom>) {
+    while !out.is_empty() {
+        let last = out.len() - 1
+        if out[last].kind != .Text { return }
+        let end = end_of(out[last].text)
+        if end == out[last].text.len() { return }
+        if end > 0 {
+            out[last].text = "${out[last].text[0..end]}"
+            return
+        }
+        let _ = out.try_pop()
+    }
+}
+
+/// Text without anything that Markdown could take for a sign.
+priv fn is_plain(atoms: Vec<Atom>) -> bool {
+    if atoms.len() != 1 { return atoms.is_empty() }
+    if atoms[0].kind != .Text || atoms[0].looks != 0 || !atoms[0].link.is_empty() { return false }
+    let b: [u8] = atoms[0].text
+    if b.len() == 0 || !(is_letter(b[0]) || b[0] >= 128) { return false }
+    for i in 0..b.len() { if b[i] is '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '~' | '|' | '#' | '\n' | '\r' | 0 { return false } }
+    true
+}
+
+/// Atoms that are [[settled_atoms]] as Markdown in one paragraph, heading or cell. Only a paragraph has more than one line.
+fn write_atoms(atoms: Vec<Atom>, spot: Spot) -> str {
+    if atoms.is_empty() { return "" }
+    if is_plain(atoms) { return atoms[0].text.clone() }
+    for care in [Care.Light, Care.Tags] {
+        let text = write_with(atoms, spot, care)
+        if reads_as(text, atoms, spot) { return text }
+    }
+    write_with(atoms, spot, .Full)
+}
+
+/// Whether [[write_atoms]] says the same again. For tests.
+fn is_faithful(atoms: Vec<Atom>, spot: Spot) -> bool { is_plain(atoms) || reads_as(write_atoms(atoms, spot), atoms, spot) }
+
+priv fn push_look(mut out: str, look: u32, care: Care, is_end: bool) {
+    if care == .Light && look & SIGNED != 0 {
+        out.push(match look { BOLD => "**", ITALIC => "*", _ => "~~" })
+        return
+    }
+    for (one, name) in LOOKS { if one == look { out.push(if is_end { "</$name>" } else { "<$name>" }) } }
+}
+
+/// How many atoms from this one on have a look.
+priv fn reach(atoms: Vec<Atom>, from: u64, look: u32) -> u64 {
+    let at = from
+    // The order of the marks isn't worth more.
+    while at < atoms.len() && at < from + 64 && atoms[at].looks & look != 0 && atoms[at].link == atoms[from].link { at += 1 }
+    at - from
+}
+
+priv fn write_with(atoms: Vec<Atom>, spot: Spot, care: Care) -> str {
+    let out = ""
+    let open: Vec<u32> = []
+    let link = ""
+    for i in 0..atoms.len() {
+        let atom: view Atom = atoms[i]
+        if atom.link != link {
+            while open.try_pop() is .Some(look) { push_look(mut out, look, care, true) }
+            if !link.is_empty() { push_address(mut out, link, care) }
+            link = atom.link.clone()
+            if !link.is_empty() {
+                let is_alone = i + 1 == atoms.len() || atoms[i + 1].link != link
+                if is_alone && care != .Full && push_short_link(mut out, atom) {
+                    link = ""
+                    continue
+                }
+                out.push("[")
+            }
+        }
+        // Ends the looks that this one doesn't have, with those that began after them.
+        let keep: u64 = 0
+        while keep < open.len() && atom.looks & open[keep] != 0 { keep += 1 }
+        while open.len() > keep { if open.try_pop() is .Some(look) { push_look(mut out, look, care, true) } }
+        let missing: Vec<(u64, u32)> = []
+        for (look, _) in LOOKS { if atom.looks & look != 0 && !open.contains(look) { missing.push((reach(atoms, i, look), look)) } }
+        missing.sort_by { a, b => b.0.cmp(a.0) }
+        for (_, look) in missing {
+            push_look(mut out, look, care, false)
+            open.push(look)
+        }
+        match atom.kind {
+            .Text => {
+                let is_first = i == 0 || atoms[i - 1].kind == .Break
+                let is_last = i + 1 == atoms.len() || atoms[i + 1].kind == .Break
+                let next = first_byte(atoms, i + 1)
+                push_text(mut out, atom.text, Around { spot, care, is_first, is_last, next, in_link: !link.is_empty(), before_code: i + 1 < atoms.len() && atoms[i + 1].kind == .Code, after_mark: i > 0 && atoms[i - 1].kind == .Mark })
+            }
+            .Code => {
+                if care != .Full { push_code(mut out, atom.text) } else {
+                    // `]` in it could end the label of a link that it begins, as that is looked for first.
+                    out.push("<code>")
+                    push_text(mut out, atom.text, Around { spot, care, is_first: false, is_last: false, next: 0, in_link: false, before_code: false, after_mark: false })
+                    out.push("</code>")
+                }
+            }
+            .Break => out.push(if spot == .Paragraph && i + 1 < atoms.len() { "\\\n" } else { "<br>" })
+            .Math => {
+                out.push("$$")
+                push_code(mut out, atom.text)
+                out.push("$$")
+            }
+            .Mark | .Comment => out.push(atom.text)
+        }
+    }
+    while open.try_pop() is .Some(look) { push_look(mut out, look, care, true) }
+    if !link.is_empty() { push_address(mut out, link, care) }
+    if spot == .Cell { out.replace("|", "\\|") } else { out }
+}
+
+/// The sign that follows, or 0. A link begins with `[`.
+priv fn first_byte(atoms: Vec<Atom>, at: u64) -> u8 {
+    if at >= atoms.len() { return 0 }
+    if !atoms[at].link.is_empty() { return '[' }
+    if atoms[at].kind == .Break || atoms[at].text.is_empty() { 0 } else { atoms[at].text.byte(0) }
+}
+
+/// An address that is its own text, as `<https://example.com>` or `<name@example.com>`.
+priv fn push_short_link(mut out: str, atom: Atom) -> bool {
+    if atom.kind != .Text || atom.looks != 0 { return false }
+    if atom.link.starts_with("mailto:") {
+        if atom.text != atom.link["mailto:".len()..atom.link.len()] || !is_email(atom.text) { return false }
+    } else {
+        if atom.text != atom.link || !(atom.link.starts_with("https://") || atom.link.starts_with("http://")) { return false }
+        for i in 0..atom.link.len() { if atom.link.byte(i) <= ' ' || atom.link.byte(i) is '<' | '>' { return false } }
+    }
+    out.push("<${atom.text}>")
+    true
+}
+
+/// Ends a link with its address.
+priv fn push_address(mut out: str, link: str, care: Care) {
+    out.push("](")
+    let depth: i64 = 0
+    let is_simple = care != .Full
+    for i in 0..link.len() {
+        let c = link.byte(i)
+        if c <= ' ' || c == 127 || c is '<' | '>' | '\\' { is_simple = false }
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+        if depth < 0 { is_simple = false }
+    }
+    if is_simple && depth == 0 && !is_entity_in(link) {
+        out.push(link)
+        out.push(")")
+        return
+    }
+    out.push("<")
+    for c in link.chars() {
+        match c {
+            '\n' => out.push("%0A")
+            '\r' => out.push("%0D")
+            '<' | '>' | '\\' | '&' | '*' | '_' | '`' => {
+                out.push("\\")
+                out.push_char(c)
+            }
+            _ => out.push_char(c)
+        }
+    }
+    out.push(">)")
+}
+
+/// Whether a text has something like `&amp;`.
+priv fn is_entity_in(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) == '&' && is_entity(text, i) { return true } }
+    false
+}
+
+priv fn is_entity(text: str, at: u64) -> bool {
+    let i = at + 1
+    while i < text.len() && i < at + 40 && (is_letter(text.byte(i)) || is_digit(text.byte(i)) || text.byte(i) == '#') { i += 1 }
+    i > at + 1 && i < text.len() && text.byte(i) == ';'
+}
+
+/// A code span, with more backticks around it than there are in it.
+priv fn push_code(mut out: str, text: str) {
+    let (most, run): (u64, u64) = (0, 0)
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        most = std.num.max(most, run)
+    }
+    let fence = std.text.repeat("`", most + 1)
+    let is_blank = true
+    for i in 0..text.len() { if text.byte(i) != ' ' { is_blank = false } }
+    let first = text.byte(0)
+    let last = text.byte(text.len() - 1)
+    let gap = if first == '`' || last == '`' || (!is_blank && first == ' ' && last == ' ') { " " } else { "" }
+    out.push("$fence$gap$text$gap$fence")
+}
+
+@derive(Copy)
+priv struct Around {
+    spot: Spot
+    care: Care
+    /// Whether the text begins or ends a line.
+    is_first: bool
+    is_last: bool
+    /// The sign after it, or 0.
+    next: u8
+    in_link: bool
+    /// Whether code follows. A dollar sign in front of it would make an equation of it.
+    before_code: bool
+    /// Whether it follows the mark of a note, which must not become a link.
+    after_mark: bool
+}
+
+priv fn push_text(mut out: str, text: str, around: Around) {
+    let start: u64 = 0
+    if around.is_first {
+        // White space that a line begins with is nothing in Markdown. The first one as a number keeps the others too.
+        if is_space(text.byte(0)) {
+            out.push(if text.byte(0) == '\t' { "&#9;" } else { "&#32;" })
+            start = 1
+        } else if around.spot == .Paragraph { start = push_line_start(mut out, text) }
+    }
+    let end = text.len()
+    let waves: u64 = 0
+    for i in 0..end { if text.byte(i) == '~' { waves += 1 } }
+    for i in start..end {
+        let c = text.byte(i)
+        if !is_punctuation(c) && c != '\n' && c != '\r' && c != 0 { continue }
+        let before: u8 = if i > 0 { text.byte(i - 1) } else { ' ' }
+        let after: u8 = if i + 1 < end { text.byte(i + 1) } else if around.next != 0 { around.next } else { ' ' }
+        let is_sign = if around.care == .Full { c is '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '~' | '!' | '#' | '=' | '+' | '-' | '|' | ':' } else {
+            match c {
+                '\\' => is_punctuation(after) || i + 1 == end
+                '`' => true
+                '*' => !(before <= ' ' && after <= ' ') || i == start
+                '_' => !(is_word(before) && is_word(after)) && !(before <= ' ' && after <= ' ')
+                '~' => waves > 1
+                '[' => around.in_link || opens_link(text, i, around.next)
+                ']' => around.in_link || after is '(' | '['
+                '<' => is_letter(after) || after is '/' | '!' | '?'
+                '&' => is_entity(text, i)
+                '!' => after == '['
+                '#' => around.spot == .Heading && i + 1 == end && around.is_last
+                _ => false
+            }
+        }
+        if c == '$' && around.before_code && i + 1 == end { is_sign = true }
+        if around.after_mark && i == 0 && c is '(' | '[' | ':' { is_sign = true }
+        if !is_sign { continue }
+        out.push(text[start..i])
+        // Only a sign that could go together with those around it needs more than a `\`.
+        if around.care == .Full && c == '`' { out.push("&#96;") } else {
+            out.push("\\")
+            out.push(text[i..i + 1])
+        }
+        start = i + 1
+    }
+    out.push(text[start..end])
+}
+
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c >= 128 }
+
+/// Whether `[` begins something that Markdown takes for a link or the mark of a note.
+priv fn opens_link(text: str, at: u64, next: u8) -> bool {
+    if at + 1 < text.len() { if text.byte(at + 1) == '^' { return true } }
+    let end = std.bytes.find_byte(text, at, text.len(), ']')
+    if end == text.len() { return false }
+    // `[ ]` and `[x]` are the boxes of tasks.
+    if at == 0 && end == at + 2 && text.byte(at + 1) is ' ' | 'x' | 'X' { return true }
+    let after: u8 = if end + 1 < text.len() { text.byte(end + 1) } else { next }
+    after is '(' | ':' | '['
+}
+
+/// Writes the signs that would make a list, a heading or the like of a line. Gives how much of the text that was.
+priv fn push_line_start(mut out: str, text: str) -> u64 {
+    let c = text.byte(0)
+    let at: u64 = 0
+    if is_digit(c) {
+        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+        if at < text.len() && at < 10 && text.byte(at) is '.' | ')' && (at + 1 == text.len() || is_space(text.byte(at + 1))) {
+            out.push("${text[0..at]}\\${text[at..at + 1]}")
+            return at + 1
+        }
+        return 0
+    }
+    if c is '-' | '+' | '=' | '#' {
+        while at < text.len() && text.byte(at) == c { at += 1 }
+        let ends = at == text.len() || (c != '=' && is_space(text.byte(at)))
+        if (ends && (at == 1 || c != '+')) || (c == '-' && at > 1) {
+            out.push("\\${text[0..1]}")
+            return 1
+        }
+        return 0
+    }
+    if c == '>' {
+        out.push("\\${text[0..1]}")
+        return 1
+    }
+    0
+}
+
+/// Whether Markdown says what the atoms do.
+priv fn reads_as(text: str, atoms: Vec<Atom>, spot: Spot) -> bool {
+    let read = atoms_of(text, spot) ?? { return false }
+    // The marks of notes are text without the notes. Text that only looks like one has a `\` in it.
+    let wanted: Vec<Atom> = []
+    for atom in atoms {
+        if atom.kind != .Math {
+            push_atom(mut wanted, if atom.kind == .Mark { Atom.of(atom.text) } else { atom.clone() })
+            continue
+        }
+        push_atom(mut wanted, Atom.of("$$"))
+        push_atom(mut wanted, Atom { kind: .Code, text: atom.text.clone() })
+        push_atom(mut wanted, Atom.of("$$"))
+    }
+    if read.len() != wanted.len() { return false }
+    for i in 0..read.len() {
+        let a: view Atom = read[i]
+        let b: view Atom = wanted[i]
+        if a.kind != b.kind { return false }
+        if a.kind != .Break && a.text != b.text { return false }
+        if a.kind is .Text | .Code && (a.looks != b.looks || a.link != b.link) { return false }
+    }
+    true
+}
+
+/// The atoms of Markdown that is only one paragraph, heading or cell. None for more, or for what [[write_with]] doesn't write.
+priv fn atoms_of(text: str, spot: Spot) -> Option<Vec<Atom>> {
+    let d = markdown.read(match spot { .Paragraph => "$text", .Heading => "# $text", .Cell => "| $text |\n| --- |" })
+    let depth: u64 = if spot == .Cell { 3 } else { 1 }
+    let count = d.events.len()
+    if count < depth * 2 { return .None }
+    match d.events[depth - 1] {
+        .Start(.Paragraph) => if spot != .Paragraph { return .None }
+        .Start(.Heading(_)) => if spot != .Heading { return .None }
+        .Start(.TableCell) => if spot != .Cell { return .None }
+        _ => return .None
+    }
+    let out: Vec<Atom> = []
+    let looks: Vec<u32> = [0]
+    let link = ""
+    let is_code = false
+    for i in depth..count - depth {
+        let look = looks[looks.len() - 1]
+        match d.events[i] {
+            .Text(span) => push_atom(mut out, Atom { kind: if is_code { .Code } else { .Text }, text: "${d.text_of(span)}", looks: look, link: link.clone() })
+            .Code(span) => push_atom(mut out, Atom { kind: .Code, text: "${d.text_of(span)}", looks: look, link: link.clone() })
+            .HardBreak => out.push(Atom { kind: .Break, text: "" })
+            .Start(.Emphasis) => looks.push(look | ITALIC)
+            .Start(.Strong) => looks.push(look | BOLD)
+            .Start(.Strikethrough) => looks.push(look | STRUCK)
+            .End(.Emphasis) => { let _ = looks.try_pop() }
+            .End(.Strong) => { let _ = looks.try_pop() }
+            .End(.Strikethrough) => { let _ = looks.try_pop() }
+            .Start(.Link(target)) => link = if target.kind == .Email { "mailto:${d.text_of(target.address)}" } else { "${d.text_of(target.address)}" }
+            .End(.Link) => link = ""
+            .InlineHtml(span) => {
+                let tag = "${d.text_of(span)}"
+                if tag == "<br>" { out.push(Atom { kind: .Break, text: "" }) } else if tag == "<code>" || tag == "</code>" { is_code = tag == "<code>" } else if tag.starts_with("<!--") { out.push(Atom { kind: .Comment, text: if spot == .Cell { tag.replace("\\|", "|") } else { tag } }) } else {
+                    let is_known = false
+                    for (one, name) in LOOKS {
+                        if tag == "<$name>" {
+                            looks.push(look | one)
+                            is_known = true
+                        } else if tag == "</$name>" {
+                            let _ = looks.try_pop()
+                            is_known = true
+                        }
+                    }
+                    if !is_known || looks.is_empty() { return .None }
+                }
+            }
+            _ => return .None
+        }
+    }
+    .Some(out)
+}

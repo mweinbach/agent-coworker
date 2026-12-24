@@ -1,0 +1,81 @@
+/// The controls of forms. The new document has what they show: a box with a check or without one, or the text in a field.
+namespace doc_odt
+
+fn Reader.control(mut r: Reader, node: Node, here: u64) {
+    if r.controls.is_none() { r.controls = .Some(find_controls(r.files)) }
+    let form: Option<Node> = .None
+    if r.controls is .Some(known) { form = known.get_cloned(r.files.attr(node, "control") ?? "") }
+    let .Some(found) = form else {
+        r.skipped += 1
+        return
+    }
+    let text = r.control_text(found)
+    if text.is_empty() { return }
+    // Another control or text right in front of it would run into it.
+    if !r.is_after_space { r.write(" ", here) }
+    r.sign(text, here)
+}
+
+priv fn find_controls(f: Files) -> std.BTreeMap<str, Node> {
+    let out: std.BTreeMap<str, Node> = std.BTreeMap.new()
+    for file in 0..f.trees.len() {
+        let x: view office_files.Xml = f.trees[file]
+        let at: Option<office_files.NodeId> = .Some(x.root())
+        while at is .Some(id) {
+            at = x.next_inside(x.root(), id)
+            if !x.is_element(id) || out.len() >= MAX_NAMES { continue }
+            if x.attr(id, "form:id") is .Some(name) { let _ = out.insert(name, Node { file, id }) }
+            if x.attr(id, "xml:id") is .Some(name) { if x.full_name(id).starts_with("form:") { let _ = out.insert(name, Node { file, id }) } }
+        }
+    }
+    out
+}
+
+priv fn Reader.control_text(mut r: Reader, form: Node) -> str {
+    let label = r.files.attr(form, "label") ?? ""
+    match r.files.name(form) {
+        "checkbox" => with_label(if (r.files.attr(form, "current-state") ?? (r.files.attr(form, "state") ?? "")) == "checked" { "\u{2612}" } else { "\u{2610}" }, label)
+        "radio" => with_label(if (r.files.attr(form, "current-selected") ?? (r.files.attr(form, "selected") ?? "")) == "true" { "\u{25c9}" } else { "\u{25cb}" }, label)
+        "listbox" => {
+            let out: Vec<str> = []
+            let at = r.files.first(form)
+            while at is .Some(option) {
+                if !r.step(option) || out.len() == 100 { break }
+                at = r.files.next(option)
+                if (r.files.attr(option, "current-selected") ?? (r.files.attr(option, "selected") ?? "")) == "true" { out.push(r.files.attr(option, "label") ?? "") }
+            }
+            std.text.join(out, ", ")
+        }
+        "hidden" | "password" => ""
+        _ => {
+            let value = r.files.attr(form, "current-value") ?? (r.files.attr(form, "value") ?? "")
+            if value.is_empty() { label } else { value }
+        }
+    }
+}
+
+priv fn with_label(sign: str, label: str) -> str { if label.is_empty() { sign.clone() } else { "$sign $label" } }
+
+/// What a form field in the text shows when the file has no text for it: whether it is checked, or what was chosen.
+fn Reader.field_mark(mut r: Reader, node: Node, here: u64) {
+    let kind = r.files.attr(node, "type") ?? ""
+    let is_check = kind.ends_with("FORMCHECKBOX")
+    if !is_check && !kind.ends_with("FORMDROPDOWN") { return }
+    let is_checked = false
+    let options: Vec<str> = []
+    let chosen: u64 = 0
+    let at = r.files.first(node)
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        if r.files.name(part) != "param" { continue }
+        let value = r.files.attr(part, "value") ?? ""
+        match r.files.attr(part, "name") ?? "" {
+            "Checkbox_Checked" => is_checked = value == "true"
+            "Dropdown_ListEntry" => if options.len() < 1000 { options.push(value) }
+            "Dropdown_Selected" => chosen = whole(value, 1000) ?? 0
+            _ => {}
+        }
+    }
+    if is_check { r.sign(if is_checked { "\u{2612}" } else { "\u{2610}" }, here) } else if chosen < options.len() { r.sign(options[chosen], here) }
+}

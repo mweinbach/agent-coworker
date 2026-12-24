@@ -1,0 +1,363 @@
+/// Tests for files from before Word 6, which are made here byte by byte.
+namespace doc_older
+
+/// Where the text of a new file is, on a page of its own.
+const EARLY_TEXT: u64 = 512
+
+/// A stretch of text and how it is stored: `look` as Word 2 keeps the looks of characters, `end` with the style and changes of
+/// a paragraph that ends with it.
+struct EarlyRun { text: Vec<u8>, look: Vec<u8> = [], end: Option<EarlyEnd> = .None }
+
+struct EarlyEnd { style: u8, changes: Vec<u8> = [] }
+
+struct EarlyDoc {
+    magic: u16 = 0xa5db
+    version: u16 = 0x2d
+    flags: u16 = 0
+    /// The body, footnotes, headers and comments, with the place of each in the list of sizes.
+    stories: Vec<Vec<EarlyRun>> = [[], [], [], [], []]
+    tables: Vec<(u64, Vec<u8>)> = []
+    /// Changes of the section.
+    section: Vec<u8> = []
+    /// Pieces: how many characters of the text each has, where it starts in the bytes of the text, and its own change.
+    pieces: Vec<(u64, u64, u64)> = []
+    /// Changes that pieces share.
+    shared: Vec<Vec<u8>> = []
+}
+
+fn EarlyDoc.add(mut d: EarlyDoc, story: u64, text: str, look: Vec<u8>) { d.stories[story].push(EarlyRun { text: latin(text), look: look.clone() }) }
+
+fn EarlyDoc.end(mut d: EarlyDoc, story: u64, mark: str, style: u8, changes: Vec<u8>) {
+    d.stories[story].push(EarlyRun { text: latin(mark), end: .Some(EarlyEnd { style, changes: changes.clone() }) })
+}
+
+/// A paragraph without special looks.
+fn EarlyDoc.line(mut d: EarlyDoc, story: u64, text: str, style: u8) {
+    d.add(story, text, [])
+    d.end(story, "\r\n", style, [])
+}
+
+fn latin(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() { out.push((c & 0xff).to_u8()) }
+    out
+}
+
+/// How many bytes a story has up to now.
+fn EarlyDoc.count(d: EarlyDoc, story: u64) -> u64 {
+    let out: u64 = 0
+    for one in d.stories[story] { out += one.text.len() }
+    out
+}
+
+/// Pages with the formatting of stretches: their ends, and what is said about each.
+fn early_pages(list: Vec<(u64, Vec<u8>)>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let start = EARLY_TEXT
+    while at < list.len() {
+        // Few enough that all fit on the page.
+        let count = std.num.min(list.len() - at, 6)
+        let page = zeros(PAGE)
+        page[PAGE - 1] = count.to_u8()
+        let place = PAGE - 2
+        store_u32(mut page, 0, start)
+        for i in 0..count {
+            let (end, said) = list[at + i].clone()
+            store_u32(mut page, 4 + i * 4, end)
+            start = end
+            if said.is_empty() { continue }
+            place -= said.len() + said.len() % 2
+            for k in 0..said.len() { page[place + k] = said[k] }
+            page[(count + 1) * 4 + i] = (place / 2).to_u8()
+        }
+        at += count
+        out.push(page)
+    }
+    out
+}
+
+fn EarlyDoc.write(d: EarlyDoc) -> Vec<u8> {
+    let text: Vec<u8> = []
+    let looks: Vec<(u64, Vec<u8>)> = []
+    let paras: Vec<(u64, Vec<u8>)> = []
+    let out = zeros(EARLY_TEXT)
+    for story in 0..5 {
+        for one in d.stories[story] {
+            text.push_bytes(one.text)
+            let said: Vec<u8> = []
+            if !one.look.is_empty() { said = joined([[one.look.len().to_u8()], one.look.clone()]) }
+            looks.push((EARLY_TEXT + text.len(), said))
+            if one.end is .Some(end) {
+                let changes = joined([[end.style], zeros(6), end.changes.clone()])
+                if changes.len() % 2 == 1 { changes.push(0) }
+                paras.push((EARLY_TEXT + text.len(), joined([[(changes.len() / 2).to_u8()], changes])))
+            }
+        }
+        store_u32(mut out, 0x34 + story * 4, d.count(story))
+    }
+    out.push_bytes(text)
+    out.push_bytes(zeros(PAGE - out.len() % PAGE))
+    let tables: Vec<(u64, Vec<u8>)> = d.tables.clone()
+    for (list, table, at) in [(looks, CHAR_FORMATS, 0x13eu64), (paras, PARA_FORMATS, 0x140)] {
+        let positions: Vec<u64> = [EARLY_TEXT]
+        let entries: Vec<Vec<u8>> = []
+        store_u16(mut out, at, out.len() / PAGE)
+        let done: u64 = 0
+        for page in early_pages(list) {
+            entries.push(shorts([(out.len() / PAGE).to_i64()]))
+            done = std.num.min(done + 6, list.len())
+            positions.push(list[done - 1].0)
+            out.push_bytes(page)
+        }
+        tables.push((table, new_stretches(positions, entries)))
+        store_u16(mut out, at + 4, entries.len())
+    }
+    let whole: u64 = text.len()
+    if !d.section.is_empty() {
+        let place = out.len()
+        out.push(d.section.len().to_u8())
+        out.push_bytes(d.section)
+        tables.push((SECTIONS, new_stretches([0, d.count(0)], [joined([shorts([0]), longs([place.to_i64()])])])))
+    }
+    if !d.pieces.is_empty() {
+        let list: Vec<u8> = []
+        for one in d.shared { list.push_bytes(joined([[1], shorts([one.len().to_i64()]), one.clone()])) }
+        let positions: Vec<u64> = [0]
+        let entries: Vec<Vec<u8>> = []
+        whole = 0
+        for (count, from, change) in d.pieces {
+            whole += count
+            positions.push(whole)
+            entries.push(joined([shorts([0]), longs([(EARLY_TEXT + from).to_i64()]), shorts([change.to_i64()])]))
+        }
+        let data = new_stretches(positions, entries)
+        list.push_bytes(joined([[2], shorts([data.len().to_i64()]), data]))
+        tables.push((PIECES, list))
+        store_u32(mut out, 0x34, whole)
+    }
+    for (table, data) in tables {
+        let place = 0x58 + table * 6
+        store_u32(mut out, place, out.len())
+        store_u16(mut out, place + 4, data.len())
+        out.push_bytes(data)
+    }
+    store_u16(mut out, 0, d.magic.to_u64())
+    store_u16(mut out, 2, d.version.to_u64())
+    store_u16(mut out, 6, 0x0407)
+    store_u16(mut out, 0x0a, d.flags.to_u64())
+    store_u32(mut out, 0x18, EARLY_TEXT)
+    out
+}
+
+/// Fonts, and styles: heading 1, Normal, and one of the user.
+fn early_basics() -> EarlyDoc {
+    let d = EarlyDoc {}
+    let fonts: Vec<u8> = []
+    for (name, set) in [("Tms Rmn", 0u8), ("Helvetica", 0), ("Symbol", 2)] { fonts.push_bytes(joined([[(name.len() + 3).to_u8(), 0x10, set], latin(name), [0]])) }
+    d.tables.push((FONTS, joined([shorts([(fonts.len() + 2).to_i64()]), fonts])))
+    // Heading 1, one that the file doesn't have, Normal, and one with a name.
+    let names = joined([[0], [255], [0], [4], latin("Mine")])
+    let looks = joined([[8, 1, 0, 6, 0, 1, 0, 36, 0], [255], [8, 0, 0, 4, 0, 0, 0, 24, 0], [1, 2]])
+    let paras = joined([[9, 254], zeros(6), [5, 1], [255], [7, 0], zeros(6), [10, 1], zeros(6), [21, 240, 0]])
+    let sheet = shorts([2])
+    for list in [names, looks, paras] {
+        sheet.push_bytes(shorts([(list.len() + 2).to_i64()]))
+        sheet.push_bytes(list)
+    }
+    // For each the next one, and the one that it is based on.
+    sheet.push_bytes(joined([shorts([4]), [0, 0, 0, 222, 0, 222, 1, 0]]))
+    d.tables.push((STYLES, sheet))
+    d
+}
+
+test "a document of Word 2 opens with its looks" {
+    let d = early_basics()
+    d.line(BODY, "Titel", 254)
+    d.add(BODY, "Gr\u{fc}\u{df}e ", [])
+    d.add(BODY, "fett", [1])
+    d.add(BODY, " klein", [2, 4, 0x4d, 0, 0, 0, 16, 0, 0, 0x46, 0, 0, 0x0c, 4])
+    // Exactly 15 points a line, 1 inch from the left, and a border above from the time of Word 1.
+    d.end(BODY, "\r\n", 0, joined([[20], shorts([-300]), [17], shorts([1440]), [30], shorts([1 << 6])]))
+    d.line(BODY, "eigen", 1)
+    d.section = joined([[139], shorts([12240]), [140], shorts([15840]), [119], shorts([1]), [128, 0x02]])
+    d.line(IN_HEADERS, "Kopf", 0)
+    d.line(IN_HEADERS, "", 0)
+    d.tables.push((HEADERS, longs([0, 6, 8])))
+    let made = build(d.write())?
+    assert made.notes == NO_NOTES
+    let xml = made.body()
+    assert missing(xml, [
+        "<w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Titel</w:t></w:r></w:p>",
+        "Gr\u{fc}\u{df}e ", "<w:b/></w:rPr><w:t xml:space=\"preserve\">fett</w:t>", "<w:i/><w:strike/>", "<w:sz w:val=\"16\"/>",
+        "<w:u w:val=\"words\"/>", "<w:color w:val=\"FF0000\"/>", "<w:lang w:val=\"fr-FR\"/>", "w:lineRule=\"exact\"", "w:left=\"1440\"",
+        "<w:top w:val=\"single\"", "w:line=\"300\"", "<w:pStyle w:val=\"Mine\"/>", "<w:cols w:num=\"2\"", "w:w=\"12240\" w:h=\"15840\"",
+        "<w:headerReference w:type=\"default\"",
+    ]) == NO_NOTES
+    // The two characters at the end of a paragraph are one.
+    assert !xml.contains("<w:br/>")
+    let styles = made.text("word/styles.xml")
+    assert missing(styles, [
+        "<w:name w:val=\"heading 1\"/>", "<w:name w:val=\"Mine\"/>", "Helvetica", "<w:sz w:val=\"36\"/>", "w:before=\"240\"",
+        "<w:rFonts w:ascii=\"Tms Rmn\"/>",
+    ]) == NO_NOTES
+}
+
+/// With a table, a note, a comment, a bookmark, a field for a symbol and tracked changes.
+fn early_rich() -> EarlyDoc {
+    let d = early_basics()
+    d.add(BODY, "Before", [])
+    d.add(BODY, "\x02", [0, 2])
+    d.add(BODY, " and", [])
+    d.add(BODY, "\x05", [0, 2])
+    d.end(BODY, "\r\n", 0, [])
+    for cell in ["one", "two"] {
+        d.add(BODY, cell, [])
+        d.end(BODY, "\x07", 0, [24, 1])
+    }
+    // The row: two cells of 1 and 2 inches, with a border around the first.
+    let cells = joined([[2], shorts([0, 1440, 4320]), shorts([0, 9, 9, 9, 9]), zeros(10)])
+    d.end(BODY, "\x07", 0, joined([[24, 1, 25, 1, 154], shorts([cells.len().to_i64() + 1]), cells]))
+    d.add(BODY, "\x13", [0, 2])
+    d.add(BODY, "SYMBOL 183 \\f \"Symbol\" \\s 10", [])
+    d.add(BODY, "\x15", [0, 2])
+    d.add(BODY, "new", [0, 1])
+    d.add(BODY, "old", [4])
+    d.end(BODY, "\r\n", 0, [])
+    d.add(IN_FOOTNOTES, "\x02", [0, 2])
+    d.line(IN_FOOTNOTES, " The note", 0)
+    d.add(IN_COMMENTS, "\x05", [0, 2])
+    d.line(IN_COMMENTS, "Really?", 0)
+    d.tables.push((FOOTNOTE_MARKS, new_stretches([6, d.count(BODY)], [[1, 0]])))
+    d.tables.push((FOOTNOTE_TEXT, longs([0, d.count(IN_FOOTNOTES).to_i64(), d.count(IN_FOOTNOTES).to_i64()])))
+    d.tables.push((COMMENT_MARKS, new_stretches([11, d.count(BODY)], [joined([[2], latin("AB"), zeros(17)])])))
+    d.tables.push((COMMENT_TEXT, longs([0, d.count(IN_COMMENTS).to_i64(), d.count(IN_COMMENTS).to_i64()])))
+    d.tables.push((COMMENT_AUTHORS, joined([[2], latin("Al")])))
+    // The second cell, which comes after an end of a paragraph.
+    d.tables.push((BOOKMARK_NAMES, joined([shorts([7]), [4], latin("Cell")])))
+    d.tables.push((BOOKMARK_STARTS, new_stretches([18, d.count(BODY)], [[0, 0]])))
+    d.tables.push((BOOKMARK_ENDS, longs([21, d.count(BODY).to_i64()])))
+    d
+}
+
+test "tables, notes and comments of Word 2 are kept" {
+    let bytes = early_rich().write()
+    let made = build(bytes)?
+    assert made.notes == NO_NOTES
+    let xml = made.body()
+    assert missing(xml, [
+        "<w:footnoteReference w:id=\"1\"/>", "<w:commentReference w:id=\"0\"/>", "<w:gridCol w:w=\"1440\"/><w:gridCol w:w=\"2880\"/>",
+        "<w:tcBorders><w:top w:val=\"single\"", ">one</w:t>", "<w:sym w:font=\"Symbol\" w:char=\"F0B7\"/>", "<w:ins ", ">new</w:t>",
+        "<w:delText xml:space=\"preserve\">old</w:delText>",
+    ]) == NO_NOTES
+    assert count_of(xml, "<w:tc>") == 2
+    assert has_in_order(xml, [">one</w:t>", "w:name=\"Cell\"", ">two</w:t>", "<w:bookmarkEnd"])
+    assert made.text("word/footnotes.xml").contains("The note")
+    let comments = made.text("word/comments.xml")
+    assert missing(comments, ["Really?", "w:author=\"Al\"", "w:initials=\"AB\""]) == NO_NOTES
+    assert plain_text(bytes)? == "Before and\none\ttwo\t\tnewold\n The note\nReally?\n"
+}
+
+test "a document of Word 2 that was saved quickly is in order" {
+    let d = early_basics()
+    d.line(BODY, "one two", 0)
+    d.add(BODY, "three", [1])
+    d.line(BODY, " four", 254)
+    // It has bold text in a style that is bold, so that isn't bold.
+    // The last paragraph first, then the word \"two\" in italics and with a style, then \"one\" with a line end from elsewhere.
+    d.shared = [[2, 1, 61, 1]]
+    d.pieces = [(12, 9, 0), (3, 4, 1), (2, 7, 1), (3, 0, 61 << 1 | 1 << 8), (2, 7, 0), (5, 9000000, 0), (2, 7, 0)]
+    let made = build(d.write())?
+    let xml = made.body()
+    assert has_in_order(xml, [
+        "Heading1", "<w:b w:val=\"0\"/>", ">three</w:t>", "> four</w:t>", "w:val=\"Mine\"", "<w:i/>", ">two</w:t>", "w:val=\"Normal\"", "<w:i/>", ">one</w:t>",
+    ])
+    assert plain_text(d.write())? == "three four\ntwo\none\n\n"
+}
+
+test "the text of still older files is read" {
+    let d = early_basics()
+    d.line(BODY, "Stra\u{df}e", 0)
+    d.line(IN_FOOTNOTES, "Note", 0)
+    d.line(IN_HEADERS, "Head", 0)
+    d.magic = 0xa59b
+    d.version = 0x21
+    let made = build(d.write())?
+    assert made.notes == ["$TEXT_ONLY"]
+    assert has_in_order(made.body(), ["Stra\u{df}e</w:t></w:r></w:p>", "Note</w:t></w:r></w:p>"]) && !made.body().contains("Head<")
+    assert plain_text(d.write())? == "Stra\u{df}e\nNote\n"
+    d.flags = 4
+    assert build(d.write())?.notes == ["$FAST_SAVED"]
+    // Word for DOS has the characters of DOS.
+    let dos = small_file([0x81, 'b', 0x84, 'r', '\r', '\n', '\t', 'x', '\r', '\n', 0x0c], false)
+    assert plain_text(dos)? == "\u{fc}b\u{e4}r\n\tx\n\n\n"
+    // Windows Write has pictures in between.
+    let written = small_file(joined([[0xfc, '\r', '\n'], ['Z' for _ in 0..70], latin("after\r\n")]), true)
+    let whole = build(written)?
+    assert whole.notes == ["$TEXT_ONLY A picture is left out."]
+    assert plain_text(written)? == "\u{fc}\nafter\n"
+    assert is_doc(dos) && is_doc(written) && is_doc(d.write())
+}
+
+/// A file of Word for DOS, or of Windows Write with a picture in the second paragraph.
+fn small_file(text: Vec<u8>, has_picture: bool) -> Vec<u8> {
+    let out = joined([[0x31, 0xbe, 0, 0, 0, 0xab], zeros(122), text.clone()])
+    store_u32(mut out, 14, out.len())
+    out.push_bytes(zeros(SMALL_PAGE - out.len() % SMALL_PAGE))
+    if !has_picture { return out }
+    let page = out.len() / SMALL_PAGE
+    store_u16(mut out, 18, page)
+    store_u16(mut out, 20, page + 1)
+    store_u16(mut out, 96, page + 1)
+    let formats = zeros(SMALL_PAGE)
+    store_u32(mut formats, 0, SMALL_PAGE)
+    for (i, end) in [(0u64, 131u64), (1, 201), (2, 208)] {
+        store_u32(mut formats, 4 + i * 6, end)
+        store_u16(mut formats, 8 + i * 6, if i == 1 { 90 } else { 0xffff })
+    }
+    formats[94] = 18
+    formats[94 + 17] = 0x10
+    formats[SMALL_PAGE - 1] = 3
+    out.push_bytes(formats)
+    out
+}
+
+test "older files that cannot be read say why" {
+    let d = early_rich()
+    d.flags = 0x0100
+    assert outcome(d.write()) == PASSWORD.clone()
+    d.magic = 0xa59b
+    assert outcome(d.write()) == PASSWORD.clone()
+    let mac = joined([[0xfe, 0x37, 0, 0x23], zeros(500)])
+    assert is_doc(mac) && outcome(mac).contains("Word for the Mac")
+    assert !is_doc([0xdb, 0xa5]) && !is_doc([0x31, 0xbe, 0, 0, 0, 0xab]) && !is_doc(joined([[0xfe, 0x37], zeros(500)]))
+}
+
+test "damaged files of Word 2 do no harm" {
+    let whole = early_rich().write()
+    let seed: u64 = 7
+    let opened: u64 = 0
+    for end in 0..whole.len() / 61 { if outcome(whole.view_of()[0..end * 61]) == "opens" { opened += 1 } }
+    for _ in 0..350 {
+        let torn = whole.clone()
+        for _ in 0..4 {
+            // Mostly in the start and the tables, which say where everything is.
+            seed = (seed * 1103515245 + 1013904223) % 4294967291
+            let at = if seed % 3 == 0 { seed / 3 % whole.len() } else if seed % 3 == 1 { seed / 3 % 0x150 } else { whole.len() - 1 - seed / 3 % 900 }
+            torn[at] = if seed / 7 % 2 == 0 { 0xff } else { (seed >> 13 & 0xff).to_u8() }
+        }
+        if outcome(torn) == "opens" { opened += 1 }
+    }
+    assert opened > 150
+}
+
+test "a small file of Word 2 cannot ask for much" {
+    // Thousands of pieces are all the same long text with many looks.
+    let d = early_basics()
+    for i in 0..3000 { d.add(BODY, "ab", [(i % 2).to_u8()]) }
+    d.end(BODY, "\r\n", 0, [])
+    let count = d.count(BODY)
+    d.pieces = [(count, 0u64, i * 2 % 256 << 8 | 122) for i in 0..5000]
+    let said = outcome(d.write())
+    assert said == "opens" || said.contains("too much") || said.contains("too long") || said.contains("damaged")
+}

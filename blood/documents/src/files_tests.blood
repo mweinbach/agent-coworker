@@ -70,7 +70,7 @@ test "older files of all formats become new ones with changes" {
                 let opened = open(made.bytes)?
                 assert opened.docx.has_macros() == (name == "macros.doc" && new_name == "b.docm")
                 let after = to_text(made.bytes)?
-                assert after.contains("Added\t1") && after.contains("# Added\n\nWith words.\n")
+                assert after.contains("Added\t1") && after.contains("# Added\n\nWith *words*.")
                 assert after.ends_with(before) && after == to_markdown(made.docx)
                 assert made.report.contains("1. inserted 2 blocks [") && made.report.contains("\nChanged blocks now:\n")
                 // What was saved can be changed again, laid out and drawn.

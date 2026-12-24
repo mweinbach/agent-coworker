@@ -1,0 +1,66 @@
+/// Footnotes: `[^label]` in the text, and `[^label]: What it says.` with everything below it that is indented by four columns.
+namespace markdown
+
+/// Columns that the lines of a note begin with, after the first one.
+const NOTE_INDENT: u64 = 4
+/// The longest label of a note, in bytes.
+const MAX_NOTE_LABEL: u64 = 200
+
+/// What is after the `]` of a `[^label]` that begins here.
+fn note_label_end(b: [u8], from: u64) -> Option<u64> {
+    if from + 3 >= b.len() || b[from] != '[' || b[from + 1] != '^' { return .None }
+    let last = std.num.min(b.len(), from + 2 + MAX_NOTE_LABEL)
+    for at in from + 2..last {
+        let c = b[at]
+        if c == ']' { return if at == from + 2 { .None } else { .Some(at + 1) } }
+        if c == '[' || c == '\\' || c == '`' || c == '|' || is_white(c) { return .None }
+    }
+    .None
+}
+
+/// What is after the `:` of a note that begins here.
+fn note_start(b: [u8], from: u64) -> Option<u64> {
+    let .Some(end) = note_label_end(b, from) else { return .None }
+    if end < b.len() && b[end] == ':' { .Some(end + 1) } else { .None }
+}
+
+/// Whether a line begins a note, and so ends the paragraph before it. Notes stand in nothing else.
+fn Reader.is_note(r: Reader, b: [u8], from: u64, is_inside: bool) -> bool {
+    r.has_notes && (!is_inside || r.containers.all.len() == 0) && note_start(b, from) is .Some(_)
+}
+
+/// Opens the note that begins here, if one does.
+fn Reader.open_note(mut r: Reader, text: str, mut line: Line) -> bool {
+    let b: [u8] = text
+    if !r.has_notes || r.containers.all.len() > 0 { return false }
+    let .Some(end) = note_start(b, line.at) else { return false }
+    r.finish_list()
+    let label: view str = text[line.at + 2..end - 2]
+    let _ = r.notes.insert(std.text.ascii_lower_str("$label"))
+    let _ = r.tree.append(Node { kind: .Note, value: r.push_info(label) })
+    r.open_container(Container { depth: 0, indent: NOTE_INDENT })
+    line.at = end
+    line.all_spaces(b)
+    true
+}
+
+/// Makes a `[` the mark of a note, if a note has the label after it.
+fn Reader.find_note_mark(mut r: Reader, text: str, node: u64) -> bool {
+    if !r.has_notes { return false }
+    let from = r.tree.nodes[node].from
+    let .Some(end) = note_label_end(text, from) else { return false }
+    let label: view str = text[from + 2..end - 1]
+    if !r.notes.contains(std.text.ascii_lower_str("$label")) { return false }
+    let info = r.push_info(label)
+    r.take_up_to(node, end)
+    r.tree.nodes[node].kind = .NoteMark
+    r.tree.nodes[node].value = info
+    true
+}
+
+fn Reader.push_info(mut r: Reader, text: str) -> u64 {
+    let from = r.out.len()
+    r.out.push_str(text)
+    r.infos.push(Span { from, to: r.out.len() })
+    r.infos.len() - 1
+}

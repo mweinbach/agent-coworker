@@ -5,10 +5,10 @@ fn restricted_by(words: str) -> Restricted { restrictions(std.bytes.of_str("{\\r
 
 fn kind_of(words: str) -> Option<doc_files.EditKind> { restricted_by(words).protection.enforced() }
 
-/// The number of a password as eight digits.
+/// The number of a password as eight digits, from the lowest byte to the highest.
 fn hex_of(key: u32) -> str {
     let out = ""
-    for i in 0u32..8 { out.push(std.text.from_scalar(std.enc.hex_digit_upper((key >> (7 - i) * 4 & 15).to_u64()).to_u32())) }
+    for i in 0u32..8 { out.push(std.text.from_scalar(std.enc.hex_digit_upper((key >> (i ^ 1) * 4 & 15).to_u64()).to_u32())) }
     out
 }
 
@@ -57,7 +57,72 @@ test "words in groups that say something else are no restrictions" {
     }
     assert kind_of("{\\*\\unknown{\\b x}}\\readprot") == .Some(.ReadOnly)
     let places = restricted_by("\\readprot{\\*\\protstart x}a{\\*\\protend x}")
-    assert places.notes == ["Places that the author left open for changes are restricted too, because they can't be taken over."]
+    assert places.notes == [doc_older.LOST_EXCEPTIONS]
+}
+
+test "the number of a password has its lowest byte first" {
+    // What iText makes of this password, and tested with Word.
+    let found = restricted_by("{\\*\\password acc6b84a}\\readprot")
+    let .Some(password) = found.protection.password else { fail doc_files.Error { message: "There is no password." } }
+    assert password.fits("apple")? && !password.fits("Apple")?
+}
+
+test "the newer hash of a password still fits" {
+    // The example in the documentation of the format.
+    let hash = "010000004c000000010000000480000050c300001400000010000000f89c360d0c9d360d000000008bc29e2f78a2144122ed6\r\n8a1701e2ea50bbbbeaf7333c40dfe048ccf55f709b8cc7e8b49"
+    for words in ["{\\info{\\title x}{\\*\\passwordhash $hash}{\\vern8247}}\\readprot\\enforceprot1", "{\\*\\password 01020304}{\\*\\passwordhash $hash}\\formprot"] {
+        let found = restricted_by(words)
+        let .Some(password) = found.protection.password else { fail doc_files.Error { message: "There is no password." } }
+        assert password.fits("test")? && !password.fits("Test")? && found.notes.is_empty()
+        let made = doc_files.wml.Parts { protection: found.protection.clone() }
+        let again = doc_files.Docx.open(doc_files.wml.Parts.build(move made)?)?.restrictions()
+        let .Some(kept) = again.protection.password else { fail doc_files.Error { message: "The password is lost." } }
+        assert kept.fits("test")?
+    }
+    let lost = restricted_by("{\\*\\passwordhash ${hash[0..90]}}\\readprot")
+    assert lost.protection.password is .None && lost.notes == ["The password of the restrictions can't be taken over, so anybody can take them off in the new document."]
+}
+
+test "places that were left open are still open, for the same people" {
+    // The marks are those of the example in the documentation.
+    let text = r"{\rtf1\ansi{\*\protusertbl{DOMAIN\'5cuserone}{ACME\'5cb\u228\'e4}{c@example.org}}\readprot\annotprot\enforceprot1 This is {\*\protstart 0300010003000000}SECTION 2.\par {\*\protstart 0200010004000000}This is SECTI{\*\protend 0300010003000000}ON 3.\par end{\*\protend 0200010004000000}{\*\protstart ffff010005000000}all{\*\protend ffff010005000000}\par}"
+    let bytes = std.bytes.of_str(text)
+    let Converted { parts, notes } = read(bytes)?
+    let xml = parts.body.xml.clone()
+    assert xml.contains("<w:permStart w:id=\"1\" w:ed=\"c@example.org\"/><w:r><w:t xml:space=\"preserve\">SECTION 2.</w:t></w:r></w:p>")
+    assert xml.contains("<w:permStart w:id=\"2\" w:ed=\"ACME\\bä\"/><w:r><w:t xml:space=\"preserve\">This is SECTI</w:t></w:r><w:permEnd w:id=\"1\"/>")
+    assert xml.contains("<w:permEnd w:id=\"2\"/><w:permStart w:id=\"3\" w:edGrp=\"everyone\"/><w:r><w:t xml:space=\"preserve\">all</w:t></w:r><w:permEnd w:id=\"3\"/>")
+    let found = restrictions(bytes)
+    assert notes.is_empty() && found.notes.is_empty()
+    parts.protection = found.protection.clone()
+    let made = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?.restrictions()
+    assert made.protection.enforced() == .Some(.ReadOnly) && made.exceptions == 1 && made.named_exceptions == 2
+}
+
+test "places that nobody can be found for stay restricted, and it is said" {
+    for place in ["", "0300", "0300010003000000", "0000010003000000", "f9ff010003000000", "zz00010003000000", "ffff01000300000001"] {
+        let text = std.bytes.of_str("{\\rtf1{\\*\\protusertbl{a}{b}}\\readprot {\\*\\protstart $place}x{\\*\\protend $place}\\par}")
+        assert !read(text)?.parts.body.xml.contains("perm") && restrictions(text).notes == [doc_older.LOST_EXCEPTIONS]
+    }
+    // One that has no end, no start, or an end in another text.
+    for body in ["{\\*\\protstart ffff010003000000}x", "x{\\*\\protend ffff010003000000}", "{\\*\\protstart ffff010003000000}x{\\footnote y{\\*\\protend ffff010003000000}}"] {
+        assert !xml_of("{\\rtf1 $body\\par}")?.contains("perm")
+    }
+}
+
+test "locked styles stay locked, also those that are built in" {
+    let head = r"{\rtf1{\stylesheet{\s0 Normal;}{\s1\slocked Own;}{\*\cs2 Free;}}"
+    let old = read(std.bytes.of_str("$head{\\*\\latentstyles\\lsdstimax156\\lsdlockeddef1{\\lsdlockedexcept Normal;heading 1;heading\r\n 2;}}\\stylelock\\stylelockenforced x\\par}"))?.parts
+    let locked: Vec<bool> = []
+    for style in old.styles { locked.push(style.is_locked) }
+    let .Some(latent) = old.latent_styles else { fail doc_files.Error { message: "No styles are locked." } }
+    assert locked == [false, true, false] && latent.are_locked && latent.count == 156 && latent.others == ["Normal", "heading 1", "heading 2"]
+    let newer = "{\\*\\latentstyles\\lsdstimax267\\lsdlockeddef0\\lsdsemihiddendef1{\\lsdlockedexcept \\lsdqformat1 \\lsdlocked0 Normal;\\lsdqformat1 heading 1;\\lsdlocked1 Quote;}}"
+    let .Some(some) = read(std.bytes.of_str("$head$newer x\\par}"))?.parts.latent_styles else { fail doc_files.Error { message: "No styles are locked." } }
+    assert !some.are_locked && some.others == ["Quote"]
+    // Most files have the list, and nothing in it is locked.
+    let none = newer.replace("lsdlocked1", "lsdlocked0")
+    assert read(std.bytes.of_str("$head$none x\\par}"))?.parts.latent_styles is .None
 }
 
 test "restrictions of damaged files do no harm" {

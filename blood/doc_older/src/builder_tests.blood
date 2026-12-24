@@ -317,7 +317,7 @@ fn NewDoc.streams(d: NewDoc) -> NewStreams {
     // Sizes of the lists of 16-bit and 32-bit numbers before the list of tables.
     main[0x20] = 14
     main[0x3e] = 22
-    main[0x98] = 136
+    main[0x98] = 164
     NewStreams { main, table, data: d.data.clone() }
 }
 

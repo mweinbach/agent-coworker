@@ -43,7 +43,13 @@ fn plain_of(xml: str) -> str fails { doc_files.Error } {
     doc_files.wml.tidy(l.out)
 }
 
-fn is_unseen(name: str) -> bool { name == "annotation" || name == "tracked-changes" || name == "script" }
+/// Flat files also have headers, pictures and objects in the same XML, which are files of their own in an archive.
+fn is_unseen(name: str) -> bool {
+    match name {
+        "annotation" | "tracked-changes" | "script" | "master-styles" | "binary-data" | "object" | "object-ole" => true
+        _ => false
+    }
+}
 
 /// An attribute, whatever prefix it has.
 fn attribute_of(r: office_files.XmlReader, name: str) -> str { r.rel_id(name) ?? (r.attr(name) ?? "") }

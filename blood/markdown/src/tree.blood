@@ -32,6 +32,8 @@ enum Kind {
     Link
     Image
     TaskListMarker
+    /// `value` is the place of its label in `Reader.infos`.
+    NoteMark
 
     // Lines of code and HTML.
     /// Columns of a tab that belong to the text, as many as `value`.
@@ -51,6 +53,8 @@ enum Kind {
     FencedCode
     HtmlBlock
     BlockQuote
+    /// A footnote. `value` is the place of its label in `Reader.infos`.
+    Note
     /// `value` is the first number, and `mark` what the items have.
     List
     /// `value` is how far the text of the item is indented.
@@ -145,12 +149,12 @@ fn Tree.parent(tree: Tree) -> u64 {
 
 fn Tree.parent_kind(tree: Tree) -> Kind { tree.nodes[tree.parent()].kind }
 
-/// A quote or an item that is open.
+/// A quote, an item or a note that is open.
 @derive(Copy)
 struct Container {
     /// Its place in `Tree.spine`.
     depth: u64
-    /// Columns that the lines in an item begin with.
+    /// Columns that the lines in an item or a note begin with.
     indent: u64 = 0
     is_quote: bool = false
 }

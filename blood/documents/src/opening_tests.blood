@@ -54,7 +54,7 @@ test "other kinds of files are named" {
 
 test "numbering, fields and changes read as people see them" {
     let body = r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:del w:id="1" w:author="a"><w:r><w:delText> gone</w:delText></w:r></w:del><w:ins w:id="2" w:author="a"><w:r><w:t xml:space="preserve"> new</w:t></w:r></w:ins><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r><w:r><w:tab/><w:t>end</w:t><w:br/><w:sym w:font="Wingdings" w:char="F0FC"/></w:r></w:p>"#
-    assert to_text(with_body(body)?)? == "Page 7 new\tend\n\u{2714}\n"
+    assert to_text(with_body(body)?)? == "Page 7 new\tend\\\n\u{2714} <!-- tracked: deletion by a \"gone\"; insertion by a \"new\" -->\n"
 }
 
 // Some programs write only the one part, or leave out the namespace.

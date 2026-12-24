@@ -55,7 +55,11 @@ struct Built {
 }
 
 fn build(bytes: [u8]) -> Built fails { office_files.Error } {
-    let made = read(bytes) catch { doc_files.Error { message } => fail office_files.Error { message } }
+    build_as(bytes, .All)?
+}
+
+fn build_as(bytes: [u8], scope: Scope) -> Built fails { office_files.Error } {
+    let made = read_as(bytes, scope) catch { doc_files.Error { message } => fail office_files.Error { message } }
     let whole = made.parts.build() catch { doc_files.Error { message } => fail office_files.Error { message } }
     let archive = office_files.Archive.open(whole.clone(), .Document)?
     let out = Built { bytes: whole, notes: made.notes }
@@ -140,7 +144,7 @@ fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Val
     }
     let plain = text_in(item(texts, field(wanted, "text").as_u64() ?? 0))
     if kept(text) != plain { wrong.push("$file as text: ${office_fixtures.difference(kept(text), plain)}") }
-    let made = build(bytes) catch { office_files.Error { message } => {
+    let made = build_as(bytes, .LikeRust) catch { office_files.Error { message } => {
         wrong.push("$file: $message")
         return
     } }
@@ -226,7 +230,7 @@ fn damage(mut bytes: Vec<u8>, mut random: Random) {
 /// Everything that is made of a file, as one text.
 fn whole_text(bytes: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    let built: Result<Built, office_files.Error> = if is_doc(bytes) { try build(bytes) } else { .Err(office_files.Error { message: "This is no older file." }) }
+    let built: Result<Built, office_files.Error> = if is_doc(bytes) { try build_as(bytes, .LikeRust) } else { .Err(office_files.Error { message: "This is no older file." }) }
     match built {
         .Ok(made) => {
             for note in made.notes { out.push_str("note $note\n") }
@@ -244,7 +248,8 @@ fn whole_text(bytes: [u8]) -> std.bytes.Bytes {
 
 /// The numbers of the damaged files that aren't as in Rust. They have packed metafiles with a mistake: with a wrong checksum
 /// this keeps the end that Rust loses, and with a mistake before it this leaves the picture out. Rust also gives comments of
-/// two files the date 31 November and 31 September. All copies of `wild_32.doc` have a frame with a space below zero, so they
+/// two files the date 31 November and 31 September. The damage
+/// to 926 only makes a letter in the name of a stream a capital, which means the same. All copies of `wild_32.doc` have a frame with a space below zero, so they
 /// aren't compared.
 fn compare_damaged(first: u64) -> Vec<u64> needs { std.sys.Fs } fails { office_files.Error } {
     let hashes: Vec<str> = []
@@ -274,7 +279,7 @@ test "damaged files become those of Rust, part one" {
 }
 
 test "damaged files become those of Rust, part two" {
-    provide { std.sys.Host } { assert compare_damaged(500)? == [596] }
+    provide { std.sys.Host } { assert compare_damaged(500)? == [596, 926] }
 }
 
 test "damaged files become those of Rust, part three" {

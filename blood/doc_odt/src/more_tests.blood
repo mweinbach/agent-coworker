@@ -1,0 +1,159 @@
+/// What Rust leaves out: equations, charts, sheets, controls, outlines, and more kinds of fields.
+namespace doc_odt
+
+const MATHML: str = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics><mrow>$INSIDE</mrow><annotation encoding=\"StarMath 5.0\">x</annotation></semantics></math>"
+const INSIDE: str = "<mi>x</mi><mo stretchy=\"false\">=</mo><mfrac><mrow><mo>-</mo><mi>b</mi></mrow><mn>2</mn></mfrac><mo>+</mo><munderover><mo>\u{2211}</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><msup><mi>a</mi><mn>2</mn></msup><msqrt><mi>c</mi></msqrt>"
+
+/// The body of a text with objects in it, each with its `content.xml`.
+fn with_objects(body: str, objects: Vec<(str, str)>, picture: [u8]) -> Converted fails { doc_files.Error } {
+    let parts = parts_of("", body, "")
+    for (name, text) in objects { let _ = parts.insert("$name/content.xml", text.clone()) }
+    read(zipped(parts, picture))?
+}
+
+fn frame(name: str, picture: str) -> str {
+    "<draw:frame text:anchor-type=\"as-char\" svg:width=\"8cm\" svg:height=\"7cm\"><draw:object xlink:href=\"./$name\"/><draw:image xlink:href=\"$picture\"/></draw:frame>"
+}
+
+test "equations become those of Word" {
+    let made = with_objects("<text:p>So ${frame("Object 1", "./ObjectReplacements/Object 1")}${frame("Object 1", "")} holds.</text:p>", [("Object 1", MATHML)], [])?
+    let xml = made.parts.body.xml.clone()
+    assert made.notes.is_empty()
+    assert count_in(xml, "<m:oMath ") == 2 && count_in(xml, "</m:oMath>") == 2
+    assert !xml.contains("w:sym")
+    assert missing(xml, [
+        "<m:f><m:num>", "<m:den><m:r>", "<m:nary><m:naryPr><m:chr m:val=\"\u{2211}\"/><m:limLoc m:val=\"undOvr\"/></m:naryPr><m:sub>",
+        "<m:e><m:sSup><m:e>", "<m:radPr><m:degHide m:val=\"1\"/>", "So ", " holds.",
+    ]) == ""
+    assert doc_files.wml.Parts.build(move made.parts)?.len() > 1000
+}
+
+test "an equation of OpenOffice with a document type" {
+    let math = "<?xml version=\"1.0\"?>\n<!DOCTYPE math:math PUBLIC \"-//OpenOffice.org//DTD Modified W3C MathML 1.01//EN\" \"math.dtd\"><math:math><math:mi math:fontstyle=\"normal\">c</math:mi></math:math>"
+    let made = with_objects("<text:p>${frame("Object 1", "")}</text:p>", [("Object 1", math)], [])?
+    assert missing(made.parts.body.xml, ["</m:oMath>", "<m:sty m:val=\"p\"/>"]) == ""
+}
+
+test "an equation can stand on its own, in a header, a note or a box" {
+    let one = frame("Object 1", "")
+    let body = "<text:p><draw:frame svg:width=\"3cm\"><draw:text-box><text:p>$one</text:p></draw:text-box></draw:frame><text:note text:note-class=\"footnote\"><text:note-body><text:p>$one</text:p></text:note-body></text:note></text:p>$one"
+    let made = with_objects(body, [("Object 1", MATHML)], [])?
+    assert count_in(made.parts.body.xml, "</m:oMath>") == 2
+    assert count_in(made.parts.footnotes[0].xml, "</m:oMath>") == 1
+    assert !made.parts.footnotes[0].xml.contains("blood-sign") && !made.parts.body.xml.contains("blood-sign")
+}
+
+fn math_of(inside: str) -> str fails { doc_files.Error } {
+    let made = with_objects("<text:p>${frame("O", "")}</text:p>", [("O", "<math>$inside</math>")], [])?
+    // Only the parts, without the look of the letters.
+    let xml = made.parts.body.xml.clone()
+    for gone in ["<w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr>", " xml:space=\"preserve\"", "<m:rPr><m:sty m:val=\"p\"/></m:rPr>"] { xml = xml.replace(gone, "") }
+    let from = xml.find("<m:oMath ") catch { NotFound => return xml }
+    let start = (xml.find_from(">", from) catch { NotFound => return xml }) + 1
+    let end = xml.find("</m:oMath>") catch { NotFound => return xml }
+    xml[start..end].clone()
+}
+
+test "brackets, accents, scripts and tables of equations" {
+    assert math_of("<mo>(</mo><mi>a</mi><mo>)</mo>")? == "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:d>"
+    // These two don't belong together.
+    assert !math_of("<mo>(</mo><mi>a</mi><mo>)</mo><mo>(</mo><mi>b</mi><mo>)</mo>")?.contains("<m:d>")
+    assert missing(math_of("<mover accent=\"true\"><mi>v</mi><mo>\u{2192}</mo></mover>")?, ["<m:acc><m:accPr><m:chr m:val=\"\u{20d7}\"/></m:accPr>"]) == ""
+    assert missing(math_of("<mover><mi>v</mi><mo>\u{23de}</mo></mover>")?, ["<m:groupChr>"]) == ""
+    assert missing(math_of("<mmultiscripts><mi>C</mi><mn>6</mn><none/><mprescripts/><mn>1</mn><mn>2</mn></mmultiscripts>")?, ["<m:sPre><m:sub>", "<m:e><m:sSub>"]) == ""
+    assert missing(math_of("<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>0</mn></mtd></mtr><mtr><mtd><mn>0</mn></mtd></mtr></mtable>")?, ["<m:count m:val=\"2\"/>", "<m:mr><m:e><m:r><m:t>1</m:t></m:r></m:e><m:e>"]) == ""
+    assert math_of("<mtext>if a&lt;b</mtext>")? == "<m:r><m:rPr><m:nor/></m:rPr><m:t>if a&lt;b</m:t></m:r>"
+    assert missing(math_of("<mroot><mi>x</mi><mn>3</mn></mroot><mfrac linethickness=\"0\"><mi>n</mi><mi>k</mi></mfrac>")?, ["<m:deg><m:r><m:t>3", "<m:type m:val=\"noBar\"/>"]) == ""
+    // A sum over nothing, and parts that are missing.
+    assert missing(math_of("<mo>\u{2211}</mo>")?, ["<m:e></m:e></m:nary>"]) == ""
+    assert missing(math_of("<mfrac/><mfenced/><msub/><mi>z</mi>")?, ["<m:t>z</m:t>"]) == ""
+    // What isn't known still shows its text.
+    assert missing(math_of("<maction><mi>p</mi></maction><mfrac><mi>q</mi></mfrac>")?, ["<m:t>p</m:t>", "<m:t>q</m:t>"]) == ""
+}
+
+const CHART: str = "<office:document-content $NAMES xmlns:chart=\"h\"><office:body><office:chart><chart:chart><chart:title><text:p>Sales</text:p></chart:title><chart:plot-area><chart:axis chart:dimension=\"y\"><chart:title><text:p>Dollars</text:p></chart:title></chart:axis></chart:plot-area><table:table table:name=\"local-table\"><table:table-header-rows><table:table-row><table:table-cell><text:p/></table:table-cell><table:table-cell><text:p>2024</text:p></table:table-cell></table:table-row></table:table-header-rows><table:table-rows><table:table-row><table:table-cell><text:p>North</text:p></table:table-cell><table:table-cell office:value=\"4.5\"/></table:table-row><table:table-row><table:table-cell><text:p>South</text:p></table:table-cell><table:table-cell office:value=\"NaN\"><text:p>NaN</text:p></table:table-cell></table:table-row></table:table-rows></table:table></chart:chart></office:chart></office:body></office:document-content>"
+
+test "a chart without a picture that can be read shows its values" {
+    let made = with_objects("<text:p>${frame("Object 2", "./ObjectReplacements/Object 2")}</text:p><text:p>After</text:p>", [("Object 2", CHART)], [])?
+    assert made.notes.is_empty()
+    assert words(made.parts.body.xml) == "Sales\n\n2024\nNorth\n4.5\nSouth\n\nDollars\n\nAfter"
+    assert count_in(made.parts.body.xml, "<w:tr>") == 3
+}
+
+test "a chart with a picture has its title as its description" {
+    provide { std.sys.Host } {
+        let made = with_objects("<text:p>${frame("Object 2", "Pictures/a.png")}</text:p>", [("Object 2", CHART)], picture())?
+        assert missing(made.parts.body.xml, ["<pic:pic", "descr=\"Sales\""]) == ""
+        assert made.notes == ["Embedded objects show as pictures."]
+    }
+}
+
+test "a sheet and a text inside of a text show what is in them" {
+    let sheet = "<office:document-content $NAMES><office:body><office:spreadsheet><table:table><table:table-column table:number-columns-repeated=\"16384\"/><table:table-row table:number-rows-repeated=\"3\"><table:table-cell table:number-columns-repeated=\"16384\"/></table:table-row><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell/><table:table-cell><text:p>c</text:p></table:table-cell><table:table-cell table:number-columns-repeated=\"16381\"/></table:table-row><table:table-row table:number-rows-repeated=\"1048572\"><table:table-cell table:number-columns-repeated=\"16384\"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    let text = "<office:document-content $NAMES><office:body><office:text><text:p>Inner</text:p></office:text></office:body></office:document-content>"
+    let made = with_objects("<text:p>${frame("S", "")}${frame("T", "")}</text:p>", [("S", sheet), ("T", text)], [])?
+    assert missing(words(made.parts.body.xml), ["a\n\nc", "Inner"]) == ""
+    assert count_in(made.parts.body.xml, "<w:tc>") == 3
+    // One with nothing in it is still said to be missing.
+    assert with_objects("<text:p>${frame("S", "")}</text:p>", [], [])?.notes == ["1 picture is left out because it can't be read."]
+}
+
+test "outlines without a name in Word are drawn" {
+    let xml = body_of("", "<text:p><draw:polygon svg:width=\"2cm\" svg:height=\"1cm\" svg:viewBox=\"0 0 2000 1000\" draw:points=\"0,0 2000,0 1000,1000\"/><draw:polyline svg:width=\"2cm\" svg:height=\"1cm\" svg:viewBox=\"100 0 2 1\" draw:points=\"100,0 102,1\"/><draw:path svg:width=\"2cm\" svg:height=\"1cm\" svg:viewBox=\"0 0 1000 1000\" svg:d=\"M0 0h500c10 0 20 5 20-5a5 5 0 01-10.5.5z\"/></text:p><draw:regular-polygon draw:corners=\"6\"/><text:p/>")?
+    assert missing(xml, [
+        "<a:path w=\"2000\" h=\"1000\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"2000\" y=\"0\"/></a:lnTo><a:lnTo><a:pt x=\"1000\" y=\"1000\"/></a:lnTo><a:close/></a:path>",
+        "<a:path w=\"2000\" h=\"1000\" fill=\"none\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"2000\" y=\"1000\"/></a:lnTo></a:path>",
+        "<a:cubicBezTo><a:pt x=\"510\" y=\"0\"/><a:pt x=\"520\" y=\"5\"/><a:pt x=\"520\" y=\"-5\"/></a:cubicBezTo>", "prst=\"hexagon\"",
+    ]) == ""
+    assert count_in(xml, "<a:custGeom>") == 3 && !xml.contains("blood-sign")
+}
+
+test "outlines with formulas are worked out" {
+    let shape = "<draw:custom-shape svg:width=\"2cm\" svg:height=\"2cm\"><draw:enhanced-geometry svg:viewBox=\"0 0 21600 21600\" draw:type=\"non-primitive\" draw:modifiers=\"5400\" draw:enhanced-path=\"M ?f0 0 L right ?f1 X 0 bottom N U 10800 10800 100 100 0 360 Z N\"><draw:equation draw:name=\"f0\" draw:formula=\"$$0 *2-if(1,?f2 ,3)\"/><draw:equation draw:name=\"f1\" draw:formula=\"max(100,min(200, 300))\"/><draw:equation draw:name=\"f2\" draw:formula=\"-(4-6)*400\"/></draw:enhanced-geometry></draw:custom-shape>"
+    let xml = body_of("", "<text:p>$shape</text:p>")?
+    assert missing(xml, ["<a:moveTo><a:pt x=\"10000\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"21600\" y=\"200\"/></a:lnTo><a:cubicBezTo>", "</a:path><a:path w=\"21600\" h=\"21600\"><a:moveTo><a:pt x=\"10900\" y=\"10800\"/>"]) == ""
+    assert missing(body_of("", "<text:p><draw:custom-shape><draw:enhanced-geometry draw:type=\"ooxml-star7\"/></draw:custom-shape><draw:custom-shape><draw:enhanced-geometry draw:type=\"flowchart-decision\"/></draw:custom-shape><draw:custom-shape><draw:enhanced-geometry draw:type=\"ooxml-none\"/></draw:custom-shape><draw:ellipse draw:kind=\"section\" draw:start-angle=\"0\" draw:end-angle=\"90\"/></text:p>")?, ["\"star7\"", "\"flowChartDecision\"", "\"rect\"", "<a:prstGeom prst=\"pie\"><a:avLst><a:gd name=\"adj1\" fmla=\"val 16200000\"/><a:gd name=\"adj2\" fmla=\"val 0\"/>"]) == ""
+}
+
+test "controls of forms show what is in them" {
+    let forms = "<office:forms xmlns:form=\"r\"><form:form><form:checkbox form:id=\"a\" form:label=\"Yes\" form:current-state=\"checked\"/><form:text form:id=\"b\" form:current-value=\"Ada\"/><form:listbox form:id=\"c\"><form:option form:label=\"One\"/><form:option form:label=\"Two\" form:current-selected=\"true\"/></form:listbox><form:radio form:id=\"d\" form:label=\"No\"/></form:form></office:forms>"
+    let xml = body_of("", "$forms<text:p>Name: <draw:control draw:control=\"b\"/><draw:control draw:control=\"a\"/><draw:control draw:control=\"d\"/></text:p><draw:control draw:control=\"c\"/><text:p/>")?
+    assert words(xml) == "Name: Ada \u{2612} Yes \u{25cb} No\nTwo"
+    let field = "<field:fieldmark field:type=\"vnd.oasis.opendocument.field.FORMCHECKBOX\"><field:param field:name=\"Checkbox_Checked\" field:value=\"true\"/></field:fieldmark><field:fieldmark field:type=\"vnd.oasis.opendocument.field.FORMDROPDOWN\"><field:param field:name=\"Dropdown_ListEntry\" field:value=\"red\"/><field:param field:name=\"Dropdown_ListEntry\" field:value=\"blue\"/><field:param field:name=\"Dropdown_Selected\" field:value=\"1\"/></field:fieldmark>"
+    assert words(body_of("", "<text:p xmlns:field=\"q\">$field</text:p>")?) == "\u{2612}blue"
+}
+
+test "fields keep working" {
+    let styles = "<number:date-style xmlns:number=\"n\" style:name=\"D\"><number:day-of-week number:style=\"long\"/><number:text>, </number:text><number:day/><number:text>. </number:text><number:month number:style=\"long\" number:textual=\"true\"/><number:text> of </number:text><number:year number:style=\"long\"/></number:date-style>"
+    let xml = body_of(styles, "<text:p><text:title>T</text:title><text:word-count>12</text:word-count><text:file-name text:display=\"name\">f</text:file-name><text:date style:data-style-name=\"D\">x</text:date><text:date style:data-style-name=\"D\" text:date-adjust=\"P3D\">y</text:date></text:p>")?
+    assert missing(xml, [" TITLE ", " NUMWORDS ", " DATE \\@ \"dddd, d. MMMM' of 'yyyy\" "]) == ""
+    assert count_in(xml, "DATE") == 1 && !xml.contains("FILENAME")
+    assert words(xml) == "T12fxy"
+}
+
+test "a table of contents can be made anew" {
+    let toc = "<text:table-of-content><text:table-of-content-source text:outline-level=\"3\"/><text:index-body><text:index-title><text:p>Contents</text:p></text:index-title><text:p>One</text:p><text:p>Two</text:p></text:index-body></text:table-of-content>"
+    let xml = body_of("", "$toc<text:p>Body</text:p>")?
+    assert words(xml) == "Contents\nOne\nTwo\nBody"
+    assert missing(xml, [" TOC \\o \"1-3\" \\h \\z "]) == ""
+    let two = xml.split("</w:p>")
+    assert two[1].contains("\"begin\"") && !two[1].contains("\"end\"") && two[2].contains("\"end\"") && !two[3].contains("fldChar")
+    let entry = body_of("", "<text:p>See <text:alphabetical-index-mark-start text:id=\"1\" text:key1=\"Cats\"/>big <text:span>cat</text:span><text:alphabetical-index-mark-end text:id=\"1\"/>.</text:p>")?
+    assert missing(entry, [" XE \"Cats:big cat\" "]) == "" && words(entry) == "See big cat."
+}
+
+test "small text over other text, and numbers in headings" {
+    assert missing(body_of("", "<text:p><text:ruby><text:ruby-base>\u{6f22}</text:ruby-base><text:ruby-text>kan</text:ruby-text></text:ruby></text:p>")?, ["<w:rt><w:r><w:rPr>", "<w:t>kan</w:t>", "<w:rubyBase>", "<w:t>\u{6f22}</w:t>"]) == ""
+    let list = "<text:list-style style:name=\"L\"><text:list-level-style-number text:level=\"1\" style:num-format=\"1\"/><text:list-level-style-number text:level=\"2\" style:num-format=\"a\"/></text:list-style>"
+    let xml = body_of(list, "<text:numbered-paragraph text:list-id=\"q\" text:style-name=\"L\"><text:number>1.</text:number><text:p>One</text:p></text:numbered-paragraph><text:numbered-paragraph text:list-id=\"q\" text:level=\"2\" text:style-name=\"L\"><text:p><text:number>a)</text:number>Two</text:p></text:numbered-paragraph>")?
+    assert words(xml) == "One\nTwo"
+    assert missing(xml, ["<w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/>", "<w:ilvl w:val=\"1\"/><w:numId w:val=\"1\"/>"]) == ""
+}
+
+test "deleted lists and tables stay, and covered text is said to be gone" {
+    let taken = "<text:tracked-changes><text:changed-region text:id=\"a\"><text:deletion><office:change-info><dc:creator>Ada</dc:creator></office:change-info><text:list><text:list-item><text:p>one</text:p></text:list-item></text:list><table:table><table:table-row><table:table-cell><text:p>two</text:p></table:table-cell></table:table-row></table:table></text:deletion></text:changed-region></text:tracked-changes>"
+    let xml = body_of("", "$taken<text:change text:change-id=\"a\"/><text:p>Kept</text:p>")?
+    assert missing(xml, ["one</w:delText>", "two</w:delText>"]) == "" && words(xml).ends_with("Kept")
+    let table = "<table:table><table:table-row><table:table-cell table:number-columns-spanned=\"2\"><text:p>a</text:p></table:table-cell><table:covered-table-cell><text:p>b</text:p></table:covered-table-cell></table:table-row></table:table>"
+    assert read(zipped(parts_of("", table, ""), []))?.notes == ["Text in table cells that are hidden behind a joined cell is left out."]
+}

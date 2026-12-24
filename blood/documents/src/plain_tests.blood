@@ -1,0 +1,63 @@
+/// How Rust writes a document as Markdown, to compare what is read from files.
+namespace documents
+
+/// A document as Rust writes it: text without escapes, and without any looks. It shows that both read the same from a file.
+fn plain_markdown(docx: doc_files.Docx) -> str {
+    let blocks = docx.body_blocks()
+    let notes = NoteNumbers.of(blocks)
+    let out = ""
+    push_plain(mut out, blocks, notes)
+    push_notes(mut out, docx, notes, .Markdown)
+    let end = end_of(out)
+    if end + 1 == out.len() && out.ends_with("\n") { return out }
+    "${out[0..end]}\n"
+}
+
+priv const MARKS: str = "#######"
+
+priv fn push_plain(mut out: str, blocks: [doc_files.Block], notes: NoteNumbers) {
+    let is_in_list = false
+    let line = ""
+    for block in blocks {
+        if block.para() is .Some(p) {
+            line.clear()
+            push_shown(mut line, p, notes, .Markdown)
+            let text = trimmed_end(line)
+            if text.is_empty() { continue }
+            let is_item = p.label.is_some() && p.props.outline.is_none()
+            if is_in_list && !is_item { out.push("\n") }
+            is_in_list = is_item
+            if p.props.outline is .Some(level) {
+                if level < 6 {
+                    out.push(MARKS[0..level + 1])
+                    out.push(" ")
+                }
+            }
+            if p.label is .Some(label) {
+                if is_item { push_indent(mut out, p.props.num_level ?? 0) }
+                out.push(if label.is_bullet { "-" } else { label.text })
+                out.push(" ")
+            }
+            out.push(text)
+            out.push(if is_item { "\n" } else { "\n\n" })
+        } else if block.table() is .Some(t) {
+            if is_in_list { out.push("\n") }
+            is_in_list = false
+            for r in 0..t.rows.len() {
+                let row = t.rows[r]
+                out.push("| ")
+                for c in 0..row.cells.len() {
+                    if c > 0 { out.push(" | ") }
+                    push_cell(mut out, row.cells[c].blocks, notes, .Markdown)
+                }
+                out.push(" |\n")
+                if r == 0 {
+                    out.push("|")
+                    for _ in 0..std.num.max(row.cells.len(), 1) { out.push(" --- |") }
+                    out.push("\n")
+                }
+            }
+            out.push("\n")
+        }
+    }
+}

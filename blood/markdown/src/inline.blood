@@ -66,7 +66,7 @@ fn Reader.find_links(mut r: Reader, mut inline: Inline, text: str, first: u64, p
         match r.tree.nodes[node].kind {
             .MaybeHtml => r.find_html(mut inline, b, node),
             .MaybeCode => r.find_code(mut inline, node),
-            .MaybeOpen => {
+            .MaybeOpen => if !r.find_note_mark(text, node) {
                 r.tree.nodes[node].kind = .Text
                 inline.opens.push(Open { node, kind: .Link })
             },

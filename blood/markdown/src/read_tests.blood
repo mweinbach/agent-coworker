@@ -4,6 +4,25 @@ namespace markdown
 /// The events on one line, with `/` between them.
 priv fn short(text: str) -> str { description(text).trim().replace("\n", "/") }
 
+priv fn with_notes(text: str) -> str { described(read_with_notes(text)).trim().replace("\n", "/") }
+
+test "footnotes" {
+    assert with_notes("a[^1] b[^2]\n\n[^1]: one *two*\n") == "+p/\"a/mark 1/\" b[^2]/-p/+note 1/+p/\"one /+em/\"two/-em/-p/-note"
+    // Each ends the one before it, and a paragraph, list or table.
+    assert with_notes("[^a]\n[^a]: b\nc\n[^B]: d [^b]") == "+p/mark a/-p/+note a/+p/\"b/soft/\"c/-p/-note/+note B/+p/\"d /mark b/-p/-note"
+    assert with_notes("- x\n[^a]: b") == "+list/+item/\"x/-item/-list false/+note a/+p/\"b/-p/-note"
+    assert with_notes("a|b\n-|-\n[^a]: b").ends_with("-table/+note a/+p/\"b/-p/-note")
+    // What is indented belongs to it.
+    assert with_notes("[^a]: b\n\n    c\n\n    - d\n\ne") == "+note a/+p/\"b/-p/+p/\"c/-p/+list/+item/\"d/-item/-list false/-note/+p/\"e/-p"
+    assert with_notes("[^a]:\n    ```\n    b\n    ```\n") == "+note a/+fence /\"b\\n/-code/-note"
+    // These are none.
+    assert with_notes("> [^a]: b c") == "+quote/+p/\"[^a]: b c/-p/-quote"
+    assert with_notes("\\[^a] `[^a]`\n\n[^a]: b") == "+p/\"[^a] /`[^a]/-p/+note a/+p/\"b/-p/-note"
+    assert with_notes("[^a b]: c d") == "+p/\"[^a b]: c d/-p"
+    // Rust knows none of this.
+    assert short("a[^1]\n\n[^1]: one two") == "+p/\"a[^1]/-p/+p/\"[^1]: one two/-p"
+}
+
 test "events name places in one text" {
     let document = read("# A *b*\n\n- [x] c `d`\n")
     let texts: Vec<str> = []
@@ -86,4 +105,12 @@ test "names of characters" {
 test "labels are the same in any case of letters" {
     assert short("[ẞ]\n\n[SS]: /x") == "+p/+link Shortcut /x | /\"ẞ/-link/-p"
     assert short("[ΑΓΩ  a]\n\n[αγω\nA]: /x") == "+p/+link Shortcut /x | /\"ΑΓΩ  a/-link/-p"
+}
+
+test "code between dollar signs is marked as an equation" {
+    for (text, wanted) in [("a $$`x`$$ b", 1u64), ("$$``x``$$$$`y`$$", 2), ("\\$$`x`$$", 0), ("\\\\$$`x`$$", 1), ("$$ `x`$$", 0), ("$$`x`", 0), ("`x`$$", 0), ("| $$`x`$$ |\n|---|\n| `$$` |", 1)] {
+        let d = read_with_notes(text)
+        assert d.equations.len() == wanted
+        for at in d.equations { assert d.events[at] is .Code(_) }
+    }
 }

@@ -11,7 +11,7 @@ test "Markdown that became a document reads the same" {
 test "an email address is only marked where it was a link" {
     let text = "Ask ann@example.com, [Ann](mailto:ann@example.com), [ann@example.com](mailto:bob@example.com), <ann@example.com> or [**ann**@example.com](mailto:ann@example.com)."
     let read = to_text(document(text)?)?
-    assert read == "Ask ann@example.com, Ann, ann@example.com, <ann@example.com> or <ann@example.com>.\n"
+    assert read == "Ask ann@example.com, [Ann](mailto:ann@example.com), [ann@example.com](mailto:bob@example.com), <ann@example.com> or [**ann**@example.com](mailto:ann@example.com).\n"
     let docx = open(document("Ask <ann@example.com>")?)?.docx
     assert blocks(docx, .All, ReadOptions { formatting: true })?.contains("link mailto:ann@example.com: \"ann@example.com\"")
 }

@@ -1,0 +1,179 @@
+// What charts and diagrams say, for readers who can't see them.
+
+namespace documents
+
+/// Most series of a chart, points of a series, and texts of a diagram that are shown.
+priv const MAX_SERIES: u64 = 20
+priv const MAX_POINTS: u64 = 60
+priv const MAX_TEXTS: u64 = 200
+/// The largest part that is read for this.
+priv const MAX_PART: u64 = 1 << 24
+
+/// The charts and diagrams in an object, each as a text for brackets.
+fn graphic_texts(docx: doc_files.Docx, tree: u64, object: doc_files.Object) -> Vec<str> {
+    let out: Vec<str> = []
+    let x: view office_files.Xml = docx.package.trees[tree]
+    let owner = docx.part_of(tree)
+    for node in x.find_all(object.node, "c:chart") { if related_part(docx, owner, x.attr(node, "id")) is .Some(part) { out.push(chart_text(part)) } }
+    for node in named(x, object.node, "relIds") { if related_part(docx, owner, x.attr(node, "dm")) is .Some(part) { out.push(diagram_text(part)) } }
+    out
+}
+
+/// The elements below one with this name, whatever stands for their namespace.
+priv fn named(x: office_files.Xml, node: office_files.NodeId, name: str) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let at = x.next_inside(node, node)
+    while at is .Some(one) {
+        if x.is_element(one) && x.local(one) == name { out.push(one) }
+        at = x.next_inside(node, one)
+    }
+    out
+}
+
+/// The equation of an object that the old editor of Word or MathType made, as LaTeX.
+fn object_latex(docx: doc_files.Docx, tree: u64, node: office_files.NodeId) -> Option<str> {
+    let x: view office_files.Xml = docx.package.trees[tree]
+    let object = x.find(node, "o:OLEObject") ?? x.find(node, "OLEObject")?
+    if !(x.attr(object, "ProgID") ?? "").starts_with("Equation") { return .None }
+    let wanted = x.attr(object, "r:id") ?? x.attr(object, "id")?
+    let relation: Option<office_files.Relation> = docx.package.relation(docx.part_of(tree), wanted) catch { office_files.Error { .. } => .None }
+    let found = relation?
+    if found.path.is_empty() || found.is_external { return .None }
+    let bytes = docx.package.read(found.path) catch { office_files.Error { .. } => return .None }
+    let xml = doc_older.equation_of(bytes)?
+    let made = office_files.Xml.parse(xml, .Word) catch { office_files.Error { .. } => return .None }
+    let latex = drawing_math.read(made, made.root()).to_latex()
+    if latex.is_empty() { .None } else { .Some(latex.replace("\n", " ")) }
+}
+
+/// The tree of a part that a relation leads to.
+priv fn related_part(docx: doc_files.Docx, owner: str, id: Option<str>) -> Option<office_files.Xml> {
+    let .Some(wanted) = id else { return .None }
+    let relation: Option<office_files.Relation> = docx.package.relation(owner, wanted) catch { office_files.Error { .. } => .None }
+    let .Some(found) = relation else { return .None }
+    if found.path.is_empty() || found.is_external { return .None }
+    let name = found.path
+    let bytes = docx.package.read(name) catch { office_files.Error { .. } => return .None }
+    if bytes.len() > MAX_PART { return .None }
+    .Some(docx.package.read_xml(name) catch { office_files.Error { .. } => return .None })
+}
+
+/// The text of a title or a name: that of its runs, or what was read from cells.
+priv fn title_text(x: office_files.Xml, node: office_files.NodeId) -> str {
+    let out = ""
+    for paragraph in x.find_all(node, "a:p") {
+        let line = ""
+        for run in x.find_all(paragraph, "a:t") { line.push(x.text(run)) }
+        if !out.is_empty() && !line.is_empty() { out.push(" ") }
+        out.push(line)
+    }
+    if out.is_empty() { for value in x.find_all(node, "c:v") { out.push(x.text(value)) } }
+    clip(out, 300)
+}
+
+priv fn kind_of(x: office_files.Xml, plot: office_files.NodeId) -> str {
+    match x.local(plot) {
+        "barChart" | "bar3DChart" => if x.val(plot, "c:barDir") == .Some("bar") { "bar chart" } else { "column chart" }
+        "lineChart" | "line3DChart" => "line chart"
+        "pieChart" | "pie3DChart" | "ofPieChart" => "pie chart"
+        "doughnutChart" => "doughnut chart"
+        "areaChart" | "area3DChart" => "area chart"
+        "scatterChart" => "scatter chart"
+        "bubbleChart" => "bubble chart"
+        "radarChart" => "radar chart"
+        "stockChart" => "stock chart"
+        "surfaceChart" | "surface3DChart" => "surface chart"
+        _ => ""
+    }
+}
+
+/// The values of a series by their places, from the first of its elements that is there.
+priv fn points_in(x: office_files.Xml, series: office_files.NodeId, tags: [str]) -> std.BTreeMap<u64, str> {
+    let out: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let found: Option<office_files.NodeId> = .None
+    for tag in tags { if found.is_none() { found = x.child(series, tag) } }
+    let .Some(source) = found else { return out }
+    // Labels on several levels have the innermost ones first.
+    let level = x.find(source, "c:lvl") ?? source
+    for point in x.find_all(level, "c:pt") {
+        let at: Option<u64> = try std.num.parse_u64(x.attr(point, "idx") ?? "")
+        let .Some(value) = x.child(point, "c:v") else { continue }
+        if at is .Some(index) { out.insert(index, clip(x.text(value), 100)) }
+    }
+    out
+}
+
+/// A number with no more digits than people write. Files have them as `0.30000000000000004`.
+priv fn short_number(text: str) -> str {
+    let value: Option<f64> = try std.num.parse_f64(text)
+    let .Some(number) = value else { return "$text" }
+    if text.len() <= 12 || std.f64.abs(number) >= 1e12 || std.f64.abs(number) < 1e-6 { return "$text" }
+    let out = std.text.fmt_f64_fixed_ties_even(number, 6)
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && out.byte(end - 1) == '.' { end -= 1 }
+    "${out[0..end]}"
+}
+
+priv fn chart_text(x: office_files.Xml) -> str {
+    let parts: Vec<str> = []
+    let root = x.root()
+    let chart = x.find(root, "c:chart") ?? root
+    if x.child(chart, "c:title") is .Some(title) {
+        let text = title_text(x, title)
+        if !text.is_empty() { parts.push(text) }
+    }
+    let kinds: Vec<str> = []
+    let count: u64 = 0
+    let lines: Vec<str> = []
+    if x.child(chart, "c:plotArea") is .Some(area) {
+        for plot in x.elements(area) {
+            let kind = kind_of(x, plot)
+            if kind.is_empty() { continue }
+            if !kinds.contains(kind) { kinds.push(kind) }
+            for series in x.all(plot, "c:ser") {
+                count += 1
+                if count > MAX_SERIES { continue }
+                let name = if x.child(series, "c:tx") is .Some(title) { title_text(x, title) } else { "" }
+                let labels = points_in(x, series, ["c:cat", "c:xVal"])
+                let values = points_in(x, series, ["c:val", "c:yVal"])
+                let shown: Vec<str> = []
+                let left: u64 = 0
+                values.for_each { at, value =>
+                    if shown.len() == MAX_POINTS { left += 1 } else {
+                        let label = labels.get_cloned(at) ?? ""
+                        shown.push(if label.is_empty() { short_number(value) } else { "${short_number(label)} = ${short_number(value)}" })
+                    }
+                }
+                if left > 0 { shown.push("$left more") }
+                lines.push("${if name.is_empty() { "series $count" } else { name }}: ${std.text.join(shown, ", ")}")
+            }
+        }
+        for axis in x.elements(area) {
+            if x.child(axis, "c:title") is .Some(title) {
+                let text = title_text(x, title)
+                if !text.is_empty() && x.local(axis).ends_with("Ax") { kinds.push("axis \"$text\"") }
+            }
+        }
+    }
+    if !kinds.is_empty() { parts.push(std.text.join(kinds, ", ")) }
+    if count > MAX_SERIES { lines.push("${count - MAX_SERIES} more series") }
+    parts.append_move(lines)
+    std.text.join(parts, "; ")
+}
+
+/// The texts of a diagram in the order of its data.
+priv fn diagram_text(x: office_files.Xml) -> str {
+    let out: Vec<str> = []
+    for point in named(x, x.root(), "pt") {
+        let text = ""
+        for run in x.find_all(point, "a:t") { text.push(x.text(run)) }
+        if text.trim().is_empty() { continue }
+        if out.len() == MAX_TEXTS {
+            out.push("\u{2026}")
+            break
+        }
+        out.push(clip(text, 300))
+    }
+    std.text.join(out, "; ")
+}

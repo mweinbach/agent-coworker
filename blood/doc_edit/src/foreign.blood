@@ -12,6 +12,9 @@ priv struct Brought {
     new_styles: std.BTreeSet<str>,
     lists: std.BTreeMap<str, Option<str>>,
     definitions: std.BTreeMap<str, str>,
+    /// The lists of the other document by their numbers, once one is needed, and the last list that was brought over with its number.
+    theirs: std.BTreeMap<str, office_files.NodeId>,
+    last_list: Option<(office_files.NodeId, i64)>,
     queue: Vec<Pending>,
     /// Styles that list levels name.
     level_styles: Vec<office_files.NodeId>,
@@ -22,7 +25,7 @@ priv fn next_number(x: office_files.Xml, tag: str, attr: str) -> i64 { std.num.m
 
 /// Changes the styles and lists that new elements name to ones of this document. A style with the same name is the same style. Others are brought over with what they are based on.
 fn Editor.adopt(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>, from: doc_files.Docx) fails { Error } {
-    let b = Brought { styles: std.BTreeMap.new(), new_styles: std.BTreeSet.new(), lists: std.BTreeMap.new(), definitions: std.BTreeMap.new(), queue: [], level_styles: [] }
+    let b = Brought { styles: std.BTreeMap.new(), new_styles: std.BTreeSet.new(), lists: std.BTreeMap.new(), definitions: std.BTreeMap.new(), theirs: std.BTreeMap.new(), last_list: .None, queue: [], level_styles: [] }
     for node in nodes { b.queue.push(Pending { tree, node }) }
     e.detach_ties(tree, nodes)
     let is_new = false
@@ -160,7 +163,13 @@ priv fn Editor.adopt_list(mut e: Editor, id: str, from: doc_files.Docx, mut b: B
     b.lists.insert("$id", .None)
     let .Some(theirs) = from.related("numbering") else { return .None }
     let source: view office_files.Xml = from.package.trees[theirs]
-    let .Some(list) = entry_with(source, "num", "numId", id) else { return .None }
+    if b.theirs.is_empty() {
+        for node in source.all(source.root(), "num") {
+            let number = source.attr(node, "numId") ?? ""
+            if !b.theirs.contains(number) { b.theirs.insert(number, node) }
+        }
+    }
+    let .Some(list) = b.theirs.get_cloned(id) else { return .None }
     let definition = source.val(list, "abstractNumId") ?? ""
     let .Some(node) = entry_with(source, "abstractNum", "abstractNumId", definition) else { return .None }
     // A list style keeps its levels in a definition of its own.
@@ -181,9 +190,19 @@ priv fn Editor.adopt_list(mut e: Editor, id: str, from: doc_files.Docx, mut b: B
         b.queue.push(Pending { tree, node: copy })
         b.definitions.insert(definition.clone(), own.clone())
     }
-    let new = "${next_number(e.xml(tree), "num", "numId")}"
     let copy = copy_from(mut e.docx.package.trees[tree], source, list)?
-    put_list_copy(mut e.docx.package.trees[tree], copy, new, own)
+    let number: i64 = 0
+    if b.last_list is .Some(last) {
+        number = last.1 + 1
+        point_list_copy(mut e.docx.package.trees[tree], copy, "$number", own)
+        e.docx.package.trees[tree].insert_after(last.0, copy)
+    } else {
+        number = next_number(e.xml(tree), "num", "numId")
+        point_list_copy(mut e.docx.package.trees[tree], copy, "$number", own)
+        put_list(mut e.docx.package.trees[tree], copy)
+    }
+    b.last_list = .Some((copy, number))
+    let new = "$number"
     b.queue.push(Pending { tree, node: copy })
     b.lists.insert("$id", .Some(new.clone()))
     .Some(new)
@@ -196,10 +215,9 @@ priv fn put_definition_copy(mut x: office_files.Xml, copy: office_files.NodeId, 
     put_definition(mut x, copy)
 }
 
-priv fn put_list_copy(mut x: office_files.Xml, copy: office_files.NodeId, id: str, definition: str) {
+priv fn point_list_copy(mut x: office_files.Xml, copy: office_files.NodeId, id: str, definition: str) {
     x.set_attr(copy, "w:numId", id)
     if x.child(copy, "abstractNumId") is .Some(link) { x.set_attr(link, "w:val", definition) }
-    put_list(mut x, copy)
 }
 
 /// Copies a part of another document that a drawing or object needs. Gives its name here.

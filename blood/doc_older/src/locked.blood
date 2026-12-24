@@ -1,0 +1,74 @@
+/// Which styles the author of a .doc file locked. Rust doesn't read any of it.
+namespace doc_older
+
+/// The names of the built-in styles after those of [[BUILT_IN]], in the order of their numbers.
+priv const LATER_BUILT_IN: [str; 29] = [
+    "E-mail Signature;HTML Top of Form;HTML Bottom of Form;Normal (Web);HTML Acronym;HTML Address;HTML Cite;HTML Code;",
+    "HTML Definition;HTML Keyboard;HTML Preformatted;HTML Sample;HTML Typewriter;HTML Variable;Normal Table;",
+    "annotation subject;No List;Outline List 1;Outline List 2;Outline List 3;Table Simple 1;Table Simple 2;Table Simple 3;",
+    "Table Classic 1;Table Classic 2;Table Classic 3;Table Classic 4;Table Colorful 1;Table Colorful 2;Table Colorful 3;",
+    "Table Columns 1;Table Columns 2;Table Columns 3;Table Columns 4;Table Columns 5;Table Grid 1;Table Grid 2;Table Grid 3;",
+    "Table Grid 4;Table Grid 5;Table Grid 6;Table Grid 7;Table Grid 8;Table List 1;Table List 2;Table List 3;Table List 4;",
+    "Table List 5;Table List 6;Table List 7;Table List 8;Table 3D effects 1;Table 3D effects 2;Table 3D effects 3;",
+    "Table Contemporary;Table Elegant;Table Professional;Table Subtle 1;Table Subtle 2;Table Web 1;Table Web 2;Table Web 3;",
+    "Balloon Text;Table Grid;Table Theme;Placeholder Text;No Spacing;Light Shading;Light List;Light Grid;Medium Shading 1;",
+    "Medium Shading 2;Medium List 1;Medium List 2;Medium Grid 1;Medium Grid 2;Medium Grid 3;Dark List;Colorful Shading;",
+    "Colorful List;Colorful Grid;Light Shading Accent 1;Light List Accent 1;Light Grid Accent 1;Medium Shading 1 Accent 1;",
+    "Medium Shading 2 Accent 1;Medium List 1 Accent 1;Revision;List Paragraph;Quote;Intense Quote;Medium List 2 Accent 1;",
+    "Medium Grid 1 Accent 1;Medium Grid 2 Accent 1;Medium Grid 3 Accent 1;Dark List Accent 1;Colorful Shading Accent 1;",
+    "Colorful List Accent 1;Colorful Grid Accent 1;Light Shading Accent 2;Light List Accent 2;Light Grid Accent 2;",
+    "Medium Shading 1 Accent 2;Medium Shading 2 Accent 2;Medium List 1 Accent 2;Medium List 2 Accent 2;Medium Grid 1 Accent 2;",
+    "Medium Grid 2 Accent 2;Medium Grid 3 Accent 2;Dark List Accent 2;Colorful Shading Accent 2;Colorful List Accent 2;",
+    "Colorful Grid Accent 2;Light Shading Accent 3;Light List Accent 3;Light Grid Accent 3;Medium Shading 1 Accent 3;",
+    "Medium Shading 2 Accent 3;Medium List 1 Accent 3;Medium List 2 Accent 3;Medium Grid 1 Accent 3;Medium Grid 2 Accent 3;",
+    "Medium Grid 3 Accent 3;Dark List Accent 3;Colorful Shading Accent 3;Colorful List Accent 3;Colorful Grid Accent 3;",
+    "Light Shading Accent 4;Light List Accent 4;Light Grid Accent 4;Medium Shading 1 Accent 4;Medium Shading 2 Accent 4;",
+    "Medium List 1 Accent 4;Medium List 2 Accent 4;Medium Grid 1 Accent 4;Medium Grid 2 Accent 4;Medium Grid 3 Accent 4;",
+    "Dark List Accent 4;Colorful Shading Accent 4;Colorful List Accent 4;Colorful Grid Accent 4;Light Shading Accent 5;",
+    "Light List Accent 5;Light Grid Accent 5;Medium Shading 1 Accent 5;Medium Shading 2 Accent 5;Medium List 1 Accent 5;",
+    "Medium List 2 Accent 5;Medium Grid 1 Accent 5;Medium Grid 2 Accent 5;Medium Grid 3 Accent 5;Dark List Accent 5;",
+    "Colorful Shading Accent 5;Colorful List Accent 5;Colorful Grid Accent 5;Light Shading Accent 6;Light List Accent 6;",
+    "Light Grid Accent 6;Medium Shading 1 Accent 6;Medium Shading 2 Accent 6;Medium List 1 Accent 6;Medium List 2 Accent 6;",
+    "Medium Grid 1 Accent 6;Medium Grid 2 Accent 6;Medium Grid 3 Accent 6;Dark List Accent 6;Colorful Shading Accent 6;",
+    "Colorful List Accent 6;Colorful Grid Accent 6;Subtle Emphasis;Intense Emphasis;Subtle Reference;Intense Reference;",
+    "Book Title;Bibliography;TOC Heading;",
+]
+/// Built-in styles that are looked at.
+priv const MAX_LATENT: u64 = 1000
+
+/// The name of a built-in style, which is the same in every language.
+fn built_in_name(number: u64) -> Option<str> {
+    if number < BUILT_IN.len { return .Some("${BUILT_IN[number]}") }
+    let left = number - BUILT_IN.len
+    for line in LATER_BUILT_IN {
+        for name in line.split(";") {
+            if name.is_empty() { continue }
+            if left == 0 { return .Some(name.clone()) }
+            left -= 1
+        }
+    }
+    .None
+}
+
+/// Which built-in styles are locked, also those that the document doesn't have yet. None if there are none.
+fn read_latent(file: File) -> Option<doc_files.wml.LatentStyles> {
+    if file.is_old { return .None }
+    let data = file.table(STYLES)
+    let info = part(data, 2, u16_at(data, 0) ?? 0)
+    if u16_at(info, 20) != .Some(4) { return .None }
+    let count = std.num.min(u16_at(info, 6) ?? 0, MAX_LATENT)
+    let locked: Vec<bool> = []
+    let sum: u64 = 0
+    for i in 0..count {
+        let .Some(flags) = u16_at(info, 22 + i * 4) else { break }
+        locked.push(flags & 1 != 0)
+        sum += flags & 1
+    }
+    if sum == 0 { return .None }
+    // What most of them are, so that the list of the others is short.
+    let out = doc_files.wml.LatentStyles { are_locked: sum * 2 > locked.len(), count: locked.len() }
+    for i in 0..locked.len() {
+        if locked[i] != out.are_locked { if built_in_name(i) is .Some(name) { out.others.push(name) } }
+    }
+    .Some(out)
+}

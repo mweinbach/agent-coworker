@@ -1,0 +1,103 @@
+/// Places in a restricted document that some people may change all the same, and styles that are locked.
+namespace doc_rtf
+
+/// Digits that say who may change a place, and which one it is.
+priv const PLACE_DIGITS: u64 = 16
+priv const LATENT: str = "\\latentstyles"
+/// Styles that are built into Word.
+priv const MAX_LATENT: u64 = 1000
+
+/// What stands in a group that begins or ends such a place.
+@derive(Copy, Eq, Show)
+struct PlaceMark { who: i64, id: u64 }
+
+/// Bytes that are written as digits, up to the end of the group. None if there are other signs among them.
+fn read_digits(text: [u8], most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for b in text {
+        if b == '}' { break }
+        if b is ' ' | '\r' | '\n' | '\t' { continue }
+        let digit = hex_digit(b)?
+        if high is .Some(first) {
+            if out.len() >= most { return .None }
+            out.push(first << 4 | digit)
+            high = .None
+        } else { high = .Some(digit) }
+    }
+    if high.is_some() { .None } else { .Some(out) }
+}
+
+/// The editor in two bytes, two that say that it is about reading and writing, and the number of the place in four.
+fn place_mark(text: [u8]) -> Option<PlaceMark> {
+    let data = read_digits(text, PLACE_DIGITS / 2)?
+    if data.len() != PLACE_DIGITS / 2 { return .None }
+    let who = std.bytes.load_u16_le(data, 0).to_i64()
+    .Some(PlaceMark { who: if who >= 0x8000 { who - 0x10000 } else { who }, id: std.bytes.load_u32_le(data, 4).to_u64() })
+}
+
+fn Reader.begin_exception(mut r: Reader, words: str) {
+    let .Some(mark) = place_mark(std.bytes.of_str(words)) else { return }
+    let .Some(editor) = doc_older.editor_of(mark.who, r.people) else { return }
+    if r.open_exceptions.contains(mark.id) { return }
+    let top = r.top()
+    if r.exceptions.begin(mut r.stories[top].story, editor, .None) is .Some(id) { r.open_exceptions.insert(mark.id, id) }
+}
+
+fn Reader.end_exception(mut r: Reader, words: str) {
+    let .Some(mark) = place_mark(std.bytes.of_str(words)) else { return }
+    let .Some(id) = r.open_exceptions.remove(mark.id) else { return }
+    let top = r.top()
+    r.exceptions.end(mut r.stories[top].story, id)
+}
+
+/// Which built-in styles are locked, also those that the document doesn't have yet. None if there are none.
+fn read_latent(bytes: [u8]) -> Option<doc_files.wml.LatentStyles> {
+    let at = std.bytes.find(bytes, 0, bytes.len, std.bytes.of_str(LATENT))
+    if at >= bytes.len { return .None }
+    let tokens = Tokens { at: at + LATENT.len() }
+    let out = doc_files.wml.LatentStyles { are_locked: false, count: 0 }
+    let depth: u64 = 1
+    let name = ""
+    // What the style before the next semicolon says about itself.
+    let own: Option<bool> = .None
+    // Before Word 2007, all in the list are exceptions. Since then, styles are there for other reasons too, and say what they are.
+    let is_newer = false
+    let is_list = false
+    let any = false
+    loop {
+        match tokens.next(bytes) {
+            .End => break
+            .Open => depth += 1
+            .Close => {
+                depth -= 1
+                if depth == 0 { break }
+                if depth == 1 { is_list = false }
+            }
+            .Word => match tokens.word {
+                "lsdlockedexcept" => is_list = true
+                "lsdstimax" => out.count = std.num.clamp(tokens.value ?? 0, 0, MAX_LATENT.to_i64()).to_u64()
+                "lsdlockeddef" => out.are_locked = tokens.value != .Some(0)
+                "lsdlocked" => own = .Some(tokens.value != .Some(0))
+                "lsdsemihiddendef" | "lsdqformatdef" | "lsdprioritydef" => is_newer = true
+                _ => {}
+            }
+            .Text => if is_list {
+                for b in bytes[tokens.from..tokens.to] {
+                    if b != ';' {
+                        if b >= ' ' && b < 0x7f && name.len() < 200 { name.push(std.text.from_scalar(b.to_u32())) }
+                        continue
+                    }
+                    let is_locked = own ?? if is_newer { out.are_locked } else { !out.are_locked }
+                    let style = trimmed(name).to_owned()
+                    any = any || is_locked
+                    if is_locked != out.are_locked && !style.is_empty() && out.others.len() < MAX_LATENT { out.others.push(style) }
+                    name.clear()
+                    own = .None
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.are_locked || any { .Some(out) } else { .None }
+}

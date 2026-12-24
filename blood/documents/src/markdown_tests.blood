@@ -1,0 +1,243 @@
+/// Documents as Markdown, and Markdown as documents.
+namespace documents
+
+/// Markdown as it reads once it was a document.
+fn again(text: str) -> str fails { Error, doc_edit.Error } { to_text(document(text)?)? }
+
+test "everything that Markdown can say comes back" {
+    let out = ""
+    for text in [
+        "# One\n\nText with **bold**, *italic*, ***both***, ~~gone~~, `code`, <u>under</u>, H<sub>2</sub>O, x<sup>2</sup> and <mark>marked</mark>.\n\n## Two\n\n# Three\n",
+        "A line\\\nand one more\n\nin**side** of w*or*d and **b**.\n",
+        "1. one\n2. two\n   - inner\n     1. deep\n     2. deeper\n   - inner\n3. three\n\nText\n\n4. four\n",
+        "- a\n\n  5. x\n  6. y\n- b\n  - c\n    - d\n- e\n",
+        "3. three\n4. four\n\n1) one\n2) two\n",
+        "- [ ] to do\n- [x] done\n",
+        "1. a\n2.\n3. c\n",
+        "1. a\n\n   more of a\n\n   ```\n   code\n     of a\n   ```\n\n   > said in a\n\n2. b\n",
+        "> quoted *text*\n>\n> > deeper\n>\n> - in it\n> - too\n>\n>   more\n\nout\n",
+        "````\ncode with ``` in it\n\n  and *more*\n````\n\ntext\n",
+        "| a | b | c |\n| --- | :---: | ---: |\n| 1 \\| 2 | **x**<br>y | `p\\|q` |\n|  |  | [l](https://example.com) |\n",
+        "[a \\[b\\] c](https://example.com/?a=1&b=2) and <https://example.com/x> and <ann@example.com> and [Ann](mailto:ann@example.com)\n",
+        "Text[^1] and more[^e1].\n\n[^1]: The *first*.\n\n    And more.\n\n[^e1]: At the end\n",
+        "before\n\n---\n\nafter\n\n<!-- page break -->\n\nnext\n",
+        "\\# no heading\n\n\\- no list\n\n1\\. no number\n\n\\> no quote\n\n\\*stars\\* and \\`ticks\\` and \\<b> and \\&amp; and snake_case and 2 * 3 < 4 & a \\\\\\ b\n",
+        "&#9;a tab and\ttabs, and   spaces\n",
+    ] {
+        let read = again(text)?
+        if read != text { out.push("$text==== became\n$read====\n") }
+    }
+    assert out == ""
+}
+
+/// Numbers that look random, the same in each run.
+@derive(Copy)
+struct Rolls { state: u64 }
+
+fn Rolls.below(mut r: Rolls, most: u64) -> u64 {
+    r.state = r.state ^ (r.state << 13 & std.u64.MAX)
+    r.state = r.state ^ r.state >> 7
+    r.state = r.state ^ (r.state << 17 & std.u64.MAX)
+    (r.state >> 11) % most
+}
+
+/// Equations as they are written.
+priv const EQUATIONS: [str; 6] = ["x", "\\frac{a_1}{b^2}", "\\sum_{i=0}^n x_i", "\\left|x*y*z\\right|", "\\begin{matrix}1 & 0 \\\\ 0 & 1\\end{matrix}", "f(x)=\\sqrt{2}<3"]
+
+/// Text with much that Markdown could take for something else.
+priv fn Rolls.text(mut r: Rolls) -> str {
+    let pieces = [
+        "word", "a", " ", " ", " ", "*", "**", "_", "__", "`", "``", "~~", "~", "[", "]", "(", ")", "<", ">", "&", "&amp;", "&#65;", "!", "\\", "#", "##", "-", "--", "---", "+", "=", "===", "1.", "23)", "|", ":", "http://x.y",
+        "<b>", "</i>", "<br>", "<!-- c -->", "[^1]", "[ ] ", "[x](y)", "[a]: b", "\t", "\u{a0}", "\u{e9}", "\u{65e5}\u{672c}", "\u{1f600}", "\u{201c}", ".", ",", "$$", "snake_case", "C:\\dir", "\"", "'", "/", "{", "}", "ann@example.com", "&nbsp;", "    ", "> ", "- ", "# ",
+    ]
+    let out = ""
+    for _ in 0..r.below(6) + 1 { out.push(pieces[r.below(pieces.len())]) }
+    out
+}
+
+priv fn Rolls.atoms(mut r: Rolls, spot: Spot) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    for _ in 0..r.below(5) + 1 {
+        let kind = r.below(12)
+        let looks: u32 = 0
+        if r.below(2) == 0 { looks = [BOLD, ITALIC, STRUCK, BOLD | ITALIC, UNDERLINED, RAISED, MARKED | ITALIC, BOLD | STRUCK | ITALIC, LOWERED][r.below(9)] }
+        let link = if r.below(6) == 0 { ["https://example.com/a_b(c)?x=1&y=2", "https://example.com/a b", "mailto:ann@example.com", "#place", "https://x.y/&amp;<z>)("][r.below(5)].clone() } else { "" }
+        if kind == 0 { out.push(Atom { kind: .Break, text: "" }) } else if kind == 1 { out.push(Atom { kind: .Mark, text: "[^2]" }) } else if kind == 2 { out.push(Atom.comment(r.text())) }
+        else if kind == 4 { out.push(Atom { kind: .Math, text: EQUATIONS[r.below(EQUATIONS.len())].clone() }) }
+        else if kind == 3 { push_atom(mut out, Atom { kind: .Code, text: r.text().replace("\n", " "), looks: looks & 7, link }) }
+        else { push_atom(mut out, Atom { kind: .Text, text: if r.below(12) == 0 && !link.is_empty() { link.replace("mailto:", "") } else { r.text() }, looks, link }) }
+    }
+    if spot != .Paragraph { trim_first(mut out) }
+    let made = settled_atoms(out)
+    while !made.is_empty() && made[0].kind == .Comment { made = made.slice(1, made.len()) }
+    made
+}
+
+test "any text with any look reads the same again" {
+    let out = ""
+    let r = Rolls { state: 88172645463325252 }
+    for i in 0..30000 {
+        let spot: Spot = [Spot.Paragraph, .Heading, .Cell][i % 3]
+        let atoms = r.atoms(spot)
+        if is_faithful(atoms, spot) { continue }
+        out.push("$spot $atoms\n  as ${write_atoms(atoms, spot)}\n")
+        if out.len() > 3000 { break }
+    }
+    assert out == ""
+}
+
+/// The first lines that are not the same.
+priv fn first_apart(left: str, right: str) -> str {
+    let (a, b) = (left.split("\n"), right.split("\n"))
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    let from = if i > 1 { i - 1 } else { 0 }
+    "${std.text.join(a.slice(from, std.num.min(i + 3, a.len())), "\n")}\n---- and\n${std.text.join(b.slice(from, std.num.min(i + 3, b.len())), "\n")}\n----"
+}
+
+/// What a text says as Markdown reads it: its blocks and texts, however they were written.
+priv fn said_in(text: str) -> str {
+    let d = markdown.read(text)
+    let out = ""
+    for event in d.events {
+        match event {
+            .Start(tag) => match tag {
+                .Paragraph => push_edge(mut out)
+                .Heading(level) => push_mark(mut out, "heading $level")
+                .BlockQuote => push_mark(mut out, "quote")
+                .IndentedCode | .FencedCode(_) => push_mark(mut out, "code")
+                .List(start) => push_mark(mut out, if start is .Some(number) { "list from $number" } else { "list" })
+                .Item => push_mark(mut out, "item")
+                .Table(_) => push_mark(mut out, "table")
+                .TableRow => push_mark(mut out, "row")
+                .TableCell => out.push("|")
+                _ => {}
+            }
+            .End(tag) => match tag {
+                .Paragraph => push_edge(mut out)
+                .Heading(_) | .BlockQuote | .CodeBlock | .List(_) | .Item | .Table => push_mark(mut out, "end")
+                _ => {}
+            }
+            .Text(span) | .Code(span) => out.push(d.text_of(span))
+            .InlineHtml(span) => if d.text_of(span) == "<br>" { out.push("\\") }
+            .HardBreak => out.push("\\")
+            .SoftBreak => out.push(" ")
+            .Rule => push_mark(mut out, "line")
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn push_edge(mut out: str) { if !out.is_empty() && !out.ends_with("\n") { out.push("\n") } }
+
+priv fn push_mark(mut out: str, what: str) {
+    push_edge(mut out)
+    out.push("($what)\n")
+}
+
+/// A document without the ids of its blocks.
+priv fn listed(docx: doc_files.Docx) -> str fails { Error } {
+    let out = ""
+    for line in blocks(docx, .All, ReadOptions { formatting: true, limit: 1000000 })?.split("\n") {
+        let start = line.find("[") catch { NotFound => line.len() }
+        let end = line.find("]") catch { NotFound => line.len() }
+        out.push(if start < 8 && end > start && end < line.len() { "${line[end..line.len()]}" } else { "$line" })
+        out.push("\n")
+    }
+    out
+}
+
+/// Text without comments and notes, which these documents have none of. `hidden` are looks that can't be seen where it goes.
+priv fn Rolls.words(mut r: Rolls, spot: Spot, hidden: u32) -> str {
+    loop {
+        let atoms: Vec<Atom> = []
+        for atom in r.atoms(spot) { if !(atom.kind is .Comment | .Mark) { push_atom(mut atoms, Atom { kind: atom.kind, text: atom.text.clone(), looks: atom.looks & ~(if atom.link.is_empty() { hidden } else { hidden | UNDERLINED }), link: atom.link.clone() }) } }
+        if spot != .Paragraph { trim_first(mut atoms) }
+        let made = settled_atoms(atoms)
+        if !made.is_empty() { return write_atoms(made, spot) }
+    }
+}
+
+priv fn put_in(mut out: str, text: str, first: str, rest: str) {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let front = if i == 0 { first } else { rest }
+        out.push(if lines[i].is_empty() { "${trimmed_end(front)}" } else { "$front${lines[i]}" })
+        out.push("\n")
+    }
+}
+
+/// Some blocks, with an empty line between them. They are in one of the kind `around`.
+priv fn Rolls.blocks(mut r: Rolls, depth: u64, around: u64) -> str {
+    let out = ""
+    let last: u64 = 99
+    for i in 0..r.below(3) + 1 + (if depth == 0 { r.below(5) } else { 0 }) {
+        let kind = r.below(if depth == 0 { 12 } else if depth < 4 { 8 } else { 4 })
+        if i > 0 { out.push("\n") }
+        // Lists and quotes that follow each other are one. So is code, in Word.
+        if kind == last && kind > 3 { kind = 0 }
+        // A quote in a quote starts where the text of a list in the first quote does, and where a quote in an inner list does.
+        // Word can't tell these apart, and nobody who looks at the page can.
+        if kind == 6 && around == 6 && (i == 0 || last is 4 | 5) { kind = 0 }
+        last = kind
+        match kind {
+            4 | 5 => {
+                let number = r.below(20)
+                for k in 0..r.below(4) + 1 {
+                    let mark = if kind == 4 { "-" } else { "${number + k}." }
+                    let inside = std.text.repeat(" ", mark.len() + 1)
+                    match r.below(8) {
+                        0 => out.push("$mark\n")
+                        1 => out.push("$mark [${if r.below(2) == 0 { " " } else { "x" }}] ${r.plain()}\n")
+                        2 | 3 => put_in(mut out, trimmed_end("${r.words(.Paragraph, 0)}\n\n${r.blocks(depth + 1, around)}"), "$mark ", inside)
+                        _ => put_in(mut out, r.words(.Paragraph, 0), "$mark ", inside)
+                    }
+                }
+            }
+            6 => put_in(mut out, trimmed_end(r.blocks(depth + 1, 6)), "> ", "> ")
+            7 => put_in(mut out, fenced("${r.plain()}\n\n  ${r.text()}`", ""), "", "")
+            8 => {
+                let level = r.below(6) + 1
+                out.push("${std.text.repeat("#", level)} ${r.words(.Heading, if level > 4 { BOLD | ITALIC } else { BOLD })}\n")
+            }
+            9 => {
+                let columns = r.below(4) + 1
+                for row in 0..r.below(4) + 1 {
+                    out.push("|")
+                    for _ in 0..columns { out.push(if r.below(5) == 0 { "  |" } else { " ${r.words(.Cell, if row == 0 { BOLD } else { 0 })} |" }) }
+                    out.push("\n")
+                    if row > 0 { continue }
+                    out.push("|")
+                    for _ in 0..columns { out.push([" --- |", " :---: |", " ---: |"][r.below(3)]) }
+                    out.push("\n")
+                }
+            }
+            10 => if r.below(2) == 0 { out.push("---\n") } else { put_in(mut out, fenced(EQUATIONS[r.below(EQUATIONS.len())], "math"), "", "") }
+            11 => out.push("<!-- page break -->\n")
+            _ => put_in(mut out, r.words(.Paragraph, 0), "", "")
+        }
+    }
+    out
+}
+
+priv fn Rolls.plain(mut r: Rolls) -> str {
+    let words = ["one", "two words", "3", "four, five", "six."]
+    words[r.below(5)].clone()
+}
+
+test "whole documents survive the way to Word and back" {
+    let out = ""
+    let r = Rolls { state: 987654321987 }
+    for i in 0..500 {
+        let text = r.blocks(0, 0)
+        let first = open(document(text)?)?.docx
+        let read = to_markdown(first)
+        let second = open(document(read)?)?.docx
+        if said_in(text) != said_in(read) { out.push("$i: said\n${first_apart(said_in(text), said_in(read))}\n$text====\n") }
+        else if to_markdown(second) != read { out.push("$i: twice\n${first_apart(read, to_markdown(second))}\n$text====\n") }
+        else if listed(first)? != listed(second)? { out.push("$i: looks\n${first_apart(listed(first)?, listed(second)?)}\n$text====\n") }
+        if out.len() > 3000 { break }
+    }
+    assert out == ""
+}

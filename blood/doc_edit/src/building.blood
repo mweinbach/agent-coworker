@@ -62,7 +62,7 @@ fn Editor.section_at(e: Editor, at: doc_files.At, sections: Vec<doc_files.Sectio
     open
 }
 
-priv fn Editor.new_block(mut e: Editor, tree: u64, text: str) -> office_files.NodeId fails { Error } { fragment(mut e.docx.package.trees[tree], text)? }
+fn Editor.new_block(mut e: Editor, tree: u64, text: str) -> office_files.NodeId fails { Error } { fragment(mut e.docx.package.trees[tree], text)? }
 
 /// Whether the next block on one side is a table. Marks that stand between blocks don't part them.
 fn is_table_beside(x: office_files.Xml, node: office_files.NodeId, side: Side) -> bool {
@@ -109,7 +109,8 @@ fn Editor.fill(mut e: Editor, at: doc_files.At, runs: Vec<Run>) fails { Error } 
 priv fn Editor.append_runs(mut e: Editor, at: doc_files.At, base: Option<office_files.NodeId>, runs: Vec<Run>) fails { Error } {
     for run in runs {
         if run.text.is_empty() { continue }
-        let node = e.new_run(at.tree, Base { node: base }, run)?
+        // The mark of a note takes the place of this text, see [[Editor.put_notes]].
+        let node = e.new_run(at.tree, Base { node: base }, if is_note_mark(run) { Run { text: "[^${run.text}]" } } else { run })?
         e.docx.package.trees[at.tree].append(at.node, node)
     }
 }
@@ -131,28 +132,70 @@ priv fn needs_room(specs: Vec<BlockSpec>) -> bool {
     false
 }
 
-/// The lists that new blocks made.
-priv struct NewLists {
-    /// The numbers of those that go on, see [[ListPart]].
+/// The part with the lists, as new ones go into it. What is asked once is known for all of them, as there can be thousands.
+struct NumberPart {
+    tree: u64
+    /// The last `w:num` that was made, and its number.
+    last: office_files.NodeId
+    id: i64
+    /// The definition that all new numbered lists have.
+    definition: str
+}
+
+/// A note of Markdown: which of the specs say it, and how often its mark is in the text.
+struct NewNote { label: str, from: u64, to: u64, uses: u64 = 0 }
+
+/// What new blocks made besides them.
+struct NewLists {
+    /// The numbers of lists that go on, see [[ListPart]].
     parts: Map<u64, i64>
     is_any: bool = false
+    bullets: Option<i64> = .None
+    numbers: Option<NumberPart> = .None
+    notes: Vec<NewNote> = []
+    /// The places in `notes` by their labels in lower case.
+    labels: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The next ids of footnotes and endnotes, once they are known.
+    next_foot: Option<i64> = .None
+    next_end: Option<i64> = .None
+    /// The parts that got notes.
+    note_parts: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// How many blocks were made again for notes whose mark is there more than once.
+    copies: u64 = 0
 }
+
+/// The most blocks that are made again for notes whose mark is in the text more than once.
+priv const MAX_COPIES: u64 = 10_000
 
 /// Makes blocks for a place. They aren't in the document yet.
 fn Editor.build_all(mut e: Editor, at: doc_files.At, specs: Vec<BlockSpec>) -> Built fails { Error } {
     let out = Built { nodes: [], later: [] }
     let room = if needs_room(specs) { e.room(at) } else { 0.0 }
     let lists = NewLists { parts: Map.new() }
-    for i in 0..specs.len() {
+    lists.find_notes(specs)
+    let note: u64 = 0
+    let i: u64 = 0
+    while i < specs.len() {
+        // What notes say goes to them, or to the end if nothing leads there.
+        if note < lists.notes.len() && lists.notes[note].from == i {
+            i = lists.notes[note].to + 1
+            note += 1
+            continue
+        }
         if specs[i] is .SectionBreak(_) || specs[i] is .TableOfContents(_) { out.later.push(Later { block: out.nodes.len(), spec: i }) }
+        let count = out.nodes.len()
         e.build(mut out.nodes, mut lists, at.tree, room, specs[i])?
+        if !lists.notes.is_empty() { e.put_notes(at.tree, mut lists, specs, i, out.nodes.slice(count, out.nodes.len()))? }
+        i += 1
     }
+    e.build_lone_notes(mut out.nodes, mut lists, at.tree, room, specs)?
+    for part in lists.note_parts.to_vec_cloned() { e.docx.name_new_paragraphs(part) }
     // Once for all of them, as there can be thousands.
     if lists.is_any { e.docx.refresh_formats() }
     out
 }
 
-priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists: NewLists, tree: u64, room: f64, spec: BlockSpec) fails { Error } {
+fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists: NewLists, tree: u64, room: f64, spec: BlockSpec) fails { Error } {
     match spec {
         .Paragraph(s) => {
             let style = if s.style is .Some(name) { name.clone() } else { s.format.style.clone() ?? "" }
@@ -165,14 +208,17 @@ priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists
             out.push(e.new_paragraph(tree, "Heading ${s.level}", s.runs)?)
         }
         .List(s) => {
-            let id = e.list_for(mut lists, s)?
+            let traits = ListTraits.of(s.part ?? ListPart { list: 0 })
+            let id = if traits.text > 0 { 0 } else { e.list_for(mut lists, s)? }
+            let style = if traits.heading > 0 { "Heading ${traits.heading}" } else if traits.quotes > 0 { "Quote" } else { "" }
             for item in s.items {
-                let node = e.new_paragraph(tree, "", item.runs)?
-                e.set_number(doc_files.At { tree, node }, .Some(id), item.level)?
-                if item.goes_on {
+                let node = e.new_paragraph(tree, style, if style == "Quote" { e.quote_runs(item.runs) } else { item.runs.clone() })?
+                if traits.text == 0 { e.set_number(doc_files.At { tree, node }, .Some(id), item.level)? }
+                let left = (if traits.text == 1 { 0 } else { list_indent(item.level) }) + traits.quotes * (QUOTE_INDENT * 20.0).to_u64()
+                if traits.text > 0 { e.put_in_props(tree, node, "<w:ind w:left=\"$left\"/>")? } else if item.goes_on {
                     e.put_in_props(tree, node, "<w:numPr><w:numId w:val=\"0\"/></w:numPr>")?
-                    e.put_in_props(tree, node, "<w:ind w:left=\"${list_indent(item.level)}\"/>")?
-                }
+                    e.put_in_props(tree, node, "<w:ind w:left=\"$left\"/>")?
+                } else if traits.quotes > 0 { e.put_in_props(tree, node, "<w:ind w:left=\"$left\" w:hanging=\"360\"/>")? }
                 out.push(node)
             }
         }
@@ -200,7 +246,7 @@ priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists
                 out.push(below)
             }
         }
-        .Quote(runs) => out.push(e.new_paragraph(tree, "Quote", runs)?)
+        .Quote(runs) => out.push(e.new_paragraph(tree, "Quote", e.quote_runs(runs))?)
         .Code(text) => out.push(e.new_paragraph(tree, "Code", plain(trimmed_end(text)))?)
         .Callout(s) => {
             let content: Vec<Run> = []
@@ -215,19 +261,69 @@ priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists
     }
 }
 
+/// Emphasis in a style that is in italics stands upright, as nobody would see it otherwise.
+priv fn Editor.quote_runs(e: Editor, runs: Vec<Run>) -> Vec<Run> {
+    let has_italic = false
+    for run in runs { if run.format.italic == .Some(true) { has_italic = true } }
+    if !has_italic { return runs.clone() }
+    let style = if e.docx.formats.styles.find("Quote", .Paragraph) is .Some(found) { found.id.clone() } else { return runs.clone() }
+    if e.docx.formats.paragraph(doc_files.ParaProps { style: .Some(style) }, .None).run.italic != .Some(true) { return runs.clone() }
+    let out = runs.clone()
+    for run in mut out { if run.format.italic == .Some(true) { run.format.italic = .Some(false) } }
+    out
+}
+
 /// The number of a list for new items. The parts of one list share it. The formats aren't read again.
 priv fn Editor.list_for(mut e: Editor, mut lists: NewLists, s: ListSpec) -> i64 fails { Error } {
-    if s.part is .Some(part) { if lists.parts.lookup(part.list) is .Some(id) { return id } }
+    let part = s.part ?? ListPart { list: 0 }
+    let key = ListTraits.of(part).list
+    if s.part is .Some(_) { if lists.parts.lookup(key) is .Some(id) { return id } }
     lists.is_any = true
-    let first = s.start ?? 1
-    let level = if s.part is .Some(part) { std.num.min(part.level, 8) } else { 0 }
-    let id = if !s.ordered { e.add_list_unread(.Bullets)? } else if level == 0 { e.add_list_unread(.From(first))? } else {
+    let id = if s.ordered {
         // All numbered lists share a definition, and Word goes on counting in a level that doesn't say where it starts.
-        let starts: Vec<i64> = Vec.filled(level, 1)
-        starts.push(first)
-        e.add_list_from(starts)?
+        let starts: Vec<i64> = Vec.filled(std.num.min(part.level, 8), 1)
+        starts.push(s.start ?? 1)
+        e.numbers_from(mut lists, starts)?
+    } else {
+        let known = lists.bullets ?? e.add_list_unread(.Bullets)?
+        lists.bullets = .Some(known)
+        // The next numbered list must not get the same number.
+        if lists.numbers is .Some(numbers) {
+            if known > numbers.id {
+                let x: view office_files.Xml = e.xml(numbers.tree)
+                let last = numbers.last
+                while x.next_element(last) is .Some(next) {
+                    if !x.is(next, "num") { break }
+                    last = next
+                }
+                lists.numbers = .Some(NumberPart { tree: numbers.tree, last, id: known, definition: numbers.definition.clone() })
+            }
+        }
+        known
     }
-    if s.part is .Some(part) { lists.parts.insert(part.list, id) }
+    if s.part is .Some(_) { lists.parts.insert(key, id) }
+    id
+}
+
+/// [[Editor.add_list_from]] for one of many lists.
+priv fn Editor.numbers_from(mut e: Editor, mut lists: NewLists, starts: Vec<i64>) -> i64 fails { Error } {
+    if lists.numbers is .None {
+        let id = e.add_list_from(starts)?
+        let tree = e.numbering_part()?
+        let x: view office_files.Xml = e.xml(tree)
+        for node in x.all(x.root(), "num") {
+            if !x.attr_is(node, "numId", "$id") { continue }
+            lists.numbers = .Some(NumberPart { tree, last: node, id, definition: x.val(node, "abstractNumId") ?? "0" })
+        }
+        return id
+    }
+    let .Some(known) = lists.numbers else { fail error("The new list is missing.") }
+    let overrides = ""
+    for level in 0..starts.len() { overrides.push("<w:lvlOverride w:ilvl=\"$level\"><w:startOverride w:val=\"${std.num.clamp(starts[level], 0, 32_767)}\"/></w:lvlOverride>") }
+    let id = known.id + 1
+    let node = fragment(mut e.docx.package.trees[known.tree], "<w:num w:numId=\"$id\"><w:abstractNumId w:val=\"${office_files.escape_attribute(known.definition, .Word)}\"/>$overrides</w:num>")?
+    e.docx.package.trees[known.tree].insert_after(known.last, node)
+    lists.numbers = .Some(NumberPart { tree: known.tree, last: node, id, definition: known.definition.clone() })
     id
 }
 
@@ -272,9 +368,10 @@ priv fn is_number_text(text: str) -> bool {
 
 priv fn is_number_edge(c: u32) -> bool { c is '(' | ')' | '$' | 0x20ac | 0xa3 | '%' | '+' | '-' | 0x2212 | '~' }
 
-priv fn runs_text(runs: Vec<Run>) -> str {
+/// What runs say, without the marks of notes.
+fn runs_text(runs: Vec<Run>) -> str {
     let out = ""
-    for run in runs { out.push(run.text) }
+    for run in runs { if is_equation(run) { out.push(equation_words(run.text)) } else if !is_note_mark(run) { out.push(run.text) } }
     out
 }
 

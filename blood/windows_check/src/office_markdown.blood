@@ -11,5 +11,5 @@ fn check_markdown() {
             _ => {},
         }
     }
-    let _ = count
+    let _ = (count, markdown.read_with_notes("a[^1] $$`x`$$\n\n[^1]: b\n").equations.len())
 }

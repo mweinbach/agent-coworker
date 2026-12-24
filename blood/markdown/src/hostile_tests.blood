@@ -7,6 +7,7 @@ priv fn end_of(tag: Tag) -> TagEnd {
         .Paragraph => .Paragraph,
         .Heading(level) => .Heading(level),
         .BlockQuote => .BlockQuote,
+        .Note(_) => .Note,
         .IndentedCode => .CodeBlock,
         .FencedCode(_) => .CodeBlock,
         .HtmlBlock => .HtmlBlock,
@@ -32,7 +33,11 @@ priv fn is_place(document: Document, span: Span) -> bool {
 /// Reads a text, and says whether each end belongs to its start and each place is one in the text of the document.
 /// Gives the count of events.
 priv fn events_of(text: str) -> u64 needs { std.test.Asserts } {
-    let document = read(text)
+    check_events(read_with_notes(text))
+    check_events(read(text))
+}
+
+priv fn check_events(document: Document) -> u64 needs { std.test.Asserts } {
     let open: Vec<TagEnd> = []
     let is_sound = true
     for event in document.events {
@@ -43,6 +48,7 @@ priv fn events_of(text: str) -> u64 needs { std.test.Asserts } {
                     .Link(target) => is_place(document, target.address) && is_place(document, target.title),
                     .Image(target) => is_place(document, target.address) && is_place(document, target.title),
                     .FencedCode(info) => is_place(document, info),
+                    .Note(label) => is_place(document, label) && label.from < label.to && open.len() == 1,
                     .Table(columns) => columns.from < columns.to && columns.to <= document.alignments.len(),
                     .Heading(level) => level >= 1 && level <= 6,
                     _ => true,
@@ -57,6 +63,7 @@ priv fn events_of(text: str) -> u64 needs { std.test.Asserts } {
             .Code(span) => is_place(document, span),
             .Html(span) => is_place(document, span),
             .InlineHtml(span) => is_place(document, span),
+            .NoteMark(span) => is_place(document, span) && span.from < span.to,
             _ => true,
         }
         if !is_right { is_sound = false }
@@ -90,7 +97,7 @@ test "each example cut anywhere" {
 
 /// Few kinds of characters in one text, so that they meet.
 test "random mixes of special characters" {
-    let special: Vec<str> = ["*", "_", "`", "~", "[", "]", "(", ")", "<", ">", "!", "#", "-", "+", "=", "|", ":", "\\", "&", ";", "\"", "'", "\n", "\r", "\t", " ", "1", ".", "a", "x", "/", "?", "é", "\u{0}", "\u{a0}", "\u{1F600}"]
+    let special: Vec<str> = ["*", "_", "`", "~", "[", "]", "(", ")", "<", ">", "!", "#", "-", "+", "=", "|", ":", "\\", "&", ";", "\"", "'", "\n", "\r", "\t", " ", "[^a]", "[^a]:", "    ", "1", ".", "a", "x", "/", "?", "é", "\u{0}", "\u{a0}", "\u{1F600}"]
     let r = Random { state: 0x1234_5678_9abc_def1, parts: [] }
     for _ in 0..20_000 {
         r.parts = ["\n", " ", "a"]
@@ -107,6 +114,7 @@ test "random mixes of special characters" {
 priv fn time_of(text: str) -> u64 {
     let from = std.perf.now_ns()
     let _ = read(text).events.len().black_box()
+    let _ = read_with_notes(text).events.len().black_box()
     std.perf.now_ns() - from
 }
 
@@ -140,6 +148,11 @@ test "brackets and links without an end" {
     check_growth() { n => "${"[".repeat(n)}a${"](x)".repeat(n)}" }
     check_growth() { n => "[a](${"(".repeat(n)}${")".repeat(n)})" }
     check_growth() { n => "[a](b \"${"x\n".repeat(n)}" }
+}
+
+test "notes without an end" {
+    check_repeated(["[^", "[^a", "[^a]", "[^a]:", "[^a]: b\n", "[^a]: b[^a]\n\n    c\n", "[^a]:\n\n", "[^a]: - ", "[^a]: > \n", "a[^a]\n[^a]: b\n"])
+    check_growth() { n => "${"[^a]".repeat(n)}\n\n[^a]: ${"b\n    ".repeat(n)}" }
 }
 
 test "emphasis in emphasis" {

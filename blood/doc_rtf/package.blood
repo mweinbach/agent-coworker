@@ -10,6 +10,7 @@ Package {
         Dep { name: "code_pages" }
         Dep { name: "office_files" }
         Dep { name: "doc_files" }
+        Dep { name: "doc_older" }
     ]
     test_caps: [.Fs]
     test_deps: [

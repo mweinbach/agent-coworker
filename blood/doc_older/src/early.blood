@@ -1,0 +1,733 @@
+/// Files from before Word 6. Those of Word 2 for Windows become a file of Word 6 in memory, which everything else reads: their
+/// tables are the same in another form. Of Word 1 for Windows, Word for DOS and Windows Write only the text is read.
+namespace doc_older
+
+/// The room for the start of the new file, where its list of tables is.
+priv const HEAD_SIZE: u64 = 1024
+/// All formatting in the new form. A document of Word 2 has a few hundred thousand bytes of it at most.
+priv const MAX_NEW_BYTES: u64 = 67108864
+priv const MAX_STRETCHES: u64 = 4000000
+/// Where the text of files for DOS and Windows Write starts. They are made of pages of this size.
+priv const SMALL_PAGE: u64 = 128
+/// The number that means no style in Word 2.
+priv const NIL_STYLE: u64 = 222
+
+/// The programs whose files don't have the layout of Word 6.
+@derive(Copy, Eq, Show)
+enum EarlyKind { Word2, Word1, Dos, Write, Mac }
+
+/// What a file from before Word 6 starts with. None for all other files.
+fn early_kind(bytes: [u8]) -> Option<EarlyKind> {
+    let version = u16_at(bytes, 2) ?? 0xffff
+    match u16_at(bytes, 0) ?? 0 {
+        0xa5db => if version < WORD_6 && bytes.len > 0x150 { .Some(.Word2) } else { .None }
+        0xa59b | 0xa59c => if version < WORD_6 && bytes.len > 0x150 { .Some(.Word1) } else { .None }
+        0xbe31 | 0xbe32 => {
+            if version != 0 || u16_at(bytes, 4) != .Some(0xab00) || bytes.len < SMALL_PAGE { return .None }
+            .Some(if (u16_at(bytes, 96) ?? 0) == 0 { .Dos } else { .Write })
+        }
+        // Versions 4 and 5 for the Mac, and version 3.
+        0x37fe => if version == 0x1c00 || version == 0x2300 { .Some(.Mac) } else { .None }
+        0x34fe => if version == 0 { .Some(.Mac) } else { .None }
+        _ => .None
+    }
+}
+
+fn open_early(bytes: [u8], kind: EarlyKind) -> File fails { doc_files.Error } {
+    if kind == .Mac { fail error("The document is from a version of Word for the Mac before 6, which can't be read.") }
+    if kind == .Word2 || kind == .Word1 { if (u16_at(bytes, 0x0a) ?? 0) & 0x0100 != 0 { fail error(PASSWORD) } }
+    match kind {
+        .Word2 => new_form(bytes)?
+        .Word1 => {
+            // Without its headers, the third of these texts, and its macros.
+            let page = code_pages.page_of_language((u16_at(bytes, 6) ?? 0).to_u16())
+            let at = u32_at(bytes, 0x18) ?? 0
+            let text = ""
+            for i in 0..5 {
+                let size = u32_at(bytes, 0x34 + i * 4) ?? 0
+                if i != 2 && i != 3 { text.push(code_pages.decode_page(part(bytes, at, size), page)) }
+                at += size
+            }
+            let is_fast = (u16_at(bytes, 0x0a) ?? 0) & 4 != 0
+            text_file(text, if is_fast { FAST_SAVED } else { TEXT_ONLY })?
+        }
+        _ => {
+            let (text, pictures) = small_text(bytes, kind)
+            let note = "$TEXT_ONLY"
+            if pictures > 0 { note.push(if pictures == 1 { " A picture is left out." } else { " $pictures pictures are left out." }) }
+            text_file(text, note)?
+        }
+    }
+}
+
+priv const TEXT_ONLY: str = "The file is from a very old program. Only its text is read, without formatting."
+priv const FAST_SAVED: str = "The file is from a very old version of Word. Only its text is read, without formatting, and changes that were saved quickly may be missing."
+
+/// The text of a file for DOS or of Windows Write, and how many pictures are in between.
+priv fn small_text(bytes: [u8], kind: EarlyKind) -> (str, u64) {
+    let end = std.num.min(u32_at(bytes, 14) ?? 0, bytes.len)
+    let page: u16 = if kind == .Write { code_pages.WESTERN } else { 850 }
+    let text = ""
+    let pictures: u64 = 0
+    let at = SMALL_PAGE
+    if kind == .Write {
+        // Pictures are paragraphs whose bytes are in the text.
+        for number in (u16_at(bytes, 18) ?? 0)..(u16_at(bytes, 20) ?? 0) {
+            let data = part(bytes, number * SMALL_PAGE, SMALL_PAGE)
+            if data.len < SMALL_PAGE { break }
+            let start = u32_at(data, 0) ?? 0
+            for i in 0..data[SMALL_PAGE - 1].to_u64() {
+                if 10 + i * 6 >= SMALL_PAGE { break }
+                let stop = u32_at(data, 4 + i * 6) ?? 0
+                let place = 4 + (u16_at(data, 8 + i * 6) ?? 0)
+                let is_picture = (u8_at(data, place) ?? 0) >= 16 && (u8_at(data, place + 17) ?? 0) & 0x10 != 0
+                if is_picture && start >= at && stop > start && stop <= end {
+                    text.push(code_pages.decode_page(bytes[at..start], page))
+                    pictures += 1
+                    at = stop
+                }
+                start = stop
+            }
+        }
+    }
+    if at < end { text.push(code_pages.decode_page(bytes[at..end], page)) }
+    (text, pictures)
+}
+
+/// A file of Word 97 that has only a text.
+priv fn text_file(text: str, note: str) -> File fails { doc_files.Error } {
+    let kept = ""
+    let is_after_end = false
+    for c in text.chars() {
+        // Of the other marks, some stand for the number of the page or the date, and are nothing without that.
+        let is_kept = c >= 0x20 || c == 9 || (c >= 0x0b && c <= 0x0d) || c == 0x1f
+        if c == '\n' && !is_after_end { kept.push("\r") } else if is_kept { kept.push(std.text.from_scalar(c)) }
+        is_after_end = c == '\r'
+    }
+    let units = std.utf16.utf8_to_utf16(kept)
+    if units.len() > MAX_CHARS { fail error("The document has too much text.") }
+    if units.is_empty() || units[units.len() - 1] != 0x0d { units.push(0x0d) }
+    let count = units.len()
+    let f = File { note: "$note", main: zeroed(HEAD_SIZE), tables: [2] }
+    store_u16(mut f.main, 2, WORD_97)
+    store_u16(mut f.main, 0x98, PIECES + 1)
+    store_u32(mut f.main, 0x9a + PIECES * 8 + 4, 21)
+    push_long(mut f.tables, 16)
+    push_long(mut f.tables, 0)
+    push_long(mut f.tables, count)
+    push_word(mut f.tables, 0)
+    push_long(mut f.tables, HEAD_SIZE)
+    push_word(mut f.tables, 0)
+    for unit in units { push_word(mut f.main, unit.to_u64()) }
+    for i in 1..9 { f.starts[i] = count }
+    f
+}
+
+priv fn zeroed(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count { out.push(0) }
+    out
+}
+
+fn store_u16(mut out: Vec<u8>, at: u64, value: u64) {
+    out[at] = (value & 0xff).to_u8()
+    out[at + 1] = (value >> 8 & 0xff).to_u8()
+}
+
+fn store_u32(mut out: Vec<u8>, at: u64, value: u64) {
+    store_u16(mut out, at, value & 0xffff)
+    store_u16(mut out, at + 2, value >> 16 & 0xffff)
+}
+
+priv fn push_long(mut out: Vec<u8>, value: u64) {
+    push_word(mut out, value & 0xffff)
+    push_word(mut out, value >> 16 & 0xffff)
+}
+
+/// The formatting of all text, for files that don't have it in pages of the form that [[read_formats]] knows.
+struct KnownFormats { paras: Vec<Format>, chars: Vec<Format> }
+
+/// Makes a file of Word 6 out of one of Word 2. The new one has the bytes of the old one after its own start, since pictures and
+/// some tables stay as they are.
+struct Converter {
+    out: Vec<u8>
+    /// How many bytes of the old file there are.
+    old_size: u64
+    pieces: Vec<Piece>
+    /// The new place in the text for each old one. Paragraphs end with two characters, of which one stays.
+    moved: Vec<u32> = []
+    /// Where the new text starts.
+    text: u64 = 0
+}
+
+priv fn new_form(bytes: [u8]) -> File fails { doc_files.Error } {
+    if bytes.len > 0x3fffffff { fail error("The document is too large.") }
+    let c = Converter { out: zeroed(HEAD_SIZE), old_size: bytes.len, pieces: [] }
+    c.out.push_bytes(bytes)
+    let f = File { is_old: true, language: (u16_at(bytes, 6) ?? 0).to_u16() }
+    let old_starts: [u64; 9] = [0; 9]
+    for i in 0..8 { old_starts[i + 1] = old_starts[i] + (u32_at(bytes, 0x34 + i * 4) ?? 0) }
+    let shared = c.read_pieces(bytes, old_starts[8])?
+    c.write_text(bytes, old_starts[8])?
+    for i in 0..9 { f.starts[i] = c.moved[old_starts[i]].to_u64() }
+    store_u16(mut c.out, 0, 0xa5dc)
+    store_u16(mut c.out, 2, WORD_6)
+    store_u16(mut c.out, 6, f.language.to_u64())
+    c.write_pieces(shared, f.text_end())?
+    let chars = c.formats(bytes, early_formats(bytes, false), false)?
+    let paras = c.formats(bytes, early_formats(bytes, true), true)?
+    f.formats = .Some(KnownFormats { paras, chars })
+    c.write_styles(bytes)
+    c.write_fonts(bytes)
+    c.write_sections(bytes)
+    // The texts of notes, headers and comments are counted from the start of all of their kind.
+    c.write_positions(bytes, FOOTNOTE_MARKS, 2, 0)
+    c.write_positions(bytes, FOOTNOTE_TEXT, 0, old_starts[1])
+    c.write_positions(bytes, COMMENT_MARKS, 20, 0)
+    c.write_positions(bytes, COMMENT_TEXT, 0, old_starts[4])
+    c.write_positions(bytes, HEADERS, 0, old_starts[2])
+    c.write_positions(bytes, BOOKMARK_STARTS, 2, 0)
+    c.write_positions(bytes, BOOKMARK_ENDS, 0, 0)
+    for table in [BOOKMARK_NAMES, SETTINGS, ASSOCIATED, COMMENT_AUTHORS] {
+        let (at, size) = early_place(bytes, table)
+        c.name_table(table, HEAD_SIZE + at, size)
+    }
+    f.main = std.mem.take(mut c.out)
+    f
+}
+
+/// Where a table is in the file, and its size. It is the same list as in Word 6 with shorter sizes.
+priv fn early_place(bytes: [u8], table: u64) -> (u64, u64) {
+    let at = u32_at(bytes, 0x58 + table * 6) ?? 0
+    let size = u16_at(bytes, 0x5c + table * 6) ?? 0
+    if at >= bytes.len { (0, 0) } else { (at, std.num.min(size, bytes.len - at)) }
+}
+
+priv fn early_table(bytes: [u8], table: u64) -> [u8] {
+    let (at, size) = early_place(bytes, table)
+    part(bytes, at, size)
+}
+
+fn Converter.name_table(mut c: Converter, table: u64, at: u64, size: u64) {
+    let place = 0x58 + table * 8
+    store_u32(mut c.out, place, at)
+    store_u32(mut c.out, place + 4, size)
+}
+
+/// Adds a table, which begins at an even place.
+fn Converter.add_table(mut c: Converter, table: u64, data: Vec<u8>) {
+    let at = c.out.len()
+    c.out.push_bytes(data)
+    c.name_table(table, at, data.len())
+}
+
+/// Reads the list of pieces that fast saving leaves. Gives the changes that they share.
+fn Converter.read_pieces(mut c: Converter, bytes: [u8], count: u64) -> Vec<Range> fails { doc_files.Error } {
+    if count > MAX_CHARS { fail error("The document has too much text.") }
+    let shared: Vec<Range> = []
+    let (start, size) = early_place(bytes, PIECES)
+    let all = part(bytes, start, size)
+    let at: u64 = 0
+    while u8_at(all, at) == .Some(1) {
+        let .Some(length) = u16_at(all, at + 1) else { fail damaged() }
+        shared.push(Range { start: start + at + 3, end: start + std.num.min(at + 3 + length, all.len) })
+        at += 3 + length
+    }
+    if u8_at(all, at) != .Some(2) {
+        let offset = u32_at(bytes, 0x18) ?? 0
+        c.pieces.push(Piece { start: 0, end: count, offset, is_wide: false, look: .Nothing })
+        return shared
+    }
+    let data = part(all, at + 3, u16_at(all, at + 1) ?? 0)
+    let list = stretches(data, 8)
+    let end: u64 = 0
+    for i in 0..list.count {
+        let range = list.range(data, i)
+        if range.is_empty() || range.start != end { continue }
+        end = std.num.min(range.end, count)
+        let entry = list.about(data, i)
+        let word = u16_at(entry, 6) ?? 0
+        let look: PieceLook = if word == 0 {
+            .Nothing
+        } else if word & 1 == 0 {
+            .One((word >> 1 & 0x7f).to_u8(), (word >> 8).to_u8())
+        } else {
+            .Shared((word >> 1).to_u16())
+        }
+        c.pieces.push(Piece { start: range.start, end, offset: u32_at(entry, 2) ?? 0, is_wide: false, look })
+        if end == count { break }
+    }
+    if end < count { c.pieces.push(Piece { start: end, end: count, offset: bytes.len, is_wide: false, look: .Nothing }) }
+    shared
+}
+
+/// Adds the text without the second character of each end of a paragraph.
+fn Converter.write_text(mut c: Converter, bytes: [u8], count: u64) fails { doc_files.Error } {
+    if c.out.len() % 2 == 1 { c.out.push(0) }
+    c.text = c.out.len()
+    let is_after_end = false
+    let next: u32 = 0
+    c.moved = Vec.with_capacity(count + 1)
+    for p in c.pieces {
+        for i in 0..p.end - p.start {
+            c.moved.push(next)
+            // A piece outside of the file reads as nothing, but keeps its place.
+            let b = u8_at(bytes, p.offset + i) ?? 0
+            if !is_after_end || b != '\n' {
+                c.out.push(b.to_u8())
+                next += 1
+            }
+            is_after_end = b == '\r'
+        }
+    }
+    if c.moved.len() != count { fail damaged() }
+    c.moved.push(next)
+}
+
+fn Converter.new_place(c: Converter, at: u64) -> u64 { c.moved[std.num.min(at, c.moved.len() - 1)].to_u64() }
+
+/// Adds the list of pieces, whose changes are all shared ones then.
+fn Converter.write_pieces(mut c: Converter, shared: Vec<Range>, count: u64) fails { doc_files.Error } {
+    let all: Vec<u8> = []
+    let used: u64 = 0
+    for r in shared {
+        let changes = later_changes(part(c.out, HEAD_SIZE + r.start, r.len()))
+        all.push(1)
+        push_word(mut all, std.num.min(changes.len(), 0xffff))
+        all.push_bytes(part(changes, 0, 0xffff))
+        used += 1
+        if all.len() > MAX_NEW_BYTES { fail damaged() }
+    }
+    let singles: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let list: Vec<u8> = []
+    let kept: Vec<Piece> = []
+    for p in c.pieces { if c.new_place(p.end) > c.new_place(p.start) { kept.push(p) } }
+    for p in kept { push_long(mut list, c.new_place(p.start)) }
+    push_long(mut list, count)
+    for p in kept {
+        let look: u64 = match p.look {
+            .Nothing => 0
+            .Shared(index) => if index.to_u64() < shared.len() { index.to_u64() << 1 | 1 } else { 0 }
+            .One(code, value) => {
+                let key = code.to_u64() << 8 | value.to_u64()
+                let index = singles.get_cloned(key) ?? used
+                if index == used {
+                    let changes = later_changes([code, value])
+                    all.push(1)
+                    push_word(mut all, changes.len())
+                    all.push_bytes(changes)
+                    singles.insert(key, index)
+                    used += 1
+                }
+                if index < 0x8000 { index << 1 | 1 } else { 0 }
+            }
+        }
+        push_word(mut list, 0)
+        push_long(mut list, c.text + c.new_place(p.start))
+        push_word(mut list, look)
+    }
+    all.push(2)
+    push_long(mut all, list.len())
+    all.push_bytes(list)
+    if !kept.is_empty() { c.add_table(PIECES, all) } else { store_u32(mut c.out, 0x18, c.text) }
+}
+
+/// The formatting in the pages of a file of Word 2, with places in that file. For paragraphs it starts with the style.
+priv fn early_formats(bytes: [u8], is_para: bool) -> Vec<Format> {
+    let data = early_table(bytes, if is_para { PARA_FORMATS } else { CHAR_FORMATS })
+    let list = stretches(data, 2)
+    let pages: Vec<u64> = []
+    for i in 0..list.count { pages.push(u16_at(list.about(data, i), 0) ?? 0) }
+    // The end of the list may be missing. Its pages follow the last one that it names.
+    let next = if pages.is_empty() { u16_at(bytes, if is_para { 0x140 } else { 0x13e }) ?? 0 } else { pages[pages.len() - 1] + 1 }
+    for _ in pages.len()..u16_at(bytes, if is_para { 0x144 } else { 0x142 }) ?? 0 {
+        pages.push(next)
+        next += 1
+    }
+    pages.sort()
+    let all: Vec<Format> = []
+    for i in 0..pages.len() {
+        if i > 0 && pages[i] == pages[i - 1] { continue }
+        let start = pages[i] * PAGE
+        if !has_bytes(bytes, start, PAGE) { continue }
+        let page = bytes[start..start + PAGE]
+        let count = page[PAGE - 1].to_u64()
+        for k in 0..count {
+            let at = (count + 1) * 4 + k
+            if at >= PAGE - 1 { break }
+            let from = std.bytes.load_u32_le(page, k * 4)
+            let to = std.bytes.load_u32_le(page, k * 4 + 4)
+            if from >= to { continue }
+            let r = said_in_page(page, page[at].to_u64() * 2, if is_para { .Words } else { .Bytes })
+            all.push(Format { start: from, end: to, from: (start + r.start).to_u32(), to: (start + r.end).to_u32() })
+        }
+    }
+    without_overlaps(all)
+}
+
+/// The same formatting in the new form, for the new text.
+fn Converter.formats(mut c: Converter, bytes: [u8], old: Vec<Format>, is_para: bool) -> Vec<Format> fails { doc_files.Error } {
+    let first = c.out.len()
+    let out: Vec<Format> = []
+    // Many stretches name the same bytes.
+    let known: std.BTreeMap<u64, Range> = std.BTreeMap.new()
+    let pieces = c.pieces.clone()
+    for p in pieces {
+        let end = p.offset + (p.end - p.start)
+        // The first one that ends after the start of the piece.
+        let low: u64 = 0
+        let high = old.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if old[middle].end.to_u64() <= p.offset { low = middle + 1 } else { high = middle }
+        }
+        while low < old.len() {
+            let f = old[low]
+            if f.start.to_u64() >= end { break }
+            low += 1
+            let from = c.new_place(p.start + std.num.max(f.start.to_u64(), p.offset) - p.offset)
+            let to = c.new_place(p.start + std.num.min(f.end.to_u64(), end) - p.offset)
+            if from >= to { continue }
+            let key = f.from.to_u64() << 32 | f.to.to_u64()
+            let place = if known.get_cloned(key) is .Some(r) { r } else {
+                let said = part(bytes, f.from.to_u64(), (f.to - f.from).to_u64())
+                let made: Vec<u8> = []
+                if is_para {
+                    push_word(mut made, u8_at(said, 0) ?? 0)
+                    // The height of the paragraph is in between.
+                    made.push_bytes(later_changes(rest(said, 7)))
+                } else {
+                    made = char_changes(said)
+                }
+                let r = Range { start: c.out.len(), end: c.out.len() + made.len() }
+                c.out.push_bytes(made)
+                known.insert(key, r)
+                r
+            }
+            if out.len() >= MAX_STRETCHES || c.out.len() - first > MAX_NEW_BYTES { fail damaged() }
+            out.push(Format { start: (c.text + from).to_u32(), end: (c.text + to).to_u32(), from: place.start.to_u32(), to: place.end.to_u32() })
+        }
+    }
+    without_overlaps(out)
+}
+
+priv fn is_within(code: u64, first: u64, last: u64) -> bool { code >= first && code <= last }
+
+/// The code in Word 6 of a change that has the same value there.
+priv fn later_code(code: u64) -> Option<u64> {
+    if is_within(code, 4, 51) {
+        // These have other values, or mean nothing later.
+        let is_other = is_within(code, 10, 13) || code == 20 || is_within(code, 30, 36) || code == 50
+        return if is_other { .None } else { .Some(code) }
+    }
+    if is_within(code, 53, 55) { return .Some(code + 12) }
+    if is_within(code, 60, 73) { return if code == 70 { .None } else { .Some(code + 25) } }
+    if is_within(code, 115, 145) { return if code == 138 { .None } else { .Some(code + 25) } }
+    if is_within(code, 146, 164) {
+        let is_other = is_within(code, 149, 152) || code == 156 || code == 163
+        return if is_other { .None } else { .Some(code + 36) }
+    }
+    .None
+}
+
+/// The size of the value of a change in Word 2.
+priv fn early_size(code: u64) -> ValueSize {
+    match code {
+        0 | 52 | 58 => .Fixed(0)
+        29 | 37 | 44 => .Fixed(1)
+        68 | 71 | 72 | 82 | 83 | 115 | 116 | 119 | 120 | 123 | 124 | 135 | 136 | 153 | 159 | 161 | 162 => .Fixed(2)
+        70 => .Fixed(3)
+        158 | 160 | 164 => .Fixed(4)
+        157 | 163 => .Fixed(5)
+        3 | 15 | 23 | 57 | 78 | 95 | 155 => .Short
+        152 | 154 => .Long
+        _ => {
+            let is_word = is_within(code, 16, 49) && code != 24 && code != 25
+            .Fixed(if is_word || is_within(code, 96, 99) || is_within(code, 129, 132) || is_within(code, 139, 148) { 2 } else { 1 })
+        }
+    }
+}
+
+/// Changes of Word 2 in the form of Word 6.
+fn later_changes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len + 8)
+    let at: u64 = 0
+    while u8_at(data, at) is .Some(code) {
+        at += 1
+        let (skip, size): (u64, u64) = match early_size(code) {
+            .Fixed(size) => (0, size)
+            .Short => {
+                if code == 23 && u8_at(data, at) == .Some(255) {
+                    let removed = u8_at(data, at + 1) ?? 0
+                    (1, 1 + removed * 4 + 1 + (u8_at(data, at + 2 + removed * 4) ?? 0) * 3)
+                } else {
+                    (1, u8_at(data, at) ?? 0)
+                }
+            }
+            .Long => (2, std.num.max(u16_at(data, at) ?? 1, 1) - 1)
+        }
+        if !has_bytes(data, at + skip, size) { break }
+        let whole = data[at..at + skip + size]
+        at += skip + size
+        if later_code(code) is .Some(later) {
+            out.push(later.to_u8())
+            out.push_bytes(whole)
+            continue
+        }
+        let first = u8_at(whole, 0) ?? 0
+        match code {
+            2 => {
+                out.push(2)
+                push_word(mut out, first)
+            }
+            20 => {
+                // At least this, or exactly this when it is negative.
+                out.push(20)
+                out.push_bytes(whole)
+                push_word(mut out, 0)
+            }
+            30 | 31 | 32 | 33 | 34 | 35 => {
+                out.push((code + 8).to_u8())
+                push_word(mut out, later_border(u16_at(whole, 0) ?? 0))
+            }
+            70 => {
+                push_size(mut out, first)
+                push_raised(mut out, u8_at(whole, 2) ?? 0)
+            }
+            74 => push_size(mut out, first)
+            76 => push_raised(mut out, first)
+            152 => {
+                // Cells with the borders of Word 1.
+                let cells = whole.to_vec()
+                let count = std.num.min(u8_at(cells, 2) ?? 0, MAX_CELLS)
+                for i in 0..count {
+                    for side in 0..4 {
+                        let place = 3 + (count + 1) * 2 + i * 10 + 2 + side * 2
+                        if u16_at(cells, place) is .Some(border) { store_u16(mut cells, place, later_border(border)) }
+                    }
+                }
+                out.push(190)
+                out.push_bytes(cells)
+            }
+            163 => {
+                out.push(193)
+                out.push_bytes(part(whole, 0, 3))
+                push_word(mut out, later_border(u16_at(whole, 3) ?? 0))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A border of Word 1: the widths of two lines, the space between them and that to the text.
+priv fn later_border(old: u64) -> u64 {
+    let width = old >> 6 & 7
+    if width == 0 { return 0 }
+    let kind: u64 = if old & 7 == 0 { 1 } else { 3 }
+    std.num.min(width, 5) | kind << 3 | (old >> 14 & 1) << 5 | (old >> 9 & 0x1f) << 11
+}
+
+priv fn push_size(mut out: Vec<u8>, size: u64) {
+    if size == 0 { return }
+    out.push(99)
+    push_word(mut out, size)
+}
+
+/// How far text is raised. More than half of the numbers mean lowered.
+priv fn push_raised(mut out: Vec<u8>, by: u64) {
+    out.push(101)
+    push_word(mut out, if by >= 128 { by | 0xff00 } else { by })
+}
+
+/// The formatting of some characters, which Word 2 stores as a part of all that it knows about them. Zeros at its end are left
+/// out.
+fn char_changes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let looks = u8_at(data, 0) ?? 0
+    let more = u8_at(data, 1) ?? 0
+    let said = u8_at(data, 2) ?? 0
+    // The other way than the style has it.
+    for (bit, code) in [(0u64, 85u8), (1, 86), (3, 88), (5, 90), (6, 91), (7, 92)] { if looks >> bit & 1 == 1 { out.push_bytes([code, 0x81]) } }
+    if more >> 2 & 1 == 1 { out.push_bytes([87, 0x81]) }
+    if more >> 4 & 1 == 1 { out.push_bytes([89, 0x81]) }
+    if looks >> 2 & 1 == 1 { out.push_bytes([65, 1]) }
+    if more & 1 == 1 { out.push_bytes([66, 1]) }
+    if looks >> 4 & 1 == 1 { out.push_bytes([67, 1]) }
+    let word = u8_at(data, 9) ?? 0
+    if said & 0x01 != 0 { out.push_bytes([98, (word & 0x1f).to_u8()]) }
+    if said & 0x02 != 0 {
+        out.push(93)
+        push_word(mut out, (u8_at(data, 4) ?? 0) | (u8_at(data, 5) ?? 0) << 8)
+    }
+    if said & 0x04 != 0 { push_size(mut out, (u8_at(data, 6) ?? 0) | (u8_at(data, 7) ?? 0) << 8) }
+    if said & 0x08 != 0 { out.push_bytes([94, (word >> 5).to_u8()]) }
+    if said & 0x10 != 0 { push_raised(mut out, u8_at(data, 10) ?? 0) }
+    if said & 0x20 != 0 {
+        // Six bits, the first of which means less.
+        let space = (u8_at(data, 8) ?? 0) & 0x3f
+        out.push(96)
+        push_word(mut out, if space >= 57 { space | 0xffc0 } else { space })
+    }
+    if said & 0x40 != 0 {
+        out.push(97)
+        push_word(mut out, (u8_at(data, 12) ?? 0) | (u8_at(data, 13) ?? 0) << 8)
+    }
+    if more >> 1 & 1 == 1 {
+        out.push_bytes([117, 1])
+        // Where the picture is that the character stands for.
+        let place: u64 = 0
+        for i in 0..4 { place = place | (u8_at(data, 20 + i) ?? 0) << (i * 8) }
+        if place != 0 && place < 0x3fffffff {
+            out.push_bytes([68, 4])
+            push_long(mut out, place + HEAD_SIZE)
+        }
+    }
+    if more >> 3 & 1 == 1 { out.push_bytes([118, 1]) }
+    out
+}
+
+/// The number that Word 6 and later have for one of Word's own styles.
+priv fn later_style(style: u64) -> u64 {
+    if is_within(style, 225, 232) { return 251 - style }
+    if is_within(style, 233, 239) { return 249 - style }
+    if is_within(style, 246, 254) { return 255 - style }
+    match style {
+        0 => 0
+        224 => 30
+        241 => 33
+        242 => 32
+        243 => 31
+        245 => 29
+        255 => 28
+        // Those for marks and line numbers are styles of characters now, which these aren't.
+        _ => 0x0ffe
+    }
+}
+
+fn Converter.write_styles(mut c: Converter, bytes: [u8]) {
+    let data = early_table(bytes, STYLES)
+    let own = u16_at(data, 0) ?? 0
+    let names: Vec<Option<Vec<u8>>> = []
+    let looks: Vec<Vec<u8>> = []
+    let paras: Vec<Vec<u8>> = []
+    let at: u64 = 2
+    for k in 0..3 {
+        // Three lists with their size in front, and entries with theirs.
+        let list = part(data, at, u16_at(data, at) ?? 0)
+        at += std.num.max(u16_at(data, at) ?? 0, 2)
+        let place: u64 = 2
+        while u8_at(list, place) is .Some(size) {
+            let is_missing = size == 255
+            let entry = part(list, place + 1, if is_missing { 0 } else { size })
+            place += 1 + (if is_missing { 0 } else { size })
+            match k {
+                0 => names.push(if is_missing { .None } else { .Some(entry.to_vec()) })
+                1 => looks.push(char_changes(entry))
+                _ => paras.push(later_changes(rest(entry, 7)))
+            }
+        }
+    }
+    let after = rest(data, at + 2)
+    let count = u16_at(data, at) ?? 0
+    // Each style by its number, which is what the paragraphs name.
+    let entries: Vec<Vec<u8>> = []
+    for _ in 0..256 { entries.push([]) }
+    for i in 0..std.num.min(names.len(), 256) {
+        let .Some(name) = names[i] else { continue }
+        let style = (i + 256 - own % 256) % 256
+        let next = if i < count { u8_at(after, i * 2) ?? style } else { style }
+        let base = if i < count { u8_at(after, i * 2 + 1) ?? NIL_STYLE } else { NIL_STYLE }
+        let known = later_style(style)
+        let shown = name.clone()
+        if known == 0x0ffe && shown.is_empty() {
+            let kind = match style {
+                223 => "Comment mark"
+                240 => "Line numbers"
+                244 => "Footnote mark"
+                _ => "Style"
+            }
+            shown.push_bytes(std.bytes.of_str(kind))
+        }
+        let one: Vec<u8> = []
+        push_word(mut one, known)
+        push_word(mut one, 1 | (if base == NIL_STYLE || style == 0 { 0x0fff } else { base }) << 4)
+        push_word(mut one, 2 | next << 4)
+        push_word(mut one, 0)
+        one.push(shown.len().to_u8())
+        one.push_bytes(shown)
+        one.push(0)
+        if one.len() % 2 == 1 { one.push(0) }
+        let para: [u8] = if i < paras.len() { paras[i] } else { b"" }
+        push_word(mut one, para.len + 2)
+        push_word(mut one, style)
+        one.push_bytes(para)
+        if one.len() % 2 == 1 { one.push(0) }
+        let look: [u8] = if i < looks.len() { looks[i] } else { b"" }
+        push_word(mut one, look.len)
+        one.push_bytes(look)
+        entries[style] = one
+    }
+    let out: Vec<u8> = []
+    push_word(mut out, 14)
+    push_word(mut out, 256)
+    push_word(mut out, 8)
+    // Text without a font has the first one.
+    for _ in 0..5 { push_word(mut out, 0) }
+    for one in entries {
+        push_word(mut out, one.len())
+        out.push_bytes(one)
+    }
+    c.add_table(STYLES, out)
+}
+
+fn Converter.write_fonts(mut c: Converter, bytes: [u8]) {
+    let data = early_table(bytes, FONTS)
+    let out: Vec<u8> = [0, 0]
+    let at: u64 = 2
+    while u8_at(data, at) is .Some(size) {
+        if size < 2 { break }
+        let entry = part(data, at + 1, std.num.min(size, 200))
+        // The same with a weight, and with the place of another name.
+        out.push_bytes([(entry.len + 3).to_u8(), (u8_at(entry, 0) ?? 0).to_u8(), 0, 0, (u8_at(entry, 1) ?? 0).to_u8(), 0])
+        out.push_bytes(rest(entry, 2))
+        at += 1 + size
+    }
+    let size = std.num.min(out.len(), 0xffff)
+    store_u16(mut out, 0, size)
+    c.add_table(FONTS, out)
+}
+
+fn Converter.write_sections(mut c: Converter, bytes: [u8]) {
+    let data = early_table(bytes, SECTIONS)
+    let list = stretches(data, 6)
+    let out: Vec<u8> = []
+    if list.count == 0 { return }
+    for i in 0..=list.count { push_long(mut out, c.new_place(list.position(data, i) ?? 0)) }
+    for i in 0..list.count {
+        let place = u32_at(list.about(data, i), 2) ?? 0xffffffff
+        push_word(mut out, 0)
+        if u8_at(bytes, place) is .Some(size) {
+            push_long(mut out, c.out.len())
+            let changes = later_changes(part(bytes, place + 1, size))
+            push_word(mut c.out, changes.len())
+            c.out.push_bytes(changes)
+        } else {
+            push_long(mut out, 0xffffffff)
+        }
+        for _ in 0..6 { out.push(0) }
+    }
+    c.add_table(SECTIONS, out)
+}
+
+/// Adds a list of positions with the new ones. `base` is where the text starts that they count from.
+fn Converter.write_positions(mut c: Converter, bytes: [u8], table: u64, size: u64, base: u64) {
+    let data = early_table(bytes, table)
+    let list = stretches(data, size)
+    if list.count == 0 { return }
+    let out: Vec<u8> = []
+    let start = c.new_place(base)
+    for i in 0..=list.count { push_long(mut out, c.new_place(base + (list.position(data, i) ?? 0)) - start) }
+    for i in 0..list.count { out.push_bytes(list.about(data, i)) }
+    c.add_table(table, out)
+}

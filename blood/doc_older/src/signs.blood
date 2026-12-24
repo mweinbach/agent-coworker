@@ -1,0 +1,55 @@
+/// Elements that the writer of the new document has no words for, such as equations. Each leaves a sign in the text: a character of a
+/// font that there isn't. [[Signs.fill]] puts the elements in the places of these signs once all is written.
+namespace doc_older
+
+priv const SIGN: str = "blood-sign-"
+priv const IN_TEXT: str = "<w:sym w:font=\"blood-sign-"
+
+struct Signs { list: Vec<str> = [] }
+
+/// Leaves a sign for an element that stands between the runs of a paragraph.
+fn Signs.put(mut s: Signs, mut story: doc_files.wml.Story, change: doc_files.wml.Change, move xml: str) {
+    let id = s.list.len()
+    // No other text looks like this, and neither does the sign before it. So this one gets a run of its own.
+    let look = doc_files.wml.Look.new(doc_files.wml.Chars { spacing: .Some(12345 + (id % 2).to_i64()), kern: .Some(3210) }, change.clone())
+    story.symbol("$SIGN$id", 0xf000, look)
+    s.list.push(xml)
+}
+
+/// Puts what the signs in a text stand for in their places.
+fn Signs.fill(s: Signs, move xml: str) -> str {
+    if s.list.is_empty() || !xml.contains(SIGN) { return xml }
+    let out = ""
+    // What is before this is written.
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let sign = xml.find_from(IN_TEXT, at) catch { NotFound => break }
+        at = sign + IN_TEXT.len()
+        let quote = xml.find_from("\"", at) catch { NotFound => break }
+        let id: Option<u64> = try std.num.parse_u64("${xml[at..quote]}")
+        let known = id ?? continue
+        if known >= s.list.len() { continue }
+        let start = run_before(xml, sign) ?? continue
+        let end = (xml.find_from("</w:r>", quote) catch { NotFound => break }) + 6
+        if start < from { continue }
+        out.push(xml[from..start])
+        out.push(s.list[known])
+        from = end
+        at = end
+    }
+    out.push(xml[from..xml.len()])
+    out
+}
+
+/// Where the run begins that has only its look before this place.
+priv fn run_before(xml: str, end: u64) -> Option<u64> {
+    let b: [u8] = xml
+    if !std.bytes.ends_with(b[0..end], b"</w:rPr>") { return .None }
+    let at = end
+    while at > 0 && at + 200 > end {
+        at -= 1
+        if b[at] == '<' && std.bytes.starts_with(b[at..end], b"<w:r>") { return .Some(at) }
+    }
+    .None
+}

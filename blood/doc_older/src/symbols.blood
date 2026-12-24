@@ -1,0 +1,131 @@
+/// Fields that show a character of a font, which Word stores without what they show. Bullets in files from before Word 6 are
+/// such fields.
+namespace doc_older
+
+priv const MAX_CODE: u64 = 200
+
+/// A character of a font.
+struct ShownSymbol { font: str, code: u16 }
+
+/// The code of a field without a result, which starts at the first of these characters. None for all other fields.
+fn lone_code(b: Book, field: Range, page: u16) -> Option<str> {
+    let start = field.start + 1
+    let end = start
+    let stop = std.num.min(field.end, start + MAX_CODE)
+    while end < stop { if b.text.units[end] is 0x13 | 0x14 | 0x15 { break } else { end += 1 } }
+    if end >= stop { return .None }
+    if b.text.units[end] != 0x15 { return .None }
+    .Some(decoded(b, Range { start, end }, page))
+}
+
+/// Small text over other text, which says how that is spoken. Word used to write it as a formula that moves it up:
+/// `EQ \* jc2 \* hps10 \o\ad(\s\up 9(over),under)`. As such, nothing but Word shows it. Gives a run. `chars` is how the text
+/// below looks.
+pub fn ruby_of(code: str, chars: doc_files.wml.Chars, is_deleted: bool) -> Option<str> {
+    if !std.text.ascii_lower_str(code.trim()).starts_with("eq ") || !code.contains("\\* jc") { return .None }
+    let up = code.find("\\up") catch { NotFound => return .None }
+    let open = code.find_from("(", up) catch { NotFound => return .None }
+    let raise = whole_number(code[up + 3..open])
+    let close = closing(code, open)?
+    // The two are apart by a comma, or a semicolon where numbers have commas.
+    let rest = code[close + 1..code.len()].trim()
+    if !(rest.starts_with(",") || rest.starts_with(";")) || !rest.ends_with(")") { return .None }
+    let over = code[open + 1..close].trim()
+    let under = rest[1..rest.len() - 1].trim()
+    if over.is_empty() || under.is_empty() || over.contains("\\") || under.contains("\\") { return .None }
+    let size = chars.size ?? 20
+    let said: Option<u64> = .None
+    if code.contains("hps") { said = whole_number(code[(code.find("hps") catch { NotFound => return .None }) + 3..code.len()]) }
+    let small = std.num.clamp((said ?? 0).to_i64(), 0, 3276)
+    if small == 0 { small = std.num.max(size / 2, 2) }
+    let align: str = if code.contains("jc0") { "center" } else if code.contains("jc1") { "distributeLetter" } else if code.contains("jc3") { "left" } else if code.contains("jc4") { "right" } else { "distributeSpace" }
+    let props = "<w:rubyPr><w:rubyAlign w:val=\"$align\"/><w:hps w:val=\"$small\"/><w:hpsRaise w:val=\"${std.num.clamp((raise ?? 0).to_i64() * 2, 2, 3276)}\"/><w:hpsBaseText w:val=\"$size\"/><w:lid w:val=\"ja-JP\"/></w:rubyPr>"
+    let t: str = if is_deleted { "delText" } else { "t" }
+    let above = chars.clone()
+    above.size = .Some(small)
+    let top = "<w:rt><w:r><w:rPr>${above.xml()}</w:rPr><w:$t>${office_files.escape(over, .Word)}</w:$t></w:r></w:rt>"
+    let bottom = "<w:rubyBase><w:r><w:rPr>${chars.xml()}</w:rPr><w:$t>${office_files.escape(under, .Word)}</w:$t></w:r></w:rubyBase>"
+    .Some("<w:r><w:ruby>$props$top$bottom</w:ruby></w:r>")
+}
+
+/// The number that a text begins with, after spaces.
+priv fn whole_number(text: str) -> Option<u64> {
+    let shown = text.trim()
+    let end: u64 = 0
+    while end < std.num.min(shown.len(), 6) { if shown.byte(end) >= '0' && shown.byte(end) <= '9' { end += 1 } else { break } }
+    try std.num.parse_u64("${shown[0..end]}")
+}
+
+/// Where the bracket ends that opens at this place.
+priv fn closing(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in open..text.len() {
+        if text.byte(i) == '(' { depth += 1 } else if text.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The symbol that the code of a field names, like `SYMBOL 183 \f "Symbol" \s 10 \h`.
+fn symbol_of(code: str) -> Option<ShownSymbol> {
+    let words = code_words(code)
+    if words.len() < 2 { return .None }
+    if !std.text.eq_ignore_ascii_case(words[0], "SYMBOL") { return .None }
+    let number = number_of(words[1])?
+    let font = "Symbol"
+    for i in 2..words.len() - (if words.len() > 2 { 1 } else { 0 }) { if words[i] is "\\f" | "\\F" { font = words[i + 1].clone() } }
+    if number < 0x20 || number > 0xffff || font.is_empty() { return .None }
+    // Characters of a byte are in an area of their own, where every font has them.
+    .Some(ShownSymbol { font, code: (if number <= 0xff { 0xf000 + number } else { number }).to_u16() })
+}
+
+/// A number in tens, or in sixteens with `0x` in front.
+priv fn number_of(word: str) -> Option<u64> {
+    let is_hex = word.len() > 2 && (word.starts_with("0x") || word.starts_with("0X"))
+    let base: u64 = if is_hex { 16 } else { 10 }
+    let out: u64 = 0
+    for i in (if is_hex { 2u64 } else { 0 })..word.len() {
+        let b = word.byte(i).to_u64()
+        let digit: u64 = if b >= '0' && b <= '9' { b - '0' } else if is_hex && b | 0x20 >= 'a' && b | 0x20 <= 'f' { (b | 0x20) - 'a' + 10 } else { return .None }
+        out = out * base + digit
+        if out > 0xffff { return .None }
+    }
+    if word.is_empty() { .None } else { .Some(out) }
+}
+
+/// The words of a code. Those in quotes can have spaces.
+priv fn code_words(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let is_quoted = false
+    for c in code.chars() {
+        if c == '"' {
+            if is_quoted || !word.is_empty() { out.push(std.mem.take(mut word)) }
+            is_quoted = !is_quoted
+        } else if !is_quoted && (std.text.is_whitespace(c) || c == '\\') {
+            if !word.is_empty() { out.push(std.mem.take(mut word)) }
+            if c == '\\' { word.push("\\") }
+        } else {
+            word.push(std.text.from_scalar(c))
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+test "the symbol of a field is found" {
+    assert shown_by("SYMBOL 183 \\f \"Symbol\" \\s 10 \\h") == "Symbol f0b7"
+    assert shown_by(" symbol 0xA7 \\s 12 \\f Wingdings ") == "Wingdings f0a7"
+    assert shown_by("SYMBOL 9786\\f\"Segoe UI Symbol\"") == "Segoe UI Symbol 263a"
+    for code in ["", "SYMBOL", "SYMBOL x", "SYMBOL 5", "SYMBOL 99999999999999999999", "PAGE 183", "SYMBOL 0x", "SYMBOL 183 \\f \"\""] { assert shown_by(code) == "" }
+    assert shown_by("SYMBOL 183 \\f") == "Symbol f0b7"
+}
+
+priv fn shown_by(code: str) -> str {
+    let .Some(found) = symbol_of(code) else { return "" }
+    let digits = std.text.Builder.new()
+    digits.push_hex(found.code.to_u64(), 4, .Lower)
+    "${found.font} ${digits.finish()}"
+}

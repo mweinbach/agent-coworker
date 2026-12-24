@@ -33,6 +33,18 @@
 /// - Numbered lists inside two bullets of a list each start at their own number. In Rust, the second one goes on from the first.
 /// - Tables, pictures, headings and lines inside a list in Markdown come after the items above them, and text around a picture
 ///   stays in its heading or cell. Rust puts them before the list, and the text before the table.
+/// - Markdown keeps items without text, the first numbers of lists in items, headings and code in items, and what stands in a quote:
+///   lists, code, headings and quotes. Rust leaves out the empty items, and takes the rest out of the item or quote.
+/// - Footnotes in Markdown (`[^1]`) become footnotes, and endnotes when the label is `e` with a number. In Rust they are text.
+/// - Equations in Markdown, LaTeX as "$$`x^2`$$" or in a block of code in the language `math`, are equations of Word. In Rust they are code. Runs of
+///   blocks can be `{"equation": "x^2"}`, and with `"equations": true` in `insert`, `replace`, `set_text` and new documents, LaTeX between bare
+///   dollar signs is one too. What can't be read as LaTeX is refused then, and stays code otherwise.
+/// - HTML in Markdown keeps its text and the looks that Markdown writers use it for: `<u>`, `<sup>`, `<br>`, `<mark>`, links, lists, tables.
+///   `<!-- page break -->` on a line of its own ends the page. In Rust it is left out. See `markdown_html`.
+/// - Emphasis in a quote whose style is in italics is upright, so that it can be seen.
+/// - A heading at the top with a note, a link, or words that look otherwise stays one, and doesn't become the title, which is only text.
+/// - Code in Markdown keeps the spaces at its ends.
+/// - The time for new and for copied lists grows with their number, and not with its square.
 /// - Only `<br>` is a line break in Markdown. In Rust, `<broken>` and `<bride>` are too.
 /// - A picture that is so flat that it would be less than a point high on the page is one point high. Rust refuses it.
 /// - A document whose author restricted editing keeps to that: a change that touches anything restricted is refused as a whole,

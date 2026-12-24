@@ -25,6 +25,9 @@ struct Reader {
     max_filled: u64
     /// Cells that were added to short rows.
     filled: u64 = 0
+    /// Whether footnotes are read, and the labels of those that were found, in lower case.
+    has_notes: bool = false
+    notes: std.BTreeSet<str> = std.BTreeSet.new()
 }
 
 fn Reader.read_blocks(mut r: Reader, text: str) {
@@ -44,7 +47,7 @@ fn Reader.open_container(mut r: Reader, one: Container) {
 fn Reader.close(mut r: Reader) {
     let node = r.tree.pop()
     match r.tree.nodes[node].kind {
-        .BlockQuote | .Item => r.containers.pop(),
+        .BlockQuote | .Item | .Note => r.containers.pop(),
         .List => {
             if r.tree.nodes[node].mark & LOOSE == 0 {
                 r.tighten(node)
@@ -150,7 +153,7 @@ fn Reader.read_block(mut r: Reader, text: str, from: u64) -> u64 {
             r.finish_list()
             let _ = r.tree.append(Node { kind: .BlockQuote })
             r.open_container(Container { depth: 0, is_quote: true })
-        } else {
+        } else if !r.open_note(text, mut line) {
             line = before
             break
         }
@@ -238,7 +241,7 @@ fn Reader.goes_on(mut r: Reader, b: [u8], from: u64) -> bool {
 
 /// Whether a line ends the paragraph before it.
 fn Reader.interrupts(mut r: Reader, b: [u8], from: u64, is_inside: bool) -> bool {
-    line_interrupts(b, from, is_inside) || from < b.len() && b[from] == '|' && r.is_table(b, from)
+    line_interrupts(b, from, is_inside) || from < b.len() && b[from] == '|' && r.is_table(b, from) || r.is_note(b, from, is_inside)
 }
 
 /// Whether a line that begins with `|` is the head of a table.
@@ -338,7 +341,7 @@ fn Reader.read_table(mut r: Reader, text: str, head: u64, body: u64, columns: u6
         if !r.containers.all_go_on(b, mut line) { break }
         line.all_spaces(b)
         // Every item ends a table, also one that couldn't end a paragraph.
-        if line_interrupts(b, line.at, false) { break }
+        if line_interrupts(b, line.at, false) || r.is_note(b, line.at, true) { break }
         let .Some(end) = r.read_row(text, line.at, columns, .TableRow) else { break }
         at = end
     }

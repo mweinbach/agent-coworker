@@ -89,17 +89,112 @@ test "a password for changing the file and the wish that it is only read are tak
     assert restrictions(short.write()?)?.protection.write_password is .None
 }
 
-test "places that were left open are mentioned, as they are lost" {
-    let doc = restricted_doc([(6, 0x10), (594, 1)])
+/// Bookmarks for protection, each with its start and end, who it is for and the columns of a table.
+fn with_places(mut doc: NewDoc, places: Vec<(u64, u64, i64, u64)>) {
+    let kinds = joined([[255, 255], longs([places.len().to_i64()]), shorts([8])])
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let about: Vec<Vec<u8>> = []
+    for i in 0..places.len() {
+        let (start, end, who, columns) = places[i]
+        kinds.push_bytes(shorts([0, who & 0xffff, 3, 0, 0]))
+        starts.push(start)
+        ends.push(end)
+        about.push(shorts([i.to_i64(), columns.to_i64()]))
+    }
+    starts.push(1000)
+    ends.push(1000)
+    doc.table(141, kinds)
+    doc.table(EXCEPTION_STARTS, new_stretches(starts, about))
+    doc.table(143, new_stretches(ends, []))
+    let people = shorts([-1, 2, 2])
+    for name in ["ACME\\ann", "b@example.org"] { people.push_bytes(joined([wide(name), shorts([0])])) }
+    doc.table(144, people)
+}
+
+test "places that were left open are still open, for the same people" {
+    let doc = new_doc()
+    doc.settings = zeros(616)
+    doc.settings[6] = 0x10
+    doc.settings[594] = 1
+    doc.para(BODY, [run("one two three")])
+    doc.para(BODY, [run("four")])
+    doc.row(["a", "b", "c"], [])
+    with_places(mut doc, [(4, 7, -1, 0), (8, 15, 2, 0), (19, 26, 1, 0x8201), (0, 3, -5, 0)])
     let bytes = doc.write()?
     assert restrictions(bytes)?.notes == NO_NOTES
-    // The list of tables ends before the place, so it takes a longer one.
-    let streams = doc.streams()
-    let at = 0x9a + EXCEPTIONS * 8
-    streams.main[0x98] = 164
-    put_long(mut streams.main, at, 4)
-    put_long(mut streams.main, at + 4, 8)
-    assert restrictions(streams.contained()?)?.notes == ["Places that the author left open for changes are restricted too, because they can't be taken over."]
+    let Document { parts, .. } = read(bytes)?
+    let xml = parts.body.xml.clone()
+    assert xml.contains("<w:permStart w:id=\"1\" w:edGrp=\"editors\"/><w:r><w:t xml:space=\"preserve\">one</w:t></w:r><w:permEnd w:id=\"1\"/>")
+    assert xml.contains("<w:permStart w:id=\"2\" w:edGrp=\"everyone\"/><w:r><w:t xml:space=\"preserve\">two</w:t></w:r><w:permEnd w:id=\"2\"/>")
+    assert xml.contains("<w:permStart w:id=\"3\" w:ed=\"b@example.org\"/>") && xml.contains("<w:permEnd w:id=\"3\"/>")
+    assert xml.contains("<w:permStart w:id=\"4\" w:ed=\"ACME\\ann\" w:colFirst=\"1\" w:colLast=\"1\"/>") && !xml.contains("bookmark")
+    parts.protection = restrictions(bytes)?.protection.clone()
+    let made = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?.restrictions()
+    assert made.protection.enforced() == .Some(.ReadOnly) && made.exceptions == 1 && made.named_exceptions == 3
+}
+
+test "places that nobody can be found for stay restricted, and it is said" {
+    for who in [0i64, 3, -7] {
+        let doc = restricted_doc([(6, 0x10), (594, 1)])
+        with_places(mut doc, [(0, 2, who, 0)])
+        let bytes = doc.write()?
+        assert restrictions(bytes)?.notes == [LOST_EXCEPTIONS] && !read(bytes)?.parts.body.xml.contains("perm")
+    }
+    // Without a restriction, there is nothing to say.
+    let doc = restricted_doc([])
+    with_places(mut doc, [(0, 2, 0, 0)])
+    assert restrictions(doc.write()?)?.notes == NO_NOTES
+}
+
+test "damaged places that were left open do no harm" {
+    let doc = restricted_doc([(6, 0x10), (594, 1)])
+    with_places(mut doc, [(0, 2, -1, 0), (1, 3, 1, 0xffff), (3, 1, 2, 0), (2, 2, -1, 0), (900, 4000000000, -1, 0)])
+    let whole = doc.tables.clone()
+    for table in 0..whole.len() {
+        for size in 0..whole[table].data.len() {
+            doc.tables[table].data = whole[table].data.slice(0, size)
+            let bytes = doc.write()?
+            let xml = read(bytes)?.parts.body.xml.clone()
+            assert xml.split("<w:permStart").len() == xml.split("<w:permEnd").len() && !xml.contains("bookmark")
+            let _ = restrictions(bytes)?
+        }
+        doc.tables[table].data = whole[table].data.clone()
+    }
+    // Numbers that no place has, as text of a stranger could be.
+    let e = Exceptions {}
+    let story = doc_files.wml.Story.new(0)
+    let _ = e.begin(mut story, "w:edGrp=\"everyone\"", .None)
+    for (text, left) in [("a<w:bookmarkStart w:id=\"7", "a<w:bookmarkStart w:id=\"7"), ("<w:bookmarkEnd w:id=\"7000000000\"/>b", "b"), ("<w:bookmarkStart w:id=\"7000000009\"/>c<w:bookmarkEnd w:id=\"7000000009\"/>", "c<w:permEnd w:id=\"10\"/>")] {
+        assert e.fill("$text") == left
+    }
+}
+
+test "locked styles stay locked, also those that are built in" {
+    let doc = restricted_doc([(594, 0x22)])
+    let sheet = style_sheet([normal(), NewStyle { name: "Own" }, NewStyle { name: "Free" }])
+    // The second style is locked by a flag, and the list of built-in ones locks all but three.
+    let from = 2 + 18
+    let entry = from + 2 + std.bytes.load_u16_le(sheet, from).to_u64()
+    sheet[entry + 2 + 9] = 2
+    let info = shorts([22 + 160 * 4, 3, 10, 1, 160, 15, 0, 0, 0, 0, 0, 4])
+    for i in 0..160 { info.push_bytes(shorts([if i == 0 || i == 92 || i == 159 { 0x1000 } else { 0x1001 }, 0])) }
+    doc.styles = joined([info, sheet[from..].to_vec()])
+    let bytes = doc.write()?
+    let found = restrictions(bytes)?
+    assert found.notes == NO_NOTES && found.protection.enforces_formatting()
+    let Document { parts, .. } = read(bytes)?
+    let .Some(latent) = parts.latent_styles else { fail error("No styles are locked.") }
+    assert latent.are_locked && latent.count == 160 && latent.others == ["Normal", "HTML Top of Form", "Light List"]
+    let locked: Vec<bool> = []
+    for style in parts.styles { locked.push(style.is_locked) }
+    assert locked == [false, true, false]
+    let docx = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?
+    let styles = docx.package.text("word/styles.xml")?
+    assert styles.contains("</w:docDefaults><w:latentStyles w:defLockedState=\"1\" w:count=\"160\"><w:lsdException w:name=\"Normal\" w:locked=\"0\"/>")
+    assert styles.contains("<w:name w:val=\"Own\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:locked/>") || styles.contains("<w:locked/>")
+    assert built_in_name(266) == .Some("TOC Heading") && built_in_name(90) == .Some("Plain Text") && built_in_name(153) == .Some("Balloon Text") && built_in_name(267) is .None
+    assert read(new_doc().write()?)?.parts.latent_styles is .None
 }
 
 test "damaged settings do no harm" {

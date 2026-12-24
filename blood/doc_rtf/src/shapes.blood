@@ -20,6 +20,10 @@ struct NewPicture {
     half: Option<u8> = .None,
     is_metafile: bool = false,
     is_bitmap: bool = false,
+    /// A bitmap as a screen had it: how many bits a pixel has, and how many bytes a row.
+    is_raw: bool = false,
+    pixel_bits: i64 = 1,
+    row_bytes: i64 = 0,
     across: PictureSide = PictureSide {},
     down: PictureSide = PictureSide {},
     alt: str = "",
@@ -30,6 +34,9 @@ fn NewPicture.apply(mut p: NewPicture, word: str, value: Option<i64>) {
     match word {
         "wmetafile" => p.is_metafile = true
         "dibitmap" => p.is_bitmap = true
+        "wbitmap" => p.is_raw = true
+        "wbmbitspixel" => p.pixel_bits = number
+        "wbmwidthbytes" => p.row_bytes = number
         "picw" => p.across.size = number
         "pich" => p.down.size = number
         "picwgoal" => p.across.goal = number
@@ -79,10 +86,44 @@ fn PictureSide.shown(s: PictureSide, own: i64) -> ShownSide {
     }
 }
 
+/// A file of the pixels of a screen. None for those with colors of a palette that isn't there.
+fn raw_bitmap(rows: [u8], width: i64, height: i64, row_bytes: i64, bits: i64) -> Option<Vec<u8>> {
+    if !(bits is 1 | 16 | 24 | 32) || width < 1 || height < 1 || width > 30000 || height > 30000 { return .None }
+    let own = (width * bits + 7) / 8
+    let step = if row_bytes >= own { row_bytes } else { (own + 1) / 2 * 2 }
+    if step > 200000 || step * height > rows.len.to_i64() { return .None }
+    let padded = (own + 3) / 4 * 4
+    let colors: u64 = if bits == 1 { 8 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity((padded * height).to_u64() + 70)
+    out.push_bytes(b"BM")
+    out.push_u32_le(54 + colors.to_u32() + (padded * height).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(54 + colors.to_u32())
+    out.push_u32_le(40)
+    out.push_u32_le(width.to_u32())
+    out.push_u32_le(height.to_u32())
+    out.push_u16_le(1)
+    out.push_u16_le(bits.to_u16())
+    for _ in 0..6 { out.push_u32_le(0) }
+    if bits == 1 {
+        out.push_u32_le(0)
+        out.push_u32_le(0xffffff)
+    }
+    // The rows of a file go from the bottom to the top.
+    for k in 0..height {
+        let from = ((height - 1 - k) * step).to_u64()
+        out.push_bytes(rows[from..from + own.to_u64()])
+        for _ in own..padded { out.push_byte(0) }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
 /// The picture as it stands in the text. None if it is of a kind that can't be shown.
 fn NewPicture.finish(move p: NewPicture, mut media: doc_files.wml.Media) -> Option<doc_files.wml.Drawing> {
     let bytes = std.bytes.Bytes.into_vec(std.mem.replace(mut p.bytes, std.bytes.Bytes.new()))
-    if p.is_bitmap {
+    if p.is_raw {
+        bytes = raw_bitmap(bytes, p.across.size, p.down.size, p.row_bytes, p.pixel_bits)?
+    } else if p.is_bitmap {
         bytes = doc_files.wml.bitmap_file(bytes)?
     } else if p.is_metafile && !std.bytes.starts_with(bytes, b"\xd7\xcd\xc6\x9a") {
         // The size is in hundredths of a millimeter.
@@ -125,6 +166,9 @@ struct NewShape {
     old_kind: Option<i64> = .None,
     /// Several shapes as one. Those in it are shown, each on its own.
     is_group: bool = false,
+    /// For the older drawings: whether it is said what it is, and whether that is something that can't be shown.
+    has_kind: bool = false,
+    is_unknown: bool = false,
 }
 
 /// Where `own` is on the page, if `from` to `to` in the scale of its group is `start` to `end` there.

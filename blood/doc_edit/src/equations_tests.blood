@@ -1,0 +1,86 @@
+/// Equations in Markdown and in operations.
+namespace doc_edit
+
+/// The paragraphs of the body, with their equations as LaTeX in braces, or in double ones for those that stand alone.
+priv fn texts_with_latex(d: doc_files.Docx) -> str {
+    let out: Vec<str> = []
+    let x: view office_files.Xml = d.package.trees[d.main]
+    for p in x.find_all(d.body(), "p") {
+        let line = ""
+        let next = x.next_inside(p, p)
+        while next is .Some(node) {
+            if x.is(node, "m:oMath") || x.is(node, "m:oMathPara") {
+                let latex = drawing_math.read(x, node).to_latex()
+                line.push(if x.is(node, "m:oMath") { "{$latex}" } else { "{{$latex}}" })
+                next = x.next_after(p, node)
+                continue
+            }
+            if x.is(node, "t") { line.push(x.text(node)) }
+            next = x.next_inside(p, node)
+        }
+        if !line.is_empty() { out.push(line) }
+    }
+    std.text.join(out, "|")
+}
+
+priv fn written(text: str) -> str fails { Error } { texts_with_latex(open_file(create(NewDocument { markdown: .Some("$text") }, sample_options(false))?.bytes)?) }
+
+test "equations in Markdown are equations of Word" {
+    assert written("So $$`\\frac{a}{b}`$$ is **$$`x^2`$$** or $$`y`$$.")? == "So {\\frac{a}{b}} is {x^2} or {y}."
+    assert written("```math\nx_1 \\\\ x_2\n```")? == "{{\\begin{gathered}x_1 \\\\ x_2\\end{gathered}}}"
+    assert written("1. a\n\n   ```math\n   x\n   ```\n2. $$`y`$$\n\n> $$`z`$$")? == "a|{{x}}|{y}|{z}"
+    assert written("| a | b |\n|---|---|\n| $$`\\left\\|x\\right\\|`$$ | $$``c``$$ |")? == "a|b|{\\left|x\\right|}|{c}"
+    // Text that only looks like one, and what isn't LaTeX.
+    assert written("\\$$`x`$$ and $$`y` and `z`$$ and $$ `w` $$")? == "$$x$$ and $$y and z$$ and $$ w $$"
+    assert written("$$`\\frac{`$$\n\n```math\n\\nothing{\n```")? == "$$\\frac{$$|\\nothing{"
+    assert written("Pay $$5 or $$10 for $$x$$")? == "Pay $$5 or $$10 for $$x$$"
+}
+
+test "dollar signs mark equations when they are asked for" {
+    for (text, wanted) in [
+        ("As $$x_1 * y_1 * z$$ costs $$5 or $$10 and \\$$y\\$$", "As $$`x_1 * y_1 * z`$$ costs $$5 or $$10 and \\$$y\\$$"),
+        ("$$$$\n\\frac{a}{b}\n$$$$\ntext", "```math\n\\frac{a}{b}\n```\ntext"),
+        ("> - $$$$a\n>   + b$$$$\n> end", "> - ```math\n>   a + b\n>   ```\n> end"),
+        ("`$$x$$` and ``$$y` $$`` and $$z$$", "`$$x$$` and ``$$y` $$`` and $$`z`$$"),
+        ("```\n$$x$$\n```\n$$x$$", "```\n$$x$$\n```\n$$`x`$$"),
+        ("1. ~~~ sh\n   $$x$$\n   ```\n   ~~~\n2. $$x$$", "1. ~~~ sh\n   $$x$$\n   ```\n   ~~~\n2. $$`x`$$"),
+        ("| $$a | b$$ |\n|---|---|\n| $$\\|x\\|$$ | $$c$$ |", "| $$a | b$$ |\n|---|---|\n| $$`\\|x\\|`$$ | $$`c`$$ |"),
+        ("one $$$$x$$$$ two $$$$\n\nthree$$$$", "one $$`x`$$ two $$$$\n\nthree$$$$"),
+        ("$$x\n+y$$ \u{e9}$$\u{3b1}$$", "$$`x +y`$$ \u{e9}$$`\u{3b1}`$$"),
+    ] { assert marked_markdown(text)? == wanted }
+    let wrong = try marked_markdown("a $$\\frac{$$")
+    assert wrong is .Err(e) && e.message.starts_with("The equation \"\\\\frac{\" can't be read as LaTeX.")
+}
+
+test "marking equations takes time that grows with the text" {
+    // Without a partner that is right, or in code, dollar signs stay.
+    for piece in ["$$$$ ", "`", "$$a ", "| $$", "``` a\n", "\\", "a`$$b"] {
+        let text = std.text.repeat(piece, 100000)
+        assert marked_markdown(text)? == text
+    }
+    assert split_equations(plain(std.text.repeat("$$a ", 100000)))?.len() == 1
+    assert marked_markdown(std.text.repeat("> $$$$x\n", 1000))?.len() > 1000
+}
+
+test "operations write equations as LaTeX" {
+    let options = sample_options(false)
+    let file = create(NewDocument { markdown: .Some("One\n\nTwo") }, options)?.bytes
+    let d = open_file(file)?
+    let ids: Vec<str> = []
+    for block in d.body_blocks() { ids.push(block.id().to_owned()) }
+    let ops = "[{\"op\":\"insert\",\"after\":\"${ids[0]}\",\"blocks\":[{\"type\":\"paragraph\",\"runs\":[\"As \",{\"equation\":\"x^2\",\"color\":\"FF0000\",\"size\":20},\" grows\"]},{\"type\":\"paragraph\",\"runs\":[{\"equation\":\"\\\\sqrt{2}\"}]}]},"
+    let more = "{\"op\":\"insert\",\"at\":\"end\",\"equations\":true,\"markdown\":\"of $$a_1$$\",\"blocks\":[]},{\"op\":\"insert\",\"at\":\"end\",\"equations\":true,\"blocks\":[{\"type\":\"table\",\"rows\":[[\"a\",\"$$b$$ for $$5\"]]},{\"type\":\"paragraph\",\"text\":\"$$$$c$$$$\"}]},"
+    let last = "{\"op\":\"set_text\",\"block\":\"${ids[1]}\",\"text\":\"Now $$y$$\",\"equations\":true}]"
+    for track in [false, true] {
+        let how = sample_options(track)
+        let new = open_file(apply(file, ops_of("$ops$more$last")?, how)?.bytes)?
+        let shown = texts_with_latex(new)
+        assert shown == "One|As {x^2} grows|{{\\sqrt{2}}}|Now {y}|of {a_1}|a|{b} for $$5|{{c}}"
+        let xml = body_xml(new)
+        assert xml.contains("<w:color w:val=\"FF0000\"/><w:sz w:val=\"40\"/>")
+    }
+    for (op, wanted) in [("{\"equation\":\"\\\\frac{\"}", "can't be read as LaTeX"), ("{\"equation\":\" \"}", "empty"), ("{\"equation\":\"x\",\"text\":\"y\"}", "unknown field `text`")] {
+        let said = refusal("[{\"op\":\"insert\",\"at\":\"end\",\"blocks\":[{\"type\":\"paragraph\",\"runs\":[$op]}]}]")
+        assert said.contains(wanted)
+    }
+}

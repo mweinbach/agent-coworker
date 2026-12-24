@@ -1,66 +1,1000 @@
 // A whole document as Markdown.
+//
+// What Markdown has a form for comes back when the text becomes a document again: headings, emphasis, links, lists with their
+// numbers, quotes, code, tables, notes, lines and pages that end. What it has no form for is said in comments of HTML
+// (`<!-- .. -->`), which a model reads and `doc_edit` leaves out: comments of people, tracked changes, merged cells, headers and footers.
 
 namespace documents
 
-/// The whole document as Markdown. It has no escapes, as it is for reading and not for showing.
+/// Why some lines are said once more, or not. See [[to_markdown]].
+priv const MAX_CHANGES: u64 = 20
+/// Most merged cells that are named under a table, and most texts of headers and footers.
+priv const MAX_MERGED: u64 = 40
+priv const MAX_BANDS: u64 = 40
+/// Text boxes in others past this depth are left out.
+priv const MAX_BOXES: u64 = 16
+
+/// An item of a list that is open.
+@derive(Eq)
+priv struct OpenItem {
+    /// The list in the document that it is of.
+    list: i64
+    level: u64
+    /// Where its text starts on the page, in points.
+    left: f64
+    /// What all lines in it begin with: the signs of the quotes around it, and spaces.
+    front: str
+    is_ordered: bool
+    mark: u8
+    /// The number that the next item has.
+    next: i64
+    /// How many quotes are around it, with those that its own list is in.
+    quotes: u64
+    /// Whether there is nothing in it yet.
+    is_empty: bool
+}
+
+/// Where a block goes: in this many of the open items, and in this many quotes in them, or around all when `items` is 0.
+@derive(Copy, Eq)
+priv struct Holder { items: u64 = 0, quotes: u64 = 0 }
+
+/// What was written last.
+@derive(Copy, Eq)
+priv enum Last { Nothing, Item, Block, Table }
+
+priv struct MarkdownWriter {
+    docx: view doc_files.Docx
+    tree: u64
+    notes: view NoteNumbers
+    /// Lines about comments and changes, by the ids of paragraphs. What was said is taken out.
+    remarks: std.BTreeMap<str, Vec<str>>
+    out: str = ""
+    items: Vec<OpenItem> = []
+    last: Last = .Nothing
+    /// What its lines begin with.
+    last_front: str = ""
+    /// How many levels headings go down, because the title is a heading here.
+    shift: u64 = 0
+    /// How the text of styles looks: by its id.
+    bases: std.BTreeMap<str, StyleBase> = std.BTreeMap.new()
+    /// Whether the usual text has letters of one width, so that these say nothing.
+    is_mono: bool = false
+}
+
+/// What a paragraph style says about text without looks of its own.
+@derive(Eq)
+priv struct StyleBase { name: str, is_bold: bool, is_italic: bool, is_struck: bool, is_underlined: bool, is_mono: bool, is_quote: bool, left: f64 }
+
+/// The whole document as Markdown.
+///
+/// Read again by `doc_edit`, it gives the same document as far as Markdown goes: text, headings, emphasis, links, lists with their
+/// numbers and tasks, quotes, code, tables with their sides, notes, lines and ends of pages. The title is a `#` heading, and those of
+/// the document are a level lower then.
+///
+/// What a reader has to know besides is in comments of HTML, next to the text that they are about: `<!-- comment by .. -->`,
+/// `<!-- reply by .. -->`, `<!-- tracked: insertion by .. -->`, `<!-- merged cells: .. -->`, `<!-- labeled a. -->` for a list whose
+/// numbers look otherwise, and `<!-- header: .. -->` and `<!-- footer: .. -->` at the end. Objects are in brackets: `[picture: ..]`,
+/// `[chart: ..]` with its values, `[text box: ..]`. Equations are LaTeX, as "$$`x^2`$$" or a
+/// block of `math`, which become equations again. `<!-- spoken: .. -->` has the small text over other text in Japanese or Chinese.
+///
+/// Not said: fonts, sizes, colors and spacing ([[blocks]] has these), empty paragraphs, and which language code is in. Labels that
+/// are more than a number, as `1.2.3` or `(a)`, are text. Two blocks of code without anything between them are one. A list in Word that
+/// goes in by two levels at once goes in by one.
 pub fn to_markdown(docx: doc_files.Docx) -> str {
     let blocks = docx.body_blocks()
     let notes = NoteNumbers.of(blocks)
-    let out = ""
-    push_markdown(mut out, blocks, notes)
-    push_notes(mut out, docx, notes, .Markdown)
-    let end = end_of(out)
-    if end + 1 == out.len() && out.ends_with("\n") { return out }
-    "${out[0..end]}\n"
+    let remarks = remarks_of(docx)
+    let w = MarkdownWriter { docx, tree: docx.main, notes, remarks: remarks.lines }
+    w.is_mono = w.base_of("").is_mono
+    if has_title_first(w, blocks) { w.shift = 1 }
+    w.write_blocks(blocks)
+    w.write_notes("footnotes", notes.foot, "")
+    w.write_notes("endnotes", notes.end, "e")
+    w.write_rest(remarks.loose)
+    let end = end_of(w.out)
+    "${w.out[0..end]}\n"
 }
 
-priv const MARKS: str = "#######"
-
-priv fn push_markdown(mut out: str, blocks: [doc_files.Block], notes: NoteNumbers) {
-    let is_in_list = false
-    let line = ""
+/// Whether the text begins with a title. Headings are below it, as Markdown has one kind of both.
+priv fn has_title_first(w: MarkdownWriter, blocks: [doc_files.Block]) -> bool {
     for block in blocks {
-        if block.para() is .Some(p) {
-            line.clear()
-            push_shown(mut line, p, notes, .Markdown)
-            let text = trimmed_end(line)
-            if text.is_empty() { continue }
-            let is_item = p.label.is_some() && p.props.outline.is_none()
-            if is_in_list && !is_item { out.push("\n") }
-            is_in_list = is_item
-            if p.props.outline is .Some(level) {
-                if level < 6 {
-                    out.push(MARKS[0..level + 1])
-                    out.push(" ")
+        let .Some(p) = block.para() else { return false }
+        if trimmed(p.text).is_empty() { continue }
+        return is_title(w, p)
+    }
+    false
+}
+
+priv fn is_title(w: MarkdownWriter, p: doc_files.Para) -> bool {
+    let .Some(id) = p.props.style else { return false }
+    let .Some(style) = w.docx.formats.styles.get(id) else { return false }
+    p.props.outline.is_none() && std.text.eq_ignore_ascii_case(style.name, "title")
+}
+
+priv const MONOSPACED: [str; 25] = [
+    "consolas", "courier", "courier new", "menlo", "monaco", "cascadia mono", "cascadia code", "lucida console", "source code pro", "fira code", "fira mono",
+    "jetbrains mono", "dejavu sans mono", "liberation mono", "ubuntu mono", "sf mono", "roboto mono", "noto sans mono", "noto mono", "ibm plex mono",
+    "andale mono", "inconsolata", "lucida sans typewriter", "letter gothic", "courier prime",
+]
+
+priv fn is_monospaced(font: Option<str>) -> bool {
+    let .Some(name) = font else { return false }
+    let wanted = std.text.ascii_lower_str(name)
+    for one in MONOSPACED { if one == wanted { return true } }
+    false
+}
+
+priv fn MarkdownWriter.base_of(mut w: MarkdownWriter, style: str) -> StyleBase {
+    if w.bases.get_cloned(style) is .Some(known) { return known }
+    let look = w.docx.formats.paragraph(doc_files.ParaProps { style: if style.is_empty() { .None } else { .Some("$style") } }, .None)
+    let name = if w.docx.formats.styles.get(style) is .Some(found) { std.text.ascii_lower_str(found.name) } else { "" }
+    let made = StyleBase {
+        is_bold: look.run.bold == .Some(true), is_italic: look.run.italic == .Some(true), is_struck: look.run.strike == .Some(true),
+        is_underlined: look.run.underline == .Some(true), is_mono: is_monospaced(look.run.font), is_quote: name == "quote" || name == "intense quote" || name == "block text",
+        left: look.para.left ?? 0.0, name,
+    }
+    w.bases.insert("$style", made.clone())
+    made
+}
+
+// ---- Blocks ----
+
+priv fn MarkdownWriter.write_blocks(mut w: MarkdownWriter, blocks: [doc_files.Block]) {
+    let i: u64 = 0
+    while i < blocks.len() {
+        if blocks[i].table() is .Some(t) { w.write_table(t) } else if blocks[i].para() is .Some(p) {
+            if w.is_code(p) {
+                let end = i + 1
+                // Other programs have a paragraph for each line of code.
+                if !has_lines(p) { while end < blocks.len() && w.goes_on_as_code(p, blocks[end]) { end += 1 } }
+                w.write_code(blocks[i..end])
+                i = end
+                continue
+            }
+            w.write_para(p)
+        }
+        i += 1
+    }
+}
+
+priv fn MarkdownWriter.is_code(mut w: MarkdownWriter, p: doc_files.Para) -> bool {
+    if w.is_mono || p.label.is_some() || p.props.outline.is_some() || p.text.is_empty() { return false }
+    w.base_of(p.props.style ?? "").is_mono
+}
+
+priv fn has_lines(p: doc_files.Para) -> bool { p.text.contains("\n") }
+
+/// Whether a block is the next line of code after this one. An empty line belongs to it only when the style says so.
+priv fn MarkdownWriter.goes_on_as_code(mut w: MarkdownWriter, first: doc_files.Para, next: doc_files.Block) -> bool {
+    let .Some(p) = next.para() else { return false }
+    if p.props.style != first.props.style || p.label.is_some() || has_lines(p) { return false }
+    (p.props.left ?? 0.0) == (first.props.left ?? 0.0)
+}
+
+/// What the lines of a block begin with.
+priv fn MarkdownWriter.front(w: MarkdownWriter, holder: Holder) -> str {
+    let out = if holder.items > 0 { w.items[holder.items - 1].front.clone() } else { "" }
+    out.push(std.text.repeat("> ", holder.quotes))
+    out
+}
+
+/// Adds lines, each with `front`.
+priv fn MarkdownWriter.push_lines(mut w: MarkdownWriter, front: str, text: str) {
+    for line in text.split("\n") {
+        if line.is_empty() { w.out.push(trimmed_end(front)) } else {
+            w.out.push(front)
+            w.out.push(line)
+        }
+        w.out.push("\n")
+    }
+}
+
+/// An empty line, with the quotes that go on from the last block to one whose lines begin with `front`.
+priv fn MarkdownWriter.gap(mut w: MarkdownWriter, front: str) {
+    if w.last == .Nothing { return }
+    let same: u64 = 0
+    while same < std.num.min(front.len(), w.last_front.len()) && front.byte(same) == w.last_front.byte(same) { same += 1 }
+    w.out.push(trimmed_end("${front[0..same]}"))
+    w.out.push("\n")
+}
+
+/// Adds a block that has no number.
+priv fn MarkdownWriter.put(mut w: MarkdownWriter, holder: Holder, text: str) {
+    w.items = w.items.slice(0, holder.items)
+    let front = w.front(holder)
+    // What an item without text begins with comes right below its number, or it isn't in it.
+    let is_first = if holder.items > 0 { w.items[holder.items - 1].is_empty } else { false }
+    if !is_first { w.gap(front) }
+    if holder.items > 0 { w.items[holder.items - 1].is_empty = false }
+    w.push_lines(front, text)
+    w.last = .Block
+    w.last_front = front
+}
+
+priv fn has_left_border(p: doc_files.Para) -> bool { p.props.left_border().is_some() && p.props.right_border().is_none() }
+
+/// Which of the open items and quotes a paragraph without a number belongs to. That can only be seen by where it starts.
+priv fn MarkdownWriter.holder_of(w: MarkdownWriter, left: f64, is_quote: bool) -> Holder {
+    let n = w.items.len()
+    let level_with: u64 = 0
+    for k in 0..n {
+        let item: view OpenItem = w.items[n - 1 - k]
+        let more = left - item.left
+        if item.left < 0.5 || more < -1.0 || !is_quote && item.quotes > 0 { continue }
+        if !is_quote { return Holder { items: n - k } }
+        let quotes = (more / 18.0).round()
+        if std.f64.abs(more - quotes * 18.0) > 2.0 || quotes > 20.0 { continue }
+        // A quote starts further in than the text of its item, but others than we may not do that.
+        if quotes < 0.5 && item.quotes == 0 {
+            if level_with == 0 { level_with = n - k }
+            continue
+        }
+        return Holder { items: n - k, quotes: std.num.max(quotes, 0.0).to_u64() }
+    }
+    if level_with > 0 { return Holder { items: level_with, quotes: 1 } }
+    Holder { quotes: if is_quote { std.f64.clamp((left / 18.0).round(), 1.0, 20.0).to_u64() } else { 0 } }
+}
+
+/// Where a paragraph without a number goes.
+priv fn MarkdownWriter.place_of(mut w: MarkdownWriter, p: doc_files.Para, inset: f64) -> Holder {
+    let base = w.base_of(p.props.style ?? "")
+    let left = (p.props.left ?? 0.0) - inset
+    // The first quote of a style can start anywhere.
+    if base.is_quote { return w.holder_of(left - base.left + 18.0, true) }
+    w.holder_of(left, has_left_border(p))
+}
+
+priv fn MarkdownWriter.write_code(mut w: MarkdownWriter, blocks: [doc_files.Block]) {
+    let text = ""
+    let remarks: Vec<str> = []
+    for i in 0..blocks.len() {
+        let .Some(p) = blocks[i].para() else { continue }
+        if i > 0 { text.push("\n") }
+        for piece in p.pieces {
+            match piece.kind {
+                .Text | .Tab => text.push(p.text_of(piece))
+                .Break => text.push("\n")
+                _ => {
+                    let atoms: Vec<Atom> = []
+                    w.push_piece(mut atoms, p, piece, .Paragraph)
+                    for atom in atoms { if atom.kind == .Comment { remarks.push(atom.text.clone()) } else { text.push(atom.text) } }
                 }
             }
-            if p.label is .Some(label) {
-                if is_item { push_indent(mut out, p.props.num_level ?? 0) }
-                out.push(if label.is_bullet { "-" } else { label.text })
-                out.push(" ")
-            }
-            out.push(text)
-            out.push(if is_item { "\n" } else { "\n\n" })
-        } else if block.table() is .Some(t) {
-            if is_in_list { out.push("\n") }
-            is_in_list = false
-            for r in 0..t.rows.len() {
-                let row = t.rows[r]
-                out.push("| ")
-                for c in 0..row.cells.len() {
-                    if c > 0 { out.push(" | ") }
-                    push_cell(mut out, row.cells[c].blocks, notes, .Markdown)
-                }
-                out.push(" |\n")
-                if r == 0 {
-                    out.push("|")
-                    for _ in 0..std.num.max(row.cells.len(), 1) { out.push(" --- |") }
-                    out.push("\n")
-                }
-            }
-            out.push("\n")
+        }
+        remarks.append_move(w.take_remarks(p.id))
+    }
+    let .Some(first) = blocks[0].para() else { return }
+    let base = w.base_of(first.props.style ?? "")
+    let shown = trimmed_end(text)
+    if shown.is_empty() { return }
+    let holder = w.place_of(first, base.left)
+    w.put(holder, fenced(shown, ""))
+    if !remarks.is_empty() { w.put(holder, std.text.join(remarks, "\n")) }
+}
+
+/// Code between fences that are longer than those in it.
+priv fn fenced(text: str, language: str) -> str {
+    let (most, run): (u64, u64) = (2, 0)
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        most = std.num.max(most, run)
+    }
+    let fence = std.text.repeat("`", most + 1)
+    "$fence$language\n$text\n$fence"
+}
+
+priv fn MarkdownWriter.take_remarks(mut w: MarkdownWriter, id: str) -> Vec<str> { w.remarks.remove(id) ?? [] }
+
+/// An equation as LaTeX.
+priv fn MarkdownWriter.latex(w: MarkdownWriter, node: office_files.NodeId) -> str { drawing_math.read(w.docx.package.trees[w.tree], node).to_latex() }
+
+/// The equation that is all there is in a paragraph, and stands there in the size of one of its own.
+priv fn MarkdownWriter.lone_equation(w: MarkdownWriter, p: doc_files.Para) -> Option<str> {
+    let out: Vec<str> = []
+    for piece in p.pieces {
+        if piece.kind is .Math(_) && w.docx.package.trees[w.tree].is(piece.node, "m:oMathPara") { out.push(w.latex(piece.node)) } else if !trimmed(p.text_of(piece)).is_empty() || !(piece.kind is .Text | .Tab | .Break) { return .None }
+    }
+    if out.is_empty() { .None } else if out.len() == 1 { .Some(out[0].clone()) } else { .Some("\\begin{gathered}${std.text.join(out, " \\\\ ")}\\end{gathered}") }
+}
+
+priv fn MarkdownWriter.write_para(mut w: MarkdownWriter, p: doc_files.Para) {
+    if w.lone_equation(p) is .Some(equation) {
+        if p.label.is_none() && !equation.is_empty() {
+            let holder = w.place_of(p, 0.0)
+            w.put(holder, fenced(equation, "math"))
+            let remarks = w.take_remarks(p.id)
+            if !remarks.is_empty() { w.put(holder, std.text.join(remarks, " ")) }
+            return
         }
     }
+    let heading: Option<u64> = if p.props.outline is .Some(level) { .Some(std.num.min(level + 1 + w.shift, 6)) } else if is_title(w, p) { .Some(1) } else { .None }
+    let spot: Spot = if heading.is_some() { .Heading } else { .Paragraph }
+    let atoms = w.atoms_in(p, spot)
+    let remarks = w.take_remarks(p.id)
+    if heading is .Some(level) {
+        if p.label is .Some(label) { if !label.text.is_empty() { atoms = joined_atoms(label_text(label), atoms) } }
+        w.write_heading(p, level, atoms, remarks)
+        return
+    }
+    if p.label is .Some(label) {
+        if w.write_item(p, label, atoms, remarks.clone()) { return }
+        // A label that Markdown has no form for is text.
+        atoms = joined_atoms(label_text(label), atoms)
+        w.write_text(w.literal_place(p), atoms, remarks)
+        return
+    }
+    if atoms.is_empty() {
+        let is_line = p.pieces.is_empty() && (p.props.bottom().is_some() || p.props.top().is_some()) && p.props.left_border().is_none()
+        if is_line { w.put(Holder {}, "---") }
+        if !remarks.is_empty() { w.put(Holder {}, std.text.join(remarks, " ")) }
+        return
+    }
+    w.write_text(w.place_of(p, 0.0), atoms, remarks)
+}
+
+/// The label of an item as text. That of a symbol font may be a sign that only that font has.
+priv fn label_text(label: doc_files.Label) -> str { if label.is_bullet { "-" } else { "${label.text}" } }
+
+priv fn joined_atoms(label: str, atoms: Vec<Atom>) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    push_atom(mut out, Atom.of("$label "))
+    for atom in atoms { push_atom(mut out, atom.clone()) }
+    settled_atoms(out)
+}
+
+/// The place of an item whose label is text: in the item above that it goes further in than.
+priv fn MarkdownWriter.literal_place(w: MarkdownWriter, p: doc_files.Para) -> Holder {
+    let level = p.props.num_level ?? 0
+    let n = w.items.len()
+    while n > 0 && w.items[n - 1].level >= level { n -= 1 }
+    Holder { items: n }
+}
+
+priv fn MarkdownWriter.write_heading(mut w: MarkdownWriter, p: doc_files.Para, level: u64, atoms: Vec<Atom>, remarks: Vec<str>) {
+    let place = if has_left_border(p) { w.place_of(p, 0.0) } else { Holder {} }
+    if atoms.is_empty() {
+        if !remarks.is_empty() { w.put(place, std.text.join(remarks, " ")) }
+        return
+    }
+    let line = "${std.text.repeat("#", level)} ${write_atoms(atoms, .Heading)}"
+    for remark in remarks { line.push(" $remark") }
+    w.put(place, line)
+}
+
+/// A paragraph of text. Comments that it begins with would take all of it with them, so they get a line of their own.
+priv fn MarkdownWriter.write_text(mut w: MarkdownWriter, holder: Holder, atoms: Vec<Atom>, remarks: Vec<str>) {
+    let rest = atoms.clone()
+    while !rest.is_empty() && rest[0].kind == .Comment {
+        w.put(holder, rest[0].text)
+        rest = rest.slice(1, rest.len())
+    }
+    if rest.is_empty() {
+        if !remarks.is_empty() { w.put(holder, std.text.join(remarks, " ")) }
+        return
+    }
+    w.put(holder, with_remarks(write_atoms(rest, .Paragraph), remarks))
+}
+
+priv fn with_remarks(move text: str, remarks: Vec<str>) -> str {
+    for remark in remarks { text.push("${if text.is_empty() { "" } else { " " }}$remark") }
+    text
+}
+
+// ---- Lists ----
+
+/// The number that a label shows, when it is one that Markdown can write.
+priv fn MarkdownWriter.number_of(w: MarkdownWriter, p: doc_files.Para, label: doc_files.Label) -> Option<i64> {
+    let text: view str = label.text
+    if text.len() < 2 || !(text.byte(text.len() - 1) is '.' | ')') { return .None }
+    let level = p.props.num_level ?? 0
+    let .Some(own) = w.docx.formats.numbering.level(p.props.num_id ?? 0, level) else { return .None }
+    // One with the numbers of the levels above, or with words, says more than a number.
+    if own.text.len() != 3 || !own.text.starts_with("%${level + 1}") { return .None }
+    let shown = "${text[0..text.len() - 1]}"
+    // 0 has no letter.
+    let made = match if shown == "0" { "decimal" } else { own.format.clone() } {
+        "lowerLetter" | "upperLetter" => letters_value(shown)
+        "lowerRoman" | "upperRoman" => roman_value(shown)
+        _ => {
+            if !is_all_digits(shown) || shown.len() > 9 { return .None }
+            let number: Option<i64> = try std.num.parse_i64(shown)
+            number ?? { return .None }
+        }
+    }
+    if made < 0 { .None } else { .Some(made) }
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// 1 for `a`, and 27 for `aa`. Less than 0 for other text.
+priv fn letters_value(text: str) -> i64 {
+    if text.is_empty() || text.len() > 30 { return -1 }
+    let first = text.byte(0) | 0x20
+    for i in 0..text.len() { if text.byte(i) | 0x20 != first { return -1 } }
+    if first < 'a' || first > 'z' { return -1 }
+    (text.len() - 1).to_i64() * 26 + (first - 'a').to_i64() + 1
+}
+
+priv fn roman_value(text: str) -> i64 {
+    let total: i64 = 0
+    let last: i64 = 0
+    for k in 0..text.len() {
+        let value: i64 = match text.byte(text.len() - 1 - k) | 0x20 { 'i' => 1, 'v' => 5, 'x' => 10, 'l' => 50, 'c' => 100, 'd' => 500, 'm' => 1000, _ => return -1 }
+        if value < last { total -= value } else {
+            total += value
+            last = value
+        }
+    }
+    if text.is_empty() || total > 4999 { -1 } else { total }
+}
+
+/// Whether new lists have labels like this on this level, so that nobody has to be told.
+priv fn is_usual(level: doc_files.Level, at: u64) -> bool {
+    let formats = ["decimal", "lowerLetter", "lowerRoman"]
+    level.format == formats[at % 3] && level.text.ends_with(".")
+}
+
+/// Whether an item is in the one before it (1), next to it (0), or further out (-1). Items of one list have levels for that. Word
+/// often makes a list in a list as one of its own on the first level, and then only the place on the page says so. The quotes that it is
+/// in move it too, and don't count.
+priv fn depth_after(last: OpenItem, list: i64, level: u64, at: f64, quotes: u64) -> i64 {
+    let left = at - (quotes.to_f64() - last.quotes.to_f64()) * 18.0
+    if last.list == list || (last.left == 0.0 && at == 0.0) {
+        return if level > last.level { 1 } else if level == last.level { 0 } else { -1 }
+    }
+    if left > last.left + 1.0 { 1 } else if left < last.left - 1.0 { -1 } else { 0 }
+}
+
+/// Writes an item of a list. False when its label can't be one in Markdown.
+priv fn MarkdownWriter.write_item(mut w: MarkdownWriter, p: doc_files.Para, label: doc_files.Label, atoms: Vec<Atom>, move remarks: Vec<str>) -> bool {
+    let number: i64 = 0
+    if !label.is_bullet {
+        if label.text.is_empty() { return false }
+        number = w.number_of(p, label) ?? { return false }
+    }
+    let level = p.props.num_level ?? 0
+    let base = w.base_of(p.props.style ?? "")
+    let list = p.props.num_id ?? 0
+    let left = p.props.left ?? 0.0
+    let quotes: u64 = 0
+    if base.is_quote { quotes = std.f64.clamp(((left - 27.0 - level.to_f64() * 18.0) / 18.0).round(), 1.0, 20.0).to_u64() }
+    while !w.items.is_empty() {
+        let last: view OpenItem = w.items[w.items.len() - 1]
+        if depth_after(last, list, level, left, quotes) >= 0 && last.quotes <= quotes { break }
+        let _ = w.items.try_pop()
+    }
+    let before: Option<OpenItem> = .None
+    if !w.items.is_empty() && depth_after(w.items[w.items.len() - 1], list, level, left, quotes) == 0 { before = w.items.try_pop() }
+    // One in fewer quotes than this isn't of the same list.
+    if before is .Some(old) { if old.quotes != quotes { before = .None } }
+    let mark: u8 = if label.is_bullet { '-' } else { '.' }
+    let goes_on = false
+    if before is .Some(old) {
+        goes_on = old.is_ordered == !label.is_bullet && (label.is_bullet || old.next == number)
+        if goes_on { mark = old.mark } else if old.mark == mark { mark = if mark == '-' { '*' } else { ')' } }
+    }
+    let around: u64 = if w.items.is_empty() { 0 } else { w.items[w.items.len() - 1].quotes }
+    let sign = if label.is_bullet { std.text.from_scalar(mark.to_u32()) } else { "$number${std.text.from_scalar(mark.to_u32())}" }
+    // The labels that are shown on the page, when they aren't what these numbers become.
+    if !goes_on && !label.is_bullet {
+        if w.docx.formats.numbering.level(p.props.num_id ?? 0, level) is .Some(own) {
+            if !(own.format == "decimal" && level == 0) && !is_usual(own, w.items.len()) { remarks.push("<!-- labeled ${comment_text(label.text)} -->") }
+        }
+    }
+    let front = w.front(Holder { items: w.items.len(), quotes: quotes - around })
+    // Comments that the text begins with go to its end.
+    let shown: Vec<Atom> = []
+    for atom in atoms { if shown.is_empty() && atom.kind == .Comment { remarks.push(atom.text.clone()) } else { shown.push(atom.clone()) } }
+    let task = take_task(mut shown)
+    let text = with_remarks("$task${write_atoms(shown, .Paragraph)}", remarks)
+    // Only a list that starts at 1, and with text, can come right below a line of text.
+    let parent_is_empty = if w.items.is_empty() { false } else { w.items[w.items.len() - 1].is_empty }
+    let is_tight = w.last == .Item && (goes_on || (!w.items.is_empty() && before.is_none() && quotes == around && !text.is_empty() && (label.is_bullet || number == 1)))
+    if !is_tight && !parent_is_empty { w.gap(front) }
+    if !w.items.is_empty() { w.items[w.items.len() - 1].is_empty = false }
+    let lines = text.split("\n")
+    w.out.push("$front$sign${if text.is_empty() { "" } else { " ${lines[0]}" }}\n")
+    let inside = "$front${std.text.repeat(" ", sign.len() + 1)}"
+    for i in 1..lines.len() { w.out.push("${if lines[i].is_empty() { "${trimmed_end(inside)}" } else { "$inside${lines[i]}" }}\n") }
+    w.last_front = inside.clone()
+    w.items.push(OpenItem { list, level, left, front: inside, is_ordered: !label.is_bullet, mark, next: number + 1, quotes, is_empty: text.is_empty() })
+    w.last = .Item
+    true
+}
+
+/// Takes the box of a task from the start of an item, and gives it as Markdown writes it.
+priv fn take_task(mut atoms: Vec<Atom>) -> str {
+    if atoms.is_empty() { return "" }
+    if atoms[0].kind != .Text || atoms[0].looks != 0 || !atoms[0].link.is_empty() { return "" }
+    for (box, sign) in [("\u{2610} ", "[ ] "), ("\u{2612} ", "[x] ")] {
+        if !atoms[0].text.starts_with(box) { continue }
+        let rest = "${atoms[0].text[box.len()..atoms[0].text.len()]}"
+        if rest.is_empty() && atoms.len() == 1 || rest.starts_with(" ") { return "" }
+        atoms[0].text = rest
+        if atoms[0].text.is_empty() { atoms = atoms.slice(1, atoms.len()) }
+        return "$sign"
+    }
+    ""
+}
+
+// ---- Text ----
+
+priv fn MarkdownWriter.atoms_in(mut w: MarkdownWriter, p: doc_files.Para, spot: Spot) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    // The small text over the one before, which nobody sees here.
+    let ruby: Option<office_files.NodeId> = .None
+    for piece in p.pieces {
+        let own = w.ruby_of(piece)
+        if ruby is .Some(old) { if own != ruby { w.push_reading(mut out, old) } }
+        ruby = own
+        w.push_piece(mut out, p, piece, spot)
+    }
+    if ruby is .Some(old) { w.push_reading(mut out, old) }
+    if spot != .Paragraph { trim_first(mut out) }
+    settled_atoms(out)
+}
+
+/// The element for text with small text over it that a piece is in.
+priv fn MarkdownWriter.ruby_of(w: MarkdownWriter, piece: doc_files.Piece) -> Option<office_files.NodeId> {
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    if !x.is(piece.run, "r") { return .None }
+    let base = x.parent(piece.run)?
+    if x.is(base, "rubyBase") { x.parent(base) } else { .None }
+}
+
+/// Says how text is spoken, as Word shows it over the text.
+priv fn MarkdownWriter.push_reading(w: MarkdownWriter, mut out: Vec<Atom>, ruby: office_files.NodeId) {
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    let text = ""
+    for part in x.all(ruby, "rt") { for t in x.find_all(part, "t") { text.push(x.text(t)) } }
+    if !text.trim().is_empty() { out.push(Atom.comment("spoken: ${clip(text, 200)}")) }
+}
+
+/// Takes the white space away that a text begins with.
+priv fn trim_first(mut out: Vec<Atom>) {
+    while !out.is_empty() {
+        if out[0].kind != .Text { return }
+        let whole = "${out[0].text}|"
+        let kept = trimmed(whole)
+        let text = "${kept[0..kept.len() - 1]}"
+        if text.len() == out[0].text.len() { return }
+        if !text.is_empty() {
+            out[0].text = text
+            return
+        }
+        out = out.slice(1, out.len())
+    }
+}
+
+/// Whether text looks like code by itself.
+priv fn MarkdownWriter.looks_of(mut w: MarkdownWriter, p: doc_files.Para, piece: doc_files.Piece, link: str) -> (u32, AtomKind) {
+    let base = w.base_of(p.props.style ?? "")
+    let run: view doc_files.RunProps = p.look_of(piece)
+    let out: u32 = 0
+    if run.bold == .Some(true) && !base.is_bold { out = out | BOLD }
+    if (run.italic == .Some(true)) != base.is_italic { out = out | ITALIC }
+    if run.strike == .Some(true) && !base.is_struck { out = out | STRUCK }
+    if run.underline == .Some(true) && !base.is_underlined && link.is_empty() { out = out | UNDERLINED }
+    if run.vert_align == .Some(.Super) { out = out | RAISED }
+    if run.vert_align == .Some(.Sub) { out = out | LOWERED }
+    if run.highlight is .Some(ink) { if ink is .Color(_) { out = out | MARKED } }
+    (out, if !w.is_mono && !base.is_mono && is_monospaced(run.font.clone()) { .Code } else { .Text })
+}
+
+priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: doc_files.Para, piece: doc_files.Piece, spot: Spot) {
+    let link = if p.link_of(piece) is .Some(address) { "$address" } else { "" }
+    // Places that Word made for a table of contents or a reference mean nothing to a reader.
+    if link.starts_with("#_") { link = "" }
+    match piece.kind {
+        .Text | .Tab => {
+            let (looks, kind) = w.looks_of(p, piece, link)
+            push_atom(mut out, Atom { kind, text: "${p.text_of(piece)}", looks, link })
+        }
+        .Break => {
+            let what = p.text_of(piece)
+            if what.starts_with(doc_files.PAGE_BREAK) { out.push(Atom.comment("page break")) } else if what.starts_with(doc_files.COLUMN_BREAK) { out.push(Atom.comment("column break")) } else {
+                out.push(Atom { kind: .Break, text: "" })
+            }
+        }
+        .Object(_) => {
+            if object_latex(w.docx, w.tree, piece.node) is .Some(latex) {
+                out.push(Atom { kind: .Math, text: latex })
+                return
+            }
+            if p.object_of(piece) is .Some(object) { push_atom(mut out, Atom { kind: .Text, text: w.object_text(object, 0), link }) }
+        }
+        .Footnote(_) => out.push(Atom { kind: .Mark, text: "[^${w.notes.foot.get_cloned(p.detail_of(piece) ?? "") ?? 0}]" })
+        .Endnote(_) => out.push(Atom { kind: .Mark, text: "[^e${w.notes.end.get_cloned(p.detail_of(piece) ?? "") ?? 0}]" })
+        .Math(_) => {
+            let latex = w.latex(piece.node)
+            if latex.is_empty() { latex = "${p.detail_of(piece) ?? ""}" }
+            if latex.is_empty() { return }
+            out.push(Atom { kind: .Math, text: latex.replace("\n", " ") })
+        }
+        .Field => if p.field_of(piece) is .Some(code) { if !code.is_empty() { out.push(Atom.comment("field without a result: ${clip(code, 200)}")) } }
+        .NoteMark | .Deleted(_) => {}
+    }
+}
+
+/// An object in brackets: what it is, its description, what a chart or diagram says, and the text in it, with the objects in that.
+priv fn MarkdownWriter.object_text(mut w: MarkdownWriter, object: doc_files.Object, depth: u64) -> str {
+    let kind = "drawing"
+    if !object.shapes.is_empty() {
+        if object.shapes[0].kind is .Picture(_) { kind = "picture" }
+        if object.shapes[0].kind is .Other(name) { kind = "$name" }
+    }
+    let out = "[$kind"
+    if !object.alt.is_empty() { out.push(": ${one_line(object.alt)}") }
+    out.push("]")
+    let is_graphic = false
+    for shape in object.shapes { if shape.kind is .Other(_) { is_graphic = true } }
+    if is_graphic {
+        let texts = graphic_texts(w.docx, w.tree, object)
+        // The first one is what the brackets are about.
+        if !texts.is_empty() && !texts[0].is_empty() { out = "[$kind: ${if object.alt.is_empty() { "" } else { "${one_line(object.alt)}; " }}${one_line(texts[0])}]" }
+        for i in 1..std.num.max(texts.len(), 1) { if !texts[i].is_empty() { out.push(" [$kind: ${one_line(texts[i])}]") } }
+    }
+    if depth >= MAX_BOXES { return out }
+    for shape in object.shapes {
+        let texts: Vec<str> = []
+        w.box_texts(shape.text, mut texts, depth)
+        for text in texts { out.push(" [text box: $text]") }
+    }
+    out
+}
+
+/// The paragraphs of a text box, and the rows of its tables with bars between the cells.
+priv fn MarkdownWriter.box_texts(mut w: MarkdownWriter, blocks: [doc_files.Block], mut texts: Vec<str>, depth: u64) {
+    for block in blocks {
+        if block.table() is .Some(t) {
+            for row in t.rows {
+                let cells: Vec<str> = []
+                let has_text = false
+                for cell in row.cells {
+                    let inside: Vec<str> = []
+                    w.box_texts(cell.blocks, mut inside, depth)
+                    if !inside.is_empty() { has_text = true }
+                    cells.push(std.text.join(inside, " "))
+                }
+                if has_text { texts.push(std.text.join(cells, " | ")) }
+            }
+        }
+        let .Some(p) = block.para() else { continue }
+        let line = if p.label is .Some(label) { "${label_text(label)} " } else { "" }
+        for piece in p.pieces {
+            match piece.kind {
+                .Text | .Tab => line.push(p.text_of(piece))
+                .Break => line.push(" ")
+                .Object(_) => if p.object_of(piece) is .Some(inner) { line.push(w.object_text(inner, depth + 1)) }
+                .Math(_) => line.push(w.latex(piece.node))
+                _ => {}
+            }
+        }
+        let text = trimmed(line)
+        if !text.is_empty() { texts.push("$text") }
+        for remark in w.take_remarks(p.id) { texts.push(remark.replace("<!-- ", "(").replace(" -->", ")")) }
+    }
+}
+
+priv fn one_line(text: str) -> str {
+    let out = ""
+    push_line(mut out, text, true)
+    out
+}
+
+// ---- Tables ----
+
+/// What stands in a cell, on one line.
+priv fn MarkdownWriter.cell_atoms(mut w: MarkdownWriter, blocks: [doc_files.Block], mut remarks: Vec<str>, depth: u64) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    for block in blocks {
+        let line: Vec<Atom> = []
+        if block.para() is .Some(p) {
+            line = w.atoms_in(p, .Cell)
+            if p.label is .Some(label) { if !line.is_empty() && !label_text(label).is_empty() { line = joined_atoms(label_text(label), line) } }
+            remarks.append_move(w.take_remarks(p.id))
+        } else if block.table() is .Some(t) {
+            // A table in a cell: its rows on lines, with bars between the cells.
+            for row in t.rows {
+                let cells: Vec<Atom> = []
+                for i in 0..row.cells.len() {
+                    if i > 0 { push_atom(mut cells, Atom.of(" | ")) }
+                    if depth < MAX_BOXES { for atom in w.cell_atoms(row.cells[i].blocks, mut remarks, depth + 1) { push_atom(mut cells, atom.clone()) } }
+                }
+                let shown = settled_atoms(cells)
+                if shown.is_empty() { continue }
+                if !line.is_empty() { line.push(Atom { kind: .Break, text: "" }) }
+                for atom in shown { push_atom(mut line, atom.clone()) }
+            }
+        }
+        if line.is_empty() { continue }
+        if !out.is_empty() { out.push(Atom { kind: .Break, text: "" }) }
+        for atom in line { push_atom(mut out, atom.clone()) }
+    }
+    settled_atoms(out)
+}
+
+/// Where most tables have the texts of a column, going by the first paragraphs of its cells.
+priv fn sides_of(table: doc_files.Table, columns: u64) -> Vec<str> {
+    let sides: Vec<Option<doc_files.Justify>> = Vec.filled(columns, .None)
+    let is_mixed: Vec<bool> = Vec.filled(columns, false)
+    let has_any: Vec<bool> = Vec.filled(columns, false)
+    let is_number: Vec<bool> = Vec.filled(columns, true)
+    let has_number: Vec<bool> = Vec.filled(columns, false)
+    for r in 0..table.rows.len() {
+        for cell in table.rows[r].cells {
+            if cell.column >= columns || cell.span != 1 || cell.rows == 0 { continue }
+            let c = cell.column
+            for block in cell.blocks {
+                let .Some(p) = block.para() else { break }
+                let side: Option<doc_files.Justify> = match p.props.justify { .Some(.Right) => .Some(.Right), .Some(.Center) => .Some(.Center), _ => .None }
+                if trimmed(p.text).is_empty() {
+                    // Only a column without any text goes by its empty cells.
+                    if !has_any[c] && sides[c].is_none() { sides[c] = side }
+                    continue
+                }
+                if !has_any[c] { sides[c] = side } else if sides[c] != side { is_mixed[c] = true }
+                has_any[c] = true
+                if r > 0 {
+                    has_number[c] = true
+                    if !is_number_text(p.text) { is_number[c] = false }
+                }
+                break
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for c in 0..columns {
+        let side = if is_mixed[c] { Option<doc_files.Justify>.None } else { sides[c] }
+        out.push(match side {
+            .Some(.Right) => "---:"
+            .Some(.Center) => ":---:"
+            // Columns of numbers go to the right when nothing is said.
+            _ => if has_number[c] && is_number[c] { ":---" } else { "---" }
+        })
+    }
+    out
+}
+
+/// Whether a text is a number with the signs around it, as `doc_edit` sees it.
+priv fn is_number_text(text: str) -> bool {
+    let letters: Vec<u32> = []
+    for c in trimmed(text).chars() {
+        let code: u32 = c
+        letters.push(code)
+    }
+    let (start, end): (u64, u64) = (0, letters.len())
+    while start < end && is_number_edge(letters[start]) { start += 1 }
+    while end > start && is_number_edge(letters[end - 1]) { end -= 1 }
+    if start == end || letters[start] < '0' || letters[start] > '9' { return false }
+    for i in start..end { if !(letters[i] >= '0' && letters[i] <= '9') && !(letters[i] is '.' | ',' | ' ' | '%' | 'x' | 'k' | 'K' | 'M' | 'B') { return false } }
+    true
+}
+
+priv fn is_number_edge(c: u32) -> bool { c is '(' | ')' | '$' | 0x20ac | 0xa3 | '%' | '+' | '-' | 0x2212 | '~' }
+
+priv fn MarkdownWriter.write_table(mut w: MarkdownWriter, table: doc_files.Table) {
+    let columns: u64 = 0
+    for row in table.rows { for cell in row.cells { columns = std.num.max(columns, cell.column + std.num.max(cell.span, 1)) } }
+    if columns == 0 { return }
+    let sides = sides_of(table, columns)
+    let text = "|"
+    let merged: Vec<str> = []
+    let remarks: Vec<str> = []
+    let is_first = true
+    for r in 0..table.rows.len() {
+        let row: view doc_files.Row = table.rows[r]
+        let cells: Vec<Vec<Atom>> = Vec.filled(columns, [])
+        for cell in row.cells {
+            if cell.column >= columns { continue }
+            if cell.span > 1 || cell.rows > 1 { merged.push(merged_text(r, cell)) }
+            cells[cell.column] = w.cell_atoms(cell.blocks, mut remarks, 0)
+        }
+        if row.change is .Some(change) { remarks.push(comment_line("row ${r + 1} was ${if change.is_insertion { "inserted" } else { "deleted" }} by ${change.author}")) }
+        if is_first { drop_header_bold(mut cells) } else { text.push("|") }
+        for cell in cells { text.push(" ${write_atoms(cell, .Cell)} |") }
+        text.push("\n")
+        if is_first {
+            text.push("|")
+            for side in sides { text.push(" $side |") }
+            text.push("\n")
+        }
+        is_first = false
+    }
+    w.put(Holder {}, trimmed_end(text))
+    if !merged.is_empty() {
+        let left = merged.len()
+        if left > MAX_MERGED {
+            merged = merged.slice(0, MAX_MERGED)
+            merged.push("${left - MAX_MERGED} more")
+        }
+        remarks.push(comment_line("merged cells: ${std.text.join(merged, "; ")}"))
+    }
+    if !remarks.is_empty() { w.put(Holder {}, std.text.join(remarks, "\n")) }
+}
+
+priv fn merged_text(row: u64, cell: doc_files.Cell) -> str {
+    let rows = if cell.rows > 1 { "rows ${row + 1}-${row + cell.rows}" } else { "row ${row + 1}" }
+    let columns = if cell.span > 1 { "columns ${cell.column + 1}-${cell.column + cell.span}" } else { "column ${cell.column + 1}" }
+    "$rows, $columns"
+}
+
+/// The first row is a header, and all of it is bold anyway.
+priv fn drop_header_bold(mut cells: Vec<Vec<Atom>>) {
+    for cell in cells { for atom in cell { if atom.kind is .Text | .Code && atom.looks & BOLD == 0 && end_of(atom.text) > 0 { return } } }
+    for cell in mut cells {
+        for atom in mut cell { atom.looks = atom.looks & ~BOLD }
+        cell = settled_atoms(cell)
+    }
+}
+
+// ---- Notes, and what isn't in the text ----
+
+priv fn MarkdownWriter.write_notes(mut w: MarkdownWriter, kind: str, numbers: std.BTreeMap<str, u64>, prefix: str) {
+    if numbers.is_empty() { return }
+    let all = w.docx.notes(kind)
+    let tree = w.docx.related(kind) ?? { return }
+    let sorted: Vec<(u64, str)> = []
+    numbers.for_each { id, number => sorted.push((number, "$id")) }
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    w.items = []
+    let was_long = true
+    for (number, id) in sorted {
+        let .Some(note) = all.get(id) else { continue }
+        let remarks = std.mem.take(mut w.remarks)
+        let said = note_text(w.docx, tree, w.is_mono, remarks, note.blocks)
+        w.remarks = std.mem.take(mut said.remarks)
+        let text = "${trimmed_end(said.text)}"
+        // The number and the space at the start of a note aren't what it says.
+        if text.starts_with("&#32;") { text = "${text["&#32;".len()..text.len()]}" }
+        let lines = text.split("\n")
+        let is_long = lines.len() > 1
+        if (was_long || is_long) && w.last != .Nothing { w.out.push("\n") }
+        was_long = is_long
+        w.out.push("[^$prefix$number]:")
+        if text.is_empty() {
+            w.out.push("\n")
+            continue
+        }
+        // What begins with something else than text goes below the label.
+        let is_text = note.blocks.len() > 0 && !(lines[0].starts_with("```") || lines[0].starts_with("|"))
+        w.out.push(if is_text { " " } else { "\n    " })
+        w.out.push("${lines[0]}\n")
+        for i in 1..lines.len() { w.out.push(if lines[i].is_empty() { "\n" } else { "    ${lines[i]}\n" }) }
+    }
+    w.last = .Block
+    w.last_front = ""
+}
+
+/// What a note says, and the remarks that weren't on it.
+priv struct NoteText { text: str, remarks: std.BTreeMap<str, Vec<str>> }
+
+priv fn note_text(docx: doc_files.Docx, tree: u64, is_mono: bool, move remarks: std.BTreeMap<str, Vec<str>>, blocks: [doc_files.Block]) -> NoteText {
+    let none = NoteNumbers.new()
+    let w = MarkdownWriter { docx, tree, notes: none, remarks, is_mono }
+    w.write_blocks(blocks)
+    NoteText { text: w.out.clone(), remarks: std.mem.take(mut w.remarks) }
+}
+
+/// Lines about comments and changes: those of a paragraph by its id, and those that belong to none.
+priv struct Remarks { lines: std.BTreeMap<str, Vec<str>>, loose: Vec<str> }
+
+priv fn add_remark(mut lines: std.BTreeMap<str, Vec<str>>, id: str, move line: str) {
+    let list = lines.remove(id) ?? []
+    list.push(line)
+    lines.insert("$id", list)
+}
+
+priv fn remarks_of(docx: doc_files.Docx) -> Remarks {
+    let out = Remarks { lines: std.BTreeMap.new(), loose: [] }
+    let threads = doc_edit.comments(docx)
+    let places: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for c in threads { if c.block is .Some(id) { if !places.contains(c.id) { places.insert(c.id.clone(), id.clone()) } } }
+    for c in threads {
+        let block = c.block.clone()
+        let what = "comment by ${c.author}"
+        if c.parent is .Some(parent) {
+            what = "reply by ${c.author}"
+            if block.is_none() { block = places.get_cloned(parent) }
+        }
+        if c.is_resolved { what.push(", resolved") }
+        let on = if c.quote.is_empty() || c.parent.is_some() { "" } else { " on \"${clip(c.quote, 80)}\"" }
+        let line = comment_line("$what$on: ${c.text}")
+        if block is .Some(id) { add_remark(mut out.lines, id, line) } else { out.loose.push(line) }
+    }
+    // The changes of a paragraph together, as an edit makes many.
+    let changed: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let formats: u64 = 0
+    for c in doc_edit.changes(docx) {
+        if c.kind == "formatting" {
+            formats += 1
+            continue
+        }
+        let text = if c.text.is_empty() { "" } else { " \"${clip(c.text, 200)}\"" }
+        if c.block is .Some(id) { add_remark(mut changed, id, "${c.kind} by ${c.author}$text") }
+    }
+    changed.for_each { id, all =>
+        let shown = if all.len() > MAX_CHANGES { all.slice(0, MAX_CHANGES) } else { all.clone() }
+        if all.len() > MAX_CHANGES { shown.push("${all.len() - MAX_CHANGES} more") }
+        add_remark(mut out.lines, id, comment_line("tracked: ${std.text.join(shown, "; ")}"))
+    }
+    if formats > 0 { out.loose.push(comment_line("${plural(formats, "tracked change")} of formatting only")) }
+    out
+}
+
+/// What isn't in the text: headers, footers, and remarks that belong to none of what was written.
+priv fn MarkdownWriter.write_rest(mut w: MarkdownWriter, loose: Vec<str>) {
+    let lines = band_lines(w.docx)
+    for line in loose { lines.push(line.clone()) }
+    w.remarks.for_each { _, all => for line in all { lines.push(line.clone()) } }
+    if lines.is_empty() { return }
+    w.items = []
+    w.gap("")
+    w.out.push(std.text.join(lines, "\n"))
+}
+
+/// The headers and footers, each once.
+priv fn band_lines(docx: doc_files.Docx) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let sections = docx.sections()
+    let which: [doc_files.Which; 3] = [.Default, .First, .Even]
+    for i in 0..sections.len() {
+        for (what, parts) in [("header", sections[i].headers.clone()), ("footer", sections[i].footers.clone())] {
+            for one in which {
+                let .Some(part) = parts.get(one) else { continue }
+                if !seen.insert(part.clone()) { continue }
+                let text = band_text(docx, part)
+                if text.is_empty() { continue }
+                if out.len() == MAX_BANDS {
+                    out.push(comment_line("more headers and footers in later sections"))
+                    return out
+                }
+                let place = match one { .Default => "", .First => " of the first page", .Even => " of even pages" }
+                out.push(comment_line("$what$place${if i > 0 { ", from section ${i + 1} on" } else { "" }}: $text"))
+            }
+        }
+    }
+    out
+}
+
+/// What a header or footer says, with the names of fields that every page has another result for.
+priv fn band_text(docx: doc_files.Docx, part: str) -> str {
+    let .Some(tree) = docx.tree_of(part) else { return "" }
+    let lines: Vec<str> = []
+    doc_layout.each_para(docx.part_blocks(tree)) { p =>
+        let line = ""
+        let last: Option<u32> = .None
+        for piece in p.pieces {
+            if p.field_of(piece) is .Some(code) {
+                let words = "$code".split(" ")
+                if piece.kind == .Field || words[0] is "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" {
+                    if last != piece.field { line.push("{${words[0]}}") }
+                    last = piece.field
+                    continue
+                }
+            }
+            last = .None
+            match piece.kind {
+                .Text | .Break => line.push(p.text_of(piece))
+                .Tab => line.push(" ")
+                .Object(_) => {
+                    if p.object_of(piece) is .Some(object) {
+                        let none = NoteNumbers.new()
+                        let w = MarkdownWriter { docx, tree, notes: none, remarks: std.BTreeMap.new() }
+                        line.push(w.object_text(object, 0))
+                    }
+                }
+                _ => {}
+            }
+        }
+        let text = trimmed(line)
+        if !text.is_empty() { lines.push("$text") }
+    }
+    clip(std.text.join(lines, " / "), 1000)
 }
 
 fn push_indent(mut out: str, level: u64) { for _ in 0..level { out.push("  ") } }

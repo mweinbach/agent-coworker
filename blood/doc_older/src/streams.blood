@@ -26,8 +26,12 @@ struct Streams {
     /// The stream that all small streams are in.
     small: Vec<u8> = []
     small_limit: u64
-    /// The streams that are in no folder.
+    /// The streams that are in no folder, by their names in small letters: capitals don't count in the format.
     entries: std.BTreeMap<str, StreamPlace> = std.BTreeMap.new()
+    /// The first entries of the folders beside them.
+    folders: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The entries of all folders.
+    list: Vec<u8> = []
 }
 
 fn push_numbers(bytes: [u8], mut out: Vec<u32>) {
@@ -95,22 +99,36 @@ fn Streams.large(s: Streams, file: [u8], place: StreamPlace) -> Vec<u8> {
     out
 }
 
-/// The entries of a folder are a tree with links to the left and right.
-fn Streams.read_folder(mut s: Streams, file: [u8], first: u32) {
-    let list = s.large(file, StreamPlace { first, size: MAX_STREAM })
-    let root = part(list, 0, ENTRY_SIZE)
-    if stream_place(root) is .Some(place) { s.small = s.large(file, place) }
-    let left: Vec<u64> = []
-    if u32_at(root, 76) is .Some(top) { left.push(top) }
+/// Something in a folder: a stream (2), or another folder (1) whose first entry is `top`.
+struct Entry { name: str, kind: u8, top: u64, place: StreamPlace }
+
+/// What is in a folder, whose entries are a tree with links to the left and right. `left` is how many are read at most.
+fn entries_below(list: [u8], top: u64, mut left: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let next: Vec<u64> = [top]
     let seen: std.BTreeSet<u64> = std.BTreeSet.new()
-    while left.try_pop() is .Some(index) {
-        if index >= LAST_SECTOR.to_u64() || !seen.insert(index) { continue }
+    while next.try_pop() is .Some(index) {
+        if index >= LAST_SECTOR.to_u64() || left == 0 || !seen.insert(index) { continue }
+        left -= 1
         let entry = part(list, index * ENTRY_SIZE, ENTRY_SIZE)
-        if u32_at(entry, 68) is .Some(before) { left.push(before) }
-        if u32_at(entry, 72) is .Some(after) { left.push(after) }
+        if u32_at(entry, 68) is .Some(before) { next.push(before) }
+        if u32_at(entry, 72) is .Some(after) { next.push(after) }
         let units = std.num.clamp((u16_at(entry, 64) ?? 0) / 2, 1, 32) - 1
-        if u8_at(entry, 66) != .Some(2) { continue }
-        if stream_place(entry) is .Some(place) { s.entries.insert(wide_text(entry, 0, units), place) }
+        let kind = (u8_at(entry, 66) ?? 0).to_u8()
+        if kind != 1 && kind != 2 { continue }
+        let place = stream_place(entry) ?? continue
+        out.push(Entry { name: plain_name(wide_text(entry, 0, units)), kind, top: u32_at(entry, 76) ?? 0xffffffff, place })
+    }
+    out
+}
+
+fn Streams.read_folder(mut s: Streams, file: [u8], first: u32) {
+    s.list = s.large(file, StreamPlace { first, size: MAX_STREAM })
+    let root = part(s.list, 0, ENTRY_SIZE)
+    if stream_place(root) is .Some(place) { s.small = s.large(file, place) }
+    let left = s.list.len() / ENTRY_SIZE + 1
+    for entry in entries_below(s.list, u32_at(root, 76) ?? 0xffffffff, mut left) {
+        if entry.kind == 2 { s.entries.insert(entry.name.clone(), entry.place) } else { s.folders.insert(entry.name.clone(), entry.top) }
     }
 }
 
@@ -118,11 +136,24 @@ fn stream_place(entry: [u8]) -> Option<StreamPlace> {
     .Some(StreamPlace { first: u32_at(entry, 116)?.to_u32(), size: u32_at(entry, 120)? })
 }
 
-fn Streams.has(s: Streams, name: str) -> bool { s.entries.contains(name) }
+/// A name with small letters only.
+fn plain_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() catch { Malformed { .. } => "$name" }
+}
+
+fn Streams.has(s: Streams, name: str) -> bool { s.entries.contains(plain_name(name)) }
 
 fn Streams.read(s: Streams, file: [u8], name: str) -> Option<Vec<u8>> {
-    let place = s.entries.get_cloned(name)?
-    if place.size >= s.small_limit { return .Some(s.large(file, place)) }
+    .Some(s.read_place(file, s.entries.get_cloned(plain_name(name))?))
+}
+
+fn Streams.read_place(s: Streams, file: [u8], place: StreamPlace) -> Vec<u8> {
+    if place.size >= s.small_limit { return s.large(file, place) }
     let out: Vec<u8> = []
     let sector = place.first
     let left = s.small_next.len()
@@ -133,5 +164,5 @@ fn Streams.read(s: Streams, file: [u8], name: str) -> Option<Vec<u8>> {
         left -= 1
     }
     out.truncate(std.num.min(place.size, out.len()))
-    .Some(out)
+    out
 }

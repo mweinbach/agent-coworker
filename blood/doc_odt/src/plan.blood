@@ -118,4 +118,7 @@ fn Reader.section(r: Reader, setup: Setup) -> str {
 }
 
 /// The page setup that ends with this paragraph or table.
-fn Reader.section_at(r: Reader, node: Node) -> Option<str> { .Some(r.section(r.plan.ends.get_cloned(node.id.index())?)) }
+fn Reader.section_at(r: Reader, node: Node) -> Option<str> {
+    if node.file != 0 { return .None }
+    .Some(r.section(r.plan.ends.get_cloned(node.id.index())?))
+}

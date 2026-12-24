@@ -1,0 +1,215 @@
+/// Tables, and new blocks.
+namespace doc_session
+
+@derive(Copy, Eq, Show)
+pub enum TableEdit {
+    RowAbove
+    RowBelow
+    ColumnLeft
+    ColumnRight
+    DeleteRow
+    DeleteColumn
+    DeleteTable
+}
+
+/// The table that the caret is in. Rows and columns count from 0.
+@derive(Eq, Show)
+pub struct TableSpot {
+    pub id: str
+    pub row: u64
+    pub column: u64
+    /// Columns that the cell covers.
+    pub span: u64
+    pub rows: u64
+    pub columns: u64
+}
+
+/// The way to the paragraph with the caret when that is in a table.
+fn Session.table_route(s: Session) -> Option<Route> {
+    let route = s.route_of(s.focus.block)?
+    if route.steps.is_empty() { .None } else { .Some(route) }
+}
+
+/// The way to the innermost table around a paragraph.
+fn Route.outer(r: Route) -> Route {
+    let out = r.clone()
+    let _ = out.steps.try_pop()
+    out
+}
+
+/// The innermost table that the caret is in.
+pub fn Session.table(s: Session) -> Option<TableSpot> {
+    let route = s.table_route()?
+    let table = s.block_at(route.outer()).table()?
+    let step = route.steps[route.steps.len() - 1]
+    let cell: view doc_files.Cell = table.rows[step.row].cells[step.cell]
+    let columns: u64 = 1
+    for row in table.rows { for c in row.cells { columns = std.num.max(columns, c.column + c.span) } }
+    .Some(TableSpot { id: table.id.clone(), row: step.row, column: cell.column, span: cell.span, rows: table.rows.len(), columns })
+}
+
+/// The first paragraph of a cell.
+priv fn Session.first_in_cell(s: Session, table: Route, row: u64, cell: u64) -> Option<Route> {
+    let route = table.clone()
+    if s.block_at(table).table() is .Some(t) { if add_edge_in_cell(t.rows[row].cells[cell], Step { row, cell, block: 0 }, mut route) { return .Some(route) } }
+    .None
+}
+
+/// Goes to the next cell and selects its text. After the last one, there is a new row.
+fn Session.next_cell(mut s: Session, from: Route, side: Side) fails { Error } {
+    let outer = from.outer()
+    let .Some(table) = s.block_at(outer).table() else { return }
+    let step = from.steps[from.steps.len() - 1]
+    let (row, cell) = (step.row, step.cell)
+    let id: str = table.id.clone()
+    let rows = table.rows.len()
+    loop {
+        if side == .Forward {
+            cell += 1
+            while row < rows && cell >= table.rows[row].cells.len() {
+                row += 1
+                cell = 0
+            }
+            if row >= rows { break }
+        } else {
+            while cell == 0 {
+                if row == 0 { return }
+                row -= 1
+                cell = table.rows[row].cells.len()
+            }
+            cell -= 1
+        }
+        // The parts of a cell that covers several rows are one.
+        if table.rows[row].cells[cell].rows == 0 { continue }
+        let found = s.first_in_cell(outer, row, cell)
+        if found is .None { continue }
+        s.anchor = s.spot_at(found, 0)
+        s.focus = s.end_at(found)
+        s.moved()
+        return
+    }
+    let op = doc_edit.Op.InsertRows(doc_edit.InsertRowsOp { table: id.clone(), after_row: rows })
+    s.change_table(id, op, .Some(CellSpot { row: rows, column: 0 }), nowhere())?
+}
+
+@derive(Copy)
+priv struct CellSpot { row: u64, column: u64 }
+
+/// The place in a table, or in the nearest cell that the table still has.
+priv fn Session.spot_in(s: Session, table: doc_files.At, at: CellSpot) -> Option<Spot> {
+    let route = s.route_to(table)?
+    let t = s.block_at(route).table()?
+    if t.rows.is_empty() { return .None }
+    let row = std.num.min(at.row, t.rows.len() - 1)
+    loop {
+        let cells: view Vec<doc_files.Cell> = t.rows[row].cells
+        if cells.is_empty() { return .None }
+        let cell: u64 = 0
+        for i in 0..cells.len() { if cells[i].column <= at.column { cell = i } }
+        // The text of a cell over several rows is in the first of them.
+        if cells[cell].rows == 0 && row > 0 {
+            row -= 1
+            continue
+        }
+        let found = s.first_in_cell(route, row, cell)?
+        return .Some(s.spot_at(.Some(found), 0))
+    }
+}
+
+/// Changes a table, and goes to a cell in it, or else to `beside`.
+priv fn Session.change_table(mut s: Session, id: str, op: doc_edit.Op, cell: Option<CellSpot>, beside: Spot) fails { Error } {
+    s.change(.None) { t =>
+        // A table has its name from its first cell, so it is found by its element afterwards.
+        let place = t.doc.editor.find(id) catch { doc_edit.Error { message } => fail Error { message } }
+        let _ = t.run(op)?
+        t.focus = beside.clone()
+        if cell is .Some(c) {
+            t.refresh()
+            t.focus = t.spot_in(place, c) ?? { fail error("The table has no cell there.") }
+        }
+        t.anchor = t.focus.clone()
+    }?
+}
+
+/// The nearest place outside of a table.
+priv fn Session.outside(s: Session, table: Route) -> Spot {
+    if s.next_route(table, .Forward) is .Some(after) { return s.spot_at(.Some(after.clone()), 0) }
+    s.end_at(s.next_route(table, .Back))
+}
+
+pub fn Session.edit_table(mut s: Session, edit: TableEdit) fails { Error } {
+    let .Some(spot) = s.table() else { fail error("Put the caret in a table first.") }
+    let table: str = spot.id.clone()
+    let here = CellSpot { row: spot.row, column: spot.column }
+    let (op, cell) = match edit {
+        .RowAbove | .RowBelow => {
+            let after_row = spot.row + if edit == .RowBelow { 1 } else { 0 }
+            (doc_edit.Op.InsertRows(doc_edit.InsertRowsOp { table, after_row }), Option.Some(CellSpot { row: after_row, column: spot.column }))
+        }
+        .ColumnLeft | .ColumnRight => {
+            let after_column = spot.column + if edit == .ColumnRight { spot.span } else { 0 }
+            (doc_edit.Op.InsertColumns(doc_edit.InsertColumnsOp { table, after_column }), Option.Some(CellSpot { row: spot.row, column: after_column }))
+        }
+        .DeleteRow if spot.rows > 1 => (doc_edit.Op.DeleteRows(doc_edit.DeleteLinesOp { table, first: spot.row + 1 }), Option.Some(here))
+        .DeleteColumn if spot.columns > 1 => (doc_edit.Op.DeleteColumns(doc_edit.DeleteLinesOp { table, first: spot.column + 1 }), Option.Some(here))
+        _ => (doc_edit.Op.Delete(doc_edit.Blocks { block: table }), Option.None<CellSpot>)
+    }
+    let beside = if cell is .None { if s.table_route() is .Some(route) { s.outside(route.outer()) } else { nowhere() } } else { nowhere() }
+    s.change_table(spot.id, op, cell, beside)?
+}
+
+/// Puts a block at the caret. Says whether a paragraph from the caret on stays below it.
+priv fn Session.insert_block(mut s: Session, block: doc_edit.BlockSpec) -> bool fails { Error } {
+    let is_before = false
+    s.change(.None) { t =>
+        t.remove_selection()?
+        let at = t.here()?
+        let length = t.doc.editor.para(at).text.len()
+        let is_half = t.focus.offset > 0 && t.focus.offset < length
+        if is_half { t.split()? }
+        // The text after the caret stays below. So does an empty paragraph, for text to come.
+        is_before = is_half || t.focus.offset == 0
+        let op = doc_edit.InsertOp { blocks: [block.clone()] }
+        if is_before { op.before = .Some(t.focus.block.clone()) } else { op.after = .Some(t.focus.block.clone()) }
+        let new = t.run(.Insert(op))?
+        if new.is_empty() { fail error("Nothing was added.") }
+        let place = t.doc.editor.find(new[0]) catch { doc_edit.Error { message } => fail Error { message } }
+        t.focus = Spot { block: t.first_paragraph(place)?, offset: 0 }
+        t.anchor = t.focus.clone()
+    }?
+    is_before
+}
+
+priv fn Session.first_paragraph(s: Session, at: doc_files.At) -> str fails { Error } {
+    let x: view office_files.Xml = s.doc.editor.docx.package.trees[at.tree]
+    let next: Option<office_files.NodeId> = .Some(at.node)
+    while next is .Some(node) {
+        if x.is(node, "p") { return s.doc.editor.docx.id_of(at.tree, node) }
+        next = x.next_inside(at.node, node)
+    }
+    fail error("The new block has no text.")
+}
+
+/// Puts a table at the caret, which goes to its first cell.
+pub fn Session.insert_table(mut s: Session, rows: u64, columns: u64) fails { Error } {
+    let row: Vec<doc_edit.CellSpec> = []
+    for _ in 0..std.num.clamp(columns, 1, 63) { row.push(doc_edit.CellSpec {}) }
+    let all: Vec<Vec<doc_edit.CellSpec>> = []
+    for _ in 0..std.num.clamp(rows, 1, 500) { all.push(row.clone()) }
+    let _ = s.insert_block(.Table(doc_edit.TableSpec { rows: all }))?
+}
+
+/// Puts a picture at the caret. The name is for what goes wrong, and says nothing about a file.
+pub fn Session.insert_picture(mut s: Session, name: str, move bytes: Vec<u8>) fails { Error } {
+    s.doc.editor.options.pictures.insert(name.clone(), move bytes)
+    let done = try s.insert_block(.Image(doc_edit.ImageSpec { path: name.clone() }))
+    s.doc.editor.options.pictures.remove(name)
+    let _ = done?
+}
+
+pub fn Session.insert_page_break(mut s: Session) fails { Error } {
+    let is_before = s.insert_block(.PageBreak)?
+    s.go_character(.Forward)
+    // From the end of the paragraph with the break to the text that is on the next page now.
+    if is_before { s.go_character(.Forward) }
+}

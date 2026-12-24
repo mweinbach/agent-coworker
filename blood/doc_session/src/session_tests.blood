@@ -1,0 +1,617 @@
+/// The tests of the session in Rust: editing checked through the text, the caret and the saved file.
+namespace doc_session
+
+fn letters(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+test "typing is undone a word at a time" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("One")?
+        d.go(.Document(.Forward))
+        for c in letters(" two three") { d.s.insert(c)? }
+        assert d.shown() == "One two three"
+        assert d.s.is_edited()
+        assert d.s.undo() && d.shown() == "One two"
+        assert d.s.undo() && d.shown() == "One"
+        assert !d.s.is_edited() && !d.s.can_undo()
+        assert d.s.redo() && d.s.redo() && !d.s.redo()
+        assert d.shown() == "One two three"
+        assert d.at() == (0, 13)
+    }
+}
+
+test "return and backspace split and join" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("## Heading\n\nabcd")?
+        d.go(.Line(.Forward))
+        d.s.enter_key()?
+        d.s.insert("Body")?
+        // The paragraph after a heading is not another heading.
+        assert d.shown() == "## Heading\n\nBody\n\nabcd"
+        d.go(.Document(.Forward))
+        for _ in 0..2 { d.go(.Character(.Back)) }
+        d.s.enter_key()?
+        assert d.shown() == "## Heading\n\nBody\n\nab\n\ncd"
+        assert d.at() == (3, 0)
+        d.s.delete(.Back, .Character)?
+        assert d.shown() == "## Heading\n\nBody\n\nabcd"
+        assert d.at() == (2, 2)
+        d.s.delete(.Back, .Word)?
+        d.s.delete(.Forward, .Word)?
+        assert d.shown() == "## Heading\n\nBody"
+    }
+}
+
+test "a selection over a table is replaced by what is typed" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("before\n\n| A | B |\n| 1 | 2 |\n\nafter")?
+        for _ in 0..3 { d.go(.Character(.Forward)) }
+        let from = d.s.focus.clone()
+        d.go(.Document(.Forward))
+        for _ in 0..2 { d.go(.Character(.Back)) }
+        d.s.anchor = move from
+        assert d.s.selected_text() == "ore\nA\nB\n1\n2\n\naft"
+        d.s.insert("-")?
+        assert d.shown() == "bef-er"
+        assert d.s.undo()
+        assert d.shown().contains("| 1 | 2 |")
+    }
+}
+
+test "deleting from cell to cell keeps the table" {
+    let d = desk("| A | B |\n| 1 | 2 |\n\nend")?
+    d.s.select_all()
+    d.s.focus = d.place(2, 1)
+    d.s.delete_selection()?
+    let .Some(table) = d.s.table() else { fail error("no table") }
+    assert table.rows == 2 && table.columns == 2
+    let all = ""
+    for p in d.paras() { all.push(p.text) }
+    assert all == "2end"
+}
+
+test "formatting applies to the selection or to what is typed next" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("one two")?
+        d.s.press(mut d.fonts, Press { page: 0, x: 0.0, y: 0.0 })
+        d.extend(.Word(.Forward))
+        d.s.toggle(.Bold)?
+        assert d.s.look().bold
+        d.go(.Document(.Forward))
+        // Only the first word.
+        assert !d.s.look().bold
+        assert d.s.undo() && !d.s.look().bold
+        d.go(.Document(.Forward))
+        d.s.toggle(.Italic)?
+        assert d.s.look().italic
+        d.s.insert("x")?
+        d.s.insert("y")?
+        assert d.shown() == "one twoxy"
+        assert d.s.look().italic
+        for _ in 0..2 { d.go(.Character(.Back)) }
+        assert !d.s.look().italic
+    }
+}
+
+test "the caret moves by lines and keeps its column" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let long = times(60, "word ")
+        let d = desk("$long\n\nab\n\n$long")?
+        for _ in 0..9 { d.go(.Character(.Forward)) }
+        let x = d.caret().rect.x
+        let last = d.caret().rect.y
+        for _ in 0..6 {
+            d.go(.Down)
+            assert d.caret().rect.y > last
+            last = d.caret().rect.y
+        }
+        assert d.at().0 == 2
+        // Past the short line, the caret is back in its column.
+        assert std.f64.abs(d.caret().rect.x - x) < 6.0
+        for _ in 0..6 { d.go(.Up) }
+        assert d.at() == (0, 9)
+        d.go(.Line(.Forward))
+        // The end of the line it was on.
+        assert d.caret().rect.x > 300.0
+        d.go(.Line(.Back))
+        assert d.at() == (0, 0)
+    }
+}
+
+test "up and down stay in the column of a table" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("top\n\n| A | B | C |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\nend")?
+        d.select((5, 0), (5, 0))
+        assert d.s.paragraph() == "2"
+        d.go(.Down)
+        assert d.s.paragraph() == "5"
+        d.go(.Down)
+        // The empty paragraph that keeps the table apart.
+        assert d.at().0 == 10 && d.s.table().is_none()
+        d.go(.Down)
+        assert d.s.paragraph() == "end"
+        for _ in 0..5 { d.go(.Up) }
+        assert d.s.paragraph() == "top"
+    }
+}
+
+test "a click finds the character under it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("Some words here\n\n| Left | Right |\n| a | b |")?
+        let paras = d.paras()
+        for i in 0..paras.len() {
+            for offset in 0..=paras[i].text.len() {
+                d.select((i, offset), (i, offset))
+                let caret = d.caret()
+                d.s.press(mut d.fonts, Press { page: caret.page, x: caret.rect.x + 0.1, y: caret.rect.y + caret.rect.h / 2.0 })
+                assert d.at() == (i, offset)
+            }
+        }
+        let caret = d.caret()
+        d.s.press(mut d.fonts, Press { page: 0, x: 80.0, y: 0.0, clicks: 2 })
+        assert d.s.selected_text() == "Some"
+        d.s.press(mut d.fonts, Press { page: 0, x: 80.0, y: 0.0, clicks: 3 })
+        assert d.s.selected_text() == "Some words here"
+        d.s.press(mut d.fonts, Press { page: caret.page, x: caret.rect.x, y: caret.rect.y, moving: .SelectionEnd })
+        assert d.s.selection_on(mut d.fonts, 0).len() == 5
+    }
+}
+
+test "return ends a list and tab changes its level" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("- a\n- b")?
+        d.go(.Document(.Forward))
+        d.s.enter_key()?
+        d.s.tab(.Forward)?
+        d.s.insert("c")?
+        assert d.shown() == "- a\n- b\n  - c"
+        d.s.enter_key()?
+        assert d.s.look().list == .Some(.Bullet)
+        d.s.enter_key()?
+        assert d.s.look().list.is_none()
+        d.s.toggle_list(.Number)?
+        d.s.insert("d")?
+        assert d.shown().ends_with("1. d")
+    }
+}
+
+test "tables grow and shrink around the caret" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("x")?
+        d.go(.Document(.Forward))
+        d.s.insert_table(2, 2)?
+        for word in ["a", "b", "c", "d", "e"] {
+            d.s.insert(word)?
+            d.s.tab(.Forward)?
+        }
+        let .Some(table) = d.s.table() else { fail error("no table") }
+        assert table.rows == 3 && table.row == 2 && table.column == 1
+        d.s.edit_table(.ColumnLeft)?
+        d.s.insert("new")?
+        assert d.shown().contains("| e | new |")
+        d.s.edit_table(.DeleteColumn)?
+        d.s.edit_table(.DeleteRow)?
+        let .Some(less) = d.s.table() else { fail error("no table") }
+        assert less.rows == 2
+        d.s.edit_table(.DeleteTable)?
+        assert d.shown() == "x"
+    }
+}
+
+test "pasted lines become paragraphs" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("ab")?
+        d.go(.Character(.Forward))
+        d.s.insert("1\r\n2\n\n3")?
+        assert d.shown() == "a1\n\n2\n\n3b"
+        assert d.s.undo() && d.shown() == "ab"
+    }
+}
+
+test "matches are selected and replaced" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("A cat, a Cat.\n\nConcat")?
+        let found = d.s.matches("cat")
+        assert found.len() == 3
+        assert d.s.match_rects(mut d.fonts, found[2]).len() == 1
+        d.s.replace(found[1], "dog")?
+        assert d.shown() == "A cat, a dog.\n\nConcat"
+        assert d.s.replace_all("cat", "x")? == 2
+        assert d.shown() == "A x, a dog.\n\nConx"
+    }
+}
+
+test "comments mark the text they are about" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("one two three")?
+        d.s.press(mut d.fonts, Press { page: 0, x: 0.0, y: 0.0 })
+        d.extend(.Word(.Forward))
+        d.s.comment("Really?")?
+        let comment = d.s.comments()[0].clone()
+        assert comment.quote == "one" && comment.author == "Ada Editor"
+        assert d.s.comments_on(mut d.fonts, 0).len() == 1
+        assert d.s.comment_spot(mut d.fonts, comment.id).is_some()
+        d.s.reply(comment.id, "Yes")?
+        d.s.resolve(comment.id, .Resolved)?
+        assert d.s.comments()[0].is_resolved
+        d.s.delete_comment(comment.id)?
+        assert d.s.comments().is_empty()
+    }
+}
+
+fn mark_of(what: str) -> str { "<w:comment$what w:id=\"7\"/>" }
+
+fn field_mark(kind: str) -> str { "<w:r><w:fldChar w:fldCharType=\"$kind\"/></w:r>" }
+
+fn code_of(text: str) -> str { "<w:r><w:instrText xml:space=\"preserve\"> $text </w:instrText></w:r>" }
+
+fn with_comments(paras: Vec<doc_files.Para>) -> u64 {
+    let out: u64 = 0
+    for p in paras { if !p.comments.is_empty() { out += 1 } }
+    out
+}
+
+fn last_label(d: Desk) -> str {
+    let paras = d.paras()
+    if paras[paras.len() - 1].label is .Some(l) { l.text.clone() } else { "" }
+}
+
+// Comments and fields that begin in one paragraph and end in another, and numbers, all depend on paragraphs that an edit did
+// not touch.
+test "an edit reaches the paragraphs that depend on it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "<w:p>${mark_of("RangeStart")}${run("one")}</w:p>"
+        body.push("<w:p>${field_mark("begin")}${code_of("HYPERLINK \"https://example.com\"")}${field_mark("separate")}${run("two")}</w:p>")
+        body.push("${para("three")}<w:p>${run("four")}${field_mark("end")}${mark_of("RangeEnd")}</w:p>${para("five")}")
+        let d = desk_of(document_with(body, [])?)?
+        assert with_comments(d.paras()) == 4
+        // The paragraph with the start of the field goes, then the one with the start of the comment.
+        for i in [1u64, 0] {
+            let length = d.paras()[i].text.len()
+            d.select((i, 0), (i, length))
+            d.s.delete(.Back, .Character)?
+            d.s.delete(.Forward, .Character)?
+            assert d.old_parts() == ""
+            assert with_comments(d.paras()) >= if i == 1 { 3 } else { 0 }
+        }
+        d.s.select_all()
+        d.s.toggle_list(.Number)?
+        assert d.old_parts() == ""
+        let before = last_label(d)
+        d.go(.Document(.Back))
+        d.go(.Line(.Forward))
+        d.s.enter_key()?
+        d.s.insert("new")?
+        assert d.old_parts() == ""
+        assert last_label(d) != before
+        while d.s.undo() { assert d.old_parts() == "" }
+        assert with_comments(d.paras()) == 4
+    }
+}
+
+/// Many paragraphs of about one line.
+fn many(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(para("Paragraph $i has a few words about the plan for this quarter.")) }
+    out
+}
+
+test "pages of a long document arrive later" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with(many(1500), [])?)?
+        assert d.s.has_page_work()
+        let first = d.s.pages(mut d.fonts)
+        assert first.done() >= 5 && first.len() < 30 && !first.is_complete()
+        // The caret, clicks and a page that isn't there.
+        assert d.caret().page == 0
+        assert d.s.page(mut d.fonts, 40).is_none()
+        d.s.press(mut d.fonts, Press { page: 40, x: 100.0, y: 100.0 })
+        assert d.at() == (0, 0)
+        let steps: u64 = 0
+        while d.s.work_on_pages(mut d.fonts, 20_000) { steps += 1 }
+        assert steps > 3 && !d.s.has_page_work()
+        assert d.old_parts() == ""
+    }
+}
+
+test "an edit keeps later pages until new ones are there" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with(many(1500), [])?)?
+        d.s.finish_pages(mut d.fonts)
+        let count = d.s.pages(mut d.fonts).len()
+        assert count > 30
+        for text in ["a", "b\n", "c"] {
+            d.s.insert(text)?
+            // Whatever is not laid out again yet is still there as it was.
+            let now = d.s.pages(mut d.fonts).len()
+            assert now <= count + 1 && now + 1 >= count
+            assert d.s.page(mut d.fonts, count - 2).is_some()
+        }
+        d.go(.Document(.Forward))
+        while d.s.work_on_pages(mut d.fonts, 50_000) {}
+        assert d.caret().page == d.s.pages(mut d.fonts).len() - 1
+        assert d.old_parts() == ""
+    }
+}
+
+/// How the last place with these words looks.
+fn Desk.look_of(mut d: Desk, words: str) -> Look {
+    let found = d.s.matches(words)
+    d.s.select(found[found.len() - 1])
+    d.s.look()
+}
+
+test "a paste keeps the look of copied text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("Some **bold** and [linked](https://example.com/) words.\n\nEnd")?
+        d.extend(.Line(.Forward))
+        let .Some(clip) = d.s.copy_selection() else { fail error("nothing copied") }
+        let line = "Some bold and linked words."
+        assert clip.text() == line
+        d.go(.Document(.Forward))
+        d.s.insert(": ")?
+        let _ = d.s.paste(clip)?
+        assert d.shown() == "$line\n\nEnd: $line"
+        assert d.look_of("bold").bold && !d.look_of("Some").bold && !d.look_of("words").bold
+        assert d.look_of("linked").link == .Some("https://example.com/")
+        assert d.look_of("words").link.is_none()
+        assert d.s.undo() && d.shown() == "$line\n\nEnd:"
+    }
+}
+
+test "whole paragraphs are pasted with their style and list" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("## Heading\n\n- one\n- two\n\nLast")?
+        d.go(.Down)
+        d.go(.Down)
+        d.go(.Line(.Forward))
+        d.extend(.Document(.Back))
+        let .Some(clip) = d.s.cut()? else { fail error("nothing cut") }
+        assert clip.text() == "Heading\none\ntwo"
+        d.go(.Document(.Forward))
+        d.s.enter_key()?
+        let _ = d.s.paste(clip)?
+        assert d.shown().ends_with("Last\n\n## Heading\n\n- one\n- two")
+    }
+}
+
+/// The text that is drawn on the first page.
+fn Desk.first_page(mut d: Desk) -> str needs { drawing_fonts.FontFiles } {
+    let .Some(page) = d.s.page(mut d.fonts, 0) else { return "" }
+    text_on(page.page.ops)
+}
+
+fn text_on(ops: Vec<drawing.Op>) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(g) => {
+                out.push(g.text)
+                out.push(" ")
+            }
+            .Group(g) => out.push(text_on(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "tracked edits can be rejected" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("one two\n\nthree")?
+        d.s.set_tracking(true)
+        d.extend(.Word(.Forward))
+        d.s.insert("1")?
+        d.s.insert("!")?
+        assert d.shown() == "1! two\n\nthree"
+        // New text goes after the text it replaces.
+        let page = d.first_page()
+        assert page.find("one")? < page.find("1!")?
+        d.s.settle_changes(.Reject, [])?
+        assert d.shown() == "one two\n\nthree"
+    }
+}
+
+fn ids_in(changes: [doc_edit.Tracked]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..changes.len { out.push(changes[i].id.clone()) }
+    out
+}
+
+test "one tracked replacement is settled and the others stay" {
+    let d = desk("one two three")?
+    d.s.set_tracking(true)
+    for (old, new) in [("one", "1"), ("three", "3")] {
+        let found = d.s.matches(old)
+        d.s.replace(found[0], new)?
+    }
+    let changes = d.s.changes()
+    assert changes.len() == 4
+    for i in 0..4 { assert changes[i].is_joined == (i % 2 == 1) }
+    // The 3 in "1 two 3".
+    let .Some(spot) = d.s.change_spot(changes[3]) else { fail error("no spot") }
+    assert (spot.start, spot.end) == (6, 7)
+    d.s.settle_changes(.Reject, ids_in(changes[2..]))?
+    assert d.shown() == "1 two three"
+    d.s.settle_changes(.Accept, ids_in(changes[..2]))?
+    assert d.s.changes().is_empty()
+    assert d.s.undo() && d.s.undo()
+    assert d.s.changes() == changes
+}
+
+test "saving writes what is shown" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk("one")?
+        d.s.insert("zero ")?
+        let revision = d.s.revision()
+        let bytes = d.s.save(mut d.fonts)?
+        assert d.s.is_edited()
+        d.s.mark_saved(revision)
+        assert !d.s.is_edited()
+        assert d.s.undo() && d.s.is_edited()
+        assert shown_text(doc_files.Docx.open(bytes)?).trim() == "zero one"
+    }
+}
+
+test "enter and backspace leave no tracked change" {
+    let d = desk_of(document_with("${para("Hello world")}${para("last")}", [])?)?
+    d.s.set_tracking(true)
+    d.select((0, 6), (0, 6))
+    d.s.enter_key()?
+    d.s.delete(.Back, .Character)?
+    assert d.s.changes().is_empty()
+    assert d.shown() == "Hello world\n\nlast"
+}
+
+/// The number of the first paragraph that begins with this.
+fn Desk.find_para(d: Desk, text: str) -> u64 {
+    let paras = d.paras()
+    for i in 0..paras.len() { if paras[i].text.starts_with(text) { return i } }
+    999
+}
+
+test "a selection over a section break or a tracked table can be deleted" {
+    let plain = sample("one\n\ntwo\n\nthree")?
+    let first = ids_of(plain)?[0].clone()
+    let bytes = run_sample(plain, "[{'op':'insert','after':'$first','blocks':[{'type':'section_break','page':{'orientation':'landscape'}}]}]", false)?.bytes
+    for tracked in [false, true] {
+        let d = desk_of(bytes.clone())?
+        d.s.set_tracking(tracked)
+        assert d.s.docx().sections().len() == 2
+        d.select((0, 1), (d.find_para("two"), 2))
+        d.s.insert("-")?
+        if tracked { d.s.settle_changes(.Accept, [])? }
+        assert d.shown() == "o-o\n\nthree"
+        assert d.s.docx().sections().len() == 1
+    }
+    let d = desk("before\n\n| A | B |\n| 1 | 2 |\n\nafter")?
+    let before = d.shown()
+    d.s.set_tracking(true)
+    d.s.select_all()
+    d.s.insert("new")?
+    d.s.settle_changes(.Reject, [])?
+    assert d.shown() == before
+    assert d.s.undo()
+    d.s.settle_changes(.Accept, [])?
+    assert d.shown() == "new"
+}
+
+test "a table stays editable without its first row" {
+    let d = desk("| A | B |\n| 1 | 2 |\n| 3 | 4 |\n\nend")?
+    d.s.edit_table(.DeleteRow)?
+    d.s.edit_table(.DeleteColumn)?
+    d.s.edit_table(.RowBelow)?
+    let .Some(t) = d.s.table() else { fail error("no table") }
+    assert t.rows == 3 && t.columns == 1
+    d.s.edit_table(.DeleteTable)?
+    assert d.shown() == "end"
+}
+
+/// A list whose numbers are "Article 1", and so on.
+fn articles() -> Vec<u8> fails { doc_edit.Error, doc_files.Error, office_files.Error } {
+    let plain = sample("1. a\n  1. b\n\npause\n\nc\n\nd")?
+    let b = ids_of(plain)?
+    let bytes = run_sample(plain, "[{'op':'set_list','block':'${b[2]}','to':'${b[3]}','kind':'number'},{'op':'set_list','block':'${b[2]}','kind':'none'}]", false)?.bytes
+    let d = doc_files.Docx.open(bytes)?
+    let .Some(tree) = d.tree_of("word/numbering.xml") else { fail doc_edit.Error { message: "There are no lists." } }
+    let old = d.package.trees[tree].write()?
+    let own = old.replace("w:val=\"%1.\"", "w:val=\"Article %1\"")
+    if own == old { fail doc_edit.Error { message: "The lists look different." } }
+    d.package.set("word/numbering.xml", std.bytes.of_str(own))
+    d.package.save()?
+}
+
+fn labels(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.paras() { out.push(if p.label is .Some(l) { l.text.clone() } else { "" }) }
+    out
+}
+
+test "tab changes only the level of a list item" {
+    let d = desk_of(articles()?)?
+    let before = labels(d)
+    assert before[3] == "Article 2"
+    d.select((3, 0), (3, 0))
+    d.s.tab(.Forward)?
+    assert labels(d)[3] != before[3]
+    let paras = d.paras()
+    assert paras[3].props.num_id == paras[0].props.num_id
+    d.s.tab(.Back)?
+    assert labels(d) == before
+}
+
+test "replace all changes what the search shows" {
+    let bytes = run_sample(sample("cat one\n\ncat two")?, "[{'op':'set_header','content':{'left':'cat header'}}]", false)?.bytes
+    let d = desk_of(bytes)?
+    assert d.s.matches("cat").len() == 2
+    assert d.s.replace_all("cat", "dog")? == 2
+    assert d.shown() == "dog one\n\ndog two"
+    let docx: view doc_files.Docx = d.s.docx()
+    let .Some(part) = docx.sections()[0].headers.get(.Default) else { fail error("no header") }
+    let .Some(tree) = docx.tree_of(part) else { fail error("no header") }
+    assert docx.package.trees[tree].write()?.contains("cat header")
+}
+
+test "blocks go where the caret is" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for (offset, above, below) in [(0u64, "", "abcd"), (2, "ab", "cd"), (4, "abcd", "")] {
+            let d = desk("abcd")?
+            for _ in 0..offset { d.go(.Character(.Forward)) }
+            d.s.insert_table(1, 1)?
+            let all = d.shown()
+            let parts = all.split("|")
+            assert parts[0].trim() == above && parts[parts.len() - 1].trim() == below
+        }
+        let d = desk("abcd")?
+        d.s.insert_page_break()?
+        d.s.insert("x")?
+        assert d.shown().ends_with("xabcd")
+        let e = desk("abcd")?
+        for _ in 0..2 { e.go(.Character(.Forward)) }
+        e.s.insert_page_break()?
+        e.s.insert("x")?
+        assert e.shown().starts_with("ab\n") && e.shown().ends_with("\nxcd")
+    }
+}
+
+test "a newer file takes over and can be undone" {
+    let d = desk("One\n\nTwo\n\nThree")?
+    d.s.insert("x")?
+    d.s.mark_saved(d.s.revision())
+    d.select((1, 2), (1, 2))
+    let seen = d.s.revision()
+    let Desk { s: new, .. } = desk("New\n\nOne\n\nTwo\n\nThree!")?
+    d.s.renew(move new)
+    assert !d.s.is_edited() && d.s.revision() != seen
+    assert d.shown().contains("New") && d.shown().contains("Three!")
+    d.s.insert("y")?
+    assert d.s.is_edited()
+    assert d.s.undo() && !d.s.is_edited() && d.shown().contains("New")
+    assert d.s.undo() && d.s.is_edited()
+    assert d.shown().starts_with("xOne") && !d.shown().contains("New")
+    assert d.s.paragraph() == "Two"
+    assert d.s.redo() && !d.s.is_edited() && d.shown().contains("New")
+    // The caret stays in its paragraph when others are added above it.
+    let e = desk("One\n\nTwo\n\nThree")?
+    e.select((1, 2), (1, 2))
+    let Desk { s: other, .. } = desk("New\n\nOne\n\nTwo\n\nThree")?
+    e.s.renew(move other)
+    assert e.s.paragraph() == "Two" && e.s.focus.offset == 2
+}
+
+test "paragraphs after a list go on with its numbers" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with("${para("One")}${para("Two")}${para("Three")}${para("Four")}", [])?)?
+        d.select((1, 0), (1, 0))
+        d.s.toggle_list(.Number)?
+        d.select((0, 0), (3, 0))
+        d.s.toggle_list(.Number)?
+        let labels: Vec<str> = []
+        for p in d.paras() { labels.push(if p.label is .Some(l) { l.text.clone() } else { "-" }) }
+        assert std.text.join(labels, " ") == "1. 1. 2. 3."
+        assert d.s.undo() && d.paras()[2].label is .None
+    }
+}

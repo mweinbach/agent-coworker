@@ -1,0 +1,354 @@
+/// Typing, deleting and formatting.
+namespace doc_session
+
+/// Lines of pasted text that become paragraphs.
+priv const MAX_PASTED_LINES: u64 = 20_000
+
+@derive(Copy, Eq, Show)
+pub enum Toggle { Bold, Italic, Underline, Strike }
+
+/// The paragraph that the caret is in.
+fn Session.here(s: Session) -> doc_files.At fails { Error } { s.at_of(s.focus.block)? }
+
+fn Session.at_of(s: Session, id: str) -> doc_files.At fails { Error } { s.doc.editor.find_para(id) catch { doc_edit.Error { message } => fail Error { message } } }
+
+fn Session.run(mut s: Session, op: doc_edit.Op) -> Vec<str> fails { Error } {
+    let done = s.doc.editor.run(op) catch { doc_edit.Error { message } => fail Error { message } }
+    let doc_edit.Outcome { blocks, .. } = move done
+    blocks
+}
+
+/// Puts text at the caret, after which the caret follows it.
+fn Session.put(mut s: Session, text: str) fails { Error } {
+    if text.is_empty() { return }
+    let at = s.here()?
+    let before = s.doc.editor.para(at).text.len()
+    let format = s.pending.clone() ?? doc_edit.TextFormat {}
+    s.doc.editor.insert_runs(at, s.focus.offset, [doc_edit.Run { text: text.clone(), format }]) catch { doc_edit.Error { message } => fail Error { message } }
+    let after = s.doc.editor.para(at).text.len()
+    if after > before { s.focus.offset += after - before }
+    s.anchor = s.focus.clone()
+}
+
+/// Divides the paragraph at the caret, which goes to the second half.
+fn Session.split(mut s: Session) fails { Error } {
+    let at = s.here()?
+    let new = s.doc.editor.split(at, s.focus.offset) catch { doc_edit.Error { message } => fail Error { message } }
+    s.focus = Spot { block: s.doc.editor.id_of(new), offset: 0 }
+    s.anchor = s.focus.clone()
+}
+
+fn Session.delete_part(mut s: Session, at: doc_files.At, part: doc_edit.Stretch) fails { Error } {
+    if part.start >= part.end { return }
+    s.doc.editor.delete_range(at, part) catch { doc_edit.Error { message } => fail Error { message } }
+}
+
+fn Session.remove_selection(mut s: Session) fails { Error } {
+    if !s.has_selection() { return }
+    let Selected { from, to, .. } = s.range()
+    let first = s.at_of(from.block)?
+    let last = s.at_of(to.block)?
+    if first == last { s.delete_part(first, doc_edit.Stretch { start: from.offset, end: to.offset })? }
+    else if s.doc.editor.between(first, last) is .Some(_) {
+        s.doc.editor.delete_across(first, from.offset, last, to.offset) catch { doc_edit.Error { message } => fail Error { message } }
+    } else {
+        // Cells keep their place in the table and only lose their text.
+        for chosen in s.selected() { s.delete_part(chosen.at, chosen.part)? }
+    }
+    s.focus = from.clone()
+    s.anchor = from.clone()
+}
+
+/// Puts text in place of the selection.
+fn Session.put_over(mut s: Session, text: str) fails { Error } {
+    let Selected { from, to, .. } = s.range()
+    if !s.is_tracking() || from.block != to.block || from.offset == to.offset {
+        s.remove_selection()?
+        s.put(text)?
+        return
+    }
+    // The new text goes after the text that it replaces, which stays visible.
+    s.focus = to.clone()
+    s.anchor = to.clone()
+    s.put(text)?
+    let at = s.here()?
+    s.delete_part(at, doc_edit.Stretch { start: from.offset, end: to.offset })?
+    s.focus.offset -= to.offset - from.offset
+    s.anchor = s.focus.clone()
+}
+
+/// Text as a paragraph can have it, with `\n` between lines.
+priv fn clean(text: str) -> str {
+    let out = ""
+    let before: u32 = 0
+    for c in text.chars() {
+        let c: u32 = c
+        if c == '\r' || c == '\n' && before != '\r' { out.push("\n") } else if c == '\t' || !(c < 0x20 || c >= 0x7f && c < 0xa0) { out.push(std.text.from_scalar(c)) }
+        before = c
+    }
+    out
+}
+
+priv fn starts_blank(text: str) -> bool {
+    for c in text.chars() { return std.text.is_whitespace(std.text.Char(c)) }
+    false
+}
+
+/// Whether the text before an offset ends with white space.
+priv fn is_blank_before(text: str, offset: u64) -> bool {
+    if offset == 0 || offset > text.len() { return false }
+    starts_blank(text[text.floor_char_boundary(offset - 1)..offset])
+}
+
+/// Types or pastes text. Each line of it becomes a paragraph.
+pub fn Session.insert(mut s: Session, text: str) fails { Error } {
+    let clean_text = clean(text)
+    if clean_text.is_empty() { return }
+    let lines = clean_text.split("\n")
+    if lines.len() > MAX_PASTED_LINES { fail error("That is ${lines.len()} lines. Paste at most $MAX_PASTED_LINES at a time.") }
+    // Undo takes back a word at a time.
+    let is_new_word = starts_blank(clean_text) && !is_blank_before(s.paragraph(), s.focus.offset)
+    if s.has_selection() || is_new_word || lines.len() > 1 { s.burst = .None }
+    s.change(.Some(.Typing)) { t =>
+        if lines.len() == 1 { t.put_over(clean_text)? } else {
+            t.remove_selection()?
+            for i in 0..lines.len() {
+                if i > 0 { t.split()? }
+                t.put(lines[i])?
+            }
+        }
+        t.pending = .None
+    }?
+}
+
+/// Return. In an empty item of a list it ends the list.
+pub fn Session.enter_key(mut s: Session) fails { Error } {
+    let ends_list = !s.has_selection() && s.is_listed() && s.paragraph().is_empty()
+    s.change(.None) { t =>
+        if ends_list { t.end_list()? } else {
+            t.remove_selection()?
+            t.split()?
+        }
+    }?
+}
+
+/// Whether the paragraph with the caret is an item of a list.
+fn Session.is_listed(s: Session) -> bool { if s.para_of(s.focus.block) is .Some(p) { p.label.is_some() } else { false } }
+
+/// Takes the paragraph with the caret out of its list.
+priv fn Session.end_list(mut s: Session) fails { Error } {
+    let _ = s.run(.SetList(doc_edit.SetListOp { blocks: doc_edit.Blocks { block: s.focus.block.clone() }, kind: .None }))?
+}
+
+/// Shift and Return: a new line in the same paragraph.
+pub fn Session.line_break(mut s: Session) fails { Error } {
+    s.change(.None) { t =>
+        t.remove_selection()?
+        t.put("\n")?
+    }?
+}
+
+/// Backspace or, with [[Side.Forward]], Delete.
+pub fn Session.delete(mut s: Session, side: Side, by: Unit) fails { Error } {
+    if s.has_selection() {
+        s.delete_selection()?
+        return
+    }
+    let here = s.focus.clone()
+    let there = s.beside(here, side, by)
+    if there == here { return }
+    if there.block == here.block {
+        let part = doc_edit.Stretch { start: std.num.min(here.offset, there.offset), end: std.num.max(here.offset, there.offset) }
+        s.change(.Some(.Deleting)) { t =>
+            let at = t.here()?
+            t.delete_part(at, part)?
+            t.focus.offset = part.start
+            t.anchor = t.focus.clone()
+        }?
+        return
+    }
+    if side == .Back && s.is_listed() {
+        s.change(.None) { t => t.end_list()? }?
+        return
+    }
+    let first = if side == .Back { there.clone() } else { here.clone() }
+    let at = s.at_of(first.block)?
+    let next = s.at_of(if side == .Back { here.block } else { there.block })?
+    // A table, or the edge of a cell, can be between them.
+    let between = s.doc.editor.between(at, next)
+    if between is .Some(blocks) { if !blocks.is_empty() { return } } else { return }
+    s.change(.None) { t =>
+        let _ = t.doc.editor.join(at) catch { doc_edit.Error { message } => fail Error { message } }
+        t.focus = first.clone()
+        t.anchor = first.clone()
+    }?
+}
+
+pub fn Session.delete_selection(mut s: Session) fails { Error } {
+    if !s.has_selection() { return }
+    s.change(.None) { t => t.remove_selection()? }?
+}
+
+/// Formats the selection, or the text typed next when nothing is selected.
+pub fn Session.format_text(mut s: Session, format: doc_edit.TextFormat) fails { Error } {
+    if !s.has_selection() {
+        s.pending = .Some(format_over(format, s.pending))
+        s.burst = .None
+        return
+    }
+    let chosen = s.selected()
+    s.change(.None) { t =>
+        for c in chosen {
+            if c.part.start >= c.part.end { continue }
+            t.doc.editor.format_range(c.at, c.part, format) catch { doc_edit.Error { message } => fail Error { message } }
+        }
+    }?
+}
+
+pub fn Session.toggle(mut s: Session, what: Toggle) fails { Error } {
+    let look = s.look()
+    let format = match what {
+        .Bold => doc_edit.TextFormat { bold: .Some(!look.bold) }
+        .Italic => doc_edit.TextFormat { italic: .Some(!look.italic) }
+        .Underline => doc_edit.TextFormat { underline: .Some(!look.underline) }
+        .Strike => doc_edit.TextFormat { strike: .Some(!look.strike) }
+    }
+    s.format_text(format)?
+}
+
+/// Makes the selected text a link, or adds the address as linked text at the caret.
+pub fn Session.link(mut s: Session, address: str) fails { Error } {
+    let link: str = address.trim().clone()
+    let format = doc_edit.TextFormat { link: .Some(link.clone()) }
+    if s.has_selection() {
+        s.format_text(format)?
+        return
+    }
+    if link.is_empty() { return }
+    s.change(.None) { t =>
+        t.pending = .Some(format.clone())
+        t.put(link)?
+        t.pending = .None
+    }?
+}
+
+/// Paragraphs beside each other, which one change can be for.
+priv fn Session.chosen_groups(s: Session) -> Vec<Vec<doc_files.At>> {
+    let out: Vec<Vec<doc_files.At>> = []
+    let x: view office_files.Xml = s.doc.editor.docx.package.trees[s.story_tree()]
+    for c in s.selected() {
+        let is_joined = false
+        if !out.is_empty() {
+            let group: view Vec<doc_files.At> = out[out.len() - 1]
+            is_joined = next_paragraph(x, group[group.len() - 1].node) == .Some(c.at.node)
+        }
+        if is_joined {
+            let last = out.len() - 1
+            out[last].push(c.at)
+        } else { out.push([c.at]) }
+    }
+    out
+}
+
+/// The paragraph right after a block.
+priv fn next_paragraph(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let next = x.next_element(node)
+    while next is .Some(n) {
+        match x.tag(n) {
+            "p" => return next
+            "tbl" | "sdt" | "sectPr" => return .None
+            _ => next = x.next_element(n)
+        }
+    }
+    .None
+}
+
+priv fn Session.blocks_of(s: Session, group: Vec<doc_files.At>) -> doc_edit.Blocks {
+    let last: Option<str> = if group.len() > 1 { .Some(s.doc.editor.id_of(group[group.len() - 1])) } else { .None }
+    doc_edit.Blocks { block: s.doc.editor.id_of(group[0]), to: last }
+}
+
+pub fn Session.format_paragraph(mut s: Session, format: doc_edit.ParaFormat) fails { Error } {
+    let groups = s.chosen_groups()
+    s.change(.None) { t =>
+        for group in groups {
+            let blocks = t.blocks_of(group)
+            let _ = t.run(.FormatParagraph(doc_edit.FormatParagraphOp { blocks, format: format.clone() }))?
+        }
+    }?
+}
+
+pub fn Session.set_style(mut s: Session, name: str) fails { Error } { s.format_paragraph(doc_edit.ParaFormat { style: .Some(name.clone()) })? }
+
+pub fn Session.set_align(mut s: Session, align: doc_edit.Align) fails { Error } { s.format_paragraph(doc_edit.ParaFormat { align: .Some(align) })? }
+
+/// Makes the selected paragraphs a list of this kind, or plain when they are one already.
+pub fn Session.toggle_list(mut s: Session, kind: doc_edit.ListKind) fails { Error } {
+    let new = if s.look().list == .Some(kind) { doc_edit.ListKind.None } else { kind }
+    let groups = s.chosen_groups()
+    if new != .None { groups = s.without_items(groups, new) }
+    s.change(.None) { t =>
+        for group in groups {
+            let blocks = t.blocks_of(group)
+            let _ = t.run(.SetList(doc_edit.SetListOp { blocks, kind: new }))?
+        }
+    }?
+}
+
+/// What is not in a list of this kind yet. The paragraphs after such an item are a group of their own, so that they go on
+/// with its numbers.
+priv fn Session.without_items(s: Session, groups: Vec<Vec<doc_files.At>>, kind: doc_edit.ListKind) -> Vec<Vec<doc_files.At>> {
+    let out: Vec<Vec<doc_files.At>> = []
+    for group in groups {
+        let is_new = true
+        for at in group {
+            let is_item = if s.para_of(s.doc.editor.id_of(at)) is .Some(p) { p.label is .Some(l) && l.is_bullet == (kind == .Bullet) } else { false }
+            if is_item {
+                is_new = true
+                continue
+            }
+            if is_new { out.push([at]) } else {
+                let last = out.len() - 1
+                out[last].push(at)
+            }
+            is_new = false
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Indent { More, Less }
+
+/// Moves items of lists a level in or out, and other paragraphs by half an inch.
+pub fn Session.indent(mut s: Session, by: Indent) fails { Error } {
+    let ops: Vec<doc_edit.Op> = []
+    for c in s.selected() { if s.para_of(c.id) is .Some(p) { if s.indented(p, by) is .Some(op) { ops.push(op.clone()) } } }
+    s.change(.None) { t => for op in ops { let _ = t.run(op)? } }?
+}
+
+priv fn Session.indented(s: Session, p: doc_files.Para, by: Indent) -> Option<doc_edit.Op> {
+    let blocks = doc_edit.Blocks { block: p.id.clone() }
+    if p.label is .Some(label) {
+        let old = p.props.num_level ?? 0
+        if by == .Less && old == 0 { return .None }
+        let level = if by == .More { old + 1 } else { old - 1 }
+        if s.doc.editor.docx.formats.numbering.level(p.props.num_id ?? 0, level) is .None { return .None }
+        return .Some(.SetList(doc_edit.SetListOp { blocks, kind: if label.is_bullet { .Bullet } else { .Number }, level: .Some(level) }))
+    }
+    let left = (p.props.left ?? 0.0) + if by == .More { 36.0 } else { 0.0 - 36.0 }
+    .Some(.FormatParagraph(doc_edit.FormatParagraphOp { blocks, format: doc_edit.ParaFormat { indent_left: .Some(std.f64.max(left, 0.0)) } }))
+}
+
+/// Tab, or Shift and Tab with [[Side.Back]]: the next cell in a table, a level in a list, and otherwise a tab.
+pub fn Session.tab(mut s: Session, side: Side) fails { Error } {
+    if s.table_route() is .Some(route) {
+        s.next_cell(route, side)?
+        return
+    }
+    if s.is_listed() || side == .Back {
+        s.indent(if side == .Back { .Less } else { .More })?
+        return
+    }
+    s.insert("\t")?
+}

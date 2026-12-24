@@ -1,0 +1,327 @@
+/// The caret in every kind of text, and what is better than in Rust.
+namespace doc_session
+
+/// Every place where a caret can be in a text.
+fn places_in(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..=text.len() { if snapped_in(text, i) == i { out.push(i) } }
+    out
+}
+
+test "the caret goes by whole characters" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let text = "a👩‍💻🇩🇪🇫🇷e\u{301}\r\nשלום"
+        assert places_in(text) == [0u64, 1, 12, 20, 28, 31, 33, 35, 37, 39, 41]
+        let d = desk_of(document_with(para("a👩‍💻🇩🇪🇫🇷e&#x301;שלום"), [])?)?
+        for at in [1u64, 12, 20, 28, 31, 33, 35, 37, 39] {
+            d.go(.Character(.Forward))
+            assert d.at() == (0, at)
+        }
+        d.go(.Character(.Forward))
+        assert d.at() == (0, 39)
+        // Backspace takes all of a character too.
+        d.select((0, 28), (0, 28))
+        d.s.delete(.Back, .Character)?
+        d.s.delete(.Back, .Character)?
+        d.s.delete(.Back, .Character)?
+        assert d.s.paragraph() == "ae\u{301}שלום" && d.at() == (0, 1)
+        // A place inside of one is moved to its start.
+        d.s.select(Match { block: d.s.focus.block.clone(), start: 2, end: 3 })
+        assert d.at() == (0, 1) && !d.s.has_selection()
+    }
+}
+
+test "a click finds every place in text of both directions" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let mixed = "abc שלום עולם 123 def العربية end"
+        let long = times(12, "$mixed ")
+        let d = desk_of(document_with("${para(long)}${para_with("<w:bidi/>", long)}", [])?)?
+        for i in 0u64..2 {
+            for at in places_in(long) {
+                d.select((i, at), (i, at))
+                let caret = d.caret()
+                // Where two lines or two directions meet, one place in the text has two on the page.
+                for shift in [0.05f64, -0.05] {
+                    d.s.press(mut d.fonts, Press { page: 0, x: caret.rect.x + shift, y: caret.rect.y + caret.rect.h / 2.0 })
+                    let again = d.caret()
+                    assert again.rect.y == caret.rect.y && std.f64.abs(again.rect.x - caret.rect.x) < 0.1
+                }
+            }
+        }
+        assert d.s.is_right_to_left()
+        d.go(.Document(.Back))
+        assert !d.s.is_right_to_left()
+    }
+}
+
+test "the end of a line that wraps is on that line" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with(para(times(60, "word ")), [])?)?
+        let first = d.caret().rect
+        d.go(.Line(.Forward))
+        let end = d.at()
+        assert d.caret().rect.y == first.y && d.caret().rect.x > 400.0
+        d.go(.Line(.Forward))
+        assert d.at() == end
+        // Another key goes on from there, and Home is still for this line.
+        d.go(.Line(.Back))
+        assert d.at() == (0, 0)
+        d.go(.Line(.Forward))
+        d.go(.Character(.Forward))
+        assert d.at() == (0, end.1 + 1) && d.caret().rect.y > first.y
+        d.go(.Character(.Back))
+        // From below, the same place is at the start of the second line.
+        assert d.at() == end && d.caret().rect.y > first.y
+        d.go(.Line(.Back))
+        assert d.at() == end
+    }
+}
+
+test "words are found in any language" {
+    let text = "it's 3.14 שלום-עולם 日本語"
+    assert word_after(text, 0) == 4
+    assert text[5..word_after(text, 5)] == "3.14"
+    let part = word_around(text, 6)
+    assert text[part.start..part.end] == "3.14"
+    for i in places_in(text) {
+        assert snapped_in(text, word_after(text, i)) == word_after(text, i)
+        assert snapped_in(text, word_before(text, i)) == word_before(text, i)
+        assert word_after(text, i) > i || i == text.len()
+        assert word_before(text, i) < i || i == 0
+    }
+}
+
+test "headers are entered with two clicks and are the same on all pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "${many(90)}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/></w:sectPr>"
+        let d = desk_of(document_with(body, [("header", "${para("Head")}${para("second line")}")])?)?
+        d.s.finish_pages(mut d.fonts)
+        let y = 45.0
+        d.s.press(mut d.fonts, Press { page: 1, x: 80.0, y })
+        assert d.s.story.kind == .Body
+        d.s.press(mut d.fonts, Press { page: 1, x: 80.0, y, clicks: 2 })
+        assert d.s.paragraph() == "Head" && d.s.selected_text() == "Head"
+        assert d.caret().page == 1
+        d.s.insert("Title")?
+        assert d.s.paragraph() == "Title"
+        for page in 0..2 {
+            let .Some(placed) = d.s.page(mut d.fonts, page) else { fail error("no page") }
+            assert text_on(placed.page.ops).contains("Title")
+        }
+        // The caret stays in the header, and on the page that was clicked.
+        d.go(.Document(.Forward))
+        assert d.s.paragraph() == "second line" && d.caret().page == 1
+        d.go(.Down)
+        d.go(.Character(.Forward))
+        assert d.s.paragraph() == "second line" && d.caret().page == 1
+        d.s.select_all()
+        assert d.s.selected_text() == "Title\nsecond line"
+        assert d.s.selection_on(mut d.fonts, 1).len() == 2
+        assert d.s.undo() && d.s.paragraph() == "Head"
+        // One click stays in it, and two leave it.
+        d.s.press(mut d.fonts, Press { page: 1, x: 80.0, y: 300.0 })
+        assert d.s.story.kind != .Body
+        d.s.press(mut d.fonts, Press { page: 1, x: 80.0, y: 300.0, clicks: 2 })
+        assert d.s.story.kind == .Body && d.s.paragraph().starts_with("Paragraph")
+        assert d.old_parts() == ""
+    }
+}
+
+test "notes have a text of their own without the line above them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(everywhere()?)?
+        d.s.finish_pages(mut d.fonts)
+        let .Some(note) = nth_note(d) else { fail error("no note") }
+        d.s.focus = Spot { block: note, offset: 4 }
+        d.s.follow()
+        d.s.anchor = d.s.focus.clone()
+        assert d.s.story.kind == .Footnotes
+        d.s.select_all()
+        assert d.s.selected_text() == " The note says some words\nand more"
+        d.go(.Document(.Back))
+        assert d.at().1 == 0 && d.s.paragraph().contains("The note")
+        d.s.insert("New: ")?
+        assert d.s.paragraph().contains("New: ")
+        assert d.old_parts() == ""
+        assert d.s.undo()
+        // A click on the caret in it, twice, comes back to the same place.
+        let caret = d.caret()
+        d.go(.Document(.Back))
+        d.s.press(mut d.fonts, Press { page: caret.page, x: caret.rect.x + 20.0, y: caret.rect.y + 2.0, clicks: 2 })
+        assert d.s.story.kind == .Footnotes
+    }
+}
+
+fn nth_note(d: Desk) -> Option<str> {
+    for note in d.s.content().footnotes.list { if note.id == "2" { return .Some("${note.blocks[0].id()}") } }
+    .None
+}
+
+test "text boxes are edited where they are" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with("<w:p>${run("Beside a box")}${text_box("${para("In the box")}${para("second")}")}</w:p>${para("after")}", [])?)?
+        let place: Option<drawing.Rect> = .None
+        let lines: Vec<doc_layout.TextLine> = if d.s.page(mut d.fonts, 0) is .Some(page) { page.lines.clone() } else { [] }
+        for line in lines { if line.rect.x > 200.0 && place is .None { place = .Some(line.rect) } }
+        let .Some(r) = place else { fail error("no box") }
+        d.s.press(mut d.fonts, Press { page: 0, x: r.x + r.w + 5.0, y: r.y + 2.0 })
+        assert d.s.paragraph() == "In the box" && d.at() == (0, 10)
+        d.s.insert("!")?
+        assert d.s.paragraph() == "In the box!" && d.at() == (0, 11)
+        d.s.enter_key()?
+        d.s.insert("new")?
+        assert texts(d) == ["In the box!", "new", "second"]
+        assert d.caret().rect.x > 200.0
+        d.go(.Up)
+        assert d.s.paragraph() == "In the box!"
+        d.s.select_all()
+        assert d.s.selected_text() == "In the box!\nnew\nsecond"
+        assert d.s.selection_on(mut d.fonts, 0).len() == 3
+        assert d.old_parts() == ""
+        d.s.press(mut d.fonts, Press { page: 0, x: 80.0, y: 400.0 })
+        assert d.s.paragraph() == "after"
+        while d.s.undo() {}
+        assert d.s.paragraph() == "In the box"
+    }
+}
+
+test "an edit that fails changes nothing" {
+    let d = desk("one\n\ntwo")?
+    d.s.insert("x")?
+    d.s.insert("\n")?
+    assert d.s.undo()
+    let (before, revision) = (d.body(), d.s.revision())
+    d.select((0, 1), (1, 1))
+    let done = try d.s.set_style("no such style")
+    assert done.is_err()
+    assert d.body() == before && d.s.revision() == revision
+    assert d.at() == (1, 1) && d.s.has_selection()
+    assert d.s.can_redo() && d.s.redo() && d.paras().len() == 3
+}
+
+test "what is typed next keeps its formatting when an edit fails" {
+    let d = desk("one")?
+    d.s.toggle(.Bold)?
+    assert (try d.s.set_style("no such style")).is_err()
+    assert d.s.look().bold
+}
+
+test "old steps are forgotten and the newest stay" {
+    let d = desk("x")?
+    for _ in 0..MOST_STEPS + 40 { d.s.enter_key()? }
+    let steps: u64 = 0
+    while d.s.undo() { steps += 1 }
+    assert steps == MOST_STEPS
+    assert d.paras().len() == 41
+    while d.s.redo() {}
+    assert d.paras().len() == MOST_STEPS + 41
+}
+
+test "tab goes around cells that cover others" {
+    let body = table_of("${row_of("${cell_of("<w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para("tall")}")}${cell_of(para("one"))}")}${row_of("${cell_of("<w:tcPr><w:vMerge/></w:tcPr><w:p/>")}${cell_of(para("two"))}")}")
+    let d = desk_of(document_with("$body${para("end")}", [])?)?
+    let seen: Vec<str> = []
+    for _ in 0..3 {
+        seen.push("${d.s.paragraph()}")
+        d.s.tab(.Forward)?
+    }
+    assert seen == ["tall", "one", "two"]
+    // The new row is the last one, and there is one step to take it back.
+    let .Some(t) = d.s.table() else { fail error("no table") }
+    assert t.rows == 3 && t.row == 2
+    d.s.tab(.Back)?
+    assert d.s.paragraph() == "two"
+    assert d.s.undo() && !d.s.can_undo()
+}
+
+test "a search does not divide characters" {
+    let d = desk_of(document_with("${para("cafe&#x301; cafe STRASSE K&#x212A;k ſ")}${para("👩‍💻👩")}", [])?)?
+    // The first one has an accent on its last letter.
+    assert d.s.matches("cafe").len() == 1
+    assert d.s.matches("k").len() == 3
+    assert d.s.matches("s").len() == 4
+    assert d.s.matches("👩").len() == 1
+    assert d.s.matches("strasse").len() == 1
+    assert d.s.matches("").is_empty() && d.s.matches("a.e").is_empty()
+}
+
+test "all matches of a paragraph are replaced at once" {
+    let d = desk_of(document_with("${para(times(30, "one two "))}${para("nothing")}${para("One")}", [])?)?
+    assert d.s.replace_all("one", "1")? == 31
+    assert d.s.undo() && !d.s.can_undo()
+    assert d.s.replace_all("one", "one one")? == 31
+    assert d.s.matches("one").len() == 62
+}
+
+test "a copy is known by its mark on the clipboard" {
+    let d = desk("Some **bold** words")?
+    d.s.select_all()
+    let .Some(clip) = d.s.copy_selection() else { fail error("nothing copied") }
+    let .Some(html) = clip.html() else { fail error("no HTML") }
+    assert html.contains("<b>bold</b>") || html.contains("font-weight") || html.contains("<strong>bold</strong>")
+    assert clip.is_on_clipboard("Some bold words", .Some("<html>$html</html>"))
+    assert !clip.is_on_clipboard("Some bold words", .None)
+    let .Some(other) = d.s.copy_selection() else { fail error("nothing copied") }
+    let .Some(own) = other.html() else { fail error("no HTML") }
+    assert !clip.is_on_clipboard("Some bold words", .Some("$own"))
+}
+
+test "content of another document comes with what it needs" {
+    let from = desk("# Head\n\n- one\n- two\n\nplain **bold**")?
+    from.s.select_all()
+    let .Some(clip) = from.s.copy_selection() else { fail error("nothing copied") }
+    let d = desk("x")?
+    d.s.doc.editor.docx.package.origin = 8
+    d.s.select_all()
+    let _ = d.s.paste(clip)?
+    assert d.shown() == from.shown()
+}
+
+test "a click between two lines goes to the one that has text there" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let long = times(6, "words ")
+        for order in 0..2 {
+            let d = desk_of(document_with(if order == 0 { "${para(long)}${para("short")}" } else { "${para("short")}${para(long)}" }, [])?)?
+            d.go(.Document(.Forward))
+            let y = d.caret().rect.y
+            for part in 0..5 {
+                // What rounding could make of the same place.
+                d.s.press(mut d.fonts, Press { page: 0, x: 200.0, y: y + (part.to_f64() - 2.0) * 0.0002 })
+                assert d.at().0 == order
+            }
+        }
+    }
+}
+
+test "text in an empty paragraph looks like its mark" {
+    let d = desk_of(document_with("<w:p><w:pPr><w:rPr><w:b/><w:strike/><w:highlight w:val=\"yellow\"/></w:rPr></w:pPr></w:p>${para("x")}", [])?)?
+    let look = d.s.look()
+    assert look.bold && look.strike && look.highlight == .Some(drawing.Color { r: 255, g: 255, b: 0 })
+    d.s.insert("new")?
+    let typed = d.s.look()
+    assert typed.bold && typed.strike && typed.highlight is .Some(_)
+}
+
+test "large steps are forgotten sooner, but not the last ones" {
+    let d = desk("x")?
+    for _ in 0..30 { d.s.enter_key()? }
+    for i in 0..d.s.undo.len() { d.s.undo[i].bytes = 100_000_000 }
+    d.s.enter_key()?
+    assert d.s.undo.len() == 10
+    d.s.enter_key()?
+    assert d.s.undo.len() == 10
+    while d.s.undo() {}
+    assert d.paras().len() == 23
+}
+
+test "a document that comes back knows its own copies" {
+    let d = desk("One two")?
+    d.s.doc.editor.docx.package.origin = 5
+    d.s.select_all()
+    let .Some(clip) = d.s.copy_selection() else { fail error("nothing copied") }
+    let Desk { s: new, .. } = desk("New")?
+    new.doc.editor.docx.package.origin = 6
+    d.s.renew(move new)
+    assert clip.origin == 5 && d.s.doc.editor.docx.package.origin == 6
+    assert d.s.undo() && d.s.doc.editor.docx.package.origin == 5
+}

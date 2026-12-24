@@ -1,0 +1,206 @@
+/// What is at the caret, for the toolbar of an app.
+namespace doc_session
+
+/// Formatting at the caret, or of the selection.
+@derive(Eq, Show)
+pub struct Look {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub font: Option<str> = .None
+    pub size: Option<f64> = .None
+    /// None for the automatic color.
+    pub color: Option<drawing.Color> = .None
+    pub highlight: Option<drawing.Color> = .None
+    pub link: Option<str> = .None
+    /// The name of the paragraph style.
+    pub style: str = ""
+    pub align: Option<doc_edit.Align> = .None
+    pub list: Option<doc_edit.ListKind> = .None
+}
+
+/// A paragraph style to choose from.
+@derive(Eq, Show)
+pub struct ParagraphStyle {
+    pub name: str
+    /// 0 for Heading 1.
+    pub outline: Option<u64>
+}
+
+/// Styles that are offered first, in this order.
+priv const COMMON: [str; 12] = [
+    "Normal", "Title", "Subtitle", "heading 1", "heading 2", "heading 3", "heading 4", "Quote", "Intense Quote", "Caption", "List Paragraph", "No Spacing",
+]
+
+/// `format` where it says something, and `under` elsewhere.
+fn format_over(format: doc_edit.TextFormat, under: Option<doc_edit.TextFormat>) -> doc_edit.TextFormat {
+    let .Some(u) = under else { return format.clone() }
+    if format.clear { return format.clone() }
+    let out = format.clone()
+    out.clear = u.clear
+    if out.bold is .None { out.bold = u.bold }
+    if out.italic is .None { out.italic = u.italic }
+    if out.underline is .None { out.underline = u.underline }
+    if out.strike is .None { out.strike = u.strike }
+    if out.superscript is .None { out.superscript = u.superscript }
+    if out.subscript is .None { out.subscript = u.subscript }
+    if out.small_caps is .None { out.small_caps = u.small_caps }
+    if out.all_caps is .None { out.all_caps = u.all_caps }
+    if out.code is .None { out.code = u.code }
+    if out.color is .None { out.color = u.color.clone() }
+    if out.highlight is .None { out.highlight = u.highlight.clone() }
+    if out.font is .None { out.font = u.font.clone() }
+    if out.size is .None { out.size = u.size }
+    if out.link is .None { out.link = u.link.clone() }
+    if out.style is .None { out.style = u.style.clone() }
+    out
+}
+
+priv fn is_text(p: doc_files.Piece) -> bool { p.start < p.end && (p.kind is .Text || p.kind is .Tab) }
+
+priv fn ink_of(ink: Option<doc_files.Ink>) -> Option<drawing.Color> { if ink is .Some(i) { i.color() } else { .None } }
+
+priv fn Look.read(mut l: Look, p: doc_files.Para, piece: doc_files.Piece) {
+    let props: view doc_files.RunProps = p.look_of(piece)
+    l.bold = props.bold == .Some(true)
+    l.italic = props.italic == .Some(true)
+    l.underline = props.underline == .Some(true)
+    l.strike = props.strike == .Some(true)
+    l.font = props.font.clone()
+    l.size = props.size
+    l.color = ink_of(props.color)
+    l.highlight = ink_of(props.highlight)
+    l.link = if p.link_of(piece) is .Some(link) { .Some("$link") } else { .None }
+}
+
+/// The formatting at the caret, or what all of the selection has.
+pub fn Session.look(s: Session) -> Look {
+    let look = Look {}
+    let Selected { from, to, first, last } = s.range()
+    let .Some(start) = first else { return look }
+    let .Some(end) = last else { return look }
+    let .Some(p) = s.block_at(start).para() else { return look }
+    let styles: view doc_files.Styles = s.doc.editor.docx.formats.styles
+    look.style = "Normal"
+    let id: view Option<str> = if p.props.style is .Some(_) { p.props.style } else { styles.normal }
+    if id is .Some(own) { if styles.get(own) is .Some(style) { look.style = style.name.clone() } }
+    look.align = .Some(match p.props.justify {
+        .Some(.Center) => .Center
+        .Some(.Right) => .Right
+        .Some(.Both) => .Justify
+        _ => .Left
+    })
+    if p.label is .Some(label) { look.list = .Some(if label.is_bullet { .Bullet } else { .Number }) }
+    if s.has_selection() {
+        s.read_selection(mut look, start, end, doc_edit.Stretch { start: from.offset, end: to.offset })
+        return look
+    }
+    // Typed text looks like the text before the caret.
+    let chosen: Option<u64> = .None
+    for i in 0..p.pieces.len() {
+        let piece = p.pieces[i]
+        if !is_text(piece) { continue }
+        if chosen is .None || piece.start < from.offset && from.offset <= piece.end { chosen = .Some(i) }
+    }
+    if chosen is .Some(i) { look.read(p, p.pieces[i]) } else {
+        let mark: view doc_files.RunProps = p.mark()
+        look.bold = mark.bold == .Some(true)
+        look.italic = mark.italic == .Some(true)
+        look.underline = mark.underline == .Some(true)
+        look.strike = mark.strike == .Some(true)
+        look.font = mark.font.clone()
+        look.size = mark.size
+        look.color = ink_of(mark.color)
+        look.highlight = ink_of(mark.highlight)
+    }
+    if s.pending is .Some(next) { look.take(next) }
+    look
+}
+
+/// Takes on the formatting for the next text.
+priv fn Look.take(mut l: Look, next: doc_edit.TextFormat) {
+    l.bold = next.bold ?? l.bold
+    l.italic = next.italic ?? l.italic
+    l.underline = next.underline ?? l.underline
+    l.strike = next.strike ?? l.strike
+    if next.color is .Some(color) { l.color = color_of(color) }
+    if next.font is .Some(font) { l.font = .Some(font.clone()) }
+    if next.size is .Some(size) { l.size = .Some(size) }
+}
+
+/// The color of a word such as `1A2B3C`.
+priv fn color_of(word: str) -> Option<drawing.Color> {
+    if word.len() != 6 { return .None }
+    let parts: [u8; 3] = [0; 3]
+    for i in 0..6 {
+        let c = word.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        parts[i / 2] = parts[i / 2] * 16 + digit
+    }
+    .Some(drawing.Color { r: parts[0], g: parts[1], b: parts[2] })
+}
+
+/// What all text from one paragraph to another has, and otherwise what the first of it has.
+priv fn Session.read_selection(s: Session, mut look: Look, start: Route, end: Route, part: doc_edit.Stretch) {
+    let is_first = true
+    let (bold, italic, underline, strike) = (true, true, true, true)
+    let here = start.clone()
+    loop {
+        let is_last = here == end
+        let from = if here == start { part.start } else { 0 }
+        let to = if is_last { part.end } else { std.u64.MAX }
+        if s.block_at(here).para() is .Some(p) {
+            for piece in p.pieces {
+                if !is_text(piece) || piece.start >= to || piece.end <= from { continue }
+                if is_first { look.read(p, piece) }
+                is_first = false
+                let props: view doc_files.RunProps = p.look_of(piece)
+                bold = bold && props.bold == .Some(true)
+                italic = italic && props.italic == .Some(true)
+                underline = underline && props.underline == .Some(true)
+                strike = strike && props.strike == .Some(true)
+            }
+        }
+        // Once nothing is the same in all of it, the rest can't say more.
+        if is_last || !is_first && !bold && !italic && !underline && !strike { break }
+        let .Some(next) = s.next_route(here, .Forward) else { break }
+        here = move next
+    }
+    look.bold = bold && !is_first
+    look.italic = italic && !is_first
+    look.underline = underline && !is_first
+    look.strike = strike && !is_first
+}
+
+priv fn rank_of(name: str) -> u64 {
+    let small = std.text.ascii_lower_str(name)
+    for i in 0..COMMON.len { if std.text.ascii_lower_str(COMMON[i]) == small { return i } }
+    COMMON.len
+}
+
+/// Paragraph styles, the common ones first.
+pub fn Session.styles(s: Session) -> Vec<ParagraphStyle> {
+    let styles: view doc_files.Styles = s.doc.editor.docx.formats.styles
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let last = ""
+    s.each_in_story() { p => if p.props.style is .Some(id) { if id != last {
+        last = id.clone()
+        let _ = used.insert(id.clone())
+    } } }
+    let found: Vec<ParagraphStyle> = []
+    let has: [bool; 12] = [false; 12]
+    for style in styles.list {
+        if style.kind != .Paragraph { continue }
+        let rank = rank_of(style.name)
+        if rank < COMMON.len { has[rank] = true } else if !used.contains(style.id) { continue }
+        found.push(ParagraphStyle { name: style.name.clone(), outline: styles.heading_level(style.id) })
+    }
+    // Styles that a document leaves out are added when they are first used.
+    for i in 0..6 { if !has[i] { found.push(ParagraphStyle { name: COMMON[i].clone(), outline: if i >= 3 { .Some(i - 3) } else { .None } }) } }
+    found.sort_by() { a, b =>
+        let by_rank = rank_of(a.name).cmp(rank_of(b.name))
+        if by_rank == .Equal { a.name.cmp(b.name) } else { by_rank }
+    }
+    found
+}

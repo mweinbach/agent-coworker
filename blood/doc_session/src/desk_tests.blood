@@ -1,0 +1,174 @@
+/// An open document with fonts, and what every test asks of one.
+namespace doc_session
+
+const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\""
+
+const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A document with this body, and with these parts that belong to it: the kind, and what is in its root.
+fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let relations = ""
+    let parts: Vec<(str, str)> = []
+    for i in 0..others.len {
+        let (kind, inner) = others[i]
+        let mark = match kind { "header" => "hdr", "footer" => "ftr", _ => kind }
+        relations.push("<Relationship Id=\"r$kind\" Type=\"$RELS/$kind\" Target=\"$kind.xml\"/>")
+        parts.push(("word/$kind.xml", "<w:$mark $NAMESPACES>$inner</w:$mark>"))
+    }
+    parts.push(("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"))
+    parts.push(("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+fn run(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+fn para(text: str) -> str { "<w:p>${run(text)}</w:p>" }
+
+/// A paragraph with these properties.
+fn para_with(props: str, text: str) -> str { "<w:p><w:pPr>$props</w:pPr>${run(text)}</w:p>" }
+
+fn times(count: u64, text: str) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+fn cell_of(inner: str) -> str { "<w:tc>$inner</w:tc>" }
+
+fn row_of(cells: str) -> str { "<w:tr>$cells</w:tr>" }
+
+fn table_of(rows: str) -> str { "<w:tbl>$rows</w:tbl>" }
+
+fn fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+/// A session with its fonts.
+struct Desk { s: Session, fonts: drawing_text.TextFonts }
+
+fn desk_of(move bytes: Vec<u8>) -> Desk fails { Error } {
+    Desk { s: Session.open(move bytes, OpenOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", origin: 7 })?, fonts: fonts() }
+}
+
+/// An open document with [[sample]].
+fn desk(text: str) -> Desk fails { Error, doc_edit.Error } { desk_of(sample(text)?)? }
+
+fn Desk.go(mut d: Desk, motion: Motion) needs { drawing_fonts.FontFiles } { d.s.go(mut d.fonts, motion, .Caret) }
+
+fn Desk.extend(mut d: Desk, motion: Motion) needs { drawing_fonts.FontFiles } { d.s.go(mut d.fonts, motion, .SelectionEnd) }
+
+fn Desk.caret(mut d: Desk) -> PageRect needs { drawing_fonts.FontFiles } { d.s.caret(mut d.fonts) ?? PageRect { page: 999, rect: drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } }
+
+/// The paragraphs of the text with the caret.
+fn Desk.paras(d: Desk) -> Vec<doc_files.Para> {
+    let out: Vec<doc_files.Para> = []
+    d.s.each_in_story() { p => out.push(p.clone()) }
+    out
+}
+
+/// The caret as the number of a paragraph and an offset.
+fn Desk.at(d: Desk) -> (u64, u64) {
+    let paras = d.paras()
+    for i in 0..paras.len() { if paras[i].id == d.s.focus.block { return (i, d.s.focus.offset) } }
+    (999, 999)
+}
+
+fn Desk.place(d: Desk, para: u64, offset: u64) -> Spot { Spot { block: d.paras()[para].id.clone(), offset } }
+
+fn Desk.select(mut d: Desk, from: (u64, u64), to: (u64, u64)) {
+    d.s.anchor = d.place(from.0, from.1)
+    d.s.focus = d.place(to.0, to.1)
+    d.s.moved()
+}
+
+fn Desk.shown(d: Desk) -> str {
+    let docx: view doc_files.Docx = d.s.docx()
+    let text = shown_text(docx)
+    text.trim()
+}
+
+/// The body as it would be saved.
+fn Desk.body(d: Desk) -> str {
+    let docx: view doc_files.Docx = d.s.docx()
+    docx.package.trees[docx.main].write() catch { office_files.Error { message } => message }
+}
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// All that a paragraph says, but for its stamp.
+fn text_of_blocks(blocks: Vec<doc_files.Block>, mut out: str) {
+    for block in blocks {
+        if block.para() is .Some(p) {
+            out.push("P ${p.id} ${std.text.show(p.node)} ${std.text.show(p.props)} ${std.text.show(p.section)} ${std.text.show(p.mark_change())} ${std.text.show(p.comments)} ${std.text.show(p.bookmarks)}")
+            if p.label is .Some(l) { out.push(" label ${l.text} ${l.is_bullet}") }
+            out.push("\n${std.text.show(p.text)} ${std.text.show(p.looks)} ${std.text.show(p.pieces)} ${std.text.show(p.links)} ${std.text.show(p.fields)} ${std.text.show(p.changes)} ${std.text.show(p.details)}\n")
+        } else if block.table() is .Some(t) {
+            out.push("TABLE ${t.id}\n")
+            for row in t.rows {
+                out.push("ROW\n")
+                for cell in row.cells {
+                    out.push("CELL ${cell.column} ${cell.span} ${cell.rows}\n")
+                    text_of_blocks(cell.blocks, mut out)
+                }
+            }
+        }
+    }
+}
+
+fn text_of_content(c: doc_files.Content) -> str {
+    let out = ""
+    text_of_blocks(c.blocks, mut out)
+    for note in c.footnotes.list {
+        out.push("FOOTNOTE ${note.id}\n")
+        text_of_blocks(note.blocks, mut out)
+    }
+    for note in c.endnotes.list {
+        out.push("ENDNOTE ${note.id}\n")
+        text_of_blocks(note.blocks, mut out)
+    }
+    out
+}
+
+/// After an edit only what changed is read and laid out. What is wrong with that when it isn't what the whole gives.
+fn Desk.old_parts(mut d: Desk) -> str needs { drawing_fonts.FontFiles } {
+    let fresh = d.s.doc.editor.docx.content()
+    let (kept, now) = (text_of_content(d.s.doc.reading.content), text_of_content(fresh))
+    if kept != now { return "The text is old. ${office_fixtures.difference(kept, now)}" }
+    d.s.finish_pages(mut d.fonts)
+    let options = d.s.options()
+    let new = doc_layout.Pages.all(mut d.fonts, mut d.s.doc.editor.docx, fresh, options)
+    let count = d.s.pages(mut d.fonts).len()
+    if count != new.len() { return "$count for ${new.len()} pages" }
+    for i in 0..count {
+        let .Some(b) = new.page(mut d.fonts, d.s.doc.editor.docx, fresh, i) else { return "no new page $i" }
+        let .Some(a) = d.s.page(mut d.fonts, i) else { return "no page $i" }
+        if a.lines != b.lines { return "The lines of page $i are old." }
+        if a.boxes != b.boxes { return "The boxes of page $i are old." }
+        if a.number != b.number || count_of_ops(a.page.ops) != count_of_ops(b.page.ops) { return "Page $i is old." }
+    }
+    ""
+}
+
+fn count_of_ops(ops: Vec<drawing.Op>) -> u64 {
+    let out = ops.len()
+    for op in ops { if op is .Group(g) { out += count_of_ops(g.ops) } }
+    out
+}
+
+/// Whether a paragraph is on any page. The text of a note without a mark isn't, for example.
+fn Desk.is_drawn(mut d: Desk, id: str) -> bool needs { drawing_fonts.FontFiles } {
+    for i in 0..d.s.pages(mut d.fonts).len() { if !d.s.lines_on(mut d.fonts, i, id).is_empty() { return true } }
+    false
+}
+
+/// What is wrong with the caret, which has to be in a text, between characters, and in sight.
+fn Desk.lost(mut d: Desk) -> str needs { drawing_fonts.FontFiles } {
+    for spot in [d.s.focus.clone(), d.s.anchor.clone()] {
+        let route = d.s.route_of(spot.block)
+        if route is .None { return "There is no paragraph ${std.text.show(spot)}." }
+        let text = "${d.s.text_of(spot.block)}"
+        if spot.offset > text.len() || snapped_in(text, spot.offset) != spot.offset { return "No place for a caret: ${std.text.show(spot)}." }
+    }
+    // It can be on a page that isn't there yet.
+    if d.s.caret(mut d.fonts) is .None { d.s.finish_pages(mut d.fonts) }
+    if d.s.caret(mut d.fonts) is .None && d.is_drawn(d.s.focus.block) { return "The caret ${std.text.show(d.s.focus)} isn't found on its page." }
+    ""
+}

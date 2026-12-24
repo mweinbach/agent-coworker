@@ -1,0 +1,117 @@
+/// Comments and tracked changes.
+namespace doc_session
+
+/// All comments of the document.
+pub fn Session.comments(s: Session) -> Vec<doc_edit.Comment> { doc_edit.comments(s.doc.editor.docx) }
+
+priv fn chars_before(text: str, offset: u64) -> u64 {
+    let b: [u8] = text
+    let count: u64 = 0
+    for i in 0..std.num.min(offset, b.len) { if b[i] & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+/// Comments on the selection, or on the word or the paragraph at the caret.
+pub fn Session.comment(mut s: Session, text: str) fails { Error } {
+    let part = word_around(s.paragraph(), s.focus.offset)
+    let block: str = s.focus.block.clone()
+    for c in s.selected() {
+        if c.part.start >= c.part.end { continue }
+        part = c.part
+        block = c.id.clone()
+        break
+    }
+    let own: view str = s.text_of(block)
+    let range = if part.start < part.end { doc_edit.PartSpec { start: .Some(chars_before(own, part.start)), end: .Some(chars_before(own, part.end)) } } else { doc_edit.PartSpec {} }
+    s.review(.AddComment(doc_edit.AddCommentOp { block, part: range, text: text.trim().clone() }))?
+}
+
+pub fn Session.reply(mut s: Session, comment: str, text: str) fails { Error } { s.review(.ReplyComment(doc_edit.ReplyCommentOp { comment: comment.clone(), text: text.trim().clone() }))? }
+
+/// Whether a comment is done.
+@derive(Copy, Eq, Show)
+pub enum Resolution { Resolved, Open }
+
+pub fn Session.resolve(mut s: Session, comment: str, to: Resolution) fails { Error } {
+    s.review(.ResolveComment(doc_edit.ResolveCommentOp { comment: comment.clone(), resolved: to == .Resolved }))?
+}
+
+pub fn Session.delete_comment(mut s: Session, comment: str) fails { Error } { s.review(.DeleteComment(comment.clone()))? }
+
+/// All tracked changes of the document.
+pub fn Session.changes(s: Session) -> Vec<doc_edit.Tracked> { doc_edit.changes(s.doc.editor.docx) }
+
+/// Where the text of a tracked change is, or was. None when the caret can't go there now.
+pub fn Session.change_spot(s: Session, change: doc_edit.Tracked) -> Option<Match> {
+    let block = change.block.clone()?
+    let p = s.para_of(block)?
+    let start: u64 = 0
+    let end: u64 = 0
+    let is_first = true
+    for piece in p.pieces {
+        let .Some(own) = p.change_of(piece) else { continue }
+        if own.id != change.id { continue }
+        if is_first { start = piece.start }
+        is_first = false
+        end = piece.end
+    }
+    .Some(Match { block, start, end })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Accept, Reject }
+
+/// Accepts or rejects the tracked changes with these ids, or all of them without any.
+pub fn Session.settle_changes(mut s: Session, verdict: Verdict, ids: Vec<str>) fails { Error } {
+    let op = doc_edit.ChangesOp { changes: ids.clone() }
+    s.review(if verdict == .Accept { .AcceptChanges(op) } else { .RejectChanges(op) })?
+}
+
+priv fn Session.review(mut s: Session, op: doc_edit.Op) fails { Error } { s.change(.None) { t => let _ = t.run(op)? }? }
+
+/// The area of a comment, or a part of it.
+@derive(Eq, Show)
+pub struct CommentRect { pub id: str, pub rect: drawing.Rect }
+
+/// The text on a page that comments are about.
+pub fn Session.comments_on(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64) -> Vec<CommentRect> needs { drawing_fonts.FontFiles } {
+    let out: Vec<CommentRect> = []
+    s.freshen(mut fonts)
+    if !s.is_story_on(page) { return out }
+    let .Some(sight) = s.look_at(mut fonts, page) else { return out }
+    let start: u64 = 0
+    while start < sight.lines.len() {
+        let end = start + 1
+        while end < sight.lines.len() && sight.lines[end].block == sight.lines[start].block { end += 1 }
+        if s.para_of(sight.lines[start].block) is .Some(p) {
+            for span in p.comments {
+                let count = out.len()
+                for i in start..end { if covered(sight.lines[i], Cover { start: span.start, end: span.end, through: false }) is .Some(rect) { out.push(CommentRect { id: span.id.clone(), rect }) } }
+                if out.len() != count || span.start != span.end { continue }
+                // A comment on no text is where its mark is.
+                for i in start..end {
+                    let line: view doc_layout.TextLine = sight.lines[i]
+                    if line.start <= span.start && (span.start < line.end || line.is_last && span.start <= line.end) {
+                        out.push(CommentRect { id: span.id.clone(), rect: caret_on(line, span.start) })
+                        break
+                    }
+                }
+            }
+        }
+        start = end
+    }
+    s.keep(move sight)
+    out
+}
+
+/// Where the text of a comment begins. None when the comment isn't in the text that the caret is in.
+pub fn Session.comment_spot(mut s: Session, mut fonts: drawing_text.TextFonts, id: str) -> Option<PageRect> needs { drawing_fonts.FontFiles } {
+    let found: Option<Match> = .None
+    s.each_in_story() { p =>
+        for span in p.comments { if found is .None && span.id == id { found = .Some(Match { block: p.id.clone(), start: span.start, end: span.end }) } }
+    }
+    let .Some(m) = found else { return .None }
+    let areas = s.match_rects(mut fonts, m)
+    if !areas.is_empty() { return .Some(areas[0]) }
+    s.caret_of(mut fonts, Spot { block: m.block.clone(), offset: m.start }, false)
+}

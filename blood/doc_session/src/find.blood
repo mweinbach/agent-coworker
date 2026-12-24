@@ -1,0 +1,246 @@
+/// Finding and replacing text.
+namespace doc_session
+
+const MAX_MATCHES: u64 = 10_000
+/// Matches in one paragraph that are replaced one after the other. More are replaced with one look at it.
+priv const FEW: u64 = 8
+/// How much text is looked at to replace the matches in one paragraph.
+priv const MAX_LOOKS: u64 = 1 << 32
+
+/// A part of a paragraph that was found.
+@derive(Eq, Show)
+pub struct Match { pub block: str, pub start: u64, pub end: u64 }
+
+/// What to look for, in letters of any size.
+priv enum Needle {
+    /// Small ASCII letters. Whether a letter outside of ASCII can be one of them too.
+    Ascii(str, bool)
+    /// Text that is the same in small and in large letters.
+    Exact(str)
+    Pattern(regex.Pike)
+    Nothing
+}
+
+priv fn needle_of(query: str) -> Needle {
+    if is_ascii(query) {
+        let small = std.text.ascii_lower_str(query)
+        // The long s and the sign for Kelvin.
+        return .Ascii(small, small.contains("s") || small.contains("k"))
+    }
+    if std.text.lower(query) == query && std.text.upper(query) == query { return .Exact(query.clone()) }
+    let pattern = "(?i)"
+    for i in 0..query.len() {
+        if !query.is_char_boundary(i) { continue }
+        let letter = query[i..i + std.text.scalar_len(query.byte(i))]
+        if "\\.+*?()|[]{}^$$".contains(letter) { pattern.push("\\") }
+        pattern.push(letter)
+    }
+    let parsed: Option<regex.Parsed> = try regex.parse_runtime(pattern)
+    let .Some(tree) = parsed else { return .Nothing }
+    let made: Option<regex.Pike> = try regex.pike_from_parsed(tree)
+    if made is .Some(matcher) { .Pattern(matcher) } else { .Nothing }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len { if b[i] >= 0x80 { return false } }
+    true
+}
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// The next place where text is found.
+priv fn find_in(text: str, needle: Needle, from: u64) -> Option<doc_edit.Stretch> {
+    match needle {
+        .Ascii(word, has_others) => {
+            if has_others && (text.contains("\u{17f}") || text.contains("\u{212a}")) { return find_folded(text, word, from) }
+            let t: [u8] = text
+            let w: [u8] = word
+            if w.len > t.len { return .None }
+            let first = w[0]
+            for i in from..t.len - w.len + 1 {
+                if small(t[i]) != first { continue }
+                let n: u64 = 1
+                while n < w.len && small(t[i + n]) == w[n] { n += 1 }
+                if n == w.len { return .Some(doc_edit.Stretch { start: i, end: i + n }) }
+            }
+            .None
+        }
+        .Exact(word) => {
+            let start = text.find_from(word, from) catch { NotFound { .. } => return .None }
+            .Some(doc_edit.Stretch { start, end: start + word.len() })
+        }
+        .Pattern(matcher) => {
+            let work = matcher.work()
+            let found = regex.captures_bytes(matcher, mut work, text, from)?
+            let whole = found.group(0)?
+            .Some(doc_edit.Stretch { start: whole.0, end: whole.1 })
+        }
+        .Nothing => .None
+    }
+}
+
+/// Like the search in ASCII, for text with letters that are small ones of these.
+priv fn find_folded(text: str, word: str, from: u64) -> Option<doc_edit.Stretch> {
+    let start = from
+    while start < text.len() {
+        let at = start
+        let n: u64 = 0
+        while n < word.len() && at < text.len() {
+            let c = std.text.decode_char(text, at)
+            let folded: u32 = if c.c == 0x17f { 's' } else if c.c == 0x212a { 'k' } else if c.c < 0x80 { small(text.byte(at)).to_u32() } else { 0 }
+            if folded != word.byte(n).to_u32() { break }
+            at += c.len
+            n += 1
+        }
+        if n == word.len() { return .Some(doc_edit.Stretch { start, end: at }) }
+        start += std.text.scalar_len(text.byte(start))
+    }
+    .None
+}
+
+/// Whether an offset is between two characters as people see them.
+priv fn is_between(text: str, offset: u64) -> bool {
+    if offset == 0 || offset >= text.len() { return true }
+    // Letters of ASCII are characters of their own, whatever is before them.
+    if text.byte(offset) < 0x80 && text.byte(offset) != '\n' { return true }
+    snapped_in(text, offset) == offset
+}
+
+/// Every match in the text that the caret is in, at most `most`.
+priv fn Session.find_all(s: Session, query: str, most: u64) -> Vec<Match> {
+    let out: Vec<Match> = []
+    if query.is_empty() { return out }
+    let needle = needle_of(query)
+    s.each_in_story() { p =>
+        let from: u64 = 0
+        while out.len() < most && from < p.text.len() {
+            let .Some(m) = find_in(p.text, needle, from) else { break }
+            // A letter without its accent isn't a match.
+            if is_between(p.text, m.start) && is_between(p.text, m.end) {
+                out.push(Match { block: p.id.clone(), start: m.start, end: m.end })
+                from = m.end
+            } else { from = m.start + std.text.scalar_len(p.text.byte(m.start)) }
+        }
+    }
+    out
+}
+
+/// The matches in the text that the caret is in, in reading order. At most 10,000.
+pub fn Session.matches(s: Session, query: str) -> Vec<Match> { s.find_all(query, MAX_MATCHES) }
+
+/// The first of these matches, which are in reading order, that is not before the selection.
+pub fn Session.next_match(s: Session, found: Vec<Match>) -> Option<u64> {
+    let Selected { from, first, .. } = s.range()
+    let .Some(start) = first else { return if found.is_empty() { .None } else { .Some(0) } }
+    let low: u64 = 0
+    let high = found.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let is_early = if s.route_of(found[middle].block) is .Some(route) {
+            let order = route.cmp(start)
+            order == .Less || order == .Equal && found[middle].start < from.offset
+        } else { true }
+        if is_early { low = middle + 1 } else { high = middle }
+    }
+    if low < found.len() { .Some(low) } else { .None }
+}
+
+/// Selects a match, such as one of [[Session.change_spot]]. Nothing happens when it isn't there any more.
+pub fn Session.select(mut s: Session, found: Match) {
+    if s.route_of(found.block) is .None { return }
+    let text: view str = s.text_of(found.block)
+    let (start, end) = (snapped_in(text, found.start), snapped_in(text, found.end))
+    s.anchor = Spot { block: found.block.clone(), offset: start }
+    s.focus = Spot { block: found.block.clone(), offset: std.num.max(start, end) }
+    s.moved()
+}
+
+/// Replaces a match.
+pub fn Session.replace(mut s: Session, found: Match, with: str) fails { Error } {
+    if s.route_of(found.block) is .None { fail error("This text is not there any more.") }
+    s.select(found)
+    s.change(.None) { t => if with.is_empty() { t.remove_selection()? } else { t.put_over(with)? } }?
+}
+
+/// Replaces every match, and says how many there were.
+pub fn Session.replace_all(mut s: Session, query: str, with: str) -> u64 fails { Error } {
+    let found = s.find_all(query, std.u64.MAX)
+    if found.is_empty() { return 0 }
+    s.change(.None) { t =>
+        let end = found.len()
+        while end > 0 {
+            let start = end - 1
+            while start > 0 && found[start - 1].block == found[end - 1].block { start -= 1 }
+            t.replace_in(found, doc_edit.Stretch { start, end }, query, with)?
+            end = start
+        }
+    }?
+    found.len()
+}
+
+/// Replaces the matches of one paragraph, which are a stretch of `found`.
+priv fn Session.replace_in(mut s: Session, found: Vec<Match>, own: doc_edit.Stretch, query: str, with: str) fails { Error } {
+    let block: str = found[own.start].block.clone()
+    let at = s.at_of(block)?
+    let count = own.end - own.start
+    if count > FEW {
+        // This finds the same, but for letters that have an accent of their own.
+        let op = doc_edit.Op.ReplaceText(doc_edit.ReplaceTextOp { find: query.clone(), replace: with.clone(), block: .Some(block), expect: .Some(count) })
+        let done = try s.run(op)
+        if done is .Ok(_) { return }
+        if count * s.doc.editor.para(at).text.len() > MAX_LOOKS { fail error("There are too many matches in one paragraph.") }
+    }
+    // From the end, so that the places of the others still hold.
+    for i in 0..count {
+        let m: view Match = found[own.end - 1 - i]
+        s.doc.editor.replace_range(at, doc_edit.Stretch { start: m.start, end: m.end }, with) catch { doc_edit.Error { message } => fail Error { message } }
+    }
+}
+
+/// The areas of matches on a page, with their places in `found`, which is in reading order.
+pub fn Session.matches_on(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64, found: Vec<Match>) -> Vec<MatchRect> needs { drawing_fonts.FontFiles } {
+    let out: Vec<MatchRect> = []
+    if found.is_empty() { return out }
+    s.freshen(mut fonts)
+    if !s.is_story_on(page) { return out }
+    let .Some(sight) = s.look_at(mut fonts, page) else { return out }
+    let first: u64 = 0
+    let block = ""
+    for line in sight.lines {
+        if line.block != block {
+            block = line.block.clone()
+            first = if s.route_of(block) is .Some(route) { s.first_match(found, route) } else { found.len() }
+        }
+        let i = first
+        while i < found.len() && found[i].block == block && found[i].start <= line.end {
+            if covered(line, Cover { start: found[i].start, end: found[i].end, through: false }) is .Some(rect) { out.push(MatchRect { index: i, rect }) }
+            // The lines of a paragraph go on from each other.
+            if found[i].end <= line.start && i == first { first += 1 }
+            i += 1
+        }
+    }
+    s.keep(move sight)
+    out
+}
+
+/// An area of the match at this place in a list.
+@derive(Copy, Eq, Show)
+pub struct MatchRect { pub index: u64, pub rect: drawing.Rect }
+
+/// The first match in a paragraph or after it.
+priv fn Session.first_match(s: Session, found: Vec<Match>, route: Route) -> u64 {
+    let low: u64 = 0
+    let high = found.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let is_early = if s.route_of(found[middle].block) is .Some(own) { is_before(own, route) } else { true }
+        if is_early { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The areas of a match on the pages.
+pub fn Session.match_rects(mut s: Session, mut fonts: drawing_text.TextFonts, found: Match) -> Vec<PageRect> needs { drawing_fonts.FontFiles } {
+    s.areas_of(mut fonts, found.block, Cover { start: found.start, end: found.end, through: false })
+}

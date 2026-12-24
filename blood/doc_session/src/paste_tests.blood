@@ -1,0 +1,199 @@
+/// The tests of copies and of tracked changes in Rust, with a document that has most of what a body can hold.
+namespace doc_session
+
+fn rich() -> Vec<u8> fails { doc_edit.Error, doc_files.Error, office_files.Error } {
+    let plain = sample("# Title\n\nSome **bold** and [linked](https://example.com/) words\n\nsee here\n\n1. First\n  1. Sub\n2. Second\n\n| A | B |\n| 1 | 2 |\n\nWide 👩‍💻 text")?
+    let b = ids_of(plain)?
+    let ops = "{'op':'add_footnote','block':'${b[2]}','find':'see','text':'The note.'},{'op':'add_comment','block':'${b[2]}','find':'here','text':'Where?'},"
+    ops.push("{'op':'reply_comment','comment':'0','text':'There.'},{'op':'resolve_comment','comment':'0'},")
+    ops.push("{'op':'insert','after':'${b[7]}','blocks':[{'type':'section_break','page':{'orientation':'landscape'}}]},")
+    ops.push("{'op':'insert','after':'${b[2]}','blocks':[{'type':'image','path':'dot.png','alt':'Dot'}]}")
+    let edited = run_sample(plain, "[$ops]", false)?.bytes
+    let page = "<w:p>${run("Page ")}${field_mark("begin")}${code_of("PAGE")}${field_mark("separate")}${run("12")}${field_mark("end")}<w:bookmarkStart w:id=\"70\" w:name=\"mark\"/>${run(" of many")}<w:bookmarkEnd w:id=\"70\"/></w:p>"
+    let more = "$page<w:sdt><w:sdtPr/><w:sdtContent>${para("in a control")}</w:sdtContent></w:sdt>${para("Last one")}"
+    let d = doc_files.Docx.open(edited)?
+    let xml = d.package.trees[d.main].write()?
+    let end = xml.len()
+    let next = xml.find("<w:sectPr") catch { NotFound { .. } => end }
+    // The last one is that of the document.
+    let at = next
+    while next < end {
+        at = next
+        next = xml.find_from("<w:sectPr", next + 1) catch { NotFound { .. } => end }
+    }
+    d.package.set("word/document.xml", std.bytes.of_str("${xml[0..at]}$more${xml[at..]}"))
+    d.package.save()?
+}
+
+fn threads(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in d.s.comments() { out.push("${c.id} ${std.text.show(c.parent)} ${c.text} ${c.is_resolved}") }
+    out
+}
+
+/// The part without the notes.
+fn body_text(shown: str) -> str {
+    let end = shown.find("\n\n[^") catch { NotFound { .. } => shown.len() }
+    "${shown[0..end]}"
+}
+
+test "a cut and paste brings everything back" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = rich()?
+        for tracked in [false, true] {
+            let d = desk_of(bytes.clone())?
+            d.s.set_tracking(tracked)
+            let (before, was_shown, comments) = (d.body(), d.shown(), threads(d))
+            d.select((1, 0), (d.find_para("Wide"), 4))
+            let .Some(clip) = d.s.cut()? else { fail error("nothing cut") }
+            let cut = d.body()
+            assert d.s.undo() && d.body() == before
+            assert d.s.redo() && d.body() == cut
+            assert d.s.paste(clip)?.is_none()
+            if tracked { d.s.settle_changes(.Accept, [])? }
+            // The note that the deleted text still had is another one.
+            if tracked { assert body_text(d.shown().replace("[^2]", "[^1]")) == body_text(was_shown) } else { assert d.shown() == was_shown }
+            let now = d.body()
+            for tag in ["<w:drawing", "<w:footnoteReference", "<w:tbl>", "<w:hyperlink", "<w:sectPr"] { assert count_of(now, tag) == count_of(before, tag) }
+            assert threads(d) == comments
+            // With tracking on, a comment stays with the text it was on.
+            assert d.s.comments()[0].quote == if tracked { "" } else { "here" }
+            // Another paste has a note and a picture of its own.
+            let _ = d.s.paste(clip)?
+            let _ = d.s.save(mut d.fonts)?
+            assert count_of(d.body(), "<w:footnoteReference") == 2
+            assert d.old_parts() == ""
+        }
+    }
+}
+
+test "a picture alone can be cut and pasted" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(rich()?)?
+        let at = d.find_para("\u{fffc}")
+        d.select((at, 0), (at, 3))
+        let .Some(clip) = d.s.cut()? else { fail error("nothing cut") }
+        // The clipboard has to hold something.
+        assert !clip.text().is_empty()
+        assert count_of(d.body(), "<w:drawing") == 0
+        d.go(.Document(.Forward))
+        let _ = d.s.paste(clip)?
+        assert count_of(d.body(), "<w:drawing") == 1
+        assert d.s.paragraph() == "Last one\u{fffc}"
+    }
+}
+
+/// The text that is left when every tracked change is accepted.
+fn accepted(d: Desk) -> Vec<str> {
+    let docx: view doc_files.Docx = d.s.docx()
+    let x: view office_files.Xml = docx.package.trees[docx.main]
+    let out: Vec<str> = []
+    let line = ""
+    let place: Option<office_files.NodeId> = .None
+    for p in d.paras() {
+        let is_gone = false
+        let above = x.parent(p.node)
+        while above is .Some(node) {
+            if x.is(node, "tr") { if x.find(node, "trPr") is .Some(props) { is_gone = is_gone || x.find(props, "del").is_some() } }
+            above = x.parent(node)
+        }
+        if is_gone { continue }
+        // Text does not join text in a table after it.
+        let here = x.parent(p.node)
+        if here != place && !line.is_empty() { out.push(std.mem.take(mut line)) }
+        place = here
+        line.push(p.text)
+        let goes_on = if p.mark_change() is .Some(c) { !c.is_insertion } else { false }
+        if !goes_on { out.push(std.mem.take(mut line)) }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+fn texts(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in d.paras() { out.push(p.text.clone()) }
+    out
+}
+
+/// What rejecting has to bring back.
+fn shape(d: Desk) -> str {
+    let out = ""
+    for p in d.paras() { out.push("${p.text} ${std.text.show(p.props)}\n") }
+    let xml = d.body()
+    for tag in ["<w:tbl>", "<w:tr>", "<w:sectPr", "<w:drawing", "<w:fldChar"] { out.push("$tag ${count_of(xml, tag)}\n") }
+    out
+}
+
+/// A place in a paragraph.
+fn Desk.random_place(d: Desk, mut dice: Dice, para: u64) -> Spot {
+    let p = d.paras()[para].clone()
+    let spot = Spot { block: p.id.clone(), offset: dice.below(p.text.len() + 1) }
+    spot.offset = d.s.snapped(spot)
+    spot
+}
+
+/// Tracked edits, which are all rejected and then all accepted. Gives what went wrong.
+fn tracked_round(bytes: Vec<u8>, foreign: Vec<Clip>, seed: u64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let dice = Dice { state: seed }
+    let d = desk_of(bytes.clone())?
+    let original = shape(d)
+    d.s.set_tracking(true)
+    let clips: Vec<Clip> = []
+    let log = "seed $seed:"
+    let pages = [
+        "<p>some <b>words</b></p>", "<h1>One</h1><ol><li>two</li><li>three</li></ol>",
+        "<table border=1><tr><td rowspan=2>1</td><td>2</td></tr><tr><td>3</td></tr></table>", "<p>a</p><hr><table><tr><td>b</td></tr></table><p>c</p>",
+    ]
+    for _ in 0..1 + seed % 6 {
+        let count = d.paras().len()
+        let first = dice.below(count)
+        d.s.anchor = d.random_place(mut dice, first)
+        let second = if dice.below(3) == 0 { dice.below(count) } else { first }
+        d.s.focus = d.random_place(mut dice, second)
+        d.s.moved()
+        let (side, unit, step) = (dice.side(), dice.unit(), dice.below(12))
+        log.push(" $step ${std.text.show(d.s.anchor)}-${std.text.show(d.s.focus)}")
+        let done: Result<(), Error> = match step {
+            0 | 1 => try d.s.insert("Q")
+            2 => try d.s.insert("x\ny\nz")
+            3 => try d.s.enter_key()
+            4 | 5 => try d.s.delete(side, unit)
+            6 => try d.s.toggle(.Bold)
+            7 => try d.s.set_style("Heading 2")
+            8 => try { if d.s.cut()? is .Some(clip) { clips = [move clip] } }
+            9 => try { let _ = d.s.paste_rich(office_html.read(pages[dice.below(4)]))? }
+            10 => try { let _ = d.s.paste(foreign[dice.below(foreign.len())])? }
+            _ => try { if !clips.is_empty() { let _ = d.s.paste(clips[0])? } }
+        }
+        if done is .Err(e) { log.push(" ${e.message}") }
+    }
+    let old = d.old_parts()
+    if !old.is_empty() { return "$log\n$old" }
+    if d.s.changes().is_empty() { return "" }
+    let edited = accepted(d)
+    d.s.settle_changes(.Reject, [])?
+    if shape(d) != original { return "$log\nRejecting leaves something. ${office_fixtures.difference(shape(d), original)}" }
+    if !d.s.undo() { return "$log\nno undo" }
+    d.s.settle_changes(.Accept, [])?
+    let now = texts(d)
+    if now != edited { return "$log\nAccepting changes the text. ${office_fixtures.difference(std.text.join(now, "\n"), std.text.join(edited, "\n"))}" }
+    if !d.s.changes().is_empty() { return "$log\nSome changes are left." }
+    ""
+}
+
+test "random tracked edits can all be rejected or accepted" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = rich()?
+        let other = desk_of(bytes.clone())?
+        let foreign: Vec<Clip> = []
+        other.s.select_all()
+        if other.s.copy_selection() is .Some(clip) { foreign.push(move clip) }
+        for (from, to) in [((0u64, 1u64), (1u64, 3u64)), ((2, 0), (4, 2))] {
+            other.select(from, to)
+            if other.s.copy_selection() is .Some(clip) { foreign.push(move clip) }
+        }
+        assert foreign.len() == 3
+        for seed in 0..150 { assert tracked_round(bytes, foreign, seed)? == "" }
+    }
+}

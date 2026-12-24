@@ -1,0 +1,134 @@
+/// Copying and pasting. A copy keeps everything in the text, for this document and for others that are open here. Other programs
+/// get text and HTML, and what they copied comes in as HTML.
+namespace doc_session
+
+/// The attribute that tells which copy the HTML on the clipboard is from.
+priv const MARK: str = "data-cowork-copy"
+/// Larger HTML does not get through a clipboard. Pictures are left out of it then.
+const MAX_HTML: u64 = 3_145_728
+
+/// Content copied from a document.
+pub struct Clip {
+    text: str
+    html: Option<str>
+    id: str
+    /// See [[OpenOptions.origin]].
+    origin: u64
+    /// The content itself, or else why pasting couldn't give back all of it.
+    copied: Result<doc_edit.Copied, doc_edit.Error>
+}
+
+/// The text that another program gets. It is a space for a picture, because a clipboard has to hold something.
+pub fn Clip.text(c: Clip) -> view str { c.text }
+
+/// The formatted text that another program gets.
+pub fn Clip.html(c: Clip) -> Option<view str> { if c.html is .Some(html) { .Some(html) } else { .None } }
+
+/// Whether this is what the clipboard holds now. The text alone could be from anywhere, so the HTML has to say that it is this copy.
+pub fn Clip.is_on_clipboard(c: Clip, text: str, html: Option<str>) -> bool {
+    if html is .Some(h) { text == c.text && h.contains("$MARK=\"${c.id}\"") } else { false }
+}
+
+/// Takes the pictures out for which `keep` says no, by their size.
+fn filter_pictures(mut blocks: Vec<office_html.Block>, keep: u64 -> bool) {
+    for place in mut blocks {
+        let block = std.mem.replace(mut place, .Rule)
+        place = match move block {
+            .Paragraph(p) => {
+                p.inlines.retain { inline => if inline is .Picture(picture) { keep(picture.bytes.len()) } else { true } }
+                .Paragraph(p)
+            }
+            .Table(t) => {
+                for r in 0..t.rows.len() { for c in 0..t.rows[r].len() { filter_pictures(mut t.rows[r][c].blocks, keep) } }
+                .Table(t)
+            }
+            .Rule => .Rule
+        }
+    }
+}
+
+/// The HTML for other programs.
+priv fn html_of(copied: doc_edit.Copied, id: str) -> str {
+    let rich = copied.rich()
+    let size: u64 = 0
+    filter_pictures(mut rich.blocks) { bytes =>
+        // As text, a picture takes four bytes for three.
+        size += bytes / 3 * 4
+        size <= MAX_HTML
+    }
+    let html = office_html.write(rich)
+    if html.len() > MAX_HTML {
+        filter_pictures(mut rich.blocks) { _ => false }
+        html = office_html.write(rich)
+    }
+    "<div $MARK=\"$id\">$html</div>"
+}
+
+/// The selection, to paste again with [[Session.paste]]. None when nothing is selected.
+pub fn Session.copy_selection(mut s: Session) -> Option<Clip> {
+    if !s.has_selection() { return .None }
+    let ranges: Vec<doc_edit.CopyRange> = []
+    for c in s.selected() { ranges.push(doc_edit.CopyRange { at: c.at, part: c.part }) }
+    let text = s.selected_text()
+    if text.is_empty() { text.push(" ") }
+    s.copies += 1
+    let id = "${s.doc.editor.docx.package.origin}-${s.revision}-${s.copies}"
+    let copied = try s.doc.editor.copy_ranges(ranges)
+    let html: Option<str> = if copied is .Ok(c) { .Some(html_of(c, id)) } else { .None }
+    .Some(Clip { text, html, id, origin: s.doc.editor.docx.package.origin, copied })
+}
+
+/// Copies the selection and deletes it. What couldn't be pasted again isn't cut.
+pub fn Session.cut(mut s: Session) -> Option<Clip> fails { Error } {
+    let clip = s.copy_selection()
+    if clip is .Some(c) { if c.copied is .Err(e) { fail error("This cannot be cut, because it could not be pasted again. ${e.message}") } }
+    s.delete_selection()?
+    clip
+}
+
+/// Puts copied content in, with its formatting, pictures, tables, and notes. Paragraphs that were copied whole keep their style
+/// and list where they don't join other text. In another document, styles are matched by name, and styles and lists that it
+/// doesn't have come along. Gives what could not come along, for people to read.
+pub fn Session.paste(mut s: Session, clip: Clip) -> Option<str> fails { Error } {
+    let .Ok(copied) = clip.copied else {
+        s.insert(clip.text)?
+        return .None
+    }
+    let source: doc_edit.Source = if clip.origin != 0 && clip.origin == s.doc.editor.docx.package.origin { .ThisDocument } else { .OtherDocument }
+    let done = try s.change(.None) { t =>
+        let at = t.make_room()?
+        let end = t.doc.editor.paste(at, t.focus.offset, copied, source) catch { doc_edit.Error { message } => fail Error { message } }
+        t.go_after(end)
+    }
+    if done is .Err(e) {
+        if source == .OtherDocument {
+            let _ = s.paste_rich(copied.rich())?
+            return .Some("Only basic formatting was kept. ${e.message}")
+        }
+    }
+    done?
+    .None
+}
+
+/// Puts formatted content of another program in, such as what [[office_html.read]] gives, as one step to undo. Gives what could
+/// not come along, for people to read.
+pub fn Session.paste_rich(mut s: Session, rich: office_html.Rich) -> Option<str> fails { Error } {
+    s.change(.None) { t =>
+        let at = t.make_room()?
+        let end = t.doc.editor.paste_rich(at, t.focus.offset, rich) catch { doc_edit.Error { message } => fail Error { message } }
+        t.go_after(end)
+    }?
+    rich.left_out()
+}
+
+/// Takes the selection out, for what comes in its place at the caret.
+priv fn Session.make_room(mut s: Session) -> doc_files.At fails { Error } {
+    s.remove_selection()?
+    s.pending = .None
+    s.here()?
+}
+
+priv fn Session.go_after(mut s: Session, end: doc_edit.Caret) {
+    s.focus = Spot { block: s.doc.editor.id_of(end.at), offset: end.offset }
+    s.anchor = s.focus.clone()
+}

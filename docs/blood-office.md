@@ -41,7 +41,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `doc_edit` | The folder `edit` in `docs/`, `create` and `markdown` | Done |
 | `doc_odt` | The folder `odt` in `docs/` | Done |
 | `doc_layout` | The folder `layout` in `docs/` | Done |
-| `doc_session` (after `doc_edit` and `doc_layout`) | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | 4 |
+| `doc_session` | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | Done |
 | `slide_motion`, `slide_older` | `slides/motion`, `slides/ppt` | Done |
 | `slide_layout` | `slides/`: `draw`, `chart`, `paint`, `text`, `table`, `words` and `check` | Done |
 | `slide_edit` | `slides/edit` and `create` | 3 |

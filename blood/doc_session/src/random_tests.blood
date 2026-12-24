@@ -1,0 +1,448 @@
+/// Sessions of keys, clicks and edits in any order, on documents that other programs or nobody sane wrote.
+namespace doc_session
+
+/// Numbers that are the same each time for the same seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, count: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    let mixed = d.state ^ (d.state >> 29)
+    (mixed >> 7) % count
+}
+
+fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+fn Dice.side(mut d: Dice) -> Side { if d.chance(50) { .Back } else { .Forward } }
+
+fn Dice.unit(mut d: Dice) -> Unit { if d.chance(50) { .Word } else { .Character } }
+
+fn Dice.moving(mut d: Dice) -> Moving { if d.chance(33) { .SelectionEnd } else { .Caret } }
+
+fn Dice.word(mut d: Dice) -> str {
+    let words = ["word", " ", "é", "👩‍💻", "a b", "\t", "שלום ", "e\u{301}", "x.", "🇩🇪🇫🇷", "العربية", "ß", "x"]
+    "${words[d.below(words.len())]}"
+}
+
+fn Dice.motion(mut d: Dice) -> Motion {
+    let side = d.side()
+    match d.below(8) {
+        0 | 1 => .Character(side)
+        2 => .Word(side)
+        3 => .Line(side)
+        4 => .Paragraph(side)
+        5 => if d.chance(20) { .Document(side) } else { .Character(side) }
+        6 => .Up
+        _ => .Down
+    }
+}
+
+/// The body of a document where nothing fits: marks and fields without another end, cells that cover more than there is, rows and cells in wrappers or without content, ids twice, and changes in changes.
+fn broken_body() -> str {
+    let by = "w:id=\"9\" w:author=\"Bob\" w:date=\"x\""
+    let begin = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+    let end = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let t = "<w:r><w:t xml:space=\"preserve\">Some é text </w:t></w:r>"
+    let out = "<w:p w14:paraId=\"00000001\">$end$t$begin$begin<w:r><w:instrText>TOC \\o</w:instrText></w:r>$t</w:p>"
+    out.push("<w:p w14:paraId=\"00000001\"><w:pPr><w:numPr><w:ilvl w:val=\"99\"/><w:numId w:val=\"4000000000\"/></w:numPr><w:sectPr/><w:sectPr/></w:pPr><w:bookmarkEnd w:id=\"5\"/>$t<w:commentRangeStart w:id=\"77\"/><w:commentReference w:id=\"x\"/></w:p>")
+    out.push("<w:p w14:paraId=\"zz\"><w:ins $by><w:del $by><w:r><w:delText>both</w:delText></w:r></w:del><w:ins $by>$t</w:ins></w:ins><w:moveTo $by>$t</w:moveTo><w:hyperlink r:id=\"nope\"><w:hyperlink/>$t</w:hyperlink></w:p>")
+    out.push("<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"99999999\"/><w:vMerge/></w:tcPr></w:tc><w:tc><w:tcPr><w:gridSpan w:val=\"-3\"/><w:vMerge w:val=\"restart\"/></w:tcPr><w:p>$t<w:pPr><w:sectPr/></w:pPr></w:p></w:tc></w:tr><w:tr/><w:tr><w:trPr><w:gridBefore w:val=\"70000\"/><w:del $by/><w:ins $by/></w:trPr><w:tc><w:tcPr><w:cellIns $by/><w:cellDel $by/><w:vMerge/></w:tcPr><w:tbl/></w:tc></w:tr></w:tbl>")
+    out.push("<w:tbl><w:tblGrid><w:gridCol w:w=\"-5\"/><w:gridCol w:w=\"1e99\"/></w:tblGrid><w:sdt><w:sdtContent><w:tr><w:sdt><w:sdtContent><w:tc><w:p>$t</w:p></w:tc></w:sdtContent></w:sdt><w:tc><w:p/><w:p>$t</w:p></w:tc></w:tr></w:sdtContent></w:sdt><w:tr><w:tc><w:p>$t</w:p></w:tc></w:tr></w:tbl><w:tbl/>")
+    out.push("<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p>$t<w:sdt><w:sdtContent>$t</w:sdtContent></w:sdt><w:fldSimple w:instr=\"PAGE\">$t</w:fldSimple></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt><w:sdt/>")
+    out.push("<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:pict><v:textbox><w:txbxContent><w:p>$t</w:p></w:txbxContent></v:textbox></w:pict></mc:Choice><mc:Fallback><w:p w14:paraId=\"00000001\">$t</w:p></mc:Fallback></mc:AlternateContent><w:drawing/><w:footnoteReference w:id=\"-9\"/></w:r>$t</w:p>")
+    out.push("$t<w:p><w:pPr><w:rPr><w:ins $by/><w:del $by/></w:rPr><w:pPrChange $by/></w:pPr></w:p><w:p><w:r><w:rPr><w:rPrChange $by/></w:rPr><w:tab/><w:t>&#x1F469;&#x200D;&#x1F4BB;</w:t></w:r>$t</w:p>")
+    out
+}
+
+fn bytes_in(v: std.json.Value) -> Vec<u8> {
+    if v.as_str() is .Some(text) { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push((item.as_u64() ?? 0).to_u8()) } }
+    out
+}
+
+/// The parts of a file, with another body when there is one.
+fn file_in(parts: std.json.Value, body: str) -> Vec<u8> fails { office_files.Error } {
+    let w = office_files.ArchiveWriter.new()
+    if parts is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let bytes = bytes_in(values[i])
+            if keys[i] == "word/document.xml" && !body.is_empty() { bytes = std.bytes.of_str(with_body(std.text.from_utf8_slice(bytes) ?? "", body)) }
+            w.add(keys[i], bytes, true)
+        }
+    }
+    office_files.ArchiveWriter.finish(move w, b"")?
+}
+
+/// A document from the tests of `doc_edit`, with another body when there is one.
+fn made_by(name: str, body: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    file_in(office_fixtures.json("interop/doc_edit/$name.json")?.get("parts")?, body)?
+}
+
+/// A document with other text in its body.
+fn with_body(xml: str, body: str) -> str {
+    let start = xml.find("<w:body>") catch { NotFound { .. } => 0 }
+    let stop = xml.find("</w:body>") catch { NotFound { .. } => 0 }
+    "${xml[0..start + 8]}$body${xml[stop..]}"
+}
+
+fn count_paras(blocks: Vec<doc_files.Block>) -> u64 {
+    let out: u64 = 0
+    for block in blocks {
+        if block.table() is .Some(t) { for row in t.rows { for cell in row.cells { out += count_paras(cell.blocks) } } } else { out += 1 }
+    }
+    out
+}
+
+/// The text with how it looks, and nothing about how the file writes that.
+fn outline(blocks: Vec<doc_files.Block>, mut out: str) {
+    for block in blocks {
+        if block.para() is .Some(p) {
+            out.push("P ${std.text.show(p.props)} ${p.section.is_some()} ${if p.label is .Some(l) { l.text.clone() } else { "" }}")
+            let last = ""
+            for piece in p.pieces {
+                let link = if piece.link is .Some(l) { p.links[l.to_u64()].clone() } else { "" }
+                let look = "$link ${std.text.show(p.looks[piece.look.to_u64()])}"
+                if look != last { out.push("\n  $look: ") }
+                out.push(p.text[piece.start..piece.end])
+                last = look
+            }
+            out.push("\n")
+        } else if block.table() is .Some(t) {
+            for row in t.rows {
+                out.push("ROW\n")
+                for cell in row.cells {
+                    out.push("CELL ${cell.column} ${cell.span} ${cell.rows}\n")
+                    outline(cell.blocks, mut out)
+                }
+            }
+        }
+    }
+}
+
+fn outline_of(c: doc_files.Content) -> str {
+    let out = ""
+    outline(c.blocks, mut out)
+    for note in c.footnotes.list { outline(note.blocks, mut out) }
+    for note in c.endnotes.list { outline(note.blocks, mut out) }
+    out
+}
+
+/// Puts the caret in any paragraph of any part, also where no click leads.
+fn Desk.jump(mut d: Desk, mut dice: Dice) {
+    let docx: view doc_files.Docx = d.s.docx()
+    let trees = docx.trees()
+    let tree = trees[dice.below(trees.len())]
+    let x: view office_files.Xml = docx.package.trees[tree]
+    let all: Vec<office_files.NodeId> = []
+    let next: Option<office_files.NodeId> = .Some(x.root())
+    while next is .Some(node) {
+        if x.is(node, "p") { all.push(node) }
+        next = x.next_inside(x.root(), node)
+    }
+    if all.is_empty() { return }
+    let node = all[dice.below(all.len())]
+    d.s.focus = Spot { block: docx.id_of(tree, node), offset: dice.below(9) }
+    d.s.follow()
+    d.s.anchor = d.s.focus.clone()
+    d.s.moved()
+}
+
+/// All that an app asks while it draws. Nothing of it may go wrong.
+fn Desk.ask_all(mut d: Desk, mut dice: Dice) needs { drawing_fonts.FontFiles } {
+    let found = d.s.matches(["o", "E", "some", "x", " "][dice.below(5)])
+    for page in 0..4 {
+        let _ = d.s.selection_on(mut d.fonts, page)
+        let _ = d.s.comments_on(mut d.fonts, page)
+        let _ = d.s.matches_on(mut d.fonts, page, found)
+        let _ = d.s.selects(mut d.fonts, Press { page, x: dice.below(600).to_f64(), y: dice.below(800).to_f64() })
+    }
+    for change in d.s.changes() { let _ = d.s.change_spot(change) }
+    for comment in d.s.comments() { let _ = d.s.comment_spot(mut d.fonts, comment.id) }
+    let (_, _, _) = (d.s.look(), d.s.styles(), d.s.table())
+    let _ = d.s.selection_start(mut d.fonts)
+    if d.s.next_match(found) is .Some(i) {
+        let _ = d.s.match_rects(mut d.fonts, found[i])
+        d.s.select(found[i])
+    }
+}
+
+/// One thing that a person or the app can do. Gives its name.
+fn Desk.random_step(mut d: Desk, mut dice: Dice, mut clips: Vec<Clip>) -> str needs { drawing_fonts.FontFiles } {
+    let which = dice.below(44)
+    let done: Result<(), Error> = .Ok(())
+    let name = ""
+    match which {
+        0 | 1 => {
+            name = "enter"
+            done = try d.s.enter_key()
+        }
+        2 | 3 | 4 => {
+            let (side, unit) = (dice.side(), dice.unit())
+            name = "delete ${std.text.show(side)} ${std.text.show(unit)}"
+            done = try d.s.delete(side, unit)
+        }
+        5 | 6 => {
+            let side = dice.side()
+            name = "tab ${std.text.show(side)}"
+            done = try d.s.tab(side)
+        }
+        7 => {
+            name = "toggle"
+            done = try d.s.toggle([Toggle.Bold, .Italic, .Strike, .Underline][dice.below(4)])
+        }
+        8 => {
+            name = "list"
+            done = try d.s.toggle_list([doc_edit.ListKind.Bullet, .Number][dice.below(2)])
+        }
+        9 => {
+            name = "style"
+            done = try d.s.set_style(["Title", "heading 2", "Normal", "Quote", "nothing"][dice.below(5)])
+        }
+        10 => {
+            name = "table"
+            done = try d.s.insert_table(1 + dice.below(3), 1 + dice.below(3))
+        }
+        11 => {
+            name = "lines"
+            done = try d.s.insert("a\nb c")
+        }
+        12 => {
+            name = "page break"
+            done = try d.s.insert_page_break()
+        }
+        13 | 14 | 15 => {
+            let edit = [TableEdit.RowAbove, .RowBelow, .ColumnLeft, .ColumnRight, .DeleteRow, .DeleteColumn, .DeleteTable][dice.below(7)]
+            name = "${std.text.show(edit)}"
+            done = try d.s.edit_table(edit)
+        }
+        16 | 17 | 18 | 19 | 20 => {
+            let word = dice.word()
+            name = "insert $word"
+            done = try d.s.insert(word)
+        }
+        21 => {
+            name = "line break"
+            done = try d.s.line_break()
+        }
+        22 | 23 | 24 => {
+            let at = Press { page: dice.below(3), x: dice.below(620).to_f64(), y: dice.below(850).to_f64(), clicks: 1 + dice.below(3), moving: dice.moving() }
+            name = "press ${std.text.show(at)}"
+            d.s.press(mut d.fonts, at)
+        }
+        25 => {
+            name = "undo"
+            let _ = d.s.undo()
+        }
+        26 => {
+            name = "redo"
+            let _ = d.s.redo()
+        }
+        27 => {
+            name = "copy"
+            if d.s.copy_selection() is .Some(clip) { clips.push(move clip) }
+        }
+        28 => {
+            name = "cut"
+            done = try {
+                if d.s.cut()? is .Some(clip) { clips.push(move clip) }
+            }
+        }
+        29 | 30 => {
+            name = "paste"
+            if !clips.is_empty() {
+                let i = dice.below(clips.len())
+                done = try { let _ = d.s.paste(clips[i])? }
+            }
+        }
+        31 => {
+            let pages = [
+                "<p>some <b>words</b></p>", "<h1>One</h1><ol><li>two</li><li>three</li></ol>",
+                "<table border=1><tr><td rowspan=2>1</td><td>2</td></tr><tr><td>3</td></tr></table>", "<p>a</p><hr><table><tr><td>b</td></tr></table><p>c</p>",
+            ]
+            name = "paste HTML"
+            done = try { let _ = d.s.paste_rich(office_html.read(pages[dice.below(4)]))? }
+        }
+        32 => {
+            name = "comment"
+            done = try d.s.comment("Why?")
+        }
+        33 => {
+            name = "settle"
+            done = try d.s.settle_changes(if dice.chance(50) { .Accept } else { .Reject }, [])
+        }
+        34 => {
+            name = "replace all"
+            done = try { let _ = d.s.replace_all(["o", "e", "word"][dice.below(3)], dice.word())? }
+        }
+        35 => {
+            name = "tracking"
+            d.s.set_tracking(!d.s.is_tracking())
+        }
+        36 => {
+            name = "select all"
+            if dice.chance(30) { d.s.select_all() }
+        }
+        37 | 38 => {
+            name = "jump"
+            d.jump(mut dice)
+        }
+        39 => {
+            name = "questions"
+            d.ask_all(mut dice)
+        }
+        40 => {
+            name = "pages"
+            let _ = d.s.work_on_pages(mut d.fonts, 1 + dice.below(3000))
+        }
+        41 => {
+            name = "link"
+            done = try d.s.link("https://example.com/")
+        }
+        42 => {
+            name = "indent"
+            done = try d.s.indent(if dice.chance(50) { .More } else { .Less })
+        }
+        _ => {}
+    }
+    if name.is_empty() {
+        let (motion, moving) = (dice.motion(), dice.moving())
+        name = "${std.text.show(motion)} ${std.text.show(moving)}"
+        d.s.go(mut d.fonts, motion, moving)
+    }
+    if done is .Err(e) { "$name: ${e.message}" } else { name }
+}
+
+/// What a new session with the saved file has otherwise.
+fn Desk.not_saved(mut d: Desk) -> str needs { drawing_fonts.FontFiles } {
+    let saved = try d.s.save(mut d.fonts)
+    let bytes: Vec<u8> = match move saved {
+        .Ok(b) => b
+        .Err(e) => return "It can't be saved: ${e.message}"
+    }
+    let opened = try desk_of(bytes)
+    let new = match move opened {
+        .Ok(n) => n
+        .Err(e) => return "It can't be opened again: ${e.message}"
+    }
+    let (a, b) = (outline_of(d.s.content()), outline_of(new.s.content()))
+    if a != b { return "The saved file has other text. ${office_fixtures.difference(a, b)}" }
+    if d.s.story.kind != .Body { return "" }
+    // The caret and the selection have to be drawn at the same places.
+    new.s.set_show_changes(d.s.shows_changes())
+    new.s.finish_pages(mut new.fonts)
+    d.s.finish_pages(mut d.fonts)
+    let (at, paras) = (d.at(), d.paras())
+    let from = at
+    for i in 0..paras.len() { if paras[i].id == d.s.anchor.block { from = (i, d.s.anchor.offset) } }
+    new.select(from, at)
+    new.s.is_upstream = d.s.is_upstream
+    let (c, e) = (d.s.caret(mut d.fonts), new.s.caret(mut new.fonts))
+    if c != e { return "The caret is at ${std.text.show(c)}, and in the saved file at ${std.text.show(e)}." }
+    for page in 0..std.num.min(3u64, d.s.pages(mut d.fonts).len()) {
+        if d.s.selection_on(mut d.fonts, page) != new.s.selection_on(mut new.fonts, page) { return "The selection on page $page is another one in the saved file." }
+    }
+    if d.s.selected_text() != new.s.selected_text() { return "Other text is selected in the saved file." }
+    ""
+}
+
+/// Does `steps` things, and gives what went wrong with those that led there.
+fn random_session(file: Vec<u8>, seed: u64, steps: u64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let dice = Dice { state: seed }
+    let d = desk_of(file.clone())?
+    let clips: Vec<Clip> = []
+    let start = outline_of(d.s.content())
+    let log: Vec<str> = []
+    if dice.chance(33) { d.s.set_tracking(true) }
+    let fault = ""
+    for i in 0..steps {
+        log.push(d.random_step(mut dice, mut clips))
+        fault = d.lost()
+        // While pages are missing, all of this has to work too.
+        if fault.is_empty() && dice.chance(30) { fault = d.old_parts() }
+        if fault.is_empty() && (i % 10 == 9) { fault = d.not_saved() }
+        if !fault.is_empty() { break }
+    }
+    if fault.is_empty() {
+        while d.s.undo() {}
+        if outline_of(d.s.content()) != start && d.s.forgotten == 0 { fault = "Undo doesn't lead back. ${office_fixtures.difference(outline_of(d.s.content()), start)}" }
+        else if d.s.is_edited() { fault = "It is as it was opened, but still counts as edited." } else { fault = d.old_parts() }
+    }
+    if fault.is_empty() { return "" }
+    let from = if log.len() > 12 { log.len() - 12 } else { 0 }
+    let last = ""
+    for i in from..log.len() { last.push("  ${log[i]}\n") }
+    "seed $seed, step ${log.len()}\n$last$fault"
+}
+
+@derive(Copy)
+struct Range { first: u64, count: u64 }
+
+fn random_sessions(file: Vec<u8>, seeds: Range, steps: u64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    for seed in seeds.first..seeds.first + seeds.count {
+        let fault = random_session(file, seed, steps)?
+        if !fault.is_empty() { return fault }
+    }
+    ""
+}
+
+/// A text box beside or in the text, with the same text for old programs.
+fn text_box(inner: str) -> str {
+    let anchor = "<wp:anchor behindDoc=\"0\"><wp:positionH relativeFrom=\"column\"><wp:posOffset>2540000</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV>"
+    let shape = "<wp:extent cx=\"1905000\" cy=\"1270000\"/><wp:wrapSquare wrapText=\"bothSides\"/><wp:docPr id=\"3\" name=\"Box\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr><a:xfrm><a:ext cx=\"1905000\" cy=\"1270000\"/></a:xfrm><a:prstGeom prst=\"rect\"/></wps:spPr><wps:txbx><w:txbxContent>$inner</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic>"
+    "<w:r><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:drawing>$anchor$shape</wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>$inner</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"
+}
+
+/// A document with every kind of text that a caret can be in, in both directions.
+fn everywhere() -> Vec<u8> fails { office_files.Error } {
+    let mixed = "abc שלום עולם def 123 العربية e\u{301} 👩‍💻 🇩🇪🇫🇷 end"
+    let note = "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
+    let body = "${para(mixed)}${para_with("<w:bidi/>", mixed)}<w:p>${run("With a note")}$note${run(" and more")}</w:p>"
+    body.push("<w:p>${run("Beside a box ")}${text_box("${para("In the box")}${para(mixed)}")}${run(times(60, "words "))}</w:p>")
+    body.push(table_of("${row_of("${cell_of(para("a"))}${cell_of(table_of(row_of("${cell_of(para("inner one"))}${cell_of(para(mixed))}")))}")}${times(50, row_of("${cell_of(para("left"))}${cell_of("${para("right")}${para("two")}")}"))}"))
+    body.push("${para(times(900, "long "))}${para("")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:footerReference w:type=\"default\" r:id=\"rfooter\"/></w:sectPr>")
+    let notes = "<w:footnote w:type=\"separator\" w:id=\"0\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:id=\"2\"><w:p><w:r><w:footnoteRef/></w:r>${run(" The note says some words")}</w:p>${para("and more")}</w:footnote>"
+    document_with(body, [("header", "${para("Head of all pages")}${table_of(row_of("${cell_of(para("one"))}${cell_of(para("two"))}"))}${para("last")}"), ("footer", para("Foot")), ("footnotes", notes)])?
+}
+
+test "random sessions in all kinds of text" {
+    provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(everywhere()?, Range { first: 1, count: 6 }, 60)? == "" }
+}
+
+test "random edits can all be undone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let file = sample("# Title\n\nSome **bold** text with a [link](https://example.com/).\n\n1. first\n2. second\n\n| A | B |\n| 1 | 2 |\n\nLast 👩‍💻 line")?
+        assert random_sessions(file, Range { first: 1, count: 6 }, 100)? == ""
+    }
+}
+
+test "random sessions with a document that has most of what there is" {
+    provide { std.sys.Host } {
+        let file = made_by("rich", "")?
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+    }
+}
+
+test "random sessions with a document of another program" {
+    provide { std.sys.Host } {
+        let file = made_by("foreign", "")?
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+    }
+}
+
+/// The same without the field in the first paragraph, that has no end and so hides what is typed after it.
+fn less_broken_body() -> str {
+    let body = broken_body()
+    let at = body.find("</w:p>") catch { NotFound { .. } => 0 }
+    "${body[at + 6..]}"
+}
+
+test "random sessions with a document where nothing fits" {
+    provide { std.sys.Host } {
+        let other = made_by("foreign", less_broken_body())?
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(other, Range { first: 11, count: 6 }, 60)? == "" }
+        let file = made_by("foreign", broken_body())?
+        provide { drawing_fonts.FontFiles.Nothing } { assert random_sessions(file, Range { first: 1, count: 6 }, 60)? == "" }
+    }
+}

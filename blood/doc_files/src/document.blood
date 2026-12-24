@@ -229,8 +229,10 @@ fn Docx.separate_changes(mut d: Docx) {
     }
 }
 
-/// Reads styles, lists, theme and settings again after they changed.
+/// Reads styles, lists, theme and settings again after they changed. When they didn't, nothing happens, as everything has to be
+/// laid out again after this.
 pub fn Docx.refresh_formats(mut d: Docx) {
+    if !d.formats_from.is_empty() && d.has_same_formats() { return }
     let from: Vec<FormatSource> = []
     let formats = Formats.new()
     if d.related("theme") is .Some(tree) {

@@ -1,0 +1,390 @@
+/// The open document: its state, undo, and what every edit has around it.
+namespace doc_session
+
+/// Memory for undo, by a rough count of what going back needs. The newest steps are always kept.
+priv const UNDO_BYTES: u64 = 268_435_456
+priv const FEWEST_STEPS: u64 = 10
+const MOST_STEPS: u64 = 300
+/// Edits that are undone together, at most. Each keeps a little memory that its step can't give back.
+priv const MOST_IN_BURST: u64 = 1000
+/// Steps that are forgotten together, as it takes a moment to clean up after them.
+priv const FORGOTTEN_TOGETHER: u64 = 16
+
+/// A place in the text: a paragraph, by its name, and a byte offset in its text.
+@derive(Eq, Show)
+pub struct Spot { pub block: str, pub offset: u64 }
+
+/// Edits of one kind in a row are undone together.
+@derive(Copy, Eq)
+enum Burst { Typing, Deleting }
+
+/// What an app says about the document that it opens.
+pub struct OpenOptions {
+    /// Who comments and tracked changes are from.
+    pub author: str = "",
+    /// When they are from, see [[Session.set_date]].
+    pub date: str = "",
+    /// Another number for every document that is opened, such as a random one, and never 0. It tells what was copied here from
+    /// what was copied in another document.
+    pub origin: u64 = 0,
+}
+
+/// A document with what was read from it and laid out.
+struct Document {
+    editor: doc_edit.Editor,
+    /// The body and the notes as they are now.
+    reading: doc_files.Reading,
+    pages: doc_layout.Pages,
+    /// Whether the pages don't know of the last edits yet.
+    is_behind: bool,
+    /// Whether it is known what can't be drawn.
+    is_checked: bool,
+}
+
+/// A state to go back to, or forward to.
+struct Past {
+    version: doc_edit.EditorVersion,
+    /// The document that this was a state of, when it isn't the one that comes after it.
+    other: Vec<Document>,
+    anchor: Spot,
+    focus: Spot,
+    revision: u64,
+    /// Roughly the memory that only this step needs.
+    bytes: u64,
+}
+
+/// A Word document that is open for editing.
+pub struct Session {
+    doc: Document,
+    /// The text that the caret is in.
+    story: Story,
+    anchor: Spot,
+    focus: Spot,
+    /// At a line break, the caret is at the end of the upper line.
+    is_upstream: bool,
+    /// Where the caret wants to be across the line when it moves up and down.
+    goal: Option<f64>,
+    /// The page that was last clicked, which tells the copies of a header apart.
+    page: u64,
+    /// Formatting for the next typed text.
+    pending: Option<doc_edit.TextFormat>,
+    undo: Vec<Past>,
+    redo: Vec<Past>,
+    burst: Option<Burst>,
+    burst_len: u64,
+    forgotten: u64,
+    revision: u64,
+    newest: u64,
+    saved: u64,
+    show_changes: bool,
+    layout: u64,
+    /// The pages that were last looked at.
+    sights: Vec<Sight>,
+    copies: u64,
+}
+
+/// Opens a file. This lays out nothing yet: see [[Session.work_on_pages]].
+pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session fails { Error } {
+    let docx = doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
+    let OpenOptions { author, date, origin } = move options
+    docx.package.origin = origin
+    let show_changes = docx.formats.settings.track_changes
+    let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions { author, date })
+    let s = Session {
+        doc: Document { editor, reading: doc_files.Reading.new(), pages: doc_layout.Pages.new(), is_behind: true, is_checked: false },
+        story: Story.new(), anchor: nowhere(), focus: nowhere(), is_upstream: false, goal: .None, page: 0, pending: .None, undo: [], redo: [], burst: .None,
+        burst_len: 0, forgotten: 0, revision: 0, newest: 0, saved: 0, show_changes, layout: 0, sights: [], copies: 0,
+    }
+    s.refresh()
+    s.follow()
+    s.anchor = s.focus.clone()
+    s
+}
+
+fn nowhere() -> Spot { Spot { block: "", offset: 0 } }
+
+/// The document as it is now.
+pub fn Session.docx(s: Session) -> view doc_files.Docx { s.doc.editor.docx }
+
+/// Its text and its notes as they are now.
+pub fn Session.content(s: Session) -> view doc_files.Content { s.doc.reading.content }
+
+/// Changes with every edit, and goes back when one is undone.
+pub fn Session.revision(s: Session) -> u64 { s.revision }
+
+/// Whether there is something to save.
+pub fn Session.is_edited(s: Session) -> bool { s.revision != s.saved }
+
+/// The file has the document as it was at this revision.
+pub fn Session.mark_saved(mut s: Session, revision: u64) { s.saved = revision }
+
+pub fn Session.can_undo(s: Session) -> bool { !s.undo.is_empty() }
+
+pub fn Session.can_redo(s: Session) -> bool { !s.redo.is_empty() }
+
+/// The time that comments and tracked changes get, such as `2026-01-31T09:30:00Z`.
+pub fn Session.set_date(mut s: Session, date: str) { s.doc.editor.options.date = date.clone() }
+
+/// Whether new edits are kept as tracked changes.
+pub fn Session.is_tracking(s: Session) -> bool { s.doc.editor.track }
+
+/// Says whether new edits are kept as tracked changes, which are shown then. The setting in the document stays as it is.
+pub fn Session.set_tracking(mut s: Session, on: bool) {
+    s.doc.editor.track = on
+    s.burst = .None
+    s.set_show_changes(on || s.show_changes)
+}
+
+/// Whether tracked changes are drawn, and not only the text that results.
+pub fn Session.shows_changes(s: Session) -> bool { s.show_changes }
+
+pub fn Session.set_show_changes(mut s: Session, on: bool) {
+    if s.show_changes == on { return }
+    s.show_changes = on
+    s.doc.is_behind = true
+}
+
+pub fn Session.anchor(s: Session) -> view Spot { s.anchor }
+
+/// Where the caret is.
+pub fn Session.focus(s: Session) -> view Spot { s.focus }
+
+pub fn Session.has_selection(s: Session) -> bool { s.anchor != s.focus }
+
+/// Reads again what changed in the document. Has to come after every change, before anything looks at paragraphs.
+fn Session.refresh(mut s: Session) {
+    s.doc.reading.update(mut s.doc.editor.docx)
+    s.doc.is_behind = true
+    s.doc.is_checked = false
+    s.read_story()
+}
+
+/// Follows the caret into the text that it is in now, and puts it on a place that is there.
+fn Session.follow(mut s: Session) {
+    let kind: Option<StoryKind> = if s.doc.editor.docx.find_paragraph(s.focus.block) is .Some(at) { .Some(story_of(s.doc.editor.docx, at)) } else { .None }
+    s.enter(kind ?? s.story.kind)
+    let is_there = s.route_of(s.focus.block) is .Some(_)
+    if !is_there {
+        if !s.has_story() { s.enter(.Body) }
+        s.focus = s.spot_at(s.edge_route(.Back), 0)
+    }
+    s.focus.offset = s.snapped(s.focus)
+    let has_anchor = s.route_of(s.anchor.block) is .Some(_)
+    if has_anchor { s.anchor.offset = s.snapped(s.anchor) } else { s.anchor = s.focus.clone() }
+}
+
+fn Session.settle(mut s: Session) {
+    s.refresh()
+    s.follow()
+}
+
+/// The nearest offset at or before a spot that doesn't divide a character.
+fn Session.snapped(s: Session, spot: Spot) -> u64 {
+    let text: view str = s.text_of(spot.block)
+    snapped_in(text, spot.offset)
+}
+
+fn Session.mark(mut s: Session) -> Past {
+    Past { version: s.doc.editor.version(), other: [], anchor: s.anchor.clone(), focus: s.focus.clone(), revision: s.revision, bytes: 0 }
+}
+
+/// Takes on the caret of a state, and forgets about what was being done.
+fn Session.take_caret(mut s: Session, past: Past) {
+    s.anchor = past.anchor.clone()
+    s.focus = past.focus.clone()
+    s.revision = past.revision
+    s.burst = .None
+    s.pending = .None
+    s.goal = .None
+    s.is_upstream = false
+}
+
+/// Makes one edit that can be undone. When any part of it fails, none of it happens.
+fn Session.change(mut s: Session, burst: Option<Burst>, work: (mut Session) -> () fails E) fails E {
+    let before = s.mark()
+    let is_joined = burst.is_some() && s.burst == burst && !s.undo.is_empty() && s.burst_len < MOST_IN_BURST
+    let pending = s.pending.clone()
+    {
+        errdefer { s.go_back(before, pending) }
+        work(mut s)?
+    }
+    s.settle()
+    let bytes = s.doc.editor.docx.cost_since(before.version.docx) + s.version_cost()
+    if is_joined {
+        s.undo[s.undo.len() - 1].bytes += bytes
+        s.burst_len += 1
+    } else {
+        before.bytes = bytes
+        s.undo.push(move before)
+        s.burst_len = 1
+    }
+    s.finish_change(burst)
+}
+
+/// Takes back an edit that failed.
+priv fn Session.go_back(mut s: Session, before: Past, pending: Option<doc_edit.TextFormat>) {
+    let _ = s.doc.editor.restore(before.version)
+    s.take_caret(before)
+    s.pending = pending.clone()
+    s.settle()
+    s.keep_redo()
+}
+
+fn Session.finish_change(mut s: Session, burst: Option<Burst>) {
+    s.forget_steps()
+    s.redo.clear()
+    s.newest += 1
+    s.revision = s.newest
+    s.burst = burst
+    s.goal = .None
+    s.is_upstream = false
+}
+
+/// Roughly what the document notes for a state, whatever changed.
+fn Session.version_cost(s: Session) -> u64 { 256 + s.doc.editor.docx.package.trees.len() * 40 }
+
+/// Drops the oldest steps when there are too many, or when they need too much memory.
+fn Session.forget_steps(mut s: Session) {
+    let bytes: u64 = 0
+    for past in s.undo { bytes += past.bytes }
+    let extra: u64 = 0
+    while s.undo.len() - extra > FEWEST_STEPS && (bytes > UNDO_BYTES || s.undo.len() - extra > MOST_STEPS) {
+        bytes -= s.undo[extra].bytes
+        extra += 1
+    }
+    if extra == 0 { return }
+    let is_large = false
+    for i in 0..extra { is_large = is_large || s.undo[i].bytes > 1_000_000 }
+    s.undo.drop_front(extra)
+    s.forgotten += extra
+    if s.forgotten < FORGOTTEN_TOGETHER && !is_large { return }
+    s.forgotten = 0
+    // The oldest state can be one of a document that was there before this one.
+    let oldest = s.undo[0].version.docx
+    for i in 0..s.undo.len() {
+        if s.undo[i].other.is_empty() { continue }
+        s.undo[i].other[0].editor.docx.forget_before(oldest)
+        return
+    }
+    s.doc.editor.docx.forget_before(oldest)
+}
+
+/// After an edit that failed halfway, what was undone before it can be gone.
+fn Session.keep_redo(mut s: Session) {
+    if s.redo.is_empty() { return }
+    let last = s.redo.len() - 1
+    // Another document has all its states.
+    if !s.redo[last].other.is_empty() { return }
+    let now = s.doc.editor.version()
+    if s.doc.editor.restore(s.redo[last].version) {
+        let _ = s.doc.editor.restore(now)
+    } else {
+        s.redo.clear()
+    }
+    s.refresh()
+}
+
+@derive(Copy, Eq)
+priv enum Way { Undo, Redo }
+
+/// Goes one step back or forward. False when there is none.
+fn Session.step(mut s: Session, way: Way) -> bool {
+    let popped: Option<Past> = if way == .Undo { s.undo.try_pop() } else { s.redo.try_pop() }
+    let .Some(past) = move popped else { return false }
+    let now = s.mark()
+    now.bytes = past.bytes
+    if past.other.try_pop() is .Some(document) { now.other = [s.put_document(move document)] }
+    if !s.doc.editor.restore(past.version) {
+        // Only what was undone can be gone.
+        s.redo.clear()
+        return false
+    }
+    s.take_caret(past)
+    if way == .Undo { s.redo.push(move now) } else { s.undo.push(move now) }
+    s.settle()
+    true
+}
+
+pub fn Session.undo(mut s: Session) -> bool { s.step(.Undo) }
+
+pub fn Session.redo(mut s: Session) -> bool { s.step(.Redo) }
+
+/// Shows another document, with the settings of this session, and gives the one before it.
+fn Session.put_document(mut s: Session, move document: Document) -> Document {
+    let old = std.mem.replace(mut s.doc, move document)
+    s.doc.editor.options.author = old.editor.options.author.clone()
+    s.doc.editor.options.date = old.editor.options.date.clone()
+    s.doc.editor.track = old.editor.track
+    // Its pages can have been laid out with or without changes.
+    s.doc.is_behind = true
+    s.story = Story.new()
+    old
+}
+
+/// Where a paragraph can be found in a document that another program wrote.
+priv struct Landmark { index: u64, from_end: u64, text: str }
+
+/// Shows `new`, which another program wrote over the file of this document. Undo brings back what was here before.
+pub fn Session.renew(mut s: Session, move new: Session) {
+    // Paragraphs can have other names in the new file, so the caret goes by what they say.
+    let mark = s.landmark()
+    let part = s.doc.editor.docx.part_of(s.story_tree())
+    let before = s.mark()
+    let kind = s.story.kind
+    let Session { doc, show_changes, .. } = move new
+    let old = s.put_document(move doc)
+    before.bytes = size_of_document(old)
+    before.other = [move old]
+    s.show_changes = s.show_changes || show_changes
+    s.refresh()
+    s.enter(match kind {
+        .Part(_) => match s.doc.editor.docx.tree_of(part) { .Some(tree) => StoryKind.Part(tree), .None => .Body }
+        .Box(_) => .Body
+        _ => kind
+    })
+    if !s.has_story() { s.enter(.Body) }
+    let offset = s.focus.offset
+    s.focus = Spot { block: s.find_landmark(mark), offset }
+    s.anchor = s.focus.clone()
+    s.follow()
+    s.undo.push(move before)
+    s.finish_change(.None)
+    s.pending = .None
+    s.saved = s.revision
+}
+
+/// Roughly the memory of a document.
+priv fn size_of_document(d: Document) -> u64 {
+    let sum: u64 = 0
+    for tree in d.editor.docx.package.trees { sum += tree.node_count() * 128 }
+    sum
+}
+
+priv fn Session.landmark(s: Session) -> Landmark {
+    let index: u64 = 0
+    let count: u64 = 0
+    s.each_in_story() { p =>
+        if p.id == s.focus.block { index = count }
+        count += 1
+    }
+    Landmark { index, from_end: count - index, text: "${s.paragraph()}" }
+}
+
+/// The paragraph at the same place from the start, or else from the end, when it says the same.
+priv fn Session.find_landmark(s: Session, mark: Landmark) -> str {
+    let count: u64 = 0
+    s.each_in_story() { _ => count += 1 }
+    let from_start = ""
+    let from_end = ""
+    let nearest = ""
+    let i: u64 = 0
+    s.each_in_story() { p =>
+        if i == std.num.min(mark.index, count - 1) { nearest = p.id.clone() }
+        if p.text == mark.text {
+            if i == mark.index { from_start = p.id.clone() }
+            if i + mark.from_end == count { from_end = p.id.clone() }
+        }
+        i += 1
+    }
+    if !from_start.is_empty() { from_start } else if !from_end.is_empty() { from_end } else { nearest }
+}

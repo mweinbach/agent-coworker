@@ -8,12 +8,15 @@ Package {
     deps: [
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_shaping" }
         Dep { name: "drawing_text" }
         Dep { name: "office_files" }
         Dep { name: "office_html" }
         Dep { name: "doc_files" }
         Dep { name: "doc_edit" }
         Dep { name: "doc_layout" }
+        Dep { name: "documents" }
+        Dep { name: "regex", caps: [] }
     ]
     test_caps: [.Fs]
     test_deps: [

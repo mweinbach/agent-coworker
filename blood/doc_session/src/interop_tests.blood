@@ -1,0 +1,409 @@
+/// Rust wrote the documents, the actions, and what each session is like after each of them, see
+/// `crates/cowork-office/src/blood_interop/doc_session.rs`.
+namespace doc_session
+
+const INTEROP: str = "interop/doc_session/"
+
+/// Rust has numbers of 32 bits, and rounded these to hundredths.
+const SLACK: f64 = 0.035
+
+/// The parts whose paragraphs are compared, with the letter for each.
+const PARTS: [(str, str); 3] = [("m", ""), ("h", "header"), ("n", "footnotes")]
+
+/// What `html N` pastes.
+fn paste_of(n: u64) -> str {
+    match n {
+        0 => "<p>Plain <b>bold</b> and <i>italic</i></p><p>Second</p>"
+        1 => "<h2>A heading</h2><ul><li>One</li><li>Two</li></ul><p>End</p>"
+        _ => "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"
+    }
+}
+
+/// Hundredths, as Rust writes them.
+fn hundredths(value: f64) -> str {
+    let all = std.f64.round(value.abs() * 100.0).to_u64()
+    let sign = if value < 0.0 && all > 0 { "-" } else { "" }
+    let rest = all % 100
+    "$sign${all / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+fn rect_text(r: drawing.Rect) -> str { "${hundredths(r.x)} ${hundredths(r.y)} ${hundredths(r.w)} ${hundredths(r.h)}" }
+
+fn page_rect_text(r: Option<PageRect>) -> str { if r is .Some(at) { "${at.page} ${rect_text(at.rect)}" } else { "none" } }
+
+fn hex_text(c: Option<drawing.Color>) -> str {
+    let .Some(color) = c else { return "-" }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for v in [color.r, color.g, color.b] {
+        let v = v.to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+fn quoted(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t") }
+
+fn unquoted(text: str) -> str { text.replace("\\n", "\n").replace("\\t", "\t") }
+
+/// How many areas there are, the first, the last, and the average of all.
+fn areas_text(all: Vec<drawing.Rect>) -> str {
+    if all.is_empty() { return "0" }
+    let sum = drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for r in all { sum = drawing.Rect { x: sum.x + r.x, y: sum.y + r.y, w: sum.w + r.w, h: sum.h + r.h } }
+    let n = all.len().to_f64()
+    let mean = drawing.Rect { x: sum.x / n, y: sum.y / n, w: sum.w / n, h: sum.h / n }
+    "${all.len()} ${rect_text(all[0])} ${rect_text(all[all.len() - 1])} ${rect_text(mean)}"
+}
+
+fn side_of(word: str) -> Side { if word == "back" { .Back } else { .Forward } }
+
+fn number_of(word: str) -> u64 { std.num.parse_u64(word) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+
+fn float_of(word: str) -> f64 { std.num.parse_f64(word) catch { std.Malformed { .. } => 0.0 } }
+
+/// A session that takes actions as lines of text and writes what follows, like the one in Rust.
+struct Play {
+    d: Desk
+    clip: Option<Clip>
+    found: Vec<Match>
+    /// What `picture` puts in.
+    picture: Vec<u8>
+    out: str
+    /// The paragraphs, and the other lines that are only written when they change.
+    texts: Vec<str>
+    kept: Vec<str>
+}
+
+fn Play.new(move file: Vec<u8>) -> Play fails { Error } {
+    let s = Session.open(file, OpenOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", origin: 7 })?
+    Play { d: Desk { s, fonts: fonts() }, clip: .None, found: [], picture: [], out: "", texts: [], kept: ["", "", ""] }
+}
+
+fn Play.part(p: Play, kind: str) -> Option<u64> {
+    let docx: view doc_files.Docx = p.d.s.docx()
+    if kind == "" { .Some(docx.main) } else { docx.related(kind) }
+}
+
+/// Paragraphs go by where they are in their part, as their names are not the same everywhere.
+fn Play.name(p: Play, id: str) -> str {
+    let at = p.d.s.at_of(id) catch { Error { .. } => return "?" }
+    let docx: view doc_files.Docx = p.d.s.docx()
+    for part in PARTS {
+        if p.part(part.1) != .Some(at.tree) { continue }
+        let before: u64 = 0
+        let xml: view office_files.Xml = docx.package.trees[at.tree]
+        for node in xml.descendants(xml.root()) {
+            if node == at.node { return "${part.0}$before" }
+            if xml.is(node, "p") { before += 1 }
+        }
+    }
+    "other"
+}
+
+fn Play.all_texts(p: Play) -> Vec<str> {
+    let out: Vec<str> = []
+    let docx: view doc_files.Docx = p.d.s.docx()
+    for part in PARTS {
+        let .Some(tree) = p.part(part.1) else { continue }
+        let xml: view office_files.Xml = docx.package.trees[tree]
+        for node in xml.descendants(xml.root()) {
+            if xml.is(node, "p") { out.push("${part.0}${quoted(docx.one_para(doc_files.At { tree, node }).text)}") }
+        }
+    }
+    out
+}
+
+fn Play.write(mut p: Play, line: str) {
+    p.out.push(line)
+    p.out.push("\n")
+}
+
+fn Play.changed(mut p: Play, which: u64, line: str) {
+    if p.kept[which] == line { return }
+    p.write(line)
+    p.kept[which] = line.clone()
+}
+
+fn look_text(l: Look) -> str {
+    let flags = ""
+    for on in [l.bold, l.italic, l.underline, l.strike] { flags.push(if on { "1" } else { "0" }) }
+    let align = match l.align {
+        .None => "-"
+        .Some(a) => match a {
+            .Left => "left"
+            .Center => "center"
+            .Right => "right"
+            .Justify => "both"
+        }
+    }
+    let list = match l.list {
+        .None => "-"
+        .Some(k) => match k {
+            .Bullet => "bullet"
+            .Number => "number"
+            .None => "none"
+        }
+    }
+    let size = if l.size is .Some(size) { hundredths(size) } else { "-" }
+    let link = if l.link is .Some(link) { link.clone() } else { "-" }
+    let font = if l.font is .Some(font) { font.clone() } else { "-" }
+    "look $flags $size ${hex_text(l.color)} ${hex_text(l.highlight)} $link $align $list $font ${l.style}"
+}
+
+fn Play.state(mut p: Play) needs { drawing_fonts.FontFiles } {
+    p.d.s.finish_pages(mut p.d.fonts)
+    let pages = p.d.s.pages(mut p.d.fonts).len()
+    let focus = p.d.s.focus().clone()
+    p.write("at ${p.name(focus.block)} ${focus.offset} ${page_rect_text(p.d.s.caret(mut p.d.fonts))}")
+    if p.d.s.has_selection() {
+        let anchor = p.d.s.anchor().clone()
+        p.write("from ${p.name(anchor.block)} ${anchor.offset} ${page_rect_text(p.d.s.selection_start(mut p.d.fonts))}")
+        for page in 0..pages {
+            let on = p.d.s.selection_on(mut p.d.fonts, page)
+            if !on.is_empty() { p.write("on $page ${areas_text(on)}") }
+        }
+        p.write("says ${quoted(p.d.s.selected_text())}")
+    }
+    p.changed(0, look_text(p.d.s.look()))
+    p.changed(1, if p.d.s.table() is .Some(t) { "table ${t.row} ${t.column} ${t.span} ${t.rows} ${t.columns}" } else { "table none" })
+    let s: view Session = p.d.s
+    let flags = "is undo ${s.can_undo()} redo ${s.can_redo()} edited ${s.is_edited()} tracking ${s.is_tracking()} shown ${s.shows_changes()}"
+    p.changed(2, "$flags changes ${s.changes().len()} comments ${s.comments().len()} pages $pages")
+    let now = p.all_texts()
+    let start: u64 = 0
+    while start < now.len() && start < p.texts.len() && now[start] == p.texts[start] { start += 1 }
+    let end: u64 = 0
+    while start + end < now.len() && start + end < p.texts.len() && now[now.len() - 1 - end] == p.texts[p.texts.len() - 1 - end] { end += 1 }
+    if start + end < std.num.max(now.len(), p.texts.len()) {
+        p.found = []
+        p.write("text $start ${p.texts.len() - start - end}")
+        for i in start..now.len() - end { p.write("+${now[i]}") }
+    }
+    p.texts = now
+}
+
+fn Play.act(mut p: Play, action: str) needs { drawing_fonts.FontFiles } {
+    p.write("> $action")
+    let done = try p.run(action)
+    match done {
+        .Ok(said) => { if said != "" { p.write("= $said") } }
+        .Err(e) => p.write("! ${quoted(e.message)}")
+    }
+    p.state()
+}
+
+fn Play.keep_clip(mut p: Play, move clip: Option<Clip>) -> str {
+    let text = ""
+    if clip is .Some(c) { text.push(c.text()) } else { return "nothing" }
+    p.clip = clip
+    quoted(text)
+}
+
+fn motion_of(kind: str, side: Side) -> Motion {
+    match kind {
+        "character" => .Character(side)
+        "word" => .Word(side)
+        "line" => .Line(side)
+        "paragraph" => .Paragraph(side)
+        "document" => .Document(side)
+        "up" => .Up
+        _ => .Down
+    }
+}
+
+fn table_edit_of(word: str) -> TableEdit {
+    match word {
+        "rowabove" => .RowAbove
+        "rowbelow" => .RowBelow
+        "columnleft" => .ColumnLeft
+        "columnright" => .ColumnRight
+        "deleterow" => .DeleteRow
+        "deletecolumn" => .DeleteColumn
+        _ => .DeleteTable
+    }
+}
+
+fn Play.run(mut p: Play, action: str) -> str
+    needs { drawing_fonts.FontFiles } fails { Error } {
+    let words = action.split(" ")
+    let verb = words[0].clone()
+    let rest = if words.len() > 1 { action[verb.len() + 1..].clone() } else { "" }
+    let args = rest.split(" ")
+    let moving: Moving = if args[0] == "extend" { .SelectionEnd } else { .Caret }
+    match verb {
+        "insert" => p.d.s.insert(unquoted(rest))?
+        "enter" => p.d.s.enter_key()?
+        "break" => p.d.s.line_break()?
+        "delete" => p.d.s.delete(side_of(args[0]), if args[1] == "word" { .Word } else { .Character })?
+        "deleteselection" => p.d.s.delete_selection()?
+        "tab" => p.d.s.tab(side_of(args[0]))?
+        "bold" => p.d.s.toggle(.Bold)?
+        "italic" => p.d.s.toggle(.Italic)?
+        "underline" => p.d.s.toggle(.Underline)?
+        "strike" => p.d.s.toggle(.Strike)?
+        "size" => p.d.s.format_text(doc_edit.TextFormat { size: .Some(float_of(rest)) })?
+        "color" => p.d.s.format_text(doc_edit.TextFormat { color: .Some(rest.clone()) })?
+        "highlight" => p.d.s.format_text(doc_edit.TextFormat { highlight: .Some(rest.clone()) })?
+        "link" => p.d.s.link(rest)?
+        "list" => p.d.s.toggle_list(if rest == "bullet" { .Bullet } else { .Number })?
+        "style" => p.d.s.set_style(rest)?
+        "align" => p.d.s.set_align(match rest {
+            "left" => .Left
+            "center" => .Center
+            "right" => .Right
+            _ => .Justify
+        })?
+        "indent" => p.d.s.indent(if rest == "more" { .More } else { .Less })?
+        "table" => p.d.s.insert_table(number_of(args[0]), number_of(args[1]))?
+        "pagebreak" => p.d.s.insert_page_break()?
+        "picture" => p.d.s.insert_picture("dot.png", p.picture.clone())?
+        "edit" => p.d.s.edit_table(table_edit_of(rest))?
+        "go" => p.d.s.go(mut p.d.fonts, motion_of(args[1], if args.len() > 2 { side_of(args[2]) } else { .Back }), moving)
+        "press" => {
+            let at = Press { page: number_of(args[1]), x: float_of(args[2]), y: float_of(args[3]), clicks: number_of(args[4]), moving }
+            p.d.s.press(mut p.d.fonts, at)
+        }
+        "all" => p.d.s.select_all()
+        "undo" => return "${p.d.s.undo()}"
+        "redo" => return "${p.d.s.redo()}"
+        "copy" | "cut" => {
+            let clip = if verb == "cut" { p.d.s.cut()? } else { p.d.s.copy_selection() }
+            return p.keep_clip(clip)
+        }
+        "paste" => {
+            let .Some(clip) = p.clip else { return "nothing" }
+            return p.d.s.paste(clip)? ?? ""
+        }
+        "html" => return p.d.s.paste_rich(office_html.read(paste_of(number_of(rest))))? ?? ""
+        "find" => {
+            p.found = p.d.s.matches(rest)
+            let next = if p.d.s.next_match(p.found) is .Some(i) { "$i" } else { "-" }
+            let said = "${p.found.len()} next $next"
+            for page in 0..p.d.s.pages(mut p.d.fonts).len() {
+                let on: Vec<drawing.Rect> = []
+                for m in p.d.s.matches_on(mut p.d.fonts, page, p.found) { on.push(m.rect) }
+                said.push(" | ${areas_text(on)}")
+            }
+            return said
+        }
+        "select" => {
+            let .Some(m) = p.found.get_cloned(number_of(rest)) else { return "nothing" }
+            p.d.s.select(m)
+            return page_rect_text(p.d.s.match_rects(mut p.d.fonts, m).get_cloned(0))
+        }
+        "replace" => {
+            let .Some(m) = p.found.get_cloned(number_of(args[0])) else { return "nothing" }
+            p.d.s.replace(m, unquoted(args[1]))?
+        }
+        "replaceall" => {
+            let count = p.d.s.replace_all(args[0], unquoted(args[1]))?
+            return "$count"
+        }
+        "comment" => p.d.s.comment(rest)?
+        "reply" | "resolve" | "uncomment" => {
+            let .Some(c) = p.d.s.comments().get_cloned(number_of(args[0])) else { return "nothing" }
+            match verb {
+                "reply" => p.d.s.reply(c.id, args[1])?
+                "resolve" => p.d.s.resolve(c.id, if args[1] == "yes" { .Resolved } else { .Open })?
+                _ => p.d.s.delete_comment(c.id)?
+            }
+        }
+        "comments" => {
+            let said = ""
+            for page in 0..p.d.s.pages(mut p.d.fonts).len() {
+                let on: Vec<drawing.Rect> = []
+                for c in p.d.s.comments_on(mut p.d.fonts, page) { on.push(c.rect) }
+                said.push(" | ${areas_text(on)}")
+            }
+            for c in p.d.s.comments() {
+                said.push(" / ${c.author} ${quoted(c.text)} ${page_rect_text(p.d.s.comment_spot(mut p.d.fonts, c.id))}")
+            }
+            return said.trim()
+        }
+        "tracking" => p.d.s.set_tracking(rest == "on")
+        "show" => p.d.s.set_show_changes(rest == "on")
+        "changes" => {
+            let said: Vec<str> = []
+            for c in p.d.s.changes() {
+                let spot = if p.d.s.change_spot(c) is .Some(m) { "${p.name(m.block)} ${m.start} ${m.end}" } else { "-" }
+                said.push("${c.kind} $spot ${quoted(c.text)}")
+            }
+            return std.text.join(said, " / ")
+        }
+        "settle" => {
+            let ids: Vec<str> = []
+            if args.len() > 1 {
+                let .Some(c) = p.d.s.changes().get_cloned(number_of(args[1])) else { return "nothing" }
+                ids.push(c.id.clone())
+            }
+            p.d.s.settle_changes(if args[0] == "accept" { .Accept } else { .Reject }, ids)?
+        }
+        "saved" => p.d.s.mark_saved(p.d.s.revision())
+        "save" => {
+            let again = Play.new(p.d.s.save(mut p.d.fonts)?)?
+            again.d.s.finish_pages(mut again.d.fonts)
+            return "same ${again.all_texts() == p.all_texts()} pages ${again.d.s.pages(mut again.d.fonts).len()}"
+        }
+        _ => return "unknown"
+    }
+    ""
+}
+
+/// Whether two words are the same, or numbers that are about the same.
+fn is_near(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !a.contains(".") || !b.contains(".") { return false }
+    let x = std.num.parse_f64(a) catch { std.Malformed { .. } => return false }
+    let y = std.num.parse_f64(b) catch { std.Malformed { .. } => return false }
+    (x - y).abs() <= SLACK
+}
+
+/// The first line that is different, with the action before it. Empty when none is.
+fn text_difference(made: str, wanted: str) -> str {
+    let (a, b) = (made.lines(), wanted.lines())
+    let action = ""
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i >= a.len() || i >= b.len() { return "${a.len()} for ${b.len()} lines" }
+        if b[i].starts_with("> ") { action = b[i].clone() }
+        if a[i] == b[i] { continue }
+        let (x, y) = (a[i].split(" "), b[i].split(" "))
+        let is_same = x.len() == y.len()
+        for k in 0..x.len() { if is_same { is_same = is_near(x[k], y[k]) } }
+        if !is_same { return "line ${i + 1}, $action\n  made: ${a[i]}\n  rust: ${b[i]}\n" }
+    }
+    ""
+}
+
+/// Plays the sessions with one document.
+fn compared(name: str) -> str
+    needs { std.sys.Fs, drawing_fonts.FontFiles } fails { Error, std.sys.IoError, std.Malformed } {
+    let wrong = ""
+    for seed in 0..3 {
+        let wanted = office_fixtures.text("$INTEROP$name-$seed.txt")?
+        let p = Play.new(office_fixtures.bytes("$INTEROP$name.docx")?)?
+        p.picture = office_fixtures.bytes("${INTEROP}picture.png")?
+        p.state()
+        for line in wanted.lines() { if line.starts_with("> ") { p.act(line[2..].clone()) } }
+        let other = text_difference(p.out, wanted)
+        if other != "" { wrong.push("$name-$seed, $other") }
+    }
+    wrong
+}
+
+test "sessions with text are as in Rust" {
+    provide { std.sys.Host } { provide { drawing_fonts.FontFiles.Nothing } { assert compared("text")? == "" } }
+}
+
+test "sessions with tables are as in Rust" {
+    provide { std.sys.Host } { provide { drawing_fonts.FontFiles.Nothing } { assert compared("tables")? == "" } }
+}
+
+test "sessions with many pages are as in Rust" {
+    provide { std.sys.Host } { provide { drawing_fonts.FontFiles.Nothing } { assert compared("long")? == "" } }
+}
+
+test "sessions with tracked changes are as in Rust" {
+    provide { std.sys.Host } { provide { drawing_fonts.FontFiles.Nothing } { assert compared("tracked")? == "" } }
+}

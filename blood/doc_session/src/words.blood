@@ -1,0 +1,84 @@
+/// Characters and words in a text. All offsets are in bytes.
+namespace doc_session
+
+/// The start of the character, as people see it, that an offset is in or at.
+fn snapped_in(text: str, offset: u64) -> u64 {
+    if offset >= text.len() { return text.len() }
+    let start = text.floor_char_boundary(offset)
+    if start == 0 { return 0 }
+    drawing_shaping.previous_grapheme(text, start + std.text.scalar_len(text.byte(start)))
+}
+
+fn is_blank(text: str) -> bool {
+    for c in text.chars() { if !std.text.is_whitespace(std.text.Char(c)) { return false } }
+    true
+}
+
+/// A place at or before an offset where a word starts for sure, whatever is before it, so that a long text needn't be looked
+/// at from its start.
+priv fn sure_start(text: str, offset: u64) -> u64 {
+    let b: [u8] = text
+    let at = offset
+    while at > 0 {
+        at -= 1
+        if at + 1 >= b.len || b[at] != ' ' && b[at] != '\n' { continue }
+        let next = b[at + 1]
+        if at + 1 < offset && (next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z') { return at + 1 }
+    }
+    0
+}
+
+/// Where the word before an offset starts, or 0.
+fn word_before(text: str, offset: u64) -> u64 {
+    let from = sure_start(text, offset)
+    let before: view str = text[from..offset]
+    let found: u64 = 0
+    let at: u64 = 0
+    while at < before.len() {
+        let end = drawing_shaping.next_word(before, at)
+        if !is_blank(before[at..end]) { found = from + at }
+        at = end
+    }
+    found
+}
+
+/// Where the word at or after an offset ends.
+fn word_after(text: str, offset: u64) -> u64 {
+    let after: view str = text[offset..]
+    let at: u64 = 0
+    while at < after.len() {
+        let end = drawing_shaping.next_word(after, at)
+        if !is_blank(after[at..end]) { return offset + end }
+        at = end
+    }
+    text.len()
+}
+
+/// The word at an offset. At the end of a word, that word rather than the space after it.
+fn word_around(text: str, offset: u64) -> doc_edit.Stretch {
+    let at = sure_start(text, offset)
+    while at < text.len() {
+        let end = drawing_shaping.next_word(text, at)
+        if at <= offset && offset < end || offset == end && !is_blank(text[at..end]) { return doc_edit.Stretch { start: at, end } }
+        at = end
+    }
+    doc_edit.Stretch { start: text.len(), end: text.len() }
+}
+
+/// The place one character or word away.
+fn Session.beside(s: Session, from: Spot, side: Side, by: Unit) -> Spot {
+    let text: view str = s.text_of(from.block)
+    let offset = snapped_in(text, from.offset)
+    if side == .Back && offset > 0 {
+        let start = if by == .Word { word_before(text, offset) } else { drawing_shaping.previous_grapheme(text, offset) }
+        return Spot { block: from.block.clone(), offset: start }
+    }
+    if side == .Forward && offset < text.len() {
+        let end = if by == .Word { word_after(text, offset) } else { drawing_shaping.next_grapheme(text, offset) }
+        return Spot { block: from.block.clone(), offset: end }
+    }
+    let .Some(route) = s.route_of(from.block) else { return from.clone() }
+    let next = s.next_route(route, side)
+    if next is .None { return from.clone() }
+    if side == .Back { s.end_at(next) } else { s.spot_at(next, 0) }
+}

@@ -1,0 +1,103 @@
+/// Saved files, and tables of contents with the numbers of pages.
+namespace doc_session
+
+/// A document with a table of contents, whose headings are on pages after each other.
+fn with_contents(headings: u64) -> Vec<u8> fails { doc_edit.Error } {
+    let text = ""
+    for i in 0..headings { text.push("## Part $i\n\n${times(400, "words ")}\n\n${times(300, "more ")}\n\n") }
+    let d = doc_edit.NewDocument { title: .Some("Report"), table_of_contents: true, blocks: sample_blocks(text), footer: .Some(doc_edit.BandSpec {}) }
+    doc_edit.create(d, sample_options(false))?.bytes
+}
+
+/// The entries of the table of contents, as they are drawn: the heading and its number.
+fn entries_of(d: doc_files.Docx) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in d.body_blocks() { if block.para() is .Some(p) { if p.text.starts_with("Part ") && p.text.contains("\t") { out.push(p.text.replace("\t", " > ")) } } }
+    out
+}
+
+/// The entries as the pages have them now.
+fn Desk.wanted_entries(mut d: Desk) -> Vec<str> needs { drawing_fonts.FontFiles } {
+    let out: Vec<str> = []
+    d.s.finish_pages(mut d.fonts)
+    let starts = d.s.doc.pages.starts(d.s.doc.reading.content)
+    for p in d.paras() {
+        if !p.text.starts_with("Part ") || p.text.contains("\t") { continue }
+        out.push("${p.text} > ${d.s.doc.pages.number(starts.get_cloned(p.id) ?? 999) ?? "?"}")
+    }
+    out
+}
+
+test "a saved table of contents has the numbers of the pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(with_contents(30)?)?
+        d.s.update_contents(mut d.fonts)?
+        let first = entries_of(d.s.docx())
+        assert first.len() == 30
+        assert first == d.wanted_entries()
+        assert first[29] != "Part 29 > 1"
+        assert d.old_parts() == ""
+        // What is written doesn't count as an edit, and what is open stays as it is.
+        let (body, revision) = (d.body(), d.s.revision())
+        let file = d.s.save(mut d.fonts)?
+        assert d.body() == body && d.s.revision() == revision
+        assert entries_of(doc_files.Docx.open(file)?) == first
+        // It can be undone.
+        assert d.s.undo() && d.s.undo() == false
+    }
+}
+
+test "a new table of contents is filled in when it is saved" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(with_contents(12)?)?
+        let id = d.paras()[0].id.clone()
+        d.s.change(.None) { t =>
+            let _ = t.run(.UpdateTableOfContents)?
+        }?
+        // The app has done nothing about numbers yet.
+        let before = d.body()
+        let file = d.s.save(mut d.fonts)?
+        let entries = entries_of(doc_files.Docx.open(file)?)
+        assert entries.len() == 12
+        let new = desk_of(d.s.save(mut d.fonts)?)?
+        assert entries == new.wanted_entries()
+        assert d.body() == before
+        assert d.paras()[0].id == id
+        // Editing goes on right after it.
+        d.s.insert("More ")?
+        assert d.old_parts() == ""
+    }
+}
+
+test "a file is saved while pages are missing" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with(many(1500), [])?)?
+        d.s.insert("New ")?
+        assert d.s.has_page_work()
+        let file = d.s.save(mut d.fonts)?
+        assert d.s.has_page_work()
+        let new = desk_of(file)?
+        assert new.paras().len() == 1500 && new.s.paragraph().starts_with("New Paragraph 0")
+        assert !new.s.can_undo() && !new.s.is_edited()
+    }
+}
+
+test "a table of contents that grows by pages has the numbers after that" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(with_contents(5)?)?
+        d.go(.Document(.Forward))
+        let lines = ""
+        for i in 5..100 { lines.push("\nPart $i") }
+        d.s.insert(lines)?
+        let end = d.at()
+        d.select((end.0 - 94, 0), end)
+        d.s.set_style("heading 1")?
+        d.s.change(.None) { t =>
+            let _ = t.run(.UpdateTableOfContents)?
+        }?
+        let new = desk_of(d.s.save(mut d.fonts)?)?
+        let entries = entries_of(new.s.docx())
+        assert entries.len() == 100
+        assert entries == new.wanted_entries()
+    }
+}

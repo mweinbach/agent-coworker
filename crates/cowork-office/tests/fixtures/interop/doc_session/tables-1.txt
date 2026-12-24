@@ -1,0 +1,505 @@
+at m0 0 0 72.00 72.00 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+table none
+is undo false redo false edited false tracking false shown false changes 0 comments 0 pages 1
+text 0 0
++mBefore the table
++mone
++mtwo
++mnorth stone, ocean considerable river considerable following of the considerable stone, ocean metal.
++m
++min
++mside
++mthe
++mcell
++m
++msix
++mseven
++meight
++mnine
++mten
++mBetween, a stone
++ma
++mb
++mc
++md
++m
++hA header, page 9
++n
++n￼ A short note of the stone.
++nstone, paper to of the in of the metal. ocean in paper north considerable to metal. a paper considerable stone, river of the paper of the river of the river following metal. north stone, ocean
++nriver of the metal. paper ocean in considerable metal. river of the of the in
+> underline
+at m0 0 0 72.00 72.00 1.00 13.57
+look 0010 10.00 - - - left - Noto Sans Normal
+> undo
+= false
+at m0 0 0 72.00 72.00 1.00 13.57
+> undo
+= false
+at m0 0 0 72.00 72.00 1.00 13.57
+> style Normal
+at m0 0 0 72.00 72.00 1.00 13.57
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 1
+> paste
+= nothing
+at m0 0 0 72.00 72.00 1.00 13.57
+> undo
+= true
+at m0 0 0 72.00 72.00 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+is undo false redo true edited false tracking false shown false changes 0 comments 0 pages 1
+> align right
+at m0 0 0 464.38 72.00 1.00 13.57
+look 0000 10.00 - - - right - Noto Sans Normal
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 1
+> enter
+at m1 0 0 464.38 92.98 1.00 13.57
+text 0 0
++m
+> go move word back
+at m0 0 0 540.00 72.00 1.00 13.57
+> redo
+= false
+at m0 0 0 540.00 72.00 1.00 13.57
+> edit rowabove
+! Put the caret in a table first.
+at m0 0 0 540.00 72.00 1.00 13.57
+> insert a
+at m0 1 0 540.00 72.00 1.00 13.57
+text 0 1
++ma
+> style Head
+at m0 1 0 540.00 84.00 1.00 20.36
+look 1000 15.00 1f497d - - right - Noto Sans Head
+> bold
+at m0 1 0 540.00 84.00 1.00 20.36
+look 0000 15.00 1f497d - - right - Noto Sans Head
+> enter
+at m1 0 0 72.00 109.47 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 1 0
++m
+> press extend 0 500.3 358.37 1
+at m12 3 0 392.92 353.17 1.00 13.57
+from m1 0 0 72.00 109.47 4.00 14.98
+on 0 24 72.00 109.47 4.00 14.98 380.27 353.17 12.66 14.98 294.36 260.31 29.11 14.98
+says \nBefore the table\none\ntwo\nnorth stone, ocean considerable river considerable following of the considerable stone, ocean metal.\n\nin\nside\nthe\ncell\n\nsix
+table 1 2 1 3 3
+> reply 0 Yes.
+= nothing
+at m12 3 0 392.92 353.17 1.00 13.57
+from m1 0 0 72.00 109.47 4.00 14.98
+on 0 24 72.00 109.47 4.00 14.98 380.27 353.17 12.66 14.98 294.36 260.31 29.11 14.98
+says \nBefore the table\none\ntwo\nnorth stone, ocean considerable river considerable following of the considerable stone, ocean metal.\n\nin\nside\nthe\ncell\n\nsix
+> go extend line back
+at m12 0 0 380.27 353.17 1.00 13.57
+from m1 0 0 72.00 109.47 4.00 14.98
+on 0 23 72.00 109.47 4.00 14.98 131.77 396.13 4.00 14.98 290.63 256.27 29.83 14.98
+says \nBefore the table\none\ntwo\nnorth stone, ocean considerable river considerable following of the considerable stone, ocean metal.\n\nin\nside\nthe\ncell\n\n
+> enter
+at m2 0 0 72.00 130.45 1.00 13.57
+table none
+text 2 9
++m
++m
++m
++m
++m
++m
++m
++m
++m
++m
+> break
+at m2 1 0 72.00 145.43 1.00 13.57
+text 2 1
++m\n
+> press move 0 582.3 144.37 2
+at m2 1 0 72.00 145.43 1.00 13.57
+from m2 0 0 72.00 145.43 1.00 13.57
+says \n
+look 0000 - - - - left - - Normal
+> insert stone 
+at m2 6 0 100.87 130.45 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 2 1
++mstone 
+> go extend down
+at m3 0 0 540.00 151.43 1.00 13.57
+from m2 6 0 100.87 130.45 4.00 14.98
+on 0 1 100.87 130.45 4.00 14.98 100.87 130.45 4.00 14.98 100.87 130.45 4.00 14.98
+says \n
+look 0000 - - - - left - - Normal
+> go move up
+at m2 6 0 100.87 130.45 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+> paste
+= nothing
+at m2 6 0 100.87 130.45 1.00 13.57
+> go extend down
+at m3 0 0 540.00 151.43 1.00 13.57
+from m2 6 0 100.87 130.45 4.00 14.98
+on 0 1 100.87 130.45 4.00 14.98 100.87 130.45 4.00 14.98 100.87 130.45 4.00 14.98
+says \n
+look 0000 - - - - left - - Normal
+> press move 0 142.3 656.37 1
+at m23 0 0 72.00 364.73 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+> style Tight
+at m23 0 0 72.00 369.73 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Tight
+> insert a
+at m23 1 0 77.61 369.73 1.00 13.57
+text 23 1
++ma
+> html 0
+at m24 6 0 106.31 389.71 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 23 1
++maPlain bold and italic
++mSecond
+> press move 0 209.3 418.37 2
+at m24 6 0 106.31 389.71 1.00 13.57
+from m24 0 0 72.00 389.71 34.31 14.98
+on 0 1 72.00 389.71 34.31 14.98 72.00 389.71 34.31 14.98 72.00 389.71 34.31 14.98
+says Second
+> insert a longer piece of text 
+at m24 23 0 173.78 389.71 1.00 13.57
+text 24 1
++ma longer piece of text 
+> all
+at m24 23 0 173.78 389.71 1.00 13.57
+from m0 0 0 530.94 84.00 13.06 22.47
+on 0 25 530.94 84.00 13.06 22.47 72.00 389.71 101.78 14.98 188.47 235.65 21.48 15.28
+says a\n\nstone \n\n\n\n\n\n\n\n\n\n\nsix\nseven\neight\nnine\nten\nBetween, a stone\na\nb\nc\nd\naPlain bold and italic\na longer piece of text 
+look 0000 15.00 1f497d - - right - Noto Sans Head
+> color C00000
+at m24 23 0 173.78 389.71 1.00 13.57
+from m0 0 0 530.94 84.00 13.06 22.47
+on 0 25 530.94 84.00 13.06 22.47 72.00 389.71 101.78 14.98 188.47 235.65 21.48 15.28
+says a\n\nstone \n\n\n\n\n\n\n\n\n\n\nsix\nseven\neight\nnine\nten\nBetween, a stone\na\nb\nc\nd\naPlain bold and italic\na longer piece of text 
+look 0000 15.00 c00000 - - right - Noto Sans Head
+> insert été
+at m0 5 0 86.89 72.00 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 0 25
++mété
+> paste
+= nothing
+at m0 5 0 86.89 72.00 1.00 13.57
+> html 2
+at m5 0 0 72.00 122.94 1.00 13.57
+text 1 0
++ma
++mb
++mc
++md
++m
+> delete forward word
+at m5 0 0 72.00 122.94 1.00 13.57
+> insert two\nlines
+at m6 5 0 93.77 143.92 1.00 13.57
+text 5 1
++mtwo
++mlines
+> press extend 0 282.3 757.37 1
+at m6 5 0 93.77 143.92 1.00 13.57
+> enter
+at m7 0 0 72.00 164.90 1.00 13.57
+text 7 0
++m
+> go move paragraph forward
+at m7 0 0 72.00 164.90 1.00 13.57
+> tab forward
+at m7 1 0 108.00 164.90 1.00 13.57
+text 7 1
++m\t
+> tab forward
+at m7 2 0 144.00 164.90 1.00 13.57
+text 7 1
++m\t\t
+> press move 0 563.3 3.37 1
+at m0 5 0 86.89 72.00 1.00 13.57
+> insert two\nlines
+at m1 5 0 93.77 92.98 1.00 13.57
+text 0 1
++mététwo
++mlines
+> cut
+= nothing
+at m1 5 0 93.77 92.98 1.00 13.57
+> go move up
+at m0 6 0 90.50 72.00 1.00 13.57
+> enter
+at m1 0 0 72.00 92.98 1.00 13.57
+text 0 1
++métét
++mwo
+> go extend document back
+at m0 0 0 72.00 72.00 1.00 13.57
+from m1 0 0 72.00 72.00 22.50 14.98
+on 0 1 72.00 72.00 22.50 14.98 72.00 72.00 22.50 14.98 72.00 72.00 22.50 14.98
+says étét\n
+> bold
+at m0 0 0 72.00 72.00 1.00 13.57
+from m1 0 0 72.00 72.00 24.50 14.98
+on 0 1 72.00 72.00 24.50 14.98 72.00 72.00 24.50 14.98 72.00 72.00 24.50 14.98
+says étét\n
+look 1000 10.00 - - - left - Noto Sans Normal
+> press move 0 469.3 568.37 1
+at m9 2 0 144.00 206.86 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+> go extend word forward
+at m9 2 0 144.00 206.86 1.00 13.57
+> press move 0 218.3 763.37 1
+at m9 2 0 144.00 206.86 1.00 13.57
+> go move up
+at m8 5 0 93.77 185.88 1.00 13.57
+> press extend 0 402.3 374.37 1
+at m9 2 0 144.00 206.86 1.00 13.57
+from m8 5 0 93.77 185.88 4.00 14.98
+on 0 2 93.77 185.88 4.00 14.98 72.00 206.86 72.00 14.98 82.88 196.37 38.00 14.98
+says \n\t\t
+> insert a
+at m8 6 0 99.38 185.88 1.00 13.57
+text 8 2
++mlinesa
+> insert x.y
+at m8 9 0 112.44 185.88 1.00 13.57
+text 8 1
++mlinesax.y
+> copy
+= nothing
+at m8 9 0 112.44 185.88 1.00 13.57
+> delete back word
+at m8 0 0 72.00 185.88 1.00 13.57
+text 8 1
++m
+> insert b
+at m8 1 0 78.15 185.88 1.00 13.57
+text 8 1
++mb
+> go move up
+at m7 1 0 75.61 164.90 1.00 13.57
+> paste
+= nothing
+at m7 1 0 75.61 164.90 1.00 13.57
+> go move word back
+at m7 0 0 72.00 164.90 1.00 13.57
+> edit deletecolumn
+! Put the caret in a table first.
+at m7 0 0 72.00 164.90 1.00 13.57
+> go extend up
+at m5 0 0 77.40 149.92 1.00 13.57
+from m7 0 0 77.40 149.92 8.80 14.98
+on 0 2 77.40 149.92 8.80 14.98 125.40 149.92 10.15 14.98 101.40 149.92 9.48 14.98
+says c\nd\n
+table 1 0 1 2 2
+> delete back word
+at m5 0 0 77.40 149.92 1.00 13.57
+text 5 2
++m
++m
+> go extend document back
+at m0 0 0 72.00 72.00 1.00 13.57
+from m5 0 0 72.00 72.00 24.50 14.98
+on 0 5 72.00 72.00 24.50 14.98 125.40 134.94 10.15 14.98 83.76 109.76 17.59 14.98
+says étét\nwo\nlines\na\nb\n
+table none
+> press move 0 346.3 187.37 1
+at m8 1 0 78.15 185.88 1.00 13.57
+> style Head
+at m8 1 0 81.49 191.88 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+> align left
+at m8 1 0 81.49 191.88 1.00 20.36
+> indent more
+at m8 1 0 117.49 191.88 1.00 20.36
+> go move document back
+at m0 0 0 72.00 72.00 1.00 13.57
+look 1000 10.00 - - - left - Noto Sans Normal
+> list number
+at m0 0 0 99.00 72.00 1.00 13.57
+look 1000 10.00 - - - left number Noto Sans List Paragraph
+> style Head
+at m0 0 0 99.00 84.00 1.00 20.36
+look 1000 15.00 1f497d - - left number Noto Sans Head
+> cut
+= nothing
+at m0 0 0 99.00 84.00 1.00 20.36
+> press extend 0 436.3 32.37 3
+at m0 6 0 129.75 84.00 1.00 20.36
+from m0 0 0 99.00 84.00 30.75 22.47
+on 0 1 99.00 84.00 30.75 22.47 99.00 84.00 30.75 22.47 99.00 84.00 30.75 22.47
+says étét
+> enter
+at m1 0 0 99.00 96.00 1.00 4.00
+text 0 1
++m
++m
+> press move 0 547.3 495.37 1
+at m9 1 0 117.49 197.90 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+> comments
+= | 0
+at m9 1 0 117.49 197.90 1.00 20.36
+> insert two\nlines
+at m10 5 0 93.77 223.37 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 9 1
++mbtwo
++mlines
+> undo
+= true
+at m9 1 0 117.49 197.90 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+is undo true redo true edited true tracking false shown false changes 0 comments 0 pages 1
+text 9 2
++mb
+> changes
+at m9 1 0 117.49 197.90 1.00 20.36
+> press move 0 497.3 427.37 3
+at m9 1 0 117.49 197.90 1.00 20.36
+from m9 0 0 108.00 197.90 9.49 22.47
+on 0 1 108.00 197.90 9.49 22.47 108.00 197.90 9.49 22.47 108.00 197.90 9.49 22.47
+says b
+> copy
+= b
+at m9 1 0 117.49 197.90 1.00 20.36
+from m9 0 0 108.00 197.90 9.49 22.47
+on 0 1 108.00 197.90 9.49 22.47 108.00 197.90 9.49 22.47 108.00 197.90 9.49 22.47
+says b
+> insert a
+at m9 1 0 117.06 197.90 1.00 20.36
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 1
+text 9 1
++ma
+> go move word forward
+at m9 1 0 117.06 197.90 1.00 20.36
+> press move 0 376.3 702.37 1
+at m9 1 0 117.06 197.90 1.00 20.36
+> insert b
+at m9 2 0 126.55 197.90 1.00 20.36
+text 9 1
++mab
+> indent more
+at m9 2 0 162.55 197.90 1.00 20.36
+> settle accept
+! There are no matching tracked changes.
+at m9 2 0 162.55 197.90 1.00 20.36
+> delete back word
+at m9 0 0 144.00 197.90 1.00 20.36
+text 9 1
++m
+> undo
+= true
+at m9 2 0 162.55 197.90 1.00 20.36
+is undo true redo true edited true tracking false shown false changes 0 comments 0 pages 1
+text 9 1
++mab
+> delete back char
+at m9 1 0 153.06 197.90 1.00 20.36
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 1
+text 9 1
++ma
+> find a
+= 2 next - | 2 77.40 140.96 5.61 14.98 144.00 197.90 9.06 22.47 110.70 169.43 7.34 18.72
+at m9 1 0 153.06 197.90 1.00 20.36
+> press move 0 566.3 131.37 1
+at m3 5 0 93.77 119.98 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+> go move word back
+at m3 0 0 72.00 119.98 1.00 13.57
+> pagebreak
+at m4 0 1 72.00 72.00 1.00 13.57
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 2
+text 3 0
++m
+> go extend word forward
+at m4 5 1 93.77 72.00 1.00 13.57
+from m4 0 1 72.00 72.00 21.77 14.98
+on 1 1 72.00 72.00 21.77 14.98 72.00 72.00 21.77 14.98 72.00 72.00 21.77 14.98
+says lines
+> enter
+at m5 0 1 72.00 92.98 1.00 13.57
+text 4 1
++m
++m
+> indent more
+at m5 0 1 108.00 92.98 1.00 13.57
+> press move 1 45.3 560.37 1
+at m11 0 1 144.00 170.90 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+> style Tight
+at m11 0 1 144.00 164.90 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Tight
+> undo
+= true
+at m11 0 1 144.00 170.90 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+is undo true redo true edited true tracking false shown false changes 0 comments 0 pages 2
+> bold
+at m11 0 1 144.00 170.90 1.00 20.36
+look 0000 15.00 1f497d - - left - Noto Sans Head
+> go move line back
+at m11 0 1 144.00 170.90 1.00 20.36
+look 1000 15.00 1f497d - - left - Noto Sans Head
+> size 14
+at m11 0 1 144.00 170.90 1.00 20.36
+look 1000 14.00 1f497d - - left - Noto Sans Head
+> go extend down
+at m11 1 1 153.06 170.90 1.00 20.36
+from m11 0 1 144.00 170.90 9.06 22.47
+on 1 1 144.00 170.90 9.06 22.47 144.00 170.90 9.06 22.47 144.00 170.90 9.06 22.47
+says a
+look 1000 15.00 1f497d - - left - Noto Sans Head
+> insert a longer piece of text 
+at m11 23 1 306.59 170.90 1.00 20.36
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 2
+text 11 1
++ma longer piece of text 
+> align right
+at m11 23 1 543.90 170.90 1.00 20.36
+look 1000 15.00 1f497d - - right - Noto Sans Head
+> press move 1 106.3 267.37 1
+at m11 0 1 381.31 170.90 1.00 20.36
+> go move down
+at m11 23 1 543.90 170.90 1.00 20.36
+> insert a
+at m11 24 1 540.00 170.90 1.00 20.36
+text 11 1
++ma longer piece of text a
+> edit rowbelow
+! Put the caret in a table first.
+at m11 24 1 540.00 170.90 1.00 20.36
+> insert a
+at m11 25 1 540.00 170.90 1.00 20.36
+text 11 1
++ma longer piece of text aa
+> enter
+at m12 0 1 72.00 196.37 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+text 12 0
++m
+> save
+= same true pages 2
+at m12 0 1 72.00 196.37 1.00 13.57
+> insert b
+at m12 1 1 78.15 196.37 1.00 13.57
+text 12 1
++mb
+> press move 0 225.3 227.37 2
+at m3 1 0 72.00 119.98 1.00 13.57
+from m3 0 0 72.00 119.98 1.00 13.57
+says 
+look 0000 - - - - left - - Normal
+> insert été
+at m3 5 0 86.89 119.98 1.00 13.57
+look 0000 10.00 - - - left - Noto Sans Normal
+is undo true redo false edited true tracking false shown false changes 0 comments 0 pages 1
+text 3 1
++mété
+> save
+= same true pages 1
+at m3 5 0 86.89 119.98 1.00 13.57

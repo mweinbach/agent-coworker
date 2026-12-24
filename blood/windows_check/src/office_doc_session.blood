@@ -1,4 +1,39 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_session`, so that they are compiled.
-fn check_doc_session() {}
+fn check_doc_session() {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    provide { drawing_fonts.FontFiles.Nothing } {
+        check_session(mut fonts) catch {
+            doc_session.Error { .. } => return
+            doc_edit.Error { .. } => return
+        }
+    }
+}
+
+priv fn check_session(mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } fails { doc_session.Error, doc_edit.Error } {
+    let made = doc_edit.create(doc_edit.NewDocument { markdown: .Some("# Title\n\ntext") }, doc_edit.EditOptions { author: "a", date: "" })?
+    let s = doc_session.Session.open(made.bytes, doc_session.OpenOptions { author: "a", origin: 1 })?
+    s.press(mut fonts, doc_session.Press { page: 0, x: 80.0, y: 80.0 })
+    s.go(mut fonts, .Line(.Forward), .SelectionEnd)
+    s.toggle(.Bold)?
+    s.insert("b")?
+    s.enter_key()?
+    s.delete(.Back, .Word)?
+    s.insert_table(2, 2)?
+    s.edit_table(.RowBelow)?
+    s.tab(.Forward)?
+    s.select_all()
+    if s.cut()? is .Some(clip) {
+        let _ = s.paste(clip)?
+    }
+    let _ = s.look()
+    let _ = s.replace_all("a", "b")?
+    s.settle_changes(.Accept, [])?
+    while s.work_on_pages(mut fonts, 50_000) {}
+    let _ = s.page(mut fonts, 0)
+    let _ = s.selection_on(mut fonts, 0)
+    let _ = s.comments()
+    let _ = s.undo()
+    let _ = s.save(mut fonts)?
+}

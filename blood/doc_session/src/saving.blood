@@ -1,0 +1,33 @@
+/// Writes the document to a file.
+namespace doc_session
+
+/// The file with the document as it is now. It can be read again for sure, so it may take the place of another one.
+///
+/// This takes as long as reading the file does, and the document can be edited on right after it. [[Session.revision]] from
+/// before it is what [[Session.mark_saved]] wants.
+///
+/// A new table of contents gets its entries with the numbers of their pages. For that all pages are laid out.
+pub fn Session.save(mut s: Session, mut fonts: drawing_text.TextFonts) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let before = s.doc.editor.version()
+    let done = try s.doc.editor.finish_with() { d => documents.page_numbers(mut fonts, d, office_files.Progress.new()) }
+    let written: Result<Vec<u8>, Error> = if done is .Err(e) { .Err(Error { message: e.message.clone() }) } else { try write(mut s.doc.editor.docx) }
+    // The numbers are for the file. In the session they would be an edit that nobody made.
+    let _ = s.doc.editor.restore(before)
+    let bytes = written?
+    bytes
+}
+
+priv fn write(mut docx: doc_files.Docx) -> Vec<u8> fails { Error } {
+    let bytes = docx.save() catch { doc_files.Error { message } => fail Error { message } }
+    // A file that can't be read back must not replace a good one.
+    let _ = doc_files.Docx.open(bytes.clone()) catch { doc_files.Error { message } => fail Error { message } }
+    bytes
+}
+
+/// Fills the tables of contents from the headings, with the numbers of their pages.
+pub fn Session.update_contents(mut s: Session, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } fails { Error } {
+    s.change(.None) { t =>
+        let _ = t.run(.UpdateTableOfContents)?
+        t.doc.editor.finish_with() { d => documents.page_numbers(mut fonts, d, office_files.Progress.new()) } catch { doc_edit.Error { message } => fail Error { message } }
+    }?
+}

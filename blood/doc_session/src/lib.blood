@@ -1,5 +1,45 @@
 /// `doc_session`: a Word document that is open in the app, with its caret, selection, undo and pages.
 ///
+/// ```blood
+/// let s = Session.open(bytes, OpenOptions { author: "Ann", origin: 7 })?
+/// s.set_date("2026-01-31T09:30:00Z")
+/// s.insert("Hello")?
+/// s.go(mut fonts, .Line(.Back), .SelectionEnd)
+/// s.toggle(.Bold)?
+/// if s.page(mut fonts, 0) is .Some(page) { draw(page, s.selection_on(mut fonts, 0)) }
+/// while s.work_on_pages(mut fonts, 50_000) { if somebody_types() { break } }
+/// let bytes = s.save(mut fonts)?
+/// ```
+///
+/// A session knows nothing about the screen. The app tells it which keys and clicks happened, and draws the pages, the caret,
+/// and the selection. Offsets are bytes in the text of a paragraph, see [[doc_files.Para]]. An edit that fails changes nothing.
+///
+/// Edits need no fonts, and don't lay out anything. The first question about pages after them does that for what is around the
+/// edit, and [[Session.work_on_pages]] for the rest. Until that got there, [[Session.caret]] can be `.None`, such as after a large
+/// paste. Matches of a search belong to the text as it was: look for them again after an edit.
+///
+/// Every edit can be undone, by going back to a version of the document. A step is remembered with what it changed, so its memory
+/// is that of the edit: about 25 KB for a letter, 8 MB for all of 20,000 paragraphs. There are at most 300 steps, and at most
+/// 256 MB of them if more than 10 are left.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - There are no copies of the document and no threads. Pages are laid out when somebody asks, or a part at a time.
+/// - Undo steps are also bounded by their memory.
+/// - Footnotes and endnotes can be edited, copied and clicked like other text. In Rust, the caret in them stays in front.
+/// - The paragraphs with the line above the notes are left alone by "select all" and by moving to the start.
+/// - Text boxes are edited where they are. In Rust, a click puts the caret in front, and what is typed goes elsewhere.
+/// - Up and Down in headers and text boxes stay on the page of the caret. In Rust, they go to the header of the next page.
+/// - Tab in the last cell adds a row at the end, in one step, also if the cell is merged. The caret is never in a cell that is
+///   covered by another.
+/// - Matches of a search that would divide a character, such as a letter from its accent, are none.
+/// - The look of an empty paragraph has the strike and the highlight of its mark.
+/// - A click on the border of two lines goes to the one with text there, and not where rounding puts it.
+/// - Undoing the change to a newer file makes copies from before it known as this document's again. Copies know their document by
+///   the number that the app gives it ([[OpenOptions.origin]]).
+/// - A save fills in the tables of contents of the file only. The document stays as it is, and there is no step to undo.
 namespace doc_session
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }

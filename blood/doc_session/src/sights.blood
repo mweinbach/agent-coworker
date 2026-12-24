@@ -1,0 +1,254 @@
+/// The pages, and the lines on them.
+namespace doc_session
+
+/// Text that is laid out before a page is looked at, in bytes more or less. This takes a few milliseconds.
+priv const SOON: u64 = 50_000
+
+/// Pages whose lines are kept.
+priv const MOST_SIGHTS: u64 = 6
+
+/// Pages that are looked through for a header.
+priv const MOST_LOOKS: u64 = 60
+
+/// What is needed of a page to find places on it.
+struct Sight { page: u64, lines: Vec<doc_layout.TextLine>, boxes: Vec<doc_layout.PlacedBox> }
+
+/// A line on a page.
+struct Here { page: u64, line: doc_layout.TextLine }
+
+fn Session.options(s: Session) -> doc_layout.Options { doc_layout.Options { show_changes: s.show_changes, places: true } }
+
+/// Tells the pages about the last edits, and lays out what comes first after them.
+fn Session.freshen(mut s: Session, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    if !s.doc.is_behind { return }
+    s.doc.is_behind = false
+    s.doc.is_checked = false
+    let options = s.options()
+    s.doc.pages.update(mut fonts, mut s.doc.editor.docx, s.doc.reading.content, options)
+    let _ = s.doc.pages.go_on(mut fonts, s.doc.editor.docx, s.doc.reading.content, SOON)
+    s.note_layout()
+}
+
+fn Session.note_layout(mut s: Session) {
+    s.layout += 1
+    s.sights = []
+}
+
+/// Lays out some of the pages that aren't as they should be, and says whether there is more to do. An app calls this while
+/// nobody types. `amount` is in bytes of text, more or less: 50,000 take a few milliseconds.
+///
+/// All other calls are fine in the meantime. The pages around the last edit are always right, and others may stay as they
+/// were, or be missing at the end of a document that was just opened.
+pub fn Session.work_on_pages(mut s: Session, mut fonts: drawing_text.TextFonts, amount: u64) -> bool needs { drawing_fonts.FontFiles } {
+    if s.doc.is_behind {
+        s.freshen(mut fonts)
+        return s.has_page_work()
+    }
+    if !s.doc.pages.is_complete() {
+        let _ = s.doc.pages.go_on(mut fonts, s.doc.editor.docx, s.doc.reading.content, amount)
+        s.note_layout()
+        return true
+    }
+    // What can't be drawn.
+    if !s.doc.is_checked { s.doc.is_checked = s.doc.pages.check(mut fonts, s.doc.editor.docx, s.doc.reading.content, 1 + amount / SOON) }
+    s.has_page_work()
+}
+
+/// Whether [[Session.work_on_pages]] has something to do.
+pub fn Session.has_page_work(s: Session) -> bool { s.doc.is_behind || !s.doc.is_checked || !s.doc.pages.is_complete() }
+
+/// Lays out all pages.
+pub fn Session.finish_pages(mut s: Session, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    if s.doc.pages.is_complete() { return }
+    s.doc.pages.finish(mut fonts, s.doc.editor.docx, s.doc.reading.content)
+    s.note_layout()
+}
+
+/// The pages as they are now, for their number, their sizes and what can't be drawn.
+pub fn Session.pages(mut s: Session, mut fonts: drawing_text.TextFonts) -> view doc_layout.Pages needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    s.doc.pages
+}
+
+/// Another number whenever pages can look different than before.
+pub fn Session.layout_version(s: Session) -> u64 { if s.doc.is_behind { s.layout + 1 } else { s.layout } }
+
+/// A page to draw. None for one that isn't there, or not yet.
+pub fn Session.page(mut s: Session, mut fonts: drawing_text.TextFonts, index: u64) -> Option<view doc_layout.PlacedPage> from { s } needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    s.doc.pages.page(mut fonts, s.doc.editor.docx, s.doc.reading.content, index)
+}
+
+/// The pictures that the last page from [[Session.page]] names.
+pub fn Session.pictures(s: Session) -> view drawing.Pictures { s.doc.pages.pictures() }
+
+/// Looks at a page. It has to be given back with [[Session.keep]].
+fn Session.look_at(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64) -> Option<Sight> needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    for i in 0..s.sights.len() { if s.sights[i].page == page { return s.sights.try_remove(i) } }
+    let placed = s.doc.pages.page(mut fonts, s.doc.editor.docx, s.doc.reading.content, page)?
+    .Some(Sight { page, lines: placed.lines.clone(), boxes: placed.boxes.clone() })
+}
+
+fn Session.keep(mut s: Session, move sight: Sight) {
+    if s.sights.len() >= MOST_SIGHTS { let _ = s.sights.try_remove(0) }
+    s.sights.push(move sight)
+}
+
+/// The lines of a paragraph on one page.
+fn Session.lines_on(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64, id: str) -> Vec<Here> needs { drawing_fonts.FontFiles } {
+    let out: Vec<Here> = []
+    let .Some(sight) = s.look_at(mut fonts, page) else { return out }
+    for line in sight.lines { if line.block == id { out.push(Here { page, line: line.clone() }) } }
+    s.keep(move sight)
+    out
+}
+
+/// The first and last page that a paragraph of the body can be on, and its row and how many there are when it is in a table.
+@derive(Copy)
+priv struct Span { first: u64, last: u64, row: u64, rows: u64 }
+
+priv fn Session.span_of(s: Session, id: str) -> Option<Span> {
+    let d: view doc_files.Docx = s.doc.editor.docx
+    let at = d.find_paragraph(id)?
+    let x: view office_files.Xml = d.package.trees[at.tree]
+    // A text box is on the page of the paragraph that it belongs to.
+    let outer = at.node
+    let above = x.parent(at.node)
+    while above is .Some(node) {
+        if x.is(node, "p") { outer = node }
+        above = x.parent(node)
+    }
+    let route = s.route_in(.Body, doc_files.At { tree: at.tree, node: outer })?
+    let (first, last) = s.doc.pages.span(route.block)?
+    let .Some(table) = s.doc.reading.content.blocks[route.block].table() else { return .Some(Span { first, last, row: 0, rows: 0 }) }
+    .Some(Span { first, last, row: route.steps[0].row, rows: table.rows.len() })
+}
+
+/// The lines of a paragraph around an offset: those on the page with it, and on the next ones if it is at the edge between them.
+fn Session.lines_near(mut s: Session, mut fonts: drawing_text.TextFonts, spot: Spot) -> Vec<Here> needs { drawing_fonts.FontFiles } {
+    s.freshen(mut fonts)
+    let d: view doc_files.Docx = s.doc.editor.docx
+    let kind = ground_of(d, s.story.kind)
+    if kind is .Part(tree) { return s.lines_in_part(mut fonts, tree, spot.block) }
+    let page = s.page
+    if kind == .Body {
+        let .Some(span) = s.span_of(spot.block) else { return [] }
+        if span.last - span.first <= 1 {
+            let out: Vec<Here> = []
+            for p in span.first..=span.last { for here in move s.lines_on(mut fonts, p, spot.block) { out.push(move here) } }
+            return out
+        }
+        // A long table has many paragraphs, each on few of its pages, and headings on all of them.
+        if span.rows > 0 {
+            let found: Option<u64> = .None
+            if page >= span.first && page <= span.last && s.doc.pages.shows(s.doc.reading.content, page, spot.block) { found = .Some(page) }
+            if found is .None { found = s.page_in_table(span, spot.block) }
+            return if found is .Some(there) { s.lines_from(mut fonts, there, spot) } else { [] }
+        }
+        // A long paragraph goes on from page to page.
+        let (low, high) = (span.first, span.last)
+        while low < high {
+            let middle = (low + high) / 2
+            let lines = s.lines_on(mut fonts, middle, spot.block)
+            if lines.is_empty() || lines[lines.len() - 1].line.end >= spot.offset { high = middle } else { low = middle + 1 }
+        }
+        return s.lines_from(mut fonts, low, spot)
+    }
+    // Notes are mostly on the page that was looked at last.
+    for p in [page, page + 1, if page > 0 { page - 1 } else { 0 }] {
+        let lines = s.lines_on(mut fonts, p, spot.block)
+        if !lines.is_empty() { return s.lines_from(mut fonts, p, spot) }
+    }
+    let starts = s.doc.pages.starts(s.doc.reading.content)
+    if starts.get_cloned(spot.block) is .Some(p) { s.lines_from(mut fonts, p, spot) } else { [] }
+}
+
+/// The lines on a page, with those before or after it that belong to the offset too.
+priv fn Session.lines_from(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64, spot: Spot) -> Vec<Here> needs { drawing_fonts.FontFiles } {
+    let lines = s.lines_on(mut fonts, page, spot.block)
+    let first = page
+    while !lines.is_empty() && first > 0 && lines[0].line.start > 0 && spot.offset <= lines[0].line.start {
+        first -= 1
+        let before = s.lines_on(mut fonts, first, spot.block)
+        if before.is_empty() { break }
+        before.append_move(move lines)
+        lines = move before
+    }
+    let last = page
+    while !lines.is_empty() && !lines[lines.len() - 1].line.is_last && spot.offset >= lines[lines.len() - 1].line.end {
+        last += 1
+        let after = s.lines_on(mut fonts, last, spot.block)
+        if after.is_empty() { break }
+        lines.append_move(move after)
+    }
+    lines
+}
+
+/// A header is on many pages, so the one that was last clicked decides. That one can be gone, or have another header now.
+priv fn Session.lines_in_part(mut s: Session, mut fonts: drawing_text.TextFonts, tree: u64, id: str) -> Vec<Here> needs { drawing_fonts.FontFiles } {
+    let own = s.lines_on(mut fonts, s.page, id)
+    if !own.is_empty() { return own }
+    for page in s.pages_with_part(tree) {
+        let lines = s.lines_on(mut fonts, page, id)
+        if !lines.is_empty() { return lines }
+    }
+    []
+}
+
+/// Pages that can have a header or footer: the first ones of every section that names it.
+priv fn Session.pages_with_part(s: Session, tree: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let d: view doc_files.Docx = s.doc.editor.docx
+    let part = d.part_of(tree)
+    let blocks: view Vec<doc_files.Block> = s.doc.reading.content.blocks
+    let ends: Vec<u64> = []
+    for i in 0..blocks.len() { if blocks[i].para() is .Some(p) { if p.section is .Some(_) { ends.push(i) } } }
+    let sections = d.sections()
+    for i in 0..sections.len() {
+        let has_it = false
+        for which in [doc_files.Which.Default, .First, .Even] {
+            has_it = has_it || sections[i].headers.get(which) == .Some("$part") || sections[i].footers.get(which) == .Some("$part")
+        }
+        if !has_it { continue }
+        let first = if i == 0 || i > ends.len() { 0 } else { (s.doc.pages.span(ends[i - 1]) ?? (0, 0)).1 }
+        for page in first..std.num.min(first + 4, s.doc.pages.len()) { if !out.contains(page) && out.len() < MOST_LOOKS { out.push(page) } }
+    }
+    out
+}
+
+/// The first page with a paragraph of a table that goes over many. It is near to where it would be if all rows were as high.
+priv fn Session.page_in_table(s: Session, span: Span, id: str) -> Option<u64> {
+    let content: view doc_files.Content = s.doc.reading.content
+    let (first, last) = (span.first, span.last)
+    let guess = first + (last - first) * span.row / span.rows
+    for away in 0..=last - first {
+        for p in [guess + away, if guess >= first + away { guess - away } else { last + 1 }] {
+            if p > last || !s.doc.pages.shows(content, p, id) { continue }
+            let there = p
+            while there > first && s.doc.pages.shows(content, there - 1, id) { there -= 1 }
+            return .Some(there)
+        }
+    }
+    .None
+}
+
+/// The line that a spot is on.
+fn Session.line_of(mut s: Session, mut fonts: drawing_text.TextFonts, spot: Spot, is_upstream: bool) -> Option<Here> needs { drawing_fonts.FontFiles } {
+    let lines = s.lines_near(mut fonts, spot)
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    let last_before: Option<u64> = .None
+    for i in 0..lines.len() {
+        let l: view doc_layout.TextLine = lines[i].line
+        if l.start > spot.offset { continue }
+        last_before = .Some(i)
+        if spot.offset > l.end { continue }
+        if first is .None { first = .Some(i) } else if second is .None { second = .Some(i) }
+    }
+    let at = first ?? last_before?
+    // The end of one line is also the start of the next.
+    if first is .Some(a) { if second is .Some(b) { if !is_upstream && lines[a].line.end == spot.offset { at = b } } }
+    lines.try_remove(at)
+}

@@ -1,0 +1,459 @@
+/// The text that the caret is in, and where the paragraphs in it are.
+///
+/// A paragraph is found by the way to it from the outside: which block, and in a table which row, cell and block in the cell.
+/// Such a [[Route]] is made from the elements around the paragraph in the file, and so without going through the document.
+namespace doc_session
+
+/// Texts that a caret can't leave by itself.
+@derive(Copy, Eq)
+enum StoryKind {
+    Body
+    Footnotes
+    Endnotes
+    /// A header, a footer, or another part, by its tree.
+    Part(u64)
+    /// The text of a text box, by its element.
+    Box(doc_files.At)
+}
+
+struct Story {
+    kind: StoryKind
+    /// The blocks of a part or a text box. Those of the others are in the [[doc_files.Reading]].
+    own: Vec<doc_files.Block>
+    /// For the nodes of the body, one more than the place of the block that they once were.
+    places: Vec<u32>
+    /// How many blocks there were then.
+    count: u64
+}
+
+/// How far a block can be from where it was before all are looked up again.
+priv const MAX_DRIFT: u64 = 48
+
+@derive(Copy, Eq)
+struct Step { row: u64, cell: u64, block: u64 }
+
+/// The way to a block.
+@derive(Eq)
+struct Route {
+    /// The note that it is in.
+    note: u64
+    block: u64
+    /// For every table around it, from the outside.
+    steps: Vec<Step>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Back, Forward }
+
+fn Story.new() -> Story { Story { kind: .Body, own: [], places: [], count: 0 } }
+
+/// Which of two places comes first in reading order.
+fn Route.cmp(a: Route, b: Route) -> Ordering {
+    let first = a.note.cmp(b.note)
+    if first != .Equal { return first }
+    first = a.block.cmp(b.block)
+    if first != .Equal { return first }
+    for i in 0..std.num.min(a.steps.len(), b.steps.len()) {
+        first = a.steps[i].row.cmp(b.steps[i].row)
+        if first == .Equal { first = a.steps[i].cell.cmp(b.steps[i].cell) }
+        if first == .Equal { first = a.steps[i].block.cmp(b.steps[i].block) }
+        if first != .Equal { return first }
+    }
+    a.steps.len().cmp(b.steps.len())
+}
+
+fn is_before(a: Route, b: Route) -> bool { a.cmp(b) == .Less }
+
+/// The text that an element is in.
+fn story_of(d: doc_files.Docx, at: doc_files.At) -> StoryKind {
+    let x: view office_files.Xml = d.package.trees[at.tree]
+    let above = x.parent(at.node)
+    while above is .Some(node) {
+        if x.is(node, "txbxContent") { return .Box(doc_files.At { tree: at.tree, node }) }
+        above = x.parent(node)
+    }
+    if at.tree == d.main { return .Body }
+    match x.tag(x.root()) {
+        "footnotes" => .Footnotes
+        "endnotes" => .Endnotes
+        _ => .Part(at.tree)
+    }
+}
+
+/// The text around a text box. The same for a text that isn't in one.
+fn ground_of(d: doc_files.Docx, kind: StoryKind) -> StoryKind {
+    let here = kind
+    while here is .Box(at) { here = story_of(d, at) }
+    here
+}
+
+fn Session.story_tree(s: Session) -> u64 {
+    match s.story.kind {
+        .Part(tree) => tree
+        .Box(at) => at.tree
+        .Body => s.doc.editor.docx.main
+        .Footnotes => tree_with(s.doc.editor.docx, "footnotes")
+        .Endnotes => tree_with(s.doc.editor.docx, "endnotes")
+    }
+}
+
+/// The tree whose root is this.
+fn tree_with(d: doc_files.Docx, tag: str) -> u64 {
+    for tree in d.trees() { if d.package.trees[tree].is(d.package.trees[tree].root(), tag) { return tree } }
+    d.main
+}
+
+/// Goes into a text.
+fn Session.enter(mut s: Session, kind: StoryKind) {
+    if s.story.kind == kind { return }
+    s.story.kind = kind
+    s.read_story()
+}
+
+fn Session.read_story(mut s: Session) {
+    let d: view doc_files.Docx = s.doc.editor.docx
+    s.story.own = match s.story.kind {
+        .Part(tree) => if d.trees().contains(tree) { d.part_blocks(tree) } else { [] }
+        .Box(at) => if d.trees().contains(at.tree) && d.package.trees[at.tree].is_attached(at.node) { d.blocks_in(at.tree, at.node) } else { [] }
+        _ => []
+    }
+    let count = s.doc.reading.content.blocks.len()
+    let drift = if count > s.story.count { count - s.story.count } else { s.story.count - count }
+    if s.story.places.is_empty() || drift > MAX_DRIFT / 2 { s.note_places() }
+}
+
+/// Notes where the blocks of the body are.
+fn Session.note_places(mut s: Session) {
+    let count = s.doc.editor.docx.package.trees[s.doc.editor.docx.main].node_count()
+    let places: Vec<u32> = Vec.filled(count, 0)
+    let blocks: view Vec<doc_files.Block> = s.doc.reading.content.blocks
+    for i in 0..blocks.len() {
+        places[blocks[i].node().index()] = i.to_u32() + 1
+        if blocks[i].table() is .Some(table) { for row in 0..table.rows.len() { places[table.rows[row].node.index()] = row.to_u32() + 1 } }
+    }
+    s.story.count = blocks.len()
+    s.story.places = move places
+}
+
+/// How many separate texts the story has: one for each note.
+fn Session.unit_count(s: Session, kind: StoryKind) -> u64 {
+    match kind {
+        .Footnotes => s.doc.reading.content.footnotes.list.len()
+        .Endnotes => s.doc.reading.content.endnotes.list.len()
+        _ => 1
+    }
+}
+
+/// The blocks of one of these texts.
+fn Session.unit(s: Session, kind: StoryKind, note: u64) -> view Vec<doc_files.Block> {
+    match kind {
+        .Footnotes => s.doc.reading.content.footnotes.list[note].blocks
+        .Endnotes => s.doc.reading.content.endnotes.list[note].blocks
+        .Body => s.doc.reading.content.blocks
+        _ => s.story.own
+    }
+}
+
+/// The blocks that are beside the one at the end of a route.
+fn Session.beside_route(s: Session, r: Route) -> view Vec<doc_files.Block> from { s } { blocks_along(s.unit(s.story.kind, r.note), r.block, r.steps) }
+
+priv fn blocks_along(blocks: Vec<doc_files.Block>, at: u64, steps: [Step]) -> view Vec<doc_files.Block> from { blocks } {
+    if steps.len == 0 { return blocks }
+    if blocks[at].table() is .Some(table) { return blocks_along(blocks_of(table, steps[0]), steps[0].block, steps[1..]) }
+    blocks
+}
+
+priv fn blocks_of(table: doc_files.Table, step: Step) -> view Vec<doc_files.Block> from { table } { blocks_in_row(table.rows[step.row], step.cell) }
+
+priv fn blocks_in_row(row: doc_files.Row, cell: u64) -> view Vec<doc_files.Block> from { row } { row.cells[cell].blocks }
+
+/// The place of the last block of a route among those beside it.
+fn Route.last(r: Route) -> u64 { if r.steps.is_empty() { r.block } else { r.steps[r.steps.len() - 1].block } }
+
+fn Session.block_at(s: Session, r: Route) -> view doc_files.Block from { s } { nth_block(s.beside_route(r), r.last()) }
+
+priv fn nth_block(blocks: Vec<doc_files.Block>, at: u64) -> view doc_files.Block from { blocks } { blocks[at] }
+
+/// The way to a paragraph or a table of the present story. None when it is in another one, or can't be reached by a caret.
+fn Session.route_to(s: Session, at: doc_files.At) -> Option<Route> { s.route_in(s.story.kind, at) }
+
+fn Session.route_in(s: Session, kind: StoryKind, at: doc_files.At) -> Option<Route> {
+    let d: view doc_files.Docx = s.doc.editor.docx
+    let x: view office_files.Xml = d.package.trees[at.tree]
+    // The tables, rows and cells around it, from the inside, and the note or the root.
+    let around: Vec<office_files.NodeId> = []
+    let top = at.node
+    let above = x.parent(at.node)
+    let root: Option<office_files.NodeId> = .None
+    while above is .Some(node) {
+        match x.tag(node) {
+            "tc" | "tr" => around.push(node)
+            "tbl" => {
+                around.push(node)
+                top = node
+            }
+            "body" | "txbxContent" | "footnote" | "endnote" => {
+                root = above
+                break
+            }
+            _ => root = above
+        }
+        above = x.parent(node)
+    }
+    let home = root?
+    let note: u64 = 0
+    let is_here = match kind {
+        .Body => at.tree == d.main && home == d.body()
+        .Part(tree) => at.tree == tree && !x.is(home, "txbxContent")
+        .Box(own) => own.tree == at.tree && own.node == home
+        .Footnotes | .Endnotes => {
+            let count = s.unit_count(kind)
+            while note < count && s.note_node(kind, note) != home { note += 1 }
+            note < count && x.is(home, if kind == .Footnotes { "footnote" } else { "endnote" })
+        }
+    }
+    if !is_here { return .None }
+    let first = if kind == .Body { s.place_in_body(x, top)? } else { place_among(s.unit(kind, note), top)? }
+    if around.len() % 3 != 0 { return .None }
+    let steps: Vec<Step> = []
+    let blocks: view Vec<doc_files.Block> = s.unit(kind, note)
+    if s.add_steps(x, blocks[first], around, at.node, mut steps) { .Some(Route { note, block: first, steps }) } else { .None }
+}
+
+/// Adds the way through a table to an element, by the tables, rows and cells around that, from the inside.
+priv fn Session.add_steps(s: Session, x: office_files.Xml, block: doc_files.Block, around: [office_files.NodeId], node: office_files.NodeId, mut steps: Vec<Step>) -> bool {
+    if around.len == 0 { return true }
+    let i = around.len - 3
+    let .Some(table) = block.table() else { return false }
+    let .Some(row) = s.near_place(x, around[i + 1], table.rows.len()) { at => table.rows[at].node == around[i + 1] } else { return false }
+    let .Some(cell) = place_of_cell(table.rows[row], around[i]) else { return false }
+    let blocks: view Vec<doc_files.Block> = table.rows[row].cells[cell].blocks
+    let .Some(place) = place_among(blocks, if i == 0 { node } else { around[i - 1] }) else { return false }
+    steps.push(Step { row, cell, block: place })
+    s.add_steps(x, blocks[place], around[0..i], node, mut steps)
+}
+
+fn Session.note_node(s: Session, kind: StoryKind, note: u64) -> office_files.NodeId {
+    if kind == .Footnotes { s.doc.reading.content.footnotes.list[note].node } else { s.doc.reading.content.endnotes.list[note].node }
+}
+
+fn place_among(blocks: Vec<doc_files.Block>, node: office_files.NodeId) -> Option<u64> {
+    for i in 0..blocks.len() { if blocks[i].node() == node { return .Some(i) } }
+    .None
+}
+
+fn place_of_cell(row: doc_files.Row, node: office_files.NodeId) -> Option<u64> {
+    for i in 0..row.cells.len() { if row.cells[i].node == node { return .Some(i) } }
+    .None
+}
+
+priv fn Session.place_in_body(s: Session, x: office_files.Xml, node: office_files.NodeId) -> Option<u64> {
+    let blocks: view Vec<doc_files.Block> = s.doc.reading.content.blocks
+    s.near_place(x, node, blocks.len()) { at => blocks[at].node() == node }
+}
+
+/// The place of a block of the body, or of a row of a table there. It is near to where it was when the places were noted, and
+/// new ones are near to others. `holds` says whether the element is at a place, of which there are `count`.
+priv fn Session.near_place(s: Session, x: office_files.Xml, node: office_files.NodeId, count: u64, holds: u64 -> bool) -> Option<u64> {
+    let known: Option<office_files.NodeId> = .Some(node)
+    let after: u64 = 0
+    while known is .Some(n) {
+        let place = if n.index() < s.story.places.len() { s.story.places[n.index()].to_u64() } else { 0 }
+        if place > 0 {
+            let guess = place - 1 + after
+            for away in 0..MAX_DRIFT {
+                if guess + away < count && holds(guess + away) { return .Some(guess + away) }
+                if away <= guess && guess - away < count && holds(guess - away) { return .Some(guess - away) }
+            }
+            break
+        }
+        after += 1
+        if after > MAX_DRIFT { break }
+        known = x.previous(n)
+    }
+    for i in 0..count { if holds(i) { return .Some(i) } }
+    .None
+}
+
+/// The way to a paragraph, by its name.
+fn Session.route_of(s: Session, id: str) -> Option<Route> { s.route_to(s.doc.editor.docx.find_paragraph(id)?) }
+
+fn Session.para_of(s: Session, id: str) -> Option<view doc_files.Para> {
+    let route = s.route_of(id)?
+    s.block_at(route).para()
+}
+
+fn Session.text_of(s: Session, id: str) -> view str {
+    if s.para_of(id) is .Some(p) { return p.text }
+    ""
+}
+
+/// Whether the story has any text at all.
+fn Session.has_story(s: Session) -> bool { s.edge_route(.Back) is .Some(_) }
+
+/// The first or last paragraph of the story.
+fn Session.edge_route(s: Session, side: Side) -> Option<Route> {
+    let count = s.unit_count(s.story.kind)
+    for i in 0..count {
+        let note = if side == .Back { i } else { count - 1 - i }
+        let blocks: view Vec<doc_files.Block> = s.unit(s.story.kind, note)
+        let route = Route { note, block: 0, steps: [] }
+        if add_edge(blocks, if side == .Back { 0 } else { blocks.len() }, side, mut route) { return .Some(route) }
+    }
+    .None
+}
+
+/// Goes to the next paragraph from an edge between these blocks on, forward from the first one or back from the last one.
+/// `side` is the one that it comes from: with [[Side.Back]] it looks for the first paragraph that begins at `edge` or later.
+priv fn add_edge(blocks: Vec<doc_files.Block>, edge: u64, side: Side, mut route: Route) -> bool {
+    let left = if side == .Back { blocks.len() - std.num.min(edge, blocks.len()) } else { std.num.min(edge, blocks.len()) }
+    for i in 0..left {
+        let at = if side == .Back { edge + i } else { edge - 1 - i }
+        route.set_last(at)
+        if blocks[at].para() is .Some(_) { return true }
+        let .Some(table) = blocks[at].table() else { continue }
+        if add_edge_in(table, 0, side, mut route) { return true }
+    }
+    false
+}
+
+priv fn Route.set_last(mut r: Route, at: u64) { if r.steps.is_empty() { r.block = at } else { r.steps[r.steps.len() - 1].block = at } }
+
+/// Goes to the first or last paragraph in a table, without `skipped` of its rows on that side.
+priv fn add_edge_in(table: doc_files.Table, skipped: u64, side: Side, mut route: Route) -> bool {
+    for i in skipped..table.rows.len() {
+        let row = if side == .Back { i } else { table.rows.len() - 1 - i }
+        if add_edge_in_row(table, row, 0, side, mut route) { return true }
+    }
+    false
+}
+
+priv fn add_edge_in_row(table: doc_files.Table, row: u64, skipped: u64, side: Side, mut route: Route) -> bool {
+    let cells: view Vec<doc_files.Cell> = table.rows[row].cells
+    for i in skipped..cells.len() {
+        let cell = if side == .Back { i } else { cells.len() - 1 - i }
+        route.steps.push(Step { row, cell, block: 0 })
+        if add_edge(cells[cell].blocks, if side == .Back { 0 } else { cells[cell].blocks.len() }, side, mut route) { return true }
+        let _ = route.steps.try_pop()
+    }
+    false
+}
+
+/// Goes to the first paragraph in a cell.
+fn add_edge_in_cell(cell: doc_files.Cell, step: Step, mut route: Route) -> bool {
+    route.steps.push(step)
+    add_edge(cell.blocks, 0, .Back, mut route)
+}
+
+/// The paragraph after or before a block.
+fn Session.next_route(s: Session, from: Route, side: Side) -> Option<Route> {
+    let route = from.clone()
+    // The side that the next one is looked at from.
+    let near = if side == .Forward { Side.Back } else { Side.Forward }
+    loop {
+        let blocks: view Vec<doc_files.Block> = s.beside_route(route)
+        let at = route.last()
+        if add_edge(blocks, if side == .Forward { at + 1 } else { at }, near, mut route) { return .Some(route) }
+        let popped: Option<Step> = route.steps.try_pop()
+        let .Some(step) = popped else { break }
+        // Now it leads to the table.
+        let .Some(table) = s.block_at(route).table() else { return .None }
+        let cells = table.rows[step.row].cells.len()
+        if add_edge_in_row(table, step.row, if side == .Forward { step.cell + 1 } else { cells - step.cell }, near, mut route) { return .Some(route) }
+        if add_edge_in(table, if side == .Forward { step.row + 1 } else { table.rows.len() - step.row }, near, mut route) { return .Some(route) }
+    }
+    let count = s.unit_count(s.story.kind)
+    let note = from.note
+    loop {
+        if side == .Forward { if note + 1 >= count { return .None } } else if note == 0 { return .None }
+        note = if side == .Forward { note + 1 } else { note - 1 }
+        let blocks: view Vec<doc_files.Block> = s.unit(s.story.kind, note)
+        let there = Route { note, block: 0, steps: [] }
+        if add_edge(blocks, if side == .Forward { 0 } else { blocks.len() }, near, mut there) { return .Some(there) }
+    }
+}
+
+/// The name of the paragraph at the end of a route, with an offset.
+fn Session.spot_at(s: Session, route: Option<Route>, offset: u64) -> Spot {
+    if route is .Some(r) { if s.block_at(r).para() is .Some(p) { return Spot { block: p.id.clone(), offset } } }
+    nowhere()
+}
+
+/// The end of the text of a paragraph.
+fn Session.end_at(s: Session, route: Option<Route>) -> Spot {
+    if route is .Some(r) { if s.block_at(r).para() is .Some(p) { return Spot { block: p.id.clone(), offset: p.text.len() } } }
+    nowhere()
+}
+
+/// Every paragraph of the story in reading order.
+fn Session.each_in_story(s: Session, visit: doc_files.Para -> ()) {
+    for i in 0..s.unit_count(s.story.kind) {
+        let blocks: view Vec<doc_files.Block> = s.unit(s.story.kind, i)
+        doc_layout.each_para(blocks.view_of(), visit)
+    }
+}
+
+/// The selection from its first place to its last.
+struct Selected { from: Spot, to: Spot, first: Option<Route>, last: Option<Route> }
+
+fn Session.range(s: Session) -> Selected {
+    let (a, b) = (s.route_of(s.anchor.block), s.route_of(s.focus.block))
+    let is_turned = if a is .Some(first) { if b is .Some(second) {
+        let order = first.cmp(second)
+        order == .Greater || order == .Equal && s.anchor.offset > s.focus.offset
+    } else { false } } else { false }
+    if is_turned { Selected { from: s.focus.clone(), to: s.anchor.clone(), first: b, last: a } }
+    else { Selected { from: s.anchor.clone(), to: s.focus.clone(), first: a, last: b } }
+}
+
+/// Part of a paragraph.
+struct Chosen { id: str, at: doc_files.At, part: doc_edit.Stretch }
+
+/// The selected part of each paragraph, with those of which nothing is selected. Without a selection, that of the caret.
+fn Session.selected(s: Session) -> Vec<Chosen> {
+    let out: Vec<Chosen> = []
+    let Selected { from, to, first, last } = s.range()
+    let .Some(start) = first else { return out }
+    let .Some(end) = last else { return out }
+    let tree = s.story_tree()
+    let here = start.clone()
+    loop {
+        let is_last = here == end
+        if s.block_at(here).para() is .Some(p) {
+            let part = doc_edit.Stretch { start: if out.is_empty() { from.offset } else { 0 }, end: if is_last { to.offset } else { p.text.len() } }
+            out.push(Chosen { id: p.id.clone(), at: doc_files.At { tree, node: p.node }, part })
+        }
+        if is_last { break }
+        let .Some(next) = s.next_route(here, .Forward) else { break }
+        here = move next
+    }
+    out
+}
+
+/// The selected text. Paragraphs are lines, and pictures are left out.
+pub fn Session.selected_text(s: Session) -> str {
+    let out = ""
+    let chosen = s.selected()
+    for i in 0..chosen.len() {
+        if i > 0 { out.push("\n") }
+        let text: view str = s.text_of(chosen[i].id)
+        let end = std.num.min(chosen[i].part.end, text.len())
+        let start = std.num.min(chosen[i].part.start, end)
+        push_without_objects(mut out, text[start..end])
+    }
+    out
+}
+
+fn push_without_objects(mut out: str, text: str) {
+    if !text.contains(doc_files.OBJECT) {
+        out.push(text)
+        return
+    }
+    for part in text.split(doc_files.OBJECT) { out.push(part) }
+}
+
+/// The text of the paragraph that the caret is in.
+pub fn Session.paragraph(s: Session) -> view str { s.text_of(s.focus.block) }
+
+/// Whether the paragraph with the caret runs from right to left.
+pub fn Session.is_right_to_left(s: Session) -> bool { if s.para_of(s.focus.block) is .Some(p) { p.props.bidi == .Some(true) } else { false } }

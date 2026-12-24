@@ -65,6 +65,22 @@ test "a web page is pasted with the styles of the document" {
     assert shown(saved(mut e)?) == "Before\n\nLast\n"
 }
 
+test "a paste that needs no new style leaves the formats as they are" {
+    let e = editor_of(sample("Top")?)?
+    let first = end_of(e)?
+    // The first link brings the style for links, and the first list the list.
+    let page = "<p>one <a href=\"https://example.com\">two</a></p><p>three</p>"
+    let next = e.paste_rich(first.at, first.offset, office_html.read(page))?
+    let version = e.docx.formats_version
+    next = e.paste_rich(next.at, next.offset, office_html.read(page))?
+    // Everything would have to be laid out again otherwise.
+    assert e.docx.formats_version == version
+    let _ = e.paste_rich(next.at, next.offset, office_html.read("<ul><li>a</li><li>b</li></ul>"))?
+    assert e.docx.formats_version != version
+    // The first item joins the text that is there.
+    assert shown(saved(mut e)?).ends_with("threea\n\n- b\n")
+}
+
 test "a few words join the paragraph and take its font" {
     let inner = "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Papyrus\"/><w:sz w:val=\"50\"/></w:rPr><w:t>one two</w:t></w:r></w:p>"
     let e = editor_of(with_body(sample("# x")?, inner)?)?

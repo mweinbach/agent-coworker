@@ -113,20 +113,32 @@ test "nothing in a damaged .docx stops the program" {
     }
 }
 
-test "nothing in a damaged .doc stops the program" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
-        let fonts = new_fonts()
-        let archive = office_files.Archive.open(office_fixtures.bytes("interop/doc_older/files.zip")?, .Document)?
-        let files: Vec<Vec<u8>> = [office_fixtures.bytes("made-by-textutil.doc")?]
-        for name in ["wild_3.doc", "early_2.doc", "wild_11.doc", "early_7.doc"] { files.push(archive.read(name)?) }
-        let done: u64 = 0
-        for round in 0u64..120u64 {
-            let bytes = files[round % files.len()].clone()
-            damage_bytes(mut bytes, mut Dice { state: round + 0x2545f491 })
-            done += run_through(mut fonts, bytes, "a.doc", round)?
-        }
-        assert done > 400
+/// How many steps work with the damaged files `from..to`. Three tests share them, because together they take most of the time
+/// that one test has.
+fn run_damaged_docs(from: u64, to: u64) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles, std.sys.Fs } fails { doc_edit.Error, std.json.Bad, office_files.Error, std.sys.IoError } {
+    let fonts = new_fonts()
+    let archive = office_files.Archive.open(office_fixtures.bytes("interop/doc_older/files.zip")?, .Document)?
+    let files: Vec<Vec<u8>> = [office_fixtures.bytes("made-by-textutil.doc")?]
+    for name in ["wild_3.doc", "early_2.doc", "wild_11.doc", "early_7.doc"] { files.push(archive.read(name)?) }
+    let done: u64 = 0
+    for round in from..to {
+        let bytes = files[round % files.len()].clone()
+        damage_bytes(mut bytes, mut Dice { state: round + 0x2545f491 })
+        done += run_through(mut fonts, bytes, "a.doc", round)?
     }
+    done
+}
+
+test "nothing in a damaged .doc stops the program, first part" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(0, 40)? > 133 }
+}
+
+test "nothing in a damaged .doc stops the program, second part" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(40, 80)? > 133 }
+}
+
+test "nothing in a damaged .doc stops the program, third part" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert run_damaged_docs(80, 120)? > 133 }
 }
 
 test "nothing in a damaged .rtf stops the program" {

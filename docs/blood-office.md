@@ -101,6 +101,7 @@ Each package lists its limits in its `lib.blood`. These matter most to a user:
 - **Word:** hyphenation, comments drawn in the margin, pages with only vertical text, and frames in cells. Controls that are bound to `customXml` change in the text only, with a note.
 - **Excel:** `CUBE*`, `RTD`, `WEBSERVICE`, `STOCKHISTORY`, `IMAGE` and `FIELDVALUE` keep their saved values. `FORECAST.ETS*` is close to Excel, but not the same. Undo isn't stopped by a protected sheet.
 - **PowerPoint:** SmartArt shows as a list after a change to its nodes, until PowerPoint opens the file.
+- **OpenDocument presentations:** sounds of transitions, animations and clicks, and the handout page, are left out. All slides get the size of the first one, and replies to comments become comments.
 - **Drawing:** charts in 3-D are flat, map charts stay as they are, and equations in Arabic go from left to right. JPEG 2000, JPEG XL, HEIC and AVIF aren't read.
 - **Passwords:** files locked with a certificate or a PGP key, and Word 2 and older, don't open.
 

@@ -1,0 +1,190 @@
+/// The members of an axis.
+namespace sheet_macros
+
+struct AxisWord { number: i32, own: str, name: str }
+
+/// The marks at an axis by their number in Excel.
+const TICKS: [AxisWord; 4] = [
+    AxisWord { number: 4, own: "cross", name: "cross" }, AxisWord { number: 2, own: "in", name: "in" }
+    AxisWord { number: 3, own: "out", name: "out" }, AxisWord { number: -4142, own: "none", name: "none" }
+]
+
+/// Where the labels of an axis are, with the names of the file and of the operation.
+const TICK_PLACES: [AxisWord; 4] = [
+    AxisWord { number: 4, own: "nextTo", name: "next_to" }, AxisWord { number: -4134, own: "low", name: "low" }
+    AxisWord { number: -4127, own: "high", name: "high" }, AxisWord { number: -4142, own: "none", name: "none" }
+]
+
+/// The number for a name of the file.
+fn number_of_word(list: [AxisWord], own: str, usual: i32) -> i32 {
+    for word in list { if word.own == own { return word.number } }
+    usual
+}
+
+/// The name of the operation for a number, or error 5.
+fn word_of_number(list: [AxisWord], number: i32) -> str fails { vba.Fault } {
+    for word in list { if word.number == number { return word.name.clone() } }
+    fail vba.Fault.new(5)
+}
+
+fn axis_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, file: ChartFile, axis: office_files.NodeId, name: str,
+) -> vba.Value fails { vba.Fault } {
+    let part: Option<ChartPartKind> = match name {
+        "axistitle" => .Some(.AxisTitle)
+        "ticklabels" => .Some(.TickLabels)
+        "majorgridlines" => .Some(.Gridlines)
+        "minorgridlines" => .Some(.MinorGridlines)
+        _ => .None
+    }
+    if part is .Some(kind) { return part_value(mut m, own.next(kind)) }
+    let x: view office_files.Xml = xml_in(m.app, file)
+    match name {
+        "hastitle" => .Bool(x.child(axis, "title").is_some())
+        "hasmajorgridlines" => .Bool(x.child(axis, "majorGridlines").is_some())
+        "hasminorgridlines" => .Bool(x.child(axis, "minorGridlines").is_some())
+        "type" => .Long(if own.axis.is_values { 2 } else { 1 })
+        "axisgroup" => .Long(if own.axis.is_second { 2 } else { 1 })
+        "minimumscale" | "maximumscale" | "majorunit" | "minorunit" => {
+            if scale_fact(x, axis, name) is .Some(known) { return .Double(known) }
+            let drawn = drawn_scale(mut m, ask, own)?
+            .Double(match name { "minimumscale" => drawn.min, "maximumscale" => drawn.max, "majorunit" => drawn.step, _ => drawn.step / 5.0 })
+        }
+        "minimumscaleisauto" | "maximumscaleisauto" | "majorunitisauto" | "minorunitisauto" => {
+            .Bool(scale_fact(x, axis, name[0..name.len() - 6].clone()).is_none())
+        }
+        "scaletype" => .Long(if scale_fact(x, axis, "logbase").is_some() { -4133 } else { -4132 })
+        "logbase" => .Double(scale_fact(x, axis, "logbase") ?? 10.0)
+        "reverseplotorder" => {
+            let order = ""
+            if x.child(axis, "scaling") is .Some(scaling) { order = x.val(scaling, "orientation") ?? "" }
+            .Bool(order == "maxMin")
+        }
+        "ticklabelposition" => .Long(number_of_word(TICK_PLACES, x.val(axis, "tickLblPos") ?? "", 4))
+        "majortickmark" => .Long(number_of_word(TICKS, x.val(axis, "majorTickMark") ?? "out", 3))
+        "minortickmark" => .Long(number_of_word(TICKS, x.val(axis, "minorTickMark") ?? "out", 3))
+        "crosses" | "crossesat" => {
+            // The other axis says where this one meets it.
+            let other = sheet_drawings.axis_of(x, plot_area(m.app, file)?, sheet_drawings.AxisChoice { is_values: !own.axis.is_values, is_second: own.axis.is_second })
+            let place: Option<f64> = .None
+            let word = ""
+            if other is .Some(id) {
+                place = val_number(x, id, "crossesAt")
+                word = x.val(id, "crosses") ?? ""
+            }
+            if name == "crossesat" { return .Double(place ?? 0.0) }
+            .Long(if place.is_some() { -4114 } else if word == "max" { 2 } else if word == "min" { 4 } else { AUTOMATIC })
+        }
+        "ticklabelspacing" | "tickmarkspacing" => .Long(long_from(val_number(x, axis, "tickLblSkip") ?? 1.0))
+        "ticklabelspacingisauto" => .Bool(val_number(x, axis, "tickLblSkip").is_none())
+        "categorytype" => .Long(if x.is(axis, "dateAx") { 3 } else { 2 })
+        "axisbetweencategories" => .Bool((x.val(axis, "crossBetween") ?? "") != "midCat")
+        "categorynames" => {
+            let none = vba.Args.new([])
+            chart_part_member(mut m, ask, series_part(own.chart, .Series, 1), "xvalues", mut none)?
+        }
+        "hasdisplayunitlabel" => .Bool(false)
+        "displayunit" => .Long(NONE)
+        "delete" => {
+            change_part(mut m, ask, own, truth_field("hidden", true))?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// What the file says about the scale of an axis.
+fn scale_fact(x: office_files.Xml, axis: office_files.NodeId, name: str) -> Option<f64> {
+    match name {
+        "majorunit" => val_number(x, axis, "majorUnit")
+        "minorunit" => val_number(x, axis, "minorUnit")
+        _ => val_number(x, x.child(axis, "scaling")?, match name { "minimumscale" => "min", "maximumscale" => "max", _ => "logBase" })
+    }
+}
+
+/// The limits and steps that an axis gets without the macro saying so.
+fn drawn_scale(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart) -> sheet_layout.AxisScale fails { vba.Fault } {
+    m.app.book.calculate()
+    let spot = spot_of_shape(mut m, ask, own.chart)?
+    let place = drawing_of(mut m, ask, own.chart)?
+    let drawing: view sheet_model.Drawing = drawing_in(m.app.book, place)
+    let .Chart(chart) = drawing.kind else { fail no_member() }
+    let formats = sheet_model.FormatCache.new()
+    let shown = sheet_layout.resolve_chart(chart.view(), m.app.book.editor.book, mut formats)
+    let values: u64 = 0
+    for plot in shown.plots { for series in plot.series { values += series.values.len() } }
+    vba.charge_steps(mut m, ask, STEPS_OF_CHART + values)?
+    let side: sheet_layout.AxisPlace = if !own.axis.is_values { .Categories } else if own.axis.is_second { .SecondValues } else { .Values }
+    let size = sheet_model.Size { width: spot.width, height: spot.height }
+    sheet_layout.chart_scale(shown, side, size) ?? fail vba.Fault.application("This axis has no numbers.")
+}
+
+/// Settings of an axis that macros can make, and that change nothing here.
+const UNSHOWN_OF_AXIS: [str; 8] = [
+    "categorytype", "baseunit", "baseunitisauto", "majorunitscale", "minorunitscale", "hasdisplayunitlabel", "displayunitcustom"
+    "axisbetweencategories"
+]
+
+fn axis_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let field = match name {
+        "hastitle" => {
+            let is_wanted = truth_of(mut m, ask, value, false)?
+            let title = own.next(.AxisTitle)
+            let file = chart_file(mut m, ask, own.chart)?
+            if title.find(xml_in(m.app, file), file.root).is_some() == is_wanted { return }
+            return change_part(mut m, ask, title, if is_wanted { text_field("text", "Axis Title") } else { null_field("text") })?
+        }
+        "minimumscale" => number_field("min", number_of(mut m, ask, value)?)
+        "maximumscale" => number_field("max", number_of(mut m, ask, value)?)
+        "majorunit" | "ticklabelspacing" | "tickmarkspacing" => number_field("major", number_of(mut m, ask, value)?)
+        "minorunit" => number_field("minor", number_of(mut m, ask, value)?)
+        "logbase" => number_field("log", number_of(mut m, ask, value)?)
+        "minimumscaleisauto" | "maximumscaleisauto" | "majorunitisauto" | "minorunitisauto" | "ticklabelspacingisauto" => {
+            let key = match name { "minimumscaleisauto" => "min", "maximumscaleisauto" => "max", "minorunitisauto" => "minor", _ => "major" }
+            if truth_of(mut m, ask, value, true)? {
+                null_field(key)
+            } else {
+                // What was chosen for the macro so far stays from now on.
+                let none = vba.Args.new([])
+                let now = chart_part_member(mut m, ask, own, name[0..name.len() - 6].clone(), mut none)?
+                number_field(key, number_of(mut m, ask, now)?)
+            }
+        }
+        "scaletype" => if long_of(mut m, ask, value, -4132)? == -4133 { whole_field("log", 10) } else { null_field("log") }
+        "reverseplotorder" => truth_field("reversed", truth_of(mut m, ask, value, false)?)
+        "hasmajorgridlines" => truth_field("gridlines", truth_of(mut m, ask, value, false)?)
+        "hasminorgridlines" => truth_field("minor_gridlines", truth_of(mut m, ask, value, false)?)
+        "ticklabelposition" => text_field("tick_labels", word_of_number(TICK_PLACES, long_of(mut m, ask, value, 4)?)?)
+        "majortickmark" => text_field("ticks", word_of_number(TICKS, long_of(mut m, ask, value, 3)?)?)
+        "minortickmark" => text_field("minor_ticks", word_of_number(TICKS, long_of(mut m, ask, value, 3)?)?)
+        "crosses" => match long_of(mut m, ask, value, AUTOMATIC)? {
+            2 => text_field("crosses", "max")
+            4 => text_field("crosses", "min")
+            -4105 => text_field("crosses", "auto")
+            // CrossesAt says where.
+            _ => { return }
+        }
+        "crossesat" => number_field("crosses", number_of(mut m, ask, value)?)
+        "categorynames" => { return chart_part_set(mut m, ask, series_part(own.chart, .Series, 1), "xvalues", value)? }
+        "displayunit" => {
+            // Commas at the end of a format do the same.
+            let commas = match long_of(mut m, ask, value, NONE)? {
+                -4142 => { return }
+                -3 => ","
+                -6 => ",,"
+                -9 => ",,,"
+                _ => {
+                    vba.note(mut m, CHART_LOOKS)
+                    return
+                }
+            }
+            text_field("number_format", "#,##0$commas")
+        }
+        _ => {
+            if !is_in(name, UNSHOWN_OF_AXIS) { fail no_member() }
+            vba.note(mut m, CHART_LOOKS)
+            return
+        }
+    }
+    change_part(mut m, ask, own, field)?
+}

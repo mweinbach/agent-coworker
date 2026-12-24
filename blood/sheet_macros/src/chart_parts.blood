@@ -1,0 +1,426 @@
+/// The parts of a chart besides its series: the title, the legend, the axes, and the lines across it.
+///
+/// What a part is like is read from the file of the chart, and every change is an operation.
+namespace sheet_macros
+
+/// Lists of parts, and the parts themselves. [[ChartPart]] says which axis, series, point, or line it is.
+@derive(Copy, Eq)
+enum ChartPartKind {
+    Area, Plot, Title, Legend, Axes, Axis, AxisTitle, Gridlines, MinorGridlines, TickLabels, SeriesList, Series, Points, Point, Labels, PointLabel
+    Trendlines, Trendline, Groups, Group
+}
+
+const CHART_PARTS: [ChartPartKind; 20] = [
+    .Area, .Plot, .Title, .Legend, .Axes, .Axis, .AxisTitle, .Gridlines, .MinorGridlines, .TickLabels, .SeriesList, .Series, .Points, .Point
+    .Labels, .PointLabel, .Trendlines, .Trendline, .Groups, .Group
+]
+const CHART_PART_TYPES: [str; 20] = [
+    "ChartArea", "PlotArea", "ChartTitle", "Legend", "Axes", "Axis", "AxisTitle", "Gridlines", "Gridlines", "TickLabels", "SeriesCollection"
+    "Series", "Points", "Point", "DataLabels", "DataLabel", "Trendlines", "Trendline", "ChartGroups", "ChartGroup"
+]
+
+/// A part of a chart, or one of its looks. Series and what belongs to them are counted from 1.
+@derive(Copy)
+struct ChartPart {
+    /// The place of the chart in [[DrawingThings.known]].
+    chart: u32
+    kind: ChartPartKind
+    axis: sheet_drawings.AxisChoice = sheet_drawings.AxisChoice { is_values: false }
+    /// For a group it is one of its series.
+    series: u64 = 0
+    /// The point or the trendline.
+    item: u64 = 0
+    look: ChartLook = .Whole
+}
+
+fn chart_part(chart: u32, kind: ChartPartKind) -> ChartPart { ChartPart { chart, kind } }
+
+fn axis_part(chart: u32, kind: ChartPartKind, axis: sheet_drawings.AxisChoice) -> ChartPart { ChartPart { chart, kind, axis } }
+
+fn series_part(chart: u32, kind: ChartPartKind, series: u64) -> ChartPart { ChartPart { chart, kind, series } }
+
+/// Another part that belongs to the same axis or series.
+fn ChartPart.next(p: ChartPart, kind: ChartPartKind) -> ChartPart {
+    let out = p
+    out.kind = kind
+    out.look = .Whole
+    out
+}
+
+fn ChartPart.item(p: ChartPart, kind: ChartPartKind, item: u64) -> ChartPart {
+    let out = p.next(kind)
+    out.item = item
+    out
+}
+
+fn ChartPart.with_look(p: ChartPart, look: ChartLook) -> ChartPart {
+    let out = p
+    out.look = look
+    out
+}
+
+/// The numbers of the part and of its look are in `a`, with the axis above them, and those of the series and its item in `b`.
+fn ChartPart.thing(p: ChartPart) -> vba.Thing {
+    let (kind, look): (u64, u64) = (0, 0)
+    for i in 0..CHART_PARTS.len() { if CHART_PARTS[i] == p.kind { kind = i } }
+    for i in 0..CHART_LOOK_LIST.len() { if CHART_LOOK_LIST[i] == p.look { look = i } }
+    let axis: u64 = (if p.axis.is_values { 1 } else { 0 }) + (if p.axis.is_second { 2 } else { 0 })
+    vba.Thing { kind: CHART_PART, id: p.chart, a: kind | look << 8 | axis << 16, b: p.series << 32 | p.item }
+}
+
+/// Reads what [[ChartPart.thing]] wrote.
+fn chart_part_in(t: vba.Thing) -> ChartPart {
+    ChartPart {
+        chart: t.id, kind: CHART_PARTS[t.a & 0xff], look: CHART_LOOK_LIST[t.a >> 8 & 0xff], series: t.b >> 32, item: t.b & 0xffff_ffff
+        axis: sheet_drawings.AxisChoice { is_values: t.a >> 16 & 1 == 1, is_second: t.a >> 17 & 1 == 1 }
+    }
+}
+
+fn chart_part_type(t: vba.Thing) -> str {
+    let own = chart_part_in(t)
+    if own.look != .Whole { chart_look_type(own.look) } else { CHART_PART_TYPES[t.a & 0xff].clone() }
+}
+
+fn is_a_chart_part(t: vba.Thing, class: str) -> bool { false }
+
+fn is_same_chart_part(a: vba.Thing, b: vba.Thing) -> bool { a.id == b.id && a.a == b.a && a.b == b.b }
+
+fn is_series_part(kind: ChartPartKind) -> bool {
+    match kind {
+        .SeriesList | .Series | .Points | .Point | .Labels | .PointLabel | .Trendlines | .Trendline | .Groups | .Group => true
+        _ => false
+    }
+}
+
+/// How the "format_chart" operation names a part. Lists have nothing to change.
+fn ChartPart.keys(p: ChartPart) -> Vec<OpField> {
+    let end = match p.kind {
+        .Axis | .TickLabels => "axis"
+        .AxisTitle => "title"
+        .Gridlines => "gridlines"
+        .MinorGridlines => "minor_gridlines"
+        _ => ""
+    }
+    if !end.is_empty() { return [text_field("part", "${if p.axis.is_second { "second_" } else { "" }}${if p.axis.is_values { "y" } else { "x" }}_$end")] }
+    let name = match p.kind {
+        .Area => "chart_area"
+        .Plot => "plot_area"
+        .Title => "title"
+        .Legend => "legend"
+        .Series | .Point => "series"
+        .Labels | .PointLabel => "labels"
+        .Trendline => "trendline"
+        .Group => "group"
+        _ => return []
+    }
+    let out = [text_field("part", name)]
+    if is_series_part(p.kind) { out.push(whole_field("series", p.series.to_i64())) }
+    if p.kind is .Point || p.kind is .PointLabel { out.push(whole_field("point", p.item.to_i64())) }
+    if p.kind is .Trendline { out.push(whole_field("trendline", p.item.to_i64())) }
+    out
+}
+
+/// The element of a list that has a number from 1 in its `idx`.
+fn numbered(x: office_files.Xml, holder: office_files.NodeId, tag: str, number: u64) -> Option<office_files.NodeId> {
+    if number == 0 { return .None }
+    let at = x.first_element(holder)
+    while at is .Some(id) {
+        if x.is(id, tag) { if x.child(id, "idx") is .Some(own) { if (x.whole(own, "val") ?? std.u64.MAX) == number - 1 { return at } } }
+        at = x.next_element(id)
+    }
+    .None
+}
+
+/// Where a part is written in the file of the chart.
+fn ChartPart.find(p: ChartPart, x: office_files.Xml, root: office_files.NodeId) -> Option<office_files.NodeId> {
+    let body = x.child(root, "chart")?
+    let area = x.child(body, "plotArea")?
+    match p.kind {
+        .Area => .Some(root)
+        .Plot | .Axes | .SeriesList | .Groups => .Some(area)
+        .Title => x.child(body, "title")
+        .Legend => x.child(body, "legend")
+        .Axis | .TickLabels => sheet_drawings.axis_of(x, area, p.axis)
+        .AxisTitle => x.child(sheet_drawings.axis_of(x, area, p.axis)?, "title")
+        .Gridlines => x.child(sheet_drawings.axis_of(x, area, p.axis)?, "majorGridlines")
+        .MinorGridlines => x.child(sheet_drawings.axis_of(x, area, p.axis)?, "minorGridlines")
+        .Series | .Points | .Trendlines => sheet_drawings.series_of(x, area, p.series)
+        .Point => numbered(x, sheet_drawings.series_of(x, area, p.series)?, "dPt", p.item)
+        .Labels | .PointLabel => {
+            let labels = x.child(sheet_drawings.series_of(x, area, p.series)?, "dLbls")?
+            let own: Option<office_files.NodeId> = if p.kind is .PointLabel { numbered(x, labels, "dLbl", p.item) } else { .None }
+            if own.is_some() { own } else { .Some(labels) }
+        }
+        .Trendline => {
+            if p.item == 0 { return .None }
+            x.all(sheet_drawings.series_of(x, area, p.series)?, "trendline").get_cloned(p.item - 1)
+        }
+        .Group => sheet_drawings.plot_with(x, area, p.series)
+    }
+}
+
+/// The letters of a title, or of the cells that it follows.
+fn title_text(x: office_files.Xml, title: office_files.NodeId) -> str {
+    let out = ""
+    for id in x.descendants(title) { if x.is(id, "t") || x.is(id, "v") { out.push(x.all_text(id)) } }
+    out
+}
+
+// Changes
+
+fn change_part_with(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, fields: [OpField]) fails { vba.Fault } {
+    let all = own.keys()
+    for f in fields { all.push(f.clone()) }
+    format_chart(mut m, ask, own.chart, all)?
+}
+
+/// Changes something about a part.
+fn change_part(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, field: OpField) fails { vba.Fault } {
+    change_part_with(mut m, ask, own, [field.clone()])?
+}
+
+// Members
+
+fn part_value(mut m: vba.Machine<Excel>, own: ChartPart) -> vba.Value { new_object(mut m, own.thing()) }
+
+/// A list, or one of it when there are arguments.
+fn list_or_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, list: ChartPart, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if args.is_empty() { return part_value(mut m, list) }
+    chart_part_member(mut m, ask, list, "item", mut args)?
+}
+
+fn chart_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    chart_part_member(mut m, ask, chart_part_in(t), name, mut args)?
+}
+
+fn chart_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    chart_part_set(mut m, ask, chart_part_in(t), name, value)?
+}
+
+fn is_clearing(name: str) -> bool { is_in(name, ["clear", "clearcontents", "clearformats"]) }
+
+fn chart_part_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if own.look != .Whole { return chart_look_get(mut m, ask, own, name, mut args)? }
+    if look_named(own.kind, name) is .Some(look) {
+        if !args.all().is_empty() { vba.note(mut m, "Some letters of a title cannot have their own look here, so all of them got it.") }
+        return part_value(mut m, own.with_look(look))
+    }
+    if name == "select" || name == "activate" {
+        let _ = args.all()
+        let sheet = sheet_of_shape(m.app, own.chart)?
+        m.app.drawings.active_chart = .Some(own.chart)
+        let none = vba.Args.new([])
+        return choose_shape(mut m, ask, own.thing(), sheet, mut none)?
+    }
+    if name == "parent" { return part_parent(mut m, own) }
+    if own.kind is .Axes { return axes_get(mut m, ask, own, name, mut args)? }
+    if is_series_part(own.kind) { return series_part_get(mut m, ask, own, name, mut args)? }
+    let file = chart_file(mut m, ask, own.chart)?
+    // The size of a part follows from the size of the chart, which is close for the area.
+    if is_in(name, SIDES) {
+        let place = spot_of_shape(mut m, ask, own.chart)?
+        return .Double(match name { "width" => place.width, "height" => place.height, _ => 0.0 })
+    }
+    let found = own.find(xml_in(m.app, file), file.root) ?? fail vba.Fault.application("The chart has no ${chart_part_type(own.thing())} to use.")
+    match own.kind {
+        .Axis => axis_get(mut m, ask, own, file, found, name)?
+        .TickLabels => tick_labels_get(mut m, ask, own, file, found, name)?
+        .Title | .AxisTitle | .Legend => title_get(mut m, ask, own, file, found, name)?
+        .Gridlines | .MinorGridlines if name == "delete" => {
+            change_part(mut m, ask, own.next(.Axis), truth_field(if own.kind is .Gridlines { "gridlines" } else { "minor_gridlines" }, false))?
+            .Empty
+        }
+        .Area if is_clearing(name) => {
+            fail vba.Fault.with(438, "Delete the series or the chart instead of clearing it.")
+        }
+        .Area if name == "copy" || name == "delete" => {
+            let none = vba.Args.new([])
+            chart_object_get(mut m, ask, own.chart, name, mut none)?
+        }
+        .Plot if name == "delete" || name == "clearformats" => {
+            change_part_with(mut m, ask, own, [text_field("fill", "none"), text_field("line", "none")])?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Members of a title or the legend.
+fn title_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, file: ChartFile, found: office_files.NodeId, name: str,
+) -> vba.Value fails { vba.Fault } {
+    let is_legend = own.kind is .Legend
+    let x: view office_files.Xml = xml_in(m.app, file)
+    match name {
+        "" | "text" | "caption" if !is_legend => {
+            let text = title_text(x, found)
+            new_text(mut m, text)
+        }
+        "delete" if !is_legend => {
+            change_part(mut m, ask, own, null_field("text"))?
+            .Empty
+        }
+        "includeinlayout" if own.kind != .AxisTitle => .Bool(!is_on(x, found, "overlay"))
+        "overlay" if own.kind != .AxisTitle => .Bool(is_on(x, found, "overlay"))
+        "position" if is_legend => .Long(match x.val(found, "legendPos") ?? "" { "b" => -4107, "l" => -4131, "t" => -4160, "tr" => 2, _ => -4152 })
+        "delete" => {
+            settle_legend(mut m, own.chart)
+            change_chart(mut m, ask, own.chart, [text_field("legend", "none")])?
+            .Empty
+        }
+        "legendentries" if is_legend => {
+            vba.note(mut m, CHART_LOOKS)
+            new_object(mut m, thing(DECORATION))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// The format of the numbers at an axis or of labels.
+fn number_format_in(x: office_files.Xml, holder: office_files.NodeId) -> str {
+    let .Some(format) = x.child(holder, "numFmt") else { return "General" }
+    x.attr(format, "formatCode") ?? "General"
+}
+
+fn tick_labels_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, file: ChartFile, found: office_files.NodeId, name: str,
+) -> vba.Value fails { vba.Fault } {
+    let x: view office_files.Xml = xml_in(m.app, file)
+    match name {
+        "delete" => {
+            change_part(mut m, ask, own.next(.Axis), text_field("tick_labels", "none"))?
+            .Empty
+        }
+        "numberformat" | "numberformatlocal" => {
+            let format = number_format_in(x, found)
+            new_text(mut m, format)
+        }
+        "numberformatlinked" => .Bool(match x.child(found, "numFmt") { .Some(format) => x.flag(format, "sourceLinked") ?? false, .None => true })
+        "orientation" => {
+            let turned = AUTOMATIC
+            if x.path(found, ["txPr", "bodyPr"]) is .Some(body) {
+                if x.number(body, "rot") is .Some(rotation) {
+                    let degrees = long_from(0.0 - rotation / 60_000.0)
+                    if degrees >= -90 && degrees <= 90 { turned = degrees }
+                }
+            }
+            .Long(turned)
+        }
+        "" | "name" => new_text(mut m, "TickLabels")
+        _ => { fail no_member() }
+    }
+}
+
+fn part_parent(mut m: vba.Machine<Excel>, own: ChartPart) -> vba.Value {
+    let above: ChartPartKind = match own.kind {
+        .AxisTitle | .Gridlines | .MinorGridlines | .TickLabels => .Axis
+        .Points | .Point | .Labels | .Trendlines | .Trendline => .Series
+        .PointLabel => .Point
+        _ => return new_object(mut m, vba.Thing { kind: CHART, id: own.chart })
+    }
+    let next = own.next(above)
+    // Two ways to the same series have to give the same one.
+    if above is .Series { next.item = 0 }
+    part_value(mut m, next)
+}
+
+const ALL_AXES: [sheet_drawings.AxisChoice; 4] = [
+    sheet_drawings.AxisChoice { is_values: false }, sheet_drawings.AxisChoice { is_values: true }
+    sheet_drawings.AxisChoice { is_values: false, is_second: true }, sheet_drawings.AxisChoice { is_values: true, is_second: true }
+]
+
+fn axes_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let area = plot_area(m.app, file)?
+    let axes: Vec<sheet_drawings.AxisChoice> = []
+    for choice in ALL_AXES { if sheet_drawings.axis_of(x, area, choice) is .Some(axis) { if !is_on(x, axis, "delete") { axes.push(choice) } } }
+    match name {
+        "count" => .Long(axes.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["type", "axisgroup"])?
+            // For Each counts through all of them, while a macro names one by its type.
+            let kind = long_of(mut m, ask, given[0], 1)?
+            if given[1].is_missing() && kind >= 1 && kind.to_u64() <= axes.len() {
+                return part_value(mut m, axis_part(own.chart, .Axis, axes[kind.to_u64() - 1]))
+            }
+            let axis = axis_argument(mut m, ask, .Long(kind), given[1])?
+            part_value(mut m, axis_part(own.chart, .Axis, axis))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Looks of parts that macros can set, and that change nothing here.
+const UNSHOWN_OF_PART: [str; 18] = [
+    "left", "top", "width", "height", "position", "shadow", "autoscalefont", "insideleft", "insidetop", "insidewidth", "insideheight"
+    "roundedcorners", "horizontalalignment", "verticalalignment", "readingorder", "alignment", "offset", "multilevel"
+]
+
+/// Gives a member of a part a value.
+fn chart_part_set(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    if own.look != .Whole { return chart_look_put(mut m, ask, own, name, value)? }
+    let has_position = own.kind is .Legend || own.kind is .Labels || own.kind is .PointLabel
+    if is_in(name, UNSHOWN_OF_PART) && !(name == "position" && has_position) {
+        vba.note(mut m, CHART_LOOKS)
+        return
+    }
+    match own.kind {
+        .Series | .Point | .Labels | .PointLabel | .Trendline | .Group => series_part_put(mut m, ask, own, name, value)?
+        .Axis => axis_put(mut m, ask, own, name, value)?
+        .Title | .AxisTitle | .Legend | .TickLabels => text_part_put(mut m, ask, own, name, value)?
+        _ => { fail no_member() }
+    }
+}
+
+/// How letters are turned, in degrees, from a number of Excel or from degrees.
+fn turned_letters(mut m: vba.Machine<Excel>, number: i32, is_upright_shown: bool) -> i64 {
+    match number {
+        -4171 => 90
+        -4170 => -90
+        -4128 | -4105 => 0
+        // Letters below each other.
+        -4166 => {
+            if !is_upright_shown { return 0 }
+            vba.note(mut m, CHART_LOOKS)
+            90
+        }
+        _ => std.num.clamp(number, -90, 90).to_i64()
+    }
+}
+
+/// Titles, the legend, and the labels of an axis.
+fn text_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let is_title = own.kind is .Title || own.kind is .AxisTitle
+    let is_legend = own.kind is .Legend
+    let is_labels = own.kind is .TickLabels
+    let field = match name {
+        "" | "text" | "caption" | "formula" if is_title => {
+            let text = text_of(mut m, ask, value)?
+            if name == "formula" || text.starts_with("=") && text.contains("!") {
+                let range = sheet_range(mut m, ask, m.app.active, without_equals(text))?
+                let cell = range_value(mut m, range)
+                text = text_of(mut m, ask, cell)?
+                vba.note(mut m, "Titles of charts keep the text that their cells have now.")
+            }
+            text_field("text", text)
+        }
+        "includeinlayout" if is_legend || own.kind is .Title => truth_field("overlay", !truth_of(mut m, ask, value, true)?)
+        "overlay" if is_legend || own.kind is .Title => truth_field("overlay", truth_of(mut m, ask, value, false)?)
+        "orientation" if is_title || is_labels => {
+            let number = long_of(mut m, ask, value, 0)?
+            whole_field("rotation", turned_letters(mut m, number, true))
+        }
+        "position" if is_legend => {
+            settle_legend(mut m, own.chart)
+            text_field("place", match long_of(mut m, ask, value, -4152)? { -4107 => "bottom", -4131 => "left", -4160 => "top", _ => "right" })
+        }
+        "numberformat" | "numberformatlocal" if is_labels => text_field("number_format", text_of(mut m, ask, value)?)
+        "numberformatlinked" if is_labels => {
+            if !truth_of(mut m, ask, value, true)? { return }
+            null_field("number_format")
+        }
+        _ => { fail no_member() }
+    }
+    change_part(mut m, ask, own, field)?
+}

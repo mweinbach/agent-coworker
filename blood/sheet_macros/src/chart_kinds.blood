@@ -1,0 +1,184 @@
+/// The types of charts with their numbers in Excel, and what the file of a chart says about its plots.
+namespace sheet_macros
+
+const FLAT_CHARTS: str = "Charts with a depth or special outlines were made flat."
+
+/// How a type of chart is made here: its name and stacking in the operations, and for lines and points whether they have marks,
+/// lines, and curves.
+struct ChartType { name: str, stacking: str, marks: bool, lines: bool, smooth: bool }
+
+fn ChartType.is_round(k: ChartType) -> bool { k.name == "pie" || k.name == "doughnut" }
+
+fn ChartType.is_stackable(k: ChartType) -> bool { !k.is_round() && k.name != "scatter" }
+
+/// The marks, lines, and curves as the "format_chart" operation takes them.
+fn ChartType.points(k: ChartType) -> Vec<OpField> {
+    match k.name {
+        "line" => [truth_field("markers", k.marks)]
+        "scatter" => [truth_field("markers", k.marks), truth_field("lines", k.lines), truth_field("smooth", k.smooth)]
+        _ => []
+    }
+}
+
+struct TypeNumber { number: i32, name: str, stacking: str }
+
+/// The types of charts by their number in Excel. The first one with a name and a stacking is the number that a chart of that type
+/// tells.
+const CHART_TYPES: [TypeNumber; 55] = [
+    TypeNumber { number: 51, name: "column", stacking: "none" }
+    TypeNumber { number: 52, name: "column", stacking: "stacked" }
+    TypeNumber { number: 53, name: "column", stacking: "percent" }
+    TypeNumber { number: 57, name: "bar", stacking: "none" }
+    TypeNumber { number: 58, name: "bar", stacking: "stacked" }
+    TypeNumber { number: 59, name: "bar", stacking: "percent" }
+    TypeNumber { number: 4, name: "line", stacking: "none" }
+    TypeNumber { number: 63, name: "line", stacking: "stacked" }
+    TypeNumber { number: 64, name: "line", stacking: "percent" }
+    TypeNumber { number: 65, name: "line", stacking: "none" }
+    TypeNumber { number: 66, name: "line", stacking: "stacked" }
+    TypeNumber { number: 67, name: "line", stacking: "percent" }
+    TypeNumber { number: 5, name: "pie", stacking: "none" }
+    TypeNumber { number: -4120, name: "doughnut", stacking: "none" }
+    TypeNumber { number: 1, name: "area", stacking: "none" }
+    TypeNumber { number: 76, name: "area", stacking: "stacked" }
+    TypeNumber { number: 77, name: "area", stacking: "percent" }
+    TypeNumber { number: -4169, name: "scatter", stacking: "none" }
+    TypeNumber { number: 72, name: "scatter", stacking: "none" }
+    TypeNumber { number: 73, name: "scatter", stacking: "none" }
+    TypeNumber { number: 74, name: "scatter", stacking: "none" }
+    TypeNumber { number: 75, name: "scatter", stacking: "none" }
+    // These are drawn flat, without a depth or another outline.
+    TypeNumber { number: 54, name: "column", stacking: "none" }
+    TypeNumber { number: 55, name: "column", stacking: "stacked" }
+    TypeNumber { number: 56, name: "column", stacking: "percent" }
+    TypeNumber { number: -4100, name: "column", stacking: "none" }
+    TypeNumber { number: 60, name: "bar", stacking: "none" }
+    TypeNumber { number: 61, name: "bar", stacking: "stacked" }
+    TypeNumber { number: 62, name: "bar", stacking: "percent" }
+    TypeNumber { number: -4101, name: "line", stacking: "none" }
+    TypeNumber { number: 69, name: "pie", stacking: "none" }
+    TypeNumber { number: -4102, name: "pie", stacking: "none" }
+    TypeNumber { number: 70, name: "pie", stacking: "none" }
+    TypeNumber { number: 80, name: "doughnut", stacking: "none" }
+    TypeNumber { number: -4098, name: "area", stacking: "none" }
+    TypeNumber { number: 78, name: "area", stacking: "stacked" }
+    TypeNumber { number: 79, name: "area", stacking: "percent" }
+    TypeNumber { number: 92, name: "column", stacking: "none" }
+    TypeNumber { number: 93, name: "column", stacking: "stacked" }
+    TypeNumber { number: 94, name: "column", stacking: "percent" }
+    TypeNumber { number: 95, name: "bar", stacking: "none" }
+    TypeNumber { number: 96, name: "bar", stacking: "stacked" }
+    TypeNumber { number: 97, name: "bar", stacking: "percent" }
+    TypeNumber { number: 98, name: "column", stacking: "none" }
+    TypeNumber { number: 99, name: "column", stacking: "none" }
+    TypeNumber { number: 100, name: "column", stacking: "stacked" }
+    TypeNumber { number: 101, name: "column", stacking: "percent" }
+    TypeNumber { number: 102, name: "bar", stacking: "none" }
+    TypeNumber { number: 103, name: "bar", stacking: "stacked" }
+    TypeNumber { number: 104, name: "bar", stacking: "percent" }
+    TypeNumber { number: 105, name: "column", stacking: "none" }
+    TypeNumber { number: 106, name: "column", stacking: "none" }
+    TypeNumber { number: 107, name: "column", stacking: "stacked" }
+    TypeNumber { number: 108, name: "column", stacking: "percent" }
+    TypeNumber { number: 112, name: "column", stacking: "none" }
+]
+
+/// How many of them are drawn as they are in Excel.
+const EXACT_TYPES: u64 = 22
+
+const USUAL_TYPE: i32 = 51
+
+fn type_place(number: i32) -> Option<u64> {
+    for i in 0..CHART_TYPES.len() { if CHART_TYPES[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// How a type of chart is made here, by its number.
+fn chart_type(mut m: vba.Machine<Excel>, number: i32) -> ChartType fails { vba.Fault } {
+    let .Some(at) = type_place(number) else {
+        fail vba.Fault.application("This type of chart cannot be made here. Use columns, bars, lines, areas, a pie, a doughnut, or points (xlXYScatter).")
+    }
+    if at >= EXACT_TYPES { vba.note(mut m, FLAT_CHARTS) }
+    ChartType {
+        name: CHART_TYPES[at].name.clone(), stacking: CHART_TYPES[at].stacking.clone()
+        marks: number >= 65 && number <= 67 || number == -4169 || number == 72 || number == 74, lines: number >= 72 && number <= 75
+        smooth: number == 72 || number == 73
+    }
+}
+
+// What the file says
+
+/// Whether an element is there and says yes, which it also does without a value.
+fn is_on(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
+    let .Some(own) = x.child(id, name) else { return false }
+    x.flag(own, "val") ?? true
+}
+
+/// The number in the value of an element.
+fn val_number(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<f64> { x.number(x.child(id, name)?, "val") }
+
+fn has_marks(x: office_files.Xml, series: office_files.NodeId) -> bool {
+    let .Some(marker) = x.child(series, "marker") else { return true }
+    (x.val(marker, "symbol") ?? "") != "none"
+}
+
+fn is_joined(x: office_files.Xml, series: office_files.NodeId) -> bool {
+    let .Some(line) = x.path(series, ["spPr", "ln"]) else { return true }
+    x.child(line, "noFill").is_none()
+}
+
+/// The number of a plot of points, by whether they are joined, smoothed, and marked.
+fn scatter_number(x: office_files.Xml, plot: office_files.NodeId, series: [office_files.NodeId]) -> i32 {
+    let (lines, smooth, marks) = (false, false, false)
+    if series.len == 0 {
+        let style = x.val(plot, "scatterStyle") ?? ""
+        lines = style != "marker"
+        smooth = style.starts_with("smooth")
+        marks = !style.ends_with("line") && !style.ends_with("smooth")
+    }
+    for own in series {
+        lines = lines || is_joined(x, own)
+        smooth = smooth || is_on(x, own, "smooth")
+        marks = marks || has_marks(x, own)
+    }
+    if !lines { -4169 } else if smooth { if marks { 72 } else { 73 } } else if marks { 74 } else { 75 }
+}
+
+/// The number of the type of a plot, seen at one of its series or at all of them.
+fn type_number(x: office_files.Xml, plot: office_files.NodeId, one: Option<office_files.NodeId>) -> i32 {
+    let stacking = match x.val(plot, "grouping") ?? "" {
+        "stacked" => "stacked"
+        "percentStacked" => "percent"
+        _ => "none"
+    }
+    let series: Vec<office_files.NodeId> = match one { .Some(own) => [own], .None => x.all(plot, "ser") }
+    let name = "column"
+    match x.tag(plot) {
+        "barChart" | "bar3DChart" => if (x.val(plot, "barDir") ?? "") == "bar" { name = "bar" }
+        "lineChart" | "line3DChart" => name = "line"
+        "areaChart" | "area3DChart" => name = "area"
+        "pieChart" | "pie3DChart" | "ofPieChart" => name = "pie"
+        "doughnutChart" => name = "doughnut"
+        "scatterChart" => { return scatter_number(x, plot, series) }
+        "radarChart" => { return -4151 }
+        "bubbleChart" => { return 15 }
+        "surfaceChart" | "surface3DChart" => { return 83 }
+        "stockChart" => { return 88 }
+        _ => {}
+    }
+    let marks = if series.is_empty() { is_on(x, plot, "marker") } else { false }
+    for own in series { marks = marks || has_marks(x, own) }
+    // Lines with marks come second in the list.
+    let skips = name == "line" && marks
+    for i in 0..CHART_TYPES.len() {
+        if CHART_TYPES[i].name != name || CHART_TYPES[i].stacking != stacking { continue }
+        if !skips { return CHART_TYPES[i].number }
+        skips = false
+    }
+    USUAL_TYPE
+}
+
+/// The number of the type of the plot that a series is in.
+fn type_with(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> i32 {
+    match sheet_drawings.plot_with(x, area, nth) { .Some(plot) => type_number(x, plot, .None), .None => USUAL_TYPE }
+}

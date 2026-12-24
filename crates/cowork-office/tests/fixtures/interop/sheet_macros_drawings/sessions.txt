@@ -1,0 +1,160 @@
+== watched
+-- module Watcher class
+Public WithEvents Plot As Chart
+Public Says As String
+Private Sub Plot_Activate()
+    Debug.Print Says & " activate " & Plot.Name & " " & Plot.Parent.Name
+End Sub
+Private Sub Plot_Deactivate()
+    Debug.Print Says & " deactivate"
+End Sub
+Private Sub Plot_Resize()
+    Debug.Print Says & " resize " & Plot.Parent.Width
+End Sub
+Private Sub Plot_BeforeRightClick(Cancel As Boolean)
+    Debug.Print Says & " menu " & Cancel
+    Cancel = True
+End Sub
+Private Sub Plot_BeforeDoubleClick(ByVal ElementID As Long, ByVal Arg1 As Long, ByVal Arg2 As Long, Cancel As Boolean)
+    Debug.Print Says & " click " & ElementID & " " & Arg1 & " " & Arg2 & " " & Cancel
+    If Says = "strict" Then Cancel = True
+End Sub
+-- module Module1
+Dim one As New Watcher, two As New Watcher
+Sub Watch()
+    Set one.Plot = Sheets("Other").ChartObjects("Small").Chart
+    one.Says = "one"
+End Sub
+Sub WatchTwice()
+    Set two.Plot = Sheets("Other").ChartObjects(1).Chart
+    two.Says = "strict"
+End Sub
+Sub Leave()
+    Set one.Plot = Nothing
+End Sub
+Sub Quiet()
+    Application.EnableEvents = False
+End Sub
+Sub Loud()
+    Application.EnableEvents = True
+End Sub
+Sub Touch()
+    Sheets("Other").ChartObjects("Small").Activate
+    Sheets("Other").ChartObjects("Small").Width = 111
+    Sheets("Data").Activate
+End Sub
+Sub Copied()
+    Sheets("Other").ChartObjects("Small").Duplicate.Name = "Small"
+End Sub
+-- look Other A1
+-- event chart 0 activate Small
+-- run Watch
+-- event chart 0 activate Small
+-- event chart 0 resize Small
+-- event chart 0 click Small
+-- event chart 0 menu Small
+-- event chart 0 deactivate Small
+-- event chart 3 activate Small
+-- event chart 0 activate Nobody
+-- run WatchTwice
+-- event chart 0 click Small
+-- event chart 0 activate Small
+-- run Quiet
+-- event chart 0 activate Small
+-- run Loud
+-- run Touch
+-- run Leave
+-- event chart 0 activate Small
+-- look Data A1
+-- event chart 0 activate Small
+-- look Other A1
+-- run Copied
+-- event chart 1 activate Small
+-- event chart 0 activate Small
+== kept
+-- module Module1
+Public count As Long
+Dim page As Worksheet, plot As ChartObject, own As Shape, c As Chart, old As Shape
+Private Sub Said()
+    If Err.Number = 0 Then Debug.Print "fine" Else Debug.Print Err.Number & " " & Err.Description
+    Err.Clear
+End Sub
+Sub Main()
+    count = count + 1
+    If page Is Nothing Then
+        Set page = Sheets("Other")
+        Set plot = page.ChartObjects.Add(0, 0, 100, 100)
+        plot.Chart.SetSourceData Sheets("Plain").Range("A1:B5")
+        Set own = page.Shapes.AddShape(1, 5, 6, 70, 80)
+        Set c = plot.Chart
+        Set old = page.Shapes("Dot")
+    End If
+    Debug.Print count, page.Name, plot.Name, own.Name, old.Name, c.SeriesCollection.Count
+    Debug.Print plot.Left, plot.Top, own.Left, own.Top, old.Top
+End Sub
+Sub UsePlot()
+    plot.Width = 55
+    own.Width = 44
+    old.Fill.ForeColor.RGB = vbBlue
+    c.HasTitle = True
+    Debug.Print plot.Width, own.Width, old.Fill.ForeColor.RGB, c.HasTitle
+End Sub
+Sub Lost()
+    On Error Resume Next
+    Debug.Print own.Name: Said
+    Debug.Print own.Left: Said
+    own.Left = 9: Said
+    Debug.Print plot.Name: Said
+    Debug.Print c.HasTitle: Said
+    c.HasTitle = False: Said
+    Debug.Print old.Left: Said
+End Sub
+Sub Finish()
+    End
+End Sub
+-- run Main
+-- edit
+[{"op": "add_sheet", "name": "First", "position": 1}, {"op": "rename_sheet", "sheet": "Other", "name": "Renamed"}, {"op": "insert_rows", "sheet": "Renamed", "at": 1}]
+-- run Main
+-- run UsePlot
+-- run Main
+-- edit
+[{"op": "delete_drawing", "sheet": "Renamed", "name": "Dot"}, {"op": "change_shape", "sheet": "Renamed", "name": "Way", "new_name": "Dot"}]
+-- run Lost
+-- edit
+[{"op": "delete_sheet", "sheet": "Renamed"}]
+-- run Lost
+-- run Finish
+-- run Lost
+== chosen
+-- module Module1
+Dim s As Object
+Sub Choose()
+    Sheets("Other").Activate
+    ActiveSheet.Shapes("Dot").Select
+    Set s = Selection
+    Debug.Print TypeName(Selection), Selection.Name
+End Sub
+Sub ChooseChart()
+    ActiveSheet.ChartObjects(1).Activate
+    ActiveChart.ChartArea.Select
+    Debug.Print TypeName(Selection), ActiveChart.Name
+End Sub
+Sub Tell()
+    Debug.Print TypeName(Selection), ActiveSheet.Name, ActiveChart Is Nothing
+    Debug.Print s.Name
+End Sub
+Sub TakeCopy()
+    ActiveSheet.Shapes("Dot").Copy
+End Sub
+Sub PutCopy()
+    ActiveSheet.Paste
+    Debug.Print Selection.Name, ActiveSheet.Shapes.Count
+End Sub
+-- run Choose
+-- look Other A1
+-- run Tell
+-- run ChooseChart
+-- run Tell
+-- run TakeCopy
+-- run PutCopy

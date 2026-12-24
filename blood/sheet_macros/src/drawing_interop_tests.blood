@@ -1,0 +1,52 @@
+/// Macros about shapes and charts. Rust ran the same ones, see `crates/cowork-office/src/blood_interop/sheet_macros_drawings.rs`.
+namespace sheet_macros
+
+const DRAWING_RESULTS: str = "interop/sheet_macros_drawings"
+
+/// The workbook with shapes and charts that `setup.json` describes.
+fn drawn_book() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let setup = office_fixtures.json("$DRAWING_RESULTS/setup.json")?
+    let names: Vec<str> = []
+    let list = setup.get("sheets")?
+    for i in 0..list.len() { names.push(list.at(i)?.as_str() ?? "") }
+    with_ops(sheet_files.blank_xlsx(names)?, setup.get("ops")?)?
+}
+
+/// Runs all macros of a file, and gives the differences.
+fn differences_in_drawings(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let book = drawn_book()?
+    let before = cells_in(book.clone())?
+    let program = code_of(modules_with(office_fixtures.text("$DRAWING_RESULTS/$file.bas")?))
+    let all = office_fixtures.json("$DRAWING_RESULTS/$file.json")?
+    let wrong = ""
+    for i in 0..all.len() {
+        let wanted = all.at(i)?
+        run_and_compare(program, "T_${wanted.get("name")?.as_str() ?? ""}", book, before, wanted, mut wrong)
+    }
+    wrong
+}
+
+test "shapes are as in Rust" { provide { std.sys.Host } { assert check_drawings("shapes")? } }
+
+test "charts are as in Rust" { provide { std.sys.Host } { assert check_drawings("charts")? } }
+
+test "the members of charts are as in Rust" { provide { std.sys.Host } { assert check_drawings("chart_members")? } }
+
+/// Shows all of the differences, as an assertion cuts them.
+fn check_drawings(file: str) -> bool needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let wrong = differences_in_drawings(file)?
+    if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+    wrong.is_empty()
+}
+
+test "the tests of drawings in Rust end the same way" { provide { std.sys.Host } { assert check_drawings("ported")? } }
+
+test "random changes of shapes and charts are as in Rust" { provide { std.sys.Host } { assert check_drawings("random")? } }
+
+test "charts and shapes in workbooks that stay open are as in Rust" {
+    provide { std.sys.Host } {
+        let wrong = differences_of_sessions_in(DRAWING_RESULTS, drawn_book()?)?
+        if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+        assert wrong.is_empty()
+    }
+}

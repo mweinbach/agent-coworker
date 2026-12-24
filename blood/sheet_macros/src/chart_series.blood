@@ -1,0 +1,601 @@
+/// The series of a chart with their points. Their labels, trendlines, and groups are in `chart_lines.blood`.
+namespace sheet_macros
+
+/// The marks of lines by their number in Excel. The file and the operation have the same names.
+const CHART_MARKS: [AxisWord; 11] = [
+    AxisWord { number: -4105, own: "auto", name: "auto" }, AxisWord { number: 8, own: "circle", name: "circle" }
+    AxisWord { number: -4115, own: "dash", name: "dash" }, AxisWord { number: 2, own: "diamond", name: "diamond" }
+    AxisWord { number: -4118, own: "dot", name: "dot" }, AxisWord { number: -4142, own: "none", name: "none" }
+    AxisWord { number: 9, own: "plus", name: "plus" }, AxisWord { number: 1, own: "square", name: "square" }
+    AxisWord { number: 5, own: "star", name: "star" }, AxisWord { number: 3, own: "triangle", name: "triangle" }
+    AxisWord { number: -4168, own: "x", name: "x" }
+]
+
+/// Values of a list that a chart keeps itself.
+const MAX_CHART_VALUES: u64 = 1_000
+/// Cells of one block that a macro can read as the values of a series.
+const MAX_SERIES_CELLS: u64 = 100_000
+
+/// The elements with the values of a series, and with its labels.
+const VALUES_OF_SERIES: [str; 2] = ["val", "yVal"]
+const LABELS_OF_SERIES: [str; 2] = ["cat", "xVal"]
+const NAME_OF_SERIES: [str; 1] = ["tx"]
+
+const SERIES_GONE: str = "The series was deleted."
+const NO_ERROR_BARS: str = "Macros cannot add error bars here."
+
+fn holder_of(x: office_files.Xml, series: office_files.NodeId, names: [str]) -> Option<office_files.NodeId> {
+    for name in names { if x.child(series, name) is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// The cells behind the name, the labels, or the values of a series.
+fn cells_behind(x: office_files.Xml, series: office_files.NodeId, names: [str]) -> Option<str> {
+    let at = x.first_element(holder_of(x, series, names)?)
+    while at is .Some(id) {
+        if x.child(id, "f") is .Some(formula) { return .Some(x.text(formula)) }
+        at = x.next_element(id)
+    }
+    .None
+}
+
+/// What the file says about the values of a series: the cells, or a list of its own.
+@derive(Eq)
+struct ShownValues { cells: Option<str>, list: Vec<str> = [], has_numbers: bool = false }
+
+fn shown_values(x: office_files.Xml, series: office_files.NodeId, names: [str]) -> ShownValues {
+    let out = ShownValues { cells: cells_behind(x, series, names) }
+    if out.cells.is_some() { return out }
+    let .Some(holder) = holder_of(x, series, names) else { return out }
+    let .Some(list) = x.first_element(holder) else { return out }
+    out.has_numbers = x.tag(list).starts_with("num")
+    let at = x.first_element(list)
+    let seen: u64 = 0
+    while at is .Some(id) {
+        if seen == MAX_CHART_VALUES { break }
+        if x.is(id, "pt") {
+            seen += 1
+            if x.child(id, "v") is .Some(value) { out.list.push(x.text(value)) }
+        }
+        at = x.next_element(id)
+    }
+    out
+}
+
+/// A number that is written in full, as files have it.
+fn plain_number(text: str) -> Option<f64> {
+    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(number) { .Some(number) } else { .None }
+}
+
+/// The values of a series, read from its cells or from the chart.
+fn series_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shown: ShownValues) -> Vec<vba.Value> fails { vba.Fault } {
+    let out: Vec<vba.Value> = []
+    let .Some(cells) = shown.cells else {
+        for text in shown.list {
+            let number: Option<f64> = if shown.has_numbers { plain_number(text) } else { .None }
+            out.push(if number is .Some(v) { vba.Value.Double(v) } else { new_text(mut m, text) })
+        }
+        return out
+    }
+    let range = sheet_range(mut m, ask, m.app.active, cells)?
+    let sheet = m.app.book.ranges.sheet(range)?
+    for area in m.app.book.ranges.all(range)? {
+        vba.charge_steps(mut m, ask, area.cells())?
+        if area.cells() > MAX_SERIES_CELLS { fail vba.Fault.limit("The series has too many values.") }
+        for row in area.top..=area.bottom { for col in area.left..=area.right { out.push(cell_value(mut m, sheet, row, col, false)?) } }
+    }
+    out
+}
+
+/// How a series is called: a typed name, or what its cells say.
+struct SeriesName { typed: Option<str>, shown: ShownValues }
+
+fn name_in(x: office_files.Xml, series: office_files.NodeId) -> SeriesName {
+    let typed: Option<str> = .None
+    if x.path(series, ["tx", "v"]) is .Some(id) { typed = .Some(x.text(id)) }
+    SeriesName { typed, shown: shown_values(x, series, NAME_OF_SERIES) }
+}
+
+fn series_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: SeriesName, nth: u64) -> str fails { vba.Fault } {
+    if own.typed is .Some(name) { return name.clone() }
+    let words: Vec<str> = []
+    for value in series_values(mut m, ask, own.shown)? { words.push(vba.to_str(m.heap, value)?) }
+    let name = std.text.join(words, " ")
+    if name.is_empty() { "Series$nth" } else { name }
+}
+
+// What macros write
+
+/// Splits the inside of "=SERIES(...)" at its commas.
+fn series_arguments(formula: str) -> Option<Vec<str>> {
+    let start = without_equals("${formula.trim()}")
+    let text = start.trim()
+    let head = "series("
+    if text.len() <= head.len() || !text.ends_with(")") { return .None }
+    for i in 0..head.len() { if (text.byte(i) | 0x20) != (head.byte(i) | 0x20) { return .None } }
+    let parts: Vec<str> = []
+    let (from, end) = (head.len(), text.len() - 1)
+    let quote: u8 = 0
+    let depth: i64 = 0
+    for i in head.len()..end {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            continue
+        }
+        match c {
+            '"' | '\'' => { quote = c }
+            '(' | '{' => { depth += 1 }
+            ')' | '}' => { depth -= 1 }
+            ',' if depth == 0 => {
+                parts.push("${text[from..i].trim()}")
+                from = i + 1
+            }
+            _ => {}
+        }
+    }
+    parts.push("${text[from..end].trim()}")
+    .Some(parts)
+}
+
+/// Reads a text such as {1,2.5} or {"A","B"}.
+fn values_in_text(given: str) -> Option<std.json.Value> {
+    if given.len() < 2 || !given.starts_with("{") || !given.ends_with("}") { return .None }
+    let text = given[1..given.len() - 1]
+    let out: Vec<std.json.Value> = []
+    let at = after_spaces(text, 0)
+    while at < text.len() {
+        if text.byte(at) == '"' {
+            let end = at + 1
+            // Two quotes are one that belongs to the text.
+            while end < text.len() && (text.byte(end) != '"' || end + 1 < text.len() && text.byte(end + 1) == '"') {
+                end += if text.byte(end) == '"' { 2 } else { 1 }
+            }
+            if end >= text.len() { return .None }
+            out.push(json_text("${text[at + 1..end]}".replace("\"\"", "\"")))
+            at = after_spaces(text, end + 1)
+            if at < text.len() && text.byte(at) == ',' { at = after_spaces(text, at + 1) }
+        } else {
+            let end = text.find_from(",", at) catch { std.NotFound { .. } => text.len() }
+            out.push(short_number(plain_number("${text[at..end].trim()}")?))
+            at = after_spaces(text, std.num.min(end + 1, text.len()))
+        }
+    }
+    .Some(json_list(move out))
+}
+
+fn after_spaces(text: view str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) >= 9 && text.byte(at) <= 13) { at += 1 }
+    at
+}
+
+/// Text after the last exclamation mark, with what is before it.
+struct AddressText { sheet: str, area: Option<sheet_model.Area> }
+
+fn split_address(text: str) -> AddressText {
+    let mark = std.text.rfind(text, "!") catch { std.NotFound { .. } => return AddressText { sheet: "", area: .None } }
+    AddressText { sheet: text[0..mark].clone(), area: sheet_model.Area.parse("${text[mark + 1..text.len()]}".replace("$", "")) }
+}
+
+/// The cells of a formula, with dollar signs.
+fn fixed_cells(text: str) -> str {
+    let own = split_address(text)
+    if own.area is .Some(area) { "${own.sheet}!${sheet_drawings.absolute(area)}" } else { text.clone() }
+}
+
+/// The name of the cells that a value means: a range, or a text such as "=Data!$B$1:$B$5".
+fn series_source_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> str fails { vba.Fault } {
+    let range = if value is .Text(id) {
+        sheet_range(mut m, ask, m.app.active, without_equals(m.heap.str_of(id).to_owned()))?
+    } else {
+        range_argument(m, value)?
+    }
+    let areas = m.app.book.ranges.all(range)?
+    if areas.len() != 1 { fail vba.Fault.application("A series shows cells that lie next to each other.") }
+    m.app.book.name(m.app.book.ranges.sheet(range)?, areas[0])?
+}
+
+/// The name of cells in a text, as [[series_source_name]] gives it.
+fn series_source_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, text: str) -> str fails { vba.Fault } {
+    let value = new_text(mut m, text)
+    series_source_name(mut m, ask, value)?
+}
+
+/// A number without a dot when it needs none, as it can become a text in a list with others.
+fn short_number(v: f64) -> std.json.Value {
+    if std.f64.abs(v) < 1e15 && std.f64.floor(v) == v { std.json.Value.from_i64(v.to_i64()) } else { std.json.Value.from_f64(v) }
+}
+
+/// Cells, or a list of values, as the operation takes them.
+fn series_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> std.json.Value fails { vba.Fault } {
+    let given: Vec<vba.Value> = [value]
+    match value {
+        .Text(id) => {
+            let inside = m.heap.str_of(id).to_owned().trim().clone()
+            if values_in_text(without_equals(inside)) is .Some(list) { return list }
+            return json_text(series_source_name(mut m, ask, value)?)
+        }
+        .Array(id) => {
+            if m.heap.arrays[id.to_u64()].value.items.len() > MAX_CHART_VALUES {
+                fail vba.Fault.application("A list for a chart has at most 1000 values. Write them to cells and use their range.")
+            }
+            given = m.heap.arrays[id.to_u64()].value.items.clone()
+        }
+        .Empty => { return .Null }
+        _ => if value.is_object() { return json_text(series_source_name(mut m, ask, value)?) }
+    }
+    let out: Vec<std.json.Value> = []
+    for item in given {
+        let own = vba.plain(mut m, ask, item)?
+        out.push(match own {
+            .Empty | .Null | .Error(_) => std.json.Value.Null
+            .Text(id) => json_text(m.heap.str_of(id).to_owned())
+            _ => short_number(vba.to_double(m.heap, own)?)
+        })
+    }
+    json_list(move out)
+}
+
+// Members
+
+fn series_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match own.kind {
+        .SeriesList => { return series_list_get(mut m, ask, own, name, mut args)? }
+        .Trendlines => { return trendlines_get(mut m, ask, own, name, mut args)? }
+        .Groups => { return groups_get(mut m, ask, own, name, mut args)? }
+        _ => {}
+    }
+    let file = chart_file(mut m, ask, own.chart)?
+    let area = plot_area(m.app, file)?
+    let found = own.find(xml_in(m.app, file), file.root)
+    match own.kind {
+        .Series => {
+            let series = found ?? fail vba.Fault.with(424, SERIES_GONE)
+            series_get(mut m, ask, own, SeriesAt { file, area, series }, name, mut args)?
+        }
+        .Points => {
+            let series = found ?? fail vba.Fault.with(424, SERIES_GONE)
+            let shown = shown_values(xml_in(m.app, file), series, VALUES_OF_SERIES)
+            let count = series_values(mut m, ask, shown)?.len()
+            match name {
+                "count" => .Long(count.to_i32())
+                "" | "item" => {
+                    let given = args.bind(["index"])?
+                    let at = long_of(mut m, ask, given[0], 0)?
+                    if at < 1 || at.to_u64() > count { fail vba.Fault.with(9, "The series has no such point.") }
+                    part_value(mut m, own.item(.Point, at.to_u64()))
+                }
+                _ => { fail no_member() }
+            }
+        }
+        .Point => {
+            let label = own.item(.PointLabel, own.item)
+            match name {
+                "hasdatalabel" => .Bool(has_labels(xml_in(m.app, file), label.find(xml_in(m.app, file), file.root)))
+                "datalabel" => part_value(mut m, label)
+                "applydatalabels" => apply_labels(mut m, ask, label, mut args)?
+                "markerstyle" | "markersize" => {
+                    let x: view office_files.Xml = xml_in(m.app, file)
+                    let holder = own.next(.Series).find(x, file.root)
+                    if found is .Some(point) { if x.child(point, "marker").is_some() { holder = found } }
+                    marker_fact(x, holder, name)
+                }
+                "explosion" => .Long(0)
+                "name" => new_text(mut m, "S${own.series}P${own.item}")
+                "delete" => { fail vba.Fault.with(438, "Delete the cell of a point instead.") }
+                _ => { fail no_member() }
+            }
+        }
+        .Labels | .PointLabel => {
+            if !has_labels(xml_in(m.app, file), found) { fail vba.Fault.application("The series has no labels.") }
+            if own.kind is .Labels && (name == "item" || name.is_empty() && !args.is_empty()) {
+                let given = args.bind(["index"])?
+                return part_value(mut m, own.item(.PointLabel, std.num.max(long_of(mut m, ask, given[0], 1)?, 1).to_u64()))
+            }
+            let labels = found ?? fail no_member()
+            labels_get(mut m, ask, own, file, labels, name)?
+        }
+        .Trendline => {
+            let line = found ?? fail vba.Fault.with(424, "The trendline was deleted.")
+            trendline_get(mut m, ask, own, file, line, name)?
+        }
+        .Group => {
+            let plot = found ?? fail vba.Fault.with(424, "The chart is empty.")
+            group_get(mut m, ask, own, SeriesAt { file, area, series: plot }, name, mut args)?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Where a series, or a plot, is in the file of its chart.
+@derive(Copy)
+struct SeriesAt { file: ChartFile, area: office_files.NodeId, series: office_files.NodeId }
+
+fn series_list_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let area = plot_area(m.app, file)?
+    let count = series_in(m.app, file)?
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let nth: u64 = 0
+            if index is .Text(id) {
+                let wanted = m.heap.str_of(id).to_owned()
+                nth = series_named(mut m, ask, SeriesAt { file, area, series: area }, wanted)?
+            } else {
+                let at = vba.to_long(m.heap, index)?
+                if at >= 1 && at.to_u64() <= count { nth = at.to_u64() }
+            }
+            if nth == 0 { fail vba.Fault.with(9, "The chart has no such series.") }
+            part_value(mut m, series_part(own.chart, .Series, nth))
+        }
+        "newseries" => {
+            format_chart(mut m, ask, own.chart, [text_field("part", "series"), truth_field("add", true)])?
+            show_legend(mut m, ask, own.chart)?
+            part_value(mut m, series_part(own.chart, .Series, count + 1))
+        }
+        "add" => {
+            let given = args.bind(["source", "rowcol", "serieslabels", "categorylabels", "replace"])?
+            let source = range_argument(m, given[0])?
+            let in_columns = plot_by(mut m, ask, given[1])?
+            let number = type_with(xml_in(m.app, file), area, 1)
+            let kind = chart_type(mut m, number)?
+            let sheet = m.app.book.ranges.sheet(source)?
+            let data = chart_data(mut m, ask, sheet, m.app.book.ranges.all(source)?, kind, in_columns)?
+            for item in data.series {
+                let fields: Vec<OpField> = [text_field("part", "series"), truth_field("add", true), text_field("values", m.app.book.name(sheet, item.values)?)]
+                if item.name is .Some(cell) { fields.push(text_field("text", m.app.book.name(sheet, cell)?)) }
+                if data.categories is .Some(cells) { fields.push(text_field("categories", m.app.book.name(sheet, cells)?)) }
+                format_chart(mut m, ask, own.chart, fields)?
+            }
+            show_legend(mut m, ask, own.chart)?
+            part_value(mut m, series_part(own.chart, .Series, count + 1))
+        }
+        "extend" | "paste" => { fail vba.Fault.with(438, "Set Series.Values and Series.XValues to the longer range instead.") }
+        _ => { fail no_member() }
+    }
+}
+
+/// The number of the series with a name, or 0.
+fn series_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: SeriesAt, wanted: str) -> u64 fails { vba.Fault } {
+    // The names of all are taken first, as reading cells can change the file.
+    let names: Vec<SeriesName> = []
+    let x: view office_files.Xml = xml_in(m.app, at.file)
+    for place in sheet_drawings.series_places(x, at.area) { names.push(name_in(x, place.series)) }
+    for i in 0..names.len() { if is_same_text(series_name(mut m, ask, names[i], i + 1)?, wanted) { return i + 1 } }
+    0
+}
+
+fn series_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, at: SeriesAt, name: str, mut args: vba.Args,
+) -> vba.Value fails { vba.Fault } {
+    let x: view office_files.Xml = xml_in(m.app, at.file)
+    match name {
+        "" | "name" => {
+            let known = name_in(x, at.series)
+            let text = series_name(mut m, ask, known, own.series)?
+            new_text(mut m, text)
+        }
+        "values" | "xvalues" => {
+            let shown = shown_values(x, at.series, if name == "values" { VALUES_OF_SERIES } else { LABELS_OF_SERIES })
+            let of_values = shown_values(x, at.series, VALUES_OF_SERIES)
+            let values = series_values(mut m, ask, shown)?
+            if values.is_empty() && name == "xvalues" {
+                // Without labels, the points have numbers.
+                for i in 0..series_values(mut m, ask, of_values)?.len() { values.push(.Long(i.to_i32() + 1)) }
+            }
+            m.heap.new_list(1, move values)?
+        }
+        "formula" | "formulalocal" | "formular1c1" => {
+            let known = name_in(x, at.series)
+            let title = if known.typed is .Some(typed) { "\"$typed\"" } else if known.shown.cells is .Some(cells) { fixed_cells(cells) } else { "" }
+            let lists = [shown_values(x, at.series, LABELS_OF_SERIES), shown_values(x, at.series, VALUES_OF_SERIES)]
+            let text = "=SERIES($title"
+            for shown in lists {
+                text.push(",")
+                if shown.cells is .Some(cells) {
+                    text.push(fixed_cells(cells))
+                    continue
+                }
+                if shown.list.is_empty() { continue }
+                let words: Vec<str> = []
+                for value in series_values(mut m, ask, shown)? {
+                    let word = vba.to_str(m.heap, value)?
+                    words.push(if value is .Text(_) { "\"$word\"" } else { word })
+                }
+                text.push("{${std.text.join(words, ",")}}")
+            }
+            new_text(mut m, "$text,${own.series})")
+        }
+        "charttype" => {
+            let .Some(plot) = sheet_drawings.plot_with(x, at.area, own.series) else { return .Long(USUAL_TYPE) }
+            .Long(type_number(x, plot, .Some(at.series)))
+        }
+        "axisgroup" => .Long(if sheet_drawings.is_on_second(x, at.area, own.series) { 2 } else { 1 })
+        "plotorder" | "index" => .Long(own.series.to_i32())
+        "smooth" => .Bool(is_on(x, at.series, "smooth"))
+        "hasdatalabels" => .Bool(has_labels(x, x.child(at.series, "dLbls")))
+        "datalabels" => {
+            if args.is_empty() { return part_value(mut m, own.next(.Labels)) }
+            let given = args.bind(["index"])?
+            let number = std.num.max(long_of(mut m, ask, given[0], 1)?, 1)
+            part_value(mut m, own.item(.PointLabel, number.to_u64()))
+        }
+        "applydatalabels" => apply_labels(mut m, ask, own.next(.Labels), mut args)?
+        "points" => list_or_item(mut m, ask, own.next(.Points), mut args)?
+        "trendlines" => list_or_item(mut m, ask, own.next(.Trendlines), mut args)?
+        "markerstyle" | "markersize" => marker_fact(x, .Some(at.series), name)
+        "markerbackgroundcolor" | "markerforegroundcolor" => {
+            let color: Option<drawing.Color> = .None
+            if x.path(at.series, ["marker", "spPr"]) is .Some(shape) { color = solid_color(m.app, x, shape) }
+            color_number(color ?? WHITE)
+        }
+        "haserrorbars" | "hasleaderlines" | "shadow" | "isfiltered" => .Bool(false)
+        "invertifnegative" => .Bool(is_on(x, at.series, "invertIfNegative"))
+        "explosion" => .Long(0)
+        "gapwidth" | "overlap" => {
+            let none = vba.Args.new([])
+            chart_part_member(mut m, ask, own.next(.Group), name, mut none)?
+        }
+        "delete" => {
+            change_part(mut m, ask, own, truth_field("delete", true))?
+            .Empty
+        }
+        "clearformats" => .Empty
+        "errorbar" => { fail vba.Fault.with(438, NO_ERROR_BARS) }
+        "copy" | "paste" => { fail vba.Fault.with(438, "Add a series with SeriesCollection.NewSeries instead of copying one.") }
+        _ => { fail no_member() }
+    }
+}
+
+/// The size or the shape of the marks of a series or a point.
+fn marker_fact(x: office_files.Xml, holder: Option<office_files.NodeId>, name: str) -> vba.Value {
+    let marker: Option<office_files.NodeId> = .None
+    if holder is .Some(id) { marker = x.child(id, "marker") }
+    let .Some(own) = marker else { return .Long(if name == "markersize" { 5 } else { AUTOMATIC }) }
+    if name == "markersize" { return .Long(long_from(val_number(x, own, "size") ?? 5.0)) }
+    .Long(number_of_word(CHART_MARKS, x.val(own, "symbol") ?? "", AUTOMATIC))
+}
+
+fn series_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    match own.kind {
+        .Labels | .PointLabel => labels_put(mut m, ask, own, name, value)?
+        .Trendline => trendline_put(mut m, ask, own, name, value)?
+        .Group => group_put(mut m, ask, own, name, value)?
+        .Point => { if !mark_put(mut m, ask, own, name, value)? { fail no_member() } }
+        .Series => { if !mark_put(mut m, ask, own, name, value)? { series_put(mut m, ask, own, name, value)? } }
+        _ => { fail no_member() }
+    }
+}
+
+/// Settings of a series or a point that macros can make, and that change nothing here.
+const UNSHOWN_OF_SERIES: [str; 16] = [
+    "markerforegroundcolor", "markerforegroundcolorindex", "explosion", "shadow", "invertifnegative", "invertcolor", "invertcolorindex"
+    "barshape", "has3deffect", "hasleaderlines", "picturetype", "pictureunit2", "applypicttoend", "applypicttofront", "applypicttosides"
+    "isfiltered"
+]
+
+/// Changes what a series and a point both have. Gives false for other members.
+fn mark_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    let field = match name {
+        "markerstyle" => {
+            let mark = word_of_number(CHART_MARKS, long_of(mut m, ask, value, AUTOMATIC)?) catch {
+                vba.Fault { .. } => fail vba.Fault.application("Marks cannot be pictures here.")
+            }
+            text_field("marker", mark)
+        }
+        "markersize" => whole_field("marker_size", std.num.clamp(long_of(mut m, ask, value, 5)?, 2, 72).to_i64())
+        "markerbackgroundcolor" => {
+            let color = vba.plain(mut m, ask, value)?
+            text_field("marker_fill", color_text(m.heap, color)?)
+        }
+        "markerbackgroundcolorindex" => {
+            let index = vba.plain(mut m, ask, value)?
+            text_field("marker_fill", indexed(vba.to_long(m.heap, index)?)?)
+        }
+        "hasdatalabel" | "hasdatalabels" => {
+            let labels = if own.kind is .Point { own.item(.PointLabel, own.item) } else { own.next(.Labels) }
+            if truth_of(mut m, ask, value, false)? {
+                let none = vba.Args.new([])
+                let _ = apply_labels(mut m, ask, labels, mut none)?
+            } else {
+                change_part(mut m, ask, labels, truth_field("delete", true))?
+            }
+            return true
+        }
+        _ => {
+            if !is_in(name, UNSHOWN_OF_SERIES) { return false }
+            vba.note(mut m, CHART_LOOKS)
+            return true
+        }
+    }
+    change_part(mut m, ask, own, field)?
+    true
+}
+
+fn series_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let field = match name {
+        "name" => {
+            if value.is_object() { text_field("text", "=${series_source_name(mut m, ask, value)?}") } else {
+                let text = text_of(mut m, ask, value)?
+                text_field("text", if text.starts_with("=") { "=${series_source_text(mut m, ask, text)?}" } else { text })
+            }
+        }
+        "values" | "xvalues" => {
+            let source = series_source(mut m, ask, value)?
+            change_part(mut m, ask, own, op_field(if name == "values" { "values" } else { "categories" }, source))?
+            return show_legend(mut m, ask, own.chart)?
+        }
+        "formula" | "formulalocal" | "formular1c1" => { return put_series_formula(mut m, ask, own, value)? }
+        "smooth" => truth_field("smooth", truth_of(mut m, ask, value, false)?)
+        "axisgroup" => text_field("axis", if long_of(mut m, ask, value, 1)? == 2 { "second" } else { "first" })
+        "charttype" => {
+            let number = long_of(mut m, ask, value, USUAL_TYPE)?
+            return set_series_type(mut m, ask, own, number)?
+        }
+        "gapwidth" | "overlap" => { return group_put(mut m, ask, own.next(.Group), name, value)? }
+        "plotorder" => {
+            if long_of(mut m, ask, value, 1)?.to_i64() == own.series.to_i64() { return }
+            fail vba.Fault.with(438, "The order of series cannot be changed here. Add them in the order that you want.")
+        }
+        "haserrorbars" => {
+            if truth_of(mut m, ask, value, false)? { fail vba.Fault.with(438, NO_ERROR_BARS) }
+            return
+        }
+        _ => { fail no_member() }
+    }
+    change_part(mut m, ask, own, field)?
+}
+
+const SERIES_FORMULA_HELP: str = "The formula of a series looks like =SERIES(Data!$$B$$1,Data!$$A$$2:$$A$$5,Data!$$B$$2:$$B$$5,1)."
+
+fn put_series_formula(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, value: vba.Value) fails { vba.Fault } {
+    let formula = text_of(mut m, ask, value)?
+    let parts = series_arguments(formula) ?? fail vba.Fault.application(SERIES_FORMULA_HELP)
+    if parts.len() < 3 { fail vba.Fault.application(SERIES_FORMULA_HELP) }
+    let title = parts[0].clone()
+    let fields = own.keys()
+    if title.is_empty() {
+        fields.push(null_field("text"))
+    } else if title.len() >= 2 && title.starts_with("\"") && title.ends_with("\"") {
+        fields.push(text_field("text", "${title[1..title.len() - 1]}".replace("\"\"", "\"")))
+    } else {
+        fields.push(text_field("text", "=${series_source_text(mut m, ask, title)?}"))
+    }
+    for i in 1..3 {
+        let part = parts[i].clone()
+        let source: std.json.Value = if values_in_text(part) is .Some(list) { list } else if part.is_empty() { .Null } else {
+            json_text(series_source_text(mut m, ask, part)?)
+        }
+        fields.push(op_field(if i == 1 { "categories" } else { "values" }, source))
+    }
+    format_chart(mut m, ask, own.chart, fields)?
+}
+
+/// Gives one series of a chart another type.
+fn set_series_type(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, number: i32) fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let area = plot_area(m.app, file)?
+    if series_in(m.app, file)? == 1 { return set_chart_type(mut m, ask, own.chart, number)? }
+    let kind = chart_type(mut m, number)?
+    let old = USUAL_TYPE
+    let x: view office_files.Xml = xml_in(m.app, file)
+    if sheet_drawings.plot_with(x, area, own.series) is .Some(plot) { old = type_number(x, plot, own.find(x, file.root)) }
+    if old == number { return }
+    let old_name = if type_place(old).is_some() { chart_type(mut m, old)?.name } else { "" }
+    if old_name != kind.name { change_part(mut m, ask, own, text_field("type", kind.name))? }
+    let mark = if kind.marks { "auto" } else { "none" }
+    if kind.name == "line" { change_part(mut m, ask, own, text_field("marker", mark))? }
+    if kind.name == "scatter" {
+        let fields: Vec<OpField> = [text_field("marker", mark), truth_field("smooth", kind.smooth)]
+        if !kind.lines { fields.push(text_field("line", "none")) }
+        change_part_with(mut m, ask, own, fields)?
+        if kind.lines { chart_part_set(mut m, ask, own.with_look(.Line), "visible", .Bool(true))? }
+    }
+    // Series of one type are stacked together.
+    if kind.is_stackable() { change_part(mut m, ask, own.next(.Group), text_field("stacking", kind.stacking))? }
+}

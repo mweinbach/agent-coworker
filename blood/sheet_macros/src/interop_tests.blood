@@ -205,6 +205,17 @@ fn event_of(words: str) -> Event {
         "click" => .BeforeDoubleClick(cell.top, cell.left)
         "menu" => .BeforeRightClick
         "link" => .FollowHyperlink(cell.top, cell.left)
+        "chart" => {
+            let (nth, more) = split_word(rest)
+            let (word, own) = split_word(more)
+            .Chart(ChartAction { name: own, nth: std.num.parse_u64(nth) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }, what: match word {
+                "activate" => .Activate
+                "deactivate" => .Deactivate
+                "resize" => .Resize
+                "menu" => .BeforeRightClick
+                _ => .BeforeDoubleClick
+            } })
+        }
         _ => .Selected
     }
 }

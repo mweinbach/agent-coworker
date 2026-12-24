@@ -1,0 +1,41 @@
+/// How long macros take that make shapes and charts. `crates/cowork-office/src/blood_interop/sheet_macros_drawings.rs` measures the
+/// same in Rust.
+namespace sheet_macros
+
+fn bench_drawing(mut b: std.perf.Bencher, code: str) -> u64 {
+    let table = "ws.Range(\"A1:C1\").Value = Array(\"City\", \"Plan\", \"Actual\")\nFor i = 2 To 5\nws.Cells(i, 1).Value = \"Town \" & i\nws.Cells(i, 2).Value = i\nws.Cells(i, 3).Value = i * 2\nNext\n"
+    bench_macro(mut b, false, "Dim c As Chart, s As Shape\n$table$code")
+}
+
+/// A new chart with 50 changes of its looks.
+pub fn bench_drawing_chart_looks(mut b: std.perf.Bencher) -> u64 {
+    bench_drawing(mut b, "Set c = ws.ChartObjects.Add(100, 20, 400, 250).Chart
+c.SetSourceData ws.Range(\"A1:C5\")
+c.HasTitle = True
+For i = 1 To 5
+c.ChartTitle.Text = \"Sales \" & i
+c.ChartTitle.Font.Size = 10 + i
+c.ChartArea.Format.Fill.ForeColor.RGB = i * 1000
+c.PlotArea.Interior.Color = i * 2000
+c.Axes(2).MaximumScale = 100 + i
+c.Axes(2).MajorGridlines.Format.Line.Weight = i
+c.Axes(1).TickLabels.Font.Bold = True
+c.SeriesCollection(1).Format.Fill.ForeColor.RGB = i * 3000
+c.SeriesCollection(2).Format.Line.Weight = i
+c.ChartGroups(1).GapWidth = 50 + i
+Next")
+}
+
+/// 200 shapes that are added, dressed, and moved.
+pub fn bench_drawing_shapes(mut b: std.perf.Bencher) -> u64 {
+    bench_drawing(mut b, "For i = 1 To 200
+Set s = ws.Shapes.AddShape(1, i, i, 20, 20)
+s.Name = \"S\" & i
+s.Fill.ForeColor.RGB = i
+s.TextFrame.Characters.Text = \"Text \" & i
+Next
+For i = 1 To 200
+ws.Shapes(\"S\" & i).Left = 400 - i
+ws.Shapes(\"S\" & i).IncrementTop 5
+Next")
+}

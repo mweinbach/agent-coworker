@@ -129,6 +129,7 @@ fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move byt
     m.app.open_fill = .None
     m.app.shown = ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }
     m.app.openings += 1
+    m.app.drawings.open_again()
     m.app.forms.forget_cells()
     m.app.pivots.forget()
     m.app.active = first_sheet(m.app.book)

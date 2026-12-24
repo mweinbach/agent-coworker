@@ -76,7 +76,7 @@ fn new_excel(move book: Book, file_name: str) -> Excel {
     Excel {
         book, file_name: file_name.clone(), active, sheet_modules: std.BTreeMap.new(), selections: std.BTreeMap.new()
         settings: std.BTreeMap.new(), words: Words.new(), shown: ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }, sheet_state: SheetThings {}
-        drawings: DrawingThings {}, pivots: PivotThings {}, forms: macro_forms.Forms.new([])
+        drawings: DrawingThings.new(), pivots: PivotThings {}, forms: macro_forms.Forms.new([])
     }
 }
 

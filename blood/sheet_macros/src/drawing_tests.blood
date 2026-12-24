@@ -1,0 +1,257 @@
+/// What macros do with shapes and charts where Rust does something else, and what strange macros and files do.
+namespace sheet_macros
+
+/// What a macro prints on a workbook, and then its error or how many operations it made.
+fn told_with(book: Vec<u8>, code: str, limits: vba.Limits) -> str {
+    let said = "Private Sub Said()\nDebug.Print Err.Number & \" \" & Err.Description\nErr.Clear\nEnd Sub\n"
+    let main = "Sub Main()\nDim i As Long, j As Long, s As Object, t As Object, c As Chart, v, x As String\n$code\nEnd Sub"
+    let heard = Heard {}
+    let clock: u64 = 0
+    let done = try code_of(modules_with("$said$main")).run(book.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+        .Elapsed => { clock += 1; .Count(clock) }
+        _ => usual_answer(r, mut heard)
+    } }, limits, 7)
+    heard.lines.push(match done {
+        .Ok(out) => {
+            // What the macro made has to be fit for the file.
+            let changed = if out.ops.is_empty() { true } else { (try with_ops(book.clone(), json_list(out.ops.clone()))) is .Ok(_) }
+            if changed { "${out.ops.len()} operations" } else { "The operations cannot be applied." }
+        }
+        .Err(fault) => if fault.kind == .Limit { "limit: ${clipped(fault.text)}" } else { clipped(fault.text) }
+    })
+    std.text.join(heard.lines, "|")
+}
+
+fn drawn_told(book: Vec<u8>, code: str) -> str { told_with(book, code, FIXTURE_LIMITS) }
+
+test "a new shape can be put behind others at once" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let code = "Set s = Sheets(\"Other\").Shapes.AddShape(1, 5, 5, 20, 20)\ns.ZOrder msoSendToBack\ns.Name = \"Back\"\nDebug.Print Sheets(\"Other\").Shapes(1).Name; s.ZOrderPosition"
+        assert drawn_told(book, code) == "Back 1 |3 operations"
+    }
+}
+
+test "a wrong look of a shape fails where it is set, and the macro can go on" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let code = "On Error Resume Next
+Set s = Sheets(\"Other\").Shapes.AddConnector(1, 5, 5, 20, 20)
+s.TextFrame.Characters.Text = \"no\": Said
+s.Line.Weight = 5000: Said
+s.Line.Weight = 5: Said
+Set t = Sheets(\"Other\").Shapes(\"Box\")
+t.TextFrame2.TextRange.Font.Size = 0: Said
+t.TextFrame2.TextRange.Font.Size = 20: Said
+t.AutoShapeType = 5: Said
+t.OnAction = \"What is this\": Said
+Sheets(\"Other\").Shapes(\"Small\").Rotation = 9: Said
+Debug.Print s.Line.Weight; t.TextFrame2.TextRange.Font.Size; t.AutoShapeType"
+        let wanted = "1004 Only shapes and text boxes hold text.|1004 \"line_width\" is between 0 and 1584 points.|0 |1004 A font size is between 1 and 4000.|0 |0 |1004 \"What is this\" is not the name of a macro. Write it like \"Update\" or \"Module1.Update\".|1004 A chart cannot be turned or mirrored.| 5  20  5 |3 operations"
+        assert drawn_told(book, code) == wanted
+    }
+}
+
+test "the fill of a style becomes transparent, and a shape without a fill stays as it is" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let code = "Set s = ActiveSheet.Shapes.AddShape(1, 5, 5, 20, 20)
+v = s.Fill.ForeColor.RGB
+s.Fill.Transparency = 0.25
+Debug.Print s.Fill.Transparency; s.Fill.ForeColor.RGB = v
+s.Fill.Visible = msoFalse
+s.Fill.Transparency = 0.5
+Debug.Print s.Fill.Transparency; s.Fill.Visible"
+        assert drawn_told(book, code) == " 0.25 True| 0  0 |3 operations"
+    }
+}
+
+test "labels of a series can be used one by one" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let code = "Set c = Sheets(\"Other\").ChartObjects(1).Chart
+c.SeriesCollection(1).HasDataLabels = True
+c.SeriesCollection(1).DataLabels(2).Font.Bold = True
+For Each s In c.SeriesCollection(1).DataLabels
+x = x & \",\" & TypeName(s) & s.Font.Bold
+Next
+Debug.Print c.SeriesCollection(1).DataLabels.Count; x"
+        assert drawn_told(book, code) == " 4 ,DataLabelFalse,DataLabelTrue,DataLabelFalse,DataLabelFalse|2 operations"
+    }
+}
+
+test "names of new shapes tell what they are" {
+    for (outline, name) in [
+        ("rect", "Rectangle"), ("roundRect", "Rounded Rectangle"), ("text_box", "TextBox"), ("line", "Straight Connector"), ("parallelogram", "Parallelogram")
+        ("flowChartManualInput", "Manual Input"), ("star5", "Star5"), ("leftRightArrow", "Left Right Arrow"), ("flowChart", ""), ("", "")
+    ] { assert "$outline ${usual_name(outline)}" == "$outline $name" }
+}
+
+test "a cell that was refused is not forgotten when a look is checked after it" {
+    provide { std.sys.Host } {
+        // The look is checked at once, and with it the cell in the pivot table, which waited until then.
+        let code = "Set s = Sheets(\"Other\").Shapes.AddTextbox(1, 1, 1, 9, 9)\nSheets(\"Other\").Range(\"B10\").Value = 1\nOn Error Resume Next\ns.Fill.Transparency = 0.5\ns.Name = \"New\""
+        let made = drawn_told(pivot_book()?, code)
+        assert made.contains("is part of the pivot table")
+    }
+}
+
+test "a sheet with many shapes can still get a chart" {
+    provide { std.sys.Host } {
+        let code = "For i = 1 To 500: ActiveSheet.Shapes.AddShape 1, i, i, 9, 9: Next\nActiveSheet.ChartObjects.Add 1, 1, 99, 99\nDebug.Print ActiveSheet.Shapes.Count; ActiveSheet.ChartObjects.Count"
+        assert drawn_told(drawn_book()?, code) == " 501  1 |501 operations"
+    }
+}
+
+/// The arguments of a formula with marks around them.
+fn arguments_text(formula: str) -> str {
+    let .Some(all) = series_arguments(formula) else { return "none" }
+    let out = ""
+    for own in all { out.push("[$own]") }
+    out
+}
+
+test "formulas of series are taken apart" {
+    for (formula, wanted) in [
+        ("=SERIES(Data!$$B$$1,Data!$$A$$2:$$A$$5,Data!$$B$$2:$$B$$5,1)", "[Data!$$B$$1][Data!$$A$$2:$$A$$5][Data!$$B$$2:$$B$$5][1]")
+        ("=SERIES('It''s, new'!$$B$$1,,{1,2.5},1)", "['It''s, new'!$$B$$1][][{1,2.5}][1]")
+        ("=series(\"a,\"\"b)\",{\"x,y\",\"}\"},(Data!A1,Data!A3),2)", "[\"a,\"\"b)\"][{\"x,y\",\"}\"}][(Data!A1,Data!A3)][2]")
+        ("=SUM(A1)", "none"), ("=é", "none"), ("=SERIES(", "none"), ("=SERIES(\"é", "none"), ("", "none"), ("=SERIES()", "[]"), ("SERIES", "none")
+    ] { assert "$formula ${arguments_text(formula)}" == "$formula $wanted" }
+}
+
+test "lists of values in formulas are read" {
+    for (text, wanted) in [
+        ("{1,2.5,-3}", "[1,2.5,-3]"), ("{\"a,b\",\"c\"\"d\"}", "[\"a,b\",\"c\\\"d\"]"), ("{}", "[]"), ("{1", "none"), ("Data!A1", "none"), ("", "none"), ("{\"é\"}", "[\"é\"]")
+    ] {
+        let made = if values_in_text(text) is .Some(v) { v.encode() } else { "none" }
+        assert "$text $made" == "$text $wanted"
+    }
+}
+
+const STEPS_ENDED: str = "limit: The macro takes too many steps. It may never end."
+
+/// Tells for each macro how it ends when it ends in another way than expected. An empty text allows any end.
+fn other_ends(book: Vec<u8>, limits: vba.Limits, list: [(str, str)]) -> str {
+    let out = ""
+    for (code, wanted) in list {
+        let made = told_with(book, code, limits)
+        if !wanted.is_empty() && made != wanted { out.push("$code\n    $made\n") }
+        if made.contains("cannot be applied") { out.push("$code\n    $made\n") }
+    }
+    if !out.is_empty() { let _ = dbg(out.clone()) }
+    out
+}
+
+test "macros about shapes and charts that never end are stopped" {
+    provide { std.sys.Host } {
+        assert other_ends(drawn_book()?, FEW, [
+            ("Do: ActiveSheet.Shapes.AddShape 1, 1, 1, 9, 9: Loop", STEPS_ENDED)
+            ("Set s = Sheets(\"Other\").Shapes(1): Do: s.Left = i: i = i + 1: Loop", STEPS_ENDED)
+            ("Set s = Sheets(\"Other\").Shapes(1): Do: v = s.Left: Loop", STEPS_ENDED)
+            ("Set s = Sheets(\"Other\").Shapes(1): Do: s.ZOrder i Mod 2: v = s.Top: i = i + 1: Loop", STEPS_ENDED)
+            ("Set s = Sheets(\"Other\").Shapes(1): Do: Set s = s.Duplicate: Loop", STEPS_ENDED)
+            ("Do: Set s = ActiveSheet.Shapes.AddShape(1, 1, 1, 9, 9): s.Delete: Loop", "limit: The macro uses too many shapes.")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: Do: c.HasTitle = Not c.HasTitle: Loop", STEPS_ENDED)
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: Do: v = c.Axes(2).MaximumScale: Loop", STEPS_ENDED)
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: Do: c.SeriesCollection.NewSeries: Loop", STEPS_ENDED)
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: Do: c.Refresh: Loop", STEPS_ENDED)
+            ("Do: Sheets(\"Other\").ChartObjects(1).Copy: ActiveSheet.Paste: Loop", STEPS_ENDED)
+            ("Do: For Each s In Sheets(\"Other\").Shapes: Next: Loop", STEPS_ENDED)
+        ]) == ""
+    }
+}
+
+test "macros that want too much of shapes get an answer" {
+    provide { std.sys.Host } {
+        assert other_ends(drawn_book()?, SOME, [
+            ("For i = 1 To 100000: ActiveSheet.Shapes.AddShape 1, i, i, 9, 9: Next", "")
+            ("ActiveSheet.Shapes.AddTextbox(1, 1, 1, 9, 9).TextFrame.Characters.Text = String(32768, \"é\")", "A shape holds at most 32767 characters.")
+            ("ActiveSheet.Shapes.AddTextbox(1, 1, 1, 9, 9).TextFrame.Characters.Text = String(30000, vbLf)", "")
+            ("Set s = ActiveSheet.Shapes.AddTextbox(1, 1, 1, 9, 9): For i = 1 To 30: x = x & x & \"ab\": s.TextFrame.Characters.Text = x: Next", "")
+            ("ActiveSheet.Shapes.AddShape 1, 1E300, -1E300, 1E300, 1E300", "")
+            ("Set s = Sheets(\"Other\").Shapes(1): For i = 1 To 400: s.ScaleWidth 1000, 0: Next", "")
+            ("Set s = Sheets(\"Other\").Shapes(1): s.Rotation = 1E308: s.IncrementRotation 1E308: s.IncrementRotation 1E308", "")
+            ("Set s = Sheets(\"Other\").Shapes(1): s.Left = -1E308: s.IncrementLeft 1E308: s.IncrementTop 1E308: Debug.Print s.Left; s.Top", "")
+            ("v = Sheets(\"Other\").Shapes(2147483647).Name", "There is no shape \"2147483647\" on the sheet.")
+            ("v = Sheets(\"Other\").Shapes(-2147483648#).Name", "There is no shape \"-2147483648\" on the sheet.")
+            ("For i = -5 To 200: On Error Resume Next: Sheets(\"Other\").Shapes(1).AutoShapeType = i: Sheets(\"Other\").Shapes(1).ShapeStyle = i: Next", "")
+            ("Sheets(\"Other\").Shapes(1).Name = String(255, \"é\"): Debug.Print Len(Sheets(\"Other\").Shapes(1).Name)", " 255 |1 operations")
+            ("Set s = Sheets(\"Other\").Shapes(1): Debug.Print s.TextFrame.Characters(2147483647, 2147483647).Text; s.TextFrame.Characters(-5, -5).Text", "|0 operations")
+            ("ReDim v(1 To 100000): For i = 1 To 100000: v(i) = \"Box\": Next: Debug.Print Sheets(\"Other\").Shapes.Range(v).Count", "")
+        ]) == ""
+    }
+}
+
+test "macros that want too much of charts get an answer" {
+    provide { std.sys.Host } {
+        assert other_ends(drawn_book()?, SOME, [
+            ("For i = 1 To 100000: ActiveSheet.ChartObjects.Add i, i, 99, 99: Next", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: For i = 1 To 1000: c.SeriesCollection.NewSeries.Values = Array(1, 2): Next", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SetSourceData Cells", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Values = Columns(1): v = c.SeriesCollection(1).Values", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: v = c.SeriesCollection(1).Points(2147483647).Interior.Color", "The series has no such point.")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Points(-1).Interior.Color = 1", "The series has no such point.")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Formula = \"=SERIES(\" & String(30000, \"(\") & \",\"", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Formula = \"=SERIES(,,{\" & String(30000, \"1,\") & \"1},1)\"", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.Axes(2).MinimumScale = 1E308: c.Axes(2).MaximumScale = -1E308: Debug.Print c.Axes(2).MajorUnit", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.Axes(2).MajorUnit = 1E-300: Debug.Print c.Axes(2).MaximumScale", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.HasTitle = True: For i = 1 To 40: x = x & x & \"é\": c.ChartTitle.Text = x: Next", "")
+            ("Set c = Sheets(\"Other\").ChartObjects(1).Chart: c.SeriesCollection(1).Trendlines.Add xlPolynomial, 99", "")
+            ("For i = -5 To 1000: On Error Resume Next: Sheets(\"Other\").ChartObjects(1).Chart.SetElement i: Sheets(\"Other\").ChartObjects(1).Chart.ChartType = i: Next", "")
+        ]) == ""
+    }
+}
+
+/// Reads and changes everything about the shapes and charts of the second sheet.
+const READ_ALL: str = "On Error Resume Next
+For Each s In Sheets(\"Other\").Shapes
+v = s.Name & s.Type & s.AutoShapeType & s.Left & s.Top & s.Width & s.Height & s.Fill.ForeColor.RGB & s.Line.Weight & s.TextFrame.Characters.Text & s.OnAction & s.Hyperlink.Address
+s.Left = 5: s.Fill.Transparency = 0.5: s.TextFrame.Characters.Text = \"x\": s.ZOrder 0
+Next
+Set c = Sheets(\"Other\").ChartObjects(1).Chart
+v = c.ChartType & c.HasTitle & c.HasLegend & c.PlotBy & c.ChartGroups.Count & c.SeriesCollection.Count
+For i = 0 To 3
+v = c.SeriesCollection(i).Name & c.SeriesCollection(i).Formula & c.SeriesCollection(i).ChartType & c.SeriesCollection(i).AxisGroup
+v = c.SeriesCollection(i).Points(1).Format.Fill.ForeColor.RGB & c.SeriesCollection(i).Trendlines(1).Type & c.SeriesCollection(i).DataLabels.Position
+For Each t In c.SeriesCollection(i).Values: Next
+v = c.Axes(i).MaximumScale & c.Axes(i).MinimumScale & c.Axes(i).MajorUnit & c.Axes(i).TickLabels.Font.Size & c.Axes(i).AxisTitle.Text & c.Axes(i, 2).ScaleType
+c.SeriesCollection(i).Format.Line.Weight = 2: c.SeriesCollection(i).HasDataLabels = True: c.SeriesCollection(i).AxisGroup = 2
+c.Axes(i).HasTitle = True: c.Axes(i).MaximumScale = 9: c.SeriesCollection(i).ChartType = xlLine
+Next
+c.SetSourceData Sheets(\"Plain\").Range(\"A1:D5\"): c.ChartTitle.Text = \"T\": c.Legend.Position = xlLegendPositionTop: c.SeriesCollection(1).Delete
+Debug.Print \"end\""
+
+/// The workbook after some text in its parts became another one.
+fn damaged(book: Vec<u8>, folder: str, from: str, to: str) -> Vec<u8> fails { office_files.Error } {
+    let p = office_files.Package.open(book.clone(), .Sheet)?
+    for name in p.names() {
+        if !name.starts_with(folder) || name.contains("_rels") { continue }
+        p.set(name, std.bytes.of_str(p.text(name)?.replace(from, to)))
+    }
+    p.save()?
+}
+
+test "macros on charts and drawings that are damaged end like others" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let wrong = ""
+        for (folder, from, to) in [
+            ("xl/charts", "<c:ser>", "<c:other>"), ("xl/charts", "<c:val>", "<c:none>"), ("xl/charts", "c:axId", "c:ax")
+            ("xl/charts", "c:plotArea", "c:plot"), ("xl/charts", "c:chart>", "c:charts>"), ("xl/charts", "val=\"", "val=\"-99999999999999999999")
+            ("xl/charts", "idx=\"", "idx=\"é"), ("xl/charts", "<c:f>", "<c:f>'é"), ("xl/charts", "ptCount val=\"", "ptCount val=\"4294967295")
+            ("xl/charts", "c:barChart", "c:éChart"), ("xl/charts", "c:order", "c:x"), ("xl/charts", "<", "<<")
+            ("xl/drawings", "xdr:from", "xdr:to"), ("xl/drawings", "<xdr:col>", "<xdr:col>-"), ("xl/drawings", "<xdr:row>", "<xdr:row>99999999999")
+            ("xl/drawings", "name=\"", "name=\"é"), ("xl/drawings", "name=\"", "title=\""), ("xl/drawings", "a:off", "a:on"), ("xl/drawings", "xdr:spPr", "xdr:x")
+            ("xl/drawings", "xdr:nvSpPr", "xdr:x"), ("xl/drawings", "r:id=", "r:none="), ("xl/drawings", "a:ext ", "a:e "), ("xl/drawings", "</", "<")
+            ("xl/drawings", "xdr:sp", "xdr:grpSp"), ("xl/drawings", "</a:p>", "<a:r><a:t>é</a:t></a:r></a:p><a:p/>")
+        ] {
+            let bytes = damaged(book, folder, from, to)?
+            // A file that cannot be opened at all says so.
+            let text = told_with(bytes, READ_ALL, FIXTURE_LIMITS)
+            if text.contains("cannot be applied") { wrong.push("$folder $from $to: $text\n") }
+        }
+        if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+        assert wrong.is_empty()
+    }
+}

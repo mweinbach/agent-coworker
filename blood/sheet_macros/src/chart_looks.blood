@@ -1,0 +1,415 @@
+/// The fill, the line, and the letters of a part of a chart, in all the ways that Excel has to reach them: Interior, Border, and
+/// Font from before 2007, and Format with its fills and lines.
+namespace sheet_macros
+
+/// A look of a part, or the part itself.
+@derive(Copy, Eq)
+enum ChartLook { Whole, Format, Fill, FillColor, Line, LineColor, Interior, Border, Font, FontFill, FontColor, Frame, Text }
+
+const CHART_LOOK_LIST: [ChartLook; 13] = [
+    .Whole, .Format, .Fill, .FillColor, .Line, .LineColor, .Interior, .Border, .Font, .FontFill, .FontColor, .Frame, .Text
+]
+
+fn chart_look_type(look: ChartLook) -> str {
+    match look {
+        .Whole => ""
+        .Format => "ChartFormat"
+        .Fill | .FontFill => "FillFormat"
+        .FillColor | .LineColor | .FontColor => "ColorFormat"
+        .Line => "LineFormat"
+        .Interior => "Interior"
+        .Border => "Border"
+        .Font => "Font"
+        .Frame => "TextFrame2"
+        .Text => "Characters"
+    }
+}
+
+/// The patterns of lines by their number in Excel, which starts at 1, as the "format_chart" operation names them.
+const CHART_DASHES: [str; 12] = [
+    "solid", "dot", "dot", "dash", "dash_dot", "dash_dot_dot", "long_dash", "long_dash_dot", "dash_dot_dot", "short_dash", "dot", "dash_dot"
+]
+
+/// The look that a member of a part leads to.
+fn look_named(kind: ChartPartKind, name: str) -> Option<ChartLook> {
+    let has_letters = true
+    match kind {
+        .SeriesList | .Points | .Trendlines | .Groups | .Axes | .Group => { return .None }
+        .Series | .Point | .Trendline | .Gridlines | .MinorGridlines | .Plot => { has_letters = false }
+        _ => {}
+    }
+    .Some(match name {
+        "format" => ChartLook.Format
+        "interior" => .Interior
+        "fill" => .Fill
+        "border" => .Border
+        "line" => .Line
+        "font" if has_letters => .Font
+        "characters" if has_letters => .Text
+        _ => return .None
+    })
+}
+
+/// Whether a series is only a line, so that its marks have its fill.
+fn is_line_series(x: office_files.Xml, root: office_files.NodeId, nth: u64) -> bool {
+    let .Some(area) = x.path(root, ["chart", "plotArea"]) else { return false }
+    let .Some(plot) = sheet_drawings.plot_with(x, area, nth) else { return false }
+    x.is(plot, "lineChart") || x.is(plot, "scatterChart") || x.is(plot, "line3DChart")
+}
+
+/// What a file says about a fill or a line.
+@derive(Copy)
+enum Painted { Unsaid, Nothing, Color(drawing.Color) }
+
+/// The color of a part with its theme, or of `usual` when the file says nothing.
+fn Painted.color(p: Painted, usual: drawing.Color) -> Option<drawing.Color> {
+    match p {
+        .Unsaid => .Some(usual)
+        .Nothing => .None
+        .Color(own) => .Some(own)
+    }
+}
+
+/// Which of the two colors of a part is meant.
+@derive(Copy, Eq)
+enum PaintSide { Fill, Line }
+
+fn side_of_look(look: ChartLook) -> PaintSide { match look { .Line | .LineColor | .Border => .Line, _ => .Fill } }
+
+fn chart_palette(e: Excel) -> sheet_parts.Palette { sheet_parts.Palette.new(e.book.editor.book.theme.clone()) }
+
+/// The color that a fill or a line has now.
+fn painted(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, side: PaintSide) -> Painted fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let .Some(part) = own.find(x, file.root) else { return .Unsaid }
+    let is_mark = side == .Fill && (own.kind is .Series || own.kind is .Point) && is_line_series(x, file.root, own.series)
+    let look = if is_mark { x.path(part, ["marker", "spPr"]) } else { x.child(part, "spPr") }
+    if side == .Line { if look is .Some(shape) { look = x.child(shape, "ln") } }
+    let .Some(shape) = look else { return .Unsaid }
+    if x.child(shape, "noFill").is_some() { return .Nothing }
+    if solid_color(m.app, x, shape) is .Some(color) { .Color(color) } else { .Unsaid }
+}
+
+/// The color that something is filled with evenly.
+fn solid_color(e: Excel, x: office_files.Xml, holder: office_files.NodeId) -> Option<drawing.Color> {
+    chart_palette(e).drawing_color(x, x.child(holder, "solidFill")?)
+}
+
+const LIGHT_LINE: drawing.Color = drawing.Color { r: 0xD9, g: 0xD9, b: 0xD9, a: 255 }
+const SOFT_INK: drawing.Color = drawing.Color { r: 0x59, g: 0x59, b: 0x59, a: 255 }
+
+/// The color of a look when nothing else is chosen.
+fn usual_paint(e: Excel, own: ChartPart) -> drawing.Color {
+    match own.kind {
+        .Series | .Point | .Trendline => e.book.editor.book.theme.colors[4 + (std.num.max(own.series, 1) - 1) % 6]
+        .Area | .Plot => WHITE
+        _ => LIGHT_LINE
+    }
+}
+
+/// The element with the look of the letters of a part.
+fn letters_of_chart(x: office_files.Xml, root: office_files.NodeId, own: ChartPart) -> Option<office_files.NodeId> {
+    let part = own.find(x, root)?
+    let typed = x.path(part, ["tx", "rich"])
+    let text = if typed is .Some(rich) { rich } else { x.child(part, "txPr")? }
+    let found: Option<office_files.NodeId> = .None
+    for id in x.descendants(text) {
+        // Letters that were typed say more than what the paragraph usually has.
+        let is_run = x.is(id, "rPr")
+        if (is_run || x.is(id, "defRPr")) && (found.is_none() || is_run && typed.is_some()) { found = .Some(id) }
+    }
+    found
+}
+
+// Members
+
+fn is_color_name(name: str) -> bool { is_in(name, ["", "rgb", "color", "colorindex"]) }
+
+fn is_text_name(name: str) -> bool { is_in(name, ["", "text", "caption"]) }
+
+/// The look that a member of a look leads to.
+fn look_below(look: ChartLook, name: str) -> Option<ChartLook> {
+    match look {
+        .Format => match name { "fill" => .Some(.Fill), "line" => .Some(.Line), "textframe2" => .Some(.Frame), _ => .None }
+        .Fill => if name == "forecolor" { .Some(.FillColor) } else { .None }
+        .Line => if name == "forecolor" { .Some(.LineColor) } else { .None }
+        .Frame => if name == "textrange" { .Some(.Text) } else { .None }
+        .Text => match name { "characters" => .Some(.Text), "font" => .Some(.Font), _ => .None }
+        .Font => if name == "fill" { .Some(.FontFill) } else { .None }
+        .FontFill => if name == "forecolor" { .Some(.FontColor) } else { .None }
+        _ => .None
+    }
+}
+
+/// Looks with several colors and the like, which are read as something that takes every change.
+fn is_plain_look(look: ChartLook, name: str) -> bool {
+    match look {
+        .Format => true
+        .Fill => is_in(name, FILLS_OF_MANY)
+        .Line | .FontFill => name == "backcolor"
+        .Text => name == "paragraphformat"
+        .Frame => is_in(name, ["column", "ruler", "threed", "warpformat"])
+        _ => false
+    }
+}
+
+fn chart_look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let look = own.look
+    let whole = own.with_look(.Whole)
+    if name == "parent" { return part_value(mut m, whole) }
+    if look_below(look, name) is .Some(next) {
+        if name == "characters" { let _ = args.all() }
+        return part_value(mut m, own.with_look(next))
+    }
+    if is_plain_look(look, name) {
+        let _ = args.all()
+        vba.note(mut m, CHART_LOOKS)
+        return new_object(mut m, thing(DECORATION))
+    }
+    let side = side_of_look(look)
+    match look {
+        .Text => {
+            if !is_in(name, ["", "text", "caption", "count", "length"]) { fail no_member() }
+            let none = vba.Args.new([])
+            let text = chart_part_member(mut m, ask, whole, "text", mut none)?
+            if name != "count" && name != "length" { return text }
+            .Long(std.text.char_count(vba.to_str(m.heap, text)?).to_i32())
+        }
+        .Fill | .Line | .FontFill => match name {
+            "solid" if look != .Line => .Empty
+            "userpicture" | "usertextured" if look is .Fill => { fail vba.refuse(mut m, "use other files (Fill.UserPicture)") }
+            "visible" if look != .FontFill => yes_no(!(painted(mut m, ask, own, side)? is .Nothing))
+            "transparency" if look != .FontFill => .Double(0.0)
+            "weight" if look is .Line => .Double(line_points(mut m, ask, own)?)
+            _ => { fail no_member() }
+        }
+        .Border if name == "weight" => {
+            let points = line_points(mut m, ask, own)?
+            .Long(if points < 0.5 { 1 } else if points < 1.5 { 2 } else if points < 2.5 { -4138 } else { 4 })
+        }
+        .FillColor | .Interior | .LineColor | .Border if is_color_name(name) => {
+            let color = painted(mut m, ask, own, side)?.color(usual_paint(m.app, own))
+            if name == "colorindex" { .Long(index_of_color(color, NONE)) } else { color_number(color ?? WHITE) }
+        }
+        .Interior | .Border if name == (if side == .Line { "linestyle" } else { "pattern" }) => {
+            .Long(if painted(mut m, ask, own, side)? is .Nothing { NONE } else { 1 })
+        }
+        .Font => chart_letters_get(mut m, ask, own, name)?
+        .FontColor if name == "" || name == "rgb" => chart_letters_get(mut m, ask, own, name)?
+        _ => { fail no_member() }
+    }
+}
+
+/// How wide the line of a part is.
+fn line_points(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart) -> f64 fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let .Some(part) = own.find(x, file.root) else { return 0.75 }
+    let .Some(line) = x.path(part, ["spPr", "ln"]) else { return 0.75 }
+    if x.number(line, "w") is .Some(width) { width / 12_700.0 } else { 0.75 }
+}
+
+fn chart_letters_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str) -> vba.Value fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let letters = letters_of_chart(x, file.root, own)
+    match name {
+        "" | "color" | "rgb" => {
+            let color: Option<drawing.Color> = .None
+            if letters is .Some(id) { color = solid_color(m.app, x, id) }
+            color_number(color ?? SOFT_INK)
+        }
+        "size" => {
+            let size: Option<f64> = .None
+            if letters is .Some(id) { size = x.number(id, "sz") }
+            .Double(if size is .Some(points) { points / 100.0 } else { 10.0 })
+        }
+        "bold" | "italic" => .Bool(if letters is .Some(id) { x.flag(id, if name == "bold" { "b" } else { "i" }) ?? false } else { false })
+        "underline" => {
+            let line = "none"
+            if letters is .Some(id) { line = x.attr(id, "u") ?? "none" }
+            .Long(if line == "none" { NONE } else { 2 })
+        }
+        "name" => {
+            let font = m.app.book.editor.book.theme.minor_font.clone()
+            if letters is .Some(id) { if x.child(id, "latin") is .Some(latin) { font = x.attr(latin, "typeface") ?? font } }
+            new_text(mut m, font)
+        }
+        "strikethrough" | "superscript" | "subscript" => .Bool(false)
+        "shadow" | "glow" | "line" => {
+            vba.note(mut m, CHART_LOOKS)
+            new_object(mut m, thing(DECORATION))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+// Changes
+
+fn paint(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, side: PaintSide, color: str) fails { vba.Fault } {
+    let key = if side == .Line { "line" } else { "fill" }
+    if side == .Fill && (own.kind is .Series || own.kind is .Point) {
+        let file = chart_file(mut m, ask, own.chart)?
+        if is_line_series(xml_in(m.app, file), file.root, own.series) { key = "marker_fill" }
+    }
+    change_part(mut m, ask, own, text_field(key, color))?
+}
+
+/// A color in one of the ways that Excel has for it. `now` is the color for a tint. Without a result nothing changes.
+fn chart_color(m: vba.Machine<Excel>, name: str, value: vba.Value, now: Option<drawing.Color>) -> Option<str> fails { vba.Fault } {
+    match name {
+        "" | "rgb" | "color" => .Some(color_text(m.heap, value)?)
+        "colorindex" => {
+            let number = vba.to_long(m.heap, value)?
+            if number == AUTOMATIC { return .None }
+            .Some(indexed(number)?)
+        }
+        "schemecolor" => {
+            // These numbers count through the same colors as ColorIndex, from another start.
+            let number = vba.to_long(m.heap, value)?
+            .Some(indexed(if number >= 8 { number - 7 } else { number + 1 })?)
+        }
+        "objectthemecolor" => .Some(hex_text(shape_theme_color(m, vba.to_long(m.heap, value)?)?))
+        "tintandshade" | "brightness" => {
+            let amount = vba.to_double(m.heap, value)?
+            if amount == 0.0 { return .None }
+            .Some(hex_text(tint(now?, amount)))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn chart_font_look(key: str, value: std.json.Value) -> OpField {
+    let font = std.json.object()
+    font.push(key, value)
+    op_field("font", font.finish())
+}
+
+/// Looks that macros can set, and that change nothing here.
+fn is_unshown_chart_look(look: ChartLook, name: str) -> bool {
+    match look {
+        .Font => is_in(name, [
+            "strikethrough", "superscript", "subscript", "outlinefont", "shadow", "tintandshade", "themefont", "themecolor", "background"
+            "baselineoffset", "strike", "caps", "allcaps", "smallcaps", "kerning", "spacing", "nameascii", "namecomplexscript"
+            "namefareast", "nameother"
+        ])
+        .Line => is_in(name, [
+            "style", "transparency", "insetpen", "pattern", "beginarrowheadstyle", "endarrowheadstyle", "beginarrowheadlength"
+            "endarrowheadlength", "beginarrowheadwidth", "endarrowheadwidth"
+        ])
+        .Border => is_in(name, ["tintandshade", "themecolor"])
+        .Interior => is_in(name, [
+            "tintandshade", "themecolor", "patterncolor", "patterncolorindex", "patterntintandshade", "invertifnegative"
+        ])
+        .Fill => is_in(name, ["rotatewithobject", "gradientangle", "texturetile"])
+        .Frame => is_in(name, [
+            "marginleft", "marginright", "margintop", "marginbottom", "wordwrap", "autosize", "orientation", "verticalanchor"
+            "horizontalanchor"
+        ])
+        _ => false
+    }
+}
+
+const TINTS: [str; 2] = ["brightness", "tintandshade"]
+
+fn is_letter_color(name: str) -> bool { is_in(name, ["", "rgb", "objectthemecolor", "schemecolor", "brightness", "tintandshade"]) }
+
+fn chart_look_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let look = own.look
+    let side = side_of_look(look)
+    if is_unshown_chart_look(look, name) {
+        vba.note(mut m, CHART_LOOKS)
+        return
+    }
+    let field: OpField = match look {
+        .Font => {
+            if name == "color" || name == "colorindex" { return chart_letters_color(mut m, ask, own, name, value)? }
+            chart_font_field(m, name, value)?
+        }
+        .FontColor if is_letter_color(name) => {
+            return chart_letters_color(mut m, ask, own, name, value)?
+        }
+        .FontFill if name == "visible" || name == "transparency" => { return }
+        .Text if is_text_name(name) => { return chart_part_set(mut m, ask, own.with_look(.Whole), "text", value)? }
+        .FillColor | .LineColor => { return put_chart_color(mut m, ask, own, name, value)? }
+        .Interior | .Border if name == "color" || name == "colorindex" => { return put_chart_color(mut m, ask, own, name, value)? }
+        .Fill | .Line if name == "visible" => {
+            if !vba.to_bool(m.heap, value)? { return paint(mut m, ask, own, side, "none")? }
+            // Something that was not there comes back in the usual color.
+            if painted(mut m, ask, own, side)? is .Nothing { paint(mut m, ask, own, side, hex_text(usual_paint(m.app, own)))? }
+            return
+        }
+        .Interior if name == "pattern" => {
+            match vba.to_long(m.heap, value)? {
+                -4142 => paint(mut m, ask, own, side, "none")?
+                1 | -4105 => {}
+                _ => vba.note(mut m, CHART_LOOKS)
+            }
+            return
+        }
+        .Fill if name == "transparency" => {
+            let share = vba.to_double(m.heap, value)?
+            if share >= 1.0 { return paint(mut m, ask, own, side, "none")? }
+            if share > 0.0 { vba.note(mut m, "Parts of charts are not see-through here.") }
+            return
+        }
+        .Line if name == "weight" => number_field("line_width", vba.to_double(m.heap, value)?)
+        .Border if name == "weight" => {
+            number_field("line_width", match vba.to_long(m.heap, value)? { 1 => 0.25, -4138 => 2.0, 4 => 3.0, _ => 0.75 })
+        }
+        .Line if name == "dashstyle" => {
+            let number = vba.to_long(m.heap, value)?
+            if number < 1 || number > CHART_DASHES.len().to_i32() { fail vba.Fault.new(5) }
+            text_field("dash", CHART_DASHES[number.to_u64() - 1])
+        }
+        .Border if name == "linestyle" => text_field("dash", match vba.to_long(m.heap, value)? {
+            -4142 => { return paint(mut m, ask, own, side, "none")? }
+            -4105 => { return }
+            -4115 => "dash"
+            -4118 => "dot"
+            4 => "dash_dot"
+            5 => "dash_dot_dot"
+            _ => "solid"
+        })
+        _ => { fail no_member() }
+    }
+    change_part(mut m, ask, own, field)?
+}
+
+fn chart_font_field(m: vba.Machine<Excel>, name: str, value: vba.Value) -> OpField fails { vba.Fault } {
+    match name {
+        "size" => chart_font_look("size", std.json.Value.from_f64(vba.to_double(m.heap, value)?))
+        "bold" | "italic" => chart_font_look(name, .Bool { value: vba.to_bool(m.heap, value)? })
+        "name" => chart_font_look("font", json_text(vba.to_str(m.heap, value)?))
+        "underline" | "underlinestyle" => chart_font_look("underline", .Bool { value: is_switched_on(m, value, NONE)? })
+        "fontstyle" => {
+            let style = std.text.lower(vba.to_str(m.heap, value)?)
+            let font = std.json.object()
+            font.push("bold", .Bool { value: style.contains("bold") })
+            font.push("italic", .Bool { value: style.contains("italic") || style.contains("oblique") })
+            op_field("font", font.finish())
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn chart_letters_color(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let now: Option<drawing.Color> = .None
+    if is_in(name, TINTS) {
+        let color = chart_letters_get(mut m, ask, own, "color")?
+        now = .Some(color_of(m.heap, color)?)
+    }
+    let .Some(color) = chart_color(m, name, value, now)? else { return }
+    // Letters always have a color.
+    if color != "none" { change_part(mut m, ask, own, chart_font_look("color", json_text(color)))? }
+}
+
+/// Changes the color of a fill or a line.
+fn put_chart_color(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let side = side_of_look(own.look)
+    let now: Option<drawing.Color> = .None
+    if is_in(name, TINTS) { if painted(mut m, ask, own, side)? is .Color(color) { now = .Some(color) } }
+    if chart_color(m, name, value, now)? is .Some(color) { paint(mut m, ask, own, side, color)? }
+}

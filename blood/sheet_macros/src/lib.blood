@@ -29,6 +29,11 @@
 /// Names of members come in lower case. Take arguments with `args.bind`, and end with `fail no_member()`, which becomes an error with
 /// the names of the object and the member.
 ///
+/// **Shapes and charts.** What a macro knows of a shape is its place in [[DrawingThings.known]], with its sheet, its name, and which one of
+/// that name it is. Changes of one shape in a row become one operation. A look that the shape may refuse is applied at once, see
+/// [[prove_change]]. A chart is read from its part of the file, so each change of it is applied before the next one is read. The files
+/// are `shapes`, `shape_members` and `shape_looks`, and for charts `charts`, `chart_members` and those with a part of a chart in their name.
+///
 /// **Pivot tables.** Excel records a change of a pivot table for each field, and each one alone would lay out the whole table again. So
 /// one pivot table is open at a time, as a copy with the wishes for it. Members of pivot tables read and change this copy.
 /// [[leave_pivot]] and [[settle_pivot]] apply the wishes as one operation before anything else looks at the workbook, so an error
@@ -87,4 +92,21 @@
 /// - `BarColor` is only for data bars. In Rust it ends in a panic for other rules.
 /// - `AllowEditRanges.Add` gives the range of the sheet that its cells are on.
 /// - A header or footer has at most 255 characters, as Excel calls a file with a longer one damaged.
+///
+/// And with shapes and charts:
+/// - A look that a shape can't have fails at its own statement, and is taken back. In Rust it fails later, and then everything after it
+///   does too, so that a macro with `On Error Resume Next` changes nothing.
+/// - `ZOrder` of a new shape is an operation of its own. In Rust the whole macro fails.
+/// - `Transparency` works for a fill that comes from the style. A shape without a fill stays as it is. In Rust both fail.
+/// - Shapes that are new, renamed, or changed are known after a chart was read. In Rust they are gone or have their old values.
+/// - A shape with a link to a place in the workbook can be copied.
+/// - A copy has the name of the original with the next number. In Rust "My Box 1" becomes "My  Box 7", with two spaces.
+/// - `ActiveChart` of a chart that was deleted fails with 91.
+/// - A turn without an end, such as after 1E308 twice, is an overflow.
+/// - Whole numbers in a list of numbers and words have no ".0", and a quote in a list of a series is written twice.
+/// - DataLabels has `Item`, `DataLabels(1)` and For Each.
+/// - Events of charts reach the variable that was made with `WithEvents`. In Rust the app counts charts of a name from 0, and the macros
+///   from 1.
+/// - After an operation about drawings, those of its sheet count steps, as they are read again. A sheet gets at most 500 charts.
+///   In Rust it gets no chart once it has 500 shapes.
 namespace sheet_macros

@@ -1,0 +1,321 @@
+/// Charts on a sheet: the list of them, new ones, and the cells that they show.
+///
+/// A chart that a macro makes is in the file at once, so new charts and those that were there before are changed in the same way.
+/// What a chart is like is read from its part of the file, see [[chart_file]]. Its members are in `chart_members.blood`, and those of its
+/// parts in the files with `chart` in their name.
+namespace sheet_macros
+
+const CHART_LOOKS: str = "Some looks of charts were left out."
+const MAX_CHARTS: u64 = 500
+
+/// Where the part of a chart is in the open file. It is only true until something changes.
+@derive(Copy)
+struct ChartFile { tree: u64, root: office_files.NodeId }
+
+fn xml_in(e: Excel, f: ChartFile) -> view office_files.Xml { e.book.editor.file.package.trees[f.tree] }
+
+/// What a chart costs to look at, besides its size.
+const STEPS_OF_CHART: u64 = 200
+const NODES_OF_STEP: u64 = 64
+
+/// Everything that the file says about a chart.
+fn chart_file(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> ChartFile fails { vba.Fault } {
+    let place = drawing_of(mut m, ask, at)?
+    let own: view sheet_model.Drawing = drawing_in(m.app.book, place)
+    let part = ""
+    if own.kind is .Chart(chart) { part = chart.view().part.clone() }
+    if part.is_empty() { fail vba.Fault.application("\"${own.name}\" is not a chart.") }
+    let tree = m.app.book.editor.file.package.open_xml(part) catch { office_files.Error { message } => fail vba.Fault.application(message) }
+    let out = ChartFile { tree, root: m.app.book.editor.file.package.trees[tree].root() }
+    vba.charge_steps(mut m, ask, STEPS_OF_CHART + xml_in(m.app, out).node_count() / NODES_OF_STEP)?
+    out
+}
+
+/// The element with the plots and axes of a chart.
+fn plot_area(e: Excel, f: ChartFile) -> office_files.NodeId fails { vba.Fault } {
+    xml_in(e, f).path(f.root, ["chart", "plotArea"]) ?? fail vba.Fault.with(438, "This kind of chart cannot be used here.")
+}
+
+fn series_in(e: Excel, f: ChartFile) -> u64 fails { vba.Fault } { sheet_drawings.series_count(xml_in(e, f), plot_area(e, f)?) }
+
+// The list of charts
+
+fn charts_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> Vec<ShownShape> fails { vba.Fault } {
+    let out: Vec<ShownShape> = []
+    for own in shapes_on(mut m, ask, sheet)? { if own.is_chart { out.push(own.clone()) } }
+    out
+}
+
+fn find_chart(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, given: vba.Value) -> vba.Thing fails { vba.Fault } {
+    let index = vba.plain(mut m, ask, given)?
+    let all = charts_on(mut m, ask, sheet)?
+    if index is .Text(id) {
+        let name = m.heap.str_of(id).to_owned()
+        for own in all { if is_same_text(own.name, name) { return own.thing() } }
+    } else {
+        let at = vba.to_long(m.heap, index)?
+        if at >= 1 && at.to_u64() <= all.len() { return all[at.to_u64() - 1].thing() }
+    }
+    fail vba.Fault.with(9, "There is no chart \"${vba.to_str(m.heap, index)?}\" on the sheet.")
+}
+
+/// ChartObjects, and the members of Shapes that make charts.
+fn chart_list_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let has_only_charts = t.kind == CHART_OBJECTS
+    let sheet = t.id
+    match name {
+        "count" => .Long(charts_on(mut m, ask, sheet)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let found = find_chart(mut m, ask, sheet, given[0])?
+            new_object(mut m, found)
+        }
+        "add" if has_only_charts => {
+            let given = args.bind(["left", "top", "width", "height"])?
+            add_chart(mut m, ask, sheet, USUAL_TYPE, given)?
+        }
+        "addchart2" => {
+            let given = args.bind(["style", "xlcharttype", "left", "top", "width", "height", "newlayout"])?
+            let kind = chosen_type(mut m, ask, given[1])?
+            add_chart(mut m, ask, sheet, kind, [given[2], given[3], given[4], given[5]])?
+        }
+        "addchart" => {
+            let given = args.bind(["xlcharttype", "left", "top", "width", "height"])?
+            let kind = chosen_type(mut m, ask, given[0])?
+            add_chart(mut m, ask, sheet, kind, [given[1], given[2], given[3], given[4]])?
+        }
+        "delete" if has_only_charts => {
+            let all = charts_on(mut m, ask, sheet)?
+            for i in 0..all.len() {
+                let none = vba.Args.new([])
+                let _ = get_and_tell(mut m, ask, all[all.len() - 1 - i].thing(), "delete", mut none)?
+            }
+            .Empty
+        }
+        "parent" => sheet_value(mut m, sheet)
+        _ => { fail no_member() }
+    }
+}
+
+/// Without a type, or with -1, Excel takes the usual one.
+fn chosen_type(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, kind: vba.Value) -> i32 fails { vba.Fault } {
+    let number = long_of(mut m, ask, kind, USUAL_TYPE)?
+    if number == -1 { USUAL_TYPE } else { number }
+}
+
+// New charts
+
+/// Makes a chart of the chosen cells, at left, top, width, and height as the macro gives them.
+fn add_chart(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, number: i32, given: [vba.Value]) -> vba.Value fails { vba.Fault } {
+    let kind = chart_type(mut m, number)?
+    m.app.book.guard_part(sheet, "objects")?
+    if charts_on(mut m, ask, sheet)?.len() >= MAX_CHARTS { fail vba.Fault.application("The sheet has too many charts.") }
+    let name = free_shape_name(mut m, ask, sheet, "Chart")?
+    // Without a place, the chart goes next to the cells that are filled.
+    let index = m.app.book.index(sheet)?
+    let place = Spot { left: 50.0, top: 50.0, width: 360.0, height: 216.0 }
+    let own: view sheet_model.Sheet = m.app.book.editor.book.sheets[index]
+    if own.stored_area() is .Some(used) {
+        place.left = columns_size(own, 0, std.num.min(used.right + 2, sheet_model.MAX_COLS - 1))
+        place.top = rows_size(own, 0, used.top)
+    }
+    for i in 0..SIDES.len() { if !given[i].is_missing() { place.set_side(SIDES[i], points_of(mut m, ask, given[i])?) } }
+    let selection = m.app.selection()?
+    let source: Option<str> = .None
+    if m.app.book.ranges.sheet(selection)? == sheet { source = chosen_data(mut m, ask, selection, kind)? }
+    let at = place_new_chart(mut m, ask, sheet, name, kind, place, source)?
+    new_object(mut m, vba.Thing { kind: CHART_OBJECT, id: at })
+}
+
+fn place_new_chart(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, kind: ChartType, place: Spot, source: Option<str>,
+) -> u32 fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    let start = cell_at(mut m.app.book, index, place.left, place.top)
+    let op = new_op("add_chart")
+    op.text("sheet", m.app.book.sheet_name(sheet)?)
+    op.text("name", name)
+    op.text("type", kind.name)
+    op.text("at", m.app.book.name(sheet, sheet_model.Area.cell(start.row, start.col))?)
+    op.number("dx", start.dx)
+    op.number("dy", start.dy)
+    op.number("width", std.f64.clamp(place.width, 50.0, 3000.0))
+    op.number("height", std.f64.clamp(place.height, 50.0, 3000.0))
+    op.truth("stacked", kind.stacking != "none")
+    if source is .Some(range) { op.text("range", range) } else { op.put("series", json_list([])) }
+    apply_drawing(mut m, ask, sheet, move op.done())?
+    let at = m.app.drawings.know(sheet, name, 1)?
+    set_plot_looks(mut m, ask, at, kind)?
+    m.app.drawings.bare_charts.push(at)
+    m.app.drawings.active_chart = .Some(at)
+    at
+}
+
+/// Chosen cells are what a new chart shows. Without values among them it stays empty.
+fn chosen_data(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, selection: Range, kind: ChartType) -> Option<str> fails { vba.Fault } {
+    let sheet = m.app.book.ranges.sheet(selection)?
+    let index = m.app.book.index(sheet)?
+    let area = m.app.book.ranges.first(selection)?
+    if area.cells() == 1 { area = region_of(mut m, ask, index, area)? }
+    let .Some(used) = m.app.book.editor.book.sheets[index].stored_area() else { return .None }
+    if area.cells() == 1 || used.intersect(area).is_none() { return .None }
+    let found = try chart_data(mut m, ask, sheet, [area], kind, .None)
+    match found {
+        .Ok(_) => .Some(m.app.book.name(sheet, area)?)
+        .Err(why) => {
+            // Only the limits of the macro end it here.
+            if why.number != APPLICATION_ERROR { fail why }
+            .None
+        }
+    }
+}
+
+const APPLICATION_ERROR: i32 = 1004
+
+/// Cells that are looked at in one step.
+const CELLS_OF_DATA_STEP: u64 = 16
+
+/// The names, labels, and values in blocks of cells.
+fn chart_data(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, areas: [sheet_model.Area], kind: ChartType, in_columns: Option<bool>,
+) -> sheet_model.ChartData fails { vba.Fault } {
+    m.app.book.calculate()
+    let index = m.app.book.index(sheet)?
+    let own: Vec<sheet_model.Area> = []
+    let cells: u64 = 0
+    if m.app.book.editor.book.sheets[index].stored_area() is .Some(used) {
+        for area in areas {
+            if area.intersect(used) is .Some(part) {
+                own.push(part)
+                cells += part.cells()
+            }
+        }
+    }
+    vba.charge_steps(mut m, ask, cells / CELLS_OF_DATA_STEP)?
+    let shape = sheet_files.ChartShape { is_scatter: kind.name == "scatter", in_columns }
+    sheet_files.read_block(m.app.book.editor.book, index.to_u32(), own, shape) catch { sheet_files.Error { message } => fail vba.Fault.application(message) }
+}
+
+// Changes
+
+/// Applies an operation about a chart that is there.
+fn chart_op(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str, fields: [OpField]) fails { vba.Fault } {
+    // A change of the shape around it that waits, such as its name, has to come first.
+    settle_shape(mut m, ask, at)?
+    let known = known_copy(m.app, at)?
+    let op = new_op(name)
+    op.text("sheet", m.app.book.sheet_name(known.sheet)?)
+    op.text("name", known.name)
+    if known.nth > 1 { op.count("nth", known.nth) }
+    for f in fields { op.put(f.key, f.value) }
+    apply_drawing(mut m, ask, known.sheet, move op.done())?
+}
+
+/// Changes the type, the data, or the title of a chart.
+fn change_chart(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, fields: [OpField]) fails { vba.Fault } {
+    chart_op(mut m, ask, at, "change_chart", fields)?
+}
+
+/// Changes a part of a chart. The first fields name it.
+fn format_chart(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, fields: [OpField]) fails { vba.Fault } {
+    chart_op(mut m, ask, at, "format_chart", fields)?
+}
+
+fn null_field(key: str) -> OpField { OpField { key: key.clone(), value: .Null } }
+
+fn whole_field(key: str, value: i64) -> OpField { OpField { key: key.clone(), value: std.json.Value.from_i64(value) } }
+
+/// The marks, lines, and stacking of a type, which come after the type itself.
+fn set_plot_looks(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, kind: ChartType) fails { vba.Fault } {
+    let fields = kind.points()
+    if kind.stacking == "percent" { fields.push(text_field("stacking", kind.stacking)) }
+    if fields.is_empty() { return }
+    fields.push(text_field("part", "group"))
+    format_chart(mut m, ask, at, fields)?
+}
+
+fn set_chart_type(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, number: i32) fails { vba.Fault } {
+    let kind = chart_type(mut m, number)?
+    let file = chart_file(mut m, ask, at)?
+    let area = plot_area(m.app, file)?
+    let plots = sheet_drawings.plots_of(xml_in(m.app, file), area)
+    let old = ""
+    if plots.len() == 1 {
+        let first = type_number(xml_in(m.app, file), plots[0], .None)
+        if first == number { return }
+        if type_place(first).is_some() { old = chart_type(mut m, first)?.name }
+    }
+    if old != kind.name { change_chart(mut m, ask, at, [text_field("type", kind.name)])? }
+    let fields = kind.points()
+    if kind.is_stackable() { fields.push(text_field("stacking", kind.stacking)) }
+    if fields.is_empty() { return }
+    fields.push(text_field("part", "group"))
+    format_chart(mut m, ask, at, fields)?
+}
+
+/// Series that a chart can show.
+const MAX_CHART_SERIES: u64 = 255
+
+/// Shows other cells. `in_columns` says how the series run when the macro does.
+fn set_chart_data(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, source: Range, in_columns: Option<bool>) fails { vba.Fault } {
+    let file = chart_file(mut m, ask, at)?
+    let area = plot_area(m.app, file)?
+    let number = type_with(xml_in(m.app, file), area, 1)
+    let was_empty = sheet_drawings.series_count(xml_in(m.app, file), area) == 0
+    // A chart with several types has no type to add the series to.
+    let is_mixed = sheet_drawings.plots_of(xml_in(m.app, file), area).len() > 1
+    let kind = chart_type(mut m, number)?
+    let sheet = m.app.book.ranges.sheet(source)?
+    let data = chart_data(mut m, ask, sheet, m.app.book.ranges.all(source)?, kind, in_columns)?
+    // A round chart shows one series.
+    let most = if kind.is_round() { 1 } else { MAX_CHART_SERIES }
+    let series: Vec<std.json.Value> = []
+    for own in data.series {
+        if series.len() >= most { break }
+        let item = std.json.object()
+        item.push("values", json_text(m.app.book.name(sheet, own.values)?))
+        if own.name is .Some(name) { item.push("name", json_text(m.app.book.name(sheet, name)?)) }
+        series.push(item.finish())
+    }
+    let fields: Vec<OpField> = [op_field("series", json_list(move series))]
+    if data.categories is .Some(categories) { fields.push(text_field("categories", m.app.book.name(sheet, categories)?)) }
+    if is_mixed { fields.push(text_field("type", kind.name)) }
+    change_chart(mut m, ask, at, fields)?
+    if was_empty || is_mixed { set_plot_looks(mut m, ask, at, kind)? }
+    show_legend(mut m, ask, at)?
+}
+
+fn is_bare(e: Excel, at: u32) -> bool {
+    for own in e.drawings.bare_charts { if own == at { return true } }
+    false
+}
+
+/// Gives a chart that got its data after it was made a legend, once it has several series.
+fn show_legend(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) fails { vba.Fault } {
+    if !is_bare(m.app, at) { return }
+    let file = chart_file(mut m, ask, at)?
+    let area = plot_area(m.app, file)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    // Excel gives every chart a legend, which only helps with several series.
+    let least: u64 = if x.child(area, "pieChart").is_some() || x.child(area, "doughnutChart").is_some() { 1 } else { 2 }
+    if sheet_drawings.series_count(x, area) < least { return }
+    let has_legend = x.path(file.root, ["chart", "legend"]).is_some()
+    settle_legend(mut m, at)
+    if !has_legend { change_chart(mut m, ask, at, [text_field("legend", "bottom")])? }
+}
+
+/// Leaves the legend to the macro from now on.
+fn settle_legend(mut m: vba.Machine<Excel>, at: u32) { m.app.drawings.bare_charts.retain { own => own != at } }
+
+/// The block of cells that a chart shows now.
+fn chart_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> Range fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let place = drawing_of(mut m, ask, at)?
+    let drawing: view sheet_model.Drawing = drawing_in(m.app.book, place)
+    let .Chart(chart) = drawing.kind else { fail no_member() }
+    let .Some(found) = sheet_files.blocks_of(m.app.book.editor.book, chart.view()) else {
+        fail vba.Fault.application("The data of this chart is not in one block. Use Chart.SetSourceData.")
+    }
+    let sheet = m.app.book.ids[found.sheet.to_u64()]
+    m.app.book.ranges.add(sheet, found.areas, .Cells)?
+}

@@ -239,7 +239,7 @@ fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
         "standardfontsize" => .Double(m.app.book.editor.book.style(0).font.size)
         _ => {
             if sheet_application_get(mut m, ask, name, mut args)? is .Some(found) { return found }
-            if drawing_application_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            if drawing_application_get(mut m, name) is .Some(found) { return found }
             // Every function of a sheet can also be called here. It gives errors as values.
             if sheet_formulas.is_supported(std.text.upper(name)) { return worksheet_function(mut m, ask, name, args.all(), false)? }
             fail no_member()

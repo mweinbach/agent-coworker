@@ -1,0 +1,22 @@
+{"sheets": ["Data", "Other", "Plain", "Locked", "Loose"], "ops": [
+{"op": "set", "range": "Data!A1:E5", "values": [["Name", "City", "Units", "Price", "Total"], ["Pears", "Rome", 4, 2.5, "=C2*D2"], ["Apples", "Oslo", 10, 1.25, "=C3*D3"], ["Plums", "Rome", 7, 3, "=C4*D4"], ["Figs", "Bonn", 1, 8, "=C5*D5"]]},
+{"op": "set", "range": "Plain!A1:D5", "values": [["Month", "North", "South", "West"], ["Jan", 3, 5, 1], ["Feb", 4, 4, 2], ["Mar", 6, 3, 4], ["Apr", 9, 1, 8]]},
+{"op": "set", "range": "Plain!F1:G4", "values": [["x", "y"], [1, 2], [2, 4], [4, 9]]},
+{"op": "columns", "columns": "Other!B:B", "width": 30},
+{"op": "rows", "rows": "Other!3:3", "height": 40},
+{"op": "add_shape", "type": "text_box", "at": "Other!B2", "width": 100, "height": 50, "name": "Box", "text": "Hello you"},
+{"op": "add_shape", "type": "ellipse", "at": "Other!D8", "dx": 5, "dy": 3, "width": 40, "height": 40, "name": "Dot", "fill": "#C00000", "macro": "Main"},
+{"op": "add_shape", "type": "star5", "at": "Other!G12", "name": "Twin", "alt_text": "first"},
+{"op": "add_shape", "type": "rect", "at": "Other!H14", "name": "Twin", "alt_text": "second", "rotation": 30, "keep_ratio": true},
+{"op": "add_shape", "type": "arrow", "at": "Other!A20", "width": 90, "height": 30, "name": "Way", "line": "#0000FF", "line_width": 2.5, "dash": "dash", "link": "#Data!C3", "link_tip": "Units"},
+{"op": "add_shape", "type": "button", "at": "Other!A24", "name": "Button 1", "text": "Go"},
+{"op": "add_shape", "type": "rect", "at": "Other!J2", "name": "Ghost"},
+{"op": "change_shape", "sheet": "Other", "name": "Ghost", "hidden": true},
+{"op": "add_picture", "at": "Other!J8", "name": "Logo", "width": 20, "height": 10, "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP4zwAE/wEHAAH/PX2MSQAAAABJRU5ErkJggg=="},
+{"op": "add_chart", "sheet": "Other", "type": "column", "range": "Data!A1:A5,Data!C1:C5", "at": "Other!L2", "name": "Small"},
+{"op": "add_shape", "type": "text_box", "at": "Locked!B2", "width": 100, "height": 50, "name": "Box", "text": "Hello you"},
+{"op": "add_chart", "sheet": "Locked", "type": "column", "range": "Data!A1:A5,Data!C1:C5", "at": "Locked!F2", "name": "Held"},
+{"op": "protect_sheet", "sheet": "Locked"},
+{"op": "add_shape", "type": "text_box", "at": "Loose!B2", "width": 100, "height": 50, "name": "Box"},
+{"op": "protect_sheet", "sheet": "Loose", "allow": ["select_locked", "select_unlocked", "objects"]}
+]}

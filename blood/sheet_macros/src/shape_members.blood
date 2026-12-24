@@ -1,0 +1,593 @@
+/// What macros ask of shapes, of several shapes together, and of the lists of them.
+namespace sheet_macros
+
+/// The outlines by their number in Excel, which starts at 1.
+const OUTLINES: [str; 108] = [
+    "rect", "parallelogram", "trapezoid", "diamond", "roundRect", "octagon", "triangle", "rtTriangle", "ellipse", "hexagon", "plus"
+    "pentagon", "can", "cube", "bevel", "foldedCorner", "smileyFace", "donut", "noSmoking", "blockArc", "heart", "lightningBolt", "sun"
+    "moon", "arc", "bracketPair", "bracePair", "plaque", "leftBracket", "rightBracket", "leftBrace", "rightBrace", "rightArrow"
+    "leftArrow", "upArrow", "downArrow", "leftRightArrow", "upDownArrow", "quadArrow", "leftRightUpArrow", "bentArrow", "uturnArrow"
+    "leftUpArrow", "bentUpArrow", "curvedRightArrow", "curvedLeftArrow", "curvedUpArrow", "curvedDownArrow", "stripedRightArrow"
+    "notchedRightArrow", "homePlate", "chevron", "rightArrowCallout", "leftArrowCallout", "upArrowCallout", "downArrowCallout"
+    "leftRightArrowCallout", "upDownArrowCallout", "quadArrowCallout", "circularArrow", "flowChartProcess", "flowChartAlternateProcess"
+    "flowChartDecision", "flowChartInputOutput", "flowChartPredefinedProcess", "flowChartInternalStorage", "flowChartDocument"
+    "flowChartMultidocument", "flowChartTerminator", "flowChartPreparation", "flowChartManualInput", "flowChartManualOperation"
+    "flowChartConnector", "flowChartOffpageConnector", "flowChartPunchedCard", "flowChartPunchedTape", "flowChartSummingJunction"
+    "flowChartOr", "flowChartCollate", "flowChartSort", "flowChartExtract", "flowChartMerge", "flowChartOnlineStorage", "flowChartDelay"
+    "flowChartMagneticTape", "flowChartMagneticDisk", "flowChartMagneticDrum", "flowChartDisplay", "irregularSeal1", "irregularSeal2"
+    "star4", "star5", "star8", "star16", "star24", "star32", "ribbon2", "ribbon", "ellipseRibbon2", "ellipseRibbon", "verticalScroll"
+    "horizontalScroll", "wave", "doubleWave", "wedgeRectCallout", "wedgeRoundRectCallout", "wedgeEllipseCallout", "cloudCallout"
+]
+
+fn outline_of(number: i32) -> str fails { vba.Fault } {
+    if number >= 1 && number <= OUTLINES.len().to_i32() { return OUTLINES[number.to_u64() - 1].clone() }
+    if number >= 109 && number <= 138 { return "borderCallout1" }
+    if number == 139 { return "wedgeRoundRectCallout" }
+    if number == 179 { return "cloud" }
+    fail vba.Fault.application("This type of shape cannot be made here.")
+}
+
+/// Yes and no as shapes say it.
+fn yes_no(is_so: bool) -> vba.Value { .Long(if is_so { -1 } else { 0 }) }
+
+/// The members of `ActiveSheet`, that have the names of my lists.
+fn shape_object(mut m: vba.Machine<Excel>, at: u32) -> vba.Value { new_object(mut m, vba.Thing { kind: SHAPE, id: at }) }
+
+// Shapes
+
+/// Shapes and their members. Members that make charts are in `charts.blood`.
+fn shapes_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(shapes_on(mut m, ask, sheet)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let found = find_shape(mut m, ask, sheet, given[0], .None)?
+            new_object(mut m, found)
+        }
+        "range" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let names: Vec<vba.Value> = [index]
+            if index is .Array(array) { names = m.heap.arrays[array.to_u64()].value.items.clone() }
+            if names.len() > MAX_SHAPES { fail vba.Fault.limit("The macro uses too many shapes.") }
+            let found: Vec<vba.Thing> = []
+            for own in names { found.push(find_shape(mut m, ask, sheet, own, .None)?) }
+            shape_range(mut m, found)?
+        }
+        "selectall" => {
+            let all: Vec<vba.Thing> = []
+            for own in shapes_on(mut m, ask, sheet)? { all.push(own.thing()) }
+            m.app.drawings.chosen = .Some(all)
+            .Empty
+        }
+        "addshape" => {
+            let given = args.bind(["type", "left", "top", "width", "height"])?
+            let outline = outline_of(long_of(mut m, ask, given[0], 1)?)?
+            let at = add_shape(mut m, ask, sheet, outline, given.slice(1, 5))?
+            shape_object(mut m, at)
+        }
+        "addtextbox" | "addlabel" => {
+            let given = args.bind(["orientation", "left", "top", "width", "height"])?
+            let at = add_shape(mut m, ask, sheet, "text_box", given.slice(1, 5))?
+            if name == "addlabel" {
+                change_shape(mut m, ask, at, "fill", json_text("none"))?
+                change_shape(mut m, ask, at, "line", json_text("none"))?
+            }
+            shape_object(mut m, at)
+        }
+        "addline" => {
+            let given = args.bind(["beginx", "beginy", "endx", "endy"])?
+            let at = add_line(mut m, ask, sheet, "line", given)?
+            shape_object(mut m, at)
+        }
+        "addconnector" => {
+            let given = args.bind(["type", "beginx", "beginy", "endx", "endy"])?
+            let kind = match long_of(mut m, ask, given[0], 1)? { 2 => "elbow", 3 => "curve", _ => "line" }
+            let at = add_line(mut m, ask, sheet, kind, given.slice(1, 5))?
+            shape_object(mut m, at)
+        }
+        "addtexteffect" => add_text_effect(mut m, ask, sheet, mut args)?
+        "addformcontrol" => {
+            let given = args.bind(["type", "left", "top", "width", "height"])?
+            let kind = match long_of(mut m, ask, given[0], 0)? {
+                0 => "button"
+                5 => "text_box"
+                _ => fail vba.Fault.with(438, "Of the form controls, macros can only add buttons here.")
+            }
+            let at = add_shape(mut m, ask, sheet, kind, given.slice(1, 5))?
+            shape_object(mut m, at)
+        }
+        "addpicture" | "addpicture2" | "addoleobject" | "addmediaobject" | "addmediaobject2" | "add3dmodel" => {
+            fail vba.refuse(mut m, "use other files (Shapes.$name)")
+        }
+        "adddiagram" | "addsmartart" | "buildfreeform" | "addcurve" | "addpolyline" | "addcallout" | "addcanvas" => {
+            fail vba.Fault.with(438, "Macros cannot draw this kind of shape here. Use Shapes.AddShape.")
+        }
+        _ => chart_list_get(mut m, ask, vba.Thing { kind: SHAPES, id: sheet }, name, mut args)?
+    }
+}
+
+/// Decorated text, as a text box that is large enough for it.
+fn add_text_effect(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["presettexteffect", "text", "fontname", "fontsize", "fontbold", "fontitalic", "left", "top"])?
+    let text = text_of(mut m, ask, given[1])?
+    let points = std.f64.clamp(number_of(mut m, ask, given[3])?, 1.0, 400.0)
+    if !(points >= 1.0) { fail vba.Fault.new(5) }
+    let lines = text.lines()
+    let widest: u64 = if lines.is_empty() { 1 } else { 0 }
+    for line in lines { widest = std.num.max(widest, std.text.char_count(line)) }
+    let width = widest.to_f64() * points * 0.6 + 16.0
+    let height = std.num.max(lines.len(), 1).to_f64() * points * 1.3 + 8.0
+    vba.note(mut m, "Decorated text was added as a plain text box.")
+    let at = add_shape(mut m, ask, sheet, "text_box", [given[6], given[7], .Double(width), .Double(height)])?
+    let font = text_of(mut m, ask, given[2])?
+    let is_bold = truth_of(mut m, ask, given[4], false)?
+    let is_italic = truth_of(mut m, ask, given[5], false)?
+    change_shape_with(mut m, ask, at, .None, [
+        text_field("text", text), text_field("font", font), number_field("size", points), truth_field("bold", is_bold)
+        truth_field("italic", is_italic), text_field("fill", "none"), text_field("line", "none")
+    ])?
+    shape_object(mut m, at)
+}
+
+/// DrawingObjects, Buttons, TextBoxes, and the like.
+fn drawn_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, list: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => .Long(drawn_on(mut m, ask, sheet, list)?.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let found = find_shape(mut m, ask, sheet, given[0], .Some(list))?
+            new_object(mut m, found)
+        }
+        "add" => {
+            let kind = match list {
+                DRAWN_BUTTONS => "button"
+                DRAWN_BOXES => "text_box"
+                DRAWN_RECTANGLES => "rect"
+                DRAWN_OVALS => "ellipse"
+                DRAWN_LINES => {
+                    let ends = args.bind(["x1", "y1", "x2", "y2"])?
+                    let at = add_line(mut m, ask, sheet, "line", ends)?
+                    return shape_object(mut m, at)
+                }
+                DRAWN_PICTURES => { fail vba.refuse(mut m, "use other files (Pictures.Add)") }
+                _ => { fail no_member() }
+            }
+            let given = args.bind(SIDES)?
+            let at = add_shape(mut m, ask, sheet, kind, given)?
+            shape_object(mut m, at)
+        }
+        "parent" => sheet_value(mut m, sheet)
+        _ => {
+            if name == "insert" && list == DRAWN_PICTURES { fail vba.refuse(mut m, "use other files (Pictures.Insert)") }
+            let shapes: Vec<vba.Thing> = []
+            for own in drawn_on(mut m, ask, sheet, list)? { shapes.push(own.thing()) }
+            shape_range_get(mut m, ask, shapes, name, mut args)?
+        }
+    }
+}
+
+// Several shapes
+
+/// Several shapes as one word, which a thing can name.
+fn shapes_word(shapes: [vba.Thing]) -> str {
+    let out = ""
+    for own in shapes { out.push("${own.kind}:${own.id}:${own.a}:${own.b} ") }
+    out
+}
+
+fn shapes_in(word: str) -> Vec<vba.Thing> {
+    let out: Vec<vba.Thing> = []
+    // The kind, the number, and the two details.
+    let parts: Vec<u64> = [0, 0, 0, 0]
+    let at: u64 = 0
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == ':' { at += 1 } else if c == ' ' {
+            out.push(vba.Thing { kind: parts[0].to_u32(), id: parts[1].to_u32(), a: parts[2], b: parts[3] })
+            parts = [0, 0, 0, 0]
+            at = 0
+        } else { parts[at] = parts[at] * 10 + (c - '0').to_u64() }
+    }
+    out
+}
+
+fn shape_range(mut m: vba.Machine<Excel>, shapes: [vba.Thing]) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(shapes_word(shapes))?
+    new_object(mut m, vba.Thing { kind: SHAPE_RANGE, id: word.to_u32() })
+}
+
+fn shapes_of_range(e: Excel, t: vba.Thing) -> Vec<vba.Thing> { shapes_in(e.word_at(t.id.to_u64())) }
+
+/// Several shapes. What they are asked for is told about the first of them.
+fn shape_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shapes: [vba.Thing], name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, shapes.len / 4)?
+    match name {
+        "count" => .Long(shapes.len.to_i32())
+        "shaperange" => shape_range(mut m, shapes)?
+        "select" => {
+            let _ = args.all()
+            m.app.drawings.chosen = .Some(shapes.to_vec())
+            .Bool(true)
+        }
+        "group" | "regroup" | "distribute" => {
+            fail vba.Fault.with(438, "Macros cannot group or spread shapes here. Change them together with Shapes.Range(Array(...)).")
+        }
+        "align" => {
+            let given = args.bind(["aligncmd", "relativeto"])?
+            let side = long_of(mut m, ask, given[0], 0)?
+            align_shapes(mut m, ask, shapes, side)?
+            .Empty
+        }
+        // A part of several shapes has to reach all of them.
+        "textframe" | "textframe2" | "fill" | "line" | "font" | "characters" | "interior" | "border" => {
+            let word = m.app.word(shapes_word(shapes))?
+            let own = vba.Thing { kind: SHAPE_RANGE, id: word.to_u32() }
+            let letters = if name == "characters" { shape_letters(mut m, ask, mut args)? } else { ALL_LETTERS }
+            shape_part(mut m, own, part_named(name), letters)
+        }
+        "delete" | "zorder" | "flip" | "incrementleft" | "incrementtop" | "incrementrotation" | "scalewidth" | "scaleheight" | "bringtofront"
+            | "sendtoback" => {
+            for own in shapes {
+                let same = args.clone()
+                let _ = get_and_tell(mut m, ask, own, name, mut same)?
+            }
+            let _ = args.all()
+            .Empty
+        }
+        _ => {
+            if name == "item" || name == "" && !args.is_empty() {
+                let found = shape_in_range(mut m, ask, shapes, mut args)?
+                return new_object(mut m, found)
+            }
+            if shapes.len == 0 { fail vba.Fault.with(424, "There are no shapes.") }
+            get_and_tell(mut m, ask, shapes[0], name, mut args)?
+        }
+    }
+}
+
+fn shape_in_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shapes: [vba.Thing], mut args: vba.Args) -> vba.Thing fails { vba.Fault } {
+    let given = args.bind(["index"])?
+    let index = vba.plain(mut m, ask, given[0])?
+    if index is .Text(id) {
+        let wanted = m.heap.str_of(id).to_owned()
+        for own in shapes {
+            let none = vba.Args.new([])
+            let found = get_and_tell(mut m, ask, own, "name", mut none)?
+            if is_same_text(vba.to_str(m.heap, found)?, wanted) { return own }
+        }
+        fail vba.Fault.new(9)
+    }
+    shapes[place_of(vba.to_long(m.heap, index)?, shapes.len)?]
+}
+
+fn align_shapes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, shapes: [vba.Thing], side: i32) fails { vba.Fault } {
+    // Left, center, and right, and the same from top to bottom.
+    let is_down = side >= 3
+    let share = mod_floor(side.to_i64(), 3).to_f64() / 2.0
+    let (start_name, size_name) = if is_down { ("top", "height") } else { ("left", "width") }
+    let starts: Vec<f64> = []
+    let sizes: Vec<f64> = []
+    let (start, end) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+    for own in shapes {
+        let at = number_from(mut m, ask, own, start_name)?
+        let size = number_from(mut m, ask, own, size_name)?
+        start = std.f64.min(start, at)
+        end = std.f64.max(end, at + size)
+        starts.push(at)
+        sizes.push(size)
+    }
+    for i in 0..shapes.len {
+        let new = start + (end - start - sizes[i]) * share
+        let none = vba.Args.new([])
+        put_and_tell(mut m, ask, shapes[i], start_name, mut none, .Double(std.f64.max(new, 0.0)))?
+    }
+}
+
+/// A number that a member gives.
+fn number_from(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: vba.Thing, name: str) -> f64 fails { vba.Fault } {
+    let none = vba.Args.new([])
+    let found = get_and_tell(mut m, ask, own, name, mut none)?
+    vba.to_double(m.heap, found)?
+}
+
+// One shape
+
+fn shape_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = vba.Thing { kind: SHAPE, id: at }
+    if is_in(name, SIDES) { return .Double(spot_of_shape(mut m, ask, at)?.side(name)) }
+    let sheet = sheet_of_shape(m.app, at)?
+    match name {
+        "" | "name" => new_text(mut m, known_shape(m.app, at)?.name)
+        "delete" => {
+            delete_shape(mut m, ask, at)?
+            .Bool(true)
+        }
+        "select" | "activate" => choose_shape(mut m, ask, own, sheet, mut args)?
+        "characters" | "textrange" => {
+            let letters = shape_letters(mut m, ask, mut args)?
+            shape_part(mut m, own, .Text, letters)
+        }
+        "textframe" | "textframe2" | "font" | "fill" | "interior" | "line" | "border" => shape_part(mut m, own, part_named(name), ALL_LETTERS)
+        "caption" | "text" | "horizontalalignment" | "verticalalignment" => {
+            shape_part_get(mut m, ask, PartOf { owner: own, part: .Frame, letters: ALL_LETTERS }, name, mut args)?
+        }
+        "hyperlink" => new_object(mut m, vba.Thing { kind: SHAPE_LINK, id: at })
+        "parent" => sheet_value(mut m, sheet)
+        "duplicate" => {
+            let copy = copy_shape(mut m, ask, at, .None)?
+            shape_range(mut m, [copy])?
+        }
+        "copy" | "cut" | "copypicture" => {
+            let _ = args.all()
+            m.app.drawings.copied = .Some(at)
+            m.app.copy_later(.None)
+            if name == "cut" { fail vba.Fault.with(438, "Macros cannot cut shapes here. Copy the shape, paste it, and delete it.") }
+            .Bool(true)
+        }
+        // Old code asks for the same shape in several ways.
+        "drawingobject" | "oleformat" | "object" | "shaperange" => new_object(mut m, own)
+        "zorder" => {
+            let given = args.bind(["zordercmd"])?
+            let order = match long_of(mut m, ask, given[0], 0)? {
+                0 | 4 => "front"
+                1 | 5 => "back"
+                2 => "forward"
+                3 => "backward"
+                _ => fail vba.Fault.new(5)
+            }
+            order_shape(mut m, ask, at, order)?
+            .Empty
+        }
+        "bringtofront" | "sendtoback" => {
+            order_shape(mut m, ask, at, if name == "sendtoback" { "back" } else { "front" })?
+            .Empty
+        }
+        "flip" => {
+            let given = args.bind(["flipcmd"])?
+            let is_across = long_of(mut m, ask, given[0], 0)? == 0
+            let place = drawing_of(mut m, ask, at)?
+            let setup = drawing_in(m.app.book, place).setup.clone()
+            let is_flipped = if is_across { setup.flip_across } else { setup.flip_down }
+            change_shape(mut m, ask, at, if is_across { "flip_horizontal" } else { "flip_vertical" }, .Bool { value: !is_flipped })?
+            .Empty
+        }
+        "incrementrotation" => {
+            let given = args.bind(["increment"])?
+            let by = number_of(mut m, ask, given[0])?
+            let place = drawing_of(mut m, ask, at)?
+            let now = drawing_in(m.app.book, place).setup.rotation
+            change_shape(mut m, ask, at, "rotation", std.json.Value.from_f64(angle_of(now + by)?))?
+            .Empty
+        }
+        "incrementleft" | "incrementtop" => {
+            let given = args.bind(["increment"])?
+            let by = number_of(mut m, ask, given[0])?
+            let place = spot_of_shape(mut m, ask, at)?
+            let side = if name == "incrementleft" { "left" } else { "top" }
+            place.set_side(side, std.f64.clamp(place.side(side) + by, 0.0, 100_000.0))
+            move_shape(mut m, ask, at, place)?
+            .Empty
+        }
+        "scalewidth" | "scaleheight" => {
+            scale_shape(mut m, ask, at, name == "scaleheight", mut args)?
+            .Empty
+        }
+        "topleftcell" | "bottomrightcell" => {
+            let place = spot_of_shape(mut m, ask, at)?
+            let index = m.app.book.index(sheet)?
+            let is_end = name == "bottomrightcell"
+            let (x, y) = if is_end { (place.left + place.width, place.top + place.height) } else { (place.left, place.top) }
+            let cell = cell_at(mut m.app.book, index, x, y)
+            cells_value(mut m, sheet, sheet_model.Area.cell(cell.row, cell.col))?
+        }
+        "group" | "ungroup" | "regroup" => {
+            fail vba.Fault.with(438, "Macros cannot group shapes here. Change them together with Shapes.Range(Array(...)).")
+        }
+        "groupitems" => { fail vba.Fault.with(438, "Macros can only change a group of shapes as a whole here.") }
+        "controlformat" | "linkformat" => { fail vba.Fault.with(438, "Macros cannot use form controls and linked pictures here.") }
+        "shadow" | "threed" | "glow" | "softedge" | "reflection" | "pictureformat" | "texteffect" | "adjustments" | "nodes" | "pickup" | "apply"
+            | "setshapesdefaultproperties" => {
+            let _ = args.all()
+            vba.note(mut m, SHAPE_LOOKS)
+            new_object(mut m, thing(DECORATION))
+        }
+        _ => shape_fact(mut m, ask, at, name)?
+    }
+}
+
+/// A number of degrees from 0 to 360.
+fn angle_of(degrees: f64) -> f64 fails { vba.Fault } {
+    if !std.f64.is_finite(degrees) { fail vba.Fault.new(6) }
+    std.f64.rem_euclid(degrees, 360.0)
+}
+
+fn scale_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, is_down: bool, mut args: vba.Args) fails { vba.Fault } {
+    let given = args.bind(["factor", "relativetooriginalsize", "scale"])?
+    let factor = number_of(mut m, ask, given[0])?
+    let from = long_of(mut m, ask, given[2], 0)?
+    let place = spot_of_shape(mut m, ask, at)?
+    let (start_name, size_name) = if is_down { ("top", "height") } else { ("left", "width") }
+    let old = place.side(size_name)
+    let size = old * factor
+    if !(size >= 0.0 && size <= 100_000.0) { fail vba.Fault.new(5) }
+    // It can stay at its start, its middle, or its end.
+    let share = if from == 1 { 0.5 } else if from == 2 { 1.0 } else { 0.0 }
+    place.set_side(start_name, std.f64.max(place.side(start_name) - (size - old) * share, 0.0))
+    place.set_side(size_name, size)
+    move_shape(mut m, ask, at, place)?
+}
+
+/// Members that only tell something about a shape.
+fn shape_fact(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let place = drawing_of(mut m, ask, at)?
+    if is_in(name, ["zorderposition", "id", "index"]) {
+        let sheet = sheet_of_shape(m.app, at)?
+        let all = shapes_on(mut m, ask, sheet)?
+        for i in 0..all.len() { if all[i].at == at { return .Long(i.to_i32() + 1) } }
+        return .Long(0)
+    }
+    let own: view sheet_model.Drawing = drawing_in(m.app.book, place)
+    match name {
+        "type" => .Long(match own.kind {
+            .Shape(shape) => if shape.view().is_text_box { 17 } else if shape.view().is_line { 9 } else if shape.view().outline.is_empty() { 5 } else { 1 }
+            .Chart(_) => 3
+            .Picture { .. } => 13
+            .Slicer(_) => 25
+            .Other(_) => 6
+        })
+        "autoshapetype" => {
+            // This number stands for shapes that have none of their own.
+            let number: i32 = -2
+            if own.kind is .Shape(shape) {
+                for i in 0..OUTLINES.len() { if OUTLINES[i] == shape.view().outline { number = i.to_i32() + 1 } }
+            }
+            .Long(number)
+        }
+        "visible" => yes_no(!place.is_hidden)
+        "rotation" => .Double(own.setup.rotation)
+        "horizontalflip" => yes_no(own.setup.flip_across)
+        "verticalflip" => yes_no(own.setup.flip_down)
+        "alternativetext" => m.heap.text(own.setup.alt_text.clone())
+        "title" => m.heap.text("")
+        "lockaspectratio" => yes_no(own.setup.keeps_ratio)
+        "placement" => .Long(match own.setup.placement { .MoveAndSize => 1, .Move => 2, .Free => 3 })
+        "onaction" => m.heap.text(own.setup.macro_name.clone() ?? "")
+        "connector" => yes_no(if own.kind is .Shape(shape) { shape.view().is_line } else { false })
+        "hastextframe" => yes_no(if own.kind is .Shape(shape) { !shape.view().is_line } else { false })
+        "haschart" => yes_no(own.kind is .Chart(_))
+        "hastable" | "hassmartart" | "child" => .Long(0)
+        "locked" | "printobject" | "enabled" => .Bool(true)
+        _ => { fail no_member() }
+    }
+}
+
+fn shape_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    match name {
+        "left" | "top" | "width" | "height" => {
+            let points = points_of(mut m, ask, value)?
+            let place = spot_of_shape(mut m, ask, at)?
+            let old = place.side(name)
+            if (name == "width" || name == "height") && keeps_ratio(mut m, ask, at)? && old > 0.0 {
+                let other = if name == "width" { "height" } else { "width" }
+                place.set_side(other, place.side(other) * points / old)
+            }
+            place.set_side(name, points)
+            move_shape(mut m, ask, at, place)?
+        }
+        "name" => {
+            let new = text_of(mut m, ask, value)?
+            if sheet_model.trim(new).is_empty() || std.text.char_count(new) > 255 {
+                fail vba.Fault.application("The name of a shape has 1 to 255 characters.")
+            }
+            if new == known_shape(m.app, at)?.name { return }
+            rearrange(mut m, ask, at, text_field("new_name", new), .Some(new))?
+        }
+        "visible" => {
+            let is_shown = truth_of(mut m, ask, value, true)?
+            rearrange(mut m, ask, at, truth_field("hidden", !is_shown), .None)?
+        }
+        "rotation" => {
+            let degrees = angle_of(number_of(mut m, ask, value)?)?
+            change_shape(mut m, ask, at, "rotation", std.json.Value.from_f64(degrees))?
+        }
+        "onaction" => {
+            let given = text_of(mut m, ask, value)?
+            let action = own_macro(mut m, given)?
+            change_shape(mut m, ask, at, "macro", if action.is_empty() { .Null } else { json_text(action) })?
+        }
+        "alternativetext" => {
+            let text = text_of(mut m, ask, value)?
+            change_shape(mut m, ask, at, "alt_text", json_text(text))?
+        }
+        "placement" => {
+            let placement = match long_of(mut m, ask, value, 1)? {
+                1 => "move_and_size"
+                2 => "move"
+                3 => "free"
+                _ => fail vba.Fault.new(5)
+            }
+            change_shape(mut m, ask, at, "placement", json_text(placement))?
+        }
+        "lockaspectratio" => {
+            let keeps = truth_of(mut m, ask, value, false)?
+            change_shape(mut m, ask, at, "keep_ratio", .Bool { value: keeps })?
+        }
+        "autoshapetype" => {
+            let outline = outline_of(long_of(mut m, ask, value, 1)?)?
+            change_shape(mut m, ask, at, "type", json_text(outline))?
+        }
+        "caption" | "text" | "value" | "horizontalalignment" | "verticalalignment" => {
+            shape_part_put(mut m, ask, PartOf { owner: vba.Thing { kind: SHAPE, id: at }, part: .Frame, letters: ALL_LETTERS }, name, value)?
+        }
+        "shapestyle" => {
+            let style = long_of(mut m, ask, value, 1)?
+            shape_style_put(mut m, ask, at, style)?
+        }
+        "locked" | "printobject" | "enabled" | "title" | "autosize" | "blackwhitemode" | "orientation" | "addindent" | "roundedcorners" | "shadow"
+            | "backgroundstyle" => vba.note(mut m, SHAPE_LOOKS)
+        _ => { fail no_member() }
+    }
+}
+
+/// Whether a shape keeps its proportions when one side changes.
+fn keeps_ratio(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> bool fails { vba.Fault } {
+    if open_shape(m.app, at) is .Some(open) {
+        // A shape that was just made has no such rule yet.
+        if open.is_new {
+            let .Some(own) = m.app.book.log[open.at].get_view("keep_ratio") else { return false }
+            return own.as_bool() ?? false
+        }
+    }
+    let place = drawing_of(mut m, ask, at)?
+    drawing_in(m.app.book, place).setup.keeps_ratio
+}
+
+/// The name of a macro in this workbook, without the name of the file before it.
+fn own_macro(mut m: vba.Machine<Excel>, given: str) -> str fails { vba.Fault } {
+    let text = "${sheet_model.trim(given)}"
+    let mark = std.text.rfind(text, "!") catch { std.NotFound { .. } => { return text } }
+    let file = std.text.trim_matches(text[0..mark].clone(), "'").replace("''", "'")
+    if !is_same_text(file, m.app.file_name) && file != "[0]" { fail vba.refuse(mut m, "run macros of other workbooks (OnAction)") }
+    text[mark + 1..text.len()].clone()
+}
+
+// Links
+
+fn no_link() -> vba.Fault { vba.Fault.application("The shape has no link.") }
+
+fn link_of_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> sheet_model.DrawingLink fails { vba.Fault } {
+    let place = drawing_of(mut m, ask, at)?
+    drawing_in(m.app.book, place).setup.link.clone() ?? fail no_link()
+}
+
+fn shape_link_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let link = link_of_shape(mut m, ask, at)?
+    match name {
+        "address" => new_text(mut m, split_link(link.target).address)
+        "subaddress" => new_text(mut m, split_link(link.target).place)
+        "screentip" => new_text(mut m, link.tip)
+        "type" => .Long(1)
+        "shape" | "parent" => shape_object(mut m, at)
+        "delete" => {
+            change_shape(mut m, ask, at, "link", .Null)?
+            .Empty
+        }
+        "follow" => {
+            follow_link(mut m, ask, link.target)?
+            .Bool(true)
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn shape_link_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    let link = link_of_shape(mut m, ask, at)?
+    let text = text_of(mut m, ask, value)?
+    match name {
+        "address" | "subaddress" => link.target = changed_link(link.target, name, text)
+        "screentip" => link.tip = text
+        _ => { fail no_member() }
+    }
+    change_shape_with(mut m, ask, at, .None, [text_field("link", link.target), text_field("link_tip", link.tip)])?
+}

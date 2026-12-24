@@ -1,0 +1,500 @@
+/// The parts of a shape: its text with its font, its fill, and its line.
+///
+/// A part is a [[vba.Thing]] that has its owner in it, see [[PartOf]]. The owner is a shape, several shapes, or something else that
+/// has a box with a text.
+namespace sheet_macros
+
+@derive(Copy, Eq)
+enum ShapePart { Frame, Text, Font, FontFill, FontColor, Paragraph, Fill, FillColor, Line, LineColor }
+
+/// The parts by their number in the kind of the thing.
+const LOOK_PARTS: [ShapePart; 10] = [.Frame, .Text, .Font, .FontFill, .FontColor, .Paragraph, .Fill, .FillColor, .Line, .LineColor]
+
+/// Letters of a text, by the number of the first one from 1 and how many there are. Without a start it is all of the text.
+@derive(Copy)
+struct Letters { start: u32 = 0, count: u32 = 0 }
+
+const ALL_LETTERS: Letters = Letters { start: 0, count: 0 }
+
+fn Letters.is_all(l: Letters) -> bool { l.start == 0 }
+
+@derive(Copy)
+struct PartOf { owner: vba.Thing, part: ShapePart, letters: Letters }
+
+/// The part as a thing. The kind keeps the mark of an owner with cells, so that these are held.
+fn PartOf.thing(p: PartOf) -> vba.Thing {
+    let number: u32 = 0
+    for i in 0..LOOK_PARTS.len() { if LOOK_PARTS[i] == p.part { number = i.to_u32() } }
+    vba.Thing {
+        kind: SHAPE_PART + number | p.owner.kind & HOLDS, id: p.owner.id, a: p.owner.kind.to_u64() << 32 | p.owner.a & 0xffff_ffff
+        b: p.letters.start.to_u64() << 32 | p.letters.count.to_u64()
+    }
+}
+
+/// Reads what [[PartOf.thing]] wrote.
+fn part_in(t: vba.Thing) -> PartOf {
+    let number = ((t.kind & 0xffff) - SHAPE_PART).to_u64()
+    PartOf {
+        owner: vba.Thing { kind: (t.a >> 32).to_u32(), id: t.id, a: t.a & 0xffff_ffff, b: 0 }
+        part: LOOK_PARTS[number]
+        letters: Letters { start: (t.b >> 32).to_u32(), count: (t.b & 0xffff_ffff).to_u32() }
+    }
+}
+
+fn shape_part(mut m: vba.Machine<Excel>, owner: vba.Thing, part: ShapePart, letters: Letters) -> vba.Value {
+    new_object(mut m, PartOf { owner, part, letters }.thing())
+}
+
+/// The part that a member of a shape gives.
+fn part_named(name: str) -> ShapePart {
+    match name {
+        "characters" => .Text
+        "font" => .Font
+        "fill" | "interior" => .Fill
+        "line" | "border" => .Line
+        _ => .Frame
+    }
+}
+
+fn look_part_type(part: ShapePart) -> str {
+    match part {
+        .Frame => "TextFrame"
+        .Text => "Characters"
+        .Font => "Font"
+        .Paragraph => "ParagraphFormat"
+        .Fill | .FontFill => "FillFormat"
+        .Line => "LineFormat"
+        .FontColor | .FillColor | .LineColor => "ColorFormat"
+    }
+}
+
+/// Whether a part is of a class of newer versions, by its name in lower case.
+fn is_a_look_part(part: ShapePart, class: str) -> bool {
+    match part {
+        .Frame => class == "textframe2"
+        .Text => class == "textrange2"
+        .Font => class == "font2"
+        _ => false
+    }
+}
+
+/// The patterns of lines by their number in Excel, which starts at 1.
+const DASHES: [str; 12] = [
+    "solid", "sysDot", "sysDot", "dash", "dashDot", "lgDashDotDot", "lgDash", "lgDashDot", "lgDashDotDot", "sysDash", "sysDot", "sysDashDot"
+]
+
+/// The places of the colors of the theme by their number for shapes, which starts at 1.
+const SHAPE_THEME: [u64; 16] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 1, 0, 3, 2]
+
+/// What Characters or TextRange means with its arguments.
+fn shape_letters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> Letters fails { vba.Fault } {
+    let given = args.bind(["start", "length"])?
+    if given[0].is_missing() && given[1].is_missing() { return ALL_LETTERS }
+    let start = std.num.max(long_of(mut m, ask, given[0], 1)?, 1)
+    let count = std.num.max(long_of(mut m, ask, given[1], std.i32.MAX)?, 0)
+    Letters { start: start.to_u32(), count: count.to_u32() }
+}
+
+/// The shape that a part belongs to, or the first of several.
+fn part_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, owner: vba.Thing) -> sheet_model.Shape fails { vba.Fault } {
+    let own = owner
+    if own.kind == SHAPE_RANGE {
+        let shapes = shapes_of_range(m.app, own)
+        if shapes.is_empty() { fail vba.Fault.with(424, "There are no shapes.") }
+        own = shapes[0]
+    }
+    if own.kind != SHAPE { return sheet_model.Shape {} }
+    let place = drawing_of(mut m, ask, own.id)?
+    if drawing_in(m.app.book, place).kind is .Shape(shape) { shape.get().clone() } else { sheet_model.Shape {} }
+}
+
+/// Changes looks of the shape or the shapes that a part belongs to.
+fn part_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, owner: vba.Thing, field: OpField) fails { vba.Fault } {
+    let shapes: Vec<vba.Thing> = if owner.kind == SHAPE_RANGE { shapes_of_range(m.app, owner) } else { [owner] }
+    for own in shapes {
+        if own.kind != SHAPE { vba.note(mut m, SHAPE_LOOKS) } else if field.key == "transparency" {
+            change_transparency(mut m, ask, own.id, field)?
+        } else { change_shape(mut m, ask, own.id, field.key, field.value)? }
+    }
+}
+
+/// Makes the fill of a shape transparent. One that comes from the style of the shape becomes its own then, and a shape without a
+/// fill has nothing to change.
+fn change_transparency(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, field: OpField) fails { vba.Fault } {
+    let done = try change_shape(mut m, ask, at, field.key, field.value)
+    let .Err(fault) = done else { return }
+    if !fault.text.contains("Give the fill too") { fail fault.clone() }
+    let place = drawing_of(mut m, ask, at)?
+    let .Shape(shape) = drawing_in(m.app.book, place).kind else { return }
+    let .Some(color) = shape.view().fill else { return }
+    change_shape_with(mut m, ask, at, .None, [text_field("fill", hex_text(color)), field.clone()])?
+}
+
+/// The members of a frame that Excel has in other parts too, but that mean nothing here.
+fn is_plain_part(part: ShapePart, name: str) -> bool {
+    match part {
+        .Font => is_in(name, ["line", "shadow", "glow", "reflection"])
+        .FontFill => name == "backcolor"
+        .Frame => is_in(name, ["ruler", "column", "threed", "warpformat"])
+        .Paragraph => name == "bullet" || name == "tabstops"
+        _ => false
+    }
+}
+
+const FILLS_OF_MANY: [str; 7] = [
+    "onecolorgradient", "twocolorgradient", "presetgradient", "patterned", "presettextured", "gradientstops", "backcolor"
+]
+
+fn shape_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let owner = own.owner
+    if name == "parent" { return new_object(mut m, owner) }
+    let is_text = own.part is .Text
+    // Parts of parts.
+    if own.part is .Frame && (name == "characters" || name == "textrange") || is_text && name == "characters" {
+        let letters = shape_letters(mut m, ask, mut args)?
+        return shape_part(mut m, owner, .Text, letters)
+    }
+    let next: Option<ShapePart> = match name {
+        "font" if is_text => .Some(.Font)
+        "paragraphformat" if is_text => { return shape_part(mut m, owner, .Paragraph, ALL_LETTERS) }
+        "fill" if own.part is .Font => .Some(.FontFill)
+        "forecolor" => match own.part {
+            .FontFill => .Some(.FontColor)
+            .Fill => .Some(.FillColor)
+            .Line => .Some(.LineColor)
+            _ => .None
+        }
+        _ => .None
+    }
+    if next is .Some(part) { return shape_part(mut m, owner, part, own.letters) }
+    if is_text && (name == "insertafter" || name == "insertbefore") {
+        let given = args.bind(["newtext"])?
+        let text = text_of(mut m, ask, given[0])?
+        let old = part_shape(mut m, ask, owner)?.text
+        part_look(mut m, ask, owner, text_field("text", if name == "insertafter" { "$old$text" } else { "$text$old" }))?
+        return shape_part(mut m, owner, .Text, ALL_LETTERS)
+    }
+    if is_text && name == "delete" {
+        let none = new_text(mut m, "")
+        shape_part_put(mut m, ask, own, "text", none)?
+        return .Empty
+    }
+    if name == "solid" && (own.part is .Fill || own.part is .FontFill) {
+        let _ = args.all()
+        return .Empty
+    }
+    if own.part is .Fill && (name == "usertextured" || name == "userpicture") {
+        fail vba.refuse(mut m, "use other files (Fill.UserPicture)")
+    }
+    if own.part is .Fill && is_in(name, FILLS_OF_MANY) || own.part is .Line && name == "backcolor" {
+        let _ = args.all()
+        vba.note(mut m, "Shapes were filled with one color where the macro asks for several.")
+        return new_object(mut m, thing(DECORATION))
+    }
+    if is_plain_part(own.part, name) {
+        vba.note(mut m, SHAPE_LOOKS)
+        return new_object(mut m, thing(DECORATION))
+    }
+    let shape = part_shape(mut m, ask, owner)?
+    part_fact(mut m, shape, own, name)?
+}
+
+/// The letters that a macro asks for.
+fn some_letters(text: str, letters: Letters) -> str {
+    if letters.is_all() { return text.clone() }
+    let start = byte_of_letter(text, letters.start.to_u64() - 1)
+    let rest = text[start..text.len()]
+    rest[0..byte_of_letter(rest, letters.count.to_u64())].clone()
+}
+
+/// Where a letter starts, by its number from 0. The end of the text for one that is not there.
+fn byte_of_letter(text: view str, number: u64) -> u64 {
+    let at: u64 = 0
+    let left = number
+    while at < text.len() && left > 0 {
+        at += std.text.decode_char(text, at).len
+        left -= 1
+    }
+    at
+}
+
+fn part_fact(mut m: vba.Machine<Excel>, shape: sheet_model.Shape, own: PartOf, name: str) -> vba.Value fails { vba.Fault } {
+    match own.part {
+        .Frame => match name {
+            "hastext" => yes_no(!shape.text.is_empty())
+            "text" | "caption" => new_text(mut m, shape.text)
+            "horizontalalignment" => .Long(match shape.align { .Center => -4108, .Right => -4152, .Justify => -4130, _ => -4131 })
+            "verticalalignment" => .Long(if shape.is_centered { -4108 } else if shape.is_at_bottom { -4107 } else { -4160 })
+            "verticalanchor" => .Long(if shape.is_centered { 3 } else if shape.is_at_bottom { 4 } else { 1 })
+            "wordwrap" => yes_no(true)
+            "autosize" => .Bool(false)
+            _ => { fail no_member() }
+        }
+        .Text => match name {
+            "" | "text" | "caption" => new_text(mut m, some_letters(shape.text, own.letters))
+            "count" | "length" => .Long(std.text.char_count(shape.text).to_i32())
+            _ => { fail no_member() }
+        }
+        .Paragraph => match name {
+            "alignment" => .Long(match shape.align { .Center => 2, .Right => 3, .Justify => 4, _ => 1 })
+            _ => { fail no_member() }
+        }
+        .Font => match name {
+            "" | "name" => {
+                let font = shape.font.clone() ?? m.app.book.editor.book.theme.minor_font.clone()
+                new_text(mut m, font)
+            }
+            "size" => .Double(shape.size ?? 11.0)
+            "bold" => .Bool(shape.bold)
+            "italic" => .Bool(shape.italic)
+            "underline" => .Long(if shape.underline { 2 } else { NONE })
+            "color" => color_number(shape.color ?? BLACK)
+            _ => { fail no_member() }
+        }
+        .Fill => match name {
+            "visible" => yes_no(shape.fill.is_some())
+            "transparency" => .Double(shape.transparency)
+            "color" => color_number(shape.fill ?? WHITE)
+            _ => { fail no_member() }
+        }
+        .Line => match name {
+            "visible" => yes_no(shape.line.is_some())
+            "weight" => .Double(shape.weight)
+            "dashstyle" => {
+                let dash = shape.dash.clone() ?? "solid"
+                let number: i32 = 1
+                for i in 0..DASHES.len() {
+                    if DASHES[i] == dash {
+                        number = i.to_i32() + 1
+                        break
+                    }
+                }
+                .Long(number)
+            }
+            "beginarrowheadstyle" => .Long(if shape.arrow_at_start { 2 } else { 1 })
+            "endarrowheadstyle" => .Long(if shape.arrow_at_end { 2 } else { 1 })
+            "color" => color_number(shape.line ?? BLACK)
+            _ => { fail no_member() }
+        }
+        .FontFill => { fail no_member() }
+        .FontColor => color_fact(shape.color ?? BLACK, name)?
+        .FillColor => color_fact(shape.fill ?? WHITE, name)?
+        .LineColor => color_fact(shape.line ?? BLACK, name)?
+    }
+}
+
+fn color_fact(color: drawing.Color, name: str) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" | "rgb" => color_number(color)
+        "tintandshade" | "brightness" => .Double(0.0)
+        "type" => .Long(1)
+        _ => { fail no_member() }
+    }
+}
+
+/// Whether some letters are all of a text. A shape has one look for all of its text here.
+fn is_whole_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf) -> bool fails { vba.Fault } {
+    if own.letters.is_all() { return true }
+    let count = std.text.char_count(part_shape(mut m, ask, own.owner)?.text)
+    own.letters.start == 1 && own.letters.count.to_u64() >= count
+}
+
+/// Looks that macros can set, and that change nothing here.
+fn is_unshown_look(part: ShapePart, name: str) -> bool {
+    match part {
+        .Frame => is_in(name, [
+            "marginleft", "marginright", "margintop", "marginbottom", "automargins", "wordwrap", "orientation", "readingorder"
+            "horizontaloverflow", "verticaloverflow", "horizontalanchor", "nottext", "pathformat"
+        ])
+        .Font => is_in(name, [
+            "strikethrough", "superscript", "subscript", "fontstyle", "themefont", "tintandshade", "themecolor", "nameascii"
+            "namecomplexscript", "namefareast", "nameother", "strike", "caps", "allcaps", "smallcaps", "kerning", "spacing"
+            "baselineoffset", "outlinefont", "shadow"
+        ])
+        .Paragraph => is_in(name, [
+            "firstlineindent", "leftindent", "rightindent", "spaceafter", "spacebefore", "spacewithin", "linerulewithin"
+            "linerulebefore", "lineruleafter", "indentlevel", "textdirection", "baselinealignment", "wordwrap", "hangingpunctuation"
+            "fareastlinebreaklevel"
+        ])
+        .Line => is_in(name, [
+            "style", "transparency", "insetpen", "beginarrowheadlength", "beginarrowheadwidth", "endarrowheadlength"
+            "endarrowheadwidth", "pattern"
+        ])
+        .Fill => is_in(name, ["rotatewithobject", "gradientangle", "texturetile", "pattern"])
+        _ => false
+    }
+}
+
+/// Whether a value that is true or a number other than `off` switches something on.
+fn is_switched_on(m: vba.Machine<Excel>, value: vba.Value, off: i32) -> bool fails { vba.Fault } {
+    if value is .Bool(own) { return own }
+    let number = vba.to_long(m.heap, value)?
+    number != off && number != 0
+}
+
+fn shape_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let has_look = match own.part { .Font | .FontFill | .FontColor => true, _ => false }
+    if has_look && !is_whole_text(mut m, ask, own)? {
+        vba.note(mut m, "Letters inside of a shape have the look of its whole text.")
+        return
+    }
+    let field: Option<OpField> = match own.part {
+        .Frame => frame_field(mut m, ask, name, value)?
+        .Text => match name {
+            "" | "text" | "caption" => .Some(text_field("text", new_letters(mut m, ask, own, value)?))
+            "value" if own.letters.is_all() => .Some(text_field("text", text_of(mut m, ask, value)?))
+            _ => .None
+        }
+        .Paragraph => if name != "alignment" { .None } else {
+            .Some(text_field("align", match vba.to_long(m.heap, value)? { 2 => "center", 3 => "right", 4 | 5 => "justify", _ => "left" }))
+        }
+        .Font => font_field(mut m, ask, name, value)?
+        .FontFill => {
+            if name == "visible" || name == "transparency" { return }
+            .None
+        }
+        .FontColor | .FillColor | .LineColor => shape_color_field(mut m, ask, own, name, value)?
+        .Fill | .Line => match name {
+            "visible" => visible_field(mut m, ask, own, value)?
+            "color" => .Some(text_field(color_key(own.part), color_text(m.heap, value)?))
+            "colorindex" => .Some(text_field(color_key(own.part), indexed(vba.to_long(m.heap, value)?)?))
+            _ => if own.part is .Fill { fill_field(mut m, ask, name, value)? } else { line_field(mut m, ask, name, value)? }
+        }
+    }
+    if field is .Some(look) {
+        // Without a key there is nothing to change.
+        if !look.key.is_empty() { part_look(mut m, ask, own.owner, look)? }
+        return
+    }
+    if !is_unshown_look(own.part, name) { fail no_member() }
+    vba.note(mut m, SHAPE_LOOKS)
+}
+
+/// A look that is there already.
+fn unset_field() -> OpField { op_field("", .Null) }
+
+/// The text of a shape after some of its letters became others.
+fn new_letters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf, value: vba.Value) -> str fails { vba.Fault } {
+    let new = text_of(mut m, ask, value)?
+    if own.letters.is_all() { return new }
+    let old = part_shape(mut m, ask, own.owner)?.text
+    let start = byte_of_letter(old, own.letters.start.to_u64() - 1)
+    let rest = old[start..old.len()]
+    let end = byte_of_letter(rest, own.letters.count.to_u64())
+    "${old[0..start]}$new${rest[end..rest.len()]}"
+}
+
+fn frame_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    match name {
+        "" | "text" | "caption" | "value" => .Some(text_field("text", text_of(mut m, ask, value)?))
+        "horizontalalignment" => {
+            .Some(text_field("align", match vba.to_long(m.heap, value)? { -4108 => "center", -4152 => "right", -4130 | -4117 => "justify", _ => "left" }))
+        }
+        "verticalalignment" | "verticalanchor" => {
+            .Some(text_field("valign", match vba.to_long(m.heap, value)? { -4108 | 3 => "center", -4107 | 4 => "bottom", _ => "top" }))
+        }
+        "autosize" => {
+            // Shapes keep their size here.
+            if !(value is .Bool(_)) { let _ = vba.to_long(m.heap, value)? }
+            .Some(unset_field())
+        }
+        _ => .None
+    }
+}
+
+fn font_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    match name {
+        "" | "name" => .Some(text_field("font", text_of(mut m, ask, value)?))
+        "size" => .Some(number_field("size", number_of(mut m, ask, value)?))
+        "bold" | "italic" => .Some(truth_field(name, truth_of(mut m, ask, value, false)?))
+        "underline" | "underlinestyle" => .Some(truth_field("underline", is_switched_on(m, value, NONE)?))
+        "color" => .Some(text_field("color", color_text(m.heap, value)?))
+        "colorindex" => {
+            let color = indexed(vba.to_long(m.heap, value)?)?
+            // A text always has a color.
+            .Some(text_field("color", if color == "none" { "#000000" } else { color }))
+        }
+        _ => .None
+    }
+}
+
+fn fill_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    if name != "transparency" { return .None }
+    .Some(number_field(name, std.f64.clamp(number_of(mut m, ask, value)?, 0.0, 1.0)))
+}
+
+fn line_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    match name {
+        "weight" => .Some(number_field("line_width", number_of(mut m, ask, value)?))
+        "dashstyle" => {
+            let number = vba.to_long(m.heap, value)?
+            if number < 1 || number > DASHES.len().to_i32() { fail vba.Fault.new(5) }
+            .Some(text_field("dash", DASHES[number.to_u64() - 1]))
+        }
+        "beginarrowheadstyle" => .Some(truth_field("start_arrow", vba.to_long(m.heap, value)? > 1))
+        "endarrowheadstyle" => .Some(truth_field("end_arrow", vba.to_long(m.heap, value)? > 1))
+        _ => .None
+    }
+}
+
+/// Shows or hides a fill or a line.
+fn visible_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    let key = color_key(own.part)
+    if !truth_of(mut m, ask, value, true)? { return .Some(text_field(key, "none")) }
+    let shape = part_shape(mut m, ask, own.owner)?
+    let has = if own.part is .Fill { shape.fill.is_some() } else { shape.line.is_some() }
+    // Something that was not there comes back in the color of the theme.
+    .Some(if has { unset_field() } else { text_field(key, hex_text(m.app.book.editor.book.theme.colors[4])) })
+}
+
+/// The key of the operation for the color of a part.
+fn color_key(part: ShapePart) -> str { match part { .Fill | .FillColor => "fill", .Line | .LineColor => "line", _ => "color" } }
+
+/// The color of a fill, a line, or a text, in one of the ways that Excel has for it.
+fn shape_color_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: PartOf, name: str, value: vba.Value) -> Option<OpField> fails { vba.Fault } {
+    let color = match name {
+        "" | "rgb" => color_text(m.heap, value)?
+        "schemecolor" => {
+            // These numbers count through the same colors as ColorIndex, from another start.
+            let number = vba.to_long(m.heap, value)?
+            indexed(if number >= 8 { number - 7 } else { number + 1 })?
+        }
+        "objectthemecolor" => hex_text(shape_theme_color(m, vba.to_long(m.heap, value)?)?)
+        "tintandshade" | "brightness" => {
+            let amount = vba.to_double(m.heap, value)?
+            if amount == 0.0 { return .Some(unset_field()) }
+            let shape = part_shape(mut m, ask, own.owner)?
+            let now = match own.part { .FillColor => shape.fill ?? WHITE, .LineColor => shape.line ?? BLACK, _ => shape.color ?? BLACK }
+            hex_text(tint(now, amount))
+        }
+        _ => { return .None }
+    }
+    .Some(text_field(color_key(own.part), color))
+}
+
+/// A color of the theme by its number for shapes and charts.
+fn shape_theme_color(m: vba.Machine<Excel>, number: i32) -> drawing.Color fails { vba.Fault } {
+    if number < 1 || number > SHAPE_THEME.len().to_i32() { fail vba.Fault.new(5) }
+    m.app.book.editor.book.theme.colors[SHAPE_THEME[number.to_u64() - 1]]
+}
+
+/// Gives a shape one of the looks from the list of Excel: six rows, each with the dark color of the text and the six accents.
+/// Shades and shadows of the last rows are left out.
+fn shape_style_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, style: i32) fails { vba.Fault } {
+    if style < 1 || style > 42 { fail vba.Fault.new(5) }
+    let (row, col) = ((style.to_u64() - 1) / 7, (style.to_u64() - 1) % 7)
+    let colors = m.app.book.editor.book.theme.colors
+    let (paper, ink) = (colors[0], colors[1])
+    let own = if col == 0 { ink } else { colors[3 + col] }
+    let (fill, line, text) = match row {
+        0 => (paper, own, ink)
+        1 => (own, tint(own, -0.5), paper)
+        2 => (own, paper, paper)
+        3 => (tint(own, 0.6), own, ink)
+        _ => (own, own, paper)
+    }
+    change_shape_with(mut m, ask, at, .None, [
+        text_field("fill", hex_text(fill)), text_field("line", hex_text(line)), text_field("color", hex_text(text))
+    ])?
+}

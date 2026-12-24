@@ -1,0 +1,795 @@
+/// The shapes, pictures, and charts on a sheet as macros know them: finding, adding, moving, changing, copying, and deleting.
+///
+/// A macro has shapes in variables, so each one that it saw is kept in [[DrawingThings.known]], and a [[vba.Thing]] has its place there.
+///
+/// What a macro does to one shape after the other becomes one operation, and several operations are applied together. Nothing
+/// is read from the file again before the macro asks for something that a waiting operation changes, see [[settle_shapes]].
+namespace sheet_macros
+
+/// Shapes that a macro may know.
+const MAX_SHAPES: u64 = 5_000
+const SHAPE_LOOKS: str = "Some looks of shapes, such as shadows, were left out."
+/// Error numbers of Excel for a shape that is not there by its name.
+const NO_SUCH_SHAPE: i32 = -2_147_024_809
+
+/// What charts and shapes have to remember while macros run.
+struct DrawingThings {
+    known: Vec<KnownShape> = []
+    /// The places in the list by sheet, name, and which one of that name it is.
+    places: std.BTreeMap<str, u32>
+    open: Option<OpenShape> = .None
+    /// Those that are selected in place of cells.
+    chosen: Option<Vec<vba.Thing>> = .None
+    copied: Option<u32> = .None
+    /// The chart that was used last, by its place in the list.
+    active_chart: Option<u32> = .None
+    /// New charts that get a legend as soon as they have several series, by their places in the list.
+    bare_charts: Vec<u32> = []
+    /// Sheets that were only made for a chart.
+    chart_sheets: Vec<u32> = []
+    waiting: WaitingShapes
+}
+
+fn DrawingThings.new() -> DrawingThings {
+    DrawingThings { places: std.BTreeMap.new(), waiting: WaitingShapes { changed: std.BTreeMap.new() } }
+}
+
+/// Starts again with another state of the file. The shapes in variables stay.
+fn DrawingThings.open_again(mut d: DrawingThings) {
+    let new = DrawingThings.new()
+    new.known = std.mem.take(mut d.known)
+    for own in mut new.known { own.makes = .None }
+    std.mem.swap(mut new.places, mut d.places)
+    d = new
+}
+
+/// A shape that the macro has in a variable.
+struct KnownShape {
+    sheet: u32
+    name: str
+    /// Which one it is of those with the same name, counted from 1.
+    nth: u64
+    is_deleted: bool = false
+    /// What it can have, once that is known.
+    makes: Option<ShapeMake> = .None
+}
+
+/// Kinds of drawings by the changes that they can have.
+@derive(Copy, Eq)
+enum ShapeMake { Outline, Line, Frame, Other }
+
+/// The shape that is being changed, whose operation can still take more.
+@derive(Copy)
+struct OpenShape {
+    shape: u32
+    /// The place of the operation in the log.
+    at: u64
+    is_new: bool
+    /// Where the shape is, once the macro moved it.
+    place: Option<Spot>
+}
+
+/// What the operations that are not applied yet mean for the shapes. All places are those in the log.
+struct WaitingShapes {
+    /// New shapes on their sheets.
+    added: Vec<AddedShape> = []
+    /// The last operation about each shape.
+    changed: std.BTreeMap<u32, u64>
+    /// Behind the last operation that moves shapes with the cells below them.
+    moved_to: u64 = 0
+    /// Behind the last operation after which only the file knows which shapes there are.
+    unsure_to: u64 = 0
+    /// How far the log was looked through.
+    seen_to: u64 = 0
+}
+
+@derive(Copy)
+struct AddedShape { shape: u32, sheet: u32, at: u64 }
+
+/// Left, top, width, and height in points.
+@derive(Copy, Eq, Show)
+struct Spot { left: f64 = 0.0, top: f64 = 0.0, width: f64 = 0.0, height: f64 = 0.0 }
+
+const SIDES: [str; 4] = ["left", "top", "width", "height"]
+
+fn Spot.side(s: Spot, name: str) -> f64 { match name { "left" => s.left, "top" => s.top, "width" => s.width, _ => s.height } }
+
+fn Spot.set_side(mut s: Spot, name: str, points: f64) {
+    match name {
+        "left" => s.left = points
+        "top" => s.top = points
+        "width" => s.width = points
+        _ => s.height = points
+    }
+}
+
+/// A field of an operation.
+struct OpField { key: str, value: std.json.Value }
+
+fn op_field(key: str, value: std.json.Value) -> OpField { OpField { key: key.clone(), value: value.clone() } }
+
+fn text_field(key: str, value: str) -> OpField { OpField { key: key.clone(), value: json_text(value) } }
+
+fn number_field(key: str, value: f64) -> OpField { OpField { key: key.clone(), value: std.json.Value.from_f64(value) } }
+
+fn truth_field(key: str, value: bool) -> OpField { OpField { key: key.clone(), value: .Bool { value } } }
+
+// The shapes that a macro knows
+
+fn shape_key(sheet: u32, name: str, nth: u64) -> str { "$sheet $nth $name" }
+
+fn shape_gone() -> vba.Fault { vba.Fault.with(424, "The shape was deleted.") }
+
+/// The place of a shape in the list of those that the macro knows.
+fn DrawingThings.know(mut d: DrawingThings, sheet: u32, name: str, nth: u64) -> u32 fails { vba.Fault } {
+    let key = shape_key(sheet, name, nth)
+    if d.places.get_cloned(key) is .Some(at) { return at }
+    if d.known.len() >= MAX_SHAPES { fail vba.Fault.limit("The macro uses too many shapes.") }
+    let at = d.known.len().to_u32()
+    d.known.push(KnownShape { sheet, name: name.clone(), nth })
+    d.places.insert(key, at)
+    at
+}
+
+/// Takes a shape out of the places, to give it another name or number.
+fn DrawingThings.unlist(mut d: DrawingThings, at: u32) {
+    let i = at.to_u64()
+    let key = shape_key(d.known[i].sheet, d.known[i].name, d.known[i].nth)
+    if d.places.get_cloned(key) is .Some(own) { if own == at { let _ = d.places.remove(key) } }
+}
+
+fn DrawingThings.list_again(mut d: DrawingThings, at: u32) {
+    let i = at.to_u64()
+    if d.known[i].is_deleted { return }
+    d.places.insert(shape_key(d.known[i].sheet, d.known[i].name, d.known[i].nth), at)
+}
+
+fn known_shape(e: Excel, at: u32) -> view KnownShape fails { vba.Fault } {
+    if at.to_u64() >= e.drawings.known.len() || e.drawings.known[at.to_u64()].is_deleted { fail shape_gone() }
+    e.drawings.known[at.to_u64()]
+}
+
+fn known_copy(e: Excel, at: u32) -> KnownShape fails { vba.Fault } {
+    if at.to_u64() >= e.drawings.known.len() || e.drawings.known[at.to_u64()].is_deleted { fail shape_gone() }
+    e.drawings.known[at.to_u64()].clone()
+}
+
+/// The number of the sheet that a shape is on.
+fn sheet_of_shape(e: Excel, at: u32) -> u32 fails { vba.Fault } { known_shape(e, at)?.sheet }
+
+// Operations that wait
+
+/// Operations that change nothing about shapes.
+const HARMLESS_OPS: [str; 7] = ["set", "format", "conditional_format", "merge", "define_name", "change_chart", "format_chart"]
+
+/// Makes sure that the workbook in memory, together with [[WaitingShapes.added]], has all shapes and their names. Like everything
+/// that reads the file it ends the present operation, so that the next change of a shape starts another one.
+fn settle_shapes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    m.app.book.flush()
+    let (from, end) = (m.app.book.applied, m.app.book.log.len())
+    if from == end {
+        m.app.drawings.waiting.added.clear()
+        return
+    }
+    m.app.drawings.open = .None
+    m.app.drawings.waiting.added.retain { own => own.at >= from }
+    let is_unsure = m.app.drawings.waiting.unsure_to > from
+    for i in std.num.max(from, m.app.drawings.waiting.seen_to)..end {
+        if m.app.book.log[i].is_null() { continue }
+        let name = field_text(m.app.book.log[i], "op") ?? ""
+        match name {
+            // They are in the lists already.
+            "add_shape" | "change_shape" => {}
+            "rows" | "columns" => m.app.drawings.waiting.moved_to = i + 1
+            _ => if !is_in(name, HARMLESS_OPS) { is_unsure = true }
+        }
+    }
+    m.app.drawings.waiting.seen_to = end
+    if !is_unsure { return }
+    m.app.book.refresh(ask)?
+    m.app.drawings.waiting.added.clear()
+}
+
+/// After an operation about drawings, those of its sheet are read again. That counts for each of them.
+const STEPS_OF_READING: u64 = 200
+
+fn count_reading(mut b: Book, sheet: u32) fails { vba.Fault } {
+    let own: view sheet_model.Sheet = b.editor.book.sheets[b.index(sheet)?]
+    b.work += (own.drawings.len() + own.hidden_drawings.len()) * STEPS_OF_READING
+}
+
+/// Applies an operation about the drawings of a sheet.
+fn apply_drawing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, move op: std.json.Value) fails { vba.Fault } {
+    count_reading(mut m.app.book, sheet)?
+    // A macro that is out of steps stops before the work.
+    vba.charge_steps(mut m, ask, std.mem.replace(mut m.app.book.work, 0))?
+    m.app.book.apply(ask, move op)?
+}
+
+/// Makes sure that the workbook in memory has a shape as it is.
+fn settle_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) fails { vba.Fault } {
+    settle_shapes(mut m, ask)?
+    let from = m.app.book.applied
+    let is_waiting = m.app.drawings.waiting.moved_to > from
+    if m.app.drawings.waiting.changed.get_cloned(at) is .Some(own) { if own >= from { is_waiting = true } }
+    if !is_waiting || from == m.app.book.log.len() { return }
+    count_reading(mut m.app.book, known_shape(m.app, at)?.sheet)?
+    m.app.book.refresh(ask)?
+    m.app.drawings.waiting.added.clear()
+}
+
+// Finding shapes
+
+/// Where a drawing is in the workbook.
+@derive(Copy)
+struct DrawingAt { sheet: u64, at: u64, is_hidden: bool }
+
+fn drawing_in(b: Book, place: DrawingAt) -> view sheet_model.Drawing {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[place.sheet]
+    let list: view Vec<sheet_model.Drawing> = if place.is_hidden { sheet.hidden_drawings } else { sheet.drawings }
+    list[place.at]
+}
+
+/// The shape as it is now, after everything that the macro did to it.
+fn drawing_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> DrawingAt fails { vba.Fault } {
+    settle_shape(mut m, ask, at)?
+    m.app.book.work += STEPS_OF_DRAWING
+    m.app.find_drawing(at)?
+}
+
+/// The steps of looking for a shape.
+const STEPS_OF_DRAWING: u64 = 2
+
+fn Excel.find_drawing(e: Excel, at: u32) -> DrawingAt fails { vba.Fault } {
+    let known = known_shape(e, at)?
+    let sheet = e.book.index(known.sheet)?
+    let nth: u64 = 0
+    let model: view sheet_model.Sheet = e.book.editor.book.sheets[sheet]
+    for i in 0..model.drawings.len() {
+        if model.drawings[i].name != known.name { continue }
+        nth += 1
+        if nth == known.nth { return DrawingAt { sheet, at: i, is_hidden: false } }
+    }
+    for i in 0..model.hidden_drawings.len() {
+        if model.hidden_drawings[i].name != known.name { continue }
+        nth += 1
+        if nth == known.nth { return DrawingAt { sheet, at: i, is_hidden: true } }
+    }
+    fail shape_gone()
+}
+
+/// A shape on a sheet, from back to front.
+struct ShownShape {
+    at: u32
+    name: str
+    is_chart: bool
+    /// The old lists that have it, with a bit for each [[Drawn]].
+    lists: u32
+}
+
+/// Charts are objects of their own kind.
+fn ShownShape.thing(s: ShownShape) -> vba.Thing { vba.Thing { kind: if s.is_chart { CHART_OBJECT } else { SHAPE }, id: s.at } }
+
+/// Everything on a sheet from back to front.
+fn shapes_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> Vec<ShownShape> fails { vba.Fault } {
+    settle_shapes(mut m, ask)?
+    let index = m.app.book.index(sheet)?
+    let out: Vec<ShownShape> = []
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let shown = m.app.book.editor.book.sheets[index].drawings.len()
+    let count = shown + m.app.book.editor.book.sheets[index].hidden_drawings.len()
+    vba.charge_steps(mut m, ask, count + m.app.drawings.waiting.added.len())?
+    for i in 0..count {
+        let place = if i < shown { DrawingAt { sheet: index, at: i, is_hidden: false } } else { DrawingAt { sheet: index, at: i - shown, is_hidden: true } }
+        // New ones are in front of all that are shown.
+        if i == shown { m.app.drawings.push_added(sheet, mut out) }
+        let own = drawing_in(m.app.book, place)
+        let (name, lists, is_chart) = (own.name.clone(), lists_with(own), own.kind is .Chart(_))
+        let nth = (counts.get_cloned(name) ?? 0) + 1
+        counts.insert(name.clone(), nth)
+        // A change of its name waits. All others of that name are in the file already.
+        let at = m.app.drawings.know(sheet, name, nth)?
+        out.push(ShownShape { at, name, is_chart, lists })
+    }
+    if count == shown { m.app.drawings.push_added(sheet, mut out) }
+    out
+}
+
+fn DrawingThings.push_added(d: DrawingThings, sheet: u32, mut out: Vec<ShownShape>) {
+    for own in d.waiting.added {
+        if own.sheet != sheet || d.known[own.shape.to_u64()].is_deleted { continue }
+        // Nobody asks for the lists of these, see [[drawn_on]].
+        out.push(ShownShape { at: own.shape, name: d.known[own.shape.to_u64()].name.clone(), is_chart: false, lists: 0 })
+    }
+}
+
+/// The old lists of a sheet that have one kind of shape each. Their numbers are in the things.
+const DRAWN_ALL: u32 = 0
+const DRAWN_BUTTONS: u32 = 1
+const DRAWN_BOXES: u32 = 2
+const DRAWN_PICTURES: u32 = 3
+const DRAWN_LINES: u32 = 4
+const DRAWN_RECTANGLES: u32 = 5
+const DRAWN_OVALS: u32 = 6
+const DRAWN: [str; 7] = ["drawingobjects", "buttons", "textboxes", "pictures", "lines", "rectangles", "ovals"]
+const DRAWN_TYPES: [str; 7] = ["DrawingObjects", "Buttons", "TextBoxes", "Pictures", "Lines", "Rectangles", "Ovals"]
+
+/// The lists that have a drawing.
+fn lists_with(own: sheet_model.Drawing) -> u32 {
+    let out: u32 = 1 << DRAWN_ALL
+    match own.kind {
+        .Picture { .. } => out |= 1 << DRAWN_PICTURES
+        .Shape(boxed) => {
+            let shape: view sheet_model.Shape = boxed.view()
+            // A button in the file is a shape like others, so its name has to tell.
+            if own.name.starts_with("Button") { out |= 1 << DRAWN_BUTTONS }
+            if shape.is_text_box { out |= 1 << DRAWN_BOXES }
+            if shape.is_line { out |= 1 << DRAWN_LINES }
+            if shape.outline == "rect" && !shape.is_text_box { out |= 1 << DRAWN_RECTANGLES }
+            if shape.outline == "ellipse" { out |= 1 << DRAWN_OVALS }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The shapes in one of the old lists.
+fn drawn_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, list: u32) -> Vec<ShownShape> fails { vba.Fault } {
+    settle_shapes(mut m, ask)?
+    // Only the file says what a new shape is.
+    if !m.app.drawings.waiting.added.is_empty() { m.app.book.refresh(ask)? }
+    let out: Vec<ShownShape> = []
+    for own in shapes_on(mut m, ask, sheet)? { if own.lists >> list & 1 == 1 { out.push(own.clone()) } }
+    out
+}
+
+/// The shape that a macro names by its place or its name, on the sheet or in one of the old lists.
+fn find_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, given: vba.Value, among: Option<u32>) -> vba.Thing fails { vba.Fault } {
+    let index = vba.plain(mut m, ask, given)?
+    let all = if among is .Some(list) { drawn_on(mut m, ask, sheet, list)? } else { shapes_on(mut m, ask, sheet)? }
+    if index is .Text(id) {
+        let name = m.heap.str_of(id).to_owned()
+        for own in all { if is_same_text(own.name, name) { return own.thing() } }
+        fail vba.Fault.with(NO_SUCH_SHAPE, "There is no shape \"$name\" on the sheet.")
+    }
+    let at = vba.to_long(m.heap, index)?
+    if at >= 1 && at.to_u64() <= all.len() { return all[at.to_u64() - 1].thing() }
+    fail vba.Fault.with(9, "There is no shape \"${vba.to_str(m.heap, index)?}\" on the sheet.")
+}
+
+// Places on a sheet
+
+/// A cell, and how far a point is from its corner.
+@derive(Copy)
+struct PointAt { row: u32 = 0, col: u32 = 0, dx: f64 = 0.0, dy: f64 = 0.0 }
+
+/// The cell at a distance from the corner of the sheet, and how far into it that is.
+fn cell_at(mut b: Book, sheet: u64, left: f64, top: f64) -> PointAt {
+    let own: view sheet_model.Sheet = b.editor.book.sheets[sheet]
+    let out = PointAt { dx: left, dy: top }
+    while out.col + 1 < sheet_model.MAX_COLS {
+        let width = own.column_points(out.col)
+        if out.dx < width { break }
+        out.dx -= width
+        out.col += 1
+    }
+    while out.row + 1 < sheet_model.MAX_ROWS {
+        let height = row_height(own, out.row)
+        if out.dy < height { break }
+        out.dy -= height
+        out.row += 1
+    }
+    b.work += (out.row + out.col).to_u64() / CELLS_OF_STEP
+    out
+}
+
+/// Rows and columns whose sizes are added up in one step.
+const CELLS_OF_STEP: u64 = 16
+
+/// Where a drawing is on its sheet.
+fn spot_of(mut b: Book, sheet: u64, anchor: sheet_model.Anchor) -> Spot {
+    let own: view sheet_model.Sheet = b.editor.book.sheets[sheet]
+    let start = anchor.start
+    let (last_row, last_col) = (start.row, start.col)
+    let out = Spot { left: columns_size(own, 0, start.col) + start.dx, top: rows_size(own, 0, start.row) + start.dy }
+    if anchor.end is .Some(end) {
+        out.width = columns_size(own, 0, end.col) + end.dx - out.left
+        out.height = rows_size(own, 0, end.row) + end.dy - out.top
+        last_row = std.num.max(last_row, end.row)
+        last_col = std.num.max(last_col, end.col)
+    } else if anchor.size is .Some(size) {
+        out.width = size.width
+        out.height = size.height
+    }
+    let rows = std.num.min(last_row.to_u64(), own.rows.len())
+    b.work += (rows + last_col.to_u64()) / CELLS_OF_STEP
+    out
+}
+
+/// Where a shape is, as the operations take it: a cell, and how far the shape is from its corner.
+fn spot_fields(mut b: Book, sheet: u64, place: Spot) -> Vec<OpField> {
+    let at = cell_at(mut b, sheet, place.left, place.top)
+    if at.row >= sheet_model.MAX_ROWS - 1 {
+        at.row = sheet_model.MAX_ROWS - 1
+        at.dy = 0.0
+    }
+    if at.col >= sheet_model.MAX_COLS - 1 {
+        at.col = sheet_model.MAX_COLS - 1
+        at.dx = 0.0
+    }
+    let cell = sheet_parts.full_name(b.editor.book.sheets[sheet].name, sheet_model.Area.cell(at.row, at.col))
+    [
+        text_field("at", cell), number_field("dx", at.dx), number_field("dy", at.dy), number_field("width", place.width)
+        number_field("height", place.height)
+    ]
+}
+
+/// The operation of the shape that is being changed, when nothing came after it.
+fn open_shape(e: Excel, at: u32) -> Option<OpenShape> {
+    let .Some(open) = e.drawings.open else { return .None }
+    let .Some(last) = e.book.last_logged() else { return .None }
+    if open.shape == at && open.at == last { .Some(open) } else { .None }
+}
+
+fn spot_of_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> Spot fails { vba.Fault } {
+    if open_shape(m.app, at) is .Some(open) { if open.place is .Some(place) { return place } }
+    let place = drawing_of(mut m, ask, at)?
+    let anchor = drawing_in(m.app.book, place).anchor.clone()
+    spot_of(mut m.app.book, place.sheet, anchor)
+}
+
+fn move_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, place: Spot) fails { vba.Fault } {
+    let sheet = sheet_of_shape(m.app, at)?
+    let index = m.app.book.index(sheet)?
+    let fields = spot_fields(mut m.app.book, index, place)
+    change_shape_with(mut m, ask, at, .Some(place), fields)?
+}
+
+// Changes
+
+/// Changes one thing about a shape, with a key of the "change_shape" operation.
+fn change_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, key: str, value: std.json.Value) fails { vba.Fault } {
+    change_shape_with(mut m, ask, at, .None, [op_field(key, value)])?
+}
+
+fn change_shape_with(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, place: Option<Spot>, fields: [OpField]) fails { vba.Fault } {
+    let sheet = sheet_of_shape(m.app, at)?
+    m.app.book.guard_part(sheet, "objects")?
+    for f in fields { if f.value.as_str_view() is .Some(text) { m.app.book.count_text(text)? } }
+    let make = make_of(mut m, ask, at)?
+    let open = open_shape(m.app, at)
+    let has_fill = false
+    if open is .Some(own) { if field_text(m.app.book.log[own.at], "fill") is .Some(fill) { has_fill = fill != "none" } }
+    let is_doubtful = false
+    for f in fields {
+        if f.key == "fill" { has_fill = f.value.as_str_view() != .Some("none") }
+        if !is_sure_change(f, make) && !(f.key == "transparency" && has_fill && make != .Frame) { is_doubtful = true }
+    }
+    m.app.drawings.open = .None
+    if open is .Some(own) {
+        let old = m.app.book.log[own.at].clone()
+        m.app.book.work += log_text_bytes(old) / BYTES_OF_STEP
+        let op = old.clone()
+        for f in fields { set_field(mut op, if own.is_new && f.key == "new_name" { "name" } else { f.key.clone() }, f.value) }
+        m.app.book.revise(ask, own.at, move op)?
+        if is_doubtful { return prove_change(mut m, ask, sheet, own.at, move old)? }
+        let next = own
+        if place.is_some() { next.place = place }
+        m.app.drawings.open = .Some(next)
+        return
+    }
+    let new = new_op("change_shape")
+    new.text("sheet", m.app.book.sheet_name(sheet)?)
+    let known = known_shape(m.app, at)?
+    new.text("name", known.name)
+    if known.nth > 1 { new.count("nth", known.nth) }
+    for f in fields { new.put(f.key, f.value) }
+    let log = m.app.book.note(move new.done())?
+    m.app.drawings.waiting.changed.insert(at, log)
+    if is_doubtful { return prove_change(mut m, ask, sheet, log, .Null)? }
+    m.app.drawings.open = .Some(OpenShape { shape: at, at: log, is_new: false, place })
+}
+
+/// Applies a change that may be refused. An error belongs to the statement that caused it, and the change is taken back, so that
+/// nothing after it fails too.
+fn prove_change(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, at: u64, move old: std.json.Value) fails { vba.Fault } {
+    count_reading(mut m.app.book, sheet)?
+    let done = try m.app.book.refresh(ask)
+    if done is .Err(fault) {
+        m.app.book.revise(ask, at, move old)?
+        fail fault.clone()
+    }
+    m.app.drawings.waiting.added.clear()
+}
+
+/// What a shape is. New ones are known, others are looked up once.
+fn make_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> ShapeMake fails { vba.Fault } {
+    if known_shape(m.app, at)?.makes is .Some(own) { return own }
+    let place = drawing_of(mut m, ask, at)?
+    let make: ShapeMake = match drawing_in(m.app.book, place).kind {
+        .Shape(shape) => if shape.view().is_line { .Line } else { .Outline }
+        .Chart(_) | .Picture { .. } => .Frame
+        .Slicer(_) | .Other(_) => .Other
+    }
+    m.app.drawings.known[at.to_u64()].makes = .Some(make)
+    make
+}
+
+const KEYS_OF_LETTERS: [str; 9] = ["text", "font", "size", "bold", "italic", "underline", "color", "align", "valign"]
+const KEYS_OF_LOOKS: [str; 7] = ["fill", "line", "line_width", "dash", "start_arrow", "end_arrow", "keep_ratio"]
+/// Pictures can be turned, charts not.
+const KEYS_OF_TURNS: [str; 3] = ["rotation", "flip_horizontal", "flip_vertical"]
+const MAX_SHAPE_TEXT: u64 = 32_767
+
+/// Whether nothing about the change can be refused.
+fn is_sure_change(f: OpField, make: ShapeMake) -> bool {
+    if make == .Other { return false }
+    if is_in(f.key, KEYS_OF_LETTERS) && make != .Outline || (is_in(f.key, KEYS_OF_LOOKS) || is_in(f.key, KEYS_OF_TURNS)) && make == .Frame { return false }
+    match f.key {
+        "size" => is_within(f.value, 1.0, 4_000.0)
+        "line_width" => is_within(f.value, 0.0, 1_584.0)
+        "width" | "height" => is_within(f.value, 0.0, 10_000.0)
+        "text" => std.text.char_count(f.value.as_str_view() ?? "") <= MAX_SHAPE_TEXT
+        "macro" => is_macro_name(f.value.as_str_view() ?? "")
+        "type" | "link" | "link_tip" | "transparency" => false
+        _ => true
+    }
+}
+
+fn is_within(value: std.json.Value, low: f64, high: f64) -> bool {
+    let number = value.as_f64() ?? std.f64.NAN
+    number >= low && number <= high
+}
+
+fn is_macro_name(name: str) -> bool {
+    if name.len() > 255 { return false }
+    for c in name.chars() { if c != '_' && c != '.' && !std.text.is_alphanumeric(std.text.Char(c)) { return false } }
+    true
+}
+
+/// How much text a waiting operation has that a change copies.
+fn log_text_bytes(op: std.json.Value) -> u64 {
+    let .Some(value) = op.get_view("text") else { return 0 }
+    let .Some(text) = value.as_str_view() else { return 0 }
+    text.len()
+}
+
+const BYTES_OF_STEP: u64 = 256
+
+/// A shape of the same name as another one, and where it was.
+struct OldPlace { at: u32, anchor: sheet_model.Anchor }
+
+/// Does something after which shapes of the same name can have another order, and finds them again by where they are.
+fn rearrange(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, field: OpField, new_name: Option<str>) fails { vba.Fault } {
+    let known = known_copy(m.app, at)?
+    let same: Vec<u32> = []
+    for i in 0..m.app.drawings.known.len() {
+        if i.to_u32() == at { continue }
+        let other: view KnownShape = m.app.drawings.known[i]
+        if other.sheet != known.sheet || other.is_deleted { continue }
+        if other.name == known.name { same.push(i.to_u32()) } else if new_name is .Some(name) { if other.name == name { same.push(i.to_u32()) } }
+    }
+    let before: Vec<OldPlace> = []
+    for i in same {
+        let found = try drawing_of(mut m, ask, i)
+        // One that is gone has nothing to be found by.
+        if found is .Ok(place) { before.push(OldPlace { at: i, anchor: drawing_in(m.app.book, place).anchor.clone() }) }
+    }
+    if !before.is_empty() {
+        let place = drawing_of(mut m, ask, at)?
+        before.push(OldPlace { at, anchor: drawing_in(m.app.book, place).anchor.clone() })
+    }
+    change_shape_with(mut m, ask, at, .None, [field.clone()])?
+    let is_new = false
+    if m.app.drawings.open is .Some(open) { is_new = open.is_new }
+    if !is_new || field.key != "new_name" { m.app.drawings.waiting.unsure_to = m.app.book.log.len() }
+    if new_name is .Some(name) {
+        m.app.drawings.unlist(at)
+        m.app.drawings.known[at.to_u64()].name = name.clone()
+        m.app.drawings.known[at.to_u64()].nth = 1
+        if before.is_empty() { m.app.drawings.list_again(at) }
+    }
+    if before.is_empty() { return }
+    m.app.book.refresh(ask)?
+    m.app.find_again(known.sheet, before)?
+}
+
+/// Gives shapes their numbers among those of the same name, by where they are.
+fn Excel.find_again(mut e: Excel, sheet: u32, before: Vec<OldPlace>) fails { vba.Fault } {
+    let index = e.book.index(sheet)?
+    for own in before { e.drawings.unlist(own.at) }
+    let taken: Vec<str> = []
+    for own in before {
+        let i = own.at.to_u64()
+        let nth: u64 = 0
+        let found: Option<u64> = .None
+        let model: view sheet_model.Sheet = e.book.editor.book.sheets[index]
+        let shown = model.drawings.len()
+        for j in 0..shown + model.hidden_drawings.len() {
+            let drawing: view sheet_model.Drawing = if j < shown { model.drawings[j] } else { model.hidden_drawings[j - shown] }
+            if drawing.name != e.drawings.known[i].name { continue }
+            nth += 1
+            if drawing.anchor != own.anchor || taken.contains("$nth ${drawing.name}") { continue }
+            found = .Some(nth)
+            break
+        }
+        if found is .Some(number) {
+            taken.push("$number ${e.drawings.known[i].name}")
+            e.drawings.known[i].nth = number
+        }
+    }
+    for own in before { e.drawings.list_again(own.at) }
+}
+
+/// Moves a shape in front of others or behind them. Each step counts, so the next one is an operation of its own.
+fn order_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, order: str) fails { vba.Fault } {
+    // The operation of a new shape has no order.
+    if m.app.drawings.open is .Some(open) { if open.is_new { m.app.drawings.open = .None } }
+    rearrange(mut m, ask, at, text_field("order", order), .None)?
+    m.app.drawings.open = .None
+}
+
+fn delete_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) fails { vba.Fault } {
+    let known = known_copy(m.app, at)?
+    m.app.book.guard_part(known.sheet, "objects")?
+    let open = open_shape(m.app, at)
+    m.app.drawings.open = .None
+    let is_unseen = if open is .Some(own) { own.is_new } else { false }
+    if is_unseen && open is .Some(own) {
+        // Nobody has seen it yet.
+        m.app.book.revise(ask, own.at, .Null)?
+        m.app.drawings.waiting.added.retain { a => a.shape != at }
+    } else {
+        let op = new_op("delete_drawing")
+        op.text("sheet", m.app.book.sheet_name(known.sheet)?)
+        op.text("name", known.name)
+        op.count("nth", known.nth)
+        apply_drawing(mut m, ask, known.sheet, move op.done())?
+        m.app.drawings.waiting.added.clear()
+    }
+    m.app.drawings.unlist(at)
+    m.app.drawings.known[at.to_u64()].is_deleted = true
+    let after: Vec<u32> = []
+    for i in 0..m.app.drawings.known.len() {
+        let other: view KnownShape = m.app.drawings.known[i]
+        if other.sheet == known.sheet && !other.is_deleted && other.nth > known.nth && other.name == known.name { after.push(i.to_u32()) }
+    }
+    for i in after { m.app.drawings.unlist(i) }
+    for i in after {
+        m.app.drawings.known[i.to_u64()].nth -= 1
+        m.app.drawings.list_again(i)
+    }
+    m.app.drawings.chosen = .None
+}
+
+// New shapes
+
+/// The words that Excel names a new shape with.
+fn usual_name(outline: str) -> str {
+    match outline {
+        "rect" => { return "Rectangle" }
+        "roundRect" => { return "Rounded Rectangle" }
+        "ellipse" => { return "Oval" }
+        "text_box" => { return "TextBox" }
+        "line" | "straightConnector1" => { return "Straight Connector" }
+        "elbow" => { return "Elbow Connector" }
+        "curve" => { return "Curved Connector" }
+        _ => {}
+    }
+    let from: u64 = if outline.starts_with("flowChart") { 9 } else { 0 }
+    let out = ""
+    for i in from..outline.len() {
+        let c = outline.byte(i)
+        if i > from && std.text.is_ascii_upper(c) { out.push(" ") }
+        out.push(if i == from { std.text.upper(outline[i..i + 1]) } else { outline[i..i + 1].clone() })
+    }
+    out
+}
+
+/// A name with a number that nothing on the sheet has.
+fn free_shape_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, base: str) -> str fails { vba.Fault } {
+    let all = shapes_on(mut m, ask, sheet)?
+    let number = all.len() + 1
+    // One more try than there are shapes always finds one.
+    while true {
+        let name = "$base $number"
+        let is_taken = false
+        vba.charge_steps(mut m, ask, all.len() / 16)?
+        for own in all { if is_same_text(own.name, name) { is_taken = true } }
+        if !is_taken { return name }
+        number += 1
+    }
+    base.clone()
+}
+
+const LINE_KINDS: [str; 4] = ["line", "arrow", "elbow", "curve"]
+
+/// Which sides of a line are the other way round.
+@derive(Copy)
+struct Flips { across: bool = false, down: bool = false }
+
+/// Adds a shape and gives its place among the known ones.
+fn new_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, kind: str, place: Spot, flips: Flips) -> u32 fails { vba.Fault } {
+    m.app.book.guard_part(sheet, "objects")?
+    let name = free_shape_name(mut m, ask, sheet, usual_name(kind))?
+    let index = m.app.book.index(sheet)?
+    let op = new_op("add_shape")
+    op.text("sheet", m.app.book.sheet_name(sheet)?)
+    op.text("type", kind)
+    op.text("name", name)
+    for f in spot_fields(mut m.app.book, index, place) { op.put(f.key, f.value) }
+    if flips.across { op.truth("flip_horizontal", true) }
+    if flips.down { op.truth("flip_vertical", true) }
+    let log = m.app.book.note(move op.done())?
+    let shape = m.app.drawings.know(sheet, name, 1)?
+    m.app.drawings.known[shape.to_u64()].makes = .Some(if is_in(kind, LINE_KINDS) || kind.contains("Connector") { .Line } else { .Outline })
+    m.app.drawings.waiting.changed.insert(shape, log)
+    m.app.drawings.waiting.added.push(AddedShape { shape, sheet, at: log })
+    m.app.drawings.open = .Some(OpenShape { shape, at: log, is_new: true, place: .Some(place) })
+    shape
+}
+
+/// Adds a shape at left, top, width, and height as a macro gives them.
+fn add_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, kind: str, given: [vba.Value]) -> u32 fails { vba.Fault } {
+    let place = Spot { width: 72.0, height: 72.0 }
+    for i in 0..SIDES.len() { if !given[i].is_missing() { place.set_side(SIDES[i], points_of(mut m, ask, given[i])?) } }
+    new_shape(mut m, ask, sheet, kind, place, Flips {})?
+}
+
+/// Adds a line between two points. It goes from one corner of its box to the other, which can be any of the four.
+fn add_line(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, kind: str, ends: [vba.Value]) -> u32 fails { vba.Fault } {
+    let (x1, y1) = (points_of(mut m, ask, ends[0])?, points_of(mut m, ask, ends[1])?)
+    let (x2, y2) = (points_of(mut m, ask, ends[2])?, points_of(mut m, ask, ends[3])?)
+    let place = Spot { left: std.f64.min(x1, x2), top: std.f64.min(y1, y2), width: std.f64.abs(x2 - x1), height: std.f64.abs(y2 - y1) }
+    new_shape(mut m, ask, sheet, kind, place, Flips { across: x2 < x1, down: y2 < y1 })?
+}
+
+// Copies
+
+/// The cell where a copy goes.
+@derive(Copy)
+struct CopyTo { sheet: u32, row: u32, col: u32 }
+
+/// Puts another copy of a shape on a sheet, beside the original or at a cell.
+fn copy_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, to: Option<CopyTo>) -> vba.Thing fails { vba.Fault } {
+    let known = known_copy(m.app, at)?
+    let target = known.sheet
+    if to is .Some(own) { target = own.sheet }
+    m.app.book.guard_part(target, "objects")?
+    m.app.book.refresh(ask)?
+    let place = drawing_of(mut m, ask, at)?
+    let is_chart = drawing_in(m.app.book, place).kind is .Chart(_)
+    let old_name = drawing_in(m.app.book, place).name.clone()
+    let end = known.name.len()
+    while end > 0 && (known.name.byte(end - 1) == ' ' || std.text.is_ascii_digit(known.name.byte(end - 1))) { end -= 1 }
+    let name = free_shape_name(mut m, ask, target, if end == 0 { "Shape" } else { known.name[0..end].clone() })?
+    let op = new_op("copy_drawing")
+    op.text("sheet", m.app.book.sheet_name(known.sheet)?)
+    op.text("name", known.name)
+    op.count("nth", known.nth)
+    if to is .Some(own) { op.text("to", m.app.book.name(own.sheet, sheet_model.Area.cell(own.row, own.col))?) }
+    let index = m.app.book.index(target)?
+    let before = m.app.book.editor.book.sheets[index].drawings.len()
+    apply_drawing(mut m, ask, target, move op.done())?
+    // The copy is in front of the others and may have the name of the original.
+    let new = old_name
+    let count: u64 = 0
+    let after = m.app.book.editor.book.sheets[index].drawings.len()
+    if after > before { new = m.app.book.editor.book.sheets[index].drawings[after - 1].name.clone() }
+    for own in m.app.book.editor.book.sheets[index].drawings { if own.name == new { count += 1 } }
+    let shape = m.app.drawings.know(target, new, std.num.max(count, 1))?
+    if new != name && count > 1 { rearrange(mut m, ask, shape, text_field("new_name", name), .Some(name))? }
+    vba.Thing { kind: if is_chart { CHART_OBJECT } else { SHAPE }, id: shape }
+}
+
+/// Selects shapes in place of cells.
+fn choose_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: vba.Thing, sheet: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["replace"])?
+    if sheet != m.app.active { fail vba.Fault.application("Select the sheet before its shapes.") }
+    let chosen: Vec<vba.Thing> = []
+    if !truth_of(mut m, ask, given[0], true)? { if m.app.drawings.chosen is .Some(old) { chosen = old.clone() } }
+    if chosen.len() >= MAX_SHAPES { fail vba.Fault.limit("The macro uses too many shapes.") }
+    chosen.push(own)
+    m.app.drawings.chosen = .Some(chosen)
+    .Bool(true)
+}

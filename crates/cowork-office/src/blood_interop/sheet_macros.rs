@@ -23,8 +23,8 @@ use crate::sheets::model::{Area, cell_name};
 use crate::sheets::vba::ModuleKind::{Class, Document, Standard};
 use crate::sheets::vba::sample::with_macros;
 use crate::sheets::vba::{
-    Button, Event, Fault, FaultKind, Host, Key, Limits, Message, ModuleKind, Outcome, Question,
-    Session, Task, What, run_macro,
+    Button, ChartEvent, Event, Fault, FaultKind, Host, Key, Limits, Message, ModuleKind, Outcome,
+    Question, Session, Task, What, run_macro,
 };
 use crate::sheets::write::blank_xlsx;
 
@@ -58,7 +58,7 @@ impl Host for Heard {
     }
 }
 
-fn folder(area: &str) -> PathBuf {
+pub(super) fn folder(area: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/interop")
         .join(area)
@@ -397,6 +397,22 @@ fn event(words: &str) -> Event {
             row: cell().0,
             col: cell().1,
         },
+        // Such as `chart 0 resize Chart 1`. The macros here count charts of one name from 1, though
+        // the app counts them from 0, as Blood does.
+        "chart" => {
+            let parts: Vec<&str> = rest.splitn(3, ' ').collect();
+            Event::Chart {
+                name: parts[2].into(),
+                nth: parts[0].parse::<usize>().unwrap() + 1,
+                what: match parts[1] {
+                    "activate" => ChartEvent::Activate,
+                    "deactivate" => ChartEvent::Deactivate,
+                    "resize" => ChartEvent::Resize,
+                    "menu" => ChartEvent::BeforeRightClick,
+                    _ => ChartEvent::BeforeDoubleClick,
+                },
+            }
+        }
         _ => panic!("{words}"),
     }
 }

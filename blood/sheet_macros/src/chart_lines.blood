@@ -1,0 +1,369 @@
+/// The labels and trendlines of the series of a chart, and what the series of one type have in common.
+namespace sheet_macros
+
+/// Where labels are, with the names of the file and of the operation.
+const LABEL_PLACES: [AxisWord; 9] = [
+    AxisWord { number: 2, own: "outEnd", name: "outside_end" }, AxisWord { number: -4108, own: "ctr", name: "center" }
+    AxisWord { number: 3, own: "inEnd", name: "inside_end" }, AxisWord { number: 4, own: "inBase", name: "inside_base" }
+    AxisWord { number: 5, own: "bestFit", name: "best_fit" }, AxisWord { number: 0, own: "t", name: "above" }
+    AxisWord { number: 1, own: "b", name: "below" }, AxisWord { number: -4131, own: "l", name: "left" }
+    AxisWord { number: -4152, own: "r", name: "right" }
+]
+
+const TREND_TYPES: [AxisWord; 6] = [
+    AxisWord { number: -4132, own: "linear", name: "linear" }, AxisWord { number: 5, own: "exp", name: "exponential" }
+    AxisWord { number: -4133, own: "log", name: "logarithmic" }, AxisWord { number: 3, own: "poly", name: "polynomial" }
+    AxisWord { number: 4, own: "power", name: "power" }, AxisWord { number: 6, own: "movingAvg", name: "moving_average" }
+]
+
+/// What labels can show, by the names of the member, of the file, and of the operation.
+struct LabelWord { member: str, own: str, name: str }
+
+const LABEL_WORDS: [LabelWord; 6] = [
+    LabelWord { member: "showvalue", own: "showVal", name: "value" }, LabelWord { member: "showcategoryname", own: "showCatName", name: "category" }
+    LabelWord { member: "showseriesname", own: "showSerName", name: "series" }, LabelWord { member: "showpercentage", own: "showPercent", name: "percent" }
+    LabelWord { member: "showlegendkey", own: "showLegendKey", name: "legend_key" }, LabelWord { member: "showbubblesize", own: "showBubbleSize", name: "size" }
+]
+
+fn label_word(member: str) -> Option<LabelWord> {
+    for word in LABEL_WORDS { if word.member == member { return .Some(word.clone()) } }
+    .None
+}
+
+fn has_labels(x: office_files.Xml, labels: Option<office_files.NodeId>) -> bool { if labels is .Some(id) { !is_on(x, id, "delete") } else { false } }
+
+/// What labels show, by the names of the operation.
+fn shown_in_labels(x: office_files.Xml, labels: Option<office_files.NodeId>) -> Vec<str> {
+    let out: Vec<str> = []
+    if labels is .Some(id) { for word in LABEL_WORDS { if is_on(x, id, word.own) { out.push(word.name.clone()) } } }
+    out
+}
+
+/// Adds or takes away something that labels show.
+fn put_shown(mut shown: Vec<str>, name: str, is_wanted: bool) {
+    shown.retain { own => own != name }
+    if is_wanted { shown.push(name.clone()) }
+}
+
+fn shown_field(shown: [str]) -> OpField {
+    let items: Vec<std.json.Value> = []
+    for name in shown { items.push(json_text(name)) }
+    op_field("show", json_list(move items))
+}
+
+/// Turns labels on, with what they show when the macro says so.
+fn apply_labels(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind([
+        "type", "legendkey", "autotext", "hasleaderlines", "showseriesname", "showcategoryname", "showvalue", "showpercentage"
+        "showbubblesize", "separator"
+    ])?
+    let kind = long_of(mut m, ask, given[0], 0)?
+    if kind == NONE {
+        change_part(mut m, ask, own, truth_field("delete", true))?
+        return .Empty
+    }
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let shown: Vec<str> = match kind {
+        3 => ["percent"]
+        4 => ["category"]
+        5 => ["category", "percent"]
+        2 => ["value"]
+        _ => shown_in_labels(x, own.find(x, file.root))
+    }
+    if shown.is_empty() { shown.push("value") }
+    let wishes: [(str, u64); 6] = [("legend_key", 1), ("series", 4), ("category", 5), ("value", 6), ("percent", 7), ("size", 8)]
+    for i in 0..wishes.len() {
+        let (name, at) = wishes[i]
+        if !given[at].is_missing() { put_shown(mut shown, name, truth_of(mut m, ask, given[at], false)?) }
+    }
+    let fields: Vec<OpField> = [shown_field(shown)]
+    if !given[9].is_missing() { fields.push(text_field("separator", text_of(mut m, ask, given[9])?)) }
+    change_part_with(mut m, ask, own, fields)?
+    .Empty
+}
+
+fn labels_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, file: ChartFile, labels: office_files.NodeId, name: str,
+) -> vba.Value fails { vba.Fault } {
+    let x: view office_files.Xml = xml_in(m.app, file)
+    if label_word(name) is .Some(word) { return .Bool(is_on(x, labels, word.own)) }
+    match name {
+        "position" => .Long(number_of_word(LABEL_PLACES, x.val(labels, "dLblPos") ?? "", 2))
+        "numberformat" | "numberformatlocal" => {
+            let format = number_format_in(x, labels)
+            new_text(mut m, format)
+        }
+        "separator" => {
+            let text = if x.child(labels, "separator") is .Some(id) { x.text(id) } else { ", " }
+            new_text(mut m, text)
+        }
+        "delete" => {
+            change_part(mut m, ask, own, truth_field("delete", true))?
+            .Empty
+        }
+        "count" => {
+            let none = vba.Args.new([])
+            chart_part_member(mut m, ask, own.next(.Points), "count", mut none)?
+        }
+        "" | "text" | "caption" if own.kind is .PointLabel => {
+            let series = sheet_drawings.series_of(x, plot_area(m.app, file)?, own.series) ?? fail vba.Fault.with(424, SERIES_GONE)
+            let shown = shown_values(x, series, VALUES_OF_SERIES)
+            let values = series_values(mut m, ask, shown)?
+            if own.item == 0 || own.item > values.len() { return new_text(mut m, "") }
+            let text = vba.to_str(m.heap, values[own.item - 1])?
+            new_text(mut m, text)
+        }
+        "autotext" => .Bool(true)
+        _ => { fail no_member() }
+    }
+}
+
+fn labels_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    if label_word(name) is .Some(word) {
+        let is_wanted = truth_of(mut m, ask, value, false)?
+        let file = chart_file(mut m, ask, own.chart)?
+        let x: view office_files.Xml = xml_in(m.app, file)
+        let shown = shown_in_labels(x, own.find(x, file.root))
+        put_shown(mut shown, word.name, is_wanted)
+        return change_part(mut m, ask, own, shown_field(shown))?
+    }
+    let field = match name {
+        "position" => text_field("position", word_of_number(LABEL_PLACES, long_of(mut m, ask, value, 2)?)?)
+        "numberformat" | "numberformatlocal" => text_field("number_format", text_of(mut m, ask, value)?)
+        "numberformatlinked" => {
+            if !truth_of(mut m, ask, value, true)? { return }
+            null_field("number_format")
+        }
+        "separator" => {
+            let given = vba.plain(mut m, ask, value)?
+            // The usual separator is a comma.
+            let is_usual = match given { .Long(1) | .Integer(1) => true, _ => false }
+            text_field("separator", if is_usual { ", " } else { vba.to_str(m.heap, given)? })
+        }
+        "orientation" => {
+            let number = long_of(mut m, ask, value, 0)?
+            whole_field("rotation", turned_letters(mut m, number, false))
+        }
+        "" | "text" | "caption" | "formula" => {
+            fail vba.Fault.with(438, "Labels show what is in the cells here. Use ShowValue, ShowCategoryName, or ShowSeriesName.")
+        }
+        "autotext" | "showrange" => {
+            vba.note(mut m, CHART_LOOKS)
+            return
+        }
+        _ => { fail no_member() }
+    }
+    change_part(mut m, ask, own, field)?
+}
+
+/// The places of labels by the number of their button in the ribbon, which starts at 202.
+const RIBBON_PLACES: [str; 9] = ["center", "inside_end", "inside_base", "outside_end", "left", "right", "above", "below", "best_fit"]
+
+/// The labels of all series, as the buttons of the ribbon set them.
+fn label_all(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, element: i32) fails { vba.Fault } {
+    let file = chart_file(mut m, ask, at)?
+    for i in 0..series_in(m.app, file)? {
+        let labels = series_part(at, .Labels, i + 1)
+        if element == 200 {
+            change_part(mut m, ask, labels, truth_field("delete", true))?
+            continue
+        }
+        let none = vba.Args.new([])
+        let _ = apply_labels(mut m, ask, labels, mut none)?
+        if element >= 202 && element <= 210 { change_part(mut m, ask, labels, text_field("position", RIBBON_PLACES[(element - 202).to_u64()]))? }
+    }
+}
+
+// Trendlines
+
+fn trend_name(number: i32) -> str fails { vba.Fault } {
+    // xlLinearTrend and its like are the same in old macros.
+    word_of_number(TREND_TYPES, if number == 9 { -4132 } else { number })?
+}
+
+fn trendlines_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    let series = own.find(x, file.root) ?? fail vba.Fault.with(424, SERIES_GONE)
+    let count = x.all(series, "trendline").len()
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = long_of(mut m, ask, given[0], 1)?
+            if at < 1 || at.to_u64() > count { fail vba.Fault.with(9, "The series has no such trendline.") }
+            part_value(mut m, own.item(.Trendline, at.to_u64()))
+        }
+        "add" => {
+            let given = args.bind(["type", "order", "period", "forward", "backward", "intercept", "displayequation", "displayrsquared", "name"])?
+            let fields: Vec<OpField> = [
+                text_field("part", "trendline"), whole_field("series", own.series.to_i64()), truth_field("add", true)
+                text_field("type", trend_name(long_of(mut m, ask, given[0], -4132)?)?)
+            ]
+            for i in 1..3 {
+                if given[i].is_missing() { continue }
+                fields.push(whole_field(if i == 1 { "order" } else { "period" }, std.num.max(long_of(mut m, ask, given[i], 2)?, 0).to_i64()))
+            }
+            for i in 3..6 {
+                if given[i].is_missing() { continue }
+                fields.push(number_field(match i { 3 => "forward", 4 => "backward", _ => "intercept" }, number_of(mut m, ask, given[i])?))
+            }
+            for i in 6..8 {
+                if given[i].is_missing() { continue }
+                fields.push(truth_field(if i == 6 { "equation" } else { "r_squared" }, truth_of(mut m, ask, given[i], false)?))
+            }
+            if !given[8].is_missing() { fields.push(text_field("text", text_of(mut m, ask, given[8])?)) }
+            format_chart(mut m, ask, own.chart, fields)?
+            part_value(mut m, own.item(.Trendline, count + 1))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Adds a trendline, or takes all away, as the buttons of the ribbon do.
+fn trend_element(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, nth: u64, element: i32) fails { vba.Fault } {
+    let fields: Vec<OpField> = [text_field("part", "trendline"), whole_field("series", nth.to_i64())]
+    if element == 600 {
+        let file = chart_file(mut m, ask, at)?
+        let x: view office_files.Xml = xml_in(m.app, file)
+        let count: u64 = 0
+        if series_part(at, .Series, nth).find(x, file.root) is .Some(series) { count = x.all(series, "trendline").len() }
+        fields.push(whole_field("trendline", 1))
+        fields.push(truth_field("delete", true))
+        for _ in 0..count { format_chart(mut m, ask, at, fields)? }
+        return
+    }
+    fields.push(truth_field("add", true))
+    match element {
+        602 => fields.push(text_field("type", "exponential"))
+        603 => fields.push(whole_field("forward", 2))
+        604 => {
+            fields.push(text_field("type", "moving_average"))
+            fields.push(whole_field("period", 2))
+        }
+        _ => {}
+    }
+    format_chart(mut m, ask, at, fields)?
+}
+
+fn trendline_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, file: ChartFile, line: office_files.NodeId, name: str,
+) -> vba.Value fails { vba.Fault } {
+    let x: view office_files.Xml = xml_in(m.app, file)
+    match name {
+        "type" => .Long(number_of_word(TREND_TYPES, x.val(line, "trendlineType") ?? "", -4132))
+        "order" | "period" => .Long(long_from(val_number(x, line, name) ?? 2.0))
+        "forward" | "forward2" => .Double(val_number(x, line, "forward") ?? 0.0)
+        "backward" | "backward2" => .Double(val_number(x, line, "backward") ?? 0.0)
+        "intercept" => .Double(val_number(x, line, "intercept") ?? 0.0)
+        "interceptisauto" => .Bool(val_number(x, line, "intercept").is_none())
+        "displayequation" => .Bool(is_on(x, line, "dispEq"))
+        "displayrsquared" => .Bool(is_on(x, line, "dispRSqr"))
+        "name" => {
+            let text = if x.child(line, "name") is .Some(id) { x.text(id) } else { "Trendline" }
+            new_text(mut m, text)
+        }
+        "nameisauto" => .Bool(x.child(line, "name").is_none())
+        "index" => .Long(own.item.to_i32())
+        "datalabel" => {
+            vba.note(mut m, CHART_LOOKS)
+            new_object(mut m, thing(DECORATION))
+        }
+        "delete" => {
+            change_part(mut m, ask, own, truth_field("delete", true))?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn trendline_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let field = match name {
+        "type" => text_field("type", trend_name(long_of(mut m, ask, value, -4132)?)?)
+        "order" | "period" => whole_field(name, std.num.max(long_of(mut m, ask, value, 2)?, 0).to_i64())
+        "forward" | "forward2" => number_field("forward", number_of(mut m, ask, value)?)
+        "backward" | "backward2" => number_field("backward", number_of(mut m, ask, value)?)
+        "intercept" => number_field("intercept", number_of(mut m, ask, value)?)
+        "interceptisauto" | "nameisauto" => {
+            if !truth_of(mut m, ask, value, true)? { return }
+            null_field(if name == "nameisauto" { "text" } else { "intercept" })
+        }
+        "displayequation" => truth_field("equation", truth_of(mut m, ask, value, false)?)
+        "displayrsquared" => truth_field("r_squared", truth_of(mut m, ask, value, false)?)
+        "name" => text_field("text", text_of(mut m, ask, value)?)
+        _ => { fail no_member() }
+    }
+    change_part(mut m, ask, own, field)?
+}
+
+// Groups
+
+fn groups_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let file = chart_file(mut m, ask, own.chart)?
+    let area = plot_area(m.app, file)?
+    let x: view office_files.Xml = xml_in(m.app, file)
+    // One series stands for each plot.
+    let places = sheet_drawings.series_places(x, area)
+    let groups: Vec<u64> = []
+    for plot in sheet_drawings.plots_of(x, area) {
+        for i in 0..places.len() {
+            if places[i].plot == plot {
+                groups.push(i + 1)
+                break
+            }
+        }
+    }
+    match name {
+        "count" => .Long(groups.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = long_of(mut m, ask, given[0], 1)?
+            // A chart without data has a group all the same.
+            if groups.is_empty() { groups.push(1) }
+            if at < 1 || at.to_u64() > groups.len() { fail vba.Fault.with(9, "The chart has no such group.") }
+            part_value(mut m, series_part(own.chart, .Group, groups[at.to_u64() - 1]))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn group_get(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, at: SeriesAt, name: str, mut args: vba.Args,
+) -> vba.Value fails { vba.Fault } {
+    let x: view office_files.Xml = xml_in(m.app, at.file)
+    let plot = at.series
+    match name {
+        "gapwidth" => .Long(long_from(val_number(x, plot, "gapWidth") ?? 150.0))
+        "overlap" => .Long(long_from(val_number(x, plot, "overlap") ?? 0.0))
+        "doughnutholesize" => .Long(long_from(val_number(x, plot, "holeSize") ?? 50.0))
+        "firstsliceangle" => .Long(long_from(val_number(x, plot, "firstSliceAng") ?? 0.0))
+        "varybycategories" => .Bool(is_on(x, plot, "varyColors"))
+        "axisgroup" => .Long(if sheet_drawings.is_on_second(x, at.area, own.series) { 2 } else { 1 })
+        "hasserieslines" | "hasdroplines" | "hashilolines" | "hasupdownbars" | "hasradaraxislabels" | "has3dshading" => .Bool(false)
+        "seriescollection" | "fullseriescollection" => list_or_item(mut m, ask, chart_part(own.chart, .SeriesList), mut args)?
+        _ => { fail no_member() }
+    }
+}
+
+/// Settings of a group that macros can make, and that change nothing here.
+const UNSHOWN_OF_GROUP: [str; 12] = [
+    "hasserieslines", "hasdroplines", "hashilolines", "hasupdownbars", "hasradaraxislabels", "has3dshading", "secondplotsize", "splittype"
+    "splitvalue", "bubblescale", "shownegativebubbles", "sizerepresents"
+]
+
+fn group_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: ChartPart, name: str, value: vba.Value) fails { vba.Fault } {
+    let field = match name {
+        "gapwidth" => whole_field("gap", std.num.clamp(long_of(mut m, ask, value, 150)?, 0, 500).to_i64())
+        "overlap" => whole_field("overlap", std.num.clamp(long_of(mut m, ask, value, 0)?, -100, 100).to_i64())
+        "doughnutholesize" => whole_field("hole", std.num.clamp(long_of(mut m, ask, value, 50)?, 10, 90).to_i64())
+        "firstsliceangle" => whole_field("angle", mod_floor(long_of(mut m, ask, value, 0)?.to_i64(), 360))
+        "varybycategories" => truth_field("vary_colors", truth_of(mut m, ask, value, false)?)
+        _ => {
+            if !is_in(name, UNSHOWN_OF_GROUP) { fail no_member() }
+            vba.note(mut m, CHART_LOOKS)
+            return
+        }
+    }
+    change_part(mut m, ask, own, field)?
+}

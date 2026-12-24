@@ -13,6 +13,7 @@ Package {
         Dep { name: "sheet_layout" }
         Dep { name: "sheet_parts" }
         Dep { name: "sheet_files" }
+        Dep { name: "sheet_drawings" }
         Dep { name: "sheet_edit" }
         Dep { name: "sheet_pivots" }
         Dep { name: "vba" }

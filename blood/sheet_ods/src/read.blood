@@ -255,6 +255,16 @@ fn Reader.skip_part(mut r: Reader, mut x: office_files.XmlReader, event: office_
     x.skip()?
 }
 
+/// Says what of the whole workbook is left out.
+fn Reader.note_lost(mut r: Reader, name: str) {
+    match name {
+        "table:consolidation" => r.book.note("The settings for consolidating data are left out. Its results stay as they are.")
+        "table:label-range" | "table:label-ranges" => r.book.note("Areas with labels are left out. Formulas that use the labels as names may stop working.")
+        "table:dde-link" | "table:dde-links" => r.book.note("Links to other programs (DDE) are left out. Their cells keep the values they had.")
+        _ => {}
+    }
+}
+
 /// Reads everything outside of tables.
 fn Reader.read(mut r: Reader, content: str, progress: office_files.Progress) fails { office_files.Error } {
     let x = office_files.XmlReader.new(content)
@@ -264,6 +274,7 @@ fn Reader.read(mut r: Reader, content: str, progress: office_files.Progress) fai
         let event = x.next()?
         if event == .Done { return }
         if event != .Start && event != .Empty { continue }
+        r.note_lost(x.name())
         let kind = part_kind(x.name())
         if kind == .Skipped {
             r.skip_part(mut x, event)?

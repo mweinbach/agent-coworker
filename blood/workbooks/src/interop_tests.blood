@@ -74,6 +74,7 @@ fn is_own_note(note: str) -> bool {
     for own in [
         "ivot table", "before Excel 97", "Pictures behind the cells", "Pictures in headers and footers", "scenarios of sheets"
         "left out because they cannot be read", "as a cell or a value.", "as cells or values."
+        "settings for consolidating", "Areas with labels", "Links to other programs"
     ] { if note.contains(own) { return true } }
     false
 }

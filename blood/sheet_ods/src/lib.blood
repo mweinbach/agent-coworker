@@ -11,6 +11,7 @@
 /// - Pivot tables stay pivot tables when their data is in this workbook, with fields, groups, filters, subtotals and values. The file
 ///   has no copy of the data, so the cells are read again, and the table has to be as large as the file says. Otherwise it becomes
 ///   ordinary cells, and a note names its sheet. Excel works one out again when its data changed since. Rust makes cells of all.
+/// - Consolidation, areas with labels and DDE links are left out as in Rust, but with a note.
 /// - Shapes with a name of their own keep their outline, where Rust makes rectangles of most.
 /// - The last author, the dates and the properties that people added come along with the title and the author.
 /// - XML that is damaged or cut short is refused, in other words than in Rust, which makes a workbook of what comes before.

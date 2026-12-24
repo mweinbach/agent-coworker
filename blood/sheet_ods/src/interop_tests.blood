@@ -114,9 +114,12 @@ fn has_new_names(notes: [str]) -> bool {
     false
 }
 
+/// What Rust leaves out without a note.
+const LOST_PARTS: [str; 3] = ["The settings for consolidating", "Areas with labels", "Links to other programs"]
+
 fn notes_as_in_rust(notes: [str]) -> Vec<str> {
     let out: Vec<str> = []
-    for note in notes { if !is_about_names(note) { out.push(note.clone()) } }
+    for note in notes { if !is_about_names(note) && !LOST_PARTS.any({ start => note.starts_with(start) }) { out.push(note.clone()) } }
     out
 }
 

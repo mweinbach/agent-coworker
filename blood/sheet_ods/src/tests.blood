@@ -84,7 +84,8 @@ test "repeats are bounded and hidden content is left out" {
         assert sheet.contains("<dimension ref=\"A1:B1048574\"/>")
         assert times_in(sheet, "<c r=") == 7
         assert between(part_of(made, "xl/sharedStrings.xml")?, "<si>", "</si>") == "<t>x</t>"
-        assert made.notes == ["Some looks of many empty rows are left out."]
+        assert made.notes.len() == 2 && made.notes.contains("Some looks of many empty rows are left out.")
+        assert made.notes.contains("Links to other programs (DDE) are left out. Their cells keep the values they had.")
     }
 }
 
@@ -290,4 +291,14 @@ test "shapes with a name of their own keep their outline" {
         let drawing = part_of(converted_case("kinds of shapes")?, "xl/drawings/drawing1.xml")?
         for name in ["cloud", "donut", "wave", "star16", "bentArrow"] { assert drawing.contains("prst=\"$name\"") }
     }
+}
+
+test "a note names what is left out of a whole workbook" {
+    let cells = "<table:table table:name=\"A\"><table:table-row><table:table-cell/></table:table-row></table:table>"
+    let lost = "<table:label-ranges><table:label-range table:label-cell-range-address=\"A.A1:A.A2\" table:data-cell-range-address=\"A.B1:A.B2\" table:orientation=\"row\"/></table:label-ranges><table:consolidation table:function=\"sum\" table:source-cell-range-addresses=\"A.A1:A.B2\" table:target-cell-address=\"A.D1\"/><table:dde-links><table:dde-link><office:dde-source office:dde-application=\"soffice\" office:dde-topic=\"a.ods\" office:dde-item=\"A.A1\"/><table:table><table:table-row><table:table-cell/></table:table-row></table:table></table:dde-link></table:dde-links>"
+    let made = convert_ods(made_file("", "$cells$lost", [])?, office_files.Progress.new())?
+    assert made.notes.len() == 3
+    for start in LOST_PARTS { assert made.notes.any({ note => note.starts_with(start) }) }
+    // What a link brought is not a sheet.
+    assert !office_files.Package.open(made.bytes.clone(), .Sheet)?.names().contains("xl/worksheets/sheet2.xml")
 }

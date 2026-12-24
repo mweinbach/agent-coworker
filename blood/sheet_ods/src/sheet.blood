@@ -1,0 +1,244 @@
+/// One table of the file while it is read, and what becomes of it.
+namespace sheet_ods
+
+/// Outline levels that Excel has.
+const MAX_LEVEL: u64 = 7
+/// Ranges that one rule or list may have.
+const MAX_AREAS: u64 = 20_000
+
+/// The cells that share something, joined into as few ranges as it takes.
+struct Spread { areas: Vec<sheet_model.Area> = [] }
+
+fn Spread.add(mut s: Spread, area: sheet_model.Area) {
+    // Rows come from the top, so only the last few ranges can go on.
+    let count = s.areas.len()
+    for i in (if count > 16 { count - 16 } else { 0 })..count {
+        let above = s.areas[i]
+        if above.left == area.left && above.right == area.right && above.bottom + 1 == area.top {
+            s.areas[i].bottom = area.bottom
+            return
+        }
+    }
+    if count < MAX_AREAS { s.areas.push(area) }
+}
+
+/// Adds cells to what has this name.
+fn add_to(mut spreads: std.BTreeMap<str, Spread>, name: str, area: sheet_model.Area) {
+    let spread = spreads.remove(name) ?? Spread {}
+    spread.add(area)
+    spreads.insert(name.clone(), spread)
+}
+
+/// Groups of rows or columns that can be folded.
+struct Groups {
+    /// Whether each open group is folded.
+    open: Vec<bool> = []
+    /// Whether the next row or column has to show that the group before it is folded.
+    is_folded: bool = false
+    deepest: u64 = 0
+}
+
+fn Groups.start(mut g: Groups, is_shown: bool) {
+    g.open.push(!is_shown)
+    g.deepest = std.num.max(g.deepest, g.level())
+}
+
+fn Groups.end(mut g: Groups) {
+    let was_folded = g.open.pop() catch { NotFound { .. } => return }
+    if was_folded { g.is_folded = true }
+}
+
+fn Groups.level(g: Groups) -> u64 { std.num.min(g.open.len(), MAX_LEVEL) }
+
+/// Whether the group before is folded, which is asked once.
+fn Groups.take_folded(mut g: Groups) -> bool {
+    let is_folded = g.is_folded
+    g.is_folded = false
+    is_folded
+}
+
+/// The first and the last of some rows or columns.
+@derive(Copy)
+struct Span { first: u32, last: u32 }
+
+/// Joined cells that later rows are part of, with their look.
+@derive(Copy)
+struct Cover { area: sheet_model.Area, look: u32 }
+
+/// A width and a height in points.
+@derive(Copy)
+struct Size { width: f64, height: f64 }
+
+struct SizedNote { note: sheet_older.Note, size: Option<Size> }
+
+/// What a shape does when cells under it change their size.
+@derive(Copy, Eq)
+enum Moves { Nothing, Place, Both }
+
+/// A shape among the kept parts of a table, with the cell that it is in.
+@derive(Copy)
+struct KeptShape { place: Place, cell: Option<sheet_older.CellAt>, moves: Moves }
+
+struct Table {
+    name: str
+    /// The name in the file.
+    old_name: str
+    place: u64
+    sheet: sheet_older.Sheet
+    settings: sheet_older.Settings = sheet_older.Settings {}
+    style: str
+    print_ranges: str
+    is_protected: bool
+    has_password: bool
+    next_row: u32 = 0
+    next_col: u32 = 0
+    /// The look of each column.
+    columns: Vec<u32> = []
+    /// The first of the last columns that look the same, with their look.
+    last_first: u32 = 0
+    last_look: u32 = 0
+    row_groups: Groups = Groups {}
+    column_groups: Groups = Groups {}
+    /// The rows and columns that are on every page.
+    header_rows: Option<Span> = .None
+    header_columns: Option<Span> = .None
+    grid: Grid = Grid {}
+    covers: Vec<Cover> = []
+    /// The first row that one of these ends in.
+    covers_end: u32 = 0
+    validated: std.BTreeMap<str, Spread> = std.BTreeMap.new()
+    /// Cells whose style has rules.
+    ruled: std.BTreeMap<str, Spread> = std.BTreeMap.new()
+    /// Parts of the file with rules, and with small charts in cells.
+    rules: Vec<office_files.Xml> = []
+    cell_charts: Vec<office_files.Xml> = []
+    notes: Vec<SizedNote> = []
+    /// Parts of the file with shapes.
+    docs: Vec<office_files.Xml> = []
+    shapes: Vec<KeptShape> = []
+    /// Rows whose texts are wanted for the names of columns, and those texts.
+    wanted: std.BTreeSet<u32> = std.BTreeSet.new()
+    heads: std.BTreeMap<sheet_older.CellAt, str> = std.BTreeMap.new()
+}
+
+fn Table.column_look(t: Table, col: u32) -> u32 { if col.to_u64() < t.columns.len() { t.columns[col.to_u64()] } else { 0 } }
+
+/// Whether a row or a column cannot be seen.
+fn is_hidden(visibility: Option<str>) -> bool { visibility == .Some("collapse") || visibility == .Some("filter") }
+
+/// What a style says about columns.
+@derive(Copy)
+struct ColumnStyle { width: Option<f64> = .None, has_break: bool = false }
+
+fn Reader.column_style(mut r: Reader, name: str) -> ColumnStyle {
+    if r.column_styles.get_cloned(name) is .Some(known) { return known }
+    let style = ColumnStyle {}
+    if r.styles.part("table-column", name, "table-column-properties") is .Some(place) {
+        style.width = length_of(r.styles.docs[place.doc], place.id, "style:column-width")
+        style.has_break = r.styles.docs[place.doc].attr_is(place.id, "fo:break-before", "page")
+    }
+    r.column_styles.insert(name.clone(), style)
+    style
+}
+
+fn Reader.read_column(mut r: Reader, x: office_files.XmlReader, mut table: Table) {
+    let first = table.next_col
+    let count = std.num.min(repeats(x.attr("table:number-columns-repeated")), sheet_model.MAX_COLS - first)
+    if count == 0 { return }
+    table.next_col += count
+    let style = r.column_style(x.attr("table:style-name") ?? "")
+    if style.has_break && first > 0 { table.settings.page.col_breaks.push(sheet_older.Break { place: first, is_own: true }) }
+    let look: u32 = 0
+    if x.attr("table:default-cell-style-name") is .Some(name) { look = r.style_use(name).look }
+    let is_gone = is_hidden(x.attr("table:visibility"))
+    for _ in 0..count { table.columns.push(look) }
+    if table.last_look != look || first == 0 {
+        table.last_first = first
+        table.last_look = look
+    }
+    table.grid.add_columns(count, if is_gone { .Some(0.0) } else { style.width })
+    let level = table.column_groups.level()
+    let is_folded = table.column_groups.take_folded()
+    // Seven pixels a character, as Excel counts.
+    let chars: Option<f64> = .None
+    if style.width is .Some(own) { chars = .Some((own / 0.75 / 7.0 * 256.0).round() / 256.0) }
+    if look == 0 && !is_gone && level == 0 && !is_folded && table.next_col == sheet_model.MAX_COLS && count > 1 {
+        // The columns after the last one that matters need no entry of their own.
+        table.settings.usual_width = chars
+        return
+    }
+    let flags = (if is_gone { 1u16 } else { 0 }) | (if chars.is_some() { 2u16 } else { 0 }) | level.to_u16() << 8 | (if is_folded { 1u16 << 12 } else { 0 })
+    table.settings.columns.push(sheet_older.ColumnSpan { first: first + 1, last: first + count, width: chars ?? 9.140625, look, flags })
+}
+
+/// Writes everything that is known when the end of a table is reached.
+fn Reader.finish_table(mut r: Reader, move table: Table, progress: office_files.Progress) fails { office_files.Error } {
+    let props = r.styles.props("table", table.style)
+    let color = props.color("tableooo:tab-color")
+    if color.is_none() { color = props.color("table:tab-color") }
+    if color is .Some(own) { table.settings.properties.push(rgb(own).element("tabColor")) }
+    let frame = SheetFrame { is_from_right: props.is("style:writing-mode", "rl-tb"), is_active: table.place == r.views.active }
+    table.settings.views = [r.views.of(table.old_name).element(frame)]
+    table.settings.has_row_height = true
+    table.settings.row_format.set("defaultRowHeight", "12.8")
+    table.settings.levels = sheet_older.GroupLevels { rows: table.row_groups.deepest.to_u32() + 1, cols: table.column_groups.deepest.to_u32() + 1 }
+    r.read_page(mut table)
+    r.protect(mut table)
+    r.add_lists(mut table)?
+    r.add_print_names(table)
+    let looks: Vec<u32> = []
+    for i in 0..r.book.looks.cells.len() { looks.push(i.to_u32()) }
+    let settings = std.mem.replace(mut table.settings, sheet_older.Settings {})
+    settings.write(mut table.sheet, looks, mut r.book)
+    r.write_rules(mut table)?
+    r.write_shapes(mut table, progress)?
+    r.room -= std.num.min(table.sheet.cells.size(), r.room)
+    let visibility: sheet_older.Visibility = if props.is("table:display", "false") { .Hidden } else { .Shown }
+    let sheet = std.mem.replace(mut table.sheet, sheet_older.Sheet.new(.Cells))
+    r.book.add_sheet(table.name, visibility, sheet)
+}
+
+fn Reader.protect(mut r: Reader, mut table: Table) {
+    if !table.is_protected { return }
+    table.settings.is_protected = true
+    let protection = sheet_older.Element.new("sheetProtection").with("objects", "1").with("scenarios", "1")
+    let own: view sheet_older.Element = table.settings.protection
+    for i in 0..own.attributes.len() { protection.set(own.attributes[i].name, own.attributes[i].value.clone()) }
+    table.settings.protection = protection
+    if table.has_password { r.book.note("The sheet \"${table.name}\" stays protected, but without its password.") }
+}
+
+/// Something that people may do on a protected sheet: its names in both formats, and whether it is allowed when the file doesn't say.
+struct Permission { old: str, new: str, is_usual: bool = false }
+
+const PERMISSIONS: [Permission; 8] = [
+    Permission { old: "select-protected-cells", new: "selectLockedCells", is_usual: true },
+    Permission { old: "select-unprotected-cells", new: "selectUnlockedCells", is_usual: true },
+    Permission { old: "insert-columns", new: "insertColumns" },
+    Permission { old: "insert-rows", new: "insertRows" },
+    Permission { old: "delete-columns", new: "deleteColumns" },
+    Permission { old: "delete-rows", new: "deleteRows" },
+    Permission { old: "use-autofilter", new: "autoFilter" },
+    Permission { old: "use-pivot", new: "pivotTables" },
+]
+
+/// What people may do on a protected sheet.
+fn protection_of(x: office_files.Xml, e: office_files.NodeId) -> sheet_older.Element {
+    let out = sheet_older.Element.new("sheetProtection")
+    let given = x.attrs(e)
+    for i in 0..PERMISSIONS.len() {
+        let is_allowed = PERMISSIONS[i].is_usual
+        for at in 0..given.len() {
+            if office_files.local_name(given[at].name) == PERMISSIONS[i].old {
+                is_allowed = given[at].value == "true"
+                break
+            }
+        }
+        // The attributes say what is locked.
+        if is_allowed != PERMISSIONS[i].is_usual { out.set(PERMISSIONS[i].new, if is_allowed { "0" } else { "1" }) }
+    }
+    out
+}
+
+/// The end of a span that starts at a row or column.
+fn span_end(first: u32, count: u32, limit: u32) -> u32 { std.num.min(first.to_u64() + count.to_u64() - 1, limit.to_u64() - 1).to_u32() }

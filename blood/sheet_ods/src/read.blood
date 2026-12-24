@@ -1,0 +1,452 @@
+/// The parts of a spreadsheet in the order of the file. Tables are read one row at a time, so that a large one needs little
+/// memory.
+namespace sheet_ods
+
+const MAX_SHEETS: u64 = 5_000
+/// Steps that all rows together may take, so that a small file cannot keep the app busy.
+const MAX_STEPS: u64 = 400_000_000
+const MAX_VALIDATIONS: u64 = 60_000
+const MAX_KEYWORDS: u64 = 100
+const MAX_SHEET_NAME: u64 = 31
+
+const NO_SPREADSHEET: str = "The file has no spreadsheet in it."
+const TOO_MUCH: str = "The spreadsheet has too much in it to be opened."
+
+fn failed(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
+
+/// What is known while the file is read.
+struct Reader {
+    package: office_files.Package
+    book: sheet_older.Book
+    styles: Styles
+    views: Views
+    /// The bytes that were read since the last time that somebody was told.
+    done: u64 = 0
+    looks: Looks = Looks {}
+    formulas: Formulas = Formulas {}
+    media: Media = Media {}
+    /// The names of the sheets in the new workbook.
+    names: Vec<str> = []
+    known_names: std.BTreeSet<str> = std.BTreeSet.new()
+    ranges: Vec<NamedRange> = []
+    /// The part of the file with these ranges.
+    database: Option<office_files.Xml> = .None
+    /// What people may enter into cells: parts of the file, and where each kind is in them.
+    entries: Vec<office_files.Xml> = []
+    validations: std.BTreeMap<str, Place> = std.BTreeMap.new()
+    name_notes: u64 = 0
+    /// Names that the new workbook has already.
+    taken: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The number of each text on the list that cells share.
+    shared_texts: sheet_model.Texts = sheet_model.Texts {}
+    shared_numbers: Vec<u32> = []
+    is_1904: bool = false
+    bars: u64 = 0
+    /// Cells and steps that are left.
+    left: u64
+    steps: u64
+    /// The bytes that the sheets may still take together.
+    room: u64
+    outside_values: u64 = 0
+    outside_text: u64 = 0
+    /// What was found out about styles, so that no row looks for it again.
+    recent: Vec<RecentStyle> = []
+    row_styles: std.BTreeMap<str, RowStyle> = std.BTreeMap.new()
+    column_styles: std.BTreeMap<str, ColumnStyle> = std.BTreeMap.new()
+}
+
+/// Whether the package is an OpenDocument file and not one of Office. Texts and drawings have the same parts.
+pub fn is_ods(package: office_files.Package) -> bool { package.has("content.xml") && !package.has(office_files.CONTENT_TYPES) }
+
+/// Converts an .ods. `progress` can stop it, and then it fails with `office_files.STOPPED`.
+pub fn convert_ods(move bytes: Vec<u8>, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
+    let package = office_files.Package.open(bytes, .Sheet) catch { office_files.Error { message } => fail sheet_older.Error { message } }
+    convert_ods_package(package, progress)?
+}
+
+/// The same for a file that is open already.
+pub fn convert_ods_package(move package: office_files.Package, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
+    let book = convert_package(package, Limits {}, progress) catch { office_files.Error { message } => fail sheet_older.Error { message } }
+    book.finish()?
+}
+
+/// What a file may need.
+@derive(Copy)
+struct Limits { cells: u64 = sheet_older.MAX_CELLS, steps: u64 = MAX_STEPS }
+
+fn convert_package(move package: office_files.Package, limits: Limits, progress: office_files.Progress) -> sheet_older.Book fails { office_files.Error } {
+    if package.has("META-INF/manifest.xml") {
+        let manifest = package.read_xml("META-INF/manifest.xml")?
+        if manifest.find(manifest.root(), "encryption-data").is_some() { fail failed(sheet_older.PASSWORD_PROTECTED) }
+    }
+    if !package.has("content.xml") { fail failed(NO_SPREADSHEET) }
+    let content = package.text("content.xml")?
+    progress.expect(content.len())
+    let styles = Styles {}
+    if package.has("styles.xml") { styles.add(package.read_xml("styles.xml")?) }
+    let views = Views {}
+    if package.has("settings.xml") { views = Views.read(package.read_xml("settings.xml")?) }
+    let book = sheet_older.Book.new()
+    if has_macros(package) { book.note("The macros are left out. They are for LibreOffice and do not run in Excel.") }
+    copy_properties(package, mut book)?
+    let r = Reader { package, book, styles, views, left: limits.cells, steps: limits.steps, room: office_files.Family.Workbook.max_total() }
+    r.read_names_of_sheets(content)?
+    r.read_ranges(content)
+    r.read(content, progress)?
+    r.finish()
+    r.book
+}
+
+/// Whether the file has code of its own, and not only the empty libraries that all files have.
+fn has_macros(package: office_files.Package) -> bool {
+    for name in package.names() {
+        let file = office_files.file_of(name)
+        if name.starts_with("Scripts/") && !file.is_empty() { return true }
+        if !name.starts_with("Basic/") || !file.ends_with(".xml") { continue }
+        match file {
+            "script-lb.xml" | "script-lc.xml" | "dialog-lb.xml" | "dialog-lc.xml" => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Takes the title and the author of the file along.
+fn copy_properties(package: office_files.Package, mut book: sheet_older.Book) fails { office_files.Error } {
+    if !package.has("meta.xml") { return }
+    let x = package.read_xml("meta.xml")?
+    let .Some(meta) = x.child(x.root(), "meta") else { return }
+    let root = sheet_older.Element.new("cp:coreProperties")
+        .with("xmlns:cp", "http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
+        .with("xmlns:dc", "http://purl.org/dc/elements/1.1/").with("xmlns:dcterms", "http://purl.org/dc/terms/")
+        .with("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
+    let keywords = ""
+    let count: u64 = 0
+    let next = x.first_element(meta)
+    while next is .Some(word) && count < MAX_KEYWORDS {
+        next = x.next_element(word)
+        if x.local(word) != "keyword" { continue }
+        if count > 0 { keywords.push(", ") }
+        keywords.push(x.all_text(word))
+        count += 1
+    }
+    let author = text_of(x, meta, if x.child(meta, "initial-creator").is_some() { "initial-creator" } else { "creator" })
+    push_property(mut root, "dc:title", text_of(x, meta, "title"))
+    push_property(mut root, "dc:subject", text_of(x, meta, "subject"))
+    push_property(mut root, "dc:creator", author)
+    push_property(mut root, "cp:keywords", keywords)
+    push_property(mut root, "dc:description", text_of(x, meta, "description"))
+    if root.children.is_empty() { return }
+    book.add_part("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", sheet_older.part_xml(root))
+    let _ = book.roots.add("http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", "docProps/core.xml")
+}
+
+/// The text of a child, or nothing at all.
+fn text_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> str { if x.child(e, name) is .Some(child) { x.all_text(child) } else { "" } }
+
+fn push_property(mut root: sheet_older.Element, name: str, text: str) { if !text.is_empty() { root.push(sheet_older.Element.new(name).with_text(text)) } }
+
+/// Whether Excel allows the name for a sheet.
+fn is_sheet_name(name: str) -> bool {
+    if sheet_model.trim(name).is_empty() || fitting(name, std.u64.MAX).1 > MAX_SHEET_NAME { return false }
+    for c in name.chars() { if c < 0x20 || (c >= 0x7F && c < 0xA0) || is_forbidden(c) { return false } }
+    !name.starts_with("'") && !name.ends_with("'") && std.text.lower(name) != "history"
+}
+
+fn is_forbidden(c: u32) -> bool { c == ':' || c == '\\' || c == '/' || c == '?' || c == '*' || c == '[' || c == ']' }
+
+/// The first characters of a text.
+fn first_chars(text: str, count: u64) -> view str {
+    let at: u64 = 0
+    for _ in 0..count {
+        if at == text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    text[..at]
+}
+
+/// The name with other characters in place of those that Excel does not allow.
+fn fitted_name(old: str, index: u64) -> str {
+    if is_sheet_name(old) { return old.clone() }
+    let plain = old.clone()
+    for sign in ["[", "]", "*", "?", ":", "/", "\\"] { plain = plain.replace(sign, "_") }
+    let name = sheet_model.trim(first_chars(without_ends(plain, '\''), MAX_SHEET_NAME)).to_owned()
+    if is_sheet_name(name) { name } else { "Sheet${index + 1}" }
+}
+
+/// Names that Excel allows for these sheets, each only once.
+fn sheet_names(old: [str]) -> Vec<str> {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    // How often a name was asked for, so that thousands of the same one take no longer.
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let out: Vec<str> = []
+    for i in 0..old.len {
+        let name = fitted_name(old[i], i)
+        let count = counts.get_cloned(name) ?? 1
+        let own = if count == 1 { name.clone() } else { counted_name(name, count) }
+        while !taken.insert(std.text.lower(own)) {
+            count += 1
+            own = counted_name(name, count)
+        }
+        counts.insert(name, count)
+        out.push(own)
+    }
+    out
+}
+
+fn counted_name(name: str, count: u64) -> str {
+    let end = " ($count)"
+    "${first_chars(name, MAX_SHEET_NAME - end.len())}$end"
+}
+
+/// Whether a part is read as a whole, or not at all, or its parts one after the other.
+@derive(Copy, Eq)
+enum PartKind { Whole, Skipped, Open }
+
+fn part_kind(name: str) -> PartKind {
+    match name {
+        "office:automatic-styles" | "office:font-face-decls" | "table:calculation-settings" | "table:content-validations"
+        | "table:table-row" | "table:named-expressions" | "table:shapes" | "table:table-protection" | "loext:table-protection"
+        | "calcext:conditional-formats" | "calcext:sparkline-groups" | "office:forms" | "table:scenario"
+        | "table:data-pilot-tables" => .Whole
+        "table:database-ranges" | "table:dde-links" | "table:tracked-changes" | "table:label-ranges" | "table:consolidation"
+        | "office:scripts" => .Skipped
+        _ => .Open
+    }
+}
+
+/// Finds the names of all sheets first, because formulas can name one that comes later.
+fn Reader.read_names_of_sheets(mut r: Reader, content: str) fails { office_files.Error } {
+    let b: [u8] = content
+    let end = std.bytes.find(b, 0, b.len, "<table:dde-links")
+    let old: Vec<str> = []
+    let at = std.bytes.find(b, 0, end, "<table:table ")
+    while at < end {
+        let tag = office_files.XmlReader.from_place(content, at)
+        at = std.bytes.find(b, at + 1, end, "<table:table ")
+        let _ = tag.next() catch { office_files.Error { .. } => continue }
+        let name = tag.attr("table:name") ?? ""
+        if outside_name(name).is_some() { continue }
+        old.push(name)
+        if old.len() > MAX_SHEETS { fail failed("The workbook has more than $MAX_SHEETS sheets.") }
+    }
+    r.views.find_active(old)
+    r.names = sheet_names(old)
+    for i in 0..old.len() {
+        let _ = r.known_names.insert(r.names[i].clone())
+        if old[i] == r.names[i] { continue }
+        r.book.note("The sheet \"${old[i]}\" is now \"${r.names[i]}\", because Excel does not allow its name.")
+        if !r.formulas.renamed.contains(old[i]) { r.formulas.renamed.insert(old[i].clone(), r.names[i].clone()) }
+    }
+}
+
+/// Counts work that no cell stands for.
+fn Reader.spend(mut r: Reader, steps: u64) fails { office_files.Error } {
+    // Styles that build on themselves take much longer than others.
+    let all = steps + r.styles.work * 10
+    r.styles.work = 0
+    if all > r.steps { fail failed(TOO_MUCH) }
+    r.steps -= all
+}
+
+/// The part that the reader is at, up to its end.
+fn Reader.whole_part(mut r: Reader, mut x: office_files.XmlReader) -> office_files.Xml fails { office_files.Error } {
+    let from = x.from
+    x.skip()?
+    r.done += x.to - from
+    office_files.Xml.parse(x.slice(from, x.to).to_owned(), .Sheet)?
+}
+
+/// Tells how much was read. Fails when nobody waits for it anymore.
+fn Reader.tell(mut r: Reader, progress: office_files.Progress) fails { office_files.Error } { progress.add(std.mem.replace(mut r.done, 0))? }
+
+fn Reader.skip_part(mut r: Reader, mut x: office_files.XmlReader, event: office_files.XmlEvent) fails { office_files.Error } {
+    if event == .Start && x.name() == "table:tracked-changes" { r.book.note("The record of who changed what is left out.") }
+    x.skip()?
+}
+
+/// Reads everything outside of tables.
+fn Reader.read(mut r: Reader, content: str, progress: office_files.Progress) fails { office_files.Error } {
+    let x = office_files.XmlReader.new(content)
+    let count: u64 = 0
+    loop {
+        r.tell(progress)?
+        let event = x.next()?
+        if event == .Done { return }
+        if event != .Start && event != .Empty { continue }
+        let kind = part_kind(x.name())
+        if kind == .Skipped {
+            r.skip_part(mut x, event)?
+            continue
+        }
+        if kind == .Whole {
+            // Rows without a table are in no sheet.
+            if x.name() == "table:table-row" { x.skip()? } else { r.read_common_part(r.whole_part(mut x)?) }
+            continue
+        }
+        if x.name() == "office:spreadsheet" { r.read_structure(x) }
+        if x.name() != "table:table" || event == .Empty { continue }
+        if outside_name(x.attr("table:name") ?? "") is .Some(outside) {
+            r.read_outside_table(mut x, r.start_copy(outside), progress)?
+            continue
+        }
+        // All styles are known now.
+        if r.book.looks.cells.is_empty() { r.looks = Looks.new(mut r.styles, mut r.book) }
+        r.read_table(content, mut x, count, progress)?
+        count += 1
+    }
+}
+
+/// Whether the order of the sheets is protected.
+fn Reader.read_structure(mut r: Reader, x: office_files.XmlReader) {
+    if !is_on(x.attr("table:structure-protected"), false) { return }
+    r.book.settings.push(sheet_older.Element.new("workbookProtection").with("lockStructure", "1"))
+    if !(x.attr("table:protection-key") ?? "").is_empty() { r.book.note("The order of the sheets stays protected, but without its password.") }
+}
+
+/// Reads the copy that the file has of a sheet of another workbook.
+fn Reader.read_outside_table(mut r: Reader, mut x: office_files.XmlReader, move copy: OutsideSheet, progress: office_files.Progress) fails { office_files.Error } {
+    loop {
+        let event = x.next()?
+        if event == .Done || (event == .End && x.name() == "table:table") { return }
+        if event != .Start && event != .Empty { continue }
+        let kind = part_kind(x.name())
+        if kind == .Skipped { r.skip_part(mut x, event)? }
+        if kind != .Whole { continue }
+        r.tell(progress)?
+        let is_row = x.name() == "table:table-row"
+        if is_row { r.read_copy(r.whole_part(mut x)?, mut copy)? } else { x.skip()? }
+    }
+}
+
+fn Reader.read_table(mut r: Reader, content: str, mut x: office_files.XmlReader, place: u64, progress: office_files.Progress) fails { office_files.Error } {
+    let table = Table {
+        name: r.names.get_cloned(place) ?? "Sheet${place + 1}", old_name: x.attr("table:name") ?? "", place
+        sheet: sheet_older.Sheet.new(.Cells), style: x.attr("table:style-name") ?? "", print_ranges: x.attr("table:print-ranges") ?? ""
+        is_protected: is_on(x.attr("table:protected"), false), has_password: !(x.attr("table:protection-key") ?? "").is_empty()
+    }
+    table.wanted = r.head_rows(table.name)
+    loop {
+        let event = x.next()?
+        if event == .Done { break }
+        if event == .End {
+            if x.name() == "table:table" { break }
+            table.end_part(x.name())
+            continue
+        }
+        if event != .Start && event != .Empty { continue }
+        let name = x.name()
+        if name == "table:table-row" {
+            let from = x.from
+            r.read_row(content, mut x, event == .Start, mut table)?
+            r.done += x.to - from
+            r.tell(progress)?
+            continue
+        }
+        match part_kind(name) {
+            .Skipped => r.skip_part(mut x, event)?
+            .Whole => {
+                let own = r.whole_part(mut x)?
+                r.read_table_part(own, mut table)
+            }
+            .Open => match name {
+                "table:table-source" => r.book.note("Sheets that came from other files stay as they are now, and are not brought up to date.")
+                "table:table-column" => r.read_column(x, mut table)
+                "table:table-column-group" => if event == .Start { table.column_groups.start(is_on(x.attr("table:display"), true)) }
+                "table:table-row-group" => if event == .Start { table.row_groups.start(is_on(x.attr("table:display"), true)) }
+                "table:table-header-rows" => if table.header_rows.is_none() { table.header_rows = .Some(Span { first: table.next_row, last: table.next_row }) }
+                "table:table-header-columns" => if table.header_columns.is_none() { table.header_columns = .Some(Span { first: table.next_col, last: table.next_col }) }
+                _ => {}
+            }
+        }
+    }
+    r.finish_table(table, progress)?
+}
+
+/// Rows or columns that are on every page, up to the one before `next`.
+fn Span.up_to(span: Span, next: u32) -> Span {
+    let last = if next > 0 { next - 1 } else { 0 }
+    Span { first: std.num.min(span.first, last), last }
+}
+
+/// Follows the end of a group, or of the rows and columns that are on every page.
+fn Table.end_part(mut t: Table, name: str) {
+    match name {
+        "table:table-column-group" => t.column_groups.end()
+        "table:table-row-group" => t.row_groups.end()
+        "table:table-header-rows" => if t.header_rows is .Some(span) { t.header_rows = .Some(span.up_to(t.next_row)) }
+        "table:table-header-columns" => if t.header_columns is .Some(span) { t.header_columns = .Some(span.up_to(t.next_col)) }
+        _ => {}
+    }
+}
+
+/// Reads a part that is for the whole workbook.
+fn Reader.read_common_part(mut r: Reader, move x: office_files.Xml) {
+    match x.local(x.root()) {
+        "automatic-styles" => r.styles.add_automatic(x)
+        "font-face-decls" => r.styles.add_fonts(x, x.root())
+        "calculation-settings" => r.read_calculation(x)
+        "content-validations" => {
+            let count: u64 = 0
+            let next = x.first_element(x.root())
+            while next is .Some(own) && count < MAX_VALIDATIONS {
+                next = x.next_element(own)
+                if x.local(own) != "content-validation" { continue }
+                count += 1
+                if x.attr(own, "table:name") is .Some(name) { r.validations.insert(name, Place { doc: r.entries.len(), id: own }) }
+            }
+            r.entries.push(x)
+        }
+        "data-pilot-tables" => if x.first_element(x.root()).is_some() { r.book.note("Pivot tables are now ordinary cells with the values they had.") }
+        "named-expressions" => r.read_names(x, .None)
+        _ => {}
+    }
+}
+
+/// Reads a part of a table.
+fn Reader.read_table_part(mut r: Reader, move x: office_files.Xml, mut table: Table) {
+    match x.local(x.root()) {
+        "named-expressions" => r.read_names(x, .Some(table.place))
+        "shapes" => {
+            let has_shapes = false
+            let next = x.first_element(x.root())
+            while next is .Some(shape) {
+                next = x.next_element(shape)
+                has_shapes = r.keep_shape(x, shape, .None, mut table) || has_shapes
+            }
+            if has_shapes { table.docs.push(x) }
+        }
+        "table-protection" => table.settings.protection = protection_of(x, x.root())
+        "conditional-formats" => table.rules.push(x)
+        "sparkline-groups" => table.cell_charts.push(x)
+        "scenario" => r.book.note("The scenario \"${table.name}\" is an ordinary sheet now.")
+        _ => {}
+    }
+}
+
+fn Reader.read_calculation(mut r: Reader, x: office_files.Xml) {
+    let e = x.root()
+    if x.child(e, "null-date") is .Some(start) && x.attr_is(start, "table:date-value", "1904-01-01") {
+        r.is_1904 = true
+        r.book.properties.set("date1904", "1")
+    }
+    if flag(x, e, "table:precision-as-shown", false) { r.book.precision = .Some("0") }
+    let .Some(own) = x.child(e, "iteration") else { return }
+    if !x.attr_is(own, "table:status", "enable") { return }
+    let calculation = sheet_older.Element.new("calcPr").with("iterate", "1")
+    if count_of(x, own, "table:steps") is .Some(steps) { calculation.set("iterateCount", "${std.num.clamp(steps, 1, 32_767)}") }
+    if x.number(own, "table:maximum-difference") is .Some(step) { calculation.set("iterateDelta", sheet_older.decimal(std.num.max(step, 0.0))) }
+    r.book.calculation = .Some(calculation)
+}
+
+/// Writes what all sheets share.
+fn Reader.finish(mut r: Reader) {
+    let view = sheet_older.Element.new("workbookView")
+    if r.views.active > 0 && r.views.active < r.names.len() { view.set("activeTab", "${r.views.active}") }
+    r.book.settings.push(sheet_older.Element.new("bookViews").with_child(view))
+    for book in std.mem.take(mut r.formulas.outside) {
+        let links = sheet_older.Connections.new()
+        let link = sheet_older.Outside.Book(book.clone()).element(mut links)
+        r.book.add_outside(link, links)
+    }
+}

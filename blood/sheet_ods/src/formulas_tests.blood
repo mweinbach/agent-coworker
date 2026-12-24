@@ -1,0 +1,58 @@
+namespace sheet_ods
+
+test "formulas become the ones of Excel" {
+    let formulas = Formulas {}
+    formulas.renamed.insert("Long", "Short")
+    let cases = [
+        ("of:=SUM([.A1:.B1];[$$'My Sheet'.C$$3])+{1;2|3;4}", "SUM(A1:B1,'My Sheet'!C$$3)+{1,2;3,4}"),
+        ("of:=[$$Jan.A1:$$Mar.B2]", "Jan:Mar!A1:B2"),
+        ("of:=SUM([.A:.A]) & \"a;[b]\"", "SUM(A:A) & \"a;[b]\""),
+        ("of:=IF([.A1]=1;;[.#REF!])", "IF(A1=1,,#REF!)"),
+        ("of:=[$$Long.A1]", "Short!A1"),
+        ("of:=COM.MICROSOFT.CONCAT([.A1];1)", "_xlfn.CONCAT(A1,1)"),
+        ("of:=LEGACY.NORMSDIST(1)+CEILING([.A1];2;1)+CEILING([.A1];2)", "NORMSDIST(1)+_xlfn.CEILING.MATH(A1,2,1)+CEILING(A1,2)"),
+        ("of:=['file:///tmp/a.b/x y.ods'#$$'S 1'.$$A$$1:.B2]*2", "'[1]S 1'!$$A$$1:B2*2"),
+        ("msoxl:=SUM(A1:B2)", "SUM(A1:B2)"),
+        ("oooc:=[.A1]*2", "A1*2"),
+        ("of:=[.A1:.C3]![.B2:.D4]", "A1:C3 B2:D4"),
+    ]
+    for i in 0..cases.len() { assert formulas.formula(cases[i].0) == .Some(cases[i].1.clone()) }
+    assert formulas.outside[0].address == "file:///tmp/a.b/x y.ods"
+    assert formulas.outside[0].sheets == ["S 1"]
+    let bad = [
+        "of:=DDE(\"a\";\"b\";\"c\")", "of:=ORG.LIBREOFFICE.NOTHING(1)", "of:=SUM([.A1]", "of:=[A1]", "of:=\"open", "none", "", "=", "of:=)"
+        "of:=[.A1", "of:=['.A1]", "of:=['a'#.A1:]", "of:=\u{e9}(",
+    ]
+    for formula in bad { assert "$formula ${formulas.formula(formula) ?? "-"}" == "$formula -" }
+}
+
+test "nested and long formulas are refused and not followed" {
+    let formulas = Formulas {}
+    for (open, close, count) in [("(", ")", 100_000u64), ("CEILING(", ")", 50_000), ("{", "}", 100_000), ("[.A1]+", "1", 200_000), ("-", "", 1_000_000)] {
+        let text = "of:="
+        push_times(mut text, open, count)
+        text.push("1")
+        push_times(mut text, close, count)
+        assert formulas.formula(text) == .None
+    }
+}
+
+test "other books have an end" {
+    let formulas = Formulas {}
+    for i in 0..3_000 { let _ = formulas.formula("of:=['f$i'#S.A1]") }
+    assert formulas.outside.len() == MAX_OUTSIDE
+    assert formulas.formula("of:=['f2'#S.A1]") == .Some("[3]S!A1")
+    assert formulas.formula("of:=['f2999'#S.A1]") == .None
+    for i in 0..3_000 { let _ = formulas.formula("of:=['f2'#T$i.A1]") }
+    assert formulas.outside[2].sheets.len() == MAX_OUTSIDE
+}
+
+test "ranges are split and read" {
+    let formulas = Formulas {}
+    let shown = ""
+    for area in formulas.areas("$$'A b'.$$A$$1:$$'A b'.$$B$$2 Sheet1.C3") { shown.push("$area ") }
+    assert shown == "A1:B2 C3 "
+    assert formulas.cell("Sheet1.B5") == .Some(sheet_older.CellAt { row: 4, col: 1 })
+    assert formulas.area("Sheet1.A9999999").is_none()
+    assert formulas.area("'open.A1").is_none()
+}

@@ -1,0 +1,83 @@
+/// Where the rows and columns of a sheet are, for things that lie over the cells.
+namespace sheet_ods
+
+/// The rows or columns of a run have the same size.
+@derive(Copy)
+struct SizeRun { first: u32, start: f64, size: f64 }
+
+/// The sizes of rows or columns, from the first one on.
+struct Sizes { runs: Vec<SizeRun> = [], next: u32 = 0, end: f64 = 0.0 }
+
+fn Sizes.add(mut s: Sizes, count: u32, size: f64) {
+    // Rows that follow each other mostly have the same height.
+    let is_new = if s.runs.is_empty() { true } else { s.runs[s.runs.len() - 1].size != size }
+    if is_new { s.runs.push(SizeRun { first: s.next, start: s.end, size }) }
+    s.next += count
+    let run = s.runs[s.runs.len() - 1]
+    s.end = run.start + (s.next - run.first).to_f64() * size
+}
+
+/// The last run that starts at `index` or before it.
+fn Sizes.run_of(s: Sizes, index: u32) -> SizeRun {
+    let low: u64 = 0
+    let high = s.runs.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if s.runs[middle].first <= index { low = middle } else { high = middle }
+    }
+    s.runs[low]
+}
+
+/// Where one starts. Those after the last run have the usual size.
+fn Sizes.start(s: Sizes, index: u32, usual: f64) -> f64 {
+    if index >= s.next { return s.end + (index - s.next).to_f64() * usual }
+    let run = s.run_of(index)
+    run.start + (index - run.first).to_f64() * run.size
+}
+
+/// The one that is at a place, and how far the place is into it.
+fn Sizes.at(s: Sizes, raw: f64, usual: f64, limit: u32) -> (u64, f64) {
+    let place = if raw > 0.0 { raw } else { 0.0 }
+    let run = SizeRun { first: s.next, start: s.end, size: usual }
+    let last = limit - 1
+    if place < s.end && !s.runs.is_empty() {
+        let low: u64 = 0
+        let high = s.runs.len()
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if s.runs[middle].start <= place { low = middle } else { high = middle }
+        }
+        run = s.runs[low]
+        last = (if high < s.runs.len() { s.runs[high].first } else { s.next }) - 1
+    }
+    if !(run.size > 0.0) { return (std.num.min(run.first, limit - 1).to_u64(), 0.0) }
+    let steps = (place - run.start) / run.size
+    let index = run.first + (if steps < sheet_model.MAX_ROWS.to_f64() { steps.to_u32() } else { sheet_model.MAX_ROWS })
+    index = std.num.min(std.num.min(index, last), limit - 1)
+    let into = place - run.start - (if index > run.first { index - run.first } else { 0 }).to_f64() * run.size
+    (index.to_u64(), if into > 0.0 { if into < run.size { into } else { run.size } } else { 0.0 })
+}
+
+/// The sizes of the rows and columns, in English Metric Units.
+struct Grid { columns: Sizes = Sizes {}, rows: Sizes = Sizes {} }
+
+const USUAL_WIDTH: f64 = 812_800.0
+const USUAL_HEIGHT: f64 = 162_560.0
+
+/// Adds columns of the same width in points.
+fn Grid.add_columns(mut g: Grid, count: u32, width: Option<f64>) { g.columns.add(count, if width is .Some(own) { own * sheet_older.POINT } else { USUAL_WIDTH }) }
+
+fn Grid.add_rows(mut g: Grid, count: u32, height: Option<f64>) { g.rows.add(count, if height is .Some(own) { own * sheet_older.POINT } else { USUAL_HEIGHT }) }
+
+fn Grid.corner(g: Grid, x: f64, y: f64) -> sheet_older.Corner {
+    let (col, dx) = g.columns.at(x, USUAL_WIDTH, sheet_model.MAX_COLS)
+    let (row, dy) = g.rows.at(y, USUAL_HEIGHT, sheet_model.MAX_ROWS)
+    sheet_older.Corner { col, row, dx, dy }
+}
+
+/// A place on the sheet, from its upper left corner.
+@derive(Copy)
+struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The upper left corner of a cell.
+fn Grid.origin(g: Grid, at: sheet_older.CellAt) -> Spot { Spot { x: g.columns.start(at.col, USUAL_WIDTH), y: g.rows.start(at.row, USUAL_HEIGHT) } }

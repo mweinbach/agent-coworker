@@ -1,0 +1,383 @@
+/// The styles of the file. A style builds on others, down to the default of its kind.
+namespace sheet_ods
+
+const MAX_STYLES: u64 = 60_000
+const MAX_CHAIN: u64 = 16
+/// The longest value of a property, and how many of them a style may set.
+const MAX_PROPERTY: u64 = 4_096
+const MAX_PROPERTIES: u64 = 500
+
+/// The bytes of finished styles that are kept, so that nothing puts the same one together again.
+const MAX_FINISHED: u64 = 1 << 26
+
+const CELL: str = "table-cell"
+/// The style that all cells build on.
+const DEFAULT: str = "Default"
+
+/// The properties that mean something here, in order. Others are not kept.
+const PROPERTIES: [str; 110] = [
+    "background-image",
+    "chart:angle-offset", "chart:axis-label-position", "chart:axis-position", "chart:data-label-number", "chart:data-label-series",
+    "chart:data-label-symbol", "chart:data-label-text", "chart:display-label", "chart:error-category", "chart:error-lower-indicator",
+    "chart:error-lower-limit", "chart:error-lower-range", "chart:error-margin", "chart:error-percentage", "chart:error-upper-indicator",
+    "chart:error-upper-limit", "chart:error-upper-range", "chart:gap-width", "chart:include-hidden-cells", "chart:interpolation",
+    "chart:interval-major", "chart:label-position", "chart:lines", "chart:link-data-style-to-source", "chart:logarithmic",
+    "chart:maximum", "chart:minimum", "chart:overlap", "chart:percentage", "chart:pie-offset", "chart:regression-extrapolate-backward",
+    "chart:regression-extrapolate-forward", "chart:regression-force-intercept", "chart:regression-intercept-value",
+    "chart:regression-max-degree", "chart:regression-name", "chart:regression-period", "chart:regression-type",
+    "chart:reverse-direction", "chart:stacked", "chart:symbol-name", "chart:symbol-type", "chart:symbol-width",
+    "chart:three-dimensional", "chart:tick-marks-major-inner", "chart:tick-marks-major-outer", "chart:tick-marks-minor-inner",
+    "chart:tick-marks-minor-outer", "chart:treat-empty-cells", "chart:vertical", "chart:visible",
+    "css3t:text-justify",
+    "draw:fill", "draw:fill-color", "draw:fill-gradient-name", "draw:image-opacity", "draw:marker-end", "draw:marker-start",
+    "draw:opacity", "draw:stroke", "draw:textarea-horizontal-align", "draw:textarea-vertical-align",
+    "fo:background-color", "fo:border-bottom", "fo:border-left", "fo:border-right", "fo:border-top", "fo:clip", "fo:color",
+    "fo:font-family", "fo:font-size", "fo:font-style", "fo:font-weight", "fo:margin-left", "fo:padding-bottom", "fo:padding-left",
+    "fo:padding-right", "fo:padding-top", "fo:text-align", "fo:text-shadow", "fo:wrap-option",
+    "label-separator",
+    "loext:data-label-series",
+    "style:cell-protect", "style:data-style-name", "style:diagonal-bl-tr", "style:diagonal-tl-br", "style:direction", "style:font-name",
+    "style:repeat-content", "style:rotation-angle", "style:shrink-to-fit", "style:text-align-source",
+    "style:text-line-through-style", "style:text-line-through-type", "style:text-outline", "style:text-position",
+    "style:text-underline-style", "style:text-underline-type", "style:use-window-font-color", "style:vertical-align",
+    "style:writing-mode",
+    "svg:stroke-color", "svg:stroke-opacity", "svg:stroke-width",
+    "symbol-image",
+    "table:display", "table:tab-color", "tableooo:tab-color",
+]
+
+fn is_property(name: str) -> bool {
+    let low: u64 = 0
+    let high = PROPERTIES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if PROPERTIES[middle] == name { return true }
+        if PROPERTIES[middle] < name { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+const SIDES: [str; 4] = ["left", "right", "top", "bottom"]
+
+struct Property { name: str, value: str }
+
+/// The properties that a style ends up with, by their full names.
+struct Props { values: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+fn Props.get(p: Props, name: str) -> Option<view str> {
+    match p.values.get_view(name) {
+        .Some(value) => .Some(value[0..value.len()])
+        .None => .None
+    }
+}
+
+fn Props.has(p: Props, name: str) -> bool { p.values.contains(name) }
+
+/// The value, or nothing at all when it isn't set.
+fn Props.text(p: Props, name: str) -> str { p.values.get_cloned(name) ?? "" }
+
+fn Props.length(p: Props, name: str) -> Option<f64> { points(p.get(name)?) }
+
+fn Props.part(p: Props, name: str) -> Option<f64> { share(p.get(name)?) }
+
+fn Props.color(p: Props, name: str) -> Option<[u8; 3]> { rgb_of(p.get(name)?) }
+
+fn Props.number(p: Props, name: str) -> Option<f64> { office_files.number_of(p.get(name)?) }
+
+fn Props.is(p: Props, name: str, value: str) -> bool { p.get(name) is .Some(own) && own == value }
+
+fn Props.set(mut p: Props, name: str, value: str) {
+    if name == "style:font-name" { let _ = p.values.remove("fo:font-family") }
+    if name == "fo:font-family" { let _ = p.values.remove("style:font-name") }
+    if name == "fo:font-size" && share(value) is .Some(part) {
+        // A share of the size that it builds on.
+        if p.length(name) is .Some(size) {
+            p.values.insert(name.clone(), "${sheet_older.decimal(part * size)}pt")
+            return
+        }
+    }
+    p.values.insert(name.clone(), value.clone())
+}
+
+fn Props.add(mut p: Props, own: [Property]) { for i in 0..own.len { p.set(own[i].name, own[i].value) } }
+
+/// These properties with others on top.
+fn Props.with(p: Props, over: Props) -> Props {
+    let out = Props { values: p.values.clone() }
+    over.values.for_each() { name, value => out.set(name, value) }
+    out
+}
+
+/// What a style sets itself.
+fn own_properties(x: office_files.Xml, style: office_files.NodeId) -> Vec<Property> {
+    let out: Vec<Property> = []
+    if x.attr(style, "style:data-style-name") is .Some(code) { keep_property(mut out, "style:data-style-name", code) }
+    let next = x.first_element(style)
+    while next is .Some(part) {
+        next = x.next_element(part)
+        if !x.local(part).ends_with("-properties") { continue }
+        if out.len() >= MAX_PROPERTIES { break }
+        for own in x.attrs(part) { keep_property(mut out, own.name, own.value) }
+        // Marks of text and pictures behind it are elements of their own.
+        if x.child(part, "background-image") is .Some(picture) && x.has_attr(picture, "xlink:href") { keep_property(mut out, "background-image", "yes") }
+        for name in ["label-separator", "symbol-image"] {
+            if x.child(part, name) is .Some(inner) { keep_property(mut out, name, x.all_text(inner)) }
+        }
+    }
+    out
+}
+
+fn keep_property(mut list: Vec<Property>, name: str, value: str) {
+    if value.len() > MAX_PROPERTY || list.len() >= MAX_PROPERTIES { return }
+    // One property for all sides stands for four.
+    if name == "fo:border" || name == "fo:padding" {
+        for side in SIDES { list.push(Property { name: "$name-$side", value: value.clone() }) }
+    } else if is_property(name) {
+        list.push(Property { name: name.clone(), value: value.clone() })
+    }
+}
+
+/// Where an element is among the parts that are kept.
+@derive(Copy)
+struct Place { doc: u64, id: office_files.NodeId }
+
+struct Style {
+    name: str
+    parent: Option<str>
+    /// The name that people see.
+    shown: Option<str>
+    own: Vec<Property>
+    place: Place
+}
+
+/// Two colors that go into each other. The angle is in degrees.
+@derive(Copy)
+struct Gradient { start: Option<[u8; 3]>, end: Option<[u8; 3]>, angle: f64, is_round: bool }
+
+struct Styles {
+    /// The parts of the file that have the styles.
+    docs: Vec<office_files.Xml> = []
+    list: Vec<Style> = []
+    /// Where a style is on the list, by its family and its name.
+    known: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    defaults: std.BTreeMap<str, Vec<Property>> = std.BTreeMap.new()
+    /// The cell styles that people see the names of, in order.
+    named: Vec<str> = []
+    is_named: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The cell styles that change with what is in the cell.
+    ruled: std.BTreeSet<str> = std.BTreeSet.new()
+    fonts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    formats: std.BTreeMap<str, NumberStyle> = std.BTreeMap.new()
+    gradients: std.BTreeMap<str, Gradient> = std.BTreeMap.new()
+    dashes: std.BTreeSet<str> = std.BTreeSet.new()
+    masters: std.BTreeMap<str, Place> = std.BTreeMap.new()
+    layouts: std.BTreeMap<str, Place> = std.BTreeMap.new()
+    /// Styles with everything that they build on, by their number on the list, and how large these are.
+    finished: std.BTreeMap<u64, Props> = std.BTreeMap.new()
+    finished_size: u64 = 0
+    /// Properties that were set again because their style builds on too many others.
+    work: u64 = 0
+}
+
+/// Whether styles are the ones that people see and choose, or were made by the program for some cells.
+@derive(Copy, Eq)
+enum StyleKind { Common, Automatic }
+
+fn style_key(family: str, name: str) -> str { "$family\u{0}$name" }
+
+/// Adds the styles of a part, which is kept. The ones of a later part count more.
+fn Styles.add(mut s: Styles, move x: office_files.Xml) {
+    s.read(x)
+    s.docs.push(x)
+}
+
+/// Reads the styles of a part. Those that need the part again later are only of use when it is kept.
+fn Styles.read(mut s: Styles, x: office_files.Xml) {
+    let next = x.first_element(x.root())
+    while next is .Some(list) {
+        next = x.next_element(list)
+        match x.local(list) {
+            "font-face-decls" => s.add_fonts(x, list)
+            "styles" => s.add_list(x, list, .Common)
+            "automatic-styles" => s.add_list(x, list, .Automatic)
+            "master-styles" => s.add_masters(x, list)
+            _ => {}
+        }
+    }
+}
+
+/// Adds the styles of a part whose root is a list of them.
+fn Styles.add_automatic(mut s: Styles, move x: office_files.Xml) {
+    s.add_list(x, x.root(), .Automatic)
+    s.docs.push(x)
+}
+
+fn Styles.add_masters(mut s: Styles, x: office_files.Xml, list: office_files.NodeId) {
+    let count: u64 = 0
+    let next = x.first_element(list)
+    while next is .Some(master) {
+        next = x.next_element(master)
+        if x.local(master) != "master-page" { continue }
+        count += 1
+        if count > MAX_STYLES { return }
+        if x.attr(master, "style:name") is .Some(name) { s.masters.insert(name, Place { doc: s.docs.len(), id: master }) }
+    }
+}
+
+fn Styles.add_fonts(mut s: Styles, x: office_files.Xml, list: office_files.NodeId) {
+    let count: u64 = 0
+    let next = x.first_element(list)
+    while next is .Some(face) {
+        next = x.next_element(face)
+        if x.local(face) != "font-face" { continue }
+        count += 1
+        if count > MAX_STYLES { return }
+        let .Some(name) = x.attr(face, "style:name") else { continue }
+        if x.attr(face, "svg:font-family") is .Some(family) { s.fonts.insert(name, clean_family(family)) }
+    }
+}
+
+fn Styles.add_list(mut s: Styles, x: office_files.Xml, list: office_files.NodeId, kind: StyleKind) {
+    let next = x.first_element(list)
+    while next is .Some(e) {
+        next = x.next_element(e)
+        if s.known.len() + s.formats.len() + s.layouts.len() > MAX_STYLES || s.gradients.len() + s.dashes.len() > MAX_STYLES { return }
+        let family = attr(x, e, "style:family")
+        if x.local(e) == "default-style" {
+            s.defaults.insert(family, own_properties(x, e))
+            continue
+        }
+        let .Some(name) = x.attr(e, if x.has_attr(e, "style:name") { "style:name" } else { "draw:name" }) else { continue }
+        let place = Place { doc: s.docs.len(), id: e }
+        if x.full_name(e).starts_with("number:") {
+            s.formats.insert(name, read_format(x, e))
+            continue
+        }
+        match x.local(e) {
+            "page-layout" => s.layouts.insert(name, place)
+            "gradient" => s.gradients.insert(name, read_gradient(x, e))
+            "stroke-dash" => { let _ = s.dashes.insert(name) }
+            "style" => {
+                if family == CELL && x.child(e, "map").is_some() { let _ = s.ruled.insert(name.clone()) }
+                if kind == .Common && family == CELL && s.is_named.insert(name.clone()) { s.named.push(name.clone()) }
+                let style = Style {
+                    name: name.clone(), parent: x.attr(e, "style:parent-style-name"), shown: x.attr(e, "style:display-name")
+                    own: own_properties(x, e), place
+                }
+                let key = style_key(family, name)
+                if s.known.get_cloned(key) is .Some(at) {
+                    s.list[at] = style
+                } else {
+                    s.known.insert(key, s.list.len())
+                    s.list.push(style)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The number of a style on the list.
+fn Styles.find(s: Styles, family: str, name: str) -> Option<u64> { s.known.get_cloned(style_key(family, name)) }
+
+/// The first element with this name in a style, and the part that it is in.
+fn Styles.part(s: Styles, family: str, name: str, tag: str) -> Option<Place> {
+    let place = s.list[s.find(family, name)?].place
+    .Some(Place { doc: place.doc, id: s.docs[place.doc].child(place.id, tag)? })
+}
+
+/// The style and those that it builds on, itself first.
+fn Styles.chain(s: Styles, family: str, name: str) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let next: Option<str> = .Some(name.clone())
+    while chain.len() < MAX_CHAIN && next is .Some(own) {
+        let .Some(at) = s.find(family, own) else { break }
+        chain.push(at)
+        next = s.list[at].parent.clone()
+    }
+    chain
+}
+
+/// Everything that a style sets, with what it builds on.
+fn Styles.props(mut s: Styles, family: str, name: str) -> Props {
+    let chain = s.chain(family, name)
+    // Styles of a chain without an end differ by where one starts, so nothing about them is kept.
+    let is_kept = chain.len() < MAX_CHAIN
+    let props = Props {}
+    let left = chain.len()
+    for i in 0..chain.len() {
+        if is_kept && s.finished.get_cloned(chain[i]) is .Some(known) {
+            props = known
+            left = i
+            break
+        }
+    }
+    if left == chain.len() && s.defaults.get_view(family) is .Some(own) { props.add(own.view_of()) }
+    while left > 0 {
+        left -= 1
+        props.add(s.list[chain[left]].own)
+        if is_kept { s.keep(chain[left], props) } else { s.work += s.list[chain[left]].own.len() }
+    }
+    props
+}
+
+fn Styles.keep(mut s: Styles, at: u64, props: Props) {
+    let size: u64 = 64
+    props.values.for_each() { name, value => size += name.len() + value.len() + 48 }
+    if s.finished_size + size > MAX_FINISHED {
+        s.finished = std.BTreeMap.new()
+        s.finished_size = 0
+    }
+    s.finished_size += size
+    s.finished.insert(at, Props { values: props.values.clone() })
+}
+
+/// What a style changes about a cell that has the default one.
+fn Styles.changes(s: Styles, name: str) -> Props {
+    let props = Props {}
+    let chain = s.chain(CELL, name)
+    let count: u64 = 0
+    while count < chain.len() && s.list[chain[count]].name != DEFAULT { count += 1 }
+    for i in 0..count { props.add(s.list[chain[count - 1 - i]].own) }
+    props
+}
+
+/// The first style in the chain that people see the name of.
+fn Styles.named_parent(s: Styles, name: str) -> Option<str> {
+    for at in s.chain(CELL, name) { if s.is_named.contains(s.list[at].name) { return .Some(s.list[at].name.clone()) } }
+    .None
+}
+
+fn Styles.font_name(s: Styles, props: Props) -> Option<str> {
+    let known: Option<str> = props.values.get_cloned("style:font-name")
+    let name = if known is .Some(own) { s.fonts.get_cloned(own) ?? own } else { clean_family(props.text("fo:font-family")) }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// The code of the number format that a style asks for.
+fn Styles.number_code(s: Styles, props: Props) -> Option<str> {
+    .Some(format_code(s.formats.get_view(props.get("style:data-style-name")?)?, s.formats))
+}
+
+/// The first of several fonts, without its quotes.
+fn clean_family(raw: str) -> str {
+    let end: u64 = 0
+    while end < raw.len() && raw.byte(end) != ',' && raw.byte(end) != ';' { end += 1 }
+    let name = sheet_model.trim(raw[..end])
+    let from: u64 = 0
+    let to = name.len()
+    while from < to && (name.byte(from) == '\'' || name.byte(from) == '"') { from += 1 }
+    while to > from && (name.byte(to - 1) == '\'' || name.byte(to - 1) == '"') { to -= 1 }
+    name[from..to].clone()
+}
+
+fn read_gradient(x: office_files.Xml, e: office_files.NodeId) -> Gradient {
+    let raw = attr(x, e, "draw:angle")
+    // Older files count in tenths of a degree.
+    let angle = if raw.ends_with("deg") { office_files.number_of(raw[..raw.len() - 3]) ?? 0.0 } else { (office_files.number_of(raw) ?? 0.0) / 10.0 }
+    let style = x.attr(e, "draw:style") ?? "linear"
+    Gradient {
+        start: rgb_of(attr(x, e, "draw:start-color")), end: rgb_of(attr(x, e, "draw:end-color")), angle
+        is_round: style != "linear" && style != "axial"
+    }
+}

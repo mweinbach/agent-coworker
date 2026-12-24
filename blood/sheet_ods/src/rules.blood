@@ -1,0 +1,577 @@
+/// Rules for cells: how they look for some values, and what people may enter.
+namespace sheet_ods
+
+const MAX_RULES: u64 = 20_000
+/// Icons from here on are not in an ordinary workbook.
+const NEWER_ICONS: u64 = 17
+/// The longest list that a rule can have in itself.
+const MAX_LIST: u64 = 255
+/// Steps that one rule counts as, and one range that is written again for it.
+const RULE_STEPS: u64 = 200
+const AREA_STEPS: u64 = 40
+const OTHER_ICONS: str = "Some icons in cells are now other ones, because an ordinary workbook of this kind does not have them."
+const UNREAD_RULES: str = "Some rules for cells could not be read and are left out."
+
+fn contains_byte(bytes: [u8], wanted: u8) -> bool {
+    for own in bytes { if own == wanted { return true } }
+    false
+}
+
+/// Splits the arguments of a function where nothing is around one of the marks.
+fn arguments(text: str, marks: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let quote: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            continue
+        }
+        match c {
+            '"' | '\'' => quote = c
+            '(' | '[' | '{' => depth += 1
+            ')' | ']' | '}' => if depth > 0 { depth -= 1 }
+            _ => if depth == 0 && contains_byte(marks, c) {
+                out.push(sheet_model.trim(text[from..i]).to_owned())
+                from = i + 1
+            }
+        }
+    }
+    out.push(sheet_model.trim(text[from..]).to_owned())
+    out
+}
+
+/// A function and what is in its parentheses.
+struct Call { name: str, inside: str }
+
+fn call_of(text: str) -> Option<Call> {
+    let own: view str = sheet_model.trim(text)
+    let at = place_of(own, '(', 0)
+    if at == own.len() { return .None }
+    let rest: view str = sheet_model.trim_end(own[at + 1..])
+    if !rest.ends_with(")") { return .None }
+    .Some(Call { name: sheet_model.trim(own[..at]).to_owned(), inside: rest[..rest.len() - 1].clone() })
+}
+
+/// The function, or a word without anything in parentheses.
+fn call_or_word(text: str) -> Call { call_of(text) ?? Call { name: text.clone(), inside: "" } }
+
+/// The text without this at its start, if it is there.
+fn after(text: str, start: str) -> view str { if text.starts_with(start) { text[start.len()..] } else { text } }
+
+/// Takes the name of the notation away, such as `of:`.
+fn without_notation(text: str) -> view str {
+    let own: view str = sheet_model.trim(text)
+    if own.starts_with("of:") { own[3..] } else { after(own, "oooc:") }
+}
+
+const SIGNS: [(str, u32); 7] = [("<=", 8), (">=", 7), ("!=", 4), ("<>", 4), ("<", 6), (">", 5), ("=", 3)]
+
+/// The number of a comparison and what comes after it.
+struct Compared { operator: u32, value: str }
+
+fn comparison_of(text: str) -> Option<Compared> {
+    let own: view str = sheet_model.trim(text)
+    for i in 0..SIGNS.len() {
+        if own.starts_with(SIGNS[i].0) { return .Some(Compared { operator: SIGNS[i].1, value: sheet_model.trim(own[SIGNS[i].0.len()..]).to_owned() }) }
+    }
+    .None
+}
+
+/// A text in quotes, without them.
+fn quoted_literal(text: str) -> Option<str> {
+    let own: view str = sheet_model.trim(text)
+    if own.len() < 2 || !own.starts_with("\"") || !own.ends_with("\"") { return .None }
+    let inner = own[1..own.len() - 1].clone()
+    .Some(inner.replace("\"\"", "\""))
+}
+
+/// The days of a rule, with the formula that says so in Excel.
+struct DayRule { template: u32, formula: str }
+
+fn month_rule(template: u32, cell: str, step: str) -> DayRule {
+    let then = "EDATE(TODAY(),$step)"
+    DayRule { template, formula: "AND(MONTH($cell)=MONTH($then),YEAR($cell)=YEAR($then))" }
+}
+
+fn year_rule(cell: str, step: str) -> DayRule { DayRule { template: 1, formula: "YEAR($cell)=YEAR(TODAY())$step" } }
+
+fn day_rule(name: str, cell: str) -> Option<DayRule> {
+    let day = "ROUNDDOWN($cell,0)"
+    let week = "WEEKDAY(TODAY())"
+    .Some(match name {
+        "today" => DayRule { template: 15, formula: "FLOOR($cell,1)=TODAY()" }
+        "tomorrow" => DayRule { template: 16, formula: "FLOOR($cell,1)=TODAY()+1" }
+        "yesterday" => DayRule { template: 17, formula: "FLOOR($cell,1)=TODAY()-1" }
+        "last-7-days" => DayRule { template: 18, formula: "AND(TODAY()-FLOOR($cell,1)<=6,FLOOR($cell,1)<=TODAY())" }
+        "last-month" => month_rule(19, cell, "0-1")
+        "next-month" => month_rule(20, cell, "0+1")
+        "this-week" => DayRule { template: 21, formula: "AND(TODAY()-$day<=$week-1,$day-TODAY()<=7-$week)" }
+        "next-week" => DayRule { template: 22, formula: "AND($day-TODAY()>(7-$week),$day-TODAY()<(15-$week))" }
+        "last-week" => DayRule { template: 23, formula: "AND(TODAY()-$day>=($week),TODAY()-$day<($week+7))" }
+        "this-month" => month_rule(24, cell, "0")
+        "this-year" => year_rule(cell, "")
+        "last-year" => year_rule(cell, "-1")
+        "next-year" => year_rule(cell, "+1")
+        _ => return .None
+    })
+}
+
+/// Where the formulas of a rule count from, and where its cells start.
+@derive(Copy)
+struct Origin { from: sheet_older.CellAt, to: sheet_older.CellAt }
+
+/// The origin for an element that can name a cell in this attribute.
+fn Reader.origin(r: Reader, address: Option<str>, to: sheet_older.CellAt) -> Origin {
+    let from = to
+    if address is .Some(own) && r.formulas.cell(own) is .Some(cell) { from = cell }
+    Origin { from, to }
+}
+
+fn Reader.rule_formula(mut r: Reader, text: str, origin: Origin) -> Option<str> { .Some(moved(r.formulas.expression(text)?, origin.from, origin.to)) }
+
+/// Reads when a style applies, in the words of the format or of LibreOffice.
+fn Reader.read_test(mut r: Reader, raw: str, origin: Origin) -> Option<sheet_older.Rule> {
+    let text = after(sheet_model.trim(after(without_notation(raw), "cell-content()")), "cell-content-is-").to_owned()
+    let rule = sheet_older.Rule {}
+    if comparison_of(text) is .Some(compared) {
+        rule.operator = compared.operator
+        rule.formulas.push(r.rule_formula(compared.value, origin)?)
+        return .Some(rule)
+    }
+    let own = call_or_word(text)
+    let cell = origin.to.name()
+    match own.name {
+        "between" | "not-between" => {
+            rule.operator = if own.name == "between" { 1 } else { 2 }
+            let ends = arguments(own.inside, [','])
+            if ends.len() != 2 { ends = arguments(own.inside, [';']) }
+            for i in 0..std.num.min(ends.len(), 2) { rule.formulas.push(r.rule_formula(ends[i], origin)?) }
+        }
+        "formula-is" | "is-true-formula" => {
+            rule.template = 1
+            rule.formulas.push(r.rule_formula(own.inside, origin)?)
+        }
+        "duplicate" => rule.template = 27
+        "unique" => rule.template = 7
+        "top-elements" | "bottom-elements" | "top-percent" | "bottom-percent" => {
+            let count = sheet_model.parse_float(sheet_model.trim(own.inside))?
+            rule.template = 5
+            rule.parameter = if count.is_nan() { 0 } else { sheet_model.to_u64_sat(std.f64.clamp(count, 1.0, 1_000.0)).to_u32() }
+            rule.is_top = own.name.starts_with("top")
+            rule.is_percent = own.name.ends_with("percent")
+        }
+        "above-average" => rule.template = 25
+        "below-average" => rule.template = 26
+        "above-equal-average" => rule.template = 29
+        "below-equal-average" => rule.template = 30
+        "error" | "is-error" => {
+            rule.template = 11
+            rule.formulas.push("ISERROR($cell)")
+        }
+        "no-error" | "is-no-error" => {
+            rule.template = 12
+            rule.formulas.push("NOT(ISERROR($cell))")
+        }
+        "contains-text" | "not-contains-text" | "begins-with" | "ends-with" => r.read_text_test(own, origin, mut rule)?
+        _ => return .None
+    }
+    .Some(rule)
+}
+
+/// Reads a rule about a part of the text in a cell.
+fn Reader.read_text_test(mut r: Reader, own: Call, origin: Origin, mut rule: sheet_older.Rule) -> Option<bool> {
+    let wanted = r.rule_formula(own.inside, origin)?
+    let cell = origin.to.name()
+    let formula = match own.name {
+        "contains-text" => {
+            rule.parameter = 0
+            "NOT(ISERROR(SEARCH($wanted,$cell)))"
+        }
+        "not-contains-text" => {
+            rule.parameter = 1
+            "ISERROR(SEARCH($wanted,$cell))"
+        }
+        "begins-with" => {
+            rule.parameter = 2
+            "LEFT($cell,LEN($wanted))=$wanted"
+        }
+        _ => {
+            rule.parameter = 3
+            "RIGHT($cell,LEN($wanted))=$wanted"
+        }
+    }
+    rule.text = quoted_literal(own.inside)
+    // A text that is in another cell takes an ordinary formula.
+    rule.template = if rule.text.is_some() { 8 } else { 1 }
+    rule.formulas.push(formula)
+    .Some(true)
+}
+
+/// The values that a rule compares cells with, and the colors of those that have one.
+struct Marks { marks: Vec<sheet_older.Mark> = [], colors: Vec<sheet_older.Color> = [] }
+
+fn color_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> Option<sheet_older.Color> { .Some(rgb(rgb_of(x.attr(e, name)?)?)) }
+
+fn Reader.read_marks(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, origin: Origin) -> Option<Marks> {
+    let out = Marks {}
+    let next = x.first_element(e)
+    while next is .Some(entry) && out.marks.len() < 10 {
+        next = x.next_element(entry)
+        let value = attr(x, entry, "calcext:value")
+        let kind: u32 = match attr(x, entry, "calcext:type") {
+            "minimum" => 2
+            "maximum" => 3
+            "percent" => 4
+            "percentile" => 5
+            "formula" => 7
+            "auto-minimum" => 8
+            "auto-maximum" => 9
+            _ => 0
+        }
+        let formula: Option<str> = .None
+        if kind == 7 { formula = .Some(r.rule_formula(after(without_notation(value), "="), origin)?) }
+        out.marks.push(sheet_older.Mark { kind, number: sheet_model.parse_float(sheet_model.trim(value)) ?? 0.0, formula })
+        if color_of(x, entry, "calcext:color") is .Some(color) { out.colors.push(color) }
+    }
+    .Some(out)
+}
+
+/// Reads a rule. What newer versions know about a bar comes apart from it.
+fn Reader.read_rule(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, to: sheet_older.CellAt, mut bars: Vec<sheet_older.BarLook>) -> Option<sheet_older.Rule> {
+    let origin = Origin { from: to, to }
+    match x.local(e) {
+        "condition" => {
+            let own = r.origin(x.attr(e, "calcext:base-cell-address"), to)
+            let rule = r.read_test(x.attr(e, "calcext:value")?, own)?
+            rule.change = r.looks.change(x.attr(e, "calcext:apply-style-name")?, r.styles, mut r.book)
+            // The first condition that is true is the only one.
+            rule.stops = true
+            .Some(rule)
+        }
+        "date-is" => {
+            let day = day_rule(x.attr(e, "calcext:date")?, to.name())?
+            let change = r.looks.change(x.attr(e, "calcext:style")?, r.styles, mut r.book)
+            .Some(sheet_older.Rule { template: day.template, formulas: [day.formula], change })
+        }
+        "color-scale" => {
+            let own = r.read_marks(x, e, origin)?
+            if (own.marks.len() != 2 && own.marks.len() != 3) || own.marks.len() != own.colors.len() { return .None }
+            .Some(sheet_older.Rule { template: 2, visual: .Some(sheet_older.color_scale(own.marks, own.colors)) })
+        }
+        "data-bar" => r.read_bar(x, e, origin, mut bars)
+        "icon-set" => r.read_icons(x, e, origin)
+        _ => .None
+    }
+}
+
+/// How long a bar is, in percent of its cell.
+fn bar_length(x: office_files.Xml, e: office_files.NodeId, name: str, usual: f64) -> u8 { sheet_model.to_u64_sat(std.f64.clamp(x.number(e, name) ?? usual, 0.0, 100.0)).to_u8() }
+
+/// An identifier of its own for a bar.
+fn bar_id(number: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let id = "{00000000-0000-4000-8000-"
+    for i in 0..12u64 {
+        let at = number >> (44 - 4 * i) & 15
+        id.push(digits[at..at + 1])
+    }
+    id.push("}")
+    id
+}
+
+fn Reader.read_bar(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, origin: Origin, mut bars: Vec<sheet_older.BarLook>) -> Option<sheet_older.Rule> {
+    let own = r.read_marks(x, e, origin)?
+    if own.marks.len() != 2 { return .None }
+    let axis: u8 = match attr(x, e, "calcext:axis-position") {
+        "middle" => 1
+        "none" => 2
+        _ => 0
+    }
+    let colors: Vec<sheet_older.Color> = [color_of(x, e, "calcext:positive-color")?]
+    let flags: u8 = if flag(x, e, "calcext:gradient", true) { 2 } else { 0 }
+    if color_of(x, e, "calcext:negative-color") is .Some(negative) {
+        flags = flags | 4
+        colors.push(negative)
+    }
+    colors.push(color_of(x, e, "calcext:axis-color") ?? rgb([0, 0, 0]))
+    let look = sheet_older.BarLook.new(0, axis, flags)
+    look.finish(sheet_older.BarParts {
+        marks: own.marks, colors, shows_value: flag(x, e, "calcext:show-value", true)
+        lengths: sheet_older.BarLengths { shortest: bar_length(x, e, "calcext:min-length", 0.0), longest: bar_length(x, e, "calcext:max-length", 100.0) }
+    })
+    r.bars += 1
+    look.id = bar_id(r.bars)
+    let rule = sheet_older.Rule { template: 3, visual: look.usual(), id: .Some(look.id.clone()) }
+    bars.push(look)
+    .Some(rule)
+}
+
+fn Reader.read_icons(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, origin: Origin) -> Option<sheet_older.Rule> {
+    let name = x.attr(e, "calcext:icon-set-type")?
+    let own = r.read_marks(x, e, origin)?
+    if name.is_empty() || !is_digit(name.byte(0)) || own.marks.len() != (name.byte(0) - '0').to_u64() { return .None }
+    let set: Option<u32> = .None
+    for i in 0..NEWER_ICONS { if sheet_older.ICON_SETS[i] == name { set = .Some(i.to_u32()) } }
+    if set.is_none() { r.book.note(OTHER_ICONS) }
+    let look = sheet_older.IconLook { shows_value: flag(x, e, "calcext:show-value", true), is_reversed: flag(x, e, "calcext:reverse", false) }
+    .Some(sheet_older.Rule { template: 4, visual: sheet_older.icon_set(set ?? sheet_older.spare_icons(own.marks.len()), own.marks, look) })
+}
+
+/// Rules for the same cells.
+struct RuleGroup { areas: Vec<sheet_model.Area>, rules: Vec<sheet_older.Rule> = [] }
+
+/// Adds the rules, the small charts in cells, and what people may enter.
+fn Reader.write_rules(mut r: Reader, mut table: Table) fails { office_files.Error } {
+    let groups: Vec<RuleGroup> = []
+    let bars: Vec<sheet_older.SheetBar> = []
+    let unread: u64 = 0
+    let parts = std.mem.take(mut table.rules)
+    for i in 0..parts.len() {
+        let next = parts[i].first_element(parts[i].root())
+        while next is .Some(format) {
+            next = parts[i].next_element(format)
+            if parts[i].local(format) == "conditional-format" { groups.push(r.read_rules(parts[i], format, mut bars, mut unread)?) }
+        }
+    }
+    // LibreOffice writes rules twice, for programs that only know the older way.
+    let ruled = std.mem.replace(mut table.ruled, std.BTreeMap.new())
+    if groups.is_empty() {
+        loop {
+            let .Some((style, spread)) = ruled.pop_first() else { break }
+            let rules = r.style_rules(style, sheet_older.first_cell(spread.areas), mut unread)?
+            groups.push(RuleGroup { areas: spread.areas, rules })
+        }
+    }
+    let priority: i32 = 0
+    for group in mut groups {
+        let rules = std.mem.take(mut group.rules)
+        rules.retain() { rule => rule.is_whole() }
+        for at in 0..rules.len() {
+            priority += 1
+            rules[at].priority = priority
+            if at + 1 == rules.len() { rules[at].stops = false }
+        }
+        if sheet_older.conditional_formats(group.areas, rules) is .Some(formats) { table.sheet.add(formats) }
+    }
+    r.write_validations(mut table, mut unread)?
+    if unread > 0 { r.book.note(UNREAD_RULES) }
+    let more = sheet_older.Element.new("extLst")
+    if sheet_older.bar_extension(bars) is .Some(own) { more.push(own) }
+    let charts = std.mem.take(mut table.cell_charts)
+    if sheet_older.chart_extension(r.cell_charts(charts)?) is .Some(own) { more.push(own) }
+    table.sheet.add_list(more, false)
+}
+
+/// The rules of a part, for the cells that it names.
+fn Reader.read_rules(mut r: Reader, x: office_files.Xml, format: office_files.NodeId, mut bars: Vec<sheet_older.SheetBar>, mut unread: u64) -> RuleGroup fails { office_files.Error } {
+    let group = RuleGroup { areas: r.formulas.areas(attr(x, format, "calcext:target-range-address")) }
+    let to = sheet_older.first_cell(group.areas)
+    let count: u64 = 0
+    let next = x.first_element(format)
+    while next is .Some(e) && count < MAX_RULES {
+        next = x.next_element(e)
+        count += 1
+        r.spend(RULE_STEPS)?
+        let own: Vec<sheet_older.BarLook> = []
+        if r.read_rule(x, e, to, mut own) is .Some(rule) { group.rules.push(rule) } else { unread += 1 }
+        for look in own {
+            // The ranges are written again for each bar.
+            r.spend(group.areas.len() * AREA_STEPS)?
+            bars.push(sheet_older.SheetBar { areas: group.areas.clone(), look: look.clone() })
+        }
+    }
+    group
+}
+
+/// A rule that a style has in itself.
+struct StyleMap { base: Option<str>, condition: str, style: Option<str> }
+
+fn Reader.style_rules(mut r: Reader, style: str, to: sheet_older.CellAt, mut unread: u64) -> Vec<sheet_older.Rule> fails { office_files.Error } {
+    let rules: Vec<sheet_older.Rule> = []
+    let .Some(at) = r.styles.find(CELL, style) else { return rules }
+    let place = r.styles.list[at].place
+    let maps: Vec<StyleMap> = []
+    let next = r.styles.docs[place.doc].first_element(place.id)
+    while next is .Some(map) && maps.len() < MAX_RULES {
+        let x: view office_files.Xml = r.styles.docs[place.doc]
+        next = x.next_element(map)
+        if x.local(map) != "map" { continue }
+        maps.push(StyleMap { base: x.attr(map, "style:base-cell-address"), condition: attr(x, map, "style:condition"), style: x.attr(map, "style:apply-style-name") })
+    }
+    r.spend(maps.len() * RULE_STEPS)?
+    for i in 0..maps.len() {
+        let origin = r.origin(maps[i].base, to)
+        let .Some(rule) = r.read_test(maps[i].condition, origin) else {
+            unread += 1
+            continue
+        }
+        if maps[i].style is .Some(name) { rule.change = r.looks.change(name, r.styles, mut r.book) }
+        rule.stops = true
+        rules.push(rule)
+    }
+    rules
+}
+
+fn Reader.write_validations(mut r: Reader, mut table: Table, mut unread: u64) fails { office_files.Error } {
+    let used = std.mem.replace(mut table.validated, std.BTreeMap.new())
+    let list = sheet_older.Element.new("dataValidations")
+    // The parts of the file are only lent, so that formulas can be read meanwhile.
+    let entries = std.mem.take(mut r.entries)
+    loop {
+        let .Some((name, spread)) = used.pop_first() else { break }
+        let .Some(place) = r.validations.get_cloned(name) else { continue }
+        r.spend(RULE_STEPS)?
+        if r.read_validation(entries[place.doc], place.id, spread.areas) is .Some(own) { list.push(own.element()) } else { unread += 1 }
+    }
+    r.entries = entries
+    table.sheet.add_list(list, true)
+}
+
+/// A message about what may be entered: its title, its text, and whether it is shown.
+struct Message { title: str, text: str, is_shown: bool, kind: str }
+
+fn message_of(x: office_files.Xml, e: office_files.NodeId, name: str, most: u64) -> Option<Message> {
+    let own = x.child(e, name)?
+    .Some(Message {
+        title: first_chars(attr(x, own, "table:title"), 32).to_owned(), text: first_chars(texts_of(x, own), most).to_owned()
+        is_shown: flag(x, own, "table:display", false), kind: attr(x, own, "table:message-type")
+    })
+}
+
+fn Reader.read_validation(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, areas: Vec<sheet_model.Area>) -> Option<sheet_older.Validation> {
+    let origin = r.origin(x.attr(e, "table:base-cell-address"), sheet_older.first_cell(areas))
+    let out = sheet_older.Validation { areas: areas.clone() }
+    let condition = attr(x, e, "table:condition")
+    if !sheet_model.trim(condition).is_empty() { let _ = r.read_entry_test(without_notation(condition), origin, mut out)? }
+    if flag(x, e, "table:allow-empty-cell", true) { out.flags = out.flags | 1 << 8 }
+    if x.attr_is(e, "table:display-list", "none") { out.flags = out.flags | 1 << 9 }
+    if message_of(x, e, "help-message", 255) is .Some(help) {
+        if help.is_shown { out.flags = out.flags | 1 << 18 }
+        out.prompt_title = help.title
+        out.prompt = help.text
+    }
+    if message_of(x, e, "error-message", 225) is .Some(problem) {
+        if problem.is_shown { out.flags = out.flags | 1 << 19 }
+        if problem.kind == "warning" { out.flags = out.flags | 1 << 4 }
+        if problem.kind == "information" { out.flags = out.flags | 2 << 4 }
+        out.error_title = problem.title
+        out.error = problem.text
+    }
+    .Some(out)
+}
+
+/// Reads what an entry has to be, such as a whole number between two others.
+fn Reader.read_entry_test(mut r: Reader, text: str, origin: Origin, mut out: sheet_older.Validation) -> Option<bool> {
+    let end = std.bytes.find(text, 0, text.len(), " and ")
+    let first = sheet_model.trim(text[..end]).to_owned()
+    let own = call_or_word(first)
+    let kind: u32 = match own.name {
+        "cell-content-is-whole-number" => 1
+        "cell-content-is-decimal-number" => 2
+        "cell-content-is-date" => 4
+        "cell-content-is-time" => 5
+        "cell-content-is-in-list" => {
+            out.flags = out.flags | 3
+            out.formulas.push(r.entry_list(own.inside, origin)?)
+            return .Some(true)
+        }
+        "is-true-formula" => {
+            out.flags = out.flags | 7
+            out.formulas.push(r.rule_formula(own.inside, origin)?)
+            return .Some(true)
+        }
+        _ => if first.starts_with("cell-content-text-length") { 6 } else { 2 }
+    }
+    out.flags = out.flags | kind
+    let wanted = if kind == 6 {
+        if first.starts_with("cell-content-text-length-is-") { after(first, "cell-content-text-length-is-").to_owned() }
+        else if first.starts_with("cell-content-text-length()") { after(first, "cell-content-text-length()").to_owned() }
+        else { return .None }
+    } else if kind == 2 && own.name != "cell-content-is-decimal-number" {
+        // A comparison without a kind is about numbers.
+        first.clone()
+    } else if end < text.len() { text[end + 5..].clone() } else { ">=-1E+307" }
+    let rule = r.read_test(wanted, origin)?
+    if rule.operator == 0 { return .None }
+    out.flags = out.flags | (rule.operator - 1) << 20
+    out.formulas = rule.formulas.clone()
+    .Some(true)
+}
+
+fn Reader.entry_list(mut r: Reader, inside: str, origin: Origin) -> Option<str> {
+    let list = ""
+    let has_commas = false
+    let items = arguments(inside, [';', ','])
+    for i in 0..items.len() {
+        let own = quoted_literal(items[i])
+        if own.is_none() && sheet_model.parse_float(items[i]).is_some() { own = .Some(items[i].clone()) }
+        let .Some(text) = own else { return r.rule_formula(inside, origin) }
+        if i > 0 { list.push(",") }
+        has_commas = has_commas || text.contains(",")
+        list.push(text)
+    }
+    let quoted = list.replace("\"", "\"\"")
+    if has_commas || fitting(quoted, std.u64.MAX).1 > MAX_LIST { .None } else { .Some("\"$quoted\"") }
+}
+
+/// The groups of small charts in some parts of the file.
+fn Reader.cell_charts(mut r: Reader, parts: [office_files.Xml]) -> Vec<sheet_older.ChartGroup> fails { office_files.Error } {
+    let out: Vec<sheet_older.ChartGroup> = []
+    for i in 0..parts.len {
+        let next = parts[i].first_element(parts[i].root())
+        while next is .Some(e) {
+            next = parts[i].next_element(e)
+            if parts[i].local(e) != "sparkline-group" { continue }
+            if parts[i].child(e, "sparklines") is .Some(list) { out.push(sheet_older.ChartGroup { group: chart_group(parts[i], e), charts: r.small_charts(parts[i], list)? }) }
+        }
+    }
+    out
+}
+
+fn Reader.small_charts(mut r: Reader, x: office_files.Xml, list: office_files.NodeId) -> Vec<sheet_older.Element> fails { office_files.Error } {
+    let charts: Vec<sheet_older.Element> = []
+    let count: u64 = 0
+    let next = x.first_element(list)
+    while next is .Some(chart) && count < MAX_RULES {
+        next = x.next_element(chart)
+        count += 1
+        r.spend(RULE_STEPS)?
+        let cell = r.formulas.cell(attr(x, chart, "calcext:cell-address"))
+        let data = r.formulas.ranges(attr(x, chart, "calcext:data-range"))
+        if cell is .Some(at) && data is .Some(ranges) {
+            charts.push(sheet_older.Element.new("x14:sparkline").with_child(sheet_older.Element.new("xm:f").with_text(ranges))
+                .with_child(sheet_older.Element.new("xm:sqref").with_text(at.name())))
+        }
+    }
+    charts
+}
+
+const CHART_FLAGS: [(str, str); 8] = [
+    ("markers", "markers"), ("high", "high"), ("low", "low"), ("first", "first"), ("last", "last"), ("negative", "negative"),
+    ("display-x-axis", "displayXAxis"), ("display-hidden", "displayHidden"),
+]
+
+/// How a group of small charts looks.
+fn chart_group(x: office_files.Xml, e: office_files.NodeId) -> sheet_older.Element {
+    let group = sheet_older.Element.new("x14:sparklineGroup")
+    if x.number(e, "calcext:manual-max") is .Some(end) { group.set("manualMax", sheet_older.decimal(end)) }
+    if x.number(e, "calcext:manual-min") is .Some(end) { group.set("manualMin", sheet_older.decimal(end)) }
+    if length_of(x, e, "calcext:line-width") is .Some(width) { group.set("lineWeight", sheet_older.decimal(std.f64.clamp(width, 0.0, 1_584.0))) }
+    let kind = attr(x, e, "calcext:type")
+    if kind == "column" || kind == "stacked" { group.set("type", kind) }
+    let gaps = attr(x, e, "calcext:display-empty-cells-as")
+    if gaps == "gap" || gaps == "span" { group.set("displayEmptyCellsAs", gaps) }
+    for i in 0..CHART_FLAGS.len() { if flag(x, e, "calcext:${CHART_FLAGS[i].0}", false) { group.set(CHART_FLAGS[i].1, "1") } }
+    for (name, own) in [("calcext:min-axis-type", "minAxisType"), ("calcext:max-axis-type", "maxAxisType")] {
+        let axis = attr(x, e, name)
+        if axis == "group" || axis == "custom" { group.set(own, axis) }
+    }
+    if flag(x, e, "calcext:right-to-left", false) { group.set("rightToLeft", "1") }
+    for name in ["Series", "Negative", "Axis", "Markers", "First", "Last", "High", "Low"] {
+        if color_of(x, e, "calcext:color-${std.text.lower(name)}") is .Some(color) { group.push(color.element("x14:color$name")) }
+    }
+    group
+}

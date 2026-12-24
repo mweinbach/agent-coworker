@@ -1,0 +1,101 @@
+/// The attributes of the tags of cells. There are millions of these, so that all of them are found in one go.
+namespace sheet_ods
+
+/// The attributes that cells have. Their places in [[CELL_ATTRIBUTES]] are what a [[CellTag]] keeps them by.
+@derive(Copy, Eq)
+enum CellAttribute {
+    Columns, Style, Validation, Formula, Kind, OtherKind, Value, Date, Time, Boolean, Text, RowsSpanned, ColumnsSpanned, MatrixRows, MatrixColumns,
+}
+
+struct CellAttributeName { name: str, attribute: CellAttribute }
+
+const CELL_ATTRIBUTES: [CellAttributeName; 15] = [
+    CellAttributeName { name: "table:number-columns-repeated", attribute: .Columns },
+    CellAttributeName { name: "table:style-name", attribute: .Style },
+    CellAttributeName { name: "table:content-validation-name", attribute: .Validation },
+    CellAttributeName { name: "table:formula", attribute: .Formula },
+    CellAttributeName { name: "office:value-type", attribute: .Kind },
+    CellAttributeName { name: "calcext:value-type", attribute: .OtherKind },
+    CellAttributeName { name: "office:value", attribute: .Value },
+    CellAttributeName { name: "office:date-value", attribute: .Date },
+    CellAttributeName { name: "office:time-value", attribute: .Time },
+    CellAttributeName { name: "office:boolean-value", attribute: .Boolean },
+    CellAttributeName { name: "office:string-value", attribute: .Text },
+    CellAttributeName { name: "table:number-rows-spanned", attribute: .RowsSpanned },
+    CellAttributeName { name: "table:number-columns-spanned", attribute: .ColumnsSpanned },
+    CellAttributeName { name: "table:number-matrix-rows-spanned", attribute: .MatrixRows },
+    CellAttributeName { name: "table:number-matrix-columns-spanned", attribute: .MatrixColumns },
+]
+
+/// Where a value stands in its tag. It ends before it starts when it is missing.
+@derive(Copy)
+struct ValuePlace { from: u64 = 1, to: u64 = 0 }
+
+struct CellTag { tag: view str, places: [ValuePlace; 15] }
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Reads a tag that is well-formed.
+fn CellTag.read(tag: str) -> CellTag {
+    let none = ValuePlace {}
+    let places = [none, none, none, none, none, none, none, none, none, none, none, none, none, none, none]
+    let b: [u8] = tag
+    // The name of the element.
+    let at: u64 = 1
+    while at < b.len && !is_blank(b[at]) && b[at] != '>' && b[at] != '/' { at += 1 }
+    loop {
+        while at < b.len && is_blank(b[at]) { at += 1 }
+        let from = at
+        while at < b.len && b[at] != '=' && b[at] != '>' && !is_blank(b[at]) { at += 1 }
+        let to = at
+        while at < b.len && b[at] != '"' && b[at] != '\'' { at += 1 }
+        if at >= b.len || to == from { break }
+        let end = std.bytes.find_byte(b, at + 1, b.len, b[at])
+        for i in 0..CELL_ATTRIBUTES.len() {
+            let name: [u8] = CELL_ATTRIBUTES[i].name
+            if name.len != to - from || !std.bytes.eq(name, b[from..to]) { continue }
+            // Of two with the same name the first counts.
+            let index = CELL_ATTRIBUTES[i].attribute.place()
+            if places[index].to == 0 { places[index] = ValuePlace { from: at + 1, to: end } }
+            break
+        }
+        at = std.num.min(end + 1, b.len)
+    }
+    CellTag { tag, places }
+}
+
+fn CellAttribute.place(a: CellAttribute) -> u64 {
+    match a {
+        .Columns => 0
+        .Style => 1
+        .Validation => 2
+        .Formula => 3
+        .Kind => 4
+        .OtherKind => 5
+        .Value => 6
+        .Date => 7
+        .Time => 8
+        .Boolean => 9
+        .Text => 10
+        .RowsSpanned => 11
+        .ColumnsSpanned => 12
+        .MatrixRows => 13
+        .MatrixColumns => 14
+    }
+}
+
+fn CellTag.has(t: CellTag, a: CellAttribute) -> bool { t.places[a.place()].to > 0 }
+
+fn CellTag.get(t: CellTag, a: CellAttribute) -> Option<str> {
+    let place = t.places[a.place()]
+    if place.to == 0 { .None } else { .Some(office_files.unescape(t.tag[place.from..place.to])) }
+}
+
+/// Whether the value is this text, which has nothing in it that has to be escaped.
+fn CellTag.is(t: CellTag, a: CellAttribute, value: str) -> bool {
+    let place = t.places[a.place()]
+    place.to > 0 && t.tag[place.from..place.to] == value
+}
+
+/// The value, or nothing at all when it is missing.
+fn CellTag.text(t: CellTag, a: CellAttribute) -> str { t.get(a) ?? "" }

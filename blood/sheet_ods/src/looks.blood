@@ -1,0 +1,283 @@
+/// The looks of cells, from the styles of the file.
+namespace sheet_ods
+
+/// Cell styles that Excel accepts in one workbook.
+const MAX_LOOKS: u64 = 64_000
+/// The number of the first format that a workbook defines itself.
+const OWN_FORMATS: u32 = 164
+/// The width of one step of an indent, in points.
+const INDENT: f64 = 10.0
+/// The cell styles that Excel has itself.
+const BUILTIN_STYLES: u8 = 54
+
+fn rgb(color: [u8; 3]) -> sheet_older.Color { sheet_older.Color.new(.Rgb(color)) }
+
+fn is_drawn(props: Props, name: str) -> bool { props.get(name) is .Some(value) && value != "none" && !value.is_empty() }
+
+/// 1 for raised text and 2 for lowered text.
+fn script_of(props: Props) -> u16 {
+    let place = words(props.text("style:text-position"))
+    if place.is_empty() { return 0 }
+    let first = place[0].byte(0)
+    if place[0] == "super" || (is_digit(first) && first != '0') { return 1 }
+    if place[0] == "sub" || first == '-' { 2 } else { 0 }
+}
+
+/// The font of a text, on top of nothing.
+fn font_of(props: Props, styles: Styles) -> sheet_older.Font {
+    let weight = props.text("fo:font-weight")
+    let heaviness = sheet_model.parse_count(weight) ?? 0
+    let color = props.color("fo:color")
+    if props.is("style:use-window-font-color", "true") || color == .Some([0, 0, 0]) { color = .None }
+    sheet_older.Font {
+        name: styles.font_name(props) ?? "Liberation Sans"
+        size: props.length("fo:font-size") ?? 10.0
+        bold: weight == "bold" || (heaviness >= 600 && heaviness < 65_536)
+        italic: props.get("fo:font-style") is .Some(slope) && slope != "normal"
+        strike: is_drawn(props, "style:text-line-through-style") || is_drawn(props, "style:text-line-through-type")
+        outline: props.is("style:text-outline", "true")
+        shadow: is_drawn(props, "fo:text-shadow")
+        underline: if !is_drawn(props, "style:text-underline-style") { 0 } else if props.is("style:text-underline-type", "double") { 2 } else { 1 }
+        script: script_of(props)
+        color: color.map() { move own => rgb(own) }
+    }
+}
+
+/// A border such as `0.74pt solid #000000`. None where there is no line.
+fn edge_of(text: str) -> Option<sheet_older.Edge> {
+    let width = 0.75
+    let kind = "none"
+    let color: Option<sheet_older.Color> = .None
+    for word in words(text) {
+        if points(word) is .Some(own) {
+            width = own
+            continue
+        }
+        let own: Option<[u8; 3]> = if word.starts_with("#") { rgb_of(word) } else { .None }
+        if own is .Some(rgb_parts) { color = .Some(rgb(rgb_parts)) } else { kind = word.clone() }
+    }
+    let is_wide = width >= 1.2
+    let line: u32 = match kind {
+        "none" | "hidden" => return .None
+        "double" | "double-thin" => 6
+        "dotted" => 4
+        "dashed" | "fine-dashed" => if is_wide { 8 } else { 3 }
+        "dash-dot" => if is_wide { 10 } else { 9 }
+        "dash-dot-dot" => if is_wide { 12 } else { 11 }
+        _ => if width >= 2.2 { 5 } else if is_wide { 2 } else if width < 0.2 { 7 } else { 1 }
+    }
+    .Some(sheet_older.Edge { line, color })
+}
+
+fn side_of(props: Props, name: str) -> Option<sheet_older.Edge> { edge_of(props.get(name)?) }
+
+fn border_of(props: Props) -> sheet_older.Border {
+    let down = side_of(props, "style:diagonal-tl-br")
+    let up = side_of(props, "style:diagonal-bl-tr")
+    sheet_older.Border {
+        left: side_of(props, "fo:border-left")
+        right: side_of(props, "fo:border-right")
+        top: side_of(props, "fo:border-top")
+        bottom: side_of(props, "fo:border-bottom")
+        diagonal: if down.is_some() { down } else { up }
+        is_down: down.is_some()
+        is_up: up.is_some()
+    }
+}
+
+fn fill_of(props: Props) -> sheet_older.Fill {
+    let color = props.color("fo:background-color")
+    sheet_older.Fill { pattern: .Some(if color.is_some() { 1 } else { 0 }), front: color.map() { move own => rgb(own) } }
+}
+
+fn horizontal_of(props: Props) -> Option<u8> {
+    if props.is("style:repeat-content", "true") { return .Some(4) }
+    // Numbers go right and text goes left unless the file says that the place is fixed.
+    if props.is("style:text-align-source", "value-type") { return .None }
+    match props.text("fo:text-align") {
+        "start" | "left" => .Some(1)
+        "center" => .Some(2)
+        "end" | "right" => .Some(3)
+        "justify" => .Some(if props.is("css3t:text-justify", "distribute") { 7 } else { 5 })
+        _ => .None
+    }
+}
+
+/// How far text is turned, as Excel counts it: on from 90 for text that goes down.
+fn rotation_of(props: Props) -> u16 {
+    if props.is("style:direction", "ttb") { return 255 }
+    let turn = (props.number("style:rotation-angle") ?? 0.0).rem_euclid(360.0).round().to_u16()
+    if turn <= 90 { return turn }
+    if turn <= 180 { return 90 }
+    if turn <= 270 { 180 } else { 450 - turn }
+}
+
+fn align_of(props: Props) -> sheet_older.Align {
+    let horizontal = horizontal_of(props)
+    let indent = props.length("fo:margin-left") ?? 0.0
+    let reading_order: Option<u8> = match props.text("style:writing-mode") {
+        "rl-tb" | "rl" => .Some(2)
+        "lr-tb" | "lr" => .Some(1)
+        _ => .None
+    }
+    sheet_older.Align {
+        horizontal
+        vertical: .Some(match props.text("style:vertical-align") {
+            "top" => 0
+            "middle" => 1
+            "justify" => 3
+            _ => 2
+        })
+        is_wrapped: .Some(props.is("fo:wrap-option", "wrap"))
+        rotation: .Some(rotation_of(props))
+        indent: if indent > 0.0 && horizontal.is_some() { .Some(std.num.clamp(sheet_model.to_u64_sat((indent / INDENT).round()), 1, 250).to_u16()) } else { .None }
+        shrinks: .Some(props.is("style:shrink-to-fit", "true"))
+        reading_order
+    }
+}
+
+/// A cell style with what it looks like.
+struct Base { number: u64, format: sheet_older.Format }
+
+/// The cell formats that the new workbook has so far.
+struct Looks {
+    /// The cell format of each style that is in use.
+    cells: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    fonts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    /// The cell styles by name.
+    bases: std.BTreeMap<str, Base> = std.BTreeMap.new()
+    changes: std.BTreeMap<str, Option<u64>> = std.BTreeMap.new()
+    known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+}
+
+/// Adds the cell styles that people see. The default one comes first.
+fn Looks.new(mut styles: Styles, mut book: sheet_older.Book) -> Looks {
+    let looks = Looks {}
+    looks.add_base(DEFAULT, mut styles, mut book)
+    for i in 0..styles.named.len() { looks.add_base(styles.named[i].clone(), mut styles, mut book) }
+    let _ = looks.number(DEFAULT, mut styles, mut book)
+    looks
+}
+
+fn Looks.add_base(mut looks: Looks, name: str, mut styles: Styles, mut book: sheet_older.Book) {
+    if looks.bases.contains(name) || looks.bases.len() >= MAX_LOOKS { return }
+    let format = looks.format(styles.props(CELL, name), styles, mut book)
+    let number = book.looks.bases.len()
+    book.looks.bases.push(format.element())
+    let shown = name.clone()
+    if styles.find(CELL, name) is .Some(at) { shown = styles.list[at].shown.clone() ?? shown }
+    if name == DEFAULT { shown = "Normal" }
+    let style = sheet_older.NamedStyle { name: shown.clone(), base: number }
+    for builtin in 0..BUILTIN_STYLES {
+        if sheet_older.style_name(builtin, 0) is .Some(own) && own == shown {
+            style.builtin = .Some(sheet_older.Builtin { number: builtin })
+            style.is_custom = builtin != 0
+            break
+        }
+    }
+    book.looks.styles.push(style.element())
+    looks.bases.insert(name.clone(), Base { number, format })
+}
+
+fn Looks.font(mut looks: Looks, font: sheet_older.Font, mut book: sheet_older.Book) -> u64 {
+    let e = font.element(.Styles)
+    let xml = e.to_xml()
+    if looks.fonts.get_cloned(xml) is .Some(number) { return number }
+    let number = book.looks.fonts.len()
+    book.looks.fonts.push(e)
+    looks.fonts.insert(xml, number)
+    number
+}
+
+/// The number of a format code.
+fn Looks.code(mut looks: Looks, code: str, mut book: sheet_older.Book) -> u32 {
+    if sheet_model.builtin_id(code) is .Some(id) { return id }
+    if looks.numbers.get_cloned(code) is .Some(id) { return id }
+    let id = OWN_FORMATS + looks.numbers.len().to_u32()
+    book.looks.numbers.insert(id, code.clone())
+    looks.numbers.insert(code.clone(), id)
+    id
+}
+
+fn Looks.format(mut looks: Looks, props: Props, styles: Styles, mut book: sheet_older.Book) -> sheet_older.Format {
+    let guard = if props.has("style:cell-protect") { props.text("style:cell-protect") } else { "protected" }
+    if props.has("background-image") { book.note("Pictures behind cells are left out.") }
+    sheet_older.Format {
+        number: if styles.number_code(props) is .Some(code) { looks.code(code, mut book) } else { 0 }
+        font: looks.font(font_of(props, styles), mut book)
+        fill: book.looks.add_fill(fill_of(props))
+        border: book.looks.add_border(border_of(props))
+        align: align_of(props)
+        is_locked: guard.contains("protected")
+        is_hidden: guard.contains("hidden")
+    }
+}
+
+/// The number of the cell format for a style.
+fn Looks.number(mut looks: Looks, name: str, mut styles: Styles, mut book: sheet_older.Book) -> u32 {
+    if looks.cells.get_cloned(name) is .Some(number) { return number }
+    if book.looks.cells.len() >= MAX_LOOKS {
+        book.note("The workbook has more looks of cells than Excel can hold, so some cells look plain now.")
+        return 0
+    }
+    let format = looks.format(styles.props(CELL, name), styles, mut book)
+    if looks.bases.get_view(styles.named_parent(name) ?? DEFAULT) is .Some(base) {
+        format.parent = .Some(base.number)
+        format.used = differences(format, base.format)
+    }
+    let e = format.element()
+    let xml = e.to_xml()
+    let number = looks.known.get_cloned(xml) ?? book.looks.cells.len().to_u32()
+    if number.to_u64() == book.looks.cells.len() {
+        book.looks.cells.push(e)
+        looks.known.insert(xml, number)
+    }
+    looks.cells.insert(name.clone(), number)
+    number
+}
+
+fn align_xml(format: sheet_older.Format) -> str { if format.align.element() is .Some(e) { e.to_xml() } else { "" } }
+
+/// One bit for each part of a format that differs from its cell style.
+fn differences(format: sheet_older.Format, base: sheet_older.Format) -> u8 {
+    let differs = [
+        format.number != base.number, format.font != base.font, align_xml(format) != align_xml(base), format.border != base.border
+        format.fill != base.fill, format.is_locked != base.is_locked || format.is_hidden != base.is_hidden
+    ]
+    let used: u8 = 0
+    for bit in 0u8..6 { if differs[bit.to_u64()] { used = used | 1 << bit } }
+    used
+}
+
+/// The number of what a style changes when a rule applies it. None when it changes nothing.
+fn Looks.change(mut looks: Looks, name: str, styles: Styles, mut book: sheet_older.Book) -> Option<u64> {
+    if looks.changes.get_cloned(name) is .Some(number) { return number }
+    let number = book.looks.add_change(change_of(styles.changes(name), styles))
+    looks.changes.insert(name.clone(), number)
+    number
+}
+
+fn value_of(tag: str, value: str) -> sheet_older.Element { sheet_older.Element.new(tag).with("val", value) }
+
+fn change_of(props: Props, styles: Styles) -> sheet_older.Change {
+    let own = font_of(props, styles)
+    let font: Vec<sheet_older.Element> = []
+    if props.has("fo:font-weight") { font.push(value_of("b", if own.bold { "1" } else { "0" })) }
+    if props.has("fo:font-style") { font.push(value_of("i", if own.italic { "1" } else { "0" })) }
+    if props.has("style:text-line-through-style") { font.push(value_of("strike", if own.strike { "1" } else { "0" })) }
+    if props.has("style:text-underline-style") { font.push(value_of("u", sheet_older.underline_name(own.underline) ?? "none")) }
+    if sheet_older.script_name(own.script) is .Some(script) { font.push(value_of("vertAlign", script)) }
+    if props.color("fo:color").is_some() { font.push((own.color ?? rgb([0, 0, 0])).element("color")) }
+    let has_border = false
+    for side in SIDES { if props.has("fo:border-$side") { has_border = true } }
+    let change = sheet_older.Change { font: sheet_older.font_element(font), number: sheet_older.number_format(.None, styles.number_code(props)) }
+    if props.has("fo:background-color") {
+        // The background is what fills a cell in a rule.
+        let color = props.color("fo:background-color")
+        let fill = sheet_older.Fill { pattern: if color.is_some() { .None } else { .Some(0) }, back: color.map() { move own => rgb(own) } }
+        change.fill = .Some(fill.element())
+    }
+    if has_border { change.border = .Some(border_of(props).element(true)) }
+    change
+}

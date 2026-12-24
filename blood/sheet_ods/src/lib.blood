@@ -1,5 +1,22 @@
 /// `sheet_ods`: reads OpenDocument spreadsheets, and makes new workbooks of them.
 ///
+/// [[convert_ods]] gives an .xlsx with notes about what it leaves out, like `sheet_older.convert_xlsb`. The content of the file is
+/// read as a stream, one row at a time. Only small parts of it become trees: styles, notes, shapes, rules and lists.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - XML that is damaged or cut short is refused, in other words than in Rust, which makes a workbook of what comes before.
+/// - A text in CDATA inside a paragraph is kept. Of a text with an entity that nobody knows, only the entity stays as it is.
+/// - Work without an end is counted for more things: joined cells of tables, charts that are in the file once and shown often,
+///   styles that are based on each other, and the areas of rules and bars. A file that needs too much is refused.
+/// - All parts of the new workbook share the room for what can be opened again, so that a file that is too large is refused
+///   here. A chart of more than 8 MiB is left out, and a note says so.
+/// - A sheet has at most 1,048,576 joined cells, with a note about more. The values of other workbooks are at most a million, and
+///   64 MiB of text, over all of them. Rust allows a million for each.
+/// - Of a style, properties after the first 500 or longer than 4,096 bytes are left out, and so are names of styles in texts
+///   after 1,024 bytes, links after 8,192 bytes, and settings with names that the app does not use.
+/// - Only the first 100 names that are left out have a note of their own.
+/// - Formulas that are very long are refused before they are read.
+/// - The angle of a gradient that is no number counts as 0, where Rust writes "NaN" into the file. A reference of a chart that
+///   names nothing, such as ".", is left out, where Rust writes an empty one. Excel opens neither.
+/// - `progress` is a parameter, and Rust has a global.
 namespace sheet_ods

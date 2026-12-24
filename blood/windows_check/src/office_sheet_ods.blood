@@ -1,4 +1,9 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_ods`, so that they are compiled.
-fn check_sheet_ods() {}
+fn check_sheet_ods() {
+    let package = office_files.Package.open(b"PK", .Sheet) catch { office_files.Error { .. } => return }
+    let _ = sheet_ods.is_ods(package)
+    let made = sheet_ods.convert_ods(b"PK", office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
+    let _ = made
+}

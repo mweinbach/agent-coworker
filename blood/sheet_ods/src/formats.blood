@@ -1,0 +1,218 @@
+/// Number formats, as codes that Excel reads.
+namespace sheet_ods
+
+const MAX_DIGITS: u64 = 20
+/// The longest code that Excel accepts.
+const MAX_CODE: u64 = 255
+
+/// A section of another style that counts for some numbers.
+struct FormatMap { condition: str, style: str }
+
+/// A number style: what it says itself, and the styles that have its other sections.
+struct NumberStyle { code: str, is_too_long: bool, maps: Vec<FormatMap> = [] }
+
+fn read_format(x: office_files.Xml, id: office_files.NodeId) -> NumberStyle {
+    let most: u64 = if x.local(id) == "text-style" { 3 } else { 2 }
+    let maps: Vec<FormatMap> = []
+    let count: u64 = 0
+    for map in x.all(id, "map") {
+        if count == most { break }
+        count += 1
+        let .Some(style) = x.attr(map, "style:apply-style-name") else { continue }
+        let words = words(attr(x, map, "style:condition").replace("value()", "").replace("!=", "<>"))
+        maps.push(FormatMap { condition: std.text.join(words, ""), style })
+    }
+    let code = section(x, id)
+    if code.len() > MAX_CODE { NumberStyle { code: "", is_too_long: true, maps } } else { NumberStyle { code, is_too_long: false, maps } }
+}
+
+/// The code of a number style. Its other sections are in styles of their own.
+fn format_code(style: NumberStyle, all: std.BTreeMap<str, NumberStyle>) -> str {
+    let code = ""
+    let count: u64 = 0
+    for i in 0..style.maps.len() {
+        let condition: view str = style.maps[i].condition
+        let .Some(part) = all.get_view(style.maps[i].style) else { continue }
+        if part.is_too_long || condition.len() > MAX_CODE { return "General" }
+        // The signs that Excel expects in these places go without saying.
+        let is_usual = match count {
+            0 => condition == ">=0" || condition == ">0"
+            1 => condition == "<0"
+            2 => condition == "=0"
+            _ => false
+        }
+        if !is_usual { code.push("[$condition]") }
+        code.push(part.code)
+        code.push(";")
+        count += 1
+    }
+    code.push(style.code)
+    if style.is_too_long || code.len() > MAX_CODE { "General" } else { code }
+}
+
+/// Whether all characters of a text are among some plain ones.
+fn is_only(text: str, plain: str) -> bool {
+    let b: [u8] = text
+    let known: [u8] = plain
+    for i in 0..b.len { if std.bytes.find_byte(known, 0, known.len, b[i]) == known.len { return false } }
+    true
+}
+
+/// Text that stands in a format as it is.
+fn literal(text: str, plain: str) -> str { if is_only(text, plain) { text.clone() } else { "\"${text.replace("\"", "")}\"" } }
+
+fn is_long(x: office_files.Xml, id: office_files.NodeId) -> bool { x.attr_is(id, "number:style", "long") }
+
+/// One section of a number format. The end of a long one may be missing, as nobody uses it.
+fn section(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let plain = match x.local(id) {
+        "date-style" | "time-style" => " -/:.,"
+        "percentage-style" => " -()$$%"
+        _ => " -()$$"
+    }
+    let out = ""
+    // The first part of a time goes on after its usual end when the style says so.
+    let is_first = true
+    let next = x.first_element(id)
+    while next is .Some(part) {
+        next = x.next_element(part)
+        if out.len() > MAX_CODE { break }
+        match x.local(part) {
+            "text" => out.push(literal(x.all_text(part), plain))
+            "currency-symbol" => {
+                let symbol = x.all_text(part)
+                if symbol == "$$" {
+                    out.push("$$")
+                } else if symbol.contains("]") || symbol.contains("-") || symbol.contains("[") {
+                    out.push(literal(symbol, ""))
+                } else {
+                    out.push("[$$$symbol]")
+                }
+            }
+            "text-content" => out.push("@")
+            "fill-character" => {
+                let text = x.all_text(part)
+                if !text.is_empty() { out.push("*${text[..std.text.decode_char(text, 0).len]}") }
+            }
+            "boolean" => out.push("General")
+            "number" | "scientific-number" => push_digits(x, part, mut out)
+            "fraction" => push_fraction(x, part, mut out)
+            "day" => out.push(if is_long(x, part) { "dd" } else { "d" })
+            "month" => {
+                let short = if flag(x, part, "number:textual", false) { "mmm" } else { "m" }
+                out.push(short)
+                if is_long(x, part) { out.push("m") }
+            }
+            "year" => out.push(if is_long(x, part) { "yyyy" } else { "yy" })
+            "day-of-week" => out.push(if is_long(x, part) { "dddd" } else { "ddd" })
+            "hours" | "minutes" | "seconds" => {
+                push_time(x, part, is_first && !flag(x, id, "number:truncate-on-overflow", true), mut out)
+                is_first = false
+            }
+            "am-pm" => out.push("AM/PM")
+            _ => {}
+        }
+    }
+    if out.is_empty() { out.push("General") }
+    let .Some(look) = x.child(id, "text-properties") else { return out }
+    let .Some(name) = color_name(attr(x, look, "fo:color")) else { return out }
+    "[$name]$out"
+}
+
+const COLOR_NAMES: [(str, [u8; 3]); 7] = [
+    ("Red", [255, 0, 0]), ("Blue", [0, 0, 255]), ("Green", [0, 255, 0]), ("Yellow", [255, 255, 0]), ("Magenta", [255, 0, 255]),
+    ("Cyan", [0, 255, 255]), ("White", [255, 255, 255]),
+]
+
+fn color_name(text: str) -> Option<str> {
+    let color = rgb_of(text)?
+    for i in 0..COLOR_NAMES.len() { if COLOR_NAMES[i].1 == color { return .Some(COLOR_NAMES[i].0.clone()) } }
+    .None
+}
+
+fn push_times(mut out: str, sign: str, count: u64) { for _ in 0..count { out.push(sign) } }
+
+fn push_time(x: office_files.Xml, part: office_files.NodeId, goes_on: bool, mut out: str) {
+    let sign = match x.local(part) {
+        "hours" => "h"
+        "minutes" => "m"
+        _ => "s"
+    }
+    if goes_on { out.push("[") }
+    push_times(mut out, sign, if is_long(x, part) { 2 } else { 1 })
+    if goes_on { out.push("]") }
+    let places = std.num.min(count_of(x, part, "number:decimal-places") ?? 0, 3)
+    if sign == "s" && places > 0 {
+        out.push(".")
+        push_times(mut out, "0", places)
+    }
+}
+
+/// A number of digits.
+fn digits_of(x: office_files.Xml, part: office_files.NodeId, name: str) -> Option<u64> { .Some(std.num.min(count_of(x, part, name)?, MAX_DIGITS)) }
+
+/// Text between the digits of a number, by how many digits are after it.
+struct Embedded { left: u64, text: str }
+
+fn embedded_texts(x: office_files.Xml, part: office_files.NodeId) -> Vec<Embedded> {
+    let texts: Vec<Embedded> = []
+    let seen: u64 = 0
+    for inner in x.all(part, "embedded-text") {
+        seen += 1
+        if seen > MAX_DIGITS { break }
+        if digits_of(x, inner, "number:position") is .Some(left) { texts.push(Embedded { left, text: x.all_text(inner) }) }
+    }
+    texts
+}
+
+fn push_digits(x: office_files.Xml, part: office_files.NodeId, mut out: str) {
+    let wanted = digits_of(x, part, "number:decimal-places")
+    let whole = digits_of(x, part, "number:min-integer-digits") ?? 0
+    let is_scientific = x.local(part) == "scientific-number"
+    let is_grouped = flag(x, part, "number:grouping", false)
+    let embedded = embedded_texts(x, part)
+    if wanted.is_none() && !is_scientific && !is_grouped && whole < 2 && embedded.is_empty() {
+        out.push("General")
+        return
+    }
+    let places = wanted ?? 0
+    // Digits that are left out when they are zero.
+    let is_open = x.attr_is(part, "number:decimal-replacement", "")
+    let fixed = digits_of(x, part, "number:min-decimal-places") ?? digits_of(x, part, "loext:min-decimal-places") ?? (if is_open { 0 } else { places })
+    fixed = std.num.min(fixed, places)
+    let interval = digits_of(x, part, "number:exponent-interval") ?? digits_of(x, part, "loext:exponent-interval") ?? 1
+    let count = if is_grouped { 4 } else if is_scientific && interval > 1 { interval } else { 1 }
+    count = std.num.max(count, whole)
+    for i in 0..embedded.len() { count = std.num.max(count, embedded[i].left + 1) }
+    for i in 0..count {
+        let left = count - i - 1
+        out.push(if left < whole { "0" } else { "#" })
+        if left == 0 { break }
+        if is_grouped && left % 3 == 0 { out.push(",") }
+        for at in 0..embedded.len() { if embedded[at].left == left { out.push(literal(embedded[at].text, " -()")) } }
+    }
+    if places > 0 {
+        out.push(".")
+        push_times(mut out, "0", fixed)
+        push_times(mut out, "#", places - fixed)
+    }
+    let factor = x.number(part, "number:display-factor") ?? 1.0
+    if factor >= 1_000.0 { push_times(mut out, ",", std.num.clamp(sheet_model.to_u64_sat((factor.log10() / 3.0).round()), 1, 4)) }
+    if is_scientific {
+        let is_forced = flag(x, part, "number:forced-exponent-sign", true) && flag(x, part, "loext:forced-exponent-sign", true)
+        out.push(if is_forced { "E+" } else { "E-" })
+        push_times(mut out, "0", std.num.clamp(count_of(x, part, "number:min-exponent-digits") ?? 1, 1, 5))
+    }
+}
+
+fn push_fraction(x: office_files.Xml, part: office_files.NodeId, mut out: str) {
+    if count_of(x, part, "number:min-integer-digits") is .Some(whole) { out.push(if whole == 0 { "# " } else { "0 " }) }
+    push_times(mut out, "?", std.num.max(digits_of(x, part, "number:min-numerator-digits") ?? 1, 1))
+    out.push("/")
+    let value = count_of(x, part, "number:denominator-value") ?? 0
+    if value >= 1 && value <= 9_999 {
+        out.push("$value")
+    } else {
+        push_times(mut out, "?", std.num.max(digits_of(x, part, "number:min-denominator-digits") ?? 1, 1))
+    }
+}

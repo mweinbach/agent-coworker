@@ -1,0 +1,39 @@
+namespace sheet_ods
+
+/// The code of the first style. The others can have sections for it.
+fn code_of(xml: str) -> str fails { office_files.Error } {
+    let x = office_files.Xml.parse("<a>$xml</a>", .Sheet)?
+    let all: std.BTreeMap<str, NumberStyle> = std.BTreeMap.new()
+    for e in x.elements(x.root()) { all.insert(attr(x, e, "style:name"), read_format(x, e)) }
+    let .Some(first) = x.first_element(x.root()) else { return "" }
+    format_code(read_format(x, first), all)
+}
+
+test "formats become codes for Excel" {
+    let number = r#"<number:number number:decimal-places="2" number:min-decimal-places="2" number:min-integer-digits="1" number:grouping="true"/>"#
+    let money = "<number:currency-style><style:text-properties fo:color=\"#ff0000\"/><number:text>-</number:text><number:currency-symbol>€</number:currency-symbol>$number<style:map style:condition=\"value()&gt;=0\" style:apply-style-name=\"P\"/></number:currency-style><number:currency-style style:name=\"P\"><number:currency-symbol>€</number:currency-symbol>$number</number:currency-style>"
+    assert code_of(money)? == "[$$€]#,##0.00;[Red]-[$$€]#,##0.00"
+    let cases = [
+        (r#"<number:number-style><number:number number:min-integer-digits="1"/></number:number-style>"#, "General"),
+        (r#"<number:number-style><number:number number:decimal-places="0" number:min-integer-digits="1"/><number:text> % of all, kg</number:text></number:number-style>"#, "0\" % of all, kg\""),
+        (r#"<number:number-style><number:number number:decimal-places="0" number:min-integer-digits="9"><number:embedded-text number:position="4">-</number:embedded-text><number:embedded-text number:position="6">-</number:embedded-text></number:number></number:number-style>"#, "000-00-0000"),
+        (r#"<number:time-style number:truncate-on-overflow="false"><number:hours number:style="long"/><number:text>:</number:text><number:minutes number:style="long"/><number:text>:</number:text><number:seconds number:style="long" number:decimal-places="1"/></number:time-style>"#, "[hh]:mm:ss.0"),
+        (r#"<number:date-style><number:day/><number:text>. </number:text><number:month number:style="long" number:textual="true"/><number:text> </number:text><number:year number:style="long"/></number:date-style>"#, "d. mmmm yyyy"),
+        (r#"<number:number-style><number:fraction number:min-integer-digits="0" number:min-numerator-digits="1" number:denominator-value="8"/></number:number-style>"#, "# ?/8"),
+        (r#"<number:number-style><number:scientific-number number:decimal-places="1" number:min-integer-digits="1" number:min-exponent-digits="1" number:exponent-interval="3"/></number:number-style>"#, "##0.0E+0"),
+        (r#"<number:number-style><number:number number:decimal-places="1" number:min-integer-digits="1" number:display-factor="1000000"/><style:map style:condition="value()&lt;100" style:apply-style-name="P"/></number:number-style><number:number-style style:name="P"><number:number number:decimal-places="0" number:min-integer-digits="1"/></number:number-style>"#, "[<100]0;0.0,,"),
+        (r#"<number:currency-style><number:currency-symbol>$</number:currency-symbol><number:fill-character>é</number:fill-character><number:currency-symbol>a-b</number:currency-symbol></number:currency-style>"#, "$$*é\"a-b\""),
+    ]
+    for i in 0..cases.len() { assert code_of(cases[i].0)? == cases[i].1 }
+}
+
+test "a format that is too long is a plain one" {
+    let long = ""
+    push_times(mut long, "é", 200)
+    let own = "<number:number-style><number:text>$long</number:text></number:number-style>"
+    assert code_of(own)? == "General"
+    let other = "<number:number-style><number:text>a</number:text><style:map style:condition=\"value()&gt;1\" style:apply-style-name=\"P\"/></number:number-style><number:number-style style:name=\"P\"><number:text>$long</number:text></number:number-style>"
+    assert code_of(other)? == "General"
+    let digits = "<number:number-style><number:number number:decimal-places=\"99999999999\" number:min-integer-digits=\"4000000000\" number:display-factor=\"1e300\"/></number:number-style>"
+    assert code_of(digits)? == "00000000000000000000.00000000000000000000,,,,"
+}

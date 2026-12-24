@@ -1,0 +1,58 @@
+namespace sheet_ods
+
+test "times and durations are parts of a day" {
+    assert duration("PT12H00M00S") == .Some(0.5)
+    assert duration("-P1DT6H") == .Some(-1.25)
+    assert duration("PTxS") == .None
+    // Every length there is, and nothing.
+    assert duration("P") == .Some(0.0)
+    assert duration("-") == .None
+    assert duration("") == .None
+    assert duration("PT") == .Some(0.0)
+    assert duration("PT1,5S") == .Some(1.5 / 86_400.0)
+    assert duration("P1000000D") == .Some(1_000_000.0)
+    assert duration("PT1H1T") == .None
+    assert duration("P1M") == .None
+    assert duration("PTé") == .None
+    let digits = "9"
+    for _ in 0..12 { digits.push(digits.clone()) }
+    assert duration("P${digits}D") == .None
+}
+
+test "dates are days as Excel counts them" {
+    assert date("2024-03-01", false) == .Some(45_352.0)
+    assert date("2024-03-01T18:00:00", false) == .Some(45_352.75)
+    assert date("2024-03-01", true) == .Some(43_890.0)
+    assert date("1900-01-01", false) == .Some(1.0)
+    assert date("1900-03-01", false) == .Some(61.0)
+    assert date("1899-12-30T06:00:00", false) == .Some(0.25)
+    assert date("1850-01-01", false) == .None
+    assert date("2024-13-01", false) == .None
+    for bad in ["", "-", "2024", "2024-01", "2024-01-", "-2024-01-01", "99999999999999999999-01-01", "2024-01-01-01", "2024-01-01Tx", "é-01-01"] {
+        assert date(bad, false) == .None
+    }
+    assert date("2024-03-01T18:00:00.5Z", false) == .Some(45_352.0 + 64_800.5 / 86_400.0)
+    assert date("2024-03-01T18", false) == .Some(45_352.75)
+}
+
+test "lengths have units" {
+    assert points("1in") == .Some(72.0)
+    assert points(" 10pt ") == .Some(10.0)
+    assert points("2.54cm") == .Some(72.0)
+    assert points("10") == .None
+    assert points("pt") == .None
+    assert points("1e9pt") == .None
+    assert points("999999999pt") == .None
+    assert share("150%") == .Some(1.5)
+    assert share("%") == .None
+    assert share("1") == .None
+}
+
+test "what is repeated has a usable number" {
+    assert repeats(.None) == 1
+    assert repeats(.Some("0")) == 1
+    assert repeats(.Some(" 7 ")) == 7
+    assert repeats(.Some("1000000000")) == 1_000_000_000
+    assert repeats(.Some("99999999999999999999999")) == 1
+    assert repeats(.Some("-3")) == 1
+}

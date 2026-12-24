@@ -1,0 +1,333 @@
+/// Formulas and references, written the way Excel has them.
+namespace sheet_ods
+
+/// The longest formula that Excel accepts.
+const MAX_FORMULA: u64 = 8_192
+/// More links to other files than this are left out.
+const MAX_OUTSIDE: u64 = 1_000
+/// Ranges that a list of them may have.
+const MAX_LISTED: u64 = 1_000
+const LOST: str = "#REF!"
+/// Functions that only LibreOffice has, or that need what the new workbook leaves out.
+const UNKNOWN: [str; 6] = ["DDE", "MULTIPLE.OPERATIONS", "STYLE", "CURRENT", "GETPIVOTDATA", "EASTERSUNDAY"]
+/// Functions that have another name in Excel.
+const RENAMED: [(str, str); 7] = [
+    ("B", "BINOM.DIST.RANGE"), ("CHISQDIST", "CHISQ.DIST"), ("CHISQINV", "CHISQ.INV"), ("ERRORTYPE", "ERROR.TYPE"),
+    ("FORMULA", "FORMULATEXT"), ("SKEWP", "SKEW.P"), ("WEEKNUM_ADD", "WEEKNUM"),
+]
+
+/// What references are to.
+struct Formulas {
+    /// Sheets that have another name in the new workbook.
+    renamed: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Other workbooks that formulas take values from.
+    outside: Vec<sheet_older.OutsideBook> = []
+    /// Where these and their sheets are on their lists.
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The sheet of references that name none, for formulas that are on no sheet.
+    own_sheet: Option<str> = .None
+}
+
+/// A place in a file: its sheet, and the cell as it is written.
+struct Point { source: Option<str>, sheet: str, cell: str }
+
+/// Which of several places in a text is meant.
+@derive(Copy, Eq)
+enum Which { First, Last }
+
+/// Where a character is that no quotes are around.
+fn find_plain(text: str, wanted: u8, which: Which) -> Option<u64> {
+    let is_quoted = false
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\'' {
+            is_quoted = !is_quoted
+        } else if c == wanted && !is_quoted {
+            found = .Some(i)
+            if which == .First { break }
+        }
+    }
+    found
+}
+
+/// The text between quotes, or none without them.
+fn inside_quotes(name: str) -> Option<str> {
+    if name.len() < 2 || !name.starts_with("'") || !name.ends_with("'") { return .None }
+    let inner = name[1..name.len() - 1].clone()
+    .Some(inner.replace("''", "'"))
+}
+
+/// The address of another file, and the name of a sheet in it as it is written.
+struct OutsideName { address: str, sheet: str }
+
+/// Reads a name such as `'file:///a.ods'#Sheet1`.
+fn outside_name(name: str) -> Option<OutsideName> {
+    let at = find_plain(name, '#', .First)?
+    .Some(OutsideName { address: inside_quotes(name[..at])?, sheet: without_start(name[at + 1..], '$').to_owned() })
+}
+
+fn read_point(text: str) -> Option<Point> {
+    let at = find_plain(text, '.', .Last)?
+    let cell = text[at + 1..].clone()
+    let source: Option<str> = .None
+    let sheet = without_start(text[..at], '$').to_owned()
+    if outside_name(text[..at]) is .Some(outside) {
+        source = .Some(outside.address.clone())
+        sheet = outside.sheet.clone()
+    }
+    .Some(Point { source, sheet: inside_quotes(sheet) ?? sheet, cell })
+}
+
+/// Splits ranges at the spaces between them.
+fn split_ranges(text: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_quoted = false
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && out.len() < most {
+        let c = std.text.decode_char(text, at)
+        if text.byte(at) == '\'' { is_quoted = !is_quoted }
+        if !is_quoted && std.text.is_whitespace(c.c) {
+            if at > from { out.push(text[from..at].clone()) }
+            from = at + c.len
+        }
+        at += c.len
+    }
+    if from < at && out.len() < most { out.push(text[from..at].clone()) }
+    out
+}
+
+/// Another workbook, counted from one, and the place of one of its sheets.
+@derive(Copy)
+struct OutsidePlace { book: u64, sheet: u64 }
+
+fn Formulas.sheet_name(f: Formulas, name: str) -> str { f.renamed.get_cloned(name) ?? name.clone() }
+
+/// The number of another workbook with room for the sheet.
+fn Formulas.outside_place(mut f: Formulas, address: str, sheet: str) -> Option<OutsidePlace> {
+    if f.places.get_cloned(address) is .None {
+        if f.outside.len() >= MAX_OUTSIDE { return .None }
+        f.places.insert(address.clone(), f.outside.len())
+        f.outside.push(sheet_older.OutsideBook { address: address.clone() })
+    }
+    let book = f.places.get_cloned(address)?
+    let key = "$book\u{0}$sheet"
+    if f.places.get_cloned(key) is .None {
+        if f.outside[book].sheets.len() >= MAX_OUTSIDE { return .None }
+        f.places.insert(key.clone(), f.outside[book].sheets.len())
+        f.outside[book].sheets.push(sheet.clone())
+    }
+    .Some(OutsidePlace { book: book + 1, sheet: f.places.get_cloned(key)? })
+}
+
+/// `$$Sheet1.A1:.B2` as `Sheet1!A1:B2`.
+fn Formulas.reference(mut f: Formulas, text: str) -> Option<str> {
+    if text.contains(LOST) { return .Some(LOST.clone()) }
+    let middle = find_plain(text, ':', .First)
+    let first = read_point(text[..middle ?? text.len()].clone())?
+    if first.sheet.is_empty() && f.own_sheet is .Some(own) { first.sheet = own.clone() }
+    let last: Option<Point> = .None
+    if middle is .Some(at) { last = .Some(read_point(text[at + 1..].clone())?) }
+    let book: Option<u64> = .None
+    if first.source is .Some(source) { book = .Some(f.outside_place(source, first.sheet)?.book) }
+    let out = ""
+    if !first.sheet.is_empty() {
+        let span = sheet_older.SheetSpan { first: if book.is_some() { first.sheet.clone() } else { f.sheet_name(first.sheet) } }
+        if last is .Some(end) && !end.sheet.is_empty() { span.last = .Some(if book.is_some() { end.sheet.clone() } else { f.sheet_name(end.sheet) }) }
+        out.push(sheet_older.sheet_prefix(book, span))
+        out.push("!")
+    }
+    out.push(first.cell)
+    if last is .Some(end) {
+        out.push(":")
+        out.push(end.cell)
+    }
+    .Some(out)
+}
+
+/// Cells on a sheet.
+struct SheetArea { sheet: str, area: sheet_model.Area }
+
+/// The sheet and the cells of a range such as `Sheet1.A1:Sheet1.B2`.
+fn Formulas.area(f: Formulas, text: str) -> Option<SheetArea> {
+    let middle = find_plain(text, ':', .First)
+    let first = read_point(text[..middle ?? text.len()].clone())?
+    let cells = first.cell.replace("$$", "")
+    if middle is .Some(at) {
+        cells.push(":")
+        cells.push(read_point(text[at + 1..].clone())?.cell.replace("$$", ""))
+    }
+    let area = sheet_model.Area.parse(cells)?
+    if area.bottom >= sheet_model.MAX_ROWS || area.right >= sheet_model.MAX_COLS || first.source.is_some() { return .None }
+    .Some(SheetArea { sheet: f.sheet_name(first.sheet), area })
+}
+
+/// The ranges of a list that are on one sheet.
+fn Formulas.areas(f: Formulas, text: str) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for range in split_ranges(text, sheet_model.MAX_ROWS.to_u64()) { if f.area(range) is .Some(own) { out.push(own.area) } }
+    out
+}
+
+/// The cell that a formula counts from.
+fn Formulas.cell(f: Formulas, text: str) -> Option<sheet_older.CellAt> {
+    let area = f.area(text)?.area
+    .Some(sheet_older.CellAt { row: area.top, col: area.left })
+}
+
+/// The ranges of a chart or a list as Excel has them, with commas between.
+fn Formulas.ranges(mut f: Formulas, text: str) -> Option<str> {
+    let out = ""
+    for range in split_ranges(text, MAX_LISTED) {
+        if !out.is_empty() { out.push(",") }
+        out.push(f.reference(range)?)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// A formula with its equal sign and the name of its notation, the way files have it.
+fn Formulas.formula(mut f: Formulas, text: str) -> Option<str> {
+    let at = std.bytes.find_byte(text, 0, text.len(), '=')
+    if at == text.len() { return .None }
+    // Excel writes what the format has no words for in its own way.
+    if sheet_model.trim(text[..at]) == "msoxl:" { return checked(text[at + 1..]) }
+    f.expression(text[at + 1..])
+}
+
+/// A function that is open: where its name starts and ends, and its arguments.
+@derive(Copy)
+struct OpenCall { start: u64, end: u64, count: u64 }
+
+/// The end of a name that starts at `from`.
+fn word_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = text.byte(at)
+        if c < 128 {
+            if !(is_ascii_letter(c) || is_digit(c) || c == '_' || c == '.') { break }
+            at += 1
+            continue
+        }
+        let own = std.text.decode_char(text, at)
+        if !std.text.is_alphanumeric(own.c) { break }
+        at += own.len
+    }
+    at
+}
+
+fn is_in_error(c: u8) -> bool { is_ascii_letter(c) || is_digit(c) || c == '#' || c == '/' || c == '!' || c == '?' }
+
+/// A formula without its equal sign.
+fn Formulas.expression(mut f: Formulas, text: str) -> Option<str> {
+    let out = ""
+    let open: Vec<OpenCall> = []
+    let braces: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        // Nothing gets shorter from here on, so that a long one can only be refused.
+        if out.len() > 4 * MAX_FORMULA { return .None }
+        let from = at
+        let c = text.byte(at)
+        at += 1
+        match c {
+            '"' => {
+                let end = place_of(text, '"', at)
+                if end == text.len() { return .None }
+                at = end + 1
+                out.push(text[from..at])
+            }
+            '[' => {
+                let size = find_plain(text[from..], ']', .First)?
+                at = from + size + 1
+                out.push(f.reference(text[from + 1..from + size])?)
+            }
+            '#' => {
+                while at < text.len() && is_in_error(text.byte(at)) { at += 1 }
+                out.push(text[from..at])
+            }
+            '{' => {
+                braces += 1
+                out.push("{")
+            }
+            '}' => {
+                if braces > 0 { braces -= 1 }
+                out.push("}")
+            }
+            ';' => {
+                if braces == 0 && !open.is_empty() { open[open.len() - 1].count += 1 }
+                out.push(",")
+            }
+            '|' => out.push(if braces > 0 { ";" } else { "|" })
+            '~' => out.push(",")
+            '!' => out.push(" ")
+            '(' => {
+                open.push(OpenCall { start: out.len(), end: out.len(), count: 1 })
+                out.push("(")
+            }
+            ')' => {
+                let call = open.pop() catch { NotFound { .. } => return .None }
+                let name = out[call.start..call.end].clone()
+                // With another number of arguments these are functions of their own.
+                if (name == "CEILING" || name == "FLOOR") && call.count != 2 { out = "${out[..call.end]}.MATH${out[call.end..]}" }
+                out.push(")")
+            }
+            _ => {
+                let own = std.text.decode_char(text, from)
+                at = from + own.len
+                if c != '_' && !std.text.is_alphabetic(own.c) {
+                    out.push(text[from..at])
+                    continue
+                }
+                at = word_end(text, from)
+                let rest = at
+                while rest < text.len() && std.text.is_whitespace(std.text.decode_char(text, rest).c) { rest += std.text.decode_char(text, rest).len }
+                if rest == text.len() || text.byte(rest) != '(' {
+                    out.push(text[from..at])
+                    continue
+                }
+                let start = out.len()
+                out.push(function_name(text[from..at].clone())?)
+                open.push(OpenCall { start, end: out.len(), count: 1 })
+                out.push("(")
+                at = rest + 1
+            }
+        }
+    }
+    checked(out)
+}
+
+/// Moves a formula that counts from one cell to another.
+fn moved(formula: str, from: sheet_older.CellAt, to: sheet_older.CellAt) -> str {
+    if from == to { return formula.clone() }
+    sheet_formulas.wrapping_shift(formula, to.row.to_i64() - from.row.to_i64(), to.col.to_i64() - from.col.to_i64())
+}
+
+/// The formula in the form files have it, if Excel can read it.
+fn checked(raw: str) -> Option<str> {
+    let formula = sheet_model.trim(raw)
+    if formula.len() > MAX_FORMULA { return .None }
+    sheet_formulas.check(formula) catch { sheet_formulas.Error { .. } => return .None }
+    .Some(sheet_formulas.to_file(formula.to_owned(), .None))
+}
+
+/// The name that Excel has for a function. None when it has no such function.
+fn function_name(word: str) -> Option<str> {
+    let name = std.text.ascii_upper_str(word)
+    let is_own = false
+    for prefix in ["COM.MICROSOFT.", "LEGACY.", "ORG.OPENOFFICE.", "ORG.LIBREOFFICE."] {
+        if name.starts_with(prefix) {
+            name = name[prefix.len()..].clone()
+            is_own = prefix.starts_with("ORG.")
+            break
+        }
+    }
+    for i in 0..RENAMED.len() {
+        if RENAMED[i].0 == name {
+            name = RENAMED[i].1.clone()
+            break
+        }
+    }
+    for unknown in UNKNOWN { if name == unknown { return .None } }
+    if is_own && !sheet_formulas.is_supported(name) { .None } else { .Some(name) }
+}

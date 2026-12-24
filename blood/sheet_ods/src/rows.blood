@@ -1,0 +1,451 @@
+/// The rows of a table and their cells.
+namespace sheet_ods
+
+/// Empty cells or rows that only have a look, in one repeated group.
+const MAX_REPEATED_LOOKS: u64 = 20_000
+/// Different texts that are kept in the list that cells share.
+const MAX_SHARED: u64 = 1_000_000
+/// Joined cells that a sheet may have, which is one in every row.
+const MAX_MERGES: u64 = 1_048_576
+/// From this many cells up to the end of a row, their look is the one of the row.
+const LONG_RUN: u32 = 256
+/// How links look that have no look of their own.
+const LINK_COLOR: [u8; 3] = [0x05, 0x63, 0xC1]
+const TOO_LARGE: str = "The file would become too large to open again."
+
+struct Cell {
+    col: u32
+    count: u32
+    look: Option<u32>
+    value: sheet_older.Content
+    formula: Option<str>
+    /// The cells that a formula for a whole matrix fills.
+    matrix: Option<sheet_model.Area>
+}
+
+fn Cell.is_empty(c: Cell) -> bool { c.value is .Empty && c.formula.is_none() }
+
+/// What a style is for cells: the number of its format, and whether it changes with what is in them.
+@derive(Copy)
+struct StyleUse { look: u32 = 0, is_ruled: bool = false }
+
+struct RecentStyle { name: str, own: StyleUse }
+
+/// Cells in a row often have one of a few styles, which are found faster here than among all.
+const RECENT_STYLES: u64 = 16
+
+fn Reader.style_use(mut r: Reader, name: str) -> StyleUse {
+    let slot = name.len() % RECENT_STYLES
+    if !name.is_empty() { slot = (name.len() + name.byte(name.len() - 1).to_u64()) % RECENT_STYLES }
+    if r.recent.is_empty() { for _ in 0..RECENT_STYLES { r.recent.push(RecentStyle { name: "\u{0}", own: StyleUse {} }) } }
+    if r.recent[slot].name == name { return r.recent[slot].own }
+    let own = StyleUse { look: r.looks.number(name, mut r.styles, mut r.book), is_ruled: r.styles.ruled.contains(name) }
+    r.recent[slot] = RecentStyle { name: name.clone(), own }
+    own
+}
+
+/// What a style says about rows.
+@derive(Copy)
+struct RowStyle { height: Option<f64> = .None, follows: bool = true, has_break: bool = false }
+
+fn Reader.row_style(mut r: Reader, name: str) -> RowStyle {
+    if r.row_styles.get_cloned(name) is .Some(known) { return known }
+    let style = RowStyle {}
+    if r.styles.part("table-row", name, "table-row-properties") is .Some(place) {
+        style.height = length_of(r.styles.docs[place.doc], place.id, "style:row-height")
+        style.follows = flag(r.styles.docs[place.doc], place.id, "style:use-optimal-row-height", false)
+        style.has_break = r.styles.docs[place.doc].attr_is(place.id, "fo:break-before", "page")
+    }
+    r.row_styles.insert(name.clone(), style)
+    style
+}
+
+/// The look of rows of which the reader is at the first tag.
+fn Reader.row_look(mut r: Reader, x: office_files.XmlReader, count: u32, mut table: Table) -> sheet_older.RowLook {
+    let style = r.row_style(x.attr("table:style-name") ?? "")
+    let first = table.next_row - count
+    if style.has_break && first > 0 { table.settings.page.row_breaks.push(sheet_older.Break { place: first, is_own: true }) }
+    let is_gone = is_hidden(x.attr("table:visibility"))
+    table.grid.add_rows(count, if is_gone { .Some(0.0) } else { style.height })
+    // Excel stops at 409.5 points.
+    let height: Option<f64> = .None
+    if style.height is .Some(own) { height = .Some((std.num.clamp(own, 0.0, 409.5) * 100.0).round() / 100.0) }
+    sheet_older.RowLook {
+        height, has_own_height: !style.follows && height.is_some(), is_hidden: is_gone, level: table.row_groups.level().to_u8()
+        is_collapsed: table.row_groups.take_folded()
+    }
+}
+
+/// Reads the row of `content` whose tag the reader is at, up to its end. `is_open` says that something is in it.
+fn Reader.read_row(mut r: Reader, content: str, mut x: office_files.XmlReader, is_open: bool, mut table: Table) fails { office_files.Error } {
+    let depth = x.depth()
+    let first = table.next_row
+    let count = std.num.min(repeats(x.attr("table:number-rows-repeated")), sheet_model.MAX_ROWS - first)
+    if count == 0 {
+        x.skip()?
+        return
+    }
+    table.next_row += count
+    let look = r.row_look(x, count, mut table)
+    let row_style: Option<u32> = .None
+    if x.attr("table:default-cell-style-name") is .Some(name) { row_style = .Some(r.style_use(name).look) }
+    table.drop_covers(first)
+    let cells: Vec<Cell> = []
+    let next: u32 = 0
+    while is_open {
+        let event = x.next()?
+        if event == .End && x.depth() < depth { break }
+        if event != .Start && event != .Empty { continue }
+        let is_covered = x.local() == "covered-table-cell"
+        if (!is_covered && x.local() != "table-cell") || next == sheet_model.MAX_COLS {
+            x.skip()?
+            continue
+        }
+        let tag = CellTag.read(content[x.from..x.to])
+        let columns = std.num.min(repeats(tag.get(.Columns)), sheet_model.MAX_COLS - next)
+        let area = sheet_model.Area { top: first, left: next, bottom: first + count - 1, right: next + columns - 1 }
+        let cell = r.read_cell(tag, mut x, event == .Start, area, mut table)?
+        next += columns
+        if cell.look.is_none() { cell.look = row_style }
+        if is_covered {
+            r.spend(table.covers.len())?
+            // The lines around joined cells come from all cells at their edge.
+            for i in 0..table.covers.len() {
+                if table.covers[i].area.contains(first, cell.col) {
+                    cell.look = .Some(table.covers[i].look)
+                    break
+                }
+            }
+        }
+        cells.push(cell)
+    }
+    // A look that goes on to the end of the sheet is one of the row.
+    if !cells.is_empty() {
+        let last = cells.len() - 1
+        if cells[last].is_empty() && cells[last].count >= LONG_RUN && next == sheet_model.MAX_COLS && cells[last].look is .Some(own)
+            && (table.last_first > cells[last].col || table.last_look != own) {
+            look.style = .Some(own)
+            cells.truncate(last)
+        }
+    }
+    r.write_rows(first, count, look, cells, mut table)?
+}
+
+/// Forgets joined cells that ended above a row.
+fn Table.drop_covers(mut t: Table, row: u32) {
+    if t.covers.is_empty() || t.covers_end >= row { return }
+    let kept: Vec<Cover> = []
+    let end = std.u32.MAX
+    for i in 0..t.covers.len() {
+        if t.covers[i].area.bottom < row { continue }
+        kept.push(t.covers[i])
+        end = std.num.min(end, t.covers[i].area.bottom)
+    }
+    t.covers = kept
+    t.covers_end = end
+}
+
+/// The text of a cell that has nothing but plain paragraphs. The reader is at the end of the cell then. None when there is
+/// more in it.
+fn read_simple_text(mut x: office_files.XmlReader, mut is_simple_cell: bool) -> Option<Text> fails { office_files.Error } {
+    let depth = x.depth()
+    let text: Option<Text> = .None
+    let look = TextLook {}
+    loop {
+        let event = x.next()?
+        if event == .End && x.depth() < depth { return text }
+        if event == .Text { continue }
+        let is_paragraph = (event == .Start || event == .Empty) && x.name() == "text:p"
+        if !is_paragraph {
+            is_simple_cell = false
+            return .None
+        }
+        let own = std.mem.take(mut text)
+        let line = Text {}
+        if move own is .Some(before) {
+            line = before
+            line.next_line()
+        }
+        while event == .Start || event == .Text {
+            event = x.next()?
+            if event == .Text { line.push_raw(x.plain(), look) }
+        }
+        text = .Some(line)
+        if event != .End && x.depth() > depth {
+            is_simple_cell = false
+            return .None
+        }
+    }
+}
+
+/// Reads the cell whose tag the reader is at, up to its end.
+fn Reader.read_cell(
+    mut r: Reader, tag: CellTag, mut x: office_files.XmlReader, is_open: bool, area: sheet_model.Area, mut table: Table,
+) -> Cell fails { office_files.Error } {
+    let start = x.from
+    let depth = x.depth()
+    let at = sheet_older.CellAt { row: area.top, col: area.left }
+    let look: Option<u32> = .None
+    if tag.get(.Style) is .Some(name) {
+        let own = r.style_use(name)
+        look = .Some(own.look)
+        if own.is_ruled { add_to(mut table.ruled, name, area) }
+    }
+    if tag.get(.Validation) is .Some(name) { add_to(mut table.validated, name, area) }
+    let text: Option<Text> = .None
+    let is_simple_cell = true
+    if is_open { text = read_simple_text(mut x, mut is_simple_cell)? }
+    if !is_simple_cell {
+        while x.depth() >= depth { let _ = x.next()? }
+        text = r.read_inside(office_files.Xml.parse(x.slice(start, x.to).to_owned(), .Sheet)?, at, mut table)
+    }
+    if text is .Some(own) {
+        if !is_simple_cell { r.spend(own.parts.len())? }
+        if own.is_cut { r.book.note("Some texts are cut to the 32,767 characters that a cell can hold.") }
+        r.read_link(own, at, mut table)
+        if table.wanted.contains(at.row) && tag.is(.Kind, "string") { table.heads.insert(at, own.plain()) }
+    }
+    let formula: Option<str> = .None
+    if tag.get(.Formula) is .Some(own) {
+        formula = r.formulas.formula(own)
+        if formula.is_none() { r.book.unread += 1 }
+    }
+    if tag.has(.RowsSpanned) || tag.has(.ColumnsSpanned) {
+        let joined = spanned(at, tag.get(.RowsSpanned), tag.get(.ColumnsSpanned))
+        if joined.cells() > 1 && area.cols() == 1 { r.join(joined, area.rows(), look, mut table)? }
+    }
+    let matrix: Option<sheet_model.Area> = .None
+    if formula.is_some() && tag.has(.MatrixColumns) { matrix = .Some(spanned(at, tag.get(.MatrixRows), tag.get(.MatrixColumns))) }
+    let value = r.read_value(tag, text, look ?? 0, formula.is_some())
+    Cell { col: area.left, count: area.cols(), look, value, formula, matrix }
+}
+
+/// Cells from the first one on, as many as the file says.
+fn spanned(at: sheet_older.CellAt, rows: Option<str>, cols: Option<str>) -> sheet_model.Area {
+    sheet_model.Area {
+        top: at.row, left: at.col, bottom: span_end(at.row, repeats(rows), sheet_model.MAX_ROWS)
+        right: span_end(at.col, repeats(cols), sheet_model.MAX_COLS)
+    }
+}
+
+/// Joins cells. Rows that are the same are written once, with the joined cells of each.
+fn Reader.join(mut r: Reader, joined: sheet_model.Area, rows: u32, look: Option<u32>, mut table: Table) fails { office_files.Error } {
+    for i in 0..(if joined.rows() == 1 { rows } else { 1 }) {
+        r.spend(1)?
+        if table.settings.merges.len() >= MAX_MERGES {
+            r.book.note("Some joined cells are separate now, because there are too many of them.")
+            break
+        }
+        table.settings.merges.push(sheet_model.Area { top: joined.top + i, left: joined.left, bottom: std.num.min(joined.bottom + i, sheet_model.MAX_ROWS - 1), right: joined.right })
+    }
+    table.covers_end = if table.covers.is_empty() { joined.bottom } else { std.num.min(table.covers_end, joined.bottom) }
+    table.covers.push(Cover { area: joined, look: look ?? table.column_look(joined.left) })
+}
+
+/// Reads what is in a cell, other than plain text: its notes and shapes, and its text with looks and links.
+fn Reader.read_inside(mut r: Reader, move x: office_files.Xml, at: sheet_older.CellAt, mut table: Table) -> Option<Text> {
+    let has_shapes = false
+    let next = x.first_element(x.root())
+    while next is .Some(child) {
+        next = x.next_element(child)
+        if x.full_name(child) == "office:annotation" {
+            table.notes.push(r.read_note(x, child, at))
+        } else if x.full_name(child).starts_with("draw:") {
+            has_shapes = r.keep_shape(x, child, .Some(at), mut table) || has_shapes
+        }
+    }
+    let text = read_text(x, x.root())
+    if has_shapes { table.docs.push(x) }
+    text
+}
+
+fn number_or_empty(value: Option<f64>) -> Option<sheet_older.Content> { if value is .Some(own) { .Some(.Number(own)) } else { .None } }
+
+fn error_named(kind: sheet_model.ErrorKind) -> sheet_older.Content { .Error(kind.name()) }
+
+/// The value that the attributes of a cell have.
+fn Reader.stored_value(r: Reader, tag: CellTag, text: Option<Text>) -> Option<sheet_older.Content> {
+    if tag.is(.OtherKind, "error") {
+        let shown = if text is .Some(own) { own.plain() } else { "" }
+        return .Some(error_named(sheet_model.ErrorKind.parse(shown) ?? .Value))
+    }
+    match tag.text(.Kind) {
+        "float" | "percentage" | "currency" => number_or_empty(office_files.number_of(tag.get(.Value)?))
+        "date" => number_or_empty(date(tag.get(.Date)?, r.is_1904))
+        "time" => number_or_empty(duration(tag.get(.Time)?))
+        "boolean" => .Some(.Bool(is_on(tag.get(.Boolean), false)))
+        _ => .None
+    }
+}
+
+fn Reader.read_value(mut r: Reader, tag: CellTag, text: Option<Text>, look: u32, is_result: bool) -> sheet_older.Content {
+    if r.stored_value(tag, text) is .Some(value) { return value }
+    let stored: Option<str> = if tag.is(.Kind, "string") { tag.get(.Text) } else { .None }
+    let is_there = text is .Some(own) && !own.parts.is_empty()
+    if !is_there {
+        let own = stored ?? ""
+        if own.is_empty() { return if is_result && tag.has(.Kind) { .Text("") } else { .Empty } }
+        return if is_result { .Text(own) } else { r.shared(own) }
+    }
+    let .Some(own) = text else { return .Empty }
+    let plain = own.plain()
+    if is_result || !tag.has(.Kind) { if sheet_model.ErrorKind.parse(plain) is .Some(error) { return error_named(error) } }
+    if is_result { return .Text(stored ?? plain) }
+    if own.has_looks() { r.rich(tag.get(.Style) ?? DEFAULT, own, look) } else { r.shared(plain) }
+}
+
+/// The number of a text among those that cells share, if it is there or there is room for it. `is_new` says that it has to be
+/// written.
+fn Reader.shared_number(mut r: Reader, key: str, mut is_new: bool) -> Option<u32> {
+    is_new = false
+    if r.shared_numbers.len() >= MAX_SHARED { return .Some(r.shared_numbers[(r.shared_texts.find(key)? - 1).to_u64()]) }
+    let id = r.shared_texts.add(key).to_u64()
+    if id <= r.shared_numbers.len() { return .Some(r.shared_numbers[id - 1]) }
+    is_new = true
+    let number = r.book.strings.count().to_u32()
+    r.shared_numbers.push(number)
+    .Some(number)
+}
+
+/// Puts a text on the list that cells share.
+fn Reader.shared(mut r: Reader, text: str) -> sheet_older.Content {
+    let is_new = false
+    let .Some(number) = r.shared_number(text, mut is_new) else { return .Text(text.clone()) }
+    if is_new { r.book.strings.add(text) }
+    .Shared(number)
+}
+
+fn Reader.rich(mut r: Reader, style: str, text: Text, look: u32) -> sheet_older.Content {
+    let base = r.styles.props(CELL, style)
+    let parts: Vec<sheet_older.TextPart> = []
+    for i in 0..text.parts.len() {
+        let part: view Part = text.parts[i]
+        if part.style.is_none() && part.link.is_none() {
+            parts.push(sheet_older.TextPart { text: part.text.clone() })
+            continue
+        }
+        let own = if part.style is .Some(name) { r.styles.props("text", name) } else { Props {} }
+        let font = font_of(base.with(own), r.styles)
+        if part.link.is_some() && !own.has("fo:color") {
+            font.color = .Some(rgb(LINK_COLOR))
+            font.underline = 1
+        }
+        parts.push(sheet_older.TextPart { text: part.text.clone(), look: .Some(font.element(.Run)) })
+    }
+    let item = sheet_older.rich_text("si", parts)
+    let is_new = false
+    // The same text can look different in another cell.
+    if r.shared_number("\u{1}$look\u{1}${item.to_xml()}", mut is_new) is .Some(known) && !is_new { return .Shared(known) }
+    let number = r.book.strings.count().to_u32()
+    r.book.strings.add_element(item)
+    .Shared(number)
+}
+
+fn Reader.read_link(mut r: Reader, text: Text, at: sheet_older.CellAt, mut table: Table) {
+    let first: Option<str> = .None
+    for i in 0..text.parts.len() {
+        if text.parts[i].link.is_none() || text.parts[i].link == first { continue }
+        if first.is_some() {
+            r.book.note("Cells with several links keep only the first one.")
+            break
+        }
+        first = text.parts[i].link.clone()
+    }
+    if first is .Some(link) {
+        let target = r.link_target(link)
+        table.settings.links.push(sheet_older.Link { area: sheet_model.Area.cell(at.row, at.col), address: target.address.clone(), place: target.place.clone() })
+    }
+}
+
+/// The address of a link, or its place in this workbook when it is in it.
+struct LinkTarget { address: Option<str> = .None, place: Option<str> = .None }
+
+fn Reader.link_target(mut r: Reader, link: str) -> LinkTarget {
+    if !link.starts_with("#") {
+        // Addresses count from inside of the file, which is a folder to them.
+        return LinkTarget { address: .Some(link[(if link.starts_with("../") { 3u64 } else { 0 })..link.len()].clone()) }
+    }
+    let end = if link.len() > 6 && link.ends_with(".range") { link.len() - 6 } else { link.len() }
+    let place = link[1..end].clone()
+    if r.formulas.reference(place) is .Some(own) { return LinkTarget { place: .Some(own) } }
+    // A sheet without a cell, or a name.
+    let name = without_ends(without_start(place, '$'), '\'').to_owned()
+    let new = r.formulas.sheet_name(name)
+    LinkTarget { place: .Some(if r.known_names.contains(new) { "${sheet_formulas.quote_sheet(new)}!A1" } else { name }) }
+}
+
+fn positive(length: Option<f64>) -> Option<f64> { if length is .Some(own) && own > 0.0 { .Some(own) } else { .None } }
+
+fn Reader.read_note(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, at: sheet_older.CellAt) -> SizedNote {
+    let look = r.styles.props("graphic", attr(x, e, "draw:style-name"))
+    let note = sheet_older.Note { at, is_shown: flag(x, e, "office:display", false), fill: look.color("draw:fill-color") }
+    if x.child(e, "creator") is .Some(author) { note.author = x.all_text(author) }
+    let text = read_text(x, e) ?? Text {}
+    for i in 0..text.parts.len() {
+        let part = sheet_older.TextPart { text: text.parts[i].text.clone() }
+        if text.parts[i].style is .Some(name) { part.look = .Some(font_of(look.with(r.styles.props("text", name)), r.styles).element(.Run)) }
+        note.text.push(part)
+    }
+    let size: Option<Size> = .None
+    if positive(length_of(x, e, "svg:width")) is .Some(width) && positive(length_of(x, e, "svg:height")) is .Some(height) { size = .Some(Size { width, height }) }
+    SizedNote { note, size }
+}
+
+/// Whether an empty cell matters because it looks other than its column.
+fn has_look(cell: Cell, col: u32, look: sheet_older.RowLook, table: Table) -> bool {
+    look.style.is_some() || (cell.look is .Some(own) && own != table.column_look(col))
+}
+
+fn Reader.write_rows(mut r: Reader, first: u32, count: u32, look: sheet_older.RowLook, cells: [Cell], mut table: Table) fails { office_files.Error } {
+    let has_content = false
+    let looks: u64 = 0
+    for i in 0..cells.len {
+        if !cells[i].is_empty() {
+            has_content = true
+            continue
+        }
+        if cells[i].look.is_none() && look.style.is_none() { continue }
+        r.spend(cells[i].count.to_u64())?
+        for col in cells[i].col..cells[i].col + cells[i].count { if has_look(cells[i], col, look, table) { looks += count.to_u64() } }
+    }
+    let shows_looks = looks <= MAX_REPEATED_LOOKS
+    let has_own_look = look.has_own_height || look.is_hidden || look.level > 0 || look.is_collapsed || look.style.is_some()
+    let is_short = count.to_u64() <= MAX_REPEATED_LOOKS
+    if !shows_looks || (has_own_look && !has_content && !is_short) { r.book.note("Some looks of many empty rows are left out.") }
+    if !has_content && !(looks > 0 && shows_looks) && !(has_own_look && is_short) { return }
+    let most = std.num.min(r.room, office_files.MAX_CELLS_PART)
+    for i in 0..count {
+        r.spend(1)?
+        let own = look
+        own.is_collapsed = look.is_collapsed && i == 0
+        table.sheet.cells.row(first + i, own)
+        for at in 0..cells.len {
+            if cells[at].is_empty() && !shows_looks { continue }
+            r.spend(cells[at].count.to_u64())?
+            if !r.write_cell(cells[at], i == 0, look, most, mut table)? { return }
+        }
+    }
+}
+
+/// Writes a cell as often as it is repeated in its row. False when the workbook has no room for more.
+fn Reader.write_cell(
+    mut r: Reader, cell: Cell, is_first_row: bool, look: sheet_older.RowLook, most: u64, mut table: Table,
+) -> bool fails { office_files.Error } {
+    let formula: Option<sheet_older.Formula> = .None
+    if cell.formula is .Some(text) {
+        formula = if cell.matrix is .Some(area) { .Some(.Array(sheet_older.ArrayFormula { text: text.clone(), area })) } else { .Some(.Own(text.clone())) }
+    }
+    for col in cell.col..cell.col + cell.count {
+        if cell.is_empty() && !has_look(cell, col, look, table) { continue }
+        if r.left == 0 {
+            r.book.note("The workbook is too large, so part of it was not read.")
+            return false
+        }
+        r.left -= 1
+        // Only the first cell has the formula of a matrix.
+        if cell.matrix.is_some() && !(is_first_row && col == cell.col) { formula = .None }
+        table.sheet.cells.cell(col, cell.look ?? table.column_look(col), cell.value, formula)
+        if table.sheet.cells.size() > most { fail failed(TOO_LARGE) }
+    }
+    true
+}

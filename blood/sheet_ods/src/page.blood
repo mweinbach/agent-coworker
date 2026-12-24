@@ -1,0 +1,225 @@
+/// How a table is printed: its paper, its margins, and the texts around it.
+namespace sheet_ods
+
+const INCH: f64 = 72.0
+const MM: f64 = 72.0 / 25.4
+/// The longest text that Excel accepts above or below a page.
+const MAX_PAGE_TEXT: u64 = 255
+const MAX_PRINT_RANGES: u64 = 200
+
+@derive(Copy)
+struct PaperSize { number: u32, short: f64, long: f64 }
+
+const PAPERS: [PaperSize; 12] = [
+    PaperSize { number: 1, short: 612.0, long: 792.0 }
+    PaperSize { number: 3, short: 792.0, long: 1224.0 }
+    PaperSize { number: 5, short: 612.0, long: 1008.0 }
+    PaperSize { number: 7, short: 522.0, long: 756.0 }
+    PaperSize { number: 8, short: 297.0 * MM, long: 420.0 * MM }
+    PaperSize { number: 9, short: 210.0 * MM, long: 297.0 * MM }
+    PaperSize { number: 11, short: 148.0 * MM, long: 210.0 * MM }
+    PaperSize { number: 12, short: 257.0 * MM, long: 364.0 * MM }
+    PaperSize { number: 13, short: 182.0 * MM, long: 257.0 * MM }
+    PaperSize { number: 20, short: 297.0, long: 684.0 }
+    PaperSize { number: 27, short: 110.0 * MM, long: 220.0 * MM }
+    PaperSize { number: 28, short: 162.0 * MM, long: 229.0 * MM }
+]
+
+/// The number of a paper from its width and height in points.
+fn paper(width: f64, height: f64) -> Option<u32> {
+    let short = std.num.min(width, height)
+    let long = std.num.max(width, height)
+    for own in PAPERS { if (own.short - short).abs() < 3.0 && (own.long - long).abs() < 3.0 { return .Some(own.number) } }
+    .None
+}
+
+/// Adds the text of one part, with the codes that Excel has for fields.
+fn push_codes(x: office_files.Xml, e: office_files.NodeId, mut out: str) {
+    let next = x.first_child(e)
+    while next is .Some(child) {
+        next = x.next(child)
+        if x.is_text(child) {
+            out.push(x.plain(child).replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("&", "&&"))
+            continue
+        }
+        if !x.is_element(child) { continue }
+        match x.local(child) {
+            "sheet-name" => out.push("&A")
+            "page-number" => out.push("&P")
+            "page-count" => out.push("&N")
+            "date" => out.push("&D")
+            "time" => out.push("&T")
+            "file-name" => out.push(if x.attr_is(child, "text:display", "full") { "&Z&F" } else { "&F" })
+            "s" => push_times(mut out, " ", std.num.min(repeats(x.attr(child, "text:c")).to_u64(), MAX_TEXT))
+            "tab" => out.push("\t")
+            "line-break" => out.push("\n")
+            _ => push_codes(x, child, mut out)
+        }
+    }
+}
+
+fn page_lines(x: office_files.Xml, e: office_files.NodeId) -> str {
+    let out = ""
+    let is_first = true
+    let next = x.first_element(e)
+    while next is .Some(line) {
+        next = x.next_element(line)
+        if x.local(line) != "p" { continue }
+        if !is_first { out.push("\n") }
+        is_first = false
+        push_codes(x, line, mut out)
+    }
+    out
+}
+
+const REGIONS: [(str, str); 3] = [("region-left", "&L"), ("region-center", "&C"), ("region-right", "&R")]
+
+/// The text above or below a page in the parts that it has.
+fn page_text(x: office_files.Xml, e: office_files.NodeId) -> str {
+    let out = ""
+    for (name, code) in REGIONS {
+        let .Some(side) = x.child(e, name) else { continue }
+        let text = page_lines(x, side)
+        if text.is_empty() { continue }
+        out.push(code)
+        out.push(text)
+    }
+    if !out.is_empty() { return out }
+    let whole = page_lines(x, e)
+    if whole.is_empty() { "" } else { "&C$whole" }
+}
+
+const PAGE_TEXTS: [str; 6] = ["header", "footer", "header-left", "footer-left", "header-first", "footer-first"]
+
+/// A text above or below pages, unless it is not shown.
+fn shown_text(x: office_files.Xml, master: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    let own = x.child(master, name)?
+    if flag(x, own, "style:display", true) { .Some(own) } else { .None }
+}
+
+/// The room that a text above or below the page takes, in points.
+fn text_room(x: office_files.Xml, layout: office_files.NodeId, name: str) -> Option<f64> {
+    let own = x.path(layout, [name.clone(), "header-footer-properties"])?
+    let height = length_of(x, own, if x.has_attr(own, "svg:height") { "svg:height" } else { "fo:min-height" }) ?? 0.0
+    .Some(height + (length_of(x, own, if name == "header-style" { "fo:margin-bottom" } else { "fo:margin-top" }) ?? 0.0))
+}
+
+/// How a table is printed.
+fn Reader.read_page(mut r: Reader, mut table: Table) {
+    let .Some(at) = r.styles.find("table", table.style) else { return }
+    let place = r.styles.list[at].place
+    let .Some(name) = r.styles.docs[place.doc].attr(place.id, "style:master-page-name") else { return }
+    let .Some(master) = r.styles.masters.get_cloned(name) else { return }
+    let is_long = false
+    read_texts(mut table.settings.page, r.styles.docs[master.doc], master.id, mut is_long)
+    if is_long { r.book.note("Texts above or below printed pages that are too long for Excel are left out.") }
+    let .Some(layout_name) = r.styles.docs[master.doc].attr(master.id, "style:page-layout-name") else { return }
+    let .Some(layout) = r.styles.layouts.get_cloned(layout_name) else { return }
+    let has_head = shown_text(r.styles.docs[master.doc], master.id, "header").is_some()
+    let has_foot = shown_text(r.styles.docs[master.doc], master.id, "footer").is_some()
+    let doc: view office_files.Xml = r.styles.docs[layout.doc]
+    let .Some(own) = doc.child(layout.id, "page-layout-properties") else { return }
+    let above: f64 = if has_head { text_room(doc, layout.id, "header-style") ?? 0.0 } else { 0.0 }
+    let below: f64 = if has_foot { text_room(doc, layout.id, "footer-style") ?? 0.0 } else { 0.0 }
+    read_layout(mut table.settings, doc, own, above, below)
+}
+
+fn read_texts(mut page: sheet_older.Page, x: office_files.Xml, master: office_files.NodeId, mut is_long: bool) {
+    for i in 0..PAGE_TEXTS.len() {
+        let .Some(own) = shown_text(x, master, PAGE_TEXTS[i]) else { continue }
+        let text = page_text(x, own)
+        if fitting(text, std.u64.MAX).1 > MAX_PAGE_TEXT {
+            is_long = true
+            continue
+        }
+        if i / 2 == 1 { page.has_even = true }
+        if i / 2 == 2 { page.has_first = true }
+        page.texts[i] = text
+    }
+    // Pages that differ in one of the two texts share the other one.
+    for i in 2..PAGE_TEXTS.len() {
+        let is_on = if i < 4 { page.has_even } else { page.has_first }
+        if is_on && shown_text(x, master, PAGE_TEXTS[i]).is_none() { page.texts[i] = page.texts[i % 2].clone() }
+    }
+}
+
+fn inches(points: Option<f64>) -> Option<f64> { if points is .Some(own) { .Some(own / INCH) } else { .None } }
+
+fn margin(x: office_files.Xml, own: office_files.NodeId, side: str) -> Option<f64> {
+    if length_of(x, own, "fo:margin-$side") is .Some(length) { .Some(length) } else { length_of(x, own, "fo:margin") }
+}
+
+fn plus(length: Option<f64>, more: f64) -> Option<f64> { if length is .Some(own) { .Some(own + more) } else { .None } }
+
+/// A number of pages, which LibreOffice wrote in a namespace of its own first.
+fn page_count(x: office_files.Xml, own: office_files.NodeId, name: str) -> Option<u64> {
+    let count = count_of(x, own, "style:$name")
+    if count.is_none() { count = count_of(x, own, "loext:$name") }
+    .Some(std.num.min(count?, 32_767))
+}
+
+/// Reads the paper and what is printed. `above` and `below` are the room that the texts take.
+fn read_layout(mut settings: sheet_older.Settings, x: office_files.Xml, own: office_files.NodeId, above: f64, below: f64) {
+    let (top, bottom) = (margin(x, own, "top"), margin(x, own, "bottom"))
+    settings.page.margins = sheet_older.Margins {
+        left: inches(margin(x, own, "left")), right: inches(margin(x, own, "right")), top: inches(plus(top, above))
+        bottom: inches(plus(bottom, below)), header: inches(top), footer: inches(bottom)
+    }
+    let setup = sheet_older.Element.new("pageSetup")
+    if length_of(x, own, "fo:page-width") is .Some(width) && length_of(x, own, "fo:page-height") is .Some(height) && paper(width, height) is .Some(number) {
+        setup.set("paperSize", "$number")
+    }
+    if x.attr(own, "style:scale-to") is .Some(text) && share(text) is .Some(part) {
+        let scale = std.num.clamp((part * 100.0).round(), 10.0, 400.0)
+        if scale != 100.0 { setup.set("scale", sheet_older.decimal(scale)) }
+    }
+    let (across, down) = (page_count(x, own, "scale-to-X") ?? 0, page_count(x, own, "scale-to-Y") ?? 0)
+    let pages = page_count(x, own, "scale-to-pages") ?? 0
+    settings.fits_page = across > 0 || down > 0 || pages > 0
+    if across > 0 || down > 0 {
+        if across != 1 { setup.set("fitToWidth", "$across") }
+        if down != 1 { setup.set("fitToHeight", "$down") }
+    } else if pages > 0 {
+        // Excel has no limit for all pages together, so the sheet is as wide as one of them.
+        setup.set("fitToHeight", "$pages")
+    }
+    let first = count_of(x, own, "style:first-page-number") ?? 0
+    if first > 0 { setup.set("firstPageNumber", "$first") }
+    if x.attr_is(own, "style:print-page-order", "ltr") { setup.set("pageOrder", "overThenDown") }
+    setup.set("orientation", if x.attr_is(own, "style:print-orientation", "landscape") { "landscape" } else { "portrait" })
+    let printed = words(attr(x, own, "style:print"))
+    if printed.contains("annotations") { setup.set("cellComments", "atEnd") }
+    if first > 0 { setup.set("useFirstPageNumber", "1") }
+    settings.page.setup = .Some(setup)
+    settings.page.prints_grid = printed.contains("grid")
+    settings.page.prints_headings = printed.contains("headers")
+    let centered = attr(x, own, "style:table-centering")
+    settings.page.is_centered_across = centered == "horizontal" || centered == "both"
+    settings.page.is_centered_down = centered == "vertical" || centered == "both"
+}
+
+/// The names that Excel has for what is printed, and for what is on every page.
+fn Reader.add_print_names(mut r: Reader, table: Table) {
+    let own = sheet_older.sheet_prefix(.None, sheet_older.SheetSpan { first: table.name.clone() })
+    let areas = r.formulas.areas(table.print_ranges)
+    let ranges = ""
+    for i in 0..std.num.min(areas.len(), MAX_PRINT_RANGES) {
+        if i > 0 { ranges.push(",") }
+        let area = areas[i]
+        ranges.push("$own!$$${sheet_model.col_name(area.left)}$$${area.top + 1}:$$${sheet_model.col_name(area.right)}$$${area.bottom + 1}")
+    }
+    if !ranges.is_empty() { r.add_print_name("_xlnm.Print_Area", table.place, ranges) }
+    let titles = ""
+    if table.header_columns is .Some(span) {
+        titles.push("$own!$$${sheet_model.col_name(span.first)}:$$${sheet_model.col_name(std.num.min(span.last, sheet_model.MAX_COLS - 1))}")
+    }
+    if table.header_rows is .Some(span) {
+        if !titles.is_empty() { titles.push(",") }
+        titles.push("$own!$$${span.first + 1}:$$${span.last + 1}")
+    }
+    if !titles.is_empty() { r.add_print_name("_xlnm.Print_Titles", table.place, titles) }
+}
+
+fn Reader.add_print_name(mut r: Reader, name: str, place: u64, formula: str) {
+    r.book.names.push(sheet_older.Element.new("definedName").with("name", name).with("localSheetId", place).with_text(formula))
+}

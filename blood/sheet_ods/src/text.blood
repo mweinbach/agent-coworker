@@ -1,0 +1,191 @@
+/// The texts of cells, notes, and shapes, with their looks and links.
+namespace sheet_ods
+
+/// The characters that a cell can hold.
+const MAX_TEXT: u64 = 32_767
+const MAX_TEXT_DEPTH: u64 = 32
+/// The longest name of a style and the longest link that texts have.
+const MAX_STYLE_NAME: u64 = 1_024
+const MAX_LINK: u64 = 8_192
+
+struct Part {
+    text: str
+    /// The name of its style.
+    style: Option<str> = .None
+    link: Option<str> = .None
+}
+
+struct Text {
+    parts: Vec<Part> = []
+    /// Whether it was longer than a cell can hold.
+    is_cut: bool = false
+    length: u64 = 0
+}
+
+/// What the text inside of an element has in common.
+struct TextLook { style: Option<str> = .None, link: Option<str> = .None }
+
+fn Text.plain(t: Text) -> str {
+    if t.parts.len() == 1 { return t.parts[0].text.clone() }
+    let out = ""
+    for i in 0..t.parts.len() { out.push(t.parts[i].text) }
+    out
+}
+
+fn Text.has_looks(t: Text) -> bool {
+    for i in 0..t.parts.len() { if t.parts[i].style.is_some() || t.parts[i].link.is_some() { return true } }
+    false
+}
+
+/// The place in a text after which there is no room for more UTF-16, and how much of that the text before it takes.
+fn fitting(text: str, room: u64) -> (u64, u64) {
+    if text.len() <= room && is_ascii(text) { return (text.len(), text.len()) }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let units: u64 = if c.len == 4 { 2 } else { 1 }
+        if used + units > room { break }
+        used += units
+        at += c.len
+    }
+    (at, used)
+}
+
+fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+fn Text.push(mut t: Text, text: str, look: TextLook) {
+    let (end, used) = fitting(text, MAX_TEXT - t.length)
+    if end < text.len() { t.is_cut = true }
+    if end == 0 { return }
+    // Nothing goes after a cut, not even where half a character is left.
+    t.length = if t.is_cut { MAX_TEXT } else { t.length + used }
+    if !t.parts.is_empty() {
+        let last = t.parts.len() - 1
+        if t.parts[last].style == look.style && t.parts[last].link == look.link {
+            t.parts[last].text.push(text[..end])
+            return
+        }
+    }
+    t.parts.push(Part { text: text[..end].clone(), style: look.style.clone(), link: look.link.clone() })
+}
+
+fn Text.ends_with_space(t: Text) -> bool {
+    if t.parts.is_empty() { return true }
+    let last: view str = t.parts[t.parts.len() - 1].text
+    last.ends_with(" ") || last.ends_with("\n")
+}
+
+fn is_layout(c: u8) -> bool { c == '\t' || c == '\r' || c == '\n' }
+
+/// The place where white space starts or ends after `at`.
+fn run_end(text: str, at: u64) -> u64 {
+    let is_space = text.byte(at) == ' ' || is_layout(text.byte(at))
+    let end = at + 1
+    while end < text.len() && (text.byte(end) == ' ' || is_layout(text.byte(end))) == is_space { end += 1 }
+    end
+}
+
+/// Whether the text is the same without the layout of the XML.
+fn is_simple(text: str) -> bool {
+    for i in 0..text.len() { if is_layout(text.byte(i)) { return false } }
+    true
+}
+
+/// A line break in the XML is only layout and reads as one space. Repeated spaces are kept: LibreOffice writes them as they
+/// are, not as `text:s`.
+fn Text.push_raw(mut t: Text, text: str, look: TextLook) {
+    if is_simple(text) {
+        t.push(text, look)
+        return
+    }
+    let at: u64 = 0
+    while at < text.len() && !t.is_cut {
+        let end = run_end(text, at)
+        let run: view str = text[at..end]
+        at = end
+        if is_simple(run) {
+            t.push(run, look)
+        } else if !t.ends_with_space() {
+            t.push(" ", look)
+        }
+    }
+}
+
+/// An attribute unless it is empty or too long.
+fn short_attr(x: office_files.Xml, id: office_files.NodeId, name: str, most: u64) -> Option<str> {
+    let value = x.attr(id, name)?
+    if value.len() > most { .None } else { .Some(value) }
+}
+
+fn Text.read_inside(mut t: Text, x: office_files.Xml, e: office_files.NodeId, look: TextLook, depth: u64) {
+    if depth > MAX_TEXT_DEPTH { return }
+    let next = x.first_child(e)
+    while next is .Some(child) {
+        next = x.next(child)
+        if t.is_cut { return }
+        if x.is_text(child) {
+            t.push_raw(x.plain(child), look)
+            continue
+        }
+        if !x.is_element(child) { continue }
+        match x.full_name(child) {
+            "text:s" => {
+                let blanks = ""
+                push_times(mut blanks, " ", std.num.min(repeats(x.attr(child, "text:c")).to_u64(), MAX_TEXT))
+                t.push(blanks, look)
+            }
+            "text:tab" => t.push("\t", look)
+            "text:line-break" => t.push("\n", look)
+            // Notes and pictures carry text that is not in the cell.
+            "office:annotation" | "text:ruby-text" | "text:note" => {}
+            "text:span" => {
+                let own = short_attr(x, child, "text:style-name", MAX_STYLE_NAME)
+                t.read_inside(x, child, TextLook { style: if own.is_some() { own } else { look.style.clone() }, link: look.link.clone() }, depth + 1)
+            }
+            "text:a" => {
+                let own = short_attr(x, child, "xlink:href", MAX_LINK)
+                let is_there = own is .Some(address) && !address.is_empty()
+                t.read_inside(x, child, TextLook { style: look.style.clone(), link: if is_there { own } else { look.link.clone() } }, depth + 1)
+            }
+            _ => { if !x.full_name(child).starts_with("draw:") { t.read_inside(x, child, look, depth + 1) } }
+        }
+    }
+}
+
+/// Reads one paragraph into a text of its own.
+fn Text.of_paragraph(x: office_files.Xml, e: office_files.NodeId) -> Text {
+    let text = Text {}
+    text.read_inside(x, e, TextLook {}, 0)
+    text
+}
+
+/// Starts the next line of a text that has one already.
+fn Text.next_line(mut t: Text) {
+    let style: Option<str> = if t.parts.is_empty() { .None } else { t.parts[t.parts.len() - 1].style.clone() }
+    t.push("\n", TextLook { style })
+}
+
+/// The paragraphs of a cell or a note, one line each, or none when it has no text at all.
+fn read_text(x: office_files.Xml, cell: office_files.NodeId) -> Option<Text> {
+    let text = Text {}
+    let is_there = false
+    let next = x.first_element(cell)
+    while next is .Some(paragraph) {
+        next = x.next_element(paragraph)
+        match x.full_name(paragraph) {
+            "text:p" | "text:h" | "text:list" => {}
+            _ => continue
+        }
+        if is_there { text.next_line() }
+        is_there = true
+        text.read_inside(x, paragraph, TextLook {}, 0)
+    }
+    if is_there { .Some(text) } else { .None }
+}
+
+/// The text of a cell or a note, or nothing at all.
+fn plain_of(x: office_files.Xml, cell: office_files.NodeId) -> str { if read_text(x, cell) is .Some(text) { text.plain() } else { "" } }

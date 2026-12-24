@@ -1,0 +1,199 @@
+/// Lengths, dates, and attributes the way OpenDocument files write them.
+namespace sheet_ods
+
+const DAY: f64 = 86_400.0
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_ascii_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// A length such as `2.54cm` in points.
+fn points(raw: str) -> Option<f64> {
+    let text = sheet_model.trim(raw)
+    let unit: u64 = 0
+    while unit < text.len() && !is_ascii_letter(text.byte(unit)) { unit += 1 }
+    if unit == text.len() { return .None }
+    let factor: f64 = match text[unit..] {
+        "pt" => 1.0
+        "in" | "inch" => 72.0
+        "cm" => 72.0 / 2.54
+        "mm" => 7.2 / 2.54
+        "pc" => 12.0
+        "px" => 0.75
+        _ => return .None
+    }
+    let length = sheet_model.parse_float(text[..unit])? * factor
+    if length.abs() < 1e8 { .Some(length) } else { .None }
+}
+
+/// `150%` as 1.5.
+fn share(raw: str) -> Option<f64> {
+    let text = sheet_model.trim(raw)
+    if !text.ends_with("%") { return .None }
+    let part = sheet_model.parse_float(text[..text.len() - 1])? / 100.0
+    if part.abs() < 1_000.0 { .Some(part) } else { .None }
+}
+
+/// How often something is repeated. One time if the file doesn't say, or says something that is no such number.
+fn repeats(value: Option<str>) -> u32 {
+    let .Some(text) = value else { return 1 }
+    let count = sheet_model.parse_count(sheet_model.trim(text)) ?? 1
+    if count == 0 || count > std.u32.MAX.to_u64() { 1 } else { count.to_u32() }
+}
+
+/// The units of a part of a duration.
+fn seconds_of(unit: u8, is_time: bool) -> Option<f64> {
+    if !is_time { return if unit == 'D' { .Some(DAY) } else { .None } }
+    match unit {
+        'H' => .Some(3600.0)
+        'M' => .Some(60.0)
+        'S' => .Some(1.0)
+        _ => .None
+    }
+}
+
+/// A duration such as `PT10H30M00S` as a part of a day.
+fn duration(text: str) -> Option<f64> {
+    let at: u64 = 0
+    let sign: f64 = 1.0
+    if text.starts_with("-") {
+        sign = -1.0
+        at = 1
+    }
+    if at == text.len() || text.byte(at) != 'P' { return .None }
+    at += 1
+    let total = 0.0
+    let number = ""
+    let is_time = false
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if is_digit(c) || c == '.' || c == ',' {
+            number.push(if c == ',' { "." } else { text[at - 1..at] })
+            continue
+        }
+        if c == 'T' && !is_time {
+            is_time = true
+            continue
+        }
+        let unit = seconds_of(c, is_time)?
+        total = total + sheet_model.parse_float(number)? * unit
+        number = ""
+    }
+    let days = sign * total / DAY
+    if days.is_finite() { .Some(days) } else { .None }
+}
+
+/// Days from the first of March of the year zero, which puts leap days at the end of a year.
+fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    // Years are at least zero here, so that rounding goes down.
+    let own = if month <= 2 { year - 1 } else { year }
+    365 * own + own / 4 - own / 100 + own / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+}
+
+/// A whole number with or without a sign.
+fn whole_of(text: str) -> Option<i64> {
+    let is_minus = text.starts_with("-")
+    let number = sheet_model.parse_count(if is_minus { text[1..] } else { text })?
+    if number > 1_000_000_000 || (is_minus && text.starts_with("-+")) { return .None }
+    .Some(if is_minus { -number.to_i64() } else { number.to_i64() })
+}
+
+/// The first place of a character from `from` on, or the end.
+fn place_of(text: str, sign: u8, from: u64) -> u64 { std.bytes.find_byte(text, from, text.len(), sign) }
+
+/// The seconds of a time such as `18:30:00.5`. What is missing is zero.
+fn time_of(text: str) -> Option<f64> {
+    let seconds = 0.0
+    let from: u64 = 0
+    for unit in [3600.0f64, 60.0, 1.0] {
+        let to = if unit == 1.0 { text.len() } else { place_of(text, ':', from) }
+        let part = text[from..to].clone()
+        if !part.is_empty() { seconds = seconds + sheet_model.parse_float(part.replace(",", "."))? * unit }
+        from = to + 1
+        if from > text.len() { break }
+    }
+    .Some(seconds)
+}
+
+/// A date with or without a time, as the number that a workbook has for it. `is_1904` says that the days count from 1904.
+fn date(raw: str, is_1904: bool) -> Option<f64> {
+    let text = sheet_model.trim(raw).to_owned()
+    let end = place_of(text, 'T', 0)
+    let first = place_of(text[..end], '-', 0)
+    if first == end { return .None }
+    let second = place_of(text[..end], '-', first + 1)
+    if second == end { return .None }
+    let year = whole_of(text[..first])?
+    let month = whole_of(text[first + 1..second])?
+    let day = whole_of(text[second + 1..end])?
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let last = text.len()
+    while last > end + 1 && text.byte(last - 1) == 'Z' { last -= 1 }
+    let seconds = if end < text.len() { time_of(text[end + 1..last])? } else { 0.0 }
+    let start = if is_1904 { day_number(1904, 1, 1) } else { day_number(1899, 12, 30) }
+    let days = day_number(year, month, day) - start
+    // Excel counts a leap day in 1900 that never was.
+    if !is_1904 && days >= 1 && days <= 60 { days -= 1 }
+    let value = days.to_f64() + seconds / DAY
+    if value >= 0.0 && value.is_finite() { .Some(value) } else { .None }
+}
+
+/// An attribute, or nothing at all when it is missing.
+fn attr(x: office_files.Xml, id: office_files.NodeId, name: str) -> str { x.attr(id, name) ?? "" }
+
+/// A true or false attribute. `usual` applies when it is missing.
+fn flag(x: office_files.Xml, id: office_files.NodeId, name: str, usual: bool) -> bool { is_on(x.attr(id, name), usual) }
+
+fn is_on(value: Option<str>, usual: bool) -> bool {
+    let .Some(text) = value else { return usual }
+    match sheet_model.trim(text) {
+        "1" | "true" | "on" => true
+        _ => false
+    }
+}
+
+/// A whole number that is not below zero.
+fn count_of(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<u64> { sheet_model.parse_count(sheet_model.trim(x.attr(id, name)?)) }
+
+/// A length in points.
+fn length_of(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<f64> { points(x.attr(id, name)?) }
+
+/// The parts of a color, such as `#1F497D`.
+fn rgb_of(text: str) -> Option<[u8; 3]> {
+    let color = sheet_parts.hex(text)?
+    .Some([color.r, color.g, color.b])
+}
+
+/// `text` without this character at its start.
+fn without_start(text: str, sign: u8) -> view str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == sign { from += 1 }
+    text[from..text.len()]
+}
+
+/// `text` without this character at both ends.
+fn without_ends(text: str, sign: u8) -> view str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == sign { from += 1 }
+    let to = text.len()
+    while to > from && text.byte(to - 1) == sign { to -= 1 }
+    text[from..to]
+}
+
+/// The words of a text.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_whitespace(c.c) {
+            if at > from { out.push(text[from..at].clone()) }
+            from = at + c.len
+        }
+        at += c.len
+    }
+    if from < text.len() { out.push(text[from..text.len()].clone()) }
+    out
+}

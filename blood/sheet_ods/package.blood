@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: []
     deps: [
+        Dep { name: "doc_odt" }
         Dep { name: "drawing" }
         Dep { name: "office_files" }
         Dep { name: "sheet_model" }

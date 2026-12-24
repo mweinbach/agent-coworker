@@ -32,7 +32,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
 | `sheet_layout` | `looks`, `html` and the folder `layout` in `sheets/` | Done |
 | `sheet_xls` | `sheets/older/xls/` | Done |
-| `sheet_edit` (with `session` and `text_file`), `sheet_ods` | The folder `edit` and what is named here in `sheets/`, and `older/ods/` | 3 |
+| `sheet_ods` | `sheets/older/ods/` | Done |
+| `sheet_edit` (with `session` and `text_file`) | The folder `edit` and what is named here in `sheets/` | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |

@@ -1,0 +1,41 @@
+namespace sheet_ods
+
+fn read_xml(xml: str) -> Option<Text> fails { office_files.Error } {
+    let x = office_files.Xml.parse(xml.clone(), .Sheet)?
+    read_text(x, x.root())
+}
+
+test "texts keep their lines, looks and links" {
+    let read = read_xml("<c><text:p>a<text:s text:c=\"2\"/>b\n  c</text:p><office:annotation><text:p>no</text:p></office:annotation><text:p><text:span text:style-name=\"T1\">d</text:span> <text:a xlink:href=\"#S.A1\">e</text:a></text:p></c>")?
+    let text = read ?? Text {}
+    assert text.plain() == "a  b c\nd e"
+    assert text.has_looks()
+    assert text.parts[1].style == .Some("T1")
+    assert text.parts[3].link == .Some("#S.A1")
+    assert !text.is_cut
+    assert read_xml("<c/>")?.is_none()
+    let empty = read_xml("<c><text:p/></c>")?
+    assert empty is .Some(own) && own.parts.is_empty()
+}
+
+test "a text ends where a cell is full" {
+    for (sign, count) in [("€", 32_767u64), ("😀", 16_383), ("a", 32_767)] {
+        let long = ""
+        push_times(mut long, sign, 40_000)
+        let read = read_xml("<c><text:p>$long</text:p><text:p>more</text:p></c>")?
+        let text = read ?? Text {}
+        assert text.is_cut
+        assert text.plain().len() == count * sign.len()
+    }
+    let blanks = read_xml("<c><text:p>a<text:s text:c=\"4000000000\"/></text:p></c>")?
+    assert blanks is .Some(own) && own.is_cut && own.plain().len() == 32_767
+}
+
+test "deep texts end somewhere" {
+    let open = ""
+    push_times(mut open, "<text:span>", 100)
+    let close = ""
+    push_times(mut close, "</text:span>", 100)
+    let read = read_xml("<c><text:p>a${open}b$close</text:p></c>")?
+    assert read is .Some(own) && own.plain() == "a"
+}

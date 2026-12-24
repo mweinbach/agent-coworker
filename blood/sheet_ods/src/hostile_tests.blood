@@ -1,0 +1,263 @@
+/// Files that somebody made to do harm: they end soon, take little memory, and never stop the app.
+namespace sheet_ods
+
+/// A file with these automatic styles, tables and other parts.
+fn made_file(automatic: str, tables: str, parts: [FilePart]) -> Vec<u8> fails { office_files.Error } {
+    let content = "<office:document-content><office:automatic-styles>$automatic</office:automatic-styles><office:body><office:spreadsheet>$tables</office:spreadsheet></office:body></office:document-content>"
+    let all: Vec<FilePart> = [FilePart { name: "content.xml", text: content }]
+    for part in parts { all.push(part.clone()) }
+    file_of(all)?
+}
+
+/// How a conversion ends: its message, or "done".
+fn file_outcome(move file: Vec<u8>) -> str {
+    let made = convert_ods(file, office_files.Progress.new()) catch { sheet_older.Error { message } => return message }
+    if made.bytes.len() > 1000 { "done" } else { "too short" }
+}
+
+fn outcome(tables: str, parts: [FilePart]) -> str fails { office_files.Error } { file_outcome(made_file("", tables, parts)?) }
+
+fn made_of(tables: str) -> sheet_older.Converted fails { office_files.Error, sheet_older.Error } {
+    convert_ods(made_file("", tables, [])?, office_files.Progress.new())?
+}
+
+/// `text` many times.
+fn times(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count { out.push_str(text) }
+    out.to_str() ?? ""
+}
+
+/// A table with these rows.
+fn table_of(name: str, rows: str) -> str { "<table:table table:name=\"$name\">$rows</table:table>" }
+
+fn row_of(cells: str) -> str { "<table:table-row>$cells</table:table-row>" }
+
+const ONE: str = "<table:table-cell office:value-type=\"float\" office:value=\"1\"/>"
+
+test "work that somebody stopped ends" {
+    let file = made_file("", table_of("A", times(row_of(ONE), 70000)), [])?
+    let progress = office_files.Progress.new()
+    progress.stop()
+    let end = ""
+    let _ = convert_ods(file, progress) catch { sheet_older.Error { message } => {
+        end = message
+        sheet_older.Converted { bytes: [], notes: [], has_macros: false }
+    } }
+    assert end == office_files.STOPPED
+}
+
+test "files that are cut off anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let whole = office_fixtures.bytes("workbook.ods")?
+        let size: u64 = 0
+        while size < whole.len() {
+            let end = file_outcome(whole[..size].to_vec())
+            assert end != "done" && end.len() > 10
+            size += 7
+        }
+    }
+}
+
+test "parts that are cut off anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let all = file_cases()?
+        for name in ["charts and shapes", "rules", "filters and names", "pages and views", "links and other files"] {
+            for case in all {
+                if case.name != name { continue }
+                let parts = file_parts(all, case)
+                for i in 0..parts.len() {
+                    let whole = parts[i].text.clone()
+                    if whole.starts_with("hex:") { continue }
+                    let size: u64 = 0
+                    while size < whole.len() {
+                        parts[i].text = whole[..whole.floor_char_boundary(size)].clone()
+                        let end = file_outcome(file_of(parts)?)
+                        assert end != "too short" && end != "" && (end != "done" || parts[i].name != "content.xml")
+                        size += 23
+                    }
+                    parts[i].text = whole
+                }
+            }
+        }
+    }
+}
+
+test "bytes that are damaged anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let package = office_files.Package.open(office_fixtures.bytes("workbook.ods")?, .Sheet)?
+        let noise = Noise { state: 5 }
+        let done: u64 = 0
+        for _ in 0..300u32 {
+            let archive = office_files.ArchiveWriter.new()
+            for name in ["content.xml", "styles.xml", "settings.xml", "meta.xml"] {
+                let content = package.read(name)?
+                for _ in 0..noise.pick(5) / 4 {
+                    let at = noise.pick(content.len())
+                    if noise.pick(9) == 0 { content.truncate(at + 1) } else { content[at] = noise.pick(256).to_u8() }
+                }
+                archive.add(name, content, false)
+            }
+            if file_outcome(archive.finish([])?) == "done" { done += 1 }
+        }
+        assert done > 50
+    }
+}
+
+test "elements inside of each other without an end are no trouble" {
+    let deep: u64 = 60000
+    // Tables in cells of tables, groups of rows, columns and shapes, texts, lists, and unknown elements.
+    for name in ["draw:g", "text:span", "text:list", "table:table-row-group", "table:table-column-group", "odd", "table:table-cell", "calcext:conditional-format"] {
+        let inside = "${times("<$name>", deep)}x${times("</$name>", deep)}"
+        for tables in [table_of("A", inside), table_of("A", row_of("<table:table-cell>$inside</table:table-cell>")), table_of("A", "<table:shapes>$inside</table:shapes>$inside")] {
+            let end = outcome(tables, [])?
+            assert end != "" && end != "too short"
+        }
+    }
+    let both = "${times("<table:table table:name=\"A\"><table:table-row><table:table-cell>", 20000)}${times("</table:table-cell></table:table-row></table:table>", 20000)}"
+    assert outcome(both, [])?.len() > 3
+    let chart = FilePart { name: "Object 1/content.xml", text: "<office:document-content>${times("<chart:chart>", deep)}${times("</chart:chart>", deep)}</office:document-content>" }
+    let frame = "<draw:frame svg:width=\"1cm\" svg:height=\"1cm\"><draw:object xlink:href=\"./Object 1\"/></draw:frame>"
+    assert outcome(table_of("A", "<table:shapes>$frame</table:shapes>${row_of(ONE)}"), [chart])? == "The XML is nested too deeply."
+}
+
+test "entities and document types do no harm" {
+    let kinds = "<!DOCTYPE a [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c SYSTEM \"file:///etc/passwd\">]>"
+    let cell = "<table:table-cell office:value-type=\"string\"><text:p>&b;&c;&#0;&#x110000;&;&amp;</text:p></table:table-cell>"
+    let content = "<office:document-content><office:body><office:spreadsheet>${table_of("A", row_of(cell))}</office:spreadsheet></office:body></office:document-content>"
+    for text in ["$kinds$content", content] {
+        let file = file_of([FilePart { name: "content.xml", text: text.clone() }])?
+        let made = convert_ods(file, office_files.Progress.new()) catch { sheet_older.Error { message } => {
+            assert message.contains("XML")
+            continue
+        } }
+        let shown = part_of(made, "xl/sharedStrings.xml")?
+        assert !shown.contains("aaaa") && !shown.contains("root:")
+    }
+}
+
+test "repeats without an end stay small" {
+    let many = "table:number-columns-repeated=\"4000000000\""
+    let rows = "table:number-rows-repeated=\"4000000000\""
+    let note = "<office:annotation><text:p>note</text:p></office:annotation>"
+    let shape = "<draw:rect svg:width=\"1cm\" svg:height=\"1cm\"/>"
+    let link = "<text:p><text:a xlink:href=\"http://a.example/\">a</text:a></text:p>"
+    let cells = [
+        "<table:table-cell $many/>", "<table:table-cell $many office:value-type=\"float\" office:value=\"1\"/>",
+        "<table:table-cell $many>$note</table:table-cell>", "<table:table-cell $many>$shape</table:table-cell>",
+        "<table:table-cell $many office:value-type=\"string\">$link</table:table-cell>",
+        "<table:table-cell $many table:number-columns-spanned=\"2\" table:number-rows-spanned=\"2\"/>",
+        "<table:table-cell $many table:content-validation-name=\"v\"/>",
+        "<table:table-cell $many table:formula=\"of:=[.A1]\" table:number-matrix-columns-spanned=\"9999999\" table:number-matrix-rows-spanned=\"9999999\" office:value-type=\"float\" office:value=\"1\"/>",
+    ]
+    let checks = "<table:content-validations><table:content-validation table:name=\"v\" table:condition=\"of:cell-content()&gt;5\"/></table:content-validations>"
+    for cell in cells {
+        // Half a million cells that are full would be right, and slow.
+        let is_full = cell.contains("float") || cell.contains("string")
+        let own = if is_full { cell.replace(many, "table:number-columns-repeated=\"3000\"").clone() } else { cell.clone() }
+        let repeated = if is_full { "table:number-rows-repeated=\"100\"" } else { rows }
+        let made = made_of("$checks${table_of("A", "<table:table-column $many/><table:table-row $repeated>$own</table:table-row>${row_of(ONE)}")}")?
+        assert made.bytes.len() < 12_000_000
+    }
+}
+
+test "styles that are based on themselves end, and a million of them are no trouble" {
+    let styles = ""
+    for i in 0..3000u32 { styles.push("<style:style style:name=\"s$i\" style:family=\"table-cell\" style:parent-style-name=\"s${(i + 1) % 3000}\"><style:text-properties fo:font-size=\"150%\"/></style:style>") }
+    let cells = ""
+    for i in 0..3000u32 { cells.push("<table:table-cell table:style-name=\"s$i\" office:value-type=\"float\" office:value=\"1\"/>") }
+    assert file_outcome(made_file(styles, table_of("A", times(row_of(cells), 10)), [])?) == "done"
+    let many = std.bytes.Bytes.new()
+    for i in 0..300000u32 { many.push_str("<style:style style:name=\"m$i\" style:family=\"table-cell\" style:parent-style-name=\"m$i\"/>") }
+    let end = file_outcome(made_file(many.to_str()?, table_of("A", row_of("<table:table-cell table:style-name=\"m7\"/>")), [])?)
+    assert end == "done"
+}
+
+test "formulas that go in without an end leave their values" {
+    let opening = times("(", 100000)
+    let formulas = [
+        "of:=${opening}1", "of:=${opening}1${times(")", 100000)}", "of:=${times("SUM(", 30000)}1${times(")", 30000)}", "of:=${times("-", 100000)}1",
+        "of:=${times("[.A1]~", 50000)}[.A1]", "of:=${times("{", 9000)}", "of:=['a''", "of:=[.A1:.B2:.C3]", "of:=['${times("''", 50000)}'.A1]",
+        "of:=\"${times("\"\"", 50000)}\"", "who:knows:=1", ":=", "=", "of:=[${times(".", 90000)}]", "of:=${times("é", 50000)}",
+        "of:=${times("['file:///${times("x", 200)}'#$$S.A1]+", 500)}1", "of:=${times("1;", 50000)}",
+    ]
+    let rows = ""
+    for formula in formulas { rows.push(row_of("<table:table-cell table:formula=\"${escaped(formula)}\" office:value-type=\"float\" office:value=\"1\"/>")) }
+    let made = made_of(table_of("A", rows))?
+    assert times_in(first_sheet(made)?, "<v>1</v>") == formulas.len()
+    assert made.notes[0].contains("could not be read")
+}
+
+test "ranges outside of the sheet are left out" {
+    let tables = """
+        <table:table table:name="A" table:print-ranges="A.A1:A.ZZZZZZ99999999 B.A1 [ ' $$'"><table:scenario table:scenario-ranges="A.A1:Q.B99999999999" table:is-active="true"/><table:table-row><table:table-cell table:number-columns-spanned="4000000000" table:number-rows-spanned="4000000000"/></table:table-row></table:table>
+        <table:database-ranges><table:database-range table:name="x" table:target-range-address="A.A1048576:A.XFE1048577" table:display-filter-buttons="true"><table:filter><table:filter-condition table:field-number="99999999999999999999" table:operator="=" table:value="1"/></table:filter></table:database-range><table:database-range table:name="y" table:target-range-address="A.XFD1048576:A.XFD1048576" table:display-filter-buttons="true"><table:filter><table:filter-condition table:field-number="16384" table:operator="=" table:value="1"/></table:filter><table:sort><table:sort-by table:field-number="4000000000"/></table:sort></table:database-range></table:database-ranges>
+        """
+    assert outcome(tables, [])? == "done"
+}
+
+test "one chart in many frames, and pictures from elsewhere" {
+    let frame = "<draw:frame svg:width=\"1cm\" svg:height=\"1cm\"><draw:object xlink:href=\"./Object 1\"/></draw:frame>"
+    let series = times("<chart:series chart:values-cell-range-address=\"local-table.A1:.XFD1048576\"/>", 200)
+    let chart = "<office:document-content><office:body><office:chart><chart:chart chart:class=\"chart:bar\"><chart:plot-area>$series</chart:plot-area><table:table><table:table-row table:number-rows-repeated=\"4000000000\"><table:table-cell table:number-columns-repeated=\"4000000000\" office:value-type=\"float\" office:value=\"1\"/></table:table-row></table:table></chart:chart></office:chart></office:body></office:document-content>"
+    let end = outcome(table_of("A", "<table:shapes>${times(frame, 2000)}</table:shapes>${row_of(ONE)}"), [FilePart { name: "Object 1/content.xml", text: chart }])?
+    assert end != "" && end != "too short"
+    let pictures = ""
+    for place in ["../secret.png", "/etc/passwd", "Pictures/../../a.png", "http://a.example/a.png", "file:///a.png", "content.xml", "", "Pictures/", ".", "./"] {
+        pictures.push("<draw:frame svg:width=\"1cm\" svg:height=\"1cm\"><draw:image xlink:href=\"$place\"/></draw:frame>")
+        pictures.push("<draw:frame svg:width=\"1cm\" svg:height=\"1cm\"><draw:object xlink:href=\"$place\"/></draw:frame>")
+    }
+    let made = made_of(table_of("A", "<table:shapes>$pictures</table:shapes>${row_of(ONE)}"))?
+    for name in office_files.Package.open(made.bytes.clone(), .Sheet)?.names() { assert !name.contains("media/") && !name.contains("chart") }
+}
+
+test "many tables, joined cells, rules and names end soon" {
+    let tables = ""
+    for i in 0..6000u32 { tables.push("<table:table table:name=\"same\"/>") }
+    assert outcome(tables, [])? != "too short"
+    let spans = times("<table:table-cell table:number-columns-spanned=\"2\" table:number-rows-spanned=\"1\"/><table:covered-table-cell/>", 100)
+    assert outcome(table_of("A", times(row_of(spans), 300)), [])? == "done"
+    let rule = "<calcext:conditional-format calcext:target-range-address=\"${times("A.A1:A.B2 ", 2000)}\"><calcext:data-bar><calcext:formatting-entry calcext:type=\"minimum\"/><calcext:formatting-entry calcext:type=\"maximum\"/></calcext:data-bar></calcext:conditional-format>"
+    let end = outcome(table_of("A", "${row_of(ONE)}<calcext:conditional-formats>${times(rule, 1000)}</calcext:conditional-formats>"), [])?
+    assert end != "" && end != "too short"
+    let names = std.bytes.Bytes.new()
+    for i in 0..50000u32 { names.push_str("<table:named-range table:name=\"n$i\" table:cell-range-address=\"A.A1\"/>") }
+    let made = made_of("${table_of("A", row_of(ONE))}<table:named-expressions>${names.to_str() ?? ""}</table:named-expressions>")?
+    // Excel takes them for cells.
+    assert made.notes.len() == 101 && made.notes[100] == "More names are left out for the same reasons."
+}
+
+test "many texts and links in one cell stay in it" {
+    let parts = times("<text:span text:style-name=\"T1\">a</text:span><text:s text:c=\"4000000000\"/><text:a xlink:href=\"http://a.example/\">b</text:a>", 20000)
+    let made = made_of(table_of("A", row_of("<table:table-cell office:value-type=\"string\"><text:p>$parts</text:p></table:table-cell>")))?
+    assert made.bytes.len() < 1_000_000
+}
+
+test "the last list of ranges is found anywhere" {
+    let list = "<list><a/></list>"
+    for size in [0u64, 1, 5, 65529, 65530, 65531, 65536, 65541, 131070, 200000] {
+        let after = times("x", size)
+        for before in ["", "<list><b/></list>", after.clone()] {
+            let x = last_part("$before$list$after", "list") ?? fail std.NotFound {}
+            assert x.find(x.root(), "a").is_some()
+        }
+        assert last_part(after, "list").is_none()
+        assert last_part("$after<list>", "list").is_none()
+    }
+}
+
+test "a file with too many cells, or too much work, ends" {
+    let tables = table_of("A", "<table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"7\" office:value-type=\"float\" office:value=\"1\"/></table:table-row>")
+    let file = made_file("", tables, [])?
+    let book = convert_package(office_files.Package.open(file.clone(), .Sheet)?, Limits { cells: 100 }, office_files.Progress.new())?
+    let made = book.finish()?
+    assert made.notes == ["The workbook is too large, so part of it was not read."]
+    let sheet = first_sheet(made)?
+    assert times_in(sheet, "<c r=") == 100 && sheet.contains("<c r=\"B15\"><v>1</v></c></row></sheetData>")
+    let end = ""
+    let _ = convert_package(office_files.Package.open(file, .Sheet)?, Limits { steps: 100 }, office_files.Progress.new()) catch { office_files.Error { message } => {
+        end = message
+        sheet_older.Book.new()
+    } }
+    assert end == TOO_MUCH
+}

@@ -1,0 +1,174 @@
+/// How the sheets are shown: their frozen panes, their zoom, and the cell that is selected.
+namespace sheet_ods
+
+const MAX_ENTRIES: u64 = 10_000
+
+/// The settings that mean something here. Others are not kept.
+const VIEW_SETTINGS: [str; 18] = [
+    "ActiveTable", "CursorPositionX", "CursorPositionY", "HasColumnRowHeaders", "HorizontalSplitMode", "HorizontalSplitPosition",
+    "PositionBottom", "PositionLeft", "PositionRight", "PositionTop", "ShowFormulas", "ShowGrid", "ShowPageBreakPreview",
+    "ShowZeroValues", "VerticalSplitMode", "VerticalSplitPosition", "ZoomType", "ZoomValue",
+]
+/// Settings that also stand among those of the whole file.
+const FILE_SETTINGS: [str; 3] = ["ShowZeroValues", "HasColumnRowHeaders", "ShowGrid"]
+/// Where the first sheet is, which is not for all others.
+const PLACE_SETTINGS: [str; 6] = ["PositionLeft", "PositionRight", "PositionTop", "PositionBottom", "CursorPositionX", "CursorPositionY"]
+
+fn is_one_of(name: str, list: [str]) -> bool {
+    for i in 0..list.len { if list[i] == name { return true } }
+    false
+}
+
+/// The settings of one sheet, by name.
+struct SheetSettings { values: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+struct Views {
+    common: SheetSettings = SheetSettings {}
+    sheets: std.BTreeMap<str, SheetSettings> = std.BTreeMap.new()
+    /// The place of the sheet that is in front.
+    active: u64 = 0
+    active_name: Option<str> = .None
+}
+
+/// What a table says about how its sheet is shown.
+@derive(Copy)
+struct SheetFrame { is_from_right: bool, is_active: bool }
+
+fn config_name(x: office_files.Xml, e: office_files.NodeId) -> str { attr(x, e, "config:name") }
+
+fn items_of(x: office_files.Xml, e: office_files.NodeId) -> SheetSettings {
+    let out = SheetSettings {}
+    let count: u64 = 0
+    let next = x.first_element(e)
+    while next is .Some(item) {
+        next = x.next_element(item)
+        if x.local(item) != "config-item" { continue }
+        count += 1
+        if count > MAX_ENTRIES { break }
+        let name = config_name(x, item)
+        if is_one_of(name, VIEW_SETTINGS) { out.values.insert(name, x.all_text(item)) }
+    }
+    out
+}
+
+fn SheetSettings.is(s: SheetSettings, name: str, value: str) -> bool { s.values.get_cloned(name) is .Some(own) && own == value }
+
+fn SheetSettings.number(s: SheetSettings, name: str) -> Option<f64> { office_files.number_of(s.values.get_cloned(name)?) }
+
+fn SheetSettings.index(s: SheetSettings, name: str, limit: u32) -> u32 { std.num.clamp(s.number(name) ?? 0.0, 0.0, (limit - 1).to_f64()).to_u32() }
+
+/// Where the sheet is split, in one direction.
+@derive(Copy)
+struct Split { mode: f64, place: f64 }
+
+fn SheetSettings.split(s: SheetSettings, mode_name: str, place_name: str) -> Split {
+    let mode = s.number(mode_name) ?? 0.0
+    Split { mode, place: if mode > 0.0 { std.num.max(s.number(place_name) ?? 0.0, 0.0) } else { 0.0 } }
+}
+
+fn SheetSettings.element(s: SheetSettings, frame: SheetFrame) -> sheet_older.Element {
+    let e = sheet_older.Element.new("sheetView")
+    if s.is("ShowFormulas", "true") { e.set("showFormulas", "1") }
+    if s.is("ShowGrid", "false") { e.set("showGridLines", "0") }
+    if s.is("HasColumnRowHeaders", "false") { e.set("showRowColHeaders", "0") }
+    if s.is("ShowZeroValues", "false") { e.set("showZeros", "0") }
+    if frame.is_from_right { e.set("rightToLeft", "1") }
+    if frame.is_active { e.set("tabSelected", "1") }
+    if s.is("ShowPageBreakPreview", "true") { e.set("view", "pageBreakPreview") }
+    let zoom = s.number("ZoomValue") ?? 100.0
+    if zoom != 100.0 {
+        let shown = sheet_older.decimal(std.num.clamp(zoom, 10.0, 400.0).round())
+        e.set("zoomScale", shown.clone())
+        e.set("zoomScaleNormal", shown)
+    }
+    let selection = sheet_older.Element.new("selection")
+    s.add_panes(mut e, mut selection)
+    let at = sheet_older.CellAt { row: s.index("CursorPositionY", sheet_model.MAX_ROWS), col: s.index("CursorPositionX", sheet_model.MAX_COLS) }
+    if at.row != 0 || at.col != 0 || !e.children.is_empty() { e.push(selection.with("activeCell", at.name()).with("sqref", at.name())) }
+    e
+}
+
+fn SheetSettings.add_panes(s: SheetSettings, mut e: sheet_older.Element, mut selection: sheet_older.Element) {
+    let left = s.index("PositionLeft", sheet_model.MAX_COLS)
+    let right = s.index("PositionRight", sheet_model.MAX_COLS)
+    let top = s.index("PositionTop", sheet_model.MAX_ROWS)
+    let bottom = s.index("PositionBottom", sheet_model.MAX_ROWS)
+    let across = s.split("HorizontalSplitMode", "HorizontalSplitPosition")
+    let down = s.split("VerticalSplitMode", "VerticalSplitPosition")
+    let is_frozen = across.mode == 2.0 || down.mode == 2.0
+    // Splits that are not frozen count in pixels.
+    let unit: f64 = if is_frozen { 1.0 } else { 15.0 }
+    let pane = sheet_older.Pane {
+        across: across.place * unit, down: down.place * unit
+        first: sheet_older.CellAt { row: bottom, col: if across.place > 0.0 { right } else { left } }
+        active: if across.place > 0.0 && down.place > 0.0 { 0 } else if across.place > 0.0 { 1 } else { 2 }, is_frozen
+    }
+    if pane.across == 0.0 && pane.down == 0.0 {
+        // Without a split the lower left pane is the only one.
+        if bottom != 0 || left != 0 { e.set("topLeftCell", sheet_model.cell_name(bottom, left)) }
+        return
+    }
+    if ((top != 0 || left != 0) && pane.down > 0.0) || left > 0 {
+        e.set("topLeftCell", sheet_model.cell_name(if pane.down > 0.0 { top } else { bottom }, left))
+    }
+    if sheet_older.pane_name(pane.active.to_u32()) is .Some(name) { selection.set("pane", name) }
+    e.push(pane.element())
+}
+
+fn Views.read(x: office_files.Xml) -> Views {
+    let out = Views {}
+    let next: Option<office_files.NodeId> = .Some(x.root())
+    while next is .Some(e) {
+        next = x.next_inside(x.root(), e)
+        if !x.is_element(e) { continue }
+        if x.local(e) == "config-item-set" && config_name(x, e).ends_with("configuration-settings") {
+            let own = items_of(x, e)
+            for key in FILE_SETTINGS {
+                if own.values.get_cloned(key) is .Some(value) && !out.common.values.contains(key) { out.common.values.insert(key.clone(), value) }
+            }
+        }
+        if x.local(e) == "config-item-map-indexed" && config_name(x, e) == "Views" && out.sheets.is_empty() { out.read_view(x, e) }
+    }
+    out
+}
+
+fn Views.read_view(mut v: Views, x: office_files.Xml, e: office_files.NodeId) {
+    let .Some(view) = x.child(e, "config-item-map-entry") else { return }
+    let own = items_of(x, view)
+    v.active_name = own.values.get_cloned("ActiveTable")
+    for name in VIEW_SETTINGS { if own.values.get_cloned(name) is .Some(value) { v.common.values.insert(name.clone(), value) } }
+    let next = x.first_element(view)
+    while next is .Some(tables) {
+        next = x.next_element(tables)
+        if x.local(tables) != "config-item-map-named" || config_name(x, tables) != "Tables" { continue }
+        let count: u64 = 0
+        let entry = x.first_element(tables)
+        while entry is .Some(table) && count < MAX_ENTRIES {
+            entry = x.next_element(table)
+            count += 1
+            v.sheets.insert(config_name(x, table), items_of(x, table))
+        }
+        return
+    }
+}
+
+/// Finds the sheet in front among the names of all sheets as the file has them.
+fn Views.find_active(mut v: Views, names: [str]) {
+    v.active = 0
+    let .Some(active) = v.active_name else { return }
+    for i in 0..names.len {
+        if names[i] == active {
+            v.active = i
+            return
+        }
+    }
+}
+
+fn Views.of(v: Views, sheet: str) -> SheetSettings {
+    let view = SheetSettings { values: v.common.values.clone() }
+    for key in PLACE_SETTINGS { let _ = view.values.remove(key) }
+    if v.sheets.get_view(sheet) is .Some(own) {
+        for name in VIEW_SETTINGS { if own.values.get_cloned(name) is .Some(value) { view.values.insert(name.clone(), value) } }
+    }
+    view
+}

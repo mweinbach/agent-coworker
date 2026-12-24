@@ -1,0 +1,211 @@
+/// Tests of [[convert_ods]] with the files of the tests in Rust. `interop_tests.blood` compares all of their parts.
+namespace sheet_ods
+
+/// The new workbook of a case in `cases.txt`.
+fn converted_case(name: str) -> sheet_older.Converted needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, office_files.Error, sheet_older.Error } {
+    let all = file_cases()?
+    for case in all { if case.name == name { return convert_ods(file_of(file_parts(all, case))?, office_files.Progress.new())? } }
+    fail std.NotFound {}
+}
+
+fn part_of(made: sheet_older.Converted, name: str) -> str fails { office_files.Error } { office_files.Package.open(made.bytes.clone(), .Sheet)?.text(name)? }
+
+fn first_sheet(made: sheet_older.Converted) -> str fails { office_files.Error } { part_of(made, "xl/worksheets/sheet1.xml")? }
+
+/// The part of a text from `start` until `end`, which are not in it.
+fn between(text: str, start: str, end: str) -> str {
+    let from = text.find(start) catch { std.NotFound { .. } => return "(no $start)" }
+    let to = text.find_from(end, from + start.len()) catch { std.NotFound { .. } => return "(no $end)" }
+    text[from + start.len()..to].clone()
+}
+
+/// How often `part` is in `text`.
+fn times_in(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "looks, values and formulas are read" {
+    provide { std.sys.Host } {
+        let made = converted_case("looks values and formulas")?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<c r=\"A1\" s=\"1\"><v>-1234.5</v></c><c r=\"B1\"><v>45352</v></c>")
+        assert sheet.contains("<f>SUM(A1:B1,'My Sheet'!C$$3)+{1,2;3,4}</f><v>7</v>")
+        assert sheet.contains("<c r=\"D1\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>")
+        // A formula that cannot be read leaves its value.
+        assert sheet.contains("<c r=\"E1\" t=\"s\"><v>0</v></c>")
+        assert part_of(made, "xl/sharedStrings.xml")?.contains("<si><t>kept</t></si><si><t xml:space=\"preserve\">a  b\nc</t></si>")
+        assert made.notes[0].starts_with("1 formula could not be read")
+        assert sheet.contains("<mergeCell ref=\"A2:B2\"/>")
+        assert sheet.contains("<col min=\"1\" max=\"2\" width=\"13.7")
+        let styles = part_of(made, "xl/styles.xml")?
+        assert styles.contains("formatCode=\"$$#,##0.00;[Red]-$$#,##0.00\"")
+        assert styles.contains("<alignment horizontal=\"center\" vertical=\"top\" textRotation=\"135\" wrapText=\"1\"/>")
+        assert styles.contains("<b/><sz val=\"12\"/><name val=\"Liberation Serif\"/>")
+    }
+}
+
+test "styles become cell styles" {
+    provide { std.sys.Host } {
+        let styles = part_of(converted_case("cell styles")?, "xl/styles.xml")?
+        assert between(styles, "<cellStyles count=\"3\">", "</cellStyles>") == "<cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/><cellStyle name=\"Good\" xfId=\"1\" builtinId=\"26\" customBuiltin=\"1\"/><cellStyle name=\"My style\" xfId=\"2\"/>"
+        // The font is the one of its style, and the fill is its own.
+        let money = "${between(styles, "<cellXfs", "</cellXfs>").split("<xf ")[2]}"
+        assert money.contains("xfId=\"2\"") && !money.contains("applyFont") && money.contains("applyFill=\"1\"") && money.contains("<protection locked=\"0\"/>")
+        assert styles.contains("<border diagonalDown=\"1\">") && styles.contains("<diagonal style=\"medium\">")
+    }
+}
+
+test "matrix formulas stay array formulas" {
+    provide { std.sys.Host } {
+        let sheet = first_sheet(converted_case("matrix formulas")?)?
+        assert sheet.contains("<c r=\"C1\"><f t=\"array\" ref=\"C1\">SUM(A1:B1*A1:B1)</f><v>18</v></c>")
+        assert sheet.contains("<c r=\"D1\"><f t=\"array\" ref=\"D1:E1\">A1:B1*2</f><v>6</v></c><c r=\"E1\"><v>6</v></c>")
+    }
+}
+
+test "a file from LibreOffice is read" {
+    provide { std.sys.Host } {
+        let file = office_fixtures.bytes("workbook.ods")?
+        assert is_ods(office_files.Package.open(file.clone(), .Sheet)?)
+        let made = convert_ods(file, office_files.Progress.new())?
+        assert made.notes.is_empty() && !made.has_macros
+        assert !is_ods(office_files.Package.open(made.bytes.clone(), .Sheet)?)
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<f>SUM(C2:C5)</f><v>99579.93</v>")
+        assert sheet.contains("<v>1234.5</v>") && sheet.contains("<v>0.25</v>") && sheet.contains("<v>46037</v>")
+        assert sheet.contains("t=\"b\"")
+    }
+}
+
+test "repeats are bounded and hidden content is left out" {
+    provide { std.sys.Host } {
+        let made = converted_case("repeats")?
+        let sheet = first_sheet(made)?
+        assert between(sheet, "<sheets>", "</sheets>").starts_with("(no")
+        assert times_in(part_of(made, "xl/workbook.xml")?, "<sheet name") == 1
+        assert sheet.contains("<dimension ref=\"A1:B1048574\"/>")
+        assert times_in(sheet, "<c r=") == 7
+        assert between(part_of(made, "xl/sharedStrings.xml")?, "<si>", "</si>") == "<t>x</t>"
+        assert made.notes == ["Some looks of many empty rows are left out."]
+    }
+}
+
+test "rows and columns keep their sizes, groups and breaks" {
+    provide { std.sys.Host } {
+        let made = converted_case("sizes and groups")?
+        let sheet = first_sheet(made)?
+        assert times_in(sheet, "<col ") == 3
+        assert sheet.contains("<col min=\"2\" max=\"3\" width=\"13.71484375\" hidden=\"1\" customWidth=\"1\" outlineLevel=\"1\"/><col min=\"4\" max=\"4\" width=\"13.71484375\" customWidth=\"1\" collapsed=\"1\"/>")
+        assert times_in(sheet, "<row ") == 3
+        assert sheet.contains("<row r=\"1\" ht=\"30\" customHeight=\"1\">") && sheet.contains("<row r=\"3\" ht=\"12.8\" outlineLevel=\"1\">")
+        assert sheet.contains("<brk id=\"3\"") && sheet.contains("defaultColWidth=\"13.7")
+        let names = part_of(made, "xl/workbook.xml")?
+        assert names.contains(">A!$$A$$1:$$B$$9</definedName>") && names.contains(">A!$$A:$$A,A!$$1:$$1</definedName>")
+    }
+}
+
+test "pages, views and protection are kept" {
+    provide { std.sys.Host } {
+        let made = converted_case("pages and views")?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<sheetView showGridLines=\"0\" zoomScale=\"120\"")
+        assert sheet.contains("<pane xSplit=\"1\" ySplit=\"2\" topLeftCell=\"B10\" activePane=\"bottomRight\" state=\"frozen\"/><selection pane=\"bottomRight\" activeCell=\"C5\"")
+        let guard = between(sheet, "<sheetProtection ", "/>")
+        assert guard.contains("sheet=\"1\"") && guard.contains("insertRows=\"0\"")
+        assert made.notes == ["The sheet \"A\" stays protected, but without its password."]
+        assert sheet.contains("<pageSetup paperSize=\"9\" fitToHeight=\"0\" orientation=\"landscape\"/>")
+        assert sheet.contains("top=\"1.5\" bottom=\"0.5\" header=\"1\"")
+        assert between(sheet, "<oddHeader>", "</oddHeader>") == "&amp;LA&amp;&amp;B &amp;A&amp;R&amp;P/&amp;N"
+        assert sheet.contains("<tabColor rgb=\"FF00FF00\"/>") && sheet.contains("<v>43890</v>")
+        let book = part_of(made, "xl/workbook.xml")?
+        assert book.contains("<workbookView activeTab=\"1\"/>") && book.contains("<sheet name=\"B\" sheetId=\"2\" state=\"hidden\"")
+        assert book.contains("iterateCount=\"50\"") && book.contains("fullPrecision=\"0\"")
+    }
+}
+
+test "rules and what people may enter are kept" {
+    provide { std.sys.Host } {
+        let made = converted_case("rules")?
+        let sheet = first_sheet(made)?
+        let first = between(sheet, "<dataValidation ", "</dataValidation>")
+        assert first.contains("type=\"whole\" errorStyle=\"warning\"") && first.contains("sqref=\"B1:C3\"") && !first.contains("allowBlank")
+        // The second cell to the right of B1, as the rule counts from A1.
+        assert first.contains("<formula1>1</formula1><formula2>C1</formula2>") && first.contains("prompt=\"one&#10;two\"")
+        assert sheet.contains("sqref=\"D1:D2\"><formula1>&quot;a,b&quot;</formula1>")
+        let kinds = ""
+        for rule in between(sheet, "<conditionalFormatting ", "<dataValidations").split("<cfRule type=\"")[1..] { kinds.push("${rule[0..rule.find("\"")?]} ") }
+        assert kinds == "cellIs containsText timePeriod colorScale dataBar iconSet "
+        assert sheet.contains("<conditionalFormatting sqref=\"B2:B9 D2:D9\"><cfRule type=\"cellIs\" dxfId=\"0\" priority=\"1\" stopIfTrue=\"1\" operator=\"greaterThan\"><formula>C2</formula>")
+        assert times_in(sheet, "<x14:dataBar ") == 1 && times_in(sheet, "<x14:sparkline>") == 1
+        assert sheet.contains("<xm:f>A!A1:E1</xm:f>")
+        assert times_in(part_of(made, "xl/styles.xml")?, "<dxf>") == 1
+        assert made.notes.is_empty()
+
+        // Files without the newer rules have them in the styles of cells.
+        let own = between(first_sheet(converted_case("rules in styles")?)?, "<conditionalFormatting ", "</conditionalFormatting>")
+        assert own.starts_with("sqref=\"B1:D1\"") && times_in(own, "<cfRule") == 2 && between(own, "<formula>", "</formula>") == "C1"
+    }
+}
+
+test "filters, tables and names are kept" {
+    provide { std.sys.Host } {
+        let made = converted_case("filters and names")?
+        let filter = between(first_sheet(made)?, "<autoFilter ", "</autoFilter>")
+        assert filter.starts_with("ref=\"A1:B2\"") && times_in(filter, "<filterColumn") == 2 && filter.contains("val=\"5\"")
+        let table = part_of(made, "xl/tables/table1.xml")?
+        assert table.contains("displayName=\"Costs\" ref=\"D1:E2\"") && table.contains("<sortCondition descending=\"1\" ref=\"E2\"/>")
+        // LibreOffice counts from the cell where a name was made, and Excel from the first one.
+        assert between(part_of(made, "xl/workbook.xml")?, "<definedNames>", "</definedNames>") == "<definedName name=\"Local\" localSheetId=\"0\">A!$$A$$1</definedName><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">A!$$A$$1:$$B$$2</definedName><definedName name=\"Plain\">A!$$A$$1:$$A$$2</definedName><definedName name=\"Data\">A!$$A$$1:$$B$$2</definedName><definedName name=\"Next\">A!B1*2</definedName>"
+        assert made.notes == ["The name \"A1\" is left out, because Excel does not allow it."]
+    }
+}
+
+test "charts, pictures, shapes and notes are kept" {
+    provide { std.sys.Host } {
+        let made = converted_case("charts and shapes")?
+        let anchors = part_of(made, "xl/drawings/drawing1.xml")?.split("<xdr:twoCellAnchor ")
+        assert anchors.len() == 5
+        let first = anchors[1].clone()
+        assert first.contains("<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row>")
+        assert first.contains("prst=\"rightArrow\"") && times_in(first, "<a:gs ") == 2 && times_in(first, "<a:prstDash") == 1
+        assert times_in(first, "<a:r>") == 2 && first.contains("<a:pPr algn=\"ctr\"/>")
+        assert times_in(anchors[2], "<xdr:sp ") == 2
+        assert times_in(part_of(made, "xl/drawings/drawing1.xml")?, "<xdr:pic>") == 1
+        let chart = part_of(made, "xl/charts/chart1.xml")?
+        assert chart.contains("<c:barDir val=\"bar\"/><c:grouping val=\"stacked\"/>") && chart.contains("<c:cat><c:strRef><c:f>A!A2:A3</c:f>")
+        assert chart.contains("<c:tx><c:strRef><c:f>A!B1</c:f>") && chart.contains("<c:val><c:numRef><c:f>A!B2:B3</c:f>")
+        assert chart.contains("<c:tx><c:v>Own</c:v></c:tx>") && times_in(chart, "<c:pt ") == 2 && times_in(chart, "<c:title>") == 2
+        // A chart of points has no lines, even when the file says how they would look.
+        let dots = part_of(converted_case("dots")?, "xl/charts/chart1.xml")?
+        assert between(dots, "<c:ser>", "</c:ser>").contains("<a:noFill/></a:ln>")
+        let note = part_of(made, "xl/comments1.xml")?
+        assert note.contains("<author>Someone</author>") && note.contains("Check </t>") && note.contains("<t>this</t>")
+        assert made.notes == ["Form controls, such as buttons and lists, are left out.", "Some pictures are left out because they are not in the file or cannot be read."]
+    }
+}
+
+test "links, texts and other files are kept" {
+    provide { std.sys.Host } {
+        let made = converted_case("links and other files")?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<hyperlink ref=\"B1\" location=\"'A very long name for a sheet of'!B2\"/>")
+        assert between(sheet, "<f>", "</f>") == "'[1]S1'!A2+'A very long name for a sheet of'!A1"
+        let text = between(part_of(made, "xl/sharedStrings.xml")?, "<si>", "</si>")
+        assert text.contains("see </t>") && text.contains("<t>here</t>") && times_in(text, "<u/>") == 1
+        assert part_of(made, "xl/externalLinks/externalLink1.xml")?.contains("<cell r=\"A2\"><v>2</v></cell>")
+        assert made.notes.len() == 1 && made.notes[0].contains("Excel does not allow its name")
+    }
+}
+
+test "a file with a password says so" {
+    let manifest = "<manifest:manifest><manifest:file-entry><manifest:encryption-data/></manifest:file-entry></manifest:manifest>"
+    assert outcome("", [FilePart { name: "META-INF/manifest.xml", text: manifest }])? == sheet_older.PASSWORD_PROTECTED
+    assert outcome("", [])? == "The workbook has no sheets."
+}
+
+test "drawn outlines keep their points" {
+    let steps = path_steps("M0 0l10,20h-5.5v1e1c1 1 2 2 3 3z", Spot { x: 0.0, y: 0.0 }) ?? ""
+    assert times_in(steps, "<a:lnTo>") == 3
+    assert steps.contains("<a:pt x=\"10\" y=\"20\"/>")
+    assert steps.ends_with("<a:pt x=\"8\" y=\"33\"/></a:cubicBezTo><a:close/>")
+    assert path_steps("M0 0 A1 1 0 0 0 1 1", Spot { x: 0.0, y: 0.0 }).is_none()
+    assert path_steps("M0 é", Spot { x: 0.0, y: 0.0 }).is_none()
+}

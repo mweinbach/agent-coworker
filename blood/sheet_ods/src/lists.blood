@@ -1,0 +1,359 @@
+/// Names, and ranges that are filtered, sorted, or used as tables.
+namespace sheet_ods
+
+const MAX_RANGES: u64 = 10_000
+const MAX_NAMES: u64 = 60_000
+/// How many names have a note of their own.
+const MAX_NAME_NOTES: u64 = 100
+const MAX_VALUES: u64 = 10_000
+const MAX_SORT_KEYS: u64 = 64
+
+/// A range that the file has a name, a filter, or an order for.
+struct NamedRange {
+    name: Option<str>
+    sheet: str
+    area: sheet_model.Area
+    has_buttons: bool
+    has_header: bool
+    source: office_files.NodeId
+}
+
+/// How much of a text is searched at a time.
+const SEARCH_STEP: u64 = 1 << 16
+
+/// The last element with a name, which is behind all tables.
+fn last_part(content: str, name: str) -> Option<office_files.Xml> {
+    let tag = "<$name>"
+    let b: [u8] = content
+    let at = b.len
+    let end = b.len
+    // Whole pieces of the text are searched from their start, which is a lot faster than each place on its own.
+    while at == b.len && end > 0 {
+        let from = if end > SEARCH_STEP { end - SEARCH_STEP } else { 0 }
+        let limit = std.num.min(end + tag.len() - 1, b.len)
+        let hit = std.bytes.find(b, from, limit, tag)
+        while hit < limit {
+            at = hit
+            hit = std.bytes.find(b, hit + 1, limit, tag)
+        }
+        end = from
+    }
+    if at == b.len { return .None }
+    let close = "</$name>"
+    let to = std.bytes.find(b, at, b.len, close)
+    if to == b.len { return .None }
+    let part = content[at..to + close.len()].clone()
+    let x = office_files.Xml.parse(part, .Sheet) catch { office_files.Error { .. } => return .None }
+    .Some(x)
+}
+
+/// What a filter compares with, with its operator as Excel numbers it.
+fn filter_test(x: office_files.Xml, e: office_files.NodeId) -> Option<sheet_older.FilterTest> {
+    let value = attr(x, e, "table:value")
+    // These characters stand for others in the filters of Excel.
+    let text = value.replace("~", "~~").replace("*", "~*").replace("?", "~?")
+    let (operator, wanted): (u8, str) = match x.attr(e, "table:operator")? {
+        "=" => (2, text)
+        "!=" => (5, text)
+        "<" => (1, value)
+        "<=" => (3, value)
+        ">" => (4, value)
+        ">=" => (6, value)
+        "empty" => (2, "")
+        "!empty" => (5, " ")
+        "contains" => (2, "*$text*")
+        "!contains" => (5, "*$text*")
+        "begins" => (2, "$text*")
+        "!begins" => (5, "$text*")
+        "ends" => (2, "*$text")
+        "!ends" => (5, "*$text")
+        _ => return .None
+    }
+    .Some(sheet_older.FilterTest { operator, value: wanted })
+}
+
+/// A condition, and whether all of them have to be true or only one.
+@derive(Copy)
+struct Condition { id: office_files.NodeId, joins: bool }
+
+/// The conditions of a filter, or none when some of them are in groups in groups.
+fn conditions_of(x: office_files.Xml, e: office_files.NodeId) -> Option<Vec<Condition>> {
+    let out: Vec<Condition> = []
+    let next = x.first_element(e)
+    while next is .Some(part) {
+        next = x.next_element(part)
+        let kind = x.local(part)
+        if kind == "filter-condition" { out.push(Condition { id: part, joins: true }) }
+        if kind != "filter-and" && kind != "filter-or" { continue }
+        let inner = x.first_element(part)
+        while inner is .Some(condition) {
+            inner = x.next_element(condition)
+            if x.local(condition) != "filter-condition" { return .None }
+            out.push(Condition { id: condition, joins: kind == "filter-and" })
+        }
+    }
+    .Some(out)
+}
+
+/// The number of the column that something is about. Numbers that no column has all become the same one.
+fn field_of(x: office_files.Xml, e: office_files.NodeId) -> u32 { std.num.min(count_of(x, e, "table:field-number") ?? 0, std.u32.MAX.to_u64()).to_u32() }
+
+/// The filters of the columns, or none when they join in a way that Excel does not have.
+fn filters_of(x: office_files.Xml, e: office_files.NodeId) -> Option<Vec<sheet_older.FilterColumn>> {
+    let conditions = conditions_of(x, e)?
+    if conditions.is_empty() { return .None }
+    let first = field_of(x, conditions[0].id)
+    let is_one_column = true
+    let all_join = true
+    for i in 0..conditions.len() {
+        if field_of(x, conditions[i].id) != first { is_one_column = false }
+        if !conditions[i].joins { all_join = false }
+    }
+    if !all_join && !is_one_column { return .None }
+    let columns: Vec<sheet_older.FilterColumn> = []
+    let known: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for i in 0..std.num.min(conditions.len(), MAX_VALUES) {
+        let index = field_of(x, conditions[i].id)
+        let filter = filter_of(x, conditions[i])?
+        if known.get_cloned(index) is .Some(at) {
+            if columns[at].filter is .Some(own) { columns[at].filter = .Some(joined(own, filter, conditions[i].joins)?) }
+            continue
+        }
+        known.insert(index, columns.len())
+        columns.push(sheet_older.FilterColumn { index, filter: .Some(filter) })
+    }
+    .Some(columns)
+}
+
+fn filter_of(x: office_files.Xml, condition: Condition) -> Option<sheet_older.Filter> {
+    let e = condition.id
+    let operator = attr(x, e, "table:operator")
+    let is_top = operator.starts_with("top ")
+    if is_top || operator.starts_with("bottom ") {
+        let count = std.num.clamp(x.number(e, "table:value")?, 1.0, 500.0).to_u16()
+        return .Some(.Top { is_top, is_percent: operator.ends_with("percent"), count })
+    }
+    let texts: Vec<str> = []
+    let count: u64 = 0
+    let next = x.first_element(e)
+    while next is .Some(item) && count < MAX_VALUES {
+        next = x.next_element(item)
+        if x.local(item) != "filter-set-item" { continue }
+        count += 1
+        if x.attr(item, "table:value") is .Some(value) { texts.push(value) }
+    }
+    if texts.is_empty() {
+        if operator != "=" { return .Some(.Tests { joins: condition.joins, tests: [filter_test(x, e)?] }) }
+        texts.push(attr(x, e, "table:value"))
+    }
+    let blanks = false
+    let shown: Vec<str> = []
+    for i in 0..texts.len() { if texts[i].is_empty() { blanks = true } else { shown.push(texts[i].clone()) } }
+    .Some(.Values { blanks, texts: shown, dates: [] })
+}
+
+/// Two filters of one column as one, or none when Excel has no such one.
+fn joined(own: sheet_older.Filter, more: sheet_older.Filter, joins: bool) -> Option<sheet_older.Filter> {
+    match (own, more) {
+        (.Tests { joins: old, tests }, .Tests { tests: others, .. }) => {
+            if tests.len() >= 2 { return .None }
+            let all = tests.clone()
+            for i in 0..others.len() { all.push(others[i].clone()) }
+            .Some(.Tests { joins: old, tests: all })
+        }
+        (.Values { blanks, texts, .. }, .Values { blanks: more_blanks, texts: others, .. }) => {
+            if joins { return .None }
+            let all = texts.clone()
+            for i in 0..others.len() { all.push(others[i].clone()) }
+            .Some(.Values { blanks: blanks || more_blanks, texts: all, dates: [] })
+        }
+        _ => .None
+    }
+}
+
+/// How the rows or columns of a range were sorted last. The names of the columns stay above.
+fn NamedRange.sorting(range: NamedRange, x: office_files.Xml) -> Option<sheet_older.Element> {
+    let sort = x.child(range.source, "sort")?
+    let area = range.area
+    if range.has_header && area.top < area.bottom { area.top += 1 }
+    let by_column = x.attr_is(range.source, "table:orientation", "column")
+    let sorting = sheet_older.Sorting { area: .Some(area), by_column, minds_case: flag(x, sort, "table:case-sensitive", false) }
+    let count: u64 = 0
+    let next = x.first_element(sort)
+    while next is .Some(key) && count < MAX_SORT_KEYS {
+        next = x.next_element(key)
+        if x.local(key) != "sort-by" { continue }
+        count += 1
+        let .Some(place) = count_of(x, key, "table:field-number") else { continue }
+        if place > (if by_column { area.bottom - area.top } else { area.right - area.left }).to_u64() { continue }
+        let own = area
+        if by_column {
+            own.top += place.to_u32()
+            own.bottom = own.top
+        } else {
+            own.left += place.to_u32()
+            own.right = own.left
+        }
+        sorting.keys.push(sheet_older.SortKey { area: own, is_descending: x.attr_is(key, "table:order", "descending") })
+    }
+    sorting.element()
+}
+
+/// Reads the ranges before the tables, which they are written behind.
+fn Reader.read_ranges(mut r: Reader, content: str) {
+    let found = last_part(content, "table:database-ranges")
+    let .Some(x) = found else { return }
+    let count: u64 = 0
+    let next = x.first_element(x.root())
+    while next is .Some(e) && count < MAX_RANGES {
+        next = x.next_element(e)
+        if x.local(e) != "database-range" { continue }
+        count += 1
+        let .Some(own) = r.formulas.area(attr(x, e, "table:target-range-address")) else { continue }
+        let name = x.attr(e, "table:name")
+        if name is .Some(text) && (text.is_empty() || text.starts_with("__Anonymous")) { name = .None }
+        r.ranges.push(NamedRange {
+            name, sheet: own.sheet.clone(), area: own.area, has_buttons: flag(x, e, "table:display-filter-buttons", false)
+            has_header: flag(x, e, "table:contains-header", true), source: e
+        })
+        let part = x.first_element(e)
+        while part is .Some(child) {
+            part = x.next_element(child)
+            if x.local(child).starts_with("database-source") { r.book.note("Data from databases stays as it is now, and cannot be fetched again.") }
+        }
+    }
+    r.database = found
+}
+
+/// The rows of a sheet that have the names of columns.
+fn Reader.head_rows(r: Reader, sheet: str) -> std.BTreeSet<u32> {
+    let out: std.BTreeSet<u32> = std.BTreeSet.new()
+    for i in 0..r.ranges.len() { if r.ranges[i].has_buttons && r.ranges[i].sheet == sheet { let _ = out.insert(r.ranges[i].area.top) } }
+    out
+}
+
+fn touches_any(area: sheet_model.Area, others: [sheet_model.Area]) -> bool {
+    for i in 0..others.len { if others[i].intersect(area).is_some() { return true } }
+    false
+}
+
+/// The columns with their names, when the cells can be a table to Excel.
+fn Reader.list_columns(mut r: Reader, range: NamedRange, table: Table, others: [sheet_model.Area]) -> Option<Vec<sheet_older.Column>> fails { office_files.Error } {
+    let .Some(name) = range.name else { return .None }
+    if !range.has_buttons || !sheet_older.is_name(name) || r.taken.contains(std.text.lower(name)) || !range.has_header || range.area.rows() < 2 { return .None }
+    r.spend(table.settings.merges.len() + others.len)?
+    if touches_any(range.area, table.settings.merges) || touches_any(range.area, others) { return .None }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<sheet_older.Column> = []
+    for col in range.area.left..range.area.right + 1 {
+        let .Some(head) = table.heads.get_cloned(sheet_older.CellAt { row: range.area.top, col }) else { return .None }
+        if head.is_empty() || !names.insert(std.text.lower(head)) { return .None }
+        out.push(sheet_older.Column { name: head })
+    }
+    .Some(out)
+}
+
+/// Adds the filter of a sheet and its tables. Other ranges only keep their name.
+fn Reader.add_lists(mut r: Reader, mut table: Table) fails { office_files.Error } {
+    let ranges = std.mem.take(mut r.ranges)
+    let database = std.mem.take(mut r.database)
+    if database is .Some(x) { r.add_ranges(ranges, x, mut table)? }
+    r.ranges = ranges
+    r.database = database
+}
+
+fn Reader.add_ranges(mut r: Reader, ranges: [NamedRange], x: office_files.Xml, mut table: Table) fails { office_files.Error } {
+    let lists: Vec<sheet_older.Table> = []
+    let areas: Vec<sheet_model.Area> = []
+    let has_filter = false
+    for i in 0..ranges.len {
+        let range: view NamedRange = ranges[i]
+        if range.sheet != table.name { continue }
+        let columns: Vec<sheet_older.FilterColumn> = []
+        if x.child(range.source, "filter") is .Some(source) {
+            if filters_of(x, source) is .Some(own) {
+                for at in 0..own.len() { if own[at].index < range.area.cols() { columns.push(own[at].clone()) } }
+            } else if range.has_buttons {
+                r.book.note("Some filters are left out because Excel has no such ones. The rows they hide stay hidden.")
+            }
+        }
+        if r.list_columns(range, table, areas)? is .Some(names) && range.name is .Some(name) {
+            let _ = r.taken.insert(std.text.lower(name))
+            areas.push(range.area)
+            lists.push(sheet_older.Table {
+                name: name.clone(), area: range.area, columns: names.clone()
+                filter: .Some(sheet_older.auto_filter(range.area, columns, .None, mut r.book.looks)), sorting: range.sorting(x)
+            })
+            continue
+        }
+        if range.has_buttons && !has_filter && !touches_any(range.area, areas) {
+            has_filter = true
+            areas.push(range.area)
+            table.sheet.add(sheet_older.auto_filter(range.area, columns, range.sorting(x), mut r.book.looks))
+            let name = sheet_older.Element.new("definedName").with("name", "_xlnm._FilterDatabase").with("localSheetId", table.place).with("hidden", "1")
+            r.book.names.push(name.with_text(fixed(table.name, range.area)))
+        }
+        if range.name is .Some(name) { r.add_name(name, .None, fixed(table.name, range.area)) }
+    }
+    r.book.add_tables(mut table.sheet, lists)
+}
+
+/// Says that a name is left out. Of thousands of them, only the first ones are told.
+fn Reader.note_name(mut r: Reader, text: str) {
+    r.name_notes += 1
+    if r.name_notes <= MAX_NAME_NOTES { r.book.note(text) } else if r.name_notes == MAX_NAME_NOTES + 1 { r.book.note("More names are left out for the same reasons.") }
+}
+
+/// Adds a name unless Excel would not take it. `place` is the number of its sheet.
+fn Reader.add_name(mut r: Reader, name: str, place: Option<u64>, formula: str) {
+    let key = std.text.lower(name)
+    if place is .Some(own) { key = "$own!$key" }
+    if r.taken.len() >= MAX_NAMES || !r.taken.insert(key) { return }
+    if !sheet_older.is_name(name) {
+        r.note_name("The name \"$name\" is left out, because Excel does not allow it.")
+        return
+    }
+    let e = sheet_older.Element.new("definedName").with("name", name)
+    if place is .Some(own) { e.set("localSheetId", "$own") }
+    r.book.names.push(e.with_text(formula))
+}
+
+/// Reads names for the whole workbook or for one sheet.
+fn Reader.read_names(mut r: Reader, x: office_files.Xml, place: Option<u64>) {
+    let count: u64 = 0
+    let next = x.first_element(x.root())
+    while next is .Some(e) && count < MAX_NAMES {
+        next = x.next_element(e)
+        count += 1
+        let .Some(name) = x.attr(e, "table:name") else { continue }
+        if x.local(e) != "named-range" && x.local(e) != "named-expression" { continue }
+        let base = sheet_older.CellAt {}
+        r.formulas.own_sheet = r.names.get_cloned(place ?? 0)
+        if x.attr(e, "table:base-cell-address") is .Some(address) && r.formulas.area(address) is .Some(own) {
+            base = sheet_older.CellAt { row: own.area.top, col: own.area.left }
+            if !own.sheet.is_empty() { r.formulas.own_sheet = .Some(own.sheet.clone()) }
+        }
+        let formula = r.name_formula(x, e)
+        r.formulas.own_sheet = .None
+        if formula is .Some(own) {
+            // Names count from the first cell of a sheet.
+            r.add_name(name, place, moved(own, base, sheet_older.CellAt {}))
+        } else {
+            r.note_name("The name \"$name\" is left out, because it could not be read.")
+        }
+    }
+}
+
+fn Reader.name_formula(mut r: Reader, x: office_files.Xml, e: office_files.NodeId) -> Option<str> {
+    if x.local(e) == "named-range" { return r.formulas.ranges(x.attr(e, "table:cell-range-address")?) }
+    let text = x.attr(e, "table:expression")?
+    let own: view str = sheet_model.trim(text)
+    if own.contains(":=") || own.starts_with("=") { return r.formulas.formula(own) }
+    r.formulas.expression(own[(if own.starts_with("of:") { 3u64 } else { 0 })..own.len()])
+}
+
+/// A range with its sheet that never moves.
+fn fixed(sheet: str, area: sheet_model.Area) -> str {
+    let (left, right) = (sheet_model.col_name(area.left), sheet_model.col_name(area.right))
+    "${sheet_formulas.quote_sheet(sheet)}!$$$left$$${area.top + 1}:$$$right$$${area.bottom + 1}"
+}

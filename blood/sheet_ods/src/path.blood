@@ -1,0 +1,97 @@
+/// The outlines of drawn lines and areas.
+namespace sheet_ods
+
+/// Points that one outline may have.
+const MAX_POINTS: u64 = 20_000
+
+/// An outline while it is written.
+struct Outline {
+    /// The corner that the file counts from.
+    origin: Spot
+    at: Spot = Spot {}
+    start: Spot = Spot {}
+    out: str = ""
+}
+
+fn is_path_space(c: u8) -> bool { c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' }
+
+/// The end of the number that starts at `from`.
+fn number_end(text: str, from: u64) -> u64 {
+    let end = from + 1
+    while end < text.len() {
+        let c = text.byte(end)
+        let before = text.byte(end - 1)
+        if !is_digit(c) && c != '.' && c != 'e' && c != 'E' && !((c == '-' || c == '+') && (before == 'e' || before == 'E')) { break }
+        end += 1
+    }
+    end
+}
+
+/// The steps of a path, in the words of a drawing in a workbook. None when it has some that these do not have.
+fn path_steps(raw: str, origin: Spot) -> Option<str> {
+    let outline = Outline { origin }
+    let numbers: Vec<f64> = []
+    let step: u8 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        while at < raw.len() && is_path_space(raw.byte(at)) { at += 1 }
+        if at == raw.len() || is_ascii_letter(raw.byte(at)) {
+            if step != 0 { outline.push(step, numbers)? }
+            numbers.clear()
+            if at == raw.len() { break }
+            step = raw.byte(at)
+            at += 1
+            continue
+        }
+        // A character of several bytes is no number.
+        if raw.byte(at) >= 0x80 { return .None }
+        let end = number_end(raw, at)
+        let number = sheet_model.parse_float(raw[at..end])?
+        count += 1
+        if number.abs() >= 1e9 || count > MAX_POINTS { return .None }
+        numbers.push(number)
+        at = end
+    }
+    if outline.out.is_empty() { .None } else { .Some(outline.out) }
+}
+
+fn Outline.push(mut o: Outline, step: u8, numbers: [f64]) -> Option<()> {
+    let is_relative = step >= 'a'
+    let kind = if is_relative { step - 32 } else { step }
+    let (size, tag): (u64, str) = match kind {
+        'M' | 'L' => (2, "lnTo")
+        'H' | 'V' => (1, "lnTo")
+        'C' => (6, "cubicBezTo")
+        'Q' => (4, "quadBezTo")
+        'Z' => {
+            o.out.push("<a:close/>")
+            o.at = o.start
+            return .Some(())
+        }
+        _ => return .None
+    }
+    if numbers.len == 0 || numbers.len % size != 0 { return .None }
+    for i in 0..numbers.len / size {
+        let own: view str = if kind == 'M' && i == 0 { "moveTo" } else { tag }
+        let from = if is_relative { o.at } else { Spot {} }
+        let first = i * size
+        o.out.push("<a:$own>")
+        if kind == 'H' {
+            o.point(Spot { x: from.x + numbers[first], y: o.at.y })
+        } else if kind == 'V' {
+            o.point(Spot { x: o.at.x, y: from.y + numbers[first] })
+        } else {
+            for pair in 0..size / 2 { o.point(Spot { x: from.x + numbers[first + pair * 2], y: from.y + numbers[first + pair * 2 + 1] }) }
+        }
+        o.out.push("</a:$own>")
+        if own == "moveTo" { o.start = o.at }
+    }
+    .Some(())
+}
+
+/// Adds a point, from where the next step goes on.
+fn Outline.point(mut o: Outline, at: Spot) {
+    o.out.push("<a:pt x=\"${whole(at.x - o.origin.x)}\" y=\"${whole(at.y - o.origin.y)}\"/>")
+    o.at = at
+}

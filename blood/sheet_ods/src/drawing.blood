@@ -1,0 +1,563 @@
+/// Pictures, shapes, text boxes, and charts that lie over the cells.
+namespace sheet_ods
+
+/// Shapes that one workbook may have.
+const MAX_SHAPES: u64 = 50_000
+const MAX_SHAPE_DEPTH: u64 = 16
+/// Paragraphs in one shape.
+const MAX_PARAGRAPHS: u64 = 5_000
+const INCH_EMU: f64 = 914_400.0
+const CHART_NAMESPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+const NO_FILL: str = "<a:noFill/>"
+
+/// The pictures that are in the new workbook already, by their place in the file.
+struct Media {
+    known: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    /// Folders of charts that were read already.
+    charts: std.BTreeSet<str> = std.BTreeSet.new()
+    shapes: u64 = 0
+}
+
+/// Text that an attribute or an element can have.
+fn escaped(text: str) -> str { office_files.escape(text, .Sheet) }
+
+/// A number without what is behind its point.
+fn whole(value: f64) -> str { sheet_older.decimal(value.round_ties_even()) }
+
+/// The corners of a rectangle on the sheet, in English Metric Units.
+@derive(Copy)
+struct Bounds { left: f64, top: f64, right: f64, bottom: f64 }
+
+/// Where a shape is, in English Metric Units, and how it is turned.
+@derive(Copy)
+struct Frame {
+    left: f64 = 0.0
+    top: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Degrees clockwise.
+    turn: f64 = 0.0
+    is_flipped_across: bool = false
+    is_flipped_down: bool = false
+}
+
+fn emu_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> Option<f64> { .Some(length_of(x, e, name)? * sheet_older.POINT) }
+
+fn is_line(kind: str) -> bool { kind == "line" || kind == "connector" || kind == "measure" }
+
+/// `origin` is the corner that the shape counts from.
+fn Frame.read(x: office_files.Xml, e: office_files.NodeId, origin: Spot) -> Frame {
+    let out = Frame {
+        left: emu_of(x, e, "svg:x") ?? 0.0, top: emu_of(x, e, "svg:y") ?? 0.0
+        width: std.num.max(emu_of(x, e, "svg:width") ?? 0.0, 0.0), height: std.num.max(emu_of(x, e, "svg:height") ?? 0.0, 0.0)
+    }
+    if is_line(x.local(e)) {
+        let (x1, y1) = (emu_of(x, e, "svg:x1") ?? 0.0, emu_of(x, e, "svg:y1") ?? 0.0)
+        let (x2, y2) = (emu_of(x, e, "svg:x2") ?? 0.0, emu_of(x, e, "svg:y2") ?? 0.0)
+        out = Frame {
+            left: std.num.min(x1, x2), top: std.num.min(y1, y2), width: (x2 - x1).abs(), height: (y2 - y1).abs()
+            is_flipped_across: x2 < x1, is_flipped_down: y2 < y1
+        }
+    }
+    if x.attr(e, "draw:transform") is .Some(raw) {
+        // The turn is around the upper left corner here, and around the middle in Excel.
+        let own = doc_odt.transform(raw)
+        let (across, down) = (out.width / 2.0, out.height / 2.0)
+        let (sin, cos) = (own.turn.sin(), own.turn.cos())
+        out.left = own.x.to_f64() + across * cos + down * sin - across
+        out.top = own.y.to_f64() + down * cos - across * sin - down
+        out.turn = (0.0 - own.turn * (180.0 / std.f64.PI)).rem_euclid(360.0)
+    }
+    out.left += origin.x
+    out.top += origin.y
+    out
+}
+
+/// The start of the place of a shape. What a group adds to it comes before its end.
+fn Frame.placed(f: Frame) -> str {
+    let out = "<a:xfrm"
+    let turn = whole((f.turn * 60_000.0).round())
+    if turn != "0" && turn != "-0" { out.push(" rot=\"$turn\"") }
+    if f.is_flipped_across { out.push(" flipH=\"1\"") }
+    if f.is_flipped_down { out.push(" flipV=\"1\"") }
+    out.push("><a:off x=\"${whole(f.left)}\" y=\"${whole(f.top)}\"/><a:ext cx=\"${whole(f.width)}\" cy=\"${whole(f.height)}\"/>")
+    out
+}
+
+/// The area that the shape takes on the sheet. Excel keeps the one of a shape on its side as it was before it was turned by a
+/// quarter.
+fn Frame.area(f: Frame) -> Bounds {
+    let is_on_side = (f.turn >= 45.0 && f.turn < 135.0) || (f.turn >= 225.0 && f.turn < 315.0)
+    let (left, top, width, height) = (f.left, f.top, f.width, f.height)
+    if is_on_side {
+        left += (f.width - f.height) / 2.0
+        top += (f.height - f.width) / 2.0
+        width = f.height
+        height = f.width
+    }
+    Bounds { left: std.num.max(left, 0.0), top: std.num.max(top, 0.0), right: left + width, bottom: top + height }
+}
+
+fn hex_of(color: [u8; 3]) -> str { sheet_older.rgb_text(color) }
+
+fn solid(color: [u8; 3], opacity: f64) -> str {
+    let alpha = if opacity < 1.0 { "<a:alpha val=\"${whole(std.num.max(opacity, 0.0) * 100_000.0)}\"/>" } else { "" }
+    "<a:solidFill><a:srgbClr val=\"${hex_of(color)}\">$alpha</a:srgbClr></a:solidFill>"
+}
+
+/// What fills a shape. Nothing when the file does not say.
+fn fill_xml(props: Props, styles: Styles) -> Option<str> {
+    let opacity = props.part("draw:opacity") ?? 1.0
+    let kind = props.get("draw:fill")?
+    if kind == "none" { return .Some(NO_FILL.clone()) }
+    if kind != "gradient" { return .Some(solid(props.color("draw:fill-color")?, opacity)) }
+    if styles.gradients.get_cloned(props.text("draw:fill-gradient-name")) is .Some(own) { return own.element() }
+    .Some(solid(props.color("draw:fill-color")?, opacity))
+}
+
+fn Gradient.element(g: Gradient) -> Option<str> {
+    let (first, last) = (hex_of(g.start?), hex_of(g.end?))
+    let way = "<a:lin ang=\"${whole((90.0 - g.angle).rem_euclid(360.0) * 60_000.0)}\" scaled=\"0\"/>"
+    if g.is_round {
+        way = r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#
+        let inner = last
+        last = first
+        first = inner
+    }
+    let out = r#"<a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:srgbClr val=""#
+    out.push(first)
+    out.push(r#""/></a:gs><a:gs pos="100000"><a:srgbClr val=""#)
+    out.push(last)
+    out.push(r#""/></a:gs></a:gsLst>"#)
+    out.push(way)
+    out.push("</a:gradFill>")
+    .Some(out)
+}
+
+/// The line around a shape. `usual` says whether there is one when the file does not say.
+fn line_xml(props: Props, usual: bool) -> str {
+    let stroke = if props.has("draw:stroke") { props.text("draw:stroke") } else if usual { "solid" } else { "none" }
+    if stroke == "none" { return "<a:ln><a:noFill/></a:ln>" }
+    let width = std.num.clamp((props.length("svg:stroke-width") ?? 0.0) * sheet_older.POINT, 6_350.0, 20_116_800.0)
+    let out = "<a:ln w=\"${whole(width)}\">${solid(props.color("svg:stroke-color") ?? [0, 0, 0], props.part("svg:stroke-opacity") ?? 1.0)}"
+    if stroke == "dash" { out.push("<a:prstDash val=\"dash\"/>") }
+    if !props.text("draw:marker-start").is_empty() { out.push("<a:headEnd type=\"triangle\"/>") }
+    if !props.text("draw:marker-end").is_empty() { out.push("<a:tailEnd type=\"triangle\"/>") }
+    out.push("</a:ln>")
+    out
+}
+
+fn preset(name: str) -> str { "<a:prstGeom prst=\"$name\"><a:avLst/></a:prstGeom>" }
+
+/// What the parts of one drawing share while it is written.
+struct Canvas { links: sheet_older.Connections = sheet_older.Connections.new(), count: u64 = 0 }
+
+fn Canvas.name(mut c: Canvas, x: office_files.Xml, e: office_files.NodeId, usual: str) -> str {
+    c.count += 1
+    let name = attr(x, e, "draw:name")
+    if name.is_empty() { name = "$usual ${c.count}" }
+    let out = "<xdr:cNvPr id=\"${c.count + 1}\" name=\"${escaped(name)}\""
+    push_words(x, e, "svg:desc", "descr", mut out)
+    push_words(x, e, "svg:title", "title", mut out)
+    out.push("/>")
+    out
+}
+
+/// Adds the text of an element as an attribute.
+fn push_words(x: office_files.Xml, e: office_files.NodeId, tag: str, attribute: str, mut out: str) {
+    let next = x.first_element(e)
+    while next is .Some(child) {
+        next = x.next_element(child)
+        if x.full_name(child) != tag { continue }
+        let text = x.all_text(child)
+        if !text.is_empty() { out.push(" $attribute=\"${escaped(text).replace("\n", "&#10;")}\"") }
+        return
+    }
+}
+
+/// Keeps a shape for later, when the sizes of all rows are known. Whether it did.
+fn Reader.keep_shape(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, cell: Option<sheet_older.CellAt>, mut table: Table) -> bool {
+    if r.media.shapes >= MAX_SHAPES {
+        r.book.note("Only the first $MAX_SHAPES shapes are kept.")
+        return false
+    }
+    r.media.shapes += 1
+    let has_end = x.has_attr(e, "table:end-cell-address")
+    table.shapes.push(KeptShape { place: Place { doc: table.docs.len(), id: e }, cell, moves: if cell.is_none() { .Nothing } else if has_end { .Both } else { .Place } })
+    true
+}
+
+fn Reader.write_shapes(mut r: Reader, mut table: Table, progress: office_files.Progress) fails { office_files.Error } {
+    let canvas = Canvas {}
+    let out = ""
+    for i in 0..table.shapes.len() {
+        r.tell(progress)?
+        let kept = table.shapes[i]
+        let origin = if kept.cell is .Some(at) { table.grid.origin(at) } else { Spot {} }
+        let inner = ""
+        let .Some(frame) = r.shape(table.docs[kept.place.doc], ShapeAt { id: kept.place.id, origin }, mut canvas, mut inner)? else { continue }
+        let area = frame.area()
+        let moves = match kept.moves {
+            .Nothing => "absolute"
+            .Both => "twoCell"
+            .Place => "oneCell"
+        }
+        out.push("<xdr:twoCellAnchor editAs=\"$moves\">")
+        out.push(table.grid.corner(area.left, area.top).to_xml("from"))
+        out.push(table.grid.corner(area.right, area.bottom).to_xml("to"))
+        out.push(inner)
+        out.push("<xdr:clientData/></xdr:twoCellAnchor>")
+        r.check_room(out)?
+    }
+    if !out.is_empty() {
+        r.room -= std.num.min(out.len(), r.room)
+        r.book.add_shapes(mut table.sheet, out, canvas.links) catch { sheet_older.Error { message } => fail failed(message) }
+    }
+    let notes: Vec<sheet_older.Note> = []
+    for own in std.mem.take(mut table.notes) {
+        let note = own.note.clone()
+        if own.size is .Some(size) { note.place = .Some(note_place(table.grid, note.at, size)) }
+        notes.push(note)
+    }
+    r.book.add_notes(mut table.sheet, notes, .Needed)
+}
+
+/// Fails when the texts that belong to sheets become too long.
+fn Reader.check_room(r: Reader, text: str) fails { office_files.Error } { if text.len() > r.room { fail failed(TOO_LARGE) } }
+
+/// The box of a note is next to its cell and as large as the file says.
+fn note_place(grid: Grid, at: sheet_older.CellAt, size: Size) -> [u32; 8] {
+    let own = grid.origin(sheet_older.CellAt { row: at.row, col: at.col + 1 })
+    let left = own.x + 12.0 * sheet_older.POINT
+    let top = std.num.max(own.y - 8.0 * sheet_older.POINT, 0.0)
+    let from = grid.corner(left, top).pixels()
+    let to = grid.corner(left + size.width * sheet_older.POINT, top + size.height * sheet_older.POINT).pixels()
+    [from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]]
+}
+
+/// A shape, the corner that it counts from, and how many groups are around it.
+@derive(Copy)
+struct ShapeAt { id: office_files.NodeId, origin: Spot, depth: u64 = 0 }
+
+/// Writes a shape and what is in it. None when nothing of it is kept.
+fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Canvas, mut out: str) -> Option<Frame> fails { office_files.Error } {
+    r.spend(1)?
+    if at.depth > MAX_SHAPE_DEPTH { return .None }
+    let e = at.id
+    let kind = x.local(e).clone()
+    match kind {
+        // A shape that is a link.
+        "a" => {
+            let .Some(inner) = x.first_element(e) else { return .None }
+            return r.shape(x, ShapeAt { id: inner, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut out)?
+        }
+        "g" => return r.shape_group(x, at, mut canvas, mut out)?
+        "control" => {
+            r.book.note("Form controls, such as buttons and lists, are left out.")
+            return .None
+        }
+        "glue-point" | "page-thumbnail" | "layer-set" => return .None
+        _ => {}
+    }
+    let frame = Frame.read(x, e, at.origin)
+    let inside = e
+    let is_frame = kind == "frame"
+    if x.child(e, "text-box") is .Some(box) {
+        inside = box
+    } else if is_frame {
+        return r.framed(x, e, frame, mut canvas, mut out)?
+    }
+    let props = r.graphic(x, e)
+    if frame.width == 0.0 && is_frame { frame.width = emu_of(x, e, "fo:min-width") ?? 2.0 * INCH_EMU }
+    if frame.height == 0.0 && is_frame { frame.height = emu_of(x, inside, "fo:min-height") ?? INCH_EMU / 2.0 }
+    let geometry = r.geometry(x, e, mut frame)
+    let surface = if is_line(kind) || kind == "polyline" { "" } else { fill_xml(props, r.styles) ?? NO_FILL }
+    let text = r.shape_text(x, inside, props)?
+    out.push("<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>")
+    out.push(canvas.name(x, e, if is_frame { "TextBox" } else { "Shape" }))
+    out.push(if is_frame { "<xdr:cNvSpPr txBox=\"1\"/></xdr:nvSpPr><xdr:spPr>" } else { "<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>" })
+    out.push(frame.placed())
+    out.push("</a:xfrm>")
+    out.push(geometry)
+    out.push(surface)
+    out.push(line_xml(props, !is_frame))
+    out.push("</xdr:spPr>")
+    out.push(text)
+    out.push("</xdr:sp>")
+    .Some(frame)
+}
+
+/// The outline of a shape. Some can be flipped by it.
+fn Reader.geometry(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, mut frame: Frame) -> str {
+    match x.local(e) {
+        "path" | "polygon" | "polyline" => outline(x, e)
+        "ellipse" | "circle" => preset("ellipse")
+        "rect" => preset(if x.has_attr(e, "draw:corner-radius") { "roundRect" } else { "rect" })
+        "line" | "connector" | "measure" => preset("line")
+        "custom-shape" => {
+            let kind = ""
+            if x.child(e, "enhanced-geometry") is .Some(own) {
+                if flag(x, own, "draw:mirror-horizontal", false) { frame.is_flipped_across = !frame.is_flipped_across }
+                if flag(x, own, "draw:mirror-vertical", false) { frame.is_flipped_down = !frame.is_flipped_down }
+                kind = attr(x, own, "draw:type")
+            }
+            let name = doc_odt.preset_of(kind)
+            let is_plain = kind == "rectangle" || kind.is_empty() || kind == "ooxml-rect" || kind == "mso-spt202" || kind == "mso-spt1"
+            if name == "rect" && !is_plain { r.book.note("Some shapes with an outline of their own are rectangles now.") }
+            preset(name)
+        }
+        _ => preset("rect")
+    }
+}
+
+fn Reader.graphic(mut r: Reader, x: office_files.Xml, e: office_files.NodeId) -> Props {
+    r.styles.props("graphic", attr(x, e, if x.has_attr(e, "draw:style-name") { "draw:style-name" } else { "presentation:style-name" }))
+}
+
+fn Reader.shape_group(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Canvas, mut out: str) -> Option<Frame> fails { office_files.Error } {
+    let name = canvas.name(x, at.id, "Group")
+    let inner = ""
+    let area: Option<Bounds> = .None
+    let next = x.first_element(at.id)
+    while next is .Some(part) {
+        next = x.next_element(part)
+        if !x.full_name(part).starts_with("draw:") && !x.full_name(part).starts_with("dr3d:") { continue }
+        let .Some(frame) = r.shape(x, ShapeAt { id: part, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut inner)? else { continue }
+        let own = frame.area()
+        if area is .Some(all) {
+            own = Bounds {
+                left: std.num.min(all.left, own.left), top: std.num.min(all.top, own.top), right: std.num.max(all.right, own.right)
+                bottom: std.num.max(all.bottom, own.bottom)
+            }
+        }
+        area = .Some(own)
+        r.check_room(inner)?
+    }
+    let .Some(all) = area else { return .None }
+    let frame = Frame { left: all.left, top: all.top, width: all.right - all.left, height: all.bottom - all.top }
+    out.push("<xdr:grpSp><xdr:nvGrpSpPr>")
+    out.push(name)
+    out.push("<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>")
+    out.push(frame.placed())
+    out.push("<a:chOff x=\"${whole(frame.left)}\" y=\"${whole(frame.top)}\"/><a:chExt cx=\"${whole(frame.width)}\" cy=\"${whole(frame.height)}\"/></a:xfrm></xdr:grpSpPr>")
+    out.push(inner)
+    out.push("</xdr:grpSp>")
+    .Some(frame)
+}
+
+/// A frame with a chart, a picture, or something of another program in it.
+fn Reader.framed(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, frame: Frame, mut canvas: Canvas, mut out: str) -> Option<Frame> fails { office_files.Error } {
+    let object = x.child(e, "object")
+    if object.is_none() { object = x.child(e, "object-ole") }
+    if object is .Some(own) {
+        if r.chart(x.attr(own, "xlink:href"))? is .Some(chart) {
+            let part = r.book.part_name("xl/charts/chart", "xml")
+            r.book.add_part(part, sheet_older.CHART_TYPE, chart)
+            r.room -= std.num.min(chart.len(), r.room)
+            let link = canvas.links.add("chart", part)
+            out.push("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>")
+            out.push(canvas.name(x, e, "Chart"))
+            out.push("<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"${whole(frame.left)}\" y=\"${whole(frame.top)}\"/>")
+            out.push("<a:ext cx=\"${whole(frame.width)}\" cy=\"${whole(frame.height)}\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"$CHART_NAMESPACE\">")
+            out.push("<c:chart xmlns:c=\"$CHART_NAMESPACE\" r:id=\"$link\"/></a:graphicData></a:graphic></xdr:graphicFrame>")
+            return .Some(frame)
+        }
+        r.book.note("Things from other programs are pictures now, and cannot be opened.")
+    } else if x.child(e, "plugin").is_some() {
+        r.book.note("Sounds and videos are pictures now.")
+    }
+    let .Some(part) = r.first_picture(x, e)? else {
+        r.book.note("Some pictures are left out because they are not in the file or cannot be read.")
+        return .None
+    }
+    let link = canvas.links.add("image", part)
+    let props = r.graphic(x, e)
+    out.push("<xdr:pic><xdr:nvPicPr>")
+    out.push(canvas.name(x, e, "Picture"))
+    out.push("<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed=\"$link\">")
+    if props.part("draw:image-opacity") is .Some(opacity) && opacity < 1.0 { out.push("<a:alphaModFix amt=\"${whole(std.num.max(opacity, 0.0) * 100_000.0)}\"/>") }
+    out.push("</a:blip>")
+    let cut = doc_odt.crop(.Some(props.text("fo:clip")), sheet_model.to_i64_sat(frame.width), sheet_model.to_i64_sat(frame.height))
+    if cut != (doc_odt.Crop {}) { out.push("<a:srcRect l=\"${cut.left}\" t=\"${cut.top}\" r=\"${cut.right}\" b=\"${cut.bottom}\"/>") }
+    out.push("<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>")
+    out.push(frame.placed())
+    out.push("</a:xfrm>")
+    out.push(preset("rect"))
+    out.push(line_xml(props, false))
+    out.push("</xdr:spPr></xdr:pic>")
+    .Some(frame)
+}
+
+/// The first picture of a frame that can be read. Others show the same in another format.
+fn Reader.first_picture(mut r: Reader, x: office_files.Xml, e: office_files.NodeId) -> Option<str> fails { office_files.Error } {
+    let count: u64 = 0
+    let next = x.first_element(e)
+    while next is .Some(image) && count < 4 {
+        next = x.next_element(image)
+        if x.local(image) != "image" { continue }
+        count += 1
+        if x.attr(image, "xlink:href") is .Some(address) && r.picture(address)? is .Some(part) { return .Some(part) }
+    }
+    .None
+}
+
+/// `text` without `./` at its start.
+fn without_dots(text: str) -> view str {
+    let from: u64 = 0
+    while text[from..text.len()].starts_with("./") { from += 2 }
+    text[from..text.len()]
+}
+
+const PICTURE_TYPES: [(str, str); 9] = [
+    ("image/png", "png"), ("image/jpeg", "jpeg"), ("image/gif", "gif"), ("image/bmp", "bmp"), ("image/tiff", "tiff"),
+    ("image/x-emf", "emf"), ("image/emf", "emf"), ("image/x-wmf", "wmf"), ("image/wmf", "wmf"),
+]
+
+/// The part of the new workbook with a picture of the file. Pictures from elsewhere are never fetched.
+fn Reader.picture(mut r: Reader, raw: str) -> Option<str> fails { office_files.Error } {
+    let address = without_dots(raw).to_owned()
+    if r.media.known.get_cloned(address) is .Some(known) { return known }
+    // Names count with their case, so that no part is read twice.
+    if !r.package.has(address) || r.package.spelled(address) != address { return .None }
+    let bytes = r.package.read(address)?
+    let part: Option<str> = .None
+    let kind = office_files.media_type_of(bytes, address)
+    for (own, extension) in PICTURE_TYPES {
+        if own != kind || bytes.is_empty() { continue }
+        let name = r.book.part_name("xl/media/image", extension)
+        r.book.add_part(name, kind, bytes)
+        part = .Some(name)
+    }
+    r.media.known.insert(address, part.clone())
+    part
+}
+
+/// The chart in an object, or none when it is something else.
+fn Reader.chart(mut r: Reader, address: Option<str>) -> Option<str> fails { office_files.Error } {
+    let .Some(raw) = address else { return .None }
+    let own: view str = without_dots(raw)
+    let end = own.len()
+    while end > 0 && own.byte(end - 1) == '/' { end -= 1 }
+    let folder = own[..end].clone()
+    let part = "$folder/content.xml"
+    if !r.package.has(part) || r.package.spelled(part) != part { return .None }
+    let text = r.package.text(part)?
+    // A chart that many frames show is written for each of them.
+    if !r.media.charts.insert(folder.clone()) { r.spend(text.len())? }
+    let x = office_files.Xml.parse(text, .Sheet)?
+    let .Some(root) = x.path(x.root(), ["body", "chart", "chart"]) else { return .None }
+    let styles = Styles {}
+    if r.package.has("$folder/styles.xml") { styles.read(r.package.read_xml("$folder/styles.xml")?) }
+    styles.read(x)
+    r.build_chart(x, root, styles)?
+}
+
+/// A paragraph of a shape, and how deep it is in lists.
+@derive(Copy)
+struct Paragraph { id: office_files.NodeId, level: u64 }
+
+fn collect_paragraphs(x: office_files.Xml, e: office_files.NodeId, level: u64, mut out: Vec<Paragraph>) {
+    if level > MAX_SHAPE_DEPTH { return }
+    let next = x.first_element(e)
+    while next is .Some(child) {
+        next = x.next_element(child)
+        if out.len() >= MAX_PARAGRAPHS { return }
+        match x.full_name(child) {
+            "text:p" | "text:h" => out.push(Paragraph { id: child, level })
+            "text:list" => {
+                let item = x.first_element(child)
+                while item is .Some(own) {
+                    item = x.next_element(own)
+                    collect_paragraphs(x, own, level + 1, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn padding(props: Props, side: str, usual: f64) -> str { whole((props.length("fo:padding-$side") ?? usual) * sheet_older.POINT) }
+
+/// The texts of a shape, or nothing when it has none.
+fn Reader.shape_text(mut r: Reader, x: office_files.Xml, e: office_files.NodeId, props: Props) -> str fails { office_files.Error } {
+    let paragraphs: Vec<Paragraph> = []
+    collect_paragraphs(x, e, 0, mut paragraphs)
+    if paragraphs.is_empty() { return "" }
+    let place = props.text("draw:textarea-vertical-align")
+    let anchor = if place == "middle" { "ctr" } else if place == "bottom" { "b" } else { "t" }
+    let wrap = if props.is("fo:wrap-option", "no-wrap") { "none" } else { "square" }
+    let out = "<xdr:txBody><a:bodyPr vertOverflow=\"clip\" wrap=\"$wrap\" lIns=\"${padding(props, "left", 7.2)}\" tIns=\"${padding(props, "top", 3.6)}\""
+    out.push(" rIns=\"${padding(props, "right", 7.2)}\" bIns=\"${padding(props, "bottom", 3.6)}\" anchor=\"$anchor\"/><a:lstStyle/>")
+    let side = props.text("draw:textarea-horizontal-align")
+    let usual = if side == "center" { "ctr" } else if side == "right" { "r" } else { "l" }
+    for i in 0..paragraphs.len() {
+        let paragraph = paragraphs[i]
+        let own = props.with(r.styles.props("paragraph", attr(x, paragraph.id, "text:style-name")))
+        let align = match own.text("fo:text-align") {
+            "center" => "ctr"
+            "end" | "right" => "r"
+            "justify" => "just"
+            "start" | "left" => "l"
+            _ => usual
+        }
+        out.push("<a:p><a:pPr algn=\"$align\"")
+        if paragraph.level > 0 {
+            out.push(" marL=\"${228_600 * std.num.min(paragraph.level, 9)}\" indent=\"-228600\"><a:buChar char=\"•\"/></a:pPr>")
+        } else {
+            out.push("/>")
+        }
+        r.push_runs(Text.of_paragraph(x, paragraph.id), own, mut out)?
+        out.push("</a:p>")
+        r.check_room(out)?
+    }
+    out.push("</xdr:txBody>")
+    out
+}
+
+/// Adds the parts of a paragraph with their looks.
+fn Reader.push_runs(mut r: Reader, text: Text, base: Props, mut out: str) fails { office_files.Error } {
+    r.spend(text.parts.len())?
+    let plain = sheet_older.run_look("a:rPr", font_of(base, r.styles), [])
+    for i in 0..text.parts.len() {
+        let look = plain.clone()
+        if text.parts[i].style is .Some(style) { look = sheet_older.run_look("a:rPr", font_of(base.with(r.styles.props("text", style)), r.styles), []) }
+        let lines = text.parts[i].text.split("\n")
+        for at in 0..lines.len() {
+            if at > 0 { out.push("<a:br/>") }
+            if !lines[at].is_empty() { out.push("<a:r>$look<a:t>${escaped(lines[at])}</a:t></a:r>") }
+        }
+    }
+}
+
+/// The outline of a drawn line or area, or a rectangle when it is not understood.
+fn outline(x: office_files.Xml, e: office_files.NodeId) -> str {
+    let view: Vec<f64> = []
+    for part in list_parts(attr(x, e, "svg:viewBox")) { if sheet_model.parse_float(part) is .Some(number) && number.abs() < 1e9 { view.push(number) } }
+    if view.len() != 4 || !(view[2] > 0.0 || view[3] > 0.0) { return preset("rect") }
+    let raw = attr(x, e, "svg:d")
+    if !x.has_attr(e, "svg:d") {
+        let .Some(points) = x.attr(e, "draw:points") else { return preset("rect") }
+        raw = "M$points${if x.local(e) == "polygon" { "Z" } else { "" }}"
+    }
+    let .Some(inner) = path_steps(raw, Spot { x: view[0], y: view[1] }) else { return preset("rect") }
+    let out = r#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w=""#
+    out.push(whole(std.num.max(view[2], 1.0)))
+    out.push("\" h=\"")
+    out.push(whole(std.num.max(view[3], 1.0)))
+    out.push("\">")
+    out.push(inner)
+    out.push("</a:path></a:pathLst></a:custGeom>")
+    out
+}
+
+/// The parts of a list with commas or spaces between.
+fn list_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for at in 0..text.len() + 1 {
+        if at < text.len() && text.byte(at) != ' ' && text.byte(at) != ',' { continue }
+        if at > from { out.push(text[from..at].clone()) }
+        from = at + 1
+    }
+    out
+}

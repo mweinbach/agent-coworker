@@ -1,0 +1,31 @@
+namespace sheet_ods
+
+test "places are found among the cells" {
+    let point = sheet_older.POINT
+    let grid = Grid {}
+    grid.add_columns(2, .Some(50.0))
+    grid.add_columns(1, .Some(0.0))
+    grid.add_columns(1, .Some(100.0))
+    grid.add_rows(10, .Some(10.0))
+    let place = grid.origin(sheet_older.CellAt { row: 3, col: 1 })
+    assert place.x == 50.0 * point
+    assert place.y == 30.0 * point
+    assert grid.origin(sheet_older.CellAt { row: 0, col: 4 }).x == 200.0 * point
+    let corner = grid.corner(150.0 * point, 25.0 * point)
+    assert corner.col == 3
+    assert corner.row == 2
+    assert corner.dx == 50.0 * point
+    assert corner.dy == 5.0 * point
+    // Behind the columns that the file has.
+    let far = grid.corner(200.0 * point + USUAL_WIDTH * 1.5, 1e18)
+    assert far.col == 5
+    assert far.row == sheet_model.MAX_ROWS.to_u64() - 1
+    let empty = Grid {}
+    assert empty.corner(0.0, 0.0).col == 0
+    // Rows whose height is no use, and places that are none.
+    let odd = Grid {}
+    odd.add_rows(3, .Some(-5.0))
+    odd.add_rows(1, .Some(1e7))
+    assert odd.corner(-1.0, -1.0).row == 3
+    assert odd.corner(1e300, 1e300).row < sheet_model.MAX_ROWS.to_u64()
+}

@@ -1,0 +1,768 @@
+/// Charts, written as Excel has them.
+namespace sheet_ods
+
+const MAX_SERIES: u64 = 1_000
+const MAX_DATA_POINTS: u64 = 4_000
+/// Values that a chart can have in itself.
+const MAX_CHART_VALUES: u64 = 100_000
+/// The table that a chart has in itself.
+const OWN_TABLE: str = "local-table"
+
+const CHART_HEAD: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:date1904 val="0"/><c:roundedCorners val="0"/>"#
+
+@derive(Copy, Eq)
+enum ChartKind { Bar, Line, Area, Pie, Ring, Scatter, Bubble, Radar, FilledRadar, Stock }
+
+fn chart_kind(class: str) -> Option<ChartKind> {
+    let from: u64 = 0
+    for i in 0..class.len() { if class.byte(i) == ':' { from = i + 1 } }
+    match class[from..class.len()] {
+        "bar" | "gantt" => .Some(.Bar)
+        "line" => .Some(.Line)
+        "area" => .Some(.Area)
+        "circle" => .Some(.Pie)
+        "ring" => .Some(.Ring)
+        "scatter" => .Some(.Scatter)
+        "bubble" => .Some(.Bubble)
+        "radar" => .Some(.Radar)
+        "filled-radar" => .Some(.FilledRadar)
+        "stock" => .Some(.Stock)
+        _ => .None
+    }
+}
+
+fn ChartKind.tag(k: ChartKind) -> str {
+    match k {
+        .Bar => "barChart"
+        .Line => "lineChart"
+        .Area => "areaChart"
+        .Pie => "pieChart"
+        .Ring => "doughnutChart"
+        .Scatter => "scatterChart"
+        .Bubble => "bubbleChart"
+        .Radar | .FilledRadar => "radarChart"
+        .Stock => "stockChart"
+    }
+}
+
+fn ChartKind.has_axes(k: ChartKind) -> bool { k != .Pie && k != .Ring }
+
+/// Whether both axes have numbers.
+fn ChartKind.is_plotted(k: ChartKind) -> bool { k == .Scatter || k == .Bubble }
+
+fn ChartKind.is_line(k: ChartKind) -> bool { k == .Line || k == .Scatter || k == .Radar || k == .Stock }
+
+/// Whether the kind goes together with others in one chart.
+fn ChartKind.is_mixed(k: ChartKind) -> bool { k == .Bar || k == .Line || k == .Area }
+
+@derive(Copy)
+struct Series { index: u64, id: office_files.NodeId }
+
+/// Series of one kind that have the same axes.
+struct SeriesGroup { kind: ChartKind, is_secondary: bool, series: Vec<Series> }
+
+struct Chart {
+    x: view office_files.Xml
+    styles: Styles
+    /// The plot in the file, and what the values are named by.
+    area: office_files.NodeId
+    categories: Option<str> = .None
+    /// The cells of the table that the chart has in itself.
+    own: std.BTreeMap<sheet_older.CellAt, str> = std.BTreeMap.new()
+    /// How the whole plot looks and is put together.
+    plot: Props = Props {}
+    /// Text without a look of its own.
+    base: Props = Props {}
+    out: str
+}
+
+/// Writes the chart, or nothing when it is of a kind that is not known.
+fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.NodeId, move styles: Styles) -> Option<str> fails { office_files.Error } {
+    let .Some(kind) = chart_kind(attr(x, root, "chart:class")) else { return .None }
+    let .Some(area) = x.child(root, "plot-area") else { return .None }
+    let c = Chart { x, styles, area, out: CHART_HEAD.clone() }
+    c.base = c.props(root)
+    c.plot = c.props(area)
+    c.own = own_values(x, root)
+    c.categories = categories_of(x, area)
+    if c.plot.is("chart:three-dimensional", "true") { r.book.note("Charts with depth are flat now.") }
+    c.add_titles(root)
+    c.out.push("<c:plotArea><c:layout/>")
+    let groups = series_groups(x, area, kind)
+    for i in 0..groups.len() {
+        c.group(mut r, groups[i])?
+        if c.out.len() > office_files.MAX_XML_PART { break }
+    }
+    if c.out.len() > office_files.MAX_XML_PART {
+        r.book.note("A chart is left out, because it is too large for a workbook.")
+        return .None
+    }
+    if kind.has_axes() { for is_secondary in [false, true] { if has_axes_for(groups, is_secondary) { c.axes(kind, is_secondary) } } }
+    if x.child(area, "wall") is .Some(wall) {
+        let look = c.props(wall)
+        c.out.push("<c:spPr>${c.fill(look)}${line_xml(look, false)}</c:spPr>")
+    }
+    c.out.push("</c:plotArea>")
+    if x.child(root, "legend") is .Some(legend) { c.add_legend(legend) }
+    let gaps = match c.plot.text("chart:treat-empty-cells") {
+        "use-zero" => "zero"
+        "ignore" => "span"
+        _ => "gap"
+    }
+    c.value("plotVisOnly", if c.plot.is("chart:include-hidden-cells", "true") { "0" } else { "1" })
+    c.value("dispBlanksAs", gaps)
+    c.out.push("</c:chart><c:spPr>${c.fill(c.base)}${line_xml(c.base, false)}</c:spPr></c:chartSpace>")
+    // Styles that build on themselves count as work.
+    r.styles.work += c.styles.work
+    r.spend(0)?
+    .Some(c.out)
+}
+
+/// The series of a chart by their kind and their axes.
+fn series_groups(x: office_files.Xml, area: office_files.NodeId, kind: ChartKind) -> Vec<SeriesGroup> {
+    let groups: Vec<SeriesGroup> = []
+    let index: u64 = 0
+    let next = x.first_element(area)
+    while next is .Some(id) && index < MAX_SERIES {
+        next = x.next_element(id)
+        if x.local(id) != "series" { continue }
+        // Only some kinds go together in one chart.
+        let own = chart_kind(attr(x, id, "chart:class")) ?? kind
+        if !own.is_mixed() || !kind.is_mixed() { own = kind }
+        let is_secondary = attr(x, id, "chart:attached-axis").starts_with("secondary")
+        let at: u64 = 0
+        while at < groups.len() && (groups[at].kind != own || groups[at].is_secondary != is_secondary) { at += 1 }
+        if at == groups.len() { groups.push(SeriesGroup { kind: own, is_secondary, series: [] }) }
+        groups[at].series.push(Series { index, id })
+        index += 1
+    }
+    groups
+}
+
+fn has_axes_for(groups: [SeriesGroup], is_secondary: bool) -> bool {
+    for i in 0..groups.len { if groups[i].is_secondary == is_secondary { return true } }
+    false
+}
+
+/// The cells with the names of the values, which the first axis that has some says.
+fn categories_of(x: office_files.Xml, area: office_files.NodeId) -> Option<str> {
+    let next = x.first_element(area)
+    while next is .Some(axis) {
+        next = x.next_element(axis)
+        if x.local(axis) != "axis" { continue }
+        if x.child(axis, "categories") is .Some(own) && x.attr(own, "table:cell-range-address") is .Some(address) { return .Some(address) }
+    }
+    .None
+}
+
+/// The paragraphs of an element, one line each.
+fn texts_of(x: office_files.Xml, e: office_files.NodeId) -> str {
+    let out = ""
+    let is_first = true
+    let next = x.first_element(e)
+    while next is .Some(line) {
+        next = x.next_element(line)
+        if x.local(line) != "p" { continue }
+        if !is_first { out.push("\n") }
+        is_first = false
+        out.push(x.all_text(line))
+    }
+    out
+}
+
+/// The values that a chart has in itself when it shows no cells.
+fn own_values(x: office_files.Xml, root: office_files.NodeId) -> std.BTreeMap<sheet_older.CellAt, str> {
+    let out: std.BTreeMap<sheet_older.CellAt, str> = std.BTreeMap.new()
+    let next = x.first_element(root)
+    while next is .Some(table) {
+        next = x.next_element(table)
+        if x.local(table) != "table" || !x.attr_is(table, "table:name", OWN_TABLE) { continue }
+        let row: u32 = 0
+        let part = x.first_element(table)
+        while part is .Some(own) {
+            part = x.next_element(own)
+            match x.local(own) {
+                "table-row" => add_values(x, own, mut row, mut out)
+                "table-header-rows" | "table-rows" => {
+                    let inner = x.first_element(own)
+                    while inner is .Some(cells) {
+                        inner = x.next_element(cells)
+                        if x.local(cells) == "table-row" { add_values(x, cells, mut row, mut out) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        break
+    }
+    out
+}
+
+/// Adds the values of a row, which can stand for several.
+fn add_values(x: office_files.Xml, cells: office_files.NodeId, mut row: u32, mut out: std.BTreeMap<sheet_older.CellAt, str>) {
+    let col: u32 = 0
+    let next = x.first_element(cells)
+    while next is .Some(cell) {
+        next = x.next_element(cell)
+        if out.len() >= MAX_CHART_VALUES || row >= sheet_model.MAX_ROWS { return }
+        if x.local(cell) != "table-cell" || col >= sheet_model.MAX_COLS { continue }
+        let value = x.attr(cell, "office:value") ?? texts_of(x, cell)
+        if !value.is_empty() { out.insert(sheet_older.CellAt { row, col }, value) }
+        col += std.num.min(repeats(x.attr(cell, "table:number-columns-repeated")), sheet_model.MAX_COLS)
+    }
+    row += std.num.min(repeats(x.attr(cells, "table:number-rows-repeated")), MAX_CHART_VALUES.to_u32())
+}
+
+/// How far a text is turned, or nothing when it is not. Excel counts clockwise, and up to a quarter either way.
+fn turn_of(angle: Option<f64>) -> str {
+    let .Some(turn) = angle else { return "" }
+    if turn == 0.0 { return "" }
+    let own = if turn > 180.0 { 360.0 - turn } else { 0.0 - turn }
+    " rot=\"${whole(std.num.clamp(own, -90.0, 90.0) * 60_000.0)}\" vert=\"horz\""
+}
+
+fn Chart.props(mut c: Chart, e: office_files.NodeId) -> Props { c.styles.props("chart", attr(c.x, e, "chart:style-name")) }
+
+fn Chart.fill(c: Chart, look: Props) -> str { fill_xml(look, c.styles) ?? NO_FILL }
+
+fn Chart.value(mut c: Chart, name: str, value: str) { c.out.push("<c:$name val=\"$value\"/>") }
+
+fn Chart.number(mut c: Chart, name: str, value: f64) { c.value(name, sheet_older.decimal(value)) }
+
+fn Chart.switch(mut c: Chart, name: str, is_on: bool) { c.value(name, if is_on { "1" } else { "0" }) }
+
+/// How a text looks. `usual` is its size when the file does not say.
+fn Chart.run(c: Chart, tag: str, look: Props, usual: f64) -> str {
+    let font = font_of(look, c.styles)
+    font.size = look.length("fo:font-size") ?? usual
+    sheet_older.run_look(tag, font, [])
+}
+
+/// How the text of a part looks, for a part that Excel fills in itself.
+fn Chart.add_text_look(mut c: Chart, look: Props, usual: f64, angle: Option<f64>) {
+    let run = c.run("a:defRPr", look, usual).replace(" lang=\"en-US\"", "")
+    c.out.push("<c:txPr><a:bodyPr${turn_of(angle)}/><a:lstStyle/><a:p><a:pPr>$run</a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>")
+}
+
+fn Chart.add_title(mut c: Chart, words: str, look: Props, usual: f64) {
+    let run = c.run("a:rPr", look, usual)
+    c.out.push("<c:title><c:tx><c:rich><a:bodyPr${turn_of(look.number("style:rotation-angle"))}/><a:lstStyle/>")
+    for line in words.split("\n") { c.out.push("<a:p><a:r>$run<a:t>${escaped(line)}</a:t></a:r></a:p>") }
+    c.out.push("</c:rich></c:tx><c:overlay val=\"0\"/></c:title>")
+}
+
+/// Excel has one title, so the second one is its next line.
+fn Chart.add_titles(mut c: Chart, root: office_files.NodeId) {
+    c.out.push("<c:chart>")
+    let words = ""
+    if c.x.child(root, "title") is .Some(title) {
+        words = texts_of(c.x, title)
+        if !words.is_empty() {
+            if c.x.child(root, "subtitle") is .Some(under) {
+                let more = texts_of(c.x, under)
+                if !more.is_empty() { words.push("\n$more") }
+            }
+            let look = c.base.with(c.props(title))
+            c.add_title(words, look, 13.0)
+        }
+    }
+    c.switch("autoTitleDeleted", words.is_empty())
+}
+
+fn Chart.add_legend(mut c: Chart, legend: office_files.NodeId) {
+    let place = match attr(c.x, legend, "chart:legend-position") {
+        "top" => "t"
+        "bottom" => "b"
+        "start" => "l"
+        "top-end" => "tr"
+        _ => "r"
+    }
+    c.out.push("<c:legend>")
+    c.value("legendPos", place)
+    c.switch("overlay", flag(c.x, legend, "loext:overlay", false))
+    let look = c.base.with(c.props(legend))
+    c.add_text_look(look, 10.0, .None)
+    c.out.push("</c:legend>")
+}
+
+/// What the values of a reference are.
+@derive(Copy, Eq)
+enum DataKind { Numbers, Texts }
+
+/// Cells as a chart refers to them, or the values themselves when only the chart has them.
+fn Chart.data(c: Chart, mut r: Reader, address: Option<str>, kind: DataKind) -> Option<str> fails { office_files.Error } {
+    let .Some(raw) = address else { return .None }
+    let tag = if kind == .Numbers { "num" } else { "str" }
+    if !raw.starts_with(OWN_TABLE) {
+        let .Some(cells) = r.formulas.ranges(raw) else { return .None }
+        if cells.contains(",") { cells = "($cells)" }
+        return .Some("<c:${tag}Ref><c:f>${escaped(cells)}</c:f></c:${tag}Ref>")
+    }
+    let own = raw[OWN_TABLE.len()..raw.len()].clone()
+    own = own.replace("$$", "").replace(".", "").replace(OWN_TABLE, "")
+    let .Some(area) = sheet_model.Area.parse(own) else { return .None }
+    if area.cells() > MAX_CHART_VALUES { return .None }
+    r.spend(area.cells() * 10)?
+    let points = ""
+    let count: u64 = 0
+    for row in area.top..area.bottom + 1 {
+        for col in area.left..area.right + 1 {
+            if c.own.get_view(sheet_older.CellAt { row, col }) is .Some(value) {
+                let shown = value.clone()
+                if kind == .Numbers { shown = if office_files.number_of(value) is .Some(number) { sheet_older.number_text(number) } else { "" } }
+                if !shown.is_empty() { points.push("<c:pt idx=\"$count\"><c:v>${escaped(shown)}</c:v></c:pt>") }
+            }
+            count += 1
+        }
+    }
+    let code = if kind == .Numbers { "<c:formatCode>General</c:formatCode>" } else { "" }
+    .Some("<c:${tag}Lit>$code<c:ptCount val=\"$count\"/>$points</c:${tag}Lit>")
+}
+
+/// The first axis in a direction.
+fn Chart.find_axis(c: Chart, dimension: str, is_secondary: bool) -> Option<office_files.NodeId> {
+    let next = c.x.first_element(c.area)
+    while next is .Some(axis) {
+        next = c.x.next_element(axis)
+        if c.x.local(axis) == "axis" && c.x.attr_is(axis, "chart:dimension", dimension)
+            && attr(c.x, axis, "chart:name").starts_with("secondary") == is_secondary { return .Some(axis) }
+    }
+    .None
+}
+
+/// The cells that say where the values of a series are.
+fn Chart.domains(c: Chart, series: office_files.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let next = c.x.first_element(series)
+    while next is .Some(domain) {
+        next = c.x.next_element(domain)
+        if c.x.local(domain) == "domain" && c.x.attr(domain, "table:cell-range-address") is .Some(address) { out.push(address) }
+    }
+    out
+}
+
+/// What comes before the series: how they stand together.
+fn Chart.start_group(mut c: Chart, kind: ChartKind) {
+    let usual = if kind == .Bar { "clustered" } else { "standard" }
+    let grouping = if c.plot.is("chart:percentage", "true") { "percentStacked" } else if c.plot.is("chart:stacked", "true") { "stacked" } else { usual }
+    c.out.push("<c:${kind.tag()}>")
+    match kind {
+        .Bar => {
+            c.value("barDir", if c.plot.is("chart:vertical", "true") { "bar" } else { "col" })
+            c.value("grouping", grouping)
+        }
+        .Line | .Area => c.value("grouping", grouping)
+        .Scatter => c.value("scatterStyle", "lineMarker")
+        .Radar => c.value("radarStyle", "marker")
+        .FilledRadar => c.value("radarStyle", "filled")
+        _ => {}
+    }
+    if kind != .Stock { c.switch("varyColors", !kind.has_axes()) }
+}
+
+fn Chart.group(mut c: Chart, mut r: Reader, group: SeriesGroup) fails { office_files.Error } {
+    let kind = group.kind
+    c.start_group(kind)
+    let series = group.series.clone()
+    if kind == .Stock && series.len() >= 3 {
+        // The lowest value comes before the highest one here, and after it in Excel.
+        let first = std.num.min(series.len(), 4) - 3
+        let low = series[first]
+        series[first] = series[first + 1]
+        series[first + 1] = low
+        series.truncate(4)
+    }
+    let shared: Vec<str> = []
+    for i in 0..series.len() {
+        shared = c.domains(series[i].id)
+        if !shared.is_empty() { break }
+    }
+    for i in 0..series.len() {
+        c.series(mut r, kind, Series { index: if kind == .Stock { i } else { series[i].index }, id: series[i].id }, shared)?
+        r.styles.work += c.styles.work
+        c.styles.work = 0
+        r.spend(1)?
+        if c.out.len() > office_files.MAX_XML_PART { return }
+    }
+    c.end_group(group)
+}
+
+/// What comes after the series.
+fn Chart.end_group(mut c: Chart, group: SeriesGroup) {
+    let kind = group.kind
+    let own = Props {}
+    if c.find_axis("y", group.is_secondary) is .Some(axis) { own = c.props(axis) }
+    match kind {
+        .Bar => {
+            let is_stacked = c.plot.is("chart:percentage", "true") || c.plot.is("chart:stacked", "true")
+            let gap = own.number("chart:gap-width") ?? c.plot.number("chart:gap-width") ?? 100.0
+            let overlap = own.number("chart:overlap") ?? c.plot.number("chart:overlap") ?? (if is_stacked { 100.0 } else { 0.0 })
+            c.number("gapWidth", std.num.clamp(gap, 0.0, 500.0).round())
+            c.number("overlap", std.num.clamp(overlap, -100.0, 100.0).round())
+        }
+        .Line => c.value("marker", "1")
+        .Pie | .Ring => {
+            // Slices start at three o'clock and go left, unless the file says otherwise.
+            let start = c.plot.number("chart:angle-offset") ?? 90.0
+            c.number("firstSliceAng", (90.0 - start).rem_euclid(360.0).round())
+            if kind == .Ring { c.value("holeSize", "50") }
+        }
+        .Bubble => c.value("bubbleScale", "100")
+        .Stock => {
+            c.out.push("<c:hiLowLines/>")
+            if group.series.len() >= 4 { c.out.push("<c:upDownBars><c:gapWidth val=\"150\"/><c:upBars/><c:downBars/></c:upDownBars>") }
+        }
+        _ => {}
+    }
+    if kind.has_axes() {
+        let first = first_axis(group.is_secondary)
+        c.value("axId", "$first")
+        c.value("axId", "${first + 1}")
+    }
+    c.out.push("</c:${kind.tag()}>")
+}
+
+/// The number of the axis across. The one that goes up has the next one.
+fn first_axis(is_secondary: bool) -> u64 { if is_secondary { 111_111_113 } else { 111_111_111 } }
+
+fn Chart.series(mut c: Chart, mut r: Reader, kind: ChartKind, series: Series, shared: [str]) fails { office_files.Error } {
+    let e = series.id
+    let look = c.plot.with(c.props(e))
+    c.out.push("<c:ser>")
+    c.value("idx", "${series.index}")
+    c.value("order", "${series.index}")
+    if c.data(mut r, c.x.attr(e, "chart:label-cell-address"), .Texts)? is .Some(name) { c.add_name(name) }
+    c.add_surface(kind, look)
+    if kind == .Bar { c.value("invertIfNegative", "0") }
+    if kind.is_line() { c.add_marker(kind, look) }
+    c.add_points(kind, e, look)
+    c.add_labels(kind, look)
+    if kind.has_axes() && kind != .Radar && kind != .FilledRadar && kind != .Stock { c.add_trends(mut r, kind, e)? }
+    let values = c.x.attr(e, "chart:values-cell-range-address")
+    if kind.is_plotted() {
+        let domains = c.domains(e)
+        if domains.is_empty() { domains = shared.to_vec() }
+        let first = domains.get_cloned(0)
+        // The size of a bubble is its value, and its height comes before its place across.
+        let is_bubble = kind == .Bubble
+        c.add_data("xVal", c.data(mut r, if is_bubble { domains.get_cloned(1) } else { first.clone() }, .Numbers)?)
+        c.add_data("yVal", c.data(mut r, if is_bubble { first } else { values.clone() }, .Numbers)?)
+        if is_bubble { c.add_data("bubbleSize", c.data(mut r, values, .Numbers)?) }
+    } else {
+        c.add_data("cat", c.data(mut r, c.categories, .Texts)?)
+        c.add_data("val", c.data(mut r, values, .Numbers)?)
+    }
+    if kind == .Line || kind == .Scatter { c.switch("smooth", look.text("chart:interpolation").contains("spline")) }
+    c.out.push("</c:ser>")
+}
+
+fn Chart.add_data(mut c: Chart, tag: str, data: Option<str>) { if data is .Some(own) { c.out.push("<c:$tag>$own</c:$tag>") } }
+
+/// The name of a series is one text, which a chart can only have without a place.
+fn Chart.add_name(mut c: Chart, name: str) {
+    if !name.starts_with("<c:strLit>") {
+        c.out.push("<c:tx>$name</c:tx>")
+        return
+    }
+    let from = std.bytes.find(name, 0, name.len(), "<c:v>")
+    if from == name.len() { return }
+    let to = std.bytes.find(name, from, name.len(), "</c:v>")
+    c.out.push("<c:tx>${name[from..to]}</c:v></c:tx>")
+}
+
+/// The points that look other than their series.
+fn Chart.add_points(mut c: Chart, kind: ChartKind, e: office_files.NodeId, look: Props) {
+    let place: u64 = 0
+    let seen: u64 = 0
+    let next = c.x.first_element(e)
+    while next is .Some(point) && seen < MAX_DATA_POINTS {
+        next = c.x.next_element(point)
+        if c.x.local(point) != "data-point" { continue }
+        seen += 1
+        let count = std.num.min(repeats(c.x.attr(point, "chart:repeated")).to_u64(), MAX_DATA_POINTS)
+        if c.x.has_attr(point, "chart:style-name") && count == 1 {
+            let own = look.with(c.props(point))
+            c.out.push("<c:dPt>")
+            c.value("idx", "$place")
+            if kind == .Bar { c.value("invertIfNegative", "0") }
+            if kind.is_line() { c.add_marker(kind, own) }
+            c.value("bubble3D", "0")
+            if own.number("chart:pie-offset") is .Some(part) && part > 0.0 { c.number("explosion", std.num.min(part, 400.0).round()) }
+            c.add_surface(kind, own)
+            c.out.push("</c:dPt>")
+        }
+        place += count
+    }
+}
+
+fn Chart.add_surface(mut c: Chart, kind: ChartKind, look: Props) {
+    c.out.push("<c:spPr>")
+    if !kind.is_line() {
+        c.out.push(fill_xml(look, c.styles) ?? "")
+        c.out.push(line_xml(look, false))
+    } else if kind == .Stock || (kind == .Scatter && look.is("chart:lines", "false")) {
+        // A chart without lines can still say how its lines would look.
+        c.out.push("<a:ln w=\"28575\"><a:noFill/></a:ln>")
+    } else {
+        c.out.push(line_xml(look, true))
+    }
+    c.out.push("</c:spPr>")
+}
+
+/// The mark at each value. None for a series without them.
+fn mark_of(kind: ChartKind, look: Props) -> str {
+    let own = look.text("chart:symbol-type")
+    if kind == .Stock { return "none" }
+    if own == "automatic" || own == "image" { return "circle" }
+    if own != "named-symbol" || !look.has("chart:symbol-name") { return "none" }
+    match look.text("chart:symbol-name") {
+        "square" => "square"
+        "diamond" => "diamond"
+        "arrow-up" | "arrow-down" | "arrow-left" | "arrow-right" => "triangle"
+        "x" => "x"
+        "plus" => "plus"
+        "asterisk" => "star"
+        "horizontal-bar" => "dash"
+        _ => "circle"
+    }
+}
+
+fn Chart.add_marker(mut c: Chart, kind: ChartKind, look: Props) {
+    let name = mark_of(kind, look)
+    if name == "none" {
+        c.out.push("<c:marker><c:symbol val=\"none\"/></c:marker>")
+        return
+    }
+    let size = std.num.clamp(look.length("chart:symbol-width") ?? 7.0, 2.0, 72.0)
+    let color = fill_xml(look, c.styles) ?? ""
+    if color == NO_FILL { color = "" }
+    c.out.push("<c:marker><c:symbol val=\"$name\"/><c:size val=\"${whole(size)}\"/><c:spPr>$color<a:ln><a:noFill/></a:ln></c:spPr></c:marker>")
+}
+
+/// Where the labels of a series are. Each kind only has some of the places.
+fn label_place(kind: ChartKind, look: Props) -> Option<str> {
+    let place = look.text("chart:label-position")
+    let is_stacked = look.is("chart:stacked", "true") || look.is("chart:percentage", "true")
+    let is_solid = kind == .Bar || kind == .Pie
+    let is_open = kind == .Line || kind == .Scatter || kind == .Bubble
+    if !is_solid && !is_open { return .None }
+    match place {
+        "center" => .Some("ctr")
+        "outside" => if is_solid && !is_stacked { .Some("outEnd") } else { .None }
+        "inside" => if is_solid { .Some("inEnd") } else { .None }
+        "near-origin" => if kind == .Bar { .Some("inBase") } else { .None }
+        "top" => if is_open { .Some("t") } else { .None }
+        "bottom" => if is_open { .Some("b") } else { .None }
+        "left" => if is_open { .Some("l") } else { .None }
+        "right" => if is_open { .Some("r") } else { .None }
+        _ => .None
+    }
+}
+
+fn Chart.add_labels(mut c: Chart, kind: ChartKind, look: Props) {
+    let number = look.text("chart:data-label-number")
+    let shows = [
+        ("showLegendKey", look.is("chart:data-label-symbol", "true"))
+        ("showVal", number == "value" || number == "value-and-percentage")
+        ("showCatName", look.is("chart:data-label-text", "true"))
+        ("showSerName", look.is("loext:data-label-series", "true") || look.is("chart:data-label-series", "true"))
+        ("showPercent", number == "percentage" || number == "value-and-percentage")
+        ("showBubbleSize", false)
+    ]
+    let is_any = false
+    for (_, is_on) in shows { if is_on { is_any = true } }
+    if !is_any { return }
+    c.out.push("<c:dLbls>")
+    if c.styles.number_code(look) is .Some(code) { c.out.push("<c:numFmt formatCode=\"${escaped(code)}\" sourceLinked=\"0\"/>") }
+    c.out.push("<c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>")
+    c.add_text_look(c.base.with(look), 10.0, .None)
+    if label_place(kind, look) is .Some(place) { c.value("dLblPos", place) }
+    for (name, is_on) in shows { c.switch(name, is_on) }
+    let mark = look.text("label-separator")
+    if !mark.is_empty() { c.out.push("<c:separator>${escaped(mark)}</c:separator>") }
+    c.out.push("</c:dLbls>")
+}
+
+/// Adds the lines that show where the values go, and the bars that show how far they may be off.
+fn Chart.add_trends(mut c: Chart, mut r: Reader, kind: ChartKind, e: office_files.NodeId) fails { office_files.Error } {
+    let curves: u64 = 0
+    let next = c.x.first_element(e)
+    while next is .Some(curve) && curves < 8 {
+        next = c.x.next_element(curve)
+        if c.x.local(curve) != "regression-curve" { continue }
+        curves += 1
+        c.add_trend(curve)
+    }
+    let bars: Vec<office_files.NodeId> = []
+    next = c.x.first_element(e)
+    while next is .Some(bar) && bars.len() < 2 {
+        next = c.x.next_element(bar)
+        if c.x.local(bar) == "error-indicator" { bars.push(bar) }
+    }
+    for i in 0..bars.len() { c.add_errors(mut r, kind, bars[i])? }
+}
+
+fn Chart.add_trend(mut c: Chart, e: office_files.NodeId) {
+    let look = c.props(e)
+    let kind = match look.text("chart:regression-type") {
+        "logarithmic" => "log"
+        "exponential" => "exp"
+        "power" => "power"
+        "polynomial" => "poly"
+        "moving-average" => "movingAvg"
+        _ => "linear"
+    }
+    c.out.push("<c:trendline>")
+    let name = look.text("chart:regression-name")
+    if !name.is_empty() { c.out.push("<c:name>${escaped(name)}</c:name>") }
+    c.out.push("<c:spPr>${line_xml(look, true)}</c:spPr>")
+    c.value("trendlineType", kind)
+    if kind == "poly" { c.number("order", std.num.clamp(look.number("chart:regression-max-degree") ?? 2.0, 2.0, 6.0).round()) }
+    if kind == "movingAvg" { c.number("period", std.num.clamp(look.number("chart:regression-period") ?? 2.0, 2.0, 255.0).round()) }
+    for (tag, property) in [("forward", "chart:regression-extrapolate-forward"), ("backward", "chart:regression-extrapolate-backward")] {
+        if look.number(property) is .Some(length) && length > 0.0 { c.number(tag, length) }
+    }
+    if look.is("chart:regression-force-intercept", "true") { c.number("intercept", look.number("chart:regression-intercept-value") ?? 0.0) }
+    let (shows_share, shows_equation) = (false, false)
+    if c.x.child(e, "equation") is .Some(own) {
+        shows_share = flag(c.x, own, "chart:display-r-square", false)
+        shows_equation = flag(c.x, own, "chart:display-equation", true)
+    }
+    c.switch("dispRSqr", shows_share)
+    c.switch("dispEq", shows_equation)
+    c.out.push("</c:trendline>")
+}
+
+/// The bars that show how far a value may be off.
+fn Chart.add_errors(mut c: Chart, mut r: Reader, kind: ChartKind, e: office_files.NodeId) fails { office_files.Error } {
+    let look = c.props(e)
+    let is_across = c.x.attr_is(e, "chart:dimension", "x")
+    let goes_up = look.is("chart:error-upper-indicator", "true")
+    let goes_down = look.is("chart:error-lower-indicator", "true")
+    if (is_across && !kind.is_plotted()) || (!goes_up && !goes_down) { return }
+    let length: Option<f64> = .None
+    let own = match look.text("chart:error-category") {
+        "percentage" => {
+            length = look.number("chart:error-percentage")
+            "percentage"
+        }
+        "standard-deviation" => {
+            length = .Some(1.0)
+            "stdDev"
+        }
+        "standard-error" => "stdErr"
+        "constant" => {
+            length = look.number("chart:error-upper-limit")
+            if length.is_none() { length = look.number("chart:error-lower-limit") }
+            "fixedVal"
+        }
+        "cell-range" => "cust"
+        _ => return
+    }
+    c.out.push("<c:errBars>")
+    if kind.is_plotted() { c.value("errDir", if is_across { "x" } else { "y" }) }
+    c.value("errBarType", if goes_up && goes_down { "both" } else if goes_up { "plus" } else { "minus" })
+    c.value("errValType", own)
+    c.value("noEndCap", "0")
+    if own == "cust" {
+        c.add_data("plus", c.data(mut r, look.values.get_cloned("chart:error-upper-range"), .Numbers)?)
+        c.add_data("minus", c.data(mut r, look.values.get_cloned("chart:error-lower-range"), .Numbers)?)
+    }
+    if length is .Some(own_length) { c.number("val", own_length) }
+    c.out.push("<c:spPr>${line_xml(look, true)}</c:spPr></c:errBars>")
+}
+
+/// An axis while it is written: its side, its number, the one that it crosses, and what the file has about it.
+struct Axis {
+    source: Option<office_files.NodeId>
+    has_numbers: bool
+    is_secondary: bool
+    side: str
+    id: u64
+    cross: u64
+}
+
+/// Adds the two axes that some of the series have.
+fn Chart.axes(mut c: Chart, kind: ChartKind, is_secondary: bool) {
+    let is_flat = kind == .Bar && c.plot.is("chart:vertical", "true")
+    let across = if is_flat { if is_secondary { "r" } else { "l" } } else if is_secondary { "t" } else { "b" }
+    let up = if is_flat { if is_secondary { "t" } else { "b" } } else if is_secondary { "r" } else { "l" }
+    let first = first_axis(is_secondary)
+    c.axis(kind, Axis { source: c.find_axis("x", is_secondary), has_numbers: kind.is_plotted(), is_secondary, side: across, id: first, cross: first + 1 })
+    c.axis(kind, Axis { source: c.find_axis("y", is_secondary), has_numbers: true, is_secondary, side: up, id: first + 1, cross: first })
+}
+
+fn Chart.axis(mut c: Chart, kind: ChartKind, axis: Axis) {
+    let tag = if axis.has_numbers { "valAx" } else { "catAx" }
+    let own = Props {}
+    let look = Props {}
+    if axis.source is .Some(e) {
+        own = c.props(e)
+        look = c.base.with(own)
+    }
+    c.out.push("<c:$tag>")
+    c.value("axId", "${axis.id}")
+    c.add_scale(axis, look)
+    c.switch("delete", axis.source.is_none() || look.is("chart:visible", "false"))
+    c.value("axPos", axis.side)
+    if axis.source is .Some(e) { c.add_grid(e) }
+    c.add_axis_look(axis, look)
+    if !axis.has_numbers {
+        c.out.push("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>")
+    } else {
+        c.value("crossBetween", if kind == .Scatter || kind == .Bubble || kind == .Area { "midCat" } else { "between" })
+        if own.number("chart:interval-major") is .Some(step) && step > 0.0 { c.number("majorUnit", step) }
+    }
+    c.out.push("</c:$tag>")
+}
+
+fn Chart.add_scale(mut c: Chart, axis: Axis, look: Props) {
+    c.out.push("<c:scaling>")
+    if look.is("chart:logarithmic", "true") { c.value("logBase", "10") }
+    c.value("orientation", if look.is("chart:reverse-direction", "true") { "maxMin" } else { "minMax" })
+    if axis.has_numbers {
+        if look.number("chart:maximum") is .Some(end) { c.number("max", end) }
+        if look.number("chart:minimum") is .Some(end) { c.number("min", end) }
+    }
+    c.out.push("</c:scaling>")
+}
+
+/// The lines behind the values, and the title of the axis.
+fn Chart.add_grid(mut c: Chart, e: office_files.NodeId) {
+    let count: u64 = 0
+    let next = c.x.first_element(e)
+    while next is .Some(grid) && count < 2 {
+        next = c.x.next_element(grid)
+        if c.x.local(grid) != "grid" { continue }
+        count += 1
+        let tag = if c.x.attr_is(grid, "chart:class", "minor") { "minorGridlines" } else { "majorGridlines" }
+        let look = c.props(grid)
+        c.out.push("<c:$tag><c:spPr>${line_xml(look, true)}</c:spPr></c:$tag>")
+    }
+    let .Some(title) = c.x.child(e, "title") else { return }
+    let words = texts_of(c.x, title)
+    if words.is_empty() { return }
+    let look = c.base.with(c.props(title))
+    c.add_title(words, look, 9.0)
+}
+
+/// How the numbers, the marks, and the texts of an axis look, and where the other one crosses it.
+fn Chart.add_axis_look(mut c: Chart, axis: Axis, look: Props) {
+    let code = c.styles.number_code(look)
+    let is_linked = look.is("chart:link-data-style-to-source", "true") || code.is_none()
+    c.out.push("<c:numFmt formatCode=\"${escaped(code ?? "General")}\" sourceLinked=\"${if is_linked { "1" } else { "0" }}\"/>")
+    for (tag, size) in [("majorTickMark", "major"), ("minorTickMark", "minor")] {
+        let is_inside = look.is("chart:tick-marks-$size-inner", "true")
+        let is_outside = look.is("chart:tick-marks-$size-outer", "true")
+        c.value(tag, if is_inside && is_outside { "cross" } else if is_inside { "in" } else if is_outside { "out" } else { "none" })
+    }
+    let place = look.text("chart:axis-label-position")
+    let labels = if place == "outside-start" { "low" } else if place == "outside-end" { "high" } else { "nextTo" }
+    c.value("tickLblPos", if look.is("chart:display-label", "false") { "none" } else { labels })
+    c.out.push("<c:spPr>${line_xml(look, true)}</c:spPr>")
+    c.add_text_look(look, 10.0, look.number("style:rotation-angle"))
+    c.value("crossAx", "${axis.cross}")
+    let start = look.text("chart:axis-position")
+    c.value("crosses", if start == "start" { "min" } else if start == "end" || (axis.is_secondary && axis.has_numbers) { "max" } else { "autoZero" })
+}

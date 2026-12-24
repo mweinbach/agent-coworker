@@ -53,6 +53,33 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |
 | `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks. It reads and writes files | Done |
 
+## Closing the gaps
+
+The port is done. Now Blood goes further than Rust: what is known to be wrong or missing gets done, also where Rust has the same gap. Rust stays as it is.
+
+What was decided:
+
+- A result that can be wrong without anybody noticing comes first, then lost content, then what is missing.
+- Word's editing restrictions (`w:documentProtection`, with its exceptions) are respected by default. A caller can override them on purpose, for one document that is open or one change. An override never happens by itself, and the restrictions stay in the file unless somebody takes them off.
+- Sorting in Excel leaves rows alone that a filter hides, as Excel does.
+
+First round, side by side. Each owns its files, and nobody else changes them:
+
+| Work | Owns |
+| --- | --- |
+| Moving cells: formulas, charts, names and rules follow when a part of the rows or columns moves, also from macros and tables. Sorting | `sheet_edit`: `structure`, `moving`, `rule_moves`, `rewriting`, `tables`, `sort`, `drawing_ops`. `sheet_macros`: `range_edit`, `list_things`, `tables`, `table_headers`, `totals`, `duplicates`, `book_ops` |
+| Macros: the rest | The rest of `sheet_macros`, `vba`, `macro_forms` |
+| Workbooks: the rest, with pivot tables and slicers | The rest of `sheet_edit`, `sheet_files`, `sheet_model`, `sheet_formulas`, `sheet_pivots`, `workbooks`, `spreadsheet_files` |
+| Charts and shapes, drawn the same everywhere | A new package `drawing_charts`, `sheet_layout`, `sheet_drawings`, `sheet_parts`, the charts in `slide_layout` and `slide_files` |
+| Footnotes and pages | `doc_layout` |
+| Editing restrictions of Word | `doc_session`, `doc_files`, `documents` without Markdown, and `doc_edit` without what the next row owns |
+| Markdown, lists, and the other Word formats | `markdown`, `doc_rtf`, `doc_odt`, `doc_older`, `documents/src/markdown.blood`, and in `doc_edit`: `markdown_blocks`, `creating`, `building`, `foreign` |
+| Equations | A new package `drawing_math`, `slide_edit`, and the text in `slide_layout` and `slide_files` |
+| PDF, pictures and fonts | `drawing`, `drawing_*` without the two new ones, `office_files` |
+| Older workbooks | `sheet_xls`, `sheet_ods`, `sheet_older`, `code_pages` |
+
+Then: what joins these (equations, charts and WordArt in Word pages, tags for PDFs), a check of all files that we write against the published schemas of the formats, and a last review.
+
 ## Rules
 
 The rules of [blood-port.md](blood-port.md) apply. These matter most here:

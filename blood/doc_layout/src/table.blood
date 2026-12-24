@@ -330,6 +330,7 @@ fn grid_of(t: doc_files.Table, widths: Vec<f64>) -> Grid {
 fn begin_table(
     mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, available: f64, depth: u64, before: TableSize,
 ) -> TableSize {
+    if t.has_deeper { told.say(TOO_DEEP) }
     let out = TableSize { rows: Vec.with_capacity(t.rows.len()), count: t.rows.len(), is_rtl: t.is_rtl }
     let widths = column_widths(mut fonts, mut told, env, t, available, before, mut out.fits)
     out.grid = grid_of(t, widths)

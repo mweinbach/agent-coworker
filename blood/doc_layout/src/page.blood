@@ -152,6 +152,7 @@ pub fn Pages.notes(p: Pages) -> Vec<str> {
     let is_said = Vec.filled(p.told.all.len(), false)
     for e in p.entries { for m in e.said { is_said[m.to_u64()] = true } }
     for list in p.end_entries { for e in list { for m in e.said { is_said[m.to_u64()] = true } } }
+    for band in p.bands { for m in band.said { is_said[m.to_u64()] = true } }
     for sheet in p.sheets {
         for m in sheet.said { is_said[m.to_u64()] = true }
         for n in sheet.notes {

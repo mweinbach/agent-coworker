@@ -13,6 +13,7 @@
 /// - Links, fonts and pictures are owned by each piece of text and not shared. So that many pieces with a long link can't take
 ///   all memory, there is a limit for them together (`MAX_WEIGHT`), which sets `is_cut`. Rust has none.
 /// - Pieces of text with nothing in them, which Rust leaves behind for a bold space before a line break, are not in a paragraph.
+/// - Pictures can also be WebP or BMP, which [[read]] gives as they are. Rust leaves them out.
 /// - The name of a font is escaped where it is written. In Rust a font with `&quot;` in its name ends the value of the style.
 /// - A table without rows is written without a stray `</thead>`.
 /// - A line break of Windows right after `<pre>` isn't a blank first line.

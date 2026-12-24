@@ -229,6 +229,8 @@ pub struct Cell {
     priv merge: Merge = .None
     /// The parts of the table that it was in when it was read, see [[TableStyle.key_of]].
     priv key: u32 = 0
+    /// See [[Table.has_deeper]].
+    priv has_deeper: bool = false
 }
 
 /// Whether a cell is one with others: with those below it, or with the one above.
@@ -288,6 +290,8 @@ pub struct Table {
     /// Where it is when it is not in the text.
     pub float: Option<Anchor>,
     pub is_rtl: bool,
+    /// Whether a table in it, or in a table in it, is left out because it is too deep.
+    pub has_deeper: bool = false
     /// How many columns its rows have at most. The grid can have fewer.
     priv columns: u64 = 0
     /// Its `w:tblPr`.

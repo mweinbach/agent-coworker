@@ -25,6 +25,8 @@ pub struct Media {
     /// By what stands for the bytes.
     priv known: std.BTreeMap<str, u64>,
     priv size: u64,
+    /// Pixels of those that became a PNG.
+    priv pixels: u64 = 0
 }
 
 pub fn Media.new() -> Media { Media { charts: [], items: [], known: std.BTreeMap.new(), size: 0 } }
@@ -32,7 +34,7 @@ pub fn Media.new() -> Media { Media { charts: [], items: [], known: std.BTreeMap
 /// The end of the name for a picture, if Word shows this kind.
 pub fn picture_kind(b: [u8]) -> Option<str> {
     if std.bytes.starts_with(b, b"\x89PNG") { return .Some("png") }
-    if std.bytes.starts_with(b, b"\xff\xd8\xff") { return .Some("jpeg") }
+    if std.bytes.starts_with(b, b"\xff\xd8\xff") { return if drawing_raster.picture_type(b).is_some() { .Some("jpeg") } else { .None } }
     if std.bytes.starts_with(b, b"GIF8") { return .Some("gif") }
     if std.bytes.starts_with(b, b"BM") { return .Some("bmp") }
     if std.bytes.starts_with(b, b"II*\0") || std.bytes.starts_with(b, b"MM\0*") { return .Some("tiff") }
@@ -41,11 +43,29 @@ pub fn picture_kind(b: [u8]) -> Option<str> {
     .None
 }
 
-/// Keeps a picture and gives its number. None for something that Word doesn't show, and when there are too many pictures.
+/// All pixels together that are written anew for one document.
+priv const MAX_NEW_PIXELS: u64 = 256 * 1024 * 1024
+
+/// A picture that Word doesn't show, such as WebP or a JPEG with 12 bits, as a PNG. None when nobody here can read it either.
+/// `pixels` counts those of all pictures of the document.
+pub fn as_png(bytes: [u8], mut pixels: u64) -> Option<Vec<u8>> {
+    if pixels >= MAX_NEW_PIXELS { return .None }
+    try {
+        let picture = drawing_raster.decode(bytes)?
+        pixels += picture.width * picture.height
+        .Some(drawing_raster.encode_png(picture)?)
+    } catch { drawing_raster.Error { .. } => .None }
+}
+
+/// Keeps a picture and gives its number. One that Word doesn't show becomes a PNG. None for something that nobody here can read, and
+/// when there are too many pictures.
 pub fn Media.add(mut m: Media, move bytes: Vec<u8>) -> Option<u64> {
-    let kind = picture_kind(bytes)?
     let digest = std.enc.hex_32(std.crypto.sha256(bytes))
     if m.known.get_cloned(digest) is .Some(at) { return .Some(at) }
+    let kind = picture_kind(bytes) ?? {
+        bytes = as_png(bytes, mut m.pixels)?
+        "png"
+    }
     if m.size + bytes.len() > MAX_MEDIA { return .None }
     m.size += bytes.len()
     m.items.push(MediaItem { bytes, kind })

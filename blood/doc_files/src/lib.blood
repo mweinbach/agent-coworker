@@ -19,6 +19,9 @@
 ///   gets another number. A new link or picture doesn't read the whole document again.
 /// - A field ends where its end is, also when it began in an earlier paragraph. In Rust the rest of that paragraph stays in
 ///   the field, and an equation in a field is in none. A `w:fldSimple` in another field has its own instruction.
+/// - A picture that Word can't show, such as WebP or a JPEG with 12 bits, becomes a PNG in a new document. Rust leaves it out, or puts
+///   it there as it is.
+/// - [[Table.has_deeper]] says that a table was left out because it is too deep.
 /// - A link inside the document that has a relation leads to `#name`. Rust takes the name for a part.
 /// - The first of several relations with the same id counts, and a damaged list of relations is an empty one.
 /// - A list that several styles name takes the one with the lowest number. In Rust it is another one from time to time.

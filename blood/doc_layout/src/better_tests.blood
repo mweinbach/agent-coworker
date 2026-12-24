@@ -231,3 +231,17 @@ test "a large table in a cell is as wide as the page" {
         assert counts(placed, "Some words that")[0] > 20
     }
 }
+
+test "tables that are too deep are left out with a note, wherever they are" {
+    let note = "Tables nested more than 12 deep are not drawn."
+    for (depth, wanted) in [(12u64, false), (13, true), (20, true)] {
+        let table = para("inner")
+        for _ in 0..depth { table = "${table_of(row_of(cell_of("$table<w:p/>")))}" }
+        let footnote = "<w:footnote w:id=\"1\">$table<w:p/></w:footnote>"
+        let header = section("<w:headerReference w:type=\"default\" r:id=\"rheader\"/>")
+        for file in [
+            document_with("$table<w:p/>", [])?, document_with("<w:p>${note_mark("1")}</w:p>", [("footnotes", footnote)])?,
+            document_with("${para("a")}$header", [("header", "$table<w:p/>")])?,
+        ] { assert lay(file)?.notes.contains(note) == wanted }
+    }
+}

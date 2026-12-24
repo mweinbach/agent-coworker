@@ -218,6 +218,7 @@ test "pictures come from the HTML only" {
     let rich = read(html)
     assert rich.skipped_pictures == 3
     assert rich.left_out() == .Some("3 pictures were left out because they weren't on the clipboard.")
+    assert read("<img src=\"data:image/webp;base64,UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==\">").has_content()
     // A web page can give only an address for a picture.
     let alone = read("<img src=\"https://example.com/a.png\">")
     assert !alone.has_content()

@@ -242,7 +242,10 @@ fn embedded_picture(raw: str) -> Option<Vec<u8>> {
     let is_png = picture.len() >= 8 && std.bytes.load_u64_le(picture, 0) == 0x0a1a_0a0d_474e_5089
     let is_jpeg = picture.len() >= 3 && picture[0] == 0xff && picture[1] == 0xd8 && picture[2] == 0xff
     let is_gif = picture.len() >= 4 && std.bytes.load_u32_le(picture, 0) == 0x3846_4947
-    if is_png || is_jpeg || is_gif { .Some(picture) } else { .None }
+    // Word shows none of these, but whoever takes them can make a PNG.
+    let is_webp = picture.len() >= 12 && std.bytes.starts_with(picture, b"RIFF") && std.bytes.eq(picture[8..12], b"WEBP")
+    let is_bmp = std.bytes.starts_with(picture, b"BM")
+    if is_png || is_jpeg || is_gif || is_webp || is_bmp { .Some(picture) } else { .None }
 }
 
 const YELLOW: drawing.Color = drawing.Color { r: 255, g: 255, b: 0 }

@@ -73,7 +73,10 @@ fn without_lock(bytes: [u8], password: Option<str>, progress: office_files.Progr
 /// one that has no lock. Fails for one that needs a password.
 fn without_own_lock(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
     if !office_locks.is_locked_package(bytes) && !doc_older.is_locked(bytes) { return .None }
-    .Some(without_lock(bytes, .None, office_files.Progress.new())?.bytes)
+    let own = without_lock(bytes, .None, office_files.Progress.new())?.bytes
+    // Office locks a file once. Opening one in another again and again could take hours.
+    if office_locks.is_locked_package(own) || doc_older.is_locked(own) { fail error(office_locks.DAMAGED) }
+    .Some(own)
 }
 
 /// Reads a `.doc`, `.rtf` or `.odt` file. None when it is none of these, going by its contents.

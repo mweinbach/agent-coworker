@@ -299,3 +299,16 @@ test "names are no longer than Word takes them" {
     assert first.len() == 230 && second == "${first}2"
     assert cut_to("a\u{1f600}b", 2) == "a" && cut_to("a\u{1f600}b", 3) == "a\u{1f600}"
 }
+
+test "a picture that Word can't show becomes a PNG" {
+    let webp = std.enc.base64_decode_vec(std.bytes.of_str("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="), .Standard)?
+    let media = Media.new()
+    assert picture_kind(webp) == .None
+    assert media.add(webp.clone()) == .Some(0) && media.add(webp) == .Some(0)
+    assert media.items[0].kind == "png" && picture_kind(media.items[0].bytes) == .Some("png")
+    assert media.pixels == 1
+    assert media.add(std.bytes.of_str("something else")) == .None
+    // 8 bits and 12 bits, as the head says.
+    assert picture_kind(b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01") == .Some("jpeg")
+    assert picture_kind(b"\xff\xd8\xff\xc1\0\x0b\x0c\0\x01\0\x01\x01") == .None
+}

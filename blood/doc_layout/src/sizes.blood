@@ -188,6 +188,8 @@ struct Band {
     plain: Vec<(f64, f64)>
     /// What the text of the page goes around, for the same widths.
     floats: Vec<BandFloat>
+    /// What can't be drawn, as in [[Entry.said]].
+    said: Vec<u32> = []
 }
 
 fn Band.read(s: Source, styles: StyleLooks, part: str) -> Band {
@@ -258,6 +260,7 @@ fn Pages.measure_band(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source
         size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.bands[place].blocks, width, longest, 0) }
         height = size.text_height()
     }
+    for m in told.take() { if !p.bands[place].said.contains(m) { p.bands[place].said.push(m) } }
     told.said = move said
     p.told = move told
     p.bands[place].plain.push((width, plain))

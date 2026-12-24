@@ -615,12 +615,20 @@ fn Editor.store_picture(mut e: Editor, tree: u64, path: str) -> Stored fails { E
     e.store_bytes(tree, bytes, path)?
 }
 
-fn Editor.store_bytes(mut e: Editor, tree: u64, bytes: Vec<u8>, source: str) -> Stored fails { Error } {
+/// The picture, or a PNG of it when Word doesn't show its kind, such as WebP. See [[doc_files.wml.as_png]].
+fn showable(move bytes: Vec<u8>, mut pixels: u64) -> Vec<u8> {
+    if office_files.image_size(bytes).is_some() && drawing_raster.picture_type(bytes).is_some() { return bytes }
+    doc_files.wml.as_png(bytes, mut pixels) ?? bytes
+}
+
+fn Editor.store_bytes(mut e: Editor, tree: u64, move bytes: Vec<u8>, source: str) -> Stored fails { Error } {
+    // The notes of a camera say how to turn a photo. Word only looks at them when it inserts one.
+    let turn = drawing_raster.orientation(bytes)
+    let pixels: u64 = 0
+    bytes = showable(move bytes, mut pixels)
     let .Some(size) = office_files.image_size(bytes) else { fail error("$source is not a PNG, JPEG, or GIF picture.") }
     if size.width == 0 || size.height == 0 { fail error("$source is not a PNG, JPEG, or GIF picture.") }
     let name = e.docx.package.add_image("word/media/", bytes) catch { office_files.Error { message } => fail Error { message } }
-    // The notes of a camera say how to turn a photo. Word only looks at them when it inserts one.
-    let turn = drawing_raster.orientation(bytes)
     let (width, height) = if turn.is_sideways() { (size.height, size.width) } else { (size.width, size.height) }
     Stored { relation: e.relate(tree, "image", .Part(name))?, width: width.to_f64() * 0.75, height: height.to_f64() * 0.75, turn }
 }

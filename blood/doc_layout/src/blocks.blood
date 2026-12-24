@@ -5,6 +5,7 @@ namespace doc_layout
 
 /// Tables that are deeper in each other aren't drawn.
 const MAX_TABLES: u64 = 12
+const TOO_DEEP: str = "Tables nested more than 12 deep are not drawn."
 
 /// A line or a row.
 @derive(Copy)
@@ -164,7 +165,7 @@ fn measure_blocks_from(
             if i + 1 == blocks.len() { out.height = edges.after }
         } else if blocks[i].table() is .Some(t) {
             if depth >= MAX_TABLES {
-                told.say("Tables nested more than 12 deep are not drawn.")
+                told.say(TOO_DEEP)
                 continue
             }
             let size = measure_table(mut fonts, mut told, env, t, width, context, depth + 1)

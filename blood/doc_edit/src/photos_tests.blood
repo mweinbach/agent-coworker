@@ -55,3 +55,18 @@ test "photos on the clipboard show as the document has them" {
         assert copy.contains("image-orientation:none") == !style.is_empty()
     }
 }
+
+test "pictures that Word can't show are put in as PNGs" {
+    let webp = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="
+    let options = sample_options(false)
+    options.pictures.insert("small.webp", std.enc.base64_decode_vec(std.bytes.of_str(webp), .Standard)?)
+    let made = apply(sample("Look")?, sample_ops("[{'op': 'insert', 'at': 'end', 'blocks': [{'type': 'image', 'path': 'small.webp'}]}]")?, options)?
+    let e = editor_of(sample("Top")?)?
+    let end = end_of(e)?
+    let _ = e.paste_rich(end.at, end.offset, office_html.read("<p><img src=\"data:image/webp;base64,$webp\"></p>"))?
+    for docx in [made.docx, saved(mut e)?] {
+        let xml = body_xml(docx)
+        assert xml.contains("<a:blip r:embed=")
+        assert docx.package.names().filter { n => n.starts_with("word/media/") && n.ends_with(".png") }.len() == 1
+    }
+}

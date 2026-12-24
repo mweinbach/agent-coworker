@@ -381,6 +381,7 @@ fn State.table(mut r: State, src: Source, node: office_files.NodeId, move old: B
         next += 1
     }
     for row in t.before.rows { if row.items > 0 { r.has_other_items = true } }
+    for row in out.rows { for cell in row.cells { if cell.has_deeper { out.has_deeper = true } } }
     out.items = r.items - first_item
     out.after = r.open_place()
     out
@@ -594,7 +595,11 @@ fn State.row(mut r: State, src: Source, mut found: FoundRow, index: u64, mut t: 
         }
         let text: view CellText = t.style.known[known].text
         made.blocks = Vec.with_capacity(std.num.max(blocks.blocks.len(), 1))
+        let had_deeper = r.has_deeper
+        r.has_deeper = false
         r.read_blocks(src, cell.node, .Some(text), mut blocks, mut made.blocks)
+        made.has_deeper = r.has_deeper
+        r.has_deeper = had_deeper
         r.finish_old(blocks)
         out.cells.push(made)
         column += cell.span

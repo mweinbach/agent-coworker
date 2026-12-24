@@ -349,8 +349,11 @@ fn compare(name: str, options: Options, suffix: str) -> str
         assert lines.try_remove(at) is .Some(line) && line.starts_with("path 72.00 ")
         made = std.text.join(lines, "\n")
     }
-    // Rust draws the first tables over one that a later block puts at the top of the page. Here they are below it.
-    if name == "read-tables" { wanted = wanted.replace("note Sideways text in table cells is drawn across.\n", "") }
+    // Rust draws the text in cells across that goes down or up, and leaves out tables that are too deep without a word.
+    if name == "read-tables" {
+        wanted = wanted.replace("note Sideways text in table cells is drawn across.\n", "")
+        made = made.replace("note Tables nested more than 12 deep are not drawn.\n", "")
+    }
     // Rust draws the first tables over one that a later block puts at the top of the page. Here they are below it. And it draws
     // one line where the file asks for two.
     if name == "read-tables" {

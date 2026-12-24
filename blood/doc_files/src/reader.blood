@@ -84,6 +84,8 @@ struct State {
     /// The stamp for the next block. 0 when there are none.
     stamp: u64,
     depth: u64,
+    /// Whether a table was left out since the cell that is read began.
+    has_deeper: bool,
     /// How many paragraphs are being read: more than one for those in a text box.
     inside: u64,
     /// The nodes that changed since the last time, and those that have one in them. Each has a bit.
@@ -100,7 +102,7 @@ struct Spare { looks: Vec<RunProps> = [], pieces: Vec<Piece> = [], text: str = "
 fn State.new() -> State {
     State {
         relations: .None, asked: std.BTreeSet.new(), counters: Counters.new(), open: Open.new(), opens: only(Open.new()), last_open: 0,
-        is_counting: true, known: [], next_known: 0, has_other_items: false, items: 0, stamp: 0, depth: 0, inside: 0, dirty: [],
+        is_counting: true, known: [], next_known: 0, has_other_items: false, items: 0, stamp: 0, depth: 0, has_deeper: false, inside: 0, dirty: [],
         node_count: 0, spare: Spare {},
     }
 }
@@ -189,14 +191,20 @@ fn State.read_child(
             out.push(Block.of_para(r.para(src, node, cell)))
         }
         "tbl" => {
-            if r.depth >= MAX_NESTING { return }
+            if r.depth >= MAX_NESTING {
+                r.has_deeper = true
+                return
+            }
             let known = r.old_block(mut old, node)
             if r.can_keep(known, node) {
+                if known.table() is .Some(t) { if t.has_deeper { r.has_deeper = true } }
                 r.keep(mut out, known)
                 return
             }
             r.depth += 1
-            out.push(Block.of_table(r.table(src, node, known)))
+            let table = r.table(src, node, known)
+            if table.has_deeper { r.has_deeper = true }
+            out.push(Block.of_table(table))
             r.depth -= 1
         }
         "sdt" => if src.x.child(node, "sdtContent") is .Some(content) { r.read_blocks(src, content, cell, mut old, mut out) }

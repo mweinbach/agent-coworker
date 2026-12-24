@@ -50,6 +50,8 @@ struct WordXml {
     /// The parts that were made of them. Nothing for one that can't be read.
     made: std.BTreeMap<str, str>,
     media: u64,
+    /// See [[doc_files.wml.as_png]].
+    pixels: u64,
     skipped: u64,
     has_objects: bool,
     has_macros: bool,
@@ -216,7 +218,7 @@ priv fn convert_xml(move text: str) -> FlatFile fails { office_files.Error, doc_
     let root = x.root()
     let w = WordXml {
         prefixes: std.BTreeMap.new(), package: office_files.Package.empty(.Word), relations: [], next_relation: 1, next_change: 1, pictures: std.BTreeMap.new(),
-        made: std.BTreeMap.new(), media: 0, skipped: 0, has_objects: false, has_macros: false, has_links_to_pictures: false, lost_bands: false, is_too_long: false, bands: 0, notes: ["", "", ""],
+        made: std.BTreeMap.new(), media: 0, pixels: 0, skipped: 0, has_objects: false, has_macros: false, has_links_to_pictures: false, lost_bands: false, is_too_long: false, bands: 0, notes: ["", "", ""],
         note_relations: [[], [], []], note_counts: [0, 0, 0], comments: std.BTreeMap.new(), deletions: 0, around: .None, x,
     }
     w.look_over(root)
@@ -319,7 +321,9 @@ fn WordXml.picture(mut w: WordXml, name: str) -> Option<str> {
     if w.made.get_cloned(name) is .Some(known) { return if known.is_empty() { .None } else { .Some(known) } }
     let part = ""
     if w.pictures.get_cloned(name) is .Some(node) {
-        if w.picture_bytes(node) is .Some(bytes) { if doc_files.wml.picture_kind(bytes) is .Some(kind) { if w.media + bytes.len() <= MAX_XML_MEDIA {
+        let found = w.picture_bytes(node)
+        if found is .Some(bytes) { if doc_files.wml.picture_kind(bytes).is_none() { found = doc_files.wml.as_png(bytes, mut w.pixels) } }
+        if found is .Some(bytes) { if doc_files.wml.picture_kind(bytes) is .Some(kind) { if w.media + bytes.len() <= MAX_XML_MEDIA {
             w.media += bytes.len()
             let mime = if kind == "emf" || kind == "wmf" { "x-$kind" } else { kind.clone() }
             if (try w.package.set_default_type(kind, "image/$mime")).is_ok() {

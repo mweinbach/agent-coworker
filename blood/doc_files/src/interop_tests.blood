@@ -108,6 +108,10 @@ const OTHER_FIELDS: [u64; 29] = [19, 25, 61, 73, 79, 85, 109, 121, 127, 151, 187
 /// A mode of 99999999999, a turn by more than one round, and a color that is rounded from a more exact number.
 const OTHER_NUMBERS: [u64; 3] = [174, 226, 472]
 
+/// The branch of a drawing for programs that know something odd isn't read, so the paragraph in it gets no id, and the next ones
+/// have others.
+const OTHER_BRANCHES: [u64; 1] = [550]
+
 fn is_in(list: [u64], n: u64) -> bool {
     for one in list { if one == n { return true } }
     false
@@ -120,7 +124,7 @@ test "damaged documents are read as in Rust" {
         let wrong: Vec<str> = []
         for i in 0..changed.len() {
             let made = hash_of(dump(office_files.build_package(changed_parts(all, changed.at(i)?)?)?))
-            let is_other = is_in(OTHER_FIELDS, i) || is_in(OTHER_NUMBERS, i)
+            let is_other = is_in(OTHER_FIELDS, i) || is_in(OTHER_NUMBERS, i) || is_in(OTHER_BRANCHES, i)
             if (made != text_at(changed.at(i)?, 3)) != is_other { wrong.push("$i") }
         }
         assert std.text.join(wrong, " ") == ""

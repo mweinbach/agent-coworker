@@ -1,0 +1,131 @@
+/// Changes near and in text that is written twice, for programs that know different things.
+namespace doc_edit
+
+const MC: str = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+
+/// Content for Word of now, and other content for older programs.
+fn two_ways(new: str, old: str) -> str { "<mc:AlternateContent $MC><mc:Choice Requires=\"w14\">$new</mc:Choice><mc:Fallback>$old</mc:Fallback></mc:AlternateContent>" }
+
+/// "one two three", where "two" is written in another way for older programs.
+fn two_ways_file() -> Vec<u8> fails { Error, office_files.Error } {
+    with_body(sample("x")?, "${para_of("${words("one ")}${two_ways(words("two"), words("zwei"))}${words(" three")}")}${para_of(words("other"))}")?
+}
+
+fn all_text(d: doc_files.Docx) -> str {
+    let out: Vec<str> = []
+    texts_of(d.body_blocks(), mut out)
+    std.text.join(out, "|")
+}
+
+fn texts_of(blocks: Vec<doc_files.Block>, mut out: Vec<str>) {
+    for block in blocks {
+        if block.para() is .Some(p) { out.push(p.text.clone()) }
+        if block.table() is .Some(t) { for row in t.rows { for cell in row.cells { texts_of(cell.blocks, mut out) } } }
+    }
+}
+
+test "changes beside text in two forms keep both" {
+    let bytes = two_ways_file()?
+    let id = ids_of(bytes)?[0].clone()
+    let ops = [
+        ("{'op': 'replace_text', 'find': 'one', 'replace': 'first'}", "first two three|other"),
+        ("{'op': 'replace_text', 'find': 'three', 'replace': '3'}", "one two 3|other"),
+        ("{'op': 'delete_text', 'block': '$id', 'start': 0, 'end': 4}", "two three|other"),
+        ("{'op': 'insert', 'after': '$id', 'markdown': 'more'}", "one two three|more|other"),
+        ("{'op': 'replace_text', 'find': 'other', 'replace': 'last'}", "one two three|last"),
+    ]
+    for i in 0..ops.len {
+        for track in [false, true] {
+            let edited = run_sample(bytes, "[${ops[i].0}]", track)?
+            let xml = body_xml(edited.docx)
+            assert "$i ${times_in(xml, ">zwei<")}" == "$i 1"
+            assert times_in(xml, "<mc:Choice") == 1 && times_in(xml, "<mc:Fallback") == 1 && times_in(xml, ">two<") == 1
+            if !track { assert all_text(edited.docx) == ops[i].1 }
+        }
+    }
+}
+
+test "a change in text in two forms leaves only what is shown" {
+    let bytes = two_ways_file()?
+    let id = ids_of(bytes)?[0].clone()
+    let ops = [
+        ("{'op': 'replace_text', 'find': 'two', 'replace': '2'}", "one 2 three|other"),
+        ("{'op': 'replace_text', 'find': 'e two t', 'replace': 'X'}", "onXhree|other"),
+        ("{'op': 'delete_text', 'block': '$id', 'start': 5, 'end': 6}", "one to three|other"),
+        ("{'op': 'delete_text', 'block': '$id', 'start': 2, 'end': 9}", "onhree|other"),
+        ("{'op': 'set_text', 'block': '$id', 'text': 'new'}", "new|other"),
+        ("{'op': 'format_text', 'block': '$id', 'start': 4, 'end': 7, 'text_format': {'bold': true}}", "one two three|other"),
+    ]
+    for i in 0..ops.len {
+        let edited = run_sample(bytes, "[${ops[i].0}]", false)?
+        assert all_text(edited.docx) == ops[i].1
+        assert !body_xml(edited.docx).contains("zwei") && !body_xml(edited.docx).contains("mc:")
+        assert all_text(open_file(edited.bytes)?) == ops[i].1
+        // As a tracked change, and with it settled.
+        let tracked = run_sample(bytes, "[${ops[i].0}]", true)?.bytes
+        assert all_text(settled(tracked, "accept_changes")?.docx) == ops[i].1
+        assert all_text(settled(tracked, "reject_changes")?.docx) == "one two three|other"
+    }
+}
+
+test "text in two forms can be split, joined, and typed in" {
+    let bytes = two_ways_file()?
+    for at in 0..14 {
+        let e = Editor.new(open_file(bytes)?, sample_options(false))
+        let first = targets_of(e.docx).paras[0].0.clone()
+        let before = e.version()
+        let whole = "one two three"
+        let _ = e.run(single_op("{'op': 'insert_text', 'block': '$first', 'offset': $at, 'text': '+'}")?)?
+        assert all_text(e.docx) == "${whole[..at]}+${whole[at..]}|other"
+        e.restore(before)
+        assert all_text(e.docx) == "one two three|other"
+        assert body_xml(e.docx).contains(">zwei<")
+    }
+}
+
+test "blocks, rows and cells in two forms can be changed" {
+    let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc>${para_of(words("a"))}</w:tc></w:tr>${two_ways("<w:tr><w:tc>${para_of(words("b"))}</w:tc></w:tr>", "<w:tr><w:tc>${para_of(words("old b"))}</w:tc></w:tr>")}</w:tbl>"
+    let bytes = with_body(sample("x")?, "${two_ways(para_of(words("new")), "${para_of(words("old"))}${para_of(words("older"))}")}$table${para_of(words("end"))}")?
+    assert all_text(open_file(bytes)?) == "new|a|b|end"
+    let far = run_sample(bytes, "[{'op': 'replace_text', 'find': 'end', 'replace': 'the end'}]", false)?
+    assert all_text(far.docx) == "new|a|b|the end"
+    assert times_in(body_xml(far.docx), "<mc:Fallback") == 2
+    let near = run_sample(bytes, "[{'op': 'replace_text', 'find': 'new', 'replace': 'newer'}, {'op': 'replace_text', 'find': 'b', 'replace': 'B'}]", false)?
+    assert all_text(near.docx) == "newer|a|B|end"
+    assert !body_xml(near.docx).contains("old") && !body_xml(near.docx).contains("mc:")
+    let gone = run_sample(bytes, "[{'op': 'delete', 'block': '${ids_of(bytes)?[0]}'}]", false)?
+    assert all_text(gone.docx) == "a|b|end"
+    assert !body_xml(gone.docx).contains("older")
+}
+
+test "a change that fails leaves text in two forms as it was" {
+    let bytes = two_ways_file()?
+    let e = Editor.new(open_file(bytes)?, sample_options(false))
+    let old = body_xml(e.docx)
+    assert told(mut e, "{'op': 'replace_text', 'find': 'nowhere', 'replace': 'x'}")? != "ok"
+    assert told(mut e, "{'op': 'set_text', 'block': 'nothing', 'text': 'x'}")? != "ok"
+    assert body_xml(e.docx) == old
+}
+
+test "restrictions hold in text in two forms" {
+    let body = "${para_of("${words("one ")}${two_ways(words("two"), words("zwei"))}")}${open_for_all(1, para_of("${words("free ")}${two_ways(words("place"), words("Platz"))}"))}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let old = body_xml(e.docx)
+    assert told(mut e, "{'op': 'replace_text', 'find': 'two', 'replace': '2'}")? == "restricted"
+    assert told(mut e, "{'op': 'replace_text', 'find': 'one', 'replace': '1'}")? == "restricted"
+    assert body_xml(e.docx) == old
+    assert told(mut e, "{'op': 'replace_text', 'find': 'free', 'replace': 'open'}")? == "ok"
+    assert body_xml(e.docx).contains(">Platz<")
+    assert told(mut e, "{'op': 'replace_text', 'find': 'place', 'replace': 'spot'}")? == "ok"
+    assert !body_xml(e.docx).contains(">Platz<") && body_xml(e.docx).contains(">zwei<")
+    assert all_text(e.docx) == "one two|open spot"
+}
+
+test "what stays of text in two forms keeps the names that it needs" {
+    let odd = "<mc:AlternateContent $MC xmlns:odd=\"urn:odd\"><mc:Choice Requires=\"w14\"><w:r odd:mark=\"1\"><w:t>two</w:t></w:r></mc:Choice><mc:Fallback>${words("zwei")}</mc:Fallback></mc:AlternateContent>"
+    let bytes = with_body(sample("x")?, para_of("${words("one ")}$odd"))?
+    let edited = run_sample(bytes, "[{'op': 'replace_text', 'find': 'two', 'replace': '2'}]", false)?
+    assert all_text(open_file(edited.bytes)?) == "one 2"
+    let xml = office_files.Package.open(edited.bytes, .Word)?.text("word/document.xml")?
+    assert !xml.contains("odd:mark") || xml.contains("xmlns:odd=\"urn:odd\"")
+}

@@ -108,6 +108,26 @@ pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session f
     s
 }
 
+/// Closes the document, and frees the fonts that came with it. Call this when its window goes away, with the same `fonts` as
+/// before: they stay in there otherwise until another Word document is shown. Other sessions with these `fonts` can go on.
+pub fn Session.close(move s: Session, mut fonts: drawing_text.TextFonts) {
+    let Session { doc, undo, redo, .. } = move s
+    Document.close(move doc, mut fonts)
+    for step in move undo { Past.close(move step, mut fonts) }
+    for step in move redo { Past.close(move step, mut fonts) }
+}
+
+/// The fonts can still be those of a document that the file had before.
+priv fn Past.close(move p: Past, mut fonts: drawing_text.TextFonts) {
+    let Past { other, .. } = move p
+    for document in move other { Document.close(move document, mut fonts) }
+}
+
+priv fn Document.close(move d: Document, mut fonts: drawing_text.TextFonts) {
+    let Document { pages, .. } = move d
+    doc_layout.Pages.close(move pages, mut fonts)
+}
+
 fn nowhere() -> Spot { Spot { block: "", offset: 0 } }
 
 /// The document as it is now.

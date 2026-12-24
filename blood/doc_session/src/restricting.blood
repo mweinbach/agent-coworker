@@ -24,3 +24,33 @@ pub fn Session.restrict(mut s: Session, op: doc_edit.RestrictOp) fails { Error }
 
 /// Takes the restrictions off for good. Without the right password, if they have one, this only works when they are overridden.
 pub fn Session.stop_restricting(mut s: Session, password: Option<str>) fails { Error } { s.change(.None) { t => let _ = t.run(.StopRestricting(password.clone()))? }? }
+
+/// Whether the author of the document allows to type at the caret, or to change what is selected, so that the app can show it. It
+/// changes nothing, and is quick enough to be asked whenever the caret moves.
+pub fn Session.can_edit(s: Session) -> bool {
+    if !s.has_selection() {
+        let at = s.here() catch { Error { .. } => return false }
+        return s.doc.editor.can_edit(at, doc_edit.Stretch { start: s.focus.offset, end: s.focus.offset })
+    }
+    for chosen in s.selected() { if !s.doc.editor.can_edit(chosen.at, chosen.part) { return false } }
+    true
+}
+
+/// The checkboxes, lists, dates and texts that can be filled in, in the order of the document.
+pub fn Session.form_fields(s: Session) -> Vec<doc_edit.FormField> { s.doc.editor.form_fields() }
+
+/// The field that the caret is in, for the app to tick a checkbox that was clicked, or to show the choices of a list.
+pub fn Session.field(s: Session) -> Option<doc_edit.FormField> {
+    let at = s.here() catch { Error { .. } => return .None }
+    s.doc.editor.field_at(at, s.focus.offset)
+}
+
+/// Ticks a checkbox, chooses from a list, or sets a date or a text, of a field with this name or id. Gives what the user should know
+/// about it.
+pub fn Session.fill_in(mut s: Session, field: str, value: doc_edit.FieldValue) -> Vec<str> fails { Error } {
+    let before = s.doc.editor.notes.clone()
+    s.change(.None) { t => let _ = t.run(.FillIn(doc_edit.FillInOp { field: field.clone(), value: value.clone() }))? }?
+    let out: Vec<str> = []
+    for note in s.doc.editor.notes.to_vec_cloned() { if !before.contains(note) { out.push(note.clone()) } }
+    out
+}

@@ -64,7 +64,7 @@ fn Looks.read(mut l: Looks, x: office_files.Xml, block: office_files.NodeId) {
                 if x.val(node, "tblStyle") is .Some(style) { let _ = l.table_styles.insert(style) }
                 goes_in = false
             }
-            "pPr" | "rPr" | "mc:Fallback" | "sdtPr" => goes_in = false
+            "pPr" | "rPr" | "sdtPr" => goes_in = false
             _ => {}
         }
         at = if goes_in { x.next_inside(block, node) } else { x.next_after(block, node) }

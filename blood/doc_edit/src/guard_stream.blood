@@ -51,10 +51,22 @@ priv struct Frame {
     cell: u64,
     grid: u64,
     grid_end: u64,
+    /// For a control: whether it shows its prompt.
+    is_prompt: bool,
 }
 
-/// What a list of choices shows, which can only be one of them.
-struct Choice { control: str, text: str, is_listed: bool }
+/// What a control or a form field shows that doesn't take everything.
+struct Choice {
+    control: str,
+    text: str,
+    /// Why it can't show that. Empty when it can.
+    fault: str,
+    /// The control when it says of itself that it shows its prompt.
+    prompt: Option<office_files.NodeId>,
+}
+
+/// What is in an old form field for text that is being gone through.
+priv struct Typed { field: str, limit: u64, text: str }
 
 struct Stream {
     rules: Rules,
@@ -76,6 +88,10 @@ struct Stream {
     watched: Option<office_files.NodeId>,
     is_watching: bool,
     gaps: Vec<Gap>,
+    /// Controls and old fields to find out about, and those of them that can be filled in.
+    asked: std.BTreeSet<u64>,
+    answers: std.BTreeSet<u64>,
+    typed: Option<Typed>,
 }
 
 /// A place between two elements, or at the end of one.
@@ -87,6 +103,7 @@ fn Stream.new(rules: Rules, reach: Reach, move regions: Regions) -> Stream {
     Stream {
         rules: own, reach, active: regions.active.clone(), section: regions.section, regions, frames: [], things: [], choices: [], can_join: false, is_after_open: false,
         skipped: std.BTreeSet.new(), watched: .None, is_watching: false, gaps: [],
+        asked: std.BTreeSet.new(), answers: std.BTreeSet.new(), typed: .None,
     }
 }
 
@@ -99,11 +116,14 @@ fn Stream.open_ends(s: Stream) -> Vec<u64> {
 }
 
 /// What an element says, without what is in it.
-priv fn shallow(x: office_files.Xml, node: office_files.NodeId) -> str {
+priv fn shallow(x: office_files.Xml, node: office_files.NodeId) -> str { shallow_but(x, node, "") }
+
+/// The same without one attribute.
+priv fn shallow_but(x: office_files.Xml, node: office_files.NodeId, left_out: str) -> str {
     let out = "${x.tag(node)}"
     for a in x.attrs(node) {
         let name = a.name
-        if is_passing(name) { continue }
+        if is_passing(name) || !left_out.is_empty() && (name == left_out || name.ends_with(":$left_out")) { continue }
         out.push(" $name=\"${a.value}\"")
     }
     out
@@ -173,6 +193,11 @@ priv fn Stream.is_in_columns(s: Stream, columns: Columns) -> bool {
 priv fn Stream.add(mut s: Stream, kind: ThingKind, text: str) {
     if s.is_open() {
         s.can_join = false
+        if s.typed is .Some(typed) {
+            // Tabs and the ends of lines count as text.
+            let new = if kind == .Text { text.clone() } else if kind == .Thing && !(text.starts_with("<w:tab") || text.starts_with("<w:br") || text.starts_with("<w:cr") || !text.starts_with("<")) { "\u{fffc}" } else { "" }
+            s.typed = .Some(Typed { field: typed.field.clone(), limit: typed.limit, text: "${typed.text}$new" })
+        }
         return
     }
     s.keep(kind, text)
@@ -180,7 +205,10 @@ priv fn Stream.add(mut s: Stream, kind: ThingKind, text: str) {
 
 /// Adds something that is restricted wherever it is.
 priv fn Stream.keep(mut s: Stream, kind: ThingKind, text: str) {
-    let home = s.home()
+    s.keep_in(kind, s.home(), text)
+}
+
+priv fn Stream.keep_in(mut s: Stream, kind: ThingKind, home: u64, text: str) {
     s.is_after_open = false
     if s.can_join && (kind == .Text || kind == .Code) {
         let last = s.things.len() - 1
@@ -230,7 +258,7 @@ fn Stream.read(mut s: Stream, x: office_files.Xml, first: office_files.NodeId, l
 priv fn Stream.push(mut s: Stream, node: office_files.NodeId, home: u64, kind: FrameKind, is_free: bool) -> bool {
     if s.watched == .Some(node) { s.is_watching = true }
     let inherited = if s.frames.is_empty() { false } else { s.frames[s.frames.len() - 1].is_free }
-    s.frames.push(Frame { node, home, kind, is_free: is_free || inherited, cell: 0, grid: 0, grid_end: 0 })
+    s.frames.push(Frame { node, home, kind, is_free: is_free || inherited, cell: 0, grid: 0, grid_end: 0, is_prompt: false })
     true
 }
 
@@ -241,7 +269,20 @@ priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.Node
     let home = s.home()
     let tag = "${x.tag(node)}"
     match tag {
-        "mc:Fallback" | "proofErr" | "lastRenderedPageBreak" | "pPr" | "rPr" | "sdtPr" | "sdtEndPr" | "tblPr" | "tblGrid" | "trPr" | "tcPr" | "tblPrEx" | "moveFromRangeEnd" | "moveToRangeEnd" => false
+        "mc:AlternateContent" | "mc:Choice" | "mc:Fallback" => {
+            let all = if tag == "mc:AlternateContent" { node } else { x.parent(node) ?? node }
+            let is_hidden = doc_files.is_hidden_branch(x, node)
+            // Around runs, a change leaves only what is shown, which is the same text. See [[Editor.close_alternates]].
+            if doc_files.is_around_runs(x, all) { return if is_hidden { false } else { s.push(node, home, .Plain, false) } }
+            if is_hidden {
+                // Nothing here changes the copy for other programs, so it is one thing.
+                s.add(.Thing, x.outer(node))
+                return false
+            }
+            let place = names.of(home, shallow(x, node))
+            s.push(node, place, .Plain, false)
+        }
+        "proofErr" | "lastRenderedPageBreak" | "pPr" | "rPr" | "sdtPr" | "sdtEndPr" | "tblPr" | "tblGrid" | "trPr" | "tcPr" | "tblPrEx" | "moveFromRangeEnd" | "moveToRangeEnd" => false
         "bookmarkStart" | "bookmarkEnd" => {
             if !s.is_tracking() { s.add(.Thing, shallow(x, node)) }
             false
@@ -261,6 +302,8 @@ priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.Node
             s.push(node, place, .Para, false)
         }
         "r" => {
+            // A prompt is no text, so its going away can't be tracked.
+            if s.is_tracking() && s.is_in_prompt() { return false }
             // Only a comment or a tracked change has a reason to make two runs of a restricted one.
             if s.reach == .ByRules && (s.rules.kind == .Some(.ReadOnly) || s.rules.kind == .Some(.Forms)) { s.can_join = false }
             let place = names.of(home, "r ${s.props(x, node, "rPr", [])}")
@@ -317,6 +360,12 @@ priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.Node
             if is_free { s.open() }
             let place = names.of(home, "sdt $props")
             s.push(node, place, .Control, is_free)
+            let last = s.frames.len() - 1
+            s.frames[last].is_prompt = is_showing_prompt(x, node)
+            if s.asked.contains(node.index()) { if s.is_open() { let _ = s.answers.insert(node.index()) } }
+            // Whether it is ticked, and more like that, belongs to what is in it.
+            if !s.is_tracking() { s.add(.Thing, control_state(x, node)) }
+            true
         }
         "sdtContent" => s.push(node, home, .Plain, false)
         "footnote" | "endnote" => {
@@ -342,7 +391,7 @@ priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.Node
             s.add_field_mark(x, node)
             false
         }
-        "hyperlink" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo" | "mc:AlternateContent" | "mc:Choice" => {
+        "hyperlink" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo" => {
             let place = names.of(home, shallow(x, node))
             s.push(node, place, .Plain, false)
         }
@@ -359,33 +408,99 @@ priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.Node
     }
 }
 
+/// Whether this is in a control that shows its prompt.
+priv fn Stream.is_in_prompt(s: Stream) -> bool {
+    for f in s.frames { if f.is_prompt { return true } }
+    false
+}
+
+/// Adds the edge of an exception. It has the home of its paragraph, so that it can stay when the paragraph goes.
+priv fn Stream.keep_border(mut s: Stream, text: str) {
+    let home = s.home()
+    let i = s.frames.len()
+    while i > 0 {
+        i -= 1
+        if s.frames[i].kind == .Para {
+            home = if i == 0 { 0 } else { s.frames[i - 1].home }
+            break
+        }
+    }
+    s.keep_in(.Border, home, text)
+}
+
+priv fn Stream.add_edge(mut s: Stream, text: str) { if s.is_open() { s.can_join = false } else { s.keep_border(text) } }
+
 /// An exception starts or ends. What ends or starts inside of another one is part of what that one leaves open.
 priv fn Stream.add_border(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
     if s.reach != .ByRules {
-        s.keep(.Border, shallow(x, node))
+        s.keep_border(shallow(x, node))
         return
     }
     if s.regions.ends.get_cloned(node.index()) is .Some(start) {
         let left: Vec<u64> = []
         for id in s.active { if id != start { left.push(id) } }
         s.active = left
-        s.add(.Border, shallow(x, node))
+        s.add_edge(shallow(x, node))
         s.is_after_open = true
         return
     }
     if s.regions.starts.contains(node.index()) { s.open() }
-    s.add(.Border, shallow(x, node))
+    s.add_edge(shallow(x, node))
     if s.regions.starts.contains(node.index()) { s.active.push(node.index()) }
 }
 
 priv fn Stream.add_field_mark(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
+    let is_form = s.reach == .ByRules && s.rules.kind == .Some(.Forms)
+    let data: Option<office_files.NodeId> = if is_form && x.attr_is(node, "fldCharType", "begin") { x.child(node, "ffData") } else { .None }
     if s.reach == .ByRules { if s.regions.ends.get_cloned(node.index()) is .Some(start) {
         let left: Vec<u64> = []
         for id in s.active { if id != start { left.push(id) } }
         s.active = left
+        if s.typed is .Some(typed) {
+            let count = chars_in(typed.text)
+            let fault = if typed.text.contains("\u{fffc}") { "Only text can go in this form field." } else if typed.limit > 0 && count > typed.limit { "Only ${count_word(typed.limit, "character")} fit in this form field." } else { "" }
+            if !s.is_open() { s.choices.push(Choice { control: typed.field.clone(), text: typed.text.clone(), fault, prompt: .None }) }
+            s.typed = .None
+        }
     } }
-    s.add(.Thing, x.outer(node))
+    if data is .Some(settings) {
+        let shown = field_settings(x, node, settings)
+        let is_open = is_enabled(x, settings)
+        if s.asked.contains(node.index()) && (is_open && !is_worked_out(x, settings) || s.is_open()) { let _ = s.answers.insert(node.index()) }
+        s.add(.Thing, if is_open { shown } else { x.outer(node) })
+        if x.child(settings, "ddList") is .Some(list) {
+            let chosen = chosen_entry(x, list)
+            let count = x.all(list, "listEntry").len()
+            if !s.is_open() { s.choices.push(Choice { control: shown.clone(), text: "$chosen", fault: if chosen == 0 || chosen < count { "" } else { "This is not one of the choices of this form field." }, prompt: .None }) }
+        }
+        if s.typed is .None && is_text_field(x, node) {
+            let limit = if x.path(settings, ["textInput", "maxLength"]) is .Some(most) { x.whole(most, "val") ?? 0 } else { 0 }
+            s.typed = .Some(Typed { field: shown, limit, text: "" })
+        }
+    } else {
+        if s.asked.contains(node.index()) && s.is_open() { let _ = s.answers.insert(node.index()) }
+        s.add(.Thing, x.outer(node))
+    }
     if s.reach == .ByRules && s.regions.starts.contains(node.index()) { s.active.push(node.index()) }
+}
+
+/// The settings of an old form field, without what people chose in it.
+priv fn field_settings(x: office_files.Xml, begin: office_files.NodeId, data: office_files.NodeId) -> str {
+    let out = shallow(x, begin)
+    for child in x.elements(data) {
+        let left_out = match x.tag(child) {
+            "checkBox" => "checked"
+            "ddList" => "result"
+            _ => ""
+        }
+        if left_out.is_empty() {
+            out.push(x.outer(child))
+            continue
+        }
+        out.push(" ${shallow(x, child)}")
+        for item in x.elements(child) { if !x.is(item, left_out) { out.push(x.outer(item)) } }
+    }
+    out
 }
 
 priv fn Stream.end_section(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
@@ -419,10 +534,8 @@ priv fn Stream.leave(mut s: Stream, x: office_files.Xml) {
         .Note => s.add(.End, "note")
         .Control => {
             s.add(.End, "sdt")
-            if f.is_free {
-                s.is_after_open = true
-                s.note_choice(x, f.node)
-            }
+            if f.is_free { s.is_after_open = true }
+            if f.is_free || f.is_prompt && s.is_tracking() { s.note_choice(x, f.node) }
         }
         .Para => s.end_paragraph(x, f.node)
     }
@@ -477,31 +590,52 @@ priv fn Stream.next_cell(mut s: Stream, x: office_files.Xml, cell: office_files.
     (0, 0, 0)
 }
 
-/// What a content control is, without whether it shows its placeholder.
+/// What a content control is, without what people chose in it.
 fn control_props(x: office_files.Xml, control: office_files.NodeId) -> str {
     let .Some(props) = x.child(control, "sdtPr") else { return "" }
     let out = ""
-    for child in x.elements(props) { if !x.is(child, "showingPlcHdr") { out.push(x.outer(child)) } }
+    for child in x.elements(props) {
+        let left_out = match x.tag(child) {
+            "showingPlcHdr" => continue
+            "w14:checkbox" | "checkbox" => ""
+            "dropDownList" | "comboBox" => "lastValue"
+            "date" => "fullDate"
+            _ => {
+                out.push(x.outer(child))
+                continue
+            }
+        }
+        out.push(" ${shallow_but(x, child, left_out)}")
+        for item in x.elements(child) { if !is_among(x.tag(item), ["w14:checked", "checked"]) { out.push(x.outer(item)) } }
+    }
     out
 }
 
-/// Whether people can fill in a content control with text.
+/// What people chose in a content control, other than its text.
+fn control_state(x: office_files.Xml, control: office_files.NodeId) -> str {
+    let .Some(props) = x.child(control, "sdtPr") else { return "" }
+    let out = if doc_files.switch_of(x, props, "showingPlcHdr") == .Some(true) { "prompt" } else { "" }
+    if checkbox_of(x, control) is .Some(box) { if is_box_checked(x, box) { out.push(" checked") } }
+    for tag in ["dropDownList", "comboBox", "date"] { if x.child(props, tag) is .Some(node) { out.push(" ${x.attr(node, "lastValue") ?? ""} ${x.attr(node, "fullDate") ?? ""}") } }
+    out
+}
+
+/// Whether people can fill in a content control.
 priv fn Stream.is_fillable(s: Stream, x: office_files.Xml, control: office_files.NodeId) -> bool {
     if s.reach == .Nothing || s.reach == .ByRules && s.rules.kind != .Some(.Forms) { return false }
     let lock = doc_files.lock_of(x, control)
     if lock.keeps_content || lock.is_group { return false }
     let .Some(props) = x.child(control, "sdtPr") else { return true }
-    for tag in ["picture", "checkbox", "docPartList", "bibliography", "citation"] { if x.child(props, tag).is_some() || x.child(props, "w14:$tag").is_some() { return false } }
+    for tag in ["picture", "docPartList", "bibliography", "citation"] { if x.child(props, tag).is_some() { return false } }
     true
 }
 
-/// Notes what a list to choose from shows.
+/// Notes what a control shows.
 priv fn Stream.note_choice(mut s: Stream, x: office_files.Xml, control: office_files.NodeId) {
-    let .Some(list) = x.path(control, ["sdtPr", "dropDownList"]) else { return }
     let .Some(content) = x.child(control, "sdtContent") else { return }
-    let text = ""
-    for node in x.find_all(content, "t") { text.push(x.all_text(node)) }
-    let is_listed = false
-    for item in x.all(list, "listItem") { if (x.attr(item, "displayText") ?? x.attr(item, "value") ?? "") == text { is_listed = true } }
-    s.choices.push(Choice { control: control_props(x, control), text, is_listed })
+    let is_prompt = is_showing_prompt(x, control)
+    let text = content_text(x, content)
+    let fault = control_fault(x, control, text)
+    if is_prompt && !text.is_empty() { fault = "This would leave text in a content control that counts as empty." }
+    s.choices.push(Choice { control: control_props(x, control), text, fault, prompt: if is_prompt { .Some(control) } else { .None } })
 }

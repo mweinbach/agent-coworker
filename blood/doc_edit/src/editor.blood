@@ -4,9 +4,9 @@
 namespace doc_edit
 
 pub struct EditOptions {
-    /// Who comments and tracked changes are from.
+    /// Who comments and tracked changes are from. An "Unknown author" without a name.
     pub author: str = "",
-    /// When, such as `2026-01-31T09:30:00Z`.
+    /// When, such as `2026-01-31T09:30:00Z`. They have no time without it, or when it is no such time.
     pub date: str = "",
     /// Makes tracked changes. Follows the setting of the document when left out.
     pub track: Option<bool> = .None,
@@ -42,9 +42,15 @@ pub struct Editor {
     seen: Vec<Option<office_files.XmlVersion>>,
     next_change: u64,
     next_drawing: u64,
+    /// The highest number of a bookmark, once it is known, or 0.
+    next_mark: i64,
     contents_due: bool,
     /// Whether there has been a content control with a lock.
     has_locks: bool,
+    /// Every `mc:AlternateContent` around runs or blocks that there has been, by its tree and place.
+    alternates: std.BTreeMap<u64, doc_files.At>,
+    /// Whether they are open, because something is being changed.
+    is_open: bool,
     /// What the document was before a change that is being made, when something is restricted.
     baseline: Option<Baseline>,
 }
@@ -58,6 +64,8 @@ pub struct EditorVersion {
     tables: u64,
     next_change: u64,
     next_drawing: u64,
+    /// The highest number of a bookmark, once it is known, or 0.
+    next_mark: i64,
     contents_due: bool,
 }
 
@@ -72,9 +80,11 @@ priv const MAX_CHANGE: u64 = 1_073_741_824
 
 pub fn Editor.new(move docx: doc_files.Docx, move options: EditOptions) -> Editor {
     let track = options.track ?? docx.formats.settings.track_changes
+    // The format wants a name.
+    if options.author.trim().is_empty() { options.author = "Unknown author" }
     let e = Editor {
-        docx, options, track, notes: std.BTreeSet.new(), tables: std.BTreeMap.new(), table_log: [], seen: [], next_change: 0, next_drawing: 0, contents_due: false,
-        has_locks: false, baseline: .None,
+        docx, options, track, notes: std.BTreeSet.new(), tables: std.BTreeMap.new(), table_log: [], seen: [], next_change: 0, next_drawing: 0, next_mark: 0, contents_due: false,
+        has_locks: false, alternates: std.BTreeMap.new(), is_open: false, baseline: .None,
     }
     for tree in e.docx.trees() { e.look_over(tree) }
     e.next_change = std.num.min(e.next_change, MAX_CHANGE)
@@ -93,7 +103,7 @@ fn Editor.look_over(mut e: Editor, tree: u64) {
         if x.is(node, "tbl") { tables.push(node) } else if doc_files.change_kind(x, node) is .Some(_) {
             let n: Option<u64> = try std.num.parse_u64(x.attr(node, "id") ?? "")
             highest = std.num.max(highest, n ?? 0)
-        } else if x.is(node, "sdt") { if doc_files.lock_of(x, node).is_locked() { has_locks = true } }
+        } else if x.is(node, "sdt") { if doc_files.lock_of(x, node).is_locked() { has_locks = true } } else if doc_files.is_around_runs(x, node) { note_alternate(mut e.alternates, tree, node) }
         at = x.next_inside(x.root(), node)
     }
     e.next_change = std.num.max(e.next_change, highest)
@@ -135,6 +145,7 @@ fn Editor.name_blocks(mut e: Editor, tree: u64) {
             if !visited.insert(n.index()) { break }
             if x.is(n, "tbl") && x.is_attached(n) { tables.push(n) }
             if x.is(n, "sdt") { if doc_files.lock_of(x, n).is_locked() { has_locks = true } }
+            if doc_files.is_around_runs(x, n) { note_alternate(mut e.alternates, tree, n) }
             at = x.parent(n)
         }
     }
@@ -146,7 +157,7 @@ fn Editor.name_blocks(mut e: Editor, tree: u64) {
 /// Marks the present state, to go back to it with [[Editor.restore]]. This copies no content.
 pub fn Editor.version(mut e: Editor) -> EditorVersion {
     EditorVersion {
-        docx: e.docx.version(), notes: e.notes.clone(), tables: e.table_log.len(), next_change: e.next_change, next_drawing: e.next_drawing, contents_due: e.contents_due,
+        docx: e.docx.version(), notes: e.notes.clone(), tables: e.table_log.len(), next_change: e.next_change, next_drawing: e.next_drawing, next_mark: e.next_mark, contents_due: e.contents_due,
     }
 }
 
@@ -160,6 +171,7 @@ pub fn Editor.restore(mut e: Editor, version: EditorVersion) -> bool {
     e.notes = version.notes.clone()
     e.next_change = version.next_change
     e.next_drawing = version.next_drawing
+    e.next_mark = version.next_mark
     e.contents_due = version.contents_due
     for tree in e.docx.trees() { e.name_blocks(tree) }
     true

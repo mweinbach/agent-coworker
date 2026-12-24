@@ -1,0 +1,72 @@
+/// What agents are told about the tools is what the tools take.
+namespace documents
+
+/// Whether an operation, or a new block, knows a field.
+priv fn knows(op: str, field: str) -> bool {
+    let value = std.json.Value.parse("[{\"op\":\"$op\",\"$field\":[]}]") catch { std.json.Bad { .. } => return false }
+    let read = try doc_edit.read_ops(value)
+    read is .Ok(_) || read is .Err(e) && !e.message.contains("unknown field")
+}
+
+/// The value at the end of some keys.
+priv fn under(v: std.json.Value, path: [str]) -> std.json.Value {
+    let out = v.clone()
+    for key in path {
+        let next: std.json.Value = .Null
+        if out.get_view(key) is .Some(inner) { next = inner.to_owned() }
+        out = next
+    }
+    out
+}
+
+/// Words at the start of a list such as `block, text or runs, equations?`.
+priv fn is_named(list: str, field: str) -> bool {
+    for i in 0..list.len() {
+        if !list[i..].starts_with(field) { continue }
+        let before = i == 0 || !is_name_letter(list.byte(i - 1))
+        let after = i + field.len() == list.len() || !is_name_letter(list.byte(i + field.len()))
+        if before && after { return true }
+    }
+    false
+}
+
+priv fn is_name_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b == '_' }
+
+test "agents are told about every operation and field, and about no others" {
+    let found = tools()
+    let schemas: Vec<std.json.Value> = []
+    for tool in found { schemas.push(std.json.Value.parse(tool.input)?) }
+    let op = under(schemas[1], ["properties", "operations", "items", "properties"])
+    let about = "${under(op, ["op", "description"]).as_str() ?? ""}"
+    let fields: Vec<str> = []
+    if op is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] != "op" { fields.push("${keys[i]}") } } }
+    assert fields.len() > 60
+    for name in doc_edit.op_names() {
+        // Each operation is described as `name: fields.`, some as `name and other: fields.` or `name (what it is): fields.`
+        let list: Option<str> = .None
+        for sentence in about.split(". ") {
+            let colon = sentence.find(": ") catch { NotFound { .. } => continue }
+            if is_named(sentence[..colon].clone(), name) { list = .Some("${sentence[colon + 2..]}") }
+        }
+        let .Some(known) = list else {
+            assert name == ""
+            continue
+        }
+        let only = "${known.split(";")[0].split(" (")[0]}"
+        for field in fields { assert "$name $field ${is_named(only, field)}" == "$name $field ${knows(name, field)}" }
+    }
+}
+
+test "agents are told how to write equations" {
+    let found = tools()
+    let names: Vec<str> = []
+    for tool in found {
+        names.push(tool.name.clone())
+        assert tool.input.starts_with("{\"type\":\"object\"") && !tool.description.is_empty()
+        if tool.name == "doc_edit" || tool.name == "doc_create" {
+            for words in ["\"equations\":{\"type\":\"boolean\"", "{\\\"equation\\\": \\\"x^2\\\"}", "$$`x^2`$$", "```math"] { assert "$words ${tool.input.contains(words)}" == "$words true" }
+        }
+        if tool.name != "doc_create" { assert tool.description.contains(".fodt") }
+    }
+    assert std.text.join(names, " ") == "doc_read doc_edit doc_create doc_render"
+}

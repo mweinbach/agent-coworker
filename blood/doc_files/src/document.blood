@@ -123,7 +123,7 @@ fn Docx.open_part(mut d: Docx, name: str) -> u64 fails { Error } {
         at = x.next_inside(x.root(), node)
         load.add(x, node, mut open)
         if is_in_copy { continue }
-        if x.is(node, "mc:Fallback") {
+        if is_hidden_branch(x, node) {
             is_in_copy = true
             copy_end = x.next_after(x.root(), node)
         }
@@ -173,7 +173,7 @@ fn Docx.name_all(mut d: Docx, tree: u64) {
     let x: view office_files.Xml = d.package.trees[tree]
     let at: Option<office_files.NodeId> = .Some(x.root())
     while at is .Some(node) {
-        if x.is(node, "mc:Fallback") {
+        if is_hidden_branch(x, node) {
             at = x.next_after(x.root(), node)
             continue
         }
@@ -352,7 +352,7 @@ pub fn Docx.name_new_paragraphs(mut d: Docx, tree: u64) {
         let at: Option<office_files.NodeId> = .Some(x.root())
         while at is .Some(node) {
             if left == new.len() { break }
-            let is_old_copy = x.is(node, "mc:Fallback")
+            let is_old_copy = is_hidden_branch(x, node)
             if x.is(node, "p") && d.ids[tree].of(x, node).is_none() { new.push(node) }
             at = if is_old_copy { x.next_after(x.root(), node) } else { x.next_inside(x.root(), node) }
         }

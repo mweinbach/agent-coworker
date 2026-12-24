@@ -208,8 +208,10 @@ fn Reader.comment(mut r: Reader, node: Node, nesting: u64) {
     let id = r.comments.len()
     let initials = r.files.text_in(node, "creator-initials")
     if initials.is_none() { initials = r.files.text_in(node, "sender-initials") }
-    r.comments.push(doc_files.wml.Comment { by: stamp_of(r.files, node), initials: initials ?? "", text })
+    r.comments.push(doc_files.wml.Comment { by: stamp_of(r.files, node), initials: initials ?? "", text, is_resolved: r.files.attr_is(node, "resolved", "true") })
     let name = r.files.attr(node, "name") ?? ""
+    if !name.is_empty() && !r.comment_names.contains(name) { let _ = r.comment_names.insert(name.clone(), id) }
+    if r.files.attr(node, "parent-name") is .Some(parent) { let _ = r.answers.insert(id, parent) }
     let has_end = r.found.comment_ends.contains(name) && r.files.attr(node, "name").is_some()
     let is_open = r.comment_ids.contains(name)
     if has_end { let _ = r.comment_ids.insert(name, id) }

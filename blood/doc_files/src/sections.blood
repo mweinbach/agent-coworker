@@ -91,6 +91,7 @@ fn find_sections(x: office_files.Xml, parent: office_files.NodeId, depth: u64, m
         match x.tag(node) {
             "p" => if x.path(node, ["pPr", "sectPr"]) is .Some(found) { out.push(found) }
             "sdt" | "sdtContent" | "customXml" | "ins" => if depth < MAX_SECTION_DEPTH { find_sections(x, node, depth + 1, mut out) }
+            "mc:AlternateContent" => if shown_branch(x, node) is .Some(branch) { if depth < MAX_SECTION_DEPTH { find_sections(x, branch, depth + 1, mut out) } }
             _ => {}
         }
     }

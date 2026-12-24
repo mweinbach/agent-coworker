@@ -11,9 +11,7 @@ struct Opening {
 }
 
 /// Whether the document is a form that only fields and controls can be filled in of.
-fn Editor.fills_forms(e: Editor) -> bool {
-    e.baseline.is_some() && e.options.restrictions == .Respect && e.docx.formats.settings.protection.enforced() == .Some(.Forms)
-}
+fn Editor.fills_forms(e: Editor) -> bool { e.baseline.is_some() && e.is_form() }
 
 /// Whether a run starts a form field for text.
 fn is_form_run(x: office_files.Xml, run: office_files.NodeId) -> bool {
@@ -82,13 +80,15 @@ enum Use {
 fn Editor.open_gap(e: Editor, at: doc_files.At, para: doc_files.Para, offset: u64, use: Use) -> Option<Opening> {
     if e.baseline is .None { return .None }
     let rules = e.rules()?
-    if rules.kind == .Some(.TrackedChanges) || rules.kind is .None && !e.has_locks { return .None }
+    if !follows_marks(rules) && !e.has_locks { return .None }
     // Inside of a run there is only one place.
     let before = piece_before(para, offset)
     let after = piece_from(para, offset)
     for p in para.pieces { if p.start < offset && offset < p.end { return .None } }
     if before is .Some(i) { if after is .Some(k) { if para.pieces[i].run == para.pieces[k].run { return .None } } }
     let x = e.xml(at.tree)
+    // Where all changes are tracked, only a locked control is a reason to put text elsewhere.
+    if rules.kind == .Some(.TrackedChanges) { if before is .Some(i) { if !is_held(x, para.pieces[i].run) { return .None } } else { return .None } }
     let home = home_of(x)
     if !x.is_inside(home, at.node) || home == at.node { return .None }
     let block = child_with(x, home, at.node)
@@ -102,10 +102,7 @@ fn Editor.open_gap(e: Editor, at: doc_files.At, para: doc_files.Para, offset: u6
     if usual is .Some(i) { if is_free(x, rules, spots[i].gap) { return .None } }
     let found: Option<Opening> = .None
     for spot in spots {
-        if spot.offset != offset || is_among(x.tag(spot.gap.home), ["hyperlink", "fldSimple", "smartTag"]) || !is_free(x, rules, spot.gap) { continue }
-        let is_in_field = false
-        for span in fields.spans { if span.0 < spot.count && spot.count <= span.1 && !(rules.kind == .Some(.Forms) && is_form_run(x, fields.runs[span.0])) { is_in_field = true } }
-        if is_in_field { continue }
+        if spot.offset != offset || !is_way_in(x, rules, fields, spot) { continue }
         let run = run_before(x, spot.gap)
         let has_text = if run is .Some(r) { if before is .Some(i) { para.pieces[i].run == r } else { false } } else { false }
         if has_text { return .Some(Opening { gap: spot.gap, run }) }
@@ -114,7 +111,77 @@ fn Editor.open_gap(e: Editor, at: doc_files.At, para: doc_files.Para, offset: u6
     found
 }
 
-priv fn is_free(x: office_files.Xml, rules: Rules, gap: Gap) -> bool { (gap.is_open || rules.kind is .None) && !is_held(x, gap.home) }
+/// Whether new text can go in at an open place.
+priv fn is_way_in(x: office_files.Xml, rules: Rules, fields: FieldSpans, spot: Spot) -> bool {
+    if is_among(x.tag(spot.gap.home), ["hyperlink", "fldSimple", "smartTag"]) || !is_free(x, rules, spot.gap) { return false }
+    for span in fields.spans { if span.0 < spot.count && spot.count <= span.1 && !(rules.kind == .Some(.Forms) && is_form_run(x, fields.runs[span.0])) { return false } }
+    true
+}
+
+/// Whether a node is in a checkbox or a list, which take no text.
+priv fn is_in_chooser(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let .Some(control) = nearest(x, node, "sdt") else { return false }
+    let kind = control_kind(x, control)
+    kind == .Some(.Checkbox) || kind == .Some(.Choice)
+}
+
+/// Whether the author of the document allows to type at a place, for `part` with one end, or to change all of a stretch of
+/// text. This changes nothing. It looks at the text around the place and at the marks of the whole part, so it is quick enough
+/// to be asked whenever the caret moves.
+pub fn Editor.can_edit(e: Editor, at: doc_files.At, part: Stretch) -> bool {
+    let x = e.xml(at.tree)
+    let para = e.para(at)
+    // In the prompt of a list, only a choice can be made.
+    for prompt in e.prompts(at, para) { if prompt.kind == .Choice && prompt.part.start < part.end && part.start < prompt.part.end { return false } }
+    let .Some(rules) = e.rules() else { return true }
+    if !follows_marks(rules) && !e.has_locks { return true }
+    let runs: std.BTreeSet<u64> = std.BTreeSet.new()
+    let is_inside = false
+    for p in para.pieces {
+        if p.start >= p.end || p.end <= part.start || p.start >= part.end { continue }
+        if part.start == part.end && !(p.start < part.start && part.start < p.end) { continue }
+        is_inside = true
+        if is_held(x, p.run) { return false }
+        let _ = runs.insert(p.run.index())
+    }
+    let home = home_of(x)
+    if !x.is_inside(home, at.node) || home == at.node { return !follows_marks(rules) }
+    let block = child_with(x, home, at.node)
+    let s = Stream.new(rules, .ByRules, Regions.find(x, home, .Some(block), rules))
+    s.watched = .Some(at.node)
+    let names = Names.new()
+    s.read(x, block, block, mut names)
+    let is_form = rules.kind == .Some(.Forms)
+    let count: u64 = 0
+    if is_inside {
+        if !follows_marks(rules) { return true }
+        for gap in s.gaps {
+            let .Some(run) = gap.before else { continue }
+            if !runs.contains(run.index()) { continue }
+            if !gap.is_open || is_form && is_in_chooser(x, run) { return false }
+            count += 1
+        }
+        return count == runs.len()
+    }
+    if part.start < part.end { return false }
+    let fields = field_spans(x, at.node)
+    let spots = spots_in(x, at.node, para, s.gaps, fields.runs)
+    for spot in spots {
+        if spot.offset != part.start || is_form && is_in_chooser(x, spot.gap.home) { continue }
+        if is_way_in(x, rules, fields, spot) { return true }
+    }
+    false
+}
+
+/// Whether a place is in the prompt of a control in a paragraph, which takes no paragraphs.
+fn Editor.is_in_prompt(e: Editor, at: doc_files.At, offset: u64) -> bool {
+    if prompt_at(e.prompts(at, e.para(at)), offset) is .Some(prompt) { !prompt.is_around && prompt.kind != .Choice } else { false }
+}
+
+priv fn is_free(x: office_files.Xml, rules: Rules, gap: Gap) -> bool { (gap.is_open || !follows_marks(rules)) && !is_held(x, gap.home) }
+
+/// Whether only some places of the document are open.
+priv fn follows_marks(rules: Rules) -> bool { rules.kind is .Some(_) && rules.kind != .Some(.TrackedChanges) }
 
 /// The place that text goes to when nothing is restricted.
 priv fn usual_spot(x: office_files.Xml, node: office_files.NodeId, para: doc_files.Para, offset: u64, fields: FieldSpans, spots: Vec<Spot>) -> Option<u64> {
@@ -207,8 +274,9 @@ fn Editor.paste_text(mut e: Editor, at: doc_files.At, offset: u64, text: str) ->
     for line in text.replace("\u{fffc}", "").lines() { if !line.trim().is_empty() { lines.push("${line.trim()}") } }
     if lines.is_empty() { fail error("What you copied has no text, and only text can go here.") }
     let shown = std.text.join(lines, " ")
+    let start = e.typing_place(at, offset).start
     e.insert_runs(at, offset, [Run { text: shown.clone() }])?
-    Caret { at, offset: offset + shown.len() }
+    Caret { at, offset: start + shown.len() }
 }
 
 /// Whether a place in the text is in a field or a control inside of a paragraph, which can only take text.

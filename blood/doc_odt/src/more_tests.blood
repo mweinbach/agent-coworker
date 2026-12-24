@@ -165,3 +165,37 @@ test "a list that was deleted stays deleted text, and a page number stays a fiel
     let link = body_of("", "<text:p><text:a xlink:href=\"https://example.com\">page <text:page-number>4</text:page-number></text:a></text:p>")?
     assert missing(link, ["page ", " HYPERLINK \"https://example.com\" ", " PAGE "]) == ""
 }
+
+fn remark(own: str, text: str) -> str { "<office:annotation $own><dc:creator>Ada</dc:creator><text:p>$text</text:p><text:p>end</text:p></office:annotation>" }
+
+fn threads_in(body: str) -> str fails { doc_files.Error, office_files.Error } {
+    let made = read(zipped(parts_of("", "<text:p>x$body</text:p>", ""), b""))?
+    let p = office_files.Package.open(doc_files.wml.Parts.build(move made.parts)?, .Word)?
+    let threads = if (try p.text("word/commentsExtended.xml")) is .Ok(xml) { xml } else { return "" }
+    let comments = p.text("word/comments.xml")?
+    let out = ""
+    for piece in threads.split("<w15:commentEx ")[1..] {
+        let entry = piece.split("/>")[0].clone()
+        let key = entry.split("\"")[1].clone()
+        // It is the last paragraph of its comment that has the id.
+        assert count_in(comments, "<w:p w14:paraId=\"$key\">") == 1
+        out.push("${entry.replace("w15:", "").replace("\"", "").replace("paraId", "").replace("=1000000", "")};")
+    }
+    out
+}
+
+test "answers to comments, and resolved ones, stay so" {
+    let first = remark("office:name=\"a\"", "one")
+    let second = remark("office:name=\"b\" loext:parent-name=\"a\"", "two")
+    let third = remark("office:name=\"c\" loext:parent-name=\"b\" loext:resolved=\"true\"", "three")
+    // Word has one level, so an answer to an answer belongs to the first comment.
+    assert threads_in("$first$second$third")? == "0 done=0;1 Parent0 done=0;2 Parent0 done=1;"
+    assert threads_in("$third$second$first")? == "0 Parent2 done=1;1 Parent2 done=0;2 done=0;"
+    // Those that say nothing about it need no more than before.
+    assert threads_in("$first${remark("office:name=\"d\"", "x")}")? == ""
+    // One that there isn't, itself, and a ring.
+    assert threads_in(remark("office:name=\"a\" loext:parent-name=\"z\"", "x"))? == ""
+    assert threads_in(remark("office:name=\"a\" loext:parent-name=\"a\"", "x"))? == ""
+    let ring = "${first.replace("office:name", "loext:parent-name=\"b\" office:name")}$second"
+    assert threads_in(ring)? == "0 done=0;1 Parent0 done=0;"
+}

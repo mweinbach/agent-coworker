@@ -178,3 +178,22 @@ test "random bytes after the start of each format do no harm" {
         }
     }
 }
+
+test "nothing in damaged XML of Word and web pages stops the program" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        let page = "<html><head><style>p {color: red; margin: \"1cm\"}</style></head><body><h1 align=\"center\">Title</h1><p style=\"font-size: 9pt\">One <b>bold</b><img src=\"a.png\" width=\"5\"></p><ol start=\"3\"><li value=\"4\">a<li>b</ol><table border=\"1\"><tr><td colspan=\"2\">1<tr><td rowspan=\"3\">2</table></body></html>"
+        let done: u64 = 0
+        for round in 0u64..150u64 {
+            let dice = Dice { state: round * 7919 + 0x2468ace }
+            if round % 3 == 0 { done += run_through(mut fonts, bytes_of(damaged_xml(XML_2003, mut dice, 5)), "a.xml", round)? }
+            if round % 3 == 1 { done += run_through(mut fonts, bytes_of(damaged_xml(page, mut dice, 5)), "a.html", round)? }
+            if round % 3 == 2 {
+                let bytes = archive()
+                damage_bytes(mut bytes, mut dice)
+                done += run_through(mut fonts, bytes, "a.mht", round)?
+            }
+        }
+        assert done > 700
+    }
+}

@@ -32,6 +32,7 @@ fn find_rows(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut o
         match x.tag(node) {
             "tr" => out.push(FoundRow.new(node))
             "sdt" | "sdtContent" | "customXml" => if depth < MAX_WRAPPED { find_rows(x, node, depth + 1, mut out) }
+            "mc:AlternateContent" => if shown_branch(x, node) is .Some(branch) { if depth < MAX_WRAPPED { find_rows(x, branch, depth + 1, mut out) } }
             _ => {}
         }
     }
@@ -52,6 +53,7 @@ fn find_cells(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut 
                 row.columns += span
             }
             "sdt" | "sdtContent" | "customXml" => if depth < MAX_WRAPPED { find_cells(x, node, depth + 1, mut row) }
+            "mc:AlternateContent" => if shown_branch(x, node) is .Some(branch) { if depth < MAX_WRAPPED { find_cells(x, branch, depth + 1, mut row) } }
             _ => {}
         }
     }

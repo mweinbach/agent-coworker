@@ -118,12 +118,12 @@ test "the names for a change have to fit" {
     let ok: Vec<(str, Option<str>)> = [("a.docx", .None), ("/b.c/a.DOTX", .Some("n.dotx")), ("a.doc", .Some("n.docx")), ("a.rtf", .Some("n.docm")), ("a.docm", .Some("N.DOCM"))]
     for (file, output) in ok { check_edit_names(file, output)? }
     let wrong: Vec<(str, Option<str>, str)> = [
-        ("a.txt", .None, "doc_edit changes .docx, .docm, .doc, .rtf, and .odt files."), ("docx", .None, "doc_edit changes .docx, .docm, .doc, .rtf, and .odt files."),
+        ("a.txt", .None, "doc_edit changes .docx, .docm, .dotx, and .dotm files, and saves .doc, .rtf, .odt, .fodt, and Word .xml files, and web pages (.html, .mht) as a new .docx."), ("docx", .None, "doc_edit changes .docx, .docm, .dotx, and .dotm files, and saves .doc, .rtf, .odt, .fodt, and Word .xml files, and web pages (.html, .mht) as a new .docx."),
         ("a.doc", .None, "A .doc file can't be changed itself. Pass 'output' with a new name that ends in .docx."),
         ("a.odt", .Some("b.odt"), "'output' must end in .docx, or in .docm to keep macros."), ("a.docx", .Some("b.docm"), "'output' must end in .docx, like the file."),
     ]
     for (file, output, message) in wrong { assert message_of(try check_edit_names(file, output)) == message }
-    assert is_older_name("x/A.Doc") && is_older_name("a.fodt") && !is_older_name("a.docx") && !is_older_name("x.doc/a") && !is_older_name(".rtf")
+    assert is_older_name("x/A.Doc") && is_older_name("a.fodt") && is_older_name("a.XML") && is_older_name("a.mht") && !is_older_name("a.docx") && !is_older_name("x.doc/a") && !is_older_name(".rtf")
 }
 
 test "pages are drawn as pictures" {
@@ -166,4 +166,26 @@ test "a file that is too long to open is still read as lines" {
     assert read_lines(text, ReadRequest { start: .Some(2), count: .Some(2) }) == "Text only: this file can't be opened with its blocks, or edited. Lines 2-3 of 4.\ntwo\nthree\n"
     assert read_lines(text, ReadRequest { options: ReadOptions { limit: 8 } }) == "Text only: this file can't be opened with its blocks, or edited. Lines 1-2 of 4. Read on with start 3.\none\ntwo\n"
     assert read_lines(text, ReadRequest { start: .Some(9), count: .Some(std.u64.MAX) }) == "Text only: this file can't be opened with its blocks, or edited. Lines 4-8 of 4.\n"
+}
+
+test "a chart and answers to comments in an OpenDocument text can be read" {
+    let table = "<table:table table:name=\"local-table\"><table:table-row><table:table-cell/><table:table-cell><text:p>Tea</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>North</text:p></table:table-cell><table:table-cell office:value=\"4.5\"/></table:table-row></table:table>"
+    let chart = "<draw:frame text:anchor-type=\"as-char\" svg:width=\"8cm\" svg:height=\"7cm\"><draw:object><office:document office:mimetype=\"application/vnd.oasis.opendocument.chart\"><office:body><office:chart><chart:chart chart:class=\"chart:bar\"><chart:title><text:p>Drinks</text:p></chart:title><chart:plot-area><chart:axis chart:dimension=\"x\"><chart:categories table:cell-range-address=\"local-table.A2:.A2\"/></chart:axis><chart:series chart:values-cell-range-address=\"local-table.B2:.B2\" chart:label-cell-address=\"local-table.B1\"/></chart:plot-area>$table</chart:chart></office:chart></office:body></office:document></draw:object></draw:frame>"
+    let first = "<office:annotation office:name=\"a\"><dc:creator>Ada</dc:creator><text:p>Why?</text:p></office:annotation>"
+    let second = "<office:annotation office:name=\"b\" loext:parent-name=\"a\"><dc:creator>Ben</dc:creator><text:p>So.</text:p></office:annotation>"
+    let file = "<office:document xmlns:office=\"o\" xmlns:text=\"t\" xmlns:table=\"b\" xmlns:draw=\"d\" xmlns:svg=\"v\" xmlns:chart=\"h\" xmlns:dc=\"c\" xmlns:loext=\"l\" office:mimetype=\"application/vnd.oasis.opendocument.text\"><office:body><office:text><text:p>x$chart$first$second</text:p></office:text></office:body></office:document>"
+    let opened = open(bytes_of(file))?
+    assert opened.notes.is_empty()
+    let read = to_markdown(opened.docx)
+    assert read.contains("[chart: Drinks; column chart; Tea: North = 4.5]")
+    let threads = doc_edit.comments(opened.docx)
+    assert threads.len() == 2 && threads[0].parent.is_none() && threads[1].parent == .Some(threads[0].id.clone()) && threads[1].text == "So."
+    // It is drawn as a chart, and not as an empty box.
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let made = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let laid = lay_out(mut made, bytes_of(file), drawing.PageSelection.all(), doc_layout.Options {}, office_files.Progress.new())?
+        let shown = laid.pages[0].page.text()
+        assert shown.contains("Drinks") && shown.contains("North")
+        assert laid.notes.is_empty()
+    }
 }

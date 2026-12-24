@@ -49,7 +49,7 @@ priv const BLANK: office_html.Cell = office_html.Cell {}
 
 fn color_hex(c: drawing.Color) -> str { "${hex_byte(c.r)}${hex_byte(c.g)}${hex_byte(c.b)}" }
 
-priv fn hex_byte(n: u8) -> str {
+fn hex_byte(n: u8) -> str {
     let digits = "0123456789ABCDEF"
     let high = n.to_u64() / 16
     let low = n.to_u64() % 16
@@ -80,7 +80,7 @@ pub fn Editor.paste_rich(mut e: Editor, at: doc_files.At, offset: u64, rich: off
     let guarded = e.enter_guard()?
     let before = e.version()
     let track = e.track
-    let done = try { if e.takes_only_text(at, offset) { e.paste_text(at, offset, rich.text())? } else { e.paste_blocks(at, offset, rich.blocks)? } }
+    let done = try { if e.takes_only_text(at, offset) || e.is_in_prompt(at, offset) { e.paste_text(at, offset, rich.text())? } else { e.paste_blocks(at, offset, rich.blocks)? } }
     e.track = track
     if done is .Err(_) { let _ = e.restore(before) }
     e.leave_guard(guarded, move done)?
@@ -97,8 +97,9 @@ priv fn Editor.paste_blocks(mut e: Editor, at: doc_files.At, offset: u64, blocks
     e.docx.refresh_formats()
     if nodes.is_empty() { fail error("There is nothing to paste.") }
     let joins = is_only_text(blocks)
-    if joins { e.lend_look(at, offset, nodes[0])? }
-    e.put_nodes(at, offset, nodes, Whole { first: !joins, last: !joins })?
+    let place = e.clear_around(at, offset)?
+    if joins { e.lend_look(at, place, nodes[0])? }
+    e.put_nodes(at, place, nodes, Whole { first: !joins, last: !joins })?
 }
 
 /// Gives new text that joins a paragraph the font, size, and color of the text before it where it has none of its own.
@@ -237,10 +238,10 @@ priv fn Editor.rich_picture(mut e: Editor, tree: u64, room: f64, picture: office
     let scale = std.num.min(std.num.min(room / width, 620.0 / height), 1.0)
     let stored = e.store_bytes(tree, picture.bytes, "Picture")?
     let run = e.picture_run(tree, room, stored, PictureSpec {
-        name: "Picture", alt: "${picture.alt}", width: .Some(std.num.max(width * scale, 1.0)), height: .Some(std.num.max(height * scale, 1.0)),
+        name: "Picture", title: "", alt: "${picture.alt}", width: .Some(std.num.max(width * scale, 1.0)), height: .Some(std.num.max(height * scale, 1.0)),
     })?
     let .Some(link) = e.usable_link(picture.link, mut lists) else { return .Some(run) }
-    let wrapper = e.link_element(tree, link)?
+    let wrapper = e.link_element(tree, link, "")?
     e.docx.package.trees[tree].append(wrapper, run)
     .Some(wrapper)
 }

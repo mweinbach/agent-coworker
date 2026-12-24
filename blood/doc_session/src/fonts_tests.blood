@@ -1,0 +1,142 @@
+/// Documents that bring their own fonts, and share one `TextFonts`.
+namespace doc_session
+
+/// A font of the program: 0 is the normal one, 1 the bold one, 2 the italic one.
+fn program_font(nth: u64) -> Vec<u8> needs { drawing_fonts.FontFiles } {
+    let book = fonts().book
+    let id = book.face("Noto Sans", drawing_fonts.Emphasis { bold: nth == 1, italic: nth == 2 })
+    book.font(id).bytes().to_vec()
+}
+
+/// Text in the font "Mine", which is that font of the program.
+fn own_font_file(nth: u64) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let mine = "<w:r><w:rPr><w:rFonts w:ascii=\"Mine\" w:hAnsi=\"Mine\"/></w:rPr><w:t>${times(60, "wide words ")}</w:t></w:r>"
+    let contents = "<w:p>${field_mark("begin")}${code_of("TOC \\u")}${field_mark("separate")}${run("old")}${field_mark("end")}</w:p>"
+    let p = office_files.Package.open(document_with("<w:p>$mine</w:p><w:p>$mine</w:p>$contents<w:p><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr>${run("Heading")}</w:p>", [])?, .Word)?
+    p.add_part("word/fontTable.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml", std.bytes.of_str("<w:fonts $NAMESPACES><w:font w:name=\"Mine\"><w:embedRegular r:id=\"rId1\"/></w:font></w:fonts>"))?
+    p.add_part("word/fonts/font1.ttf", "application/x-font-ttf", program_font(nth))?
+    p.set("word/_rels/fontTable.xml.rels", std.bytes.of_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$RELS/font\" Target=\"fonts/font1.ttf\"/></Relationships>"))
+    let links = p.text("word/_rels/document.xml.rels")?
+    p.set("word/_rels/document.xml.rels", std.bytes.of_str(links.replace("</Relationships>", "<Relationship Id=\"rTable\" Type=\"$RELS/fontTable\" Target=\"fontTable.xml\"/></Relationships>")))
+    p.save()?
+}
+
+fn glyph_faces(ops: Vec<drawing.Op>, mut out: Vec<drawing.FaceId>) {
+    for op in ops { match op {
+        // The headings have the font of the program.
+        .Glyphs(g) => if g.text.contains("w") { out.push(g.face) }
+        .Group(g) => glyph_faces(g.ops, mut out)
+        _ => {}
+    } }
+}
+
+/// Where the lines of the first page end, and whether its letters are from that font of the program.
+fn Session.seen(mut s: Session, mut fonts: drawing_text.TextFonts, nth: u64) -> (Vec<u64>, bool) needs { drawing_fonts.FontFiles } {
+    let .Some(shown) = s.page(mut fonts, 0) else { return ([], false) }
+    let page = shown.to_owned()
+    let faces: Vec<drawing.FaceId> = []
+    glyph_faces(page.page.ops, mut faces)
+    let ends: Vec<u64> = []
+    for line in page.lines { ends.push(line.end) }
+    let wanted = program_font(nth)
+    let is_right = !faces.is_empty()
+    for face in faces { if fonts.book.font(face).bytes() != wanted.view_of() { is_right = false } }
+    (ends, is_right)
+}
+
+fn own_session(nth: u64) -> Session needs { drawing_fonts.FontFiles } fails { Error, office_files.Error } { Session.open(own_font_file(nth)?, OpenOptions { author: "Ann", origin: nth + 1 })? }
+
+test "two sessions with different fonts of one name don't change each other" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let shared = fonts()
+        let (a, b) = (own_session(1)?, own_session(2)?)
+        // What each of them is without the other one.
+        let (alone, other) = (own_session(1)?, own_session(2)?)
+        let (own, own_other) = (fonts(), fonts())
+        for round in 0..4u64 {
+            let (lines, is_right) = alone.seen(mut own, 1)
+            assert is_right && a.seen(mut shared, 1) == (lines.clone(), true)
+            let (other_lines, is_other_right) = other.seen(mut own_other, 2)
+            assert is_other_right && b.seen(mut shared, 2) == (other_lines.clone(), true)
+            assert lines != other_lines
+            // Everything that asks for places uses the right fonts too, after edits as well.
+            for step in ["bold ", "wide", " "] {
+                a.insert(step)?
+                alone.insert(step)?
+                b.insert("x$step")?
+                other.insert("x$step")?
+                assert a.caret(mut shared) == alone.caret(mut own)
+                assert b.caret(mut shared) == other.caret(mut own_other)
+            }
+            a.go(mut shared, .Line(.Forward), .Caret)
+            alone.go(mut own, .Line(.Forward), .Caret)
+            b.go(mut shared, .Up, .SelectionEnd)
+            other.go(mut own_other, .Up, .SelectionEnd)
+            assert a.caret(mut shared) == alone.caret(mut own)
+            assert b.selection_on(mut shared, 0) == other.selection_on(mut own_other, 0)
+            while a.work_on_pages(mut shared, 100) { let _ = b.work_on_pages(mut shared, 100) }
+            if round == 2 {
+                let _ = a.undo()?
+                let _ = alone.undo()?
+            }
+        }
+    }
+}
+
+test "a save leaves the fonts of the document in its pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let shared = fonts()
+        let s = own_session(1)?
+        let before = s.seen(mut shared, 1)
+        for _ in 0..2u64 {
+            s.change(.None) { t =>
+                let _ = t.run(.UpdateTableOfContents)?
+            }?
+            assert s.seen(mut shared, 1).1
+            let version = s.layout_version()
+            let _ = s.save(mut shared)?
+            assert s.layout_version() != version
+            assert s.seen(mut shared, 1) == before
+        }
+        s.update_contents(mut shared)?
+        let (_, is_right) = s.seen(mut shared, 1)
+        assert is_right
+    }
+}
+
+test "closing a session frees its fonts, and no others are lost" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let shared = fonts()
+        let (a, b) = (own_session(1)?, own_session(2)?)
+        let _ = a.seen(mut shared, 1)
+        let before = b.seen(mut shared, 2)
+        Session.close(move a, mut shared)
+        assert b.seen(mut shared, 2) == before
+        assert shared.book.has_family("Mine")
+        Session.close(move b, mut shared)
+        assert !shared.book.has_family("Mine")
+        // One that was never shown.
+        Session.close(own_session(1)?, mut shared)
+        assert !shared.book.has_family("Mine")
+    }
+}
+
+test "fonts change with the file, and with going back to the one before" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let shared = fonts()
+        let s = own_session(1)?
+        let before = s.seen(mut shared, 1)
+        assert before.1
+        s.renew(own_session(2)?)
+        let after = s.seen(mut shared, 2)
+        assert after.1 && after.0 != before.0
+        assert s.undo()?
+        assert s.seen(mut shared, 1) == before
+        assert s.redo()?
+        assert s.seen(mut shared, 2) == after
+        // A document without fonts of its own, which doesn't show anything before it is closed.
+        s.renew(Session.open(sample("plain")?, OpenOptions { author: "Ann", origin: 9 })?)
+        Session.close(move s, mut shared)
+        assert !shared.book.has_family("Mine")
+    }
+}

@@ -27,13 +27,14 @@ fn Dice.word(mut d: Dice) -> str {
 
 fn Dice.motion(mut d: Dice) -> Motion {
     let side = d.side()
-    match d.below(8) {
+    match d.below(9) {
         0 | 1 => .Character(side)
         2 => .Word(side)
         3 => .Line(side)
         4 => .Paragraph(side)
         5 => if d.chance(20) { .Document(side) } else { .Character(side) }
         6 => .Up
+        7 => .Screen(side, 150.0)
         _ => .Down
     }
 }

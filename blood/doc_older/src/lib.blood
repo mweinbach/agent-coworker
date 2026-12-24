@@ -13,16 +13,17 @@
 /// - In a restricted document, the places that some people may change stay open for them, and locked styles stay locked. See
 ///   [[LOST_EXCEPTIONS]] for the few that the file doesn't say enough about.
 /// - A bookmark at a place between two characters begins before it ends. Rust writes the end first, and links to it are lost.
-/// - Text in a cell that is one with its left one stands at the end of that cell. Word itself never writes any there, and doesn't show
-///   what other programs do.
 /// - The marks around a content control aren't text. Rust shows them as `<` and `>`.
 /// - A picture in the text that can't be read is counted, and the text of boxes in headers that no shape holds stands at the end.
 /// - Files from before Word 6 are read, where Rust refuses them. `early` makes a file of Word 6 out of one of Word 2.
 /// - A field that shows a symbol, as old bullets are, becomes that symbol. Word stores no result for it, so Rust shows nothing.
 /// - Equations of the old equation editor and of MathType become equations of Word, so that they can be changed. Rust shows their
 ///   picture. [[equation_of]] does this for objects of other formats too.
-/// - An object whose picture is only in its own folder shows that. Rust leaves it out.
+/// - An object whose picture is only in its own folder shows that. Rust leaves it out. That objects are pictures now is said for
+///   all of them.
 /// - Small text over other text (`EQ \* jc2 ..`) becomes that of new documents (`w:ruby`), which other programs know too.
+/// - Documents of Word 2003 as XML ([[read_word_xml]]) and packages in one XML file ([[read_flat_package]]) become a `.docx`. Embedded
+///   objects show as pictures, macros are left out, and both are said. Rust doesn't read these.
 /// - The names of streams have no capitals of their own, as the format says.
 /// - The texts of code pages are those of `code_pages`.
 ///
@@ -45,15 +46,16 @@ pub fn is_doc(bytes: [u8]) -> bool { office_files.is_compound(bytes) || early_ki
 /// Reads a document with its formatting.
 pub fn read(bytes: [u8]) -> Document fails { doc_files.Error } { read_as(bytes, .All)? }
 
-fn read_as(bytes: [u8], scope: Scope) -> Document fails { doc_files.Error } {
-    let joined = Joined {}
-    // The second time, all is known.
-    for _ in 0..2 { if read_with(bytes, scope, mut joined)? is .Some(made) { return made } }
-    fail damaged()
+/// What is taken from a file.
+@derive(Copy, Eq)
+enum Scope {
+    All
+    /// As the version in Rust does, for comparisons: text in joined cells gets lost, content controls have `<` and `>` around them, pictures in the text that can't
+    /// be read aren't mentioned, and neither is text of boxes in headers that no shape holds.
+    LikeRust
 }
 
-/// Reads a document whose cells are joined as said. None when others turn out to be so, which are then in `joined`.
-fn read_with(bytes: [u8], scope: Scope, mut joined: Joined) -> Option<Document> fails { doc_files.Error } {
+fn read_as(bytes: [u8], scope: Scope) -> Document fails { doc_files.Error } {
     let file = open_file(bytes)?
     let text = read_text(file)?
     let styles = read_styles(file)
@@ -63,18 +65,12 @@ fn read_with(bytes: [u8], scope: Scope, mut joined: Joined) -> Option<Document> 
     let settings = read_settings(b.file)
     let sections = read_sections(b.file)
     let w = new_walker(b, lists, scope)
-    let is_first = joined.cells.is_empty()
-    w.joined = std.mem.replace(mut joined, Joined {})
     w.write_boxes(b)?
     let footnotes = w.write_notes(b, .Footnote)?
     let endnotes = w.write_notes(b, .Endnote)?
     let comments = w.write_comments(b)?
     let bands = w.write_bands(b, mut sections, settings.separators)?
     let body = w.write_body(b, sections)?
-    if is_first && !w.found.cells.is_empty() {
-        joined = std.mem.replace(mut w.found, Joined {})
-        return .None
-    }
     body.xml = w.exceptions.fill(w.signs.fill(std.mem.take(mut body.xml)))
     for one in mut footnotes { one.xml = w.exceptions.fill(w.signs.fill(std.mem.take(mut one.xml))) }
     for one in mut endnotes { one.xml = w.exceptions.fill(w.signs.fill(std.mem.take(mut one.xml))) }
@@ -92,7 +88,7 @@ fn read_with(bytes: [u8], scope: Scope, mut joined: Joined) -> Option<Document> 
         is_gutter_at_top: settings.is_gutter_at_top, footnote_format: settings.footnote_format, endnote_format: settings.endnote_format,
         properties: read_properties(b.file), macros, latent_styles: if scope == .All { read_latent(b.file) } else { .None },
     }
-    .Some(Document { parts, notes })
+    Document { parts, notes }
 }
 
 /// The text of the body, notes, comments and text boxes, for documents that are too long to show with their formatting. Fields

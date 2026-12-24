@@ -20,6 +20,7 @@ fn Editor.run_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
         .Move(o) => {
             let span = e.span(o.blocks)?
             let place = e.place(o.after, o.before, .None)?
+            e.check_move(span.tree, span.nodes)?
             let moved = e.move_blocks(span.tree, span.nodes, place)?
             done("moved ${count_word(moved.len(), "block")}", e.ids(span.tree, moved))
         }
@@ -117,6 +118,7 @@ fn Editor.run_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
             e.join(at)?
             done("joined the paragraphs", e.own_id(at))
         }
+        .FillIn(o) => e.run_fill_in(o)?
         .PageSetup(o) => {
             e.warn_untracked("Page settings")
             let sections = e.section_range(o.section)?

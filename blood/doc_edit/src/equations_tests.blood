@@ -84,3 +84,53 @@ test "operations write equations as LaTeX" {
         assert said.contains(wanted)
     }
 }
+
+priv fn formula(letters: str) -> str {
+    let out = "<m:oMath>"
+    for c in letters.split("|") { out.push("<m:r><w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr><m:t>$c</m:t></m:r>") }
+    out.push("</m:oMath>")
+    out
+}
+
+test "replacing text also replaces letters in equations" {
+    let body = "<w:p><w:r><w:t xml:space=\"preserve\">Speed v is </w:t></w:r>${formula("v|=s")}<w:r><w:t>.</w:t></w:r></w:p>${para_of(formula("v"))}<w:p><w:ins w:id=\"5\" w:author=\"Bob\" w:date=\"2024-01-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">new </w:t></w:r>${formula("V")}<w:r><w:t xml:space=\"preserve\"> end</w:t></w:r></w:ins></w:p>"
+    let file = with_body(create(NewDocument { markdown: .Some("One") }, sample_options(false))?.bytes, body)?
+    for (op, wanted, said) in [
+        ("'find':'v','replace':'u'", "Speed u is {u=s}.|{u}|new {u} end", "replaced 4 matches, 3 of them in equations"),
+        ("'find':'V','replace':'w','match_case':true", "Speed v is {v=s}.|{v}|new {w} end", "replaced 1 match in an equation"),
+        // An equation without anything left goes.
+        ("'find':'v','replace':''", "Speed  is {=s}.|new  end", "replaced 4 matches, 3 of them in equations"),
+        ("'find':'speed','replace':'Pace'", "Pace v is {v=s}.|{v}|new {V} end", "replaced 1 match"),
+    ] {
+        for track in [false, true] {
+            let done = apply(file, sample_ops("[{'op':'replace_text',$op}]")?, sample_options(track))?
+            assert done.outcomes[0].summary == said
+            let new = open_file(done.bytes)?
+            if !track { assert texts_with_latex(new) == wanted } else {
+                // The old equation is still there, for the one who decides.
+                let accepted = apply(done.bytes, sample_ops("[{'op':'accept_changes'}]")?, sample_options(false))?
+                assert texts_with_latex(open_file(accepted.bytes)?) == wanted
+                let rejected = apply(done.bytes, sample_ops("[{'op':'reject_changes','author':'${sample_options(true).author}'}]")?, sample_options(false))?
+                assert texts_with_latex(open_file(rejected.bytes)?) == "Speed v is {v=s}.|{v}|new {V} end"
+                assert !body_xml(new).contains("<w:ins><w:ins")
+            }
+        }
+    }
+    for (op, wanted) in [
+        ("'find':'=s','replace':'u','whole_word':true", "\"=s\" was only found in an equation, where \"whole_word\" doesn't look."),
+        ("'find':'s=','replace':'u'", "\"s=\" was not found."),
+    ] {
+        let said = try apply(file, sample_ops("[{'op':'replace_text',$op}]")?, sample_options(false))
+        assert said is .Err(e) && e.message.contains(wanted)
+    }
+}
+
+test "equations that may not be edited stay as they are" {
+    let edit = sample_ops("[{'op':'replace_text','find':'v','replace':'u'}]")?
+    let closed = try apply(restricted(protected("readOnly"), para_of(formula("v")))?, edit, EditOptions {})
+    assert closed is .Err(e) && e.kind != .Other
+    let open = apply(restricted(protected("readOnly"), "${para_of(open_for_all(1, formula("v")))}")?, edit, EditOptions {})?
+    assert texts_with_latex(open_file(open.bytes)?) == "{u}"
+    let marked = apply(restricted(protected("trackedChanges"), para_of(formula("v")))?, edit, sample_options(true))?
+    assert body_xml(open_file(marked.bytes)?).contains("<w:del ")
+}

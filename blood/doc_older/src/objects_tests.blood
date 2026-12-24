@@ -129,6 +129,14 @@ test "an object without a picture in the text has its own" {
     assert none.notes.len() == 2
 }
 
+test "an object that shows as an ordinary picture is said" {
+    // Word has the object at the sign between the code and the result of the field, and the picture in the result.
+    let made = build(with_object(run("shown"), [("\x01CompObj", [1, 2])])?)?
+    assert made.notes == ["Embedded objects show as pictures."] && made.body().contains("shown")
+    // One that isn't in the file any more.
+    assert build(with_object(run("shown"), [])?)?.notes == ["Embedded objects show as pictures."]
+}
+
 test "small text over other text says how it is spoken" {
     let doc = new_doc()
     let special = SPECIAL.to_vec()

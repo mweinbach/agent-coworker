@@ -1,0 +1,309 @@
+/// Filling in forms: old form fields and content controls, with their prompts.
+namespace doc_edit
+
+fn old_field(name: str, settings: str, result: str) -> str {
+    "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"$name\"/><w:enabled/>$settings</w:ffData></w:fldChar></w:r><w:r><w:instrText> FORM </w:instrText></w:r>${field_mark("separate")}$result${field_mark("end")}"
+}
+
+fn sdt(props: str, inner: str) -> str { "<w:sdt><w:sdtPr>$props</w:sdtPr><w:sdtContent>$inner</w:sdtContent></w:sdt>" }
+
+fn prompt_run(text: str) -> str { "<w:r><w:rPr><w:rStyle w:val=\"PlaceholderText\"/></w:rPr><w:t>$text</w:t></w:r>" }
+
+priv const PROMPT_PROPS: str = "<w:placeholder><w:docPart w:val=\"none\"/></w:placeholder><w:showingPlcHdr/>"
+
+priv const BOX: str = "<w14:checkbox><w14:checked w14:val=\"0\"/><w14:checkedState w14:val=\"2612\" w14:font=\"MS Gothic\"/><w14:uncheckedState w14:val=\"2610\" w14:font=\"MS Gothic\"/></w14:checkbox>"
+
+priv const LIST: str = "<w:dropDownList><w:listItem w:displayText=\"Red wine\" w:value=\"r\"/><w:listItem w:displayText=\"White wine\" w:value=\"w\"/></w:dropDownList>"
+
+/// One of each field, each in a paragraph with a word before it.
+fn form_body() -> str {
+    let parts = [
+        old_field("Name", "<w:textInput><w:maxLength w:val=\"8\"/></w:textInput>", words(EMPTY_FIELD)), old_field("Member", "<w:checkBox><w:sizeAuto/><w:default w:val=\"0\"/></w:checkBox>", ""),
+        old_field("Color", "<w:ddList><w:listEntry w:val=\"red\"/><w:listEntry w:val=\"blue\"/></w:ddList>", ""), sdt("<w:alias w:val=\"City\"/><w:tag w:val=\"city\"/>$PROMPT_PROPS<w:text/>", prompt_run("Where?")),
+        sdt("<w:alias w:val=\"Agree\"/>$BOX", "<w:r><w:rPr><w:rFonts w:ascii=\"MS Gothic\" w:hint=\"eastAsia\"/></w:rPr><w:t>☐</w:t></w:r>"), sdt("<w:alias w:val=\"Wine\"/>$PROMPT_PROPS$LIST", prompt_run("Pick")),
+        sdt("<w:alias w:val=\"Day\"/>$PROMPT_PROPS<w:date><w:dateFormat w:val=\"dddd, d MMMM yyyy\"/><w:lid w:val=\"en-US\"/></w:date>", prompt_run("When?")),
+        sdt("<w:alias w:val=\"Drink\"/><w:comboBox><w:listItem w:displayText=\"Tea\" w:value=\"t\"/></w:comboBox>", words("Milk")),
+    ]
+    let out = ""
+    for part in parts { out.push(para_of("${words("a ")}$part${words(" z")}")) }
+    "$out${para_of(words("end"))}"
+}
+
+fn text_at_place(e: Editor, i: u64) -> str fails { Error } { e.para(place(e, i)?).text }
+
+test "the fields of a form are listed with what they take" {
+    let e = guarded_editor(protected("forms"), form_body())?
+    let said = ""
+    for f in e.form_fields() { said.push("${f.id} ${f.kind} ${f.name} '${f.value}' '${f.prompt}' ${f.is_checked} ${std.text.join(f.choices, "|")} ${f.is_open}\n") }
+    assert said == "#1 FieldKind.Text Name '' '' false  true
+#2 FieldKind.Checkbox Member '' '' false  true
+#3 FieldKind.Choice Color 'red' '' false red|blue true
+#4 FieldKind.Text City '' 'Where?' false  true
+#5 FieldKind.Checkbox Agree '' '' false  true
+#6 FieldKind.Choice Wine '' 'Pick' false Red wine|White wine true
+#7 FieldKind.Date Day '' 'When?' false  true
+#8 FieldKind.ChoiceOrText Drink 'Milk' '' false Tea true
+"
+    assert e.form_fields()[3].block == id_at(e, 3)
+}
+
+test "every kind of field can be filled in where only that is allowed" {
+    for kind in ["forms", "none", "trackedChanges"] {
+        let e = guarded_editor(if kind == "none" { "" } else { protected(kind) }, form_body())?
+        // What an old checkbox or list shows can't be tracked.
+        let old = if kind == "trackedChanges" { "restricted" } else { "ok" }
+        for (field, value) in [("Name", "'Ada'"), ("Member", "true"), ("Color", "'blue'"), ("city", "'Rome'"), ("Agree", "true"), ("Wine", "'w'"), ("Day", "'2026-01-31'"), ("Drink", "'Juice'")] {
+            assert "$kind $field ${told(mut e, "{'op':'fill_in','field':'$field','value':$value}")?}" == "$kind $field ${if field == "Member" || field == "Color" { old } else { "ok" }}"
+        }
+        let shown: Vec<str> = []
+        for i in 0..8u64 { shown.push(text_at_place(e, i)?) }
+        assert "$kind ${std.text.join(shown, "/")}" == "$kind a Ada z/a  z/a  z/a Rome z/a ☒ z/a White wine z/a Saturday, 31 January 2026 z/a Juice z"
+        let xml = body_xml(e.docx)
+        for part in ["<w:checked w:val=\"1\"/></w:checkBox>", "<w:ddList><w:result w:val=\"1\"/>"] { assert "$kind $part ${xml.contains(part)}" == "$kind $part ${old == "ok"}" }
+        for part in ["<w14:checked w14:val=\"1\"/>", "w:lastValue=\"w\"", "w:fullDate=\"2026-01-31T00:00:00Z\""] { assert "$kind $part ${xml.contains(part)}" == "$kind $part true" }
+        assert !xml.contains("showingPlcHdr") && !xml.contains("Where?")
+        // The file can be read again, and says the same.
+        let again = Editor.new(open_file(e.docx.save()?)?, sample_options(false))
+        let values = [f.value.clone() for f in again.form_fields()]
+        assert "$kind ${std.text.join(values, "|")}" == "$kind Ada||${if old == "ok" { "blue" } else { "red" }}|Rome||White wine|Saturday, 31 January 2026|Juice"
+    }
+}
+
+test "a field takes only what its author allows" {
+    let e = guarded_editor(protected("forms"), form_body())?
+    let before = state_of(e)
+    for (field, value, wanted) in [
+        ("Name", "'much too long'", "Only 8 characters fit in this form field."), ("Color", "'green'", "\"green\" is not one of the choices. They are \"red\", \"blue\"."),
+        ("Wine", "'Beer'", "\"Beer\" is not one of the choices. They are \"Red wine\", \"White wine\"."), ("Agree", "'maybe'", "\"maybe\" doesn't say whether to tick the checkbox. Pass true or false."),
+        ("Nobody", "'x'", "There is no field with the name \"Nobody\". Read the document for the names and ids of its fields."), ("#9", "'x'", "There is no field \"#9\". The document has 8 fields, from #1 on."),
+        ("City", "true", "\"City\" is not a checkbox. Pass its text as \"value\"."),
+    ] {
+        assert told(mut e, "{'op':'fill_in','field':'$field','value':$value}")? == wanted
+        assert state_of(e) == before
+    }
+    // Typing keeps to it as well.
+    let (name, agree, wine) = (id_at(e, 0), id_at(e, 4), id_at(e, 5))
+    assert told(mut e, "{'op':'insert_text','block':'$name','offset':2,'text':'much too long'}")? == "restricted"
+    assert told(mut e, "{'op':'insert_text','block':'$agree','offset':2,'text':'x'}")? == "restricted"
+    assert told(mut e, "{'op':'insert_text','block':'$wine','offset':3,'text':'Beer'}")? != "ok"
+    assert told(mut e, "{'op':'replace_text','find':'☐','replace':'☒'}")? == "restricted"
+    assert state_of(e) == before
+}
+
+test "fields that are locked, off or closed can't be filled in" {
+    let off = old_field("Off", "<w:checkBox><w:sizeAuto/></w:checkBox>", "").replace("<w:enabled/>", "<w:enabled w:val=\"0\"/>")
+    let sum = old_field("Sum", "<w:textInput><w:type w:val=\"calculated\"/></w:textInput>", words("12"))
+    let e = guarded_editor(protected("forms"), "${para_of(off)}${para_of(sum)}${para_of(sdt("<w:alias w:val=\"Shut\"/><w:lock w:val=\"sdtContentLocked\"/>$BOX", words("☐")))}")?
+    for f in e.form_fields() { assert "${f.name} ${f.is_open}" == "${f.name} false" }
+    assert told(mut e, "{'op':'fill_in','field':'Off','value':true}")? == "restricted"
+    assert told(mut e, "{'op':'fill_in','field':'Sum','value':'1'}")? == "Word works out what this form field shows, so it can't be filled in."
+    assert told(mut e, "{'op':'fill_in','field':'Shut','value':true}")? == "restricted"
+    let sum_id = id_at(e, 1)
+    assert told(mut e, "{'op':'insert_text','block':'$sum_id','offset':1,'text':'9'}")? == "restricted"
+    // In a document that can only be read, a control is open where the author left an exception.
+    let read = guarded_editor(protected("readOnly"), "${para_of(sdt("<w:alias w:val=\"A\"/>$BOX", words("☐")))}${para_of(open_for_all(1, sdt("<w:alias w:val=\"B\"/>$BOX", words("☐"))))}")?
+    assert [f.is_open for f in read.form_fields()] == [false, true]
+    assert told(mut read, "{'op':'fill_in','field':'A','value':true}")? == "restricted"
+    assert told(mut read, "{'op':'fill_in','field':'B','value':true}")? == "ok"
+    // The same with both boxes looking alike, so that only the settings change.
+    let alike = BOX.replace("2612", "2610")
+    let same = guarded_editor(protected("readOnly"), para_of(sdt("<w:alias w:val=\"A\"/>$alike", words("☐"))))?
+    assert told(mut same, "{'op':'fill_in','field':'A','value':true}")? == "restricted"
+}
+
+test "a checkbox can have a font of symbols" {
+    let box = "<w14:checkbox><w14:checked w14:val=\"1\"/><w14:checkedState w14:val=\"00FE\" w14:font=\"Wingdings\"/><w14:uncheckedState w14:val=\"00A8\" w14:font=\"Wingdings\"/></w14:checkbox>"
+    let e = guarded_editor(protected("forms"), para_of(sdt("<w:tag w:val=\"box\"/>$box", "<w:r><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/></w:r>")))?
+    assert e.form_fields()[0].is_checked
+    assert told(mut e, "{'op':'fill_in','field':'box','value':false}")? == "ok"
+    assert body_xml(e.docx).contains("<w:sym w:font=\"Wingdings\" w:char=\"F0A8\"/>") && !body_xml(e.docx).contains("F0FE")
+    assert told(mut e, "{'op':'fill_in','field':'#1','value':'yes'}")? == "ok"
+    assert body_xml(e.docx).contains("F0FE")
+}
+
+test "typing in a prompt takes its place, and it is back when the text is gone" {
+    for settings in ["", protected("forms")] {
+        let e = guarded_editor(settings, form_body())?
+        let at = place(e, 3)?
+        for offset in 2..=8u64 {
+            let start = e.version()
+            assert e.typing_place(at, offset) == (Stretch { start: 2, end: 8 })
+            e.insert_runs(at, offset, [Run { text: "Rome" }])?
+            assert text_at_place(e, 3)? == "a Rome z"
+            assert !body_xml(e.docx).contains("Where?")
+            e.insert_runs(at, 6, [Run { text: "!" }])?
+            assert text_at_place(e, 3)? == "a Rome! z"
+            e.delete_range(at, Stretch { start: 2, end: 7 })?
+            assert text_at_place(e, 3)? == "a Click or tap here to enter text. z"
+            assert e.form_fields()[3].value.is_empty() && e.form_fields()[3].prompt == "Click or tap here to enter text."
+            let _ = e.restore(start)
+        }
+        // Deleting in a prompt, or half of it, does nothing to it.
+        let before = state_of(e)
+        e.delete_range(at, Stretch { start: 3, end: 5 })?
+        e.delete_range(at, Stretch { start: 2, end: 8 })?
+        assert state_of(e) == before
+        e.replace_range(at, Stretch { start: 3, end: 5 }, "Oslo")?
+        assert text_at_place(e, 3)? == "a Oslo z"
+    }
+    let e = guarded_editor("", form_body())?
+    let at = place(e, 3)?
+    e.delete_range(at, Stretch { start: 1, end: 4 })?
+    assert text_at_place(e, 3)? == "aWhere? z"
+    let id = id_at(e, 3)
+    assert told(mut e, "{'op':'set_text','block':'$id','text':'a Paris z'}")? == "ok"
+    assert text_at_place(e, 3)? == "a Paris z" && !body_xml(e.docx).contains("<w:alias w:val=\"City\"/><w:tag w:val=\"city\"/>$PROMPT_PROPS")
+}
+
+test "an old text field that is emptied has room to type in again" {
+    let e = guarded_editor(protected("forms"), form_body())?
+    let at = place(e, 0)?
+    let empty = "a $EMPTY_FIELD z"
+    assert text_at_place(e, 0)? == empty
+    e.insert_runs(at, 8, [Run { text: "Ada" }])?
+    assert text_at_place(e, 0)? == "a Ada z"
+    e.delete_range(at, Stretch { start: 2, end: 5 })?
+    assert text_at_place(e, 0)? == empty
+    assert told(mut e, "{'op':'fill_in','field':'Name','value':'Eve'}")? == "ok"
+    assert told(mut e, "{'op':'fill_in','field':'Name','value':''}")? == "ok"
+    assert text_at_place(e, 0)? == empty
+}
+
+test "what the author wrote for an empty control comes back from the building blocks" {
+    let p = office_files.Package.open(with_body(sample("x")?, para_of("${words("a ")}${sdt("<w:alias w:val=\"City\"/><w:placeholder><w:docPart w:val=\"ABC\"/></w:placeholder><w:text/>", words("Rome"))}"))?, .Word)?
+    p.add_part("word/glossary/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml", std.bytes.of_str("<w:glossaryDocument xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docParts><w:docPart><w:docPartPr><w:name w:val=\"XYZ\"/></w:docPartPr><w:docPartBody>${para_of(words("no"))}</w:docPartBody></w:docPart><w:docPart><w:docPartPr><w:name w:val=\"ABC\"/></w:docPartPr><w:docPartBody>${para_of(prompt_run("Your city"))}</w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"))?
+    let _ = p.relate("word/document.xml", "glossaryDocument", .Part("word/glossary/document.xml"))?
+    let e = Editor.new(open_file(p.save()?)?, sample_options(false))
+    let at = place(e, 0)?
+    e.delete_range(at, Stretch { start: 2, end: 6 })?
+    assert text_at_place(e, 0)? == "a Your city"
+    assert body_xml(e.docx).contains("<w:showingPlcHdr/><w:text/>") && body_xml(e.docx).contains("PlaceholderText")
+    e.insert_runs(at, 4, [Run { text: "Bonn" }])?
+    assert text_at_place(e, 0)? == "a Bonn"
+}
+
+test "a prompt around a whole paragraph is replaced by typing, a new paragraph and pasting" {
+    let body = "${para_of(words("one"))}${sdt("<w:alias w:val=\"Text\"/>$PROMPT_PROPS", para_of(prompt_run("Write here")))}${para_of(words("two"))}"
+    for settings in ["", protected("forms")] {
+        let e = guarded_editor(settings, body)?
+        let start = e.version()
+        let at = place(e, 1)?
+        e.insert_runs(at, 4, [Run { text: "mine" }])?
+        assert text_at_place(e, 1)? == "mine"
+        let _ = e.restore(start)
+        let new = e.split(at, 4)?
+        e.insert_runs(new, 0, [Run { text: "below" }])?
+        assert body_xml(e.docx).contains("below</w:t></w:r></w:p></w:sdtContent>") && !body_xml(e.docx).contains("Write here")
+        let _ = e.restore(start)
+        let rich = office_html.read("<p>a <b>bold</b> word</p><p>and more</p>")
+        let end = e.paste_rich(at, 4, rich)?
+        assert e.para(end.at).text == "and more" && end.offset == 8
+        assert text_at_place(e, 1)? == "a bold word" && !body_xml(e.docx).contains("showingPlcHdr")
+        let _ = e.restore(start)
+        let inline = guarded_editor(settings, form_body())?
+        let city = place(inline, 3)?
+        let caret = inline.paste_rich(city, 4, rich)?
+        assert text_at_place(inline, 3)? == "a a bold word and more z" && caret.offset == 22
+    }
+}
+
+test "the app can ask whether a place may be edited" {
+    let e = guarded_editor(protected("forms"), form_body())?
+    let start = state_of(e)
+    let said = ""
+    for i in 0..9u64 {
+        let at = place(e, i)?
+        let text = text_at_place(e, i)?
+        let from: u64 = 0
+        for c in "$text ".chars() {
+            if from <= text.len() { said.push(if e.can_edit(at, Stretch { start: from, end: from }) { "+" } else { "-" }) }
+            from += std.text.scalar_len(std.text.from_scalar(c).byte(0))
+        }
+        said.push(" ")
+    }
+    // The first is an old field with five wide spaces, then a checkbox and a list of the old kind.
+    assert said == "--++++++-- ----- ----- --+++++++-- ------ --------- --++++++-- --+++++-- ---- "
+    assert state_of(e) == start
+    let at = place(e, 7)?
+    assert e.can_edit(at, Stretch { start: 2, end: 6 }) && !e.can_edit(at, Stretch { start: 1, end: 4 })
+    let .Some(field) = e.field_at(at, 3) else { fail error("There is a field.") }
+    assert field.name == "Drink" && field.id == "#8" && field.is_open && e.field_at(at, 0) is .None
+    let read = guarded_editor(protected("readOnly"), para_of("${words("no ")}${open_for_all(1, words("yes"))}${words(" no")}"))?
+    let first = place(read, 0)?
+    assert [read.can_edit(first, Stretch { start: i, end: i }) for i in 0..=9u64] == [false, false, false, true, true, true, true, false, false, false]
+    read.set_restraint(.Override)
+    assert read.can_edit(first, Stretch { start: 0, end: 9 })
+}
+
+test "whether a place may be edited is what happens when somebody types there" {
+    let bodies = [
+        form_body(), "${para_of("${words("ab")}${open_for_all(1, words("cd"))}${words("ef")}")}${para_of(open_for_all(2, ""))}${sdt("", para_of(words("in")))}", "${sdt("<w:lock w:val=\"contentLocked\"/>", para_of(words("shut")))}${para_of("${words("a")}${sdt("<w:lock w:val=\"sdtContentLocked\"/>", words("b"))}${words("c")}")}",
+        "<w:p><w:pPr><w:sectPr><w:formProt w:val=\"0\"/></w:sectPr></w:pPr>${words("free")}</w:p>${para_of(words("closed"))}",
+    ]
+    for kind in ["readOnly", "comments", "forms", "trackedChanges", ""] { for b in 0..bodies.len() {
+        let e = guarded_editor(if kind.is_empty() { "" } else { protected(kind) }, bodies[b])?
+        for i in 0..targets_of(e.docx).paras.len() {
+            let at = place(e, i)?
+            let text = text_at_place(e, i)?
+            for offset in 0..=text.len() {
+                if !text.is_char_boundary(offset) { continue }
+                let start = e.version()
+                let says = e.can_edit(at, Stretch { start: offset, end: offset })
+                let done = try e.insert_runs(at, offset, [Run { text: "7" }])
+                assert "$kind $b $i $offset $says" == "$kind $b $i $offset ${done.is_ok()}"
+                let _ = e.restore(start)
+            }
+        }
+    } }
+}
+
+test "a locked control can't be moved" {
+    for lock in ["sdtLocked", "sdtContentLocked"] {
+        let e = guarded_editor("", "${para_of(words("one"))}${para_of("${words("a")}${locked_control(lock, words("in"))}")}${para_of(words("two"))}")?
+        let before = state_of(e)
+        let (one, held, two) = (id_at(e, 0), id_at(e, 1), id_at(e, 2))
+        assert told(mut e, "{'op':'move','block':'$held','after':'$two'}")? == "restricted"
+        assert told(mut e, "{'op':'move','block':'$one','to':'$held','after':'$two'}")? == "restricted"
+        // The same by cutting and pasting in one change.
+        let copied = e.copy_ranges([CopyRange { at: place(e, 1)?, part: Stretch { start: 0, end: 3 } }])?
+        assert e.begin_change()
+        let start = e.version()
+        e.delete_blocks(e.docx.main, [place(e, 1)?.node])?
+        let _ = e.paste(place(e, 1)?, 3, copied, .ThisDocument)?
+        assert is_refused(try e.end_change())
+        let _ = e.restore(start)
+        assert state_of(e) == before
+        assert told(mut e, "{'op':'move','block':'$one','after':'$two'}")? == "ok"
+    }
+}
+
+test "the copy of a text box for old programs is part of what is restricted" {
+    let copy = "<w:r><mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice Requires=\"wps\"><w:drawing/></mc:Choice><mc:Fallback><w:pict><w:txbxContent>${para_of(added(3, words("old")))}</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r>"
+    for kind in ["readOnly", "comments", "forms"] {
+        let e = guarded_editor(protected(kind), "${para_of("${words("a")}$copy")}${para_of(open_for_all(1, words("open")))}")?
+        let before = state_of(e)
+        assert told(mut e, "{'op':'accept_changes'}")? != "ok"
+        assert state_of(e) == before
+    }
+    let held = guarded_editor("", "${locked_control("contentLocked", para_of("${words("a")}$copy"))}${para_of(added(4, words("mine")))}")?
+    assert told(mut held, "{'op':'accept_changes'}")? == "restricted"
+}
+
+test "a paragraph with the edge of an exception can go when all of it is open" {
+    let body = "<w:p><w:permStart w:id=\"1\" w:edGrp=\"everyone\"/>${words("one")}</w:p>${para_of(words("two"))}${para_of("${words("three")}<w:permEnd w:id=\"1\"/>${words("shut")}")}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let (one, two, three) = (id_at(e, 0), id_at(e, 1), id_at(e, 2))
+    assert told(mut e, "{'op':'delete','block':'$one'}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$two','offset':0,'text':'x'}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$three','offset':7,'text':'x'}")? == "restricted"
+    assert told(mut e, "{'op':'delete','block':'$three'}")? == "restricted"
+    assert body_xml(e.docx).split("<w:permStart ").len() == 2 && body_xml(e.docx).split("<w:permEnd ").len() == 2
+}
+
+test "dates are shown as a control asks for" {
+    let day = Day { year: 2026, month: 3, day: 5 }
+    for (format, language, wanted) in [("d/M/yyyy", "de-DE", "5/3/2026"), ("dd.MM.yy", "de-DE", "05.03.26"), ("MMM d, yyyy", "en-US", "Mar 5, 2026"), ("d 'of' MMMM", "en-GB", "5 of March"), ("yyyy年M月d日", "ja-JP", "2026年3月5日"), ("ddd", "en-US", "Thu")] {
+        assert day.in_format(format, language) == .Some(wanted.clone())
+    }
+    assert day.in_format("d. MMMM yyyy", "de-DE") is .None && day.in_format("", "en-US") is .None && Day.read("2026-02-29") is .None && Day.read("2028-02-29") is .Some(_)
+}

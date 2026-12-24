@@ -1,0 +1,97 @@
+/// Flat packages (`<pkg:package>`): all parts of an Office file of today in one XML file. Word saves and opens these as "Word XML
+/// document". Rust doesn't read these files.
+namespace doc_older
+
+priv const FLAT_PACKAGE: str = "http://schemas.microsoft.com/office/2006/xmlPackage"
+/// What all parts can take together.
+priv const MAX_FLAT_BYTES: u64 = 536870912
+
+/// Whether this is a package of Office in one XML file.
+pub fn is_flat_package(bytes: [u8]) -> bool {
+    let (uri, name) = root_name(bytes)
+    uri == FLAT_PACKAGE && name == "package"
+}
+
+/// Makes a real package of a flat one.
+pub fn read_flat_package(bytes: [u8]) -> Vec<u8> fails { doc_files.Error } {
+    let text = xml_text(bytes)?
+    try { unflatten(move text)? } catch {
+        office_files.Error { message } => fail doc_files.Error { message }
+        doc_files.Error { message } => fail doc_files.Error { message }
+    }
+}
+
+priv fn unflatten(move text: str) -> Vec<u8> fails { office_files.Error, doc_files.Error } {
+    let x = office_files.Xml.parse(move text, .Word)?
+    let root = x.root()
+    let package = office_files.Package.empty(.Word)
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    // All at once, because a file can have any number of parts.
+    let types = "${office_files.XML_START}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+    let has_document = false
+    let total: u64 = 0
+    // The names that everything inside can use.
+    let outer: std.BTreeMap<str, str> = std.BTreeMap.new()
+    add_declarations(x, root, mut outer)
+    for part in x.elements(root) {
+        if x.local(part) != "part" { continue }
+        let name = plain_attr(x, part, "name")
+        let type = plain_attr(x, part, "contentType")
+        if name.starts_with("/") { name = "${name[1..]}" }
+        if name.is_empty() || !seen.insert(std.text.ascii_lower_str(name)) { continue }
+        if type.contains("spreadsheetml") && type.contains(".main+xml") { fail doc_files.Error { message: "This is not a Word document: it is a workbook." } }
+        if type.contains("presentationml") && type.contains(".main+xml") { fail doc_files.Error { message: "This is not a Word document: it is a presentation." } }
+        if type.contains("wordprocessingml") && type.contains(".main+xml") || type.contains("ms-word") && type.contains(".main+xml") { has_document = true }
+        for data in x.elements(part) {
+            let bytes: Vec<u8> = []
+            match x.local(data) {
+                "xmlData" => {
+                    let .Some(inner) = x.first_element(data) else { continue }
+                    let known = outer.clone()
+                    add_declarations(x, part, mut known)
+                    add_declarations(x, data, mut known)
+                    bytes = std.bytes.of_str("${office_files.XML_START}${with_declarations(x, inner, known)}")
+                }
+                "binaryData" => {
+                    let .Some(binary) = base64_bytes(x.all_text(data)) else { fail doc_files.Error { message: "The file is damaged: the part \"$name\" can't be read." } }
+                    bytes = move binary
+                }
+                _ => continue
+            }
+            total += bytes.len()
+            if total > MAX_FLAT_BYTES { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+            package.set(name, bytes)
+            if !type.is_empty() && !name.ends_with(".rels") { types.push("<Override PartName=\"/${office_files.escape_attribute(name, .Word)}\" ContentType=\"${office_files.escape_attribute(type, .Word)}\"/>") }
+            break
+        }
+    }
+    if !has_document { fail doc_files.Error { message: "The file has no document." } }
+    types.push("</Types>")
+    package.set("[Content_Types].xml", std.bytes.of_str(types))
+    package.save()?
+}
+
+/// The namespaces that an element declares, by the names of the attributes.
+priv fn add_declarations(x: office_files.Xml, node: office_files.NodeId, mut to: std.BTreeMap<str, str>) {
+    for a in x.attrs(node) { if a.name == "xmlns" || a.name.starts_with("xmlns:") { to.insert(a.name.clone(), a.value.clone()) } }
+}
+
+/// The element as text, with the declarations of the elements around it that it uses.
+priv fn with_declarations(x: office_files.Xml, node: office_files.NodeId, known: std.BTreeMap<str, str>) -> str {
+    let text = x.outer(node)
+    let own: std.BTreeMap<str, str> = std.BTreeMap.new()
+    add_declarations(x, node, mut own)
+    let missing = ""
+    for (name, uri) in known.entries_cloned() {
+        if own.contains(name) || uri == FLAT_PACKAGE { continue }
+        missing.push(" $name=\"${office_files.escape_attribute(uri, .Word)}\"")
+    }
+    let end = x.full_name(node).len() + 1
+    if missing.is_empty() || end > text.len() { return text }
+    "${text[..end]}$missing${text[end..]}"
+}
+
+priv fn plain_attr(x: office_files.Xml, node: office_files.NodeId, name: str) -> str {
+    for a in x.attrs(node) { if a.local() == name { return a.value.clone() } }
+    ""
+}

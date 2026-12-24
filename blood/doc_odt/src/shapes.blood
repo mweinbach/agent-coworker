@@ -232,6 +232,9 @@ fn Reader.content(mut r: Reader, node: Node, kind: str, object: Option<Node>, lo
         let height = first_of(said.height, above_zero(r.files.emu(inside, "min-height"))) ?? HALF_INCH
         return .Some(Content { shown: .Shape(shape), width, height })
     }
+    if object is .Some(inside) {
+        if r.chart(inside) is .Some(at) { return .Some(Content { shown: .Chart(at), width: said.width ?? 6 * INCH, height: said.height ?? 3 * INCH }) }
+    }
     let found = r.picture_in(node, look, said)
     if found.is_some() { return found }
     let width = said.width ?? 6 * INCH

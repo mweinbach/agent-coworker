@@ -212,6 +212,7 @@ pub fn Look.style(l: Look, key: str) -> Option<str> {
             let own = if l.accent == l.text || l.muted == l.accent { "1155CC" } else { accent }
             "<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/>$HIDDEN_99<w:rPr><w:color w:val=\"$own\"/><w:u w:val=\"single\"/></w:rPr></w:style>"
         }
+        "placeholdertext" => "<w:style w:type=\"character\" w:styleId=\"PlaceholderText\"><w:name w:val=\"Placeholder Text\"/>$HIDDEN_99<w:rPr><w:color w:val=\"666666\"/></w:rPr></w:style>"
         "footnotereference" => "<w:style w:type=\"character\" w:styleId=\"FootnoteReference\"><w:name w:val=\"footnote reference\"/>$HIDDEN_99<w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr></w:style>"
         "annotationreference" => "<w:style w:type=\"character\" w:styleId=\"CommentReference\"><w:name w:val=\"annotation reference\"/>$HIDDEN_99<w:rPr><w:sz w:val=\"16\"/><w:szCs w:val=\"16\"/></w:rPr></w:style>"
         "strong" => "<w:style w:type=\"character\" w:styleId=\"Strong\"><w:name w:val=\"Strong\"/><w:uiPriority w:val=\"22\"/><w:qFormat/><w:rPr><w:b/><w:bCs/></w:rPr></w:style>"

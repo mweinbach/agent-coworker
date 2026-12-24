@@ -12,18 +12,25 @@ priv const MAX_MEDIA: u64 = 209715200
 
 struct MediaItem { bytes: Vec<u8>, kind: str }
 
-/// The pictures of a document. The same bytes are kept once.
+/// A chart, and the workbook that Word opens to change its values.
+struct ChartItem { xml: str, workbook: Vec<u8> }
+
+/// The numbers of charts among those of pictures start here.
+const CHART_BASE: u64 = 4294967296
+
+/// The pictures of a document, and its charts. The same bytes are kept once.
 pub struct Media {
+    priv charts: Vec<ChartItem>,
     priv items: Vec<MediaItem>,
     /// By what stands for the bytes.
     priv known: std.BTreeMap<str, u64>,
     priv size: u64,
 }
 
-pub fn Media.new() -> Media { Media { items: [], known: std.BTreeMap.new(), size: 0 } }
+pub fn Media.new() -> Media { Media { charts: [], items: [], known: std.BTreeMap.new(), size: 0 } }
 
 /// The end of the name for a picture, if Word shows this kind.
-fn picture_kind(b: [u8]) -> Option<str> {
+pub fn picture_kind(b: [u8]) -> Option<str> {
     if std.bytes.starts_with(b, b"\x89PNG") { return .Some("png") }
     if std.bytes.starts_with(b, b"\xff\xd8\xff") { return .Some("jpeg") }
     if std.bytes.starts_with(b, b"GIF8") { return .Some("gif") }
@@ -44,6 +51,16 @@ pub fn Media.add(mut m: Media, move bytes: Vec<u8>) -> Option<u64> {
     m.items.push(MediaItem { bytes, kind })
     let _ = m.known.insert(move digest, m.items.len() - 1)
     .Some(m.items.len() - 1)
+}
+
+/// Keeps a chart and gives its number for [[DrawingContent.Chart]]. The XML is a `c:chartSpace` with an `externalData` whose id is `rId1`
+/// for the workbook. None when there is too much already.
+pub fn Media.add_chart(mut m: Media, move xml: str, move workbook: Vec<u8>) -> Option<u64> {
+    let size = xml.len() + workbook.len()
+    if m.size + size > MAX_MEDIA { return .None }
+    m.size += size
+    m.charts.push(ChartItem { xml, workbook })
+    .Some(m.charts.len() - 1)
 }
 
 @derive(Copy, Eq, Show)
@@ -75,7 +92,14 @@ pub struct LatentStyles {
 }
 
 /// Comments count from 0 in their order.
-pub struct Comment { pub by: Stamp, pub initials: str = "", pub text: Finished }
+pub struct Comment {
+    pub by: Stamp,
+    pub initials: str = "",
+    pub text: Finished,
+    /// The comment that this one answers, by its number.
+    pub parent: Option<u64> = .None
+    pub is_resolved: bool = false
+}
 
 pub struct Properties {
     pub title: str = ""
@@ -175,6 +199,9 @@ fn relation_list(items: str) -> str {
 fn Media.relations(m: Media, used: std.BTreeSet<u64>) -> str {
     let out = ""
     for at in used.to_vec_cloned() {
+        if at >= CHART_BASE && at - CHART_BASE < m.charts.len() {
+            out.push("<Relationship Id=\"rIdC${at - CHART_BASE}\" Type=\"$REL/chart\" Target=\"charts/chart${at - CHART_BASE}.xml\"/>")
+        }
         if at >= m.items.len() { continue }
         out.push("<Relationship Id=\"rIdM$at\" Type=\"$REL/image\" Target=\"media/image$at.${m.items[at].kind}\"/>")
     }
@@ -207,6 +234,10 @@ fn Files.add_notes(mut f: Files, kind: NoteKind, notes: Vec<Finished>, media: Me
 fn Files.add_comments(mut f: Files, comments: Vec<Comment>, media: Media) fails { doc_files.Error } {
     if comments.is_empty() { return }
     let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    let roots = threads_of(comments)
+    let has_threads = false
+    for i in 0..comments.len() { if comments[i].is_resolved || roots[i] != i { has_threads = true } }
+    let entries = ""
     let out = "$HEAD<w:comments $NAMESPACES>"
     for i in 0..comments.len() {
         out.push("<w:comment w:id=\"$i\"")
@@ -214,13 +245,60 @@ fn Files.add_comments(mut f: Files, comments: Vec<Comment>, media: Media) fails 
         attribute(mut out, "w:initials", comments[i].initials)
         if comments[i].by.date is .Some(date) { attribute(mut out, "w:date", date) }
         out.push(">")
-        out.push(comments[i].text.xml)
+        if has_threads {
+            out.push(with_id_at_end(comments[i].text.xml, comment_key(i)))
+            entries.push("<w15:commentEx w15:paraId=\"${comment_key(i)}\"")
+            if roots[i] != i { entries.push(" w15:paraIdParent=\"${comment_key(roots[i])}\"") }
+            entries.push(" w15:done=\"${if comments[i].is_resolved { "1" } else { "0" }}\"/>")
+        } else { out.push(comments[i].text.xml) }
         out.push("</w:comment>")
         join_media(mut used, comments[i].text.media)
     }
     out.push("</w:comments>")
     f.relate(PartUse { id: "rIdComments", kind: "comments", name: "comments.xml" }, "comments", move out)?
     media.write_relations("comments.xml", used, mut f)
+    if !has_threads { return }
+    f.relations.push("<Relationship Id=\"rIdThreads\" Type=\"http://schemas.microsoft.com/office/2011/relationships/commentsExtended\" Target=\"commentsExtended.xml\"/>")
+    f.add("word/commentsExtended.xml", "$WORD.commentsExtended+xml", "$HEAD<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\">$entries</w15:commentsEx>")?
+}
+
+/// The first comment in the thread of each. Word has threads of one level, so an answer to an answer belongs to the first one too.
+/// Comments that answer each other in a ring, or one that there isn't, are threads of their own.
+fn threads_of(comments: Vec<Comment>) -> Vec<u64> {
+    let roots: Vec<u64> = []
+    let is_known: Vec<bool> = []
+    for i in 0..comments.len() {
+        roots.push(i)
+        is_known.push(false)
+    }
+    for i in 0..comments.len() {
+        let way: Vec<u64> = []
+        let at = i
+        while !is_known[at] {
+            is_known[at] = true
+            way.push(at)
+            let .Some(next) = comments[at].parent else { break }
+            // In a ring this comes back to one that has only itself so far.
+            if next < comments.len() { at = next }
+        }
+        let root = roots[at]
+        for one in way { roots[one] = root }
+    }
+    roots
+}
+
+/// The id of the last paragraph of a comment, by which its thread knows it: eight digits, and less than 80000000.
+priv fn comment_key(i: u64) -> str { "${10_000_000 + i}" }
+
+/// Gives an id to the last paragraph.
+priv fn with_id_at_end(xml: str, key: str) -> str {
+    let b: [u8] = xml
+    let at = xml.len()
+    while at > 0 {
+        at -= 1
+        if std.bytes.starts_with(b[at..], b"<w:p>") { return "${xml[..at]}<w:p w14:paraId=\"$key\">${xml[at + 5..]}" }
+    }
+    xml.clone()
 }
 
 /// The document as a file: a `.docx`, or a `.docm` when it has macros.
@@ -270,6 +348,12 @@ pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
     for kind in kinds.to_vec_cloned() {
         let name = if kind == "emf" || kind == "wmf" { "x-$kind" } else { kind.clone() }
         f.types.push("<Default Extension=\"$kind\" ContentType=\"image/$name\"/>")
+    }
+    if !p.media.charts.is_empty() { f.types.push("<Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>") }
+    for i in 0..p.media.charts.len() {
+        f.add("word/charts/chart$i.xml", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", p.media.charts[i].xml.clone())?
+        f.package.set("word/charts/_rels/chart$i.xml.rels", relation_list("<Relationship Id=\"rId1\" Type=\"$REL/package\" Target=\"../embeddings/chart$i.xlsx\"/>"))
+        f.package.set("word/embeddings/chart$i.xlsx", p.media.charts[i].workbook)
     }
     f.package.set(office_files.CONTENT_TYPES, "$HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${f.types}</Types>")
     for i in 0..p.media.items.len() { f.package.set("word/media/image$i.${p.media.items[i].kind}", p.media.items[i].bytes) }

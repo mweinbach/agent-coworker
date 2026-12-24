@@ -1,18 +1,26 @@
 /// Reads changes and new content from JSON, with the names, defaults and error texts that models know.
 namespace doc_edit
 
-priv const TEXT_KEYS: [str; 16] = ["clear", "bold", "italic", "underline", "strike", "superscript", "subscript", "small_caps", "all_caps", "code", "color", "highlight", "font", "size", "link", "style"]
+priv const TEXT_KEYS: [str; 17] = ["clear", "bold", "italic", "underline", "strike", "superscript", "subscript", "small_caps", "all_caps", "code", "color", "highlight", "font", "size", "link", "link_title", "style"]
 priv const PARA_KEYS: [str; 16] = ["clear", "style", "align", "space_before", "space_after", "line_spacing", "indent_left", "indent_right", "first_line", "keep_with_next", "keep_together", "page_break_before", "right_to_left", "shading", "border", "tabs"]
 priv const PAGE_KEYS: [str; 11] = ["size", "width", "height", "orientation", "margin_top", "margin_bottom", "margin_left", "margin_right", "columns", "column_gap", "first_page_number"]
 priv const CELL_KEYS: [str; 5] = ["fill", "align", "vertical_align", "border", "text_format"]
 priv const BLOCK_TYPES: [str; 12] = ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"]
-priv const OP_NAMES: [str; 38] = [
+priv const OP_NAMES: [str; 39] = [
     "insert", "delete", "move", "replace", "set_text", "replace_text", "format_text", "format_paragraph", "set_list", "define_style", "set_cells", "insert_rows",
     "delete_rows", "insert_columns", "delete_columns", "format_table", "format_cells", "merge_cells", "unmerge_cells", "format_image", "delete_image", "page_setup",
     "set_header", "set_footer", "update_table_of_contents", "add_comment", "reply_comment", "resolve_comment", "delete_comment", "accept_changes", "reject_changes",
-    "add_footnote", "set_properties", "insert_text", "delete_text", "split_block", "restrict_editing", "stop_restricting",
+    "add_footnote", "set_properties", "insert_text", "delete_text", "split_block", "fill_in", "restrict_editing", "stop_restricting",
 ]
 priv const LAST_OP: str = "join_blocks"
+
+/// The names of all operations.
+pub fn op_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in OP_NAMES { out.push("$name") }
+    out.push("$LAST_OP")
+    out
+}
 
 /// Reads changes, and says which one is wrong.
 pub fn read_ops(value: std.json.Value) -> Vec<Op> fails { Error } {
@@ -201,6 +209,12 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
             known(v, "op", ["block", "offset"])?
             .SplitBlock(SplitBlockOp { block: need_text(v, "block")?, offset: need_count(v, "offset")? })
         }
+        "fill_in" => {
+            known(v, "op", ["field", "value"])?
+            let raw = needed(v, "value")?
+            let value: FieldValue = if raw.as_bool() is .Some(on) { .Checked(on) } else if raw.as_f64() is .Some(_) { .Text(std.json.encode(raw)) } else { .Text(text_of(raw)?) }
+            .FillIn(FillInOp { field: need_text(v, "field")?, value })
+        }
         "restrict_editing" => {
             known(v, "op", ["edit", "formatting", "password", "current_password"])?
             let edit: Option<doc_files.EditKind> = .None
@@ -257,16 +271,16 @@ pub fn read_block(v: std.json.Value) -> BlockSpec fails { Error } {
             .Table(TableSpec { rows: lines_at(v, "rows")?, header: bit_at(v, "header", true)?, widths: numbers_at(v, "widths")?, column_align, style: text_at(v, "style")?, caption: text_at(v, "caption")? })
         }
         "image" => {
-            known(v, "type", ["path", "width", "height", "alt", "align", "caption"])?
-            .Image(ImageSpec { path: need_text(v, "path")?, width: number_at(v, "width")?, height: number_at(v, "height")?, alt: text_at(v, "alt")?, align: align_at(v)?, caption: text_at(v, "caption")? })
+            known(v, "type", ["path", "width", "height", "alt", "align", "caption", "title"])?
+            .Image(ImageSpec { path: need_text(v, "path")?, width: number_at(v, "width")?, height: number_at(v, "height")?, alt: text_at(v, "alt")?, align: align_at(v)?, caption: text_at(v, "caption")?, title: text_at(v, "title")? })
         }
         "quote" => {
             known(v, "type", ["text", "runs"])?
             .Quote(text_or_runs(v)?)
         }
         "code" => {
-            known(v, "type", ["text"])?
-            .Code(need_text(v, "text")?)
+            known(v, "type", ["text", "language"])?
+            code_block(need_text(v, "text")?, text_at(v, "language")?)
         }
         "callout" => {
             known(v, "type", ["text", "runs", "title"])?
@@ -381,11 +395,14 @@ pub fn text_format(v: std.json.Value) -> TextFormat fails { Error } { format_bes
 priv fn format_beside(v: std.json.Value, other: str) -> TextFormat fails { Error } {
     object(v, "struct TextFormat")?
     known(v, other, TEXT_KEYS)?
-    TextFormat {
+    let out = TextFormat {
         clear: bit_at(v, "clear", false)?, bold: maybe_bit(v, "bold")?, italic: maybe_bit(v, "italic")?, underline: maybe_bit(v, "underline")?, strike: maybe_bit(v, "strike")?,
         superscript: maybe_bit(v, "superscript")?, subscript: maybe_bit(v, "subscript")?, small_caps: maybe_bit(v, "small_caps")?, all_caps: maybe_bit(v, "all_caps")?, code: maybe_bit(v, "code")?,
-        color: text_at(v, "color")?, highlight: text_at(v, "highlight")?, font: text_at(v, "font")?, size: number_at(v, "size")?, link: text_at(v, "link")?, style: text_at(v, "style")?,
+        color: text_at(v, "color")?, highlight: text_at(v, "highlight")?, font: text_at(v, "font")?, size: number_at(v, "size")?, link: text_at(v, "link")?, link_title: text_at(v, "link_title")?,
+        style: text_at(v, "style")?,
     }
+    if out.link_title.is_some() && out.link.is_none() { fail error("\"link_title\" needs \"link\", the address that it is about.") }
+    out
 }
 
 /// Reads paragraph formatting.

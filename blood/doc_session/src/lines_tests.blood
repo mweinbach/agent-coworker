@@ -1,0 +1,319 @@
+/// The caret on lines that are beside each other, turned, or on several pages.
+namespace doc_session
+
+/// Asks where the caret goes, as the texts of the paragraphs that it comes to.
+fn Desk.walk(mut d: Desk, motion: Motion, count: u64) -> Vec<str> needs { drawing_fonts.FontFiles } {
+    let out: Vec<str> = []
+    for _ in 0..count {
+        d.go(motion)
+        out.push("${d.s.paragraph()}")
+    }
+    out
+}
+
+/// The line that the caret is on.
+fn Desk.line(mut d: Desk) -> doc_layout.TextLine needs { drawing_fonts.FontFiles } {
+    let (spot, is_upstream) = (d.s.focus.clone(), d.s.is_upstream)
+    let nowhere = doc_layout.TextLine { block: "", start: 0, end: 0, rect: drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, baseline: 0.0, carets: [], is_last: true }
+    if d.s.line_of(mut d.fonts, spot, is_upstream) is .Some(here) { here.line.clone() } else { nowhere }
+}
+
+/// Goes to the middle of what a caret stands on, and clicks there.
+fn Desk.click_on_caret(mut d: Desk) needs { drawing_fonts.FontFiles } {
+    let caret = d.caret()
+    let r = caret.rect
+    d.s.press(mut d.fonts, Press { page: caret.page, x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+}
+
+/// A picture beside which text goes on both sides.
+fn wrapped_shape(x: u64) -> str {
+    "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"1\" behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"column\"><wp:posOffset>${x * 12700}</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx=\"1270000\" cy=\"1270000\"/><wp:wrapSquare wrapText=\"bothSides\"/><wp:docPr id=\"1\" name=\"a\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+}
+
+const PAPER: str = "<w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\"/>"
+
+test "up and down pass a picture on the side where the caret is" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with("${para("above it")}<w:p>${wrapped_shape(180)}${run(times(160, "word "))}</w:p>${para("below it")}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        let lines: Vec<doc_layout.TextLine> = if d.s.page(mut d.fonts, 0) is .Some(page) { page.lines.clone() } else { [] }
+        let pieces: u64 = 0
+        for i in 1..lines.len() { if (lines[i].rect.y - lines[i - 1].rect.y).abs() < 0.1 { pieces += 1 } }
+        assert pieces >= 3
+        for right in [false, true] {
+            let x = if right { 480.0 } else { 100.0 }
+            d.s.press(mut d.fonts, Press { page: 0, x, y: lines[1].rect.y + 2.0 })
+            let at = d.caret().rect
+            let steps: u64 = 0
+            while d.s.paragraph() != "below it" && steps < 40 {
+                d.go(.Down)
+                let now = d.caret().rect
+                assert now.y > at.y
+                // The last line is short.
+                if d.s.paragraph() != "below it" && !d.line().is_last { assert (now.x - x).abs() < 40.0 }
+                at = now
+                steps += 1
+            }
+            // As many steps back.
+            for _ in 0..steps - 1 {
+                d.go(.Up)
+                assert d.caret().rect.y < at.y && (d.line().is_last || (d.caret().rect.x - x).abs() < 40.0)
+                at = d.caret().rect
+            }
+            d.go(.Up)
+            assert d.caret().rect.y == lines[1].rect.y
+            // The ends are those of the piece.
+            d.go(.Line(.Back))
+            assert d.caret().rect.y == lines[1].rect.y && (d.caret().rect.x > 300.0) == right
+            d.go(.Up)
+            assert d.s.paragraph() == "above it"
+        }
+    }
+}
+
+test "down goes from column to column of a page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = ""
+        for i in 1..=60 { body.push(para("line $i")) }
+        let d = desk_of(document_with("$body<w:sectPr>$PAPER<w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>", [])?)?
+        let seen: Vec<str> = []
+        for i in 2..=60 { seen.push("line $i") }
+        assert d.walk(.Down, 59) == seen
+        assert d.caret().rect.x > 300.0 && d.caret().page == 0
+        let back: Vec<str> = []
+        for i in 1..=59 { back.push("line ${60 - i}") }
+        assert d.walk(.Up, 59) == back
+    }
+}
+
+fn turned_cell(way: str, inner: str) -> str { "<w:tc><w:tcPr><w:tcW w:w=\"3000\" w:type=\"dxa\"/><w:textDirection w:val=\"$way\"/></w:tcPr>$inner</w:tc>" }
+
+test "the caret and clicks in cells whose text goes down or up" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for way in ["tbRl", "btLr"] {
+            let rows = "<w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>${row_of("${cell_of(para("a"))}${cell_of(para("b"))}")}<w:tr><w:trPr><w:trHeight w:val=\"2000\" w:hRule=\"exact\"/></w:trPr>${turned_cell(way, "${para("first words")}${para("second words")}")}${cell_of(para("beside"))}</w:tr>${row_of("${cell_of(para("c"))}${cell_of(para("d"))}")}"
+            let d = desk_of(document_with("${table_of(rows)}${para("end")}", [])?)?
+            d.select((2, 0), (2, 0))
+            assert d.s.paragraph() == "first words"
+            let first = d.line()
+            assert first.turn != .Across
+            // A caret in such text lies.
+            let caret = d.caret().rect
+            assert caret.h == 1.0 && caret.w > 4.0
+            // Every place can be clicked.
+            for p in 2..4u64 {
+                for offset in 0..=(if p == 2 { 11 } else { 12u64 }) {
+                    d.select((p, offset), (p, offset))
+                    d.click_on_caret()
+                    assert "$way ${d.at()}" == "$way ($p, $offset)"
+                }
+            }
+            d.select((2, 5), (2, 5))
+            let place = d.caret().rect.y
+            d.go(.Down)
+            assert d.s.paragraph() == "second words" && (d.caret().rect.y - place).abs() < 6.0
+            let second = d.line()
+            assert (second.rect.x < first.rect.x) == (way == "tbRl")
+            d.go(.Up)
+            assert d.at() == (2, 5)
+            assert d.walk(.Down, 3) == ["second words", "c", "end"]
+            assert d.walk(.Up, 4) == ["c", "second words", "first words", "a"]
+            // A selection in it is as long as its text.
+            d.select((2, 0), (2, 5))
+            let area = d.s.selection_on(mut d.fonts, 0)
+            assert area.len() == 1 && area[0].h > 15.0 && area[0].w == first.rect.w
+            d.go(.Line(.Forward))
+            assert d.at() == (2, 11)
+            d.go(.Line(.Back))
+            assert d.at() == (2, 0)
+        }
+    }
+}
+
+test "a large first letter is beside the lines next to it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let cap = "<w:p><w:pPr><w:keepNext/><w:framePr w:dropCap=\"drop\" w:lines=\"3\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\"/><w:spacing w:line=\"827\" w:lineRule=\"exact\"/></w:pPr><w:r><w:rPr><w:position w:val=\"-6\"/><w:sz w:val=\"100\"/></w:rPr><w:t>O</w:t></w:r></w:p>"
+        let d = desk_of(document_with("${para("above it")}$cap${para("nce ${times(80, "word ")}")}${para("below it")}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        d.select((2, 30), (2, 30))
+        let y = d.caret().rect.y
+        d.go(.Down)
+        assert d.at().0 == 2 && d.caret().rect.y > y
+        d.go(.Up)
+        assert d.at() == (2, 30)
+        d.go(.Up)
+        assert d.s.paragraph() == "above it"
+        // From the letter, the next line is below it.
+        d.select((1, 0), (1, 0))
+        let cap_line = d.line().rect
+        d.go(.Down)
+        assert d.at().0 == 2 && d.caret().rect.y > cap_line.y + cap_line.h / 2.0
+        d.go(.Up)
+        assert d.at().0 != 0
+        // Clicks find both.
+        d.s.press(mut d.fonts, Press { page: 0, x: cap_line.x + 3.0, y: cap_line.y + cap_line.h / 2.0 })
+        assert d.at().0 == 1
+        d.s.press(mut d.fonts, Press { page: 0, x: 400.0, y: cap_line.y + cap_line.h / 2.0 })
+        assert d.at().0 == 2
+    }
+}
+
+fn numbered(name: str, count: u64) -> str {
+    let out = ""
+    for i in 1..=count { out.push(para("$name $i")) }
+    out
+}
+
+test "down goes on in a table on the next page, and not to its repeated heading" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("head a"))}${cell_of(para("head b"))}</w:tr>"
+        for i in 1..=70 { rows.push(row_of("${cell_of(para("a$i"))}${cell_of(para("b$i"))}")) }
+        let d = desk_of(document_with("${para("top")}<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>$rows</w:tbl>${para("end")}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        d.select((2, 0), (2, 0))
+        assert d.s.paragraph() == "head b"
+        let seen: Vec<str> = []
+        for i in 1..=70 { seen.push("b$i") }
+        assert d.walk(.Down, 70) == seen
+        assert d.caret().page > 0
+        let back: Vec<str> = []
+        for i in 1..=69 { back.push("b${70 - i}") }
+        back.push("head b")
+        back.push("top")
+        assert d.walk(.Up, 71) == back
+        assert d.caret().page == 0
+    }
+}
+
+test "down goes through a row that is on two pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let rows = "${row_of("${cell_of(numbered("left", 60))}${cell_of(numbered("right", 3))}")}${row_of("${cell_of(para("x"))}${cell_of(para("y"))}")}"
+        let d = desk_of(document_with("<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>$rows</w:tbl>${para("end")}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        let seen: Vec<str> = []
+        for i in 2..=60 { seen.push("left $i") }
+        seen.push("x")
+        assert d.walk(.Down, 60) == seen && d.caret().page == 1
+        d.select((62, 0), (62, 0))
+        assert d.s.paragraph() == "right 3"
+        assert d.walk(.Down, 2) == ["y", "end"]
+        // The text of the right cell ends on the first page.
+        assert d.walk(.Up, 2) == ["y", "right 3"]
+        d.select((64, 0), (64, 0))
+        assert d.walk(.Up, 1) == ["right 3"]
+    }
+}
+
+test "a note that goes on over several pages is one text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let mark = "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
+        let note = "<w:footnote w:type=\"separator\" w:id=\"0\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:id=\"2\">${para(times(1500, "note "))}${para("its end")}</w:footnote>"
+        let d = desk_of(document_with("<w:p>${run("Text")}$mark</w:p>${many(60)}<w:sectPr>$PAPER</w:sectPr>", [("footnotes", note)])?)?
+        d.s.finish_pages(mut d.fonts)
+        let .Some(id) = nth_note(d) else { fail error("no note") }
+        d.s.focus = Spot { block: id, offset: 7 }
+        d.s.follow()
+        d.s.anchor = d.s.focus.clone()
+        let first = d.caret()
+        let last = first
+        let steps: u64 = 0
+        while d.s.paragraph() != "its end" && steps < 400 {
+            d.go(.Down)
+            let now = d.caret()
+            assert now.page > last.page || now.page == last.page && now.rect.y > last.rect.y
+            last = now
+            steps += 1
+        }
+        assert last.page > first.page && d.s.paragraph() == "its end"
+        for _ in 0..steps { d.go(.Up) }
+        assert d.caret() == first && d.s.focus.offset == 7
+    }
+}
+
+test "the caret goes down by the height of a window" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with("${numbered("line", 200)}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        d.select((0, 3), (0, 3))
+        let last = d.caret()
+        let steps: u64 = 0
+        while d.s.paragraph() != "line 200" && steps < 40 {
+            d.go(.Screen(.Forward, 500.0))
+            let now = d.caret()
+            assert now.page > last.page || now.page == last.page && now.rect.y > last.rect.y || d.s.paragraph() == "line 200"
+            last = now
+            steps += 1
+        }
+        assert steps > 4 && d.caret().page > 2
+        d.go(.Screen(.Forward, 500.0))
+        assert d.at() == (199, 8)
+        for _ in 0..steps + 2 { d.go(.Screen(.Back, 500.0)) }
+        assert d.at() == (0, 0)
+        let heights: [f64; 4] = [0.0, 0.0 - 5.0, std.f64.INFINITY, std.f64.NAN]
+        for height in heights { d.go(.Screen(.Forward, height)) }
+        assert d.lost() == ""
+    }
+}
+
+test "up and down stay in cells of tables in cells, and pass cells without text here" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let inner = "<w:tbl><w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/></w:tblGrid>${row_of("${cell_of(para("i1"))}${cell_of(para("i2"))}")}${row_of("${cell_of(para("i3"))}${cell_of(para("i4"))}")}</w:tbl>"
+        let merged = "<w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para("tall")}</w:tc>${cell_of("${para("before")}$inner${para("behind")}")}</w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>${cell_of(para("low"))}</w:tr>"
+        let d = desk_of(document_with("${para("top")}<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"4000\"/></w:tblGrid>$merged</w:tbl>${para("end")}<w:sectPr>$PAPER</w:sectPr>", [])?)?
+        for i in 0..d.paras().len() { if d.paras()[i].text == "before" { d.select((i, 0), (i, 0)) } }
+        assert d.walk(.Down, 5) == ["i1", "i3", "behind", "low", "end"]
+        assert d.walk(.Up, 6) == ["low", "behind", "i3", "i1", "before", "top"]
+        d.select((0, 0), (0, 0))
+        assert d.walk(.Down, 2) == ["tall", "end"]
+        assert d.walk(.Up, 2) == ["tall", "top"]
+    }
+}
+
+test "whatever is on a page, up and down come to an end, and the caret is where it can be seen" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let cap = "<w:p><w:pPr><w:framePr w:dropCap=\"drop\" w:lines=\"2\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"70\"/></w:rPr><w:t>W</w:t></w:r></w:p>"
+        let float = "<w:tbl><w:tblPr><w:tblpPr w:leftFromText=\"180\" w:rightFromText=\"180\" w:vertAnchor=\"text\" w:tblpX=\"3000\" w:tblpY=\"100\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid>${row_of(cell_of(para("float one")))}${row_of(cell_of(para("float two")))}</w:tbl>"
+        let turned = "<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val=\"1500\" w:hRule=\"exact\"/></w:trPr>${turned_cell("tbRl", numbered("down", 3))}${cell_of("${para("inside")}${table_of(row_of("${cell_of(para("x"))}${cell_of("<w:p/>")}"))}<w:p/>")}${turned_cell("btLr", numbered("up", 3))}</w:tr></w:tbl>"
+        let boxed = "<w:p>${run("with a box ")}${text_box("${para("in it")}${para("and more")}")}</w:p>"
+        let text = para(times(90, "word "))
+        let hidden = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>"
+        let body = "$cap$text$float$text$text$turned$boxed$hidden<w:p>${wrapped_shape(60)}${run(times(200, "more "))}</w:p>$turned<w:p/>${numbered("item", 70)}<w:p><w:pPr><w:sectPr>$PAPER<w:cols w:num=\"3\" w:space=\"300\"/></w:sectPr></w:pPr></w:p>$text${para("last")}<w:sectPr>$PAPER</w:sectPr>"
+        let d = desk_of(document_with(body, [])?)?
+        for side in [Side.Forward, .Back] {
+            d.go(.Document(if side == .Forward { .Back } else { .Forward }))
+            let steps: u64 = 0
+            let last = d.s.focus.clone()
+            loop {
+                d.go(if side == .Forward { .Down } else { .Up })
+                assert d.lost() == ""
+                if d.s.focus == last { break }
+                last = d.s.focus.clone()
+                steps += 1
+                assert "$side $steps ${d.s.paragraph()} ${steps < 400}" == "$side $steps ${d.s.paragraph()} true"
+            }
+            assert steps > 100
+            let (at, _) = d.at()
+            // The large letter is beside the first line, not above it.
+            assert at == (if side == .Forward { d.paras().len() - 1 } else { 1 })
+        }
+        for seed in 1..=6u64 {
+            let dice = Dice { state: seed * 97 }
+            for step in 0..80 {
+                if dice.below(3) == 0 {
+                    d.s.press(mut d.fonts, Press { page: dice.below(5), x: dice.below(612).to_f64(), y: dice.below(792).to_f64(), clicks: 1 + dice.below(3), moving: if dice.below(4) == 0 { .SelectionEnd } else { .Caret } })
+                } else { d.s.go(mut d.fonts, dice.motion(), if dice.below(4) == 0 { .SelectionEnd } else { .Caret }) }
+                assert "$seed $step ${d.lost()}" == "$seed $step "
+                let _ = d.s.selection_on(mut d.fonts, 0)
+            }
+        }
+    }
+}
+
+test "the caret in front of a picture that a paragraph begins with is where the text begins" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with("${para("above it")}<w:p>${wrapped_shape(180)}${run("beside it")}</w:p><w:sectPr>$PAPER</w:sectPr>", [])?)?
+        d.go(.Document(.Back))
+        d.go(.Line(.Forward))
+        d.go(.Character(.Forward))
+        assert d.s.paragraph().ends_with("beside it") && d.s.focus.offset == 0
+        let before = d.caret()
+        assert d.lost() == ""
+        d.go(.Character(.Forward))
+        assert d.s.focus.offset == 3 && d.caret().rect.x == before.rect.x && d.caret().rect.y == before.rect.y
+    }
+}

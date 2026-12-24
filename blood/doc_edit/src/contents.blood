@@ -272,17 +272,77 @@ priv fn Editor.bookmark(mut e: Editor, para: doc_files.Para, mut next_mark: i64)
     for mark in para.bookmarks { if mark.name.starts_with("_Toc") { return mark.name.clone() } }
     let name = "_Toc${para.id}"
     let main = e.docx.main
-    if next_mark == 0 {
-        let x: view office_files.Xml = e.docx.package.trees[main]
-        let at = x.next_inside(x.root(), x.root())
-        while at is .Some(node) {
-            if x.is(node, "bookmarkStart") { if list_number(x, node, "id") is .Some(n) { next_mark = std.num.max(next_mark, std.num.min(n, 1_073_741_824)) } }
-            at = x.next_inside(x.root(), node)
-        }
-    }
+    if next_mark == 0 { next_mark = last_bookmark(e.docx.package.trees[main]) }
     next_mark += 1
     put_bookmark(mut e.docx.package.trees[main], para.node, name, next_mark)?
     name
+}
+
+/// The highest number of a bookmark in a part.
+priv fn last_bookmark(x: office_files.Xml) -> i64 {
+    let last: i64 = 0
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        if x.is(node, "bookmarkStart") { if list_number(x, node, "id") is .Some(n) { last = std.num.max(last, std.num.min(n, 1_073_741_824)) } }
+        at = x.next_inside(x.root(), node)
+    }
+    last
+}
+
+/// What the names of bookmarks begin with that say the language of code. Word doesn't show bookmarks that begin with `_`, and keeps them.
+priv const LANGUAGE_MARK: str = "_code_"
+
+/// Says which language code is in, in a bookmark around it. Word has no place for that.
+fn Editor.mark_language(mut e: Editor, tree: u64, para: office_files.NodeId, language: str) fails { Error } {
+    let name = ""
+    for i in 0..language.len() {
+        let b = language.byte(i)
+        if b <= ' ' { break }
+        if b >= '0' && b <= '9' || b | 0x20 >= 'a' && b | 0x20 <= 'z' { name.push("${language[i..i + 1]}") } else if b >= 128 { return } else { name.push("_${hex_byte(b)}") }
+    }
+    // The name of a bookmark has at most 40 letters.
+    if name.is_empty() || name.len() > 22 { return }
+    if e.next_mark == 0 { for other in e.docx.trees() { e.next_mark = std.num.max(e.next_mark, last_bookmark(e.docx.package.trees[other])) } }
+    e.next_mark += 1
+    put_bookmark(mut e.docx.package.trees[tree], para, "$LANGUAGE_MARK${name}_${e.next_mark}", e.next_mark)?
+}
+
+/// The language of the code in a paragraph, when a bookmark says it. See [[ParagraphSpec.language]].
+pub fn code_language(x: office_files.Xml, para: office_files.NodeId) -> Option<str> {
+    for mark in x.all(para, "bookmarkStart") {
+        let name = x.attr(mark, "name") ?? ""
+        if !name.starts_with(LANGUAGE_MARK) { continue }
+        let end = std.text.rfind(name, "_") catch { NotFound { .. } => continue }
+        if end <= LANGUAGE_MARK.len() { continue }
+        let word = "${name[LANGUAGE_MARK.len()..end]}"
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < word.len() {
+            let b = word.byte(i)
+            if b == '_' && i + 2 < word.len() + 0 {
+                let code = number_of_hex("${word[i + 1..i + 3]}") ?? { return .None }
+                // Nothing that could end the line that it stands on.
+                if code <= 32 || code >= 127 || code == '`' { return .None }
+                out.push_byte(code.to_u8())
+                i += 3
+                continue
+            }
+            if b >= 128 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+        return .Some(out.into_str_lossy())
+    }
+    .None
+}
+
+priv fn number_of_hex(text: str) -> Option<u64> {
+    let out: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i) | 0x20
+        out = out * 16 + if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { return .None }
+    }
+    .Some(out)
 }
 
 priv fn put_bookmark(mut x: office_files.Xml, para: office_files.NodeId, name: str, id: i64) fails { Error } {

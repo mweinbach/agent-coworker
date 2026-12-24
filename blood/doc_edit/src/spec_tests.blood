@@ -45,5 +45,5 @@ test "an email address in Markdown is a link" {
     let .Paragraph(p) = blocks[0] else { fail error("no paragraph") }
     let found: Vec<str> = []
     for run in p.runs { found.push("${run.text}|${run.format.link ?? "-"}") }
-    assert found == ["Ask |-", "ann@example.com|mailto:ann@example.com", " again|mailto:ann@example.com", " or bob|-"]
+    assert found == ["Ask |-", "ann@example.com|mailto:ann@example.com", " again|mailto:ann@example.com", " or |-", "bob|bob.md"]
 }

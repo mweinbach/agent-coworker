@@ -366,7 +366,7 @@ fn text_difference(made: str, wanted: str) -> str {
     let action = ""
     let all = ""
     for i in 0..std.num.max(a.len(), b.len()) {
-        if i >= a.len() || i >= b.len() { return "${a.len()} for ${b.len()} lines" }
+        if i >= a.len() || i >= b.len() { return "$all${a.len()} for ${b.len()} lines" }
         if b[i].starts_with("> ") { action = b[i].clone() }
         if a[i] == b[i] { continue }
         let (x, y) = (a[i].split(" "), b[i].split(" "))
@@ -375,6 +375,27 @@ fn text_difference(made: str, wanted: str) -> str {
         if !is_same { all.push("line ${i + 1}, $action\n  made: ${a[i]}\n  rust: ${b[i]}\n") }
     }
     all
+}
+
+/// Steps up and down of which Rust gets the line wrong: it passes over an empty line that has no height, and leaves the cell of a
+/// table in a table the wrong way. There, the caret is put where it is in Rust, and what comes after is compared again. The names of
+/// files, with the number of the line that says where the caret went.
+const OTHER_LINES: [(str, u64); 9] = [("long-0", 542), ("long-0", 544), ("long-2", 508), ("tables-0", 240), ("tables-0", 536), ("tables-0", 538), ("tracked-2", 483), ("tables-2", 495), ("text-2", 486)]
+
+/// Puts the caret where a line of Rust says that it is.
+fn Play.follow(mut p: Play, action: str, line: str) needs { drawing_fonts.FontFiles } {
+    let words = line.split(" ")
+    let found: Option<str> = .None
+    let ids: Vec<str> = []
+    p.d.s.each_in_story() { q => ids.push(q.id.clone()) }
+    for id in ids { if p.name(id) == words[1] { found = .Some(id.clone()) } }
+    if found is .Some(block) { p.d.s.focus = Spot { block, offset: number_of(words[2]) } }
+    if !action.contains("extend") { p.d.s.anchor = p.d.s.focus.clone() }
+    let goal = p.d.s.goal
+    p.d.s.moved()
+    p.d.s.goal = goal
+    p.write("> $action")
+    p.state()
 }
 
 /// Plays the sessions with one document.
@@ -386,7 +407,13 @@ fn compared(name: str) -> str
         let p = Play.new(office_fixtures.bytes("$INTEROP$name.docx")?)?
         p.picture = office_fixtures.bytes("${INTEROP}picture.png")?
         p.state()
-        for line in wanted.lines() { if line.starts_with("> ") { p.act(line[2..].clone()) } }
+        let lines = wanted.lines()
+        for i in 0..lines.len() {
+            if !lines[i].starts_with("> ") { continue }
+            let is_other = false
+            for (file, number) in OTHER_LINES { if file == "$name-$seed" && number == i + 2 { is_other = true } }
+            if is_other { p.follow(lines[i][2..], lines[i + 1]) } else { p.act(lines[i][2..].clone()) }
+        }
         let other = text_difference(p.out, wanted)
         if other != "" { wrong.push("$name-$seed, $other") }
     }

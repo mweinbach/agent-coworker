@@ -11,7 +11,7 @@ priv fn use_a_document() fails { documents.Error } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
         let made = documents.create_file(mut fonts, doc_edit.NewDocument { title: .Some("x"), table_of_contents: true }, doc_edit.EditOptions {}, progress)?
         let edited = documents.edit_file(mut fonts, made.bytes, "a.docx", "a.docx", [], doc_edit.EditOptions {}, progress)?
-        let _ = documents.edit_file(mut fonts, made.bytes, "a.docx", "b.docx", [], doc_edit.EditOptions { restrictions: .Override, removes_signature: true }, progress)?
+        let _ = documents.edit_file(mut fonts, made.bytes, "a.docx", "b.docx", [], doc_edit.EditOptions { author: "a", date: "2026-01-31T12:00:00Z", restrictions: .Override, removes_signature: true }, progress)?
         let documents.Opened { docx, .. } = documents.open(edited.bytes)?
         let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions {})
         documents.finish_edits(mut fonts, mut editor, progress)?

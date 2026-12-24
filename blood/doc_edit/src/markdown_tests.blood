@@ -66,7 +66,7 @@ priv fn looks_of(text: str) -> str {
 
 test "HTML in Markdown keeps its text and its looks" {
     assert looks_of("H<sub>2</sub>O x<sup>2</sup> <u>u</u> <b>b **c**</b> <kbd>k</kbd>") == "H|_:2|O x|^:2| |u:u| |b:b c| |c:k"
-    assert looks_of("<a href=\"https://x.y/?a&amp;b\">l</a> <a href='z.md'>m</a>") == "(https://x.y/?a&b):l| m"
+    assert looks_of("<a href=\"https://x.y/?a&amp;b\">l</a> <a href='z.md'>m</a>") == "(https://x.y/?a&b):l| |(z.md):m"
     // Ends that don't fit, and tags that never end.
     assert looks_of("a</b> <i>b</i></i> <s>c") == "a |i:b| |s:c"
     assert laid("<i>a\n\nb")? == "a|b"
@@ -164,4 +164,56 @@ test "thousands of copied lists take no time that grows with their square" {
     for block in e.docx.body_blocks() { if block.para() is .Some(p) { if p.label is .Some(_) { lists.insert(p.props.num_id ?? 0) } } }
     assert lists.len() == 8000
     assert taken < 5_000_000_000
+}
+
+test "links lead to documents, and not to programs or servers" {
+    let out: Vec<str> = []
+    for link in [
+        "./notes.docx", "../a b/Plan.PDF#page=2", "notes.md", "C:\\Users\\ann\\x.xlsx", "file:///tmp/a.png", "FILE:///C:/a.txt",
+        "run.exe", "./setup.sh", "example.com", "notes", "//host/a.docx", "\\\\host\\a.docx", "file://host/a.docx", "file:////host/a.docx", "javascript:alert(1).pdf", "a:b.docx", "/etc/a.txt", ".docx", "a.pdf?x=1", "a\u{1}.pdf", "",
+    ] { out.push(file_address(link) ?? "-") }
+    assert std.text.join(out, "|") == "./notes.docx|../a%20b/Plan.PDF#page=2|notes.md|file:///C:/Users/ann/x.xlsx|file:///tmp/a.png|FILE:///C:/a.txt|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-"
+    assert looks_of("[a](./b.docx) [c](run.exe) <a href=\"d.pdf\">e</a>") == "(./b.docx):a| c |(d.pdf):e"
+    let bytes = sample("Some words")?
+    let id = ids_of(bytes)?[0].clone()
+    let done = run_sample(bytes, "[{'op': 'format_text', 'block': '$id', 'find': 'words', 'text_format': {'link': './b c.docx', 'link_title': ' More here '}}]", false)?
+    let targets: Vec<str> = []
+    for r in done.docx.relations(done.docx.main) { if r.is("hyperlink") { targets.push("${r.target}") } }
+    assert targets == ["./b%20c.docx"]
+    assert body_xml(done.docx).contains("w:tooltip=\"More here\"")
+    assert failure_of(bytes, "[{'op': 'format_text', 'block': '$id', 'text_format': {'link': 'run.exe'}}]").contains("or the path of a file such as ./notes.docx")
+    assert failure_of(bytes, "[{'op': 'format_text', 'block': '$id', 'text_format': {'link_title': 'x'}}]").contains("\"link_title\" needs \"link\"")
+}
+
+test "a table in a quote or an item of Markdown starts where the text does" {
+    let d = open_file(create(NewDocument { markdown: .Some("> a\n>\n> | b |\n> | --- |\n> | c |\n\n1. d\n\n   | e |\n   | --- |\n   | f |\n\n| g |\n| --- |\n| h |") }, sample_options(false))?.bytes)?
+    let places: Vec<str> = []
+    let page: view doc_files.Section = d.sections()[0]
+    let room = page.width - page.margins.left - page.margins.right
+    for block in d.body_blocks() {
+        let .Some(t) = block.table() else { continue }
+        let sum = 0.0
+        for w in t.grid { sum += w }
+        // None goes over the margin of the page.
+        places.push("${t.indent} ${sum + t.indent <= room + 0.5}")
+    }
+    assert std.text.join(places, "|") == "18.0 true|27.0 true|0.0 true"
+    assert times_in(body_xml(d), "<w:tblBorders><w:left ") == 1
+}
+
+test "the language of code stays in the file" {
+    let text = "```c++\nint x;\n```\n\n```objective-c 2\ny\n```\n\n```\nz\n```\n\n```${std.text.repeat("long", 20)}\nw\n```"
+    let bytes = create(NewDocument { markdown: .Some(text) }, sample_options(false))?.bytes
+    let more = run_sample(bytes, "[{'op': 'insert', 'at': 'end', 'blocks': [{'type': 'code', 'text': 'v', 'language': 'python'}]}]", false)?
+    let out: Vec<str> = []
+    let ids = std.BTreeSet.new()
+    let x: view office_files.Xml = more.docx.package.trees[more.docx.main]
+    for block in more.docx.body_blocks() { if block.para() is .Some(p) { out.push("${p.text} ${code_language(x, p.node) ?? "-"}") } }
+    assert std.text.join(out, "|") == "int x; c++|y objective-c|z -|w -|v python"
+    for mark in x.find_all(more.docx.body(), "bookmarkStart") { assert ids.insert("${x.attr(mark, "id") ?? ""}") }
+    // Names that nobody made on purpose.
+    for name in ["_code_", "_code_1", "_code__1", "_code_a_0a_2", "_code_a_60_2", "_code_\u{e9}_2"] {
+        let odd = open_file(with_body(bytes, "<w:p><w:bookmarkStart w:id=\"1\" w:name=\"$name\"/><w:bookmarkEnd w:id=\"1\"/></w:p>")?)?
+        assert "$name ${code_language(odd.package.trees[odd.main], odd.body()) ?? "-"}" == "$name -"
+    }
 }

@@ -1,0 +1,444 @@
+/// Word 2003 XML (`<w:wordDocument>`), which is all of a document in one file. The parts of a `.docx` came out of this format, so
+/// what is in them is mostly the same with other names, and goes over one element at a time. Rust doesn't read these files.
+namespace doc_older
+
+/// All pictures of a document together, and one that is unpacked.
+priv const MAX_XML_MEDIA: u64 = 209715200
+priv const MAX_XML_PICTURE: u64 = 67108864
+/// Headers and footers of all sections. The format has 6 for each section.
+priv const MAX_XML_BANDS: u64 = 1200
+
+priv const OLD_WORD: str = "http://schemas.microsoft.com/office/word/2003/wordml"
+priv const RELATIONS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const WORD_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+priv const DECLARED: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w10=\"urn:schemas-microsoft-com:office:word\""
+
+/// A Word document that was made of an XML file.
+pub struct FlatFile {
+    /// A `.docx`.
+    pub bytes: Vec<u8>
+    /// What a reader would miss in it, in sentences.
+    pub notes: Vec<str>
+}
+
+/// What the prefixes of a file stand for.
+@derive(Copy, Eq)
+enum Space { Word, Changes, Hints, Vml, Office, Word10, Other }
+
+fn space_of(uri: str) -> Space {
+    if uri == OLD_WORD { return .Word }
+    match uri {
+        "http://schemas.microsoft.com/aml/2001/core" => .Changes
+        "http://schemas.microsoft.com/office/word/2003/auxHint" => .Hints
+        "urn:schemas-microsoft-com:vml" => .Vml
+        "urn:schemas-microsoft-com:office:office" => .Office
+        "urn:schemas-microsoft-com:office:word" => .Word10
+        _ => .Other
+    }
+}
+
+struct WordXml {
+    x: office_files.Xml,
+    prefixes: std.BTreeMap<str, Space>,
+    package: office_files.Package,
+    /// The relations of the part that is being written.
+    relations: Vec<office_files.NewRelation>,
+    next_relation: u64,
+    next_change: u64,
+    /// Pictures by their names in the file.
+    pictures: std.BTreeMap<str, office_files.NodeId>,
+    /// The parts that were made of them. Nothing for one that can't be read.
+    made: std.BTreeMap<str, str>,
+    media: u64,
+    skipped: u64,
+    has_objects: bool,
+    has_macros: bool,
+    has_links_to_pictures: bool,
+    /// Whether a header or footer was left out, or one was too long.
+    lost_bands: bool,
+    is_too_long: bool,
+    bands: u64,
+    /// What is written of the notes and comments, and their relations.
+    notes: [str; 3],
+    note_relations: [Vec<office_files.NewRelation>; 3],
+    note_counts: [u64; 3],
+    /// Comments and bookmarks by the numbers of the file.
+    comments: std.BTreeMap<str, u64>,
+    /// How many deletions are around what is being written.
+    deletions: u64,
+    /// A tracked change around paragraphs, which goes around each run in them.
+    around: Option<str>,
+}
+
+/// The first element of an XML file, with everything before it left out. Nothing for other files.
+fn xml_root(bytes: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(flat_head(bytes, 65536))
+    let at: u64 = if head.starts_with("\u{feff}") { 3 } else { 0 }
+    while at < head.len() {
+        let rest = head[at..]
+        let start = rest.find("<") catch { NotFound { .. } => return "" }
+        if !rest[..start].trim().is_empty() { return "" }
+        let next = rest[start..]
+        let end = if next.starts_with("<?") { "?>" } else if next.starts_with("<!--") { "-->" } else { "" }
+        if end.is_empty() { return "$next" }
+        let stop = next.find(end) catch { NotFound { .. } => return "" }
+        at += start + stop + end.len()
+    }
+    ""
+}
+
+/// The start of a file as UTF-8, when it is UTF-16.
+priv fn flat_head(bytes: [u8], most: u64) -> Vec<u8> {
+    let head = bytes[..std.num.min(bytes.len, most) / 2 * 2]
+    if bytes.len >= 2 && (bytes[0] == 0xff && bytes[1] == 0xfe || bytes[0] == 0xfe && bytes[1] == 0xff) {
+        return if (try office_files.decode_text(head.to_vec())) is .Ok(text) { std.bytes.of_str(text) } else { [] }
+    }
+    if bytes.len <= most { bytes.to_vec() } else { head.to_vec() }
+}
+
+/// The namespace of the first element, and its name.
+fn root_name(bytes: [u8]) -> (str, str) {
+    let text = xml_root(bytes)
+    if text.is_empty() { return ("", "") }
+    let r = office_files.XmlReader.new(text)
+    let event = r.next() catch { office_files.Error { .. } => return ("", "") }
+    if event != .Start && event != .Empty { return ("", "") }
+    let name = "${r.name()}"
+    let colon = name.find(":") catch { NotFound { .. } => return (r.attr("xmlns") ?? "", name) }
+    (r.attr("xmlns:${name[..colon]}") ?? "", "${name[colon + 1..]}")
+}
+
+/// Whether this is a document of Word 2003 as XML.
+pub fn is_word_xml(bytes: [u8]) -> bool {
+    let (uri, name) = root_name(bytes)
+    uri == OLD_WORD && name == "wordDocument"
+}
+
+/// Whether this is XML of any kind, going by its start.
+pub fn is_xml(bytes: [u8]) -> bool {
+    let (_, name) = root_name(bytes)
+    !name.is_empty()
+}
+
+/// Whether this is a workbook of Excel 2002 or 2003 as XML.
+pub fn is_workbook_xml(bytes: [u8]) -> bool {
+    let (uri, name) = root_name(bytes)
+    uri == "urn:schemas-microsoft-com:office:spreadsheet" && name == "Workbook"
+}
+
+/// The page of an encoding by its name on the web and in XML.
+pub fn page_named(name: str) -> Option<u16> {
+    let word = std.text.ascii_lower_str(name.trim()).replace("_", "-")
+    for start in ["windows-", "cp", "x-cp", "ibm"] {
+        if word.starts_with(start) {
+            let page = std.num.parse_u64(word[start.len()..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            return if page < 65536 { .Some(page.to_u16()) } else { .None }
+        }
+    }
+    if word.starts_with("iso-8859-") {
+        let part = std.num.parse_u64(word[9..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        return if part >= 1 && part <= 16 { .Some((28590 + part).to_u16()) } else { .None }
+    }
+    match word {
+        "utf-8" | "utf8" => .Some(65001)
+        "us-ascii" | "ascii" | "latin1" => .Some(1252)
+        "shift-jis" | "sjis" | "x-sjis" | "ms-kanji" => .Some(932)
+        "gb2312" | "gbk" | "x-gbk" | "euc-cn" => .Some(936)
+        "gb18030" => .Some(54936)
+        "big5" | "big5-hkscs" => .Some(950)
+        "euc-kr" | "ks-c-5601-1987" => .Some(949)
+        "euc-jp" => .Some(51932)
+        "koi8-r" => .Some(20866)
+        "koi8-u" => .Some(21866)
+        "macintosh" => .Some(10000)
+        _ => .None
+    }
+}
+
+/// The text of an XML file, by its mark or by the encoding that it names.
+fn xml_text(bytes: [u8]) -> str fails { doc_files.Error } {
+    if bytes.len > office_files.MAX_XML_BYTES { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    let has_mark = bytes.len >= 2 && (bytes[0] == 0xff && bytes[1] == 0xfe || bytes[0] == 0xfe && bytes[1] == 0xff || bytes[0] == 0xef && bytes[1] == 0xbb)
+    if !has_mark {
+        let head = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len, 200)].to_vec())
+        let end = head.find("?>") catch { NotFound { .. } => 0 }
+        if head[..end].contains("encoding=") {
+            let at = head[..end].find("encoding=") catch { NotFound { .. } => 0 }
+            let rest = "${head[at + 9..end]}"
+            if rest.len() > 2 {
+                let quote = "${rest[..1]}"
+                let name = rest[1..].clone().split(quote)[0]
+                if page_named(name) is .Some(page) { if page != 65001 { if code_pages.Encoding.of_page(page) is .Some(encoding) { return code_pages.decode(bytes, encoding) } } }
+            }
+        }
+    }
+    office_files.decode_text(bytes.to_vec()) catch { office_files.Error { message } => fail doc_files.Error { message } }
+}
+
+/// Reads a document of Word 2003 as XML, and makes a `.docx` of it.
+pub fn read_word_xml(bytes: [u8]) -> FlatFile fails { doc_files.Error } {
+    let text = xml_text(bytes)?
+    try { convert_xml(move text)? } catch {
+        office_files.Error { message } => fail doc_files.Error { message }
+        doc_files.Error { message } => fail doc_files.Error { message }
+    }
+}
+
+/// The text of the body, the headers and the notes, in lines, of a document that is too long for its formatting.
+pub fn word_xml_text(bytes: [u8]) -> str fails { doc_files.Error } { lines_of(xml_text(bytes)?)? }
+
+/// The text of a flat package in lines. See [[word_xml_text]].
+pub fn flat_package_text(bytes: [u8]) -> str fails { doc_files.Error } { lines_of(xml_text(bytes)?)? }
+
+priv fn lines_of(text: str) -> str fails { doc_files.Error } {
+    let out = ""
+    let r = office_files.XmlReader.new(text)
+    try {
+        while true {
+            match r.next()? {
+                .Start => match r.local() {
+                    "t" => out.push(r.inner_text()?)
+                    "binData" | "fldData" | "DocumentProperties" | "styles" | "lists" | "docPr" | "instrText" | "delText" | "binaryData" | "coreProperties" | "Properties" | "settings" => r.skip()?
+                    _ => {}
+                }
+                .Empty => match r.local() { "br" | "cr" => out.push("\n"), "tab" => out.push("\t"), _ => {} }
+                .End => match r.local() { "p" => out.push("\n"), _ => {} }
+                .Done => break
+                _ => {}
+            }
+        }
+    } catch { office_files.Error { message } => fail doc_files.Error { message } }
+    out
+}
+
+priv fn convert_xml(move text: str) -> FlatFile fails { office_files.Error, doc_files.Error } {
+    let x = office_files.Xml.parse(move text, .Word)?
+    let root = x.root()
+    let w = WordXml {
+        prefixes: std.BTreeMap.new(), package: office_files.Package.empty(.Word), relations: [], next_relation: 1, next_change: 1, pictures: std.BTreeMap.new(),
+        made: std.BTreeMap.new(), media: 0, skipped: 0, has_objects: false, has_macros: false, has_links_to_pictures: false, lost_bands: false, is_too_long: false, bands: 0, notes: ["", "", ""],
+        note_relations: [[], [], []], note_counts: [0, 0, 0], comments: std.BTreeMap.new(), deletions: 0, around: .None, x,
+    }
+    w.look_over(root)
+    let parts: std.BTreeMap<str, office_files.NodeId> = std.BTreeMap.new()
+    for node in w.x.elements(root) { parts.insert("${w.x.local(node)}", node) }
+    let .Some(body) = parts.get_cloned("body") else { fail doc_files.Error { message: "The document has no body." } }
+
+    let main = "${office_files.XML_START}<w:document $DECLARED>"
+    if parts.get_cloned("bgPict") is .Some(picture) { w.write_background(picture, mut main) }
+    main.push("<w:body>")
+    w.each(body, mut main)
+    main.push("</w:body></w:document>")
+    if w.is_too_long || main.len() > doc_files.MAX_BODY { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    let own = std.mem.take(mut w.relations)
+
+    let styles = "${office_files.XML_START}<w:styles $DECLARED>"
+    w.write_defaults(parts.get_cloned("fonts"), mut styles)
+    if parts.get_cloned("styles") is .Some(node) { for style in w.x.elements(node) { if w.x.local(style) == "style" { w.one(style, mut styles) } } }
+    styles.push("</w:styles>")
+    w.package.add_part("word/styles.xml", "$WORD_TYPE.styles+xml", styles)?
+    own.push(office_files.NewRelation { id: "rIdStyles", kind: "styles", to: .Part("word/styles.xml") })
+
+    if parts.get_cloned("lists") is .Some(node) {
+        w.relations = []
+        let lists = "${office_files.XML_START}<w:numbering $DECLARED>"
+        for tag in ["listPicBullet", "listDef", "list"] { for list in w.x.elements(node) { if w.x.local(list) == tag { w.one(list, mut lists) } } }
+        lists.push("</w:numbering>")
+        w.finish_part("numbering", "numbering", lists, mut own)?
+    }
+    let settings = "${office_files.XML_START}<w:settings $DECLARED>"
+    w.relations = []
+    w.write_settings(parts.get_cloned("docPr"), parts.get_cloned("bgPict").is_some(), mut settings)
+    settings.push("</w:settings>")
+    w.finish_part("settings", "settings", settings, mut own)?
+    for i in 0..3u64 {
+        if w.note_counts[i] == 0 { continue }
+        let kind = ["footnotes", "endnotes", "comments"][i]
+        w.relations = std.mem.take(mut w.note_relations[i])
+        let start = "${office_files.XML_START}<w:$kind $DECLARED>"
+        if i < 2 {
+            let tag = kind[..kind.len() - 1]
+            start.push("<w:$tag w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:$tag><w:$tag w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:$tag>")
+        }
+        w.finish_part(kind, kind, "$start${w.notes[i]}</w:$kind>", mut own)?
+    }
+    w.package.add_part("word/document.xml", "$WORD_TYPE.document.main+xml", main)?
+    w.package.set_relations("word/document.xml", own)?
+    let top: Vec<office_files.NewRelation> = [office_files.NewRelation { id: "rId1", kind: "officeDocument", to: .Part("word/document.xml") }]
+    if parts.get_cloned("DocumentProperties") is .Some(node) {
+        w.package.add_part("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", w.core_properties(node))?
+        top.push(office_files.NewRelation { id: "rId2", kind: "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", to: .Part("docProps/core.xml") })
+    }
+    w.package.set_relations("", top)?
+    let notes = doc_files.wml.left_out(w.skipped, w.has_objects)
+    if w.has_links_to_pictures { notes.push("Pictures that are not in the file itself are left out.") }
+    if w.lost_bands { notes.push("Some headers and footers are left out, because there are too many.") }
+    if w.has_macros { notes.push("The macros are left out.") }
+    FlatFile { bytes: w.package.save()?, notes }
+}
+
+/// Adds a part that the document names, with the relations that were made for it.
+fn WordXml.finish_part(mut w: WordXml, name: str, kind: str, text: str, mut own: Vec<office_files.NewRelation>) fails { office_files.Error, doc_files.Error } {
+    if text.len() > doc_files.MAX_BODY { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    let file = "word/$name.xml"
+    let relations = std.mem.take(mut w.relations)
+    w.package.add_part(file, "$WORD_TYPE.$kind+xml", text)?
+    if !relations.is_empty() { w.package.set_relations(file, relations)? }
+    own.push(office_files.NewRelation { id: "rIdPart$name", kind: "$kind", to: .Part(file) })
+}
+
+/// Finds the prefixes and the pictures, which can be used before they come.
+priv fn WordXml.look_over(mut w: WordXml, root: office_files.NodeId) {
+    let next: Option<office_files.NodeId> = .Some(root)
+    while next is .Some(node) {
+        if w.x.is_element(node) {
+            if w.x.raw(node).contains("xmlns:") {
+                for a in w.x.attrs(node) { if a.name.starts_with("xmlns:") { if !w.prefixes.contains(a.name[6..].clone()) { w.prefixes.insert("${a.name[6..]}", space_of(a.value)) } } }
+            }
+            let local = w.x.local(node)
+            if local == "binData" { if w.old_attr(node, "name") is .Some(name) { if !w.pictures.contains(name) { w.pictures.insert(name, node) } } }
+            if local == "docSuppData" { w.has_macros = true }
+        }
+        next = w.x.next_inside(root, node)
+    }
+}
+
+/// An attribute by its name without the prefix.
+fn WordXml.old_attr(w: WordXml, node: office_files.NodeId, name: str) -> Option<str> {
+    for a in w.x.attrs(node) { if a.local() == name { return .Some(a.value.clone()) } }
+    .None
+}
+
+fn WordXml.space(w: WordXml, full: str) -> Space {
+    let colon = full.find(":") catch { NotFound { .. } => return .Other }
+    w.prefixes.get_cloned("${full[..colon]}") ?? .Other
+}
+
+/// Keeps a picture and gives its part. None for one that Word doesn't show, or that isn't in the file.
+fn WordXml.picture(mut w: WordXml, name: str) -> Option<str> {
+    if w.made.get_cloned(name) is .Some(known) { return if known.is_empty() { .None } else { .Some(known) } }
+    let part = ""
+    if w.pictures.get_cloned(name) is .Some(node) {
+        if w.picture_bytes(node) is .Some(bytes) { if doc_files.wml.picture_kind(bytes) is .Some(kind) { if w.media + bytes.len() <= MAX_XML_MEDIA {
+            w.media += bytes.len()
+            let mime = if kind == "emf" || kind == "wmf" { "x-$kind" } else { kind.clone() }
+            if (try w.package.set_default_type(kind, "image/$mime")).is_ok() {
+                part = "word/media/image${w.made.len() + 1}.$kind"
+                w.package.set(part, bytes)
+            }
+        } } }
+    }
+    if part.is_empty() { w.skipped += 1 }
+    w.made.insert("$name", part.clone())
+    if part.is_empty() { .None } else { .Some(part) }
+}
+
+priv fn WordXml.picture_bytes(w: WordXml, node: office_files.NodeId) -> Option<Vec<u8>> {
+    let bytes = base64_bytes(w.x.all_text(node))?
+    if !std.bytes.starts_with(bytes, b"\x1f\x8b") { return .Some(bytes) }
+    // Metafiles are packed.
+    let out: Option<Vec<u8>> = try std.compress.gzip.decompress(bytes, MAX_XML_PICTURE)
+    out
+}
+
+/// Bytes in Base64, with any space in it.
+pub fn base64_bytes(text: str) -> Option<Vec<u8>> {
+    let packed = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b > ' ' { packed.push_byte(b) }
+    }
+    let out: Option<Vec<u8>> = try std.enc.base64_decode_vec_with(packed.view_of(), .Standard, .Lenient)
+    out
+}
+
+priv fn WordXml.write_background(w: WordXml, picture: office_files.NodeId, mut out: str) {
+    for node in w.x.elements(picture) {
+        if w.x.local(node) != "background" { continue }
+        let color = w.old_attr(node, "bgcolor") ?? ""
+        if color.starts_with("#") { color = "${color[1..]}" }
+        if color.len() == 6 { out.push("<w:background w:color=\"${office_files.escape_attribute(color, .Word)}\"/>") }
+    }
+}
+
+/// The fonts of text that nothing says more about.
+priv fn WordXml.write_defaults(w: WordXml, fonts: Option<office_files.NodeId>, mut out: str) {
+    out.push("<w:docDefaults><w:rPrDefault><w:rPr>")
+    if fonts is .Some(list) { for node in w.x.elements(list) { if w.x.local(node) == "defaultFonts" { out.push("<w:rFonts${w.attributes(node)}/>") } } }
+    out.push("</w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>")
+}
+
+/// The settings that a `.docx` has too, in the order of the format.
+priv const KEPT_SETTINGS: [str; 40] = [
+    "removePersonalInformation", "displayBackgroundShape", "mirrorMargins", "alignBordersAndEdges", "bordersDontSurroundHeader", "bordersDontSurroundFooter",
+    "gutterAtTop", "hideSpellingErrors", "hideGrammaticalErrors", "linkStyles", "trackRevisions", "documentProtection", "defaultTabStop", "autoHyphenation",
+    "consecutiveHyphenLimit", "hyphenationZone", "doNotHyphenateCaps", "evenAndOddHeaders", "bookFoldRevPrinting", "bookFoldPrinting", "bookFoldPrintingSheets",
+    "drawingGridHorizontalSpacing", "drawingGridVerticalSpacing", "displayHorizontalDrawingGridEvery", "displayVerticalDrawingGridEvery", "useMarginsForDrawingGridOrigin",
+    "drawingGridHorizontalOrigin", "drawingGridVerticalOrigin", "characterSpacingControl", "printTwoOnOne", "strictFirstAndLastChars", "noLineBreaksAfter",
+    "noLineBreaksBefore", "alwaysMergeEmptyNamespace", "footnotePr", "endnotePr", "compat", "docVars", "clickAndTypeStyle", "defaultTableStyle",
+]
+
+priv fn WordXml.write_settings(mut w: WordXml, settings: Option<office_files.NodeId>, has_background: bool, mut out: str) {
+    let .Some(node) = settings else { return }
+    let known: std.BTreeMap<str, office_files.NodeId> = std.BTreeMap.new()
+    for item in w.x.elements(node) { known.insert(new_name(w.x.local(item)), item) }
+    for name in KEPT_SETTINGS {
+        let key = "$name"
+        let found = known.get_cloned(key)
+        if name == "displayBackgroundShape" && has_background && found.is_none() { out.push("<w:displayBackgroundShape/>") }
+        let .Some(item) = found else { continue }
+        if name == "documentProtection" { out.push(w.protection(item).xml()) } else { w.one(item, mut out) }
+    }
+}
+
+/// What the author restricted.
+priv fn WordXml.protection(w: WordXml, node: office_files.NodeId) -> doc_files.Protection {
+    let p = doc_files.Protection {}
+    p.edit = match w.old_attr(node, "edit") ?? "" {
+        "read-only" => .Some(.ReadOnly)
+        "comments" => .Some(.Comments)
+        "tracked-changes" => .Some(.TrackedChanges)
+        "forms" => .Some(.Forms)
+        _ => .None
+    }
+    p.limits_formatting = office_files.flag_of(w.old_attr(node, "formatting") ?? "off") ?? false
+    p.is_enforced = office_files.flag_of(w.old_attr(node, "enforcement") ?? "off") ?? false
+    if w.old_attr(node, "unprotectPassword") is .Some(text) {
+        let key: u64 = 0
+        let is_key = text.len() <= 8
+        for i in 0..std.num.min(text.len(), 8) { if hex_digit(text.byte(i)) is .Some(digit) { key = key * 16 + digit } else { is_key = false } }
+        if is_key && key != 0 { p.password = .Some(doc_files.Password.of_key(key.to_u32(), std.bytes.of_str(text))) }
+    }
+    p
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn WordXml.core_properties(w: WordXml, node: office_files.NodeId) -> str {
+    let out = "${office_files.XML_START}<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in w.x.elements(node) {
+        let tag = match w.x.local(item) {
+            "Title" => "dc:title"
+            "Subject" => "dc:subject"
+            "Author" => "dc:creator"
+            "Keywords" => "cp:keywords"
+            "Description" => "dc:description"
+            "LastAuthor" => "cp:lastModifiedBy"
+            "Category" => "cp:category"
+            "Revision" => "cp:revision"
+            "Created" => "dcterms:created"
+            "LastSaved" => "dcterms:modified"
+            _ => continue
+        }
+        if !seen.insert("$tag") { continue }
+        out.push("<$tag${if tag.starts_with("dcterms") { " xsi:type=\"dcterms:W3CDTF\"" } else { "" }}>${office_files.escape(w.x.all_text(item), .Word)}</$tag>")
+    }
+    out.push("</cp:coreProperties>")
+    out
+}

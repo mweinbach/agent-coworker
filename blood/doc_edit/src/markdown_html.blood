@@ -31,7 +31,7 @@ fn BlockReader.tag(mut r: BlockReader, d: markdown.Document, text: str) {
             let address = attribute_of(text, "href")
             if r.tags.len() == MAX_TAGS || !goes_somewhere(address) { return }
             r.tag_count += 1
-            r.tags.push(OpenTag { name, address, number: r.tag_count })
+            r.tags.push(OpenTag { name, address, title: attribute_of(text, "title"), number: r.tag_count })
         }
         "b" | "strong" | "i" | "em" | "cite" | "var" | "dfn" | "s" | "del" | "strike" | "u" | "ins" | "code" | "kbd" | "samp" | "tt" | "sup" | "sub" | "mark" => {
             if r.tags.len() < MAX_TAGS { r.tags.push(OpenTag { name }) }
@@ -88,6 +88,7 @@ priv fn BlockReader.tag_picture(mut r: BlockReader, d: markdown.Document, tag: s
         return
     }
     r.picture = source
+    r.picture_title = attribute_of(tag, "title")
     r.aside = alt
     r.put_picture()
 }

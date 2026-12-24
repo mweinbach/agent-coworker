@@ -87,8 +87,11 @@ fn Editor.change_tag(mut e: Editor, tag: str) -> str {
 }
 
 priv fn Editor.change_text(e: Editor, tag: str, id: u64) -> str {
-    "<w:$tag w:id=\"$id\" w:author=\"${office_files.escape_attribute(e.options.author, .Word)}\" w:date=\"${office_files.escape_attribute(e.options.date, .Word)}\"/>"
+    "<w:$tag w:id=\"$id\" w:author=\"${office_files.escape_attribute(e.options.author, .Word)}\"${date_attribute(e.options.date)}/>"
 }
+
+/// ` w:date=".."`, or nothing without a time that the format allows. Word may refuse a file with another one.
+fn date_attribute(date: str) -> str { if doc_files.wml.is_moment(date) { " w:date=\"$date\"" } else { "" } }
 
 /// Where a new run gets its look from.
 @derive(Copy)
@@ -107,7 +110,7 @@ fn Editor.new_run(mut e: Editor, tree: u64, base: Base, run: Run) -> office_file
     e.format_run(tree, node, run.format, .Direct)?
     let .Some(link) = run.format.link else { return node }
     if is_none_word(link) { return node }
-    let wrapper = e.link_element(tree, link)?
+    let wrapper = e.link_element(tree, link, run.format.link_title ?? "")?
     e.look_like_link(tree, node)?
     e.docx.package.trees[tree].append(wrapper, node)
     wrapper
@@ -125,14 +128,56 @@ priv fn start_run(mut x: office_files.Xml, base: Option<office_files.NodeId>, te
     node
 }
 
-/// A link to put runs in.
-fn Editor.link_element(mut e: Editor, tree: u64, raw: str) -> office_files.NodeId fails { Error } {
+/// A link to put runs in. Word shows the title when the pointer is over it.
+fn Editor.link_element(mut e: Editor, tree: u64, raw: str, title: str) -> office_files.NodeId fails { Error } {
     let link = raw.trim()
     let attrs = if link.starts_with("#") { "w:anchor=\"${office_files.escape_attribute(link[1..], .Word)}\"" } else {
-        if !is_web_link(link) { fail error("\"$link\" is not a link. Use an http, https, mailto, or tel address, or #bookmark.") }
-        "r:id=\"${e.relate(tree, "hyperlink", .Address(link.clone()))?}\""
+        let address = if is_web_link(link) { "$link" } else {
+            file_address(link) ?? fail error("\"$link\" is not a link. Use an http, https, mailto, or tel address, #bookmark, or the path of a file such as ./notes.docx.")
+        }
+        "r:id=\"${e.relate(tree, "hyperlink", .Address(address))?}\""
     }
+    let said = title.trim()
+    // Word shows this many letters of it.
+    if !said.is_empty() { attrs.push(" w:tooltip=\"${office_files.escape_attribute(first_letters(said, 260), .Word)}\"") }
     fragment(mut e.docx.package.trees[tree], "<w:hyperlink $attrs w:history=\"1\"/>")?
+}
+
+/// The first letters of a text.
+priv fn first_letters(text: str, most: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == most { break }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+priv const FILE_ENDINGS: [str; 44] = [
+    "docx", "docm", "doc", "dotx", "rtf", "odt", "xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv", "pptx", "pptm", "ppt", "odp", "pdf", "txt", "md", "markdown", "html", "htm", "xml", "json", "yaml",
+    "yml", "png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "tiff", "mp4", "mov", "mp3", "wav", "zip", "eml", "ics", "epub", "log",
+]
+
+/// The path of a file as a file keeps it: `./notes.docx`, `reports/my%20plan.pdf#page=2`, or `file:///C:/a.docx`. None for what isn't
+/// the path of a file, such as `example.com`, for programs, and for computers of a network, which would get to know who opens it.
+fn file_address(link: str) -> Option<str> {
+    let raw = link.trim().replace("\\", "/")
+    if raw.len() > 2 && raw.byte(1) == ':' && raw.byte(2) == '/' { raw = "file:///$raw" }
+    let path = raw.clone()
+    if std.text.ascii_lower_str(raw).starts_with("file:///") { path = "${raw["file:///".len()..]}" } else if raw.contains(":") || raw.starts_with("/") { return .None }
+    if path.starts_with("/") || path.contains("?") { return .None }
+    let end = path.find("#") catch { NotFound { .. } => path.len() }
+    let name = office_files.file_of("${path[..end]}").clone()
+    let point = std.text.rfind(name, ".") catch { NotFound { .. } => return .None }
+    if point == 0 || !is_among(std.text.ascii_lower_str("${name[point + 1..]}"), FILE_ENDINGS) { return .None }
+    let out = ""
+    for c in raw.chars() {
+        if c < ' ' || c == 127 { return .None }
+        match c { ' ' => out.push("%20"), '"' => out.push("%22"), '<' => out.push("%3C"), '>' => out.push("%3E"), _ => out.push_char(c) }
+    }
+    .Some(out)
 }
 
 /// Whether an address is one that documents can lead to.
@@ -180,6 +225,7 @@ enum Formatting { Tracked, Direct }
 fn Editor.format_run(mut e: Editor, tree: u64, run: office_files.NodeId, f: TextFormat, how: Formatting) fails { Error } {
     let wanted = f.clone()
     wanted.link = .None
+    wanted.link_title = .None
     let nothing = TextFormat {}
     if wanted == nothing { return }
     let style: Option<str> = .None
@@ -287,8 +333,25 @@ fn wrapped(mut x: office_files.Xml, node: office_files.NodeId, tag: str) -> offi
 /// Inserts text. It takes on the look of the text before it.
 pub fn Editor.insert_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
     let guarded = e.enter_guard()?
-    let done = try e.put_runs(at, offset, runs)
+    let done = try e.type_runs(at, offset, runs)
     e.leave_guard(guarded, move done)?
+}
+
+/// Puts text in, or fills in the control or field whose prompt is there.
+priv fn Editor.type_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
+    let para = e.para(at)
+    check_offset(para, offset)?
+    if prompt_at(e.prompts(at, para), offset) is .Some(prompt) {
+        // Text beside a list goes beside it. Inside, only a choice is possible.
+        if prompt.kind != .Choice || prompt.part.start < offset && offset < prompt.part.end || prompt.is_around {
+            for run in runs { if !run.text.is_empty() {
+                e.fill_prompt(at, para, prompt, runs)?
+                return
+            } }
+            return
+        }
+    }
+    e.put_runs(at, offset, runs)?
 }
 
 priv fn Editor.put_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
@@ -298,6 +361,11 @@ priv fn Editor.put_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<
         e.fill_gap(at, para, gap, runs)?
         return
     }
+    // Behind a prompt is behind its control.
+    for prompt in e.prompts(at, para) { if prompt.part.end == offset && !prompt.is_around { if prompt.control is .Some(control) {
+        e.insert_after_run(at, RunPlace { anchor: control }, runs)?
+        return
+    } } }
     if runs.len() == 1 { if e.type_into(at, para, offset, runs[0]) { return } }
     e.boundary(at, offset)?
     para = e.para(at)
@@ -369,7 +437,18 @@ fn check_offset(para: doc_files.Para, offset: u64) fails { Error } {
 }
 
 /// Puts ready elements, such as the marks of a comment, at an offset. With [[Side.Before]] they stay with the text that follows.
-fn Editor.insert_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<office_files.NodeId>, side: Side) fails { Error } {
+fn Editor.insert_nodes(mut e: Editor, at: doc_files.At, wanted: u64, nodes: Vec<office_files.NodeId>, side: Side) fails { Error } {
+    let offset = wanted
+    // A prompt has nothing else in it.
+    for prompt in e.prompts(at, e.para(at)) {
+        let part = prompt.part
+        if prompt.control is .Some(control) { if !prompt.is_around && (part.start < offset || side == .Before && part.start == offset) && (offset < part.end || side == .After && offset == part.end) {
+            for i in 0..nodes.len() {
+                if side == .After { e.docx.package.trees[at.tree].insert_after(if i == 0 { control } else { nodes[i - 1] }, nodes[i]) } else { e.docx.package.trees[at.tree].insert_before(control, nodes[i]) }
+            }
+            return
+        } }
+    }
     if side == .After { if e.open_gap(at, e.para(at), offset, .Typing) is .Some(opening) {
         for node in nodes { put_in_gap(mut e.docx.package.trees[at.tree], opening.gap, node) }
         return
@@ -399,11 +478,31 @@ pub fn Editor.delete_range(mut e: Editor, at: doc_files.At, part: Stretch) fails
     e.leave_guard(guarded, move done)?
 }
 
-priv fn Editor.take_range(mut e: Editor, at: doc_files.At, part: Stretch) fails { Error } {
+priv fn Editor.take_range(mut e: Editor, at: doc_files.At, wanted: Stretch) fails { Error } {
     let para = e.para(at)
-    check_offset(para, part.start)?
-    check_offset(para, part.end)?
+    check_offset(para, wanted.start)?
+    check_offset(para, wanted.end)?
+    // A prompt goes as a whole or not at all, and not for itself.
+    let part = wanted
+    let going: Vec<office_files.NodeId> = []
+    for prompt in e.prompts(at, para) {
+        let own = prompt.part
+        if own.start <= part.start && part.end <= own.end { return }
+        if part.start <= own.start && own.end <= part.end { if prompt.control is .Some(control) { going.push(control) } }
+        if own.start < part.start && part.start < own.end { part.start = own.end }
+        if own.start < part.end && part.end < own.end { part.end = own.start }
+    }
     if part.start >= part.end { return }
+    let holder: Holder = if e.track { .Nothing } else { e.holder_of(at, para, part) }
+    for control in going { drop_flag(mut e.docx.package.trees[at.tree], control) }
+    e.take_text(at, para, part)?
+    // A control that was empty goes with the text around it.
+    if !e.track { for control in going { take_out(mut e.docx.package.trees[at.tree], at.node, control) } }
+    e.show_if_empty(at, holder)?
+}
+
+priv fn Editor.take_text(mut e: Editor, at: doc_files.At, before: doc_files.Para, part: Stretch) fails { Error } {
+    let para = before.clone()
     if !e.track {
         if text_around(e, at.tree, para, part) is .Some(i) {
             let p: view doc_files.Piece = para.pieces[i]
@@ -431,7 +530,7 @@ priv fn Editor.take_range(mut e: Editor, at: doc_files.At, part: Stretch) fails 
     }
 }
 
-priv fn take_out(mut x: office_files.Xml, para: office_files.NodeId, node: office_files.NodeId) {
+fn take_out(mut x: office_files.Xml, para: office_files.NodeId, node: office_files.NodeId) {
     if !x.is_attached(node) { return }
     let parent = x.parent(node)
     x.detach(node)
@@ -483,7 +582,7 @@ fn Editor.mark_deleted(mut e: Editor, at: doc_files.At, run: office_files.NodeId
     }
     let joined = false
     if x.previous(run) is .Some(before) {
-        joined = x.is(before, "del") && x.attr_is(before, "author", e.options.author) && x.attr_is(before, "date", e.options.date)
+        joined = x.is(before, "del") && x.attr_is(before, "author", e.options.author) && (x.attr(before, "date") ?? "") == (if doc_files.wml.is_moment(e.options.date) { e.options.date.clone() } else { "" })
         if joined { e.docx.package.trees[at.tree].append(before, run) }
     }
     if !joined {
@@ -506,8 +605,29 @@ pub fn Editor.replace_range(mut e: Editor, at: doc_files.At, part: Stretch, new:
     e.leave_guard(guarded, move done)?
 }
 
-priv fn Editor.put_range(mut e: Editor, at: doc_files.At, part: Stretch, new: str) fails { Error } {
+priv fn Editor.put_range(mut e: Editor, at: doc_files.At, wanted: Stretch, new: str) fails { Error } {
     let run = Run { text: new.clone() }
+    let part = wanted
+    if part.start < part.end && !new.is_empty() {
+        let shown = e.para(at)
+        check_offset(shown, part.start)?
+        check_offset(shown, part.end)?
+        for prompt in e.prompts(at, shown) {
+            let own = prompt.part
+            if own.start <= part.start && part.end <= own.end {
+                e.fill_prompt(at, shown, prompt, [run])?
+                return
+            }
+            if own.start < part.start && part.start < own.end { part.start = own.end }
+            if own.start < part.end && part.end < own.end { part.end = own.start }
+            // What replaces more than the prompt isn't one.
+            if part.start <= own.start && own.end <= part.end { if prompt.control is .Some(control) { e.settle_prompt(at.tree, control)? } }
+        }
+        if part.start >= part.end {
+            e.put_runs(at, part.start, [run])?
+            return
+        }
+    }
     if part.start >= part.end {
         e.insert_runs(at, part.start, [run])?
         return
@@ -558,8 +678,50 @@ priv fn Editor.put_range(mut e: Editor, at: doc_files.At, part: Stretch, new: st
 enum Objects { Go, Stay }
 
 /// Makes several changes of the text of a paragraph, which are in order and don't touch.
-fn Editor.replace_ranges(mut e: Editor, at: doc_files.At, edits: Vec<TextEdit>, objects: Objects) fails { Error } {
+fn Editor.replace_ranges(mut e: Editor, at: doc_files.At, wanted: Vec<TextEdit>, objects: Objects) fails { Error } {
     let para = e.para(at)
+    let edits = wanted.clone()
+    // A prompt that is changed becomes text, and is back when nothing of it is left.
+    let filled: Vec<office_files.NodeId> = []
+    for prompt in e.prompts(at, para) {
+        let .Some(control) = prompt.control else { continue }
+        let is_changed = false
+        for i in 0..edits.len() {
+            if edits[i].part.start >= prompt.part.end || edits[i].part.end <= prompt.part.start { continue }
+            is_changed = true
+            edits[i] = beside(para.text, edits[i], prompt.part)
+        }
+        if !is_changed { continue }
+        e.settle_prompt(at.tree, control)?
+        filled.push(control)
+    }
+    if !filled.is_empty() { para = e.para(at) }
+    e.make_edits(at, para, edits, objects)?
+    for control in filled { e.show_if_empty(at, .Control(control))? }
+}
+
+/// An edit without the text around a prompt that stays the same, so that what is new goes in the place of the prompt.
+priv fn beside(text: str, edit: TextEdit, prompt: Stretch) -> TextEdit {
+    let part = edit.part
+    let from: u64 = 0
+    let to = edit.text.len()
+    if part.start < prompt.start {
+        if edit.text.starts_with(text[part.start..prompt.start]) {
+            from = prompt.start - part.start
+            part.start = prompt.start
+        }
+    }
+    if prompt.end < part.end {
+        let kept = part.end - prompt.end
+        if from + kept <= to && edit.text.ends_with(text[prompt.end..part.end]) {
+            to -= kept
+            part.end = prompt.end
+        }
+    }
+    TextEdit { part, text: "${edit.text[from..to]}" }
+}
+
+priv fn Editor.make_edits(mut e: Editor, at: doc_files.At, para: doc_files.Para, edits: Vec<TextEdit>, objects: Objects) fails { Error } {
     let looks: u64 = 0
     let slow: u64 = 0
     let i = edits.len()
@@ -585,7 +747,8 @@ fn Editor.replace_ranges(mut e: Editor, at: doc_files.At, edits: Vec<TextEdit>, 
         looks += (para.pieces.len() + slow * 4) * 8 + para.text.len() / 8
         slow += 1
         if looks > MAX_LOOKS { fail error("That is too many changes for block ${para.id}, which is very long. Change less of it at a time.") }
-        if objects == .Stay { e.replace_around(at, para.text, edit)? } else { e.replace_range(at, edit.part, edit.text)? }
+        if edit.part.start >= edit.part.end { e.put_runs(at, edit.part.start, [Run { text: edit.text.clone() }])? }
+        else if objects == .Stay { e.replace_around(at, para.text, edit)? } else { e.replace_range(at, edit.part, edit.text)? }
         i -= 1
     }
 }
@@ -717,7 +880,7 @@ priv fn Editor.replace_around(mut e: Editor, at: doc_files.At, old: str, edit: T
     }
     if from < edit.part.end { spans.push(Stretch { start: from, end: edit.part.end }) }
     if spans.is_empty() {
-        e.replace_range(at, Stretch { start: edit.part.start, end: edit.part.start }, edit.text)?
+        e.put_runs(at, edit.part.start, [Run { text: edit.text.clone() }])?
         return
     }
     let i = spans.len() - 1
@@ -809,7 +972,7 @@ priv fn Editor.format_pieces(mut e: Editor, at: doc_files.At, para: doc_files.Pa
         if p.start >= look.part.start && p.end <= look.part.end && p.start < p.end && !(p.kind is .Math(_)) && seen.insert(p.run.index()) { runs.push(p.run) }
     }
     for run in runs { e.format_run(at.tree, run, look.format, .Tracked)? }
-    if look.format.link is .Some(link) { e.set_link(at, runs, link)? }
+    if look.format.link is .Some(link) { e.set_link(at, runs, link, look.format.link_title ?? "")? }
 }
 
 /// Formats the mark of a paragraph, which is what text typed into an empty paragraph looks like.
@@ -819,7 +982,7 @@ priv fn format_mark(mut x: office_files.Xml, para: office_files.NodeId, f: TextF
     format_run_props(mut x, props, f)?
 }
 
-priv fn Editor.set_link(mut e: Editor, at: doc_files.At, runs: Vec<office_files.NodeId>, link: str) fails { Error } {
+priv fn Editor.set_link(mut e: Editor, at: doc_files.At, runs: Vec<office_files.NodeId>, link: str, title: str) fails { Error } {
     for run in runs {
         if nearest(e.xml(at.tree), run, "hyperlink") is .Some(old) {
             unlink(mut e.docx.package.trees[at.tree], old, run)
@@ -833,7 +996,7 @@ priv fn Editor.set_link(mut e: Editor, at: doc_files.At, runs: Vec<office_files.
         let node = own_change(mut e.docx.package.trees[at.tree], run)
         let follows = wrapper is .Some(_) && e.xml(at.tree).previous(node) == wrapper
         if follows { if wrapper is .Some(w) { join_link(mut e.docx.package.trees[at.tree], w, node) } } else {
-            let new = e.link_element(at.tree, link)?
+            let new = e.link_element(at.tree, link, title)?
             e.docx.package.trees[at.tree].wrap(node, new)
             wrapper = .Some(new)
         }
@@ -896,7 +1059,17 @@ pub fn Editor.split(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.A
     e.leave_guard(guarded, move done)?
 }
 
-priv fn Editor.split_at(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.At fails { Error } {
+priv fn Editor.split_at(mut e: Editor, at: doc_files.At, wanted: u64) -> doc_files.At fails { Error } {
+    let offset = wanted
+    for prompt in e.prompts(at, e.para(at)) {
+        // A new paragraph in a control is something that fills it in. In a paragraph, the prompt stays whole.
+        if prompt.is_around {
+            if prompt.control is .Some(control) { let _ = e.fill_control(at.tree, control, [])? }
+            offset = 0
+            break
+        }
+        if prompt.part.start < offset && offset < prompt.part.end { offset = prompt.part.end }
+    }
     if e.foothold(at, offset)? is .Some(foothold) {
         let new = e.split_here(at, offset)?
         e.docx.package.trees[at.tree].detach(foothold)

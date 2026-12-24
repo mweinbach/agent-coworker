@@ -20,6 +20,11 @@ test "everything that Markdown can say comes back" {
         "| a | b | c |\n| --- | :---: | ---: |\n| 1 \\| 2 | **x**<br>y | `p\\|q` |\n|  |  | [l](https://example.com) |\n",
         "[a \\[b\\] c](https://example.com/?a=1&b=2) and <https://example.com/x> and <ann@example.com> and [Ann](mailto:ann@example.com)\n",
         "Text[^1] and more[^e1].\n\n[^1]: The *first*.\n\n    And more.\n\n[^e1]: At the end\n",
+        "[a](https://example.com \"The \\\"best\\\" & a\\\\b\") and [a](https://example.com) and [mail](mailto:ann@example.com \"Write\")\n",
+        "[a](./notes.docx) and [b](../a/plan%20b.pdf#page=2 \"Plan\") and [c](file:///C:/x/y.xlsx) and [d](report.pdf)\n",
+        "```python\nprint(1)\n```\n\n```c++\nint x;\nint y;\n```\n\n```\nplain\n```\n\n```objective-c\n[a b]\n```\n",
+        "> quoted\n>\n> | a | b |\n> | --- | --- |\n> | c | d |\n>\n> more\n>\n> > | x |\n> > | --- |\n> > | y |\n\nout\n",
+        "1. one\n\n   | a | b |\n   | --- | --- |\n   | c | d |\n\n   more\n\n2. two\n\n| e |\n| --- |\n| f |\n",
         "before\n\n---\n\nafter\n\n<!-- page break -->\n\nnext\n",
         "\\# no heading\n\n\\- no list\n\n1\\. no number\n\n\\> no quote\n\n\\*stars\\* and \\`ticks\\` and \\<b> and \\&amp; and snake_case and 2 * 3 < 4 & a \\\\\\ b\n",
         "&#9;a tab and\ttabs, and   spaces\n",
@@ -62,10 +67,11 @@ priv fn Rolls.atoms(mut r: Rolls, spot: Spot) -> Vec<Atom> {
         let looks: u32 = 0
         if r.below(2) == 0 { looks = [BOLD, ITALIC, STRUCK, BOLD | ITALIC, UNDERLINED, RAISED, MARKED | ITALIC, BOLD | STRUCK | ITALIC, LOWERED][r.below(9)] }
         let link = if r.below(6) == 0 { ["https://example.com/a_b(c)?x=1&y=2", "https://example.com/a b", "mailto:ann@example.com", "#place", "https://x.y/&amp;<z>)("][r.below(5)].clone() } else { "" }
+        let title = if !link.is_empty() && r.below(3) == 0 { ["A title", "\"quoted\" \\", "a|b &amp; `c` *d*", "<b>\u{e9}</b> [x](y)", "(1)"][r.below(5)].clone() } else { "" }
         if kind == 0 { out.push(Atom { kind: .Break, text: "" }) } else if kind == 1 { out.push(Atom { kind: .Mark, text: "[^2]" }) } else if kind == 2 { out.push(Atom.comment(r.text())) }
         else if kind == 4 { out.push(Atom { kind: .Math, text: EQUATIONS[r.below(EQUATIONS.len())].clone() }) }
-        else if kind == 3 { push_atom(mut out, Atom { kind: .Code, text: r.text().replace("\n", " "), looks: looks & 7, link }) }
-        else { push_atom(mut out, Atom { kind: .Text, text: if r.below(12) == 0 && !link.is_empty() { link.replace("mailto:", "") } else { r.text() }, looks, link }) }
+        else if kind == 3 { push_atom(mut out, Atom { kind: .Code, text: r.text().replace("\n", " "), looks: looks & 7, link, title }) }
+        else { push_atom(mut out, Atom { kind: .Text, text: if r.below(12) == 0 && !link.is_empty() { link.replace("mailto:", "") } else { r.text() }, looks, link, title }) }
     }
     if spot != .Paragraph { trim_first(mut out) }
     let made = settled_atoms(out)
@@ -152,7 +158,7 @@ priv fn listed(docx: doc_files.Docx) -> str fails { Error } {
 priv fn Rolls.words(mut r: Rolls, spot: Spot, hidden: u32) -> str {
     loop {
         let atoms: Vec<Atom> = []
-        for atom in r.atoms(spot) { if !(atom.kind is .Comment | .Mark) { push_atom(mut atoms, Atom { kind: atom.kind, text: atom.text.clone(), looks: atom.looks & ~(if atom.link.is_empty() { hidden } else { hidden | UNDERLINED }), link: atom.link.clone() }) } }
+        for atom in r.atoms(spot) { if !(atom.kind is .Comment | .Mark) { push_atom(mut atoms, Atom { kind: atom.kind, text: atom.text.clone(), looks: atom.looks & ~(if atom.link.is_empty() { hidden } else { hidden | UNDERLINED }), link: atom.link.clone(), title: atom.title.clone() }) } }
         if spot != .Paragraph { trim_first(mut atoms) }
         let made = settled_atoms(atoms)
         if !made.is_empty() { return write_atoms(made, spot) }
@@ -196,7 +202,7 @@ priv fn Rolls.blocks(mut r: Rolls, depth: u64, around: u64) -> str {
                 }
             }
             6 => put_in(mut out, trimmed_end(r.blocks(depth + 1, 6)), "> ", "> ")
-            7 => put_in(mut out, fenced("${r.plain()}\n\n  ${r.text()}`", ""), "", "")
+            7 => put_in(mut out, fenced("${r.plain()}\n\n  ${r.text()}`", ["", "python", "c#"][r.below(3)]), "", "")
             8 => {
                 let level = r.below(6) + 1
                 out.push("${std.text.repeat("#", level)} ${r.words(.Heading, if level > 4 { BOLD | ITALIC } else { BOLD })}\n")
@@ -240,4 +246,20 @@ test "whole documents survive the way to Word and back" {
         if out.len() > 3000 { break }
     }
     assert out == ""
+}
+
+test "Markdown says that text has looks it can't show" {
+    let made = document("Usual `code` and [link](https://example.com).\n\nMore text.\n\n```\ncode\n```\n")?
+    let first = open(made)?.docx
+    let all = first.body_blocks()
+    let id = "${all[1].id()}"
+    assert !to_text(made)?.contains("not shown")
+    let shown: Vec<str> = []
+    for look in ["\"color\":\"C00000\"", "\"size\":30", "\"font\":\"Georgia\",\"color\":\"00AA00\"", "\"font\":\"Georgia\",\"color\":\"00AA00\",\"size\":8", "\"bold\":true"] {
+        let ops = doc_edit.read_ops(std.json.Value.parse("[{\"op\":\"format_text\",\"block\":\"$id\",\"find\":\"text\",\"text_format\":{$look}}]")?)?
+        let read = to_text(doc_edit.apply(made, ops, doc_edit.EditOptions {})?.bytes)?
+        let at = read.find("<!-- not shown: ") catch { NotFound { .. } => read.len() }
+        shown.push("${read[at..].trim()}")
+    }
+    assert std.text.join(shown, "|") == "<!-- not shown: some of the text has other colors -->|<!-- not shown: some of the text has other sizes -->|<!-- not shown: some of the text has other fonts and colors -->|<!-- not shown: some of the text has other fonts, sizes, and colors -->|"
 }

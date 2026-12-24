@@ -1,0 +1,449 @@
+// Web pages and web archives. Programs often name these .doc, because Word opens them. Rust doesn't read these files.
+
+namespace documents
+
+/// The headers of one part of an archive.
+priv const MAX_MIME_HEAD: u64 = 65536
+priv const MAX_MIME_PARTS: u64 = 5000
+/// Parts in parts.
+priv const MAX_MIME_DEPTH: u64 = 6
+/// The pictures of an archive together.
+priv const MAX_WEB_PICTURES: u64 = 209715200
+/// Where a page can say its encoding.
+priv const PAGE_HEAD: u64 = 4096
+
+/// A part of a web archive or a mail.
+priv struct MimePart {
+    /// In lower case, such as `text/html`.
+    kind: str,
+    charset: str,
+    /// The address, and the name for addresses with `cid:`.
+    location: str,
+    name: str,
+    encoding: str,
+    start: u64,
+    end: u64,
+}
+
+/// Whether this is a web page, or an archive of one.
+fn is_web(bytes: [u8]) -> bool { is_page(bytes) || is_archive(bytes) }
+
+priv fn is_page(bytes: [u8]) -> bool {
+    let head = std.text.ascii_lower_str(start_of(bytes, PAGE_HEAD))
+    let at: u64 = 0
+    while true {
+        let rest = head[at..].trim_start()
+        if rest.starts_with("\u{feff}") { rest = rest[3..].trim_start() }
+        at = head.len() - rest.len()
+        let end = if rest.starts_with("<!--") { "-->" } else if rest.starts_with("<?") { ">" } else { "" }
+        if end.is_empty() { break }
+        at += (rest.find(end) catch { NotFound { .. } => return false }) + end.len()
+    }
+    let rest = head[at..]
+    if rest.starts_with("<!doctype html") { return true }
+    for tag in ["<html", "<head", "<body", "<meta", "<title", "<style", "<div", "<table", "<p", "<h1", "<h2", "<span", "<font", "<center", "<br"] {
+        if rest.starts_with(tag) && rest.len() > tag.len() { if is_tag_end(rest.byte(tag.len())) { return true } }
+    }
+    false
+}
+
+priv fn is_tag_end(b: u8) -> bool { b <= ' ' || b == '>' || b == '/' }
+
+/// The start of a file as text, in any encoding that has the letters of ASCII, or in UTF-16 with a mark.
+priv fn start_of(bytes: [u8], most: u64) -> str {
+    let head = bytes[..std.num.min(bytes.len, most) / 2 * 2]
+    if bytes.len >= 2 && (bytes[0] == 0xff && bytes[1] == 0xfe || bytes[0] == 0xfe && bytes[1] == 0xff) {
+        return if (try office_files.decode_text(head.to_vec())) is .Ok(text) { text } else { "" }
+    }
+    std.text.from_utf8_lossy((if bytes.len <= most { bytes } else { head }).to_vec())
+}
+
+/// Whether the file starts with the headers of an archive. All of its lines must be headers, up to an empty one.
+priv fn is_archive(bytes: [u8]) -> bool {
+    if bytes.len < 20 || !is_name_byte(bytes[0]) { return false }
+    let (headers, _) = read_headers(bytes, 0, bytes.len)
+    let kind = std.text.ascii_lower_str(headers.get_cloned("content-type") ?? "")
+    headers.contains("mime-version") && (kind.starts_with("multipart/") || kind.starts_with("text/html"))
+}
+
+priv fn is_name_byte(b: u8) -> bool { b > ' ' && b < 127 && b != ':' }
+
+/// The headers at a place by their names in lower case, and where the content starts. Nothing when they aren't headers.
+priv fn read_headers(bytes: [u8], from: u64, to: u64) -> (std.BTreeMap<str, str>, u64) {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let at = from
+    let last = ""
+    while at < to {
+        if at - from > MAX_MIME_HEAD { return (std.BTreeMap.new(), from) }
+        let end = std.bytes.find_byte(bytes, at, to, '\n')
+        let line = std.text.from_utf8_lossy(bytes[at..std.num.min(end, at + MAX_MIME_HEAD)].to_vec())
+        let shown = line.trim_end()
+        at = std.num.min(end + 1, to)
+        if shown.is_empty() { return (out, at) }
+        if shown.starts_with(" ") || shown.starts_with("\t") {
+            if !last.is_empty() { out.insert(last.clone(), "${out.get_cloned(last) ?? ""} ${shown.trim()}") }
+            continue
+        }
+        let colon = shown.find(":") catch { NotFound { .. } => return (std.BTreeMap.new(), from) }
+        for i in 0..colon { if !is_name_byte(shown.byte(i)) { return (std.BTreeMap.new(), from) } }
+        last = std.text.ascii_lower_str("${shown[..colon]}")
+        // The first one counts.
+        if out.contains(last) { last = "" } else { out.insert(last.clone(), "${shown[colon + 1..].trim()}") }
+    }
+    (out, at)
+}
+
+/// A value after the `;` of a header, such as `boundary="x"`.
+priv fn header_value(header: str, name: str) -> str {
+    let at: u64 = 0
+    let is_first = true
+    while at < header.len() {
+        // One piece up to a `;` that isn't in quotes.
+        let end = at
+        let is_quoted = false
+        while end < header.len() && (is_quoted || header.byte(end) != ';') {
+            if header.byte(end) == '"' { is_quoted = !is_quoted }
+            end += 1
+        }
+        let piece = header[at..end].trim()
+        at = end + 1
+        if is_first {
+            is_first = false
+            continue
+        }
+        let equals = piece.find("=") catch { NotFound { .. } => continue }
+        if std.text.ascii_lower_str("${piece[..equals].trim()}") != name { continue }
+        return piece[equals + 1..].trim().replace("\"", "")
+    }
+    ""
+}
+
+/// Finds the parts of an archive, also in parts.
+priv fn read_parts(bytes: [u8], from: u64, to: u64, depth: u64, mut out: Vec<MimePart>) {
+    let (headers, start) = read_headers(bytes, from, to)
+    let type = headers.get_cloned("content-type") ?? "text/plain"
+    let kind = std.text.ascii_lower_str("${type.split(";")[0].trim()}")
+    let boundary = header_value(type, "boundary")
+    if !kind.starts_with("multipart/") || boundary.is_empty() || depth == MAX_MIME_DEPTH {
+        if out.len() == MAX_MIME_PARTS { return }
+        let name = (headers.get_cloned("content-id") ?? "").replace("<", "").replace(">", "")
+        out.push(MimePart {
+            kind, charset: header_value(type, "charset"), location: headers.get_cloned("content-location") ?? "", name,
+            encoding: std.text.ascii_lower_str(headers.get_cloned("content-transfer-encoding") ?? ""), start, end: to,
+        })
+        return
+    }
+    let mark = std.bytes.of_str("--$boundary")
+    let at = start
+    let part: Option<u64> = .None
+    while at < to {
+        let end = std.bytes.find_byte(bytes, at, to, '\n')
+        if std.bytes.starts_with(bytes[at..end], mark) {
+            if part is .Some(first) {
+                // The line break before the mark belongs to it.
+                let last = at
+                if last > first { last -= 1 }
+                if last > first { if bytes[last - 1] == '\r' { last -= 1 } }
+                read_parts(bytes, first, last, depth + 1, mut out)
+            }
+            part = .Some(std.num.min(end + 1, to))
+            if std.bytes.starts_with(bytes[at + mark.len()..end], b"--") { return }
+            if out.len() == MAX_MIME_PARTS { return }
+        }
+        at = end + 1
+    }
+    // An archive that was cut off.
+    if part is .Some(first) { if first < to { read_parts(bytes, first, to, depth + 1, mut out) } }
+}
+
+priv fn MimePart.content(p: MimePart, bytes: [u8]) -> Vec<u8> {
+    let own = bytes[p.start..std.num.max(p.start, p.end)]
+    match p.encoding {
+        "base64" => doc_older.base64_bytes(std.text.from_utf8_lossy(own.to_vec())) ?? []
+        "quoted-printable" => unquoted(own)
+        _ => own.to_vec()
+    }
+}
+
+/// Text in which `=41` is a letter, and a line that ends with `=` goes on.
+priv fn unquoted(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        i += 1
+        if b != '=' {
+            out.push_byte(b)
+            continue
+        }
+        if i + 1 < bytes.len { if hex_of(bytes[i]) is .Some(high) { if hex_of(bytes[i + 1]) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 2
+            continue
+        } } }
+        let end = i
+        while end < bytes.len && (bytes[end] == ' ' || bytes[end] == '\t' || bytes[end] == '\r') { end += 1 }
+        if end >= bytes.len || bytes[end] == '\n' { i = std.num.min(end + 1, bytes.len) } else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_of(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// The text of a page. Its own mark comes first, then what the archive says, then what the page says, and then what fits.
+priv fn page_text(move bytes: Vec<u8>, charset: str) -> str {
+    let has_mark = std.bytes.starts_with(bytes, b"\xff\xfe") || std.bytes.starts_with(bytes, b"\xfe\xff") || std.bytes.starts_with(bytes, b"\xef\xbb\xbf")
+    if has_mark { return if (try office_files.decode_text(move bytes)) is .Ok(text) { text } else { "" } }
+    let page = doc_older.page_named(charset)
+    if page is .None {
+        let head = std.text.ascii_lower_str(start_of(bytes, PAGE_HEAD))
+        for word in ["charset=", "encoding="] {
+            if page is .Some(_) { break }
+            let at = (head.find(word) catch { NotFound { .. } => continue }) + word.len()
+            let end = at
+            while end < head.len() && !(is_tag_end(head.byte(end)) && head.byte(end) != '/' || head.byte(end) == ';' || end > at && (head.byte(end) == '"' || head.byte(end) == '\'')) { end += 1 }
+            let name = "${head[at..end]}".replace("\"", "").replace("'", "")
+            page = doc_older.page_named(name)
+        }
+    }
+    if page is .None || page == .Some(65001) {
+        if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { return text }
+        if page is .Some(_) { return std.text.from_utf8_lossy(bytes) }
+    }
+    for number in [page ?? 1252, 1252] { if code_pages.Encoding.of_page(number) is .Some(known) { return code_pages.decode(bytes, known) } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The folder of an address, with the last `/`.
+priv fn folder_of(address: str) -> str {
+    let at = std.text.rfind(address, "/") catch { NotFound { .. } => return "" }
+    "${address[..at + 1]}"
+}
+
+/// `%20` as a space, and `\` as `/`, so that two ways to write an address are the same.
+priv fn plain_address(address: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(address.len())
+    let i: u64 = 0
+    while i < address.len() {
+        let b = address.byte(i)
+        if b == '%' && i + 2 < address.len() { if hex_of(address.byte(i + 1)) is .Some(high) { if hex_of(address.byte(i + 2)) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 3
+            continue
+        } } }
+        out.push_byte(if b == '\\' { '/' } else { b })
+        i += 1
+    }
+    std.text.ascii_lower_str(out.into_str_lossy())
+}
+
+/// Puts a sign in the place of the address of each picture that an archive holds. The sign is a tiny picture with a number, so
+/// that the reader of the page doesn't have to go over the bytes of real ones.
+priv fn mark_pictures(html: str, folder: str, places: std.BTreeMap<str, u64>) -> str {
+    let out = std.text.Builder.with_capacity(html.len())
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < html.len() {
+        at = std.bytes.find_byte(html, at, html.len(), '<')
+        if at + 5 >= html.len() { break }
+        if html.byte(at + 1) == '!' && html.byte(at + 2) == '-' && html.byte(at + 3) == '-' {
+            at = html.find_from("-->", at) catch { NotFound { .. } => html.len() }
+            continue
+        }
+        if (html.byte(at + 1) | 32) != 'i' || (html.byte(at + 2) | 32) != 'm' || (html.byte(at + 3) | 32) != 'g' || html.byte(at + 4) > ' ' {
+            at += 1
+            continue
+        }
+        at += 5
+        // The attributes, up to the end of the tag.
+        while at < html.len() && html.byte(at) != '>' {
+            if html.byte(at) <= ' ' || html.byte(at) == '/' {
+                at += 1
+                continue
+            }
+            let name_start = at
+            while at < html.len() && html.byte(at) > ' ' && html.byte(at) != '=' && html.byte(at) != '>' { at += 1 }
+            let is_source = at - name_start == 3 && (html.byte(name_start) | 32) == 's' && (html.byte(name_start + 1) | 32) == 'r' && (html.byte(name_start + 2) | 32) == 'c'
+            while at < html.len() && html.byte(at) <= ' ' { at += 1 }
+            if at >= html.len() || html.byte(at) != '=' {
+                // A stray sign would hold up the loop.
+                if at == name_start { at += 1 }
+                continue
+            }
+            at += 1
+            while at < html.len() && html.byte(at) <= ' ' { at += 1 }
+            if at >= html.len() { break }
+            let quote = html.byte(at)
+            let is_quoted = quote == '"' || quote == '\''
+            if is_quoted { at += 1 }
+            let start = at
+            if is_quoted { at = std.bytes.find_byte(html, at, html.len(), quote) } else { while at < html.len() && html.byte(at) > ' ' && html.byte(at) != '>' { at += 1 } }
+            if is_source && at < html.len() && at - start < 4096 {
+                if place_of_picture("${html[start..at]}", folder, places) is .Some(index) {
+                    out.push_str(html[copied..start])
+                    out.push_str("data:image/png;base64,${std.enc.base64_str(sign_of(index), .Standard)}")
+                    copied = at
+                }
+            }
+            if is_quoted && at < html.len() { at += 1 }
+        }
+    }
+    out.push_str(html[copied..])
+    out.to_str()
+}
+
+priv fn place_of_picture(source: str, folder: str, places: std.BTreeMap<str, u64>) -> Option<u64> {
+    let address = plain_address(source.replace("&amp;", "&"))
+    if places.get_cloned(address) is .Some(index) { return .Some(index) }
+    places.get_cloned("$folder$address")
+}
+
+priv const SIGN: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+priv fn sign_of(index: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGN)
+    out.push_u32_le(index.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What is left of the room for pictures, and how many had none.
+@derive(Copy)
+priv struct Room { left: u64, lost: u64 }
+
+/// Puts the pictures back in the place of their signs.
+priv fn filled(move blocks: Vec<office_html.Block>, bytes: [u8], parts: Vec<MimePart>, mut room: Room) -> Vec<office_html.Block> {
+    let out: Vec<office_html.Block> = Vec.with_capacity(blocks.len())
+    for block in mut blocks {
+        match std.mem.replace(mut block, .Rule) {
+            .Paragraph(p) => {
+                let new = move p
+                let inlines = std.mem.take(mut new.inlines)
+                for inline in mut inlines {
+                    match std.mem.replace(mut inline, .Text(office_html.Span {})) {
+                        .Picture(picture) => {
+                            let real = move picture
+                            put_picture(mut real, bytes, parts, mut room)
+                            new.inlines.push(.Picture(real))
+                        }
+                        .Text(span) => new.inlines.push(.Text(span))
+                    }
+                }
+                out.push(.Paragraph(new))
+            }
+            .Table(t) => {
+                let table = move t
+                for r in 0..table.rows.len() {
+                    for c in 0..table.rows[r].len() {
+                        let inner = std.mem.take(mut table.rows[r][c].blocks)
+                        table.rows[r][c].blocks = filled(move inner, bytes, parts, mut room)
+                    }
+                }
+                out.push(.Table(table))
+            }
+            .Rule => out.push(.Rule)
+        }
+    }
+    out
+}
+
+priv fn put_picture(mut picture: office_html.Picture, bytes: [u8], parts: Vec<MimePart>, mut room: Room) {
+    if picture.bytes.len() != 12 || !std.bytes.starts_with(picture.bytes, SIGN) { return }
+    let index = std.bytes.load_u32_le(picture.bytes, 8).to_u64()
+    if index >= parts.len() { return }
+    let is_fitting = parts[index].end - std.num.min(parts[index].start, parts[index].end) <= room.left
+    picture.bytes = if is_fitting { parts[index].content(bytes) } else { [] }
+    if picture.bytes.is_empty() { room.lost += 1 }
+    room.left -= std.num.min(picture.bytes.len(), room.left)
+}
+
+/// A web page, or the page in an archive.
+priv fn read_web(bytes: [u8]) -> office_html.Rich fails { Error } {
+    if !is_archive(bytes) { return office_html.read(page_text(bytes.to_vec(), "")) }
+    let parts: Vec<MimePart> = []
+    read_parts(bytes, 0, bytes.len, 0, mut parts)
+    let main: Option<u64> = .None
+    for i in 0..parts.len() { if main is .None && (parts[i].kind == "text/html" || parts[i].kind == "application/xhtml+xml") { main = .Some(i) } }
+    let .Some(page) = main else { fail Error { message: "This is a web archive or a mail without a page in it." } }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !part.kind.starts_with("image/") && part.kind != "application/octet-stream" { continue }
+        if !part.location.is_empty() { places.insert(plain_address(part.location), i) }
+        if !part.name.is_empty() { places.insert(plain_address("cid:${part.name}"), i) }
+    }
+    let html = page_text(parts[page].content(bytes), parts[page].charset)
+    let folder = folder_of(plain_address(parts[page].location))
+    let rich = office_html.read(mark_pictures(html, folder, places))
+    let room = Room { left: MAX_WEB_PICTURES, lost: 0 }
+    let blocks = std.mem.take(mut rich.blocks)
+    rich.blocks = filled(move blocks, bytes, parts, mut room)
+    rich.skipped_pictures += room.lost
+    rich
+}
+
+/// The text of a web page or an archive of one.
+fn web_text(bytes: [u8]) -> str fails { Error } { read_web(bytes)?.text() }
+
+/// Makes a Word document of a web page or an archive of one.
+fn web_document(bytes: [u8]) -> Converted fails { Error } {
+    let rich = read_web(bytes)?
+    let notes: Vec<str> = ["This is a web page. It can look different here than in a browser."]
+    if rich.skipped_pictures > 0 { notes.push("Pictures that are not in the file itself are left out.") }
+    if rich.is_cut { notes.push("The page is too long. Its end is left out.") }
+    let made = try {
+        let new = doc_edit.NewDocument { look: .Some("classic"), footer: .Some(doc_edit.BandSpec {}), blocks: [.Paragraph(doc_edit.ParagraphSpec {})] }
+        let doc_edit.Edited { docx, .. } = doc_edit.create(new, doc_edit.EditOptions {})?
+        let e = doc_edit.Editor.new(move docx, doc_edit.EditOptions { track: .Some(false) })
+        if rich.has_content() {
+            let before = e.version()
+            let at = first_paragraph(e)?
+            try { let _ = e.paste_rich(at, 0, rich)? } catch { doc_edit.Error { .. } => {
+                // Such as a table with more columns than Word can have.
+                let _ = e.restore(before)
+                notes.push("The page has something that Word can't hold, so only its text is here.")
+                let _ = e.paste_rich(first_paragraph(e)?, 0, only_text(rich))?
+            } }
+            drop_last_empty(mut e)
+        }
+        e.docx.save()?
+    } catch {
+        doc_edit.Error { message, .. } => fail Error { message }
+        doc_files.Error { message } => fail Error { message }
+        Error { message } => fail Error { message }
+    }
+    Converted { bytes: made, notes }
+}
+
+priv fn first_paragraph(e: doc_edit.Editor) -> doc_files.At fails { Error } {
+    let node = e.docx.package.trees[e.docx.main].child(e.docx.body(), "p") ?? fail error("The document has no body.")
+    doc_files.At { tree: e.docx.main, node }
+}
+
+/// The lines of a page without their looks.
+priv fn only_text(rich: office_html.Rich) -> office_html.Rich {
+    let blocks: Vec<office_html.Block> = []
+    for line in rich.text().split("\n") { blocks.push(.Paragraph(office_html.Paragraph { inlines: [.Text(office_html.Span { text: line.clone() })] })) }
+    office_html.Rich { blocks }
+}
+
+/// Takes out the empty paragraph of the new document that comes after the page. It has to stay after a table.
+priv fn drop_last_empty(mut e: doc_edit.Editor) {
+    let main = e.docx.main
+    let last: Option<office_files.NodeId> = .None
+    let before: Option<office_files.NodeId> = .None
+    for node in e.docx.package.trees[main].elements(e.docx.body()) {
+        if e.docx.package.trees[main].is(node, "sectPr") { continue }
+        before = last
+        last = .Some(node)
+    }
+    let .Some(node) = last else { return }
+    let .Some(above) = before else { return }
+    if !e.docx.package.trees[main].is(node, "p") || !e.docx.package.trees[main].is(above, "p") || !e.docx.package.trees[main].find_all(node, "r").is_empty() { return }
+    e.docx.package.trees[main].detach(node)
+}

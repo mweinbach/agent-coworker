@@ -177,6 +177,85 @@ test "fields of a form can be filled in" {
     }
 }
 
+/// A paragraph with a text control, an old checkbox and a list, of which nothing is filled in.
+priv fn open_form() -> str {
+    let shows = "<w:rPr><w:rStyle w:val=\"PlaceholderText\"/></w:rPr>"
+    let city = "<w:sdt><w:sdtPr><w:alias w:val=\"City\"/><w:placeholder><w:docPart w:val=\"A\"/></w:placeholder><w:showingPlcHdr/><w:text/></w:sdtPr><w:sdtContent><w:r>$shows<w:t>Where?</w:t></w:r></w:sdtContent></w:sdt>"
+    let box = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"Ok\"/><w:enabled/><w:checkBox><w:sizeAuto/><w:default w:val=\"0\"/></w:checkBox></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let size = "<w:sdt><w:sdtPr><w:alias w:val=\"Size\"/><w:showingPlcHdr/><w:dropDownList><w:listItem w:displayText=\"Small\" w:value=\"s\"/><w:listItem w:displayText=\"Large\" w:value=\"l\"/></w:dropDownList></w:sdtPr><w:sdtContent><w:r>$shows<w:t>Pick</w:t></w:r></w:sdtContent></w:sdt>"
+    "<w:p>${run("In ")}$city${run(", ")}$size${run(" ")}$box${run(".")}</w:p>${para("closed")}"
+}
+
+test "the caret follows what is typed over a prompt, and the prompt is back when that is gone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for settings in ["", protected("forms")] {
+            let d = desk_of(restricted_file(settings, open_form())?)?
+            let was = d.shown()
+            for place in 3..=9u64 {
+                d.select((0, place), (0, place))
+                assert d.s.can_edit()
+                d.s.insert("R")?
+                d.s.insert("ome")?
+                assert d.s.paragraph().starts_with("In Rome, Pick ") && d.s.focus().offset == 7
+                for _ in 0..4 { d.s.delete(.Back, .Character)? }
+                assert d.s.paragraph().starts_with("In Click or tap here to enter text., Pick") && d.s.focus().offset == 3
+                d.s.insert("Oslo")?
+                assert d.s.paragraph().starts_with("In Oslo, Pick") && d.s.focus().offset == 7
+                while d.s.undo()? {}
+                assert d.shown() == was
+            }
+            // The same with some of the prompt, or all of it, selected.
+            let parts: [((u64, u64), (u64, u64)); 3] = [((0, 3), (0, 9)), ((0, 5), (0, 9)), ((0, 4), (0, 6))]
+            for part in parts {
+                d.select(part.0, part.1)
+                d.s.insert("Rome")?
+                assert d.s.paragraph().starts_with("In Rome, Pick") && d.s.focus().offset == 7
+                while d.s.undo()? {}
+            }
+        }
+        let d = desk_of(restricted_file("", open_form())?)?
+        d.s.set_tracking(true)?
+        d.select((0, 4), (0, 9))
+        d.s.insert("Rome")?
+        assert "${d.s.paragraph()} ${d.s.focus().offset}" == "In Rome, Pick . 7"
+    }
+}
+
+test "the app can ask whether the caret is where the author allows to type" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("forms"), open_form())?)?
+        let cases: [((u64, u64), (u64, u64), bool); 6] = [((0, 0), (0, 0), false), ((0, 5), (0, 5), true), ((0, 3), (0, 9), true), ((0, 2), (0, 9), false), ((1, 0), (1, 6), false), ((0, 3), (1, 2), false)]
+        for c in cases {
+            d.select(c.0, c.1)
+            assert "$c ${d.s.can_edit()} ${is_refused(try d.s.insert("x"))}" == "$c ${c.2} ${!c.2}"
+            while d.s.undo()? {}
+        }
+        d.s.set_restraint(.Override)
+        d.select((1, 0), (1, 6))
+        assert d.s.can_edit()
+    }
+}
+
+test "a checkbox and a list of a form are filled in at the caret, and undone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("forms"), open_form())?)?
+        assert d.s.form_fields().len() == 3
+        d.select((0, 12), (0, 12))
+        let .Some(size) = d.s.field() else { fail error("There is no field here.") }
+        assert size.name == "Size" && size.kind == .Choice && size.choices.len() == 2 && !d.s.can_edit()
+        assert d.s.fill_in(size.id, .Text("Large"))?.is_empty()
+        assert d.s.paragraph().starts_with("In Where?, Large ")
+        assert d.s.fill_in("Ok", .Checked(true))?.is_empty()
+        assert d.s.form_fields()[2].is_checked
+        assert is_refused(try d.s.insert("x"))
+        assert d.s.undo()? && !d.s.form_fields()[2].is_checked
+        assert d.s.undo()? && d.s.paragraph().starts_with("In Where?, Pick ")
+        assert !d.s.undo()? && d.s.redo()? && d.s.paragraph().starts_with("In Where?, Large ")
+        d.select((1, 0), (1, 0))
+        assert d.s.field().is_none()
+    }
+}
+
 test "restrictions are set and taken off, and undo doesn't get around their password" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let d = desk_of(document_with(para("text"), [("settings", "")])?)?
@@ -254,7 +333,12 @@ fn closed_text(d: Desk) -> str {
         let from: u64 = 0
         while true {
             let first = text.find_from("<w:permStart ", from) catch { NotFound { .. } => break }
-            out.push(text[from..first])
+            // The settings of a paragraph belong to its mark, so they are open when that is.
+            let head = "${text[from..first]}"
+            let mark = text.find_from("</w:p>", first) catch { NotFound { .. } => text.len() }
+            let settings = head.rfind("<w:pPr>") catch { NotFound { .. } => head.len() }
+            let is_mark_open = !text[first..mark].contains("<w:permEnd ") && head.ends_with("</w:pPr>")
+            out.push(if is_mark_open { "${head[..settings]}" } else { head })
             let id = "${text[first + 19..first + 20]}"
             from = text.find_from("<w:permEnd w:id=\"$id\"", first) catch { NotFound { .. } => break }
         }

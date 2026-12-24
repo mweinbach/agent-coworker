@@ -126,6 +126,9 @@ struct Reader {
     footnotes: Vec<doc_files.wml.Finished> = []
     endnotes: Vec<doc_files.wml.Finished> = []
     comments: Vec<doc_files.wml.Comment> = []
+    comment_names: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The names of the comments that others answer.
+    answers: std.BTreeMap<u64, str> = std.BTreeMap.new()
     comment_ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
     bookmarks: std.BTreeMap<str, u64> = std.BTreeMap.new()
     change: doc_files.wml.Change = doc_files.wml.Change {}
@@ -133,6 +136,8 @@ struct Reader {
     turn: u64 = 0
     skipped: u64 = 0
     has_objects: bool = false
+    /// Whether there was a chart with depth, which is flat now.
+    has_deep_charts: bool = false
     /// What [[Reader.with_signs]] puts into the text at the end.
     signs: Vec<str> = []
     /// The controls of forms by their ids, once one is needed.
@@ -147,6 +152,7 @@ struct Reader {
     /// Whether this is in a part that is protected, and how many of those can be changed in the new document.
     is_locked: bool = false
     open_locks: u64 = 0
+    has_section_password: bool = false
 }
 
 fn stamp_of(f: Files, node: Node) -> doc_files.wml.Stamp {

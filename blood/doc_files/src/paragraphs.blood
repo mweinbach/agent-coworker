@@ -29,6 +29,10 @@ fn State.inline(mut r: State, src: Source, mut d: Draft, parent: office_files.No
                 inner.fields_before = r.open.fields.len()
             }
             "smartTag" | "customXml" | "dir" | "bdo" => {}
+            "mc:AlternateContent" => {
+                if shown_branch(src.x, node) is .Some(branch) { r.inline(src, mut d, branch, context, depth + 1) }
+                continue
+            }
             "m:oMath" | "m:oMathPara" => {
                 let text = math_text(src.x, node, 0)
                 let look = r.plain_look(src, mut d)
@@ -300,7 +304,7 @@ fn State.run_children(mut r: State, src: Source, mut d: Draft, parent: office_fi
             }
             "mc:AlternateContent" => {
                 if s.depth >= 4 { continue }
-                if pick_branch(src.x, node) is .Some(branch) {
+                if shown_branch(src.x, node) is .Some(branch) {
                     let inner = s
                     inner.depth += 1
                     r.run_children(src, mut d, branch, inner)
@@ -370,20 +374,47 @@ fn shown_text(x: office_files.Xml, node: office_files.NodeId) -> str {
     "${raw[from..to]}"
 }
 
-/// The branch of a `mc:AlternateContent` whose content is read.
-fn pick_branch(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
-    for choice in x.all(node, "mc:Choice") {
-        let .Some(needs) = x.attr(choice, "Requires") else { continue }
+/// Branches that are looked at. Files have two or three.
+priv const MAX_BRANCHES: u64 = 64
+
+/// The branch of a `mc:AlternateContent` whose content is read: the first `mc:Choice` that only requires what is known here, else
+/// the `mc:Fallback`, else the first `mc:Choice`. Everything that goes through a document has to take this one.
+pub fn shown_branch(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let (fallback, first): (Option<office_files.NodeId>, Option<office_files.NodeId>) = (.None, .None)
+    let next = x.first_element(node)
+    for _ in 0..MAX_BRANCHES {
+        let .Some(branch) = next else { break }
+        next = x.next_element(branch)
+        if x.is(branch, "mc:Fallback") && fallback.is_none() { fallback = .Some(branch) }
+        if !x.is(branch, "mc:Choice") { continue }
+        if first.is_none() { first = .Some(branch) }
+        let .Some(needs) = x.attr(branch, "Requires") else { continue }
         let is_known = true
-        for word in std.text.split_whitespace(needs) {
-            match word {
-                "wps" | "wpg" | "w14" | "w15" | "wp14" | "a14" => {}
-                _ => is_known = false
-            }
-        }
-        if is_known { return .Some(choice) }
+        for word in std.text.split_whitespace(needs) { if !(word is "wps" | "wpg" | "w14" | "w15" | "wp14" | "a14") { is_known = false } }
+        if is_known { return .Some(branch) }
     }
-    either_child(x, node, "mc:Fallback", "mc:Choice")
+    if fallback.is_some() { fallback } else { first }
+}
+
+/// Whether this is a branch of a `mc:AlternateContent` that isn't read.
+pub fn is_hidden_branch(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    if !x.is(node, "mc:Fallback") && !x.is(node, "mc:Choice") { return false }
+    let .Some(all) = x.parent(node) else { return true }
+    !x.is(all, "mc:AlternateContent") || shown_branch(x, all) != .Some(node)
+}
+
+/// Whether this is a `mc:AlternateContent` around runs, blocks, rows or cells, and not in a run.
+pub fn is_around_runs(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    if !x.is(node, "mc:AlternateContent") { return false }
+    let at = x.parent(node)
+    while at is .Some(above) {
+        match x.tag(above) {
+            "r" => return false
+            "p" | "tc" | "tr" | "tbl" | "body" | "txbxContent" => return true
+            _ => at = x.parent(above)
+        }
+    }
+    true
 }
 
 /// Fractions in fractions that are deeper than this are left out.

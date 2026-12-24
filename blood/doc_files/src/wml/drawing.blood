@@ -6,6 +6,7 @@ priv const MAX_SIZE: i64 = 20116800
 priv const MAX_GROUPS: u64 = 64
 priv const PICTURES: str = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 priv const SHAPES: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+priv const CHARTS: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 priv const GROUPS: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
 
 @derive(Eq, Show)
@@ -61,6 +62,8 @@ pub enum DrawingContent {
     Picture(Picture),
     Shape(Shape),
     Group(Vec<Placed>),
+    /// Its number from [[Media.add_chart]].
+    Chart(u64),
 }
 
 /// A drawing in a group, with its place from the top left corner of the group.
@@ -90,6 +93,9 @@ fn Drawing.find_media(d: Drawing, depth: u64, mut media: std.BTreeSet<u64>) {
         .Picture(p) => {
             let _ = media.insert(p.media)
         }
+        .Chart(at) => {
+            let _ = media.insert(CHART_BASE + at)
+        }
         .Shape(_) => {}
         .Group(items) => if depth < MAX_GROUPS { for item in items { item.drawing.find_media(depth + 1, mut media) } }
     }
@@ -99,6 +105,7 @@ fn Drawing.find_media(d: Drawing, depth: u64, mut media: std.BTreeSet<u64>) {
 fn Drawing.xml(d: Drawing, mut next_id: u64) -> str {
     let (uri, needs) = match d.content {
         .Picture(_) => ("${PICTURES}", "")
+        .Chart(_) => ("${CHARTS}", "")
         .Shape(_) => ("${SHAPES}", "wps")
         .Group(_) => ("${GROUPS}", "wpg")
     }
@@ -108,7 +115,7 @@ fn Drawing.xml(d: Drawing, mut next_id: u64) -> str {
     let extent = "<wp:extent cx=\"${size_of(d.width)}\" cy=\"${size_of(d.height)}\"/>"
     next_id += 1
     let about = "<wp:docPr id=\"$next_id\""
-    let usual = if needs.is_empty() { "Picture $next_id" } else { "Shape $next_id" }
+    let usual = if d.content is .Chart(_) { "Chart $next_id" } else if needs.is_empty() { "Picture $next_id" } else { "Shape $next_id" }
     attribute(mut about, "name", if d.name.is_empty() { usual } else { d.name.clone() })
     attribute(mut about, "descr", d.alt)
     about.push("/>")
@@ -162,6 +169,14 @@ fn Drawing.write(d: Drawing, given_x: i64, given_y: i64, depth: u64, mut next_id
             out.push("<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>")
             d.write_transform(x, y, "", mut out)
             out.push("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>")
+        }
+        .Chart(at) => {
+            let chart = "<c:chart xmlns:c=\"$CHARTS\" r:id=\"rIdC$at\"/>"
+            if depth == 0 { out.push(chart) } else {
+                out.push("<wpg:graphicFrame>")
+                d.write_name("wpg:cNvPr", mut next_id, mut out)
+                out.push("<wpg:cNvFrPr/><wpg:xfrm><a:off x=\"$x\" y=\"$y\"/><a:ext cx=\"${size_of(d.width)}\" cy=\"${size_of(d.height)}\"/></wpg:xfrm><a:graphic><a:graphicData uri=\"$CHARTS\">$chart</a:graphicData></a:graphic></wpg:graphicFrame>")
+            }
         }
         .Shape(s) => {
             out.push("<wps:wsp>")

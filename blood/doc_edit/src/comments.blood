@@ -138,9 +138,8 @@ priv fn Editor.new_comment(mut e: Editor, text: str) -> str fails { Error } {
         paras.push("<w:p><w:pPr><w:pStyle w:val=\"$body\"/></w:pPr>$reference<w:r>${run_content(line)}</w:r></w:p>")
     }
     let author = office_files.escape_attribute(e.options.author, .Word)
-    let date = office_files.escape_attribute(e.options.date, .Word)
     let initials = office_files.escape_attribute(initials_of(e.options.author), .Word)
-    let node = fragment(mut e.docx.package.trees[tree], "<w:comment w:id=\"$id\" w:author=\"$author\" w:date=\"$date\" w:initials=\"$initials\">$paras</w:comment>")?
+    let node = fragment(mut e.docx.package.trees[tree], "<w:comment w:id=\"$id\" w:author=\"$author\"${date_attribute(e.options.date)} w:initials=\"$initials\">$paras</w:comment>")?
     let root = e.xml(tree).root()
     e.docx.package.trees[tree].append(root, node)
     e.docx.name_new_paragraphs(tree)

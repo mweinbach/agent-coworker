@@ -1,0 +1,71 @@
+/// The same content written twice, for programs that know different things.
+namespace doc_files
+
+/// Content for Word of now, and other content for older programs.
+fn either(needs: str, new: str, old: str) -> str { "<mc:AlternateContent><mc:Choice Requires=\"$needs\">$new</mc:Choice><mc:Fallback>$old</mc:Fallback></mc:AlternateContent>" }
+
+test "runs in branches read once, wherever the branches stand" {
+    let both = either("w14", run("new"), run("old"))
+    let unknown = either("w14 cx9", run("new"), run("old"))
+    let around = [
+        ("", ""), ("<w:hyperlink w:anchor=\"x\">", "</w:hyperlink>"), ("<w:ins w:id=\"5\" w:author=\"a\">", "</w:ins>"),
+        ("<w:sdt><w:sdtPr/><w:sdtContent>", "</w:sdtContent></w:sdt>"), ("<w:smartTag w:element=\"e\">", "</w:smartTag>"),
+        ("${field_mark("begin")}${code(" DATE ")}${field_mark("separate")}", "${field_mark("end")}"), ("<w:fldSimple w:instr=\" DATE \">", "</w:fldSimple>"),
+    ]
+    for i in 0..around.len {
+        let (open, close) = around[i]
+        assert body_text("<w:p>${run("a ")}$open$both$close${run(" z")}</w:p>")? == "a new z"
+        assert body_text("<w:p>${run("a ")}$open$unknown$close${run(" z")}</w:p>")? == "a old z"
+    }
+    // Without a branch for others, the first one is better than nothing.
+    assert body_text("<w:p><mc:AlternateContent><mc:Choice Requires=\"cx9\">${run("only")}</mc:Choice><mc:Choice Requires=\"cx8\">${run("other")}</mc:Choice></mc:AlternateContent></w:p>")? == "only"
+    assert body_text("<w:p>${either("wps", either("cx9", run("no"), run("inner")), run("old"))}</w:p>")? == "inner"
+    assert body_text("<w:p>${run("a")}${either("w14", "", run("old"))}<mc:AlternateContent/></w:p>")? == "a"
+}
+
+test "what runs in branches look like and belong to is known" {
+    let bold = "<w:r><w:rPr><w:b/></w:rPr><w:t>new</w:t></w:r>"
+    let d = open_body("<w:p>${run("a ")}<w:hyperlink w:anchor=\"there\">${either("w14", bold, run("old"))}</w:hyperlink></w:p>")?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[0].para() else { fail Error { message: "It is no paragraph." } }
+    assert p.text == "a new"
+    let last = p.pieces[p.pieces.len() - 1]
+    assert p.text_of(last) == "new" && p.look_of(last).bold == .Some(true)
+    assert last.link.is_some()
+}
+
+test "blocks, rows and cells in branches are read" {
+    assert body_text("<w:p>${run("a")}</w:p>${either("w14", "<w:p>${run("new")}</w:p>", "<w:p>${run("old")}</w:p>")}<w:p>${run("z")}</w:p>")? == "a|new|z"
+    let cell = "<w:tc><w:p>${run("c")}</w:p></w:tc>"
+    let new = "<w:tc><w:p>${run("new")}</w:p></w:tc>"
+    let old = "<w:tc><w:p>${run("old")}</w:p></w:tc>"
+    assert body_text("<w:tbl><w:tr>$cell${either("w14", new, old)}</w:tr></w:tbl>")? == "[c]|[new]"
+    assert body_text("<w:tbl><w:tr>$cell</w:tr>${either("cx9", "<w:tr>$new</w:tr>", "<w:tr>$old</w:tr>")}</w:tbl>")? == "[c]|[old]"
+    assert open_body("${either("w14", "<w:p><w:pPr><w:sectPr/></w:pPr></w:p>", "")}<w:p/><w:sectPr/>")?.sections().len() == 2
+}
+
+test "saving keeps all branches, and only the text of the shown one has an id" {
+    let body = "<w:p>${either("w14", run("new"), run("old"))}</w:p>${either("cx9", "<w:p>${run("not shown")}</w:p>", "<w:p>${run("shown")}</w:p>")}"
+    let file = document_with(body, [])?
+    let d = Docx.open(file.clone())?
+    assert text_in(d.body_blocks()) == "new|shown"
+    assert d.save()? == file
+    d.name_new_paragraphs(d.main)
+    let saved = Docx.open(d.save()?)?
+    let xml = saved.package.trees[saved.main].outer(saved.body())
+    for text in ["new", "old", "not shown", "shown"] { assert xml.contains(">$text<") }
+    assert text_in(saved.body_blocks()) == "new|shown"
+}
+
+test "strange branches are no trouble" {
+    let many = ""
+    for i in 0..5000 { many.push("<mc:Choice Requires=\"cx$i\">${run("$i")}</mc:Choice>") }
+    assert body_text("<w:p><mc:AlternateContent>$many</mc:AlternateContent></w:p>")? == "0"
+    let deep = run("deep")
+    for _ in 0..60 { deep = either("w14", deep, "") }
+    let _ = body_text("<w:p>$deep</w:p>")?
+    let blocks = "<w:p>${run("x")}</w:p>"
+    for _ in 0..60 { blocks = either("w14", blocks, "") }
+    let _ = body_text(blocks)?
+    assert body_text("<mc:Choice Requires=\"w14\"><w:p>${run("x")}</w:p></mc:Choice><mc:Fallback/><w:p>${run("y")}</w:p>")? == "y"
+}

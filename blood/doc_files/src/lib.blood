@@ -10,6 +10,8 @@
 /// - `doc_files.wml` writes a new document from plain structures: [[wml.Story]] takes the text, and [[wml.Parts.build]] makes the file.
 ///
 /// Different from Rust on purpose:
+/// - Content that is written twice for programs that know different things (`mc:AlternateContent`) is also read around runs,
+///   blocks, rows and cells. Rust leaves it out there. Paragraphs in a branch that isn't read get no id.
 /// - The address of a link in a field is read as Word means it: with one backslash for two, with the place in the file after `#`, and
 ///   without taking a tip for it.
 /// - A document keeps its versions itself, as its package does. Nothing is copied for undo.
@@ -33,6 +35,7 @@
 ///   deeper than 64 are left out, and [[MAX_BODY]] is for every part. [[wml.StyleIds]] takes the same time for each name.
 /// - It writes no values that Word doesn't open a file with: sizes and spaces of frames below zero, days that the month
 ///   doesn't have, more than 63 cells in a row (the last one gets the text of the others), or two styles `TableNormal`.
+/// - Text in a cell that is joined with the one to its left is put at the end of that one. Rust loses it.
 /// - Restrictions of the author are read, and [[wml.Parts.protection]] writes them. Rust doesn't know them.
 /// - A style with `w:default="false"` or `"off"` isn't the default one.
 namespace doc_files

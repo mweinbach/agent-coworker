@@ -10,6 +10,7 @@ namespace doc_session
 pub fn Session.save(mut s: Session, mut fonts: drawing_text.TextFonts) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
     let before = s.doc.editor.version()
     let done = try s.doc.editor.finish_with() { d => documents.page_numbers(mut fonts, d, office_files.Progress.new()) }
+    s.lose_fonts()
     let written: Result<Vec<u8>, Error> = if done is .Err(e) { .Err(Error { message: e.message.clone(), kind: e.kind }) } else { try write(mut s.doc.editor.docx) }
     // The numbers are for the file. In the session they would be an edit that nobody made.
     let _ = s.doc.editor.restore(before)
@@ -42,4 +43,9 @@ pub fn Session.update_contents(mut s: Session, mut fonts: drawing_text.TextFonts
         let _ = t.run(.UpdateTableOfContents)?
         t.doc.editor.finish_with() { d => documents.page_numbers(mut fonts, d, office_files.Progress.new()) } catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     }?
+    s.lose_fonts()
 }
+
+/// Pages for the numbers in a table of contents had the fonts of the document, and took them away with them. The next call puts
+/// them back, with other numbers than those in pages that were drawn before.
+priv fn Session.lose_fonts(mut s: Session) { s.layout += 1 }

@@ -59,11 +59,22 @@ priv struct MarkdownWriter {
     bases: std.BTreeMap<str, StyleBase> = std.BTreeMap.new()
     /// Whether the usual text has letters of one width, so that these say nothing.
     is_mono: bool = false
+    /// What text has that Markdown can't show: [[OTHER_FONT]] and so on.
+    unseen: u32 = 0
 }
+
+priv const OTHER_FONT: u32 = 1
+priv const OTHER_SIZE: u32 = 2
+priv const OTHER_COLOR: u32 = 4
 
 /// What a paragraph style says about text without looks of its own.
 @derive(Eq)
-priv struct StyleBase { name: str, is_bold: bool, is_italic: bool, is_struck: bool, is_underlined: bool, is_mono: bool, is_quote: bool, left: f64 }
+priv struct StyleBase {
+    name: str, is_bold: bool, is_italic: bool, is_struck: bool, is_underlined: bool, is_mono: bool, is_quote: bool, left: f64
+    font: Option<str>
+    size: Option<f64>
+    color: Option<drawing.Color>
+}
 
 /// The whole document as Markdown.
 ///
@@ -77,9 +88,11 @@ priv struct StyleBase { name: str, is_bold: bool, is_italic: bool, is_struck: bo
 /// `[chart: ..]` with its values, `[text box: ..]`. Equations are LaTeX, as "$$`x^2`$$" or a
 /// block of `math`, which become equations again. `<!-- spoken: .. -->` has the small text over other text in Japanese or Chinese.
 ///
-/// Not said: fonts, sizes, colors and spacing ([[blocks]] has these), empty paragraphs, and which language code is in. Labels that
-/// are more than a number, as `1.2.3` or `(a)`, are text. Two blocks of code without anything between them are one. A list in Word that
-/// goes in by two levels at once goes in by one.
+/// Which fonts, sizes and colors text has isn't said ([[blocks]] has these), only that some has others than its style:
+/// `<!-- not shown: some of the text has other fonts and colors -->` at the end. Not said at all: spacing and empty paragraphs. Labels
+/// that are more than a number, as `1.2.3` or `(a)`, are text. Two blocks of code without anything between them are one, unless the
+/// second says its language, which only code that came from Markdown or `doc_edit` does. A list in Word that goes in by two levels at
+/// once goes in by one.
 pub fn to_markdown(docx: doc_files.Docx) -> str {
     let blocks = docx.body_blocks()
     let notes = NoteNumbers.of(blocks)
@@ -131,10 +144,30 @@ priv fn MarkdownWriter.base_of(mut w: MarkdownWriter, style: str) -> StyleBase {
     let made = StyleBase {
         is_bold: look.run.bold == .Some(true), is_italic: look.run.italic == .Some(true), is_struck: look.run.strike == .Some(true),
         is_underlined: look.run.underline == .Some(true), is_mono: is_monospaced(look.run.font), is_quote: name == "quote" || name == "intense quote" || name == "block text",
-        left: look.para.left ?? 0.0, name,
+        left: look.para.left ?? 0.0, name, font: look.run.font.clone(), size: look.run.size, color: seen_color(look.run.color),
     }
     w.bases.insert("$style", made.clone())
     made
+}
+
+/// A color that differs from that of usual text.
+priv fn seen_color(ink: Option<doc_files.Ink>) -> Option<drawing.Color> {
+    let .Some(.Color(color)) = ink else { return .None }
+    if color.r == 0 && color.g == 0 && color.b == 0 { .None } else { .Some(color) }
+}
+
+/// Remembers what a text has that Markdown can't show. What a style says is no news, as it goes for all text like it.
+priv fn MarkdownWriter.note_look(mut w: MarkdownWriter, p: doc_files.Para, piece: doc_files.Piece, is_link: bool) {
+    if w.unseen == OTHER_FONT | OTHER_SIZE | OTHER_COLOR || trimmed(p.text_of(piece)).is_empty() { return }
+    let base = w.base_of(p.props.style ?? "")
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    let .Some(own) = x.child(piece.run, "rPr") else { return }
+    let run: view doc_files.RunProps = p.look_of(piece)
+    let found = w.unseen
+    if x.child(own, "rFonts").is_some() && run.font != base.font { found = found | OTHER_FONT }
+    if x.child(own, "sz").is_some() && run.size != base.size { found = found | OTHER_SIZE }
+    if !is_link && x.child(own, "color").is_some() && seen_color(run.color) != base.color { found = found | OTHER_COLOR }
+    w.unseen = found
 }
 
 // ---- Blocks ----
@@ -168,6 +201,8 @@ priv fn has_lines(p: doc_files.Para) -> bool { p.text.contains("\n") }
 priv fn MarkdownWriter.goes_on_as_code(mut w: MarkdownWriter, first: doc_files.Para, next: doc_files.Block) -> bool {
     let .Some(p) = next.para() else { return false }
     if p.props.style != first.props.style || p.label.is_some() || has_lines(p) { return false }
+    // What says its language is code of its own.
+    if doc_edit.code_language(w.docx.package.trees[w.tree], p.node).is_some() { return false }
     (p.props.left ?? 0.0) == (first.props.left ?? 0.0)
 }
 
@@ -252,7 +287,10 @@ priv fn MarkdownWriter.write_code(mut w: MarkdownWriter, blocks: [doc_files.Bloc
         if i > 0 { text.push("\n") }
         for piece in p.pieces {
             match piece.kind {
-                .Text | .Tab => text.push(p.text_of(piece))
+                .Text | .Tab => {
+                    text.push(p.text_of(piece))
+                    w.note_look(p, piece, false)
+                }
                 .Break => text.push("\n")
                 _ => {
                     let atoms: Vec<Atom> = []
@@ -268,7 +306,10 @@ priv fn MarkdownWriter.write_code(mut w: MarkdownWriter, blocks: [doc_files.Bloc
     let shown = trimmed_end(text)
     if shown.is_empty() { return }
     let holder = w.place_of(first, base.left)
-    w.put(holder, fenced(shown, ""))
+    let language = doc_edit.code_language(w.docx.package.trees[w.tree], first.node) ?? ""
+    // Code in that language would be an equation.
+    if language == "math" { language = "" }
+    w.put(holder, fenced(shown, language))
     if !remarks.is_empty() { w.put(holder, std.text.join(remarks, "\n")) }
 }
 
@@ -588,10 +629,12 @@ priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: 
     let link = if p.link_of(piece) is .Some(address) { "$address" } else { "" }
     // Places that Word made for a table of contents or a reference mean nothing to a reader.
     if link.starts_with("#_") { link = "" }
+    let title = if link.is_empty() { "" } else { w.link_title(piece) }
     match piece.kind {
         .Text | .Tab => {
             let (looks, kind) = w.looks_of(p, piece, link)
-            push_atom(mut out, Atom { kind, text: "${p.text_of(piece)}", looks, link })
+            if kind != .Code { w.note_look(p, piece, !link.is_empty()) }
+            push_atom(mut out, Atom { kind, text: "${p.text_of(piece)}", looks, link, title })
         }
         .Break => {
             let what = p.text_of(piece)
@@ -604,7 +647,7 @@ priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: 
                 out.push(Atom { kind: .Math, text: latex })
                 return
             }
-            if p.object_of(piece) is .Some(object) { push_atom(mut out, Atom { kind: .Text, text: w.object_text(object, 0), link }) }
+            if p.object_of(piece) is .Some(object) { push_atom(mut out, Atom { kind: .Text, text: w.object_text(object, 0), link, title }) }
         }
         .Footnote(_) => out.push(Atom { kind: .Mark, text: "[^${w.notes.foot.get_cloned(p.detail_of(piece) ?? "") ?? 0}]" })
         .Endnote(_) => out.push(Atom { kind: .Mark, text: "[^e${w.notes.end.get_cloned(p.detail_of(piece) ?? "") ?? 0}]" })
@@ -619,6 +662,21 @@ priv fn MarkdownWriter.push_piece(mut w: MarkdownWriter, mut out: Vec<Atom>, p: 
     }
 }
 
+/// What Word shows when the pointer is over the link that a piece is in.
+priv fn MarkdownWriter.link_title(w: MarkdownWriter, piece: doc_files.Piece) -> str {
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    let .Some(link) = x.ancestor(piece.run, "hyperlink") else { return "" }
+    one_line(x.attr(link, "tooltip") ?? "")
+}
+
+/// The title of a picture, which is another text than its description.
+priv fn MarkdownWriter.title_of(w: MarkdownWriter, object: doc_files.Object) -> str {
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    let .Some(holder) = x.first_child(object.node) else { return "" }
+    let .Some(props) = x.child(holder, "wp:docPr") else { return "" }
+    one_line(x.attr(props, "title") ?? "")
+}
+
 /// An object in brackets: what it is, its description, what a chart or diagram says, and the text in it, with the objects in that.
 priv fn MarkdownWriter.object_text(mut w: MarkdownWriter, object: doc_files.Object, depth: u64) -> str {
     let kind = "drawing"
@@ -628,13 +686,20 @@ priv fn MarkdownWriter.object_text(mut w: MarkdownWriter, object: doc_files.Obje
     }
     let out = "[$kind"
     if !object.alt.is_empty() { out.push(": ${one_line(object.alt)}") }
+    let title = w.title_of(object)
+    if !title.is_empty() && title != one_line(object.alt) { out.push("${if object.alt.is_empty() { "" } else { "," }} titled \"$title\"") }
     out.push("]")
     let is_graphic = false
     for shape in object.shapes { if shape.kind is .Other(_) { is_graphic = true } }
     if is_graphic {
         let texts = graphic_texts(w.docx, w.tree, object)
         // The first one is what the brackets are about.
-        if !texts.is_empty() && !texts[0].is_empty() { out = "[$kind: ${if object.alt.is_empty() { "" } else { "${one_line(object.alt)}; " }}${one_line(texts[0])}]" }
+        if !texts.is_empty() && !texts[0].is_empty() {
+            let alt = one_line(object.alt)
+            let first = one_line(texts[0])
+            // The description of a chart is often its title.
+            out = "[$kind: ${if alt.is_empty() || first.starts_with("$alt;") { "" } else { "$alt; " }}$first]"
+        }
         for i in 1..std.num.max(texts.len(), 1) { if !texts[i].is_empty() { out.push(" [$kind: ${one_line(texts[i])}]") } }
     }
     if depth >= MAX_BOXES { return out }
@@ -804,7 +869,8 @@ priv fn MarkdownWriter.write_table(mut w: MarkdownWriter, table: doc_files.Table
         }
         is_first = false
     }
-    w.put(Holder {}, trimmed_end(text))
+    let holder = w.holder_of(table.indent, table.indent > 0.5 && w.is_quoted(table))
+    w.put(holder, trimmed_end(text))
     if !merged.is_empty() {
         let left = merged.len()
         if left > MAX_MERGED {
@@ -813,7 +879,20 @@ priv fn MarkdownWriter.write_table(mut w: MarkdownWriter, table: doc_files.Table
         }
         remarks.push(comment_line("merged cells: ${std.text.join(merged, "; ")}"))
     }
-    if !remarks.is_empty() { w.put(Holder {}, std.text.join(remarks, "\n")) }
+    if !remarks.is_empty() { w.put(holder, std.text.join(remarks, "\n")) }
+}
+
+/// Whether a table has the line of a quote at its left, and no other line of its own.
+priv fn MarkdownWriter.is_quoted(w: MarkdownWriter, table: doc_files.Table) -> bool {
+    let x: view office_files.Xml = w.docx.package.trees[w.tree]
+    let .Some(props) = x.child(table.node, "tblPr") else { return false }
+    let .Some(borders) = x.child(props, "tblBorders") else { return false }
+    let count: u64 = 0
+    for one in x.elements(borders) {
+        count += 1
+        if !x.is(one, "left") || (x.attr(one, "val") ?? "none") is "none" | "nil" { return false }
+    }
+    count == 1
 }
 
 priv fn merged_text(row: u64, cell: doc_files.Cell) -> str {
@@ -847,6 +926,7 @@ priv fn MarkdownWriter.write_notes(mut w: MarkdownWriter, kind: str, numbers: st
         let remarks = std.mem.take(mut w.remarks)
         let said = note_text(w.docx, tree, w.is_mono, remarks, note.blocks)
         w.remarks = std.mem.take(mut said.remarks)
+        w.unseen = w.unseen | said.unseen
         let text = "${trimmed_end(said.text)}"
         // The number and the space at the start of a note aren't what it says.
         if text.starts_with("&#32;") { text = "${text["&#32;".len()..text.len()]}" }
@@ -870,13 +950,13 @@ priv fn MarkdownWriter.write_notes(mut w: MarkdownWriter, kind: str, numbers: st
 }
 
 /// What a note says, and the remarks that weren't on it.
-priv struct NoteText { text: str, remarks: std.BTreeMap<str, Vec<str>> }
+priv struct NoteText { text: str, remarks: std.BTreeMap<str, Vec<str>>, unseen: u32 }
 
 priv fn note_text(docx: doc_files.Docx, tree: u64, is_mono: bool, move remarks: std.BTreeMap<str, Vec<str>>, blocks: [doc_files.Block]) -> NoteText {
     let none = NoteNumbers.new()
     let w = MarkdownWriter { docx, tree, notes: none, remarks, is_mono }
     w.write_blocks(blocks)
-    NoteText { text: w.out.clone(), remarks: std.mem.take(mut w.remarks) }
+    NoteText { text: w.out.clone(), remarks: std.mem.take(mut w.remarks), unseen: w.unseen }
 }
 
 /// Lines about comments and changes: those of a paragraph by its id, and those that belong to none.
@@ -930,6 +1010,9 @@ priv fn MarkdownWriter.write_rest(mut w: MarkdownWriter, loose: Vec<str>) {
     let lines = band_lines(w.docx)
     for line in loose { lines.push(line.clone()) }
     w.remarks.for_each { _, all => for line in all { lines.push(line.clone()) } }
+    let other: Vec<str> = []
+    for (one, name) in [(OTHER_FONT, "fonts"), (OTHER_SIZE, "sizes"), (OTHER_COLOR, "colors")] { if w.unseen & one != 0 { other.push("$name") } }
+    if !other.is_empty() { lines.push(comment_line("not shown: some of the text has other ${if other.len() == 3 { "fonts, sizes, and colors" } else { std.text.join(other, " and ") }}")) }
     if lines.is_empty() { return }
     w.items = []
     w.gap("")

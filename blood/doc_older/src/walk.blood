@@ -86,13 +86,6 @@ struct Walker {
     has_objects: bool = false
     signs: Signs = Signs {}
     scope: Scope = Scope.All
-    /// Cells that are read as one, and those that turned out to be so.
-    joined: Joined = Joined {}
-    found: Joined = Joined {}
-    /// The rows that are open in this story, by how deep their tables are.
-    rows: std.BTreeMap<u64, OpenRow> = std.BTreeMap.new()
-    /// Grows with every paragraph that has something in it.
-    shown: u64 = 0
 }
 
 /// Where each piece of a story is, such as each footnote.
@@ -291,7 +284,6 @@ fn Walker.write_paragraphs(mut w: Walker, b: Book, mut story: doc_files.wml.Stor
     let fields = Fields {}
     let section: u64 = 0
     w.old_list = .None
-    w.rows.clear()
     while at < end {
         if w.is_full(story) { fail error(doc_files.TOO_LONG) }
         while section < sections.len() { if sections[section].end <= at { section += 1 } else { break } }
@@ -299,7 +291,6 @@ fn Walker.write_paragraphs(mut w: Walker, b: Book, mut story: doc_files.wml.Stor
         let mark = at
         while mark < end { if is_para_end(b, mark, b.text.units[mark], section_end) { break } else { mark += 1 } }
         let (look, changes) = w.para_at(b, std.num.min(mark, end - 1))
-        if has_content(b.text.between(Range { start: at, end: mark })) { w.shown += 1 }
         w.write_inline(b, mut story, part, Range { start: at, end: mark }, look.style, mut fields)
         // Marks after the last character belong to the last paragraph.
         w.write_marks(b, mut story, part, if mark + 1 >= end { mark + 1 } else { mark }, look.style)
@@ -381,12 +372,12 @@ fn Walker.end_block(mut w: Walker, b: Book, mut story: doc_files.wml.Story, mark
         let row = read_row(changes, mut w.touched)
         let (known, _) = w.look_at(b, mark, look.style)
         row.change = w.change_of(w.looks[known].traits)
-        if w.scope == .All { w.join_cells(look.depth, mut row) }
+        row.keeps_joined = w.scope == .All
         story.end_row(look.depth, row)
         return
     }
-    if !is_cell || !w.is_empty_end(story, look.depth, mark) { w.end_para(b, mut story, look, mark, page) }
-    if is_cell { w.end_cell(mut story, look.depth, mark) }
+    w.end_para(b, mut story, look, mark, page)
+    if is_cell { story.end_cell(look.depth) }
 }
 
 /// The list that numbers a paragraph.
@@ -624,6 +615,8 @@ fn Walker.write_field(mut w: Walker, b: Book, mut story: doc_files.wml.Story, ah
                 return
             }
         }
+        // What follows is a picture of it.
+        w.has_objects = true
     }
     if unit == 0x14 { fields.list.push(Field { kind: if field.kind == .Kept { .Kept } else { .Plain } }) }
 }

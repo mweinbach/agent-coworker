@@ -26,17 +26,20 @@
 /// - Reading stops after 60 million steps, and says that the document is too long. Some small files keep Rust busy for much
 ///   longer.
 /// - Equations stay equations, also those of old OpenOffice files that begin with a `DOCTYPE`. Rust shows their picture.
-/// - A chart or a sheet without a picture that can be read is a box with its title and values. Rust leaves it out.
+/// - Charts stay charts, with their values in a workbook that Word opens to change them. Rust shows the picture that the file has of them.
+///   One of a kind that Word doesn't have, or with values from elsewhere, shows as that picture.
+/// - Such a chart or a sheet without a picture that can be read is a box with its title and values. Rust leaves it out.
 /// - Drawings have their real outline: shapes of LibreOffice and Office, polygons, curves, and shapes with formulas. Rust makes
 ///   rectangles of most, and leaves out the others.
 /// - Check boxes, lists and text fields of forms show what is in them.
 /// - Fields for titles, subjects, file names, dates with their format, and numbers of words stay fields, and so do tables of
 ///   contents and indexes with their entries. Rust keeps only the text.
 /// - Reading aids above signs (ruby) stay above them. Rust puts them behind.
+/// - Answers to comments, and those that are resolved, stay that way. Rust makes comments of their own of them.
 /// - Deleted lists and tables are deleted text with a paragraph for each item and cell. Rust makes one line of a list.
 /// - Paragraphs with a number of their own, outside of lists, show it.
 /// - Protected sections, tables and cells are content controls that can't be changed. Word has nothing else for a part of a
-///   document. The password of a section is lost, as controls have none.
+///   document. The password of a section is lost, as controls have none, and a note says so.
 /// - Flat files (`.fodt`) open like the others, and pictures that are written right in the XML are shown. Rust knows neither.
 /// - Text in cells that are hidden behind a joined one is left out as in Rust, but a note says so.
 namespace doc_odt

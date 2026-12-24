@@ -315,6 +315,7 @@ fn Maker.row(mut m: Maker) -> Row {
             spacing: m.a_length(),
         },
         change: m.change(),
+        keeps_joined: false,
     }
 }
 

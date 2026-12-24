@@ -16,8 +16,6 @@ fn Reader.begin_story(mut r: Reader, kind: Opened) -> bool {
     r.set_plain()
     let next_id = std.num.max(r.stories[r.top()].story.next_id(), r.next_id)
     r.stories.push(OpenStory.new(next_id))
-    r.story_count += 1
-    r.stories[r.top()].id = r.story_count
     true
 }
 
@@ -131,7 +129,6 @@ fn Reader.end_note(mut r: Reader, outer: State) {
     r.state = outer
     let mark: doc_files.wml.NoteMark = if is_custom { .Custom } else { .Number }
     let top = r.top()
-    r.stories[top].shown += 1
     if ended.open.number is .Some(look) { return r.stories[top].story.note_reference(kind, id, mark, look) }
     let at = r.made_look()
     r.stories[top].story.note_reference(kind, id, mark, r.texts[at].made)
@@ -298,7 +295,6 @@ fn Reader.short_field(mut r: Reader, code: str, result: str) {
 fn Reader.write_drawing(mut r: Reader, drawing: doc_files.wml.Drawing) {
     let at = r.made_look()
     let top = r.top()
-    r.stories[top].shown += 1
     r.stories[top].story.drawing(drawing, r.texts[at].made)
 }
 

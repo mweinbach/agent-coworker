@@ -1,0 +1,105 @@
+/// The same text written twice, for programs that know different things: `mc:AlternateContent` with a `mc:Choice` and a `mc:Fallback`.
+///
+/// Around runs, blocks, rows or cells, what changes the text would have to know about them at every step. So they are taken away
+/// before a change, and only the branch that is shown stays there, in the place of all of it. After the change they come back, but
+/// not where something in them is different now: then the other branch has the old text, and a program that shows that one wouldn't
+/// show the change.
+namespace doc_edit
+
+/// One of them that is open.
+priv struct OpenAlternates {
+    at: doc_files.At,
+    branch: office_files.NodeId,
+    /// What was in the branch that is shown, and stands in the place of all.
+    shown: Vec<office_files.NodeId>,
+    /// All branches, when there is nothing to show. The element stays where it is then, with only that branch in it.
+    all: Vec<office_files.NodeId>,
+}
+
+struct Opened { all: Vec<OpenAlternates>, versions: std.BTreeMap<u64, office_files.XmlVersion> }
+
+fn note_alternate(mut all: std.BTreeMap<u64, doc_files.At>, tree: u64, node: office_files.NodeId) {
+    all.insert(tree * 0x1_0000_0000 + node.index(), doc_files.At { tree, node })
+}
+
+/// Opens them all. None when there are none, or when they are open already.
+fn Editor.open_alternates(mut e: Editor) -> Option<Opened> {
+    if e.is_open || e.alternates.is_empty() { return .None }
+    let out = Opened { all: [], versions: std.BTreeMap.new() }
+    // Those around others come first.
+    for (_, at) in e.alternates.entries_cloned() {
+        let x: view office_files.Xml = e.xml(at.tree)
+        if !x.is_attached(at.node) || !doc_files.is_around_runs(x, at.node) { continue }
+        let .Some(branch) = doc_files.shown_branch(x, at.node) else { continue }
+        let shown = x.children(branch)
+        let all = if shown.is_empty() { x.children(at.node) } else { [] }
+        for other in all { if other != branch { e.docx.package.trees[at.tree].detach(other) } }
+        if !shown.is_empty() {
+            for node in shown { e.docx.package.trees[at.tree].insert_before(at.node, node) }
+            e.docx.package.trees[at.tree].detach(at.node)
+        }
+        out.all.push(OpenAlternates { at, branch, shown, all })
+    }
+    if out.all.is_empty() { return .None }
+    for one in out.all { if !out.versions.contains(one.at.tree) { out.versions.insert(one.at.tree, e.docx.package.trees[one.at.tree].version()) } }
+    e.is_open = true
+    .Some(out)
+}
+
+/// Puts those back in which nothing changed.
+fn Editor.close_alternates(mut e: Editor, opened: Opened) {
+    e.is_open = false
+    // Everything with a change in it, by tree.
+    let changed: std.BTreeMap<u64, std.BTreeSet<u64>> = std.BTreeMap.new()
+    for (tree, version) in opened.versions.entries_cloned() {
+        let x: view office_files.Xml = e.xml(tree)
+        let .Some(nodes) = x.differences(version) else { continue }
+        let above: std.BTreeSet<u64> = std.BTreeSet.new()
+        for node in nodes {
+            let at: Option<office_files.NodeId> = .Some(node)
+            while at is .Some(n) {
+                if !above.insert(n.index()) { break }
+                at = x.parent(n)
+            }
+        }
+        changed.insert(tree, above)
+    }
+    for i in 0..opened.all.len() {
+        let one: view OpenAlternates = opened.all[opened.all.len() - 1 - i]
+        let is_same = false
+        if changed.get_view(one.at.tree) is .Some(above) { is_same = is_row(e.xml(one.at.tree), one.shown, above) }
+        close_one(mut e.docx.package.trees[one.at.tree], one, is_same)
+    }
+}
+
+priv fn close_one(mut x: office_files.Xml, one: OpenAlternates, is_same: bool) {
+    if one.shown.is_empty() {
+        for branch in one.all { x.append(one.at.node, branch) }
+        return
+    }
+    if is_same {
+        x.insert_before(one.shown[0], one.at.node)
+        for node in one.shown { x.append(one.branch, node) }
+        return
+    }
+    // What stays may need the names that the elements around it had.
+    let root = x.root()
+    for node in [one.at.node, one.branch] {
+        for a in x.attrs(node) {
+            if !a.name.starts_with("xmlns:") { continue }
+            let known = x.attr(root, a.name)
+            if known.is_none() { x.set_attr(root, a.name, a.value) } else if known != .Some(a.value.clone()) {
+                for part in one.shown { if x.is_element(part) && x.attr(part, a.name).is_none() { x.set_attr(part, a.name, a.value) } }
+            }
+        }
+    }
+}
+
+/// Whether these nodes still follow each other in the document, with no change in any.
+priv fn is_row(x: office_files.Xml, nodes: Vec<office_files.NodeId>, changed: std.BTreeSet<u64>) -> bool {
+    for i in 0..nodes.len() {
+        if changed.contains(nodes[i].index()) || !x.is_attached(nodes[i]) { return false }
+        if i > 0 && x.next(nodes[i - 1]) != .Some(nodes[i]) { return false }
+    }
+    true
+}

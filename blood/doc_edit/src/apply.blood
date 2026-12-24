@@ -67,7 +67,10 @@ pub fn Editor.finish(mut e: Editor) fails { Error } { e.finish_with() { _ => std
 pub fn Editor.finish_with(mut e: Editor, pages: doc_files.Docx -> std.BTreeMap<str, str>) fails { Error } {
     if e.contents_due {
         e.contents_due = false
-        e.fill_contents(pages)?
+        let opened = e.open_alternates()
+        let done = try e.fill_contents(pages)
+        if opened is .Some(all) { e.close_alternates(all) }
+        done?
     } else if e.count_contents().good > 0 {
         let _ = e.notes.insert("The document has a table of contents. Run update_table_of_contents if headings or page breaks moved.")
     }

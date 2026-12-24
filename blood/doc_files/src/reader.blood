@@ -200,6 +200,7 @@ fn State.read_child(
             r.depth -= 1
         }
         "sdt" => if src.x.child(node, "sdtContent") is .Some(content) { r.read_blocks(src, content, cell, mut old, mut out) }
+        "mc:AlternateContent" => if shown_branch(src.x, node) is .Some(branch) { r.read_blocks(src, branch, cell, mut old, mut out) }
         "customXml" | "ins" | "moveTo" => r.read_blocks(src, node, cell, mut old, mut out)
         "commentRangeStart" => if src.x.attr(node, "id") is .Some(id) { r.start_comment(id) }
         "commentRangeEnd" => if src.x.attr(node, "id") is .Some(id) { r.end_comment(id) }

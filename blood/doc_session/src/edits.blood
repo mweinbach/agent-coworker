@@ -18,15 +18,16 @@ fn Session.run(mut s: Session, op: doc_edit.Op) -> Vec<str> fails { Error } {
     blocks
 }
 
-/// Puts text at the caret, after which the caret follows it.
+/// Puts text at the caret, after which the caret follows it. In a form it takes the place of a prompt such as "Click here".
 fn Session.put(mut s: Session, text: str) fails { Error } {
     if text.is_empty() { return }
     let at = s.here()?
-    let before = s.doc.editor.para(at).text.len()
+    let place = s.doc.editor.typing_place(at, s.focus.offset)
+    let behind = s.doc.editor.para(at).text.len() - place.end
     let format = s.pending.clone() ?? doc_edit.TextFormat {}
     s.doc.editor.insert_runs(at, s.focus.offset, [doc_edit.Run { text: text.clone(), format }]) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     let after = s.doc.editor.para(at).text.len()
-    if after > before { s.focus.offset += after - before }
+    s.focus.offset = std.num.max(place.start, if after > behind { after - behind } else { 0 })
     s.anchor = s.focus.clone()
 }
 
@@ -63,6 +64,13 @@ fn Session.remove_selection(mut s: Session) fails { Error } {
 fn Session.put_over(mut s: Session, text: str) fails { Error } {
     let Selected { from, to, .. } = s.range()
     if !s.is_tracking() || from.block != to.block || from.offset == to.offset {
+        s.remove_selection()?
+        s.put(text)?
+        return
+    }
+    let end = s.doc.editor.typing_place(s.at_of(to.block)?, to.offset)
+    if end.start < end.end {
+        // It takes the place of a prompt, which nobody has to see again.
         s.remove_selection()?
         s.put(text)?
         return

@@ -139,3 +139,40 @@ test "a row has no more cells than Word takes" {
     for block in row.cells[62].blocks { if block.para() is .Some(p) { words.push(p.text) } }
     assert words == "c62.c63.c64.c65.c66.c67.c68.c69."
 }
+
+/// A row with these texts, of which some belong to the cell to their left. An empty one is a paragraph without anything in it.
+fn joined_row(cells: Vec<(str, bool)>) -> str {
+    let story = Story.new(0)
+    let row = Row {}
+    for (text, is_merged_left) in cells {
+        story.text(text, Look.plain())
+        story.end_para(1, Para {}, Look.plain(), .None)
+        story.end_cell(1)
+        row.cells.push(Cell { width: 1000, is_merged_left })
+    }
+    story.end_row(1, row)
+    story.finish().xml
+}
+
+test "text in a cell that is joined with the one to its left stays" {
+    let xml = joined_row([("a", false), ("b", false), ("", true), ("c", true), ("d", false)])
+    let cells = xml.split("<w:tc>")
+    assert cells.len() == 4
+    assert cells[2].contains(">b</w:t>") && cells[2].contains(">c</w:t>") && cells[2].contains("<w:tcW w:w=\"3000\" w:type=\"dxa\"/>")
+    // One without text leaves no empty paragraph.
+    assert cells[2].split("<w:p>").len() == 3
+    assert joined_row([("a", false), ("", true)]).split("<w:p>").len() == 2
+}
+
+test "marks without text in a joined cell go to the paragraph before them" {
+    assert hidden_marks("<w:p><w:pPr><w:jc w:val=\"left\"/></w:pPr></w:p><w:p/>") == .Some("")
+    assert hidden_marks("<w:p><w:r><w:t>a</w:t></w:r></w:p>") == .None
+    let end = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    assert hidden_marks("<w:p><w:pPr><w:keepNext/></w:pPr>$end</w:p><w:p><w:permEnd w:id=\"1\"/></w:p>") == .Some("$end<w:permEnd w:id=\"1\"/>")
+    let cell = "<w:p><w:r><w:t>a</w:t></w:r></w:p>"
+    add_marks(mut cell, end)
+    assert cell == "<w:p><w:r><w:t>a</w:t></w:r>$end</w:p>"
+    let table = "<w:tbl></w:tbl>"
+    add_marks(mut table, end)
+    assert table == "<w:tbl></w:tbl><w:p>$end</w:p>"
+}

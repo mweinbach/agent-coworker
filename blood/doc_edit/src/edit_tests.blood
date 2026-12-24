@@ -257,10 +257,11 @@ test "deleting the end of a section keeps the section" {
 test "pictures, notes and styles" {
     let bytes = sample("Look")?
     let id = ids_of(bytes)?[0].clone()
-    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '$id', 'blocks': [{'type': 'image', 'path': 'dot.png', 'alt': 'A dot', 'caption': 'Figure 1'}]}, {'op': 'add_footnote', 'block': '$id', 'text': 'A source.'},".concat(
+    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '$id', 'blocks': [{'type': 'image', 'path': 'dot.png', 'alt': 'A dot', 'title': 'The <dot>', 'caption': 'Figure 1'}]}, {'op': 'add_footnote', 'block': '$id', 'text': 'A source.'},".concat(
         "{'op': 'define_style', 'name': 'Lead', 'based_on': 'Normal', 'text_format': {'size': 14, 'color': '#336699'}, 'paragraph_format': {'space_after': 20}}, {'op': 'format_paragraph', 'block': '$id', 'paragraph_format': {'style': 'Lead'}}]"), false)?
     let text = shown(edited.docx)
     assert text.contains("Look[^1]") && text.contains("[picture: A dot]") && text.contains("[^1]: A source.")
+    assert body_xml(edited.docx).contains(" descr=\"A dot\" title=\"The &lt;dot&gt;\"")
     let picture = "${edited.outcomes[0].blocks[0]}#1"
     // Pictures and notes stay when only the words change.
     let resized = run_sample(edited.bytes, "[{'op': 'format_image', 'image': '$picture', 'width': 90, 'alt': 'Bigger'}, {'op': 'set_text', 'block': '$id', 'text': 'See'}]", false)?

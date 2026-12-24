@@ -14,13 +14,13 @@ fn every_op(id: str, table: str, comment: str) -> Vec<(str, str)> {
         ("set_header", "'content':{'left':'new'}"), ("set_footer", "'content':{'left':'new'}"), ("update_table_of_contents", ""), ("add_comment", "'block':'$id','text':'new'"),
         ("reply_comment", "'comment':'$comment','text':'new'"), ("resolve_comment", "'comment':'$comment'"), ("delete_comment", "'comment':'$comment'"), ("accept_changes", ""),
         ("reject_changes", ""), ("add_footnote", "'block':'$id','text':'new'"), ("set_properties", "'title':'new'"), ("insert_text", "'block':'$id','offset':1,'text':'new'"),
-        ("delete_text", "'block':'$id','start':0,'end':2"), ("split_block", "'block':'$id','offset':1"), ("restrict_editing", "'edit':'read_only'"), ("stop_restricting", ""), ("join_blocks", "'block':'$id'"),
+        ("delete_text", "'block':'$id','start':0,'end':2"), ("split_block", "'block':'$id','offset':1"), ("fill_in", "'field':'#1','value':'new'"), ("restrict_editing", "'edit':'read_only'"), ("stop_restricting", ""), ("join_blocks", "'block':'$id'"),
     ]
 }
 
 test "every operation is refused where nothing is open" {
     let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("a"))}</w:tc><w:tc>${para_of(words("b"))}</w:tc></w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>${para_of(words("c"))}</w:tc></w:tr></w:tbl>"
-    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("some text"))}${para_of(words("more"))}$table${para_of(added(5, words("theirs")))}")?)?, sample_options(false))
+    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("some text"))}${para_of(words("more"))}$table${para_of(added(5, words("theirs")))}${para_of(control_of(words("in")))}")?)?, sample_options(false))
     let _ = first.run(single_op("{'op':'add_comment','block':'${id_at(first, 0)}','text':'c'}")?)?
     let plain = first.docx.save()?
     let password = "<w:documentProtection w:edit=\"KIND\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"4\" w:cryptSpinCount=\"1\" w:hash=\"AAAA\" w:salt=\"AAAA\"/>"
@@ -36,7 +36,7 @@ test "every operation is refused where nothing is open" {
             let _ = seen.insert(name.clone())
             let done = try e.run(single_op("{'op':'$name'${if rest.is_empty() { "" } else { ",$rest" }}}")?)
             let is_comment = name.ends_with("_comment")
-            if kind == "comments" && is_comment { assert "$name ${done.is_ok()}" == "$name true" } else if kind != "trackedChanges" {
+            if kind == "comments" && is_comment || kind == "forms" && name == "fill_in" { assert "$name ${done.is_ok()}" == "$name true" } else if kind != "trackedChanges" {
                 assert "$kind $name ${done.is_ok()}" == "$kind $name false"
                 if done is .Err(wrong) { if !name.ends_with("_image") { assert "$name ${wrong.kind}" == "$name ${if name.contains("restrict") { ErrorKind.WrongPassword } else { ErrorKind.Restricted }}" } }
             } else if done is .Ok(_) {

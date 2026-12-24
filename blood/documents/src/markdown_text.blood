@@ -43,7 +43,12 @@ struct Atom {
     looks: u32 = 0
     /// Where it leads, or nothing.
     link: str = ""
+    /// What is shown when the pointer is over the link.
+    title: str = ""
 }
+
+/// Whether two atoms are in the same link, or in none.
+priv fn is_same_link(a: Atom, b: Atom) -> bool { a.link == b.link && a.title == b.title }
 
 /// Where a text goes.
 @derive(Copy, Eq, Show)
@@ -105,7 +110,7 @@ fn push_atom(mut out: Vec<Atom>, move atom: Atom) {
     if atom.kind != .Break && atom.text.is_empty() { return }
     if !out.is_empty() && (atom.kind is .Text | .Code) {
         let last = out.len() - 1
-        if out[last].kind == atom.kind && out[last].looks == atom.looks && out[last].link == atom.link {
+        if out[last].kind == atom.kind && out[last].looks == atom.looks && is_same_link(out[last], atom) {
             out[last].text.push(atom.text)
             return
         }
@@ -124,7 +129,7 @@ fn settled_atoms(atoms: Vec<Atom>) -> Vec<Atom> {
         }
         let (start, end) = edges(atom.text)
         for (from, to) in [(0u64, start), (start, end), (end, atom.text.len())] {
-            if to > from { parts.push(Atom { kind: .Text, text: "${atom.text[from..to]}", looks: atom.looks, link: atom.link.clone() }) }
+            if to > from { parts.push(Atom { kind: .Text, text: "${atom.text[from..to]}", looks: atom.looks, link: atom.link.clone(), title: atom.title.clone() }) }
         }
     }
     let count = parts.len()
@@ -227,24 +232,26 @@ priv fn push_look(mut out: str, look: u32, care: Care, is_end: bool) {
 priv fn reach(atoms: Vec<Atom>, from: u64, look: u32) -> u64 {
     let at = from
     // The order of the marks isn't worth more.
-    while at < atoms.len() && at < from + 64 && atoms[at].looks & look != 0 && atoms[at].link == atoms[from].link { at += 1 }
+    while at < atoms.len() && at < from + 64 && atoms[at].looks & look != 0 && is_same_link(atoms[at], atoms[from]) { at += 1 }
     at - from
 }
 
 priv fn write_with(atoms: Vec<Atom>, spot: Spot, care: Care) -> str {
     let out = ""
     let open: Vec<u32> = []
-    let link = ""
+    let (link, title) = ("", "")
     for i in 0..atoms.len() {
         let atom: view Atom = atoms[i]
-        if atom.link != link {
+        if atom.link != link || atom.title != title {
             while open.try_pop() is .Some(look) { push_look(mut out, look, care, true) }
-            if !link.is_empty() { push_address(mut out, link, care) }
+            if !link.is_empty() { push_address(mut out, link, title, care) }
             link = atom.link.clone()
+            title = atom.title.clone()
             if !link.is_empty() {
-                let is_alone = i + 1 == atoms.len() || atoms[i + 1].link != link
+                let is_alone = i + 1 == atoms.len() || !is_same_link(atoms[i + 1], atom)
                 if is_alone && care != .Full && push_short_link(mut out, atom) {
                     link = ""
+                    title = ""
                     continue
                 }
                 out.push("[")
@@ -286,7 +293,7 @@ priv fn write_with(atoms: Vec<Atom>, spot: Spot, care: Care) -> str {
         }
     }
     while open.try_pop() is .Some(look) { push_look(mut out, look, care, true) }
-    if !link.is_empty() { push_address(mut out, link, care) }
+    if !link.is_empty() { push_address(mut out, link, title, care) }
     if spot == .Cell { out.replace("|", "\\|") } else { out }
 }
 
@@ -299,7 +306,7 @@ priv fn first_byte(atoms: Vec<Atom>, at: u64) -> u8 {
 
 /// An address that is its own text, as `<https://example.com>` or `<name@example.com>`.
 priv fn push_short_link(mut out: str, atom: Atom) -> bool {
-    if atom.kind != .Text || atom.looks != 0 { return false }
+    if atom.kind != .Text || atom.looks != 0 || !atom.title.is_empty() { return false }
     if atom.link.starts_with("mailto:") {
         if atom.text != atom.link["mailto:".len()..atom.link.len()] || !is_email(atom.text) { return false }
     } else {
@@ -310,8 +317,25 @@ priv fn push_short_link(mut out: str, atom: Atom) -> bool {
     true
 }
 
-/// Ends a link with its address.
-priv fn push_address(mut out: str, link: str, care: Care) {
+/// Ends a link with its address, and what it shows.
+priv fn push_address(mut out: str, link: str, title: str, care: Care) {
+    push_target(mut out, link, care)
+    if !title.is_empty() {
+        out.push(" \"")
+        let start: u64 = 0
+        for i in 0..title.len() {
+            let c = title.byte(i)
+            if !(c is '"' | '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '<' | '>') && !(c == '&' && is_entity(title, i)) { continue }
+            out.push("${title[start..i]}\\")
+            start = i
+        }
+        out.push(title[start..title.len()])
+        out.push("\"")
+    }
+    out.push(")")
+}
+
+priv fn push_target(mut out: str, link: str, care: Care) {
     out.push("](")
     let depth: i64 = 0
     let is_simple = care != .Full
@@ -323,7 +347,6 @@ priv fn push_address(mut out: str, link: str, care: Care) {
     }
     if is_simple && depth == 0 && !is_entity_in(link) {
         out.push(link)
-        out.push(")")
         return
     }
     out.push("<")
@@ -338,7 +361,7 @@ priv fn push_address(mut out: str, link: str, care: Care) {
             _ => out.push_char(c)
         }
     }
-    out.push(">)")
+    out.push(">")
 }
 
 /// Whether a text has something like `&amp;`.
@@ -493,7 +516,7 @@ priv fn reads_as(text: str, atoms: Vec<Atom>, spot: Spot) -> bool {
         let b: view Atom = wanted[i]
         if a.kind != b.kind { return false }
         if a.kind != .Break && a.text != b.text { return false }
-        if a.kind is .Text | .Code && (a.looks != b.looks || a.link != b.link) { return false }
+        if a.kind is .Text | .Code && (a.looks != b.looks || !is_same_link(a, b)) { return false }
     }
     true
 }
@@ -512,13 +535,13 @@ priv fn atoms_of(text: str, spot: Spot) -> Option<Vec<Atom>> {
     }
     let out: Vec<Atom> = []
     let looks: Vec<u32> = [0]
-    let link = ""
+    let (link, title) = ("", "")
     let is_code = false
     for i in depth..count - depth {
         let look = looks[looks.len() - 1]
         match d.events[i] {
-            .Text(span) => push_atom(mut out, Atom { kind: if is_code { .Code } else { .Text }, text: "${d.text_of(span)}", looks: look, link: link.clone() })
-            .Code(span) => push_atom(mut out, Atom { kind: .Code, text: "${d.text_of(span)}", looks: look, link: link.clone() })
+            .Text(span) => push_atom(mut out, Atom { kind: if is_code { .Code } else { .Text }, text: "${d.text_of(span)}", looks: look, link: link.clone(), title: title.clone() })
+            .Code(span) => push_atom(mut out, Atom { kind: .Code, text: "${d.text_of(span)}", looks: look, link: link.clone(), title: title.clone() })
             .HardBreak => out.push(Atom { kind: .Break, text: "" })
             .Start(.Emphasis) => looks.push(look | ITALIC)
             .Start(.Strong) => looks.push(look | BOLD)
@@ -526,8 +549,14 @@ priv fn atoms_of(text: str, spot: Spot) -> Option<Vec<Atom>> {
             .End(.Emphasis) => { let _ = looks.try_pop() }
             .End(.Strong) => { let _ = looks.try_pop() }
             .End(.Strikethrough) => { let _ = looks.try_pop() }
-            .Start(.Link(target)) => link = if target.kind == .Email { "mailto:${d.text_of(target.address)}" } else { "${d.text_of(target.address)}" }
-            .End(.Link) => link = ""
+            .Start(.Link(target)) => {
+                link = if target.kind == .Email { "mailto:${d.text_of(target.address)}" } else { "${d.text_of(target.address)}" }
+                title = "${d.text_of(target.title)}"
+            }
+            .End(.Link) => {
+                link = ""
+                title = ""
+            }
             .InlineHtml(span) => {
                 let tag = "${d.text_of(span)}"
                 if tag == "<br>" { out.push(Atom { kind: .Break, text: "" }) } else if tag == "<code>" || tag == "</code>" { is_code = tag == "<code>" } else if tag.starts_with("<!--") { out.push(Atom { kind: .Comment, text: if spot == .Cell { tag.replace("\\|", "|") } else { tag } }) } else {

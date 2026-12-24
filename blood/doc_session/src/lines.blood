@@ -1,0 +1,551 @@
+/// The caret from line to line.
+///
+/// What is above and below is told by where things are on the page, in the text that the caret is in: a cell, or a text without the
+/// cells of its tables. Beyond the last line there, the text itself says what comes next: more of the cell on another page, the row
+/// below, or what follows the table. So the caret stays in its column of a page or a table, passes a picture on the side where it is,
+/// and goes on in a note on the next page.
+namespace doc_session
+
+/// Paragraphs without a line, such as hidden ones, that the caret goes over.
+priv const MOST_HIDDEN: u64 = 2_000
+
+/// Cells that are tried for one with text on this page.
+priv const MOST_CELLS: u64 = 64
+
+/// Pages without text that a window is moved over, and the largest window.
+priv const MOST_EMPTY: u64 = 8
+priv const MOST_SCREEN: f64 = 20_000.0
+
+/// Where something begins in a direction, and how long it is.
+@derive(Copy)
+priv struct Extent { from: f64, size: f64 }
+
+priv fn Extent.end(e: Extent) -> f64 { e.from + e.size }
+
+/// Where an area is on the way from the first line to the last. Text that goes down has its first line on the right.
+priv fn across(r: drawing.Rect, turn: doc_layout.Turn) -> Extent {
+    match turn {
+        .Across => Extent { from: r.y, size: r.h }
+        .Down => Extent { from: 0.0 - r.x - r.w, size: r.w }
+        .Up => Extent { from: r.x, size: r.w }
+    }
+}
+
+priv fn length_of(r: drawing.Rect, turn: doc_layout.Turn) -> Extent { if turn == .Across { Extent { from: r.x, size: r.w } } else { Extent { from: r.y, size: r.h } } }
+
+/// Whether two are beside each other, such as the pieces of a line on both sides of a picture, or a large first letter and a line
+/// next to it.
+priv fn is_beside(a: Extent, b: Extent) -> bool {
+    let least = std.f64.min(a.size, b.size)
+    if least < 0.5 { return false }
+    std.f64.min(a.end(), b.end()) - std.f64.max(a.from, b.from) > least / 2.0
+}
+
+/// Where the caret wants to be along the next line.
+@derive(Copy)
+priv struct Aim {
+    /// From the left, or from the top in text that goes down or up.
+    place: f64
+    turn: doc_layout.Turn
+    /// Where that is from the left of the page.
+    x: f64
+}
+
+priv fn Aim.in_text(a: Aim, turn: doc_layout.Turn) -> f64 {
+    if turn == a.turn { return a.place }
+    match turn {
+        .Across => a.x
+        // It comes to turned text at the start of a line.
+        .Down => 0.0
+        .Up => std.f64.INFINITY
+    }
+}
+
+/// A line, or a table with all its lines, in a text.
+@derive(Copy)
+priv struct Item {
+    rect: drawing.Rect
+    turn: doc_layout.Turn
+    /// Its line, or the first one of the table.
+    line: u64
+    is_table: bool
+    note: u64
+    block: u64
+}
+
+/// The text that a paragraph is in: a cell of the table number `depth` around it, or the whole story with 0.
+priv struct Home { route: Route, depth: u64 }
+
+priv fn Home.block(h: Home) -> u64 { block_at_depth(h.route, h.depth) }
+
+/// Which block of a text a route goes through.
+priv fn block_at_depth(r: Route, depth: u64) -> u64 { if depth == 0 { r.block } else { r.steps[depth - 1].block } }
+
+priv fn Home.has(h: Home, r: Route) -> bool {
+    if h.depth == 0 { return true }
+    if r.note != h.route.note || r.block != h.route.block || r.steps.len() < h.depth { return false }
+    for i in 0..h.depth - 1 { if r.steps[i] != h.route.steps[i] { return false } }
+    let (a, b) = (r.steps[h.depth - 1], h.route.steps[h.depth - 1])
+    a.row == b.row && a.cell == b.cell
+}
+
+/// A route that ends at the block that it goes through in a text.
+priv fn cut_route(r: Route, depth: u64) -> Route { Route { note: r.note, block: r.block, steps: r.steps[0..depth].to_vec() } }
+
+/// A page with the way to each of its lines. Those of other stories have none.
+priv struct Scene { sight: Sight, routes: Vec<Option<Route>> }
+
+priv fn Session.scene(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64) -> Option<Scene> needs { drawing_fonts.FontFiles } {
+    let sight = s.look_at(mut fonts, page)?
+    let all: Vec<Option<Route>> = []
+    let routes = Routes.new()
+    for line in sight.lines { all.push(if routes.find(s, line.block) { routes.route.clone() } else { .None }) }
+    .Some(Scene { sight, routes: all })
+}
+
+/// What is in a text on a page, in reading order.
+priv fn Scene.items(c: Scene, home: Home) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..c.sight.lines.len() {
+        let .Some(route) = c.routes[i] else { continue }
+        if !home.has(route) { continue }
+        let line: view doc_layout.TextLine = c.sight.lines[i]
+        let block = block_at_depth(route, home.depth)
+        if route.steps.len() == home.depth {
+            out.push(Item { rect: line.rect, turn: line.turn, line: i, is_table: false, note: route.note, block })
+            continue
+        }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].is_table && out[last].block == block && out[last].note == route.note {
+                out[last].rect = union(out[last].rect, line.rect)
+                continue
+            }
+        }
+        out.push(Item { rect: line.rect, turn: .Across, line: i, is_table: true, note: route.note, block })
+    }
+    out
+}
+
+priv fn union(a: drawing.Rect, b: drawing.Rect) -> drawing.Rect {
+    let (x, y) = (std.f64.min(a.x, b.x), std.f64.min(a.y, b.y))
+    drawing.Rect { x, y, w: std.f64.max(a.x + a.w, b.x + b.w) - x, h: std.f64.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Which column of the page each item is in: a new one begins where the text goes back to the top.
+priv fn columns_of(items: Vec<Item>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let column: u64 = 0
+    for i in 0..items.len() {
+        if i > 0 {
+            let (a, b) = (across(items[i - 1].rect, items[i].turn), across(items[i].rect, items[i].turn))
+            if b.from < a.from - 0.5 && !is_beside(a, b) { column += 1 }
+        }
+        out.push(column)
+    }
+    out
+}
+
+/// The first items on the way, and of those that are beside each other the one that the caret aims at.
+priv fn nearest_item(items: Vec<Item>, allowed: Vec<bool>, side: Side, aim: Aim) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..items.len() {
+        if !allowed[i] { continue }
+        let is_nearer = if first is .Some(f) {
+            let (a, b) = (across(items[i].rect, items[i].turn), across(items[f].rect, items[i].turn))
+            if side == .Forward { a.from < b.from } else { a.end() >= b.end() }
+        } else { true }
+        if is_nearer { first = .Some(i) }
+    }
+    let nearest = first?
+    let row = across(items[nearest].rect, items[nearest].turn)
+    let best = nearest
+    let least = std.f64.INFINITY
+    for i in 0..items.len() {
+        if !allowed[i] || i != nearest && !is_beside(row, across(items[i].rect, items[i].turn)) { continue }
+        let length = length_of(items[i].rect, items[i].turn)
+        let away = off(aim.in_text(items[i].turn), length.from, length.size)
+        if away < least - SAME {
+            best = i
+            least = away
+        }
+    }
+    // What is beside something tall can have several lines, and the first on the way is meant.
+    let length = length_of(items[best].rect, items[best].turn)
+    for i in 0..items.len() {
+        if !allowed[i] || items[i].turn != items[best].turn || !is_beside(length, length_of(items[i].rect, items[i].turn)) { continue }
+        let (a, b) = (across(items[i].rect, items[i].turn), across(items[best].rect, items[best].turn))
+        if !is_beside(a, b) && (if side == .Forward { a.from < b.from } else { a.end() > b.end() }) { best = i }
+    }
+    .Some(best)
+}
+
+/// The item above or below another one, in its column or at the end of the one next to that.
+priv fn next_item(items: Vec<Item>, at: u64, side: Side, aim: Aim) -> Option<u64> {
+    let columns = columns_of(items)
+    let turn = items[at].turn
+    let here = across(items[at].rect, turn)
+    let allowed: Vec<bool> = Vec.filled(items.len(), false)
+    for i in 0..items.len() {
+        if i == at || columns[i] != columns[at] { continue }
+        let there = across(items[i].rect, turn)
+        if is_beside(here, there) { continue }
+        let gap = there.from - here.from
+        // Lines without a height are at the same place as the next one.
+        allowed[i] = if side == .Forward { gap > SAME || gap >= 0.0 - SAME && i > at } else { gap < 0.0 - SAME || gap <= SAME && i < at }
+    }
+    if nearest_item(items, allowed, side, aim) is .Some(i) { return .Some(i) }
+    if side == .Back && columns[at] == 0 { return .None }
+    let next = if side == .Forward { columns[at] + 1 } else { columns[at] - 1 }
+    for i in 0..items.len() { allowed[i] = columns[i] == next }
+    nearest_item(items, allowed, side, aim)
+}
+
+/// The item at the start or the end of a text on a page.
+priv fn edge_item(items: Vec<Item>, side: Side, aim: Aim) -> Option<u64> {
+    if items.is_empty() { return .None }
+    let columns = columns_of(items)
+    let wanted = if side == .Forward { 0 } else { columns[columns.len() - 1] }
+    let allowed: Vec<bool> = []
+    for c in columns { allowed.push(c == wanted) }
+    nearest_item(items, allowed, side, aim)
+}
+
+/// A place on a line, and where the caret wants to be on the next one.
+priv struct Landing { page: u64, spot: Spot, is_upstream: bool, aim: f64 }
+
+priv fn landing_on(line: doc_layout.TextLine, page: u64, aim: Aim) -> Landing {
+    let place = aim.in_text(line.turn)
+    let (offset, is_upstream) = on_line(line, place)
+    let kept = if line.turn == aim.turn || line.turn == .Across { place } else { place_along(line, offset) }
+    Landing { page, spot: Spot { block: line.block.clone(), offset }, is_upstream, aim: kept }
+}
+
+/// On a line, or in the first or last row of a table.
+priv fn Session.land(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, item: Item, depth: u64, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    if !item.is_table { return .Some(landing_on(c.sight.lines[item.line], c.sight.page, aim)) }
+    let route = cut_route(c.routes[item.line]?, depth)
+    let id = s.table_at(route)?
+    let copies = s.copied_rows(c, route)
+    let edge: Option<f64> = .None
+    for b in c.sight.boxes {
+        let doc_layout.BoxKind.Cell(row, _) = b.kind else { continue }
+        if b.block != id || copies.contains(row) { continue }
+        let place = if side == .Forward { b.rect.y } else { b.rect.y + b.rect.h }
+        edge = .Some(if edge is .Some(e) { if side == .Forward { std.f64.min(e, place) } else { std.f64.max(e, place) } } else { place })
+    }
+    let line = edge?
+    let cells: Vec<u64> = []
+    for i in 0..c.sight.boxes.len() {
+        let b: view doc_layout.PlacedBox = c.sight.boxes[i]
+        let doc_layout.BoxKind.Cell(row, _) = b.kind else { continue }
+        if b.block != id || copies.contains(row) { continue }
+        if ((if side == .Forward { b.rect.y } else { b.rect.y + b.rect.h }) - line).abs() < 1.0 { cells.push(i) }
+    }
+    if s.land_in_cells(mut fonts, c, route, cells, side, aim) is .Some(found) { return .Some(found) }
+    .Some(landing_on(c.sight.lines[item.line], c.sight.page, aim))
+}
+
+priv fn Session.table_at(s: Session, route: Route) -> Option<str> { if s.block_at(route).table() is .Some(t) { .Some(t.id.clone()) } else { .None } }
+
+/// The rows of a table that are on this page once more, above those that go on from the page before.
+priv fn Session.copied_rows(s: Session, c: Scene, route: Route) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !route.steps.is_empty() || s.story.kind != .Body { return out }
+    let .Some((first, _)) = s.doc.pages.span(route.block) else { return out }
+    if c.sight.page <= first { return out }
+    let .Some(table) = s.block_at(route).table() else { return out }
+    for row in 0..table.rows.len() {
+        if !table.rows[row].is_header { break }
+        let is_copy = false
+        for i in 0..c.sight.lines.len() {
+            if c.sight.lines[i].start > 0 { continue }
+            let .Some(r) = c.routes[i] else { continue }
+            if r.block != route.block || r.steps.is_empty() || r.steps[0].row != row { continue }
+            is_copy = s.doc.pages.shows(s.doc.reading.content, first, c.sight.lines[i].block)
+            break
+        }
+        if is_copy { out.push(row) }
+    }
+    out
+}
+
+/// In the cell that is nearest to where the caret wants to be, of those that have text here.
+priv fn Session.land_in_cells(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, table: Route, cells: Vec<u64>, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let left = cells.clone()
+    for _ in 0..MOST_CELLS {
+        let best: Option<u64> = .None
+        let least: f64 = 0.0
+        for i in 0..left.len() {
+            let r = c.sight.boxes[left[i]].rect
+            let away = off(aim.x, r.x, r.w)
+            if best is .None || away < least {
+                best = .Some(i)
+                least = away
+            }
+        }
+        let i = best?
+        if s.land_in_cell(mut fonts, c, table, left[i], side, aim) is .Some(found) { return .Some(found) }
+        let _ = left.try_remove(i)
+    }
+    .None
+}
+
+/// On the first or last line of a cell. It can be on another page than the end of the row.
+priv fn Session.land_in_cell(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, table: Route, at: u64, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let doc_layout.BoxKind.Cell(row, cell) = c.sight.boxes[at].kind else { return .None }
+    let route = table.clone()
+    route.steps.push(Step { row, cell, block: 0 })
+    let depth = route.steps.len()
+    let items = c.items(Home { route: route.clone(), depth })
+    if edge_item(items, side, aim) is .Some(i) { return s.land(mut fonts, c, items[i], depth, side, aim) }
+    let blocks: view Vec<doc_files.Block> = s.beside_route(route)
+    if !add_edge(blocks, if side == .Forward { 0 } else { blocks.len() }, if side == .Forward { .Back } else { .Forward }, mut route) { return .None }
+    let spot = if side == .Forward { s.spot_at(.Some(route), 0) } else { s.end_at(.Some(route)) }
+    let there = s.line_of(mut fonts, spot, side == .Back)?
+    if there.page == c.sight.page || !s.is_story_on(there.page) { return .None }
+    .Some(landing_on(there.line, there.page, aim))
+}
+
+fn Session.across_lines(mut s: Session, mut fonts: drawing_text.TextFonts, side: Side) -> Goal needs { drawing_fonts.FontFiles } {
+    let spot = s.focus.clone()
+    let is_upstream = s.is_upstream
+    let here = s.line_of(mut fonts, spot, is_upstream)
+    let kept: Option<f64> = s.goal
+    if here is .Some(h) {
+        let aim = aim_from(h.line, spot.offset, kept)
+        kept = .Some(aim.place)
+        if s.landing(mut fonts, h, side, aim) is .Some(found) {
+            s.page = found.page
+            return Goal { spot: found.spot.clone(), is_upstream: found.is_upstream, across: .Some(found.aim) }
+        }
+    }
+    // Past the first or last line, the caret goes to the end of the text.
+    spot.offset = if side == .Forward { s.paragraph().len() } else { 0 }
+    Goal { spot, across: kept }
+}
+
+priv fn aim_from(line: doc_layout.TextLine, offset: u64, goal: Option<f64>) -> Aim {
+    let place = goal ?? place_along(line, offset)
+    Aim { place, turn: line.turn, x: if line.turn == .Across { place } else { line.rect.x + line.rect.w / 2.0 } }
+}
+
+/// The place above or below a line.
+priv fn Session.landing(mut s: Session, mut fonts: drawing_text.TextFonts, here: Here, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let home = Home { route: s.route_of(here.line.block)?, depth: 0 }
+    home.depth = home.route.steps.len()
+    let scene = s.scene(mut fonts, here.page)?
+    let found: Option<Landing> = .None
+    loop {
+        found = s.landing_beside(mut fonts, scene, here, home, side, aim)
+        if found.is_some() { break }
+        // Another page has to be looked at from here on.
+        let there = s.line_after_page(mut fonts, scene, here, home, side)
+        if there is .Some(t) {
+            found = s.landing_at(mut fonts, t, home.depth, side, aim)
+            break
+        }
+        if home.depth == 0 { break }
+        found = s.landing_in_next_row(mut fonts, scene, here, home, side, aim)
+        if found.is_some() { break }
+        found = s.landing_in_other_row(mut fonts, home, side, aim)
+        if found.is_some() { break }
+        home.depth -= 1
+    }
+    let Scene { sight, .. } = move scene
+    s.keep(move sight)
+    found
+}
+
+/// The next line on the page, in the same text.
+priv fn Session.landing_beside(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, here: Here, home: Home, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let items = c.items(home)
+    let i = item_of(items, c, here, home)?
+    let next = next_item(items, i, side, aim)?
+    s.land(mut fonts, c, items[next], home.depth, side, aim)
+}
+
+/// The item that a line is, or is in.
+priv fn item_of(items: Vec<Item>, c: Scene, here: Here, home: Home) -> Option<u64> {
+    let is_inside = home.route.steps.len() > home.depth
+    for i in 0..items.len() {
+        if items[i].is_table != is_inside || items[i].block != home.block() || items[i].note != home.route.note { continue }
+        if is_inside { return .Some(i) }
+        let line: view doc_layout.TextLine = c.sight.lines[items[i].line]
+        if line.start == here.line.start && line.rect == here.line.rect { return .Some(i) }
+    }
+    .None
+}
+
+/// The line that comes next in the same text after everything of it on this page. None at the end of the text.
+priv fn Session.line_after_page(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, here: Here, home: Home, side: Side) -> Option<Here> needs { drawing_fonts.FontFiles } {
+    // What is beside a line comes before or after it in the text, but isn't above or below.
+    let items = c.items(home)
+    if items.is_empty() { return s.line_beside(mut fonts, here, home, side) }
+    let last = items[if side == .Back { 0 } else { items.len() - 1 }].line
+    if side == .Forward { for i in last..c.routes.len() { if c.routes[i] is .Some(route) && home.has(route) { last = i } } }
+    let edge = Here { page: here.page, line: c.sight.lines[last].clone() }
+    let Option.Some(route) = c.routes[last].clone() else { return .None }
+    let there = s.line_beside(mut fonts, edge, Home { route, depth: home.depth }, side)?
+    if there.page == here.page { .None } else { .Some(there) }
+}
+
+/// The line that comes next in the same text, wherever it is. None at the end of the text.
+priv fn Session.line_beside(mut s: Session, mut fonts: drawing_text.TextFonts, here: Here, home: Home, side: Side) -> Option<Here> needs { drawing_fonts.FontFiles } {
+    let line: view doc_layout.TextLine = here.line
+    let is_back = side == .Back
+    if home.route.steps.len() == home.depth && (if is_back { line.start > 0 } else { !line.is_last }) {
+        let there = s.line_of(mut fonts, Spot { block: line.block.clone(), offset: if is_back { line.start } else { line.end } }, is_back)
+        if there is .Some(t) { if t.page != here.page || t.line.start != line.start { return .Some(t) } }
+    }
+    let route = cut_route(home.route, home.depth)
+    for _ in 0..MOST_HIDDEN {
+        if home.depth == 0 { route = s.next_route(route, side)? } else {
+            let blocks: view Vec<doc_files.Block> = s.beside_route(route)
+            if !add_edge(blocks, if is_back { route.last() } else { route.last() + 1 }, if is_back { .Forward } else { .Back }, mut route) { return .None }
+        }
+        let spot = if is_back { s.end_at(.Some(route.clone())) } else { s.spot_at(.Some(route.clone()), 0) }
+        if s.line_of(mut fonts, spot, is_back) is .Some(there) { return if s.is_story_on(there.page) { .Some(there) } else { .None } }
+    }
+    .None
+}
+
+/// The place on a line of another page, or beside it.
+priv fn Session.landing_at(mut s: Session, mut fonts: drawing_text.TextFonts, there: Here, depth: u64, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let home = Home { route: s.route_of(there.line.block)?, depth }
+    let scene = s.scene(mut fonts, there.page)?
+    let items = scene.items(home)
+    let out = landing_on(there.line, there.page, aim)
+    if item_of(items, scene, there, home) is .Some(at) {
+        let columns = columns_of(items)
+        let row = across(items[at].rect, items[at].turn)
+        let allowed: Vec<bool> = []
+        for i in 0..items.len() { allowed.push(i == at || columns[i] == columns[at] && is_beside(row, across(items[i].rect, items[at].turn))) }
+        if nearest_item(items, allowed, side, aim) is .Some(i) { if s.land(mut fonts, scene, items[i], depth, side, aim) is .Some(found) { out = found } }
+    }
+    let Scene { sight, .. } = move scene
+    s.keep(move sight)
+    .Some(out)
+}
+
+/// In the cell above or below, on the same page.
+priv fn Session.landing_in_next_row(mut s: Session, mut fonts: drawing_text.TextFonts, c: Scene, here: Here, home: Home, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let table = cut_route(home.route, home.depth - 1)
+    let step = home.route.steps[home.depth - 1]
+    let id = s.table_at(table)?
+    let copies = s.copied_rows(c, table)
+    let own = here.line.rect
+    for b in c.sight.boxes { if b.block == id && b.kind == .Cell(step.row, step.cell) { own = b.rect } }
+    // Rows from the nearest one on, until one has text here.
+    let limit: Option<f64> = .None
+    for _ in 0..MOST_CELLS {
+        let nearest: Option<f64> = .None
+        for b in c.sight.boxes {
+            if b.block != id { continue }
+            let .Some(away) = gap_to(b, own, side, copies) else { continue }
+            if limit is .Some(done) { if away <= done + 1.0 { continue } }
+            nearest = .Some(if nearest is .Some(n) { std.f64.min(n, away) } else { away })
+        }
+        let row = nearest?
+        let cells: Vec<u64> = []
+        for i in 0..c.sight.boxes.len() {
+            if c.sight.boxes[i].block != id { continue }
+            if gap_to(c.sight.boxes[i], own, side, copies) is .Some(away) { if away >= row && away <= row + 1.0 { cells.push(i) } }
+        }
+        if s.land_in_cells(mut fonts, c, table, cells, side, aim) is .Some(found) { return .Some(found) }
+        limit = .Some(row)
+    }
+    .None
+}
+
+/// How far a cell is above or below an area. None when it isn't on that side.
+priv fn gap_to(b: doc_layout.PlacedBox, own: drawing.Rect, side: Side, copies: Vec<u64>) -> Option<f64> {
+    let doc_layout.BoxKind.Cell(row, _) = b.kind else { return .None }
+    if copies.contains(row) { return .None }
+    let gap = if side == .Forward { b.rect.y - own.y - own.h } else { own.y - b.rect.y - b.rect.h }
+    if gap < 0.0 - 1.0 { .None } else { .Some(std.f64.max(gap, 0.0)) }
+}
+
+/// In the row above or below, on another page.
+priv fn Session.landing_in_other_row(mut s: Session, mut fonts: drawing_text.TextFonts, home: Home, side: Side, aim: Aim) -> Option<Landing> needs { drawing_fonts.FontFiles } {
+    let table = cut_route(home.route, home.depth - 1)
+    let step = home.route.steps[home.depth - 1]
+    let (count, height) = if s.block_at(table).table() is .Some(t) { (t.rows.len(), std.num.max(t.rows[step.row].cells[step.cell].rows, 1)) } else { return .None }
+    let row = step.row
+    for _ in 0..MOST_HIDDEN {
+        if side == .Forward {
+            row += if row == step.row { height } else { 1 }
+            if row >= count { return .None }
+        } else {
+            if row == 0 { return .None }
+            row -= 1
+        }
+        let route = table.clone()
+        let has_text = if s.block_at(table).table() is .Some(t) { add_edge_in_row(t, row, 0, if side == .Forward { .Back } else { .Forward }, mut route) } else { false }
+        if !has_text { continue }
+        let spot = if side == .Forward { s.spot_at(.Some(route), 0) } else { s.end_at(.Some(route)) }
+        let .Some(there) = s.line_of(mut fonts, spot, side == .Back) else { continue }
+        if !s.is_story_on(there.page) { return .None }
+        let scene = s.scene(mut fonts, there.page)?
+        let id = s.table_at(table) ?? ""
+        let cells: Vec<u64> = []
+        for i in 0..scene.sight.boxes.len() { if scene.sight.boxes[i].block == id { if scene.sight.boxes[i].kind is .Cell(r, _) && r == row { cells.push(i) } } }
+        let found = s.land_in_cells(mut fonts, scene, table, cells, side, aim) ?? landing_on(there.line, there.page, aim)
+        let Scene { sight, .. } = move scene
+        s.keep(move sight)
+        return .Some(found)
+    }
+    .None
+}
+
+/// To the line that is a window higher or lower on the pages, as if they were below each other.
+fn Session.across_screen(mut s: Session, mut fonts: drawing_text.TextFonts, side: Side, height: f64) -> Goal needs { drawing_fonts.FontFiles } {
+    let spot = s.focus.clone()
+    let is_upstream = s.is_upstream
+    let .Some(here) = s.line_of(mut fonts, spot, is_upstream) else { return s.across_lines(mut fonts, side) }
+    let aim = aim_from(here.line, spot.offset, s.goal)
+    let away = if height > 0.0 { std.f64.min(height, MOST_SCREEN) } else { 0.0 }
+    let y = here.line.rect.y + here.line.rect.h / 2.0 + if side == .Forward { away } else { 0.0 - away }
+    let page = here.page
+    let can_leave = ground_of(s.doc.editor.docx, s.story.kind) == .Body && s.story.kind == .Body
+    while can_leave {
+        let .Some(size) = s.height_of(mut fonts, page) else { break }
+        if y > size && page + 1 < s.doc.pages.len() {
+            y -= size
+            page += 1
+        } else if y < 0.0 && page > 0 {
+            page -= 1
+            y += s.height_of(mut fonts, page) ?? 0.0
+        } else { break }
+    }
+    for _ in 0..MOST_EMPTY {
+        let .Some(scene) = s.scene(mut fonts, page) else { break }
+        let targets: Vec<Target> = []
+        for i in 0..scene.routes.len() { if scene.routes[i].is_some() { targets.push(Target { line: i, kind: s.story.kind }) } }
+        let found: Option<Landing> = .None
+        if nearest_of(scene.sight, targets, Press { page, x: aim.x, y }) is .Some(target) {
+            let line: view doc_layout.TextLine = scene.sight.lines[target.line]
+            let (a, b) = (across(here.line.rect, .Across), across(line.rect, .Across))
+            let is_further = page != here.page || !is_beside(a, b) && (if side == .Forward { b.from > a.from } else { b.from < a.from })
+            if is_further { found = .Some(landing_on(line, page, aim)) }
+        }
+        let has_text = !targets.is_empty()
+        let Scene { sight, .. } = move scene
+        s.keep(move sight)
+        if found is .Some(l) {
+            s.page = l.page
+            return Goal { spot: l.spot.clone(), is_upstream: l.is_upstream, across: .Some(l.aim) }
+        }
+        if has_text || !can_leave { break }
+        if side == .Forward { page += 1 } else if page > 0 { page -= 1 } else { break }
+    }
+    // A window over the end of the text goes to that.
+    let edge = s.edge_route(if side == .Forward { .Forward } else { .Back })
+    if edge is .None { return Goal { spot, across: .Some(aim.place) } }
+    Goal { spot: if side == .Forward { s.end_at(edge) } else { s.spot_at(edge, 0) }, across: .Some(aim.place) }
+}
+
+priv fn Session.height_of(mut s: Session, mut fonts: drawing_text.TextFonts, page: u64) -> Option<f64> needs { drawing_fonts.FontFiles } {
+    let placed = s.page(mut fonts, page)?
+    .Some(placed.page.height)
+}

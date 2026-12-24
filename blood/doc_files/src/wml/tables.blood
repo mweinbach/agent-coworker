@@ -78,6 +78,8 @@ pub struct Row {
     pub cant_split: bool = false
     pub table: TableLook = TableLook {}
     pub change: Change = Change {}
+    /// Whether what is in cells that are one with the cell to their left stays. Rust loses it, so comparisons turn this off.
+    pub keeps_joined: bool = true
 }
 
 /// A row and what is in each of its cells.
@@ -141,8 +143,61 @@ fn columns_of(rows: Vec<FilledRow>) -> Option<Vec<i64>> {
     if edges.len() > MAX_COLUMNS { .None } else { .Some(edges) }
 }
 
-/// Makes cells that are one with the cell to their left part of it, and gives every cell some width. The last cell that Word
-/// takes has the text of all after it.
+/// What a reader sees something of.
+const SEEN: [str; 15] = [
+    "<w:t>", "<w:t ", "<w:tab/>", "<w:br", "<w:cr/>", "<w:sym ", "<w:drawing", "<w:pict", "<w:object", "<w:noBreakHyphen", "Reference", "<w:tbl>",
+    "<w:delText", "<w:pgNum", "<m:",
+]
+
+/// What is in paragraphs that show nothing, such as the end of a field. None when they show something.
+fn hidden_marks(blocks: str) -> Option<str> {
+    for tag in SEEN { if blocks.contains(tag) { return .None } }
+    let out = ""
+    let at: u64 = 0
+    while at < blocks.len() {
+        let rest: view str = blocks[at..]
+        if rest.starts_with("<w:pPr>") {
+            let size = rest.find("</w:pPr>") catch { NotFound { .. } => return .None }
+            // Settings with older ones in them are left as they are.
+            if rest[..size].contains("<w:pPrChange") { return .None }
+            at += size + 8
+            continue
+        }
+        if rest.starts_with("<w:p>") {
+            at += 5
+            continue
+        }
+        if rest.starts_with("</w:p>") || rest.starts_with("<w:p/>") {
+            at += 6
+            continue
+        }
+        let end = rest.find_from("<w:p", 1) catch { NotFound { .. } => rest.len() }
+        let close = rest.find("</w:p>") catch { NotFound { .. } => rest.len() }
+        let size = std.num.min(end, close)
+        out.push(rest[..size])
+        at += size
+    }
+    .Some(out)
+}
+
+/// Puts what shows nothing at the end of the last paragraph.
+fn add_marks(mut to: str, marks: str) {
+    if marks.is_empty() { return }
+    if !to.ends_with("</w:p>") {
+        to.push("<w:p>$marks</w:p>")
+        return
+    }
+    to = "${to[..to.len() - 6]}$marks</w:p>"
+}
+
+/// Puts the blocks of a cell behind those of another one. Tables that touch would become one.
+fn add_blocks(mut to: str, blocks: str) {
+    if to.ends_with("</w:tbl>") && blocks.starts_with("<w:tbl>") { to.push("<w:p/>") }
+    to.push(blocks)
+}
+
+/// Makes cells that are one with the cell to their left part of it, with what is in them, and gives every cell some width. Word
+/// leaves such cells empty, but other programs don't. The last cell that Word takes has the text of all after it.
 fn FilledRow.settle(mut f: FilledRow) {
     let cells: Vec<Cell> = []
     let contents: Vec<str> = []
@@ -155,6 +210,7 @@ fn FilledRow.settle(mut f: FilledRow) {
             let last = cells.len() - 1
             cells[last].width += cell.width
             cells[last].borders.right = cell.borders.right.clone()
+            if f.row.keeps_joined { if hidden_marks(texts[i]) is .Some(marks) { add_marks(mut contents[last], marks) } else { add_blocks(mut contents[last], texts[i]) } }
             continue
         }
         if cells.len() == MAX_CELLS {
@@ -162,9 +218,7 @@ fn FilledRow.settle(mut f: FilledRow) {
             cells[last].width += cell.width
             cells[last].borders.right = cell.borders.right.clone()
             cells[last].merge = .None
-            // A table must not touch the text after it.
-            if !contents[last].ends_with("</w:p>") { contents[last].push("<w:p/>") }
-            contents[last].push(texts[i])
+            add_blocks(mut contents[last], texts[i])
             continue
         }
         cells.push(move cell)

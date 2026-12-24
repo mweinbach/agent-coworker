@@ -9,6 +9,7 @@
 /// if s.page(mut fonts, 0) is .Some(page) { draw(page, s.selection_on(mut fonts, 0)) }
 /// while s.work_on_pages(mut fonts, 50_000) { if somebody_types() { break } }
 /// let bytes = s.save(mut fonts)?
+/// Session.close(move s, mut fonts)
 /// ```
 ///
 /// A session knows nothing about the screen. The app tells it which keys and clicks happened, and draws the pages, the caret,
@@ -18,6 +19,10 @@
 /// edit, and [[Session.work_on_pages]] for the rest. Until that got there, [[Session.caret]] can be `.None`, such as after a large
 /// paste. Matches of a search belong to the text as it was: look for them again after an edit.
 ///
+/// Several sessions can share one `TextFonts`, also when their documents bring different fonts with the same name: each puts its own
+/// back when it lays out or draws. That takes a moment for each change from one to the other, so two such documents that are drawn
+/// all the time better have their own `TextFonts`. [[Session.close]] frees the fonts.
+///
 /// Every edit can be undone, by going back to a version of the document. A step is remembered with what it changed, so its memory
 /// is that of the edit: about 25 KB for a letter, 8 MB for all of 20,000 paragraphs. There are at most 300 steps, and at most
 /// 256 MB of them if more than 10 are left.
@@ -25,7 +30,8 @@
 /// The author of a document can restrict what others change. An edit that touches anything restricted fails as a whole, with
 /// [[doc_edit.ErrorKind.Restricted]]. The app shows [[Session.restrictions]] right after opening, and only when the user says so it
 /// calls [[Session.set_restraint]], for this document while it is open. [[Session.restrict]] and [[Session.stop_restricting]] change
-/// the restrictions themselves. [[Session.check_unsigned]] tells of a signature, and [[Session.save_unsigned]] makes a copy without.
+/// the restrictions themselves. [[Session.can_edit]] says whether the caret is where the author allows to type. In a form,
+/// [[Session.field]] is the field at the caret, and [[Session.fill_in]] ticks it or chooses from its list. [[Session.check_unsigned]] tells of a signature, and [[Session.save_unsigned]] makes a copy without.
 ///
 /// Different from Rust on purpose:
 /// - What the author of a document restricted holds for everything here, also for undo and redo. Rust ignores it. A step that was
@@ -36,6 +42,12 @@
 /// - Footnotes and endnotes can be edited, copied and clicked like other text. In Rust, the caret in them stays in front.
 /// - The paragraphs with the line above the notes are left alone by "select all" and by moving to the start.
 /// - Text boxes are edited where they are. In Rust, a click puts the caret in front, and what is typed goes elsewhere.
+/// - Up and Down go to the nearest line that is above or below on the page, past the pieces of the same line on the other side of a
+///   picture and past large first letters, from column to column, to the same column of a table, out of a cell to what is above or
+///   below the whole table, over rows of headings that are only repeated, and to the next page of a long note. In Rust, they go to
+///   the next line in the order of the layout.
+/// - In text that is turned, Up and Down go to the line before and after, which is to the side on the page. The app decides which
+///   keys do that. [[Motion.Screen]] goes up or down by the height of a window.
 /// - Up and Down in headers and text boxes stay on the page of the caret. In Rust, they go to the header of the next page.
 /// - Tab in the last cell adds a row at the end, in one step, also if the cell is merged. The caret is never in a cell that is
 ///   covered by another.

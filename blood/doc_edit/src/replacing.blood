@@ -93,8 +93,22 @@ fn Editor.run_replace_text(mut e: Editor, o: ReplaceTextOp) -> Outcome fails { E
     let written: u64 = 0
     let steps: u64 = 0
     let blocks: Vec<str> = []
+    // Those that are in equations, which patterns and whole words aren't looked for in.
+    let inside: u64 = 0
+    let reads_equations = !finder.is_pattern && !o.whole_word
+    let is_only_there = false
     for at in paras {
-        let text = e.para(at).text
+        let para = e.para(at)
+        let text = para.text.clone()
+        let own: u64 = 0
+        if reads_equations {
+            own = e.replace_in_equations(at, para, o, count, mut written)?
+            count += own
+            inside += own
+        } else if !finder.is_pattern && !is_only_there {
+            let case: drawing_math.Case = if o.match_case { .Same } else { .Any }
+            is_only_there = para.pieces.any { p => p.kind is .Math(_) && drawing_math.has_letters(e.xml(at.tree), p.node, o.find, case) }
+        }
         let edits: Vec<TextEdit> = []
         let from: u64 = 0
         while from <= text.len() {
@@ -116,12 +130,62 @@ fn Editor.run_replace_text(mut e: Editor, o: ReplaceTextOp) -> Outcome fails { E
             if count + edits.len() > MAX_MATCHES { fail too_many(o.find) }
             from = whole.1
         }
-        if edits.is_empty() { continue }
         count += edits.len()
-        e.replace_ranges(at, edits, .Go)?
-        blocks.push(e.id_of(at))
+        if !edits.is_empty() { e.replace_ranges(at, edits, .Go)? }
+        if !edits.is_empty() || own > 0 { blocks.push(e.id_of(at)) }
     }
     if o.expect is .Some(expect) { if expect != count { fail error("Expected $expect matches of \"${o.find}\" but found $count.") } }
-    if count == 0 { fail error("\"${o.find}\" was not found.") }
-    Outcome { summary: "replaced ${if count == 1 { "1 match" } else { "$count matches" }}", blocks }
+    if count == 0 {
+        fail error(if is_only_there { "\"${o.find}\" was only found in an equation, where \"whole_word\" doesn't look." } else { "\"${o.find}\" was not found." })
+    }
+    let where = if inside == 0 { "" } else if inside == count { if count == 1 { " in an equation" } else { " in equations" } } else { ", $inside of them in equations" }
+    Outcome { summary: "replaced ${if count == 1 { "1 match" } else { "$count matches" }}$where", blocks }
+}
+
+/// Replaces letters in the equations of a paragraph, and tells how often. `found` is how many matches there were before.
+priv fn Editor.replace_in_equations(mut e: Editor, at: doc_files.At, para: doc_files.Para, o: ReplaceTextOp, found: u64, mut written: u64) -> u64 fails { Error } {
+    let case: drawing_math.Case = if o.match_case { .Same } else { .Any }
+    let count: u64 = 0
+    for p in para.pieces {
+        if !(p.kind is .Math(_)) { continue }
+        let own = matches_in_equation(e.xml(at.tree), p.node, o.find, case)
+        if own == 0 { continue }
+        count += own
+        written += own * o.replace.len()
+        if found + count > MAX_MATCHES { fail too_many(o.find) }
+        if written > MAX_NEW_TEXT { fail error("The new text is too long.") }
+        for prompt in e.prompts(at, para) { if prompt.part.start <= p.start && p.end <= prompt.part.end { if prompt.control is .Some(control) { e.settle_prompt(at.tree, control)? } } }
+        let node = p.node
+        let is_marked = e.track && !e.is_in_own_insertion(at.tree, node)
+        if is_marked { node = copy_tree(mut e.docx.package.trees[at.tree], node)? }
+        let _ = drawing_math.replace_letters(mut e.docx.package.trees[at.tree], node, o.find, o.replace, case)
+        let is_empty = drawing_math.read(e.xml(at.tree), node).is_empty()
+        if is_marked {
+            if !is_empty { e.insert_marked(at, p.node, node)? }
+            e.mark_deleted(at, p.node)?
+        } else if is_empty { take_out(mut e.docx.package.trees[at.tree], at.node, node) }
+    }
+    count
+}
+
+/// How often a text is in the rows of an equation.
+priv fn matches_in_equation(x: office_files.Xml, node: office_files.NodeId, find: str, case: drawing_math.Case) -> u64 {
+    let copy = office_files.Xml.parse(x.outer(node), .Word) catch { office_files.Error { .. } => return 0 }
+    drawing_math.replace_letters(mut copy, copy.root(), find, find, case)
+}
+
+/// Puts a new node after another as a tracked insertion, which is not in one of somebody else.
+priv fn Editor.insert_marked(mut e: Editor, at: doc_files.At, after: office_files.NodeId, node: office_files.NodeId) fails { Error } {
+    let anchor = after
+    while true {
+        let x: view office_files.Xml = e.docx.package.trees[at.tree]
+        let .Some(parent) = x.parent(anchor) else { break }
+        if parent == at.node || !is_among(x.tag(parent), ["ins", "moveTo"]) { break }
+        split_after(mut e.docx.package.trees[at.tree], parent, anchor)
+        anchor = parent
+    }
+    let tag = e.change_tag("ins")
+    let change = fragment(mut e.docx.package.trees[at.tree], tag)?
+    e.docx.package.trees[at.tree].append(change, node)
+    e.docx.package.trees[at.tree].insert_after(anchor, change)
 }

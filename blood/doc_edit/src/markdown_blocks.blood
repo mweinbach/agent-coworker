@@ -34,6 +34,7 @@ struct Marks {
     /// The number of the HTML link around it, or 0.
     tag: u64 = 0
     link: Option<markdown.Span> = .None
+    title: markdown.Span = markdown.Span {}
     /// Whether `link` is an email address without `mailto:`.
     is_email: bool = false
 }
@@ -53,7 +54,7 @@ struct OpenList {
 }
 
 /// A tag inside of text whose end hasn't come yet. Only a link has an address and a number of its own.
-struct OpenTag { name: str, address: str = "", number: u64 = 0 }
+struct OpenTag { name: str, address: str = "", title: str = "", number: u64 = 0 }
 
 /// Where text goes.
 @derive(Copy, Eq)
@@ -73,6 +74,9 @@ struct BlockReader {
     /// The code, or the text for a picture.
     aside: str = ""
     picture: str = ""
+    picture_title: str = ""
+    /// The language of the code being read.
+    language: str = ""
     in_table: bool = false
     in_heading: bool = false
     /// Pictures from inside a table or a heading. They come after it.
@@ -160,8 +164,13 @@ fn BlockReader.text(mut r: BlockReader, d: markdown.Document, text: str) {
     if look.is_marked { format.highlight = .Some("yellow") }
     if look.link is .Some(link) {
         if r.may_link(link.to - link.from) { format.link = .Some(if look.is_email { "mailto:${d.text_of(link)}" } else { "${d.text_of(link)}" }) }
+        let title = look.title
+        if title.to > title.from && format.link.is_some() && r.may_link(title.to - title.from) { format.link_title = .Some("${d.text_of(title)}") }
     }
-    if look.link is .None && look.tag != 0 { for tag in r.tags { if tag.number == look.tag && r.may_link(tag.address.len()) { format.link = .Some(tag.address.clone()) } } }
+    if look.link is .None && look.tag != 0 { for tag in r.tags { if tag.number == look.tag && r.may_link(tag.address.len() + tag.title.len()) {
+        format.link = .Some(tag.address.clone())
+        if !tag.title.is_empty() { format.link_title = .Some(tag.title.clone()) }
+    } } }
     r.runs.push(Run { text: "$text", format })
 }
 
@@ -177,7 +186,8 @@ priv fn same_look(d: markdown.Document, a: Marks, b: Marks) -> bool {
     let .Some(second) = b.link else { return false }
     let other = b
     other.link = a.link
-    other == a && d.text_of(first) == d.text_of(second)
+    other.title = a.title
+    other == a && d.text_of(first) == d.text_of(second) && d.text_of(a.title) == d.text_of(b.title)
 }
 
 /// Whether a run is the label of a note.
@@ -318,7 +328,10 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
             r.end_text()
             r.quotes += 1
         }
-        .IndentedCode => r.start_code()
+        .IndentedCode => {
+            r.start_code()
+            r.language = ""
+        }
         .FencedCode(language) => {
             if d.text_of(language).trim() == "math" {
                 // It is text of an item or quote, if it can be read.
@@ -326,7 +339,10 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
                 r.is_math = true
                 r.aim = .Code
                 r.aside = ""
-            } else { r.start_code() }
+            } else {
+                r.start_code()
+                r.language = "${d.text_of(language).trim()}"
+            }
         }
         .List(start) => {
             r.end_text()
@@ -372,16 +388,17 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
             r.looks.push(look)
         }
         .Link(target) => {
-            // A link to a local file means nothing in another place, so only its text stays.
             let is_email = target.kind == .Email
             if is_email || goes_somewhere(d.text_of(target.address)) {
                 look.link = .Some(target.address)
+                look.title = target.title
                 look.is_email = is_email
             }
             r.looks.push(look)
         }
         .Image(target) => {
             r.picture = "${d.text_of(target.address)}"
+            r.picture_title = "${d.text_of(target.title)}"
             r.aim = .PictureText
             r.aside = ""
         }
@@ -429,7 +446,8 @@ priv fn BlockReader.put_heading(mut r: BlockReader, move runs: Vec<Run>) {
 /// Puts the picture that was read where it belongs, with the text in `aside`.
 fn BlockReader.put_picture(mut r: BlockReader) {
     let alt: Option<str> = if r.aside.is_empty() { .None } else { .Some(r.aside.clone()) }
-    let picture = BlockSpec.Image(ImageSpec { path: r.picture.clone(), alt })
+    let title: Option<str> = if r.picture_title.trim().is_empty() { .None } else { .Some(r.picture_title.clone()) }
+    let picture = BlockSpec.Image(ImageSpec { path: r.picture.clone(), alt, title })
     if r.in_table || (r.in_heading && !r.runs.is_empty()) { r.held.push(picture) } else {
         r.end_blocks()
         r.out.push(picture)
@@ -441,8 +459,8 @@ priv fn BlockReader.start_row(mut r: BlockReader) { if r.in_table { r.rows.push(
 fn goes_somewhere(address: str) -> bool {
     if address.starts_with("#") { return true }
     let colon = std.bytes.find_byte(address, 0, address.len(), ':')
-    if colon == address.len() || colon > 6 { return false }
-    is_among(std.text.ascii_lower_str("${address[..colon]}"), ["http", "https", "mailto", "tel"])
+    if colon == address.len() || colon > 6 { return file_address(address).is_some() }
+    file_address(address).is_some() || is_among(std.text.ascii_lower_str("${address[..colon]}"), ["http", "https", "mailto", "tel"])
 }
 
 priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.TagEnd) {
@@ -478,10 +496,10 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
             if r.aim == .Code {
                 if is_math { r.end_blocks() }
                 let code = trimmed_end(r.aside)
-                if r.quotes == 0 && r.lists.is_empty() { r.out.push(.Code(code)) } else {
+                if r.quotes == 0 && r.lists.is_empty() { r.out.push(code_block(code, .Some(r.language.clone()))) } else {
                     let left = r.left() + CODE_INDENT
                     let format = if r.quotes > 0 { quoted(left) } else { ParaFormat { indent_left: .Some(left) } }
-                    r.out.push(.Paragraph(ParagraphSpec { runs: plain(code), style: .Some("Code"), format }))
+                    r.out.push(.Paragraph(ParagraphSpec { runs: plain(code), style: .Some("Code"), format, language: if r.language.is_empty() { .None } else { .Some(r.language.clone()) } }))
                 }
             }
             r.aim = .Runs
@@ -512,11 +530,18 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
         .Table => {
             if !r.in_table { return }
             r.in_table = false
-            r.out.push(.Table(TableSpec { rows: std.mem.take(mut r.rows), column_align: sides(d.alignments_of(r.columns)) }))
+            r.out.push(.Table(TableSpec { rows: std.mem.take(mut r.rows), column_align: sides(d.alignments_of(r.columns)), indent_left: r.left(), is_quoted: r.inner_quotes() > 0 }))
             r.put_held()
         }
         _ => {}
     }
+}
+
+/// Code, with its language when it says one.
+fn code_block(text: str, language: Option<str>) -> BlockSpec {
+    let name = "${(language ?? "").trim()}"
+    if name.is_empty() { return .Code("$text") }
+    .Paragraph(ParagraphSpec { runs: plain(trimmed_end(text)), style: .Some("Code"), language: .Some(name) })
 }
 
 /// How columns stand, or nothing when the table doesn't say.

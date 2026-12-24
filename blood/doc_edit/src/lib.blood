@@ -1,6 +1,7 @@
 /// `doc_edit`: changes to a Word document by operations, all or nothing, and new documents from blocks or Markdown.
 ///
 /// Different from Rust on purpose:
+/// - Text that is written twice for programs that know different things (`mc:AlternateContent` around runs, blocks, rows or cells) can be changed. A change in it leaves only the branch that is shown, as the other one would have the old text. A change beside it keeps both.
 /// - An operation that fails goes back to a version of the document. There are no copies of trees.
 /// - Many tracked edits, or formats, of one paragraph are made with one look at it. Where an edit needs a look of its own, there is a bound on them.
 /// - Patterns to find have a bound on their size, their steps and the text they write. A wrong pattern is named without what is wrong with it.
@@ -39,6 +40,14 @@
 /// - Equations in Markdown, LaTeX as "$$`x^2`$$" or in a block of code in the language `math`, are equations of Word. In Rust they are code. Runs of
 ///   blocks can be `{"equation": "x^2"}`, and with `"equations": true` in `insert`, `replace`, `set_text` and new documents, LaTeX between bare
 ///   dollar signs is one too. What can't be read as LaTeX is refused then, and stays code otherwise.
+/// - `replace_text` also finds letters in equations, as people type them, but not with `regex` or `whole_word`. A tracked change
+///   replaces the whole equation.
+/// - The titles of links and pictures in Markdown are kept, as the tip of the link and the title of the picture. A link can lead to a
+///   document next to this one or on this computer: `./notes.docx`, `file:///C:/plan.pdf`. Programs, and files on servers, are refused.
+///   In Rust, such links are only text.
+/// - The language of code in Markdown is kept in a bookmark around it, whose name begins with `_code_`: Word has no place for it. See [[code_language]].
+/// - A table in a quote or an item of a list in Markdown starts where the text around it does, and has the line of the quote. In Rust it is
+///   at the margin.
 /// - HTML in Markdown keeps its text and the looks that Markdown writers use it for: `<u>`, `<sup>`, `<br>`, `<mark>`, links, lists, tables.
 ///   `<!-- page break -->` on a line of its own ends the page. In Rust it is left out. See `markdown_html`.
 /// - Emphasis in a quote whose style is in italics is upright, so that it can be seen.
@@ -52,7 +61,17 @@
 ///   document before and after a change, so that a new operation can't slip past. There are operations to set the restrictions and
 ///   to take them off. Rust ignores all of this.
 /// - Text goes into an open place at its edges too, and into a form field or a content control that is empty.
+/// - The operation `fill_in` ticks a checkbox, chooses from a list, or sets a date or a text, in old form fields and in content controls,
+///   also where only filling in forms is allowed. [[Editor.form_fields]] lists them. A control whose content is linked to data in the file
+///   shows what was filled in, and a note says that the data stay as they were.
+/// - A prompt such as "Click or tap here to enter text." is no text: what is typed in it takes its place, and it is back when the control is
+///   emptied. [[Editor.typing_place]] tells what typing would replace. In Rust, text is put in the middle of the prompt.
+/// - A locked content control, and a paragraph with one in it, can't be moved, neither by `move` nor by deleting it and putting it in again.
+///   The copies for older programs in `mc:Fallback` count too. A paragraph with the edge of an open place can be deleted, and the edge stays.
+/// - [[Editor.can_edit]] says whether the author allows to type at a place, or to change a stretch of text.
 /// - Rejecting a new paragraph that has nothing but a comment leaves the settings of the next one alone.
+/// - Tracked changes and comments without a time say none, and are from an "Unknown author" without a name. Rust writes an empty time,
+///   which the format doesn't allow.
 /// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
 namespace doc_edit
 

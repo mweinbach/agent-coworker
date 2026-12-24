@@ -1,0 +1,136 @@
+namespace documents
+
+/// A PNG of one pixel.
+priv const PIXEL: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+/// An archive as Word writes it, with lines that end as on Windows.
+fn archive() -> Vec<u8> {
+    let text = """
+        MIME-Version: 1.0
+        Content-Type: multipart/related;
+        \tboundary="----=_Next;Part"; type="text/html"
+
+        This document is a Single File Web Page.
+
+        ------=_Next;Part
+        Content-Location: file:///C:/A%20b/page.htm
+        Content-Transfer-Encoding: quoted-printable
+        Content-Type: text/html; charset="windows-1252"
+
+        <html xmlns:v=3D"urn:schemas-microsoft-com:vml"><head><meta http-equiv=3DContent-Type content=3D"text/html; charset=3Dutf-8"></head><body><h1>Caf=E9</h1><p>One tw=
+        o</p><!-- <img src=3D"page_files/one.png"> --><p><img width=3D20 height=3D20 src=3D"page_files/one.png"><IMG
+        SRC=3D'cid:two@x'><img src=3D"page_files/none.png"></p></body></html>
+
+        ------=_Next;Part
+        Content-Location: file:///C:/a b/page_files/one.png
+        Content-Transfer-Encoding: base64
+        Content-Type: image/png
+
+        ${PIXEL[..60]}
+        ${PIXEL[60..]}
+
+        ------=_Next;Part
+        Content-ID: <two@x>
+        Content-Transfer-Encoding: base64
+        Content-Type: image/png
+
+        $PIXEL
+        ------=_Next;Part--
+        after
+        """
+    bytes_of(text.replace("\n", "\r\n"))
+}
+
+test "a web page that is named .doc opens" {
+    let page = "\u{feff}<!-- x --><!DOCTYPE HTML>\n<html><head><title>T</title><style>p {color: red}</style></head><body><h1>Title</h1><p>One <b>bold</b></p><ul><li>a<li>b</ul><table border=1><tr><td>1<td>2</table></body></html>"
+    assert is_convertible(bytes_of(page))
+    let text = to_text(bytes_of(page))?
+    for wanted in ["# Title\n", "One **bold**\n", "- a\n- b\n", "| 1 | 2 |"] { assert text.contains(wanted) }
+    let made = open(bytes_of(page))?
+    assert made.notes == ["This is a web page. It can look different here than in a browser."]
+    // No empty paragraph is left of the new document.
+    assert to_text(bytes_of("<p>only</p>"))? == "only\n"
+    assert plain_text(bytes_of("<p>a</p><p>b</p>"))? == .Some("a\nb\n")
+    assert to_text(bytes_of("<html></html>"))?.trim() == ""
+}
+
+test "a web archive opens with its pictures" {
+    let bytes = archive()
+    assert is_convertible(bytes)
+    let made = open(bytes)?
+    assert made.notes == ["This is a web page. It can look different here than in a browser.", "Pictures that are not in the file itself are left out."]
+    let text = to_text(bytes)?
+    assert text.contains("# Café") && text.contains("One two")
+    let pictures: u64 = 0
+    for name in made.docx.package.names() { if name.starts_with("word/media/") { pictures += 1 } }
+    assert pictures == 1
+    assert made.docx.package.trees[made.docx.main].find_all(made.docx.body(), "drawing").len() == 2
+    assert plain_text(bytes)?.is_some()
+}
+
+test "a web page is read in its encoding" {
+    let start = "<html><head><meta http-equiv=Content-Type content=\"text/html; charset=windows-1251\"></head><p>"
+    let bytes = bytes_of(start)
+    bytes.push(0xcf)
+    assert to_text(bytes)? == "\u{41f}\n"
+    // Without a name for it, what isn't UTF-8 is Windows text.
+    let other = bytes_of("<html><p>")
+    other.push(0x80)
+    assert to_text(other)? == "€\n"
+    assert to_text(bytes_of("<html><p>€"))? == "€\n"
+    assert to_text(bytes_of("<html><meta charset='no-such'><p>€"))? == "€\n"
+    let wide: Vec<u8> = [0xff, 0xfe]
+    for c in "<html><p>é".chars() {
+        wide.push((c & 0xff).to_u8())
+        wide.push((c >> 8).to_u8())
+    }
+    assert to_text(wide)? == "é\n"
+}
+
+test "text that only looks a little like a web page or archive isn't one" {
+    for other in ["", "<", "<p", "plain <html>", "<!-- <html>", "<pre-x>", "MIME-Version: 1.0\n\nx", "MIME-Version: 1.0\nplain\nContent-Type: text/html\n\n", "Content-Type: multipart/related\n\nx x x x x x x"] {
+        assert !is_convertible(bytes_of(other))
+        assert to_docx(bytes_of(other))?.is_none()
+    }
+}
+
+test "damaged archives give what they have" {
+    let whole = archive()
+    for cut in 0..whole.len() / 41 { let _ = try open(whole.slice(0, cut * 41)) }
+    assert message_of(try to_text(bytes_of("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=a\n\n--a\nContent-Type: text/plain\n\nx\n--a--"))) == "This is a web archive or a mail without a page in it."
+    // Parts in themselves, very many of them, and tags without an end.
+    let deep = "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=a\n\n${"--a\nContent-Type: multipart/mixed; boundary=a\n\n".repeat(2000)}"
+    let _ = try open(bytes_of(deep))
+    let many = "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=a\n\n--a\nContent-Type: text/html\n\n<p>x${"<img src=\"".repeat(3000)}\n${"--a\n\n".repeat(20000)}"
+    assert open(bytes_of(many))?.notes.len() > 0
+}
+
+test "a table that Word can't hold comes as text" {
+    let row = "<tr>${"<td>x".repeat(70)}</tr>"
+    let made = open(bytes_of("<table>$row</table><p>after</p>"))?
+    assert made.notes.contains("The page has something that Word can't hold, so only its text is here.")
+    assert to_markdown(made.docx).contains("after")
+}
+
+const XML_2003: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<?mso-application progid="Word.Document"?>
+<w:wordDocument xmlns:w="http://schemas.microsoft.com/office/word/2003/wordml" xmlns:aml="http://schemas.microsoft.com/aml/2001/core" xmlns:wx="http://schemas.microsoft.com/office/word/2003/auxHint" xml:space="preserve"><w:lists><w:listDef w:listDefId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:nfc w:val="0"/><w:lvlText w:val="%1."/></w:lvl></w:listDef><w:list w:ilfo="1"><w:ilst w:val="0"/></w:list></w:lists><w:styles><w:style w:type="paragraph" w:default="on" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles><w:body><wx:sect><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p><w:p><w:pPr><w:listPr><w:ilvl w:val="0"/><w:ilfo w:val="1"/></w:listPr></w:pPr><w:r><w:t>first</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>End</w:t></w:r><w:r><w:footnote><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:r><aml:annotation aml:id="2" w:type="Word.Insertion" aml:author="Ann"><aml:content><w:r><w:t> new</w:t></w:r></aml:content></aml:annotation></w:p></wx:sect></w:body></w:wordDocument>"#
+
+test "Word 2003 XML opens, and changes go to a new docx" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let bytes = bytes_of(XML_2003)
+        let text = to_text(bytes)?
+        for wanted in ["# Report\n", "1. first\n", "| cell |", "End", "Note", "insertion by Ann"] { assert text.contains(wanted) }
+        assert plain_text(bytes)? == .Some("Report\nfirst\ncell\nEndNote\n new\n")
+        let fonts = new_fonts()
+        let ops = ops_of("[{'op': 'replace_text', 'find': 'first', 'replace': 'second'}]")?
+        let saved = edit_file(mut fonts, bytes, "a.xml", "b.docx", ops, doc_edit.EditOptions {}, quiet())?
+        assert to_text(saved.bytes)?.contains("1. second\n")
+        assert page_count(bytes)? >= 1
+    }
+}
+
+test "XML that is something else is named" {
+    assert message_of(try open(bytes_of("<?xml version=\"1.0\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\"/>"))) == "This is not a Word document: it is a workbook."
+    assert message_of(try open(bytes_of("<?xml version=\"1.0\"?><note/>"))) == "This is an XML file, but not a Word document."
+}

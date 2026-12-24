@@ -1,0 +1,418 @@
+/// Writes the elements of Word 2003 XML with the names that they have in a `.docx`.
+namespace doc_older
+
+/// Properties that come after others in the old format, or had another name.
+fn new_name(old: str) -> str {
+    match old {
+        "vmerge" => "vMerge"
+        "hmerge" => "hMerge"
+        "textFlow" => "textDirection"
+        "listPr" => "numPr"
+        "ilfo" => "numId"
+        "asianLayout" => "eastAsianLayout"
+        "tblRtl" => "bidiVisual"
+        "supressLineNumbers" => "suppressLineNumbers"
+        "lsid" => "nsid"
+        "plt" => "multiLevelType"
+        "listDef" => "abstractNum"
+        "ilst" => "abstractNumId"
+        "listStyleLink" => "numStyleLink"
+        "listPicBullet" => "numPicBullet"
+        "list" => "num"
+        "hanchor" => "hAnchor"
+        "vanchor" => "vAnchor"
+        "hspace" => "hSpace"
+        "vspace" => "vSpace"
+        "fareast" => "eastAsia"
+        "listDefId" => "abstractNumId"
+        "listPicBulletId" => "numPicBulletId"
+        "suppressRef" => "customMarkFollows"
+        _ => joined_words(old)
+    }
+}
+
+/// `first-line` as `firstLine`.
+fn joined_words(text: str) -> str {
+    if !text.contains("-") { return "$text" }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let is_next = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' && i > 0 {
+            is_next = true
+            continue
+        }
+        out.push_byte(if is_next && b >= 'a' && b <= 'z' { b - 32 } else { b })
+        is_next = false
+    }
+    out.into_str_lossy()
+}
+
+/// Whether the value of an element is a word of the format, and not a name, a text or a number.
+priv fn has_word(tag: str) -> bool {
+    tag is "jc" | "u" | "highlight" | "shd" | "top" | "left" | "bottom" | "right" | "insideH" | "insideV" | "tl2br" | "tr2bl" | "between" | "bar" | "bdr" | "tab" | "type" | "vAlign"
+        | "textAlignment" | "effect" | "vertAlign" | "em" | "lvlJc" | "textFlow" | "pos" | "numRestart" | "numFmt" | "characterSpacingControl" | "suff" | "plt" | "hmerge" | "vmerge" | "tblOverlap" | "rubyAlign"
+}
+
+/// Attributes other than `val` that have a word of the format.
+priv fn is_word_attribute(tag: str, name: str) -> bool {
+    match name {
+        "type" => tag != "style"
+        "fmt" | "leader" | "line-rule" | "h-rule" | "hanchor" | "vanchor" | "horzAnchor" | "vertAnchor" | "x-align" | "y-align" | "wrap" | "drop-cap" | "clear" | "orient" | "offset-from"
+            | "z-order" | "display" | "restart" | "chap-sep" | "hint" | "fldCharType" | "tblpXSpec" | "tblpYSpec" | "combine-brackets" => true
+        _ => false
+    }
+}
+
+priv fn new_value(tag: str, name: str, value: str) -> str {
+    if tag == "style" && name == "type" { return if value == "list" { "numbering" } else { "$value" } }
+    if !(if name == "val" { has_word(tag) } else { is_word_attribute(tag, name) }) { return "$value" }
+    if value == "fareast" { return "eastAsia" }
+    if tag == "tab" && value == "list" { return "num" }
+    if tag == "jc" && value == "list-tab" { return "numTab" }
+    if value == "DontCompress" { return "doNotCompress" }
+    // Some start with a capital, such as `Fixed`.
+    let out = joined_words(value)
+    if out.is_empty() || !out.is_char_boundary(1) { return out }
+    "${std.text.ascii_lower_str("${out[..1]}")}${out[1..]}"
+}
+
+/// The attributes of an element of Word, as they are in a `.docx`.
+fn WordXml.attributes(w: WordXml, node: office_files.NodeId) -> str {
+    let out = ""
+    let tag = w.x.local(node)
+    for a in w.x.attrs(node) {
+        if w.space(a.name) != .Word { continue }
+        let name = a.local()
+        out.push(" w:${if name == "ilfo" { "numId" } else { new_name(name) }}=\"${office_files.escape_attribute(new_value(tag, name, a.value), .Word)}\"")
+    }
+    out
+}
+
+/// Writes what is in an element.
+fn WordXml.each(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    let next = w.x.first_element(node)
+    while next is .Some(child) {
+        w.one(child, mut out)
+        next = w.x.next_element(child)
+    }
+}
+
+/// Writes one element and what is in it. Marks of other programs around text go, and the text stays.
+fn WordXml.one(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    match w.space(w.x.full_name(node)) {
+        .Word => w.word(node, mut out)
+        .Changes => w.annotation(node, mut out)
+        .Vml | .Word10 => w.shape(node, mut out)
+        .Office => if w.x.local(node) == "OLEObject" { w.has_objects = true } else { w.shape(node, mut out) }
+        .Hints | .Other => w.each(node, mut out)
+    }
+}
+
+priv fn WordXml.word(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    let tag = "${w.x.local(node)}"
+    match tag {
+        "binData" | "docOleData" | "docSuppData" | "shapeDefaults" | "ocx" | "tmpl" | "movie" | "scriptAnchor" | "applet" | "msAccessHTML" | "subDoc" | "fonts" | "styles" | "lists" | "docPr" => {
+            if tag == "ocx" { w.has_objects = true }
+        }
+        "t" | "delText" | "instrText" | "delInstrText" => {
+            let name = if w.deletions > 0 && tag == "t" { "delText" } else if w.deletions > 0 && tag == "instrText" { "delInstrText" } else { tag }
+            out.push("<w:$name xml:space=\"preserve\">")
+            out.push(office_files.escape(w.x.all_text(node), .Word))
+            out.push("</w:$name>")
+        }
+        "r" => {
+            let around = std.mem.take(mut w.around)
+            if around is .Some(change) { out.push(w.numbered(change)) }
+            out.push("<w:r>")
+            w.each(node, mut out)
+            out.push("</w:r>")
+            if around is .Some(change) { out.push("</w:${change[..3]}>") }
+            w.around = around
+        }
+        "cfChunk" => w.each(node, mut out)
+        "hlink" => w.link(node, mut out)
+        "footnote" | "endnote" => w.note(node, if tag == "footnote" { 0 } else { 1 }, mut out)
+        "pPr" | "rPr" | "tblPr" | "trPr" | "tcPr" | "sectPr" | "tblPrEx" | "tblGrid" => w.properties(node, tag, mut out)
+        "nfc" => out.push("<w:numFmt w:val=\"${doc_files.wml.number_format(std.num.parse_u64(w.old_attr(node, "val") ?? "0") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 })}\"/>")
+        "hdr" | "ftr" => w.band(node, tag, mut out)
+        "object" => {
+            // What is embedded is in one place for the whole file, in a form of its own.
+            w.has_objects = true
+            out.push("<w:pict>")
+            w.each(node, mut out)
+            out.push("</w:pict>")
+        }
+        _ => {
+            let name = new_name(tag)
+            out.push("<w:$name${w.attributes(node)}")
+            if w.x.first_element(node) is .None && !(tag is "p" | "tc") {
+                let text = if w.x.has_children(node) { w.x.all_text(node) } else { "" }
+                if text.trim().is_empty() { out.push("/>") } else { out.push(">${office_files.escape(text, .Word)}</w:$name>") }
+                return
+            }
+            out.push(">")
+            w.each(node, mut out)
+            // A cell ends with a paragraph.
+            if tag == "tc" && !out.ends_with("</w:p>") { out.push("<w:p/>") }
+            out.push("</w:$name>")
+        }
+    }
+}
+
+/// Properties, with tracked changes where a `.docx` has them: those of the element itself in front, and what it looked like at the end.
+priv fn WordXml.properties(mut w: WordXml, node: office_files.NodeId, tag: str, mut out: str) {
+    out.push("<w:$tag${w.attributes(node)}>")
+    let rest: Vec<office_files.NodeId> = []
+    let old: Vec<office_files.NodeId> = []
+    for child in w.x.elements(node) {
+        if w.space(w.x.full_name(child)) != .Changes { rest.push(child) } else if w.kind_of_change(child) == "Word.Formatting" { old.push(child) } else if tag == "rPr" { w.one(child, mut out) } else { rest.push(child) }
+    }
+    for child in in_order(w.x, rest, tag) { w.one(child, mut out) }
+    if !old.is_empty() {
+        out.push("<w:${tag}Change${w.change_attributes(old[0])}>")
+        let start = out.len()
+        w.contents(old[0], mut out)
+        if out.len() == start { out.push("<w:$tag/>") }
+        out.push("</w:${tag}Change>")
+    }
+    out.push("</w:$tag>")
+}
+
+/// A new id for a relation of the part that is being written.
+priv fn WordXml.relate(mut w: WordXml, kind: str, move to: office_files.To) -> str {
+    let id = "rId${w.next_relation}"
+    w.next_relation += 1
+    w.relations.push(office_files.NewRelation { id: id.clone(), kind: "$kind", to })
+    id
+}
+
+priv fn WordXml.link(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    let attrs = ""
+    let address = "${(w.old_attr(node, "dest") ?? "").trim()}"
+    if !address.is_empty() { attrs.push(" r:id=\"${w.relate("hyperlink", .Address(address.clone()))}\"") }
+    for (old, new) in [("bookmark", "anchor"), ("target", "tgtFrame"), ("screenTip", "tooltip")] {
+        if w.old_attr(node, old) is .Some(value) { attrs.push(" w:$new=\"${office_files.escape_attribute(value, .Word)}\"") }
+    }
+    out.push("<w:hyperlink$attrs>")
+    w.each(node, mut out)
+    out.push("</w:hyperlink>")
+}
+
+/// A note or comment, which stands in the text. It goes to a part of its own.
+priv fn WordXml.set_aside(mut w: WordXml, node: office_files.NodeId, which: u64, start: str) {
+    let relations = std.mem.replace(mut w.relations, std.mem.take(mut w.note_relations[which]))
+    let deletions = std.mem.replace(mut w.deletions, 0)
+    let around = std.mem.take(mut w.around)
+    let text = "$start"
+    let from = text.len()
+    if which == 2 { w.contents(node, mut text) } else { w.each(node, mut text) }
+    if text.len() == from { text.push("<w:p/>") }
+    text.push("</w:${["footnote", "endnote", "comment"][which]}>")
+    w.notes[which].push(text)
+    w.note_relations[which] = std.mem.replace(mut w.relations, relations)
+    w.deletions = deletions
+    w.around = around
+}
+
+priv fn WordXml.note(mut w: WordXml, node: office_files.NodeId, which: u64, mut out: str) {
+    let kind = ["footnote", "endnote"][which]
+    // The lines above the notes are among the settings.
+    if w.old_attr(node, "type") is .Some(type) { if type != "normal" { return } }
+    w.note_counts[which] += 1
+    let id = w.note_counts[which]
+    let mark = if office_files.flag_of(w.old_attr(node, "suppressRef") ?? "off") == .Some(true) { " w:customMarkFollows=\"1\"" } else { "" }
+    out.push("<w:${kind}Reference$mark w:id=\"$id\"/>")
+    w.set_aside(node, which, "<w:$kind w:id=\"$id\">")
+}
+
+/// A header or footer of a section.
+priv fn WordXml.band(mut w: WordXml, node: office_files.NodeId, tag: str, mut out: str) {
+    if w.bands == MAX_XML_BANDS {
+        w.lost_bands = true
+        return
+    }
+    w.bands += 1
+    let kind = if tag == "hdr" { "header" } else { "footer" }
+    let name = "$kind${w.bands}"
+    let outer = std.mem.take(mut w.relations)
+    let text = "${office_files.XML_START}<w:$tag $DECLARED>"
+    let from = text.len()
+    w.each(node, mut text)
+    if text.len() == from { text.push("<w:p/>") }
+    text.push("</w:$tag>")
+    let own: Vec<office_files.NewRelation> = []
+    let done: Option<()> = try w.finish_part(name, kind, text, mut own)
+    w.relations = outer
+    if done.is_none() {
+        w.is_too_long = true
+        return
+    }
+    let id = w.relate(kind, .Part("word/$name.xml"))
+    let pages = match w.old_attr(node, "type") ?? "odd" { "even" => "even", "first" => "first", _ => "default" }
+    out.push("<w:${kind}Reference w:type=\"$pages\" r:id=\"$id\"/>")
+}
+
+// ---- Tracked changes, bookmarks and comments ----
+
+priv fn WordXml.kind_of_change(w: WordXml, node: office_files.NodeId) -> str { w.old_attr(node, "type") ?? "" }
+
+/// What is in the `aml:content` of an annotation.
+priv fn WordXml.contents(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    for child in w.x.elements(node) { if w.x.local(child) == "content" { w.each(child, mut out) } }
+}
+
+priv fn WordXml.author_and_date(w: WordXml, node: office_files.NodeId) -> str {
+    let out = " w:author=\"${office_files.escape_attribute(w.old_attr(node, "author") ?? "", .Word)}\""
+    if w.old_attr(node, "createdate") is .Some(date) { if doc_files.wml.is_moment(date) { out.push(" w:date=\"$date\"") } }
+    out
+}
+
+priv fn WordXml.change_attributes(mut w: WordXml, node: office_files.NodeId) -> str {
+    w.next_change += 1
+    " w:id=\"${w.next_change}\"${w.author_and_date(node)}"
+}
+
+/// The start tag of a tracked change with a number of its own.
+priv fn WordXml.numbered(mut w: WordXml, change: str) -> str {
+    w.next_change += 1
+    "<w:${change[..3]} w:id=\"${w.next_change}\"${change[3..]}>"
+}
+
+/// The number of a comment or bookmark. The marks of its start and its end say the same one.
+priv fn WordXml.mark_id(mut w: WordXml, node: office_files.NodeId, kind: str) -> u64 {
+    let key = "$kind ${w.old_attr(node, "id") ?? ""}"
+    if w.comments.get_cloned(key) is .Some(known) { return known }
+    let id = w.comments.len()
+    w.comments.insert(move key, id)
+    id
+}
+
+priv fn WordXml.annotation(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    let parent = if w.x.parent(node) is .Some(above) { "${w.x.local(above)}" } else { "" }
+    match w.kind_of_change(node) {
+        "Word.Insertion" | "Word.Deletion" => {
+            let is_new = w.kind_of_change(node) == "Word.Insertion"
+            let tag = if is_new { "ins" } else { "del" }
+            if parent is "rPr" | "trPr" | "numPr" | "listPr" {
+                out.push("<w:$tag${w.change_attributes(node)}/>")
+                return
+            }
+            if parent == "tcPr" {
+                out.push("<w:${if is_new { "cellIns" } else { "cellDel" }}${w.change_attributes(node)}/>")
+                return
+            }
+            if !is_new { w.deletions += 1 }
+            if w.holds_blocks(node) {
+                let outer = std.mem.replace(mut w.around, .Some("$tag${w.author_and_date(node)}"))
+                w.contents(node, mut out)
+                w.around = outer
+            } else {
+                let outer = std.mem.take(mut w.around)
+                out.push("<w:$tag${w.change_attributes(node)}>")
+                w.contents(node, mut out)
+                out.push("</w:$tag>")
+                w.around = outer
+            }
+            if !is_new { w.deletions -= 1 }
+        }
+        "Word.Bookmark.Start" => out.push("<w:bookmarkStart w:id=\"${w.mark_id(node, "bookmark")}\" w:name=\"${office_files.escape_attribute(w.old_attr(node, "name") ?? "", .Word)}\"/>")
+        "Word.Bookmark.End" => out.push("<w:bookmarkEnd w:id=\"${w.mark_id(node, "bookmark")}\"/>")
+        "Word.Comment.Start" => out.push("<w:commentRangeStart w:id=\"${w.mark_id(node, "comment")}\"/>")
+        "Word.Comment.End" => out.push("<w:commentRangeEnd w:id=\"${w.mark_id(node, "comment")}\"/>")
+        "Word.Comment" => {
+            let id = w.mark_id(node, "comment")
+            w.note_counts[2] += 1
+            out.push("<w:commentReference w:id=\"$id\"/>")
+            w.set_aside(node, 2, "<w:comment w:id=\"$id\"${w.author_and_date(node)} w:initials=\"${office_files.escape_attribute(w.old_attr(node, "initials") ?? "", .Word)}\">")
+        }
+        "Word.Formatting" | "Word.Numbering" => {}
+        _ => w.contents(node, mut out)
+    }
+}
+
+/// Whether there are paragraphs or tables right in an annotation.
+priv fn WordXml.holds_blocks(w: WordXml, node: office_files.NodeId) -> bool {
+    for child in w.x.elements(node) {
+        if w.x.local(child) != "content" { continue }
+        for inner in w.x.elements(child) { if w.x.local(inner) is "p" | "tbl" | "tr" | "tc" | "sect" | "sub-section" { return true } }
+    }
+    false
+}
+
+// ---- Shapes ----
+
+/// A shape, which both formats write in the same language.
+priv fn WordXml.shape(mut w: WordXml, node: office_files.NodeId, mut out: str) {
+    let prefix = match w.space(w.x.full_name(node)) { .Vml => "v", .Office => "o", _ => "w10" }
+    let name = "$prefix:${w.x.local(node)}"
+    let attrs = ""
+    let is_picture = name == "v:imagedata"
+    for a in w.x.attrs(node) {
+        let local = a.local()
+        if a.name.starts_with("xmlns") { continue }
+        if is_picture && (local == "src" || local == "href") {
+            if local == "href" { continue }
+            if w.pictures.contains(a.value) {
+                if w.picture(a.value) is .Some(part) { attrs.push(" r:id=\"${w.relate("image", .Part(part))}\"") }
+            } else { w.has_links_to_pictures = true }
+            continue
+        }
+        let known = if a.name.contains(":") { match w.space(a.name) { .Vml => "v:", .Office => "o:", .Word10 => "w10:", .Word => "w:", _ => continue } } else { "" }
+        attrs.push(" $known$local=\"${office_files.escape_attribute(a.value, .Word)}\"")
+    }
+    if w.x.first_element(node) is .None {
+        out.push("<$name$attrs/>")
+        return
+    }
+    out.push("<$name$attrs>")
+    w.each(node, mut out)
+    out.push("</$name>")
+}
+
+// ---- The order of properties ----
+
+priv const ORDER_OF_RUN: [str; 44] = [
+    "ins", "del", "moveFrom", "moveTo", "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow",
+    "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u",
+    "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange",
+]
+priv const ORDER_OF_PARA: [str; 36] = [
+    "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+    "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+    "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+]
+priv const ORDER_OF_TABLE: [str; 18] = [
+    "tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd",
+    "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription", "tblPrChange",
+]
+priv const ORDER_OF_CELL: [str; 17] = [
+    "cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark",
+    "cellIns", "cellDel", "cellMerge", "tcPrChange",
+]
+
+/// Properties in the order that Word wants in a `.docx`. Word itself writes them so in the old format, but others don't.
+priv fn in_order(x: office_files.Xml, nodes: Vec<office_files.NodeId>, tag: str) -> Vec<office_files.NodeId> {
+    match tag {
+        "rPr" => sorted_by(x, nodes, ORDER_OF_RUN)
+        "pPr" => sorted_by(x, nodes, ORDER_OF_PARA)
+        "tblPr" => sorted_by(x, nodes, ORDER_OF_TABLE)
+        "tcPr" => sorted_by(x, nodes, ORDER_OF_CELL)
+        _ => nodes.clone()
+    }
+}
+
+priv fn sorted_by(x: office_files.Xml, nodes: Vec<office_files.NodeId>, order: [str]) -> Vec<office_files.NodeId> {
+    let places: Vec<(u64, u64)> = []
+    for i in 0..nodes.len() {
+        let name = new_name(x.local(nodes[i]))
+        let place = order.len
+        for o in 0..order.len { if place == order.len && order[o] == name { place = o } }
+        places.push((place, i))
+    }
+    places.sort()
+    let out: Vec<office_files.NodeId> = []
+    for (_, i) in places { out.push(nodes[i]) }
+    out
+}

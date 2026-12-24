@@ -1,0 +1,111 @@
+/// Charts that stay charts.
+namespace doc_odt
+
+/// Two series with three categories, and one point without a value.
+const VALUES: str = "<table:table table:name=\"local-table\"><table:table-header-rows><table:table-row><table:table-cell/><table:table-cell><text:p>Tea &amp; milk</text:p></table:table-cell><table:table-cell><text:p>Coffee</text:p></table:table-cell></table:table-row></table:table-header-rows><table:table-rows><table:table-row><table:table-cell><text:p>North</text:p></table:table-cell><table:table-cell office:value=\"4.5\"/><table:table-cell office:value=\"1\"/></table:table-row><table:table-row><table:table-cell><text:p>South</text:p></table:table-cell><table:table-cell office:value=\"NaN\"><text:p>NaN</text:p></table:table-cell><table:table-cell office:value=\"2\"/></table:table-row><table:table-row><table:table-cell><text:p>West</text:p></table:table-cell><table:table-cell office:value=\"-3\"/><table:table-cell office:value=\"7\"/></table:table-row></table:table-rows></table:table>"
+const AXES: str = "<chart:axis chart:dimension=\"x\" chart:name=\"primary-x\"><chart:categories table:cell-range-address=\"local-table.$$A$$2:.$$A$$4\"/></chart:axis><chart:axis chart:dimension=\"y\" chart:name=\"primary-y\" chart:style-name=\"up\"><chart:title><text:p>Cups</text:p></chart:title><chart:grid chart:class=\"minor\"/><chart:grid chart:class=\"major\"/></chart:axis>"
+const TEA: str = "chart:values-cell-range-address=\"local-table.$$B$$2:.$$B$$4\" chart:label-cell-address=\"local-table.$$B$$1\""
+const COFFEE: str = "chart:values-cell-range-address=\"local-table.$$C$$2:.$$C$$4\" chart:label-cell-address=\"local-table.$$C$$1\""
+
+fn chart_file(class: str, styles: str, plot: str, table: str) -> str {
+    "<office:document-content $NAMES xmlns:chart=\"h\" xmlns:number=\"n\"><office:automatic-styles>$styles</office:automatic-styles><office:body><office:chart><chart:chart chart:class=\"$class\"><chart:title><text:p>Drinks</text:p></chart:title><chart:legend chart:legend-position=\"bottom\"/><chart:plot-area chart:style-name=\"plot\">$plot</chart:plot-area>$table</chart:chart></office:chart></office:body></office:document-content>"
+}
+
+/// The package of a text with this chart.
+fn chart_package(chart: str) -> office_files.Package fails { doc_files.Error, office_files.Error } {
+    let made = with_objects("<text:p>a${frame("Object 1", "")}b</text:p>", [("Object 1", chart.clone())], [])?
+    office_files.Package.open(doc_files.wml.Parts.build(move made.parts)?, .Word)?
+}
+
+/// The chart itself. Empty when there is none.
+fn chart_xml(chart: str) -> str fails { doc_files.Error, office_files.Error } {
+    let p = chart_package(chart)?
+    if (try p.text("word/charts/chart0.xml")) is .Ok(xml) { xml } else { "" }
+}
+
+test "a chart stays a chart, with its values in a workbook" {
+    let p = chart_package(chart_file("chart:bar", "", "$AXES<chart:series $TEA/><chart:series $COFFEE/>", VALUES))?
+    assert missing(p.text("word/document.xml")?, ["<a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rIdC0\"/></a:graphicData>", "descr=\"Drinks\"", "cx=\"2880000\""]) == ""
+    assert missing(p.text("word/_rels/document.xml.rels")?, ["Id=\"rIdC0\"", "Target=\"charts/chart0.xml\""]) == ""
+    assert missing(p.text("word/charts/_rels/chart0.xml.rels")?, ["Id=\"rId1\"", "Target=\"../embeddings/chart0.xlsx\""]) == ""
+    assert missing(p.text("[Content_Types].xml")?, ["PartName=\"/word/charts/chart0.xml\"", "Extension=\"xlsx\""]) == ""
+    let xml = p.text("word/charts/chart0.xml")?
+    assert missing(xml, [
+        "<a:t>Drinks</a:t>", "<a:t>Cups</a:t>", "<c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>", "<c:legendPos val=\"b\"/>",
+        "<c:tx><c:strRef><c:f>Sheet1!$$B$$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Tea &amp; milk</c:v></c:pt></c:strCache></c:strRef></c:tx>",
+        "<c:cat><c:strRef><c:f>Sheet1!$$A$$2:$$A$$4</c:f><c:strCache><c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>North</c:v></c:pt>",
+        // The one without a value has none here either.
+        "<c:val><c:numRef><c:f>Sheet1!$$B$$2:$$B$$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>4.5</c:v></c:pt><c:pt idx=\"2\"><c:v>-3</c:v></c:pt></c:numCache>",
+        "<c:externalData r:id=\"rId1\">",
+    ]) == ""
+    // The large steps come first.
+    assert xml.find("majorGridlines")? < xml.find("minorGridlines")?
+    let book = office_files.Package.open(p.read("word/embeddings/chart0.xlsx")?, .Sheet)?
+    assert missing(book.text("xl/worksheets/sheet1.xml")?, ["<row r=\"1\"><c r=\"B1\" t=\"inlineStr\"><is><t xml:space=\"preserve\">Tea &amp; milk</t>", "<c r=\"B4\"><v>-3</v></c><c r=\"C4\"><v>7</v></c></row></sheetData>"]) == ""
+    assert !book.text("xl/worksheets/sheet1.xml")?.contains("NaN")
+}
+
+test "each kind of chart" {
+    let plot = "$AXES<chart:series $TEA/><chart:series $COFFEE/>"
+    for (class, wanted) in [
+        ("chart:line", "<c:lineChart><c:grouping val=\"standard\"/>"), ("chart:area", "<c:areaChart>"), ("chart:circle", "<c:pieChart><c:varyColors val=\"1\"/>"),
+        ("chart:ring", "<c:holeSize"), ("chart:radar", "<c:radarStyle val=\"marker\"/>"), ("chart:filled-radar", "<c:radarStyle val=\"filled\"/>"),
+        ("chart:scatter", "<c:yVal><c:numRef><c:f>Sheet1!$$C$$2"), ("chart:bubble", "<c:bubbleSize><c:numRef>"),
+    ] {
+        assert missing(chart_xml(chart_file(class, "", plot, VALUES))?, ["$wanted", "<c:ser>", "</c:chartSpace>"]) == ""
+    }
+    for class in ["chart:circle", "chart:ring"] { assert !chart_xml(chart_file(class, "", plot, VALUES))?.contains("<c:valAx>") }
+    // The lowest value comes before the highest one there, and after it in Word.
+    let days = "$AXES<chart:series $TEA/><chart:series $COFFEE/><chart:series $TEA/>"
+    let stock = chart_xml(chart_file("chart:stock", "", days, VALUES))?
+    assert stock.find("$$C$$2")? < stock.find("$$B$$2")? && stock.contains("<c:hiLowLines/>")
+}
+
+test "stacked bars that lie, with their looks, a second axis, labels and a line for the trend" {
+    let styles = "<style:style style:name=\"plot\"><style:chart-properties chart:vertical=\"true\" chart:stacked=\"true\"/></style:style><style:style style:name=\"up\" style:data-style-name=\"N2\"><style:chart-properties chart:minimum=\"-5\" chart:maximum=\"10\" chart:interval-major=\"5\" chart:reverse-direction=\"true\"/></style:style><number:number-style style:name=\"N2\"><number:number number:decimal-places=\"2\" number:grouping=\"true\"/></number:number-style><style:style style:name=\"tea\"><style:chart-properties chart:data-label-number=\"value\"/><style:graphic-properties draw:fill-color=\"#336699\"/></style:style><style:style style:name=\"one\"><style:graphic-properties draw:fill-color=\"#ff0000\"/></style:style>"
+    let xml = chart_xml(chart_file("chart:bar", styles, "$AXES<chart:axis chart:dimension=\"y\" chart:name=\"secondary-y\"/><chart:series $TEA chart:style-name=\"tea\"><chart:data-point chart:repeated=\"2\"/><chart:data-point chart:style-name=\"one\"/></chart:series><chart:series $COFFEE chart:class=\"chart:line\" chart:attached-axis=\"secondary-y\"><chart:regression-curve/></chart:series>", VALUES))?
+    assert missing(xml, [
+        "<c:barDir val=\"bar\"/><c:grouping val=\"stacked\"/>", "<c:overlap val=\"100\"/>", "<a:srgbClr val=\"336699\"/>", "<c:dPt><c:idx val=\"2\"/>", "<a:srgbClr val=\"FF0000\"/>",
+        "<c:orientation val=\"maxMin\"/><c:max val=\"10.0\"/><c:min val=\"-5.0\"/>", "<c:numFmt formatCode=\"#,##0.00\" sourceLinked=\"0\"/>", "<c:majorUnit val=\"5.0\"/>", "<c:showVal val=\"1\"/>",
+        "<c:lineChart>", "<c:trendlineType val=\"linear\"/>", "<c:axId val=\"111111113\"/>",
+    ]) == ""
+    // Each axis that is named is there.
+    assert count_in(xml, "<c:catAx>") == 2 && count_in(xml, "<c:valAx>") == 2
+}
+
+test "a chart of a table of the document finds its values" {
+    let told = VALUES.replace("<text:p>Coffee</text:p>", "<text:p>Coffee</text:p><draw:g><svg:desc>Table1.C1:Table1.C1</svg:desc></draw:g>").replace("office:value=\"1\"/>", "office:value=\"1\"><draw:g><svg:desc>Table1.C2:Table1.C4</svg:desc></draw:g></table:table-cell>")
+    let plot = "<chart:series chart:values-cell-range-address=\"Table1.$$C$$2:Table1.$$C$$4\" chart:label-cell-address=\"Table1.C1:Table1.C1\"/>"
+    let xml = chart_xml(chart_file("chart:bar", "", plot, told))?
+    assert missing(xml, ["<c:f>Sheet1!$$C$$1</c:f>", "<c:f>Sheet1!$$C$$2:$$C$$4</c:f>", "<c:v>7</c:v>"]) == ""
+    // Without a word about where they are, the picture is better.
+    assert chart_xml(chart_file("chart:bar", "", plot, VALUES))? == ""
+}
+
+test "charts that Word can't show like this are pictures, and odd ones do no harm" {
+    provide { std.sys.Host } {
+        let plot = "$AXES<chart:series $TEA/>"
+        for (class, own, table) in [("chart:gantt", plot.clone(), VALUES), ("chart:bar", AXES, VALUES), ("chart:bar", plot.clone(), ""), ("", plot.clone(), VALUES)] {
+            let made = with_objects("<text:p>${frame("Object 1", "Pictures/a.png")}</text:p>", [("Object 1", chart_file(class, "", own, table))], picture())?
+            assert made.parts.body.xml.contains("<pic:pic") && made.notes == ["Embedded objects show as pictures."]
+        }
+        let good = with_objects("<text:p>${frame("Object 1", "Pictures/a.png")}</text:p>", [("Object 1", chart_file("chart:bar", "", plot, VALUES))], picture())?
+        assert !good.parts.body.xml.contains("<pic:pic") && good.notes.is_empty()
+    }
+    for address in ["", "local-table.", "local-table.$$", "local-table.B0", "local-table.B99999999999999999999", "local-table.ZZZZ1", "local-table.B2:.B4:.B6", "local-table.B2 local-table.B4", "local-table.A1:.ALL10000", "local-table.\u{e4}1"] {
+        let xml = chart_xml(chart_file("chart:bar", "", "<chart:series chart:values-cell-range-address=\"$address\"/>", VALUES))?
+        assert xml.is_empty() || xml.ends_with("</c:chartSpace>")
+    }
+    let many = VALUES.replace("<table:table-rows>", "<table:table-rows><table:table-row table:number-rows-repeated=\"4000000000\"><table:table-cell table:number-columns-repeated=\"4000000000\" office:value=\"1\"/></table:table-row>")
+    assert chart_xml(chart_file("chart:bar", "", plot_of_many(300), VALUES))? == ""
+    assert chart_xml(chart_file("chart:bar", "", plot_of_many(2), many))? == ""
+}
+
+fn plot_of_many(count: u64) -> str { repeated("<chart:series $TEA/>", count) }
+
+test "areas of cells" {
+    assert chart_area("local-table.$$B$$2:.$$C$$9") == .Some(CellArea { top: 1, left: 1, bottom: 8, right: 2 })
+    assert chart_area("'local-table'.C9:'local-table'.B2") == .Some(CellArea { top: 1, left: 1, bottom: 8, right: 2 })
+    assert chart_area("local-table.AA1") == .Some(CellArea { top: 0, left: 26, bottom: 0, right: 26 })
+    for odd in ["", "x.B2", "local-table.2B", "local-table.B", "local-table.b2"] { assert chart_area(odd).is_none() }
+}

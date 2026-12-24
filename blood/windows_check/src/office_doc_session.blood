@@ -41,4 +41,5 @@ priv fn check_session(mut fonts: drawing_text.TextFonts) needs { drawing_fonts.F
     s.restrict(doc_edit.RestrictOp { edit: .Some(.Comments) })?
     s.stop_restricting(.None)?
     let _ = s.save_unsigned(mut fonts)?
+    doc_session.Session.close(move s, mut fonts)
 }

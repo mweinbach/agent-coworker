@@ -201,6 +201,7 @@ fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists: New
             let style = if s.style is .Some(name) { name.clone() } else { s.format.style.clone() ?? "" }
             let node = e.new_paragraph(tree, style, s.runs)?
             e.format_para(doc_files.At { tree, node }, s.format)?
+            if s.language is .Some(language) { e.mark_language(tree, node, language)? }
             out.push(node)
         }
         .Heading(s) => {
@@ -474,10 +475,15 @@ priv fn Editor.build_table(mut e: Editor, tree: u64, room: f64, s: TableSpec) ->
     if columns == 0 { fail error("A table needs at least one row with one cell.") }
     if columns > MAX_COLUMNS || s.rows.len() * columns > MAX_CELLS { fail error("The table is too large: at most $MAX_COLUMNS columns and $MAX_CELLS cells.") }
     if !s.widths.is_empty() && s.widths.len() != columns { fail error("\"widths\" has ${s.widths.len()} values, but the table has $columns columns.") }
-    let grid = shared_out(if s.widths.is_empty() { natural_widths(s.rows, columns) } else { s.widths.clone() }, room)
+    let indent = std.f64.clamp(s.indent_left, 0.0, std.num.max(room - 36.0, 0.0))
+    let grid = shared_out(if s.widths.is_empty() { natural_widths(s.rows, columns) } else { s.widths.clone() }, room - indent)
     let numeric = number_columns(s, columns)
     let style = e.style_id(if s.style is .Some(name) { name.clone() } else { "Clean Table" }, .Table)?
     let table = e.new_block(tree, table_text(style, grid, s.header))?
+    if e.xml(tree).child(table, "tblPr") is .Some(props) {
+        if indent > 0.0 { put_item(mut e.docx.package.trees[tree], props, "<w:tblInd w:w=\"${(indent * 20.0).round().to_i64()}\" w:type=\"dxa\"/>", TABLE_ORDER)? }
+        if s.is_quoted { put_item(mut e.docx.package.trees[tree], props, "<w:tblBorders><w:left w:val=\"single\" w:sz=\"18\" w:space=\"0\" w:color=\"A6A6A6\"/></w:tblBorders>", TABLE_ORDER)? }
+    }
     let open: Vec<Covered> = Vec.filled(columns, Covered { rows: 0, columns: 0 })
     let blank = CellSpec {}
     for r in 0..s.rows.len() {
@@ -567,7 +573,7 @@ struct Stored { relation: str, width: f64, height: f64 }
 /// A run with a picture in the line.
 priv fn Editor.picture(mut e: Editor, tree: u64, room: f64, s: ImageSpec) -> office_files.NodeId fails { Error } {
     let stored = e.store_picture(tree, s.path)?
-    e.picture_run(tree, room, stored, PictureSpec { name: file_name(s.path), alt: s.alt.clone() ?? "", width: s.width, height: s.height })?
+    e.picture_run(tree, room, stored, PictureSpec { name: file_name(s.path), title: s.title.clone() ?? "", alt: s.alt.clone() ?? "", width: s.width, height: s.height })?
 }
 
 /// What comes after the last slash of a path.
@@ -577,7 +583,7 @@ priv fn file_name(path: str) -> str {
     "${path[start..]}"
 }
 
-struct PictureSpec { name: str, alt: str, width: Option<f64>, height: Option<f64> }
+struct PictureSpec { name: str, title: str, alt: str, width: Option<f64>, height: Option<f64> }
 
 fn Editor.picture_run(mut e: Editor, tree: u64, room: f64, stored: Stored, s: PictureSpec) -> office_files.NodeId fails { Error } {
     let ratio = stored.height / stored.width
@@ -591,7 +597,8 @@ fn Editor.picture_run(mut e: Editor, tree: u64, room: f64, stored: Stored, s: Pi
     let cy = emu_of(height)
     let alt = office_files.escape_attribute(s.alt, .Word)
     let name = office_files.escape_attribute(s.name, .Word)
-    let out = "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"$cx\" cy=\"$cy\"/><wp:docPr id=\"$number\" name=\"Picture $number\" descr=\"$alt\"/>"
+    let title = if s.title.trim().is_empty() { "" } else { " title=\"${office_files.escape_attribute(s.title.trim(), .Word)}\"" }
+    let out = "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"$cx\" cy=\"$cy\"/><wp:docPr id=\"$number\" name=\"Picture $number\" descr=\"$alt\"$title/>"
     out.push("<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>")
     out.push("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"$number\" name=\"$name\"/><pic:cNvPicPr/></pic:nvPicPr>")
     out.push("<pic:blipFill><a:blip r:embed=\"${stored.relation}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>")

@@ -405,3 +405,32 @@ pub fn Story.finish(move s: Story) -> Finished {
     if !xml.ends_with("</w:p>") { xml.push("<w:p/>") }
     Finished { xml, media: std.mem.replace(mut s.media, std.BTreeSet.new()), next_id: s.next_id }
 }
+
+/// Whether a text is a time as the format wants it for changes and comments: `2026-01-31T09:30:00Z`, `2026-01-31T09:30:00`, or `2026-01-31T09:30:00.5+02:00`.
+pub fn is_moment(text: str) -> bool {
+    let shape = "0000-00-00T00:00:00"
+    if text.len() < shape.len() || !fits_shape("${text[..shape.len()]}", shape) { return false }
+    if text[5..7] < "01" || text[5..7] > "12" || text[8..10] < "01" || text[8..10] > "31" { return false }
+    if text[11..13] > "23" || text[14..16] > "59" || text[17..19] > "59" { return false }
+    let at = shape.len()
+    if at < text.len() && text.byte(at) == '.' {
+        at += 1
+        let first = at
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        if at == first || at > first + 9 { return false }
+    }
+    let zone = "${text[at..]}"
+    if zone.is_empty() || zone == "Z" { return true }
+    if !(zone.starts_with("+") || zone.starts_with("-")) || !fits_shape("${zone[1..]}", "00:00") { return false }
+    zone[1..3] <= "13" && zone[4..6] <= "59"
+}
+
+/// Whether a text has a digit wherever a shape has `0`, and is like the shape elsewhere.
+priv fn fits_shape(text: str, shape: str) -> bool {
+    if text.len() != shape.len() { return false }
+    for i in 0..shape.len() {
+        let b = text.byte(i)
+        if shape.byte(i) == '0' { if b < '0' || b > '9' { return false } } else if b != shape.byte(i) { return false }
+    }
+    true
+}

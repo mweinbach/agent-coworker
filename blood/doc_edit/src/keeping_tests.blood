@@ -225,3 +225,23 @@ test "a tracked move gives the drawings and content controls in the copy ids of 
     assert xml.split("<w:tag w:val=\"t\"/>").len() == 3
     assert xml.split("<w:id w:val=\"7\"/>").len() == 2
 }
+
+test "changes and comments have a time and a name that the format allows" {
+    let times = ["2026-01-31T09:30:00Z", "2026-01-31T09:30:00", "2026-01-31T09:30:00.25+02:00", "", "today", "2026-01-31", "2026-13-31T09:30:00Z", "2026-01-31T24:30:00Z", "2026-01-31T09:30:00z", "2026-01-31T09:30:00.Z", "2026-01-31T09:30:00+2", "2026-01-31T09:30:00\u{e9}"]
+    let good: Vec<str> = []
+    for time in times { if doc_files.wml.is_moment(time) { good.push("$time") } }
+    assert std.text.join(good, " ") == "2026-01-31T09:30:00Z 2026-01-31T09:30:00 2026-01-31T09:30:00.25+02:00"
+    let bytes = sample("Some words")?
+    let id = ids_of(bytes)?[0].clone()
+    let ops = "[{'op': 'replace_text', 'find': 'Some', 'replace': 'Few'}, {'op': 'add_comment', 'block': '$id', 'text': 'So?'}]"
+    for (author, date) in [("Ann", "2026-01-31T09:30:00Z"), (" ", ""), ("", "now")] {
+        let done = apply(bytes, sample_ops(ops)?, EditOptions { author: "$author", date: "$date", track: .Some(true) })?
+        let name = if author == "Ann" { "Ann" } else { "Unknown author" }
+        let time = if author == "Ann" { "$date" } else { "" }
+        let all = changes(done.docx)
+        assert !all.is_empty()
+        for change in all { assert "${change.author} ${change.date}" == "$name $time" }
+        for one in comments(done.docx) { assert "${one.author} ${one.date}" == "$name $time" }
+        assert !body_xml(done.docx).contains("w:date=\"\"")
+    }
+}

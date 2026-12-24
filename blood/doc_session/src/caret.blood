@@ -15,8 +15,11 @@ pub enum Motion {
     Paragraph(Side)
     /// To an end of the document.
     Document(Side)
+    /// To the line before. In text that goes down or up, that is the one beside it.
     Up
     Down
+    /// By the height of a window, in points of a page.
+    Screen(Side, f64)
 }
 
 /// Whether the other end of the selection stays where it is.
@@ -54,23 +57,34 @@ fn covered(line: doc_layout.TextLine, c: Cover) -> Option<drawing.Rect> {
     let has_tail = c.through && line.is_last
     if from > to || from == to && !has_tail { return .None }
     // Text in two directions has carets out of order, so this takes the whole span.
-    let left = std.f64.INFINITY
-    let right = 0.0 - std.f64.INFINITY
+    let least = std.f64.INFINITY
+    let most = 0.0 - std.f64.INFINITY
     for caret in line.carets {
         if caret.at < from || caret.at > to { continue }
-        left = std.f64.min(left, caret.x)
-        right = std.f64.max(right, caret.x)
+        let place = along(line, caret)
+        least = std.f64.min(least, place)
+        most = std.f64.max(most, place)
     }
-    if left > right { return .None }
-    .Some(drawing.Rect { x: left, y: line.rect.y, w: right - left + if has_tail { LINE_END } else { 0.0 }, h: line.rect.h })
+    if least > most { return .None }
+    let length = most - least + if has_tail { LINE_END } else { 0.0 }
+    .Some(match line.turn {
+        .Across => drawing.Rect { x: least, y: line.rect.y, w: length, h: line.rect.h }
+        .Down => drawing.Rect { x: line.rect.x, y: least, w: line.rect.w, h: length }
+        // This goes up, so that its end is at the top.
+        .Up => drawing.Rect { x: line.rect.x, y: least - if has_tail { LINE_END } else { 0.0 }, w: line.rect.w, h: length }
+    })
 }
 
-priv fn caret_x(line: doc_layout.TextLine, offset: u64) -> f64 {
+/// Where a caret is along its line: from the left of the page, or from its top in text that goes down or up.
+fn along(line: doc_layout.TextLine, caret: doc_layout.Caret) -> f64 { if line.turn == .Across { caret.x } else { line.rect.y + caret.down } }
+
+/// The same for an offset.
+fn place_along(line: doc_layout.TextLine, offset: u64) -> f64 {
     for i in 0..line.carets.len() {
         let caret = line.carets[line.carets.len() - 1 - i]
-        if caret.at <= offset { return caret.x }
+        if caret.at <= offset { return along(line, caret) }
     }
-    if line.carets.is_empty() { line.rect.x } else { line.carets[0].x }
+    if line.carets.is_empty() { if line.turn == .Across { line.rect.x } else { line.rect.y } } else { along(line, line.carets[0]) }
 }
 
 /// How far a value is outside of a stretch.
@@ -130,9 +144,20 @@ fn Session.caret_of(mut s: Session, mut fonts: drawing_text.TextFonts, spot: Spo
 }
 
 fn caret_on(line: doc_layout.TextLine, offset: u64) -> drawing.Rect {
-    let above = line.baseline - line.rect.y
-    let height = std.f64.max(std.f64.min(above * (1.0 + DESCENT), line.rect.h), 4.0)
-    drawing.Rect { x: caret_x(line, offset), y: line.rect.y, w: 1.0, h: height }
+    let r = line.rect
+    let place = place_along(line, offset)
+    // From the top of the letters to a bit below them.
+    let (above, room) = match line.turn {
+        .Across => (line.baseline - r.y, r.h)
+        .Down => (r.x + r.w - line.baseline, r.w)
+        .Up => (line.baseline - r.x, r.w)
+    }
+    let size = std.f64.max(std.f64.min(above * (1.0 + DESCENT), room), 4.0)
+    match line.turn {
+        .Across => drawing.Rect { x: place, y: r.y, w: 1.0, h: size }
+        .Down => drawing.Rect { x: r.x + r.w - size, y: place, w: size, h: 1.0 }
+        .Up => drawing.Rect { x: r.x, y: place - 1.0, w: size, h: 1.0 }
+    }
 }
 
 /// Whether the caret can go to a page now. Other pages have copies of a header that it isn't in.
@@ -208,7 +233,7 @@ pub fn Session.selects(mut s: Session, mut fonts: drawing_text.TextFonts, at: Pr
 
 /// A line that a click can go to.
 @derive(Copy)
-priv struct Target { line: u64, kind: StoryKind }
+struct Target { line: u64, kind: StoryKind }
 
 /// A click or a drag.
 pub fn Session.press(mut s: Session, mut fonts: drawing_text.TextFonts, at: Press) needs { drawing_fonts.FontFiles } {
@@ -217,10 +242,15 @@ pub fn Session.press(mut s: Session, mut fonts: drawing_text.TextFonts, at: Pres
     let is_drag = at.moving == .SelectionEnd
     if at.clicks == 2 && !is_drag {
         ground = .Body
-        for line in sight.lines {
-            if off(at.y, line.rect.y, line.rect.h) != 0.0 { continue }
-            if s.doc.editor.docx.find_paragraph(line.block) is .Some(place) { ground = ground_of(s.doc.editor.docx, story_of(s.doc.editor.docx, place)) }
-            break
+        let nearest: Option<u64> = .None
+        for i in 0..sight.lines.len() {
+            let r = sight.lines[i].rect
+            if off(at.y, r.y, r.h) != 0.0 { continue }
+            let is_nearer = if nearest is .Some(n) { off(at.x, r.x, r.w) < off(at.x, sight.lines[n].rect.x, sight.lines[n].rect.w) } else { true }
+            if is_nearer { nearest = .Some(i) }
+        }
+        if nearest is .Some(n) {
+            if s.doc.editor.docx.find_paragraph(sight.lines[n].block) is .Some(place) { ground = ground_of(s.doc.editor.docx, story_of(s.doc.editor.docx, place)) }
         }
     } else if ground != .Body && at.page != s.page && !is_drag { ground = .Body }
     let targets: Vec<Target> = []
@@ -237,7 +267,7 @@ pub fn Session.press(mut s: Session, mut fonts: drawing_text.TextFonts, at: Pres
     let chosen = nearest_of(sight, targets, at)
     if chosen is .Some(target) {
         let line: view doc_layout.TextLine = sight.lines[target.line]
-        let (offset, is_upstream) = on_line(line, at.x)
+        let (offset, is_upstream) = on_line(line, if line.turn == .Across { at.x } else { at.y })
         s.enter(target.kind)
         // It can be a line of a paragraph that has no place in the text, such as a note that nothing refers to.
         if s.route_of(line.block) is .Some(_) {
@@ -267,12 +297,15 @@ priv fn with_boxes(sight: Sight, targets: Vec<Target>, at: Press) -> Vec<Target>
         if is_cell(b) || !is_in(b.rect, at.x, at.y) { continue }
         for t in targets { if t.kind is .Box(_) && is_line_in(sight.lines[t.line], b.rect) { inner.push(Target { line: t.line, kind: t.kind }) } }
     }
+    // Text can be longer than its box.
+    if inner.is_empty() { for t in targets { if t.kind is .Box(_) && is_in(sight.lines[t.line].rect, at.x, at.y) { inner.push(Target { line: t.line, kind: t.kind }) } } }
     if inner.is_empty() { for t in targets { if !(t.kind is .Box(_)) { inner.push(Target { line: t.line, kind: t.kind }) } } }
     if inner.is_empty() { targets.clone() } else { inner }
 }
 
-/// The line that is nearest to a point, first up and down and then across. Inside of a cell, only its lines.
-priv fn nearest_of(sight: Sight, targets: Vec<Target>, at: Press) -> Option<Target> {
+/// The line that is nearest to a point, first up and down and then across, and the other way around for the lines of a cell whose
+/// text goes down or up. Inside of a cell, only its lines.
+fn nearest_of(sight: Sight, targets: Vec<Target>, at: Press) -> Option<Target> {
     let cell = cell_at(sight, at.x, at.y)
     let best: Option<u64> = .None
     let is_best_inside = false
@@ -282,7 +315,8 @@ priv fn nearest_of(sight: Sight, targets: Vec<Target>, at: Press) -> Option<Targ
         let line: view doc_layout.TextLine = sight.lines[targets[i].line]
         let is_inside = if cell is .Some(c) { is_line_in(line, sight.boxes[c].rect) } else { true }
         if is_best_inside && !is_inside { continue }
-        let (dy, dx) = (off(at.y, line.rect.y, line.rect.h), off(at.x, line.rect.x, line.rect.w))
+        let (high, wide) = (off(at.y, line.rect.y, line.rect.h), off(at.x, line.rect.x, line.rect.w))
+        let (dy, dx) = if cell is .Some(_) && is_inside && line.turn != .Across { (wide, high) } else { (high, wide) }
         if best is .None || is_inside && !is_best_inside || dy < least_y - SAME || dy < least_y + SAME && dx < least_x {
             best = .Some(i)
             is_best_inside = is_inside
@@ -294,11 +328,11 @@ priv fn nearest_of(sight: Sight, targets: Vec<Target>, at: Press) -> Option<Targ
     .Some(Target { line: targets[i].line, kind: targets[i].kind })
 }
 
-/// The offset on a line that is nearest to a point across it, and whether that is the end of a line that goes on.
-fn on_line(line: doc_layout.TextLine, x: f64) -> (u64, bool) {
+/// The offset on a line that is nearest to a place along it, and whether that is the end of a line that goes on.
+fn on_line(line: doc_layout.TextLine, place: f64) -> (u64, bool) {
     let best: Option<doc_layout.Caret> = .None
     for caret in line.carets {
-        let is_nearer = if best is .Some(b) { (caret.x - x).abs() < (b.x - x).abs() } else { true }
+        let is_nearer = if best is .Some(b) { (along(line, caret) - place).abs() < (along(line, b) - place).abs() } else { true }
         if is_nearer { best = .Some(caret) }
     }
     let offset = if best is .Some(b) { b.at } else { line.start }
@@ -314,7 +348,7 @@ pub fn Session.select_all(mut s: Session) {
 }
 
 /// Where a motion leads.
-priv struct Goal { spot: Spot, is_upstream: bool = false, across: Option<f64> = .None }
+struct Goal { spot: Spot, is_upstream: bool = false, across: Option<f64> = .None }
 
 /// Moves the caret.
 pub fn Session.go(mut s: Session, mut fonts: drawing_text.TextFonts, motion: Motion, moving: Moving) needs { drawing_fonts.FontFiles } {
@@ -322,6 +356,7 @@ pub fn Session.go(mut s: Session, mut fonts: drawing_text.TextFonts, motion: Mot
         .Line(side) => s.line_edge(mut fonts, side)
         .Up => s.across_lines(mut fonts, .Back)
         .Down => s.across_lines(mut fonts, .Forward)
+        .Screen(side, height) => s.across_screen(mut fonts, side, height)
         _ => Goal { spot: s.motion_in_text(motion, moving) }
     }
     s.arrive(move goal, moving)
@@ -382,185 +417,4 @@ priv fn Session.line_edge(mut s: Session, mut fonts: drawing_text.TextFonts, sid
     let is_hard = line.end > line.start && line.end <= text.len() && text.byte(line.end - 1) is '\n' | 0xc | 0xb
     spot.offset = line.end - if is_hard { 1 } else { 0 }
     Goal { spot, is_upstream: !line.is_last && !is_hard }
-}
-
-/// A place on a line of another page or the same.
-priv struct Landing { page: u64, spot: Spot, is_upstream: bool }
-
-priv fn Session.across_lines(mut s: Session, mut fonts: drawing_text.TextFonts, side: Side) -> Goal needs { drawing_fonts.FontFiles } {
-    let spot = s.focus.clone()
-    let is_upstream = s.is_upstream
-    let here = s.line_of(mut fonts, spot, is_upstream)
-    let x = s.goal ?? if here is .Some(h) { caret_x(h.line, spot.offset) } else { 0.0 }
-    if here is .Some(h) {
-        if s.landing(mut fonts, h, side, x) is .Some(found) {
-            s.page = found.page
-            return Goal { spot: found.spot.clone(), is_upstream: found.is_upstream, across: .Some(x) }
-        }
-    }
-    // Past the first or last line, the caret goes to the end of the text.
-    spot.offset = if side == .Forward { s.paragraph().len() } else { 0 }
-    Goal { spot, across: .Some(x) }
-}
-
-priv fn landing_on(line: doc_layout.TextLine, page: u64, x: f64) -> Landing {
-    let (offset, is_upstream) = on_line(line, x)
-    Landing { page, spot: Spot { block: line.block.clone(), offset }, is_upstream }
-}
-
-/// The first line on the way in an area, of the column of text that the caret goes along.
-priv fn first_line_in(sight: Sight, is_ours: Vec<bool>, area: drawing.Rect, side: Side, x: f64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_y: f64 = 0.0
-    let best_x: f64 = 0.0
-    for i in 0..sight.lines.len() {
-        let line: view doc_layout.TextLine = sight.lines[i]
-        if !is_ours[i] || !is_line_in(line, area) { continue }
-        let y = if side == .Forward { line.rect.y } else { 0.0 - line.rect.y }
-        let away = off(x, line.rect.x, line.rect.w)
-        if best is .None || y < best_y || y == best_y && away < best_x {
-            best = .Some(i)
-            best_y = y
-            best_x = away
-        }
-    }
-    best
-}
-
-/// Which lines of a page the caret can go to now.
-priv fn Session.own_lines(s: Session, sight: Sight) -> Vec<bool> {
-    let out: Vec<bool> = Vec.filled(sight.lines.len(), false)
-    let routes = Routes.new()
-    for i in 0..sight.lines.len() { out[i] = routes.find(s, sight.lines[i].block) }
-    out
-}
-
-/// The place above or below a line.
-priv fn Session.landing(mut s: Session, mut fonts: drawing_text.TextFonts, here: Here, side: Side, x: f64) -> Option<Landing> needs { drawing_fonts.FontFiles } {
-    let sight = s.look_at(mut fonts, here.page)?
-    let is_ours = s.own_lines(sight)
-    let at: Option<u64> = .None
-    for i in 0..sight.lines.len() { if at is .None && sight.lines[i].block == here.line.block && sight.lines[i].start == here.line.start && sight.lines[i].rect == here.line.rect { at = .Some(i) } }
-    let found: Option<Landing> = if at is .Some(line) { landing_on_page(sight, is_ours, line, side, x) } else { .None }
-    s.keep(move sight)
-    if found is .Some(l) { return .Some(l.clone()) }
-    // The other copies of a header are on pages that the caret doesn't go to.
-    if !s.is_story_on(here.page + 1) { return .None }
-    let ground = ground_of(s.doc.editor.docx, s.story.kind)
-    if ground != .Body { return s.landing_beside(mut fonts, here, side, x) }
-    let page = here.page
-    for _ in 0..MOST_EMPTY {
-        if side == .Forward { page += 1 } else if page == 0 { return .None } else { page -= 1 }
-        let next = s.look_at(mut fonts, page)?
-        let ours = s.own_lines(next)
-        let landed = landing_at_edge(next, ours, side, x)
-        s.keep(move next)
-        if landed is .Some(l) { return .Some(l.clone()) }
-    }
-    s.landing_beside(mut fonts, here, side, x)
-}
-
-/// Pages without text that the caret goes over.
-priv const MOST_EMPTY: u64 = 8
-
-/// The first line of the next paragraph, or the last one of the paragraph before.
-priv fn Session.landing_beside(mut s: Session, mut fonts: drawing_text.TextFonts, here: Here, side: Side, x: f64) -> Option<Landing> needs { drawing_fonts.FontFiles } {
-    let route = s.next_route(s.route_of(here.line.block)?, side)
-    if route is .None { return .None }
-    let spot = if side == .Forward { s.spot_at(route, 0) } else { s.end_at(route) }
-    let there = s.line_of(mut fonts, spot, true)?
-    .Some(landing_on(there.line, there.page, x))
-}
-
-/// The next line on the page of a line.
-priv fn landing_on_page(sight: Sight, is_ours: Vec<bool>, at: u64, side: Side, x: f64) -> Option<Landing> {
-    let line: view doc_layout.TextLine = sight.lines[at]
-    let page = sight.page
-    let m = middle_of(line)
-    let table: Option<str> = .None
-    if cell_at(sight, m.x, m.y) is .Some(place) {
-        let own: view doc_layout.PlacedBox = sight.boxes[place]
-        let cell = own.rect
-        let bottom = line.rect.y + line.rect.h
-        let rest = if side == .Forward { drawing.Rect { x: cell.x, y: bottom, w: cell.w, h: std.f64.max(cell.y + cell.h - bottom, 0.0) } }
-        else { drawing.Rect { x: cell.x, y: cell.y, w: cell.w, h: std.f64.max(line.rect.y - cell.y, 0.0) } }
-        if first_line_in(sight, is_ours, rest, side, x) is .Some(i) { return .Some(landing_on(sight.lines[i], page, x)) }
-        if next_row(sight, own, side, x) is .Some(i) {
-            if first_line_in(sight, is_ours, sight.boxes[i].rect, side, x) is .Some(l) { return .Some(landing_on(sight.lines[l], page, x)) }
-        }
-        table = .Some(own.block.clone())
-    }
-    let i = at
-    loop {
-        if side == .Forward {
-            i += 1
-            if i >= sight.lines.len() { return .None }
-        } else {
-            if i == 0 { return .None }
-            i -= 1
-        }
-        if !is_ours[i] { continue }
-        let next: view doc_layout.TextLine = sight.lines[i]
-        if table is .Some(id) { if is_in_table(sight, next, id) { continue } }
-        // The same line can be in pieces around a picture.
-        let is_further = if side == .Forward { next.rect.y > line.rect.y + 0.5 } else { next.rect.y < line.rect.y - 0.5 }
-        if !is_further && off(next.rect.x, line.rect.x, line.rect.w) < 20.0 { continue }
-        return .Some(landing_in(sight, is_ours, i, side, x))
-    }
-}
-
-/// The first line of a page that the caret comes to from another one.
-priv fn landing_at_edge(sight: Sight, is_ours: Vec<bool>, side: Side, x: f64) -> Option<Landing> {
-    let count = sight.lines.len()
-    for n in 0..count {
-        let i = if side == .Forward { n } else { count - 1 - n }
-        if is_ours[i] { return .Some(landing_in(sight, is_ours, i, side, x)) }
-    }
-    .None
-}
-
-/// On a line, or into the table that it is in: the cell under the caret rather than the first or last one.
-priv fn landing_in(sight: Sight, is_ours: Vec<bool>, at: u64, side: Side, x: f64) -> Landing {
-    let m = middle_of(sight.lines[at])
-    let .Some(place) = cell_at(sight, m.x, m.y) else { return landing_on(sight.lines[at], sight.page, x) }
-    let own: view doc_layout.PlacedBox = sight.boxes[place]
-    let best: Option<u64> = .None
-    let least: f64 = 0.0
-    for i in 0..sight.boxes.len() {
-        let b: view doc_layout.PlacedBox = sight.boxes[i]
-        if !is_cell(b) || b.block != own.block || off(b.rect.y + b.rect.h / 2.0, own.rect.y, own.rect.h) != 0.0 { continue }
-        let away = off(x, b.rect.x, b.rect.w)
-        if best is .None || away < least {
-            best = .Some(i)
-            least = away
-        }
-    }
-    let line = at
-    if best is .Some(b) { if first_line_in(sight, is_ours, sight.boxes[b].rect, side, x) is .Some(l) { line = l } }
-    landing_on(sight.lines[line], sight.page, x)
-}
-
-priv fn is_in_table(sight: Sight, line: doc_layout.TextLine, table: str) -> bool {
-    for b in sight.boxes { if b.block == table && is_line_in(line, b.rect) { return true } }
-    false
-}
-
-/// The cell above or below one, in the nearest row.
-priv fn next_row(sight: Sight, own: doc_layout.PlacedBox, side: Side, x: f64) -> Option<u64> {
-    let cell = own.rect
-    let best: Option<u64> = .None
-    let least_y: f64 = 0.0
-    let least_x: f64 = 0.0
-    for i in 0..sight.boxes.len() {
-        let b: view doc_layout.PlacedBox = sight.boxes[i]
-        if !is_cell(b) || b.block != own.block { continue }
-        if side == .Forward { if b.rect.y < cell.y + cell.h - 1.0 { continue } } else if b.rect.y + b.rect.h > cell.y + 1.0 { continue }
-        let (dy, dx) = ((b.rect.y - cell.y).abs(), off(x, b.rect.x, b.rect.w))
-        if best is .None || dy < least_y - SAME || dy < least_y + SAME && dx < least_x {
-            best = .Some(i)
-            least_y = dy
-            least_x = dx
-        }
-    }
-    best
 }

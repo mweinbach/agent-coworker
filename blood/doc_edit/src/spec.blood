@@ -24,8 +24,10 @@ pub struct TextFormat {
     pub highlight: Option<str> = .None,
     pub font: Option<str> = .None,
     pub size: Option<f64> = .None,
-    /// A web address, `#bookmark`, or `none`.
+    /// A web address, `#bookmark`, the path of a file such as `./notes.docx`, or `none`.
     pub link: Option<str> = .None,
+    /// What Word shows when the pointer is over the link.
+    pub link_title: Option<str> = .None,
     /// A character style.
     pub style: Option<str> = .None,
 }
@@ -147,6 +149,8 @@ pub struct ParagraphSpec {
     pub runs: Vec<Run> = [],
     pub style: Option<str> = .None,
     pub format: ParaFormat = ParaFormat {},
+    /// The language that code is in, such as `python`. Nobody sees it, see [[code_language]].
+    pub language: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -184,6 +188,10 @@ pub struct TableSpec {
     pub column_align: Vec<Align> = [],
     pub style: Option<str> = .None,
     pub caption: Option<str> = .None,
+    /// How far it starts from the left, in points.
+    pub indent_left: f64 = 0.0,
+    /// Whether it has the line of a quote at its left.
+    pub is_quoted: bool = false,
 }
 
 @derive(Eq, Show)
@@ -194,6 +202,8 @@ pub struct ImageSpec {
     pub alt: Option<str> = .None,
     pub align: Option<Align> = .None,
     pub caption: Option<str> = .None,
+    /// A name for it, besides what it shows.
+    pub title: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -299,6 +309,8 @@ pub enum Op {
     SplitBlock(SplitBlockOp),
     /// Backspace at the start of the next block.
     JoinBlocks(str),
+    /// Fills in a form field or a content control.
+    FillIn(FillInOp),
     /// Lets others only make some changes.
     RestrictEditing(RestrictOp),
     /// Takes the restrictions off, with their password if they have one. A list of operations needs the override for those without.

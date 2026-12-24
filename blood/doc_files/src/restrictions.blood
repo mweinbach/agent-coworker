@@ -357,7 +357,7 @@ pub fn Docx.restrictions(d: Docx) -> Restrictions {
                 "sdt" => if lock_of(x, node).is_locked() { out.locked_controls += 1 }
                 _ => {}
             }
-            at = if x.is(node, "mc:Fallback") { x.next_after(x.root(), node) } else { x.next_inside(x.root(), node) }
+            at = if is_hidden_branch(x, node) { x.next_after(x.root(), node) } else { x.next_inside(x.root(), node) }
         }
     }
     let x: view office_files.Xml = d.package.trees[d.main]

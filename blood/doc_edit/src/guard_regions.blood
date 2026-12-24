@@ -45,7 +45,7 @@ priv fn Story.new() -> Story { Story { exceptions: std.BTreeMap.new(), fields: [
 /// Whether a field is one that people type text into.
 priv fn is_text_field(x: office_files.Xml, begin: office_files.NodeId) -> bool {
     let .Some(data) = x.child(begin, "ffData") else { return false }
-    x.child(data, "textInput").is_some() && doc_files.switch_of(x, data, "enabled") != .Some(false)
+    x.child(data, "textInput").is_some() && is_enabled(x, data) && !is_worked_out(x, data)
 }
 
 /// Goes through a part once. `home` has the blocks, and `first` is the first of them that will be looked at.
@@ -70,7 +70,8 @@ fn Regions.find(x: office_files.Xml, home: office_files.NodeId, first: Option<of
         let top = stories.len() - 1
         let goes_in = true
         match x.tag(node) {
-            "mc:Fallback" | "sectPrChange" | "pPrChange" => goes_in = false
+            "mc:Choice" | "mc:Fallback" => goes_in = !doc_files.is_hidden_branch(x, node)
+            "sectPrChange" | "pPrChange" => goes_in = false
             "txbxContent" => {
                 stories.push(Story.new())
                 boxes.push(node)

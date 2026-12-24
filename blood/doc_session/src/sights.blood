@@ -71,10 +71,14 @@ pub fn Session.pages(mut s: Session, mut fonts: drawing_text.TextFonts) -> view 
     s.doc.pages
 }
 
-/// Another number whenever pages can look different than before.
+/// Another number whenever pages can look different than before, or name fonts that a save took away.
 pub fn Session.layout_version(s: Session) -> u64 { if s.doc.is_behind { s.layout + 1 } else { s.layout } }
 
 /// A page to draw. None for one that isn't there, or not yet.
+///
+/// It names its fonts by numbers in `fonts`. When another document with fonts of its own used the same `fonts` in between, they
+/// are gone, so ask for the page again right before drawing it. That is quick when nothing changed. A picture of the page stays
+/// good until [[Session.layout_version]] is another one.
 pub fn Session.page(mut s: Session, mut fonts: drawing_text.TextFonts, index: u64) -> Option<view doc_layout.PlacedPage> from { s } needs { drawing_fonts.FontFiles } {
     s.freshen(mut fonts)
     s.doc.pages.page(mut fonts, s.doc.editor.docx, s.doc.reading.content, index)
@@ -247,7 +251,10 @@ fn Session.line_of(mut s: Session, mut fonts: drawing_text.TextFonts, spot: Spot
         if spot.offset > l.end { continue }
         if first is .None { first = .Some(i) } else if second is .None { second = .Some(i) }
     }
-    let at = first ?? last_before?
+    // In front of a picture beside the text, which the first line doesn't begin with.
+    let before: Option<u64> = if lines.is_empty() { .None } else { .Some(0) }
+    for i in 0..lines.len() { if before is .Some(b) { if lines[i].line.start < lines[b].line.start { before = .Some(i) } } }
+    let at = first ?? last_before ?? before?
     // The end of one line is also the start of the next.
     if first is .Some(a) { if second is .Some(b) { if !is_upstream && lines[a].line.end == spot.offset { at = b } } }
     lines.try_remove(at)

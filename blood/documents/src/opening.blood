@@ -52,6 +52,21 @@ fn read_other(bytes: [u8]) -> Option<Read> fails { Error } {
     .None
 }
 
+/// Makes a Word document of a file that isn't read into [[doc_files.wml.Parts]], but right into another file: XML of Word, and web
+/// pages. None when it is none of these.
+priv fn read_one_file(bytes: [u8]) -> Option<Converted> fails { Error } {
+    try {
+        if doc_older.is_word_xml(bytes) {
+            let doc_older.FlatFile { bytes: file, notes } = doc_older.read_word_xml(bytes)?
+            return .Some(Converted { bytes: file, notes })
+        }
+        if doc_older.is_flat_package(bytes) { return .Some(Converted { bytes: doc_older.read_flat_package(bytes)?, notes: [] }) }
+    } catch { doc_files.Error { message } => fail Error { message } }
+    if doc_older.is_workbook_xml(bytes) { fail error("This is not a Word document: it is a workbook.") }
+    if is_web(bytes) { return .Some(web_document(bytes)?) }
+    .None
+}
+
 /// Why a `.doc` file can't be read. Older workbooks and presentations are compound files too, so they get this far.
 priv fn unread(bytes: [u8], why: str) -> Error {
     let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return Error { message: "$why" } }
@@ -62,11 +77,14 @@ priv fn unread(bytes: [u8], why: str) -> Error {
 }
 
 /// Whether [[to_docx]] has something to do, going by the contents.
-pub fn is_convertible(bytes: [u8]) -> bool { doc_older.is_doc(bytes) || doc_rtf.is_rtf(bytes) || doc_odt.is_odt(bytes) }
+pub fn is_convertible(bytes: [u8]) -> bool {
+    doc_older.is_doc(bytes) || doc_rtf.is_rtf(bytes) || doc_odt.is_odt(bytes) || doc_older.is_word_xml(bytes) || doc_older.is_flat_package(bytes) || is_web(bytes)
+}
 
-/// Makes a Word document of a `.doc`, `.rtf` or `.odt` file. None when it is none of these, going by its contents.
+/// Makes a Word document of a `.doc`, `.rtf` or `.odt` file, of a document as XML, or of a web page. None when it is none of these,
+/// going by its contents.
 pub fn to_docx(bytes: [u8]) -> Option<Converted> fails { Error } {
-    let .Some(read) = read_other(bytes)? else { return .None }
+    let .Some(read) = read_other(bytes)? else { return read_one_file(bytes)? }
     let Read { parts, notes } = move read
     .Some(Converted { bytes: doc_files.wml.Parts.build(move parts) catch { doc_files.Error { message } => fail Error { message } }, notes })
 }
@@ -77,6 +95,7 @@ pub fn open(bytes: [u8]) -> Opened fails { Error } {
         let Converted { bytes: file, notes } = move made
         return Opened { docx: open_docx(move file)?, notes }
     }
+    if doc_older.is_xml(bytes) { fail error("This is an XML file, but not a Word document.") }
     Opened { docx: open_docx(bytes.to_vec())?, notes: [] }
 }
 
@@ -84,7 +103,7 @@ fn open_docx(move bytes: Vec<u8>) -> doc_files.Docx fails { Error } {
     doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
 }
 
-/// The text alone of a `.doc`, `.rtf` or `.odt` file, in lines. None when it is none of these.
+/// The text alone of a file that [[to_docx]] reads, in lines. None for all others.
 ///
 /// It takes less of a file than [[open]], so this works for some that are too long or too damaged for that.
 pub fn plain_text(bytes: [u8]) -> Option<str> fails { Error } {
@@ -95,6 +114,10 @@ pub fn plain_text(bytes: [u8]) -> Option<str> fails { Error } {
         }
         if doc_rtf.is_rtf(bytes) { return .Some(doc_files.wml.tidy(doc_rtf.plain_text(bytes, doc_files.MAX_BODY))) }
         if doc_odt.is_odt(bytes) { return .Some(doc_odt.plain_text(bytes)?) }
+        if doc_older.is_word_xml(bytes) { return .Some(doc_files.wml.tidy(doc_older.word_xml_text(bytes)?)) }
+        if doc_older.is_flat_package(bytes) { return .Some(doc_files.wml.tidy(doc_older.flat_package_text(bytes)?)) }
+        if doc_older.is_workbook_xml(bytes) { fail error("This is not a Word document: it is a workbook.") }
+        if is_web(bytes) { return .Some(doc_files.wml.tidy(web_text(bytes)?)) }
     } catch {
         doc_files.Error { message } => fail Error { message }
         Error { message } => fail Error { message }

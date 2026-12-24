@@ -7,7 +7,7 @@ priv fn collect(x: office_files.Xml, top: office_files.NodeId, tag: str) -> Vec<
     let at: Option<office_files.NodeId> = .Some(top)
     while at is .Some(node) {
         if x.is(node, tag) { out.push(node) }
-        at = if !x.is(node, "p") { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
+        at = if node != top && doc_files.is_hidden_branch(x, node) { x.next_after(top, node) } else if !x.is(node, "p") { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
     }
     out
 }
@@ -24,7 +24,7 @@ fn all_paragraphs_in(x: office_files.Xml, nodes: Vec<office_files.NodeId>) -> Ve
 }
 
 /// Whether blocks inside of this element count as if they were beside it.
-fn is_wrapper(tag: str) -> bool { is_among(tag, ["sdt", "sdtContent", "customXml", "ins", "moveTo"]) }
+fn is_wrapper(tag: str) -> bool { is_among(tag, ["sdt", "sdtContent", "customXml", "ins", "moveTo", "mc:AlternateContent", "mc:Choice", "mc:Fallback"]) }
 
 /// Whether an element is a block, or has blocks.
 pub fn has_blocks(tag: str) -> bool { tag == "p" || tag == "tbl" || is_wrapper(tag) }
@@ -52,7 +52,7 @@ fn push_blocks(x: office_files.Xml, top: office_files.NodeId, mut out: Vec<offic
     while at is .Some(node) {
         let tag = x.tag(node)
         if tag == "p" || tag == "tbl" { out.push(node) }
-        at = if is_wrapper(tag) { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
+        at = if is_wrapper(tag) && (node == top || !doc_files.is_hidden_branch(x, node)) { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
     }
 }
 

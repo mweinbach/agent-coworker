@@ -1,0 +1,41 @@
+/// Form fields as models read them.
+namespace documents
+
+/// Most fields that are listed, and most choices of one.
+priv const MAX_FIELDS: u64 = 200
+priv const MAX_CHOICES: u64 = 40
+
+priv fn quoted(text: str) -> str { "\"${clip(text, 80)}\"" }
+
+/// The fields that `fill_in` of `doc_edit` takes.
+fn push_fields(mut out: str, fields: Vec<doc_edit.FormField>) {
+    if fields.is_empty() { return }
+    out.push("\nFields to fill in. The operation fill_in of doc_edit takes their name, or their number such as #1:\n")
+    for i in 0..fields.len() {
+        if i == MAX_FIELDS {
+            out.push("${fields.len() - i} more fields are not shown. They go on with ${fields[i].id}.\n")
+            break
+        }
+        let field: view doc_edit.FormField = fields[i]
+        out.push("${field.id}")
+        if !field.name.is_empty() { out.push(" ${quoted(field.name)}") }
+        out.push(match field.kind {
+            .Checkbox => if field.is_checked { ", a checkbox, ticked" } else { ", a checkbox, not ticked" }
+            .Date => ", a date"
+            .Choice => ", one of a list"
+            .ChoiceOrText => ", one of a list or other text"
+            .Text => ", text"
+        })
+        out.push(" [${field.block}]")
+        if field.kind != .Checkbox { out.push(if field.value.is_empty() { ": empty" } else { ": ${quoted(field.value)}" }) }
+        if field.value.is_empty() && !field.prompt.is_empty() { out.push(", shows ${quoted(field.prompt)}") }
+        if !field.choices.is_empty() {
+            let shown: Vec<str> = []
+            for choice in field.choices { if shown.len() < MAX_CHOICES { shown.push("${quoted(choice)}") } }
+            out.push(". Choices: ${std.text.join(shown, ", ")}")
+            if field.choices.len() > shown.len() { out.push(" and ${field.choices.len() - shown.len()} more") }
+        }
+        if !field.is_open { out.push(". Closed by the author") }
+        out.push("\n")
+    }
+}

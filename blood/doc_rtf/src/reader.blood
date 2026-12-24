@@ -2,17 +2,14 @@
 namespace doc_rtf
 
 fn read_within(file: [u8], limits: Limits) -> Converted fails { doc_files.Error } {
-    let r = read_once(file, limits, std.BTreeMap.new())?
-    if !r.found.is_empty() && limits.extent == .All { r = read_once(file, limits, std.mem.take(mut r.found))? }
-    let made = r.finish()?
+    let made = read_all(file, limits)?.finish()?
     if limits.extent == .All { made.parts.latent_styles = read_latent(file) }
     made
 }
 
-/// Goes through all of a file. `joined` are the cells whose text goes to their left.
-priv fn read_once(file: [u8], limits: Limits, move joined: std.BTreeMap<str, Vec<u64>>) -> Reader fails { doc_files.Error } {
+/// Goes through all of a file.
+priv fn read_all(file: [u8], limits: Limits) -> Reader fails { doc_files.Error } {
     let r = Reader.new(limits)
-    r.joined = move joined
     let tokens = Tokens {}
     let spare = StandIns {}
     let is_opened = false
@@ -227,7 +224,6 @@ fn Reader.put_text(mut r: Reader, text: str) {
 fn Reader.write(mut r: Reader, text: str) {
     let at = r.made_look()
     let top = r.top()
-    if !trimmed(text).is_empty() { r.stories[top].shown += 1 }
     r.stories[top].story.text(text, r.texts[at].made)
 }
 
@@ -242,7 +238,6 @@ fn Reader.write_parts(mut r: Reader, text: str) {
         r.write(text[from..i])
         let at = r.made_look()
         let top = r.top()
-        r.stories[top].shown += 1
         r.stories[top].story.symbol(name, code, r.texts[at].made)
         from = i + 3
     }
@@ -359,13 +354,8 @@ fn Reader.end_cell(mut r: Reader, depth: u64) {
     if depth > MAX_TABLES { return r.end_para(depth, .None) }
     let top = r.top()
     r.write_marker()
-    let has_text = r.stories[top].shown > r.stories[top].cells[depth].from
-    let cell = r.stories[top].rows[depth].cells
-    // A joined cell without anything in it leaves no empty paragraph.
-    if has_text || r.stories[top].story.has_text() || !r.is_joined(depth, cell) { r.end_para(depth, .None) }
-    if !r.is_joined(depth, cell + 1) { r.stories[top].story.end_cell(depth) }
-    r.stories[top].cells[depth].has_text.push(has_text)
-    r.stories[top].cells[depth].from = r.stories[top].shown
+    r.end_para(depth, .None)
+    r.stories[top].story.end_cell(depth)
     r.stories[top].rows[depth].cells += 1
 }
 
@@ -395,8 +385,10 @@ fn Reader.end_row(mut r: Reader, depth: u64) {
             deleted = r.rows[at].deleted
         }
         row.change = doc_files.wml.Change { inserted: r.stamp(inserted), deleted: r.stamp(deleted) }
-        r.join_cells(depth, mut row)
-    } else { row.table.spacing = .None }
+    } else {
+        row.table.spacing = .None
+        row.keeps_joined = false
+    }
     // The widths are as if the table had the whole page for itself.
     if r.writer == .Apple && depth > 1 { row.table.percent = .Some(5000) }
     r.stories[top].story.end_row(depth, move row)

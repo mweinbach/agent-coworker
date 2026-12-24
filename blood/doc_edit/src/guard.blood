@@ -102,18 +102,22 @@ pub fn Editor.end_change(mut e: Editor) fails { Error } {
 pub fn Editor.drop_change(mut e: Editor) { e.baseline = .None }
 
 /// A change that is refused as a whole when any part of it is restricted. What is in another one is looked at with that one.
-struct Guarded { before: Option<EditorVersion> }
+struct Guarded { before: Option<EditorVersion>, opened: Option<Opened> }
 
 fn Editor.enter_guard(mut e: Editor) -> Guarded fails { Error } {
-    if e.baseline.is_some() || e.rules().is_none() { return Guarded { before: .None } }
-    e.check_tracking()?
-    let before = e.version()
-    let _ = e.begin_change()
-    Guarded { before: .Some(before) }
+    let out = Guarded { before: .None, opened: .None }
+    if e.baseline.is_none() && e.rules().is_some() {
+        e.check_tracking()?
+        out.before = .Some(e.version())
+        let _ = e.begin_change()
+    }
+    out.opened = e.open_alternates()
+    out
 }
 
 /// Gives what came out of the change, or takes it back.
 fn Editor.leave_guard<T>(mut e: Editor, guarded: Guarded, move done: Result<T, Error>) -> T fails { Error } {
+    if guarded.opened is .Some(opened) { e.close_alternates(opened) }
     if guarded.before is .Some(before) {
         let is_allowed: Result<(), Error> = if done is .Ok(_) { try e.judge() } else { .Ok(()) }
         e.baseline = .None
@@ -215,9 +219,9 @@ priv fn Editor.links_of(e: Editor, owners: Vec<str>) -> std.BTreeSet<str> {
 
 /// How a part belongs to a document.
 @derive(Copy, Eq)
-priv enum PartKind { Text, Notes, Comments, Additions, Fixed, Theme }
+enum PartKind { Text, Notes, Comments, Additions, Fixed, Theme }
 
-priv fn Editor.part_kind(e: Editor, tree: u64) -> PartKind {
+fn Editor.part_kind(e: Editor, tree: u64) -> PartKind {
     if tree == e.docx.main { return .Text }
     for (kind, what) in [
         ("footnotes", PartKind.Notes), ("endnotes", PartKind.Notes), ("comments", PartKind.Comments), ("commentsExtended", PartKind.Comments),
@@ -315,7 +319,7 @@ priv fn is_same_block(old: TopBlocks, i: u64, new: TopBlocks, k: u64) -> bool {
 }
 
 /// A control with a lock, and what is in it.
-priv struct Locked { props: str, lock: doc_files.ControlLock, things: Vec<Thing> }
+priv struct Locked { node: office_files.NodeId, props: str, lock: doc_files.ControlLock, things: Vec<Thing> }
 
 /// What of a window matters for the comparison.
 priv struct Sight {
@@ -361,7 +365,7 @@ priv fn read_window(x: office_files.Xml, blocks: Option<(office_files.NodeId, of
 priv fn read_locked(x: office_files.Xml, block: office_files.NodeId, rules: Rules, mut names: Names, mut out: Vec<Locked>) {
     let at: Option<office_files.NodeId> = .Some(block)
     while at is .Some(node) {
-        at = if x.is(node, "mc:Fallback") { x.next_after(block, node) } else { x.next_inside(block, node) }
+        at = x.next_inside(block, node)
         if !x.is(node, "sdt") { continue }
         let lock = doc_files.lock_of(x, node)
         if !lock.is_locked() { continue }
@@ -374,7 +378,8 @@ priv fn read_locked(x: office_files.Xml, block: office_files.NodeId, rules: Rule
             let Stream { things: found, .. } = move s
             things = found
         } } }
-        out.push(Locked { props: control_props(x, node), lock, things })
+        if lock.keeps_content { things.push(Thing { kind: .Thing, home: 0, text: control_state(x, node) }) }
+        out.push(Locked { node, props: control_props(x, node), lock, things })
     }
 }
 
@@ -405,7 +410,9 @@ priv fn Editor.check_text(mut e: Editor, tree: u64, version: office_files.XmlVer
     for choice in new.choices {
         let was_there = false
         for other in old.choices { if other.control == choice.control && other.text == choice.text { was_there = true } }
-        if !choice.is_listed && !was_there { fail e.refusal("\"${choice.text}\" is not one of the choices of this content control.") }
+        if choice.fault.is_empty() || was_there { continue }
+        if choice.prompt is .Some(control) { if e.prompt_text(tree, control) == choice.text { continue } }
+        fail e.refusal(choice.fault)
     }
     e.check_locked(old.locked, new.locked)?
     if rules.styles_only { e.check_looks(tree, version, old.looks, new.looks)? }
@@ -417,7 +424,8 @@ priv fn Editor.check_locked(e: Editor, old: Vec<Locked>, new: Vec<Locked>) fails
     for control in old {
         let is_there = false
         let is_kept = for i in 0..new.len() {
-            if new[i].props != control.props || used.contains(i) { continue }
+            // One that can't be deleted is still the same one, and not a copy of it elsewhere.
+            if new[i].props != control.props || used.contains(i) || control.lock.keeps_control && new[i].node != control.node { continue }
             is_there = true
             if !(control.lock.keeps_content || control.lock.is_group) || is_same(control.things, new[i].things) {
                 let _ = used.insert(i)

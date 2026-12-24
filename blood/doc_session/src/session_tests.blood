@@ -615,3 +615,23 @@ test "paragraphs after a list go on with its numbers" {
         assert d.s.undo()? && d.paras()[2].label is .None
     }
 }
+
+test "text that is written twice for other programs can be typed in" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let two = "<mc:AlternateContent><mc:Choice Requires=\"w14\">${run("two")}</mc:Choice><mc:Fallback>${run("zwei")}</mc:Fallback></mc:AlternateContent>"
+        let d = desk_of(document_with("<w:p>${run("one ")}$two${run(" three")}</w:p>", [])?)?
+        assert d.paras()[0].text == "one two three"
+        d.s.insert("+")?
+        assert d.paras()[0].text == "+one two three" && d.body().contains("zwei")
+        assert d.old_parts() == ""
+        d.select((0, 6), (0, 6))
+        d.s.insert("x")?
+        d.s.insert("y")?
+        assert d.paras()[0].text == "+one txywo three" && !d.body().contains("zwei")
+        assert d.old_parts() == ""
+        while d.s.undo()? { assert d.old_parts() == "" }
+        assert d.paras()[0].text == "one two three" && d.body().contains("zwei")
+        while d.s.redo()? { assert d.old_parts() == "" }
+        assert d.paras()[0].text == "+one txywo three" && !d.body().contains("zwei")
+    }
+}

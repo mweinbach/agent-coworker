@@ -1,6 +1,9 @@
 /// Sections, tables and cells that the author protected from changes. Word has no restrictions for a part of a document, but content
 /// controls that can't be changed, which hold blocks, or a cell.
 ///
+/// A section break may be in such a control: Word only forbids them in tables, headers, footers, comments, notes and text boxes
+/// (MS-OI29500, 2.1.224).
+///
 /// The writer of the new document has no words for them. So a paragraph with only a character of a font that there isn't stands
 /// before the first block and one after the last, and [[with_locks]] makes the control of them once a text is done.
 namespace doc_odt
@@ -11,7 +14,9 @@ priv const UNLOCK: str = "</w:sdtContent></w:sdt>"
 
 /// Whether a part is protected and gets a control of its own. One in another that is protected needs none.
 fn Reader.begin_lock(mut r: Reader, node: Node, is_cell: bool) -> bool {
-    if r.is_locked || !r.files.attr_is(node, "protected", "true") { return false }
+    if !r.files.attr_is(node, "protected", "true") { return false }
+    if !(r.files.attr(node, "protection-key") ?? "").trim().is_empty() { r.has_section_password = true }
+    if r.is_locked { return false }
     // The field of a table of contents begins or ends in it, which a control can't be in the middle of.
     if r.opening.is_some() || r.closing.is_some() || r.story.has_text() {
         r.open_locks += 1

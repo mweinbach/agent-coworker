@@ -1,0 +1,1064 @@
+/// Form fields: the old ones of Word, and content controls. What they are, what they show, and an operation that fills them in.
+///
+/// A control or a field that nobody filled in shows a prompt, such as "Click or tap here to enter text.". It isn't text of the
+/// document: who types in it replaces all of it, and it is back when the text is gone.
+namespace doc_edit
+
+/// What a field takes.
+@derive(Copy, Eq, Show)
+pub enum FieldKind {
+    Text,
+    Checkbox,
+    /// One of the choices.
+    Choice,
+    /// One of the choices, or other text.
+    ChoiceOrText,
+    Date,
+}
+
+/// A form field or a content control that can be filled in.
+@derive(Eq, Show)
+pub struct FormField {
+    /// `#1` for the first one of the document. Fields are counted anew after each change.
+    pub id: str,
+    pub kind: FieldKind,
+    /// The name that the author gave it. Several can have the same one, and many have none.
+    pub name: str,
+    /// The paragraph that it is in.
+    pub block: str,
+    /// What it shows. Empty when it wasn't filled in yet.
+    pub value: str,
+    /// What it shows as long as it is empty.
+    pub prompt: str = "",
+    pub is_checked: bool = false,
+    pub choices: Vec<str> = [],
+    /// Whether the author allows to fill it in.
+    pub is_open: bool = true,
+}
+
+/// Fills in a field, by its name or its id.
+@derive(Eq, Show)
+pub struct FillInOp {
+    pub field: str,
+    pub value: FieldValue,
+}
+
+@derive(Eq, Show)
+pub enum FieldValue {
+    /// Text, one of the choices, or a date such as 2026-01-31. Nothing empties the field.
+    Text(str),
+    Checked(bool),
+}
+
+/// Fields that are listed at most.
+priv const MAX_FIELDS: u64 = 5_000
+
+/// How far the end of a field is looked for.
+priv const MAX_FIELD_NODES: u64 = 20_000
+
+/// What an old text field shows as long as it is empty.
+priv const EMPTY_FIELD: str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}"
+
+/// Controls that hold something other than what people fill in.
+priv const OTHER_CONTROLS: [str; 10] = ["picture", "docPartList", "docPartObj", "bibliography", "citation", "equation", "group", "w15:repeatingSection", "w15:repeatingSectionItem", "w14:entityPicker"]
+
+/// A field in the file: the `w:sdt`, or the mark that an old field begins with.
+@derive(Copy)
+struct FieldPlace { tree: u64, node: office_files.NodeId, kind: FieldKind }
+
+// What controls and fields are.
+
+/// The first child of one name, or else of another.
+priv fn either(x: office_files.Xml, node: office_files.NodeId, name: str, other: str) -> Option<office_files.NodeId> {
+    let found = x.child(node, name)
+    if found is .Some(_) { found } else { x.child(node, other) }
+}
+
+fn checkbox_of(x: office_files.Xml, control: office_files.NodeId) -> Option<office_files.NodeId> {
+    let props = x.child(control, "sdtPr")?
+    either(x, props, "w14:checkbox", "checkbox")
+}
+
+/// The list of choices of a control.
+priv fn choice_list(x: office_files.Xml, control: office_files.NodeId) -> Option<office_files.NodeId> {
+    let props = x.child(control, "sdtPr")?
+    either(x, props, "dropDownList", "comboBox")
+}
+
+/// What a content control takes. None for one that nobody fills in, such as a picture or a part with other controls.
+fn control_kind(x: office_files.Xml, control: office_files.NodeId) -> Option<FieldKind> {
+    if checkbox_of(x, control) is .Some(_) { return .Some(.Checkbox) }
+    if x.child(control, "sdtPr") is .Some(props) {
+        for tag in OTHER_CONTROLS { if x.child(props, tag).is_some() { return .None } }
+        if x.child(props, "dropDownList") is .Some(_) { return .Some(.Choice) }
+        if x.child(props, "comboBox") is .Some(_) { return .Some(.ChoiceOrText) }
+        if x.child(props, "date") is .Some(_) { return .Some(.Date) }
+    }
+    .Some(.Text)
+}
+
+/// Whether there are tables or other controls in a control, which filling it in would take away.
+priv fn holds_more(x: office_files.Xml, control: office_files.NodeId) -> bool {
+    let .Some(content) = x.child(control, "sdtContent") else { return false }
+    any_below(x, content, ["tbl", "tr", "sdt"])
+}
+
+priv fn any_below(x: office_files.Xml, top: office_files.NodeId, tags: [str]) -> bool {
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        if is_among(x.tag(node), tags) { return true }
+        at = x.next_inside(top, node)
+    }
+    false
+}
+
+/// What an old form field takes. None for other fields.
+priv fn field_kind(x: office_files.Xml, begin: office_files.NodeId) -> Option<FieldKind> {
+    if !x.attr_is(begin, "fldCharType", "begin") { return .None }
+    let data = x.child(begin, "ffData")?
+    if x.child(data, "textInput") is .Some(_) { return .Some(.Text) }
+    if x.child(data, "checkBox") is .Some(_) { return .Some(.Checkbox) }
+    if x.child(data, "ddList") is .Some(_) { return .Some(.Choice) }
+    .None
+}
+
+fn is_enabled(x: office_files.Xml, data: office_files.NodeId) -> bool { doc_files.switch_of(x, data, "enabled") != .Some(false) }
+
+/// Whether Word works out what an old field shows.
+fn is_worked_out(x: office_files.Xml, data: office_files.NodeId) -> bool {
+    let .Some(input) = x.child(data, "textInput") else { return false }
+    is_among(x.val(input, "type") ?? "", ["calculated", "currentDate", "currentTime"])
+}
+
+/// Whether a control shows its prompt.
+fn is_showing_prompt(x: office_files.Xml, control: office_files.NodeId) -> bool {
+    let .Some(props) = x.child(control, "sdtPr") else { return false }
+    if doc_files.switch_of(x, props, "showingPlcHdr") != .Some(true) { return false }
+    let kind = control_kind(x, control)
+    kind is .Some(_) && kind != .Some(.Checkbox)
+}
+
+/// The text in an element as people see it, with a mark for everything that isn't text.
+fn content_text(x: office_files.Xml, top: office_files.NodeId) -> str {
+    let out = ""
+    let count: u64 = 0
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        let goes_in = true
+        match x.tag(node) {
+            "p" => {
+                if count > 0 { out.push("\n") }
+                count += 1
+            }
+            "t" => {
+                out.push(x.all_text(node))
+                goes_in = false
+            }
+            "tab" => out.push("\t")
+            "br" | "cr" => out.push("\n")
+            "noBreakHyphen" => out.push("-")
+            "sym" => out.push(std.text.from_scalar(hex_code(x.attr(node, "char") ?? "") ?? 0xFFFC))
+            "rPr" | "pPr" | "sdtPr" | "sdtEndPr" | "tblPr" | "trPr" | "tcPr" | "del" | "moveFrom" => goes_in = false
+            "mc:Choice" | "mc:Fallback" => goes_in = !doc_files.is_hidden_branch(x, node)
+            "drawing" | "pict" | "object" | "footnoteReference" | "endnoteReference" | "m:oMath" | "m:oMathPara" => {
+                out.push("\u{fffc}")
+                goes_in = false
+            }
+            _ => {}
+        }
+        at = if goes_in { x.next_inside(top, node) } else { x.next_after(top, node) }
+    }
+    out
+}
+
+/// A character by its number in hex digits.
+priv fn hex_code(raw: str) -> Option<u32> {
+    let text = raw.trim()
+    if text.is_empty() || text.len() > 6 { return .None }
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !is_hex_digit(c) { return .None }
+        let digit = if c <= '9' { c - '0' } else if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }
+        n = n * 16 + digit.to_u32()
+    }
+    if n == 0 || n > 0x10FFFF || n >= 0xD800 && n <= 0xDFFF { .None } else { .Some(n) }
+}
+
+/// Symbol fonts have their characters at two places.
+priv fn plain_code(c: u32) -> u32 { if c >= 0xF000 && c <= 0xF0FF { c - 0xF000 } else { c } }
+
+@derive(Eq)
+priv struct Glyph { code: u32, font: str }
+
+/// What a checkbox shows in one of its two states.
+priv fn glyph_of(x: office_files.Xml, box: office_files.NodeId, on: bool) -> Glyph {
+    let name = if on { "checkedState" } else { "uncheckedState" }
+    let state = either(x, box, "w14:$name", name)
+    let usual: u32 = if on { 0x2612 } else { 0x2610 }
+    let .Some(node) = state else { return Glyph { code: usual, font: "MS Gothic" } }
+    Glyph { code: hex_code(x.attr(node, "val") ?? "") ?? usual, font: x.attr(node, "font") ?? "MS Gothic" }
+}
+
+fn is_box_checked(x: office_files.Xml, box: office_files.NodeId) -> bool {
+    let .Some(mark) = either(x, box, "w14:checked", "checked") else { return false }
+    x.flag(mark, "val") ?? true
+}
+
+/// What the items of a list show.
+priv fn choices_of(x: office_files.Xml, list: office_files.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in x.all(list, "listItem") { out.push(x.attr(item, "displayText") ?? x.attr(item, "value") ?? "") }
+    for item in x.all(list, "listEntry") { out.push(x.attr(item, "val") ?? "") }
+    out
+}
+
+/// The choice that an old list shows.
+priv fn chosen_entry(x: office_files.Xml, list: office_files.NodeId) -> u64 {
+    if x.child(list, "result") is .Some(result) { return x.whole(result, "val") ?? 0 }
+    if x.child(list, "default") is .Some(first) { return x.whole(first, "val") ?? 0 }
+    0
+}
+
+/// What is wrong with what a control shows, for one that doesn't take everything. Empty when nothing is.
+fn control_fault(x: office_files.Xml, control: office_files.NodeId, text: str) -> str {
+    if checkbox_of(x, control) is .Some(box) {
+        let wanted = plain_code(glyph_of(x, box, is_box_checked(x, box)).code)
+        let shown: Vec<u32> = []
+        for c in text.chars() { shown.push(plain_code(c)) }
+        return if shown.len() == 1 && shown[0] == wanted { "" } else { "This checkbox can only be ticked or cleared." }
+    }
+    let .Some(props) = x.child(control, "sdtPr") else { return "" }
+    if x.child(props, "dropDownList") is .Some(list) {
+        return if text.is_empty() || choices_of(x, list).contains(text) { "" } else { "\"$text\" is not one of the choices of this content control." }
+    }
+    for tag in ["text", "comboBox", "date"] { if x.child(props, tag).is_some() && text.contains("\u{fffc}") { return "Only text can go in this content control." } }
+    ""
+}
+
+/// Where the result of an old field is, and what it says.
+priv struct FieldResult { separate: office_files.NodeId, end: office_files.NodeId, text: str }
+
+/// The result of a field that begins here. None when it has no end.
+priv fn result_of(x: office_files.Xml, begin: office_files.NodeId) -> Option<FieldResult> {
+    let top = x.root()
+    let separate: Option<office_files.NodeId> = .None
+    let text = ""
+    let depth: u64 = 0
+    let left = MAX_FIELD_NODES
+    let at = x.next_after(top, begin)
+    while at is .Some(node) {
+        if left == 0 { return .None }
+        left -= 1
+        let goes_in = true
+        match x.tag(node) {
+            "fldChar" => {
+                let kind = x.attr(node, "fldCharType") ?? ""
+                if kind == "begin" { depth += 1 }
+                else if kind == "separate" && depth == 0 && separate is .None { separate = .Some(node) }
+                else if kind == "end" {
+                    if depth == 0 { return .Some(FieldResult { separate: separate?, end: node, text }) }
+                    depth -= 1
+                }
+                goes_in = false
+            }
+            "t" => {
+                if separate is .Some(_) { text.push(x.all_text(node)) }
+                goes_in = false
+            }
+            "tab" => if separate is .Some(_) { text.push("\t") }
+            "br" | "cr" => if separate is .Some(_) { text.push("\n") }
+            "rPr" | "pPr" | "del" | "moveFrom" => goes_in = false
+            "mc:Choice" | "mc:Fallback" => goes_in = !doc_files.is_hidden_branch(x, node)
+            _ => {}
+        }
+        at = if goes_in { x.next_inside(top, node) } else { x.next_after(top, node) }
+    }
+    .None
+}
+
+// The list of all fields.
+
+/// The fields in one part, as people read them.
+priv fn fields_in(x: office_files.Xml, tree: u64, mut out: Vec<FieldPlace>) {
+    let top = x.root()
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        if out.len() == MAX_FIELDS { return }
+        let goes_in = true
+        match x.tag(node) {
+            "sdt" => if control_kind(x, node) is .Some(kind) { if kind == .Checkbox || !holds_more(x, node) { out.push(FieldPlace { tree, node, kind }) } }
+            "fldChar" => {
+                if field_kind(x, node) is .Some(kind) { out.push(FieldPlace { tree, node, kind }) }
+                goes_in = false
+            }
+            "mc:Choice" | "mc:Fallback" => goes_in = !doc_files.is_hidden_branch(x, node)
+            "del" | "moveFrom" | "pPr" | "rPr" | "sdtPr" | "tblPr" | "trPr" | "tcPr" => goes_in = false
+            _ => {}
+        }
+        at = if goes_in { x.next_inside(top, node) } else { x.next_after(top, node) }
+    }
+}
+
+fn Editor.field_places(e: Editor) -> Vec<FieldPlace> {
+    let out: Vec<FieldPlace> = []
+    fields_in(e.xml(e.docx.main), e.docx.main, mut out)
+    for tree in e.docx.trees() {
+        if tree == e.docx.main { continue }
+        let kind = e.part_kind(tree)
+        if kind == .Text && !e.xml(tree).is(e.xml(tree).root(), "comments") || kind == .Notes { fields_in(e.xml(tree), tree, mut out) }
+    }
+    out
+}
+
+/// The form fields and content controls of the document that can be filled in, in the order of the text. Headers, footers and
+/// notes come last.
+pub fn Editor.form_fields(e: Editor) -> Vec<FormField> {
+    let out: Vec<FormField> = []
+    let places = e.field_places()
+    let open = e.open_fields(places)
+    for i in 0..places.len() {
+        let field = e.describe_field(places[i])
+        field.id = "#${i + 1}"
+        field.is_open = open.contains((places[i].tree, places[i].node.index()))
+        out.push(field)
+    }
+    out
+}
+
+/// The form field or content control at a place in the text, for example to show its choices there.
+pub fn Editor.field_at(e: Editor, at: doc_files.At, offset: u64) -> Option<FormField> {
+    let x = e.xml(at.tree)
+    let para = e.para(at)
+    let marks: std.BTreeSet<u64> = std.BTreeSet.new()
+    let fields = field_spans(x, at.node)
+    for p in para.pieces {
+        if p.start > offset || p.end < offset || p.start >= p.end { continue }
+        let above = x.parent(p.run)
+        while above is .Some(node) {
+            if x.is(node, "sdt") { let _ = marks.insert(node.index()) }
+            above = x.parent(node)
+        }
+        let own = place_in(fields.runs, p.run)
+        for span in fields.spans { if holds(span, own) { for mark in x.all(fields.runs[span.0], "fldChar") { let _ = marks.insert(mark.index()) } } }
+    }
+    let places = e.field_places()
+    let found: Option<u64> = .None
+    // The innermost one is the last one.
+    for i in 0..places.len() { if places[i].tree == at.tree && marks.contains(places[i].node.index()) { found = .Some(i) } }
+    let i = found?
+    let out = e.describe_field(places[i])
+    out.id = "#${i + 1}"
+    out.is_open = e.open_fields([places[i]]).len() == 1
+    .Some(out)
+}
+
+/// Those of the fields that the author allows to fill in, with their parts.
+priv fn Editor.open_fields(e: Editor, places: Vec<FieldPlace>) -> std.BTreeSet<(u64, u64)> {
+    let out: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    let rules = e.rules()
+    let kind: Option<doc_files.EditKind> = if rules is .Some(r) { r.kind } else { .None }
+    let trees: std.BTreeSet<u64> = std.BTreeSet.new()
+    for place in places {
+        let _ = trees.insert(place.tree)
+        // Nobody could see that an old checkbox or list is another one now.
+        if kind == .Some(.TrackedChanges) && place.kind != .Text && !e.xml(place.tree).is(place.node, "sdt") { continue }
+        if (kind is .None || kind == .Some(.TrackedChanges)) && (rules is .None || !is_held(e.xml(place.tree), place.node)) { let _ = out.insert((place.tree, place.node.index())) }
+    }
+    let .Some(own) = rules else { return out }
+    if own.kind is .None || own.kind == .Some(.TrackedChanges) { return out }
+    for tree in trees.to_vec_cloned() {
+        let x = e.xml(tree)
+        let home = home_of(x)
+        let .Some(first) = x.first_element(home) else { continue }
+        let .Some(last) = last_element(x, home) else { continue }
+        let s = Stream.new(own, .ByRules, Regions.find(x, home, .Some(first), own))
+        for place in places { if place.tree == tree { let _ = s.asked.insert(place.node.index()) } }
+        let names = Names.new()
+        s.read(x, first, last, mut names)
+        for place in places { if place.tree == tree && s.answers.contains(place.node.index()) && !is_held(x, place.node) { let _ = out.insert((tree, place.node.index())) } }
+    }
+    out
+}
+
+priv fn Editor.describe_field(e: Editor, place: FieldPlace) -> FormField {
+    let x = e.xml(place.tree)
+    let node = place.node
+    let block = nearest(x, node, "p") ?? x.find(node, "p") ?? node
+    let out = FormField { id: "", kind: place.kind, name: "", block: e.docx.id_of(place.tree, block), value: "" }
+    if x.is(node, "sdt") {
+        if x.child(node, "sdtPr") is .Some(props) { out.name = x.val(props, "alias") ?? x.val(props, "tag") ?? "" }
+        if checkbox_of(x, node) is .Some(box) {
+            out.is_checked = is_box_checked(x, box)
+            return out
+        }
+        if choice_list(x, node) is .Some(list) { out.choices = choices_of(x, list) }
+        let text = if x.child(node, "sdtContent") is .Some(content) { content_text(x, content).replace("\u{fffc}", "") } else { "" }
+        if is_showing_prompt(x, node) { out.prompt = text } else { out.value = text }
+        return out
+    }
+    let .Some(data) = x.child(node, "ffData") else { return out }
+    out.name = x.val(data, "name") ?? ""
+    if x.child(data, "checkBox") is .Some(box) {
+        let mark = either(x, box, "checked", "default")
+        out.is_checked = if mark is .Some(m) { x.flag(m, "val") ?? true } else { false }
+    } else if x.child(data, "ddList") is .Some(list) {
+        out.choices = choices_of(x, list)
+        out.value = out.choices.get_cloned(chosen_entry(x, list)) ?? ""
+    } else if result_of(x, node) is .Some(result) { if result.text != EMPTY_FIELD { out.value = result.text.clone() } }
+    out
+}
+
+// Prompts.
+
+/// A stretch of a paragraph that is a prompt.
+@derive(Copy)
+struct Prompt {
+    part: Stretch,
+    /// The control that shows it. An old field has none.
+    control: Option<office_files.NodeId>,
+    kind: FieldKind,
+    /// Whether the control is around the paragraph and not in it.
+    is_around: bool,
+}
+
+/// The control around a node, up to `top`, that shows its prompt.
+priv fn prompting(x: office_files.Xml, node: office_files.NodeId, top: Option<office_files.NodeId>) -> Option<office_files.NodeId> {
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if at == top { return .None }
+        if x.is(above, "sdt") && is_showing_prompt(x, above) { return at }
+        // A text box in a prompt has text of its own.
+        if x.is(above, "txbxContent") { return .None }
+        at = x.parent(above)
+    }
+    .None
+}
+
+/// Whether the document is a form that is being filled in, also when nothing is being changed.
+fn Editor.is_form(e: Editor) -> bool { e.options.restrictions == .Respect && e.docx.formats.settings.protection.enforced() == .Some(.Forms) }
+
+fn Editor.prompts(e: Editor, at: doc_files.At, para: doc_files.Para) -> Vec<Prompt> {
+    let x = e.xml(at.tree)
+    if prompting(x, at.node, .None) is .Some(control) {
+        return [Prompt { part: Stretch { start: 0, end: para.text.len() }, control: .Some(control), kind: control_kind(x, control) ?? .Text, is_around: true }]
+    }
+    let out: Vec<Prompt> = []
+    for p in para.pieces {
+        if p.start >= p.end { continue }
+        let .Some(control) = prompting(x, p.run, .Some(at.node)) else { continue }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].control == .Some(control) {
+                out[last].part.end = p.end
+                continue
+            }
+        }
+        out.push(Prompt { part: Stretch { start: p.start, end: p.end }, control: .Some(control), kind: control_kind(x, control) ?? .Text, is_around: false })
+    }
+    if !e.is_form() || !para.text.contains(EMPTY_FIELD) { return out }
+    let fields = field_spans(x, at.node)
+    for span in fields.spans {
+        if !is_form_run(x, fields.runs[span.0]) { continue }
+        let part: Option<Stretch> = .None
+        for p in para.pieces {
+            if p.start >= p.end || !holds(span, place_in(fields.runs, p.run)) { continue }
+            part = .Some(Stretch { start: if part is .Some(old) { old.start } else { p.start }, end: p.end })
+        }
+        if part is .Some(found) { if para.text[found.start..found.end] == EMPTY_FIELD { out.push(Prompt { part: found, control: .None, kind: .Text, is_around: false }) } }
+    }
+    out
+}
+
+/// The prompt that text typed at an offset takes the place of.
+fn prompt_at(prompts: Vec<Prompt>, offset: u64) -> Option<Prompt> {
+    let found: Option<Prompt> = .None
+    for p in prompts {
+        if p.part.start <= offset && offset < p.part.end { return .Some(p) }
+        if p.part.end == offset || p.part.start == offset { found = .Some(p) }
+    }
+    found
+}
+
+/// What text that is typed at an offset takes the place of: a prompt that is there, or nothing, at the offset.
+pub fn Editor.typing_place(e: Editor, at: doc_files.At, offset: u64) -> Stretch {
+    if prompt_at(e.prompts(at, e.para(at)), offset) is .Some(p) {
+        // Beside a list, text goes beside it.
+        if p.kind != .Choice || p.is_around || p.part.start < offset && offset < p.part.end { return p.part }
+    }
+    Stretch { start: offset, end: offset }
+}
+
+/// Puts text in the place of a prompt.
+fn Editor.fill_prompt(mut e: Editor, at: doc_files.At, para: doc_files.Para, prompt: Prompt, runs: Vec<Run>) fails { Error } {
+    if prompt.control is .Some(control) {
+        if prompt.kind == .Choice {
+            let text = ""
+            for run in runs { text.push(run.text) }
+            e.choose(FieldPlace { tree: at.tree, node: control, kind: .Choice }, text)?
+            return
+        }
+        e.fill_control(at.tree, control, runs)?
+        return
+    }
+    let old: Vec<office_files.NodeId> = []
+    for p in para.pieces { if p.start >= prompt.part.start && p.end <= prompt.part.end && p.start < p.end && !old.contains(p.run) { old.push(p.run) } }
+    let base = old[0]
+    e.swap_runs(at, Swap { holder: at.node, old, after: .None, base: .Some(base), is_prompt: true }, runs)?
+}
+
+/// Takes away the prompt of a control around a paragraph, before blocks are put there. Gives where they go.
+fn Editor.clear_around(mut e: Editor, at: doc_files.At, offset: u64) -> u64 fails { Error } {
+    for prompt in e.prompts(at, e.para(at)) {
+        if !prompt.is_around { continue }
+        if prompt.control is .Some(control) { let _ = e.fill_control(at.tree, control, [])? }
+        return 0
+    }
+    offset
+}
+
+/// Makes text of a prompt, at the same offsets.
+fn Editor.settle_prompt(mut e: Editor, tree: u64, control: office_files.NodeId) fails { Error } {
+    let look = e.xml(tree).path(control, ["sdtPr", "rPr"])
+    let .Some(content) = e.xml(tree).child(control, "sdtContent") else { return }
+    for run in runs_of(e.xml(tree), content) {
+        e.docx.package.trees[tree].remove_all(run, ["rPr"])
+        if look is .Some(props) {
+            let copy = copy_tree(mut e.docx.package.trees[tree], props)?
+            e.docx.package.trees[tree].insert(run, 0, copy)
+        }
+    }
+    drop_flag(mut e.docx.package.trees[tree], control)
+}
+
+fn drop_flag(mut x: office_files.Xml, control: office_files.NodeId) { if x.child(control, "sdtPr") is .Some(props) { x.remove_all(props, ["showingPlcHdr"]) } }
+
+/// The innermost control or old form field that a stretch of the text is in.
+@derive(Copy)
+priv enum Holder { Nothing, Control(office_files.NodeId), Field(office_files.NodeId) }
+
+fn Editor.holder_of(e: Editor, at: doc_files.At, para: doc_files.Para, part: Stretch) -> Holder {
+    let x = e.xml(at.tree)
+    let common: Option<Vec<office_files.NodeId>> = .None
+    let runs: std.BTreeSet<u64> = std.BTreeSet.new()
+    for p in para.pieces {
+        if p.start >= p.end || p.start >= part.end || p.end <= part.start || !runs.insert(p.run.index()) { continue }
+        let around: Vec<office_files.NodeId> = []
+        for node in x.ancestors(p.run) { if x.is(node, "sdt") { if common is .Some(known) { if known.contains(node) { around.push(node) } } else { around.push(node) } } }
+        common = .Some(around)
+    }
+    if e.is_form() {
+        let fields = field_spans(x, at.node)
+        for span in fields.spans {
+            if !is_form_run(x, fields.runs[span.0]) { continue }
+            let has_all = !runs.is_empty()
+            for i in 0..fields.runs.len() { if runs.contains(fields.runs[i].index()) && !holds(span, .Some(i)) { has_all = false } }
+            if has_all { return .Field(fields.runs[span.0]) }
+        }
+    }
+    if common is .Some(list) { if !list.is_empty() { return .Control(list[0]) } }
+    .Nothing
+}
+
+/// Shows the prompt again when nothing is left in a control or field.
+fn Editor.show_if_empty(mut e: Editor, at: doc_files.At, holder: Holder) fails { Error } {
+    match holder {
+        .Nothing => {}
+        .Control(control) => {
+            let x = e.xml(at.tree)
+            if !x.is_attached(control) || is_showing_prompt(x, control) { return }
+            // Without a placeholder of its own it just stays empty.
+            if x.path(control, ["sdtPr", "placeholder"]) is .None { return }
+            let .Some(content) = x.child(control, "sdtContent") else { return }
+            if x.find_all(content, "p").len() > 1 || any_below(x, content, ["tbl", "sdt", "del", "moveFrom", "drawing", "pict", "object", "fldChar"]) || !content_text(x, content).is_empty() { return }
+            e.show_prompt(at.tree, control)?
+        }
+        .Field(run) => {
+            let x = e.xml(at.tree)
+            if !x.is_attached(run) { return }
+            let begin: Option<office_files.NodeId> = .None
+            for mark in x.all(run, "fldChar") { if is_text_field(x, mark) { begin = .Some(mark) } }
+            let .Some(mark) = begin else { return }
+            let .Some(result) = result_of(x, mark) else { return }
+            if !result.text.is_empty() { return }
+            let .Some(after) = nearest(x, result.separate, "r") else { return }
+            if nearest(x, after, "p") != .Some(at.node) { return }
+            // In front of it is what was in the field when it was tracked as deleted.
+            e.swap_runs(at, Swap { holder: x.parent(after) ?? at.node, old: [], after: .Some(after), base: .Some(run), is_prompt: true }, [Run { text: EMPTY_FIELD.clone() }])?
+        }
+    }
+}
+
+/// What a control shows as long as it is empty: what its author wrote for it, or else what Word has for its kind.
+fn Editor.prompt_text(e: Editor, tree: u64, control: office_files.NodeId) -> str {
+    let x = e.xml(tree)
+    if x.path(control, ["sdtPr", "placeholder"]) is .Some(holder) { if x.val(holder, "docPart") is .Some(name) { if e.building_block(name) is .Some(text) { return text } } }
+    match control_kind(x, control) {
+        .Some(.Choice) | .Some(.ChoiceOrText) => "Choose an item."
+        .Some(.Date) => "Click or tap to enter a date."
+        _ => "Click or tap here to enter text."
+    }
+}
+
+/// The text of a building block that the document has.
+priv fn Editor.building_block(e: Editor, name: str) -> Option<str> {
+    for r in e.docx.relations(e.docx.main) {
+        if !r.is("glossaryDocument") || r.path == "" { continue }
+        let part = "${r.path}"
+        let text = e.docx.package.text(part) catch { office_files.Error { .. } => return .None }
+        let parts = office_files.Xml.parse(move text, .Word) catch { office_files.Error { .. } => return .None }
+        for node in parts.find_all(parts.root(), "docPart") {
+            let .Some(own) = parts.path(node, ["docPartPr", "name"]) else { continue }
+            if !parts.attr_is(own, "val", name) { continue }
+            let .Some(body) = parts.child(node, "docPartBody") else { continue }
+            let shown = "${content_text(parts, body).replace("\u{fffc}", "").replace("\n", " ").trim()}"
+            return if shown.is_empty() { .None } else { .Some(shown) }
+        }
+    }
+    .None
+}
+
+/// Empties a control, which shows its prompt then.
+priv fn Editor.show_prompt(mut e: Editor, tree: u64, control: office_files.NodeId) fails { Error } {
+    let text = e.prompt_text(tree, control)
+    // Where styles are restricted, a new one could be one too many.
+    let has_style = e.docx.formats.styles.find("Placeholder Text", .Character) is .Some(_)
+    let is_strict = if e.rules() is .Some(rules) { rules.styles_only } else { false }
+    let style = if has_style || !is_strict { e.style_id("Placeholder Text", .Character)? } else { "" }
+    let was_tracking = e.track
+    // A prompt is no text of the document.
+    e.track = false
+    let done = try e.fill_control(tree, control, [Run { text }])
+    e.track = was_tracking
+    done?
+    let .Some(content) = e.xml(tree).child(control, "sdtContent") else { return }
+    for run in runs_of(e.xml(tree), content) {
+        if is_within(e.xml(tree), run, ["del", "moveFrom"]) { continue }
+        e.docx.package.trees[tree].remove_all(run, ["rPr"])
+        if !style.is_empty() { put_run_style(mut e.docx.package.trees[tree], run, style)? }
+    }
+    let props = e.docx.package.trees[tree].ensure_first(control, "sdtPr")
+    let flag = fragment(mut e.docx.package.trees[tree], "<w:showingPlcHdr/>")?
+    e.docx.package.trees[tree].insert_after_tags(props, flag, ["rPr", "alias", "tag", "id", "lock", "placeholder", "temporary"])
+}
+
+// Putting something in a field.
+
+/// Runs that others go in the place of.
+priv struct Swap {
+    /// The element that the new ones go in.
+    holder: office_files.NodeId,
+    old: Vec<office_files.NodeId>,
+    /// What is before them, when there are no old ones.
+    after: Option<office_files.NodeId>,
+    /// What the new ones look like.
+    base: Option<office_files.NodeId>,
+    /// Whether the old ones are a prompt, which nobody has to see again.
+    is_prompt: bool,
+}
+
+priv fn Editor.swap_runs(mut e: Editor, at: doc_files.At, swap: Swap, runs: Vec<Run>) fails { Error } {
+    let marker = e.docx.package.trees[at.tree].element("r")
+    put_after(mut e.docx.package.trees[at.tree], swap, marker)
+    e.insert_after_run(at, RunPlace { anchor: marker, base: Base { node: swap.base }, stays: true }, runs)?
+    e.docx.package.trees[at.tree].detach(marker)
+    for run in swap.old { if e.track && !swap.is_prompt { e.mark_deleted(at, run)? } else { take_out(mut e.docx.package.trees[at.tree], at.node, run) } }
+}
+
+priv fn put_after(mut x: office_files.Xml, swap: Swap, node: office_files.NodeId) {
+    if !swap.old.is_empty() {
+        let last = child_with(x, swap.holder, swap.old[swap.old.len() - 1])
+        x.insert_after(last, node)
+    } else if swap.after is .Some(before) { x.insert_after(before, node) }
+    else if x.child(swap.holder, "pPr") is .Some(props) { x.insert_after(props, node) }
+    else { x.insert(swap.holder, 0, node) }
+}
+
+/// Whether a control is in a paragraph, and not around some.
+priv fn is_inline(x: office_files.Xml, control: office_files.NodeId) -> bool {
+    let at = x.parent(control)
+    while at is .Some(node) {
+        if x.is(node, "p") { return true }
+        if is_among(x.tag(node), ["body", "tc", "tr", "tbl", "hdr", "ftr", "footnote", "endnote", "txbxContent", "comment"]) { return false }
+        at = x.parent(node)
+    }
+    false
+}
+
+/// Puts text in a control in place of all that is in it, and gives where that is.
+fn Editor.fill_control(mut e: Editor, tree: u64, control: office_files.NodeId, runs: Vec<Run>) -> doc_files.At fails { Error } {
+    let was_prompt = is_showing_prompt(e.xml(tree), control)
+    let content = e.docx.package.trees[tree].ensure_after(control, "sdtContent", ["sdtPr", "sdtEndPr"])
+    let at = doc_files.At { tree, node: content }
+    let holder = content
+    if is_inline(e.xml(tree), control) { at.node = nearest(e.xml(tree), control, "p") ?? content } else {
+        if e.xml(tree).find(content, "p") is .None {
+            let new = e.docx.package.trees[tree].element("p")
+            e.docx.package.trees[tree].append(content, new)
+            e.name_blocks(tree)
+        }
+        at.node = e.xml(tree).find(content, "p") ?? content
+        holder = at.node
+        let others: Vec<office_files.NodeId> = []
+        for node in e.xml(tree).elements(e.xml(tree).parent(at.node) ?? content) { if node != at.node && e.xml(tree).is(node, "p") { others.push(node) } }
+        if !others.is_empty() { e.delete_blocks(tree, others)? }
+    }
+    let old: Vec<office_files.NodeId> = []
+    for run in runs_of(e.xml(tree), holder) { if !is_within(e.xml(tree), run, ["del", "moveFrom"]) { old.push(run) } }
+    let own = e.xml(tree).path(control, ["sdtPr", "rPr"])
+    let base = if was_prompt || old.is_empty() { if own is .Some(_) { own } else { e.xml(tree).path(at.node, ["pPr", "rPr"]) } } else { Option.Some(old[0]) }
+    drop_flag(mut e.docx.package.trees[tree], control)
+    e.swap_runs(at, Swap { holder, old, after: .None, base, is_prompt: was_prompt }, runs)?
+    at
+}
+
+fn Editor.run_fill_in(mut e: Editor, o: FillInOp) -> Outcome fails { Error } {
+    let places = e.field_places()
+    let place = e.find_field(places, o.field)?
+    let field = e.describe_field(place)
+    let name = if field.name.is_empty() { o.field.clone() } else { field.name.clone() }
+    match place.kind {
+        .Checkbox => {
+            let on = match o.value {
+                .Checked(on) => on
+                .Text(text) => checked_word(text)?
+            }
+            if e.xml(place.tree).is(place.node, "sdt") { e.tick_control(place, on)? } else { e.tick_field(place, on)? }
+            Outcome { summary: "${if on { "ticked" } else { "cleared" }} \"$name\"", blocks: [field.block] }
+        }
+        _ => {
+            let FieldValue.Text(text) = o.value else { fail error("\"$name\" is not a checkbox. Pass its text as \"value\".") }
+            if place.kind == .Choice { e.choose(place, text)? }
+            else if e.xml(place.tree).is(place.node, "sdt") { e.fill_text_control(place, text)? }
+            else { e.fill_text_field(place, text)? }
+            Outcome { summary: "${if text.is_empty() { "emptied" } else { "filled in" }} \"$name\"", blocks: [field.block] }
+        }
+    }
+}
+
+priv fn checked_word(raw: str) -> bool fails { Error } {
+    let word = std.text.lower("${raw.trim()}")
+    if is_among(word, ["true", "yes", "on", "x", "1", "checked"]) { return true }
+    if is_among(word, ["false", "no", "off", "", "0", "unchecked"]) { return false }
+    fail error("\"$raw\" doesn't say whether to tick the checkbox. Pass true or false.")
+}
+
+/// Finds a field by its id or its name.
+priv fn Editor.find_field(e: Editor, places: Vec<FieldPlace>, raw: str) -> FieldPlace fails { Error } {
+    if places.is_empty() { fail error("The document has no form fields or content controls to fill in.") }
+    let name = "${raw.trim()}"
+    if name.starts_with("#") {
+        let number: Option<u64> = try std.num.parse_u64(name[1..])
+        let i = number ?? 0
+        if i > 0 && i <= places.len() { return places[i - 1] }
+        fail error("There is no field \"$raw\". The document has ${count_word(places.len(), "field")}, from #1 on.")
+    }
+    for how in [NameMatch.Exact, .Loose] {
+        let found: Vec<u64> = []
+        for i in 0..places.len() { if e.has_name(places[i], name, how) { found.push(i) } }
+        if found.len() == 1 { return places[found[0]] }
+        if found.len() > 1 {
+            let ids: Vec<str> = []
+            for i in found { if ids.len() < 10 { ids.push("#${i + 1}") } }
+            fail error("${found.len()} fields have the name \"$raw\". Say which one: ${std.text.join(ids, ", ")}.")
+        }
+    }
+    fail error("There is no field with the name \"$raw\". Read the document for the names and ids of its fields.")
+}
+
+@derive(Copy, Eq)
+priv enum NameMatch { Exact, Loose }
+
+priv fn Editor.has_name(e: Editor, place: FieldPlace, name: str, how: NameMatch) -> bool {
+    let x = e.xml(place.tree)
+    let names: Vec<str> = []
+    let holder = if x.is(place.node, "sdt") { x.child(place.node, "sdtPr") } else { x.child(place.node, "ffData") }
+    if holder is .Some(props) { for tag in ["alias", "tag", "name"] { if x.val(props, tag) is .Some(own) { names.push(own) } } }
+    for own in names { if own == name || how == .Loose && std.text.lower("${own.trim()}") == std.text.lower(name) { return true } }
+    false
+}
+
+/// Ticks or clears a content control.
+priv fn Editor.tick_control(mut e: Editor, place: FieldPlace, on: bool) fails { Error } {
+    let tree = place.tree
+    let .Some(box) = checkbox_of(e.xml(tree), place.node) else { return }
+    let old = either(e.xml(tree), box, "w14:checked", "checked")
+    if old is .Some(mark) { e.docx.package.trees[tree].set_attr(mark, "w14:val", if on { "1" } else { "0" }) } else {
+        let mark = e.docx.package.trees[tree].element("w14:checked")
+        e.docx.package.trees[tree].set_attr(mark, "w14:val", if on { "1" } else { "0" })
+        e.docx.package.trees[tree].insert(box, 0, mark)
+    }
+    let glyph = glyph_of(e.xml(tree), box, on)
+    let at = e.fill_control(tree, place.node, [Run { text: "x" }])?
+    // The letter stands for the box, which can need a font of its own.
+    let .Some(content) = e.xml(tree).child(place.node, "sdtContent") else { return }
+    for run in runs_of(e.xml(tree), content) {
+        if is_within(e.xml(tree), run, ["del", "moveFrom"]) { continue }
+        put_glyph(mut e.docx.package.trees[tree], run, glyph)?
+    }
+    let _ = at
+}
+
+priv fn is_symbol_font(font: str) -> bool {
+    let name = std.text.lower(font)
+    name == "symbol" || name == "marlett" || name.starts_with("wingdings") || name.starts_with("webdings")
+}
+
+priv fn put_glyph(mut x: office_files.Xml, run: office_files.NodeId, glyph: Glyph) fails { Error } {
+    let font = office_files.escape_attribute(glyph.font, .Word)
+    for node in x.elements(run) { if !x.is(node, "rPr") { x.detach(node) } }
+    if is_symbol_font(glyph.font) {
+        let code = if glyph.code < 0x100 { glyph.code + 0xF000 } else { glyph.code }
+        let node = fragment(mut x, "<w:sym w:font=\"$font\" w:char=\"${hex_word(code)}\"/>")?
+        x.append(run, node)
+        return
+    }
+    let node = fragment(mut x, "<w:t>${office_files.escape(std.text.from_scalar(glyph.code), .Word)}</w:t>")?
+    x.append(run, node)
+    if glyph.font.is_empty() { return }
+    let props = x.ensure_first(run, "rPr")
+    put_item(mut x, props, "<w:rFonts w:ascii=\"$font\" w:eastAsia=\"$font\" w:hAnsi=\"$font\" w:hint=\"eastAsia\"/>", RUN_ORDER)?
+}
+
+priv fn hex_word(code: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let shift: u32 = if code > 0xFFFF { 20 } else { 12 }
+    while true {
+        let digit = ((code >> shift) & 15).to_u64()
+        out.push(digits[digit..digit + 1])
+        if shift == 0 { return out }
+        shift -= 4
+    }
+    out
+}
+
+/// The settings of an old field, when it can be filled in.
+priv fn Editor.field_data(e: Editor, place: FieldPlace) -> office_files.NodeId fails { Error } {
+    let x = e.xml(place.tree)
+    let .Some(data) = x.child(place.node, "ffData") else { fail error("This is not a form field.") }
+    if e.options.restrictions == .Override { return data }
+    if !is_enabled(x, data) { fail e.refusal("The author turned this form field off.") }
+    if is_worked_out(x, data) { fail error("Word works out what this form field shows, so it can't be filled in.") }
+    data
+}
+
+priv fn Editor.tick_field(mut e: Editor, place: FieldPlace, on: bool) fails { Error } {
+    let tree = place.tree
+    let data = e.field_data(place)?
+    let .Some(box) = e.xml(tree).child(data, "checkBox") else { return }
+    e.docx.package.trees[tree].remove_all(box, ["checked"])
+    let mark = fragment(mut e.docx.package.trees[tree], "<w:checked w:val=\"${if on { "1" } else { "0" }}\"/>")?
+    e.docx.package.trees[tree].append(box, mark)
+}
+
+/// The place of a choice in a list, by what it shows or by its value.
+priv fn find_choice(x: office_files.Xml, list: office_files.NodeId, wanted: str) -> Option<u64> {
+    let shown = choices_of(x, list)
+    for i in 0..shown.len() { if shown[i] == wanted { return .Some(i) } }
+    let items = x.all(list, "listItem")
+    for i in 0..items.len() { if x.attr_is(items[i], "value", wanted) { return .Some(i) } }
+    let word = std.text.lower("${wanted.trim()}")
+    for i in 0..shown.len() { if std.text.lower("${shown[i].trim()}") == word { return .Some(i) } }
+    .None
+}
+
+priv fn no_choice(wanted: str, choices: Vec<str>) -> Error {
+    let names: Vec<str> = []
+    for choice in choices { if !choice.is_empty() && names.len() < 20 { names.push("\"$choice\"") } }
+    let more = if choices.len() > names.len() && names.len() == 20 { ", and more" } else { "" }
+    Error { message: "\"$wanted\" is not one of the choices. ${if names.is_empty() { "There are none." } else { "They are ${std.text.join(names, ", ")}$more." }}" }
+}
+
+/// Chooses from a list.
+priv fn Editor.choose(mut e: Editor, place: FieldPlace, wanted: str) fails { Error } {
+    let tree = place.tree
+    if e.xml(tree).is(place.node, "sdt") {
+        if wanted.is_empty() {
+            e.empty_control(place)?
+            return
+        }
+        let .Some(list) = choice_list(e.xml(tree), place.node) else { return }
+        let choices = choices_of(e.xml(tree), list)
+        let .Some(i) = find_choice(e.xml(tree), list, wanted) else { fail no_choice(wanted, choices) }
+        let _ = e.fill_control(tree, place.node, [Run { text: choices[i].clone() }])?
+        e.note_last_value(tree, list, i)
+        return
+    }
+    let data = e.field_data(place)?
+    let .Some(list) = e.xml(tree).child(data, "ddList") else { return }
+    let .Some(i) = find_choice(e.xml(tree), list, wanted) else { fail no_choice(wanted, choices_of(e.xml(tree), list)) }
+    e.docx.package.trees[tree].remove_all(list, ["result"])
+    let mark = fragment(mut e.docx.package.trees[tree], "<w:result w:val=\"$i\"/>")?
+    e.docx.package.trees[tree].insert(list, 0, mark)
+}
+
+/// Lists note the value that was chosen last.
+priv fn Editor.note_last_value(mut e: Editor, tree: u64, list: office_files.NodeId, i: u64) {
+    let items = e.xml(tree).all(list, "listItem")
+    if items.get_cloned(i) is .Some(item) { if e.xml(tree).attr(item, "value") is .Some(value) { e.docx.package.trees[tree].set_attr(list, "w:lastValue", value) } }
+}
+
+priv fn Editor.empty_control(mut e: Editor, place: FieldPlace) fails { Error } {
+    if is_showing_prompt(e.xml(place.tree), place.node) { return }
+    if e.track {
+        let _ = e.fill_control(place.tree, place.node, [])?
+        return
+    }
+    e.show_prompt(place.tree, place.node)?
+}
+
+priv fn Editor.fill_text_control(mut e: Editor, place: FieldPlace, wanted: str) fails { Error } {
+    let tree = place.tree
+    if wanted.is_empty() {
+        e.empty_control(place)?
+        return
+    }
+    let text = wanted.clone()
+    let props = e.xml(tree).child(place.node, "sdtPr")
+    if props is .Some(p) {
+        if e.xml(tree).child(p, "date") is .Some(date) {
+            e.docx.package.trees[tree].remove_attr(date, "fullDate")
+            if Day.read(wanted) is .Some(day) {
+                e.docx.package.trees[tree].set_attr(date, "w:fullDate", "${day.text()}T00:00:00Z")
+                if day.in_format(e.xml(tree).val(date, "dateFormat") ?? "", e.xml(tree).val(date, "lid") ?? "en-US") is .Some(shown) { text = shown }
+            }
+        }
+        if e.xml(tree).child(p, "text") is .Some(plain) { if text.contains("\n") && e.xml(tree).flag(plain, "multiLine") != .Some(true) { fail error("This content control only takes one line of text.") } }
+        if e.xml(tree).child(p, "comboBox") is .Some(list) { if find_choice(e.xml(tree), list, wanted) is .Some(i) {
+            text = choices_of(e.xml(tree), list)[i].clone()
+            e.note_last_value(tree, list, i)
+        } }
+        if e.xml(tree).child(p, "dataBinding") is .Some(_) { let _ = e.notes.insert("A content control that was filled in is linked to data in the document, which was not changed. Word can show the old value again.") }
+    }
+    let _ = e.fill_control(tree, place.node, [Run { text }])?
+}
+
+priv fn Editor.fill_text_field(mut e: Editor, place: FieldPlace, wanted: str) fails { Error } {
+    let tree = place.tree
+    let data = e.field_data(place)?
+    let text = wanted.clone()
+    if e.xml(tree).child(data, "textInput") is .Some(input) {
+        let kind = e.xml(tree).val(input, "type") ?? "regular"
+        if kind == "number" && !text.is_empty() {
+            let number: Option<f64> = try std.num.parse_f64("${text.replace(",", "").replace(" ", "").trim()}")
+            if number is .None { fail error("This form field only takes a number.") }
+        }
+        text = in_case(text, e.xml(tree).val(input, "format") ?? "")
+        if e.xml(tree).child(input, "maxLength") is .Some(limit) {
+            let most = e.xml(tree).whole(limit, "val") ?? 0
+            if most > 0 && chars_in(text) > most { fail error("Only ${count_word(most, "character")} fit in this form field.") }
+        }
+    }
+    let broken = "This form field isn't complete, so it can't be filled in."
+    let x = e.xml(tree)
+    let .Some(result) = result_of(x, place.node) else { fail error(broken) }
+    let .Some(start) = nearest(x, result.separate, "r") else { fail error(broken) }
+    let .Some(end) = nearest(x, result.end, "r") else { fail error(broken) }
+    let .Some(para) = nearest(x, start, "p") else { fail error(broken) }
+    if nearest(x, end, "p") != .Some(para) || start == end { fail error("The text of this form field has several paragraphs. Change it with set_text and delete.") }
+    let old: Vec<office_files.NodeId> = []
+    let is_result = false
+    for run in runs_of(x, para) {
+        if run == end { break }
+        if is_result && !is_within(x, run, ["del", "moveFrom"]) { old.push(run) }
+        if run == start { is_result = true }
+    }
+    let was_prompt = result.text == EMPTY_FIELD && !e.track
+    let base = if old.is_empty() { start } else { old[0] }
+    if text.is_empty() { text = EMPTY_FIELD.clone() }
+    e.swap_runs(doc_files.At { tree, node: para }, Swap { holder: x.parent(start) ?? para, old, after: .Some(start), base: .Some(base), is_prompt: was_prompt }, [Run { text }])?
+}
+
+/// Text in the letters that a form field asks for.
+priv fn in_case(text: str, format: str) -> str {
+    let how = std.text.lower("${format.trim()}")
+    if how == "uppercase" { return std.text.upper(text) }
+    if how == "lowercase" { return std.text.lower(text) }
+    if how != "first capital" && how != "title case" { return text.clone() }
+    let out = ""
+    let is_first = true
+    for c in text.chars() {
+        let letter = std.text.from_scalar(c)
+        out.push(if is_first { std.text.upper(letter) } else { letter })
+        is_first = how == "title case" && letter == " "
+    }
+    out
+}
+
+// Dates.
+
+@derive(Copy, Eq)
+struct Day { year: u64, month: u64, day: u64 }
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// Reads a date such as 2026-01-31.
+fn Day.read(raw: str) -> Option<Day> {
+    let parts = "${raw.trim()}".split("-")
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 { return .None }
+    let year: Option<u64> = try std.num.parse_u64(parts[0])
+    let month: Option<u64> = try std.num.parse_u64(parts[1])
+    let day: Option<u64> = try std.num.parse_u64(parts[2])
+    let out = Day { year: year?, month: month?, day: day? }
+    if out.month < 1 || out.month > 12 || out.day < 1 || out.day > out.days_in_month() { return .None }
+    .Some(out)
+}
+
+priv fn Day.days_in_month(d: Day) -> u64 {
+    if d.month == 2 { return if d.year % 4 == 0 && (d.year % 100 != 0 || d.year % 400 == 0) { 29 } else { 28 } }
+    if d.month == 4 || d.month == 6 || d.month == 9 || d.month == 11 { 30 } else { 31 }
+}
+
+priv fn Day.text(d: Day) -> str { "${padded(d.year, 4)}-${padded(d.month, 2)}-${padded(d.day, 2)}" }
+
+priv fn padded(n: u64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+/// 0 for a Sunday.
+priv fn Day.weekday(d: Day) -> u64 {
+    let shifts: [u64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let year = if d.month < 3 { d.year + 399 } else { d.year + 400 }
+    (year + year / 4 - year / 100 + year / 400 + shifts[d.month - 1] + d.day) % 7
+}
+
+/// The date in the way that a control asks for. None when that needs names in another language than English.
+fn Day.in_format(d: Day, format: str, language: str) -> Option<str> {
+    if format.is_empty() { return .None }
+    let has_names = std.text.lower(language).starts_with("en")
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let c = format.byte(i)
+        if c == '\'' {
+            let end = format.find_from("'", i + 1) catch { NotFound { .. } => format.len() }
+            out.push(format[i + 1..end])
+            i = std.num.min(end + 1, format.len())
+            continue
+        }
+        if c >= 128 {
+            let wide = std.text.scalar_len(c)
+            out.push(format[i..i + wide])
+            i += wide
+            continue
+        }
+        let count: u64 = 1
+        while i + count < format.len() { if format.byte(i + count) == c { count += 1 } else { break } }
+        if c == 'd' || c == 'M' || c == 'y' {
+            if count > 2 && c != 'y' && !has_names { return .None }
+            let name = if c == 'M' { MONTHS[d.month - 1] } else { WEEKDAYS[d.weekday()] }
+            let number = if c == 'M' { d.month } else { d.day }
+            if c == 'y' { out.push(if count <= 2 { padded(d.year % 100, 2) } else { padded(d.year, 4) }) }
+            else if count == 1 { out.push("$number") }
+            else if count == 2 { out.push(padded(number, 2)) }
+            else if count == 3 { out.push(name[..3]) }
+            else { out.push(name) }
+        } else if is_among("${format[i..i + 1]}", ["h", "H", "m", "s", "a", "A"]) { return .None } else { out.push(format[i..i + count]) }
+        i += count
+    }
+    .Some(out)
+}

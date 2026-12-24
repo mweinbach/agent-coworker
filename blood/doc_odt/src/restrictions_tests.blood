@@ -119,3 +119,13 @@ test "files that can't be read have no restrictions" {
     parts.insert("settings.xml", "<a><b")
     assert restrictions(zipped(parts, b"")).protection == doc_files.Protection {}
 }
+
+test "the password of a protected section is said to be gone" {
+    let note = "The password of protected sections can't be taken over, so anybody can take off their protection in the new document."
+    let section = protected_section("<text:p>a</text:p>")
+    let with_key = section.replace("text:name", "text:protection-key=\"q83v\" text:name")
+    assert read(zipped(parts_of("", with_key, ""), b""))?.notes == [note.clone()]
+    assert read(zipped(parts_of("", protected_section(with_key), ""), b""))?.notes == [note.clone()]
+    assert read(zipped(parts_of("", section, ""), b""))?.notes.is_empty()
+    assert read(zipped(parts_of("", section.replace("text:name", "text:protection-key=\"\" text:name"), ""), b""))?.notes.is_empty()
+}

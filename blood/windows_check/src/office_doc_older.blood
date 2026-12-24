@@ -6,6 +6,8 @@ fn check_doc_older() {
 }
 
 priv fn check_older_document(bytes: [u8]) fails { doc_files.Error } {
+    if doc_older.is_word_xml(bytes) { let _ = (doc_older.read_word_xml(bytes)?.notes.len(), doc_older.word_xml_text(bytes)?) }
+    if doc_older.is_flat_package(bytes) { let _ = (doc_older.read_flat_package(bytes)?.len(), doc_older.flat_package_text(bytes)?) }
     if !doc_older.is_doc(bytes) { return }
     let made = doc_older.read(bytes)?
     let _ = (doc_older.equation_of(bytes), doc_older.ruby_of("", doc_files.wml.Chars {}, false), doc_older.restrictions(bytes)?.notes.len())

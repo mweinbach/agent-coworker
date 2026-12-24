@@ -1,0 +1,168 @@
+namespace doc_older
+
+priv const WORD_2003: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><?mso-application progid="Word.Document"?><w:wordDocument xmlns:w="http://schemas.microsoft.com/office/word/2003/wordml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w10="urn:schemas-microsoft-com:office:word" xmlns:aml="http://schemas.microsoft.com/aml/2001/core" xmlns:wx="http://schemas.microsoft.com/office/word/2003/auxHint" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:st1="urn:schemas-microsoft-com:office:smarttags">"#
+/// A PNG of one pixel.
+priv const DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn xml_bytes(inside: str) -> Vec<u8> { std.bytes.of_str("$WORD_2003$inside</w:wordDocument>") }
+
+priv fn opened_xml(inside: str) -> office_files.Package fails { office_files.Error, doc_files.Error } {
+    office_files.Package.open(read_word_xml(xml_bytes(inside))?.bytes.clone(), .Word)?
+}
+
+priv fn part_of(p: office_files.Package, name: str) -> str { if (try p.text(name)) is .Ok(text) { text } else { "" } }
+
+/// The body of a document with this body.
+priv fn body_after(body: str) -> str fails { office_files.Error, doc_files.Error } {
+    let text = part_of(opened_xml("<w:body>$body</w:body>")?, "word/document.xml")
+    let start = (text.find("<w:body>") catch { NotFound { .. } => return text }) + 8
+    "${text[start..text.len() - 22]}"
+}
+
+test "documents of Word 2003 as XML are told apart from other files" {
+    assert is_word_xml(xml_bytes("<w:body/>"))
+    assert is_word_xml(std.bytes.of_str("\u{feff}\n<!-- a > b --><x:wordDocument xmlns:x='http://schemas.microsoft.com/office/word/2003/wordml'/>"))
+    for other in ["", "<", "<?xml", "<!--", "<w:wordDocument>", "text <w:wordDocument xmlns:w='http://schemas.microsoft.com/office/word/2003/wordml'>", "<html/>", "<a xmlns='http://schemas.microsoft.com/office/word/2003/wordml'/>"] {
+        assert !is_word_xml(std.bytes.of_str(other)) && !is_flat_package(std.bytes.of_str(other)) && !is_workbook_xml(std.bytes.of_str(other))
+    }
+    assert is_workbook_xml(std.bytes.of_str("<?xml version='1.0'?>\n<?mso-application progid='Excel.Sheet'?>\n<Workbook xmlns='urn:schemas-microsoft-com:office:spreadsheet'/>"))
+}
+
+test "names and values of the old format become those of a docx" {
+    let old = r#"<wx:sect><w:p><w:pPr><w:pStyle w:val="my-Style"/><w:listPr><w:ilvl w:val="1"/><w:ilfo w:val="3"/><wx:t wx:val="1."/></w:listPr><w:supressLineNumbers/><w:pBdr><w:top w:val="thick-thin-small-gap" w:sz="4" wx:bdrwidth="10" w:space="1" w:color="auto"/></w:pBdr><w:shd w:val="pct-10" w:color="auto" w:fill="FF0000"/><w:tabs><w:tab w:val="list" w:pos="720"/><w:tab w:val="right" w:leader="middle-dot" w:pos="900"/></w:tabs><w:spacing w:before-autospacing="on" w:line="240" w:line-rule="at-least"/><w:ind w:left="720" w:first-line="-720" w:left-chars="100"/><w:jc w:val="medium-kashida"/></w:pPr><st1:place w:st="on"><w:r><w:rPr><w:rFonts w:ascii="Arial" w:fareast="SimSun" w:h-ansi="Arial" w:hint="fareast"/><wx:font wx:val="Arial"/><w:b-cs/><w:highlight w:val="dark-blue"/><w:u w:val="dash-long-heavy"/><w:lang w:val="EN-US" w:fareast="ZH-CN"/></w:rPr><w:t>a &lt; b</w:t></w:r></st1:place></w:p></wx:sect>"#
+    let new = r#"<w:p><w:pPr><w:pStyle w:val="my-Style"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="3"/></w:numPr><w:suppressLineNumbers/><w:pBdr><w:top w:val="thickThinSmallGap" w:sz="4" w:space="1" w:color="auto"/></w:pBdr><w:shd w:val="pct10" w:color="auto" w:fill="FF0000"/><w:tabs><w:tab w:val="num" w:pos="720"/><w:tab w:val="right" w:leader="middleDot" w:pos="900"/></w:tabs><w:spacing w:beforeAutospacing="on" w:line="240" w:lineRule="atLeast"/><w:ind w:left="720" w:firstLine="-720" w:leftChars="100"/><w:jc w:val="mediumKashida"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:eastAsia="SimSun" w:hAnsi="Arial" w:hint="eastAsia"/><w:bCs/><w:highlight w:val="darkBlue"/><w:u w:val="dashLongHeavy"/><w:lang w:val="EN-US" w:eastAsia="ZH-CN"/></w:rPr><w:t xml:space="preserve">a &lt; b</w:t></w:r></w:p>"#
+    assert body_after(old)? == new
+}
+
+test "properties get the order of a docx" {
+    assert body_after(r#"<w:p><w:pPr><w:jc w:val="center"/><w:keepNext/></w:pPr><w:r><w:rPr><w:sz w:val="20"/><w:b/><w:rFonts w:ascii="A"/></w:rPr></w:r></w:p>"#)? == r#"<w:p><w:pPr><w:keepNext/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="A"/><w:b/><w:sz w:val="20"/></w:rPr></w:r></w:p>"#
+}
+
+test "tables of Word 2003 keep joined cells, heights and directions" {
+    let old = r#"<w:tbl><w:tblPr><w:tblpPr w:leftFromText="180" w:vertAnchor="text" w:horzAnchor="page"/><w:tblRtl/><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="Fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:h-rule="exact" w:val="300"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/><w:vmerge w:val="restart"/><w:tcBorders><w:tl2br w:val="dot-dash" w:sz="4"/></w:tcBorders><w:textFlow w:val="bt-lr"/><w:vAlign w:val="center"/></w:tcPr></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vmerge/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>"#
+    let new = r#"<w:tbl><w:tblPr><w:tblpPr w:leftFromText="180" w:vertAnchor="text" w:horzAnchor="page"/><w:bidiVisual/><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:hRule="exact" w:val="300"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/><w:vMerge w:val="restart"/><w:tcBorders><w:tl2br w:val="dotDash" w:sz="4"/></w:tcBorders><w:textDirection w:val="btLr"/><w:vAlign w:val="center"/></w:tcPr><w:p/></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p></w:p></w:tc></w:tr></w:tbl>"#
+    assert body_after(old)? == new
+}
+
+test "tracked changes, bookmarks and comments of Word 2003 stay" {
+    let old = r#"<w:p><w:pPr><w:rPr><aml:annotation aml:id="0" w:type="Word.Insertion" aml:author="Ann" aml:createdate="2004-01-02T03:04:00Z"/></w:rPr></w:pPr><aml:annotation aml:id="1" w:type="Word.Bookmark.Start" w:name="here"/><w:r><w:t>a</w:t></w:r><aml:annotation aml:id="1" w:type="Word.Bookmark.End"/><aml:annotation aml:id="2" w:type="Word.Deletion" aml:author="Ann" aml:createdate="2004-01-02T03:04:00Z"><aml:content><w:r><w:delText>gone</w:delText></w:r></aml:content></aml:annotation><w:r><w:rPr><w:b/><aml:annotation aml:id="3" w:type="Word.Formatting" aml:author="Bo" aml:createdate="2004-01-02T03:04:00Z"><aml:content><w:rPr><w:i/></w:rPr></aml:content></aml:annotation></w:rPr><w:t>b</w:t></w:r><aml:annotation aml:id="9" w:type="Word.Comment.Start"/><w:r><w:t>c</w:t></w:r><aml:annotation aml:id="9" w:type="Word.Comment.End"/><w:r><aml:annotation aml:id="9" aml:author="Bo" aml:createdate="2004-01-02T03:04:00Z" w:type="Word.Comment" w:initials="B"><aml:content><w:p><w:r><w:t>Why?</w:t></w:r></w:p></aml:content></aml:annotation></w:r></w:p>"#
+    let p = opened_xml("<w:body>$old</w:body>")?
+    let text = part_of(p, "word/document.xml")
+    for wanted in [
+        r#"<w:pPr><w:rPr><w:ins w:id="2" w:author="Ann" w:date="2004-01-02T03:04:00Z"/></w:rPr></w:pPr><w:bookmarkStart w:id="0" w:name="here"/>"#, r#"<w:bookmarkEnd w:id="0"/>"#,
+        r#"<w:del w:id="3" w:author="Ann" w:date="2004-01-02T03:04:00Z"><w:r><w:delText xml:space="preserve">gone</w:delText></w:r></w:del>"#,
+        r#"<w:rPr><w:b/><w:rPrChange w:id="4" w:author="Bo" w:date="2004-01-02T03:04:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#,
+        r#"<w:commentRangeStart w:id="1"/>"#, r#"<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r>"#,
+    ] { assert text.contains(wanted) }
+    assert part_of(p, "word/comments.xml").contains(r#"<w:comment w:id="1" w:author="Bo" w:date="2004-01-02T03:04:00Z" w:initials="B"><w:p><w:r><w:t xml:space="preserve">Why?</w:t></w:r></w:p></w:comment>"#)
+}
+
+test "a change around paragraphs goes around each run in them" {
+    let old = r#"<aml:annotation w:type="Word.Deletion" aml:author="A"><aml:content><w:p><w:r><w:t>x</w:t></w:r><w:hlink w:dest="https://example.com/?a=1&amp;b=2" w:bookmark="p"><w:r><w:t>y</w:t></w:r></w:hlink></w:p></aml:content></aml:annotation>"#
+    assert body_after(old)? == r#"<w:p><w:del w:id="2" w:author="A"><w:r><w:delText xml:space="preserve">x</w:delText></w:r></w:del><w:hyperlink r:id="rId1" w:anchor="p"><w:del w:id="3" w:author="A"><w:r><w:delText xml:space="preserve">y</w:delText></w:r></w:del></w:hyperlink></w:p>"#
+}
+
+test "notes, headers, pictures, lists, styles and settings go to their parts" {
+    let picture = "<w:r><w:pict><w:binData w:name=\"wordml://1.png\">${DOT[..40]}\r\n${DOT[40..]}</w:binData><v:shape id=\"a\" style=\"width:10pt;height:10pt\"><v:imagedata src=\"wordml://1.png\" o:title=\"dot\"/></v:shape></w:pict></w:r>"
+    let old = """
+        <o:DocumentProperties><o:Title>My &amp; title</o:Title><o:Author>Ann</o:Author><o:Created>2004-01-02T03:04:00Z</o:Created><o:Pages>3</o:Pages></o:DocumentProperties>
+        <w:fonts><w:defaultFonts w:ascii="Georgia" w:fareast="Georgia" w:h-ansi="Georgia" w:cs="Georgia"/><w:font w:name="Georgia"/></w:fonts>
+        <w:lists><w:listDef w:listDefId="0"><w:lsid w:val="0A"/><w:plt w:val="HybridMultilevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:nfc w:val="2"/><w:suff w:val="Space"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl></w:listDef><w:list w:ilfo="1"><w:ilst w:val="0"/></w:list></w:lists>
+        <w:styles><w:versionOfBuiltInStylenames w:val="4"/><w:style w:type="paragraph" w:default="on" w:styleId="a-b"><w:name w:val="heading-ish one"/><wx:uiName wx:val="x"/><w:pPr><w:jc w:val="right"/></w:pPr></w:style><w:style w:type="list" w:styleId="l"><w:name w:val="l"/></w:style></w:styles>
+        <w:docPr><w:view w:val="print"/><w:zoom w:percent="100"/><w:documentProtection w:edit="tracked-changes" w:enforcement="on" w:unprotectPassword="83AF42D9"/><w:defaultTabStop w:val="360"/><w:evenAndOddHeaders/><w:characterSpacingControl w:val="DontCompress"/><w:footnotePr><w:footnote w:type="separator"><w:p/></w:footnote></w:footnotePr></w:docPr>
+        <w:body><w:p><w:r><w:t>a</w:t></w:r><w:r><w:footnote><w:p><w:r><w:footnoteRef/><w:t>Foot</w:t></w:r></w:p></w:footnote></w:r><w:r><w:footnote w:suppressRef="on"><w:p/></w:footnote><w:t>*</w:t></w:r><w:r><w:endnote><w:p>$picture</w:p></w:endnote></w:r>$picture</w:p>
+        <w:sectPr><w:hdr w:type="odd"><w:p>$picture</w:p></w:hdr><w:ftr w:type="even"><w:p/></w:ftr><w:pgSz w:w="100" w:h="200" w:orient="landscape"/><w:pgNumType w:fmt="lower-roman" w:start="2"/></w:sectPr></w:body>
+        """
+    let made = read_word_xml(xml_bytes(old))?
+    assert made.notes == []
+    let p = office_files.Package.open(made.bytes.clone(), .Word)?
+    let text = part_of(p, "word/document.xml")
+    for wanted in [r#"<w:footnoteReference w:id="1"/>"#, r#"<w:footnoteReference w:customMarkFollows="1" w:id="2"/>"#, r#"<w:endnoteReference w:id="1"/>"#, r#"<w:sectPr><w:headerReference w:type="default" r:id="#, r#"<w:footerReference w:type="even" r:id="#, r#"<w:pgSz w:w="100" w:h="200" w:orient="landscape"/><w:pgNumType w:fmt="lowerRoman" w:start="2"/></w:sectPr>"#, r#"<v:imagedata r:id="#] {
+        assert text.contains(wanted)
+    }
+    assert !text.contains("binData")
+    assert part_of(p, "word/footnotes.xml").contains(r#"<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/><w:t xml:space="preserve">Foot</w:t></w:r></w:p></w:footnote>"#)
+    assert part_of(p, "word/endnotes.xml").contains("<v:imagedata r:id=")
+    for owner in ["document", "header1", "endnotes"] { assert part_of(p, "word/_rels/$owner.xml.rels").contains("media/image1.png") }
+    assert p.read("word/media/image1.png")?.len() > 0
+    assert part_of(p, "word/numbering.xml").contains(r#"<w:abstractNum w:abstractNumId="0"><w:nsid w:val="0A"/><w:multiLevelType w:val="hybridMultilevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="lowerRoman"/><w:suff w:val="space"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#)
+    let styles = part_of(p, "word/styles.xml")
+    assert styles.contains(r#"<w:rFonts w:ascii="Georgia" w:eastAsia="Georgia" w:hAnsi="Georgia" w:cs="Georgia"/>"#)
+    assert styles.contains(r#"<w:style w:type="paragraph" w:default="on" w:styleId="a-b"><w:name w:val="heading-ish one"/><w:pPr><w:jc w:val="right"/></w:pPr></w:style><w:style w:type="numbering""#)
+    let settings = part_of(p, "word/settings.xml")
+    assert settings.contains(r#"<w:defaultTabStop w:val="360"/><w:evenAndOddHeaders/><w:characterSpacingControl w:val="doNotCompress"/>"#) && !settings.contains("w:footnote ")
+    assert settings.contains(r#"w:edit="trackedChanges""#)
+    let core = part_of(p, "docProps/core.xml")
+    assert core.contains("<dc:title>My &amp; title</dc:title><dc:creator>Ann</dc:creator>") && !core.contains("Pages")
+    let docx = doc_files.Docx.open(made.bytes)?
+    assert docx.formats.settings.protection.enforced() == .Some(.TrackedChanges)
+}
+
+test "what doesn't come over is said" {
+    let object = "<w:p><w:r><w:object><v:shape><v:imagedata src='https://example.com/a.png'/></v:shape><o:OLEObject Type='Embed'/></w:object></w:r></w:p>"
+    let made = read_word_xml(xml_bytes("<w:docSuppData><w:binData w:name='editdata.mso'>AAAA</w:binData></w:docSuppData><w:body>$object</w:body>"))?
+    assert made.notes.contains("The macros are left out.") && made.notes.contains("Pictures that are not in the file itself are left out.") && made.notes.len() == 3
+}
+
+test "a document as XML in another encoding" {
+    let text = "<?xml version='1.0' encoding='windows-1251'?><w:wordDocument xmlns:w='http://schemas.microsoft.com/office/word/2003/wordml'><w:body><w:p><w:r><w:t>"
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0xcf)
+    bytes.push_bytes(std.bytes.of_str("</w:t></w:r></w:p></w:body></w:wordDocument>"))
+    assert part_of(office_files.Package.open(read_word_xml(bytes)?.bytes.clone(), .Word)?, "word/document.xml").contains(">\u{41f}</w:t>")
+}
+
+priv fn error_of(bytes: [u8]) -> str { let _ = read_word_xml(bytes) catch { doc_files.Error { message } => return message }; "" }
+
+test "hostile files of Word 2003 give an error or a document" {
+    assert error_of(xml_bytes("")) == "The document has no body."
+    assert !error_of(xml_bytes("<w:body>${"<w:p>".repeat(5000)}")).is_empty()
+    assert !error_of(std.bytes.of_str("<!DOCTYPE a [<!ENTITY b 'c'>]>$WORD_2003<w:body>&b;</w:body></w:wordDocument>")).is_empty()
+    let inside = r#"<w:body><w:p><w:r><w:footnote><w:p><w:r><w:footnote><w:p/></w:footnote></w:r></w:p></w:footnote><w:pict><w:binData w:name="a">!!!</w:binData><v:shape><v:imagedata src="a"/><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:shape></w:pict></w:r><aml:annotation/><aml:annotation w:type="Word.Comment"/><w:hlink/><w:t/><w:nfc w:val="99999999999999999999999"/></w:p><w:tbl/><w:sectPr><w:hdr/><w:hdr/></w:sectPr></w:body><w:lists><w:list/></w:lists><w:docPr><w:documentProtection w:unprotectPassword="zz"/></w:docPr>"#
+    let whole = xml_bytes(inside)
+    assert error_of(whole) == ""
+    for cut in 0..whole.len() / 23 { let _ = error_of(whole.slice(0, cut * 23)) }
+    // Many notes and sections take time in line with their number.
+    let many = r#"<w:p><w:pPr><w:sectPr><w:hdr><w:p/></w:hdr></w:sectPr></w:pPr><w:r><w:footnote><w:p/></w:footnote></w:r></w:p>"#.repeat(3000)
+    let made = read_word_xml(xml_bytes("<w:body>$many</w:body>"))?
+    assert made.notes == ["Some headers and footers are left out, because there are too many."]
+}
+
+// ---- Flat packages ----
+
+priv const FLAT: str = r#"<?xml version="1.0" standalone="yes"?><?mso-application progid="Word.Document"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#
+priv const FLAT_MAIN: str = r#"<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t xml:space="preserve"> flat </w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part>"#
+priv const FLAT_RELATIONS: str = r#"<pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships></pkg:xmlData></pkg:part>"#
+
+priv fn flat(parts: str) -> Vec<u8> { std.bytes.of_str("$FLAT$parts</pkg:package>") }
+
+test "a flat package becomes a real one" {
+    let bytes = flat("$FLAT_RELATIONS$FLAT_MAIN<pkg:part pkg:name=\"/word/media/a.png\" pkg:contentType=\"image/png\" pkg:compression=\"store\"><pkg:binaryData>${DOT[..40]}\r\n${DOT[40..]}</pkg:binaryData></pkg:part>")
+    assert is_flat_package(bytes) && !is_word_xml(bytes)
+    let file = read_flat_package(bytes)?
+    let docx = doc_files.Docx.open(file.clone())?
+    assert docx.package.trees[docx.main].all_text(docx.body()) == " flat "
+    let p = office_files.Package.open(file, .Word)?
+    assert Option.Some(p.read("word/media/a.png")?) == base64_bytes(DOT)
+    assert part_of(p, "[Content_Types].xml").contains(r#"<Override PartName="/word/media/a.png" ContentType="image/png"/>"#)
+    assert flat_package_text(bytes)?.contains(" flat \n")
+}
+
+test "flat packages that are something else or damaged say so" {
+    for (parts, wanted) in [
+        ("", "The file has no document."),
+        (r#"<pkg:part pkg:name="/ppt/p.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>"#, "This is not a Word document: it is a presentation."),
+        (r#"<pkg:part pkg:name="/xl/w.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#, "This is not a Word document: it is a workbook."),
+        (r#"<pkg:part pkg:name="/a.png"><pkg:binaryData>!!</pkg:binaryData></pkg:part>"#, "The file is damaged: the part \"a.png\" can't be read."),
+    ] {
+        let message = try { let _ = read_flat_package(flat(parts))?; "" } catch { doc_files.Error { message } => message }
+        assert message == wanted
+    }
+    let whole = flat("$FLAT_RELATIONS$FLAT_MAIN")
+    for cut in 0..whole.len() / 13 { let _ = try read_flat_package(whole.slice(0, cut * 13)) }
+    // Two parts with one name, and very many parts.
+    assert read_flat_package(flat("$FLAT_RELATIONS$FLAT_MAIN$FLAT_MAIN"))?.len() > 0
+    let many = ""
+    for i in 0..3000 { many.push("<pkg:part pkg:name=\"/x$i.xml\" pkg:contentType=\"application/xml\"><pkg:xmlData><a/></pkg:xmlData></pkg:part>") }
+    assert read_flat_package(flat("$FLAT_RELATIONS$FLAT_MAIN$many"))?.len() > 0
+}

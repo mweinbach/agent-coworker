@@ -12,7 +12,9 @@ Package {
         Dep { name: "drawing_text" }
         Dep { name: "drawing_pdf" }
         Dep { name: "drawing_raster" }
+        Dep { name: "code_pages" }
         Dep { name: "office_files" }
+        Dep { name: "office_html" }
         Dep { name: "doc_files" }
         Dep { name: "doc_edit" }
         Dep { name: "doc_layout" }

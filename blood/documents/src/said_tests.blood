@@ -44,6 +44,8 @@ test "text boxes in text boxes are read" {
     assert text.contains("text box: outer") && text.contains("[text box: inner one") && text.contains("[text box: inner two")
     let table = "<w:tbl><w:tr>${cell("a", "")}${cell("b", "")}</w:tr><w:tr>${cell("", "")}${cell("c", "")}</w:tr></w:tbl>${p("after")}"
     assert shown("<w:p>${shape(table)}</w:p>")?.contains("[text box: a | b] [text box:  | c] [text box: after]")
+    // A title is another text than the description.
+    assert shown("<w:p>${shape(p("x")).replace(" descr=", " title=\"A &quot;b&quot;\" descr=")}</w:p>")? == "[drawing: Note, titled \"A \"b\"\"] [text box: x]\n"
     // Many of them in each other would be a file made to do harm.
     let deep = p("deepest")
     for _ in 0..20 { deep = "<w:p>${shape(deep)}</w:p>" }

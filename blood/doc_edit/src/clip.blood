@@ -246,17 +246,18 @@ pub fn Editor.paste(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied
 }
 
 priv fn Editor.paste_copy(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied, source: Source) -> Caret fails { Error } {
-    if e.takes_only_text(at, offset) {
+    if e.takes_only_text(at, offset) || e.is_in_prompt(at, offset) {
         let lines: Vec<str> = []
         let main = copied.docx.main
         for node in all_paragraphs_in(copied.docx.package.trees[main], copied.nodes) { lines.push("${copied.docx.one_para(doc_files.At { tree: main, node }).text}") }
         return e.paste_text(at, offset, std.text.join(lines, "\n"))?
     }
+    let place = e.clear_around(at, offset)?
     let nodes: Vec<office_files.NodeId> = []
     for node in copied.nodes { nodes.push(copy_from(mut e.docx.package.trees[at.tree], copied.docx.package.trees[copied.docx.main], node)?) }
     if source == .OtherDocument { e.adopt(at.tree, nodes, copied.docx)? }
     e.settle_copy(at, nodes, copied, source)?
-    e.put_nodes(at, offset, nodes, copied.whole)?
+    e.put_nodes(at, place, nodes, copied.whole)?
 }
 
 /// Puts new blocks at a place in the text, joined to the text around it.

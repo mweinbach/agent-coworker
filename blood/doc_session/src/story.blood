@@ -305,7 +305,7 @@ fn Session.edge_route(s: Session, side: Side) -> Option<Route> {
 
 /// Goes to the next paragraph from an edge between these blocks on, forward from the first one or back from the last one.
 /// `side` is the one that it comes from: with [[Side.Back]] it looks for the first paragraph that begins at `edge` or later.
-priv fn add_edge(blocks: Vec<doc_files.Block>, edge: u64, side: Side, mut route: Route) -> bool {
+fn add_edge(blocks: Vec<doc_files.Block>, edge: u64, side: Side, mut route: Route) -> bool {
     let left = if side == .Back { blocks.len() - std.num.min(edge, blocks.len()) } else { std.num.min(edge, blocks.len()) }
     for i in 0..left {
         let at = if side == .Back { edge + i } else { edge - 1 - i }
@@ -328,7 +328,7 @@ priv fn add_edge_in(table: doc_files.Table, skipped: u64, side: Side, mut route:
     false
 }
 
-priv fn add_edge_in_row(table: doc_files.Table, row: u64, skipped: u64, side: Side, mut route: Route) -> bool {
+fn add_edge_in_row(table: doc_files.Table, row: u64, skipped: u64, side: Side, mut route: Route) -> bool {
     let cells: view Vec<doc_files.Cell> = table.rows[row].cells
     for i in skipped..cells.len() {
         let cell = if side == .Back { i } else { cells.len() - 1 - i }

@@ -18,7 +18,7 @@ priv fn target_of(op: Op) -> Target {
     match op {
         .Insert(_) | .Delete(_) | .Move(_) | .Replace(_) | .SetText(_) | .ReplaceText(_) | .FormatText(_) | .FormatParagraph(_) | .SetList(_) => .Content
         .SetCells(_) | .InsertRows(_) | .DeleteRows(_) | .InsertColumns(_) | .DeleteColumns(_) | .FormatTable(_) | .FormatCells(_) | .MergeCells(_) | .UnmergeCells(_) => .Content
-        .FormatImage(_) | .DeleteImage(_) | .AddFootnote(_) | .InsertText(_) | .DeleteText(_) | .SplitBlock(_) | .JoinBlocks(_) => .Content
+        .FillIn(_) | .FormatImage(_) | .DeleteImage(_) | .AddFootnote(_) | .InsertText(_) | .DeleteText(_) | .SplitBlock(_) | .JoinBlocks(_) => .Content
         .AddComment(_) | .ReplyComment(_) | .ResolveComment(_) | .DeleteComment(_) => .Comments
         .AcceptChanges(_) | .RejectChanges(_) => .Settling
         .DefineStyle(_) | .PageSetup(_) | .SetHeader(_) | .SetFooter(_) | .UpdateTableOfContents | .SetProperties(_) | .RestrictEditing(_) | .StopRestricting(_) => .Everything
@@ -38,6 +38,19 @@ fn Editor.check_op(e: Editor, op: Op, rules: Rules) fails { Error } {
     }
 }
 
+/// Fails when a control that can't be deleted would move. That is a deletion in one place and a new control in another.
+fn Editor.check_move(e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) fails { Error } {
+    if e.rules() is .None || !e.has_locks { return }
+    let x = e.xml(tree)
+    for top in nodes {
+        let at: Option<office_files.NodeId> = .Some(top)
+        while at is .Some(node) {
+            if x.is(node, "sdt") { if doc_files.lock_of(x, node).keeps_control { fail e.refusal("The author locked a content control in this text, so it can't be moved.") } }
+            at = x.next_inside(top, node)
+        }
+    }
+}
+
 /// Whether an operation adds a table of contents. It would be filled in after everything else was looked at.
 priv fn has_contents(op: Op) -> bool {
     let (blocks, markdown): (Vec<BlockSpec>, Option<str>) = match op {
@@ -50,7 +63,7 @@ priv fn has_contents(op: Op) -> bool {
     false
 }
 
-priv fn is_styled(f: TextFormat) -> bool { f == TextFormat { clear: f.clear, style: f.style.clone(), link: f.link.clone() } }
+priv fn is_styled(f: TextFormat) -> bool { f == TextFormat { clear: f.clear, style: f.style.clone(), link: f.link.clone(), link_title: f.link_title.clone() } }
 
 /// Whether an operation is there to format something in another way than with a style.
 priv fn formats_beside_styles(op: Op) -> bool {

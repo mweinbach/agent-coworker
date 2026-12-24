@@ -135,7 +135,7 @@ test "only fields and controls of a form can be filled in" {
     assert e.para(e.find_para(name)?).text == "Name: my result!."
     // A field that was emptied can be filled in again.
     assert told(mut e, "{'op':'delete_text','block':'$name','start':6,'end':16}")? == "ok"
-    assert e.para(e.find_para(name)?).text == "Name: ."
+    assert e.para(e.find_para(name)?).text == "Name: $EMPTY_FIELD."
     assert told(mut e, "{'op':'insert_text','block':'$name','offset':6,'text':'Ada'}")? == "ok"
     assert e.para(e.find_para(name)?).text == "Name: Ada."
     assert body_xml(e.docx).contains("FORMTEXT")

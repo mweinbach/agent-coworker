@@ -1,0 +1,346 @@
+/// What agents are told about the tools for Word documents: their names, descriptions, and what they take, as JSON Schema.
+///
+/// The fields are those that `doc_edit` reads, which a test compares. They are the names and texts of the Rust tools, with what is new here.
+namespace documents
+
+/// A tool as it is offered to a model.
+pub struct Tool {
+    pub name: str
+    pub description: str
+    /// JSON Schema of what it takes.
+    pub input: str
+}
+
+/// `doc_read`, `doc_edit`, `doc_create` and `doc_render`.
+///
+/// Who offers them sets [[doc_edit.EditOptions.restrictions]] when `override_restrictions` is true, and
+/// [[doc_edit.EditOptions.removes_signature]] for `remove_signature`.
+pub fn tools() -> Vec<Tool> { [read_tool(), edit_tool(), create_tool(), render_tool()] }
+
+priv const POINTS: str = r#"{"type":"number","description":"Points."}"#
+priv const ON: str = r#"{"type":"boolean"}"#
+priv const COLOR: str = r#"{"type":"string","description":"RRGGBB, or none."}"#
+
+/// How equations are written, for new content as Markdown.
+priv const MARKDOWN_EQUATIONS: str = "Equations are LaTeX: $$`x^2`$$ in a line, or a block of code in the language math (```math) for one that stands alone."
+
+priv const DOLLARS: str = "LaTeX between dollar signs in text and Markdown is an equation too, as in $$x^2$$ or $$$$x^2$$$$. Write \\$$ for a dollar sign then."
+
+priv fn json_text(text: str) -> str { std.json.encode(text) }
+
+/// Fields as in JSON: `"a":1,"b":2` in braces, with the names that have to be there.
+priv fn shape_of(about: str, fields: str, needed: str) -> str {
+    let out = "{\"type\":\"object\","
+    if !about.is_empty() { out.push("\"description\":${json_text(about)},") }
+    out.push("\"properties\":{$fields},")
+    if !needed.is_empty() { out.push("\"required\":[$needed],") }
+    out.push("\"additionalProperties\":false}")
+    out
+}
+
+priv fn words_schema(about: str) -> str { "{\"type\":\"string\",\"description\":${json_text(about)}}" }
+priv fn whole_schema(about: str) -> str { "{\"type\":\"integer\",\"minimum\":0,\"description\":${json_text(about)}}" }
+priv fn switch(about: str) -> str { "{\"type\":\"boolean\",\"description\":${json_text(about)}}" }
+priv fn many(about: str, item: str) -> str { "{\"type\":\"array\",\"description\":${json_text(about)},\"items\":$item}" }
+
+priv fn choice_of(about: str, words: [str]) -> str {
+    let names: Vec<str> = []
+    for word in words { names.push(json_text(word)) }
+    let said = if about.is_empty() { "" } else { ",\"description\":${json_text(about)}" }
+    "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]$said}"
+}
+
+/// Fields by name.
+priv fn members(all: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for (name, schema) in all { out.push("${json_text(name)}:$schema") }
+    std.text.join(out, ",")
+}
+
+priv fn look_fields() -> str {
+    members([
+        ("bold", ON), ("italic", ON), ("underline", ON), ("strike", ON), ("superscript", ON), ("subscript", ON), ("small_caps", ON), ("all_caps", ON),
+        ("code", switch("Monospaced, like program code.")),
+        ("color", COLOR),
+        ("highlight", choice_of("", ["none", "yellow", "green", "cyan", "magenta", "blue", "red", "darkBlue", "darkCyan", "darkGreen", "darkMagenta", "darkRed", "darkYellow", "darkGray", "lightGray", "black", "white"])),
+        ("font", r#"{"type":"string"}"#),
+        ("size", r#"{"type":"number","minimum":1,"maximum":1638,"description":"Points."}"#),
+        ("link", words_schema("A web address, #bookmark, the path of a file such as ./notes.docx, or none.")),
+        ("link_title", words_schema("What shows when the pointer is over the link.")),
+        ("style", words_schema("A character style by name.")),
+        ("clear", switch("Removes other direct formatting first.")),
+    ])
+}
+
+priv fn runs_schema() -> str {
+    let own = members([("text", r#"{"type":"string"}"#), ("equation", words_schema("An equation as LaTeX, such as \\frac{a}{b}, in place of text."))])
+    many("Text in pieces with their own formatting, instead of text. Each has text, or an equation as LaTeX.", shape_of("Text and its formatting, or {\"equation\": \"x^2\"}.", "$own,${look_fields()}", ""))
+}
+
+/// Runs where the fields are already described nearby.
+priv fn more_runs() -> str {
+    many("Formatted text, with the fields of runs in blocks, also {\"equation\": \"x^2\"}.", r#"{"type":"object","properties":{"text":{"type":"string"},"equation":{"type":"string"}}}"#)
+}
+
+priv fn align_schema(about: str) -> str { choice_of(about, ["left", "center", "right", "justify"]) }
+
+priv fn border_schema(sides: str) -> str {
+    shape_of("", members([
+        ("sides", many(sides, choice_of("", ["top", "bottom", "left", "right", "inside_h", "inside_v"]))),
+        ("style", choice_of("", ["single", "double", "dashed", "dotted", "thick", "none"])),
+        ("color", words_schema("RRGGBB.")),
+        ("width", POINTS),
+    ]), "")
+}
+
+priv fn paragraph_format() -> str {
+    let tab = shape_of("", members([
+        ("position", r#"{"type":"number","description":"Points from the left margin."}"#),
+        ("align", choice_of("", ["left", "center", "right", "decimal"])),
+        ("leader", choice_of("", ["dot", "hyphen", "underscore"])),
+    ]), "\"position\"")
+    shape_of("Paragraph settings. Fields left out stay as they are.", members([
+        ("style", words_schema("A paragraph style by name, such as Normal, Title, Heading 1 to Heading 6, Quote, Caption, or one from doc_read. Known styles are added when missing.")),
+        ("align", align_schema("Alignment.")),
+        ("space_before", POINTS), ("space_after", POINTS),
+        ("line_spacing", r#"{"type":"number","description":"A multiple of single spacing, such as 1.15."}"#),
+        ("indent_left", POINTS), ("indent_right", POINTS),
+        ("first_line", r#"{"type":"number","description":"First-line indent in points; negative for a hanging indent."}"#),
+        ("keep_with_next", ON), ("keep_together", ON), ("page_break_before", ON), ("right_to_left", ON),
+        ("shading", COLOR),
+        ("border", border_schema("All four sides when left out.")),
+        ("tabs", "{\"type\":\"array\",\"items\":$tab}"),
+        ("clear", switch("Removes other direct settings first.")),
+    ]), "")
+}
+
+priv fn cell_look() -> str {
+    members([
+        ("fill", COLOR),
+        ("align", align_schema("Alignment of the text.")),
+        ("vertical_align", choice_of("", ["top", "center", "bottom"])),
+        ("border", border_schema("All four sides when left out.")),
+        ("text_format", r#"{"type":"object","description":"Formatting for all text in the cell, with the fields of runs except text."}"#),
+    ])
+}
+
+/// A cell of a new table.
+priv fn cell_schema() -> str {
+    let own = members([
+        ("text", r#"{"type":["string","number"]}"#),
+        ("runs", more_runs()),
+        ("column_span", r#"{"type":"integer","minimum":1,"description":"Columns that the cell covers."}"#),
+        ("row_span", r#"{"type":"integer","minimum":1,"description":"Rows that the cell covers. Leave the covered cells out of the rows below."}"#),
+    ])
+    "{\"anyOf\":[{\"type\":[\"string\",\"number\",\"null\"]},${shape_of("", "${cell_look()},$own", "")}]}"
+}
+
+/// A cell of a new row or column.
+priv const SHORT_CELL: str = r#"{"type":["string","number","object","null"],"description":"Text, or an object as in a table block's rows."}"#
+
+priv fn page_schema() -> str {
+    let points = r#"{"type":"number","description":"Points; 72 are an inch."}"#
+    shape_of("Paper, margins, and columns. Fields left out stay as they are.", members([
+        ("size", choice_of("", ["letter", "legal", "tabloid", "a3", "a4", "a5"])),
+        ("orientation", choice_of("", ["portrait", "landscape"])),
+        ("width", points.clone()), ("height", points.clone()),
+        ("margin_top", points.clone()), ("margin_bottom", points.clone()), ("margin_left", points.clone()), ("margin_right", points.clone()),
+        ("columns", r#"{"type":"integer","minimum":1,"maximum":12,"description":"Columns of text."}"#),
+        ("column_gap", points.clone()),
+        ("first_page_number", r#"{"type":"integer"}"#),
+    ]), "")
+}
+
+priv fn band_schema(about: str) -> str {
+    let part = words_schema("Text. {PAGE} and {NUMPAGES} become page numbers.")
+    shape_of(about, members([("left", part.clone()), ("center", part.clone()), ("right", part.clone())]), "")
+}
+
+priv fn block_schema() -> str {
+    let item = shape_of("", members([("text", r#"{"type":"string"}"#), ("runs", more_runs()), ("level", r#"{"type":"integer","minimum":0,"maximum":8,"description":"0 is the outermost."}"#)]), "")
+    shape_of("", members([
+        ("type", choice_of("paragraph: text or runs, style, paragraph_format. heading: text or runs, level. list: items, ordered, start. table: rows, header, widths, column_align, style, caption. image: path, width, height, alt, align, caption, title. quote: text or runs. code: text, language. callout (a shaded box for a key point): text or runs, title. divider and page_break: nothing else. section_break: begins, page (the setup of the pages after it). table_of_contents: title, levels.", ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"])),
+        ("text", words_schema("Plain text.")),
+        ("runs", runs_schema()),
+        ("level", r#"{"type":"integer","minimum":1,"maximum":9,"description":"heading: 1 is the highest."}"#),
+        ("style", words_schema("paragraph: a paragraph style. table: a table style. By name.")),
+        ("paragraph_format", paragraph_format()),
+        ("ordered", switch("list: numbers instead of bullets.")),
+        ("start", r#"{"type":"integer","description":"list: first number."}"#),
+        ("items", many("list: the items.", "{\"anyOf\":[{\"type\":\"string\"},$item]}")),
+        ("rows", many("table: rows of cells. Columns of numbers are aligned right by themselves.", "{\"type\":\"array\",\"items\":${cell_schema()}}")),
+        ("header", switch("table: the first row is a heading that repeats on every page. Default: true.")),
+        ("widths", many("table: relative column widths. Fitted to the contents by default.", r#"{"type":"number"}"#)),
+        ("column_align", many("table: alignment of each column.", align_schema("One per column."))),
+        ("caption", words_schema("table, image: a line of text with it.")),
+        ("path", words_schema("image: path of the picture file (PNG, JPEG, GIF, BMP, TIFF, WebP, or SVG).")),
+        ("width", r#"{"type":"number","description":"image: points. Its own size, or the text width if that is smaller, by default."}"#),
+        ("height", r#"{"type":"number","description":"image: points. Follows from the width by default."}"#),
+        ("alt", words_schema("image: what it shows, for people who cannot see it.")),
+        ("align", align_schema("image: position on the line.")),
+        ("title", words_schema("callout, table_of_contents: a heading for it. image: a name for it, besides alt.")),
+        ("language", words_schema("code: what it is written in, such as python. Kept in the file, and not shown.")),
+        ("begins", choice_of("section_break: where the new section starts. Default: next_page.", ["next_page", "continuous", "even_page", "odd_page"])),
+        ("page", page_schema()),
+        ("levels", r#"{"type":"integer","minimum":1,"maximum":9,"description":"table_of_contents: levels of headings to list. Default: 3."}"#),
+    ]), "\"type\"")
+}
+
+/// What each operation takes. `?` means optional.
+priv const OP_FIELDS: str = "Fields of each (? means optional). insert: blocks or markdown, equations?, and one of after, before, at. delete: block, to?. move: block, to?, and after or before. replace: block, to?, blocks or markdown, equations?. set_text: block, text or runs, equations?. replace_text: find, replace, block?, to?, match_case?, whole_word?, regex?, expect?; also finds letters in equations, unless regex or whole_word is set. format_text: block, to?, find? or start? and end?, text_format. format_paragraph: block, to?, paragraph_format. set_list: block, to?, kind, level?, start?. define_style: name, based_on?, next?, text_format?, paragraph_format?. set_cells: table, cells. insert_rows: table, after_row, rows or count. delete_rows: table, row, count?. insert_columns: table, after_column, columns or count. delete_columns: table, column, count?. format_table: table, style?, widths?, align?, header?, banded?, border?. format_cells: table, row?, column?, row_count?, column_count?, cell_format. merge_cells: table, row, column, row_count, column_count. unmerge_cells: table, row, column. format_image: image, width?, height?, alt?, path?. delete_image: image. page_setup: page, section?. set_header and set_footer: content?, pages?, section?. update_table_of_contents: nothing. add_comment: block, text, find? or start? and end?. reply_comment: comment, text. resolve_comment: comment, resolved?. delete_comment: comment. accept_changes and reject_changes: changes?, author?. add_footnote: block, text, find?. set_properties: title?, author?, subject?, keywords?. insert_text: block, offset, text, text_format?. delete_text: block, start, end. split_block: block, offset. join_blocks: block (with the one after it). fill_in (a field of a form, listed by doc_read): field, value. restrict_editing: edit?, formatting?, password?, current_password?. stop_restricting: password?."
+
+/// One flat object, so that a wrong field gets an error that names it. Every field means the same in each operation that takes it.
+priv fn operation_schema() -> str {
+    let filled = shape_of("", members([("row", r#"{"type":"integer","minimum":1}"#), ("column", r#"{"type":"integer","minimum":1}"#), ("text", r#"{"type":"string"}"#), ("runs", more_runs())]), "\"row\",\"column\"")
+    let content = members([
+        ("op", choice_of(OP_FIELDS, doc_edit.op_names())),
+        ("block", words_schema("Id of a paragraph or table, from doc_read.")),
+        ("to", words_schema("Id of the last block, to act on all blocks from 'block' through it.")),
+        ("after", words_schema("Id of the block that the new or moved blocks go after.")),
+        ("before", words_schema("Id of the block that they go before.")),
+        ("at", choice_of("Insert at the start or end of the document.", ["start", "end"])),
+        ("blocks", many("New content as blocks.", block_schema())),
+        ("markdown", words_schema("New content as Markdown. $MARKDOWN_EQUATIONS")),
+        ("equations", switch("insert, replace, set_text: $DOLLARS")),
+        ("text", words_schema("New text. set_text keeps the formatting of words that stay. In comments and footnotes, their text.")),
+        ("runs", more_runs()),
+        ("find", words_schema("Text to look for.")),
+        ("replace", words_schema("Text to put in its place. With regex, $$1 is the first group.")),
+        ("match_case", switch("Tell capital and small letters apart.")),
+        ("whole_word", switch("Match whole words only.")),
+        ("regex", switch("'find' is a regular expression.")),
+        ("expect", whole_schema("Fail unless there are this many matches, with those in equations.")),
+        ("start", whole_schema("Text: first character, counted from 0. set_list: number to start from.")),
+        ("end", whole_schema("Character after the last one.")),
+        ("offset", whole_schema("Character position, counted from 0.")),
+        ("text_format", shape_of("Text settings. Fields left out stay as they are.", look_fields(), "")),
+        ("paragraph_format", r#"{"type":"object","description":"Paragraph settings, with the fields of paragraph_format in blocks."}"#),
+        ("kind", choice_of("", ["bullet", "number", "none"])),
+        ("level", whole_schema("List level; 0 is the outermost.")),
+        ("name", words_schema("Name of the style.")),
+        ("based_on", words_schema("Style to start from.")),
+        ("next", words_schema("Style of the paragraph that follows.")),
+    ])
+    let tables = members([
+        ("table", words_schema("Id of a table, from doc_read.")),
+        ("cells", many("Cells to fill.", filled)),
+        ("row", whole_schema("Row, counted from 1.")),
+        ("column", whole_schema("Column, counted from 1.")),
+        ("row_count", whole_schema("How many rows, from 'row'.")),
+        ("column_count", whole_schema("How many columns, from 'column'.")),
+        ("count", whole_schema("How many. Default: 1.")),
+        ("after_row", whole_schema("The new rows go below this one; 0 puts them first.")),
+        ("after_column", whole_schema("The new columns go right of this one; 0 puts them first.")),
+        ("rows", many("New rows of cells.", "{\"type\":\"array\",\"items\":$SHORT_CELL}")),
+        ("columns", many("New columns, each a list of cells from top to bottom.", "{\"type\":\"array\",\"items\":$SHORT_CELL}")),
+        ("cell_format", shape_of("", cell_look(), "")),
+        ("style", words_schema("Table style by name.")),
+        ("widths", many("Relative column widths.", r#"{"type":"number"}"#)),
+        ("align", align_schema("Position of the table on the page.")),
+        ("header", switch("The first row repeats on every page.")),
+        ("banded", switch("Shade every other row, if the style does.")),
+        ("border", border_schema("All sides and inside lines when left out.")),
+    ])
+    let rest = members([
+        ("image", words_schema("Id of a picture, such as 1A2B3C4D#1, from doc_read.")),
+        ("width", r#"{"type":"number","description":"Points. The other side follows unless it is given too."}"#),
+        ("height", POINTS),
+        ("alt", words_schema("What the picture shows.")),
+        ("path", words_schema("A picture file to put in its place.")),
+        ("section", r#"{"type":"integer","minimum":1,"description":"Section, counted from 1. All by default."}"#),
+        ("page", r#"{"type":"object","description":"Page settings, with the fields of page in blocks."}"#),
+        ("pages", choice_of("Which pages the header or footer is for.", ["default", "first", "even"])),
+        ("content", band_schema("Text of the header or footer. Leave it out to remove it.")),
+        ("comment", words_schema("Id of a comment, from doc_read with comments.")),
+        ("resolved", switch("false opens it again. Default: true.")),
+        ("changes", many("Ids from doc_read with changes. All by default.", r#"{"type":"string"}"#)),
+        ("author", words_schema("accept_changes, reject_changes: only this person's. set_properties: the document's author.")),
+        ("title", words_schema("The document's title.")),
+        ("subject", words_schema("The document's subject.")),
+        ("keywords", words_schema("The document's keywords.")),
+        ("field", words_schema("fill_in: a field of a form, by its name or number from doc_read.")),
+        ("value", r#"{"type":["string","boolean"],"description":"fill_in: true or false for a checkbox, one of the choices of a list, or the text of any other field. An empty text brings its prompt back."}"#),
+        ("edit", choice_of("restrict_editing: what people can still do.", ["read_only", "comments", "tracked_changes", "forms", "none"])),
+        ("formatting", switch("restrict_editing: only the styles of the document can be used.")),
+        ("password", words_schema("restrict_editing: password to stop it with. stop_restricting: the one that was set.")),
+        ("current_password", words_schema("restrict_editing: the password of the restriction that is there.")),
+    ])
+    shape_of("", "$content,$tables,$rest", "\"op\"")
+}
+
+priv fn read_tool() -> Tool {
+    Tool {
+        name: "doc_read"
+        description: "Read a Word document (.docx, .docm): its outline, headings, paragraphs, lists, tables, equations as LaTeX, fields of forms, headers and footers, comments, and tracked changes, with the block ids that doc_edit takes. Without a narrowing argument it returns the outline, and the blocks too when the document is short. Also reads $OTHER_FILES the same way."
+        input: shape_of("", members([
+            ("file", words_schema("Path to the document.")),
+            ("block", words_schema("Read one block by id, or a heading by id or text together with everything under it.")),
+            ("start", r#"{"type":"integer","minimum":1,"description":"First block to read, counted from 1."}"#),
+            ("count", r#"{"type":"integer","minimum":1,"description":"How many blocks to read, from 'start' or 'block'."}"#),
+            ("pages", words_schema("Read the blocks on these pages, such as '3' or '2-4'.")),
+            ("formatting", switch("Also show fonts, sizes, colors, links, spacing, column widths, and the id of every paragraph inside table cells.")),
+            ("comments", switch("Also show comments with their ids, below the block they are on.")),
+            ("changes", switch("Also show tracked changes with their ids. The text itself always reads as if they were accepted.")),
+        ]), "\"file\"")
+    }
+}
+
+priv fn edit_tool() -> Tool {
+    Tool {
+        name: "doc_edit"
+        description: "Edit a Word document (.docx, .docm; $OTHER_FILES are saved as a new .docx): change, insert, move, or delete paragraphs, headings, lists, tables, and pictures; equations as LaTeX; find and replace, also in equations; formatting and styles; page setup, headers, footers, and page numbers; table of contents; footnotes; fields of forms; comments; and tracked changes (make, accept, reject). Get block ids from doc_read first. Operations run in order, and nothing is saved if one fails. Everything else in the file stays as it was. Check the result with doc_render."
+        input: shape_of("", members([
+            ("file", words_schema("Path to the document.")),
+            ("output", words_schema("Path for the edited copy. It must not exist yet. Pass this or in_place. For a file that is not .docx or .docm, pass this with a name that ends in .docx, or in .docm to keep the macros of a .doc.")),
+            ("in_place", switch("Change the file itself.")),
+            ("operations", "{\"type\":\"array\",\"minItems\":1,\"description\":\"The edits, in order. Ids stay valid from one operation to the next.\",\"items\":${operation_schema()}}"),
+            ("track_changes", switch("Record the edits as tracked changes for someone to review. By default they are recorded only when tracking is on in the document.")),
+            ("author", words_schema("Name on tracked changes and comments. Default: Cowork.")),
+            ("override_restrictions", switch("Change what the author of the document does not allow to be changed. Only when the user says so: ask them first.")),
+            ("remove_signature", switch("Save a changed copy of a digitally signed document without its signature. Only when the user wants that.")),
+        ]), "\"file\",\"operations\"")
+    }
+}
+
+priv fn create_tool() -> Tool {
+    let names: Vec<str> = []
+    let about: Vec<str> = []
+    for look in doc_files.looks() {
+        names.push(json_text(look.name))
+        about.push("${look.name}: ${look.about}")
+    }
+    let kind = "{\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}],\"description\":${json_text("Fonts, colors, and spacing. ${std.text.join(about, "; ")}. Default: modern.")}}"
+    Tool {
+        name: "doc_create"
+        description: "Create a new Word document (.docx) such as a report, memo, letter, proposal, or contract, from Markdown or from structured blocks, in a designed look with real heading, list, and table styles, equations, page numbers, and optional cover page, header, footer, and table of contents. Check the result with doc_render."
+        input: shape_of("", members([
+            ("output", words_schema("Path for the new .docx file. It must not exist yet.")),
+            ("markdown", words_schema("The contents as Markdown: headings, bold, italic, links, lists, tables, quotes, code, pictures by path, and --- for a line. $MARKDOWN_EQUATIONS Pass this or blocks. A single # heading at the top becomes the title.")),
+            ("blocks", many("The contents as blocks, when Markdown is not enough. Pass this or markdown.", block_schema())),
+            ("equations", switch(DOLLARS)),
+            ("title", r#"{"type":"string"}"#),
+            ("subtitle", r#"{"type":"string"}"#),
+            ("author", words_schema("Shown under the title and stored in the file.")),
+            ("date", words_schema("Shown under the title, as written.")),
+            ("look", kind),
+            ("page", page_schema()),
+            ("header", band_schema("Text at the top of every page.")),
+            ("footer", band_schema("Text at the bottom of every page. A page number by default; pass {} for none.")),
+            ("cover", switch("Puts the title on a page of its own.")),
+            ("table_of_contents", switch("Adds a table of contents after the title.")),
+        ]), "\"output\"")
+    }
+}
+
+priv fn render_tool() -> Tool {
+    Tool {
+        name: "doc_render"
+        description: "Show pages of a Word document (.docx, .docm) as pictures, to check layout, page breaks, tables, and pictures. Also shows $OTHER_FILES. At most $MAX_DRAWN_PAGES pages per call."
+        input: shape_of("", members([
+            ("file", words_schema("Path to the document.")),
+            ("pages", words_schema("Pages counted from 1, such as '1-3,5' or '2-last'. Default: the first 4.")),
+            ("dpi", r#"{"type":"number","minimum":36,"maximum":200,"description":"Resolution. Default: 96. Use 150 or more to check small details."}"#),
+            ("changes", switch("Mark tracked changes in color instead of showing the pages as if they were accepted.")),
+        ]), "\"file\"")
+    }
+}

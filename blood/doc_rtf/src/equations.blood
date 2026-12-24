@@ -279,7 +279,6 @@ fn Reader.write_element(mut r: Reader, move xml: str) {
     r.written += xml.len()
     r.equations.push(xml)
     let top = r.top()
-    r.stories[top].shown += 1
     let own: view CharLook = r.texts[r.state.text].look
     let change = doc_files.wml.Change { inserted: r.stamp(own.inserted), deleted: r.stamp(own.deleted) }
     // No other text looks like this, and neither does the sign before it. So this one gets a run of its own.

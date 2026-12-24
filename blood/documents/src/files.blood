@@ -12,6 +12,9 @@ priv const MAX_IDS: u64 = 12
 pub const MAX_DRAWN_PAGES: u64 = 8
 priv const USUAL_PAGES: u64 = 4
 
+/// What is read besides `.docx`, for people.
+const OTHER_FILES: str = ".doc, .rtf, .odt, .fodt, and Word .xml files, and web pages (.html, .mht)"
+
 /// What comes after the last point of a name, in lower case.
 priv fn ending_of(name: str) -> str {
     let file = office_files.file_of(name)
@@ -29,7 +32,7 @@ priv fn stem_of(name: str) -> str {
 /// Whether a file with this name is only read, and changes to it go into a new `.docx`.
 pub fn is_older_name(name: str) -> bool {
     let ending = ending_of(name)
-    ending == "doc" || ending == "rtf" || ending == "odt" || ending == "fodt"
+    ending is "doc" | "rtf" | "odt" | "fodt" | "xml" | "html" | "htm" | "mht" | "mhtml"
 }
 
 /// What to read of a file. Without any of the first four that is all of it, or its outline when it is long.
@@ -95,8 +98,13 @@ pub fn read_file(
         head.push(blocks(opened.docx, part, request.options)?)
         return head
     }
-    let l = Layout.new(mut fonts, move opened, doc_layout.Options {})
+    let Opened { docx, notes } = move opened
+    let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions {})
+    let fields = editor.form_fields()
+    let doc_edit.Editor { docx: same, .. } = move editor
+    let l = Layout.new(mut fonts, Opened { docx: same, notes }, doc_layout.Options {})
     head.push(l.outline(mut fonts, progress)?)
+    push_fields(mut head, fields)
     let all = l.blocks(.All, request.options)?
     if all.len() <= SHORT_DOCUMENT { head.push("\n$all") } else {
         head.push("\nThe document is too long to show here. Pass block (a heading), pages, or start and count to read its blocks.")
@@ -137,7 +145,7 @@ priv fn read_lines(text: str, request: ReadRequest) -> str {
 pub fn check_edit_names(file: str, output: Option<str>) fails { Error } {
     let kind = ending_of(file)
     let is_older = is_older_name(file)
-    if !is_older && kind != "docx" && kind != "docm" && kind != "dotx" && kind != "dotm" { fail error("doc_edit changes .docx, .docm, .doc, .rtf, and .odt files.") }
+    if !is_older && kind != "docx" && kind != "docm" && kind != "dotx" && kind != "dotm" { fail error("doc_edit changes .docx, .docm, .dotx, and .dotm files, and saves $OTHER_FILES as a new .docx.") }
     let .Some(name) = output else {
         if is_older { fail Error { message: "A .$kind file can't be changed itself. Pass 'output' with a new name that ends in .docx." } }
         return
@@ -172,6 +180,8 @@ priv fn check_same_file(before: [u8], after: doc_files.Docx, removes_signature: 
 ///
 /// The restrictions of its author hold, unless `options` override them. A file with a password for changing it, or with a signature,
 /// is changed only under a new name, so `name` and `new_name` should both have their folder, or none.
+///
+/// Tracked changes and comments get the `author` and the `date` of `options`. Only the caller knows what time it is.
 pub fn edit_file(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, new_name: str, ops: Vec<doc_edit.Op>, move options: doc_edit.EditOptions,
     progress: office_files.Progress,

@@ -1,4 +1,4 @@
-/// `documents`: Word documents of all formats, for the tools and the app: `.docx`, `.doc`, `.rtf` and `.odt`.
+/// `documents`: Word documents of all formats, for the tools and the app: `.docx`, `.doc`, `.rtf`, `.odt`, XML of Word, and web pages.
 ///
 /// What the tools do with a file has one function each, which takes the bytes and gives the text for the model:
 /// - `doc_read`: [[read_file]]
@@ -6,6 +6,8 @@
 /// - `doc_create`: [[create_file]]
 /// - `doc_render`: [[draw_pages]]
 /// - `office_to_pdf`: [[to_pdf]]
+///
+/// [[tools]] has what a model is told about them.
 ///
 /// For everything else:
 /// - [[open]] opens a file of any format, and [[to_docx]] makes a `.docx` of one. [[to_text]] is a file as Markdown.
@@ -26,8 +28,13 @@
 ///   paragraphs, lists that start at their numbers, and signs in the text escaped. It says what Markdown has no form for in comments
 ///   of HTML: comments of people, tracked changes, merged cells, headers and footers, fields without a result. Rust writes only the text, with
 ///   the signs of headings, lists and tables.
+/// - It also has the titles of links and pictures, the language of code that came from Markdown, and tables inside of quotes and items, and
+///   says at the end when text has other fonts, sizes or colors than its style. Rust has none of these.
 /// - Text boxes in text boxes are read, equations are LaTeX that `doc_edit` makes equations of again, and charts and diagrams say their texts and values.
 /// - Tables have as many columns in Markdown as their widest row, where Rust only gives those of the first one, so that a reader loses cells.
+/// - Documents that Word saved as XML open, of 2003 and of today, and web pages and web archives (`.html`, `.mht`), which often are
+///   named `.doc`. Changes to them go to a new `.docx`. Pictures of a page are never fetched, so only those in an archive or in the page itself
+///   are there. Rust fails for all of these with a message about ZIP.
 /// - An older workbook or presentation is named as such. Rust only says that it is no Word document.
 /// - Pages are laid out as far as they are needed. Rust lays out all of a document for the first one.
 /// - The numbers in a table of contents are looked up again when they moved the pages, up to 4 times. Rust does it once.
@@ -35,6 +42,8 @@
 /// - What the author of a document restricted holds, unless the caller overrides it, see `doc_edit`. [[read_file]] says so before the
 ///   text, and [[edit_file]] fails with the kind `.Restricted`. A file with a password for changing it is only changed as a copy.
 ///   The restrictions of older files go along to the new one, as far as they can. Rust takes no notice of any of this.
+/// - [[read_file]] lists the fields of a form with their names, values and choices, for the operation `fill_in` of `doc_edit`.
+/// - The descriptions of the tools also have equations, forms, restrictions, `.fodt`, XML and web pages.
 /// - A signed document can be changed as a copy without its signature, when the caller asks for that. Rust only refuses it.
 /// - Headings are compared in lower case letter by letter, so a capital sigma at the end of a word isn't the final small one.
 namespace documents

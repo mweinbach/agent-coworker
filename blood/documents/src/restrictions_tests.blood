@@ -120,3 +120,34 @@ test "restrictions of older files hold for the new one" {
         assert part_text(tracked.docx, "word/settings.xml")?.contains("<w:trackRevisions/>")
     }
 }
+
+/// A form with a text, a checkbox and a list, which only lets fields be filled in.
+priv fn form_file() -> Vec<u8> fails { Error, doc_edit.Error, office_files.Error } {
+    let city = "<w:sdt><w:sdtPr><w:alias w:val=\"City\"/><w:showingPlcHdr/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>Where?</w:t></w:r></w:sdtContent></w:sdt>"
+    let agree = "<w:sdt><w:sdtPr><w:alias w:val=\"Agree\"/><w14:checkbox><w14:checked w14:val=\"0\"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>\u{2610}</w:t></w:r></w:sdtContent></w:sdt>"
+    let size = "<w:sdt><w:sdtPr><w:tag w:val=\"Size\"/><w:dropDownList><w:listItem w:displayText=\"Small\" w:value=\"s\"/><w:listItem w:displayText=\"Large\" w:value=\"l\"/></w:dropDownList></w:sdtPr><w:sdtContent><w:r><w:t>Small</w:t></w:r></w:sdtContent></w:sdt>"
+    let locked = "<w:sdt><w:sdtPr><w:alias w:val=\"Office\"/><w:lock w:val=\"sdtContentLocked\"/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>A-7</w:t></w:r></w:sdtContent></w:sdt>"
+    let p = office_files.Package.open(restricted_file("<w:documentProtection w:edit=\"forms\" w:enforcement=\"1\"/>")?, .Word)?
+    let text = p.text("word/document.xml")?
+    let start = text.find("<w:p ") catch { NotFound { .. } => text.find("<w:p>") catch { NotFound { .. } => 0 } }
+    p.set("word/document.xml", bytes_of("${text[..start]}<w:p>$city$agree$size$locked</w:p>${text[start..]}"))
+    p.save()?
+}
+
+test "the fields of a form are listed, and a model can fill them in" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        let file = form_file()?
+        let told = read_file(mut fonts, file, "a.docx", ReadRequest {}, quiet())?
+        assert told.contains("#1 \"City\", text [") && told.contains("]: empty, shows \"Where?\"\n")
+        assert told.contains("#2 \"Agree\", a checkbox, not ticked [")
+        assert told.contains("]: \"Small\". Choices: \"Small\", \"Large\"\n") && told.contains("]: \"A-7\". Closed by the author\n")
+        let ops = ops_of("[{'op': 'fill_in', 'field': 'City', 'value': 'Rome'}, {'op': 'fill_in', 'field': 'Agree', 'value': true}, {'op': 'fill_in', 'field': '#3', 'value': 'Large'}]")?
+        let made = edit_file(mut fonts, file, "a.docx", "a.docx", ops, doc_edit.EditOptions {}, quiet())?
+        assert made.report.starts_with("1. filled in \"City\" [") && made.report.contains("2. ticked \"Agree\" [")
+        let after = read_file(mut fonts, made.bytes, "a.docx", ReadRequest {}, quiet())?
+        assert after.contains("]: \"Rome\"\n") && after.contains("a checkbox, ticked") && after.contains("]: \"Large\". Choices")
+        let closed = try edit_file(mut fonts, file, "a.docx", "a.docx", ops_of("[{'op': 'fill_in', 'field': 'Office', 'value': 'B'}]")?, doc_edit.EditOptions {}, quiet())
+        assert closed is .Err(e) && e.kind == .Restricted
+    }
+}

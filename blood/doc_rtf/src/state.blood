@@ -147,19 +147,8 @@ struct Field {
 @derive(Copy)
 struct RowCount { cells: u64 = 0, paras: u64 = 0 }
 
-/// The cells of a row, see [[Reader.join_cells]].
-struct CellCount {
-    /// Rows before this one.
-    ended: u64 = 0,
-    has_text: Vec<bool> = [],
-    /// What [[OpenStory.shown]] was when the last cell ended.
-    from: u64 = 0,
-}
-
 /// Text that is read on its own.
 struct OpenStory {
-    /// Counts all of them, in their order.
-    id: u64 = 0,
     story: doc_files.wml.Story,
     /// For a note, which kind.
     note: Option<doc_files.wml.NoteKind> = .None,
@@ -180,20 +169,12 @@ struct OpenStory {
     empty_rows: u64 = 0,
     /// By the depth of the table.
     rows: Vec<RowCount> = [],
-    /// The same for the cells of the row that is open.
-    cells: Vec<CellCount> = [],
-    /// Grows with everything that shows.
-    shown: u64 = 0,
 }
 
 fn OpenStory.new(next_id: u64) -> OpenStory {
     let rows: Vec<RowCount> = []
-    let cells: Vec<CellCount> = []
-    for _ in 0..=MAX_TABLES {
-        rows.push(RowCount {})
-        cells.push(CellCount {})
-    }
-    OpenStory { story: doc_files.wml.Story.new(next_id), rows, cells }
+    for _ in 0..=MAX_TABLES { rows.push(RowCount {}) }
+    OpenStory { story: doc_files.wml.Story.new(next_id), rows }
 }
 
 /// The border of paragraphs that the next words are about.
@@ -292,10 +273,6 @@ struct Reader {
     /// Finished equations, until the text that they are in is.
     equations: Vec<str> = [],
     choice: str = "",
-    /// The cells whose text goes to their left, by their rows, and those that turned out to be so.
-    joined: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new(),
-    found: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new(),
-    story_count: u64 = 0,
     comment_places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     next_comment: doc_files.wml.Comment = no_comment(),
     bookmarks: std.BTreeMap<str, u64> = std.BTreeMap.new(),

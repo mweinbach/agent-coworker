@@ -105,6 +105,7 @@ fn Painter.line_numbers(
     let style = number_style(s.docx)
     let (count, last) = p.lines_before(index)
     let is_first = true
+    let outer = c.begin_part()
     for i in 0..sheet.items.len() {
         let item = sheet.items[i]
         let .Some(found) = p.numbers_for(s, sheet, item) else { continue }
@@ -123,6 +124,7 @@ fn Painter.line_numbers(
             layout.draw(drawing.Point.at(item.x - apart - layout.width, y - layout.lines[0].baseline), mut c.ops)
         }
     }
+    c.end_part(move outer, [drawing.Tag.of(.Decoration)])
 }
 
 /// Numbers come from files.

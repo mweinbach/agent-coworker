@@ -1,0 +1,204 @@
+// Fields with other fields in their code, as `{ = { PAGE } - 1 }` and `{ IF { PAGE } = 1 "" "Page { PAGE }" }`. The text of a
+// paragraph only knows the innermost field, so these are read from the file again.
+
+namespace doc_layout
+
+/// As in `doc_files`.
+const MAX_OPEN_FIELDS: u64 = 32
+/// The longest code, with the results of the fields in it.
+const MAX_FORMULA: u64 = 65_536
+const MAX_BRACKETS: u64 = 64
+
+/// Whether a field is one that calculates or decides.
+fn is_formula(code: str) -> bool {
+    let name = field_name(code)
+    name == "IF" || name.starts_with("=")
+}
+
+/// What such a field shows.
+struct FormulaResult { id: u64, text: str }
+
+struct OpenField {
+    code: str = ""
+    is_shown: bool = false
+    /// Whether its code has a number of a page in it.
+    has_page: bool = false
+    /// What the file has as its result.
+    result: str = ""
+    /// What shows its result.
+    nodes: Vec<office_files.NodeId> = []
+}
+
+fn OpenField.add(mut f: OpenField, text: str) {
+    let into = if f.is_shown { f.result.len() } else { f.code.len() }
+    if into + text.len() > MAX_FORMULA { return }
+    if f.is_shown { f.result.push(text) } else { f.code.push(text) }
+}
+
+/// What the formulas of a paragraph show on a page, by the elements that show their results in the file. Only those that depend on
+/// the page are there, as the results of the others are right.
+fn PageText.formulas(p: PageText, x: office_files.Xml, para: doc_files.Para) -> Map<office_files.NodeId, FormulaResult> {
+    let out: Map<office_files.NodeId, FormulaResult> = Map.new()
+    let open: Vec<OpenField> = []
+    let id: u64 = 0
+    let next = x.next_inside(para.node, para.node)
+    while next is .Some(node) {
+        let tag = x.tag(node)
+        // Text in a box and text that is gone isn't in the line.
+        if tag == "drawing" || tag == "pict" || tag == "object" || tag == "del" || tag == "moveFrom" || tag == "rPr" || tag == "pPr" {
+            next = x.next_after(para.node, node)
+            continue
+        }
+        next = x.next_inside(para.node, node)
+        let count = open.len()
+        if tag == "fldChar" {
+            match x.attr(node, "fldCharType") ?? "" {
+                "begin" => if count < MAX_OPEN_FIELDS { open.push(OpenField {}) }
+                "separate" => if count > 0 { open[count - 1].is_shown = true }
+                "end" => {
+                    let field = open.try_pop() ?? continue
+                    field.nodes.push(node)
+                    id += 1
+                    p.end_formula(field, id, mut open, mut out)
+                }
+                _ => {}
+            }
+        } else if count > 0 {
+            if tag == "instrText" {
+                if !open[count - 1].is_shown { open[count - 1].add(x.text(node)) }
+            } else if x.first_element(node).is_none() {
+                if tag == "t" && open[count - 1].is_shown { open[count - 1].add(x.text(node)) }
+                let is_seen = true
+                for f in open { if !f.is_shown { is_seen = false } }
+                if is_seen { for f in mut open { f.nodes.push(node) } }
+            }
+        }
+    }
+    out
+}
+
+/// Works out a field that is complete, and puts its result into the one around it.
+fn PageText.end_formula(p: PageText, field: OpenField, id: u64, mut open: Vec<OpenField>, mut out: Map<office_files.NodeId, FormulaResult>) {
+    let count = open.len()
+    let is_inner = count > 0 && !open[count - 1].is_shown
+    let text: Option<str> = .None
+    let has_page = field.has_page
+    if is_formula(field.code) {
+        if has_page { text = worked_out(field.code) }
+    } else {
+        text = p.field(field.code)
+        has_page = text.is_some()
+        // For a calculation a number is one, however the section writes it.
+        if is_inner && field_name(field.code) == "PAGE" && !is_quoted(open[count - 1].code) && format_in(code_words(field.code)).is_none() { text = .Some("${p.number}") }
+        if !is_inner { return }
+    }
+    if count > 0 {
+        if is_inner && has_page { open[count - 1].has_page = true }
+        open[count - 1].add(text ?? field.result.clone())
+    }
+    if text is .Some(own) {
+        for f in open { if !f.is_shown { return } }
+        for node in field.nodes { out.insert(node, FormulaResult { id, text: own.clone() }) }
+    }
+}
+
+/// Whether the end of a code is between quotes.
+fn is_quoted(code: str) -> bool {
+    let count: u64 = 0
+    for i in 0..code.len() { if code.byte(i) == '"' { count += 1 } }
+    count % 2 == 1
+}
+
+/// The result of a field whose inner fields have theirs already. None for one that isn't understood.
+fn worked_out(code: str) -> Option<str> {
+    let words = code_words(code)
+    if field_name(code) == "IF" {
+        if words.len() < 5 { return .None }
+        let holds = compared(words[1], words[2], words[3])?
+        return .Some(if holds { words[4].clone() } else if words.len() > 5 { words[5].clone() } else { "" })
+    }
+    let start = code.find("=") catch { std.NotFound { .. } => return .None }
+    let end = code.find_from("\\", start) catch { std.NotFound { .. } => code.len() }
+    let value = calculated(code[start + 1..end])?
+    if !(value.abs() < 1.0e15) { return .None }
+    if value == std.f64.round(value) {
+        let format = format_in(words) ?? "decimal"
+        let number = doc_files.format_number(value.to_i64(), format)
+        return .Some(if format == "decimal" { with_digits(number, words) } else { number })
+    }
+    .Some("${std.f64.round(value * 100.0) / 100.0}")
+}
+
+fn compared(a: str, sign: str, b: str) -> Option<bool> {
+    let (left, right) = (office_files.number_of(a.trim()), office_files.number_of(b.trim()))
+    let (is_less, is_same) = if left is .Some(m) && right is .Some(n) { (m < n, m == n) } else { (a < b, a == b) }
+    match sign {
+        "=" => .Some(is_same)
+        "<>" => .Some(!is_same)
+        "<" => .Some(is_less)
+        ">" => .Some(!is_less && !is_same)
+        "<=" => .Some(is_less || is_same)
+        ">=" => .Some(!is_less)
+        _ => .None
+    }
+}
+
+/// A calculation that is read from left to right.
+struct Sum { text: str, at: u64, depth: u64 }
+
+fn calculated(text: str) -> Option<f64> {
+    let s = Sum { text: text.clone(), at: 0, depth: 0 }
+    let value = s.sum()?
+    if s.next() == 0 { .Some(value) } else { .None }
+}
+
+/// The next character that isn't blank, or 0 at the end.
+fn Sum.next(mut s: Sum) -> u8 {
+    while s.at < s.text.len() && is_blank(s.text.byte(s.at)) { s.at += 1 }
+    if s.at < s.text.len() { s.text.byte(s.at) } else { 0 }
+}
+
+fn Sum.sum(mut s: Sum) -> Option<f64> {
+    let value = s.product()?
+    loop {
+        let sign = s.next()
+        if sign != '+' && sign != '-' { return .Some(value) }
+        s.at += 1
+        let other = s.product()?
+        value = if sign == '+' { value + other } else { value - other }
+    }
+}
+
+fn Sum.product(mut s: Sum) -> Option<f64> {
+    let value = s.factor()?
+    loop {
+        let sign = s.next()
+        if sign != '*' && sign != '/' { return .Some(value) }
+        s.at += 1
+        let other = s.factor()?
+        if sign == '/' && other == 0.0 { return .None }
+        value = if sign == '*' { value * other } else { value / other }
+    }
+}
+
+fn Sum.factor(mut s: Sum) -> Option<f64> {
+    let sign: f64 = 1.0
+    while s.next() == '-' || s.next() == '+' {
+        if s.next() == '-' { sign = 0.0 - sign }
+        s.at += 1
+    }
+    if s.next() == '(' {
+        if s.depth == MAX_BRACKETS { return .None }
+        s.depth += 1
+        s.at += 1
+        let value = s.sum()?
+        if s.next() != ')' { return .None }
+        s.at += 1
+        s.depth -= 1
+        return .Some(sign * value)
+    }
+    let start = s.at
+    while s.at < s.text.len() && ((s.text.byte(s.at) >= '0' && s.text.byte(s.at) <= '9') || s.text.byte(s.at) == '.') { s.at += 1 }
+    if start == s.at { return .None }
+    .Some(sign * office_files.number_of(s.text[start..s.at])?)
+}

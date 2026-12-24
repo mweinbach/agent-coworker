@@ -179,8 +179,13 @@ fn State.group(mut r: State, src: Source, node: office_files.NodeId, transform: 
     let next = x.first_element(node)
     while next is .Some(child) {
         next = x.next_element(child)
-        let .Some(props) = shape_props(x, child) else { continue }
-        let place = x.child(props, "a:xfrm")
+        // Charts and diagrams in a group are in a frame, which says itself where it is.
+        let is_frame = x.is(child, "wpg:graphicFrame")
+        let place: Option<office_files.NodeId> = .None
+        if is_frame { place = x.child(child, "wpg:xfrm") } else {
+            let .Some(props) = shape_props(x, child) else { continue }
+            place = x.child(props, "a:xfrm")
+        }
         let .Some(at) = pair_at(x, place, "a:off", "x", "y") else { continue }
         let .Some(size) = pair_at(x, place, "a:ext", "cx", "cy") else { continue }
         let inner = drawing.Rect.new(
@@ -189,7 +194,12 @@ fn State.group(mut r: State, src: Source, node: office_files.NodeId, transform: 
             std.f64.clamp(size.x * across, 0.0 - FAR, FAR),
             std.f64.clamp(size.y * down, 0.0 - FAR, FAR),
         )
-        r.shape(src, child, inner, depth + 1, mut out)
+        if !is_frame {
+            r.shape(src, child, inner, depth + 1, mut out)
+            continue
+        }
+        let item = x.first_element(x.path(child, ["a:graphic", "a:graphicData"]) ?? continue)
+        if item is .Some(own) { r.shape(src, own, inner, depth + 1, mut out) }
     }
 }
 

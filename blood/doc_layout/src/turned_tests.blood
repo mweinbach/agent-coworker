@@ -106,3 +106,38 @@ test "beside text that is longer than a page, turned text is on the first one" {
     assert !lines.is_empty()
     for line in lines { assert line.rect.y >= 72.0 && line.rect.y + line.rect.h <= 720.0 }
 }
+
+/// The texts of a page in the order of the steps, with `^` before those that are turned back.
+fn standing(ops: Vec<drawing.Op>, is_back: bool, mut out: str) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push("${if is_back { "^" } else { "" }}${run.text}|")
+            .Group(g) => standing(g.ops, g.transform.ky < 0.0, mut out)
+            _ => {}
+        }
+    }
+}
+
+test "East Asian letters stay upright where the file says so" {
+    let words = "ab\u{65e5}\u{4e2d}"
+    let cell = "<w:tbl>$GRID${row_of("${cell_with(700, way("tbRlV"), para(words))}${cell_with(700, way("tbRl"), para(words))}")}</w:tbl>"
+    let said = ""
+    standing(page_of(cell)?.page.ops, false, mut said)
+    assert said == "ab|^\u{65e5}|^\u{4e2d}|ab\u{65e5}\u{4e2d}|end|"
+    let box = "<wps:wsp><wps:spPr/><wps:txbx><w:txbxContent>${para(words)}</w:txbxContent></wps:txbx><wps:bodyPr vert=\"eaVert\"/></wps:wsp>"
+    let old = "<w:p><w:r><w:pict><v:rect style=\"width:60pt;height:90pt\"><v:textbox style=\"layout-flow:vertical-ideographic\"><w:txbxContent>${para(words)}</w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"
+    for body in ["<w:p>${drawing_of(box, 60, 90)}</w:p>", old.clone()] {
+        let page = page_of(body)?
+        let shown = ""
+        standing(page.page.ops, false, mut shown)
+        assert shown == "ab|^\u{65e5}|^\u{4e2d}|end|"
+        assert turned_lines(page).len() == 1 && turned_lines(page)[0].turn == .Down
+    }
+}
+
+test "text in older drawings goes down or up" {
+    for (style, turn) in [("layout-flow:vertical", Turn.Down), ("layout-flow:vertical;mso-layout-flow-alt:bottom-to-top", Turn.Up), ("", Turn.Across)] {
+        let page = page_of("<w:p><w:r><w:pict><v:rect style=\"width:60pt;height:90pt\"><v:textbox style=\"$style\"><w:txbxContent>${para("along")}</w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>")?
+        assert page.lines[0].turn == turn
+    }
+}

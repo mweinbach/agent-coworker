@@ -33,20 +33,46 @@ fn box_node(x: office_files.Xml, shape: doc_files.Shape) -> Option<office_files.
 
 /// Which way the text of a box goes.
 fn box_turn(x: office_files.Xml, shape: doc_files.Shape) -> Turn {
-    let .Some(node) = box_node(x, shape) else { return .Across }
-    let .Some(body) = x.child(node, "wps:bodyPr") else { return .Across }
-    match x.attr(body, "vert") ?? "" {
+    match box_way(x, shape) {
         "vert" | "eaVert" => .Down
         "vert270" => .Up
         _ => .Across
     }
 }
 
+/// The direction of the text in a box, by the names of new drawings.
+fn box_way(x: office_files.Xml, shape: doc_files.Shape) -> str {
+    if box_node(x, shape) is .Some(node) { return if x.child(node, "wps:bodyPr") is .Some(body) { "${x.attr(body, "vert") ?? ""}" } else { "" } }
+    let style = old_box_style(x, shape) ?? ""
+    match css_value(style, "layout-flow") ?? "" {
+        "vertical" => if css_value(style, "mso-layout-flow-alt") == .Some("bottom-to-top") { "vert270" } else { "vert" }
+        "vertical-ideographic" => "eaVert"
+        _ => ""
+    }
+}
+
+/// The style of the `v:textbox` of an older drawing.
+fn old_box_style(x: office_files.Xml, shape: doc_files.Shape) -> Option<str> {
+    if shape.text.is_empty() { return .None }
+    let at = shape.text[0].node()
+    for _ in 0..3 {
+        at = x.parent(at)?
+        if x.is(at, "v:textbox") { return .Some("${x.attr(at, "style")?}") }
+    }
+    .None
+}
+
+/// Whether East Asian letters stay upright in a cell with turned text. With `tbRl` and `btLr` they are turned like all others.
+fn has_upright_letters(x: office_files.Xml, cell: doc_files.Cell) -> bool {
+    let .Some(props) = x.child(cell.node, "tcPr") else { return false }
+    (x.val(props, "textDirection") ?? "") == "tbRlV"
+}
+
 /// The least and the most room that a paragraph asks for.
 fn para_fit(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, p: doc_files.Para) -> (f64, f64) {
-    told.work += p.text.len() + 50
+    told.work += p.text.len() + 50 + work_of_equations(p)
     let shown = Shown {}
-    shown.add_para(mut fonts, env, p, env.styles.least_room, Context {})
+    shown.add_para(mut fonts, env, p, env.styles.least_room, Context { is_fitted: true })
     let indents = indents_of(p.props)
     let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0)
     // What comes after so much is wider than any page.
@@ -119,10 +145,11 @@ fn turned_size(
     .Some(out)
 }
 
-/// Draws blocks turned in an area, which is the one for the text.
+/// Draws blocks turned in an area, which is the one for the text. With `is_upright`, Chinese, Japanese and Korean letters aren't
+/// turned.
 fn Painter.turned(
     mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, area: drawing.Rect, turn: Turn, align: doc_files.CellAlign,
-    context: Context,
+    is_upright: bool, context: Context,
 ) {
     let size = measure_blocks(mut fonts, mut c.told, env, blocks, std.f64.max(area.h, 4.0), context, 0)
     let free = std.f64.max(area.w - size.height, 0.0)
@@ -137,10 +164,12 @@ fn Painter.turned(
     }
     let own = drawing.Rect { x: 0.0, y: 0.0, w: std.f64.max(area.h, 4.0), h: size.height }
     let (lines, boxes, outer) = (c.lines.len(), c.boxes.len(), c.frame)
+    let (places, bookmarks) = (c.places.len(), c.bookmarks.len())
     let changed = std.mem.take(mut c.changed)
     c.frame = Frame { page: own, text: own }
     let around = std.mem.take(mut c.ops)
     c.blocks(mut fonts, env, blocks, size, Spot.at(0), Spot.at(size.strips.len()), 0.0, 0.0, own.w, context)
+    if is_upright { c.ops = fonts.stand_up(c.ops) }
     c.end_group(move around, place, .None)
     c.frame = outer
     // Beside such text there is one line for all of it.
@@ -148,6 +177,8 @@ fn Painter.turned(
     c.changed = move changed
     for i in lines..c.lines.len() { c.lines[i].turn_by(place, turn) }
     for i in boxes..c.boxes.len() { c.boxes[i].rect = turned_rect(c.boxes[i].rect, place) }
+    for i in places..c.places.len() { c.places[i].at = place.apply(c.places[i].at) }
+    for i in bookmarks..c.bookmarks.len() { c.bookmarks[i].at = place.apply(c.bookmarks[i].at) }
 }
 
 fn turned_rect(r: drawing.Rect, by: drawing.Transform) -> drawing.Rect {

@@ -65,6 +65,8 @@ priv fn page_span(raw: str) -> (u64, u64) fails { Error } {
 pub fn read_file(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, request: ReadRequest, progress: office_files.Progress,
 ) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    // Whatever uses the fonts next can have others with the same names.
+    defer fonts.drop_embedded()
     let block = given(request.block)
     let pages: Option<(u64, u64)> = .None
     if given(request.pages) is .Some(raw) { pages = .Some(page_span(raw)?) }
@@ -223,6 +225,8 @@ priv fn push_report(mut out: str, edited: doc_edit.Edited) {
 pub fn create_file(
     mut fonts: drawing_text.TextFonts, spec: doc_edit.NewDocument, move options: doc_edit.EditOptions, progress: office_files.Progress,
 ) -> SavedFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    // Whatever uses the fonts next can have others with the same names.
+    defer fonts.drop_embedded()
     let doc_edit.Edited { bytes, notes, docx, .. } = create(mut fonts, spec, options, progress)?
     let l = Layout.new(mut fonts, Opened { docx, notes: [] }, doc_layout.Options {})
     let report = l.outline(mut fonts, progress)?
@@ -253,6 +257,8 @@ pub struct DrawnPages {
 pub fn draw_pages(
     mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, progress: office_files.Progress,
 ) -> DrawnPages needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    // Whatever uses the fonts next can have others with the same names.
+    defer fonts.drop_embedded()
     let opened = open(bytes)?
     look(progress)?
     let l = Layout.new(mut fonts, move opened, doc_layout.Options { show_changes: request.show_changes })
@@ -289,6 +295,8 @@ pub struct PdfFile {
 pub fn to_pdf(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, progress: office_files.Progress,
 ) -> PdfFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    // Whatever uses the fonts next can have others with the same names.
+    defer fonts.drop_embedded()
     let opened = open(bytes)?
     look(progress)?
     let l = Layout.new(mut fonts, move opened, doc_layout.Options {})

@@ -86,3 +86,29 @@ test "an edit in a text box changes the page of the next one" {
         assert other_than_new(mut pages, mut made, mut d, r.content, options) == ""
     }
 }
+
+/// A group of boxes next to each other, each 200 wide.
+fn group_of(height: u64, boxes: [str]) -> str {
+    let shapes = ""
+    for i in 0..boxes.len {
+        shapes.push("<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x=\"${i * 200 * 12_700}\" y=\"0\"/><a:ext cx=\"2413000\" cy=\"${height * 12_700}\"/></a:xfrm><a:prstGeom prst=\"rect\"/></wps:spPr>${boxes[i]}<wps:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/></wps:wsp>")
+    }
+    let whole = "cx=\"5080000\" cy=\"${height * 12_700}\""
+    drawing_of("<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext $whole/><a:chOff x=\"0\" y=\"0\"/><a:chExt $whole/></a:xfrm></wpg:grpSpPr>$shapes</wpg:wgp>", 400, height)
+}
+
+test "text goes on in the next box of a group, and in another group" {
+    let first = "<wps:txbx id=\"7\"><w:txbxContent>${para(count_words("a", 0, 100))}</w:txbxContent></wps:txbx>"
+    let body = "<w:p>${group_of(60, [first, "<wps:linkedTxbx id=\"7\" seq=\"1\"/>"])}</w:p>$NEW_PAGE<w:p>${group_of(400, ["<wps:linkedTxbx id=\"7\" seq=\"2\"/>"])}</w:p>"
+    let placed = lay_body("$body<w:sectPr>$PAGE</w:sectPr>")?
+    let (left, right): (u64, u64) = (0, 0)
+    for l in placed.pages[0].lines {
+        if l.rect.w < 20.0 || l.rect.w > 195.0 { continue }
+        assert l.rect.y + l.rect.h <= 132.5
+        if l.rect.x < 262.0 { left += 1 } else { right += 1 }
+    }
+    assert left > 1 && left == right
+    let all = words_on(placed.pages[0], "a")?
+    all.append_move(words_on(placed.pages[1], "a")?)
+    assert !words_on(placed.pages[1], "a")?.is_empty() && all == [n for n in 0u64..100]
+}

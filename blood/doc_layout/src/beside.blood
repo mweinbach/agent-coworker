@@ -44,8 +44,11 @@ fn Pages.place_anchored(mut p: Pages, s: Source, at: Cursor, b: BlockAt, para: d
     for i in 0..para.pieces.len() {
         let .Some(object) = para.object_of(para.pieces[i]) else { continue }
         if object.anchor is .Some(anchor) {
-            let around = around_of(p.env(s, b.note).x, object, anchor)
-            let own = doc_files.Anchor { wrap: around.wrap, ..anchor.clone() }
+            let x = p.env(s, b.note).x
+            let around = around_of(x, object, anchor)
+            let facing = facing_of(x, object, anchor, .Some(p.fresh[on].number))
+            if facing.is_sided { p.fresh[on].is_sided = true }
+            let own = doc_files.Anchor { wrap: around.wrap, ..facing.anchor }
             let rect = p.anchor_rect(at, own, object.width, object.height, y)
             if around.wrap != .None { p.fresh[on].floats.push(around.float(rect)) }
             p.place(Item {
@@ -98,8 +101,16 @@ fn is_in_word(c: u32) -> bool {
 /// Whether a line that ends here splits a word.
 fn splits_word(text: str, at: u64) -> bool {
     if at == 0 || at >= text.len() { return false }
-    let before = std.text.decode_char(text, text.floor_char_boundary(at - 1))
-    is_in_word(before.c) && is_in_word(std.text.decode_char(text, at).c)
+    let before = std.text.decode_char(text, text.floor_char_boundary(at - 1)).c
+    let after = std.text.decode_char(text, at).c
+    // The room before an equation stays with it.
+    (is_in_word(before) && is_in_word(after)) || before == STAYS_CHAR
+}
+
+/// Whether something in a line that can't be split goes past the end of its room.
+fn is_too_wide(line: drawing_text.Line, width: f64) -> bool {
+    for o in line.objects { if o.object.id >= FIRST_BOX && o.object.id < SPACE_OBJECT && o.rect.x + o.rect.w > width + 0.5 { return true } }
+    false
 }
 
 /// Lays out the lines that are left again when something is beside them, or was on the page before.
@@ -107,9 +118,9 @@ fn Pages.fit_beside(
     mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, para: doc_files.Para, y: f64, mut left: LinesLeft,
 ) needs { drawing_fonts.FontFiles } fails { Halt } {
     let width = p.column_width(at)
-    if left.own.is_empty() && left.width == width && p.fresh[p.on()].floats.is_empty() { return }
+    if left.own.is_empty() && left.width == width && p.floats_here().is_empty() { return }
     let column = p.text_column(at)
-    let is_near = has_float_near(p.fresh[p.on()].floats, column, y, p.height_left(b, left, std.f64.max(at.bottom - y, 0.0) + 100.0))
+    let is_near = has_float_near(p.floats_here(), column, y, p.height_left(b, left, std.f64.max(at.bottom - y, 0.0) + 100.0))
     if !is_near {
         if left.own.is_empty() && left.width == width { return }
         if left.is_start {
@@ -124,7 +135,7 @@ fn Pages.fit_beside(
     }
     let usual: f64 = 12.0
     if !p.para_at(b).lines.is_empty() { usual = p.para_at(b).lines[0].height }
-    let floats = p.fresh[p.on()].floats.clone()
+    let floats = p.floats_here()
     let told = std.mem.take(mut p.told)
     let own = fonts.with_reader() { mut f =>
         let r = make_ready(mut f, p.env(s, b.note).on_grid(p.pitch_at(b)), para, width, p.context_of(b.note))
@@ -185,7 +196,7 @@ fn lay_beside(
             }
             // A word that is too long for this place goes to the next one that has room for it.
             let next = if layout.lines.len() > 1 { w.start + layout.lines[1].start } else { length }
-            if can_wait && w.width < column.width && splits_word(r.shown.text, next) { continue }
+            if can_wait && w.width < column.width && (splits_word(r.shown.text, next) || is_too_wide(layout.lines[0], w.width)) { continue }
             if height > 0.0 {
                 w.gap = 0.0 - height
                 y -= height

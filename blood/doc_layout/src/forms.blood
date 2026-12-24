@@ -1,0 +1,257 @@
+// Shapes that need more than a simple outline in one color: unusual and free forms, gradients, patterns, pictures, dashes,
+// arrowheads and shadows. They are the same in documents and presentations, so [[slide_layout]] draws them.
+
+namespace doc_layout
+
+/// More steps in a free form of an older drawing aren't drawn.
+const MAX_FORM_STEPS: u64 = 20000
+
+/// The `wps:wsp` elements of a `w:drawing`, in the order of its shapes. Those in the text of a shape belong to other drawings.
+fn forms_in(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    if !x.is(node, "drawing") { return out }
+    let next = x.next_inside(node, node)
+    while next is .Some(at) {
+        if x.is(at, "txbxContent") {
+            next = x.next_after(node, at)
+            continue
+        }
+        if x.is(at, "wps:wsp") { out.push(at) }
+        next = x.next_inside(node, at)
+    }
+    out
+}
+
+/// Whether a shape has something that [[preset_path]] with one color and one line doesn't show.
+fn is_rich(x: office_files.Xml, form: office_files.NodeId) -> bool {
+    let props = x.child(form, "wps:spPr") ?? return false
+    if x.child(props, "a:custGeom").is_some() { return true }
+    if x.child(props, "a:prstGeom") is .Some(g) {
+        let name = x.attr(g, "prst") ?? "rect"
+        // What nobody knows is a rectangle, whatever else it has.
+        if preset_path(name, drawing.Rect.new(0.0, 0.0, 10.0, 10.0)).is_none() { return slide_files.preset_shape(name, [], 10.0, 10.0).is_some() }
+        if name != "rect" && name != "ellipse" { if x.child(g, "a:avLst") is .Some(list) { if x.child(list, "a:gd").is_some() { return true } } }
+    }
+    for tag in ["a:gradFill", "a:pattFill", "a:blipFill"] { if x.child(props, tag).is_some() { return true } }
+    if x.child(props, "a:effectLst") is .Some(list) { if x.first_element(list).is_some() { return true } }
+    if x.child(props, "a:ln") is .Some(line) {
+        for tag in ["a:headEnd", "a:tailEnd"] { if x.child(line, tag) is .Some(end) { if (x.attr(end, "type") ?? "none") != "none" { return true } } }
+        if x.child(line, "a:prstDash") is .Some(dash) { if (x.attr(dash, "val") ?? "solid") != "solid" { return true } }
+        if x.child(line, "a:custDash").is_some() || x.child(line, "a:gradFill").is_some() || (x.attr(line, "cmpd") ?? "sng") != "sng" { return true }
+    }
+    false
+}
+
+/// A shape as a slide has it, without its text, its place and how it's turned.
+fn slide_shape(x: office_files.Xml, form: office_files.NodeId, w: i64, h: i64) -> str {
+    let out = "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$w\" cy=\"$h\"/></a:xfrm>"
+    if x.child(form, "wps:spPr") is .Some(props) {
+        let next = x.first_element(props)
+        while next is .Some(at) {
+            if !x.is(at, "a:xfrm") && !x.is(at, "a:extLst") { out.push(x.outer(at)) }
+            next = x.next_element(at)
+        }
+    }
+    out.push("</p:spPr>")
+    if x.child(form, "wps:style") is .Some(style) {
+        out.push("<p:style>")
+        let next = x.first_element(style)
+        while next is .Some(at) {
+            out.push(x.outer(at))
+            next = x.next_element(at)
+        }
+        out.push("</p:style>")
+    }
+    out.push("</p:sp>")
+    out
+}
+
+/// Draws a shape without its text.
+fn Shelf.form(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) -> DrawnGraphic needs { drawing_fonts.FontFiles } {
+    let x: view office_files.Xml = docx.package.trees[at.tree]
+    let (w, h) = (emu_of(at.width), emu_of(at.height))
+    let made = try {
+        let p = one_slide(docx, slide_shape(x, at.node, w, h), w, h)?
+        for blip in x.find_all(at.node, "a:blip") {
+            let id = x.attr(blip, "embed") ?? continue
+            if linked_part(docx, docx.part_of(at.tree), id) is .Some(part) { p.put_relation(ONE_SLIDE, id, "image", .Part(p.import_part(docx.package, part)?))? }
+        }
+        p
+    }
+    let .Ok(package) = move made else { return DrawnGraphic {} }
+    s.draw_slide(mut fonts, move package, "shape") ?? DrawnGraphic {}
+}
+
+/// The handles of a preset that are moved.
+fn adjusts_of(x: office_files.Xml, form: office_files.NodeId) -> Vec<slide_files.Adjust> {
+    let out: Vec<slide_files.Adjust> = []
+    let list = x.path(form, ["wps:spPr", "a:prstGeom", "a:avLst"]) ?? return out
+    for guide in x.all(list, "a:gd") {
+        if out.len() >= 64 { break }
+        let words = std.text.split_whitespace(x.attr(guide, "fmla") ?? "")
+        if words.len() != 2 || words[0] != "val" { continue }
+        if office_files.number_of(words[1]) is .Some(value) { out.push(slide_files.Adjust { name: "${x.attr(guide, "name") ?? ""}", value }) }
+    }
+    out
+}
+
+/// Where the text of a shape goes: an ellipse or an arrow has less room for it than its area is.
+fn text_area(x: office_files.Xml, form: Option<office_files.NodeId>, name: str, area: drawing.Rect) -> drawing.Rect {
+    if name == "rect" { return area }
+    let adjusts: Vec<slide_files.Adjust> = if form is .Some(node) { adjusts_of(x, node) } else { [] }
+    let room = (slide_files.preset_shape(name, adjusts, area.w, area.h) ?? return area).text ?? return area
+    if !(room.w > 0.0 && room.h > 0.0) { return area }
+    drawing.Rect { x: area.x + room.x, y: area.y + room.y, w: room.w, h: room.h }
+}
+
+/// The presets that an older drawing has numbers for.
+const OLD_FORMS: [(u64, str); 40] = [
+    (1, "rect"), (2, "roundRect"), (3, "ellipse"), (4, "diamond"), (5, "triangle"), (6, "rtTriangle"), (7, "parallelogram"), (8, "trapezoid"),
+    (9, "hexagon"), (10, "octagon"), (11, "plus"), (12, "star5"), (13, "rightArrow"), (15, "homePlate"), (16, "cube"), (20, "line"), (22, "can"),
+    (32, "straightConnector1"), (55, "chevron"), (56, "pentagon"), (61, "wedgeRectCallout"), (62, "wedgeRoundRectCallout"), (63, "wedgeEllipseCallout"),
+    (65, "foldedCorner"), (66, "leftArrow"), (67, "downArrow"), (68, "upArrow"), (69, "leftRightArrow"), (70, "upDownArrow"), (74, "heart"),
+    (84, "bevel"), (96, "smileyFace"), (98, "horizontalScroll"), (106, "cloudCallout"), (109, "flowChartProcess"), (110, "flowChartDecision"),
+    (114, "flowChartDocument"), (116, "flowChartTerminator"), (183, "sun"), (202, "rect"),
+]
+
+/// The outline of a shape of the older kind: its own path, that of its type, or that of the preset with its number.
+fn old_form(x: office_files.Xml, node: office_files.NodeId, area: drawing.Rect) -> Option<drawing.Path> {
+    let shape = old_shape(x, node)?
+    let kind = x.attr(shape, "type") ?? ""
+    let owner = shape
+    if x.attr(shape, "path").is_none() && kind != "" {
+        for at in x.find_all(node, "v:shapetype") { if kind == "#${x.attr(at, "id") ?? ""}" { owner = at } }
+    }
+    let raw = x.attr(owner, "path") ?? ""
+    let own: Option<drawing.Path> = if raw == "" { .None } else { old_path(raw, pair_of(x.attr(owner, "coordorigin") ?? "", 0.0), pair_of(x.attr(owner, "coordsize") ?? "", 1000.0), area) }
+    if own.is_some() { return own }
+    let start = kind.len()
+    while start > 0 && kind.byte(start - 1) >= '0' && kind.byte(start - 1) <= '9' { start -= 1 }
+    let number = office_files.number_of(kind[start..]) ?? (office_files.number_of(x.attr(owner, "o:spt") ?? "")?)
+    for (id, name) in OLD_FORMS {
+        if id.to_f64() != number { continue }
+        let out = drawing.Path {}
+        for outline in slide_files.preset_shape(name, [], area.w, area.h)?.outlines {
+            for s in outline.path.transformed(drawing.Transform.translate(area.x, area.y)).segments { out.segments.push(s) }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+fn pair_of(raw: str, usual: f64) -> drawing.Point {
+    let parts = raw.split(",")
+    let x: f64 = office_files.number_of(parts[0].trim()) ?? usual
+    let y: f64 = if parts.len() > 1 { office_files.number_of(parts[1].trim()) ?? usual } else { usual }
+    drawing.Point.at(x, y)
+}
+
+/// The numbers after a command of an old path. One that is left out is 0. None for those that are formulas.
+fn old_numbers(raw: str) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    if raw.trim() == "" { return .Some(out) }
+    for piece in raw.split(",") {
+        let words = std.text.split_whitespace(piece)
+        if words.is_empty() { out.push(0.0) }
+        for word in words {
+            let value = office_files.number_of(word)?
+            if !(value > -1.0e9 && value < 1.0e9) { return .None }
+            out.push(value)
+        }
+    }
+    .Some(out)
+}
+
+/// Reads the `path` of an older drawing, such as `m0,0l100,0,100,50xe`. None for one with formulas or unusual commands.
+fn old_path(raw: str, origin: drawing.Point, size: drawing.Point, area: drawing.Rect) -> Option<drawing.Path> {
+    if size.x == 0.0 || size.y == 0.0 { return .None }
+    let place = drawing.Transform.translate(0.0 - origin.x, 0.0 - origin.y).then(drawing.Transform.scale(area.w / size.x, area.h / size.y))
+        .then(drawing.Transform.translate(area.x, area.y))
+    let out = drawing.Path {}
+    let now = drawing.Point {}
+    let i: u64 = 0
+    while i < raw.len() {
+        if !is_letter(raw.byte(i)) {
+            if raw.byte(i) != ' ' && raw.byte(i) != ',' { return .None }
+            i += 1
+            continue
+        }
+        let start = i
+        i += 1
+        // Some commands have two letters, and those with one letter that end a path have no numbers.
+        let is_long = match raw.byte(start) { 'n' | 'w' | 'a' | 'q' => true, _ => false }
+        if is_long && i < raw.len() { i += 1 }
+        let end = i
+        while end < raw.len() && !is_letter(raw.byte(end)) { end += 1 }
+        if !raw.is_char_boundary(i) { return .None }
+        let n = old_numbers(raw[i..end])?
+        if out.segments.len() + n.len() > MAX_FORM_STEPS { return .None }
+        let command = raw[start..i]
+        i = end
+        match command {
+            "m" | "t" if n.len() >= 2 => {
+                now = if command == "m" { drawing.Point.at(n[0], n[1]) } else { drawing.Point.at(now.x + n[0], now.y + n[1]) }
+                out.segments.push(.Move(place.apply(now)))
+            }
+            "l" | "r" => {
+                for k in 0..n.len() / 2 {
+                    now = if command == "l" { drawing.Point.at(n[k * 2], n[k * 2 + 1]) } else { drawing.Point.at(now.x + n[k * 2], now.y + n[k * 2 + 1]) }
+                    out.segments.push(.Line(place.apply(now)))
+                }
+            }
+            "c" | "v" => {
+                for k in 0..n.len() / 6 {
+                    let from = if command == "c" { drawing.Point {} } else { now }
+                    let p = [drawing.Point.at(from.x + n[k * 6 + j * 2], from.y + n[k * 6 + j * 2 + 1]) for j in 0..3]
+                    out.segments.push(.Cubic(place.apply(p[0]), place.apply(p[1]), place.apply(p[2])))
+                    now = p[2]
+                }
+            }
+            "qx" | "qy" => {
+                let across = command == "qx"
+                for k in 0..n.len() / 2 {
+                    let to = drawing.Point.at(n[k * 2], n[k * 2 + 1])
+                    let corner = if across { drawing.Point.at(to.x, now.y) } else { drawing.Point.at(now.x, to.y) }
+                    out.segments.push(.Cubic(place.apply(middle(now, corner, 0.5523)), place.apply(middle(to, corner, 0.5523)), place.apply(to)))
+                    now = to
+                    across = !across
+                }
+            }
+            "wa" | "wr" | "at" | "ar" => {
+                for k in 0..n.len() / 8 {
+                    let a = [n[k * 8 + j] for j in 0..8]
+                    let is_new = command == "wr" || command == "ar"
+                    let last = out.segments.len()
+                    now = old_arc(mut out, place, a, command == "wa" || command == "wr")
+                    if !is_new && last > 0 { if out.segments[last] is .Move(p) { out.segments[last] = .Line(p) } }
+                }
+            }
+            "x" => if !out.is_empty() { out.close() }
+            "e" | "nf" | "ns" => {}
+            _ => return .None
+        }
+    }
+    if out.is_empty() { return .None }
+    if !(out.segments[0] is .Move(_)) { return .None }
+    .Some(out)
+}
+
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// A part of an ellipse in the rectangle of the first four numbers, between the directions of two points. Gives its end.
+fn old_arc(mut out: drawing.Path, place: drawing.Transform, a: Vec<f64>, is_clockwise: bool) -> drawing.Point {
+    let (cx, cy, rx, ry) = ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0, (a[2] - a[0]).abs() / 2.0, (a[3] - a[1]).abs() / 2.0)
+    if rx == 0.0 || ry == 0.0 { return drawing.Point.at(a[6], a[7]) }
+    let from = std.f64.atan2((a[5] - cy) / ry, (a[4] - cx) / rx)
+    let to = std.f64.atan2((a[7] - cy) / ry, (a[6] - cx) / rx)
+    let sweep = std.f64.rem_euclid(if is_clockwise { to - from } else { from - to }, 2.0 * std.f64.PI)
+    if sweep < 0.0001 { sweep = 2.0 * std.f64.PI }
+    if !is_clockwise { sweep = 0.0 - sweep }
+    let last = drawing.Point {}
+    for i in 0..=32 {
+        let angle = from + sweep * i.to_f64() / 32.0
+        last = drawing.Point.at(cx + rx * std.f64.cos(angle), cy + ry * std.f64.sin(angle))
+        out.segments.push(if i == 0 { .Move(place.apply(last)) } else { .Line(place.apply(last)) })
+    }
+    last
+}

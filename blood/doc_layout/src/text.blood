@@ -17,11 +17,16 @@ struct Context {
     background: Option<drawing.Color> = .None
     /// Whether places on the page mean those in the cell that the text is in.
     is_in_cell: bool = false
+    /// Whether the text is only laid out to find out how much room it asks for.
+    is_fitted: bool = false
 }
 
 fn Context.on(c: Context, background: Option<drawing.Color>) -> Context {
     Context { page: c.page.clone(), note: c.note.clone(), background: either(background, c.background), is_in_cell: c.is_in_cell }
 }
+
+/// The number of the page that the text is on, for what has its place on the page. None in a cell.
+fn Context.number(c: Context) -> Option<i64> { if c.is_in_cell { .None } else if c.page is .Some(page) { .Some(page.number) } else { .None } }
 
 /// The same for a cell.
 fn Context.in_cell(c: Context, background: Option<drawing.Color>) -> Context {
@@ -33,7 +38,7 @@ fn Context.in_cell(c: Context, background: Option<drawing.Color>) -> Context {
 /// What a layout needs to know besides the text.
 @derive(Copy)
 struct Env {
-    settings: view doc_files.Settings
+    formats: view doc_files.Formats
     marks: view Marks
     /// The part of the file that the text is in.
     x: view office_files.Xml
@@ -78,6 +83,8 @@ struct Shown {
     boxes: Vec<LineBox> = []
     /// Where tracked changes begin and end in the laid out text, when they are shown.
     changes: Vec<(u64, u64)> = []
+    /// Lines under, through and around the text that are more than plain ones.
+    marks: Vec<TextMark> = []
     is_ended_by_break: bool = false
 }
 
@@ -191,7 +198,7 @@ fn style_of(p: doc_files.RunProps, background: Option<drawing.Color>) -> drawing
     drawing_text.TextStyle {
         family: family ?? "Times New Roman", east_asian_family: p.font_east_asia.clone(), size: size * scale,
         emphasis: drawing_fonts.Emphasis { bold: p.bold == .Some(true), italic: p.italic == .Some(true) }, color,
-        underline: p.underline == .Some(true), strike: p.strike == .Some(true), highlight, baseline_shift: shift + (p.position ?? 0.0),
+        underline: p.underline == .Some(true), strike: p.strike == .Some(true) || p.double_strike == .Some(true), highlight, baseline_shift: shift + (p.position ?? 0.0),
         letter_spacing: p.spacing ?? 0.0, kerning: p.kern == .Some(true), link: .None,
     }
 }
@@ -201,28 +208,43 @@ fn automatic(behind: Option<drawing.Color>) -> drawing.Color {
     drawing.BLACK
 }
 
+/// The color of text that somebody put in or took out.
+const MARKED_COLOR: drawing.Color = drawing.Color { r: 192, g: 32, b: 32, a: 255 }
+
 fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 
 /// Adds the text of a paragraph, for a column of this width.
 fn Shown.add_para(mut s: Shown, mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context) {
     let background = either(color_in(p.props.fill), context.background)
     let field_shown: Option<u32> = .None
+    let formulas: Map<office_files.NodeId, FormulaResult> = Map.new()
+    let formula_shown: u64 = 0
+    if context.page is .Some(page) { for code in p.fields { if formulas.is_empty() && is_formula(code) { formulas = page.formulas(env.x, p) } } }
     // The pieces before this one are in a box.
     let next: u64 = 0
     let change_from: Option<u64> = .None
+    let mark: Option<TextMark> = .None
     for i in 0..p.pieces.len() {
         if i < next { continue }
         let piece = p.pieces[i]
         if change_from is .Some(from) { s.changes.push((from, s.text.len())) }
         change_from = .None
+        s.end_mark(mark)
         let style = style_of(p.look_of(piece), background)
+        mark = TextMark.of(p, piece, s.text.len(), mut style)
         if p.link_of(piece) is .Some(link) { style.link = .Some("$link") }
         if env.is_marked_up {
             if p.change_of(piece) is .Some(change) {
                 change_from = .Some(s.text.len())
-                style.color = drawing.Color.rgb(192, 32, 32)
+                style.color = MARKED_COLOR
                 if change.is_insertion { style.underline = true } else { style.strike = true }
             }
+        }
+        if formulas.get_view(piece.node) is .Some(result) {
+            s.styles.push(style)
+            s.add(if result.id == formula_shown { "" } else { result.text.clone() }, piece.start, piece.end)
+            formula_shown = result.id
+            continue
         }
         // The result of a field for the number of a page is from another page.
         if context.page is .Some(page) {
@@ -237,7 +259,7 @@ fn Shown.add_para(mut s: Shown, mut fonts: drawing_text.FontReader, env: Env, p:
             }
         }
         field_shown = .None
-        if line_boxes(mut fonts, env, p, i, width, background) is .Some(made) {
+        if line_boxes(mut fonts, env, s, p, i, width, background, context.is_fitted) is .Some(made) {
             let (boxes, end) = made
             next = end
             s.add_boxes(boxes.clone(), style, piece.start, p.pieces[end - 1].end)
@@ -301,6 +323,7 @@ fn Shown.add_para(mut s: Shown, mut fonts: drawing_text.FontReader, env: Env, p:
         s.is_ended_by_break = false
     }
     if change_from is .Some(from) { s.changes.push((from, s.text.len())) }
+    s.end_mark(mark)
     if env.is_marked_up && p.mark_change().is_some() { s.changes.push((s.text.len(), s.text.len())) }
 }
 
@@ -363,7 +386,7 @@ fn options_of(env: Env, p: doc_files.Para, width: f64) -> drawing_text.Paragraph
     drawing_text.ParagraphOptions {
         width: .Some(std.f64.max(width, 1.0)), align: align_of(p.props.justify ?? .Start, is_rtl), indent: indents.left,
         first_line_indent: indents.first, indent_right: indents.right, line_height: line_height_of(p.props.line), tabs,
-        default_tab: env.settings.default_tab, right_to_left: is_rtl, empty_style: style_of(p.mark(), .None),
+        default_tab: env.formats.settings.default_tab, right_to_left: is_rtl, empty_style: style_of(p.mark(), .None),
     }
 }
 

@@ -1,0 +1,122 @@
+/// Charts and diagrams on pages.
+namespace doc_layout
+
+const GRAPH_NAMES: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\" xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\" xmlns:r=\"$RELS\""
+
+/// A document with parts of any name. The relations are their id, their kind and the part that they lead to.
+fn document_of(body: str, relations: [(str, str, str)], others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let list = ""
+    for i in 0..relations.len {
+        let (id, kind, target) = relations[i]
+        list.push("<Relationship Id=\"$id\" Type=\"${if kind.contains(":") { kind } else { "$RELS/$kind" }}\" Target=\"$target\"/>")
+    }
+    let parts: Vec<(str, str)> = [
+        ("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$list</Relationships>"),
+        ("word/document.xml", "<w:document $NAMESPACES><w:body>$body<w:sectPr>$PAGE</w:sectPr></w:body></w:document>"),
+    ]
+    for i in 0..others.len { parts.push((others[i].0.clone(), others[i].1.clone())) }
+    office_files.build_package(parts)?
+}
+
+/// A chart with bars, and the names and numbers of these categories.
+fn bar_chart(names: [str], values: [str]) -> str {
+    let (texts, numbers) = ("", "")
+    for i in 0..names.len {
+        texts.push("<c:pt idx=\"$i\"><c:v>${names[i]}</c:v></c:pt>")
+        numbers.push("<c:pt idx=\"$i\"><c:v>${values[i]}</c:v></c:pt>")
+    }
+    let count = "<c:ptCount val=\"${names.len}\"/>"
+    let series = "<c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:cat><c:strRef><c:strCache>$count$texts</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache>$count$numbers</c:numCache></c:numRef></c:val></c:ser>"
+    let axes = "<c:catAx><c:axId val=\"1\"/><c:axPos val=\"b\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:axPos val=\"l\"/><c:crossAx val=\"1\"/></c:valAx>"
+    "<c:chartSpace $GRAPH_NAMES><c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea><c:barChart><c:barDir val=\"col\"/>$series<c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>$axes</c:plotArea></c:chart></c:chartSpace>"
+}
+
+/// A `w:drawing` in the text with something in it.
+fn drawing_of(inner: str, width: u64, height: u64) -> str {
+    "<w:r><w:drawing><wp:inline><wp:extent cx=\"${width * 12700}\" cy=\"${height * 12700}\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"any\">$inner</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+}
+
+fn chart_link(id: str) -> str { "<c:chart $GRAPH_NAMES r:id=\"$id\"/>" }
+
+/// How many paths have this color in them.
+fn colored_in(ops: Vec<drawing.Op>, color: drawing.Color) -> u64 {
+    let out: u64 = 0
+    for op in ops {
+        match op {
+            .Path(p) => if p.fill == .Some(.Solid(color)) { out += 1 }
+            .Group(g) => out += colored_in(g.ops, color)
+            _ => {}
+        }
+    }
+    out
+}
+
+const FIRST_ACCENT: drawing.Color = drawing.Color { r: 0x12, g: 0x34, b: 0x56, a: 255 }
+
+const DOC_THEME: str = "<a:theme $GRAPH_NAMES><a:themeElements><a:clrScheme name=\"x\"><a:accent1><a:srgbClr val=\"123456\"/></a:accent1></a:clrScheme></a:themeElements></a:theme>"
+
+test "charts are drawn in the text, in text boxes and in groups, with the colors of the document" {
+    let group = "<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"5080000\" cy=\"1270000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"5080000\" cy=\"1270000\"/></a:xfrm></wpg:grpSpPr><wpg:graphicFrame><wpg:cNvPr id=\"4\" name=\"\"/><wpg:cNvFrPr/><wpg:xfrm><a:off x=\"2540000\" y=\"0\"/><a:ext cx=\"2540000\" cy=\"1270000\"/></wpg:xfrm><a:graphic><a:graphicData uri=\"c\">${chart_link("c2")}</a:graphicData></a:graphic></wpg:graphicFrame></wpg:wgp>"
+    let box = "<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"3810000\" cy=\"1905000\"/></a:xfrm><a:prstGeom prst=\"rect\"/></wps:spPr><wps:txbx><w:txbxContent><w:p>${drawing_of(chart_link("c1"), 200, 100)}</w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>"
+    let cases: [(str, u64, f64); 3] = [(chart_link("c1"), 100, 72.0), (group, 100, 272.0), (box, 150, 79.2)]
+    for (inner, height, left) in cases {
+        let file = document_of("<w:p>${drawing_of(inner, 400, height)}</w:p>", [("c1", "chart", "charts/chart1.xml"), ("c2", "chart", "charts/chart1.xml"), ("t", "theme", "theme/theme1.xml")], [
+            ("word/charts/chart1.xml", bar_chart(["Alpha", "Beta"], ["3", "5"])), ("word/theme/theme1.xml", DOC_THEME),
+        ])?
+        let placed = lay(file)?
+        assert placed.notes.is_empty() && colored_in(placed.pages[0].page.ops, FIRST_ACCENT) == 2
+        let .Some(at) = glyphs_of(placed.pages[0].page.ops, "Alpha", 0.0, 0.0) else { assert false; return }
+        assert at.0 > left && at.0 < left + 200.0
+    }
+}
+
+test "the newer kinds of charts are drawn" {
+    let chart = "<cx:chartSpace $GRAPH_NAMES><cx:chartData><cx:data id=\"0\"><cx:strDim type=\"cat\"><cx:lvl ptCount=\"2\"><cx:pt idx=\"0\">Start</cx:pt><cx:pt idx=\"1\">Gain</cx:pt></cx:lvl></cx:strDim><cx:numDim type=\"val\"><cx:lvl ptCount=\"2\"><cx:pt idx=\"0\">10</cx:pt><cx:pt idx=\"1\">5</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"waterfall\"><cx:dataId val=\"0\"/></cx:series></cx:plotAreaRegion><cx:axis id=\"0\"><cx:catScaling/><cx:tickLabels/></cx:axis></cx:plotArea></cx:chart></cx:chartSpace>"
+    let one = drawing_of("<cx:chart $GRAPH_NAMES r:id=\"x1\"/>", 200, 100).replace("<w:r>", "").replace("</w:r>", "")
+    let placed = lay(document_of("<w:p><w:r><mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice Requires=\"cx1\">$one</mc:Choice></mc:AlternateContent></w:r></w:p>", [("x1", "chartEx", "charts/chartEx1.xml")], [("word/charts/chartEx1.xml", chart)])?)?
+    assert placed.notes.is_empty() && glyphs_of(placed.pages[0].page.ops, "Gain", 0.0, 0.0).is_some()
+}
+
+test "a chart that is missing or damaged is a gray box, and the pages say why" {
+    for (id, says) in [("none", "A chart that the file doesn't have is drawn as a gray box."), ("cut", "A chart that can't be read is drawn as a gray box."), ("web", "A chart that the file doesn't have is drawn as a gray box.")] {
+        let placed = lay(document_of("<w:p>${drawing_of(chart_link(id), 200, 100)}</w:p>${para("after")}", [("cut", "chart", "charts/cut.xml"), ("web", "chart", "charts/gone.xml")], [("word/charts/cut.xml", "<c:chartSpace")])?)?
+        assert placed.notes == [says.clone()] && glyphs_of(placed.pages[0].page.ops, "Chart", 0.0, 0.0).is_some()
+        assert text_on(placed.pages[0].page.ops).contains("after")
+    }
+}
+
+/// The data of a diagram with two texts, and the relation of its drawing.
+fn diagram_data(drawing: str) -> str {
+    let own = if drawing == "" { "" } else { "<dgm:extLst><a:ext uri=\"u\"><dsp:dataModelExt relId=\"$drawing\"/></a:ext></dgm:extLst>" }
+    "<dgm:dataModel $GRAPH_NAMES><dgm:ptLst><dgm:pt modelId=\"D\" type=\"doc\"/>${diagram_point("A", "Plan")}${diagram_point("B", "Build")}</dgm:ptLst><dgm:cxnLst><dgm:cxn modelId=\"1\" srcId=\"D\" destId=\"A\" srcOrd=\"0\"/><dgm:cxn modelId=\"2\" srcId=\"D\" destId=\"B\" srcOrd=\"1\"/></dgm:cxnLst>$own</dgm:dataModel>"
+}
+
+fn diagram_point(id: str, text: str) -> str { "<dgm:pt modelId=\"$id\"><dgm:t><a:bodyPr/><a:p><a:r><a:t>$text</a:t></a:r></a:p></dgm:t></dgm:pt>" }
+
+const DIAGRAM_SHAPES: str = "<dsp:drawing $GRAPH_NAMES><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId=\"A\"><dsp:nvSpPr><dsp:cNvPr id=\"0\" name=\"\"/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x=\"1270000\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"635000\"/></a:xfrm><a:prstGeom prst=\"chevron\"/><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr/><a:p><a:r><a:rPr sz=\"1200\"/><a:t>Plan</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"
+
+test "a diagram shows the drawing that Word made of it, or else its texts and a note" {
+    let links: [(str, str, str); 4] = [("d1", "diagramData", "diagrams/data1.xml"), ("d2", "diagramData", "diagrams/data2.xml"), ("rId9", DIAGRAM_LINK, "diagrams/drawing1.xml"), ("t", "theme", "theme/theme1.xml")]
+    let parts: [(str, str); 4] = [("word/diagrams/data1.xml", diagram_data("rId9")), ("word/diagrams/data2.xml", diagram_data("")), ("word/diagrams/drawing1.xml", DIAGRAM_SHAPES), ("word/theme/theme1.xml", DOC_THEME)]
+    let drawn = lay(document_of("<w:p>${drawing_of("<dgm:relIds $GRAPH_NAMES r:dm=\"d1\"/>", 300, 60)}</w:p>", links, parts)?)?
+    assert drawn.notes.is_empty() && colored_in(drawn.pages[0].page.ops, FIRST_ACCENT) == 1
+    let .Some(at) = glyphs_of(drawn.pages[0].page.ops, "Plan", 0.0, 0.0) else { assert false; return }
+    assert at.0 > 172.0 && at.0 < 272.0 && glyphs_of(drawn.pages[0].page.ops, "Build", 0.0, 0.0).is_none()
+    assert colored_in(drawn.pages[0].page.ops, drawing.WHITE) == 0
+    let list = lay(document_of("<w:p>${drawing_of("<dgm:relIds $GRAPH_NAMES r:dm=\"d2\"/>", 300, 60)}</w:p>", links, parts)?)?
+    assert list.notes == ["A SmartArt diagram without a stored drawing shows as a list of its texts."]
+    assert glyphs_of(list.pages[0].page.ops, "Plan", 0.0, 0.0).is_some() && glyphs_of(list.pages[0].page.ops, "Build", 0.0, 0.0).is_some()
+    let gone = lay(document_of("<w:p>${drawing_of("<dgm:relIds $GRAPH_NAMES r:dm=\"d3\"/>", 300, 60)}</w:p>", links, parts)?)?
+    assert gone.notes == ["A diagram that the file doesn't have is drawn as a gray box."]
+}
+
+test "charts and diagrams that are cut anywhere end, and so does the document around them" {
+    let chart = bar_chart(["Alpha", "Beta"], ["3", "1e308"])
+    let shapes = DIAGRAM_SHAPES.clone()
+    for i in 0..12 {
+        let a = "${chart[..chart.floor_char_boundary(chart.len() * i / 11)]}${if i % 2 == 0 { "" } else { "</c:chartSpace>" }}"
+        let b = "${shapes[..shapes.floor_char_boundary(shapes.len() * i / 11)]}${if i % 2 == 0 { "" } else { "</dsp:drawing>" }}"
+        let file = document_of("<w:p>${drawing_of(chart_link("c1"), 200, 100)}${drawing_of("<dgm:relIds $GRAPH_NAMES r:dm=\"d1\"/>", 5000, 1)}</w:p>${para("after")}", [("c1", "chart", "c.xml"), ("d1", "diagramData", "d.xml"), ("rId9", DIAGRAM_LINK, "s.xml")], [("word/c.xml", a), ("word/d.xml", diagram_data("rId9")), ("word/s.xml", b)])?
+        assert text_on(lay(file)?.pages[0].page.ops).contains("after")
+    }
+}

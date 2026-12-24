@@ -15,8 +15,12 @@ struct ParaLook {
     is_unnumbered: Option<bool> = .None
     /// Whether its lines are on the grid of the section.
     is_on_grid: Option<bool> = .None
+    /// Whether each line is as wide as the column, with the same room between all of its letters.
+    is_spread: Option<bool> = .None
     /// Where lines go down beside the text.
     bars: Vec<f64> = []
+    /// What the style says about the language of its text.
+    languages: Languages = Languages {}
 }
 
 fn fill<T: std.Copy>(mut own: Option<T>, move under: Option<T>) { if own.is_none() { own = under } }
@@ -25,6 +29,8 @@ fn ParaLook.fill_from(mut p: ParaLook, under: ParaLook) {
     if p.frame.is_none() { p.frame = under.frame.clone() }
     fill(mut p.is_unnumbered, under.is_unnumbered)
     fill(mut p.is_on_grid, under.is_on_grid)
+    fill(mut p.is_spread, under.is_spread)
+    p.languages.fill_from(under.languages)
     for b in under.bars { if p.bars.len() < MAX_BARS && !p.bars.contains(b) { p.bars.push(b) } }
 }
 
@@ -38,6 +44,7 @@ fn ParaLook.read(x: office_files.Xml, node: office_files.NodeId) -> ParaLook {
             "framePr" => out.frame = .Some(FrameLook.read(x, at))
             "suppressLineNumbers" => out.is_unnumbered = .Some(doc_files.is_on(x.attr(at, "val")))
             "snapToGrid" => out.is_on_grid = .Some(doc_files.is_on(x.attr(at, "val")))
+            "jc" => out.is_spread = .Some(x.attr_is(at, "val", "distribute"))
             "tabs" => for tab in x.all(at, "tab") {
                 if !x.attr_is(tab, "val", "bar") || out.bars.len() == MAX_BARS { continue }
                 if doc_files.twips(x.attr(tab, "pos") ?? "") is .Some(place) { out.bars.push(place) }
@@ -55,23 +62,39 @@ struct StyleLooks {
     normal: Option<str>
     /// Whether text in tables is on the grid of the section too.
     has_grid_in_tables: bool
+    /// Whether pictures can be elsewhere than the cell that they are anchored in, as before Word 2013.
+    can_leave_cells: bool
     /// Whether a style puts its paragraphs in frames.
     has_frames: bool
     /// The height of the lowest page without its margins, which text that is turned has to fit on.
     least_room: f64
+    /// What the settings say about equations.
+    math: drawing_math.Defaults
+    /// The languages of text that says nothing about them, and that of the document.
+    languages: Languages
+    language: str
 }
 
-fn StyleLooks.new() -> StyleLooks { StyleLooks { styles: std.BTreeMap.new(), usual: ParaLook {}, normal: .None, has_grid_in_tables: false, has_frames: false, least_room: 0.0 } }
+fn StyleLooks.new() -> StyleLooks { StyleLooks { styles: std.BTreeMap.new(), usual: ParaLook {}, normal: .None, has_grid_in_tables: false, can_leave_cells: false, has_frames: false, least_room: 0.0, math: drawing_math.Defaults {}, languages: Languages {}, language: "" } }
 
 fn StyleLooks.read(d: doc_files.Docx) -> StyleLooks {
     let out = StyleLooks.new()
     if d.related("settings") is .Some(tree) {
         let x: view office_files.Xml = d.package.trees[tree]
-        if x.child(x.root(), "compat") is .Some(compat) { out.has_grid_in_tables = is_on(x, compat, "adjustLineHeightInTable") }
+        out.can_leave_cells = true
+        if x.child(x.root(), "compat") is .Some(compat) {
+            out.has_grid_in_tables = is_on(x, compat, "adjustLineHeightInTable")
+            for setting in x.all(compat, "compatSetting") {
+                if x.attr_is(setting, "name", "compatibilityMode") { out.can_leave_cells = (x.number(setting, "val") ?? 0.0) < 15.0 }
+            }
+        }
+        if x.child(x.root(), "m:mathPr") is .Some(math) { out.math = drawing_math.read_defaults(x, math) }
     }
+    out.language = language_of(d)
     let .Some(tree) = d.related("styles") else { return out }
     let x: view office_files.Xml = d.package.trees[tree]
     if x.path(x.root(), ["docDefaults", "pPrDefault", "pPr"]) is .Some(node) { out.usual = ParaLook.read(x, node) }
+    out.languages = Languages.read(x, x.path(x.root(), ["docDefaults", "rPrDefault", "rPr"]))
     let own: std.BTreeMap<str, ParaLook> = std.BTreeMap.new()
     let under: std.BTreeMap<str, str> = std.BTreeMap.new()
     let ids: Vec<str> = []
@@ -81,7 +104,9 @@ fn StyleLooks.read(d: doc_files.Docx) -> StyleLooks {
         if own.contains(id) { continue }
         if out.normal.is_none() && has_on(x, style, "default") { out.normal = .Some(id.clone()) }
         if x.val(style, "basedOn") is .Some(base) { under.insert(id.clone(), base) }
-        own.insert(id.clone(), if x.child(style, "pPr") is .Some(node) { ParaLook.read(x, node) } else { ParaLook {} })
+        let look = if x.child(style, "pPr") is .Some(node) { ParaLook.read(x, node) } else { ParaLook {} }
+        look.languages = Languages.read(x, x.child(style, "rPr"))
+        own.insert(id.clone(), look)
         ids.push(id)
     }
     for id in ids {

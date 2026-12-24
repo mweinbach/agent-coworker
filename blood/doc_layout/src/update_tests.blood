@@ -29,8 +29,12 @@ fn mixed_document(middle: str) -> Vec<u8> needs { std.sys.Fs } fails { std.NotFo
     let parts: Vec<(str, str)> = []
     for i in 0..list.len() {
         let text = "${list.at(i)?.at(1)?.as_str() ?? ""}"
-        parts.push(("${list.at(i)?.at(0)?.as_str() ?? ""}", text.replace("</w:footnotes>", "${long_notes()}</w:footnotes>")))
+        let links = "<Relationship Id=\"c90\" Type=\"$RELS/chart\" Target=\"charts/chart90.xml\"/></Relationships>"
+        let name = "${list.at(i)?.at(0)?.as_str() ?? ""}"
+        if name == "word/_rels/document.xml.rels" { text = text.replace("</Relationships>", links) }
+        parts.push((name, text.replace("</w:footnotes>", "${long_notes()}</w:footnotes>")))
     }
+    parts.push(("word/charts/chart90.xml", bar_chart(["Alpha", "Beta", "Gamma"], ["3", "5", "4"])))
     parts.push(("word/document.xml", "$start$body</w:body></w:document>"))
     office_files.build_package(parts)?
 }
@@ -56,7 +60,11 @@ fn long_middle() -> str {
     let one = "<w:p><w:pPr><w:sectPr><w:type w:val=\"nextPage\"/><w:pgNumType w:start=\"3\"/></w:sectPr></w:pPr></w:p>"
     let kept = times(5, para_with("<w:keepNext/>", "kept with what follows"))
     let in_columns = times(20, para("in columns, some words that take two lines"))
-    "<w:p>${run(long)}$note${run(long)}$end</w:p>$kept<w:p>${run(long)}$first</w:p>$one$in_columns<w:p>${run("one")}$second$first</w:p>$in_columns$columns${table_of(rows)}${para(long)}$columns"
+    let sum = math_run("1")
+    for i in 0..40 { sum.push("${math_run("+${1000 + i}")}${over("$i", "7")}") }
+    let math = "<w:p>${run("with ")}${equation(over("1", "2"))}${run(long)}</w:p><w:p>${equation_line("", sum)}</w:p>"
+    let chart = "<w:p>${run("a chart ")}${drawing_of(chart_link("c90"), 200, 100)}</w:p>"
+    "<w:p>${run(long)}$note${run(long)}$end</w:p>$chart$kept<w:p>${run(long)}$first</w:p>$math$one$in_columns$math<w:p>${run("one")}$second$first</w:p>$in_columns$columns${table_of(rows)}${para(long)}$columns"
 }
 
 /// All elements in a tree.
@@ -88,8 +96,30 @@ fn change(mut x: office_files.Xml, top: office_files.NodeId, mut random: Random)
         x.insert_after(blocks[random.next(blocks.len())], copy)
         return "another block $place"
     }
+    if kind == 3 && random.next(3) == 0 {
+        let own = "${math_run("x=")}${over("${random.next(5000)}", "2")}"
+        let new = x.fragment("<w:p>${run("new ")}${if random.next(2) == 0 { equation(own) } else { equation_line("", own) }}</w:p>")?
+        x.insert_after(block, new)
+        return "new equation after $place"
+    }
+    if kind == 4 && random.next(3) == 0 {
+        let inner = if random.next(2) == 0 { drawing_of(chart_link(["c90", "c91"][random.next(2)]), 20 + random.next(300), 20 + random.next(200)) } else {
+            let form = OLD_WARPS[random.next(OLD_WARPS.len)]
+            shape_of("<a:prstGeom prst=\"${["star5", "ellipse", "cloud"][random.next(3)]}\"/><a:solidFill><a:srgbClr val=\"00AA00\"/></a:solidFill>", para("bent words"), warped(form, ""), 20 + random.next(300), 20 + random.next(200))
+        }
+        let new = x.fragment("<w:p>$inner</w:p>")?
+        x.insert_after(block, new)
+        return "new chart or shape after $place"
+    }
+    if kind == 1 + random.next(12) {
+        let own = floating(20 + random.next(200).to_i64(), 20 + random.next(200).to_i64(), random.next(200).to_i64(), random.next(400).to_i64(), if random.next(3) == 0 { "wrapTopAndBottom" } else { "wrapSquare" })
+        let new = x.fragment("<w:p>${if random.next(4) == 0 { own } else { on_page(own) }}${run("beside a picture")}</w:p>")?
+        x.insert_after(block, new)
+        return "new picture by the page after $place"
+    }
     if kind <= 4 {
-        let props = ["<w:keepNext/>", "<w:pageBreakBefore/>", "<w:keepLines/>", "<w:widowControl w:val=\"0\"/>", "", "<w:sectPr><w:cols w:num=\"2\"/></w:sectPr>", "<w:sectPr><w:type w:val=\"oddPage\"/></w:sectPr>", "<w:framePr $AT_SIDE/>"][random.next(8)]
+        let props = ["<w:keepNext/>", "<w:pageBreakBefore/>", "<w:keepLines/>", "<w:widowControl w:val=\"0\"/>", "", "<w:sectPr><w:cols w:num=\"2\"/></w:sectPr>", "<w:sectPr><w:type w:val=\"oddPage\"/></w:sectPr>", "<w:framePr $AT_SIDE/>", "<w:outlineLvl w:val=\"1\"/>",
+            "<w:numPr><w:ilvl w:val=\"${random.next(3)}\"/><w:numId w:val=\"${1 + random.next(2)}\"/></w:numPr>"][random.next(10)]
         let new = x.fragment(para_with(props, times(1 + random.next(200), "new words ")))?
         x.insert_after(block, new)
         return "new paragraph $props after $place"

@@ -44,6 +44,9 @@ fn Writer.paragraph(mut w: Writer, text: u64) -> str {
         let kind = if w.one_in(2) { "wrapSquare" } else { "wrapTopAndBottom" }
         let shape = floating(20 + w.random.next(150).to_i64(), 10 + w.random.next(120).to_i64(), w.random.next(150).to_i64(), w.random.next(60).to_i64(), kind)
         if w.looks && kind == "wrapSquare" { shape = shape.replace("<wp:wrapSquare wrapText=\"bothSides\"/>", w.wrap()) }
+        // By the page, which can be where there is text already.
+        if w.looks && w.one_in(3) { shape = on_page(shape) }
+        if w.looks && w.one_in(6) { shape = shape.replace("relativeFrom=\"column\"", "relativeFrom=\"outsideMargin\"") }
         inside.push(shape)
     }
     let count = w.random.next(if text == 0 && w.one_in(5) { 900 } else if w.one_in(10) { 300 } else { 40 })
@@ -215,6 +218,9 @@ fn Writer.document(mut w: Writer) -> Vec<u8> fails { office_files.Error } {
         if w.one_in(2) { settings.push("<w:mirrorMargins/>") }
         let styles = "<w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/></w:style>"
         let header = "<w:p>${small("page ")}${field_of("PAGE", "9")}${small(" of ")}${field_of("NUMPAGES", "9")}${small(" in ")}${field_of("SECTIONPAGES", "9")}${if w.names { field_of("STYLEREF 1 \\l", "none") } else { "" }}</w:p>"
+        if w.floats && w.one_in(2) {
+            header.push("<w:p>${on_page(floating(20 + w.random.next(100).to_i64(), 10 + w.random.next(80).to_i64(), w.random.next(250).to_i64(), w.random.next(90).to_i64(), if w.one_in(3) { "wrapTopAndBottom" } else { "wrapSquare" }))}</w:p>")
+        }
         return document_with(body, [("footnotes", w.notes.clone()), ("endnotes", w.ends.clone()), ("settings", settings), ("header", header), ("styles", styles)])?
     }
     document_with(body, [("footnotes", w.notes.clone()), ("endnotes", w.ends.clone()), ("settings", settings)])?
@@ -282,8 +288,9 @@ fn wrong_with(mut made: drawing_text.TextFonts, mut d: doc_files.Docx, texts: u6
             if number != words[own][next[own]] { return "page ${page.index}: k${own}n$number in place of n${words[own][next[own]]}" }
             next[own] += 1
         }
+        // A line with only a picture can end where the margin begins, 36 points above the end of the page.
         // A space at the end of a line hangs over its end, which is the lower edge for text that goes down.
-        for l in page.lines { if (if l.turn == .Across { l.baseline } else { l.rect.y + l.rect.h }) > page.page.height - (if l.turn == .Across { 37.0 } else { 33.0 }) && l.end > l.start { return "page ${page.index}: a line at ${std.text.show(l.rect)}" } }
+        for l in page.lines { if (if l.turn == .Across { l.baseline } else { l.rect.y + l.rect.h }) > page.page.height - (if l.turn == .Across { 35.9 } else { 33.0 }) && l.end > l.start { return "page ${page.index}: a line at ${std.text.show(l.rect)}" } }
     }
     for i in 0..words.len() { if next[i] != words[i].len() { return "text $i has ${next[i]} of ${words[i].len()} words" } }
     ""

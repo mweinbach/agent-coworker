@@ -1,0 +1,117 @@
+/// Pictures that push aside what comes before them, and places that depend on the side of the page.
+namespace doc_layout
+
+/// The same shape, but placed by the margins of the page.
+fn on_page(shape: str) -> str { shape.replace("relativeFrom=\"column\"", "relativeFrom=\"margin\"").replace("relativeFrom=\"paragraph\"", "relativeFrom=\"margin\"") }
+
+/// A document with this header.
+fn with_header(body: str, header: str) -> Vec<u8> fails { office_files.Error } {
+    document_with("$body<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>", [("header", header.clone())])?
+}
+
+fn shapes_on(page: PlacedPage) -> Vec<drawing.Rect> { [b.rect for b in page.boxes if b.kind is .Object(_)] }
+
+test "a picture of a later paragraph pushes the text above it aside" {
+    let shape = on_page(floating(200, 100, 0, 0, "wrapSquare"))
+    let placed = lay_body("${para(count_words("w", 0, 200))}<w:p>$shape${run("own")}</w:p><w:sectPr>$PAGE</w:sectPr>")?
+    let page = placed.pages[0].clone()
+    assert shapes_on(page) == [drawing.Rect.new(72.0, 72.0, 200.0, 100.0)]
+    let spans = spans_in(page, 72.0, 172.0)
+    assert spans.len() >= 5
+    for s in spans { assert s.0 >= 199.5 }
+    for s in spans_in(page, 188.0, 400.0) { assert s.0 < 1.0 }
+    let _ = pages_of(placed, "w", 200)
+}
+
+test "text above stays when its picture would go to the next page for it" {
+    // The text fills the page to the last lines, so with less room the paragraph of the picture is on the next page.
+    let shape = on_page(floating(200, 300, 0, 0, "wrapSquare"))
+    let count: u64 = 0
+    for n in 30..60 {
+        let placed = lay_body("${times(n, para("one line"))}<w:p>$shape${run("own")}</w:p><w:sectPr>$PAGE</w:sectPr>")?
+        for page in placed.pages {
+            let has_shape = !shapes_on(page).is_empty()
+            assert has_shape == squeezed(page).contains("own")
+            if !has_shape { for l in page.lines { assert l.rect.x < 73.0 } }
+        }
+        count += placed.total
+    }
+    assert count < 70
+}
+
+test "text of all pages goes around a picture in the header" {
+    let shape = on_page(floating(100, 500, 0, 50, "wrapSquare"))
+    let placed = lay(with_header(para(count_words("w", 0, 1500)), "<w:p>$shape${run("head")}</w:p>")?)?
+    assert placed.total >= 3
+    for i in 0..placed.pages.len() - 1 {
+        let spans = [s for s in spans_in(placed.pages[i], 122.0, 622.0)]
+        assert spans.len() > 20
+        for s in spans { assert s.0 >= 99.5 }
+        for s in spans_in(placed.pages[i], 72.0, 108.0) { assert s.0 < 1.0 }
+    }
+    let _ = pages_of(placed, "w", 1500)
+}
+
+test "a header with a picture as large as the page leaves the text where it is" {
+    for kind in ["wrapSquare", "wrapTopAndBottom"] {
+        let shape = on_page(floating(600, 900, -80, -80, kind))
+        let row = "<w:tr><w:trPr><w:cantSplit/></w:trPr>${cell_of(times(12, para("in a row")))}</w:tr>"
+        let placed = lay(with_header("${para(count_words("w", 0, 300))}${table_of(times(3, row))}", "<w:p>$shape${run("head")}</w:p>")?)?
+        assert placed.total <= 2 && pages_of(placed, "w", 300)[0] == 0
+        // With only a little room, rows that are higher have to go somewhere too.
+        let less = on_page(floating(600, 600, -80, -80, kind))
+        let other = lay(with_header("${para(count_words("w", 0, 300))}${table_of(times(3, row))}", "<w:p>$less${run("head")}</w:p>")?)?
+        assert other.total < 12
+        let _ = pages_of(other, "w", 300)
+    }
+}
+
+/// Where the shape is on the first two pages.
+fn on_two_pages(place: str) -> (f64, f64) fails { doc_files.Error, office_files.Error } {
+    let shape = floating(100, 20, 0, 0, "wrapNone").replace("<wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH>", place)
+    let placed = lay(with_header("${para("a")}$NEW_PAGE${para("b")}", "<w:p>$shape${run("head")}</w:p>")?)?
+    let body = lay_body("<w:p>$shape${run("a")}</w:p>$NEW_PAGE<w:p>$shape${run("b")}</w:p><w:sectPr>$PAGE</w:sectPr>")?
+    let out = (shapes_on(placed.pages[0])[0].x, shapes_on(placed.pages[1])[0].x)
+    assert out == (shapes_on(body.pages[0])[0].x, shapes_on(body.pages[1])[0].x)
+    out
+}
+
+test "inside and outside change sides on pages on the left" {
+    assert on_two_pages("<wp:positionH relativeFrom=\"margin\"><wp:align>outside</wp:align></wp:positionH>")? == (440.0, 72.0)
+    assert on_two_pages("<wp:positionH relativeFrom=\"margin\"><wp:align>inside</wp:align></wp:positionH>")? == (72.0, 440.0)
+    assert on_two_pages("<wp:positionH relativeFrom=\"outsideMargin\"><wp:align>left</wp:align></wp:positionH>")? == (540.0, 0.0)
+    assert on_two_pages("<wp:positionH relativeFrom=\"insideMargin\"><wp:posOffset>127000</wp:posOffset></wp:positionH>")? == (10.0, 550.0)
+    // Page numbers are often in such a frame.
+    let number = "<w:p><w:pPr><w:framePr w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"margin\" w:xAlign=\"outside\" w:y=\"1\"/></w:pPr>${field_of("PAGE", "9")}</w:p><w:p/>"
+    let placed = lay(with_header("${para("a")}$NEW_PAGE${para("b")}", number)?)?
+    let places: Vec<f64> = []
+    for page in placed.pages { for l in page.lines { if l.rect.y < 71.0 && l.rect.w > 1.0 { places.push(l.rect.x) } } }
+    assert places.len() == 2 && places[0] > 500.0 && is_close(places[1], 72.0)
+}
+
+test "older drawings can be outside too" {
+    let shape = "<w:r><w:pict><v:rect style=\"position:absolute;width:100pt;height:20pt;mso-position-horizontal:outside;mso-position-horizontal-relative:margin\"/></w:pict></w:r>"
+    let placed = lay_body("<w:p>$shape${run("a")}</w:p>$NEW_PAGE<w:p>$shape${run("b")}</w:p><w:sectPr>$PAGE</w:sectPr>")?
+    assert shapes_on(placed.pages[0])[0].x == 440.0 && shapes_on(placed.pages[1])[0].x == 72.0
+}
+
+test "a picture in a cell can have its place on the page, up to Word 2010" {
+    let shape = on_page(floating(50, 50, 300, 200, "wrapNone")).replace("<wp:anchor>", "<wp:anchor layoutInCell=\"0\">")
+    let body = "${para("before")}${table_of(row_of("${cell_of(para("a"))}${cell_of("<w:p>$shape${run("b")}</w:p>")}"))}<w:sectPr>$PAGE</w:sectPr>"
+    let places: Vec<drawing.Rect> = []
+    for mode in ["14", "15"] {
+        let settings = "<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"$mode\"/></w:compat>"
+        places.push(shapes_on(lay(document_with(body, [("settings", settings)])?)?.pages[0])[0])
+    }
+    assert places[0] == drawing.Rect.new(372.0, 272.0, 50.0, 50.0)
+    assert places[1].y > 272.0 && places[1].x > 372.0
+}
+
+test "a tall line of a paragraph with its own picture goes over a picture in the header" {
+    let top = on_page(floating(300, 200, 72, 72, "wrapTopAndBottom"))
+    let own = floating(40, 40, 400, 0, "wrapSquare")
+    let d = with_header("<w:p>$own${drawing_of("<wps:wsp><wps:cNvSpPr/><wps:spPr><a:prstGeom prst=\"rect\"/></wps:spPr><wps:bodyPr/></wps:wsp>", 200, 500)}</w:p>", "<w:p>$top</w:p>")?
+    let placed = lay(d)?
+    assert placed.total == 1
+    for l in placed.pages[0].lines { if l.rect.h > 400.0 { assert l.rect.y + l.rect.h <= 720.5 } }
+}

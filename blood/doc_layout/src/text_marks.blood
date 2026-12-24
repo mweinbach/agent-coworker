@@ -1,0 +1,181 @@
+// Lines under, through and around letters. `drawing_text` draws plain ones, and the others are drawn here.
+
+namespace doc_layout
+
+/// More waves than fit on the widest page.
+const MAX_WAVES: f64 = 4000.0
+
+/// Text with such lines, by its bytes in the laid out text.
+struct TextMark {
+    start: u64
+    end: u64
+    /// The size of the text, how far it is above the line, and its color.
+    size: f64
+    raise: f64
+    color: drawing.Color
+    underline: Option<doc_files.Underline>
+    is_struck_twice: bool
+    border: Option<doc_files.Border>
+}
+
+/// The lines of a piece that begins at a place in the laid out text. Takes those that are drawn for this from its style. None
+/// when the plain ones are enough.
+fn TextMark.of(p: doc_files.Para, piece: doc_files.Piece, start: u64, mut style: drawing_text.TextStyle) -> Option<TextMark> {
+    let is_letter = match piece.kind { .Text | .Tab | .Footnote(_) | .Endnote(_) | .NoteMark | .Deleted(_) => true, _ => false }
+    if !is_letter { return .None }
+    let look: view doc_files.RunProps = p.look_of(piece)
+    let out = TextMark { start, end: start, size: style.size, raise: style.baseline_shift, color: style.color, underline: .None, is_struck_twice: false, border: .None }
+    if style.underline && look.underline_look is .Some(u) {
+        if u.kind != .Single || u.is_thick || u.color.is_some() {
+            out.underline = .Some(u)
+            style.underline = false
+        }
+    }
+    if style.strike && look.double_strike == .Some(true) {
+        out.is_struck_twice = true
+        style.strike = false
+    }
+    if look.border is .Some(b) { if b.is_visible() { out.border = .Some(b) } }
+    if out.underline.is_none() && !out.is_struck_twice && out.border.is_none() { .None } else { .Some(out) }
+}
+
+fn Shown.end_mark(mut s: Shown, mark: Option<TextMark>) {
+    let .Some(m) = mark else { return }
+    if s.text.len() > m.start { s.marks.push(TextMark { end: s.text.len(), ..m }) }
+}
+
+/// Where the letters of a stretch of the text are in a line, from left to right. Text that goes both ways can have several parts.
+/// `leaves_gaps` leaves out what is between words.
+fn Shown.spans(s: Shown, line: drawing_text.Line, offset: u64, start: u64, end: u64, leaves_gaps: bool) -> Vec<(f64, f64)> {
+    let found: Vec<(f64, f64)> = []
+    let (left, right) = (line.x - 0.01, line.x + line.width + 0.01)
+    for k in line.clusters {
+        let at = offset + k.start
+        if at < start || at >= end || !(k.width > 0.0) { continue }
+        let is_gap = at < s.text.len() && is_blank(s.text.byte(at))
+        if is_gap && leaves_gaps { continue }
+        // Spaces at the end of a line hang over.
+        if is_gap && (k.x + k.width > right || k.x < left) { continue }
+        found.push((k.x, k.x + k.width))
+    }
+    found.sort_by { a, b => compare_places(a.0, b.0) }
+    let out: Vec<(f64, f64)> = []
+    for (from, to) in found {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if from <= out[last].1 + 0.05 {
+                out[last].1 = std.f64.max(out[last].1, to)
+                continue
+            }
+        }
+        out.push((from, to))
+    }
+    out
+}
+
+/// Draws the lines of a line of text. `at` is where the layout of the text begins, whose text begins at `offset`.
+fn Painter.text_marks(mut c: Painter, s: Shown, line: drawing_text.Line, offset: u64, at: drawing.Point) {
+    let (from, to) = (offset + line.start, offset + line.end)
+    let (low, high) = (0u64, s.marks.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.marks[middle].end > from { high = middle } else { low = middle + 1 }
+    }
+    let i = low
+    while i < s.marks.len() {
+        let m = s.marks[i]
+        if m.start >= to { break }
+        i += 1
+        let y = at.y + line.baseline - m.raise
+        let width = std.f64.max(m.size / 18.0, 0.4)
+        if m.underline is .Some(u) {
+            for (left, right) in s.spans(line, offset, m.start, m.end, u.kind == .Words) {
+                c.underline(u, drawing.Point.at(at.x + left, y + m.size * 0.12), at.x + right, u.color ?? m.color, width)
+            }
+        }
+        if m.is_struck_twice {
+            for (left, right) in s.spans(line, offset, m.start, m.end, false) {
+                for down in [width * -0.9, width * 0.9] { c.rule(at.x + left, at.x + right, y - m.size * 0.27 + down, drawing.Stroke { color: m.color, width: width * 0.8 }) }
+            }
+        }
+    }
+    // One border goes around all text beside each other that has it.
+    i = low
+    while i < s.marks.len() {
+        let m = s.marks[i]
+        if m.start >= to { break }
+        i += 1
+        let .Some(b) = m.border else { continue }
+        let end = m.end
+        while i < s.marks.len() && s.marks[i].start == end && s.marks[i].border == m.border {
+            end = s.marks[i].end
+            i += 1
+        }
+        for (left, right) in s.spans(line, offset, m.start, end, false) {
+            let (x, w) = (at.x + left - b.space - b.width / 2.0, right - left + 2.0 * b.space + b.width)
+            let (top, bottom) = (at.y + line.top + b.width / 2.0, at.y + line.top + line.height - b.width / 2.0)
+            c.border(.Some(b), drawing.Point.at(x, top), drawing.Point.at(x + w, top))
+            c.border(.Some(b), drawing.Point.at(x, bottom), drawing.Point.at(x + w, bottom))
+            c.border(.Some(b), drawing.Point.at(x, top), drawing.Point.at(x, bottom))
+            c.border(.Some(b), drawing.Point.at(x + w, top), drawing.Point.at(x + w, bottom))
+        }
+    }
+}
+
+fn Painter.rule(mut c: Painter, left: f64, right: f64, y: f64, move stroke: drawing.Stroke) {
+    c.ops.push(drawing.Op.line(drawing.Point.at(left, y), drawing.Point.at(right, y), stroke))
+}
+
+/// Draws a line under text from a point to `right`.
+fn Painter.underline(mut c: Painter, u: doc_files.Underline, from: drawing.Point, right: f64, color: drawing.Color, usual: f64) {
+    let width = if u.is_thick { usual * 2.0 } else { usual }
+    let stroke = drawing.Stroke { color, width }
+    match u.kind {
+        .Single | .Words => {}
+        .Double => {
+            stroke.width = width * 0.8
+            c.rule(from.x, right, from.y - width * 0.4, stroke.clone())
+            c.rule(from.x, right, from.y + width * 1.4, stroke)
+            return
+        }
+        .Dotted => stroke.dash = [width, width * 1.5]
+        .Dashed => stroke.dash = [usual * 5.0, usual * 3.0]
+        .LongDashed => stroke.dash = [usual * 10.0, usual * 4.0]
+        .DotDashed => stroke.dash = [usual * 5.0, usual * 3.0, usual * 1.5, usual * 3.0]
+        .DotDotDashed => stroke.dash = [usual * 5.0, usual * 3.0, usual * 1.5, usual * 3.0, usual * 1.5, usual * 3.0]
+        .Wavy => {
+            c.wave(from, right, stroke)
+            return
+        }
+        .DoubleWavy => {
+            stroke.width = width * 0.7
+            c.wave(drawing.Point.at(from.x, from.y - width * 0.4), right, stroke.clone())
+            c.wave(drawing.Point.at(from.x, from.y + width * 2.0), right, stroke)
+            return
+        }
+    }
+    c.rule(from.x, right, from.y, move stroke)
+}
+
+/// Draws a line that goes up and down. Waves are at fixed places, so that those of the next text go on where these end.
+fn Painter.wave(mut c: Painter, from: drawing.Point, right: f64, move stroke: drawing.Stroke) {
+    let (step, high) = (stroke.width * 2.4, stroke.width * 1.1)
+    let first = std.f64.floor(from.x / step)
+    let count = std.f64.ceil(right / step) - first
+    if !(count >= 1.0 && count <= MAX_WAVES) {
+        c.rule(from.x, right, from.y, stroke)
+        return
+    }
+    let path = drawing.Path {}
+    for i in 0..count.to_u64() + 1 {
+        let n = first + i.to_f64()
+        // The first and the last one are cut where the text ends.
+        let x = std.f64.clamp(n * step, from.x, std.f64.max(right, from.x))
+        let share = x / step - n
+        let side = if std.f64.rem_euclid(n, 2.0) < 1.0 { -1.0 } else { 1.0 }
+        let y = from.y + high * side * (1.0 - 2.0 * share.abs())
+        if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
+    }
+    stroke.join = .Round
+    c.ops.push(.Path(drawing.PathOp { path, stroke: .Some(stroke) }))
+}

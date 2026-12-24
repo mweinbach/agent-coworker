@@ -27,21 +27,37 @@ struct BoxChain {
     parts: Vec<BoxPart> = []
 }
 
-/// The link of an object that is one text box.
-fn link_of(x: office_files.Xml, object: doc_files.Object) -> Option<BoxLink> {
-    if object.shapes.len() != 1 { return .None }
-    let shape = object.shapes[0]
-    if !(shape.kind is .Preset(_)) { return .None }
-    if box_node(x, shape) is .Some(node) {
+/// The forms of an object in the file, for each of its shapes that has one. Empty when some of them aren't read, as nobody knows
+/// which is which then.
+fn forms_of(x: office_files.Xml, object: doc_files.Object) -> Vec<office_files.NodeId> {
+    let nodes = forms_in(x, object.node)
+    if nodes.len() == count_forms(object.shapes) { nodes } else { [] }
+}
+
+/// The link of a shape whose form is this one.
+fn link_of(x: office_files.Xml, shape: doc_files.Shape, form: office_files.NodeId) -> Option<BoxLink> {
+    if !shape.text.is_empty() {
         // Text that goes down or up stays in its own box.
         if box_turn(x, shape) != .Across { return .None }
-        return .Some(BoxLink { node: object.node, id: "${x.attr(x.child(node, "wps:txbx")?, "id")?}", part: 0 })
+        return .Some(BoxLink { node: form, id: "${x.attr(x.child(form, "wps:txbx")?, "id")?}", part: 0 })
     }
-    if !shape.text.is_empty() { return .None }
-    let nodes = x.find_all(object.node, "wps:linkedTxbx")
-    if nodes.len() != 1 { return .None }
-    let part = x.number(nodes[0], "seq") ?? 0.0
-    if part >= 1.0 && part < 1.0e6 { .Some(BoxLink { node: object.node, id: "${x.attr(nodes[0], "id")?}", part: part.to_u64() }) } else { .None }
+    let next = x.child(form, "wps:linkedTxbx")?
+    let part = x.number(next, "seq") ?? 0.0
+    if part >= 1.0 && part < 1.0e6 { .Some(BoxLink { node: form, id: "${x.attr(next, "id")?}", part: part.to_u64() }) } else { .None }
+}
+
+/// The links of all shapes of an object, each with the number of its shape.
+fn links_in(x: office_files.Xml, object: doc_files.Object) -> Vec<(u64, BoxLink)> {
+    let out: Vec<(u64, BoxLink)> = []
+    let forms = forms_of(x, object)
+    if forms.is_empty() { return out }
+    let at: u64 = 0
+    for i in 0..object.shapes.len() {
+        if !(object.shapes[i].kind is .Preset(_)) { continue }
+        if link_of(x, object.shapes[i], forms[at]) is .Some(link) { out.push((i, move link)) }
+        at += 1
+    }
+    out
 }
 
 fn room_in(s: doc_files.Shape, link: BoxLink) -> BoxRoom {
@@ -55,28 +71,30 @@ fn Pages.chains_on(p: Pages, s: Source, index: u64) -> std.BTreeMap<str, BoxChai
     let x = s.docx.package.trees[s.docx.main]
     let out: std.BTreeMap<str, BoxChain> = std.BTreeMap.new()
     p.each_on(s.content, sheet) { para, _ =>
-        for object in para.objects { if link_of(x, object) is .Some(link) { out.insert(link.id, BoxChain {}) } }
+        for object in para.objects { for link in links_in(x, object) { out.insert(link.1.id.clone(), BoxChain {}) } }
     }
     for item in sheet.items {
         if item.kind != .Object || item.note != 0 { continue }
         let .Some(block) = p.block_at(s, sheet, item) else { continue }
         let .Some(para) = s.content.blocks[block].para() else { continue }
-        for object in para.objects { if link_of(x, object) is .Some(link) { out.insert(link.id, BoxChain {}) } }
+        for object in para.objects { for link in links_in(x, object) { out.insert(link.1.id.clone(), BoxChain {}) } }
     }
     if out.is_empty() { return out }
     each_para(s.content.blocks) { para =>
         for object in para.objects {
-            let .Some(link) = link_of(x, object) else { continue }
-            let .Some(chain) = out.remove(link.id) else { continue }
-            if chain.rooms.len() < MAX_LINKED && (link.part > 0 || !chain.has_text) {
-                if link.part == 0 {
-                    chain.has_text = true
-                    chain.text = object.shapes[0].text.clone()
-                    chain.stamp = para.stamp
+            for found in links_in(x, object) {
+                let (which, link) = found
+                let .Some(chain) = out.remove(link.id) else { continue }
+                if chain.rooms.len() < MAX_LINKED && (link.part > 0 || !chain.has_text) {
+                    if link.part == 0 {
+                        chain.has_text = true
+                        chain.text = object.shapes[which].text.clone()
+                        chain.stamp = para.stamp
+                    }
+                    chain.rooms.push(room_in(object.shapes[which], link))
                 }
-                chain.rooms.push(room_in(object.shapes[0], link))
+                out.insert(link.id.clone(), move chain)
             }
-            out.insert(link.id, move chain)
         }
     }
     let made: std.BTreeMap<str, BoxChain> = std.BTreeMap.new()

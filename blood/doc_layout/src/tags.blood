@@ -1,0 +1,422 @@
+// What the parts of a page are, for a PDF that a screen reader reads, and the places that links and the outline go to.
+
+namespace doc_layout
+
+/// How many blocks back the beginning of a list is looked for.
+const MAX_LISTED: u64 = 20_000
+
+/// A list that goes on.
+@derive(Copy, Eq)
+struct OpenList {
+    /// The number of the list in the file, and the level.
+    list: i64
+    level: u64
+    marker: drawing.Marker
+    /// The numbers of its tag, and of that of its last item.
+    id: u64
+    item: u64
+}
+
+/// What goes on after a block: the lists that it's in, from the outside in, or a table of contents.
+@derive(Eq)
+struct Outline {
+    /// The block after the last one that this knows.
+    next: u64 = 0
+    lists: Vec<OpenList> = []
+    contents: u64 = 0
+}
+
+/// The same number for the same name, on every page and after every edit. Never 0.
+@overflow(wrap)
+fn number_of(name: str) -> u64 {
+    let out: u64 = 14695981039346656037
+    for i in 0..name.len() { out = (out ^ name.byte(i).to_u64()) * 1099511628211 }
+    if out == 0 { 1 } else { out }
+}
+
+/// What a paragraph is by its style. The names are the same in all languages of Word.
+@derive(Copy, Eq)
+enum StyleRole { Plain, Contents, Caption, Quote }
+
+fn role_of_style(f: doc_files.Formats, p: doc_files.Para) -> StyleRole {
+    let .Some(id) = p.props.style else { return .Plain }
+    let .Some(style) = f.styles.get(id) else { return .Plain }
+    let name = std.text.lower(style.name)
+    if name.starts_with("toc ") && name.len() == 5 { return if name.byte(4) >= '1' && name.byte(4) <= '9' { .Contents } else { .Plain } }
+    match name {
+        "table of figures" | "table of authorities" => .Contents
+        "caption" => .Caption
+        "quote" | "intense quote" => .Quote
+        _ => .Plain
+    }
+}
+
+/// Whether a paragraph has a bullet or a number, and isn't a heading.
+fn is_item(p: doc_files.Para) -> bool {
+    if p.props.outline.is_some() { return false }
+    if p.label is .Some(label) { !label.text.trim_view().is_empty() } else { false }
+}
+
+/// Goes on with the next block.
+fn Outline.step(mut o: Outline, f: doc_files.Formats, block: doc_files.Block) {
+    o.next += 1
+    let .Some(p) = block.para() else {
+        o.lists = []
+        o.contents = 0
+        return
+    }
+    if is_item(p) {
+        o.contents = 0
+        let (list, level) = (p.props.num_id ?? 0, p.props.num_level ?? 0)
+        let id = number_of(p.id)
+        while !o.lists.is_empty() {
+            let last = o.lists[o.lists.len() - 1]
+            if last.level < level || (last.level == level && last.list == list) { break }
+            let _ = o.lists.try_pop()
+        }
+        let n = o.lists.len()
+        if n > 0 && o.lists[n - 1].level == level { o.lists[n - 1].item = id } else {
+            let marker: drawing.Marker = if p.label is .Some(label) { if label.is_bullet { .Bullet } else { .Number } } else { .Bullet }
+            o.lists.push(OpenList { list, level, marker, id, item: id })
+        }
+        return
+    }
+    // Empty paragraphs are only for the looks.
+    if p.pieces.is_empty() { return }
+    o.lists = []
+    if role_of_style(f, p) == .Contents { if o.contents == 0 { o.contents = number_of(p.id) } } else { o.contents = 0 }
+}
+
+/// Goes to a block, so that this says what the block is in.
+fn Outline.go_to(mut o: Outline, f: doc_files.Formats, blocks: Vec<doc_files.Block>, block: u64) {
+    if o.next == block + 1 || block >= blocks.len() { return }
+    if o.next != block || o.next == 0 {
+        let start = block
+        while start > 0 && block - start < MAX_LISTED {
+            let .Some(p) = blocks[start - 1].para() else { break }
+            if !p.pieces.is_empty() && !is_item(p) && role_of_style(f, p) != .Contents { break }
+            if p.pieces.is_empty() && p.props.outline.is_some() { break }
+            start -= 1
+        }
+        o = Outline { next: start }
+    }
+    while o.next <= block { o.step(f, blocks[o.next]) }
+}
+
+/// The tags of a paragraph, from the outside in.
+fn Outline.tags(mut o: Outline, f: doc_files.Formats, blocks: Vec<doc_files.Block>, block: u64) -> Vec<drawing.Tag> {
+    if block >= blocks.len() { return [] }
+    let .Some(p) = blocks[block].para() else { return [] }
+    o.go_to(f, blocks, block)
+    let id = number_of(p.id)
+    if p.props.outline is .Some(level) { return [drawing.Tag.of(.Heading(level + 1)).number(id)] }
+    if is_item(p) {
+        let out: Vec<drawing.Tag> = []
+        for l in o.lists {
+            out.push(drawing.Tag.of(.List(l.marker)).number(l.id))
+            out.push(drawing.Tag.of(.ListItem).number(l.item))
+        }
+        return out
+    }
+    match role_of_style(f, p) {
+        .Contents if o.contents != 0 => [drawing.Tag.of(.Contents).number(o.contents), drawing.Tag.of(.ContentsItem).number(id)]
+        .Caption => [drawing.Tag.of(.Caption).number(id)]
+        .Quote => [drawing.Tag.of(.Quote).number(id), drawing.Tag.of(.Paragraph).number(id)]
+        _ => [drawing.Tag.of(.Paragraph).number(id)]
+    }
+}
+
+/// Another text whenever the blocks before a page change what its first paragraph is in. The lists of other paragraphs follow
+/// from what is on the page.
+fn Pages.opened_before(p: Pages, s: Source, index: u64) -> str {
+    let sheet = p.sheets[index]
+    let out = ""
+    let note = NONE
+    for item in sheet.items {
+        if item.note == note { continue }
+        let .Some(block) = p.block_at(s, sheet, item) else { continue }
+        note = item.note
+        let o = Outline {}
+        o.go_to(s.docx.formats, p.blocks(s, note), block)
+        for l in o.lists { out.push("${l.list} ${l.level} ${l.marker == .Bullet} ${l.id} ${l.item};") }
+        out.push("${o.contents};")
+    }
+    out
+}
+
+/// Footnotes can be at the end of the text, too.
+fn EndNote.tag_name(n: EndNote) -> str { if n.is_foot { "foot ${n.id}" } else { "end ${n.id}" } }
+
+/// Takes away what was drawn so far, for a part that [[Painter.end_part]] ends.
+fn Painter.begin_part(mut c: Painter) -> Vec<drawing.Op> { std.mem.take(mut c.ops) }
+
+/// Says what the steps since [[Painter.begin_part]] are. Without tags they are only added.
+fn Painter.end_part(mut c: Painter, move outer: Vec<drawing.Op>, move tags: Vec<drawing.Tag>) {
+    let ops = std.mem.replace(mut c.ops, move outer)
+    if ops.is_empty() && !keeps_place(tags) { return }
+    if tags.is_empty() || c.is_untagged { c.ops.append_move(ops) } else { c.ops.push(drawing.tagged(move tags, ops)) }
+}
+
+/// Whether a part is also there with nothing in it, as the others would be in the wrong column.
+fn keeps_place(tags: Vec<drawing.Tag>) -> bool {
+    if tags.is_empty() { return false }
+    match tags[tags.len() - 1].role { .Cell | .HeaderCell(_) => true, _ => false }
+}
+
+/// The tags of what is drawn, without what they are for. When these come first, the parts have their order, although some of the
+/// pictures are drawn before all text.
+fn names_of(ops: [drawing.Op], mut out: Vec<drawing.Op>) {
+    for op in ops {
+        let .Group(g) = op else { continue }
+        if g.tags.is_empty() { names_of(g.ops, mut out) } else if g.tags[0].role != .Decoration { out.push(drawing.tagged(g.tags.clone(), [])) }
+    }
+}
+
+/// What a picture shows, for those who can't see it. None when the author says that it's only for the looks.
+fn alt_of(x: office_files.Xml, object: doc_files.Object) -> Option<str> {
+    let out = object.alt.clone()
+    for frame in x.elements(object.node) {
+        let .Some(doc) = x.child(frame, "wp:docPr") else { continue }
+        let inside = x.next_inside(doc, doc)
+        while inside is .Some(mark) {
+            // The namespace is newer than those that have names of their own here.
+            if x.tag(mark).ends_with(":decorative") { if doc_files.is_on(x.attr(mark, "val")) { return .None } }
+            inside = x.next_inside(doc, mark)
+        }
+        if out.trim_view().is_empty() { out = "${x.attr(doc, "title") ?? ""}" }
+    }
+    .Some(out)
+}
+
+/// The tags of an object, and those of what it shows beside its text.
+fn tags_of_object(x: office_files.Xml, object: doc_files.Object, id: u64) -> (Vec<drawing.Tag>, Vec<drawing.Tag>) {
+    let alt = alt_of(x, object)
+    let has_text = false
+    for shape in object.shapes { if have_text(shape.text) { has_text = true } }
+    let shown: Vec<drawing.Tag> = match alt {
+        .None => [drawing.Tag.of(.Decoration)]
+        .Some(text) => {
+            let said = text.clone()
+            if said.trim_view().is_empty() { said = words_in(x, object) }
+            // Lines around a text need no words.
+            if has_text && said.trim_view().is_empty() { [] } else { [drawing.Tag.of(.Figure).number(1).describe(said)] }
+        }
+    }
+    if has_text { ([drawing.Tag.of(.Section).number(id)], shown) } else { (shown, []) }
+}
+
+/// The text of WordArt from older files, which is what it shows.
+fn words_in(x: office_files.Xml, object: doc_files.Object) -> str {
+    for shape in object.shapes {
+        if shape.kind is .Other(kind) { if kind == "WordArt" { if WordArt.read(x, object.node) is .Some(art) { return art.text.clone() } } }
+    }
+    ""
+}
+
+/// The text of a paragraph in one line, with its number.
+fn title_of(p: doc_files.Para) -> str {
+    let out = if p.label is .Some(label) { "${label.text} " } else { "" }
+    let was_space = true
+    for piece in p.pieces {
+        match piece.kind {
+            .Math(_) => {
+                out.push(p.detail_of(piece) ?? "")
+                was_space = false
+            }
+            .Text => {
+                let text = p.text_of(piece)
+                for c in text.chars() {
+                    let is_space = c == ' ' || c == '\t' || c == '\n' || c == 0xa0
+                    if is_space { if !was_space { out.push(" ") } } else { std.text.push_char(mut out, c) }
+                    was_space = is_space
+                }
+            }
+            .Tab | .Break => {
+                if !was_space { out.push(" ") }
+                was_space = true
+            }
+            _ => {}
+        }
+    }
+    out.trim()
+}
+
+/// The text of paragraphs, one after the other.
+fn text_of_blocks(blocks: [doc_files.Block]) -> str {
+    let out = ""
+    for block in blocks {
+        let .Some(p) = block.para() else { continue }
+        let line = title_of(p)
+        if line.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(line)
+    }
+    out
+}
+
+/// Notes the bookmarks in some bytes of a paragraph, whose line begins at `at`.
+fn Painter.place_bookmarks(mut c: Painter, p: doc_files.Para, from: u64, to: u64, is_last: bool, at: drawing.Point) {
+    for b in p.bookmarks {
+        // This one is where the author last wrote.
+        if b.name == "_GoBack" || b.at < from || (b.at >= to && !is_last) { continue }
+        c.places.push(drawing.Place { name: b.name.clone(), at })
+    }
+}
+
+// Languages.
+
+/// The languages of text in letters like these, in Chinese, Japanese or Korean, and in letters that go from right to left. Empty
+/// when nothing says so.
+@derive(Eq)
+struct Languages { latin: str = "", east_asian: str = "", right_to_left: str = "" }
+
+/// Reads the `w:lang` of a `w:rPr`.
+fn Languages.read(x: office_files.Xml, props: Option<office_files.NodeId>) -> Languages {
+    let out = Languages {}
+    let .Some(node) = props else { return out }
+    let .Some(lang) = x.child(node, "lang") else { return out }
+    out.latin = language_code(x.attr(lang, "val") ?? "")
+    out.east_asian = language_code(x.attr(lang, "eastAsia") ?? "")
+    out.right_to_left = language_code(x.attr(lang, "bidi") ?? "")
+    out
+}
+
+fn Languages.fill_from(mut l: Languages, under: Languages) {
+    if l.latin.is_empty() { l.latin = under.latin.clone() }
+    if l.east_asian.is_empty() { l.east_asian = under.east_asian.clone() }
+    if l.right_to_left.is_empty() { l.right_to_left = under.right_to_left.clone() }
+}
+
+/// A code such as `de-CH`. Empty for what isn't one, as files can have anything there.
+fn language_code(raw: str) -> str {
+    let code = raw.trim()
+    if code.len() < 2 || code.len() > 35 || code == "x-none" { return "" }
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 1 && ((c >= '0' && c <= '9') || c == '-'))) { return "" }
+    }
+    code
+}
+
+/// Whether two languages sound different. The Chinese ones do, and those of two countries that speak the same one don't.
+fn is_other_language(a: str, b: str) -> bool {
+    if a.is_empty() { return false }
+    let (x, y) = (std.text.lower(a), std.text.lower(b))
+    if x == y { return false }
+    let own = x.split("-")[0].clone()
+    own != y.split("-")[0] || own == "zh"
+}
+
+/// Which of the languages a text is in, by its first letter. None for numbers and signs.
+fn Languages.of_text(l: Languages, text: str) -> Option<view str> {
+    for c in text.chars() {
+        if c < 0x41 { continue }
+        if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) { return .Some(l.right_to_left) }
+        if (c >= 0x1100 && c <= 0x11ff) || (c >= 0x3040 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff) {
+            return .Some(l.east_asian)
+        }
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xc0 && c < 0x2000 && c != 0xd7 && c != 0xf7) { return .Some(l.latin) }
+    }
+    .None
+}
+
+/// The language of the document, such as `en-US`. Empty when the file doesn't say it.
+pub fn language_of(docx: doc_files.Docx) -> str {
+    let out = Languages {}
+    if docx.related("styles") is .Some(tree) {
+        let x: view office_files.Xml = docx.package.trees[tree]
+        for style in x.all(x.root(), "style") {
+            if x.attr_is(style, "type", "paragraph") && has_on(x, style, "default") {
+                out = Languages.read(x, x.child(style, "rPr"))
+                break
+            }
+        }
+        out.fill_from(Languages.read(x, x.path(x.root(), ["docDefaults", "rPrDefault", "rPr"])))
+    }
+    if out.latin.is_empty() {
+        if docx.related("settings") is .Some(tree) {
+            let x: view office_files.Xml = docx.package.trees[tree]
+            if x.child(x.root(), "themeFontLang") is .Some(node) { return language_code(x.attr(node, "val") ?? "") }
+        }
+    }
+    out.latin
+}
+
+/// For each piece of a paragraph, its language when that is another one than that of the document. Empty when all is in that.
+fn Env.languages(env: Env, p: doc_files.Para) -> Vec<str> {
+    let out: Vec<str> = []
+    let style = if p.props.style.is_some() { p.props.style.clone() } else { env.styles.normal.clone() }
+    let under = Languages {}
+    if style is .Some(id) { if env.styles.styles.get_view(id) is .Some(look) { under.fill_from(look.languages) } }
+    under.fill_from(env.styles.languages)
+    for i in 0..p.pieces.len() {
+        let piece = p.pieces[i]
+        if piece.kind != .Text { continue }
+        let own = Languages.read(env.x, env.x.child(piece.run, "rPr"))
+        own.fill_from(under)
+        let .Some(language) = own.of_text(p.text_of(piece)) else { continue }
+        if !is_other_language(language, env.styles.language) { continue }
+        if out.is_empty() { out = Vec.filled(p.pieces.len(), "") }
+        out[i] = "$language"
+    }
+    out
+}
+
+/// Puts the text of a line that is in another language in parts of its own. `x` is where the line begins, and `first` the first
+/// of its steps.
+fn Painter.speak(mut c: Painter, p: doc_files.Para, shown: Shown, line: drawing_text.Line, offset: u64, x: f64, first: u64, languages: Vec<str>) {
+    // From where to where the letters of a piece go.
+    let spans: Vec<(f64, f64, u64)> = []
+    for cluster in line.clusters {
+        let at = shown.source(offset + cluster.start)
+        let piece = piece_at(p.pieces, at)
+        if piece >= p.pieces.len() { continue }
+        if languages[piece].is_empty() { continue }
+        spans.push((x + cluster.x, x + cluster.x + cluster.width, piece))
+    }
+    if spans.is_empty() { return }
+    let steps: Vec<drawing.Op> = []
+    while c.ops.len() > first { steps.push(c.ops.try_pop() ?? break) }
+    steps.reverse()
+    let now = NONE
+    let inner: Vec<drawing.Op> = []
+    let k: u64 = 0
+    for op in move steps {
+        let next = now
+        if op is .Glyphs(g) {
+            next = NONE
+            let middle = g.x + g.width / 2.0
+            for _ in 0..spans.len() {
+                if k >= spans.len() { k = 0 }
+                if spans[k].0 <= middle && middle <= spans[k].1 {
+                    next = spans[k].2
+                    break
+                }
+                k += 1
+            }
+        } else if op is .Group(_) { next = NONE }
+        if next != now {
+            c.end_span(std.mem.take(mut inner), now, languages)
+            now = next
+        }
+        inner.push(move op)
+    }
+    c.end_span(move inner, now, languages)
+}
+
+/// The piece with the character at a place, or their number.
+fn piece_at(pieces: Vec<doc_files.Piece>, at: u64) -> u64 {
+    let (low, high) = (0u64, pieces.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if pieces[middle].end > at { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+fn Painter.end_span(mut c: Painter, move ops: Vec<drawing.Op>, piece: u64, languages: Vec<str>) {
+    if ops.is_empty() { return }
+    if piece == NONE || c.is_untagged { c.ops.append_move(ops) } else {
+        c.ops.push(drawing.tagged([drawing.Tag.of(.Span).number(piece + 1).speak(languages[piece])], ops))
+    }
+}

@@ -7,12 +7,16 @@ Package {
     caps: []
     deps: [
         Dep { name: "drawing" }
+        Dep { name: "drawing_charts" }
         Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_math" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_raster" }
         Dep { name: "drawing_pictures" }
         Dep { name: "office_files" }
         Dep { name: "doc_files" }
+        Dep { name: "slide_files" }
+        Dep { name: "slide_layout" }
     ]
     test_caps: [.Fs, .Scheduler]
     test_deps: [

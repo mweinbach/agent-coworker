@@ -57,6 +57,9 @@ pub fn TextFonts.stand_up(f: TextFonts, ops: [drawing.Op]) -> Vec<drawing.Op> {
     out
 }
 
+/// The same for one who only has a reader.
+pub fn FontReader.stand_up(r: FontReader, ops: [drawing.Op]) -> Vec<drawing.Op> { r.fonts.stand_up(ops) }
+
 fn TextFonts.stand_up_run(f: TextFonts, run: drawing.GlyphRun, mut out: Vec<drawing.Op>) {
     let count = run.glyphs.len()
     let stances: Vec<Stance> = Vec.with_capacity(count)

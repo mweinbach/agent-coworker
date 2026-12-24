@@ -256,7 +256,7 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
     let (x, own_width, height) = (p.table_at(b).x, p.table_at(b).grid.width, p.table_at(b).height())
     if t.float is .Some(anchor) {
         if own_width < width * 0.9 && height < p.page_room(at) * 0.9 {
-            p.place_float(mut fonts, s, mut at, b, anchor)?
+            p.place_float(mut fonts, s, mut at, b, t, anchor)?
             return
         }
     }
@@ -273,8 +273,10 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         // Rows go below pictures, and not over them.
         let next_height = RowsAbove { first: left.row, heights: [], carried: left.carried.clone() }.row_height(p.table_at(b), left.row, left.rest)
         let free = p.free_rows(at, p.column_x(at) + x, own_width, next_height)
+        let was_empty = at.is_empty()
         if free.y > at.y {
             if free.y + 1.0 > p.limit(at) {
+                if was_empty { if p.go_over() { continue } }
                 p.advance(mut fonts, s, mut at)?
                 is_continued = is_continued || left.row > 0 || left.rest.is_begun
                 continue
@@ -288,6 +290,15 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         if has_header { at.y += header_height }
         let ids: Vec<str> = []
         let rows = p.next_rows(mut fonts, s, at, b, left, free.stop, mut ids)
+        if rows.heights.is_empty() && was_empty && !at.is_fresh {
+            // No page has more room beside what is in its header.
+            if p.go_over() {
+                at.y = at.top
+                at.is_fresh = true
+                is_continued = is_continued || left.row > 0 || left.rest.is_begun
+                continue
+            }
+        }
         if rows.heights.is_empty() { at.y = top } else {
             let place = p.column_x(at) + x
             if has_header {
@@ -321,23 +332,28 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
 }
 
 /// Puts a table on the page that text goes around.
-fn Pages.place_float(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, anchor: doc_files.Anchor)
+fn Pages.place_float(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, t: doc_files.Table, usual: doc_files.Anchor)
     needs { drawing_fonts.FontFiles } fails { Halt } {
     let (width, height, count) = (p.table_at(b).grid.width, p.table_at(b).height(), p.table_at(b).rows.len())
     let part = p.table_at(b).whole_rows(0, count)
     let ids: Vec<str> = []
     p.table_at(b).notes_in(0, part, mut ids)
     let y = at.y + at.after
-    if anchor.vertical.from == .Paragraph && !at.is_fresh {
+    if usual.vertical.from == .Paragraph && !at.is_fresh {
         let taken = NotesTaken {}
         if y + height > p.limit(at) || !p.take_notes(mut fonts, s, at, ids, y + height, mut taken) {
             p.advance(mut fonts, s, mut at)?
             y = at.y
         }
     }
+    let on = p.on()
+    let Facing { anchor, is_sided } = facing_table(p.env(s, b.note).x, t, usual, p.fresh[on].number)
+    if is_sided { p.fresh[on].is_sided = true }
     let rect = p.anchor_rect(at, anchor, width, height, y)
     p.place(Item { kind: .Rows, note: b.note, block: b.block, x: rect.x, y: rect.y, width: p.column_width(at), first: 0, end: count, rows: [part] })
+    let first = p.fresh[on].floats.len()
     p.add_float(anchor, rect)
+    p.look_above(at, b, first, y)?
     let is_inside = rect.y < at.bottom - at.notes && rect.x < p.column_x(at) + p.column_width(at) && rect.x + rect.w > p.column_x(at)
     p.place_notes(mut fonts, s, mut at, ids, if is_inside { std.f64.max(at.y, rect.y + rect.h) } else { at.y })
 }
@@ -349,7 +365,7 @@ struct FreeRows { y: f64, stop: f64, below: f64 }
 /// Finds room for a row of this height, and for others after it.
 fn Pages.free_rows(p: Pages, at: Cursor, x: f64, width: f64, height: f64) -> FreeRows {
     let out = FreeRows { y: at.y, stop: std.f64.INFINITY, below: at.y }
-    let floats = p.fresh[p.on()].floats
+    let floats = p.floats_here()
     // Below a picture there can be another one.
     for _ in 0..floats.len() {
         let is_free = true

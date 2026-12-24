@@ -1,0 +1,238 @@
+// Text that goes around what comes after it on the page: pictures of paragraphs further down, and pictures in headers and footers.
+//
+// Where such a paragraph ends up is known only when the text above it is laid out. So its page is laid out again then, with
+// the picture there from the start. When the paragraph isn't on the page anymore after that, or its picture doesn't come to
+// rest, the text above stays as it was at first.
+
+namespace doc_layout
+
+/// How many things on a page can push text above their paragraph aside.
+const MAX_EARLY: u64 = 16
+/// How often the page is laid out for each of them.
+const MAX_TRIES: u64 = 4
+/// How many pages can be laid out again for one, when a long paragraph goes over them.
+const MAX_BACK: u64 = 8
+/// The least room for text on a page with pictures from its header.
+const LEAST_ROOM: f64 = 36.0
+
+/// Something that keeps text away from where it is before its paragraph is there.
+struct Early {
+    page: u64
+    block: u64
+    /// Which one of those of its block it is.
+    place: u64
+    tries: u64
+    /// None when the text above has to stay as it is.
+    float: Option<Float>
+}
+
+/// Something in a header or a footer that the text of the page goes around.
+@derive(Eq)
+struct BandFloat {
+    /// The width of the header that this is for.
+    width: f64
+    around: Around
+    /// On pages on the right and on the left.
+    odd: doc_files.Anchor
+    even: doc_files.Anchor
+    is_sided: bool
+    w: f64
+    h: f64
+    /// How far its paragraph is below the top of the header.
+    y: f64
+}
+
+/// The pictures in the paragraphs of a header, but not in its cells, that text goes around.
+fn band_floats(x: office_files.Xml, blocks: Vec<doc_files.Block>, size: BlocksSize, width: f64) -> Vec<BandFloat> {
+    let out: Vec<BandFloat> = []
+    let last: u64 = NONE
+    for i in 0..size.strips.len() {
+        let block = size.strips[i].block.to_u64()
+        if block == last { continue }
+        last = block
+        let .Some(p) = para_at(blocks, block) else { continue }
+        let y = size.end_of(i) + size.strips[i].gap
+        for object in p.objects {
+            let .Some(anchor) = object.anchor else { continue }
+            let around = around_of(x, object, anchor)
+            if around.wrap == .None { continue }
+            let odd = facing_of(x, object, anchor, .Some(1))
+            out.push(BandFloat {
+                width, around, odd: odd.anchor.clone(), even: facing_of(x, object, anchor, .Some(2)).anchor, is_sided: odd.is_sided, w: object.width, h: object.height, y,
+            })
+        }
+    }
+    out
+}
+
+/// Puts on a new page what keeps text away from the start.
+fn Pages.start_floats(mut p: Pages, s: Source, section: u64, which: doc_files.Which) {
+    let on = p.on()
+    let number = p.fresh[on].number
+    let (top, bottom) = (p.fresh[on].top, p.fresh[on].bottom)
+    let frame = p.frame_of(section, number)
+    let own = p.sections[section]
+    let floats: Vec<Float> = []
+    for side in [Side.Header, Side.Footer] {
+        let .Some(part) = part_for(own, which, side) else { continue }
+        let band = p.bands[p.band_of(s, part)]
+        let start = own.header_distance
+        if side == .Footer {
+            start = own.height - own.footer_distance
+            for h in band.heights { if h.0 == frame.text.w { start -= h.1 } }
+        }
+        for f in band.floats {
+            if f.width != frame.text.w { continue }
+            let float = f.around.float(frame.place(if number % 2 == 0 { f.even } else { f.odd }, frame.text.x, frame.text.w, start + f.y, f.w, f.h))
+            let a = float.area
+            if a.y >= bottom || a.y + a.h <= top || a.x >= frame.text.x + frame.text.w || a.x + a.w <= frame.text.x { continue }
+            floats.push(float)
+            if f.is_sided { p.fresh[on].is_sided = true }
+        }
+    }
+    if !floats.is_empty() {
+        // Something as large as the page is behind the text, or there would never be any.
+        let column = TextColumn { x: frame.text.x, width: frame.text.w, bottom }
+        let y = top
+        let has_room = false
+        for _ in 0..=floats.len() * 100 {
+            if y + LEAST_ROOM > bottom { break }
+            let room = free_stretches(floats, column, y, LEAST_ROOM)
+            if !room.free.is_empty() {
+                has_room = true
+                break
+            }
+            if !(room.next > y) { break }
+            y = room.next
+        }
+        if !has_room { floats.clear() }
+    }
+    p.fresh[on].early_from = floats.len()
+    let page = p.base + on
+    for e in p.early { if e.page == page { if e.float is .Some(f) { floats.push(f.clone()) } } }
+    p.fresh[on].kept = floats.len()
+    p.fresh[on].floats = floats
+}
+
+/// What the text in this place of the page has to go around.
+fn Pages.floats_here(p: Pages) -> Vec<Float> {
+    let on = p.on()
+    let count = p.fresh[on].floats.len()
+    if p.fresh[on].is_over { p.fresh[on].floats.slice(p.fresh[on].kept, count) } else { p.fresh[on].floats.clone() }
+}
+
+/// Whether a list has something between two places.
+fn has_float(floats: Vec<Float>, from: u64, end: u64, f: Float) -> bool {
+    for i in from..end { if floats[i] == f { return true } }
+    false
+}
+
+/// Lets the text of a page go over what was there before it, when it has no room there. True when this changes something.
+fn Pages.go_over(mut p: Pages) -> bool {
+    let on = p.on()
+    if p.fresh[on].is_over || p.fresh[on].kept == 0 { return false }
+    p.fresh[on].is_over = true
+    true
+}
+
+/// Whether something is where there is text already, above `y` in this column or in one before it.
+fn Pages.is_over_text(p: Pages, at: Cursor, f: Float, y: f64) -> bool {
+    let a = f.area
+    let x = p.column_x(at)
+    let width = p.column_width(at)
+    let sheet = p.fresh[p.on()]
+    for item in sheet.items {
+        if item.kind == .Object || item.is_framed || item.y >= a.y + a.h { continue }
+        if !f.is_full && (item.x >= a.x + a.w || item.x + item.width <= a.x) { continue }
+        // Where it ends isn't kept, so this is where it can end at most.
+        let is_here = item.x < x + width && item.x + item.width > x
+        let low = if is_here { y } else { std.f64.max(at.deepest, y) }
+        if item.y < low && a.y < low { return true }
+    }
+    false
+}
+
+/// The page to begin on again so that a page is made anew. None when it's too far back.
+fn Pages.page_before(p: Pages, page: u64) -> Option<u64> {
+    if page == 0 { return .Some(0) }
+    let i = page
+    while i > 0 && page - i < MAX_BACK {
+        i -= 1
+        let has_check = if i >= p.base { p.fresh[i - p.base].check.is_some() } else { p.sheets[i].check.is_some() }
+        if has_check { return .Some(i) }
+    }
+    .None
+}
+
+/// Lays out this page again when what a block put on it from `first` on is where there is text above the block.
+fn Pages.look_above(mut p: Pages, at: Cursor, b: BlockAt, first: u64, y: f64) fails { Halt } {
+    if b.note != 0 { return }
+    let on = p.on()
+    let page = p.base + on
+    for k in first..p.fresh[on].floats.len() {
+        let f = p.fresh[on].floats[k].clone()
+        let (from, kept) = (p.fresh[on].early_from, p.fresh[on].kept)
+        if has_float(p.fresh[on].floats, from, kept, f) { continue }
+        let (known, count): (Option<u64>, u64) = (.None, 0)
+        for i in 0..p.early.len() {
+            if p.early[i].page != page { continue }
+            count += 1
+            if p.early[i].block == b.block && p.early[i].place == k - first { known = .Some(i) }
+        }
+        if known is .Some(i) {
+            if p.early[i].float.is_none() { continue }
+            p.early[i].tries += 1
+            p.early[i].float = if p.early[i].tries > MAX_TRIES { .None } else { .Some(f) }
+        } else {
+            if count >= MAX_EARLY || !(f.area.y < y - 0.5) || !p.is_over_text(at, f, y) || p.page_before(page).is_none() { continue }
+            p.early.push(Early { page, block: b.block, place: k - first, tries: 1, float: .Some(f) })
+        }
+        p.again = page
+        fail Halt { is_full: false, is_again: true }
+    }
+}
+
+/// Lays out a page again when something that text went around isn't on it in the end.
+fn Pages.settle(mut p: Pages) fails { Halt } {
+    if p.fresh.is_empty() { return }
+    let on = p.on()
+    let page = p.base + on
+    for k in p.fresh[on].early_from..p.fresh[on].kept {
+        let f = p.fresh[on].floats[k].clone()
+        if has_float(p.fresh[on].floats, p.fresh[on].kept, p.fresh[on].floats.len(), f) { continue }
+        for i in 0..p.early.len() {
+            if p.early[i].page != page || p.early[i].float != .Some(f.clone()) { continue }
+            p.early[i].float = .None
+            p.again = page
+            fail Halt { is_full: false, is_again: true }
+        }
+    }
+}
+
+/// Goes back to before a page that has to be made anew, and lays out from there on.
+fn Pages.lay_again(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, page: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
+    p.met = .None
+    let start = p.page_before(page) ?? 0
+    if page > 0 && start >= p.base {
+        let at = start - p.base
+        p.fresh.truncate(at + 1)
+        let known = p.fresh[at].check.clone()
+        if known is .Some(check) {
+            p.fresh[at].restore(check)
+            p.next_id += 1
+            p.fresh[at].id = p.next_id
+            p.stale = p.least_stale
+            p.flowing = check.block
+            p.flow(mut fonts, s, check.block, check.cursor)?
+            return
+        }
+    }
+    if p.base < p.sheets.len() && !p.fresh.is_empty() {
+        // The page that this began on was taken out.
+        if p.sheets[p.base].id == 0 {
+            p.sheets[p.base] = std.mem.replace(mut p.fresh[0], Sheet.empty())
+            p.sheets[p.base].check = .None
+        }
+    }
+    p.start_at(mut fonts, s, if page == 0 { .None } else { .Some(start) })?
+}

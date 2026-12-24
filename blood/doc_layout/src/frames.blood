@@ -14,6 +14,9 @@ struct FrameLook {
     above: f64
     horizontal: doc_files.Place
     vertical: doc_files.Place
+    /// Whether these are the other way around on pages on the left.
+    is_sided: bool
+    is_sided_down: bool
     /// Whether text goes beside it.
     has_text_beside: bool
     /// Whether it is the large first letter of a paragraph, in the text or beside it.
@@ -49,11 +52,13 @@ fn FrameLook.read(x: office_files.Xml, node: office_files.NodeId) -> FrameLook {
         width: if width is .Some(w) { if w > 0.0 { width } else { .None } } else { .None },
         height, is_exact: x.attr_is(node, "hRule", "exact") && height.is_some(),
         side: std.f64.clamp(frame_length(x, node, "hSpace") ?? 0.0, 0.0, 500.0), above: std.f64.clamp(frame_length(x, node, "vSpace") ?? 0.0, 0.0, 500.0),
-        horizontal, vertical, has_text_beside: match x.attr(node, "wrap") ?? "" { "notBeside" | "none" => false, _ => true },
+        horizontal, vertical, is_sided: is_facing_word(x.attr(node, "xAlign") ?? ""), is_sided_down: down != .Paragraph && is_facing_word(x.attr(node, "yAlign") ?? ""), has_text_beside: match x.attr(node, "wrap") ?? "" { "notBeside" | "none" => false, _ => true },
         is_drop_cap: drop == "drop" || drop == "margin", is_in_margin: drop == "margin",
         lines: std.num.clamp(lines, 1, 10).to_u64(),
     }
 }
+
+fn is_facing_word(word: str) -> bool { word == "inside" || word == "outside" }
 
 fn frame_length(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<f64> { doc_files.twips(x.attr(node, name)?) }
 
@@ -69,10 +74,15 @@ fn frame_in(x: office_files.Xml, styles: StyleLooks, p: doc_files.Para) -> Optio
     look.frame
 }
 
-/// What the frame of a paragraph asks of other blocks: the same place and size as something from Word.
-fn FrameLook.anchor(f: FrameLook) -> doc_files.Anchor {
+/// Where the frame of a paragraph is on a page with this number, as for a picture.
+fn FrameLook.anchor(f: FrameLook, number: Option<i64>) -> doc_files.Anchor {
+    let (across, down) = (f.horizontal, f.vertical)
+    if is_even_page(number) {
+        if f.is_sided { across.at = other_side(across.at) }
+        if f.is_sided_down { down.at = other_side(down.at) }
+    }
     doc_files.Anchor {
-        horizontal: f.horizontal, vertical: f.vertical, wrap: if f.has_text_beside { .Square } else { .TopAndBottom }, is_behind: false,
+        horizontal: across, vertical: down, wrap: if f.has_text_beside { .Square } else { .TopAndBottom }, is_behind: false,
         distance: doc_files.Sides { top: f.above, left: f.side, bottom: f.above, right: f.side },
     }
 }
@@ -234,7 +244,7 @@ fn Pages.frames_from(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source,
 /// Where a frame goes that belongs to text at `y`.
 fn Pages.frame_rect(p: Pages, at: Cursor, f: FrameBox, y: f64) -> drawing.Rect {
     let section = p.sections[at.section]
-    f.look.inside_page(p.anchor_rect(at, f.look.anchor(), f.width, f.height, y), p.column_x(at), section.width, section.height)
+    f.look.inside_page(p.anchor_rect(at, f.look.anchor(.Some(p.fresh[p.on()].number)), f.width, f.height, y), p.column_x(at), section.width, section.height)
 }
 
 /// Moves a frame that would be over the edge of the page, and a letter that is beside its text.
@@ -269,7 +279,9 @@ fn Pages.place_frames(mut p: Pages, at: Cursor, frames: Vec<FrameBox>, y: f64, m
         }
         // The lines beside a large letter end with it, but not to the last bit.
         rect.h -= f.slack
-        p.add_float(f.look.anchor(), rect)
+        let on = p.on()
+        if f.look.is_sided || f.look.is_sided_down { p.fresh[on].is_sided = true }
+        p.add_float(f.look.anchor(.None), rect)
     }
 }
 
@@ -309,6 +321,6 @@ fn Painter.band_frame(mut c: Painter, mut fonts: drawing_text.FontReader, env: E
     }
     let size = measure_blocks(mut fonts, mut c.told, env, f.blocks, own, context, 0)
     let height = std.f64.max(size.height, f.look.height ?? 0.0)
-    let rect = f.look.inside_page(c.frame.place(f.look.anchor(), x, width, y, own, height), x, c.frame.page.w, c.frame.page.h)
+    let rect = f.look.inside_page(c.frame.place(f.look.anchor(context.number()), x, width, y, own, height), x, c.frame.page.w, c.frame.page.h)
     c.blocks(mut fonts, env, f.blocks, size, Spot.at(0), Spot.at(size.strips.len()), rect.x, rect.y, own, context)
 }

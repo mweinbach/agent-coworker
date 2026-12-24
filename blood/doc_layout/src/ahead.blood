@@ -13,7 +13,7 @@ const MANY_ROWS: u64 = 32
 fn work_of(blocks: [doc_files.Block]) -> u64 {
     let out: u64 = 0
     for b in blocks {
-        if b.para() is .Some(p) { out += p.text.len() + 100 } else if b.table() is .Some(t) {
+        if b.para() is .Some(p) { out += p.text.len() + 100 + work_of_equations(p) } else if b.table() is .Some(t) {
             for row in t.rows { for cell in row.cells { out += work_of(cell.blocks) + 50 } }
         }
     }
@@ -72,6 +72,7 @@ impl drawing_text.FontWork<u64, CellsAhead> for MeasureRows {
 /// Whoever calls this can look at whether to stop between the calls. With one thread each takes some 30 ms.
 pub fn Pages.look_ahead(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content) -> bool
     needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
+    p.hold_fonts(mut fonts, docx)
     let s = Source { docx, content }
     let items: Vec<BlockAhead> = []
     let work: u64 = 0
@@ -158,6 +159,7 @@ pub fn Painting.paint(
     mut g: Painting, mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, pages: [u64],
 ) -> Vec<PlacedPage> needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
     let s = Source { docx, content }
+    p.hold_fonts(mut fonts, docx)
     std.mem.swap(mut p.shown, mut g.shown)
     let list: Vec<u64> = []
     for i in pages {

@@ -14,19 +14,12 @@ struct DrawingAt {
     /// The `w:drawing`, and the tree that it is in.
     tree: u64
     node: office_files.NodeId
-    /// `chart` or `diagram`.
+    /// Which one of the charts and diagrams in it.
+    which: u64
+    /// `chart`, `diagram`, or `shape` for a `wps:wsp`.
     kind: str
     width: f64
     height: f64
-}
-
-/// The steps that draw a chart or a diagram, from its top left corner. None for one that is only a gray box.
-///
-/// This is the place for `drawing_charts`: the part of the chart is what the `r:id` of its `c:chart` leads to from the part
-/// `docx.part_of(at.tree)`, and pictures go on the shelf with [[drawing.Pictures.add]]. It's asked for once, until a part of the
-/// file other than the text changes. All callers have `drawing_fonts.FontFiles` for it.
-fn Shelf.steps_of(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) -> Option<Vec<drawing.Op>> {
-    .None
 }
 
 /// About how much room a step of a drawing takes.
@@ -38,7 +31,7 @@ struct Shelf {
     /// By the names of their parts. None for those that can't be drawn.
     found: std.BTreeMap<str, Option<drawing.PictureId>>
     /// By their [[DrawingAt.key]].
-    drawings: std.BTreeMap<str, Option<Vec<drawing.Op>>>
+    drawings: std.BTreeMap<str, DrawnGraphic>
     bytes: u64
 }
 
@@ -55,11 +48,11 @@ fn Shelf.forget(mut s: Shelf, names: Vec<str>, main: str) -> bool {
     false
 }
 
-fn Shelf.read_drawing(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) {
+fn Shelf.read_drawing(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) needs { drawing_fonts.FontFiles } {
     if s.drawings.contains(at.key) { return }
     let made = s.steps_of(mut fonts, docx, at)
     s.bytes += at.key.len()
-    if made is .Some(ops) { s.bytes += ops.len() * BYTES_OF_STEP }
+    if made.ops is .Some(ops) { s.bytes += ops.len() * BYTES_OF_STEP }
     s.drawings.insert(at.key.clone(), made)
 }
 
@@ -119,7 +112,12 @@ fn Painter.anchored(
         let .Some(object) = p.object_of(p.pieces[i]) else { continue }
         if object.anchor is .Some(anchor) {
             if anchor.is_behind != is_behind { continue }
-            c.object(mut fonts, env, p, i, c.frame.place(anchor, at.x, at.width, at.y, object.width, object.height), context)
+            let own = facing_of(env.x, object, anchor, context.number()).anchor
+            let rect = c.frame.place(own, at.x, at.width, at.y, object.width, object.height)
+            if c.page_frame is .Some(page) {
+                if context.is_in_cell && env.leaves_cell(object) { rect = page.place(own, page.text.x, page.text.w, at.y, object.width, object.height) }
+            }
+            c.object(mut fonts, env, p, i, rect, context)
         }
     }
 }
@@ -136,30 +134,61 @@ fn Painter.object(
     }
     if c.depth >= MAX_OBJECTS { return }
     c.depth += 1
-    c.link = .None
-    if env.tree == c.main && !c.chains.is_empty() {
-        if link_of(env.x, object) is .Some(link) { if c.chains.contains(link.id) { c.link = .Some(link) } }
-    }
+    let (whole, shown): (Vec<drawing.Tag>, Vec<drawing.Tag>) = if c.is_untagged { ([], []) } else { tags_of_object(env.x, object, piece + 1) }
+    let before = std.mem.replace(mut c.shown_tags, move shown)
+    let around = c.begin_part()
+    let has_links = env.tree == c.main && !c.chains.is_empty()
+    // How many charts and diagrams came before.
+    let (others, forms): (u64, u64) = (0, 0)
+    let nodes = forms_of(env.x, object)
     for shape in object.shapes {
+        let which = others
+        if shape.kind is .Other(_) { others += 1 }
+        let form: Option<office_files.NodeId> = .None
+        if shape.kind is .Preset(_) {
+            form = nodes.get_cloned(forms)
+            forms += 1
+        }
+        c.link = .None
+        if has_links { if form is .Some(at) { if link_of(env.x, shape, at) is .Some(link) { if c.chains.contains(link.id) { c.link = .Some(link) } } } }
         let area = drawing.Rect { x: rect.x + shape.area.x, y: rect.y + shape.area.y, w: shape.area.w, h: shape.area.h }
         // The older kind of drawing says it in another place.
         let rotation = if shape.rotation == 0.0 { vml_turn(env.x, object.node) } else { shape.rotation }
         if rotation % 360.0 == 0.0 && !shape.is_flipped_h && !shape.is_flipped_v {
-            c.shape(mut fonts, env, object.node, shape, area, context)
+            c.shape(mut fonts, env, object.node, form, which, shape, area, context)
             continue
         }
         let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
-        let flip = drawing.Transform.scale(if shape.is_flipped_h { -1.0 } else { 1.0 }, if shape.is_flipped_v { -1.0 } else { 1.0 })
-        let turned = drawing.Transform.translate(0.0 - x, 0.0 - y).then(flip).then(drawing.Transform.rotate(rotation)).then(drawing.Transform.translate(x, y))
+        // A form is flipped without its text, see below.
+        let turned = drawing.Transform.rotate_at(rotation, drawing.Point.at(x, y))
+        if !(shape.kind is .Preset(_)) { turned = flip_of(shape, area).then(turned) }
         let outer = std.mem.take(mut c.ops)
-        c.shape(mut fonts, env, object.node, shape, area, context)
+        c.shape(mut fonts, env, object.node, form, which, shape, area, context)
         c.end_group(move outer, turned, .None)
     }
+    c.end_part(move around, move whole)
+    c.shown_tags = move before
     c.depth -= 1
 }
 
 fn Painter.shape(
-    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, node: office_files.NodeId, shape: doc_files.Shape, area: drawing.Rect, context: Context,
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, node: office_files.NodeId, form: Option<office_files.NodeId>, which: u64, shape: doc_files.Shape,
+    area: drawing.Rect, context: Context,
+) {
+    let around = c.begin_part()
+    c.shape_itself(mut fonts, env, node, form, which, shape, area)
+    c.end_part(move around, c.shown_tags.clone())
+    let .Preset(name) = shape.kind else { return }
+    // Text is never mirrored, but it's upside down in a shape that is.
+    let outer: Vec<drawing.Op> = if shape.is_flipped_v { std.mem.take(mut c.ops) } else { [] }
+    c.box_text(mut fonts, env, shape, if c.link.is_some() || shape.text.is_empty() { area } else { text_area(env.x, form, name, area) }, context)
+    if shape.is_flipped_v { c.end_group(move outer, drawing.Transform.rotate_at(180.0, drawing.Point.at(area.x + area.w / 2.0, area.y + area.h / 2.0)), .None) }
+}
+
+/// Draws a shape without its text.
+fn Painter.shape_itself(
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, node: office_files.NodeId, form: Option<office_files.NodeId>, which: u64, shape: doc_files.Shape,
+    area: drawing.Rect,
 ) {
     match shape.kind {
         .Picture(picture) => {
@@ -167,31 +196,44 @@ fn Painter.shape(
             if shape.line.is_some() { c.outline(area.to_path(), .None, shape.line) }
         }
         .Preset(name) => {
-            let path = preset_path(name, area)
-            if path.is_none() {
-                c.told.say("A shape of type \"$name\" is drawn as a rectangle.")
-                path = area.to_path()
+            let is_flipped = shape.is_flipped_h || shape.is_flipped_v
+            let outer: Vec<drawing.Op> = if is_flipped { std.mem.take(mut c.ops) } else { [] }
+            if !c.rich_form(env, form, area) {
+                let path = preset_path(name, area)
+                if path.is_none() {
+                    c.told.say("A shape of type \"$name\" is drawn as a rectangle.")
+                    path = area.to_path()
+                }
+                c.outline(path, shape.fill, shape.line)
             }
-            c.outline(path, shape.fill, shape.line)
-            c.box_text(mut fonts, env, shape, area, context)
+            if is_flipped { c.end_group(move outer, flip_of(shape, area), .None) }
         }
-        .Other(kind) => {
+        .Other(named) => {
+            let kind = named.clone()
             if kind == "WordArt" {
-                if WordArt.read(env.x, node) is .Some(art) { c.word_art(mut fonts, art, shape, area) } else {
+                if WordArt.read(env.x, node) is .Some(art) { c.word_art(mut fonts, art, shape, area) } else if old_form(env.x, node, area) is .Some(path) {
+                    c.outline(.Some(path.clone()), shape.fill, shape.line)
+                } else {
                     c.told.say("A free form that an older version of Word drew is not drawn.")
                 }
                 return
             }
+            // The newer charts have no name of their own in a document.
+            let all = graphics_in(env.x, node)
+            if which < all.len() && env.x.local(all[which]) == "chart" { kind = "chart" }
             let at = DrawingAt {
-                key: "${env.tree} ${area.w} ${area.h} ${env.x.outer(node)}", tree: env.tree, node, kind: kind.clone(), width: area.w, height: area.h,
+                key: "${env.tree} $which ${area.w} ${area.h} ${env.x.outer(node)}", tree: env.tree, node, which, kind: kind.clone(), width: area.w, height: area.h,
             }
-            if c.drawings.get_view(at.key) is .Some(known) {
-                if known is .Some(ops) {
+            if c.drawings.get_cloned(at.key) is .Some(known) {
+                for note in known.notes { c.told.say(note) }
+                if known.ops is .Some(ops) {
                     c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(area.x, area.y), ops: ops.clone() }))
                     return
                 }
-            } else { c.missing.push(at) }
-            c.told.say("A $kind is drawn as a gray box.")
+            } else {
+                c.missing.push(at)
+                c.told.say("A $kind is drawn as a gray box.")
+            }
             let label = "${kind[0..kind.floor_char_boundary(std.num.min(1, kind.len()))]}"
             let rest = label.len()
             label = std.text.ascii_upper_str(label)
@@ -199,6 +241,35 @@ fn Painter.shape(
             c.placeholder(mut fonts, area, label)
         }
     }
+}
+
+fn flip_of(shape: doc_files.Shape, area: drawing.Rect) -> drawing.Transform {
+    let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    let flip = drawing.Transform.scale(if shape.is_flipped_h { -1.0 } else { 1.0 }, if shape.is_flipped_v { -1.0 } else { 1.0 })
+    drawing.Transform.translate(0.0 - x, 0.0 - y).then(flip).then(drawing.Transform.translate(x, y))
+}
+
+fn count_forms(shapes: Vec<doc_files.Shape>) -> u64 {
+    let out: u64 = 0
+    for shape in shapes { if shape.kind is .Preset(_) { out += 1 } }
+    out
+}
+
+/// Draws a shape that needs more than an outline in one color. False for the others, and until someone drew it.
+fn Painter.rich_form(mut c: Painter, env: Env, form: Option<office_files.NodeId>, area: drawing.Rect) -> bool {
+    let node = form ?? return false
+    if !is_rich(env.x, node) || !(area.w > 0.0 || area.h > 0.0) { return false }
+    let at = DrawingAt {
+        key: "${env.tree} shape ${area.w} ${area.h} ${slide_shape(env.x, node, 0, 0)}", tree: env.tree, node, which: 0, kind: "shape", width: area.w, height: area.h,
+    }
+    let .Some(known) = c.drawings.get_cloned(at.key) else {
+        c.missing.push(at)
+        return false
+    }
+    for note in known.notes { c.told.say(note) }
+    let .Some(ops) = known.ops else { return false }
+    c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(area.x, area.y), ops: ops.clone() }))
+    true
 }
 
 fn Painter.picture(mut c: Painter, mut fonts: drawing_text.FontReader, picture: doc_files.Picture, area: drawing.Rect, opacity: f64) {
@@ -257,10 +328,22 @@ fn Painter.box_text(
         c.linked_text(mut fonts, own, at, shape, area, inner)
         return
     }
+    if box_warp(env.x, shape) is .Some(warp) {
+        let room = drawing.Rect { x: area.x + i.left, y: area.y + i.top, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
+        // Its letters are only lines then.
+        let words = text_of_blocks(shape.text)
+        let outer = c.begin_part()
+        let was_untagged = std.mem.replace(mut c.is_untagged, true)
+        let is_bent = c.bent_text(mut fonts, own, shape, warp.clone(), room, inner)
+        c.is_untagged = was_untagged
+        c.end_part(move outer, if is_bent { [drawing.Tag.of(.Figure).describe(words)] } else { [] })
+        if is_bent { return }
+        c.told.say("Text in a form is drawn straight when it is too long for that, or has a table in it.")
+    }
     let turn = box_turn(env.x, shape)
     if turn != .Across {
         let room = drawing.Rect { x: area.x + i.left, y: area.y + i.top, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
-        c.turned(mut fonts, own, shape.text, room, turn, shape.text_align, inner)
+        c.turned(mut fonts, own, shape.text, room, turn, shape.text_align, box_way(env.x, shape) == "eaVert", inner)
         return
     }
     let size = measure_blocks(mut fonts, mut c.told, own, shape.text, width, inner, 0)

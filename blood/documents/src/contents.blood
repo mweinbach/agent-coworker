@@ -15,6 +15,8 @@ priv struct Entry { number: office_files.NodeId, heading: str }
 /// empty when somebody cancelled it.
 pub fn page_numbers(mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, progress: office_files.Progress) -> std.BTreeMap<str, str>
     needs { drawing_fonts.FontFiles } {
+    // Whatever uses the fonts next can have others with the same names.
+    defer fonts.drop_embedded()
     let own = docx.clone()
     let entries = find_entries(own)
     let reading = doc_files.Reading.new()

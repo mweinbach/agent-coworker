@@ -1,0 +1,229 @@
+// Charts and SmartArt diagrams, which [[drawing_charts]] and [[slide_layout]] draw.
+
+namespace doc_layout
+
+/// About how many steps a chart may take. Whatever a file has in it, drawing it ends.
+const CHART_ROOM: u64 = 2_000_000
+
+/// The steps of a chart or diagram, and what is missing in it, in words for people.
+@derive(Eq)
+struct DrawnGraphic {
+    /// From its top left corner. None for one that is only a gray box.
+    ops: Option<Vec<drawing.Op>> = .None
+    notes: Vec<str> = []
+}
+
+fn DrawnGraphic.gray(note: str) -> DrawnGraphic { DrawnGraphic { notes: [note.clone()] } }
+
+/// The charts and diagrams in a `w:drawing`, in the order of its shapes. Those in the text of a shape belong to other drawings.
+fn graphics_in(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next = x.next_inside(node, node)
+    while next is .Some(at) {
+        if x.is(at, "txbxContent") {
+            next = x.next_after(node, at)
+            continue
+        }
+        if x.is_element(at) && x.local(at) == "graphicData" {
+            if x.first_element(at) is .Some(inner) { match x.local(inner) { "wgp" | "wsp" | "pic" | "wpc" => {}, _ => out.push(inner) } }
+        }
+        next = x.next_inside(node, at)
+    }
+    out
+}
+
+/// The part that a relation of another part leads to, when the file has it.
+fn linked_part(docx: doc_files.Docx, owner: str, id: str) -> Option<str> {
+    let found = docx.package.relation(owner, id) catch { office_files.Error { .. } => return .None }
+    let link = found?
+    if link.is_external || !docx.package.has(link.path) { return .None }
+    .Some(link.path.clone())
+}
+
+fn related_part(docx: doc_files.Docx, owner: str, kind: str) -> Option<str> {
+    let found = docx.package.related(owner, kind) catch { office_files.Error { .. } => return .None }
+    let part = found?
+    if docx.package.has(part) { .Some(part) } else { .None }
+}
+
+/// Reads a part with the names that charts, diagrams and slides have: those without a prefix.
+fn read_part(docx: doc_files.Docx, part: str) -> Option<office_files.Xml> {
+    try {
+        let text = docx.package.text(part)?
+        .Some(office_files.Xml.parse(text, .Slide)?)
+    } catch { office_files.Error { .. } => .None }
+}
+
+/// What the settings make of the colors for text and background: the names in a drawing, and those of the theme that they mean.
+fn color_names(docx: doc_files.Docx) -> [str; 4] {
+    let out: [str; 4] = ["lt1", "dk1", "lt2", "dk2"]
+    let .Some(tree) = docx.related("settings") else { return out }
+    let x: view office_files.Xml = docx.package.trees[tree]
+    let .Some(map) = x.child(x.root(), "clrSchemeMapping") else { return out }
+    let names = ["bg1", "t1", "bg2", "t2"]
+    for i in 0..4 {
+        match x.attr(map, names[i]) ?? "" {
+            "light1" => out[i] = "lt1"
+            "dark1" => out[i] = "dk1"
+            "light2" => out[i] = "lt2"
+            "dark2" => out[i] = "dk2"
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The `clrMap` of a slide with the colors of the document.
+fn color_map(docx: doc_files.Docx) -> str {
+    let n = color_names(docx)
+    let rest = ""
+    for i in 1..7 { rest.push(" accent$i=\"accent$i\"") }
+    "<p:clrMap bg1=\"${n[0]}\" tx1=\"${n[1]}\" bg2=\"${n[2]}\" tx2=\"${n[3]}\"$rest hlink=\"hlink\" folHlink=\"folHlink\"/>"
+}
+
+/// The colors and fonts of a document, as charts need them.
+fn chart_scheme(docx: doc_files.Docx) -> drawing_charts.Scheme {
+    let out = drawing_charts.Scheme.plain()
+    if docx.related("theme") is .Some(tree) { if read_part(docx, docx.part_of(tree)) is .Some(theme) { out.take_theme(drawing_charts.root_of(theme)) } }
+    let map = office_files.Xml.parse("<p:sld ${slide_files.XMLNS}>${color_map(docx)}</p:sld>", .Slide) catch { office_files.Error { .. } => return out }
+    let root = drawing_charts.root_of(map)
+    if root.child("clrMap") is .Some(own) { out.map_colors(own) }
+    out
+}
+
+/// The steps that draw a chart or a diagram. It's asked for once, until a part of the file other than the text changes.
+fn Shelf.steps_of(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) -> DrawnGraphic needs { drawing_fonts.FontFiles } {
+    if at.kind == "shape" { return s.form(mut fonts, docx, at) }
+    let owner = docx.part_of(at.tree)
+    let x: view office_files.Xml = docx.package.trees[at.tree]
+    let all = graphics_in(x, at.node)
+    if at.which >= all.len() || !(at.width > 0.0 && at.height > 0.0) { return DrawnGraphic.gray("A ${at.kind} is drawn as a gray box.") }
+    let node = all[at.which]
+    if x.local(node) == "relIds" { return s.diagram(mut fonts, docx, owner, x.rel_id(node, "dm") ?? "", at) }
+    if x.local(node) != "chart" { return DrawnGraphic.gray("A ${at.kind} is drawn as a gray box.") }
+    let part = linked_part(docx, owner, x.rel_id(node, "id") ?? "") ?? return DrawnGraphic.gray("A chart that the file doesn't have is drawn as a gray box.")
+    let tree = read_part(docx, part) ?? return DrawnGraphic.gray("A chart that can't be read is drawn as a gray box.")
+    s.chart(mut fonts, docx, part, tree, at)
+}
+
+fn Shelf.chart(
+    mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str, tree: office_files.Xml, at: DrawingAt,
+) -> DrawnGraphic needs { drawing_fonts.FontFiles } {
+    let scheme = chart_scheme(docx)
+    if related_part(docx, part, "themeOverride") is .Some(own) { if read_part(docx, own) is .Some(theme) { scheme.take_theme(drawing_charts.root_of(theme)) } }
+    let chart = drawing_charts.Chart.read(drawing_charts.root_of(tree), scheme)
+    if chart.is_empty() {
+        if chart.notes.is_empty() { return DrawnGraphic.gray("A chart that has nothing to draw, or is of an unusual type, is drawn as a gray box.") }
+        return DrawnGraphic { notes: chart.notes.clone() }
+    }
+    for fill in mut chart.pictures { fill.shown = s.chart_picture(mut fonts, docx, part, fill) }
+    let pen = drawing_charts.Pen.empty()
+    pen.begin(CHART_ROOM)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    std.mem.swap(mut pen.pictures, mut s.pictures)
+    let ops: Vec<drawing.Op> = []
+    pen.draw(chart, drawing.Rect { x: 0.0, y: 0.0, w: at.width, h: at.height }, mut ops)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    std.mem.swap(mut pen.pictures, mut s.pictures)
+    DrawnGraphic { ops: .Some(ops), notes: pen.notes.clone() }
+}
+
+/// The picture of a fill in a chart, in the colors that the fill gives it.
+fn Shelf.chart_picture(
+    mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str, fill: drawing_charts.PictureFill,
+) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
+    let name = linked_part(docx, part, fill.relation)?
+    let bytes = docx.package.read(name) catch { office_files.Error { .. } => return .None }
+    let made = drawing_pictures.stored(bytes, mut fonts) catch { drawing_pictures.Error { .. } => return .None }
+    if fill.without.is_some() || !fill.changes.is_empty() {
+        fill.recolor(mut made.picture)
+        made.source = .Pixels
+        made.original = []
+    }
+    let (width, height, average) = (made.picture.width, made.picture.height, average_color(made.picture))
+    s.bytes += made.picture.rgba.len() + made.original.len()
+    .Some(drawing_charts.ShownPicture { id: s.pictures.add(move made), width, height, average })
+}
+
+/// One color that stands for a picture.
+fn average_color(p: drawing.Picture) -> drawing.Color {
+    let count = p.rgba.len() / 4
+    let step = std.num.max(count / 400, 1)
+    let sums: [u64; 3] = [0, 0, 0]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        for k in 0..3 { sums[k] += p.rgba[i * 4 + k].to_u64() }
+        n += 1
+        i += step
+    }
+    if n == 0 { return drawing.WHITE }
+    drawing.Color.rgb((sums[0] / n).to_u8(), (sums[1] / n).to_u8(), (sums[2] / n).to_u8())
+}
+
+const ONE_SLIDE: str = "ppt/slides/slide1.xml"
+const DIAGRAM_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
+
+/// Draws a diagram: the shapes that Word keeps beside its data, or else its texts as a list. Diagrams are the same in documents
+/// and presentations, so it's drawn as the only thing on a slide.
+fn Shelf.diagram(
+    mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, owner: str, data_id: str, at: DrawingAt,
+) -> DrawnGraphic needs { drawing_fonts.FontFiles } {
+    let data = linked_part(docx, owner, data_id) ?? return DrawnGraphic.gray("A diagram that the file doesn't have is drawn as a gray box.")
+    let tree = read_part(docx, data) ?? return DrawnGraphic.gray("A diagram that can't be read is drawn as a gray box.")
+    let drawing_id = ""
+    for node in tree.descendants(tree.root()) { if tree.is_element(node) && tree.local(node) == "dataModelExt" { drawing_id = tree.attr(node, "relId") ?? "" } }
+    let stored: Option<str> = if drawing_id == "" { .None } else { linked_part(docx, owner, drawing_id) }
+    if stored is .Some(part) { if read_part(docx, part).is_none() { stored = .None } }
+    if stored.is_none() && slide_files.diagram_nodes(slide_files.root_of(tree)).is_empty() {
+        return DrawnGraphic.gray("A diagram without anything to draw is drawn as a gray box.")
+    }
+    let deck = diagram_deck(docx, data_id, data, drawing_id, stored, at) catch {
+        office_files.Error { .. } => return DrawnGraphic.gray("A diagram that can't be read is drawn as a gray box.")
+    }
+    s.draw_slide(mut fonts, move deck, "diagram") ?? DrawnGraphic.gray("A diagram that can't be read is drawn as a gray box.")
+}
+
+/// Draws the slide of [[one_slide]]. The notes call it as they should.
+fn Shelf.draw_slide(mut s: Shelf, mut fonts: drawing_text.TextFonts, move package: office_files.Package, name: str) -> Option<DrawnGraphic> needs { drawing_fonts.FontFiles } {
+    let opened = try slide_files.Deck.of(move package)
+    let .Ok(deck) = move opened else { return .None }
+    let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    std.mem.swap(mut drawer.fonts, mut fonts)
+    std.mem.swap(mut drawer.pictures, mut s.pictures)
+    let made = try drawer.draw(mut deck, ONE_SLIDE, 1, slide_layout.DrawOptions {})
+    std.mem.swap(mut drawer.fonts, mut fonts)
+    std.mem.swap(mut drawer.pictures, mut s.pictures)
+    let .Ok(slide) = move made else { return .None }
+    // The slide is white, but what is behind the shape in the document has to be seen.
+    let ground = drawing.Op.fill_rect(drawing.Rect.new(0.0, 0.0, slide.page.width, slide.page.height), drawing.WHITE)
+    let first: u64 = if !slide.page.ops.is_empty() && ground == .Some(slide.page.ops[0].clone()) { 1 } else { 0 }
+    .Some(DrawnGraphic { ops: .Some(slide.page.ops.slice(first, slide.page.ops.len())), notes: [note.replace("slide", name) for note in slide.notes] })
+}
+
+/// A length in the units of a file. Nothing is larger than a page can be.
+fn emu_of(points: f64) -> i64 { (std.f64.clamp(points, 0.0, 5000.0) * 12700.0).to_i64() }
+
+/// A presentation with one slide, which has this in it, and the colors and fonts of the document.
+fn one_slide(docx: doc_files.Docx, inner: str, w: i64, h: i64) -> office_files.Package fails { office_files.Error } {
+    let p = office_files.Package.empty(.Slide)
+    p.add_part("ppt/presentation.xml", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml", std.bytes.of_str("<p:presentation ${slide_files.XMLNS}><p:sldSz cx=\"$w\" cy=\"$h\"/></p:presentation>"))?
+    let _ = p.relate("", "officeDocument", .Part("ppt/presentation.xml"))?
+    let slide = "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}$inner</p:spTree></p:cSld>${color_map(docx)}</p:sld>"
+    p.add_part(ONE_SLIDE, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", std.bytes.of_str(slide))?
+    let _ = p.relate("ppt/presentation.xml", "slide", .Part(ONE_SLIDE.clone()))?
+    if docx.related("theme") is .Some(tree) { p.put_relation(ONE_SLIDE, "cowork2", "theme", .Part(p.import_part(docx.package, docx.part_of(tree))?))? }
+    p
+}
+
+/// A slide that shows a diagram of the document.
+fn diagram_deck(
+    docx: doc_files.Docx, data_id: str, data: str, drawing_id: str, stored: Option<str>, at: DrawingAt,
+) -> office_files.Package fails { office_files.Error } {
+    let (w, h) = (emu_of(at.width), emu_of(at.height))
+    let frame = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$w\" cy=\"$h\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"><dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:dm=\"cowork1\"/></a:graphicData></a:graphic></p:graphicFrame>"
+    let p = one_slide(docx, frame, w, h)?
+    p.put_relation(ONE_SLIDE, "cowork1", "diagramData", .Part(p.import_part(docx.package, data)?))?
+    if stored is .Some(part) { p.put_relation(ONE_SLIDE, drawing_id, DIAGRAM_LINK, .Part(p.import_part(docx.package, part)?))? }
+    p
+}

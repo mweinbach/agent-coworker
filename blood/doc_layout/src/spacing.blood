@@ -49,7 +49,7 @@ fn edges_after(env: Env, blocks: [doc_files.Block], i: u64, last: Option<view do
         }
         out.is_joined = (l.props.top().is_some() || l.props.left_border().is_some()) && has_same_borders(l.props, p.props)
     }
-    out.gap = if env.settings.add_spacing { over + under } else { std.f64.max(over, under) }
+    out.gap = if env.formats.settings.add_spacing { over + under } else { std.f64.max(over, under) }
     if p.props.bottom().is_some() {
         if para_at(blocks, i + 1) is .Some(next) { if has_same_borders(p.props, next.props) { out.bottom = 0.0 } }
     }

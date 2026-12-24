@@ -93,9 +93,11 @@ struct Painter {
     /// Parts with pictures that have to be read before this can be drawn as it should be.
     wanted: Vec<str> = []
     /// See [[Shelf.drawings]], and those that nobody read yet.
-    drawings: view std.BTreeMap<str, Option<Vec<drawing.Op>>>
+    drawings: view std.BTreeMap<str, DrawnGraphic>
     missing: Vec<DrawingAt> = []
     frame: Frame
+    /// That of the page, while a cell is drawn.
+    page_frame: Option<Frame> = .None
     /// What the fields on the page show.
     page: Option<PageText> = .None
     /// Whether the lines get numbers in the margin, and then where they stand.
@@ -105,6 +107,16 @@ struct Painter {
     changed: Vec<(f64, f64)> = []
     /// How many pictures and text boxes this is in.
     depth: u64 = 0
+    /// Whether nobody hears what is drawn, or hears it as a whole, so that its parts get no tags.
+    is_untagged: bool = false
+    /// The lists of the text, up to the last item that was drawn, and the endnote that this is for.
+    outline: Outline = Outline {}
+    outline_note: u64 = 0
+    /// What the object that is drawn shows beside its text.
+    shown_tags: Vec<drawing.Tag> = []
+    /// What [[drawing.Page.places]] and [[drawing.Page.bookmarks]] get.
+    places: Vec<drawing.Place> = []
+    bookmarks: Vec<drawing.Bookmark> = []
 }
 
 fn layer_place(l: Layer) -> u64 {
@@ -190,6 +202,16 @@ fn half_width(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) {
 fn Painter.para(
     mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, shape: ParaShape, at: ParaPlace, context: Context,
 ) {
+    if context.page.is_none() && c.page.is_some() && shape.windows.is_empty() && at.is_start && at.is_end && has_page_fields(p) {
+        // The numbers in the file are from another time. New ones count when the lines stay where they are.
+        let own = context.on(.None)
+        own.page = c.page.clone()
+        let size = measure_para(mut fonts, env, p, at.width, own)
+        if at.first == 0 && size.lines.len() == at.end {
+            c.para(mut fonts, env, p, size.shape, at, own)
+            return
+        }
+    }
     let r = make_ready(mut fonts, env, p, at.width, context)
     let layouts: Vec<drawing_text.ParagraphLayout> = []
     let windows: Vec<Window> = []
@@ -215,11 +237,28 @@ fn Painter.para(
             layouts.push(move layout)
         }
     }
+    if r.look.is_spread == .Some(true) && !r.options.right_to_left {
+        for l in mut lines {
+            let .Some(made) = Ready.spread(mut fonts, r, shape.fit, windows[l.layout], layouts[l.layout].lines[l.line]) else { continue }
+            let (layout, window) = move made
+            layouts.push(move layout)
+            windows.push(window)
+            l.layout = layouts.len() - 1
+            l.line = 0
+        }
+    }
     let height = at.top + at.bottom
     for l in lines { height += l.gap + std.f64.max(r.room_of(layouts[l.layout].lines[l.line]).height, l.least) }
     if at.has_anchored { c.anchored(mut fonts, env, p, at, true, context) }
     c.para_box(p.props, at, height)
     let y = at.y + at.top
+    let languages: Vec<str> = if c.is_untagged { [] } else { env.languages(p) }
+    if at.is_start && c.depth == 0 && !c.is_untagged {
+        if p.props.outline is .Some(level) {
+            let title = title_of(p)
+            if !title.is_empty() { c.bookmarks.push(drawing.Bookmark { title, level: level + 1, at: drawing.Point.at(at.x, at.y) }) }
+        }
+    }
     for i in 0..lines.len() {
         let l = lines[i]
         let line = layouts[l.layout].lines[l.line]
@@ -233,7 +272,9 @@ fn Painter.para(
             if r.label is .Some(label) {
                 if !label.layout.lines.is_empty() {
                     let own = label.layout.lines[0]
+                    let around = c.begin_part()
                     label.layout.draw(drawing.Point.at(x + label.x_in(line, r.options.right_to_left), top + line.baseline - line.top - (own.baseline - own.top)), mut c.ops)
+                    c.end_part(move around, if is_item(p) { [drawing.Tag.of(.Label)] } else { [] })
                 }
             }
         }
@@ -241,6 +282,12 @@ fn Painter.para(
         layouts[l.layout].move_lines(l.line, l.line + 1, drawing.Point.at(x, top), mut c.ops)
         let line = layouts[l.layout].lines[l.line]
         if line.objects.len() > 0 && !r.shown.boxes.is_empty() { r.shown.draw_boxes(line.objects, drawing.Point.at(x, top - line.top), first, mut c.ops) }
+        if !languages.is_empty() { c.speak(p, r.shown, line, w.start, x, first, languages) }
+        if !r.shown.marks.is_empty() { c.text_marks(r.shown, line, w.start, drawing.Point.at(x, top - line.top)) }
+        if !p.bookmarks.is_empty() && !c.is_untagged {
+            let (from, to) = (r.shown.source(w.start + line.start), r.shown.source(w.start + line.end))
+            c.place_bookmarks(p, if i == 0 && at.is_start { 0 } else { from }, to, at.is_end && i + 1 == lines.len(), drawing.Point.at(x + line.x, y))
+        }
         for o in line.objects {
             if o.object.id >= p.pieces.len() { continue }
             c.object(mut fonts, env, p, o.object.id, drawing.Rect { x: x + o.rect.x, y: top + o.rect.y - line.top, w: o.rect.w, h: o.rect.h }, context)
@@ -322,6 +369,7 @@ fn Painter.blocks(
     width: f64, context: Context,
 ) {
     let y = top
+    let outline = Outline {}
     let i = first.strip
     let last = end.last_of(size)
     while i < last {
@@ -345,9 +393,11 @@ fn Painter.blocks(
             }
             let shape: Option<u64> = .None
             for rare in size.rare { shape = find_place(rare.shapes, block) }
+            let outer = c.begin_part()
             if shape is .Some(at) { c.para(mut fonts, env, p, size.rare[0].shapes[at].1, place, context) } else {
                 c.para(mut fonts, env, p, ParaShape {}, place, context)
             }
+            c.end_part(move outer, if c.is_untagged { [] } else { outline.tags(env.formats, blocks, block) })
         } else if blocks[block].table() is .Some(t) {
             if size.table_of(from) is .Some(table) {
                 let part = size.rows_of(table, from, i, first, end)

@@ -1,0 +1,153 @@
+/// Fonts that come with a document.
+namespace doc_layout
+
+const FONT_KEY: str = "{00112233-4455-6677-8899-AABBCCDDEEFF}"
+
+/// As Word writes a font: the first 32 bytes are mixed with the key, which counts from its end.
+fn locked_font(data: [u8]) -> Vec<u8> {
+    let out = data.to_vec()
+    for i in 0u64..32 { out[i] ^= ((15 - i % 16) * 17).to_u8() }
+    out
+}
+
+/// A font of the program: 0 is the normal one, 1 the bold one, 2 the italic one.
+fn program_font(nth: u64) -> Vec<u8> {
+    let made = fonts()
+    let look = drawing_fonts.Emphasis { bold: nth == 1, italic: nth == 2 }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let id = made.book.face("Noto Sans", look)
+        made.book.font(id).bytes().to_vec()
+    }
+}
+
+/// Text in the font "Mine", in a document whose list of fonts has this in it.
+fn text_in_mine(list: str) -> doc_files.Docx fails { doc_files.Error, office_files.Error } {
+    let body = "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Mine\" w:hAnsi=\"Mine\"/></w:rPr><w:t>${times(60, "wide words ")}</w:t></w:r></w:p>"
+    let docx = doc_files.Docx.open(document_of(body, [("f", "fontTable", "fontTable.xml")], [
+        ("word/fontTable.xml", "<w:fonts $NAMESPACES>$list</w:fonts>")
+        ("word/_rels/fontTable.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$RELS/font\" Target=\"fonts/font1.odttf\"/><Relationship Id=\"rId2\" Type=\"$RELS/font\" Target=\"fonts/font2.odttf\"/></Relationships>")
+    ])?)?
+    docx
+}
+
+fn put_font(mut docx: doc_files.Docx, nth: u64, data: Vec<u8>) fails { office_files.Error } {
+    docx.package.add_part("word/fonts/font$nth.odttf", "application/vnd.openxmlformats-officedocument.obfuscatedFont", data.clone())?
+}
+
+const MINE: str = "<w:font w:name=\"Mine\"><w:embedRegular r:id=\"rId1\" w:fontKey=\"$FONT_KEY\"/></w:font>"
+
+/// How long the lines are, and the family of the first letters.
+fn look_of(mut fonts: drawing_text.TextFonts, pages: [PlacedPage]) -> (Vec<u64>, str) {
+    let ends: Vec<u64> = []
+    for page in pages { for line in page.lines { ends.push(line.end) } }
+    let family = ""
+    for op in steps_on(pages[0]) { if op is .Glyphs(g) { if family == "" { family = "${fonts.book.get(g.face).family}" } } }
+    (ends, family)
+}
+
+test "text is drawn with a font of the document" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = fonts()
+        let without = text_in_mine("")?
+        let plain = lay_out(mut made, mut without, drawing.PageSelection {}, WITH_PLACES)
+        let docx = text_in_mine(MINE)?
+        put_font(mut docx, 1, locked_font(program_font(1)))?
+        let own = lay_out(mut made, mut docx, drawing.PageSelection {}, WITH_PLACES)
+        assert own.notes == []
+        let (own_lines, family) = look_of(mut made, own.pages)
+        assert family == "Mine"
+        // The one before is drawn as it was, although its text asks for a font of the same name.
+        let again = lay_out(mut made, mut without, drawing.PageSelection {}, WITH_PLACES)
+        let (plain_lines, other) = look_of(mut made, again.pages)
+        assert other == "Noto Sans" && own_lines != plain_lines
+        assert again.pages[0].page == plain.pages[0].page
+    }
+}
+
+test "a font that can't be used is left out with a note" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let start = "The font Mine of the document can't be used, so another one stands in for it."
+        let good = locked_font(program_font(1))
+        let cases: [(str, Vec<u8>, str); 5] = [
+            (MINE, [1, 2, 3], "$start This isn't a font, or its key is wrong.")
+            (MINE, good.slice(0, 200), "$start The font is damaged.")
+            ("<w:font w:name=\"Mine\"><w:embedRegular r:id=\"rId1\" w:fontKey=\"{00}\"/></w:font>", good.clone(), "$start This isn't a font, or its key is wrong.")
+            ("<w:font w:name=\"Mine\"><w:embedRegular r:id=\"rId7\"/></w:font>", good.clone(), "$start It isn't in the file.")
+            ("<w:font w:name=\"Mine\"><w:embedBold r:id=\"rId2\"/></w:font>", good.clone(), "$start It can't be read from the file.")
+        ]
+        for (list, data, note) in cases {
+            let made = fonts()
+            let docx = text_in_mine(list)?
+            put_font(mut docx, 1, data)?
+            let placed = lay_out(mut made, mut docx, drawing.PageSelection {}, WITH_PLACES)
+            assert placed.notes == [note.clone()]
+            let (_, family) = look_of(mut made, placed.pages)
+            assert family == "Noto Sans"
+        }
+        // One that is installed is better than the one in the file, whatever is wrong with that.
+        let docx = text_in_mine("<w:font w:name=\"Noto Sans\"><w:embedRegular r:id=\"rId1\"/></w:font>")?
+        put_font(mut docx, 1, [1, 2])?
+        assert lay_out(mut fonts(), mut docx, drawing.PageSelection {}, WITH_PLACES).notes == []
+    }
+}
+
+test "two documents that are open have their own fonts" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = fonts()
+        let (a, b) = (text_in_mine(MINE)?, text_in_mine(MINE)?)
+        put_font(mut a, 1, locked_font(program_font(1)))?
+        put_font(mut b, 1, program_font(2))?
+        let (in_a, in_b) = (a.content(), b.content())
+        let first = Pages.all(mut made, mut a, in_a, WITH_PLACES)
+        let bold = first.page(mut made, a, in_a, 0) ?? fail std.NotFound {}
+        let (bold_lines, _) = look_of(mut made, [bold.to_owned()])
+        let second = Pages.all(mut made, mut b, in_b, WITH_PLACES)
+        for _ in 0..3u64 {
+            let page = first.page(mut made, a, in_a, 0) ?? fail std.NotFound {}
+            let shown = page.to_owned()
+            let (lines, family) = look_of(mut made, [shown.clone()])
+            assert family == "Mine" && lines == bold_lines
+            for op in steps_on(shown) { if op is .Glyphs(g) { assert made.book.font(g.face).bytes() == program_font(1).view_of() } }
+            let other = second.page(mut made, b, in_b, 0) ?? fail std.NotFound {}
+            let seen = other.to_owned()
+            for op in steps_on(seen) { if op is .Glyphs(g) { assert made.book.font(g.face).bytes() == program_font(2).view_of() } }
+        }
+        // Without a change between the calls, the page that was drawn is still good.
+        let page = first.page(mut made, a, in_a, 0) ?? fail std.NotFound {}
+        let one = page.to_owned()
+        let same = first.page(mut made, a, in_a, 0) ?? fail std.NotFound {}
+        let two = same.to_owned()
+        assert two.page == one.page
+        Pages.close(move first, mut made)
+        assert !made.book.has_family("Mine")
+    }
+}
+
+test "a font that is added or taken away changes the pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = fonts()
+        let docx = text_in_mine(MINE)?
+        let reading = doc_files.Reading.new()
+        reading.update(mut docx)
+        let pages = Pages.all(mut made, mut docx, reading.content, WITH_PLACES)
+        assert pages.notes().len() == 1
+        let before = docx.version()
+        put_font(mut docx, 1, locked_font(program_font(1)))?
+        reading.update(mut docx)
+        pages.update(mut made, mut docx, reading.content, WITH_PLACES)
+        pages.finish(mut made, docx, reading.content)
+        assert pages.notes() == []
+        let page = pages.page(mut made, docx, reading.content, 0) ?? fail std.NotFound {}
+        let shown = page.to_owned()
+        let (lines, family) = look_of(mut made, [shown])
+        assert family == "Mine"
+        let new = lay_out(mut made, mut docx, drawing.PageSelection {}, WITH_PLACES)
+        let (new_lines, _) = look_of(mut made, new.pages)
+        assert lines == new_lines
+        assert docx.restore(before)
+        reading.update(mut docx)
+        pages.update(mut made, mut docx, reading.content, WITH_PLACES)
+        pages.finish(mut made, docx, reading.content)
+        assert pages.notes().len() == 1
+    }
+}

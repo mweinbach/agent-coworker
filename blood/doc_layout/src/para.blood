@@ -90,6 +90,8 @@ fn make_ready(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, w
     for t in options.tabs { farthest = std.f64.max(farthest, t.position) }
     let edge = (options.width ?? 0.0) - options.indent_right
     let look = env.look_of(p)
+    // Its letters are moved when it is drawn, and until then it is as wide as they are.
+    if look.is_spread == .Some(true) && !options.right_to_left { options.align = .Left }
     let pitch: Option<f64> = if look.is_on_grid == .Some(false) { .None } else { env.pitch }
     Ready { look, pitch, shown, options, label, edge, farthest }
 }
@@ -285,4 +287,38 @@ fn ParaShape.window_of(s: ParaShape, line: u64) -> u64 {
         if s.windows[middle].line > line { high = middle } else { low = middle + 1 }
     }
     if low == 0 { 0 } else { low - 1 }
+}
+
+/// Lays out a line again with the same room between all of its letters, so that it is as wide as the column. None when it stays as
+/// it is: when it has a tab, or not two letters.
+fn Ready.spread(mut fonts: drawing_text.FontReader, r: Ready, fit: Fit, w: Window, line: drawing_text.Line) -> Option<(drawing_text.ParagraphLayout, Window)> {
+    let (start, end) = (w.start + line.start, w.start + line.end)
+    let last = end
+    while last > start && is_blank(r.shown.text.byte(last - 1)) { last -= 1 }
+    let letters: u64 = 0
+    for k in line.clusters { if w.start + k.start < last { letters += 1 } }
+    if letters < 2 || r.shown.text[start..end].contains("\t") { return .None }
+    let own = r.options_in(fit, w)
+    let room = (own.width ?? w.width) - own.indent_right - line.x - line.width
+    if !(room > 0.0) { return .None }
+    let options = r.options.clone()
+    options.width = .None
+    options.indent = line.x
+    options.first_line_indent = 0.0
+    options.indent_right = 0.0
+    let more = room / (letters - 1).to_f64()
+    for _ in 0..2u64 {
+        let runs = r.shown.runs(start, end)
+        for run in mut runs { run.style.letter_spacing += more }
+        let made = fonts.layout(runs, options)
+        if made.lines.len() != 1 { return .None }
+        // There is some after the last letter, which nobody sees.
+        let got = made.lines[0].width - more - line.width
+        if (got - room).abs() < 0.05 || !(got > 0.0) {
+            made.lines[0].width -= more
+            return .Some((made, Window { start, end, ..w }))
+        }
+        more *= room / got
+    }
+    .None
 }

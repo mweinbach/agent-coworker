@@ -1,0 +1,154 @@
+// The fonts that a document brings with it, in `word/fontTable.xml`.
+
+namespace doc_layout
+
+/// More than a document has: four looks of each family.
+const MAX_OWN_FONTS: u64 = 256
+/// Bytes of fonts that are read for one document, also when many names lead to the same one.
+const MAX_OWN_BYTES: u64 = 402653184
+/// Longer than any name of a font.
+const MAX_FONT_NAME: u64 = 500
+
+/// The four looks of a family, as the file names them.
+const FONT_LOOKS: [(str, bool, bool); 4] = [("embedRegular", false, false), ("embedBold", true, false), ("embedItalic", false, true), ("embedBoldItalic", true, true)]
+
+/// A font in the file. `part` is empty when there is none, and `version` is that of the part.
+@derive(Eq)
+struct OwnFont { family: str, bold: bool, italic: bool, key: str, part: str, version: u64 }
+
+fn OwnFont.emphasis(f: OwnFont) -> drawing_fonts.Emphasis { drawing_fonts.Emphasis { bold: f.bold, italic: f.italic } }
+
+/// The fonts of the document, and what became of them.
+///
+/// Several documents can use one `TextFonts`, but only one of them can have its fonts in there, as others can have different
+/// fonts with the same name. So every call looks whether they are still there, and puts them back if not. Then all pages stay as
+/// they were laid out, but have to be drawn again.
+@derive(std.Default)
+struct OwnFonts {
+    list: Vec<OwnFont> = []
+    /// Those that are in use, as places in `list`, with their faces.
+    faces: Vec<(u64, drawing.FaceId)> = []
+    /// What can't be used, in words for people.
+    notes: Vec<str> = []
+    /// Whether they were given to a `TextFonts`.
+    is_given: bool = false
+}
+
+/// The fonts that the document names. Nothing is read of them yet.
+fn own_fonts_of(docx: doc_files.Docx) -> Vec<OwnFont> {
+    let out: Vec<OwnFont> = []
+    let .Some(table) = font_table(docx) else { return out }
+    let links = docx.package.relations(table) catch { office_files.Error { .. } => return out }
+    if links.is_empty() { return out }
+    let x = docx.package.read_xml(table) catch { office_files.Error { .. } => return out }
+    for font in x.children(x.root()) {
+        if !x.is(font, "font") { continue }
+        for (tag, bold, italic) in FONT_LOOKS {
+            let .Some(node) = x.child(font, tag) else { continue }
+            let family = "${(x.attr(font, "name") ?? "").trim()}"
+            let id = x.attr(node, "id") ?? ""
+            if family.is_empty() || family.len() > MAX_FONT_NAME || id == "" { continue }
+            if out.len() == MAX_OWN_FONTS { return out }
+            let part = ""
+            for link in links { if link.id == id { part = link.path.clone() } }
+            let version = docx.package.part_version(part)
+            out.push(OwnFont { family, bold, italic, key: "${x.attr(node, "fontKey") ?? ""}", part, version })
+        }
+    }
+    out
+}
+
+/// The part with the list of fonts.
+fn font_table(docx: doc_files.Docx) -> Option<str> {
+    for link in docx.relations(docx.main) { if link.path != "" && link.is("fontTable") { return .Some(link.path.clone()) } }
+    .None
+}
+
+/// Whether changes of these parts can make other fonts.
+fn OwnFonts.is_touched(o: OwnFonts, docx: doc_files.Docx, names: Vec<str>) -> bool {
+    if names.is_empty() { return false }
+    if names.contains(office_files.relations_path(docx.part_of(docx.main))) { return true }
+    for f in o.list { if f.part != "" && names.contains(f.part) { return true } }
+    // Any other part than the text can be the list, or lead to it.
+    for name in names { if std.text.lower(name).contains("fonttable") { return true } }
+    match font_table(docx) { .Some(table) => names.contains(table) || names.contains(office_files.relations_path(table)), .None => false }
+}
+
+/// Reads the list again after a change. Gives whether the document has other fonts now.
+fn OwnFonts.read(mut o: OwnFonts, docx: doc_files.Docx) -> bool {
+    let list = own_fonts_of(docx)
+    if list == o.list { return false }
+    o = OwnFonts { list }
+    true
+}
+
+/// Whether the fonts of this document, and of no other, are in `fonts`.
+fn OwnFonts.are_in(o: OwnFonts, mut fonts: drawing_text.TextFonts) -> bool needs { drawing_fonts.FontFiles } {
+    if !o.is_given { return false }
+    if o.faces.is_empty() {
+        // Nothing to lose, but another document can have left some.
+        fonts.drop_embedded()
+        return true
+    }
+    for (at, face) in o.faces { if fonts.book.face(o.list[at].family, o.list[at].emphasis()) != face { return false } }
+    true
+}
+
+/// Puts the fonts of the document into `fonts`, and takes out those of any other.
+fn OwnFonts.give(mut o: OwnFonts, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx) needs { drawing_fonts.FontFiles } {
+    fonts.drop_embedded()
+    o.is_given = true
+    o.faces = []
+    o.notes = []
+    // Office takes a font that is installed instead of the one in the file.
+    let is_needed: Vec<bool> = []
+    for f in o.list { is_needed.push(!fonts.book.has_family(f.family)) }
+    let given: Vec<u64> = []
+    let read: u64 = 0
+    for i in 0..o.list.len() {
+        if !is_needed[i] { continue }
+        let f: view OwnFont = o.list[i]
+        let is_there = false
+        for g in given { if std.text.lower(o.list[g].family) == std.text.lower(f.family) && o.list[g].bold == f.bold && o.list[g].italic == f.italic { is_there = true } }
+        if is_there { continue }
+        let said = ""
+        if f.part == "" { said = "It isn't in the file." } else if read >= MAX_OWN_BYTES { said = "The document has too many fonts." } else {
+            try {
+                let data = docx.package.read(f.part)?
+                read += data.len()
+                fonts.embed(f.family, f.emphasis(), data, f.key)?
+                given.push(i)
+            } catch {
+                office_files.Error { .. } => said = "It can't be read from the file."
+                drawing_fonts.Error { message } => said = message
+            }
+        }
+        if said != "" {
+            let note = "The font ${f.family} of the document can't be used, so another one stands in for it. $said"
+            if !o.notes.contains(note) { o.notes.push(note) }
+        }
+    }
+    // Only now, as each font can change which one is the best for a look.
+    for i in given { o.faces.push((i, fonts.book.face(o.list[i].family, o.list[i].emphasis()))) }
+}
+
+/// Makes sure that the fonts of the document are there before text is measured or drawn.
+fn Pages.hold_fonts(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx) needs { drawing_fonts.FontFiles } {
+    if p.own_fonts.are_in(mut fonts) { return }
+    let is_back = p.own_fonts.is_given
+    p.own_fonts.give(mut fonts, docx)
+    if !is_back { return }
+    // Lines are as long as before, as these are the same fonts, but drawn pages name them by numbers that are gone.
+    p.shown = Shelf.new()
+    p.painted = []
+    p.epoch += 1
+}
+
+/// Takes the fonts that came with the document out of `fonts` when nobody needs its pages anymore, and frees their memory. Pages
+/// that were drawn can't be shown or written after this.
+///
+/// It isn't needed before another Word document, which does that by itself. But it is before anything else uses `fonts`.
+pub fn Pages.close(move p: Pages, mut fonts: drawing_text.TextFonts) {
+    let Pages { own_fonts, .. } = move p
+    if !own_fonts.faces.is_empty() { fonts.drop_embedded() }
+}

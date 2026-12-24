@@ -178,7 +178,7 @@ test "notes are above a high footer" {
     let footer = section("<w:footerReference w:type=\"default\" r:id=\"rfooter\"/>")
     let placed = lay(document_with("<w:p>${run("a")}${note_mark("1")}</w:p>$footer", [("footnotes", notes), ("footer", times(12, para("foot")))])?)?
     let (note, foot): (f64, f64) = (0.0, 1000.0)
-    for op in placed.pages[0].page.ops {
+    for op in steps_on(placed.pages[0]) {
         if op is .Glyphs(g) {
             if g.text.contains("note") { note = g.y }
             if g.text.contains("foot") { foot = std.f64.min(foot, g.y) }
@@ -197,7 +197,7 @@ test "headers and borders stay in their place on centered pages" {
     assert other[0].lines[0] == other[1].lines[0]
     // The text is in the middle.
     assert (other[1].lines[1].rect.y - 389.2).abs() < 0.1
-    let borders = [[op.clone() for op in page.page.ops if is_path(op)] for page in other]
+    let borders = [[op.clone() for op in steps_on(page) if is_path(op)] for page in other]
     assert borders[0].len() == 1 && borders[0] == borders[1]
 }
 
@@ -208,7 +208,7 @@ fn label_and_text(props: str) -> (f64, f64) fails { doc_files.Error, office_file
     let numbering = "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>"
     let placed = lay(document_with(para_with("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr>$props", "שלום"), [("numbering", numbering)])?)?
     let (label, text): (f64, f64) = (0.0, 0.0)
-    for op in placed.pages[0].page.ops { if op is .Glyphs(g) { if g.text == "1." { label = g.x + g.width / 2.0 } else { text = g.x + g.width / 2.0 } } }
+    for op in steps_on(placed.pages[0]) { if op is .Glyphs(g) { if g.text == "1." { label = g.x + g.width / 2.0 } else { text = g.x + g.width / 2.0 } } }
     (label, text)
 }
 

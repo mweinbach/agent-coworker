@@ -142,7 +142,7 @@ pub fn Layout.paint(
     }
     let notes = l.pages.notes()
     for note in l.notes { notes.push(note.clone()) }
-    drawing.LaidOut { pages, total, pictures: doc_layout.Painting.into_pictures(move painting), notes }
+    drawing.LaidOut { pages, total, pictures: doc_layout.Painting.into_pictures(move painting), notes, language: doc_layout.language_of(l.docx) }
 }
 
 /// A page as a picture.
@@ -175,6 +175,8 @@ pub fn Layout.to_pdf(
     for i in chosen { if i >= l.pages.len() { fail Error { message: "There is no page ${i + 1}: the document has ${plural(l.pages.len(), "page")}." } } }
     if chosen.is_empty() { fail error("No page is chosen.") }
     let painting = doc_layout.Painting.new()
+    let own = info.clone()
+    if own.language.is_empty() { own.language = doc_layout.language_of(l.docx) }
     let pdf = drawing_text.PdfPages.new(chosen.len())
     let at: u64 = 0
     while at < chosen.len() {
@@ -186,7 +188,7 @@ pub fn Layout.to_pdf(
         at = end
     }
     while pdf.write_rest(fonts, painting.pictures()) { look(progress)? }
-    drawing_text.PdfPages.finish(move pdf, fonts, painting.pictures(), info) catch { drawing_pdf.Error { message } => fail Error { message } }
+    drawing_text.PdfPages.finish(move pdf, fonts, painting.pictures(), own) catch { drawing_pdf.Error { message } => fail Error { message } }
 }
 
 /// Lays out a file of any format and draws the pages that were asked for.

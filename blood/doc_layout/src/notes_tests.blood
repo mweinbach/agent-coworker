@@ -113,7 +113,7 @@ test "tables and pictures in long notes" {
     let pictures = 0u64
     for page in placed.pages {
         words += text_on(page.page.ops).split("b").len() - 1
-        for op in page.page.ops { if op is .Path(p) { if p.fill.is_some() { pictures += 1 } } }
+        for op in steps_on(page) { if op is .Path(p) { if p.fill.is_some() { pictures += 1 } } }
         for line in page.lines { assert line.rect.y + line.rect.h < page.page.height - 72.0 + 0.1 }
     }
     assert words == 1200 && pictures == 4
@@ -336,4 +336,26 @@ test "the numbers of notes" {
     // A mark that the text has itself doesn't count.
     let placed = lay_noted("<w:p><w:r><w:footnoteReference w:customMarkFollows=\"1\" w:id=\"0\"/><w:t>X</w:t></w:r>${note_mark("1")}</w:p>", notes)?
     assert text_on(placed.pages[0].page.ops).starts_with("X 1 ") && marks_in(placed, 2) == " 1"
+}
+
+test "notes at the end of a section are in columns of the same height" {
+    let (text, notes) = ("", "")
+    for i in 1..=12 {
+        text.push("<w:p>${run("line $i")}<w:r><w:endnoteReference w:id=\"$i\"/></w:r></w:p>")
+        notes.push("<w:endnote w:id=\"$i\"><w:p>${run("note${i - 1}.")}</w:p></w:endnote>")
+    }
+    let columns = "<w:p><w:pPr><w:sectPr>$PAGE<w:cols w:num=\"2\" w:space=\"300\"/></w:sectPr></w:pPr></w:p>"
+    let body = "$text$columns${para("next")}<w:sectPr><w:type w:val=\"continuous\"/>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("endnotes", notes), ("settings", "<w:endnotePr><w:pos w:val=\"sectEnd\"/></w:endnotePr>")])?)?
+    assert pages_of(placed, "note", 12).len() == 12 && placed.total == 1
+    let page = placed.pages[0]
+    let (first, next) = (lines_with(page, "line 1")[0], lines_with(page, "next")[0])
+    let (left, right): (f64, f64) = (0.0, 0.0)
+    for l in page.lines {
+        let low = l.rect.y + l.rect.h
+        if low > next.y + 1.0 { continue }
+        if l.rect.x > first.x + 20.0 { right = std.f64.max(right, low) } else { left = std.f64.max(left, low) }
+    }
+    // Twelve lines, an empty one and twelve notes. Both columns are half as high.
+    assert right > first.y + 8.0 * first.h && (left - right).abs() < 2.5 * first.h
 }

@@ -1,0 +1,153 @@
+// Equations in the text, and in lines of their own.
+
+namespace doc_layout
+
+/// How long an equation takes, compared with text of the same length.
+const EQUATION_WORK: u64 = 30
+/// The room above and below a high equation, for text of size 1.
+const EQUATION_GAP: f64 = 0.12
+
+/// Whether a piece is an equation, also one that somebody took out.
+fn is_equation(x: office_files.Xml, piece: doc_files.Piece) -> bool {
+    match piece.kind {
+        .Math(_) => true
+        .Deleted(_) => x.is(piece.node, "m:oMath") || x.is(piece.node, "m:oMathPara")
+        _ => false
+    }
+}
+
+/// Whether a piece takes no room in a line.
+fn is_unseen(env: Env, p: doc_files.Para, piece: doc_files.Piece) -> bool {
+    match piece.kind {
+        .Text => p.text_of(piece).trim().is_empty()
+        .Object(_) => if p.object_of(piece) is .Some(object) { object.anchor.is_some() } else { true }
+        .Deleted(_) => !env.is_marked_up
+        .Field => true
+        _ => false
+    }
+}
+
+/// What is beside an equation in its line.
+@derive(Copy, Eq)
+enum Neighbor { Nothing, Equation, Text }
+
+fn neighbor_of(env: Env, p: doc_files.Para, piece: u64, is_before: bool) -> Neighbor {
+    let i = piece
+    loop {
+        if is_before {
+            if i == 0 { return .Nothing }
+            i -= 1
+        } else {
+            i += 1
+            if i >= p.pieces.len() { return .Nothing }
+        }
+        let other = p.pieces[i]
+        if is_unseen(env, p, other) { continue }
+        if other.kind is .Break { return .Nothing }
+        return if is_equation(env.x, other) && env.x.is(other.node, "m:oMathPara") { .Equation } else { .Text }
+    }
+}
+
+/// How the parts of an equation look, one for each of [[drawing_math.Math.looks]].
+fn looks_of_equation(env: Env, math: drawing_math.Math, base: doc_files.RunProps, background: Option<drawing.Color>) -> Vec<drawing_text.TextStyle> {
+    let out: Vec<drawing_text.TextStyle> = []
+    for look in math.looks {
+        let style = match look {
+            .Some(node) => {
+                let own = doc_files.RunProps.read(env.x, node, env.formats.theme)
+                // Scripts are parts of an equation, and not of its looks.
+                own.vert_align = .None
+                own.position = .None
+                style_of(env.formats.run(own, base), background)
+            }
+            .None => style_of(base, background)
+        }
+        out.push(style)
+    }
+    out
+}
+
+/// The boxes of the equation that is this piece. None for one without anything in it, and for what isn't one.
+fn equation_boxes(
+    mut fonts: drawing_text.FontReader, env: Env, s: Shown, p: doc_files.Para, piece: u64, width: f64, background: Option<drawing.Color>, is_fitted: bool,
+) -> Option<Vec<LineBox>> {
+    let own = p.pieces[piece]
+    if !is_equation(env.x, own) || (own.kind is .Deleted(_) && !env.is_marked_up) { return .None }
+    let math = drawing_math.read(env.x, own.node)
+    if math.is_empty() { return .None }
+    let styles = looks_of_equation(env, math, p.look_of(own), background)
+    let change: Option<bool> = .None
+    if env.is_marked_up { if p.change_of(own) is .Some(c) { change = .Some(c.is_insertion) } }
+    if change.is_some() { for style in mut styles { style.color = MARKED_COLOR } }
+    // An equation on several lines, or on several pages, is one.
+    let words = "${p.detail_of(own) ?? ""}"
+    let tags: Vec<drawing.Tag> = [drawing.Tag.of(.Formula).number(piece + 1).describe(words)]
+    let after = neighbor_of(env, p, piece, false)
+    let is_alone = math.is_display && after != .Text && neighbor_of(env, p, piece, true) != .Text
+    let options = drawing_math.SetOptions { defaults: env.styles.math.clone() }
+    let out: Vec<LineBox> = []
+    if !is_alone {
+        let parts = drawing_math.set_inline(mut fonts, math, styles, options)
+        let count = parts.len()
+        for i in 0..count {
+            let one = math_box(parts[i], .Whole, i + 1 < count, change, styles[0].size)
+            one.tags = tags.clone()
+            out.push(one)
+        }
+        return .Some(out)
+    }
+    if !is_fitted { options.width = .Some(s.room_for_line(p, width)) }
+    let lines = drawing_math.set_lines(mut fonts, math, styles, options)
+    // Where the text itself has another side, the room at both sides of the equation is a part of it.
+    let is_left = match p.props.justify ?? .Start { .Start | .Left | .Both => p.props.bidi != .Some(true), _ => false }
+    for i in 0..lines.len() {
+        let one = math_box(lines[i], if is_left || is_fitted { .Used } else { .Whole }, false, change, styles[0].size)
+        if is_fitted { one.left = 0.0 }
+        one.tags = tags.clone()
+        one.ends_line = i + 1 < lines.len() || after == .Equation
+        out.push(one)
+    }
+    .Some(out)
+}
+
+/// What is at the sides of an equation in lines of its own: nothing, or the rest of the column.
+@derive(Copy, Eq)
+enum EquationRoom { Used, Whole }
+
+fn math_box(b: drawing_math.MathBox, part: EquationRoom, may_end: bool, change: Option<bool>, size: f64) -> LineBox {
+    let left = if part == .Used { b.left } else { 0.0 }
+    // What is higher or deeper than letters doesn't touch the line above or below, or the edge of a cell.
+    let above = std.f64.clamp(b.baseline - size * 0.9, 0.0, size * EQUATION_GAP)
+    let below = std.f64.clamp(b.height - b.baseline - size * 0.2, 0.0, size * EQUATION_GAP)
+    let out = LineBox {
+        width: if part == .Used { b.used } else { b.width }, height: above + b.height + below, baseline: above + b.baseline, ops: [], may_end, left,
+    }
+    b.draw(drawing.Point.at(0.0 - left, above), mut out.ops)
+    if change is .Some(is_insertion) {
+        // Below all of it, and not through a fraction.
+        let y = above + if is_insertion { std.f64.max(b.baseline + size * 0.12, b.height) } else { b.baseline - size * 0.25 }
+        let from = b.left - left
+        let to = from + (if b.used > 0.0 { b.used } else { b.width })
+        out.ops.push(drawing.Op.line(drawing.Point.at(from, y), drawing.Point.at(to, y), drawing.Stroke { color: MARKED_COLOR, width: std.f64.max(size * 0.05, 0.5) }))
+    }
+    out
+}
+
+/// How wide something in a line of its own can be that comes next.
+fn Shown.room_for_line(s: Shown, p: doc_files.Para, width: f64) -> f64 {
+    let indents = indents_of(p.props)
+    let begin: f64 = if s.text.contains("\n") { 0.0 } else { indents.first }
+    if begin == indents.first && !s.parts.is_empty() {
+        if s.parts[0].object is .Some(o) { if o.id == LABEL_OBJECT { begin += o.width } }
+    }
+    // A bit less, so that rounding never makes a line too long.
+    std.f64.max(width - indents.left - indents.right - begin - 0.01, 1.0)
+}
+
+/// What the equations of a paragraph add to the time that it takes, see [[Told.work]].
+fn work_of_equations(p: doc_files.Para) -> u64 {
+    let out: u64 = 0
+    if p.details.is_empty() { return 0 }
+    for piece in p.pieces { if piece.kind is .Math(_) { if p.detail_of(piece) is .Some(text) { out += (text.len() + 5) * EQUATION_WORK } } }
+    out
+}

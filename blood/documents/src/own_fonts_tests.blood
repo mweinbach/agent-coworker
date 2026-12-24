@@ -1,0 +1,38 @@
+/// Documents that bring their own fonts.
+namespace documents
+
+/// A document with a font for the family "Mine", which is one of the program.
+fn with_own_font() -> Vec<u8> fails { Error, office_files.Error, doc_edit.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let id = fonts.book.face("Noto Sans", drawing_fonts.Emphasis { bold: true })
+        let docx = open(document("Some text.")?)?.docx
+        let x = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+        let table = "<w:fonts $x><w:font w:name=\"Mine\"><w:embedRegular r:id=\"rId1\"/></w:font></w:fonts>"
+        let kind = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"
+        docx.package.add_part("word/own.xml", kind, std.bytes.of_str(table))?
+        docx.package.add_part("word/fonts/font1.odttf", "application/vnd.openxmlformats-officedocument.obfuscatedFont", fonts.book.font(id).bytes())?
+        docx.package.put_relation("word/own.xml", "rId1", "font", .Part("word/fonts/font1.odttf"))?
+        docx.package.put_relation(docx.part_of(docx.main), "rOwn", "fontTable", .Part("word/own.xml"))?
+        docx.package.save()?
+    }
+}
+
+test "the fonts of a document are gone after its work is done" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let file = with_own_font()?
+        let fonts = new_fonts()
+        let l = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+        assert fonts.book.has_family("Mine") && l.pages.notes() == []
+        let _ = to_pdf(mut fonts, file, "a.docx", "all", quiet())?
+        assert !fonts.book.has_family("Mine")
+        let _ = draw_pages(mut fonts, file, DrawRequest {}, quiet())?
+        assert !fonts.book.has_family("Mine")
+        // The first one still can be drawn, and has them back for that.
+        assert l.page_png(mut fonts, 0, 1.0, quiet())? is .Some(_)
+        assert fonts.book.has_family("Mine")
+        // Also after an error.
+        let said = try { let _ = draw_pages(mut fonts, file, DrawRequest { pages: .Some("9") }, quiet())?; "" } catch { Error { message, .. } => message }
+        assert said != "" && !fonts.book.has_family("Mine")
+    }
+}

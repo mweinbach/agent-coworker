@@ -1,0 +1,202 @@
+/// What the parts of the pages are, for screen readers.
+namespace doc_layout
+
+const TAG_NAMES: str = "xmlns:adec=\"http://schemas.microsoft.com/office/drawing/2017/decorative\""
+
+fn role_name(role: drawing.Role) -> str {
+    match role {
+        .Heading(level) => "Heading($level)"
+        .List(marker) => if marker == .Bullet { "List(Bullet)" } else { "List(Number)" }
+        .HeaderCell(_) => "HeaderCell(Column)"
+        _ => "$role".replace("Role.", "")
+    }
+}
+
+/// One line for each part with text or a picture: what it is in, from the outside in, and what it says. The numbers of parts are
+/// left out, unless `has_ids`.
+fn parts_on(ops: Vec<drawing.Op>, around: str, has_ids: bool, mut out: Vec<str>) {
+    for op in ops {
+        match op {
+            .Glyphs(g) => {
+                let last = out.len()
+                if last > 0 { if out[last - 1].starts_with("$around: ") { out[last - 1].push(g.text); continue } }
+                out.push("$around: ${g.text}")
+            }
+            .Picture(_) => out.push("$around: picture")
+            .Group(g) => {
+                let inner = around.clone()
+                for tag in g.tags {
+                    inner.push("/${role_name(tag.role)}")
+                    if has_ids { inner.push("#${tag.id}") }
+                    if !tag.text.is_empty() { inner.push("(${tag.text})") }
+                    if !tag.language.is_empty() { inner.push("[${tag.language}]") }
+                    if tag.columns != 1 || tag.rows != 1 { inner.push("{${tag.columns} ${tag.rows}}") }
+                }
+                if g.ops.is_empty() && !g.tags.is_empty() { out.push("$inner:") }
+                parts_on(g.ops, inner, has_ids, mut out)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parts_of(page: PlacedPage) -> Vec<str> {
+    let out: Vec<str> = []
+    parts_on(page.page.ops, "", false, mut out)
+    [line.trim() for line in out]
+}
+
+const OUTLINES: str = "<w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val=\"en-US\" w:eastAsia=\"ja-JP\" w:bidi=\"ar-SA\"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"H2\"><w:name w:val=\"heading 2\"/><w:pPr><w:outlineLvl w:val=\"1\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Verzeichnis1\"><w:name w:val=\"toc 1\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Cap\"><w:name w:val=\"caption\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Q\"><w:name w:val=\"Quote\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Fr\"><w:name w:val=\"French\"/><w:rPr><w:lang w:val=\"fr-FR\"/></w:rPr></w:style>"
+
+const TWO_LEVELS: str = "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"-\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>"
+
+fn styled(id: str, text: str) -> str { para_with("<w:pStyle w:val=\"$id\"/>", text) }
+
+fn item_on(level: u64, text: str) -> str { para_with("<w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"1\"/></w:numPr>", text) }
+
+fn lay_styled(body: str) -> Placed fails { doc_files.Error, office_files.Error } {
+    lay(document_with("$body<w:sectPr>$PAGE</w:sectPr>", [("styles", OUTLINES), ("numbering", TWO_LEVELS)])?)?
+}
+
+test "headings, paragraphs, captions, quotes and contents say what they are" {
+    let page = lay_styled("${styled("H1", "One")}${para("text")}${styled("H2", "Two")}${styled("Cap", "Figure 1")}${styled("Q", "said")}${styled("Verzeichnis1", "a 1")}${styled("Verzeichnis1", "b 2")}${para("end")}")?.pages[0].clone()
+    assert std.text.join(parts_of(page), "|") == std.text.join([
+        "/Heading(1): One", "/Paragraph: text", "/Heading(2): Two", "/Caption: Figure 1", "/Quote/Paragraph: said", "/Contents/ContentsItem: a 1b 2",
+        "/Paragraph: end",
+    ], "|")
+    let all: Vec<str> = []
+    parts_on(page.page.ops, "", true, mut all)
+    // Both lines are in the same table of contents, and are two items of it.
+    let first = all[5].split("/")
+    let second = all[6].split("/")
+    assert first[1] == second[1] && first[2] != second[2]
+}
+
+test "items of lists are in the lists that they are below" {
+    let page = lay_styled("${item_on(0, "one")}${item_on(1, "a")}${item_on(1, "b")}<w:p/>${item_on(0, "two")}${para("text")}${item_on(0, "three")}")?.pages[0].clone()
+    let all: Vec<str> = []
+    parts_on(page.page.ops, "", true, mut all)
+    let paths = [line.split(": ")[0].split("/") for line in all]
+    // The labels are parts of their own.
+    assert all.len() == 11 && all[0].contains("/Label") && all[0].ends_with(": 1.") && all[1].ends_with(": one") && all[2].ends_with(": -")
+    assert parts_of(page)[3] == "/List(Number)/ListItem/List(Bullet)/ListItem: a"
+    // Below the first item, in one list.
+    assert paths[1].len() == 3 && paths[3].len() == 5
+    assert paths[3][1] == paths[1][1] && paths[3][2] == paths[1][2] && paths[5][3] == paths[3][3] && paths[5][4] != paths[3][4]
+    // An empty paragraph doesn't end a list, and text does.
+    assert paths[7][1] == paths[1][1] && paths[7][2] != paths[1][2] && all[8].contains("/Paragraph#") && paths[10][1] != paths[1][1]
+}
+
+test "tables say what is in which row, and repeated headers are read once" {
+    let header = "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>${para("head")}</w:tc></w:tr>"
+    let tall = "<w:tr>${cell_of("<w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para("left")}")}${cell_of(para("one"))}</w:tr><w:tr>${cell_of("<w:tcPr><w:vMerge/></w:tcPr><w:p/>")}${cell_of("<w:p/>")}</w:tr>"
+    let grid = "<w:tblPr><w:tblCaption w:val=\"Prices\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+    let placed = lay_styled("<w:tbl>$grid$header$tall${times(60, row_of("${cell_of(para("x"))}${cell_of(para("y"))}"))}</w:tbl>")?
+    let first = parts_of(placed.pages[0])
+    assert first[0] == "/Table(Prices)/Row/HeaderCell(Column){2 1}/Paragraph: head"
+    assert first[1] == "/Table(Prices)/Row/Cell{1 2}/Paragraph: left" && first[2] == "/Table(Prices)/Row/Cell/Paragraph: one"
+    // An empty cell is there too, so that the others are in their columns.
+    assert first[3] == "/Table(Prices)/Row/Cell:"
+    assert placed.pages.len() > 1 && parts_of(placed.pages[1])[0] == "/Decoration: head"
+    let (one, two): (Vec<str>, Vec<str>) = ([], [])
+    parts_on(placed.pages[0].page.ops, "", true, mut one)
+    parts_on(placed.pages[1].page.ops, "", true, mut two)
+    assert one[1].split("/")[1] == two[1].split("/")[1] && one[1].split("/")[2] != two[1].split("/")[2]
+}
+
+test "a paragraph, a row and a note that go on on the next page are one" {
+    let long = times(1200, "word ")
+    let cases: [str; 2] = [para(long), table_of(row_of(cell_of(para(long))))]
+    for body in cases {
+        let placed = lay_styled(body)?
+        let (one, two): (Vec<str>, Vec<str>) = ([], [])
+        parts_on(placed.pages[0].page.ops, "", true, mut one)
+        parts_on(placed.pages[1].page.ops, "", true, mut two)
+        assert one.len() == 1 && two.len() == 1 && one[0].split(":")[0] == two[0].split(":")[0]
+    }
+    let placed = lay_noted(para_noted("text", ["1"]), note_of("1", para(times(1200, "note "))))?
+    let (one, two): (Vec<str>, Vec<str>) = ([], [])
+    parts_on(placed.pages[0].page.ops, "", true, mut one)
+    parts_on(placed.pages[1].page.ops, "", true, mut two)
+    assert one[one.len() - 1].starts_with("/Note#") && one[one.len() - 1].split(":")[0] == two[0].split(":")[0]
+}
+
+fn picture_with(about: str, anchor: str) -> str {
+    let inner = "<wp:extent cx=\"635000\" cy=\"635000\"/><wp:docPr id=\"1\" name=\"P\" $about<a:graphic><a:graphicData uri=\"x\"><pic:pic><pic:blipFill><a:blip r:embed=\"none\"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic>"
+    if anchor.is_empty() { return "<w:p><w:r><w:drawing><wp:inline>$inner</wp:inline></w:drawing></w:r></w:p>" }
+    "<w:p>${run("beside")}<w:r><w:drawing><wp:anchor behindDoc=\"$anchor\"><wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:wrapNone/>$inner</wp:anchor></w:drawing></w:r></w:p>"
+}
+
+test "pictures have their description, and those for the looks are skipped" {
+    let shown = "descr=\"A dog\"/>"
+    let page = lay_styled("${picture_with(shown, "")}${picture_with("title=\"A cat\"/>", "")}")?.pages[0].clone()
+    let parts = parts_of(page)
+    assert parts[0] == "/Paragraph/Figure(A dog): Picture" && parts[1] == "/Paragraph/Figure(A cat): Picture"
+    let hidden = "descr=\"No\"><a:extLst><a:ext uri=\"x\"><adec:decorative $TAG_NAMES val=\"1\"/></a:ext></a:extLst></wp:docPr>"
+    assert parts_of(lay_styled(picture_with(hidden, ""))?.pages[0]) == ["/Paragraph/Decoration: Picture"]
+    // In front of the text and behind it, a picture is read with its paragraph.
+    let front = parts_of(lay_styled("${para("before")}${picture_with(shown, "0")}")?.pages[0])
+    assert front[front.len() - 1] == "/Paragraph/Figure(A dog): Picture"
+    // What is behind the text is drawn first, so the paragraphs are named before that.
+    let behind = parts_of(lay_styled("${para("before")}${picture_with(shown, "1")}")?.pages[0])
+    assert behind[0] == "/Paragraph:" && behind[1] == "/Paragraph:" && behind[2] == "/Paragraph/Figure(A dog): Picture"
+}
+
+test "text boxes are parts with paragraphs, and headers and line numbers are no text" {
+    let shape = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"1270000\" cy=\"635000\"/><wp:docPr id=\"1\" name=\"P\"/><a:graphic><a:graphicData uri=\"x\"><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></wps:spPr><wps:txbx><w:txbxContent>${para("inside")}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    assert parts_of(lay_body(shape)?.pages[0]) == ["/Paragraph/Section/Paragraph: inside"]
+    let sect = "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:footerReference w:type=\"default\" r:id=\"rfooter\"/>$PAGE<w:lnNumType w:countBy=\"1\"/></w:sectPr>"
+    let page = lay(document_with("${para("text")}$sect", [("header", styled("H1", "above")), ("footer", para("below"))])?)?.pages[0].clone()
+    assert std.text.join(parts_of(page), "|") == "/PageHeader: above|/PageFooter: below|/Paragraph: text|/Decoration: 1"
+    assert page.page.bookmarks.is_empty()
+}
+
+test "equations are read as text" {
+    let page = lay_styled("<w:p>${run("so ")}${equation(over("1", "2"))}</w:p>")?.pages[0].clone()
+    let parts = parts_of(page)
+    assert parts[0] == "/Paragraph: so" && parts[1].starts_with("/Paragraph/Formula(1/2): ")
+}
+
+fn in_language(language: str, text: str) -> str { "<w:r><w:rPr><w:lang $language/></w:rPr><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+test "text in another language says so" {
+    let placed = lay_styled("<w:p>${run("the ")}${in_language("w:val=\"de-DE\"", "Hund")}${in_language("w:val=\"en-GB\"", " runs")}${in_language("w:val=\"de-DE\"", " 12 ")}${run("日本")}</w:p>${styled("Fr", "chien")}")?
+    assert placed.language == "en-US"
+    assert std.text.join(parts_of(placed.pages[0]), "|") == std.text.join([
+        "/Paragraph: the", "/Paragraph/Span[de-DE]: Hund", "/Paragraph:  runs 12", "/Paragraph/Span[ja-JP]: 日本", "/Paragraph/Span[fr-FR]: chien",
+    ], "|")
+}
+
+test "bookmarks are places, and headings are lines of the outline" {
+    let mark = "<w:p>${run("a")}<w:bookmarkStart w:id=\"1\" w:name=\"here\"/>${run("b")}<w:bookmarkEnd w:id=\"1\"/><w:bookmarkStart w:id=\"2\" w:name=\"_GoBack\"/></w:p>"
+    let placed = lay_styled("${para("x")}$mark$NEW_PAGE${styled("H1", "One")}${styled("H2", "Two  and	more")}${table_of(row_of(cell_of("<w:p><w:bookmarkStart w:id=\"3\" w:name=\"cell\"/>${run("c")}</w:p>")))}")?
+    let (first, second) = (placed.pages[0].clone(), placed.pages[1].clone())
+    assert first.page.places.len() == 1 && first.page.places[0].name == "here" && first.page.places[0].at.y == first.lines[1].rect.y
+    assert second.page.places.len() == 1 && second.page.places[0].name == "cell" && first.page.bookmarks.is_empty()
+    assert [(line.title.clone(), line.level) for line in second.page.bookmarks] == [("One", 1), ("Two and more", 2)]
+}
+
+test "a page after an edit says the same as a new one when its list begins on another page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(document_with("${times(100, item_on(0, "item"))}<w:sectPr>$PAGE</w:sectPr>", [("numbering", TWO_LEVELS)])?)?
+        let reading = doc_files.Reading.new()
+        let made = fonts()
+        reading.update(mut docx)
+        let pages = Pages.all(mut made, mut docx, reading.content, WITH_PLACES)
+        let .Some(old) = pages.page(mut made, docx, reading.content, 1) else { assert false; return }
+        let before = old.page.ops.clone()
+        // The first items are in another list now, but the pages after them are laid out as before.
+        let main = docx.main
+        let nodes = docx.package.trees[main].elements(docx.body())
+        let new = docx.package.trees[main].fragment(para("text"))?
+        docx.package.trees[main].insert_before(nodes[3], new)
+        docx.package.trees[main].detach(nodes[3])
+        docx.name_new_paragraphs(main)
+        reading.update(mut docx)
+        pages.update(mut made, mut docx, reading.content, WITH_PLACES)
+        pages.finish(mut made, docx, reading.content)
+        let .Some(after) = pages.page(mut made, docx, reading.content, 1) else { assert false; return }
+        assert after.page.ops != before
+        assert other_than_new(mut pages, mut made, mut docx, reading.content, WITH_PLACES) == ""
+    }
+}

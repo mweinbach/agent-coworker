@@ -101,7 +101,7 @@ fn Pages.edge_height(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source,
     if !p.edges[place].is_there { return if place % 3 == EdgeKind.Notice.place() { 0.0 } else { NOTE_RULE } }
     if p.edges[place].blocks.is_empty() { return 0.0 }
     for h in p.edges[place].heights { if h.0 == width { return h.1 } }
-    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.edges[place].tree], tree: p.edges[place].tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+    let env = Env { formats: s.docx.formats, marks: p.marks, x: s.docx.package.trees[p.edges[place].tree], tree: p.edges[place].tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
     let told = Told {}
     let size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.edges[place].blocks, width, Context {}, 0) }
     p.edges[place].heights.push((width, size.height))
@@ -135,7 +135,11 @@ fn Painter.note_edge(mut c: Painter, mut fonts: drawing_text.FontReader, env: En
     let size = measure_blocks(mut fonts, mut c.told, env, edge.blocks, width, Context {}, 0)
     // Nobody can write there, so it has no places for a caret.
     let (lines, boxes) = (c.lines.len(), c.boxes.len())
+    let outer = c.begin_part()
+    let was_untagged = std.mem.replace(mut c.is_untagged, true)
     c.blocks(mut fonts, env, edge.blocks, size, Spot.at(0), Spot.at(size.strips.len()), x, y, width, Context {})
+    c.is_untagged = was_untagged
+    c.end_part(move outer, [drawing.Tag.of(.Decoration)])
     c.lines.truncate(lines)
     c.boxes.truncate(boxes)
     for i in 0..size.strips.len() {

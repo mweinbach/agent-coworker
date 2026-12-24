@@ -31,7 +31,7 @@ test "small text is above the text that it belongs to, and the line has room for
     assert is_close(own.1, page.lines[0].baseline)
     assert page.lines[0].rect.h > page.lines[1].rect.h + 3.0
     // Text that is copied from the page is in its order.
-    assert text_on(page.page.ops).replace(MAY_END, "").starts_with("before  abc Tokyo   after ")
+    assert text_on(page.page.ops).starts_with("before  abc Tokyo  after ")
     // There is a place for a caret between all letters.
     let carets = page.lines[0].carets
     assert carets.len() == "before Tokyo after".len() + 1
@@ -85,12 +85,12 @@ test "a drawing by steps is in the place of its gray box, until its part changes
         let made = fonts()
         let pages = Pages.all(mut made, mut docx, content, WITH_PLACES)
         assert pages.page(mut made, docx, content, 0).is_some()
-        assert pages.notes() == ["A chart is drawn as a gray box."] && pages.shown.drawings.len() == 1
+        assert pages.notes() == ["A chart that the file doesn't have is drawn as a gray box."] && pages.shown.drawings.len() == 1
         let key = pages.shown.drawings.keys_cloned()[0].clone()
-        pages.shown.drawings.insert(key, .Some([slant()]))
+        pages.shown.drawings.insert(key, DrawnGraphic { ops: .Some([slant()]) })
         pages.painted = []
         let .Some(after) = pages.page(mut made, docx, content, 0) else { assert false; return }
-        let ops = after.page.ops.clone()
+        let ops = steps_on(after)
         let is_found = false
         for op in ops { if op is .Group(g) { if g.transform.tx == 72.0 && g.transform.ty >= 72.0 { is_found = true } } }
         assert is_found && pages.notes().is_empty()

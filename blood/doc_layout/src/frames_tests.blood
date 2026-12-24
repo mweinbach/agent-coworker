@@ -33,7 +33,7 @@ test "a large letter is beside the first lines of its paragraph, on the last of 
 
 test "paragraphs in the same frame are below each other, and text goes around them" {
     let body = "${framed(AT_SIDE, "", run("first"))}${framed(AT_SIDE, "", run("second"))}${framed(AT_SIDE.replace("right", "left"), "", run("other"))}${para(times(100, "some words "))}<w:sectPr>$PAGE</w:sectPr>"
-    let ops = lay_body(body)?.pages[0].page.ops.clone()
+    let ops = steps_on(lay_body(body)?.pages[0])
     let (first, second, other) = (spot_of(ops, "first"), spot_of(ops, "second"), spot_of(ops, "other"))
     let .Some(a) = first else { assert false; return }
     let .Some(b) = second else { assert false; return }
@@ -85,10 +85,32 @@ test "frames before tables, at the end, and very many of them" {
     }
 }
 
+test "a frame before a table is on the page also when no column has room for it" {
+    let first = "<w:p><w:pPr><w:sectPr>$PAGE</w:sectPr></w:pPr></w:p>"
+    let last = "<w:sectPr><w:type w:val=\"continuous\"/>$PAGE<w:cols w:num=\"2\" w:space=\"300\"/></w:sectPr>"
+    let wide = lay_body(para("framed"))?.pages[0].lines[0].rect.w
+    for n in 40..50 {
+        let placed = lay_body("${times(n, para("line"))}$first${framed("w:hAnchor=\"text\" w:vAnchor=\"text\" w:w=\"1875\"", "", run("framed"))}${table_of(row_of(cell_of(para("cell"))))}$last")?
+        let count: u64 = 0
+        for page in placed.pages {
+            let low: f64 = 0.0
+            for line in page.lines {
+                assert line.rect.y + line.rect.h <= 720.5
+                // Nor is it over the text before it.
+                if !is_close(line.rect.w, wide) { low = std.f64.max(low, line.rect.y + line.rect.h) } else {
+                    assert line.rect.y >= low - 0.5
+                    count += 1
+                }
+            }
+        }
+        assert count == 1
+    }
+}
+
 test "the number of the page in a frame of a footer is beside the text" {
     let frame = framed("w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"margin\" w:xAlign=\"right\" w:y=\"1\"", "", field_of("PAGE", "9"))
     let sect = "<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rfooter\"/>$PAGE</w:sectPr>"
-    let ops = lay(document_with("${para("a")}$sect", [("footer", "$frame<w:p>${run("left")}</w:p>")])?)?.pages[0].page.ops.clone()
+    let ops = steps_on(lay(document_with("${para("a")}$sect", [("footer", "$frame<w:p>${run("left")}</w:p>")])?)?.pages[0])
     let .Some(left) = spot_of(ops, "left") else { assert false; return }
     let .Some(number) = spot_of(ops, "1") else { assert false; return }
     assert is_close(left.x, 72.0) && is_close(left.y, number.y) && number.x > 530.0 && number.x < 540.0
@@ -97,7 +119,7 @@ test "the number of the page in a frame of a footer is beside the text" {
 test "a style can put its paragraphs in frames" {
     let styles = "<w:style w:type=\"paragraph\" w:styleId=\"Side\"><w:name w:val=\"Side\"/><w:pPr><w:framePr $AT_SIDE/></w:pPr></w:style>"
     let body = "${para_with("<w:pStyle w:val=\"Side\"/>", "aside")}${para("text")}<w:sectPr>$PAGE</w:sectPr>"
-    let ops = lay(document_with(body, [("styles", styles)])?)?.pages[0].page.ops.clone()
+    let ops = steps_on(lay(document_with(body, [("styles", styles)])?)?.pages[0])
     let .Some(aside) = spot_of(ops, "aside") else { assert false; return }
     let .Some(text) = spot_of(ops, "text") else { assert false; return }
     assert is_close(aside.x, 420.0) && is_close(aside.y, text.y)

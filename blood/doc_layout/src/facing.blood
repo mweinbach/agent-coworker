@@ -1,0 +1,105 @@
+// Places that are the other way around on pages on the left, and pictures that leave the cell that they are anchored in.
+
+namespace doc_layout
+
+/// An anchor, and whether it is another one on pages with an even number.
+struct Facing { anchor: doc_files.Anchor, is_sided: bool }
+
+fn other_side(p: doc_files.Position) -> doc_files.Position {
+    match p {
+        .Start => .End
+        .End => .Start
+        .Center => .Center
+        .Offset(o) => .Offset(o)
+    }
+}
+
+fn other_margin(r: doc_files.Relative) -> doc_files.Relative {
+    match r {
+        .LeftMargin => .RightMargin
+        .RightMargin => .LeftMargin
+        .TopMargin => .BottomMargin
+        .BottomMargin => .TopMargin
+        _ => r
+    }
+}
+
+/// Whether a page has its inside on the right. A page without a number counts as the first one.
+fn is_even_page(number: Option<i64>) -> bool { if number is .Some(n) { n % 2 == 0 } else { false } }
+
+/// The place along one direction, with what the file says about it: from where it counts, and where it is there.
+priv fn place_on(place: doc_files.Place, from: str, at: str, is_across: bool, is_even: bool) -> (doc_files.Place, bool) {
+    let out = place
+    let is_sided = false
+    match from {
+        "insideMargin" | "inner-margin-area" | "outsideMargin" | "outer-margin-area" => {
+            let is_inside = from == "insideMargin" || from == "inner-margin-area"
+            is_sided = true
+            out.from = if is_across { if is_inside { .LeftMargin } else { .RightMargin } } else if is_inside { .TopMargin } else { .BottomMargin }
+            if is_even { out.from = other_margin(out.from) }
+        }
+        "left-margin-area" => out.from = .LeftMargin
+        "right-margin-area" => out.from = .RightMargin
+        "top-margin-area" => out.from = .TopMargin
+        "bottom-margin-area" => out.from = .BottomMargin
+        _ => {}
+    }
+    if at == "inside" || at == "outside" {
+        is_sided = true
+        out.at = if at == "inside" { .Start } else { .End }
+        if is_even { out.at = other_side(out.at) }
+    }
+    (out, is_sided)
+}
+
+/// Where an object is on a page with this number.
+fn facing_of(x: office_files.Xml, object: doc_files.Object, anchor: doc_files.Anchor, number: Option<i64>) -> Facing {
+    let is_even = is_even_page(number)
+    let out = Facing { anchor: anchor.clone(), is_sided: false }
+    let words: [str; 4] = ["", "", "", ""]
+    if old_shape(x, object.node) is .Some(shape) {
+        let style = x.attr(shape, "style") ?? ""
+        words = [
+            css_value(style, "mso-position-horizontal-relative") ?? "", css_value(style, "mso-position-horizontal") ?? "",
+            css_value(style, "mso-position-vertical-relative") ?? "", css_value(style, "mso-position-vertical") ?? "",
+        ]
+    } else if x.child(object.node, "wp:anchor") is .Some(frame) {
+        if x.child(frame, "wp:positionH") is .Some(node) {
+            words[0] = x.attr(node, "relativeFrom") ?? ""
+            if x.child(node, "wp:align") is .Some(align) { words[1] = "${x.text(align).trim()}" }
+        }
+        if x.child(frame, "wp:positionV") is .Some(node) {
+            words[2] = x.attr(node, "relativeFrom") ?? ""
+            if x.child(node, "wp:align") is .Some(align) { words[3] = "${x.text(align).trim()}" }
+        }
+    }
+    let (across, is_sided) = place_on(anchor.horizontal, words[0], words[1], true, is_even)
+    let (down, is_sided_too) = place_on(anchor.vertical, words[2], words[3], false, is_even)
+    out.anchor.horizontal = across
+    out.anchor.vertical = down
+    out.is_sided = is_sided || is_sided_too
+    out
+}
+
+/// The same for a table that text goes around.
+fn facing_table(x: office_files.Xml, t: doc_files.Table, anchor: doc_files.Anchor, number: i64) -> Facing {
+    let out = Facing { anchor: anchor.clone(), is_sided: false }
+    let .Some(props) = x.child(t.node, "tblPr") else { return out }
+    let .Some(node) = x.child(props, "tblpPr") else { return out }
+    let is_even = is_even_page(.Some(number))
+    let (across, is_sided) = place_on(anchor.horizontal, "", x.attr(node, "tblpXSpec") ?? "", true, is_even)
+    let (down, is_sided_too) = place_on(anchor.vertical, "", x.attr(node, "tblpYSpec") ?? "", false, is_even)
+    out.anchor.horizontal = across
+    out.anchor.vertical = down
+    out.is_sided = is_sided || is_sided_too
+    out
+}
+
+/// Whether a picture that is anchored in a cell has its place on the page, and not in the cell. Word 2013 and later never do that.
+fn Env.leaves_cell(env: Env, object: doc_files.Object) -> bool {
+    if !env.styles.can_leave_cells { return false }
+    if old_shape(env.x, object.node) is .Some(shape) { return is_off(env.x.attr(shape, "o:allowincell") ?? "") }
+    if env.x.child(object.node, "wp:anchor") is .Some(frame) { is_off(env.x.attr(frame, "layoutInCell") ?? "") } else { false }
+}
+
+fn is_off(word: str) -> bool { word == "0" || word == "false" || word == "f" }

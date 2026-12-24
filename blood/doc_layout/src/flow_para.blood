@@ -95,6 +95,7 @@ fn Pages.flow_para(
         }
         if left.is_start || at.is_fresh { p.fit_beside(mut fonts, s, at, b, para, at.y + gap + (if left.is_start { edges.top } else { 0.0 }), mut left)? }
         let count = p.fitting_lines(mut fonts, s, at, b, left, para.props, edges, gap)
+        if count == 0 && at.is_empty() { if p.go_over() { continue } }
         if count == 0 {
             if is_tried && !at.is_empty() {
                 // The pictures go where the text goes.
@@ -109,6 +110,7 @@ fn Pages.flow_para(
         }
         at.y += gap
         gap = 0.0
+        if is_tried { p.look_above(at, b, floats, at.y)? }
         let ids = p.place_lines(mut at, b, left, edges, count, std.mem.take(mut more))
         let y = at.y
         p.place_notes(mut fonts, s, mut at, ids, y)

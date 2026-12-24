@@ -68,6 +68,7 @@ pub struct Pages {
     base: u64
     /// The first page from before that text could still meet, and the one that it met.
     stale: u64
+    least_stale: u64
     met: Option<u64>
     /// The block that is being laid out.
     flowing: u64
@@ -89,6 +90,11 @@ pub struct Pages {
     seen: Option<office_files.PackageVersion>
     main: Option<office_files.XmlVersion>
     last_section: Option<office_files.NodeId>
+    /// What pushes text above it aside, and the page that has to be made anew for that. See [[Pages.look_above]].
+    early: Vec<Early>
+    again: u64
+    /// The last page with something that is elsewhere on pages on the left.
+    last_sided: Option<u64>
     /// Whether the last block ends a section.
     is_end_section: bool
     formats_version: u64
@@ -96,6 +102,7 @@ pub struct Pages {
     epoch: u64
     painted: Vec<Painted>
     shown: Shelf
+    own_fonts: OwnFonts
     /// The height of all pages above each page, and the width of the widest.
     tops: Vec<f64>
     widest: f64
@@ -104,9 +111,9 @@ pub struct Pages {
 pub fn Pages.new() -> Pages {
     Pages {
         options: Options {}, told: Told {}, budget: 0, marks: Marks.new(), styles: StyleLooks.new(), main_tree: 0, foot_tree: 0, end_tree: 0, uses: [], ahead: 0, section_ends: [], sections: [], looks: [], usual_pitch: .None, line_counts: std.BTreeMap.new(), entries: [], end_ids: [],
-        end_entries: [], notes: std.BTreeMap.new(), edges: [], is_in_ends: .None, passes: 0, is_text_done: false, bands: [], sheets: [], fresh: [], base: 0, stale: 0, met: .None, flowing: 0, reached: 0, turns: 0,
-        is_page_done: false, next_id: 0, dirty: [], is_anew: true, is_complete: false, is_full: false, has_new_marks: false, seen: .None, main: .None, last_section: .None, is_end_section: false,
-        formats_version: 0, epoch: 0, painted: [], shown: Shelf.new(), tops: [], widest: 1.0,
+        end_entries: [], notes: std.BTreeMap.new(), edges: [], is_in_ends: .None, passes: 0, is_text_done: false, bands: [], sheets: [], fresh: [], base: 0, stale: 0, least_stale: 0, met: .None, flowing: 0, reached: 0, turns: 0,
+        is_page_done: false, next_id: 0, dirty: [], is_anew: true, is_complete: false, is_full: false, has_new_marks: false, seen: .None, main: .None, last_section: .None, early: [], again: 0, last_sided: .None, is_end_section: false,
+        formats_version: 0, epoch: 0, painted: [], shown: Shelf.new(), own_fonts: OwnFonts {}, tops: [], widest: 1.0,
     }
 }
 
@@ -131,6 +138,7 @@ pub fn Pages.finish(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_f
 /// or one row is always done as a whole.
 pub fn Pages.go_on(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, work: u64) -> bool
     needs { drawing_fonts.FontFiles } {
+    p.hold_fonts(mut fonts, docx)
     p.budget = p.told.work + work
     p.is_page_done = false
     let s = Source { docx, content }
@@ -138,7 +146,14 @@ pub fn Pages.go_on(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_fi
         let end: Option<Halt> = try {
             p.begin(mut fonts, s)?
             .None
-        } catch { Halt { is_full } => .Some(Halt { is_full }) }
+        } catch { Halt { is_full, is_again } => .Some(Halt { is_full, is_again }) }
+        while (if end is .Some(h) { h.is_again } else { false }) {
+            let page = p.again
+            end = try {
+                p.lay_again(mut fonts, s, page)?
+                .None
+            } catch { Halt { is_full, is_again } => .Some(Halt { is_full, is_again }) }
+        }
         p.commit(s, end)
         if end is .Some(h) { if !h.is_full { break } }
     }
@@ -230,6 +245,25 @@ fn Pages.begin(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source) needs
         }
     }
     p.is_anew = false
+    p.last_sided = .None
+    for i in 0..p.sheets.len() { if p.sheets[i].is_sided { p.last_sided = .Some(i) } }
+    // Older pages that end with a change can't be met.
+    p.least_stale = 0
+    if start is .Some(at) {
+        p.least_stale = at + 1
+        let is_new = false
+        for d in p.dirty { if !d.is_seen { is_new = true } }
+        if is_new {
+            p.early = []
+            // What the text on this page went around may be gone.
+            if p.sheets[at].kept > p.sheets[at].early_from { start = if at == 0 { .None } else { p.last_check(at - 1, NONE) } }
+        }
+    } else { p.early = [] }
+    p.start_at(mut fonts, s, start)?
+}
+
+/// Lays out pages from the one with this place on, or from the first one.
+fn Pages.start_at(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, start: Option<u64>) needs { drawing_fonts.FontFiles } fails { Halt } {
     p.met = .None
     if start is .Some(at) {
         let sheet = std.mem.replace(mut p.sheets[at], Sheet.empty())
@@ -239,7 +273,7 @@ fn Pages.begin(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source) needs
             p.next_id += 1
             sheet.id = p.next_id
             p.base = at
-            p.stale = at + 1
+            p.stale = p.least_stale
             p.fresh = [sheet]
             p.flowing = check.block
             p.flow(mut fonts, s, check.block, check.cursor)?
@@ -247,7 +281,7 @@ fn Pages.begin(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source) needs
         }
     }
     p.base = 0
-    p.stale = 0
+    p.stale = p.least_stale
     p.fresh = []
     p.flowing = 0
     // An edit can come while notes at the end are laid out.
@@ -274,14 +308,14 @@ fn Pages.meet(mut p: Pages, s: Source, block: u64, at: Cursor) -> bool {
     let new = p.fresh[p.on()]
     let .Some(c) = old.check else { return false }
     if c.block != block || c.cursor != at || old.section != new.section || old.which != new.which { return false }
-    if c.used != new.used || (c.notes == 0) != new.notes.is_empty() || c.floats != new.floats.len() || c.areas != new.areas || c.left != new.left { return false }
+    if c.used != new.used || (c.notes == 0) != new.notes.is_empty() || c.floats != new.floats.len() || c.is_over != new.is_over || c.areas != new.areas || c.left != new.left { return false }
     // Nobody knows whether such a note is still the same.
     for part in c.left { if part.key == 0 { return false } }
     for i in 0..c.floats { if old.floats[i] != new.floats[i] { return false } }
     if old.number != new.number {
         let limit: i64 = 1_000_000_000_000
         if old.number.abs() > limit || new.number.abs() > limit { return false }
-        if (old.number - new.number) % 2 != 0 && p.has_sides(s) { return false }
+        if (old.number - new.number) % 2 != 0 && (p.has_sides(s) || (p.last_sided ?? 0) >= p.stale) { return false }
     }
     let total = p.base + p.fresh.len() + p.sheets.len() - p.stale - 1
     if total > MAX_PAGES || (p.is_full && total != p.sheets.len()) || p.is_open(s, block) { return false }
@@ -308,7 +342,7 @@ fn join_sheets(move new: Sheet, move old: Sheet, c: Check) -> Sheet {
         old.is_numbered_anew = new.is_numbered_anew
         return old
     }
-    let Sheet { items, notes, marked, rules, shapes, first, used, areas, left, is_broken, is_ended, floats, .. } = move old
+    let Sheet { items, notes, marked, rules, shapes, first, used, areas, left, is_broken, is_ended, floats, is_sided, is_over, .. } = move old
     let moved = new.shapes.len()
     let at: u64 = 0
     for item in move items {
@@ -333,6 +367,8 @@ fn join_sheets(move new: Sheet, move old: Sheet, c: Check) -> Sheet {
     for i in c.floats..floats.len() { new.floats.push(floats[i].clone()) }
     if new.check.is_none() { new.check = .Some(c.clone()) }
     new.used = used
+    new.is_sided = new.is_sided || is_sided
+    new.is_over = is_over
     new.areas = areas
     new.left = left
     new.is_broken = is_broken

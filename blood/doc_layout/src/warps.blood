@@ -1,0 +1,638 @@
+// Text that is bent into a form, as WordArt has it. The letters become shapes.
+
+namespace doc_layout
+
+/// More letters than these stay straight.
+const MAX_BENT: u64 = 4000
+/// How far a font without slanted letters leans, as where pages become pictures.
+const LEAN: f64 = 0.21
+/// In how many pieces the length of an ellipse is measured.
+const ARC_STEPS: u64 = 256
+
+/// A form for text, such as `textWave1`, with how far its handles are moved, as shares.
+@derive(Eq)
+struct Warp { name: str, first: Option<f64> = .None, second: Option<f64> = .None }
+
+/// The forms of the older kind of drawing, whose numbers begin at 136.
+const OLD_WARPS: [str; 40] = [
+    "textPlain", "textStop", "textTriangle", "textTriangleInverted", "textChevron", "textChevronInverted", "textRingInside", "textRingOutside", "textArchUp",
+    "textArchDown", "textCircle", "textButton", "textArchUpPour", "textArchDownPour", "textCirclePour", "textButtonPour", "textCurveUp", "textCurveDown",
+    "textCascadeUp", "textCascadeDown", "textWave1", "textWave2", "textDoubleWave1", "textWave4", "textInflate", "textDeflate", "textInflateBottom",
+    "textDeflateBottom", "textInflateTop", "textDeflateTop", "textDeflateInflate", "textDeflateInflateDeflate", "textFadeRight", "textFadeLeft", "textFadeUp",
+    "textFadeDown", "textSlantUp", "textSlantDown", "textCanUp", "textCanDown",
+]
+
+/// The form that an older shape has, from its `type`, such as `#_x0000_t144`.
+fn old_warp(x: office_files.Xml, shape: office_files.NodeId) -> Warp {
+    let kind = x.attr(shape, "type") ?? ""
+    let at = kind.len()
+    while at > 0 && kind.byte(at - 1) >= '0' && kind.byte(at - 1) <= '9' { at -= 1 }
+    let number = office_files.number_of(kind[at..]) ?? 0.0
+    if number >= 136.0 && number <= 175.0 { return Warp { name: OLD_WARPS[(number - 136.0).to_u64()].clone() } }
+    Warp { name: "textPlain" }
+}
+
+/// The form of the text in a box. None for text that stands as usual.
+fn box_warp(x: office_files.Xml, shape: doc_files.Shape) -> Option<Warp> {
+    let warp = x.child(x.child(box_node(x, shape)?, "wps:bodyPr")?, "a:prstTxWarp")?
+    let out = Warp { name: x.attr(warp, "prst")? }
+    if out.name == "textNoShape" || !out.is_known() { return .None }
+    let list = x.child(warp, "a:avLst") ?? return .Some(out)
+    for guide in x.all(list, "a:gd") {
+        let words = std.text.split_whitespace(x.attr(guide, "fmla") ?? "")
+        if words.len() != 2 || words[0] != "val" { continue }
+        let value = office_files.number_of(words[1]) ?? continue
+        if !(value > -1.0e7 && value < 1.0e7) { continue }
+        match x.attr(guide, "name") ?? "" {
+            "adj" | "adj1" => out.first = .Some(value / 100000.0)
+            "adj2" => out.second = .Some(value / 100000.0)
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+/// Whether the letters keep their form and go along an ellipse.
+fn Warp.is_along(w: Warp) -> bool { match w.name { "textArchUp" | "textArchDown" | "textCircle" | "textButton" => true, _ => false } }
+
+fn between(from: f64, to: f64, share: f64) -> f64 { from + (to - from) * share }
+
+/// The height of half a circle above its middle line, at a share of its width.
+fn bow(u: f64) -> f64 { std.f64.sqrt(std.f64.max(1.0 - (2.0 * u - 1.0) * (2.0 * u - 1.0), 0.0)) }
+
+/// A curve that starts and ends at 0 and is `middle` far down in the middle.
+fn swell(u: f64, middle: f64) -> f64 { 4.0 * middle * u * (1.0 - u) }
+
+/// Two lines that meet in the middle.
+fn roof(u: f64, side: f64, middle: f64) -> f64 { if u < 0.5 { between(side, middle, u * 2.0) } else { between(middle, side, u * 2.0 - 1.0) } }
+
+/// A handle, between the least and the most that it can be moved.
+fn Warp.share(w: Warp, usual: f64, least: f64, most: f64) -> f64 { std.f64.clamp(w.first ?? usual, least, most) }
+
+/// An angle that a handle gives, as a part of a full turn.
+fn Warp.turn(w: Warp, usual: f64) -> f64 { if w.first is .Some(raw) { std.f64.rem_euclid(raw / 216.0, 1.0) } else { usual } }
+
+fn Warp.is_known(w: Warp) -> bool {
+    if w.name == "textPlain" { return true }
+    for name in OLD_WARPS { if name == w.name { return true } }
+    false
+}
+
+/// Into how many parts, one below the other, the lines go.
+fn Warp.parts(w: Warp) -> u64 { match w.name { "textButton" | "textButtonPour" | "textDeflateInflateDeflate" => 3, "textDeflateInflate" => 2, _ => 1 } }
+
+/// Whether the letters stay straight, only wider, higher or slanted.
+fn Warp.is_even(w: Warp) -> bool { match w.name { "textPlain" | "textSlantUp" | "textSlantDown" => true, _ => false } }
+
+/// Where on its ellipse a part begins, from the left and clockwise, and how far it goes, as parts of a full turn.
+fn Warp.sweep(w: Warp, part: u64) -> (f64, f64) {
+    match w.name {
+        "textArchDown" | "textArchDownPour" => {
+            let end = w.turn(0.0)
+            (0.0 - end, 0.0 - whole_turn(0.5 - 2.0 * end))
+        }
+        "textCircle" | "textCirclePour" => {
+            let start = w.turn(0.5009) - 0.5
+            (start, whole_turn(1.0 - 2.0 * start))
+        }
+        _ => {
+            let start = w.turn(0.5) - 0.5
+            if part == 2 { (0.0 - start, 0.0 - whole_turn(0.5 - 2.0 * start)) } else { (start, whole_turn(0.5 - 2.0 * start)) }
+        }
+    }
+}
+
+/// The same angle, more than none and at most a full turn.
+fn whole_turn(turn: f64) -> f64 {
+    let rest = std.f64.rem_euclid(turn, 1.0)
+    if rest < 0.001 { 1.0 } else { rest }
+}
+
+/// A point on an ellipse in the middle that is `share` as large as the area.
+fn on_ellipse(turn: f64, share: f64) -> drawing.Point {
+    let angle = turn * 2.0 * std.f64.PI
+    drawing.Point.at(0.5 - 0.5 * share * std.f64.cos(angle), 0.5 - 0.5 * share * std.f64.sin(angle))
+}
+
+/// Where the text of a part begins, or ends with `is_low`, at a share of its width, as shares of the area. The numbers are those
+/// that the format gives for these forms. Text that keeps its form goes along an [[Arc]].
+fn Warp.edge(w: Warp, u: f64, part: u64, is_low: bool) -> drawing.Point {
+    let (x, y): (f64, f64) = match w.name {
+        "textStop" => {
+            let a = w.share(0.25, 0.14286, 0.5)
+            let down = if u < 1.0 / 3.0 { between(a, 0.0, u * 3.0) } else if u > 2.0 / 3.0 { between(0.0, a, u * 3.0 - 2.0) } else { 0.0 }
+            (u, if is_low { 1.0 - down } else { down })
+        }
+        "textTriangle" => (u, if is_low { 1.0 } else { roof(u, w.share(0.5, 0.0, 1.0), 0.0) })
+        "textTriangleInverted" => (u, if is_low { roof(u, w.share(0.5, 0.0, 1.0), 1.0) } else { 0.0 })
+        "textChevron" => {
+            let a = w.share(0.25, 0.0, 0.5)
+            (u, if is_low { roof(u, 1.0, 1.0 - a) } else { roof(u, a, 0.0) })
+        }
+        "textChevronInverted" => {
+            let a = w.share(0.75, 0.5, 1.0)
+            (u, if is_low { roof(u, a, 1.0) } else { roof(u, 0.0, 1.0 - a) })
+        }
+        "textRingInside" | "textRingOutside" => {
+            let a = w.share(0.6, 0.5, 0.99)
+            let p = on_ellipse(if w.name == "textRingInside" { u } else { 0.0 - u }, 1.0)
+            (p.x, p.y * a + (if is_low { 1.0 - a } else { 0.0 }))
+        }
+        "textArchUpPour" | "textArchDownPour" | "textCirclePour" | "textButtonPour" => {
+            let inner = std.f64.clamp(w.second ?? 0.5, 0.0, 1.0)
+            if part == 1 { (between(0.5 - inner / 2.0, 0.5 + inner / 2.0, u), if is_low { 0.6 } else { 0.4 }) } else {
+                let (start, sweep) = w.sweep(part)
+                // The upper side of the letters is outside, unless the text goes the other way around.
+                let p = on_ellipse(start + sweep * u, if is_low == (sweep < 0.0) { 1.0 } else { inner })
+                (p.x, p.y)
+            }
+        }
+        "textCurveUp" | "textCurveDown" => {
+            // Lines of the same height everywhere, which go up to the right after a dip.
+            let a = w.share(0.45977, 0.0, 0.56338)
+            let s = if w.name == "textCurveUp" { u } else { 1.0 - u }
+            let r = 1.0 - s
+            let high = a * (r * r * r + 3.0 * r * r * s * 1.171 + 3.0 * r * s * s * 1.052)
+            (u, if is_low { 1.0 - a * 1.065 + high } else { high })
+        }
+        "textCascadeUp" => {
+            let a = w.share(0.44444, 0.2857, 1.0)
+            (u, if is_low { between(1.0, a, u) } else { between((1.0 - a) / 4.0, 0.0, u) })
+        }
+        "textCascadeDown" => {
+            let a = w.share(0.44444, 0.2857, 1.0)
+            (u, if is_low { between(a, 1.0, u) } else { between(0.0, (1.0 - a) / 4.0, u) })
+        }
+        "textWave1" | "textWave2" | "textDoubleWave1" | "textWave4" => {
+            let is_double = w.name == "textDoubleWave1" || w.name == "textWave4"
+            let a = if is_double { w.share(0.0625, 0.0, 0.125) } else { w.share(0.125, 0.0, 0.2) }
+            let t = if is_double { std.f64.rem_euclid(std.f64.clamp(u, 0.0, 0.99999) * 2.0, 1.0) } else { u }
+            let wave = a * 10.0 * t * (1.0 - t) * (1.0 - 2.0 * t)
+            let down = if w.name == "textWave1" || w.name == "textDoubleWave1" { a - wave } else { a + wave }
+            // The second handle moves the lower side to the right and the upper one to the left.
+            let slant = std.f64.clamp(w.second ?? 0.0, -0.1, 0.1)
+            let (left, right) = (std.f64.max(0.0 - slant * 2.0, 0.0), 1.0 - std.f64.max(slant * 2.0, 0.0))
+            if is_low { (between(1.0 - right, 1.0 - left, u), 1.0 - 2.0 * a + down) } else { (between(left, right, u), down) }
+        }
+        "textInflate" => {
+            let a = w.share(0.1875, 0.0, 0.2)
+            (u, if is_low { 1.0 - a + swell(u, a) } else { a - swell(u, a) })
+        }
+        "textDeflate" => {
+            let a = w.share(0.1875, 0.0, 0.375)
+            (u, if is_low { 1.0 - swell(u, a) } else { swell(u, a) })
+        }
+        "textInflateBottom" => {
+            let a = w.share(0.8125, 0.6, 1.0)
+            (u, if is_low { a + swell(u, 1.0 - a) } else { 0.0 })
+        }
+        "textDeflateBottom" => (u, if is_low { 1.0 - swell(u, 1.0 - w.share(0.5, 0.0625, 1.0)) } else { 0.0 })
+        "textInflateTop" => {
+            let a = w.share(0.1875, 0.0, 0.5)
+            (u, if is_low { 1.0 } else { a - swell(u, a) })
+        }
+        "textDeflateTop" => (u, if is_low { 1.0 } else { swell(u, w.share(0.5, 0.0, 0.9375)) })
+        "textDeflateInflate" => {
+            let a = w.share(0.35, 0.05, 0.95)
+            let y: f64 = if part == 0 { if is_low { 0.45 + swell(u, a - 0.5) } else { 0.0 } } else if is_low { 1.0 } else { 0.55 + swell(u, a - 0.5) }
+            (u, y)
+        }
+        "textDeflateInflateDeflate" => {
+            let a = w.share(0.25, 0.03, 0.47)
+            let y: f64 = match part {
+                0 => if is_low { 0.3 + swell(u, a - 0.33) } else { 0.0 }
+                1 => if is_low { 0.63 - swell(u, a - 0.34) } else { 0.36 + swell(u, a - 0.33) }
+                _ => if is_low { 1.0 } else { 0.69 - swell(u, a - 0.34) }
+            }
+            (u, y)
+        }
+        "textFadeRight" => {
+            let down = w.share(0.33333, 0.0, 0.49999) * u
+            (u, if is_low { 1.0 - down } else { down })
+        }
+        "textFadeLeft" => {
+            let down = w.share(0.33333, 0.0, 0.49999) * (1.0 - u)
+            (u, if is_low { 1.0 - down } else { down })
+        }
+        "textFadeUp" | "textFadeDown" => {
+            let a = if is_low == (w.name == "textFadeDown") { w.share(0.33333, 0.0, 0.49999) } else { 0.0 }
+            (between(a, 1.0 - a, u), if is_low { 1.0 } else { 0.0 })
+        }
+        "textSlantUp" => {
+            let a = w.share(0.55556, 0.0, 0.99)
+            (u, if is_low { between(1.0, 1.0 - a, u) } else { between(a, 0.0, u) })
+        }
+        "textSlantDown" => {
+            let a = w.share(0.44444, 0.28569, 1.0)
+            (u, if is_low { between(a, 1.0, u) } else { between(0.0, 1.0 - a, u) })
+        }
+        "textCanUp" => {
+            let a = 1.0 - w.share(0.85714, 0.66667, 1.0)
+            (u, (if is_low { 1.0 } else { a }) - a * bow(u))
+        }
+        "textCanDown" => {
+            let a = w.share(0.14286, 0.0, 0.33333)
+            (u, (if is_low { 1.0 - a } else { 0.0 }) + a * bow(u))
+        }
+        _ => {
+            // Straight, or leaning when the handle isn't in the middle.
+            let lean = w.share(0.5, 0.3, 0.7) - 0.5
+            let (left, right): (f64, f64) = if (lean > 0.0) == is_low { (lean.abs() * 2.0, 1.0) } else { (0.0, 1.0 - lean.abs() * 2.0) }
+            (between(left, right, u), if is_low { 1.0 } else { 0.0 })
+        }
+    }
+    drawing.Point.at(x, y)
+}
+
+/// The way that letters go along, in points of the area.
+struct Arc { points: Vec<drawing.Point>, lengths: Vec<f64>, is_down: bool }
+
+fn Warp.arc(w: Warp, part: u64, area: drawing.Rect) -> Arc {
+    let out = Arc { points: [], lengths: [], is_down: false }
+    let count = if w.parts() == 3 && part == 1 { 1 } else { ARC_STEPS }
+    let (start, sweep) = w.sweep(part)
+    out.is_down = count > 1 && sweep < 0.0
+    let length: f64 = 0.0
+    for i in 0..=count {
+        let u = i.to_f64() / count.to_f64()
+        let p = if count == 1 { drawing.Point.at(u, 0.5) } else { on_ellipse(start + sweep * u, 1.0) }
+        let point = drawing.Point.at(area.x + p.x * area.w, area.y + p.y * area.h)
+        if i > 0 { length += distance(out.points[i - 1], point) }
+        out.points.push(point)
+        out.lengths.push(length)
+    }
+    out
+}
+
+fn distance(a: drawing.Point, b: drawing.Point) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+fn Arc.length(a: Arc) -> f64 { a.lengths[a.lengths.len() - 1] }
+
+/// The point after a length, and `down` to the inner side of the text. Before the start and after the end it goes straight on.
+fn Arc.at(a: Arc, along: f64, down: f64) -> drawing.Point {
+    let (low, high): (u64, u64) = (0, a.lengths.len() - 1)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if a.lengths[middle] <= along { low = middle } else { high = middle }
+    }
+    let (from, to) = (a.points[low], a.points[high])
+    let step = a.lengths[high] - a.lengths[low]
+    if !(step > 0.0) { return from }
+    let share = (along - a.lengths[low]) / step
+    let (dx, dy) = ((to.x - from.x) / step, (to.y - from.y) / step)
+    drawing.Point.at(between(from.x, to.x, share) - dy * down, between(from.y, to.y, share) + dx * down)
+}
+
+/// A line of text that gets bent: where it is, and in which part of the form.
+@derive(Copy)
+struct BentLine { top: f64, bottom: f64, part: u64 }
+
+/// Something that is bent: an outline, or a step that keeps its form and only goes to its place.
+struct BentPiece {
+    line: u64
+    path: drawing.Path
+    fill: Option<drawing.Fill> = .None
+    even_odd: bool = false
+    stroke: Option<drawing.Stroke> = .None
+    /// Whether it's the outline of letters.
+    is_letters: bool = false
+    /// With the place that is put where it belongs.
+    whole: Option<(drawing.Op, drawing.Point)> = .None
+}
+
+/// Which part of the text goes where. `ink` has the edges of the letters in each part of the form.
+struct Bend {
+    warp: Warp
+    area: drawing.Rect
+    lines: Vec<BentLine>
+    ink: [drawing.Rect; 3]
+    arcs: Vec<Arc> = []
+    /// How large the letters are along an arc, how much more room they take there, and where the text begins, as a share of the
+    /// room that is left.
+    size: f64 = 1.0
+    spread: f64 = 1.0
+    start: f64 = 0.5
+}
+
+fn Bend.at(b: Bend, p: drawing.Point, line: u64) -> drawing.Point {
+    let part = b.lines[line].part
+    let ink = b.ink[part]
+    if part < b.arcs.len() {
+        let arc: view Arc = b.arcs[part]
+        let left = (arc.length() - ink.w * b.spread) * b.start
+        // The inner side of the letters is on the arc.
+        let zero = if arc.is_down { ink.y } else if b.warp.parts() == 3 && part == 1 { ink.y + ink.h / 2.0 } else { ink.y + ink.h }
+        let down = (p.y - zero) * b.size
+        return arc.at(left + (p.x - ink.x) * b.spread, down)
+    }
+    let (u, v) = ((p.x - ink.x) / ink.w, (p.y - ink.y) / ink.h)
+    let (top, low) = (b.warp.edge(u, part, false), b.warp.edge(u, part, true))
+    drawing.Point.at(b.area.x + between(top.x, low.x, v) * b.area.w, b.area.y + between(top.y, low.y, v) * b.area.h)
+}
+
+/// How a small thing at a point is moved, turned and stretched.
+fn Bend.near(b: Bend, p: drawing.Point, line: u64) -> drawing.Transform {
+    let step = 0.5
+    let (at, left, right) = (b.at(p, line), b.at(drawing.Point.at(p.x - step, p.y), line), b.at(drawing.Point.at(p.x + step, p.y), line))
+    let (ax, ay) = (right.x - left.x, right.y - left.y)
+    let (dx, dy) = (0.0 - ay, ax)
+    if b.arcs.is_empty() {
+        let (above, below) = (b.at(drawing.Point.at(p.x, p.y - step), line), b.at(drawing.Point.at(p.x, p.y + step), line))
+        dx = below.x - above.x
+        dy = below.y - above.y
+    } else {
+        // Letters aren't stretched along an arc.
+        let long = std.f64.sqrt(ax * ax + ay * ay)
+        let by = if long > 0.0 { b.size / long } else { 0.0 }
+        ax *= by
+        ay *= by
+        dx = 0.0 - ay
+        dy = ax
+    }
+    drawing.Transform { sx: ax, ky: ay, kx: dx, sy: dy, tx: at.x - ax * p.x - dx * p.y, ty: at.y - ay * p.x - dy * p.y }
+}
+
+/// The line that something at this height belongs to.
+fn Bend.line_at(b: Bend, y: f64) -> u64 {
+    let out: u64 = 0
+    for i in 1..b.lines.len() { if b.lines[i].top <= y { out = i } }
+    out
+}
+
+/// Splits lines and curves, so that they can follow the form.
+fn Bend.path(b: Bend, path: drawing.Path, line: u64, step: f64) -> drawing.Path {
+    let out = drawing.Path {}
+    let (start, last) = (drawing.Point {}, drawing.Point {})
+    for segment in path.segments {
+        match segment {
+            .Move(p) => {
+                start = p
+                last = p
+                out.segments.push(.Move(b.at(p, line)))
+            }
+            .Line(p) => {
+                b.line_to(mut out, last, p, line, step)
+                last = p
+            }
+            .Quad(c, p) => {
+                b.curve_to(mut out, last, middle(last, c, 2.0 / 3.0), middle(p, c, 2.0 / 3.0), p, line)
+                last = p
+            }
+            .Cubic(c, d, p) => {
+                b.curve_to(mut out, last, c, d, p, line)
+                last = p
+            }
+            .Close => {
+                if distance(last, start) > 0.001 { b.line_to(mut out, last, start, line, step) }
+                last = start
+                out.close()
+            }
+        }
+    }
+    out
+}
+
+fn middle(a: drawing.Point, b: drawing.Point, share: f64) -> drawing.Point { drawing.Point.at(between(a.x, b.x, share), between(a.y, b.y, share)) }
+
+fn Bend.line_to(b: Bend, mut out: drawing.Path, from: drawing.Point, to: drawing.Point, line: u64, step: f64) {
+    let count = std.f64.clamp(std.f64.ceil(distance(from, to) / step), 1.0, 60.0).to_u64()
+    for i in 1..=count { out.segments.push(.Line(b.at(middle(from, to, i.to_f64() / count.to_f64()), line))) }
+}
+
+/// Bends the points of both halves of a curve.
+fn Bend.curve_to(b: Bend, mut out: drawing.Path, from: drawing.Point, first: drawing.Point, second: drawing.Point, to: drawing.Point, line: u64) {
+    let (a, m, z) = (middle(from, first, 0.5), middle(first, second, 0.5), middle(second, to, 0.5))
+    let (l, r) = (middle(a, m, 0.5), middle(m, z, 0.5))
+    let half = middle(l, r, 0.5)
+    out.segments.push(.Cubic(b.at(a, line), b.at(l, line), b.at(half, line)))
+    out.segments.push(.Cubic(b.at(r, line), b.at(z, line), b.at(to, line)))
+}
+
+/// Takes the steps of laid out text apart. Letters become outlines, unless they only go to another place.
+fn Bend.collect(b: Bend, mut out: Vec<BentPiece>, book: drawing_fonts.FontBook, ops: Vec<drawing.Op>, t: drawing.Transform) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                let face: view drawing_fonts.Face = book.get(run.face)
+                let by = run.size / book.units_per_em(run.face)
+                let lean = if face.fake_italic { LEAN } else { 0.0 }
+                let line = b.line_at(t.apply(drawing.Point.at(run.x, run.y)).y)
+                let own = BentPiece { line, path: drawing.Path {}, fill: .Some(.Solid(run.color)), is_letters: true }
+                if face.fake_bold { own.stroke = .Some(drawing.Stroke { color: run.color, width: run.size / 32.0 }) }
+                for i in 0..run.glyphs.len() {
+                    let g = run.glyphs[i]
+                    let (x, y) = (run.x + g.x, run.y + g.y)
+                    let outline = book.outline(run.face, g.id)
+                    if outline is .Some(shape) {
+                        let place = drawing.Transform { sx: by * face.x_scale, ky: 0.0, kx: lean * by, sy: 0.0 - by, tx: x, ty: y }.then(t)
+                        for s in shape.transformed(place).segments { own.path.segments.push(s) }
+                    }
+                    // Letters along an arc stay letters, and pictures of letters have no outline.
+                    if !b.arcs.is_empty() || (outline.is_none() && book.font(run.face).has_pictures()) {
+                        let end = if i + 1 < run.glyphs.len() { run.glyphs[i + 1].text } else { run.text.len() }
+                        let text = if g.text <= end && end <= run.text.len() && run.text.is_char_boundary(g.text) && run.text.is_char_boundary(end) { "${run.text[g.text..end]}" } else { "" }
+                        let one = drawing.GlyphRun { x, y, width: g.advance, glyphs: [drawing.Glyph { x: 0.0, y: 0.0, text: 0, ..g }], text, ..run.clone() }
+                        let whole: drawing.Op = .Glyphs(one)
+                        if t != drawing.Transform.identity() { whole = .Group(drawing.GroupOp { transform: t, ops: [whole] }) }
+                        out.push(BentPiece { line, path: drawing.Path {}, whole: .Some((whole, t.apply(drawing.Point.at(x + g.advance / 2.0, y)))) })
+                    }
+                }
+                out.push(own)
+            }
+            .Path(p) => {
+                let path = p.path.transformed(t)
+                let area = drawing_raster.op_area(.Path(drawing.PathOp { path: path.clone(), fill: .Some(.Solid(drawing.BLACK)) })) ?? drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+                out.push(BentPiece { line: b.line_at(area.y + area.h / 2.0), path, fill: p.fill.clone(), even_odd: p.even_odd, stroke: p.stroke.clone() })
+            }
+            .Group(g) if g.clip.is_none() && g.opacity == 1.0 => b.collect(mut out, book, g.ops, g.transform.then(t))
+            .Link(_) => {}
+            _ => {
+                let area = drawing_raster.op_area(op) ?? drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+                let center = t.apply(drawing.Point.at(area.x + area.w / 2.0, area.y + area.h))
+                out.push(BentPiece { line: b.line_at(center.y), path: drawing.Path {}, whole: .Some((.Group(drawing.GroupOp { transform: t, ops: [op.clone()] }), center)) })
+            }
+        }
+    }
+}
+
+/// The edges of the points of a path, which is a bit more than its curves need.
+fn grow_by(mut area: Option<drawing.Rect>, path: drawing.Path) {
+    for s in path.segments {
+        match s {
+            .Move(p) | .Line(p) => grow_to(mut area, p)
+            .Quad(c, p) => {
+                // The middle of the curve, where it is the furthest from its ends.
+                grow_to(mut area, p)
+                grow_to(mut area, middle(c, p, 0.5))
+            }
+            .Cubic(c, d, p) => {
+                grow_to(mut area, p)
+                grow_to(mut area, middle(middle(c, d, 0.5), p, 0.25))
+            }
+            .Close => {}
+        }
+    }
+}
+
+fn grow_to(mut area: Option<drawing.Rect>, p: drawing.Point) {
+    let old = area ?? drawing.Rect.new(p.x, p.y, 0.0, 0.0)
+    let (left, top) = (std.f64.min(old.x, p.x), std.f64.min(old.y, p.y))
+    area = .Some(drawing.Rect.new(left, top, std.f64.max(old.x + old.w, p.x) - left, std.f64.max(old.y + old.h, p.y) - top))
+}
+
+/// Into which part of a form a line goes.
+fn part_of_line(line: u64, lines: u64, parts: u64) -> u64 { if lines <= parts { line } else { line * parts / lines } }
+
+/// How many letters steps have.
+fn letters_in(ops: Vec<drawing.Op>) -> u64 {
+    let out: u64 = 0
+    for op in ops {
+        match op {
+            .Glyphs(run) => out += run.glyphs.len()
+            .Group(g) => out += letters_in(g.ops)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Bends laid out text into a form that fills an area. `strips` are the tops and bottoms of its lines, and `start` is where a line
+/// begins that has more room than it needs, from 0 to 1. `is_fitted` makes the text as long as an arc is. Gives how it did that.
+fn bend(
+    mut ops: Vec<drawing.Op>, book: drawing_fonts.FontBook, move warp: Warp, area: drawing.Rect, strips: Vec<(f64, f64)>, start: f64, is_fitted: bool,
+) -> Option<Bend> {
+    if strips.is_empty() || !(area.w > 0.0 && area.h > 0.0) || letters_in(ops) > MAX_BENT { return .None }
+    let nothing = drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let b = Bend { warp, area, lines: [], ink: [nothing, nothing, nothing], start }
+    let parts = b.warp.parts()
+    for i in 0..strips.len() { b.lines.push(BentLine { top: strips[i].0, bottom: strips[i].1, part: part_of_line(i, strips.len(), parts) }) }
+    if b.warp.is_along() { b.make_arcs(0.0) }
+    let pieces: Vec<BentPiece> = []
+    b.collect(mut pieces, book, ops, drawing.Transform {})
+    let inks: [Option<drawing.Rect>; 3] = [.None, .None, .None]
+    for piece in pieces {
+        let part = b.lines[piece.line].part
+        let own = inks[part]
+        grow_by(mut own, piece.path)
+        inks[part] = own
+    }
+    // All parts are as wide, so that lines stay below each other as they are meant to.
+    let (left, right): (f64, f64) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for ink in inks {
+        if ink is .Some(r) {
+            left = std.f64.min(left, r.x)
+            right = std.f64.max(right, r.x + r.w)
+        }
+    }
+    if !(right - left > 0.01 && right - left < 1.0e7) { return .None }
+    for i in 0..3 {
+        let own = inks[i] ?? drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // A dash alone would get as high as the form.
+        b.ink[i] = drawing.Rect.new(left, own.y, right - left, std.f64.max(own.h, 0.01))
+    }
+    if !b.arcs.is_empty() {
+        // The arc is inside of the letters, whose size depends on how long the arc is.
+        for _ in 0..4 {
+            let inside = b.fit_arcs(is_fitted)
+            b.make_arcs(inside)
+        }
+        let _ = b.fit_arcs(is_fitted)
+    }
+    let text = std.mem.take(mut ops)
+    if b.warp.is_even() {
+        let line: u64 = 0
+        let ink = b.ink[0]
+        ops.push(.Group(drawing.GroupOp { transform: b.near(drawing.Point.at(ink.x + ink.w / 2.0, ink.y + ink.h / 2.0), line), ops: text }))
+        return .Some(b)
+    }
+    for piece in pieces {
+        if piece.whole is .Some((op, at)) {
+            ops.push(.Group(drawing.GroupOp { transform: b.near(at, piece.line), ops: [op.clone()] }))
+            continue
+        }
+        // The outlines are only there to measure letters that stay letters.
+        if piece.path.is_empty() || (!b.arcs.is_empty() && piece.is_letters) { continue }
+        let line = b.lines[piece.line]
+        let made = drawing.PathOp { path: b.path(piece.path, piece.line, std.f64.max((line.bottom - line.top) / 12.0, 0.5)), fill: piece.fill.clone(), even_odd: piece.even_odd }
+        if piece.stroke is .Some(stroke) {
+            let ink = b.ink[line.part]
+            let by = b.near(drawing.Point.at(ink.x + ink.w / 2.0, (line.top + line.bottom) / 2.0), piece.line)
+            made.stroke = .Some(drawing.Stroke { width: stroke.width * std.f64.sqrt(by.kx * by.kx + by.sy * by.sy), ..stroke.clone() })
+        }
+        ops.push(.Path(made))
+    }
+    .Some(b)
+}
+
+/// Makes the arcs this far inside the edge of the form.
+fn Bend.make_arcs(mut b: Bend, inside: f64) {
+    let room = std.f64.min(inside, std.f64.min(b.area.w, b.area.h) * 0.4)
+    let area = drawing.Rect.new(b.area.x + room, b.area.y + room, b.area.w - room * 2.0, b.area.h - room * 2.0)
+    b.arcs.clear()
+    for part in 0..b.warp.parts() { b.arcs.push(b.warp.arc(part, area)) }
+}
+
+/// Sets the size of the letters for the arcs, and gives how high the text is with it.
+fn Bend.fit_arcs(mut b: Bend, is_fitted: bool) -> f64 {
+    let short = b.arcs[0].length()
+    for arc in b.arcs { short = std.f64.min(short, arc.length()) }
+    let highest = std.f64.max(std.f64.max(b.ink[0].h, b.ink[1].h), b.ink[2].h)
+    let by = short / b.ink[0].w
+    b.spread = if is_fitted { by } else { std.f64.min(by, 1.0) }
+    b.size = if is_fitted { std.f64.min(by, b.area.h * 0.4 / highest) } else { b.spread }
+    highest * b.size
+}
+
+/// Draws the text of a shape in its form. False when it has to be drawn as usual.
+fn Painter.bent_text(
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, shape: doc_files.Shape, move warp: Warp, area: drawing.Rect, context: Context,
+) -> bool {
+    for block in shape.text { if block.para().is_none() { return false } }
+    let (_, most) = paras_fit(mut fonts, mut c.told, env, shape.text)
+    let size = measure_blocks(mut fonts, mut c.told, env, shape.text, most, context, 0)
+    let strips: Vec<(f64, f64)> = [(s.end - s.height, s.end) for s in size.strips]
+    let start: f64 = 0.0
+    if shape.text[0].para() is .Some(p) {
+        start = match align_of(p.props.justify ?? .Start, p.props.bidi == .Some(true)) { .Center => 0.5, .Right => 1.0, _ => 0.0 }
+    }
+    let (lines, boxes, outer) = (c.lines.len(), c.boxes.len(), c.frame)
+    let room = drawing.Rect { x: 0.0, y: 0.0, w: most, h: size.height }
+    let changed = std.mem.take(mut c.changed)
+    c.frame = Frame { page: room, text: room }
+    let around = std.mem.take(mut c.ops)
+    c.blocks(mut fonts, env, shape.text, size, Spot.at(0), Spot.at(size.strips.len()), 0.0, 0.0, most, context)
+    c.frame = outer
+    if !c.changed.is_empty() { changed.push((area.y, area.y + area.h)) }
+    c.changed = move changed
+    let made = bend(mut c.ops, fonts.book(), move warp, area, strips, start, false)
+    let text = std.mem.replace(mut c.ops, move around)
+    let .Some(b) = made else {
+        c.lines.truncate(lines)
+        c.boxes.truncate(boxes)
+        return false
+    }
+    for op in move text { c.ops.push(move op) }
+    for i in lines..c.lines.len() { c.lines[i].bend_by(b) }
+    for i in boxes..c.boxes.len() { c.boxes[i].rect = b.rect(c.boxes[i].rect) }
+    true
+}
+
+/// The room that an area takes when it's bent.
+fn Bend.rect(b: Bend, r: drawing.Rect) -> drawing.Rect {
+    let line = b.line_at(r.y + r.h / 2.0)
+    let out: Option<drawing.Rect> = .None
+    for i in 0..9 {
+        let x = r.x + r.w * i.to_f64() / 8.0
+        grow_to(mut out, b.at(drawing.Point.at(x, r.y), line))
+        grow_to(mut out, b.at(drawing.Point.at(x, r.y + r.h), line))
+    }
+    out ?? r
+}
+
+/// Says where a line is on the page. A caret stands where its letter begins.
+fn TextLine.bend_by(mut l: TextLine, b: Bend) {
+    let line = b.line_at(l.rect.y + l.rect.h / 2.0)
+    for caret in mut l.carets { caret.x = b.at(drawing.Point.at(caret.x, l.baseline), line).x }
+    l.baseline = b.at(drawing.Point.at(l.rect.x + l.rect.w / 2.0, l.baseline), line).y
+    l.rect = b.rect(l.rect)
+}

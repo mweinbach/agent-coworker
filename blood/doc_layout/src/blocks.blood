@@ -93,7 +93,9 @@ fn floats_of(env: Env, p: doc_files.Para, context: Context, width: f64, y: f64, 
     let own = drawing.Rect { x: 0.0, y: 0.0, w: width, h: 0.0 }
     let end: f64 = 0.0
     for object in p.objects {
-        let .Some(anchor) = object.anchor else { continue }
+        let .Some(raw) = object.anchor else { continue }
+        if context.is_in_cell && env.leaves_cell(object) { continue }
+        let anchor = facing_of(env.x, object, raw, context.number()).anchor
         if anchor.vertical.from != .Paragraph {
             // How high the cell is isn't known yet.
             if !context.is_in_cell || anchor.vertical.at == .Center || anchor.vertical.at == .End || anchor.vertical.from == .BottomMargin { continue }
@@ -138,7 +140,7 @@ fn measure_blocks_from(
             let size = if start == 0 && has_float_near(floats, column, y + edges.top, 1.0e9) {
                 measure_beside(mut fonts, mut told, env, p, column, floats, y + edges.top, context)
             } else { measure_para_from(mut fonts, env, p, width, context, start) }
-            told.work += p.text.len() + 50
+            told.work += p.text.len() + 50 + work_of_equations(p)
             let count = size.lines.len()
             let before = if start > 0 { 1 } else { 0 }
             for k in 0..count {

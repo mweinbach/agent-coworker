@@ -400,6 +400,12 @@ pub struct RunProps {
     pub strike: Option<bool> = .None
     pub hidden: Option<bool> = .None
     pub underline: Option<bool> = .None
+    /// How the line under the text looks, for text that has one.
+    pub underline_look: Option<Underline> = .None
+    /// Whether text that is struck out has two lines through it.
+    pub double_strike: Option<bool> = .None
+    /// Around the text.
+    pub border: Option<Border> = .None
     /// None in the [[Ink]] is the automatic color.
     pub color: Option<Ink> = .None
     pub highlight: Option<Ink> = .None
@@ -440,6 +446,30 @@ fn highlight_color(name: str) -> Option<drawing.Color> {
     .None
 }
 
+@derive(Copy, Eq, Show)
+pub enum UnderlineKind { Single, Words, Double, Dotted, Dashed, LongDashed, DotDashed, DotDotDashed, Wavy, DoubleWavy }
+
+/// The line under text. Without a color it has that of the text.
+@derive(Copy, Eq, Show)
+pub struct Underline { pub kind: UnderlineKind, pub is_thick: bool, pub color: Option<drawing.Color> }
+
+fn Underline.read(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> Underline {
+    let name = x.attr(node, "val") ?? ""
+    let kind: UnderlineKind = match name {
+        "words" => .Words
+        "double" => .Double
+        "dotted" | "dottedHeavy" => .Dotted
+        "dash" | "dashedHeavy" => .Dashed
+        "dashLong" | "dashLongHeavy" => .LongDashed
+        "dotDash" | "dashDotHeavy" => .DotDashed
+        "dotDotDash" | "dashDotDotHeavy" => .DotDotDashed
+        "wave" | "wavyHeavy" => .Wavy
+        "wavyDouble" => .DoubleWavy
+        _ => .Single
+    }
+    Underline { kind, is_thick: name == "thick" || name.ends_with("Heavy"), color: theme.color(x, node, "color", "themeColor") }
+}
+
 /// Reads a `w:rPr`.
 pub fn RunProps.read(x: office_files.Xml, rpr: office_files.NodeId, theme: Theme) -> RunProps {
     let p = RunProps {}
@@ -463,7 +493,11 @@ pub fn RunProps.read(x: office_files.Xml, rpr: office_files.NodeId, theme: Theme
             "strike" => keep(mut p.strike, .Some(is_on(x.attr(node, "val"))))
             "dstrike" => keep(mut double_strike, .Some(is_on(x.attr(node, "val"))))
             "vanish" => keep(mut p.hidden, .Some(is_on(x.attr(node, "val"))))
-            "u" => keep(mut p.underline, .Some((x.attr(node, "val") ?? "none") != "none"))
+            "u" => if p.underline.is_none() {
+                p.underline = .Some((x.attr(node, "val") ?? "none") != "none")
+                p.underline_look = .Some(Underline.read(x, node, theme))
+            }
+            "bdr" => if p.border.is_none() { p.border = .Some(Border.read(x, node, theme)) }
             "color" => keep(mut p.color, .Some(Ink.of(theme.color(x, node, "val", "themeColor"))))
             "highlight" => if p.highlight.is_none() {
                 if x.attr(node, "val") is .Some(name) { p.highlight = .Some(Ink.of(highlight_color(name))) }
@@ -484,6 +518,7 @@ pub fn RunProps.read(x: office_files.Xml, rpr: office_files.NodeId, theme: Theme
         }
     }
     keep(mut p.strike, double_strike)
+    p.double_strike = double_strike
     p
 }
 
@@ -518,6 +553,9 @@ pub fn RunProps.fill_from(mut p: RunProps, under: RunProps) {
     keep(mut p.strike, under.strike)
     keep(mut p.hidden, under.hidden)
     keep(mut p.underline, under.underline)
+    keep(mut p.underline_look, under.underline_look)
+    keep(mut p.double_strike, under.double_strike)
+    keep(mut p.border, under.border)
     keep(mut p.color, under.color)
     keep(mut p.highlight, under.highlight)
     keep(mut p.fill, under.fill)

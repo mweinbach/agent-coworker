@@ -20,6 +20,7 @@ enum TextSide {
 }
 
 /// How text goes around a picture.
+@derive(Eq)
 struct Around {
     wrap: doc_files.Wrap
     side: TextSide = .Both

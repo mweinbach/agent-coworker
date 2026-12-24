@@ -89,6 +89,9 @@ pub fn Pages.update(
     let now = docx.package.version()
     let changed: Option<Vec<str>> = match p.seen { .Some(v) => docx.package.changed_parts(v), .None => .None }
     let is_restyled = p.seen.is_none() || p.formats_version != docx.formats_version || p.options.show_changes != options.show_changes
+    let has_other_fonts = match changed { .Some(names) => p.own_fonts.is_touched(docx, names), .None => true }
+    if has_other_fonts { if p.own_fonts.read(docx) { is_restyled = true } }
+    p.hold_fonts(mut fonts, docx)
     p.options = options
     if is_restyled {
         // Nothing that was laid out is of any use.
@@ -510,8 +513,10 @@ fn Pages.update_endnotes(mut p: Pages, s: Source) {
     }
     if is_same { return }
     for after in places {
-        let from = if after < p.section_ends.len() { p.section_ends[after] + 1 } else { here }
-        p.dirty.push(Dirty { from, end: from + 1, is_seen: false })
+        // The columns of a section can be as high as they are because of its notes.
+        p.dirty.push(if after < p.section_ends.len() { Dirty { from: p.section_ends[after], end: p.section_ends[after] + 2, is_seen: false } } else {
+            Dirty { from: here, end: here + 1, is_seen: false }
+        })
     }
 }
 
@@ -521,11 +526,13 @@ fn Pages.update_bands(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source
     let has_new_marks = std.mem.replace(mut p.has_new_marks, false)
     for i in 0..p.bands.len() {
         let is_same = match changed { .Some(names) => !names.contains(p.bands[i].part), .None => false }
-        if is_same && !(has_new_marks && p.bands[i].has_uses) { continue }
+        let has_same_texts = p.bands[i].refs.is_empty() || longest_texts(s, p.bands[i].refs) == p.bands[i].texts
+        if is_same && has_same_texts && !(has_new_marks && p.bands[i].has_uses) { continue }
         p.epoch += 1
         let part = p.bands[i].part.clone()
         let old = std.mem.replace(mut p.bands[i], Band.read(s, p.styles, part))
-        for h in old.heights { if p.measure_band(mut fonts, s, i, h.0) != h.1 { out = true } }
+        for h in old.heights { p.measure_band(mut fonts, s, i, h.0) }
+        if p.bands[i].heights != old.heights || p.bands[i].plain != old.plain || p.bands[i].floats != old.floats { out = true }
     }
     out
 }

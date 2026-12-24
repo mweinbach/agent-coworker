@@ -31,7 +31,11 @@ struct EndNote {
 struct Source { docx: view doc_files.Docx, content: view doc_files.Content }
 
 @derive(Copy, Eq, Show)
-struct Halt { is_full: bool }
+struct Halt {
+    is_full: bool
+    /// Whether [[Pages.again]] has to be made anew.
+    is_again: bool = false
+}
 
 fn entries_of(blocks: Vec<doc_files.Block>) -> Vec<Entry> {
     let out: Vec<Entry> = Vec.with_capacity(blocks.len())
@@ -43,7 +47,7 @@ fn entries_of(blocks: Vec<doc_files.Block>) -> Vec<Entry> {
 ///
 /// Without the grid of a section, which only counts for the heights of lines. See [[Pages.pitch_at]].
 fn Pages.env(p: Pages, s: Source, note: u64) -> Env {
-    Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.tree_of(note)], tree: p.tree_of(note), styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+    Env { formats: s.docx.formats, marks: p.marks, x: s.docx.package.trees[p.tree_of(note)], tree: p.tree_of(note), styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
 }
 
 /// The grid that a block is on.
@@ -112,7 +116,7 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
     // Not the block itself, as that would copy it, which is slow for a large table.
     let blocks = s.blocks(at.note, id)
     let tree = p.tree_of(at.note)
-    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[tree], tree: tree, styles: p.styles, pitch, is_marked_up: p.options.show_changes }
+    let env = Env { formats: s.docx.formats, marks: p.marks, x: s.docx.package.trees[tree], tree: tree, styles: p.styles, pitch, is_marked_up: p.options.show_changes }
     let told = std.mem.take(mut p.told)
     let said = told.take()
     let e = Entry { stamp: 0 }
@@ -125,7 +129,7 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
     }
     if blocks[at.block].para() is .Some(para) {
         e.para = fonts.with_reader() { mut r => measure_para(mut r, env, para, width, context) }
-        told.work += para.text.len() + 100
+        told.work += para.text.len() + 100 + work_of_equations(para)
         e.is_known = true
     } else if blocks[at.block].table() is .Some(t) {
         if e.before.is_empty() { e.before.push(TableSize {}) }
@@ -176,12 +180,18 @@ struct Band {
     has_uses: bool
     /// The codes of its `STYLEREF` fields.
     refs: Vec<str>
+    /// The longest text that each of them can show, for its height.
+    texts: Vec<(str, str)>
     /// Its heights for widths, with a page number that has one digit.
     heights: Vec<(f64, f64)>
+    /// The same with the texts of the file in its `STYLEREF` fields.
+    plain: Vec<(f64, f64)>
+    /// What the text of the page goes around, for the same widths.
+    floats: Vec<BandFloat>
 }
 
 fn Band.read(s: Source, styles: StyleLooks, part: str) -> Band {
-    let out = Band { part: part.clone(), tree: s.docx.main, blocks: [], frames: [], has_objects: false, has_uses: false, refs: [], heights: [] }
+    let out = Band { part: part.clone(), tree: s.docx.main, blocks: [], frames: [], has_objects: false, has_uses: false, refs: [], texts: [], heights: [], plain: [], floats: [] }
     if s.docx.tree_of(part) is .Some(tree) {
         out.tree = tree
         out.blocks = s.docx.part_blocks(tree)
@@ -189,6 +199,7 @@ fn Band.read(s: Source, styles: StyleLooks, part: str) -> Band {
     out.has_objects = have_objects(out.blocks)
     out.has_uses = has_uses(out.blocks)
     style_fields(out.blocks, mut out.refs)
+    out.texts = longest_texts(s, out.refs)
     out.frames = take_frames(s.docx.package.trees[out.tree], styles, mut out.blocks)
     out
 }
@@ -219,25 +230,37 @@ fn part_for(section: doc_files.Section, which: doc_files.Which, side: Side) -> O
 
 fn text_width(section: doc_files.Section) -> f64 { section.width - section.margins.left - section.margins.right }
 
+/// The room for a header or a footer of a section. A title in it that is as long as a page gets no more than a quarter of it.
 fn Pages.band_height(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, section: u64, which: doc_files.Which, side: Side) -> f64
     needs { drawing_fonts.FontFiles } {
     let .Some(part) = part_for(p.sections[section], which, side) else { return 0.0 }
     let place = p.band_of(s, part)
     let width = text_width(p.sections[section])
-    for h in p.bands[place].heights { if h.0 == width { return h.1 } }
-    p.measure_band(mut fonts, s, place, width)
+    let known = false
+    for h in p.bands[place].heights { known = known || h.0 == width }
+    if !known { p.measure_band(mut fonts, s, place, width) }
+    let (whole, plain): (f64, f64) = (0.0, 0.0)
+    for h in p.bands[place].heights { if h.0 == width { whole = h.1 } }
+    for h in p.bands[place].plain { if h.0 == width { plain = h.1 } }
+    std.f64.max(plain, std.f64.min(whole, p.sections[section].height / 4.0))
 }
 
-fn Pages.measure_band(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, place: u64, width: f64) -> f64 needs { drawing_fonts.FontFiles } {
-    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.bands[place].tree], tree: p.bands[place].tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+fn Pages.measure_band(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, place: u64, width: f64) needs { drawing_fonts.FontFiles } {
+    let env = Env { formats: s.docx.formats, marks: p.marks, x: s.docx.package.trees[p.bands[place].tree], tree: p.bands[place].tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
     let told = std.mem.take(mut p.told)
     let said = told.take()
-    let context = Context { page: .Some(PageText { number: 1, format: "decimal", total: 1, section: 1, section_total: 1, place: 0, lines: (0, 0), texts: [] }) }
-    let size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.bands[place].blocks, width, context, 0) }
+    let size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.bands[place].blocks, width, Context { page: .Some(PageText.any([])) }, 0) }
+    // Pictures in a header don't move the text down.
+    let plain = size.text_height()
+    let height = plain
+    if !p.bands[place].texts.is_empty() {
+        let longest = Context { page: .Some(PageText.any(p.bands[place].texts)) }
+        size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.bands[place].blocks, width, longest, 0) }
+        height = size.text_height()
+    }
     told.said = move said
     p.told = move told
-    // Pictures in a header don't move the text down.
-    let height = size.text_height()
+    p.bands[place].plain.push((width, plain))
     p.bands[place].heights.push((width, height))
-    height
+    if p.bands[place].has_objects { p.bands[place].floats.append_move(band_floats(env.x, p.bands[place].blocks, size, width)) }
 }

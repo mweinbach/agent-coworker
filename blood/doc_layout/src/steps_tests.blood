@@ -137,14 +137,14 @@ test "drawn pages are kept, but not all" {
 
 test "what can't be drawn is known after a look at all pages" {
     provide { drawing_fonts.FontFiles.Nothing } {
-        let odd = floating(200, 500, 0, 0, "wrapSquare").replace("prst=\"rect\"", "prst=\"cloud\"")
+        let odd = floating(200, 500, 0, 0, "wrapSquare").replace("prst=\"rect\"", "prst=\"blot\"")
         let o = opened("${numbered(100)}<w:p>$odd</w:p>${numbered(100)}<w:p>$odd</w:p>")?
         o.finish()
         assert o.pages.notes().is_empty()
         let steps: u64 = 1
         while !o.pages.check(mut o.fonts, o.d, o.r.content, 1) { steps += 1 }
         assert steps == 2
-        assert o.pages.notes() == ["A shape of type \"cloud\" is drawn as a rectangle."]
+        assert o.pages.notes() == ["A shape of type \"blot\" is drawn as a rectangle."]
     }
 }
 
@@ -164,7 +164,7 @@ test "pictures made of shapes, and broken ones" {
     ])?
     let placed = lay(file)?
     let ids: Vec<drawing.PictureId> = []
-    for op in placed.pages[0].page.ops { if op is .Picture(p) { ids.push(p.picture) } }
+    for op in steps_on(placed.pages[0]) { if op is .Picture(p) { ids.push(p.picture) } }
     // It is read once.
     assert ids.len() == 2 && ids[0] == ids[1]
     let .Some(stored) = placed.pictures.get_view(ids[0]) else { return }

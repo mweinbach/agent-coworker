@@ -7,6 +7,9 @@ const FIRST_BOX: u64 = 0x1_0000_0000
 /// Takes no room, and a line can end there or not.
 const MAY_END: str = "\u{200b}"
 const STAYS: str = "\u{2060}"
+const STAYS_CHAR: u32 = 0x2060
+/// The object that keeps room before a box.
+const SPACE_OBJECT: u64 = 0xffff_ffff_ffff_fffe
 
 /// Something that stands in a line of text like a word. The line gets as high and as deep as it.
 struct LineBox {
@@ -18,21 +21,23 @@ struct LineBox {
     ops: Vec<drawing.Op>
     /// Whether the line can end after it.
     may_end: bool
-    /// Whether it is the last one in its line, as in an equation with several lines.
+    /// Whether another line begins after it, as in an equation with several lines.
     ends_line: bool = false
+    /// The room before it, which a caret is not in.
+    left: f64 = 0.0
+    /// What it is a part of beside the text, see [[drawing.tagged]].
+    tags: Vec<drawing.Tag> = []
 }
 
 /// What a piece of a paragraph is drawn as when it isn't text, and the piece after the last one that this shows. None for text.
 ///
-/// This is the place for equations: for a piece of the kind `.Math`, whose node in `env.x` is the `m:oMath` or `m:oMathPara`,
-/// give the boxes of `drawing_math.set_inline`, or those of `drawing_math.set_lines` with `ends_line`. Then the lines break
-/// between them, notes, cells and pages know their heights, and a caret can be before and after them. `width` is that of the
-/// column. Without boxes the equation is its plain text.
+/// `width` is that of the column, and `s` has the text before it.
 fn line_boxes(
-    mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, piece: u64, width: f64, background: Option<drawing.Color>,
+    mut fonts: drawing_text.FontReader, env: Env, s: Shown, p: doc_files.Para, piece: u64, width: f64, background: Option<drawing.Color>, is_fitted: bool,
 ) -> Option<(Vec<LineBox>, u64)> {
     match p.pieces[piece].kind {
         .Text => ruby_box(mut fonts, env, p, piece, width, background)
+        .Math(_) | .Deleted(_) => .Some((equation_boxes(mut fonts, env, s, p, piece, width, background, is_fitted)?, piece + 1))
         _ => .None
     }
 }
@@ -45,13 +50,16 @@ fn Shown.add_boxes(mut s: Shown, move boxes: Vec<LineBox>, style: drawing_text.T
     own.highlight = .None
     own.letter_spacing = 0.0
     own.baseline_shift = 0.0
-    let count = boxes.len()
     let i: u64 = 0
     for b in move boxes {
         i += 1
         s.styles.push(own.clone())
         // All of the bytes belong to the first one.
         let start = if i == 1 { from } else { to }
+        if b.left > 0.0 {
+            s.add_object(drawing_text.InlineObject { id: SPACE_OBJECT, width: b.left, height: 0.0 }, start, start)
+            s.add(STAYS, start, start)
+        }
         s.add_object(drawing_text.InlineObject { id: FIRST_BOX + s.boxes.len(), width: b.width, height: b.baseline }, start, to)
         // An object ends at the line of the letters. A sign without a width makes the line as deep as the box.
         let depth = std.f64.max(b.height - b.baseline, 0.0)
@@ -60,7 +68,7 @@ fn Shown.add_boxes(mut s: Shown, move boxes: Vec<LineBox>, style: drawing_text.T
         deep.baseline_shift = 0.0 - depth
         s.styles.push(deep)
         s.add(if b.may_end { MAY_END } else { STAYS }, to, to)
-        if b.ends_line && i < count {
+        if b.ends_line {
             s.styles.push(own.clone())
             s.add("\n", to, to)
         }
@@ -72,7 +80,12 @@ fn Shown.add_boxes(mut s: Shown, move boxes: Vec<LineBox>, style: drawing_text.T
 /// boxes go between them, so that text that somebody copies from the pages is in its order.
 fn Shown.draw_boxes(s: Shown, objects: [drawing_text.PlacedObject], at: drawing.Point, first: u64, mut out: Vec<drawing.Op>) {
     let letters: Vec<drawing.Op> = []
-    while out.len() > first { if out.try_pop() is .Some(op) { letters.push(op) } }
+    while out.len() > first {
+        let .Some(op) = out.try_pop() else { break }
+        // The signs beside boxes are only for the layout.
+        if op is .Glyphs(g) { if g.text == MAY_END || g.text == STAYS { continue } }
+        letters.push(op)
+    }
     for o in objects {
         if o.object.id < FIRST_BOX || o.object.id - FIRST_BOX >= s.boxes.len() { continue }
         let ops = s.boxes[o.object.id - FIRST_BOX].ops.clone()
@@ -83,7 +96,7 @@ fn Shown.draw_boxes(s: Shown, objects: [drawing_text.PlacedObject], at: drawing.
             if letters[letters.len() - 1] is .Glyphs(g) { if g.x >= x { break } }
             if letters.try_pop() is .Some(op) { out.push(op) }
         }
-        out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(x, at.y + o.rect.y), ops }))
+        out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(x, at.y + o.rect.y), ops, tags: s.boxes[o.object.id - FIRST_BOX].tags.clone() }))
     }
     letters.reverse()
     out.append_move(letters)

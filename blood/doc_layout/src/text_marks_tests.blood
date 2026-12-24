@@ -1,0 +1,79 @@
+/// Lines under, through and around letters, and letters that are spread over a line.
+namespace doc_layout
+
+fn run_with(props: str, text: str) -> str { "<w:r><w:rPr>$props</w:rPr><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+/// The box around a path of straight lines.
+fn around(path: drawing.Path) -> drawing.Rect {
+    let (left, top, right, bottom) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for s in path.segments {
+        let p: drawing.Point = match s { .Move(at) | .Line(at) => at, _ => continue }
+        left = std.f64.min(left, p.x)
+        right = std.f64.max(right, p.x)
+        top = std.f64.min(top, p.y)
+        bottom = std.f64.max(bottom, p.y)
+    }
+    drawing.Rect { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// The strokes of a page, each with the box around it.
+fn strokes_on(page: PlacedPage) -> Vec<(drawing.Rect, drawing.Stroke)> {
+    let out: Vec<(drawing.Rect, drawing.Stroke)> = []
+    for op in steps_on(page) {
+        let .Path(p) = op else { continue }
+        let .Some(stroke) = p.stroke else { continue }
+        out.push((around(p.path), stroke.clone()))
+    }
+    out
+}
+
+fn text_line(runs: str) -> PlacedPage fails { doc_files.Error, office_files.Error } { lay_body("<w:p>$runs</w:p><w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone() }
+
+test "every kind of underline is drawn as such" {
+    let plain = strokes_on(text_line(run_with("<w:u w:val=\"single\"/>", "words here"))?)
+    assert plain.len() == 1 && plain[0].1.dash == []
+    let (own, width) = (plain[0].0, plain[0].1.width)
+    for (kind, count, times, dashes) in [
+        ("double", 2u64, 0.8f64, 0u64), ("thick", 1, 2.0, 0), ("dotted", 1, 1.0, 2), ("dottedHeavy", 1, 2.0, 2), ("dash", 1, 1.0, 2), ("dashLong", 1, 1.0, 2)
+        ("dotDash", 1, 1.0, 4), ("dotDotDash", 1, 1.0, 6), ("words", 2, 1.0, 0), ("wave", 1, 1.0, 0), ("wavyHeavy", 1, 2.0, 0), ("wavyDouble", 2, 0.7, 0)
+    ] {
+        let found = strokes_on(text_line(run_with("<w:u w:val=\"$kind\" w:color=\"FF0000\"/>", "words here"))?)
+        assert found.len() == count
+        for (area, stroke) in found {
+            assert is_close(stroke.width, width * times) && stroke.dash.len() == dashes && stroke.color == drawing.Color.rgb(255, 0, 0)
+            assert area.x >= own.x - 0.1 && area.x + area.w <= own.x + own.w + 0.1 && (area.y - own.y).abs() < 3.0
+            if kind != "words" { assert is_close(area.w, own.w) } else { assert area.w < own.w * 0.6 }
+            if kind.starts_with("wav") { assert area.h > 0.5 }
+        }
+    }
+    // Taken from a style, and switched off by the text.
+    assert strokes_on(text_line(run_with("<w:u w:val=\"none\" w:color=\"FF0000\"/>", "x"))?).is_empty()
+}
+
+test "text struck out twice has two lines, and text with a border has one box" {
+    let twice = strokes_on(text_line(run_with("<w:dstrike/>", "gone"))?)
+    assert twice.len() == 2 && twice[0].0.y < twice[1].0.y && is_close(twice[0].0.w, twice[1].0.w)
+    // The two kinds are switched on their own.
+    assert strokes_on(text_line(run_with("<w:strike w:val=\"0\"/><w:dstrike/>", "gone"))?).len() == 2
+    assert strokes_on(text_line(run_with("<w:strike w:val=\"0\"/><w:dstrike w:val=\"0\"/>", "there"))?).is_empty()
+    let border = "<w:bdr w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"0000FF\"/>"
+    // Two runs with the same border are in one box.
+    let box = strokes_on(text_line("${run("before ")}${run_with(border, "in a ")}${run_with("<w:b/>$border", "box")}${run(" after")}")?)
+    assert box.len() == 4
+    for (_, stroke) in box { assert stroke.color == drawing.Color.rgb(0, 0, 255) && is_close(stroke.width, 1.0) }
+    // Every line has its own.
+    let long = text_line(run_with(border, times(30, "long text ")))?
+    assert long.lines.len() > 1 && strokes_on(long).len() == long.lines.len() * 4
+}
+
+test "letters are spread over the whole line" {
+    let page = lay_body("${para_with("<w:jc w:val=\"distribute\"/>", "spread")}${para("spread")}${para_with("<w:jc w:val=\"distribute\"/>", times(40, "many words "))}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    let (wide, plain) = (page.lines[0].clone(), page.lines[1].clone())
+    assert wide.rect.w > plain.rect.w * 3.0
+    let room = wide.rect.w
+    // The same room between all letters, and none after the last one.
+    let more = (wide.rect.w - plain.rect.w) / 5.0
+    for i in 0..6u64 { assert (wide.carets[i].x - plain.carets[i].x - more * i.to_f64()).abs() < 0.1 }
+    for line in page.lines[2..page.lines.len()] { assert (line.rect.w - room).abs() < 0.1 }
+    assert page.lines.len() > 4
+}

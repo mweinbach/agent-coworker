@@ -1,0 +1,42 @@
+/// Fields with fields in their code, and page numbers in tables.
+namespace doc_layout
+
+fn mark_of(kind: str) -> str { "<w:r><w:fldChar w:fldCharType=\"$kind\"/></w:r>" }
+
+/// A field whose code is this content, such as other fields.
+fn field_with(code: str, shown: str) -> str { "${mark_of("begin")}$code${mark_of("separate")}${run(shown)}${mark_of("end")}" }
+
+fn code_of(text: str) -> str { "<w:r><w:instrText xml:space=\"preserve\">$text</w:instrText></w:r>" }
+
+fn page_field(code: str) -> str { field_with(code_of(" $code "), "9") }
+
+test "a page number can be calculated with, and decide what is shown" {
+    let less = field_with("${code_of("= ")}${page_field("PAGE")}${code_of(" - 1 ")}", "old")
+    let last = field_with("${code_of("IF ")}${page_field("PAGE")}${code_of(" = ")}${page_field("NUMPAGES")}${code_of(" &quot;the end&quot; &quot;more on ")}${field_with("${code_of("=")}${page_field("PAGE")}${code_of("+1")}", "old")}${code_of("&quot;")}", "old")
+    let body = "<w:p>$less${run(" | ")}$last</w:p>$NEW_PAGE${para("second")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("header", "<w:p>$less${run(" ; ")}$last</w:p>")])?)?
+    assert placed.pages.len() == 2
+    assert squeezed(placed.pages[0]).contains("0 ; more on 2") && squeezed(placed.pages[0]).contains("0 | more on 2")
+    assert squeezed(placed.pages[1]).contains("1 ; the end")
+    assert !squeezed(placed.pages[0]).contains("old") && !squeezed(placed.pages[1]).contains("old")
+}
+
+test "formulas that don't depend on the page stay as they are" {
+    let sum = field_with(code_of("=SUM(ABOVE)"), "42")
+    let wrong = field_with("${code_of("= ")}${page_field("PAGE")}${code_of(" / 0")}", "17")
+    let page = lay_body("<w:p>$sum${run(" ")}$wrong</w:p><w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    assert squeezed(page).contains("42 17")
+    for (code, result) in [
+        ("= 2 * (3 + 4) - 6 / 3", "12"), ("=-(2)", "-2"), ("= 7 / 2", "3.5"), ("= 7 \\# 000", "007"), ("= 4 \\* roman", "iv"), ("IF 2 < 10 a b", "a"), ("IF x = y a", "")
+        ("= 1 +", "none"), ("= )", "none"), ("IF 1 1", "none"), ("= 1 2", "none")
+    ] { assert (worked_out(code) ?? "none") == result }
+    assert worked_out("= ${times(5000, "(")}1${times(5000, ")")}").is_none()
+}
+
+test "the number of a page is right in a table of the document" {
+    let cell = "<w:p>${run("here ")}${field_of("PAGE", "99")}${run(" of ")}${field_of("NUMPAGES", "99")}</w:p>"
+    let inner = "${table_of(row_of(cell_of(cell)))}${para("")}"
+    let placed = lay_body("${para("a")}$NEW_PAGE${table_of(row_of("${cell_of(cell)}${cell_of(inner)}"))}<w:sectPr>$PAGE</w:sectPr>")?
+    let text = squeezed(placed.pages[1])
+    assert text.contains("here 2 of 2 here 2 of 2")
+}

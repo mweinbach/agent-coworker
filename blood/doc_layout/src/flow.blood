@@ -57,6 +57,7 @@ fn Pages.push_sheet(mut p: Pages, section: u64, number: i64, is_numbered_anew: b
 
 fn Pages.new_page(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, is_first: bool) needs { drawing_fonts.FontFiles } fails { Halt } {
     p.close_columns(at)
+    p.settle()?
     let count = p.base + p.fresh.len()
     if count >= MAX_PAGES { fail Halt { is_full: true } }
     if count > p.reached {
@@ -85,6 +86,7 @@ fn Pages.new_page(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mu
     let on = p.on()
     p.fresh[on].top = top
     p.fresh[on].bottom = bottom
+    p.start_floats(s, at.section, which)
     at = Cursor { limit: at.limit, is_overflow: !is_first, ..Cursor.top_of(at.section, top, bottom) }
     p.carry_notes(mut fonts, s, mut at)
     if p.is_in_ends is .Some(is_foot) { p.place_edge(mut fonts, s, mut at, is_foot, .Rest) }
@@ -191,6 +193,7 @@ fn Pages.next_section(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source
         return
     }
     p.close_columns(at)
+    p.settle()?
     at.section += 1
     at.deepest = 0.0
     at.y = 0.0
@@ -241,20 +244,31 @@ fn Pages.balance(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut
         p.ensure(mut fonts, s, BlockAt { note: 0, block: i }, width)?
         if p.has_break(s, i, i == from) { return }
         let edges = edges_inside(p.env(s, 0), s.content.blocks[from..end], i - from)
-        let e = p.entries[i]
-        if !e.table.is_empty() {
-            for r in 0..e.table[0].rows.len() { strips.push((if r == 0 { edges.gap } else { 0.0 }, e.table[0].rows[r].height)) }
-            sum += edges.gap + e.table[0].height()
-        } else {
-            let count = e.para.lines.len()
-            for k in 0..count {
-                let height = e.para.lines[k].height + (if k == 0 { edges.top } else { 0.0 }) + (if k + 1 == count { edges.bottom } else { 0.0 })
-                strips.push((if k == 0 { edges.gap } else { 0.0 }, height))
-                sum += height
-            }
-            sum += edges.gap
-        }
+        sum += p.entries[i].add_strips(edges, 0.0, mut strips)
         if sum > (room + 1.0) * columns.to_f64() { return }
+    }
+    // Notes at the end of the section are in its columns too.
+    let after = p.sections_before(end - 1)
+    let kind: Option<bool> = .None
+    for note in p.first_end_note(after)..=p.end_ids.len() {
+        if p.end_ids[note - 1].after != after { break }
+        let is_foot = p.end_ids[note - 1].is_foot
+        let line: f64 = 0.0
+        if kind != .Some(is_foot) {
+            line = p.edge_height(mut fonts, s, edge_place(is_foot, .Start), width)
+            kind = .Some(is_foot)
+        }
+        let id = p.end_id(note)
+        let blocks = s.blocks(note, id)
+        for i in 0..blocks.len() {
+            let place = BlockAt { note, block: i }
+            p.ensure(mut fonts, s, place, width)?
+            let e = p.entry(place)
+            if has_breaks(e.para) { return }
+            sum += e.add_strips(edges_inside(p.env(s, note), blocks.view_of(), i), line, mut strips)
+            line = 0.0
+            if sum > (room + 1.0) * columns.to_f64() { return }
+        }
     }
     if !fit_columns(strips, room, columns) { return }
     let (low, high): (f64, f64) = (0.0, room)
@@ -263,6 +277,23 @@ fn Pages.balance(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut
         if fit_columns(strips, middle, columns) { high = middle } else { low = middle }
     }
     at.limit = .Some(at.top + high + 1.0)
+}
+
+/// Adds the gaps and heights of the lines or rows of a block that comes `line` below the one before, and gives their sum.
+fn Entry.add_strips(e: Entry, edges: Edges, line: f64, mut strips: Vec<(f64, f64)>) -> f64 {
+    let sum = edges.gap + line
+    if !e.table.is_empty() {
+        for r in 0..e.table[0].rows.len() { strips.push((if r == 0 { sum } else { 0.0 }, e.table[0].rows[r].height)) }
+        return edges.gap + line + e.table[0].height()
+    }
+    let count = e.para.lines.len()
+    let first = sum
+    for k in 0..count {
+        let height = e.para.lines[k].height + (if k == 0 { edges.top } else { 0.0 }) + (if k + 1 == count { edges.bottom } else { 0.0 })
+        strips.push((if k == 0 { first } else { 0.0 }, height))
+        sum += height
+    }
+    sum
 }
 
 /// Whether strips fit in columns of a height.
@@ -309,8 +340,8 @@ fn Pages.flow(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, from: 
         p.flow_block(mut fonts, s, mut at, BlockAt { note: 0, block: i }, end)?
         i += 1
         if i == end {
-            at.limit = .None
             p.flow_end_notes(mut fonts, s, mut at, p.sections_before(end - 1))?
+            at.limit = .None
             if end < p.entries.len() && at.section + 1 < p.sections.len() { p.next_section(mut fonts, s, mut at)? }
         }
     }
@@ -319,6 +350,7 @@ fn Pages.flow(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, from: 
     p.is_text_done = true
     while !p.fresh[p.on()].left.is_empty() { p.advance(mut fonts, s, mut at)? }
     p.close_columns(at)
+    p.settle()?
 }
 
 fn Pages.flow_block(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, end: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
@@ -334,7 +366,8 @@ fn Pages.flow_block(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         if !frames.is_empty() {
             if !at.is_at_top() { at.y += at.after }
             at.after = 0.0
-            if !at.is_empty() && !p.has_room_for(at, frames, at.y) { p.advance(mut fonts, s, mut at)? }
+            // The next column can begin just as far down.
+            while !at.is_empty() && !p.has_room_for(at, frames, at.y) { p.advance(mut fonts, s, mut at)? }
             let ids: Vec<str> = []
             p.place_frames(at, frames, at.y, mut ids)
             let y = at.y
@@ -344,15 +377,20 @@ fn Pages.flow_block(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
     }
 }
 
-/// Lays out the notes that come after the text of a section, or after all text.
-fn Pages.flow_end_notes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, after: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
+/// The first of the notes that come after a section, or the number after the last one.
+fn Pages.first_end_note(p: Pages, after: u64) -> u64 {
     // They are sorted by where they are.
     let (low, high) = (0u64, p.end_ids.len())
     while low < high {
         let middle = (low + high) / 2
         if p.end_ids[middle].after >= after { high = middle } else { low = middle + 1 }
     }
-    for note in low + 1..=p.end_ids.len() {
+    low + 1
+}
+
+/// Lays out the notes that come after the text of a section, or after all text.
+fn Pages.flow_end_notes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, after: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
+    for note in p.first_end_note(after)..=p.end_ids.len() {
         if p.end_ids[note - 1].after != after { break }
         let is_foot = p.end_ids[note - 1].is_foot
         if p.is_in_ends != .Some(is_foot) {

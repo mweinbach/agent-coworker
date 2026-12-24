@@ -85,8 +85,13 @@ fn with_digits(number: str, words: Vec<str>) -> str {
     number.clone()
 }
 
-/// Whether the result of a field depends on the page that it is on.
-fn is_page_field(code: str) -> bool { match field_name(code) { "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" | "STYLEREF" => true, _ => false } }
+/// Something for a page that nobody knows yet, with these texts for its `STYLEREF` fields.
+fn PageText.any(texts: Vec<(str, str)>) -> PageText {
+    PageText { number: 1, format: "decimal", total: 1, section: 1, section_total: 1, place: 0, lines: (0, 0), texts: texts.clone() }
+}
+
+/// Whether the result of a field can depend on the page that it is on.
+fn is_page_field(code: str) -> bool { match field_name(code) { "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" | "STYLEREF" => true, _ => is_formula(code) } }
 
 /// What a field shows on this page. None for one that shows what is in the file.
 fn PageText.field(p: PageText, code: str) -> Option<str> {
@@ -217,6 +222,19 @@ fn Pages.styled_text(p: Pages, s: Source, index: u64, f: StyleField) -> Option<s
         if found.is_some() { break }
     }
     found
+}
+
+/// The longest text of the document that each `STYLEREF` field can show. The room for a header is the same on all its pages, so no
+/// text goes into a header whose text is longer on one of them.
+fn longest_texts(s: Source, codes: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for code in codes {
+        let .Some(f) = StyleField.read(s.docx, code) else { continue }
+        let longest = ""
+        each_para(s.content.blocks) { para => if f.text_in(para) is .Some(text) { if text.len() > longest.len() { longest = text } } }
+        if !longest.is_empty() { out.push((code.clone(), longest)) }
+    }
+    out
 }
 
 /// What the fields on a page show.

@@ -1,0 +1,201 @@
+/// Text in a form, and shapes that need more than a simple outline.
+namespace doc_layout
+
+/// A shape in a line of text, with these properties and this text.
+fn shape_of(props: str, text: str, body: str, width: u64, height: u64) -> str {
+    let words = if text == "" { "" } else { "<wps:txbx><w:txbxContent>$text</w:txbxContent></wps:txbx>" }
+    drawing_of("<wps:wsp><wps:cNvSpPr/><wps:spPr>$props</wps:spPr>$words$body</wps:wsp>", width, height)
+}
+
+fn warped(name: str, list: str) -> str { "<wps:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:prstTxWarp prst=\"$name\"><a:avLst>$list</a:avLst></a:prstTxWarp></wps:bodyPr>" }
+
+const ART_COLOR: drawing.Color = drawing.Color { r: 0xaa, g: 0, b: 0, a: 255 }
+
+fn art_text(text: str) -> str { "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:color w:val=\"AA0000\"/><w:sz w:val=\"40\"/></w:rPr><w:t>$text</w:t></w:r></w:p>" }
+
+/// The room that everything of this color takes.
+fn ink_of(ops: Vec<drawing.Op>, color: drawing.Color, t: drawing.Transform, mut out: Option<drawing.Rect>) {
+    for op in ops {
+        match op {
+            .Path(p) => if p.fill == .Some(.Solid(color)) { grow_by(mut out, p.path.transformed(t)) }
+            .Glyphs(run) => if run.color == color {
+                for g in run.glyphs { grow_to(mut out, t.apply(drawing.Point.at(run.x + g.x, run.y + g.y))) }
+            }
+            .Group(g) => ink_of(g.ops, color, g.transform.then(t), mut out)
+            _ => {}
+        }
+    }
+}
+
+fn art_room(page: PlacedPage) -> drawing.Rect {
+    let out: Option<drawing.Rect> = .None
+    ink_of(page.page.ops, ART_COLOR, drawing.Transform.identity(), mut out)
+    out ?? drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+test "text in a form fills its area, and its letters are bent" {
+    // The area begins at 72 and 72.
+    for name in ["textWave1", "textInflate", "textTriangle", "textCascadeUp", "textFadeUp", "textCanDown", "textDeflateBottom", "textStop"] {
+        let placed = lay(document_of("<w:p>${shape_of("", art_text("HHHHHH"), warped(name, ""), 300, 100)}</w:p>", [], [])?)?
+        let r = art_room(placed.pages[0])
+        assert placed.notes.is_empty() && colored_in(placed.pages[0].page.ops, ART_COLOR) == 1
+        assert (r.x - 72.0).abs() < 2.0 && (r.w - 300.0).abs() < 4.0
+        assert r.y > 70.0 && r.y + r.h < 174.0 && r.h > 80.0
+    }
+}
+
+test "a form is moved by its handles" {
+    let heights: Vec<f64> = []
+    for value in ["0", "50000"] {
+        let list = "<a:gd name=\"adj\" fmla=\"val $value\"/>"
+        // Only the lower half is left of a letter at the side.
+        let placed = lay(document_of("<w:p>${shape_of("", "${art_text("I..........I")}", warped("textInflateTop", list), 300, 100)}</w:p>", [], [])?)?
+        for op in steps_on(placed.pages[0]) { heights.push(first_height(op) ?? continue) }
+    }
+    assert heights.len() == 2 && heights[0] > 95.0 && heights[1] < 70.0
+}
+
+/// How high the first closed outline of the red text is.
+fn first_height(op: drawing.Op) -> Option<f64> {
+    match op {
+        .Group(g) => {
+            for inner in g.ops { if first_height(inner) is .Some(found) { return .Some(found) } }
+            .None
+        }
+        .Path(p) if p.fill == .Some(.Solid(ART_COLOR)) => {
+            let first = drawing.Path {}
+            for s in p.path.segments {
+                if s == .Close { break }
+                first.segments.push(s)
+            }
+            let area: Option<drawing.Rect> = .None
+            grow_by(mut area, first)
+            .Some(area?.h)
+        }
+        _ => .None
+    }
+}
+
+test "text along an arc keeps its letters, and stays in its area" {
+    for name in ["textArchUp", "textArchDown", "textCircle", "textButton"] {
+        let placed = lay(document_of("<w:p>${shape_of("", art_text("Around"), warped(name, ""), 200, 200)}</w:p>", [], [])?)?
+        let r = art_room(placed.pages[0])
+        assert text_on(placed.pages[0].page.ops).replace(" ", "").contains("Around")
+        assert r.x > 70.0 && r.y > 70.0 && r.x + r.w < 274.0 && r.y + r.h < 274.0
+        assert r.w + r.h > 40.0
+    }
+}
+
+test "all forms end with any text, handles and size, and no letter is lost" {
+    for name in OLD_WARPS {
+        for (text, value, width, height) in [("One", "0", 100u64, 40u64), ("x", "99999999", 1, 400), ("Some more words", "-99999999", 400, 1), ("Ab", "nan", 0, 10), (" ", "5", 50, 50)] {
+            let list = "<a:gd name=\"adj1\" fmla=\"val $value\"/><a:gd name=\"adj2\" fmla=\"val $value\"/>"
+            let two = "${art_text(text)}${art_text("")}${art_text(text)}"
+            let placed = lay(document_of("<w:p>${shape_of("", two, warped(name, list), width, height)}</w:p>${para("after")}", [], [])?)?
+            assert text_on(placed.pages[0].page.ops).contains("after")
+            let r = art_room(placed.pages[0])
+            assert text == " " || width == 0 || r.w + r.h > 0.0
+        }
+        let old = "<w:p><w:r><w:pict><v:shape type=\"#_x0000_t144\" style=\"width:200pt;height:100pt\" fillcolor=\"#aa0000\" stroked=\"f\"><v:textpath string=\"Old\"/></v:shape></w:pict></w:r></w:p>"
+        assert OLD_WARPS[8] == "textArchUp" && art_room(lay(document_of(old, [], [])?)?.pages[0]).w > 50.0
+    }
+}
+
+test "a line of bent text has its place, and a caret goes with the letters" {
+    let laid = lay(document_of("<w:p>${shape_of("", art_text("Slope"), warped("textSlantUp", ""), 300, 100)}</w:p>", [], [])?)?
+    for line in laid.pages[0].lines {
+        if line.carets.len() < 6 { continue }
+        assert (line.carets[0].x - 72.0).abs() < 10.0 && line.carets[5].x > 360.0
+        return
+    }
+    assert false
+}
+
+const GREEN: str = "<a:solidFill><a:srgbClr val=\"00AA00\"/></a:solidFill>"
+
+/// All paths in steps, in their order.
+fn paths_in(ops: Vec<drawing.Op>, mut out: Vec<drawing.PathOp>) {
+    for op in ops {
+        match op {
+            .Path(p) => out.push(p.clone())
+            .Group(g) => paths_in(g.ops, mut out)
+            .Shadow(_) => out.push(drawing.PathOp { path: drawing.Path {}, even_odd: true })
+            _ => {}
+        }
+    }
+}
+
+/// The paths of a page with one shape on it, which says nothing about something missing.
+fn drawn_shape(props: str, text: str) -> Vec<drawing.PathOp> fails { doc_files.Error, office_files.Error } {
+    let placed = lay(document_of("<w:p>${shape_of(props, text, "<wps:bodyPr/>", 200, 100)}</w:p>", [], [])?)?
+    let out: Vec<drawing.PathOp> = []
+    if placed.notes.is_empty() { paths_in(placed.pages[0].page.ops, mut out) }
+    out
+}
+
+test "unusual and free forms, gradients, dashes, arrowheads and shadows are drawn" {
+    let star = drawn_shape("<a:prstGeom prst=\"star5\"/>$GREEN", "")?
+    // Nothing else is drawn, such as something white that would hide what is behind it.
+    assert star.len() == 1 && star[0].path.segments.len() == 11
+    let free = drawn_shape("<a:custGeom><a:pathLst><a:path w=\"10\" h=\"10\"><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"10\" y=\"5\"/></a:lnTo><a:lnTo><a:pt x=\"0\" y=\"10\"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>$GREEN", "")?
+    assert free.len() == 1 && free[0].path.segments.len() == 4 && free[0].path.segments[1] == .Line(drawing.Point.at(200.0, 50.0))
+    let faded = drawn_shape("<a:prstGeom prst=\"rect\"/><a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"FF0000\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"0000FF\"/></a:gs></a:gsLst><a:lin ang=\"0\"/></a:gradFill>", "")?
+    assert faded.len() == 1 && faded[0].fill is .Some(.Linear { .. })
+    let dashed = drawn_shape("<a:prstGeom prst=\"rect\"/><a:ln w=\"12700\">$GREEN<a:prstDash val=\"dash\"/></a:ln>", "")?
+    let .Some(stroke) = dashed[0].stroke else { assert false; return }
+    assert !stroke.dash.is_empty()
+    assert drawn_shape("<a:prstGeom prst=\"line\"/><a:ln w=\"12700\">$GREEN<a:tailEnd type=\"triangle\"/></a:ln>", "")?.len() == 2
+    let shaded = drawn_shape("<a:prstGeom prst=\"rect\"/>$GREEN<a:effectLst><a:outerShdw blurRad=\"50800\" dist=\"38100\" dir=\"2700000\"><a:srgbClr val=\"000000\"/></a:outerShdw></a:effectLst>", "")?
+    assert shaded.len() == 2 && shaded[0].even_odd
+}
+
+test "text stays inside of a round shape, and is never mirrored" {
+    let words = "<w:p><w:r><w:t>Seven words that need more than one line</w:t></w:r></w:p>"
+    let cases: [(str, f64); 2] = [("rect", 7.1), ("ellipse", 29.0)]
+    for (form, least) in cases {
+        let placed = lay(document_of("<w:p>${shape_of("<a:prstGeom prst=\"$form\"/>", words, "<wps:bodyPr/>", 200, 100)}</w:p>", [], [])?)?
+        for line in placed.pages[0].lines { assert line.carets.len() < 5 || line.rect.x >= 72.0 + least }
+    }
+    let placed = lay(document_of("<w:p>${shape_of("<a:xfrm flipH=\"1\"/><a:prstGeom prst=\"rtTriangle\"/>$GREEN", para("Read"), "<wps:bodyPr/>", 200, 100)}</w:p>", [], [])?)?
+    assert mirrored(placed.pages[0].page.ops, false) == (true, false)
+}
+
+/// Whether anything is mirrored, and whether text is.
+fn mirrored(ops: Vec<drawing.Op>, is_inside: bool) -> (bool, bool) {
+    let (any, words) = (is_inside, false)
+    for op in ops {
+        match op {
+            .Glyphs(_) => words = words || is_inside
+            .Group(g) => {
+                let inner = mirrored(g.ops, is_inside != (g.transform.sx * g.transform.sy < 0.0))
+                any = any || inner.0
+                words = words || inner.1
+            }
+            _ => {}
+        }
+    }
+    (any, words)
+}
+
+fn old_shape_path(attributes: str) -> Vec<drawing.PathOp> fails { doc_files.Error, office_files.Error } {
+    let placed = lay(document_of("<w:p><w:r><w:pict><v:shapetype id=\"q\" coordsize=\"10,10\" path=\"m,l,10r10,l10,xe\"/><v:shape $attributes style=\"width:100pt;height:50pt\" fillcolor=\"#00aa00\" stroked=\"f\"/></w:pict></w:r></w:p>${para("after")}", [], [])?)?
+    assert text_on(placed.pages[0].page.ops).contains("after")
+    let out: Vec<drawing.PathOp> = []
+    paths_in(placed.pages[0].page.ops, mut out)
+    out
+}
+
+test "free forms of older documents are drawn" {
+    let own = old_shape_path("coordsize=\"100,100\" path=\"m0,0l100,0,50,100xe\"")?
+    assert own.len() == 1 && own[0].path.segments.len() == 4
+    let area: Option<drawing.Rect> = .None
+    grow_by(mut area, own[0].path)
+    assert area == .Some(drawing.Rect.new(72.0, 72.0, 100.0, 50.0))
+    // From the type, with numbers that are left out, and from the number of a preset.
+    let typed = old_shape_path("type=\"#q\"")?
+    assert typed.len() == 1 && typed[0].path.segments[2] == .Line(drawing.Point.at(172.0, 122.0))
+    assert old_shape_path("type=\"#_x0000_t12\"")?.len() == 1
+    for path in ["m0,0c1,2,3,4,5,6e", "wr0,0,10,10,10,5,0,5e", "m0,0qx10,10,20,20e", "t5,5r1,1v1,1,1,1,1,1xe"] { assert old_shape_path("coordsize=\"10,10\" path=\"$path\"")?.len() == 1 }
+    // Damaged ones, and those with formulas.
+    for path in ["m@1,2l3,4e", "l1,1", "mé", "m1", "w", "m0,0l1e999,5xe", "z", "7"] { assert old_shape_path("coordsize=\"0,0\" path=\"$path\"")?.is_empty() && old_shape_path("coordsize=\"9\" path=\"$path\"")?.len() <= 1 }
+}

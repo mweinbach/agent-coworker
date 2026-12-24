@@ -81,7 +81,7 @@ test "tabs in headers that go to the middle and the right margin, whatever the s
     let right = "<w:r><w:ptab w:relativeTo=\"margin\" w:alignment=\"right\" w:leader=\"none\"/></w:r>"
     let header = "<w:p><w:pPr><w:tabs><w:tab w:val=\"center\" w:pos=\"2000\"/><w:tab w:val=\"right\" w:pos=\"4000\"/></w:tabs></w:pPr>${run("left")}$tab${run("middle")}$right${run("right")}</w:p>"
     let body = "${para("text")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:pgSz w:w=\"16840\" w:h=\"11900\"/><w:pgMar w:top=\"1440\" w:right=\"1000\" w:bottom=\"1440\" w:left=\"1000\" w:header=\"720\" w:footer=\"720\"/></w:sectPr>"
-    let ops = lay(document_with(body, [("header", header)])?)?.pages[0].page.ops.clone()
+    let ops = steps_on(lay(document_with(body, [("header", header)])?)?.pages[0])
     assert is_close(end_of_text(ops, "right"), 792.0)
     let .Some(middle) = spot_of(ops, "middle") else { assert false; return }
     assert is_close((middle.x + end_of_text(ops, "middle")) / 2.0, 421.0)
@@ -139,7 +139,7 @@ test "text stands at the bottom of the page, or over all of it" {
 /// The numbers beside the text of a page, from top to bottom.
 fn numbers_on(page: PlacedPage, left: f64) -> str {
     let out = ""
-    for op in page.page.ops {
+    for op in steps_on(page) {
         if op is .Glyphs(g) { if g.x + g.width < left { out.push("${g.text} ") } }
         if op is .Group(g) { for inner in g.ops { if inner is .Glyphs(o) { if o.x + o.width < left { out.push("${o.text} ") } } } }
     }
@@ -190,7 +190,7 @@ test "columns from right to left begin on the right" {
 test "tabs that are only a line go down beside the text" {
     let placed = lay_body(para_with("<w:tabs><w:tab w:val=\"bar\" w:pos=\"1440\"/></w:tabs>", "text"))?
     let count: u64 = 0
-    for op in placed.pages[0].page.ops {
+    for op in steps_on(placed.pages[0]) {
         if op is .Path(p) { if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) { if a.x == b.x && is_close(a.x, 144.0) && b.y > a.y + 5.0 { count += 1 } } } }
     }
     assert count == 1
@@ -232,4 +232,57 @@ fn is_change_bar(op: drawing.Op) -> bool {
     if p.path.segments.len() != 2 { return false }
     if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) { return is_close(a.x, 58.0) && is_close(b.x, 58.0) && b.y > a.y + 5.0 } }
     false
+}
+
+test "a header has room for the longest title that it shows" {
+    let head = "<w:p>${field_of("STYLEREF 1", "short")}</w:p>"
+    let styles = "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>"
+    let title = "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>${run(count_words("t", 0, 120))}</w:p>"
+    let body = "$title${para("body")}$NEW_PAGE${para("second")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("header", head), ("styles", styles)])?)?
+    let page = placed.pages[1]
+    let second = lines_with(page, "second")[0]
+    let count: u64 = 0
+    for l in page.lines {
+        if l.rect == second { continue }
+        assert l.rect.y + l.rect.h <= second.y + 0.1
+        count += 1
+    }
+    assert count > 3 && lines_with(page, "t119.").len() == 1
+}
+
+test "a title that gets longer makes room below the headers that show it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let styles = "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>"
+        let title = "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>${run("title")}</w:p>"
+        let body = "$title${times(4, "$NEW_PAGE${para("text")}")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+        let d = doc_files.Docx.open(document_with(body, [("header", "<w:p>${field_of("STYLEREF 1", "short")}</w:p>"), ("styles", styles)])?)?
+        let r = doc_files.Reading.new()
+        let made = fonts()
+        let pages = Pages.new()
+        let main = d.main
+        let texts = d.package.trees[main].find_all(d.package.trees[main].root(), "t")
+        let tops: Vec<f64> = []
+        for title in ["title", count_words("t", 0, 120), "title"] {
+            d.package.trees[main].set_text(texts[0], title)
+            r.update(mut d)
+            pages.update(mut made, mut d, r.content, WITH_PLACES)
+            pages.finish(mut made, d, r.content)
+            assert other_than_new(mut pages, mut made, mut d, r.content, WITH_PLACES) == ""
+            let .Some(page) = pages.page(mut made, d, r.content, 3) else { assert false; return }
+            tops.push(lines_with(page, "text")[0].y)
+        }
+        assert tops[1] > tops[0] + 20.0 && tops[2] == tops[0]
+    }
+}
+
+test "a title as long as a page leaves most of the page to the text" {
+    let head = "<w:p>${field_of("STYLEREF 1", "short")}</w:p>"
+    let styles = "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style>"
+    let title = "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>${run(count_words("t", 0, 900))}</w:p>"
+    let body = "$title$NEW_PAGE${para("second")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("header", head), ("styles", styles)])?)?
+    let page = placed.pages[placed.pages.len() - 1]
+    let y = lines_with(page, "second")[0].y
+    assert y > 72.0 && y <= 36.0 + page.page.height / 4.0 + 1.0
 }

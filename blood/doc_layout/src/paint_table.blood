@@ -11,6 +11,7 @@ fn Painter.rows(
     let count = part.heights.len()
     if first + count > t.rows.len() || first + count > size.rows.len() { return }
     let cells = size.contents(first, part, x, y)
+    let headers = count_headers(t)
     for s in cells { if cell_at(t, s.at).fill is .Some(color) { c.add(drawing.Op.fill_rect(s.area, color)) } }
     c.table_borders(t, size, first, part, x, y)
     for s in cells {
@@ -27,14 +28,17 @@ fn Painter.rows(
         let width = s.area.w - cell.margins.left - cell.margins.right
         let place = drawing.Rect { x: s.area.x + own.padding.left, y: s.area.y + own.padding.top + down, w: std.f64.max(width, 4.0), h: std.f64.max(room, 0.0) }
         let inner = context.in_cell(cell.fill)
-        let outer = c.frame
+        let (outer, outside) = (c.frame, c.page_frame)
+        if outside.is_none() { c.page_frame = .Some(outer) }
         c.frame = Frame { page: place, text: place }
+        let row = s.at.row.to_u64()
+        let ops = c.begin_part()
         if own.turn != .Across {
             // It is whole, so it is on the page where it begins.
             if s.first.strip == 0 && s.end.strip > 0 {
                 let whole = drawing.Rect { x: place.x, y: s.area.y + own.padding.top, w: place.w, h: place.h }
                 let around = std.mem.take(mut c.ops)
-                c.turned(mut fonts, inside, cell.blocks, whole, own.turn, cell.align, inner)
+                c.turned(mut fonts, inside, cell.blocks, whole, own.turn, cell.align, has_upright_letters(inside.x, cell), inner)
                 c.end_group(move around, drawing.Transform {}, if size.rows[s.at.row.to_u64()].is_exact { s.area.to_path() } else { .None })
             }
         } else if size.rows[s.at.row.to_u64()].is_exact && own.size.height > room {
@@ -45,8 +49,22 @@ fn Painter.rows(
             c.blocks(mut fonts, inside, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
         }
         c.frame = outer
+        c.page_frame = outside
+        let role: drawing.Role = if row < headers { .HeaderCell(.Column) } else { .Cell }
+        c.end_part(move ops, if c.is_untagged { [] } else {
+            [table_tag(env.x, t), drawing.Tag.of(.Row).number(row + 1), drawing.Tag { role, id: s.at.cell.to_u64() + 1, columns: cell.span, rows: cell.rows }]
+        })
         if c.has_places { c.boxes.push(PlacedBox { block: t.id.clone(), kind: .Cell(s.at.row.to_u64(), s.at.cell.to_u64()), rect: s.area }) }
     }
+}
+
+/// A table, with what its author says about it.
+fn table_tag(x: office_files.Xml, t: doc_files.Table) -> drawing.Tag {
+    let out = drawing.Tag.of(.Table).number(number_of(t.id))
+    if x.child(t.node, "tblPr") is .Some(props) {
+        for name in ["tblDescription", "tblCaption"] { if out.text.trim_view().is_empty() { out.text = "${x.val(props, name) ?? ""}" } }
+    }
+    out
 }
 
 /// The border that wins where two cells meet.

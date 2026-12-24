@@ -25,7 +25,7 @@ struct NoteSizes { key: u64, list: Vec<NoteSize> }
 /// Lays out a footnote if its size for this width isn't known.
 fn Pages.ensure_note(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, id: str, width: f64, cut: NoteCut) needs { drawing_fonts.FontFiles } {
     if p.note_size(id, width, cut).is_some() { return }
-    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.foot_tree], tree: p.foot_tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+    let env = Env { formats: s.docx.formats, marks: p.marks, x: s.docx.package.trees[p.foot_tree], tree: p.foot_tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
     let told = std.mem.take(mut p.told)
     let said = told.take()
     let out = NoteSize { width, cut, size: BlocksSize {}, said: [] }

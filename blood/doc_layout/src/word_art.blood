@@ -14,6 +14,7 @@ struct WordArt {
     emphasis: drawing_fonts.Emphasis
     /// The part of the color that can be seen.
     opacity: f64
+    warp: Warp
 }
 
 /// The value of a property in a `style` attribute. The first one counts.
@@ -88,7 +89,7 @@ fn WordArt.read(x: office_files.Xml, node: office_files.NodeId) -> Option<WordAr
     let bold = match css_value(style, "font-weight") ?? "" { "bold" | "bolder" | "600" | "700" | "800" | "900" => true, _ => false }
     let italic = match css_value(style, "font-style") ?? "" { "italic" | "oblique" => true, _ => false }
     let opacity: f64 = if x.child(shape, "v:fill") is .Some(fill) { share_of(x.attr(fill, "opacity") ?? "") ?? 1.0 } else { 1.0 }
-    .Some(WordArt { text, family, emphasis: drawing_fonts.Emphasis { bold, italic }, opacity: std.f64.clamp(opacity, 0.0, 1.0) })
+    .Some(WordArt { text, family, emphasis: drawing_fonts.Emphasis { bold, italic }, opacity: std.f64.clamp(opacity, 0.0, 1.0), warp: old_warp(x, shape) })
 }
 
 /// Draws the text as large as the area is.
@@ -107,6 +108,21 @@ fn Painter.word_art(mut c: Painter, mut fonts: drawing_text.FontReader, art: Wor
         layouts.push(layout)
     }
     if !(widest > 0.0) { return }
+    if art.warp.name != "textPlain" {
+        let bent: Vec<drawing.Op> = []
+        let strips: Vec<(f64, f64)> = []
+        let y: f64 = 0.0
+        for layout in layouts {
+            layout.draw(drawing.Point.at((widest - layout.width) / 2.0, y), mut bent)
+            strips.push((y, y + layout.height))
+            y += layout.height
+        }
+        if bend(mut bent, fonts.book(), art.warp.clone(), area, strips, 0.5, true).is_some() {
+            for op in move bent { c.ops.push(move op) }
+            return
+        }
+        c.told.say("Text in a form is drawn straight when it is too long for that, or has a table in it.")
+    }
     for i in 0..layouts.len() {
         if !(layouts[i].height > 0.0) { continue }
         let across = area.w / widest

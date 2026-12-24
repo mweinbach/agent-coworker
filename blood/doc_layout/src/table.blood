@@ -337,7 +337,7 @@ fn begin_table(
     let total = out.grid.width
     let first_margin: f64 = 0.0
     if !t.rows.is_empty() { if !t.rows[0].cells.is_empty() { first_margin = t.rows[0].cells[0].margins.left } }
-    let usual = if t.is_rtl { available - total - t.indent } else if env.settings.table_border_at_margin || depth > 1 { t.indent } else { t.indent - first_margin }
+    let usual = if t.is_rtl { available - total - t.indent } else if env.formats.settings.table_border_at_margin || depth > 1 { t.indent } else { t.indent - first_margin }
     out.x = match t.justify {
         .Some(j) => match j { .Center => (available - total) / 2.0, .Right => available - total, _ => usual }
         .None => usual
@@ -391,6 +391,12 @@ fn take_cell(mut before: TableSize, row: u64, cell: u64, key: u64, width: f64, b
     before.rows[row].is_taken = true
     before.rows[row].cells[cell].key = 0
     .Some(std.mem.replace(mut before.rows[row].cells[cell].size, BlocksSize {}))
+}
+
+/// Whether a cell of a table in these blocks has text that should go down or up.
+fn BlocksSize.has_sideways(s: BlocksSize) -> bool {
+    for rare in s.rare { for t in rare.tables { for row in t.1.rows { if row.is_sideways { return true } } } }
+    false
 }
 
 /// Finds out for the rows before one which cells begin where. Only rows with cells that go on ask for that.
@@ -495,6 +501,8 @@ fn TableSize.add_row(
         }
         if cell.rows != 1 { out.can_split = false }
         for rare in made.size.rare { if !rare.notes.is_empty() { out.has_notes = true } }
+        // A cell that was taken from before says nothing about the tables in it.
+        if made.size.has_sideways() { out.is_sideways = true }
         out.cells.push(made)
     }
     if !row.cells.is_empty() { if para_at(row.cells[0].blocks, 0) is .Some(p) { out.is_kept_with_next = p.props.keep_next == .Some(true) } }

@@ -154,6 +154,7 @@ struct Check {
     marked: u64
     areas: Vec<NoteArea>
     left: Vec<NotePart>
+    is_over: bool
 }
 
 struct Sheet {
@@ -169,6 +170,13 @@ struct Sheet {
     first: u64
     items: Vec<Item> = []
     floats: Vec<Float> = []
+    /// How many of these were there before the text, and which of those come from further down, see [[Pages.look_above]].
+    kept: u64 = 0
+    early_from: u64 = 0
+    /// Whether the text goes over those that were there before it.
+    is_over: bool = false
+    /// Whether something would be elsewhere if the page were on the other side.
+    is_sided: bool = false
     notes: Vec<PlacedNote> = []
     areas: Vec<NoteArea> = []
     /// The footnotes that the text on the page refers to.
@@ -205,6 +213,7 @@ fn Sheet.restore(mut s: Sheet, c: Check) {
     s.areas = c.areas.clone()
     s.left = c.left.clone()
     s.used = c.used
+    s.is_over = c.is_over
     s.said = []
     s.is_checked = false
     s.is_broken = false
@@ -213,7 +222,7 @@ fn Sheet.restore(mut s: Sheet, c: Check) {
 fn Sheet.make_check(s: Sheet, block: u64, cursor: Cursor) -> Check {
     Check {
         block, cursor: cursor.clone(), items: s.items.len(), floats: s.floats.len(), notes: s.notes.len(), rules: s.rules.len(), shapes: s.shapes.len(),
-        used: s.used, marked: s.marked.len(), areas: s.areas.clone(), left: s.left.clone(),
+        used: s.used, marked: s.marked.len(), areas: s.areas.clone(), left: s.left.clone(), is_over: s.is_over,
     }
 }
 

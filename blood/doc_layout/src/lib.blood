@@ -32,15 +32,32 @@
 /// and [[Painting]] draws many pages. Both give the same as without threads. An editor doesn't need them, as only its first
 /// layout goes through the whole document.
 ///
-/// Other packages can draw in two places: `line_boxes` gives the boxes in a line for a piece of text such as an equation, each with
-/// a width, a height, a base line and steps ([[LineBox]]). `Shelf.steps_of` gives the steps of a drawing that isn't a picture,
-/// such as a chart. As long as it gives none, the drawing is a gray box and [[Pages.notes]] says so.
+/// Equations are boxes in a line of text ([[LineBox]]), which `drawing_math` draws. One with a line of its own is bigger, goes where
+/// the file says, and is split where it is wider than the column. An equation is one character for a caret.
 ///
-/// Not done, and different from Word: words aren't split at the end of a line, and text isn't spread evenly between its letters.
-/// Borders of pages with pictures are plain lines. A frame in a cell, a note or a text box is ordinary text. Letters of East Asian
-/// text that goes down are turned with it. Comments aren't in the margin. Text that is too long for its box is drawn beyond its end.
-/// A picture whose paragraph is further down pushes no text above it aside, and one in a header none on the page.
-/// `PAGE` in a table of the document shows what the file says. Linked boxes in groups, headers and older drawings aren't filled.
+/// Charts are drawn by `drawing_charts`, and SmartArt by `slide_layout`, as the only thing on a slide: from the drawing that Word
+/// keeps in the file, or else as a list of its texts. One that is missing or damaged is a gray box, and [[Pages.notes]] says why.
+///
+/// Text in a form (WordArt) is bent letter by letter, for the forms of new and of old drawings. The outlines of a few of them, such
+/// as `textCurveUp`, are close to those of Word, but not the same. Shapes that need more than an outline in one color are drawn by
+/// `slide_layout` too: unusual and free forms, gradients, patterns, pictures, dashes, arrowheads and shadows.
+///
+/// Every step belongs to a part of the document ([[drawing.tagged]]), so that a PDF can be read by a screen reader: headings,
+/// paragraphs, lists in lists, tables with their header rows, pictures with their description, equations as text, notes, contents,
+/// and text in another language. Headers, footers and header rows that come again are skipped. The numbers of the parts come from
+/// the names of paragraphs and tables, so they are the same on all pages and after edits. Pages also have the places of
+/// bookmarks, and the headings for the outline.
+///
+/// Fonts that the document brings with it are used, unless they are installed. One that is damaged is left out with a note. They are
+/// in the `TextFonts` only while pages of this document are laid out and drawn, and another document that uses the same one
+/// has its own. Call [[Pages.close]], or `TextFonts.drop_embedded` after [[lay_out]], when nobody needs the pages anymore.
+///
+/// Not done, and different from Word: words aren't split at the end of a line, also when the document asks for it. Borders of pages
+/// with pictures are plain lines. A frame in a cell, a note or a text box is ordinary text. Pages whose text goes down as a whole
+/// (`w:textDirection` of a section) are laid out across. Comments aren't in the margin. Text that is too long for its box is drawn
+/// beyond its end. Linked boxes in headers and older drawings aren't filled. Formulas in fields are calculations and `IF`, within
+/// one paragraph. In a cell, "inside" and "outside" are those of a page on the right, and a picture that leaves its cell pushes no
+/// text aside. The room for a header with `STYLEREF` is that for the longest text that it can show, on all its pages.
 ///
 /// Different from Rust on purpose:
 /// - A footnote that is longer than the rest of its page goes on at the bottom of the next columns and pages, below the line for
@@ -54,10 +71,26 @@
 ///   Rows and headers are high enough for their pictures, and words aren't split beside a picture.
 /// - Drawn, but not in Rust: borders of pages, watermarks, numbers beside lines, bars at tabs, text above other text, and a line in
 ///   the margin beside tracked changes.
+/// - Charts and SmartArt are drawn, also in text boxes and groups. In Rust they are gray boxes.
+/// - Text in a form is bent, and shapes have the form, the fill, the lines and the shadow that the file says. In Rust such text is
+///   straight, unusual shapes are rectangles, and free forms of older drawings are left out. Text stays inside of round shapes,
+///   and in a shape that is mirrored it can be read.
+/// - Pages say what their parts are, see above. In Rust a PDF is only a picture with letters.
+/// - Equations are drawn as such. Rust shows their letters in a row.
 /// - The fields `PAGE`, `NUMPAGES`, `SECTIONPAGES` and `STYLEREF` show what is right for their page, in the format of the section.
 /// - Paragraphs in frames, such as large first letters, are beside the text or in the margin.
-/// - Text in cells and text boxes goes down or up when the file says so. A cell with a table in it stays as it is.
-/// - The text of a box goes on in the boxes that are linked to it.
+/// - Fonts in the file are used. Rust shows another one.
+/// - Text in cells and text boxes goes down or up when the file says so, with Chinese, Japanese and Korean letters upright if it
+///   wants that. A cell with a table in it stays as it is.
+/// - The text of a box goes on in the boxes that are linked to it, also in groups.
+/// - All kinds of underlines are drawn, in their own color, and lines through text are one or two as the file says. Neighbors with
+///   the same underline share one line. Letters can have a border.
+/// - "Distribute" spreads the letters of every line over its width.
+/// - Formulas in fields, such as `IF` with a page number in it, are worked out for their page.
+/// - Text also goes around pictures and tables of paragraphs further down on the page, and around those in headers and footers.
+/// - "Inside" and "outside" change sides on pages with even numbers. Pictures that may leave their cell do so in files of older
+///   versions of Word. Word 2013 and later keep them in it, whatever the file says.
+/// - Notes at the end of a section with columns count for the height of these.
 /// - Margins for facing pages, columns from right to left, text at the bottom of a page or spread over it, and lines on a grid.
 /// - The space below the last line of a row ends with the page. The row doesn't go on to the next one for it.
 /// - Endnotes can have tables, borders that paragraphs share, and "keep with next".

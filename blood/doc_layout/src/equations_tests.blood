@@ -1,0 +1,157 @@
+/// Equations on pages.
+namespace doc_layout
+
+const MATH_NAMES: str = "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\""
+
+fn math_run(text: str) -> str { "<m:r><m:t>$text</m:t></m:r>" }
+
+fn over(top: str, bottom: str) -> str { "<m:f><m:num>${math_run(top)}</m:num><m:den>${math_run(bottom)}</m:den></m:f>" }
+
+fn equation(inner: str) -> str { "<m:oMath $MATH_NAMES>$inner</m:oMath>" }
+
+fn equation_line(place: str, inner: str) -> str {
+    let props = if place == "" { "" } else { "<m:oMathParaPr><m:jc m:val=\"$place\"/></m:oMathParaPr>" }
+    "<m:oMathPara $MATH_NAMES>$props<m:oMath>$inner</m:oMath></m:oMathPara>"
+}
+
+fn body_of(inner: str) -> str { "$inner<w:sectPr>$PAGE</w:sectPr>" }
+
+/// The size and the color of the glyphs with this text.
+fn look_on(ops: Vec<drawing.Op>, text: str) -> Option<(f64, drawing.Color)> {
+    for op in ops {
+        match op {
+            .Glyphs(g) => if g.text == text { return .Some((g.size, g.color)) }
+            .Group(g) => if look_on(g.ops, text) is .Some(found) { return .Some(found) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+test "an equation in a line is drawn on its base line, and its line is high enough" {
+    let page = lay_body(body_of("<w:p>${run("before ")}${equation("${math_run("7=")}${over("123", "456")}")}${run(" after")}</w:p>${para("next")}"))?.pages[0].clone()
+    let .Some(top) = glyphs_of(page.page.ops, "123", 0.0, 0.0) else { assert false; return }
+    let .Some(bottom) = glyphs_of(page.page.ops, "456", 0.0, 0.0) else { assert false; return }
+    let .Some(seven) = glyphs_of(page.page.ops, "7", 0.0, 0.0) else { assert false; return }
+    let line = page.lines[0].clone()
+    assert is_close(seven.1, line.baseline) && top.1 < line.baseline && bottom.1 > line.baseline && is_close(top.0, bottom.0)
+    // The digits are about 5 points high, and nothing of them is outside of the line.
+    assert line.rect.h > page.lines[1].rect.h && top.1 - 5.2 > line.rect.y && bottom.1 < line.rect.y + line.rect.h
+    let tall = lay_body(body_of("<w:p>${run("before ")}${equation("<m:f><m:num>${over("1", "2")}</m:num><m:den>${over("3", "4")}</m:den></m:f>")}</w:p>${para("next")}"))?.pages[0].clone()
+    assert tall.lines[0].rect.h > line.rect.h + 4.0 && tall.lines[1].rect.y >= tall.lines[0].rect.y + tall.lines[0].rect.h - 0.01
+    // The signs that make a line deep enough are not on the page.
+    for op in steps_on(page) { if op is .Glyphs(g) { assert g.text != STAYS && g.text != MAY_END } }
+    assert text_on(page.page.ops).starts_with("before  7 = ")
+    // The equation is one letter for a caret, which can be before it and after it.
+    let at = "before ".len()
+    let places = [c.at for c in line.carets]
+    assert places.contains(at) && places.contains(at + 3) && !places.contains(at + 1)
+    for i in 1..line.carets.len() { assert line.carets[i].x > line.carets[i - 1].x && line.carets[i].at > line.carets[i - 1].at }
+}
+
+test "an equation with a line of its own goes where it says, and is bigger" {
+    let all = ""
+    for place in ["left", "center", "right", ""] { all.push("<w:p>${equation_line(place, over("123", "456"))}</w:p>") }
+    let page = lay_body(body_of("$all<w:p>${equation(over("123", "456"))}</w:p>"))?.pages[0].clone()
+    let at: Vec<(f64, f64)> = []
+    for line in page.lines { at.push((line.carets[0].x, line.carets[line.carets.len() - 1].x)) }
+    assert is_close(at[0].0, 72.0) && is_close((at[1].0 + at[1].1) / 2.0, 306.0) && is_close(at[2].1, 540.0) && at[3] == at[1]
+    let .Some(small) = look_on([page.page.ops[page.page.ops.len() - 1].clone()], "123") else { assert false; return }
+    let .Some(big) = look_on([page.page.ops[0].clone()], "123") else { assert false; return }
+    assert big.0 > small.0 && page.lines[0].rect.h > page.lines[4].rect.h
+}
+
+test "a long equation is split into lines that stay in the column, also when the column is narrow" {
+    let sum = math_run("1")
+    for i in 0..60 { sum.push(math_run("+${1000 + i}")) }
+    for columns in ["", "<w:cols w:num=\"3\"/>"] {
+        for one in [equation(sum), equation_line("", sum)] {
+            let page = lay_body("<w:p>$one</w:p><w:sectPr>$PAGE$columns</w:sectPr>")?.pages[0].clone()
+            assert page.lines.len() > 2
+            let width: f64 = if columns == "" { 468.0 } else { 132.0 }
+            for line in page.lines { assert line.rect.w <= width + 0.5 && line.start == 0 || line.start == 3 }
+            for i in 0..60 { assert glyphs_of(page.page.ops, "${1000 + i}", 0.0, 0.0).is_some() }
+        }
+    }
+}
+
+test "an equation in a line of its own beside text is part of the text, and between line breaks it isn't" {
+    let own = equation_line("right", over("123", "456"))
+    let one = lay_body(body_of("<w:p>${run("text ")}$own</w:p>"))?.pages[0].clone()
+    assert one.lines.len() == 1 && one.lines[0].rect.w < 100.0
+    let other = lay_body(body_of("<w:p>${run("text")}<w:r><w:br/></w:r>$own<w:r><w:br/></w:r>${run("more")}</w:p>"))?.pages[0].clone()
+    assert other.lines.len() == 3 && other.lines[1].carets[1].x > 539.0
+    let two = lay_body(body_of("<w:p>$own$own</w:p>"))?.pages[0].clone()
+    assert two.lines.len() == 2 && two.lines[1].rect.y > two.lines[0].rect.y + 10.0
+}
+
+test "equations have the size and the color of their text, or their own" {
+    let props = "<w:rPr><w:color w:val=\"2060C0\"/><w:sz w:val=\"40\"/></w:rPr>"
+    let inner = "<m:r>$props<m:t>123</m:t></m:r>${math_run("+456")}"
+    let page = lay_body(body_of("<w:p>${equation(inner)}</w:p>"))?.pages[0].clone()
+    assert look_on(page.page.ops, "123") == .Some((20.0, drawing.Color.rgb(0x20, 0x60, 0xc0)))
+    assert look_on(page.page.ops, "456") == .Some((10.0, drawing.BLACK))
+}
+
+test "equations are in cells, notes, text boxes and lists" {
+    let own = equation_line("", over("123", "456"))
+    let cell = lay_body(body_of(table_of(row_of("${cell_of("<w:p>$own</w:p>")}${cell_of(para("beside"))}"))))?.pages[0].clone()
+    let .Some(in_cell) = glyphs_of(cell.page.ops, "123", 0.0, 0.0) else { assert false; return }
+    let .Some(beside) = glyphs_of(cell.page.ops, "beside", 0.0, 0.0) else { assert false; return }
+    // The column is as wide as the equation, and not as the room around it.
+    assert in_cell.0 < 100.0 && beside.0 < 130.0 && beside.0 > in_cell.0
+    let list = lay_body(body_of("<w:p><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr>$own</w:p>"))?.pages[0].clone()
+    assert list.lines.len() == 1 && list.lines[0].rect.x + list.lines[0].rect.w <= 540.5
+    let note = "<w:footnote w:id=\"2\"><w:p>$own</w:p></w:footnote>"
+    let file = document_with(body_of("<w:p>${run("x")}<w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>"), [("footnotes", note)])?
+    let .Some(below) = glyphs_of(lay(file)?.pages[0].page.ops, "123", 0.0, 0.0) else { assert false; return }
+    assert below.1 > 650.0
+}
+
+test "an equation that somebody put in or took out is shown as such" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "<w:p><w:ins w:id=\"1\">${equation(over("123", "456"))}</w:ins><w:del w:id=\"2\">${equation(math_run("789"))}</w:del></w:p>"
+        for is_shown in [true, false] {
+            let docx = doc_files.Docx.open(document_with(body_of(body), [])?)?
+            let made = fonts()
+            let page = lay_out(mut made, mut docx, drawing.PageSelection {}, Options { show_changes: is_shown }).pages[0].clone()
+            let .Some(look) = look_on(page.page.ops, "123") else { assert false; return }
+            assert look.1 == if is_shown { MARKED_COLOR } else { drawing.BLACK }
+            assert look_on(page.page.ops, "789").is_some() == is_shown
+        }
+    }
+}
+
+test "an equation that has no room beside a picture is below it" {
+    let wide = math_run("1+2+3+4+5+6+7+8+9+10+11+12+13+14+15+16")
+    let shape = "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:positionH relativeFrom=\"margin\"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx=\"4572000\" cy=\"1270000\"/><wp:wrapSquare wrapText=\"bothSides\"/><a:graphic><a:graphicData uri=\"x\"><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+    let page = lay_body(body_of("<w:p>$shape${run("short")}</w:p><w:p>${equation_line("", wide)}</w:p>"))?.pages[0].clone()
+    let line = page.lines[page.lines.len() - 1].clone()
+    assert page.lines[0].rect.x >= 432.0 && line.rect.y >= 172.0 && line.rect.x + line.rect.w <= 540.5
+}
+
+test "what the settings say about equations counts" {
+    let settings = "<m:mathPr $MATH_NAMES><m:defJc m:val=\"right\"/></m:mathPr>"
+    let page = lay(document_with(body_of("<w:p>${equation_line("", over("123", "456"))}</w:p>"), [("settings", settings)])?)?.pages[0].clone()
+    let carets = page.lines[0].carets
+    assert is_close(carets[carets.len() - 1].x, 540.0)
+}
+
+test "very deep, long and damaged equations end, and none of the text around them is lost" {
+    let deep = math_run("x")
+    for _ in 0..100 { deep = "<m:f><m:num>$deep</m:num><m:den>${math_run("2")}</m:den></m:f>" }
+    let long = times(6000, math_run("+a"))
+    let odd = "<m:f/><m:sSup><m:sup/></m:sSup><m:m><m:mr/></m:m><m:r><m:t></m:t></m:r><m:rad><m:e><m:nary/></m:e></m:rad>"
+    let sizes = "<m:r><w:rPr><w:sz w:val=\"99999999\"/></w:rPr><m:t>x</m:t></m:r>"
+    for inner in [deep, long, odd, sizes, ""] {
+        for one in [equation(inner), equation_line("center", inner), equation_line("right", "$inner<m:r><w:br/><m:t>y</m:t></m:r>")] {
+            let placed = lay_body(body_of("<w:p>${run("start")}$one${run("end")}</w:p><w:p>$one</w:p>${para("last")}"))?
+            let text = ""
+            for page in placed.pages {
+                text.push(text_on(page.page.ops))
+                for line in page.lines { assert line.rect.h >= 0.0 && line.rect.h < 1.0e9 }
+            }
+            assert text.contains("start") && text.contains("end") && text.contains("last")
+        }
+    }
+}

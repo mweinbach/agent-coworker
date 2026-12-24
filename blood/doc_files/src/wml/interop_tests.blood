@@ -466,7 +466,7 @@ fn Maker.list_uses(mut m: Maker) -> Vec<ListUse> {
         let list = m.next(3)
         let changes: Vec<LevelChange> = []
         for _ in 0..m.next(3) {
-            changes.push(LevelChange { level: m.next(11), start: m.a_length(), look: if m.some() { .Some(m.list_level()) } else { .None } })
+            changes.push(LevelChange { level: m.next(11), start: m.a_length(), look: if m.some() { .Some(std.Box.new(m.list_level())) } else { .None } })
         }
         out.push(ListUse { list, changes })
     }

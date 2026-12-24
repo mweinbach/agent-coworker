@@ -10,9 +10,31 @@ pub struct Block {
     priv tables: Vec<Table>,
 }
 
-pub fn Block.of_para(move para: Para) -> Block { Block { paras: [para], tables: [] } }
+/// A list with this and no room for more. One that is written as `[x]` has room for four.
+fn only<T: std.Storable>(move x: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(1)
+    out.push(x)
+    out
+}
 
-pub fn Block.of_table(move table: Table) -> Block { Block { paras: [], tables: [table] } }
+/// Gives the room back that a finished list doesn't need. The first item of a list gets room for four.
+fn trim<T: std.Storable>(mut list: Vec<T>) {
+    let count = list.len()
+    if count == 0 || (count >= 4 && count & (count - 1) == 0) { return }
+    let out: Vec<T> = Vec.with_capacity(count)
+    while !list.is_empty() { out.push(list.pop() catch { NotFound { .. } => return }) }
+    out.reverse()
+    list = out
+}
+
+pub fn Block.of_para(move para: Para) -> Block { Block { paras: only(para), tables: [] } }
+
+pub fn Block.of_table(move table: Table) -> Block { Block { paras: [], tables: only(table) } }
+
+/// Stands where a block was taken away.
+fn Block.gone() -> Block { Block { paras: [], tables: [] } }
+
+fn Block.is_gone(b: Block) -> bool { b.paras.is_empty() && b.tables.is_empty() }
 
 /// The paragraph, when it is one.
 pub fn Block.para(b: Block) -> Option<view Para> { b.paras.get_view(0) }
@@ -23,6 +45,11 @@ pub fn Block.table(b: Block) -> Option<view Table> { b.tables.get_view(0) }
 pub fn Block.id(b: Block) -> view str { if b.paras.is_empty() { b.tables[0].id } else { b.paras[0].id } }
 
 pub fn Block.node(b: Block) -> office_files.NodeId { if b.paras.is_empty() { b.tables[0].node } else { b.paras[0].node } }
+
+/// How many paragraphs in it have a number in a list.
+fn Block.items(b: Block) -> u32 {
+    if b.para() is .Some(p) { p.items } else if b.table() is .Some(t) { t.items } else { 0 }
+}
 
 /// See [[Para.stamp]].
 pub fn Block.stamp(b: Block) -> u64 { if b.paras.is_empty() { b.tables[0].stamp } else { b.paras[0].stamp } }
@@ -45,9 +72,10 @@ pub struct Para {
     pub text: str,
     pub pieces: Vec<Piece>,
     pub label: Option<Label>,
+    /// See [[Para.mark_change]].
+    priv mark_changes: Vec<Change>,
     /// The `w:sectPr` when this paragraph ends a section.
     pub section: Option<office_files.NodeId>,
-    pub mark_change: Option<Change>,
     /// The comments on this paragraph.
     pub comments: Vec<Span>,
     pub bookmarks: Vec<Bookmark>,
@@ -57,7 +85,17 @@ pub struct Para {
     pub changes: Vec<Change>,
     pub objects: Vec<Object>,
     pub details: Vec<str>,
+    /// The number in its list, when it has one.
+    priv number: Vec<Number>,
+    /// How many paragraphs have a number: this one, and those in its text boxes.
+    priv items: u32,
+    /// What went on before it and after it, as places in [[Reading.opens]].
+    priv before: u32,
+    priv after: u32,
 }
+
+/// The tracked change that put the mark at the end of the paragraph in, or took it out.
+pub fn Para.mark_change(p: Para) -> Option<view Change> { p.mark_changes.get_view(0) }
 
 /// A part of a paragraph that is from one element in the file.
 @derive(Copy, Eq, Show)
@@ -103,11 +141,15 @@ pub enum PieceKind {
 
 pub struct Label {
     pub text: str,
-    pub run: RunProps,
+    /// See [[Label.run]]. It is by itself, as most paragraphs have no label.
+    priv look: Vec<RunProps>,
     pub suffix: Suffix,
     pub justify: Option<Justify>,
     pub is_bullet: bool,
 }
+
+/// How the label looks.
+pub fn Label.run(l: Label) -> view RunProps { l.look[0] }
 
 /// A tracked change.
 @derive(Eq, Show)
@@ -184,7 +226,14 @@ pub struct Cell {
     pub align: CellAlign,
     pub is_vertical: bool,
     pub blocks: Vec<Block>,
+    priv merge: Merge = .None
+    /// The parts of the table that it was in when it was read, see [[TableStyle.key_of]].
+    priv key: u32 = 0
 }
+
+/// Whether a cell is one with others: with those below it, or with the one above.
+@derive(Copy, Eq)
+enum Merge { None, Starts, GoesOn }
 
 @derive(Copy, Eq, Show)
 pub struct RowHeight {
@@ -195,11 +244,23 @@ pub struct RowHeight {
 
 pub struct Row {
     pub node: office_files.NodeId,
+    /// Another number whenever something in the row may be another. See [[Para.stamp]].
+    pub stamp: u64,
     pub height: Option<RowHeight>,
     pub is_header: bool,
     pub cant_split: bool,
     pub cells: Vec<Cell>,
     pub change: Option<Change>,
+    /// The columns that its cells cover.
+    priv columns: u32 = 0
+    /// How many paragraphs in it have a number in a list.
+    priv items: u32 = 0
+    /// What went on before it and after it, as for [[Para]].
+    priv before: u32 = 0
+    priv after: u32 = 0
+    /// Whether it has a cell that is one with others, and whether one could go on in the next row.
+    priv has_merged: bool = false
+    priv goes_on: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -229,6 +290,13 @@ pub struct Table {
     pub is_rtl: bool,
     /// How many columns its rows have at most. The grid can have fewer.
     priv columns: u64 = 0
+    /// Its `w:tblPr`.
+    priv props: Option<office_files.NodeId> = .None
+    /// How many paragraphs in it have a number in a list.
+    priv items: u32 = 0
+    /// What went on before it and after it, as for [[Para]].
+    priv before: u32 = 0
+    priv after: u32 = 0
 }
 
 @derive(Copy, Eq, Show)

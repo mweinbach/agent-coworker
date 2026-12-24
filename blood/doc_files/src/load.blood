@@ -1,0 +1,188 @@
+namespace doc_files
+
+// How much memory it takes to read a document. A small file can ask for very much: what one element says once can go into
+// every paragraph, such as 64 comments that go on around all of them.
+
+/// The most bytes that the content of a document may take. A million empty paragraphs take half of this.
+priv const MAX_LOAD: u64 = 2147483648
+
+/// Longer texts take up memory of their own.
+priv const INLINE_TEXT: u64 = 23
+
+/// What reading some parts takes, roughly. The allocator needs about a third more.
+@derive(Copy)
+struct Load {
+    /// What belongs to the elements themselves.
+    bytes: u64 = 0
+    paragraphs: u64 = 0
+    looks: u64 = 0
+    tables: u64 = 0
+    /// Links and pictures that have a relation, and the longest place that one of those leads to.
+    links: u64 = 0
+    longest_target: u64 = 0
+}
+
+/// What goes on from one paragraph to the next while the elements of a part are counted. See [[Open]].
+struct OpenLoad {
+    comments: Vec<str>
+    comment_bytes: u64
+    /// The length of the code of each field.
+    fields: Vec<u64>
+    field_bytes: u64
+    has_changed: bool
+}
+
+fn OpenLoad.new() -> OpenLoad { OpenLoad { comments: [], comment_bytes: 0, fields: [], field_bytes: 0, has_changed: false } }
+
+/// The memory that a copy of a text takes outside of the struct that it is in.
+fn heap_of(text: str) -> u64 { if text.len() > INLINE_TEXT { text.len() } else { 0 } }
+
+fn heap_in(text: Option<str>) -> u64 { match text { .Some(t) => heap_of(t), .None => 0 } }
+
+/// What is kept for an element, without what is in it. Those that are left out in the end count too.
+fn bytes_for(tag: str) -> u64 {
+    match tag {
+        "p" => 1000
+        "rPr" => std.mem.size_of<RunProps>()
+        "t" | "delText" | "tab" | "ptab" | "br" | "cr" | "noBreakHyphen" | "softHyphen" | "sym" | "fldChar" | "footnoteReference"
+            | "endnoteReference" | "footnoteRef" | "endnoteRef" | "m:oMath" | "m:oMathPara" => std.mem.size_of<Piece>() + 24
+        "fldSimple" | "hyperlink" => std.mem.size_of<Piece>() + 48
+        "ins" | "del" | "moveTo" | "moveFrom" => std.mem.size_of<Change>()
+        "commentRangeStart" | "bookmarkStart" => 40
+        "drawing" | "pict" | "object" => std.mem.size_of<Object>() + 2 * std.mem.size_of<Shape>() + std.mem.size_of<Piece>()
+        "tc" => std.mem.size_of<Cell>() + 2 * std.mem.size_of<Block>()
+        "tr" => std.mem.size_of<Row>() + 2 * std.mem.size_of<FoundRow>()
+        "tbl" => std.mem.size_of<Table>() + 2 * std.mem.size_of<Block>()
+        "pBdr" => std.mem.size_of<ParaBorders>()
+        "style" => std.mem.size_of<Style>() + 100
+        "tblStylePr" => std.mem.size_of<TablePart>() + 100
+        "lvl" => std.mem.size_of<Level>()
+        "num" | "abstractNum" => std.mem.size_of<NumberedList>() + 100
+        _ => 0
+    }
+}
+
+/// Counts one element of a part. They have to come in the order of the part.
+fn Load.add(mut l: Load, x: office_files.Xml, node: office_files.NodeId, mut open: OpenLoad) {
+    let tag: view str = x.tag(node)
+    let bytes = bytes_for(tag)
+    l.bytes += bytes
+    match tag {
+        "p" => {
+            l.paragraphs += 1
+            l.looks += 1
+            // A paragraph has a copy of each comment, of the code of a field and of its link.
+            l.bytes += open.comment_bytes + 2 * open.field_bytes
+            l.add_open(mut open)
+        }
+        "tbl" => {
+            l.tables += 1
+            l.add_open(mut open)
+        }
+        "tr" => l.add_open(mut open)
+        "rPr" => l.looks += 1
+        "commentRangeStart" => {
+            if open.comments.len() >= MAX_COMMENTS { return }
+            let id = x.attr(node, "id") ?? ""
+            open.comment_bytes += std.mem.size_of<Span>() + heap_of(id)
+            open.comments.push(id)
+            open.has_changed = true
+        }
+        "commentRangeEnd" => {
+            let id = x.attr(node, "id") ?? ""
+            if !open.comments.contains(id) { return }
+            open.comments = open.comments.filter { c => c != id }
+            open.comment_bytes = 0
+            for c in open.comments { open.comment_bytes += std.mem.size_of<Span>() + heap_of(c) }
+            open.has_changed = true
+        }
+        "fldChar" => {
+            l.bytes += 2 * open.field_bytes
+            open.has_changed = true
+            if x.attr_is(node, "fldCharType", "begin") {
+                if open.fields.len() < MAX_FIELDS { open.fields.push(0) }
+            } else if x.attr_is(node, "fldCharType", "end") {
+                open.field_bytes -= open.fields.pop() catch { NotFound { .. } => 0 }
+            }
+        }
+        "instrText" => {
+            let count = open.fields.len()
+            if count == 0 || open.fields[count - 1] >= MAX_CODE { return }
+            let length = x.text(node).len()
+            open.fields[count - 1] += length
+            open.field_bytes += length
+            open.has_changed = true
+        }
+        "hyperlink" | "a:blip" | "v:imagedata" => l.links += 1
+        // Anything in these counts as a shape.
+        "a:graphicData" | "wpg:wgp" | "wpg:grpSp" => l.bytes += x.child_count(node) * std.mem.size_of<Shape>()
+        _ => {}
+    }
+}
+
+/// What goes on is written down once more whenever it is something else than before.
+fn Load.add_open(mut l: Load, mut open: OpenLoad) {
+    if !open.has_changed { return }
+    l.bytes += 2 * (open.comment_bytes + open.field_bytes + open.fields.len() * std.mem.size_of<Field>())
+    open.has_changed = false
+}
+
+/// The most that the formats add to one paragraph, one look, and one item of a list.
+@derive(Copy)
+struct SharedLoad { tabs: u64 = 0, borders: u64 = 0, style: u64 = 0, font: u64 = 0, item: u64 = 0 }
+
+fn SharedLoad.add_para(mut s: SharedLoad, p: ParaProps) {
+    s.tabs = std.num.max(s.tabs, p.tabs.len())
+    if !p.borders.is_empty() { s.borders = std.mem.size_of<ParaBorders>() }
+}
+
+fn SharedLoad.add_run(mut s: SharedLoad, r: RunProps) {
+    s.style = std.num.max(s.style, heap_in(r.style))
+    for font in [heap_in(r.font), heap_in(r.font_east_asia), heap_in(r.font_complex)] { s.font = std.num.max(s.font, font) }
+}
+
+fn SharedLoad.add_levels(mut s: SharedLoad, levels: Levels) {
+    for level in levels.list {
+        s.add_para(level.para)
+        s.add_run(level.run)
+        // Two characters can stand for a number with twenty.
+        let text = if level.text.len() > 2 * INLINE_TEXT { level.text.len() * 24 } else { 100 }
+        s.item = std.num.max(s.item, std.mem.size_of<Label>() + std.mem.size_of<RunProps>() + std.mem.size_of<Number>() + text)
+    }
+}
+
+fn SharedLoad.of(f: Formats) -> SharedLoad {
+    let s = SharedLoad {}
+    s.add_para(f.styles.default_para)
+    s.add_run(f.styles.default_run)
+    for style in f.styles.list {
+        s.style = std.num.max(s.style, heap_of(style.id))
+        s.add_para(style.para)
+        s.add_run(style.run)
+        style.parts.for_each() { _, part =>
+            s.add_para(part.para)
+            s.add_run(part.run)
+        }
+    }
+    f.numbering.definitions.for_each() { _, definition => s.add_levels(definition.levels) }
+    f.numbering.lists.for_each() { _, list => s.add_levels(list.levels) }
+    s
+}
+
+/// The bytes that the content takes. Too much for a number is the largest one.
+fn Load.total(l: Load, formats: Formats) -> u64 {
+    let s = SharedLoad.of(formats)
+    // The tabs are from several styles, up to the most that a paragraph has.
+    let tabs = if s.tabs > 16 { MAX_TABS } else { 2 * s.tabs }
+    let sum = l.bytes
+    for part in [
+        times(l.paragraphs, tabs * std.mem.size_of<Tab>() + s.borders + s.style + s.item), times(l.looks, s.style + 3 * s.font),
+        times(l.tables, s.style), times(l.links, 2 * l.longest_target),
+    ] { sum = if sum > std.u64.MAX - part { std.u64.MAX } else { sum + part } }
+    sum
+}
+
+fn times(count: u64, bytes: u64) -> u64 { if count > 0 && bytes > std.u64.MAX / count { std.u64.MAX } else { count * bytes } }
+
+/// Fails for a document that takes too much memory to read.
+fn Docx.check_load(d: Docx) fails { Error } { if d.load.total(d.formats) > MAX_LOAD { fail error(TOO_LONG) } }

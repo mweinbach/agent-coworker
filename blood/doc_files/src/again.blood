@@ -1,0 +1,104 @@
+namespace doc_files
+
+// Reading something again that was read before: what didn't change is moved over from the old content.
+
+/// How many places of an old list are looked at before all of them are written down.
+priv const NEAR: u64 = 8
+
+/// Finds what was in a list before. Mostly the new list has the same things in the same order, with some more or fewer.
+struct Finder {
+    /// The place after the last one that was found.
+    next: u64
+    places: std.BTreeMap<u64, u64>
+    has_places: bool
+}
+
+fn Finder.new() -> Finder { Finder { next: 0, places: std.BTreeMap.new(), has_places: false } }
+
+/// The place of a node in a list that has so many. `node_at` gives the number of the node at a place of the list.
+fn Finder.find(mut f: Finder, node: office_files.NodeId, count: u64, node_at: u64 -> u64) -> Option<u64> {
+    for at in f.next..std.num.min(f.next + NEAR, count) {
+        if node_at(at) == node.index() {
+            f.next = at + 1
+            return .Some(at)
+        }
+    }
+    if count <= NEAR && f.next == 0 { return .None }
+    if !f.has_places {
+        for at in 0..count { f.places.insert(node_at(at), at) }
+        f.has_places = true
+    }
+    let found = f.places.get_cloned(node.index())?
+    f.next = found + 1
+    .Some(found)
+}
+
+/// The blocks that were in an element before.
+struct Old {
+    blocks: Vec<Block>
+    finder: Finder
+    /// The place of the last one with a number in a list.
+    last_item: u64
+    /// Whether the table around them says the same about their text.
+    has_same_text: bool
+}
+
+fn Old.of(move blocks: Vec<Block>, has_same_text: bool) -> Old { Old { blocks, finder: Finder.new(), last_item: 0, has_same_text } }
+
+fn Old.none() -> Old { Old.of([], true) }
+
+/// Whether a node changed since the last time, or something in it did.
+fn State.is_dirty(r: State, node: office_files.NodeId) -> bool {
+    let word = node.index() / 64
+    word < r.dirty.len() && r.dirty[word] & (1 << (node.index() % 64)) != 0
+}
+
+/// Marks nodes that changed and those that they are in, up to `top`.
+fn State.mark_dirty(mut r: State, x: office_files.Xml, top: office_files.NodeId, nodes: Vec<office_files.NodeId>) {
+    if nodes.is_empty() { return }
+    r.dirty = Vec.filled(x.node_count() / 64 + 1, 0)
+    for node in nodes {
+        let at = node
+        while at != top {
+            let (word, bit): (u64, u64) = (at.index() / 64, 1 << (at.index() % 64))
+            if r.dirty[word] & bit != 0 { break }
+            r.dirty[word] |= bit
+            let .Some(above) = x.parent(at) else { break }
+            at = above
+        }
+    }
+}
+
+/// Takes the block that a node was before. It is gone for a new one.
+fn State.old_block(mut r: State, mut old: Old, node: office_files.NodeId) -> Block {
+    if old.blocks.is_empty() || node.index() >= r.node_count { return Block.gone() }
+    let blocks = std.mem.take(mut old.blocks)
+    let found = old.finder.find(node, blocks.len()) { at => if blocks[at].is_gone() { std.u64.MAX } else { blocks[at].node().index() } }
+    old.blocks = blocks
+    let .Some(at) = found else { return Block.gone() }
+    let out = std.mem.replace(mut old.blocks[at], Block.gone())
+    if out.items() > 0 {
+        // Items in another order have other numbers.
+        if at < old.last_item { r.has_other_items = true }
+        old.last_item = at
+    }
+    out
+}
+
+/// Whether a block is as it was, with what went on before it.
+fn State.can_keep(r: State, block: Block, node: office_files.NodeId) -> bool {
+    if r.is_dirty(node) { return false }
+    if block.para() is .Some(p) { r.is_open(p.before) } else if block.table() is .Some(t) { r.is_open(t.before) } else { false }
+}
+
+/// Goes past something that didn't change.
+fn State.go_on(mut r: State, before: u32, after: u32) { if before != after { r.set_open(after) } }
+
+fn State.keep(mut r: State, mut out: Vec<Block>, move block: Block) {
+    r.items += block.items()
+    if block.para() is .Some(p) { r.go_on(p.before, p.after) } else if block.table() is .Some(t) { r.go_on(t.before, t.after) }
+    out.push(block)
+}
+
+/// Has to come when all is read: an item that is gone changes the numbers of those after it.
+fn State.finish_old(mut r: State, old: Old) { for b in old.blocks { if b.items() > 0 { r.has_other_items = true } } }

@@ -11,18 +11,26 @@ priv const MAX_WRAPPED: u64 = 8
 
 @derive(Copy)
 struct FoundCell { node: office_files.NodeId, span: u64 }
-struct FoundRow { node: office_files.NodeId, cells: Vec<FoundCell>, columns: u64 }
+struct FoundRow {
+    node: office_files.NodeId
+    /// Empty for a row that didn't change, until something needs them.
+    cells: Vec<FoundCell>
+    columns: u64
+    /// Its place among the rows from before, when nothing in it changed.
+    same: Option<u64>
+    /// Its place there also when something did.
+    old: Option<u64>
+}
 
+fn FoundRow.new(node: office_files.NodeId) -> FoundRow { FoundRow { node, cells: [], columns: 0, same: .None, old: .None } }
+
+/// Finds the rows, but not yet their cells.
 fn find_rows(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut out: Vec<FoundRow>) {
     let next = x.first_element(parent)
     while next is .Some(node) {
         next = x.next_element(node)
         match x.tag(node) {
-            "tr" => {
-                let row = FoundRow { node, cells: [], columns: 0 }
-                find_cells(x, node, 0, mut row)
-                out.push(row)
-            }
+            "tr" => out.push(FoundRow.new(node))
             "sdt" | "sdtContent" | "customXml" => if depth < MAX_WRAPPED { find_rows(x, node, depth + 1, mut out) }
             _ => {}
         }
@@ -178,6 +186,31 @@ fn TableStyle.key_of(t: TableStyle, p: CellPlace) -> u64 {
     key
 }
 
+/// The bits of [[TableStyle.key_of]] for the parts that say something, about text or about anything.
+fn TableStyle.useful_parts(t: TableStyle, about: About) -> u64 {
+    let out: u64 = 0
+    for i in 0..t.parts.len() {
+        let .Some(named) = t.parts[i] else { continue }
+        if about == .Text && named.part.para == (ParaProps {}) && named.part.run == (RunProps {}) { continue }
+        out |= 1 << i
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum About { Text, All }
+
+/// What makes the cells of a row other than those of the next one.
+@derive(Copy, Eq)
+struct RowKind { is_first: bool, is_last: bool, key: u64 }
+
+/// `useful` is from [[TableStyle.useful_parts]].
+fn TableStyle.kind_of(t: TableStyle, row: u64, rows: u64, useful: u64) -> RowKind {
+    let key = t.key_of(CellPlace { row, rows, column: 0, span: 1, columns: 1 })
+    // Only the parts that are whole rows.
+    RowKind { is_first: row == 0, is_last: row + 1 == rows, key: key & useful & 0x330 }
+}
+
 /// The place in `known` of what the style says about a cell.
 fn TableStyle.text_place(mut t: TableStyle, key: u64) -> u64 {
     for i in 0..t.known.len() { if t.known[i].key == key { return i } }
@@ -256,13 +289,189 @@ fn align_of(raw: str) -> CellAlign {
 @derive(Copy)
 struct Origins { row: u64, cell: u64 }
 
-fn State.table(mut r: State, src: Source, node: office_files.NodeId) -> Table {
+/// What it takes to read the rows of a table.
+struct TableSource {
+    style: TableStyle
+    columns: u64
+    /// How many rows there are.
+    count: u64
+    /// For each column, the cell whose rows go on in it.
+    merging: Vec<Option<Origins>>
+    is_merging: bool
+    before: OldTable
+}
+
+/// The table as it was.
+struct OldTable {
+    rows: Vec<Row>
+    /// How many there were. Those that are taken stay in the list, without their cells.
+    count: u64
+    /// Whether nothing around the rows is other than before.
+    is_same: bool
+    has_same_style: bool
+    /// See [[TableStyle.useful_parts]].
+    about_text: u64
+    about_all: u64
+}
+
+/// Reads a table. What didn't change is taken from `old`, the same table before.
+fn State.table(mut r: State, src: Source, node: office_files.NodeId, move old: Block) -> Table {
     let stamp = r.next_stamp()
+    let before = r.open_place()
+    let first_item = r.items
+    let x: view office_files.Xml = src.x
+    let (out, style) = table_head(src, node)
+    out.stamp = stamp
+    out.before = before
+    let from = OldTable { rows: [], count: 0, is_same: false, has_same_style: false, about_text: 0, about_all: 0 }
+    if !old.tables.is_empty() {
+        let was = std.mem.take(mut old.tables)
+        from.rows = std.mem.take(mut was[0].rows)
+        from.count = from.rows.len()
+        from.is_same = was[0].props == out.props && match out.props { .Some(p) => !r.is_dirty(p), .None => true }
+        from.has_same_style = was[0].style == out.style
+        from.about_text = style.useful_parts(.Text)
+        from.about_all = style.useful_parts(.All)
+        out.columns = was[0].columns
+    }
+    let found: Vec<FoundRow> = Vec.with_capacity(from.count + 4)
+    find_rows(x, node, 0, mut found)
+    let columns = out.grid.len()
+    let finder = Finder.new()
+    let last_item: u64 = 0
+    for row in mut found {
+        if from.count > 0 && row.node.index() < r.node_count {
+            row.old = finder.find(row.node, from.count) { at => from.rows[at].node.index() }
+        }
+        if row.old is .Some(at) {
+            if from.rows[at].items > 0 {
+                if at < last_item { r.has_other_items = true }
+                last_item = at
+            }
+            if !r.is_dirty(row.node) {
+                row.same = .Some(at)
+                row.columns = from.rows[at].columns.to_u64()
+            }
+        }
+        if row.same.is_none() { find_cells(x, row.node, 0, mut row) }
+        columns = std.num.max(columns, row.columns)
+    }
+    from.is_same = from.is_same && columns == out.columns
+    out.columns = columns
+    out.rows = Vec.with_capacity(found.len())
+    let t = TableSource { style, columns, count: found.len(), merging: Vec.filled(columns + 1, .None), is_merging: false, before: from }
+    let next: u64 = 0
+    while next < found.len() {
+        let kept = r.kept_rows(t, found, next)
+        for _ in 0..kept {
+            let at = found[next].same ?? 0
+            let row = t.before.take_row(at)
+            r.items += row.items
+            r.go_on(row.before, row.after)
+            out.rows.push(row)
+            next += 1
+        }
+        if kept > 0 { continue }
+        if !r.merge_row(mut t, found[next], next, mut out.rows) {
+            let row = r.row(src, mut found[next], next, mut t, mut out.rows)
+            out.rows.push(row)
+        }
+        next += 1
+    }
+    for row in t.before.rows { if row.items > 0 { r.has_other_items = true } }
+    out.items = r.items - first_item
+    out.after = r.open_place()
+    out
+}
+
+fn OldTable.take_row(mut t: OldTable, at: u64) -> Row {
+    let left = Row.gone(t.rows[at])
+    std.mem.replace(mut t.rows[at], left)
+}
+
+/// What is left of a row that was moved to the new table.
+fn Row.gone(was: Row) -> Row {
+    let out = Row { node: was.node, stamp: 0, height: .None, is_header: false, cant_split: false, cells: [], change: .None }
+    // Whether the row after it can be kept depends on this.
+    out.goes_on = was.goes_on
+    out
+}
+
+/// How many rows from this one on are as they were, up to one after which no cell goes on. 0 when this one isn't.
+fn State.kept_rows(r: State, t: TableSource, found: Vec<FoundRow>, from: u64) -> u64 {
+    let rows: view Vec<Row> = t.before.rows
+    if !t.before.is_same || t.is_merging { return 0 }
+    let .Some(first) = found[from].same else { return 0 }
+    if !r.is_open(rows[first].before) { return 0 }
+    // A cell that is gone went on in it, or could go on after it.
+    if first > 0 && rows[first - 1].goes_on && (rows[first].has_merged || rows[first].goes_on) { return 0 }
+    let count: u64 = 0
+    loop {
+        let (at, was) = (from + count, first + count)
+        if at == found.len() { return if was == t.before.count { count } else { 0 } }
+        if found[at].same != .Some(was) || !t.has_same_kind(was, at) { return 0 }
+        count += 1
+        if !rows[was].goes_on { return count }
+    }
+}
+
+/// Whether the style and the borders treat a row as they did before, in its old place.
+fn TableSource.has_same_kind(t: TableSource, was: u64, at: u64) -> bool {
+    let useful = t.before.about_all
+    t.style.kind_of(was, t.before.count, useful) == t.style.kind_of(at, t.count, useful)
+}
+
+/// Takes a row that didn't change over into a table where a cell above goes on in it, or could. False when it has to be read.
+fn State.merge_row(mut r: State, mut t: TableSource, found: FoundRow, index: u64, mut above: Vec<Row>) -> bool {
+    let .Some(at) = found.same else { return false }
+    if !t.before.is_same || !t.has_same_kind(at, index) || !r.is_open(t.before.rows[at].before) { return false }
+    // The last row of such a cell gave it its lower border.
+    for cell in t.before.rows[at].cells { if cell.merge == .Starts && cell.rows > 1 { return false } }
+    let row = t.before.take_row(at)
+    let is_other = false
+    for c in 0..row.cells.len() {
+        let rows = t.merge(row.cells[c], Origins { row: index, cell: c }, mut above, mut r)
+        if rows != row.cells[c].rows { is_other = true }
+        row.cells[c].rows = rows
+    }
+    if is_other { row.stamp = r.next_stamp() }
+    t.is_merging = has_origin(t.merging)
+    row.goes_on = t.is_merging
+    r.items += row.items
+    r.go_on(row.before, row.after)
+    above.push(row)
+    true
+}
+
+fn has_origin(merging: Vec<Option<Origins>>) -> bool {
+    for m in merging { if m.is_some() { return true } }
+    false
+}
+
+/// Notes that a cell is one with those below or above it. Gives the rows that it has.
+fn TableSource.merge(mut t: TableSource, cell: Cell, place: Origins, mut above: Vec<Row>, mut r: State) -> u64 {
+    if cell.merge == .GoesOn {
+        let .Some(o) = t.merging[std.num.min(cell.column, t.columns)] else { return 1 }
+        // In a damaged table that can be a cell of the same row.
+        if o.row >= above.len() { return 0 }
+        above[o.row].cells[o.cell].rows += 1
+        // The lower border of such a cell is that of its last row.
+        above[o.row].cells[o.cell].borders.bottom = cell.borders.bottom
+        above[o.row].stamp = r.next_stamp()
+        return 0
+    }
+    let origin: Option<Origins> = if cell.merge == .Starts { .Some(place) } else { .None }
+    for at in cell.column..std.num.min(cell.column + cell.span, t.merging.len()) { t.merging[at] = origin }
+    1
+}
+
+/// All that a table says about itself, and its style with that.
+fn table_head(src: Source, node: office_files.NodeId) -> (Table, TableStyle) {
     let x: view office_files.Xml = src.x
     let formats: view Formats = src.formats
     let theme: view Theme = formats.theme
     let out = Table {
-        id: src.docx.id_of(src.tree, node), stamp, node, style: .None, grid: [], width: .Auto, indent: 0.0, justify: .None,
+        id: src.docx.id_of(src.tree, node), stamp: 0, node, style: .None, grid: [], width: .Auto, indent: 0.0, justify: .None,
         is_fixed: false, rows: [], float: .None, is_rtl: false,
     }
     let look = TableLook.of(x, node)
@@ -270,6 +479,7 @@ fn State.table(mut r: State, src: Source, node: office_files.NodeId) -> Table {
     let margins = Margins {}
     let indent: Option<f64> = .None
     if x.child(node, "tblPr") is .Some(props) {
+        out.props = .Some(props)
         if x.val(props, "tblStyle") is .Some(id) { if formats.styles.has(id) { out.style = .Some(id) } }
         if x.child(props, "tblBorders") is .Some(b) { borders = Borders.read(x, b, theme) }
         if x.child(props, "tblCellMar") is .Some(m) { margins = Margins.read(x, m) }
@@ -294,26 +504,26 @@ fn State.table(mut r: State, src: Source, node: office_files.NodeId) -> Table {
     style.format.borders = borders.over(style.format.borders)
     style.format.margins = margins.over(style.format.margins)
     out.indent = indent ?? (style.format.indent ?? 0.0)
-    let found: Vec<FoundRow> = []
-    find_rows(x, node, 0, mut found)
-    let columns = out.grid.len()
-    for row in found { columns = std.num.max(columns, row.columns) }
-    out.columns = columns
-    // For each column, the cell whose rows go on in it.
-    let merging: Vec<Option<Origins>> = Vec.filled(columns + 1, .None)
-    for i in 0..found.len() {
-        let row = r.row(src, found[i], i, found.len(), columns, mut style, mut merging, mut out.rows)
-        out.rows.push(row)
-    }
-    out
+    (out, style)
 }
 
-fn State.row(mut r: State, src: Source, found: FoundRow, index: u64, count: u64, columns: u64, mut style: TableStyle,
-    mut merging: Vec<Option<Origins>>, mut above: Vec<Row>,
-) -> Row {
+/// Reads a row. The blocks of its cells that didn't change are taken from the row before.
+fn State.row(mut r: State, src: Source, mut found: FoundRow, index: u64, mut t: TableSource, mut above: Vec<Row>) -> Row {
     let x: view office_files.Xml = src.x
     let theme: view Theme = src.formats.theme
-    let out = Row { node: found.node, height: .None, is_header: false, cant_split: false, cells: [], change: .None }
+    if found.same.is_some() {
+        found.columns = 0
+        find_cells(x, found.node, 0, mut found)
+    }
+    let columns = t.columns
+    let out = Row { node: found.node, stamp: r.next_stamp(), height: .None, is_header: false, cant_split: false, cells: [], change: .None }
+    out.columns = std.num.min(found.columns, 0xffff_ffff).to_u32()
+    out.before = r.open_place()
+    let first_item = r.items
+    let old: Vec<Cell> = []
+    if found.old is .Some(at) { old = t.before.take_row(at).cells }
+    let finder = Finder.new()
+    let last_item: u64 = 0
     let column: u64 = 0
     if x.child(found.node, "trPr") is .Some(props) {
         column = std.num.min(count_of(x.val(props, "gridBefore") ?? "") ?? 0, columns)
@@ -330,11 +540,13 @@ fn State.row(mut r: State, src: Source, found: FoundRow, index: u64, count: u64,
             out.change = .Some(change_at(x, n, true))
         }
     }
-    let table_borders = style.format.borders
+    let table_borders = t.style.format.borders
     if x.path(found.node, ["tblPrEx", "tblBorders"]) is .Some(b) { table_borders = Borders.read(x, b, theme).over(table_borders) }
+    out.cells = Vec.with_capacity(found.cells.len())
     for cell in found.cells {
-        let place = CellPlace { row: index, rows: count, column, span: cell.span, columns }
-        let known = style.text_place(style.key_of(place))
+        let place = CellPlace { row: index, rows: t.count, column, span: cell.span, columns }
+        let key = t.style.key_of(place)
+        let known = t.style.text_place(key)
         let borders = Borders {}
         let fill: Option<Ink> = .None
         let margins = Margins {}
@@ -342,8 +554,7 @@ fn State.row(mut r: State, src: Source, found: FoundRow, index: u64, count: u64,
             node: cell.node, column, span: cell.span, rows: 1, width: .None, margins: Sides {}, borders: Borders {}, fill: .None,
             align: .Top, is_vertical: false, blocks: [],
         }
-        // Whether the cell is one with the cell above, or with those below.
-        let (is_merged, is_going_on): (bool, bool) = (false, false)
+        made.key = key.to_u32()
         if x.child(cell.node, "tcPr") is .Some(props) {
             if x.child(props, "tcBorders") is .Some(b) { borders = Borders.read(x, b, theme) }
             fill = shading(x, props, theme)
@@ -355,32 +566,46 @@ fn State.row(mut r: State, src: Source, found: FoundRow, index: u64, count: u64,
                 _ => false
             }
             if x.child(props, "vMerge") is .Some(m) {
-                is_going_on = !x.attr_is(m, "val", "restart")
-                is_merged = true
+                made.merge = if x.attr_is(m, "val", "restart") { .Starts } else { .GoesOn }
+                out.has_merged = true
             }
         }
-        keep(mut fill, style.known[known].fill)
+        keep(mut fill, t.style.known[known].fill)
         if fill is .Some(ink) { made.fill = ink.color() }
-        made.borders = style.borders_of(borders, known, place, table_borders)
-        let all = margins.over(style.format.margins)
+        made.borders = t.style.borders_of(borders, known, place, table_borders)
+        let all = margins.over(t.style.format.margins)
         made.margins = Sides { top: all.top ?? 0.0, left: all.left ?? 5.4, bottom: all.bottom ?? 0.0, right: all.right ?? 5.4 }
-        if is_going_on {
-            if merging[std.num.min(column, columns)] is .Some(o) {
-                above[o.row].cells[o.cell].rows += 1
-                // The lower border of such a cell is that of its last row.
-                above[o.row].cells[o.cell].borders.bottom = made.borders.bottom
-                made.rows = 0
+        made.rows = t.merge(made, Origins { row: index, cell: out.cells.len() }, mut above, mut r)
+        let blocks = Old.none()
+        if !old.is_empty() && cell.node.index() < r.node_count {
+            let place = finder.find(cell.node, old.len()) { at => old[at].node.index() }
+            if place is .Some(at) {
+                let has_same_text = t.before.has_same_style && (old[at].key.to_u64() ^ key) & t.before.about_text == 0
+                blocks = Old.of(std.mem.take(mut old[at].blocks), has_same_text)
+                if has_items(blocks.blocks) {
+                    if at < last_item { r.has_other_items = true }
+                    last_item = at
+                }
             }
-        } else {
-            let origin: Option<Origins> = if is_merged { .Some(Origins { row: index, cell: out.cells.len() }) } else { .None }
-            for at in column..std.num.min(column + cell.span, merging.len()) { merging[at] = origin }
         }
-        let text: view CellText = style.known[known].text
-        r.read_blocks(src, cell.node, .Some(text), mut made.blocks)
+        let text: view CellText = t.style.known[known].text
+        made.blocks = Vec.with_capacity(std.num.max(blocks.blocks.len(), 1))
+        r.read_blocks(src, cell.node, .Some(text), mut blocks, mut made.blocks)
+        r.finish_old(blocks)
         out.cells.push(made)
         column += cell.span
     }
+    for cell in old { if has_items(cell.blocks) { r.has_other_items = true } }
+    if out.has_merged || t.is_merging { t.is_merging = has_origin(t.merging) }
+    out.goes_on = t.is_merging
+    out.items = r.items - first_item
+    out.after = r.open_place()
     out
+}
+
+fn has_items(blocks: Vec<Block>) -> bool {
+    for b in blocks { if b.items() > 0 { return true } }
+    false
 }
 
 fn table_anchor(x: office_files.Xml, node: office_files.NodeId) -> Anchor {

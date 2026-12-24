@@ -38,6 +38,7 @@ fn State.object(mut r: State, src: Source, node: office_files.NodeId) -> Option<
             next = x.next_element(item)
         }
     }
+    trim(mut out.shapes)
     .Some(out)
 }
 
@@ -201,7 +202,9 @@ fn State.box_text(mut r: State, src: Source, content: office_files.NodeId, color
     let text = CellText {}
     if color is .Some(c) { text.run.color = .Some(.Color(c)) }
     let out: Vec<Block> = []
-    r.read_blocks(src, content, .Some(text), mut out)
+    let none = Old.none()
+    r.read_blocks(src, content, .Some(text), mut none, mut out)
+    trim(mut out)
     r.open = around
     r.depth -= 1
     out
@@ -347,7 +350,7 @@ fn State.vml(mut r: State, src: Source, node: office_files.NodeId) -> Option<Obj
         }
     }
     let anchor: Option<Anchor> = if (css.get_cloned("position") ?? "") == "absolute" { .Some(vml_anchor(css)) } else { .None }
-    .Some(Object { node, width, height, name: x.attr(item, "id") ?? "", alt: x.attr(item, "alt") ?? "", anchor, shapes: [made] })
+    .Some(Object { node, width, height, name: x.attr(item, "id") ?? "", alt: x.attr(item, "alt") ?? "", anchor, shapes: only(made) })
 }
 
 fn vml_shape(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {

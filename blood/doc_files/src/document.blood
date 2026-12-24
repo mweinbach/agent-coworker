@@ -32,6 +32,8 @@ pub struct Docx {
     priv opened: office_files.PackageVersion,
     /// The last version that was marked, or gone to.
     priv last: office_files.PackageVersion,
+    /// What it takes to read the parts as they were when they were opened.
+    priv load: Load,
 }
 
 struct LoadedPart { name: str, tree: u64 }
@@ -64,7 +66,7 @@ pub fn Docx.open(move bytes: Vec<u8>) -> Docx fails { Error } {
     let d = Docx {
         package, main: 0, formats: Formats.new(), formats_version: 1, parts: [], ids: [], file_ids: std.BTreeSet.new(),
         next_id: 0, formats_from: [], original: nowhere, opened: nowhere,
-        last: nowhere,
+        last: nowhere, load: Load {},
     }
     d.main = d.open_part(main)?
     let x: view office_files.Xml = d.package.trees[d.main]
@@ -86,6 +88,7 @@ pub fn Docx.open(move bytes: Vec<u8>) -> Docx fails { Error } {
         d.ids[tree].seen = .Some(d.package.trees[tree].version())
     }
     d.refresh_formats()
+    d.check_load()?
     d
 }
 
@@ -107,18 +110,36 @@ fn Docx.open_part(mut d: Docx, name: str) -> u64 fails { Error } {
     while d.ids.len() < d.package.trees.len() { d.ids.push(Ids.new("")) }
     let ids = Ids.new(own)
     let count: u64 = 0
+    let load = std.mem.replace(mut d.load, Load {})
+    let links = load.links
+    let open = OpenLoad.new()
+    // The element after the copy for older programs that this is in.
+    let copy_end: Option<office_files.NodeId> = .None
+    let is_in_copy = false
     let x: view office_files.Xml = d.package.trees[tree]
     let at: Option<office_files.NodeId> = .Some(x.root())
     while at is .Some(node) {
-        let is_old_copy = x.is(node, "mc:Fallback")
-        at = if is_old_copy { x.next_after(x.root(), node) } else { x.next_inside(x.root(), node) }
-        if is_old_copy || !x.is(node, "p") { continue }
+        if is_in_copy && at == copy_end { is_in_copy = false }
+        at = x.next_inside(x.root(), node)
+        load.add(x, node, mut open)
+        if is_in_copy { continue }
+        if x.is(node, "mc:Fallback") {
+            is_in_copy = true
+            copy_end = x.next_after(x.root(), node)
+        }
+        if !x.is(node, "p") { continue }
         count += 1
         if count > MAX_PARAGRAPHS { fail error("The document has too many paragraphs.") }
         let .Some(raw) = x.attr(node, "paraId") else { continue }
         if id_number(raw) is .Some(id) { if d.file_ids.insert(id) { ids.set(id, node) } }
     }
     d.ids[tree] = ids
+    if load.links > links {
+        for r in relations_of(d.package, own) {
+            load.longest_target = std.num.max(load.longest_target, std.num.max(heap_of(r.target), heap_of(r.path)))
+        }
+    }
+    d.load = load
     d.list_part(own, tree)
     tree
 }

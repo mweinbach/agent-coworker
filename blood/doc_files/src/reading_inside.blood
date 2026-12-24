@@ -2,7 +2,7 @@ namespace doc_files
 
 // Reading single paragraphs of a big table, or of another element of the body with many blocks.
 
-/// More changed paragraphs in one element are read with all of it.
+/// With more changed paragraphs in one element, all of its rows and blocks are gone through for them.
 priv const MAX_INSIDE: u64 = 16
 
 /// A cell on the way to a paragraph: the table is a block, and these are the places.
@@ -44,34 +44,31 @@ fn text_around(src: Source, blocks: Vec<Block>, steps: Vec<Step>, at: u64) -> Op
     .Some(style.known[known].text.clone())
 }
 
-/// The paragraph that a route leads to.
-fn has_same_place(blocks: Vec<Block>, route: Route, at: u64, para: Para) -> bool {
-    if at < route.steps.len() {
-        let step = route.steps[at]
-        let .Some(table) = blocks[step.block].table() else { return false }
-        return has_same_place(table.rows[step.row].cells[step.cell].blocks, route, at + 1, para)
-    }
-    // The number of an item is worked out with all others, and a table has the name of its first paragraph.
-    let .Some(old) = blocks[route.block].para() else { return false }
-    (old.props.num_id ?? 0) == 0 && old.id == para.id
+/// Takes the paragraph out that a route leads to.
+fn take_para(mut blocks: Vec<Block>, route: Route, at: u64) -> Block {
+    if at == route.steps.len() { return std.mem.replace(mut blocks[route.block], Block.gone()) }
+    let step = route.steps[at]
+    take_para(mut blocks[step.block].tables[0].rows[step.row].cells[step.cell].blocks, route, at + 1)
 }
 
-/// Puts a paragraph where a route leads. The tables around it get new stamps, as they have something new in them.
-fn put_para(mut blocks: Vec<Block>, route: Route, at: u64, move para: Para, mut state: State) {
+/// Puts a paragraph where a route leads. With `has_changed` what is around it gets new stamps, as it has something new in it.
+fn put_para(mut blocks: Vec<Block>, route: Route, at: u64, move para: Block, has_changed: bool, mut state: State) {
     if at == route.steps.len() {
-        blocks[route.block] = Block.of_para(para)
+        blocks[route.block] = para
         return
     }
     let step = route.steps[at]
-    blocks[step.block].tables[0].stamp = state.next_stamp()
-    put_para(mut blocks[step.block].tables[0].rows[step.row].cells[step.cell].blocks, route, at + 1, para, mut state)
+    if has_changed {
+        blocks[step.block].tables[0].stamp = state.next_stamp()
+        blocks[step.block].tables[0].rows[step.row].stamp = state.next_stamp()
+    }
+    put_para(mut blocks[step.block].tables[0].rows[step.row].cells[step.cell].blocks, route, at + 1, para, has_changed, mut state)
 }
 
-/// Reads only the paragraphs that changed in an element of the body. False, when all of it has to be read.
+/// Reads only the paragraphs that changed in an element of the body. False, when more of it has to be read.
 fn Reading.read_inside(mut r: Reading, src: Source, place: u64, stale: Stale, mut state: State) -> bool {
     let .Some(child) = stale.nodes.get_view(r.children[place].node.index()) else { return false }
-    let is_apart = r.children[place].is_apart && r.children[place].after == 0 && r.open_before(place) == 0
-    if child.is_whole || !is_apart { return false }
+    if child.is_whole { return false }
     for node in child.paras {
         let path: Vec<office_files.NodeId> = [node]
         let at = node
@@ -82,18 +79,31 @@ fn Reading.read_inside(mut r: Reading, src: Source, place: u64, stale: Stale, mu
         let .Some(route) = find_route(r.content.blocks, r.children[place].first, r.end_of(place), path, []) else { return false }
         let texts: Vec<CellText> = []
         if text_around(src, r.content.blocks, route.steps, 0) is .Some(text) { texts.push(text) }
-        state.open = Open.new()
-        state.asked = std.BTreeSet.new()
-        state.known = []
-        state.next_known = 0
-        state.depth = route.steps.len()
-        let para = state.para(src, node, texts.get_view(0))
-        state.depth = 0
-        let is_same = state.open.is_empty() && state.numbers.is_empty() && has_same_place(r.content.blocks, route, 0, para)
-        state.numbers = []
-        if !is_same { return false }
-        for id in state.asked.to_vec_cloned() { if !r.children[place].relations.contains(id) { r.children[place].relations.push("$id") } }
-        put_para(mut r.content.blocks, route, 0, para, mut state)
+        let old = take_para(mut r.content.blocks, route, 0)
+        let is_same = false
+        if old.para() is .Some(was) {
+            state.set_open(was.before)
+            state.asked = std.BTreeSet.new()
+            was.add_numbers(mut state.known)
+            state.depth = route.steps.len()
+            let has_other_items = state.has_other_items
+            let para = state.para(src, node, texts.get_view(0))
+            state.depth = 0
+            // What is after it stays as it is, and a table has the name of its first paragraph.
+            is_same = state.is_open(was.after) && para.items == was.items && para.id == was.id
+            if is_same {
+                for id in state.asked.to_vec_cloned() {
+                    if !r.children[place].relations.contains(id) { r.children[place].relations.push("$id") }
+                }
+                put_para(mut r.content.blocks, route, 0, Block.of_para(para), true, mut state)
+            } else {
+                state.has_other_items = has_other_items
+            }
+        }
+        if !is_same {
+            put_para(mut r.content.blocks, route, 0, old, false, mut state)
+            return false
+        }
     }
     r.read_count += 1
     true

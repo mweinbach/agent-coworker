@@ -31,7 +31,7 @@ fn space_of(points: Option<f64>, is_auto: Option<bool>) -> f64 {
 fn space_after(p: doc_files.ParaProps) -> f64 { space_of(p.after, p.after_auto) }
 
 fn has_same_borders(a: doc_files.ParaProps, b: doc_files.ParaProps) -> bool {
-    a.top == b.top && a.bottom == b.bottom && a.left_border == b.left_border && a.right_border == b.right_border && a.between == b.between
+    a.top() == b.top() && a.bottom() == b.bottom() && a.left_border() == b.left_border() && a.right_border() == b.right_border() && a.between() == b.between()
         && a.left == b.left && a.right == b.right
 }
 
@@ -40,17 +40,17 @@ fn para_at(blocks: [doc_files.Block], i: u64) -> Option<view doc_files.Para> { i
 /// The room around a paragraph or table. `last` is the paragraph right before it, and `after` the space below that.
 fn edges_after(env: Env, blocks: [doc_files.Block], i: u64, last: Option<view doc_files.Para>, after: f64, before: f64) -> Edges {
     let .Some(p) = para_at(blocks, i) else { return Edges { gap: after, top: 0.0, bottom: 0.0, after: 0.0, is_joined: false } }
-    let out = Edges { gap: 0.0, top: border_room(p.props.top), bottom: border_room(p.props.bottom), after: space_after(p.props), is_joined: false }
+    let out = Edges { gap: 0.0, top: border_room(p.props.top()), bottom: border_room(p.props.bottom()), after: space_after(p.props), is_joined: false }
     let (over, under) = (after, before)
     if last is .Some(l) {
         if l.props.style == p.props.style {
             if p.props.contextual == .Some(true) { under = 0.0 }
             if l.props.contextual == .Some(true) { over = 0.0 }
         }
-        out.is_joined = (l.props.top.is_some() || l.props.left_border.is_some()) && has_same_borders(l.props, p.props)
+        out.is_joined = (l.props.top().is_some() || l.props.left_border().is_some()) && has_same_borders(l.props, p.props)
     }
     out.gap = if env.settings.add_spacing { over + under } else { std.f64.max(over, under) }
-    if p.props.bottom.is_some() {
+    if p.props.bottom().is_some() {
         if para_at(blocks, i + 1) is .Some(next) { if has_same_borders(p.props, next.props) { out.bottom = 0.0 } }
     }
     out
@@ -59,7 +59,7 @@ fn edges_after(env: Env, blocks: [doc_files.Block], i: u64, last: Option<view do
 /// Moves the space above a paragraph that shares a box with the one before it into that box.
 fn Edges.join(mut e: Edges, p: doc_files.ParaProps) {
     if !e.is_joined { return }
-    e.top = border_room(p.between) + e.gap
+    e.top = border_room(p.between()) + e.gap
     e.gap = 0.0
 }
 

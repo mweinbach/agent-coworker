@@ -244,9 +244,9 @@ fn Pages.kept_height(
             height += edges_after(p.env(s), blocks[0..end], i, last, after, before).gap
             let size = p.para_at(here)
             let count = size.lines.len()
-            height += border_room(next.props.top)
+            height += border_room(next.props.top())
             if next.props.keep_next == .Some(true) {
-                height += size.height_of(0, count) + border_room(next.props.bottom)
+                height += size.height_of(0, count) + border_room(next.props.bottom())
                 above = i
                 continue
             }

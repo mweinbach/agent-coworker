@@ -204,22 +204,22 @@ fn Painter.para(
 /// Draws the color and the borders of a paragraph.
 fn Painter.para_box(mut c: Painter, props: doc_files.ParaProps, at: ParaPlace, height: f64) {
     let indents = indents_of(props)
-    let left = at.x + indents.left + std.f64.min(indents.first, 0.0) - border_room(props.left_border)
-    let right = at.x + at.width - indents.right + border_room(props.right_border)
+    let left = at.x + indents.left + std.f64.min(indents.first, 0.0) - border_room(props.left_border())
+    let right = at.x + at.width - indents.right + border_room(props.right_border())
     if color_in(props.fill) is .Some(color) { c.add(drawing.Op.fill_rect(drawing.Rect { x: left, y: at.y, w: std.f64.max(right - left, 0.0), h: height }, color)) }
     if at.is_start && at.top > 0.0 {
-        let edge = if at.is_joined { props.between } else { props.top }
+        let edge = if at.is_joined { props.between() } else { props.top() }
         let y = at.y + half_width(edge)
         c.border(edge, drawing.Point.at(left, y), drawing.Point.at(right, y))
     }
     if at.is_end && at.bottom > 0.0 {
-        let y = at.y + height - half_width(props.bottom)
-        c.border(props.bottom, drawing.Point.at(left, y), drawing.Point.at(right, y))
+        let y = at.y + height - half_width(props.bottom())
+        c.border(props.bottom(), drawing.Point.at(left, y), drawing.Point.at(right, y))
     }
-    let x = left + half_width(props.left_border)
-    c.border(props.left_border, drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
-    x = right - half_width(props.right_border)
-    c.border(props.right_border, drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
+    let x = left + half_width(props.left_border())
+    c.border(props.left_border(), drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
+    x = right - half_width(props.right_border())
+    c.border(props.right_border(), drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
 }
 
 /// Notes where the characters of a line are. `offset` is where the text of its layout begins, `y` is the top of the line,

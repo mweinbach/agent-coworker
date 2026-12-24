@@ -33,6 +33,21 @@ fn Open.is_empty(o: Open) -> bool { o.fields.is_empty() && o.comments.is_empty()
 @derive(Eq)
 struct Number { list: i64, level: u64, text: str }
 
+/// The numbers in a paragraph and its text boxes, in their order.
+fn Para.add_numbers(p: Para, mut out: Vec<Number>) {
+    if p.items == 0 { return }
+    if !p.number.is_empty() { out.push(p.number[0].clone()) }
+    for o in p.objects { for s in o.shapes { add_numbers_in(s.text, mut out) } }
+}
+
+fn add_numbers_in(blocks: Vec<Block>, mut out: Vec<Number>) {
+    for b in blocks {
+        if b.items() == 0 { continue }
+        if b.para() is .Some(p) { p.add_numbers(mut out) }
+        if b.table() is .Some(t) { for row in t.rows { for cell in row.cells { add_numbers_in(cell.blocks, mut out) } } }
+    }
+}
+
 /// What blocks are read from.
 @derive(Copy)
 struct Source {
@@ -53,25 +68,40 @@ struct State {
     counters: Counters,
     /// What the blocks before this one began and did not end.
     open: Open,
-    /// The numbers of the items so far, until someone takes them.
-    numbers: Vec<Number>,
+    /// All that went on between two blocks. The first is nothing. Those next to each other mostly have the same.
+    opens: Vec<Open>,
+    /// The place of the last one that was asked for.
+    last_open: u32,
     /// Whether the items get the numbers that come next. If not, theirs were worked out before.
     is_counting: bool,
+    /// The numbers of the paragraph that is read again.
     known: Vec<Number>,
     next_known: u64,
     /// Whether an item was not the one that the known number was for.
     has_other_items: bool,
-    /// Whether a paragraph began in a field or a comment.
-    has_carried: bool,
+    /// How many paragraphs with a number there were so far.
+    items: u32,
     /// The stamp for the next block. 0 when there are none.
     stamp: u64,
     depth: u64,
+    /// How many paragraphs are being read: more than one for those in a text box.
+    inside: u64,
+    /// The nodes that changed since the last time, and those that have one in them. Each has a bit.
+    dirty: Vec<u64>,
+    /// Nodes from this number on weren't there the last time.
+    node_count: u64,
+    /// Empty lists with room, for the next paragraph.
+    spare: Spare,
 }
+
+/// The lists of a paragraph while it is read. What is kept of them has no more room than it needs.
+struct Spare { looks: Vec<RunProps> = [], pieces: Vec<Piece> = [], text: str = "" }
 
 fn State.new() -> State {
     State {
-        relations: .None, asked: std.BTreeSet.new(), counters: Counters.new(), open: Open.new(), numbers: [], is_counting: true, known: [], next_known: 0,
-        has_other_items: false, has_carried: false, stamp: 0, depth: 0,
+        relations: .None, asked: std.BTreeSet.new(), counters: Counters.new(), open: Open.new(), opens: only(Open.new()), last_open: 0,
+        is_counting: true, known: [], next_known: 0, has_other_items: false, items: 0, stamp: 0, depth: 0, inside: 0, dirty: [],
+        node_count: 0, spare: Spare {},
     }
 }
 
@@ -79,15 +109,39 @@ fn State.new() -> State {
 fn State.start_again(mut r: State) {
     r.counters = Counters.new()
     r.open = Open.new()
-    r.numbers = []
     r.asked = std.BTreeSet.new()
+}
+
+/// The place of what goes on now.
+fn State.open_place(mut r: State) -> u32 {
+    if r.open.is_empty() { return 0 }
+    if r.opens[r.last_open.to_u64()] != r.open {
+        r.last_open = (r.opens.len() - 1).to_u32()
+        if r.opens[r.last_open.to_u64()] != r.open {
+            r.opens.push(r.open.clone())
+            r.last_open += 1
+        }
+    }
+    r.last_open
+}
+
+/// Whether what goes on now is what went on at a place.
+fn State.is_open(r: State, place: u32) -> bool {
+    if place == 0 || r.open.is_empty() { place == 0 && r.open.is_empty() } else { r.opens[place.to_u64()] == r.open }
+}
+
+fn State.set_open(mut r: State, place: u32) {
+    if place == 0 && r.open.is_empty() { return }
+    r.open = r.opens[place.to_u64()].clone()
+    r.last_open = place
 }
 
 /// The blocks right inside of an element of a part, whose tree this is.
 pub fn Docx.blocks_in(d: Docx, tree: u64, parent: office_files.NodeId) -> Vec<Block> {
     let out: Vec<Block> = []
     let r = State.new()
-    r.read_blocks(d.source(tree), parent, .None, mut out)
+    let none = Old.none()
+    r.read_blocks(d.source(tree), parent, .None, mut none, mut out)
     out
 }
 
@@ -100,7 +154,7 @@ pub fn Docx.one_para(d: Docx, at: At) -> Para {
 /// One table for itself.
 pub fn Docx.one_table(d: Docx, at: At) -> Table {
     let r = State.new()
-    r.table(d.source(at.tree), at.node)
+    r.table(d.source(at.tree), at.node, Block.gone())
 }
 
 fn State.next_stamp(mut r: State) -> u64 {
@@ -109,26 +163,44 @@ fn State.next_stamp(mut r: State) -> u64 {
     r.stamp - 1
 }
 
-fn State.read_blocks(mut r: State, src: Source, parent: office_files.NodeId, cell: Option<view CellText>, mut out: Vec<Block>) {
+/// Reads all blocks in an element. Those that are in `old` and didn't change are taken from there.
+fn State.read_blocks(
+    mut r: State, src: Source, parent: office_files.NodeId, cell: Option<view CellText>, mut old: Old, mut out: Vec<Block>,
+) {
     let next = src.x.first_element(parent)
     while next is .Some(node) {
-        r.read_child(src, node, cell, mut out)
+        r.read_child(src, node, cell, mut old, mut out)
         next = src.x.next_element(node)
     }
 }
 
 /// Reads one element among blocks, which can hold several of them.
-fn State.read_child(mut r: State, src: Source, node: office_files.NodeId, cell: Option<view CellText>, mut out: Vec<Block>) {
+fn State.read_child(
+    mut r: State, src: Source, node: office_files.NodeId, cell: Option<view CellText>, mut old: Old, mut out: Vec<Block>,
+) {
     match src.x.tag(node) {
-        "p" => out.push(Block.of_para(r.para(src, node, cell)))
+        "p" => {
+            let known = r.old_block(mut old, node)
+            if old.has_same_text && r.can_keep(known, node) {
+                r.keep(mut out, known)
+                return
+            }
+            if known.para() is .Some(p) { p.add_numbers(mut r.known) }
+            out.push(Block.of_para(r.para(src, node, cell)))
+        }
         "tbl" => {
             if r.depth >= MAX_NESTING { return }
+            let known = r.old_block(mut old, node)
+            if r.can_keep(known, node) {
+                r.keep(mut out, known)
+                return
+            }
             r.depth += 1
-            out.push(Block.of_table(r.table(src, node)))
+            out.push(Block.of_table(r.table(src, node, known)))
             r.depth -= 1
         }
-        "sdt" => if src.x.child(node, "sdtContent") is .Some(content) { r.read_blocks(src, content, cell, mut out) }
-        "customXml" | "ins" | "moveTo" => r.read_blocks(src, node, cell, mut out)
+        "sdt" => if src.x.child(node, "sdtContent") is .Some(content) { r.read_blocks(src, content, cell, mut old, mut out) }
+        "customXml" | "ins" | "moveTo" => r.read_blocks(src, node, cell, mut old, mut out)
         "commentRangeStart" => if src.x.attr(node, "id") is .Some(id) { r.start_comment(id) }
         "commentRangeEnd" => if src.x.attr(node, "id") is .Some(id) { r.end_comment(id) }
         _ => {}
@@ -195,7 +267,11 @@ struct Origin { run: office_files.NodeId, node: office_files.NodeId }
 
 fn State.para(mut r: State, src: Source, node: office_files.NodeId, cell: Option<view CellText>) -> Para {
     let stamp = r.next_stamp()
-    if !r.open.is_empty() { r.has_carried = true }
+    // The numbers and what goes on belong to the outermost paragraph, as only that one can be read by itself.
+    let is_outer = r.inside == 0
+    let before: u32 = if is_outer { r.open_place() } else { 0 }
+    let first_item = r.items
+    r.inside += 1
     let theme: view Theme = src.formats.theme
     let ppr = src.x.child(node, "pPr")
     let direct = if ppr is .Some(p) { ParaProps.read(src.x, p, theme) } else { ParaProps {} }
@@ -206,25 +282,63 @@ fn State.para(mut r: State, src: Source, node: office_files.NodeId, cell: Option
     } else {
         resolved.run.clone()
     }
-    let label: Option<Label> = .None
-    if resolved.para.num_id is .Some(id) { if id != 0 { label = r.label(src, id, resolved.para.num_level ?? 0, mark) } }
+    let number: Vec<Number> = []
+    if resolved.para.num_id is .Some(id) { if id != 0 { number = r.number(src, id, resolved.para.num_level ?? 0) } }
+    let label: Option<Label> = if number.is_empty() { .None } else { label_of_item(src.formats, number[0], mark) }
     let Resolved { para: props, run: base } = resolved
+    let Spare { looks, pieces, text } = std.mem.replace(mut r.spare, Spare {})
+    looks.push(mark)
     let d = Draft {
         para: Para {
-            id: src.docx.id_of(src.tree, node), stamp, node, props, looks: [mark], text: "", pieces: [], label,
+            id: src.docx.id_of(src.tree, node), stamp, node, props, looks, text, pieces, label, mark_changes: [],
             section: if ppr is .Some(p) { src.x.child(p, "sectPr") } else { .None },
-            mark_change: if mark_node is .Some(m) { mark_change(src.x, m) } else { .None },
-            comments: [], bookmarks: [], links: [], fields: [], changes: [], objects: [], details: [],
+            comments: [], bookmarks: [], links: [], fields: [], changes: [], objects: [], details: [], number, items: 0, before, after: 0,
         },
         base, plain: if mark_node.is_none() { .Some(0) } else { .None }, comments: [], shown: .None,
     }
+    if mark_node is .Some(m) { if mark_change(src.x, m) is .Some(change) { d.para.mark_changes = only(change) } }
     for id in r.open.comments { d.comments.push(Span { id: "$id", start: 0, end: 0 }) }
     r.inline(src, mut d, node, Context {}, 0)
     let end = d.para.text.len()
     for span in d.comments { d.para.comments.push(Span { id: "${span.id}", start: span.start, end }) }
     for field in mut r.open.fields { field.pieces = .None }
     let Draft { para, .. } = d
+    r.fit(mut para)
+    r.inside -= 1
+    para.items = r.items - first_item
+    if is_outer {
+        para.after = r.open_place()
+        if !r.is_counting && r.next_known != r.known.len() { r.has_other_items = true }
+        r.known.clear()
+        r.next_known = 0
+    }
     para
+}
+
+/// Gives the lists of a paragraph that is finished the room that they need, and keeps the ones with more for the next.
+fn State.fit(mut r: State, mut para: Para) {
+    let looks: Vec<RunProps> = Vec.with_capacity(para.looks.len())
+    for look in mut para.looks { looks.push(std.mem.replace(mut look, RunProps {})) }
+    let pieces: Vec<Piece> = Vec.with_capacity(para.pieces.len())
+    pieces.append_copy(para.pieces)
+    let text = para.text.clone()
+    let spare = Spare {
+        looks: std.mem.replace(mut para.looks, looks), pieces: std.mem.replace(mut para.pieces, pieces), text: std.mem.replace(mut para.text, text),
+    }
+    trim(mut para.props.tabs)
+    trim(mut para.comments)
+    trim(mut para.bookmarks)
+    trim(mut para.links)
+    trim(mut para.fields)
+    trim(mut para.changes)
+    trim(mut para.objects)
+    trim(mut para.details)
+    // One huge paragraph doesn't leave its room behind.
+    if spare.text.len() > 65536 || spare.pieces.len() > 1024 || spare.looks.len() > 256 { return }
+    spare.looks.clear()
+    spare.pieces.clear()
+    spare.text.clear()
+    r.spare = spare
 }
 
 /// Whether the mark of a paragraph was put in or taken out.
@@ -240,11 +354,17 @@ pub fn change_at(x: office_files.Xml, node: office_files.NodeId, is_insertion: b
     }
 }
 
-fn State.label(mut r: State, src: Source, list: i64, level: u64, mark: RunProps) -> Option<Label> {
-    if src.formats.numbering.level(list, level).is_none() { return .None }
-    let text = r.next_number(src, list, level)?
-    r.numbers.push(Number { list, level, text: "$text" })
-    let definition = src.formats.numbering.level(list, level)?
+/// The number of an item, in a list. Nothing for a list or level that isn't there.
+fn State.number(mut r: State, src: Source, list: i64, level: u64) -> Vec<Number> {
+    if src.formats.numbering.level(list, level).is_none() { return [] }
+    let .Some(text) = r.next_number(src, list, level) else { return [] }
+    r.items += 1
+    only(Number { list, level, text })
+}
+
+/// How the number of an item is shown. `mark` is the look of the end of its paragraph.
+fn label_of_item(formats: Formats, number: Number, mark: RunProps) -> Option<Label> {
+    let definition = formats.numbering.level(number.list, number.level)?
     let run = definition.run.clone()
     // Underlining the text doesn't underline its number.
     let under = mark.clone()
@@ -253,11 +373,12 @@ fn State.label(mut r: State, src: Source, list: i64, level: u64, mark: RunProps)
     run.fill_from(under)
     if run.hidden == .Some(true) { return .None }
     let font = run.font.clone() ?? ""
+    let text = number.text.clone()
     if is_symbol_font(font) || has_private(text) {
         run.font = .Some("Arial")
         text = in_any_font(text, font)
     }
-    .Some(Label { text, run, suffix: definition.suffix, justify: definition.justify, is_bullet: definition.is_bullet() })
+    .Some(Label { text, look: only(run), suffix: definition.suffix, justify: definition.justify, is_bullet: definition.is_bullet() })
 }
 
 fn State.next_number(mut r: State, src: Source, list: i64, level: u64) -> Option<str> {

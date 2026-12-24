@@ -100,7 +100,7 @@ fn Reader.end_level(mut r: Reader, outer: State) {
     let level = finished_level(move new, r.paras[r.state.para].para, r.texts[r.state.text].look.chars)
     if outer.dest == .Lists { return r.tables.add_level(move level) }
     let count = r.list_use.changes.len()
-    if count > 0 { r.list_use.changes[count - 1].look = .Some(level) }
+    if count > 0 { r.list_use.changes[count - 1].look = .Some(std.Box.new(level)) }
 }
 
 fn Reader.end_note(mut r: Reader, outer: State) {

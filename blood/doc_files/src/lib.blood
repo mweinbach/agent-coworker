@@ -9,7 +9,8 @@
 ///
 /// Different from Rust on purpose:
 /// - A document keeps its versions itself, as its package does. Nothing is copied for undo.
-/// - A key in a long table reads one paragraph and not the table. A new link or picture doesn't read the whole document again.
+/// - An edit in a long table reads only the paragraphs, cells and rows that changed. What is after a new item of a list only
+///   gets another number. A new link or picture doesn't read the whole document again.
 /// - A field ends where its end is, also when it began in an earlier paragraph. In Rust the rest of that paragraph stays in
 ///   the field, and an equation in a field is in none. A `w:fldSimple` in another field has its own instruction.
 /// - A link inside the document that has a relation leads to `#name`. Rust takes the name for a part.
@@ -19,7 +20,8 @@
 /// - Numbers may have spaces around them everywhere, and ones that are too big count as big and not as missing. Lengths are
 ///   `f64`. A turn is less than a full one. A share of the width is more than nothing and at most ten times all of it.
 /// - Everything has a limit: 16,384 columns in a table, 256 tab stops in a paragraph, 64 comments and 32 fields that go on at
-///   one place, 1,000,000 points in a group of shapes.
+///   one place, 1,000,000 points in a group of shapes. A document whose content would take more than about 2 GB of memory
+///   isn't opened, see `load.blood`. What is typed later isn't counted.
 /// - A header or footer that is outside of the file or missing is as if none was named.
 /// - What [[wml.Parts.build]] writes: no name can break the XML, a style that differs in mirrored indents says so, groups
 ///   deeper than 64 are left out, and [[MAX_BODY]] is for every part. [[wml.StyleIds]] takes the same time for each name.

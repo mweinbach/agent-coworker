@@ -88,10 +88,10 @@ fn Lists.read_uses(mut l: Lists, data: [u8], by_id: std.BTreeMap<u64, u64>, styl
             let .Some(start) = i32_at(data, at) else { break }
             let .Some(flags) = u32_at(data, at + 4) else { break }
             at += 8
-            let look: Option<doc_files.wml.ListLevel> = .None
+            let look: Option<Box<doc_files.wml.ListLevel>> = .None
             if flags & 0x20 != 0 {
-                look = read_level(data, mut at, styles)
-                if look.is_none() { break }
+                let .Some(level) = read_level(data, mut at, styles) else { break }
+                look = .Some(std.Box.new(level))
             }
             let start: Option<i64> = if flags & 0x10 != 0 { .Some(start) } else { .None }
             use_of.changes.push(doc_files.wml.LevelChange { level: flags & 0xf, start, look })

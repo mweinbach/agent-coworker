@@ -37,7 +37,8 @@ pub struct LevelChange {
     pub level: u64,
     /// Where to start again.
     pub start: Option<i64> = .None
-    pub look: Option<ListLevel> = .None
+    /// By itself, as few of the changes have one and it is large.
+    pub look: Option<Box<ListLevel>> = .None
 }
 
 /// A use of a list. [[ListPlace]] names its place in [[Parts.list_uses]], from 1.
@@ -65,7 +66,7 @@ fn numbering(lists: Vec<List>, uses: Vec<ListUse>) -> Option<str> {
             if change.level >= MAX_LEVELS { continue }
             out.push("<w:lvlOverride w:ilvl=\"${change.level}\">")
             if change.start is .Some(start) { out.push("<w:startOverride w:val=\"${between(start, 0, 32767)}\"/>") }
-            if change.look is .Some(look) { look.write(change.level, mut out) }
+            if change.look is .Some(look) { look.view().write(change.level, mut out) }
             out.push("</w:lvlOverride>")
         }
         out.push("</w:num>")

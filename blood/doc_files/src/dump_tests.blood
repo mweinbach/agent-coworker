@@ -119,11 +119,11 @@ fn Dump.para_props(mut d: Dump, p: ParaProps) {
         let align = if t.align is .Some(a) { short("$a") } else { "Clear" }
         d.put("tab", "${num(t.position)}/$align/${t.leader ?? 0}")
     }
-    d.border("top", p.top)
-    d.border("bottom", p.bottom)
-    d.border("leftb", p.left_border)
-    d.border("rightb", p.right_border)
-    d.border("between", p.between)
+    d.border("top", p.top())
+    d.border("bottom", p.bottom())
+    d.border("leftb", p.left_border())
+    d.border("rightb", p.right_border())
+    d.border("between", p.between())
     d.ink("fill", p.fill)
 }
 
@@ -145,7 +145,7 @@ fn Dump.para(mut d: Dump, p: Para) {
     d.put("text", quoted(p.text))
     d.para_props(p.props)
     d.on("section", p.section is .Some(_))
-    if p.mark_change is .Some(c) { d.change("mark", c) }
+    if p.mark_change() is .Some(c) { d.change("mark", c) }
     for c in p.comments { d.put("comment", "${quoted(c.id)}/${c.start}/${c.end}") }
     for b in p.bookmarks { d.put("bookmark", "${quoted(b.name)}/${b.at}") }
     d.depth += 1
@@ -157,7 +157,7 @@ fn Dump.para(mut d: Dump, p: Para) {
         d.put("suffix", "${short("${l.suffix}")}")
         d.justify(l.justify)
         d.on("bullet", l.is_bullet)
-        d.run(l.run)
+        d.run(l.run())
     }
     for piece in p.pieces { d.piece(p, piece) }
     d.depth -= 1

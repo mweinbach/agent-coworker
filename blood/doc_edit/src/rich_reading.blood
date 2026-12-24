@@ -33,7 +33,7 @@ priv fn RichReader.blocks(mut r: RichReader, c: Copied, blocks: Vec<doc_files.Bl
 priv fn is_drawn(b: Option<doc_files.Border>) -> bool { if b is .Some(border) { border.width > 0.0 } else { false } }
 
 priv fn RichReader.paragraph(mut r: RichReader, c: Copied, p: doc_files.Para, mut out: Vec<office_html.Block>) {
-    if p.text.is_empty() && p.label.is_none() && (is_drawn(p.props.bottom) || is_drawn(p.props.top)) {
+    if p.text.is_empty() && p.label.is_none() && (is_drawn(p.props.bottom()) || is_drawn(p.props.top())) {
         out.push(.Rule)
         return
     }

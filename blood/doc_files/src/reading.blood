@@ -44,7 +44,8 @@ pub fn Docx.notes(d: Docx, kind: str) -> Notes {
         let .Some(id) = note_id(x, node) else { continue }
         state.start_again()
         let blocks: Vec<Block> = []
-        state.read_blocks(src, node, .None, mut blocks)
+        let none = Old.none()
+        state.read_blocks(src, node, .None, mut none, mut blocks)
         out.add(Note { id, node, blocks })
     }
     out
@@ -61,15 +62,14 @@ fn note_id(x: office_files.Xml, node: office_files.NodeId) -> Option<str> {
 /// An element of the body, and what it has among the blocks.
 struct BodyChild {
     node: office_files.NodeId,
-    /// Its first block. Those up to that of the next one are its own.
-    first: u64,
     /// What was begun and not ended after it: a place in [[Reading.opens]].
     after: u32,
-    numbers: Vec<Number>,
+    /// Its first block. Those up to that of the next one are its own.
+    first: u64,
     /// The ids of the relations that it asked for.
     relations: Vec<str>,
-    /// Whether nothing that began in one of its paragraphs went on in another.
-    is_apart: bool,
+    /// How many paragraphs in it have a number in a list.
+    items: u32,
 }
 
 struct NotesSource {
@@ -97,16 +97,20 @@ pub struct Reading {
     priv opens: Vec<Open>,
     /// How many of these there were when all was read.
     priv first_opens: u64,
-    /// For each node, one more than its place in `children`, or 0.
+    /// For each node, one more than its place in `children`, or 0. One that isn't right in the body can have any.
     priv places: Vec<u32>,
+    /// How many nodes there were at the last update.
+    priv node_count: u64,
+    /// See [[State.spare]].
+    priv spare: Spare,
     priv notes: [NotesSource; 2],
 }
 
 pub fn Reading.new() -> Reading {
     Reading {
         content: Content.new(), read_count: 0, next_stamp: 1, seen: .None, formats_version: 0, part_count: 0, tree: 0, body: .None,
-        version: .None, relations: std.BTreeMap.new(), children: [], opens: [Open.new()],
-        first_opens: 1, places: [],
+        version: .None, relations: std.BTreeMap.new(), children: [], opens: only(Open.new()),
+        first_opens: 1, places: [], node_count: 0, spare: Spare {},
         notes: [
             NotesSource { kind: "footnotes", tree: .None, version: .None }, NotesSource { kind: "endnotes", tree: .None, version: .None },
         ],
@@ -118,6 +122,8 @@ struct StaleChild {
     /// The paragraphs in it that changed, when nothing around them did.
     paras: Vec<office_files.NodeId>,
     is_whole: bool,
+    /// Whether nothing of what was read before can be kept, as it is from something outside of the text.
+    is_other: bool,
 }
 
 /// What has to be read again.
@@ -127,7 +133,11 @@ struct Stale {
     nodes: std.BTreeMap<u64, StaleChild>,
     /// Whether the body has other elements than before, or in another order.
     is_moved: bool,
+    /// The nodes that are other ones now, or have others in them.
+    changed: Vec<office_files.NodeId>,
 }
+
+fn Stale.all_of_it() -> Stale { Stale { all: true, nodes: std.BTreeMap.new(), is_moved: false, changed: [] } }
 
 /// Brings the content up to date. This has to come after every edit and after every [[Docx.restore]], before the next edit.
 ///
@@ -169,6 +179,9 @@ fn Reading.state(mut r: Reading) -> State {
     let out = State.new()
     out.stamp = r.next_stamp
     out.is_counting = false
+    out.opens = std.mem.take(mut r.opens)
+    out.node_count = r.node_count
+    out.spare = std.mem.replace(mut r.spare, Spare {})
     out
 }
 
@@ -194,7 +207,7 @@ fn paragraph_in(x: office_files.Xml, top: office_files.NodeId, node: office_file
 }
 
 fn Stale.add(mut s: Stale, top: office_files.NodeId, para: Option<office_files.NodeId>) {
-    let child = s.nodes.remove(top.index()) ?? StaleChild { paras: [], is_whole: false }
+    let child = s.nodes.remove(top.index()) ?? StaleChild { paras: [], is_whole: false, is_other: false }
     match para {
         .Some(p) => if !child.paras.contains(p) { child.paras.push(p) }
         .None => child.is_whole = true
@@ -210,7 +223,7 @@ fn Reading.place_of(r: Reading, node: office_files.NodeId) -> Option<u64> {
 }
 
 fn Reading.find_stale(r: Reading, x: office_files.Xml, body: office_files.NodeId) -> Stale {
-    let out = Stale { all: true, nodes: std.BTreeMap.new(), is_moved: false }
+    let out = Stale.all_of_it()
     let .Some(version) = r.version else { return out }
     let .Some(nodes) = x.differences(version) else { return out }
     out.all = false
@@ -219,7 +232,8 @@ fn Reading.find_stale(r: Reading, x: office_files.Xml, body: office_files.NodeId
             // An element came, went, or moved.
             out.is_moved = true
         } else if top_of(x, body, node) is .Some(top) {
-            if x.is_element(top) { out.add(top, paragraph_in(x, top, node)) }
+            out.changed.push(node)
+            if x.is_element(top) { out.add(top, paragraph_in(x, body, node)) }
         }
     }
     out
@@ -232,7 +246,7 @@ enum New { Text, Relations, All }
 fn Reading.update_body(mut r: Reading, d: Docx, new: New) {
     let x: view office_files.Xml = d.package.trees[d.main]
     let body = d.body()
-    let stale = Stale { all: true, nodes: std.BTreeMap.new(), is_moved: false }
+    let stale = Stale.all_of_it()
     // After many edits most of what went on once is of no use.
     if new != .All && r.opens.len() < r.first_opens * 2 + 1000 { stale = r.find_stale(x, body) }
     if new != .Text {
@@ -242,6 +256,10 @@ fn Reading.update_body(mut r: Reading, d: Docx, new: New) {
                 for id in r.children[i].relations {
                     if relations.get_cloned(id) == r.relations.get_cloned(id) { continue }
                     stale.add(r.children[i].node, .None)
+                    if stale.nodes.remove(r.children[i].node.index()) is .Some(child) {
+                        child.is_other = true
+                        stale.nodes.insert(r.children[i].node.index(), child)
+                    }
                     break
                 }
             }
@@ -250,53 +268,48 @@ fn Reading.update_body(mut r: Reading, d: Docx, new: New) {
     }
     let state = r.state()
     state.relations = .Some(std.mem.take(mut r.relations))
-    let is_fitting = !stale.all && !stale.is_moved
-    if is_fitting { is_fitting = r.read_in_place(d, mut stale, mut state) }
-    if !is_fitting { r.rebuild(d, stale, mut state) }
+    if stale.all || stale.is_moved { r.rebuild(d, stale, mut state) } else { r.read_in_place(d, stale, mut state) }
     if state.has_other_items { r.count_again(d, mut state) }
     r.next_stamp = state.stamp
     r.relations = state.relations.take() ?? std.BTreeMap.new()
+    r.opens = std.mem.take(mut state.opens)
+    r.spare = std.mem.replace(mut state.spare, Spare {})
+    if stale.all { r.first_opens = r.opens.len() }
+    r.node_count = x.node_count()
 }
 
 /// What goes on in an element that others are before.
 fn Reading.open_before(r: Reading, place: u64) -> u32 { if place == 0 { 0 } else { r.children[place - 1].after } }
 
-/// The place of what goes on after an element, when `before` went on before it.
-fn Reading.open_place(mut r: Reading, open: Open, before: u32) -> u32 {
-    if open.is_empty() { return 0 }
-    let last = r.opens.len() - 1
-    if r.opens[before.to_u64()] == open { return before }
-    if r.opens[last] != open {
-        r.opens.push(open.clone())
-        last += 1
-    }
-    last.to_u32()
-}
-
 fn Reading.end_of(r: Reading, place: u64) -> u64 {
     if place + 1 < r.children.len() { r.children[place + 1].first } else { r.content.blocks.len() }
 }
 
-/// Reads one element of the body, in which `before` goes on. Items of lists get the numbers in `known`.
-fn Reading.read_body_child(mut r: Reading, src: Source, before: u32, node: office_files.NodeId, move known: Vec<Number>, mut state: State, mut out: Vec<Block>) -> BodyChild {
-    let count = known.len()
-    state.known = known
-    state.next_known = 0
-    state.open = r.opens[before.to_u64()].clone()
-    state.asked = std.BTreeSet.new()
-    state.has_carried = false
-    let first = out.len()
-    state.read_child(src, node, .None, mut out)
-    if state.next_known != count { state.has_other_items = true }
-    let after = r.open_place(state.open, before)
-    BodyChild {
-        node, first, after, numbers: std.mem.take(mut state.numbers), relations: state.asked.to_vec_cloned(),
-        is_apart: !state.has_carried,
-    }
+/// Takes the blocks of an element of the body, to use them again.
+fn Reading.take_blocks(mut r: Reading, place: u64) -> Vec<Block> {
+    let (first, end) = (r.children[place].first, r.end_of(place))
+    let out: Vec<Block> = Vec.with_capacity(end - first)
+    for i in first..end { out.push(std.mem.replace(mut r.content.blocks[i], Block.gone())) }
+    out
 }
 
-/// Reads elements that are where they were. False when one has more or fewer blocks than before.
-fn Reading.read_in_place(mut r: Reading, d: Docx, mut stale: Stale, mut state: State) -> bool {
+/// Reads one element of the body after what goes on at `before`. What didn't change in it is taken from `old`.
+fn State.read_body_child(mut r: State, src: Source, before: u32, node: office_files.NodeId, move old: Vec<Block>, mut out: Vec<Block>) -> BodyChild {
+    r.set_open(before)
+    r.asked = std.BTreeSet.new()
+    let first_item = r.items
+    let first = out.len()
+    let from = Old.of(old, true)
+    r.read_child(src, node, .None, mut from, mut out)
+    r.finish_old(from)
+    BodyChild { node, first, after: r.open_place(), items: r.items - first_item, relations: r.asked.to_vec_cloned() }
+}
+
+/// The relations of what was taken from before are those that it asked for then.
+fn BodyChild.keep_relations(mut c: BodyChild, old: Vec<str>) { for id in old { if !c.relations.contains(id) { c.relations.push("$id") } } }
+
+/// Reads elements again that are where they were.
+fn Reading.read_in_place(mut r: Reading, d: Docx, stale: Stale, mut state: State) {
     let src = d.source(d.main)
     let waiting: std.BTreeSet<u64> = std.BTreeSet.new()
     stale.nodes.for_each() { index, _ => if index < r.places.len() && r.places[index] != 0 { let _ = waiting.insert(r.places[index].to_u64() - 1) } }
@@ -306,6 +319,7 @@ fn Reading.read_in_place(mut r: Reading, d: Docx, mut stale: Stale, mut state: S
     let follows: Option<u64> = .None
     loop {
         let place: u64 = 0
+        let is_other = false
         if follows is .Some(f) {
             place = f
             if next < places.len() && places[next] == f { next += 1 }
@@ -314,28 +328,35 @@ fn Reading.read_in_place(mut r: Reading, d: Docx, mut stale: Stale, mut state: S
             next += 1
             if r.read_inside(src, place, stale, mut state) { continue }
         } else {
-            return true
+            return
         }
         follows = .None
+        // Single paragraphs don't need this, and it takes as long as there are nodes.
+        if state.dirty.is_empty() { state.mark_dirty(src.x, d.body(), stale.changed) }
+        if stale.nodes.get_view(r.children[place].node.index()) is .Some(child) { is_other = child.is_other }
         let blocks: Vec<Block> = []
-        let known = std.mem.take(mut r.children[place].numbers)
-        let node = r.children[place].node
-        let child = r.read_body_child(src, r.open_before(place), node, move known, mut state, mut blocks)
+        let old: Vec<Block> = if is_other { [] } else { r.take_blocks(place) }
+        let child = state.read_body_child(src, r.open_before(place), r.children[place].node, old, mut blocks)
         r.read_count += 1
-        let first = r.children[place].first
-        if blocks.len() != r.end_of(place) - first {
-            r.children[place].numbers = child.numbers
-            stale.add(child.node, .None)
-            return false
+        if is_other && r.children[place].items > 0 { state.has_other_items = true }
+        if !is_other { child.keep_relations(r.children[place].relations) }
+        if state.opens[child.after.to_u64()] != state.opens[r.children[place].after.to_u64()] && place + 1 < r.children.len() {
+            follows = .Some(place + 1)
         }
-        let is_other = r.opens[child.after.to_u64()] != r.opens[r.children[place].after.to_u64()]
-        if is_other && place + 1 < r.children.len() { follows = .Some(place + 1) }
+        let (first, end) = (r.children[place].first, r.end_of(place))
         child.first = first
         r.children[place] = child
-        for i in 0..blocks.len() {
-            let made = std.mem.replace(mut blocks[i], Block { paras: [], tables: [] })
-            r.content.blocks[first + i] = made
+        if blocks.len() == end - first {
+            for i in 0..blocks.len() { r.content.blocks[first + i] = std.mem.replace(mut blocks[i], Block.gone()) }
+            continue
         }
+        // It has more or fewer blocks than before.
+        for i in place + 1..r.children.len() { r.children[i].first = r.children[i].first - end + first + blocks.len() }
+        let all = std.mem.take(mut r.content.blocks)
+        r.content.blocks = Vec.with_capacity(all.len() + blocks.len())
+        for i in 0..first { r.content.blocks.push(std.mem.replace(mut all[i], Block.gone())) }
+        for b in mut blocks { r.content.blocks.push(std.mem.replace(mut b, Block.gone())) }
+        for i in end..all.len() { r.content.blocks.push(std.mem.replace(mut all[i], Block.gone())) }
     }
 }
 
@@ -344,15 +365,17 @@ fn Reading.read_in_place(mut r: Reading, d: Docx, mut stale: Stale, mut state: S
 fn Reading.rebuild(mut r: Reading, d: Docx, stale: Stale, mut state: State) {
     let src = d.source(d.main)
     let x: view office_files.Xml = src.x
-    let old = std.mem.take(mut r.children)
-    let old_blocks = std.mem.take(mut r.content.blocks)
     if stale.all {
-        old = []
-        r.opens.truncate(1)
+        r.children = []
+        r.content.blocks = []
+        state.opens.truncate(1)
+        state.last_open = 0
         state.is_counting = true
     }
-    let blocks: Vec<Block> = Vec.with_capacity(old_blocks.len() + 16)
-    let children: Vec<BodyChild> = Vec.with_capacity(old.len() + 16)
+    state.mark_dirty(x, d.body(), stale.changed)
+    let room = if stale.all { x.child_count(d.body()) } else { r.children.len() + 16 }
+    let blocks: Vec<Block> = Vec.with_capacity(if stale.all { room } else { r.content.blocks.len() + 16 })
+    let children: Vec<BodyChild> = Vec.with_capacity(room)
     let kept: u64 = 0
     let last_kept: u64 = 0
     // What goes on in the next element.
@@ -360,74 +383,93 @@ fn Reading.rebuild(mut r: Reading, d: Docx, stale: Stale, mut state: State) {
     let next = x.first_element(d.body())
     while next is .Some(node) {
         next = x.next_element(node)
-        let known: Vec<Number> = []
+        let old: Vec<Block> = []
+        let relations: Vec<str> = []
         if r.place_of(node) is .Some(place) {
-            if place < old.len() && old[place].node == node {
+            if place < r.children.len() && r.children[place].node == node {
                 kept += 1
-                if place + 1 < last_kept && !old[place].numbers.is_empty() { state.has_other_items = true }
+                if place + 1 < last_kept && r.children[place].items > 0 { state.has_other_items = true }
                 last_kept = std.num.max(last_kept, place + 1)
-                let is_same = !stale.nodes.contains(node.index())
-                if is_same {
-                    let before: u32 = if place == 0 { 0 } else { old[place - 1].after }
-                    is_same = before == now || r.opens[before.to_u64()] == r.opens[now.to_u64()]
-                }
-                known = std.mem.take(mut old[place].numbers)
-                if is_same {
+                relations = std.mem.take(mut r.children[place].relations)
+                let changed = stale.nodes.get_view(node.index())
+                let before = r.open_before(place)
+                if changed.is_none() && (before == now || state.opens[before.to_u64()] == state.opens[now.to_u64()]) {
                     let first = blocks.len()
-                    let end = if place + 1 < old.len() { old[place + 1].first } else { old_blocks.len() }
-                    for i in old[place].first..end {
-                        blocks.push(std.mem.replace(mut old_blocks[i], Block { paras: [], tables: [] }))
-                    }
-                    now = old[place].after
-                    let relations = std.mem.take(mut old[place].relations)
-                    children.push(BodyChild { node, first, after: now, numbers: known, relations, is_apart: old[place].is_apart })
+                    for i in r.children[place].first..r.end_of(place) { blocks.push(std.mem.replace(mut r.content.blocks[i], Block.gone())) }
+                    now = r.children[place].after
+                    children.push(BodyChild { node, first, after: now, items: r.children[place].items, relations })
                     continue
+                }
+                let is_other = if changed is .Some(child) { child.is_other } else { false }
+                if is_other {
+                    relations = []
+                    if r.children[place].items > 0 { state.has_other_items = true }
+                } else {
+                    old = r.take_blocks(place)
                 }
             }
         }
-        let child = r.read_body_child(src, now, node, move known, mut state, mut blocks)
+        let child = state.read_body_child(src, now, node, old, mut blocks)
+        child.keep_relations(relations)
         now = child.after
         children.push(child)
         r.read_count += 1
     }
     // An item that is gone changes the numbers of those after it.
-    if kept < old.len() { for child in old { if !child.numbers.is_empty() { state.has_other_items = true } } }
+    if kept < r.children.len() { for child in r.children { if child.items > 0 { state.has_other_items = true } } }
     r.children = children
-    if stale.all { r.first_opens = r.opens.len() }
     r.content.blocks = blocks
-    r.places = Vec.filled(x.node_count(), 0)
+    // Elements that aren't in the body any more keep a place that has another one.
+    if stale.all { r.places = Vec.filled(x.node_count(), 0) }
+    while r.places.len() < x.node_count() { r.places.push(0) }
     for i in 0..r.children.len() { r.places[r.children[i].node.index()] = (i + 1).to_u32() }
 }
 
-/// Works out the numbers of all items of lists, and reads those again whose number is another one.
+/// Works out the numbers of all items of lists, and shows those that are other ones now.
 fn Reading.count_again(mut r: Reading, d: Docx, mut state: State) {
-    let src = d.source(d.main)
-    let counters = Counters.new()
+    let formats: view Formats = d.formats
+    state.counters = Counters.new()
     for place in 0..r.children.len() {
-        let count = r.children[place].numbers.len()
-        if count == 0 { continue }
-        let is_same = true
-        for i in 0..count {
-            let number: view Number = r.children[place].numbers[i]
-            let text = counters.next(src.formats.numbering, number.list, number.level) ?? ""
-            if number.text == text { continue }
-            is_same = false
-            r.children[place].numbers[i].text = text
-        }
-        if is_same { continue }
-        let known = std.mem.take(mut r.children[place].numbers)
-        let blocks: Vec<Block> = []
-        let node = r.children[place].node
-        let child = r.read_body_child(src, r.open_before(place), node, move known, mut state, mut blocks)
-        r.read_count += 1
-        let first = r.children[place].first
-        child.first = first
-        r.children[place] = child
-        for i in 0..std.num.min(blocks.len(), r.content.blocks.len() - first) {
-            let made = std.mem.replace(mut blocks[i], Block { paras: [], tables: [] })
-            r.content.blocks[first + i] = made
+        if r.children[place].items == 0 { continue }
+        let is_other = false
+        for i in r.children[place].first..r.end_of(place) { if state.count_block(formats, mut r.content.blocks[i]) { is_other = true } }
+        if is_other { r.read_count += 1 }
+    }
+}
+
+/// Gives the items in a block their numbers. Whether one of them has another one now.
+fn State.count_block(mut r: State, formats: Formats, mut block: Block) -> bool {
+    if block.items() == 0 { return false }
+    if !block.paras.is_empty() { return r.count_para(formats, mut block.paras[0]) }
+    let is_other = false
+    for row in mut block.tables[0].rows {
+        if row.items == 0 { continue }
+        let is_other_row = false
+        for cell in mut row.cells { for b in mut cell.blocks { if r.count_block(formats, mut b) { is_other_row = true } } }
+        if is_other_row {
+            row.stamp = r.next_stamp()
+            is_other = true
         }
     }
+    if is_other { block.tables[0].stamp = r.next_stamp() }
+    is_other
+}
+
+fn State.count_para(mut r: State, formats: Formats, mut para: Para) -> bool {
+    let is_other = false
+    if !para.number.is_empty() {
+        let text = r.counters.next(formats.numbering, para.number[0].list, para.number[0].level) ?? ""
+        if para.number[0].text != text {
+            para.number[0].text = text
+            para.label = label_of_item(formats, para.number[0], para.looks[0])
+            is_other = true
+        }
+    }
+    for object in mut para.objects {
+        for shape in mut object.shapes { for b in mut shape.text { if r.count_block(formats, mut b) { is_other = true } } }
+    }
+    if is_other { para.stamp = r.next_stamp() }
+    is_other
 }
 
 fn Reading.update_notes(mut r: Reading, d: Docx, which: u64, tree: Option<u64>, is_new: bool) {
@@ -462,7 +504,8 @@ fn Reading.update_notes(mut r: Reading, d: Docx, which: u64, tree: Option<u64>, 
             }
             state.start_again()
             let blocks: Vec<Block> = []
-            state.read_blocks(src, node, .None, mut blocks)
+            let none = Old.none()
+            state.read_blocks(src, node, .None, mut none, mut blocks)
             out.add(Note { id, node, blocks })
         }
         r.next_stamp = state.stamp

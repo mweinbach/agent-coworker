@@ -196,12 +196,44 @@ pub struct ParaProps {
     /// 0 for Heading 1, and at most 8.
     pub outline: Option<u64> = .None
     pub tabs: Vec<Tab> = []
+    pub fill: Option<Ink> = .None
+    /// The borders in one entry, or nothing, as most paragraphs have none. See [[ParaProps.top]] and those after it.
+    pub borders: Vec<ParaBorders> = []
+}
+
+@derive(Eq, Show)
+pub struct ParaBorders {
     pub top: Option<Border> = .None
     pub bottom: Option<Border> = .None
-    pub left_border: Option<Border> = .None
-    pub right_border: Option<Border> = .None
+    pub left: Option<Border> = .None
+    pub right: Option<Border> = .None
+    /// Between two paragraphs with the same borders.
     pub between: Option<Border> = .None
-    pub fill: Option<Ink> = .None
+}
+
+pub fn ParaProps.top(p: ParaProps) -> Option<Border> { p.borders.get_view(0)?.top }
+
+pub fn ParaProps.bottom(p: ParaProps) -> Option<Border> { p.borders.get_view(0)?.bottom }
+
+pub fn ParaProps.left_border(p: ParaProps) -> Option<Border> { p.borders.get_view(0)?.left }
+
+pub fn ParaProps.right_border(p: ParaProps) -> Option<Border> { p.borders.get_view(0)?.right }
+
+/// The border between two paragraphs with the same borders.
+pub fn ParaProps.between(p: ParaProps) -> Option<Border> { p.borders.get_view(0)?.between }
+
+/// Fills the gaps in the borders.
+fn ParaProps.keep_borders(mut p: ParaProps, under: ParaBorders) {
+    if under == (ParaBorders {}) { return }
+    if p.borders.is_empty() {
+        p.borders = only(under.clone())
+        return
+    }
+    keep(mut p.borders[0].top, under.top)
+    keep(mut p.borders[0].bottom, under.bottom)
+    keep(mut p.borders[0].left, under.left)
+    keep(mut p.borders[0].right, under.right)
+    keep(mut p.borders[0].between, under.between)
 }
 
 /// Reads a `w:pPr`.
@@ -239,20 +271,21 @@ pub fn ParaProps.read(x: office_files.Xml, ppr: office_files.NodeId, theme: Them
 }
 
 fn ParaProps.read_borders(mut p: ParaProps, x: office_files.Xml, borders: office_files.NodeId, theme: Theme) {
+    let b = ParaBorders {}
     let at = x.first_element(borders)
     while at is .Some(node) {
         at = x.next_element(node)
         match x.tag(node) {
-            "top" => keep(mut p.top, .Some(Border.read(x, node, theme)))
-            "bottom" => keep(mut p.bottom, .Some(Border.read(x, node, theme)))
-            "left" | "start" => keep(mut p.left_border, .Some(Border.read(x, node, theme)))
-            "right" | "end" => keep(mut p.right_border, .Some(Border.read(x, node, theme)))
-            "between" => keep(mut p.between, .Some(Border.read(x, node, theme)))
+            "top" => keep(mut b.top, .Some(Border.read(x, node, theme)))
+            "bottom" => keep(mut b.bottom, .Some(Border.read(x, node, theme)))
+            "left" | "start" => keep(mut b.left, .Some(Border.read(x, node, theme)))
+            "right" | "end" => keep(mut b.right, .Some(Border.read(x, node, theme)))
+            "between" => keep(mut b.between, .Some(Border.read(x, node, theme)))
             _ => {}
         }
     }
+    p.keep_borders(b)
 }
-
 
 fn level_of(raw: str) -> Option<u64> { .Some(std.num.clamp(whole_of(raw)?, 0, 8).to_u64()) }
 
@@ -335,11 +368,7 @@ fn ParaProps.fill_all_but_style(mut p: ParaProps, under: ParaProps) {
     keep(mut p.num_id, under.num_id)
     keep(mut p.num_level, under.num_level)
     keep(mut p.outline, under.outline)
-    keep(mut p.top, under.top)
-    keep(mut p.bottom, under.bottom)
-    keep(mut p.left_border, under.left_border)
-    keep(mut p.right_border, under.right_border)
-    keep(mut p.between, under.between)
+    if !under.borders.is_empty() { p.keep_borders(under.borders[0]) }
     keep(mut p.fill, under.fill)
     for tab in under.tabs {
         if p.tabs.len() >= MAX_TABS { break }

@@ -4,11 +4,33 @@ namespace sheet_layout
 const ICON_EMPTY: drawing.Color = drawing.Color { r: 0xC8, g: 0xC8, b: 0xC8, a: 255 }
 const FLAG_POLE: drawing.Color = drawing.Color { r: 0x59, g: 0x59, b: 0x59, a: 255 }
 
-/// A rough estimate would do for a bar, but the ends have to touch the lines of the cell.
-fn draw_bar(bar: Bar, rect: drawing.Rect, mut out: Vec<drawing.Op>) {
+/// Draws a bar. In a sheet that goes from right to left, bars do too, unless a rule says otherwise.
+fn draw_bar(bar: Bar, is_mirrored: bool, rect: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let is_turned = match bar.direction { .Context => is_mirrored, .LeftToRight => false, .RightToLeft => true }
     let width = std.f64.max(rect.w - 2.0, 0.0)
-    let area = drawing.Rect.new(rect.x + 1.0 + bar.start * width, rect.y + 1.0, (bar.end - bar.start) * width, rect.h - 2.0)
-    add_rect(area, sheet_parts.tint(bar.color, 0.45), mut out)
+    let from = if is_turned { 1.0 - bar.end } else { bar.start }
+    let area = drawing.Rect.new(rect.x + 1.0 + from * width, rect.y + 1.0, (bar.end - bar.start) * width, std.f64.max(rect.h - 2.0, 0.0))
+    if area.w > 0.0 && area.h > 0.0 {
+        if !bar.has_gradient {
+            add_rect(area, bar.color, mut out)
+        } else if area.to_path() is .Some(path) {
+            let (left, right) = (drawing.Point.at(area.x, area.y), drawing.Point.at(area.x + area.w, area.y))
+            let (start, end) = if bar.is_backwards != is_turned { (right, left) } else { (left, right) }
+            let stops: Vec<drawing.GradientStop> = [
+                drawing.GradientStop { offset: 0.0, color: bar.color }, drawing.GradientStop { offset: 1.0, color: sheet_parts.tint(bar.color, 0.9) },
+            ]
+            out.push(.Path(drawing.PathOp { path, fill: .Some(.Linear { from: start, to: end, stops }) }))
+        }
+        if bar.border is .Some(color) {
+            // The line is inside of the bar.
+            let own = drawing.Rect.new(area.x + 0.375, area.y + 0.375, std.f64.max(area.w - 0.75, 0.0), std.f64.max(area.h - 0.75, 0.0))
+            if own.to_path() is .Some(path) { out.push(.Path(drawing.PathOp { path, stroke: .Some(solid(color, 0.75)) })) }
+        }
+    }
+    if bar.axis is .Some((place, color)) {
+        let x = rect.x + 1.0 + (if is_turned { 1.0 - place } else { place }) * width
+        add_line(drawing.Point.at(x, rect.y), drawing.Point.at(x, rect.y + rect.h), drawing.Stroke { color, width: 0.75, dash: [2.25, 1.5] }, mut out)
+    }
 }
 
 /// The square that an icon is drawn in, with places from -1 to 1.

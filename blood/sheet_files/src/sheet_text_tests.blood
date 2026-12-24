@@ -157,6 +157,8 @@ test "formulas change in the text as they do in the tree" {
         ("<c r=\"A1\"><f>B1</f ><v>2</v></c>", true)
         ("<c r=\"A1\"><f><![CDATA[B1<2]]></f></c>", true)
         ("<c r=\"A1\"><!-- <f>B1</f> --><f>B1</f></c>", true)
+        ("<c r=\"A1\"><f><f>B1*2</f>+B1</f><v>2</v></c>", true)
+        ("<c r=\"A1\"><f><b/>B1</f ></c>", true)
         ("<c r=\"A1\"><f t=\"shared\" si=\"1\"/><v>2</v></c>", false)
         ("<c r=\"A1\"><f></f><v>2</v></c>", false)
     ]

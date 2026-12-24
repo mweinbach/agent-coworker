@@ -269,14 +269,21 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
     if !is_repeated { header_height = 0.0 }
     let left = RowsLeft { row: 0, rest: RowRest.all(), carried: std.BTreeMap.new(), headers, header_height }
     let is_continued = false
+    // Whether the rows only went below pictures so far, on a page with nothing else.
+    let is_bare = false
     while left.row < count {
         // Rows go below pictures, and not over them.
         let next_height = RowsAbove { first: left.row, heights: [], carried: left.carried.clone() }.row_height(p.table_at(b), left.row, left.rest)
         let free = p.free_rows(at, p.column_x(at) + x, own_width, next_height)
-        let was_empty = at.is_empty()
+        let was_empty = at.is_empty() || is_bare
+        is_bare = false
         if free.y > at.y {
             if free.y + 1.0 > p.limit(at) {
-                if was_empty { if p.go_over() { continue } }
+                if was_empty && p.go_over() {
+                    at.y = at.top
+                    at.is_fresh = true
+                    continue
+                }
                 p.advance(mut fonts, s, mut at)?
                 is_continued = is_continued || left.row > 0 || left.rest.is_begun
                 continue
@@ -290,6 +297,13 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         if has_header { at.y += header_height }
         let ids: Vec<str> = []
         let rows = p.next_rows(mut fonts, s, at, b, left, free.stop, mut ids)
+        if rows.heights.is_empty() && was_empty && has_header {
+            // Pictures leave no room for a row below the header, and would on every page. So the row goes without it.
+            at.y = top
+            is_continued = false
+            is_bare = true
+            continue
+        }
         if rows.heights.is_empty() && was_empty && !at.is_fresh {
             // No page has more room beside what is in its header.
             if p.go_over() {
@@ -321,6 +335,7 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         }
         if left.row < count {
             if rows.is_stopped {
+                is_bare = was_empty && rows.heights.is_empty()
                 at.y = std.f64.max(at.y, free.below)
                 at.is_fresh = false
                 continue

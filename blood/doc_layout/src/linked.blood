@@ -70,13 +70,17 @@ fn Pages.chains_on(p: Pages, s: Source, index: u64) -> std.BTreeMap<str, BoxChai
     let sheet = p.sheets[index]
     let x = s.docx.package.trees[s.docx.main]
     let out: std.BTreeMap<str, BoxChain> = std.BTreeMap.new()
-    p.each_on(s.content, sheet) { para, _ =>
-        for object in para.objects { for link in links_in(x, object) { out.insert(link.1.id.clone(), BoxChain {}) } }
-    }
     // A paragraph with thousands of drawings has an item for each, but is looked at once.
     let seen: std.BTreeSet<u64> = std.BTreeSet.new()
     for item in sheet.items {
-        if item.kind != .Object || item.note != 0 { continue }
+        // Notes are in other parts of the file, where boxes aren't linked.
+        if item.note != 0 || item.block == NONE { continue }
+        if item.kind != .Object {
+            p.each_of(s.content.blocks, item, sheet.first + item.block) { para, _ =>
+                for object in para.objects { for link in links_in(x, object) { out.insert(link.1.id.clone(), BoxChain {}) } }
+            }
+            continue
+        }
         let .Some(block) = p.block_at(s, sheet, item) else { continue }
         if !seen.insert(block) { continue }
         let .Some(para) = s.content.blocks[block].para() else { continue }

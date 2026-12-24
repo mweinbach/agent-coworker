@@ -280,9 +280,11 @@ fn Looks.facts(mut l: Looks, book: sheet_model.Workbook, rule: u64, bounds: shee
         }
         .DataBar { low, high, .. } => {
             let (low_value, high_value) = (l.limit(book, low, set, key)?, l.limit(book, high, set, key)?)
-            // Bars start from zero, so that their length is in proportion.
-            if low is .Min { low_value = std.f64.min(low_value, 0.0) }
-            if high is .Max { high_value = std.f64.max(high_value, 0.0) }
+            let look = l.seen.rules[rule].bar ?? sheet_model.BarLook {}
+            // Automatic ends are never past zero, so that the length of bars is in proportion. Equal numbers have bars that way too.
+            let is_flat = low_value == high_value
+            if low is .Min && (look.is_low_automatic || is_flat) { low_value = std.f64.min(low_value, 0.0) }
+            if high is .Max && (look.is_high_automatic || is_flat) { high_value = std.f64.max(high_value, 0.0) }
             if high_value > low_value { .Some(.Bar { low: low_value, high: high_value }) } else { .None }
         }
         .IconSet { thresholds, .. } => {
@@ -546,12 +548,7 @@ fn Looks.apply(
             }
             .Bar { low, high } => {
                 let .DataBar { color, show_value, .. } = source.kind else { return false }
-                let (zero, end) = (share(0.0, low, high), share(v, low, high))
-                if out.bar.is_none() {
-                    let negative = NEGATIVE_BAR
-                    if source.bar is .Some(look) { negative = look.negative ?? color }
-                    out.bar = .Some(Bar { start: std.f64.min(zero, end), end: std.f64.max(zero, end), color: if v < 0.0 { negative } else { color } })
-                }
+                if out.bar.is_none() { out.bar = .Some(bar_of(v, low, high, color, source.bar)) }
                 if !show_value { out.hides_value = true }
                 return true
             }

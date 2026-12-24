@@ -175,7 +175,7 @@ pub fn SheetText.formulas(mut s: SheetText, choice: FormulaChoice) -> Vec<FileFo
             out.push(FileFormula {
                 row: (walk.row.to_i64() + s.places[at].moved).to_u32()
                 col: walk.col
-                formula: FormulaText { attrs, text: office_files.plain_text(text[walk.inside..walk.to]) }
+                formula: FormulaText { attrs, text: walk.formula(text)? }
             })
         }
     }
@@ -217,6 +217,18 @@ struct FormulaWalk {
     from: u64 = 0
     inside: u64 = 0
     to: u64 = 0
+    /// Whether there are tags in the text of the formula, which only damaged files have.
+    has_tags: bool = false
+}
+
+/// What the formula says.
+fn FormulaWalk.formula(w: FormulaWalk, text: str) -> str fails { Error } {
+    if !w.has_tags { return office_files.plain_text(text[w.inside..w.to]) }
+    let r = office_files.XmlReader.from_place(text, w.from)
+    try {
+        r.next()?
+        r.inner_text()?
+    } catch { office_files.Error { message } => fail unreadable_cells(message) }
 }
 
 fn FormulaWalk.next(mut w: FormulaWalk, text: str, tags: Tags) -> bool fails { Error } {
@@ -272,10 +284,18 @@ fn FormulaWalk.next(mut w: FormulaWalk, text: str, tags: Tags) -> bool fails { E
                 w.from = from
                 w.inside = own.to
                 w.to = own.to
+                w.has_tags = false
                 if !own.is_closed {
                     let close = "</${tags.formula}"
                     w.to = std.bytes.find(s.data, own.to, end, close)
                     if w.to == end { fail unreadable_cells("A formula does not end.") }
+                    let tag = w.inside
+                    while tag < w.to && s.data[tag] != '<' { tag += 1 }
+                    if tag < w.to {
+                        w.has_tags = true
+                        w.to = end_of_element(text, from, end)? - 1
+                        while s.data[w.to] != '<' { w.to -= 1 }
+                    }
                 }
                 return true
             }
@@ -317,7 +337,7 @@ pub fn SheetText.change_formulas(mut s: SheetText, change: |str| -> Option<str>)
         let walk = FormulaWalk { at: 0 }
         while walk.next(text, s.tags)? {
             if walk.inside == walk.to { continue }
-            let old = office_files.plain_text(text[walk.inside..walk.to])
+            let old = walk.formula(text)?
             if sheet_model.trim(old).is_empty() { continue }
             let .Some(new) = change(old) else { continue }
             if new == old { continue }

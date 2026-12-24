@@ -115,3 +115,36 @@ test "a tall line of a paragraph with its own picture goes over a picture in the
     assert placed.total == 1
     for l in placed.pages[0].lines { if l.rect.h > 400.0 { assert l.rect.y + l.rect.h <= 720.5 } }
 }
+
+test "a table below a header row ends, also where pictures leave no room on any page" {
+    let header = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("title"))}</w:tr>"
+    let body = table_of("$header${times(6, row_of(cell_of(para("row"))))}")
+    for page_height in [1440u64, 2880, 3400, 4000] {
+        for y in 0..12u64 {
+            for h in [1u64, 20, 60, 200] {
+                let shape = floating(400, h.to_i64(), 0, y.to_i64() * 6 - 20, "wrapTopAndBottom")
+                for place in ["header", "footer"] {
+                    let sect = "<w:sectPr><w:${place}Reference w:type=\"default\" r:id=\"r$place\"/><w:pgSz w:w=\"9000\" w:h=\"$page_height\"/></w:sectPr>"
+                    let placed = lay(document_with("$body$sect", [(place.clone(), "<w:p>$shape</w:p>")])?)?
+                    assert placed.total < 30
+                    let rows: u64 = 0
+                    for page in placed.pages { rows += text_on(page.page.ops).split("row").len() - 1 }
+                    assert rows == 6
+                }
+            }
+        }
+    }
+}
+
+test "rows go on where the margins leave no height and the footer has a small picture" {
+    let header = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of("<w:p/>")}</w:tr>"
+    let sect = "<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rfooter\"/><w:pgSz w:h=\"1440\"/></w:sectPr>"
+    for size in ["500", "12700", "900000"] {
+        let own = floating(1, 1, 0, 0, "wrapThrough").replace("cy=\"12700\"", "cy=\"$size\"").replace("relativeFrom=\"paragraph\"", "relativeFrom=\"column\"")
+        for margin in ["0", "60", "200"] {
+            let space = "<w:tblPr><w:tblCellMar><w:top w:w=\"$margin\"/><w:bottom w:w=\"$margin\"/></w:tblCellMar></w:tblPr>"
+            let body = "${table_of("$space$header${times(3, row_of(cell_of("<w:p/>")))}")}$sect"
+            assert lay(document_with(body, [("footer", "<w:p>$own</w:p>")])?)?.total < 10
+        }
+    }
+}

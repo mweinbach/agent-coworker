@@ -1,9 +1,52 @@
 /// The icons that conditional formats put into cells, and which one a value gets.
 namespace sheet_layout
 
-/// A bar inside a cell. The ends are parts of the cell's width.
+/// A bar inside a cell. The ends are parts of the cell's width, from the side where the lowest value is.
 @derive(Copy, Eq, Show)
-pub struct Bar { pub start: f64, pub end: f64, pub color: drawing.Color }
+pub struct Bar {
+    pub start: f64
+    pub end: f64
+    pub color: drawing.Color
+    /// Whether it gets lighter towards its end.
+    pub has_gradient: bool = true
+    /// Whether it goes from `end` to `start`, as those for negative numbers.
+    pub is_backwards: bool = false
+    pub border: Option<drawing.Color> = .None
+    /// Where the line between negative and other numbers is, and its color.
+    pub axis: Option<(f64, drawing.Color)> = .None
+    pub direction: sheet_model.BarDirection = .Context
+}
+
+/// The bar of a number between the lowest and the highest one.
+fn bar_of(v: f64, low: f64, high: f64, color: drawing.Color, own: Option<sheet_model.BarLook>) -> Bar {
+    let look = own ?? sheet_model.BarLook {}
+    let shortest = std.num.min(look.shortest, 100).to_f64() / 100.0
+    let longest = std.f64.max(std.num.min(look.longest, 100).to_f64() / 100.0, shortest)
+    let bar = Bar { start: 0.0, end: 0.0, color, has_gradient: look.has_gradient, border: look.border, direction: look.direction }
+    if v < 0.0 {
+        if own.is_none() { bar.color = NEGATIVE_BAR } else if look.negative is .Some(other) { bar.color = other }
+        if look.negative_border is .Some(other) { bar.border = .Some(other) }
+    }
+    let is_middle = look.axis == .Middle
+    if !is_middle && (look.axis == .None || low >= 0.0) {
+        bar.end = shortest + (longest - shortest) * share(v, low, high)
+        return bar
+    }
+    // Both sides have the same scale.
+    let zero = if is_middle { 0.5 } else { share(0.0, low, high) }
+    if zero > 0.0 && zero < 1.0 { bar.axis = .Some((zero, look.axis_color ?? drawing.BLACK)) }
+    let size = if is_middle { std.f64.max(std.f64.abs(low), std.f64.abs(high)) } else if v < 0.0 { -low } else { high }
+    let part = if v == 0.0 || size <= 0.0 { 0.0 } else { shortest + (longest - shortest) * share(std.f64.abs(v), 0.0, size) }
+    bar.is_backwards = v < 0.0
+    if v < 0.0 {
+        bar.start = zero - zero * part
+        bar.end = zero
+    } else {
+        bar.start = zero
+        bar.end = zero + (1.0 - zero) * part
+    }
+    bar
+}
 
 @derive(Copy, Eq, Show)
 pub enum IconShape {

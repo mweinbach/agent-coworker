@@ -174,9 +174,11 @@ fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails {
     let list = x.child(x.root(), "sheets") ?? fail error("The workbook has no sheets.")
     let sheets: Vec<SheetFile> = []
     let lost: Vec<(str, str)> = []
+    let named: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for e in x.all(list, "sheet") {
         if sheets.len() == MAX_SHEETS { break }
         let id = x.rel_id(e, "id")
+        if id is .Some(name) { named.insert(name.clone(), (named.get_cloned(name) ?? 0) + 1) }
         let own: Option<u64> = .None
         for i in 0..links.len {
             if id is .Some(wanted) && links[i].id == wanted && !links[i].is_external {
@@ -197,7 +199,9 @@ fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails {
     if sheets.is_empty() { fail error("The workbook has no sheets.") }
     f.sheets = sheets
     // Other programs don't look for a sheet whose relation is missing, so the saved file gets it back.
+    // That doesn't work for sheets that all name the same one.
     for (id, part) in lost {
+        if id.is_empty() || named.get_cloned(id) != .Some(1) { continue }
         f.package.put_relation(f.workbook_part, id, "worksheet", .Part(part.clone())) catch { office_files.Error { message } => fail error(message) }
     }
 }

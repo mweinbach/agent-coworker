@@ -319,7 +319,21 @@ fn FlatStep.words(s: FlatStep) -> str {
 }
 
 /// What is different, in words. Nothing if the steps are the same, one after the other.
-fn steps_differ(ops: [drawing.Op], wanted: std.json.Value) -> str { flat_differ(made_steps(ops), wanted_steps(wanted)) }
+fn steps_differ(ops: [drawing.Op], wanted: std.json.Value) -> str {
+    // Bars have a gradient and other lengths here, but there are as many of them.
+    let (made, own_bars) = without(made_steps(ops), "MLLLZ fill linear 638ec6 eff4f9")
+    let (other, bars) = without(wanted_steps(wanted), "MLLLZ fill a9c1e0")
+    if own_bars != bars { return "$own_bars bars for $bars" }
+    flat_differ(made, other)
+}
+
+/// The steps but those with this label, and how many of these there are.
+fn without(steps: [FlatStep], label: str) -> (Vec<FlatStep>, u64) {
+    let out: Vec<FlatStep> = []
+    for s in steps { if s.label != label { out.push(s.clone()) } }
+    let count = steps.len - out.len()
+    (out, count)
+}
 
 fn made_steps(ops: [drawing.Op]) -> Vec<FlatStep> {
     let flat: Vec<FlatStep> = []

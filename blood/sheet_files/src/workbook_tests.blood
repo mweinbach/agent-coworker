@@ -444,3 +444,20 @@ test "a sheet whose relation is lost gets it back, and a new part doesn't take i
     assert links[0].id == "rId1" && links[0].path == "xl/worksheets/sheet1.xml"
     assert links[1].id == "rId2" && links[1].is("sharedStrings")
 }
+
+test "sheets that all name the same lost relation keep their own parts" {
+    let bytes = packed_parts([
+        PartText {
+            name: "xl/workbook.xml"
+            text: "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"A\" r:id=\"x\"/><sheet name=\"B\" r:id=\"x\"/><sheet name=\"C\" r:id=\"\"/></sheets></workbook>"
+        }
+        PartText { name: "xl/_rels/workbook.xml.rels", text: "<Relationships xmlns=\"p\"/>" }
+        PartText { name: "xl/worksheets/sheet1.xml", text: "<worksheet><sheetData/></worksheet>" }
+        PartText { name: "xl/worksheets/sheet2.xml", text: "<worksheet><sheetData/></worksheet>" }
+        PartText { name: "xl/worksheets/sheet3.xml", text: "<worksheet><sheetData/></worksheet>" }
+    ])?
+    let f = open_file(bytes)?
+    assert f.package.relations("xl/workbook.xml")?.is_empty()
+    let again = open_file(f.save()?)?
+    for i in 0..3u64 { assert again.sheets[i].part == "xl/worksheets/sheet${i + 1}.xml" }
+}

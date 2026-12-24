@@ -38,6 +38,8 @@
 /// - Rules with the same areas read their cells once, so more of them fit below the limit. Searching for text in rules ends after 400 MB
 ///   for one picture, and icon sets have at most 32 icons.
 /// - Icon sets show the icons that a rule chose for itself, and count a limit with `>` as such. Bars below zero have their own color.
+/// - Bars have the gradient, the border, the axis, the direction and the lengths of their rule. Without any of them they are as in Excel
+///   2007: the lowest value has a short bar, and the highest one 90 % of the cell. In Rust all bars have one light color and begin at zero.
 /// - Rows lower than a tenth of a point aren't drawn, and one drawing has at most a million cells. After 4 MB of text in one drawing,
 ///   each further cell shows its first 1000 bytes. Text that can't be seen isn't laid out.
 /// - Charts follow references to up to 1,048,576 cells instead of 20,000. Above that, both keep the values of the file, which don't change with

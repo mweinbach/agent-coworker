@@ -82,10 +82,66 @@ test "scales, bars and icons follow the values" {
     let looks = looks_of(book)
     if looks.at(book, 1, 0) is .Some(look) {
         assert look.style.fill == .Some(.Solid(grey(80)))
-        assert look.bar == .Some(Bar { start: 0.0, end: 0.5, color: grey(9) })
+        if look.bar is .Some(bar) { assert bar.color == grey(9) && bar.start == 0.0 && (bar.end - 0.1 - 0.8 / 3.0).abs() < 1e-9 } else { assert false }
         if look.icon is .Some(icon) { assert icon.shape == .Arrow(0.0) } else { assert false }
         assert look.text.text == ""
     } else { assert false }
+}
+
+/// What bars of numbers from `low` to `high` look like: start, end, and where the axis is.
+fn bar_places(look: sheet_model.BarLook, low: f64, high: f64, numbers: [f64]) -> Vec<(f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64)> = []
+    for v in numbers {
+        let bar = bar_of(v, low, high, grey(5), .Some(look))
+        out.push((bar.start, bar.end, if bar.axis is .Some((at, _)) { at } else { -1.0 }))
+    }
+    out
+}
+
+test "bars are as long as their rule says, on both sides of the axis" {
+    let whole = sheet_model.BarLook { shortest: 0, longest: 100 }
+    assert bar_places(whole, 0.0, 8.0, [0.0, 2.0, 8.0, 99.0]) == [(0.0, 0.0, -1.0), (0.0, 0.25, -1.0), (0.0, 1.0, -1.0), (0.0, 1.0, -1.0)]
+    assert bar_places(whole, -4.0, 12.0, [-4.0, -2.0, 0.0, 6.0, 12.0])
+        == [(0.0, 0.25, 0.25), (0.125, 0.25, 0.25), (0.25, 0.25, 0.25), (0.25, 0.625, 0.25), (0.25, 1.0, 0.25)]
+    whole.axis = .Middle
+    assert bar_places(whole, -4.0, 8.0, [-4.0, 8.0]) == [(0.25, 0.5, 0.5), (0.5, 1.0, 0.5)]
+    whole.axis = .None
+    assert bar_places(whole, -4.0, 4.0, [-4.0, 0.0, 4.0]) == [(0.0, 0.0, -1.0), (0.0, 0.5, -1.0), (0.0, 1.0, -1.0)]
+    // Without more in the rule the lowest value has a short bar.
+    assert bar_places(sheet_model.BarLook {}, 4.0, 8.0, [4.0, 8.0]) == [(0.0, 0.1, -1.0), (0.0, 0.9, -1.0)]
+    // Numbers from strangers.
+    for look in [sheet_model.BarLook { shortest: 4_000_000_000, longest: 3 }, sheet_model.BarLook { axis: .Middle }, sheet_model.BarLook {}] {
+        for (low, high) in [(-1.7e308f64, 1.7e308f64), (0.0, 5e-324), (-5e-324, 0.0), (-3.0, -1.0), (1e300, 1.1e300)] {
+            for v in [low, high, 0.0, 1.0, -1.0] {
+                let bar = bar_of(v, low, high, grey(5), .Some(look))
+                assert bar.start >= 0.0 && bar.start <= bar.end && bar.end <= 1.0
+            }
+        }
+    }
+}
+
+test "a bar has the colors of its rule" {
+    let look = sheet_model.BarLook { border: .Some(grey(1)), negative: .Some(grey(2)), negative_border: .Some(grey(3)), axis_color: .Some(grey(4)) }
+    let (more, less) = (bar_of(1.0, -1.0, 1.0, grey(5), .Some(look)), bar_of(-1.0, -1.0, 1.0, grey(5), .Some(look)))
+    assert more.color == grey(5) && more.border == .Some(grey(1)) && more.axis == .Some((0.5, grey(4)))
+    assert less.color == grey(2) && less.border == .Some(grey(3)) && less.is_backwards
+    // The gradient begins at the axis. A bar that is to go from right to left does so in any sheet.
+    let rect = drawing.Rect.new(0.0, 0.0, 102.0, 20.0)
+    for (direction, is_mirrored) in [(sheet_model.BarDirection.Context, false), (.RightToLeft, false), (.LeftToRight, true)] {
+        let bar = more
+        bar.direction = direction
+        let steps: Vec<drawing.Op> = []
+        draw_bar(bar, is_mirrored, rect, mut steps)
+        assert steps.len() == 3
+        let .Path(first) = steps[0] else { assert false
+            return }
+        let .Some(.Linear { from, to, .. }) = first.fill else { assert false
+            return }
+        assert from.x == 51.0 && (to.x > from.x) == (direction != .RightToLeft)
+    }
+    let flat: Vec<drawing.Op> = []
+    draw_bar(Bar { start: 0.0, end: 0.5, color: grey(5), has_gradient: false }, false, rect, mut flat)
+    assert flat.len() == 1
 }
 
 test "table styles stay below the style of the cell" {

@@ -118,3 +118,11 @@ test "a paragraph with thousands of drawings is looked at once for linked boxes"
     let shapes = std.text.repeat(floating(1, 1, 0, 0, "wrapNone"), 20000)
     assert lay_body("<w:p>$shapes</w:p><w:sectPr>$PAGE</w:sectPr>")?.total == 1
 }
+
+test "a drawing in an endnote isn't looked for in the document" {
+    let words = std.text.repeat("<w:r><w:t>a</w:t></w:r>", 200)
+    let shape = floating(20, 20, 0, 0, "wrapNone")
+    let notes = "<w:endnote w:id=\"1\"><w:p>$words$shape</w:p></w:endnote>"
+    let placed = lay(document_with("<w:p><w:r><w:endnoteReference w:id=\"1\"/></w:r></w:p>", [("endnotes", notes)])?)?
+    assert placed.total == 1
+}

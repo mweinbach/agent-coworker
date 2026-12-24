@@ -16,6 +16,7 @@ priv const OPTIONS: [(str, str); 5] = [
 
 priv const SPANS: [str; 4] = ["rowSpan", "gridSpan", "hMerge", "vMerge"]
 priv const EMPTY_CELL: str = "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>"
+priv const EMPTY_WORDS: str = "<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>"
 priv const NOT_A_TABLE: str = "This shape is not a table."
 
 /// The cells of a table by row and column.
@@ -574,11 +575,17 @@ fn merge_cells(mut x: office_files.Xml, cells: Cells, start: (u64, u64), size: (
             if x.child(cell, "txBody") is .Some(body) { for p in x.all(body, "p") { if x.all_text(p).trim() != "" { words.push(p) } } }
         }
     }
-    if rows * columns > 1 && !words.is_empty() { if x.child(first, "txBody") is .Some(body) {
+    if rows * columns > 1 && !words.is_empty() {
+        // A cell may have no text of its own.
+        if x.child(first, "txBody").is_none() {
+            let new = x.fragment(EMPTY_WORDS)?
+            x.insert_after_tags(first, new, [])
+        }
+        let body = x.child(first, "txBody") ?? fail error(NOT_A_TABLE)
         for p in words { x.detach(p) }
         x.remove_all(body, ["p"])
         for p in words { x.append(body, p) }
-    } }
+    }
     set_span(mut x, first, "rowSpan", rows)
     set_span(mut x, first, "gridSpan", columns)
     for r in 0..rows {
@@ -605,7 +612,7 @@ fn empty_out(mut x: office_files.Xml, cell: office_files.NodeId) fails { office_
     let look = x.child(cell, "tcPr")
     if look is .Some(own) { x.detach(own) }
     x.clear(cell)
-    let body = x.fragment("<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>")?
+    let body = x.fragment(EMPTY_WORDS)?
     x.append(cell, body)
     x.append(cell, look ?? x.element("a:tcPr"))
 }

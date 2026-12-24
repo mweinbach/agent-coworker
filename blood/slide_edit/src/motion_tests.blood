@@ -263,7 +263,7 @@ test "what a master moves comes before what is added to the slide" {
     let steps = "<p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst><p:par><p:cTn fill=\"hold\"><p:stCondLst><p:cond delay=\"0\"/></p:stCondLst><p:childTnLst>${effect_on("900", "afterEffect")}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"
     let timing = ed.deck.package.trees[tree].fragment("<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst>$steps</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>")?
     let root = ed.deck.package.trees[tree].root()
-    ed.deck.package.trees[tree].append(root, timing)
+    ed.deck.package.trees[tree].insert_after_tags(root, timing, ["cSld", "clrMap", "sldLayoutIdLst", "transition"])
     reopen(mut ed)?
     let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '${m.title}', 'effect': 'fade', 'start': 'after_previous' }]")?
     let chain = ed.deck.chain(part)?

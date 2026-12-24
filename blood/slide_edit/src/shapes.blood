@@ -739,7 +739,7 @@ fn LineFormat.read(value: std.json.Value) -> LineFormat fails { office_files.Err
 fn LineFormat.fields(mut a: Args) -> LineFormat fails { office_files.Error } {
     let dash = a.choice("dash", ["solid", "dash", "dot", "dash_dot"])?
     // The operation for lines keeps 'width' free, as a line has no box to size.
-    let width = a.size("thickness")?
+    let width = a.stroke("thickness")?
     let out = LineFormat { width, color: a.color("color")?, start: a.choice("start_arrow", ARROWS)?, end: a.choice("end_arrow", ARROWS)? }
     if dash is .Some(own) { out.dash = .Some(match own { "dot" => "sysDot", "dash_dot" => "dashDot", _ => own }) }
     out

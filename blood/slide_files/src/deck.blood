@@ -91,6 +91,7 @@ pub fn Deck.set_file_kind(mut d: Deck, name: str) fails { office_files.Error } {
     let .Some(kind) = found else { fail bad("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.") }
     // A file may allow macros and have none. It stays what it is.
     if (d.package.type_of(d.main)? ?? "") == kind { return }
+    if d.package.is_signed() { fail bad("This presentation is digitally signed, and saving it as another kind of file would break the signature. Remove the signature in PowerPoint first.") }
     let has_macros = d.has_macros()
     if has_macros && !extension.ends_with("m") { fail bad("This deck has macros. Use a name that ends in .pptm, .ppsm, or .potm.") }
     if !has_macros && extension.ends_with("m") { fail bad("This deck has no macros. Use a name that ends in .pptx, .ppsx, or .potx.") }

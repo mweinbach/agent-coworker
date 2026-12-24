@@ -317,7 +317,11 @@ fn Editor.cause(mut ed: Editor, map: std.json.Value, mut a: Args, part: str, old
     let shape = ""
     if trigger is .Some(value) {
         if bookmark.is_none() && (value.as_str() ?? "") == "none" { return .None }
-        shape = ed.shape_at(map, mut a, value)?.id
+        let spot = ed.shape_at(map, mut a, value)?
+        if spot.part != part { fail error("'trigger' is on another slide.") }
+        // The file names a shape by its number, so one that shares it gets its own.
+        ed.own_ids(mut spot)?
+        shape = spot.id
     } else if old is .Some(own) { shape = own.shape.clone() } else { fail error("Give the video or sound that has the bookmark in 'trigger'.") }
     if bookmark is .Some(name) {
         let media = ed.media_of(part, shape)?
@@ -721,19 +725,28 @@ fn Editor.follow_one(mut ed: Editor, before: FormerWords) fails { office_files.E
     if tree != before.tree || !ed.deck.package.trees[tree].is_attached(before.node) { return }
     let new = full_paragraphs(ed.deck.package.trees[tree], before.node)
     if new == before.full { return }
+    let triggers: Vec<Option<slide_motion.Cause>> = [.None]
+    for own in ed.timeline(before.part)?.triggers { if !triggers.contains(.Some(own.cause.clone())) { triggers.push(.Some(own.cause.clone())) } }
+    // Effects that wait for a click on a shape are lists of their own, and each can be in an unusual form.
+    for trigger in triggers { leave(try ed.follow_in(before, new, trigger)) }
+}
+
+/// Does so for the effects that one thing starts. `new` says which paragraphs have words now.
+fn Editor.follow_in(mut ed: Editor, before: FormerWords, new: Vec<bool>, trigger: Option<slide_motion.Cause>) fails { office_files.Error } {
+    let tree = before.tree
     let id = number_of(ed.deck.package.trees[tree], before.node) ?? ""
-    let own = ed.sequence(before.part, .None)?
+    let own = ed.sequence(before.part, trigger)?
     let parts: Vec<slide_motion.Part> = []
     let is_split: Vec<bool> = []
     for i in 0..own.entries.len() {
-        let effect = own.effect(.None, i)?
+        let effect = own.effect(trigger, i)?
         parts.push(effect.part)
         is_split.push(effect.shape == id && effect.part is .Paragraphs(_, _))
     }
     if !(is_split.any { yes => yes }) { return }
     let out: Vec<slide_motion.Entry> = []
     for line in lines_of(own.timeline) {
-        if line.trigger.is_some() { continue }
+        if line.trigger != trigger { continue }
         let sample: Option<u64> = .None
         for i in line.from..line.end() { if is_split[i] { sample = .Some(i) } }
         let .Some(like) = sample else {
@@ -766,5 +779,5 @@ fn Editor.follow_one(mut ed: Editor, before: FormerWords) fails { office_files.E
         }
         for entry in row { out.push(entry) }
     }
-    ed.put_sequence(before.part, .None, out)?
+    ed.put_sequence(before.part, trigger, out)?
 }

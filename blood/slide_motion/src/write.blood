@@ -124,17 +124,19 @@ fn Start.node_type(s: Start) -> str { match s { .Click => "clickEffect", .With =
 struct Batch { begin: f64, nodes: Vec<office_files.NodeId> = [] }
 
 /// Everything that one click sets off, one batch after the other.
-struct ClickNest { starts_itself: bool, batches: Vec<Batch> = [], end: f64 = 0.0 }
+struct ClickNest { begin: str, starts_itself: bool, batches: Vec<Batch> = [], end: f64 = 0.0 }
 
-/// Nests a flat list again: clicks hold groups that start one after the other.
-fn nest(mut tree: office_files.Xml, entries: Vec<Entry>) -> Vec<office_files.NodeId> fails { office_files.Error } {
+/// Nests a flat list again: clicks hold groups that start one after the other. The click on a trigger, which starts its
+/// sequence, is also the one that its first effects wait for, so those start at once.
+fn nest(mut tree: office_files.Xml, entries: Vec<Entry>, has_trigger: bool) -> Vec<office_files.NodeId> fails { office_files.Error } {
     let out: Vec<office_files.NodeId> = []
-    let click = ClickNest { starts_itself: false }
+    let click = ClickNest { begin: "", starts_itself: false }
     for i in 0..entries.len() {
         let entry = entries[i]
         if entry.start == .Click || i == 0 {
             if i > 0 { out.push(click.close(mut tree)?) }
-            click = ClickNest { starts_itself: i == 0 && entry.start != .Click }
+            let begin: str = if has_trigger && i == 0 { "0" } else { "indefinite" }
+            click = ClickNest { begin, starts_itself: !has_trigger && i == 0 && entry.start != .Click }
         }
         if entry.start == .After || click.batches.is_empty() { click.batches.push(Batch { begin: click.end }) }
         if tree.child(entry.node, "cTn") is .Some(node) {
@@ -152,7 +154,7 @@ fn nest(mut tree: office_files.Xml, entries: Vec<Entry>) -> Vec<office_files.Nod
 fn ClickNest.close(c: ClickNest, mut tree: office_files.Xml) -> office_files.NodeId fails { office_files.Error } {
     let groups: Vec<office_files.NodeId> = []
     for batch in c.batches { groups.push(group_node(mut tree, thousandths(batch.begin), batch.nodes)?) }
-    let out = group_node(mut tree, "indefinite", groups)?
+    let out = group_node(mut tree, c.begin, groups)?
     if c.starts_itself {
         // The number of the sequence is put in when all numbers are known.
         let begin = tree.fragment("<p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"main\"/></p:cond>")?
@@ -227,7 +229,7 @@ pub fn sequence_of(tree: office_files.Xml, trigger: Option<Cause>) -> Option<off
 /// Replaces the effects of a sequence.
 pub fn put_entries(mut tree: office_files.Xml, trigger: Option<Cause>, entries: Vec<Entry>) fails { office_files.Error } {
     let list = root_list(mut tree)?
-    let steps = nest(mut tree, entries)?
+    let steps = nest(mut tree, entries, trigger.is_some())?
     let found: Option<office_files.NodeId> = .None
     let last: Option<office_files.NodeId> = .None
     for child in tree.elements(list) {

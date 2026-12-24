@@ -91,8 +91,8 @@ fn tree_difference(a: office_files.Xml, b: office_files.Xml) -> str {
     }
 }
 
-/// What is wrong with the deck: relations that lead nowhere, parts without a type or a link to them, numbers that two shapes
-/// have, and trees that aren't what a program reads from the saved file. Empty when it is sound.
+/// What is wrong with the deck: relations that lead nowhere, parts without a type or a link to them, what [[invalid]] finds, and
+/// trees that aren't what a program reads from the saved file. Empty when it is sound.
 fn faults(mut ed: Editor) -> str fails { office_files.Error } {
     let names = ed.deck.package.names()
     let linked: std.BTreeSet<str> = std.BTreeSet.new()
@@ -110,6 +110,8 @@ fn faults(mut ed: Editor) -> str fails { office_files.Error } {
         if ed.deck.package.type_of(name)?.is_none() { return "$name has no type" }
         if !linked.contains(std.text.lower(name)) { return "nothing links to $name" }
     }
+    let wrong = invalid(mut ed)?
+    if wrong != "" { return wrong }
     stale(mut ed)?
 }
 

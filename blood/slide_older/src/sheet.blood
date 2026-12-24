@@ -94,7 +94,33 @@ fn Writer.has_kind(w: Writer, kind: str) -> bool {
 fn Writer.tree(mut w: Writer, s: Sheet) -> str {
     let out = ""
     w.items(s, s.drawing.items, mut out)
+    w.let_go(mut out)
     out
+}
+
+/// Takes connectors off shapes that weren't written after all, such as the cells of a table. A shape that is added later
+/// could get the number of one.
+fn Writer.let_go(mut w: Writer, mut out: str) {
+    let gone: std.BTreeSet<str> = std.BTreeSet.new()
+    for old in std.mem.take(mut w.marks.held) {
+        if !w.marks.written.contains(old) { if w.marks.ids.get_cloned(old) is .Some(id) { let _ = gone.insert("$id") } }
+    }
+    if gone.len() == 0 { return }
+    let kept = ""
+    let from: u64 = 0
+    while true {
+        let at = out.find_from("Cxn id=\"", from) catch { NotFound { .. } => break }
+        let start = at + 8
+        let end = out.find_from("\"", start) catch { NotFound { .. } => break }
+        let close = out.find_from("/>", end) catch { NotFound { .. } => break }
+        // The element begins with `<a:st` or `<a:end`.
+        let open = at
+        while open > from && out.byte(open) != '<' { open -= 1 }
+        kept.push(out[from..if gone.contains(out[start..end].clone()) { open } else { close + 2 }])
+        from = close + 2
+    }
+    kept.push(out[from..])
+    out = kept
 }
 
 fn Writer.items(mut w: Writer, s: Sheet, items: Vec<Item>, mut out: str) {
@@ -367,7 +393,9 @@ fn Writer.connector(mut w: Writer, s: Sheet, shape: Shape, look: Look, area: Are
         let (start, end) = ends
         for (name, own) in [("stCxn", start), ("endCxn", end)] {
             let .Some(held_end) = own else { continue }
-            if w.marks.ids.get_cloned(held_end.shape) is .Some(other) { held.push("<a:$name id=\"$other\" idx=\"${held_end.site}\"/>") }
+            let .Some(other) = w.marks.ids.get_cloned(held_end.shape) else { continue }
+            w.marks.held.push(held_end.shape)
+            held.push("<a:$name id=\"$other\" idx=\"${held_end.site}\"/>")
         }
     }
     let name = w.name_of(s, shape, label_of(shape.kind))

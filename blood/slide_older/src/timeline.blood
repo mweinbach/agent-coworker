@@ -158,7 +158,7 @@ fn Writer.timeline(mut w: Writer, s: Sheet, mut c: Cast, tag: Record, root: Reco
     let steps = w.time_node(s, mut c, root, 0)?
     let builds = if tag.child(file, BUILDS) is .Some(list) { w.builds(s, mut c, list) } else { "" }
     // PowerPoint doesn't open a slide where a step waits for one that isn't there.
-    for id in c.waited_for.to_vec_cloned() {
+    for id in c.waited_for {
         if !c.written.contains(id) {
             c.is_whole = false
             return .None
@@ -170,10 +170,18 @@ fn Writer.timeline(mut w: Writer, s: Sheet, mut c: Cast, tag: Record, root: Reco
 /// A step with everything inside it. Nothing when it no longer does anything.
 fn Writer.time_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record, depth: u64) -> Option<str> {
     let id = c.next_id
+    let waits = c.waited_for.len()
     c.next_id += 1
     let made = w.try_node(s, mut c, node, id, depth)
-    if made.is_some() { let _ = c.written.insert(id) } else { c.is_whole = false }
-    made
+    if made.is_some() {
+        let _ = c.written.insert(id)
+        return made
+    }
+    // The steps inside are gone too, and so is what they wait for.
+    for inner in id..c.next_id { let _ = c.written.remove(inner) }
+    c.waited_for.truncate(waits)
+    c.is_whole = false
+    .None
 }
 
 fn Writer.try_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record, id: u32, depth: u64) -> Option<str> {
@@ -218,7 +226,14 @@ fn step_attributes(file: [u8], own: TimeStep, waits: bool) -> Option<str> {
     put_text(mut out, "presetClass", settings.name(file, 11, CLASSES, 1))
     put_int(mut out, "presetSubtype", settings.int(file, 10))
     if flags & 16 != 0 { out.push(" dur=\"${time_text(atom.i32(file, 24)?)}\"") }
-    for change in own.node.named(file, MODIFIER) { push_modifier(mut out, file, change) }
+    // Of two modifiers for the same thing, the first counts. An element with an attribute twice can't be read.
+    let is_known: [bool; 6] = [false; 6]
+    for change in own.node.named(file, MODIFIER) {
+        let kind = (change.u32(file, 0) ?? 99).to_u64()
+        if kind >= 6 || is_known[kind] { continue }
+        is_known[kind] = true
+        push_modifier(mut out, file, change)
+    }
     if flags & 2 != 0 { out.push(match atom.u32(file, 4)? { 1 => " restart=\"always\"", 2 => " restart=\"whenNotActive\"", _ => " restart=\"never\"" }) }
     if flags & 1 != 0 { out.push(match atom.u32(file, 12)? { 1 | 4 => " fill=\"remove\"", 2 => " fill=\"transition\"", _ => " fill=\"hold\"" }) }
     put_text(mut out, "tmFilter", settings.text(file, 16))
@@ -244,7 +259,13 @@ fn Writer.step(mut w: Writer, s: Sheet, mut c: Cast, own: TimeStep, inside: str)
     if inside != "" { inner.push("<p:childTnLst>$inside</p:childTnLst>") }
     let more = ""
     for sub in own.node.named(file, SUB_NODE) {
-        if w.sub_node(s, mut c, sub) is .Some(xml) { more.push(xml) } else { c.is_whole = false }
+        let waits = c.waited_for.len()
+        if w.sub_node(s, mut c, sub) is .Some(xml) {
+            more.push(xml)
+        } else {
+            c.waited_for.truncate(waits)
+            c.is_whole = false
+        }
     }
     if more != "" { inner.push("<p:subTnLst>$more</p:subTnLst>") }
     .Some("<p:cTn$attrs>$inner</p:cTn>")
@@ -274,7 +295,7 @@ fn Writer.conditions(mut w: Writer, s: Sheet, mut c: Cast, node: Record, kind: u
             1 => w.time_target(s, mut c, condition.child(file, TARGET)?)?
             2 => {
                 let id = atom.u32(file, 8)?
-                let _ = c.waited_for.insert(id)
+                c.waited_for.push(id)
                 "<p:tn val=\"$id\"/>"
             }
             3 => "<p:rtn val=\"all\"/>"

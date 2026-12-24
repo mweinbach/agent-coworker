@@ -186,8 +186,11 @@ fn read_path(scope: Scope, source: str) -> Option<Outline> {
 }
 
 /// The outline that a shape has itself, from its `custGeom`.
-pub fn custom_shape(geometry: Element, w: f64, h: f64) -> Geometry {
-    let scope = Scope.new(drawable(at_least(w, 0.0)), drawable(at_least(h, 0.0)))
+pub fn custom_shape(geometry: Element, w: f64, h: f64) -> Geometry { custom_shape_in(geometry, w, h, EMU_PER_POINT) }
+
+/// `unit` is how many units of the formulas and coordinates are a point, where a path has no size of its own.
+fn custom_shape_in(geometry: Element, w: f64, h: f64, unit: f64) -> Geometry {
+    let scope = Scope.new(drawable(at_least(w, 0.0)) * unit, drawable(at_least(h, 0.0)) * unit)
     for list in ["avLst", "gdLst"] { if geometry.child(list) is .Some(e) { scope.read_guides(e) } }
     let outlines: Vec<Outline> = []
     let steps: u64 = 0
@@ -195,11 +198,11 @@ pub fn custom_shape(geometry: Element, w: f64, h: f64) -> Geometry {
         let next = paths.first()
         while next is .Some(path) {
             if steps >= MAX_STEPS { break }
-            if path.is("path") { if scope.custom_path(path, mut steps) is .Some(outline) { outlines.push(outline) } }
+            if path.is("path") { if scope.custom_path(path, unit, mut steps) is .Some(outline) { outlines.push(outline) } }
             next = path.next()
         }
     }
-    let text: Option<drawing.Rect> = if geometry.child("rect") is .Some(e) { scope.custom_room(e) } else { .None }
+    let text: Option<drawing.Rect> = if geometry.child("rect") is .Some(e) { scope.custom_room(e, unit) } else { .None }
     Geometry { outlines, text }
 }
 
@@ -219,19 +222,20 @@ fn Scope.read_guides(mut s: Scope, list: Element) {
 /// The value of an attribute that is a number or a name.
 fn Scope.value_in(s: Scope, e: Element, name: str) -> f64 { s.get(e.attr(name) ?? "") }
 
-fn Scope.custom_room(s: Scope, e: Element) -> Option<drawing.Rect> {
+fn Scope.custom_room(s: Scope, e: Element, unit: f64) -> Option<drawing.Rect> {
     for side in ["l", "t", "r", "b"] { if !e.has(side) { return .None } }
-    let (l, t, r, b) = (s.value_in(e, "l"), s.value_in(e, "t"), s.value_in(e, "r"), s.value_in(e, "b"))
+    let (l, t, r, b) = (s.value_in(e, "l") / unit, s.value_in(e, "t") / unit, s.value_in(e, "r") / unit, s.value_in(e, "b") / unit)
     if r > l && b > t { .Some(drawing.Rect.new(l, t, r - l, b - t)) } else { .None }
 }
 
-fn own_scale(path: Element, name: str, size: f64) -> f64 {
+/// How many points a unit of a path is. `size` is that of the shape.
+fn own_scale(path: Element, name: str, size: f64, unit: f64) -> f64 {
     let own = path.number(name) ?? 0.0
-    if own > 0.0 { size / own } else { 1.0 }
+    if own > 0.0 { size / unit / own } else { 1.0 / unit }
 }
 
-fn Scope.custom_path(s: Scope, path: Element, mut steps: u64) -> Option<Outline> {
-    let pen = Pen.scaled(own_scale(path, "w", s.w), own_scale(path, "h", s.h))
+fn Scope.custom_path(s: Scope, path: Element, unit: f64, mut steps: u64) -> Option<Outline> {
+    let pen = Pen.scaled(own_scale(path, "w", s.w, unit), own_scale(path, "h", s.h, unit))
     let next = path.first()
     while next is .Some(e) {
         if steps >= MAX_STEPS { break }

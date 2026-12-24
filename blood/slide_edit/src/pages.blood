@@ -28,11 +28,18 @@ fn placeholder_xml(x: office_files.Xml, source: office_files.NodeId, id: u64) ->
 /// A placeholder of a slide or a layout.
 struct Holder { node: office_files.NodeId, own: slide_files.Placeholder }
 
+/// What is right in the shape list of a slide or layout. Of a shape in several versions it is the one that is drawn.
+fn top_shapes(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let .Some(list) = shape_list_of(x) else { return out }
+    for e in x.elements(list) { if !x.is(e, "AlternateContent") { out.push(e) } else if branch_of(x, e) is .Some(branch) { for own in x.elements(branch) { out.push(own) } } }
+    out
+}
+
 /// The placeholders right in the shape list of a slide or layout, without the date, the footer and the number.
 fn holders_of(x: office_files.Xml) -> Vec<Holder> {
     let out: Vec<Holder> = []
-    let .Some(list) = shape_list_of(x) else { return out }
-    for e in x.elements(list) { if slide_files.Placeholder.of(at(x, e)) is .Some(own) { if !is_footer(own.kind) { out.push(Holder { node: e, own }) } } }
+    for e in top_shapes(x) { if slide_files.Placeholder.of(at(x, e)) is .Some(own) { if !is_footer(own.kind) { out.push(Holder { node: e, own }) } } }
     out
 }
 
@@ -252,8 +259,7 @@ fn Editor.fill_slide(mut ed: Editor, part: str, layout: u64, position: u64) fail
         if before != layout { shown = footers_of(ed.deck.package.trees[before]) }
     }
     let next: u64 = 2
-    let .Some(list) = shape_list_of(ed.deck.package.trees[layout]) else { return }
-    for e in ed.deck.package.trees[layout].elements(list) {
+    for e in top_shapes(ed.deck.package.trees[layout]) {
         let .Some(own) = slide_files.Placeholder.of(at(ed.deck.package.trees[layout], e)) else { continue }
         if !is_footer(own.kind) {
             let xml = placeholder_xml(ed.deck.package.trees[layout], e, next)?
@@ -273,8 +279,7 @@ fn Editor.fill_slide(mut ed: Editor, part: str, layout: u64, position: u64) fail
 /// The date, the footer and the number of a slide.
 fn footers_of(x: office_files.Xml) -> Vec<Holder> {
     let out: Vec<Holder> = []
-    let .Some(list) = shape_list_of(x) else { return out }
-    for e in x.elements(list) { if slide_files.Placeholder.of(at(x, e)) is .Some(own) { if is_footer(own.kind) { out.push(Holder { node: e, own }) } } }
+    for e in top_shapes(x) { if slide_files.Placeholder.of(at(x, e)) is .Some(own) { if is_footer(own.kind) { out.push(Holder { node: e, own }) } } }
     out
 }
 
@@ -562,15 +567,15 @@ fn Editor.change_layout(mut ed: Editor, part: str, layout: str) fails { office_f
         if pairs[i] is .Some(j) {
             if own_kinds[i] != new_kinds[j] {
                 let role = role_of_layout(ed.deck.package.trees[source], wanted[j].node)?
-                take_role(mut ed.deck.package.trees[tree], node, role)?
+                for one in twins(ed.deck.package.trees[tree], node) { take_role(mut ed.deck.package.trees[tree], one, role)? }
             }
             continue
         }
         if is_waiting(ed.deck.package.trees[tree], node) { continue }
         let spot = Spot { part: part.clone(), tree, node, id: number_of(ed.deck.package.trees[tree], node) ?? "" }
-        if ed.plain_place(spot)? is .Some(placed) { pin(mut ed.deck.package.trees[tree], node, placed.rect)? }
+        if ed.plain_place(spot)? is .Some(placed) { for one in twins(ed.deck.package.trees[tree], node) { pin(mut ed.deck.package.trees[tree], one, placed.rect)? } }
     }
-    for i in 0..olds.len() { if pairs[i].is_none() && is_waiting(ed.deck.package.trees[tree], olds[i].node) { ed.deck.package.trees[tree].detach(olds[i].node) } }
+    for i in 0..olds.len() { if pairs[i].is_none() && is_waiting(ed.deck.package.trees[tree], olds[i].node) { ed.remove_holder(part, tree, olds[i].node)? } }
     let _ = ed.deck.package.remove_relations(part, ["slideLayout"])?
     let _ = ed.deck.package.relate(part, "slideLayout", .Part(layout.clone()))?
     let _ = ed.chains.remove(part)
@@ -584,6 +589,11 @@ fn Editor.change_layout(mut ed: Editor, part: str, layout: str) fails { office_f
     for own in list_shapes(ed.deck.package.trees[tree]) {
         if slide_files.Placeholder.of(at(ed.deck.package.trees[tree], own.node)).is_some() { ed.batch.refit.insert((part.clone(), own.id.clone())) }
     }
+}
+
+/// Takes an empty placeholder off a slide, with its animations and the ends of lines that it held.
+fn Editor.remove_holder(mut ed: Editor, part: str, tree: u64, node: office_files.NodeId) fails { office_files.Error } {
+    ed.remove_shape(Spot { part: part.clone(), tree, node, id: number_of(ed.deck.package.trees[tree], node) ?? "" })?
 }
 
 fn kinds_of(all: Vec<Holder>) -> Vec<slide_files.Placeholder> {

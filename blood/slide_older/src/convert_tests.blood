@@ -68,6 +68,13 @@ test "shapes keep their form and look" {
     ]) == ""
 }
 
+test "the angle of a shadow stays below a full turn" {
+    // A hair above the horizontal. The format has no angle of 21600000.
+    let one = box_of(1, 0x801, [576, 576, 1728, 1152]).with([prop(0x205, 12700000), prop(0x206, 0xffffffff), prop(0x23f, 0x20002)])
+    let slide = first_slide(reopened(shapes_only([one.write()]).write()?)?)?
+    assert slide.contains("<a:outerShdw") && slide.contains("dir=\"0\"")
+}
+
 test "drawings, groups and connectors stay editable" {
     // A drawn shape, a group of two, and a line that holds on to both of them.
     let free = NewShape { kind: 0, id: 0x801, area: [100, 100, 1000, 1000], lists: [PropList { id: 0x145, data: joined([shorts([3, 3, 8]), longs([0, 100, 50, 0, 100, 100])]) }] }
@@ -82,6 +89,47 @@ test "drawings, groups and connectors stay editable" {
         "<a:path w=\"100\" h=\"100\">", "<a:moveTo><a:pt x=\"0\" y=\"100\"/></a:moveTo><a:lnTo><a:pt x=\"50\" y=\"0\"/></a:lnTo>", "<p:grpSp>",
         "<a:chOff x=\"3175000\" y=\"1587500\"/>", "<a:tailEnd type=\"triangle\"", "<a:stCxn id=\"4\" idx=\"4\"/><a:endCxn id=\"5\" idx=\"0\"/>",
     ]) == ""
+}
+
+test "a connector doesn't hold on to a shape that is gone" {
+    // The cells of a table are no shapes anymore. The connector comes first, before anybody knows.
+    let grid = grouped(table_head(), [cell_box(0x807, [1000, 1000, 3000, 1400], "Costs"), cell_box(0x808, [1000, 1400, 3000, 2000], "Rent")])
+    let shapes: Vec<Vec<u8>> = [box_of(32, 0x805, [2500, 1250, 3500, 1750]).write(), box_of(1, 0x803, [2000, 1000, 2500, 1500]).write(), grid]
+    let record = listed(1006, [slide_atom(16, 0x80000000, 0, 7), drawn([], shapes, [Rule { first: 0x803, second: 0x807, link: 0x805, place: 3, other_place: 1 }])])
+    let slide = first_slide(reopened(new_file([NewPage { number: 256, record }]).write()?)?)?
+    assert slide.contains("<a:tbl>") && slide.contains("<p:cNvCxnSpPr><a:stCxn id=\"3\" idx=\"3\"/></p:cNvCxnSpPr>") && !slide.contains("endCxn")
+}
+
+/// The properties of a file: the number and the value of each.
+fn property_set(all: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..44 { out.push(0) }
+    out.push_u32_le(48)
+    let (list, values): (Vec<u8>, Vec<u8>) = (longs([0, all.len().to_u32()]), [])
+    for (id, value) in all {
+        list.push_bytes(longs([id, 8 + all.len().to_u32() * 8 + values.len().to_u32()]))
+        values.push_bytes(value)
+    }
+    out.push_bytes(list)
+    out.push_bytes(values)
+    out
+}
+
+fn short_text(text: str) -> Vec<u8> { joined([longs([30, text.len().to_u32()]), std.bytes.of_str(text)]) }
+
+fn core_of(all: Vec<(u32, Vec<u8>)>) -> str fails { office_files.Error } {
+    let file = shapes_only([])
+    file.streams.push(ExtraStream { name: "\u{5}SummaryInformation", bytes: property_set(all) })
+    xml_text(reopened(file.write()?)?.deck, "docProps/core.xml")?
+}
+
+test "properties are written once, and only times that Office can read" {
+    let core = core_of([(2, short_text("Plan")), (2, short_text("Other")), (12, longs([64, 0xd53e8000, 0x019db1de])), (13, longs([64, 0, 0x7fffffff]))])?
+    assert missing_in(core, ["<dc:title>Plan</dc:title>", ">1970-01-01T00:00:00Z</dcterms:created>"]) == ""
+    // Office doesn't open a file with two titles, or a year of five digits.
+    assert count_of(core, "<dc:title>") == 1 && !core.contains("dcterms:modified")
+    assert comment_time(shorts([0, 0, 0, 1, 1, 1, 1, 1, 1, 1]), whole(0, 20)).is_none()
+    assert comment_time(shorts([0, 0, 12000, 1, 1, 1, 1, 1, 1, 1]), whole(0, 20)).is_none()
 }
 
 test "pictures come along" {

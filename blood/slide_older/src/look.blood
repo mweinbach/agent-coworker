@@ -203,7 +203,8 @@ fn shadow_of(look: Look) -> Option<str> {
     let color = Tone.read(look, SHADOW_COLOR, GRAY).to_xml(look.get(SHADOW_OPACITY))
     let blur = std.num.min(look.get(SHADOW_BLUR) ?? 0, 12700000)
     let distance = whole_text(std.f64.min(std.f64.hypot(x, y), 27273042.0))
-    let angle = whole_text(std.f64.rem_euclid(degrees_of(std.f64.atan2(y, x)), 360.0) * 60000.0)
+    // Rounding can make a full turn, which the format doesn't have.
+    let angle = whole_text(std.f64.rem_euclid(std.f64.round(degrees_of(std.f64.atan2(y, x)) * 60000.0), 21600000.0))
     .Some("<a:effectLst><a:outerShdw blurRad=\"$blur\" dist=\"$distance\" dir=\"$angle\" algn=\"ctr\" rotWithShape=\"0\">$color</a:outerShdw></a:effectLst>")
 }
 

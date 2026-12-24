@@ -27,5 +27,7 @@
 /// - A slide moves on by itself after a day at most, and an effect takes a day at most.
 /// - White space between the children of a slide stays when timing is added.
 /// - [[bring_media]] keeps the order of the file. In Rust it is random.
+/// - The first effects of a trigger start with its click, as PowerPoint writes it. Rust lets them wait for another click, or
+///   writes a start with the slide that no file can have.
 /// - A line of captions ends after about 2000 bytes.
 namespace slide_motion

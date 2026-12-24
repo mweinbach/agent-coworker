@@ -73,9 +73,11 @@ pub fn texts_of(slide: slide_files.Element, wanted: std.BTreeSet<str>) -> std.BT
         let .Some(shape) = body.parent() else { continue }
         let .Some(properties) = shape.path(["nvSpPr", "cNvPr"]) else { continue }
         let .Some(number) = properties.attr("id") else { continue }
+        // The first of several versions of a shape is the one that is drawn.
+        if out.contains(number) { continue }
         if !wanted.contains(number) || shape.child("txBody") is .Some(first) && first.id != id { continue }
         let texts: Vec<str> = []
-        for p in body.all("p") { texts.push(slide_files.paragraph_text(p)) }
+        for p in body.all("p") { texts.push(slide_files.shown_text(p)) }
         out.insert(move number, Spots.of(move texts))
     }
     out

@@ -118,6 +118,24 @@ fn drawn_names(before: Contents, after: Contents, wanted: std.json.Value) -> Opt
 
 fn is_drawn(name: str) -> bool { name.starts_with("ppt/media/image-") && name.ends_with(".png") }
 
+/// A slide whose triggers start their first effects with the click, as they do here. In Rust those wait for another one, or
+/// start with the slide. What isn't changed keeps the form that the deck had, so this is for both sides.
+fn with_first_click(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let start = text.find_from("nodeType=\"interactiveSeq\"", from) catch { std.NotFound { .. } => break }
+        let list = text.find_from("<p:childTnLst>", start) catch { std.NotFound { .. } => break }
+        let at = text.find_from("<p:stCondLst>", list) catch { std.NotFound { .. } => break }
+        let end = text.find_from("</p:stCondLst>", at) catch { std.NotFound { .. } => break }
+        out.push(text[from..at])
+        out.push("<p:stCondLst><p:cond delay=\"0\"/>")
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
 /// How the parts differ from what Rust made. Empty when they are the same.
 fn parts_difference(before: Contents, after: Contents, wanted: std.json.Value) -> str fails { office_files.Error } {
     let drawn = drawn_names(before, after, wanted)
@@ -148,7 +166,7 @@ fn parts_difference(before: Contents, after: Contents, wanted: std.json.Value) -
             if mine != yours { return "$name: ${office_fixtures.difference(mine, yours)}" }
             continue
         }
-        let found = likeness(office_files.Xml.parse(mine, .Slide)?, office_files.Xml.parse(yours, .Slide)?)
+        let found = likeness(office_files.Xml.parse(with_first_click(mine), .Slide)?, office_files.Xml.parse(with_first_click(yours), .Slide)?)
         if found != "" { return "$name: $found" }
     }
     ""

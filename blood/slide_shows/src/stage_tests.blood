@@ -272,3 +272,32 @@ test "the opening shows what is there before the first click" {
     assert text_in(back.ops) == "" && back.background.a == 255
     assert text_in(front.ops) == whole && front.background == CLEAR
 }
+
+test "a paragraph goes on in the next column" {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega one two three four five six seven eight nine ten"
+    let shape = text_shape(paragraph(text)).replace("<a:bodyPr/>", "<a:bodyPr numCol=\"2\" spcCol=\"360000\"/>").replace("cy=\"${emu(200.0)}\"", "cy=\"${emu(110.0)}\"")
+    let deck = deck_with([shape])?
+    animate(mut deck, slide_part(1), [Moved { name: "fade", spread: .Some(.Word) }])?
+    let s = staged(mut deck, .Moving)?
+    let words = std.text.split(text, " ")
+    let numbers: Vec<u64> = []
+    let lefts: Vec<f64> = []
+    for l in s.actors[0].layers {
+        for b in l.bits {
+            numbers.push(b.spot.word)
+            lefts.push(b.rect.x)
+            assert text_in(b.page.ops) == words[b.spot.word]
+        }
+    }
+    assert numbers == [i for i in 0..words.len()]
+    // The last word is in the second column.
+    assert lefts[lefts.len() - 1] > 340.0
+
+    // An effect on some letters of the second column has only these.
+    let last = text.len()
+    animate(mut deck, slide_part(1), [Moved { name: "fade", part: .Letters(last - 3, last) }])?
+    let some = staged(mut deck, .Moving)?
+    let all: Vec<str> = []
+    for l in some.actors[0].layers { all.append_move(words_of(l)) }
+    assert all.len() == 3 && all[2] == "ten"
+}

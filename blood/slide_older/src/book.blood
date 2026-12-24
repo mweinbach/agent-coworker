@@ -58,6 +58,8 @@ struct Marks {
     places: Vec<Place> = [],
     /// The texts of the outline that a shape shows.
     shown: std.BTreeSet<u64> = std.BTreeSet.new(),
+    /// The old numbers of the shapes that connectors hold on to.
+    held: Vec<u32> = [],
 }
 
 /// The presentation that is being written.

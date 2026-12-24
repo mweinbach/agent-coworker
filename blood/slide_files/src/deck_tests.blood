@@ -176,6 +176,15 @@ test "macros come out with their buttons and signatures" {
     assert again.package.type_of(again.main)? == .Some(FILE_KINDS[0].1.clone())
 }
 
+test "a signed deck stays the kind that was signed" {
+    let deck = deck_with([""])?
+    deck.package.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", std.bytes.of_str("<Signature/>"))?
+    // A signature has the kind of each part.
+    assert failure_of(try deck.set_file_kind("Show.ppsx")).contains("digitally signed")
+    deck.set_file_kind("Deck.pptx")?
+    assert deck.package.type_of(deck.main)? == .Some(FILE_KINDS[0].1.clone())
+}
+
 test "old and unknown endings are explained" {
     let deck = deck_with([""])?
     assert failure_of(try deck.set_file_kind("a.ppt")).contains("ends in .pptx")

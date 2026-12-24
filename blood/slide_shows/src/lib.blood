@@ -20,6 +20,8 @@
 /// - A new fill or line color is also seen while the letters have another form.
 /// - Lines and highlights are shared out completely among the letters above them. Those below spaces and tabs aren't lost.
 /// - Letters of one run that move together stay one run.
+/// - The letters of a paragraph are counted on in the next column. Rust starts again with the first, so it cuts words in the
+///   wrong places, and moves the letters of both columns at once.
 /// - The limit on words and letters holds also for effects on a range of letters. How much is copied for other colors and
 ///   letters has a limit too: what goes beyond it keeps its first color, or has no lines and highlights.
 /// - A morph finds the same words by numbers, and [[Way]] says how a passage goes. Rust has pairs of optional pictures.

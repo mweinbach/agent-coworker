@@ -166,3 +166,21 @@ test "reading a part again does not use up the limit" {
     }
     let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }]")?
 }
+
+/// A body with an equation as PowerPoint writes it, once with the equation and once as a picture.
+const EQUATION_BODY: str = "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\"><p:sp><p:nvSpPr><p:cNvPr id=\"9\" name=\"Rule\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a14:m><m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>a=b</m:t></m:r></m:oMath></a14:m></a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id=\"9\" name=\"Rule\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t> </a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>"
+
+test "a body with an equation follows a new layout in both of its versions" {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }]")?
+    let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '3' }]")?
+    draw_in(mut ed, 1, EQUATION_BODY)?
+    // It keeps its place in a layout without one for it.
+    let _ = edited(mut ed, "[{ 'op': 'set_layout', 'slide': 1, 'layout': 'Title Only' }]")?
+    let alone = xml_at(mut ed, 1)?
+    assert count_of(alone, "<a:xfrm>") == 3 && count_of(alone, "<p:sp>") == 3
+    let _ = edited(mut ed, "[{ 'op': 'set_layout', 'slide': 1, 'layout': 'Title and Content' }]")?
+    let both = xml_at(mut ed, 1)?
+    // No empty placeholder came on top of it.
+    assert count_of(both, "<p:sp>") == 3 && count_of(both, "idx=\"1\"") == 2
+    assert faults(mut ed)? == ""
+}

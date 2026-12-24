@@ -92,6 +92,14 @@ test "adjustments move the outline" {
     assert wide.text == .Some(drawing.Rect.new(0.0, 25.0, 150.0, 50.0))
 }
 
+test "a custom outline without a size of its own is in units of the file" {
+    // A triangle of 100 by 50 points. The formula is 50 points from the right, and names and numbers mean the same.
+    let tree = xml_of("<a:custGeom><a:gdLst><a:gd name=\"x\" fmla=\"+- w 0 635000\"/></a:gdLst><a:rect l=\"x\" t=\"127000\" r=\"r\" b=\"b\"/><a:pathLst><a:path><a:moveTo><a:pt x=\"0\" y=\"0\"/></a:moveTo><a:lnTo><a:pt x=\"1270000\" y=\"vc\"/></a:lnTo><a:lnTo><a:pt x=\"x\" y=\"635000\"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>")?
+    let made = custom_shape(root_of(tree), 100.0, 50.0)
+    assert points_in(made.outlines[0].path) == [drawing.Point.at(0.0, 0.0), drawing.Point.at(100.0, 25.0), drawing.Point.at(50.0, 50.0)]
+    assert made.text == .Some(drawing.Rect.new(50.0, 10.0, 50.0, 40.0))
+}
+
 test "custom outlines that make no sense do no harm" {
     let tree = xml_of("<a:custGeom><a:gdLst><a:gd name=\"x\" fmla=\"*/ 1 1 0\"/><a:gd name=\"y\" fmla=\"+- y y 1\"/><a:gd name=\"w\" fmla=\"val w\"/><a:gd fmla=\"\"/><a:gd name=\"\" fmla=\"sqrt -1\"/></a:gdLst><a:pathLst><a:path w=\"0\" h=\"-1\"><a:lnTo><a:pt x=\"nope\" y=\"x\"/></a:lnTo><a:arcTo wR=\"1e308\" hR=\"1e308\" stAng=\"1\" swAng=\"1e30\"/><a:close/><a:close/></a:path><a:path w=\"NaN\"><a:moveTo/><a:cubicBezTo><a:pt/><a:pt/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>")?
     let made = custom_shape(root_of(tree), 10.0, 10.0)

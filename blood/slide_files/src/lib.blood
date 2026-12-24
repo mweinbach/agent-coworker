@@ -23,7 +23,14 @@
 /// - There are limits on what a file can ask for: the cells and lines of a table, the values, table and stacks of a chart,
 ///   the changes of a picture's colors, the steps of a path, and the shadows of a shape.
 /// - Lengths in groups stay below a billion points, and numbers that are infinite or not numbers are ignored.
+/// - Outlines of shapes that give no size for their path are in units of the file, as are the sizes in their formulas. Rust takes
+///   points for them, so such a shape is 12700 times too large.
 /// - An arc of a quarter turn is always two curves. In Rust it is two or three, by rounding.
-/// - Formats of numbers show at most 18 decimals.
+/// - Formats of numbers show at most 18 decimals, and round halves up as Excel does: 12.5 % is 13 % with `0%`. In Rust it is
+///   12 %. A code that is longer than Excel allows counts as `General`.
+/// - Shapes and equations that a file has in several versions (`mc:AlternateContent`) count for the title and the text of a
+///   slide and for what placeholders inherit, and equations that stand among words are drawn, as plain text. Rust leaves
+///   them out.
+/// - A signed deck can't be saved as another kind of file, as that would break the signature. In Rust it can.
 /// - [[blank]] gets the time from its caller, and [[theme_xml]] escapes the names itself.
 namespace slide_files

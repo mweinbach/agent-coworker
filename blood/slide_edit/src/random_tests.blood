@@ -394,6 +394,9 @@ fn shake_all(from: u64, count: u64, rounds: u64) -> str fails { office_files.Err
 
 test "random operations leave sound decks and can be undone" { assert shake_all(1, 2, 25)? == "" }
 
+
+
+
 /// Runs on damaged decks. Those that can't be opened are left out.
 fn shake_damaged(from: u64, count: u64, rounds: u64) -> str {
     let opened: u64 = 0

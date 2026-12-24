@@ -128,7 +128,7 @@ fn Bit.widen(mut b: Bit, cell: drawing.Rect) -> bool {
 /// Goes through a paragraph from one letter to the next.
 struct Slicer {
     /// What the file says, and how much of it was drawn already.
-    source: view Vec<slide_motion.Lettered>,
+    source: Vec<slide_motion.Lettered>,
     at: u64 = 0,
     /// The last letter.
     previous: Option<slide_motion.Spot> = .None,
@@ -325,14 +325,15 @@ fn share_out(bits: Vec<Bit>, area: drawing.Rect, mut out: Vec<Share>, mut room: 
     out.truncate(kept)
 }
 
-/// Cuts a paragraph into at most `most` pieces. Its bullet goes with the first letter.
-fn cut_letters(ops: [drawing.Op], lines: slide_layout.Lines, source: Vec<slide_motion.Lettered>, cuts: Cuts, most: u64, mut room: Room) -> Vec<Bit> {
+/// Cuts the lines of a paragraph into at most `most` pieces. Its bullet goes with the first letter. The slicer goes on from one
+/// column to the next.
+fn cut_letters(ops: [drawing.Op], lines: slide_layout.Lines, mut slicer: Slicer, cuts: Cuts, most: u64, mut room: Room) -> Vec<Bit> {
     let to = std.num.min(lines.to, ops.len)
     let from = std.num.min(lines.from, to)
     let start = std.num.min(from + lines.bullet, to)
     let out: Vec<Bit> = []
     if most == 0 { return out }
-    let slicer = Slicer { source }
+    slicer.before.clear()
     for i in start..to { if ops[i] is .Glyphs(run) { slicer.cut_run(run, cuts, most, mut out) } }
     if out.is_empty() { return out }
     // Lines and colors behind the text are shared out.

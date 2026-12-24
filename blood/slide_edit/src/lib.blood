@@ -33,6 +33,7 @@
 /// - Links in the footers that a layout gives to a slide are left out, as the slide doesn't have them.
 /// - `replace_picture` also drops an `embed` that has another prefix, instead of having two.
 /// - Characters that XML can't hold are gone before text is measured, not only when it is saved.
+/// - A placeholder in several versions, such as one with an equation, takes part when a slide gets another layout.
 /// - Paragraphs that are animated follow the text also when the shape was made in the same call.
 ///
 /// Decisions:

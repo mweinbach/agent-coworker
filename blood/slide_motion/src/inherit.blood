@@ -16,7 +16,7 @@ fn filler_of(shape: slide_files.Element) -> Option<Filler> {
     let has_text = false
     if shape.child("txBody") is .Some(body) {
         for p in body.all("p") {
-            if slide_files.paragraph_text(p).is_empty() { levels.push(.None); continue }
+            if slide_files.shown_text(p).is_empty() { levels.push(.None); continue }
             has_text = true
             let level: Option<u64> = if p.child("pPr") is .Some(own) { number_attr(own, "lvl") } else { .None }
             levels.push(.Some(level ?? 0))

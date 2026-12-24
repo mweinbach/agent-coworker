@@ -355,6 +355,26 @@ test "decks of two kinds do not mix" {
     assert message.contains("Strict Open XML")
 }
 
+test "a signed deck refuses every change" {
+    let ed = build("[{ 'title': 'Signed', 'body': 'b' }]")?
+    let slide = id_at(mut ed, 1)?
+    let shape = told(shown(mut ed, 1)?, "shapes.0.id")
+    let clip = clip_of(mut ed, 1, shape)?
+    ed.deck.package.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", std.bytes.of_str("<Signature/>"))?
+    let old = snapshot(ed)?
+    assert refused(mut ed, "[{ 'op': 'delete_shapes', 'slide': '$slide', 'shapes': ['$shape'] }]")?.contains("digitally signed")
+    let of = slide_files.WordsOf { shape }
+    let messages: Vec<str> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        try { ed.retype(slide, of, "", [])? } catch { office_files.Error { message } => messages.push(message) }
+        try { ed.format_words(slide, of, slide_files.Span { from: 0, to: 2 }, json_of("{ 'bold': true }")?)? } catch { office_files.Error { message } => messages.push(message) }
+        try { let _ = ed.paste(mut clip, slide)? } catch { office_files.Error { message } => messages.push(message) }
+    }
+    assert messages.len() == 3
+    for message in messages { assert message.contains("digitally signed") }
+    assert differs(old, snapshot(ed)?) == ""
+}
+
 /// The numbers of three shapes: `x`, `y`, the right and bottom ends, and the middles.
 fn spots_after(state: office_files.PackageVersion, mut ed: Editor, ids: Vec<str>, operation: str, what: str) -> str fails { office_files.Error } {
     provide { drawing_fonts.FontFiles.Nothing } { let _ = ed.edit(json_of("[$operation]")?, Files.new())? }

@@ -201,15 +201,17 @@ fn Side.words(mut s: Side, number: u64, place: drawing.Transform, by: slide_moti
     if count > s.room { return .None }
     s.room -= count
     let cuts = Cuts { grain }
-    for own in source.lines {
+    let slicer = Slicer { source: spots.paragraph(0) }
+    for i in 0..source.lines.len() {
+        let own = source.lines[i]
+        // A paragraph can go on in the next column.
+        if i == 0 || source.lines[i - 1].paragraph != own.paragraph { slicer = Slicer { source: spots.paragraph(own.paragraph) } }
         let end = std.num.min(own.to, text.steps.len())
         let from = std.num.min(own.from, end)
         let start = std.num.min(from + own.bullet, end)
-        // The words of a column can be there twice, but never more often than they are counted.
         if start > from { s.add_word(mut out, "\n", text, [op.clone() for op in text.steps[from..start]], place) }
         let lines = slide_layout.Lines { paragraph: own.paragraph, from: start, to: end, bullet: 0 }
-        let source_text = spots.paragraph(own.paragraph)
-        for bit in move cut_letters(text.steps, lines, source_text, cuts, count, mut s.spare) {
+        for bit in move cut_letters(text.steps, lines, mut slicer, cuts, count, mut s.spare) {
             let word = bit.text()
             s.add_word(mut out, word, text, bit.into_ops(), place)
         }

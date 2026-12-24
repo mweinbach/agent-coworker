@@ -587,16 +587,18 @@ fn Editor.fit_placeholders(mut ed: Editor, part: str, roles: Vec<Role>) needs { 
         let new: Option<Role> = .None
         if i >= olds.len() { for role in roles { if new.is_none() && role.own.kind == old.own.kind { new = .Some(role.clone()) } } } else if pairs[i] is .Some(j) { new = .Some(Role { own: wanted[j].clone(), xml: xmls[j].clone() }) }
         if new is .Some(role) {
-            if role.own != old.own { take_role(mut ed.deck.package.trees[tree], old.node, role.xml)? }
+            if role.own != old.own { for one in twins(ed.deck.package.trees[tree], old.node) { take_role(mut ed.deck.package.trees[tree], one, role.xml)? } }
             continue
         }
         if is_waiting(ed.deck.package.trees[tree], old.node) {
-            ed.deck.package.trees[tree].detach(old.node)
+            ed.remove_holder(part, tree, old.node)?
             continue
         }
         let spot = Spot { part: part.clone(), tree, node: old.node, id: number_of(ed.deck.package.trees[tree], old.node) ?? "" }
         let now = ed.placed_of(spot)?
-        ed.leave_layout(part, tree, old.node)?
-        if now is .Some(placed) { pin(mut ed.deck.package.trees[tree], old.node, placed.rect)? }
+        for one in twins(ed.deck.package.trees[tree], old.node) {
+            ed.leave_layout(part, tree, one)?
+            if now is .Some(placed) { pin(mut ed.deck.package.trees[tree], one, placed.rect)? }
+        }
     }
 }

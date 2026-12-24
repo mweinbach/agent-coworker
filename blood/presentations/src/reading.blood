@@ -125,7 +125,7 @@ fn put_text(body: slide_files.Element, options: ReadOptions, mut out: Fields) {
     let list: Vec<std.json.Value> = []
     for p in paragraphs {
         let own = Fields {}
-        own.text("text", slide_files.paragraph_text(p))
+        own.text("text", slide_files.shown_text(p))
         own.count("level", slide_files.level_of(p) + 1)
         list.push(own.value())
     }
@@ -139,7 +139,7 @@ fn lines_of(body: slide_files.Element) -> str {
     for p in body.all("p") {
         if !is_first { out.push("\n") }
         is_first = false
-        out.push(slide_files.paragraph_text(p))
+        out.push(slide_files.shown_text(p))
     }
     out
 }

@@ -24,10 +24,12 @@ fn part_shown(name: str, bytes: Vec<u8>) -> str {
 /// Long parts are kept as their SHA-256.
 fn kept(text: str) -> str { if text.len() > 1500 { "${text.len()} bytes, ${hex_text(std.crypto.sha256(std.bytes.of_str(text)))}" } else { text.clone() } }
 
-/// Parts that differ on purpose. The macros have the same content in another order, and PICT is only drawn when there is
-/// something that draws it.
+/// Parts that differ on purpose, see the list of the package. The macros have the same content in another order, and PICT is
+/// only drawn when there is something that draws it.
 fn is_other_on_purpose(file: str, part: str) -> bool {
     if part == "ppt/vbaProject.bin" { return true }
+    // Steps that wait for others were dropped here. Rust drops all animations of such a slide.
+    if file.ends_with("/every_step.ppt") && (part == "ppt/slides/slide12.xml" || part == "ppt/slides/slide14.xml") { return true }
     if !file.contains("test_pictures_from_a_mac_") { return false }
     part.starts_with("ppt/media/image1.") || part == "[Content_Types].xml" || part == "ppt/slides/_rels/slide1.xml.rels"
 }

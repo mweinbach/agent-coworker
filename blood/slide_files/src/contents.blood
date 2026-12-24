@@ -72,6 +72,11 @@ fn placeholder_in(tree: office_files.Xml, shapes: office_files.NodeId, wanted: P
         if tree.is(id, "grpSp") {
             let inner = placeholder_in(tree, id, wanted, how)
             if inner.is_some() { return inner }
+        } else if tree.is(id, "AlternateContent") {
+            if alternative(Element { tree, id }) is .Some(branch) {
+                let inner = placeholder_in(tree, branch.id, wanted, how)
+                if inner.is_some() { return inner }
+            }
         } else if Placeholder.of(Element { tree, id }) is .Some(own) {
             if own.fits(wanted, how) { return next }
         }
@@ -80,7 +85,7 @@ fn placeholder_in(tree: office_files.Xml, shapes: office_files.NodeId, wanted: P
     .None
 }
 
-/// The text of a paragraph. Line breaks in it become new lines.
+/// The text of a paragraph that can be edited, without equations. Line breaks in it become new lines.
 pub fn paragraph_text(paragraph: Element) -> str {
     let out = ""
     let next = paragraph.first()
@@ -91,14 +96,25 @@ pub fn paragraph_text(paragraph: Element) -> str {
     out
 }
 
-/// The paragraphs of a text body, one per line.
+/// The text of a paragraph as people read it, with the letters of its equations.
+pub fn shown_text(paragraph: Element) -> str {
+    let out = ""
+    let next = paragraph.first()
+    while next is .Some(e) {
+        if e.is("br") { out.push("\n") } else if e.is("r") || e.is("fld") { out.push(run_text(e)) } else if equation_text(e) is .Some(text) { out.push(text) }
+        next = e.next()
+    }
+    out
+}
+
+/// The paragraphs of a text body, one per line, with the letters of equations.
 pub fn body_text(body: Element) -> str {
     let out = ""
     let is_first = true
     for paragraph in body.all("p") {
         if !is_first { out.push("\n") }
         is_first = false
-        out.push(paragraph_text(paragraph))
+        out.push(shown_text(paragraph))
     }
     out
 }
@@ -130,9 +146,7 @@ fn is_among(name: str, names: [str]) -> bool {
 
 fn collect_text(shapes: Element, skipped: [str], depth: u64, mut out: Vec<str>) {
     if depth > MAX_TEXT_GROUPS { return }
-    let next = shapes.first()
-    while next is .Some(e) {
-        next = e.next()
+    for e in shapes_in(shapes) {
         if e.is("grpSp") {
             collect_text(e, skipped, depth + 1, mut out)
         } else if e.is("sp") || e.is("cxnSp") {

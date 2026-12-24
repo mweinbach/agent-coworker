@@ -148,3 +148,33 @@ test "a slide can have colors of its own" {
     let _ = deck.package.relate(part, "themeOverride", .Part("ppt/theme/themeOverride1.xml"))?
     assert deck.chain(part)?.scheme.named("dk1") == .Some(drawing.Color.rgb(0x12, 0x34, 0x56))
 }
+
+/// A shape with an equation as PowerPoint writes it: whole, for programs that know equations, and as a picture for others.
+fn equation_shape(placeholder: str, before: str) -> str {
+    let names = "<p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvSpPr/><p:nvPr>$placeholder</p:nvPr></p:nvSpPr><p:spPr/>"
+    let equation = "<a14:m><m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>𝑎=</m:t></m:r><m:r><m:t>𝑏</m:t></m:r></m:oMath></a14:m>"
+    "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\"><mc:Choice Requires=\"a14\"><p:sp>$names<p:txBody><a:bodyPr/><a:p><a:r><a:t>$before</a:t></a:r>$equation</a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp>$names<p:txBody><a:bodyPr/><a:p><a:r><a:t> </a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>"
+}
+
+test "shapes with equations have their text and their equations" {
+    let first = "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"y\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>First</a:t></a:r></a:p></p:txBody></p:sp>"
+    let deck = deck_with(["$first${equation_shape("<p:ph type=\"title\"/>", "Rule: ")}"])?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let root = chain.slide_root(deck)
+    assert slide_text(root) == ["First", "Rule: 𝑎=𝑏"]
+    assert slide_title(root) == .Some("Rule: 𝑎=𝑏")
+}
+
+test "equations next to words are drawn" {
+    let deck = deck_with([equation_shape("", "Rule: ")])?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let notes = Remarks.new()
+    let .Some(paragraph) = chain.slide_root(deck).find("p") else {
+        assert false
+        return
+    }
+    let text = ""
+    for run in read_runs(Reading.of(deck, chain), mut notes, paragraph, RunProps {}, 1.0, Fields {}) { text.push(run.text) }
+    assert text == "Rule: 𝑎=𝑏"
+    assert notes.all.contains("Equations are drawn as plain text.")
+}

@@ -162,8 +162,8 @@ fn ParagraphFormat.read(mut a: Args) -> ParagraphFormat fails { office_files.Err
     if given(a.map, a.see("bullet")) is .Some(v) { out.bullet = .Some(read_mark(v)?) }
     out.line_spacing = a.size("line_spacing")?
     if out.line_spacing is .Some(s) { if !(s >= 0.1 && s <= 10.0) { fail error("'line_spacing' counts lines, such as 1.2.") } }
-    out.space_before = a.size("space_before")?
-    out.space_after = a.size("space_after")?
+    out.space_before = a.stroke("space_before")?
+    out.space_after = a.stroke("space_after")?
     out
 }
 

@@ -52,7 +52,8 @@ fn padded(number: u64, width: u64) -> str {
     out
 }
 
-fn year_text(year: u64) -> str { if year > 9999 { "+$year" } else { padded(year, 4) } }
+/// Whether a year can be written. Office doesn't open a file that has any other.
+fn is_known_year(year: u64) -> bool { year >= 1 && year <= 9999 }
 
 fn days_of_month(year: u64, month: u64) -> u64 {
     let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
@@ -67,12 +68,12 @@ fn comment_time(file: [u8], atom: Record) -> Option<str> {
     let (year, month, day) = (fields[0], fields[1], fields[3])
     let (hour, minute, second, part) = (fields[4], fields[5], fields[6], fields[7])
     if month < 1 || month > 12 || day < 1 || day > days_of_month(year, month) { return .None }
-    if hour > 23 || minute > 59 || second > 59 || part > 999 { return .None }
-    .Some("${year_text(year)}-${padded(month, 2)}-${padded(day, 2)}T${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}.${padded(part, 3)}")
+    if !is_known_year(year) || hour > 23 || minute > 59 || second > 59 || part > 999 { return .None }
+    .Some("${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}T${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}.${padded(part, 3)}")
 }
 
-/// Seconds since the start of 1601 as a date and a time.
-fn time_since_1601(seconds: u64) -> str {
+/// Seconds since the start of 1601 as a date and a time. None after the year 9999.
+fn time_since_1601(seconds: u64) -> Option<str> {
     let (left, year): (u64, u64) = (seconds / 86400, 1601)
     // 400 years always have the same number of days.
     year += left / 146097 * 400
@@ -83,13 +84,14 @@ fn time_since_1601(seconds: u64) -> str {
         left -= days
         year += 1
     }
+    if !is_known_year(year) { return .None }
     let month: u64 = 1
     while left >= days_of_month(year, month) {
         left -= days_of_month(year, month)
         month += 1
     }
     let clock = "${padded(seconds / 3600 % 24, 2)}:${padded(seconds / 60 % 60, 2)}:${padded(seconds % 60, 2)}"
-    "${year_text(year)}-${padded(month, 2)}-${padded(left + 1, 2)}T${clock}Z"
+    .Some("${padded(year, 4)}-${padded(month, 2)}-${padded(left + 1, 2)}T${clock}Z")
 }
 
 /// A property of a file: its number, and where its value starts.
@@ -138,18 +140,26 @@ fn Writer.properties(mut w: Writer, data: [u8]) fails { office_files.Error } {
             break
         }
     }
+    // Office doesn't open a file that says one of them twice.
+    let known: std.BTreeSet<u32> = std.BTreeSet.new()
     for one in all {
         let name = property_name(one.id)
+        if known.contains(one.id) { continue }
         if name != "" {
             let text = property_text(data, one.value, page) ?? ""
-            if text != "" { out.push("<$name>${escaped(text)}</$name>") }
+            if text == "" { continue }
+            let _ = known.insert(one.id)
+            out.push("<$name>${escaped(text)}</$name>")
         } else if (one.id == 12 || one.id == 13) && one.value.u32(data, 0) == .Some(64) {
             let .Some(low) = one.value.u32(data, 4) else { continue }
             let .Some(high) = one.value.u32(data, 8) else { continue }
             // Tenths of a microsecond
             let ticks = (high.to_u64() << 32) | low.to_u64()
             let time = if one.id == 12 { "created" } else { "modified" }
-            if ticks != 0 { out.push("<dcterms:$time xsi:type=\"dcterms:W3CDTF\">${time_since_1601(ticks / 10000000)}</dcterms:$time>") }
+            if ticks == 0 { continue }
+            let .Some(when) = time_since_1601(ticks / 10000000) else { continue }
+            let _ = known.insert(one.id)
+            out.push("<dcterms:$time xsi:type=\"dcterms:W3CDTF\">$when</dcterms:$time>")
         }
     }
     out.push("</cp:coreProperties>")

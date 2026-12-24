@@ -79,6 +79,16 @@ fn Args.size(mut a: Args, key: str) -> Option<f64> fails { office_files.Error } 
     value
 }
 
+/// The widest line, and the widest gap between paragraphs, that the format has room for. PowerPoint repairs files with more.
+priv const MAX_STROKE: f64 = 1584.0
+
+/// The width of a line, or a gap between paragraphs.
+fn Args.stroke(mut a: Args, key: str) -> Option<f64> fails { office_files.Error } {
+    let value = a.size(key)?
+    if (value ?? 0.0) > MAX_STROKE { fail error("'$key' can be at most 1584 points.") }
+    value
+}
+
 fn Args.count(mut a: Args, key: str) -> Option<u64> fails { office_files.Error } {
     let .Some(v) = given(a.map, a.see(key)) else { return .None }
     let .Some(n) = v.as_u64() else { fail error("'$key' must be a whole number.") }

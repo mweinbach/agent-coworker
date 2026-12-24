@@ -450,3 +450,17 @@ test "a cause without steps starts nothing" {
     let playing = Playing.new()
     assert playing.trigger(empty, cause, 0.0).is_none() && !playing.back(empty) && playing.done() == 0
 }
+
+test "effects count the letters of the version of a shape that is drawn" {
+    let names = "<p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>"
+    let math = "<a14:m><m:oMath><m:r><m:t>a=b</m:t></m:r></m:oMath></a14:m>"
+    let x = slide_tree("<p:sld xmlns:p=\"p\" xmlns:a=\"a\" xmlns:a14=\"a14\" xmlns:m=\"m\" xmlns:mc=\"mc\"><p:cSld><p:spTree><mc:AlternateContent><mc:Choice><p:sp>$names<p:txBody><a:p>$math</a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp>$names<p:txBody><a:p><a:r><a:t> </a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>")?
+    let wanted = std.BTreeSet.new<str>()
+    let _ = wanted.insert("2")
+    let texts = texts_of(slide_files.root_of(x), wanted)
+    let .Some(spots) = texts.get_view("2") else {
+        assert false
+        return
+    }
+    assert spots.paragraph(0).len() == 3
+}

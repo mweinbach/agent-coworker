@@ -1,0 +1,260 @@
+/// What PowerPoint repairs or refuses though every relation is right: children in another order than the format asks for, values
+/// beyond their range, tables whose cells don't match their grid, and animations and lines of shapes that are gone.
+namespace slide_edit
+
+/// Elements with the names of their children in order. Names with a bar between them share a place.
+priv const ORDERS: [(str, str); 44] = [
+    ("sld", "cSld clrMapOvr transition timing extLst"),
+    ("sldLayout", "cSld clrMapOvr transition timing hf extLst"),
+    ("sldMaster", "cSld clrMap sldLayoutIdLst transition timing hf txStyles extLst"),
+    ("notes", "cSld clrMapOvr extLst"),
+    ("presentation", "sldMasterIdLst notesMasterIdLst handoutMasterIdLst sldIdLst sldSz notesSz smartTags embeddedFontLst custShowLst photoAlbum custDataLst kinsoku defaultTextStyle modifyVerifier extLst"),
+    ("cSld", "bg spTree custDataLst controls extLst"),
+    ("sp", "nvSpPr spPr style txBody extLst"),
+    ("pic", "nvPicPr blipFill spPr style extLst"),
+    ("cxnSp", "nvCxnSpPr spPr style extLst"),
+    ("graphicFrame", "nvGraphicFramePr xfrm graphic extLst"),
+    ("grpSp", "nvGrpSpPr grpSpPr sp|pic|cxnSp|graphicFrame|grpSp|contentPart|AlternateContent extLst"),
+    ("cNvPr", "hlinkClick hlinkHover extLst"),
+    ("cNvCxnSpPr", "cxnSpLocks stCxn endCxn extLst"),
+    ("nvPr", "ph audioCd|wavAudioFile|audioFile|videoFile|quickTimeFile custDataLst extLst"),
+    ("xfrm", "off ext chOff chExt"),
+    ("spPr", "xfrm custGeom|prstGeom noFill|solidFill|gradFill|blipFill|pattFill|grpFill ln effectLst|effectDag scene3d sp3d extLst"),
+    ("grpSpPr", "xfrm noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag scene3d extLst"),
+    ("bgPr", "noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag extLst"),
+    ("ln", "noFill|solidFill|gradFill|pattFill prstDash|custDash round|bevel|miter headEnd tailEnd extLst"),
+    ("txBody", "bodyPr lstStyle p"),
+    ("bodyPr", "prstTxWarp noAutofit|normAutofit|spAutoFit scene3d sp3d|flatTx extLst"),
+    ("p", "pPr r|br|fld|m|AlternateContent endParaRPr"),
+    ("r", "rPr t"),
+    ("fld", "rPr pPr t"),
+    ("br", "rPr"),
+    ("pPr", "lnSpc spcBef spcAft buClrTx|buClr buSzTx|buSzPct|buSzPts buFontTx|buFont buNone|buAutoNum|buChar|buBlip tabLst defRPr extLst"),
+    ("rPr", "ln noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag highlight uLnTx|uLn uFillTx|uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst"),
+    ("endParaRPr", "ln noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag highlight uLnTx|uLn uFillTx|uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst"),
+    ("tbl", "tblPr tblGrid tr"),
+    ("tblPr", "noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag tableStyle|tableStyleId extLst"),
+    ("tr", "tc extLst"),
+    ("tc", "txBody tcPr extLst"),
+    ("tcPr", "lnL lnR lnT lnB lnTlToBr lnBlToTr cell3D noFill|solidFill|gradFill|blipFill|pattFill|grpFill headers extLst"),
+    ("timing", "tnLst bldLst extLst"),
+    ("cTn", "stCondLst endCondLst endSync iterate childTnLst subTnLst"),
+    ("chartSpace", "date1904 lang roundedCorners AlternateContent style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst"),
+    ("plotArea", "layout barChart|bar3DChart|lineChart|line3DChart|areaChart|pieChart|doughnutChart|scatterChart catAx|valAx|dateAx|serAx dTable spPr extLst"),
+    ("legend", "legendPos legendEntry layout overlay spPr txPr extLst"),
+    ("barChart", "barDir grouping varyColors ser dLbls gapWidth overlap serLines axId extLst"),
+    ("lineChart", "grouping varyColors ser dLbls dropLines hiLowLines upDownBars marker smooth axId extLst"),
+    ("areaChart", "grouping varyColors ser dLbls dropLines axId extLst"),
+    ("pieChart", "varyColors ser dLbls firstSliceAng extLst"),
+    ("scatterChart", "scatterStyle varyColors ser dLbls axId extLst"),
+    ("ser", "idx order tx spPr invertIfNegative|marker|explosion pictureOptions dPt dLbls trendline errBars cat|xVal val|yVal smooth|shape extLst"),
+]
+
+/// The least and the most that attributes may hold, by element and name.
+priv const RANGES: [(str, str, i64, i64); 17] = [
+    ("spcPts", "val", 0, 158400), ("rPr", "sz", 100, 400000), ("endParaRPr", "sz", 100, 400000), ("ln", "w", 0, 20116800),
+    ("lnL", "w", 0, 20116800), ("lnT", "w", 0, 20116800), ("pPr", "marL", 0, 51206400), ("pPr", "indent", -51206400, 51206400),
+    ("pPr", "lvl", 0, 8), ("bodyPr", "numCol", 1, 16), ("bodyPr", "spcCol", 0, 2147483647), ("ext", "cx", 0, 27273042316900),
+    ("ext", "cy", 0, 27273042316900), ("sldSz", "cx", 914400, 51206400), ("sldSz", "cy", 914400, 51206400), ("alpha", "val", 0, 100000), ("tn", "val", 1, 4294967295),
+]
+
+fn order_fault(x: office_files.Xml, e: office_files.NodeId, order: str) -> str {
+    let places: Vec<str> = order.split(" ")
+    let now: u64 = 0
+    for own in x.elements(e) {
+        let name = x.local(own)
+        let found: Option<u64> = .None
+        for i in 0..places.len() { for one in places[i].split("|") { if one == name { found = .Some(i) } } }
+        // Transitions are wrapped as a whole, and what comes from others isn't for this to judge.
+        let .Some(place) = found else { if !is_one_of(x.full_name(own), ["p:$name", "a:$name", "c:$name"]) { continue }
+            return "<${x.local(e)}> has a <$name>"
+        }
+        if place < now { return "<$name> comes too late in <${x.local(e)}>" }
+        now = place
+    }
+    ""
+}
+
+fn is_alone(x: office_files.Xml, e: office_files.NodeId) -> str {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in x.elements(e) { if !seen.insert("${x.local(own)}") { return "<${x.local(e)}> has two <${x.local(own)}>" } }
+    ""
+}
+
+fn table_fault(x: office_files.Xml, tbl: office_files.NodeId) -> str {
+    let width = x.all(x.child(tbl, "tblGrid") ?? tbl, "gridCol").len()
+    let rows = x.all(tbl, "tr")
+    // How often merged cells cover each place.
+    let covered: Vec<u64> = Vec.filled(rows.len() * width, 0)
+    for r in 0..rows.len() {
+        let cells = x.all(rows[r], "tc")
+        if cells.len() != width { return "row ${r + 1} has ${cells.len()} cells of $width" }
+        for c in 0..width {
+            if x.flag(cells[c], "hMerge") == .Some(true) || x.flag(cells[c], "vMerge") == .Some(true) { continue }
+            let (down, across) = (span_at(x, cells[c], "rowSpan"), span_at(x, cells[c], "gridSpan"))
+            if r + down > rows.len() || c + across > width { return "the cell at ${r + 1} ${c + 1} goes beyond the table" }
+            for i in r..r + down { for j in c..c + across { covered[i * width + j] += 1 } }
+        }
+    }
+    for i in 0..covered.len() { if covered[i] != 1 { return "the place ${i / width + 1} ${i % width + 1} is covered ${covered[i]} times" } }
+    ""
+}
+
+/// What is wrong in one part. Empty when nothing is.
+fn part_fault(x: office_files.Xml) -> str {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tagged(x, x.root(), "cNvPr") { ids.insert(x.attr(e, "id") ?? "") }
+    for e in elements_in(x, x.root()) {
+        let name = x.local(e)
+        for (tag, order) in ORDERS { if tag == name {
+            let wrong = order_fault(x, e, order)
+            if wrong != "" { return wrong }
+        } }
+        if is_one_of(name, ["spPr", "ln", "bodyPr", "rPr", "pPr", "xfrm", "tcPr", "tblPr", "timing", "cTn", "cNvPr"]) {
+            let wrong = is_alone(x, e)
+            if wrong != "" { return wrong }
+        }
+        for (tag, key, least, most) in RANGES { if tag == name { if x.attr(e, key) is .Some(text) {
+            let v = std.num.parse_i64(text) catch { std.Malformed { .. } => return "$key=$text in <$name>", std.Overflow { .. } => return "$key=$text in <$name>" }
+            if v < least || v > most { return "$key=$text in <$name>" }
+        } } }
+        if is_one_of(name, ["spTgt", "bldP", "bldGraphic", "bldDgm", "bmkTgt"]) && !ids.contains(x.attr(e, "spid") ?? "") { return "<$name> is about ${x.attr(e, "spid") ?? "nothing"}, which is gone" }
+        if is_one_of(name, ["stCxn", "endCxn"]) && !ids.contains(x.attr(e, "id") ?? "") { return "<$name> leads to ${x.attr(e, "id") ?? "nothing"}, which is gone" }
+        if name == "tbl" {
+            let wrong = table_fault(x, e)
+            if wrong != "" { return wrong }
+        }
+        // An effect on a paragraph that isn't there.
+        if name == "pRg" { if x.parent(e) is .Some(txt) { if x.parent(txt) is .Some(target) { if x.is(target, "spTgt") {
+            let last = std.num.parse_u64(x.attr(e, "end") ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            for own in list_shapes(x) { if own.id == (x.attr(target, "spid") ?? "") { if x.child(own.node, "txBody") is .Some(body) {
+                if last >= x.all(body, "p").len() { return "an effect moves paragraph ${last + 1} of ${x.all(body, "p").len()}" }
+            } } }
+        } } } }
+    }
+    ""
+}
+
+/// A link of a part that no relation has, or an empty text.
+fn link_fault(ed: Editor, name: str, x: office_files.Xml) -> str fails { office_files.Error } {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in ed.deck.package.relations(name)? { known.insert(own.id.clone()) }
+    for e in elements_in(x, x.root()) { for a in x.attrs(e) {
+        if a.name.starts_with("r:") && a.value != "" && !known.contains(a.value) { return "<${x.local(e)}> has the link ${a.value}, which is gone" }
+    } }
+    ""
+}
+
+/// What is wrong with the lists of slides: numbers that come twice, and sections and shows with slides that are gone.
+fn list_fault(x: office_files.Xml) -> str {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let links: std.BTreeSet<str> = std.BTreeSet.new()
+    if x.child(x.root(), "sldIdLst") is .Some(list) { for e in x.elements(list) {
+        if !ids.insert(x.attr(e, "id") ?? "") { return "two slides have the number ${x.attr(e, "id") ?? ""}" }
+        links.insert(x.attr(e, "r:id") ?? "")
+    } }
+    for list in tagged(x, x.root(), "custShow") { for e in tagged(x, list, "sld") { if !links.contains(x.attr(e, "r:id") ?? "") { return "a show has a slide that is gone" } } }
+    let sorted: std.BTreeSet<str> = std.BTreeSet.new()
+    for list in tagged(x, x.root(), "sectionLst") {
+        for e in tagged(x, list, "sldId") {
+            if !ids.contains(x.attr(e, "id") ?? "") { return "a section has the slide ${x.attr(e, "id") ?? ""}, which is gone" }
+            if !sorted.insert(x.attr(e, "id") ?? "") { return "the slide ${x.attr(e, "id") ?? ""} is in two sections" }
+        }
+        if sorted.len() != ids.len() { return "only ${sorted.len()} of ${ids.len()} slides are in sections" }
+    }
+    ""
+}
+
+/// What PowerPoint would find wrong in the parts of a deck. Empty when nothing is.
+fn invalid(mut ed: Editor) -> str fails { office_files.Error } {
+    for name in ed.deck.package.names() {
+        let is_known = name == ed.deck.main
+        for folder in ["ppt/slides/", "ppt/slideLayouts/", "ppt/slideMasters/", "ppt/notesSlides/", "ppt/charts/"] { if name.starts_with(folder) { is_known = true } }
+        if !is_known || !name.ends_with(".xml") { continue }
+        let tree = ed.deck.package.open_xml(name)?
+        for wrong in [part_fault(ed.deck.package.trees[tree]), link_fault(ed, name, ed.deck.package.trees[tree])?, list_fault(ed.deck.package.trees[tree])] {
+            if wrong != "" { return "$name: $wrong" }
+        }
+    }
+    ""
+}
+
+/// The first fault after operations, or an empty text.
+fn fault_after(mut ed: Editor, operations: str) -> str fails { office_files.Error } {
+    let _ = edited(mut ed, operations)?
+    invalid(mut ed)?
+}
+
+test "a trigger that shares its number gets one of its own" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b'] }, { 'title': 'Two', 'body': 'c' }]")?
+    draw_in(mut ed, 1, "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Twin\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"900000\" cy=\"900000\"/></a:xfrm></p:spPr></p:sp>")?
+    reopen(mut ed)?
+    assert fault_after(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade', 'trigger': '2#2' }]")? == ""
+}
+
+test "a trigger has to be on the same slide" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b'] }, { 'title': 'Two', 'body': 'c' }]")?
+    assert refused(mut ed, "[{ 'op': 'add_shape', 'slide': 2, 'x': 1, 'y': 1, 'width': 50, 'height': 50, 'ref': 'far' }, { 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade', 'trigger': 'far' }]")? == "Operation 2 (add_animation): 'trigger' is on another slide."
+}
+
+test "an empty placeholder that a new layout has no place for takes its animations and lines along" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b'] }]")?
+    assert fault_after(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade' }, { 'op': 'add_line', 'slide': 1, 'from_shape': '2', 'to_shape': '3' }, { 'op': 'set_text', 'slide': 1, 'shape': '3', 'text': '' }, { 'op': 'set_layout', 'slide': 1, 'layout': 'Title Only' }]")? == ""
+}
+
+test "distances and lines can't be larger than a file can hold" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b'] }]")?
+    assert fault_after(mut ed, "[{ 'op': 'format_text', 'slide': 1, 'shape': '3', 'space_before': 1584, 'space_after': 1584 }, { 'op': 'format_shape', 'slide': 1, 'shape': '3', 'line': { 'color': 'accent1', 'thickness': 1584 } }]")? == ""
+    assert refused(mut ed, "[{ 'op': 'format_text', 'slide': 1, 'shape': '3', 'space_before': 5000 }]")? == "Operation 1 (format_text): 'space_before' can be at most 1584 points."
+    assert refused(mut ed, "[{ 'op': 'format_shape', 'slide': 1, 'shape': '3', 'line': { 'thickness': 5000 } }]")? == "Operation 1 (format_shape): 'thickness' can be at most 1584 points."
+}
+
+test "effects on paragraphs that wait for a trigger follow the text" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b', 'c'] }]")?
+    assert fault_after(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade', 'by_paragraph': true, 'trigger': '2' }]")? == ""
+    assert fault_after(mut ed, "[{ 'op': 'set_text', 'slide': 1, 'shape': '3', 'text': 'a' }]")? == ""
+}
+
+test "merged cells keep their text when the first has no room for any" {
+    let ed = build("[{ 'layout': 'table', 'title': 'T', 'table': [['a', 'b'], ['d', 'e']] }]")?
+    let part = part_at(mut ed, 1)?
+    let source = ed.deck.package.text(part)?
+    let from = source.find("<a:tc>") catch { std.NotFound { .. } => 0 }
+    let to = source.find_from("<a:tcPr", from) catch { std.NotFound { .. } => 0 }
+    ed.deck.package.set(part, std.bytes.of_str("${source[..from]}<a:tc>${source[to..]}"))
+    reopen(mut ed)?
+    assert fault_after(mut ed, "[{ 'op': 'merge_table_cells', 'slide': 1, 'shape': '4', 'row': 1, 'column': 1, 'rows': 2, 'columns': 2 }]")? == ""
+    assert told(shape_in(shown(mut ed, 1)?, "4"), "rows") == "[['b\\nd\\ne',null],[null,null]]"
+}
+
+test "a pasted slide has no animations of placeholders that its layout doesn't have" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b'] }]")?
+    let _ = edited(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade' }, { 'op': 'set_text', 'slide': 1, 'shape': '3', 'text': '' }]")?
+    let clip = Clip.slides(mut ed, [id_at(mut ed, 1)?])?
+    let other = build("[{ 'layout': 'blank' }]")?
+    for own in other.deck.layouts() {
+        let tree = other.deck.package.open_xml(own.part)?
+        let root = other.deck.package.trees[tree].root()
+        if Facts.of(other.deck.package.trees[tree]).name == "title and content" {
+            let list = shape_list_of(other.deck.package.trees[tree]) ?? root
+            for e in other.deck.package.trees[tree].elements(list) { if slide_files.Placeholder.of(at(other.deck.package.trees[tree], e)) is .Some(h) { if h.index == "1" { other.deck.package.trees[tree].detach(e) } } }
+        }
+    }
+    reopen(mut other)?
+    let _ = paste_on(mut other, mut clip, 1)?
+    assert invalid(mut other)? == ""
+}
+
+test "the next effect of a trigger can become its first" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b', 'c'] }]")?
+    assert fault_after(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade', 'trigger': '2' }, { 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'spin', 'start': 'with_previous', 'trigger': '2' }]")? == ""
+    assert fault_after(mut ed, "[{ 'op': 'remove_animation', 'slide': 1, 'animation': 1 }]")? == ""
+    assert xml_at(mut ed, 1)?.contains("withEffect")
+}
+
+test "the first effect of a trigger starts with its click" {
+    let ed = build("[{ 'title': 'One', 'body': ['a', 'b', 'c'] }]")?
+    assert fault_after(mut ed, "[{ 'op': 'add_animation', 'slide': 1, 'shape': '3', 'effect': 'fade', 'start': 'after_previous', 'trigger': '2' }]")? == ""
+    let source = xml_at(mut ed, 1)?
+    assert !source.contains("onBegin") && !source.contains("<p:cond delay=\"indefinite\"/>")
+}

@@ -240,6 +240,24 @@ test "steps for missing shapes are dropped" {
     assert empty.xml == "" && empty.notes == NO_NOTES
 }
 
+test "a step can wait for one that is dropped, and say things twice" {
+    // The group in the middle goes, as it waits for a shape that isn't there. What is inside it goes too, and the step that
+    // waits for that one can't stay either.
+    let gone = condition(1, [1, 5, 0, 0], [whole_target(0x999)])
+    let lost = time_step(PAR_STEP, 3, .None, [gone.clone(), showing(whole_target(0x802))])
+    let waits = time_step(PAR_STEP, 3, .None, [condition(1, [2, 4, 6, 0], []), showing(whole_target(0x803))])
+    let none = timed([on_click([lost.clone(), waits])])?
+    assert none.xml == "" && none.notes == [LOST]
+    // What waits inside of the dropped group stops nobody.
+    let inside = time_step(PAR_STEP, 3, .None, [condition(1, [2, 4, 77, 0], []), showing(whole_target(0x802))])
+    let half = timed([on_click([time_step(PAR_STEP, 3, .None, [gone, inside]), showing(whole_target(0x803))])])?
+    assert count_of(half.xml, "spTgt spid") == 1 && half.notes == [LOST]
+    // An element can have each attribute only once.
+    let speeds: Vec<Vec<u8>> = [atom(0xf129, longs([3, 0x3f000000])), atom(0xf129, longs([3, 0x3e800000])), atom(0xf129, longs([5, 1])), atom(0xf129, longs([5, 1]))]
+    let twice = timed([on_click([time_step(PAR_STEP, 3, .None, with_first(speeds, [showing(whole_target(0x802))]))])])?
+    assert count_of(twice.xml, " accel=\"") == 1 && count_of(twice.xml, " autoRev=\"1\"") == 1
+}
+
 test "steps inside steps a thousand times are cut off" {
     let inner = showing(whole_target(0x802))
     for _ in 0..1000 { inner = time_step(PAR_STEP, 3, .None, [inner]) }

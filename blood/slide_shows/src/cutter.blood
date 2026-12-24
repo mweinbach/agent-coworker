@@ -163,16 +163,19 @@ fn Cutter.bits(c: Cutter, mut room: Room, id: str, text: Text, lines: Vec<slide_
     if grain == .Words && last.word - first.word + 1 > room.bits { grain = .Ranges }
     let cuts = Cuts.of(grain, move ranges)
     let most = room.bits
+    let slicer = Slicer { source: move source }
     for own in lines {
         if own.paragraph != n { continue }
-        for bit in move cut_letters(text.steps, own, source, cuts, most - out.len(), mut room) {
+        // Each column has at least one, or its text would be lost.
+        let left = if most > out.len() { most - out.len() } else { 1 }
+        for bit in move cut_letters(text.steps, own, mut slicer, cuts, left, mut room) {
             let spot = bit.spot
             let .Some(op) = text.around(bit.into_ops()) else { continue }
             let .Some(layer) = c.layer(mut room, id, Slice { part: .Some(.Paragraphs(n, n)), ops: [move op] }, styles) else { continue }
             out.push(LetterLayer { spot, rect: layer.rect, frame: layer.frame, page: layer.page, looks: layer.looks })
         }
     }
-    room.bits -= out.len()
+    room.bits -= std.num.min(out.len(), room.bits)
     out
 }
 

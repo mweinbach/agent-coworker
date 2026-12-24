@@ -17,4 +17,9 @@
 ///   Where both refuse a file, one may say that it is damaged and the other that it is not a PowerPoint file.
 /// - Times of effects are added in 64 bits. In Rust, 50 effects of a day each go over the end of 32 bits.
 /// - A comment whose milliseconds are no time keeps its text, but has no date.
+/// - When a step of an animation is left out, the steps inside it are gone as well, and what they waited for stops nothing. A step
+///   that says something twice says it once. In Rust, the first loses all animations of a slide or writes a file that PowerPoint
+///   doesn't open, and the second always the latter.
+/// - Titles, authors and times are written once, and times only from the year 1 to 9999. Office doesn't open a file with others.
+/// - Connectors let go of shapes that aren't written, such as the cells of a table.
 namespace slide_older

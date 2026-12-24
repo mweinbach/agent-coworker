@@ -28,6 +28,12 @@ fn settled(deck: slide_files.Deck) -> Vec<u8> fails { Error } {
     }?
 }
 
+/// Rust drops all animations of two slides, where steps wait for others that were left out. See `slide_older`.
+fn is_new_on_purpose(path: str) -> bool {
+    // The changes put a slide before them.
+    ["before.slides.11", "before.slides.13", "after.slides.12", "after.slides.14"].any { slide => path.ends_with("/every_step.ppt, $slide.slide.animations") }
+}
+
 /// What two values differ in. Numbers may be a bit off, as Rust counts in single precision.
 fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> str {
     if made.is_object() && wanted.is_object() {
@@ -36,7 +42,7 @@ fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> s
             let found = json_difference(a, b, "$path.$key")
             if found != "" { return found }
         }
-        for key in keys_in(made) { if wanted.get_view(key).is_none() { return "$path.$key is new: ${told(made, key)}" } }
+        for key in keys_in(made) { if wanted.get_view(key).is_none() && !is_new_on_purpose("$path.$key") { return "$path.$key is new: ${told(made, key)}" } }
         return ""
     }
     if made.is_array() && wanted.is_array() {
@@ -162,9 +168,9 @@ fn compare_file(wanted: std.json.Value, files: slide_edit.Files, mut wrong: Vec<
     if notes != "" { wrong.push("$file: $notes") }
     let now = settled(opened.deck)?
     let name = if opened.deck.has_macros() { "new.pptm" } else { "new.pptx" }
-    let before = json_difference(told_file(now)?, field(wanted, "before"), "before")
+    let before = json_difference(told_file(now)?, field(wanted, "before"), "$file, before")
     if before != "" {
-        wrong.push("$file: $before")
+        wrong.push(before)
         return
     }
     let fonts = new_fonts()
@@ -189,8 +195,8 @@ fn compare_file(wanted: std.json.Value, files: slide_edit.Files, mut wrong: Vec<
             if other != "" { wrong.push("$file, ${operation.encode()}: $other") }
         }
     }
-    let after = json_difference(told_file(now)?, field(wanted, "after"), "after")
-    if after != "" { wrong.push("$file: $after") }
+    let after = json_difference(told_file(now)?, field(wanted, "after"), "$file, after")
+    if after != "" { wrong.push(after) }
 }
 
 fn results(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {

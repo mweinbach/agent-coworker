@@ -10,8 +10,9 @@ struct Cast {
     is_whole: bool = true,
     /// Steps are numbered in the order they are stored.
     next_id: u32 = 1,
+    /// The steps that are in the result so far, and those that others in it wait for.
     written: std.BTreeSet<u32> = std.BTreeSet.new(),
-    waited_for: std.BTreeSet<u32> = std.BTreeSet.new(),
+    waited_for: Vec<u32> = [],
 }
 
 fn Cast.shape(c: Cast, s: Sheet, id: u32) -> Option<view Shape> {

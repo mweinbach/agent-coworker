@@ -1,10 +1,13 @@
 namespace slide_files
 
+/// Excel allows 255 characters. A longer code would make every label of a chart that long.
+const MAX_CODE: u64 = 1024
+
 /// Formats a number with a code of a spreadsheet, such as `#,##0.0` or `0%`. The labels of charts have such codes.
 pub fn format_number(value: f64, code: str) -> str {
     if !drawing.is_finite(value) { return "" }
     let own: view str = code.trim_view()
-    if own.is_empty() || is_general(own) { return general(value) }
+    if own.is_empty() || own.len() > MAX_CODE || is_general(own) { return general(value) }
     let sections = split_sections(own)
     if sections.len() > 1 && value < 0.0 { return in_section(0.0 - value, sections[1]) }
     if sections.len() > 2 && value == 0.0 { return in_section(value, sections[2]) }
@@ -36,6 +39,13 @@ fn split_sections(code: str) -> Vec<str> {
     }
     out.push(last)
     out
+}
+
+/// A number of at least 0 with this many digits after the point. Halves go up, also those that a double can't hold, such as
+/// 1.005: only fifteen digits of a number count in Excel.
+fn rounded(size: f64, digits: u64) -> str {
+    let more = size * 2e-15
+    std.text.fmt_f64_fixed_ties_even(if more * power_of(10.0, digits.to_i64()) < 0.001 { size + more } else { size }, digits)
 }
 
 /// As few digits as needed, up to about nine, as a cell without a format shows a number.
@@ -250,7 +260,7 @@ fn numeric(given: f64, section: str) -> str {
     let fraction: view str = own[std.num.min(point + 1, own.len())..]
     let required = fraction.len()
     while required > 0 && (fraction.byte(required - 1) == '#' || fraction.byte(required - 1) == '?') { required -= 1 }
-    let text = std.text.fmt_f64_fixed_ties_even(std.f64.abs(value), std.num.min(fraction.len(), 12))
+    let text = rounded(std.f64.abs(value), std.num.min(fraction.len(), 12))
     let split = text.find(".") catch { NotFound { .. } => text.len() }
     let end = text.len()
     while end > split + 1 + required && text.byte(end - 1) == '0' { end -= 1 }
@@ -290,9 +300,15 @@ fn scientific(value: f64, p: NumberPattern) -> str {
     let point = mantissa.find(".") catch { NotFound { .. } => mantissa.len() }
     let decimals = mantissa.len() - std.num.min(point + 1, mantissa.len())
     let power: i64 = if value == 0.0 { 0 } else { std.f64.floor(std.f64.log10(std.f64.abs(value))).to_i64() }
-    let scaled = value / power_of(10.0, power)
+    let digits = rounded(std.f64.abs(value) / power_of(10.0, power), decimals)
+    // 9.99 becomes 10.0, which is 1.0 of the next power.
+    if digits.starts_with("10") {
+        power += 1
+        digits = rounded(1.0, decimals)
+    }
     let sign = if power < 0 { "-" } else { "+" }
+    let minus = if value < 0.0 { "-" } else { "" }
     let exponent = ""
     std.text.push_u64_pad_start(mut exponent, std.num.max(power, 0 - power).to_u64(), width, ZERO)
-    "${p.before}${std.text.fmt_f64_fixed_ties_even(scaled, decimals)}E$sign$exponent${p.after}"
+    "${p.before}$minus${digits}E$sign$exponent${p.after}"
 }

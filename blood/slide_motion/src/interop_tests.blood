@@ -475,6 +475,24 @@ fn add_effect(mut tree: office_files.Xml, own: std.json.Value) fails { office_fi
     put_entries(mut tree, trigger, again)?
 }
 
+/// What Rust wrote, with the one thing put right that it does otherwise: the first effects of a trigger start with its click
+/// rather than wait for another one, and never with the slide.
+fn with_first_click(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let start = text.find_from("nodeType=\"interactiveSeq\"", from) catch { std.NotFound { .. } => break }
+        let list = text.find_from("<p:childTnLst>", start) catch { std.NotFound { .. } => break }
+        let at = text.find_from("<p:stCondLst>", list) catch { std.NotFound { .. } => break }
+        let end = text.find_from("</p:stCondLst>", at) catch { std.NotFound { .. } => break }
+        out.push(text[from..at])
+        out.push("<p:stCondLst><p:cond delay=\"0\"/>")
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
 fn check_effects(name: str, times: [f64]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
     let all = fixture(name)?
     let s = stand()?
@@ -486,7 +504,8 @@ fn check_effects(name: str, times: [f64]) -> str needs { std.sys.Fs } fails { st
         let tree = office_files.Xml.parse(s.slide.clone(), .Slide)?
         for n in 0..wanted.len() { add_effect(mut tree, item(wanted, n))? }
         let tail = tail_of(tree)?
-        if tail != text_in(field(own, "tail")) { wrong.push("$where: ${office_fixtures.difference(tail, text_in(field(own, "tail")))}") }
+        let kept = with_first_click(text_in(field(own, "tail")))
+        if tail != kept { wrong.push("$where: ${office_fixtures.difference(tail, kept)}") }
         let .Some(motion) = s.motion(tail) else {
             wrong.push("$where can't be read")
             continue

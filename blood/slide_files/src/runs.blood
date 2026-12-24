@@ -57,10 +57,9 @@ pub fn read_runs(r: Reading, mut notes: Remarks, paragraph: Element, base: RunPr
 }
 
 fn read_run(r: Reading, mut notes: Remarks, e: Element, base: RunProps, scale: f64, fields: Fields, mut out: Vec<Run>) {
-    if e.is("AlternateContent") {
-        if e.find("oMath").is_none() && e.find("oMathPara").is_none() { return }
+    if equation_text(e) is .Some(equation) {
         notes.add("Equations are drawn as plain text.")
-        out.push(Run { text: equation_text(e), style: base.style(r.chain.scheme, scale) })
+        if equation != "" { out.push(Run { text: equation, style: base.style(r.chain.scheme, scale) }) }
         return
     }
     let text = if e.is("br") { "\n" } else if e.is("fld") && fields.slide_number.is_some() && e.attr_is("type", "slidenum") {
@@ -97,12 +96,14 @@ fn run_text(e: Element) -> str {
     text.text()
 }
 
-/// The letters and signs of an equation in their order.
-fn equation_text(e: Element) -> str {
+/// The letters and signs of an equation in their order. It is in an `a14:m`, or in the first of several versions.
+fn equation_text(e: Element) -> Option<str> {
+    if !e.is("m") && !e.is("AlternateContent") { return .None }
+    if e.find("oMath").is_none() && e.find("oMathPara").is_none() { return .None }
     let out = ""
-    let .Some(choice) = e.child("Choice") else { return out }
-    for id in choice.tree.find_all(choice.id, "t") { if choice.tree.full_name(id) == "m:t" { out.push(choice.tree.all_text(id)) } }
-    out
+    let place = if e.is("m") { e } else if e.child("Choice") is .Some(choice) { choice } else { return .Some(out) }
+    for id in place.tree.find_all(place.id, "t") { if place.tree.full_name(id) == "m:t" { out.push(place.tree.all_text(id)) } }
+    .Some(out)
 }
 
 fn capitals(text: str) -> str { std.text.upper(if text.contains("ß") { text.replace("ß", "SS") } else { text.clone() }) }

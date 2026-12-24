@@ -80,7 +80,16 @@ First round, side by side. Each owns its files, and nobody else changes them:
 | PDF, pictures and fonts | `drawing`, `drawing_*` without the two new ones, `office_files` |
 | Older workbooks | `sheet_xls`, `sheet_ods`, `sheet_older`, `code_pages` |
 
-Then: what joins these (equations, charts and WordArt in Word pages, tags for PDFs), a check of all files that we write against the published schemas of the formats, and a last review.
+Second round, which joins the parts, also side by side. The owners of the first round are done, except for the older workbooks, which keep their packages:
+
+| Work | Owns |
+| --- | --- |
+| Equations, charts, WordArt, tags and embedded fonts in the pages of Word documents | `doc_layout`, `drawing_math` |
+| Editing Word documents: the rest of the restrictions, the caret, equations as text, Word 2003 XML and flat packages | `doc_session`, `doc_files`, `doc_edit`, `documents`, `markdown`, `doc_rtf`, `doc_odt`, `doc_older` |
+| Workbooks and macros: what macros still miss in the editor, passwords for writing | `sheet_edit`, `sheet_macros`, `sheet_model`, `sheet_files`, `sheet_pivots`, `sheet_formulas`, `workbooks`, `spreadsheet_files`, `vba`, `macro_forms` |
+| PDF tags, embedded fonts and turned photos, for sheets and slides | `drawing`, `drawing_*` without `drawing_math`, `sheet_layout`, `sheet_drawings`, `slide_*`, `presentations`, `office_files`, `office_previews` |
+
+Then a check of all files that we write against the published schemas of the formats, and a last review.
 
 ## Rules
 

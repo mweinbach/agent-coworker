@@ -299,6 +299,10 @@ pub enum Op {
     SplitBlock(SplitBlockOp),
     /// Backspace at the start of the next block.
     JoinBlocks(str),
+    /// Lets others only make some changes.
+    RestrictEditing(RestrictOp),
+    /// Takes the restrictions off, with their password if they have one. A list of operations needs the override for those without.
+    StopRestricting(Option<str>),
 }
 
 @derive(Eq, Show)

@@ -1,0 +1,316 @@
+/// Documents whose author restricted editing, or signed them, in the app.
+namespace doc_session
+
+/// A document with this body, restricted like this.
+fn restricted_file(settings: str, body: str) -> Vec<u8> fails { office_files.Error } { document_with(body, [("settings", "$settings")])? }
+
+fn protected(kind: str) -> str { "<w:documentProtection w:edit=\"$kind\" w:enforcement=\"1\"/>" }
+
+fn open_for_all(id: u64, inner: str) -> str { "<w:permStart w:id=\"$id\" w:edGrp=\"everyone\"/>$inner<w:permEnd w:id=\"$id\"/>" }
+
+/// Whether something failed because the author of the document doesn't allow it.
+fn is_refused<T>(done: Result<T, Error>) -> bool { if done is .Err(wrong) { wrong.kind == .Restricted } else { false } }
+
+test "every way to edit is refused in a read-only document" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "${para("closed one")}${para("closed two")}${table_of(row_of("${cell_of(para("a"))}${cell_of(para("b"))}"))}${para("closed end")}"
+        let d = desk_of(restricted_file(protected("readOnly"), body)?)?
+        let other = desk_of(document_with("${para("new")}${para("lines")}", [])?)?
+        other.s.select_all()
+        let .Some(clip) = other.s.copy_selection() else { fail error("Nothing was copied.") }
+        let before = d.body()
+        for is_wide in [false, true] {
+            if is_wide { d.select((0, 3), (1, 4)) } else { d.select((0, 3), (0, 6)) }
+            assert is_refused(try d.s.insert("x"))
+            assert is_refused(try d.s.insert("x\ny"))
+            assert is_refused(try d.s.enter_key())
+            assert is_refused(try d.s.line_break())
+            assert is_refused(try d.s.delete(.Back, .Character))
+            assert is_refused(try d.s.delete_selection())
+            assert is_refused(try d.s.format_text(doc_edit.TextFormat { size: .Some(30.0) }))
+            assert is_refused(try d.s.toggle(.Bold))
+            assert is_refused(try d.s.link("https://example.com"))
+            assert is_refused(try d.s.set_style("Heading 1"))
+            assert is_refused(try d.s.set_align(.Center))
+            assert is_refused(try d.s.toggle_list(.Bullet))
+            assert is_refused(try d.s.indent(.More))
+            assert is_refused(try d.s.comment("Why?"))
+            assert is_refused(try d.s.paste(clip))
+            assert is_refused(try d.s.paste_rich(office_html.read("<p>a <b>b</b></p>")))
+            assert is_refused(try d.s.cut())
+            // Copying changes nothing.
+            let .Some(own) = d.s.copy_selection() else { fail error("Nothing was copied.") }
+            assert own.copied is .Ok(_)
+            assert is_refused(try d.s.insert_table(2, 2))
+        }
+        d.select((1, 0), (1, 0))
+        assert is_refused(try d.s.delete(.Back, .Character))
+        assert is_refused(try d.s.replace_all("closed", "open"))
+        d.select((2, 0), (2, 0))
+        for edit in [TableEdit.RowAbove, .RowBelow, .ColumnLeft, .ColumnRight, .DeleteRow, .DeleteColumn, .DeleteTable] { assert is_refused(try d.s.edit_table(edit)) }
+        d.select((3, 1), (3, 1))
+        assert is_refused(try d.s.tab(.Forward))
+        assert d.body() == before && !d.s.can_undo() && !d.s.is_edited()
+    }
+}
+
+test "typing works in a place that is open, and only there" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("readOnly"), "<w:p>${run("closed ")}${open_for_all(1, run("open"))}${run(" end")}</w:p>${para("last")}")?)?
+        d.select((0, 7), (0, 7))
+        for letter in ["n", "e", "w", " "] { d.s.insert(letter)? }
+        assert d.s.paragraph() == "closed new open end" && d.at() == (0, 11)
+        d.s.delete(.Back, .Word)?
+        assert d.s.paragraph() == "closed open end"
+        assert is_refused(try d.s.delete(.Back, .Character))
+        assert is_refused(try d.s.delete(.Back, .Word))
+        d.select((0, 7), (0, 11))
+        d.s.insert("all of it")?
+        assert d.s.paragraph() == "closed all of it end"
+        // A selection that goes over the edge.
+        d.select((0, 5), (0, 9))
+        assert is_refused(try d.s.insert("x"))
+        assert d.s.paragraph() == "closed all of it end" && d.s.has_selection()
+        let steps: u64 = 0
+        while d.s.undo()? { steps += 1 }
+        assert d.s.paragraph() == "closed open end" && steps > 0
+        while d.s.redo()? {}
+        assert d.s.paragraph() == "closed all of it end"
+    }
+}
+
+test "a paste that is refused is not tried again as plain text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("readOnly"), "${para("closed")}")?)?
+        let other = desk_of(document_with(para("new"), [])?)?
+        other.s.select_all()
+        let .Some(clip) = other.s.copy_selection() else { fail error("Nothing was copied.") }
+        let done = try d.s.paste(clip)
+        let .Err(wrong) = done else { fail error("It worked.") }
+        assert wrong.kind == .Restricted && wrong.message.contains("read-only") && !wrong.message.contains("Only basic")
+    }
+}
+
+test "an override is for the open document, and what was done with it isn't undone without it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let file = restricted_file(protected("readOnly"), para("closed"))?
+        let d = desk_of(file.clone())?
+        assert d.s.restrictions().describe().len() == 1 && d.s.restraint() == .Respect
+        assert is_refused(try d.s.insert("x"))
+        d.s.set_restraint(.Override)
+        d.s.insert("not ")?
+        assert d.shown() == "not closed"
+        d.s.set_restraint(.Respect)
+        assert is_refused(try d.s.insert("x"))
+        assert is_refused(try d.s.undo())
+        assert d.shown() == "not closed" && d.s.can_undo()
+        d.s.set_restraint(.Override)
+        assert d.s.undo()? && d.shown() == "closed"
+        d.s.set_restraint(.Respect)
+        assert is_refused(try d.s.redo())
+        assert d.shown() == "closed" && d.s.can_redo()
+        d.s.set_restraint(.Override)
+        assert d.s.redo()?
+        // The file keeps its restrictions, and whoever opens it starts with them.
+        let saved = desk_of(d.s.save(mut d.fonts)?)?
+        assert saved.shown() == "not closed" && saved.s.restraint() == .Respect && is_refused(try saved.s.insert("x"))
+    }
+}
+
+test "tracking stays on where the author wants it, and changes can't be settled" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("trackedChanges"), "${para("some words")}${para("more")}")?)?
+        assert d.s.is_tracking() && d.s.shows_changes()
+        assert is_refused(try d.s.set_tracking(false))
+        assert d.s.is_tracking()
+        d.s.insert("new ")?
+        d.select((1, 0), (1, 2))
+        d.s.delete_selection()?
+        assert d.body().contains("<w:ins ") && d.body().contains("<w:del ")
+        assert is_refused(try d.s.settle_changes(.Accept, []))
+        assert is_refused(try d.s.settle_changes(.Reject, []))
+        while d.s.undo()? {}
+        assert !d.body().contains("<w:ins ") && !d.body().contains("<w:del ")
+        while d.s.redo()? {}
+        d.s.set_restraint(.Override)
+        d.s.set_tracking(false)?
+        d.s.settle_changes(.Reject, [])?
+        assert d.shown() == "some words\n\nmore"
+        d.s.set_restraint(.Respect)
+        assert d.s.is_tracking()
+    }
+}
+
+test "comments can be added, answered and undone where only they are allowed" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("comments"), para("some words"))?)?
+        let before = d.shown()
+        d.select((0, 0), (0, 4))
+        d.s.comment("Why?")?
+        let id = d.s.comments()[0].id.clone()
+        d.s.reply(id, "So.")?
+        assert d.s.comments().len() == 2 && d.shown() == before
+        assert is_refused(try d.s.insert("x"))
+        assert d.s.undo()? && d.s.undo()? && d.s.comments().is_empty()
+        assert d.s.redo()? && d.s.redo()? && d.s.comments().len() == 2
+        d.s.delete_comment(id)?
+        assert d.s.comments().is_empty() && d.shown() == before
+    }
+}
+
+test "fields of a form can be filled in" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let field = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"Text1\"/><w:enabled/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>${run("name")}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+        let d = desk_of(restricted_file(protected("forms"), "<w:p>${run("Name: ")}$field${run(".")}</w:p>")?)?
+        d.select((0, 6), (0, 10))
+        d.s.insert("Ada")?
+        assert d.s.paragraph() == "Name: Ada."
+        d.s.insert(" Lovelace")?
+        assert d.s.paragraph() == "Name: Ada Lovelace."
+        // As in Word, a text can have more than one paragraph.
+        d.s.enter_key()?
+        assert d.paras().len() == 2 && d.s.undo()? && d.s.paragraph() == "Name: Ada Lovelace."
+        d.select((0, 2), (0, 2))
+        assert is_refused(try d.s.insert("x"))
+        while d.s.undo()? {}
+        assert d.s.paragraph() == "Name: name."
+    }
+}
+
+test "restrictions are set and taken off, and undo doesn't get around their password" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(document_with(para("text"), [("settings", "")])?)?
+        d.s.restrict(doc_edit.RestrictOp { edit: .Some(.ReadOnly), password: .Some("Geheim") })?
+        assert is_refused(try d.s.insert("x"))
+        for done in [try d.s.stop_restricting(.None), try d.s.stop_restricting(.Some("geheim"))] {
+            let .Err(wrong) = done else { fail error("It worked.") }
+            assert wrong.kind == .WrongPassword
+        }
+        let back = try d.s.undo()
+        let .Err(wrong) = back else { fail error("It worked.") }
+        assert wrong.kind == .WrongPassword && is_refused(try d.s.insert("x")) && d.s.can_undo()
+        d.s.stop_restricting(.Some("Geheim"))?
+        d.s.insert("x")?
+        assert d.shown() == "xtext" && d.s.restrictions().is_empty()
+        // Without a password, anybody can take them off, and so can undo.
+        d.s.restrict(doc_edit.RestrictOp { edit: .Some(.Comments) })?
+        assert is_refused(try d.s.insert("x"))
+        assert d.s.undo()? && d.s.restrictions().is_empty()
+    }
+}
+
+test "a newer file keeps an override only with the same restrictions" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = desk_of(restricted_file(protected("readOnly"), para("one"))?)?
+        d.s.set_restraint(.Override)
+        d.s.renew(Session.open(restricted_file(protected("readOnly"), para("two"))?, OpenOptions {})?)
+        d.s.insert("x")?
+        assert d.s.restraint() == .Override
+        d.s.renew(Session.open(restricted_file(protected("comments"), para("three"))?, OpenOptions {})?)
+        assert d.s.restraint() == .Respect && is_refused(try d.s.insert("x")) && is_refused(try d.s.undo())
+        assert d.shown() == "three"
+        d.s.renew(Session.open(restricted_file(protected("trackedChanges"), para("four"))?, OpenOptions {})?)
+        assert d.s.is_tracking()
+    }
+}
+
+test "a signed document says so when it is opened, and can be saved as a copy without the signature" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let p = office_files.Package.open(document_with(para("text"), [])?, .Word)?
+        p.add_part("_xmlsignatures/origin.sigs", "application/vnd.openxmlformats-package.digital-signature-origin", b"")?
+        p.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", std.bytes.of_str("<Signature/>"))?
+        let _ = p.relate("", "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin", .Part("_xmlsignatures/origin.sigs"))?
+        let _ = p.relate("_xmlsignatures/origin.sigs", "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature", .Part("_xmlsignatures/sig1.xml"))?
+        let file = p.save()?
+        let d = desk_of(file.clone())?
+        let told = try d.s.check_unsigned()
+        let .Err(wrong) = told else { fail error("Nothing was said.") }
+        assert wrong.kind == .Signed
+        // Without a change it is the same file.
+        assert d.s.save(mut d.fonts)? == file
+        d.s.insert("x")?
+        let saved = try d.s.save(mut d.fonts)
+        let .Err(again) = saved else { fail error("It was saved.") }
+        assert again.kind == .Signed
+        let copy = d.s.save_unsigned(mut d.fonts)?
+        let names = office_files.Package.open(copy.clone(), .Word)?.names()
+        for name in names { assert !name.contains("signature") }
+        let other = desk_of(copy)?
+        other.s.check_unsigned()?
+        assert other.shown() == "xtext" && !office_files.Package.open(other.s.docx().package.save()?, .Word)?.text("_rels/.rels")?.contains("signature")
+        let still = try d.s.check_unsigned()
+        assert still.is_err()
+    }
+}
+
+/// The body without what is in open places.
+fn closed_text(d: Desk) -> str {
+    let out = ""
+    for tree in d.s.docx().trees() {
+        let docx: view doc_files.Docx = d.s.docx()
+        let name = docx.part_of(tree)
+        if name.contains("styles") || name.contains("numbering") || name.contains("comments") { continue }
+        let text = docx.package.trees[tree].write() catch { office_files.Error { message } => message }
+        let from: u64 = 0
+        while true {
+            let first = text.find_from("<w:permStart ", from) catch { NotFound { .. } => break }
+            out.push(text[from..first])
+            let id = "${text[first + 19..first + 20]}"
+            from = text.find_from("<w:permEnd w:id=\"$id\"", first) catch { NotFound { .. } => break }
+        }
+        out.push(text[from..])
+        out.push("\n")
+    }
+    out
+}
+
+test "random sessions change nothing that is closed, and all of it can be undone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let row = row_of("${cell_of(para("closed cell"))}${cell_of("<w:p>${open_for_all(3, run("open cell"))}</w:p>")}")
+        let body = "<w:p>${run("closed ")}${open_for_all(1, run("open words"))}${run(" end")}</w:p><w:p><w:permStart w:id=\"2\" w:edGrp=\"everyone\"/>${run("open one")}</w:p>${para("open two")}${table_of("$row")}<w:p>${run("open three")}<w:permEnd w:id=\"2\"/></w:p>${para("closed last")}"
+        let changed: u64 = 0
+        for seed in 1..=24 {
+            let d = desk_of(document_with(body, [("settings", protected("readOnly")), ("header", para("closed head"))])?)?
+            let dice = Dice { state: seed * 77 }
+            let clips: Vec<Clip> = []
+            let start = closed_text(d)
+            let was = d.body()
+            let log = ""
+            for _ in 0..50 {
+                log.push("${d.random_step(mut dice, mut clips)}\n")
+                assert "$seed\n$log${office_fixtures.difference(closed_text(d), start)}" == "$seed\n$log"
+            }
+            if d.body() != was { changed += 1 }
+            while d.s.undo()? {}
+            if d.s.forgotten == 0 { assert "$seed\n$log${office_fixtures.difference(d.body(), was)}" == "$seed\n$log" }
+        }
+        assert changed > 8
+    }
+}
+
+test "whatever a restricted document allows can be undone" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let field = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"Text1\"/><w:enabled/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>${run("name")}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+        let control = "<w:sdt><w:sdtPr><w:id w:val=\"7\"/></w:sdtPr><w:sdtContent>${para("in a control")}${para("and more")}</w:sdtContent></w:sdt>"
+        let body = "${para("closed words")}<w:p>${run("Name: ")}$field${run(".")}</w:p>$control${table_of(row_of("${cell_of(para("one"))}${cell_of(para("two"))}"))}${para("closed last")}"
+        for settings in [protected("comments"), protected("trackedChanges"), protected("forms"), "<w:documentProtection w:formatting=\"1\" w:enforcement=\"1\"/>"] {
+            let changed: u64 = 0
+            for seed in 1..=10 {
+                let d = desk_of(restricted_file(settings, body)?)?
+                let dice = Dice { state: seed * 131 }
+                let clips: Vec<Clip> = []
+                let was = d.body()
+                let log = "$settings $seed\n"
+                for _ in 0..40 { log.push("${d.random_step(mut dice, mut clips)}\n") }
+                if d.body() != was { changed += 1 }
+                while true {
+                    let step = try d.s.undo()
+                    if step is .Err(e) { assert "$log${e.message}" == log }
+                    if !(step?) { break }
+                }
+                if d.s.forgotten == 0 { assert "$log${office_fixtures.difference(d.body(), was)}" == log }
+            }
+            assert "$settings ${changed > 1}" == "$settings true"
+        }
+    }
+}

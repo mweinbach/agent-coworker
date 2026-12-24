@@ -1,0 +1,42 @@
+/// Restrictions of OpenDocument texts.
+namespace doc_odt
+
+/// A document with settings.
+fn with_settings(items: str, body: str) -> Vec<u8> {
+    let parts = parts_of("", body, "")
+    parts.insert("settings.xml", "<office:document-settings $NAMES xmlns:config=\"c\"><office:settings><config:config-item-set config:name=\"ooo:configuration-settings\">$items</config:config-item-set></office:settings></office:document-settings>")
+    zipped(parts, b"")
+}
+
+fn setting(name: str, value: str) -> str { "<config:config-item config:name=\"$name\" config:type=\"boolean\">$value</config:config-item>" }
+
+test "restrictions are read from the settings" {
+    let text = "<text:p>text</text:p>"
+    let none = restrictions(with_settings("${setting("ProtectForm", "false")}${setting("LoadReadonly", "false")}${setting("RedlineProtectionKey", "")}", text))
+    assert none.protection == doc_files.Protection {} && none.notes.is_empty()
+    assert restrictions(zipped(parts_of("", text, ""), b"")).protection == doc_files.Protection {}
+    let read_only = restrictions(with_settings(setting("LoadReadonly", "true"), text))
+    assert read_only.protection.is_read_only_recommended && !read_only.protection.is_restricting() && read_only.notes.is_empty()
+    let form = restrictions(with_settings(setting("ProtectForm", " true "), text))
+    assert form.protection.enforced() == .Some(.Forms) && form.notes.is_empty()
+    let tracked = restrictions(with_settings(setting("RedlineProtectionKey", "q83v"), text))
+    assert tracked.protection.enforced() == .Some(.TrackedChanges)
+    assert tracked.notes == ["The password of the restrictions can't be taken over, so anybody can take them off in the new document."]
+    for order in ["${setting("RedlineProtectionKey", "q83v")}${setting("ProtectForm", "true")}", "${setting("ProtectForm", "true")}${setting("RedlineProtectionKey", "q83v")}"] {
+        assert restrictions(with_settings(order, text)).protection.enforced() == .Some(.Forms)
+    }
+}
+
+test "protected sections and tables are mentioned, as they are lost" {
+    let body = "<text:section text:name=\"a\" text:protected=\"true\"><text:p>a</text:p></text:section><text:section text:name=\"b\" text:protected=\"false\"><text:p>protected=</text:p></text:section>"
+    assert restrictions(with_settings("", body)).notes == ["1 section or table is protected from changes by the author. That can't be taken over, so everything there can be changed in the new document."]
+    let two = "$body<table:table table:protected=\"true\"><table:table-row><table:table-cell/></table:table-row></table:table>"
+    assert restrictions(with_settings("", two)).notes == ["2 sections or tables are protected from changes by the author. That can't be taken over, so everything there can be changed in the new document."]
+}
+
+test "files that can't be read have no restrictions" {
+    assert restrictions(b"").protection == doc_files.Protection {} && restrictions(b"PK\x03\x04").notes.is_empty()
+    let parts = parts_of("", "<text:p>a</text:p>", "")
+    parts.insert("settings.xml", "<a><b")
+    assert restrictions(zipped(parts, b"")).protection == doc_files.Protection {}
+}

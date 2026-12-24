@@ -194,7 +194,7 @@ priv fn Session.replace_in(mut s: Session, found: Vec<Match>, own: doc_edit.Stre
     // From the end, so that the places of the others still hold.
     for i in 0..count {
         let m: view Match = found[own.end - 1 - i]
-        s.doc.editor.replace_range(at, doc_edit.Stretch { start: m.start, end: m.end }, with) catch { doc_edit.Error { message } => fail Error { message } }
+        s.doc.editor.replace_range(at, doc_edit.Stretch { start: m.start, end: m.end }, with) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     }
 }
 

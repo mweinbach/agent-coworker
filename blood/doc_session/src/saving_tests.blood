@@ -43,7 +43,7 @@ test "a saved table of contents has the numbers of the pages" {
         assert d.body() == body && d.s.revision() == revision
         assert entries_of(doc_files.Docx.open(file)?) == first
         // It can be undone.
-        assert d.s.undo() && d.s.undo() == false
+        assert d.s.undo()? && d.s.undo()? == false
     }
 }
 

@@ -1,0 +1,138 @@
+/// Finds the places of a restricted document that stay open: exceptions, results of form fields, and sections.
+namespace doc_edit
+
+/// What a walk looks for, and what it leaves out.
+struct Rules {
+    kind: Option<doc_files.EditKind>,
+    /// Whether only styles that aren't locked can be used.
+    styles_only: bool,
+    /// Whose tracked changes count as not made.
+    author: str,
+}
+
+/// Columns of a table that an exception is for.
+@derive(Copy)
+struct Columns { table: Option<office_files.NodeId>, first: u64, last: u64 }
+
+/// Where the open places of a part start and end, by the places of the nodes.
+struct Regions {
+    /// What starts one that ends somewhere.
+    starts: std.BTreeSet<u64>,
+    /// The start that belongs to an end.
+    ends: std.BTreeMap<u64, u64>,
+    /// Exceptions that are only for some columns.
+    columns: std.BTreeMap<u64, Columns>,
+    /// Those that go on at the first block of the window.
+    active: Vec<u64>,
+    /// How many sections end before the window.
+    section: u64,
+    /// For each section, whether it isn't protected as a form.
+    sections: Vec<bool>,
+    /// The elements around text boxes, which are gone through and not taken as a whole.
+    around_boxes: std.BTreeSet<u64>,
+}
+
+/// A text of its own: the body, a note, or a text box.
+priv struct Story {
+    /// The last start of an exception with an id that has no end yet.
+    exceptions: std.BTreeMap<str, u64>,
+    /// The fields that didn't end yet: whether it is for text, and where its result starts.
+    fields: Vec<(bool, Option<u64>)>,
+}
+
+priv fn Story.new() -> Story { Story { exceptions: std.BTreeMap.new(), fields: [] } }
+
+/// Whether a field is one that people type text into.
+priv fn is_text_field(x: office_files.Xml, begin: office_files.NodeId) -> bool {
+    let .Some(data) = x.child(begin, "ffData") else { return false }
+    x.child(data, "textInput").is_some() && doc_files.switch_of(x, data, "enabled") != .Some(false)
+}
+
+/// Goes through a part once. `home` has the blocks, and `first` is the first of them that will be looked at.
+fn Regions.find(x: office_files.Xml, home: office_files.NodeId, first: Option<office_files.NodeId>, rules: Rules) -> Regions {
+    let out = Regions {
+        starts: std.BTreeSet.new(), ends: std.BTreeMap.new(), columns: std.BTreeMap.new(), active: [], section: 0, sections: [], around_boxes: std.BTreeSet.new(),
+    }
+    let has_exceptions = rules.kind == .Some(.ReadOnly) || rules.kind == .Some(.Comments)
+    let has_fields = rules.kind == .Some(.Forms)
+    let is_body = x.is(home, "body")
+    let stories: Vec<Story> = [Story.new()]
+    // The nodes after which the inner stories end.
+    let boxes: Vec<office_files.NodeId> = []
+    let at = x.first_element(home)
+    while at is .Some(node) {
+        if first == .Some(node) {
+            for (_, start) in stories[0].exceptions.entries_cloned() { out.active.push(start) }
+            for (_, start) in stories[0].fields { if start is .Some(place) { out.active.push(place) } }
+            out.section = out.sections.len()
+        }
+        if !is_body && x.parent(node) == .Some(home) { stories[0] = Story.new() }
+        let top = stories.len() - 1
+        let goes_in = true
+        match x.tag(node) {
+            "mc:Fallback" | "sectPrChange" | "pPrChange" => goes_in = false
+            "txbxContent" => {
+                stories.push(Story.new())
+                boxes.push(node)
+                let above = x.parent(node)
+                while above is .Some(n) {
+                    if n == home || !out.around_boxes.insert(n.index()) { break }
+                    above = x.parent(n)
+                }
+            }
+            "permStart" => if has_exceptions {
+                let id = x.attr(node, "id") ?? ""
+                if x.attr_is(node, "edGrp", "everyone") {
+                    stories[top].exceptions.insert(id, node.index())
+                    if x.has_attr(node, "colFirst") || x.has_attr(node, "colLast") {
+                        let start = x.whole(node, "colFirst") ?? 0
+                        out.columns.insert(node.index(), Columns { table: x.ancestor(node, "tbl"), first: start, last: x.whole(node, "colLast") ?? start })
+                    }
+                } else { stories[top].exceptions.remove(id) }
+            }
+            "permEnd" => if has_exceptions { if stories[top].exceptions.remove(x.attr(node, "id") ?? "") is .Some(start) {
+                let _ = out.starts.insert(start)
+                out.ends.insert(node.index(), start)
+            } }
+            "fldChar" => if has_fields {
+                let kind = x.attr(node, "fldCharType") ?? ""
+                if kind == "begin" { stories[top].fields.push((is_text_field(x, node), .None)) }
+                let last = stories[top].fields.len()
+                if kind == "separate" && last > 0 {
+                    let (is_text, start) = stories[top].fields[last - 1]
+                    if is_text && start is .None { stories[top].fields[last - 1] = (true, .Some(node.index())) }
+                }
+                if kind == "end" { if stories[top].fields.try_pop() is .Some((_, .Some(start))) {
+                    let _ = out.starts.insert(start)
+                    out.ends.insert(node.index(), start)
+                } }
+            }
+            "sectPr" => {
+                if boxes.is_empty() { out.sections.push(doc_files.switch_of(x, node, "formProt") == .Some(false)) }
+                goes_in = false
+            }
+            _ => {}
+        }
+        // On to the next node, out of the text boxes that end here.
+        let next: Option<office_files.NodeId> = if goes_in { x.first_element(node) } else { .None }
+        let from = node
+        while next is .None {
+            if !boxes.is_empty() && boxes[boxes.len() - 1] == from {
+                let _ = boxes.try_pop()
+                let _ = stories.try_pop()
+            }
+            next = x.next_element(from)
+            if next.is_some() { break }
+            let .Some(above) = x.parent(from) else { break }
+            if above == home { break }
+            from = above
+        }
+        at = next
+    }
+    // Text after the last section break is a section too, also when nothing says how it looks.
+    out.sections.push(false)
+    let kept: Vec<u64> = []
+    for start in out.active { if out.starts.contains(start) { kept.push(start) } }
+    out.active = kept
+    out
+}

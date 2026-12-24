@@ -136,6 +136,12 @@ pub fn Editor.between(e: Editor, from: doc_files.At, to: doc_files.At) -> Option
 
 /// Deletes from a place in one paragraph to a place in a later one beside it, and joins what is left of the two. Section breaks between the places go too.
 pub fn Editor.delete_across(mut e: Editor, from: doc_files.At, start: u64, to: doc_files.At, end: u64) fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.cut_across(from, start, to, end)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.cut_across(mut e: Editor, from: doc_files.At, start: u64, to: doc_files.At, end: u64) fails { Error } {
     let .Some(between) = e.between(from, to) else { fail error("These paragraphs cannot be joined.") }
     let length = e.para(from).text.len()
     e.delete_range(from, Stretch { start, end: length })?

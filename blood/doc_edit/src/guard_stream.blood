@@ -1,0 +1,507 @@
+/// Turns a part of a document into a list of what is in it, with what is open and what is restricted. An edit was allowed when
+/// the restricted things are the same before and after it.
+namespace doc_edit
+
+/// Numbers for the places that things can be in, which are the same before and after an edit.
+struct Names { known: std.BTreeMap<str, u64> }
+
+fn Names.new() -> Names { Names { known: std.BTreeMap.new() } }
+
+fn Names.of(mut n: Names, above: u64, text: str) -> u64 {
+    let key = "$above $text"
+    if n.known.get_cloned(key) is .Some(id) { return id }
+    let id = n.known.len() + 1
+    n.known.insert(move key, id)
+    id
+}
+
+@derive(Copy, Eq, Show)
+enum ThingKind { Text, Code, Mark, Thing, Start, End, Comment, Border }
+
+/// Something in a document.
+@derive(Eq, Show)
+struct Thing {
+    kind: ThingKind,
+    /// What it is in, with all formatting, from [[Names]].
+    home: u64,
+    text: str,
+}
+
+/// What a walk treats as open.
+@derive(Copy, Eq)
+enum Reach {
+    /// What the restriction of the document leaves open.
+    ByRules,
+    /// Nothing.
+    Nothing,
+    /// What is in content controls.
+    Controls,
+}
+
+@derive(Copy, Eq)
+priv enum FrameKind { Plain, Para, Row, Cell, Table, Control, Note }
+
+@derive(Copy)
+priv struct Frame {
+    node: office_files.NodeId,
+    home: u64,
+    kind: FrameKind,
+    is_free: bool,
+    /// For a row: how many cells came before, and how many columns of the grid. For a cell, its own places.
+    cell: u64,
+    grid: u64,
+    grid_end: u64,
+}
+
+/// What a list of choices shows, which can only be one of them.
+struct Choice { control: str, text: str, is_listed: bool }
+
+struct Stream {
+    rules: Rules,
+    reach: Reach,
+    regions: Regions,
+    active: Vec<u64>,
+    section: u64,
+    frames: Vec<Frame>,
+    /// Only what is restricted.
+    things: Vec<Thing>,
+    choices: Vec<Choice>,
+    /// Whether the last thing was one that the next text can be added to.
+    can_join: bool,
+    /// Whether this is right after an open place.
+    is_after_open: bool,
+    /// Elements to leave out.
+    skipped: std.BTreeSet<u64>,
+    /// The paragraph to note the places in where something can go, and whether it is in it now.
+    watched: Option<office_files.NodeId>,
+    is_watching: bool,
+    gaps: Vec<Gap>,
+}
+
+/// A place between two elements, or at the end of one.
+@derive(Copy)
+struct Gap { home: office_files.NodeId, before: Option<office_files.NodeId>, is_open: bool }
+
+fn Stream.new(rules: Rules, reach: Reach, move regions: Regions) -> Stream {
+    let own = Rules { kind: rules.kind, styles_only: rules.styles_only, author: rules.author.clone() }
+    Stream {
+        rules: own, reach, active: regions.active.clone(), section: regions.section, regions, frames: [], things: [], choices: [], can_join: false, is_after_open: false,
+        skipped: std.BTreeSet.new(), watched: .None, is_watching: false, gaps: [],
+    }
+}
+
+/// Where the open places end that didn't end yet.
+fn Stream.open_ends(s: Stream) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.active.is_empty() { return out }
+    for (end, start) in s.regions.ends.entries_cloned() { if s.active.contains(start) { out.push(end) } }
+    out
+}
+
+/// What an element says, without what is in it.
+priv fn shallow(x: office_files.Xml, node: office_files.NodeId) -> str {
+    let out = "${x.tag(node)}"
+    for a in x.attrs(node) {
+        let name = a.name
+        if is_passing(name) { continue }
+        out.push(" $name=\"${a.value}\"")
+    }
+    out
+}
+
+/// Attributes that programs write for themselves.
+priv fn is_passing(name: str) -> bool {
+    name.contains(":rsid") || name.starts_with("rsid") || name.ends_with(":paraId") || name.ends_with(":textId") || name.starts_with("xmlns")
+}
+
+fn Stream.is_tracking(s: Stream) -> bool { s.rules.kind == .Some(.TrackedChanges) && s.reach == .ByRules }
+
+/// Whether an element is a tracked change that this author made.
+priv fn Stream.is_own(s: Stream, x: office_files.Xml, node: office_files.NodeId) -> bool { s.is_tracking() && x.attr_is(node, "author", s.rules.author) }
+
+/// Tracked changes that stand among other properties.
+priv const PROP_MARKS: [str; 6] = ["ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel"]
+
+/// The properties in an element, as they were before the tracked changes of this author.
+priv fn Stream.props(s: Stream, x: office_files.Xml, holder: office_files.NodeId, tag: str, skipped: [str]) -> str {
+    let .Some(now) = x.child(holder, tag) else { return "" }
+    // Properties without anything in them aren't the same as none, byte for byte.
+    let out = if s.is_tracking() { "" } else { "+" }
+    let change_tag = "${tag}Change"
+    let from: Option<office_files.NodeId> = .Some(now)
+    let has_own = false
+    for child in x.elements(now) {
+        if x.is(child, change_tag) && s.is_own(x, child) {
+            has_own = true
+            from = x.child(child, tag)
+        } else if is_among(x.tag(child), PROP_MARKS) && !s.is_own(x, child) { out.push(x.outer(child)) }
+    }
+    let .Some(props) = from else { return out }
+    for child in x.elements(props) {
+        let name = x.tag(child)
+        if !is_among(name, PROP_MARKS) && !is_among(name, skipped) && !(has_own && name == change_tag) { out.push(x.outer(child)) }
+    }
+    out
+}
+
+priv fn Stream.home(s: Stream) -> u64 { if s.frames.is_empty() { 0 } else { s.frames[s.frames.len() - 1].home } }
+
+/// Whether what comes now may be changed.
+fn Stream.is_open(s: Stream) -> bool {
+    if !s.frames.is_empty() { if s.frames[s.frames.len() - 1].is_free { return true } }
+    if s.reach != .ByRules { return false }
+    if s.rules.kind == .Some(.Forms) && s.section < s.regions.sections.len() { if s.regions.sections[s.section] { return true } }
+    for start in s.active {
+        let .Some(columns) = s.regions.columns.get_cloned(start) else { return true }
+        if s.is_in_columns(columns) { return true }
+    }
+    false
+}
+
+/// Whether this is inside of a cell in some columns of a table. Both ways to count columns have to agree.
+priv fn Stream.is_in_columns(s: Stream, columns: Columns) -> bool {
+    let table: Option<office_files.NodeId> = .None
+    for i in 0..s.frames.len() {
+        let f: view Frame = s.frames[i]
+        if f.kind == .Table { table = .Some(f.node) }
+        if f.kind != .Cell || table is .None || table != columns.table { continue }
+        if f.cell >= columns.first && f.cell <= columns.last && f.grid >= columns.first && f.grid_end <= columns.last { return true }
+    }
+    false
+}
+
+priv fn Stream.add(mut s: Stream, kind: ThingKind, text: str) {
+    if s.is_open() {
+        s.can_join = false
+        return
+    }
+    s.keep(kind, text)
+}
+
+/// Adds something that is restricted wherever it is.
+priv fn Stream.keep(mut s: Stream, kind: ThingKind, text: str) {
+    let home = s.home()
+    s.is_after_open = false
+    if s.can_join && (kind == .Text || kind == .Code) {
+        let last = s.things.len() - 1
+        if s.things[last].kind == kind && s.things[last].home == home {
+            s.things[last].text.push(text)
+            return
+        }
+    }
+    s.things.push(Thing { kind, home, text: text.clone() })
+    s.can_join = kind == .Text || kind == .Code
+}
+
+/// A mark of a comment. It has no width, so right at an open place it is in it.
+priv fn Stream.add_comment(mut s: Stream, text: str) {
+    if s.rules.kind == .Some(.Comments) || s.rules.kind == .Some(.TrackedChanges) || s.reach != .ByRules || s.is_after_open || s.is_open() { return }
+    s.keep(.Comment, text)
+}
+
+/// An open place starts. Comments that are marked right before it are in it.
+priv fn Stream.open(mut s: Stream) {
+    while s.things.len() > 0 && s.things[s.things.len() - 1].kind == .Comment { let _ = s.things.try_pop() }
+    s.can_join = false
+}
+
+/// Goes through `first` and the elements beside it, up to `last`.
+fn Stream.read(mut s: Stream, x: office_files.Xml, first: office_files.NodeId, last: office_files.NodeId, mut names: Names) {
+    let depth = s.frames.len()
+    let at = first
+    while true {
+        let next: Option<office_files.NodeId> = if s.enter(x, at, mut names) { x.first_element(at) } else { .None }
+        if next is .None {
+            // An element that was gone into, but has nothing in it, ends too.
+            if s.frames.len() > depth && s.frames[s.frames.len() - 1].node == at { s.leave(x) }
+        }
+        while next is .None {
+            if at == last { return }
+            next = x.next_element(at)
+            if next.is_some() { break }
+            if s.frames.len() == depth { return }
+            at = s.frames[s.frames.len() - 1].node
+            s.leave(x)
+        }
+        at = next ?? last
+    }
+}
+
+priv fn Stream.push(mut s: Stream, node: office_files.NodeId, home: u64, kind: FrameKind, is_free: bool) -> bool {
+    if s.watched == .Some(node) { s.is_watching = true }
+    let inherited = if s.frames.is_empty() { false } else { s.frames[s.frames.len() - 1].is_free }
+    s.frames.push(Frame { node, home, kind, is_free: is_free || inherited, cell: 0, grid: 0, grid_end: 0 })
+    true
+}
+
+/// Notes an element. True when what is in it comes next, and then there is a frame for it.
+priv fn Stream.enter(mut s: Stream, x: office_files.Xml, node: office_files.NodeId, mut names: Names) -> bool {
+    if s.skipped.contains(node.index()) { return false }
+    if s.is_watching { s.note_gap(.Some(node)) }
+    let home = s.home()
+    let tag = "${x.tag(node)}"
+    match tag {
+        "mc:Fallback" | "proofErr" | "lastRenderedPageBreak" | "pPr" | "rPr" | "sdtPr" | "sdtEndPr" | "tblPr" | "tblGrid" | "trPr" | "tcPr" | "tblPrEx" | "moveFromRangeEnd" | "moveToRangeEnd" => false
+        "bookmarkStart" | "bookmarkEnd" => {
+            if !s.is_tracking() { s.add(.Thing, shallow(x, node)) }
+            false
+        }
+        "moveFromRangeStart" | "moveToRangeStart" => {
+            if !s.is_own(x, node) { s.add(.Thing, shallow(x, node)) }
+            false
+        }
+        "commentRangeStart" | "commentRangeEnd" | "commentReference" => {
+            s.add_comment("$tag ${x.attr(node, "id") ?? ""}")
+            false
+        }
+        "p" => {
+            let look = if s.is_tracking() { "" } else { s.props(x, node, "pPr", ["rPr", "sectPr"]) }
+            let place = names.of(home, "p $look")
+            s.can_join = s.can_join && s.is_tracking()
+            s.push(node, place, .Para, false)
+        }
+        "r" => {
+            // Only a comment or a tracked change has a reason to make two runs of a restricted one.
+            if s.reach == .ByRules && (s.rules.kind == .Some(.ReadOnly) || s.rules.kind == .Some(.Forms)) { s.can_join = false }
+            let place = names.of(home, "r ${s.props(x, node, "rPr", [])}")
+            s.push(node, place, .Plain, false)
+        }
+        "t" | "delText" => {
+            let text = x.all_text(node)
+            if !text.is_empty() { s.add(.Text, text) }
+            false
+        }
+        "instrText" | "delInstrText" => {
+            s.add(.Code, x.all_text(node))
+            false
+        }
+        "ins" | "moveTo" | "del" | "moveFrom" => {
+            if s.is_own(x, node) {
+                if tag == "ins" || tag == "moveTo" { return false }
+                return s.push(node, home, .Plain, false)
+            }
+            let place = names.of(home, "$tag ${x.attr(node, "author") ?? ""} ${x.attr(node, "date") ?? ""}")
+            s.push(node, place, .Plain, false)
+        }
+        "tbl" => {
+            if s.is_new_table(x, node) { return false }
+            let look = s.props(x, node, "tblPr", [])
+            let grid = if x.child(node, "tblGrid") is .Some(g) { x.outer(g) } else { "" }
+            s.add(.Start, "tbl $look $grid")
+            let place = names.of(home, "tbl $look")
+            s.push(node, place, .Table, false)
+        }
+        "tr" => {
+            if s.is_new_row(x, node) { return false }
+            let look = "${s.props(x, node, "tblPrEx", [])} ${s.props(x, node, "trPr", [])}"
+            s.add(.Start, "tr $look")
+            let place = names.of(home, "tr $look")
+            s.push(node, place, .Row, false)
+        }
+        "tc" => {
+            let look = s.props(x, node, "tcPr", [])
+            let (cell, grid, grid_end) = s.next_cell(x, node)
+            s.add(.Start, "tc $look")
+            let place = names.of(home, "tc $look")
+            s.push(node, place, .Cell, false)
+            let last = s.frames.len() - 1
+            s.frames[last].cell = cell
+            s.frames[last].grid = grid
+            s.frames[last].grid_end = grid_end
+            true
+        }
+        "sdt" => {
+            let props = control_props(x, node)
+            s.add(.Start, "sdt $props")
+            let is_free = s.is_fillable(x, node)
+            if is_free { s.open() }
+            let place = names.of(home, "sdt $props")
+            s.push(node, place, .Control, is_free)
+        }
+        "sdtContent" => s.push(node, home, .Plain, false)
+        "footnote" | "endnote" => {
+            let text = shallow(x, node)
+            s.add(.Start, text)
+            let place = names.of(home, text)
+            s.push(node, place, .Note, false)
+        }
+        "txbxContent" => {
+            let is_free = s.is_open()
+            let place = names.of(home, "box")
+            s.push(node, place, .Plain, is_free)
+        }
+        "sectPr" => {
+            s.end_section(x, node)
+            false
+        }
+        "permStart" | "permEnd" => {
+            s.add_border(x, node)
+            false
+        }
+        "fldChar" => {
+            s.add_field_mark(x, node)
+            false
+        }
+        "hyperlink" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo" | "mc:AlternateContent" | "mc:Choice" => {
+            let place = names.of(home, shallow(x, node))
+            s.push(node, place, .Plain, false)
+        }
+        _ => {
+            if s.regions.around_boxes.contains(node.index()) {
+                let text = shallow(x, node)
+                s.add(.Start, text)
+                let place = names.of(home, text)
+                return s.push(node, place, .Plain, false)
+            }
+            s.add(.Thing, x.outer(node))
+            false
+        }
+    }
+}
+
+/// An exception starts or ends. What ends or starts inside of another one is part of what that one leaves open.
+priv fn Stream.add_border(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
+    if s.reach != .ByRules {
+        s.keep(.Border, shallow(x, node))
+        return
+    }
+    if s.regions.ends.get_cloned(node.index()) is .Some(start) {
+        let left: Vec<u64> = []
+        for id in s.active { if id != start { left.push(id) } }
+        s.active = left
+        s.add(.Border, shallow(x, node))
+        s.is_after_open = true
+        return
+    }
+    if s.regions.starts.contains(node.index()) { s.open() }
+    s.add(.Border, shallow(x, node))
+    if s.regions.starts.contains(node.index()) { s.active.push(node.index()) }
+}
+
+priv fn Stream.add_field_mark(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
+    if s.reach == .ByRules { if s.regions.ends.get_cloned(node.index()) is .Some(start) {
+        let left: Vec<u64> = []
+        for id in s.active { if id != start { left.push(id) } }
+        s.active = left
+    } }
+    s.add(.Thing, x.outer(node))
+    if s.reach == .ByRules && s.regions.starts.contains(node.index()) { s.active.push(node.index()) }
+}
+
+priv fn Stream.end_section(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
+    // The settings of a section are never part of what is open in it.
+    s.keep(.Thing, "${shallow(x, node)}${s.props_text(x, node)}")
+    s.section += 1
+}
+
+priv fn Stream.props_text(s: Stream, x: office_files.Xml, node: office_files.NodeId) -> str {
+    let out = ""
+    for child in x.elements(node) { out.push(x.outer(child)) }
+    out
+}
+
+priv fn Stream.note_gap(mut s: Stream, before: Option<office_files.NodeId>) {
+    if s.frames.is_empty() { return }
+    let home = s.frames[s.frames.len() - 1].node
+    s.gaps.push(Gap { home, before, is_open: s.is_open() })
+}
+
+/// The end of the element that was gone into last.
+priv fn Stream.leave(mut s: Stream, x: office_files.Xml) {
+    if s.is_watching { s.note_gap(.None) }
+    let .Some(f) = s.frames.try_pop() else { return }
+    if s.watched == .Some(f.node) { s.is_watching = false }
+    match f.kind {
+        .Plain => {}
+        .Table => s.add(.End, "tbl")
+        .Row => s.add(.End, "tr")
+        .Cell => s.add(.End, "tc")
+        .Note => s.add(.End, "note")
+        .Control => {
+            s.add(.End, "sdt")
+            if f.is_free {
+                s.is_after_open = true
+                s.note_choice(x, f.node)
+            }
+        }
+        .Para => s.end_paragraph(x, f.node)
+    }
+}
+
+priv fn Stream.end_paragraph(mut s: Stream, x: office_files.Xml, node: office_files.NodeId) {
+    let props = x.child(node, "pPr")
+    let is_new = false
+    let mark = ""
+    if props is .Some(p) {
+        mark = s.props(x, p, "rPr", [])
+        for change in end_marks(x, node) { if is_among(x.tag(change), ["ins", "moveTo"]) && s.is_own(x, change) { is_new = true } }
+    }
+    if !is_new { s.add(.Mark, "${s.props(x, node, "pPr", ["rPr", "sectPr"])} / $mark") }
+    if props is .Some(p) { if x.child(p, "sectPr") is .Some(section) { s.end_section(x, section) } }
+}
+
+/// Whether this author added a row in a tracked change.
+priv fn Stream.is_new_row(s: Stream, x: office_files.Xml, row: office_files.NodeId) -> bool {
+    if !s.is_tracking() { return false }
+    let .Some(mark) = x.path(row, ["trPr", "ins"]) else { return false }
+    s.is_own(x, mark)
+}
+
+priv fn Stream.is_new_table(s: Stream, x: office_files.Xml, table: office_files.NodeId) -> bool {
+    if !s.is_tracking() { return false }
+    let count: u64 = 0
+    for child in x.elements(table) {
+        if is_among(x.tag(child), ["tblPr", "tblGrid"]) { continue }
+        if !x.is(child, "tr") || !s.is_new_row(x, child) { return false }
+        count += 1
+    }
+    count > 0
+}
+
+/// The place of a cell among those of its row, and the first and last column of the grid that it covers.
+priv fn Stream.next_cell(mut s: Stream, x: office_files.Xml, cell: office_files.NodeId) -> (u64, u64, u64) {
+    let i = s.frames.len()
+    while i > 0 {
+        i -= 1
+        if s.frames[i].kind != .Row { continue }
+        if s.frames[i].cell == 0 {
+            if x.path(s.frames[i].node, ["trPr", "gridBefore"]) is .Some(before) { s.frames[i].grid = std.num.min(x.whole(before, "val") ?? 0, 100_000) }
+        }
+        let width = std.num.clamp(if x.path(cell, ["tcPr", "gridSpan"]) is .Some(span) { x.whole(span, "val") ?? 1 } else { 1 }, 1, 100_000)
+        let place = s.frames[i].cell
+        let grid = s.frames[i].grid
+        s.frames[i].cell += 1
+        s.frames[i].grid += width
+        return (place, grid, grid + width - 1)
+    }
+    (0, 0, 0)
+}
+
+/// What a content control is, without whether it shows its placeholder.
+fn control_props(x: office_files.Xml, control: office_files.NodeId) -> str {
+    let .Some(props) = x.child(control, "sdtPr") else { return "" }
+    let out = ""
+    for child in x.elements(props) { if !x.is(child, "showingPlcHdr") { out.push(x.outer(child)) } }
+    out
+}
+
+/// Whether people can fill in a content control with text.
+priv fn Stream.is_fillable(s: Stream, x: office_files.Xml, control: office_files.NodeId) -> bool {
+    if s.reach == .Nothing || s.reach == .ByRules && s.rules.kind != .Some(.Forms) { return false }
+    let lock = doc_files.lock_of(x, control)
+    if lock.keeps_content || lock.is_group { return false }
+    let .Some(props) = x.child(control, "sdtPr") else { return true }
+    for tag in ["picture", "checkbox", "docPartList", "bibliography", "citation"] { if x.child(props, tag).is_some() || x.child(props, "w14:$tag").is_some() { return false } }
+    true
+}
+
+/// Notes what a list to choose from shows.
+priv fn Stream.note_choice(mut s: Stream, x: office_files.Xml, control: office_files.NodeId) {
+    let .Some(list) = x.path(control, ["sdtPr", "dropDownList"]) else { return }
+    let .Some(content) = x.child(control, "sdtContent") else { return }
+    let text = ""
+    for node in x.find_all(content, "t") { text.push(x.all_text(node)) }
+    let is_listed = false
+    for item in x.all(list, "listItem") { if (x.attr(item, "displayText") ?? x.attr(item, "value") ?? "") == text { is_listed = true } }
+    s.choices.push(Choice { control: control_props(x, control), text, is_listed })
+}

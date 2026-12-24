@@ -35,11 +35,29 @@
 ///   stays in its heading or cell. Rust puts them before the list, and the text before the table.
 /// - Only `<br>` is a line break in Markdown. In Rust, `<broken>` and `<bride>` are too.
 /// - A picture that is so flat that it would be less than a point high on the page is one point high. Rust refuses it.
+/// - A document whose author restricted editing keeps to that: a change that touches anything restricted is refused as a whole,
+///   with [[ErrorKind.Restricted]]. [[EditOptions.restrictions]] or [[Editor.set_restraint]] overrides it. `guard.blood` compares the
+///   document before and after a change, so that a new operation can't slip past. There are operations to set the restrictions and
+///   to take them off. Rust ignores all of this.
+/// - Text goes into an open place at its edges too, and into a form field or a content control that is empty.
+/// - Rejecting a new paragraph that has nothing but a comment leaves the settings of the next one alone.
 /// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
 namespace doc_edit
 
+/// What kind of failure an error is, for callers that do something about it.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Other,
+    /// The author of the document doesn't allow the change. The user can decide that it is made anyway, see [[Restraint]].
+    Restricted,
+    /// The password for the restrictions is missing or wrong.
+    WrongPassword,
+    /// The document has a digital signature, which a change would break.
+    Signed,
+}
+
 @derive(Eq, Show)
-pub struct Error { pub message: str }
+pub struct Error { pub message: str, pub kind: ErrorKind = .Other }
 
 fn error(message: str) -> Error { Error { message: message.clone() } }
 

@@ -223,7 +223,7 @@ priv struct RunPlace {
     stays: bool = false,
 }
 
-priv fn Editor.insert_after_run(mut e: Editor, at: doc_files.At, move place: RunPlace, runs: Vec<Run>) fails { Error } {
+fn Editor.insert_after_run(mut e: Editor, at: doc_files.At, move place: RunPlace, runs: Vec<Run>) fails { Error } {
     let anchor = place.anchor
     let is_own = false
     // A change can't have a link in it. The link goes beside it, and has the change in it.
@@ -285,8 +285,18 @@ fn wrapped(mut x: office_files.Xml, node: office_files.NodeId, tag: str) -> offi
 
 /// Inserts text. It takes on the look of the text before it.
 pub fn Editor.insert_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.put_runs(at, offset, runs)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.put_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
     let para = e.para(at)
     check_offset(para, offset)?
+    if e.open_gap(at, para, offset, .Typing) is .Some(gap) {
+        e.fill_gap(at, para, gap, runs)?
+        return
+    }
     if runs.len() == 1 { if e.type_into(at, para, offset, runs[0]) { return } }
     e.boundary(at, offset)?
     para = e.para(at)
@@ -359,6 +369,10 @@ fn check_offset(para: doc_files.Para, offset: u64) fails { Error } {
 
 /// Puts ready elements, such as the marks of a comment, at an offset. With [[Side.Before]] they stay with the text that follows.
 fn Editor.insert_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<office_files.NodeId>, side: Side) fails { Error } {
+    if side == .After { if e.open_gap(at, e.para(at), offset, .Typing) is .Some(opening) {
+        for node in nodes { put_in_gap(mut e.docx.package.trees[at.tree], opening.gap, node) }
+        return
+    } }
     e.boundary(at, offset)?
     let para = e.para(at)
     let before = piece_before(para, offset)
@@ -379,6 +393,12 @@ fn Editor.insert_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<
 
 /// Removes text, pictures and the marks of notes between two offsets.
 pub fn Editor.delete_range(mut e: Editor, at: doc_files.At, part: Stretch) fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.take_range(at, part)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.take_range(mut e: Editor, at: doc_files.At, part: Stretch) fails { Error } {
     let para = e.para(at)
     check_offset(para, part.start)?
     check_offset(para, part.end)?
@@ -395,7 +415,7 @@ pub fn Editor.delete_range(mut e: Editor, at: doc_files.At, part: Stretch) fails
     e.boundary(at, part.start)?
     e.boundary(at, part.end)?
     para = e.para(at)
-    let fields = whole_fields(e.xml(at.tree), at.node, para, part)
+    let fields = whole_fields(e.xml(at.tree), at.node, para, part, if e.fills_forms() { .Stay } else { .Go })
     if e.track {
         let seen: std.BTreeSet<u64> = std.BTreeSet.new()
         for run in fields { if seen.insert(run.index()) { e.mark_deleted(at, run)? } }
@@ -418,7 +438,7 @@ priv fn take_out(mut x: office_files.Xml, para: office_files.NodeId, node: offic
 }
 
 /// The runs of the fields that go away with the last bit of their result.
-priv fn whole_fields(x: office_files.Xml, node: office_files.NodeId, para: doc_files.Para, part: Stretch) -> Vec<office_files.NodeId> {
+priv fn whole_fields(x: office_files.Xml, node: office_files.NodeId, para: doc_files.Para, part: Stretch, forms: Objects) -> Vec<office_files.NodeId> {
     let fields = field_spans(x, node)
     let out: Vec<office_files.NodeId> = []
     if fields.spans.is_empty() { return out }
@@ -440,6 +460,8 @@ priv fn whole_fields(x: office_files.Xml, node: office_files.NodeId, para: doc_f
     let taken: Vec<bool> = Vec.filled(fields.runs.len(), false)
     for span in fields.spans {
         if shown[span.1 + 1] == shown[span.0] || stay[span.1 + 1] != stay[span.0] { continue }
+        // Who empties a field of a form wants to type something else there.
+        if forms == .Stay && is_form_run(x, fields.runs[span.0]) { continue }
         // A field inside of this one was looked at before it.
         if taken[span.0] && taken[span.1] { continue }
         for i in span.0..=span.1 {
@@ -478,6 +500,12 @@ fn wrap_in(mut x: office_files.Xml, node: office_files.NodeId, tag: str) fails {
 
 /// Replaces a stretch with text that looks like the first character it replaces.
 pub fn Editor.replace_range(mut e: Editor, at: doc_files.At, part: Stretch, new: str) fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.put_range(at, part, new)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.put_range(mut e: Editor, at: doc_files.At, part: Stretch, new: str) fails { Error } {
     let run = Run { text: new.clone() }
     if part.start >= part.end {
         e.insert_runs(at, part.start, [run])?
@@ -749,6 +777,12 @@ priv fn Editor.run_end(mut e: Editor, tree: u64, para: doc_files.Para, offset: u
 
 
 pub fn Editor.format_range(mut e: Editor, at: doc_files.At, part: Stretch, f: TextFormat) fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.look_range(at, part, f)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.look_range(mut e: Editor, at: doc_files.At, part: Stretch, f: TextFormat) fails { Error } {
     let para = e.para(at)
     check_offset(para, part.start)?
     check_offset(para, part.end)?
@@ -856,6 +890,21 @@ fn Editor.set_text(mut e: Editor, at: doc_files.At, wanted: str) -> u64 fails { 
 
 /// Ends the paragraph at an offset and starts a new one with the rest. Gives the new one.
 pub fn Editor.split(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.At fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.split_at(at, offset)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.split_at(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.At fails { Error } {
+    if e.foothold(at, offset)? is .Some(foothold) {
+        let new = e.split_here(at, offset)?
+        e.docx.package.trees[at.tree].detach(foothold)
+        return new
+    }
+    e.split_here(at, offset)?
+}
+
+fn Editor.split_here(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.At fails { Error } {
     check_offset(e.para(at), offset)?
     e.boundary(at, offset)?
     let para = e.para(at)
@@ -928,6 +977,12 @@ priv fn start_second(mut x: office_files.Xml, para: office_files.NodeId, follow:
 
 /// Joins the next paragraph onto this one. Gives where they meet.
 pub fn Editor.join(mut e: Editor, at: doc_files.At) -> u64 fails { Error } {
+    let guarded = e.enter_guard()?
+    let done = try e.join_next(at)
+    e.leave_guard(guarded, move done)?
+}
+
+priv fn Editor.join_next(mut e: Editor, at: doc_files.At) -> u64 fails { Error } {
     if e.next_paragraph(at) is .None { fail error("There is no paragraph after this one to join.") }
     let meet = e.para(at).text.len()
     e.end_goes(at)?

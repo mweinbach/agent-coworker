@@ -14,10 +14,10 @@ test "typing is undone a word at a time" {
         for c in letters(" two three") { d.s.insert(c)? }
         assert d.shown() == "One two three"
         assert d.s.is_edited()
-        assert d.s.undo() && d.shown() == "One two"
-        assert d.s.undo() && d.shown() == "One"
+        assert d.s.undo()? && d.shown() == "One two"
+        assert d.s.undo()? && d.shown() == "One"
         assert !d.s.is_edited() && !d.s.can_undo()
-        assert d.s.redo() && d.s.redo() && !d.s.redo()
+        assert d.s.redo()? && d.s.redo()? && !d.s.redo()?
         assert d.shown() == "One two three"
         assert d.at() == (0, 13)
     }
@@ -56,7 +56,7 @@ test "a selection over a table is replaced by what is typed" {
         assert d.s.selected_text() == "ore\nA\nB\n1\n2\n\naft"
         d.s.insert("-")?
         assert d.shown() == "bef-er"
-        assert d.s.undo()
+        assert d.s.undo()?
         assert d.shown().contains("| 1 | 2 |")
     }
 }
@@ -83,7 +83,7 @@ test "formatting applies to the selection or to what is typed next" {
         d.go(.Document(.Forward))
         // Only the first word.
         assert !d.s.look().bold
-        assert d.s.undo() && !d.s.look().bold
+        assert d.s.undo()? && !d.s.look().bold
         d.go(.Document(.Forward))
         d.s.toggle(.Italic)?
         assert d.s.look().italic
@@ -207,7 +207,7 @@ test "pasted lines become paragraphs" {
         d.go(.Character(.Forward))
         d.s.insert("1\r\n2\n\n3")?
         assert d.shown() == "a1\n\n2\n\n3b"
-        assert d.s.undo() && d.shown() == "ab"
+        assert d.s.undo()? && d.shown() == "ab"
     }
 }
 
@@ -287,7 +287,7 @@ test "an edit reaches the paragraphs that depend on it" {
         d.s.insert("new")?
         assert d.old_parts() == ""
         assert last_label(d) != before
-        while d.s.undo() { assert d.old_parts() == "" }
+        while d.s.undo()? { assert d.old_parts() == "" }
         assert with_comments(d.paras()) == 4
     }
 }
@@ -358,7 +358,7 @@ test "a paste keeps the look of copied text" {
         assert d.look_of("bold").bold && !d.look_of("Some").bold && !d.look_of("words").bold
         assert d.look_of("linked").link == .Some("https://example.com/")
         assert d.look_of("words").link.is_none()
-        assert d.s.undo() && d.shown() == "$line\n\nEnd:"
+        assert d.s.undo()? && d.shown() == "$line\n\nEnd:"
     }
 }
 
@@ -402,7 +402,7 @@ fn text_on(ops: Vec<drawing.Op>) -> str {
 test "tracked edits can be rejected" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let d = desk("one two\n\nthree")?
-        d.s.set_tracking(true)
+        d.s.set_tracking(true)?
         d.extend(.Word(.Forward))
         d.s.insert("1")?
         d.s.insert("!")?
@@ -423,7 +423,7 @@ fn ids_in(changes: [doc_edit.Tracked]) -> Vec<str> {
 
 test "one tracked replacement is settled and the others stay" {
     let d = desk("one two three")?
-    d.s.set_tracking(true)
+    d.s.set_tracking(true)?
     for (old, new) in [("one", "1"), ("three", "3")] {
         let found = d.s.matches(old)
         d.s.replace(found[0], new)?
@@ -438,7 +438,7 @@ test "one tracked replacement is settled and the others stay" {
     assert d.shown() == "1 two three"
     d.s.settle_changes(.Accept, ids_in(changes[..2]))?
     assert d.s.changes().is_empty()
-    assert d.s.undo() && d.s.undo()
+    assert d.s.undo()? && d.s.undo()?
     assert d.s.changes() == changes
 }
 
@@ -451,14 +451,14 @@ test "saving writes what is shown" {
         assert d.s.is_edited()
         d.s.mark_saved(revision)
         assert !d.s.is_edited()
-        assert d.s.undo() && d.s.is_edited()
+        assert d.s.undo()? && d.s.is_edited()
         assert shown_text(doc_files.Docx.open(bytes)?).trim() == "zero one"
     }
 }
 
 test "enter and backspace leave no tracked change" {
     let d = desk_of(document_with("${para("Hello world")}${para("last")}", [])?)?
-    d.s.set_tracking(true)
+    d.s.set_tracking(true)?
     d.select((0, 6), (0, 6))
     d.s.enter_key()?
     d.s.delete(.Back, .Character)?
@@ -479,7 +479,7 @@ test "a selection over a section break or a tracked table can be deleted" {
     let bytes = run_sample(plain, "[{'op':'insert','after':'$first','blocks':[{'type':'section_break','page':{'orientation':'landscape'}}]}]", false)?.bytes
     for tracked in [false, true] {
         let d = desk_of(bytes.clone())?
-        d.s.set_tracking(tracked)
+        d.s.set_tracking(tracked)?
         assert d.s.docx().sections().len() == 2
         d.select((0, 1), (d.find_para("two"), 2))
         d.s.insert("-")?
@@ -489,12 +489,12 @@ test "a selection over a section break or a tracked table can be deleted" {
     }
     let d = desk("before\n\n| A | B |\n| 1 | 2 |\n\nafter")?
     let before = d.shown()
-    d.s.set_tracking(true)
+    d.s.set_tracking(true)?
     d.s.select_all()
     d.s.insert("new")?
     d.s.settle_changes(.Reject, [])?
     assert d.shown() == before
-    assert d.s.undo()
+    assert d.s.undo()?
     d.s.settle_changes(.Accept, [])?
     assert d.shown() == "new"
 }
@@ -589,11 +589,11 @@ test "a newer file takes over and can be undone" {
     assert d.shown().contains("New") && d.shown().contains("Three!")
     d.s.insert("y")?
     assert d.s.is_edited()
-    assert d.s.undo() && !d.s.is_edited() && d.shown().contains("New")
-    assert d.s.undo() && d.s.is_edited()
+    assert d.s.undo()? && !d.s.is_edited() && d.shown().contains("New")
+    assert d.s.undo()? && d.s.is_edited()
     assert d.shown().starts_with("xOne") && !d.shown().contains("New")
     assert d.s.paragraph() == "Two"
-    assert d.s.redo() && !d.s.is_edited() && d.shown().contains("New")
+    assert d.s.redo()? && !d.s.is_edited() && d.shown().contains("New")
     // The caret stays in its paragraph when others are added above it.
     let e = desk("One\n\nTwo\n\nThree")?
     e.select((1, 2), (1, 2))
@@ -612,6 +612,6 @@ test "paragraphs after a list go on with its numbers" {
         let labels: Vec<str> = []
         for p in d.paras() { labels.push(if p.label is .Some(l) { l.text.clone() } else { "-" }) }
         assert std.text.join(labels, " ") == "1. 1. 2. 3."
-        assert d.s.undo() && d.paras()[2].label is .None
+        assert d.s.undo()? && d.paras()[2].label is .None
     }
 }

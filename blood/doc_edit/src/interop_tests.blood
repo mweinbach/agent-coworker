@@ -263,7 +263,8 @@ fn differing_errors() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError
             let text = ""
             for o in edited.outcomes { text.push("${o.summary} ${std.text.join(o.blocks, " ")}\n") }
             text
-        } catch { Error { message } => "$message\n" }
+        // Rust has no operations for restrictions.
+        } catch { Error { message, .. } => "${message.replace(" `restrict_editing`, `stop_restricting`,", "")}\n" }
         if made != wanted { out.push("${ops.encode()}\nmade:   ${made}wanted: $wanted\n") }
     }
     out

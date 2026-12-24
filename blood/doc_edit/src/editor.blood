@@ -12,6 +12,10 @@ pub struct EditOptions {
     pub track: Option<bool> = .None,
     /// Pictures that changes name by path.
     pub pictures: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new(),
+    /// Whether changes keep to what the author of the document allows. Only the user can say that they don't have to.
+    pub restrictions: Restraint = .Respect,
+    /// Lets [[apply]] change a digitally signed document, and leaves the signature out of the new file. Only the user can say so.
+    pub removes_signature: bool = false,
 }
 
 /// What one change did.
@@ -39,6 +43,10 @@ pub struct Editor {
     next_change: u64,
     next_drawing: u64,
     contents_due: bool,
+    /// Whether there has been a content control with a lock.
+    has_locks: bool,
+    /// What the document was before a change that is being made, when something is restricted.
+    baseline: Option<Baseline>,
 }
 
 struct TableEntry { id: str, old: Option<doc_files.At> }
@@ -66,9 +74,11 @@ pub fn Editor.new(move docx: doc_files.Docx, move options: EditOptions) -> Edito
     let track = options.track ?? docx.formats.settings.track_changes
     let e = Editor {
         docx, options, track, notes: std.BTreeSet.new(), tables: std.BTreeMap.new(), table_log: [], seen: [], next_change: 0, next_drawing: 0, contents_due: false,
+        has_locks: false, baseline: .None,
     }
     for tree in e.docx.trees() { e.look_over(tree) }
     e.next_change = std.num.min(e.next_change, MAX_CHANGE)
+    if e.must_track() && e.options.track is .None { e.track = true }
     e
 }
 
@@ -77,15 +87,17 @@ fn Editor.look_over(mut e: Editor, tree: u64) {
     let tables: Vec<office_files.NodeId> = []
     let x: view office_files.Xml = e.docx.package.trees[tree]
     let highest: u64 = 0
+    let has_locks = false
     let at: Option<office_files.NodeId> = .Some(x.root())
     while at is .Some(node) {
         if x.is(node, "tbl") { tables.push(node) } else if doc_files.change_kind(x, node) is .Some(_) {
             let n: Option<u64> = try std.num.parse_u64(x.attr(node, "id") ?? "")
             highest = std.num.max(highest, n ?? 0)
-        }
+        } else if x.is(node, "sdt") { if doc_files.lock_of(x, node).is_locked() { has_locks = true } }
         at = x.next_inside(x.root(), node)
     }
     e.next_change = std.num.max(e.next_change, highest)
+    e.has_locks = e.has_locks || has_locks
     for node in tables { e.note_table(tree, node) }
     for _ in e.seen.len()..tree + 1 { e.seen.push(.None) }
     e.seen[tree] = .Some(e.docx.package.trees[tree].version())
@@ -110,6 +122,7 @@ fn Editor.name_blocks(mut e: Editor, tree: u64) {
     let tables: Vec<office_files.NodeId> = []
     let x: view office_files.Xml = e.docx.package.trees[tree]
     let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let has_locks = false
     let changed: Option<Vec<office_files.NodeId>> = if e.seen[tree] is .Some(v) { x.differences(v) } else { .None }
     let .Some(nodes) = changed else {
         e.look_over(tree)
@@ -121,9 +134,11 @@ fn Editor.name_blocks(mut e: Editor, tree: u64) {
             // Those above it were looked at before.
             if !visited.insert(n.index()) { break }
             if x.is(n, "tbl") && x.is_attached(n) { tables.push(n) }
+            if x.is(n, "sdt") { if doc_files.lock_of(x, n).is_locked() { has_locks = true } }
             at = x.parent(n)
         }
     }
+    e.has_locks = e.has_locks || has_locks
     for node in tables { e.note_table(tree, node) }
     e.seen[tree] = .Some(e.docx.package.trees[tree].version())
 }
@@ -300,11 +315,13 @@ fn Editor.warn_untracked(mut e: Editor, what: str) {
 /// `1 block` or `3 blocks`.
 fn count_word(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 
-/// Makes one change. When it fails, the document stays as it was.
+/// Makes one change. When it fails, or when the author of the document doesn't allow it, the document stays as it was.
 pub fn Editor.run(mut e: Editor, op: Op) -> Outcome fails { Error } {
+    if op is .RestrictEditing(_) || op is .StopRestricting(_) { return e.run_restricting(op)? }
+    if e.rules() is .Some(rules) { e.check_op(op, rules)? }
+    let guarded = e.enter_guard()?
     let before = e.version()
     let done = try e.run_op(op)
-    if done is .Err(_) { e.restore(before) }
-    let outcome = done?
-    outcome
+    if done is .Err(_) { let _ = e.restore(before) }
+    e.leave_guard(guarded, move done)?
 }

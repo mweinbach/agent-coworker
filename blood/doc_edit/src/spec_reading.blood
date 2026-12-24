@@ -6,11 +6,11 @@ priv const PARA_KEYS: [str; 16] = ["clear", "style", "align", "space_before", "s
 priv const PAGE_KEYS: [str; 11] = ["size", "width", "height", "orientation", "margin_top", "margin_bottom", "margin_left", "margin_right", "columns", "column_gap", "first_page_number"]
 priv const CELL_KEYS: [str; 5] = ["fill", "align", "vertical_align", "border", "text_format"]
 priv const BLOCK_TYPES: [str; 12] = ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"]
-priv const OP_NAMES: [str; 36] = [
+priv const OP_NAMES: [str; 38] = [
     "insert", "delete", "move", "replace", "set_text", "replace_text", "format_text", "format_paragraph", "set_list", "define_style", "set_cells", "insert_rows",
     "delete_rows", "insert_columns", "delete_columns", "format_table", "format_cells", "merge_cells", "unmerge_cells", "format_image", "delete_image", "page_setup",
     "set_header", "set_footer", "update_table_of_contents", "add_comment", "reply_comment", "resolve_comment", "delete_comment", "accept_changes", "reject_changes",
-    "add_footnote", "set_properties", "insert_text", "delete_text", "split_block",
+    "add_footnote", "set_properties", "insert_text", "delete_text", "split_block", "restrict_editing", "stop_restricting",
 ]
 priv const LAST_OP: str = "join_blocks"
 
@@ -22,7 +22,7 @@ pub fn read_ops(value: std.json.Value) -> Vec<Op> fails { Error } {
     for i in 0..items.len() {
         let item: view std.json.Value = items[i]
         out.push(try { read_op(item)? } catch {
-            Error { message } => {
+            Error { message, .. } => {
                 let name = if item.get_view("op") is .Some(op) { op.as_str() ?? "no op" } else { "no op" }
                 fail error("operations[$i] ($name): $message")
             }
@@ -191,6 +191,24 @@ pub fn read_op(v: std.json.Value) -> Op fails { Error } {
         "split_block" => {
             known(v, "op", ["block", "offset"])?
             .SplitBlock(SplitBlockOp { block: need_text(v, "block")?, offset: need_count(v, "offset")? })
+        }
+        "restrict_editing" => {
+            known(v, "op", ["edit", "formatting", "password", "current_password"])?
+            let edit: Option<doc_files.EditKind> = .None
+            if given(v, "edit") is .Some(word) {
+                edit = match word_of(word, ["read_only", "comments", "tracked_changes", "forms", "none"])? {
+                    0 => .Some(.ReadOnly)
+                    1 => .Some(.Comments)
+                    2 => .Some(.TrackedChanges)
+                    3 => .Some(.Forms)
+                    _ => .None
+                }
+            }
+            .RestrictEditing(RestrictOp { edit, formatting: bit_at(v, "formatting", false)?, password: text_at(v, "password")?, current_password: text_at(v, "current_password")? })
+        }
+        "stop_restricting" => {
+            known(v, "op", ["password"])?
+            .StopRestricting(text_at(v, "password")?)
         }
         "join_blocks" => {
             known(v, "op", ["block"])?

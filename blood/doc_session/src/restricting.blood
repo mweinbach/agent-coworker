@@ -1,0 +1,26 @@
+/// What the author of a document allows: telling it, and changing it.
+namespace doc_session
+
+/// What restricts editing of the document, for the app to show right after opening. See [[doc_files.Restrictions.describe]].
+pub fn Session.restrictions(s: Session) -> doc_files.Restrictions { s.doc.editor.docx.restrictions() }
+
+/// Whether the restrictions count.
+pub fn Session.restraint(s: Session) -> doc_edit.Restraint { s.doc.editor.options.restrictions }
+
+/// Turns the restrictions off for this document while it is open, or on again. This is for the user to decide. They stay in the
+/// file, and a document always opens with them.
+pub fn Session.set_restraint(mut s: Session, to: doc_edit.Restraint) {
+    s.doc.editor.set_restraint(to)
+    s.burst = .None
+    s.set_show_changes(s.show_changes || s.is_tracking())
+}
+
+/// Restricts what can be changed in the document. Fails with [[doc_edit.ErrorKind.WrongPassword]] when there are restrictions with
+/// another password.
+pub fn Session.restrict(mut s: Session, op: doc_edit.RestrictOp) fails { Error } {
+    s.change(.None) { t => let _ = t.run(.RestrictEditing(op.clone()))? }?
+    s.set_show_changes(s.show_changes || s.is_tracking())
+}
+
+/// Takes the restrictions off for good. Without the right password, if they have one, this only works when they are overridden.
+pub fn Session.stop_restricting(mut s: Session, password: Option<str>) fails { Error } { s.change(.None) { t => let _ = t.run(.StopRestricting(password.clone()))? }? }

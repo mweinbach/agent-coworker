@@ -1,0 +1,184 @@
+/// Compares how the text of a document looks before and after a change, for authors who only allow styles.
+namespace doc_edit
+
+/// A stretch of text, or a paragraph, with the formatting that it has beside its style.
+@derive(Eq, Show)
+priv struct Dress {
+    /// Where it ends in the text of the window.
+    end: u64,
+    /// The id of its style, or nothing.
+    style: str,
+    props: std.BTreeSet<str>,
+}
+
+/// All looks in some blocks.
+struct Looks {
+    text: str,
+    runs: Vec<Dress>,
+    paras: Vec<Dress>,
+    /// The formatting of tables, rows and cells.
+    tables: std.BTreeSet<str>,
+    table_styles: std.BTreeSet<str>,
+}
+
+fn Looks.new() -> Looks { Looks { text: "", runs: [], paras: [], tables: std.BTreeSet.new(), table_styles: std.BTreeSet.new() } }
+
+/// What isn't formatting that people choose.
+priv const PLAIN_PROPS: [str; 19] = [
+    "rStyle", "pStyle", "rPr", "sectPr", "rPrChange", "pPrChange", "ins", "del", "moveFrom", "moveTo", "lang", "noProof", "webHidden", "rtl", "bidi", "cnfStyle", "divId",
+    "specVanish", "oMath",
+]
+
+/// What makes a table look different, other than its style.
+priv const TABLE_LOOKS: [str; 5] = ["tblBorders", "tcBorders", "shd", "jc", "vAlign"]
+
+/// The formatting in the properties of something. A property that is turned off isn't one.
+priv fn props_in(x: office_files.Xml, props: Option<office_files.NodeId>) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let .Some(holder) = props else { return out }
+    for node in x.elements(holder) { if !is_among(x.tag(node), PLAIN_PROPS) { let _ = out.insert(x.outer(node)) } }
+    out
+}
+
+priv fn style_in(x: office_files.Xml, props: Option<office_files.NodeId>, tag: str) -> str { if props is .Some(holder) { x.val(holder, tag) ?? "" } else { "" } }
+
+/// Adds what is in a block.
+fn Looks.read(mut l: Looks, x: office_files.Xml, block: office_files.NodeId) {
+    let ends: Vec<office_files.NodeId> = []
+    let at: Option<office_files.NodeId> = .Some(block)
+    while at is .Some(node) {
+        while !ends.is_empty() {
+            if x.is_inside(ends[ends.len() - 1], node) { break }
+            l.end_paragraph(x, ends.try_pop() ?? node)
+        }
+        let goes_in = true
+        match x.tag(node) {
+            "p" => ends.push(node)
+            "r" => {
+                l.add_run(x, node)
+                // A text box in it has paragraphs of its own.
+                goes_in = x.find(node, "txbxContent").is_some()
+            }
+            "tblPr" | "tcPr" | "trPr" | "tblPrEx" => {
+                for child in x.elements(node) { if is_among(x.tag(child), TABLE_LOOKS) { let _ = l.tables.insert(x.outer(child)) } }
+                if x.val(node, "tblStyle") is .Some(style) { let _ = l.table_styles.insert(style) }
+                goes_in = false
+            }
+            "pPr" | "rPr" | "mc:Fallback" | "sdtPr" => goes_in = false
+            _ => {}
+        }
+        at = if goes_in { x.next_inside(block, node) } else { x.next_after(block, node) }
+    }
+    while ends.try_pop() is .Some(node) { l.end_paragraph(x, node) }
+}
+
+priv fn Looks.end_paragraph(mut l: Looks, x: office_files.Xml, node: office_files.NodeId) {
+    l.text.push("\n")
+    let props = x.child(node, "pPr")
+    l.paras.push(Dress { end: l.text.len(), style: style_in(x, props, "pStyle"), props: props_in(x, props) })
+    // The mark of a paragraph looks like text.
+    let mark: Option<office_files.NodeId> = if props is .Some(p) { x.child(p, "rPr") } else { .None }
+    l.runs.push(Dress { end: l.text.len(), style: style_in(x, mark, "rStyle"), props: props_in(x, mark) })
+}
+
+priv fn Looks.add_run(mut l: Looks, x: office_files.Xml, node: office_files.NodeId) {
+    for child in x.elements(node) {
+        match x.tag(child) {
+            "t" | "delText" => l.text.push(x.all_text(child))
+            "rPr" | "lastRenderedPageBreak" => {}
+            _ => l.text.push("\u{1}")
+        }
+    }
+    let props = x.child(node, "rPr")
+    l.runs.push(Dress { end: l.text.len(), style: style_in(x, props, "rStyle"), props: props_in(x, props) })
+}
+
+priv fn is_part_of(small: std.BTreeSet<str>, large: std.BTreeSet<str>) -> bool {
+    for item in small.to_vec_cloned() { if !large.contains(item) { return false } }
+    true
+}
+
+/// Whether the list of built-in styles says that a style can't be used.
+priv fn is_latent_locked(x: office_files.Xml, name: str) -> bool {
+    let .Some(latent) = x.child(x.root(), "latentStyles") else { return false }
+    let is_locked = x.flag(latent, "defLockedState") ?? false
+    for item in x.all(latent, "lsdException") {
+        if std.text.lower(x.attr(item, "name") ?? "") == std.text.lower(name) { return x.flag(item, "locked") ?? is_locked }
+    }
+    is_locked
+}
+
+/// The styles that the author doesn't want to be used.
+priv fn Editor.locked_styles(e: Editor) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let .Some(tree) = e.docx.related("styles") else { return out }
+    let x = e.xml(tree)
+    for node in x.all(x.root(), "style") {
+        // What everything is made of can always be used.
+        if x.flag(node, "default") == .Some(true) { continue }
+        if doc_files.switch_of(x, node, "locked") == .Some(true) { let _ = out.insert(x.attr(node, "styleId") ?? "") }
+    }
+    out
+}
+
+/// Only styles that aren't locked are new in the text, and no formatting beside them.
+fn Editor.check_looks(mut e: Editor, tree: u64, version: office_files.XmlVersion, old: Looks, new: Looks) fails { Error } {
+    let locked = e.locked_styles()
+    if !is_part_of(new.tables, old.tables) { fail e.refusal(ONLY_STYLES) }
+    for style in new.table_styles.to_vec_cloned() { if locked.contains(style) && !old.table_styles.contains(style) { fail e.refusal("The style \"$style\" is locked by the author.") } }
+    if old.text == new.text {
+        // The text is the same, so its formatting can only have gone.
+        e.check_same_text(old.paras, new.paras, locked)?
+        e.check_same_text(old.runs, new.runs, locked)?
+        return
+    }
+    // New text can look like text that was there.
+    let was = at_version(mut e.docx.package.trees[tree], version) { x => all_looks(x) } ?? Looks.new()
+    e.check_new_text(was.paras, new.paras, locked)?
+    e.check_new_text(was.runs, new.runs, locked)?
+}
+
+const ONLY_STYLES: str = "Only styles can be used here, and no other formatting."
+
+priv fn Editor.check_same_text(e: Editor, before: Vec<Dress>, after: Vec<Dress>, locked: std.BTreeSet<str>) fails { Error } {
+    let k: u64 = 0
+    let start: u64 = 0
+    for look in after {
+        // Without text there is nothing to see.
+        if look.end == start { continue }
+        while k + 1 < before.len() && before[k].end <= start { k += 1 }
+        // One stretch can have been several.
+        let from = start
+        for i in k..before.len() {
+            if before[i].end <= from { continue }
+            if !is_part_of(look.props, before[i].props) { fail e.refusal(ONLY_STYLES) }
+            if look.style != before[i].style && locked.contains(look.style) { fail e.refusal("The style \"${look.style}\" is locked by the author.") }
+            from = before[i].end
+            if from >= look.end { break }
+        }
+        start = look.end
+    }
+}
+
+priv fn Editor.check_new_text(e: Editor, before: Vec<Dress>, after: Vec<Dress>, locked: std.BTreeSet<str>) fails { Error } {
+    let styles: std.BTreeSet<str> = std.BTreeSet.new()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let known: Vec<std.BTreeSet<str>> = []
+    for look in before {
+        let _ = styles.insert(look.style.clone())
+        if seen.insert(std.text.join(look.props.to_vec_cloned(), " ")) { known.push(look.props.clone()) }
+    }
+    for look in after {
+        if locked.contains(look.style) && !styles.contains(look.style) { fail e.refusal("The style \"${look.style}\" is locked by the author.") }
+        if look.props.is_empty() || seen.contains(std.text.join(look.props.to_vec_cloned(), " ")) { continue }
+        let is_known = false
+        for other in known { if is_part_of(look.props, other) { is_known = true } }
+        if !is_known { fail e.refusal(ONLY_STYLES) }
+    }
+}
+
+priv fn all_looks(x: office_files.Xml) -> Looks {
+    let out = Looks.new()
+    for block in x.elements(home_of(x)) { out.read(x, block) }
+    out
+}

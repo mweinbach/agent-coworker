@@ -34,7 +34,8 @@ pub fn Editor.copy_ranges(e: Editor, ranges: Vec<CopyRange>) -> Copied fails { E
     let numbers = e.numbers_in(first.at.tree, picked.nodes)
     let whole = Whole { first: e.is_whole(first), last: e.is_whole(last) }
     let small = e.small_document(first.at.tree, picked.nodes)?
-    let c = Editor.new(move small, EditOptions { author: e.options.author.clone(), date: e.options.date.clone(), track: .Some(false) })
+    // What is trimmed here is the copy, so the restrictions of the document don't matter for it.
+    let c = Editor.new(move small, EditOptions { author: e.options.author.clone(), date: e.options.date.clone(), track: .Some(false), restrictions: .Override })
     let by_node = numbered(c.xml(c.docx.main), c.docx.body(), numbers)
     let nodes = c.trim(first.part.start, last.part.end, picked.is_apart)?
     if by_node.get_cloned(c.first_block()) is .Some(n) { by_node.insert(nodes[0], n) }
@@ -237,14 +238,20 @@ priv fn put_small_parts(mut small: office_files.Package, x: office_files.Xml, na
 
 /// Puts copied content at a place in the text, and gives the place after it.
 pub fn Editor.paste(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied, source: Source) -> Caret fails { Error } {
+    let guarded = e.enter_guard()?
     let before = e.version()
     let done = try e.paste_copy(at, offset, copied, source)
     if done is .Err(_) { let _ = e.restore(before) }
-    let caret = done?
-    caret
+    e.leave_guard(guarded, move done)?
 }
 
 priv fn Editor.paste_copy(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied, source: Source) -> Caret fails { Error } {
+    if e.takes_only_text(at, offset) {
+        let lines: Vec<str> = []
+        let main = copied.docx.main
+        for node in all_paragraphs_in(copied.docx.package.trees[main], copied.nodes) { lines.push("${copied.docx.one_para(doc_files.At { tree: main, node }).text}") }
+        return e.paste_text(at, offset, std.text.join(lines, "\n"))?
+    }
     let nodes: Vec<office_files.NodeId> = []
     for node in copied.nodes { nodes.push(copy_from(mut e.docx.package.trees[at.tree], copied.docx.package.trees[copied.docx.main], node)?) }
     if source == .OtherDocument { e.adopt(at.tree, nodes, copied.docx)? }
@@ -256,7 +263,10 @@ priv fn Editor.paste_copy(mut e: Editor, at: doc_files.At, offset: u64, copied: 
 fn Editor.put_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<office_files.NodeId>, whole: Whole) -> Caret fails { Error } {
     let tree = at.tree
     let before = e.para(at).text
-    let rest = e.split(at, offset)?
+    let foothold = e.foothold(at, offset)?
+    let rest = e.split_here(at, offset)?
+    // The rest can start inside of an open place now, where the new blocks end.
+    if foothold is .Some(node) { e.docx.package.trees[tree].detach(node) }
     let place = at.node
     for node in nodes {
         // They were made before the split, which is when the document last looked for new paragraphs. An empty name makes them new.

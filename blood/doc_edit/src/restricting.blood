@@ -1,0 +1,103 @@
+/// Sets restrictions for editing a document, and takes them off.
+namespace doc_edit
+
+/// Restricts what others can change. What was restricted before is replaced.
+@derive(Eq, Show)
+pub struct RestrictOp {
+    /// What is left. None leaves everything, for a document that only limits formatting.
+    pub edit: Option<doc_files.EditKind> = .None,
+    /// Only allows styles that aren't locked, and no formatting beside them.
+    pub formatting: bool = false,
+    /// What takes the restrictions off again. Anybody can do that without one.
+    pub password: Option<str> = .None,
+    /// The password of the restrictions that there are.
+    pub current_password: Option<str> = .None,
+}
+
+/// Fails unless a password is right, or the restrictions are overridden.
+priv fn Editor.check_password(e: Editor, wanted: Option<doc_files.Password>, given: Option<str>) fails { Error } {
+    let .Some(password) = wanted else { return }
+    if e.options.restrictions == .Override { return }
+    let can = "The restrictions can be overridden without it, but only when the user says so: ask them first."
+    let .Some(text) = given else { fail Error { message: "The restrictions of this document have a password, which is needed to change them. $can", kind: .WrongPassword } }
+    let fits = password.fits(text) catch { doc_files.Error { message } => fail Error { message: "$message $can", kind: .WrongPassword } }
+    if !fits { fail Error { message: "This is not the password for the restrictions of this document. $can", kind: .WrongPassword } }
+}
+
+/// Runs one of the two operations here. They are allowed when their password is, and what they do isn't looked at like other changes.
+fn Editor.run_restricting(mut e: Editor, op: Op) -> Outcome fails { Error } {
+    // What was changed before it in the same edit is looked at with the restrictions from before.
+    let is_inside = e.baseline.is_some()
+    e.judge()?
+    let before = e.version()
+    let done = try { match op {
+        .RestrictEditing(o) => e.restrict(o)?
+        .StopRestricting(password) => e.stop_restricting(password)?
+        _ => fail error("This change is not known.")
+    } }
+    if done is .Err(_) { let _ = e.restore(before) }
+    e.baseline = .None
+    if is_inside && e.rules().is_some() { e.note_baseline() }
+    let outcome = done?
+    outcome
+}
+
+priv fn Editor.restrict(mut e: Editor, o: RestrictOp) -> Outcome fails { Error } {
+    if o.edit is .None && !o.formatting { fail error("Say what to restrict: \"edit\", \"formatting\", or both.") }
+    let old: view doc_files.Protection = e.docx.formats.settings.protection
+    e.check_password(if old.is_restricting() { old.password.clone() } else { .None }, o.current_password)?
+    let new = doc_files.Protection { edit: o.edit, limits_formatting: o.formatting, is_enforced: true }
+    if o.password is .Some(password) {
+        // The salt only has to be another one than elsewhere.
+        let seed = "${e.options.author}\n${e.options.date}\n${e.next_change}\n${e.docx.package.trees[e.docx.main].node_count()}\n${old.xml()}\n${std.text.join(e.first_ids(), " ")}"
+        new.password = .Some(doc_files.Password.new(password, std.bytes.of_str(seed)) catch { doc_files.Error { message } => fail Error { message } })
+    }
+    let tree = e.ensure_part("settings", "<w:settings $MAIN_NS/>")?
+    let root = e.xml(tree).root()
+    put_item(mut e.docx.package.trees[tree], root, new.xml(), SETTINGS_ORDER)?
+    e.docx.refresh_formats()
+    if e.must_track() { e.track = true }
+    let what: Vec<str> = []
+    if o.edit is .Some(kind) {
+        what.push(match kind {
+            .ReadOnly => "nothing can be changed"
+            .Comments => "only comments can be added"
+            .TrackedChanges => "all changes are tracked"
+            .Forms => "only forms can be filled in"
+        })
+    }
+    if o.formatting { what.push("only styles can be used") }
+    Outcome { summary: "restricted editing: ${std.text.join(what, ", and ")}" }
+}
+
+/// Some names of paragraphs, which are different in each document.
+priv fn Editor.first_ids(e: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = e.xml(e.docx.main)
+    let at = x.first_element(home_of(x))
+    while at is .Some(node) {
+        if out.len() == 8 { break }
+        out.push(e.docx.id_of(e.docx.main, node))
+        at = x.next_element(node)
+    }
+    out
+}
+
+priv fn Editor.stop_restricting(mut e: Editor, password: Option<str>) -> Outcome fails { Error } {
+    let old = e.docx.formats.settings.protection.clone()
+    let has_write = old.write_password.is_some() || old.is_read_only_recommended
+    if !old.is_restricting() && !has_write { fail error("Editing of this document is not restricted.") }
+    if old.is_restricting() { e.check_password(old.password, password)? }
+    let .Some(tree) = e.docx.related("settings") else { fail error("Editing of this document is not restricted.") }
+    let going: Vec<str> = ["documentProtection"]
+    // The password to change the file can be another one.
+    let opens: Result<(), Error> = try e.check_password(old.write_password, password)
+    if opens is .Ok(_) { going.push("writeProtection") } else if !old.is_restricting() { opens? } else {
+        let _ = e.notes.insert("The document still has a password to change the file, which is another one.")
+    }
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].remove_all(root, going)
+    e.docx.refresh_formats()
+    if e.has_locks { let _ = e.notes.insert("Content controls that the author locked are still locked.") }
+    Outcome { summary: "took the restrictions off" }
+}

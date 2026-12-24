@@ -1,0 +1,524 @@
+/// The one place that every change of a document goes through, for restrictions that its author set.
+///
+/// A change is made, and then the document is compared with what it was. When anything is different that the author didn't leave
+/// open, all of the change is taken back. So a new operation can't slip past: what isn't known to be allowed is refused.
+namespace doc_edit
+
+/// Whether changes keep to the restrictions that the author of a document set.
+@derive(Copy, Eq, Show)
+pub enum Restraint {
+    Respect,
+    /// Restrictions don't count. This is for the user to decide, and nothing else turns it on.
+    Override,
+}
+
+/// The document before a change that is being made.
+struct Baseline {
+    docx: doc_files.DocxVersion,
+    trees: Vec<(u64, office_files.XmlVersion)>,
+}
+
+/// What restricts changes now, or nothing.
+fn Editor.rules(e: Editor) -> Option<Rules> {
+    if e.options.restrictions == .Override { return .None }
+    let p: view doc_files.Protection = e.docx.formats.settings.protection
+    if !p.is_restricting() && !e.has_locks && !p.locks_theme { return .None }
+    .Some(Rules { kind: p.enforced(), styles_only: p.enforces_formatting(), author: e.options.author.clone() })
+}
+
+/// Whether something restricts what can be changed, and isn't overridden.
+pub fn Editor.is_restricted(e: Editor) -> bool { e.rules().is_some() }
+
+/// Turns the restrictions off for this document while it is open, or on again. They stay in the file.
+pub fn Editor.set_restraint(mut e: Editor, to: Restraint) {
+    e.options.restrictions = to
+    if e.must_track() { e.track = true }
+}
+
+/// Whether the author wants every change to be tracked.
+pub fn Editor.must_track(e: Editor) -> bool {
+    e.options.restrictions == .Respect && e.docx.formats.settings.protection.enforced() == .Some(.TrackedChanges)
+}
+
+/// Says whether changes are tracked. The author can want that all of them are.
+pub fn Editor.set_tracking(mut e: Editor, on: bool) fails { Error } {
+    if !on && e.must_track() { fail e.refusal("Tracking of changes can't be turned off in this document.") }
+    e.track = on
+}
+
+/// Goes to another state of the document, as undo and redo do. It is allowed when the change from the older state to the newer
+/// one is, so that everything can be undone that could be done. False, with nothing changed, for a version that is gone.
+pub fn Editor.go_to(mut e: Editor, version: EditorVersion, is_undo: bool) -> bool fails { Error } {
+    let now = e.version()
+    let here = e.docx.formats.settings.protection.clone()
+    if !e.restore(version) { return false }
+    if e.options.restrictions == .Override { return true }
+    if e.docx.formats.settings.protection != here {
+        // The restrictions themselves were set or taken off in between.
+        if !here.is_restricting() || here.password is .None { return true }
+        let _ = e.restore(now)
+        fail Error { message: "This would change the restrictions of the document, which have a password. Take them off with the password first.", kind: .WrongPassword }
+    }
+    if e.rules() is .None { return true }
+    if is_undo {
+        e.note_baseline()
+        let _ = e.restore(now)
+    } else {
+        let _ = e.restore(now)
+        e.note_baseline()
+        let _ = e.restore(version)
+    }
+    let is_allowed = try e.judge()
+    e.baseline = .None
+    if is_allowed is .Ok(_) { let _ = e.restore(version) } else { let _ = e.restore(now) }
+    is_allowed?
+    true
+}
+
+/// Begins something that is allowed or refused as a whole. False when that has begun already. [[Editor.end_change]] has to follow.
+pub fn Editor.begin_change(mut e: Editor) -> bool {
+    if e.baseline.is_some() || e.rules().is_none() { return false }
+    e.note_baseline()
+    true
+}
+
+fn Editor.note_baseline(mut e: Editor) {
+    let trees: Vec<(u64, office_files.XmlVersion)> = []
+    for tree in e.docx.trees() { trees.push((tree, e.docx.package.trees[tree].version())) }
+    e.baseline = .Some(Baseline { docx: e.docx.version(), trees })
+}
+
+/// Fails with [[ErrorKind.Restricted]] when anything changed that is restricted. The caller takes the change back then.
+pub fn Editor.end_change(mut e: Editor) fails { Error } {
+    let done = try {
+        if e.baseline.is_some() { e.check_tracking()? }
+        e.judge()?
+    }
+    e.baseline = .None
+    done?
+}
+
+/// Forgets about a change that failed.
+pub fn Editor.drop_change(mut e: Editor) { e.baseline = .None }
+
+/// A change that is refused as a whole when any part of it is restricted. What is in another one is looked at with that one.
+struct Guarded { before: Option<EditorVersion> }
+
+fn Editor.enter_guard(mut e: Editor) -> Guarded fails { Error } {
+    if e.baseline.is_some() || e.rules().is_none() { return Guarded { before: .None } }
+    e.check_tracking()?
+    let before = e.version()
+    let _ = e.begin_change()
+    Guarded { before: .Some(before) }
+}
+
+/// Gives what came out of the change, or takes it back.
+fn Editor.leave_guard<T>(mut e: Editor, guarded: Guarded, move done: Result<T, Error>) -> T fails { Error } {
+    if guarded.before is .Some(before) {
+        let is_allowed: Result<(), Error> = if done is .Ok(_) { try e.judge() } else { .Ok(()) }
+        e.baseline = .None
+        if done is .Err(_) || is_allowed is .Err(_) { let _ = e.restore(before) }
+        is_allowed?
+    }
+    let out = done?
+    out
+}
+
+/// What the author allows, for errors.
+priv fn allowed_text(p: doc_files.Protection) -> str {
+    let out = match p.enforced() {
+        .None => ""
+        .Some(.ReadOnly) => "The author made this document read-only. Only places that are open for everyone can be changed."
+        .Some(.Comments) => "The author only allows comments, and changes in places that are open for everyone."
+        .Some(.TrackedChanges) => "The author only allows tracked changes, and nobody can accept or reject them."
+        .Some(.Forms) => "The author only allows to fill in form fields and content controls, and to change sections that aren't protected."
+    }
+    if p.enforces_formatting() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("The author only allows styles that aren't locked, and no other formatting.")
+    }
+    out
+}
+
+/// The error for something that the author doesn't allow. `why` is a sentence.
+pub fn Editor.refusal(e: Editor, why: str) -> Error {
+    let allowed = allowed_text(e.docx.formats.settings.protection)
+    let out = "$why Nothing was changed."
+    if !allowed.is_empty() { out.push(" $allowed") }
+    out.push(" The restrictions can be overridden, but only when the user says so: ask them first.")
+    Error { message: out, kind: .Restricted }
+}
+
+/// Fails when changes have to be tracked and aren't.
+priv fn Editor.check_tracking(e: Editor) fails { Error } {
+    if e.must_track() && !e.track { fail e.refusal("Tracking of changes can't be turned off in this document.") }
+}
+
+/// Compares the document with what it was before a change.
+fn Editor.judge(mut e: Editor) fails { Error } {
+    let .Some(rules) = e.rules() else { return }
+    let .Some(before) = std.mem.replace(mut e.baseline, .None) else { return }
+    let done = try e.compare(before, rules)
+    e.baseline = .Some(before)
+    done?
+}
+
+priv fn Editor.compare(mut e: Editor, before: Baseline, rules: Rules) fails { Error } {
+    let .Some(names) = e.docx.changed_since(before.docx) else { fail e.refusal("Nobody can tell anymore what this would change.") }
+    if names.is_empty() { return }
+    let has_links = false
+    let unknown: Vec<str> = []
+    for name in names {
+        if name.ends_with(".rels") { has_links = true } else if name != office_files.CONTENT_TYPES && e.docx.tree_of(name) is .None { unknown.push(name.clone()) }
+    }
+    if rules.kind.is_some() && (has_links || !unknown.is_empty()) { e.check_parts(before, names, unknown)? }
+    let has_comments = false
+    for (tree, version) in before.trees {
+        if e.xml(tree).is_at(version) { continue }
+        if e.part_kind(tree) == .Comments { has_comments = true }
+        if e.docx.tree_of(e.docx.part_of(tree)) != .Some(tree) { fail e.refusal("A part of the document would be lost.") }
+        e.check_tree(tree, version, rules)?
+    }
+    if has_comments && (rules.kind == .Some(.ReadOnly) || rules.kind == .Some(.Forms)) { e.check_comments(before, rules)? }
+}
+
+/// Parts without text can only be added, and so can links to parts.
+priv fn Editor.check_parts(mut e: Editor, before: Baseline, names: Vec<str>, unknown: Vec<str>) fails { Error } {
+    let owners: Vec<str> = []
+    for name in names { if owner_of(name) is .Some(owner) { owners.push(owner) } }
+    let now = e.links_of(owners)
+    let after = e.docx.version()
+    if !e.docx.restore(before.docx) { fail e.refusal("Nobody can tell anymore what this would change.") }
+    let old = e.links_of(owners)
+    let is_known = false
+    for name in unknown { if e.docx.package.has(name) { is_known = true } }
+    let _ = e.docx.restore(after)
+    if is_known { fail e.refusal("This changes a part of the document that is restricted.") }
+    for link in old.to_vec_cloned() { if !now.contains(link) { fail e.refusal("This changes what the document consists of.") } }
+}
+
+/// The part that a list of relations is for. The one of the package is for a part without a name.
+priv fn owner_of(name: str) -> Option<str> {
+    if !name.ends_with(".rels") { return .None }
+    let at = name.find("_rels/") catch { NotFound { .. } => return .None }
+    .Some("${name[..at]}${name[at + 6..name.len() - 5]}")
+}
+
+priv fn Editor.links_of(e: Editor, owners: Vec<str>) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for owner in owners {
+        let links = e.docx.package.relations(owner) catch { office_files.Error { .. } => [] }
+        for r in links { let _ = out.insert("$owner ${r.id} ${r.kind} ${r.target}") }
+    }
+    out
+}
+
+/// How a part belongs to a document.
+@derive(Copy, Eq)
+priv enum PartKind { Text, Notes, Comments, Additions, Fixed, Theme }
+
+priv fn Editor.part_kind(e: Editor, tree: u64) -> PartKind {
+    if tree == e.docx.main { return .Text }
+    for (kind, what) in [
+        ("footnotes", PartKind.Notes), ("endnotes", PartKind.Notes), ("comments", PartKind.Comments), ("commentsExtended", PartKind.Comments),
+        ("styles", PartKind.Additions), ("numbering", PartKind.Additions), ("settings", PartKind.Fixed), ("theme", PartKind.Theme),
+    ] { if e.docx.related(kind) == .Some(tree) { return what } }
+    let tag = e.xml(tree).tag(e.xml(tree).root())
+    if tag == "hdr" || tag == "ftr" { .Text } else { .Fixed }
+}
+
+priv fn Editor.check_tree(mut e: Editor, tree: u64, version: office_files.XmlVersion, rules: Rules) fails { Error } {
+    let is_free = rules.kind is .None
+    match e.part_kind(tree) {
+        .Text | .Notes => e.check_text(tree, version, rules)?
+        // These are looked at together.
+        .Comments => {}
+        .Additions => if !is_free || rules.styles_only { e.check_additions(tree, version, rules)? }
+        .Fixed => if !is_free { fail e.refusal("This changes the settings of the document.") }
+        .Theme => if !is_free || e.docx.formats.settings.protection.locks_theme { fail e.refusal("This changes the theme, which is locked.") }
+    }
+}
+
+/// The blocks that an edit changed: the first and the last, before and after it.
+priv struct Window {
+    old: Option<(office_files.NodeId, office_files.NodeId)>,
+    new: Option<(office_files.NodeId, office_files.NodeId)>,
+    /// The blocks after these.
+    old_next: Option<office_files.NodeId>,
+    new_next: Option<office_files.NodeId>,
+    /// Blocks that weren't there before.
+    added: std.BTreeSet<u64>,
+}
+
+/// The element that the blocks of a part are in.
+priv fn home_of(x: office_files.Xml) -> office_files.NodeId { x.child(x.root(), "body") ?? x.root() }
+
+/// The children of `home` that have changes in them.
+priv fn touched(x: office_files.Xml, home: office_files.NodeId, changed: Vec<office_files.NodeId>) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for node in changed {
+        let at = node
+        while seen.insert(at.index()) {
+            let .Some(above) = x.parent(at) else { break }
+            if above == home {
+                let _ = out.insert(at.index())
+                break
+            }
+            at = above
+        }
+    }
+    out
+}
+
+/// Goes back to a version of a part and calls `look`, and then to the present state again.
+priv fn at_version<T>(mut x: office_files.Xml, version: office_files.XmlVersion, look: office_files.Xml -> T) -> Option<T> {
+    let now = x.version()
+    if !x.restore(version) { return .None }
+    let out = look(x)
+    let _ = x.restore(now)
+    .Some(out)
+}
+
+priv struct TopBlocks { children: Vec<office_files.NodeId>, touched: std.BTreeSet<u64> }
+
+priv fn top_blocks(x: office_files.Xml, other: office_files.XmlVersion) -> TopBlocks {
+    let home = home_of(x)
+    TopBlocks { children: x.elements(home), touched: touched(x, home, x.differences(other) ?? []) }
+}
+
+priv fn Editor.window(mut e: Editor, tree: u64, version: office_files.XmlVersion) -> Window fails { Error } {
+    let now = e.docx.package.trees[tree].version()
+    let new = top_blocks(e.xml(tree), version)
+    let .Some(old) = at_version(mut e.docx.package.trees[tree], version) { x => top_blocks(x, now) } else { fail e.refusal("Nobody can tell anymore what this would change.") }
+    let start: u64 = 0
+    let old_end = old.children.len()
+    let new_end = new.children.len()
+    while start < old_end && start < new_end && is_same_block(old, start, new, start) { start += 1 }
+    while old_end > start && new_end > start && is_same_block(old, old_end - 1, new, new_end - 1) {
+        old_end -= 1
+        new_end -= 1
+    }
+    let known: std.BTreeSet<u64> = std.BTreeSet.new()
+    for node in old.children { let _ = known.insert(node.index()) }
+    let added: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in start..new_end { if !known.contains(new.children[i].index()) { let _ = added.insert(new.children[i].index()) } }
+    Window {
+        added, old_next: old.children.get_cloned(old_end), new_next: new.children.get_cloned(new_end),
+        old: if start < old_end { .Some((old.children[start], old.children[old_end - 1])) } else { .None },
+        new: if start < new_end { .Some((new.children[start], new.children[new_end - 1])) } else { .None },
+    }
+}
+
+priv fn is_same_block(old: TopBlocks, i: u64, new: TopBlocks, k: u64) -> bool {
+    old.children[i] == new.children[k] && !old.touched.contains(old.children[i].index()) && !new.touched.contains(new.children[k].index())
+}
+
+/// A control with a lock, and what is in it.
+priv struct Locked { props: str, lock: doc_files.ControlLock, things: Vec<Thing> }
+
+/// What of a window matters for the comparison.
+priv struct Sight {
+    things: Vec<Thing>,
+    choices: Vec<Choice>,
+    locked: Vec<Locked>,
+    looks: Looks,
+    /// The ends of the open places that go on after the window.
+    tail: Vec<u64>,
+}
+
+/// What to look for in a window.
+priv struct Focus { rules: Rules, has_locks: bool, skipped: std.BTreeSet<u64>, next: Option<office_files.NodeId> }
+
+priv fn read_window(x: office_files.Xml, blocks: Option<(office_files.NodeId, office_files.NodeId)>, what: Focus, mut names: Names) -> Sight {
+    let rules: view Rules = what.rules
+    let out = Sight { things: [], choices: [], locked: [], looks: Looks.new(), tail: [] }
+    let home = home_of(x)
+    let .Some((first, last)) = blocks else {
+        if rules.kind.is_some() && what.next is .Some(_) { out.tail = Stream.new(rules, .ByRules, Regions.find(x, home, what.next, rules)).open_ends() }
+        return out
+    }
+    if rules.kind.is_some() {
+        let s = Stream.new(rules, .ByRules, Regions.find(x, home, .Some(first), rules))
+        s.skipped = what.skipped.clone()
+        s.read(x, first, last, mut names)
+        out.tail = s.open_ends()
+        let Stream { things, choices, .. } = move s
+        out.things = things
+        out.choices = choices
+    }
+    let tops: Vec<office_files.NodeId> = []
+    let next: Option<office_files.NodeId> = .Some(first)
+    while next is .Some(block) {
+        tops.push(block)
+        if what.has_locks { read_locked(x, block, rules, mut names, mut out.locked) }
+        next = if block == last { .None } else { x.next_element(block) }
+    }
+    if rules.styles_only { for block in tops { out.looks.read(x, block) } }
+    out
+}
+
+priv fn read_locked(x: office_files.Xml, block: office_files.NodeId, rules: Rules, mut names: Names, mut out: Vec<Locked>) {
+    let at: Option<office_files.NodeId> = .Some(block)
+    while at is .Some(node) {
+        at = if x.is(node, "mc:Fallback") { x.next_after(block, node) } else { x.next_inside(block, node) }
+        if !x.is(node, "sdt") { continue }
+        let lock = doc_files.lock_of(x, node)
+        if !lock.is_locked() { continue }
+        let things: Vec<Thing> = []
+        if lock.keeps_content || lock.is_group { if x.child(node, "sdtContent") is .Some(content) { if x.first_element(content) is .Some(first) {
+            let last = first
+            for child in x.elements(content) { last = child }
+            let s = Stream.new(rules, if lock.keeps_content { .Nothing } else { .Controls }, Regions.find(x, node, .None, rules))
+            s.read(x, first, last, mut names)
+            let Stream { things: found, .. } = move s
+            things = found
+        } } }
+        out.push(Locked { props: control_props(x, node), lock, things })
+    }
+}
+
+/// Whether two lists of things are the same.
+priv fn is_same(old: Vec<Thing>, new: Vec<Thing>) -> bool {
+    if old.len() != new.len() { return false }
+    for i in 0..old.len() { if old[i] != new[i] { return false } }
+    true
+}
+
+priv fn Editor.check_text(mut e: Editor, tree: u64, version: office_files.XmlVersion, rules: Rules) fails { Error } {
+    let window = e.window(tree, version)?
+    let names = Names.new()
+    let what = Focus { rules: rules.clone(), has_locks: e.has_locks, skipped: std.BTreeSet.new(), next: window.old_next }
+    let found = at_version(mut e.docx.package.trees[tree], version) { x => read_window(x, window.old, what, mut names) }
+    let .Some(old) = move found else { fail e.refusal("Nobody can tell anymore what this would change.") }
+    what.next = window.new_next
+    // A note that is new belongs to text that is looked at for itself.
+    if e.part_kind(tree) == .Notes { what.skipped = window.added.clone() }
+    let new = read_window(e.xml(tree), window.new, what, mut names)
+    // An exception that would end elsewhere opens or closes what comes after the change.
+    if old.tail != new.tail || !is_same(old.things, new.things) {
+        fail e.refusal(match rules.kind {
+            .Some(.TrackedChanges) => "This change can't be tracked, or it takes away a tracked change of somebody else."
+            _ => "This changes a place that is restricted."
+        })
+    }
+    for choice in new.choices {
+        let was_there = false
+        for other in old.choices { if other.control == choice.control && other.text == choice.text { was_there = true } }
+        if !choice.is_listed && !was_there { fail e.refusal("\"${choice.text}\" is not one of the choices of this content control.") }
+    }
+    e.check_locked(old.locked, new.locked)?
+    if rules.styles_only { e.check_looks(tree, version, old.looks, new.looks)? }
+}
+
+/// A locked control that can't be deleted is still there, and what is in one that can't be changed is the same.
+priv fn Editor.check_locked(e: Editor, old: Vec<Locked>, new: Vec<Locked>) fails { Error } {
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    for control in old {
+        let is_there = false
+        let is_kept = for i in 0..new.len() {
+            if new[i].props != control.props || used.contains(i) { continue }
+            is_there = true
+            if !(control.lock.keeps_content || control.lock.is_group) || is_same(control.things, new[i].things) {
+                let _ = used.insert(i)
+                break true
+            }
+        } else { false }
+        if is_there && !is_kept { fail e.refusal("The author locked what is in this content control.") }
+        if !is_there && control.lock.keeps_control { fail e.refusal("The author locked this content control, so it can't be deleted.") }
+    }
+}
+
+/// Nothing that was there is different. New things, such as a style that new text needs, can be added.
+priv fn Editor.check_additions(mut e: Editor, tree: u64, version: office_files.XmlVersion, rules: Rules) fails { Error } {
+    let now = e.docx.package.trees[tree].version()
+    let new = top_blocks(e.xml(tree), version)
+    let .Some(old) = at_version(mut e.docx.package.trees[tree], version) { x => top_blocks(x, now) } else { fail e.refusal("Nobody can tell anymore what this would change.") }
+    let is_style = e.docx.related("styles") == .Some(tree)
+    let what = if is_style { "This changes the styles of the document." } else { "This changes the lists of the document." }
+    let i: u64 = 0
+    for k in 0..new.children.len() {
+        let node = new.children[k]
+        if i < old.children.len() && old.children[i] == node {
+            if new.touched.contains(node.index()) || old.touched.contains(node.index()) { fail e.refusal(what) }
+            i += 1
+        } else if rules.styles_only && is_style {
+            let name = e.xml(tree).val(node, "name") ?? ""
+            if is_latent_locked(e.xml(tree), name) { fail e.refusal("The style \"$name\" is locked by the author.") }
+        }
+    }
+    if i < old.children.len() { fail e.refusal(what) }
+}
+
+/// Comments can only be changed where the text can be. New ones are looked at with the text that they are on.
+priv fn Editor.check_comments(mut e: Editor, before: Baseline, rules: Rules) fails { Error } {
+    let new = e.comment_states()
+    let after = e.docx.version()
+    if !e.docx.restore(before.docx) { fail e.refusal("Nobody can tell anymore what this would change.") }
+    let old = e.comment_states()
+    let changed: Vec<str> = []
+    for (id, state) in old.entries_cloned() { if new.get_cloned(id) != .Some(state.clone()) { changed.push(id.clone()) } }
+    let open: std.BTreeSet<str> = if changed.is_empty() { std.BTreeSet.new() } else { e.open_comments(rules) }
+    let _ = e.docx.restore(after)
+    for id in changed { if !open.contains(id) { fail e.refusal("This changes a comment on a place that is restricted.") } }
+}
+
+/// What each comment says, whether it is done, and what it answers.
+priv fn Editor.comment_states(e: Editor) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let .Some(tree) = e.docx.related("comments") else { return out }
+    let x = e.xml(tree)
+    let entries: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if e.docx.related("commentsExtended") is .Some(extended) {
+        let y = e.xml(extended)
+        for node in y.elements(y.root()) {
+            entries.insert(std.text.ascii_upper_str(y.attr(node, "paraId") ?? ""), "${if y.flag(node, "done") == .Some(true) { "done" } else { "" }} ${y.attr(node, "paraIdParent") ?? ""}")
+        }
+    }
+    for node in x.elements(x.root()) {
+        let text = "${x.attr(node, "author") ?? ""}\n${x.attr(node, "date") ?? ""}\n"
+        let at = x.next_inside(node, node)
+        while at is .Some(inner) {
+            if x.is(inner, "p") { text.push("\n") }
+            if x.is(inner, "r") {
+                text.push(x.outer(inner))
+                at = x.next_after(node, inner)
+            } else { at = x.next_inside(node, inner) }
+        }
+        let key = if last_para(x, node) is .Some(last) { std.text.ascii_upper_str(x.attr(last, "paraId") ?? "") } else { "" }
+        text.push("\n${entries.get_cloned(key) ?? " "}")
+        let id = x.attr(node, "id") ?? ""
+        // A damaged file can have an id twice.
+        if out.get_cloned(id) is .Some(other) { text.push(other) }
+        out.insert(id, text)
+    }
+    out
+}
+
+/// The comments whose mark is in an open place.
+priv fn Editor.open_comments(e: Editor, rules: Rules) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let x = e.xml(e.docx.main)
+    let home = home_of(x)
+    let .Some(first) = x.first_element(home) else { return out }
+    let .Some(last) = last_element(x, home) else { return out }
+    let s = Stream.new(rules, .ByRules, Regions.find(x, home, .Some(first), rules))
+    let names = Names.new()
+    s.read(x, first, last, mut names)
+    let restricted: std.BTreeSet<str> = std.BTreeSet.new()
+    for thing in s.things { if thing.kind == .Comment { let _ = restricted.insert(thing.text.clone()) } }
+    for node in x.find_all(home, "commentReference") {
+        let id = x.attr(node, "id") ?? ""
+        if !restricted.contains("commentReference $id") { let _ = out.insert(id) }
+    }
+    out
+}
+
+priv fn last_element(x: office_files.Xml, home: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.last_child(home)
+    while at is .Some(node) {
+        if x.is_element(node) { return at }
+        at = x.previous(node)
+    }
+    .None
+}

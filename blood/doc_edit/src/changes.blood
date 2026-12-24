@@ -384,6 +384,13 @@ priv fn settle_look(mut x: office_files.Xml, node: office_files.NodeId, verdict:
     for child in x.elements(old) { if first is .Some(f) { x.insert_before(f, child) } else { x.append(props, child) } }
 }
 
+/// Whether all runs of a paragraph are marks of comments.
+priv fn has_only_comments(x: office_files.Xml, para: office_files.NodeId) -> bool {
+    if x.find_all(para, "m:oMath").len() > 0 { return false }
+    for run in x.find_all(para, "r") { if !run_is_empty(x, run) && x.child(run, "commentReference") is .None { return false } }
+    true
+}
+
 /// Takes away the end of a paragraph, and a section break in it, so that it runs into the next paragraph.
 priv fn Editor.remove_mark(mut e: Editor, at: doc_files.At, verdict: Verdict) fails { Error } {
     if is_bare(e.xml(at.tree), at.node) {
@@ -392,7 +399,8 @@ priv fn Editor.remove_mark(mut e: Editor, at: doc_files.At, verdict: Verdict) fa
     }
     let has_text = !e.para(at).text.is_empty()
     let is_old = has_original(e.xml(at.tree), at.node)
-    let keeps = has_text || (verdict == .Reject && is_old)
+    // A comment on an empty paragraph isn't a reason to keep the settings of that paragraph.
+    let keeps = has_text || (verdict == .Reject && is_old && !has_only_comments(e.xml(at.tree), at.node))
     let .Some(next) = e.next_paragraph(at) else {
         // A table or nothing after it leaves the paragraph as it is, unless all of it was part of the change.
         if has_text || is_old { e.drop_section(at)? } else { e.remove_bare(at)? }

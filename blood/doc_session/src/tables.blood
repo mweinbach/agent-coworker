@@ -120,7 +120,7 @@ priv fn Session.spot_in(s: Session, table: doc_files.At, at: CellSpot) -> Option
 priv fn Session.change_table(mut s: Session, id: str, op: doc_edit.Op, cell: Option<CellSpot>, beside: Spot) fails { Error } {
     s.change(.None) { t =>
         // A table has its name from its first cell, so it is found by its element afterwards.
-        let place = t.doc.editor.find(id) catch { doc_edit.Error { message } => fail Error { message } }
+        let place = t.doc.editor.find(id) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         let _ = t.run(op)?
         t.focus = beside.clone()
         if cell is .Some(c) {
@@ -173,7 +173,7 @@ priv fn Session.insert_block(mut s: Session, block: doc_edit.BlockSpec) -> bool 
         if is_before { op.before = .Some(t.focus.block.clone()) } else { op.after = .Some(t.focus.block.clone()) }
         let new = t.run(.Insert(op))?
         if new.is_empty() { fail error("Nothing was added.") }
-        let place = t.doc.editor.find(new[0]) catch { doc_edit.Error { message } => fail Error { message } }
+        let place = t.doc.editor.find(new[0]) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         t.focus = Spot { block: t.first_paragraph(place)?, offset: 0 }
         t.anchor = t.focus.clone()
     }?

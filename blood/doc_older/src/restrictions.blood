@@ -1,0 +1,117 @@
+/// What the author of a .doc file restricted. The rest of the package doesn't look at this. Rust doesn't read any of it.
+namespace doc_older
+
+/// The words that go with a document, one of which is the password for changing the file.
+priv const ASSOCIATED: u64 = 32
+priv const WRITE_PASSWORD: u64 = 17
+/// The places in the text that some people may change.
+priv const EXCEPTIONS: u64 = 142
+/// What stands in the settings since Word 2003.
+priv const SETTINGS_OF_2003: u64 = 594
+/// Whether a section isn't protected as a form, in the newer and in the older form.
+priv const IS_OPEN: u64 = 0x3006
+priv const WAS_OPEN: u64 = 139
+
+/// The restrictions of a document, and what of them can't come along.
+pub struct Restricted {
+    pub protection: doc_files.Protection
+    /// Sentences for people.
+    pub notes: Vec<str>
+}
+
+/// Reads the restrictions of a file for [[doc_files.wml.Parts]]. Without any, there is nothing in it.
+pub fn restrictions(bytes: [u8]) -> Restricted fails { doc_files.Error } {
+    let file = open_file(bytes)?
+    let data = file.table(SETTINGS)
+    let p = doc_files.Protection { edit: edit_kind(data) }
+    let newer = u16_at(data, SETTINGS_OF_2003) ?? 0
+    p.limits_formatting = newer & 0x22 == 0x22
+    p.is_enforced = p.edit.is_some() || p.limits_formatting
+    p.locks_theme = newer & 0x800 != 0
+    p.locks_quick_styles = newer & 0x1000 != 0
+    p.is_read_only_recommended = (u16_at(file.main, 0x0a) ?? 0) & 0x0400 != 0
+    let key = u32_at(data, 78) ?? 0
+    if p.is_enforced && key != 0 { p.password = .Some(doc_files.Password.of_key(key.to_u32(), data)) }
+    if p.edit == .Some(.Forms) { p.open_sections = open_sections(file) }
+    p.write_password = write_password(file)
+    let notes: Vec<str> = []
+    if p.is_enforced && !file.table(EXCEPTIONS).is_empty() {
+        notes.push("Places that the author left open for changes are restricted too, because they can't be taken over.")
+    }
+    if p.limits_formatting { notes.push("Which styles the author doesn't allow can't be taken over. Only other formatting is restricted.") }
+    Restricted { protection: p, notes }
+}
+
+/// What is allowed. Newer versions say it in a second place, and keep the first for the older ones.
+priv fn edit_kind(data: [u8]) -> Option<doc_files.EditKind> {
+    let enforced = u8_at(data, SETTINGS_OF_2003 + 4) ?? 0
+    if enforced & 8 != 0 {
+        match enforced >> 4 & 7 {
+            0 => return .Some(.TrackedChanges)
+            1 => return .Some(.Comments)
+            2 => return .Some(.Forms)
+            3 => return .Some(.ReadOnly)
+            _ => {}
+        }
+    }
+    let newer = u8_at(data, SETTINGS_OF_2003) ?? 0
+    let comments = u8_at(data, 6) ?? 0
+    let others = u8_at(data, 7) ?? 0
+    if others & 2 != 0 { return .Some(.Forms) }
+    if others & 0x40 != 0 { return .Some(.TrackedChanges) }
+    // It can also be there only for versions that don't know restricted styles.
+    if comments & 0x10 == 0 || newer & 0x40 != 0 { return .None }
+    .Some(if newer & 1 != 0 { .ReadOnly } else { .Comments })
+}
+
+/// The sections that can be changed freely in a protected form, by the same places as in [[read_sections]].
+priv fn open_sections(file: File) -> Vec<u64> {
+    let data = file.table(SECTIONS)
+    let list = stretches(data, 12)
+    let out: Vec<u64> = []
+    let end: u64 = 0
+    let index: u64 = 0
+    for i in 0..std.num.min(list.count, MAX_SECTIONS) {
+        let range = list.range(data, i)
+        if range.end <= end { continue }
+        end = range.end
+        let place = u32_at(list.about(data, i), 2) ?? 0xffffffff
+        if place != 0xffffffff {
+            let changes = part(file.main, place + 2, u16_at(file.main, place) ?? 0)
+            if if file.is_old { was_open(changes) } else { is_open(changes) } { out.push(index) }
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn is_open(changes: [u8]) -> bool {
+    let out = false
+    let at: u64 = 0
+    while next_change(changes, mut at) is .Some(change) { if change.code == IS_OPEN { out = change.is_on(changes) } }
+    out
+}
+
+priv fn was_open(changes: [u8]) -> bool {
+    let out = false
+    let at: u64 = 0
+    while u8_at(changes, at) is .Some(code) {
+        at += 1
+        if code == WAS_OPEN { out = (u8_at(changes, at) ?? 0) != 0 }
+        at += match old_size(code) {
+            .Fixed(size) => size
+            .Short => 1 + (u8_at(changes, at) ?? 0)
+            .Long => 1 + std.num.max(u16_at(changes, at) ?? 1, 1)
+        }
+    }
+    out
+}
+
+/// The password for changing the file. It is there as it was typed, and becomes a hash.
+priv fn write_password(file: File) -> Option<doc_files.Password> {
+    if (u16_at(file.main, 0x0a) ?? 0) & 0x0800 == 0 { return .None }
+    let words = listed_texts(file.table(ASSOCIATED), file.is_old)
+    if words.len() <= WRITE_PASSWORD { return .None }
+    let made = try doc_files.Password.new(words[WRITE_PASSWORD].text, file.table(SETTINGS))
+    if made is .Ok(password) { .Some(password) } else { .None }
+}

@@ -20,12 +20,35 @@ pub fn apply(bytes: [u8], ops: Vec<Op>, move options: EditOptions) -> Edited fai
 /// Runs operations on a file, with the pages of paragraphs for tables of contents. See [[Editor.finish_with]].
 pub fn apply_with(bytes: [u8], ops: Vec<Op>, move options: EditOptions, pages: doc_files.Docx -> std.BTreeMap<str, str>) -> Edited fails { Error } {
     let editor = Editor.new(open_file(bytes)?, options)
+    editor.settle_signature()?
     let outcomes: Vec<Outcome> = []
+    // Whether the restrictions are those that the caller set, or was let through to.
+    let is_own = false
     for i in 0..ops.len() {
-        outcomes.push(editor.run(ops[i]) catch { Error { message } => fail error("operations[$i]: $message Nothing was changed.") })
+        let is_about_limits = ops[i] is .StopRestricting(_) || ops[i] is .RestrictEditing(_)
+        if is_about_limits && !is_own { editor.check_lifting() catch { Error { message, kind } => fail Error { message: "operations[$i]: $message", kind } } }
+        outcomes.push(editor.run(ops[i]) catch { Error { message, kind } => fail Error { message: "operations[$i]: $message${if kind == .Restricted { "" } else { " Nothing was changed." }}", kind } })
+        if is_about_limits { is_own = true }
     }
     editor.finish_with(pages)?
     editor.close_file(outcomes)?
+}
+
+/// Fails when a list of operations would lift what the author restricted, and no password asks for a decision of the user. Word lets
+/// anybody do that, as somebody sits in front of it. A list can come from an agent, which would get around the override that way.
+priv fn Editor.check_lifting(e: Editor) fails { Error } {
+    let p: view doc_files.Protection = e.docx.formats.settings.protection
+    if e.options.restrictions == .Respect && p.is_restricting() && p.password is .None { fail e.refusal("This would lift what the author restricted.") }
+}
+
+/// Fails for a signed document that the signature should stay in, before anything is done.
+priv fn Editor.settle_signature(mut e: Editor) fails { Error } {
+    if e.options.removes_signature {
+        let is_gone = e.docx.remove_signature() catch { doc_files.Error { message } => fail Error { message } }
+        if is_gone { let _ = e.notes.insert("The digital signature was left out, because the document was changed.") }
+        return
+    }
+    e.docx.check_unsigned() catch { doc_files.Error { message } => fail Error { message, kind: .Signed } }
 }
 
 /// Writes the file, and reads it again: what can't be read back must not replace a good file.

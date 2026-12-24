@@ -5,6 +5,8 @@
 /// - [[Block]] is a [[Para]] or a [[Table]] as people see it, and [[Piece]] a part of a paragraph from one place in the file.
 /// - [[Formats]] has the styles, lists, theme and settings, and says how something looks in the end.
 /// - [[Look]] is a set of styles for a new document.
+/// - [[Docx.restrictions]] says what the author of a document allows, for people and for programs, and [[Password]] checks and makes
+///   the passwords for it. This package only reads it: `doc_edit` keeps to it.
 /// - `doc_files.wml` writes a new document from plain structures: [[wml.Story]] takes the text, and [[wml.Parts.build]] makes the file.
 ///
 /// Different from Rust on purpose:
@@ -29,6 +31,7 @@
 ///   deeper than 64 are left out, and [[MAX_BODY]] is for every part. [[wml.StyleIds]] takes the same time for each name.
 /// - It writes no values that Word doesn't open a file with: sizes and spaces of frames below zero, days that the month
 ///   doesn't have, more than 63 cells in a row (the last one gets the text of the others), or two styles `TableNormal`.
+/// - Restrictions of the author are read, and [[wml.Parts.protection]] writes them. Rust doesn't know them.
 /// - A style with `w:default="false"` or `"off"` isn't the default one.
 namespace doc_files
 

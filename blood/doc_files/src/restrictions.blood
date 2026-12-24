@@ -1,0 +1,406 @@
+/// Restrictions on editing that the author of a document set, and their passwords.
+///
+/// They guard against mistakes and hide nothing, as the file itself can be read and changed by any program.
+namespace doc_files
+
+/// What readers of a restricted document may do.
+@derive(Copy, Eq, Show)
+pub enum EditKind {
+    /// Nothing, except in places that the author left open.
+    ReadOnly,
+    /// Only comment, and change such places.
+    Comments,
+    /// Anything, but each change is tracked.
+    TrackedChanges,
+    /// Only fill in form fields and content controls, and change sections without this protection.
+    Forms,
+}
+
+/// The name in the file.
+pub fn EditKind.name(k: EditKind) -> str {
+    match k {
+        .ReadOnly => "readOnly"
+        .Comments => "comments"
+        .TrackedChanges => "trackedChanges"
+        .Forms => "forms"
+    }
+}
+
+/// How a password is hashed.
+@derive(Copy, Eq, Show)
+pub enum HashKind { Md5, Sha1, Sha256, Sha384, Sha512, Unknown }
+
+/// What a file keeps of a password.
+@derive(Eq, Show)
+pub struct Password {
+    pub kind: HashKind,
+    pub hash: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub spins: u64,
+}
+
+/// The restrictions of a document as its settings have them.
+@derive(Eq, Show)
+pub struct Protection {
+    /// What is allowed. None for no restriction of this sort.
+    pub edit: Option<EditKind> = .None
+    /// Whether only styles that aren't locked can be used, and no formatting beside them.
+    pub limits_formatting: bool = false
+    /// Without this, the two above say only what Word offers when somebody turns the protection on.
+    pub is_enforced: bool = false
+    /// Takes the protection off.
+    pub password: Option<Password> = .None
+    /// The author would like others to open the file only for reading.
+    pub is_read_only_recommended: bool = false
+    /// The file can only be saved under another name without this one.
+    pub write_password: Option<Password> = .None
+    pub locks_theme: bool = false
+    pub locks_quick_styles: bool = false
+    /// The sections that aren't protected as forms, from 0. Only [[wml.Parts.build]] looks at this.
+    pub open_sections: Vec<u64> = []
+}
+
+/// How often a new password is hashed, as Word does it.
+priv const SPINS: u64 = 100_000
+/// Files may ask for more than this, which would take minutes.
+priv const MAX_SPINS: u64 = 2_000_000
+/// Bytes of salt that a new password has.
+pub const SALT_SIZE: u64 = 16
+/// Word looks at no more characters than this.
+priv const MAX_KEY_CHARS: u64 = 15
+/// Longer ones can't be typed in Word.
+priv const MAX_PASSWORD: u64 = 255
+
+/// What the key of a password starts with, by its length.
+priv const KEY_STARTS: [u16; 15] = [
+    0xe1f0, 0x1d0f, 0xcc9c, 0x84c0, 0x110c, 0x0e10, 0xf1ce, 0x313e, 0x1872, 0xe139, 0xd40f, 0x84f9, 0x280c, 0xa96a, 0x4ec3,
+]
+
+fn next_mask(mask: u16) -> u16 { (mask & 0x7fff) << 1 ^ if mask & 0x8000 != 0 { 0x1021 } else { 0 } }
+
+/// The number that Word 97 to 2003 keep of a password. Newer versions hash this number, and not the password.
+pub fn password_key(text: str) -> u32 {
+    let units = std.utf16.utf8_to_utf16(text)
+    let bytes: Vec<u16> = []
+    for unit in units {
+        if bytes.len() == MAX_KEY_CHARS { break }
+        bytes.push(if unit & 0xff != 0 { unit & 0xff } else { unit >> 8 })
+    }
+    if bytes.is_empty() { return 0 }
+    let count = bytes.len()
+    let high = KEY_STARTS[count - 1]
+    // Every bit of a character has a mask, counted from the last character on.
+    let mask: u16 = 0x1021
+    for i in 0..count {
+        let byte = bytes[count - 1 - i]
+        for bit in 0u16..8 {
+            if bit < 7 && byte >> bit & 1 != 0 { high = high ^ mask }
+            mask = next_mask(mask)
+        }
+    }
+    let low: u16 = 0
+    for i in 0..count { low = turned(low) ^ bytes[count - 1 - i] }
+    low = turned(low) ^ (count & 0xff).to_u16() ^ 0xce4b
+    high.to_u32() << 16 | low.to_u32()
+}
+
+/// Turns 15 bits by one.
+priv fn turned(n: u16) -> u16 { n >> 14 & 1 | (n & 0x3fff) << 1 }
+
+/// The characters that Word hashes for a key.
+priv fn key_bytes(key: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u32..4 {
+        let byte = (key >> i * 8 & 0xff).to_u64()
+        for digit in [byte >> 4, byte & 15] {
+            out.push(std.enc.hex_digit_upper(digit))
+            out.push(0)
+        }
+    }
+    out
+}
+
+/// The characters of a password as they are, which is what the standard says and some programs do.
+priv fn plain_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16(text) {
+        out.push((unit & 0xff).to_u8())
+        out.push((unit >> 8).to_u8())
+    }
+    out
+}
+
+priv fn hash_once(kind: HashKind, first: [u8], second: [u8]) -> Vec<u8> {
+    match kind {
+        .Md5 => {
+            let all = std.bytes.Bytes.new()
+            all.push_bytes(first)
+            all.push_bytes(second)
+            std.crypto.md5(all).to_vec()
+        }
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            h.update(first)
+            h.update(second)
+            h.finish().to_vec()
+        }
+        .Sha256 => {
+            let h = std.crypto.Sha256.new()
+            h.update(first)
+            h.update(second)
+            h.finish().to_vec()
+        }
+        .Sha384 => {
+            let h = std.crypto.Sha384.new()
+            h.update(first)
+            h.update(second)
+            h.finish().to_vec()
+        }
+        .Sha512 => {
+            let h = std.crypto.Sha512.new()
+            h.update(first)
+            h.update(second)
+            h.finish().to_vec()
+        }
+        .Unknown => []
+    }
+}
+
+priv fn round_bytes(round: u64) -> [u8; 4] {
+    [(round & 0xff).to_u8(), (round >> 8 & 0xff).to_u8(), (round >> 16 & 0xff).to_u8(), (round >> 24 & 0xff).to_u8()]
+}
+
+priv fn spin(kind: HashKind, password: [u8], salt: [u8], spins: u64) -> Vec<u8> {
+    let hash = hash_once(kind, salt, password)
+    for round in 0..spins { hash = hash_once(kind, hash, round_bytes(round)) }
+    hash
+}
+
+/// What a file keeps of a new password. The salt comes from `seed`, which should be another one each time, as this has no
+/// random numbers of its own.
+pub fn Password.new(text: str, seed: [u8]) -> Password fails { Error } {
+    if text.is_empty() { fail error("The password is empty.") }
+    if std.text.char_count(text) > MAX_PASSWORD { fail error("A password has at most $MAX_PASSWORD characters.") }
+    Password.of_key(password_key(text), seed)
+}
+
+/// What a file keeps of a password that only its key is known of, as in older files.
+pub fn Password.of_key(key: u32, seed: [u8]) -> Password {
+    let salt = std.crypto.sha256(seed).to_vec().slice(0, SALT_SIZE)
+    Password { kind: .Sha512, hash: spin(.Sha512, key_bytes(key), salt, SPINS), salt, spins: SPINS }
+}
+
+/// Whether a text is this password. It fails when nobody can tell, or when that would take too long.
+pub fn Password.fits(p: Password, text: str) -> bool fails { Error } {
+    if p.kind == .Unknown || p.hash.is_empty() { fail error("The password is kept in a way that cannot be checked here.") }
+    if p.spins > MAX_SPINS { fail error("Checking the password would take too long, because the file asks for ${p.spins} rounds.") }
+    if text.len() > MAX_PASSWORD * 4 { return false }
+    if spin(p.kind, key_bytes(password_key(text)), p.salt, p.spins) == p.hash { return true }
+    spin(p.kind, plain_bytes(text), p.salt, p.spins) == p.hash
+}
+
+priv fn base64_of(x: office_files.Xml, node: office_files.NodeId, name: str) -> Vec<u8> {
+    std.enc.base64_decode_vec((x.attr(node, name) ?? "").trim(), .Standard) catch { std.Malformed { .. } => [] }
+}
+
+/// Reads a password from its attributes, which there are two sets of. None when there is none.
+fn Password.read(x: office_files.Xml, node: office_files.NodeId) -> Option<Password> {
+    if x.has_attr(node, "hashValue") || x.has_attr(node, "algorithmName") {
+        let kind: HashKind = match std.text.ascii_upper_str((x.attr(node, "algorithmName") ?? "").trim()).replace("-", "") {
+            "MD5" => .Md5
+            "SHA1" => .Sha1
+            "SHA256" => .Sha256
+            "SHA384" => .Sha384
+            "SHA512" => .Sha512
+            _ => .Unknown
+        }
+        return .Some(Password { kind, hash: base64_of(x, node, "hashValue"), salt: base64_of(x, node, "saltValue"), spins: spins_of(x, node, "spinCount") })
+    }
+    if !x.has_attr(node, "hash") || (x.attr(node, "hash") ?? "").trim().is_empty() { return .None }
+    let kind: HashKind = match (x.attr(node, "cryptAlgorithmSid") ?? "").trim() {
+        "3" => .Md5
+        "4" => .Sha1
+        "12" => .Sha256
+        "13" => .Sha384
+        "14" => .Sha512
+        _ => .Unknown
+    }
+    .Some(Password { kind, hash: base64_of(x, node, "hash"), salt: base64_of(x, node, "salt"), spins: spins_of(x, node, "cryptSpinCount") })
+}
+
+/// A count that can't be read is one that is too large.
+priv fn spins_of(x: office_files.Xml, node: office_files.NodeId, name: str) -> u64 {
+    let raw = (x.attr(node, name) ?? "0").trim().clone()
+    count_of(raw) ?? std.u64.MAX
+}
+
+/// The attributes that keep a password, as Word writes them.
+priv fn Password.attributes(p: Password) -> str {
+    let (sid, name) = match p.kind {
+        .Md5 => ("3", "MD5")
+        .Sha1 => ("4", "SHA-1")
+        .Sha256 => ("12", "SHA-256")
+        .Sha384 => ("13", "SHA-384")
+        .Sha512 => ("14", "SHA-512")
+        .Unknown => ("", "unknown")
+    }
+    let hash = std.enc.base64_str(p.hash, .Standard)
+    let salt = std.enc.base64_str(p.salt, .Standard)
+    if p.kind == .Unknown { return " w:algorithmName=\"$name\" w:hashValue=\"$hash\"" }
+    let full = if p.kind == .Sha256 || p.kind == .Sha384 || p.kind == .Sha512 { "rsaAES" } else { "rsaFull" }
+    " w:cryptProviderType=\"$full\" w:cryptAlgorithmClass=\"hash\" w:cryptAlgorithmType=\"typeAny\" w:cryptAlgorithmSid=\"$sid\" w:cryptSpinCount=\"${p.spins}\" w:hash=\"$hash\" w:salt=\"$salt\""
+}
+
+/// Reads the restrictions from the part of the settings.
+pub fn Protection.read(x: office_files.Xml) -> Protection {
+    let root = x.root()
+    let out = Protection { locks_theme: switch_of(x, root, "styleLockTheme") ?? false, locks_quick_styles: switch_of(x, root, "styleLockQFSet") ?? false }
+    if x.child(root, "documentProtection") is .Some(node) {
+        out.edit = match (x.attr(node, "edit") ?? "none").trim() {
+            "none" | "" => .None
+            "comments" => .Some(.Comments)
+            "trackedChanges" => .Some(.TrackedChanges)
+            "forms" => .Some(.Forms)
+            // Whatever a newer version means by another word, it wants less than everything to be allowed.
+            _ => .Some(.ReadOnly)
+        }
+        out.limits_formatting = has_on(x, node, "formatting")
+        out.is_enforced = has_on(x, node, "enforcement")
+        out.password = Password.read(x, node)
+    }
+    if x.child(root, "writeProtection") is .Some(node) {
+        out.is_read_only_recommended = has_on(x, node, "recommended")
+        out.write_password = Password.read(x, node)
+    }
+    out
+}
+
+/// What is really allowed: none when anything is.
+pub fn Protection.enforced(p: Protection) -> Option<EditKind> { if p.is_enforced { p.edit } else { .None } }
+
+/// Whether only styles can be used that aren't locked.
+pub fn Protection.enforces_formatting(p: Protection) -> bool { p.is_enforced && p.limits_formatting }
+
+/// Whether editing is restricted at all.
+pub fn Protection.is_restricting(p: Protection) -> bool { p.is_enforced && (p.edit.is_some() || p.limits_formatting) }
+
+/// The `w:documentProtection` for the settings, or nothing.
+pub fn Protection.xml(p: Protection) -> str {
+    if p.edit is .None && !p.limits_formatting && !p.is_enforced && p.password is .None { return "" }
+    let out = "<w:documentProtection w:edit=\"${if p.edit is .Some(kind) { kind.name() } else { "none" }}\""
+    if p.limits_formatting { out.push(" w:formatting=\"1\"") }
+    out.push(" w:enforcement=\"${if p.is_enforced { "1" } else { "0" }}\"")
+    if p.password is .Some(password) { out.push(password.attributes()) }
+    out.push("/>")
+    out
+}
+
+/// The `w:writeProtection` for the settings, or nothing.
+pub fn Protection.write_xml(p: Protection) -> str {
+    if !p.is_read_only_recommended && p.write_password is .None { return "" }
+    let out = "<w:writeProtection"
+    if p.is_read_only_recommended { out.push(" w:recommended=\"1\"") }
+    if p.write_password is .Some(password) { out.push(password.attributes()) }
+    out.push("/>")
+    out
+}
+
+/// All that restricts editing in a document, with what is left open.
+@derive(Eq, Show)
+pub struct Restrictions {
+    pub protection: Protection = Protection {}
+    /// Places that everybody can change.
+    pub exceptions: u64 = 0
+    /// Places that only people or groups with a name can change. Nobody can tell here who somebody is, so they are restricted.
+    pub named_exceptions: u64 = 0
+    pub sections: u64 = 0
+    /// Sections that aren't protected as forms.
+    pub open_sections: u64 = 0
+    /// Content controls that can't be deleted, or whose content can't be changed. Those hold whatever else is allowed.
+    pub locked_controls: u64 = 0
+    pub is_signed: bool = false
+}
+
+/// Whether a control has a lock, by its `w:sdt`.
+pub fn lock_of(x: office_files.Xml, control: office_files.NodeId) -> ControlLock {
+    let .Some(props) = x.child(control, "sdtPr") else { return ControlLock {} }
+    let word = x.val(props, "lock") ?? ""
+    ControlLock {
+        keeps_control: word == "sdtLocked" || word == "sdtContentLocked",
+        keeps_content: word == "contentLocked" || word == "sdtContentLocked",
+        is_group: x.child(props, "group").is_some(),
+    }
+}
+
+/// What the lock of a content control is about.
+@derive(Copy, Eq, Show)
+pub struct ControlLock {
+    /// It can't be deleted.
+    pub keeps_control: bool = false
+    /// What is in it can't be changed.
+    pub keeps_content: bool = false
+    /// Only the controls in it can be changed.
+    pub is_group: bool = false
+}
+
+pub fn ControlLock.is_locked(l: ControlLock) -> bool { l.keeps_control || l.keeps_content || l.is_group }
+
+/// Finds what restricts editing in this document. This goes through all of it.
+pub fn Docx.restrictions(d: Docx) -> Restrictions {
+    let out = Restrictions { protection: d.formats.settings.protection.clone(), is_signed: d.package.is_signed() }
+    for p in d.parts {
+        let x: view office_files.Xml = d.package.trees[p.tree]
+        let at: Option<office_files.NodeId> = .Some(x.root())
+        while at is .Some(node) {
+            match x.tag(node) {
+                "permStart" => if x.attr_is(node, "edGrp", "everyone") { out.exceptions += 1 } else { out.named_exceptions += 1 }
+                "sdt" => if lock_of(x, node).is_locked() { out.locked_controls += 1 }
+                _ => {}
+            }
+            at = if x.is(node, "mc:Fallback") { x.next_after(x.root(), node) } else { x.next_inside(x.root(), node) }
+        }
+    }
+    let x: view office_files.Xml = d.package.trees[d.main]
+    for section in d.sections() {
+        out.sections += 1
+        if section.node is .Some(node) { if switch_of(x, node, "formProt") == .Some(false) { out.open_sections += 1 } }
+    }
+    out
+}
+
+/// Whether nothing at all restricts editing, or asks for it.
+pub fn Restrictions.is_empty(r: Restrictions) -> bool { r.describe().is_empty() }
+
+priv fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// The restrictions in sentences, for the app to show and for models. Empty when there are none.
+pub fn Restrictions.describe(r: Restrictions) -> Vec<str> {
+    let out: Vec<str> = []
+    let p: view Protection = r.protection
+    let secret = if p.password.is_some() { " A password is needed to take this off." } else { "" }
+    let open = if r.exceptions == 0 { "" } else { count_text(r.exceptions, "place that the author left open for everyone", "places that the author left open for everyone") }
+    if p.enforced() is .Some(kind) {
+        out.push(match kind {
+            .ReadOnly => if open.is_empty() { "Editing is restricted: this document can only be read.$secret" } else { "Editing is restricted: only $open can be changed.$secret" }
+            .Comments => if open.is_empty() { "Editing is restricted: only comments can be added and changed.$secret" } else { "Editing is restricted: only comments and $open can be changed.$secret" }
+            .TrackedChanges => "Editing is restricted: every change is tracked, and changes can't be accepted or rejected.$secret"
+            .Forms => {
+                let sections = if r.open_sections == 0 { "" } else { ", and ${r.open_sections} of ${r.sections} sections can be changed freely" }
+                "Editing is restricted: only form fields and content controls can be filled in$sections.$secret"
+            }
+        })
+        if r.named_exceptions > 0 && (kind == .ReadOnly || kind == .Comments) {
+            out.push("${count_text(r.named_exceptions, "more place is", "more places are")} only open for people that the author named.")
+        }
+    }
+    if p.enforces_formatting() {
+        out.push("Formatting is restricted: only styles that the author allows can be used, and no other formatting.${if p.enforced() is .None { secret } else { "" }}")
+    }
+    if p.write_password is .Some(_) { out.push("The author set a password for changing this file. Without it, changes go into a copy.") }
+    if p.is_read_only_recommended { out.push("The author recommends to open this file only for reading.") }
+    if r.locked_controls > 0 { out.push("${count_text(r.locked_controls, "content control is", "content controls are")} locked by the author.") }
+    if p.locks_theme { out.push("The theme is locked.") }
+    if p.locks_quick_styles { out.push("The set of quick styles is locked.") }
+    if r.is_signed { out.push("This document is digitally signed. Any change breaks the signature.") }
+    out
+}

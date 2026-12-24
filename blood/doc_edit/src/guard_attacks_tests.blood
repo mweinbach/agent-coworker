@@ -1,0 +1,254 @@
+/// More ways to get past the restrictions of a document: every operation, pasting, exceptions in odd places, and other parts.
+namespace doc_edit
+
+/// An operation of every name. The document has a paragraph, a table, and a comment.
+fn every_op(id: str, table: str, comment: str) -> Vec<(str, str)> {
+    [
+        ("insert", "'after':'$id','markdown':'new'"), ("delete", "'block':'$id'"), ("move", "'block':'$id','after':'$table'"), ("replace", "'block':'$id','markdown':'new'"),
+        ("set_text", "'block':'$id','text':'new'"), ("replace_text", "'find':'text','replace':'new'"), ("format_text", "'block':'$id','text_format':{'bold':true}"),
+        ("format_paragraph", "'block':'$id','paragraph_format':{'align':'center'}"), ("set_list", "'block':'$id','kind':'bullet'"), ("define_style", "'name':'Own','text_format':{'bold':true}"),
+        ("set_cells", "'table':'$table','cells':[{'row':1,'column':1,'text':'new'}]"), ("insert_rows", "'table':'$table','after_row':1"), ("delete_rows", "'table':'$table','row':1"),
+        ("insert_columns", "'table':'$table','after_column':1"), ("delete_columns", "'table':'$table','column':1"), ("format_table", "'table':'$table','align':'center'"),
+        ("format_cells", "'table':'$table','row':1,'column':1,'cell_format':{'fill':'FF0000'}"), ("merge_cells", "'table':'$table','row':1,'column':1,'row_count':1,'column_count':2"),
+        ("unmerge_cells", "'table':'$table','row':2,'column':1"), ("format_image", "'image':'i1','width':1"), ("delete_image", "'image':'i1'"), ("page_setup", "'page':{'size':'a4'}"),
+        ("set_header", "'content':{'left':'new'}"), ("set_footer", "'content':{'left':'new'}"), ("update_table_of_contents", ""), ("add_comment", "'block':'$id','text':'new'"),
+        ("reply_comment", "'comment':'$comment','text':'new'"), ("resolve_comment", "'comment':'$comment'"), ("delete_comment", "'comment':'$comment'"), ("accept_changes", ""),
+        ("reject_changes", ""), ("add_footnote", "'block':'$id','text':'new'"), ("set_properties", "'title':'new'"), ("insert_text", "'block':'$id','offset':1,'text':'new'"),
+        ("delete_text", "'block':'$id','start':0,'end':2"), ("split_block", "'block':'$id','offset':1"), ("restrict_editing", "'edit':'read_only'"), ("stop_restricting", ""), ("join_blocks", "'block':'$id'"),
+    ]
+}
+
+test "every operation is refused where nothing is open" {
+    let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("a"))}</w:tc><w:tc>${para_of(words("b"))}</w:tc></w:tr><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>${para_of(words("c"))}</w:tc></w:tr></w:tbl>"
+    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("some text"))}${para_of(words("more"))}$table${para_of(added(5, words("theirs")))}")?)?, sample_options(false))
+    let _ = first.run(single_op("{'op':'add_comment','block':'${id_at(first, 0)}','text':'c'}")?)?
+    let plain = first.docx.save()?
+    let password = "<w:documentProtection w:edit=\"KIND\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"4\" w:cryptSpinCount=\"1\" w:hash=\"AAAA\" w:salt=\"AAAA\"/>"
+    for kind in ["readOnly", "comments", "trackedChanges", "forms"] {
+        let p = office_files.Package.open(plain.clone(), .Word)?
+        p.set("word/settings.xml", std.bytes.of_str(p.text("word/settings.xml")?.replace("</w:settings>", "${password.replace("KIND", kind)}</w:settings>")))
+        let e = Editor.new(open_file(p.save()?)?, EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z" })
+        let targets = targets_of(e.docx)
+        let start = e.version()
+        let before = state_of(e)
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        for (name, rest) in every_op(targets.paras[0].0, targets.tables[0].0, comments(e.docx)[0].id) {
+            let _ = seen.insert(name.clone())
+            let done = try e.run(single_op("{'op':'$name'${if rest.is_empty() { "" } else { ",$rest" }}}")?)
+            let is_comment = name.ends_with("_comment")
+            if kind == "comments" && is_comment { assert "$name ${done.is_ok()}" == "$name true" } else if kind != "trackedChanges" {
+                assert "$kind $name ${done.is_ok()}" == "$kind $name false"
+                if done is .Err(wrong) { if !name.ends_with("_image") { assert "$name ${wrong.kind}" == "$name ${if name.contains("restrict") { ErrorKind.WrongPassword } else { ErrorKind.Restricted }}" } }
+            } else if done is .Ok(_) {
+                // Nothing that was done is there without a mark: taking all marks back gives the same text.
+                if !is_comment && name != "add_footnote" {
+                    e.set_restraint(.Override)
+                    let _ = try e.run(.RejectChanges(ChangesOp { author: .Some("Ada Editor") }))
+                    e.set_restraint(.Respect)
+                    let now = body_xml(e.docx)
+                    let _ = e.restore(start)
+                    assert "$name ${office_fixtures.difference(text_in_xml(now), text_in_xml(body_xml(e.docx)))}" == "$name "
+                }
+            } else { assert "$name ${state_of(e) == before}" == "$name true" }
+            let _ = e.restore(start)
+        }
+        assert seen.len() == OP_NAMES.len() + 1
+        for name in OP_NAMES { assert seen.contains(name) }
+    }
+}
+
+/// The text of the paragraphs in XML.
+fn text_in_xml(xml: str) -> str {
+    let out = ""
+    for para in xml.split("</w:p>") {
+        for piece in para.split("<w:t") { if piece.starts_with(">") || piece.starts_with(" ") { out.push(piece[(piece.find(">") catch { NotFound { .. } => 0 }) + 1..(piece.find("</w:t>") catch { NotFound { .. } => piece.len() })]) } }
+        out.push("\n")
+    }
+    out
+}
+
+fn place(e: Editor, i: u64) -> doc_files.At fails { Error } { e.find_para(id_at(e, i))? }
+
+fn is_refused<T>(done: Result<T, Error>) -> bool { if done is .Err(wrong) { wrong.kind == .Restricted } else { false } }
+
+test "pasting only works in open places" {
+    let body = "${para_of("${words("closed ")}${open_for_all(1, words("open"))}${words(" end")}")}${para_of(words("other"))}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let source = editor_of(with_body(sample("x")?, "${para_of(words("one"))}${para_of(words("two"))}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("cell"))}</w:tc></w:tr></w:tbl>${para_of(words("three"))}")?)?
+    let copied = copy_all(source)?
+    let rich = office_html.read("<p>a <b>bold</b> word</p><p>and more</p>")
+    let start = e.version()
+    let before = state_of(e)
+    for offset in [0u64, 3, 6, 12, 15] {
+        let at = place(e, 0)?
+        assert is_refused(try e.paste(at, offset, copied, .OtherDocument))
+        assert is_refused(try e.paste_rich(at, offset, rich))
+        assert state_of(e) == before
+    }
+    for offset in [7u64, 9, 11] {
+        let at = place(e, 0)?
+        let _ = e.paste(at, offset, copied, .OtherDocument)?
+        let xml = body_xml(e.docx)
+        assert xml.contains("closed </w:t>") && xml.contains("<w:permEnd w:id=\"1\"/><w:r><w:t xml:space=\"preserve\"> end</w:t></w:r></w:p>") && xml.contains("cell")
+        let _ = e.restore(start)
+        let again = place(e, 0)?
+        let _ = e.paste_rich(again, offset, rich)?
+        assert body_xml(e.docx).contains("bold")
+        let _ = e.restore(start)
+        assert state_of(e) == before
+    }
+}
+
+test "pasted marks of exceptions open nothing" {
+    // The mark of an end without a start is waiting in the closed text.
+    let body = "${para_of(open_for_all(1, words("open")))}${para_of("${words("closed")}<w:permEnd w:id=\"9\"/>")}${para_of(words("last"))}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let source = editor_of(with_body(sample("x")?, "${para_of("${words("a")}<w:permStart w:id=\"9\" w:edGrp=\"everyone\"/>${words("b")}")}${para_of("${words("c")}<w:permEnd w:id=\"1\"/>${words("d")}")}")?)?
+    let copied = copy_all(source)?
+    let at = place(e, 0)?
+    let _ = try e.paste(at, 2, copied, .OtherDocument)
+    let count = targets_of(e.docx).paras.len()
+    assert e.para(place(e, count - 2)?).text == "closed"
+    let id = id_at(e, count - 2)
+    assert told(mut e, "{'op':'insert_text','block':'$id','offset':3,'text':'x'}")? == "restricted"
+    let last = id_at(e, count - 1)
+    assert told(mut e, "{'op':'insert_text','block':'$last','offset':3,'text':'x'}")? == "restricted"
+}
+
+test "moving an exception, or one of its marks, doesn't open other text" {
+    let body = "${para_of(words("first"))}${para_of(open_for_all(1, words("open")))}${para_of(words("closed"))}${para_of("${words("x")}<w:permStart w:id=\"2\" w:edGrp=\"everyone\"/>${words("y")}")}${para_of("${words("z")}<w:permEnd w:id=\"2\"/>${words("w")}")}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let before = state_of(e)
+    let ids: Vec<str> = []
+    for (id, _) in targets_of(e.docx).paras { ids.push(id.clone()) }
+    for a in ids { for b in ids { if a != b {
+        // Where it stands already, it can be put again.
+        for side in ["after", "before"] { assert "$a $b ${told(mut e, "{'op':'move','block':'$a','$side':'$b'}")? == "ok" && state_of(e) != before}" == "$a $b false" }
+    } } }
+    assert state_of(e) == before
+}
+
+test "exceptions that overlap are open together, and one without an end is not open" {
+    let body = "${para_of("${words("a")}<w:permStart w:id=\"1\" w:edGrp=\"everyone\"/>${words("b")}<w:permStart w:id=\"2\" w:edGrp=\"everyone\"/>${words("c")}<w:permEnd w:id=\"1\"/>${words("d")}<w:permEnd w:id=\"2\"/>${words("e")}")}${para_of("<w:permStart w:id=\"3\" w:edGrp=\"everyone\"/>${words("no end")}")}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let (first, second) = (id_at(e, 0), id_at(e, 1))
+    let start = e.version()
+    for (offset, wanted) in [(0u64, "restricted"), (1, "ok"), (2, "ok"), (3, "ok"), (4, "ok"), (5, "restricted")] {
+        assert "$offset ${told(mut e, "{'op':'insert_text','block':'$first','offset':$offset,'text':'x'}")?}" == "$offset $wanted"
+        let _ = e.restore(start)
+    }
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':2,'text':'x'}")? == "restricted"
+    // Without the first one, the second one is still there.
+    assert told(mut e, "{'op':'delete_text','block':'$first','start':1,'end':4}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$first','offset':1,'text':'new'}")? == "ok"
+    assert e.para(e.find_para(first)?).text == "anewe"
+}
+
+/// A row with two cells, and marks before them.
+fn marked_row(text: str, marks: str) -> str { "<w:tr>$marks<w:tc>${para_of(words("${text}1"))}</w:tc><w:tc>${para_of(words("${text}2"))}</w:tc></w:tr>" }
+
+test "an exception for some columns opens only the cells in them" {
+    let start_mark = "<w:permStart w:id=\"1\" w:edGrp=\"everyone\" w:colFirst=\"1\" w:colLast=\"1\"/>"
+    let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid>${marked_row("a", "")}${marked_row("b", start_mark)}${marked_row("c", "")}<w:permEnd w:id=\"1\"/>${marked_row("d", "")}</w:tbl>"
+    let e = guarded_editor(protected("readOnly"), "$table${para_of(words("end"))}")?
+    let targets = targets_of(e.docx)
+    let opened = ""
+    for (id, _) in targets.paras {
+        let text = e.para(e.find_para(id)?).text
+        if told(mut e, "{'op':'insert_text','block':'$id','offset':1,'text':'x'}")? == "ok" { opened.push("$text ") }
+    }
+    assert opened == "b2 c2 "
+    let name = targets.tables[0].0
+    for op in ["{'op':'delete_columns','table':'$name','column':1}", "{'op':'delete_columns','table':'$name','column':2}", "{'op':'insert_columns','table':'$name','after_column':1}", "{'op':'delete_rows','table':'$name','row':2}", "{'op':'merge_cells','table':'$name','row':2,'column':1,'row_count':1,'column_count':2}"] {
+        assert "$op ${told(mut e, op)?}" == "$op restricted"
+    }
+}
+
+test "headers, notes and text boxes are restricted too" {
+    let first = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("text"))}${para_of(text_box("${para_of(words("closed box"))}${para_of(open_for_all(5, words("open box")))}"))}")?)?, sample_options(false))
+    let _ = first.run(single_op("{'op':'set_header','content':{'left':'HEAD'}}")?)?
+    let _ = first.run(single_op("{'op':'add_footnote','block':'${id_at(first, 0)}','text':'NOTE'}")?)?
+    let p = office_files.Package.open(first.docx.save()?, .Word)?
+    for name in p.names() {
+        if !name.ends_with(".xml") { continue }
+        let text = p.text(name)?
+        for word in ["HEAD", "NOTE"] {
+            let at = text.find("$word</w:t></w:r>") catch { NotFound { .. } => continue }
+            p.set(name, std.bytes.of_str("${text[..at + word.len() + 12]}${open_for_all(40, words("OPEN"))}${text[at + word.len() + 12..]}"))
+        }
+    }
+    p.set("word/settings.xml", std.bytes.of_str(p.text("word/settings.xml")?.replace("</w:settings>", "${protected("readOnly")}</w:settings>")))
+    let e = Editor.new(open_file(p.save()?)?, sample_options(false))
+    let seen: u64 = 0
+    for (id, _) in all_targets(e).paras {
+        let text = e.para(e.find_para(id)?).text
+        if !(text.contains("OPEN") || text.contains("box")) { continue }
+        seen += 1
+        let open_at = text.find("OPEN") catch { NotFound { .. } => if text == "open box" { 0 } else { text.len() + 1 } }
+        if open_at > 0 { assert "$text ${told(mut e, "{'op':'insert_text','block':'$id','offset':1,'text':'x'}")?}" == "$text restricted" }
+        if open_at < text.len() { assert "$text ${told(mut e, "{'op':'insert_text','block':'$id','offset':${open_at + 1},'text':'x'}")?}" == "$text ok" }
+    }
+    assert seen == 4
+}
+
+test "deleting from one paragraph to another needs all of it to be open" {
+    let body = "${para_of("${words("a")}<w:permStart w:id=\"1\" w:edGrp=\"everyone\"/>${words("bc")}")}${para_of(words("de"))}${para_of("${words("fg")}<w:permEnd w:id=\"1\"/>${words("h")}")}"
+    let e = guarded_editor(protected("readOnly"), body)?
+    let before = state_of(e)
+    let start = e.version()
+    for (from, to) in [(0u64, 1u64), (1, 3), (0, 3)] {
+        let first = place(e, 0)?
+        let last = place(e, 2)?
+        assert is_refused(try e.delete_across(first, from, last, to))
+        assert state_of(e) == before
+    }
+    let first = place(e, 0)?
+    let last = place(e, 2)?
+    e.delete_across(first, 2, last, 1)?
+    assert e.para(place(e, 0)?).text == "abgh"
+    let _ = e.restore(start)
+    assert state_of(e) == before
+}
+
+test "a replacement that finds restricted text too changes nothing at all" {
+    let e = guarded_editor(protected("readOnly"), "${para_of("${words("cat ")}${open_for_all(1, words("cat and dog"))}")}${para_of(words("dog"))}")?
+    let before = state_of(e)
+    let id = id_at(e, 0)
+    for op in ["{'op':'replace_text','find':'cat','replace':'cow'}", "{'op':'replace_text','find':'dog','replace':''}", "{'op':'replace_text','find':'c.t','replace':'x','regex':true}", "{'op':'replace_text','find':'cat','replace':'cow','block':'$id'}"] {
+        assert "$op ${told(mut e, op)?}" == "$op restricted"
+        assert state_of(e) == before
+    }
+    assert told(mut e, "{'op':'replace_text','find':'and','replace':'or'}")? == "ok"
+    assert e.para(e.find_para(id)?).text == "cat cat or dog"
+}
+
+test "random operations add no formatting where only styles are allowed" {
+    let made: u64 = 0
+    for seed in 0..60 {
+        let d = Dice { state: seed * 6151 + 11 }
+        let e = guarded_editor("<w:documentProtection w:formatting=\"1\" w:enforcement=\"1\"/>", "${para_of(words("one two"))}${para_of(words("three"))}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("cell"))}</w:tc></w:tr></w:tbl>${para_of(words("end"))}")?
+        let log = ""
+        for _ in 0..12 {
+            let op = random_op(mut d, all_targets(e), .All)
+            let done = try e.run(single_op(op)?)
+            if done is .Ok(_) {
+                log.push("$op\n")
+                made += 1
+            }
+        }
+        let xml = body_xml(e.docx)
+        for tag in ["<w:b/>", "<w:i ", "<w:color ", "<w:sz ", "<w:u ", "<w:rFonts ", "<w:highlight ", "<w:jc ", "<w:shd "] { assert "$log$tag ${xml.contains(tag)}" == "$log$tag false" }
+    }
+    assert made > 100
+}
+
+test "rejecting a new paragraph with a comment leaves the next one with its own settings" {
+    let e = Editor.new(open_file(with_body(sample("x")?, "${para_of(words("one"))}<w:p><w:pPr><w:spacing w:after=\"40\"/></w:pPr>${words("two")}</w:p>")?)?, sample_options(true))
+    let was = outline(e.docx)
+    let _ = e.run(single_op("{'op':'insert','after':'${id_at(e, 0)}','blocks':[{'type':'paragraph','text':'','paragraph_format':{'space_after':99}}]}")?)?
+    let _ = e.run(single_op("{'op':'add_comment','block':'${id_at(e, 1)}','text':'c'}")?)?
+    let _ = e.run(.RejectChanges(ChangesOp {}))?
+    assert comments(e.docx).len() == 1
+    let _ = e.run(.DeleteComment(comments(e.docx)[0].id.clone()))?
+    assert office_fixtures.difference(outline(e.docx), was) == ""
+}

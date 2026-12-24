@@ -298,7 +298,10 @@ test "older documents read as in Rust" {
         // This names a workbook as such.
         let named = "This is not a Word document: it is a workbook."
         let file = "test_files_that_cannot_be_read_say_why_3.doc"
-        assert without_pages_of(differences("doc_older.txt", files, true)?, ["wild_0.doc", "wild_5.doc"]) == "$file, markdown: line 1 is problem: $named\n$file, open: line 1 is $named\n"
+        // This one only allows tracked changes, which Rust doesn't read.
+        let locked = "wild_8.doc, outline: line 3 is Change tracking is on: edits are tracked unless track_changes is false."
+        assert doc_older.restrictions(archive.read("wild_8.doc")?)?.protection.enforced() == .Some(.TrackedChanges)
+        assert without_pages_of(differences("doc_older.txt", files, true)?, ["wild_0.doc", "wild_5.doc"]) == "$file, markdown: line 1 is problem: $named\n$file, open: line 1 is $named\n$locked\n"
     }
 }
 

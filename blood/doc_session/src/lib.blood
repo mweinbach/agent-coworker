@@ -22,7 +22,15 @@
 /// is that of the edit: about 25 KB for a letter, 8 MB for all of 20,000 paragraphs. There are at most 300 steps, and at most
 /// 256 MB of them if more than 10 are left.
 ///
+/// The author of a document can restrict what others change. An edit that touches anything restricted fails as a whole, with
+/// [[doc_edit.ErrorKind.Restricted]]. The app shows [[Session.restrictions]] right after opening, and only when the user says so it
+/// calls [[Session.set_restraint]], for this document while it is open. [[Session.restrict]] and [[Session.stop_restricting]] change
+/// the restrictions themselves. [[Session.check_unsigned]] tells of a signature, and [[Session.save_unsigned]] makes a copy without.
+///
 /// Different from Rust on purpose:
+/// - What the author of a document restricted holds for everything here, also for undo and redo. Rust ignores it. A step that was
+///   made while it was overridden can't be undone without the override.
+/// - A signed document tells so when it is opened, and can be saved as a changed copy without the signature. In Rust, saving fails.
 /// - There are no copies of the document and no threads. Pages are laid out when somebody asks, or a part at a time.
 /// - Undo steps are also bounded by their memory.
 /// - Footnotes and endnotes can be edited, copied and clicked like other text. In Rust, the caret in them stays in front.
@@ -40,6 +48,10 @@
 namespace doc_session
 
 @derive(Eq, Show)
-pub struct Error { pub message: str }
+pub struct Error {
+    pub message: str,
+    /// Tells apart what the author of the document doesn't allow, and what a signature is in the way of.
+    pub kind: doc_edit.ErrorKind = .Other,
+}
 
 fn error(message: str) -> Error { Error { message: message.clone() } }

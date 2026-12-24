@@ -77,13 +77,13 @@ priv fn is_only_text(blocks: Vec<office_html.Block>) -> bool {
 
 /// Puts formatted content of another program at a place in the text, and gives the place after it.
 pub fn Editor.paste_rich(mut e: Editor, at: doc_files.At, offset: u64, rich: office_html.Rich) -> Caret fails { Error } {
+    let guarded = e.enter_guard()?
     let before = e.version()
     let track = e.track
-    let done = try e.paste_blocks(at, offset, rich.blocks)
+    let done = try { if e.takes_only_text(at, offset) { e.paste_text(at, offset, rich.text())? } else { e.paste_blocks(at, offset, rich.blocks)? } }
     e.track = track
     if done is .Err(_) { let _ = e.restore(before) }
-    let caret = done?
-    caret
+    e.leave_guard(guarded, move done)?
 }
 
 priv fn Editor.paste_blocks(mut e: Editor, at: doc_files.At, offset: u64, blocks: Vec<office_html.Block>) -> Caret fails { Error } {

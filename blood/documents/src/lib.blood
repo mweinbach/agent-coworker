@@ -27,11 +27,19 @@
 /// - Pages are laid out as far as they are needed. Rust lays out all of a document for the first one.
 /// - The numbers in a table of contents are looked up again when they moved the pages, up to 4 times. Rust does it once.
 /// - `-` names no page of a document without pages, where Rust reads outside of its list.
+/// - What the author of a document restricted holds, unless the caller overrides it, see `doc_edit`. [[read_file]] says so before the
+///   text, and [[edit_file]] fails with the kind `.Restricted`. A file with a password for changing it is only changed as a copy.
+///   The restrictions of older files go along to the new one, as far as they can. Rust takes no notice of any of this.
+/// - A signed document can be changed as a copy without its signature, when the caller asks for that. Rust only refuses it.
 /// - Headings are compared in lower case letter by letter, so a capital sigma at the end of a word isn't the final small one.
 namespace documents
 
 /// Why something can't be done, in words for the user.
 @derive(Eq, Show)
-pub struct Error { pub message: str }
+pub struct Error {
+    pub message: str
+    /// Tells apart what the author of a document doesn't allow, and what a signature is in the way of.
+    pub kind: doc_edit.ErrorKind = .Other
+}
 
 fn error(message: str) -> Error { Error { message: "$message" } }

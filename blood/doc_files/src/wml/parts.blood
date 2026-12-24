@@ -111,6 +111,8 @@ pub struct Parts {
     pub endnote_format: Option<str> = .None
     pub properties: Properties = Properties {}
     pub macros: Option<Macros> = .None
+    /// What others may change.
+    pub protection: doc_files.Protection = doc_files.Protection {}
 }
 
 /// The parts so far, with their types and relations.
@@ -225,8 +227,10 @@ pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
     if !has_rtl_text { f.idle.push("<w:rtl w:val=\"0\"/>") }
     let main_type = if p.macros.is_some() { "application/vnd.ms-word.document.macroEnabled.main+xml" } else { "$WORD.document.main+xml" }
     let body = "$HEAD<w:document $NAMESPACES><w:body>"
-    body.push(p.body.xml)
-    body.push(p.section)
+    if p.protection.open_sections.is_empty() {
+        body.push(p.body.xml)
+        body.push(p.section)
+    } else { body.push(with_open_sections("${p.body.xml}${p.section}", p.protection.open_sections)) }
     body.push("</w:body></w:document>")
     f.add("word/document.xml", main_type, move body)?
     f.relate(PartUse { id: "rIdStyles", kind: "styles", name: "styles.xml" }, "styles", p.styles_part())?
@@ -260,6 +264,33 @@ pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
     f.package.save() catch { office_files.Error { message } => fail doc_files.Error { message } }
 }
 
+/// Takes some sections, by their places from 0, out of the protection of forms. The text is from [[Section.xml]] and [[Story]],
+/// so the elements are written in one way only.
+priv fn with_open_sections(text: str, open: Vec<u64>) -> str {
+    let out = ""
+    let pieces = text.split("<w:sectPr>")
+    for i in 0..pieces.len() {
+        if i == 0 {
+            out.push(pieces[0])
+            continue
+        }
+        out.push("<w:sectPr>")
+        if !open.contains(i - 1) {
+            out.push(pieces[i])
+            continue
+        }
+        let end = pieces[i].len()
+        // What comes after it, by the order of the format.
+        for next in ["<w:vAlign", "<w:noEndnote", "<w:titlePg", "<w:textDirection", "<w:bidi", "<w:rtlGutter", "<w:docGrid", "</w:sectPr>"] {
+            end = std.num.min(end, pieces[i].find(next) catch { NotFound { .. } => end })
+        }
+        out.push(pieces[i][..end])
+        out.push("<w:formProt w:val=\"0\"/>")
+        out.push(pieces[i][end..])
+    }
+    out
+}
+
 fn Parts.styles_part(p: Parts) -> str {
     let out = "$HEAD<w:styles $NAMESPACES><w:docDefaults><w:rPrDefault><w:rPr>${p.chars.xml()}</w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>"
     for s in p.styles {
@@ -288,10 +319,13 @@ fn write_note_settings(mut out: str, kind: NoteKind, format: Option<str>, count:
 }
 
 fn Parts.settings_part(p: Parts) -> str {
-    let out = "$HEAD<w:settings $NAMESPACES>"
+    let out = "$HEAD<w:settings $NAMESPACES>${p.protection.write_xml()}"
     if p.has_mirrored_margins { out.push("<w:mirrorMargins/>") }
     if p.is_gutter_at_top { out.push("<w:gutterAtTop/>") }
     if p.is_tracking { out.push("<w:trackRevisions/>") }
+    out.push(p.protection.xml())
+    if p.protection.locks_theme { out.push("<w:styleLockTheme/>") }
+    if p.protection.locks_quick_styles { out.push("<w:styleLockQFSet/>") }
     let tab = p.tab_width ?? 720
     out.push("<w:defaultTabStop w:val=\"${if tab > 0 && tab <= MAX_TWIPS { tab } else { 720 }}\"/>")
     if p.is_even_and_odd { out.push("<w:evenAndOddHeaders/>") }

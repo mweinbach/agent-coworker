@@ -83,10 +83,11 @@ pub struct Session {
     copies: u64,
 }
 
-/// Fails for a digitally signed document, as [[Session.save]] does. Ask right after opening, and show such a document without
-/// letting anybody edit it: what they type could not be saved.
+/// Fails with [[doc_edit.ErrorKind.Signed]] for a digitally signed document, as [[Session.save]] does after a change. Ask right
+/// after opening, and tell the user: what they change can only be saved with [[Session.save_unsigned]], as a copy without the
+/// signature.
 pub fn Session.check_unsigned(s: Session) fails { Error } {
-    s.doc.editor.docx.check_unsigned() catch { doc_files.Error { message } => fail Error { message } }
+    s.doc.editor.docx.check_unsigned() catch { doc_files.Error { message } => fail Error { message, kind: .Signed } }
 }
 
 /// Opens a file. This lays out nothing yet: see [[Session.work_on_pages]].
@@ -94,8 +95,8 @@ pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session f
     let docx = doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
     let OpenOptions { author, date, origin } = move options
     docx.package.origin = origin
-    let show_changes = docx.formats.settings.track_changes
     let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions { author, date })
+    let show_changes = editor.track
     let s = Session {
         doc: Document { editor, reading: doc_files.Reading.new(), pages: doc_layout.Pages.new(), is_behind: true, is_checked: false },
         story: Story.new(), anchor: nowhere(), focus: nowhere(), is_upstream: false, goal: .None, page: 0, pending: .None, undo: [], redo: [], burst: .None,
@@ -134,9 +135,10 @@ pub fn Session.set_date(mut s: Session, date: str) { s.doc.editor.options.date =
 /// Whether new edits are kept as tracked changes.
 pub fn Session.is_tracking(s: Session) -> bool { s.doc.editor.track }
 
-/// Says whether new edits are kept as tracked changes, which are shown then. The setting in the document stays as it is.
-pub fn Session.set_tracking(mut s: Session, on: bool) {
-    s.doc.editor.track = on
+/// Says whether new edits are kept as tracked changes, which are shown then. The setting in the document stays as it is. Tracking
+/// can't be turned off when the author of the document wants it.
+pub fn Session.set_tracking(mut s: Session, on: bool) fails { Error } {
+    s.doc.editor.set_tracking(on) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     s.burst = .None
     s.set_show_changes(on || s.show_changes)
 }
@@ -205,14 +207,17 @@ fn Session.take_caret(mut s: Session, past: Past) {
     s.is_upstream = false
 }
 
-/// Makes one edit that can be undone. When any part of it fails, none of it happens.
-fn Session.change(mut s: Session, burst: Option<Burst>, work: (mut Session) -> () fails E) fails E {
+/// Makes one edit that can be undone. When any part of it fails, or when the author of the document doesn't allow any part of it,
+/// none of it happens. Everything that changes the document goes through this.
+fn Session.change(mut s: Session, burst: Option<Burst>, work: (mut Session) -> () fails E) fails { E, Error } {
     let before = s.mark()
     let is_joined = burst.is_some() && s.burst == burst && !s.undo.is_empty() && s.burst_len < MOST_IN_BURST
     let pending = s.pending.clone()
     {
         errdefer { s.go_back(before, pending) }
+        let _ = s.doc.editor.begin_change()
         work(mut s)?
+        s.doc.editor.end_change() catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     }
     s.settle()
     let bytes = s.doc.editor.docx.cost_since(before.version.docx) + s.version_cost()
@@ -229,6 +234,7 @@ fn Session.change(mut s: Session, burst: Option<Burst>, work: (mut Session) -> (
 
 /// Takes back an edit that failed.
 priv fn Session.go_back(mut s: Session, before: Past, pending: Option<doc_edit.TextFormat>) {
+    s.doc.editor.drop_change()
     let _ = s.doc.editor.restore(before.version)
     s.take_caret(before)
     s.pending = pending.clone()
@@ -293,17 +299,31 @@ fn Session.keep_redo(mut s: Session) {
 @derive(Copy, Eq)
 priv enum Way { Undo, Redo }
 
-/// Goes one step back or forward. False when there is none.
-fn Session.step(mut s: Session, way: Way) -> bool {
+/// Goes one step back or forward. False when there is none. The author of the document can be against it, such as when the step was
+/// made while the restrictions didn't count.
+fn Session.step(mut s: Session, way: Way) -> bool fails { Error } {
     let popped: Option<Past> = if way == .Undo { s.undo.try_pop() } else { s.redo.try_pop() }
     let .Some(past) = move popped else { return false }
     let now = s.mark()
     now.bytes = past.bytes
-    if past.other.try_pop() is .Some(document) { now.other = [s.put_document(move document)] }
-    if !s.doc.editor.restore(past.version) {
-        // Only what was undone can be gone.
-        s.redo.clear()
-        return false
+    if past.other.is_empty() {
+        let went = try s.doc.editor.go_to(past.version, way == .Undo)
+        if went is .Err(e) {
+            if way == .Undo { s.undo.push(move past) } else { s.redo.push(move past) }
+            fail Error { message: e.message.clone(), kind: e.kind }
+        }
+        if went is .Ok(false) {
+            // Only what was undone can be gone.
+            s.redo.clear()
+            return false
+        }
+    } else {
+        if way == .Undo && s.doc.editor.is_restricted() {
+            s.undo.push(move past)
+            fail Error { message: s.doc.editor.refusal("This goes back to the document from before another program changed it.").message, kind: .Restricted }
+        }
+        if past.other.try_pop() is .Some(document) { now.other = [s.put_document(move document)] }
+        let _ = s.doc.editor.restore(past.version)
     }
     s.take_caret(past)
     if way == .Undo { s.redo.push(move now) } else { s.undo.push(move now) }
@@ -311,9 +331,9 @@ fn Session.step(mut s: Session, way: Way) -> bool {
     true
 }
 
-pub fn Session.undo(mut s: Session) -> bool { s.step(.Undo) }
+pub fn Session.undo(mut s: Session) -> bool fails { Error } { s.step(.Undo)? }
 
-pub fn Session.redo(mut s: Session) -> bool { s.step(.Redo) }
+pub fn Session.redo(mut s: Session) -> bool fails { Error } { s.step(.Redo)? }
 
 /// Shows another document, with the settings of this session, and gives the one before it.
 fn Session.put_document(mut s: Session, move document: Document) -> Document {
@@ -321,6 +341,9 @@ fn Session.put_document(mut s: Session, move document: Document) -> Document {
     s.doc.editor.options.author = old.editor.options.author.clone()
     s.doc.editor.options.date = old.editor.options.date.clone()
     s.doc.editor.track = old.editor.track
+    // An override is for the restrictions that the user knows of.
+    let is_same = s.doc.editor.docx.formats.settings.protection == old.editor.docx.formats.settings.protection
+    s.doc.editor.set_restraint(if is_same { old.editor.options.restrictions } else { .Respect })
     // Its pages can have been laid out with or without changes.
     s.doc.is_behind = true
     s.story = Story.new()

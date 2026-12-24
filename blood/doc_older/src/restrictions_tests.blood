@@ -1,0 +1,116 @@
+/// Restrictions of .doc files.
+namespace doc_older
+
+/// A document with settings of Word 2003, where some bytes are others.
+fn restricted_doc(bytes: Vec<(u64, u8)>) -> NewDoc {
+    let doc = new_doc()
+    doc.para(BODY, [run("one")])
+    doc.settings = zeros(616)
+    for (at, value) in bytes { doc.settings[at] = value }
+    doc
+}
+
+fn protection_of(bytes: Vec<(u64, u8)>) -> doc_files.Protection fails { doc_files.Error, office_files.Error } {
+    restrictions(restricted_doc(bytes).write()?)?.protection.clone()
+}
+
+test "all kinds of restrictions are read, from old and new files" {
+    assert protection_of([])? == doc_files.Protection {}
+    let samples: Vec<(Vec<(u64, u8)>, doc_files.EditKind)> = [
+        ([(6, 0x10)], .Comments), ([(7, 2)], .Forms), ([(7, 0x40)], .TrackedChanges),
+        // What older versions take for comments is read-only for newer ones.
+        ([(6, 0x10), (594, 1)], .ReadOnly), ([(6, 0x10), (594, 1), (598, 0x38)], .ReadOnly), ([(598, 0x18)], .Comments),
+        ([(598, 0x28)], .Forms), ([(598, 0x08)], .TrackedChanges),
+    ]
+    for (bytes, kind) in samples {
+        let p = protection_of(bytes)?
+        assert p.enforced() == .Some(kind) && p.password is .None && !p.limits_formatting
+    }
+    // Which kind was used last says nothing without the bit that it holds.
+    assert protection_of([(598, 0x30)])? == doc_files.Protection {}
+}
+
+test "restricted styles are read, and what stands in for them is no restriction of its own" {
+    let p = protection_of([(594, 0x62), (6, 0x10)])?
+    assert p.enforces_formatting() && p.edit is .None
+    assert !protection_of([(594, 0x02)])?.is_restricting()
+    let theme = protection_of([(595, 0x18)])?
+    assert theme.locks_theme && theme.locks_quick_styles && !theme.is_restricting()
+}
+
+test "a password of a .doc file still fits" {
+    let key = doc_files.password_key("Geheim 1")
+    let doc = restricted_doc([(7, 2)])
+    put_long(mut doc.settings, 78, key.to_u64())
+    let p = restrictions(doc.write()?)?.protection.clone()
+    let .Some(password) = p.password else { fail error("There is no password.") }
+    assert password.fits("Geheim 1")? && !password.fits("geheim 1")?
+}
+
+test "sections of a form that can be changed stay open" {
+    let doc = restricted_doc([(7, 2)])
+    doc.sections.push(NewFormat { end: doc.at(BODY), changes: b1(0x3006, 1) })
+    doc.para(BODY, [run("two")])
+    doc.sections.push(NewFormat { end: doc.at(BODY), changes: b1(0x3006, 0) })
+    doc.para(BODY, [run("three")])
+    doc.last_section = b1(0x3006, 1)
+    let bytes = doc.write()?
+    let found = restrictions(bytes)?
+    assert found.protection.open_sections == [0, 2]
+    let Document { parts, .. } = read(bytes)?
+    parts.protection = found.protection.clone()
+    let made = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?.restrictions()
+    assert made.protection.enforced() == .Some(.Forms) && made.sections == 3 && made.open_sections == 2
+}
+
+test "a password for changing the file and the wish that it is only read are taken over" {
+    let doc = restricted_doc([])
+    doc.flags = 0x0c00
+    let list: Vec<u8> = []
+    list.push_u16_le(0xffff)
+    list.push_u16_le(18)
+    list.push_u16_le(0)
+    for i in 0..18 {
+        let word = units_of(if i == 17 { "änder" } else { "" })
+        list.push_u16_le(word.len().to_u16())
+        for unit in word { list.push_u16_le(unit) }
+    }
+    doc.table(32, list.clone())
+    let p = restrictions(doc.write()?)?.protection.clone()
+    assert p.is_read_only_recommended && !p.is_restricting()
+    let .Some(password) = p.write_password else { fail error("There is no password.") }
+    assert password.fits("änder")? && !password.fits("x")?
+    // Without its mark, or with a list that is cut off, there is none.
+    doc.flags = 0
+    assert restrictions(doc.write()?)?.protection.write_password is .None
+    let short = restricted_doc([])
+    short.flags = 0x0800
+    short.table(32, list.slice(0, 20))
+    assert restrictions(short.write()?)?.protection.write_password is .None
+}
+
+test "places that were left open are mentioned, as they are lost" {
+    let doc = restricted_doc([(6, 0x10), (594, 1)])
+    let bytes = doc.write()?
+    assert restrictions(bytes)?.notes == NO_NOTES
+    // The list of tables ends before the place, so it takes a longer one.
+    let streams = doc.streams()
+    let at = 0x9a + EXCEPTIONS * 8
+    streams.main[0x98] = 164
+    put_long(mut streams.main, at, 4)
+    put_long(mut streams.main, at + 4, 8)
+    assert restrictions(streams.contained()?)?.notes == ["Places that the author left open for changes are restricted too, because they can't be taken over."]
+}
+
+test "damaged settings do no harm" {
+    let whole = restricted_doc([(7, 2), (594, 0x22), (598, 0x28)])
+    for size in [0u64, 1, 6, 7, 8, 79, 81, 594, 595, 598, 600] {
+        let doc = restricted_doc([])
+        doc.settings = whole.settings.slice(0, size)
+        let _ = restrictions(doc.write()?)?
+    }
+    let r = restricted_doc([(7, 2)])
+    r.last_section = [0x06, 0x30]
+    assert restrictions(r.write()?)?.protection.open_sections.is_empty()
+    assert was_open([139, 1]) && !was_open([139, 0]) && was_open([188, 3, 0, 139, 0, 139, 1]) && !was_open([188, 3, 0, 139, 1]) && !was_open([188])
+}

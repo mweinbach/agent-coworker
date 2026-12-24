@@ -1,0 +1,150 @@
+/// What the author of a file restricted. The rest of the package doesn't look at these words. Rust doesn't read any of it.
+namespace doc_rtf
+
+/// Digits of the number that is kept of a password.
+priv const MAX_DIGITS: u64 = 8
+
+/// The restrictions of a document, and what of them can't come along.
+pub struct Restricted {
+    pub protection: doc_files.Protection
+    /// Sentences for people.
+    pub notes: Vec<str>
+}
+
+/// The words of a file about restrictions, as far as they are read.
+priv struct Words {
+    kind: Option<doc_files.EditKind> = .None
+    level: Option<i64> = .None
+    is_enforced: Option<bool> = .None
+    has_locked_styles: bool = false
+    enforces_styles: bool = false
+    key: u32 = 0
+    has_new_hash: bool = false
+    has_write_password: bool = false
+    has_exceptions: bool = false
+    is_recommended: bool = false
+    locks_theme: bool = false
+    locks_quick_styles: bool = false
+    open_sections: Vec<u64> = []
+    /// The section that is read now, and whether it can be changed in a protected form.
+    section: u64 = 0
+    is_open: bool = false
+}
+
+/// Reads the restrictions of a file for [[doc_files.wml.Parts]]. Without any, there is nothing in it.
+pub fn restrictions(bytes: [u8]) -> Restricted {
+    let w = Words {}
+    let tokens = Tokens {}
+    let depth: u64 = 0
+    // The depth of a group that is left out.
+    let skipped: Option<u64> = .None
+    let is_optional = false
+    loop {
+        let token = tokens.next(bytes)
+        let was_optional = is_optional
+        is_optional = false
+        match token {
+            .End => break
+            .Open => depth += 1
+            .Close => {
+                if skipped == .Some(depth) { skipped = .None }
+                if depth > 0 { depth -= 1 }
+            }
+            .Optional => is_optional = true
+            .Word => {
+                if skipped.is_some() { continue }
+                if was_optional {
+                    w.read_group(tokens.word, bytes, mut tokens)
+                    skipped = .Some(depth)
+                } else if is_hidden_from_text(tokens.word) || tokens.word == "footnote" { skipped = .Some(depth) } else { w.read_word(tokens.word, tokens.value) }
+            }
+            _ => {}
+        }
+    }
+    w.end_section()
+    w.finish()
+}
+
+/// Whether a word without a number, or with one, turns something on.
+priv fn is_on(value: Option<i64>) -> bool { value != .Some(0) }
+
+priv fn Words.read_word(mut w: Words, word: str, value: Option<i64>) {
+    match word {
+        "formprot" => w.kind = .Some(.Forms)
+        "revprot" => w.kind = .Some(.TrackedChanges)
+        // For versions that don't know read-only documents, those say that they allow comments.
+        "annotprot" => if w.kind != .Some(.ReadOnly) { w.kind = .Some(.Comments) }
+        "readprot" => w.kind = .Some(.ReadOnly)
+        "protlevel" => w.level = value
+        "enforceprot" => w.is_enforced = .Some(is_on(value))
+        "stylelock" => w.has_locked_styles = true
+        "stylelockenforced" => w.enforces_styles = true
+        "stylelocktheme" => w.locks_theme = true
+        "stylelockqfset" => w.locks_quick_styles = true
+        "readonlyrecommended" => w.is_recommended = true
+        "sectd" => w.is_open = false
+        "sectunlocked" => w.is_open = is_on(value)
+        "sect" => w.end_section()
+        _ => {}
+    }
+}
+
+/// Reads a group that a reader may leave out, up to its text.
+priv fn Words.read_group(mut w: Words, word: str, bytes: [u8], mut tokens: Tokens) {
+    match word {
+        "passwordhash" => w.has_new_hash = true
+        "writereservation" | "writereservhash" => if tokens.value != .Some(0) { w.has_write_password = true }
+        "protstart" => w.has_exceptions = true
+        "password" => {
+            let digits: u64 = 0
+            let key: u32 = 0
+            let at = tokens.at
+            while at < bytes.len && digits < MAX_DIGITS {
+                if hex_digit(bytes[at]) is .Some(digit) {
+                    key = key << 4 | digit.to_u32()
+                    digits += 1
+                } else if bytes[at] != ' ' && bytes[at] != '\r' && bytes[at] != '\n' { break }
+                at += 1
+            }
+            if digits == MAX_DIGITS { w.key = key }
+        }
+        _ => {}
+    }
+}
+
+priv fn Words.end_section(mut w: Words) {
+    if w.is_open && w.open_sections.len() < MAX_GROUPS { w.open_sections.push(w.section) }
+    w.section += 1
+}
+
+priv fn Words.finish(w: Words) -> Restricted {
+    let kind = w.kind
+    // The level says it again, and is there also when nothing is enforced.
+    if kind is .None && w.is_enforced == .Some(true) {
+        kind = match w.level ?? -1 {
+            0 => .Some(.TrackedChanges)
+            1 => .Some(.Comments)
+            2 => .Some(.Forms)
+            3 => .Some(.ReadOnly)
+            _ => .None
+        }
+    }
+    let p = doc_files.Protection {
+        limits_formatting: w.has_locked_styles && w.enforces_styles, locks_theme: w.locks_theme, locks_quick_styles: w.locks_quick_styles,
+        is_read_only_recommended: w.is_recommended,
+    }
+    // Older versions have no word for this, and enforce what is there.
+    if w.is_enforced ?? true { p.edit = kind }
+    p.is_enforced = p.edit.is_some() || p.limits_formatting
+    let notes: Vec<str> = []
+    if p.is_enforced {
+        if w.key != 0 { p.password = .Some(doc_files.Password.of_key(w.key, std.bytes.of_str("$kind ${w.section}"))) } else if w.has_new_hash {
+            notes.push("The password of the restrictions can't be taken over, so anybody can take them off in the new document.")
+        }
+        if w.has_exceptions { notes.push("Places that the author left open for changes are restricted too, because they can't be taken over.") }
+        if p.limits_formatting { notes.push("Which styles the author doesn't allow can't be taken over. Only other formatting is restricted.") }
+    }
+    if w.has_write_password { notes.push("The password for changing the file can't be taken over.") }
+    if p.edit == .Some(.Forms) { p.open_sections = w.open_sections.clone() }
+    Restricted { protection: p, notes }
+}

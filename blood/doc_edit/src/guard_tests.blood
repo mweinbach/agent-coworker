@@ -1,0 +1,296 @@
+/// Tries to get past the restrictions of a document.
+namespace doc_edit
+
+/// Puts settings and another body in a document.
+fn restricted(settings: str, body: str) -> Vec<u8> fails { Error, office_files.Error } {
+    let p = office_files.Package.open(with_body(sample("x")?, body)?, .Word)?
+    let old = p.text("word/settings.xml")?
+    let at = old.find("</w:settings>") catch { NotFound { .. } => fail error("There are no settings.") }
+    p.set("word/settings.xml", std.bytes.of_str("${old[..at]}$settings${old[at..]}"))
+    p.save()?
+}
+
+fn protected(kind: str) -> str { "<w:documentProtection w:edit=\"$kind\" w:enforcement=\"1\"/>" }
+
+fn open_for_all(id: u64, inner: str) -> str { "<w:permStart w:id=\"$id\" w:edGrp=\"everyone\"/>$inner<w:permEnd w:id=\"$id\"/>" }
+
+/// What an operation says, with the kind of its error.
+fn told(mut e: Editor, op: str) -> str fails { Error } {
+    let done = try e.run(single_op(op)?)
+    match done {
+        .Ok(_) => "ok"
+        .Err(Error { message, kind }) => if kind == .Restricted { "restricted" } else { "$message" }
+    }
+}
+
+fn guarded_editor(settings: str, body: str) -> Editor fails { Error, office_files.Error } { Editor.new(open_file(restricted(settings, body)?)?, EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", pictures: sample_options(false).pictures }) }
+
+fn id_at(e: Editor, i: u64) -> str { targets_of(e.docx).paras[i].0.clone() }
+
+test "nothing in a read-only document can be changed but what is open for everyone" {
+    let e = guarded_editor(protected("readOnly"), "${para_of(words("closed"))}${para_of("${words("a ")}${open_for_all(1, words("open"))}${words(" b")}")}")?
+    let before = state_of(e)
+    let (first, second) = (id_at(e, 0), id_at(e, 1))
+    assert told(mut e, "{'op':'set_text','block':'$first','text':'other'}")? == "restricted"
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':1,'text':'other'}")? == "restricted"
+    assert told(mut e, "{'op':'delete_text','block':'$second','start':1,'end':4}")? == "restricted"
+    assert told(mut e, "{'op':'split_block','block':'$first','offset':3}")? == "restricted"
+    assert told(mut e, "{'op':'join_blocks','block':'$first'}")? == "restricted"
+    assert told(mut e, "{'op':'add_comment','block':'$first','text':'Why?'}")? == "restricted"
+    assert told(mut e, "{'op':'delete','block':'$second'}")? == "restricted"
+    assert told(mut e, "{'op':'replace_text','find':'e','replace':'x'}")? == "restricted"
+    assert state_of(e) == before
+    // At its edges, in it, and all of it.
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':2,'text':'<'}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':7,'text':'>'}")? == "ok"
+    assert e.para(e.find_para(second)?).text == "a <open> b"
+    assert told(mut e, "{'op':'format_text','block':'$second','find':'open','text_format':{'bold':true}}")? == "ok"
+    assert told(mut e, "{'op':'replace_text','find':'open','replace':'free'}")? == "ok"
+    assert told(mut e, "{'op':'delete_text','block':'$second','start':2,'end':8}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':2,'text':'new'}")? == "ok"
+    assert told(mut e, "{'op':'split_block','block':'$second','offset':5}")? == "ok"
+    assert e.para(e.find_para(second)?).text == "a new"
+    assert body_xml(e.docx).contains("<w:permEnd w:id=\"1\"/><w:r><w:t xml:space=\"preserve\"> b</w:t></w:r>")
+}
+
+test "the error says what is allowed and has a kind of its own" {
+    let e = guarded_editor(protected("comments"), para_of(words("text")))?
+    let done = try e.run(single_op("{'op':'delete','block':'${id_at(e, 0)}'}")?)
+    let .Err(wrong) = done else { fail error("It worked.") }
+    assert wrong.kind == .Restricted
+    assert wrong.message == "This changes a place that is restricted. Nothing was changed. The author only allows comments, and changes in places that are open for everyone. The restrictions can be overridden, but only when the user says so: ask them first."
+    let all = try apply(restricted(protected("comments"), para_of(words("text")))?, sample_ops("[{'op':'set_properties','title':'T'}]")?, EditOptions {})
+    let .Err(one) = all else { fail error("It worked.") }
+    assert one.kind == .Restricted && one.message.starts_with("operations[0]: This changes something that belongs to all of the document. Nothing was changed. The author") && !one.message.ends_with("Nothing was changed.")
+}
+
+test "comments can be added and answered where only they are allowed" {
+    let e = guarded_editor(protected("comments"), para_of(words("some text")))?
+    let id = id_at(e, 0)
+    let before = body_xml(e.docx)
+    assert told(mut e, "{'op':'add_comment','block':'$id','find':'text','text':'Why?'}")? == "ok"
+    let comment = comments(e.docx)[0].id.clone()
+    assert told(mut e, "{'op':'reply_comment','comment':'$comment','text':'So.'}")? == "ok"
+    assert told(mut e, "{'op':'resolve_comment','comment':'$comment'}")? == "ok"
+    assert comments(e.docx).len() == 2
+    for op in ["{'op':'insert_text','block':'$id','offset':4,'text':'x'}", "{'op':'format_text','block':'$id','find':'text','text_format':{'bold':true}}", "{'op':'add_footnote','block':'$id','text':'x'}", "{'op':'accept_changes'}"] {
+        assert told(mut e, op)? != "ok"
+    }
+    assert told(mut e, "{'op':'delete_comment','comment':'$comment'}")? == "ok"
+    assert comments(e.docx).is_empty()
+    assert e.para(e.find_para(id)?).text == "some text" && !body_xml(e.docx).contains("comment")
+    assert before.contains("some text")
+}
+
+test "comments of a read-only document belong to the text that they are on" {
+    let p = office_files.Package.open(commented("${para_of("${open_for_all(1, "${words("open")}<w:commentRangeStart w:id=\"0\"/>${words("one")}${comment_end(0)}")}${words("closed")}")}")?, .Word)?
+    let old = p.text("word/settings.xml")?
+    p.set("word/settings.xml", std.bytes.of_str(old.replace("</w:settings>", "${protected("readOnly")}</w:settings>")))
+    let e = Editor.new(open_file(p.save()?)?, sample_options(false))
+    let id = id_at(e, 0)
+    let start = e.version()
+    for op in ["{'op':'reply_comment','comment':'0','text':'So.'}", "{'op':'resolve_comment','comment':'0'}", "{'op':'delete_comment','comment':'0'}", "{'op':'add_comment','block':'$id','start':0,'end':4,'text':'Me too'}"] {
+        assert told(mut e, op)? == "ok"
+        let _ = e.restore(start)
+    }
+    // The same on text that isn't open.
+    let bytes = restricted(protected("readOnly"), para_of("${open_for_all(1, words("open"))}${words("closed")}"))?
+    let made = apply(bytes, sample_ops("[{'op':'add_comment','block':'${ids_of(bytes)?[0]}','find':'closed','text':'Why?'}]")?, EditOptions { restrictions: .Override })?
+    let other = Editor.new(open_file(made.bytes)?, sample_options(false))
+    for op in ["{'op':'reply_comment','comment':'0','text':'So.'}", "{'op':'resolve_comment','comment':'0'}", "{'op':'delete_comment','comment':'0'}"] { assert told(mut other, op)? == "restricted" }
+}
+
+test "all changes are tracked where the author wants that, and stay" {
+    let bytes = restricted(protected("trackedChanges"), "${para_of(words("one two"))}${para_of(words("three"))}${para_of(words("four"))}")?
+    let e = Editor.new(open_file(bytes)?, EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z" })
+    assert e.track
+    let (first, second) = (id_at(e, 0), id_at(e, 1))
+    for op in [
+        "{'op':'insert_text','block':'$first','offset':3,'text':' and'}", "{'op':'delete_text','block':'$first','start':0,'end':2}", "{'op':'split_block','block':'$second','offset':2}",
+        "{'op':'format_text','block':'$second','text_format':{'bold':true}}", "{'op':'insert','after':'$second','blocks':[{'type':'paragraph','text':'new'},{'type':'table','rows':[['a']]}]}",
+        "{'op':'add_footnote','block':'$first','text':'note'}", "{'op':'delete','block':'$second'}", "{'op':'set_list','block':'$first','kind':'bullet'}", "{'op':'add_comment','block':'$first','text':'c'}",
+    ] { assert "$op ${told(mut e, op)?}" == "$op ok" }
+    assert told(mut e, "{'op':'accept_changes'}")? == "restricted"
+    assert told(mut e, "{'op':'reject_changes'}")? == "restricted"
+    assert told(mut e, "{'op':'page_setup','page':{'size':'a4'}}")? == "restricted"
+    e.track = false
+    assert told(mut e, "{'op':'insert_text','block':'$first','offset':0,'text':'x'}")? == "restricted"
+    e.track = true
+    e.set_restraint(.Override)
+    assert told(mut e, "{'op':'reject_changes'}")? == "ok"
+    assert shown(e.docx).contains("one two") && shown(e.docx).contains("three")
+    // A list of operations that asks for no tracking gets none of them done.
+    let all = try apply(bytes, sample_ops("[{'op':'insert_text','block':'$first','offset':0,'text':'x'}]")?, sample_options(false))
+    assert all.is_err()
+}
+
+test "only fields and controls of a form can be filled in" {
+    let field = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"Text1\"/><w:enabled/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r>${field_mark("separate")}${words("result")}${field_mark("end")}"
+    let e = guarded_editor(protected("forms"), "${para_of("${words("Name: ")}$field${words(".")}")}${para_of("${words("City: ")}${control_of(words("where"))}")}${para_of(words("end"))}")?
+    let (name, city, end) = (id_at(e, 0), id_at(e, 1), id_at(e, 2))
+    assert told(mut e, "{'op':'insert_text','block':'$name','offset':2,'text':'x'}")? == "restricted"
+    assert told(mut e, "{'op':'insert_text','block':'$end','offset':2,'text':'x'}")? == "restricted"
+    assert told(mut e, "{'op':'insert_text','block':'$name','offset':6,'text':'my '}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$name','offset':15,'text':'!'}")? == "ok"
+    assert e.para(e.find_para(name)?).text == "Name: my result!."
+    // A field that was emptied can be filled in again.
+    assert told(mut e, "{'op':'delete_text','block':'$name','start':6,'end':16}")? == "ok"
+    assert e.para(e.find_para(name)?).text == "Name: ."
+    assert told(mut e, "{'op':'insert_text','block':'$name','offset':6,'text':'Ada'}")? == "ok"
+    assert e.para(e.find_para(name)?).text == "Name: Ada."
+    assert body_xml(e.docx).contains("FORMTEXT")
+    assert told(mut e, "{'op':'insert_text','block':'$city','offset':11,'text':' to'}")? == "ok"
+    assert told(mut e, "{'op':'delete_text','block':'$city','start':6,'end':14}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$city','offset':6,'text':'Rome'}")? == "ok"
+    assert body_xml(e.docx).contains("<w:sdtContent><w:r><w:t") && e.para(e.find_para(city)?).text == "City: Rome"
+    assert told(mut e, "{'op':'delete','block':'$city'}")? == "restricted"
+}
+
+test "sections of a form that aren't protected are open, but not their settings" {
+    let open_section = "<w:p><w:pPr><w:sectPr><w:formProt w:val=\"0\"/></w:sectPr></w:pPr>${words("free")}</w:p>"
+    let e = guarded_editor(protected("forms"), "$open_section${para_of(words("closed"))}")?
+    let (free, closed) = (id_at(e, 0), id_at(e, 1))
+    assert told(mut e, "{'op':'set_text','block':'$free','text':'anything'}")? == "ok"
+    assert told(mut e, "{'op':'insert','before':'$free','markdown':'# New'}")? == "ok"
+    assert told(mut e, "{'op':'set_text','block':'$closed','text':'anything'}")? == "restricted"
+    assert told(mut e, "{'op':'insert','after':'$closed','markdown':'# New'}")? == "restricted"
+    assert told(mut e, "{'op':'insert','before':'$free','blocks':[{'type':'section_break'}]}")? == "restricted"
+    assert told(mut e, "{'op':'delete','block':'$free','to':'$closed'}")? == "restricted"
+    assert told(mut e, "{'op':'page_setup','section':1,'page':{'size':'a4'}}")? == "restricted"
+}
+
+test "only styles can be used where the author limits formatting" {
+    let e = guarded_editor("<w:documentProtection w:formatting=\"1\" w:enforcement=\"1\"/>", "${para_of(words("one two"))}${para_of("<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>")}")?
+    let (first, second) = (id_at(e, 0), id_at(e, 1))
+    assert told(mut e, "{'op':'format_text','block':'$first','text_format':{'bold':true}}")? == "restricted"
+    assert told(mut e, "{'op':'format_paragraph','block':'$first','paragraph_format':{'align':'center'}}")? == "restricted"
+    assert told(mut e, "{'op':'insert','after':'$first','markdown':'some *slanted* text'}")? == "restricted"
+    assert told(mut e, "{'op':'define_style','name':'Own','text_format':{'bold':true}}")? == "restricted"
+    assert told(mut e, "{'op':'format_paragraph','block':'$first','paragraph_format':{'style':'Heading 1'}}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$first','offset':3,'text':' more'}")? == "ok"
+    assert told(mut e, "{'op':'insert_text','block':'$second','offset':4,'text':' more'}")? == "ok"
+    assert told(mut e, "{'op':'format_text','block':'$second','text_format':{'clear':true}}")? == "ok"
+    assert told(mut e, "{'op':'split_block','block':'$first','offset':5}")? == "ok"
+    assert told(mut e, "{'op':'insert','after':'$first','blocks':[{'type':'heading','level':2,'text':'T'}]}")? == "ok"
+}
+
+test "a style that the author locked can't be used" {
+    let bytes = restricted("<w:documentProtection w:formatting=\"1\" w:enforcement=\"1\"/>", "${para_of(words("one"))}<w:p><w:pPr><w:pStyle w:val=\"Heading2\"/></w:pPr>${words("two")}</w:p>")?
+    let p = office_files.Package.open(bytes, .Word)?
+    let old = p.text("word/styles.xml")?
+    assert old.contains("w:styleId=\"Heading2\"")
+    let new = old.replace("<w:name w:val=\"heading 2\"/>", "<w:name w:val=\"heading 2\"/><w:locked/>").replace("<w:name w:val=\"Heading 2\"/>", "<w:name w:val=\"Heading 2\"/><w:locked/>")
+    assert new.contains("<w:locked/>")
+    p.set("word/styles.xml", std.bytes.of_str(new))
+    let e = Editor.new(open_file(p.save()?)?, sample_options(false))
+    let (first, second) = (id_at(e, 0), id_at(e, 1))
+    assert told(mut e, "{'op':'format_paragraph','block':'$first','paragraph_format':{'style':'Heading 2'}}")? == "restricted"
+    assert told(mut e, "{'op':'format_paragraph','block':'$first','paragraph_format':{'style':'Heading 1'}}")? == "ok"
+    // Where it is used, it can go on.
+    assert told(mut e, "{'op':'split_block','block':'$second','offset':1}")? == "ok"
+}
+
+test "a built-in style that the document doesn't have yet can be locked too" {
+    let samples: Vec<(str, str)> = [
+        ("w:defLockedState=\"1\"><w:lsdException w:name=\"heading 5\"/>", "restricted"), ("w:defLockedState=\"1\"><w:lsdException w:name=\"heading 5\" w:locked=\"0\"/>", "ok"),
+        ("w:defLockedState=\"0\"><w:lsdException w:name=\"heading 5\" w:locked=\"1\"/>", "restricted"), ("w:defLockedState=\"0\">", "ok"), ("w:defLockedState=\"1\">", "restricted"),
+    ]
+    for (latent, wanted) in samples {
+        let p = office_files.Package.open(restricted("<w:documentProtection w:formatting=\"1\" w:enforcement=\"1\"/>", para_of(words("one")))?, .Word)?
+        let old = p.text("word/styles.xml")?
+        assert !old.contains("latentStyles")
+        let gone = [part.clone() for part in old.split("<w:style ") if part.contains("\"Heading5\"") && part.contains("heading 5")]
+        assert gone.len() == 1
+        old = old.replace("<w:style ${gone[0].split("</w:style>")[0]}</w:style>", "")
+        assert !old.contains("heading 5")
+        let at = old.find("</w:docDefaults>")? + 16
+        p.set("word/styles.xml", std.bytes.of_str("${old[..at]}<w:latentStyles $latent</w:latentStyles>${old[at..]}"))
+        let e = Editor.new(open_file(p.save()?)?, sample_options(false))
+        let first = id_at(e, 0)
+        let said = told(mut e, "{'op':'format_paragraph','block':'$first','paragraph_format':{'style':'Heading 5'}}")?
+        assert "$latent $said" == "$latent $wanted"
+    }
+}
+
+fn locked_control(lock: str, inner: str) -> str { control_of(inner).replace("</w:sdtPr>", "<w:lock w:val=\"$lock\"/></w:sdtPr>") }
+
+test "locked content controls hold without any other restriction" {
+    for lock in ["sdtLocked", "contentLocked", "sdtContentLocked", "unlocked"] {
+        let e = guarded_editor("", "${para_of(words("before"))}${locked_control(lock, para_of(words("inside")))}${para_of("${words("a")}${locked_control(lock, words("in"))}")}")?
+        let (first, inside, last) = (id_at(e, 0), id_at(e, 1), id_at(e, 2))
+        let (keeps_control, keeps_content) = (lock.starts_with("sdt"), lock.contains("ontentLocked"))
+        let wanted = if keeps_content { "restricted" } else { "ok" }
+        let start = e.version()
+        assert told(mut e, "{'op':'set_text','block':'$first','text':'other'}")? == "ok"
+        for op in [
+            "{'op':'insert_text','block':'$inside','offset':2,'text':'x'}", "{'op':'insert_text','block':'$last','offset':2,'text':'x'}", "{'op':'format_text','block':'$inside','text_format':{'bold':true}}",
+            "{'op':'split_block','block':'$inside','offset':2}", "{'op':'replace_text','find':'in','replace':'out'}",
+        ] {
+            assert "$lock $op ${told(mut e, op)?}" == "$lock $op $wanted"
+            let _ = e.restore(start)
+        }
+        // Behind the control is not in it.
+        assert told(mut e, "{'op':'insert_text','block':'$last','offset':3,'text':'x'}")? == "ok"
+        let _ = e.restore(start)
+        let gone = told(mut e, "{'op':'delete','block':'$first','to':'$last'}")?
+        assert "$lock $gone" == "$lock ${if keeps_control { "restricted" } else { "ok" }}"
+    }
+}
+
+test "a password is needed to take the restrictions off, or an override" {
+    let bytes = restricted("", para_of(words("text")))?
+    let made = apply(bytes, sample_ops("[{'op':'set_text','block':'${ids_of(bytes)?[0]}','text':'done'},{'op':'restrict_editing','edit':'read_only','password':'Geheim'}]")?, sample_options(false))?.bytes
+    let e = Editor.new(open_file(made)?, sample_options(false))
+    let id = id_at(e, 0)
+    assert e.docx.formats.settings.protection.enforced() == .Some(.ReadOnly)
+    assert told(mut e, "{'op':'set_text','block':'$id','text':'x'}")? == "restricted"
+    for op in ["{'op':'stop_restricting'}", "{'op':'stop_restricting','password':'geheim'}", "{'op':'restrict_editing','edit':'comments'}", "{'op':'restrict_editing','edit':'comments','password':'new','current_password':'no'}"] {
+        let done = try e.run(single_op(op)?)
+        let .Err(wrong) = done else { fail error("It worked: $op") }
+        assert wrong.kind == .WrongPassword
+    }
+    let start = e.version()
+    assert told(mut e, "{'op':'restrict_editing','edit':'comments','current_password':'Geheim'}")? == "ok"
+    assert told(mut e, "{'op':'stop_restricting'}")? == "ok"
+    assert told(mut e, "{'op':'set_text','block':'$id','text':'x'}")? == "ok"
+    let _ = e.restore(start)
+    assert told(mut e, "{'op':'stop_restricting','password':'Geheim'}")? == "ok"
+    let _ = e.restore(start)
+    // Changes with an override leave the restrictions in the file.
+    e.set_restraint(.Override)
+    assert told(mut e, "{'op':'set_text','block':'$id','text':'x'}")? == "ok"
+    let again = Editor.new(open_file(e.docx.save()?)?, sample_options(false))
+    assert told(mut again, "{'op':'set_text','block':'$id','text':'y'}")? == "restricted"
+    assert told(mut e, "{'op':'stop_restricting'}")? == "ok"
+    assert e.docx.restrictions().is_empty()
+}
+
+test "an override is for one document or one list of operations" {
+    let bytes = restricted(protected("readOnly"), para_of(words("text")))?
+    let ops = sample_ops("[{'op':'set_text','block':'${ids_of(bytes)?[0]}','text':'other'}]")?
+    let plain = try apply(bytes, ops, EditOptions {})
+    assert plain.is_err()
+    let made = apply(bytes, ops, EditOptions { restrictions: .Override })?
+    assert made.docx.formats.settings.protection.enforced() == .Some(.ReadOnly)
+    let after = try apply(made.bytes, sample_ops("[{'op':'set_text','block':'${ids_of(bytes)?[0]}','text':'again'}]")?, EditOptions {})
+    assert after.is_err()
+}
+
+test "a list of operations can't lift restrictions without a password or the override" {
+    let bytes = restricted(protected("readOnly"), para_of(words("text")))?
+    let set = "{'op':'set_text','block':'${ids_of(bytes)?[0]}','text':'other'}"
+    for lift in ["{'op':'stop_restricting'}", "{'op':'stop_restricting','password':'any'}", "{'op':'restrict_editing','edit':'none'}", "{'op':'restrict_editing','edit':'comments'}"] {
+        for list in ["[$lift]", "[$lift,$set]"] {
+            let done = try apply(bytes, sample_ops(list)?, EditOptions {})
+            let .Err(wrong) = done else { fail error("It worked: $list") }
+            assert "$list ${wrong.kind}" == "$list ${ErrorKind.Restricted}"
+            assert wrong.message.starts_with("operations[0]: This would lift what the author restricted. Nothing was changed.")
+        }
+    }
+    let lifted = apply(bytes, sample_ops("[{'op':'stop_restricting'},$set]")?, EditOptions { restrictions: .Override })?
+    assert lifted.docx.restrictions().is_empty()
+    // What the same list restricted, it can lift.
+    let free = restricted("", para_of(words("text")))?
+    let both = apply(free, sample_ops("[{'op':'restrict_editing','edit':'read_only'},{'op':'stop_restricting'}]")?, EditOptions {})?
+    assert both.docx.restrictions().is_empty()
+}

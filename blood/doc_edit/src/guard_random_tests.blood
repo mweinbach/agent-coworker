@@ -1,0 +1,181 @@
+/// Random operations on restricted documents. What isn't open has to stay as it is, byte for byte, which is looked at in the
+/// text of the file, and so in another way than the guard does it.
+namespace doc_edit
+
+/// A text without what is between a start and the next end after it, and how many of those there were.
+fn cut_out(text: str, start: str, end: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let first = text.find_from(start, from) catch { NotFound { .. } => break }
+        out.push(text[from..first])
+        out.push("[")
+        let last = text.find_from(end, first) catch { NotFound { .. } => text.len() }
+        from = std.num.min(last + end.len(), text.len())
+        out.push("]")
+    }
+    out.push(text[from..])
+    out
+}
+
+/// A text without all elements that start like this and have nothing in them.
+fn without(text: str, starts: [str]) -> str {
+    let out = text.clone()
+    for start in starts { out = cut_out(out, start, "/>").replace("[]", "") }
+    out
+}
+
+/// What of the document has to stay the same.
+fn closed_part(e: Editor, kind: str) -> str {
+    let out = ""
+    for tree in e.docx.trees() {
+        let name = e.docx.part_of(tree)
+        let text = e.xml(tree).write() catch { office_files.Error { message } => message }
+        if name == "word/document.xml" {
+            for id in ["1", "2", "3", "5"] { text = cut_out(text, "<w:permStart w:id=\"$id\"", "<w:permEnd w:id=\"$id\"/>") }
+            if kind == "forms" {
+                text = cut_out(text, "<w:sdtContent>", "</w:sdtContent>")
+                text = cut_out(text, "<w:fldChar w:fldCharType=\"separate\"/></w:r>", "<w:r><w:fldChar w:fldCharType=\"end\"/>")
+            }
+            if kind == "comments" {
+                text = without(text, ["<w:commentRangeStart ", "<w:commentRangeEnd "])
+                text = cut_out(text, "<w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference ", "</w:r>").replace("[]", "")
+                // A comment on part of a text makes two of it.
+                text = text.replace("</w:t></w:r><w:r><w:t xml:space=\"preserve\">", "").replace("\"></w:p>", "\"/>")
+            }
+            out.push("$name $text\n")
+        } else if name == "word/styles.xml" || name == "word/numbering.xml" || name == "word/footnotes.xml" {
+            // New ones come at the end, or between the two kinds of lists.
+            text = text.replace("</w:footnotes>", "").replace("</w:styles>", "").replace("</w:numbering>", "")
+            for tag in (if name == "word/styles.xml" { ["w:style"] } else if name == "word/footnotes.xml" { ["w:footnote"] } else { ["w:abstractNum"] }) {
+                for piece in text.split("<$tag ") { out.push("$name $piece\n") }
+            }
+        } else if !name.contains("comments") || kind != "comments" { out.push("$name $text\n") }
+    }
+    out
+}
+
+/// Whether all lines of one text are in the other one.
+fn lost_line(before: str, after: str) -> str {
+    let there: std.BTreeSet<str> = std.BTreeSet.new()
+    for line in after.lines() { let _ = there.insert("$line") }
+    for line in before.lines() {
+        if !there.contains(line) && !line.starts_with("word/styles.xml") && !line.starts_with("word/numbering.xml") {
+            for other in after.lines() { if other[..other.floor_char_boundary(30)] == line[..line.floor_char_boundary(30)] { return office_fixtures.difference("$other", "$line") } }
+            return "Lost: $line"
+        }
+    }
+    ""
+}
+
+fn text_box(inner: str) -> str {
+    "<w:r><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:drawing><wp:inline><wp:extent cx=\"99\" cy=\"99\"/><wp:docPr id=\"5\" name=\"Box\"/><a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:graphicData uri=\"x\"><wps:wsp xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:txbx><w:txbxContent>$inner</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice></mc:AlternateContent></w:r>"
+}
+
+/// A text with everything that a restriction can go wrong at: exceptions in a paragraph, over paragraphs, one in another one,
+/// ones that overlap, without an end or a start, for somebody else, and in cells, text boxes, fields, and controls.
+fn mixed_body() -> str {
+    let form = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"Text1\"/><w:enabled/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r>${field_mark("separate")}${words("filled")}${field_mark("end")}"
+    let out = ""
+    out.push(para_of("${words("closed one ")}${open_for_all(1, words("open one"))}${words(" closed two")}"))
+    out.push(para_of("${words("closed three")}<w:permStart w:id=\"2\" w:edGrp=\"everyone\"/>${words("open two")}"))
+    out.push(para_of(words("open three")))
+    out.push("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("open cell"))}</w:tc><w:tc>${para_of(words("open too"))}</w:tc></w:tr></w:tbl>")
+    out.push(para_of("${words("open four")}<w:permEnd w:id=\"2\"/>${words("closed four")}"))
+    out.push("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"99\"/><w:gridCol w:w=\"99\"/></w:tblGrid><w:tr><w:tc>${para_of(words("closed cell"))}</w:tc><w:tc>${para_of(open_for_all(3, words("open inside")))}</w:tc></w:tr><w:tr><w:tc>${para_of(words("closed row"))}</w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>")
+    out.push(para_of("<w:permStart w:id=\"7\" w:ed=\"somebody@example.com\"/>${words("closed for others")}<w:permEnd w:id=\"7\"/><w:permStart w:id=\"8\" w:edGrp=\"everyone\"/>${words("closed without end")}"))
+    out.push(para_of("${words("closed five")}<w:permEnd w:id=\"9\"/>${text_box("${para_of(words("closed box"))}${para_of(open_for_all(5, words("open box")))}")}"))
+    out.push(para_of("${words("closed name ")}$form${words(" closed city ")}${control_of(words("somewhere"))}${words(" closed")}"))
+    out.push(control_of("${para_of(words("block one"))}${para_of(words("block two"))}"))
+    out.push(para_of("${words("closed six")}<w:footnoteReference w:id=\"1\"/>"))
+    out
+}
+
+fn mixed_file(kind: str) -> Vec<u8> fails { Error, office_files.Error } {
+    let first = sample("x")?
+    let noted = run_sample(first, "[{'op':'add_footnote','block':'${ids_of(first)?[0]}','text':'a closed note'}]", false)?.bytes
+    let p = office_files.Package.open(with_body(noted, mixed_body())?, .Word)?
+    let old = p.text("word/settings.xml")?
+    p.set("word/settings.xml", std.bytes.of_str(old.replace("</w:settings>", "${protected(kind)}</w:settings>")))
+    p.save()?
+}
+
+/// Everything that can be named, with the texts of headers, notes, and boxes.
+fn all_targets(e: Editor) -> Targets {
+    let out = targets_of(e.docx)
+    for tree in e.docx.trees() {
+        for node in e.xml(tree).find_all(e.xml(tree).root(), "p") {
+            let at = doc_files.At { tree, node }
+            let id = e.id_of(at)
+            if !id.is_empty() { out.paras.push((id, e.para(at).text.len())) }
+        }
+    }
+    out
+}
+
+/// Runs operations, and gives how many were allowed or what went wrong.
+fn attack(file: [u8], kind: str, seed: u64, steps: u64) -> (u64, str) fails { Error } {
+    let d = Dice { state: seed }
+    let e = Editor.new(open_file(file)?, sample_options(d.chance(30)))
+    let first = closed_part(e, kind)
+    let log = ""
+    let worked: u64 = 0
+    for _ in 0..steps {
+        let text = random_op(mut d, all_targets(e), .All)
+        let before = state_of(e)
+        let done = try e.run(single_op(text)?)
+        if done is .Err(_) {
+            if state_of(e) != before { return (worked, "seed $seed\n${log}$text\nThe failure changed something.") }
+            continue
+        }
+        log.push("$text\n")
+        if state_of(e) != before { worked += 1 }
+        let lost = lost_line(first, closed_part(e, kind))
+        if !lost.is_empty() { return (worked, "seed $seed\n$log$lost") }
+    }
+    (worked, "")
+}
+
+test "random operations change nothing that is closed" {
+    for kind in ["readOnly", "comments", "forms"] {
+        let file = mixed_file(kind)?
+        let all: u64 = 0
+        for seed in 0..60 {
+            let (worked, wrong) = attack(file, kind, seed * 7919 + 5, 25)?
+            assert wrong == ""
+            all += worked
+        }
+        // Some of them are in open places.
+        assert all > 60
+    }
+}
+
+test "rejecting all changes of a document with tracked changes gives the one before" {
+    let file = mixed_file("trackedChanges")?
+    let all: u64 = 0
+    for seed in 0..40 {
+        let d = Dice { state: seed * 104729 + 3 }
+        let e = Editor.new(open_file(file)?, EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z" })
+        let was = outline(e.docx)
+        let log = ""
+        for _ in 0..12 {
+            let text = random_op(mut d, all_targets(e), .All)
+            // The text of a note stays in the file without its mark.
+            if text.contains("add_footnote") { continue }
+            let before = state_of(e)
+            let done = try e.run(single_op(text)?)
+            if done is .Ok(_) {
+                log.push("$text\n")
+                if state_of(e) != before { all += 1 }
+            }
+        }
+        e.set_restraint(.Override)
+        let _ = try e.run(.RejectChanges(ChangesOp {}))
+        let ids: Vec<str> = []
+        for comment in comments(e.docx) { ids.push(comment.id.clone()) }
+        for id in ids { let _ = try e.run(.DeleteComment(id.clone())) }
+        let now = outline(e.docx)
+        assert "$seed $log${office_fixtures.difference(now, was)}" == "$seed $log"
+    }
+    assert all > 60
+}

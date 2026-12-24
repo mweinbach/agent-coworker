@@ -266,8 +266,8 @@ fn Play.run(mut p: Play, action: str) -> str
             p.d.s.press(mut p.d.fonts, at)
         }
         "all" => p.d.s.select_all()
-        "undo" => return "${p.d.s.undo()}"
-        "redo" => return "${p.d.s.redo()}"
+        "undo" => return "${p.d.s.undo()?}"
+        "redo" => return "${p.d.s.redo()?}"
         "copy" | "cut" => {
             let clip = if verb == "cut" { p.d.s.cut()? } else { p.d.s.copy_selection() }
             return p.keep_clip(clip)
@@ -322,7 +322,7 @@ fn Play.run(mut p: Play, action: str) -> str
             }
             return said.trim()
         }
-        "tracking" => p.d.s.set_tracking(rest == "on")
+        "tracking" => p.d.s.set_tracking(rest == "on")?
         "show" => p.d.s.set_show_changes(rest == "on")
         "changes" => {
             let said: Vec<str> = []

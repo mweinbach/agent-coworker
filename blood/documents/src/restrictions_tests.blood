@@ -1,0 +1,122 @@
+/// Files whose author restricted editing, as the tools treat them.
+namespace documents
+
+/// Puts settings in a new document.
+fn restricted_file(settings: str) -> Vec<u8> fails { Error, doc_edit.Error, office_files.Error } {
+    let p = office_files.Package.open(document("# One\n\ntext")?, .Word)?
+    let old = p.text("word/settings.xml")?
+    let at = old.find("</w:settings>") catch { NotFound { .. } => fail error("There are no settings.") }
+    p.set("word/settings.xml", bytes_of("${old[..at]}$settings${old[at..]}"))
+    p.save()?
+}
+
+fn signed_file() -> Vec<u8> fails { doc_edit.Error, office_files.Error } {
+    let p = office_files.Package.open(document("text")?, .Word)?
+    p.add_part("_xmlsignatures/origin.sigs", "application/vnd.openxmlformats-package.digital-signature-origin", [])?
+    let _ = p.relate("", "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin", .Part("_xmlsignatures/origin.sigs"))?
+    p.save()?
+}
+
+const READ_ONLY: str = "<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\"/>"
+const ASK_FIRST: str = "doc_edit refuses changes that the author doesn't allow. Restrictions can be overridden, but only when the user says so: ask them first.\n"
+const ADD: str = "[{'op': 'insert', 'at': 'end', 'markdown': 'Added'}]"
+
+test "a file that is read says what its author restricted" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        let whole = read_file(mut fonts, restricted_file(READ_ONLY)?, "a.docx", ReadRequest {}, quiet())?
+        assert whole.starts_with("Note: Editing is restricted: this document can only be read.\n${ASK_FIRST}1 page, ")
+        let part = read_file(mut fonts, restricted_file(READ_ONLY)?, "a.docx", ReadRequest { start: .Some(1) }, quiet())?
+        assert part.starts_with("Note: Editing is restricted: this document can only be read.\n${ASK_FIRST}Blocks 1-2 of 2.\n")
+        // Nothing is said of what isn't enforced.
+        let free = read_file(mut fonts, restricted_file("<w:documentProtection w:edit=\"readOnly\"/>")?, "a.docx", ReadRequest {}, quiet())?
+        assert free.starts_with("1 page, ")
+        let signed = read_file(mut fonts, signed_file()?, "a.docx", ReadRequest {}, quiet())?
+        assert signed.starts_with("Note: This document is digitally signed. Any change breaks the signature.\ndoc_edit refuses to change it, except in a new file without the signature when the user wants that.\n")
+    }
+}
+
+test "an edit keeps to the restrictions, and a caller can override them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let file = restricted_file(READ_ONLY)?
+        for new_name in ["a.docx", "b.docx"] {
+            let refused = try edit_file(mut fonts, file, "a.docx", new_name, ops_of(ADD)?, doc_edit.EditOptions {}, quiet())
+            let .Err(wrong) = refused else { fail error("It was changed.") }
+            assert wrong.kind == .Restricted
+        }
+        let made = edit_file(mut fonts, file, "a.docx", "a.docx", ops_of(ADD)?, doc_edit.EditOptions { restrictions: .Override }, quiet())?
+        assert made.report.starts_with("Note: The restrictions of the author didn't count for this change. The file still has them.\n1. ")
+        assert to_text(made.bytes)?.contains("Added") && made.docx.restrictions().protection.enforced() == .Some(.ReadOnly)
+        // An agent doesn't get around the override by taking the restrictions off first.
+        let lifting = try edit_file(mut fonts, file, "a.docx", "a.docx", ops_of("[{'op': 'stop_restricting'}]")?, doc_edit.EditOptions {}, quiet())
+        let .Err(lifted) = lifting else { fail error("It was changed.") }
+        assert lifted.kind == .Restricted
+        // Others tell their kind too.
+        let other = try edit_file(mut fonts, file, "a.docx", "a.docx", ops_of("[{'op': 'stop_restricting'}, {'op': 'delete', 'block': 'none'}]")?, doc_edit.EditOptions { restrictions: .Override }, quiet())
+        let .Err(missing) = other else { fail error("It was changed.") }
+        assert missing.kind == .Other
+    }
+}
+
+test "a file with a password for changing it is changed as a copy" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let password = doc_files.Password.new("secret", bytes_of("seed"))?
+        let p = office_files.Package.open(document("# One")?, .Word)?
+        let xml = doc_files.Protection { write_password: .Some(password) }.write_xml()
+        // It is the first of the settings.
+        let old = p.text("word/settings.xml")?
+        let at = old.find_from(">", old.find("<w:settings")?)?
+        p.set("word/settings.xml", bytes_of("${old[..at + 1]}$xml${old[at + 1..]}"))
+        let locked = p.save()?
+        for same in ["x/a.docx", "x/A.docx", "x/./a.docx"] {
+            let refused = try edit_file(mut fonts, locked, "x/a.docx", same, ops_of(ADD)?, doc_edit.EditOptions {}, quiet())
+            let .Err(wrong) = refused else { fail error("It was changed.") }
+            assert wrong.kind == .Restricted && wrong.message.contains("Pass 'output' with a new name")
+        }
+        let copy = edit_file(mut fonts, locked, "x/a.docx", "y/a.docx", ops_of(ADD)?, doc_edit.EditOptions {}, quiet())?
+        assert to_text(copy.bytes)?.contains("Added") && copy.docx.restrictions().protection.write_password.is_some()
+        let same = edit_file(mut fonts, locked, "x/a.docx", "x/a.docx", ops_of(ADD)?, doc_edit.EditOptions { restrictions: .Override }, quiet())?
+        assert to_text(same.bytes)?.contains("Added")
+    }
+}
+
+test "a signed file is only changed as a copy without the signature" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let file = signed_file()?
+        for (new_name, removes_signature) in [("a.docx", false), ("b.docx", false), ("a.docx", true)] {
+            let refused = try edit_file(mut fonts, file, "a.docx", new_name, ops_of(ADD)?, doc_edit.EditOptions { removes_signature }, quiet())
+            let .Err(wrong) = refused else { fail error("It was changed.") }
+            assert wrong.kind == .Signed
+        }
+        let made = edit_file(mut fonts, file, "a.docx", "b.docx", ops_of(ADD)?, doc_edit.EditOptions { removes_signature: true }, quiet())?
+        assert !made.docx.restrictions().is_signed && to_text(made.bytes)?.contains("Added")
+        // A file without a signature can be changed itself.
+        let _ = edit_file(mut fonts, document("text")?, "a.docx", "a.docx", ops_of(ADD)?, doc_edit.EditOptions { removes_signature: true }, quiet())?
+    }
+}
+
+test "restrictions of older files hold for the new one" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = new_fonts()
+        let rich = bytes_of("{\\rtf1\\annotprot\\readprot\\enforceprot1\\protlevel3{\\*\\protstart x}\\pard One\\par}")
+        let w = office_files.ArchiveWriter.new()
+        w.add("mimetype", bytes_of("application/vnd.oasis.opendocument.text"), false)
+        w.add("content.xml", bytes_of("<office:document-content xmlns:office=\"o\" xmlns:text=\"t\"><office:body><office:text><text:p>One</text:p></office:text></office:body></office:document-content>"), true)
+        w.add("settings.xml", bytes_of("<a xmlns:c=\"c\"><c:config-item c:name=\"ProtectForm\">true</c:config-item></a>"), true)
+        let samples: Vec<(str, Vec<u8>, doc_files.EditKind)> = [("a.rtf", rich, .ReadOnly), ("a.odt", w.finish([])?, .Forms)]
+        for (name, bytes, kind) in samples {
+            assert open(bytes)?.docx.restrictions().protection.enforced() == .Some(kind)
+            assert read_file(mut fonts, bytes, name, ReadRequest {}, quiet())?.contains("Note: Editing is restricted: ")
+            let refused = try edit_file(mut fonts, bytes, name, "b.docx", ops_of(ADD)?, doc_edit.EditOptions {}, quiet())
+            let .Err(wrong) = refused else { fail error("It was changed.") }
+            assert wrong.kind == .Restricted
+            let made = edit_file(mut fonts, bytes, name, "b.docx", ops_of(ADD)?, doc_edit.EditOptions { restrictions: .Override }, quiet())?
+            assert open(made.bytes)?.docx.restrictions().protection.enforced() == .Some(kind)
+        }
+        let tracked = open(bytes_of("{\\rtf1\\revprot\\pard One\\par}"))?
+        assert part_text(tracked.docx, "word/settings.xml")?.contains("<w:trackRevisions/>")
+    }
+}

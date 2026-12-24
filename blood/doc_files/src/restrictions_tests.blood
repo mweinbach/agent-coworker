@@ -1,0 +1,103 @@
+namespace doc_files
+
+const SALT_TEXT: str = "AAECAwQFBgcICQoLDA0ODw=="
+
+fn with_settings(settings: str, body: str) -> Docx fails { Error, office_files.Error } { Docx.open(document_with(body, [("settings", settings.clone())])?)? }
+
+fn protection_of(settings: str) -> Protection fails { Error, office_files.Error } { with_settings(settings, "<w:p/>")?.restrictions().protection }
+
+test "the keys of passwords are those of Word" {
+    // The example of the standard.
+    assert password_key("Example") == 0x64ceed7e
+    assert password_key("") == 0
+    // Only the first 15 characters count.
+    assert password_key("123456789012345") == password_key("1234567890123456789")
+    assert password_key("12345678901234") != password_key("123456789012345")
+    assert password_key("пароль") != password_key("пороль")
+}
+
+test "passwords are checked in both ways of writing them" {
+    let hashes = [
+        ("3", "MD5", "nC6fCROKis7WfKvVgpb03w==")
+        ("4", "SHA-1", "ccp4BxJWb09Td89+d1adlYS9eaM=")
+        ("12", "SHA-256", "viduoFBZtrJ6FwFQJZcRj0Ge7zcWhJyet2L7GC/ZmTo=")
+        ("13", "SHA-384", "YWmySZs9e3JG6l8GlS2Z7JnLh9/H8TsZVvFO35TG46HlXN4YMIz14QB9XxPTzu/W")
+        ("14", "SHA-512", "Qx1JqF31WqUjIvnHvRLlUz+L/8eYPiiYkTidF7n6vsA4sHkjPeQsrgShrC+i1j4W80Qy989WvFh9o8medsvJ3w==")
+    ]
+    for (sid, name, hash) in hashes {
+        let older = protection_of("<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"$sid\" w:cryptSpinCount=\"1000\" w:hash=\"$hash\" w:salt=\"$SALT_TEXT\"/>")?
+        let newer = protection_of("<w:documentProtection w:edit=\"readOnly\" w:enforcement=\"on\" w:algorithmName=\"$name\" w:spinCount=\"1000\" w:hashValue=\"$hash\" w:saltValue=\"$SALT_TEXT\"/>")?
+        assert older.password == newer.password
+        let .Some(password) = older.password else { fail error("no password") }
+        assert password.fits("Example")?
+        assert !password.fits("example")?
+        assert !password.fits("")?
+    }
+    // Some programs hash the password itself.
+    let plain = protection_of("<w:writeProtection w:algorithmName=\"SHA-256\" w:spinCount=\"1000\" w:hashValue=\"iajGPyszVgyIf8zO0bTNetMhtTGIuqIZBulhdiZDwpo=\" w:saltValue=\"$SALT_TEXT\"/>")?
+    let .Some(password) = plain.write_password else { fail error("no password") }
+    assert password.fits("Example")?
+    assert !password.fits("Exampl")?
+}
+
+test "a file can't make the check of a password take forever" {
+    for spins in ["4000000000", "99999999999999999999999", "-1", "many"] {
+        let p = protection_of("<w:documentProtection w:edit=\"forms\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"14\" w:cryptSpinCount=\"$spins\" w:hash=\"AAAA\" w:salt=\"AAAA\"/>")?
+        let .Some(password) = p.password else { fail error("no password") }
+        let checked = try password.fits("a")
+        assert checked.is_err()
+    }
+    // One of a sort that isn't known is still a password.
+    let p = protection_of("<w:documentProtection w:edit=\"forms\" w:enforcement=\"1\" w:cryptAlgorithmSid=\"1\" w:cryptSpinCount=\"1\" w:hash=\"AAAA\"/>")?
+    let .Some(password) = p.password else { fail error("no password") }
+    let checked = try password.fits("a")
+    assert checked.is_err()
+}
+
+test "a new password can be read again and has a salt of its own" {
+    let own = Password.new("Geheim", [1, 2, 3])?
+    let other = Password.new("Geheim", [1, 2, 4])?
+    assert own.salt.len() == SALT_SIZE && own.spins == 100_000 && own.kind == .Sha512
+    assert own.salt != other.salt && own.hash != other.hash
+    let p = Protection { edit: .Some(.Comments), is_enforced: true, limits_formatting: true, password: .Some(own), is_read_only_recommended: true, write_password: .Some(other) }
+    let read = protection_of("${p.write_xml()}${p.xml()}")?
+    assert read == p
+    if read.password is .Some(password) {
+        assert password.fits("Geheim")?
+        assert !password.fits("geheim")?
+    }
+    let empty = try Password.new("", [1])
+    assert empty.is_err()
+}
+
+test "restrictions that aren't enforced don't restrict" {
+    for settings in ["", "<w:documentProtection w:edit=\"readOnly\"/>", "<w:documentProtection w:edit=\"readOnly\" w:formatting=\"1\" w:enforcement=\"0\"/>", "<w:documentProtection w:edit=\"none\" w:enforcement=\"1\"/>"] {
+        let r = with_settings(settings, "<w:p/>")?.restrictions()
+        assert !r.protection.is_restricting() && r.is_empty()
+    }
+    let p = protection_of("<w:documentProtection w:edit=\"somethingNew\" w:enforcement=\"true\"/>")?
+    assert p.enforced() == .Some(.ReadOnly)
+}
+
+test "all restrictions are described" {
+    let body = "<w:p><w:permStart w:id=\"1\" w:edGrp=\"everyone\"/>${run("open")}<w:permEnd w:id=\"1\"/><w:permStart w:id=\"2\" w:ed=\"a@b\"/><w:permEnd w:id=\"2\"/></w:p><w:sdt><w:sdtPr><w:lock w:val=\"sdtContentLocked\"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt><w:p><w:pPr><w:sectPr><w:formProt w:val=\"0\"/></w:sectPr></w:pPr></w:p><w:sectPr/>"
+    let r = with_settings("<w:writeProtection w:recommended=\"1\"/><w:documentProtection w:edit=\"readOnly\" w:enforcement=\"1\"/><w:styleLockTheme/>", body)?.restrictions()
+    assert r.exceptions == 1 && r.named_exceptions == 1 && r.sections == 2 && r.open_sections == 1 && r.locked_controls == 1
+    assert std.text.join(r.describe(), "\n") == "Editing is restricted: only 1 place that the author left open for everyone can be changed.\n1 more place is only open for people that the author named.\nThe author recommends to open this file only for reading.\n1 content control is locked by the author.\nThe theme is locked."
+    let forms = with_settings("<w:documentProtection w:edit=\"forms\" w:enforcement=\"1\"/>", body)?.restrictions()
+    assert forms.describe()[0] == "Editing is restricted: only form fields and content controls can be filled in, and 1 of 2 sections can be changed freely."
+}
+
+test "a new document can have restrictions" {
+    let section = wml.Section { has_title_page: true }
+    let xml = section.xml()
+    let parts = wml.Parts {
+        body: wml.Finished { xml: "<w:p><w:pPr>$xml</w:pPr></w:p><w:p/>" }, section: xml,
+        protection: Protection { edit: .Some(.Forms), is_enforced: true, open_sections: [1, 7], locks_theme: true },
+    }
+    let d = Docx.open(parts.build()?)?
+    let r = d.restrictions()
+    assert r.protection.enforced() == .Some(.Forms) && r.protection.locks_theme && r.sections == 2 && r.open_sections == 1
+    let sections = d.sections()
+    if sections[1].node is .Some(node) { assert d.package.trees[d.main].child(node, "formProt").is_some() && sections[1].has_title_page }
+}

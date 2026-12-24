@@ -233,11 +233,11 @@ fn Desk.random_step(mut d: Desk, mut dice: Dice, mut clips: Vec<Clip>) -> str ne
         }
         25 => {
             name = "undo"
-            let _ = d.s.undo()
+            done = try { let _ = d.s.undo()? }
         }
         26 => {
             name = "redo"
-            let _ = d.s.redo()
+            done = try { let _ = d.s.redo()? }
         }
         27 => {
             name = "copy"
@@ -278,7 +278,7 @@ fn Desk.random_step(mut d: Desk, mut dice: Dice, mut clips: Vec<Clip>) -> str ne
         }
         35 => {
             name = "tracking"
-            d.s.set_tracking(!d.s.is_tracking())
+            done = try d.s.set_tracking(!d.s.is_tracking())
         }
         36 => {
             name = "select all"
@@ -354,7 +354,7 @@ fn random_session(file: Vec<u8>, seed: u64, steps: u64) -> str needs { drawing_f
     let clips: Vec<Clip> = []
     let start = outline_of(d.s.content())
     let log: Vec<str> = []
-    if dice.chance(33) { d.s.set_tracking(true) }
+    if dice.chance(33) { d.s.set_tracking(true)? }
     let fault = ""
     for i in 0..steps {
         log.push(d.random_step(mut dice, mut clips))
@@ -365,7 +365,7 @@ fn random_session(file: Vec<u8>, seed: u64, steps: u64) -> str needs { drawing_f
         if !fault.is_empty() { break }
     }
     if fault.is_empty() {
-        while d.s.undo() {}
+        while d.s.undo()? {}
         if outline_of(d.s.content()) != start && d.s.forgotten == 0 { fault = "Undo doesn't lead back. ${office_fixtures.difference(outline_of(d.s.content()), start)}" }
         else if d.s.is_edited() { fault = "It is as it was opened, but still counts as edited." } else { fault = d.old_parts() }
     }

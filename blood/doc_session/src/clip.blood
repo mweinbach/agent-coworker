@@ -97,7 +97,7 @@ pub fn Session.paste(mut s: Session, clip: Clip) -> Option<str> fails { Error } 
     let source: doc_edit.Source = if clip.origin != 0 && clip.origin == s.doc.editor.docx.package.origin { .ThisDocument } else { .OtherDocument }
     let done = try s.change(.None) { t =>
         let at = t.make_room()?
-        let end = t.doc.editor.paste(at, t.focus.offset, copied, source) catch { doc_edit.Error { message } => fail Error { message } }
+        let end = t.doc.editor.paste(at, t.focus.offset, copied, source) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         t.go_after(end)
     }
     if done is .Err(e) {
@@ -115,7 +115,7 @@ pub fn Session.paste(mut s: Session, clip: Clip) -> Option<str> fails { Error } 
 pub fn Session.paste_rich(mut s: Session, rich: office_html.Rich) -> Option<str> fails { Error } {
     s.change(.None) { t =>
         let at = t.make_room()?
-        let end = t.doc.editor.paste_rich(at, t.focus.offset, rich) catch { doc_edit.Error { message } => fail Error { message } }
+        let end = t.doc.editor.paste_rich(at, t.focus.offset, rich) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         t.go_after(end)
     }?
     rich.left_out()

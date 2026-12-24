@@ -298,8 +298,8 @@ pub fn Styles.table_part(s: Styles, id: str, part: str) -> Option<TablePart> {
     out
 }
 
-/// What the settings of a document say about its layout.
-@derive(Copy, Eq, Show)
+/// What the settings of a document say about its layout, and about who can change what.
+@derive(Eq, Show)
 pub struct Settings {
     pub even_and_odd: bool = false
     pub default_tab: f64 = 36.0
@@ -309,6 +309,8 @@ pub struct Settings {
     pub gutter_top: bool = false
     /// Word 2013 and later line up the border of a table with the margin, and not its text.
     pub table_border_at_margin: bool = true
+    /// What the author allows others to change.
+    pub protection: Protection = Protection {}
 }
 
 /// Reads the part of the settings.
@@ -332,6 +334,7 @@ pub fn Settings.read(x: office_files.Xml) -> Settings {
         track_changes: switch_of(x, root, "trackRevisions") ?? false,
         gutter_top: switch_of(x, root, "gutterAtTop") ?? false,
         table_border_at_margin: mode >= 15,
+        protection: Protection.read(x),
     }
 }
 

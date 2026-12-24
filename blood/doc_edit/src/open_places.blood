@@ -1,0 +1,228 @@
+/// Finds where text can go in a restricted document. Where an open place starts or ends, there is more than one way to put text
+/// in at the same offset, and only the one inside is allowed.
+namespace doc_edit
+
+/// A place that new text has to go to, because the usual one is restricted.
+@derive(Copy)
+struct Opening {
+    gap: Gap,
+    /// The run before it, which new text looks like.
+    run: Option<office_files.NodeId>,
+}
+
+/// Whether the document is a form that only fields and controls can be filled in of.
+fn Editor.fills_forms(e: Editor) -> bool {
+    e.baseline.is_some() && e.options.restrictions == .Respect && e.docx.formats.settings.protection.enforced() == .Some(.Forms)
+}
+
+/// Whether a run starts a form field for text.
+fn is_form_run(x: office_files.Xml, run: office_files.NodeId) -> bool {
+    for mark in x.all(run, "fldChar") { if x.attr_is(mark, "fldCharType", "begin") && is_text_field(x, mark) { return true } }
+    false
+}
+
+/// Whether the author locked what is in one of the controls around a node.
+priv fn is_held(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let at: Option<office_files.NodeId> = .Some(node)
+    while at is .Some(n) {
+        if x.is(n, "sdt") {
+            let lock = doc_files.lock_of(x, n)
+            if lock.keeps_content { return true }
+            if lock.is_group { return false }
+        }
+        at = x.parent(n)
+    }
+    false
+}
+
+/// A place in a paragraph, with what is before it.
+@derive(Copy)
+priv struct Spot {
+    gap: Gap,
+    offset: u64,
+    /// The last run before it.
+    last: Option<office_files.NodeId>,
+    /// How many runs are before it.
+    count: u64,
+}
+
+/// The places in a paragraph where a run can stand.
+priv fn spots_in(x: office_files.Xml, at: office_files.NodeId, para: doc_files.Para, gaps: Vec<Gap>, runs: Vec<office_files.NodeId>) -> Vec<Spot> {
+    let ends: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for p in para.pieces { if p.start < p.end { ends.insert(p.run.index(), std.num.max(p.end, ends.get_cloned(p.run.index()) ?? 0)) } }
+    let known: std.BTreeSet<u64> = std.BTreeSet.new()
+    for run in runs { let _ = known.insert(run.index()) }
+    let out: Vec<Spot> = []
+    let (offset, count): (u64, u64) = (0, 0)
+    let last: Option<office_files.NodeId> = .None
+    for gap in gaps {
+        let is_props = if gap.before is .Some(next) { x.is(next, "pPr") } else { false }
+        if !is_props && is_among(x.tag(gap.home), ["p", "sdtContent", "ins", "moveTo", "hyperlink", "fldSimple", "smartTag"]) && nearest(x, gap.home, "p") == .Some(at) {
+            out.push(Spot { gap, offset, last, count })
+        }
+        let .Some(next) = gap.before else { continue }
+        if !known.contains(next.index()) { continue }
+        count += 1
+        last = .Some(next)
+        offset = std.num.max(offset, ends.get_cloned(next.index()) ?? 0)
+    }
+    out
+}
+
+/// What a place in the text is for.
+@derive(Copy, Eq)
+enum Use {
+    /// New text, which goes right after the text before it.
+    Typing,
+    /// The end of a paragraph, which goes right before the text after it.
+    Splitting,
+}
+
+/// Where text has to go that is put in at an offset, when the usual place is restricted and another one at the same offset is open.
+fn Editor.open_gap(e: Editor, at: doc_files.At, para: doc_files.Para, offset: u64, use: Use) -> Option<Opening> {
+    if e.baseline is .None { return .None }
+    let rules = e.rules()?
+    if rules.kind == .Some(.TrackedChanges) || rules.kind is .None && !e.has_locks { return .None }
+    // Inside of a run there is only one place.
+    let before = piece_before(para, offset)
+    let after = piece_from(para, offset)
+    for p in para.pieces { if p.start < offset && offset < p.end { return .None } }
+    if before is .Some(i) { if after is .Some(k) { if para.pieces[i].run == para.pieces[k].run { return .None } } }
+    let x = e.xml(at.tree)
+    let home = home_of(x)
+    if !x.is_inside(home, at.node) || home == at.node { return .None }
+    let block = child_with(x, home, at.node)
+    let s = Stream.new(rules, .ByRules, Regions.find(x, home, .Some(block), rules))
+    s.watched = .Some(at.node)
+    let names = Names.new()
+    s.read(x, block, block, mut names)
+    let fields = field_spans(x, at.node)
+    let spots = spots_in(x, at.node, para, s.gaps, fields.runs)
+    let usual = if use == .Typing { usual_spot(x, at.node, para, offset, fields, spots) } else { split_spot(x, para, offset, fields, spots) }
+    if usual is .Some(i) { if is_free(x, rules, spots[i].gap) { return .None } }
+    let found: Option<Opening> = .None
+    for spot in spots {
+        if spot.offset != offset || is_among(x.tag(spot.gap.home), ["hyperlink", "fldSimple", "smartTag"]) || !is_free(x, rules, spot.gap) { continue }
+        let is_in_field = false
+        for span in fields.spans { if span.0 < spot.count && spot.count <= span.1 && !(rules.kind == .Some(.Forms) && is_form_run(x, fields.runs[span.0])) { is_in_field = true } }
+        if is_in_field { continue }
+        let run = run_before(x, spot.gap)
+        let has_text = if run is .Some(r) { if before is .Some(i) { para.pieces[i].run == r } else { false } } else { false }
+        if has_text { return .Some(Opening { gap: spot.gap, run }) }
+        if found is .None { found = .Some(Opening { gap: spot.gap, run }) }
+    }
+    found
+}
+
+priv fn is_free(x: office_files.Xml, rules: Rules, gap: Gap) -> bool { (gap.is_open || rules.kind is .None) && !is_held(x, gap.home) }
+
+/// The place that text goes to when nothing is restricted.
+priv fn usual_spot(x: office_files.Xml, node: office_files.NodeId, para: doc_files.Para, offset: u64, fields: FieldSpans, spots: Vec<Spot>) -> Option<u64> {
+    let next: Option<office_files.NodeId> = if piece_from(para, offset) is .Some(i) { .Some(para.pieces[i].run) } else { .None }
+    let follower: Option<u64> = if next is .Some(n) { place_in(fields.runs, n) } else { .None }
+    if piece_before(para, offset) is .Some(i) {
+        let anchor = para.pieces[i].run
+        let own = place_in(fields.runs, anchor)
+        for span in fields.spans { if holds(span, own) && !holds(span, follower) { anchor = fields.runs[span.1] } }
+        for k in 0..spots.len() { if spots[k].last == .Some(anchor) { return .Some(k) } }
+        return .None
+    }
+    let first = next
+    for span in fields.spans {
+        if holds(span, follower) {
+            first = .Some(fields.runs[span.0])
+            break
+        }
+    }
+    let top: Option<office_files.NodeId> = if first is .Some(run) { .Some(child_with(x, node, run)) } else { .None }
+    for k in 0..spots.len() { if spots[k].gap.home == node && spots[k].gap.before == top { return .Some(k) } }
+    .None
+}
+
+/// The place where a paragraph is split when nothing is restricted.
+priv fn split_spot(x: office_files.Xml, para: doc_files.Para, offset: u64, fields: FieldSpans, spots: Vec<Spot>) -> Option<u64> {
+    if spots.is_empty() { return .None }
+    let .Some(i) = piece_from(para, offset) else { return .Some(spots.len() - 1) }
+    let first = para.pieces[i].run
+    let own = place_in(fields.runs, first)
+    let before: Option<u64> = if piece_before(para, offset) is .Some(k) { place_in(fields.runs, para.pieces[k].run) } else { .None }
+    for span in fields.spans {
+        if holds(span, own) && !holds(span, before) {
+            first = fields.runs[span.0]
+            own = .Some(span.0)
+        }
+    }
+    for k in 0..spots.len() { if spots[k].gap.before == .Some(first) { return .Some(k) } }
+    .None
+}
+
+/// The run right before a place.
+priv fn run_before(x: office_files.Xml, gap: Gap) -> Option<office_files.NodeId> {
+    let at = if gap.before is .Some(next) { x.previous(next) } else { x.last_child(gap.home) }
+    while at is .Some(node) {
+        if x.is_element(node) { return if x.is(node, "r") { at } else { .None } }
+        at = x.previous(node)
+    }
+    .None
+}
+
+/// Puts an element in a place.
+fn put_in_gap(mut x: office_files.Xml, gap: Gap, node: office_files.NodeId) {
+    if gap.before is .Some(next) { x.insert_before(next, node) } else { x.append(gap.home, node) }
+}
+
+/// Puts text in an open place.
+fn Editor.fill_gap(mut e: Editor, at: doc_files.At, para: doc_files.Para, opening: Opening, runs: Vec<Run>) fails { Error } {
+    let nothing = TextFormat {}
+    if opening.run is .Some(run) { if runs.len() == 1 && runs[0].format == nothing && is_plain(runs[0].text) && (!e.track || e.is_in_own_insertion(at.tree, run)) {
+        // The text before it can take it on.
+        let last: Option<doc_files.Piece> = .None
+        for p in para.pieces { if p.run == run && p.start < p.end { last = .Some(p) } }
+        if last is .Some(p) { if p.kind is .Text && e.xml(at.tree).is(p.node, "t") {
+            let end = chars_in(para.text[p.start..p.end])
+            splice(mut e.docx.package.trees[at.tree], p.node, end, end, runs[0].text)
+            return
+        } }
+    } }
+    let base = opening.run
+    if base is .None { if opening.gap.before is .Some(next) { if e.xml(at.tree).is(next, "r") { base = .Some(next) } } }
+    if base is .None { base = e.xml(at.tree).path(at.node, ["pPr", "rPr"]) }
+    let marker = e.docx.package.trees[at.tree].element("r")
+    put_in_gap(mut e.docx.package.trees[at.tree], opening.gap, marker)
+    e.insert_after_run(at, RunPlace { anchor: marker, base: Base { node: base }, stays: true }, runs)?
+    e.docx.package.trees[at.tree].detach(marker)
+}
+
+/// Puts a run with some text in the open place at an offset, so that what happens at the offset happens there. The caller takes it out again.
+fn Editor.foothold(mut e: Editor, at: doc_files.At, offset: u64) -> Option<office_files.NodeId> fails { Error } {
+    let .Some(opening) = e.open_gap(at, e.para(at), offset, .Splitting) else { return .None }
+    let node = fragment(mut e.docx.package.trees[at.tree], "<w:r><w:t>x</w:t></w:r>")?
+    put_in_gap(mut e.docx.package.trees[at.tree], opening.gap, node)
+    .Some(node)
+}
+
+/// Puts what was copied in a field as text, in one line.
+fn Editor.paste_text(mut e: Editor, at: doc_files.At, offset: u64, text: str) -> Caret fails { Error } {
+    let lines: Vec<str> = []
+    for line in text.replace("\u{fffc}", "").lines() { if !line.trim().is_empty() { lines.push("${line.trim()}") } }
+    if lines.is_empty() { fail error("What you copied has no text, and only text can go here.") }
+    let shown = std.text.join(lines, " ")
+    e.insert_runs(at, offset, [Run { text: shown.clone() }])?
+    Caret { at, offset: offset + shown.len() }
+}
+
+/// Whether a place in the text is in a field or a control inside of a paragraph, which can only take text.
+fn Editor.takes_only_text(e: Editor, at: doc_files.At, offset: u64) -> bool {
+    if !e.fills_forms() { return false }
+    let x = e.xml(at.tree)
+    let para = e.para(at)
+    if e.open_gap(at, para, offset, .Typing) is .Some(_) { return true }
+    let fields = field_spans(x, at.node)
+    for p in para.pieces {
+        if p.start > offset || p.end < offset || p.start >= p.end { continue }
+        if x.ancestor(p.run, "sdt") is .Some(control) { if x.is_inside(at.node, control) { return true } }
+        let own = place_in(fields.runs, p.run)
+        for span in fields.spans { if holds(span, own) && is_form_run(x, fields.runs[span.0]) { return true } }
+    }
+    false
+}

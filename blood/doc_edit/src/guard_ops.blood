@@ -1,0 +1,67 @@
+/// Which operations a restricted document takes at all. What they do is looked at afterwards, see [[Editor.judge]].
+namespace doc_edit
+
+/// What an operation is for. There is no answer for others in [[target_of]], so that somebody has to decide it for a new operation.
+@derive(Copy, Eq)
+priv enum Target {
+    /// It changes text or tables. Where it does that decides.
+    Content,
+    /// It changes comments.
+    Comments,
+    /// It accepts or rejects tracked changes.
+    Settling,
+    /// It changes something that belongs to all of the document.
+    Everything,
+}
+
+priv fn target_of(op: Op) -> Target {
+    match op {
+        .Insert(_) | .Delete(_) | .Move(_) | .Replace(_) | .SetText(_) | .ReplaceText(_) | .FormatText(_) | .FormatParagraph(_) | .SetList(_) => .Content
+        .SetCells(_) | .InsertRows(_) | .DeleteRows(_) | .InsertColumns(_) | .DeleteColumns(_) | .FormatTable(_) | .FormatCells(_) | .MergeCells(_) | .UnmergeCells(_) => .Content
+        .FormatImage(_) | .DeleteImage(_) | .AddFootnote(_) | .InsertText(_) | .DeleteText(_) | .SplitBlock(_) | .JoinBlocks(_) => .Content
+        .AddComment(_) | .ReplyComment(_) | .ResolveComment(_) | .DeleteComment(_) => .Comments
+        .AcceptChanges(_) | .RejectChanges(_) => .Settling
+        .DefineStyle(_) | .PageSetup(_) | .SetHeader(_) | .SetFooter(_) | .UpdateTableOfContents | .SetProperties(_) | .RestrictEditing(_) | .StopRestricting(_) => .Everything
+    }
+}
+
+/// Fails for an operation that the author doesn't allow, wherever it is used.
+fn Editor.check_op(e: Editor, op: Op, rules: Rules) fails { Error } {
+    if rules.styles_only { if formats_beside_styles(op) { fail e.refusal(ONLY_STYLES) } }
+    if rules.styles_only && op is .DefineStyle(_) { fail e.refusal("Styles can't be added or changed in this document.") }
+    let .Some(kind) = rules.kind else { return }
+    match target_of(op) {
+        .Content => if has_contents(op) { fail e.refusal("A table of contents can't be added to this document.") }
+        .Comments => {}
+        .Settling => if kind == .TrackedChanges { fail e.refusal("Tracked changes can't be accepted or rejected in this document.") }
+        .Everything => fail e.refusal("This changes something that belongs to all of the document.")
+    }
+}
+
+/// Whether an operation adds a table of contents. It would be filled in after everything else was looked at.
+priv fn has_contents(op: Op) -> bool {
+    let (blocks, markdown): (Vec<BlockSpec>, Option<str>) = match op {
+        .Insert(o) => (o.blocks.clone(), o.markdown.clone())
+        .Replace(o) => (o.blocks.clone(), o.markdown.clone())
+        _ => return false
+    }
+    if markdown is .Some(text) { blocks.append_move(markdown_blocks(text)) }
+    for block in blocks { if block is .TableOfContents(_) { return true } }
+    false
+}
+
+priv fn is_styled(f: TextFormat) -> bool { f == TextFormat { clear: f.clear, style: f.style.clone(), link: f.link.clone() } }
+
+/// Whether an operation is there to format something in another way than with a style.
+priv fn formats_beside_styles(op: Op) -> bool {
+    match op {
+        .FormatText(o) => !is_styled(o.format)
+        .FormatParagraph(o) => o.format != ParaFormat { clear: o.format.clear, style: o.format.style.clone() }
+        .InsertText(o) => if o.format is .Some(f) { !is_styled(f) } else { false }
+        .SetList(o) => o.kind != .None
+        .FormatTable(o) => !o.widths.is_empty() || o.align.is_some() || o.border.is_some()
+        .FormatCells(_) => true
+        // What new text looks like is seen in the document.
+        _ => false
+    }
+}

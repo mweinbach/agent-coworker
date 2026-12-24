@@ -117,7 +117,7 @@ test "headers are entered with two clicks and are the same on all pages" {
         d.s.select_all()
         assert d.s.selected_text() == "Title\nsecond line"
         assert d.s.selection_on(mut d.fonts, 1).len() == 2
-        assert d.s.undo() && d.s.paragraph() == "Head"
+        assert d.s.undo()? && d.s.paragraph() == "Head"
         // One click stays in it, and two leave it.
         d.s.press(mut d.fonts, Press { page: 1, x: 80.0, y: 300.0 })
         assert d.s.story.kind != .Body
@@ -143,7 +143,7 @@ test "notes have a text of their own without the line above them" {
         d.s.insert("New: ")?
         assert d.s.paragraph().contains("New: ")
         assert d.old_parts() == ""
-        assert d.s.undo()
+        assert d.s.undo()?
         // A click on the caret in it, twice, comes back to the same place.
         let caret = d.caret()
         d.go(.Document(.Back))
@@ -180,7 +180,7 @@ test "text boxes are edited where they are" {
         assert d.old_parts() == ""
         d.s.press(mut d.fonts, Press { page: 0, x: 80.0, y: 400.0 })
         assert d.s.paragraph() == "after"
-        while d.s.undo() {}
+        while d.s.undo()? {}
         assert d.s.paragraph() == "In the box"
     }
 }
@@ -189,14 +189,14 @@ test "an edit that fails changes nothing" {
     let d = desk("one\n\ntwo")?
     d.s.insert("x")?
     d.s.insert("\n")?
-    assert d.s.undo()
+    assert d.s.undo()?
     let (before, revision) = (d.body(), d.s.revision())
     d.select((0, 1), (1, 1))
     let done = try d.s.set_style("no such style")
     assert done.is_err()
     assert d.body() == before && d.s.revision() == revision
     assert d.at() == (1, 1) && d.s.has_selection()
-    assert d.s.can_redo() && d.s.redo() && d.paras().len() == 3
+    assert d.s.can_redo() && d.s.redo()? && d.paras().len() == 3
 }
 
 test "what is typed next keeps its formatting when an edit fails" {
@@ -210,10 +210,10 @@ test "old steps are forgotten and the newest stay" {
     let d = desk("x")?
     for _ in 0..MOST_STEPS + 40 { d.s.enter_key()? }
     let steps: u64 = 0
-    while d.s.undo() { steps += 1 }
+    while d.s.undo()? { steps += 1 }
     assert steps == MOST_STEPS
     assert d.paras().len() == 41
-    while d.s.redo() {}
+    while d.s.redo()? {}
     assert d.paras().len() == MOST_STEPS + 41
 }
 
@@ -231,7 +231,7 @@ test "tab goes around cells that cover others" {
     assert t.rows == 3 && t.row == 2
     d.s.tab(.Back)?
     assert d.s.paragraph() == "two"
-    assert d.s.undo() && !d.s.can_undo()
+    assert d.s.undo()? && !d.s.can_undo()
 }
 
 test "a search does not divide characters" {
@@ -248,7 +248,7 @@ test "a search does not divide characters" {
 test "all matches of a paragraph are replaced at once" {
     let d = desk_of(document_with("${para(times(30, "one two "))}${para("nothing")}${para("One")}", [])?)?
     assert d.s.replace_all("one", "1")? == 31
-    assert d.s.undo() && !d.s.can_undo()
+    assert d.s.undo()? && !d.s.can_undo()
     assert d.s.replace_all("one", "one one")? == 31
     assert d.s.matches("one").len() == 62
 }
@@ -310,7 +310,7 @@ test "large steps are forgotten sooner, but not the last ones" {
     assert d.s.undo.len() == 10
     d.s.enter_key()?
     assert d.s.undo.len() == 10
-    while d.s.undo() {}
+    while d.s.undo()? {}
     assert d.paras().len() == 23
 }
 
@@ -323,5 +323,5 @@ test "a document that comes back knows its own copies" {
     new.doc.editor.docx.package.origin = 6
     d.s.renew(move new)
     assert clip.origin == 5 && d.s.doc.editor.docx.package.origin == 6
-    assert d.s.undo() && d.s.doc.editor.docx.package.origin == 5
+    assert d.s.undo()? && d.s.doc.editor.docx.package.origin == 5
 }

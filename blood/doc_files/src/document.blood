@@ -419,6 +419,9 @@ pub fn Docx.forget_before(mut d: Docx, version: DocxVersion) {
 /// Roughly the bytes that are kept for going from this version to the present state and back.
 pub fn Docx.cost_since(d: Docx, version: DocxVersion) -> u64 { d.package.cost_since(version.package) }
 
+/// The names of the parts that aren't as they were at a version. None for a version that is gone.
+pub fn Docx.changed_since(d: Docx, version: DocxVersion) -> Option<Vec<str>> { d.package.changed_parts(version.package) }
+
 /// Whether anything is not as it was in the file.
 pub fn Docx.is_edited(d: Docx) -> bool {
     match d.package.changed_parts(d.opened) { .Some(names) => !names.is_empty(), .None => true }
@@ -427,8 +430,24 @@ pub fn Docx.is_edited(d: Docx) -> bool {
 /// Refuses a document that no edit can be saved in.
 pub fn Docx.check_unsigned(d: Docx) fails { Error } {
     if d.package.is_signed() {
-        fail error("This document is digitally signed, and any change would break the signature. Remove the signature in Word first.")
+        fail error("This document is digitally signed, and any change would break the signature. Save a changed copy without the signature if the user wants that, or remove the signature in Word first.")
     }
+}
+
+/// Takes the digital signature out, so that the document can be changed and saved. This is for a copy, and for the user to decide:
+/// nobody can put the signature back. False when there is none.
+pub fn Docx.remove_signature(mut d: Docx) -> bool fails { Error } {
+    if !d.package.is_signed() { return false }
+    let before = d.version()
+    let done = try {
+        for name in d.package.names() { if name.starts_with("_xmlsignatures/") && d.package.has(name) { d.package.remove(name)? } }
+        let _ = d.package.remove_relations("", ["origin"])?
+    }
+    if done is .Err(e) {
+        let _ = d.restore(before)
+        fail from_package(e)
+    }
+    true
 }
 
 /// Writes the document. Without an edit this gives the bytes of the file. With one, the names of the paragraphs go into the

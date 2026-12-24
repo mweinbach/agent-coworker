@@ -42,13 +42,13 @@ test "a cut and paste brings everything back" {
         let bytes = rich()?
         for tracked in [false, true] {
             let d = desk_of(bytes.clone())?
-            d.s.set_tracking(tracked)
+            d.s.set_tracking(tracked)?
             let (before, was_shown, comments) = (d.body(), d.shown(), threads(d))
             d.select((1, 0), (d.find_para("Wide"), 4))
             let .Some(clip) = d.s.cut()? else { fail error("nothing cut") }
             let cut = d.body()
-            assert d.s.undo() && d.body() == before
-            assert d.s.redo() && d.body() == cut
+            assert d.s.undo()? && d.body() == before
+            assert d.s.redo()? && d.body() == cut
             assert d.s.paste(clip)?.is_none()
             if tracked { d.s.settle_changes(.Accept, [])? }
             // The note that the deleted text still had is another one.
@@ -138,7 +138,7 @@ fn tracked_round(bytes: Vec<u8>, foreign: Vec<Clip>, seed: u64) -> str needs { d
     let dice = Dice { state: seed }
     let d = desk_of(bytes.clone())?
     let original = shape(d)
-    d.s.set_tracking(true)
+    d.s.set_tracking(true)?
     let clips: Vec<Clip> = []
     let log = "seed $seed:"
     let pages = [
@@ -174,7 +174,7 @@ fn tracked_round(bytes: Vec<u8>, foreign: Vec<Clip>, seed: u64) -> str needs { d
     let edited = accepted(d)
     d.s.settle_changes(.Reject, [])?
     if shape(d) != original { return "$log\nRejecting leaves something. ${office_fixtures.difference(shape(d), original)}" }
-    if !d.s.undo() { return "$log\nno undo" }
+    if !d.s.undo()? { return "$log\nno undo" }
     d.s.settle_changes(.Accept, [])?
     let now = texts(d)
     if now != edited { return "$log\nAccepting changes the text. ${office_fixtures.difference(std.text.join(now, "\n"), std.text.join(edited, "\n"))}" }

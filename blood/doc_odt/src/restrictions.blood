@@ -1,0 +1,62 @@
+/// What the author of a document restricted. The rest of the package doesn't look at this. Rust doesn't read any of it.
+namespace doc_odt
+
+/// The restrictions of a document, and what of them can't come along.
+pub struct Restricted {
+    pub protection: doc_files.Protection
+    /// Sentences for people.
+    pub notes: Vec<str>
+}
+
+/// Reads the restrictions of a file for [[doc_files.wml.Parts]]. Without any, or when it can't be read, there is nothing in it.
+pub fn restrictions(bytes: [u8]) -> Restricted {
+    let out = Restricted { protection: doc_files.Protection {}, notes: [] }
+    let .Some(archive) = open(bytes) else { return out }
+    let has_password = false
+    if tree_of(part_text(mut archive, "settings.xml") ?? "") is .Some(tree) {
+        let f = Files { trees: [move tree] }
+        let x: view office_files.Xml = f.trees[0]
+        let at: Option<office_files.NodeId> = .Some(x.root())
+        while at is .Some(id) {
+            at = x.next_inside(x.root(), id)
+            if !x.is_element(id) { continue }
+            if x.local(id) != "config-item" { continue }
+            let node = Node { file: 0, id }
+            let value = f.text_of(node).trim().clone()
+            match f.attr(node, "name") ?? "" {
+                "LoadReadonly" => out.protection.is_read_only_recommended = value == "true"
+                // Forms count more than tracked changes, as they allow less.
+                "ProtectForm" => if value == "true" { out.protection.edit = .Some(.Forms) }
+                "RedlineProtectionKey" => if !value.is_empty() {
+                    has_password = true
+                    if out.protection.edit is .None { out.protection.edit = .Some(.TrackedChanges) }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.protection.is_enforced = out.protection.edit.is_some()
+    if has_password { out.notes.push("The password of the restrictions can't be taken over, so anybody can take them off in the new document.") }
+    let content = part_text(mut archive, "content.xml") ?? ""
+    let places: u64 = 0
+    // Most documents have none, and needn't be read for that.
+    if content.contains("protected=") { if tree_of(content) is .Some(x) { places = protected_places(x) } }
+    if places > 0 {
+        let what = if places == 1 { "1 section or table is" } else { "$places sections or tables are" }
+        out.notes.push("$what protected from changes by the author. That can't be taken over, so everything there can be changed in the new document.")
+    }
+    out
+}
+
+/// How many sections and tables can't be changed.
+priv fn protected_places(x: office_files.Xml) -> u64 {
+    let count: u64 = 0
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(node) {
+        at = x.next_inside(x.root(), node)
+        if !x.is_element(node) { continue }
+        let name = x.local(node)
+        if (name == "section" || name == "table") && x.attr_is(node, "protected", "true") { count += 1 }
+    }
+    count
+}

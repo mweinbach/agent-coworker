@@ -1,0 +1,69 @@
+/// Restrictions of RTF files.
+namespace doc_rtf
+
+fn restricted_by(words: str) -> Restricted { restrictions(std.bytes.of_str("{\\rtf1\\ansi$words\\pard text\\par}")) }
+
+fn kind_of(words: str) -> Option<doc_files.EditKind> { restricted_by(words).protection.enforced() }
+
+/// The number of a password as eight digits.
+fn hex_of(key: u32) -> str {
+    let out = ""
+    for i in 0u32..8 { out.push(std.text.from_scalar(std.enc.hex_digit_upper((key >> (7 - i) * 4 & 15).to_u64()).to_u32())) }
+    out
+}
+
+test "all kinds of restrictions are read" {
+    assert restricted_by("").protection == doc_files.Protection {}
+    // Word writes the word for comments also for documents that are only read.
+    assert kind_of("\\annotprot\\readprot\\enforceprot1\\protlevel3") == .Some(.ReadOnly) && kind_of("\\readprot\\annotprot") == .Some(.ReadOnly)
+    assert kind_of("\\annotprot\\enforceprot1\\protlevel1") == .Some(.Comments)
+    assert kind_of("\\revprot\\enforceprot1\\protlevel0") == .Some(.TrackedChanges)
+    assert kind_of("\\formprot") == .Some(.Forms) && kind_of("\\enforceprot1\\protlevel2") == .Some(.Forms)
+    // Not enforced, or not said what.
+    for words in ["\\enforceprot0\\protlevel3", "\\readprot\\enforceprot0", "\\enforceprot1\\protlevel9", "\\enforceprot1", "\\protlevel3", "\\stylelock"] {
+        assert !restricted_by(words).protection.is_restricting()
+    }
+}
+
+test "restricted styles and the wish that a file is only read are read" {
+    let p = restricted_by("\\stylelock\\stylelockenforced\\stylelocktheme\\stylelockqfset\\readonlyrecommended").protection.clone()
+    assert p.enforces_formatting() && p.edit is .None && p.locks_theme && p.locks_quick_styles && p.is_read_only_recommended
+}
+
+test "a password still fits" {
+    let key = hex_of(doc_files.password_key("Geheim 1"))
+    let found = restricted_by("{\\*\\password $key}\\formprot")
+    let .Some(password) = found.protection.password else { fail doc_files.Error { message: "There is no password." } }
+    assert password.fits("Geheim 1")? && !password.fits("geheim 1")? && found.notes.is_empty()
+    for none in ["{\\*\\password 00000000}\\formprot", "{\\*\\password}\\formprot", "{\\*\\password 12}\\formprot", "{\\*\\password $key}"] {
+        assert restricted_by(none).protection.password is .None
+    }
+    assert restricted_by("{\\*\\passwordhash 0102}\\readprot").notes == ["The password of the restrictions can't be taken over, so anybody can take them off in the new document."]
+}
+
+test "sections of a form that can be changed stay open" {
+    let text = std.bytes.of_str("{\\rtf1\\formprot\\sectd\\sectunlocked one\\par\\sect\\sectd two{\\footnote\\sect\\sectunlocked x}\\par\\sect three\\par\\sect\\sectd\\sectunlocked1 four\\par\\sect five\\par}")
+    let found = restrictions(text)
+    assert found.protection.open_sections == [0, 3, 4]
+    let Converted { parts, .. } = read(text)?
+    parts.protection = found.protection.clone()
+    let made = doc_files.Docx.open(doc_files.wml.Parts.build(move parts)?)?.restrictions()
+    assert made.protection.enforced() == .Some(.Forms) && made.sections == 5 && made.open_sections == 3
+}
+
+test "words in groups that say something else are no restrictions" {
+    for words in ["{\\*\\unknown\\readprot}", "{\\header\\readprot}", "{\\*\\unknown{\\b\\readprot}\\readprot}", "\\'41readprot", "\\\\readprot", "{\\info{\\title \\readprot}}"] {
+        assert !restricted_by(words).protection.is_restricting()
+    }
+    assert kind_of("{\\*\\unknown{\\b x}}\\readprot") == .Some(.ReadOnly)
+    let places = restricted_by("\\readprot{\\*\\protstart x}a{\\*\\protend x}")
+    assert places.notes == ["Places that the author left open for changes are restricted too, because they can't be taken over."]
+}
+
+test "restrictions of damaged files do no harm" {
+    let whole = "{\\rtf1{\\*\\password 0123ABCD}{\\*\\protstart x}\\formprot\\enforceprot1\\sectd\\sectunlocked a\\sect}}}}{\\*{\\*\\*\\readprot"
+    for size in 0..=whole.len() {
+        let kind = restrictions(std.bytes.of_str(whole[..size])).protection.enforced()
+        assert kind == if size >= (whole.find("\\formprot")? + 9) { .Some(.Forms) } else { .None }
+    }
+}

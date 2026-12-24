@@ -10,10 +10,10 @@ pub enum Toggle { Bold, Italic, Underline, Strike }
 /// The paragraph that the caret is in.
 fn Session.here(s: Session) -> doc_files.At fails { Error } { s.at_of(s.focus.block)? }
 
-fn Session.at_of(s: Session, id: str) -> doc_files.At fails { Error } { s.doc.editor.find_para(id) catch { doc_edit.Error { message } => fail Error { message } } }
+fn Session.at_of(s: Session, id: str) -> doc_files.At fails { Error } { s.doc.editor.find_para(id) catch { doc_edit.Error { message, kind } => fail Error { message, kind } } }
 
 fn Session.run(mut s: Session, op: doc_edit.Op) -> Vec<str> fails { Error } {
-    let done = s.doc.editor.run(op) catch { doc_edit.Error { message } => fail Error { message } }
+    let done = s.doc.editor.run(op) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     let doc_edit.Outcome { blocks, .. } = move done
     blocks
 }
@@ -24,7 +24,7 @@ fn Session.put(mut s: Session, text: str) fails { Error } {
     let at = s.here()?
     let before = s.doc.editor.para(at).text.len()
     let format = s.pending.clone() ?? doc_edit.TextFormat {}
-    s.doc.editor.insert_runs(at, s.focus.offset, [doc_edit.Run { text: text.clone(), format }]) catch { doc_edit.Error { message } => fail Error { message } }
+    s.doc.editor.insert_runs(at, s.focus.offset, [doc_edit.Run { text: text.clone(), format }]) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     let after = s.doc.editor.para(at).text.len()
     if after > before { s.focus.offset += after - before }
     s.anchor = s.focus.clone()
@@ -33,14 +33,14 @@ fn Session.put(mut s: Session, text: str) fails { Error } {
 /// Divides the paragraph at the caret, which goes to the second half.
 fn Session.split(mut s: Session) fails { Error } {
     let at = s.here()?
-    let new = s.doc.editor.split(at, s.focus.offset) catch { doc_edit.Error { message } => fail Error { message } }
+    let new = s.doc.editor.split(at, s.focus.offset) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     s.focus = Spot { block: s.doc.editor.id_of(new), offset: 0 }
     s.anchor = s.focus.clone()
 }
 
 fn Session.delete_part(mut s: Session, at: doc_files.At, part: doc_edit.Stretch) fails { Error } {
     if part.start >= part.end { return }
-    s.doc.editor.delete_range(at, part) catch { doc_edit.Error { message } => fail Error { message } }
+    s.doc.editor.delete_range(at, part) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
 }
 
 fn Session.remove_selection(mut s: Session) fails { Error } {
@@ -50,7 +50,7 @@ fn Session.remove_selection(mut s: Session) fails { Error } {
     let last = s.at_of(to.block)?
     if first == last { s.delete_part(first, doc_edit.Stretch { start: from.offset, end: to.offset })? }
     else if s.doc.editor.between(first, last) is .Some(_) {
-        s.doc.editor.delete_across(first, from.offset, last, to.offset) catch { doc_edit.Error { message } => fail Error { message } }
+        s.doc.editor.delete_across(first, from.offset, last, to.offset) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
     } else {
         // Cells keep their place in the table and only lose their text.
         for chosen in s.selected() { s.delete_part(chosen.at, chosen.part)? }
@@ -178,7 +178,7 @@ pub fn Session.delete(mut s: Session, side: Side, by: Unit) fails { Error } {
     let between = s.doc.editor.between(at, next)
     if between is .Some(blocks) { if !blocks.is_empty() { return } } else { return }
     s.change(.None) { t =>
-        let _ = t.doc.editor.join(at) catch { doc_edit.Error { message } => fail Error { message } }
+        let _ = t.doc.editor.join(at) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         t.focus = first.clone()
         t.anchor = first.clone()
     }?
@@ -200,7 +200,7 @@ pub fn Session.format_text(mut s: Session, format: doc_edit.TextFormat) fails { 
     s.change(.None) { t =>
         for c in chosen {
             if c.part.start >= c.part.end { continue }
-            t.doc.editor.format_range(c.at, c.part, format) catch { doc_edit.Error { message } => fail Error { message } }
+            t.doc.editor.format_range(c.at, c.part, format) catch { doc_edit.Error { message, kind } => fail Error { message, kind } }
         }
     }?
 }

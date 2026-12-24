@@ -24,4 +24,9 @@ priv fn check_document_edits() fails { doc_edit.Error } {
     editor.delete_across(at, 0, caret.at, 1)?
     editor.finish()?
     let _ = editor.restore(before)
+    editor.set_restraint(.Override)
+    editor.go_to(before, true)?
+    let _ = editor.run(.RestrictEditing(doc_edit.RestrictOp { edit: .Some(.ReadOnly), password: .Some("a") }))?
+    let _ = editor.run(.StopRestricting(.Some("a")))?
+    let _ = (editor.is_restricted(), editor.docx.restrictions().describe())
 }

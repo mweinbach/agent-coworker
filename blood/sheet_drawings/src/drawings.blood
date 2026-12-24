@@ -151,6 +151,11 @@ fn relation_attr(mut x: office_files.Xml, id: office_files.NodeId) -> str {
     "r:id"
 }
 
+/// Refuses another drawing on a sheet that is full. Those beyond the limit would not be read again.
+fn check_room(x: office_files.Xml) fails { Error } {
+    if x.elements(x.root()).len() >= MAX_DRAWINGS { fail error("The sheet has too many drawings.") }
+}
+
 fn joined(mut p: office_files.Package, owner: str, kind: str, to: office_files.To) -> str fails { Error } {
     p.add_relation(owner, kind, to) catch { office_files.Error { message } => fail error(message) }
 }
@@ -368,8 +373,9 @@ fn add_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: AddChar
     add_part(mut f.package, part, CHART_TYPE, std.bytes.of_str(suited(f.package, made)))?
     let _ = refresh_chart(mut f.package, part, book)?
     let drawing = drawing_part(mut f, sheet)?
-    let id = joined(mut f.package, drawing, "chart", .Part(part))?
     let tree = opened(mut f.package, drawing)?
+    check_room(f.package.trees[tree])?
+    let id = joined(mut f.package, drawing, "chart", .Part(part))?
     let last: u64 = 1
     for own in f.package.trees[tree].find_all(f.package.trees[tree].root(), "cNvPr") { last = std.num.max(last, f.package.trees[tree].whole(own, "id") ?? 0) }
     let name = wanted_title(c.name) ?? "Chart $last"

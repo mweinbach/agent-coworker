@@ -1,0 +1,360 @@
+/// What Excel expects of a saved file beyond what a reading of it shows: numbers that lead somewhere, names that are there only
+/// once, and lists in their order.
+namespace sheet_edit
+
+const SHEET_ORDER: str = "sheetPr dimension sheetViews sheetFormatPr cols sheetData sheetCalcPr sheetProtection protectedRanges scenarios autoFilter sortState dataConsolidate customSheetViews mergeCells phoneticPr conditionalFormatting dataValidations hyperlinks printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF drawingHF picture oleObjects controls webPublishItems tableParts extLst"
+const BOOK_ORDER: str = "fileVersion fileSharing workbookPr workbookProtection bookViews sheets functionGroups externalReferences definedNames calcPr oleSize customWorkbookViews pivotCaches smartTagPr smartTagTypes webPublishing fileRecoveryPr webPublishObjects extLst"
+const STYLE_ORDER: str = "numFmts fonts fills borders cellStyleXfs cellXfs cellStyles dxfs tableStyles colors extLst"
+
+struct Audit { p: office_files.Package, problems: Vec<str> }
+
+fn Audit.say(mut a: Audit, text: str) { if a.problems.len() < 40 { a.problems.push(text.clone()) } }
+
+fn Audit.order(mut a: Audit, part: str, x: office_files.Xml, order: str) {
+    let names = order.split(" ")
+    let last: u64 = 0
+    for node in x.elements(x.root()) {
+        let own = "${x.local(node)}"
+        if own == "AlternateContent" { continue }
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == own { at = .Some(i) } }
+        let .Some(place) = at else {
+            a.say("$part has a $own")
+            continue
+        }
+        if place + 1 < last { a.say("$own is too late in $part") }
+        if place + 1 == last && own != "conditionalFormatting" { a.say("$part has $own twice") }
+        last = std.num.max(last, place + 1)
+    }
+}
+
+/// Whether the number of things in a list is the one it names.
+fn Audit.count(mut a: Audit, part: str, x: office_files.Xml, list: str) -> u64 {
+    let node = x.child(x.root(), list) ?? return 0
+    let n = x.elements(node).len()
+    if x.whole(node, "count") is .Some(said) { if said != n { a.say("$part: $list has $n and says $said") } }
+    n
+}
+
+fn Audit.areas(mut a: Audit, part: str, text: str) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for word in text.split(" ") {
+        if sheet_model.Area.parse(word) is .Some(area) { out.push(area) } else { a.say("$part: \"$text\" is no area") }
+    }
+    out
+}
+
+fn Audit.apart(mut a: Audit, part: str, what: str, areas: [sheet_model.Area]) {
+    for i in 0..areas.len { for k in 0..i { if areas[i].touches(areas[k]) { a.say("$part: $what ${areas[i]} touches ${areas[k]}") } } }
+}
+
+/// What is wrong with a saved file, or an empty text.
+fn what_is_wrong(bytes: Vec<u8>) -> str fails { Error, office_files.Error } {
+    let a = Audit { p: office_files.Package.open(bytes.clone(), .Sheet)?, problems: [] }
+    let names = a.p.names()
+    let reached: std.BTreeSet<str> = std.BTreeSet.new()
+    for part in names {
+        if !part.ends_with(".rels") && part != "[Content_Types].xml" && a.p.type_of(part)?.is_none() { a.say("$part has no type") }
+        if part.ends_with(".rels") {
+            let owner = office_files.owner_of_relations(part) ?? ""
+            if !owner.is_empty() && !a.p.has(owner) { a.say("$part has no owner") }
+            let ids: std.BTreeSet<str> = std.BTreeSet.new()
+            for link in a.p.relations(owner)? {
+                if !ids.insert(link.id.clone()) { a.say("$part has ${link.id} twice") }
+                if link.is_external || link.path.is_empty() { continue }
+                let _ = reached.insert(link.path.clone())
+                if !a.p.has(link.path) { a.say("$part leads to ${link.path}") }
+            }
+            continue
+        }
+        if !part.ends_with(".xml") || part == "[Content_Types].xml" { continue }
+        let x = a.p.read_xml(part)?
+        let ids: std.BTreeSet<str> = std.BTreeSet.new()
+        for link in a.p.relations(part)? { let _ = ids.insert(link.id.clone()) }
+        for use_ in x.relation_uses(x.root()) { if !use_.id.is_empty() && !ids.contains(use_.id) { a.say("$part uses ${use_.id}, which is not there") } }
+    }
+    let types = a.p.read_xml("[Content_Types].xml")?
+    let typed: std.BTreeSet<str> = std.BTreeSet.new()
+    for node in types.all(types.root(), "Override") {
+        let own = types.attr(node, "PartName") ?? "?"
+        if !typed.insert(std.text.lower(own)) { a.say("$own has two types") }
+        if own.len() > 1 && !a.p.has(own[1..]) { a.say("$own has a type and is not there") }
+    }
+    a.book()?
+    std.text.join(a.problems, "; ")
+}
+
+fn Audit.book(mut a: Audit) fails { Error, office_files.Error } {
+    let main = "xl/workbook.xml"
+    if !a.p.has(main) { return }
+    let x = a.p.read_xml(main)?
+    a.order(main, x, BOOK_ORDER)
+    let parts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let (styles, strings) = ("", "")
+    for link in a.p.relations(main)? {
+        if link.is("styles") { styles = link.path.clone() }
+        if link.is("sharedStrings") { strings = link.path.clone() }
+        parts.insert(link.id.clone(), link.path.clone())
+    }
+    let string_count: u64 = 0
+    if a.p.has(strings) {
+        let s = a.p.read_xml(strings)?
+        string_count = s.all(s.root(), "si").len()
+        if s.whole(s.root(), "uniqueCount") is .Some(said) { if said != string_count { a.say("$said strings are $string_count") } }
+    }
+    let (cell_looks, rule_looks): (u64, u64) = (1, 0)
+    if a.p.has(styles) {
+        let s = a.p.read_xml(styles)?
+        a.order(styles, s, STYLE_ORDER)
+        let (fonts, fills, borders) = (a.count(styles, s, "fonts"), a.count(styles, s, "fills"), a.count(styles, s, "borders"))
+        let base = a.count(styles, s, "cellStyleXfs")
+        cell_looks = a.count(styles, s, "cellXfs")
+        rule_looks = a.count(styles, s, "dxfs")
+        let _ = a.count(styles, s, "numFmts")
+        let _ = a.count(styles, s, "cellStyles")
+        let formats: std.BTreeSet<u64> = std.BTreeSet.new()
+        if s.child(s.root(), "numFmts") is .Some(list) {
+            for node in s.elements(list) { if !formats.insert(s.whole(node, "numFmtId") ?? 0) { a.say("a number format is there twice") } }
+        }
+        for list in ["cellStyleXfs", "cellXfs"] {
+            let own = s.child(s.root(), list) ?? continue
+            for node in s.elements(own) {
+                if (s.whole(node, "fontId") ?? 0) >= std.num.max(fonts, 1) { a.say("$list names a font that is not there") }
+                if (s.whole(node, "fillId") ?? 0) >= std.num.max(fills, 1) { a.say("$list names a fill that is not there") }
+                if (s.whole(node, "borderId") ?? 0) >= std.num.max(borders, 1) { a.say("$list names a border that is not there") }
+                if list == "cellXfs" && (s.whole(node, "xfId") ?? 0) >= std.num.max(base, 1) { a.say("a cell style is not there") }
+                let format = s.whole(node, "numFmtId") ?? 0
+                if format >= 164 && !formats.contains(format) { a.say("number format $format is not there") }
+            }
+        }
+    }
+    let list = x.child(x.root(), "sheets") ?? fail error("no sheets")
+    let sheets = x.elements(list)
+    let (titles, numbers, links): (std.BTreeSet<str>, std.BTreeSet<str>, std.BTreeSet<str>) = (std.BTreeSet.new(), std.BTreeSet.new(), std.BTreeSet.new())
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    if x.child(x.root(), "definedNames") is .Some(own) {
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        if x.elements(own).is_empty() { a.say("the list of names is empty") }
+        for node in x.elements(own) {
+            let name = std.text.lower(x.attr(node, "name") ?? "")
+            let scope = x.whole(node, "localSheetId")
+            if !known.insert("$name/${scope ?? 9999}") { a.say("the name $name is there twice") }
+            if (scope ?? 0) >= sheets.len() { a.say("$name belongs to no sheet") }
+            if x.text(node).is_empty() { a.say("$name is empty") }
+            if scope.is_none() { let _ = taken.insert(name) }
+        }
+    }
+    if x.child(x.root(), "bookViews") is .Some(views) {
+        for node in x.elements(views) { if (x.whole(node, "activeTab") ?? 0) >= sheets.len() { a.say("the active sheet is not there") } }
+    }
+    let table_ids: std.BTreeSet<u64> = std.BTreeSet.new()
+    for node in sheets {
+        let title = x.attr(node, "name") ?? ""
+        if !titles.insert(std.text.lower(title)) { a.say("two sheets are $title") }
+        if !numbers.insert(x.attr(node, "sheetId") ?? "") { a.say("two sheets have one number") }
+        let id = x.rel_id(node, "id") ?? ""
+        if !links.insert(id.clone()) { a.say("two sheets have one part") }
+        let part = parts.get_cloned(id) ?? continue
+        if !a.p.has(part) { continue }
+        let s = a.p.read_xml(part)?
+        if s.local(s.root()) != "worksheet" { continue }
+        a.sheet(part, s, string_count, cell_looks, rule_looks)
+        let areas: Vec<sheet_model.Area> = []
+        let wanted: u64 = 0
+        for link in a.p.relations(part)? {
+            if !link.is("table") { continue }
+            wanted += 1
+            let t = a.p.read_xml(link.path)?
+            areas.push(a.table(link.path, t, mut taken, mut table_ids))
+        }
+        let said = if s.child(s.root(), "tableParts") is .Some(own) { s.elements(own).len() } else { 0 }
+        if said != wanted { a.say("$part names $said of $wanted tables") }
+        if s.child(s.root(), "tableParts") is .Some(own) { if s.whole(own, "count") is .Some(n) { if n != said { a.say("$part counts $n of $said tables") } } }
+        a.apart(part, "table", areas)
+        if s.child(s.root(), "mergeCells") is .Some(own) {
+            for item in s.elements(own) {
+                let merged = sheet_model.Area.parse(s.attr(item, "ref") ?? "") ?? continue
+                for area in areas { if area.touches(merged) { a.say("$part: merged $merged in a table") } }
+            }
+        }
+        if s.child(s.root(), "autoFilter") is .Some(own) {
+            let area = sheet_model.Area.parse(s.attr(own, "ref") ?? "") ?? continue
+            for other in areas { if other.touches(area) { a.say("$part: the filter $area is in a table") } }
+        }
+    }
+}
+
+fn Audit.sheet(mut a: Audit, part: str, s: office_files.Xml, strings: u64, looks: u64, rule_looks: u64) {
+    a.order(part, s, SHEET_ORDER)
+    let root = s.root()
+    let last_row: u64 = 0
+    let (masters, sharers): (std.BTreeSet<str>, std.BTreeSet<str>) = (std.BTreeSet.new(), std.BTreeSet.new())
+    if s.child(root, "sheetData") is .Some(data) {
+        for row in s.elements(data) {
+            let at = s.whole(row, "r") ?? last_row + 1
+            if at <= last_row { a.say("$part: row $at comes after $last_row") }
+            last_row = at
+            if (s.whole(row, "s") ?? 0) >= looks { a.say("$part: row $at has no style") }
+            let last_col: u64 = 0
+            for cell in s.elements(row) {
+                if s.local(cell) != "c" { continue }
+                let name = s.attr(cell, "r") ?? continue
+                let area = sheet_model.Area.parse(name) ?? sheet_model.Area.cell(0, 0)
+                if (area.top + 1).to_u64() != at { a.say("$part: $name is in row $at") }
+                if (area.left + 1).to_u64() <= last_col { a.say("$part: $name is out of order") }
+                last_col = (area.left + 1).to_u64()
+                if (s.whole(cell, "s") ?? 0) >= looks { a.say("$part: $name has no style") }
+                if s.attr(cell, "t") == .Some("s") {
+                    if s.child(cell, "v") is .Some(v) {
+                        let n = std.num.parse_u64(s.text(v)) catch { std.Malformed { .. } | std.Overflow { .. } => 99_999_999 }
+                        if n >= strings { a.say("$part: $name has no text") }
+                    }
+                }
+                let f = s.child(cell, "f") ?? continue
+                if s.attr(f, "t") == .Some("shared") {
+                    let id = s.attr(f, "si") ?? "?"
+                    if s.text(f).is_empty() { let _ = sharers.insert(id) } else { if !masters.insert(id.clone()) { a.say("$part: shared formula $id is there twice") } }
+                } else if s.text(f).is_empty() && s.attr(f, "t") != .Some("dataTable") { a.say("$part: $name has an empty formula") }
+                if s.text(f).starts_with("=") { a.say("$part: $name has a formula that starts with =") }
+            }
+        }
+    }
+    for id in sharers.to_vec_cloned() { if !masters.contains(id) { a.say("$part: nobody has shared formula $id") } }
+    if s.child(root, "cols") is .Some(list) {
+        let last: u64 = 0
+        if s.elements(list).is_empty() { a.say("$part has empty cols") }
+        for node in s.elements(list) {
+            let (from, to) = (s.whole(node, "min") ?? 0, s.whole(node, "max") ?? 0)
+            if from <= last || to < from || to > 16_384 { a.say("$part: columns $from to $to after $last") }
+            last = to
+            if (s.whole(node, "style") ?? 0) >= looks { a.say("$part: a column has no style") }
+        }
+    }
+    for name in ["mergeCells", "dataValidations", "hyperlinks", "protectedRanges", "rowBreaks", "colBreaks", "ignoredErrors", "cellWatches"] {
+        let list = s.child(root, name) ?? continue
+        let items = s.elements(list)
+        if items.is_empty() { a.say("$part has empty $name") }
+        if s.whole(list, "count") is .Some(said) { if said != items.len() { a.say("$part: $name counts $said of ${items.len()}") } }
+        let areas: Vec<sheet_model.Area> = []
+        for item in items {
+            if name == "rowBreaks" || name == "colBreaks" { continue }
+            let text = s.attr(item, if name == "mergeCells" || name == "hyperlinks" { "ref" } else if name == "cellWatches" { "r" } else { "sqref" }) ?? ""
+            for area in a.areas("$part $name", text) { areas.push(area) }
+        }
+        if name == "mergeCells" || name == "dataValidations" { a.apart(part, name, areas) }
+    }
+    for node in s.all(root, "conditionalFormatting") {
+        let _ = a.areas("$part rules", s.attr(node, "sqref") ?? "")
+        if s.all(node, "cfRule").is_empty() { a.say("$part has a format without rules") }
+        for rule in s.all(node, "cfRule") {
+            if s.whole(rule, "dxfId") is .Some(id) { if id >= rule_looks { a.say("$part: a rule has no look") } }
+            for f in s.all(rule, "formula") { if s.text(f).is_empty() { a.say("$part: a rule has an empty formula") } }
+        }
+    }
+    if s.child(root, "autoFilter") is .Some(own) {
+        let area = sheet_model.Area.parse(s.attr(own, "ref") ?? "") ?? sheet_model.Area.cell(0, 0)
+        for column in s.all(own, "filterColumn") { if (s.whole(column, "colId") ?? 0) >= area.cols().to_u64() { a.say("$part: a filter is outside of $area") } }
+    }
+}
+
+fn Audit.table(
+    mut a: Audit, part: str, t: office_files.Xml, mut taken: std.BTreeSet<str>, mut ids: std.BTreeSet<u64>,
+) -> sheet_model.Area {
+    let root = t.root()
+    let area = sheet_model.Area.parse(t.attr(root, "ref") ?? "") ?? sheet_model.Area.cell(0, 0)
+    if !ids.insert(t.whole(root, "id") ?? 0) { a.say("$part has the number of another table") }
+    let name = t.attr(root, "displayName") ?? ""
+    if !taken.insert(std.text.lower(name)) { a.say("$part: the name $name is there twice") }
+    let headers = t.whole(root, "headerRowCount") ?? 1
+    let totals = t.whole(root, "totalsRowCount") ?? 0
+    if area.rows().to_u64() < headers + totals + 1 { a.say("$part has no row of data in $area") }
+    let columns: Vec<office_files.NodeId> = []
+    if t.child(root, "tableColumns") is .Some(list) {
+        columns = t.elements(list)
+        if t.whole(list, "count") != .Some(columns.len()) { a.say("$part counts its columns wrong") }
+    }
+    if columns.len() != area.cols().to_u64() { a.say("$part has ${columns.len()} columns in $area") }
+    let (names, numbers): (std.BTreeSet<str>, std.BTreeSet<u64>) = (std.BTreeSet.new(), std.BTreeSet.new())
+    for column in columns {
+        let own = t.attr(column, "name") ?? ""
+        if own.is_empty() || !names.insert(std.text.lower(own)) { a.say("$part has column \"$own\" twice or empty") }
+        if !numbers.insert(t.whole(column, "id") ?? 0) { a.say("$part has the number of a column twice") }
+    }
+    if t.child(root, "autoFilter") is .Some(filter) {
+        let own = sheet_model.Area.parse(t.attr(filter, "ref") ?? "") ?? sheet_model.Area.cell(0, 0)
+        let wanted = area
+        wanted.bottom -= totals.to_u32()
+        if own != wanted { a.say("$part: the filter is $own in $area") }
+        for column in t.all(filter, "filterColumn") { if (t.whole(column, "colId") ?? 0) >= columns.len() { a.say("$part: a filter has no column") } }
+    }
+    area
+}
+
+fn Editor.unsound(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    what_is_wrong(bytes) catch { office_files.Error { message } => return message, Error { message } => return message }
+}
+
+/// A part with a line for each element. An element without content looks the same in both ways to write it.
+fn in_lines(text: str) -> str {
+    let out = ""
+    let lines = text.replace("><", ">\n<").split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if i > 0 && line.starts_with("</") {
+            let before = lines[i - 1].clone()
+            let name = line[2..line.len() - 1].clone()
+            if line.ends_with(">") && (before == "<$name>" || (before.starts_with("<$name ") && !before.ends_with("/>"))) && before.ends_with(">") && !before.contains("</") {
+                let cut = out.len() - 1
+                out = "${out[..cut]}/>"
+                continue
+            }
+        }
+        if i > 0 { out.push("\n") }
+        out.push(line)
+    }
+    out
+}
+
+/// How the parts of two files differ.
+fn part_difference(first: Vec<u8>, second: Vec<u8>) -> str fails { office_files.Error } {
+    let (a, b) = (office_files.Archive.open(first.clone(), .Workbook)?, office_files.Archive.open(second.clone(), .Workbook)?)
+    let (own, other) = (a.names(), b.names())
+    own.sort()
+    other.sort()
+    if own != other { return "the parts are ${std.text.join(own, " ")} and ${std.text.join(other, " ")}" }
+    for name in own {
+        let (x, y) = (a.read(name)?, b.read(name)?)
+        if x == y { continue }
+        let (left, right) = (std.text.from_utf8_slice(x) ?? "", std.text.from_utf8_slice(y) ?? "")
+        let d = office_fixtures.difference(in_lines(left), in_lines(right))
+        if d != "" { return "$name: $d" }
+    }
+    ""
+}
+
+/// What is wrong once one text of a part is another.
+fn Editor.wrong_with(mut e: Editor, part: str, old: str, new: str) -> str fails { Error, office_files.Error } {
+    let a = office_files.Archive.open(e.save()?, .Workbook)?
+    let parts: Vec<TestPart> = []
+    for name in a.names() {
+        let text = std.text.from_utf8_slice(a.read(name)?) ?? ""
+        if name == part && !text.contains(old) { fail error("$part has no $old: $text") }
+        parts.push(TestPart { name: name.clone(), text: if name == part { text.replace(old, new) } else { text } })
+    }
+    what_is_wrong(packed(parts)?)?
+}
+
+test "what Excel repairs is found in a file" {
+    let e = new_book(["S", "T"])?
+    let _ = e.does(r#"{"op":"set","range":"S!A1:C3","values":[["a","b","c"],[1,2,3],[4,5,6]]},{"op":"add_table","range":"S!A1:C3","name":"Costs"}"#)?
+    let _ = e.does(r#"{"op":"set","range":"S!E1","value":"text"},{"op":"merge","range":"S!E5:F6"},{"op":"format","range":"S!E1","bold":true}"#)?
+    assert e.unsound()? == ""
+    let table = "xl/tables/table1.xml"
+    assert e.wrong_with(table, "name=\"b\"", "name=\"A\"")?.contains("twice or empty")
+    assert e.wrong_with(table, "count=\"3\"", "count=\"4\"")?.contains("counts its columns wrong")
+    assert e.wrong_with(SHEET1, "ref=\"E5:F6\"", "ref=\"C3:F6\"")?.contains("in a table")
+    assert e.wrong_with(SHEET1, "<mergeCells", "<autoFilter ref=\"B1:E9\"/><mergeCells")?.contains("the filter B1:E9 is in a table")
+    assert e.wrong_with(SHEET1, "</sheetData>", "</sheetData><sheetPr/>")?.contains("sheetPr is too late")
+    assert e.wrong_with("xl/workbook.xml", "name=\"T\"", "name=\"s\"")?.contains("two sheets are s")
+}

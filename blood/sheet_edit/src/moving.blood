@@ -281,13 +281,13 @@ fn Editor.release_spills(mut e: Editor, cut: Cut) fails { Error } {
 struct MovingCell { row: u32, col: u32, text: sheet_files.CellText, data: sheet_model.CellData }
 
 /// The part of a cut that has to be looked at cell by cell.
-fn Editor.filled_cut(e: Editor, cut: Cut) -> sheet_model.Area fails { Error } {
+fn Editor.filled_cut(mut e: Editor, cut: Cut) -> sheet_model.Area fails { Error } {
     let area = cut.from
     let nothing = sheet_model.Area.cell(0, 0)
     let (a, b) = (e.used_area(cut.source) ?? nothing, e.used_area(cut.target) ?? nothing)
     if cut.from.is_all_rows() { area.bottom = std.num.max(a.bottom, b.bottom) }
     if cut.from.is_all_cols() { area.right = std.num.max(a.right, b.right) }
-    check_size(area)?
+    e.check_size(area)?
     area
 }
 

@@ -14,6 +14,8 @@ namespace sheet_edit
 pub const MAX_OPS: u64 = 50_000
 /// Cells one operation may touch.
 const MAX_AREA: u64 = 12_000_000
+/// Cells that all operations of a call may touch, where each one counts again.
+const MAX_WORK: u64 = 60_000_000
 const MAX_LISTED: u64 = sheet_formulas.MAX_OLD
 /// How many cells the search for the kind of a typed formula may look at.
 const ARRAY_WORK: u64 = 1_000_000
@@ -52,9 +54,13 @@ pub struct Editor {
     /// Found once and kept, as nothing changes them.
     rich_texts: Option<RichTexts> = .None
     shared: Option<SharedFormula> = .None
+    /// How many cells the operations of this call touched, see [[Editor.count_cells]].
+    worked: u64 = 0
     /// How often passwords were hashed in this call.
     spins: u64 = 0
     moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+    /// The time in the file before this call.
+    last_now: Option<f64> = .None
     /// Files that the next call can read for its pivot tables.
     given: Vec<GivenBook> = []
     change: Change
@@ -177,6 +183,9 @@ pub fn Editor.get_ready(mut e: Editor) { e.formulas.get_ready(e.book) }
 /// Fails for a file that can be read and not edited.
 pub fn check_editable(file: sheet_files.XlsxFile) fails { Error } {
     if file.is_cut { fail error("The workbook has more than ${sheet_files.MAX_CELLS} cells, which is too large to edit here.") }
+    if file.package.is_signed() {
+        fail error("This workbook is digitally signed, and any change would break the signature. Remove the signature in Excel first.")
+    }
     // Every change touches these, so a file that has them damaged is refused at once and not when it is saved.
     for part in [office_files.relations_path(file.workbook_part), "[Content_Types].xml"] {
         if !file.package.has(part) { continue }
@@ -259,6 +268,7 @@ fn Editor.begin(mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment) fai
     e.start()
     // On another day, filters by time can show other rows in slicers.
     if std.f64.floor(e.file.now) != std.f64.floor(moment.now) { e.old.slicers = true }
+    e.last_now = .Some(e.file.now)
     e.moment = moment
     e.file.now = moment.now
 }

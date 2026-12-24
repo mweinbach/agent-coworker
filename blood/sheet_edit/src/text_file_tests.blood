@@ -109,6 +109,9 @@ test "rows that say the same keep the way each is written" {
     let source = "\"x\",1\nx,1\n\"x\",1,,\nend\n"
     assert after(source, r#"{"op":"set","range":"A4","value":"END"}"#)? == "\"x\",1\nx,1\n\"x\",1,,\nEND,\n"
     assert after(source, r#"{"op":"insert_rows","at":1}"#)? == ",\n$source"
+    // The first one of them has other text now.
+    assert after(source, r#"{"op":"set","range":"A1","value":"y"}"#)? == "y,1\nx,1\n\"x\",1,,\nend\n"
+    assert after(source, r#"{"op":"insert_rows","at":2},{"op":"set","range":"A2","value":"y"}"#)? == "\"x\",1\ny,\nx,1\n\"x\",1,,\nend\n"
 }
 
 test "a text file gets all decimals and keeps blank rows at the end" {
@@ -375,4 +378,14 @@ test "a quote within a field is a part of it" {
     // The quote that was open is closed now.
     let _ = f.does(r#"{"op":"insert_rows","at":4}"#)?
     assert f.text() == "size,n\n\"24\"\"\",7\n13\",2\n,\nx,\"open\n\"\n"
+}
+
+test "a cell far away does not fill a file with separators" {
+    let f = open_text_file("a,b\nc,d\n", "a.csv")?
+    let first = f.version()
+    let .Err(why) = (try { f.edit(ops_of(r#"{"op":"set","range":"XFD60000","value":1}"#)?, MOMENT)? }) else { assert false }
+    assert why.message == "This sheet is too large for a text file." && f.text() == "a,b\nc,d\n" && f.is_at(first)
+    // Some thousand rows and columns have room.
+    let _ = f.does(r#"{"op":"set","range":"ZZ3000","value":1}"#)?
+    assert f.text().len() > 2_000_000
 }

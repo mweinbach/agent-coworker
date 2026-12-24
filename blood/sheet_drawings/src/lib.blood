@@ -24,10 +24,13 @@
 /// - Drawings and charts in strict files get the names of strict files, and a clip always has those of the others.
 /// - A new kind of chart for one without a plot goes behind its `layout`, and a title that was switched off at an odd place
 ///   doesn't move.
+/// - A series that comes with other data gets numbers that no other one has, also after one was deleted. Labels outside of the
+///   ends go when bars are stacked. `vary_colors` is refused for charts that don't have it, and a new series in a type from Excel
+///   comes before the settings behind the series. Excel says of all of these that the file is damaged.
 /// - Numbers of series and points near the largest one don't overflow.
 /// - A damaged list of relations of a part that has nothing to do with a drawing doesn't stop its deletion.
 /// - Clips with charts that aren't XML, or with prefixes that aren't declared, are refused before anything changes.
-/// - Limits: 2,000 drawings on a sheet also for pasting, and 64 MB for the looks of all lines of a text.
+/// - Limits: 2,000 drawings on a sheet also for pasting and for charts, and 64 MB for the looks of all lines of a text.
 /// - A picture that was cut off is added as far as it goes, and decoders have other words for what they cannot read.
 /// - Objects such as `font` cannot be written as lists.
 namespace sheet_drawings

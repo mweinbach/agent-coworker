@@ -1,6 +1,8 @@
 /// Sorting rows, or columns from left to right.
 namespace sheet_edit
 
+/// Levels to sort by, as many as Excel has.
+const MAX_LEVELS: u64 = 64
 /// Items of an own order, as many as Excel's lists have.
 const MAX_ORDER: u64 = 254
 
@@ -150,13 +152,14 @@ fn Editor.sort(mut e: Editor, op: SortCells) -> str fails { Error } {
     let criteria = read_criteria(op)?
     let (sheet, area) = e.place_of(op.cells)?
     if criteria.is_empty() { fail error("\"by\" needs at least one column.") }
+    if op.by.len() > MAX_LEVELS { fail error("\"by\" has at most $MAX_LEVELS levels.") }
     if area.is_all_rows() {
         let _ = e.text(sheet)?
         let used: Option<sheet_model.Area> = .None
         if e.used_area(sheet) is .Some(own) { used = own.intersect(area) }
         area = used ?? fail error("The range is empty.")
     }
-    check_size(area)?
+    e.check_size(area)?
     if op.header {
         if op.across { area.left += 1 } else { area.top += 1 }
     }

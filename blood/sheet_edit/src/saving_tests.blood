@@ -1,0 +1,157 @@
+/// Long random sessions that compare the ways to a saved file. An editor that saves only what changed gives the same file as one
+/// that reads the last file and does the same call, going back and forth gives the files that were there before, a failed call
+/// changes nothing, and the file is what Excel expects (see [[what_is_wrong]]).
+namespace sheet_edit
+
+fn files_differ(first: Vec<u8>, second: Vec<u8>) -> str { part_difference(first, second) catch { office_files.Error { message } => message } }
+
+/// Some operations that go in one call. Those for slicers are none of [[parse_ops]].
+fn Editor.random_call(e: Editor, mut r: Random, most: u64) -> str {
+    let ops: Vec<str> = []
+    for _ in 0..1 + r.below(most) {
+        let op = e.random_op(mut r)
+        if !op.starts_with("@") { ops.push(op) }
+    }
+    std.text.join(ops, ",")
+}
+
+/// Random calls on an editor that stays open, and on one that is opened from the last save each time.
+fn both_ways(mut e: Editor, seed: u64, calls: u64) -> str fails { Error } {
+    let r = Random { state: seed * 0x9e37_79b9 + 77 }
+    let first = e.unsound()?
+    let log = ""
+    for call in 0..calls {
+        let text = e.random_call(mut r, 3)
+        if text.is_empty() { continue }
+        let start = e.version()
+        let before = e.save()?
+        let other = open_book(before.clone())?
+        let (why, also) = (e.failure(text), other.failure(text))
+        if why != also { return "seed $seed call $call: \"$why\" and \"$also\"$log\n$text" }
+        let saved = e.save()?
+        let d = files_differ(saved, other.save()?)
+        if d != "" { return "seed $seed call $call: $d$log\n$text" }
+        if why.is_empty() {
+            log.push("\n$text")
+            let bad = e.unsound()?
+            let news = new_kinds(first, bad)
+            if news != "" { return "seed $seed call $call: $news$log" }
+            if r.one_in(3) {
+                let after = e.version()
+                if !e.restore(start) { return "seed $seed call $call: gone$log" }
+                let back = files_differ(e.save()?, before)
+                if back != "" { return "seed $seed call $call, undone: $back$log" }
+                if !e.restore(after) { return "seed $seed call $call: gone too$log" }
+                let again = files_differ(e.save()?, saved)
+                if again != "" { return "seed $seed call $call, redone: $again$log" }
+            }
+        } else {
+            let back = files_differ(saved, before)
+            if back != "" { return "seed $seed call $call, after \"$why\": $back$log\n$text" }
+        }
+    }
+    ""
+}
+
+/// A problem without its numbers and cells.
+fn kind_of(problem: str) -> str {
+    let out = ""
+    for c in problem.chars() { if (c < '0' || c > '9') && (c < 'A' || c > 'Z') { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// The problems that the file did not have at the start.
+fn new_kinds(first: str, now: str) -> str {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in first.split("; ") { let _ = known.insert(kind_of(own)) }
+    let out = ""
+    for own in now.split("; ") { if !known.contains(kind_of(own)) { out.push("$own; ") } }
+    out
+}
+
+struct Kept { version: EditorVersion, bytes: Vec<u8> }
+
+/// Goes back and forth between many states, forgets some, and goes on from old ones.
+fn wander(mut e: Editor, seed: u64, calls: u64) -> str fails { Error } {
+    let r = Random { state: seed * 0x9e37_79b9 + 5 }
+    let kept: Vec<Kept> = [Kept { version: e.version(), bytes: e.save()? }]
+    let log = ""
+    for call in 0..calls {
+        let kind = r.below(10)
+        if kind < 5 {
+            let text = e.random_call(mut r, 4)
+            if text.is_empty() { continue }
+            let old = e.version()
+            let why = e.failure(text)
+            // What was ahead is gone after a call, also after one that failed.
+            kept = [own.clone() for own in kept if own.version.id <= old.id]
+            log.push("\n$call: ${first_chars(why, 60)} | $text")
+            // Some states are never saved before the next change.
+            if r.one_in(3) { continue }
+            kept.push(Kept { version: e.version(), bytes: e.save()? })
+        } else if kind < 9 {
+            let at = r.below(kept.len())
+            if !e.restore(kept[at].version) { return "seed $seed call $call: version $at is gone$log" }
+            log.push("\n$call: back to $at")
+            let d = files_differ(e.save()?, kept[at].bytes)
+            if d != "" { return "seed $seed call $call: $d$log" }
+            // The model has to fit as well.
+            let fresh = open_book(kept[at].bytes.clone())?
+            for i in 0..e.book.sheets.len() { if e.book.sheets[i].rows.cell_count() != fresh.book.sheets[i].rows.cell_count() { return "seed $seed call $call: cells of sheet $i$log" } }
+        } else if kept.len() > 4 {
+            let cut = r.below(kept.len() / 2)
+            e.forget_before(kept[cut].version)
+            log.push("\n$call: forget before $cut")
+            let left: Vec<Kept> = []
+            for own in kept { if own.version.id >= kept[cut].version.id { left.push(own.clone()) } }
+            kept = left
+        }
+    }
+    ""
+}
+
+fn sample_or_new(name: str) -> Editor needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() { return blank(2)? }
+    open_book(sample(name) catch {
+        Error { message } => fail error(message)
+        _ => fail error("$name cannot be read")
+    })?
+}
+
+fn saving_sessions(name: str, first: u64, count: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    for seed in first..first + count {
+        let e = sample_or_new(name)?
+        let problem = both_ways(mut e, seed, 20)?
+        if problem != "" { return ["$name $problem"] }
+    }
+    []
+}
+
+fn version_sessions(name: str, first: u64, count: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    for seed in first..first + count {
+        let e = sample_or_new(name)?
+        let problem = wander(mut e, seed, 40)?
+        if problem != "" { return ["$name $problem"] }
+    }
+    []
+}
+
+test "a save that reuses pieces is one of a fresh copy 1" { provide { std.sys.Host } { assert is_same(saving_sessions("", 1, 12)?) } }
+
+test "a save that reuses pieces is one of a fresh copy 2" { provide { std.sys.Host } { assert is_same(saving_sessions("", 101, 12)?) } }
+
+test "a save that reuses pieces is one of a fresh copy with a bit of everything" { provide { std.sys.Host } { assert is_same(saving_sessions("edit-full", 201, 6)?) } }
+
+test "a save that reuses pieces is one of a fresh copy with tables" { provide { std.sys.Host } { assert is_same(saving_sessions("edit-costs", 301, 6)?) } }
+
+test "a save that reuses pieces is one of a fresh copy with pivot tables" { provide { std.sys.Host } { assert is_same(saving_sessions("edit-pivots", 401, 6)?) } }
+
+test "a save that reuses pieces is one of a fresh copy of a budget" { provide { std.sys.Host } { assert is_same(saving_sessions("budget", 501, 6)?) } }
+
+test "versions are what was there in new workbooks" { provide { std.sys.Host } { assert is_same(version_sessions("", 1, 12)?) } }
+
+test "versions are what was there with a bit of everything" { provide { std.sys.Host } { assert is_same(version_sessions("edit-full", 101, 6)?) } }
+
+test "versions are what was there with tables" { provide { std.sys.Host } { assert is_same(version_sessions("edit-costs", 201, 6)?) } }
+
+test "versions are what was there with pivot tables" { provide { std.sys.Host } { assert is_same(version_sessions("edit-pivots", 301, 6)?) } }

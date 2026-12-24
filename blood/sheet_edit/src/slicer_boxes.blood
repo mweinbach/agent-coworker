@@ -49,11 +49,7 @@ fn Editor.slicer_number(mut e: Editor, part: str) -> u64 fails { Error } {
 
 /// A free name for the choices of a field, which is a defined name as well.
 fn Editor.cache_name(mut e: Editor, kind: sheet_files.SlicerKind, field: str) -> str fails { Error } {
-    let taken: std.BTreeSet<str> = std.BTreeSet.new()
-    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
-    if x.child(x.root(), "definedNames") is .Some(list) {
-        for name in x.elements(list) { if x.attr(name, "name") is .Some(own) { let _ = taken.insert(std.text.lower(own)) } }
-    }
+    let taken = e.taken_names()?.0
     for part in e.slicer_caches()? {
         let at = e.tree(part)?
         let own: view office_files.Xml = e.file.package.trees[at]

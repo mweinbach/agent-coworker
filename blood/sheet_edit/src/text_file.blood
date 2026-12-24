@@ -12,6 +12,8 @@ const TEXT_OPS: [str; 10] = [
 ]
 /// The longest text file that is made. A few cells far away from each other take that many separators.
 const MAX_TEXT_BYTES: u64 = 1 << 30
+/// Empty fields that a call can write, unless the file is large already.
+const MAX_EMPTY_FIELDS: u64 = 60_000_000
 /// Enough bytes for the 1,024 characters that decide about the separator.
 const GUESS_BYTES: u64 = 4_096
 /// Rows that decide how wide the columns are.
@@ -327,25 +329,54 @@ fn TextLines.go_over(mut l: TextLines, move change: LineChange) -> LineChange {
 @derive(Copy)
 struct OldRow { text: u64, start: u64, end: u64 }
 
-/// Rows as they were written, by what they say. Rows that say the same can be written differently, and are given back in their
-/// order. The last one of them serves all that come after it.
-struct OldRows { places: std.BTreeMap<str, u64>, lists: Vec<Vec<OldRow>> = [], next: Vec<u64> = [] }
+/// A row that no old one says.
+const NEW_ROW: u64 = std.u64.MAX
+
+/// Rows as they were written, with a number for what each says.
+struct OldRows { numbers: std.BTreeMap<str, u64>, rows: Vec<(u64, OldRow)> = [] }
 
 fn OldRows.add(mut o: OldRows, move key: str, row: OldRow) {
-    if o.places.get_cloned(key) is .Some(at) {
-        o.lists[at].push(row)
-        return
-    }
-    o.places.insert(key, o.lists.len())
-    o.lists.push([row])
-    o.next.push(0)
+    let known = o.numbers.len()
+    let number = o.numbers.get_cloned(key) ?? known
+    if number == known { o.numbers.insert(key, number) }
+    o.rows.push((number, row))
 }
 
-fn OldRows.next(mut o: OldRows, key: str) -> Option<OldRow> {
-    let at = o.places.get_cloned(key) ?? return .None
-    let own = o.next[at]
-    if own + 1 < o.lists[at].len() { o.next[at] = own + 1 }
-    .Some(o.lists[at][own])
+/// Which old row to write for each of the `wanted` ones, by the numbers of what they say. Rows that say the same can be written
+/// differently: those before and after everything that changed stay as they are, and the ones between are given back in their
+/// order. The last one that says the same serves all that come after it.
+fn OldRows.choose(o: OldRows, wanted: [u64]) -> Vec<Option<OldRow>> {
+    let count = o.rows.len()
+    let (head, tail) = (0u64, 0u64)
+    while head < count && head < wanted.len && o.rows[head].0 == wanted[head] { head += 1 }
+    while tail < count - head && tail < wanted.len - head && o.rows[count - 1 - tail].0 == wanted[wanted.len - 1 - tail] { tail += 1 }
+    let lists: Vec<Vec<u64>> = []
+    let next: Vec<u64> = []
+    for _ in 0..o.numbers.len() {
+        lists.push([])
+        next.push(0)
+    }
+    for i in head..count - tail { lists[o.rows[i].0].push(i) }
+    for i in 0..count {
+        if i >= head && i < count - tail { continue }
+        if lists[o.rows[i].0].is_empty() { lists[o.rows[i].0].push(i) }
+    }
+    let out: Vec<Option<OldRow>> = Vec.with_capacity(wanted.len)
+    for i in 0..wanted.len {
+        let number = wanted[i]
+        if i < head {
+            out.push(.Some(o.rows[i].1))
+        } else if i >= wanted.len - tail {
+            out.push(.Some(o.rows[count - (wanted.len - i)].1))
+        } else if number == NEW_ROW {
+            out.push(.None)
+        } else {
+            let at = next[number]
+            if at + 1 < lists[number].len() { next[number] = at + 1 }
+            out.push(.Some(o.rows[lists[number][at]].1))
+        }
+    }
+    out
 }
 
 /// The same text for rows with the same fields, however they are quoted and however many empty ones there are at the end.
@@ -505,7 +536,7 @@ fn TextLines.write_rows(mut l: TextLines, mut e: Editor, spans: [Span], old: [Te
     // A row that is as it was, maybe in another place, keeps its quotes and its empty fields.
     let separator = ""
     separator.push_scalar(l.delimiter)
-    let known = OldRows { places: std.BTreeMap.new() }
+    let known = OldRows { numbers: std.BTreeMap.new() }
     for i in 0..old.len {
         if is_kept[i] { continue }
         let text: view str = l.store.texts[old[i].text]
@@ -525,21 +556,49 @@ fn TextLines.write_rows(mut l: TextLines, mut e: Editor, spans: [Span], old: [Te
     let writer = sheet_parts.CsvWriter.new(l.delimiter, columns, .Exact)
     // Each cell takes at least what separates it from the next one.
     let least: u64 = 0
-    for at in written { least += spans[at].rows.to_u64() * columns.saturating_sub(1) }
-    if least > room { fail too_large() }
+    let filled: u64 = 0
+    let blocks: [sheet_model.Block] = e.book.sheets[0].rows.blocks()
+    for at in written {
+        least += spans[at].rows.to_u64() * columns.saturating_sub(1)
+        for row in 0..blocks[at].len() { filled += blocks[at].row(row).cells.len() }
+    }
+    let size: u64 = 0
+    for p in l.pieces { size += l.store.texts[p.text].len() }
+    if least > room || least.saturating_sub(filled) > std.num.max(MAX_EMPTY_FIELDS, 2 * size) { fail too_large() }
     let back = ReadBack { reader: sheet_parts.CsvReader.new(l.delimiter), styles: [sheet_model.Style {}] }
     let nothing = sheet_parts.KnownRows {}
     let line = ""
+    // First what each row says, and then how to write it. Only new rows are kept in between.
+    let numbers: Vec<u64> = []
+    let fresh = ""
+    let ends: Vec<u64> = []
     for at in written {
         let span = spans[at]
-        let text = ""
         for row in span.from..span.from + span.rows {
             line.clear()
             writer.push_row(e.book, e.book.sheets[0], row, nothing, mut line)
-            match known.next(row_key(line, separator)) {
-                .Some(own) => text.push(l.store.texts[own.text][own.start..own.end])
-                .None => text.push(line)
+            let number = known.numbers.get_cloned(row_key(line, separator)) ?? NEW_ROW
+            numbers.push(number)
+            if number != NEW_ROW { continue }
+            fresh.push(line)
+            ends.push(fresh.len())
+            if fresh.len() > room { fail too_large() }
+        }
+    }
+    let chosen = known.choose(numbers)
+    let (number, used, from) = (0u64, 0u64, 0u64)
+    for at in written {
+        let span = spans[at]
+        let text = ""
+        for _ in 0..span.rows {
+            if chosen[number] is .Some(own) {
+                text.push(l.store.texts[own.text][own.start..own.end])
+            } else {
+                text.push(fresh[from..ends[used]])
+                from = ends[used]
+                used += 1
             }
+            number += 1
             text.push(l.end)
             if text.len() > room { fail too_large() }
         }

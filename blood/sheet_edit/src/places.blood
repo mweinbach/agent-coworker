@@ -49,9 +49,16 @@ fn Editor.place(e: Editor, range: str, sheet: Option<str>) -> (u64, sheet_model.
 
 fn Editor.place_of(e: Editor, cells: CellRange) -> (u64, sheet_model.Area) fails { Error } { e.place(cells.range, cells.sheet)? }
 
-/// Refuses an area with more cells than one operation may touch.
-fn check_size(area: sheet_model.Area) fails { Error } {
+/// Refuses an area with more cells than one operation may touch, or than are left for this call.
+fn Editor.check_size(mut e: Editor, area: sheet_model.Area) fails { Error } {
     if area.cells() > MAX_AREA { fail error("$area has too many cells for one operation. Give the exact range.") }
+    e.count_cells(area.cells())?
+}
+
+/// Counts the cells that operations look at or change, so that a short list of them can't take hours.
+fn Editor.count_cells(mut e: Editor, count: u64) fails { Error } {
+    e.worked += count
+    if e.worked > MAX_WORK { fail error("The operations of this call touch too many cells together. Do them in several calls.") }
 }
 
 /// The place of a sheet's part in the file, to look at it.

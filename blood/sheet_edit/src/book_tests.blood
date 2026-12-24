@@ -129,7 +129,7 @@ test "typed values become what they look like only when asked" {
     let e = new_book(["S"])?
     let _ = e.does("{\"op\":\"set\",\"range\":\"A1\",\"as_typed\":false,$values")?
     assert e.row("S", "A1:E1") == "1,250.50|2024-03-01|12%|007|true"
-    let cell = e.book.sheets[0].cell(0, 0) ?? return
+    let .Some(cell) = e.book.sheets[0].cell(0, 0) else { assert false }
     assert cell.text_id() > 0
     assert e.book.sheets[0].rows.value_at(0, 1) == .Number(45352.0)
     let _ = e.does("{\"op\":\"clear\",\"range\":\"A:E\"},{\"op\":\"set\",\"range\":\"A1\",\"as_typed\":true,$values")?
@@ -217,21 +217,21 @@ test "looks and sizes are applied" {
     let style = e.book.style(s.style_at(0, 1))
     assert style.font.name == "Arial" && style.font.size == 12.0 && style.font.bold
     assert style.align.horizontal == .Center && style.align.wrap
-    let bottom = style.borders.bottom ?? return
+    let .Some(bottom) = style.borders.bottom else { assert false }
     assert bottom.style == .Medium
-    let left = style.borders.left ?? return
+    let .Some(left) = style.borders.left else { assert false }
     assert sheet_parts.to_hex(left.color) == "#BFBFBF"
     assert e.row("Budget", "C2:C3") == "100.5|50.0"
     assert e.book.style(s.style_at(500, 2)).number_format == "0.0"
     for col in [0u32, 1] {
-        let span = s.column(col) ?? return
+        let .Some(span) = s.column(col) else { assert false }
         assert span.width == .Some(22.0)
     }
-    let last = s.column(3) ?? return
+    let .Some(last) = s.column(3) else { assert false }
     assert last.hidden
-    let fitted = s.column(2) ?? return
+    let .Some(fitted) = s.column(2) else { assert false }
     assert (fitted.width ?? 0.0) >= 5.0 && (fitted.width ?? 0.0) < 12.0
-    let first = s.rows.get(0) ?? return
+    let .Some(first) = s.rows.get(0) else { assert false }
     assert first.height == .Some(30.0)
     assert s.frozen_rows == 1 && s.frozen_cols == 1
 }
@@ -332,7 +332,7 @@ test "rules and page settings can be read back" {
     assert s.validations.len() == 2 && s.validations[0].areas.len() == 2 && s.validations[1].areas.len() == 1
     assert (s.validations[0].formula1 ?? "") == "\"Desk,Chair\"" && (s.validations[1].formula1 ?? "") == r"Notes!$A$1:$A$9"
     assert s.page.landscape && s.page.paper == 9
-    let fit = s.page.fit ?? return
+    let .Some(fit) = s.page.fit else { assert false }
     assert fit.across == 1 && fit.down == 0
     let _ = e.does(r#"{"op":"clear_conditional_formats","range":"Budget!A1:D3"}"#)?
     assert e.book.sheets[0].conditional[0].areas[0].top == 3
@@ -367,7 +367,7 @@ test "text typed into a cell for text stays as it is" {
     for col in ["A1:A5", "B1:B5"] { assert e.row("Main", col) == "00099|1234567890123456789|=1+1|2026-01-31|5%" }
     assert e.formula(0, "A3") == ""
     // What the cell holds can be typed again.
-    let cell = e.book.sheets[0].cell(2, 0) ?? return
+    let .Some(cell) = e.book.sheets[0].cell(2, 0) else { assert false }
     assert e.book.input(e.book.sheets[0], cell, mut e.formats) == "=1+1"
     assert e.restore(start)
     // Without as_typed a formula is still a formula, as the format says how text is read.
@@ -439,8 +439,8 @@ test "sorting moves rich text links and notes with their row" {
     let _ = e.does(sort)?
     assert e.row("Budget", "A2:A4") == "Lamp|Desk|Chair" && e.row("Budget", "D2:D5") == "20|201|200|421"
     assert e.formula(0, "D3") == "B3*C3"
-    let cell = e.book.sheets[0].cell(2, 0) ?? return
-    let extra = e.book.sheets[0].rows.extra(cell) ?? return
+    let .Some(cell) = e.book.sheets[0].cell(2, 0) else { assert false }
+    let .Some(extra) = e.book.sheets[0].rows.extra(cell) else { assert false }
     assert extra.rich.len() == 2
     assert e.part(SHEET1)?.contains(r#"<hyperlink ref="A3""#)
     for part in ["xl/comments1.xml", "xl/threadedComments/threadedComment1.xml"] { assert e.part(part)?.contains(r#"ref="A3""#) }
@@ -594,9 +594,9 @@ test "random numbers change with every edit" {
     for i in 0..8 {
         let report = e.edit(ops_of("{\"op\":\"set\",\"range\":\"F1\",\"value\":$i}")?, sheet_formulas.Moment { now: 46000.5, seed: 100 + i }) { text, font => typical_width(text, font) }?
         assert report.kept_total == 0
-        let source = e.book.sheets[0].cell(0, 0) ?? return
-        let double = e.book.sheets[0].cell(0, 1) ?? return
-        let first = source.number() ?? return
+        let .Some(source) = e.book.sheets[0].cell(0, 0) else { assert false }
+        let .Some(double) = e.book.sheets[0].cell(0, 1) else { assert false }
+        let .Some(first) = source.number() else { assert false }
         assert double.number() == .Some(first * 2.0)
         seen.insert(first.to_bits())
         let stale = e.stale()?
@@ -611,7 +611,7 @@ test "names can fill several cells" {
     assert e.row("S", "A1:A3") == "1|2|3" && e.row("S", "B1:B3") == "1|2|3" && e.row("S", "C1:D1") == "1|10"
     let arrays = ""
     for col in [0u32, 1, 2, 3] {
-        let cell = e.book.sheets[0].cell(0, col) ?? return
+        let .Some(cell) = e.book.sheets[0].cell(0, col) else { assert false }
         arrays.push(if e.book.sheets[0].rows.array(cell) is .Some(_) { "1" } else { "0" })
     }
     assert arrays == "1100"

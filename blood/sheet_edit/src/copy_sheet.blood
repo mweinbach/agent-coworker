@@ -188,6 +188,16 @@ fn is_name_byte(b: u8) -> bool {
 
 fn is_table_part(part: str) -> bool { part.contains("/tables/") && part.ends_with(".xml") && !part.contains("_rels") }
 
+fn Editor.has_table_named(mut e: Editor, name: str) -> bool fails { Error } {
+    for part in e.file.package.names() {
+        if !is_table_part(part) { continue }
+        let at = e.tree(part)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if sheet_formulas.same_name(x.attr(x.root(), "displayName") ?? "", name) { return true }
+    }
+    false
+}
+
 /// The names of all tables and defined names in small letters, and the largest number of a table.
 fn Editor.taken_names(mut e: Editor) -> (std.BTreeSet<str>, u64) fails { Error } {
     let taken: std.BTreeSet<str> = std.BTreeSet.new()

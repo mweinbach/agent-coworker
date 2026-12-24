@@ -177,3 +177,130 @@ test "operations that ask for too much are refused at once" {
     assert std.text.join(taken, "|") == ""
     assert e.lines() == before
 }
+
+test "texts that are too long for Excel are refused" {
+    let e = new_book(["S"])?
+    let (long, most) = (std.text.repeat("x", 256), std.text.repeat("x", 255))
+    for op in [
+        "{\"op\":\"set\",\"range\":\"A1\",\"value\":\"=LEN(\\\"$long\\\")\"}", "{\"op\":\"define_name\",\"name\":\"Own\",\"refers_to\":\"=\\\"$long\\\"\"}"
+        "{\"op\":\"conditional_format\",\"range\":\"A1:A9\",\"rule\":{\"type\":\"text\",\"text\":\"$long\"},\"format\":{\"bold\":true}}"
+        "{\"op\":\"conditional_format\",\"range\":\"A1:A9\",\"rule\":{\"type\":\"cell\",\"operator\":\"=\",\"value\":\"$long\"},\"format\":{\"bold\":true}}"
+        "{\"op\":\"page_setup\",\"sheet\":\"S\",\"header\":\"$long\"}", "{\"op\":\"page_setup\",\"sheet\":\"S\",\"footer\":\"&L$long\"}"
+    ] {
+        let why = e.failure(op)
+        assert why.contains("255 characters")
+        assert e.failure(op.replace(long, most[0..250])) == ""
+    }
+    assert e.failure("{\"op\":\"set\",\"range\":\"A1\",\"value\":\"=LEN(\\\"$most\\\")\"}") == ""
+    // Characters outside of the first plane count twice.
+    let wide = std.text.repeat("😀", 128)
+    assert e.failure("{\"op\":\"set\",\"range\":\"A1\",\"value\":\"=LEN(\\\"$wide\\\")\"}").contains("255 characters")
+    assert e.failure("{\"op\":\"set\",\"range\":\"A1\",\"value\":\"${std.text.repeat("😀", 16_384)}\"}").contains("at most 32767 characters")
+    assert e.failure("{\"op\":\"set\",\"range\":\"A1\",\"value\":\"${std.text.repeat("😀", 16_383)}\"}") == ""
+}
+
+/// The number of frozen rows and the first cell below them, after an operation on a sheet with two of them.
+fn pane_after(op: str) -> str fails { Error } {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"freeze","sheet":"S","rows":2,"columns":1}"#)?
+    e.does(op)?
+    let own = e.part(SHEET1)?
+    let at = own.find("<pane ") ?? return "none"
+    let end = own.find_from("/>", at) ?? return "none"
+    let pane: str = own[at..end].clone()
+    pane.replace("\"", "").replace(" activePane=bottomRight state=frozen", "")
+}
+
+test "what is below frozen rows moves with them" {
+    assert pane_after(r#"{"op":"insert_rows","sheet":"S","at":1,"count":3}"#)? == "<pane xSplit=1 ySplit=5 topLeftCell=B6"
+    assert pane_after(r#"{"op":"delete_rows","sheet":"S","at":2}"#)? == "<pane xSplit=1 ySplit=1 topLeftCell=B2"
+    assert pane_after(r#"{"op":"delete_rows","sheet":"S","at":2,"count":9}"#)? == "<pane xSplit=1 ySplit=1 topLeftCell=B2"
+    assert pane_after(r#"{"op":"insert_rows","sheet":"S","at":3,"count":3}"#)? == "<pane xSplit=1 ySplit=2 topLeftCell=B3"
+    assert pane_after(r#"{"op":"insert_columns","sheet":"S","at":"A","count":2}"#)? == "<pane xSplit=3 ySplit=2 topLeftCell=D3"
+}
+
+test "page breaks that go away are not counted" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"page_setup","sheet":"S","row_breaks":[4,10],"column_breaks":["C"]}"#)?
+    e.does(r#"{"op":"delete_rows","sheet":"S","at":4}"#)?
+    assert e.part(SHEET1)?.contains("<rowBreaks count=\"1\" manualBreakCount=\"1\"><brk id=\"8\"")
+    e.does(r#"{"op":"delete_columns","sheet":"S","at":"C"}"#)?
+    assert !e.part(SHEET1)?.contains("colBreaks")
+}
+
+test "a call that fails on a new day leaves slicers to the next one" {
+    provide { std.sys.Host } {
+        let e = open_book(result_book("costs")?)?
+        e.does(r#"{"op":"set","range":"Budget!B2","values":[["2025-12-09"],["2025-12-10"],["2025-12-10"]]},{"op":"auto_filter","range":"Budget!A1:D4","columns":[{"column":"B","period":"today"}]}"#)?
+        let before = "${e.slicer_box("Item")}"
+        let next = sheet_formulas.Moment { now: MOMENT.now + 1.0, seed: 7 }
+        let failed = try e.edit(ops_of(r#"{"op":"delete_sheet","sheet":"None"}"#)?, next) { text, font => typical_width(text, font) }
+        assert failed.is_err()
+        let _ = e.edit(ops_of(r#"{"op":"set","range":"Budget!H9","value":1}"#)?, next) { text, font => typical_width(text, font) }?
+        let after = "${e.slicer_box("Item")}"
+        assert after != before
+        let again = Editor.open(e.save()?, next.now, office_files.Progress.new())?
+        assert after == "${again.slicer_box("Item")}"
+    }
+}
+
+test "a short list of operations cannot take hours" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","values":[[2],[1]]}"#)?
+    let keys: Vec<str> = Vec.filled(65, r#"{"column":"A"}"#)
+    assert e.failure("{\"op\":\"sort\",\"range\":\"A1:A2\",\"by\":[${std.text.join(keys, ",")}]}").contains("at most 64 levels")
+    assert e.failure("{\"op\":\"sort\",\"range\":\"A1:A2\",\"by\":[${std.text.join(keys.slice(0, 64), ",")}]}") == ""
+    // Each of these fits into a call, but not all of them.
+    let before = e.lines()
+    let ops: Vec<str> = []
+    for i in 0..6 { ops.push("{\"op\":\"merge\",\"range\":\"A${i * 700 + 11}:XFD${i * 700 + 710}\"}") }
+    assert e.failure(std.text.join(ops, ",")).contains("too many cells together")
+    assert e.lines() == before
+    for op in ops { assert e.failure(op) == "" }
+}
+
+test "a table whose row of totals is deleted has none" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"A1","values":[["Item","Sales"],["a",1],["b",2],["c",4]]},{"op":"add_table","range":"S!A1:B4","name":"T"},{"op":"change_table","name":"T","totals":true},{"op":"set","range":"D1","values":[["=SUM(T[Sales])","=T[[#Totals],[Sales]]"]]}"#)?
+    assert e.row("S", "D1:E1") == "7|7"
+    let before = e.save()?
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"S","at":5}"#)?
+    let xml = e.part("xl/tables/table1.xml")?
+    assert xml.contains("ref=\"A1:B4\"") && !xml.contains("totalsRowCount")
+    assert e.row("S", "D1:E1") == "7|#REF!"
+    // More rows go, and the first one of the data stays one.
+    let other = open_book(before)?
+    let _ = other.does(r#"{"op":"delete_rows","sheet":"S","at":3,"count":3},{"op":"set","range":"B2","value":5}"#)?
+    assert other.row("S", "D1:E1") == "5|#REF!"
+}
+
+test "a table and the filter of its sheet are never in one place" {
+    let start = r#"{"op":"set","range":"A1","values":[["Item","Sales"],["a",1],["b",2],["c",4]]},{"op":"set","range":"D1","values":[["Other"],["x"],["y"],["z"]]},{"op":"add_table","range":"S!A1:B4","name":"T"}"#
+    let filter = r#"{"op":"auto_filter","range":"S!D1:D4","columns":[{"column":"D","values":["x"]}]}"#
+    let more = r#"{"op":"auto_filter","range":"S!A5:B8","columns":[{"column":"A","values":["x"]}]}"#
+    for (first, op) in [
+        (filter.clone(), r#"{"op":"resize_table","name":"T","range":"S!A1:D4"}"#), (more.clone(), r#"{"op":"change_table","name":"T","totals":true}"#)
+        (more, r#"{"op":"resize_table","name":"T","range":"S!A1:B6"}"#), (filter, r#"{"op":"add_table","range":"S!D1:D4"}"#)
+    ] {
+        let e = new_book(["S"])?
+        let _ = e.does(start)?
+        assert e.failure(first) == ""
+        assert e.part(SHEET1)?.contains("<autoFilter") && e.part(SHEET1)?.contains("hidden=\"1\"")
+        assert e.failure(op) == ""
+        // Rows that it hid would stay out of sight for good.
+        assert !e.part(SHEET1)?.contains("<autoFilter") && !e.part(SHEET1)?.contains("hidden=\"1\"")
+        assert !e.part("xl/workbook.xml")?.contains(FILTER_NAME)
+    }
+}
+
+test "a signed workbook is not changed" {
+    // The parts of a signature say nothing here but that there is one.
+    let e = new_book(["S"])?
+    let a = office_files.Archive.open(e.save()?, .Workbook)?
+    let parts: Vec<TestPart> = []
+    for name in a.names() { parts.push(TestPart { name: name.clone(), text: std.text.from_utf8_slice(a.read(name)?) ?? "" }) }
+    parts.push(TestPart { name: "_xmlsignatures/sig1.xml", text: "<Signature/>" })
+    let file = sheet_files.XlsxFile.open(packed(parts)?, office_files.Progress.new())?
+    let .Err(why) = (try { check_editable(file)? }) else { assert false }
+    assert why.message == "This workbook is digitally signed, and any change would break the signature. Remove the signature in Excel first."
+}

@@ -18,9 +18,11 @@ const TITLE_ORDER: [str; 6] = ["tx", "layout", "overlay", "spPr", "txPr", "extLs
 const PLOT_AREA_ORDER: [str; 2] = ["spPr", "extLst"]
 
 /// A plot, for all types of chart.
-const PLOT_ORDER: [str; 18] = [
-    "barDir", "grouping", "scatterStyle", "varyColors", "ser", "dLbls", "gapWidth", "overlap", "serLines", "dropLines", "hiLowLines",
-    "upDownBars", "marker", "smooth", "firstSliceAng", "holeSize", "axId", "extLst",
+const PLOT_ORDER: [str; 32] = [
+    "barDir", "ofPieType", "radarStyle", "wireframe", "grouping", "scatterStyle", "varyColors", "ser", "bandFmts", "dLbls", "gapWidth",
+    "overlap", "splitType", "splitPos", "custSplit", "secondPieSize", "serLines", "dropLines", "gapDepth", "shape", "hiLowLines",
+    "upDownBars", "marker", "smooth", "firstSliceAng", "holeSize", "bubble3D", "bubbleScale", "showNegBubbles", "sizeRepresents", "axId",
+    "extLst",
 ]
 
 /// A series, for all types of chart.

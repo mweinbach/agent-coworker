@@ -145,7 +145,7 @@ test "a sheet takes 2,000 drawings and no more" {
     for _ in 0..2000 { out.push_str(GROUP) }
     out.push_str("</xdr:wsDr>")
     b.set_part(DRAWING, out.to_str()?)
-    for op in ["{\"op\": \"paste_drawing\", \"at\": \"Budget!A1\", \"clip\": ${clip.to_json()}}", "{'op': 'add_shape', 'type': 'oval', 'at': 'Budget!A1'}"] {
+    for op in ["{\"op\": \"paste_drawing\", \"at\": \"Budget!A1\", \"clip\": ${clip.to_json()}}", "{'op': 'add_shape', 'type': 'oval', 'at': 'Budget!A1'}", "{'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'range': 'A1:C4'}", "{'op': 'add_picture', 'at': 'Budget!A1', 'data': '${picture_data(9)?}'}"] {
         assert b.refused(op)? == "The sheet has too many drawings."
     }
 }
@@ -175,4 +175,44 @@ test "a chart that cannot be read does not stop other changes" {
     let op = std.json.Value.parse("{'op':'add_chart','sheet':'Budget','type':'line','range':'A1:C4'}".replace("'", "\""))?
     assert b.step(op, no_data())?.starts_with("Added")
     assert b.text(CHART)? == "<c:chartSpace><c:broken"
+}
+
+test "series that come later have numbers of their own" {
+    let b = with_chart()?
+    b.format("'part': 'series', 'series': 1, 'delete': true")?
+    b.change("'range': 'A1:D4'")?
+    assert b.chart()?.plots[0].series.len() == 3
+}
+
+test "labels go where a type of chart has a place for them" {
+    let b = with_chart()?
+    b.format("'part': 'labels', 'series': 1, 'position': 'outside_end'")?
+    b.format("'part': 'labels', 'series': 2, 'position': 'inside_end'")?
+    assert b.text(CHART)?.contains("<c:dLblPos val=\"outEnd\"/>")
+    b.format("'part': 'group', 'stacking': 'stacked'")?
+    // Excel says that a file is damaged when labels are outside of stacked columns.
+    assert !b.text(CHART)?.contains("outEnd") && b.text(CHART)?.contains("<c:dLblPos val=\"inEnd\"/>")
+}
+
+test "what types of charts from Excel do not have stays out of them" {
+    let b = with_chart()?
+    let xml = b.text(CHART)?
+    let ser = "<c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:val><c:numRef><c:f>Budget!$$B$$2:$$B$$4</c:f></c:numRef></c:val></c:ser>"
+    let axes = "<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>"
+    let (from, to) = (xml.find("<c:barChart>")?, xml.find("</c:barChart>")? + 13)
+    for kind in ["stockChart", "surfaceChart"] {
+        b.set_part(CHART, "${xml[0..from]}<c:$kind>$ser$axes</c:$kind>${xml[to..xml.len()]}")
+        assert b.refused("{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'group', 'vary_colors': true}")? == "This type of chart does not have this setting."
+    }
+    let last = [
+        ("bubbleChart", "<c:bubbleScale val=\"100\"/>"), ("surfaceChart", "<c:bandFmts/>"), ("bar3DChart", "<c:shape val=\"box\"/>")
+        ("ofPieChart", "<c:splitType val=\"pos\"/>")
+    ]
+    for i in 0..last.len {
+        let (kind, behind) = last[i]
+        b.set_part(CHART, "${xml[0..from]}<c:$kind>$ser$behind$axes</c:$kind>${xml[to..xml.len()]}")
+        let _ = b.step(std.json.Value.parse("{\"op\":\"format_chart\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"part\":\"series\",\"add\":true,\"text\":\"New\"}")?, no_data())?
+        let text = b.text(CHART)?
+        std.test.assert_eq(kind, "${text.find("<c:v>New</c:v>")? < text.find(behind)?}", "true")
+    }
 }

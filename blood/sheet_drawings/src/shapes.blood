@@ -475,7 +475,7 @@ fn add_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook,
     let part = drawing_part(mut f, sheet)?
     let tree = opened(mut f.package, part)?
     let top = f.package.trees[tree].root()
-    if f.package.trees[tree].elements(top).len() >= MAX_DRAWINGS { fail error("The sheet has too many drawings.") }
+    check_room(f.package.trees[tree])?
     let anchor = imported(mut f.package.trees[tree], entry)?
     let own = number_drawing(mut f.package.trees[tree], anchor, stem_of(name), name)
     f.package.trees[tree].append(top, anchor)

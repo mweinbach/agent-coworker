@@ -218,9 +218,15 @@ const DATA_NAMES: [str; 5] = ["tx", "cat", "val", "xVal", "yVal"]
 /// Puts other data into the series of a plot, which keep their look.
 fn change_data(mut x: office_files.Xml, plot: office_files.NodeId, chart: NewChart, points: u64, is_text: bool) fails { Error } {
     let old = x.all(plot, "ser")
+    // Series that were deleted can have left a gap in the numbers.
+    let (index, order) = free_numbers(x, x.parent(plot) ?? plot)
     for i in 0..chart.series.len() {
-        let fresh = added(mut x, chart.series_text(i, chart.series[i], points))?
-        if i >= old.len() {
+        let is_new = i >= old.len()
+        let fresh = added(mut x, chart.series_text(if is_new { index } else { i }, chart.series[i], points))?
+        if is_new {
+            set_val(mut x, fresh, "order", SERIES_ORDER, .Some("$order"))
+            index += 1
+            order += 1
             let all = x.all(plot, "ser")
             if all.is_empty() { x.insert_ordered(plot, fresh, PLOT_ORDER) } else { x.insert_after(all[all.len() - 1], fresh) }
             continue

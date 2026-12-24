@@ -13,7 +13,7 @@ test "notes are added changed and removed" {
     assert s.comments.len() == 2 && note_at(s, 1, 1).author == "Ann"
     let second = note_at(s, 2, 1)
     assert second.is_shown && second.text == "Four\nchairs"
-    let size = second.size ?? return
+    let .Some(size) = second.size else { assert false }
     assert std.f64.abs(size.width - 150.0) < 1.5 && std.f64.abs(size.height - 60.0) < 1.5
     let _ = e.does(r#"{"op":"note","range":"Budget!B2","text":"Three desks"},{"op":"note","range":"Budget!B3","text":null}"#)?
     let now = e.book.sheets[0].clone()
@@ -58,6 +58,24 @@ test "names belong to a sheet or to all" {
     assert e.book.names.len() == 1 && e.book.names[0].sheet == .Some(1)
 }
 
+test "a name and a table cannot be called the same" {
+    let e = costs()?
+    assert e.failure(r#"{"op":"define_name","name":"costs","refers_to":"Budget!A1"}"#).contains("A table is already called \"costs\".")
+    assert e.failure(r#"{"op":"define_name","name":"Costs","refers_to":"Budget!A1","sheet":"Notes"}"#).contains("already called")
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","new_name":"Spending"},{"op":"define_name","name":"Costs","refers_to":"Budget!A1"}"#)?
+}
+
+test "names that are cells in the other notation are refused" {
+    let e = costs()?
+    for name in ["R1C1", "r2c", "RC", "rc7", "R12345678", "C99999"] {
+        assert e.failure("{\"op\":\"define_name\",\"name\":\"$name\",\"refers_to\":\"Budget!A1\"}").contains("cannot be a name")
+        assert e.failure("{\"op\":\"change_table\",\"name\":\"Costs\",\"new_name\":\"$name\"}").contains("cannot be a table name")
+    }
+    for name in ["Rate1C", "R1C1x", "Cr", "RCs"] {
+        let _ = e.does("{\"op\":\"define_name\",\"name\":\"$name\",\"refers_to\":\"Budget!A1\"}")?
+    }
+}
+
 test "pages are set up in full" {
     let e = budget()?
     let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape","paper":"a3","margins":{"left":0.5,"right":0.5,"header":0.25},"center_vertically":true,"headings":true,"black_and_white":true,"draft":true,"across_first":true,"first_page":3,"row_breaks":[3],"column_breaks":["C"],"repeat_rows":"1:1"}"#)?
@@ -76,7 +94,7 @@ test "protection needs its password to end" {
     let e = budget()?
     let _ = e.does(r#"{"op":"format","range":"Budget!B2:B4","locked":false},{"op":"protect_sheet","sheet":"Budget","password":"seal","allow":["sort"]},{"op":"protect_workbook","password":"seal"},{"op":"allow_edits","sheet":"Budget","name":"Input","range":"C2:C4"}"#)?
     let s = e.book.sheets[0].clone()
-    let lock = s.protection ?? return
+    let .Some(lock) = s.protection else { assert false }
     assert lock.allows("sort") && s.edit_ranges.len() == 1 && e.book.lock.structure
     let xml = e.part(SHEET1)?
     assert xml.contains("hashValue") && xml.contains("spinCount") && !xml.contains("seal")
@@ -136,8 +154,9 @@ test "properties views rules and fills are read back" {
     let is_gradient = if first.fill is .Some(.Gradient { degrees, stops }) { degrees == 90.0 && stops.len() == 2 } else { false }
     assert is_gradient
     let second = e.book.style(e.book.sheets[0].style_at(0, 1)).to_owned()
-    let fill = second.fill ?? return
-    assert sheet_parts.to_hex(fill.color() ?? return) == "#FFDF00"
+    let .Some(fill) = second.fill else { assert false }
+    let .Some(color) = fill.color() else { assert false }
+    assert sheet_parts.to_hex(color) == "#FFDF00"
     assert e.book.style(e.book.sheets[0].style_at(0, 2)).hides_formula
     let _ = e.does(r#"{"op":"document_properties","title":"","custom":{"Version":null,"Done":false}},{"op":"sheet_view","sheet":"Notes","hidden":false}"#)?
     assert e.book.properties.texts[0] == "" && e.book.properties.custom.len() == 2 && e.book.sheets[1].visibility == .Visible
@@ -200,13 +219,13 @@ test "slicers follow their pivot table and their column" {
     provide { std.sys.Host } {
         let e = pivot_book()?
         let _ = e.does(r#"{"op":"move","from":"Pivot!A3:D7","to":"Notes!J4"},{"op":"rename_sheet","sheet":"Notes","name":"New"}"#)?
-        let own = e.slicer_box("Region") ?? return
+        let .Some(own) = e.slicer_box("Region") else { assert false }
         let targets = if own.targets is .Pivots(all) { "${all.len()} ${all[0].name}" } else { "" }
         assert targets == "1 PivotTable1" && own.obstacle is .None
 
         let t = open_book(result_book("costs")?)?
         let _ = t.does(r#"{"op":"set","range":"Budget!A1","value":"Goods"},{"op":"insert_columns","sheet":"Budget","at":"A"}"#)?
-        let next = t.slicer_box("Item") ?? return
+        let .Some(next) = t.slicer_box("Item") else { assert false }
         assert next.field == "Goods" && next.obstacle is .None
         let _ = t.does(r#"{"op":"delete_columns","sheet":"Budget","at":"B"}"#)?
         assert t.slicer_box("Item") is .None
@@ -242,12 +261,12 @@ test "a look for macros is the look of the operation" {
     let look = r##"{"bold":true,"fill":"#DDEBF7","borders":{"outline":"thin #FF0000"},"align":"right","number_format":"0.0","size":14}"##
     let old = e.book.style(e.book.sheets[0].style_at(1, 1)).to_owned()
     let _ = e.does("{\"op\":\"format\",\"range\":\"Budget!B2\",${look[1..look.len()]}")?
-    let own = std.json.Value.parse(look) ?? return
+    let own = std.json.Value.parse(look)?
     let made = restyled(old, own, CellEdges { top: true, bottom: true, left: true, right: true })?
     assert made == e.book.style(e.book.sheets[0].style_at(1, 1))
     let inner = restyled(old, own, CellEdges {})?
     assert inner.borders == old.borders && inner.font.bold
-    let wrong = std.json.Value.parse("{\"bald\":true}") ?? return
+    let wrong = std.json.Value.parse("{\"bald\":true}")?
     let refused: Result<sheet_model.Style, Error> = try restyled(old, wrong, CellEdges {})
     assert refused is .Err(_)
 }

@@ -72,11 +72,18 @@ fn Editor.change_table_part(mut e: Editor, sheet: u64, part: str) -> u64 fails {
     at
 }
 
+/// Takes away the filter of the sheet when it is in the way of a table, which brings its own. Excel repairs a file with both.
+fn Editor.drop_filter_at(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    let at = e.text(sheet)?
+    let .Some(filter) = area_of_filter(e.file.texts[at].frame) else { return }
+    if filter.touches(area) { let _ = e.auto_filter(.None, .Some(e.file.sheets[sheet].name.clone()), true)? }
+}
+
 // Adding and resizing
 
 fn Editor.add_table(mut e: Editor, op: NewTable) -> str fails { Error } {
     let (sheet, area) = e.place_of(op.cells)?
-    check_size(area)?
+    e.check_size(area)?
     if area.rows() < 2 { fail error("A table needs a header row and at least one row of data.") }
     if e.has_table(sheet, area)? { fail error("The range overlaps another table.") }
     e.check_no_pivot(sheet, area)?
@@ -97,15 +104,7 @@ fn Editor.add_table(mut e: Editor, op: NewTable) -> str fails { Error } {
     e.file.package.add_part(part, TABLE_TYPE, bytes) catch { office_files.Error { message } => fail error(message) }
     e.link_table(sheet, part)?
     e.old.slicers = true
-    // The table brings its own filter.
-    let at = e.change_frame(sheet)?
-    if area_of_filter(e.file.texts[at].frame) is .Some(filter) {
-        if filter.touches(area) {
-            let root = e.file.texts[at].frame.root()
-            e.file.texts[at].frame.remove_all(root, ["autoFilter"])
-            let _ = e.set_name(FILTER_NAME, .Some(sheet), .None)
-        }
-    }
+    e.drop_filter_at(sheet, area)?
     e.touch(sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right))
     e.sync_tables()?
     e.touch_table_users(name)
@@ -135,7 +134,7 @@ fn new_table(name: str, id: u64, area: sheet_model.Area, style: str) -> Vec<u8> 
 fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
     let (sheet, table) = e.find_table(op.name)?
     let (place, area) = e.place(op.range, .Some(e.file.sheets[sheet].name.clone()))?
-    check_size(area)?
+    e.check_size(area)?
     let old = table.area
     if place != sheet || area.top != old.top || !area.touches(old) {
         fail error("The header row of table \"${op.name}\" has to stay in row ${old.top + 1}.")
@@ -148,6 +147,7 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
     let at = e.change_table_part(sheet, table.part)?
     let root = e.file.package.trees[at].root()
     e.file.package.trees[at].set_attr(root, "ref", "$area")
+    e.drop_filter_at(sheet, area)?
     let filtered = area
     filtered.bottom = std.num.max(area.top, area.bottom.saturating_sub(table.totals_rows))
     let added = refit_table(mut e.file.package.trees[at], old, area, filtered) { col => if area.left <= col && col <= area.right { .Some(col) } else { .None } }?
@@ -299,6 +299,7 @@ fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool) 
     let root = e.file.package.trees[at].root()
     e.file.package.trees[at].set_attr(root, "ref", "${area.union(row)}")
     e.file.package.trees[at].set_attr(root, "totalsRowCount", "1")
+    e.drop_filter_at(sheet, area.union(row))?
     e.file.package.trees[at].remove_attr(root, "totalsRowShown")
     // What it had when the row was shown before comes back.
     let wanted: Vec<(str, Total)> = []
@@ -347,7 +348,7 @@ fn Editor.set_totals(mut e: Editor, name: str, columns: [(str, Total)]) fails { 
                 function = .Some(TOTALS[kind].stored.clone())
             }
             .Formula(formula) => {
-                sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+                check_formula(formula)?
                 content = .Formula(formula.clone())
                 function = .Some("custom")
                 own = .Some(sheet_formulas.to_file(formula, .Some(table.name.clone())))
@@ -394,7 +395,7 @@ struct Step { rows: i64 = 0, cols: i64 = 0 }
 /// Moves cells by some rows and columns to make room, or to fill a gap. `own` is the part of the table that they belong to,
 /// which the caller takes care of.
 fn Editor.push_cells(mut e: Editor, sheet: u64, from: sheet_model.Area, by: Step, own: Option<str>) fails { Error } {
-    check_size(from)?
+    e.check_size(from)?
     let (top, left) = (from.top.to_i64() + by.rows, from.left.to_i64() + by.cols)
     let (bottom, right) = (from.bottom.to_i64() + by.rows, from.right.to_i64() + by.cols)
     if top < 0 || left < 0 || bottom >= sheet_model.MAX_ROWS.to_i64() || right >= sheet_model.MAX_COLS.to_i64() {
@@ -425,7 +426,7 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     let place = op.at ?? old.cols() + 1
     if place == 0 || place > old.cols() + 1 { fail error("\"at\" is between 1 and ${old.cols() + 1}.") }
     if old.right + 1 >= sheet_model.MAX_COLS { fail error("The sheet has no room for another column.") }
-    check_size(old)?
+    e.check_size(old)?
     let col = old.left + place - 1
     let new = old
     new.right = old.right + 1
@@ -441,6 +442,7 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     let filtered = new
     filtered.bottom = table.filter_area().bottom
     let added = refit_table(mut e.file.package.trees[at], old, new, filtered) { c => .Some(if c < col { c } else { c + 1 }) }?
+    e.drop_filter_at(sheet, new)?
     // It looks like the column before it.
     let model = if col > old.left { col - 1 } else { col + 1 }
     for row in old.top..=old.bottom {

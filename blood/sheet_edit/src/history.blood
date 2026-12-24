@@ -76,6 +76,7 @@ fn Editor.start(mut e: Editor) {
     e.typed = std.BTreeSet.new()
     e.fit.clear()
     e.spins = 0
+    e.worked = 0
     // Going back can have taken these out of the file.
     e.mark = .None
     e.last_format = .None
@@ -122,6 +123,8 @@ fn Editor.finish(mut e: Editor) {
 
 /// Puts everything back after an operation failed.
 fn Editor.give_up(mut e: Editor) {
+    if e.last_now is .Some(now) { e.file.now = now }
+    e.last_now = .None
     for i in 0..e.book.sheets.len() { e.keep_rows(i) }
     let change = std.mem.replace(mut e.change, Change.new())
     change.has_marks = true

@@ -478,6 +478,15 @@ fn shift_breaks(mut x: office_files.Xml, list: office_files.NodeId, shift: sheet
         if x.whole(item, "id") is .Some(id) { if id <= sheet_model.MAX_ROWS.to_u64() { place = shift.position(id.to_u32()) } }
         if place is .Some(own) { x.set_attr(item, "id", "$own") } else { x.detach(item) }
     }
+    let left = x.elements(list)
+    if left.is_empty() {
+        x.detach(list)
+        return
+    }
+    let by_hand: u64 = 0
+    for item in left { if x.attr(item, "man") is .Some(own) { if own == "1" || own == "true" { by_hand += 1 } } }
+    if x.has_attr(list, "count") { x.set_attr(list, "count", "${left.len()}") }
+    if x.has_attr(list, "manualBreakCount") { x.set_attr(list, "manualBreakCount", "$by_hand") }
 }
 
 fn shift_column_entries(mut x: office_files.Xml, cols: office_files.NodeId, shift: sheet_formulas.Shift) {
@@ -505,7 +514,16 @@ fn shift_view(mut x: office_files.Xml, node: office_files.NodeId, shift: sheet_f
             let count = shift.count.to_u64()
             let new = if shift.delete { frozen - std.num.min(count, frozen - shift.at.to_u64()) } else { frozen.saturating_add(count) }
             // A pane without any frozen rows or columns is not valid.
-            x.set_attr(pane, split, "${std.num.max(new, 1)}")
+            let rest = std.num.max(new, 1)
+            x.set_attr(pane, split, "$rest")
+            // What was below or beside them stays there. The same cells would show twice otherwise.
+            if sheet_model.Area.parse(x.attr(pane, "topLeftCell") ?? "") is .Some(corner) {
+                let limit = if shift.columns { sheet_model.MAX_COLS } else { sheet_model.MAX_ROWS }
+                let old = if shift.columns { corner.left } else { corner.top }
+                let place = std.num.max(shift.position(old) ?? shift.at, std.num.min(rest, limit.to_u64() - 1).to_u32())
+                let first = if shift.columns { sheet_model.Area.cell(corner.top, place) } else { sheet_model.Area.cell(place, corner.left) }
+                x.set_attr(pane, "topLeftCell", "$first")
+            }
         }
     }
     for selection in x.all(node, "selection") {
@@ -691,6 +709,11 @@ fn Editor.shift_table(mut e: Editor, sheet: u64, link: office_files.Relation, sh
         return e.unlink_table(sheet, link.id)?
     }
     e.file.package.trees[at].set_attr(root, "ref", "$new")
+    if shift.delete && !shift.columns && shift.position(old.bottom).is_none() && (e.file.package.trees[at].whole(root, "totalsRowCount") ?? 0) > 0 {
+        // Without its totals, the last row of data would be taken for them.
+        e.file.package.trees[at].remove_attr(root, "totalsRowCount")
+        e.touch_table_users(e.file.package.trees[at].attr(root, "displayName") ?? "")
+    }
     move_filter_in(mut e.file.package.trees[at], root, shift)
     let headers: Vec<(u32, str)> = []
     if shift.columns && new.cols() != old.cols() {

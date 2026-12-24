@@ -65,9 +65,20 @@ fn is_name(name: str) -> bool {
         if !is_fine { return false }
         is_first = false
     }
-    if is_one_of(name, ["R", "C", "r", "c"]) || sheet_model.Area.parse(name).is_some() { return false }
+    if is_row_and_column(name) || sheet_model.Area.parse(name).is_some() { return false }
     // Words such as TRUE are something else in a formula.
     sheet_formulas.uses_name(name, name)
+}
+
+/// Whether a text is a cell, a row or a column in Excel's other notation, such as R1C1, RC or C7.
+fn is_row_and_column(name: str) -> bool {
+    let at: u64 = 0
+    for letter in ["r", "c"] {
+        if at >= name.len() || sheet_model.ascii_lower(name.byte(at)) != letter.byte(0) { continue }
+        at += 1
+        while at < name.len() && is_digit(name.byte(at)) { at += 1 }
+    }
+    at == name.len()
 }
 
 fn Editor.define_name(mut e: Editor, op: NameChange) -> str fails { Error } {
@@ -78,7 +89,11 @@ fn Editor.define_name(mut e: Editor, op: NameChange) -> str fails { Error } {
     }
     let scope: Option<u64> = .None
     if op.sheet is .Some(sheet) { scope = .Some(e.find_sheet(sheet)?) }
-    if op.refers_to is .Some(refers_to) { let _ = e.set_name(op.name, scope, .Some(e.name_target(refers_to)?)) }
+    if op.refers_to is .Some(refers_to) {
+        // Excel repairs a file in which a name and a table are called the same.
+        if e.has_table_named(op.name)? { fail error("A table is already called \"${op.name}\".") }
+        let _ = e.set_name(op.name, scope, .Some(e.name_target(refers_to)?))
+    }
     let at = e.file.workbook
     let root = e.file.package.trees[at].root()
     let entry: Option<office_files.NodeId> = .None
@@ -113,7 +128,7 @@ fn Editor.name_target(e: Editor, refers_to: str) -> str fails { Error } {
         let sheet = parts.sheet ?? fail error("Say which sheet ${parts.cells} is on, as in \"Data!${parts.cells}\".")
         return "${e.quoted_name(e.find_sheet(sheet)?)}!${absolute(area)}"
     }
-    sheet_formulas.check(text) catch { sheet_formulas.Error { message } => fail error(message) }
+    check_formula(text)?
     sheet_formulas.to_file(text.to_owned(), .None)
 }
 

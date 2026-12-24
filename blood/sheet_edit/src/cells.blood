@@ -77,10 +77,27 @@ fn iso_date(text: str, date1904: bool) -> Option<FormattedValue> {
     .Some(FormattedValue { value: .Number(typed.value), code: "yyyy-mm-dd hh:mm" })
 }
 
+/// The longest text in quotes in a formula, in units of UTF-16.
+const MAX_LITERAL: u64 = 255
+
+/// Refuses a formula that is not one, or that Excel would take out of the file.
+fn check_formula(formula: str) fails { Error } {
+    sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+    if formula.len() <= MAX_LITERAL || !formula.contains("\"") { return }
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+    for token in tokens { if token.tok is .Text { check_literal(token.unquoted(formula))? } }
+}
+
+fn check_literal(text: str) fails { Error } {
+    if text.len() > MAX_LITERAL && utf16_len(text) > MAX_LITERAL {
+        fail error("A text in a formula has at most $MAX_LITERAL characters. Join shorter ones with &, or put it in a cell.")
+    }
+}
+
 /// Refuses what Excel would not accept.
 fn check_content(content: Content) fails { Error } {
     match content {
-        .Formula(formula) => sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+        .Formula(formula) => check_formula(formula)?
         .Value(value) => check_value(value)?
         .Formatted(own) => check_value(own.value)?
         .Empty => {}
@@ -89,7 +106,7 @@ fn check_content(content: Content) fails { Error } {
 
 fn check_value(value: sheet_model.Value) fails { Error } {
     if value is .Text(text) {
-        if text.len() > sheet_model.MAX_CELL_CHARS && std.text.char_count(text) > sheet_model.MAX_CELL_CHARS {
+        if text.len() > sheet_model.MAX_CELL_CHARS && utf16_len(text) > sheet_model.MAX_CELL_CHARS {
             fail error("A cell holds at most ${sheet_model.MAX_CELL_CHARS} characters.")
         }
     }

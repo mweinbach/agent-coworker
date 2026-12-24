@@ -51,7 +51,7 @@ fn Editor.set_named(mut e: Editor, cells: [NamedValue], sheet: Option<str>, typi
 /// Sets all cells of a range to one value. A formula is shifted for each.
 fn Editor.set_all(mut e: Editor, range: str, sheet: Option<str>, value: std.json.Value, typing: Typing) -> str fails { Error } {
     let (own, area) = e.place(range, sheet)?
-    check_size(area)?
+    e.check_size(area)?
     for row in area.top..=area.bottom {
         for col in area.left..=area.right {
             let content = e.read_for(own, row, col, value, typing)?
@@ -82,7 +82,7 @@ fn Editor.set_rows(
         fail error("\"values\" runs past the edge of the sheet.")
     }
     let filled = sheet_model.Area.new(area.top, area.left, area.top + rows.to_u32() - 1, area.left + cols.to_u32() - 1)
-    check_size(filled)?
+    e.check_size(filled)?
     for r in 0..rows {
         for c in 0..values[r].len() {
             let (row, col) = (area.top + r.to_u32(), area.left + c.to_u32())
@@ -100,6 +100,7 @@ fn Editor.clear(mut e: Editor, op: ClearCells) -> str fails { Error } {
     if empties { let _ = e.clear_pivots(sheet, area)? }
     let _ = e.text(sheet)?
     let cells = e.cells_in(sheet, area)
+    e.count_cells(cells.len())?
     if empties {
         for at in cells {
             // Results inside the area go with their formula.
@@ -147,7 +148,7 @@ fn Editor.copy_cells(mut e: Editor, op: CopyCells) -> str fails { Error } {
     let _ = e.text(source_sheet)?
     let source = e.filled_part(source_sheet, named)
     if op.what == .Validation { return e.copy_checks(source_sheet, source, target_sheet, target)? }
-    check_size(source)?
+    e.check_size(source)?
     let is_whole = target.is_all_rows() || target.is_all_cols()
     let down = if is_whole { 1 } else { tiles(target.rows(), source.rows()) }
     let across = if is_whole { 1 } else { tiles(target.cols(), source.cols()) }
@@ -157,7 +158,7 @@ fn Editor.copy_cells(mut e: Editor, op: CopyCells) -> str fails { Error } {
         fail error("The copy runs past the edge of the sheet.")
     }
     let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
-    check_size(filled)?
+    e.check_size(filled)?
     let cells = e.taken_cells(source_sheet, source, op.what)?
     let merges: Vec<sheet_model.Area> = []
     if op.what == .All { for merge in e.merges(source_sheet)? { if source.covers(merge) { merges.push(merge) } } }
@@ -253,7 +254,9 @@ fn Editor.replace(mut e: Editor, op: ReplaceText) -> str fails { Error } {
     for (sheet, area) in places {
         let _ = e.text(sheet)?
         let pivots = e.pivots(sheet)?
-        for at in e.cells_in(sheet, area) {
+        let cells = e.cells_in(sheet, area)
+        e.count_cells(cells.len())?
+        for at in cells {
             let (row, col) = at
             // Pivot tables take their text from their data.
             let is_own = false

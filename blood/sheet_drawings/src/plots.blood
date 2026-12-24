@@ -138,16 +138,20 @@ fn plain_series(mut x: office_files.Xml, kind: ChartKind, index: u64) -> office_
 /// The color that the theme has for a series.
 fn theme_color(index: u64) -> str { "<a:schemeClr val=\"accent${index % 6 + 1}\"/>" }
 
+/// The numbers for the next series: the one for its look, and its place among the others.
+fn free_numbers(x: office_files.Xml, area: office_files.NodeId) -> (u64, u64) {
+    let (index, order): (u64, u64) = (0, 0)
+    for place in all_series(x, area) {
+        index = std.num.max(index, std.num.min(number_in(x, place.series, "idx") ?? 0, MAX_NUMBER) + 1)
+        order = std.num.max(order, std.num.min(number_in(x, place.series, "order") ?? 0, MAX_NUMBER) + 1)
+    }
+    (index, order)
+}
+
 /// Adds a series without data to the first plot and gives its number.
 fn add_series(mut x: office_files.Xml, area: office_files.NodeId) -> u64 fails { Error } {
-    let (index, order, count): (u64, u64, u64) = (0, 0, 0)
-    for plot in plots_of(x, area) {
-        for series in x.all(plot, "ser") {
-            count += 1
-            index = std.num.max(index, std.num.min(number_in(x, series, "idx") ?? 0, MAX_NUMBER) + 1)
-            order = std.num.max(order, std.num.min(number_in(x, series, "order") ?? 0, MAX_NUMBER) + 1)
-        }
-    }
+    let (index, order) = free_numbers(x, area)
+    let count = series_count(x, area)
     let plot = first_plot(x, area) ?? fail error("The chart is empty.")
     let all = x.all(plot, "ser")
     let made = if all.is_empty() { first_series(mut x, plot, index)? } else { next_series(mut x, all[all.len() - 1], index)? }
@@ -266,6 +270,7 @@ fn move_to_axis(mut x: office_files.Xml, area: office_files.NodeId, nth: u64, si
     for p in plots_of(x, area) {
         if x.tag(p) != kind || axis_ids(x, p) != ids { continue }
         x.insert_ordered(p, place.series, PLOT_ORDER)
+        keep_label_places(mut x, p)
         tidy(mut x, area)
         lead_with(mut x, area, first)
         return
@@ -387,6 +392,7 @@ fn stack(mut x: office_files.Xml, plot: office_files.NodeId, stacking: str) fail
     let was_stacked = is_stacked(x, plot)
     let is_wanted = stacking != "none"
     set_val(mut x, plot, "grouping", PLOT_ORDER, .Some(grouping))
+    keep_label_places(mut x, plot)
     if is_bar && was_stacked != is_wanted {
         let overlap: Option<str> = if is_wanted { .Some("100") } else { .None }
         set_val(mut x, plot, "overlap", PLOT_ORDER, overlap)
@@ -399,6 +405,7 @@ fn set_plot(mut x: office_files.Xml, plot: office_files.NodeId, name: str, value
         "gapWidth" | "overlap" => x.is(plot, "barChart")
         "holeSize" => x.is(plot, "doughnutChart")
         "firstSliceAng" => x.is(plot, "pieChart") || x.is(plot, "doughnutChart")
+        "varyColors" => !is_one_of(x.tag(plot), ["stockChart", "surfaceChart", "surface3DChart"])
         _ => true
     }
     if !fits { fail error("This type of chart does not have this setting.") }
@@ -463,6 +470,12 @@ fn draw_points(mut x: office_files.Xml, plot: office_files.NodeId, look: PointLo
         if has_marks { "lineMarker" } else { "line" }
     }
     set_val(mut x, plot, "scatterStyle", PLOT_ORDER, .Some(style))
+}
+
+/// Takes away the places of labels that stacked bars don't have.
+fn keep_label_places(mut x: office_files.Xml, plot: office_files.NodeId) {
+    if !x.is(plot, "barChart") || !is_stacked(x, plot) { return }
+    for own in x.find_all(plot, "dLblPos") { if (x.attr(own, "val") ?? "") == "outEnd" { x.detach(own) } }
 }
 
 /// Whether labels can be at a place in a plot. Another place makes Excel call the file damaged.

@@ -2,6 +2,7 @@
 namespace sheet_edit
 
 const MAX_BREAKS: u64 = 1_000
+const MAX_HEADER: u64 = 255
 const MAX_PRINT_AREAS: u64 = 100
 
 struct NamedPaper { name: str, number: u32 }
@@ -119,8 +120,8 @@ fn set_page(mut x: office_files.Xml, op: PageChange, paper: Option<u32>) fails {
     }
     set_print_option(mut x, "gridLines", op.gridlines)
     set_print_option(mut x, "horizontalCentered", op.center)
-    set_header(mut x, "oddHeader", op.header)
-    set_header(mut x, "oddFooter", op.footer)
+    set_header(mut x, "oddHeader", op.header)?
+    set_header(mut x, "oddFooter", op.footer)?
     if op.margins is .Some(margins) { set_margins(mut x, margins)? }
     set_print_option(mut x, "verticalCentered", op.center_vertically)
     set_print_option(mut x, "headings", op.headings)
@@ -168,13 +169,15 @@ fn set_print_option(mut x: office_files.Xml, name: str, value: Option<bool>) {
 }
 
 /// Sets what stands at the top or bottom of pages. Text without codes stands in the middle.
-fn set_header(mut x: office_files.Xml, name: str, text: Option<str>) {
+fn set_header(mut x: office_files.Xml, name: str, text: Option<str>) fails { Error } {
     let .Some(own) = text else { return }
     let list = x.ensure(x.root(), "headerFooter", sheet_files.ORDER)
     x.remove_all(list, [name.clone()])
     if own.is_empty() { return }
+    let coded = if own.contains("&") { own.clone() } else { "&C$own" }
+    if utf16_len(coded) > MAX_HEADER { fail error("A header or footer has at most $MAX_HEADER characters, with its codes.") }
     let node = x.element_like(list, name)
-    x.set_text(node, if own.contains("&") { own.clone() } else { "&C$own" })
+    x.set_text(node, coded)
     x.insert_ordered(list, node, HEADER_PARTS)
 }
 

@@ -55,6 +55,16 @@
 ///   leaves the old value.
 /// - The box of a new slicer is placed with the fonts of the app. A pivot table on another workbook reads .xls, .xlsb and .ods
 ///   only when the caller gives it with [[Editor.give_book]].
+/// - A name can't be that of a table, nor a cell in the other notation, such as R1C1. Texts in formulas, headers and footers have
+///   at most 255 characters, and characters outside of the first plane count twice, also in cells. Excel repairs such files.
+/// - When frozen rows or columns change, the first cell behind them does too. Rust leaves it, so that rows show twice.
+/// - Page breaks that go away are not counted any more.
+/// - A table that grows into the filter of its sheet takes it away, as a new one does, and the rows that it hid are shown.
+/// - A workbook with a digital signature is not changed, as with documents and slides. Rust saves it with a broken one.
+/// - In a text file, a row that says the same as a changed one stays as it is written. Rust can give it the quotes of the other.
+/// - A call can add at most 60 million empty fields to a text file. Rust has no limit.
+/// - A table whose row of totals is deleted with its row of the sheet has none anymore. In Rust its last row of data becomes it.
+/// - The operations of a call touch at most 60,000,000 cells together, and a range is sorted by at most 64 levels, as in Excel.
 /// - Removing a calculated field that a group or an item of a damaged file uses is refused. Rust stops there.
 namespace sheet_edit
 

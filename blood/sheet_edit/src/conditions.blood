@@ -27,7 +27,10 @@ const NO_RULE_VALUE: str = "A rule needs a value to compare with."
 fn value_text(value: sheet_model.Value) -> str fails { Error } {
     match value {
         .Number(number) => sheet_parts.format_number(number)
-        .Text(text) => quote_text(text)
+        .Text(text) => {
+            check_literal(text)?
+            quote_text(text)
+        }
         .Bool(is_on) => if is_on { "TRUE" } else { "FALSE" }
         _ => fail error(NO_RULE_VALUE)
     }
@@ -35,7 +38,7 @@ fn value_text(value: sheet_model.Value) -> str fails { Error } {
 
 /// Checks a formula and gives it in the form of files.
 fn rule_formula(formula: str) -> str fails { Error } {
-    sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+    check_formula(formula)?
     sheet_formulas.to_file(formula, .None)
 }
 
@@ -160,6 +163,7 @@ fn Editor.read_rule(mut e: Editor, rule: Condition, first: str) -> NewRule fails
 }
 
 fn text_rule(operator: str, text: str, first: str) -> NewRule fails { Error } {
+    check_literal(text)?
     let quoted = quote_text(text)
     let length = std.text.char_count(text)
     let (kind, name, check) = match operator {

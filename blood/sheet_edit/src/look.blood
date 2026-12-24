@@ -222,7 +222,9 @@ fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
     let restyler = Restyler.new(area, op.look)?
     let _ = e.text(sheet)?
     if area.is_all_rows() || area.is_all_cols() {
-        for at in e.cells_in(sheet, area) {
+        let cells = e.cells_in(sheet, area)
+        e.count_cells(cells.len())?
+        for at in cells {
             let old = e.style_of(sheet, at.0, at.1)?
             e.set_style(sheet, at.0, at.1, restyler.style(mut e, old, at.0, at.1)?)?
         }
@@ -230,7 +232,7 @@ fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
         // Charts keep the number format of a cell, which can be that of its column or row.
         e.states[sheet].note_spot(area)
     } else {
-        check_size(area)?
+        e.check_size(area)?
         for row in area.top..=area.bottom {
             for col in area.left..=area.right {
                 let old = e.style_of(sheet, row, col)?

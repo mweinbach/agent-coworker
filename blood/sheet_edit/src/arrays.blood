@@ -4,7 +4,7 @@ namespace sheet_edit
 /// Puts one formula into an area, whose cells show the parts of its result.
 fn Editor.set_array(mut e: Editor, op: SetCells) -> str fails { Error } {
     let (sheet, area) = e.place(op.range ?? "", op.sheet)?
-    check_size(area)?
+    e.check_size(area)?
     let formula = ""
     if op.value is .Some(value) {
         let text = sheet_model.trim(value.as_str() ?? "")
@@ -37,7 +37,7 @@ fn Editor.copy_checks(
 ) -> str fails { Error } {
     let down = tiles(target.rows(), source.rows())
     let across = tiles(target.cols(), source.cols())
-    check_size(sheet_model.Area.new(0, 0, down - 1, across - 1))?
+    e.check_size(sheet_model.Area.new(0, 0, down - 1, across - 1))?
     let bottom = target.top.to_u64() + down.to_u64() * source.rows().to_u64() - 1
     let right = target.left.to_u64() + across.to_u64() * source.cols().to_u64() - 1
     if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() {

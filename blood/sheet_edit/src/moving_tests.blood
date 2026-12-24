@@ -104,8 +104,8 @@ test "looks merges links and notes go along" {
     assert e.part("xl/comments1.xml")?.contains(r#"ref="H12""#)
     let box = e.part("xl/drawings/vmlDrawing1.vml")?
     assert box.contains("<x:Row>11</x:Row>") && box.contains("<x:Column>7</x:Column>")
-    let cell = e.book.sheets[0].cell(11, 7) ?? return
-    let extra = e.book.sheets[0].rows.extra(cell) ?? return
+    let .Some(cell) = e.book.sheets[0].cell(11, 7) else { assert false }
+    let .Some(extra) = e.book.sheets[0].rows.extra(cell) else { assert false }
     assert extra.rich.len() == 2 && cell.style != 0
     assert e.book.sheets[0].style_at(1, 0) == 0
     assert e.row("Budget", "H17") == "Wide"
@@ -197,7 +197,7 @@ test "whole columns move with their width" {
     assert e.formula(0, "D2") == "H2*C2" && e.row("Budget", "D5") == "421"
     let old = e.book.sheets[0].column(1)
     assert old is .None
-    let span = e.book.sheets[0].column(7) ?? return
+    let .Some(span) = e.book.sheets[0].column(7) else { assert false }
     assert span.width == .Some(30.0)
 }
 

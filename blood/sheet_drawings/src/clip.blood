@@ -316,7 +316,7 @@ fn paste<P: Places>(mut f: sheet_files.XlsxFile, places: P, clip: DrawingClip, s
     let part = drawing_part(mut f, spot.sheet)?
     let tree = opened(mut f.package, part)?
     let top = f.package.trees[tree].root()
-    if f.package.trees[tree].elements(top).len() >= MAX_DRAWINGS { fail error("The sheet has too many drawings.") }
+    check_room(f.package.trees[tree])?
     let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
     for link in clip.links { ids.insert(link.id.clone(), joined(mut f.package, part, link.word(), link.to(names))?) }
     let anchor = imported(mut f.package.trees[tree], entry)?

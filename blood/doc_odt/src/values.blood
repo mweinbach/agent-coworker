@@ -1,0 +1,151 @@
+/// Lengths, colors, and other values as attributes of OpenDocument files say them.
+namespace doc_odt
+
+/// Lengths of more points than this are damaged.
+priv const MAX_POINTS: f64 = 100000.0
+
+/// A number with a unit after it, as a length in points: `1.5cm`. None for no unit, one that isn't known, and lengths that no
+/// page has.
+pub fn points(raw: str) -> Option<f64> {
+    let text: view str = std.text.trim_view(raw)
+    let b: [u8] = text
+    let split: u64 = 0
+    while split < b.len && !std.text.is_ascii_alpha(b[split]) { split += 1 }
+    let unit = match text[split..] {
+        "pt" => 1.0
+        "in" | "inch" => 72.0
+        "cm" => 72.0 / 2.54
+        "mm" => 7.2 / 2.54
+        "pc" => 12.0
+        "px" => 0.75
+        _ => return .None
+    }
+    let length = number(text[..split])? * unit
+    if length.abs() < MAX_POINTS { .Some(length) } else { .None }
+}
+
+/// A number without anything around it.
+fn number(text: str) -> Option<f64> {
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+fn rounded(value: f64) -> i64 { std.f64.round(value).to_i64() }
+
+/// A length in twentieths of a point.
+pub fn twips(raw: str) -> Option<i64> { .Some(rounded(points(raw)? * 20.0)) }
+
+/// The size of a font. None for a size that Word doesn't take.
+pub fn half_points(raw: str) -> Option<i64> {
+    let size = rounded(points(raw)? * 2.0)
+    if size >= 2 && size <= 3276 { .Some(size) } else { .None }
+}
+
+/// A length in English metric units, 914,400 to the inch.
+pub fn emu(raw: str) -> Option<i64> { .Some(rounded(points(raw)? * 12700.0)) }
+
+/// `150%` as 1.5.
+pub fn share(raw: str) -> Option<f64> {
+    let text: view str = std.text.trim_view(raw)
+    if !text.ends_with("%") { return .None }
+    let value = number(text[..text.len() - 1])? / 100.0
+    if value.abs() < 1000.0 { .Some(value) } else { .None }
+}
+
+/// `#ff8000`. None for `transparent` and anything else.
+pub fn color(raw: str) -> Option<drawing.Color> {
+    let text: view str = std.text.trim_view(raw)
+    if !text.starts_with("#") { return .None }
+    let c = drawing.Color.from_hex(text[1..])?
+    .Some(drawing.Color.rgb(c.r, c.g, c.b))
+}
+
+/// A whole number from 0 up to `most`. One that is larger is damaged.
+pub fn whole(raw: str, most: u64) -> Option<u64> {
+    let digits: view str = if raw.starts_with("+") { raw[1..] } else { raw[..] }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    let value = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if value <= most { .Some(value) } else { .None }
+}
+
+/// The number of a relative width such as `4000*`.
+fn relative(raw: str, most: u64) -> Option<u64> {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '*' { end -= 1 }
+    whole(raw[..end], most)
+}
+
+/// How often something is there, from 1 up to `most`.
+fn count_of(raw: Option<str>, most: u64) -> u64 {
+    let .Some(text) = raw else { return 1 }
+    std.num.clamp(whole(text, std.u64.MAX) ?? 1, 1, most)
+}
+
+fn paint(raw: str) -> doc_files.wml.Paint { if color(raw) is .Some(c) { .Color(c) } else { .Auto } }
+
+/// The name that Word has for the number format `1`, `a`, `I`, and so on.
+fn number_format(raw: str) -> str {
+    match raw {
+        "1" => "decimal"
+        "a" => "lowerLetter"
+        "A" => "upperLetter"
+        "i" => "lowerRoman"
+        "I" => "upperRoman"
+        _ => "none"
+    }
+}
+
+fn border_style(word: str) -> Option<str> {
+    match word {
+        "solid" => .Some("single")
+        "double" | "double-thin" => .Some("double")
+        "dotted" => .Some("dotted")
+        "dashed" => .Some("dashed")
+        "fine-dashed" => .Some("dashSmallGap")
+        "dash-dot" => .Some("dotDash")
+        "dash-dot-dot" => .Some("dotDotDash")
+        "groove" => .Some("threeDEngrave")
+        "ridge" => .Some("threeDEmboss")
+        "inset" => .Some("inset")
+        "outset" => .Some("outset")
+        _ => .None
+    }
+}
+
+/// A border such as `0.5pt solid #000000`.
+fn border(raw: str) -> doc_files.wml.Border {
+    let out = doc_files.wml.Border { style: "nil", size: 4 }
+    for word in std.text.split_whitespace(raw) {
+        if border_style(word) is .Some(style) {
+            out.style = style
+        } else if points(word) is .Some(width) {
+            out.size = std.num.clamp(rounded(width * 8.0), 2, 96).to_u8()
+        } else if color(word) is .Some(c) {
+            out.color = .Color(c)
+        }
+    }
+    if out.style == "nil" { doc_files.wml.Border.none() } else { out }
+}
+
+/// The points between a border and the text, for a padding.
+fn border_space(raw: str) -> Option<u8> { .Some(std.num.clamp(rounded(points(raw)?), 0, 31).to_u8()) }
+
+fn is_made_of(text: str, mark: u8) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len { if !std.text.is_ascii_digit(b[i]) && b[i] != mark { return false } }
+    true
+}
+
+/// A date and time in the form that comments and changes need: `2024-03-05T10:30:00Z`.
+fn date(raw: str) -> Option<str> {
+    if raw.len() < 10 || !raw.is_char_boundary(10) || !is_made_of(raw[..10], '-') { return .None }
+    let has_time = raw.len() >= 19 && raw.is_char_boundary(11) && raw.is_char_boundary(19)
+    let time: view str = if has_time { raw[11..19] } else { "00:00:00" }
+    if is_made_of(time, ':') { .Some("${raw[..10]}T${time}Z") } else { .None }
+}
+
+/// A number of 32 bits that can be below zero.
+fn signed(raw: str) -> Option<i64> {
+    if raw.starts_with("-") { return .Some(0 - whole(raw[1..], 2147483648)?.to_i64()) }
+    .Some(whole(raw, 2147483647)?.to_i64())
+}

@@ -1,0 +1,299 @@
+/// What the properties of a style say about text and paragraphs.
+namespace doc_odt
+
+priv const MAX_TABS: u64 = 64
+
+/// Where a paragraph makes a new page or column begin.
+@derive(Copy, Eq, Show)
+enum Break { None, Page, Column }
+
+/// The properties of a style, or of several put together.
+struct Props {
+    chars: doc_files.wml.Chars = doc_files.wml.Chars {}
+    /// The size as a share of the one it is based on.
+    share: Option<f64> = .None
+    para: doc_files.wml.Para = doc_files.wml.Para {}
+    /// Counted from where the paragraph starts.
+    tabs: Option<Vec<doc_files.wml.Tab>> = .None
+    break_before: Option<Break> = .None
+    break_after: Option<Break> = .None
+    page_number: Option<u64> = .None
+}
+
+fn is_yes(value: str) -> bool { value == "true" || value == "always" }
+
+fn is_bold(value: str) -> bool { value == "bold" || (whole(value, 4294967295) ?? 0) >= 600 }
+
+fn break_kind(value: str) -> Break {
+    match value {
+        "page" => .Page
+        "column" => .Column
+        _ => .None
+    }
+}
+
+/// How heavy the line under a text is.
+@derive(Copy, Eq)
+enum Weight { Usual, Bold }
+
+fn underline(style: str, kind: str, weight: Weight) -> str {
+    let is_bold = weight == .Bold
+    let is_double = kind == "double"
+    match style {
+        "none" => "none"
+        "dotted" => if is_bold { "dottedHeavy" } else { "dotted" }
+        "dash" => if is_bold { "dashedHeavy" } else { "dash" }
+        "long-dash" => if is_bold { "dashLongHeavy" } else { "dashLong" }
+        "dot-dash" => if is_bold { "dashDotHeavy" } else { "dotDash" }
+        "dot-dot-dash" => if is_bold { "dashDotDotHeavy" } else { "dotDotDash" }
+        "wave" => if is_double { "wavyDouble" } else if is_bold { "wavyHeavy" } else { "wave" }
+        _ => if is_double { "double" } else if is_bold { "thick" } else { "single" }
+    }
+}
+
+/// The first font of a list of them.
+fn font_family(raw: str) -> Option<str> {
+    let end = raw.find(",") catch { NotFound => raw.len() }
+    let name: view str = std.text.trim_view(raw[..end])
+    let from: u64 = 0
+    let to = name.len()
+    while from < to && (name.byte(from) == '\'' || name.byte(from) == '"') { from += 1 }
+    while to > from && (name.byte(to - 1) == '\'' || name.byte(to - 1) == '"') { to -= 1 }
+    if from == to { return .None }
+    let inner: view str = name[from..to]
+    .Some(inner.to_owned())
+}
+
+/// The fonts of a file, from the names that its styles use.
+struct FontNames { families: std.BTreeMap<str, str> }
+
+fn FontNames.font(f: FontNames, own: Attributes, name: str, family: str) -> Option<str> {
+    if own.get(name) is .Some(n) { return .Some(f.families.get_cloned(n.to_owned()) ?? n.to_owned()) }
+    font_family(own.get(family)?)
+}
+
+fn shade_of(raw: Option<view str>) -> Option<doc_files.wml.Shade> { .Some(doc_files.wml.Shade.solid(paint(raw?))) }
+
+fn flag_of(raw: Option<view str>) -> Option<bool> { .Some(is_yes(raw?)) }
+
+fn Props.read(f: Files, style: Node, fonts: FontNames) -> Props {
+    let out = Props {}
+    let at = f.first(style)
+    while at is .Some(part) {
+        if f.name(part) == "text-properties" {
+            out.read_text(Attributes.of(f, part), fonts)
+        } else if f.name(part) == "paragraph-properties" {
+            out.read_para(Attributes.of(f, part))
+            if f.child(part, "tab-stops") is .Some(stops) { out.tabs = .Some(read_tabs(f, stops)) }
+        }
+        at = f.next(part)
+    }
+    out
+}
+
+fn Props.read_text(mut p: Props, own: Attributes, fonts: FontNames) {
+    if own.get("font-weight") is .Some(v) { p.chars.bold = .Some(is_bold(v)) }
+    if own.get("font-weight-complex") is .Some(v) { p.chars.bold_complex = .Some(is_bold(v)) }
+    if own.get("font-style") is .Some(v) { p.chars.italic = .Some(v != "normal") }
+    if own.get("font-style-complex") is .Some(v) { p.chars.italic_complex = .Some(v != "normal") }
+    let latin = fonts.font(own, "font-name", "font-family")
+    p.chars.fonts = doc_files.wml.Fonts {
+        latin: latin.clone(), other: latin,
+        east_asia: fonts.font(own, "font-name-asian", "font-family-asian"),
+        complex: fonts.font(own, "font-name-complex", "font-family-complex"),
+    }
+    if own.get("font-size") is .Some(size) {
+        p.share = share(size)
+        p.chars.size = half_points(size)
+    }
+    if own.get("font-size-complex") is .Some(size) { p.chars.size_complex = half_points(size) }
+    p.read_lines(own)
+    if own.get("text-position") is .Some(place) { p.chars.vertical = .Some(vertical(place)) }
+    if own.get("color") is .Some(v) { p.chars.color = .Some(paint(v)) }
+    if own.is("use-window-font-color", "true") { p.chars.color = .Some(.Auto) }
+    p.chars.shade = shade_of(own.get("background-color"))
+    if own.get("display") is .Some(v) { p.chars.hidden = .Some(v == "none") }
+    if own.get("text-transform") is .Some(v) { p.chars.caps = .Some(v == "uppercase") }
+    if own.get("font-variant") is .Some(v) { p.chars.small_caps = .Some(v == "small-caps") }
+    if own.get("letter-spacing") is .Some(v) { p.chars.spacing = .Some(twips(v) ?? 0) }
+    if own.get("text-scale") is .Some(v) {
+        if share(v) is .Some(s) { p.chars.scale = .Some(std.num.clamp(rounded(s * 100.0), 1, 600)) }
+    }
+    if own.get("letter-kerning") is .Some(v) { p.chars.kern = .Some(if is_yes(v) { 1 } else { 0 }) }
+    p.chars.outline = flag_of(own.get("text-outline"))
+    if own.get("text-shadow") is .Some(v) { p.chars.shadow = .Some(v != "none") }
+    if own.get("font-relief") is .Some(relief) {
+        p.chars.emboss = .Some(relief == "embossed")
+        p.chars.imprint = .Some(relief == "engraved")
+    }
+    if own.get("border") is .Some(v) { p.chars.border = .Some(border(v)) }
+    if own.get("language") is .Some(language) {
+        if language != "none" && language != "zxx" {
+            let country = own.get("country") ?? "none"
+            p.chars.language = .Some(if country == "none" { language.to_owned() } else { "$language-$country" })
+        }
+    }
+}
+
+/// The lines under and through the text.
+fn Props.read_lines(mut p: Props, own: Attributes) {
+    if own.get("text-underline-style") is .Some(style) {
+        let width = own.get("text-underline-width") ?? ""
+        let weight: Weight = if width == "bold" || width == "thick" { .Bold } else { .Usual }
+        let is_words = own.is("text-underline-mode", "skip-white-space") && style == "solid" && weight == .Usual
+        p.chars.underline = .Some(if is_words { "words" } else { underline(style, own.get("text-underline-type") ?? "", weight) })
+        if own.get("text-underline-color") is .Some(v) { p.chars.underline_color = .Some(paint(v)) }
+    }
+    if own.either("text-line-through-style", "text-line-through-type") is .Some(line) {
+        let is_double = own.is("text-line-through-type", "double")
+        p.chars.strike = .Some(line != "none" && !is_double)
+        p.chars.double_strike = .Some(line != "none" && is_double)
+    }
+}
+
+/// `super 58%`, or a share of the size such as `-33% 58%`.
+fn vertical(place: str) -> str {
+    let up = ""
+    for word in std.text.split_whitespace(place) {
+        up = word.clone()
+        break
+    }
+    if up == "super" { return "superscript" }
+    if up == "sub" { return "subscript" }
+    let by = share(up) ?? 0.0
+    if by == 0.0 { "baseline" } else if by > 0.0 { "superscript" } else { "subscript" }
+}
+
+fn line_height(raw: str) -> doc_files.wml.LineHeight {
+    if share(raw) is .Some(by) { return doc_files.wml.LineHeight { value: rounded(by * 240.0), rule: "auto" } }
+    if twips(raw) is .Some(value) { return doc_files.wml.LineHeight { value, rule: "exact" } }
+    doc_files.wml.LineHeight { value: 240, rule: "auto" }
+}
+
+fn alignment(raw: str) -> str {
+    match raw {
+        "center" => "center"
+        "justify" => "both"
+        "end" | "right" => "right"
+        _ => "left"
+    }
+}
+
+fn first_of(own: Option<i64>, other: Option<i64>) -> Option<i64> { if own.is_some() { own } else { other } }
+
+fn Props.read_para(mut p: Props, own: Attributes) {
+    let all = own.twips("margin")
+    p.para.left = first_of(own.twips("margin-left"), all)
+    p.para.right = first_of(own.twips("margin-right"), all)
+    p.para.before = first_of(own.twips("margin-top"), all)
+    p.para.after = first_of(own.twips("margin-bottom"), all)
+    // An automatic indent is as wide as one letter of usual text.
+    p.para.first = if own.is("auto-text-indent", "true") { .Some(240) } else { own.twips("text-indent") }
+    if own.get("line-height") is .Some(height) {
+        p.para.line = .Some(line_height(height))
+    } else if own.twips("line-height-at-least") is .Some(value) {
+        p.para.line = .Some(doc_files.wml.LineHeight { value, rule: "atLeast" })
+    }
+    if own.get("text-align") is .Some(v) { p.para.align = .Some(alignment(v)) }
+    p.para.keep_lines = flag_of(own.get("keep-together"))
+    p.para.keep_next = flag_of(own.get("keep-with-next"))
+    if own.either("widows", "orphans") is .Some(v) { p.para.widow_control = .Some((whole(v, 4294967295) ?? 0) > 1) }
+    p.para.contextual = flag_of(own.get("contextual-spacing"))
+    if own.get("number-lines") is .Some(v) { p.para.no_line_numbers = .Some(v == "false") }
+    p.para.shade = shade_of(own.get("background-color"))
+    if own.get("writing-mode") is .Some(mode) {
+        if mode != "page" { p.para.rtl = .Some(mode.starts_with("rl")) }
+    }
+    // The format has the start of the line where Word has the left.
+    if p.para.rtl == .Some(true) {
+        if own.is("text-align", "left") { p.para.align = .Some("right") } else if own.is("text-align", "right") { p.para.align = .Some("left") }
+    }
+    if own.get("break-before") is .Some(v) { p.break_before = .Some(break_kind(v)) }
+    if own.get("break-after") is .Some(v) { p.break_after = .Some(break_kind(v)) }
+    if own.get("page-number") is .Some(v) { p.page_number = whole(v, 4294967295) }
+    p.para.borders = doc_files.wml.Edges {
+        top: para_edge(own, "border-top", "padding-top"),
+        left: para_edge(own, "border-left", "padding-left"),
+        bottom: para_edge(own, "border-bottom", "padding-bottom"),
+        right: para_edge(own, "border-right", "padding-right"),
+    }
+}
+
+/// The border on one side, with the room to the text.
+fn para_edge(own: Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
+    let line = border(own.either(name, "border")?)
+    line.space = if own.either(padding, "padding") is .Some(v) { border_space(v) ?? 0 } else { 0 }
+    .Some(line)
+}
+
+fn read_tabs(f: Files, stops: Node) -> Vec<doc_files.wml.Tab> {
+    let out: Vec<doc_files.wml.Tab> = []
+    let at = f.first(stops)
+    let count: u64 = 0
+    while at is .Some(stop) {
+        if count == MAX_TABS { break }
+        count += 1
+        if read_tab(Attributes.of(f, stop)) is .Some(tab) { out.push(tab) }
+        at = f.next(stop)
+    }
+    out
+}
+
+fn read_tab(own: Attributes) -> Option<doc_files.wml.Tab> {
+    let position = own.twips("position")?
+    let align = match own.get("type") ?? "" {
+        "center" => "center"
+        "right" => "right"
+        "char" => "decimal"
+        _ => "left"
+    }
+    let line = own.get("leader-style") ?? "none"
+    let leader = match own.get("leader-text") ?? "" {
+        "-" => "hyphen"
+        "_" => "underscore"
+        "\u{b7}" => "middleDot"
+        "" => if line == "solid" { "underscore" } else { "dot" }
+        _ => "dot"
+    }
+    .Some(doc_files.wml.Tab { position, align, leader: if line == "none" { "none" } else { leader } })
+}
+
+/// Takes what `p` doesn't say from what is under it.
+fn Props.fill_from(mut p: Props, under: Props) {
+    let rest = under.share
+    if p.share is .Some(by) {
+        if under.chars.size is .Some(size) {
+            p.chars.size = .Some(share_of_size(size, by))
+        } else {
+            rest = .Some(by * (under.share ?? 1.0))
+        }
+    }
+    p.chars.fill_from(under.chars)
+    p.share = rest
+    p.para.fill_from(under.para)
+    if p.tabs.is_none() { p.tabs = under.tabs.clone() }
+    if p.break_before.is_none() { p.break_before = under.break_before }
+    if p.break_after.is_none() { p.break_after = under.break_after }
+    if p.page_number.is_none() { p.page_number = under.page_number }
+}
+
+fn share_of_size(size: i64, by: f64) -> i64 { rounded(std.num.clamp(std.f64.round(size.to_f64() * by), 2.0, 3276.0)) }
+
+/// What the tabs of a style are counted from.
+@derive(Copy, Eq)
+enum TabsFrom { Paragraph, Margin }
+
+/// The paragraph with its tabs counted from the margin of the page.
+fn Props.whole_para(p: Props, from: TabsFrom) -> doc_files.wml.Para {
+    let para = p.para.clone()
+    let left = if from == .Margin { 0 } else { para.left ?? 0 }
+    para.tabs = []
+    if p.tabs is .Some(tabs) {
+        for tab in tabs {
+            let moved = tab.clone()
+            moved.position += left
+            para.tabs.push(moved)
+        }
+    }
+    para
+}

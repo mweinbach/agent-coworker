@@ -1,5 +1,25 @@
-/// `doc_odt`: reads OpenDocument text, and makes Word documents of it.
+/// `doc_odt`: reads OpenDocument text (`.odt`), and makes Word documents of it. [[is_odt]] knows such a file, [[read]] gives
+/// the parts of the new document with sentences about what a reader would miss, and [[plain_text]] only the text.
+///
+/// Readers of other OpenDocument files can use [[points]], [[twips]], [[emu]], [[share]] and [[color]] for values, and
+/// [[crop]], [[preset_of]] and [[transform]] for drawings.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Drawings that stand right in a header, note, comment or text box, with no paragraph after them, get one. Rust loses
+///   them.
+/// - Paragraphs in shapes that stand right on the page neither begin nor end sections. Rust puts the end of a section into
+///   the text box, where Word doesn't take it.
+/// - Styles that are based on themselves stop where they repeat. Rust goes around 32 times, so a size of 200% makes the text
+///   as large as Word can. Common styles are only based on common ones, as the format says.
+/// - When two styles have one name, the last one counts. Rust writes both with the same id.
+/// - Common styles after the first 4,096 give their look to the text itself. Rust loses it.
+/// - A style that isn't the usual one doesn't get the id `Normal`, which Word then takes for all text.
+/// - Properties count together when a style has them twice. In Rust, the second ones take away most of the first.
+/// - A style without a name is for nothing. In Rust, it is for all links that name no style.
+/// - All keywords of a document come along, and not only the first.
+/// - Plain text has what stands in `CDATA`, like the text of the new document.
+/// - How deep things are in each other also counts in the cells of tables. Rust starts again there, and a deleted text with
+///   a note with a table with a frame that marks the same text as deleted ends its stack.
+/// - Reading stops after 60 million steps, and says that the document is too long. Some small files keep Rust busy for much
+///   longer.
 namespace doc_odt

@@ -1,0 +1,508 @@
+/// The styles of a document, put together from what they are based on.
+namespace doc_odt
+
+/// Styles count up to this many based on each other, nearest first.
+priv const MAX_CHAIN: u64 = 32
+/// Named styles that the new document has. The look of more of them goes to the text itself.
+priv const MAX_STYLES: u64 = 4096
+priv const MAX_LISTS: u64 = 2000
+/// The styles whose properties are kept. Those of more are read each time.
+priv const MAX_KEPT: u64 = 8192
+/// What a style without properties of its own yet says in [[Def.props_at]].
+priv const NOT_READ: u32 = 4294967295
+priv const LEVELS: u64 = 9
+
+/// Where a style was made. Both files of a document have styles of their own, with names that can be the same, and see the
+/// common ones.
+@derive(Copy, Eq, Show)
+enum Scope {
+    Body,
+    /// Headers and footers.
+    Bands,
+    Common,
+}
+
+@derive(Copy, Eq, Show)
+enum Family { Paragraph, Text, Table, Column, Row, Cell, Graphic, Section }
+
+priv const FAMILIES: u64 = 8
+
+fn family_of(name: str) -> Option<Family> {
+    match name {
+        "paragraph" => .Some(.Paragraph)
+        "text" => .Some(.Text)
+        "table" => .Some(.Table)
+        "table-column" => .Some(.Column)
+        "table-row" => .Some(.Row)
+        "table-cell" => .Some(.Cell)
+        "graphic" => .Some(.Graphic)
+        "section" => .Some(.Section)
+        _ => .None
+    }
+}
+
+fn Family.place(f: Family) -> u64 {
+    match f {
+        .Paragraph => 0
+        .Text => 1
+        .Table => 2
+        .Column => 3
+        .Row => 4
+        .Cell => 5
+        .Graphic => 6
+        .Section => 7
+    }
+}
+
+/// The place of a family's names in [[Styles.known]].
+fn table_of(scope: Scope, family: Family) -> u64 {
+    let first: u64 = match scope {
+        .Body => 0
+        .Bands => 1
+        .Common => 2
+    }
+    first * FAMILIES + family.place()
+}
+
+struct Def {
+    node: Node,
+    scope: Scope,
+    family: Family,
+    name: str,
+    parent: Option<str>,
+    /// Its place in [[Styles.kept]].
+    props_at: u32 = NOT_READ
+    /// Its place in [[Styles.named]].
+    named_at: Option<u64> = .None
+}
+
+/// A style that the new document has too, with all that it and what it is based on say.
+struct Named { def: u64, id: str, name: str, chars: doc_files.wml.Chars, para: doc_files.wml.Para }
+
+/// A style and all that it is based on, nearest first.
+struct Chain {
+    defs: Vec<u64> = []
+    /// Whether it goes on, as in a loop.
+    is_cut: bool = false
+}
+
+@derive(Copy)
+struct Indent { left: i64 = 0, first: i64 = 0 }
+
+/// What the paragraphs of a list need to know of its style.
+struct ListStyle {
+    /// Its place in the lists of the new document.
+    index: u64,
+    /// Whether paragraphs add their own indent to that of the list.
+    adds_up: bool,
+    indents: Vec<Indent>,
+}
+
+/// What reading a file has cost so far, so that a small file can't keep it busy for hours.
+@derive(Copy)
+struct Work { steps: u64 = 0 }
+
+/// Far more than any real document takes.
+priv const MAX_STEPS: u64 = 60000000
+
+fn Work.add(mut w: Work, steps: u64) { w.steps += steps }
+fn Work.is_over(w: Work) -> bool { w.steps > MAX_STEPS }
+
+struct Styles {
+    defs: Vec<Def>,
+    /// The places of the styles by their names, for each scope and family.
+    known: Vec<std.BTreeMap<str, u64>>,
+    /// What every style of a family starts with.
+    defaults: Vec<Option<Node>>,
+    fonts: FontNames,
+    kept: Vec<Props>,
+    /// What paragraphs start with.
+    base: Props,
+    /// The common styles for text, in the order of the file.
+    named: Vec<Named>,
+    lists: Vec<doc_files.wml.List>,
+    list_styles: Vec<ListStyle>,
+    /// The places in `list_styles` by name, for each scope.
+    known_lists: Vec<std.BTreeMap<str, u64>>,
+    /// The numbering of headings, if they have one.
+    outline: Option<u64>,
+    /// Text that nothing says more about.
+    chars: doc_files.wml.Chars,
+    /// Apple's programs count tabs from the margin and not from the start of the paragraph.
+    tabs_from: TabsFrom,
+    work: Work,
+}
+
+/// The name that Word has for the style.
+fn word_name(name: str) -> str {
+    match name {
+        "Standard" | "Default Paragraph Style" => "Normal"
+        "Text body" => "Body Text"
+        "Quotations" => "Quote"
+        "Preformatted Text" => "HTML Preformatted"
+        "Strong Emphasis" => "Strong"
+        "Internet link" => "Hyperlink"
+        "Visited Internet Link" => "FollowedHyperlink"
+        "Header" => "header"
+        "Footer" => "footer"
+        "Footnote" => "footnote text"
+        "Endnote" => "endnote text"
+        "Footnote anchor" => "footnote reference"
+        "Endnote anchor" => "endnote reference"
+        _ => if name.starts_with("Heading ") { "heading ${name[8..]}" } else { name.clone() }
+    }
+}
+
+/// The elements with fonts, lists and so on are found once for each file.
+fn Styles.read(f: Files, move fonts: FontNames, tabs_from: TabsFrom) -> Styles {
+    let s = Styles {
+        defs: [], known: [], defaults: Vec.filled(FAMILIES, .None), fonts, kept: [], base: Props {}, named: [], lists: [],
+        list_styles: [], known_lists: [], outline: .None, chars: doc_files.wml.Chars.usual(.None), tabs_from, work: Work {},
+    }
+    for _ in 0..3 * FAMILIES { s.known.push(std.BTreeMap.new()) }
+    for _ in 0..3 { s.known_lists.push(std.BTreeMap.new()) }
+    let lists: Vec<(Node, Scope)> = []
+    // Common styles are in the second file, and those of the first go over them.
+    let file = f.trees.len()
+    while file > 0 {
+        file -= 1
+        let group = f.first(f.root(file))
+        while group is .Some(g) {
+            if f.name(g) == "styles" {
+                s.read_group(f, g, .Common, mut lists)
+            } else if f.name(g) == "automatic-styles" {
+                s.read_group(f, g, if file == 0 { .Body } else { .Bands }, mut lists)
+            }
+            group = f.next(g)
+        }
+    }
+    if s.defaults[0] is .Some(node) {
+        s.base = Props.read(f, node, s.fonts)
+        let usual = Props { chars: s.chars.clone() }
+        let all = Props { chars: s.base.chars.clone(), share: s.base.share }
+        all.fill_from(usual)
+        s.chars = all.chars.clone()
+    }
+    s.base.chars = s.chars.clone()
+    s.base.share = .None
+    s.name_styles(f)
+    for i in 0..std.num.min(lists.len(), MAX_LISTS) {
+        let (node, scope) = lists[i]
+        s.add_list(f, node, scope)
+    }
+    s
+}
+
+fn Styles.read_group(mut s: Styles, f: Files, group: Node, scope: Scope, mut lists: Vec<(Node, Scope)>) {
+    let at = f.first(group)
+    while at is .Some(node) {
+        match f.name(node) {
+            "style" => s.add(f, node, scope)
+            "default-style" => {
+                if family_of(f.attr(node, "family") ?? "") is .Some(family) { s.defaults[family.place()] = at }
+            }
+            "list-style" | "outline-style" => if lists.len() < MAX_LISTS { lists.push((node, scope)) }
+            _ => {}
+        }
+        at = f.next(node)
+    }
+}
+
+fn Styles.add(mut s: Styles, f: Files, node: Node, scope: Scope) {
+    let .Some(family) = family_of(f.attr(node, "family") ?? "") else { return }
+    let .Some(name) = f.attr(node, "name") else { return }
+    let table = table_of(scope, family)
+    let def = Def { node, scope, family, name: name.clone(), parent: f.attr(node, "parent-style-name") }
+    // The last one with a name counts.
+    if s.known[table].get_cloned(name) is .Some(at) {
+        s.defs[at] = def
+        return
+    }
+    let _ = s.known[table].insert(name, s.defs.len())
+    s.defs.push(def)
+}
+
+/// Gives the common styles for text the ids and names that they have in the new document.
+fn Styles.name_styles(mut s: Styles, f: Files) {
+    let ids = doc_files.wml.StyleIds.new()
+    // The new document has a style of this name in any case.
+    if s.find(.Common, .Paragraph, "Standard").is_none() { let _ = ids.next("Normal") }
+    for at in 0..s.defs.len() {
+        if s.named.len() == MAX_STYLES { break }
+        let is_text = s.defs[at].family == .Paragraph || s.defs[at].family == .Text
+        if s.defs[at].scope != .Common || !is_text { continue }
+        let name = word_name(f.attr(s.defs[at].node, "display-name") ?? s.defs[at].name.clone())
+        let chain = s.chain(at)
+        let props = s.whole(f, chain, s.defs[at].family)
+        s.defs[at].named_at = .Some(s.named.len())
+        s.named.push(Named { def: at, id: ids.next(name), name, para: props.whole_para(s.tabs_from), chars: props.chars.clone() })
+    }
+}
+
+fn Styles.find(s: Styles, scope: Scope, family: Family, name: str) -> Option<u64> {
+    let own = s.known[table_of(scope, family)].get_cloned(name)
+    if own.is_some() || scope == .Common { return own }
+    s.known[table_of(.Common, family)].get_cloned(name)
+}
+
+fn Styles.chain(mut s: Styles, first: u64) -> Chain {
+    let out = Chain {}
+    let next: Option<u64> = .Some(first)
+    while next is .Some(at) {
+        if out.defs.len() == MAX_CHAIN || out.defs.contains(at) {
+            out.is_cut = true
+            break
+        }
+        out.defs.push(at)
+        next = if s.defs[at].parent is .Some(parent) { s.find(s.defs[at].scope, s.defs[at].family, parent) } else { .None }
+    }
+    s.work.add(out.defs.len())
+    out
+}
+
+/// The chain of a style by its name, which is empty when there is no such style.
+fn Styles.chain_of(mut s: Styles, scope: Scope, family: Family, name: Option<str>) -> Chain {
+    let .Some(named) = name else { return Chain {} }
+    if s.find(scope, family, named) is .Some(at) { s.chain(at) } else { Chain {} }
+}
+
+/// What a style itself says.
+fn Styles.props(mut s: Styles, f: Files, def: u64) -> Props {
+    let at = s.defs[def].props_at
+    if at != NOT_READ { return s.kept[at.to_u64()].clone() }
+    s.work.add(20 + f.weight(s.defs[def].node))
+    let props = Props.read(f, s.defs[def].node, s.fonts)
+    if s.kept.len() < MAX_KEPT {
+        s.defs[def].props_at = s.kept.len().to_u32()
+        s.kept.push(props.clone())
+    }
+    props
+}
+
+/// All that the styles of a chain say, over `base`.
+fn Styles.stack(mut s: Styles, f: Files, chain: Chain, move base: Props) -> Props {
+    let under = move base
+    let i = chain.defs.len()
+    while i > 0 {
+        i -= 1
+        let props = s.props(f, chain.defs[i])
+        props.fill_from(under)
+        under = move props
+        s.work.add(4)
+    }
+    under
+}
+
+/// The same, over what styles of this family start with.
+fn Styles.whole(mut s: Styles, f: Files, chain: Chain, family: Family) -> Props {
+    let base = if family == .Paragraph { s.base.clone() } else { Props {} }
+    s.stack(f, chain, move base)
+}
+
+/// The nearest style that the new document has too, as a place in [[Styles.named]].
+fn Styles.named_in(s: Styles, chain: Chain) -> Option<u64> {
+    for at in chain.defs { if s.defs[at].named_at is .Some(named) { return .Some(named) } }
+    .None
+}
+
+/// The properties of a style for a table, a frame, or a section.
+fn Styles.attributes(mut s: Styles, f: Files, scope: Scope, family: Family, name: Option<str>) -> Attributes {
+    let out = Attributes {}
+    let chain = s.chain_of(scope, family, name)
+    for at in chain.defs { s.add_attributes(f, s.defs[at].node, mut out) }
+    if s.defaults[family.place()] is .Some(node) { s.add_attributes(f, node, mut out) }
+    out
+}
+
+fn Styles.add_attributes(mut s: Styles, f: Files, style: Node, mut out: Attributes) {
+    let at = f.first(style)
+    while at is .Some(part) {
+        if f.name(part).ends_with("-properties") { out.add(f, part) }
+        s.work.add(1 + f.weight(part))
+        at = f.next(part)
+    }
+}
+
+/// The element with the properties of a style, for what is inside of it.
+fn Styles.properties(s: Styles, f: Files, scope: Scope, family: Family, name: str) -> Option<Node> {
+    let at = f.first(s.defs[s.find(scope, family, name)?].node)
+    while at is .Some(part) {
+        if f.name(part).ends_with("-properties") { return at }
+        at = f.next(part)
+    }
+    .None
+}
+
+/// The name of the page style that a paragraph or table starts a new page with.
+fn Styles.master(s: Styles, f: Files, chain: Chain) -> Option<str> {
+    for at in chain.defs {
+        if f.attr(s.defs[at].node, "master-page-name") is .Some(name) { return if name.is_empty() { .None } else { .Some(name) } }
+    }
+    .None
+}
+
+/// A list style, as a place in [[Styles.list_styles]].
+fn Styles.list_style(s: Styles, scope: Scope, name: str) -> Option<u64> {
+    let own = s.known_lists[scope_place(scope)].get_cloned(name)
+    if own.is_some() { own } else { s.known_lists[2].get_cloned(name) }
+}
+
+fn scope_place(scope: Scope) -> u64 { table_of(scope, .Paragraph) / FAMILIES }
+
+fn Styles.add_list(mut s: Styles, f: Files, node: Node, scope: Scope) {
+    let levels: Vec<doc_files.wml.ListLevel> = []
+    for _ in 0..LEVELS { levels.push(doc_files.wml.ListLevel { format: "none" }) }
+    let adds_up = true
+    let has_numbers = false
+    let at = f.first(node)
+    while at is .Some(part) {
+        at = f.next(part)
+        let place = whole(f.attr(part, "level") ?? "", std.u64.MAX) ?? 0
+        if place == 0 || place > LEVELS { continue }
+        if f.attr(part, "num-format") is .Some(format) { if !format.is_empty() { has_numbers = true } }
+        let level = std.mem.replace(mut levels[place - 1], doc_files.wml.ListLevel {})
+        if !s.read_level(f, part, scope, place, mut level) { adds_up = false }
+        levels[place - 1] = move level
+    }
+    let indents: Vec<Indent> = []
+    for level in levels { indents.push(Indent { left: level.para.left ?? 0, first: level.para.first ?? 0 }) }
+    let is_outline = f.name(node) == "outline-style"
+    if is_outline && !has_numbers { return }
+    if is_outline {
+        s.outline = .Some(s.list_styles.len())
+    } else if f.attr(node, "name") is .Some(name) {
+        let _ = s.known_lists[scope_place(scope)].insert(name, s.list_styles.len())
+    }
+    s.list_styles.push(ListStyle { index: s.lists.len(), adds_up, indents })
+    s.lists.push(doc_files.wml.List { levels })
+}
+
+/// The text of a number. `place` is that of the level, from 1.
+fn number_text(own: Attributes, place: u64, format: str) -> str {
+    let before = own.get("num-prefix") ?? ""
+    let after = own.get("num-suffix") ?? ""
+    if format == "none" { return "$before$after" }
+    // Such as `(%1%.%2%)`.
+    if own.get("num-list-format") is .Some(text) { return list_text(text) }
+    let shown = std.num.clamp(whole(own.get("display-levels") ?? "", std.u64.MAX) ?? 1, 1, place)
+    let out = before.to_owned()
+    for level in place - shown + 1..place + 1 {
+        if level > place - shown + 1 { out.push(".") }
+        out.push("%$level")
+    }
+    out.push(after)
+    out
+}
+
+/// Reads a level of a list. False when its indent stands for that of its paragraphs.
+fn Styles.read_level(mut s: Styles, f: Files, node: Node, scope: Scope, place: u64, mut out: doc_files.wml.ListLevel) -> bool {
+    let own = Attributes.of(f, node)
+    s.work.add(20 + f.weight(node))
+    let kind = f.name(node)
+    if kind.ends_with("number") || kind == "outline-level-style" {
+        out.format = number_format(own.get("num-format") ?? "")
+        out.start = signed(own.get("start-value") ?? "") ?? 1
+        out.text = number_text(own, place, out.format)
+    } else {
+        out.format = "bullet"
+        out.text = "${own.get("num-prefix") ?? ""}${own.get("bullet-char") ?? "\u{2022}"}${own.get("num-suffix") ?? ""}"
+    }
+    let props = Props.read(f, node, s.fonts)
+    if own.get("style-name") is .Some(name) {
+        let chain = s.chain_of(scope, .Text, .Some(name.to_owned()))
+        props.fill_from(s.whole(f, chain, .Text))
+    }
+    out.chars = props.chars.clone()
+
+    let .Some(properties) = f.child(node, "list-level-properties") else { return true }
+    let about = Attributes.of(f, properties)
+    out.align = match about.get("text-align") ?? "" {
+        "center" => "center"
+        "end" | "right" => "right"
+        _ => "left"
+    }
+    if f.child(properties, "list-level-label-alignment") is .Some(label) {
+        read_label(Attributes.of(f, label), mut out)
+        return false
+    }
+    let width = about.twips("min-label-width") ?? 0
+    out.para.left = .Some((about.twips("space-before") ?? 0) + width)
+    out.para.first = .Some(0 - width)
+    if width == 0 { out.follow = "nothing" }
+    true
+}
+
+/// Where the number of a level stands, and the text after it.
+fn read_label(own: Attributes, mut out: doc_files.wml.ListLevel) {
+    let left = own.twips("margin-left") ?? 0
+    out.para.left = .Some(left)
+    out.para.first = .Some(own.twips("text-indent") ?? 0)
+    out.follow = match own.get("label-followed-by") ?? "" {
+        "space" => "space"
+        "nothing" => "nothing"
+        _ => "tab"
+    }
+    out.para.tabs = []
+    if own.twips("list-tab-stop-position") is .Some(position) {
+        if position != left { out.para.tabs.push(doc_files.wml.Tab { position, align: "left", leader: "none" }) }
+    }
+}
+
+/// Turns `%1%.%2%` into `%1.%2`.
+fn list_text(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let sign = text.find_from("%", at) catch { NotFound => break }
+        out.push(text[at..sign])
+        at = sign + 1
+        if at + 1 < text.len() {
+            let level = text.byte(at)
+            if level >= '1' && level <= '9' && text.byte(at + 1) == '%' {
+                out.push(text[sign..at + 1])
+                at += 2
+            }
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+/// The styles for the new document. Each says what is other than in the one that it is based on.
+fn Styles.write(mut s: Styles, f: Files) -> Vec<doc_files.wml.Style> {
+    let out: Vec<doc_files.wml.Style> = []
+    let has_default = false
+    for i in 0..s.named.len() {
+        let def = s.named[i].def
+        let node = s.defs[def].node
+        let is_text = s.defs[def].family == .Text
+        let chain = s.chain(def)
+        // A loop has no start, so it can't be written.
+        let base: Option<u64> = if chain.is_cut || chain.defs.len() < 2 { .None } else { s.defs[chain.defs[1]].named_at }
+        let under_chars = if base is .Some(b) { s.named[b].chars.clone() } else if is_text { doc_files.wml.Chars {} } else { s.chars.clone() }
+        let under_para = if base is .Some(b) { s.named[b].para.clone() } else { doc_files.wml.Para {} }
+        let para = s.named[i].para.beyond(under_para)
+        para.outline = outline_level(f.attr(node, "default-outline-level"))
+        let next: Option<str> = .None
+        if f.attr(node, "next-style-name") is .Some(name) {
+            if name != s.defs[def].name { if s.find(.Common, s.defs[def].family, name) is .Some(at) { next = s.id_of(s.defs[at].named_at) } }
+        }
+        let is_default = !is_text && s.defs[def].name == "Standard"
+        if is_default { has_default = true }
+        out.push(doc_files.wml.Style {
+            kind: if is_text { .Character } else { .Paragraph },
+            id: s.named[i].id.clone(), name: s.named[i].name.clone(), based_on: s.id_of(base), next, is_default, para,
+            chars: s.named[i].chars.beyond(under_chars, .None),
+        })
+    }
+    if !has_default { out.push(doc_files.wml.Style { kind: .Paragraph, id: "Normal", name: "Normal", is_default: true }) }
+    out
+}
+
+fn Styles.id_of(s: Styles, named: Option<u64>) -> Option<str> { .Some(s.named[named?].id.clone()) }
+
+/// A level from 1 to 9 as one from 0.
+fn outline_level(raw: Option<str>) -> Option<i64> {
+    let level = whole(raw?, 9)?
+    if level == 0 { .None } else { .Some(level.to_i64() - 1) }
+}

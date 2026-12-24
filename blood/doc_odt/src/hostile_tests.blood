@@ -1,0 +1,230 @@
+/// Files that lie or are damaged: they may fail to open, but nothing may trap, hang, or grow without end.
+namespace doc_odt
+
+/// Something many times over.
+fn repeated(text: str, times: u64) -> str {
+    std.text.repeat(text, times)
+}
+
+fn nested(tag: str, name: str, depth: u64) -> str { "${repeated("<$tag>", depth)}${repeated("</$name>", depth)}" }
+
+/// Reads and writes a document of these pieces. Says how long its body is, or what is wrong with it.
+fn outcome(styles: str, body: str, shared: str) -> str {
+    let bytes = zipped(parts_of(styles, body, shared), [])
+    let _ = shown_text(bytes)
+    let made = read(bytes) catch { doc_files.Error { message } => return message }
+    let size = made.parts.body.xml.len()
+    let file = doc_files.wml.Parts.build(move made.parts) catch { doc_files.Error { message } => return message }
+    let _ = doc_files.Docx.open(move file) catch { doc_files.Error { message } => return "it doesn't open: $message" }
+    if size < 1000 { "short" } else if size < 1000000 { "medium" } else { "long" }
+}
+
+test "styles that are based on themselves" {
+    let circle = "<style:style style:name=\"A\" style:family=\"paragraph\" style:parent-style-name=\"B\"><style:text-properties fo:font-size=\"200%\"/></style:style><style:style style:name=\"B\" style:family=\"paragraph\" style:parent-style-name=\"A\"/><style:style style:name=\"C\" style:family=\"text\" style:parent-style-name=\"C\"/>"
+    let text = "<text:p text:style-name=\"A\">x<text:span text:style-name=\"C\">y</text:span></text:p>"
+    assert outcome(circle, text, "") == "short"
+    assert outcome("", text, "<office:styles>$circle</office:styles>") == "short"
+    // Each style of a long chain is based on the one before it.
+    let all = ""
+    for i in 0..100000 { all.push("<style:style style:name=\"S${i + 1}\" style:family=\"paragraph\" style:parent-style-name=\"S$i\"/>") }
+    assert outcome(all, "<text:p text:style-name=\"S100000\">x</text:p>", "<office:styles>$all</office:styles>") == "short"
+}
+
+test "hundreds of thousands of styles" {
+    let all = ""
+    for i in 0..150000 { all.push("<style:style style:name=\"P$i\" style:family=\"paragraph\"><style:text-properties fo:font-weight=\"bold\"/></style:style>") }
+    let made = outcome(all, "<text:p text:style-name=\"P149999\">x</text:p>", "<office:styles>$all</office:styles>")
+    assert made == "short"
+}
+
+test "columns, rows and spaces a billion times" {
+    let wide = "<table:table><table:table-column table:number-columns-repeated=\"1000000000\"/><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\" table:number-rows-spanned=\"1000000000\" table:number-columns-spanned=\"1000000000\"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"
+    assert outcome("", wide, "") == "medium" || outcome("", wide, "") == doc_files.TOO_LONG || outcome("", wide, "") == "long"
+    assert outcome("", repeated(wide, 100), "") != "short"
+    assert outcome("", repeated("<text:p><text:s text:c=\"1000000000\"/></text:p>", 100), "") == "medium"
+    assert outcome("", "<text:p><text:s text:c=\"99999999999999999999999999\"/>x</text:p>", "") == "short"
+}
+
+/// Something in itself: once as deep as XML may be, and once far deeper.
+fn try_nested(before: str, tag: str, name: str, after: str) -> str {
+    let levels = std.num.max(tag.split("<").len(), 1)
+    let made = outcome("", "$before${nested(tag, name, 380 / levels)}$after", "")
+    let deep = outcome("", "$before${nested(tag, name, 100000 / levels)}$after", "")
+    if deep == damaged().message { made } else { deep }
+}
+
+test "tables, lists, sections, groups and frames without an end" {
+    assert try_nested("", "table:table><table:table-row><table:table-cell", "table:table-cell></table:table-row></table:table", "") == doc_files.TOO_LONG
+    assert try_nested("", "text:list><text:list-item", "text:list-item></text:list", "") == doc_files.TOO_LONG
+    assert try_nested("", "text:section", "text:section", "") == doc_files.TOO_LONG
+    assert try_nested("<text:p>", "text:span", "text:span", "</text:p>") == doc_files.TOO_LONG
+    assert try_nested("<text:p>", "draw:g", "draw:g", "</text:p>") == doc_files.TOO_LONG
+    assert try_nested("<text:p>", "draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:text-box><text:p", "text:p></draw:text-box></draw:frame", "</text:p>") == doc_files.TOO_LONG
+}
+
+test "notes in notes, and comments in comments" {
+    assert try_nested("<text:p>x", "text:note text:note-class=\"footnote\"><text:note-body><text:p", "text:p></text:note-body></text:note", "</text:p>") == doc_files.TOO_LONG
+    assert try_nested("<text:p>x", "office:annotation office:name=\"a\"><text:p", "text:p></office:annotation", "<office:annotation-end office:name=\"a\"/></text:p>") == doc_files.TOO_LONG
+    assert outcome("", "<text:p><office:annotation-end office:name=\"b\"/><text:bookmark-end text:name=\"b\"/><text:bookmark-start text:name=\"c\"/>x</text:p>", "") == "short"
+}
+
+test "changes without a start or an end, and one that has itself" {
+    let changes = "<text:tracked-changes><text:changed-region text:id=\"a\"><text:insertion/></text:changed-region><text:changed-region text:id=\"b\"><text:deletion><text:p>gone<text:change text:change-id=\"b\"/></text:p></text:deletion></text:changed-region><text:changed-region/></text:tracked-changes>"
+    assert outcome("", "$changes<text:p>x<text:change-end text:change-id=\"a\"/>y<text:change-start text:change-id=\"a\"/>z</text:p><text:p>w<text:change text:change-id=\"b\"/><text:change text:change-id=\"c\"/></text:p>", "") != "long"
+    // The deleted text has a note with a table with a frame, where it is deleted again.
+    let deep = "<text:tracked-changes><text:changed-region text:id=\"b\"><text:deletion><text:p><text:note text:note-class=\"footnote\"><text:note-body><table:table><table:table-row><table:table-cell><text:p><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:text-box><text:p><text:change text:change-id=\"b\"/><text:change text:change-id=\"b\"/></text:p></draw:text-box></draw:frame></text:p></table:table-cell></table:table-row></table:table></text:note-body></text:note></text:p></text:deletion></text:changed-region></text:tracked-changes>"
+    assert outcome("", "$deep<text:p>x<text:change text:change-id=\"b\"/></text:p>", "") != "it doesn't open"
+}
+
+test "a small file whose changes would fill the memory" {
+    // Each of these has the one after it in eight notes.
+    let regions = ""
+    for i in 0..30 {
+        let note = "<text:note text:note-class=\"footnote\"><text:note-body><text:p>x<text:change text:change-id=\"r${i + 1}\"/></text:p></text:note-body></text:note>"
+        regions.push("<text:changed-region text:id=\"r$i\"><text:deletion><text:p>${repeated(note, 8)}</text:p></text:deletion></text:changed-region>")
+    }
+    let made = outcome("", "<text:tracked-changes>$regions</text:tracked-changes><text:p><text:change text:change-id=\"r0\"/></text:p>", "")
+    assert made == doc_files.TOO_LONG
+}
+
+test "page styles that follow each other in a circle" {
+    let pages = "<office:automatic-styles><style:page-layout style:name=\"L\"><style:page-layout-properties fo:page-width=\"-3cm\" fo:page-height=\"1e300cm\" fo:margin=\"400cm\"/></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name=\"Standard\" style:page-layout-name=\"L\" style:next-style-name=\"Other\"/><style:master-page style:name=\"Other\" style:page-layout-name=\"L\" style:next-style-name=\"Standard\"/><style:master-page style:name=\"Self\" style:page-layout-name=\"Gone\" style:next-style-name=\"Self\"/></office:master-styles>"
+    let styles = "<style:style style:name=\"P\" style:family=\"paragraph\" style:master-page-name=\"Self\"/><style:style style:name=\"Q\" style:family=\"paragraph\" style:master-page-name=\"Standard\"/>"
+    assert outcome(styles, repeated("<text:p text:style-name=\"P\">x</text:p><text:p text:style-name=\"Q\">y</text:p>", 50), pages) == "medium"
+}
+
+test "headers and pages without an end" {
+    let all = ""
+    for i in 0..20000 { all.push("<style:master-page style:name=\"M$i\" style:page-layout-name=\"L\"><style:header><text:p>x</text:p></style:header></style:master-page>") }
+    assert outcome("", "<text:p>x</text:p>", "<office:master-styles>$all</office:master-styles>") == "short"
+}
+
+/// Archives with other names in them than a document has.
+fn zipped_as(content: str, name: str, data: [u8]) -> Vec<u8> {
+    let w = office_files.ArchiveWriter.new()
+    w.add("mimetype", b"application/vnd.oasis.opendocument.text", false)
+    w.add("content.xml", std.bytes.of_str(content), true)
+    w.add(name, data, true)
+    office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { .. } => [] }
+}
+
+test "pictures outside of the archive" {
+    provide { std.sys.Host } {
+        for place in ["../a.png", "Pictures/../../etc/passwd", "/etc/passwd", "file:///etc/passwd", "https://example.com/a.png", "./../Pictures/a.png", "", ".", "Pictures/", "Pictures/a.png\\", "content.xml", "mimetype"] {
+            let made = read(zipped(parts_of("", "<text:p><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"$place\"/></draw:frame></text:p>", ""), picture()))?
+            assert made.notes == ["1 picture is left out because it can't be read."]
+            assert !made.parts.body.xml.contains("r:embed")
+        }
+    }
+}
+
+test "pictures that unpack to more than the file may have" {
+    let content = parts_of("", repeated("<text:p><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame></text:p>", 300), "").get_cloned("content.xml") ?? ""
+    let big: Vec<u8> = Vec.filled(60000000, 0)
+    let made = read(zipped_as(content, "Pictures/a.png", big))?
+    assert made.notes == ["300 pictures are left out because they can't be read."]
+    // The package refuses this one before anything is unpacked.
+    let bigger: Vec<u8> = Vec.filled(office_files.MAX_BINARY_PART + 1, 0)
+    assert !is_odt(zipped_as(content, "Pictures/a.png", bigger))
+}
+
+test "a picture that is there a thousand times is in the document once" {
+    provide { std.sys.Host } {
+        let frame = "<draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame>"
+        let made = read(zipped(parts_of("", "<text:p>${repeated(frame, 1000)}</text:p>", ""), picture()))?
+        assert count_in(made.parts.body.xml, "r:embed=\"rIdM0\"") == 1000
+        assert !made.parts.body.xml.contains("rIdM1\"")
+    }
+}
+
+test "XML with entities, or cut short" {
+    let good = parts_of("", "<text:p>x &amp; y</text:p>", "").get_cloned("content.xml") ?? ""
+    let bomb = "<!DOCTYPE x [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;\">]>${good.replace("&amp;", "&c;")}"
+    assert problem_of(zipped_as(bomb, "a", b"")) == damaged().message
+    assert shown_text(zipped_as(bomb, "a", b"")).len() < 40
+    for size in 0..good.len() {
+        let bytes = zipped_as(good[..size], "a", b"")
+        assert problem_of(bytes) == damaged().message
+        assert shown_text(bytes).len() < 60
+    }
+}
+
+test "transforms and lengths that are no numbers" {
+    let values = ["rotate(x)", "rotate()", "rotate(1e999)", "translate(1in)", "translate(NaN,inf)", "scale(-1e300, 1e300)", "skewX(5) rotate", "((((", "rotate(1))) translate(,)", "matrix(1 2 3 4 5 6)", "translate(99999999cm 5)", "🙂(1)"]
+    let lengths = ["1", "in", "-5cm", "1e400pt", "NaNpt", "inf cm", "5 5cm", "0x10in", "1.2.3mm", "💥in", "99999999999999999999in", "-0in", ".5in", "5.in", "+1in", "1em", "50%"]
+    let body = ""
+    for value in values { body.push("<text:p><draw:rect svg:width=\"1in\" svg:height=\"1in\" draw:transform=\"$value\"/></text:p>") }
+    for value in lengths { body.push("<text:p><draw:rect svg:width=\"$value\" svg:height=\"$value\" svg:x=\"$value\" svg:y=\"$value\"/><draw:frame svg:width=\"$value\" fo:min-height=\"$value\"><draw:text-box><text:p>x</text:p></draw:text-box></draw:frame></text:p>") }
+    assert outcome("", body, "") == "medium"
+}
+
+test "attributes and names without an end" {
+    let long = repeated("n", 1000000)
+    assert outcome("<style:style style:name=\"$long\" style:family=\"paragraph\"/>", "<text:p text:style-name=\"$long\"><text:bookmark text:name=\"$long\"/>x</text:p>", "<office:styles><style:style style:name=\"$long\" style:family=\"text\"/></office:styles>") != "long"
+    let tabs = repeated("<style:tab-stop style:position=\"1in\"/>", 100000)
+    let styles = "<style:style style:name=\"P\" style:family=\"paragraph\"><style:paragraph-properties><style:tab-stops>$tabs</style:tab-stops></style:paragraph-properties></style:style>"
+    let made = outcome(styles, repeated("<text:p text:style-name=\"P\">x</text:p>", 10000), "")
+    assert made == "long" || made == doc_files.TOO_LONG
+}
+
+/// A copy with some bytes changed, taken away, or there twice.
+fn scratched(source: [u8], mut dice: Dice) -> Vec<u8> {
+    let out = source.to_vec()
+    for _ in 0..1 + dice.next(6) {
+        let at = dice.next(out.len() - 1)
+        let to = std.num.min(at + 1 + dice.next(200), out.len())
+        let next: Vec<u8> = out.slice(0, at)
+        let kind = dice.next(8)
+        if kind < 3 { next.push(b"<>\"&/='x 0"[dice.next(10)]) }
+        if kind == 3 { next.push(dice.next(256).to_u8()) }
+        if kind == 4 { for i in at..to { next.push(out[i]) } }
+        if kind == 7 && dice.next(4) == 0 {
+            if next.len() < 10 { continue }
+            return next
+        }
+        let rest = if kind == 5 { to } else if kind == 4 { at } else { at + 1 }
+        for i in rest..out.len() { next.push(out[i]) }
+        out = next
+    }
+    out
+}
+
+/// How many scratched copies of a document can still be read.
+fn try_scratched(name: str, seed: u64, rounds: u64) -> u64 needs { std.sys.Fs } fails { doc_files.Error } {
+    let good: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for s in samples() { if s.name == name { good = s.parts.clone() } }
+    let content = std.bytes.of_str(good.get_cloned("content.xml") ?? "")
+    let shared = std.bytes.of_str(good.get_cloned("styles.xml") ?? "")
+    let shape = picture()
+    let dice = Dice { state: seed }
+    let opened: u64 = 0
+    for _ in 0..rounds {
+        let w = office_files.ArchiveWriter.new()
+        w.add("mimetype", b"application/vnd.oasis.opendocument.text", false)
+        if dice.next(3) > 0 { w.add("content.xml", scratched(content, mut dice), true) } else { w.add("content.xml", content, true) }
+        if dice.next(3) > 0 { w.add("styles.xml", scratched(shared, mut dice), true) } else { w.add("styles.xml", shared, true) }
+        w.add("Pictures/a.png", shape, false)
+        let bytes = office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { .. } => continue }
+        let _ = shown_text(bytes)
+        let made = read(bytes) catch { doc_files.Error { .. } => continue }
+        opened += 1
+        let _ = doc_files.Docx.open(doc_files.wml.Parts.build(move made.parts)?)?
+    }
+    opened
+}
+
+test "scratched documents do no harm" {
+    provide { std.sys.Host } {
+        assert try_scratched("whole", 11, 400)? > 100
+        assert try_scratched("textutil", 12, 200)? > 50
+    }
+}
+
+test "archives that are cut short do no harm" {
+    provide { std.sys.Host } {
+        let bytes = sample("whole")
+        let opened: u64 = 0
+        for i in 0..bytes.len() / 37 { if problem_of(bytes[..i * 37]) == "" { opened += 1 } }
+        assert opened == 0
+    }
+}

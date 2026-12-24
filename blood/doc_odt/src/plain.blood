@@ -1,0 +1,96 @@
+/// The plain text of a document.
+namespace doc_odt
+
+/// The most text of a document: 128 MB.
+priv const MAX_TEXT: u64 = 134217728
+
+/// What the reader of plain text is in.
+struct Lines {
+    out: str = ""
+    lists: u64 = 0
+    cells: u64 = 0
+    /// Elements inside of one that isn't shown.
+    hidden: u64 = 0
+    paragraphs: u64 = 0
+}
+
+fn less(count: u64) -> u64 { if count == 0 { 0 } else { count - 1 } }
+
+/// Where the first element of a file is. A document type may be before it.
+fn after_doctype(xml: str) -> u64 {
+    let start = xml.find("<!DOCTYPE") catch { NotFound => return 0 }
+    // Only comments and instructions come before it.
+    for i in 0..start { if xml.byte(i) == '<' && xml.byte(i + 1) != '?' && xml.byte(i + 1) != '!' { return 0 } }
+    let end = xml.find_from(">", start) catch { NotFound => return 0 }
+    end + 1
+}
+
+/// Headings start with `#`, items of lists with `-`, and cells end with `|`. A file that is cut short gives what it has.
+fn plain_of(xml: str) -> str fails { doc_files.Error } {
+    let r = office_files.XmlReader.from_place(xml, after_doctype(xml))
+    let l = Lines {}
+    loop {
+        match r.next() catch { office_files.Error { .. } => fail damaged() } {
+            .Start => if l.hidden > 0 || is_unseen(r.local()) { l.hidden += 1 } else { l.start(r) }
+            .Empty => if l.hidden == 0 && !is_unseen(r.local()) { l.sign(r) }
+            .End => if l.hidden > 0 { l.hidden -= 1 } else { l.end(r.local()) }
+            .Text | .CData => if l.hidden == 0 && l.paragraphs > 0 { l.out.push(r.plain()) }
+            .Comment | .Instruction => {}
+            .Done => break
+        }
+        if l.out.len() > MAX_TEXT { fail doc_files.Error { message: "The document has too much text." } }
+    }
+    doc_files.wml.tidy(l.out)
+}
+
+fn is_unseen(name: str) -> bool { name == "annotation" || name == "tracked-changes" || name == "script" }
+
+/// An attribute, whatever prefix it has.
+fn attribute_of(r: office_files.XmlReader, name: str) -> str { r.rel_id(name) ?? (r.attr(name) ?? "") }
+
+fn Lines.start(mut l: Lines, r: office_files.XmlReader) {
+    match r.local() {
+        "h" => {
+            l.paragraphs += 1
+            l.out.push(std.text.repeat("#", std.num.clamp(whole(attribute_of(r, "outline-level"), std.u64.MAX) ?? 1, 1, 6)))
+            l.out.push(" ")
+        }
+        "p" => {
+            l.paragraphs += 1
+            if l.lists > 0 && l.cells == 0 && (l.out.is_empty() || l.out.ends_with("\n")) {
+                l.out.push(std.text.repeat("  ", std.num.min(l.lists, 9) - 1))
+                l.out.push("- ")
+            }
+        }
+        "list" => l.lists += 1
+        "table-cell" => l.cells += 1
+        _ => l.sign(r)
+    }
+}
+
+/// An element that stands for a character.
+fn Lines.sign(mut l: Lines, r: office_files.XmlReader) {
+    match r.local() {
+        "s" => l.out.push(std.text.repeat(" ", std.num.min(whole(attribute_of(r, "c"), std.u64.MAX) ?? 1, MAX_SPACES)))
+        "tab" => l.out.push("\t")
+        "line-break" => l.out.push("\n")
+        _ => {}
+    }
+}
+
+fn Lines.end(mut l: Lines, name: str) {
+    match name {
+        "p" | "h" => {
+            l.paragraphs = less(l.paragraphs)
+            // Paragraphs in a cell share its line.
+            l.out.push(if l.cells > 0 { " " } else { "\n" })
+        }
+        "list" => l.lists = less(l.lists)
+        "table-cell" => {
+            l.cells = less(l.cells)
+            l.out.push("| ")
+        }
+        "table-row" => l.out.push("\n")
+        _ => {}
+    }
+}

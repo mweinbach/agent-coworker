@@ -1,0 +1,118 @@
+/// The two files with the text and the styles, as trees.
+namespace doc_odt
+
+/// Attributes of one element that count. Real ones have a few dozen.
+priv const MAX_ATTRIBUTES: u64 = 1000
+/// Pieces of text that a short text such as a title is made of, and all that is looked at for them.
+priv const MAX_PIECES: u64 = 1000
+priv const MAX_PLACES: u64 = 10000
+
+/// An element or a text of one of the [[Files]].
+@derive(Copy, Eq, Ord, Show)
+struct Node { file: u64, id: office_files.NodeId }
+
+/// `content.xml`, and then `styles.xml` if it can be read.
+struct Files { trees: Vec<office_files.Xml> }
+
+fn Files.root(f: Files, file: u64) -> Node { Node { file, id: f.trees[file].root() } }
+
+@inline
+fn node_at(file: u64, id: Option<office_files.NodeId>) -> Option<Node> { .Some(Node { file, id: id? }) }
+
+/// The first element inside. The others come from [[Files.next]].
+fn Files.first(f: Files, n: Node) -> Option<Node> { node_at(n.file, f.trees[n.file].first_element(n.id)) }
+
+fn Files.next(f: Files, n: Node) -> Option<Node> { node_at(n.file, f.trees[n.file].next_element(n.id)) }
+
+/// The name without its prefix.
+fn Files.name(f: Files, n: Node) -> view str { f.trees[n.file].local(n.id) }
+
+/// The first element inside with this name.
+fn Files.child(f: Files, n: Node, name: str) -> Option<Node> {
+    let at = f.first(n)
+    while at is .Some(inside) {
+        if f.name(inside) == name { return at }
+        at = f.next(inside)
+    }
+    .None
+}
+
+/// Line ends and tabs in an attribute are spaces.
+fn on_one_line(move value: str) -> str {
+    let b: [u8] = value
+    for i in 0..b.len {
+        if b[i] == '\n' || b[i] == '\t' || b[i] == '\r' { return value.replace("\r\n", " ").replace("\n", " ").replace("\t", " ").replace("\r", " ").clone() }
+    }
+    value
+}
+
+fn Files.attr(f: Files, n: Node, name: str) -> Option<str> { .Some(on_one_line(f.trees[n.file].attr(n.id, name)?)) }
+
+fn Files.attr_is(f: Files, n: Node, name: str, value: str) -> bool { f.trees[n.file].attr_is(n.id, name, value) }
+
+/// A whole number, or `usual` when there is none.
+fn Files.count(f: Files, n: Node, name: str, most: u64) -> u64 { count_of(f.trees[n.file].attr(n.id, name), most) }
+
+fn Files.emu(f: Files, n: Node, name: str) -> Option<i64> { doc_odt.emu(f.trees[n.file].attr(n.id, name)?) }
+
+/// The text in an element, for those with a short one.
+fn Files.text_of(f: Files, n: Node) -> str {
+    let out = ""
+    let x: view office_files.Xml = f.trees[n.file]
+    let at: Option<office_files.NodeId> = .Some(n.id)
+    let pieces: u64 = 0
+    let places: u64 = 0
+    while at is .Some(id) {
+        if x.is_text(id) {
+            out.push(x.plain(id))
+            pieces += 1
+        }
+        places += 1
+        if pieces == MAX_PIECES || places == MAX_PLACES { break }
+        at = x.next_inside(n.id, id)
+    }
+    out
+}
+
+/// The text of the first element inside with this name.
+fn Files.text_in(f: Files, n: Node, name: str) -> Option<str> { .Some(f.text_of(f.child(n, name)?)) }
+
+struct Pair { name: str, value: str }
+
+/// The attributes of an element, or of several where the first one that says something counts.
+struct Attributes { pairs: Vec<Pair> = [] }
+
+fn Attributes.add(mut a: Attributes, f: Files, n: Node) {
+    let count: u64 = 0
+    for given in f.trees[n.file].attrs(n.id) {
+        if count == MAX_ATTRIBUTES { break }
+        if given.name == "xmlns" || given.name.starts_with("xmlns:") { continue }
+        count += 1
+        let name: view str = given.local()
+        a.pairs.push(Pair { name: name.to_owned(), value: on_one_line(given.value.clone()) })
+    }
+}
+
+fn Attributes.of(f: Files, n: Node) -> Attributes {
+    let out = Attributes {}
+    out.add(f, n)
+    out
+}
+
+fn Attributes.get(a: Attributes, name: str) -> Option<view str> {
+    for i in 0..a.pairs.len() { if a.pairs[i].name == name { return .Some(a.pairs[i].value) } }
+    .None
+}
+
+fn Attributes.is(a: Attributes, name: str, value: str) -> bool { if a.get(name) is .Some(found) { found == value } else { false } }
+
+/// The first of two that is there.
+fn Attributes.either(a: Attributes, name: str, other: str) -> Option<view str> {
+    let own = a.get(name)
+    if own.is_some() { own } else { a.get(other) }
+}
+
+fn Attributes.twips(a: Attributes, name: str) -> Option<i64> { doc_odt.twips(a.get(name)?) }
+
+/// About how long it takes to look for attributes in an element, next to one step of the reader.
+fn Files.weight(f: Files, n: Node) -> u64 { f.trees[n.file].raw(n.id).len() / 256 }

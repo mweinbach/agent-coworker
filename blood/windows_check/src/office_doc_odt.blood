@@ -1,4 +1,12 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_odt`, so that they are compiled.
-fn check_doc_odt() {}
+fn check_doc_odt() {
+    check_odt([]) catch { doc_files.Error { .. } => return }
+}
+
+priv fn check_odt(bytes: [u8]) fails { doc_files.Error } {
+    if !doc_odt.is_odt(bytes) { return }
+    let made = doc_odt.read(bytes)?
+    let _ = (made.notes.len(), doc_files.wml.Parts.build(move made.parts)?, doc_odt.plain_text(bytes)?)
+}

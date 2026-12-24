@@ -1,0 +1,158 @@
+/// Opens a file, and makes a document of it.
+namespace doc_odt
+
+priv const PASSWORD: str = "The document has a password. Save it without one first."
+
+/// A document made from an OpenDocument file, before [[doc_files.wml.Parts.build]] writes it.
+pub struct Converted {
+    pub parts: doc_files.wml.Parts,
+    /// Sentences about what a reader would miss in it.
+    pub notes: Vec<str>,
+}
+
+fn damaged() -> doc_files.Error { doc_files.Error { message: "The .odt file is damaged." } }
+
+/// A part with text, or none when it isn't there or can't be read.
+fn part_text(mut archive: office_files.Archive, name: str) -> Option<str> { archive.read_text(name) catch { office_files.Error { .. } => .None } }
+
+/// The archive, when it holds an OpenDocument text.
+fn open(bytes: [u8]) -> Option<office_files.Archive> {
+    if !std.bytes.starts_with(bytes, b"PK") { return .None }
+    let archive = office_files.Archive.open(bytes.to_vec(), .Document) catch { office_files.Error { .. } => return .None }
+    if archive.contains("word/document.xml") { return .None }
+    if (part_text(mut archive, "mimetype") ?? "").contains("opendocument.text") { .Some(archive) } else { .None }
+}
+
+/// Whether a file is OpenDocument text, going by its contents.
+pub fn is_odt(bytes: [u8]) -> bool { open(bytes).is_some() }
+
+/// The XML with the text.
+fn content_of(mut archive: office_files.Archive) -> str fails { doc_files.Error } {
+    if (part_text(mut archive, "META-INF/manifest.xml") ?? "").contains("encryption-data") { fail doc_files.Error { message: "$PASSWORD" } }
+    let text = archive.read_text("content.xml") catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
+    text ?? fail damaged()
+}
+
+/// The text of a document as lines: headings start with `#`, items of lists with `-`, and cells end with `|`.
+pub fn plain_text(bytes: [u8]) -> str fails { doc_files.Error } {
+    let .Some(archive) = open(bytes) else { fail damaged() }
+    plain_of(content_of(mut archive)?)?
+}
+
+fn tree_of(move text: str) -> Option<office_files.Xml> {
+    let tree = office_files.Xml.parse(move text, .Word) catch { office_files.Error { .. } => return .None }
+    .Some(move tree)
+}
+
+/// Looks through all of a file for what is needed before the text is read.
+fn look_through(f: Files, file: u64, mut fonts: FontNames, mut found: Found, mut formats: NoteFormats) {
+    let x: view office_files.Xml = f.trees[file]
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(id) {
+        at = x.next_inside(x.root(), id)
+        if !x.is_element(id) { continue }
+        let node = Node { file, id }
+        match x.local(id) {
+            "font-face" => {
+                if f.attr(node, "name") is .Some(name) {
+                    if font_family(f.attr(node, "font-family") ?? "") is .Some(family) { let _ = fonts.families.insert(name, family) }
+                }
+            }
+            "annotation-end" => if file == 0 { if f.attr(node, "name") is .Some(name) { let _ = found.comment_ends.insert(name) } }
+            "changed-region" => if file == 0 { found.add_region(f, node) }
+            "tracked-changes" => if file == 0 && f.attr_is(node, "track-changes", "true") { found.is_tracking = true }
+            "notes-configuration" => if file == 1 { formats.add(f, node) }
+            _ => {}
+        }
+    }
+}
+
+fn Found.add_region(mut found: Found, f: Files, node: Node) {
+    if found.regions.len() >= MAX_NAMES { return }
+    let .Some(kind) = f.first(node) else { return }
+    let .Some(id) = f.attr(node, "id") else { return }
+    if f.name(kind) == "format-change" { return }
+    let stamp = if f.child(kind, "change-info") is .Some(about) { stamp_of(f, about) } else { doc_files.wml.Stamp { author: "" } }
+    let deleted: Option<Node> = if f.name(kind) == "deletion" { .Some(kind) } else { .None }
+    let _ = found.regions.insert(id, Region { stamp, deleted })
+}
+
+/// The number formats of footnotes and endnotes, from the first element about each.
+struct NoteFormats {
+    footnotes: Option<str> = .None
+    endnotes: Option<str> = .None
+    has_footnotes: bool = false
+    has_endnotes: bool = false
+}
+
+fn NoteFormats.add(mut n: NoteFormats, f: Files, node: Node) {
+    let raw = f.attr(node, "num-format") ?? ""
+    let format: Option<str> = if raw.is_empty() { .None } else { .Some(number_format(raw)) }
+    if f.attr_is(node, "note-class", "footnote") && !n.has_footnotes {
+        n.has_footnotes = true
+        n.footnotes = format
+    } else if f.attr_is(node, "note-class", "endnote") && !n.has_endnotes {
+        n.has_endnotes = true
+        n.endnotes = format
+    }
+}
+
+/// What a document says about itself.
+struct About { properties: doc_files.wml.Properties, tabs_from: TabsFrom }
+
+/// Reads `meta.xml`. A document without it still has its text.
+fn read_about(move tree: Option<office_files.Xml>) -> About {
+    let out = About { properties: doc_files.wml.Properties {}, tabs_from: .Paragraph }
+    let .Some(meta) = move tree else { return out }
+    let f = Files { trees: [move meta] }
+    let .Some(about) = f.child(f.root(0), "meta") else { return out }
+    let author = f.text_in(about, "creator") ?? ""
+    if author.is_empty() { author = f.text_in(about, "initial-creator") ?? "" }
+    let keywords: Vec<str> = []
+    let at = f.first(about)
+    while at is .Some(node) {
+        if f.name(node) == "keyword" && keywords.len() < MAX_PIECES { keywords.push(f.text_of(node)) }
+        at = f.next(node)
+    }
+    out.properties = doc_files.wml.Properties {
+        title: f.text_in(about, "title") ?? "", author, subject: f.text_in(about, "subject") ?? "", keywords: std.text.join(keywords, ", "),
+    }
+    if (f.text_in(about, "generator") ?? "").starts_with("Cocoa") { out.tabs_from = .Margin }
+    out
+}
+
+/// Reads an OpenDocument text. Fails for one that is damaged, has a password, or is too long.
+pub fn read(bytes: [u8]) -> Converted fails { doc_files.Error } {
+    let .Some(archive) = open(bytes) else { fail damaged() }
+    let .Some(content) = tree_of(content_of(mut archive)?) else { fail damaged() }
+    let files = Files { trees: [move content] }
+    // A document without its styles still has its text.
+    if part_text(mut archive, "styles.xml") is .Some(text) { if tree_of(text) is .Some(shared) { files.trees.push(move shared) } }
+    let about = read_about(tree_of(part_text(mut archive, "meta.xml") ?? ""))
+
+    let fonts = FontNames { families: std.BTreeMap.new() }
+    let found = Found { comment_ends: std.BTreeSet.new(), regions: std.BTreeMap.new() }
+    let formats = NoteFormats {}
+    if files.trees.len() > 1 { look_through(files, 1, mut fonts, mut found, mut formats) }
+    look_through(files, 0, mut fonts, mut found, mut formats)
+
+    let styles = Styles.read(files, move fonts, about.tabs_from)
+    let masters = Masters.read(files)
+    let pictures = Pictures { archive: move archive, media: doc_files.wml.Media.new(), known: std.BTreeMap.new() }
+    let r = Reader { files, styles, pictures, masters, plan: Plan {}, found, story: doc_files.wml.Story.new(1000) }
+    let bands = r.bands()
+    let body: Option<Node> = if r.files.child(r.files.root(0), "body") is .Some(holder) { r.files.child(holder, "text") } else { .None }
+    r.make_plan(body)
+    let text = r.body(body)
+    if r.is_full { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    let notes = doc_files.wml.left_out(r.skipped, r.has_objects)
+    let parts = doc_files.wml.Parts {
+        body: text, section: if body.is_some() { r.section(r.plan.last) } else { "" }, chars: r.styles.chars.clone(), styles: r.styles.write(r.files),
+        lists: std.mem.take(mut r.styles.lists), list_uses: std.mem.take(mut r.uses), bands,
+        footnotes: std.mem.take(mut r.footnotes), endnotes: std.mem.take(mut r.endnotes), comments: std.mem.take(mut r.comments),
+        media: std.mem.replace(mut r.pictures.media, doc_files.wml.Media.new()), is_even_and_odd: r.masters.has_even,
+        has_mirrored_margins: r.masters.is_mirrored, is_tracking: r.found.is_tracking, footnote_format: formats.footnotes,
+        endnote_format: formats.endnotes, properties: about.properties.clone(),
+    }
+    Converted { parts, notes }
+}

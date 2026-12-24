@@ -1,0 +1,75 @@
+namespace doc_odt
+
+test "lengths have a unit" {
+    assert points("1in") == .Some(72.0)
+    assert points("2.54cm") == .Some(72.0)
+    assert twips("25.4mm") == .Some(1440)
+    assert points("1pc") == .Some(12.0)
+    assert points("4px") == .Some(3.0)
+    assert points(" 10pt ") == .Some(10.0)
+    assert points("-0.5inch") == .Some(-36.0)
+    assert points("+.5in") == .Some(36.0)
+    for raw in ["", "1", "in", "1em", "1 in x", "NaNpt", "infpt", "1e400pt", "99999999in", "50%", "1,5cm", "0x1pt", "1in2", "💥"] { assert points(raw) == .None }
+}
+
+test "sizes are those that Word takes" {
+    assert half_points("10.5pt") == .Some(21)
+    assert half_points("0.4pt") == .None
+    assert half_points("-3pt") == .None
+    assert half_points("1638pt") == .Some(3276)
+    assert half_points("1639pt") == .None
+    assert emu("1in") == .Some(914400)
+}
+
+test "shares and colors" {
+    assert share("150%") == .Some(1.5)
+    assert share("-33% ") == .Some(-0.33)
+    assert share("150") == .None
+    assert share("%") == .None
+    assert share("100000%") == .None
+    assert color("#ff8000") == .Some(drawing.Color.rgb(255, 128, 0))
+    for raw in ["transparent", "", "#", "#ff80", "#gg0000", "ff8000", "#ééé"] { assert color(raw) == .None }
+}
+
+test "whole numbers" {
+    assert whole("12", 100) == .Some(12)
+    assert whole("+12", 100) == .Some(12)
+    assert whole("101", 100) == .None
+    for raw in ["", "+", "-1", "1.5", " 1", "99999999999999999999999"] { assert whole(raw, std.u64.MAX) == .None }
+    assert signed("-5") == .Some(-5)
+    assert signed("-2147483648") == .Some(-2147483648)
+    assert signed("2147483648") == .None
+    assert relative("4000*", 5000) == .Some(4000)
+    assert count_of(.Some("1000000000"), 200) == 200
+    assert count_of(.Some("0"), 200) == 1
+    assert count_of(.Some("-3"), 200) == 1
+    assert count_of(.None, 200) == 1
+}
+
+test "dates" {
+    assert date("2024-03-05T10:30:00.123") == .Some("2024-03-05T10:30:00Z")
+    assert date("2024-03-05") == .Some("2024-03-05T00:00:00Z")
+    for raw in ["", "2024", "yesterday noon", "2024-03-0é", "05/03/2024"] { assert date(raw) == .None }
+}
+
+test "borders" {
+    let line = border("0.5pt solid #ff0000")
+    assert line == doc_files.wml.Border { style: "single", size: 4, color: .Color(drawing.Color.rgb(255, 0, 0)) }
+    assert border("none") == doc_files.wml.Border.none()
+    assert border("") == doc_files.wml.Border.none()
+    assert border("999in double").size == 96
+}
+
+test "names of shapes, their turns, and what is cut away" {
+    assert preset_of("rectangle") == "rect"
+    assert preset_of("right-arrow") == "rightArrow"
+    assert preset_of("no such shape") == "rect"
+    let turned = transform("rotate (1.5707963) translate (1in 3in)")
+    assert turned.x == 914400
+    assert turned.y == 3 * 914400
+    assert (turned.turn - 1.5707963).abs() < 0.0001
+    for raw in ["", "rotate", "rotate(", "rotate(x)", ")(", "translate(1 2 3 4)"] { assert transform(raw).turn == 0.0 }
+    let sides = crop(.Some("rect(0in, 0.25in, 0.1in, 0in)"), 914400, 457200)
+    assert sides.right == 25000
+    assert sides.left == 0
+}

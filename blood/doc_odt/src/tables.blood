@@ -1,0 +1,265 @@
+/// Tables.
+namespace doc_odt
+
+priv const MAX_COLUMNS: u64 = 200
+priv const MAX_ROWS: u64 = 100000
+/// Groups of columns or rows inside of each other.
+priv const MAX_GROUPS: u64 = 10
+/// The width of a table that says none, and of a column that isn't described.
+priv const USUAL_WIDTH: i64 = 9000
+priv const USUAL_COLUMN: i64 = 1000
+priv const MAX_WIDTH: i64 = 31680
+
+/// What covers a column in the rows below a tall cell, or the columns to the right of a wide one.
+@derive(Copy)
+struct Cover {
+    /// How many rows or columns are left.
+    count: u64 = 0,
+    /// The look of the cell, as a place in [[Grid.looks]].
+    look: u64 = 0,
+    is_merged_left: bool = false,
+    merge: Option<doc_files.wml.Merge> = .None,
+}
+
+/// A row, with how often it is there.
+@derive(Copy)
+struct RowUse { node: Node, is_header: bool, times: u64 }
+
+@derive(Copy)
+struct ColumnUse { node: Node, times: u64 }
+
+/// A table while its cells are read.
+struct Grid {
+    columns: Vec<ColumnUse> = []
+    column_count: u64 = 0
+    rows: Vec<RowUse> = []
+    row_count: u64 = 0
+    widths: Vec<i64> = []
+    /// The background of the table.
+    shade: Option<doc_files.wml.Shade> = .None
+    /// The looks of its cells, without a width.
+    looks: Vec<doc_files.wml.Cell> = []
+    /// Their places by the cells' styles.
+    known: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    /// For each column so far.
+    covers: Vec<Cover> = []
+    /// The columns to the right that the last cell covers.
+    across: Cover = Cover {}
+}
+
+/// Whether rows show again on each page.
+@derive(Copy, Eq)
+enum Repeats { Yes, No }
+
+/// Collects columns and rows, which can be in groups.
+fn Reader.collect(mut r: Reader, node: Node, repeats: Repeats, depth: u64, mut out: Grid) {
+    if depth > MAX_GROUPS { return }
+    let at = r.files.first(node)
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        match r.files.name(part) {
+            "table-column" => {
+                let times = std.num.min(r.files.count(part, "number-columns-repeated", MAX_COLUMNS), MAX_COLUMNS - out.column_count)
+                out.column_count += times
+                if times > 0 { out.columns.push(ColumnUse { node: part, times }) }
+            }
+            "table-row" => {
+                let times = std.num.min(r.files.count(part, "number-rows-repeated", MAX_ROWS), MAX_ROWS - out.row_count)
+                out.row_count += times
+                if times > 0 { out.rows.push(RowUse { node: part, is_header: repeats == .Yes, times }) }
+            }
+            "table-header-rows" => r.collect(part, .Yes, depth + 1, mut out)
+            _ => r.collect(part, repeats, depth + 1, mut out)
+        }
+    }
+}
+
+fn cell_edge(own: Attributes, name: str) -> Option<doc_files.wml.Border> {
+    let line = border(own.either(name, "border")?)
+    if line == doc_files.wml.Border.none() { .None } else { .Some(line) }
+}
+
+/// Word leaves more room than this between text and border when nobody says something.
+fn cell_padding(own: Attributes, name: str) -> Option<i64> { .Some(if own.either(name, "padding") is .Some(v) { twips(v) ?? 0 } else { 0 }) }
+
+/// A background, unless it is none.
+fn visible_shade(own: Attributes) -> Option<doc_files.wml.Shade> { .Some(doc_files.wml.Shade.solid(.Color(color(own.get("background-color")?)?))) }
+
+/// How a cell looks, from the attributes of its style.
+fn cell_look(own: Attributes, below: Option<doc_files.wml.Shade>) -> doc_files.wml.Cell {
+    let shade = visible_shade(own)
+    doc_files.wml.Cell {
+        borders: doc_files.wml.Edges {
+            top: cell_edge(own, "border-top"), left: cell_edge(own, "border-left"), bottom: cell_edge(own, "border-bottom"),
+            right: cell_edge(own, "border-right"),
+        },
+        shade: if shade.is_some() { shade } else { below.clone() },
+        align: match own.get("vertical-align") ?? "" {
+            "middle" => .Some("center")
+            "bottom" => .Some("bottom")
+            _ => .None
+        },
+        flow: match own.get("writing-mode") ?? "" {
+            "tb-rl" | "tb" => .Some("tbRl")
+            "bt-lr" => .Some("btLr")
+            _ => .None
+        },
+        margins: doc_files.wml.Margins {
+            top: cell_padding(own, "padding-top"), left: cell_padding(own, "padding-left"), bottom: cell_padding(own, "padding-bottom"),
+            right: cell_padding(own, "padding-right"),
+        },
+        is_unwrapped: own.is("wrap-option", "no-wrap"),
+    }
+}
+
+/// The width of each column. They fill the width of the table, whatever they say.
+fn Reader.find_widths(mut r: Reader, table: Attributes, mut grid: Grid) {
+    let sum: i64 = 0
+    let is_sized = true
+    for column in grid.columns {
+        let own = r.styles.attributes(r.files, r.scope, .Column, r.files.attr(column.node, "style-name"))
+        if own.get("column-width").is_none() { is_sized = false }
+        let share: Option<i64> = if own.get("rel-column-width") is .Some(raw) { .Some((relative(raw, 9223372036854775807) ?? 1).to_i64()) } else { .None }
+        let width = std.num.clamp(first_of(own.twips("column-width"), share) ?? 1, 1, 1000000)
+        for _ in 0..column.times {
+            grid.widths.push(width)
+            sum += width
+        }
+    }
+    sum = std.num.max(sum, 1)
+    let said = table.twips("width") ?? 0
+    let whole = if said > 0 { said } else if is_sized { std.num.min(sum, MAX_WIDTH) } else { USUAL_WIDTH }
+    // A table in a cell is not wider than that.
+    if r.room is .Some(room) { whole = std.num.min(whole, room) }
+    for width in mut grid.widths { width = width * whole / sum }
+}
+
+fn Reader.table(mut r: Reader, node: Node, nesting: u64) {
+    let own = r.styles.attributes(r.files, r.scope, .Table, r.files.attr(node, "style-name"))
+    let grid = Grid { shade: visible_shade(own) }
+    r.collect(node, .No, 0, mut grid)
+    r.find_widths(own, mut grid)
+    if own.is("break-before", "page") { r.breaks_page = r.begins_page(node) }
+    let base = doc_files.wml.Row { left: own.twips("margin-left") ?? 0 }
+    if own.is("align", "center") { base.table.align = .Some("center") }
+    if own.is("align", "right") { base.table.align = .Some("right") }
+    base.table.is_rtl = (own.get("writing-mode") ?? "").starts_with("rl")
+    let room = r.room
+    r.depth += 1
+    let rows = std.mem.take(mut grid.rows)
+    for row in rows {
+        if r.is_full { break }
+        let look = r.row_look(row, base)
+        for _ in 0..row.times {
+            if !r.step(row.node) { break }
+            let out = look.clone()
+            r.cells(row.node, mut grid, mut out, nesting)
+            r.story.end_row(r.depth, move out)
+            r.check_size()
+        }
+    }
+    r.depth -= 1
+    r.room = room
+    r.breaks_page = false
+    r.ends_with_text = false
+    r.end_table(node, nesting)
+}
+
+fn Reader.row_look(mut r: Reader, row: RowUse, base: doc_files.wml.Row) -> doc_files.wml.Row {
+    let own = r.styles.attributes(r.files, r.scope, .Row, r.files.attr(row.node, "style-name"))
+    let out = base.clone()
+    let height = own.twips("row-height") ?? 0
+    let least = own.twips("min-row-height") ?? 0
+    if height > 0 { out.height = .Some(doc_files.wml.Height { twips: height, is_exact: true }) } else if least > 0 { out.height = .Some(doc_files.wml.Height { twips: least, is_exact: false }) }
+    out.is_header = row.is_header
+    out.cant_split = own.is("keep-together", "always")
+    out
+}
+
+/// The look of a cell with this style, as a place in [[Grid.looks]].
+fn Reader.look_in(mut r: Reader, mut grid: Grid, name: Option<str>) -> u64 {
+    let def = if name is .Some(n) { r.styles.find(r.scope, .Cell, n) ?? NO_STYLE } else { NO_STYLE }
+    if grid.known.get_cloned(def) is .Some(at) { return at }
+    let own = r.styles.attributes(r.files, r.scope, .Cell, name)
+    grid.looks.push(cell_look(own, grid.shade))
+    let _ = grid.known.insert(def, grid.looks.len() - 1)
+    grid.looks.len() - 1
+}
+
+fn Grid.width(g: Grid, at: u64) -> i64 { if at < g.widths.len() { g.widths[at] } else { USUAL_COLUMN } }
+
+/// Whether another cell covers this column, in this row or from one above.
+fn Grid.is_covered(g: Grid, at: u64) -> bool { g.across.count > 0 || (at < g.covers.len() && g.covers[at].count > 0) }
+
+fn Reader.cells(mut r: Reader, row: Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
+    grid.across = Cover {}
+    let next = r.files.first(row)
+    while next is .Some(node) {
+        if !r.step(node) { return }
+        next = r.files.next(node)
+        let is_cover = r.files.name(node) == "covered-table-cell"
+        if !is_cover && r.files.name(node) != "table-cell" { continue }
+        for _ in 0..r.files.count(node, "number-columns-repeated", MAX_COLUMNS) {
+            // Not every program writes the cells that are covered.
+            while !is_cover && out.cells.len() < MAX_COLUMNS && grid.is_covered(out.cells.len()) { r.covered(mut grid, mut out, nesting) }
+            if out.cells.len() >= MAX_COLUMNS || r.is_full { return }
+            if is_cover { r.covered(mut grid, mut out, nesting) } else { r.cell(node, mut grid, mut out, nesting) }
+        }
+    }
+    // Rows can end before the cells that are covered do.
+    while out.cells.len() < grid.widths.len() && grid.is_covered(out.cells.len()) { r.covered(mut grid, mut out, nesting) }
+}
+
+fn Reader.cell(mut r: Reader, node: Node, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
+    let at = out.cells.len()
+    let columns = r.files.count(node, "number-columns-spanned", MAX_COLUMNS - at)
+    let rows = r.files.count(node, "number-rows-spanned", MAX_ROWS)
+    let look = r.look_in(mut grid, r.files.attr(node, "style-name"))
+    let merge: Option<doc_files.wml.Merge> = if rows > 1 { .Some(.Start) } else { .None }
+    let whole: i64 = 0
+    for _ in grid.covers.len()..at + columns { grid.covers.push(Cover {}) }
+    for i in at..at + columns {
+        whole += grid.width(i)
+        grid.covers[i] = Cover { count: rows - 1, look, is_merged_left: i > at, merge: .Some(.Continue) }
+    }
+    grid.across = Cover { count: columns - 1, look, is_merged_left: true, merge }
+    let cell = grid.looks[look].clone()
+    cell.width = grid.width(at)
+    cell.merge = merge
+    r.room = .Some(std.num.max(whole - (cell.margins.left ?? 0) - (cell.margins.right ?? 0), 200))
+    out.cells.push(move cell)
+    r.ends_with_text = false
+    r.blocks(node, nesting + 1)
+    r.end_cell(nesting)
+}
+
+/// A cell that another one covers.
+fn Reader.covered(mut r: Reader, mut grid: Grid, mut out: doc_files.wml.Row, nesting: u64) {
+    let at = out.cells.len()
+    let cell = doc_files.wml.Cell {}
+    if grid.across.count > 0 {
+        grid.across.count -= 1
+        cell = grid.look_of(grid.across)
+    } else if at < grid.covers.len() && grid.covers[at].count > 0 {
+        grid.covers[at].count -= 1
+        cell = grid.look_of(grid.covers[at])
+    }
+    cell.width = grid.width(at)
+    out.cells.push(move cell)
+    r.ends_with_text = false
+    r.end_cell(nesting)
+}
+
+fn Grid.look_of(g: Grid, cover: Cover) -> doc_files.wml.Cell {
+    let out = g.looks[cover.look].clone()
+    out.is_merged_left = cover.is_merged_left
+    out.merge = cover.merge
+    out
+}
+
+fn Reader.end_cell(mut r: Reader, nesting: u64) {
+    // The last thing in a cell has to be a paragraph.
+    if !r.ends_with_text || !r.waiting.is_empty() { r.empty_para(.None, nesting) }
+    r.story.end_cell(r.depth)
+}

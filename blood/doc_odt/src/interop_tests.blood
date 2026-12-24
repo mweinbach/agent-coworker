@@ -1,0 +1,212 @@
+/// Compares with the documents that Rust makes, see `crates/cowork-office/src/blood_interop/doc_odt.rs`.
+namespace doc_odt
+
+const NAMES: str = "xmlns:office=\"o\" xmlns:style=\"s\" xmlns:text=\"t\" xmlns:table=\"b\" xmlns:draw=\"d\" xmlns:fo=\"f\" xmlns:svg=\"v\" xmlns:xlink=\"x\" xmlns:dc=\"c\" xmlns:meta=\"m\""
+
+/// How many damaged copies of each case the fixture has.
+const COPIES: u64 = 25
+
+/// A document, as the files in its archive.
+struct Sample { name: str, parts: std.BTreeMap<str, str> }
+
+/// The files of a document with styles of the text itself, a text, and the styles that `styles.xml` has.
+fn parts_of(styles: str, body: str, shared: str) -> std.BTreeMap<str, str> {
+    let parts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    parts.insert("content.xml", "<office:document-content $NAMES><office:automatic-styles>$styles</office:automatic-styles><office:body><office:text>$body</office:text></office:body></office:document-content>")
+    parts.insert("styles.xml", "<office:document-styles $NAMES>$shared</office:document-styles>")
+    parts
+}
+
+/// What comes before and after the first end of a line.
+fn split_line(text: str) -> (str, str) {
+    let at = text.find("\n") catch { NotFound => return (text.clone(), "") }
+    (text[..at].clone(), text[at + 1..].clone())
+}
+
+/// A file of the fixtures as text. Without it, the tests say that it is missing.
+fn fixture(name: str) -> str needs { std.sys.Fs } {
+    office_fixtures.text("interop/doc_odt/$name") catch { std.sys.IoError { .. } => "$name is missing", std.Malformed { .. } => "$name is no text" }
+}
+
+fn samples() -> Vec<Sample> needs { std.sys.Fs } {
+    samples_in(fixture("cases.txt"))
+}
+
+fn samples_in(text: str) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    let all = text.split("=== ")
+    for i in 1..all.len() {
+        let (name, rest) = split_line(all[i])
+        let given: std.BTreeMap<str, str> = std.BTreeMap.new()
+        let pieces = rest.split("--- ")
+        for k in 1..pieces.len() {
+            let (part, inside) = split_line(pieces[k])
+            given.insert(part, inside)
+        }
+        let parts = parts_of(given.get_cloned("styles") ?? "", given.get_cloned("body") ?? "", given.get_cloned("shared") ?? "")
+        if given.get_cloned("content") is .Some(whole) { parts.insert("content.xml", whole) }
+        for (part, inside) in given.entries_cloned() {
+            if part.starts_with("file ") { parts.insert(part[5..].clone(), inside.clone()) }
+        }
+        out.push(Sample { name, parts: move parts })
+    }
+    out
+}
+
+fn zipped(parts: std.BTreeMap<str, str>, picture: [u8]) -> Vec<u8> {
+    let w = office_files.ArchiveWriter.new()
+    w.add("mimetype", b"application/vnd.oasis.opendocument.text", false)
+    for (name, text) in parts.entries_cloned() { w.add(name, std.bytes.of_str(text), true) }
+    w.add("Pictures/a.png", picture, false)
+    office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { .. } => [] }
+}
+
+fn picture() -> Vec<u8> needs { std.sys.Fs } { office_fixtures.bytes("interop/doc_odt/a.png") catch { std.sys.IoError { .. } => [] } }
+
+fn hex_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+/// The new document part by part, and what is said about it.
+struct Made { parts: std.BTreeMap<str, str>, notes: Vec<str> }
+
+fn made_of(given: [u8]) -> Made fails { doc_files.Error } {
+    let converted = read(given)?
+    let notes = converted.notes.clone()
+    let bytes = doc_files.wml.Parts.build(move converted.parts)?
+    let archive = office_files.Archive.open(move bytes, .Document) catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
+    let parts: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for name in archive.names() {
+        let content = archive.read(name) catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
+        let text = std.text.from_utf8_slice(content) catch { std.Malformed { .. } => hex_text(content) }
+        parts.insert(name.clone(), text)
+    }
+    Made { parts: move parts, notes }
+}
+
+fn shown_text(bytes: [u8]) -> str { plain_text(bytes) catch { doc_files.Error { message } => "! $message" } }
+
+/// Everything about a file in one text.
+fn all_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    try {
+        let made = made_of(bytes)?
+        for (name, text) in made.parts.entries_cloned() { out.push_str("=== $name\n$text\n") }
+        out.push_str("=== notes\n${std.text.join(made.notes, "\n")}\n")
+    } catch { doc_files.Error { message } => out.push_str("=== problem\n$message\n") }
+    out.push_str("=== plain\n${shown_text(bytes)}")
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+/// The numbers that Rust damages its copies with.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % below
+}
+
+fn odd_value(at: u64) -> str {
+    let all = ["-99999999in", "99999999999999", "NaN%", "", "1e308pt", "#", "0", "-1", "50%", "1.25cm", "true", "none", "3"]
+    all[at].clone()
+}
+
+/// Puts values into the places of others, so that the file still reads as XML.
+fn damage(source: str, times: u64, mut dice: Dice) -> str {
+    let out = source.clone()
+    for _ in 0..times {
+        let quotes: Vec<u64> = []
+        for i in 0..out.len() { if out.byte(i) == '"' { quotes.push(i) } }
+        let count = quotes.len() / 2
+        if count == 0 { return out }
+        let from = dice.next(count)
+        let to = dice.next(count)
+        let value = if dice.next(2) == 0 { odd_value(dice.next(13)) } else { out[quotes[2 * from] + 1..quotes[2 * from + 1]].clone() }
+        out = "${out[..quotes[2 * to] + 1]}$value${out[quotes[2 * to + 1]..]}"
+    }
+    out
+}
+
+fn damaged_copy(sample: Sample, seed: u64) -> std.BTreeMap<str, str> {
+    let dice = Dice { state: seed }
+    let parts = sample.parts.clone()
+    for name in ["content.xml", "styles.xml"] {
+        let times = 1 + dice.next(12)
+        parts.insert(name.clone(), damage(parts.get_cloned(name) ?? "", times, mut dice))
+    }
+    parts
+}
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { try { v.at(i)? } catch { NotFound => std.json.Value.Null } }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+/// Notes where the document of a sample is not that of Rust.
+fn compare(mut wrong: Vec<str>, sample: Sample, bytes: [u8], texts: std.json.Value, wanted: std.json.Value) {
+    let name: view str = sample.name
+    if text_in(field(wanted, "name")) != name { wrong.push("$name is another in the results") }
+    let plain = shown_text(bytes)
+    if plain != text_in(field(wanted, "plain")) { wrong.push("$name, plain: ${office_fixtures.difference(plain, text_in(field(wanted, "plain")))}") }
+    let made = made_of(bytes) catch { doc_files.Error { message } => {
+        if message != text_in(field(wanted, "problem")) { wrong.push("$name: $message") }
+        return
+    } }
+    if text_in(field(wanted, "problem")) != "" { wrong.push("$name has no problem") }
+    let notes: Vec<str> = []
+    for i in 0..field(wanted, "notes").len() { notes.push(text_in(item(field(wanted, "notes"), i))) }
+    if made.notes != notes { wrong.push("$name says ${std.text.join(made.notes, " ")}") }
+    let parts = field(wanted, "parts")
+    let left = parts.len()
+    for (part, text) in made.parts.entries_cloned() {
+        if parts.get_view(part) is .Some(at) {
+            left -= 1
+            let own = text_in(item(texts, at.as_u64() ?? 0))
+            if own != text { wrong.push("$name, $part: ${office_fixtures.difference(text, own)}") }
+        } else { wrong.push("$name has $part") }
+    }
+    if left > 0 { wrong.push("$name misses $left parts") }
+}
+
+test "documents become those of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/doc_odt/results.json") catch { std.sys.IoError { .. } => .Null, std.Malformed { .. } => .Null, std.json.Bad { .. } => .Null }
+        let given = samples()
+        let shape = picture()
+        let files = field(all, "files")
+        assert files.len() == given.len() && given.len() > 20
+        let wrong: Vec<str> = []
+        for i in 0..given.len() { compare(mut wrong, given[i], zipped(given[i].parts, shape), field(all, "texts"), item(files, i)) }
+        assert std.text.join(wrong, "\n\n") == ""
+    }
+}
+
+/// Styles that are based on themselves: Rust goes around 32 times, and multiplies their sizes each time.
+fn is_other_on_purpose(name: str, seed: u64) -> bool { name == "based on" && seed == 4 }
+
+test "damaged documents become those of Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("damaged.txt").lines()
+        let given = samples()
+        let shape = picture()
+        assert wanted.len() == given.len() * COPIES
+        let wrong: Vec<str> = []
+        for i in 0..given.len() {
+            for seed in 0..COPIES {
+                let made = all_of(zipped(damaged_copy(given[i], seed), shape))
+                let sum = hex_text(std.crypto.sha256(std.bytes.of_str(made)))
+                if sum[..32] != wanted[i * COPIES + seed] && !is_other_on_purpose(given[i].name, seed) { wrong.push("${given[i].name} $seed") }
+            }
+        }
+        assert std.text.join(wrong, ", ") == ""
+    }
+}

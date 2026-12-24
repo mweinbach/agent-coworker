@@ -1,0 +1,410 @@
+/// Pictures, text boxes, and shapes.
+namespace doc_odt
+
+priv const EMU_PER_PIXEL: i64 = 9525
+priv const INCH: i64 = 914400
+priv const HALF_INCH: i64 = 457200
+/// The thinnest line, half a point.
+priv const THIN: i64 = 6350
+
+/// What has a shape its size and place.
+@derive(Copy)
+struct Area { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0 }
+
+/// What a drawing shows, with its size.
+struct Content { shown: doc_files.wml.DrawingContent, width: i64, height: i64 }
+
+/// The width and height that an element says, if they are above zero.
+@derive(Copy)
+struct Said { width: Option<i64>, height: Option<i64> }
+
+/// A shape of the format under the name that newer documents have for it.
+pub fn preset_of(name: str) -> str {
+    match name {
+        "round-rectangle" | "ooxml-roundRect" => "roundRect"
+        "ellipse" | "ooxml-ellipse" => "ellipse"
+        "isosceles-triangle" | "ooxml-triangle" => "triangle"
+        "right-triangle" => "rtTriangle"
+        "parallelogram" => "parallelogram"
+        "trapezoid" => "trapezoid"
+        "diamond" | "ooxml-diamond" => "diamond"
+        "hexagon" => "hexagon"
+        "octagon" => "octagon"
+        "pentagon" => "pentagon"
+        "cross" => "plus"
+        "right-arrow" | "ooxml-rightArrow" => "rightArrow"
+        "left-arrow" | "ooxml-leftArrow" => "leftArrow"
+        "up-arrow" => "upArrow"
+        "down-arrow" => "downArrow"
+        "left-right-arrow" => "leftRightArrow"
+        "up-down-arrow" => "upDownArrow"
+        "star5" => "star5"
+        "heart" => "heart"
+        "smiley" => "smileyFace"
+        "can" => "can"
+        "cube" => "cube"
+        "rectangular-callout" => "wedgeRectCallout"
+        "round-rectangular-callout" => "wedgeRoundRectCallout"
+        _ => {
+            if !name.starts_with("mso-spt") { return "rect" }
+            if whole(name[7..], 65535) is .Some(kind) { doc_files.wml.preset(kind) } else { "rect" }
+        }
+    }
+}
+
+/// How far a shape is turned, in radians counterclockwise around its top left corner, and where that corner goes in EMU.
+@derive(Copy, Eq, Show)
+pub struct Transform { pub turn: f64 = 0.0, pub x: i64 = 0, pub y: i64 = 0 }
+
+/// What is in the parentheses after a name.
+fn argument(raw: str, name: str) -> Option<str> {
+    let from = raw.find(name) catch { NotFound => return .None }
+    from += name.len()
+    while from < raw.len() && std.text.is_ascii_space(raw.byte(from)) { from += 1 }
+    if from == raw.len() || raw.byte(from) != '(' { return .None }
+    let to = raw.find_from(")", from) catch { NotFound => raw.len() }
+    let inside: view str = raw[from + 1..to]
+    .Some(inside.to_owned())
+}
+
+/// Reads `rotate(0.5) translate(1cm 2cm)`.
+pub fn transform(raw: str) -> Transform {
+    let out = Transform {}
+    if argument(raw, "rotate") is .Some(turn) { out.turn = (number(std.text.trim_view(turn)) ?? 0.0) % 100.0 }
+    let count: u64 = 0
+    for part in (argument(raw, "translate") ?? "").replace(",", " ").split(" ") {
+        if emu(part) is .Some(length) {
+            if count == 0 { out.x = length } else { out.y = length }
+            count += 1
+            if count == 2 { break }
+        }
+    }
+    out
+}
+
+/// How much of a picture is cut off at each side, in thousandths of a percent.
+@derive(Copy, Eq, Show)
+pub struct Crop { pub left: i64 = 0, pub top: i64 = 0, pub right: i64 = 0, pub bottom: i64 = 0 }
+
+fn cut_share(cut: i64, whole: i64) -> i64 { std.num.clamp(cut * 100000 / std.num.max(whole, 1), -100000, 99000) }
+
+/// Reads `rect(1cm, 0cm, 1cm, 0cm)`, for a picture of this size in EMU.
+pub fn crop(clip: Option<str>, width: i64, height: i64) -> Crop {
+    let .Some(raw) = clip else { return Crop {} }
+    let text: view str = std.text.trim_view(raw)
+    if !text.starts_with("rect(") || !text.ends_with(")") { return Crop {} }
+    let cuts: [i64; 4] = [0, 0, 0, 0]
+    let count: u64 = 0
+    let inside = "${text[5..text.len() - 1]}".replace(",", " ")
+    for part in inside.split(" ") {
+        if part.is_empty() { continue }
+        cuts[count] = emu(part) ?? 0
+        count += 1
+        if count == 4 { break }
+    }
+    let out = Crop {
+        left: cut_share(cuts[3], width), top: cut_share(cuts[0], height), right: cut_share(cuts[1], width),
+        bottom: cut_share(cuts[2], height),
+    }
+    if out.left + out.right < 99000 && out.top + out.bottom < 99000 { out } else { Crop {} }
+}
+
+/// A picture of the file that the new document has.
+@derive(Copy)
+struct Kept { media: u64, size: Option<office_files.PixelSize> }
+
+/// The pictures of a file. Each is read once.
+struct Pictures {
+    archive: office_files.Archive,
+    media: doc_files.wml.Media,
+    known: std.BTreeMap<str, Option<Kept>>,
+}
+
+fn Pictures.get(mut p: Pictures, name: str) -> Option<Kept> {
+    // Only pictures inside of the file, never one from somewhere else.
+    if !p.archive.contains(name) { return .None }
+    if p.known.get_cloned(name) is .Some(found) { return found }
+    let found: Option<Kept> = .None
+    let bytes = p.archive.read(name) catch { office_files.Error { .. } => [] }
+    let size = office_files.image_size(bytes)
+    if p.media.add(move bytes) is .Some(media) { found = .Some(Kept { media, size }) }
+    let _ = p.known.insert(name.clone(), found)
+    found
+}
+
+fn above_zero(length: Option<i64>) -> Option<i64> { if (length ?? 0) > 0 { length } else { .None } }
+
+/// Adds a drawing to the paragraph, or several for a group.
+fn Reader.drawing(mut r: Reader, node: Node, here: u64, nesting: u64) { r.shape(node, node, here, nesting) }
+
+/// `holder` is the group around the shape, or the shape itself. It says where they go.
+fn Reader.shape(mut r: Reader, node: Node, holder: Node, here: u64, nesting: u64) {
+    r.check_nesting(nesting)
+    if r.is_full { return }
+    let kind = r.files.name(node).to_owned()
+    if kind == "g" {
+        let at = r.files.first(node)
+        while at is .Some(part) {
+            if !r.step(part) { return }
+            at = r.files.next(part)
+            let name = r.files.name(part)
+            if name != "title" && name != "desc" && name != "glue-point" { r.shape(part, holder, here, nesting + 1) }
+        }
+        return
+    }
+    let look = r.styles.attributes(r.files, r.scope, .Graphic, r.files.attr(node, "style-name"))
+    let .Some(content) = r.content(node, kind, look, nesting) else {
+        r.skipped += 1
+        return
+    }
+    let area = Area { x: r.files.emu(node, "x") ?? 0, y: r.files.emu(node, "y") ?? 0, width: content.width, height: content.height }
+    let is_flipped_h = false
+    let is_flipped_v = false
+    if kind == "line" || kind == "connector" {
+        let (x1, y1) = (r.files.emu(node, "x1") ?? 0, r.files.emu(node, "y1") ?? 0)
+        let (x2, y2) = (r.files.emu(node, "x2") ?? 0, r.files.emu(node, "y2") ?? 0)
+        is_flipped_h = x2 < x1
+        is_flipped_v = y2 < y1
+        area = Area { x: std.num.min(x1, x2), y: std.num.min(y1, y2), width: (x2 - x1).abs(), height: (y2 - y1).abs() }
+    }
+    let rotation: i64 = 0
+    if r.files.attr(node, "transform") is .Some(raw) { rotation = area.turn(transform(raw)) }
+    let alt = r.files.text_in(node, "desc")
+    if alt.is_none() { alt = r.files.text_in(node, "title") }
+    let drawing = doc_files.wml.Drawing {
+        width: std.num.max(area.width, 1), height: std.num.max(area.height, 1), content: content.shown, rotation, is_flipped_h,
+        is_flipped_v, alt: alt ?? "", anchor: r.anchor(holder, node, area),
+    }
+    let own = r.look(here).to_owned()
+    r.story.drawing(drawing, own)
+    r.check_size()
+}
+
+/// Moves the area to where it is before it is turned around its middle, as Word does that, and gives the angle for Word. The
+/// turn is around the top left corner here.
+fn Area.turn(mut a: Area, by: Transform) -> i64 {
+    let x = a.width.to_f64() / 2.0
+    let y = a.height.to_f64() / 2.0
+    let (sin, cos) = std.f64.sin_cos(by.turn)
+    a.x = by.x + rounded(x * cos + y * sin - x)
+    a.y = by.y + rounded(y * cos - x * sin - y)
+    rounded((0.0 - by.turn) * (180.0 / std.f64.PI) * 60000.0)
+}
+
+fn Reader.has_text(r: Reader, node: Node) -> bool {
+    let at = r.files.first(node)
+    while at is .Some(inside) {
+        if r.files.name(inside) == "p" || r.files.name(inside) == "list" { return true }
+        at = r.files.next(inside)
+    }
+    false
+}
+
+/// What a drawing shows. None for a picture that can't be read.
+fn Reader.content(mut r: Reader, node: Node, kind: str, look: Attributes, nesting: u64) -> Option<Content> {
+    let said = Said { width: above_zero(r.files.emu(node, "width")), height: above_zero(r.files.emu(node, "height")) }
+    if kind != "frame" {
+        let is_line = kind == "line" || kind == "connector"
+        let shape = shape_look(look, if is_line { .Line } else { .Area })
+        if r.has_text(node) { shape.text = .Some(r.box_text(node, nesting)) }
+        shape.preset = match kind {
+            "ellipse" | "circle" => "ellipse"
+            "line" | "connector" => "line"
+            "rect" => if r.files.attr(node, "corner-radius").is_some() { "roundRect" } else { "rect" }
+            _ => {
+                let geometry = r.files.child(node, "enhanced-geometry")
+                preset_of(if geometry is .Some(g) { r.files.attr(g, "type") ?? "" } else { "" })
+            }
+        }
+        return .Some(Content { shown: .Shape(shape), width: said.width ?? INCH, height: said.height ?? INCH })
+    }
+    if r.files.child(node, "text-box") is .Some(inside) {
+        let shape = frame_look(look)
+        shape.text = .Some(r.box_text(inside, nesting))
+        let width = first_of(said.width, above_zero(r.files.emu(node, "min-width"))) ?? 2 * INCH
+        let height = first_of(said.height, above_zero(r.files.emu(inside, "min-height"))) ?? HALF_INCH
+        return .Some(Content { shown: .Shape(shape), width, height })
+    }
+    r.picture_in(node, look, said)
+}
+
+fn Reader.box_text(mut r: Reader, node: Node, nesting: u64) -> str {
+    let saved = r.begin_inner()
+    r.blocks(node, nesting + 1)
+    let text = r.end_inner(move saved, nesting)
+    r.story.take_in(move text)
+}
+
+/// The first picture of a frame that can be shown. The best one comes first.
+fn Reader.picture_in(mut r: Reader, node: Node, look: Attributes, said: Said) -> Option<Content> {
+    let at = r.files.first(node)
+    while at is .Some(image) {
+        at = r.files.next(image)
+        if r.files.name(image) != "image" || r.files.child(image, "binary-data").is_some() { continue }
+        let name = r.files.attr(image, "href") ?? ""
+        while name.starts_with("./") { name = name[2..].clone() }
+        let .Some(kept) = r.pictures.get(name) else { continue }
+        if r.files.child(node, "object").is_some() || r.files.child(node, "object-ole").is_some() { r.has_objects = true }
+        let (width, height) = (INCH, INCH)
+        let sides = doc_files.wml.Sides {}
+        if kept.size is .Some(size) {
+            width = size.width.to_i64() * EMU_PER_PIXEL
+            height = size.height.to_i64() * EMU_PER_PIXEL
+            let clip: Option<str> = if look.get("clip") is .Some(raw) { .Some(raw.to_owned()) } else { .None }
+            let cut = crop(clip, width, height)
+            sides = doc_files.wml.Sides { top: cut.top, left: cut.left, bottom: cut.bottom, right: cut.right }
+        }
+        let shown = doc_files.wml.Picture { media: kept.media, crop: sides }
+        return .Some(Content { shown: .Picture(shown), width: said.width ?? width, height: said.height ?? height })
+    }
+    .None
+}
+
+/// Where a drawing goes, or none for one in the line of text.
+fn Reader.anchor(mut r: Reader, holder: Node, node: Node, area: Area) -> Option<doc_files.wml.Anchor> {
+    let look = r.styles.attributes(r.files, r.scope, .Graphic, r.files.attr(holder, "style-name"))
+    let kind = r.files.attr(holder, "anchor-type") ?? (look.get("anchor-type") ?? "").to_owned()
+    if kind == "as-char" { return .None }
+    let across = horizontal_place(look, area.x)
+    let down = vertical_place(look, area.y)
+    if kind == "page" {
+        across.from = "page"
+        // Word counts from the top of a paragraph and has no other place in it.
+        down = vertical_place_from(look, "page", area.y)
+    }
+    // The parts of a group keep their own place in it.
+    if holder != node {
+        across.position = .Offset(area.x)
+        down.position = .Offset(area.y)
+    }
+    let wrap = look.get("wrap") ?? "none"
+    .Some(doc_files.wml.Anchor {
+        horizontal: across, vertical: down,
+        wrap: match wrap {
+            "none" => "TopAndBottom"
+            "run-through" => "None"
+            _ => if look.is("wrap-contour", "true") { "Tight" } else { "Square" }
+        },
+        side: match wrap {
+            "left" => "left"
+            "right" => "right"
+            "biggest" | "dynamic" => "largest"
+            _ => "bothSides"
+        },
+        is_behind: wrap == "run-through" && look.is("run-through", "background"),
+        distance: doc_files.wml.Sides {
+            top: look.length("margin-top", "margin", 0), left: look.length("margin-left", "margin", 0),
+            bottom: look.length("margin-bottom", "margin", 0), right: look.length("margin-right", "margin", 0),
+        },
+        order: whole(r.files.attr(node, "z-index") ?? "", 4294967295) ?? 0,
+    })
+}
+
+/// The length that the first of two attributes says that is there.
+fn Attributes.length(a: Attributes, name: str, other: str, usual: i64) -> i64 {
+    if a.either(name, other) is .Some(raw) { doc_odt.emu(raw) ?? usual } else { usual }
+}
+
+fn horizontal_place(look: Attributes, x: i64) -> doc_files.wml.Place {
+    let from = match look.get("horizontal-rel") ?? "" {
+        "page" => "page"
+        "page-content" => "margin"
+        "page-start-margin" => "leftMargin"
+        "page-end-margin" => "rightMargin"
+        "char" => "character"
+        _ => "column"
+    }
+    let position: doc_files.wml.Position = match look.get("horizontal-pos") ?? "" {
+        "left" => .Align("left")
+        "center" => .Align("center")
+        "right" => .Align("right")
+        "inside" => .Align("inside")
+        "outside" => .Align("outside")
+        _ => .Offset(x)
+    }
+    doc_files.wml.Place { from, position }
+}
+
+fn vertical_place(look: Attributes, y: i64) -> doc_files.wml.Place {
+    let from = match look.get("vertical-rel") ?? "" {
+        "page" => "page"
+        "page-content" => "margin"
+        "line" | "text" | "baseline" => "line"
+        _ => "paragraph"
+    }
+    vertical_place_from(look, from, y)
+}
+
+fn vertical_place_from(look: Attributes, from: str, y: i64) -> doc_files.wml.Place {
+    let is_in_para = from == "paragraph"
+    let position: doc_files.wml.Position = match look.get("vertical-pos") ?? "" {
+        // Word counts from the top of a paragraph and has no other place in it.
+        "top" => if is_in_para { .Offset(0) } else { .Align("top") }
+        "middle" => if is_in_para { .Offset(y) } else { .Align("center") }
+        "bottom" => if is_in_para { .Offset(y) } else { .Align("bottom") }
+        _ => .Offset(y)
+    }
+    doc_files.wml.Place { from: from.clone(), position }
+}
+
+fn insets(look: Attributes) -> doc_files.wml.Sides {
+    doc_files.wml.Sides {
+        top: look.length("padding-top", "padding", 0), left: look.length("padding-left", "padding", 0),
+        bottom: look.length("padding-bottom", "padding", 0), right: look.length("padding-right", "padding", 0),
+    }
+}
+
+fn text_place(look: Attributes) -> str {
+    match look.either("textarea-vertical-align", "vertical-align") ?? "" {
+        "middle" => "ctr"
+        "bottom" => "b"
+        _ => "t"
+    }
+}
+
+fn Attributes.color(a: Attributes, name: str) -> Option<drawing.Color> { doc_odt.color(a.get(name)?) }
+
+fn fill(look: Attributes) -> Option<drawing.Color> {
+    match look.get("fill") ?? "" {
+        "none" => .None
+        "solid" => look.color("fill-color")
+        "gradient" => {
+            // The colors run into each other, and the first one stands for them.
+            let own = look.color("fill-color")
+            if own.is_some() { own } else { look.color("start-color") }
+        }
+        _ => look.color("background-color")
+    }
+}
+
+/// The look of a text box, which has a border like a paragraph.
+fn frame_look(look: Attributes) -> doc_files.wml.Shape {
+    let out = doc_files.wml.Shape { fill: fill(look), insets: insets(look), align: text_place(look) }
+    if look.either("border", "border-top") is .Some(raw) {
+        let line = border(raw)
+        let color = match line.color {
+            .Color(c) => c
+            .Auto => drawing.Color.rgb(0, 0, 0)
+        }
+        if line.style != "nil" { out.line = .Some(doc_files.wml.Outline { color, width: line.size.to_i64() * 12700 / 8 }) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Outside { Line, Area }
+
+fn shape_look(look: Attributes, outside: Outside) -> doc_files.wml.Shape {
+    let out = doc_files.wml.Shape { insets: insets(look), align: text_place(look) }
+    let stroke = look.get("stroke") ?? "solid"
+    if stroke != "none" {
+        let color = look.color("stroke-color") ?? drawing.Color.rgb(0, 0, 0)
+        out.line = .Some(doc_files.wml.Outline { color, width: std.num.max(look.length("stroke-width", "stroke-width", 0), THIN) })
+    }
+    if stroke == "dash" { out.dash = .Some("dash") }
+    if outside == .Area && !look.is("fill", "none") {
+        let own = fill(look)
+        out.fill = if own.is_some() { own } else { look.color("fill-color") }
+    }
+    out
+}

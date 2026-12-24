@@ -1,0 +1,289 @@
+/// What is in a paragraph: text, fields, notes, comments, and tracked changes.
+namespace doc_odt
+
+/// Spaces that one element can stand for.
+priv const MAX_SPACES: u64 = 1000
+
+fn Reader.write(mut r: Reader, text: str, here: u64) {
+    let look = r.look(here).to_owned()
+    r.story.text(text, look)
+    r.check_size()
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Text of the file. Line ends and spaces in it are one space, and none at the start.
+fn Reader.words(mut r: Reader, text: str, here: u64) {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if is_blank(text.byte(at)) {
+            if !r.is_after_space { out.push(" ") }
+            r.is_after_space = true
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < text.len() && !is_blank(text.byte(end)) { end += 1 }
+        out.push(text[at..end])
+        r.is_after_space = false
+        at = end
+    }
+    if !out.is_empty() { r.write(out, here) }
+}
+
+/// `para` is the paragraph around it, for deleted text that goes over several.
+fn Reader.inline(mut r: Reader, parent: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    r.check_nesting(nesting)
+    let at = r.files.trees[parent.file].first_child(parent.id)
+    while at is .Some(id) {
+        let node = Node { file: parent.file, id }
+        if !r.step(node) { return }
+        at = r.files.trees[parent.file].next(id)
+        if r.files.trees[parent.file].is_text(id) {
+            let text = r.files.trees[parent.file].plain(id)
+            r.words(text, here)
+        } else if r.files.trees[parent.file].is_element(id) {
+            r.element(node, here, para, nesting)
+        }
+    }
+}
+
+fn Reader.element(mut r: Reader, node: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    let kind = r.files.name(node).to_owned()
+    match kind {
+        "span" => {
+            let mark = r.marked()
+            let own = r.inside(here, r.files.attr(node, "style-name"))
+            r.inline(node, own, para, nesting + 1)
+            r.forget(mark)
+        }
+        "a" => r.link(node, here, para, nesting)
+        "s" => {
+            let count = whole(r.files.attr(node, "c") ?? "", std.u64.MAX) ?? 1
+            r.sign(std.text.repeat(" ", std.num.min(count, MAX_SPACES)), here)
+        }
+        "tab" => r.sign("\t", here)
+        "line-break" => r.sign("\n", here)
+        "note" => r.note(node, here, nesting)
+        "annotation" => r.comment(node, nesting)
+        "annotation-end" => {
+            if r.comment_ids.remove(r.files.attr(node, "name") ?? "") is .Some(id) {
+                r.story.end_comment(id)
+                r.story.comment_reference(id)
+            }
+        }
+        "bookmark-start" | "reference-mark-start" => r.begin_bookmark(node)
+        "bookmark-end" | "reference-mark-end" => r.end_bookmark(node)
+        "bookmark" | "reference-mark" => {
+            r.begin_bookmark(node)
+            r.end_bookmark(node)
+        }
+        "change" | "change-start" | "change-end" => r.mark_change(node, here, para, nesting)
+        "polygon" | "polyline" | "path" | "regular-polygon" => r.skipped += 1
+        "ruby-text" | "desc" | "title" | "script" | "soft-page-break" => {}
+        _ => {
+            if is_drawing(kind) {
+                r.drawing(node, here, nesting + 1)
+                r.is_after_space = false
+            } else if r.is_field(node, kind) {
+                let code = r.field_code(node, kind)
+                r.field(node, code, here, nesting)
+            } else {
+                r.inline(node, here, para, nesting + 1)
+            }
+        }
+    }
+}
+
+fn Reader.sign(mut r: Reader, text: str, here: u64) {
+    r.write(text, here)
+    r.is_after_space = false
+}
+
+fn Reader.is_field(r: Reader, node: Node, kind: str) -> bool {
+    match kind {
+        "page-number" | "page-count" | "sequence" | "bookmark-ref" | "reference-ref" => true
+        "date" | "time" => !r.files.attr_is(node, "fixed", "true")
+        _ => false
+    }
+}
+
+/// The code of a field, or none when only what it shows is known.
+fn Reader.field_code(r: Reader, node: Node, kind: str) -> Option<str> {
+    match kind {
+        "page-number" => {
+            let page = r.files.attr(node, "select-page") ?? ""
+            if page == "previous" || page == "next" { .None } else { .Some(" PAGE ") }
+        }
+        "page-count" => .Some(" NUMPAGES ")
+        "date" => .Some(" DATE ")
+        "time" => .Some(" TIME ")
+        "sequence" => .Some(" SEQ ${without_spaces(r.files.attr(node, "name") ?? "")} ")
+        _ => {
+            let name = r.files.attr(node, "ref-name")?
+            let code = if r.files.attr_is(node, "reference-format", "page") { "PAGEREF" } else { "REF" }
+            .Some(" $code ${bookmark_name(name)} \\h ")
+        }
+    }
+}
+
+/// Word's names for sequences have no spaces.
+fn without_spaces(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let char: std.text.Char = c
+        if std.text.is_whitespace(char) { out.push("_") } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Word takes at most 40 letters, digits, and underscores.
+fn bookmark_name(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        if count == 40 { break }
+        count += 1
+        let char: std.text.Char = c
+        if std.text.is_alphanumeric(char) { out.push(std.text.from_scalar(c)) } else { out.push("_") }
+    }
+    out
+}
+
+fn Reader.begin_field(mut r: Reader, code: str, here: u64) {
+    let look = r.look(here).to_owned()
+    r.story.begin_field(look)
+    r.story.text(code, look)
+    r.story.separate_field(look)
+}
+
+fn Reader.end_field(mut r: Reader, here: u64) {
+    let look = r.look(here).to_owned()
+    r.story.end_field(look)
+}
+
+/// A field with its code, or only what it shows when there is no code.
+fn Reader.field(mut r: Reader, node: Node, code: Option<str>, here: u64, nesting: u64) {
+    if code is .Some(text) { r.begin_field(text, here) }
+    r.inline(node, here, .None, nesting + 1)
+    if code.is_some() { r.end_field(here) }
+}
+
+fn link_code(address: str) -> Option<str> {
+    if address.is_empty() { return .None }
+    if address.starts_with("#") {
+        let end = address.find("|") catch { NotFound => address.len() }
+        return .Some(" HYPERLINK \\l \"${bookmark_name(address[1..end])}\" ")
+    }
+    // Quotes and backslashes would end the address.
+    .Some(" HYPERLINK \"${address.replace("\\", "%5C").replace("\"", "%22")}\" ")
+}
+
+fn Reader.link(mut r: Reader, node: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    let mark = r.marked()
+    let own = r.inside(here, r.files.attr(node, "style-name"))
+    let code = link_code(r.files.attr(node, "href") ?? "")
+    if code is .Some(text) { r.begin_field(text, here) }
+    r.inline(node, own, para, nesting + 1)
+    if code.is_some() { r.end_field(here) }
+    r.forget(mark)
+}
+
+fn Reader.note(mut r: Reader, node: Node, here: u64, nesting: u64) {
+    let .Some(body) = r.files.child(node, "note-body") else { return }
+    let kind: doc_files.wml.NoteKind = if r.files.attr_is(node, "note-class", "endnote") { .Endnote } else { .Footnote }
+    let label: Option<str> = .None
+    if r.files.child(node, "note-citation") is .Some(citation) { label = r.files.attr(citation, "label") }
+    let saved = r.begin_inner()
+    r.mark = .Some(kind)
+    r.blocks(body, nesting + 1)
+    r.mark = .None
+    let text = r.end_inner(move saved, nesting)
+    let id: u64 = 0
+    if kind == .Footnote {
+        r.footnotes.push(move text)
+        id = r.footnotes.len()
+    } else {
+        r.endnotes.push(move text)
+        id = r.endnotes.len()
+    }
+    let look = r.raised(here)
+    r.story.note_reference(kind, id, if label.is_some() { .Custom } else { .Number }, look)
+    if label is .Some(sign) { r.story.text(sign, look) }
+    r.is_after_space = false
+    r.check_size()
+}
+
+fn Reader.comment(mut r: Reader, node: Node, nesting: u64) {
+    let saved = r.begin_inner()
+    let at = r.files.first(node)
+    while at is .Some(part) {
+        if !r.step(part) { break }
+        at = r.files.next(part)
+        let kind = r.files.name(part).to_owned()
+        if kind == "p" { r.paragraph(part, .None, .No, nesting + 1) } else if kind == "list" { r.list(part, .None, nesting + 1) }
+    }
+    let text = r.end_inner(move saved, nesting)
+    let id = r.comments.len()
+    let initials = r.files.text_in(node, "creator-initials")
+    if initials.is_none() { initials = r.files.text_in(node, "sender-initials") }
+    r.comments.push(doc_files.wml.Comment { by: stamp_of(r.files, node), initials: initials ?? "", text })
+    let name = r.files.attr(node, "name") ?? ""
+    let has_end = r.found.comment_ends.contains(name) && r.files.attr(node, "name").is_some()
+    let is_open = r.comment_ids.contains(name)
+    if has_end { let _ = r.comment_ids.insert(name, id) }
+    if has_end && !is_open { r.story.begin_comment(id) } else { r.story.comment_reference(id) }
+    r.check_size()
+}
+
+/// Only the first bookmark with a name counts.
+fn Reader.begin_bookmark(mut r: Reader, node: Node) {
+    let name = r.files.attr(node, "name") ?? ""
+    let id = r.bookmarks.len()
+    if name.is_empty() || id >= MAX_NAMES || r.bookmarks.contains(name) { return }
+    r.story.begin_bookmark(id, bookmark_name(name))
+    let _ = r.bookmarks.insert(name, id)
+}
+
+fn Reader.end_bookmark(mut r: Reader, node: Node) {
+    if r.bookmarks.get_cloned(r.files.attr(node, "name") ?? "") is .Some(id) { r.story.end_bookmark(id) }
+    r.check_size()
+}
+
+/// Where a tracked change begins or ends, or where text was deleted.
+fn Reader.mark_change(mut r: Reader, node: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    let .Some(found) = r.found.regions.get_view(r.files.attr(node, "change-id") ?? "") else { return }
+    let stamp = found.stamp.clone()
+    let deleted = found.deleted
+    let kind = r.files.name(node).to_owned()
+    if deleted is .Some(text) {
+        if kind == "change" && r.change.deleted.is_none() {
+            r.change.deleted = .Some(stamp)
+            r.turn += 1
+            r.deleted_text(text, here, para, nesting)
+            r.change.deleted = .None
+            r.turn += 1
+        }
+        return
+    }
+    if kind == "change-start" { r.change.inserted = .Some(stamp) } else if kind == "change-end" { r.change.inserted = .None }
+    r.turn += 1
+}
+
+/// Writes the paragraphs that a change took out.
+fn Reader.deleted_text(mut r: Reader, taken: Node, here: u64, para: Option<view doc_files.wml.Para>, nesting: u64) {
+    let at = r.files.first(taken)
+    let is_open = false
+    let nothing = doc_files.wml.Para {}
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        if r.files.name(part) != "p" && r.files.name(part) != "h" { continue }
+        if is_open { r.end_para(para ?? nothing, here, .None) }
+        r.inline(part, here, para, nesting + 1)
+        is_open = true
+    }
+    // Between blocks, all of them were paragraphs of their own.
+    if is_open && para.is_none() { r.end_para(nothing, here, .None) }
+}

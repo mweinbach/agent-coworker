@@ -1,0 +1,121 @@
+/// Which part of the text is on pages of which style.
+namespace doc_odt
+
+/// Whether a part of the text starts on a new page.
+@derive(Copy, Eq)
+enum Start { Page, Continuous }
+
+/// The page setup of a part of the text.
+@derive(Copy)
+struct Setup {
+    master: u64 = 0,
+    start: Start = .Page,
+    page_number: Option<u64> = .None,
+    /// Its place in [[Plan.columns]], if it is in a section with columns.
+    columns: Option<u64> = .None,
+}
+
+/// Where the parts of the text with a page setup of their own begin and end.
+struct Plan {
+    /// The page setup that ends with a paragraph or table, by [[office_files.NodeId.index]].
+    ends: std.BTreeMap<u64, Setup> = std.BTreeMap.new()
+    starts: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// The columns of each section that has some.
+    columns: Vec<Columns> = []
+    /// That of the last part.
+    last: Setup = Setup {}
+    /// The paragraph or table before.
+    before: Option<u64> = .None
+}
+
+/// Goes on with a paragraph or table that is not inside of another table.
+fn Plan.add(mut p: Plan, block: u64, master: Option<u64>, page_number: Option<u64>, columns: Option<u64>) {
+    let .Some(before) = p.before else {
+        p.last = Setup { master: master ?? p.last.master, page_number, columns }
+        p.before = .Some(block)
+        return
+    }
+    if master.is_some() || p.last.columns != columns {
+        let _ = p.ends.insert(before, p.last)
+        let _ = p.starts.insert(block)
+        p.last = Setup {
+            master: master ?? p.last.master, start: if master.is_some() { .Page } else { .Continuous },
+            page_number: if master.is_some() { page_number } else { .None }, columns,
+        }
+    }
+    p.before = .Some(block)
+}
+
+/// Finds out where page setups begin and end in the text.
+fn Reader.make_plan(mut r: Reader, body: Option<Node>) {
+    r.plan = Plan {}
+    r.plan.last.master = r.masters.find("Standard")
+    if body is .Some(node) { r.plan_blocks(node, .None, 0) }
+}
+
+fn Reader.plan_blocks(mut r: Reader, parent: Node, columns: Option<u64>, nesting: u64) {
+    if nesting > MAX_NESTING { return }
+    let at = r.files.first(parent)
+    while at is .Some(node) {
+        if !r.step(node) { return }
+        at = r.files.next(node)
+        let kind = r.files.name(node).to_owned()
+        match kind {
+            "p" | "h" | "table" => r.plan_block(node, kind == "table", columns)
+            "section" => {
+                let own = columns
+                if r.styles.properties(r.files, .Body, .Section, r.files.attr(node, "style-name") ?? "") is .Some(properties) {
+                    let read = Columns.read(r.files, properties, ROOM)
+                    if read.count > 1 {
+                        own = .Some(r.plan.columns.len())
+                        r.plan.columns.push(read)
+                    }
+                }
+                r.plan_blocks(node, own, nesting + 1)
+            }
+            "tracked-changes" | "forms" => {}
+            // Text in a drawing is not on the page itself.
+            _ => if !is_drawing(kind) { r.plan_blocks(node, columns, nesting + 1) }
+        }
+    }
+}
+
+fn Reader.plan_block(mut r: Reader, node: Node, is_table: bool, columns: Option<u64>) {
+    let name = r.files.attr(node, "style-name")
+    let master: Option<str> = .None
+    let page_number: Option<u64> = .None
+    if is_table {
+        let chain = r.styles.chain_of(.Body, .Table, name)
+        master = r.styles.master(r.files, chain)
+    } else {
+        let mark = r.marked()
+        let at = r.para_look(name)
+        page_number = r.paras[at].page_number
+        if name.is_some() { master = r.paras[at].master.clone() }
+        r.forget(mark)
+    }
+    let place: Option<u64> = if master is .Some(m) { .Some(r.masters.find(m)) } else { .None }
+    r.plan.add(node.id.index(), place, page_number, columns)
+}
+
+/// The XML of a page setup.
+fn Reader.section(r: Reader, setup: Setup) -> str {
+    let page = r.masters.section(setup.master)
+    page.page_start = setup.page_number
+    if setup.start == .Continuous {
+        page.start = "continuous"
+        // The first page of the part is not a first page of the style.
+        page.has_title_page = false
+        let bands = std.mem.take(mut page.bands)
+        for band in bands { if band.pages != "first" { page.bands.push(band.clone()) } }
+    }
+    if setup.columns is .Some(at) {
+        r.plan.columns[at].apply(mut page)
+        let room = std.num.max(room_on(page), 1)
+        for column in mut page.uneven { column.width = column.width * room / ROOM }
+    }
+    page.xml()
+}
+
+/// The page setup that ends with this paragraph or table.
+fn Reader.section_at(r: Reader, node: Node) -> Option<str> { .Some(r.section(r.plan.ends.get_cloned(node.id.index())?)) }

@@ -1,0 +1,543 @@
+/// Goes through the text of a document.
+namespace doc_odt
+
+/// Elements inside of each other. Real files stay far below this.
+priv const MAX_NESTING: u64 = 60
+priv const MAX_USES: u64 = 50000
+priv const MAX_NAMES: u64 = 200000
+/// XML of all parts together.
+priv const MAX_XML: u64 = 2 * doc_files.MAX_BODY
+/// Formatting that is kept, for paragraphs and for text. More is worked out each time.
+priv const MAX_LOOKS: u64 = 8192
+/// Stands for a style that isn't there.
+priv const NO_STYLE: u64 = 4294967295
+
+/// The formatting of text at some place.
+struct Here {
+    /// All that counts for the text.
+    chars: doc_files.wml.Chars,
+    /// The character style in force, and the paragraph style, whose formatting the text has anyway: places in [[Styles.named]].
+    run: Option<u64>,
+    para: Option<u64>,
+    look: doc_files.wml.Look,
+    /// The same as part of the tracked changes that were in force at this turn.
+    changed: doc_files.wml.Look = doc_files.wml.Look.plain()
+    turn: u64 = 0
+}
+
+/// The formatting of paragraphs with some style.
+struct ParaLook {
+    para: doc_files.wml.Para,
+    /// Its place in [[Reader.heres]].
+    here: u64,
+    /// The indent with all styles, and what is said of it apart from the named one.
+    left: i64,
+    first: i64,
+    own_left: Option<i64>,
+    own_first: Option<i64>,
+    break_before: Option<Break>,
+    break_after: Option<Break>,
+    page_number: Option<u64>,
+    /// The page style that it starts a new page with.
+    master: Option<str>,
+}
+
+/// How many looks there were before one was made, to forget it again when there are too many.
+@derive(Copy)
+struct Mark { paras: u64, heres: u64 }
+
+/// The list around a paragraph.
+struct Around {
+    style: Option<str>,
+    /// A place in [[Styles.list_styles]].
+    list: Option<u64>,
+    /// The number that paragraphs use for the list. It changes where the numbers start again.
+    number: u64,
+    level: u64,
+}
+
+@derive(Copy, Eq)
+enum Numbered { Yes, No }
+
+/// A change that someone made while changes were tracked.
+struct Region {
+    stamp: doc_files.wml.Stamp,
+    /// The text that was deleted.
+    deleted: Option<Node>,
+}
+
+/// What is found in one pass over the text before it is read.
+struct Found {
+    /// The comments that say where they end.
+    comment_ends: std.BTreeSet<str>,
+    regions: std.BTreeMap<str, Region>,
+    is_tracking: bool = false
+}
+
+/// What the text around a note or a text box needs again after it.
+struct Saved {
+    story: doc_files.wml.Story,
+    depth: u64,
+    change: doc_files.wml.Change,
+    waiting: Vec<Node>,
+    is_after_space: bool,
+    room: Option<i64>,
+    size: u64,
+}
+
+struct Reader {
+    files: Files,
+    styles: Styles,
+    pictures: Pictures,
+    masters: Masters,
+    plan: Plan,
+    found: Found,
+    scope: Scope = .Body
+    story: doc_files.wml.Story
+    /// The number of tables around the text.
+    depth: u64 = 0
+    next_id: u64 = 1000
+    written: u64 = 0
+    is_full: bool = false
+    /// Whether the last thing in the paragraph was a space. Several of them count as one.
+    is_after_space: bool = true
+    /// Drawings that belong to the page, for the next paragraph.
+    waiting: Vec<Node> = []
+    /// Whether the next paragraph starts with the number of the note that it is in.
+    mark: Option<doc_files.wml.NoteKind> = .None
+    /// Whether the next paragraph starts a page, because the table that it begins does.
+    breaks_page: bool = false
+    ends_with_text: bool = false
+    /// The width of the cell around the text.
+    room: Option<i64> = .None
+
+    paras: Vec<ParaLook> = []
+    known_paras: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    heres: Vec<Here> = []
+    /// By the place of the look around it and the character style.
+    known_heres: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+
+    uses: Vec<doc_files.wml.ListUse> = []
+    /// The lists that were used so far, and the ones with an id of their own.
+    used_lists: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    list_ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    outline: Option<u64> = .None
+
+    footnotes: Vec<doc_files.wml.Finished> = []
+    endnotes: Vec<doc_files.wml.Finished> = []
+    comments: Vec<doc_files.wml.Comment> = []
+    comment_ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    bookmarks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    change: doc_files.wml.Change = doc_files.wml.Change {}
+    /// Goes up with each other `change`.
+    turn: u64 = 0
+    skipped: u64 = 0
+    has_objects: bool = false
+}
+
+fn stamp_of(f: Files, node: Node) -> doc_files.wml.Stamp {
+    let day = f.text_in(node, "date")
+    doc_files.wml.Stamp { author: f.text_in(node, "creator") ?? "", date: if day is .Some(d) { date(d) } else { .None } }
+}
+
+/// Counts an element or a text, and says whether to go on.
+fn Reader.step(mut r: Reader, node: Node) -> bool {
+    r.styles.work.add(1 + r.files.weight(node))
+    if r.styles.work.is_over() { r.is_full = true }
+    !r.is_full
+}
+
+fn Reader.check_nesting(mut r: Reader, nesting: u64) { if nesting > MAX_NESTING { r.is_full = true } }
+
+fn Reader.check_size(mut r: Reader) {
+    let size = r.story.size()
+    if size > doc_files.MAX_BODY || r.written + size > MAX_XML || r.styles.work.is_over() { r.is_full = true }
+}
+
+/// The headers and footers of all page styles.
+fn Reader.bands(mut r: Reader) -> Vec<doc_files.wml.Band> {
+    let out: Vec<doc_files.wml.Band> = []
+    r.scope = .Bands
+    for kind in KINDS {
+        let before = out.len()
+        for at in 0..r.masters.all.len() {
+            for variant in 0..VARIANTS.len {
+                let .Some(node) = r.masters.all[at].bands(kind).nodes[variant] else { continue }
+                let saved = r.begin_inner()
+                r.blocks(node, 0)
+                let text = r.end_inner(move saved, 0)
+                if kind == .Header { r.masters.all[at].headers.places[variant] = .Some(out.len()) } else { r.masters.all[at].footers.places[variant] = .Some(out.len()) }
+                out.push(doc_files.wml.Band { kind, text })
+            }
+        }
+        // Pages without one say so, since they would have that of the pages before.
+        if out.len() > before {
+            if kind == .Header { r.masters.empty_header = .Some(out.len()) } else { r.masters.empty_footer = .Some(out.len()) }
+            out.push(doc_files.wml.Band { kind, text: doc_files.wml.Story.new(r.next_id).finish() })
+        }
+    }
+    r.scope = .Body
+    out
+}
+
+fn Reader.body(mut r: Reader, body: Option<Node>) -> doc_files.wml.Finished {
+    let saved = r.begin_inner()
+    if body is .Some(node) { r.blocks(node, 0) }
+    r.end_inner(move saved, 0)
+}
+
+/// Begins text that stands on its own, such as a note.
+fn Reader.begin_inner(mut r: Reader) -> Saved {
+    r.next_id = std.num.max(r.next_id, r.story.next_id())
+    let story = std.mem.replace(mut r.story, doc_files.wml.Story.new(r.next_id))
+    // What is around it is not written yet, but counts for the limit.
+    let size = story.size()
+    r.written += size
+    r.turn += 1
+    Saved {
+        story, depth: std.mem.replace(mut r.depth, 0), change: std.mem.replace(mut r.change, doc_files.wml.Change {}),
+        waiting: std.mem.take(mut r.waiting), is_after_space: std.mem.replace(mut r.is_after_space, true), room: r.room.take(), size,
+    }
+}
+
+/// Goes back to the text around it, and gives what was inside.
+fn Reader.end_inner(mut r: Reader, move saved: Saved, nesting: u64) -> doc_files.wml.Finished {
+    // Drawings that no paragraph comes after.
+    if !r.waiting.is_empty() && !r.is_full { r.empty_para(.None, nesting) }
+    r.written -= saved.size
+    let out = std.mem.replace(mut r.story, std.mem.replace(mut saved.story, doc_files.wml.Story.new(0))).finish()
+    r.depth = saved.depth
+    r.change = std.mem.replace(mut saved.change, doc_files.wml.Change {})
+    r.turn += 1
+    r.waiting = std.mem.take(mut saved.waiting)
+    r.is_after_space = saved.is_after_space
+    r.room = saved.room
+    r.next_id = std.num.max(r.next_id, out.next_id)
+    r.written += out.xml.len()
+    out
+}
+
+// --- Formatting ------------------------------------------------------------------------
+
+fn Reader.marked(r: Reader) -> Mark { Mark { paras: r.paras.len(), heres: r.heres.len() } }
+
+/// Forgets the looks that were made since, unless they are among those that are kept.
+fn Reader.forget(mut r: Reader, mark: Mark) {
+    if mark.paras >= MAX_LOOKS { r.paras.truncate(mark.paras) }
+    if mark.heres >= MAX_LOOKS { r.heres.truncate(mark.heres) }
+}
+
+/// The look of paragraphs with this style, as a place in `paras`.
+fn Reader.para_look(mut r: Reader, name: Option<str>) -> u64 {
+    let def = r.styles.find(r.scope, .Paragraph, name ?? "Standard") ?? NO_STYLE
+    if r.known_paras.get_cloned(def) is .Some(at) { return at }
+    let chain = if def == NO_STYLE { Chain {} } else { r.styles.chain(def) }
+    let props = r.styles.whole(r.files, chain, .Paragraph)
+    let named = r.styles.named_in(chain)
+    if named.is_none() {
+        if r.styles.find(.Common, .Paragraph, "Standard") is .Some(standard) { named = r.styles.defs[standard].named_at }
+    }
+    let own = Chain {}
+    for at in chain.defs {
+        if r.styles.defs[at].named_at.is_some() { break }
+        own.defs.push(at)
+    }
+    let said = r.styles.stack(r.files, own, Props {})
+    let under = if named is .Some(n) { r.styles.named[n].para.clone() } else { doc_files.wml.Para {} }
+    let para = props.whole_para(r.styles.tabs_from).beyond(under)
+    para.style = r.styles.id_of(named)
+    let look = ParaLook {
+        para, here: r.heres.len(), left: props.para.left ?? 0, first: props.para.first ?? 0, own_left: said.para.left,
+        own_first: said.para.first, break_before: props.break_before, break_after: props.break_after, page_number: props.page_number,
+        master: r.styles.master(r.files, chain),
+    }
+    if r.paras.len() < MAX_LOOKS && r.heres.len() < MAX_LOOKS { let _ = r.known_paras.insert(def, r.paras.len()) }
+    r.add_here(props.chars.clone(), .None, named)
+    r.paras.push(look)
+    r.paras.len() - 1
+}
+
+/// What the text says beyond its styles.
+fn Styles.beyond(s: Styles, chars: doc_files.wml.Chars, run: Option<u64>, para: Option<u64>) -> doc_files.wml.Chars {
+    let style: view doc_files.wml.Chars = if para is .Some(p) { s.named[p].chars } else { s.chars }
+    let over: Option<view doc_files.wml.Chars> = if run is .Some(at) { .Some(s.named[at].chars) } else { .None }
+    let out = chars.beyond(style, over)
+    out.style = s.id_of(run)
+    out
+}
+
+fn Reader.add_here(mut r: Reader, move chars: doc_files.wml.Chars, run: Option<u64>, para: Option<u64>) {
+    let look = doc_files.wml.Look.new(r.styles.beyond(chars, run, para), doc_files.wml.Change {})
+    r.heres.push(Here { chars, run, para, look })
+}
+
+/// The look of text that stands in no paragraph.
+fn Reader.outside(mut r: Reader) -> u64 {
+    let at = r.para_look(.None)
+    r.paras[at].here
+}
+
+/// The look of text with a character style in other text.
+fn Reader.inside(mut r: Reader, around: u64, name: Option<str>) -> u64 {
+    let .Some(style) = name else { return around }
+    let .Some(def) = r.styles.find(r.scope, .Text, style) else { return around }
+    let key = around * 4294967296 + def
+    if r.known_heres.get_cloned(key) is .Some(at) { return at }
+    let chain = r.styles.chain(def)
+    let props = r.styles.whole(r.files, chain, .Text)
+    props.fill_from(Props { chars: r.heres[around].chars.clone() })
+    let named = r.styles.named_in(chain)
+    if r.heres.len() < MAX_LOOKS { let _ = r.known_heres.insert(key, r.heres.len()) }
+    r.add_here(props.chars.clone(), if named.is_some() { named } else { r.heres[around].run }, r.heres[around].para)
+    r.heres.len() - 1
+}
+
+fn Reader.is_changing(r: Reader) -> bool { r.change.inserted.is_some() || r.change.deleted.is_some() }
+
+/// The look for text at this place, with the changes that are in force.
+fn Reader.look(mut r: Reader, here: u64) -> view doc_files.wml.Look {
+    if !r.is_changing() { return r.heres[here].look }
+    if r.heres[here].turn != r.turn {
+        let chars = r.styles.beyond(r.heres[here].chars, r.heres[here].run, r.heres[here].para)
+        r.heres[here].changed = doc_files.wml.Look.new(chars, r.change.clone())
+        r.heres[here].turn = r.turn
+    }
+    r.heres[here].changed
+}
+
+/// The look of a note's number.
+fn Reader.raised(r: Reader, here: u64) -> doc_files.wml.Look {
+    let chars = r.heres[here].chars.clone()
+    chars.vertical = .Some("superscript")
+    doc_files.wml.Look.new(r.styles.beyond(chars, .None, r.heres[here].para), r.change.clone())
+}
+
+// --- Paragraphs ------------------------------------------------------------------------
+
+/// Whether an element is something that is drawn.
+fn is_drawing(kind: str) -> bool {
+    match kind {
+        "frame" | "custom-shape" | "rect" | "ellipse" | "circle" | "line" | "g" | "connector" => true
+        _ => false
+    }
+}
+
+fn is_change(kind: str) -> bool { kind == "change" || kind == "change-start" || kind == "change-end" }
+
+fn Reader.blocks(mut r: Reader, parent: Node, nesting: u64) {
+    r.check_nesting(nesting)
+    let at = r.files.first(parent)
+    while at is .Some(node) {
+        if !r.step(node) { return }
+        at = r.files.next(node)
+        let kind = r.files.name(node).to_owned()
+        match kind {
+            "p" | "h" => r.paragraph(node, .None, .No, nesting)
+            "list" => r.list(node, .None, nesting)
+            "table" => r.table(node, nesting)
+            "tracked-changes" | "forms" | "sequence-decls" | "variable-decls" | "user-field-decls" | "dde-connection-decls" | "scripts" | "table-of-content-source" | "soft-page-break" => {}
+            _ => if is_drawing(kind) { r.waiting.push(node) } else if is_change(kind) { r.change_outside(node, nesting) } else { r.blocks(node, nesting + 1) }
+        }
+    }
+}
+
+/// A mark of a change between paragraphs.
+fn Reader.change_outside(mut r: Reader, node: Node, nesting: u64) {
+    let mark = r.marked()
+    let here = r.outside()
+    r.mark_change(node, here, .None, nesting)
+    r.forget(mark)
+}
+
+/// The level of a heading, from 0.
+fn Reader.heading_level(r: Reader, node: Node) -> i64 { std.num.clamp(whole(r.files.attr(node, "outline-level") ?? "", 255) ?? 1, 1, 9).to_i64() - 1 }
+
+fn Reader.paragraph(mut r: Reader, node: Node, list: Option<view Around>, numbered: Numbered, nesting: u64) {
+    let mark = r.marked()
+    let at = r.para_look(r.files.attr(node, "style-name"))
+    let here = r.paras[at].here
+    let para = r.paras[at].para.clone()
+    let is_heading = r.files.name(node) == "h"
+    if is_heading { para.outline = .Some(r.heading_level(node)) }
+    if list is .Some(around) {
+        r.apply_list(mut para, at, around, numbered)
+    } else if is_heading && !r.files.attr_is(node, "is-list-header", "true") {
+        if r.outline_list(r.heading_level(node).to_u64()) is .Some(around) { r.apply_list(mut para, at, around, .Yes) }
+    }
+    if r.begins_page(node) {
+        if r.paras[at].break_before == .Some(.Page) { para.page_break_before = .Some(true) }
+        if r.paras[at].break_before == .Some(.Column) { r.write("\u{b}", here) }
+    }
+    if std.mem.replace(mut r.breaks_page, false) { para.page_break_before = .Some(true) }
+
+    r.is_after_space = true
+    if r.mark.take() is .Some(kind) {
+        let look = r.raised(here)
+        r.story.note_mark(kind, look)
+        r.write(" ", here)
+    }
+    r.draw_waiting(here, nesting + 1)
+    r.inline(node, here, .Some(para), nesting + 1)
+    if r.paras[at].break_after == .Some(.Page) { r.write("\u{c}", here) }
+    let section: Option<str> = if r.depth == 0 { r.section_at(node) } else { .None }
+    r.end_para(para, here, section)
+    r.ends_with_text = true
+    r.forget(mark)
+}
+
+fn Reader.draw_waiting(mut r: Reader, here: u64, nesting: u64) {
+    if r.waiting.is_empty() { return }
+    for drawing in std.mem.take(mut r.waiting) { r.drawing(drawing, here, nesting) }
+}
+
+fn Reader.end_para(mut r: Reader, para: doc_files.wml.Para, here: u64, section: Option<str>) {
+    let look = r.look(here).to_owned()
+    r.story.end_para(r.depth, para, look, section)
+    r.check_size()
+}
+
+/// Whether a page break in front of it has to be said. A new section has one anyway.
+fn Reader.begins_page(r: Reader, node: Node) -> bool { !r.plan.starts.contains(node.id.index()) }
+
+/// A paragraph without text, such as one that has to be after a table.
+fn Reader.empty_para(mut r: Reader, section: Option<str>, nesting: u64) {
+    if !r.waiting.is_empty() {
+        let mark = r.marked()
+        let here = r.outside()
+        r.draw_waiting(here, nesting + 1)
+        r.forget(mark)
+    }
+    r.story.end_para(r.depth, doc_files.wml.Para {}, doc_files.wml.Look.plain(), section)
+    r.ends_with_text = true
+    r.check_size()
+}
+
+/// Ends the section that a table is the last part of.
+fn Reader.end_table(mut r: Reader, node: Node, nesting: u64) {
+    if r.depth > 0 { return }
+    let section = r.section_at(node)
+    if section.is_some() { r.empty_para(section, nesting) }
+}
+
+// --- Lists -----------------------------------------------------------------------------
+
+/// Another use of a list, by its number.
+fn Reader.add_use(mut r: Reader, list: u64, move changes: Vec<doc_files.wml.LevelChange>) -> u64 {
+    if r.uses.len() < MAX_USES { r.uses.push(doc_files.wml.ListUse { list, changes }) }
+    r.uses.len()
+}
+
+/// The number for a list that begins here.
+fn Reader.begin_list(mut r: Reader, node: Node, list: u64) -> u64 {
+    let index = r.styles.list_styles[list].index
+    let before = r.used_lists.get_cloned(index)
+    let goes_on: Option<u64> = .None
+    if r.files.attr(node, "continue-list") is .Some(id) {
+        goes_on = r.list_ids.get_cloned(id)
+    } else if r.files.attr_is(node, "continue-numbering", "true") {
+        goes_on = before
+    }
+    if goes_on is .Some(number) { return number }
+    let starts_again = before.is_some() && r.uses.len() < MAX_USES
+    let changes: Vec<doc_files.wml.LevelChange> = Vec.with_capacity(if starts_again { LEVELS } else { 0 })
+    // Lists of one style would count on otherwise.
+    if starts_again {
+        for level in 0..LEVELS { changes.push(doc_files.wml.LevelChange { level, start: .Some(r.styles.lists[index].levels[level].start) }) }
+    }
+    r.add_use(index, move changes)
+}
+
+/// The list that an element begins or goes on with.
+fn Reader.around(mut r: Reader, node: Node, outer: Option<view Around>) -> Around {
+    let name = r.files.attr(node, "style-name")
+    let level: u64 = 0
+    if outer is .Some(o) {
+        level = std.num.min(o.level + 1, LEVELS - 1)
+        if name.is_none() || name == o.style { return Around { style: o.style.clone(), list: o.list, number: o.number, level } }
+    }
+    let list: Option<u64> = if name is .Some(n) { r.styles.list_style(r.scope, n) } else { .None }
+    let number = if list is .Some(l) { r.begin_list(node, l) } else { 0 }
+    Around { style: name, list, number, level }
+}
+
+fn Reader.list(mut r: Reader, node: Node, outer: Option<view Around>, nesting: u64) {
+    r.check_nesting(nesting)
+    if r.is_full { return }
+    let here = r.around(node, outer)
+    if here.list is .Some(list) {
+        let _ = r.used_lists.insert(r.styles.list_styles[list].index, here.number)
+        if r.files.attr(node, "id") is .Some(id) { let _ = r.list_ids.insert(id, here.number) }
+    }
+    let at = r.files.first(node)
+    while at is .Some(item) {
+        if !r.step(item) { return }
+        at = r.files.next(item)
+        let start = signed(r.files.attr(item, "start-value") ?? "")
+        if start is .Some(value) {
+            if here.list is .Some(list) {
+                let index = r.styles.list_styles[list].index
+                here.number = r.add_use(index, [doc_files.wml.LevelChange { level: here.level, start: .Some(std.num.clamp(value, 0, 32767)) }])
+                let _ = r.used_lists.insert(index, here.number)
+            }
+        }
+        r.list_item(item, here, nesting)
+    }
+}
+
+fn Reader.list_item(mut r: Reader, item: Node, here: Around, nesting: u64) {
+    let numbered: Numbered = if r.files.name(item) == "list-header" { .No } else { .Yes }
+    let at = r.files.first(item)
+    while at is .Some(part) {
+        if !r.step(part) { return }
+        at = r.files.next(part)
+        let kind = r.files.name(part).to_owned()
+        match kind {
+            "p" | "h" => {
+                r.paragraph(part, .Some(here), numbered, nesting)
+                numbered = .No
+            }
+            "list" => r.list(part, .Some(here), nesting + 1)
+            "table" => r.table(part, nesting)
+            _ => if is_change(kind) { r.change_outside(part, nesting) }
+        }
+    }
+}
+
+/// Gives a paragraph its number and the indent that comes with it.
+fn Reader.apply_list(r: Reader, mut para: doc_files.wml.Para, look: u64, around: view Around, numbered: Numbered) {
+    let .Some(list) = around.list else { return }
+    let has_number = numbered == .Yes
+    let style: view ListStyle = r.styles.list_styles[list]
+    let indent = style.indents[around.level]
+    let own: view ParaLook = r.paras[look]
+    if has_number && r.styles.lists[style.index].levels[around.level].format != "none" {
+        para.list = .Some(doc_files.wml.ListPlace { list: around.number, level: around.level })
+    }
+    if r.styles.tabs_from == .Margin && own.own_left.is_some() {
+        // The number stands at the first tab, and both are part of the paragraph's own indent.
+        if has_number && !para.tabs.is_empty() {
+            para.first = .Some(para.tabs[0].position - own.left)
+            para.left = .Some(own.left)
+            para.tabs = para.tabs.slice(1, para.tabs.len())
+        }
+    } else if style.adds_up {
+        if own.left != 0 || own.first != 0 || !has_number {
+            para.left = .Some(indent.left + own.left)
+            para.first = .Some(if has_number { indent.first + own.first } else { own.first })
+        }
+    } else if own.own_left.is_none() && !has_number {
+        para.left = .Some(indent.left)
+        para.first = .Some(own.own_first ?? 0)
+    } else if own.own_left.is_some() || own.own_first.is_some() {
+        para.left = .Some(own.own_left ?? indent.left)
+        para.first = .Some(own.own_first ?? indent.first)
+    }
+}
+
+/// The use of the list that numbers headings.
+fn Reader.outline_list(mut r: Reader, level: u64) -> Option<Around> {
+    let list = r.styles.outline?
+    let number = r.outline ?? r.add_use(r.styles.list_styles[list].index, [])
+    r.outline = .Some(number)
+    .Some(Around { style: .None, list: .Some(list), number, level })
+}

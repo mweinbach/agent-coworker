@@ -1,0 +1,294 @@
+/// What documents become. The files are those of Rust's tests, in `crates/cowork-office/tests/fixtures/interop/doc_odt/`.
+namespace doc_odt
+
+const QUOTED: str = "A quoted paragraph with a border at the left, shading, wide line spacing, and enough words in it to need a second line on the page."
+
+/// A document of the fixtures, with a picture in it.
+fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    for s in samples() { if s.name == name { return zipped(s.parts, picture()) } }
+    []
+}
+
+fn read_sample(name: str) -> Converted needs { std.sys.Fs } fails { doc_files.Error } { read(sample(name))? }
+
+/// The text of a document made from a text with styles of its own.
+fn body_of(styles: str, body: str) -> str fails { doc_files.Error } { read(zipped(parts_of(styles, body, ""), []))?.parts.body.xml.clone() }
+
+/// The words, with a line for each paragraph.
+fn words(xml: str) -> str {
+    let out = ""
+    for paragraph in xml.split("</w:p>") {
+        let texts = paragraph.split("<w:t xml:space=\"preserve\">")
+        for i in 1..texts.len() { out.push(texts[i].split("</w:t>")[0]) }
+        out.push("\n")
+    }
+    std.text.trim_end(out)
+}
+
+fn last_place(text: str, wanted: str) -> u64 {
+    let out: u64 = 0
+    let from: u64 = 0
+    while true {
+        let at = text.find_from(wanted, from) catch { NotFound => return out }
+        out = at
+        from = at + 1
+    }
+    out
+}
+
+/// The part before some text, from the last place where something opens.
+fn around(xml: str, text: str, open: str) -> str {
+    let at = xml.find(">$text<") catch { NotFound => return "$text is missing" }
+    let start = last_place(xml[..at], open)
+    xml[start..at].clone()
+}
+
+/// The part from the first place of something on.
+fn from_first(xml: str, wanted: str) -> str {
+    let at = xml.find(wanted) catch { NotFound => return "$wanted is missing" }
+    xml[at..].clone()
+}
+
+/// Which of these are missing in a text, or nothing.
+fn missing(xml: str, wanted: Vec<str>) -> str {
+    let out = ""
+    for part in wanted { if !xml.contains(part) { out.push("$part is missing in\n$xml\n") } }
+    out
+}
+
+fn count_in(xml: str, wanted: str) -> u64 { xml.split(wanted).len() - 1 }
+
+test "text has the formatting of its styles and its own" {
+    provide { std.sys.Host } {
+        let all = read_sample("whole")?.parts
+        let xml = all.body.xml.clone()
+        let small = around(xml, "small", "<w:r>")
+        assert missing(small, ["<w:color w:val=\"C00000\"/>", "<w:sz w:val=\"11\"/>"]) == ""
+        // The inner style turns bold off.
+        assert !small.contains("<w:b")
+        assert missing(around(xml, "bold ", "<w:r>"), ["<w:b/>"]) == ""
+        assert around(xml, "styled", "<w:r>").ends_with("<w:rPr><w:rStyle w:val=\"Emphasis\"/></w:rPr><w:t xml:space=\"preserve\"")
+        assert missing(around(xml, "marked", "<w:r>"), ["<w:u w:val=\"wave\"/>", "w:fill=\"FFFF00\"", "w:val=\"superscript\""]) == ""
+        assert missing(around(xml, "secret", "<w:r>"), ["<w:vanish/>"]) == ""
+        assert missing(around(xml, QUOTED, "<w:p>"), [
+            "<w:left w:val=\"single\" w:sz=\"12\" w:space=\"4\" w:color=\"C00000\"/>",
+            "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"DDEBF7\"/>",
+            "<w:spacing w:before=\"120\" w:line=\"360\" w:lineRule=\"auto\"/>",
+            "<w:ind w:left=\"720\" w:right=\"720\"/>",
+            "<w:jc w:val=\"both\"/>",
+        ]) == ""
+        assert all.properties.title == "Yearly plan"
+        let found: u64 = 0
+        for style in all.styles {
+            if style.name != "heading 1" { continue }
+            found += 1
+            // 150% of 11 points.
+            assert missing(style.chars.xml(), ["<w:b/>", "w:ascii=\"Arial\"", "<w:sz w:val=\"33\"/>"]) == ""
+            assert style.para.outline == .Some(0)
+        }
+        assert found == 1
+    }
+}
+
+test "spaces count as the format says" {
+    let xml = body_of("", "<text:p>\n  One  <text:span> two</text:span>\n<text:s text:c=\"3\"/> three<text:tab/> <text:line-break/>four</text:p>")?
+    assert missing(xml, ["One two ", "    three", "<w:tab/>", "<w:br/>"]) == ""
+    assert words(xml) == "One two     three four"
+}
+
+test "notes, comments, bookmarks and changes come along" {
+    provide { std.sys.Host } {
+        let all = read_sample("whole")?.parts
+        let xml = all.body.xml.clone()
+        assert words(all.footnotes[0].xml) == " A first note."
+        assert words(all.endnotes[0].xml) == " An end note."
+        assert all.footnote_format == .Some("decimal")
+        assert all.endnote_format == .Some("lowerRoman")
+        assert all.comments[0].by == doc_files.wml.Stamp { author: "Ada Lane", date: .Some("2024-03-05T10:30:00Z") }
+        assert all.comments[0].initials == "AL"
+        assert words(all.comments[0].text.xml) == "Is this right?"
+        assert missing(xml, [
+            "<w:footnoteReference w:id=\"1\"/>", "<w:endnoteReference w:id=\"1\"/>", "w:name=\"the_plan\"/>", " REF the_plan \\h ",
+            " HYPERLINK \"https://example.com/a\" ", "<w:commentRangeStart w:id=\"0\"/>",
+        ]) == ""
+        assert missing(around(xml, "Added.", "<w:ins"), ["w:author=\"Ada Lane\" w:date=\"2024-03-05T10:30:00Z\""]) == ""
+        assert missing(from_first(xml, "<w:delText"), ["Removed.</w:delText>"]) == ""
+        assert all.is_tracking
+    }
+}
+
+test "text deleted over two paragraphs stays in two" {
+    let changes = "<text:tracked-changes><text:changed-region text:id=\"a\"><text:deletion><office:change-info><dc:creator>Ada</dc:creator></office:change-info><text:p>end one</text:p><text:p>start two</text:p></text:deletion></text:changed-region></text:tracked-changes>"
+    let xml = body_of("", "$changes<text:p>Kept <text:change text:change-id=\"a\"/>rest</text:p>")?
+    assert count_in(xml, "</w:p>") == 2
+    assert count_in(xml, "<w:delText") == 2
+    assert xml.split("</w:p>")[0].contains("end one")
+}
+
+/// The number that `numId` has in the paragraph with a text, or 0.
+fn list_of(xml: str, text: str) -> u64 {
+    let pieces = around(xml, text, "<w:p>").split("<w:numId w:val=\"")
+    if pieces.len() < 2 { return 0 }
+    std.num.parse_u64(pieces[1].split("\"")[0]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+/// Where the list of a paragraph starts again, or 0.
+fn start_of(all: doc_files.wml.Parts, text: str) -> i64 {
+    let at = list_of(all.body.xml, text)
+    if at == 0 || all.list_uses[at - 1].changes.is_empty() { return 0 }
+    all.list_uses[at - 1].changes[0].start ?? 0
+}
+
+test "lists keep their numbers" {
+    provide { std.sys.Host } {
+        let all = read_sample("whole")?.parts
+        let xml = all.body.xml.clone()
+        assert list_of(xml, "First") > 0
+        assert list_of(xml, "First") == list_of(xml, "Second")
+        // The list goes on.
+        assert list_of(xml, "First") == list_of(xml, "Third")
+        // An item has one number.
+        assert list_of(xml, "More of the first") == 0
+        assert missing(around(xml, "More of the first", "<w:p>"), ["<w:ind w:left=\"720\" w:firstLine=\"0\"/>"]) == ""
+        assert missing(around(xml, "Inner", "<w:p>"), ["<w:ilvl w:val=\"1\"/>"]) == ""
+        assert start_of(all, "Ninth") == 9
+        assert start_of(all, "First again") == 1
+        assert start_of(all, "First") == 0
+    }
+}
+
+test "a heading has the number of the outline" {
+    provide { std.sys.Host } {
+        let xml = read_sample("outline")?.parts.body.xml.clone()
+        assert !around(xml, "Plain", "<w:p>").contains("numPr")
+        assert missing(around(xml, "Counted", "<w:p>"), ["<w:ilvl w:val=\"1\"/>", "<w:outlineLvl w:val=\"1\"/>"]) == ""
+        assert !around(xml, "Without", "<w:p>").contains("numPr")
+    }
+}
+
+test "tables keep merged cells, borders and tables inside" {
+    provide { std.sys.Host } {
+        let table = from_first(read_sample("whole")?.parts.body.xml, "<w:tbl>")
+        assert missing(around(table, "Rooms", "<w:tc>"), [
+            "<w:tcW w:w=\"5760\" w:type=\"dxa\"/><w:gridSpan w:val=\"2\"/>", "w:fill=\"DDEBF7\"", "<w:vAlign w:val=\"center\"/>",
+            "<w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"000000\"/>",
+        ]) == ""
+        assert missing(around(table, "City", "<w:tr>"), ["<w:tblHeader/>"]) == ""
+        assert missing(around(table, "Tall", "<w:tc>"), ["<w:vMerge w:val=\"restart\"/>"]) == ""
+        assert count_in(table, "<w:vMerge/>") == 1
+        // The inner table is as wide as its cell, not as wide as it says.
+        assert missing(around(table, "in1", "<w:tc>"), ["<w:tcW w:w=\"1382\" w:type=\"dxa\"/>"]) == ""
+    }
+}
+
+test "rows without their covered cells still line up" {
+    let xml = body_of("", "<table:table><table:table-column table:number-columns-repeated=\"3\"/><table:table-row><table:table-cell table:number-rows-spanned=\"2\" table:number-columns-spanned=\"2\"><text:p>Big</text:p></table:table-cell><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>")?
+    // No row needs the line between the first two columns.
+    assert count_in(xml, "<w:tcW w:w=\"6000\" w:type=\"dxa\"/>") == 2
+    assert count_in(xml, "<w:tcW w:w=\"3000\" w:type=\"dxa\"/>") == 2
+    assert words(from_first(xml, "<w:vMerge/>")) == "\nb"
+}
+
+test "pages have their size and headers" {
+    provide { std.sys.Host } {
+        let all = read_sample("whole")?.parts
+        let bands: Vec<str> = []
+        for band in all.bands { bands.push(words(band.text.xml)) }
+        assert bands == ["All pages, page 1", "First page header", ""]
+        assert missing(all.bands[0].text.xml, [" PAGE ", "<w:jc w:val=\"right\"/>"]) == ""
+        let sections = all.body.xml.split("<w:sectPr>")
+        assert sections.len() == 4
+        assert missing(sections[1], ["<w:pgSz w:w=\"11906\" w:h=\"16838\"/>", "<w:titlePg/>"]) == ""
+        assert missing(sections[2], ["w:val=\"continuous\"", "<w:cols w:num=\"2\" w:sep=\"1\" w:space=\"432\"/>"]) == ""
+        assert !sections[3].starts_with("<w:cols")
+        assert missing(around(all.body.xml, "On the second page.", "<w:p>"), ["<w:pageBreakBefore/>"]) == ""
+        assert missing(all.section, ["w:orient=\"landscape\"", "<w:pgNumType w:fmt=\"lowerRoman\" w:start=\"7\"/>"]) == ""
+    }
+}
+
+test "drawings keep their place, and nothing is fetched" {
+    provide { std.sys.Host } {
+        let made = read_sample("whole")?
+        assert made.notes == ["1 picture is left out because it can't be read."]
+        let xml = made.parts.body.xml.clone()
+        let anchors = xml.split("<wp:anchor ")
+        assert anchors.len() == 3
+        assert missing(anchors[1], ["<wp:align>right</wp:align>", "<wp:wrapSquare wrapText=\"left\"/>", "Text in a box", "<a:srgbClr val=\"FFF2CC\"/>"]) == ""
+        assert missing(anchors[2], ["behindDoc=\"1\"", "prst=\"rightArrow\"", "<wp:wrapNone/>"]) == ""
+        assert missing(xml, ["descr=\"Logo\"", "<wp:extent cx=\"274320\" cy=\"137160\"/>"]) == ""
+    }
+}
+
+test "pictures are cut and turned, and groups come apart" {
+    // At 96 pixels to the inch, the picture is 1 by 0.5 inches.
+    let styles = "<style:style style:name=\"c\" style:family=\"graphic\"><style:graphic-properties fo:clip=\"rect(0in, 0.25in, 0.1in, 0in)\"/></style:style>"
+    let image = "<draw:image xlink:href=\"./Pictures/a.png\"/>"
+    let text = "<text:p><draw:frame draw:style-name=\"c\" text:anchor-type=\"as-char\" svg:width=\"1in\" svg:height=\"1in\">$image</draw:frame><draw:frame text:anchor-type=\"paragraph\" svg:width=\"2in\" svg:height=\"1in\" draw:transform=\"rotate (1.5707963) translate (1in 3in)\">$image</draw:frame><draw:g text:anchor-type=\"paragraph\"><draw:rect svg:x=\"1in\" svg:y=\"1in\" svg:width=\"1in\" svg:height=\"1in\"><text:p>In a group</text:p></draw:rect><draw:line svg:x1=\"2in\" svg:y1=\"1in\" svg:x2=\"1in\" svg:y2=\"2in\"/></draw:g><draw:frame svg:width=\"1in\" svg:height=\"1in\"><draw:object xlink:href=\"./Object 1\"/>$image</draw:frame></text:p>"
+    provide { std.sys.Host } {
+        let made = read(zipped(parts_of(styles, text, ""), picture()))?
+        assert made.notes == ["Embedded objects show as pictures."]
+        let xml = made.parts.body.xml.clone()
+        // The same picture is in the file once.
+        assert count_in(xml, "r:embed=\"rIdM0\"") == 3
+        assert missing(xml, ["<a:srcRect l=\"0\" t=\"0\" r=\"25000\" b=\"20000\"/>"]) == ""
+        // A quarter turn to the left, with the bottom left corner where the top left one was.
+        assert missing(xml.split("<wp:anchor ")[1], ["rot=\"16200000\"", "<wp:posOffset>457200</wp:posOffset>", "<wp:posOffset>1371600</wp:posOffset>"]) == ""
+        assert missing(xml, ["In a group", "flipH=\"1\"", "prst=\"line\""]) == ""
+    }
+}
+
+test "files of Apple's programs look as they do there" {
+    provide { std.sys.Host } {
+        let xml = read_sample("apple")?.parts.body.xml.clone()
+        assert missing(around(xml, "Dot", "<w:p>"), ["<w:numPr>", "<w:ind w:left=\"720\" w:hanging=\"500\"/>"]) == ""
+    }
+}
+
+test "a new document opens, and has the text" {
+    provide { std.sys.Host } {
+        let bytes = sample("whole")
+        assert is_odt(bytes)
+        let made = read(bytes)?
+        let docx = doc_files.Docx.open(doc_files.wml.Parts.build(move made.parts)?)?
+        assert docx.trees().len() > 0
+        assert missing(plain_text(bytes)?, ["# The plan", "The plan", "Rooms"]) == ""
+    }
+}
+
+test "a document with a password says so" {
+    provide { std.sys.Host } {
+        let bytes = sample("password")
+        assert is_odt(bytes)
+        assert problem_of(bytes) == "$PASSWORD"
+        assert shown_text(bytes) == "! $PASSWORD"
+    }
+}
+
+/// Why a file can't be read, or nothing when it can.
+fn problem_of(bytes: [u8]) -> str {
+    let made = read(bytes) catch { doc_files.Error { message } => return message }
+    if made.parts.body.xml.is_empty() { "no text" } else { "" }
+}
+
+test "only OpenDocument text is taken" {
+    provide { std.sys.Host } {
+        assert !is_odt(b"plain")
+        assert !is_odt(b"PK\x03\x04")
+        assert !is_odt([])
+        assert problem_of(b"plain") == damaged().message
+        // A Word file isn't one.
+        let made = read_sample("whole")?
+        assert !is_odt(doc_files.wml.Parts.build(move made.parts)?)
+    }
+}
+
+test "a document that is too long is not cut short" {
+    let all = ""
+    for _ in 0..140000 { all.push("<text:p><text:s text:c=\"1000\"/></text:p>") }
+    assert problem_of(zipped(parts_of("", all, ""), [])) == doc_files.TOO_LONG
+}
+
+test "plain text keeps headings, lists and cells" {
+    let source = "<o:t xmlns:t=\"t\"><t:h t:outline-level=\"2\">Head &amp; more</t:h><t:p>a<t:s t:c=\"2\"/>b<t:annotation><t:p>note</t:p></t:annotation></t:p><t:list><t:list-item><t:p>one</t:p></t:list-item></t:list><t:table-row><t:table-cell><t:p>x</t:p></t:table-cell><t:table-cell><t:p>y</t:p></t:table-cell></t:table-row></o:t>"
+    assert plain_of(source)? == "## Head & more\na  b\n- one\nx | y |\n"
+}

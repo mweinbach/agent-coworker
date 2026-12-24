@@ -1,0 +1,91 @@
+/// What is different from Rust on purpose, see `lib.blood`.
+namespace doc_odt
+
+test "drawings right in a box, note or header get a paragraph" {
+    let shape = "<draw:rect svg:width=\"1in\" svg:height=\"1in\"/>"
+    let boxed = body_of("", "<text:p><draw:frame svg:width=\"2in\" svg:height=\"2in\"><draw:text-box>$shape</draw:text-box></draw:frame></text:p>")?
+    assert count_in(boxed, "<wp:anchor ") == 2
+    let noted = read(zipped(parts_of("", "<text:p>x<text:note text:note-class=\"footnote\"><text:note-body>$shape</text:note-body></text:note></text:p>", ""), []))?
+    assert count_in(noted.parts.footnotes[0].xml, "<wp:anchor ") == 1
+    let header = "<office:master-styles><style:master-page style:name=\"Standard\"><style:header>$shape</style:header></style:master-page></office:master-styles>"
+    let headed = read(zipped(parts_of("", "<text:p>x</text:p>", header), []))?
+    assert count_in(headed.parts.bands[0].text.xml, "<wp:anchor ") == 1
+}
+
+test "a shape right on the page doesn't end a section" {
+    let columns = "<style:style style:name=\"S\" style:family=\"section\"><style:section-properties><style:columns fo:column-count=\"2\"/></style:section-properties></style:style>"
+    let shape = "<draw:rect svg:width=\"1in\" svg:height=\"1in\"><text:p>in it</text:p></draw:rect>"
+    let xml = body_of(columns, "<text:section text:style-name=\"S\"><text:p>a</text:p>$shape</text:section><text:p>b</text:p>")?
+    assert count_in(xml, "<w:sectPr>") == 1
+    assert !from_first(xml, "<w:txbxContent>").split("</w:txbxContent>")[0].contains("sectPr")
+}
+
+/// The size that text with this style has, in half points.
+fn size_of(styles: str, common: str) -> str fails { doc_files.Error } {
+    let made = read(zipped(parts_of(styles, "<text:p text:style-name=\"A\">x</text:p>", "<office:styles><style:default-style style:family=\"paragraph\"><style:text-properties fo:font-size=\"10pt\"/></style:default-style>$common</office:styles>"), []))?
+    let pieces = around(made.parts.body.xml, "x", "<w:r>").split("<w:sz w:val=\"")
+    if pieces.len() < 2 { "none" } else { pieces[1].split("\"")[0].clone() }
+}
+
+test "styles stop where they repeat" {
+    let a = "<style:style style:name=\"A\" style:family=\"paragraph\" style:parent-style-name=\"B\"><style:text-properties fo:font-size=\"200%\"/></style:style>"
+    let b = "<style:style style:name=\"B\" style:family=\"paragraph\" style:parent-style-name=\"A\"/>"
+    assert size_of("$a$b", "")? == "40"
+    // The common style B is based on the common A, not on the one of the text.
+    let small = "<style:style style:name=\"A\" style:family=\"paragraph\"><style:text-properties fo:font-size=\"8pt\"/></style:style>"
+    assert size_of(a, "$small$b")? == "32"
+}
+
+test "a chain of 32 styles counts, and no more" {
+    let styles = "<style:style style:name=\"A\" style:family=\"paragraph\" style:parent-style-name=\"S30\"/>"
+    for i in 1..31 { styles.push("<style:style style:name=\"S$i\" style:family=\"paragraph\" style:parent-style-name=\"S${i - 1}\"/>") }
+    let last = "<style:style style:name=\"S0\" style:family=\"paragraph\"><style:text-properties fo:font-size=\"7pt\"/></style:style>"
+    assert size_of("$styles$last", "")? == "14"
+    assert size_of("$styles${last.replace("S0", "Z")}<style:style style:name=\"S0\" style:family=\"paragraph\" style:parent-style-name=\"Z\"/>", "")? == "none"
+}
+
+test "of two styles with one name, the last counts" {
+    let common = "<office:styles><style:style style:name=\"A\" style:family=\"text\"/><style:style style:name=\"A\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/></style:style></office:styles>"
+    let made = read(zipped(parts_of("", "<text:p><text:span text:style-name=\"A\">x</text:span></text:p>", common), []))?
+    let bold: Vec<bool> = []
+    for style in made.parts.styles { if style.name == "A" { bold.push(style.chars.bold == .Some(true)) } }
+    assert bold == [true]
+}
+
+test "common styles after the first ones look right" {
+    let all = ""
+    for i in 0..5000 { all.push("<style:style style:name=\"C$i\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/></style:style>") }
+    let made = read(zipped(parts_of("", "<text:p><text:span text:style-name=\"C7\">few</text:span><text:span text:style-name=\"C4999\">many</text:span></text:p>", "<office:styles>$all</office:styles>"), []))?
+    assert missing(around(made.parts.body.xml, "few", "<w:r>"), ["<w:rStyle w:val=\"C7\"/>"]) == ""
+    assert missing(around(made.parts.body.xml, "many", "<w:r>"), ["<w:b/>"]) == ""
+}
+
+test "another style with the name Normal has another id" {
+    let made = read(zipped(parts_of("", "<text:p>x</text:p>", "<office:styles><style:style style:name=\"Normal\" style:family=\"paragraph\"/></office:styles>"), []))?
+    let ids: Vec<str> = []
+    for style in made.parts.styles { if style.name == "Normal" || style.id == "Normal" { ids.push(style.id.clone()) } }
+    assert ids.contains("Normal2")
+    assert std.text.join(ids, " ").replace("Normal2", "") == "Normal " || std.text.join(ids, " ").replace("Normal2", "") == " Normal"
+}
+
+test "properties that a style has twice count together" {
+    let twice = "<style:style style:name=\"T\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/><style:text-properties fo:font-style=\"italic\"/></style:style>"
+    let xml = body_of(twice, "<text:p><text:span text:style-name=\"T\">x</text:span></text:p>")?
+    assert missing(around(xml, "x", "<w:r>"), ["<w:b/>", "<w:i/>"]) == ""
+}
+
+test "a style without a name is for nothing" {
+    let unnamed = "<style:style style:name=\"\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/></style:style>"
+    assert !body_of(unnamed, "<text:p><text:a xlink:href=\"https://example.com/\">x</text:a></text:p>")?.contains("<w:b/>")
+}
+
+test "all keywords come along" {
+    let parts = parts_of("", "<text:p>x</text:p>", "")
+    parts.insert("meta.xml", "<office:document-meta $NAMES><office:meta><meta:keyword>one</meta:keyword><meta:keyword>two</meta:keyword></office:meta></office:document-meta>")
+    assert read(zipped(parts, []))?.parts.properties.keywords == "one, two"
+}
+
+test "plain text has CDATA, and what a file that is cut short has" {
+    assert plain_of("<a><p>x<![CDATA[ & y]]></p></a>")? == "x & y\n"
+    assert plain_of("<a><p>one</p><p>tw")? == "one\ntw\n"
+}

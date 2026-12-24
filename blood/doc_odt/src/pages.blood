@@ -1,0 +1,223 @@
+/// Page styles, with their headers and footers.
+namespace doc_odt
+
+priv const MAX_MASTERS: u64 = 500
+priv const MAX_PAGE_COLUMNS: u64 = 45
+/// Stands in for the width of the text where it is not known yet.
+priv const ROOM: i64 = 9000
+/// The line that a header without a height has at least.
+priv const LINE: i64 = 280
+/// The margin of a page that says none.
+priv const USUAL_MARGIN: i64 = 1134
+
+/// Headers and footers have variants for these pages: the end of the element's name, and what Word calls them.
+priv const VARIANTS: [str; 3] = ["", "-left", "-first"]
+
+priv const KINDS: [doc_files.wml.BandKind; 2] = [.Header, .Footer]
+
+/// The headers or the footers of a page style: for all pages, the left ones, and the first one.
+struct Bands { nodes: Vec<Option<Node>>, places: Vec<Option<u64>> }
+
+/// A page style.
+struct Master {
+    name: str,
+    next: Option<str>,
+    page: doc_files.wml.Section,
+    is_mirrored: bool,
+    headers: Bands,
+    footers: Bands,
+}
+
+fn Master.bands(m: Master, kind: doc_files.wml.BandKind) -> view Bands { if kind == .Header { m.headers } else { m.footers } }
+
+fn Master.has(m: Master, variant: u64) -> bool { m.headers.nodes[variant].is_some() || m.footers.nodes[variant].is_some() }
+
+struct Masters {
+    all: Vec<Master>,
+    known: std.BTreeMap<str, u64>,
+    /// The places of a header and a footer without text.
+    empty_header: Option<u64> = .None
+    empty_footer: Option<u64> = .None
+    has_even: bool = false
+    is_mirrored: bool = false
+}
+
+/// The columns of a stretch of text.
+struct Columns { count: u64 = 1, gap: i64 = 720, has_line: bool = false, uneven: Vec<doc_files.wml.Column> = [] }
+
+/// The share of the width that a column has.
+fn column_share(f: Files, part: Node) -> f64 { (relative(f.attr(part, "rel-width") ?? "", 4294967295) ?? 1).to_f64() }
+
+fn column_indent(f: Files, part: Node, name: str) -> i64 { twips(f.attr(part, name) ?? "") ?? 0 }
+
+/// Reads the columns inside of the properties of a page or section.
+fn Columns.read(f: Files, properties: Node, width: i64) -> Columns {
+    let .Some(node) = f.child(properties, "columns") else { return Columns {} }
+    let count = f.count(node, "column-count", MAX_PAGE_COLUMNS)
+    let parts: Vec<Node> = []
+    let shares = 0.0
+    let at = f.first(node)
+    while at is .Some(part) {
+        if parts.len() == count { break }
+        if f.name(part) == "column" {
+            parts.push(part)
+            shares += column_share(f, part)
+        }
+        at = f.next(part)
+    }
+    let uneven: Vec<doc_files.wml.Column> = []
+    if parts.len() == count && shares > 0.0 {
+        for i in 0..parts.len() {
+            let room = (width.to_f64() * column_share(f, parts[i]) / shares).to_i64()
+            let after = column_indent(f, parts[i], "end-indent")
+            let next = if i + 1 < parts.len() { column_indent(f, parts[i + 1], "start-indent") } else { 0 }
+            uneven.push(doc_files.wml.Column { width: std.num.max(room - column_indent(f, parts[i], "start-indent") - after, 1), space: after + next })
+        }
+    }
+    // Rounding makes a difference of a few twentieths of a point.
+    let is_even = true
+    for c in uneven { if (c.width - uneven[0].width).abs() >= 30 { is_even = false } }
+    let gap = twips(f.attr(node, "column-gap") ?? "")
+    if gap.is_none() && !uneven.is_empty() { gap = .Some(uneven[0].space) }
+    if is_even { uneven = [] }
+    Columns { count, gap: gap ?? 0, has_line: f.child(node, "column-sep").is_some(), uneven }
+}
+
+fn Columns.apply(c: Columns, mut page: doc_files.wml.Section) {
+    page.columns = c.count
+    page.column_gap = c.gap
+    page.has_column_line = c.has_line
+    page.uneven = c.uneven.clone()
+}
+
+fn page_edge(own: Attributes, name: str, padding: str) -> Option<doc_files.wml.Border> {
+    let line = border(own.either(name, "border")?)
+    if line.style == "nil" { return .None }
+    line.space = if own.either(padding, "padding") is .Some(v) { border_space(v) ?? 0 } else { 0 }
+    .Some(line)
+}
+
+/// The size of a page, if it is one that Word takes.
+fn page_size(own: Attributes, name: str, usual: i64) -> i64 {
+    let size = own.twips(name) ?? 0
+    if size >= 1440 && size <= 31680 { size } else { usual }
+}
+
+fn page_margin(own: Attributes, name: str) -> i64 { std.num.max(first_of(own.twips(name), own.twips("margin")) ?? USUAL_MARGIN, 0) }
+
+/// How high the header or footer of a page is, with the room to the text.
+fn band_height(f: Files, layout: Node, style: str, gap: str) -> i64 {
+    let .Some(holder) = f.child(layout, style) else { return 0 }
+    let .Some(node) = f.child(holder, "header-footer-properties") else { return 0 }
+    let own = Attributes.of(f, node)
+    std.num.max(first_of(own.twips("height"), own.twips("min-height")) ?? 0, LINE) + (own.twips(gap) ?? 0)
+}
+
+/// The size, margins, and so on of a page style.
+fn read_page(f: Files, layout: Node) -> doc_files.wml.Section {
+    let out = doc_files.wml.Section {}
+    let .Some(node) = f.child(layout, "page-layout-properties") else { return out }
+    let own = Attributes.of(f, node)
+    out.width = page_size(own, "page-width", out.width)
+    out.height = page_size(own, "page-height", out.height)
+    out.is_landscape = own.is("print-orientation", "landscape")
+    out.is_rtl = (own.get("writing-mode") ?? "").starts_with("rl")
+    let format = own.get("num-format") ?? ""
+    if !format.is_empty() { out.page_format = .Some(number_format(format)) }
+    out.borders = doc_files.wml.Edges {
+        top: page_edge(own, "border-top", "padding-top"),
+        left: page_edge(own, "border-left", "padding-left"),
+        bottom: page_edge(own, "border-bottom", "padding-bottom"),
+        right: page_edge(own, "border-right", "padding-right"),
+    }
+    // The margins are around the header and footer here, and in Word around the text.
+    out.header = page_margin(own, "margin-top")
+    out.footer = page_margin(own, "margin-bottom")
+    out.margins = doc_files.wml.Sides {
+        top: out.header + band_height(f, layout, "header-style", "margin-bottom"),
+        left: page_margin(own, "margin-left"),
+        bottom: out.footer + band_height(f, layout, "footer-style", "margin-top"),
+        right: page_margin(own, "margin-right"),
+    }
+    Columns.read(f, node, room_on(out)).apply(mut out)
+    out
+}
+
+/// The width of the text on a page.
+fn room_on(page: doc_files.wml.Section) -> i64 { page.width - page.margins.left - page.margins.right }
+
+fn read_bands(f: Files, master: Node, kind: str) -> Bands {
+    let out = Bands { nodes: [], places: [.None, .None, .None] }
+    for variant in VARIANTS {
+        let found = f.child(master, "$kind$variant")
+        if found is .Some(node) { if f.attr_is(node, "display", "false") { found = .None } }
+        out.nodes.push(found)
+    }
+    out
+}
+
+fn Masters.none() -> Masters { Masters { all: [], known: std.BTreeMap.new() } }
+
+/// Reads the page styles in the file with the common styles.
+fn Masters.read(f: Files) -> Masters {
+    let out = Masters.none()
+    if f.trees.len() < 2 { return out }
+    let layouts: std.BTreeMap<str, Node> = std.BTreeMap.new()
+    let nodes: Vec<Node> = []
+    let group = f.first(f.root(1))
+    while group is .Some(g) {
+        let holds_masters = f.name(g) == "master-styles"
+        let at = f.first(g)
+        while at is .Some(node) {
+            if f.name(node) == "page-layout" {
+                if f.attr(node, "name") is .Some(name) { let _ = layouts.insert(name, node) }
+            } else if holds_masters && f.name(node) == "master-page" && nodes.len() < MAX_MASTERS {
+                nodes.push(node)
+            }
+            at = f.next(node)
+        }
+        group = f.next(g)
+    }
+    for node in nodes {
+        let layout: Option<Node> = if f.attr(node, "page-layout-name") is .Some(name) { layouts.get_cloned(name) } else { .None }
+        let name = f.attr(node, "name") ?? ""
+        let master = Master {
+            name: name.clone(), next: f.attr(node, "next-style-name"),
+            page: if layout is .Some(l) { read_page(f, l) } else { doc_files.wml.Section {} },
+            is_mirrored: if layout is .Some(l) { f.attr_is(l, "page-usage", "mirrored") } else { false },
+            headers: read_bands(f, node, "header"), footers: read_bands(f, node, "footer"),
+        }
+        if master.has(1) { out.has_even = true }
+        if master.is_mirrored { out.is_mirrored = true }
+        if !out.known.contains(name) { let _ = out.known.insert(name, out.all.len()) }
+        out.all.push(move master)
+    }
+    out
+}
+
+/// The page style with this name, or the first one.
+fn Masters.find(m: Masters, name: str) -> u64 { m.known.get_cloned(name) ?? 0 }
+
+/// The page setup for text that starts on a page of this style.
+fn Masters.section(m: Masters, at: u64) -> doc_files.wml.Section {
+    if at >= m.all.len() { return doc_files.wml.Section {} }
+    let out = m.all[at].page.clone()
+    // A style for one page, with another for those after it, is a different first page.
+    let next: Option<u64> = .None
+    if m.all[at].next is .Some(name) { if name != m.all[at].name { next = m.known.get_cloned(name) } }
+    out.has_title_page = next.is_some() || m.all[at].has(2)
+    for kind in KINDS {
+        let .Some(empty) = (if kind == .Header { m.empty_header } else { m.empty_footer }) else { continue }
+        let own = m.all[at].bands(kind)
+        let rest = m.all[next ?? at].bands(kind)
+        let usual = rest.places[0] ?? empty
+        out.bands.push(doc_files.wml.BandUse { kind, pages: "default", band: usual })
+        if m.has_even { out.bands.push(doc_files.wml.BandUse { kind, pages: "even", band: rest.places[1] ?? usual }) }
+        if out.has_title_page {
+            let first = own.places[2]
+            if first.is_none() && next.is_some() { first = own.places[0] }
+            out.bands.push(doc_files.wml.BandUse { kind, pages: "first", band: first ?? empty })
+        }
+    }
+    out
+}

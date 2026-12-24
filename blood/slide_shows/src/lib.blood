@@ -1,0 +1,5 @@
+/// `slide_shows`: a slide taken apart for a show: finished pictures that move, and what goes from one slide to the next.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_shows

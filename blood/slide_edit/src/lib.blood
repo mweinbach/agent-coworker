@@ -1,0 +1,5 @@
+/// `slide_edit`: changes to a presentation by operations, all or nothing, and new presentations.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_edit

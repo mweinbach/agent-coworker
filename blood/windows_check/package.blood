@@ -41,6 +41,8 @@ Package {
         Dep { name: "sheet_layout" }
         Dep { name: "sheet_xls" }
         Dep { name: "sheet_ods" }
+        Dep { name: "slide_edit" }
+        Dep { name: "slide_shows" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

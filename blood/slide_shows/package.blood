@@ -1,0 +1,22 @@
+/// `slide_shows`: a slide taken apart for a show: finished pictures that move, and what goes from one slide to the next.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "slide_shows"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "office_files" }
+        Dep { name: "slide_files" }
+        Dep { name: "slide_motion" }
+        Dep { name: "slide_layout" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

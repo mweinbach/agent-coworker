@@ -34,4 +34,6 @@ priv fn check_office() {
     check_sheet_layout()
     check_sheet_xls()
     check_sheet_ods()
+    check_slide_edit()
+    check_slide_shows()
 }

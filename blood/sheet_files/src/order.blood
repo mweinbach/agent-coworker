@@ -80,14 +80,18 @@ fn SheetText.take_rows(
 ) -> (str, Vec<MovedRow>) fails { Error } {
     let out = std.bytes.Bytes.new()
     let rows: Vec<MovedRow> = []
+    let near = NearText {}
     for at in start..end {
         let block = s.places[at].block.to_u64()
-        let own = OpenRows.new(s.block_text(block, 0)?, s.tags)?
+        s.look_ahead(at, mut near)
+        let text = std.bytes.Bytes.new()
+        s.push_block(mut text, block, 0, near)?
+        let own = OpenRows.new(written(move text), s.tags)?
         for i in 0..own.rows.len() {
             let row = (own.rows[i].number.to_i64() + s.places[at].moved).to_u32()
             if row < area.top || row > area.bottom || !order.moves(row) { continue }
             let to = order.place(row)
-            let parts = RowParts.new(own.text, own.rows[i].from, own.rows[i].to, s.tags)?
+            let parts = RowParts.new(own.text, own.rows[i].from, own.rows[i].to, s.tags, 8)?
             let from = out.len()
             out.push_byte('<')
             out.push_str(s.tags.row)
@@ -142,7 +146,7 @@ fn OpenRows.clear_cells(mut o: OpenRows, at: u64, area: sheet_model.Area, tags: 
 
 /// Puts the cells of the row element `text` into a row where nothing is at their columns.
 fn OpenRows.add_cells(mut o: OpenRows, row: u32, text: str, tags: Tags) fails { Error } {
-    let own = RowParts.new(text, 0, text.len(), tags)?
+    let own = RowParts.new(text, 0, text.len(), tags, 8)?
     let base = o.text.len()
     o.text.push(text)
     let parts = o.parts_at(o.make_row(row), tags)?

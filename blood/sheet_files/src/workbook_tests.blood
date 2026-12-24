@@ -397,3 +397,20 @@ test "a new text that looks like a code stays as it is" {
     f.texts[place].set_cell(0, 0, cell)?
     assert read_book(f.save()?)?.sheets[0].rows.value_at(0, 0) == .Text("_x0041_")
 }
+
+test "cells in the usual form are read like the same ones in another form" {
+    let cells: [(str, str); 17] = [
+        (" r=\"B1\"", "<v>12.5</v>"), (" r=\"B1\"", ""), (" r=\"B1\" s=\"7\"", "<v>-3e4</v>"), (" r=\"B1\" t=\"b\"", "<v>1</v>"),
+        (" r=\"B1\" t=\"e\"", "<v>#N/A</v>"), (" r=\"B1\" s=\"2\" t=\"str\"", "<v>a &amp; b &lt;</v>"), (" r=\"XFD1\" t=\"n\"", "<v> 5 </v>"),
+        (" r=\"B1\" t=\"str\"", "<v></v>"), (" r=\"B1\" s=\"4294967299\"", "<v>1</v>"), (" r=\"B1\" t=\"inlineStr\"", "<v>1</v>"),
+        (" r=\"B1\" t=\"d\"", "<v>2024-01-02</v>"), (" r=\"B\"", "<v>1</v>"), (" r=\"1\"", "<v>1</v>"), (" r=\"b1\"", "<v>1</v>"),
+        (" r=\"B1\" r=\"C1\"", "<v>1</v>"), (" r=\"B1\" t=\"str\"", "<v>&#x41;&bad;</v>"), (" r=\"ZZZ1\"", "<v>1</v>"),
+    ]
+    for (attrs, inside) in cells {
+        let before = "<worksheet><sheetData><row r=\"1\">"
+        let after = "</c></row></sheetData></worksheet>"
+        let usual = book_lines(read_with("$before<c$attrs>$inside$after", [])?)
+        let other = book_lines(read_with("$before<c$attrs >${inside.replace("</v>", "</v >")}$after", [])?)
+        assert usual == other
+    }
+}

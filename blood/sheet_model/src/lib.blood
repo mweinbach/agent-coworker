@@ -20,8 +20,8 @@
 ///   and errors it has. It keeps its rows by numbers that count from where it was made, so inserting a row above a
 ///   million others only moves the blocks.
 /// - Undo does not share the old sheet: [[Rows.start_watching]] makes the rows put aside each block before its first
-///   change, and [[Rows.go_back]] swaps those in again. An edit of one cell copies one block, as it does with `Arc`, and
-///   everything else is neither copied nor counted.
+///   change, and [[Rows.stop_watching]] keeps of it only the rows that are different now. [[Rows.go_back]] puts those in
+///   again. So an edit of one cell copies one block for a moment, and one row stays.
 /// - [[Block.id]] stands for the content of a block, so what others work out from it (the cells that its formulas use, its
 ///   layout) can be kept beside the sheet under this number.
 ///

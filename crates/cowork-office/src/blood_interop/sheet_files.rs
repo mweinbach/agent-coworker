@@ -1192,29 +1192,47 @@ fn sheets_are_changed() {
     expect(AREA, "edits.json", lines(&all));
 }
 
-/// Prints how long the editor takes to open a large file and to change it. `blood bench -k sheet_files` measures the steps in
-/// Blood: `COWORK_SHEETS_FILE=<file> cargo test --release -p cowork-office --lib sheet_files::speed -- --ignored --nocapture`.
+/// Prints how long the editor takes to open a large file and to change it, as the median of several runs (`COWORK_RUNS`, 5
+/// if not given). A change gives the bytes of the new file, so it covers what the editor in Blood does in `edit` and `save`:
+/// `COWORK_SHEETS_FILE=<file> cargo test --release -p cowork-office --lib sheet_files::speed -- --ignored --nocapture`.
 #[test]
 #[ignore = "only measures"]
 fn speed() {
     use crate::sheets::edit::Known;
 
-    fn step<T>(name: &str, run: impl FnOnce() -> T) -> T {
-        let start = std::time::Instant::now();
-        let result = run();
-        println!("{name}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
-        result
+    fn step<T>(name: &str, runs: usize, mut run: impl FnMut() -> T) -> T {
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..runs {
+            drop(last.take());
+            let start = std::time::Instant::now();
+            last = Some(run());
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{name}: {:.1} ms (from {:.1} to {:.1})",
+            times[runs / 2],
+            times[0],
+            times[runs - 1]
+        );
+        last.unwrap()
     }
 
+    let runs = std::env::var("COWORK_RUNS").map_or(5, |runs| runs.parse().expect("a number"));
     let bytes = std::fs::read(std::env::var("COWORK_SHEETS_FILE").expect("a file")).unwrap();
-    let known = step("open", || Known::read(&bytes)).unwrap();
+    let known = step("open", runs, || Known::read(&bytes)).unwrap();
     let sheet = known.book.sheets[0].name.clone();
     let cases = [
         json!([{"op": "set", "range": format!("{sheet}!D3"), "value": 5}]),
         json!([{"op": "insert_rows", "sheet": sheet, "at": 1}]),
+        json!([{"op": "format", "range": format!("{sheet}!B:B"), "bold": true}]),
     ];
     for ops in cases {
         let parsed = parse_ops(&ops).unwrap();
-        step(&ops[0]["op"].to_string(), || known.edit(&bytes, &parsed)).unwrap();
+        step(&ops[0]["op"].to_string(), runs, || {
+            known.edit(&bytes, &parsed)
+        })
+        .unwrap();
     }
 }

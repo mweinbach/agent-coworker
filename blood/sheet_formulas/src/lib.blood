@@ -42,6 +42,8 @@
 /// - Cells of an array that the file does not have wait for the array as the others do.
 /// - An array formula that is told to fill more than a million cells keeps its value.
 /// - [[Calculator.cells_used]] lists the cells of the formula first and then those that its names stand for.
+/// - `=A:A` below the first row is `#SPILL!`, as in Excel, where a whole column has all rows of a sheet. Rust fills in the used
+///   part, which makes the sheet longer each time.
 /// - Large and small letters follow Unicode's mapping of one character to one, as Excel does. Rust does so in `UPPER` only.
 /// - `TEXTBEFORE` and `TEXTAFTER` take a list of separators as any of them, and count the start of the text as one when they
 ///   count from the end. Rust gives a result for each separator, and cuts off letters at the start.

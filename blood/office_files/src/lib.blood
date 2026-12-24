@@ -3,7 +3,9 @@
 /// - [[Package]] is a `.docx`, `.xlsx` or `.pptx` file: its parts, their relations and their types. Most callers need only it.
 /// - [[Xml]] is a tree of one part. [[Package.open_xml]] opens one for changes, and [[Package.read_xml]] one for reading.
 /// - [[XmlReader]] goes through a big part, such as a sheet, without a tree.
-/// - [[Packed]] is the text of a big part that is made in pieces, already packed.
+/// - [[Packed]] is the text of a big part that is made in pieces, already packed. A [[Packer]] makes many of them, and
+///   [[Package.save_with]] writes them. Pieces can be made by several threads.
+/// - [[PackedSource]] takes pieces out of a part that is packed already, as text or as they are packed, see [[Package.packed]].
 /// - [[CompoundFile]] is an older file (`.doc`, `.xls`, `.ppt`, `vbaProject.bin`).
 /// - [[Archive]] and [[ArchiveWriter]] are the ZIP files below a package, also for formats that aren't from Microsoft.
 ///

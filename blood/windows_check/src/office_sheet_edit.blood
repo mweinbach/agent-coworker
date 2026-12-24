@@ -2,10 +2,12 @@ namespace windows_check
 
 /// The biggest entry points of `sheet_edit`, so that they are compiled.
 fn check_sheet_edit() {
-    check_workbook_edits() catch { sheet_edit.Error { .. } => return }
+    provide { std.tasks.Tasks.Deterministic } {
+        check_workbook_edits() catch { sheet_edit.Error { .. } => return }
+    }
 }
 
-fn check_workbook_edits() fails { sheet_edit.Error } {
+fn check_workbook_edits() needs { std.tasks.Tasks } fails { sheet_edit.Error } {
     let bytes = sheet_files.blank_xlsx(["Data"]) catch { sheet_files.Error { .. } => return }
     let ops = sheet_edit.parse_ops(.Null)?
     let moment = sheet_formulas.Moment { now: 46000.5, seed: 1 }
@@ -20,6 +22,9 @@ fn check_workbook_edits() fails { sheet_edit.Error } {
     e.forget_before(end)
     let _ = e.history_bytes()
     let _ = e.save()?
+    let progress = office_files.Progress.new()
+    let _ = e.save_together(progress)?
+    let _ = sheet_edit.Editor.open_together(e.save()?, moment.now, progress)?
     for op in ops { let _ = op.rows_after(1) }
     let _ = sheet_edit.restyled(sheet_model.Style {}, .Null, sheet_edit.CellEdges {})?
     let _ = sheet_edit.gets_macros("a.xlsx", "a.xlsm")

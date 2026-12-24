@@ -2,11 +2,13 @@ namespace windows_check
 
 /// The biggest entry points of `sheet_files`, so that they are compiled.
 fn check_sheet_files() {
-    check_open_workbook() catch { sheet_files.Error { .. } => return }
+    provide { std.tasks.Tasks.Deterministic } {
+        check_open_workbook() catch { sheet_files.Error { .. } => return }
+    }
     check_workbook_parts_of_slicers() catch { sheet_files.Error { .. } => return }
 }
 
-fn check_open_workbook() fails { sheet_files.Error } {
+fn check_open_workbook() needs { std.tasks.Tasks } fails { sheet_files.Error } {
     let progress = office_files.Progress.new()
     let f = sheet_files.XlsxFile.open(sheet_files.blank_xlsx(["Data"])?, progress)?
     let book = f.read(progress)?
@@ -27,6 +29,8 @@ fn check_open_workbook() fails { sheet_files.Error } {
     let formats = f.formats()
     f.add_formats(formats)?
     let _ = f.save()?
+    let _ = f.save_together(progress)?
+    let _ = f.read_together(progress)?
     let _ = f.restore(version)
     f.forget_before(version)
     let _ = f.cost_since(version)

@@ -187,30 +187,76 @@ struct Reading {
     left: u64
     bytes: u64 = 0
     copied_runs: u64 = 0
+    /// The one that is being read, and what there is to say about the workbook.
+    sheet: sheet_model.Sheet
+    notes: Vec<str> = []
+}
+
+/// The part of a sheet whose rows are read.
+struct GridText {
+    sheet: u64
+    text: str
+    rows: RowsPlace
+    /// Its place in [[XlsxFile.texts]], and whether that is new.
+    place: u64
+    is_new: bool
 }
 
 /// Reads the workbook as it is now.
 pub fn XlsxFile.read(mut f: XlsxFile, progress: office_files.Progress) -> sheet_model.Workbook fails { Error } {
+    f.read_sheets(progress) { mut own, grid, mut state => own.try_rows(grid, mut state) }?
+}
+
+/// The same for a workbook that will change. While it reads a large sheet, another thread makes its part ready for that.
+/// Without this, the first change to the sheet does it.
+pub fn XlsxFile.read_together(
+    mut f: XlsxFile, progress: office_files.Progress,
+) -> sheet_model.Workbook needs { std.tasks.Tasks } fails { Error } {
+    let has_help = std.tasks.Tasks.width() > 1
+    f.read_sheets(progress) { mut own, grid, mut state =>
+        let packed: Option<office_files.Packed> = if grid.is_new && has_help { own.packed_part(grid.sheet, grid.text) } else { .None }
+        let result: Result<(), Error> = .Ok(())
+        if packed is .Some(part) {
+            scope {
+                let source = fork { office_files.PackedSource.new(part, grid.text, progress) }
+                result = own.try_rows(grid, mut state)
+                own.texts[grid.place].source = std.tasks.Task.join_ok(move source)
+            }
+            if own.texts[grid.place].is_untidy { own.texts[grid.place].source = .None }
+        } else {
+            result = own.try_rows(grid, mut state)
+        }
+        result
+    }?
+}
+
+fn XlsxFile.try_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) -> Result<(), Error> { try f.read_rows(grid, mut reading) }
+
+fn XlsxFile.read_sheets(
+    mut f: XlsxFile, progress: office_files.Progress, read_rows: |mut XlsxFile, GridText, mut Reading| -> Result<(), Error>,
+) -> sheet_model.Workbook fails { Error } {
     let book = sheet_model.Workbook.new(.Xlsx)
     f.read_frame(mut book)?
-    let reading = Reading { changes: f.changes(), known: Vec.filled(f.string_count, 0), left: f.most_cells }
+    let reading = Reading { changes: f.changes(), known: Vec.filled(f.string_count, 0), left: f.most_cells, sheet: sheet_model.Sheet.named("") }
+    reading.notes = std.mem.take(mut book.notes)
     f.is_cut = false
     for index in 0..f.sheets.len() {
         let sheet = sheet_model.Sheet.named(f.sheets[index].name)
         sheet.visibility = f.sheets[index].visibility
         sheet.part = f.sheets[index].part.clone()
+        reading.sheet = sheet
         if f.sheets[index].has_grid {
-            let name = f.sheets[index].name.clone()
-            f.read_grid(index, mut reading, mut sheet, mut book.notes, progress) catch {
+            f.read_grid(index, mut reading, progress) { mut own, grid, mut state => read_rows(mut own, grid, mut state) } catch {
                 // Who stopped it compares with this text.
-                Error { message } => fail error(if message == office_files.STOPPED { message } else { "Sheet \"$name\": $message" })
+                Error { message } => fail error(if message == office_files.STOPPED { message } else { "Sheet \"${f.sheets[index].name}\": $message" })
             }
         } else {
-            f.read_parts(mut sheet)?
-            if sheet.drawings.is_empty() { book.notes.push("Sheet \"${sheet.name}\" is not a grid of cells.") }
+            f.read_parts(mut reading.sheet)?
+            if reading.sheet.drawings.is_empty() { reading.notes.push("Sheet \"${reading.sheet.name}\" is not a grid of cells.") }
         }
-        book.sheets.push(sheet)
+        book.sheets.push(std.mem.replace(mut reading.sheet, sheet_model.Sheet.named("")))
     }
+    book.notes = reading.notes
     f.read_pivots(mut book)?
     if f.is_cut { book.notes.push("Only the first ${f.most_cells} cells were read.") }
     if f.states.is_empty() { let _ = f.version() }
@@ -271,6 +317,24 @@ fn XlsxFile.grid_text(f: XlsxFile, index: u64) -> str fails { Error } {
     f.package.text(f.sheets[index].part) catch { office_files.Error { message } => fail error(message) }
 }
 
+/// The packed part of a sheet when it is worth to use it again in pieces.
+fn XlsxFile.packed_part(f: XlsxFile, index: u64, text: str) -> Option<office_files.Packed> {
+    if text.len() < f.sizes.source { .None } else { f.package.packed(f.sheets[index].part) }
+}
+
+/// Makes the rows of a sheet ready whose part was read before.
+fn XlsxFile.load_text(mut f: XlsxFile, index: u64, place: u64, progress: office_files.Progress) fails { Error } {
+    if f.texts[place].is_loaded() { return }
+    let text = ""
+    if f.texts[place].source.is_none() {
+        text = f.grid_text(index)?
+        go_on(progress)?
+        if !f.texts[place].is_untidy && f.packed_part(index, text) is .Some(part) { f.texts[place].source = office_files.PackedSource.new(part, text, progress) }
+        go_on(progress)?
+    }
+    f.texts[place].load(text)?
+}
+
 /// The text of another sheet with the same part.
 fn XlsxFile.shared_text(f: XlsxFile, part: str) -> Option<u64> {
     for sheet in f.sheets { if sheet.text.is_some() && sheet.part == part { return sheet.text } }
@@ -278,7 +342,8 @@ fn XlsxFile.shared_text(f: XlsxFile, part: str) -> Option<u64> {
 }
 
 fn XlsxFile.read_grid(
-    mut f: XlsxFile, index: u64, mut reading: Reading, mut sheet: sheet_model.Sheet, mut notes: Vec<str>, progress: office_files.Progress,
+    mut f: XlsxFile, index: u64, mut reading: Reading, progress: office_files.Progress
+    read_rows: |mut XlsxFile, GridText, mut Reading| -> Result<(), Error>,
 ) fails { Error } {
     let text = f.grid_text(index)?
     reading.bytes += text.len()
@@ -297,14 +362,15 @@ fn XlsxFile.read_grid(
     } else {
         rows = find_rows(text)? ?? rows
     }
-    read_settings(f.texts[place].frame, f.styles.palette, mut sheet)
-    read_rules(f.texts[place].frame, f.styles.palette, reading.changes, mut sheet)
-    f.read_filter(place, mut sheet)
-    f.read_parts(mut sheet)?
-    if !rows.is_tag { f.read_rows(text, rows, place, is_new, mut reading, mut sheet, mut notes)? }
+    read_settings(f.texts[place].frame, f.styles.palette, mut reading.sheet)
+    read_rules(f.texts[place].frame, f.styles.palette, reading.changes, mut reading.sheet)
+    f.read_filter(place, mut reading.sheet)
+    f.read_parts(mut reading.sheet)?
+    let size = text.len()
+    if !rows.is_tag { read_rows(mut f, GridText { sheet: index, text, rows, place, is_new }, mut reading)? }
     if is_new { f.texts[place].start() }
-    f.read_links(place, mut sheet)?
-    progress.add(text.len()) catch { office_files.Error { message } => fail error(message) }
+    f.read_links(place, mut reading.sheet)?
+    report(progress, size)?
 }
 
 fn XlsxFile.read_filter(mut f: XlsxFile, place: u64, mut sheet: sheet_model.Sheet) {
@@ -318,37 +384,35 @@ fn XlsxFile.read_filter(mut f: XlsxFile, place: u64, mut sheet: sheet_model.Shee
 }
 
 /// Reads the rows into a sheet, whose tables are known. A new part also remembers where its rows are.
-fn XlsxFile.read_rows(
-    mut f: XlsxFile, text: str, rows: RowsPlace, place: u64, is_new: bool, mut reading: Reading, mut sheet: sheet_model.Sheet,
-    mut notes: Vec<str>,
-) fails { Error } {
-    let about = Context { strings: f.strings, styles: f.styles, tables: sheet.tables, date1904: f.date1904() }
+fn XlsxFile.read_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) fails { Error } {
+    let (rows, place) = (grid.rows, grid.place)
+    let about = Context { strings: f.strings, styles: f.styles, tables: reading.sheet.tables, date1904: f.date1904() }
     let tags = Tags.new(f.texts[place].prefix)
     let r = f.new_reader(mut reading)
-    let end = r.read(text, rows.from, rows.to, tags, about)?
+    let end = r.read(grid.text, rows.from, rows.to, tags, about)?
     let is_untidy = false
     if end == .Unordered {
         reading.known = std.mem.take(mut r.known)
         r = f.new_reader(mut reading)
-        let (tidy, is_cut) = tidy_rows(text, rows.from, rows.to, f.texts[place].prefix, reading.left)?
+        let (tidy, is_cut) = tidy_rows(grid.text, rows.from, rows.to, f.texts[place].prefix, reading.left)?
         if r.read(tidy, 0, tidy.len(), tags, about)? == .Unordered { fail unreadable_cells("Its rows are not in order.") }
         r.is_cut = r.is_cut || is_cut
         is_untidy = true
     }
     r.finish_shared(about)
-    if is_new {
+    if grid.is_new {
         f.texts[place].is_untidy = is_untidy || r.is_cut || r.lacks_numbers
         if !f.texts[place].is_untidy { f.texts[place].set_stretches(r.stretches) }
     }
     if r.is_cut {
         f.is_cut = true
-        sheet.truncated = true
+        reading.sheet.truncated = true
     }
-    if r.has_too_many_formulas() { notes.push("Sheet \"${sheet.name}\" $TOO_MANY_FORMULAS") }
+    if r.has_too_many_formulas() { reading.notes.push("Sheet \"${reading.sheet.name}\" $TOO_MANY_FORMULAS") }
     reading.left = r.left
     reading.known = std.mem.take(mut r.known)
     reading.copied_runs = r.copied_runs
-    sheet.rows = std.mem.take(mut r.rows)
+    reading.sheet.rows = std.mem.take(mut r.rows)
 }
 
 fn XlsxFile.new_reader(f: XlsxFile, mut reading: Reading) -> CellReader {
@@ -431,7 +495,7 @@ pub fn XlsxFile.open_text(mut f: XlsxFile, sheet: u64) -> u64 fails { Error } {
     if !f.sheets[sheet].has_grid { fail error("Sheet \"${f.sheets[sheet].name}\" is not a grid of cells.") }
     if f.sheets[sheet].text.is_none() { f.sheets[sheet].text = f.shared_text(f.sheets[sheet].part) }
     if f.sheets[sheet].text is .Some(place) {
-        if !f.texts[place].is_loaded() { f.texts[place].load(f.grid_text(sheet)?)? }
+        f.load_text(sheet, place, office_files.Progress.new())?
         return place
     }
     let made = SheetText.from_text(f.grid_text(sheet)?)?

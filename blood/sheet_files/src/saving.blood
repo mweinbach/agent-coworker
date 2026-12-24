@@ -1,0 +1,221 @@
+/// Writes an open workbook into a file, in three steps: finding out what has to be packed, packing it, and putting the file
+/// together. Only the second one takes long for large sheets, and it changes nothing, so threads can share it.
+namespace sheet_files
+
+const UNREADABLE_STRINGS: str = "The workbook's list of texts cannot be read."
+
+/// The list of texts as it is in the package, ready for more.
+struct PackedStrings { head: office_files.Packed, tail: str, prefix: str }
+
+/// Something to pack for one thread.
+@derive(Copy)
+enum SaveJob {
+    /// Pieces from [[SheetPlan.todo]] of one of the sheets.
+    Sheet { sheet: u64, from: u64, to: u64 }
+    /// Some of the texts that the package has, or of the new ones.
+    OldTexts { from: u64, to: u64 }
+    NewTexts { from: u64, to: u64 }
+}
+
+/// A file that is about to be written.
+struct Saving {
+    version: FileVersion
+    sheets: Vec<SheetPlan> = []
+    /// The package's texts when they have to be packed again, and the new ones.
+    old_texts: str = ""
+    new_texts: str = ""
+    jobs: Vec<SaveJob> = []
+}
+
+/// The file as it is now. Nothing about the open workbook changes, and what didn't change is taken over as it is packed.
+/// Without any change these are the bytes that were opened.
+pub fn XlsxFile.save(mut f: XlsxFile) -> Vec<u8> fails { Error } {
+    let progress = office_files.Progress.new()
+    let saving = f.start_save(progress)?
+    let made = [f.try_job(saving, job, progress) for job in saving.jobs]
+    f.finish_save(saving, move made)?
+}
+
+/// The same bytes with the work shared among threads. `progress` can stop it, which leaves everything as it was, too.
+pub fn XlsxFile.save_together(mut f: XlsxFile, progress: office_files.Progress) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let saving = f.start_save(progress)?
+    let made = std.tasks.par_map_dynamic(saving.jobs, 1) { job => f.try_job(saving, job, progress) }
+    f.finish_save(saving, move made)?
+}
+
+fn XlsxFile.start_save(mut f: XlsxFile, progress: office_files.Progress) -> Saving fails { Error } {
+    let saving = Saving { version: f.version() }
+    f.plan_save(mut saving, progress) catch { Error { message } => {
+        let _ = f.restore(saving.version)
+        fail error(message)
+    } }
+    saving
+}
+
+fn XlsxFile.finish_save(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Vec<MadePiece>, Error>>) -> Vec<u8> fails { Error } {
+    let bytes = f.write_file(saving, move made) catch { Error { message } => {
+        let _ = f.restore(saving.version)
+        fail error(message)
+    } }
+    let _ = f.restore(saving.version)
+    bytes
+}
+
+fn XlsxFile.plan_save(mut f: XlsxFile, mut saving: Saving, progress: office_files.Progress) fails { Error } {
+    let is_done: Vec<bool> = Vec.filled(f.texts.len(), false)
+    for index in 0..f.sheets.len() {
+        let .Some(place) = f.sheets[index].text else { continue }
+        if is_done[place] || !f.texts[place].is_ahead() { continue }
+        is_done[place] = true
+        // It isn't loaded when only something around the rows changed.
+        f.load_text(index, place, progress)?
+        let plan = f.texts[place].start_packing()?
+        plan.place = place
+        plan.part = f.sheets[index].part.clone()
+        saving.add_sheet(f.texts[place], move plan, progress)
+        go_on(progress)?
+    }
+    if saving.sheets.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() { return }
+    f.settle_package() catch { office_files.Error { message } => fail error(message) }
+    if f.string_count == f.saved_strings { return }
+    if f.packed_strings.is_none() {
+        let (start, texts) = f.start_of_strings()?
+        f.packed_strings = .Some(start)
+        saving.old_texts = texts
+    }
+    let .Some(start) = f.packed_strings else { fail error(UNREADABLE_STRINGS) }
+    saving.new_texts = f.new_strings(start.prefix)
+    for from in starts_of(saving.old_texts) { saving.jobs.push(.OldTexts { from, to: std.num.min(from + WORK_BYTES, saving.old_texts.len()) }) }
+    for from in starts_of(saving.new_texts) { saving.jobs.push(.NewTexts { from, to: std.num.min(from + WORK_BYTES, saving.new_texts.len()) }) }
+    progress.expect(saving.old_texts.len() + saving.new_texts.len())
+}
+
+fn starts_of(text: str) -> Vec<u64> { [i * WORK_BYTES for i in 0..(text.len() + WORK_BYTES - 1) / WORK_BYTES] }
+
+/// Fails when nobody waits for the file anymore.
+fn go_on(progress: office_files.Progress) fails { Error } { report(progress, 0)? }
+
+fn report(progress: office_files.Progress, amount: u64) fails { Error } {
+    progress.add(amount) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Adds the work for a sheet, in jobs of about [[WORK_BYTES]].
+fn Saving.add_sheet(mut saving: Saving, s: SheetText, move plan: SheetPlan, progress: office_files.Progress) {
+    let sheet = saving.sheets.len()
+    let (from, size) = (0u64, 0u64)
+    for i in 0..plan.todo.len() {
+        size += s.text_size(plan.todo[i])
+        if size < WORK_BYTES && i + 1 < plan.todo.len() { continue }
+        saving.jobs.push(.Sheet { sheet, from, to: i + 1 })
+        progress.expect(size)
+        from = i + 1
+        size = 0
+    }
+    saving.sheets.push(plan)
+}
+
+fn XlsxFile.try_job(f: XlsxFile, saving: Saving, job: SaveJob, progress: office_files.Progress) -> Result<Vec<MadePiece>, Error> {
+    try f.do_job(saving, job, progress)
+}
+
+fn XlsxFile.do_job(f: XlsxFile, saving: Saving, job: SaveJob, progress: office_files.Progress) -> Vec<MadePiece> fails { Error } {
+    match job {
+        .Sheet { sheet, from, to } => {
+            let plan: view SheetPlan = saving.sheets[sheet]
+            f.texts[plan.place].pack_some(plan.todo[from..to], progress)?
+        }
+        .OldTexts { from, to } => pack_texts(saving.old_texts, from, to, progress)?
+        .NewTexts { from, to } => pack_texts(saving.new_texts, from, to, progress)?
+    }
+}
+
+fn pack_texts(texts: [u8], from: u64, to: u64, progress: office_files.Progress) -> Vec<MadePiece> fails { Error } {
+    go_on(progress)?
+    let packed = office_files.Packed.new(texts[from..to])
+    report(progress, to - from)?
+    [MadePiece { packed }]
+}
+
+fn XlsxFile.write_file(mut f: XlsxFile, saving: Saving, move made: Vec<Result<Vec<MadePiece>, Error>>) -> Vec<u8> fails { Error } {
+    let for_sheets: Vec<Vec<MadePiece>> = [[] for _ in 0..saving.sheets.len()]
+    let (old, new) = (office_files.Packed.new(""), office_files.Packed.new(""))
+    let next: u64 = 0
+    for result in move made {
+        if !saving.old_texts.is_empty() && result.is_err() {
+            // What is known of the texts lacks some of them now.
+            f.packed_strings = .None
+        }
+        let pieces = (move result)?
+        let job = saving.jobs[next]
+        next += 1
+        for piece in move pieces {
+            match job {
+                .Sheet { sheet, .. } => for_sheets[sheet].push(move piece)
+                .OldTexts { .. } => old.append(piece.packed)
+                .NewTexts { .. } => new.append(piece.packed)
+            }
+        }
+    }
+    let parts: Vec<office_files.NewPart> = []
+    for i in 0..saving.sheets.len() {
+        let plan: view SheetPlan = saving.sheets[i]
+        let content = f.texts[plan.place].finish_packing(plan, std.mem.take(mut for_sheets[i]))?
+        parts.push(office_files.NewPart { name: plan.part.clone(), content })
+    }
+    if f.string_count > f.saved_strings {
+        let start = std.mem.take(mut f.packed_strings) ?? fail error(UNREADABLE_STRINGS)
+        start.head.append(old)
+        let content = start.head.clone()
+        content.append(new)
+        content.close(start.tail)
+        parts.push(office_files.NewPart { name: (f.strings_part ?? USUAL_STRINGS).clone(), content })
+        f.packed_strings = .Some(start)
+    }
+    f.package.save_with(parts) catch { office_files.Error { message } => fail error(message) }
+}
+
+// Texts
+
+/// The texts that the package doesn't have, as it would write them.
+fn XlsxFile.new_strings(f: XlsxFile, prefix: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in f.saved_strings..f.string_count {
+        out.push_str("<${prefix}si>")
+        let text = sheet_parts.escape_text(f.strings.get(i) ?? "")
+        push_text_element(mut out, prefix, ElementText { name: "t", attrs: space_of(text) }, text)
+        out.push_str("</${prefix}si>")
+    }
+    written(move out)
+}
+
+/// The attribute that a text needs so that nobody takes away the white space at its ends.
+fn space_of(text: str) -> str { if text.trim().len() != text.len() || text.contains("\n") { " xml:space=\"preserve\"" } else { "" } }
+
+/// The package's list of texts: what stands before it and after it, and the list.
+fn XlsxFile.start_of_strings(f: XlsxFile) -> (PackedStrings, str) fails { Error } {
+    let text = "${office_files.XML_START}<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"></sst>"
+    if f.strings_part is .Some(part) && f.package.has(part) {
+        text = f.package.text(part) catch { office_files.Error { message } => fail error(message) }
+    }
+    let r = office_files.XmlReader.new(text)
+    let tag: (u64, u64) = (0, 0)
+    let is_closed = false
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => fail error(UNREADABLE_STRINGS) }
+        if event == .Done { fail error(UNREADABLE_STRINGS) }
+        if event != .Start && event != .Empty { continue }
+        tag = (r.from, r.to)
+        is_closed = event == .Empty
+        break
+    }
+    let full = r.name()
+    let prefix = full[..full.len() - office_files.local_name(full).len()].clone()
+    // The counts are optional, and wrong now.
+    let attrs = plain_attributes(text[tag.0..tag.1].clone())?
+    let without = with_attr(with_attr(attrs, "count", .None), "uniqueCount", .None)
+    let head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>")
+    if is_closed { return (PackedStrings { head, tail: "</${prefix}sst>${text[tag.1..]}", prefix }, "") }
+    let end = std.bytes.rfind(text, "</${prefix}sst") ?? fail error(UNREADABLE_STRINGS)
+    if end < tag.1 { fail error(UNREADABLE_STRINGS) }
+    (PackedStrings { head, tail: text[end..].clone(), prefix }, text[tag.1..end].clone())
+}

@@ -18,7 +18,7 @@ pub struct Rows {
     /// Blocks with this key or a later one were made or changed since [[Rows.start_watching]]. 0 when nothing is watched.
     watched_from: u64 = 0
     /// The blocks at that time, and those of them that are not there any more.
-    watched: RowsBefore = RowsBefore {}
+    watched: Watched = Watched {}
 }
 
 @derive(Default)
@@ -26,6 +26,8 @@ pub struct Block {
     id: u64 = 0
     /// Names this state of the block in its [[Rows]]. Unlike `id`, no other block ever has it.
     key: u64 = 0
+    /// The key of the state that it was made from, if that was put aside.
+    from: u64 = 0
     /// How far the block moved since its rows were numbered.
     by: i64 = 0
     /// Sorted, never empty.
@@ -45,16 +47,6 @@ struct Facts {
     formulas: u64 = 0
     errors: u64 = 0
     extras: u64 = 0
-}
-
-@derive(Copy)
-struct BlockPlace { key: u64, by: i64 }
-
-/// What changed since [[Rows.watch]]. It has only the blocks of rows that are different.
-@derive(Default)
-pub struct RowsBefore {
-    order: Vec<BlockPlace> = []
-    old: Vec<Block> = []
 }
 
 /// Another number whenever the cells of the block change, and the same number only for the same cells and texts. Moving all
@@ -417,10 +409,11 @@ pub fn Rows.add_extra(mut r: Rows, move extra: CellExtra) -> u32 {
     r.extras.len().to_u32()
 }
 
-/// A block is about to change: what it was is kept for [[RowsBefore]].
+/// A block is about to change: what it was is kept for [[Rows.stop_watching]].
 fn Rows.touch(mut r: Rows, block: u64) {
     if r.blocks[block].key >= r.watched_from { return }
     r.watched.old.push(r.blocks[block].clone())
+    r.blocks[block].from = r.blocks[block].key
     r.blocks[block].key = r.new_key()
 }
 
@@ -788,64 +781,4 @@ pub fn Rows.settle(mut r: Rows) {
     for i in 0..r.blocks.len() {
         if !r.blocks[i].facts.is_tight { r.blocks[i].facts = r.blocks[i].count() }
     }
-}
-
-// Earlier states
-
-/// From now on keeps what is changed, for [[Rows.stop_watching]].
-pub fn Rows.start_watching(mut r: Rows) {
-    let order: Vec<BlockPlace> = Vec.with_capacity(r.blocks.len())
-    for b in r.blocks { order.push(BlockPlace { key: b.key, by: b.by }) }
-    r.watched = RowsBefore { order }
-    r.watched_from = r.next_key
-}
-
-/// What the rows were at [[Rows.start_watching]], to go back to. None when nothing was watched.
-pub fn Rows.stop_watching(mut r: Rows) -> Option<RowsBefore> {
-    if r.watched_from == 0 { return .None }
-    r.watched_from = 0
-    .Some(std.mem.take(mut r.watched))
-}
-
-/// Goes back to an earlier state and gives what the rows were until now, so that this can be undone too. Earlier states have
-/// to be used in the order in which they came. None, and no change, for one of other rows.
-pub fn Rows.go_back(mut r: Rows, move before: RowsBefore) -> Option<RowsBefore> {
-    let RowsBefore { order, old } = before
-    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
-    for i in 0..old.len() { places.insert(old[i].key, i << 1) }
-    for i in 0..r.blocks.len() {
-        if !places.contains(r.blocks[i].key) { places.insert(r.blocks[i].key, i << 1 | 1) }
-    }
-    for place in order {
-        if !places.contains(place.key) { return .None }
-    }
-    let now: Vec<BlockPlace> = Vec.with_capacity(r.blocks.len())
-    for b in r.blocks { now.push(BlockPlace { key: b.key, by: b.by }) }
-    let blocks: Vec<Block> = Vec.with_capacity(order.len())
-    let starts: Vec<u32> = Vec.with_capacity(order.len())
-    for place in order {
-        let .Some(at) = places.get_cloned(place.key) else { return .None }
-        let block = if at & 1 == 0 { std.mem.take(mut old[at >> 1]) } else { std.mem.take(mut r.blocks[at >> 1]) }
-        block.by = place.by
-        starts.push(block.first())
-        blocks.push(block)
-    }
-    let rest: Vec<Block> = []
-    for i in 0..r.blocks.len() {
-        if !r.blocks[i].numbers.is_empty() { rest.push(std.mem.take(mut r.blocks[i])) }
-    }
-    r.blocks = blocks
-    r.starts = starts
-    r.watched_from = 0
-    r.watched = RowsBefore {}
-    .Some(RowsBefore { order: now, old: rest })
-}
-
-/// The bytes that an earlier state takes, about.
-pub fn RowsBefore.bytes(b: RowsBefore) -> u64 {
-    let n = b.order.len() * 16
-    for block in b.old {
-        n += block.rows.len() * 80 + block.facts.cells * 24
-    }
-    n
 }

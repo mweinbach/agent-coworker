@@ -100,6 +100,54 @@ test "earlier states come back and can be left again" {
     assert empty.go_back(strange).is_none()
 }
 
+test "random changes can be undone and done again, and small ones take little memory" {
+    let random: u64 = 9
+    for _ in 0..8u64 {
+        let r = Rows {}
+        for row in 0u32..3000 { for col in 0u32..4 { put_number(mut r, row * 2, col, row.to_f64()) } }
+        let states: Vec<Rows> = [r.clone()]
+        let undo: Vec<RowsBefore> = []
+        for _ in 0..12u64 {
+            r.start_watching()
+            for _ in 0..1 + random % 4 {
+                random = mix(random, 77)
+                let row = (random >> 8).to_u32() % 6100
+                match random % 7 {
+                    0 => r.insert_rows(row, 1 + row % 3)
+                    1 => r.delete_rows(row, 1 + row % 900)
+                    2 => {
+                        let _ = r.take_row(row)
+                    }
+                    3 => r.insert_cols(1, 1)
+                    4 => for i in 0u32..40 { put_number(mut r, row + i, 0, 0.5) }
+                    _ => put_number(mut r, row, 5, 0.25)
+                }
+            }
+            undo.push(r.stop_watching() ?? RowsBefore {})
+            states.push(r.clone())
+        }
+        for _ in 0..2u64 {
+            let redo: Vec<RowsBefore> = []
+            for i in 0..12u64 {
+                redo.push(r.go_back(undo.pop()?) ?? RowsBefore {})
+                assert r == states[11 - i] && r.blocks.len() == r.starts.len()
+                for block in r.blocks { assert block.facts.cells == block.count().cells && block.used() == moved_area(block.count().used, block.by) }
+            }
+            for i in 0..12u64 {
+                undo.push(r.go_back(redo.pop()?) ?? RowsBefore {})
+                assert r == states[i + 1]
+            }
+        }
+    }
+    let r = Rows {}
+    for row in 0u32..100_000 { put_number(mut r, row, 0, 1.0) }
+    for i in 0..3u64 {
+        r.start_watching()
+        match i { 0 => put_number(mut r, 50_000, 1, 1.0), 1 => put_number(mut r, 100_000, 0, 1.0), _ => r.insert_rows(0, 1) }
+        assert (r.stop_watching() ?? RowsBefore {}).bytes() < 1_000
+    }
+}
+
 test "a block has another number only when its cells change" {
     let r = Rows {}
     for row in 0u32..1200 { put_number(mut r, row, 1, 1.0) }

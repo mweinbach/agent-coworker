@@ -77,6 +77,14 @@ test "cells without addresses follow each other" {
     assert s.to_text()?.contains("<c r=\"E1\"/>")
 }
 
+/// The packed part.
+fn packed_now(mut s: SheetText) -> office_files.Packed fails { Error } {
+    let progress = office_files.Progress.new()
+    let plan = s.start_packing()?
+    let made = s.pack_some(plan.todo, progress)?
+    s.finish_packing(plan, move made)?
+}
+
 /// A sheet of several blocks with a number, a text, and a formula in each row.
 fn long_sheet(rows: u64) -> SheetText fails { Error } {
     let out = std.bytes.Bytes.new()
@@ -175,7 +183,7 @@ test "broken sheets never trap and stay as they are" {
             let s = SheetText.from_text(text) catch { Error { .. } => continue }
             opened += 1
             let start = s.to_text()?
-            let packed = s.pack()?
+            let packed = packed_now(mut s)?
             assert text_of_packed(packed) == start && s.to_text()? == start
             // Looking at every cell may fail, and changes nothing.
             let _: std.BTreeMap<(u32, u32), str> = all_cells(mut s) catch { Error { .. } => std.BTreeMap.new() }
@@ -190,12 +198,12 @@ test "a change leaves all other blocks alone" {
     for r in 1..=20_000u64 { rows.push_str("<row r=\"$r\"><c r=\"A$r\"><v>$r</v></c><c r=\"B$r\"><f>A$r</f><v>$r</v></c></row>") }
     let text = written(move rows)
     let s = SheetText.from_text(sheet_with(text))?
-    let _ = s.pack()?
+    let _ = packed_now(mut s)?
     let old = s.places.clone()
     assert old.len() > 4
     let _ = s.version()
     s.set_cell(9_000, 0, number_cell("7")?)?
-    let _ = s.pack()?
+    let _ = packed_now(mut s)?
     let same: u64 = 0
     for i in 0..old.len() { if s.places[i] == old[i] { same += 1 } }
     assert same == old.len() - 1

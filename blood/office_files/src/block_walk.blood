@@ -1,0 +1,278 @@
+/// Finds the blocks of a deflate stream without unpacking it.
+namespace office_files
+
+/// Goes from one block of a stream to the next. It only counts what the blocks unpack to, which is much quicker than
+/// unpacking them.
+struct BlockWalk {
+    /// The bit after the last block.
+    at: u64 = 0
+    /// The bit where that block started.
+    from: u64 = 0
+    /// Bytes that all blocks so far unpack to.
+    size: u64 = 0
+    /// Whether that was the last block of the stream.
+    is_done: bool = false
+    /// How many blocks may follow. Each one needs tables, and a stream can have millions of empty ones.
+    left: u64 = 0
+    literals: Codes
+    distances: Codes
+}
+
+fn BlockWalk.new() -> BlockWalk { BlockWalk { literals: Codes { table: [] }, distances: Codes { table: [] } } }
+
+/// Starts with another stream.
+fn BlockWalk.start(mut w: BlockWalk, most_blocks: u64) {
+    w.at = 0
+    w.from = 0
+    w.size = 0
+    w.is_done = false
+    w.left = most_blocks
+}
+
+/// Goes over the next block. False when the stream isn't understood, or has too many blocks.
+fn BlockWalk.next(mut w: BlockWalk, stream: [u8]) -> bool {
+    if w.left == 0 { return false }
+    w.left -= 1
+    let most = stream.len * 8
+    let r = BitReader { data: stream, at: w.at }
+    if r.at + 3 > most { return false }
+    w.from = r.at
+    let is_last = r.take(1) == 1
+    let kind = r.take(2)
+    if kind == 0 {
+        r.at = (r.at + 7) / 8 * 8
+        let size = r.peek() & 0xffff
+        r.at += 32 + size * 8
+        w.size += size
+    } else {
+        if kind == 1 {
+            let lengths: [u8; 288] = [8; 288]
+            for i in 144..256 { lengths[i] = 9 }
+            for i in 256..280 { lengths[i] = 7 }
+            let distances: [u8; 32] = [5; 32]
+            if !w.literals.fill(lengths, .Literals) || !w.distances.fill(distances, .Distances) { return false }
+        } else if kind != 2 || !w.read_tables(mut r) {
+            return false
+        }
+        if !w.skip_codes(mut r, most) { return false }
+    }
+    if r.at > most { return false }
+    w.at = r.at
+    w.is_done = is_last
+    true
+}
+
+/// Reads the codes that a block has at its start.
+fn BlockWalk.read_tables(mut w: BlockWalk, mut r: BitReader) -> bool {
+    let literals = r.take(5) + 257
+    let distances = r.take(5) + 1
+    let count = r.take(4) + 4
+    let own: [u8; 19] = [0; 19]
+    for i in 0..count { own[LENGTH_ORDER[i].to_u64()] = r.take(3).to_u8() }
+    if !w.literals.fill(own, .Lengths) { return false }
+    // Each step adds at most 138 lengths.
+    let lengths: [u8; 512] = [0; 512]
+    let known: u64 = 0
+    while known < literals + distances {
+        let entry = w.literals.table[r.peek() & FIRST_MASK]
+        if entry == 0 { return false }
+        r.at += (entry & 0xff).to_u64()
+        let symbol = (entry >> 16).to_u64()
+        if symbol < 16 {
+            lengths[known] = symbol.to_u8()
+            known += 1
+            continue
+        }
+        let again: u8 = 0
+        let times: u64 = 0
+        if symbol == 16 {
+            if known == 0 { return false }
+            again = lengths[known - 1]
+            times = r.take(2) + 3
+        } else if symbol == 17 {
+            times = r.take(3) + 3
+        } else {
+            times = r.take(7) + 11
+        }
+        for i in known..known + times { lengths[i] = again }
+        known += times
+    }
+    if known != literals + distances { return false }
+    let all: [u8] = lengths
+    w.literals.fill(all[..literals], .Literals) && w.distances.fill(all[literals..known], .Distances)
+}
+
+/// Goes to the end of a block with codes.
+fn BlockWalk.skip_codes(mut w: BlockWalk, mut r: BitReader, most: u64) -> bool {
+    let literals: [u32] = w.literals.table
+    let distances: [u32] = w.distances.table
+    let size = w.size
+    while r.at < most {
+        // There are 57 bits or more: enough for two entries with literals and a length.
+        let bits = r.peek()
+        let entry = literals[bits & FIRST_MASK]
+        if entry & KIND == LITERAL {
+            size += (entry >> 16).to_u64()
+            r.at += (entry & 0xff).to_u64()
+            bits = bits >> (entry & 0xff).to_u64()
+            entry = literals[bits & FIRST_MASK]
+            if entry & KIND == LITERAL {
+                size += (entry >> 16).to_u64()
+                r.at += (entry & 0xff).to_u64()
+                bits = bits >> (entry & 0xff).to_u64()
+                entry = literals[bits & FIRST_MASK]
+            }
+        }
+        if entry & KIND == LONG { entry = literals[(entry >> 16).to_u64() + ((bits >> FIRST_BITS) & (entry & 0xff).to_u64())] }
+        r.at += (entry & 0xff).to_u64()
+        let kind = entry & KIND
+        if kind == LITERAL {
+            size += (entry >> 16).to_u64()
+            continue
+        }
+        if kind == END {
+            w.size = size
+            return true
+        }
+        if kind != LENGTH { return false }
+        let code = ((entry >> 8) & 15).to_u64()
+        let extra = (entry & 0xff).to_u64() - code
+        size += (entry >> 16).to_u64() + ((bits >> code) & ((1u64 << extra) - 1))
+        bits = r.peek()
+        entry = distances[bits & FIRST_MASK]
+        if entry & KIND == LONG { entry = distances[(entry >> 16).to_u64() + ((bits >> FIRST_BITS) & (entry & 0xff).to_u64())] }
+        if entry == 0 { return false }
+        r.at += (entry & 0xff).to_u64()
+    }
+    false
+}
+
+/// Bits of a packed stream.
+@derive(Copy)
+struct BitReader { data: [u8], at: u64 = 0 }
+
+/// The next 57 bits or more. After the end come zeros.
+@inline
+fn BitReader.peek(r: BitReader) -> u64 {
+    let at = r.at / 8
+    if at + 8 <= r.data.len { return std.bytes.load_u64_le(r.data, at) >> (r.at % 8) }
+    let bits: u64 = 0
+    for i in at..r.data.len { bits = bits | (r.data[i].to_u64() << ((i - at) * 8)) }
+    bits >> (r.at % 8)
+}
+
+@inline
+fn BitReader.take(mut r: BitReader, count: u64) -> u64 {
+    let bits = r.peek() & ((1u64 << count) - 1)
+    r.at += count
+    bits
+}
+
+/// What the codes in a table stand for.
+@derive(Copy, Eq)
+enum CodeKind { Lengths, Literals, Distances }
+
+/// What to do for the next bits, by the first 11 of them.
+///
+/// An entry has the bits to go on by in its lowest byte, then 4 bits with the length of the code alone, 4 bits with its kind,
+/// and 16 bits with a value: how many literals there are, the smallest length of a copy, or a symbol. An entry of the kind
+/// `LONG` leads to a second table for longer codes: the value is where that starts, and the lowest byte the mask for its
+/// bits. 0 stands for bits that are no code.
+struct Codes { table: Vec<u32> }
+
+priv const FIRST_BITS: u64 = 11
+priv const FIRST_SIZE: u64 = 2048
+priv const FIRST_MASK: u64 = 2047
+priv const KIND: u32 = 0xf000
+priv const LITERAL: u32 = 0x1000
+priv const END: u32 = 0x2000
+priv const LENGTH: u32 = 0x3000
+priv const LONG: u32 = 0x4000
+
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The entry for a symbol whose code has some bits, or 0 for one that can't be used.
+fn entry_of(kind: CodeKind, symbol: u64, bits: u64) -> u32 {
+    let (extra, own, value) = match kind {
+        .Lengths => (0u64, LITERAL, symbol)
+        .Distances => {
+            if symbol >= std.compress.deflate.DIST_EXTRA.len { return 0 }
+            (std.compress.deflate.DIST_EXTRA[symbol].to_u64(), LENGTH, 0u64)
+        }
+        .Literals => {
+            if symbol < 256 {
+                (0u64, LITERAL, 1u64)
+            } else if symbol == 256 {
+                (0u64, END, 0u64)
+            } else {
+                let at = symbol - 257
+                if at >= std.compress.deflate.LENGTH_EXTRA.len { return 0 }
+                (std.compress.deflate.LENGTH_EXTRA[at].to_u64(), LENGTH, std.compress.deflate.LENGTH_BASE[at].to_u64())
+            }
+        }
+    }
+    (bits + extra).to_u32() | (bits << 8).to_u32() | own | (value << 16).to_u32()
+}
+
+/// Makes the table from the length of each symbol's code. False when these lengths are no code.
+fn Codes.fill(mut c: Codes, lengths: [u8], kind: CodeKind) -> bool {
+    let counts: [u64; 16] = [0; 16]
+    for i in 0..lengths.len { counts[lengths[i].to_u64() & 15] += 1 }
+    counts[0] = 0
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    let longest: u64 = 1
+    for length in 1..16 {
+        code = (code + counts[length - 1]) << 1
+        next[length] = code
+        if counts[length] > 0 { longest = length }
+        if code + counts[length] > 1u64 << length { return false }
+    }
+    c.table.clear()
+    c.table.reserve(FIRST_SIZE)
+    for _ in 0..FIRST_SIZE { c.table.push(0) }
+    let second = 1u64 << (longest.saturating_sub(FIRST_BITS))
+    for symbol in 0..lengths.len {
+        let length = lengths[symbol].to_u64() & 15
+        if length == 0 { continue }
+        // Codes come with their first bit first.
+        let at = std.compress.deflate.reverse_bits(next[length].to_u32(), length).to_u64()
+        next[length] += 1
+        let entry = entry_of(kind, symbol, length)
+        if length <= FIRST_BITS {
+            while at < FIRST_SIZE {
+                c.table[at] = entry
+                at += 1u64 << length
+            }
+            continue
+        }
+        let first = at & FIRST_MASK
+        if c.table[first] == 0 {
+            c.table[first] = (c.table.len() << 16).to_u32() | LONG | (second - 1).to_u32()
+            for _ in 0..second { c.table.push(0) }
+        }
+        let start = (c.table[first] >> 16).to_u64()
+        at = at >> FIRST_BITS
+        while at < second {
+            c.table[start + at] = entry
+            at += 1u64 << (length - FIRST_BITS)
+        }
+    }
+    if kind == .Literals { c.join_literals() }
+    true
+}
+
+/// Two literals whose codes fit into the first bits together get one entry.
+fn Codes.join_literals(mut c: Codes) {
+    // Entries further down are still for one symbol.
+    for i in 1..=FIRST_SIZE {
+        let at = FIRST_SIZE - i
+        let entry = c.table[at]
+        if entry & KIND != LITERAL { continue }
+        let bits = (entry & 0xff).to_u64()
+        let after = c.table[at >> bits]
+        if after & KIND != LITERAL || (entry >> 16) + (after >> 16) != 2 { continue }
+        let sum = bits + (after & 0xff).to_u64()
+        if sum <= FIRST_BITS { c.table[at] = sum.to_u32() | LITERAL | (2u32 << 16) }
+    }
+}

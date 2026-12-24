@@ -329,6 +329,11 @@ fn Run.load(mut r: Run, book: sheet_model.Workbook, mut f: Formulas, places: Opt
     }
 }
 
+/// Reads all formulas of a workbook. The first calculation does it otherwise.
+pub fn Formulas.get_ready(mut f: Formulas, book: sheet_model.Workbook) {
+    for sheet in book.sheets { for block in sheet.rows.blocks() { if block.formula_count() > 0 { let _ = f.info_of(sheet.rows, block) } } }
+}
+
 /// What is known about a block, which is read when it is new.
 fn Formulas.info_of(mut f: Formulas, rows: sheet_model.Rows, block: sheet_model.Block) -> u64 {
     let number = number_of_block(block)
@@ -804,11 +809,14 @@ fn Run.store_array(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc, id: 
     let old = r.arrays[at].area
     let area = old
     if r.arrays[at].spills {
+        // `=A:A` below the first row would leave the sheet. Its used part would make the sheet longer each time.
+        let full = result.full()
+        let is_outside = key.row.saturating_add(full.rows - 1) >= sheet_model.MAX_ROWS || key.col.saturating_add(full.cols - 1) >= sheet_model.MAX_COLS
         area.bottom = key.row.saturating_add(result.rows - 1)
         area.right = key.col.saturating_add(result.cols - 1)
         // Every merged area is looked at.
         c.left = c.left.saturating_sub(book.sheets[sheet].merges.len() / 16)
-        if area.bottom >= sheet_model.MAX_ROWS || area.right >= sheet_model.MAX_COLS || is_blocked(book.sheets[sheet], area, old, key) {
+        if is_outside || is_blocked(book.sheets[sheet], area, old, key) {
             area = sheet_model.Area.cell(key.row, key.col)
             result = Array.single(.Error(.Spill))
         }

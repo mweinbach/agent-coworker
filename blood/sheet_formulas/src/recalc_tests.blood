@@ -177,6 +177,44 @@ test "arrays grow, shrink and do not overwrite" {
     assert shown_at(book, 1, 2) == "2"
 }
 
+test "whole columns fit only from the first row on" {
+    let cases: [(str, str); 17] = [
+        ("(A:A)", "#SPILL!"), ("A:A", "#SPILL!"), ("A:A*2", "#SPILL!"), ("SORT(A:A)", "#SPILL!"), ("SORTBY(A:A,-A:A)", "#SPILL!")
+        ("DROP(A:A,1)", "#SPILL!"), ("DROP(A:A,2)", "3"), ("HSTACK(A1:A2,A:A)", "#SPILL!"), ("VSTACK(1,A:A)", "#SPILL!"), ("TRANSPOSE(A:A)", "#SPILL!")
+        ("IF(A:A>1,A:A)", "#SPILL!"), ("(2:2)", "#SPILL!")
+        // These have as many rows as there are values.
+        ("SUM(A:A)", "6"), ("FILTER(A:A,A:A>1)", "2"), ("UNIQUE(A:A)", "1"), ("TAKE(A:A,2)", "1"), ("CHOOSEROWS(A:A,1,2,3)", "1")
+    ]
+    let wrong = ""
+    for given in cases {
+        let book = sheet_with(["A1: 1", "A2: 2", "A3: 3", "D3: =${given.0}"])
+        make_array(mut book, 2, 3)
+        let formulas = Formulas.new()
+        for _ in 0..3 { let _ = recalculate_all(mut book, SOME_TIME, mut formulas) }
+        let shown = shown_at(book, 2, 3)
+        if shown != given.1 { wrong.push("${given.0} gives $shown; ") }
+        assert (book.sheets[0].rows.last() ?? 0) <= 5
+    }
+    assert wrong == ""
+    // From the first row on they fit, and the sheet does not grow either.
+    let book = sheet_with(["A1: 1", "A2: 2", "A3: 3", "B1: =(A:A)"])
+    make_array(mut book, 0, 1)
+    let formulas = Formulas.new()
+    for _ in 0..3 { let _ = recalculate_all(mut book, SOME_TIME, mut formulas) }
+    assert shown_at(book, 2, 1) == "3"
+    assert book.sheets[0].rows.last() == .Some(2)
+    // Other sheets are as long.
+    let more = sheet_with(["B2: =(Other!A:A)", "B5: =Other!A:A+1"])
+    let other = sheet_model.Sheet.named("Other")
+    other.rows.set_value(0, 0, .Number(4.0))
+    more.sheets.push(other)
+    make_array(mut more, 1, 1)
+    make_array(mut more, 4, 1)
+    let _ = recalculate_all(mut more, SOME_TIME, mut formulas)
+    assert shown_at(more, 1, 1) == "#SPILL!"
+    assert shown_at(more, 4, 1) == "#SPILL!"
+}
+
 test "what uses the new cells of an array is calculated after it" {
     let book = sheet_with(["A1: =SUM(C1:C9)", "B1: =C3*2", "C1: =SEQUENCE(D1)", "D1: 2"])
     make_array(mut book, 0, 2)

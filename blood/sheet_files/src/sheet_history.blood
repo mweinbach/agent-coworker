@@ -15,18 +15,83 @@ pub fn SheetText.version(mut s: SheetText) -> SheetVersion {
     if !s.states.is_empty() {
         if !s.is_changed && s.states[s.at].frame == frame { return SheetVersion { state: s.states[s.at].state } }
         s.is_ahead = true
-        if s.at + 1 < s.states.len() {
-            // What was undone can't be done again after another change.
-            s.states.truncate(s.at + 1)
-            s.free_blocks()
-        }
+        // What was undone can't be done again after another change.
+        if s.at + 1 < s.states.len() { s.forget_after(s.at) }
     }
-    s.states.push(SheetState { state: s.next_state, places: s.places.clone(), frame, is_ahead: s.is_ahead, epoch: s.epoch })
+    if !s.states.is_empty() { s.states[s.at].next = PlacesChange.between(s.marked, s.places) }
+    s.states.push(SheetState { state: s.next_state, frame, is_ahead: s.is_ahead, epoch: s.epoch })
     s.at = s.states.len() - 1
+    s.marked = s.places.clone()
+    s.put_away()
+    s.put_aside = 0
     s.next_state += 1
     s.epoch += 1
     s.is_changed = false
     SheetVersion { state: s.states[s.at].state }
+}
+
+/// The difference between two lists of places.
+fn PlacesChange.between(old: [Place], new: [Place]) -> PlacesChange {
+    let least = std.num.min(old.len, new.len)
+    let c = PlacesChange {}
+    while c.start < least && old[c.start] == new[c.start] { c.start += 1 }
+    let same: u64 = 0
+    if c.start < least {
+        c.moved = new[new.len - 1].moved - old[old.len - 1].moved
+        while same < least - c.start {
+            let (a, b) = (old[old.len - 1 - same], new[new.len - 1 - same])
+            if a.block != b.block || b.moved - a.moved != c.moved { break }
+            same += 1
+        }
+    }
+    for i in c.start..old.len - same { c.old.push(old[i]) }
+    for i in c.start..new.len - same { c.new.push(new[i]) }
+    c
+}
+
+/// Takes one of the two lists and gives the other one.
+fn PlacesChange.apply(c: PlacesChange, places: [Place], is_back: bool) -> Vec<Place> {
+    let there = if is_back { c.new.len() } else { c.old.len() }
+    let moved = if is_back { -c.moved } else { c.moved }
+    let out: Vec<Place> = Vec.with_capacity(places.len + c.old.len() + c.new.len())
+    for i in 0..c.start { out.push(places[i]) }
+    if is_back { for p in c.old { out.push(p) } } else { for p in c.new { out.push(p) } }
+    for i in c.start + there..places.len { out.push(Place { block: places[i].block, moved: places[i].moved + moved }) }
+    out
+}
+
+/// Packs some of the blocks that small changes left taken apart, but for the last ones, which may change again. A large change
+/// leaves many, and those wait for the next ones.
+fn SheetText.put_away(mut s: SheetText) {
+    let count = std.num.min(s.open.len().saturating_sub(8), 16)
+    for i in 0..count {
+        let block = s.open[i].to_u64()
+        // A block that can't be written stays as it is, and saving says why.
+        if (try s.close(block)).is_ok() { s.put_aside(block) }
+    }
+    s.open = s.open.slice(count, s.open.len())
+}
+
+/// The places of a state.
+fn SheetText.places_at(s: SheetText, state: u64) -> Vec<Place> {
+    let places = s.marked.clone()
+    let at = s.at
+    while at > state {
+        at -= 1
+        places = s.states[at].next.apply(places, true)
+    }
+    while at < state {
+        places = s.states[at].next.apply(places, false)
+        at += 1
+    }
+    places
+}
+
+/// Forgets the states after one, and the blocks that only they have.
+fn SheetText.forget_after(mut s: SheetText, state: u64) {
+    s.states.truncate(state + 1)
+    s.states[state].next = PlacesChange {}
+    s.free_blocks()
 }
 
 fn SheetText.state_of(s: SheetText, version: SheetVersion) -> Option<u64> {
@@ -56,13 +121,11 @@ pub fn SheetText.restore(mut s: SheetText, version: SheetVersion) -> bool {
         // The frame can't go to any later state again.
         let count = s.at + 1
         while count < s.states.len() && s.states[count].frame == s.states[s.at].frame { count += 1 }
-        if count < s.states.len() {
-            s.states.truncate(count)
-            s.free_blocks()
-        }
+        if count < s.states.len() { s.forget_after(count - 1) }
     }
     if !s.frame.restore(s.states[place].frame) { return false }
-    s.places = s.states[place].places.clone()
+    s.marked = s.places_at(place)
+    s.places = s.marked.clone()
     s.is_ahead = s.states[place].is_ahead
     s.at = place
     if s.is_changed {
@@ -86,7 +149,7 @@ pub fn SheetText.forget_before(mut s: SheetText, version: SheetVersion) {
 pub fn SheetText.cost_since(s: SheetText, version: SheetVersion) -> u64 {
     let .Some(place) = s.state_of(version) else { return 0 }
     let cost = s.frame.cost_since(s.states[place].frame)
-    for i in place..s.states.len() { cost += s.states[i].places.len() * 16 }
+    for i in place..s.states.len() { cost += 200 + (s.states[i].next.old.len() + s.states[i].next.new.len()) * 16 }
     let at = s.blocks.len()
     while at > 0 && s.blocks[at - 1].epoch > s.states[place].epoch {
         at -= 1
@@ -113,7 +176,11 @@ fn SheetText.empty_block(mut s: SheetText, block: u64) {
 fn SheetText.free_blocks(mut s: SheetText) {
     let is_used: Vec<bool> = Vec.filled(s.blocks.len(), false)
     for p in s.places { is_used[p.block.to_u64()] = true }
-    for state in s.states { for p in state.places { is_used[p.block.to_u64()] = true } }
+    for p in s.marked { is_used[p.block.to_u64()] = true }
+    for state in s.states {
+        for p in state.next.old { is_used[p.block.to_u64()] = true }
+        for p in state.next.new { is_used[p.block.to_u64()] = true }
+    }
     for block in 0..s.blocks.len() { if !is_used[block] { s.empty_block(block) } }
 }
 
@@ -128,13 +195,9 @@ fn SheetText.split_large(mut s: SheetText) fails { Error } {
     let is_split = false
     for i in 0..s.places.len() {
         let block = s.places[i].block.to_u64()
-        let size = match s.blocks[block].held {
-            .Whole { .. } => 0
-            .Text(text) => text.len()
-            .Packed(packed) | .Draft(packed) => packed.len()
-            .Open => s.blocks[block].rows.text.len() - s.blocks[block].rows.waste
-        }
-        if size <= 4 * s.sizes.block || s.blocks[block].first == s.blocks[block].last {
+        let size = s.block_size(block)
+        if s.blocks[block].held is .Open { size -= s.blocks[block].rows.waste }
+        if s.blocks[block].held is .Whole { .. } || size <= 4 * s.sizes.block || s.blocks[block].first == s.blocks[block].last {
             places.push(s.places[i])
             continue
         }
@@ -162,7 +225,10 @@ fn SheetText.split_large(mut s: SheetText) fails { Error } {
 /// Changes how the blocks of the present state are kept, not what they say.
 fn SheetText.replace_places(mut s: SheetText, places: Vec<Place>) {
     s.places = places.clone()
-    if !s.is_changed && !s.states.is_empty() { s.states[s.at].places = places.clone() }
+    if s.is_changed || s.states.is_empty() { return }
+    if s.at > 0 { s.states[s.at - 1].next = PlacesChange.between(s.places_at(s.at - 1), places) }
+    if s.at + 1 < s.states.len() { s.states[s.at].next = PlacesChange.between(places, s.places_at(s.at + 1)) }
+    s.marked = places.clone()
 }
 
 /// The text before the rows and after them.
@@ -185,60 +251,13 @@ pub fn SheetText.to_text(s: SheetText) -> str fails { Error } {
     let (head, tail) = s.ends()?
     let out = std.bytes.Bytes.new()
     out.push_str(head)
-    for p in s.places { s.push_block(mut out, p.block.to_u64(), p.moved)? }
+    let near = NearText {}
+    for at in 0..s.places.len() {
+        s.look_ahead(at, mut near)
+        s.push_block(mut out, s.places[at].block.to_u64(), s.places[at].moved, near)?
+    }
     out.push_str(tail)
     written(move out)
-}
-
-/// The part as it goes into a file. Blocks that were packed before are used again.
-fn SheetText.pack(mut s: SheetText) -> office_files.Packed fails { Error } {
-    s.must_be_loaded()?
-    s.split_large()?
-    let (head, tail) = s.ends()?
-    let area = s.bounds()? ?? sheet_model.Area {}
-    let out = office_files.Packed.new(with_dimension(head, area, s.prefix)?)
-    let places: Vec<Place> = []
-    for i in 0..s.places.len() {
-        let p = s.places[i]
-        let block = p.block.to_u64()
-        if s.blocks[block].is_same { s.close(block)? }
-        if p.moved == 0 && s.blocks[block].held is .Packed(packed) {
-            out.append(packed)
-            places.push(p)
-            continue
-        }
-        let packed = office_files.Packed.new(s.block_text(block, p.moved)?)
-        out.append(packed)
-        if p.moved == 0 {
-            s.empty_block(block)
-            s.blocks[block].held = .Packed(packed)
-            places.push(p)
-        } else {
-            let own = Block {
-                held: .Packed(packed), first: p.first(s.blocks[block]), last: p.last(s.blocks[block])
-                has_formulas: s.blocks[block].has_formulas, has_marks: s.blocks[block].has_marks, bounds: .Some(s.bounds_of(block)?.moved(p.moved)), epoch: s.blocks[block].epoch
-            }
-            // A block of an older state stays as it is, as others may have it at another place.
-            s.blocks.push(own)
-            places.push(Place { block: (s.blocks.len() - 1).to_u32() })
-        }
-    }
-    s.replace_places(places)
-    s.drop_whole()
-    out.close(tail)
-    out
-}
-
-/// Frees the text of the part as it was read. Older states that need some of it get it packed.
-fn SheetText.drop_whole(mut s: SheetText) {
-    if s.whole.is_empty() { return }
-    for block in 0..s.blocks.len() {
-        if s.blocks[block].held is .Whole { from, to } {
-            s.blocks[block].held = .Draft(office_files.Packed.quick(s.whole[from..to]))
-        }
-        if s.blocks[block].source is .Whole { .. } { s.blocks[block].source = .Open }
-    }
-    s.whole = ""
 }
 
 fn Bounds.moved(b: Bounds, by: i64) -> Bounds {

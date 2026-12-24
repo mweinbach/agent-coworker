@@ -1,9 +1,8 @@
-/// Changes to an open workbook: its shared texts and styles, undo, and saving.
+/// Changes to an open workbook: its shared texts and styles, and undo.
 namespace sheet_files
 
 const USUAL_STRINGS: str = "xl/sharedStrings.xml"
 const TYPES: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
-const UNREADABLE_STRINGS: str = "The workbook's list of texts cannot be read."
 
 /// A state of an open workbook, for [[XlsxFile.restore]].
 @derive(Copy, Eq, Show)
@@ -17,9 +16,6 @@ struct FileState {
     string_count: u64
     styles_tree: Option<u64>
 }
-
-/// The list of texts as it is in the package, ready for more.
-struct PackedStrings { head: office_files.Packed, tail: str, prefix: str }
 
 // Texts
 
@@ -61,60 +57,6 @@ fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
 /// Whether the text with a number has only this content.
 fn XlsxFile.has_string(f: XlsxFile, number: u64, text: str) -> bool {
     if f.strings.get(number) is .Some(own) { own == text && f.strings.runs(number).is_none() } else { false }
-}
-
-/// The package's list of texts with the new ones.
-fn XlsxFile.pack_strings(mut f: XlsxFile) -> office_files.Packed fails { Error } {
-    if f.packed_strings.is_none() { f.packed_strings = .Some(f.start_of_strings()?) }
-    let .Some(start) = f.packed_strings else { fail error(UNREADABLE_STRINGS) }
-    let out = std.bytes.Bytes.new()
-    for i in f.saved_strings..f.string_count {
-        out.push_str("<${start.prefix}si>")
-        let text = sheet_parts.escape_text(f.strings.get(i) ?? "")
-        push_text_element(mut out, start.prefix, ElementText { name: "t", attrs: space_of(text) }, text)
-        out.push_str("</${start.prefix}si>")
-    }
-    let packed = start.head.clone()
-    packed.append(office_files.Packed.new(out))
-    packed.close(start.tail)
-    packed
-}
-
-/// The attribute that a text needs so that nobody takes away the white space at its ends.
-fn space_of(text: str) -> str { if text.trim().len() != text.len() || text.contains("\n") { " xml:space=\"preserve\"" } else { "" } }
-
-fn XlsxFile.start_of_strings(f: XlsxFile) -> PackedStrings fails { Error } {
-    let text = "${office_files.XML_START}<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"></sst>"
-    if f.strings_part is .Some(part) && f.package.has(part) {
-        text = f.package.text(part) catch { office_files.Error { message } => fail error(message) }
-    }
-    let r = office_files.XmlReader.new(text)
-    let tag: (u64, u64) = (0, 0)
-    let is_closed = false
-    loop {
-        let event = r.next() catch { office_files.Error { .. } => fail error(UNREADABLE_STRINGS) }
-        if event == .Done { fail error(UNREADABLE_STRINGS) }
-        if event != .Start && event != .Empty { continue }
-        tag = (r.from, r.to)
-        is_closed = event == .Empty
-        break
-    }
-    let full = r.name()
-    let prefix = full[..full.len() - office_files.local_name(full).len()].clone()
-    // The counts are optional, and wrong now.
-    let attrs = plain_attributes(text[tag.0..tag.1].clone())?
-    let without = with_attr(with_attr(attrs, "count", .None), "uniqueCount", .None)
-    let made = PackedStrings { head: office_files.Packed.new(""), tail: "", prefix: prefix.clone() }
-    if is_closed {
-        made.head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>")
-        made.tail = "</${prefix}sst>${text[tag.1..]}"
-    } else {
-        let end = std.bytes.rfind(text, "</${prefix}sst") ?? fail error(UNREADABLE_STRINGS)
-        if end < tag.1 { fail error(UNREADABLE_STRINGS) }
-        made.head = office_files.Packed.new("${text[..tag.0]}<${prefix}sst$without>${text[tag.1..end]}")
-        made.tail = text[end..].clone()
-    }
-    made
 }
 
 // Styles
@@ -221,51 +163,7 @@ pub fn XlsxFile.cost_since(f: XlsxFile, version: FileVersion) -> u64 {
     cost
 }
 
-// Saving
-
-/// A part that goes into the file in place of the one in the package.
-struct NewPart { name: str, content: office_files.Packed }
-
-/// The file as it is now. Nothing about the open workbook changes, and what didn't change is taken over as it is packed.
-/// Without any change these are the bytes that were opened.
-pub fn XlsxFile.save(mut f: XlsxFile) -> Vec<u8> fails { Error } {
-    let version = f.version()
-    let bytes = f.write_file() catch { Error { message } => {
-        let _ = f.restore(version)
-        fail error(message)
-    } }
-    let _ = f.restore(version)
-    bytes
-}
-
-fn XlsxFile.write_file(mut f: XlsxFile) -> Vec<u8> fails { Error } {
-    let parts: Vec<NewPart> = []
-    let is_done: Vec<bool> = Vec.filled(f.texts.len(), false)
-    for sheet in f.sheets {
-        let .Some(place) = sheet.text else { continue }
-        if is_done[place] || !f.texts[place].is_ahead() { continue }
-        is_done[place] = true
-        if !f.texts[place].is_loaded() {
-            // Only something around the rows changed.
-            let text = f.package.text(sheet.part) catch { office_files.Error { message } => fail error(message) }
-            f.texts[place].load(text)?
-        }
-        parts.push(NewPart { name: sheet.part.clone(), content: f.texts[place].pack()? })
-    }
-    if parts.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() { return f.saved()? }
-    f.settle_package() catch { office_files.Error { message } => fail error(message) }
-    if f.string_count > f.saved_strings {
-        let part = (f.strings_part ?? USUAL_STRINGS).clone()
-        parts.push(NewPart { name: part, content: f.pack_strings()? })
-    }
-    let bytes = f.saved()?
-    if parts.is_empty() { return bytes }
-    with_parts(move bytes, parts) catch { office_files.Error { message } => fail error(message) }
-}
-
-fn XlsxFile.saved(f: XlsxFile) -> Vec<u8> fails { Error } {
-    f.package.save() catch { office_files.Error { message } => fail error(message) }
-}
+// The package before saving
 
 fn XlsxFile.add_string_part(mut f: XlsxFile, part: str) fails { office_files.Error } {
     f.package.add_part(part, "$TYPES.sharedStrings+xml", "<sst/>")?
@@ -296,27 +194,4 @@ fn XlsxFile.settle_package(mut f: XlsxFile) fails { office_files.Error } {
 fn XlsxFile.can_settle(mut f: XlsxFile) -> bool {
     let result: Result<(), office_files.Error> = try f.settle_package()
     result.is_ok()
-}
-
-/// A file with other contents for some of its parts.
-fn with_parts(move bytes: Vec<u8>, parts: [NewPart]) -> Vec<u8> fails { office_files.Error } {
-    let archive = office_files.Archive.open(move bytes, .Workbook)?
-    let out = office_files.ArchiveWriter.new()
-    for i in 0..parts.len {
-        if parts[i].content.len() > office_files.MAX_CELLS_PART { fail office_files.Error { message: "The file would become too large to open again." } }
-    }
-    let is_written: Vec<bool> = Vec.filled(parts.len, false)
-    for at in 0..archive.entries().len {
-        let name = archive.entries()[at].name.clone()
-        let own: Option<u64> = .None
-        for i in 0..parts.len { if std.text.ascii_lower_str(parts[i].name) == std.text.ascii_lower_str(name) { own = .Some(i) } }
-        if own is .Some(i) {
-            out.add_packed(name, parts[i].content)
-            is_written[i] = true
-        } else {
-            out.add_entry(archive, at)
-        }
-    }
-    for i in 0..parts.len { if !is_written[i] { fail office_files.Error { message: "The file has no part ${parts[i].name}." } } }
-    out.finish(archive.comment())?
 }

@@ -10,8 +10,17 @@
 /// - [[read_block]] and [[range_of]] find what a chart shows in the cells, and [[read_slicers]] and [[new_cache]] read and
 ///   write slicers and timelines.
 ///
-/// Sheets are read one after the other on one thread. That is as quick as Rust on many: reading is mostly one pass over the
-/// text. Only packing a sheet that changed everywhere would gain from more threads.
+/// ## Large sheets
+///
+/// - Sheets are read one after the other on one thread. That is as quick as Rust: it is mostly one pass over the text.
+/// - The packed bytes of a large sheet stay, and what didn't change goes from there into the new file. Only the blocks that
+///   changed, and some text next to them, are packed again. So a part that was changed has other packed bytes than one that is
+///   packed at once, and unpacks to the same text.
+/// - [[XlsxFile.read_together]] finds the places in these bytes while the rows are read, and [[XlsxFile.save_together]] packs
+///   blocks at the same time. Both need `std.tasks.Tasks`. Without them the first change does the one, and one thread the other.
+///   How many threads there are makes no difference in the file.
+/// - Blocks that small changes made are packed soon, so a step of undo takes some 17 KB. For a large change they are packed
+///   when it is saved.
 ///
 /// ## Different from Rust on purpose
 ///

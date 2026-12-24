@@ -50,7 +50,7 @@ struct OpenRows {
 }
 
 /// Roughly the memory that they take.
-fn OpenRows.size(o: OpenRows) -> u64 { o.text.len() + o.rows.len() * 32 + o.parts.len() * 256 }
+fn OpenRows.size(o: OpenRows) -> u64 { o.text.len() + o.rows.len() * 48 + o.parts.len() * 400 }
 
 /// The end of a cell whose start tag ends at `at`.
 fn cell_end(text: str, start: u64, at: u64, to: u64, tags: Tags) -> u64 fails { Error } {
@@ -179,14 +179,14 @@ fn read_address(b: [u8], text: str, tag: TagSpan) -> Option<(u32, u32)> {
     .Some((area.top, area.left))
 }
 
-/// Takes the row in `text[from..to]` apart.
-fn RowParts.new(text: str, from: u64, to: u64, tags: Tags) -> RowParts fails { Error } {
+/// Takes the row in `text[from..to]` apart. It gets room for `room` cells at first.
+fn RowParts.new(text: str, from: u64, to: u64, tags: Tags, room: u64) -> RowParts fails { Error } {
     let s = Scan.part(text, from, to)
     let row_tag: [u8] = tags.row
     let cell_tag: [u8] = tags.cell
     if !s.open(row_tag) { fail unreadable_cells("A row does not start.") }
     let tag = read_tag(mut s)?
-    let parts = RowParts { attrs: plain_attributes(text[from..tag.to])?, cells: [] }
+    let parts = RowParts { attrs: plain_attributes(text[from..tag.to])?, cells: Vec.with_capacity(room) }
     if tag.is_closed { return parts }
     let next_col: u32 = 0
     loop {
@@ -217,7 +217,9 @@ fn RowParts.new(text: str, from: u64, to: u64, tags: Tags) -> RowParts fails { E
 fn OpenRows.parts_at(mut o: OpenRows, at: u64, tags: Tags) -> u64 fails { Error } {
     let row = o.rows[at]
     if row.parts == 0 {
-        let parts = RowParts.new(o.text, row.from, row.to, tags)?
+        // Rows next to each other often have the same cells.
+        let room = if o.parts.is_empty() { 0 } else { std.num.min(o.parts[o.parts.len() - 1].cells.len(), 64) }
+        let parts = RowParts.new(o.text, row.from, row.to, tags, room)?
         o.parts.push(parts)
         o.rows[at].parts = o.parts.len().to_u32()
     }

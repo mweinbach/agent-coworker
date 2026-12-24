@@ -406,6 +406,14 @@ fn Package.entry_packed(p: Package, at: u64) -> Option<Packed> {
     .Some(Packed { deflated, crc: p.archive.entries[place].crc, size: p.archive.entries[place].size, is_closed: true })
 }
 
+/// The bytes of a part as the file has them, for [[PackedSource.new]]. None when they aren't packed the usual way, or when the
+/// part changed since the file was opened.
+pub fn Package.packed(p: Package, name: str) -> Option<Packed> {
+    let at = p.find(name) ?? return .None
+    if p.is_edited(at) { return .None }
+    p.entry_packed(at)
+}
+
 /// A package with only some of the parts, as they are now: what a clipboard needs. It is of the same [[Package.origin]].
 pub fn Package.excerpt(p: Package, wants: |str| -> bool) -> Package fails { Error } {
     let out = Package.bare(Archive.empty(p.dialect.family()), p.dialect)
@@ -431,25 +439,51 @@ pub fn Package.is_unchanged(p: Package) -> bool {
 
 /// The package as a file. Parts keep their order and new ones follow. A package that nobody changed is written as it was
 /// read, byte for byte. What this gives can be opened again.
-pub fn Package.save(p: Package) -> Vec<u8> fails { Error } {
-    if p.is_unchanged() { return p.archive.bytes.clone() }
+pub fn Package.save(p: Package) -> Vec<u8> fails { Error } { p.save_with([])? }
+
+/// A part that goes into a file in place of the one in the package.
+pub struct NewPart { pub name: str, pub content: Packed }
+
+/// The same with other contents for some of the parts, which the package has to have. Their contents have to be closed.
+pub fn Package.save_with(p: Package, new: [NewPart]) -> Vec<u8> fails { Error } {
+    if new.len == 0 && p.is_unchanged() { return p.archive.bytes.clone() }
+    // By the place of the part.
+    let own: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let size = p.size_at_most()
+    for i in 0..new.len {
+        let at = p.must_find(new[i].name)?
+        if !new[i].content.is_closed { fail error("${new[i].name} is not complete.") }
+        p.check_size(new[i].name, new[i].content.len())?
+        own.insert(at, i)
+        size = (size + new[i].content.packed_len()).saturating_sub(p.packed_size(at))
+    }
     let w = ArchiveWriter.new()
+    w.out.reserve(std.num.min(size, MAX_PACKAGE))
     let entries = p.archive.entries.len()
-    for i in 0..entries { p.write_part(mut w, i)? }
+    for i in 0..entries { p.write_part(mut w, i, new, own)? }
     // Readers expect the types first.
     if p.places.get_cloned(std.text.ascii_lower_str(CONTENT_TYPES)) is .Some(at) {
-        if at.to_u64() >= entries { p.write_part(mut w, at.to_u64())? }
+        if at.to_u64() >= entries { p.write_part(mut w, at.to_u64(), new, own)? }
     }
     let added: Vec<(str, u64)> = []
     for i in entries..p.parts.len() { if p.parts[i].name != CONTENT_TYPES { added.push(("${p.parts[i].name}", i)) } }
     added.sort()
-    for i in 0..added.len() { p.write_part(mut w, added[i].1)? }
+    for i in 0..added.len() { p.write_part(mut w, added[i].1, new, own)? }
     let archive = Archive.open(w.finish(p.archive.comment())?, p.archive.family())?
     move archive.bytes
 }
 
-fn Package.write_part(p: Package, mut w: ArchiveWriter, at: u64) fails { Error } {
+/// The bytes that an entry takes in the file as it was opened.
+fn Package.packed_size(p: Package, at: u64) -> u64 {
+    if p.parts[at].content.held == .Entry { p.archive.entries[p.parts[at].content.at.to_u64()].packed_size } else { 0 }
+}
+
+fn Package.write_part(p: Package, mut w: ArchiveWriter, at: u64, new: [NewPart], own: std.BTreeMap<u64, u64>) fails { Error } {
     let name: view str = p.parts[at].name
+    if own.get_cloned(at) is .Some(i) {
+        w.add_packed(name, new[i].content)
+        return
+    }
     let content = p.parts[at].content
     let place = content.at.to_u64()
     if content.held == .Gone { return }

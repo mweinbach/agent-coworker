@@ -65,8 +65,26 @@ fn Calc.padding(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]
 /// Rows or columns of an array, in the given order.
 fn Calc.pick(mut c: Calc, source: Array, kept: [u32], way: Way) -> Operand fails { Stop } {
     let count = kept.len().to_u32()
-    if way == .Rows { return c.build(count, source.cols) { row, col => source.at(kept[row.to_u64()], col).to_owned() }? }
-    c.build(source.rows, count) { row, col => source.at(row, kept[col.to_u64()]).to_owned() }?
+    if way == .Rows {
+        let made = c.build(count, source.cols) { row, col => source.at(kept[row.to_u64()], col).to_owned() }?
+        return of_size(made, Full { cols: source.full.cols })
+    }
+    let made = c.build(source.rows, count) { row, col => source.at(row, kept[col.to_u64()]).to_owned() }?
+    of_size(made, Full { rows: source.full.rows })
+}
+
+/// An array that had more empty rows or columns, see [[Array.full]].
+fn of_size(move made: Operand, full: Full) -> Operand {
+    if full.is_none() { return made }
+    if made is .Value(_) {
+        let .Value(value) = made else { return .Missing }
+        let single = Array.single(value)
+        single.full = full
+        return .Array(single)
+    }
+    let .Array(array) = made else { return .Missing }
+    array.full = full
+    .Array(array)
 }
 
 fn Calc.filter(mut c: Calc, book: sheet_model.Workbook, args: [Operand]) -> Operand fails { Stop } {
@@ -135,7 +153,7 @@ fn Calc.sort(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -
         for line in 0..count { values.push(source.along(way, line, column.to_u32() - 1).to_owned()) }
         keys.push(SortKey { values, is_descending: order == -1.0 })
     }
-    c.pick(source, c.sorted_order(count, keys)?, way)?
+    of_size(c.pick(source, c.sorted_order(count, keys)?, way)?, source.full)
 }
 
 fn Calc.sort_by(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
@@ -153,7 +171,7 @@ fn Calc.sort_by(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]
         keys.push(SortKey { values: by.data, is_descending: order < 0.0 })
         at += 2
     }
-    c.pick(source, c.sorted_order(source.count(way), keys)?, way)?
+    of_size(c.pick(source, c.sorted_order(source.count(way), keys)?, way)?, source.full)
 }
 
 /// Whether two values are one for UNIQUE. Each kind of error is a value of its own, and so is an empty cell.
@@ -222,7 +240,16 @@ fn Calc.cut(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Op
     let source = array_in(args[0], own)
     let rows = c.cut_span(book, e, fun, args, 1, source.rows)?
     let cols = c.cut_span(book, e, fun, args, 2, source.cols)?
-    c.build(rows.last - rows.first + 1, cols.last - cols.first + 1) { row, col => source.at(rows.first + row, cols.first + col).to_owned() }?
+    let made = c.build(rows.last - rows.first + 1, cols.last - cols.first + 1) { row, col => source.at(rows.first + row, cols.first + col).to_owned() }?
+    // Those that were left out stand after the others.
+    let full = Full {}
+    if rows.last + 1 == source.rows && source.full.rows > 0 { full.rows = source.full.rows - rows.first }
+    if cols.last + 1 == source.cols && source.full.cols > 0 { full.cols = source.full.cols - cols.first }
+    if fun == .Take {
+        if !is_missing(args, 1) { full.rows = 0 }
+        if !is_missing(args, 2) { full.cols = 0 }
+    }
+    of_size(made, full)
 }
 
 fn Calc.cut_span(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand], at: u64, size: u32) -> Span fails { Stop } {
@@ -263,6 +290,7 @@ fn Calc.stack(mut c: Calc, book: sheet_model.Workbook, args: [Operand], way: Way
     let parts: Vec<Array> = []
     let length: u64 = 0
     let width: u32 = 1
+    let full = Full {}
     let held: u64 = 0
     for i in 0..args.len() {
         let own = c.array(book, args[i])?
@@ -270,6 +298,12 @@ fn Calc.stack(mut c: Calc, book: sheet_model.Workbook, args: [Operand], way: Way
         if held > MAX_HELD_CELLS { fail .TooMuchWork }
         length += own.count(way).to_u64()
         width = std.num.max(width, own.count(other_way(way)))
+        let size = own.full()
+        if way == .Rows {
+            full = Full { rows: full.rows.saturating_add(size.rows), cols: std.num.max(full.cols, size.cols) }
+        } else {
+            full = Full { rows: std.num.max(full.rows, size.rows), cols: full.cols.saturating_add(size.cols) }
+        }
         parts.push(own)
     }
     if length * width.to_u64() > MAX_ARRAY_CELLS { fail .TooMuchWork }
@@ -289,7 +323,7 @@ fn Calc.stack(mut c: Calc, book: sheet_model.Workbook, args: [Operand], way: Way
             }
         }
     }
-    of_array(Array { rows, cols, data })
+    of_array(Array { rows, cols, data, full: full.beyond(rows, cols) })
 }
 
 /// The values of TOCOL and TOROW.

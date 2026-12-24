@@ -11,20 +11,35 @@ const MAX_COPIED_RUNS: u64 = 10_000_000
 /// How the rows of a sheet are kept. Tests use small sizes, where every change meets the ends of blocks.
 @derive(Copy)
 struct BlockSizes {
-    /// How much text goes into a block. Larger blocks pack better, and smaller ones make a change to one cell faster.
-    block: u64 = 262_144
+    /// How much text goes into a block. Larger blocks pack a little better, and smaller ones make a change to one cell faster
+    /// and an earlier state smaller.
+    block: u64 = 65_536
     /// Memory for rows that are taken apart, and after how many blocks that is looked at.
     open: u64 = 268_435_456
-    opened: u64 = 64
+    opened: u64 = 128
     /// Memory for text that changed and is not packed.
-    plain: u64 = 536_870_912
+    plain: u64 = 402_653_184
+    /// Parts with less text are packed anew when they change.
+    source: u64 = 1_048_576
 }
 
 /// The names of the tags in the rows of a sheet, with the prefix that the sheet uses.
-struct Tags { row: str, cell: str, value: str, formula: str, item: str, text: str }
+struct Tags {
+    row: str
+    cell: str
+    value: str
+    formula: str
+    item: str
+    text: str
+    /// Whether they have no prefix.
+    is_usual: bool
+}
 
 fn Tags.new(prefix: str) -> Tags {
-    Tags { row: "${prefix}row", cell: "${prefix}c", value: "${prefix}v", formula: "${prefix}f", item: "${prefix}is", text: "${prefix}t" }
+    Tags {
+        row: "${prefix}row", cell: "${prefix}c", value: "${prefix}v", formula: "${prefix}f", item: "${prefix}is", text: "${prefix}t"
+        is_usual: prefix.is_empty()
+    }
 }
 
 /// What the cells of a sheet refer to.
@@ -273,7 +288,16 @@ fn CellReader.read_cell(
     let (kind_from, kind_to) = (0u64, 0u64)
     let is_plain = true
     let is_closed = false
-    loop {
+    let is_done = false
+    if s.usual_cell() is .Some(tag) {
+        col = .Some(tag.col)
+        style = tag.style
+        kind_from = tag.kind_from
+        kind_to = tag.kind_to
+        is_closed = tag.is_closed
+        is_done = true
+    }
+    while !is_done {
         match s.attribute() {
             .Attribute => {
                 if s.key_to - s.key_from == 1 {
@@ -331,6 +355,10 @@ fn CellReader.plain_cell(
     mut r: CellReader, mut s: Scan, text: str, kind: [u8], row: u32, tags: Tags, about: Context, mut cell: sheet_model.Cell,
 ) -> bool {
     let b: [u8] = text
+    if tags.is_usual && kind.len < 4 && s.usual_value() {
+        r.set_value(mut cell, kind, text[s.from..s.value_to], Holds { value: true, formula: false }, about)
+        return true
+    }
     s.skip_space()
     let has_formula = false
     let (formula_from, formula_to) = (0u64, 0u64)

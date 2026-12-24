@@ -26,7 +26,23 @@ pub struct Array {
     pub cols: u32
     /// Row by row.
     pub data: Vec<sheet_model.Value>
+    /// How large it is with the empty rows and columns that were left out, see [[Array.full]].
+    full: Full = Full {}
 }
+
+/// The size of an array that has only the used part of whole columns or rows, or 0 where nothing is left out.
+@derive(Copy, Eq, Show, Default)
+struct Full { rows: u32 = 0, cols: u32 = 0 }
+
+/// The size that an array has in Excel, where `A:A` has all rows of a sheet.
+fn Array.full(a: Array) -> Full { Full { rows: std.num.max(a.rows, a.full.rows), cols: std.num.max(a.cols, a.full.cols) } }
+
+fn Full.is_none(a: Full) -> bool { a.rows == 0 && a.cols == 0 }
+
+/// 0 where an array is no larger than what it has.
+fn Full.beyond(a: Full, rows: u32, cols: u32) -> Full { Full { rows: if a.rows > rows { a.rows } else { 0 }, cols: if a.cols > cols { a.cols } else { 0 } } }
+
+fn Full.union(a: Full, b: Full) -> Full { Full { rows: std.num.max(a.rows, b.rows), cols: std.num.max(a.cols, b.cols) } }
 
 fn Array.nothing() -> Array { Array { rows: 0, cols: 0, data: [] } }
 

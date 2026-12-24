@@ -273,7 +273,7 @@ fn as_operand(move result: Result<sheet_model.Value, Stop>) -> Result<Operand, S
 
 /// An array with one value is that value.
 fn of_array(move array: Array) -> Operand {
-    if array.data.len() != 1 { return .Array(array) }
+    if array.data.len() != 1 || !array.full.is_none() { return .Array(array) }
     .Value(std.mem.take(mut array.data[0]))
 }
 
@@ -762,6 +762,7 @@ fn Calc.each_position(
     let loaded: Vec<Array> = []
     let rows: u32 = 1
     let cols: u32 = 1
+    let full = Full {}
     let room = MAX_HELD_CELLS
     for i in 0..args.len() {
         // An array that is there already is not copied, see `array_in`.
@@ -770,6 +771,7 @@ fn Calc.each_position(
         let shape = array_in(args[i], own)
         rows = std.num.max(rows, shape.rows)
         cols = std.num.max(cols, shape.cols)
+        full = full.union(shape.full)
         loaded.push(own)
     }
     let cells = rows.to_u64() * cols.to_u64()
@@ -796,7 +798,7 @@ fn Calc.each_position(
             data.push(value)
         }
     }
-    of_array(Array { rows, cols, data })
+    of_array(Array { rows, cols, data, full })
 }
 
 /// The cells or values of an operand as an array, or an empty one when the operand is an array itself: [[array_in]] picks
@@ -853,7 +855,10 @@ fn Calc.load(mut c: Calc, book: sheet_model.Workbook, place: Place) -> Array fai
     let own = clip(book, place)
     if own.area.cells() > MAX_ARRAY_CELLS { fail .TooMuchWork }
     c.spend(own.area.cells())?
-    c.load_all(book, own)?
+    let made = c.load_all(book, own)?
+    if place.area.rows() > made.rows { made.full.rows = place.area.rows() }
+    if place.area.cols() > made.cols { made.full.cols = place.area.cols() }
+    made
 }
 
 /// The values of an area that is not too large, with those that are empty.

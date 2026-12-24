@@ -29,7 +29,7 @@ fn bench_open() -> XlsxFile fails { Error, office_files.Error } {
     let f = XlsxFile.open(bench_file()?, office_files.Progress.new())?
     let _ = f.read(office_files.Progress.new())?
     let _ = f.open_text(0)?
-    // The first time packs everything.
+    // The first change makes the sheet ready for others.
     f.texts[0].set_cell(0, 0, CellText {})?
     let _ = f.save()?
     f

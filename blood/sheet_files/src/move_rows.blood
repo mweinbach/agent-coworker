@@ -159,6 +159,7 @@ pub fn SheetText.formulas(mut s: SheetText, choice: FormulaChoice) -> Vec<FileFo
     for at in 0..s.places.len() {
         let block = s.places[at].block.to_u64()
         if !s.blocks[block].has_formulas || (choice == .Marked && !s.blocks[block].has_marks) { continue }
+        s.read_near(block)
         let text = s.block_text(block, 0)?
         if has_markup(text) {
             for own in s.odd_formulas(text, s.places[at].moved)? {
@@ -192,7 +193,7 @@ fn SheetText.odd_formulas(s: SheetText, text: str, moved: i64) -> Vec<FormulaCel
     let out: Vec<FormulaCell> = []
     let own = OpenRows.new(text.clone(), s.tags)?
     for row in own.rows {
-        let parts = RowParts.new(own.text, row.from, row.to, s.tags)?
+        let parts = RowParts.new(own.text, row.from, row.to, s.tags, 8)?
         for place in parts.cells {
             let cell = CellText.parse(own.text[place.from..place.to].clone())?
             if cell.formula.is_some() { out.push(FormulaCell { row: (row.number.to_i64() + moved).to_u32(), col: place.col, cell }) }
@@ -295,6 +296,7 @@ pub fn SheetText.change_formulas(mut s: SheetText, change: |str| -> Option<str>)
     for at in 0..s.places.len() {
         let block = s.places[at].block.to_u64()
         if !s.blocks[block].has_formulas { continue }
+        s.read_near(block)
         let text = s.block_text(block, 0)?
         if has_markup(text) {
             for own in s.odd_formulas(text, s.places[at].moved)? {

@@ -48,7 +48,26 @@ struct Block {
 struct Place { block: u32, moved: i64 = 0 }
 
 /// What [[SheetText.restore]] goes back to.
-struct SheetState { state: u64, places: Vec<Place>, frame: office_files.XmlVersion, is_ahead: bool, epoch: u64 }
+struct SheetState {
+    state: u64
+    frame: office_files.XmlVersion
+    is_ahead: bool
+    epoch: u64
+    /// What is different in the next state.
+    next: PlacesChange = PlacesChange {}
+}
+
+/// The difference between the places of two states. It is small after a small change, and also when all rows below moved.
+@derive(Default)
+struct PlacesChange {
+    /// The first places that are the same.
+    start: u64 = 0
+    /// Those after them, in the one state and in the other. The rest is the same.
+    old: Vec<Place> = []
+    new: Vec<Place> = []
+    /// How much further down the rest is in the second state.
+    moved: i64 = 0
+}
 
 /// The part of a sheet.
 ///
@@ -59,8 +78,14 @@ pub struct SheetText {
     priv tags: Tags
     priv sizes: BlockSizes = BlockSizes {}
     priv prefix: str
-    /// The whole part, which the blocks point into. Empty until something changes, and after saving.
+    /// The whole part, which the blocks point into. Empty until something changes, after saving, and always with a `source`.
     priv whole: str = ""
+    /// The part as the file has it packed, which then holds the text of the blocks that didn't change.
+    priv source: Option<office_files.PackedSource> = .None
+    /// Pieces of unchanged text that the last save packed, by where they are.
+    priv joints: std.BTreeMap<(u64, u64), office_files.Packed> = std.BTreeMap.new()
+    /// Some unchanged text for the blocks that are looked at next.
+    priv near: NearText = NearText {}
     priv is_loaded: bool = false
     /// Whether the rows have to be put in order before they can change.
     priv is_untidy: bool = false
@@ -69,8 +94,9 @@ pub struct SheetText {
     /// The blocks from top to bottom.
     priv places: Vec<Place> = []
     priv states: Vec<SheetState> = []
-    /// The state that was made or restored last.
+    /// The state that was made or restored last, and its places.
     priv at: u64 = 0
+    priv marked: Vec<Place> = []
     priv next_state: u64 = 1
     /// Only blocks of the present epoch may change. Others belong to an older state, too.
     priv epoch: u64 = 1
@@ -80,6 +106,9 @@ pub struct SheetText {
     /// The blocks that are taken apart.
     priv open: Vec<u32> = []
     priv plain_bytes: u64 = 0
+    /// Blocks of older states that were packed since the last version, and what packs them.
+    priv put_aside: u64 = 0
+    priv packer: Option<office_files.Packer> = .None
 }
 
 /// Where the rows are in a part.
@@ -151,10 +180,10 @@ fn SheetText.load(mut s: SheetText, move text: str) fails { Error } {
         }
         s.set_stretches(stretches)
         // Until now only the frame can have changed.
-        for state in mut s.states { state.places = s.places.clone() }
+        s.marked = s.places.clone()
         s.is_untidy = false
     }
-    s.whole = text
+    if s.source.is_none() { s.whole = text }
     s.is_loaded = true
 }
 
@@ -194,20 +223,23 @@ fn SheetText.place_of(s: SheetText, row: u32) -> u64 {
 
 /// The text of a block with the numbers that it has.
 fn SheetText.block_text(s: SheetText, block: u64, moved: i64) -> str fails { Error } {
-    let out = std.bytes.Bytes.new()
-    s.push_block(mut out, block, moved)?
+    // With some room, as a block that is taken apart gets its new cells at the end.
+    let size = s.block_size(block)
+    let out = std.bytes.Bytes.with_capacity(size + size / 4 + 1024)
+    s.push_block(mut out, block, moved, s.near)?
     written(move out)
 }
 
-/// Adds the text of a block, `moved` rows further down.
-fn SheetText.push_block(s: SheetText, mut out: std.bytes.Bytes, block: u64, moved: i64) fails { Error } {
+/// Adds the text of a block, `moved` rows further down. `near` may have it already.
+fn SheetText.push_block(s: SheetText, mut out: std.bytes.Bytes, block: u64, moved: i64, near: NearText) fails { Error } {
     match s.blocks[block].held {
         .Whole { from, to } => {
             if moved == 0 {
-                out.push_str(s.whole[from..to])
+                s.push_part(mut out, from, to, near)
             } else {
-                let text = s.whole[from..to].clone()
-                push_moved_rows(mut out, text, moved, s.tags)?
+                let text = std.bytes.Bytes.new()
+                s.push_part(mut text, from, to, near)
+                push_moved_rows(mut out, written(move text), moved, s.tags)?
             }
         }
         .Text(text) => if moved == 0 { out.push_str(text) } else { push_moved_rows(mut out, text, moved, s.tags)? }
@@ -240,17 +272,31 @@ fn SheetText.own_block(mut s: SheetText, at: u64) -> u64 fails { Error } {
         // The older state gets back what it had, and this one the rows that are taken apart already.
         let rows = std.mem.take(mut s.blocks[block].rows)
         s.give_back(block, rows.text)
+        s.put_aside(block)
         s.add_own(at, .Open)
         s.blocks[own].rows = rows
         s.blocks[own].is_same = true
-        s.open.push(own.to_u32())
+        s.make_room(own)?
         return own
     }
     s.close(block)?
+    s.read_near(block)
     let text = s.block_text(block, 0)?
+    s.put_aside(block)
     s.add_own(at, .Open)
     s.keep_text(own, move text)
     own
+}
+
+/// Packs a block that only older states need, unless there are so many that it would take longer than the change.
+fn SheetText.put_aside(mut s: SheetText, block: u64) {
+    if s.put_aside == 64 { return }
+    let .Text(text) = s.blocks[block].held else { return }
+    s.put_aside += 1
+    let packer = std.mem.take(mut s.packer) ?? office_files.Packer.new()
+    s.plain_bytes -= std.num.min(text.len(), s.plain_bytes)
+    s.blocks[block].held = .Draft(packer.quick(text))
+    s.packer = .Some(packer)
 }
 
 /// Puts a new block that belongs only to the present state in place of the one there.
@@ -301,7 +347,8 @@ fn SheetText.close(mut s: SheetText, block: u64) fails { Error } {
 /// Gives a block its text. When much text isn't packed already, this one is.
 fn SheetText.keep_text(mut s: SheetText, block: u64, move text: str) {
     s.plain_bytes += text.len()
-    s.blocks[block].held = if s.plain_bytes > s.sizes.plain { .Draft(office_files.Packed.quick(text)) } else { .Text(text) }
+    // The copy takes no more memory than it needs. A text that was put together has room for as much again.
+    s.blocks[block].held = if s.plain_bytes > s.sizes.plain { .Draft(office_files.Packed.quick(text)) } else { .Text(text.clone()) }
 }
 
 /// Takes the block at a place apart to change it, and gives its number.
@@ -329,6 +376,7 @@ fn SheetText.take_apart(mut s: SheetText, block: u64) fails { Error } {
         if std.mem.replace(mut s.blocks[block].held, .Open) is .Text(own) { text = own.clone() }
         s.plain_bytes -= std.num.min(text.len(), s.plain_bytes)
     } else {
+        s.read_near(block)
         text = s.block_text(block, 0)?
     }
     s.blocks[block].rows = OpenRows.new(move text, s.tags)?
@@ -337,7 +385,7 @@ fn SheetText.take_apart(mut s: SheetText, block: u64) fails { Error } {
     s.make_room(block)?
 }
 
-/// Closes the other blocks when they take too much memory.
+/// Notes that a block was taken apart, and closes the others when they take too much memory.
 fn SheetText.make_room(mut s: SheetText, block: u64) fails { Error } {
     s.open.push(block.to_u32())
     if s.open.len() % s.sizes.opened != 0 { return }
@@ -402,12 +450,7 @@ fn SheetText.is_past_full_block(s: SheetText, at: u64, row: u32) -> bool {
     if s.places.is_empty() { return true }
     let block = s.places[at].block.to_u64()
     if row <= s.places[at].last(s.blocks[block]) { return false }
-    match s.blocks[block].held {
-        .Whole { from, to } => to - from >= s.sizes.block
-        .Text(text) => text.len() >= s.sizes.block
-        .Packed(packed) | .Draft(packed) => packed.len() >= s.sizes.block
-        .Open => s.blocks[block].rows.text.len() >= s.sizes.block
-    }
+    s.block_size(block) >= s.sizes.block
 }
 
 /// Writes the rows of a block with the numbers that they have now.
@@ -517,11 +560,16 @@ pub fn SheetText.bounds(mut s: SheetText) -> Option<sheet_model.Area> fails { Er
 /// Where the cells of a block are, by the numbers of its text.
 fn SheetText.bounds_of(mut s: SheetText, block: u64) -> Bounds fails { Error } {
     if s.blocks[block].bounds is .Some(known) { return known }
+    let own = bounds_in(s.block_text(block, 0)?, s.tags)?
+    s.blocks[block].bounds = .Some(own)
+    own
+}
+
+/// Where the cells are in the text of some rows.
+fn bounds_in(text: str, tags: Tags) -> Bounds fails { Error } {
     let own = Bounds {}
     let walk = FormulaWalk { at: 0, wants_all: true }
-    let text = s.block_text(block, 0)?
-    while walk.next(text, s.tags)? { own.add(walk.row, walk.col, walk.col) }
-    s.blocks[block].bounds = .Some(own)
+    while walk.next(text, tags)? { own.add(walk.row, walk.col, walk.col) }
     own
 }
 

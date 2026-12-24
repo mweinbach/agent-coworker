@@ -1,0 +1,287 @@
+/// The text of rows that didn't change, and packing a sheet's part.
+///
+/// A file's own packed bytes serve twice here: the text of single blocks is unpacked from them when it is needed, so that the
+/// whole text doesn't have to stay in memory, and what didn't change goes into the saved file as it was packed. The other blocks
+/// are packed by all threads that there are. What comes out doesn't depend on their number.
+namespace sheet_files
+
+/// How much text is unpacked or packed at a time, by one thread.
+const WORK_BYTES: u64 = 1 << 20
+
+/// Some of the text of the part as it was read.
+@derive(Default)
+struct NearText { from: u64 = 0, bytes: Vec<u8> = [] }
+
+/// The text from `from` to `to` of the part as it was read.
+fn SheetText.read_part(s: SheetText, from: u64, to: u64) -> Vec<u8> {
+    if s.source is .Some(source) { return source.text(from, to) }
+    let out: Vec<u8> = []
+    out.push_bytes(s.whole[from..to])
+    out
+}
+
+/// The same for a block. `near` holds what was read last, and gets what follows, too, when the next blocks are as they were.
+fn SheetText.push_part(s: SheetText, mut out: std.bytes.Bytes, from: u64, to: u64, near: NearText) {
+    if s.source.is_none() {
+        out.push_str(s.whole[from..to])
+    } else if from >= near.from && to <= near.from + near.bytes.len() {
+        out.push_bytes(near.bytes[from - near.from..to - near.from])
+    } else {
+        out.push_bytes(s.read_part(from, to))
+    }
+}
+
+/// Reads the text of the unchanged blocks from a place on, before they are looked at one after the other.
+fn SheetText.look_ahead(s: SheetText, at: u64, mut near: NearText) {
+    if s.source.is_none() { return }
+    let .Whole { from, to } = s.blocks[s.places[at].block.to_u64()].held else { return }
+    if from >= near.from && to <= near.from + near.bytes.len() { return }
+    let end = to
+    for i in at + 1..s.places.len() {
+        if end - from >= WORK_BYTES { break }
+        if s.blocks[s.places[i].block.to_u64()].held is .Whole { from: start, to: stop } && start == end { end = stop } else { break }
+    }
+    near.bytes = s.read_part(from, end)
+    near.from = from
+}
+
+/// Reads the text of a block that is about to be looked at, and more of what follows when it comes right after the last one.
+fn SheetText.read_near(mut s: SheetText, block: u64) {
+    let .Whole { from, to } = s.blocks[block].held else { return }
+    let .Some(source) = s.source else { return }
+    let last = s.near.from + s.near.bytes.len()
+    if from >= s.near.from && to <= last { return }
+    let end = if from == last { std.num.clamp(from + WORK_BYTES, to, source.len()) } else { to }
+    s.near = NearText { from, bytes: source.text(from, end) }
+}
+
+// Packing
+
+/// What a packed part is made of, from top to bottom.
+@derive(Copy)
+enum Piece {
+    /// The block at a place, which is packed.
+    Ready(u64)
+    /// The block at a place, which has to be packed.
+    Block(u64)
+    /// Text that didn't change and is already packed in the file.
+    Span(office_files.SourceSpan)
+    /// Unchanged text next to a change, which has to be packed again.
+    Joint { from: u64, to: u64 }
+}
+
+/// A packed piece. A block also has the place of its cells.
+struct MadePiece { packed: office_files.Packed, bounds: Bounds = Bounds {} }
+
+/// How a sheet's part goes into a file.
+struct SheetPlan {
+    /// The place in [[XlsxFile.texts]], and the name of the part.
+    place: u64 = 0
+    part: str = ""
+    /// The text before the rows and after them.
+    head: str
+    tail: str
+    pieces: Vec<Piece>
+    /// Those of them that have to be packed.
+    todo: Vec<Piece>
+}
+
+fn SheetText.plan(s: SheetText) -> Vec<Piece> {
+    let plan: Vec<Piece> = []
+    let i: u64 = 0
+    while i < s.places.len() {
+        let place = i
+        i += 1
+        let block = s.places[place].block.to_u64()
+        if s.places[place].moved != 0 {
+            plan.push(.Block(place))
+            continue
+        }
+        match s.blocks[block].held {
+            .Packed(_) => plan.push(.Ready(place))
+            .Whole { from, to } => {
+                let .Some(source) = s.source else {
+                    plan.push(.Block(place))
+                    continue
+                }
+                let end = to
+                while i < s.places.len() && s.places[i].moved == 0 {
+                    let .Whole { from: start, to: stop } = s.blocks[s.places[i].block.to_u64()].held else { break }
+                    if start != end { break }
+                    end = stop
+                    i += 1
+                }
+                if source.span_in(from, end) is .Some(span) {
+                    push_joints(mut plan, from, span.from, s.sizes.block)
+                    plan.push(.Span(span))
+                    push_joints(mut plan, span.to, end, s.sizes.block)
+                } else {
+                    push_joints(mut plan, from, end, s.sizes.block)
+                }
+            }
+            _ => plan.push(.Block(place))
+        }
+    }
+    plan
+}
+
+/// Adds the text from `from` to `to` in pieces that aren't too large.
+fn push_joints(mut plan: Vec<Piece>, from: u64, to: u64, size: u64) {
+    let at = from
+    while at < to {
+        let end = if to - at < 2 * size { to } else { at + size }
+        plan.push(.Joint { from: at, to: end })
+        at = end
+    }
+}
+
+/// Bytes of text in a block, or a little more.
+fn SheetText.block_size(s: SheetText, block: u64) -> u64 {
+    match s.blocks[block].held {
+        .Whole { from, to } => to - from
+        .Text(text) => text.len()
+        .Packed(packed) | .Draft(packed) => packed.len()
+        .Open => s.blocks[block].rows.text.len()
+    }
+}
+
+/// Packs some pieces.
+fn SheetText.pack_some(s: SheetText, plan: [Piece], progress: office_files.Progress) -> Vec<MadePiece> fails { Error } {
+    let made: Vec<MadePiece> = []
+    let packer = office_files.Packer.new()
+    let near = NearText {}
+    for piece in plan {
+        go_on(progress)?
+        match piece {
+            .Block(at) => {
+                let p = s.places[at]
+                let block = p.block.to_u64()
+                s.look_ahead(at, mut near)
+                let out = std.bytes.Bytes.with_capacity(s.block_size(block) + 1024)
+                s.push_block(mut out, block, p.moved, near)?
+                let text = written(move out)
+                let bounds = match s.blocks[block].bounds { .Some(known) => known.moved(p.moved), .None => bounds_in(text, s.tags)? }
+                made.push(MadePiece { packed: packer.pack(text), bounds })
+                report(progress, text.len())?
+            }
+            .Joint { from, to } => {
+                made.push(MadePiece { packed: packer.pack(s.read_part(from, to)) })
+                report(progress, to - from)?
+            }
+            _ => {}
+        }
+    }
+    made
+}
+
+/// Finds out what there is to do to pack the part.
+fn SheetText.start_packing(mut s: SheetText) -> SheetPlan fails { Error } {
+    s.must_be_loaded()?
+    s.split_large()?
+    for i in 0..s.places.len() {
+        let block = s.places[i].block.to_u64()
+        if s.blocks[block].is_same { s.close(block)? }
+    }
+    let (head, tail) = s.ends()?
+    let pieces = s.plan()
+    let todo: Vec<Piece> = []
+    for piece in pieces {
+        if piece is .Block(_) { todo.push(piece) }
+        if piece is .Joint { from, to } && !s.joints.contains((from, to)) { todo.push(piece) }
+    }
+    SheetPlan { head, tail, pieces, todo }
+}
+
+/// Bytes of text that a piece has.
+fn SheetText.text_size(s: SheetText, piece: Piece) -> u64 {
+    match piece {
+        .Ready(at) | .Block(at) => s.block_size(s.places[at].block.to_u64())
+        .Span(span) => span.to - span.from
+        .Joint { from, to } => to - from
+    }
+}
+
+/// Puts all pieces after each other. `made` has those that had to be packed, and they are used again the next time.
+fn SheetText.finish_packing(mut s: SheetText, plan: SheetPlan, move made: Vec<MadePiece>) -> office_files.Packed fails { Error } {
+    let next: u64 = 0
+    let joints: std.BTreeMap<(u64, u64), office_files.Packed> = std.BTreeMap.new()
+    let places = s.places.clone()
+    for piece in plan.pieces {
+        match piece {
+            .Block(at) => {
+                let packed = made[next].take()
+                let bounds: Option<Bounds> = .Some(made[next].bounds)
+                next += 1
+                let p = s.places[at]
+                let block = p.block.to_u64()
+                if p.moved == 0 {
+                    s.empty_block(block)
+                    s.blocks[block].held = .Packed(packed)
+                    s.blocks[block].bounds = bounds
+                    continue
+                }
+                // A block of an older state stays as it is, as others may have it at another place.
+                let own = Block {
+                    held: .Packed(packed), first: p.first(s.blocks[block]), last: p.last(s.blocks[block])
+                    has_formulas: s.blocks[block].has_formulas, has_marks: s.blocks[block].has_marks, bounds, epoch: s.blocks[block].epoch
+                }
+                s.blocks.push(own)
+                places[at] = Place { block: (s.blocks.len() - 1).to_u32() }
+            }
+            .Joint { from, to } => {
+                if s.joints.remove((from, to)) is .Some(packed) {
+                    joints.insert((from, to), packed)
+                } else {
+                    joints.insert((from, to), made[next].take())
+                    next += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    s.joints = joints
+    s.replace_places(places)
+    let open: Vec<u32> = []
+    for block in s.open { if s.blocks[block.to_u64()].held is .Open { open.push(block) } }
+    s.open = open
+    s.drop_whole()
+    s.near = NearText {}
+    let area = s.bounds()? ?? sheet_model.Area {}
+    let out = office_files.Packed.new(with_dimension(plan.head, area, s.prefix)?)
+    let size: u64 = 0
+    for piece in plan.pieces { size += s.piece_size(piece) }
+    out.reserve(size + plan.tail.len() + 64)
+    for piece in plan.pieces {
+        match piece {
+            .Ready(at) | .Block(at) => if s.blocks[s.places[at].block.to_u64()].held is .Packed(packed) { out.append(packed) }
+            .Span(span) => if s.source is .Some(source) { out.append_span(source, span) }
+            .Joint { from, to } => if s.joints.get_view((from, to)) is .Some(packed) { out.append(packed) }
+        }
+    }
+    out.close(plan.tail)
+    out
+}
+
+fn MadePiece.take(mut m: MadePiece) -> office_files.Packed { std.mem.replace(mut m.packed, office_files.Packed.new("")) }
+
+/// The bytes of a piece in the file.
+fn SheetText.piece_size(s: SheetText, piece: Piece) -> u64 {
+    match piece {
+        .Ready(at) | .Block(at) => if s.blocks[s.places[at].block.to_u64()].held is .Packed(packed) { packed.packed_len() } else { 0 }
+        .Span(span) => if s.source is .Some(source) { source.span_len(span) } else { 0 }
+        .Joint { from, to } => if s.joints.get_view((from, to)) is .Some(packed) { packed.packed_len() } else { 0 }
+    }
+}
+
+/// Frees the text of the part as it was read. Older states that need some of it get it packed, unless it is in the source.
+fn SheetText.drop_whole(mut s: SheetText) {
+    if s.whole.is_empty() { return }
+    if s.source.is_none() {
+        let packer = office_files.Packer.new()
+        for block in 0..s.blocks.len() {
+            if s.blocks[block].held is .Whole { from, to } { s.blocks[block].held = .Draft(packer.quick(s.whole[from..to])) }
+            if s.blocks[block].source is .Whole { .. } { s.blocks[block].source = .Open }
+        }
+    }
+    s.whole = ""
+}

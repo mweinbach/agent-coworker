@@ -148,6 +148,18 @@ pub fn Editor.open(move bytes: Vec<u8>, now: f64, progress: office_files.Progres
     Editor.new(move file, move book)?
 }
 
+/// The same with the help of other threads, so that the first change to a large sheet is as quick as later ones.
+pub fn Editor.open_together(
+    move bytes: Vec<u8>, now: f64, progress: office_files.Progress,
+) -> Editor needs { std.tasks.Tasks } fails { Error } {
+    let file = sheet_files.XlsxFile.open(move bytes, progress) catch { sheet_files.Error { message } => fail error(message) }
+    file.now = now
+    let book = file.read_together(progress) catch { sheet_files.Error { message } => fail error(message) }
+    let e = Editor.new(move file, move book)?
+    e.formulas.get_ready(e.book)
+    e
+}
+
 /// Takes an open file and the workbook that [[sheet_files.XlsxFile.read]] gave for it, with no change since.
 pub fn Editor.new(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook) -> Editor fails { Error } {
     if file.is_cut { fail error("The workbook has more than ${sheet_files.MAX_CELLS} cells, which is too large to edit here.") }
@@ -211,6 +223,11 @@ fn Editor.run(mut e: Editor, ops: [EditOp], measure: |str, sheet_model.Font| -> 
 /// The file as it is now.
 pub fn Editor.save(mut e: Editor) -> Vec<u8> fails { Error } {
     e.file.save() catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// The same bytes with the work shared among threads. `progress` can stop it, which changes nothing.
+pub fn Editor.save_together(mut e: Editor, progress: office_files.Progress) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    e.file.save_together(progress) catch { sheet_files.Error { message } => fail error(message) }
 }
 
 /// Does one operation, and says what it did.

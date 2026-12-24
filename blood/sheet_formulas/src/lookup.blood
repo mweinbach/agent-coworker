@@ -465,7 +465,8 @@ fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
         .Transpose => {
             let own = c.fetch(book, args[0])?
             let source = array_in(args[0], own)
-            c.build(source.cols, source.rows) { row, col => source.at(col, row).to_owned() }?
+            let made = c.build(source.cols, source.rows) { row, col => source.at(col, row).to_owned() }?
+            of_size(made, Full { rows: source.full.cols, cols: source.full.rows })
         }
         _ => .Value(c.single(book, e, args[0])?)
     }

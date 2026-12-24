@@ -1,0 +1,122 @@
+/// Large sheets: the bytes of the file are used again, threads share the work, and a stop changes nothing.
+namespace sheet_files
+
+/// A workbook whose sheet has enough rows for several stretches of packed text.
+fn large_book(rows: u64) -> Vec<u8> fails { office_files.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<worksheet><dimension ref=\"A1\"/><sheetData>")
+    let random = Random { state: 5 }
+    for r in 1..=rows {
+        out.push_str("<row r=\"$r\"><c r=\"A$r\"><v>${random.below(1_000_000)}</v></c><c r=\"B$r\"><f>A$r*${random.below(90)}</f><v>${random.below(1_000_000)}</v></c>")
+        out.push_str("<c r=\"D$r\" t=\"str\"><v>${random.below(1_000_000)} ü ${random.below(1_000_000)}</v></c></row>")
+    }
+    out.push_str("</sheetData><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"1\" footer=\"1\"/></worksheet>")
+    let w = office_files.ArchiveWriter.new()
+    w.add("xl/workbook.xml", std.bytes.of_str(BOOK), true)
+    w.add("xl/_rels/workbook.xml.rels", std.bytes.of_str(BOOK_LINKS), true)
+    w.add("xl/worksheets/sheet1.xml", out, true)
+    w.finish([])?
+}
+
+/// Opens it with small blocks. `source` is the least text of a part whose packed bytes are used again.
+fn open_large(bytes: Vec<u8>, source: u64) -> XlsxFile fails { Error } {
+    let f = open_file(bytes.clone())?
+    f.sizes = BlockSizes { block: 20_000, source }
+    f
+}
+
+/// Any change to any row.
+fn change_somewhere(mut s: SheetText, mut random: Random) fails { Error } {
+    let row = random.below(16_000).to_u32()
+    match random.below(12) {
+        0 => s.insert_rows(row, 1 + random.below(3).to_u32())?
+        1 => s.delete_rows(row, 1 + random.below(40).to_u32())?
+        2 => if random.below(4) == 0 { s.insert_cols(1, 1)? }
+        3 => {
+            let _ = s.change_formulas() { own => if own.ends_with("7") { Option.Some("$own+1") } else { .None } }?
+        }
+        4 => {
+            let order = Order.new(row, [row + 2, row, row + 1])
+            s.reorder(sheet_model.Area { top: row, left: 0, bottom: row + 2, right: 2 }, order) { formula, _ => "$formula" }?
+        }
+        5 => s.remove_cell(row, 1)?
+        6 => set_scale(mut s.frame, 50 + random.below(90))
+        _ => s.set_cell(row, random.below(6).to_u32(), number_cell("${random.below(100)}")?)?
+    }
+}
+
+test "the packed bytes of a sheet are used again, with the same result as without them" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = large_book(15_000)?
+        let progress = office_files.Progress.new()
+        for seed in 0..3u64 {
+            let (with, without) = (open_large(bytes, 1000)?, open_large(bytes, std.u64.MAX)?)
+            // One gets its source while it is read, or with the first change.
+            if seed == 1 {
+                let _ = with.read(progress)?
+            } else {
+                let _ = with.read_together(progress)?
+            }
+            let _ = without.read(progress)?
+            let (random, other) = (Random { state: 77 + seed }, Random { state: 77 + seed })
+            let _ = (with.open_text(0)?, without.open_text(0)?)
+            assert with.texts[0].source.is_some() && with.texts[0].whole.is_empty() && without.texts[0].source.is_none()
+            let marks: Vec<(FileVersion, FileVersion)> = [(with.version(), without.version())]
+            for step in 0..24u64 {
+                if step % 5 == 4 {
+                    let to = marks[random.below(marks.len())]
+                    let _ = other.below(marks.len())
+                    let (one, two) = (with.restore(to.0), without.restore(to.1))
+                    assert one == two
+                }
+                change_somewhere(mut with.texts[0], mut random)?
+                change_somewhere(mut without.texts[0], mut other)?
+                marks.push((with.version(), without.version()))
+                if step % 4 != 3 { continue }
+                let text = without.texts[0].to_text()?
+                assert with.texts[0].to_text()? == text
+                let saved = if step % 8 == 3 { with.save()? } else { with.save_together(progress)? }
+                // The place of the cells is written anew.
+                let part = part_of(text_parts(saved.clone())?, "xl/worksheets/sheet1.xml")
+                assert part[part.find("<sheetData>")?..] == text[text.find("<sheetData>")?..]
+                assert part == part_of(text_parts(without.save()?)?, "xl/worksheets/sheet1.xml")
+                assert with.save()? == saved && with.save_together(progress)? == saved && with.texts[0].to_text()? == text
+            }
+        }
+    }
+}
+
+test "a small change to a large sheet packs only what is around it" {
+    let f = open_large(large_book(15_000)?, 1000)?
+    let _ = f.read(office_files.Progress.new())?
+    let _ = f.open_text(0)?
+    f.texts[0].set_cell(8_000, 0, number_cell("1")?)?
+    let plan = f.texts[0].start_packing()?
+    let (all, own) = (0u64, 0u64)
+    for piece in plan.pieces { all += f.texts[0].text_size(piece) }
+    for piece in plan.todo { own += f.texts[0].text_size(piece) }
+    assert all > 1_500_000 && own < 500_000
+    // Later nothing but the change is packed.
+    let _ = f.save()?
+    f.texts[0].set_cell(8_000, 0, number_cell("2")?)?
+    assert f.texts[0].start_packing()?.todo.len() == 1
+}
+
+test "a save that is stopped changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let f = open_large(large_book(15_000)?, 1000)?
+        let _ = f.read(office_files.Progress.new())?
+        let _ = f.open_text(0)?
+        f.texts[0].insert_rows(0, 1)?
+        let _ = f.add_string("new")?
+        let version = f.version()
+        let text = f.texts[0].to_text()?
+        for _ in 0..2u64 {
+            let stopped = office_files.Progress.new()
+            stopped.stop()
+            let said = try { f.save_together(stopped)?; "" } catch { Error { message } => message }
+            assert said == office_files.STOPPED && f.is_at(version) && f.texts[0].to_text()? == text
+        }
+        assert part_of(text_parts(f.save_together(office_files.Progress.new())?)?, "xl/sharedStrings.xml").contains("new")
+    }
+}

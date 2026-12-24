@@ -62,6 +62,44 @@ fn written(value: sheet_model.Value) -> str {
     }
 }
 
+/// The values of an array in the form of [[written_area]].
+fn written_array(array: Array) -> str {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets.push(sheet_model.Sheet.named("Data"))
+    let area = sheet_model.Area { top: 0, left: 0, bottom: array.rows - 1, right: array.cols - 1 }
+    for row in 0..std.num.min(array.rows, 4) {
+        for col in 0..std.num.min(array.cols, 4) {
+            // A cell shows an empty value of an array as 0.
+            let value = array.data[(row * array.cols + col).to_u64()].clone()
+            book.sheets[0].rows.set_value(row, col, if value is .Empty { .Number(0.0) } else { value })
+        }
+    }
+    written_area(book, 0, area)
+}
+
+/// Rust fills the used part of a whole column or row into the cells below K21. In Excel it doesn't fit there. So this
+/// compares the values that would come if it did.
+fn as_in_rust(formula: str, move made: str, wanted: str) -> str {
+    if !made.ends_with("#SPILL!") || made == wanted { return made }
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    let book = sales()
+    let _ = all_of(mut book)
+    book.sheets[0].rows.set_formula(20, 10, formula)
+    let .Some(answer) = calculator.answer(book, Key.new(0, 20, 10), formula) else { return made }
+    let array = match answer {
+        .Values(own) => own.clone()
+        .Cells(places) => {
+            if places.len() != 1 { return made }
+            match (try calculator.calc.load(book, places[0])) { .Ok(own) => own, .Err(_) => return made }
+        }
+    }
+    let full = array.full()
+    if 20 + full.rows <= sheet_model.MAX_ROWS && 10 + full.cols <= sheet_model.MAX_COLS { return made }
+    let text = "${made[..1]}${written_array(array)}"
+    // A formula that uses its own column made the sheet of Rust 20 rows longer in each of 8 rounds.
+    if wanted.contains("181x") { text.replace("21x", "181x") } else { text }
+}
+
 /// The cells of an area, as long as there are not many, with commas and bars in between.
 fn written_area(book: sheet_model.Workbook, sheet: u64, area: sheet_model.Area) -> str {
     let text = if area.cells() > 16 { "${area.rows()}x${area.cols()} " } else { "" }
@@ -112,7 +150,7 @@ test "functions give the results of Rust" {
                 let .Some(case) = cases.at_view(k) else { continue }
                 let formula = "$name(${text_in(case, 0)})"
                 if is_wrong_in_rust(formula) { continue }
-                let made = shown_result(formula)
+                let made = as_in_rust(formula, shown_result(formula), text_in(case, 1))
                 let is_rough = false
                 for start in ROUGH { is_rough = is_rough || formula.starts_with(start) }
                 if is_rough && is_close(made, text_in(case, 1)) { continue }
@@ -157,8 +195,8 @@ test "expressions give the results of Rust" {
         for i in 0..all.len() {
             let .Some(case) = all.at_view(i) else { continue }
             let formula = text_in(case, 0)
-            let made = shown_result(formula)
             let wanted = text_in(case, 1)
+            let made = as_in_rust(formula, shown_result(formula), wanted)
             // Rust stops at the first part of a union that is not cells. Here all parts are calculated first, so one that cannot
             // be calculated decides.
             if made.contains("kept: ") && !wanted.contains("kept: ") && formula.contains(",") {

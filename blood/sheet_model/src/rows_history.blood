@@ -1,0 +1,218 @@
+/// Earlier states of the rows of a sheet. They keep what changed: a few rows, or whole blocks where much did.
+namespace sheet_model
+
+/// Blocks that are compared row by row. When more change, going through them would take longer than the change.
+const MAX_COMPARED: u64 = 64
+
+@derive(Copy, Eq)
+struct BlockPlace { key: u64, by: i64 }
+
+/// What [[Rows.stop_watching]] needs. It has the blocks at the start, and those of them that aren't there any more.
+@derive(Default)
+struct Watched { order: Vec<BlockPlace> = [], old: Vec<Block> = [] }
+
+/// What changed since [[Rows.start_watching]].
+@derive(Default)
+pub struct RowsBefore {
+    /// Stands for the blocks that there were at the end, as this only fits these.
+    after: u64 = 0
+    /// The first blocks that are the same, the ones after them, how many blocks took their place, and how much further down
+    /// all others were.
+    start: u64 = 0
+    order: Vec<BlockPlace> = []
+    replaced: u64 = 0
+    by: i64 = 0
+    old: Vec<Block> = []
+    changed: Vec<BlockChange> = []
+}
+
+/// How to get a block from another one with nearly the same rows.
+@derive(Default)
+struct BlockChange {
+    id: u64 = 0
+    key: u64 = 0
+    /// The key of the other one.
+    from: u64 = 0
+    facts: Facts = Facts {}
+    /// Rows with their numbers in the block that are different, or only in this block.
+    rows: Vec<NumberedRow> = []
+    /// The numbers of the rows that are only in the other one.
+    gone: Vec<u32> = []
+}
+
+@derive(Default)
+struct NumberedRow { number: u32 = 0, row: Row = Row {} }
+
+fn Rows.order(r: Rows) -> Vec<BlockPlace> {
+    let order: Vec<BlockPlace> = Vec.with_capacity(r.blocks.len())
+    for b in r.blocks { order.push(BlockPlace { key: b.key, by: b.by }) }
+    order
+}
+
+fn hash_order(order: [BlockPlace]) -> u64 {
+    let h = mix(MIX_A, order.len)
+    for place in order { h = mix(h, place.key) }
+    h
+}
+
+/// Remembers how to get from one order of blocks to an older one.
+fn RowsBefore.set_order(mut b: RowsBefore, old: [BlockPlace], new: [BlockPlace]) {
+    let least = std.num.min(old.len, new.len)
+    let start: u64 = 0
+    while start < least && old[start] == new[start] { start += 1 }
+    let same: u64 = 0
+    if start < least {
+        b.by = old[old.len - 1].by - new[new.len - 1].by
+        while same < least - start {
+            let (a, c) = (old[old.len - 1 - same], new[new.len - 1 - same])
+            if a.key != c.key || a.by - c.by != b.by { break }
+            same += 1
+        }
+    }
+    b.after = hash_order(new)
+    b.start = start
+    b.replaced = new.len - start - same
+    b.order.reserve(old.len - start - same)
+    for i in start..old.len - same { b.order.push(old[i]) }
+}
+
+/// The older order.
+fn RowsBefore.old_order(b: RowsBefore, new: [BlockPlace]) -> Vec<BlockPlace> {
+    let order: Vec<BlockPlace> = Vec.with_capacity(new.len + b.order.len() - b.replaced)
+    for i in 0..b.start { order.push(new[i]) }
+    for place in b.order { order.push(place) }
+    for i in b.start + b.replaced..new.len { order.push(BlockPlace { key: new[i].key, by: new[i].by + b.by }) }
+    order
+}
+
+/// What is different in `old`. None when that is much.
+fn Block.change_to(new: Block, old: Block) -> Option<BlockChange> {
+    let change = BlockChange { id: old.id, key: old.key, from: new.key, facts: old.facts.clone() }
+    let most = std.num.max(old.numbers.len(), new.numbers.len()) / 2
+    let (i, k) = (0u64, 0u64)
+    while i < old.numbers.len() || k < new.numbers.len() {
+        if change.rows.len() + change.gone.len() > most { return .None }
+        let is_older = k == new.numbers.len() || (i < old.numbers.len() && old.numbers[i] < new.numbers[k])
+        let is_newer = i == old.numbers.len() || (k < new.numbers.len() && new.numbers[k] < old.numbers[i])
+        if is_newer {
+            change.gone.push(new.numbers[k])
+            k += 1
+            continue
+        }
+        if is_older || old.rows[i] != new.rows[k] { change.rows.push(NumberedRow { number: old.numbers[i], row: old.rows[i].clone() }) }
+        i += 1
+        if !is_older { k += 1 }
+    }
+    .Some(change)
+}
+
+/// Makes the other block, and gives what leads back from it.
+fn BlockChange.apply(move c: BlockChange, mut b: Block) -> BlockChange {
+    let back = BlockChange { id: b.id, key: b.key, from: c.key, facts: b.facts.clone() }
+    let moved = b.by
+    b.by = 0
+    for number in c.gone {
+        if b.numbers.is_empty() { break }
+        let at = b.place(number)
+        if at >= b.numbers.len() || b.numbers[at] != number { continue }
+        let row = b.rows.remove(at) catch { NotFound { .. } => continue }
+        b.numbers.remove_copy(at) catch { NotFound { .. } => continue }
+        back.rows.push(NumberedRow { number, row })
+    }
+    for own in mut c.rows {
+        let row = std.mem.take(mut own.row)
+        let at = if b.numbers.is_empty() { 0 } else { b.place(own.number) }
+        if at < b.numbers.len() && b.numbers[at] == own.number {
+            back.rows.push(NumberedRow { number: own.number, row: std.mem.replace(mut b.rows[at], row) })
+        } else {
+            insert_at(mut b.numbers, at, own.number)
+            insert_at(mut b.rows, at, row)
+            back.gone.push(own.number)
+        }
+    }
+    b.by = moved
+    b.id = c.id
+    b.key = c.key
+    b.facts = c.facts
+    back
+}
+
+/// From now on keeps what is changed, for [[Rows.stop_watching]].
+pub fn Rows.start_watching(mut r: Rows) {
+    r.watched = Watched { order: r.order() }
+    r.watched_from = r.next_key
+}
+
+/// What the rows were at [[Rows.start_watching]], to go back to. None when nothing was watched.
+pub fn Rows.stop_watching(mut r: Rows) -> Option<RowsBefore> {
+    if r.watched_from == 0 { return .None }
+    let watched = std.mem.take(mut r.watched)
+    let before = RowsBefore {}
+    before.set_order(watched.order, r.order())
+    if watched.old.len() > MAX_COMPARED {
+        before.old = watched.old
+    } else {
+        for block in move watched.old {
+            let change: Option<BlockChange> = .None
+            for own in r.blocks { if own.key >= r.watched_from && own.from == block.key { change = own.change_to(block) } }
+            if change is .Some(found) { before.changed.push(found) } else { before.old.push(block) }
+        }
+    }
+    r.watched_from = 0
+    .Some(before)
+}
+
+/// Goes back to an earlier state and gives what the rows were until now, so that this can be undone too. Earlier states have
+/// to be used in the order in which they came. None, and no change, for one of other rows.
+pub fn Rows.go_back(mut r: Rows, move before: RowsBefore) -> Option<RowsBefore> {
+    let now = r.order()
+    if hash_order(now) != before.after || before.start + before.replaced > now.len() { return .None }
+    let order = before.old_order(now)
+    // Where each block is: 0 for an old one, 1 for one that is there, and 2 for one with changes.
+    let places: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new()
+    for i in 0..r.blocks.len() { places.insert(r.blocks[i].key, (1, i)) }
+    for i in 0..before.changed.len() { if !places.contains(before.changed[i].from) { return .None } }
+    let bases: Vec<u64> = [match places.get_cloned(change.from) { .Some(at) => at.1, .None => 0 } for change in before.changed]
+    for i in 0..before.changed.len() { places.insert(before.changed[i].key, (2, i)) }
+    for i in 0..before.old.len() { places.insert(before.old[i].key, (0, i)) }
+    for place in order { if !places.contains(place.key) { return .None } }
+
+    let back = RowsBefore {}
+    back.set_order(now, order)
+    let blocks: Vec<Block> = Vec.with_capacity(order.len())
+    let starts: Vec<u32> = Vec.with_capacity(order.len())
+    for place in order {
+        let .Some(at) = places.get_cloned(place.key) else { return .None }
+        let block = match at.0 {
+            0 => std.mem.take(mut before.old[at.1])
+            1 => std.mem.take(mut r.blocks[at.1])
+            _ => {
+                let base = std.mem.take(mut r.blocks[bases[at.1]])
+                back.changed.push(std.mem.take(mut before.changed[at.1]).apply(mut base))
+                base
+            }
+        }
+        block.by = place.by
+        starts.push(block.first())
+        blocks.push(block)
+    }
+    for i in 0..r.blocks.len() {
+        if !r.blocks[i].numbers.is_empty() { back.old.push(std.mem.take(mut r.blocks[i])) }
+    }
+    r.blocks = blocks
+    r.starts = starts
+    r.watched_from = 0
+    r.watched = Watched {}
+    .Some(back)
+}
+
+/// The bytes that an earlier state takes, about.
+pub fn RowsBefore.bytes(b: RowsBefore) -> u64 {
+    let n = 100 + b.order.len() * 16
+    for block in b.old { n += 200 + block.rows.len() * 80 + block.facts.cells * 24 }
+    for change in b.changed {
+        n += 250 + change.gone.len() * 4
+        for own in change.rows { n += 88 + own.row.cells.len() * 24 }
+    }
+    n
+}

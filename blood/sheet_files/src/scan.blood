@@ -104,6 +104,76 @@ fn Scan.attribute(mut s: Scan) -> TagPart {
     .Attribute
 }
 
+/// The start tag of a cell in the form that nearly all programs write.
+@derive(Copy)
+struct UsualCell { col: u32, style: u32 = 0, kind_from: u64 = 0, kind_to: u64 = 0, is_closed: bool = false }
+
+/// Whether an attribute with a name of one letter starts here, as in ` r="`.
+@inline
+fn is_short_key(b: [u8], at: u64, key: u8) -> bool { at + 4 < b.len && b[at] == ' ' && b[at + 1] == key && b[at + 2] == '=' && b[at + 3] == '"' }
+
+/// Steps over the rest of a start tag such as `<c r="B7" s="3" t="s">` at once. None, with nothing changed, for any other
+/// one, which [[Scan.attribute]] then reads.
+@inline
+fn Scan.usual_cell(mut s: Scan) -> Option<UsualCell> {
+    let b = s.data
+    let at = s.at
+    if !is_short_key(b, at, 'r') { return .None }
+    at += 4
+    let first = at
+    let col: u32 = 0
+    while at < s.to && at < first + 3 && b[at] >= 'A' && b[at] <= 'Z' {
+        col = col * 26 + (b[at] - 'A').to_u32() + 1
+        at += 1
+    }
+    let digits = at
+    while at < s.to && is_digit(b[at]) { at += 1 }
+    if digits == first || at == digits || at >= s.to || b[at] != '"' || col > sheet_model.MAX_COLS { return .None }
+    at += 1
+    let tag = UsualCell { col: col - 1 }
+    if is_short_key(b, at, 's') {
+        at += 4
+        let start = at
+        while at < s.to && at < start + 9 && is_digit(b[at]) {
+            tag.style = tag.style * 10 + (b[at] - '0').to_u32()
+            at += 1
+        }
+        if at == start || at >= s.to || b[at] != '"' { return .None }
+        at += 1
+    }
+    if is_short_key(b, at, 't') {
+        at += 4
+        tag.kind_from = at
+        while at < s.to && b[at] >= 'a' && b[at] <= 'z' { at += 1 }
+        if at >= s.to || b[at] != '"' { return .None }
+        tag.kind_to = at
+        at += 1
+    }
+    if at + 1 >= s.to { return .None }
+    if b[at] == '/' && b[at + 1] == '>' {
+        tag.is_closed = true
+        at += 1
+    }
+    if b[at] != '>' { return .None }
+    s.at = at + 1
+    .Some(tag)
+}
+
+/// Steps over `<v>`, a value, and the ends of it and of its cell. False, with nothing changed, for a cell with more in it.
+@inline
+fn Scan.usual_value(mut s: Scan) -> bool {
+    let b = s.data
+    let from = s.at + 3
+    if from >= s.to || b[s.at] != '<' || b[s.at + 1] != 'v' || b[s.at + 2] != '>' { return false }
+    let at = from
+    while at < s.to && b[at] != '<' { at += 1 }
+    if at + 8 > s.to || !is_at(b, at, b"</v></c>") { return false }
+    s.from = from
+    s.value_to = at
+    s.at = at + 8
+    true
+}
+
 /// Whether the attribute has this name.
 @inline
 fn Scan.is_key(s: Scan, name: [u8]) -> bool { s.key_to - s.key_from == name.len && is_at(s.data, s.key_from, name) }

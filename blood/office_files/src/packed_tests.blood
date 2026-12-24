@@ -47,3 +47,120 @@ test "pieces of text that packs well" {
     assert std.bytes.eq(part.unpack(), whole)
     assert part.packed_len() < whole.len() / 5
 }
+
+/// Rows as a sheet has them, always the same for the same seed.
+priv fn row_text(mut seed: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    loop (n: u64 = 1) {
+        if out.len() >= size { break }
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
+        out.push_str("<row r=\"$n\"><c r=\"A$n\"><v>${seed >> 44}</v></c><c r=\"B$n\" t=\"s\"><v>${seed % 97}</v></c></row>")
+        continue(n + 1)
+    }
+    out
+}
+
+/// A finished stream as other programs make it.
+priv fn foreign(text: [u8], level: u8) -> Packed {
+    let deflated: Vec<u8> = []
+    std.compress.deflate.deflate_level_into(text, level, mut deflated)
+    Packed { deflated, crc: std.hash.crc32(text), size: text.len, is_closed: true }
+}
+
+test "stretches of a packed part go into another one" {
+    let seed: u64 = 5
+    for level in [1u8, 4, 6, 9] {
+        let text = row_text(mut seed, 3_000_000)
+        // Some text that isn't packed is between the other blocks.
+        text.push_bytes(noise(mut seed, 100_000))
+        text.push_bytes(row_text(mut seed, 1_000_000))
+        let source = PackedSource.new(foreign(text, level), text, Progress.new()) ?? { fail Error { message: "no source" } }
+        assert source.seams.len() > 8
+        let phases: std.BTreeSet<u64> = std.BTreeSet.new()
+        for _ in 0..40 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
+            let from = (seed >> 33) % text.len()
+            let to = std.num.min(from + (seed >> 20) % 2_000_000, text.len())
+            if seed % 5 == 0 { from = 0 }
+            if seed % 7 == 0 { to = text.len() }
+            assert std.bytes.eq(source.text(from, to), text[from..to])
+            let whole: Vec<u8> = std.bytes.of_str("<something else/>")
+            let part = Packed.new(whole)
+            if from == 0 { part = Packed.new(""); whole.clear() }
+            if source.span_in(from, to) is .Some(span) {
+                assert span.from >= from && span.to <= to && span.from < span.to
+                let _ = phases.insert(source.seams[span.first].bit % 8)
+                part.append(Packed.new(text[from..span.from]))
+                part.append_span(source, span)
+                part.append(Packed.new(text[span.to..to]))
+            } else {
+                part.append(Packed.new(text[from..to]))
+            }
+            whole.push_bytes(text[from..to])
+            assert std.bytes.eq(part.unpack(), whole)
+            part.close(b"!")
+            whole.push('!')
+            assert std.bytes.eq(part.unpack(), whole)
+            assert part.crc == std.hash.crc32(whole)
+        }
+        assert phases.len() > 2
+    }
+}
+
+test "a stretch can start at any bit" {
+    // Blocks with one literal each move the next one by 8 or 9 bits and 10 more.
+    for shift in 0..8 {
+        let stream: Vec<u8> = []
+        let b = BitSink {}
+        for _ in 0..shift {
+            // The usual codes, the literal 200 with 9 bits, and the end.
+            b.put(mut stream, 2, 3)
+            b.put(mut stream, std.compress.deflate.reverse_bits(400 + 200 - 144, 9).to_u64(), 9)
+            b.put(mut stream, 0, 7)
+        }
+        let from = stream.len() * 8 + b.count
+        assert from % 8 == shift * 19 % 8
+        b.put(mut stream, 2, 3)
+        b.put(mut stream, std.compress.deflate.reverse_bits(0x30 + 65, 8).to_u64(), 8)
+        b.put(mut stream, 0, 7)
+        let to = stream.len() * 8 + b.count
+        b.put(mut stream, 0, 7)
+        let out = stored_blocks("x")
+        push_blocks(mut out, stream, from, to, false)
+        push_blocks(mut out, stream, from, to, true)
+        let text = std.compress.deflate.inflate_raw(out, 100)?
+        assert std.bytes.eq(text, "xAA")
+        let walk = BlockWalk.new()
+        walk.start(1000)
+        while !walk.is_done { assert walk.next(out) }
+        assert walk.size == 3
+    }
+}
+
+test "damaged streams have no source" {
+    let seed: u64 = 9
+    let text = row_text(mut seed, 200_000)
+    let good = foreign(text, 6)
+    let walk = BlockWalk.new()
+    for _ in 0..3000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
+        let bad = foreign(text, 1)
+        bad.deflated = good.deflated.clone()
+        for _ in 0..1 + seed % 3 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
+            // Most changes are in the tables at the start.
+            let at = (seed >> 33) % (if seed % 3 == 0 { bad.deflated.len() } else { 90 })
+            bad.deflated[at] = (seed >> 24 & 255).to_u8()
+        }
+        if seed % 4 == 0 { bad.deflated.truncate((seed >> 30) % bad.deflated.len()) }
+        // Nothing traps. What is found nevertheless is as long as it says.
+        walk.start(100)
+        while !walk.is_done { if !walk.next(bad.deflated) { break } }
+        if PackedSource.new(bad, text, Progress.new()) is .Some(source) { assert source.seams[source.seams.len() - 1].at == text.len() }
+    }
+    // Millions of empty blocks.
+    let many: Vec<u8> = []
+    for _ in 0..1_000_000 { many.push_bytes([0, 0, 0, 255, 255]) }
+    many.push_bytes([1, 0, 0, 255, 255])
+    assert PackedSource.new(Packed { deflated: many, crc: 0, size: 0, is_closed: true }, "", Progress.new()).is_none()
+}

@@ -1,0 +1,205 @@
+/// A packed part as a file has it, whose bytes are used again where its text stays.
+///
+/// A deflate stream is made of blocks, which can start in the middle of a byte and copy from up to 32 KB of the text before
+/// them. So a stretch of blocks can go into another stream when these 32 KB are before it there, too, and when it starts at
+/// the same bit of a byte.
+namespace office_files
+
+/// How far a block can look back.
+priv const BACK: u64 = 32_768
+/// Blocks that follow each other closer than this count as one.
+priv const SEAM_SPACE: u64 = 32_768
+/// A part can be read from about every so many bytes of its text on.
+priv const WINDOW_SPACE: u64 = 524_288
+
+/// Where a block starts.
+@derive(Copy)
+struct Seam {
+    /// Its first bit in the stream.
+    bit: u64
+    /// Where its text starts.
+    at: u64
+    /// The checksum of all text before it.
+    crc: u32
+}
+
+/// A place to read from, with the text that the next blocks may copy from.
+struct Window { seam: u64, before: Packed }
+
+/// A packed part that can be read and copied in pieces.
+pub struct PackedSource {
+    priv deflated: Vec<u8>
+    /// From the start of the stream to its end, both included.
+    priv seams: Vec<Seam>
+    priv windows: Vec<Window>
+}
+
+/// Looks for the blocks of a packed part, which unpacks to `text`. None when that would take too long, when there is nothing
+/// to gain, or when `progress` stops it.
+pub fn PackedSource.new(part: Packed, text: [u8], progress: Progress) -> Option<PackedSource> {
+    if !part.is_closed || text.len != part.size { return .None }
+    let source = PackedSource { deflated: [], seams: [Seam { bit: 0, at: 0, crc: 0 }], windows: [] }
+    let packer = Packer.new()
+    let walk = BlockWalk.new()
+    // Blocks of usual streams have about 20 KB.
+    walk.start(1000 + part.deflated.len() / 1000)
+    let last = Seam { bit: 0, at: 0, crc: 0 }
+    let from: u64 = 0
+    while !walk.is_done {
+        if !walk.next(part.deflated) || walk.size > text.len { return .None }
+        if walk.size - last.at < SEAM_SPACE && !walk.is_done { continue }
+        if progress.is_stopped() { return .None }
+        let crc = joined_crc(last.crc, std.hash.crc32(text[last.at..walk.size]), walk.size - last.at)
+        last = Seam { bit: walk.at, at: walk.size, crc }
+        source.seams.push(last)
+        if last.at - from < WINDOW_SPACE || walk.is_done { continue }
+        from = last.at
+        source.windows.push(Window { seam: source.seams.len() - 1, before: packer.quick(text[from - BACK..from]) })
+    }
+    if last.at != text.len || last.crc != part.crc { return .None }
+    // Other blocks can follow the last one, too.
+    let mark = walk.from / 8
+    source.deflated = part.deflated.clone()
+    source.deflated[mark] = source.deflated[mark] & (255 - (1u64 << (walk.from % 8))).to_u8()
+    .Some(source)
+}
+
+/// Bytes of the text.
+pub fn PackedSource.len(s: PackedSource) -> u64 { s.seams[s.seams.len() - 1].at }
+
+/// Bytes that it takes up.
+pub fn PackedSource.packed_len(s: PackedSource) -> u64 {
+    let sum = s.deflated.len() + s.seams.len() * 24
+    for window in s.windows { sum += window.before.packed_len() + 48 }
+    sum
+}
+
+/// The place of the first seam that is not before `at`, or of the last one.
+fn PackedSource.seam_from(s: PackedSource, at: u64) -> u64 {
+    let (low, high) = (0u64, s.seams.len() - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if s.seams[middle].at < at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// A stretch of the text whose packed bytes can go into another part.
+@derive(Copy, Eq, Show)
+pub struct SourceSpan {
+    /// Where it starts and ends in the text.
+    pub from: u64
+    pub to: u64
+    priv first: u64
+    priv last: u64
+}
+
+/// The longest such stretch in the text from `from` to `to`. Before it stays some text that later blocks copy from, and that
+/// has to be packed right before it again, with what else comes before.
+pub fn PackedSource.span_in(s: PackedSource, from: u64, to: u64) -> Option<SourceSpan> {
+    let first = if from == 0 { 0 } else { s.seam_from(from + BACK) }
+    let last = s.seam_from(to)
+    if s.seams[last].at > to { last = last.saturating_sub(1) }
+    if first >= last || s.seams[last].at > to { return .None }
+    .Some(SourceSpan { from: s.seams[first].at, to: s.seams[last].at, first, last })
+}
+
+/// The packed bytes of a stretch.
+pub fn PackedSource.span_len(s: PackedSource, span: SourceSpan) -> u64 { (s.seams[span.last].bit - s.seams[span.first].bit) / 8 + 1 }
+
+/// Puts a stretch of a source at the end. The text before it has to be the same as in the source, as far as blocks look back.
+pub fn Packed.append_span(mut p: Packed, source: PackedSource, span: SourceSpan) requires !p.is_closed {
+    let (first, last) = (source.seams[span.first], source.seams[span.last])
+    push_blocks(mut p.deflated, source.deflated, first.bit, last.bit, false)
+    let size = last.at - first.at
+    let crc = last.crc ^ joined_crc(first.crc, 0, size)
+    p.crc = joined_crc(p.crc, crc, size)
+    p.size += size
+}
+
+/// The text from `from` to `to`.
+pub fn PackedSource.text(s: PackedSource, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if from >= to { return out }
+    let (low, high) = (0u64, s.windows.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.seams[s.windows[middle].seam].at <= from { low = middle + 1 } else { high = middle }
+    }
+    let first = s.seams[0]
+    let before: Vec<u8> = []
+    if low > 0 {
+        first = s.seams[s.windows[low - 1].seam]
+        before = s.windows[low - 1].before.unpack()
+    }
+    let last = s.seams[s.seam_from(to)]
+    // What the blocks may copy from goes before them as it is.
+    let stream = stored_blocks(before)
+    push_blocks(mut stream, s.deflated, first.bit, last.bit, true)
+    let size = before.len() + last.at - first.at
+    let options = std.compress.deflate.Options { max_out: size, size_hint: size, max_blocks: std.u64.MAX }
+    let all = std.compress.deflate.inflate(stream, options) ?? []
+    let start = before.len() + from - first.at
+    let end = start + to - from
+    if start == 0 && end == all.len() { return all }
+    if end > all.len() { return out }
+    out.reserve(to - from)
+    out.push_bytes(all[start..end])
+    out
+}
+
+/// Bits that are put one after the other, the lowest first.
+@derive(Copy)
+struct BitSink { bits: u64 = 0, count: u64 = 0 }
+
+fn BitSink.put(mut b: BitSink, mut out: Vec<u8>, value: u64, count: u64) {
+    b.bits = b.bits | (value << b.count)
+    b.count += count
+    while b.count >= 8 {
+        out.push((b.bits & 255).to_u8())
+        b.bits = b.bits >> 8
+        b.count -= 8
+    }
+}
+
+/// Copies the blocks between two bits of a stream, and an empty block that fills up the last byte. `out` ends with a whole
+/// byte before and after. The blocks have to keep their place in the byte, as blocks that aren't packed end at a whole byte,
+/// so empty blocks go before them.
+fn push_blocks(mut out: Vec<u8>, stream: [u8], from: u64, to: u64, is_last: bool) {
+    let b = BitSink {}
+    let phase = from % 8
+    let missing = phase
+    if phase % 2 == 1 {
+        // An empty block of 99 bits, with codes of its own for the literals 0 and 256 and for two distances.
+        b.put(mut out, 4, 3)
+        b.put(mut out, 0, 5)
+        b.put(mut out, 1, 5)
+        b.put(mut out, 14, 4)
+        // The lengths of the codes for these lengths: 2 bits for 18 and for 1, and 1 bit for 0.
+        for i in 0..18 { b.put(mut out, if i == 2 || i == 17 { 2 } else if i == 3 { 1 } else { 0 }, 3) }
+        b.put(mut out, 1, 2)
+        b.put(mut out, 3 | (127 << 2), 9)
+        b.put(mut out, 3 | (105 << 2), 9)
+        b.put(mut out, 0, 1)
+        for _ in 0..3 { b.put(mut out, 1, 2) }
+        b.put(mut out, 1, 1)
+        missing = (phase + 5) % 8
+    }
+    // Empty blocks with the usual codes have 10 bits.
+    for _ in 0..missing / 2 { b.put(mut out, 2, 10) }
+    let start = out.len()
+    out.push_bytes(stream[from / 8..(to + 7) / 8])
+    if from < to {
+        out[start] = ((out[start].to_u64() >> phase << phase) | b.bits).to_u8()
+        let tail = to % 8
+        let sink = BitSink {}
+        if tail > 0 {
+            let end = out.pop() ?? 0
+            sink.put(mut out, end.to_u64() & ((1u64 << tail) - 1), tail)
+        }
+        b = sink
+    }
+    b.put(mut out, if is_last { 1 } else { 0 }, 3)
+    if b.count > 0 { b.put(mut out, 0, 8 - b.count) }
+    out.push_bytes(LAST_BLOCK[1..])
+}

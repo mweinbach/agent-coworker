@@ -1,0 +1,54 @@
+/// What is different from Rust on purpose.
+namespace doc_layout
+
+fn count_paths(ops: Vec<drawing.Op>) -> u64 {
+    let out: u64 = 0
+    for op in ops {
+        if op is .Path(_) { out += 1 }
+        if op is .Group(g) { out += count_paths(g.ops) }
+    }
+    out
+}
+
+test "shapes in headers, cells and notes" {
+    let shape = "<w:p>${floating(20, 20, 0, 0, "wrapSquare").replace("<a:prstGeom prst=\"rect\"/>", "<a:prstGeom prst=\"rect\"/><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill>")}</w:p>"
+    let header = section("<w:headerReference w:type=\"default\" r:id=\"rheader\"/>")
+    assert count_paths(lay(document_with("${para("a")}$header", [("header", shape.clone())])?)?.pages[0].page.ops) == 1
+    assert count_paths(lay_body(table_of(row_of(cell_of(shape))))?.pages[0].page.ops) == 1
+    // With the line above the notes.
+    let notes = "<w:footnote w:id=\"1\">$shape</w:footnote>"
+    assert count_paths(lay(document_with("<w:p>${note_mark("1")}</w:p>", [("footnotes", notes)])?)?.pages[0].page.ops) == 2
+}
+
+test "a footnote in a row that is split is on the page with its mark" {
+    let notes = "<w:footnote w:id=\"1\">${para("early")}</w:footnote><w:footnote w:id=\"2\">${para("late")}</w:footnote>"
+    let cell = "<w:p>${run("a")}${note_mark("1")}</w:p>${times(60, para("line"))}<w:p>${run("b")}${note_mark("2")}</w:p>"
+    let placed = lay(document_with(table_of(row_of(cell_of(cell))), [("footnotes", notes)])?)?
+    assert placed.pages.len() == 2
+    let (first, second) = (text_on(placed.pages[0].page.ops), text_on(placed.pages[1].page.ops))
+    assert first.contains("early") && !first.contains("late")
+    assert second.contains("late") && !second.contains("early")
+}
+
+test "tables in endnotes" {
+    let notes = "<w:endnote w:id=\"1\">${table_of(row_of("${cell_of(para("left"))}${cell_of(para("right"))}"))}${para("under")}</w:endnote>"
+    let placed = lay(document_with("<w:p>${run("a")}<w:r><w:endnoteReference w:id=\"1\"/></w:r></w:p>", [("endnotes", notes)])?)?
+    let text = text_on(placed.pages[0].page.ops)
+    assert text.contains("left") && text.contains("right") && text.contains("under")
+}
+
+test "lines between columns are only on the pages of their section" {
+    let columns = section("<w:type w:val=\"nextPage\"/><w:cols w:num=\"2\" w:sep=\"1\"/>")
+    let placed = lay_body("${para("a")}<w:p><w:pPr><w:sectPr/></w:pPr></w:p>${times(80, para("b"))}$columns")?
+    assert count_paths(placed.pages[0].page.ops) == 0
+    assert count_paths(placed.pages[1].page.ops) == 1
+}
+
+test "lines have the width of the column that they are in" {
+    let columns = section("<w:cols w:num=\"2\" w:equalWidth=\"0\"><w:col w:w=\"2000\" w:space=\"400\"/><w:col w:w=\"6000\"/></w:cols>")
+    let placed = lay_body("${para(times(400, "words "))}$columns")?
+    let (narrow, wide): (f64, f64) = (0.0, 0.0)
+    for l in placed.pages[0].lines { if l.rect.x < 150.0 { narrow = std.f64.max(narrow, l.rect.w) } else { wide = std.f64.max(wide, l.rect.w) } }
+    assert narrow > 50.0 && narrow <= 100.0
+    assert wide > 200.0 && wide <= 300.0
+}

@@ -1,0 +1,76 @@
+// The room between paragraphs, and the borders that they share.
+
+namespace doc_layout
+
+/// The space around a paragraph of a web page.
+const AUTO_SPACE: f64 = 14.0
+
+/// The room around the lines of a paragraph.
+@derive(Copy)
+struct Edges {
+    /// Above its borders.
+    gap: f64
+    /// For the borders and the space inside of them.
+    top: f64
+    bottom: f64
+    /// Below its borders.
+    after: f64
+    /// Whether it is in one box with the paragraph before it.
+    is_joined: bool
+}
+
+fn border_room(border: Option<doc_files.Border>) -> f64 {
+    let .Some(b) = border else { return 0.0 }
+    if b.is_visible() { b.width + b.space } else { 0.0 }
+}
+
+fn space_of(points: Option<f64>, is_auto: Option<bool>) -> f64 {
+    if is_auto == .Some(true) { AUTO_SPACE } else { std.f64.max(points ?? 0.0, 0.0) }
+}
+
+fn space_after(p: doc_files.ParaProps) -> f64 { space_of(p.after, p.after_auto) }
+
+fn has_same_borders(a: doc_files.ParaProps, b: doc_files.ParaProps) -> bool {
+    a.top == b.top && a.bottom == b.bottom && a.left_border == b.left_border && a.right_border == b.right_border && a.between == b.between
+        && a.left == b.left && a.right == b.right
+}
+
+fn para_at(blocks: [doc_files.Block], i: u64) -> Option<view doc_files.Para> { if i < blocks.len { blocks[i].para() } else { .None } }
+
+/// The room around a paragraph or table. `last` is the paragraph right before it, and `after` the space below that.
+fn edges_after(env: Env, blocks: [doc_files.Block], i: u64, last: Option<view doc_files.Para>, after: f64, before: f64) -> Edges {
+    let .Some(p) = para_at(blocks, i) else { return Edges { gap: after, top: 0.0, bottom: 0.0, after: 0.0, is_joined: false } }
+    let out = Edges { gap: 0.0, top: border_room(p.props.top), bottom: border_room(p.props.bottom), after: space_after(p.props), is_joined: false }
+    let (over, under) = (after, before)
+    if last is .Some(l) {
+        if l.props.style == p.props.style {
+            if p.props.contextual == .Some(true) { under = 0.0 }
+            if l.props.contextual == .Some(true) { over = 0.0 }
+        }
+        out.is_joined = (l.props.top.is_some() || l.props.left_border.is_some()) && has_same_borders(l.props, p.props)
+    }
+    out.gap = if env.settings.add_spacing { over + under } else { std.f64.max(over, under) }
+    if p.props.bottom.is_some() {
+        if para_at(blocks, i + 1) is .Some(next) { if has_same_borders(p.props, next.props) { out.bottom = 0.0 } }
+    }
+    out
+}
+
+/// Moves the space above a paragraph that shares a box with the one before it into that box.
+fn Edges.join(mut e: Edges, p: doc_files.ParaProps) {
+    if !e.is_joined { return }
+    e.top = border_room(p.between) + e.gap
+    e.gap = 0.0
+}
+
+/// The room around a block of a cell, a note, a header, or a text box.
+fn edges_inside(env: Env, blocks: [doc_files.Block], i: u64) -> Edges {
+    let last = if i > 0 { para_at(blocks, i - 1) } else { Option.None<view doc_files.Para> }
+    let after = if last is .Some(l) { space_after(l.props) } else { 0.0 }
+    let .Some(p) = para_at(blocks, i) else { return edges_after(env, blocks, i, last, after, 0.0) }
+    let before = if i == 0 && p.props.before_auto == .Some(true) { 0.0 } else { space_of(p.props.before, p.props.before_auto) }
+    let out = edges_after(env, blocks, i, last, after, before)
+    if i + 1 == blocks.len && p.props.after_auto == .Some(true) { out.after = 0.0 }
+    out.join(p.props)
+    out
+}

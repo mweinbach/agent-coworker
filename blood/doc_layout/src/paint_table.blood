@@ -1,0 +1,116 @@
+// Draws the rows of tables.
+
+namespace doc_layout
+
+/// Draws rows that are together on a page, with their top left corner at a point.
+fn Painter.rows(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, x: f64, y: f64,
+    context: Context,
+) needs { drawing_fonts.FontFiles } {
+    let count = part.heights.len()
+    if first + count > t.rows.len() || first + count > size.rows.len() { return }
+    let carried = part.carried.clone()
+    let cells = size.contents(t, first, part, x, y, mut carried)
+    for s in cells { if cell_at(t, s.at).fill is .Some(color) { c.add(drawing.Op.fill_rect(s.area, color)) } }
+    c.table_borders(t, size, first, part, x, y)
+    for s in cells {
+        let cell = cell_at(t, s.at)
+        let own = size.rows[s.at.row.to_u64()].cells[s.at.cell.to_u64()]
+        let room = s.area.h - own.padding.top - own.padding.bottom
+        let is_whole = s.first == 0 && s.end == own.size.strips.len()
+        let free = if is_whole { room - own.size.height } else { 0.0 }
+        let down: f64 = match cell.align {
+            .Top => 0.0
+            .Center => std.f64.max(free / 2.0, 0.0)
+            .Bottom => std.f64.max(free, 0.0)
+        }
+        let width = s.area.w - cell.margins.left - cell.margins.right
+        let place = drawing.Rect { x: s.area.x + own.padding.left, y: s.area.y + own.padding.top + down, w: std.f64.max(width, 4.0), h: std.f64.max(room, 0.0) }
+        let inner = context.on(cell.fill)
+        let outer = c.frame
+        c.frame = Frame { page: place, text: place }
+        if size.rows[s.at.row.to_u64()].is_exact && own.size.height > room {
+            let around = std.mem.take(mut c.ops)
+            c.blocks(mut fonts, env, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
+            c.end_group(move around, drawing.Transform {}, s.area.to_path())
+        } else {
+            c.blocks(mut fonts, env, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
+        }
+        c.frame = outer
+        if c.has_places { c.boxes.push(PlacedBox { block: t.id.clone(), kind: .Cell(s.at.row.to_u64(), s.at.cell.to_u64()), rect: s.area }) }
+    }
+}
+
+/// The border that wins where two cells meet.
+fn stronger(a: Option<doc_files.Border>, b: Option<doc_files.Border>) -> Option<doc_files.Border> {
+    let (.Some(x), .Some(y)) = (a, b) else { return if a.is_some() { a } else { b } }
+    if weight_of(y) > weight_of(x) { b } else { a }
+}
+
+fn weight_of(b: doc_files.Border) -> f64 { if b.is_visible() { b.width } else { -1.0 } }
+
+/// The borders on the line above a row, for each stretch between two places of the grid.
+fn TableSize.borders_above(s: TableSize, t: doc_files.Table, line: u64) -> Vec<Option<doc_files.Border>> {
+    let out: Vec<Option<doc_files.Border>> = Vec.filled(s.grid.columns.len(), .None)
+    if line > 0 {
+        for i in 0..t.rows[line - 1].cells.len() {
+            let .Some(whole) = s.whole_cell(t, line - 1, i) else { continue }
+            if end_row(t, whole) == line { s.grid.mark(mut out, cell_at(t, whole), cell_at(t, whole).borders.bottom) }
+        }
+    }
+    if line < t.rows.len() { for cell in t.rows[line].cells { if cell.rows > 0 { s.grid.mark(mut out, cell, cell.borders.top) } } }
+    out
+}
+
+fn Grid.mark(g: Grid, mut out: Vec<Option<doc_files.Border>>, cell: doc_files.Cell, border: Option<doc_files.Border>) {
+    for i in g.place(cell.column)..g.place(cell.column + cell.span) { out[i] = stronger(out[i], border) }
+}
+
+/// The borders beside the cells of a row, for each place of the grid.
+fn TableSize.borders_beside(s: TableSize, t: doc_files.Table, row: u64) -> Vec<Option<doc_files.Border>> {
+    let out: Vec<Option<doc_files.Border>> = Vec.filled(s.grid.columns.len(), .None)
+    let cells: Vec<CellPlace> = []
+    for i in 0..t.rows[row].cells.len() { if s.whole_cell(t, row, i) is .Some(whole) { cells.push(whole) } }
+    // Cells from rows above come first.
+    cells.sort_by { a, b => if a.row == b.row { a.cell.cmp(b.cell) } else { a.row.cmp(b.row) } }
+    for at in cells {
+        let cell = cell_at(t, at)
+        let (left, right) = (s.grid.place(cell.column), s.grid.place(cell.column + cell.span))
+        out[left] = stronger(out[left], cell.borders.left)
+        out[right] = stronger(out[right], cell.borders.right)
+    }
+    out
+}
+
+fn TableSize.edge(s: TableSize, is_rtl: bool, place: u64) -> f64 { if is_rtl { s.grid.width - s.grid.edges[place] } else { s.grid.edges[place] } }
+
+fn Painter.table_borders(mut c: Painter, t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, x: f64, y: f64) {
+    let count = part.heights.len()
+    let top = y
+    for i in 0..count {
+        let bottom = top + part.heights[i]
+        c.line_across(t, size, first + i, x, top)
+        if i + 1 == count { c.line_across(t, size, first + i + 1, x, bottom) }
+        let beside = size.borders_beside(t, first + i)
+        for k in 0..beside.len() {
+            let at = x + size.edge(t.is_rtl, k)
+            c.border(beside[k], drawing.Point.at(at, top), drawing.Point.at(at, bottom))
+        }
+        top = bottom
+    }
+}
+
+fn Painter.line_across(mut c: Painter, t: doc_files.Table, size: TableSize, line: u64, x: f64, y: f64) {
+    let borders = size.borders_above(t, line)
+    // The last place is the right edge.
+    let count = borders.len() - 1
+    let i: u64 = 0
+    while i < count {
+        let from = i
+        i += 1
+        while i < count && borders[i] == borders[from] { i += 1 }
+        let half = border_width(borders[from]) / 2.0
+        let (a, b) = (x + size.edge(t.is_rtl, from), x + size.edge(t.is_rtl, i))
+        c.border(borders[from], drawing.Point.at(std.f64.min(a, b) - half, y), drawing.Point.at(std.f64.max(a, b) + half, y))
+    }
+}

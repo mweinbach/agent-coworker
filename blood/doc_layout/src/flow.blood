@@ -1,0 +1,303 @@
+// Puts the text of the body in columns and on pages.
+
+namespace doc_layout
+
+/// The longest document that is laid out.
+const MAX_PAGES: u64 = 20_000
+/// The room for the line above footnotes.
+const NOTE_RULE: f64 = 8.0
+/// How many paragraphs "keep with next" holds together.
+const MAX_KEPT: u64 = 40
+
+fn Pages.on(p: Pages) -> u64 { p.fresh.len() - 1 }
+
+/// The number of the last page. 0 before the first.
+fn Pages.last_number(p: Pages) -> i64 { if p.fresh.is_empty() { if p.base == 0 { 0 } else { p.sheets[p.base - 1].number } } else { p.fresh[p.on()].number } }
+
+fn Pages.column_x(p: Pages, at: Cursor) -> f64 {
+    let section = p.sections[at.section]
+    let x = section.margins.left
+    for i in 0..at.column { x += section.columns[i].width + section.columns[i].space }
+    x
+}
+
+fn Pages.column_width(p: Pages, at: Cursor) -> f64 { p.sections[at.section].columns[at.column].width }
+
+/// The lowest place that text can get to on this page.
+fn Pages.limit(p: Pages, at: Cursor) -> f64 {
+    let bottom = at.bottom - p.fresh[p.on()].notes_height
+    std.f64.min(at.limit ?? bottom, bottom)
+}
+
+fn Pages.which_of(p: Pages, s: Source, section: u64, number: i64, is_first: bool) -> doc_files.Which {
+    if is_first && p.sections[section].has_title_page { return .First }
+    if s.docx.formats.settings.even_and_odd && number % 2 == 0 { .Even } else { .Default }
+}
+
+fn Pages.push_sheet(mut p: Pages, section: u64, number: i64, is_numbered_anew: bool, which: Option<doc_files.Which>) {
+    p.next_id += 1
+    p.fresh.push(Sheet { id: p.next_id, section, number, is_numbered_anew, which, first: p.flowing })
+}
+
+fn Pages.new_page(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, is_first: bool) needs { drawing_fonts.FontFiles } fails { Halt } {
+    p.close_columns(at)
+    let count = p.base + p.fresh.len()
+    if count >= MAX_PAGES { fail Halt { is_full: true } }
+    if count > p.reached {
+        p.reached = count
+        p.told.work += 200
+        if p.told.work >= p.budget {
+            p.is_page_done = true
+            fail Halt { is_full: false }
+        }
+    }
+    let first_number: Option<i64> = if is_first { p.sections[at.section].first_number } else { .None }
+    let number = first_number ?? next_number(p.last_number())
+    let which = p.which_of(s, at.section, number, is_first)
+    let header = p.band_height(mut fonts, s, at.section, which, .Header)
+    let footer = p.band_height(mut fonts, s, at.section, which, .Footer)
+    let section = p.sections[at.section]
+    let top = std.f64.max(section.margins.top, section.header_distance + header)
+    let bottom = section.height - std.f64.max(section.margins.bottom, section.footer_distance + footer)
+    if !(bottom - top >= 36.0) {
+        // A header or footer as high as the page would leave no room for text.
+        top = section.margins.top
+        bottom = section.height - section.margins.bottom
+    }
+    p.push_sheet(at.section, number, first_number.is_some(), .Some(which))
+    at = Cursor {
+        section: at.section, column: 0, y: top, top, bottom, limit: at.limit, deepest: top, is_fresh: true, is_overflow: !is_first, after: 0.0, above: .None,
+    }
+}
+
+/// Numbers come from files.
+fn next_number(number: i64) -> i64 { if number == std.i64.MAX { number } else { number + 1 } }
+
+/// Draws the lines between the columns that are used so far.
+fn Pages.close_columns(mut p: Pages, at: Cursor) {
+    if p.fresh.is_empty() { return }
+    let on = p.on()
+    let deepest = std.f64.max(at.deepest, at.y)
+    p.fresh[on].used = std.f64.max(p.fresh[on].used, deepest)
+    let section = p.sections[at.section]
+    if !section.has_column_line || section.columns.len() < 2 || !(deepest > at.top) { return }
+    let x = section.margins.left
+    for i in 0..section.columns.len() - 1 {
+        x += section.columns[i].width + section.columns[i].space
+        p.fresh[on].rules.push(ColumnRule { x: x - section.columns[i].space / 2.0, top: at.top, bottom: deepest })
+    }
+}
+
+/// Goes to the next column, or to the next page after the last one.
+fn Pages.advance(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor) needs { drawing_fonts.FontFiles } fails { Halt } {
+    at.deepest = std.f64.max(at.deepest, at.y)
+    let count = p.sections[at.section].columns.len()
+    if at.column + 1 >= count {
+        p.new_page(mut fonts, s, mut at, false)?
+        return
+    }
+    at.column += 1
+    at.y = at.top
+    at.is_fresh = true
+    at.is_overflow = true
+    at.after = 0.0
+    at.above = .None
+    // What is too much for columns of the same height goes in the last one.
+    if at.column + 1 == count { at.limit = .None }
+}
+
+/// A break that is in the file.
+fn Pages.break_page(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor) needs { drawing_fonts.FontFiles } fails { Halt } {
+    at.limit = .None
+    p.new_page(mut fonts, s, mut at, false)?
+    at.is_overflow = false
+}
+
+fn Pages.next_section(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let now = p.sections[at.section]
+    let next = p.sections[at.section + 1]
+    let is_same_page = next.width == now.width && next.height == now.height
+    let start = next.start
+    if start == .Continuous && is_same_page {
+        p.close_columns(at)
+        at.section += 1
+        at.y = std.f64.max(at.deepest, at.y) + at.after
+        at.after = 0.0
+        at.above = .None
+        at.top = at.y
+        at.deepest = at.y
+        at.column = 0
+        at.is_fresh = false
+        let section = p.sections[at.section]
+        at.bottom = std.f64.max(std.f64.min(at.bottom, section.height - section.margins.bottom), at.y)
+        return
+    }
+    if start == .Column && is_same_page && at.column + 1 < p.sections[at.section + 1].columns.len() {
+        at.section += 1
+        p.advance(mut fonts, s, mut at)?
+        return
+    }
+    p.close_columns(at)
+    at.section += 1
+    at.deepest = 0.0
+    at.y = 0.0
+    // A section that has to begin on an odd or even page can leave an empty one before it.
+    let last = next_number(p.last_number())
+    let number = p.sections[at.section].first_number ?? last
+    let is_other_side = match start {
+        .OddPage => number % 2 == 0
+        .EvenPage => number % 2 != 0
+        _ => false
+    }
+    if is_other_side && p.base + p.fresh.len() < MAX_PAGES { p.push_sheet(at.section, last, false, .None) }
+    p.new_page(mut fonts, s, mut at, true)?
+}
+
+/// Whether the section with this number is at least as wide as its columns are, to make them of the same height.
+fn Pages.is_balanced(p: Pages, section: u64, end: u64) -> bool {
+    end < p.entries.len() && section + 1 < p.sections.len() && p.sections[section + 1].start == .Continuous && p.sections[section].columns.len() > 1
+}
+
+/// The end of the stretch of blocks that ends with a section, for the one that a block is in.
+fn Pages.stretch_end(p: Pages, block: u64) -> u64 {
+    let before = p.sections_before(block)
+    if before < p.section_ends.len() { p.section_ends[before] + 1 } else { p.entries.len() }
+}
+
+/// Whether a stretch of blocks begins with this one.
+fn Pages.is_stretch_start(p: Pages, block: u64) -> bool { block == 0 || p.stretch_end(block - 1) == block }
+
+/// Ends the columns early enough that they are of the same height on the last page.
+fn Pages.balance(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, from: u64, end: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let width = p.column_width(at)
+    let columns = p.sections[at.section].columns.len()
+    let room = p.limit(at) - at.y
+    // The gaps and heights of all strips. More of them than fit aren't needed.
+    let strips: Vec<(f64, f64)> = []
+    let sum: f64 = 0.0
+    for i in from..end {
+        p.ensure(mut fonts, s, BlockAt { note: 0, block: i }, width)?
+        let edges = edges_inside(p.env(s), s.content.blocks[from..end], i - from)
+        let e = p.entries[i]
+        if !e.table.is_empty() {
+            for r in 0..e.table[0].rows.len() { strips.push((if r == 0 { edges.gap } else { 0.0 }, e.table[0].rows[r].height)) }
+            sum += edges.gap + e.table[0].height()
+        } else {
+            let count = e.para.lines.len()
+            for k in 0..count {
+                let height = e.para.lines[k].height + (if k == 0 { edges.top } else { 0.0 }) + (if k + 1 == count { edges.bottom } else { 0.0 })
+                strips.push((if k == 0 { edges.gap } else { 0.0 }, height))
+                sum += height
+            }
+            sum += edges.gap
+        }
+        if sum > (room + 1.0) * columns.to_f64() { return }
+    }
+    if !fit_columns(strips, room, columns) { return }
+    let (low, high): (f64, f64) = (0.0, room)
+    for _ in 0..16 {
+        let middle = (low + high) / 2.0
+        if fit_columns(strips, middle, columns) { high = middle } else { low = middle }
+    }
+    at.limit = .Some(at.y + high + 1.0)
+}
+
+/// Whether strips fit in columns of a height.
+fn fit_columns(strips: Vec<(f64, f64)>, height: f64, columns: u64) -> bool {
+    let (used, y): (u64, f64) = (1, 0.0)
+    for i in 0..strips.len() {
+        let (gap, own) = strips[i]
+        if own > height { return false }
+        if y > 0.0 && y + gap + own > height {
+            used += 1
+            y = 0.0
+            if used > columns { return false }
+        }
+        y += gap + own
+    }
+    used <= columns
+}
+
+/// Puts something on the page.
+fn Pages.place(mut p: Pages, move item: Item) {
+    let on = p.on()
+    if item.note == 0 { item.block -= p.fresh[on].first }
+    p.fresh[on].items.push(item)
+}
+
+/// The room that notes need at the bottom of this page.
+fn Pages.note_room(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, id: str) -> f64 needs { drawing_fonts.FontFiles } {
+    p.ensure_note(mut fonts, s, id, p.note_width())
+    if p.notes.get_view(id) is .Some(n) { n.size.height } else { 0.0 }
+}
+
+fn Pages.note_width(p: Pages) -> f64 { text_width(p.sections[p.fresh[p.on()].section]) }
+
+/// The room for the line above the first note.
+fn Pages.rule_room(p: Pages) -> f64 { if p.fresh[p.on()].notes.is_empty() { NOTE_RULE } else { 0.0 } }
+
+fn Pages.place_notes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, ids: Vec<str>) needs { drawing_fonts.FontFiles } {
+    let on = p.on()
+    let width = p.note_width()
+    for id in ids {
+        p.ensure_note(mut fonts, s, id, width)
+        let room = at.bottom - p.fresh[on].notes_height - at.y
+        let count: u64 = 0
+        let height: f64 = 0.0
+        let is_cut = false
+        if p.notes.get_view(id) is .Some(n) {
+            while count < n.size.strips.len() {
+                if n.size.end_of(count + 1) > room && count > 0 {
+                    is_cut = true
+                    break
+                }
+                count += 1
+            }
+            height = n.size.end_of(count)
+        }
+        height += p.rule_room()
+        p.fresh[on].notes.push(PlacedNote { id: id.clone(), width, count, is_cut })
+        p.fresh[on].notes_height += height
+    }
+}
+
+/// Lays out the blocks from one on. The pages so far are in [[Pages.fresh]].
+fn Pages.flow(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, from: u64, start: Cursor) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let at = start.clone()
+    let i = from
+    while i < p.entries.len() {
+        p.flowing = i
+        let on = p.on()
+        if p.fresh[on].check.is_none() { p.fresh[on].check = .Some(p.fresh[on].make_check(i, at)) }
+        if p.meet(s, i, at) { return }
+        let end = p.stretch_end(i)
+        if p.is_stretch_start(i) && p.is_balanced(at.section, end) { p.balance(mut fonts, s, mut at, i, end)? }
+        p.flow_block(mut fonts, s, mut at, BlockAt { note: 0, block: i }, end)?
+        i += 1
+        if i == end {
+            at.limit = .None
+            if end < p.entries.len() && at.section + 1 < p.sections.len() { p.next_section(mut fonts, s, mut at)? }
+        }
+    }
+    p.flowing = p.entries.len()
+    p.flow_endnotes(mut fonts, s, mut at)?
+    p.close_columns(at)
+}
+
+fn Pages.flow_block(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, end: u64) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let id = p.end_id(b.note)
+    let blocks = s.blocks(b.note, id)
+    if blocks[b.block].para() is .Some(para) { p.flow_para(mut fonts, s, mut at, b, end, para)? } else if blocks[b.block].table() is .Some(t) {
+        p.flow_table(mut fonts, s, mut at, b, t)?
+    }
+}
+
+fn Pages.flow_endnotes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor) needs { drawing_fonts.FontFiles } fails { Halt } {
+    if p.end_ids.is_empty() { return }
+    at.y += at.after + NOTE_RULE
+    at.after = 0.0
+    at.above = .None
+    for note in 1..=p.end_ids.len() {
+        for i in 0..p.end_entries[note - 1].len() { p.flow_block(mut fonts, s, mut at, BlockAt { note, block: i }, p.end_entries[note - 1].len())? }
+    }
+}

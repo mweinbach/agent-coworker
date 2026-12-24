@@ -1,0 +1,241 @@
+// How high the lines of a paragraph are. The glyphs aren't kept, as laying out the few paragraphs of a page once more takes
+// less time than one frame on a screen.
+
+namespace doc_layout
+
+/// Longer paragraphs are laid out in pieces of the size of [[WINDOW]], so that a page of one takes no longer than others.
+const LONG: u64 = 24_576
+const WINDOW: u64 = 12_288
+
+/// One line of a paragraph.
+@derive(Copy)
+struct LineSize {
+    height: f64
+    /// The room above the text that comes from a line spacing over 1. At the bottom of a page it may hang over.
+    lead: f64
+    /// Its bytes in the laid out text.
+    start: u64
+    end: u64
+    breaks: Break
+}
+
+/// What tab stops past the right edge do, as is usual in headers.
+@derive(Copy, Eq)
+enum Fit {
+    Usual,
+    /// The text goes there, as it stays on one line.
+    Wide,
+    /// They are moved to the edge.
+    Clipped,
+}
+
+/// A part of a paragraph that is laid out for itself.
+@derive(Copy)
+struct Window {
+    /// Its first line, which has some room above it.
+    line: u64
+    gap: f64
+    /// Its bytes in the laid out text. There can be some after its last line.
+    start: u64
+    end: u64
+    /// Where it is in the column when it is beside something.
+    x: f64
+    width: f64
+    is_beside: bool
+}
+
+/// What it takes to lay out the same lines again.
+struct ParaShape {
+    fit: Fit = .Usual
+    /// None for a paragraph that is laid out as a whole.
+    windows: Vec<Window> = []
+    /// How many lines of the windows come before those that are counted from 0.
+    skipped: u64 = 0
+}
+
+/// A footnote that a line refers to.
+struct LineNote { line: u64, id: str }
+
+struct ParaSize {
+    lines: Vec<LineSize> = []
+    shape: ParaShape = ParaShape {}
+    /// By their lines.
+    notes: Vec<LineNote> = []
+    /// Where the text goes on when these aren't all lines.
+    rest: Option<u64> = .None
+}
+
+/// A paragraph that can be laid out.
+struct Ready {
+    shown: Shown
+    options: drawing_text.ParagraphOptions
+    label: Option<LaidLabel>
+    /// The right edge of the text, and the farthest tab stop.
+    edge: f64
+    farthest: f64
+}
+
+fn make_ready(mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, width: f64, context: Context) -> Ready needs { drawing_fonts.FontFiles } {
+    let options = options_of(env, p, width)
+    let shown = Shown {}
+    let label: Option<LaidLabel> = .None
+    if p.label is .Some(l) { label = .Some(shown.add_label(mut fonts, l, options, either(color_in(p.props.fill), context.background))) }
+    shown.add_para(env, p, context)
+    let farthest: f64 = 0.0
+    for t in options.tabs { farthest = std.f64.max(farthest, t.position) }
+    let edge = (options.width ?? 0.0) - options.indent_right
+    Ready { shown, options, label, edge, farthest }
+}
+
+fn Ready.has_far_tab(r: Ready) -> bool { r.farthest > r.edge && r.shown.text.contains("\t") }
+
+/// The options for a window.
+fn Ready.options_in(r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphOptions {
+    let o = r.options.clone()
+    match fit {
+        .Usual => {}
+        .Wide => o.width = .Some(r.farthest + o.indent_right + 0.5)
+        .Clipped => for t in mut o.tabs { t.position = std.f64.min(t.position, r.edge) }
+    }
+    if w.is_beside {
+        // The indents count from the edges of the column, and not from the picture.
+        let whole = o.width ?? w.width
+        o.width = .Some(w.width)
+        o.indent = std.f64.max(o.indent - w.x, 0.0)
+        o.indent_right = std.f64.max(o.indent_right - (whole - w.x - w.width), 0.0)
+    }
+    if w.start > 0 { o.first_line_indent = 0.0 }
+    o
+}
+
+fn Ready.layout(mut fonts: drawing_text.TextFonts, r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphLayout needs { drawing_fonts.FontFiles } {
+    drawing_text.layout_paragraph(mut fonts, r.shown.runs(w.start, w.end), r.options_in(fit, w))
+}
+
+/// All of the text, in the whole column.
+fn Ready.whole(r: Ready) -> Window {
+    Window { line: 0, gap: 0.0, start: 0, end: r.shown.text.len(), x: 0.0, width: r.options.width ?? 0.0, is_beside: false }
+}
+
+fn lead_of(line: drawing_text.Line, spacing: drawing_text.LineHeight) -> f64 {
+    let .Multiple(times) = spacing else { return 0.0 }
+    if !(times > 1.0) { return 0.0 }
+    let natural = line.height / times
+    let tallest: f64 = 0.0
+    for o in line.objects { tallest = std.f64.max(tallest, o.rect.h) }
+    if tallest > natural * 0.75 { std.f64.max(line.baseline - line.top - tallest, 0.0) } else { line.height - natural }
+}
+
+fn ParaSize.add_lines(mut s: ParaSize, layout: drawing_text.ParagraphLayout, count: u64, start: u64, spacing: drawing_text.LineHeight) {
+    for i in 0..count {
+        let line = layout.lines[i]
+        s.lines.push(LineSize { height: line.height, lead: lead_of(line, spacing), start: start + line.start, end: start + line.end, breaks: .None })
+    }
+}
+
+/// The last place in a text that is not past `at` and not inside of a character.
+fn cut_at(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { text.floor_char_boundary(at) } }
+
+/// Lays out the text from a place on in pieces. A line depends only on what comes after its start, so the lines are those
+/// that all of the text would have.
+///
+/// With `room`, this stops when there are more lines than fit in it.
+fn ParaSize.add_windows(mut s: ParaSize, mut fonts: drawing_text.TextFonts, r: Ready, first: Window, room: Option<f64>) needs { drawing_fonts.FontFiles } {
+    let w = first
+    let size = WINDOW
+    let height: f64 = 0.0
+    loop {
+        w.line = s.lines.len()
+        w.end = cut_at(r.shown.text, w.start + size)
+        let is_last = w.end == r.shown.text.len()
+        let layout = Ready.layout(mut fonts, r, s.shape.fit, w)
+        // The last lines of a piece go on in the next one.
+        if !is_last && layout.lines.len() < 4 {
+            size *= 2
+            continue
+        }
+        let count = if is_last { layout.lines.len() } else { layout.lines.len() - 2 }
+        s.add_lines(layout, count, w.start, r.options.line_height)
+        s.shape.windows.push(w)
+        if is_last { return }
+        w.start += layout.lines[count].start
+        if room is .Some(most) {
+            for i in 0..count { height += layout.lines[i].height }
+            // Some lines more, so that nobody has to ask whether the last ones are the last of the paragraph.
+            if height > most + 3.0 * layout.lines[0].height {
+                s.rest = .Some(w.start)
+                return
+            }
+        }
+        w.gap = 0.0
+        size = WINDOW
+    }
+}
+
+/// Finds the lines that breaks end, and those that refer to notes.
+fn ParaSize.finish(mut s: ParaSize, shown: Shown) {
+    // The mark of the paragraph stays on the page when a break is the last thing before it.
+    if shown.is_ended_by_break && s.lines.len() > 1 && s.lines[s.lines.len() - 1].start == shown.text.len() { s.lines.truncate(s.lines.len() - 1) }
+    let line: u64 = 0
+    for b in shown.breaks {
+        while line < s.lines.len() && s.lines[line].end + 1 < b.at { line += 1 }
+        if line < s.lines.len() && s.lines[line].end + 1 == b.at { s.lines[line].breaks = b.kind }
+    }
+    line = 0
+    for i in 0..shown.notes.len() {
+        let at = shown.notes[i].0
+        while line + 1 < s.lines.len() && s.lines[line + 1].start <= at { line += 1 }
+        if line < s.lines.len() && s.lines[line].start <= at { s.notes.push(LineNote { line, id: shown.notes[i].1.clone() }) }
+    }
+}
+
+/// Lays out a paragraph in a column of this width, and keeps the sizes.
+fn measure_para(mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, width: f64, context: Context) -> ParaSize needs { drawing_fonts.FontFiles } {
+    let r = make_ready(mut fonts, env, p, width, context)
+    let out = ParaSize {}
+    let whole = r.whole()
+    if r.shown.text.len() > LONG {
+        if r.has_far_tab() { out.shape.fit = .Clipped }
+        out.add_windows(mut fonts, r, whole, .None)
+    } else {
+        let layout = Ready.layout(mut fonts, r, .Usual, whole)
+        if r.has_far_tab() {
+            let hard_lines: u64 = 1
+            for i in 0..r.shown.text.len() { if r.shown.text.byte(i) == '\n' { hard_lines += 1 } }
+            layout = Ready.layout(mut fonts, r, .Wide, whole)
+            out.shape.fit = .Wide
+            if layout.lines.len() != hard_lines {
+                layout = Ready.layout(mut fonts, r, .Clipped, whole)
+                out.shape.fit = .Clipped
+            }
+        }
+        out.add_lines(layout, layout.lines.len(), 0, r.options.line_height)
+    }
+    out.finish(r.shown)
+    out
+}
+
+/// The height of some lines, with the room above those that are below something.
+fn ParaSize.height_of(s: ParaSize, first: u64, end: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in first..end { sum += s.lines[i].height }
+    for w in s.shape.windows { if w.line >= first && w.line < end { sum += w.gap } }
+    sum
+}
+
+/// The room above a line.
+fn ParaShape.gap_at(s: ParaShape, line: u64) -> f64 {
+    if s.windows.is_empty() { return 0.0 }
+    let w = s.windows[s.window_of(line)]
+    if w.line == line { w.gap } else { 0.0 }
+}
+
+/// The window that a line is in. There is at least one.
+fn ParaShape.window_of(s: ParaShape, line: u64) -> u64 {
+    let (low, high) = (0u64, s.windows.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.windows[middle].line > line { high = middle } else { low = middle + 1 }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}

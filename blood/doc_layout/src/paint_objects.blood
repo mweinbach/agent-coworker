@@ -1,0 +1,280 @@
+// Draws pictures, shapes, and text boxes.
+
+namespace doc_layout
+
+/// Pictures and text boxes that are deeper in each other aren't drawn.
+const MAX_OBJECTS: u64 = 9
+/// When the pictures take more memory than this, they are read again.
+const MAX_PICTURE_BYTES: u64 = 268_435_456
+
+/// The pictures that were read so far.
+struct Shelf {
+    pictures: drawing.Pictures
+    /// By the names of their parts. None for those that can't be drawn.
+    found: std.BTreeMap<str, Option<drawing.PictureId>>
+    bytes: u64
+}
+
+fn Shelf.new() -> Shelf { Shelf { pictures: drawing.Pictures.new(), found: std.BTreeMap.new(), bytes: 0 } }
+
+/// Drops all pictures when one of these parts has another one now.
+fn Shelf.forget(mut s: Shelf, names: Vec<str>) -> bool {
+    for name in names {
+        if s.found.contains(name) {
+            s = Shelf.new()
+            return true
+        }
+    }
+    false
+}
+
+fn Shelf.read(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str) needs { drawing_fonts.FontFiles } {
+    if s.found.contains(part) { return }
+    let made: Option<drawing.StoredPicture> = try {
+        let bytes = docx.package.read(part)?
+        .Some(drawing_pictures.stored(bytes, mut fonts)?)
+    } catch {
+        office_files.Error { .. } => .None
+        drawing_pictures.Error { .. } => .None
+    }
+    let id: Option<drawing.PictureId> = .None
+    if move made is .Some(picture) {
+        s.bytes += picture.picture.rgba.len() + picture.original.len()
+        id = .Some(s.pictures.add(move picture))
+    }
+    s.found.insert(part.clone(), id)
+}
+
+/// Where something goes that belongs to text at `y`, in a column from `x` on.
+fn Frame.place(f: Frame, anchor: doc_files.Anchor, x: f64, width: f64, y: f64, w: f64, h: f64) -> drawing.Rect {
+    let (page, text) = (f.page, f.text)
+    let (left, right): (f64, f64) = match anchor.horizontal.from {
+        .Page => (page.x, page.x + page.w)
+        .Margin => (text.x, text.x + text.w)
+        .LeftMargin => (page.x, text.x)
+        .RightMargin => (text.x + text.w, page.x + page.w)
+        _ => (x, x + width)
+    }
+    let (top, bottom): (f64, f64) = match anchor.vertical.from {
+        .Page => (page.y, page.y + page.h)
+        .Margin | .Column => (text.y, text.y + text.h)
+        .TopMargin => (page.y, text.y)
+        .BottomMargin => (text.y + text.h, page.y + page.h)
+        _ => (y, y)
+    }
+    drawing.Rect { x: place_in(left, right, w, anchor.horizontal.at), y: place_in(top, bottom, h, anchor.vertical.at), w, h }
+}
+
+fn Frame.of(section: doc_files.Section) -> Frame {
+    let m = section.margins
+    Frame {
+        page: drawing.Rect { x: 0.0, y: 0.0, w: section.width, h: section.height },
+        text: drawing.Rect { x: m.left, y: m.top, w: section.width - m.left - m.right, h: section.height - m.top - m.bottom },
+    }
+}
+
+/// Draws the pictures of a paragraph in a cell, a note or a header that aren't in its text. Text goes over them or under them,
+/// but not around them.
+fn Painter.anchored(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, at: ParaPlace, is_behind: bool, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    for i in 0..p.pieces.len() {
+        let .Some(object) = p.object_of(p.pieces[i]) else { continue }
+        if object.anchor is .Some(anchor) {
+            if anchor.is_behind != is_behind { continue }
+            c.object(mut fonts, env, p, i, c.frame.place(anchor, at.x, at.width, at.y, object.width, object.height), context)
+        }
+    }
+}
+
+/// Draws the picture or shape that is this piece of a paragraph.
+fn Painter.object(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, piece: u64, rect: drawing.Rect, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    let .Some(object) = p.object_of(p.pieces[piece]) else { return }
+    if c.has_places {
+        let number: u64 = 0
+        for i in 0..piece { if p.pieces[i].kind is .Object(_) { number += 1 } }
+        c.boxes.push(PlacedBox { block: p.id.clone(), kind: .Object(number), rect })
+    }
+    if c.depth >= MAX_OBJECTS { return }
+    c.depth += 1
+    for shape in object.shapes {
+        let area = drawing.Rect { x: rect.x + shape.area.x, y: rect.y + shape.area.y, w: shape.area.w, h: shape.area.h }
+        if shape.rotation % 360.0 == 0.0 && !shape.is_flipped_h && !shape.is_flipped_v {
+            c.shape(mut fonts, env, shape, area, context)
+            continue
+        }
+        let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
+        let flip = drawing.Transform.scale(if shape.is_flipped_h { -1.0 } else { 1.0 }, if shape.is_flipped_v { -1.0 } else { 1.0 })
+        let turned = drawing.Transform.translate(0.0 - x, 0.0 - y).then(flip).then(drawing.Transform.rotate(shape.rotation)).then(drawing.Transform.translate(x, y))
+        let outer = std.mem.take(mut c.ops)
+        c.shape(mut fonts, env, shape, area, context)
+        c.end_group(move outer, turned, .None)
+    }
+    c.depth -= 1
+}
+
+fn Painter.shape(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, shape: doc_files.Shape, area: drawing.Rect, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    match shape.kind {
+        .Picture(picture) => {
+            c.picture(mut fonts, picture, area)
+            if shape.line.is_some() { c.outline(area.to_path(), .None, shape.line) }
+        }
+        .Preset(name) => {
+            let path = preset_path(name, area)
+            if path.is_none() {
+                c.told.say("A shape of type \"$name\" is drawn as a rectangle.")
+                path = area.to_path()
+            }
+            c.outline(path, shape.fill, shape.line)
+            c.box_text(mut fonts, env, shape, area, context)
+        }
+        .Other(kind) => {
+            if kind == "WordArt" {
+                c.told.say("WordArt, such as a watermark, is not drawn.")
+                return
+            }
+            c.told.say("A $kind is drawn as a gray box.")
+            let label = "${kind[0..kind.floor_char_boundary(std.num.min(1, kind.len()))]}"
+            let rest = label.len()
+            label = std.text.ascii_upper_str(label)
+            label.push(kind[rest..kind.len()])
+            c.placeholder(mut fonts, area, label)
+        }
+    }
+}
+
+fn Painter.picture(mut c: Painter, mut fonts: drawing_text.TextFonts, picture: doc_files.Picture, area: drawing.Rect) needs { drawing_fonts.FontFiles } {
+    if picture.part is .Some(part) {
+        let known = c.shown.found.get_cloned(part)
+        if known is .Some(found) {
+            if found is .Some(id) {
+                let cut = picture.crop
+                let is_cut = cut.left != 0.0 || cut.top != 0.0 || cut.right != 0.0 || cut.bottom != 0.0
+                let crop: Option<drawing.Rect> = .None
+                if is_cut {
+                    crop = .Some(drawing.Rect {
+                        x: cut.left, y: cut.top, w: std.f64.max(1.0 - cut.left - cut.right, 0.01), h: std.f64.max(1.0 - cut.top - cut.bottom, 0.01),
+                    })
+                }
+                c.ops.push(.Picture(drawing.PictureOp { picture: id, rect: area, crop }))
+                return
+            }
+            c.told.say("A picture in ${kind_of(part)} format could not be drawn; a gray box stands in for it.")
+        } else if !c.wanted.contains(part) {
+            c.wanted.push(part.clone())
+        }
+    } else {
+        c.told.say("A linked or missing picture is drawn as a gray box.")
+    }
+    c.placeholder(mut fonts, area, "Picture")
+}
+
+/// What comes after the last dot of a name.
+fn kind_of(part: str) -> str {
+    let at = part.len()
+    while at > 0 && part.byte(at - 1) != '.' { at -= 1 }
+    std.text.upper(part[at..part.len()])
+}
+
+fn Painter.outline(mut c: Painter, path: Option<drawing.Path>, fill: Option<drawing.Color>, line: Option<doc_files.Line>) {
+    let .Some(own) = path else { return }
+    if fill.is_none() && line.is_none() { return }
+    let out = drawing.PathOp { path: own.clone() }
+    if fill is .Some(color) { out.fill = .Some(.Solid(color)) }
+    if line is .Some(l) { out.stroke = .Some(drawing.Stroke { color: l.color, width: l.width }) }
+    c.ops.push(.Path(out))
+}
+
+fn Painter.box_text(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, shape: doc_files.Shape, area: drawing.Rect, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    if shape.text.is_empty() { return }
+    let i = shape.insets
+    let width = std.f64.max(area.w - i.left - i.right, 4.0)
+    let inner = context.on(shape.fill)
+    let size = measure_blocks(mut fonts, mut c.told, env, shape.text, width, inner, 0)
+    let free = std.f64.max(area.h - i.top - i.bottom - size.height, 0.0)
+    let down: f64 = match shape.text_align {
+        .Top => 0.0
+        .Center => free / 2.0
+        .Bottom => free
+    }
+    let place = drawing.Rect { x: area.x + i.left, y: area.y + i.top + down, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
+    let outer = c.frame
+    c.frame = Frame { page: area, text: place }
+    c.blocks(mut fonts, env, shape.text, size, 0, size.strips.len(), place.x, place.y, width, inner)
+    c.frame = outer
+}
+
+/// A gray box that says what should be there.
+fn Painter.placeholder(mut c: Painter, mut fonts: drawing_text.TextFonts, area: drawing.Rect, label: str) needs { drawing_fonts.FontFiles } {
+    c.outline(area.to_path(), .Some(drawing.Color.rgb(242, 242, 242)), .Some(doc_files.Line { color: drawing.Color.rgb(191, 191, 191), width: 0.75 }))
+    if !(area.w >= 40.0 && area.h >= 16.0) { return }
+    let style = drawing_text.TextStyle { size: 9.0, color: drawing.Color.rgb(110, 110, 110) }
+    let options = drawing_text.ParagraphOptions { width: .Some(area.w), align: .Center }
+    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: label.clone(), style }], options)
+    layout.draw(drawing.Point.at(area.x, area.y + (area.h - layout.height) / 2.0), mut c.ops)
+}
+
+/// A path through points that are given as shares of the area.
+fn polygon(area: drawing.Rect, points: [(f64, f64)]) -> Option<drawing.Path> {
+    let out = drawing.Path {}
+    for i in 0..points.len {
+        let (x, y) = (area.x + points[i].0 * area.w, area.y + points[i].1 * area.h)
+        if i == 0 { out.move_to(x, y) } else { out.line_to(x, y) }
+    }
+    out.close()
+    .Some(out)
+}
+
+/// The outline of a shape, or none for a kind that isn't known. Shapes without a size have an empty one.
+fn preset_path(name: str, area: drawing.Rect) -> Option<drawing.Path> {
+    let (x, y, w, h) = (area.x, area.y, area.w, area.h)
+    let out = drawing.Path {}
+    match name {
+        "rect" | "flowChartProcess" => .Some(area.to_path() ?? out)
+        "ellipse" => .Some(if area.to_path().is_some() { rounded(area, w / 2.0, h / 2.0) } else { out })
+        "line" | "straightConnector1" => {
+            out.move_to(x, y)
+            out.line_to(x + w, y + h)
+            .Some(out)
+        }
+        "roundRect" => .Some(rounded(area, std.f64.min(w, h) * 0.1667, std.f64.min(w, h) * 0.1667))
+        "flowChartTerminator" => .Some(rounded(area, std.f64.min(w, h) * 0.5, std.f64.min(w, h) * 0.5))
+        "triangle" => polygon(area, [(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)])
+        "rtTriangle" => polygon(area, [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+        "diamond" | "flowChartDecision" => polygon(area, [(0.5, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 0.5)])
+        "rightArrow" | "leftArrow" => {
+            let head = std.f64.min(h / 2.0 / std.f64.max(w, 1.0), 1.0)
+            let points: [(f64, f64); 7] = [
+                (0.0, 0.25), (1.0 - head, 0.25), (1.0 - head, 0.0), (1.0, 0.5), (1.0 - head, 1.0), (1.0 - head, 0.75), (0.0, 0.75),
+            ]
+            if name == "leftArrow" { for i in 0..7 { points[i].0 = 1.0 - points[i].0 } }
+            polygon(area, points)
+        }
+        _ => .None
+    }
+}
+
+/// A rectangle with round corners, or an ellipse.
+fn rounded(area: drawing.Rect, rx: f64, ry: f64) -> drawing.Path {
+    let (left, top, right, bottom) = (area.x, area.y, area.x + area.w, area.y + area.h)
+    // Where the points that bend the corner are, from the edge.
+    let (kx, ky) = (rx * 0.4477, ry * 0.4477)
+    let out = drawing.Path {}
+    out.move_to(left + rx, top)
+    out.line_to(right - rx, top)
+    out.cubic_to(drawing.Point.at(right - kx, top), drawing.Point.at(right, top + ky), drawing.Point.at(right, top + ry))
+    out.line_to(right, bottom - ry)
+    out.cubic_to(drawing.Point.at(right, bottom - ky), drawing.Point.at(right - kx, bottom), drawing.Point.at(right - rx, bottom))
+    out.line_to(left + rx, bottom)
+    out.cubic_to(drawing.Point.at(left + kx, bottom), drawing.Point.at(left, bottom - ky), drawing.Point.at(left, bottom - ry))
+    out.line_to(left, top + ry)
+    out.cubic_to(drawing.Point.at(left, top + ky), drawing.Point.at(left + kx, top), drawing.Point.at(left + rx, top))
+    out.close()
+    out
+}

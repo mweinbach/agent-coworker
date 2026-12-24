@@ -1,0 +1,148 @@
+/// Documents from strangers: nothing here may trap, or take long.
+namespace doc_layout
+
+fn section(inner: str) -> str { "<w:sectPr>$inner</w:sectPr>" }
+
+/// A drawing that isn't in the text. Lengths are in points.
+fn floating(w: i64, h: i64, x: i64, y: i64, wrap: str) -> str {
+    let place = "<wp:positionH relativeFrom=\"column\"><wp:posOffset>${x * 12700}</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>${y * 12700}</wp:posOffset></wp:positionV>"
+    let kind = "<a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/></wps:spPr></wps:wsp></a:graphicData></a:graphic>"
+    "<w:r><w:drawing><wp:anchor>$place<wp:extent cx=\"${w * 12700}\" cy=\"${h * 12700}\"/><wp:$wrap wrapText=\"bothSides\"/>$kind</wp:anchor></w:drawing></w:r>"
+}
+
+fn note_mark(id: str) -> str { "<w:r><w:footnoteReference w:id=\"$id\"/></w:r>" }
+
+test "rows and headers higher than a page" {
+    let tall = para(times(900, "words "))
+    let header = "<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>${cell_of(tall)}</w:tr>"
+    let placed = lay_body("${table_of("$header${times(5, row_of(cell_of(para("short"))))}")}${para("end")}")?
+    assert placed.total >= 2 && placed.total < 10
+    // All of the text of a row that can be split is there.
+    let split = lay_body(table_of(row_of("${cell_of(tall)}${cell_of(para("b"))}")))?
+    let count: u64 = 0
+    for page in split.pages { count += text_on(page.page.ops).split("words").len() - 1 }
+    assert count == 900
+    let exact = "<w:tr><w:trPr><w:trHeight w:val=\"99999\" w:hRule=\"exact\"/></w:trPr>${cell_of(para("x"))}</w:tr>"
+    assert lay_body(table_of(times(3, exact)))?.total <= 4
+}
+
+test "pages without room" {
+    let long = para(times(60, "some words "))
+    for size in ["w:w=\"0\" w:h=\"0\"", "w:w=\"-5\" w:h=\"100\"", "w:w=\"99999999\" w:h=\"99999999\"", "w:w=\"300\" w:h=\"300\""] {
+        for margin in ["0", "-3000", "9000", "99999999"] {
+            let page = "<w:pgSz $size/><w:pgMar w:top=\"$margin\" w:bottom=\"$margin\" w:left=\"$margin\" w:right=\"$margin\" w:header=\"$margin\" w:footer=\"$margin\"/>"
+            let placed = lay_body("$long${table_of(row_of(cell_of(long)))}${section(page)}")?
+            assert placed.total > 0 && placed.total < 2000
+        }
+    }
+    for columns in ["w:num=\"0\"", "w:num=\"45\" w:space=\"9000\"", "w:num=\"-1\"", "w:num=\"99999999\"", "w:num=\"3\" w:space=\"-900\""] {
+        assert lay_body("$long${section("<w:cols $columns/>")}")?.total < 200
+    }
+}
+
+test "notes that are longer than a page, or name themselves" {
+    let notes = "<w:footnote w:id=\"1\">${para(times(3000, "long note "))}</w:footnote><w:footnote w:id=\"2\"><w:p>${run("itself")}${note_mark("2")}${note_mark("1")}</w:p></w:footnote>"
+    let body = "<w:p>${run("a")}${note_mark("1")}${note_mark("2")}${note_mark("2")}${note_mark("7")}</w:p>${times(30, "<w:p>${run("b")}${note_mark("2")}</w:p>")}"
+    let placed = lay(document_with(body, [("footnotes", notes)])?)?
+    assert placed.total >= 1 && placed.total < 40
+    assert placed.notes == ["Part of a very long footnote is not drawn."]
+}
+
+test "keep with next for a whole document" {
+    let placed = lay_body(times(3000, para_with("<w:keepNext/><w:keepLines/>", "kept")))?
+    assert placed.total > 30 && placed.total < 200
+    let cells = times(400, row_of(cell_of(para_with("<w:keepNext/>", "kept"))))
+    assert lay_body(table_of(cells))?.total < 30
+}
+
+test "shapes over everything" {
+    let shapes = ""
+    for i in 0..60 { shapes.push(floating(900, 2000, i.to_i64() - 30, i.to_i64() * 5 - 100, if i % 2 == 0 { "wrapSquare" } else { "wrapTopAndBottom" })) }
+    let placed = lay_body("<w:p>$shapes${run(times(300, "words "))}</w:p>${times(20, para("more"))}")?
+    assert placed.total < 100
+    let count: u64 = 0
+    for page in placed.pages { count += text_on(page.page.ops).split("words").len() - 1 }
+    assert count == 300
+}
+
+test "a field that changes how many pages there are" {
+    let field = "<w:p>${run("of ")}<w:fldSimple w:instr=\" NUMPAGES \">${run("9")}</w:fldSimple></w:p>"
+    let placed = lay(document_with("${times(300, para("x"))}${section("<w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:pgMar w:top=\"200\" w:header=\"200\"/>")}", [("header", times(40, field))])?)?
+    assert text_on(placed.pages[0].page.ops).starts_with("of  ${placed.total} ")
+}
+
+test "a paragraph that is very long" {
+    let placed = lay_body(para(times(100_000, "words and ")))?
+    assert placed.total > 100
+    // Windows of a long paragraph begin and end at the right characters.
+    let next: u64 = 0
+    for page in placed.pages {
+        for line in page.lines {
+            assert line.start == next
+            next = line.end
+        }
+    }
+    assert next == 1_000_000
+    // The same without any place to break it.
+    assert lay_body(para(times(20_000, "wordsand")))?.total > 10
+}
+
+test "very many paragraphs without text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(document_with(times(100_000, "<w:p/>"), [])?)?
+        let content = docx.content()
+        let made = fonts()
+        let pages = Pages.all(mut made, mut docx, content, WITH_PLACES)
+        assert pages.is_complete() && pages.len() > 1000
+        assert pages.page(mut made, docx, content, pages.len() - 1).is_some()
+    }
+}
+
+test "tables without columns, and with too many" {
+    let one = cell_of(para("x"))
+    let _ = lay_body("<w:tbl><w:tblGrid/><w:tr/><w:tr>$one</w:tr><w:tr/></w:tbl>")?
+    let _ = lay_body(table_of(row_of(times(2000, one))))?
+    let spans = ["-1", "0", "9999999", "3"]
+    let rows = ""
+    for i in 0..40 {
+        let cells = ""
+        for k in 0..1 + i % 5 { cells.push("<w:tc><w:tcPr><w:gridSpan w:val=\"${spans[(i + k) % 4]}\"/><w:vMerge${if k % 2 == 0 { "" } else { " w:val=\"restart\"" }}/></w:tcPr>${para("$i $k")}</w:tc>") }
+        rows.push(row_of(cells))
+    }
+    let placed = lay_body(table_of(rows))?
+    assert placed.total >= 1 && placed.total < 10
+}
+
+test "shapes in shapes" {
+    let inner = para("text")
+    for _ in 0..30 {
+        inner = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"2540000\" cy=\"2540000\"/><a:graphic><a:graphicData uri=\"x\"><wps:wsp><wps:spPr><a:prstGeom prst=\"ellipse\"/></wps:spPr><wps:txbx><w:txbxContent>$inner</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    }
+    assert lay_body(inner)?.total == 1
+}
+
+test "damaged files are handled" {
+    let marks = "<w:p><w:pPr><w:keepNext/><w:tabs><w:tab w:val=\"right\" w:pos=\"900\" w:leader=\"dot\"/></w:tabs><w:spacing w:before=\"100\" w:after=\"200\" w:line=\"300\" w:lineRule=\"auto\"/><w:ind w:left=\"300\" w:right=\"200\" w:hanging=\"100\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t>text</w:t><w:tab/><w:t>more</w:t></w:r>${note_mark("1")}</w:p>"
+    let cells = "<w:tc><w:tcPr><w:tcW w:w=\"2000\" w:type=\"dxa\"/><w:gridSpan w:val=\"2\"/><w:vMerge w:val=\"restart\"/></w:tcPr>${para("cell")}</w:tc><w:tc><w:tcPr><w:tcW w:w=\"900\" w:type=\"pct\"/></w:tcPr>${para("cell")}</w:tc>"
+    let table = "<w:tbl><w:tblPr><w:tblW w:w=\"5000\" w:type=\"pct\"/><w:tblInd w:w=\"100\" w:type=\"dxa\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"1000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val=\"400\"/></w:trPr>$cells</w:tr><w:tr>$cells</w:tr></w:tbl>"
+    let end = section("<w:pgSz w:w=\"9000\" w:h=\"9000\"/><w:pgMar w:top=\"700\" w:right=\"700\" w:bottom=\"700\" w:left=\"700\" w:header=\"300\" w:footer=\"300\"/><w:cols w:num=\"2\" w:space=\"300\"/>")
+    let source = "$marks$table<w:p>${floating(80, 40, 10, 5, "wrapSquare")}${run(times(40, "beside "))}</w:p>$marks$end"
+    let values = ["-1", "0", "99999999999", "NaN", "", "1e30", "-2147483648", "65535", "inf", "9223372036854775807"]
+    let random = Random { state: 0x1234_5678 }
+    let places: Vec<u64> = []
+    for i in 2..source.len() { if source.byte(i - 1) == '"' && source.byte(i - 2) == '=' { places.push(i) } }
+    for _ in 0..300 {
+        let text = source.clone()
+        // From the end, so that the places before stay as they are.
+        let last = source.len()
+        for _ in 0..4 {
+            let from = places[random.next(places.len())]
+            if from >= last { continue }
+            let to = text.find_from("\"", from)?
+            text = "${text[0..from]}${values[random.next(values.len())]}${text[to..text.len()]}"
+            last = from
+        }
+        let placed = lay(document_with(text, [("footnotes", "<w:footnote w:id=\"1\">${para("note")}</w:footnote>")])?)?
+        assert placed.total < 3000
+    }
+}

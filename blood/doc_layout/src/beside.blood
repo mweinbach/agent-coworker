@@ -1,0 +1,173 @@
+// Pictures and boxes that are placed on the page, and the text beside them.
+
+namespace doc_layout
+
+/// Text isn't put in a gap that is narrower than this.
+const MIN_BESIDE: f64 = 72.0
+/// After so many lines or attempts for one page, the text goes on as if no picture was there.
+const MAX_BESIDE: u64 = 5000
+
+/// Where a thing along one direction is.
+fn place_in(from: f64, to: f64, size: f64, position: doc_files.Position) -> f64 {
+    match position {
+        .Offset(o) => from + o
+        .Start => from
+        .Center => (from + to - size) / 2.0
+        .End => to - size
+    }
+}
+
+/// Where something goes that belongs to text at `y`.
+fn Pages.anchor_rect(p: Pages, at: Cursor, anchor: doc_files.Anchor, w: f64, h: f64, y: f64) -> drawing.Rect {
+    let out = Frame.of(p.sections[at.section]).place(anchor, p.column_x(at), p.column_width(at), y, w, h)
+    // Word keeps such a picture on the page of its paragraph.
+    if anchor.vertical.from == .Paragraph && anchor.wrap != .None { out.y = std.f64.max(std.f64.min(out.y, at.bottom - h), 0.0) }
+    out
+}
+
+fn Pages.add_float(mut p: Pages, anchor: doc_files.Anchor, rect: drawing.Rect) {
+    let d = anchor.distance
+    let on = p.on()
+    p.fresh[on].floats.push(Float {
+        area: drawing.Rect { x: rect.x - d.left, y: rect.y - d.top, w: rect.w + d.left + d.right, h: rect.h + d.top + d.bottom },
+        is_full: anchor.wrap == .TopAndBottom,
+    })
+}
+
+/// Places the pictures of a paragraph that aren't in its text.
+fn Pages.place_anchored(mut p: Pages, at: Cursor, b: BlockAt, para: doc_files.Para, y: f64) {
+    for i in 0..para.pieces.len() {
+        let .Some(object) = para.object_of(para.pieces[i]) else { continue }
+        if object.anchor is .Some(anchor) {
+            let rect = p.anchor_rect(at, anchor, object.width, object.height, y)
+            if anchor.wrap != .None { p.add_float(anchor, rect) }
+            p.place(Item {
+                kind: .Object, note: b.note, block: b.block, x: rect.x, y: rect.y, width: rect.w, height: rect.h, piece: i, is_behind: anchor.is_behind,
+            })
+        }
+    }
+}
+
+/// Whether text in the column would touch something between two heights.
+fn Pages.is_float_near(p: Pages, at: Cursor, y: f64, height: f64) -> bool {
+    let floats = p.fresh[p.on()].floats
+    if floats.is_empty() { return false }
+    let (x, width) = (p.column_x(at), p.column_width(at))
+    for f in floats {
+        let a = f.area
+        if a.y < y + height && a.y + a.h > y && a.x < x + width && a.x + a.w > x { return true }
+    }
+    false
+}
+
+/// Room for a line in the column, or where to try again below.
+@derive(Copy)
+struct Stretch { from: f64, to: f64, next: Option<f64> }
+
+/// The widest room that is free for a line.
+fn Pages.free_stretch(p: Pages, at: Cursor, y: f64, height: f64, width: f64) -> Stretch {
+    let x = p.column_x(at)
+    let taken: Vec<(f64, f64)> = []
+    let next: f64 = std.f64.INFINITY
+    for f in p.fresh[p.on()].floats {
+        let a = f.area
+        if a.y >= y + height || a.y + a.h <= y + 0.01 { continue }
+        let (left, right): (f64, f64) = if f.is_full { (0.0, width) } else { (a.x - x, a.x + a.w - x) }
+        if right <= 0.0 || left >= width { continue }
+        taken.push((left, right))
+        next = std.f64.min(next, a.y + a.h)
+    }
+    if taken.is_empty() { return Stretch { from: 0.0, to: width, next: .None } }
+    taken.sort_by { a, b => compare_places(a.0, b.0) }
+    let out = Stretch { from: 0.0, to: 0.0, next: .None }
+    let free: f64 = 0.0
+    for t in taken {
+        if t.0 > free && t.0 - free >= out.to - out.from { out = Stretch { from: free, to: t.0, next: .None } }
+        free = std.f64.max(free, t.1)
+    }
+    if width > free && width - free >= out.to - out.from { out = Stretch { from: free, to: width, next: .None } }
+    if !(out.to - out.from >= std.f64.min(MIN_BESIDE, width)) { out.next = .Some(next) }
+    out
+}
+
+/// Lays out the lines that are left again when something is beside them, or was on the page before.
+fn Pages.fit_beside(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, para: doc_files.Para, y: f64, mut left: LinesLeft,
+) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let width = p.column_width(at)
+    if left.own.is_empty() && left.width == width && p.fresh[p.on()].floats.is_empty() { return }
+    let is_near = p.is_float_near(at, y, p.height_left(b, left, std.f64.max(at.bottom - y, 0.0) + 100.0))
+    if !is_near {
+        if left.own.is_empty() && left.width == width { return }
+        if left.is_start {
+            left = LinesLeft { own: [], next: 0, is_start: true, width }
+            p.ensure(mut fonts, s, b, width)?
+            return
+        }
+    }
+    let from: u64 = 0
+    if !left.is_start {
+        if left.next < p.count_lines(b, left) { from = p.line(b, left, left.next).start } else if left.own.is_empty() { return } else { from = left.own[0].rest ?? 0 }
+    }
+    let usual: f64 = 12.0
+    if !p.para_at(b).lines.is_empty() { usual = p.para_at(b).lines[0].height }
+    let own = p.lay_beside(mut fonts, s, at, b, para, y, from, usual)
+    left = LinesLeft { own: [own], next: 0, is_start: left.is_start, width }
+}
+
+/// Lays out the text from a place on around pictures, as far as it can get on this page.
+fn Pages.lay_beside(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, para: doc_files.Para, top: f64, from: u64, usual: f64,
+) -> ParaSize needs { drawing_fonts.FontFiles } {
+    let width = p.column_width(at)
+    let r = make_ready(mut fonts, p.env(s), para, width, p.context_of(b.note))
+    let out = ParaSize {}
+    if r.has_far_tab() { out.shape.fit = .Clipped }
+    let length = r.shown.text.len()
+    let w = Window { line: 0, gap: 0.0, start: from, end: length, x: 0.0, width, is_beside: false }
+    let y = top
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        // Below the pictures, the rest is as usual.
+        if tries > MAX_BESIDE || y > at.bottom || !p.is_float_near(at, y, 1.0e9) {
+            w.x = 0.0
+            w.width = width
+            w.is_beside = false
+            out.add_windows(mut fonts, r, w, .Some(std.f64.max(at.bottom - y, 0.0)))
+            break
+        }
+        let free = p.free_stretch(at, y, usual, width)
+        if free.next is .Some(next) {
+            if next > y && next < std.f64.INFINITY {
+                w.gap += next - y
+                y = next
+                continue
+            }
+            free = Stretch { from: 0.0, to: width, next: .None }
+        }
+        w.x = free.from
+        w.width = free.to - free.from
+        w.is_beside = true
+        w.line = out.lines.len()
+        // One line is enough, and it needs only the text that is in it, and what decides where it ends.
+        let size: u64 = 512
+        w.end = cut_at(r.shown.text, w.start + size)
+        let layout = Ready.layout(mut fonts, r, out.shape.fit, w)
+        while w.end < length && layout.lines.len() < 3 {
+            size *= 2
+            w.end = cut_at(r.shown.text, w.start + size)
+            layout = Ready.layout(mut fonts, r, out.shape.fit, w)
+        }
+        if layout.lines.is_empty() { break }
+        p.told.work += w.end - w.start
+        out.add_lines(layout, 1, w.start, r.options.line_height)
+        out.shape.windows.push(w)
+        y += layout.lines[0].height
+        if layout.lines.len() < 2 { break }
+        w.start += layout.lines[1].start
+        w.gap = 0.0
+    }
+    out.finish(r.shown)
+    out
+}

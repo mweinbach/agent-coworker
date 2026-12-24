@@ -1,0 +1,192 @@
+// The sizes of blocks and notes that are kept from one layout to the next.
+
+namespace doc_layout
+
+/// The sizes of a block of the body, or of an endnote.
+struct Entry {
+    stamp: u64
+    is_known: bool = false
+    /// The width of the column that they are for.
+    width: f64 = 0.0
+    para: ParaSize = ParaSize {}
+    /// The table, when it is one, and maybe before that how it was before a change.
+    table: Vec<TableSize> = []
+    before: Vec<TableSize> = []
+    said: Vec<u32> = []
+}
+
+struct NoteSize { width: f64, key: u64, size: BlocksSize, said: Vec<u32> }
+
+/// A document while it is laid out or drawn.
+@derive(Copy)
+struct Source { docx: view doc_files.Docx, content: view doc_files.Content }
+
+@derive(Copy, Eq, Show)
+struct Halt { is_full: bool }
+
+fn entries_of(blocks: Vec<doc_files.Block>) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity(blocks.len())
+    for b in blocks { out.push(Entry { stamp: b.stamp() }) }
+    out
+}
+
+fn Pages.env(p: Pages, s: Source) -> Env { Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes } }
+
+/// The blocks of the body, or of an endnote.
+///
+/// The name of the endnote comes from [[Pages.end_id]], so that the blocks don't borrow the pages.
+fn Source.blocks(s: Source, note: u64, id: str) -> view Vec<doc_files.Block> from { s } {
+    if note == 0 { return s.content.blocks }
+    if s.content.endnotes.get(id) is .Some(n) { n.blocks } else { s.content.blocks }
+}
+
+fn Pages.blocks(p: Pages, s: Source, note: u64) -> view Vec<doc_files.Block> from { s } { if note == 0 { s.content.blocks } else { s.blocks(note, p.end_ids[note - 1]) } }
+
+fn Pages.end_id(p: Pages, note: u64) -> str { if note == 0 { "" } else { p.end_ids[note - 1].clone() } }
+
+fn Pages.entry(p: Pages, at: BlockAt) -> view Entry from { p } {
+    if at.note == 0 { return p.entries[at.block] }
+    let list = p.end_entries[at.note - 1]
+    list[at.block]
+}
+
+/// The sizes of a paragraph. `entry(at).para` would copy all of its lines.
+fn Pages.para_at(p: Pages, at: BlockAt) -> view ParaSize from { p } {
+    let e = p.entry(at)
+    e.para
+}
+
+/// The sizes of a table that is laid out. `entry(at).table[0]` would copy all of its rows.
+fn Pages.table_at(p: Pages, at: BlockAt) -> view TableSize from { p } {
+    let e = p.entry(at)
+    e.table[0]
+}
+
+/// The context of the body, or of an endnote.
+fn Pages.context_of(p: Pages, note: u64) -> Context {
+    if note == 0 { Context {} } else { Context { note: p.marks.of(false, p.end_ids[note - 1]) } }
+}
+
+/// Lays out a block if its sizes for this width aren't known. A long table can take several steps.
+fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: BlockAt, width: f64) needs { drawing_fonts.FontFiles } fails { Halt } {
+    let known = p.entry(at)
+    if known.is_known && known.width == width { return }
+    let context = p.context_of(at.note)
+    let id = p.end_id(at.note)
+    // Not the block itself, as that would copy it, which is slow for a large table.
+    let blocks = s.blocks(at.note, id)
+    let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
+    let said = p.told.take()
+    let e = Entry { stamp: 0 }
+    if at.note == 0 { std.mem.swap(mut e, mut p.entries[at.block]) } else { std.mem.swap(mut e, mut p.end_entries[at.note - 1][at.block]) }
+    let is_halted = false
+    if blocks[at.block].para() is .Some(para) {
+        e.para = measure_para(mut fonts, env, para, width, context)
+        p.told.work += para.text.len() + 100
+        e.is_known = true
+    } else if blocks[at.block].table() is .Some(t) {
+        if e.before.is_empty() { e.before.push(TableSize {}) }
+        if e.table.is_empty() || e.width != width {
+            e.is_known = false
+            e.table = []
+            e.said = []
+            e.table.push(begin_table(mut fonts, mut p.told, env, t, width, 0, e.before[0]))
+        }
+        // Text beside shapes is laid out again in each step. So it can use up all of the work, and a row has to come anyway.
+        let first = e.table[0].rows.len()
+        while e.table[0].rows.len() < t.rows.len() {
+            if p.told.work >= p.budget && e.table[0].rows.len() > first {
+                is_halted = true
+                break
+            }
+            e.table[0].add_row(mut fonts, mut p.told, env, t, context, 0, mut e.before[0])
+        }
+        if !is_halted {
+            e.table[0].finish(t)
+            e.before = []
+            e.is_known = true
+        }
+    }
+    e.width = width
+    for m in p.told.said { if !e.said.contains(m) { e.said.push(m) } }
+    p.told.said = move said
+    if at.note == 0 { std.mem.swap(mut e, mut p.entries[at.block]) } else { std.mem.swap(mut e, mut p.end_entries[at.note - 1][at.block]) }
+    if is_halted { fail Halt { is_full: false } }
+}
+
+/// Lays out a footnote if its size for this width isn't known.
+fn Pages.ensure_note(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, id: str, width: f64) needs { drawing_fonts.FontFiles } {
+    if p.notes.get_view(id) is .Some(known) { if known.width == width { return } }
+    let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
+    let said = p.told.take()
+    let out = NoteSize { width, key: 0, size: BlocksSize {}, said: [] }
+    if s.content.footnotes.get(id) is .Some(note) {
+        let context = Context { note: p.marks.of(true, id) }
+        out.key = key_of(note.blocks)
+        out.size = measure_blocks(mut fonts, mut p.told, env, note.blocks, width, context, 0)
+    }
+    out.said = p.told.take()
+    p.told.said = move said
+    p.notes.insert(id.clone(), out)
+}
+
+/// A header, a footer, or another part with blocks.
+struct Band {
+    part: str
+    blocks: Vec<doc_files.Block>
+    has_objects: bool
+    /// Its heights for widths, with a page number that has one digit.
+    heights: Vec<(f64, f64)>
+}
+
+fn Band.read(s: Source, part: str) -> Band {
+    let out = Band { part: part.clone(), blocks: [], has_objects: false, heights: [] }
+    if s.docx.tree_of(part) is .Some(tree) { out.blocks = s.docx.part_blocks(tree) }
+    out.has_objects = have_objects(out.blocks)
+    out
+}
+
+/// The place of a part in the list of those that were read.
+fn Pages.band_of(mut p: Pages, s: Source, part: str) -> u64 {
+    for i in 0..p.bands.len() { if p.bands[i].part == part { return i } }
+    p.bands.push(Band.read(s, part))
+    p.bands.len() - 1
+}
+
+/// Whether there are pictures or shapes in some blocks. Only those can fail to be drawn.
+fn have_objects(blocks: [doc_files.Block]) -> bool {
+    for b in blocks {
+        if b.para() is .Some(p) { if p.has_objects() { return true } } else if b.table() is .Some(t) {
+            for row in t.rows { for cell in row.cells { if have_objects(cell.blocks) { return true } } }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+enum Side { Header, Footer }
+
+fn part_for(section: doc_files.Section, which: doc_files.Which, side: Side) -> Option<str> {
+    match side { .Header => section.headers.get(which), .Footer => section.footers.get(which) }
+}
+
+fn text_width(section: doc_files.Section) -> f64 { section.width - section.margins.left - section.margins.right }
+
+fn Pages.band_height(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, section: u64, which: doc_files.Which, side: Side) -> f64
+    needs { drawing_fonts.FontFiles } {
+    let .Some(part) = part_for(p.sections[section], which, side) else { return 0.0 }
+    let place = p.band_of(s, part)
+    let width = text_width(p.sections[section])
+    for h in p.bands[place].heights { if h.0 == width { return h.1 } }
+    p.measure_band(mut fonts, s, place, width)
+}
+
+fn Pages.measure_band(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, place: u64, width: f64) -> f64 needs { drawing_fonts.FontFiles } {
+    let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
+    let said = p.told.take()
+    let context = Context { page: .Some(PageText { number: "1", total: "1" }) }
+    let size = measure_blocks(mut fonts, mut p.told, env, p.bands[place].blocks, width, context, 0)
+    p.told.said = move said
+    p.bands[place].heights.push((width, size.height))
+    size.height
+}

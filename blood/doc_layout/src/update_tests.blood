@@ -1,0 +1,228 @@
+/// Pages that were kept over edits are the same as those that are laid out from the start.
+namespace doc_layout
+
+@derive(Copy)
+struct Random { state: u32 }
+
+@overflow(wrap)
+fn Random.next(mut r: Random, below: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    if below == 0 { 0 } else { r.state.to_u64() % below }
+}
+
+/// A document from what the documents in the comparison of `doc_files` have, with the parts that belong to it.
+fn mixed_document(middle: str) -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
+    let all = office_fixtures.json("interop/doc_files/documents.json")?
+    let documents = all.get("documents")?
+    let body = ""
+    let start = ""
+    for i in 0..documents.len() {
+        let text: str = documents.at(i)?.get("document")?.as_str() ?? ""
+        let from = text.find("<w:body>")? + 8
+        if start == "" { start = "${text[0..from]}" }
+        body.push(text[from..text.find("</w:body>")?])
+        body.push(middle)
+    }
+    let list = all.get("parts")?
+    let parts: Vec<(str, str)> = []
+    for i in 0..list.len() { parts.push(("${list.at(i)?.at(0)?.as_str() ?? ""}", "${list.at(i)?.at(1)?.as_str() ?? ""}")) }
+    parts.push(("word/document.xml", "$start$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+/// Text with columns, notes, long tables, rows higher than a page, and pictures at the side.
+fn long_middle() -> str {
+    let long = times(150, "words of a paragraph that goes on ")
+    let note = "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
+    let end = "<w:r><w:endnoteReference w:id=\"2\"/></w:r>"
+    let rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("Head"))}${cell_of(para("B"))}</w:tr>"
+    for i in 0..30 { rows.push(row_of("${cell_of(para("row $i"))}${cell_of("<w:p>${run("$i words in a cell")}${if i == 12 { note } else { "" }}</w:p>")}")) }
+    rows.push(row_of("${cell_of(para(long))}${cell_of("${para(long)}${para(long)}")}"))
+    let columns = "<w:p><w:pPr><w:sectPr><w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"400\" w:sep=\"1\"/></w:sectPr></w:pPr></w:p>"
+    let one = "<w:p><w:pPr><w:sectPr><w:type w:val=\"nextPage\"/><w:pgNumType w:start=\"3\"/></w:sectPr></w:pPr></w:p>"
+    let kept = times(5, para_with("<w:keepNext/>", "kept with what follows"))
+    "<w:p>${run(long)}$note${run(long)}$end</w:p>$kept${para(long)}$one${times(20, para("in columns, some words that take two lines"))}$columns${table_of(rows)}${para(long)}$columns"
+}
+
+/// All elements in a tree.
+fn elements_in(x: office_files.Xml, top: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for node in x.descendants(top) { if x.is_element(node) && node != top { out.push(node) } }
+    out
+}
+
+/// Changes something in a tree, and says what.
+fn change(mut x: office_files.Xml, top: office_files.NodeId, mut random: Random) -> str fails { office_files.Error } {
+    let blocks = x.elements(top)
+    if blocks.is_empty() { return "nothing" }
+    let place = random.next(blocks.len())
+    let block = blocks[place]
+    let kind = random.next(12)
+    if kind == 0 {
+        x.detach(block)
+        let left = x.elements(top)
+        if left.is_empty() { x.append(top, block) } else { x.insert_before(left[random.next(left.len())], block) }
+        return "moved block $place"
+    }
+    if kind == 1 {
+        x.detach(block)
+        return "without block $place"
+    }
+    if kind == 2 {
+        let copy = x.clone_subtree(block)?
+        x.insert_after(blocks[random.next(blocks.len())], copy)
+        return "another block $place"
+    }
+    if kind <= 4 {
+        let props = ["<w:keepNext/>", "<w:pageBreakBefore/>", "<w:keepLines/>", "<w:widowControl w:val=\"0\"/>", "", "<w:sectPr><w:cols w:num=\"2\"/></w:sectPr>", "<w:sectPr><w:type w:val=\"oddPage\"/></w:sectPr>"][random.next(7)]
+        let new = x.fragment(para_with(props, times(1 + random.next(200), "new words ")))?
+        x.insert_after(block, new)
+        return "new paragraph $props after $place"
+    }
+    let all = elements_in(x, block)
+    if all.is_empty() { return "nothing" }
+    let node = all[random.next(all.len())]
+    let tag = "${x.full_name(node)}"
+    if kind == 5 {
+        x.detach(node)
+        return "without $tag in $place"
+    }
+    if kind == 6 {
+        let copy = x.clone_subtree(node)?
+        x.insert_after(node, copy)
+        return "twice $tag in $place"
+    }
+    let texts = x.find_all(block, "t")
+    if kind <= 9 && !texts.is_empty() {
+        let count = if kind == 7 { 1 } else { random.next(300) }
+        x.set_text(texts[random.next(texts.len())], times(count, "text "))
+        return "text of $count in $place"
+    }
+    let attrs = x.attrs(node)
+    if attrs.is_empty() { return "nothing" }
+    let name = "${attrs[random.next(attrs.len())].name}"
+    x.set_attr(node, name, "${random.next(4)}")
+    "$tag $name in $place"
+}
+
+fn without_pictures(ops: Vec<drawing.Op>) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    for op in ops {
+        match op {
+            .Picture(_) => {}
+            .Group(g) => out.push(.Group(drawing.GroupOp { transform: g.transform, opacity: g.opacity, ops: without_pictures(g.ops) }))
+            _ => out.push(op.clone())
+        }
+    }
+    out
+}
+
+/// What is different between two pages, in short.
+fn page_difference(a: PlacedPage, b: PlacedPage) -> str {
+    if a.number != b.number { return "number ${a.number} for ${b.number}" }
+    if a.lines.len() != b.lines.len() { return "${a.lines.len()} for ${b.lines.len()} lines" }
+    for i in 0..a.lines.len() { if a.lines[i] != b.lines[i] { return "line $i: ${std.text.show(a.lines[i].rect)} for ${std.text.show(b.lines[i].rect)}" } }
+    if a.boxes != b.boxes { return "boxes" }
+    if a.page != b.page { return "steps" }
+    ""
+}
+
+/// What is different between pages that were kept and new ones. Empty when nothing is.
+fn other_than_new(
+    mut kept: Pages, mut made: drawing_text.TextFonts, mut docx: doc_files.Docx, content: doc_files.Content, options: Options,
+) -> str needs { drawing_fonts.FontFiles } {
+    let new = Pages.all(mut made, mut docx, content, options)
+    if kept.len() != new.len() { return "${kept.len()} for ${new.len()} pages" }
+    let (a, b) = (kept.paint(mut made, docx, content, drawing.PageSelection {}), new.paint(mut made, docx, content, drawing.PageSelection {}))
+    for i in 0..a.pages.len() {
+        let other = page_difference(a.pages[i], b.pages[i])
+        if other != "" { return "page $i: $other" }
+    }
+    // And one that was drawn before.
+    for i in 0..std.num.min(kept.len(), 6) {
+        let .Some(page) = kept.page(mut made, docx, content, i) else { return "no page $i" }
+        if page.lines != b.pages[i].lines || without_pictures(page.page.ops) != without_pictures(b.pages[i].page.ops) { return "kept page $i" }
+    }
+    if a.notes != b.notes { return "notes ${std.text.join(a.notes, ", ")} for ${std.text.join(b.notes, ", ")}" }
+    let (x, y) = (kept.starts(content), new.starts(content))
+    if x.len() != y.len() { return "how many paragraphs start" }
+    let is_same = true
+    x.for_each { id, page => if y.get_cloned(id) != .Some(page) { is_same = false } }
+    if !is_same { return "where paragraphs start" }
+    for i in 0..content.blocks.len() { if kept.span(i) != new.span(i) { return "the pages of block $i" } }
+    if kept.widest() != new.widest() { return "the widest page" }
+    ""
+}
+
+/// Edits a document again and again, and compares.
+fn random_edits(file: Vec<u8>, seed: u64, rounds: u64) -> str
+    needs { drawing_fonts.FontFiles } fails { doc_files.Error, office_files.Error } {
+    let random = Random { state: (seed * 7919).to_u32() }
+    let d = doc_files.Docx.open(file.clone())?
+    let r = doc_files.Reading.new()
+    r.update(mut d)
+    let made = fonts()
+    let options = Options { places: true }
+    let pages = Pages.new()
+    pages.update(mut made, mut d, r.content, options)
+    pages.finish(mut made, d, r.content)
+    let versions: Vec<doc_files.DocxVersion> = [d.version()]
+    for round in 0..rounds {
+        let what = ""
+        let kind = random.next(14)
+        if kind <= 1 {
+            let at = random.next(versions.len())
+            what = "back to $at"
+            let _ = d.restore(versions[at])
+        } else if kind == 2 {
+            let tree = d.related("footnotes") ?? d.main
+            let root = d.package.trees[tree].root()
+            what = "in notes: ${change(mut d.package.trees[tree], root, mut random)?}"
+        } else if kind == 3 {
+            let tree = d.related("styles") ?? d.main
+            let root = d.package.trees[tree].root()
+            what = "in styles: ${change(mut d.package.trees[tree], root, mut random)?}"
+            d.refresh_formats()
+        } else if kind == 4 {
+            options.show_changes = !options.show_changes
+            what = "changes shown: ${options.show_changes}"
+        } else {
+            let body = d.body()
+            what = change(mut d.package.trees[d.main], body, mut random)?
+            if random.next(3) == 0 { what = "$what, ${change(mut d.package.trees[d.main], body, mut random)?}" }
+        }
+        d.name_new_paragraphs(d.main)
+        r.update(mut d)
+        pages.update(mut made, mut d, r.content, options)
+        if random.next(4) == 0 {
+            // Another edit comes before all pages are there.
+            for _ in 0..random.next(4) { let _ = pages.go_on(mut made, d, r.content, random.next(20000)) }
+        } else {
+            if random.next(2) == 0 { while !pages.go_on(mut made, d, r.content, 1 + random.next(9000)) {} } else { pages.finish(mut made, d, r.content) }
+            let other = other_than_new(mut pages, mut made, mut d, r.content, options)
+            if other != "" { return "seed $seed, round $round, $what: $other" }
+        }
+        if random.next(3) == 0 { versions.push(d.version()) }
+    }
+    ""
+}
+
+test "pages after random edits are as new ones: short" {
+    provide { std.sys.Host } {
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let file = mixed_document("")?
+            for seed in 1..=4 { assert random_edits(file, seed, 40)? == "" }
+        }
+    }
+}
+
+test "pages after random edits are as new ones: long" {
+    provide { std.sys.Host } {
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let file = mixed_document(long_middle())?
+            for seed in 5..=6 { assert random_edits(file, seed, 8)? == "" }
+        }
+    }
+}

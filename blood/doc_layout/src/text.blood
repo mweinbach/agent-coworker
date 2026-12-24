@@ -1,0 +1,390 @@
+// Paragraphs as text with styles, and the way back from that to places in the document.
+
+namespace doc_layout
+
+/// The object that keeps room for the label of a list.
+const LABEL_OBJECT: u64 = 0xffff_ffff_ffff_ffff
+/// [[drawing_text.OBJECT_CHAR]], which has three bytes.
+const OBJECT_TEXT: str = "\u{fffc}"
+
+/// Something that depends on where a text is.
+struct Context {
+    /// The numbers that fields show in headers and footers.
+    page: Option<PageText> = .None
+    /// The number of the note that the text belongs to.
+    note: Option<str> = .None
+    /// The color behind the text, which decides what the automatic color is.
+    background: Option<drawing.Color> = .None
+}
+
+/// The number of a page as printed, and how many pages there are.
+struct PageText { number: str, total: str }
+
+fn Context.on(c: Context, background: Option<drawing.Color>) -> Context {
+    Context { page: c.page.clone(), note: c.note.clone(), background: either(background, c.background) }
+}
+
+/// What a layout needs to know besides the text.
+@derive(Copy)
+struct Env {
+    settings: view doc_files.Settings
+    marks: view Marks
+    /// Whether tracked changes are drawn, and not only the text that results.
+    is_marked_up: bool
+}
+
+/// A part of the text that is laid out, and the bytes of the paragraph that it shows.
+struct ShownPart {
+    start: u64
+    end: u64
+    from: u64
+    to: u64
+    style: u32
+    object: Option<drawing_text.InlineObject>
+}
+
+/// Where a page or a column ends: the place just after the end of its line.
+@derive(Copy)
+struct BreakAt { at: u64, kind: Break }
+
+@derive(Copy, Eq)
+enum Break { None, Page, Column }
+
+/// A paragraph as it is laid out.
+struct Shown {
+    text: str = ""
+    parts: Vec<ShownPart> = []
+    styles: Vec<drawing_text.TextStyle> = []
+    breaks: Vec<BreakAt> = []
+    /// The places of footnotes, with their ids.
+    notes: Vec<(u64, str)> = []
+    is_ended_by_break: bool = false
+}
+
+/// The place in the document of a place in the laid out text.
+fn Shown.source(s: Shown, at: u64) -> u64 {
+    let place = s.part_after(at)
+    if place == s.parts.len() { return if place == 0 { 0 } else { s.parts[place - 1].to } }
+    let p = s.parts[place]
+    let into = if at > p.start { at - p.start } else { 0 }
+    if p.end - p.start == p.to - p.from { return p.from + into }
+    if into >= p.end - p.start { p.to } else { p.from }
+}
+
+/// The first part that ends after a place.
+fn Shown.part_after(s: Shown, at: u64) -> u64 {
+    let (low, high) = (0u64, s.parts.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.parts[middle].end > at { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// The runs of a stretch of the text.
+fn Shown.runs(s: Shown, start: u64, end: u64) -> Vec<drawing_text.TextRun> {
+    let out: Vec<drawing_text.TextRun> = []
+    for i in s.part_after(start)..s.parts.len() {
+        let p = s.parts[i]
+        if p.start >= end { break }
+        if p.start == p.end { continue }
+        let text = s.text[std.num.max(p.start, start)..std.num.min(p.end, end)].clone()
+        out.push(drawing_text.TextRun { text, style: s.styles[p.style.to_u64()].clone(), object: p.object })
+    }
+    out
+}
+
+fn Shown.add(mut s: Shown, text: str, from: u64, to: u64) {
+    let start = s.text.len()
+    s.text.push(text)
+    s.parts.push(ShownPart { start, end: s.text.len(), from, to, style: (s.styles.len() - 1).to_u32(), object: .None })
+}
+
+fn Shown.add_object(mut s: Shown, object: drawing_text.InlineObject, from: u64, to: u64) {
+    s.add(OBJECT_TEXT, from, to)
+    let last = s.parts.len() - 1
+    s.parts[last].object = .Some(object)
+}
+
+/// Whether a character is a small letter.
+fn is_small(c: std.text.Char) -> bool { c == 0xdf || std.text.upper_char(c) != c }
+
+fn capitals(text: str) -> str { std.text.upper(if text.contains("ß") { text.replace("ß", "SS") } else { text.clone() }) }
+
+/// Adds text in capitals. Characters that get longer keep their places in the document.
+fn Shown.add_capitals(mut s: Shown, text: str, from: u64) {
+    let made = capitals(text)
+    if made.len() == text.len() {
+        s.add(made, from, from + text.len())
+        return
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        s.add(capitals(text[at..at + d.len]), from + at, from + at + d.len)
+        at += d.len
+    }
+}
+
+/// Small letters become smaller capitals.
+fn Shown.add_small_capitals(mut s: Shown, text: str, style: drawing_text.TextStyle, from: u64) {
+    let small = style.clone()
+    small.size *= 0.8
+    let start: u64 = 0
+    while start < text.len() {
+        let first = std.text.decode_char(text, start)
+        let is_lower = is_small(first.c)
+        let end = start + first.len
+        while end < text.len() {
+            let next = std.text.decode_char(text, end)
+            if is_small(next.c) != is_lower { break }
+            end += next.len
+        }
+        s.styles.push(if is_lower { small.clone() } else { style.clone() })
+        s.add_capitals(text[start..end], from + start)
+        start = end
+    }
+}
+
+/// The first of two colors that there is.
+fn either(a: Option<drawing.Color>, b: Option<drawing.Color>) -> Option<drawing.Color> { if a.is_some() { a } else { b } }
+
+fn color_in(ink: Option<doc_files.Ink>) -> Option<drawing.Color> { match ink { .Some(i) => i.color(), .None => .None } }
+
+/// Whether automatic text has to be white on this color.
+fn is_dark(c: drawing.Color) -> bool { c.a > 127 && c.r.to_u64() * 299 + c.g.to_u64() * 587 + c.b.to_u64() * 114 < 60_000 }
+
+fn style_of(p: doc_files.RunProps, background: Option<drawing.Color>) -> drawing_text.TextStyle {
+    let is_complex = p.rtl == .Some(true)
+    let family = if is_complex && p.font_complex.is_some() { p.font_complex.clone() } else { p.font.clone() }
+    let size = (if is_complex && p.size_complex.is_some() { p.size_complex } else { p.size }) ?? 10.0
+    let highlight = either(color_in(p.highlight), color_in(p.fill))
+    let color = color_in(p.color) ?? automatic(either(highlight, background))
+    let (scale, shift): (f64, f64) = match p.vert_align {
+        .Some(v) => match v {
+            .Super => (0.65, size * 0.35)
+            .Sub => (0.65, size * -0.14)
+            .Baseline => (1.0, 0.0)
+        }
+        .None => (1.0, 0.0)
+    }
+    drawing_text.TextStyle {
+        family: family ?? "Times New Roman", east_asian_family: p.font_east_asia.clone(), size: size * scale,
+        emphasis: drawing_fonts.Emphasis { bold: p.bold == .Some(true), italic: p.italic == .Some(true) }, color,
+        underline: p.underline == .Some(true), strike: p.strike == .Some(true), highlight, baseline_shift: shift + (p.position ?? 0.0),
+        letter_spacing: p.spacing ?? 0.0, kerning: p.kern == .Some(true), link: .None,
+    }
+}
+
+fn automatic(behind: Option<drawing.Color>) -> drawing.Color {
+    if behind is .Some(c) { if is_dark(c) { return drawing.WHITE } }
+    drawing.BLACK
+}
+
+fn first_word(text: str) -> view str from { text } {
+    let start: u64 = 0
+    while start < text.len() && is_blank(text.byte(start)) { start += 1 }
+    let end = start
+    while end < text.len() && !is_blank(text.byte(end)) { end += 1 }
+    text[start..end]
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// The number that a field shows on this page.
+fn page_field(code: str, context: Context) -> Option<str> {
+    let .Some(page) = context.page else { return .None }
+    let name = "${first_word(code)}"
+    name = std.text.ascii_upper_str(name)
+    let value: str = match name {
+        "PAGE" => page.number.clone()
+        "NUMPAGES" | "SECTIONPAGES" => page.total.clone()
+        _ => return .None
+    }
+    let place = code.find("\\*") catch { std.NotFound { .. } => return .Some(value) }
+    let end = code.find_from("\\*", place + 2) catch { std.NotFound { .. } => code.len() }
+    let format: str = match code[place + 2..end].trim() {
+        "ROMAN" => "upperRoman"
+        "roman" => "lowerRoman"
+        _ => return .Some(value)
+    }
+    let number = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some(value) }
+    .Some(doc_files.format_number(number, format))
+}
+
+/// Adds the text of a paragraph.
+fn Shown.add_para(mut s: Shown, env: Env, p: doc_files.Para, context: Context) {
+    let background = either(color_in(p.props.fill), context.background)
+    let field_shown: Option<u32> = .None
+    for i in 0..p.pieces.len() {
+        let piece = p.pieces[i]
+        let style = style_of(p.look_of(piece), background)
+        if p.link_of(piece) is .Some(link) { style.link = .Some("$link") }
+        if env.is_marked_up {
+            if p.change_of(piece) is .Some(change) {
+                style.color = drawing.Color.rgb(192, 32, 32)
+                if change.is_insertion { style.underline = true } else { style.strike = true }
+            }
+        }
+        // The result of a field for the number of a page is from another page.
+        if context.page.is_some() {
+            if p.field_of(piece) is .Some(code) {
+                if page_field(code, context) is .Some(value) {
+                    let is_again = field_shown == piece.field
+                    field_shown = piece.field
+                    s.styles.push(style)
+                    s.add(if is_again { "" } else { value }, piece.start, piece.end)
+                    continue
+                }
+            }
+        }
+        field_shown = .None
+        match piece.kind {
+            .Text => {
+                let look = p.look_of(piece)
+                if look.small_caps == .Some(true) {
+                    s.add_small_capitals(p.text_of(piece), style, piece.start)
+                } else {
+                    s.styles.push(style)
+                    if look.caps == .Some(true) { s.add_capitals(p.text_of(piece), piece.start) } else { s.add(p.text_of(piece), piece.start, piece.end) }
+                }
+            }
+            .Tab => {
+                s.styles.push(style)
+                s.add("\t", piece.start, piece.end)
+            }
+            .Break => {
+                s.styles.push(style)
+                s.add("\n", piece.start, piece.end)
+                let kind: Break = if p.text_of(piece) == doc_files.PAGE_BREAK { .Page } else if p.text_of(piece) == doc_files.COLUMN_BREAK { .Column } else { .None }
+                if kind != .None { s.breaks.push(BreakAt { at: s.text.len(), kind }) }
+                s.is_ended_by_break = kind != .None
+                continue
+            }
+            .Object(_) => {
+                s.styles.push(style)
+                let .Some(object) = p.object_of(piece) else { continue }
+                if object.anchor.is_some() {
+                    s.add("", piece.start, piece.end)
+                    continue
+                }
+                s.add_object(drawing_text.InlineObject { id: i, width: object.width, height: object.height }, piece.start, piece.end)
+            }
+            .Footnote(_) | .Endnote(_) => {
+                s.styles.push(style)
+                let is_foot = piece.kind is .Footnote(_)
+                let id = p.detail_of(piece) ?? ""
+                if is_foot { s.notes.push((s.text.len(), "$id")) }
+                s.add(env.marks.of(is_foot, id) ?? "*", piece.start, piece.end)
+            }
+            .NoteMark => {
+                s.styles.push(style)
+                s.add(context.note ?? "*", piece.start, piece.end)
+            }
+            .Math(_) => {
+                style.family = "Cambria Math"
+                s.styles.push(style)
+                s.add(p.detail_of(piece) ?? "", piece.start, piece.end)
+            }
+            .Deleted(_) => {
+                if !env.is_marked_up { continue }
+                s.styles.push(style)
+                s.add(without_controls(p.detail_of(piece) ?? ""), piece.start, piece.end)
+            }
+            .Field => continue
+        }
+        s.is_ended_by_break = false
+    }
+}
+
+fn without_controls(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) { out.push(" ") } else { out.push_char(c) } }
+    out
+}
+
+/// Where the text of a paragraph is between the edges of its column.
+@derive(Copy)
+struct Indents { left: f64, right: f64, first: f64 }
+
+fn indents_of(p: doc_files.ParaProps) -> Indents {
+    let (start, end) = (p.left ?? 0.0, p.right ?? 0.0)
+    let first = p.first ?? 0.0
+    if p.bidi == .Some(true) { Indents { left: end, right: start, first } } else { Indents { left: start, right: end, first } }
+}
+
+fn tab_align(a: doc_files.TabAlign) -> drawing_text.TabAlign {
+    match a {
+        .Left => .Left
+        .Center => .Center
+        .Right => .Right
+        .Decimal => .Decimal
+    }
+}
+
+fn align_of(justify: doc_files.Justify, is_rtl: bool) -> drawing_text.Align {
+    match justify {
+        .Center => .Center
+        .Both => .Justify
+        .Start | .Left => if is_rtl { .Right } else { .Left }
+        .End | .Right => if is_rtl { .Left } else { .Right }
+    }
+}
+
+fn line_height_of(line: Option<doc_files.LineSpacing>) -> drawing_text.LineHeight {
+    let .Some(l) = line else { return .Multiple(1.0) }
+    match l.rule {
+        .Exact => .Exact(std.f64.max(l.value, 1.0))
+        .AtLeast => .AtLeast(l.value)
+        .Multiple => .Multiple(std.f64.clamp(l.value, 0.06, 132.0))
+    }
+}
+
+fn options_of(env: Env, p: doc_files.Para, width: f64) -> drawing_text.ParagraphOptions {
+    let is_rtl = p.props.bidi == .Some(true)
+    let indents = indents_of(p.props)
+    let tabs: Vec<drawing_text.TabStop> = []
+    for t in p.props.tabs { if t.align is .Some(a) { tabs.push(drawing_text.TabStop { position: t.position, align: tab_align(a), leader: t.leader }) } }
+    tabs.sort_by { a, b => compare_places(a.position, b.position) }
+    drawing_text.ParagraphOptions {
+        width: .Some(std.f64.max(width, 1.0)), align: align_of(p.props.justify ?? .Start, is_rtl), indent: indents.left,
+        first_line_indent: indents.first, indent_right: indents.right, line_height: line_height_of(p.props.line), tabs,
+        default_tab: env.settings.default_tab, right_to_left: is_rtl, empty_style: style_of(p.mark(), .None),
+    }
+}
+
+/// The label of a list, and where it starts.
+struct LaidLabel { layout: drawing_text.ParagraphLayout, x: f64 }
+
+/// Lays out the label of a list, and keeps room for it at the start of the text.
+fn Shown.add_label(
+    mut s: Shown, mut fonts: drawing_text.TextFonts, label: doc_files.Label, options: drawing_text.ParagraphOptions, background: Option<drawing.Color>,
+) -> LaidLabel needs { drawing_fonts.FontFiles } {
+    let style = style_of(label.run, background)
+    let runs: [drawing_text.TextRun; 1] = [drawing_text.TextRun { text: label.text.clone(), style: style.clone() }]
+    let layout = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions {})
+    let at = options.indent + options.first_line_indent
+    let x = match label.justify {
+        .Some(j) => match j { .Right => at - layout.width, .Center => at - layout.width / 2.0, _ => at }
+        .None => at
+    }
+    let end = x + layout.width
+    let text = match label.suffix {
+        .Nothing => end
+        .Space => end + drawing_text.measure(mut fonts, "\u{a0}", style)
+        .Tab => {
+            let stop: Option<f64> = .None
+            for t in options.tabs { if stop.is_none() && t.position > end { stop = .Some(t.position) } }
+            let is_hanging = options.first_line_indent < 0.0 && end <= options.indent + 0.01
+            let step = std.f64.max(options.default_tab, 1.0)
+            if is_hanging && (stop ?? options.indent) >= options.indent { options.indent } else {
+                stop ?? (if end < options.indent { options.indent } else { (std.f64.floor(end / step) + 1.0) * step })
+            }
+        }
+    }
+    s.styles.push(style)
+    s.add_object(drawing_text.InlineObject { id: LABEL_OBJECT, width: std.f64.max(text - at, 0.0), height: 0.0 }, 0, 0)
+    LaidLabel { layout, x }
+}
+
+fn compare_places(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

@@ -1,0 +1,29 @@
+// What can't be drawn, in words for people.
+
+namespace doc_layout
+
+/// A file can't make more different messages than this.
+const MAX_MESSAGES: u64 = 200
+
+@derive(std.Default)
+/// Collects messages, and counts how much was laid out.
+struct Told {
+    all: Vec<str> = []
+    /// Those of what is laid out or drawn at the moment, as places in `all`.
+    said: Vec<u32> = []
+    /// Bytes of text, more or less.
+    work: u64 = 0
+}
+
+fn Told.say(mut t: Told, message: str) {
+    let place: u64 = 0
+    while place < t.all.len() && t.all[place] != message { place += 1 }
+    if place == t.all.len() {
+        if place == MAX_MESSAGES { return }
+        t.all.push(message.clone())
+    }
+    if !t.said.contains(place.to_u32()) { t.said.push(place.to_u32()) }
+}
+
+/// Gives what was said since the last time.
+fn Told.take(mut t: Told) -> Vec<u32> { std.mem.replace(mut t.said, []) }

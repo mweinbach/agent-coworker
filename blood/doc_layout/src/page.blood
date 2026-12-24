@@ -1,0 +1,393 @@
+// Draws whole pages, and answers what is on them.
+
+namespace doc_layout
+
+/// Drawn pages that are kept, which are more than fit on a screen.
+const MAX_PAINTED: u64 = 48
+
+/// A page that was drawn, and what it was drawn from.
+struct Painted { id: u64, number: i64, total: u64, epoch: u64, has_places: bool, page: PlacedPage }
+
+/// What is on the pages that were asked for.
+pub struct Placed {
+    pub pages: Vec<PlacedPage>
+    pub pictures: drawing.Pictures
+    /// How many pages the document has.
+    pub total: u64
+    /// See [[Pages.notes]].
+    pub notes: Vec<str>
+}
+
+/// As the layouts of all formats give it.
+pub fn Placed.into_laid_out(move p: Placed) -> drawing.LaidOut {
+    let Placed { pages, pictures, total, notes } = move p
+    let out = drawing.LaidOut { pictures, total, notes }
+    for page in move pages {
+        let PlacedPage { index, page, .. } = move page
+        out.pages.push(drawing.LaidOutPage { index, label: "Page ${index + 1}", page })
+    }
+    out
+}
+
+/// Lays out a document and draws the pages that were asked for.
+pub fn lay_out(
+    mut fonts: drawing_text.TextFonts, mut docx: doc_files.Docx, selection: drawing.PageSelection, options: Options,
+) -> Placed needs { drawing_fonts.FontFiles } {
+    let content = docx.content()
+    let pages = Pages.all(mut fonts, mut docx, content, options)
+    pages.paint(mut fonts, docx, content, selection)
+}
+
+/// A page, drawn now if it wasn't before. The pictures that it names are in [[Pages.pictures]].
+pub fn Pages.page(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, index: u64,
+) -> Option<view PlacedPage> from { p } needs { drawing_fonts.FontFiles } {
+    if index >= p.sheets.len() { return .None }
+    let (id, number, total) = (p.sheets[index].id, p.sheets[index].number, p.sheets.len())
+    let at: u64 = 0
+    while at < p.painted.len() && !(p.painted[at].id == id && p.painted[at].number == number && p.painted[at].total == total
+        && p.painted[at].epoch == p.epoch && p.painted[at].has_places == p.options.places) { at += 1 }
+    if at < p.painted.len() {
+        if p.painted.try_remove(at) is .Some(known) {
+            let kept = known.clone()
+            p.painted.push(move kept)
+        }
+        let last = p.painted.len() - 1
+        p.painted[last].page.index = index
+        return .Some(p.painted[last].page)
+    }
+    if p.shown.bytes > MAX_PICTURE_BYTES {
+        p.shown = Shelf.new()
+        p.painted = []
+    }
+    let page = p.paint_one(mut fonts, Source { docx, content }, index)
+    p.painted.retain { q => q.epoch == p.epoch && q.id != id }
+    if p.painted.len() >= MAX_PAINTED { let _ = p.painted.try_remove(0) }
+    p.painted.push(Painted { id, number, total, epoch: p.epoch, has_places: p.options.places, page })
+    .Some(p.painted[p.painted.len() - 1].page)
+}
+
+/// The pictures that pages from [[Pages.page]] name. After the next page or edit these can be others.
+pub fn Pages.pictures(p: Pages) -> view drawing.Pictures { p.shown.pictures }
+
+/// Draws all pages that were asked for, with pictures of their own.
+pub fn Pages.paint(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, selection: drawing.PageSelection,
+) -> Placed needs { drawing_fonts.FontFiles } {
+    let kept = std.mem.replace(mut p.shown, Shelf.new())
+    let pages: Vec<PlacedPage> = []
+    for i in std.num.min(selection.first, p.sheets.len())..p.sheets.len() {
+        if !selection.contains(i) { break }
+        pages.push(p.paint_one(mut fonts, Source { docx, content }, i))
+    }
+    let Shelf { pictures, .. } = std.mem.replace(mut p.shown, move kept)
+    Placed { pages, pictures, total: p.sheets.len(), notes: p.notes() }
+}
+
+/// Draws some of the pages that nobody looked at, to find out what can't be drawn. True when that is known for all pages.
+/// `count` is how many of the pages that have pictures or shapes this does at most.
+pub fn Pages.check(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, count: u64,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let left = count
+    let s = Source { docx, content }
+    for i in 0..p.sheets.len() {
+        if p.sheets[i].is_checked { continue }
+        if p.has_objects(s, i) {
+            if left == 0 { return false }
+            left -= 1
+            if p.shown.bytes > MAX_PICTURE_BYTES {
+                p.shown = Shelf.new()
+                p.painted = []
+            }
+            let _ = p.paint_one(mut fonts, s, i)
+        } else {
+            p.sheets[i].is_checked = true
+        }
+    }
+    true
+}
+
+/// Whether a page has pictures or shapes, which are what can fail to be drawn.
+fn Pages.has_objects(mut p: Pages, s: Source, index: u64) -> bool {
+    let sheet = p.sheets[index]
+    for item in sheet.items {
+        if item.kind == .Object { return true }
+        if p.block_at(s, sheet, item) is .Some(b) { if have_objects(p.blocks(s, item.note)[b..b + 1]) { return true } }
+    }
+    for n in sheet.notes { if s.content.footnotes.get(n.id) is .Some(note) { if have_objects(note.blocks) { return true } } }
+    let .Some(which) = sheet.which else { return false }
+    let section = p.section_of(index)
+    let parts: Vec<str> = []
+    for side in [Side.Header, Side.Footer] { if part_for(section, which, side) is .Some(part) { parts.push(part) } }
+    for part in parts {
+        let at = p.band_of(s, part)
+        if p.bands[at].has_objects { return true }
+    }
+    false
+}
+
+/// The place of the block that an item shows. None when it is gone.
+fn Pages.block_at(p: Pages, s: Source, sheet: Sheet, item: Item) -> Option<u64> {
+    if item.note > p.end_ids.len() || item.block == NONE { return .None }
+    let block = if item.note == 0 { sheet.first + item.block } else { item.block }
+    if block < p.blocks(s, item.note).len() { .Some(block) } else { .None }
+}
+
+/// What can't be drawn, in words for people, as far as that is known. [[Pages.check]] finds out the rest.
+pub fn Pages.notes(p: Pages) -> Vec<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let is_said = Vec.filled(p.told.all.len(), false)
+    for e in p.entries { for m in e.said { is_said[m.to_u64()] = true } }
+    for list in p.end_entries { for e in list { for m in e.said { is_said[m.to_u64()] = true } } }
+    for sheet in p.sheets {
+        for m in sheet.said { is_said[m.to_u64()] = true }
+        for n in sheet.notes {
+            if n.is_cut { let _ = out.insert("Part of a very long footnote is not drawn.") }
+            if p.notes.get_view(n.id) is .Some(size) { for m in size.said { is_said[m.to_u64()] = true } }
+        }
+    }
+    for i in 0..is_said.len() { if is_said[i] { let _ = out.insert(p.told.all[i].clone()) } }
+    if p.is_full { let _ = out.insert("The document is longer than $MAX_PAGES pages. The rest is not drawn.") }
+    out.to_vec_cloned()
+}
+
+/// Draws a page, and once more when it has pictures that nobody read before.
+fn Pages.paint_one(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64) -> PlacedPage
+    needs { drawing_fonts.FontFiles } {
+    p.make_ready_for(mut fonts, s, index)
+    let c = p.paint_sheet(mut fonts, s, index)
+    if !c.wanted.is_empty() {
+        for part in c.wanted { p.shown.read(mut fonts, s.docx, part) }
+        c = p.paint_sheet(mut fonts, s, index)
+    }
+    p.sheets[index].said = p.told.take()
+    p.sheets[index].is_checked = true
+    let section = p.section_of(index)
+    let page = drawing.Page { width: section.width, height: section.height }
+    c.go_to(.Under)
+    page.ops = std.mem.take(mut c.ops)
+    for i in 1..4 { page.ops.append_move(std.mem.take(mut c.layers[i])) }
+    PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes) }
+}
+
+/// Lays out again what is on a page and isn't known anymore.
+fn Pages.make_ready_for(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64) needs { drawing_fonts.FontFiles } {
+    p.budget = std.u64.MAX
+    for i in 0..p.sheets[index].items.len() {
+        let item = p.sheets[index].items[i]
+        let (note, width) = (item.note, item.width)
+        if item.kind == .Object { continue }
+        let .Some(block) = p.block_at(s, p.sheets[index], item) else { continue }
+        // This can't stop early, as the budget has no end.
+        p.ensure(mut fonts, s, BlockAt { note, block }, width) catch { Halt { .. } => continue }
+    }
+    for i in 0..p.sheets[index].notes.len() {
+        let (id, width) = (p.sheets[index].notes[i].id.clone(), p.sheets[index].notes[i].width)
+        p.ensure_note(mut fonts, s, id, width)
+    }
+    if p.sheets[index].which is .Some(which) {
+        let header = part_for(p.section_of(index), which, .Header)
+        let footer = part_for(p.section_of(index), which, .Footer)
+        if header is .Some(part) { let _ = p.band_of(s, part) }
+        if footer is .Some(part) { let _ = p.band_of(s, part) }
+    }
+    let _ = p.told.take()
+}
+
+fn Pages.paint_sheet(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64) -> Painter needs { drawing_fonts.FontFiles } {
+    let told = std.mem.take(mut p.told)
+    told.said = []
+    let shown = std.mem.replace(mut p.shown, Shelf.new())
+    let c = Painter { shown, told, frame: Frame.of(p.section_of(index)), has_places: p.options.places }
+    p.draw(mut fonts, s, index, mut c)
+    p.told = std.mem.take(mut c.told)
+    p.shown = std.mem.replace(mut c.shown, Shelf.new())
+    c
+}
+
+fn Pages.draw(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64, mut c: Painter) needs { drawing_fonts.FontFiles } {
+    let sheet = p.sheets[index]
+    let section = p.section_of(index)
+    let env = p.env(s)
+    if sheet.which is .Some(which) {
+        let page = PageText { number: p.number(index) ?? "", total: "${p.sheets.len()}" }
+        let context = Context { page: .Some(page) }
+        for side in [Side.Header, Side.Footer] { p.draw_band(mut fonts, env, section, which, side, context, mut c) }
+    }
+    c.go_to(.Main)
+    for item in sheet.items { p.draw_item(mut fonts, s, sheet, item, mut c) }
+    p.draw_notes(mut fonts, s, sheet, section, mut c)
+    for r in sheet.rules {
+        c.ops.push(drawing.Op.line(drawing.Point.at(r.x, r.top), drawing.Point.at(r.x, r.bottom), drawing.Stroke { color: drawing.BLACK, width: 0.5 }))
+    }
+    c.page_borders(section)
+    let room = section.height - section.margins.bottom - sheet.used
+    if section.is_centered && sheet.floats.is_empty() && room > 1.0 {
+        let shift = room / 2.0
+        let ops = std.mem.take(mut c.ops)
+        c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0, shift), ops }))
+        for line in mut c.lines {
+            line.rect.y += shift
+            line.baseline += shift
+        }
+        for b in mut c.boxes { b.rect.y += shift }
+    }
+}
+
+/// Draws a header or a footer.
+fn Pages.draw_band(
+    p: Pages, mut fonts: drawing_text.TextFonts, env: Env, section: doc_files.Section, which: doc_files.Which, side: Side, context: Context, mut c: Painter,
+) needs { drawing_fonts.FontFiles } {
+    let .Some(part) = part_for(section, which, side) else { return }
+    for band in p.bands {
+        if band.part != part { continue }
+        let width = text_width(section)
+        let size = measure_blocks(mut fonts, mut c.told, env, band.blocks, width, context, 0)
+        let top = if side == .Header { section.header_distance } else { section.height - section.footer_distance - size.height }
+        c.blocks(mut fonts, env, band.blocks, size, 0, size.strips.len(), section.margins.left, top, width, context)
+        return
+    }
+}
+
+fn Pages.draw_item(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, sheet: Sheet, item: Item, mut c: Painter) needs { drawing_fonts.FontFiles } {
+    let .Some(block) = p.block_at(s, sheet, item) else { return }
+    let (env, context) = (p.env(s), p.context_of(item.note))
+    let e = p.entry(BlockAt { note: item.note, block })
+    let blocks = p.blocks(s, item.note)
+    if blocks[block].table() is .Some(t) {
+        if item.kind == .Rows && !e.table.is_empty() && e.is_known { c.rows(mut fonts, env, t, e.table[0], item.first, item.rows[0], item.x, item.y, context) }
+        return
+    }
+    let .Some(para) = blocks[block].para() else { return }
+    match item.kind {
+        .Para => {
+            let place = ParaPlace {
+                x: item.x, y: item.y, width: item.width, first: item.first, end: item.end, is_start: item.is_start, is_end: item.is_end, top: item.top,
+                bottom: item.bottom, is_joined: item.is_joined, has_anchored: false,
+            }
+            if item.shape == NONE { c.para(mut fonts, env, para, e.para.shape, place, context) } else {
+                c.para(mut fonts, env, para, sheet.shapes[item.shape], place, context)
+            }
+        }
+        .Object => {
+            if item.piece >= para.pieces.len() { return }
+            c.go_to(if item.is_behind { .Behind } else { .Front })
+            c.object(mut fonts, env, para, item.piece, drawing.Rect { x: item.x, y: item.y, w: item.width, h: item.height }, context)
+            c.go_to(.Main)
+        }
+        .Rows => {}
+    }
+}
+
+fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, sheet: Sheet, section: doc_files.Section, mut c: Painter)
+    needs { drawing_fonts.FontFiles } {
+    if sheet.notes.is_empty() { return }
+    let left = section.margins.left
+    let y = section.height - section.margins.bottom - sheet.notes_height
+    let end = left + std.f64.min(text_width(section), 144.0)
+    let line = drawing.Op.line(
+        drawing.Point.at(left, y + NOTE_RULE / 2.0), drawing.Point.at(end, y + NOTE_RULE / 2.0), drawing.Stroke { color: drawing.BLACK, width: 0.5 },
+    )
+    c.ops.push(line)
+    y += NOTE_RULE
+    for n in sheet.notes {
+        let .Some(size) = p.notes.get_view(n.id) else { continue }
+        let count = std.num.min(n.count, size.size.strips.len())
+        if s.content.footnotes.get(n.id) is .Some(note) {
+            let context = Context { note: p.marks.of(true, n.id) }
+            c.blocks(mut fonts, p.env(s), note.blocks, size.size, 0, count, left, y, n.width, context)
+        }
+        y += size.size.end_of(count)
+    }
+}
+
+/// Draws the borders around the page.
+fn Painter.page_borders(mut c: Painter, section: doc_files.Section) {
+    let b = section.borders
+    let m = section.margins
+    let (left, top, right, bottom) = if section.is_border_from_text {
+        (m.left - room_of(b.left), m.top - room_of(b.top), section.width - m.right + room_of(b.right), section.height - m.bottom + room_of(b.bottom))
+    } else {
+        (room_of(b.left), room_of(b.top), section.width - room_of(b.right), section.height - room_of(b.bottom))
+    }
+    c.border(b.top, drawing.Point.at(left, top), drawing.Point.at(right, top))
+    c.border(b.bottom, drawing.Point.at(left, bottom), drawing.Point.at(right, bottom))
+    c.border(b.left, drawing.Point.at(left, top), drawing.Point.at(left, bottom))
+    c.border(b.right, drawing.Point.at(right, top), drawing.Point.at(right, bottom))
+}
+
+fn room_of(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) { b.space + b.width / 2.0 } else { 0.0 } }
+
+/// Whether a page has text of this paragraph of the body.
+pub fn Pages.shows(p: Pages, content: doc_files.Content, page: u64, id: str) -> bool {
+    if page >= p.sheets.len() { return false }
+    let sheet = p.sheets[page]
+    let out = false
+    p.each_on(content, sheet) { para, _ => if para.id == id { out = true } }
+    out
+}
+
+/// The page that each paragraph starts on, counted from 0, by the names of the paragraphs.
+pub fn Pages.starts(p: Pages, content: doc_files.Content) -> std.BTreeMap<str, u64> {
+    let out: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..p.sheets.len() {
+        let sheet = p.sheets[i]
+        p.each_on(content, sheet) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
+        for n in sheet.notes {
+            let .Some(size) = p.notes.get_view(n.id) else { continue }
+            let .Some(note) = content.footnotes.get(n.id) else { continue }
+            each_in(note.blocks, size.size, 0, n.count) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
+        }
+    }
+    out
+}
+
+/// The paragraphs of the text on a page, and whether they start there.
+fn Pages.each_on(p: Pages, content: doc_files.Content, sheet: Sheet, visit: (doc_files.Para, bool) -> ()) {
+    for item in sheet.items {
+        if item.block == NONE || item.kind == .Object || item.note > p.end_ids.len() { continue }
+        let block = if item.note == 0 { sheet.first + item.block } else { item.block }
+        if item.note == 0 { p.each_of(content.blocks, item, block, visit) } else if content.endnotes.get(p.end_ids[item.note - 1]) is .Some(n) {
+            p.each_of(n.blocks, item, block, visit)
+        }
+    }
+}
+
+fn Pages.each_of(p: Pages, blocks: Vec<doc_files.Block>, item: Item, block: u64, visit: (doc_files.Para, bool) -> ()) {
+    if block >= blocks.len() { return }
+    if blocks[block].para() is .Some(para) { visit(para, item.is_start) } else if blocks[block].table() is .Some(t) {
+        let e = p.entry(BlockAt { note: item.note, block })
+        if item.kind != .Rows || e.table.is_empty() || !e.is_known { return }
+        each_in_rows(t, e.table[0], item.first, item.rows[0], visit)
+    }
+}
+
+fn each_in_rows(t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, visit: (doc_files.Para, bool) -> ()) {
+    if first + part.heights.len() > size.rows.len() || first + part.heights.len() > t.rows.len() { return }
+    let carried = part.carried.clone()
+    for s in size.contents(t, first, part, 0.0, 0.0, mut carried) {
+        each_in(cell_at(t, s.at).blocks, size.rows[s.at.row.to_u64()].cells[s.at.cell.to_u64()].size, s.first, s.end, visit)
+    }
+}
+
+/// The paragraphs of some strips, and whether they start there.
+fn each_in(blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, visit: (doc_files.Para, bool) -> ()) {
+    let i = first
+    let last = std.num.min(end, size.strips.len())
+    while i < last {
+        let s = size.strips[i]
+        let from = i
+        while i < last && size.strips[i].block == s.block { i += 1 }
+        let (block, line) = (s.block.to_u64(), s.line.to_u64())
+        if block >= blocks.len() { return }
+        if blocks[block].para() is .Some(para) { visit(para, line == 0) } else if blocks[block].table() is .Some(t) {
+            for rare in size.rare {
+                if find_place(rare.tables, block) is .Some(at) {
+                    let table = rare.tables[at].1
+                    each_in_rows(t, table, line, table.whole_rows(line, std.num.min(line + i - from, table.rows.len())), visit)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,108 @@
+// Blocks that are in no column of a page: those of cells, notes, headers and text boxes. They are a list of strips, which are
+// lines and rows that stay whole.
+
+namespace doc_layout
+
+/// Tables that are deeper in each other aren't drawn.
+const MAX_TABLES: u64 = 12
+
+/// A line or a row.
+@derive(Copy)
+struct Strip {
+    gap: f64
+    height: f64
+    /// Where it ends when all strips are below each other.
+    end: f64
+    block: u32
+    /// Its number in the paragraph or table.
+    line: u32
+}
+
+/// A footnote that a strip refers to.
+struct StripNote { strip: u64, id: str }
+
+/// What few lists of blocks have.
+struct RareSize {
+    /// The paragraphs that aren't laid out in the usual way, by their places.
+    shapes: Vec<(u64, ParaShape)> = []
+    tables: Vec<(u64, TableSize)> = []
+    notes: Vec<StripNote> = []
+}
+
+struct BlocksSize {
+    strips: Vec<Strip> = []
+    /// With the space after the last paragraph.
+    height: f64 = 0.0
+    /// At most one.
+    rare: Vec<RareSize> = []
+}
+
+fn BlocksSize.make_rare(mut s: BlocksSize) { if s.rare.is_empty() { s.rare.push(RareSize {}) } }
+
+fn BlocksSize.push(mut s: BlocksSize, gap: f64, height: f64, block: u64, line: u64) {
+    s.strips.push(Strip { gap, height, end: s.end_of(s.strips.len()) + gap + height, block: block.to_u32(), line: line.to_u32() })
+}
+
+/// How far down the first strips go.
+fn BlocksSize.end_of(s: BlocksSize, count: u64) -> f64 { if count == 0 { 0.0 } else { s.strips[count - 1].end } }
+
+/// The height of some strips.
+fn BlocksSize.height_of(s: BlocksSize, first: u64, end: u64) -> f64 { if end <= first { 0.0 } else { s.end_of(end) - s.end_of(first) } }
+
+/// The place of an entry for a block in a sorted list, if there's one.
+fn find_place<T>(list: Vec<(u64, T)>, block: u64) -> Option<u64> {
+    let (low, high) = (0u64, list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle].0 == block { return .Some(middle) }
+        if list[middle].0 > block { high = middle } else { low = middle + 1 }
+    }
+    .None
+}
+
+/// Lays out blocks below each other.
+fn measure_blocks(
+    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, context: Context, depth: u64,
+) -> BlocksSize needs { drawing_fonts.FontFiles } {
+    let out = BlocksSize { strips: Vec.with_capacity(blocks.len()) }
+    for i in 0..blocks.len() {
+        let edges = edges_inside(env, blocks, i)
+        if blocks[i].para() is .Some(p) {
+            let size = measure_para(mut fonts, env, p, width, context)
+            told.work += p.text.len() + 50
+            let count = size.lines.len()
+            for line in 0..count {
+                let height = size.lines[line].height
+                if line == 0 { height += edges.top }
+                if line + 1 == count { height += edges.bottom }
+                out.push(if line == 0 { edges.gap } else { 0.0 }, height, i, line)
+            }
+            let ParaSize { shape, notes, .. } = move size
+            if shape.fit != .Usual || !shape.windows.is_empty() {
+                out.make_rare()
+                out.rare[0].shapes.push((i, move shape))
+            }
+            if !notes.is_empty() {
+                out.make_rare()
+                let first = out.strips.len() - count
+                for n in notes { out.rare[0].notes.push(StripNote { strip: first + n.line, id: n.id.clone() }) }
+            }
+            if i + 1 == blocks.len() { out.height = edges.after }
+        } else if blocks[i].table() is .Some(t) {
+            if depth >= MAX_TABLES {
+                told.say("Tables nested more than 12 deep are not drawn.")
+                continue
+            }
+            let size = measure_table(mut fonts, mut told, env, t, width, context, depth + 1)
+            out.make_rare()
+            for row in 0..size.rows.len() {
+                let first = out.strips.len()
+                out.push(if row == 0 { edges.gap } else { 0.0 }, size.rows[row].height, i, row)
+                size.add_notes(row, first, mut out.rare[0].notes)
+            }
+            out.rare[0].tables.push((i, move size))
+        }
+    }
+    out.height += out.end_of(out.strips.len())
+    out
+}

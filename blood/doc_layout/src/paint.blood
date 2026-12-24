@@ -1,0 +1,301 @@
+// Draws text: paragraphs with their borders, and the blocks of cells, notes and headers.
+
+namespace doc_layout
+
+/// One line of a paragraph on a page.
+@derive(Eq, Show)
+pub struct TextLine {
+    /// The name of the paragraph, see [[doc_files.Docx.id_of]].
+    pub block: str
+    /// Its bytes in the text of the paragraph.
+    pub start: u64
+    pub end: u64
+    pub rect: drawing.Rect
+    pub baseline: f64
+    /// The places in the text where a caret can be, with where they are on the page from left to right.
+    pub carets: Vec<Caret>
+    /// Whether it is the last line of the paragraph.
+    pub is_last: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Caret { pub at: u64, pub x: f64 }
+
+@derive(Copy, Eq, Show)
+pub enum BoxKind {
+    /// A picture or a shape. The number counts those in its paragraph.
+    Object(u64)
+    /// A cell: its row, and its place in the row.
+    Cell(u64, u64)
+}
+
+/// A picture or a cell on a page.
+@derive(Eq, Show)
+pub struct PlacedBox { pub block: str, pub kind: BoxKind, pub rect: drawing.Rect }
+
+/// A finished page.
+@derive(Eq, Show)
+pub struct PlacedPage {
+    pub index: u64
+    /// The number of the page as it is printed.
+    pub number: str
+    pub page: drawing.Page
+    pub lines: Vec<TextLine>
+    pub boxes: Vec<PlacedBox>
+}
+
+@derive(Copy, Eq)
+enum Layer { Under, Behind, Main, Front }
+
+/// What a picture is placed by when it isn't in the text.
+@derive(Copy)
+struct Frame {
+    page: drawing.Rect
+    /// The part of the page that is for text.
+    text: drawing.Rect
+}
+
+/// The page that is being drawn.
+struct Painter {
+    /// The steps of the layer that is drawn on, and the layers in their order.
+    ops: Vec<drawing.Op> = []
+    layer: Layer = .Under
+    layers: [Vec<drawing.Op>; 4] = [[], [], [], []]
+    lines: Vec<TextLine> = []
+    boxes: Vec<PlacedBox> = []
+    has_places: bool = false
+    told: Told = Told {}
+    shown: Shelf
+    /// Parts with pictures that have to be read before this can be drawn as it should be.
+    wanted: Vec<str> = []
+    frame: Frame
+    /// How many pictures and text boxes this is in.
+    depth: u64 = 0
+}
+
+fn layer_place(l: Layer) -> u64 {
+    match l {
+        .Under => 0
+        .Behind => 1
+        .Main => 2
+        .Front => 3
+    }
+}
+
+fn Painter.go_to(mut c: Painter, layer: Layer) {
+    if c.layer == layer { return }
+    std.mem.swap(mut c.ops, mut c.layers[layer_place(c.layer)])
+    std.mem.swap(mut c.ops, mut c.layers[layer_place(layer)])
+    c.layer = layer
+}
+
+fn Painter.add(mut c: Painter, op: Option<drawing.Op>) { if op is .Some(o) { c.ops.push(o.clone()) } }
+
+/// Puts what was drawn since `outer` was taken in a group.
+fn Painter.end_group(mut c: Painter, move outer: Vec<drawing.Op>, transform: drawing.Transform, move clip: Option<drawing.Path>) {
+    let ops = std.mem.replace(mut c.ops, move outer)
+    if !ops.is_empty() { c.ops.push(.Group(drawing.GroupOp { transform, clip, ops })) }
+}
+
+fn Painter.border(mut c: Painter, border: Option<doc_files.Border>, from: drawing.Point, to: drawing.Point) {
+    let .Some(b) = border else { return }
+    if !b.is_visible() { return }
+    let stroke = drawing.Stroke { color: b.color, width: b.width }
+    match b.style {
+        .Dotted => stroke.dash = [b.width, b.width]
+        .Dashed => stroke.dash = [b.width * 4.0, b.width * 2.0]
+        .Double => {
+            stroke.width = std.f64.max(b.width * 0.6, 0.35)
+            let gap = std.f64.max(b.width, 0.75)
+            let (dx, dy): (f64, f64) = if from.y == to.y { (0.0, gap) } else { (gap, 0.0) }
+            c.ops.push(drawing.Op.line(drawing.Point.at(from.x + dx, from.y + dy), drawing.Point.at(to.x + dx, to.y + dy), stroke))
+            c.ops.push(drawing.Op.line(drawing.Point.at(from.x - dx, from.y - dy), drawing.Point.at(to.x - dx, to.y - dy), stroke))
+            return
+        }
+        _ => {}
+    }
+    c.ops.push(drawing.Op.line(from, to, stroke))
+}
+
+/// Some lines of a paragraph, and where they go.
+@derive(Copy)
+struct ParaPlace {
+    /// The left edge of the column, and its width.
+    x: f64
+    y: f64
+    width: f64
+    first: u64
+    end: u64
+    is_start: bool
+    is_end: bool
+    top: f64
+    bottom: f64
+    is_joined: bool
+    /// Whether its pictures that aren't in the text are drawn with it.
+    has_anchored: bool
+}
+
+/// A line that is drawn: which one it is in which layout, and the room above it.
+@derive(Copy)
+struct DrawnLine { layout: u64, line: u64, gap: f64 }
+
+fn half_width(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) { b.width / 2.0 } else { 0.0 } }
+
+fn Painter.para(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, shape: ParaShape, at: ParaPlace, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    let r = make_ready(mut fonts, env, p, at.width, context)
+    let layouts: Vec<drawing_text.ParagraphLayout> = []
+    let windows: Vec<Window> = []
+    let lines: Vec<DrawnLine> = []
+    if shape.windows.is_empty() {
+        let whole = r.whole()
+        layouts.push(Ready.layout(mut fonts, r, shape.fit, whole))
+        windows.push(whole)
+        for i in at.first..std.num.min(at.end, layouts[0].lines.len()) { lines.push(DrawnLine { layout: 0, line: i, gap: 0.0 }) }
+    } else {
+        let (first, end) = (at.first + shape.skipped, at.end + shape.skipped)
+        for k in shape.window_of(first)..shape.windows.len() {
+            let w = shape.windows[k]
+            // What is there was another text when the page is one from before.
+            if w.line >= end || w.end > r.shown.text.len() || !r.shown.text.is_char_boundary(w.start) || !r.shown.text.is_char_boundary(w.end) { break }
+            let layout = Ready.layout(mut fonts, r, shape.fit, w)
+            let last = w.line + layout.lines.len()
+            if k + 1 < shape.windows.len() { last = std.num.min(last, shape.windows[k + 1].line) }
+            for i in std.num.max(first, w.line)..std.num.min(end, last) {
+                lines.push(DrawnLine { layout: layouts.len(), line: i - w.line, gap: if i == w.line { w.gap } else { 0.0 } })
+            }
+            windows.push(w)
+            layouts.push(move layout)
+        }
+    }
+    let height = at.top + at.bottom
+    for l in lines { height += l.gap + layouts[l.layout].lines[l.line].height }
+    if at.has_anchored { c.anchored(mut fonts, env, p, at, true, context) }
+    c.para_box(p.props, at, height)
+    let y = at.y + at.top
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let line = layouts[l.layout].lines[l.line]
+        let w = windows[l.layout]
+        y += l.gap
+        // The text is at the top of its line, with the additional room below.
+        let top = y - lead_of(line, r.options.line_height)
+        let x = at.x + w.x
+        if i == 0 && at.is_start && w.start == 0 {
+            if r.label is .Some(label) {
+                if !label.layout.lines.is_empty() {
+                    let own = label.layout.lines[0]
+                    label.layout.draw(drawing.Point.at(x + label.x, top + line.baseline - line.top - (own.baseline - own.top)), mut c.ops)
+                }
+            }
+        }
+        layouts[l.layout].draw_lines(l.line, l.line + 1, drawing.Point.at(x, top), mut c.ops)
+        for o in line.objects {
+            if o.object.id >= p.pieces.len() { continue }
+            c.object(mut fonts, env, p, o.object.id, drawing.Rect { x: x + o.rect.x, y: top + o.rect.y - line.top, w: o.rect.w, h: o.rect.h }, context)
+        }
+        if c.has_places { c.place_line(p, r.shown, line, w.start, x, y, top, at.is_end && i + 1 == lines.len()) }
+        y += line.height
+    }
+    if at.has_anchored { c.anchored(mut fonts, env, p, at, false, context) }
+}
+
+/// Draws the color and the borders of a paragraph.
+fn Painter.para_box(mut c: Painter, props: doc_files.ParaProps, at: ParaPlace, height: f64) {
+    let indents = indents_of(props)
+    let left = at.x + indents.left + std.f64.min(indents.first, 0.0) - border_room(props.left_border)
+    let right = at.x + at.width - indents.right + border_room(props.right_border)
+    if color_in(props.fill) is .Some(color) { c.add(drawing.Op.fill_rect(drawing.Rect { x: left, y: at.y, w: std.f64.max(right - left, 0.0), h: height }, color)) }
+    if at.is_start && at.top > 0.0 {
+        let edge = if at.is_joined { props.between } else { props.top }
+        let y = at.y + half_width(edge)
+        c.border(edge, drawing.Point.at(left, y), drawing.Point.at(right, y))
+    }
+    if at.is_end && at.bottom > 0.0 {
+        let y = at.y + height - half_width(props.bottom)
+        c.border(props.bottom, drawing.Point.at(left, y), drawing.Point.at(right, y))
+    }
+    let x = left + half_width(props.left_border)
+    c.border(props.left_border, drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
+    x = right - half_width(props.right_border)
+    c.border(props.right_border, drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
+}
+
+/// Notes where the characters of a line are. `offset` is where the text of its layout begins, `y` is the top of the line,
+/// and `top` that of its text.
+fn Painter.place_line(
+    mut c: Painter, p: doc_files.Para, shown: Shown, line: drawing_text.Line, offset: u64, x: f64, y: f64, top: f64, is_last: bool,
+) {
+    let carets: Vec<Caret> = Vec.with_capacity(line.clusters.len() + 1)
+    for cluster in line.clusters {
+        let (start, end) = if cluster.right_to_left { (cluster.x + cluster.width, cluster.x) } else { (cluster.x, cluster.x + cluster.width) }
+        // A ligature is one cluster with several characters.
+        let (from, to) = (shown.source(offset + cluster.start), shown.source(offset + cluster.end))
+        let count: u64 = 0
+        for at in from..to { if p.text.is_char_boundary(at) { count += 1 } }
+        let i: u64 = 0
+        for at in from..to {
+            if !p.text.is_char_boundary(at) { continue }
+            add_caret(mut carets, at, x + start + (end - start) * i.to_f64() / count.to_f64())
+            i += 1
+        }
+        add_caret(mut carets, to, x + end)
+    }
+    let (start, end) = (shown.source(offset + line.start), shown.source(offset + line.end))
+    if carets.is_empty() { carets.push(Caret { at: start, x: x + line.x }) }
+    c.lines.push(TextLine {
+        block: p.id.clone(), start, end, rect: drawing.Rect { x: x + line.x, y, w: line.width, h: line.height }, baseline: top + line.baseline - line.top,
+        carets, is_last,
+    })
+}
+
+fn add_caret(mut carets: Vec<Caret>, at: u64, x: f64) {
+    let last = carets.len()
+    // A label or text that is gone has no characters. The caret goes after it.
+    if last > 0 && carets[last - 1].at == at { carets[last - 1].x = x } else { carets.push(Caret { at, x }) }
+}
+
+/// Draws strips of blocks that are in no column of a page.
+fn Painter.blocks(
+    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, x: f64, top: f64,
+    width: f64, context: Context,
+) needs { drawing_fonts.FontFiles } {
+    let y = top
+    let i = first
+    let last = std.num.min(end, size.strips.len())
+    while i < last {
+        let s = size.strips[i]
+        let block = s.block.to_u64()
+        let from = i
+        let height: f64 = 0.0
+        while i < last && size.strips[i].block == s.block {
+            height += size.strips[i].height
+            i += 1
+        }
+        y += s.gap
+        if block >= blocks.len() { return }
+        let line = s.line.to_u64()
+        if blocks[block].para() is .Some(p) {
+            let edges = edges_inside(env, blocks, block)
+            let is_end = i == size.strips.len() || size.strips[i].block != s.block
+            let place = ParaPlace {
+                x, y, width, first: line, end: line + i - from, is_start: line == 0, is_end, top: if line == 0 { edges.top } else { 0.0 },
+                bottom: if is_end { edges.bottom } else { 0.0 }, is_joined: edges.is_joined, has_anchored: line == 0 && has_anchored(p),
+            }
+            let shape: Option<u64> = .None
+            for rare in size.rare { shape = find_place(rare.shapes, block) }
+            if shape is .Some(at) { c.para(mut fonts, env, p, size.rare[0].shapes[at].1, place, context) } else {
+                c.para(mut fonts, env, p, ParaShape {}, place, context)
+            }
+        } else if blocks[block].table() is .Some(t) {
+            for rare in size.rare {
+                if find_place(rare.tables, block) is .Some(at) {
+                    let table = rare.tables[at].1
+                    c.rows(mut fonts, env, t, table, line, table.whole_rows(line, std.num.min(line + i - from, table.rows.len())), x + table.x, y, context)
+                }
+            }
+        }
+        y += height
+    }
+}

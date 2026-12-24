@@ -1,0 +1,173 @@
+/// Pages while the rest of a document is laid out, and what they answer.
+namespace doc_layout
+
+/// An open document with its pages.
+struct Opened { d: doc_files.Docx, r: doc_files.Reading, fonts: drawing_text.TextFonts, pages: Pages }
+
+fn opened(body: str) -> Opened needs { drawing_fonts.FontFiles } fails { doc_files.Error, office_files.Error } {
+    let o = Opened { d: doc_files.Docx.open(document_with(body, [])?)?, r: doc_files.Reading.new(), fonts: fonts(), pages: Pages.new() }
+    o.r.update(mut o.d)
+    o.pages.update(mut o.fonts, mut o.d, o.r.content, WITH_PLACES)
+    o
+}
+
+fn Opened.go_on(mut o: Opened, work: u64) -> bool needs { drawing_fonts.FontFiles } { o.pages.go_on(mut o.fonts, o.d, o.r.content, work) }
+
+fn Opened.finish(mut o: Opened) needs { drawing_fonts.FontFiles } { o.pages.finish(mut o.fonts, o.d, o.r.content) }
+
+/// Puts a paragraph before the one with this number.
+fn Opened.insert(mut o: Opened, block: u64, text: str) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let (body, main) = (o.d.body(), o.d.main)
+    let new = o.d.package.trees[main].fragment(para(text))?
+    let before = o.d.package.trees[main].elements(body)[block]
+    o.d.package.trees[main].insert_before(before, new)
+    o.d.name_new_paragraphs(main)
+    o.r.update(mut o.d)
+    o.pages.update(mut o.fonts, mut o.d, o.r.content, WITH_PLACES)
+}
+
+/// What is different from pages that are laid out from the start.
+fn Opened.difference(mut o: Opened) -> str needs { drawing_fonts.FontFiles } {
+    other_than_new(mut o.pages, mut o.fonts, mut o.d, o.r.content, WITH_PLACES)
+}
+
+fn numbered(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(para("Paragraph $i of a document with many, each of about one line.")) }
+    out
+}
+
+test "every step gets further, however short" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Text beside a shape is laid out again in every step.
+        let beside = "<w:p>${floating(200, 500, 0, 0, "wrapSquare")}${run(times(400, "words "))}</w:p>"
+        let o = opened("$beside${table_of(times(30, row_of(cell_of(para("in a cell")))))}$beside${numbered(60)}")?
+        let steps: u64 = 1
+        while !o.go_on(1) {
+            steps += 1
+            assert steps < 200
+        }
+        assert steps > 30
+        assert o.difference() == ""
+    }
+}
+
+test "pages of a long document arrive later" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let o = opened(numbered(1200))?
+        assert !o.go_on(40_000)
+        let (done, some) = (o.pages.done(), o.pages.len())
+        assert done >= 3 && done <= some && some < 12
+        let content = o.d.content()
+        let all = Pages.all(mut o.fonts, mut o.d, content, WITH_PLACES)
+        for i in 0..done {
+            let .Some(a) = o.pages.page(mut o.fonts, o.d, o.r.content, i) else { continue }
+            let .Some(b) = all.page(mut o.fonts, o.d, content, i) else { continue }
+            assert a.page == b.page
+            assert a.lines == b.lines
+        }
+        o.finish()
+        assert o.pages.is_complete() && o.pages.done() == all.len()
+        assert o.difference() == ""
+    }
+}
+
+test "an edit keeps later pages until new ones are there" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let o = opened(numbered(1200))?
+        o.finish()
+        let count = o.pages.len()
+        assert count > 25
+        for at in [0u64, 3, 30, 600] {
+            // Before the edit is laid out, in the middle of that, and when the next edit comes.
+            o.insert(at, "More")?
+            for _ in 0..3 {
+                assert o.pages.len() + 1 >= count && o.pages.len() <= count + 1
+                assert o.pages.page(mut o.fonts, o.d, o.r.content, count - 2).is_some()
+                let _ = o.go_on(600)
+            }
+        }
+        o.finish()
+        assert o.difference() == ""
+        // One more line moves only what is up to the next page that begins as before.
+        let work = o.pages.told.work
+        o.insert(600, "More")?
+        o.finish()
+        assert o.pages.told.work - work < 10_000
+    }
+}
+
+test "where things are" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let o = opened("${para("First")}${para(times(3000, "words "))}${para("Last")}${section("<w:pgNumType w:fmt=\"upperRoman\" w:start=\"4\"/>")}")?
+        o.finish()
+        let content = o.r.content
+        let count = o.pages.len()
+        assert count >= 4 && !o.pages.is_empty()
+        assert o.pages.span(0) == .Some((0, 0))
+        assert o.pages.span(1) == .Some((0, count - 1))
+        assert o.pages.span(2) == .Some((count - 1, count - 1))
+        assert o.pages.span(3).is_none()
+        let id = "${content.blocks[1].id()}"
+        let last = "${content.blocks[2].id()}"
+        for i in 0..count { assert o.pages.shows(content, i, id) }
+        assert !o.pages.shows(content, 0, last) && !o.pages.shows(content, count, id)
+        let starts = o.pages.starts(content)
+        assert starts.get_cloned(id) == .Some(0) && starts.get_cloned(last) == .Some(count - 1)
+        assert o.pages.number(0) == .Some("IV") && o.pages.number(count).is_none()
+        let (width, height) = o.pages.size(1)
+        assert o.pages.widest() == width && o.pages.above(2) == height * 2.0 && o.pages.above(0) == 0.0
+        assert o.pages.size(count).0 == 0.0
+    }
+}
+
+test "drawn pages are kept, but not all" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let o = opened(times(70, para_with("<w:pageBreakBefore/>", "page")))?
+        o.finish()
+        assert o.pages.len() >= 70
+        for i in 0..o.pages.len() {
+            assert o.pages.page(mut o.fonts, o.d, o.r.content, i).is_some()
+            assert o.pages.painted.len() <= MAX_PAINTED
+        }
+        assert o.pages.painted.len() == MAX_PAINTED
+        assert o.pages.page(mut o.fonts, o.d, o.r.content, 1000).is_none()
+    }
+}
+
+test "what can't be drawn is known after a look at all pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let odd = floating(200, 500, 0, 0, "wrapSquare").replace("prst=\"rect\"", "prst=\"cloud\"")
+        let o = opened("${numbered(100)}<w:p>$odd</w:p>${numbered(100)}<w:p>$odd</w:p>")?
+        o.finish()
+        assert o.pages.notes().is_empty()
+        let steps: u64 = 1
+        while !o.pages.check(mut o.fonts, o.d, o.r.content, 1) { steps += 1 }
+        assert steps == 2
+        assert o.pages.notes() == ["A shape of type \"cloud\" is drawn as a rectangle."]
+    }
+}
+
+fn picture_of(id: str) -> str {
+    let blip = "<pic:pic><pic:blipFill><a:blip r:embed=\"$id\"/></pic:blipFill></pic:pic>"
+    "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"508000\" cy=\"254000\"/><a:graphic><a:graphicData>$blip</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+}
+
+test "pictures made of shapes, and broken ones" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/></svg>"
+    let relations = ""
+    for name in ["good.svg", "bad.png"] { relations.push("<Relationship Id=\"$name\" Type=\"$RELS/image\" Target=\"$name\"/>") }
+    let file = office_files.build_package([
+        ("word/good.svg", svg), ("word/bad.png", "nothing"),
+        ("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"),
+        ("word/document.xml", "<w:document $NAMESPACES><w:body>${picture_of("good.svg")}${picture_of("good.svg")}${picture_of("bad.png")}</w:body></w:document>"),
+    ])?
+    let placed = lay(file)?
+    let ids: Vec<drawing.PictureId> = []
+    for op in placed.pages[0].page.ops { if op is .Picture(p) { ids.push(p.picture) } }
+    // It is read once.
+    assert ids.len() == 2 && ids[0] == ids[1]
+    let .Some(stored) = placed.pictures.get_view(ids[0]) else { return }
+    assert stored.picture.rgba[0] == 255 && stored.picture.rgba[1] == 0 && stored.picture.rgba[3] == 255
+    assert placed.notes == ["A picture in PNG format could not be drawn; a gray box stands in for it."]
+}

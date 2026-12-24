@@ -1,0 +1,201 @@
+/// Rust wrote the documents and what is on their pages, see `crates/cowork-office/src/blood_interop/doc_layout.rs`.
+namespace doc_layout
+
+const INTEROP: str = "interop/doc_layout/"
+
+/// Rust has numbers of 32 bits, and rounded these to hundredths.
+const SLACK: f64 = 0.035
+
+/// Writes pages as lines of text, like Rust does.
+struct Dump { out: str, blocks: std.BTreeMap<str, u64> }
+
+/// Hundredths, as Rust writes them.
+fn hundredths(value: f64) -> str {
+    let all = std.f64.round(value.abs() * 100.0).to_u64()
+    let sign = if value < 0.0 && all > 0 { "-" } else { "" }
+    let rest = all % 100
+    "$sign${all / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+fn numbers(all: [f64]) -> str {
+    let out: Vec<str> = []
+    for i in 0..all.len { out.push(hundredths(all[i])) }
+    std.text.join(out, " ")
+}
+
+fn hex_digit(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    digits[v.to_u64()..v.to_u64() + 1].clone()
+}
+
+fn hex(c: drawing.Color) -> str {
+    let out = ""
+    for v in [c.r, c.g, c.b, c.a] { out.push("${hex_digit(v / 16)}${hex_digit(v % 16)}") }
+    out
+}
+
+fn rect_text(r: drawing.Rect) -> str { numbers([r.x, r.y, r.w, r.h]) }
+
+fn bounds(path: drawing.Path) -> str {
+    let (left, top, right, bottom) = (std.f64.INFINITY, std.f64.INFINITY, 0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+    for s in path.segments {
+        let points: Vec<drawing.Point> = match s {
+            .Move(a) => [a]
+            .Line(a) => [a]
+            .Quad(a, b) => [a, b]
+            .Cubic(a, b, c) => [a, b, c]
+            .Close => []
+        }
+        for p in points {
+            left = std.f64.min(left, p.x)
+            top = std.f64.min(top, p.y)
+            right = std.f64.max(right, p.x)
+            bottom = std.f64.max(bottom, p.y)
+        }
+    }
+    numbers([left, top, right, bottom])
+}
+
+struct Glyphs { look: str, y: f64, first: f64, last: f64, count: u64, ids: u64 }
+
+@overflow(wrap)
+fn with_id(h: u64, id: u32) -> u64 { (h ^ id.to_u64()) * 1099511628211 }
+
+fn Dump.glyphs(mut d: Dump, open: Option<Glyphs>) {
+    if open is .Some(g) { d.out.push("g ${g.look} ${numbers([g.y, g.first, g.last])} ${g.count} ${g.ids}\n") }
+}
+
+fn Dump.ops(mut d: Dump, ops: Vec<drawing.Op>, book: drawing_fonts.FontBook, pictures: drawing.Pictures) {
+    let open: Option<Glyphs> = .None
+    for op in ops {
+        if op is .Glyphs(run) {
+            // The words in gray boxes are in a font of the computer in Rust.
+            if run.size == 9.0 && run.color == drawing.Color.rgb(110, 110, 110) {
+                d.glyphs(open)
+                open = .None
+                d.out.push("label\n")
+                continue
+            }
+            let look = "${book.get(run.face).family.replace(" ", "_")} ${hex(run.color)} ${hundredths(run.size)}"
+            for g in run.glyphs {
+                let (x, y) = (run.x + g.x, run.y + g.y)
+                if open is .Some(o) {
+                    if o.look == look && (o.y - y).abs() < 0.01 {
+                        open = .Some(Glyphs { look: look.clone(), y: o.y, first: o.first, last: x, count: o.count + 1, ids: with_id(o.ids, g.id) })
+                        continue
+                    }
+                }
+                d.glyphs(open)
+                open = .Some(Glyphs { look: look.clone(), y, first: x, last: x, count: 1, ids: with_id(14695981039346656037, g.id) })
+            }
+            continue
+        }
+        d.glyphs(open)
+        open = .None
+        match op {
+            .Path(p) => {
+                let fill = if p.fill is .Some(f) { if f is .Solid(c) { hex(c) } else { "other" } } else { "none" }
+                d.out.push("path ${bounds(p.path)} fill $fill")
+                if p.stroke is .Some(s) { d.out.push(" stroke ${hex(s.color)} ${hundredths(s.width)} dash ${numbers(s.dash)}") }
+                d.out.push("\n")
+            }
+            .Picture(p) => {
+                let size = if pictures.get_view(p.picture) is .Some(s) { "${s.picture.width} ${s.picture.height}" } else { "none" }
+                let crop = if p.crop is .Some(c) { rect_text(c) } else { "whole" }
+                d.out.push("picture $size ${rect_text(p.rect)} $crop ${hundredths(p.opacity)}\n")
+            }
+            .Group(g) => {
+                let t = g.transform
+                let clip = if g.clip is .Some(c) { bounds(c) } else { "none" }
+                d.out.push("group ${numbers([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty])} clip $clip ${hundredths(g.opacity)}\n")
+                d.ops(g.ops, book, pictures)
+                d.out.push("end\n")
+            }
+            .Link(l) => d.out.push("link ${rect_text(l.rect)} ${l.url}\n")
+            _ => d.out.push("other\n")
+        }
+    }
+    d.glyphs(open)
+}
+
+fn Dump.block(mut d: Dump, id: str) -> u64 {
+    if d.blocks.get_cloned(id) is .Some(known) { return known }
+    let next = d.blocks.len()
+    d.blocks.insert(id.clone(), next)
+    next
+}
+
+fn Dump.page(mut d: Dump, p: PlacedPage, book: drawing_fonts.FontBook, pictures: drawing.Pictures, is_every: bool) {
+    d.out.push("page ${p.index} ${p.number} ${numbers([p.page.width, p.page.height])}\n")
+    d.ops(p.page.ops, book, pictures)
+    for l in p.lines {
+        d.out.push("line ${d.block(l.block)} ${l.start} ${l.end} ${rect_text(l.rect)} ${hundredths(l.baseline)} ${if l.is_last { "1" } else { "0" }}")
+        for i in 0..l.carets.len() { if is_every || i == 0 || i + 1 == l.carets.len() { d.out.push(" ${l.carets[i].at} ${hundredths(l.carets[i].x)}") } }
+        d.out.push("\n")
+    }
+    for b in p.boxes {
+        let kind = match b.kind {
+            .Object(i) => "object $i"
+            .Cell(r, c) => "cell $r $c"
+        }
+        d.out.push("box ${d.block(b.block)} $kind ${rect_text(b.rect)}\n")
+    }
+}
+
+fn dump(file: Vec<u8>, options: Options, is_every: bool) -> str fails { doc_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(file.clone())?
+        let made = fonts()
+        let content = docx.content()
+        let pages = Pages.all(mut made, mut docx, content, options)
+        let placed = pages.paint(mut made, docx, content, drawing.PageSelection {})
+        let d = Dump { out: "total ${placed.total}\n", blocks: std.BTreeMap.new() }
+        for note in placed.notes { d.out.push("note $note\n") }
+        d.out.push("starts")
+        let starts = pages.starts(content)
+        for b in content.blocks { d.out.push(if starts.get_cloned(b.id()) is .Some(page) { " $page" } else { " -" }) }
+        d.out.push("\n")
+        for page in placed.pages { d.page(page, made.book, placed.pictures, is_every) }
+        d.out
+    }
+}
+
+/// Whether two words are the same, or numbers that are about the same.
+fn is_near(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !a.contains(".") || !b.contains(".") { return false }
+    let x = std.num.parse_f64(a) catch { std.Malformed { .. } => return false }
+    let y = std.num.parse_f64(b) catch { std.Malformed { .. } => return false }
+    (x - y).abs() <= SLACK
+}
+
+/// The first lines that are different. Empty when none are.
+fn text_difference(made: str, wanted: str) -> str {
+    let (a, b) = (made.lines(), wanted.lines())
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i >= a.len() || i >= b.len() { return "${a.len()} for ${b.len()} lines" }
+        if a[i] == b[i] { continue }
+        let (x, y) = (a[i].split(" "), b[i].split(" "))
+        let is_same = x.len() == y.len()
+        for k in 0..x.len() { if is_same { is_same = is_near(x[k], y[k]) } }
+        if !is_same { return "line ${i + 1}\n  made: ${a[i]}\n  rust: ${b[i]}\n" }
+    }
+    ""
+}
+
+/// Compares one document.
+fn compare(name: str, options: Options, suffix: str) -> str
+    needs { std.sys.Fs } fails { doc_files.Error, std.sys.IoError, std.Malformed } {
+    let made = dump(office_fixtures.bytes("$INTEROP$name.docx")?, options, name == "paragraphs" || name == "tabs-and-lists")?
+    let other = text_difference(made, office_fixtures.text("$INTEROP$name$suffix.txt")?)
+    if other == "" { "" } else { "$name$suffix, $other" }
+}
+
+test "pages are as in Rust" {
+    provide { std.sys.Host } {
+        let wrong = ""
+        for name in office_fixtures.text("${INTEROP}names.txt")?.lines() { wrong.push(compare(name, WITH_PLACES, "")?) }
+        for name in ["changes", "read-text"] { wrong.push(compare(name, Options { places: true, show_changes: true }, ".shown")?) }
+        assert wrong == ""
+    }
+}

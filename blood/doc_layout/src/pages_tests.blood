@@ -1,0 +1,169 @@
+/// The tests of the pages in Rust.
+namespace doc_layout
+
+const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\""
+
+const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A document with this body, and with these parts that belong to it: the kind, and what is in its root.
+fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let relations = ""
+    let parts: Vec<(str, str)> = []
+    for i in 0..others.len {
+        let (kind, inner) = others[i]
+        let mark = match kind { "header" => "hdr", "footer" => "ftr", _ => kind }
+        relations.push("<Relationship Id=\"r$kind\" Type=\"$RELS/$kind\" Target=\"$kind.xml\"/>")
+        parts.push(("word/$kind.xml", "<w:$mark $NAMESPACES>$inner</w:$mark>"))
+    }
+    parts.push(("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"))
+    parts.push(("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+fn run(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+fn para(text: str) -> str { "<w:p>${run(text)}</w:p>" }
+
+/// A paragraph with these properties.
+fn para_with(props: str, text: str) -> str { "<w:p><w:pPr>$props</w:pPr>${run(text)}</w:p>" }
+
+fn times(count: u64, text: str) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+fn cell_of(inner: str) -> str { "<w:tc>$inner</w:tc>" }
+
+fn row_of(cells: str) -> str { "<w:tr>$cells</w:tr>" }
+
+fn table_of(rows: str) -> str { "<w:tbl>$rows</w:tbl>" }
+
+fn fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+const WITH_PLACES: Options = Options { places: true }
+
+fn lay(file: Vec<u8>) -> Placed fails { doc_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(file.clone())?
+        let made = fonts()
+        lay_out(mut made, mut docx, drawing.PageSelection {}, WITH_PLACES)
+    }
+}
+
+fn lay_body(body: str) -> Placed fails { doc_files.Error, office_files.Error } { lay(document_with(body, [])?)? }
+
+/// The page that each block starts on.
+fn block_pages(file: Vec<u8>) -> Vec<u64> fails { doc_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(file.clone())?
+        let content = docx.content()
+        let made = fonts()
+        let starts = Pages.all(mut made, mut docx, content, Options {}).starts(content)
+        let out: Vec<u64> = []
+        for b in content.blocks { out.push(starts.get_cloned(b.id()) ?? 999_999) }
+        out
+    }
+}
+
+/// The text of the steps of a page, with a space between lines.
+fn text_on(ops: Vec<drawing.Op>) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(g) => {
+                out.push(g.text)
+                out.push(" ")
+            }
+            .Group(g) => out.push(text_on(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "a heading stays with the text after it" {
+    // What leaves room for one more line or so at the bottom of the page.
+    for filler in 24..80 {
+        let body = "${times(filler, para("x"))}${para_with("<w:keepNext/>", "Head")}${para("first")}${para_with("<w:keepNext/>", "Other")}"
+        let pages = block_pages(document_with(body, [])?)?
+        assert pages[filler] == pages[filler + 1]
+    }
+}
+
+test "no paragraph leaves one line alone" {
+    for filler in 20..80 {
+        let placed = lay_body("${times(filler, para("x"))}${para(times(80, "word "))}")?
+        let last = placed.pages[placed.pages.len() - 1]
+        let block = last.lines[last.lines.len() - 1].block.clone()
+        for page in placed.pages {
+            let count: u64 = 0
+            for l in page.lines { if l.block == block { count += 1 } }
+            assert count != 1
+        }
+    }
+}
+
+test "short text in columns starts in the first one" {
+    let one = "<w:sectPr><w:type w:val=\"continuous\"/></w:sectPr>"
+    let two = "<w:sectPr><w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>"
+    // Text after the columns makes them come out even. At the top of a page they always start right.
+    let placed = lay_body("${para_with(one, "Before")}${para("Left")}${para_with(two, "Right")}${para_with(one, "After")}")?
+    let (left, right) = (placed.pages[0].lines[1].rect, placed.pages[0].lines[2].rect)
+    assert left.x < 100.0
+    assert right.x > left.x + 100.0
+    assert (right.y - left.y).abs() < 1.0
+}
+
+test "table headings repeat on every page" {
+    let rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("Name"))}${cell_of(para("Number"))}</w:tr>"
+    for i in 0..190 { rows.push(row_of("${cell_of(para("row $i"))}${cell_of(para("$i"))}")) }
+    let placed = lay_body(table_of(rows))?
+    assert placed.total >= 3
+    let all = ""
+    for page in placed.pages {
+        let text = text_on(page.page.ops)
+        assert text.contains("Number")
+        all.push(text)
+    }
+    for i in 0..190 { assert all.contains("row $i ") }
+}
+
+test "every character has a place" {
+    let link = "<w:hyperlink w:anchor=\"a\">${run("link")}</w:hyperlink>"
+    let text = "with a "
+    let more = ", and enough words to wrap onto a second line of the page, or even one more than that, with “ö” and 日本 and ffi in them."
+    let file = document_with("<w:p>${run("Some ")}<w:r><w:rPr><w:i/></w:rPr><w:t>mixed</w:t></w:r>${run(text)}$link${run(more)}</w:p>${para("item")}<w:p/>", [])?
+    let placed = lay(file)?
+    let blocks = doc_files.Docx.open(file.clone())?.body_blocks()
+    for b in blocks {
+        let .Some(p) = b.para() else { continue }
+        let at: Vec<u64> = []
+        for line in placed.pages[0].lines {
+            if line.block != p.id { continue }
+            for i in 0..line.carets.len() {
+                let c = line.carets[i]
+                if i > 0 { assert line.carets[i - 1].at < c.at && line.carets[i - 1].x <= c.x }
+                if at.is_empty() || at[at.len() - 1] != c.at { at.push(c.at) }
+            }
+        }
+        let wanted: Vec<u64> = []
+        for i in 0..=p.text.len() { if p.text.is_char_boundary(i) { wanted.push(i) } }
+        assert at == wanted
+    }
+}
+
+test "the smallest documents open" {
+    for declared in [" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"", ""] {
+        let xml = "<w:document$declared><w:body><w:p><w:r><w:t>Only text</w:t></w:r></w:p></w:body></w:document>"
+        let placed = lay(office_files.build_package([("word/document.xml", xml)])?)?
+        assert placed.total == 1
+        assert text_on(placed.pages[0].page.ops) == "Only text "
+    }
+}
+
+test "a cell inside a cell inside a cell ends somewhere" {
+    let body = "<w:p/>"
+    for _ in 0..80 { body = table_of(row_of(cell_of("$body<w:p/>"))) }
+    let _ = lay_body(body)?
+}

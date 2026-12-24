@@ -1,4 +1,26 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_layout`, so that they are compiled.
-fn check_doc_layout() {}
+fn check_doc_layout() {
+    lay_out_a_document() catch {
+        office_files.Error { .. } => return
+        doc_files.Error { .. } => return
+    }
+}
+
+priv fn lay_out_a_document() fails { office_files.Error, doc_files.Error } {
+    let parts: Vec<(str, str)> = [("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p/></w:body></w:document>")]
+    let docx = doc_files.Docx.open(office_files.build_package(parts)?)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let reading = doc_files.Reading.new()
+        let pages = doc_layout.Pages.new()
+        reading.update(mut docx)
+        pages.update(mut fonts, mut docx, reading.content, doc_layout.Options { places: true })
+        while !pages.go_on(mut fonts, docx, reading.content, 1000) {}
+        let _ = pages.page(mut fonts, docx, reading.content, 0).is_some()
+        let _ = pages.check(mut fonts, docx, reading.content, 1)
+        let _ = (pages.notes(), pages.starts(reading.content))
+        let _ = doc_layout.lay_out(mut fonts, mut docx, drawing.PageSelection.all(), doc_layout.Options {}).into_laid_out()
+    }
+}

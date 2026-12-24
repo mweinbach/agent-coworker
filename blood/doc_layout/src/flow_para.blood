@@ -1,0 +1,264 @@
+// Puts the lines of a paragraph on pages, with the rules on what stays together.
+
+namespace doc_layout
+
+/// The lines of a paragraph that are left while it is put on pages.
+struct LinesLeft {
+    /// Lines that were laid out for this page only, beside pictures or in a column of another width. At most one, and then
+    /// these are all lines that are left.
+    own: Vec<ParaSize>
+    /// The next one.
+    next: u64
+    /// Whether it is the first line of the paragraph.
+    is_start: bool
+    width: f64
+}
+
+fn Pages.line(p: Pages, b: BlockAt, l: LinesLeft, at: u64) -> LineSize { if l.own.is_empty() { p.para_at(b).lines[at] } else { l.own[0].lines[at] } }
+
+fn Pages.count_lines(p: Pages, b: BlockAt, l: LinesLeft) -> u64 { if l.own.is_empty() { p.para_at(b).lines.len() } else { l.own[0].lines.len() } }
+
+/// Whether there are more lines than were laid out.
+fn LinesLeft.is_cut(l: LinesLeft) -> bool { if l.own.is_empty() { false } else { l.own[0].rest.is_some() } }
+
+fn Pages.gap_above(p: Pages, b: BlockAt, l: LinesLeft, at: u64) -> f64 {
+    if l.own.is_empty() { p.para_at(b).shape.gap_at(at) } else { l.own[0].shape.gap_at(at) }
+}
+
+/// The height of all lines that are left, or something over `most`.
+fn Pages.height_left(p: Pages, b: BlockAt, l: LinesLeft, most: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in l.next..p.count_lines(b, l) {
+        sum += p.line(b, l, i).height + p.gap_above(b, l, i)
+        if sum > most { return sum }
+    }
+    if l.is_cut() { std.f64.max(sum, most + 1.0) } else { sum }
+}
+
+/// The paragraph that was laid out before.
+fn Pages.para_above(p: Pages, s: Source, at: Cursor) -> Option<view doc_files.Para> from { s } {
+    let .Some(a) = at.above else { return .None }
+    p.blocks(s, a.note)[a.block].para()
+}
+
+fn Pages.edges_at(p: Pages, s: Source, at: Cursor, b: BlockAt, end: u64) -> Edges {
+    let blocks = p.blocks(s, b.note)
+    let last = p.para_above(s, at)
+    let before: f64 = 0.0
+    if blocks[b.block].para() is .Some(para) { before = space_of(para.props.before, para.props.before_auto) }
+    let out = edges_after(p.env(s), blocks[0..end], b.block, last, at.after, before)
+    if at.is_fresh && at.is_overflow { out.gap = 0.0 }
+    if blocks[b.block].para() is .Some(para) { out.join(para.props) }
+    out
+}
+
+fn has_anchored(para: doc_files.Para) -> bool {
+    for o in para.objects { if o.anchor.is_some() { return true } }
+    false
+}
+
+fn Pages.flow_para(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, end: u64, para: doc_files.Para,
+) needs { drawing_fonts.FontFiles } fails { Halt } {
+    if para.props.page_break_before == .Some(true) && !(at.is_fresh && at.column == 0) { p.break_page(mut fonts, s, mut at)? }
+    let left = LinesLeft { own: [], next: 0, is_start: true, width: p.column_width(at) }
+    p.ensure(mut fonts, s, b, left.width)?
+    let edges = p.edges_at(s, at, b, end)
+    if !at.is_fresh {
+        let need = edges.gap + p.kept_height(mut fonts, s, b, end, para, edges, left.width)?
+        if need > p.limit(at) - at.y + 0.01 && need <= at.bottom - at.top {
+            p.advance(mut fonts, s, mut at)?
+            edges = p.edges_at(s, at, b, end)
+        }
+    }
+    let is_placed = !has_anchored(para)
+    let gap = edges.gap
+    loop {
+        if left.is_start && left.width != p.column_width(at) {
+            left = LinesLeft { own: [], next: 0, is_start: true, width: p.column_width(at) }
+            p.ensure(mut fonts, s, b, left.width)?
+        }
+        if !is_placed && (at.is_fresh || at.y + gap + edges.top + p.line(b, left, left.next).height <= p.limit(at) + 0.01) {
+            is_placed = true
+            p.place_anchored(at, b, para, at.y + gap)
+        }
+        if left.is_start || at.is_fresh { p.fit_beside(mut fonts, s, at, b, para, at.y + gap + (if left.is_start { edges.top } else { 0.0 }), mut left)? }
+        let count = p.fitting_lines(mut fonts, s, at, b, left, para.props, edges, gap)
+        if count == 0 {
+            p.advance(mut fonts, s, mut at)?
+            if at.is_overflow { gap = 0.0 }
+            continue
+        }
+        at.y += gap
+        gap = 0.0
+        let ids = p.place_lines(mut at, b, left, edges, count)
+        p.place_notes(mut fonts, s, at, ids)
+        left.next += count
+        left.is_start = false
+        let ended = p.line(b, left, left.next - 1).breaks
+        let is_done = left.next >= p.count_lines(b, left) && !left.is_cut()
+        match ended {
+            .Column => {
+                p.advance(mut fonts, s, mut at)?
+                at.is_overflow = false
+            }
+            .Page => p.break_page(mut fonts, s, mut at)?
+            .None => {
+                if is_done {
+                    at.after = edges.after
+                    at.above = .Some(b)
+                } else {
+                    p.advance(mut fonts, s, mut at)?
+                }
+            }
+        }
+        if is_done { return }
+    }
+}
+
+/// Puts the next lines on the page, and gives the notes that they refer to.
+fn Pages.place_lines(mut p: Pages, mut at: Cursor, b: BlockAt, left: LinesLeft, edges: Edges, count: u64) -> Vec<str> {
+    let (first, end) = (left.next, left.next + count)
+    let is_end = end == p.count_lines(b, left) && !left.is_cut()
+    let ids: Vec<str> = []
+    let item = Item {
+        kind: .Para, note: b.note, block: b.block, x: p.column_x(at), y: at.y, width: left.width, first, end, is_start: left.is_start, is_end,
+        top: if left.is_start { edges.top } else { 0.0 }, bottom: if is_end { edges.bottom } else { 0.0 }, is_joined: edges.is_joined,
+    }
+    let height = item.top + item.bottom
+    let on = p.on()
+    if left.own.is_empty() {
+        let size = p.para_at(b)
+        height += size.height_of(first, end)
+        size.notes_in(first, end, mut ids)
+    } else {
+        height += left.own[0].height_of(first, end)
+        left.own[0].notes_in(first, end, mut ids)
+        let shape = left.own[0].shape.part(first, end)
+        item.shape = p.fresh[on].shapes.len()
+        p.fresh[on].shapes.push(shape)
+        item.end = count
+        item.first = 0
+    }
+    p.place(item)
+    at.y += height
+    at.is_fresh = false
+    ids
+}
+
+/// Adds the notes that some lines refer to.
+fn ParaSize.notes_in(s: ParaSize, first: u64, end: u64, mut out: Vec<str>) { for n in s.notes { if n.line >= first && n.line < end { out.push(n.id.clone()) } } }
+
+/// What it takes to lay out some of the lines, which then count from 0.
+fn ParaShape.part(s: ParaShape, first: u64, end: u64) -> ParaShape {
+    let out = ParaShape { fit: s.fit, windows: [] }
+    for i in s.window_of(first)..s.windows.len() {
+        let w = s.windows[i]
+        if w.line >= end { break }
+        // The window can begin before the first line. Then it says how many lines to skip.
+        out.windows.push(w)
+    }
+    out.skipped = first
+    out
+}
+
+/// How many of the next lines go on this page.
+fn Pages.fitting_lines(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: LinesLeft, props: doc_files.ParaProps, edges: Edges,
+    gap: f64,
+) -> u64 needs { drawing_fonts.FontFiles } {
+    let limit = p.limit(at)
+    let y = at.y + gap + if left.is_start { edges.top } else { 0.0 }
+    let lines = p.count_lines(b, left)
+    let is_cut = left.is_cut()
+    let total = lines - left.next
+    let count: u64 = 0
+    let is_broken = false
+    let notes: f64 = 0.0
+    while count < total {
+        let line = p.line(b, left, left.next + count)
+        let own = p.gap_above(b, left, left.next + count) + line.height
+        let need = y + own - line.lead
+        if count + 1 == total && !is_cut { need += edges.bottom }
+        let ids: Vec<str> = []
+        p.notes_at(b, left, left.next + count, mut ids)
+        let more: f64 = 0.0
+        for id in ids {
+            if notes + more == 0.0 { more += p.rule_room() }
+            more += p.note_room(mut fonts, s, id)
+        }
+        if need + notes + more > limit + 0.05 { break }
+        notes += more
+        y += own
+        count += 1
+        if line.breaks != .None {
+            is_broken = true
+            break
+        }
+    }
+    if (count == total && !is_cut) || is_broken { return count }
+    if !at.is_fresh && props.keep_lines == .Some(true) {
+        let room = at.bottom - at.top
+        if edges.top + edges.bottom + p.height_left(b, left, room) <= room { return 0 }
+    }
+    if props.widow_control != .Some(false) {
+        if total - count == 1 && count > 0 && !is_cut { count -= 1 }
+        if count == 1 && left.is_start { count = 0 }
+    }
+    // A line that is higher than the page has to go somewhere.
+    if count == 0 && at.is_fresh { 1 } else { count }
+}
+
+fn Pages.notes_at(p: Pages, b: BlockAt, left: LinesLeft, line: u64, mut out: Vec<str>) {
+    if left.own.is_empty() { p.para_at(b).notes_in(line, line + 1, mut out) } else { left.own[0].notes_in(line, line + 1, mut out) }
+}
+
+fn has_breaks(s: ParaSize) -> bool {
+    for l in s.lines { if l.breaks != .None { return true } }
+    false
+}
+
+/// The height that has to stay together from the top of a paragraph on. With "keep with next" that is up to the first lines of
+/// a paragraph without it.
+fn Pages.kept_height(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, b: BlockAt, end: u64, para: doc_files.Para, edges: Edges, width: f64,
+) -> f64 needs { drawing_fonts.FontFiles } fails { Halt } {
+    if para.props.keep_next != .Some(true) { return 0.0 }
+    let first = p.para_at(b)
+    if has_breaks(first) { return 0.0 }
+    let height = edges.top + edges.bottom + first.height_of(0, first.lines.len())
+    let id = p.end_id(b.note)
+    let blocks = s.blocks(b.note, id)
+    // The paragraph before the one that is looked at.
+    let above = b.block
+    for i in b.block + 1..end {
+        // This many can't stay together, so they are treated like more than fits on a page.
+        if i > b.block + MAX_KEPT { return std.f64.MAX / 2.0 }
+        let here = BlockAt { note: b.note, block: i }
+        if blocks[i].para() is .Some(next) {
+            if next.props.page_break_before == .Some(true) { return height }
+            p.ensure(mut fonts, s, here, width)?
+            let before = space_of(next.props.before, next.props.before_auto)
+            let last = blocks[above].para()
+            let after = if last is .Some(l) { space_after(l.props) } else { 0.0 }
+            height += edges_after(p.env(s), blocks[0..end], i, last, after, before).gap
+            let size = p.para_at(here)
+            let count = size.lines.len()
+            height += border_room(next.props.top)
+            if next.props.keep_next == .Some(true) {
+                height += size.height_of(0, count) + border_room(next.props.bottom)
+                above = i
+                continue
+            }
+            return height + size.height_of(0, if next.props.keep_lines == .Some(true) || count <= 3 { count } else { 2 })
+        }
+        if blocks[i].table() is .Some(t) {
+            p.ensure(mut fonts, s, here, width)?
+            let headers = count_headers(t)
+            let rows = std.num.min(std.num.max(headers, 1) + (if headers > 0 { 1 } else { 0 }), t.rows.len())
+            let after = if blocks[above].para() is .Some(l) { space_after(l.props) } else { 0.0 }
+            return height + after + p.table_at(here).top_of(rows)
+        }
+    }
+    height
+}

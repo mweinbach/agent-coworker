@@ -1,5 +1,45 @@
 /// `doc_layout`: lays out Word documents on pages, whole or only the part that changed.
 ///
+/// ```blood
+/// let fonts = drawing_text.TextFonts.new(book)
+/// // Once, such as for a PDF:
+/// let all = lay_out(mut fonts, mut docx, drawing.PageSelection {}, Options {})
+/// // While it is edited:
+/// let reading = doc_files.Reading.new()
+/// let pages = Pages.new()
+/// loop {
+///     reading.update(mut docx)
+///     pages.update(mut fonts, mut docx, reading.content, Options { places: true })
+///     while !pages.go_on(mut fonts, docx, reading.content, 50_000) { /* Look at the clock, and at whether to stop. */ }
+///     let page = pages.page(mut fonts, docx, reading.content, 0)
+/// }
+/// ```
+///
+/// [[Pages.update]] finds out what changed, by the stamps that [[doc_files.Reading]] gives to blocks. [[Pages.go_on]] begins at the
+/// first page that this can change, and stops where a page begins as it did before. All pages are there at any time: those that
+/// aren't laid out again yet stay as they were, and [[Pages.done]] says how many are right. A layout that was kept is the same as
+/// a new one after any edits, undo and redo.
+///
+/// [[Pages.page]] draws a page, [[Pages.pictures]] has its pictures. With [[Options.places]] a page knows its lines, the place of
+/// every character ([[TextLine]]), and its pictures and cells ([[PlacedBox]]). [[Pages.starts]], [[Pages.shows]] and [[Pages.span]]
+/// say on which pages a paragraph is, [[Pages.above]], [[Pages.size]] and [[Pages.widest]] how large the pages are.
+/// [[Pages.notes]] says what can't be drawn. Only pages that somebody looked at or that [[Pages.check]] drew count for that.
+///
+/// What is kept: the height of every line and row, and up to 48 drawn pages with at most 256 MB of pictures. The text of a page
+/// is laid out again when it is drawn, which takes a fraction of a millisecond. There are no threads: `TextFonts` changes while
+/// it works, and nothing here takes long enough for it, as only the first layout goes through the whole document.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Pictures and shapes beside the text are also drawn in headers, footers, cells and notes, where text doesn't go around them.
+/// - Endnotes can have tables, borders that paragraphs share, and "keep with next".
+/// - A footnote in a row that is split is on the page with its mark. Footnotes in tables beside text are there.
+/// - Notes are laid out for the width of the page that they are on.
+/// - Lines beside a picture, and lines in a column of another width, are laid out again for the page and the column where they end
+///   up. No text beside a picture is left out, however long it is.
+/// - Lines between columns are only on the pages of their section. A section that would start in the next column, but starts on a
+///   new page as there is none, has its own first page number.
+/// - More than 40 paragraphs that are all kept with the next one are treated like more than fits on a page: they aren't kept.
+/// - Columns of tables are fitted to the text that is shown, with tracked changes or without.
+/// - Pictures without a size are left out.
+/// - [[Pages.notes]] is about the document as it is now, not about what was in it before.
 namespace doc_layout

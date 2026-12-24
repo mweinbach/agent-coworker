@@ -1,0 +1,189 @@
+// What goes on a page, before it is drawn.
+
+namespace doc_layout
+
+/// Not a place in a list.
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Where the next text goes.
+@derive(Eq)
+struct Cursor {
+    section: u64
+    column: u64
+    y: f64
+    /// Where the columns begin. That is below the margin after a section that ends in the middle of a page.
+    top: f64
+    bottom: f64
+    /// Where columns of the same height end.
+    limit: Option<f64>
+    /// The lowest place that the columns before this one got to.
+    deepest: f64
+    /// Whether nothing is in the column yet.
+    is_fresh: bool
+    /// Whether the text got here as there was no more room, and not because of a break.
+    is_overflow: bool
+    /// The space after the paragraph before, and that paragraph if it is right above.
+    after: f64
+    above: Option<BlockAt>
+}
+
+/// A block of the body, or of an endnote.
+@derive(Copy, Eq)
+struct BlockAt {
+    /// 0 for the body. Endnotes count from 1.
+    note: u64
+    block: u64
+}
+
+/// Text stays out of it.
+@derive(Copy, Eq)
+struct Float {
+    area: drawing.Rect
+    /// Whether there is no text beside it either.
+    is_full: bool
+}
+
+@derive(Copy, Eq)
+enum ItemKind { Para, Rows, Object }
+
+/// Some lines, some rows, or a picture.
+struct Item {
+    kind: ItemKind
+    note: u64
+    /// For the body, this counts from [[Sheet.first]].
+    block: u64
+    x: f64
+    y: f64
+    /// The width of the column.
+    width: f64 = 0.0
+    /// Lines or rows.
+    first: u64 = 0
+    end: u64 = 0
+    /// Whether these are the first and the last lines of the paragraph.
+    is_start: bool = true
+    is_end: bool = true
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+    is_joined: bool = false
+    /// A place in [[Sheet.shapes]], or [[NONE]] for the usual one of the paragraph.
+    shape: u64 = 0xffff_ffff_ffff_ffff
+    rows: Vec<RowsPart> = []
+    /// A picture: its place among the pieces of the paragraph, and how big it is.
+    piece: u64 = 0
+    height: f64 = 0.0
+    is_behind: bool = false
+}
+
+/// More about rows. The first can go on from the page before, and the last can go on after this one.
+struct RowsPart {
+    heights: Vec<f64>
+    start: RowRest
+    rest: RowRest
+    /// How far the texts of cells of several rows got on the pages before.
+    carried: std.BTreeMap<u64, u64>
+}
+
+/// A note at the bottom of a page, and how many of its lines are there.
+struct PlacedNote { id: str, width: f64, count: u64, is_cut: bool }
+
+/// A line between columns.
+@derive(Copy)
+struct ColumnRule { x: f64, top: f64, bottom: f64 }
+
+/// How a page was when the first of the blocks that begin on it began.
+struct Check { block: u64, cursor: Cursor, items: u64, floats: u64, notes: u64, rules: u64, shapes: u64, notes_height: f64, used: f64 }
+
+struct Sheet {
+    /// Another one for every page that is laid out.
+    id: u64
+    section: u64
+    number: i64
+    /// Whether the section says what number it has.
+    is_numbered_anew: bool
+    /// Which header and footer it has. None for an empty page before one that has to be on the other side.
+    which: Option<doc_files.Which>
+    /// The block that was laid out when the page began.
+    first: u64
+    items: Vec<Item> = []
+    floats: Vec<Float> = []
+    notes: Vec<PlacedNote> = []
+    notes_height: f64 = 0.0
+    /// The bottom of the lowest text.
+    used: f64 = 0.0
+    rules: Vec<ColumnRule> = []
+    shapes: Vec<ParaShape> = []
+    check: Option<Check> = .None
+    /// What can't be drawn, as numbers of messages, and whether all of that is known.
+    said: Vec<u32> = []
+    is_checked: bool = false
+    /// Whether the next page in the list isn't what comes after this one.
+    is_broken: bool = false
+    /// Whether nothing more goes on it, when it is broken.
+    is_ended: bool = false
+}
+
+fn Sheet.empty() -> Sheet { Sheet { id: 0, section: 0, number: 0, is_numbered_anew: false, which: .None, first: 0 } }
+
+/// Goes back to how it was when the block of its check began.
+fn Sheet.restore(mut s: Sheet, c: Check) {
+    s.items.truncate(c.items)
+    s.floats.truncate(c.floats)
+    s.notes.truncate(c.notes)
+    s.rules.truncate(c.rules)
+    s.shapes.truncate(c.shapes)
+    s.notes_height = c.notes_height
+    s.used = c.used
+    s.said = []
+    s.is_checked = false
+    s.is_broken = false
+}
+
+fn Sheet.make_check(s: Sheet, block: u64, cursor: Cursor) -> Check {
+    Check {
+        block, cursor: cursor.clone(), items: s.items.len(), floats: s.floats.len(), notes: s.notes.len(), rules: s.rules.len(), shapes: s.shapes.len(),
+        notes_height: s.notes_height, used: s.used,
+    }
+}
+
+/// The block of the body that something belongs to, if it's one.
+fn Sheet.block_of(s: Sheet, item: Item) -> Option<u64> { if item.note == 0 { .Some(s.first + item.block) } else { .None } }
+
+/// Replaces a part of a list. Lists are long and the change is mostly small.
+fn splice<T>(mut list: Vec<T>, from: u64, end: u64, move new: Vec<T>) {
+    let (old, count) = (end - from, new.len())
+    let at = from
+    let rest: Vec<T> = []
+    for x in move new {
+        if at < end { list[at] = move x } else { rest.push(move x) }
+        at += 1
+    }
+    if old > count {
+        if old - count <= 16 {
+            for _ in 0..old - count { let _ = list.try_remove(from + count) }
+            return
+        }
+        let tail: Vec<T> = Vec.with_capacity(list.len() - end)
+        while list.len() > end { if list.try_pop() is .Some(x) { tail.push(move x) } }
+        list.truncate(from + count)
+        push_reversed(mut list, move tail)
+        return
+    }
+    if rest.is_empty() { return }
+    if rest.len() <= 16 {
+        let place = end
+        for x in move rest {
+            list.insert(place, move x) catch { std.NotFound { .. } => return }
+            place += 1
+        }
+        return
+    }
+    let tail: Vec<T> = Vec.with_capacity(list.len() - end)
+    while list.len() > end { if list.try_pop() is .Some(x) { tail.push(move x) } }
+    list.append_move(move rest)
+    push_reversed(mut list, move tail)
+}
+
+fn push_reversed<T>(mut list: Vec<T>, move tail: Vec<T>) {
+    list.reserve(tail.len())
+    while !tail.is_empty() { if tail.try_pop() is .Some(x) { list.push(move x) } }
+}

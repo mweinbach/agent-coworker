@@ -1,0 +1,54 @@
+// The numbers of footnotes and endnotes.
+
+namespace doc_layout
+
+/// A place in the body that refers to a note.
+struct NoteUse { block: u64, id: str, is_foot: bool }
+
+/// The marks of notes by their ids.
+struct Marks { foot: std.BTreeMap<str, str>, end: std.BTreeMap<str, str> }
+
+fn Marks.new() -> Marks { Marks { foot: std.BTreeMap.new(), end: std.BTreeMap.new() } }
+
+fn Marks.of(m: Marks, is_foot: bool, id: str) -> Option<str> { if is_foot { m.foot.get_cloned(id) } else { m.end.get_cloned(id) } }
+
+/// Every paragraph in reading order, with those in tables.
+pub fn each_para(blocks: [doc_files.Block], visit: doc_files.Para -> ()) {
+    for block in blocks {
+        if block.para() is .Some(p) { visit(p) } else if block.table() is .Some(t) {
+            for row in t.rows { for cell in row.cells { each_para(cell.blocks, visit) } }
+        }
+    }
+}
+
+/// Adds what a block refers to.
+fn find_uses(block: doc_files.Block, at: u64, mut out: Vec<NoteUse>) {
+    if block.para() is .Some(p) { uses_in(p, at, mut out) } else if block.table() is .Some(t) {
+        for row in t.rows { for cell in row.cells { for inner in cell.blocks { find_uses(inner, at, mut out) } } }
+    }
+}
+
+fn uses_in(p: doc_files.Para, at: u64, mut out: Vec<NoteUse>) {
+    if p.details.is_empty() { return }
+    for piece in p.pieces {
+        let is_foot = piece.kind is .Footnote(_)
+        if !is_foot && !(piece.kind is .Endnote(_)) { continue }
+        out.push(NoteUse { block: at, id: "${p.detail_of(piece) ?? ""}", is_foot })
+    }
+}
+
+/// Numbers the notes in reading order. The last of several places decides.
+fn marks_of(uses: Vec<NoteUse>) -> Marks {
+    let out = Marks.new()
+    let (foot, end): (i64, i64) = (0, 0)
+    for u in uses {
+        if u.is_foot {
+            foot += 1
+            out.foot.insert(u.id.clone(), "$foot")
+        } else {
+            end += 1
+            out.end.insert(u.id.clone(), doc_files.format_number(end, "lowerRoman"))
+        }
+    }
+    out
+}

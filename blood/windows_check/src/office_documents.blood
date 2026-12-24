@@ -7,6 +7,11 @@ priv fn use_a_document() fails { documents.Error } {
     let rich = std.bytes.of_str("{\\rtf1 x}")
     let progress = office_files.Progress.new()
     let _ = (documents.to_text(rich)?, documents.plain_text(rich)?, documents.parse_pages("1", 1)?)
+    let _ = documents.unlock(rich, "a", progress) catch { documents.Error { message } => {
+        let e = documents.Error { message }
+        if e.needs_password() || e.has_wrong_password() { return }
+        documents.Converted { bytes: [], notes: [] }
+    } }
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
         let made = documents.create_file(mut fonts, doc_edit.NewDocument { title: .Some("x"), table_of_contents: true }, doc_edit.EditOptions {}, progress)?

@@ -1,0 +1,312 @@
+/// Packages of Office 2007 and later ([MS-OFFCRYPTO]). A locked one is whole in a compound file, locked with AES, beside a part about
+/// the lock. The newer way (agile) has a sum over the locked package too, which shows whether somebody changed it.
+namespace office_locks
+
+/// Office locks a file with this one when only changes to it need a password, and opens it without asking anybody.
+const OWN_PASSWORD: str = "VelvetSweatshop"
+/// Rounds that a file may ask for. Office allows no more either.
+const MAX_ROUNDS: u64 = 10_000_000
+const MAX_PASSWORD_UNITS: u64 = 255
+const PIECE: u64 = 4096
+/// Pieces between two looks at whether the person has given up.
+const PIECES_PER_LOOK: u64 = 256
+/// What a part about a lock may have in it. Real ones have some 1,000 bytes.
+const MAX_ABOUT: u64 = 1 << 20
+const MAX_SALT: u64 = 1024
+
+/// Whether the bytes are a file of Office 2007 or later with a password: a compound file with the package in it.
+pub fn is_locked_package(bytes: [u8]) -> bool {
+    if !office_files.is_compound(bytes) { return false }
+    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return false }
+    file.is_stream("EncryptedPackage")
+}
+
+/// The package that is locked in a compound file: a workbook, a document or a presentation. Without a password it opens only
+/// what Office opens without asking, and fails with [[PASSWORD_PROTECTED]] for the others.
+pub fn unlock_package(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> Vec<u8> fails { Error } {
+    let Unlocked { bytes: package, .. } = unlock_package_with_notes(bytes, password, progress)?
+    package
+}
+
+/// Like [[unlock_package]], and says when nothing can show whether the file was changed after it was locked.
+pub fn unlock_package_with_notes(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> Unlocked fails { Error } {
+    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => fail error(DAMAGED) }
+    let about = file.read("EncryptionInfo") catch { office_files.Error { .. } => fail error(UNKNOWN_LOCK) }
+    let locked = file.read("EncryptedPackage") catch { office_files.Error { .. } => fail error(DAMAGED) }
+    let lock = PackageLock.read(about) ?? fail error(UNKNOWN_LOCK)
+    if lock.rounds > MAX_ROUNDS || lock.salt.is_empty() || lock.salt.len() > MAX_SALT || lock.data_salt.len() > MAX_SALT { fail error(UNKNOWN_LOCK) }
+    for own in passwords_to_try(password) {
+        let .Some(key) = lock.key(own, progress)? else { continue }
+        let notes: Vec<str> = []
+        if lock.is_agile {
+            match lock.sum_of(key, locked) {
+                .Right => {}
+                .Missing => notes.push("$NO_SUM")
+                .Wrong => fail error(CHANGED)
+            }
+        }
+        return Unlocked { bytes: lock.open(key, locked, progress)? ?? fail error(DAMAGED), notes }
+    }
+    fail error(refusal(password))
+}
+
+fn refusal(password: Option<str>) -> str { if password.is_some() { "$WRONG_PASSWORD" } else { "$PASSWORD_PROTECTED" } }
+
+/// Fails when nobody waits anymore.
+fn look(progress: office_files.Progress) fails { Error } { progress.add(0) catch { office_files.Error { message } => fail Error { message } } }
+
+/// The one of the person comes first.
+fn passwords_to_try(password: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if password is .Some(own) { out.push(own.clone()) }
+    out.push("$OWN_PASSWORD")
+    out
+}
+
+/// The password as Office puts it into its sums: two bytes for each unit of UTF-16.
+fn wide_password(password: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    for c in password.chars() {
+        let units: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if count + units > MAX_PASSWORD_UNITS { break }
+        count += units
+        if units == 1 {
+            push_unit(mut out, c)
+        } else {
+            push_unit(mut out, 0xD800 + ((c - 0x10000) >> 10))
+            push_unit(mut out, 0xDC00 + ((c - 0x10000) & 0x3FF))
+        }
+    }
+    out
+}
+
+fn push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit & 0xFF).to_u8())
+    out.push((unit >> 8 & 0xFF).to_u8())
+}
+
+fn little_endian(number: u32) -> [u8; 4] { [(number & 0xFF).to_u8(), (number >> 8 & 0xFF).to_u8(), (number >> 16 & 0xFF).to_u8(), (number >> 24).to_u8()] }
+
+@derive(Copy, Eq)
+enum Hash { Sha1, Sha256, Sha384, Sha512 }
+
+fn Hash.of(hash: Hash, first: [u8], second: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = Vec.with_capacity(first.len + second.len)
+    all.push_bytes(first)
+    all.push_bytes(second)
+    match hash {
+        .Sha1 => std.crypto.sha1(all)[..].to_vec()
+        .Sha256 => std.crypto.sha256(all)[..].to_vec()
+        .Sha384 => std.crypto.sha384(all)[..].to_vec()
+        .Sha512 => std.crypto.sha512(all)[..].to_vec()
+    }
+}
+
+/// How often the password goes into the sum. The number of the round stands in front of the sum of the last one.
+fn Hash.rounds(hash: Hash, salt: [u8], password: [u8], rounds: u64, progress: office_files.Progress) -> Vec<u8> fails { Error } {
+    let sum = hash.of(salt, password)
+    for round in 0..rounds {
+        if round % ROUNDS_PER_LOOK == 0 { look(progress)? }
+        sum = hash.of(little_endian(round.to_u32())[..], sum)
+    }
+    sum
+}
+
+/// What a file says about how its package is locked.
+struct PackageLock {
+    /// Whether it is the newer way, with an XML part about it.
+    is_agile: bool = false
+    hash: Hash = .Sha1
+    rounds: u64 = 0
+    key_bytes: u64 = 0
+    salt: Vec<u8> = []
+    /// Random bytes and the sum of them, both locked. They show whether a password is right.
+    check: Vec<u8> = []
+    check_sum: Vec<u8> = []
+    /// Only in the newer way: the key of the package, locked with the one of the password, and how the package is locked.
+    locked_key: Vec<u8> = []
+    data_hash: Hash = .Sha1
+    data_salt: Vec<u8> = []
+    data_key_bytes: u64 = 0
+    /// The key of the sum over the locked package, and that sum, both locked with the key of the package. Some files have none.
+    sum_key: Vec<u8> = []
+    sum: Vec<u8> = []
+}
+
+fn PackageLock.read(about: [u8]) -> Option<PackageLock> {
+    if about.len > MAX_ABOUT { return .None }
+    let r = Reader { data: about }
+    let major = r.u16()?
+    let minor = r.u16()?
+    let flags = r.u32()?
+    if major == 4 && minor == 4 { return agile_lock(r.rest()) }
+    // Only with AES, and with the ways that Office itself has.
+    if minor != 2 || major < 2 || major > 4 || flags & 0x24 != 0x24 || flags & 0x10 != 0 { return .None }
+    let header = Reader { data: r.take(r.number(4)?)? }
+    let _ = header.take(8)?
+    let cipher = header.u32()?
+    let hash = header.u32()?
+    let bits = header.u32()?
+    if cipher < 0x660E || cipher > 0x6610 || (hash != 0x8004 && hash != 0) { return .None }
+    let lock = PackageLock { rounds: 50_000, key_bytes: 16 + (cipher - 0x660E).to_u64() * 8 }
+    if bits != 0 && bits.to_u64() != lock.key_bytes * 8 { return .None }
+    if r.number(4)? != 16 { return .None }
+    lock.salt = r.take(16)?.to_vec()
+    lock.check = r.take(16)?.to_vec()
+    let _ = r.take(4)?
+    lock.check_sum = r.take(32)?.to_vec()
+    .Some(lock)
+}
+
+/// The newer way. Its part is XML.
+fn agile_lock(part: [u8]) -> Option<PackageLock> {
+    let text = std.text.from_utf8_slice(part) catch { std.Malformed { .. } => return .None }
+    let x = office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => return .None }
+    let data = x.child(x.root(), "keyData")?
+    let own = password_key(x)?
+    for node in [data, own] {
+        if (x.attr(node, "cipherAlgorithm") ?? "") != "AES" || (x.attr(node, "cipherChaining") ?? "") != "ChainingModeCBC" { return .None }
+        if (x.attr(node, "blockSize") ?? "") != "16" { return .None }
+    }
+    let sum = x.child(x.root(), "dataIntegrity")
+    .Some(PackageLock {
+        is_agile: true, hash: hash_of_lock(x, own)?, rounds: whole_number(x.attr(own, "spinCount")?)?, key_bytes: key_bytes_of(x, own)?,
+        salt: key_part(x, own, "saltValue")?, check: key_part(x, own, "encryptedVerifierHashInput")?,
+        check_sum: key_part(x, own, "encryptedVerifierHashValue")?, locked_key: key_part(x, own, "encryptedKeyValue")?,
+        data_hash: hash_of_lock(x, data)?, data_salt: key_part(x, data, "saltValue")?, data_key_bytes: key_bytes_of(x, data)?,
+        sum_key: if sum is .Some(node) { key_part(x, node, "encryptedHmacKey") ?? [] } else { [] },
+        sum: if sum is .Some(node) { key_part(x, node, "encryptedHmacValue") ?? [] } else { [] },
+    })
+}
+
+/// The key that is locked with a password. A file can have others beside it, for people with a certificate.
+fn password_key(x: office_files.Xml) -> Option<office_files.NodeId> {
+    for own in x.find_all(x.root(), "encryptedKey") { if x.has_attr(own, "spinCount") { return .Some(own) } }
+    .None
+}
+
+fn whole_number(text: str) -> Option<u64> { .Some(std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) }
+
+fn key_bytes_of(x: office_files.Xml, node: office_files.NodeId) -> Option<u64> {
+    let bits = whole_number(x.attr(node, "keyBits")?)?
+    if bits == 128 || bits == 192 || bits == 256 { .Some(bits / 8) } else { .None }
+}
+
+fn hash_of_lock(x: office_files.Xml, node: office_files.NodeId) -> Option<Hash> {
+    match x.attr(node, "hashAlgorithm")? {
+        "SHA1" | "SHA-1" => .Some(.Sha1)
+        "SHA256" | "SHA-256" => .Some(.Sha256)
+        "SHA384" | "SHA-384" => .Some(.Sha384)
+        "SHA512" | "SHA-512" => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+fn key_part(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<Vec<u8>> {
+    .Some(std.enc.base64_decode_vec(std.bytes.of_str(x.attr(node, name)?.trim()), .Standard) catch { std.Malformed { .. } => return .None })
+}
+
+/// Fills up what is too short, or cuts it.
+fn fitted(move bytes: Vec<u8>, len: u64) -> Vec<u8> {
+    bytes.truncate(len)
+    bytes.reserve(len - bytes.len())
+    while bytes.len() < len { bytes.push(0x36) }
+    bytes
+}
+
+/// The key of the package, or None when the password is not right.
+fn PackageLock.key(lock: PackageLock, password: str, progress: office_files.Progress) -> Option<Vec<u8>> fails { Error } {
+    let sum = lock.hash.rounds(lock.salt, wide_password(password), lock.rounds, progress)?
+    if lock.is_agile { lock.agile_key(sum) } else { lock.standard_key(sum) }
+}
+
+fn PackageLock.standard_key(lock: PackageLock, sum: [u8]) -> Option<Vec<u8>> {
+    let last = Hash.Sha1.of(sum, [0u8, 0, 0, 0])
+    let key: Vec<u8> = []
+    for fill in [0x36u8, 0x5Cu8] {
+        let own: Vec<u8> = Vec.filled(64, fill)
+        for i in 0..last.len() { own[i] = own[i] ^ last[i] }
+        key.push_bytes(Hash.Sha1.of(own, []))
+    }
+    key.truncate(lock.key_bytes)
+    let r = AesReader.new(key)?
+    let check = lock.check.clone()
+    r.unlock_blocks(mut check)
+    let check_sum = lock.check_sum.clone()
+    r.unlock_blocks(mut check_sum)
+    let wanted = Hash.Sha1.of(check, [])
+    if std.crypto.ct_eq(check_sum[..wanted.len()], wanted) { .Some(key) } else { .None }
+}
+
+fn PackageLock.agile_key(lock: PackageLock, sum: [u8]) -> Option<Vec<u8>> {
+    let check = lock.unlocked(sum, b"\xfe\xa7\xd2\x76\x3b\x4b\x9e\x79", lock.check)?
+    let check_sum = lock.unlocked(sum, b"\xd7\xaa\x0f\x6d\x30\x61\x34\x4e", lock.check_sum)?
+    check.truncate(lock.salt.len())
+    let wanted = lock.hash.of(check, [])
+    if check_sum.len() < wanted.len() || !std.crypto.ct_eq(check_sum[..wanted.len()], wanted) { return .None }
+    let key = lock.unlocked(sum, b"\x14\x6e\x0b\xe7\xab\xac\xd0\xd6", lock.locked_key)?
+    if key.len() < lock.data_key_bytes { return .None }
+    key.truncate(lock.data_key_bytes)
+    .Some(key)
+}
+
+/// Something small that is locked with the password. Each has a key of its own, by the eight bytes of its kind.
+fn PackageLock.unlocked(lock: PackageLock, sum: [u8], kind: [u8], bytes: [u8]) -> Option<Vec<u8>> {
+    let r = AesReader.new(fitted(lock.hash.of(sum, kind), lock.key_bytes))?
+    let out = bytes.to_vec()
+    r.unlock_chain(fitted(lock.salt.clone(), AES_BLOCK), mut out)
+    .Some(out)
+}
+
+/// What the sum over a locked package says.
+@derive(Copy, Eq)
+enum SumOf { Right, Wrong, Missing }
+
+fn PackageLock.sum_of(lock: PackageLock, key: [u8], locked: [u8]) -> SumOf {
+    if lock.sum_key.is_empty() && lock.sum.is_empty() { return .Missing }
+    let sum_key = lock.sum_part(key, b"\x5f\xb2\xad\x01\x0c\xb9\xe1\xf6", lock.sum_key) ?? return .Wrong
+    let sum = lock.sum_part(key, b"\xa0\x67\x7f\x02\xb2\x2c\x84\x33", lock.sum) ?? return .Wrong
+    if std.crypto.ct_eq(lock.data_hash.keyed(sum_key, locked), sum) { .Right } else { .Wrong }
+}
+
+/// The key of the sum, or the sum. None when it is shorter than the hash.
+fn PackageLock.sum_part(lock: PackageLock, key: [u8], kind: [u8], bytes: [u8]) -> Option<Vec<u8>> {
+    let len = lock.data_hash.of([], []).len()
+    if bytes.len < len || bytes.len % AES_BLOCK != 0 { return .None }
+    let out = bytes.to_vec()
+    AesReader.new(key)?.unlock_chain(fitted(lock.data_hash.of(lock.data_salt, kind), AES_BLOCK), mut out)
+    out.truncate(len)
+    .Some(out)
+}
+
+/// The sum with a key (HMAC).
+fn Hash.keyed(hash: Hash, key: [u8], bytes: [u8]) -> Vec<u8> {
+    match hash {
+        .Sha1 => std.crypto.hmac_sha1(key, bytes)[..].to_vec()
+        .Sha256 => std.crypto.hmac_sha256(key, bytes)[..].to_vec()
+        .Sha384 => std.crypto.hmac_sha384(key, bytes)[..].to_vec()
+        .Sha512 => std.crypto.hmac_sha512(key, bytes)[..].to_vec()
+    }
+}
+
+/// The package itself, which has its length in front.
+fn PackageLock.open(lock: PackageLock, key: [u8], locked: [u8], progress: office_files.Progress) -> Option<Vec<u8>> fails { Error } {
+    let head = Reader { data: locked }
+    let size = head.number(8) ?? return .None
+    let out = head.rest().to_vec()
+    if size > out.len() { return .None }
+    let r = AesReader.new(key) ?? return .None
+    for number in 0..(out.len() + PIECE - 1) / PIECE {
+        if number % PIECES_PER_LOOK == 0 { look(progress)? }
+        let from = number * PIECE
+        let to = std.num.min(from + PIECE, out.len())
+        if lock.is_agile {
+            r.unlock_chain(fitted(lock.data_hash.of(lock.data_salt, little_endian(number.to_u32())[..]), AES_BLOCK), mut out[from..to])
+        } else {
+            r.unlock_blocks(mut out[from..to])
+        }
+    }
+    out.truncate(size)
+    .Some(out)
+}

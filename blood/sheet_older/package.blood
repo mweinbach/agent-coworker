@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "drawing" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "code_pages" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }

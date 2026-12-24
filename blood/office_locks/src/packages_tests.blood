@@ -1,0 +1,230 @@
+/// Files with a password: keys that others published, and packages that were locked with other programs.
+namespace office_locks
+
+test "the oldest passwords give the numbers that Excel writes" {
+    // The first is the one of a protected sheet. Every file that Excel locks by itself this way has "59 B3 0A 9A".
+    assert pattern_check(b"abc") == 0xCC1A
+    assert pattern_check(b"VelvetSweatshop") == 0x9A0A && pattern_key(b"VelvetSweatshop") == 0xB359
+}
+
+/// The bytes of one of the texts at the end of this file.
+fn from_lines(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text.replace("\n", "").trim()), .Standard)? }
+
+/// What Python and OpenSSL locked: a part about the lock, and the locked package.
+fn locked_file(about: str, locked: str) -> Vec<u8> fails { std.Malformed, office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptionInfo", from_lines(about)?)?
+    file.put("EncryptedPackage", from_lines(locked)?)?
+    file.write()?
+}
+
+fn made_lines(size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..560 { out.push_str("line $i\n") }
+    let all = out.into_vec()
+    all.truncate(size)
+    all
+}
+
+fn unlocked(file: [u8], password: Option<str>) -> str {
+    let made = unlock_package(file, password, office_files.Progress.new()) catch { Error { message } => return message }
+    if made == made_lines(made.len()) { "${made.len()}" } else { "other bytes" }
+}
+
+test "packages open with their password" {
+    for own in [(STANDARD_ABOUT, STANDARD_LOCKED, "200"), (STANDARD_LONG_ABOUT, STANDARD_LONG_LOCKED, "200")] {
+        let file = locked_file(own.0, own.1)?
+        assert is_locked_package(file)
+        assert unlocked(file, .Some("Grüße 1")) == own.2
+        assert unlocked(file, .Some("Grüße 2")) == WRONG_PASSWORD
+        assert unlocked(file, .None) == PASSWORD_PROTECTED
+    }
+}
+
+test "what Excel locks by itself opens without a password" {
+    let file = locked_file(AGILE_OLD_ABOUT, AGILE_OLD_LOCKED)?
+    assert unlocked(file, .None) == "200" && unlocked(file, .Some("any other")) == "200"
+}
+
+/// The part about a lock with some of its XML changed.
+fn about_with(about: str, from: str, to: str) -> Vec<u8> fails { std.Malformed } {
+    let whole = from_lines(about)?
+    let text = "${std.text.from_utf8_slice(whole[8..])?}"
+    assert text.contains(from)
+    let out = whole[..8].to_vec()
+    out.push_bytes(std.bytes.of_str(text.replace(from, to)))
+    out
+}
+
+fn file_of_parts(about: [u8], locked: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptionInfo", about)?
+    file.put("EncryptedPackage", locked)?
+    file.write()?
+}
+
+fn notes_of(file: [u8], password: Option<str>) -> str {
+    let made = unlock_package_with_notes(file, password, office_files.Progress.new()) catch { Error { message } => return message }
+    std.text.join(made.notes, " ")
+}
+
+test "a package that was changed after it was locked is refused" {
+    let locked = from_lines(AGILE_NEW_LOCKED)?
+    let password: Option<str> = .Some("Grüße 1")
+    let whole = file_of_parts(from_lines(AGILE_NEW_ABOUT)?, locked)?
+    assert unlocked(whole, password) == "4500" && notes_of(whole, password) == ""
+    assert unlocked(whole, .Some("Grüße 2")) == WRONG_PASSWORD && unlocked(whole, .None) == PASSWORD_PROTECTED
+    // One bit, also of the length in front.
+    for at in [0u64, 8, 4200, locked.len() - 1] {
+        let changed = locked.clone()
+        changed[at] = changed[at] ^ 1
+        assert unlocked(file_of_parts(from_lines(AGILE_NEW_ABOUT)?, changed)?, password) == CHANGED
+        // A wrong password is still that.
+        assert unlocked(file_of_parts(from_lines(AGILE_NEW_ABOUT)?, changed)?, .Some("x")) == WRONG_PASSWORD
+    }
+    assert unlocked(file_of_parts(from_lines(AGILE_NEW_ABOUT)?, locked[..locked.len() - 16])?, password) == CHANGED
+    // The sum itself: another one, one that is cut short, and one without its key.
+    for own in [("encryptedHmacValue=\"", "encryptedHmacValue=\"AAAA"), ("encryptedHmacValue=", "other="), ("encryptedHmacKey=", "other=")] {
+        assert unlocked(file_of_parts(about_with(AGILE_NEW_ABOUT, own.0, own.1)?, locked)?, password) == CHANGED
+    }
+}
+
+test "a package without a sum opens with a note" {
+    let about = about_with(AGILE_NEW_ABOUT, "<dataIntegrity", "<other")?
+    let file = file_of_parts(about, from_lines(AGILE_NEW_LOCKED)?)?
+    assert unlocked(file, .Some("Grüße 1")) == "4500" && notes_of(file, .Some("Grüße 1")) == NO_SUM
+    // The older way has none in any file.
+    assert notes_of(locked_file(STANDARD_ABOUT, STANDARD_LOCKED)?, .Some("Grüße 1")) == ""
+}
+
+test "the key with a password is found behind those for certificates" {
+    let other = "<keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/certificate\"><c:encryptedKey xmlns:c=\"c\" encryptedKeyValue=\"AAAA\"/></keyEncryptor>"
+    let about = about_with(AGILE_OLD_ABOUT, "<keyEncryptors>", "<keyEncryptors>$other")?
+    assert unlocked(file_of_parts(about, from_lines(AGILE_OLD_LOCKED)?)?, .None) == "200"
+}
+
+test "damaged locks say so" {
+    let locked = from_lines(AGILE_OLD_LOCKED)?
+    for own in [
+        ("spinCount=\"1000\"", "spinCount=\"4000000000\""), ("spinCount=\"1000\"", "spinCount=\"99999999999999999999999\""), ("SHA1", "MD5"),
+        ("ChainingModeCBC", "ChainingModeCFB"), ("keyBits=\"128\"", "keyBits=\"1\""), ("<keyData", "<key"), ("saltValue=\"", "saltValue=\"\" was=\""),
+        ("blockSize=\"16\"", "blockSize=\"4096\""), ("encryptedKeyValue=", "other="), ("</encryption>", ""),
+    ] {
+        assert unlocked(file_of_parts(about_with(AGILE_OLD_ABOUT, own.0, own.1)?, locked)?, .Some("Grüße 1")) == UNKNOWN_LOCK
+    }
+    // Without the sum, the length is what shows that something is missing.
+    let about = about_with(AGILE_OLD_ABOUT, "<dataIntegrity", "<other")?
+    assert unlocked(file_of_parts(about, b"\xff\xff\xff\xff\0\0\0\0short")?, .Some("Grüße 1")) == DAMAGED
+    assert unlocked(file_of_parts(about, b"\xff")?, .Some("Grüße 1")) == DAMAGED
+    for own in [STANDARD_ABOUT, AGILE_OLD_ABOUT] {
+        let whole = from_lines(own)?
+        for len in 0..std.num.min(whole.len(), 300) { let _ = PackageLock.read(whole[..len]) }
+    }
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptedPackage", b"x")?
+    assert unlocked(file.write()?, .None) == UNKNOWN_LOCK && unlocked(b"PK", .None) == DAMAGED && !is_locked_package(b"PK")
+}
+
+test "unlocking stops when nobody waits" {
+    let progress = office_files.Progress.new()
+    progress.stop()
+    let end = try unlock_package(locked_file(AGILE_NEW_ABOUT, AGILE_NEW_LOCKED)?, .Some("Grüße 1"), progress)
+    assert end.err() is .Some(why) && why.message == office_files.STOPPED
+}
+
+const STANDARD_ABOUT: str = """
+BAACACQAAACMAAAAJAAAAAAAAAAOZgAABIAAAIAAAAAYAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAFIAUwBBACAAYQBuAGQAIABBAEUAUwAgAEMAcgB5
+AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAAAAQAAAAKKPW1Tfl1QkNM8BCrZfbIKR1iK0bjj8h3OQjkuC0EoQUAAAA8RoFrrlV+4JO/g9XqwJoDA2diMIVWyTmqzxYAZGZ
+L7w=
+"""
+
+const STANDARD_LOCKED: str = """
+yAAAAAAAAAAcCEnJRWv2o1jRsTdIoy6nMUxE9iO/Lr8u+NVs42EV1Ymc1b80UH7VX/sZPHM1aDgh45Hu8ankeqNe2secDVvlwsRatWoUiqjGq31KxZEuUw5UTvP33JyMtR6W71BPlCcloZ2L6Qt8
+BbZ3o3Kh3PzZ6mK0+8+seLfyMGIWS6//GLbQ1Xz25ufFJnDiz2z6hbixFmgTxcAOJPkDGGKahVjBXUoJmLwf2kDMAtZ5gC2zZmMegpgq6mWa6mJ0RA4/vcHkNgpn8gdqibci3SkQpxkM
+"""
+
+const STANDARD_LONG_ABOUT: str = """
+BAACACQAAACMAAAAJAAAAAAAAAAQZgAABIAAAAABAAAYAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAFIAUwBBACAAYQBuAGQAIABBAEUAUwAgAEMAcgB5
+AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAAAAQAAAAKKPW1Tfl1QkNM8BCrZfbIB6dAkEQCMaGiAkJOxVo9UwUAAAARKpTRFjuGCEsalJBDY3OppYV4Yl7kQC8TQGMnWfr
+B10=
+"""
+
+const STANDARD_LONG_LOCKED: str = """
+yAAAAAAAAAC1BLgjPUVbWDdHBvEUv2MsAz1qFqssTmQHfqN/bJHcXpY7YRdubVzR1AIIw4ztiI0+PtfNxDbY0T4RR/7MzS3JafGDKKFBzNxZNfRNkqiUE+AfgPkT9/kIeAW8DKz7ommYvKf/D1Go
+/N55FFz1f3BRQDZuzhTlRZ81WpVMF/tLOAcNe1vfNs+DlqBR6y7v84X4ZU/+3/oJ+EJApetFwA5e4HA8FZhmIzzSGFSzN1B9Dz9kMECYNbtRVDriBU7jEHkFEk8EtdBWLqhRSr4j7OpW
+"""
+
+const AGILE_OLD_ABOUT: str = """
+BAAEAEAAAAA8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+DQo8ZW5jcnlwdGlvbiB4bWxucz0iaHR0cDovL3NjaGVtYXMubWljcm9zb2Z0LmNvbS9v
+ZmZpY2UvMjAwNi9lbmNyeXB0aW9uIiB4bWxuczpwPSJodHRwOi8vc2NoZW1hcy5taWNyb3NvZnQuY29tL29mZmljZS8yMDA2L2tleUVuY3J5cHRvci9wYXNzd29yZCI+PGtleURhdGEgc2FsdFNpemU9
+IjE2IiBibG9ja1NpemU9IjE2IiBrZXlCaXRzPSIxMjgiIGhhc2hTaXplPSIyMCIgY2lwaGVyQWxnb3JpdGhtPSJBRVMiIGNpcGhlckNoYWluaW5nPSJDaGFpbmluZ01vZGVDQkMiIGhhc2hBbGdvcml0
+aG09IlNIQTEiIHNhbHRWYWx1ZT0iM3NQMG5MMmhEN01aWVJNdjUwK0tudz09Ii8+PGRhdGFJbnRlZ3JpdHkgZW5jcnlwdGVkSG1hY0tleT0iMTVJdG9nMDJTbVQ4Q0FLSUMzdDdlblV2Nlg1TGV4dGxs
+MzhuTHRZY2JPMD0iIGVuY3J5cHRlZEhtYWNWYWx1ZT0iZytza3FUM3lVdUtiTk5sME5jajgzR3dLamlicjBlVFpBODRrdDkrRVNjdz0iLz48a2V5RW5jcnlwdG9ycz48a2V5RW5jcnlwdG9yIHVyaT0i
+aHR0cDovL3NjaGVtYXMubWljcm9zb2Z0LmNvbS9vZmZpY2UvMjAwNi9rZXlFbmNyeXB0b3IvcGFzc3dvcmQiPjxwOmVuY3J5cHRlZEtleSBzcGluQ291bnQ9IjEwMDAiIHNhbHRTaXplPSIxNiIgYmxv
+Y2tTaXplPSIxNiIga2V5Qml0cz0iMTI4IiBoYXNoU2l6ZT0iMjAiIGNpcGhlckFsZ29yaXRobT0iQUVTIiBjaXBoZXJDaGFpbmluZz0iQ2hhaW5pbmdNb2RlQ0JDIiBoYXNoQWxnb3JpdGhtPSJTSEEx
+IiBzYWx0VmFsdWU9IjdjdWNRUzRiUUxtdlpWWTFZMzRNZHc9PSIgZW5jcnlwdGVkVmVyaWZpZXJIYXNoSW5wdXQ9Ijd0U3A4b0NjWWJyK3YxRU1pQTdkMHc9PSIgZW5jcnlwdGVkVmVyaWZpZXJIYXNo
+VmFsdWU9InkrNUlIZHBJZWZUb3hIcmlNcld3dmhoZFptYVkzdWNmY1dNRUJoSDNFdDA9IiBlbmNyeXB0ZWRLZXlWYWx1ZT0iM0thUlB4YndERHNycVJYTG5nbzA1Zz09Ii8+PC9rZXlFbmNyeXB0b3I+
+PC9rZXlFbmNyeXB0b3JzPjwvZW5jcnlwdGlvbj4=
+"""
+
+const AGILE_OLD_LOCKED: str = """
+yAAAAAAAAAD/qWhZWro+Cnekcv0djw0XHV97/ucFzo3Ps0OIcMjWIMtEFrsj0V1KW3bmRoVXllxWofFLcXPgI+BrASmz1SRxPn79+SYvJQpjBx9uNXhTNUtc/JTn+lecr8laHf62K1L0JyEIz8hAc1F7
+fPFpifgCNd4MPVBDird9qznaGhiKURgMqZqwsgnIy/JX1k3jYwIHVw1qgPCv1LjNBY1XPzBrKRbf1GgRm+is5vuIRQ7112nPaXJ4VcHXvzDfvJHvtx6wW+t7QJhj7K+u1KiIH5YB
+"""
+
+const AGILE_NEW_ABOUT: str = """
+BAAEAEAAAAA8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+DQo8ZW5jcnlwdGlvbiB4bWxucz0iaHR0cDovL3NjaGVtYXMubWljcm9zb2Z0LmNvbS9v
+ZmZpY2UvMjAwNi9lbmNyeXB0aW9uIiB4bWxuczpwPSJodHRwOi8vc2NoZW1hcy5taWNyb3NvZnQuY29tL29mZmljZS8yMDA2L2tleUVuY3J5cHRvci9wYXNzd29yZCI+PGtleURhdGEgc2FsdFNpemU9
+IjE2IiBibG9ja1NpemU9IjE2IiBrZXlCaXRzPSIyNTYiIGhhc2hTaXplPSI2NCIgY2lwaGVyQWxnb3JpdGhtPSJBRVMiIGNpcGhlckNoYWluaW5nPSJDaGFpbmluZ01vZGVDQkMiIGhhc2hBbGdvcml0
+aG09IlNIQTUxMiIgc2FsdFZhbHVlPSJlcWlyNUcvZkxwWUp2NlhwM1pHVUlnPT0iLz48ZGF0YUludGVncml0eSBlbmNyeXB0ZWRIbWFjS2V5PSJXTGQxYnhIY0ZwL1hlL3JaZ2FFZkV1OTBVRzYrajAr
+Q0lWbUlZZ2k5SGc0UFFJM3FndWQxU2hSQktjUWhFSllyVklDSVBYVU1KNU91ODE5WUljYmJwdz09IiBlbmNyeXB0ZWRIbWFjVmFsdWU9IkZUVzdwL2J2eUdzVW5PeTN0Mlo3NTBiNVpXSFhjVFBkdmd0
+RE5WNCs5Q1EzY3h5WjE2emJ3OHd2ZHJjcEpOeWlXM3hyb0hCWTdJYUxCK2Y2K0xNS2dBPT0iLz48a2V5RW5jcnlwdG9ycz48a2V5RW5jcnlwdG9yIHVyaT0iaHR0cDovL3NjaGVtYXMubWljcm9zb2Z0
+LmNvbS9vZmZpY2UvMjAwNi9rZXlFbmNyeXB0b3IvcGFzc3dvcmQiPjxwOmVuY3J5cHRlZEtleSBzcGluQ291bnQ9IjEwMDAiIHNhbHRTaXplPSIxNiIgYmxvY2tTaXplPSIxNiIga2V5Qml0cz0iMjU2
+IiBoYXNoU2l6ZT0iNjQiIGNpcGhlckFsZ29yaXRobT0iQUVTIiBjaXBoZXJDaGFpbmluZz0iQ2hhaW5pbmdNb2RlQ0JDIiBoYXNoQWxnb3JpdGhtPSJTSEE1MTIiIHNhbHRWYWx1ZT0ib2Z1YU5kTUJX
+OXhYZ3c3bkppMFBKdz09IiBlbmNyeXB0ZWRWZXJpZmllckhhc2hJbnB1dD0iYXFhTmRDdzJGdjlNREg3R0hpVldhdz09IiBlbmNyeXB0ZWRWZXJpZmllckhhc2hWYWx1ZT0iR3BMSDFlYnlIcms4eUhW
+YXJ4ZnBxZXBLa3ZvVVcwbzhOQWpwakZmdHkva2pJS2RxRDFJNXVZTlIzWlpOc2ZBQitoMWFQaEtTQ1ZnSXM1REVjSUNTK1E9PSIgZW5jcnlwdGVkS2V5VmFsdWU9ImRXbDNVazZ1YkFJMGUvZ3ppNnJE
+SFVlbmhhMnA0NnJVUmQ0Y3l5eWo5a3M9Ii8+PC9rZXlFbmNyeXB0b3I+PC9rZXlFbmNyeXB0b3JzPjwvZW5jcnlwdGlvbj4=
+"""
+
+const AGILE_NEW_LOCKED: str = """
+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
+"""

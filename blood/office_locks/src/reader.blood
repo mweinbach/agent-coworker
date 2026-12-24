@@ -1,0 +1,27 @@
+/// Reads the numbers that say how a file is locked. They can end early in a damaged file.
+namespace office_locks
+
+/// What is left. Every read takes its part off the front, or gives nothing and takes nothing.
+@derive(Copy)
+struct Reader { data: [u8], at: u64 = 0 }
+
+fn Reader.rest(r: Reader) -> [u8] { r.data[r.at..] }
+
+fn Reader.take(mut r: Reader, count: u64) -> Option<[u8]> {
+    if count > r.data.len - r.at { return .None }
+    let from = r.at
+    r.at += count
+    .Some(r.data[from..from + count])
+}
+
+/// A number of up to eight bytes, the lowest first.
+fn Reader.number(mut r: Reader, count: u64) -> Option<u64> {
+    let own = r.take(count)?
+    let value: u64 = 0
+    for i in 0..count { value |= own[i].to_u64() << (8 * i) }
+    .Some(value)
+}
+
+fn Reader.u16(mut r: Reader) -> Option<u16> { .Some(r.number(2)?.to_u16()) }
+
+fn Reader.u32(mut r: Reader) -> Option<u32> { .Some(r.number(4)?.to_u32()) }

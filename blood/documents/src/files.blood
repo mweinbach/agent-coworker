@@ -199,8 +199,9 @@ pub fn edit_file(
         let fitted = doc_files.fit_file_kind(move new, new_name) catch { doc_files.Error { message } => fail Error { message } }
         apply(mut fonts, fitted, ops, options, progress)?
     } else {
-        let new = apply(mut fonts, bytes, ops, options, progress)?
-        if is_same_name(name, new_name) { check_same_file(bytes, new.docx, removes_signature, is_overriding)? }
+        let own = without_own_lock(bytes)? ?? bytes.to_vec()
+        let new = apply(mut fonts, own, ops, options, progress)?
+        if is_same_name(name, new_name) { check_same_file(own, new.docx, removes_signature, is_overriding)? }
         new
     }
     if is_overriding && edited.docx.formats.settings.protection.is_restricting() {

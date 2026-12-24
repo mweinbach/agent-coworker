@@ -11,6 +11,7 @@
 ///
 /// For everything else:
 /// - [[open]] opens a file of any format, and [[to_docx]] makes a `.docx` of one. [[to_text]] is a file as Markdown.
+/// - [[unlock]] opens a file with its password. All others fail for it, and [[Error.needs_password]] says so.
 /// - [[to_markdown]], [[blocks]] and [[preview]] read a document that is open. Blocks have the ids that `doc_edit` takes.
 /// - [[Layout]] is a document with its pages, laid out in steps. [[lay_out]] is all of that at once.
 /// - [[apply]], [[create]] and [[finish_edits]] are those of `doc_edit` with the right pages in tables of contents.
@@ -35,6 +36,9 @@
 /// - Documents that Word saved as XML open, of 2003 and of today, and web pages and web archives (`.html`, `.mht`), which often are
 ///   named `.doc`. Changes to them go to a new `.docx`. Pictures of a page are never fetched, so only those in an archive or in the page itself
 ///   are there. Rust fails for all of these with a message about ZIP.
+/// - Files with a password open with it, and become a `.docx` without: `.docx` and its relatives, `.doc` of Word 6 to 2003, `.odt` and
+///   `.ott`. One that was changed after it was locked is refused, as far as its lock shows that. What Office locks by itself, because only
+///   changes need a password, opens without asking. Rust opens none of them.
 /// - An older workbook or presentation is named as such. Rust only says that it is no Word document.
 /// - Pages are laid out as far as they are needed. Rust lays out all of a document for the first one.
 /// - The numbers in a table of contents are looked up again when they moved the pages, up to 4 times. Rust does it once.

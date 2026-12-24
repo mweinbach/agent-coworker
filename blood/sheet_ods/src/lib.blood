@@ -5,7 +5,8 @@
 ///
 /// Different from Rust on purpose:
 /// - Files with a password open with it ([[convert_locked_ods_package]]): those of OpenOffice with Blowfish, those with AES, and the
-///   newest ones of LibreOffice, which lock the whole package. Rust opens none of them.
+///   newest ones of LibreOffice, which lock the whole package. A file where only the macros have a password opens without it. One that was changed after
+///   it was locked is refused, or has a note when nothing shows that. Rust opens none of them.
 /// - Names that Excel reads as a cell or a value, such as `R2C3`, `RC` and `TRUE`, get an underscore, also in all formulas that use them.
 ///   Rust keeps them, and Excel repairs the file.
 /// - Pivot tables stay pivot tables when their data is in this workbook, with fields, groups, filters, subtotals and values. The file

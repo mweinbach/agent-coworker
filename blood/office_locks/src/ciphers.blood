@@ -1,6 +1,6 @@
 /// The ciphers of files with a password that the standard library does not have. They are here to read what others locked, and
 /// not to keep anything secret: most of them are weak by now.
-namespace sheet_older
+namespace office_locks
 
 const AES_BLOCK: u64 = 16
 /// Rounds of a password between two looks at whether the person has given up.

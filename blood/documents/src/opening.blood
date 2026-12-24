@@ -27,6 +27,55 @@ priv fn restricted(move parts: doc_files.wml.Parts, move notes: Vec<str>, move p
     Read { parts, notes }
 }
 
+/// Whether a file could not be opened because it has a password, which [[unlock]] takes.
+pub fn Error.needs_password(e: Error) -> bool { e.message == doc_older.PASSWORD || e.message == doc_odt.PASSWORD }
+
+/// Whether the password for [[unlock]] was another one.
+pub fn Error.has_wrong_password(e: Error) -> bool { e.message == office_locks.WRONG_PASSWORD }
+
+/// Opens a file with its password, and gives a new `.docx` without one for all other functions here. Macros and what the author
+/// restricted come along as from a file without a password. A note says that the password is gone, so nobody should write the new
+/// file over the old one without asking. A file that has no password is converted like the others.
+pub fn unlock(bytes: [u8], password: str, progress: office_files.Progress) -> Converted fails { Error } {
+    let office_locks.Unlocked { bytes: own, notes } = without_lock(bytes, .Some(password.clone()), progress)?
+    let made = to_docx(own)? ?? {
+        // The package can hold something else, which is said now and not when it is opened.
+        let _ = open_docx(own.clone())?
+        Converted { bytes: own, notes: [] }
+    }
+    for note in notes { made.notes.push(note.clone()) }
+    made.notes.push("$NO_PASSWORD")
+    made
+}
+
+const NO_PASSWORD: str = "The new file has no password."
+
+/// The file without its lock. One that has none stays as it is. Without a password it opens what Office opens without asking.
+fn without_lock(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> office_locks.Unlocked fails { Error } {
+    let own_words = doc_older.PASSWORD
+    try {
+        if office_locks.is_locked_package(bytes) { return office_locks.unlock_package_with_notes(bytes, password, progress)? }
+        if doc_older.is_locked(bytes) { return office_locks.Unlocked { bytes: doc_older.unlock(bytes, password, progress)?, notes: [] } }
+        if doc_odt.is_locked(bytes) {
+            own_words = doc_odt.PASSWORD
+            return doc_odt.unlock(bytes, password, progress)?
+        }
+    } catch { office_locks.Error { message } => {
+        // Word may know a lock that nobody here does, or read a damaged one, so the same advice fits.
+        let is_closed = message == office_locks.PASSWORD_PROTECTED
+            || password.is_none() && (message == office_locks.UNKNOWN_LOCK || message == office_locks.DAMAGED)
+        fail error(if is_closed { own_words } else { message })
+    } }
+    office_locks.Unlocked { bytes: bytes.to_vec(), notes: [] }
+}
+
+/// The file inside one that Office locks by itself, because only changes to it need a password, and opens without asking. None for
+/// one that has no lock. Fails for one that needs a password.
+fn without_own_lock(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
+    if !office_locks.is_locked_package(bytes) && !doc_older.is_locked(bytes) { return .None }
+    .Some(without_lock(bytes, .None, office_files.Progress.new())?.bytes)
+}
+
 /// Reads a `.doc`, `.rtf` or `.odt` file. None when it is none of these, going by its contents.
 fn read_other(bytes: [u8]) -> Option<Read> fails { Error } {
     try {
@@ -84,6 +133,7 @@ pub fn is_convertible(bytes: [u8]) -> bool {
 /// Makes a Word document of a `.doc`, `.rtf` or `.odt` file, of a document as XML, or of a web page. None when it is none of these,
 /// going by its contents.
 pub fn to_docx(bytes: [u8]) -> Option<Converted> fails { Error } {
+    if without_own_lock(bytes)? is .Some(own) { return .Some(to_docx(own)? ?? Converted { bytes: own, notes: [] }) }
     let .Some(read) = read_other(bytes)? else { return read_one_file(bytes)? }
     let Read { parts, notes } = move read
     .Some(Converted { bytes: doc_files.wml.Parts.build(move parts) catch { doc_files.Error { message } => fail Error { message } }, notes })
@@ -107,6 +157,7 @@ fn open_docx(move bytes: Vec<u8>) -> doc_files.Docx fails { Error } {
 ///
 /// It takes less of a file than [[open]], so this works for some that are too long or too damaged for that.
 pub fn plain_text(bytes: [u8]) -> Option<str> fails { Error } {
+    if without_own_lock(bytes)? is .Some(own) { return plain_text(own)? }
     try {
         if doc_older.is_doc(bytes) {
             let text = doc_older.plain_text(bytes) catch { doc_files.Error { message } => fail unread(bytes, message) }

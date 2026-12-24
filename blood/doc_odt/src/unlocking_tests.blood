@@ -1,0 +1,142 @@
+/// Files with a password. A Python program with ciphers of OpenSSL locked them, as OpenDocument and LibreOffice say. Files that
+/// LibreOffice itself locked opened too, but they are not ours to give away.
+namespace doc_odt
+
+const PASSWORD_OF_ALL: str = "Grüße 1"
+
+fn odt_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { office_fixtures.bytes("interop/doc_odt/locked_$name.odt")? }
+
+fn unlocked(bytes: [u8], password: str) -> office_locks.Unlocked fails { office_locks.Error } {
+    unlock(bytes, .Some(password.clone()), office_files.Progress.new())?
+}
+
+/// What unlocking says: the message, or the notes.
+fn said(bytes: [u8], password: str) -> str {
+    let made = unlocked(bytes, password) catch { office_locks.Error { message } => return message }
+    std.text.join(made.notes, "|")
+}
+
+/// The new Word document.
+fn file_of(bytes: [u8]) -> Vec<u8> fails { doc_files.Error } {
+    let Converted { parts, .. } = read(bytes)?
+    doc_files.wml.Parts.build(move parts)?
+}
+
+/// The file with something else in its manifest.
+fn with_manifest(bytes: [u8], from: str, to: str) -> Vec<u8> fails { office_files.Error } {
+    let package = office_files.Package.open(bytes.to_vec(), .Word)?
+    let text = package.text(MANIFEST)?
+    assert text.contains(from)
+    package.set(MANIFEST, std.bytes.of_str(text.replace(from, to)))
+    package.save()?
+}
+
+fn with_part(bytes: [u8], name: str, part: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let package = office_files.Package.open(bytes.to_vec(), .Word)?
+    package.set(name, part)
+    package.save()?
+}
+
+test "locked documents open with their password" {
+    provide { std.sys.Host } {
+        let plain = odt_file("plain")?
+        let wanted = read(plain)?
+        assert plain_text(plain)?.starts_with("# Secret plan\nNobody changes this.\nLine 0: ")
+        for own in [("blowfish", ""), ("aes", office_locks.CLOSED_MACROS), ("whole", "")] {
+            let file = odt_file(own.0)?
+            assert is_locked(file) && is_odt(file)
+            assert problem_of(file) == "$PASSWORD"
+            let none = (try unlock(file, .None, office_files.Progress.new())).err()
+            assert none is .Some(e) && e.needs_password()
+            for wrong in ["Grüße 2", ""] {
+                let refused = (try unlocked(file, wrong)).err()
+                assert refused is .Some(e) && e.has_wrong_password()
+            }
+            assert said(file, PASSWORD_OF_ALL) == own.1
+            let open = unlocked(file, PASSWORD_OF_ALL)?.bytes
+            let made = read(open)?
+            assert !is_locked(open) && made.notes == wanted.notes && plain_text(open)? == plain_text(plain)?
+            assert file_of(open)? == file_of(plain)?
+        }
+        assert unlocked(plain, "any")?.bytes == plain
+    }
+}
+
+test "a password of macros alone doesn't keep anybody from reading" {
+    provide { std.sys.Host } {
+        let file = odt_file("macros")?
+        assert !is_locked(file) && plain_text(file)? == plain_text(odt_file("plain")?)?
+        assert unlocked(file, "any")?.bytes == file
+    }
+}
+
+test "changed files don't open as if nothing was wrong" {
+    provide { std.sys.Host } {
+        for name in ["blowfish", "aes"] {
+            let file = odt_file(name)?
+            let package = office_files.Package.open(file.clone(), .Word)?
+            // The first part shows that the password is right, so the second one is damaged.
+            let part = package.read("styles.xml")?
+            part[20] = part[20] ^ 1
+            assert said(with_part(file, "styles.xml", part)?, PASSWORD_OF_ALL) == office_locks.CHANGED
+            let long = package.read("content.xml")?
+            // The sum is only over the start of a part. Behind that, the size and the packing can show it.
+            long[1500] = long[1500] ^ 1
+            let end = said(with_part(file, "content.xml", long)?, PASSWORD_OF_ALL)
+            assert end == office_locks.CHANGED || end == office_locks.DAMAGED
+        }
+        let whole = office_files.Package.open(odt_file("whole")?, .Word)?.read(office_locks.WHOLE_PACKAGE)?
+        whole[whole.len() / 2] = whole[whole.len() / 2] ^ 1
+        assert said(with_part(odt_file("whole")?, office_locks.WHOLE_PACKAGE, whole)?, PASSWORD_OF_ALL) == office_locks.WRONG_PASSWORD
+    }
+}
+
+test "what nobody can check gets a note" {
+    provide { std.sys.Host } {
+        let file = odt_file("blowfish")?
+        let bare = with_manifest(file, "manifest:checksum=", "manifest:nothing=")?
+        assert said(bare, PASSWORD_OF_ALL) == office_locks.NO_SUM
+        // Without a sum, unpacking shows that the password is wrong.
+        assert said(bare, "Grüße 2") == office_locks.WRONG_PASSWORD
+        let more = with_part(file, "Object 1/content.xml", b"<a/>")?
+        assert said(more, PASSWORD_OF_ALL) == "${office_locks.OPEN_PARTS}Object 1/content.xml."
+        assert said(with_part(file, "Thumbnails/thumbnail.png", b"x")?, PASSWORD_OF_ALL) == ""
+        // A wrong size is a sign too.
+        let package = office_files.Package.open(file.clone(), .Word)?
+        let text = package.text(MANIFEST)?
+        let at = text.find("manifest:size=\"")? + 15
+        let end = text.find_from("\"", at)?
+        assert said(with_manifest(file, text[at - 15..end + 1], "manifest:size=\"77\"")?, PASSWORD_OF_ALL) == office_locks.CHANGED
+        assert said(with_manifest(file, text[at - 15..end + 1], "manifest:size=\"0\"")?, PASSWORD_OF_ALL) == ""
+    }
+}
+
+test "damaged and greedy locks of documents end with a message" {
+    provide { std.sys.Host } {
+        for own in [
+            ("aes", "iteration-count=\"2000\"", "iteration-count=\"4000000000\""), ("aes", "iteration-count=\"2000\"", "iteration-count=\"0\""),
+            ("aes", "iteration-count=\"2000\"", "iteration-count=\"99999999999999999999999\""), ("aes", "manifest:salt=\"", "manifest:salt=\"!"),
+            ("aes", "manifest:salt=\"", "manifest:salt=\"\" x=\""), ("aes", "aes256-cbc", "aes512-cbc"), ("aes", "PBKDF2", "PGP"),
+            ("whole", "argon2-memory=\"1024\"", "argon2-memory=\"524289\""), ("whole", "argon2-memory=\"1024\"", "argon2-memory=\"0\""),
+            ("whole", "argon2-memory=\"1024\" ", "argon2-memory=\"524288\" "), ("whole", "argon2-lanes=\"4\"", "argon2-lanes=\"70000\""),
+            ("whole", "argon2-iterations=\"3\"", "argon2-iterations=\"4294967296\""), ("whole", "initialisation-vector=\"", "initialisation-vector=\"AAAA"),
+        ] {
+            let file = with_manifest(odt_file(own.0)?, own.1, own.2)?
+            if own.2 == "argon2-memory=\"524288\" " { file = with_manifest(file, "argon2-iterations=\"3\"", "argon2-iterations=\"5\"")? }
+            assert said(file, PASSWORD_OF_ALL) == office_locks.UNKNOWN_LOCK
+            assert problem_of(file) == "$PASSWORD"
+        }
+        // A part that is named twice is unlocked once.
+        let twice = with_manifest(odt_file("aes")?, "</manifest:manifest>", "<manifest:file-entry manifest:full-path=\"CONTENT.xml\"><manifest:encryption-data/></manifest:file-entry></manifest:manifest>")?
+        assert !said(twice, PASSWORD_OF_ALL).contains(PASSWORD_OF_ALL)
+        for i in 0..24u64 {
+            let file = odt_file("blowfish")?
+            let cut = file[..file.len() * i / 24].to_vec()
+            assert !is_locked(cut) && said(cut, PASSWORD_OF_ALL) == ""
+        }
+        let progress = office_files.Progress.new()
+        progress.stop()
+        let stopped = (try unlock(odt_file("aes")?, .Some("$PASSWORD_OF_ALL"), progress)).err()
+        assert stopped is .Some(e) && !e.needs_password() && !e.has_wrong_password()
+    }
+}

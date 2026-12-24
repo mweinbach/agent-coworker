@@ -63,7 +63,7 @@ struct Reader {
 /// Whether the package is an OpenDocument file and not one of Office. Texts and drawings have the same parts, and one that is locked
 /// as a whole has only one.
 pub fn is_ods(package: office_files.Package) -> bool {
-    (package.has("content.xml") || package.has(WHOLE_PACKAGE)) && !package.has(office_files.CONTENT_TYPES)
+    (package.has("content.xml") || package.has(office_locks.WHOLE_PACKAGE)) && !package.has(office_files.CONTENT_TYPES)
 }
 
 /// Converts an .ods. `progress` can stop it, and then it fails with `office_files.STOPPED`.
@@ -77,7 +77,7 @@ pub fn convert_ods_package(move package: office_files.Package, progress: office_
     convert_opened(package, .None, progress) catch { office_files.Error { message } => fail sheet_older.Error { message }, sheet_older.Error { message } => fail sheet_older.Error { message } }
 }
 
-/// Like [[convert_ods_package]] for a file with a password. Fails with `sheet_older.WRONG_PASSWORD` when it is another one. The
+/// Like [[convert_ods_package]] for a file with a password. Fails with `office_locks.WRONG_PASSWORD` when it is another one. The
 /// new file has none.
 pub fn convert_locked_ods_package(move package: office_files.Package, password: str, progress: office_files.Progress) -> sheet_older.Converted fails { sheet_older.Error } {
     convert_opened(package, .Some("$password"), progress) catch {
@@ -89,7 +89,11 @@ pub fn convert_locked_ods_package(move package: office_files.Package, password: 
 fn convert_opened(
     move package: office_files.Package, password: Option<str>, progress: office_files.Progress,
 ) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
-    let book = convert_package(unlocked(package, password, progress)?, Limits {}, progress)?
+    let office_locks.UnlockedPackage { package: own, notes } = office_locks.unlock_open_document(package, password, progress) catch {
+        office_locks.Error { message } => fail failed(message)
+    }
+    let book = convert_package(own, Limits {}, progress)?
+    for note in notes { book.note(note) }
     book.finish()?
 }
 

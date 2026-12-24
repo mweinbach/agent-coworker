@@ -1,0 +1,354 @@
+/// OpenDocument files with a password. Each part is locked by itself, after it was compressed, and the manifest says how. Newer files
+/// of LibreOffice have one locked part instead, with the whole package in it.
+namespace office_locks
+
+const MANIFEST: str = "META-INF/manifest.xml"
+/// The one part of a package that is locked as a whole.
+pub const WHOLE_PACKAGE: str = "encrypted-package"
+const MAX_LOCKED_PARTS: u64 = 20_000
+/// Rounds that all keys of a file may ask for together.
+const MAX_ALL_ROUNDS: u64 = 40_000_000
+/// What Argon2 may use: 512 megabytes.
+const MAX_MEMORY_KIB: u64 = 524_288
+const MAX_LANES: u64 = 64
+const MAX_PASSES: u64 = 64
+/// What the passes of Argon2 may write for all keys of a file: one gigabyte. Nothing can stop it on the way,
+/// and this takes one second, or five in a build for tests.
+const MAX_ALL_MEMORY_KIB: u64 = 1_048_576
+/// The sum of a part is only over its start.
+const SUMMED: u64 = 1024
+
+const MAX_RATIO: u64 = 60
+const SMALL_PART: u64 = 64 << 20
+const BYTES_PER_LOOK: u64 = 1 << 20
+
+/// A note about parts of a file that nobody locked.
+pub const OPEN_PARTS: str = "Parts of the file were not locked with the password, so somebody may have added or changed them: "
+/// A note about macros, most likely with a password of their own.
+pub const CLOSED_MACROS: str = "The password does not open some of the macros, so they stay locked."
+const TOO_MANY_PARTS: str = "The locked file has too many parts to be opened."
+
+/// The cipher of a part.
+@derive(Copy, Eq)
+enum Cipher { Blowfish, AesChain, AesGcm }
+
+/// How the key of a part is made of the password.
+struct Lock {
+    cipher: Cipher
+    start: Vec<u8>
+    /// Whether the password goes in as its SHA-256 and not as its SHA-1.
+    is_newer: bool
+    is_argon: bool = false
+    key_bytes: u64
+    salt: Vec<u8>
+    rounds: u64
+    memory: u64 = 0
+    lanes: u64 = 0
+    /// The sum of the part before it was locked. The newest cipher has its own.
+    sum: Vec<u8>
+}
+
+/// An attribute with any of the prefixes that the programs use.
+fn manifest_attr(x: office_files.Xml, e: office_files.NodeId, name: str) -> Option<str> {
+    for space in ["manifest", "loext"] { if x.attr(e, "$space:$name") is .Some(value) { return .Some(value) } }
+    .None
+}
+
+/// The part of a name behind its last `#`, as in `http://www.w3.org/2001/04/xmlenc#aes256-cbc`, in small letters.
+fn short_name(name: str) -> str {
+    let at = name.rfind("#") catch { std.NotFound { .. } => return std.text.lower(name) }
+    std.text.lower(name[at + 1..])
+}
+
+fn lock_count(x: office_files.Xml, e: office_files.NodeId, name: str) -> Option<u64> {
+    let text = manifest_attr(x, e, name)?
+    .Some(std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+fn bytes_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> Option<Vec<u8>> {
+    let text = manifest_attr(x, e, name)?
+    .Some(std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard) catch { std.Malformed { .. } => return .None })
+}
+
+/// None when it is a lock that nobody here knows.
+fn Lock.read(x: office_files.Xml, about: office_files.NodeId) -> Option<Lock> {
+    let how = x.child(about, "algorithm")?
+    let key = x.child(about, "key-derivation")?
+    let name = short_name(manifest_attr(x, how, "algorithm-name")?)
+    let cipher: Cipher = .Blowfish
+    let key_bytes: u64 = 16
+    match name {
+        "blowfish cfb" => {}
+        "aes128-cbc" | "aes192-cbc" | "aes256-cbc" => cipher = .AesChain
+        "aes128-gcm" | "aes256-gcm" => cipher = .AesGcm
+        _ => return .None
+    }
+    if name.contains("192") { key_bytes = 24 }
+    if name.contains("256") { key_bytes = 32 }
+    if cipher == .Blowfish { key_bytes = lock_count(x, key, "key-size") ?? 16 }
+    if key_bytes == 0 || key_bytes > 56 { return .None }
+    let is_newer = if x.child(about, "start-key-generation") is .Some(own) {
+        let hash = short_name(manifest_attr(x, own, "start-key-generation-name") ?? "sha1")
+        if hash != "sha1" && hash != "sha256" { return .None }
+        hash == "sha256"
+    } else { false }
+    let way = manifest_attr(x, key, "key-derivation-name")?
+    let l = Lock {
+        cipher, start: bytes_of(x, how, "initialisation-vector")?, is_newer, key_bytes, salt: bytes_of(x, key, "salt")?, rounds: 0,
+        sum: bytes_of(x, about, "checksum") ?? [],
+    }
+    if way == "PBKDF2" || way.ends_with("#pbkdf2") {
+        l.rounds = lock_count(x, key, "iteration-count")?
+    } else if way.ends_with("argon2id") {
+        l.is_argon = true
+        l.rounds = lock_count(x, key, "argon2-iterations")?
+        l.memory = lock_count(x, key, "argon2-memory")?
+        l.lanes = lock_count(x, key, "argon2-lanes")?
+        if l.memory > MAX_MEMORY_KIB || l.lanes > MAX_LANES || l.rounds > MAX_PASSES { return .None }
+    } else {
+        return .None
+    }
+    let wanted: u64 = match cipher { .Blowfish => 8, .AesChain => 16, .AesGcm => 12 }
+    if l.start.len() != wanted || l.rounds == 0 || l.salt.is_empty() || l.salt.len() > MAX_SALT { return .None }
+    .Some(l)
+}
+
+/// Keys that were made already. All parts of a file can have the same, and each takes long.
+struct Keys { password: str, made: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new(), rounds: u64 = 0, memory: u64 = 0 }
+
+fn Keys.of(mut k: Keys, lock: Lock, progress: office_files.Progress) -> Vec<u8> fails { Error, office_files.Error } {
+    let name = "${lock.is_newer} ${lock.is_argon} ${lock.rounds} ${lock.memory} ${lock.lanes} ${lock.key_bytes} ${std.enc.base64_str(lock.salt, .Standard)}"
+    if k.made.get_cloned(name) is .Some(own) { return own }
+    if lock.is_argon {
+        // Both have limits of their own, so none of this overflows.
+        k.memory += lock.memory * lock.rounds
+    } else {
+        // Every 20 bytes of a key take all rounds again.
+        k.rounds += std.num.min(lock.rounds, MAX_ALL_ROUNDS + 1) * ((lock.key_bytes + 19) / 20)
+    }
+    if k.rounds > MAX_ALL_ROUNDS || k.memory > MAX_ALL_MEMORY_KIB { fail error(UNKNOWN_LOCK) }
+    progress.add(0)?
+    let text = std.bytes.of_str(k.password)
+    let first = if lock.is_newer { std.crypto.sha256(text)[..].to_vec() } else { std.crypto.sha1(text)[..].to_vec() }
+    let own = if lock.is_argon {
+        std.crypto.argon2id(first, lock.salt, lock.memory.to_u32(), lock.rounds.to_u32(), lock.lanes.to_u32(), lock.key_bytes) catch {
+            _ => fail error(UNKNOWN_LOCK)
+        }
+    } else { stretched_key(first, lock.salt, lock.rounds, lock.key_bytes, progress)? }
+    k.made.insert(name, own.clone())
+    own
+}
+
+/// Whether there is something that shows whether the password is right.
+fn Lock.has_sum(lock: Lock) -> bool { !lock.sum.is_empty() || lock.cipher == .AesGcm }
+
+/// The unlocked bytes, still compressed, or None when the password is not right.
+fn Lock.open(lock: Lock, key: [u8], locked: [u8], progress: office_files.Progress) -> Option<Vec<u8>> fails { office_files.Error } {
+    match lock.cipher {
+        .Blowfish => {
+            let out = locked.to_vec()
+            Blowfish.new(key).unlock_stream(lock.start, mut out)
+            if lock.is_right(out) { .Some(out) } else { .None }
+        }
+        .AesChain => {
+            let out = locked.to_vec()
+            if out.is_empty() || out.len() % 16 != 0 { return .None }
+            let r = AesReader.new(key) ?? return .None
+            let start = lock.start.clone()
+            let at: u64 = 0
+            while at < out.len() {
+                progress.add(0)?
+                let to = std.num.min(at + BYTES_PER_LOOK, out.len())
+                r.unlock_chain(start, mut out[at..to])
+                start = locked[to - 16..to].to_vec()
+                at = to
+            }
+            // The last byte says how many were added to fill the last block.
+            let filled = out[out.len() - 1].to_u64()
+            if filled == 0 || filled > 16 { return .None }
+            out.truncate(out.len() - filled)
+            if lock.is_right(out) { .Some(out) } else { .None }
+        }
+        .AesGcm => {
+            // The start stands in front of the bytes too.
+            let has_start = locked.len >= lock.start.len() && locked[..lock.start.len()].to_vec() == lock.start
+            let own = (try std.crypto.AesGcmKey.new(key)).ok() ?? return .None
+            let out = std.bytes.Bytes.new()
+            let _ = (try own.open(lock.start, b"", locked[if has_start { lock.start.len() } else { 0 }..], mut out)).ok() ?? return .None
+            .Some(out.into_vec())
+        }
+    }
+}
+
+/// Compares the sum over the start of a part. A part without one is right when it can be unpacked.
+fn Lock.is_right(lock: Lock, bytes: [u8]) -> bool {
+    if lock.sum.is_empty() { return true }
+    let start = bytes[..std.num.min(bytes.len, SUMMED)]
+    std.crypto.ct_eq(lock.sum, std.crypto.sha1(start)[..]) || std.crypto.ct_eq(lock.sum, std.crypto.sha256(start)[..])
+        || std.crypto.ct_eq(lock.sum, std.crypto.sha1(bytes)[..]) || std.crypto.ct_eq(lock.sum, std.crypto.sha256(bytes)[..])
+}
+
+/// The manifest, whose names are the same in documents, workbooks and presentations. OpenOffice writes the type of the document in
+/// front of it.
+fn manifest_tree(text: str) -> office_files.Xml fails { office_files.Error } {
+    let from = try { text.find_from(">", text.find("<!DOCTYPE")?)? + 1 } catch { std.NotFound { .. } => 0 }
+    office_files.Xml.parse(text[from..].clone(), .Sheet) catch {
+        office_files.Error { message, .. } => fail office_files.Error { message: "$MANIFEST: $message" }
+    }
+}
+
+/// Whether a part belongs to the macros. A library of them can have a password of its own, and nobody needs that to read the document.
+fn is_macro_part(name: str) -> bool { name.starts_with("Basic/") || name.starts_with("Dialogs/") }
+
+/// Whether a manifest says that the document is locked. False when only macros are locked. One
+/// that is damaged counts as locked when it speaks of locks, as nobody could read the parts then either.
+pub fn is_locked_manifest(text: str) -> bool {
+    if !text.contains("encryption-data") { return false }
+    let x = manifest_tree(text) catch { office_files.Error { .. } => return true }
+    has_locked_document(x)
+}
+
+/// Whether there is a lock anywhere that isn't one of macros, also where no entry should be.
+fn has_locked_document(x: office_files.Xml) -> bool { x.find_all(x.root(), "encryption-data").len() > locked_entries(x, true).len() }
+
+/// Whether the parts of a package are locked, see [[is_locked_manifest]].
+pub fn is_locked_open_document(package: office_files.Package) -> bool {
+    if !package.has(MANIFEST) { return false }
+    is_locked_manifest(package.text(MANIFEST) catch { office_files.Error { .. } => return false })
+}
+
+/// The entries of all parts that are locked: those of the macros, or all others.
+fn locked_entries(x: office_files.Xml, of_macros: bool) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next = x.first_element(x.root())
+    while next is .Some(entry) {
+        next = x.next_element(entry)
+        if x.child(entry, "encryption-data").is_none() { continue }
+        if is_macro_part(manifest_attr(x, entry, "full-path") ?? "") == of_macros { out.push(entry) }
+    }
+    out
+}
+
+/// An OpenDocument file without its lock.
+pub struct UnlockedPackage {
+    /// The manifest says no more that something is locked.
+    pub package: office_files.Package
+    /// What nobody could check, in plain words.
+    pub notes: Vec<str>
+}
+
+/// The package without its lock. One that has none stays as it is. `package` has to be open with the dialect of its kind, as that decides
+/// how much is read. Fails with [[PASSWORD_PROTECTED]] without a password.
+pub fn unlock_open_document(
+    move package: office_files.Package, password: Option<str>, progress: office_files.Progress,
+) -> UnlockedPackage fails { Error } {
+    if !package.has(MANIFEST) { return UnlockedPackage { package, notes: [] } }
+    unlocked_parts(package, password, progress) catch {
+        office_files.Error { message } => fail Error { message }
+        Error { message } => fail Error { message }
+    }
+}
+
+/// What is known about a file after some of its parts were unlocked.
+@derive(Copy)
+struct Unlocking {
+    left: u64
+    /// Whether a sum has shown that the password is right.
+    is_sure: bool = false
+    has_no_sum: bool = false
+    count: u64 = 0
+}
+
+fn unlocked_parts(
+    move package: office_files.Package, password: Option<str>, progress: office_files.Progress,
+) -> UnlockedPackage fails { Error, office_files.Error } {
+    let x = manifest_tree(package.text(MANIFEST)?)?
+    if !has_locked_document(x) { return UnlockedPackage { package, notes: [] } }
+    let .Some(own) = password else { fail error(PASSWORD_PROTECTED) }
+    let entries = locked_entries(x, false)
+    if entries.is_empty() { fail error(DAMAGED) }
+    let keys = Keys { password: own.clone() }
+    let family: office_files.Family = match package.dialect() { .Word => .Document, .Sheet => .Workbook, .Slide => .Office }
+    let u = Unlocking { left: family.max_total() }
+    let locked: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_closed_macros = false
+    // The macros come last, when it is known whether the password is right.
+    for entry in locked_entries(x, true) { entries.push(entry) }
+    for entry in entries {
+        let .Some(about) = x.child(entry, "encryption-data") else { continue }
+        let name = manifest_attr(x, entry, "full-path") ?? ""
+        // A file that names a part twice would have the second lock taken off what is unlocked already.
+        if name.is_empty() || !package.has(name) || !locked.insert(std.text.ascii_lower_str(name)) { continue }
+        u.count += 1
+        if u.count > MAX_LOCKED_PARTS { fail error(TOO_MANY_PARTS) }
+        let is_macro = is_macro_part(name)
+        // Another password is nothing wrong there, so it has to be told apart from a change.
+        if is_macro { u.is_sure = false }
+        let bytes = u.unlocked_part(mut keys, x, entry, package.read(name)?, name, family, progress) catch {
+            Error { message } if is_macro && (message == WRONG_PASSWORD || message == UNKNOWN_LOCK) => {
+                has_closed_macros = true
+                continue
+            }
+            _ => ?
+        }
+        if name == WHOLE_PACKAGE {
+            let inner = office_files.Package.open(bytes, package.dialect())?
+            if is_locked_open_document(inner) { fail error(UNKNOWN_LOCK) }
+            return UnlockedPackage { package: inner, notes: u.notes([]) }
+        }
+        package.set(name, bytes)
+        x.detach(about)
+    }
+    let open: Vec<str> = []
+    for name in package.names() { if !locked.contains(std.text.ascii_lower_str(name)) && should_be_locked(name) { open.push(name.clone()) } }
+    package.set(MANIFEST, std.bytes.of_str(x.write()?))
+    let notes = u.notes(open)
+    if has_closed_macros { notes.push("$CLOSED_MACROS") }
+    UnlockedPackage { package, notes }
+}
+
+/// Unlocks and unpacks the part of an entry, and compares its size.
+fn Unlocking.unlocked_part(
+    mut u: Unlocking, mut keys: Keys, x: office_files.Xml, entry: office_files.NodeId, locked: [u8], name: str, family: office_files.Family,
+    progress: office_files.Progress,
+) -> Vec<u8> fails { Error, office_files.Error } {
+    let about = x.child(entry, "encryption-data") ?? fail error(DAMAGED)
+    let lock = Lock.read(x, about) ?? fail error(UNKNOWN_LOCK)
+    let key = keys.of(lock, progress)?
+    let bytes = u.open(lock, key, locked, name, family, progress)?
+    // Not all programs write the size, but those that do write the right one.
+    if lock_count(x, entry, "size") is .Some(size) { if size != bytes.len() && size != 0 { fail error(CHANGED) } }
+    bytes
+}
+
+/// The contents of a part. The first one that a sum fits shows that the password is right.
+fn Unlocking.open(
+    mut u: Unlocking, lock: Lock, key: [u8], locked: [u8], name: str, family: office_files.Family, progress: office_files.Progress,
+) -> Vec<u8> fails { Error, office_files.Error } {
+    let wrong = if u.is_sure { CHANGED } else { WRONG_PASSWORD }
+    let packed = lock.open(key, locked, progress)? ?? fail error(wrong)
+    if lock.has_sum() { u.is_sure = true } else { u.has_no_sum = true }
+    if name == WHOLE_PACKAGE && office_files.is_zip(packed) { return packed }
+    // A small part cannot fill up memory: no real one is that much smaller than what is in it.
+    let most = std.num.min(std.num.min(family.max_part(name), u.left), std.num.max(packed.len() * MAX_RATIO, SMALL_PART))
+    let out = std.compress.deflate.inflate_raw(packed, most) catch { _ => fail error(if u.is_sure { DAMAGED } else { WRONG_PASSWORD }) }
+    u.left -= out.len()
+    out
+}
+
+fn Unlocking.notes(u: Unlocking, open: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if u.has_no_sum { out.push("$NO_SUM") }
+    if !open.is_empty() {
+        let shown = std.text.join(open[..std.num.min(open.len(), MAX_NAMED)].to_vec(), ", ")
+        out.push("$OPEN_PARTS$shown${if open.len() > MAX_NAMED { ", ..." } else { "" }}.")
+    }
+    out
+}
+
+const MAX_NAMED: u64 = 5
+
+/// Whether a program that locks a file locks this part too. Older ones leave out what a list of files shows about it.
+fn should_be_locked(name: str) -> bool {
+    !(name == "mimetype" || name == "meta.xml" || name.ends_with("/") || name.starts_with("META-INF/") || name.starts_with("Thumbnails/"))
+}

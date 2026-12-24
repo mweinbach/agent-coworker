@@ -1,9 +1,15 @@
 /// The ciphers against the examples that were published with them.
-namespace sheet_older
+namespace office_locks
 
 fn as_hex(bytes: [u8]) -> str {
     let out = ""
     for i in 0..bytes.len { for half in [bytes[i] >> 4, bytes[i] & 15] { out.push("0123456789abcdef"[half.to_u64()..half.to_u64() + 1]) } }
+    out
+}
+
+fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push((std.num.parse_u64_radix(text[i * 2..i * 2 + 2], 16) ?? 0).to_u8()) }
     out
 }
 

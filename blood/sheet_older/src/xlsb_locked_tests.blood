@@ -1,0 +1,25 @@
+/// An .xlsb with a password.
+namespace sheet_older
+
+/// A workbook with macros that is locked as Excel does it today.
+fn locked_workbook() -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error, std.Malformed, std.sys.IoError, std.json.Bad, std.NotFound } {
+    let parts = office_fixtures.json("interop/sheet_older/locked.json")?
+    let file = office_files.CompoundFile.new(.Small)
+    for (name, key) in [("EncryptionInfo", "about"), ("EncryptedPackage", "locked")] {
+        file.put(name, std.enc.base64_decode_vec(std.bytes.of_str("${parts.get(key)?.as_str() ?? ""}"), .Standard)?)?
+    }
+    file.write()?
+}
+
+test "a locked .xlsb becomes a workbook" {
+    provide { std.sys.Host } {
+        let progress = office_files.Progress.new()
+        assert office_locks.unlock_package(locked_workbook()?, .Some("Grüße 1"), progress)? == office_fixtures.bytes("macros.xlsb")?
+        let made = convert_locked_xlsb(locked_workbook()?, "Grüße 1", true, progress)?
+        assert made.has_macros && what_is_wrong(made.bytes)? == ""
+        assert file_outcome(locked_workbook()?) == office_locks.PASSWORD_PROTECTED
+        progress.stop()
+        let end = try convert_locked_xlsb(locked_workbook()?, "Grüße 1", true, progress)
+        assert end.err() is .Some(why) && why.message == office_files.STOPPED
+    }
+}

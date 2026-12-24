@@ -18,15 +18,24 @@ pub fn convert_xlsb(move bytes: Vec<u8>, keeps_macros: bool, progress: office_fi
     convert_file(bytes, .None, keeps_macros, progress)?
 }
 
-/// Like [[convert_xlsb]] for a file with a password. Fails with [[WRONG_PASSWORD]] when it is another one.
+/// Like [[convert_xlsb]] for a file with a password. Fails with `office_locks.WRONG_PASSWORD` when it is another one.
 pub fn convert_locked_xlsb(move bytes: Vec<u8>, password: str, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
     convert_file(bytes, .Some("$password"), keeps_macros, progress)?
 }
 
 fn convert_file(move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
-    let own = if is_locked_package(bytes) { unlock_package(bytes, password, progress)? } else { bytes }
+    let notes: Vec<str> = []
+    let own = if office_locks.is_locked_package(bytes) {
+        let office_locks.Unlocked { bytes: package, notes: found } = office_locks.unlock_package_with_notes(bytes, password, progress) catch {
+            office_locks.Error { message } => fail error(message)
+        }
+        notes = found
+        package
+    } else { bytes }
     let package = office_files.Package.open(own, .Sheet) catch { office_files.Error { message } => fail error(message) }
-    convert_xlsb_package(package, keeps_macros, progress)?
+    let made = convert_xlsb_package(package, keeps_macros, progress)?
+    for note in notes { made.notes.push(note.clone()) }
+    made
 }
 
 /// The same for a file that is open already.

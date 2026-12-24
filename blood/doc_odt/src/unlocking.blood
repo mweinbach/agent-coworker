@@ -1,0 +1,22 @@
+/// Files with a password.
+namespace doc_odt
+
+/// Whether a file is OpenDocument text with a password.
+pub fn is_locked(bytes: [u8]) -> bool {
+    if !std.bytes.starts_with(bytes, b"PK") { return false }
+    let .Some(archive) = open(bytes) else { return false }
+    office_locks.is_locked_manifest(part_text(mut archive, MANIFEST) ?? "")
+}
+
+/// The same file without its password. One that has none stays as it is.
+pub fn unlock(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> office_locks.Unlocked fails { office_locks.Error } {
+    if !is_locked(bytes) { return office_locks.Unlocked { bytes: bytes.to_vec(), notes: [] } }
+    try {
+        let package = office_files.Package.open(bytes.to_vec(), .Word)?
+        let office_locks.UnlockedPackage { package: own, notes } = office_locks.unlock_open_document(package, password, progress)?
+        return office_locks.Unlocked { bytes: own.save()?, notes }
+    } catch {
+        office_files.Error { message } => fail office_locks.Error { message }
+        office_locks.Error { message } => fail office_locks.Error { message }
+    }
+}

@@ -10,9 +10,7 @@
 /// Many files named `.xls` are text: XML Spreadsheet 2003, web pages with tables, or web archives. [[text_book_of]] tells whether
 /// a file is one of them, and [[convert_text_book]] converts it.
 ///
-/// A file of Office 2007 or later with a password is a compound file with the package in it. [[is_locked_package]] tells so, and
-/// [[unlock_package]] gives the package, also for documents and presentations. The older ways to lock records are in
-/// [[RecordLock]].
+/// Files with a password are for `office_locks`, which gives them without their lock.
 ///
 /// Different from Rust on purpose:
 /// - A size of a font that is no number becomes the smallest size, where Rust writes "NaN" into the file.
@@ -34,8 +32,8 @@
 /// - Formulas with MMULT and LENB are read. Rust waits for another number of arguments, and only their values stay.
 ///
 /// And of `.xlsb` files:
-/// - A file with a password opens with [[convert_locked_xlsb]]. Without it, only what Excel opens without asking is opened. The sum
-///   that shows whether somebody changed a locked file is not compared.
+/// - A file with a password opens with [[convert_locked_xlsb]]. Without it, only what Excel opens without asking is opened. One
+///   that was changed after it was locked is refused, see `office_locks`.
 /// - [[convert_xlsb]] takes the progress that Rust has as a global.
 /// - Links to places in the workbook, such as `#Data!A1`, stay. Rust leaves them out of drawings, which then name a link that
 ///   isn't there, and makes an address of a file from those of cells.
@@ -72,7 +70,6 @@ pub struct Error { pub message: str }
 
 fn error(message: str) -> Error { Error { message: message.clone() } }
 
-pub const PASSWORD_PROTECTED: str = "The workbook is protected with a password."
 
 /// A workbook as .xlsx, or as .xlsm when it has macros.
 pub struct Converted {

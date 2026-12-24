@@ -1,0 +1,194 @@
+/// Files with a password. The numbers about the locks and the hashes of the locked streams are from a Python program written after the
+/// published formats, and those of the oldest lock from the functions of msoffcrypto-tool. Files of Word itself opened too, but nobody
+/// may give them away.
+namespace doc_older
+
+const PASSWORD_OF_ALL: str = "Grüße 1"
+const RC4_MD5: str = "AQABAIvpNDX7OTzTMimI+waJH8IjovaGfJjIm7sYgja6oyxYMNXUqUlrInwH1UwoBMi9SQ=="
+const RC4_40: str = "AgACAAwAAAB+AAAADAAAAAAAAAABaAAABIAAACgAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8KdcP/Y2GNO1Tou63p4fRhAFAAAADFD1uXuD9BlJoCbUNiVPTZ7cELJ"
+const RC4_128: str = "AgACAAQAAAB+AAAABAAAAAAAAAABaAAABIAAAIAAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8I2eehyLWL61txl1IxA/htIFAAAAHh+hijO1bjUqxCmXOQ1RB23NXxG"
+/// The password that Office tries by itself.
+const RC4_OWN: str = "AgACAAwAAAB+AAAADAAAAAAAAAABaAAABIAAAIAAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8JpLZpZ+GtS23gIcBBJkMz4FAAAAMAB0eBOVniTbwm8GowQn0XmDcyM"
+/// Title, author and so on, locked with [[RC4_128]].
+const LOCKED_SUMMARY: str = "wJq7A49lPraWZbsDDmU8tkkjmnl/0/D1l2UHEDcEWS/KUOSnNKmvJxmtWU/bE2Rkjqr9+N70xZLETq+7VYCuaKgKKeEbw1zO5cCdNva1pyDtN5jOmSo1HyNFzaNcmnA5jyG0O1TA7pNIycNv74IWk7WArD5GAJNbQLzD7hOOuDrztVKZLFl7zv2Yt/dikpqWLMmPwBn/Zyj4a08wd5PUclDR7qLCIKMyapq7AwNlPrYhI5p5f9Pj9JdlBxAyBAovvlCJp7ksUdWS4khfOYICZMONISGc9KiSnU7buz6AwWjHCinhc8Nczt/AnTbXtbwh7zeYzngucR9SRa6jOZodOblEuUlFtJ3nVL3CCoKCd5PAy/tIuu7l0fvzoX7hePpHdOEaLYmKjBtoUjKG"
+
+fn from_base64(text: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => {
+        assert false
+        []
+    } }
+}
+
+/// How to lock a file.
+struct NewLock { about: Vec<u8> = [], password: str = PASSWORD_OF_ALL }
+
+fn rc4_locked(about: str) -> NewLock { NewLock { about: from_base64(about) } }
+
+/// The same file with a lock, and a short hash of its locked streams. The numbers of the oldest lock are the same for each file.
+fn with_lock(plain: [u8], how: NewLock) -> (Vec<u8>, str) fails { office_files.Error, office_locks.Error } {
+    let file = office_files.CompoundFile.open(plain.to_vec())?
+    let main = file.read("WordDocument")?
+    let flags = std.bytes.load_u16_le(main, 0x0a).to_u64()
+    let table_name = if flags & 0x0200 != 0 { "1Table" } else { "0Table" }
+    let is_old = std.bytes.load_u16_le(main, 2).to_u64() < WORD_97
+    let head: u64 = if is_old { 0x34 } else { 0x44 }
+    let names: Vec<str> = ["WordDocument"]
+    for name in ["$table_name", "Data"] { if !is_old && file.is_stream(name) { names.push(name.clone()) } }
+    let streams: Vec<Vec<u8>> = [file.read(name)? for name in names]
+    let count = how.about.len()
+    let all: Vec<u8> = []
+    if count == 0 {
+        put_short(mut streams[0], 0x0a, flags | 0x8100)
+        put_long(mut streams[0], 0x0e, 0x9ccdd93a)
+        let lock = office_locks.PatternLock.read(0x9ccd, 0xd93a, .Some(how.password.clone()), .Windows1252)?
+        for i in 0..streams.len() { lock.unlock_document(mut streams[i], if i == 0 { head } else { 0 }) }
+    } else {
+        // The table gets the numbers in front, so everything in it moves.
+        for i in 0..std.bytes.load_u16_le(streams[0], 0x98).to_u64() {
+            let at = 0x9a + i * 8
+            let place = std.bytes.load_u32_le(streams[0], at).to_u64()
+            if std.bytes.load_u32_le(streams[0], at + 4) != 0 { put_long(mut streams[0], at, place + count) }
+        }
+        streams[1] = joined([how.about.clone(), streams[1].clone()])
+        put_short(mut streams[0], 0x0a, flags | 0x0100)
+        put_long(mut streams[0], 0x0e, count)
+        let lock = office_locks.Rc4Lock.read(how.about, .Some(how.password.clone()))?
+        for i in 0..streams.len() { lock.unlock_document(mut streams[i], if i == 0 { head } else if i == 1 { count } else { 0 }) }
+    }
+    for i in 0..streams.len() {
+        all.push_bytes(streams[i])
+        file.put(names[i], streams[i])?
+    }
+    (file.write()?, short_hash(all))
+}
+
+fn unlocked(bytes: [u8], password: str) -> Vec<u8> fails { office_locks.Error } { unlock(bytes, .Some(password.clone()), office_files.Progress.new())? }
+
+/// Why a file doesn't open, or that it does.
+fn refused(bytes: [u8], password: Option<str>) -> str {
+    let _ = unlock(bytes, password, office_files.Progress.new()) catch { office_locks.Error { message } => return message }
+    "opens"
+}
+
+/// All that is made of a file, to compare.
+fn all_made(bytes: [u8]) -> Vec<str> fails { office_files.Error } {
+    let made = build(bytes)?
+    let out: Vec<str> = [n.clone() for n in made.notes]
+    for name in made.parts.keys_cloned() { if made.parts.get_cloned(name) is .Some(part) { out.push("$name ${short_hash(part)}") } }
+    out.push(plain_text(bytes) catch { doc_files.Error { message } => message.clone() })
+    let all = restrictions(bytes) catch { doc_files.Error { .. } => return out }
+    out.push("${all.protection.is_restricting()}")
+    out
+}
+
+/// A document with macros, a password for changes, text in several pieces of 512 bytes, and small streams.
+fn full_doc() -> Vec<u8> fails { office_files.Error } {
+    let doc = restricted_doc([(7, 2)])
+    put_long(mut doc.settings, 78, doc_files.password_key("Geheim 1").to_u64())
+    for i in 0..60 { doc.para(BODY, [run("Paragraph $i of a secret document."), styled(" loud", b2(0x4a30, 2))]) }
+    let file = office_files.CompoundFile.open(doc.write()?)?
+    file.put("Data", joined([[(i % 251).to_u8() for i in 0..700]]))?
+    let macros = office_files.CompoundFile.open(new_macros()?)?
+    file.make_storage("Macros")?
+    for entry in macros.walk("") {
+        if entry.is_storage { file.make_storage("Macros/${entry.path}")? } else { file.put("Macros/${entry.path}", macros.read(entry.path)?)? }
+    }
+    file.write()?
+}
+
+test "locked files open with their password and are the same as before" {
+    provide { std.sys.Host } {
+        let files = older_files()?
+        let letter = files.read("textutil_letter.doc")?
+        let early = files.read("early_1.doc")?
+        let full = full_doc()?
+        assert all_made(full)?.len() > 5 && plain_text(full)?.contains("Paragraph 59 of a secret document. loud")
+        for own in [(RC4_MD5, "4b289f9f979eae36"), (RC4_40, "92c1400ac9157c17"), (RC4_128, "30ac74c2ca6bfe78"), ("", "6e249b13e72bbc33")] {
+            let (locked, hash) = with_lock(letter, rc4_locked(own.0))?
+            assert hash == own.1
+            for (plain, file) in [(letter.clone(), locked), (full.clone(), with_lock(full, rc4_locked(own.0))?.0)] {
+                assert is_locked(file) && !is_locked(plain)
+                assert refused(file, .None) == office_locks.PASSWORD_PROTECTED
+                assert refused(file, .Some("Grüße 2")) == office_locks.WRONG_PASSWORD
+                assert refused(file, .Some("")) == office_locks.WRONG_PASSWORD
+                assert outcome(file) == "$PASSWORD"
+                let open = unlocked(file, PASSWORD_OF_ALL)?
+                assert !is_locked(open) && all_made(open)? == all_made(plain)?
+            }
+        }
+        // Files of Word 6 and 95 know only the oldest lock.
+        let (locked, hash) = with_lock(early, NewLock {})?
+        assert hash == "0502afa4ca5d950f" && is_locked(locked)
+        assert outcome(locked) == "$PASSWORD" && refused(locked, .Some("x")) == office_locks.WRONG_PASSWORD
+        assert all_made(unlocked(locked, PASSWORD_OF_ALL)?)? == all_made(early)?
+        // One without a lock stays as it is, whatever the password.
+        assert unlocked(letter, "any")? == letter
+    }
+}
+
+test "a file that only Office's own password locks opens without asking" {
+    let plain = one_para([run("open to all")]).write()?
+    let (locked, _) = with_lock(plain, NewLock { about: from_base64(RC4_OWN), password: "VelvetSweatshop" })?
+    assert plain_text(unlock(locked, .None, office_files.Progress.new())?)? == plain_text(plain)?
+    // Another password that somebody types does no harm.
+    assert plain_text(unlocked(locked, "something")?)? == plain_text(plain)?
+}
+
+test "the title of a locked file comes back" {
+    let plain = one_para([run("secret")]).write()?
+    let (locked, _) = with_lock(plain, rc4_locked(RC4_128))?
+    let file = office_files.CompoundFile.open(locked)?
+    file.put("encryption", from_base64(LOCKED_SUMMARY))?
+    let open = office_files.CompoundFile.open(unlocked(file.write()?, PASSWORD_OF_ALL)?)?
+    assert !open.has("encryption") && open.read("\u{5}DocumentSummaryInformation")?.len() == 56
+    assert hex_text(open.read("\u{5}SummaryInformation")?).contains(hex_text(b"Secret title"))
+    // Without it, or with a damaged one, it is still the document.
+    for bad in [zeros(0), zeros(7), zeros(300), from_base64(LOCKED_SUMMARY)[..200].to_vec()] {
+        file.put("encryption", bad)?
+        assert plain_text(unlocked(file.write()?, PASSWORD_OF_ALL)?)? == plain_text(plain)?
+    }
+}
+
+test "damaged locks of documents end with a message and give away no password" {
+    let plain = one_para([run("secret")]).write()?
+    let said: Vec<str> = ["opens", office_locks.WRONG_PASSWORD.clone(), office_locks.DAMAGED.clone(), office_locks.UNKNOWN_LOCK.clone()]
+    for about in ["", RC4_MD5, RC4_40, RC4_128] {
+        let (locked, _) = with_lock(plain, rc4_locked(about))?
+        for i in 0..24u64 {
+            // Cut anywhere, and with other bytes in the numbers about the lock.
+            let cut = locked[..locked.len() * i / 24].to_vec()
+            assert !refused(cut, .Some("$PASSWORD_OF_ALL")).contains(PASSWORD_OF_ALL)
+            assert outcome(cut) != "opens"
+            let file = office_files.CompoundFile.open(locked.clone())?
+            let name = if i % 2 == 0 { "WordDocument" } else { "1Table" }
+            let bytes = file.read(name)?
+            let at = if i % 2 == 0 { 0x0a + i / 2 } else { i * 7 % std.num.max(about.len() / 4 * 3, 1) }
+            bytes[at] = bytes[at] ^ 0xff
+            file.put(name, bytes)?
+            let changed = file.write()?
+            let end = refused(changed, .Some("$PASSWORD_OF_ALL"))
+            assert said.contains(end)
+            assert outcome(changed) != ""
+        }
+        // The place of the table and its lock can't be believed.
+        for key in [0u64, 1, 51, 4095, 0x7fffffff, 0xffffffff] {
+            let file = office_files.CompoundFile.open(locked.clone())?
+            let main = file.read("WordDocument")?
+            put_long(mut main, 0x0e, key)
+            file.put("WordDocument", main)?
+            assert said.contains(refused(file.write()?, .Some("$PASSWORD_OF_ALL")))
+        }
+        let file = office_files.CompoundFile.open(locked.clone())?
+        let _ = file.remove("1Table")
+        let end = refused(file.write()?, .Some("$PASSWORD_OF_ALL"))
+        assert said.contains(end)
+    }
+}
+
+test "opening a locked document can be stopped" {
+    let (locked, _) = with_lock(one_para([run("secret")]).write()?, rc4_locked(RC4_128))?
+    let progress = office_files.Progress.new()
+    progress.stop()
+    let message = (try unlock(locked, .Some("$PASSWORD_OF_ALL"), progress)).err()
+    assert message is .Some(e) && !e.needs_password() && !e.has_wrong_password()
+}

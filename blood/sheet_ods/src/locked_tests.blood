@@ -18,9 +18,9 @@ test "spreadsheets with a password open with it" {
         for name in LOCKED_FILES {
             let sheet = opened_with(locked_ods(name)?, "Grüße 1")?
             assert sheet.contains("<v>178.5</v>") && sheet.contains("Secret title")
-            assert opened_with(locked_ods(name)?, "Grüße 2")? == sheet_older.WRONG_PASSWORD
-            assert opened_with(locked_ods(name)?, "")? == sheet_older.WRONG_PASSWORD
-            assert file_outcome(office_fixtures.bytes("interop/sheet_ods/locked_$name.ods")?) == sheet_older.PASSWORD_PROTECTED
+            assert opened_with(locked_ods(name)?, "Grüße 2")? == office_locks.WRONG_PASSWORD
+            assert opened_with(locked_ods(name)?, "")? == office_locks.WRONG_PASSWORD
+            assert file_outcome(office_fixtures.bytes("interop/sheet_ods/locked_$name.ods")?) == office_locks.PASSWORD_PROTECTED
         }
     }
 }
@@ -33,19 +33,19 @@ test "damaged locks of spreadsheets end with a message" {
             ("blowfish", "initialisation-vector=\"", "initialisation-vector=\"AAAA"), ("blowfish", "PBKDF2", "PBKDF9"),
         ] {
             let package = locked_ods(own.0)?
-            let text = package.text(MANIFEST)?
+            let text = package.text("META-INF/manifest.xml")?
             assert text.contains(own.1)
-            package.set(MANIFEST, std.bytes.of_str(text.replace(own.1, own.2)))
-            assert opened_with(package, "Grüße 1")? == sheet_older.UNKNOWN_LOCK
+            package.set("META-INF/manifest.xml", std.bytes.of_str(text.replace(own.1, own.2)))
+            assert opened_with(package, "Grüße 1")? == office_locks.UNKNOWN_LOCK
         }
         for name in LOCKED_FILES {
             let package = locked_ods(name)?
-            let part = if name == "argon2" { WHOLE_PACKAGE } else { "content.xml" }
+            let part = if name == "argon2" { office_locks.WHOLE_PACKAGE } else { "content.xml" }
             let whole = package.read(part)?
             for len in [0u64, 1, 5, 12, 16, 100, whole.len() - 1] {
                 package.set(part, whole[..len])
                 let end = opened_with(package.clone(), "Grüße 1")?
-                assert end == sheet_older.WRONG_PASSWORD || end == "A part of the file is damaged and cannot be read."
+                assert end == office_locks.WRONG_PASSWORD || end == office_locks.CHANGED || end == office_locks.DAMAGED
             }
         }
     }

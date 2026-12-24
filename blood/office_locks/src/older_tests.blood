@@ -1,0 +1,88 @@
+/// The locks of files up to 2003, with numbers of a Python program that was written after the published formats, and of msoffcrypto-tool.
+namespace office_locks
+
+fn plain_text() -> Vec<u8> { std.bytes.of_str("One object of a presentation") }
+
+fn older_about(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+
+const ABOUT_MD5: str = "AQABAIvpNDX7OTzTMimI+waJH8IjovaGfJjIm7sYgja6oyxYMNXUqUlrInwH1UwoBMi9SQ=="
+const ABOUT_40: str = "AgACAAwAAAB+AAAADAAAAAAAAAABaAAABIAAACgAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8KdcP/Y2GNO1Tou63p4fRhAFAAAADFD1uXuD9BlJoCbUNiVPTZ7cELJ"
+const ABOUT_128: str = "AgACAAQAAAB+AAAABAAAAAAAAAABaAAABIAAAIAAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8I2eehyLWL61txl1IxA/htIFAAAAHh+hijO1bjUqxCmXOQ1RB23NXxG"
+const HIDDEN: str = "wJq7A49lPraWZbsDDmU8tkkjmnl/0/D1l2UHEDcEWS/KUOSnNKmvJxmtWU/bE2Rkjqr9+N70xZLETq+7VYCuaKgKKeEbw1zO5cCdNva1pyDtN5jOmSo1HyNFzaNcmnA5jyG0O1TA7pNIycNv74IWk7WArD5GAJNbQLzD7hOOuDrztVKZLFl7zv2Yt/dikpqWLMmPwBn/Zyj4a08wd5PUclDR7qLCIKMyapq7AwNlPrYhI5p5f9Pj9JdlBxAyBAovvlCJp7ksUdWS4khfOYICZMONISGc9KiSnU7buz6AwWjHCinhc8Nczt/AnTbXtbwh7zeYzngucR9SRa6jOZodOblEuUlFtJ3nVL3CCoKCd5PAy/tIuu7l0fvzoX7hePpHdOEaLYmKjBtoUjKG"
+
+test "one object of a presentation is unlocked by its number" {
+    for own in [
+        (ABOUT_MD5, "627e18b8751658100c1194061feaf186284c1c00fe7fcac37c595d86"), (ABOUT_40, "7a7f7ad25b1a72e4bae724e8b56e684472f34e387ad55a4d645b9e73"),
+        (ABOUT_128, "ed28089bfc9d802bbe93843c69bd0a39ccdcee43aafe703ec83f429f"),
+    ] {
+        let lock = Rc4Lock.read(older_about(own.0)?, .Some("Grüße 1"))?
+        let bytes = std.enc.hex_decode_vec(own.1)?
+        // The head alone first, as it says how long the object is.
+        let head = bytes[..8].to_vec()
+        lock.unlock_piece(0x12345, mut head)
+        assert head == plain_text()[..8]
+        lock.unlock_piece(0x12345, mut bytes)
+        assert bytes == plain_text() && lock.has_summary == (own.0 == ABOUT_128)
+        for wrong in [("Grüße 2", WRONG_PASSWORD), ("", WRONG_PASSWORD)] {
+            let refused = (try Rc4Lock.read(older_about(own.0)?, .Some(wrong.0.clone()))).err()
+            assert refused is .Some(e) && e.message == wrong.1
+        }
+        let none = (try Rc4Lock.read(older_about(own.0)?, .None)).err()
+        assert none is .Some(e) && e.needs_password()
+    }
+}
+
+test "streams are unlocked in parts as in one go" {
+    let lock = Rc4Lock.read(older_about(ABOUT_128)?, .Some("Grüße 1"))?
+    let whole: Vec<u8> = [(i % 251).to_u8() for i in 0..3000]
+    let parts = whole.clone()
+    lock.unlock_document(mut whole, 68)
+    let pieces = lock.pieces(512)
+    for own in [(68u64, 70u64), (70, 511), (511, 1025), (1025, 1025), (1025, 3000)] { pieces.unlock(mut parts, own.0, own.1) }
+    assert parts == whole && whole[67] == 67
+    // Nothing is locked in a stream that is all head.
+    let short: Vec<u8> = [1, 2, 3]
+    lock.unlock_document(mut short, 68)
+    assert short == [1u8, 2, 3]
+}
+
+test "the hidden streams with the title are found, and damaged ones are none" {
+    let lock = Rc4Lock.read(older_about(ABOUT_128)?, .Some("Grüße 1"))?
+    let stream = older_about(HIDDEN)?
+    let found = lock.summary(stream) ?? fail error("none")
+    assert found.len() == 2 && found[0].name == "\u{5}SummaryInformation" && found[1].name == "\u{5}DocumentSummaryInformation"
+    assert found[0].bytes[..2] == [0xfeu8, 0xff] && found[1].bytes.len() == 56
+    for len in [0u64, 7, 8, 100, stream.len() - 3] { assert lock.summary(stream[..len]).is_none() }
+    for at in 0..stream.len() {
+        let bad = stream.clone()
+        bad[at] = bad[at] ^ 0x80
+        if lock.summary(bad) is .Some(list) { for own in list { assert own.bytes.len() <= stream.len() } }
+    }
+}
+
+test "the oldest lock of documents leaves zeros alone" {
+    let lock = PatternLock.read(0x9ccd, 0xd93a, .Some("Grüße 1"), .Windows1252)?
+    assert std.enc.hex_str(lock.bytes[..]) == "457798a1545e7e9319b1bbb11992a64e"
+    let bytes: Vec<u8> = [1, 2, 0, 0xa1, 5, 0x5f]
+    let before = bytes.clone()
+    lock.unlock_document(mut bytes, 1)
+    assert bytes == [1u8, 0x75, 0, 0xa1, 0x51, 0x01]
+    lock.unlock_document(mut bytes, 1)
+    assert bytes == before
+    let refused = (try PatternLock.read(0x9ccd, 0xd93a, .None, .Windows1252)).err()
+    assert refused is .Some(e) && e.needs_password()
+}
+
+test "damaged numbers about an older lock end with a message" {
+    for text in [ABOUT_MD5, ABOUT_40, ABOUT_128] {
+        let about = older_about(text)?
+        for len in 0..about.len() { assert (try Rc4Lock.read(about[..len], .Some("Grüße 1"))).err() is .Some(e) && e.message != "" }
+        for at in 0..about.len() {
+            for bits in [1u8, 0x80, 0xff] {
+                let bad = about.clone()
+                bad[at] = bad[at] ^ bits
+                if (try Rc4Lock.read(bad, .Some("Grüße 1"))).err() is .Some(e) { assert e.message == WRONG_PASSWORD || e.message == UNKNOWN_LOCK || e.message == DAMAGED }
+            }
+        }
+    }
+}

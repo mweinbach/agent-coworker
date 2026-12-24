@@ -242,11 +242,11 @@ test "a file that nobody can unlock says so" {
     let file = office_files.CompoundFile.new(.Small)
     file.put("EncryptionInfo", b"about it")?
     file.put("EncryptedPackage", b"nobody can read this")?
-    assert file_outcome(file.write()?) == UNKNOWN_LOCK
+    assert file_outcome(file.write()?) == office_locks.UNKNOWN_LOCK
     let other = office_files.CompoundFile.new(.Small)
     other.put("Workbook", b"an .xls")?
     let answer = file_outcome(other.write()?)
-    assert answer != UNKNOWN_LOCK && answer != "done"
+    assert answer != office_locks.UNKNOWN_LOCK && answer != "done"
 }
 
 test "work that somebody stopped ends" {

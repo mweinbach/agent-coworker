@@ -3,6 +3,7 @@ namespace windows_check
 priv fn check_office() needs { spreadsheet_files.FileTraits, std.sys.Clock, std.sys.Fs } {
     check_office_files()
     check_code_pages()
+    check_office_locks()
     check_office_html()
     check_drawing_fonts()
     check_system_fonts()

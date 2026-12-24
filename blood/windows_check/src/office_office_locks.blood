@@ -1,0 +1,22 @@
+namespace windows_check
+
+/// The biggest entry points of `office_locks`, so that they are compiled.
+fn check_office_locks() { use_locks() catch { office_locks.Error { .. } => return, office_files.Error { .. } => return } }
+
+priv fn use_locks() fails { office_locks.Error, office_files.Error } {
+    let progress = office_files.Progress.new()
+    let made = office_locks.unlock_package_with_notes(b"\xD0\xCF", .Some("a"), progress)?
+    let package = office_files.Package.open(office_locks.unlock_package(made.bytes, .None, progress)?, .Slide)?
+    if office_locks.is_locked_manifest("") || office_locks.is_locked_open_document(package) {
+        let _ = office_locks.unlock_open_document(package, .Some("a"), progress)?.notes
+    }
+    let bytes: Vec<u8> = [1, 2, 3]
+    let lock = office_locks.Rc4Lock.read(bytes, .Some("a"))?
+    lock.unlock_piece(1, mut bytes)
+    lock.unlock_document(mut bytes, 1)
+    let pieces = lock.pieces(1024)
+    pieces.unlock(mut bytes, 0, 3)
+    let _ = (lock.has_summary, lock.summary(bytes))
+    let old = office_locks.PatternLock.read(1, 2, .Some("a"), .Windows1252)?
+    old.unlock_document(mut bytes, 1)
+}

@@ -8,6 +8,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "code_pages" }
         Dep { name: "office_html" }
         Dep { name: "drawing_fonts" }

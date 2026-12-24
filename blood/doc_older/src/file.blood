@@ -1,6 +1,7 @@
 namespace doc_older
 
-priv const PASSWORD: str = "The document has a password. Remove it in Word first."
+/// What [[read]] and the others say about a file with a password, which [[unlock]] takes.
+pub const PASSWORD: str = "The document has a password. Remove it in Word first."
 /// The first version whose files have the layout of Word 97, and that of Word 6. The versions between them are like Word 6.
 priv const WORD_97: u64 = 0x00c1
 priv const WORD_6: u64 = 0x0065

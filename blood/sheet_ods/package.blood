@@ -9,6 +9,7 @@ Package {
         Dep { name: "doc_odt" }
         Dep { name: "drawing" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_parts" }

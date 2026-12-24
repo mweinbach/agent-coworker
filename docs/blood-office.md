@@ -11,6 +11,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `drawing` | `render/mod.rs`. Pages, steps, paths, pictures. The contract between layouts and outputs | Done |
 | `office_files` | `zip_guard.rs`, the three `xml.rs` and three `package.rs` of `docs/`, `sheets/` and `slides/`, `sheets/packed.rs`, `progress.rs`, and what the `cfb` crate does (compound files, read and written) | Done |
 | `code_pages` | What `encoding_rs` does, `codepage.rs` in `docs/`, `from_windows`/`to_windows` in `sheets/package.rs` | Done |
+| `office_locks` | Nothing: Rust opens no file with a password. The ciphers, and the locks of all formats | Done |
 | `office_html` | `html.rs`, `html/` | Done |
 | `drawing_fonts` | `render/fonts.rs`, and what `skrifa` and `fontdb` do | Done |
 | `system_fonts` | The font folders of each system | Done |

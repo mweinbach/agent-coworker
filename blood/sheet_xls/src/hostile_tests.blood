@@ -10,7 +10,7 @@ test "files that end anywhere never stop the reader" {
 
 /// Whether a conversion ended as it should: with a workbook, or with a message that says what is wrong.
 fn is_known_end(end: str) -> bool {
-    end == "done" || end.contains("cannot be read") || end == NO_WORKBOOK || end == TOO_LARGE || end == sheet_older.PASSWORD_PROTECTED || end == "The workbook has no sheets."
+    end == "done" || end.contains("cannot be read") || end == NO_WORKBOOK || end == TOO_LARGE || end == office_locks.PASSWORD_PROTECTED || end == "The workbook has no sheets."
 }
 
 /// The records of one of the workbooks of the tests.

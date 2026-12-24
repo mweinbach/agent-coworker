@@ -254,7 +254,7 @@ test "files of old Excel with a password open with it" {
         let stream = ancient_file(level, [made_record(FILE_PASS, pattern_lock(0x500)), mixed_ancient(level)])
         let whole = first_sheet(ancient_made(ancient_file(level, [mixed_ancient(level)]))?)?
         lock_records(mut stream, "abc")?
-        assert outcome(stream.clone()) == sheet_older.PASSWORD_PROTECTED
+        assert outcome(stream.clone()) == office_locks.PASSWORD_PROTECTED
         let made = convert_locked_xls(stream, "abc", true, office_files.Progress.new(), drawing_raster.NoVectors {})?
         assert first_sheet(made)? == whole && whole.contains("Title")
     }

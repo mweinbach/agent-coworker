@@ -69,9 +69,9 @@ fn locked_stream(book: TestBook, password: str) -> Vec<u8> fails { sheet_older.E
 
 fn lock_records(mut stream: Vec<u8>, password: str) fails { sheet_older.Error } {
     let .Some(found) = find_lock(stream) else { return }
-    let lock = sheet_older.RecordLock.read(found.1, if found.0 < 0x600 { .Old } else { .Xls }, .Some("$password"))?
+    let lock = BookLock.read(found.1, if found.0 < 0x600 { .Old } else { .Xls }, .Some("$password"))?
     let from = found.2
-    if lock is .Pattern(own) { pattern_locked(mut stream, from, own) } else { lock.unlock(mut stream, from) { kind, size => plain_bytes(kind, size) } }
+    if lock is .Pattern(own) { pattern_locked(mut stream, from, own.bytes) } else { lock.unlock(mut stream, from) { kind, size => plain_bytes(kind, size) } }
 }
 
 fn opened(stream: [u8], version: u16, password: str) -> str fails { office_files.Error } {
@@ -90,8 +90,8 @@ test "workbooks with a password open with it" {
         assert std.enc.hex_32(std.crypto.sha256(stream)) == own.1
         let sheet = opened(stream, 0x600, TEST_PASSWORD)?
         assert sheet.contains("<v>299</v>") && sheet.contains("Hidden words")
-        assert opened(stream, 0x600, "Käse 13")? == sheet_older.WRONG_PASSWORD
-        assert stream_outcome(stream)? == sheet_older.PASSWORD_PROTECTED
+        assert opened(stream, 0x600, "Käse 13")? == office_locks.WRONG_PASSWORD
+        assert stream_outcome(stream)? == office_locks.PASSWORD_PROTECTED
     }
 }
 
@@ -101,7 +101,7 @@ test "workbooks that are locked with a pattern open with their password" {
         assert std.bytes.find(stream, 0, stream.len(), "Hidden") == stream.len()
         let sheet = opened(stream, version, "abc")?
         assert sheet.contains("<v>299</v>") && sheet.contains("Hidden words")
-        assert opened(stream, version, "abd")? == sheet_older.WRONG_PASSWORD
+        assert opened(stream, version, "abd")? == office_locks.WRONG_PASSWORD
     }
 }
 
@@ -118,7 +118,7 @@ test "the data of pivot tables is locked too" {
     let book = one_sheet([number_cell(3, 5, 7.0), f.sheet.clone()])
     book.after = joined_bytes([own_links(), f.entry.clone()])
     book.before = joined_bytes([made_record(FILE_PASS, from_hex_lines(SHORT_LOCK)), book.before.clone()])
-    let lock = sheet_older.RecordLock.read(from_hex_lines(SHORT_LOCK), .Xls, .Some(TEST_PASSWORD.clone()))?
+    let lock = BookLock.read(from_hex_lines(SHORT_LOCK), .Xls, .Some(TEST_PASSWORD.clone()))?
     let data = f.stream.clone()
     lock.unlock(mut data, 0) { kind, size => plain_bytes(kind, size) }
     let file = office_files.CompoundFile.new(.Small)
@@ -135,13 +135,13 @@ test "damaged locks end with a message" {
     let book = long_book(0x600, whole)
     for len in 0..whole.len() {
         let end = opened(long_book(0x600, whole[..len]).stream(), 0x600, TEST_PASSWORD)?
-        assert end == DAMAGED || end == sheet_older.UNKNOWN_LOCK || end == sheet_older.WRONG_PASSWORD
+        assert end == DAMAGED || end == office_locks.UNKNOWN_LOCK || end == office_locks.WRONG_PASSWORD
     }
     // Another cipher, and a key that is too long.
     for own in [(22u64, 2u8), (30u64, 1u8)] {
         let other = whole.clone()
         other[own.0] = other[own.0] + own.1
-        assert opened(long_book(0x600, other).stream(), 0x600, TEST_PASSWORD)? == sheet_older.UNKNOWN_LOCK
+        assert opened(long_book(0x600, other).stream(), 0x600, TEST_PASSWORD)? == office_locks.UNKNOWN_LOCK
     }
     let noise = Noise { state: 77 }
     for _ in 0..60 {
@@ -150,4 +150,20 @@ test "damaged locks end with a message" {
         let end = opened(stream, 0x600, TEST_PASSWORD)?
         assert end.starts_with("<") || end.contains("cannot be read") || end == TOO_LARGE || end == "The workbook has no sheets."
     }
+}
+
+/// A lock that hides the title too, and the locked streams with it. The password is "Grüße 1".
+const HIDING_LOCK: str = "AgACAAQAAAB+AAAABAAAAAAAAAABaAAABIAAAIAAAAABAAAAAAAAAAAAAABNAGkAYwByAG8AcwBvAGYAdAAgAEUAbgBoAGEAbgBjAGUAZAAgAEMAcgB5AHAAdABvAGcAcgBhAHAAaABpAGMAIABQAHIAbwB2AGkAZABlAHIAIAB2ADEALgAwAAAAEAAAAIvpNDX7OTzTMimI+waJH8I2eehyLWL61txl1IxA/htIFAAAAHh+hijO1bjUqxCmXOQ1RB23NXxG"
+const HIDDEN_TITLE: str = "wJq7A49lPraWZbsDDmU8tkkjmnl/0/D1l2UHEDcEWS/KUOSnNKmvJxmtWU/bE2Rkjqr9+N70xZLETq+7VYCuaKgKKeEbw1zO5cCdNva1pyDtN5jOmSo1HyNFzaNcmnA5jyG0O1TA7pNIycNv74IWk7WArD5GAJNbQLzD7hOOuDrztVKZLFl7zv2Yt/dikpqWLMmPwBn/Zyj4a08wd5PUclDR7qLCIKMyapq7AwNlPrYhI5p5f9Pj9JdlBxAyBAovvlCJp7ksUdWS4khfOYICZMONISGc9KiSnU7buz6AwWjHCinhc8Nczt/AnTbXtbwh7zeYzngucR9SRa6jOZodOblEuUlFtJ3nVL3CCoKCd5PAy/tIuu7l0fvzoX7hePpHdOEaLYmKjBtoUjKG"
+
+test "the title of a locked workbook is unlocked too" {
+    let about = std.enc.base64_decode_vec(std.bytes.of_str(HIDING_LOCK), .Standard)?
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("Workbook", locked_stream(long_book(0x600, joined_bytes([[1, 0], about])), "Grüße 1")?)?
+    file.put("encryption", std.enc.base64_decode_vec(std.bytes.of_str(HIDDEN_TITLE), .Standard)?)?
+    let made = convert_locked_xls(file.write()?, "Grüße 1", true, office_files.Progress.new(), drawing_raster.NoVectors {})?
+    assert part_of(made, "docProps/core.xml")?.contains("<dc:title>Secret title</dc:title>")
+    // A damaged one is no reason to refuse the workbook.
+    file.put("encryption", [1, 2, 3])?
+    assert first_sheet(convert_locked_xls(file.write()?, "Grüße 1", true, office_files.Progress.new(), drawing_raster.NoVectors {})?)?.contains("Hidden words")
 }

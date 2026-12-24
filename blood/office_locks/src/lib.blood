@@ -1,0 +1,61 @@
+/// `office_locks`: opens files of Office and OpenDocument that are locked with a password. The formats inside them are read elsewhere.
+///
+/// - Packages of Office 2007 and later (`.xlsx`, `.docx`, `.pptx` and their relatives): [[is_locked_package]] tells so, and
+///   [[unlock_package]] gives the package. [[unlock_package_with_notes]] also says what nobody could check.
+/// - Files of Office up to 2003, whose contents are locked piece by piece: [[Rc4Lock]] and [[PatternLock]]. Their readers know which
+///   parts of a file are locked, and where the numbers about the lock are.
+/// - Packages of OpenDocument (`.ods`, `.odt`, `.odp` and their templates): [[is_locked_open_document]] and
+///   [[unlock_open_document]].
+///
+/// What Office locks with a password of its own, because only changes to the file need one, opens without asking anybody.
+///
+/// Whether a file was changed or damaged after it was locked:
+/// - The newer way for packages of Office has a sum over all that is locked (HMAC). When it is there and does not fit, the file is
+///   refused with [[CHANGED]], as LibreOffice and Apache POI do. Excel itself opens some of these to read only. A program that cannot show
+///   such a warning all the time should rather not open them: what is in the file is not what its author locked.
+/// - When there is no such sum, the file opens with the note [[NO_SUM]], as in Apache POI. It is as good as every file without a
+///   password then, and there are programs that write none.
+/// - Parts of OpenDocument have a sum over their first 1,024 bytes only, and the size that they have unpacked. The first one that does not
+///   fit means another password. After one that fits, the others were changed. The newest way, which locks the whole package,
+///   shows every change by itself. It can't tell one from another password, so both have the same message, as in LibreOffice.
+/// - Without these sums, LibreOffice takes a password as right. Here too, with the note, but when a part can't be unpacked then, it is
+///   the password.
+/// - Macros of OpenDocument can have a password of their own. A document where only they are locked opens without one, and in others they
+///   stay locked with the note [[CLOSED_MACROS]] when the password doesn't fit them.
+/// - A part of an OpenDocument file that is not locked, while others are, was maybe added later. A note says so.
+/// - The older way for packages, RC4 and the pattern have no such sum at all. There is no note about that, as every file would have it.
+///
+/// Passwords never get into messages. Files say how much work it is to try one, so what they may ask for has limits, and
+/// `office_files.Progress` can stop it. Only Argon2 can't be stopped, so it has the lowest limit: about one second,
+/// where a file of LibreOffice takes a fifth of that.
+///
+/// Rust opens no file with a password.
+namespace office_locks
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// Whether the file needs a password, and there was none.
+pub fn Error.needs_password(e: Error) -> bool { e.message == PASSWORD_PROTECTED }
+
+/// Whether the password was another one.
+pub fn Error.has_wrong_password(e: Error) -> bool { e.message == WRONG_PASSWORD }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// Most files with a password are workbooks. Readers of other files say it in their own words.
+pub const PASSWORD_PROTECTED: str = "The workbook is protected with a password."
+pub const WRONG_PASSWORD: str = "The password is not right."
+pub const UNKNOWN_LOCK: str = "The file is locked in a way that cannot be opened here."
+pub const DAMAGED: str = "The locked file is damaged and cannot be read."
+pub const CHANGED: str = "The file was changed or damaged after it was locked with its password, so it is not opened."
+/// A note about a file that opens.
+pub const NO_SUM: str = "The locked file has no checksum, so nothing shows whether somebody changed it after it was locked."
+
+/// A file without its lock.
+pub struct Unlocked {
+    pub bytes: Vec<u8>
+    /// What nobody could check, in plain words.
+    pub notes: Vec<str>
+}

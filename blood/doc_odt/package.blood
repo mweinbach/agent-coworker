@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "drawing" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "doc_files" }
     ]
     test_caps: [.Fs]

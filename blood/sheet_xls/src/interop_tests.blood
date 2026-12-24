@@ -308,7 +308,7 @@ fn compare_damaged(share: u64, shares: u64) -> str needs { std.sys.Fs } fails { 
             // Only here is it known which locks are none that Excel had.
             sheet_older.Error { message } => {
                 // Blood can say more about some files.
-                let own = if message == sheet_older.UNKNOWN_LOCK { sheet_older.PASSWORD_PROTECTED.clone() } else if message == NO_START { "This Excel file is older than Excel 5 or damaged, and cannot be read." } else { message }
+                let own = if message == office_locks.UNKNOWN_LOCK { office_locks.PASSWORD_PROTECTED.clone() } else if message == NO_START { "This Excel file is older than Excel 5 or damaged, and cannot be read." } else { message }
                 if wanted.as_str() is .Some(text) && text == own { "" } else { own }
             }
             office_files.Error { message } => message

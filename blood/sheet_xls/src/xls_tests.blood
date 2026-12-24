@@ -121,9 +121,9 @@ test "workbooks from before Excel 97 are read" {
 }
 
 test "protected and damaged workbooks say so" {
-    assert outcome(container("EncryptedPackage", b"x")?) == sheet_older.PASSWORD_PROTECTED
+    assert outcome(container("EncryptedPackage", b"x")?) == office_locks.PASSWORD_PROTECTED
     // One of the ways to lock the records, and another that nobody knows.
-    for own in [([0u8, 0, 1, 0, 2, 0], sheet_older.PASSWORD_PROTECTED), ([9u8, 0, 1, 0, 2, 0], sheet_older.UNKNOWN_LOCK)] {
+    for own in [([0u8, 0, 1, 0, 2, 0], office_locks.PASSWORD_PROTECTED), ([9u8, 0, 1, 0, 2, 0], office_locks.UNKNOWN_LOCK)] {
         assert outcome(TestBook { before: made_record(0x2F, own.0), sheets: [TestSheet {}] }.file()?) == own.1
     }
     assert outcome(container("WordDocument", b"x")?) == NO_WORKBOOK

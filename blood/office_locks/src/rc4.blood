@@ -1,0 +1,177 @@
+/// RC4, which locks the contents of older files: workbooks, documents and presentations up to 2003.
+///
+/// All three have the same numbers about the lock. The stream starts anew for each piece of the file, whose number is part of its key.
+/// What a piece is differs: 1,024 bytes of a workbook, 512 of a document, and one object of a presentation.
+namespace office_locks
+
+pub struct Rc4Lock {
+    /// What all keys are made of.
+    priv sum: Vec<u8>
+    /// None for the older way with MD5, whose keys have 16 bytes.
+    priv key_bytes: Option<u64> = .None
+    /// Whether the title, author and so on are locked too, see [[Rc4Lock.summary]].
+    pub has_summary: bool = false
+}
+
+/// Reads the numbers about the lock, which begin with its version, and looks whether the password is right. Without one it opens only
+/// what Office opens without asking, and fails with [[PASSWORD_PROTECTED]] for the others.
+pub fn Rc4Lock.read(about: [u8], password: Option<str>) -> Rc4Lock fails { Error } {
+    let r = Reader { data: about }
+    let major = r.u16() ?? fail error(DAMAGED)
+    let minor = r.u16() ?? fail error(DAMAGED)
+    let is_long = minor == 2 && major >= 2 && major <= 4
+    if !is_long && (major != 1 || minor != 1) { fail error(UNKNOWN_LOCK) }
+    for own in passwords_to_try(password) {
+        let found = (if is_long { long_lock(r, own)? } else { short_lock(r, own) }) ?? fail error(DAMAGED)
+        if found.1 { return found.0 }
+    }
+    fail error(refusal(password))
+}
+
+/// The lock that a password gives, and whether it is the right one.
+fn short_lock(from: Reader, password: str) -> Option<(Rc4Lock, bool)> {
+    let r = from
+    let salt = r.take(16)?.to_vec()
+    let check = r.take(32)?.to_vec()
+    let first = std.crypto.md5(wide_password(password))
+    let all: Vec<u8> = []
+    for _ in 0..16 {
+        all.push_bytes(first[..5])
+        all.push_bytes(salt)
+    }
+    let lock = Rc4Lock { sum: std.crypto.md5(all)[..5].to_vec() }
+    lock.unlock_piece(0, mut check)
+    .Some((lock, std.crypto.ct_eq(std.crypto.md5(check[..16])[..], check[16..])))
+}
+
+fn long_lock(from: Reader, password: str) -> Option<(Rc4Lock, bool)> fails { Error } {
+    let r = from
+    let flags = r.u32() ?? return .None
+    let header = Reader { data: r.take(r.number(4) ?? return .None) ?? return .None }
+    let _ = header.take(8) ?? return .None
+    let cipher = header.u32() ?? return .None
+    let hash = header.u32() ?? return .None
+    let bits = (header.u32() ?? return .None).to_u64()
+    if (cipher != 0x6801 && cipher != 0) || (hash != 0x8004 && hash != 0) { fail error(UNKNOWN_LOCK) }
+    if bits == 0 { bits = 40 }
+    if bits < 40 || bits > 128 || bits % 8 != 0 { fail error(UNKNOWN_LOCK) }
+    let found = long_sums(r, password, bits / 8) ?? return .None
+    // The bit says that they are not locked.
+    found.0.has_summary = flags & 0x08 == 0
+    .Some(found)
+}
+
+fn long_sums(from: Reader, password: str, key_bytes: u64) -> Option<(Rc4Lock, bool)> {
+    let r = from
+    if r.number(4)? != 16 { return .None }
+    let salt = r.take(16)?.to_vec()
+    let check = r.take(16)?.to_vec()
+    let _ = r.take(4)?
+    check.push_bytes(r.take(20)?)
+    let lock = Rc4Lock { sum: Hash.Sha1.of(salt, wide_password(password)), key_bytes: .Some(key_bytes) }
+    lock.unlock_piece(0, mut check)
+    .Some((lock, std.crypto.ct_eq(Hash.Sha1.of(check[..16], []), check[16..])))
+}
+
+/// The stream for one piece.
+fn Rc4Lock.stream(lock: Rc4Lock, number: u32) -> Rc4 {
+    let .Some(key_bytes) = lock.key_bytes else {
+        let all = lock.sum.clone()
+        all.push_bytes(little_endian(number)[..])
+        return Rc4.new(std.crypto.md5(all)[..])
+    }
+    let key = Hash.Sha1.of(lock.sum, little_endian(number)[..])
+    key.truncate(key_bytes)
+    // Windows fills the shortest keys up with zeros.
+    while key_bytes == 5 && key.len() < 16 { key.push(0) }
+    Rc4.new(key)
+}
+
+/// Unlocks one piece from its start: in a presentation an object that is saved, whose number is the one of the piece. Locking is the
+/// same.
+pub fn Rc4Lock.unlock_piece(lock: Rc4Lock, number: u32, mut bytes: [u8]) {
+    let stream = lock.stream(number)
+    stream.apply(mut bytes)
+}
+
+/// Unlocks a whole stream of a document of Word, where `plain` bytes at the start are not locked.
+pub fn Rc4Lock.unlock_document(lock: Rc4Lock, mut bytes: [u8], plain: u64) {
+    let pieces = lock.pieces(DOCUMENT_PIECE)
+    pieces.unlock(mut bytes, std.num.min(plain, bytes.len), bytes.len)
+}
+
+const DOCUMENT_PIECE: u64 = 512
+
+/// Unlocks a stream whose pieces all have the same size, in parts from the front to the back.
+pub fn Rc4Lock.pieces(lock: Rc4Lock, size: u64) -> Rc4Pieces requires size > 0 {
+    Rc4Pieces { lock: Rc4Lock { sum: lock.sum.clone(), key_bytes: lock.key_bytes }, size, piece: std.u64.MAX, at: 0, stream: Rc4.new([0u8]) }
+}
+
+/// Where the stream of RC4 is. It starts anew with each piece.
+pub struct Rc4Pieces {
+    priv lock: Rc4Lock
+    priv size: u64
+    priv piece: u64
+    priv at: u64
+    priv stream: Rc4
+}
+
+/// Unlocks the bytes between two places. What was left out since the last ones is not locked, but the stream goes on over it.
+pub fn Rc4Pieces.unlock(mut p: Rc4Pieces, mut bytes: [u8], from: u64, to: u64) requires from <= to && to <= bytes.len {
+    let at = from
+    while at < to {
+        let piece = at / p.size
+        if piece != p.piece || at < p.at {
+            // Files have at most four gigabytes, so the number always fits.
+            p.stream = p.lock.stream((piece & 0xFFFFFFFF).to_u32())
+            p.piece = piece
+            p.at = piece * p.size
+        }
+        p.stream.skip(at - p.at)
+        let end = std.num.min((piece + 1) * p.size, to)
+        p.stream.apply(mut bytes[at..end])
+        p.at = end
+        at = end
+    }
+}
+
+/// A stream that was locked together with others.
+pub struct HiddenStream { pub name: str, pub bytes: Vec<u8> }
+
+const MAX_HIDDEN: u64 = 100
+
+/// The streams with the title, author and so on, which are in one locked stream when [[Rc4Lock.has_summary]] says so. Documents and
+/// workbooks call it `encryption`, and presentations `EncryptedSummary`. None when it is damaged.
+pub fn Rc4Lock.summary(lock: Rc4Lock, stream: [u8]) -> Option<Vec<HiddenStream>> {
+    if stream.len < 8 { return .None }
+    // Every part of the stream is locked by itself, also the place of the list at the start.
+    let start = stream[..8].to_vec()
+    lock.unlock_piece(0, mut start)
+    let head = Reader { data: start }
+    let at = head.number(4)?
+    if at > stream.len { return .None }
+    let own = stream[at..].to_vec()
+    lock.unlock_piece(0, mut own)
+    let list = Reader { data: own }
+    let count = list.number(4)?
+    if count > MAX_HIDDEN { return .None }
+    let out: Vec<HiddenStream> = []
+    let left = stream.len
+    for _ in 0..count {
+        let from = list.number(4)?
+        let len = list.number(4)?
+        let number = list.u16()?
+        let units = list.number(1)?
+        let _ = list.take(5)?
+        let name: Vec<u16> = []
+        for _ in 0..units { name.push(list.u16()?) }
+        let _ = list.take(2)?
+        // All of them are somewhere in the stream, so together they are not longer.
+        if from > stream.len || len > stream.len - from || len > left { return .None }
+        left -= len
+        let bytes = stream[from..from + len].to_vec()
+        lock.unlock_piece(number.to_u32(), mut bytes)
+        out.push(HiddenStream { name: std.utf16.utf16_to_utf8_lossy(name), bytes })
+    }
+    .Some(out)
+}

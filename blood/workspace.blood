@@ -42,6 +42,7 @@ Workspace {
         "office_fixtures",
         "office_files",
         "code_pages",
+        "office_locks",
         "office_html",
         "drawing_fonts",
         "system_fonts",

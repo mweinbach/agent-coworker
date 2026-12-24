@@ -1,0 +1,12 @@
+/// `office_locks`: opens files of Office and OpenDocument that are locked with a password.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "office_locks"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "office_files" }
+        Dep { name: "code_pages" }
+    ]
+}

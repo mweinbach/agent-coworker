@@ -31,7 +31,7 @@ test "files with a password open with it, and say so without" {
         ] {
             let text = unlocked_text(bytes, name, "Grüße 1")
             assert text.starts_with(wanted) && text.contains(if name == "a.ods" { "178.5" } else { "Sheet \"Data\"" })
-            assert unlocked_text(bytes, name, "other") == "false true ${sheet_older.WRONG_PASSWORD}"
+            assert unlocked_text(bytes, name, "other") == "false true ${office_locks.WRONG_PASSWORD}"
             let e = (try { read(bytes.clone(), name, NOON, going())? }).err() ?? error("")
             assert e.needs_password() && !e.has_wrong_password()
             // It counts as an older file, so nothing is written over it.

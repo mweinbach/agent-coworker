@@ -198,7 +198,7 @@ test "links, texts and other files are kept" {
 
 test "a file with a password says so" {
     let manifest = "<manifest:manifest><manifest:file-entry><manifest:encryption-data/></manifest:file-entry></manifest:manifest>"
-    assert outcome("", [FilePart { name: "META-INF/manifest.xml", text: manifest }])? == sheet_older.PASSWORD_PROTECTED
+    assert outcome("", [FilePart { name: "META-INF/manifest.xml", text: manifest }])? == office_locks.PASSWORD_PROTECTED
     assert outcome("", [])? == "The workbook has no sheets."
 }
 

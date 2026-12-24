@@ -90,8 +90,8 @@ fn look_at(move bytes: Vec<u8>, file_name: str, progress: office_files.Progress)
 
 /// The package in a file that Office locks by itself and opens without asking. Fails for one with a password.
 fn without_own_lock(move bytes: Vec<u8>, progress: office_files.Progress) -> Vec<u8> fails { Error } {
-    if !sheet_older.is_locked_package(bytes) { return bytes }
-    sheet_older.unlock_package(bytes, .None, progress) catch { sheet_older.Error { message } => fail plain(message) }
+    if !office_locks.is_locked_package(bytes) { return bytes }
+    office_locks.unlock_package(bytes, .None, progress) catch { office_locks.Error { message } => fail plain(message) }
 }
 
 /// The package of a file that has one.
@@ -109,10 +109,10 @@ fn xls_error(message: str, bytes: [u8]) -> Error {
 }
 
 /// Whether a file could not be opened because it has a password, which [[unlock]] takes.
-pub fn Error.needs_password(e: Error) -> bool { e.message == sheet_older.PASSWORD_PROTECTED }
+pub fn Error.needs_password(e: Error) -> bool { e.message == office_locks.PASSWORD_PROTECTED }
 
 /// Whether the password for [[unlock]] was another one.
-pub fn Error.has_wrong_password(e: Error) -> bool { e.message == sheet_older.WRONG_PASSWORD }
+pub fn Error.has_wrong_password(e: Error) -> bool { e.message == office_locks.WRONG_PASSWORD }
 
 /// Opens a file with its password, and gives a workbook without one for all other functions here: a new .xlsx or .xlsm, as from
 /// [[convert_with_fonts]], also for one that has a newer format already. A note says that the password is gone, so nobody should
@@ -120,8 +120,8 @@ pub fn Error.has_wrong_password(e: Error) -> bool { e.message == sheet_older.WRO
 pub fn unlock(
     move bytes: Vec<u8>, file_name: str, password: str, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> sheet_older.Converted needs { drawing_fonts.FontFiles } fails { Error } {
-    let own = if sheet_older.is_locked_package(bytes) {
-        sheet_older.unlock_package(bytes, .Some(password.clone()), progress) catch { sheet_older.Error { message } => fail plain(message) }
+    let own = if office_locks.is_locked_package(bytes) {
+        office_locks.unlock_package(bytes, .Some(password.clone()), progress) catch { office_locks.Error { message } => fail plain(message) }
     } else { bytes }
     let found = look_at(own.clone(), file_name, progress)?
     if found.kind == .Csv { fail error("A text file has no password.") }

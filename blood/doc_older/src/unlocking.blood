@@ -1,0 +1,148 @@
+/// Files with a password ([MS-DOC] and [MS-OFFCRYPTO]). The bytes of the text, the tables and the data are unlocked where they are, so
+/// that everything else about the file stays the same: its macros, its objects and its restrictions.
+namespace doc_older
+
+/// The flags at the start of a file that say that it has a password, and that it is the oldest kind of lock.
+priv const IS_LOCKED: u64 = 0x0100
+priv const HAS_PATTERN: u64 = 0x8000
+/// How many bytes at the start of a file are never locked, as they say how it is.
+priv const PLAIN_HEAD: u64 = 0x44
+priv const OLD_PLAIN_HEAD: u64 = 0x34
+
+/// A piece of a stream in the file.
+@derive(Copy)
+priv struct Span { at: u64, len: u64 }
+
+/// Whether a `.doc` has a password.
+pub fn is_locked(bytes: [u8]) -> bool {
+    if early_kind(bytes) is .Some(kind) { return is_locked_early(bytes, kind) }
+    let .Some(streams) = open_streams(bytes) else { return false }
+    let .Some(main) = streams.read(bytes, "WordDocument") else { return false }
+    (u16_at(main, 0x0a) ?? 0) & IS_LOCKED != 0
+}
+
+fn is_locked_early(bytes: [u8], kind: EarlyKind) -> bool {
+    (kind == .Word2 || kind == .Word1) && (u16_at(bytes, 0x0a) ?? 0) & IS_LOCKED != 0
+}
+
+/// The same file without its password. One that has none stays as it is. Without `password` it opens what Office opens without asking.
+/// Those from before Word 6 are locked in another way, which `office_locks` doesn't know.
+pub fn unlock(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> Vec<u8> fails { office_locks.Error } {
+    if !is_locked(bytes) { return bytes.to_vec() }
+    let locked = lock_error(office_locks.DAMAGED)
+    let .Some(streams) = open_streams(bytes) else { fail lock_error(if password.is_some() { office_locks.UNKNOWN_LOCK } else { office_locks.PASSWORD_PROTECTED }) }
+    let .Some(main_spans) = streams.spans(bytes, "WordDocument") else { fail locked }
+    let main = gathered(bytes, main_spans)
+    let version = u16_at(main, 2) ?? fail locked
+    let flags = u16_at(main, 0x0a) ?? fail locked
+    let key = u32_at(main, 0x0e) ?? fail locked
+    let is_old = version < WORD_97
+    let page = code_pages.page_of_language((u16_at(main, 6) ?? 0).to_u16())
+    let spans: Vec<Vec<Span>> = [main_spans]
+    let parts: Vec<Vec<u8>> = [main]
+    if !is_old {
+        for name in [if flags & 0x0200 != 0 { "1Table" } else { "0Table" }, "Data"] {
+            let .Some(own) = streams.spans(bytes, name) else { continue }
+            parts.push(gathered(bytes, own))
+            spans.push(own)
+        }
+    }
+    let hidden: Vec<office_locks.HiddenStream> = []
+    if is_old || flags & HAS_PATTERN != 0 {
+        let encoding = code_pages.Encoding.of_page(page) ?? .Windows1252
+        let lock = office_locks.PatternLock.read((key >> 16).to_u16(), (key & 0xffff).to_u16(), password, encoding)?
+        for i in 0..parts.len() {
+            look(progress)?
+            lock.unlock_document(mut parts[i], if i > 0 { 0 } else if is_old { OLD_PLAIN_HEAD } else { PLAIN_HEAD })
+        }
+    } else {
+        if parts.len() < 2 { fail locked }
+        // The table begins with the numbers about the lock.
+        let lock = office_locks.Rc4Lock.read(part(parts[1], 0, key), password)?
+        for i in 0..parts.len() {
+            look(progress)?
+            lock.unlock_document(mut parts[i], if i > 0 { 0 } else { PLAIN_HEAD })
+        }
+        if lock.has_summary { if streams.read(bytes, "encryption") is .Some(own) { hidden = lock.summary(own) ?? [] } }
+    }
+    // Nobody shall look for a lock again.
+    let left = flags & ~(IS_LOCKED | HAS_PATTERN)
+    parts[0][0x0a] = (left & 0xff).to_u8()
+    parts[0][0x0b] = (left >> 8).to_u8()
+    for i in 0x0eu64..0x12 { parts[0][i] = 0 }
+    let out = bytes.to_vec()
+    for i in 0..parts.len() { scatter(mut out, spans[i], parts[i]) }
+    if hidden.is_empty() { out } else { with_streams(out, hidden) }
+}
+
+fn lock_error(message: str) -> office_locks.Error { office_locks.Error { message: message.clone() } }
+
+fn look(progress: office_files.Progress) fails { office_locks.Error } { progress.add(0) catch { office_files.Error { message } => fail lock_error(message) } }
+
+/// Puts the title, author and so on where they are in a file without a password. Without them, it is still the same document.
+fn with_streams(move bytes: Vec<u8>, hidden: Vec<office_locks.HiddenStream>) -> Vec<u8> {
+    let made = try {
+        let file = office_files.CompoundFile.open(bytes.clone())?
+        for own in hidden { if own.name.ends_with("SummaryInformation") { file.put(own.name, own.bytes)? } }
+        let _ = file.remove("encryption")
+        file.write()?
+    }
+    made.ok() ?? bytes
+}
+
+fn gathered(file: [u8], spans: [Span]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for own in spans { out.push_bytes(file[own.at..own.at + own.len]) }
+    out
+}
+
+fn scatter(mut file: Vec<u8>, spans: [Span], bytes: [u8]) {
+    let from: u64 = 0
+    for own in spans {
+        for i in 0..own.len { file[own.at + i] = bytes[from + i] }
+        from += own.len
+    }
+}
+
+/// Where the bytes of a stream are in the file, as far as they are there. The same ones that [[Streams.read]] gives.
+fn Streams.spans(s: Streams, file: [u8], name: str) -> Option<Vec<Span>> {
+    let place = s.entries.get_cloned(plain_name(name))?
+    if place.size >= s.small_limit { return .Some(sector_spans(file, s.sector_size, s.next, place)) }
+    let root = stream_place(part(s.list, 0, ENTRY_SIZE))?
+    let small = sector_spans(file, s.sector_size, s.next, root)
+    let out: Vec<Span> = []
+    let left = place.size
+    let sector = place.first
+    let steps = s.small_next.len()
+    while sector < LAST_SECTOR && left > 0 && steps > 0 {
+        let at = sector.to_u64() * SMALL_SECTOR
+        // Each of these is in one of the usual sectors, which are all full but the last one.
+        if at / s.sector_size >= small.len() { break }
+        let around = small[at / s.sector_size]
+        let inside = at % s.sector_size
+        if inside >= around.len { break }
+        let len = std.num.min(std.num.min(SMALL_SECTOR, around.len - inside), left)
+        out.push(Span { at: around.at + inside, len })
+        left -= len
+        steps -= 1
+        sector = if sector.to_u64() < s.small_next.len() { s.small_next[sector.to_u64()] } else { LAST_SECTOR }
+    }
+    .Some(out)
+}
+
+fn sector_spans(file: [u8], size: u64, next: [u32], place: StreamPlace) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let left = std.num.min(place.size, MAX_STREAM)
+    let sector = place.first
+    let steps = next.len
+    while sector < LAST_SECTOR && left > 0 && steps > 0 {
+        let at = (sector.to_u64() + 1) * size
+        if at >= file.len { break }
+        let len = std.num.min(std.num.min(size, file.len - at), left)
+        out.push(Span { at, len })
+        left -= len
+        steps -= 1
+        sector = if sector.to_u64() < next.len { next[sector.to_u64()] } else { LAST_SECTOR }
+    }
+    out
+}

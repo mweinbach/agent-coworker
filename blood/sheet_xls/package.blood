@@ -10,6 +10,7 @@ Package {
         Dep { name: "drawing_raster" }
         Dep { name: "code_pages" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "vba_projects" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }

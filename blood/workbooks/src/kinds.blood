@@ -12,8 +12,8 @@ const MAX_MIME: u64 = 200
 /// same containers.
 pub fn kind(bytes: [u8], file_name: str) -> sheet_model.FileKind fails { Error } {
     if office_files.is_compound(bytes) {
-        if sheet_older.is_locked_package(bytes) {
-            let package = sheet_older.unlock_package(bytes, .None, office_files.Progress.new()) catch { sheet_older.Error { .. } => return .Xls }
+        if office_locks.is_locked_package(bytes) {
+            let package = office_locks.unlock_package(bytes, .None, office_files.Progress.new()) catch { office_locks.Error { .. } => return .Xls }
             return kind_of_package(open_package(package)?)?
         }
         check_compound(bytes.to_vec())?

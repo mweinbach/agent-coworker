@@ -15,6 +15,8 @@
 /// - A bookmark at a place between two characters begins before it ends. Rust writes the end first, and links to it are lost.
 /// - The marks around a content control aren't text. Rust shows them as `<` and `>`.
 /// - A picture in the text that can't be read is counted, and the text of boxes in headers that no shape holds stands at the end.
+/// - A file with a password opens with it: [[unlock]] gives the same file without. That is so for all the locks of Word 6 to 2003. Rust
+///   opens none of them.
 /// - Files from before Word 6 are read, where Rust refuses them. `early` makes a file of Word 6 out of one of Word 2.
 /// - A field that shows a symbol, as old bullets are, becomes that symbol. Word stores no result for it, so Rust shows nothing.
 /// - Equations of the old equation editor and of MathType become equations of Word, so that they can be changed. Rust shows their

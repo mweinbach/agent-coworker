@@ -5,6 +5,7 @@
 /// [[crop]], [[preset_of]] and [[transform]] for drawings.
 ///
 /// Different from Rust on purpose:
+/// - A file with a password opens with it: [[unlock]] gives the same file without. Rust opens none.
 /// - Drawings that stand right in a header, note, comment or text box, with no paragraph after them, get one. Rust loses
 ///   them.
 /// - Paragraphs in shapes that stand right on the page neither begin nor end sections. Rust puts the end of a section into

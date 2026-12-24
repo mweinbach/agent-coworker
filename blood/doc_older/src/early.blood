@@ -35,7 +35,7 @@ fn early_kind(bytes: [u8]) -> Option<EarlyKind> {
 
 fn open_early(bytes: [u8], kind: EarlyKind) -> File fails { doc_files.Error } {
     if kind == .Mac { fail error("The document is from a version of Word for the Mac before 6, which can't be read.") }
-    if kind == .Word2 || kind == .Word1 { if (u16_at(bytes, 0x0a) ?? 0) & 0x0100 != 0 { fail error(PASSWORD) } }
+    if is_locked_early(bytes, kind) { fail error(PASSWORD) }
     match kind {
         .Word2 => new_form(bytes)?
         .Word1 => {

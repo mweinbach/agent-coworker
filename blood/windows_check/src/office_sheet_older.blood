@@ -5,7 +5,7 @@ fn check_sheet_older() {
     let made = sheet_older.convert_xlsb(b"PK", true, office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
     let fitted = sheet_older.fit_file_kind(made.bytes, "a.xlsm") catch { sheet_older.Error { .. } => return }
     let _ = fitted
-    if sheet_older.is_locked_package(b"\xD0\xCF") {
+    if office_locks.is_locked_package(b"\xD0\xCF") {
         let _ = sheet_older.convert_locked_xlsb(b"\xD0\xCF", "a", true, office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
     }
     if sheet_older.text_book_of("<table>") is .Some(_) {

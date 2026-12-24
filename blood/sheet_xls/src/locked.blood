@@ -1,0 +1,73 @@
+/// How the records of a workbook are locked.
+namespace sheet_xls
+
+/// The stream of RC4 starts anew after so many bytes.
+const RC4_PIECE: u64 = 1024
+
+enum BookLock { Pattern(office_locks.PatternLock), Rc4(office_locks.Rc4Lock) }
+
+/// Reads what the record FilePass says, and looks whether the password is right. The files of Excel 5 and 95 have only two
+/// numbers there. Without a password it opens only what Excel opens without asking.
+fn BookLock.read(about: [u8], version: sheet_older.Version, password: Option<str>) -> BookLock fails { sheet_older.Error } {
+    let r = sheet_older.ByteReader.new(about)
+    let kind = if version == .Old { 0u16 } else { r.u16() ?? fail error(DAMAGED) }
+    if kind > 1 { fail error(office_locks.UNKNOWN_LOCK) }
+    try {
+        if kind == 1 { return .Rc4(office_locks.Rc4Lock.read(r.rest(), password)?) }
+        let key = r.u16() ?? fail error(DAMAGED)
+        let check = r.u16() ?? fail error(DAMAGED)
+        return .Pattern(office_locks.PatternLock.read(key, check, password, .Windows1252)?)
+    } catch {
+        office_locks.Error { message } => fail error(if message == office_locks.DAMAGED { DAMAGED } else { message })
+        sheet_older.Error { message } => fail sheet_older.Error { message }
+    }
+}
+
+/// Unlocks a list of records where they are, from the one at `from` on. `plain_bytes` says how many bytes at the start of a
+/// record of a kind and length are not locked. The numbers of the kinds and the lengths never are.
+fn BookLock.unlock(lock: BookLock, mut stream: Vec<u8>, from: u64, plain_bytes: |u16, u64| -> u64) {
+    let at = from
+    match lock {
+        .Pattern(own) => {
+            while next_locked(stream, mut at, plain_bytes) is .Some(span) {
+                for i in span.first..at {
+                    let mixed = stream[i] ^ own.bytes[(i + span.size) & 15]
+                    stream[i] = mixed >> 5 | mixed << 3
+                }
+            }
+        }
+        .Rc4(own) => {
+            let pieces = own.pieces(RC4_PIECE)
+            while next_locked(stream, mut at, plain_bytes) is .Some(span) { pieces.unlock(mut stream, span.first, at) }
+        }
+    }
+}
+
+/// Where the locked bytes of a record start, and the length of the record.
+@derive(Copy)
+struct LockedSpan { first: u64, size: u64 }
+
+/// The record at `at`, which moves on to the next one.
+fn next_locked(stream: [u8], mut at: u64, plain_bytes: |u16, u64| -> u64) -> Option<LockedSpan> {
+    if at >= stream.len || stream.len - at < 4 { return .None }
+    let kind = std.bytes.load_u16_le(stream, at)
+    let start = at + 4
+    let size = std.num.min(std.bytes.load_u16_le(stream, at + 2).to_u64(), stream.len - start)
+    at = start + size
+    .Some(LockedSpan { first: start + std.num.min(plain_bytes(kind, size), size), size })
+}
+
+/// The two streams about the file itself.
+struct HiddenAbout { about: Vec<u8>, document: Vec<u8> }
+
+/// None when they are not locked, or can't be read, which is no reason to refuse the workbook.
+fn BookLock.hidden_streams(lock: BookLock, hidden: [u8]) -> Option<HiddenAbout> {
+    let .Rc4(own) = lock else { return .None }
+    if !own.has_summary { return .None }
+    let out = HiddenAbout { about: [], document: [] }
+    for stream in own.summary(hidden)? {
+        if stream.name == "\u{5}SummaryInformation" { out.about = stream.bytes.clone() }
+        if stream.name == "\u{5}DocumentSummaryInformation" { out.document = stream.bytes.clone() }
+    }
+    .Some(out)
+}

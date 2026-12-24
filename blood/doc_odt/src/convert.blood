@@ -1,7 +1,8 @@
 /// Opens a file, and makes a document of it.
 namespace doc_odt
 
-priv const PASSWORD: str = "The document has a password. Save it without one first."
+/// What [[read]] and the others say about a file with a password, which [[unlock]] takes.
+pub const PASSWORD: str = "The document has a password. Save it without one first."
 
 /// A document made from an OpenDocument file, before [[doc_files.wml.Parts.build]] writes it.
 pub struct Converted {
@@ -9,6 +10,8 @@ pub struct Converted {
     /// Sentences about what a reader would miss in it.
     pub notes: Vec<str>,
 }
+
+priv const MANIFEST: str = "META-INF/manifest.xml"
 
 fn damaged() -> doc_files.Error { doc_files.Error { message: "The .odt file is damaged." } }
 
@@ -28,7 +31,7 @@ pub fn is_odt(bytes: [u8]) -> bool { is_flat(bytes) || open(bytes).is_some() }
 
 /// The XML with the text.
 fn content_of(mut archive: office_files.Archive) -> str fails { doc_files.Error } {
-    if (part_text(mut archive, "META-INF/manifest.xml") ?? "").contains("encryption-data") { fail doc_files.Error { message: "$PASSWORD" } }
+    if office_locks.is_locked_manifest(part_text(mut archive, MANIFEST) ?? "") { fail doc_files.Error { message: "$PASSWORD" } }
     let text = archive.read_text("content.xml") catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
     text ?? fail damaged()
 }

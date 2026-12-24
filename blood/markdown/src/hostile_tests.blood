@@ -103,23 +103,31 @@ test "random mixes of special characters" {
     }
 }
 
-/// The best of three times, in nanoseconds.
+/// How long it takes to read a text once, in nanoseconds.
 priv fn time_of(text: str) -> u64 {
-    let best = std.u64.MAX
-    for _ in 0..3 {
-        let from = std.perf.now_ns()
-        let _ = read(text).events.len().black_box()
-        best = std.num.min(best, std.perf.now_ns() - from)
-    }
-    best
+    let from = std.perf.now_ns()
+    let _ = read(text).events.len().black_box()
+    std.perf.now_ns() - from
 }
 
+/// The most times that a text is read to see how long it takes.
+priv const MAX_TRIES: u64 = 40
+
 /// Eight times the text may take about eight times as long. With the square it would be 64 times.
+///
+/// Other programs can only make it slower, so the best of the times count, and there are more of them while they say too much.
 priv fn check_growth(make: (u64) -> str) needs { std.test.Asserts } {
     let small = make(8_000)
     let large = make(64_000)
     let _ = events_of(large)
-    assert time_of(large) < time_of(small) * 24 + 10_000_000
+    let best_small = std.u64.MAX
+    let best_large = std.u64.MAX
+    for i in 0..MAX_TRIES {
+        best_small = std.num.min(best_small, time_of(small))
+        best_large = std.num.min(best_large, time_of(large))
+        if i >= 2 && best_large < best_small * 24 + 10_000_000 { return }
+    }
+    assert best_large < best_small * 24 + 10_000_000
 }
 
 priv fn check_repeated(parts: [str]) needs { std.test.Asserts } {

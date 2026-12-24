@@ -213,6 +213,8 @@ fn Editor.settle(mut e: Editor, verdict: Verdict, o: ChangesOp) -> u64 fails { E
         let (texts, marks) = pick_changes(e.xml(tree), ids, o.author, mut moves)
         if texts.is_empty() && marks.is_empty() { continue }
         let around: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+        let going = nodes_that_go(e.xml(tree), texts, verdict)
+        if !going.is_empty() { e.keep_markers(tree, going) }
         for change in texts {
             done += 1
             if !e.xml(tree).is_attached(change.node) { continue }
@@ -286,6 +288,33 @@ priv fn pick_changes(x: office_files.Xml, ids: std.BTreeSet<str>, author: Option
     (texts, marks)
 }
 
+/// The elements that settling these changes takes out with all that is in them, in order. Not those that are in another one.
+priv fn nodes_that_go(x: office_files.Xml, texts: Vec<Wanted>, verdict: Verdict) -> Vec<office_files.NodeId> {
+    let all: Vec<office_files.NodeId> = []
+    let known: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for change in texts {
+        let is_added = change.kind is .Insertion || change.kind is .RowInsertion || change.kind is .CellInsertion
+        if is_added == (verdict == .Accept) { continue }
+        let node: Option<office_files.NodeId> = match change.kind {
+            .Insertion | .Deletion => .Some(change.node)
+            .RowInsertion | .RowDeletion => nearest(x, change.node, "tr")
+            .CellInsertion | .CellDeletion => nearest(x, change.node, "tc")
+            _ => .None
+        }
+        if node is .Some(n) { if known.insert(n) { all.push(n) } }
+    }
+    let out: Vec<office_files.NodeId> = []
+    for node in all {
+        let above = x.parent(node)
+        while above is .Some(n) {
+            if known.contains(n) { break }
+            above = x.parent(n)
+        }
+        if above is .None { out.push(node) }
+    }
+    out
+}
+
 priv fn Editor.settle_one(mut e: Editor, tree: u64, change: Wanted, verdict: Verdict) fails { Error } {
     let node = change.node
     let accepts = verdict == .Accept
@@ -305,7 +334,7 @@ priv fn Editor.settle_one(mut e: Editor, tree: u64, change: Wanted, verdict: Ver
             if (change.kind is .CellInsertion) == accepts { return }
             let .Some(c) = cell else { return }
             let row = nearest(e.xml(tree), c, "tr")
-            e.docx.package.trees[tree].detach(c)
+            detach_part(mut e.docx.package.trees[tree], c)
             if row is .Some(r) { if e.xml(tree).child(r, "tc") is .None && e.xml(tree).child(r, "sdt") is .None { e.take_row(tree, r)? } }
         }
         _ => settle_look(mut e.docx.package.trees[tree], node, verdict),
@@ -322,7 +351,7 @@ priv fn keep_text(mut x: office_files.Xml, node: office_files.NodeId, is_added: 
 priv fn Editor.take_row(mut e: Editor, tree: u64, row: office_files.NodeId) fails { Error } {
     let table = nearest(e.xml(tree), row, "tbl")
     e.pass_merges(tree, row)?
-    e.docx.package.trees[tree].detach(row)
+    detach_part(mut e.docx.package.trees[tree], row)
     let .Some(t) = table else { return }
     if !rows_in_table(e.xml(tree), t) {
         let parent = e.xml(tree).parent(t)

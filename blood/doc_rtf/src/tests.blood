@@ -315,3 +315,14 @@ test "looks follow styles and fonts that come late" {
     let xml = xml_of(r"{\rtf1 a{\stylesheet{\s0\b Normal;}} b\par}")?
     assert around(xml, " b", "<w:r>").contains("<w:b w:val=\"0\"/>")
 }
+
+test "text that was moved is there once when the change is accepted" {
+    let xml = xml_of(r"{\rtf1{\*\revtbl{Unknown;}{Ada;}}a {\mvf\mvauth1\mvdate1743784192 moved }b {\mvt\mvauth1\mvdate1743784192 moved }c\par}")?
+    let parts = xml.split("<w:del ")
+    assert parts.len() == 2
+    assert parts[1].contains("w:author=\"Ada\"") && parts[1].contains("<w:delText xml:space=\"preserve\">moved </w:delText></w:r></w:del>")
+    let new = xml.split("<w:ins ")
+    assert new.len() == 2
+    assert new[1].contains("w:author=\"Ada\"") && new[1].contains("moved </w:t></w:r></w:ins>")
+    assert words(xml) == "a b moved c"
+}

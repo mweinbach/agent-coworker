@@ -83,6 +83,26 @@ test "older files of all formats become new ones with changes" {
     }
 }
 
+/// A newer document in a file with the name of an older one, as some programs write them.
+test "a template or macros behind an older name fit the new name" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let template = doc_files.Docx.open(document("text")?)?
+        assert template.set_file_kind("a.dotx")?
+        let with_macros = to_docx(office_fixtures.bytes("macros.doc")?)? ?? fail Error { message: "not converted" }
+        let samples: Vec<(Vec<u8>, str, bool)> = [
+            (template.save()?, "b.docx", false), (with_macros.bytes.clone(), "b.docx", false), (with_macros.bytes.clone(), "b.docm", true),
+        ]
+        for (bytes, new_name, has_macros) in samples {
+            let made = edit_file(mut fonts, bytes, "a.doc", new_name, ops_of("[{'op': 'insert', 'at': 'start', 'markdown': 'Added'}]")?, doc_edit.EditOptions {}, quiet())?
+            let d = doc_files.Docx.open(made.bytes.clone())?
+            assert d.has_macros() == has_macros
+            // It says already what its name says.
+            assert !d.set_file_kind(new_name)?
+        }
+    }
+}
+
 test "nothing is changed when an operation fails" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()

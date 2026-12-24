@@ -254,11 +254,9 @@ priv fn Session.chosen_groups(s: Session) -> Vec<Vec<doc_files.At>> {
 priv fn next_paragraph(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
     let next = x.next_element(node)
     while next is .Some(n) {
-        match x.tag(n) {
-            "p" => return next
-            "tbl" | "sdt" | "sectPr" => return .None
-            _ => next = x.next_element(n)
-        }
+        if x.is(n, "p") { return next }
+        if doc_edit.has_blocks(x.tag(n)) || x.is(n, "sectPr") { return .None }
+        next = x.next_element(n)
     }
     .None
 }

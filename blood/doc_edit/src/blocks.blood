@@ -63,7 +63,7 @@ priv fn Editor.mark_added(mut e: Editor, tree: u64, holder: office_files.NodeId,
     for item in e.xml(tree).elements(holder) {
         let tag = "${e.xml(tree).tag(item)}"
         if is_among(tag, ["hyperlink", "fldSimple"]) { if depth < MAX_LINK_DEPTH { e.mark_added(tree, item, depth + 1)? } }
-        if !is_among(tag, ["r", "sdt", "smartTag", "m:oMath", "m:oMathPara"]) {
+        if !is_among(tag, ["r", "sdt", "smartTag", "customXml", "dir", "bdo", "m:oMath", "m:oMathPara"]) {
             wrapper = .None
             continue
         }
@@ -86,7 +86,7 @@ fn Editor.mark_row(mut e: Editor, tree: u64, row: office_files.NodeId, change: s
 priv fn put_row_mark(mut x: office_files.Xml, row: office_files.NodeId, tag: str) fails { Error } {
     let node = fragment(mut x, tag)?
     let props = row_props(mut x, row)
-    x.append(props, node)
+    x.insert_ordered(props, node, ["ins", "del", "trPrChange"])
 }
 
 /// The settings of a row, made when it has none.
@@ -126,7 +126,7 @@ pub fn Editor.between(e: Editor, from: doc_files.At, to: doc_files.At) -> Option
     while next is .Some(node) {
         if node == to.node { return .Some(out) }
         let tag = x.tag(node)
-        if tag == "sdt" { return .None }
+        if is_wrapper(tag) { return .None }
         if tag == "p" || tag == "tbl" { out.push(node) }
         next = x.next(node)
     }
@@ -225,7 +225,7 @@ priv fn keep_section(mut x: office_files.Xml, node: office_files.NodeId) {
     let .Some(section) = x.path(node, ["pPr", "sectPr"]) else { return }
     let before = x.previous(node)
     while before is .Some(other) {
-        if is_among(x.tag(other), ["p", "tbl", "sdt"]) { break }
+        if has_blocks(x.tag(other)) { break }
         before = x.previous(other)
     }
     let .Some(para) = before else { return }
@@ -235,8 +235,14 @@ priv fn keep_section(mut x: office_files.Xml, node: office_files.NodeId) {
     x.put(props, section, PARA_ORDER)
 }
 
-/// Keeps fields, bookmarks and comments whose other end is outside the blocks that are going.
-priv fn Editor.keep_markers(mut e: Editor, tree: u64, going: Vec<office_files.NodeId>) {
+/// Keeps fields, bookmarks and comments whose other end is outside the blocks, or the changes in a paragraph, that are going.
+fn Editor.keep_markers(mut e: Editor, tree: u64, going: Vec<office_files.NodeId>) {
+    let dropped = e.leave_halves(tree, going)
+    e.drop_comments(dropped)
+}
+
+/// Moves the marks whose other end is outside of these blocks out of them. Gives the comments that are only in them.
+priv fn Editor.leave_halves(mut e: Editor, tree: u64, going: Vec<office_files.NodeId>) -> std.BTreeSet<str> {
     let x: view office_files.Xml = e.docx.package.trees[tree]
     let marks: Vec<office_files.NodeId> = []
     let mentions: Vec<office_files.NodeId> = []
@@ -256,21 +262,55 @@ priv fn Editor.keep_markers(mut e: Editor, tree: u64, going: Vec<office_files.No
         if x.tag(item).starts_with("comment") { if x.attr(item, "id") is .Some(id) { let _ = kept.insert(id) } }
         starts.push(item)
     }
-    // A comment goes away with the text it was about.
+    // A comment goes away with the text it was about. Text that was moved can have its comments at both places.
     let dropped: std.BTreeSet<str> = std.BTreeSet.new()
+    let (others, ranges): (std.BTreeSet<str>, std.BTreeSet<str>) = if mentions.is_empty() { (std.BTreeSet.new(), std.BTreeSet.new()) } else { comments_beyond(x, going) }
     for item in mentions {
         let id = x.attr(item, "id") ?? ""
-        if !kept.contains(id) { let _ = dropped.insert(id) } else if x.parent(item) is .Some(run) { starts.push(run) }
+        if others.contains(id) { continue }
+        if !kept.contains(id) && !ranges.contains(id) { let _ = dropped.insert(id) } else if x.parent(item) is .Some(run) { starts.push(run) }
     }
     if !starts.is_empty() || !fields.ends.is_empty() { move_marks(mut e.docx.package.trees[tree], going, starts, fields.ends) }
-    e.drop_comments(dropped)
+    dropped
 }
 
-/// Where a mark goes: to the start or to the end of a paragraph.
+/// The comments that are elsewhere than in what is going: those with a reference there, and those with a mark of their range.
+priv fn comments_beyond(x: office_files.Xml, going: Vec<office_files.NodeId>) -> (std.BTreeSet<str>, std.BTreeSet<str>) {
+    let gone: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for node in going { let _ = gone.insert(node) }
+    let (mentions, ranges): (std.BTreeSet<str>, std.BTreeSet<str>) = (std.BTreeSet.new(), std.BTreeSet.new())
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        if gone.contains(node) {
+            at = x.next_after(x.root(), node)
+            continue
+        }
+        if x.is(node, "commentReference") { let _ = mentions.insert(x.attr(node, "id") ?? "") }
+        else if is_among(x.tag(node), ["commentRangeStart", "commentRangeEnd"]) { let _ = ranges.insert(x.attr(node, "id") ?? "") }
+        at = x.next_inside(x.root(), node)
+    }
+    (mentions, ranges)
+}
+
+/// Where a mark goes: to the start or to the end of a paragraph, or in front of a change.
 @derive(Copy)
-priv struct NewHome { para: office_files.NodeId, is_front: bool }
+priv enum NewHome { Start(office_files.NodeId), End(office_files.NodeId), Before(office_files.NodeId) }
+
+/// Whether this is a change of text in a paragraph, and not of blocks.
+priv fn is_text_change(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    if !is_among(x.tag(node), CHANGES) { return false }
+    let at = x.parent(node)
+    while at is .Some(above) {
+        let tag = x.tag(above)
+        if tag == "p" { return true }
+        if !is_among(tag, CHANGES) && !is_among(tag, ["hyperlink", "fldSimple", "sdt", "sdtContent", "smartTag", "customXml", "dir", "bdo"]) { return false }
+        at = x.parent(above)
+    }
+    false
+}
 
 /// Moves marks out of blocks that are going. What starts something goes to the next paragraph, and what ends it to the one before.
+/// Marks in a change of some text stay where they are.
 priv fn move_marks(mut x: office_files.Xml, going: Vec<office_files.NodeId>, starts: Vec<office_files.NodeId>, ends: Vec<office_files.NodeId>) {
     let gone: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
     for node in going { let _ = gone.insert(node) }
@@ -281,11 +321,16 @@ priv fn move_marks(mut x: office_files.Xml, going: Vec<office_files.NodeId>, sta
         let is_start = i < starts.len()
         let item = if is_start { starts[i] } else { ends[i - starts.len()] }
         let home: Option<NewHome> = .None
-        if going_block(x, gone, item) is .Some(top) {
+        let outer = going_block(x, gone, item)
+        if outer is .Some(change) { if is_text_change(x, change) {
+            homes.push(.Some(.Before(change)))
+            continue
+        } }
+        if outer is .Some(top) {
             let next = paragraph_beyond(x, gone, top, .Next, mut after)
             let last = paragraph_beyond(x, gone, top, .Before, mut before)
-            if next is .Some(para) && (is_start || last is .None) { home = .Some(NewHome { para, is_front: true }) }
-            else if last is .Some(para) { home = .Some(NewHome { para, is_front: false }) }
+            if next is .Some(para) && (is_start || last is .None) { home = .Some(.Start(para)) }
+            else if last is .Some(para) { home = .Some(.End(para)) }
         }
         homes.push(home)
     }
@@ -295,14 +340,19 @@ priv fn move_marks(mut x: office_files.Xml, going: Vec<office_files.NodeId>, sta
         let .Some(home) = homes[i] else { continue }
         let item = if i < starts.len() { starts[i] } else { ends[i - starts.len()] }
         keep_field_marks(mut x, item)
-        if !home.is_front {
-            x.append(home.para, item)
-            continue
+        match home {
+            .Before(change) => {
+                mark_run_text(mut x, item, .Shown)
+                x.insert_before(change, item)
+            }
+            .End(para) => x.append(para, item)
+            .Start(para) => {
+                let leader = placed.get_cloned(para)
+                if leader is .None { leader = x.child(para, "pPr") }
+                if leader is .Some(node) { x.insert_after(node, item) } else { x.insert(para, 0, item) }
+                placed.insert(para, item)
+            }
         }
-        let leader = placed.get_cloned(home.para)
-        if leader is .None { leader = x.child(home.para, "pPr") }
-        if leader is .Some(node) { x.insert_after(node, item) } else { x.insert(home.para, 0, item) }
-        placed.insert(home.para, item)
     }
 }
 
@@ -359,19 +409,53 @@ priv fn node_before(x: office_files.Xml, gone: std.BTreeSet<office_files.NodeId>
     .Some(out)
 }
 
-/// Makes sure that a body or a cell still ends with a paragraph.
-fn Editor.close(mut e: Editor, tree: u64, parent: office_files.NodeId) {
+/// Makes sure that a body or a cell still ends with a paragraph. A content control in it that is left without content goes.
+fn Editor.close(mut e: Editor, tree: u64, around: office_files.NodeId) {
+    let parent = around
+    if is_wrapper(e.xml(tree).tag(around)) {
+        let .Some(home) = drop_hollow(mut e.docx.package.trees[tree], around) else { return }
+        parent = home
+    }
     let x: view office_files.Xml = e.docx.package.trees[tree]
     let tag = x.tag(parent)
     if !is_among(tag, ["tc", "body", "hdr", "ftr", "footnote", "endnote", "comment", "txbxContent"]) { return }
     let last = x.last_child(parent)
     while last is .Some(node) {
-        if is_among(x.tag(node), ["p", "tbl", "sdt"]) { break }
+        if has_blocks(x.tag(node)) { break }
         last = x.previous(node)
     }
     if last is .Some(node) { if tag == "body" || x.is(node, "p") || (tag != "tc" && !x.is(node, "tbl")) { return } }
     put_last_paragraph(mut e.docx.package.trees[tree], parent, last)
     e.name_blocks(tree)
+}
+
+/// Takes out a content control, or what else is around blocks, rows or cells, when nothing is left in it. Gives what is around
+/// that then, or `None` when it stays.
+fn drop_hollow(mut x: office_files.Xml, wrapper: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = wrapper
+    while is_wrapper(x.tag(at)) && is_hollow(x, at) {
+        let .Some(home) = x.parent(at) else { break }
+        // The other ends of these are elsewhere.
+        for child in x.elements(at) { if is_pair_tag(x.tag(child)) { x.insert_before(at, child) } }
+        x.detach(at)
+        at = home
+    }
+    if at == wrapper { .None } else { .Some(at) }
+}
+
+priv fn is_hollow(x: office_files.Xml, wrapper: office_files.NodeId) -> bool {
+    for child in x.elements(wrapper) {
+        let tag = x.tag(child)
+        if !is_pair_tag(tag) && !is_among(tag, ["sdtPr", "sdtEndPr", "customXmlPr"]) { return false }
+    }
+    true
+}
+
+/// Takes a row or a cell out, with a content control that is only around it.
+fn detach_part(mut x: office_files.Xml, part: office_files.NodeId) {
+    let around = x.parent(part)
+    x.detach(part)
+    if around is .Some(wrapper) { let _ = drop_hollow(mut x, wrapper) }
 }
 
 priv fn put_last_paragraph(mut x: office_files.Xml, parent: office_files.NodeId, last: Option<office_files.NodeId>) {
@@ -391,10 +475,21 @@ fn Editor.move_blocks(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>,
         if e.xml(tree).parent(node) is .Some(parent) { let _ = parents.insert(parent) }
     }
     let moved: Vec<office_files.NodeId> = []
+    // Tracked moves are a deletion here and an insertion there.
+    let new: Vec<office_files.NodeId> = []
+    if e.track {
+        for old in nodes {
+            let copy = copy_of_block(mut e.docx.package.trees[tree], old)?
+            // Both are in the file until somebody settles the move.
+            e.renew_ids(tree, copy)
+            new.push(copy)
+        }
+    }
+    // Half a field, or half a bookmark, stays where its other half is.
+    if e.track { drop_halves(mut e.docx.package.trees[tree], new) } else { let _ = e.leave_halves(tree, nodes) }
     let last = place.at.node
-    for old in nodes {
-        // Tracked moves are a deletion here and an insertion there.
-        let node = if e.track { copy_of_block(mut e.docx.package.trees[tree], old)? } else { old }
+    for i in 0..nodes.len() {
+        let node = if e.track { new[i] } else { nodes[i] }
         if moved.is_empty() && place.side == .Before { e.docx.package.trees[tree].insert_before(last, node) } else { e.docx.package.trees[tree].insert_after(last, node) }
         last = node
         moved.push(node)

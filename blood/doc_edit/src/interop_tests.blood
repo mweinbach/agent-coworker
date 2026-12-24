@@ -84,7 +84,7 @@ fn named_parts(all: std.json.Value, file: [u8]) -> FileParts fails { Error, std.
 }
 
 /// How the parts of a file differ from those that Rust made of `before`, or nothing.
-fn difference_of_parts(before: FileParts, bytes: [u8], wanted: std.json.Value) -> str fails { Error } {
+fn difference_of_parts(before: FileParts, bytes: [u8], wanted: std.json.Value, is_tracked_move: bool = false) -> str fails { Error } {
     let now = parts_in(bytes)?
     let out = ""
     for name in now.names {
@@ -105,6 +105,13 @@ fn difference_of_parts(before: FileParts, bytes: [u8], wanted: std.json.Value) -
         let is_types = name == "[Content_Types].xml"
         // Rust declares a prefix once more on a copied note.
         let expected = settled_start(rebuilt(base, change)).replace("<w:footnote w:id=\"1\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">", "<w:footnote w:id=\"1\">")
+        // It also leaves a content control behind that has lost all of its content.
+        expected = expected.replace("<w:sdt><w:sdtPr/><w:sdtContent></w:sdtContent></w:sdt>", "")
+        // And the copy that a tracked move makes of a drawing has the number of the old one there.
+        if is_tracked_move && !drawing_numbers(text).has_twice {
+            text = drawing_numbers(text).without
+            expected = drawing_numbers(expected).without
+        }
         // The order of types is that of `office_files`.
         let differs = if is_types { office_fixtures.difference(sorted_tags(text), sorted_tags(expected)) } else { office_fixtures.difference(text, expected) }
         // The names that Rust doesn't write in a part that nothing else changed, see above.
@@ -116,6 +123,26 @@ fn difference_of_parts(before: FileParts, bytes: [u8], wanted: std.json.Value) -
             if !values[i].is_null() && !now.list.contains(keys[i]) { out.push("${keys[i]} is missing.\n") }
             if values[i].is_null() && now.list.contains(keys[i]) { out.push("${keys[i]} should be gone.\n") }
         }
+    }
+    out
+}
+
+struct DrawingNumbers { without: str, has_twice: bool }
+
+/// A text without the numbers of its drawings, and whether two of them have the same.
+fn drawing_numbers(text: str) -> DrawingNumbers {
+    let out = DrawingNumbers { without: "", has_twice: false }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let parts = text.split("<wp:docPr id=\"")
+    for i in 0..parts.len() {
+        if i == 0 {
+            out.without.push(parts[0])
+            continue
+        }
+        let end = parts[i].find("\"") ?? 0
+        if !seen.insert(parts[i][0..end].clone()) { out.has_twice = true }
+        out.without.push("<wp:docPr id=\"")
+        out.without.push(parts[i][end..])
     }
     out
 }
@@ -176,7 +203,7 @@ fn difference_of_run(all: std.json.Value, file: [u8], before: FileParts, one: st
     let is_plain = shown.as_str() == .Some("plain")
     let .Some(source) = one.get_view(if is_plain { "plain" } else { way }) else { return "The case is incomplete." }
     let .Some(parts) = source.get_view("parts") else { return "The case is incomplete." }
-    let out = difference_of_parts(before, edited.bytes, parts) catch { Error { message } => message }
+    let out = difference_of_parts(before, edited.bytes, parts, way != "plain" && list.encode().contains("\"op\":\"move\"")) catch { Error { message } => message }
     if way == "plain" || way == "tracked" { out.push(office_fixtures.difference(outcomes_text(edited), wanted_outcomes(shown))) }
     out
 }

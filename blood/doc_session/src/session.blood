@@ -83,6 +83,12 @@ pub struct Session {
     copies: u64,
 }
 
+/// Fails for a digitally signed document, as [[Session.save]] does. Ask right after opening, and show such a document without
+/// letting anybody edit it: what they type could not be saved.
+pub fn Session.check_unsigned(s: Session) fails { Error } {
+    s.doc.editor.docx.check_unsigned() catch { doc_files.Error { message } => fail Error { message } }
+}
+
 /// Opens a file. This lays out nothing yet: see [[Session.work_on_pages]].
 pub fn Session.open(move bytes: Vec<u8>, move options: OpenOptions) -> Session fails { Error } {
     let docx = doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }

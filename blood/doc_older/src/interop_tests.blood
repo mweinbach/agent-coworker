@@ -46,7 +46,13 @@ fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } { office_fixtures.bytes(na
 fn older_files() -> office_files.Archive needs { std.sys.Fs } fails { office_files.Error } { office_files.Archive.open(fixture("${FIXTURES}files.zip"), .Document)? }
 
 /// The file that is made of a document, and what is in there.
-struct Built { bytes: Vec<u8>, notes: Vec<str>, parts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new() }
+struct Built {
+    bytes: Vec<u8>
+    notes: Vec<str>
+    parts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    /// The numbers of the bookmarks around nothing.
+    empty: std.BTreeSet<u64> = std.BTreeSet.new()
+}
 
 fn build(bytes: [u8]) -> Built fails { office_files.Error } {
     let made = read(bytes) catch { doc_files.Error { message } => fail office_files.Error { message } }
@@ -54,7 +60,62 @@ fn build(bytes: [u8]) -> Built fails { office_files.Error } {
     let archive = office_files.Archive.open(whole.clone(), .Document)?
     let out = Built { bytes: whole, notes: made.notes }
     for name in archive.names() { out.parts.insert(name.clone(), archive.read(name)?) }
+    let file = open_file(bytes) catch { doc_files.Error { message } => fail office_files.Error { message } }
+    let bookmarks = read_bookmarks(file)
+    for id in 0..bookmarks.len() { if bookmarks[id].start == bookmarks[id].end { out.empty.insert(id) } }
     out
+}
+
+const BOOKMARK_START: str = "<w:bookmarkStart w:id=\""
+const BOOKMARK_END: str = "<w:bookmarkEnd w:id=\""
+
+/// The number after `start` at a place in a text.
+fn number_after(text: str, at: u64, start: str) -> Option<u64> {
+    let from = at + start.len()
+    if from > text.len() { return .None }
+    if text[at..from] != start { return .None }
+    let end = text.find_from("\"", from) catch { NotFound => return .None }
+    .Some(std.num.parse_u64(text[from..end]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+/// The text with the ends of bookmarks around nothing where Rust has them: with the other ends at that place, and so before
+/// their starts.
+fn Built.as_in_rust(b: Built, text: str) -> str {
+    if b.empty.is_empty() { return text.clone() }
+    let out = ""
+    // What comes at one place: the ends by their number, the ends of comments, and the starts.
+    let ends: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let comments = ""
+    let starts = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.find_from("<", at + 1) catch { NotFound => text.len() }
+        let own = text[at..next]
+        if number_after(text, at, BOOKMARK_END) is .Some(id) {
+            if !starts.is_empty() && !b.empty.contains(id) { flush(mut out, mut ends, mut comments, mut starts) }
+            ends.insert(id, own.clone())
+        } else if own.starts_with("<w:commentRangeEnd ") {
+            if !starts.is_empty() { flush(mut out, mut ends, mut comments, mut starts) }
+            comments.push(own)
+        } else if own.starts_with(BOOKMARK_START) {
+            starts.push(own)
+        } else {
+            flush(mut out, mut ends, mut comments, mut starts)
+            out.push(own)
+        }
+        at = next
+    }
+    flush(mut out, mut ends, mut comments, mut starts)
+    out
+}
+
+fn flush(mut out: str, mut ends: std.BTreeMap<u64, str>, mut comments: str, mut starts: str) {
+    for id in ends.keys_cloned() { out.push(ends.get_cloned(id) ?? "") }
+    out.push(comments)
+    out.push(starts)
+    ends.clear()
+    comments = ""
+    starts = ""
 }
 
 fn Built.has(b: Built, name: str) -> bool { b.parts.contains(name) }
@@ -62,9 +123,9 @@ fn Built.has(b: Built, name: str) -> bool { b.parts.contains(name) }
 fn Built.read(b: Built, name: str) -> Vec<u8> { b.parts.get_cloned(name) ?? [] }
 
 /// A part as text. Everything in it can be read and compared.
-fn Built.text(b: Built, name: str) -> str { part_shown(name, b.read(name)) }
+fn Built.text(b: Built, name: str) -> str { b.as_in_rust(part_shown(name, b.read(name))) }
 
-fn Built.body(b: Built) -> str { b.text("word/document.xml") }
+fn Built.body(b: Built) -> str { part_shown("word/document.xml", b.read("word/document.xml")) }
 
 /// Notes where the document of a file is not that of Rust.
 fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Value, bytes: [u8]) {

@@ -148,14 +148,14 @@ pub fn edit_file(
 ) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
     let report = ""
     let edited = if is_older_name(name) {
-        if to_docx(bytes)? is .Some(made) {
+        // Inside can be a newer document, with a kind that doesn't fit the new name either.
+        let new = if to_docx(bytes)? is .Some(made) {
             let Converted { bytes: file, notes } = move made
             for note in notes { report.push("Note: $note\n") }
-            let fitted = doc_files.fit_file_kind(move file, new_name) catch { doc_files.Error { message } => fail Error { message } }
-            apply(mut fonts, fitted, ops, options, progress)?
-        } else {
-            apply(mut fonts, bytes, ops, options, progress)?
-        }
+            file
+        } else { bytes.to_vec() }
+        let fitted = doc_files.fit_file_kind(move new, new_name) catch { doc_files.Error { message } => fail Error { message } }
+        apply(mut fonts, fitted, ops, options, progress)?
     } else {
         apply(mut fonts, bytes, ops, options, progress)?
     }

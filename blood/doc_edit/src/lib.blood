@@ -19,6 +19,13 @@
 /// - A part of an item of a list keeps the number of the item in [[Copied.rich]]. Rust counts one too many.
 /// - A copied note doesn't declare a prefix again.
 /// - An email address in angle brackets in Markdown is a link. Rust keeps its text only.
+/// - A paragraph split where a content control starts leaves the control whole. In Rust, its settings stay behind without the text.
+/// - Paragraphs aren't joined over a block of custom XML between them.
+/// - A link goes around a tracked change and not into it, which the format doesn't allow.
+/// - Settling a change keeps the comments, bookmarks and fields that are only partly in it. In Rust, one end of them is lost.
+/// - A content control goes away with the last block, row or cell in it, and a cell or header around it gets a paragraph. In Rust, such a cell has none.
+/// - Moving a block leaves half a field, bookmark or comment in its old place, where the other half is.
+/// - The copy that a tracked move makes has drawings and content controls with ids of their own.
 /// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
 namespace doc_edit
 

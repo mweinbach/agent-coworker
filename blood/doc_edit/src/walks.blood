@@ -26,6 +26,9 @@ fn all_paragraphs_in(x: office_files.Xml, nodes: Vec<office_files.NodeId>) -> Ve
 /// Whether blocks inside of this element count as if they were beside it.
 fn is_wrapper(tag: str) -> bool { is_among(tag, ["sdt", "sdtContent", "customXml", "ins", "moveTo"]) }
 
+/// Whether an element is a block, or has blocks.
+pub fn has_blocks(tag: str) -> bool { tag == "p" || tag == "tbl" || is_wrapper(tag) }
+
 /// What holds the list of blocks that a block is in, such as the body or a cell.
 fn list_home(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
     let at = x.parent(node)?

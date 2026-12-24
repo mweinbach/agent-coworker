@@ -1,0 +1,227 @@
+/// What files of Word have around text, and changes have to keep whole: content controls, comments, bookmarks and links.
+namespace doc_edit
+
+const BOB: str = "w:author=\"Bob\" w:date=\"2026-01-01T00:00:00Z\""
+
+fn control_of(inner: str) -> str { "<w:sdt><w:sdtPr><w:tag w:val=\"t\"/><w:id w:val=\"7\"/></w:sdtPr><w:sdtContent>$inner</w:sdtContent></w:sdt>" }
+
+/// What a paragraph of the body has in the file, without its settings.
+fn inside_para(d: doc_files.Docx, i: u64) -> str {
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let paras = x.find_all(d.body(), "p")
+    let out = ""
+    for node in x.elements(paras[i]) { if !x.is(node, "pPr") { out.push(x.outer(node)) } }
+    out
+}
+
+test "a paragraph that is split where a content control starts keeps the control whole" {
+    let control = control_of(words("name"))
+    let tagged = "<w:smartTag w:uri=\"x\" w:element=\"e\"><w:smartTagPr><w:attr w:name=\"a\" w:val=\"b\"/></w:smartTagPr>${words("name")}</w:smartTag>"
+    for wrapper in [control, tagged] {
+        for (before, offset) in [("", 0u64), (words("a "), 2u64)] {
+            let bytes = with_body(sample("x")?, "${para_of("$before$wrapper${words(" b")}")}${para_of(words("last"))}")?
+            let edited = run_sample(bytes, "[{'op': 'split_block', 'block': '${ids_of(bytes)?[0]}', 'offset': $offset}]", false)?
+            assert inside_para(edited.docx, 0) == before
+            assert inside_para(edited.docx, 1) == "$wrapper${words(" b")}"
+        }
+    }
+}
+
+test "paragraphs are not joined over a block of custom XML" {
+    let block = "<w:customXml w:uri=\"x\" w:element=\"e\">${para_of(words("two"))}</w:customXml>"
+    let bytes = with_body(sample("x")?, "${para_of(words("one"))}$block${para_of(words("three"))}")?
+    let ids = ids_of(bytes)?
+    assert ids.len() == 3
+    assert failure_of(bytes, "[{'op': 'join_blocks', 'block': '${ids[0]}'}]") == "operations[0]: There is no paragraph after this one to join. Nothing was changed."
+    let e = Editor.new(open_file(bytes)?, sample_options(false))
+    let from = e.find(ids[0])?
+    let to = e.find(ids[2])?
+    assert e.between(from, to) is .None
+}
+
+/// Everything in the body, without its last settings.
+fn inside_body(d: doc_files.Docx) -> str {
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let out = ""
+    for node in x.elements(d.body()) { if !x.is(node, "sectPr") { out.push(x.outer(node)) } }
+    out
+}
+
+fn links_in_changes(d: doc_files.Docx) -> u64 {
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let count: u64 = 0
+    for node in x.find_all(d.body(), "hyperlink") { if x.ancestor(node, "ins").is_some() { count += 1 } }
+    count
+}
+
+test "a link goes around a tracked change and not into it" {
+    let bytes = with_body(sample("x")?, para_of("${words("one two ")}<w:ins w:id=\"5\" $BOB>${words("three four")}</w:ins>"))?
+    let id = ids_of(bytes)?[0].clone()
+    let link = Run { text: "new", format: TextFormat { link: .Some("https://example.com/") } }
+    for track in [true, false] {
+        for (typed, offset) in [(0u64, 4u64), (0, 10), (4, 7), (4, 4), (18, 23)] {
+            let e = Editor.new(open_file(bytes)?, sample_options(track))
+            let at = e.find(id)?
+            if typed > 0 { e.insert_runs(at, typed, [Run { text: "typed " }])? }
+            e.insert_runs(at, offset, [link.clone()])?
+            assert links_in_changes(e.docx) == 0
+            let text = e.para(at).text
+            assert text[offset..offset + 3] == "new"
+            assert text.len() == 21 + if typed > 0 { 6 } else { 0 }
+            let _ = e.settle(.Reject, ChangesOp { changes: [], author: .None })?
+            // What is typed into the insertion of somebody else goes with it.
+            let left = e.para(at).text
+            if track { assert left == "one two " } else { assert left.contains("new") == (offset < 8) }
+        }
+        let edited = run_sample(bytes, "[{'op': 'format_text', 'block': '$id', 'start': 4, 'end': 13, 'text_format': {'link': 'https://example.com/'}}]", track)?
+        assert links_in_changes(edited.docx) == 0
+        assert times_in(body_xml(edited.docx), "<w:hyperlink") == 1
+        assert first_para(edited.docx)?.text == "one two three four"
+        assert shown(settled(edited.bytes, "reject_changes")?.docx).contains("two")
+    }
+}
+
+fn comment_end(id: u64) -> str { "<w:commentRangeEnd w:id=\"$id\"/><w:r><w:commentReference w:id=\"$id\"/></w:r>" }
+
+/// A document with this body, where comment 0 is one that the text has marks of.
+fn commented(body: str) -> Vec<u8> fails { Error, office_files.Error } {
+    let bytes = with_body(sample("x")?, para_of(words("x")))?
+    let made = run_sample(bytes, "[{'op': 'add_comment', 'block': '${ids_of(bytes)?[0]}', 'text': 'Why?'}]", false)?.bytes
+    with_body(made, body)?
+}
+
+fn added(id: u64, inner: str) -> str { "<w:ins w:id=\"$id\" $BOB>$inner</w:ins>" }
+
+fn removed(id: u64, inner: str) -> str { "<w:del w:id=\"$id\" $BOB>${inner.replace("<w:t ", "<w:delText ").replace("</w:t>", "</w:delText>")}</w:del>" }
+
+test "a comment and a bookmark that end in a settled change keep both ends" {
+    let start = "<w:commentRangeStart w:id=\"0\"/><w:bookmarkStart w:id=\"3\" w:name=\"here\"/>"
+    let end = "<w:bookmarkEnd w:id=\"3\"/>${comment_end(0)}"
+    let old = words("kept")
+    let one_row = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${para_of(words("stays"))}</w:tc></w:tr><w:tr><w:trPr>MARK</w:trPr><w:tc><w:tcPr/>${para_of("${words("goes")}$end")}</w:tc></w:tr></w:tbl>"
+    let ins = "<w:ins w:id=\"8\" $BOB/>"
+    let del = "<w:del w:id=\"8\" $BOB/>"
+    let cases: [(str, str); 6] = [
+        (para_of("$start$old${added(8, "${words("new")}$end")}"), "reject_changes"),
+        (para_of("$start$old${removed(8, "${words("gone")}$end")}"), "accept_changes"),
+        (para_of("${added(8, "$start${words("new")}")}$old$end"), "reject_changes"),
+        // Only the mention is in the change.
+        (para_of("$start$old<w:commentRangeEnd w:id=\"0\"/><w:bookmarkEnd w:id=\"3\"/>${added(8, "<w:r><w:commentReference w:id=\"0\"/></w:r>")}"), "reject_changes"),
+        ("${para_of("$start$old")}${one_row.replace("MARK", ins)}${para_of(words("last"))}", "reject_changes"),
+        ("${para_of("$start$old")}${one_row.replace("MARK", del)}${para_of(words("last"))}", "accept_changes"),
+    ]
+    for (body, op) in cases {
+        let d = settled(commented(body)?, op)?.docx
+        let xml = body_xml(d)
+        for tag in ["commentRangeStart", "commentRangeEnd", "commentReference", "bookmarkStart", "bookmarkEnd"] { assert times_in(xml, "<w:$tag ") == 1 }
+        assert !xml.contains("goes") && !xml.contains("new") && !xml.contains("gone")
+        let found = comments(d)
+        assert found.len() == 1
+        assert found[0].quote.starts_with("kept")
+    }
+}
+
+test "a comment that is only about settled text goes away with it" {
+    let body = para_of("${words("kept")}${added(8, "<w:commentRangeStart w:id=\"0\"/>${words("new")}${comment_end(0)}")}")
+    let d = settled(commented(body)?, "reject_changes")?.docx
+    assert comments(d).is_empty()
+    assert !body_xml(d).contains("comment")
+    assert comments(settled(commented(body)?, "accept_changes")?.docx).len() == 1
+}
+
+test "one settled part of a field leaves it whole" {
+    let code = "${field_mark("begin")}<w:r><w:instrText xml:space=\"preserve\"> REF a </w:instrText></w:r>${field_mark("separate")}${words("new")}"
+    let body = para_of("${words("kept ")}${added(8, code)}<w:hyperlink w:anchor=\"a\">${added(9, words("link"))}</w:hyperlink>${added(10, "${words("more")}${field_mark("end")}")}")
+    let bytes = with_body(sample("x")?, body)?
+    for id in ["8", "9", "10"] {
+        let d = run_sample(bytes, "[{'op': 'reject_changes', 'changes': ['$id']}]", false)?.docx
+        assert field_counts(d) == [1; 3]
+        assert times_in(body_xml(d), "REF a") == 1
+    }
+    let d = settled(bytes, "reject_changes")?.docx
+    assert field_counts(d) == [0; 3]
+    assert first_para(d)?.text == "kept "
+}
+
+test "a block that moves leaves half a field where it is" {
+    let field = long_field(r#"TOC \o "1-3""#, words(" behind"))
+    let marks = "<w:bookmarkStart w:id=\"3\" w:name=\"here\"/>${words("marked")}"
+    let bytes = with_body(sample("x")?, "$field${para_of(marks)}${para_of("${words("two")}<w:bookmarkEnd w:id=\"3\"/>")}${para_of(words("last"))}")?
+    let b = ids_of(bytes)?
+    for from in 0u64..5 {
+        for track in [false, true] {
+            let made = run_sample(bytes, "[{'op': 'move', 'block': '${b[from]}', 'after': '${b[5]}'}]", track)?
+            let d = made.docx
+            let done: Vec<str> = [body_xml(d)]
+            if track {
+                done.push(body_xml(settled(made.bytes, "accept_changes")?.docx))
+                let back = settled(made.bytes, "reject_changes")?.docx
+                assert shown(back) == shown_in(bytes)?
+                done.push(body_xml(back))
+            }
+            for i in 0..done.len() {
+                let xml: view str = done[i]
+                // The field, and the text between its marks, are what they were.
+                assert [times_in(xml, "\"begin\""), times_in(xml, "\"separate\""), times_in(xml, "\"end\"")] == [1; 3]
+                assert xml.find("\"begin\"")? < xml.find("instrText")? && xml.find("instrText")? < xml.find("\"separate\"")? && xml.find("\"separate\"")? < xml.find("\"end\"")?
+                assert times_in(xml, "bookmarkStart") == 1 && times_in(xml, "bookmarkEnd") == 1
+                assert xml.find("bookmarkStart")? < xml.find("bookmarkEnd")?
+            }
+        }
+    }
+}
+
+test "the mark of a row goes before the change of its settings" {
+    let row = "<w:tr><w:trPr><w:cantSplit/><w:trPrChange w:id=\"5\" $BOB><w:trPr/></w:trPrChange></w:trPr><w:tc><w:tcPr/>${para_of(words("a"))}</w:tc></w:tr>"
+    let bytes = with_body(sample("x")?, "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid>$row</w:tbl>${para_of(words("last"))}")?
+    let xml = body_xml(run_sample(bytes, "[{'op': 'delete', 'block': '${ids_of(bytes)?[0]}'}]", true)?.docx)
+    assert xml.find("<w:cantSplit/>")? < xml.find("<w:del ")?
+    assert xml.find("<w:del ")? < xml.find("<w:trPrChange ")?
+}
+
+/// The id of the first paragraph, also of one that is in something.
+fn first_id(bytes: [u8]) -> str fails { Error } {
+    let d = open_file(bytes)?
+    let x: view office_files.Xml = d.package.trees[d.main]
+    d.id_of(d.main, x.find_all(d.body(), "p")[0])
+}
+
+test "a content control that loses all it has goes away, and the cell around it keeps a paragraph" {
+    let new = "<w:p><w:pPr><w:rPr><w:ins w:id=\"3\" $BOB/></w:rPr></w:pPr><w:ins w:id=\"4\" $BOB>${words("new")}</w:ins></w:p>"
+    for (inner, op) in [
+        (para_of(words("one")), "{'op': 'delete', 'block': 'ID'}"), (para_of(words("one")), "{'op': 'move', 'block': 'ID', 'after': 'LAST'}"),
+        (new, "{'op': 'reject_changes'}"),
+    ] {
+        let bytes = with_body(sample("x")?, "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"1000\"/></w:tblGrid><w:tr><w:tc>${control_of(inner)}</w:tc></w:tr></w:tbl>${para_of(words("last"))}")?
+        let edited = run_sample(bytes, "[${op.replace("ID", first_id(bytes)?).replace("LAST", ids_of(bytes)?[1])}]", false)?
+        let x: view office_files.Xml = edited.docx.package.trees[edited.docx.main]
+        assert x.find_all(edited.docx.body(), "sdt").is_empty()
+        let cell = x.find_all(edited.docx.body(), "tc")[0]
+        assert x.all(cell, "p").len() == 1
+        assert edited.docx.package.save()?.len() > 0
+    }
+}
+
+test "a content control around a row or a cell goes away with it" {
+    let cell = "<w:tc>${para_of(words("a"))}</w:tc>"
+    let body = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"1000\"/><w:gridCol w:w=\"1000\"/></w:tblGrid><w:tr>${control_of(cell)}$cell</w:tr>${control_of("<w:tr>$cell$cell</w:tr>")}</w:tbl>${para_of(words("last"))}"
+    let bytes = with_body(sample("x")?, body)?
+    let table = ids_of(bytes)?[0].clone()
+    for op in ["'delete_columns', 'table': '$table', 'column': 1", "'delete_rows', 'table': '$table', 'row': 2", "'merge_cells', 'table': '$table', 'row': 1, 'column': 1, 'row_count': 1, 'column_count': 2"] {
+        let edited = run_sample(bytes, "[{'op': $op}]", false)?
+        for node in edited.docx.package.trees[edited.docx.main].find_all(edited.docx.body(), "sdtContent") {
+            assert edited.docx.package.trees[edited.docx.main].first_element(node) is .Some(_)
+        }
+    }
+}
+
+test "a tracked move gives the drawings and content controls in the copy ids of their own" {
+    let drawing = "<w:r><w:drawing><wp:inline xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"><wp:extent cx=\"1\" cy=\"1\"/><wp:docPr id=\"4\" name=\"P\"/></wp:inline></w:drawing></w:r>"
+    let bytes = with_body(sample("x")?, "${para_of("${words("one")}$drawing${control_of(words("name"))}")}${para_of(words("last"))}")?
+    let ids = ids_of(bytes)?
+    let xml = body_xml(run_sample(bytes, "[{'op': 'move', 'block': '${ids[0]}', 'after': '${ids[1]}'}]", true)?.docx)
+    assert xml.split("<wp:docPr ").len() == 3
+    assert xml.split("<wp:docPr id=\"4\"").len() == 2
+    assert xml.split("<w:tag w:val=\"t\"/>").len() == 3
+    assert xml.split("<w:id w:val=\"7\"/>").len() == 2
+}

@@ -249,7 +249,7 @@ priv fn Editor.edge_block(e: Editor, tree: u64, body: office_files.NodeId, is_st
     let x: view office_files.Xml = e.docx.package.trees[tree]
     let at = if is_start { x.first_child(body) } else { x.last_child(body) }
     while at is .Some(node) {
-        if is_among(x.tag(node), ["p", "tbl", "sdt"]) { return at }
+        if has_blocks(x.tag(node)) { return at }
         at = if is_start { x.next(node) } else { x.previous(node) }
     }
     .None

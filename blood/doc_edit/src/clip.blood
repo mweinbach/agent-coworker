@@ -90,7 +90,7 @@ priv fn drop_break(mut x: office_files.Xml, para: office_files.NodeId) { if x.ch
 priv fn finished_copy(move c: Editor, move nodes: Vec<office_files.NodeId>, whole: Whole, move numbers: std.BTreeMap<office_files.NodeId, i64>) -> Copied { Copied { docx: move c.docx, nodes, whole, numbers } }
 
 /// Half a field or half a bookmark would be damage where it is pasted.
-priv fn drop_halves(mut x: office_files.Xml, nodes: Vec<office_files.NodeId>) {
+fn drop_halves(mut x: office_files.Xml, nodes: Vec<office_files.NodeId>) {
     let fields = field_runs(x, nodes)
     let inside: Vec<office_files.NodeId> = []
     for node in nodes { add_all(mut inside, x.descendants(node)) }
@@ -338,7 +338,7 @@ fn Editor.bookmark_names(e: Editor) -> std.BTreeSet<str> {
 }
 
 /// Gives paragraphs, drawings, changes, and controls in a copy ids of their own.
-priv fn Editor.renew_ids(mut e: Editor, tree: u64, copy: office_files.NodeId) {
+fn Editor.renew_ids(mut e: Editor, tree: u64, copy: office_files.NodeId) {
     for node in e.xml(tree).descendants(copy) {
         if e.xml(tree).is(node, "wp:docPr") {
             let id = e.new_drawing_id()

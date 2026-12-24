@@ -9,6 +9,7 @@
 /// - A paragraph has at most 1000 tabs. Fields inside of more than 1000 others are read, but not written as fields.
 /// - A file whose rows change their cells more than 200 million times is too long.
 /// - Sizes of groups that no page has room for stay at the largest number, where Rust can overflow.
+/// - A bookmark at a place between two characters begins before it ends. Rust writes the end first, and links to it are lost.
 /// - The texts of code pages are those of `code_pages`.
 ///
 /// It reads compound files and the records of [MS-ODRAW] on its own. `Streams` says why `office_files.CompoundFile` doesn't do.

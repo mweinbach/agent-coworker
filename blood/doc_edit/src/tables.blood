@@ -296,7 +296,7 @@ fn Editor.delete_rows(mut e: Editor, at: doc_files.At, row: u64, count: u64) fai
             pass_merge(mut e.docx.package.trees[tree], shape.rows[cell.owner_row].cells[cell.owner].node, cell.node, goes_on)?
         }
     }
-    for r in first..end { e.docx.package.trees[tree].detach(shape.rows[r].node) }
+    for r in first..end { detach_part(mut e.docx.package.trees[tree], shape.rows[r].node) }
 }
 
 /// Lets the merged cells that start in a row that goes away start in the row after it. Reads only the three rows, as many rows can go one after another.
@@ -486,10 +486,10 @@ fn Editor.delete_columns(mut e: Editor, at: doc_files.At, column: u64, count: u6
         for cell in row.cells {
             let covered = overlap(cell.column, cell.span, first, count)
             if covered == 0 { continue }
-            if covered == cell.span { e.docx.package.trees[tree].detach(cell.node) } else { put_span(mut e.docx.package.trees[tree], cell.node, cell.span - covered)? }
+            if covered == cell.span { detach_part(mut e.docx.package.trees[tree], cell.node) } else { put_span(mut e.docx.package.trees[tree], cell.node, cell.span - covered)? }
         }
         let x: view office_files.Xml = e.docx.package.trees[tree]
-        if x.child(row.node, "tc") is .None && x.child(row.node, "sdt") is .None { e.docx.package.trees[tree].detach(row.node) }
+        if x.child(row.node, "tc") is .None && x.child(row.node, "sdt") is .None { detach_part(mut e.docx.package.trees[tree], row.node) }
     }
     if shape_of(e.xml(tree), at.node).rows.is_empty() {
         e.delete_blocks(tree, [at.node])?
@@ -625,7 +625,7 @@ fn Editor.merge_cells(mut e: Editor, at: doc_files.At, o: MergeCellsOp) fails { 
         for cell in picked[r] {
             if cell == keeper { continue }
             if e.has_words(tree, cell) { move_cell_content(mut e.docx.package.trees[tree], cell, keeper) }
-            if cell != first { e.docx.package.trees[tree].detach(cell) }
+            if cell != first { detach_part(mut e.docx.package.trees[tree], cell) }
         }
         if o.column_count > 1 { put_span(mut e.docx.package.trees[tree], first, o.column_count)? }
         if o.row_count > 1 { put_merge(mut e.docx.package.trees[tree], first, if r == 0 { "<w:vMerge w:val=\"restart\"/>" } else { "<w:vMerge/>" })? }

@@ -12,6 +12,7 @@
 /// - Names of fonts are cut to 255 bytes, those of authors to 1,000, and the text around an older number to 200 characters.
 /// - A row only has as many cells as have contents, and after 10,000 rows with nothing in them the others are left out.
 /// - Two characters after `\'` have to be digits, so `+5` is none. More code pages are known, see `code_pages`.
+/// - Text that was moved while changes were tracked is deleted where it was and inserted where it went. Rust shows it twice.
 /// - The numbers for places in a group of shapes end at 2^30, and `\sl` and `\dn` with the lowest number do no harm.
 namespace doc_rtf
 

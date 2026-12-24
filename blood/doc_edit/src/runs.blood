@@ -110,11 +110,12 @@ fn split_after(mut x: office_files.Xml, wrapper: office_files.NodeId, child: off
     x.insert_after(wrapper, copy)
 }
 
-/// Splits an element so that `child` and what follows it move into a copy, which is returned.
+/// Splits an element so that `child` and what follows it move into a copy, which is returned. An element with nothing but its
+/// settings before `child` stays whole, so that a content control doesn't lose them.
 fn split_before(mut x: office_files.Xml, wrapper: office_files.NodeId, child: office_files.NodeId) -> office_files.NodeId {
     let before = x.previous(child)
     while before is .Some(node) {
-        if x.is_element(node) { break }
+        if x.is_element(node) && !is_among(x.tag(node), ["sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr"]) { break }
         before = x.previous(node)
     }
     if before is .None { return wrapper }
@@ -195,6 +196,9 @@ fn is_plain(text: str) -> bool {
     for c in text.chars() { if c < 32 || (c >= 127 && c < 160) || c == 0xfffc { return false } }
     true
 }
+
+/// Elements around text that is a tracked change.
+const CHANGES: [str; 4] = ["ins", "del", "moveTo", "moveFrom"]
 
 /// Turns the text of a run into deleted text, or back.
 fn mark_run_text(mut x: office_files.Xml, run: office_files.NodeId, as_deleted: DeletedText) {

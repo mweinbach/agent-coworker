@@ -226,17 +226,22 @@ priv struct RunPlace {
 priv fn Editor.insert_after_run(mut e: Editor, at: doc_files.At, move place: RunPlace, runs: Vec<Run>) fails { Error } {
     let anchor = place.anchor
     let is_own = false
+    // A change can't have a link in it. The link goes beside it, and has the change in it.
+    let has_link = false
+    for run in runs { if run.format.link is .Some(link) { if !is_none_word(link) { has_link = true } } }
+    let around: Option<office_files.NodeId> = .None
     while true {
         let x: view office_files.Xml = e.docx.package.trees[at.tree]
         let .Some(parent) = x.parent(anchor) else { break }
         if parent == at.node { break }
-        if e.is_own_insertion(x, parent) {
+        if !has_link && e.is_own_insertion(x, parent) {
             is_own = true
             break
         }
         let is_shared = if place.next is .Some(next) { x.is_inside(parent, next) } else { false }
         let tag = x.tag(parent)
-        if e.track && is_among(tag, ["ins", "moveTo"]) {
+        if (e.track || has_link) && is_among(tag, ["ins", "moveTo"]) {
+            if !e.track && around is .None { around = .Some(parent) }
             split_after(mut e.docx.package.trees[at.tree], parent, anchor)
         } else if is_shared || place.stays || !is_among(tag, ["hyperlink", "fldSimple", "smartTag"]) {
             break
@@ -248,11 +253,27 @@ priv fn Editor.insert_after_run(mut e: Editor, at: doc_files.At, move place: Run
         let node = e.new_run(at.tree, place.base, run)?
         if e.track && !is_own {
             let tag = e.change_tag("ins")
-            node = wrapped(mut e.docx.package.trees[at.tree], node, tag)?
+            let change = fragment(mut e.docx.package.trees[at.tree], tag)?
+            node = put_change(mut e.docx.package.trees[at.tree], node, change)
+        } else if around is .Some(old) {
+            let change = e.docx.package.trees[at.tree].clone_shallow(old)
+            node = put_change(mut e.docx.package.trees[at.tree], node, change)
         }
         e.docx.package.trees[at.tree].insert_after(anchor, node)
         anchor = node
     }
+}
+
+/// Puts a new node in a change, or the change in the node when that is a link. Gives the outer one.
+priv fn put_change(mut x: office_files.Xml, node: office_files.NodeId, change: office_files.NodeId) -> office_files.NodeId {
+    if !x.is(node, "hyperlink") {
+        x.append(change, node)
+        return change
+    }
+    let first = x.first_child(node)
+    move_rest(mut x, first, change)
+    x.append(node, change)
+    node
 }
 
 /// Puts a new node in a new element.
@@ -774,13 +795,38 @@ priv fn Editor.set_link(mut e: Editor, at: doc_files.At, runs: Vec<office_files.
     let wrapper: Option<office_files.NodeId> = .None
     for run in runs {
         e.look_like_link(at.tree, run)?
-        let follows = wrapper is .Some(_) && e.xml(at.tree).previous(run) == wrapper
-        if follows { if wrapper is .Some(w) { e.docx.package.trees[at.tree].append(w, run) } } else {
+        let node = own_change(mut e.docx.package.trees[at.tree], run)
+        let follows = wrapper is .Some(_) && e.xml(at.tree).previous(node) == wrapper
+        if follows { if wrapper is .Some(w) { join_link(mut e.docx.package.trees[at.tree], w, node) } } else {
             let new = e.link_element(at.tree, link)?
-            e.docx.package.trees[at.tree].wrap(run, new)
+            e.docx.package.trees[at.tree].wrap(node, new)
             wrapper = .Some(new)
         }
     }
+}
+
+/// The change around a run, without what else was in it, or the run when it isn't in one. A link goes around a change and not into it.
+priv fn own_change(mut x: office_files.Xml, run: office_files.NodeId) -> office_files.NodeId {
+    let node = run
+    while x.parent(node) is .Some(parent) {
+        if !is_among(x.tag(parent), CHANGES) { break }
+        split_after(mut x, parent, node)
+        node = split_before(mut x, parent, node)
+    }
+    node
+}
+
+/// Adds a run or a change to a link. Halves of one change become one again.
+priv fn join_link(mut x: office_files.Xml, link: office_files.NodeId, node: office_files.NodeId) {
+    if x.last_child(link) is .Some(last) {
+        if is_among(x.tag(node), CHANGES) && x.is(last, x.tag(node)) && x.attr(node, "id") == x.attr(last, "id") {
+            let first = x.first_child(node)
+            move_rest(mut x, first, last)
+            x.detach(node)
+            return
+        }
+    }
+    x.append(link, node)
 }
 
 /// Takes a run out of a link, which can stay around what is beside it.
@@ -894,7 +940,7 @@ fn Editor.next_paragraph(e: Editor, at: doc_files.At) -> Option<office_files.Nod
     let next = x.next_element(at.node)
     while next is .Some(node) {
         if x.is(node, "p") { return next }
-        if is_among(x.tag(node), ["tbl", "sdt", "sectPr"]) { return .None }
+        if has_blocks(x.tag(node)) || x.is(node, "sectPr") { return .None }
         next = x.next_element(node)
     }
     .None

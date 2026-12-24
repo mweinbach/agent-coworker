@@ -101,3 +101,14 @@ test "a table of contents that grows by pages has the numbers after that" {
         assert entries == new.wanted_entries()
     }
 }
+
+test "a signed document says so before anybody edits it" {
+    let file = document_with(para("One"), [])?
+    let options = OpenOptions { author: "Ann", origin: 1 }
+    Session.open(file.clone(), options)?.check_unsigned()?
+    let package = office_files.Package.open(move file, .Word)?
+    package.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", b"<a/>")?
+    let signed = Session.open(package.save()?, OpenOptions { author: "Ann", origin: 2 })?
+    let told = try { signed.check_unsigned()? }
+    assert (match told { .Ok(_) => "", .Err(e) => e.message }).starts_with("This document is digitally signed")
+}

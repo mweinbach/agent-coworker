@@ -151,6 +151,17 @@ test "notes, comments, bookmarks and changes come along" {
     assert missing(made.text("word/comments.xml"), ["Why?", "w:author=\"Ann\" w:initials=\"AB\" w:date=\"2003-01-31T14:05:00Z\""]) == NO_NOTES
 }
 
+test "a bookmark between two characters begins before it ends" {
+    let doc = new_doc()
+    doc.para(BODY, [run("Text more")])
+    let end = doc.at(BODY)
+    doc.table(BOOKMARK_NAMES, named([("spot", []), ("before", []), ("here", [])]))
+    doc.table(BOOKMARK_STARTS, new_stretches([2, 4, 4, end], [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]]))
+    doc.table(BOOKMARK_ENDS, new_stretches([4, 4, 6, end], []))
+    let xml = converted(doc.write()?)?.body()
+    assert xml.contains("<w:bookmarkEnd w:id=\"0\"/><w:bookmarkStart w:id=\"1\" w:name=\"before\"/><w:bookmarkEnd w:id=\"1\"/><w:bookmarkStart w:id=\"2\" w:name=\"here\"/><w:r>")
+}
+
 test "fields keep their code and form boxes show their state" {
     let doc = new_doc()
     // The settings of a check box that is on.

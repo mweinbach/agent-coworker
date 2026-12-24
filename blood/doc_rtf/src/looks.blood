@@ -221,6 +221,11 @@ fn CharLook.set_script_font(mut c: CharLook, number: i64, tables: Tables) {
     }
 }
 
+fn CharLook.moved(c: CharLook) -> Revision { c.deleted ?? c.inserted ?? Revision {} }
+
+/// Who moved the text, and when. That comes after the word that says from or to where, and means nothing without it.
+fn CharLook.set_move(mut c: CharLook, by: Revision) { if c.deleted.is_some() { c.deleted = .Some(by) } else if c.inserted.is_some() { c.inserted = .Some(by) } }
+
 /// Applies a control word. False if it says nothing about text.
 fn CharLook.apply(mut c: CharLook, word: str, value: Option<i64>, tables: Tables) -> bool {
     let is_on = value != .Some(0)
@@ -301,6 +306,11 @@ fn CharLook.apply(mut c: CharLook, word: str, value: Option<i64>, tables: Tables
         "cs" => c.style = .Some(number)
         "revised" => c.inserted = if is_on { .Some(Revision {}) } else { .None }
         "deleted" => c.deleted = if is_on { .Some(Revision {}) } else { .None }
+        // Text that was moved is there twice: deleted where it was, and inserted where it went.
+        "mvf" => c.deleted = if is_on { .Some(Revision {}) } else { .None }
+        "mvt" => c.inserted = if is_on { .Some(Revision {}) } else { .None }
+        "mvauth" => c.set_move(Revision { author: number, ..c.moved() })
+        "mvdate" => c.set_move(Revision { time: number, ..c.moved() })
         "revauth" => c.inserted = .Some(Revision { author: number, ..c.inserted ?? Revision {} })
         "revdttm" => c.inserted = .Some(Revision { time: number, ..c.inserted ?? Revision {} })
         "revauthdel" => c.deleted = .Some(Revision { author: number, ..c.deleted ?? Revision {} })

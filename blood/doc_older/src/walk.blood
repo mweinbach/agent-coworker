@@ -19,7 +19,7 @@ struct Book { file: File, text: Text, styles: Styles, drawings: Drawings }
 
 /// Something at a place in the text that isn't a character. At the same place they come in this order.
 @derive(Copy, Eq, Ord)
-enum MarkKind { EndBookmark, EndComment, BeginBookmark, BeginComment, Comment, Endnote, Footnote }
+enum MarkKind { EndBookmark, EndComment, EmptyBookmark, BeginBookmark, BeginComment, Comment, Endnote, Footnote }
 
 /// `id` is the number of the bookmark, comment or note.
 @derive(Copy, Eq, Ord)
@@ -101,6 +101,11 @@ fn new_walker(b: Book, move lists: Lists) -> Walker {
     for mark in read_bookmarks(b.file) {
         let id = w.bookmarks.len()
         w.bookmarks.push(mark.name.clone())
+        // Ends come before what begins at the same place, so one around nothing is written in one go.
+        if mark.start == mark.end {
+            w.marks.insert(Mark { at: mark.start, kind: .EmptyBookmark, id }, ())
+            continue
+        }
         w.marks.insert(Mark { at: mark.start, kind: .BeginBookmark, id }, ())
         w.marks.insert(Mark { at: mark.end, kind: .EndBookmark, id }, ())
     }
@@ -437,6 +442,10 @@ fn Walker.write_marks(mut w: Walker, b: Book, mut story: doc_files.wml.Story, pa
         match mark.kind {
             .BeginBookmark => story.begin_bookmark(mark.id, w.bookmarks[mark.id])
             .EndBookmark => story.end_bookmark(mark.id)
+            .EmptyBookmark => {
+                story.begin_bookmark(mark.id, w.bookmarks[mark.id])
+                story.end_bookmark(mark.id)
+            }
             .BeginComment => story.begin_comment(mark.id)
             .EndComment => story.end_comment(mark.id)
             .Comment => story.comment_reference(mark.id)

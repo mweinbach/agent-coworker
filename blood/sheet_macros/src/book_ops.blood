@@ -85,7 +85,13 @@ fn Book.run_ops(mut b: Book, ask: vba.Request -> vba.Reply, more: Option<std.jso
     b.settle_headers(ask)?
     b.flush()
     let waiting: Vec<std.json.Value> = []
-    for i in b.applied..b.log.len() { if !b.log[i].is_null() { waiting.push(b.log[i].clone()) } }
+    let places: Vec<u64> = []
+    for i in b.applied..b.log.len() {
+        if b.log[i].is_null() { continue }
+        waiting.push(b.log[i].clone())
+        places.push(i)
+    }
+    places.push(b.log.len())
     let count = waiting.len()
     if b.log.len() > MAX_LOG { fail too_many_changes() }
     b.drop_draft()
@@ -101,12 +107,14 @@ fn Book.run_ops(mut b: Book, ask: vba.Request -> vba.Reply, more: Option<std.jso
             if more.is_some() && at == count && count > 0 {
                 let _ = waiting.pop() catch { NotFound { .. } => std.json.Value.Null }
                 b.edit(ask, waiting) catch { WrongOp { message, .. } => fail plain_error(message) }
+                b.trace.add(b.editor.rule_steps, places)
                 b.applied = b.log.len()
             }
             b.scan()
             fail plain_error(message)
         }
     }
+    b.trace.add(b.editor.rule_steps, places)
     if more is .Some(op) { b.log.push(op.clone()) }
     b.applied = b.log.len()
     b.scan()
@@ -170,6 +178,7 @@ fn Book.rewind(mut b: Book, ask: vba.Request -> vba.Reply, at: u64) fails { vba.
         if last.applied > at { continue }
         if b.editor.restore(last.version) {
             b.applied = last.applied
+            b.trace.forget_from(b.applied)
             b.run_ops(ask, .None)?
             return
         }
@@ -177,8 +186,10 @@ fn Book.rewind(mut b: Book, ask: vba.Request -> vba.Reply, at: u64) fails { vba.
     let new = sheet_edit.Editor.open(b.bytes.clone(), b.moment.now, office_files.Progress.new()) catch {
         sheet_edit.Error { message } => fail plain_error(message)
     }
+    new.set_restraint(.Checked)
     b.editor = new
     b.applied = 0
+    b.trace = RuleTrace {}
     b.formulas = sheet_formulas.Formulas.new()
     b.points.clear()
     b.run_ops(ask, .None)?

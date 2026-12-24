@@ -209,7 +209,7 @@ fn Editor.write_lines(mut e: Editor, sheet: u64, kind: LineKind, lines: [Line]) 
         }
     }
     // Totals can leave out hidden rows.
-    e.touch(sheet, sheet_model.Area.new(lines[0].first, 0, lines[lines.len - 1].last, sheet_model.MAX_COLS - 1))
+    e.look_again(sheet, sheet_model.Area.new(lines[0].first, 0, lines[lines.len - 1].last, sheet_model.MAX_COLS - 1))
 }
 
 fn Editor.write_columns(mut e: Editor, sheet: u64, lines: [Line]) fails { Error } {

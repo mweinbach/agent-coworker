@@ -1,0 +1,408 @@
+/// Makes the elements of a conditional format from what an operation says about it.
+namespace sheet_edit
+
+const USUAL_BAR: str = "#638EC6"
+const USUAL_NEGATIVE_BAR: str = "FFFF0000"
+const USUAL_AXIS: str = "FF000000"
+
+/// The icon sets of all versions, and then those that came with Excel 2010, which stand among the extensions.
+const ICON_SETS: [str; 20] = [
+    "3TrafficLights1", "3Arrows", "3ArrowsGray", "3Flags", "3Signs", "3Symbols", "3Symbols2", "3TrafficLights2", "4Arrows", "4ArrowsGray", "4Rating",
+    "4RedToBlack", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Quarters", "5Rating", "3Stars", "3Triangles", "5Boxes",
+]
+const OLD_ICON_SETS: u64 = 17
+
+/// Periods as operations name them, as files do, and the formula that files keep next to them. `#` is the cell.
+const PERIODS: [(str, str, str); 10] = [
+    ("yesterday", "yesterday", "FLOOR(#,1)=TODAY()-1"), ("today", "today", "FLOOR(#,1)=TODAY()"), ("tomorrow", "tomorrow", "FLOOR(#,1)=TODAY()+1")
+    ("last_7_days", "last7Days", "AND(TODAY()-FLOOR(#,1)<=6,FLOOR(#,1)<=TODAY())")
+    ("last_week", "lastWeek", "AND(TODAY()-ROUNDDOWN(#,0)>=(WEEKDAY(TODAY())),TODAY()-ROUNDDOWN(#,0)<(WEEKDAY(TODAY())+7))")
+    ("this_week", "thisWeek", "AND(TODAY()-ROUNDDOWN(#,0)<=WEEKDAY(TODAY())-1,ROUNDDOWN(#,0)-TODAY()<=7-WEEKDAY(TODAY()))")
+    ("next_week", "nextWeek", "AND(ROUNDDOWN(#,0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN(#,0)-TODAY()<(15-WEEKDAY(TODAY())))")
+    ("last_month", "lastMonth", "AND(MONTH(#)=MONTH(EDATE(TODAY(),0-1)),YEAR(#)=YEAR(EDATE(TODAY(),0-1)))")
+    ("this_month", "thisMonth", "AND(MONTH(#)=MONTH(TODAY()),YEAR(#)=YEAR(TODAY()))")
+    ("next_month", "nextMonth", "AND(MONTH(#)=MONTH(EDATE(TODAY(),0+1)),YEAR(#)=YEAR(EDATE(TODAY(),0+1)))")
+]
+
+/// A conditional format before it is written.
+struct NewRule {
+    attrs: Vec<(str, str)> = []
+    formulas: Vec<str> = []
+    /// What a color scale, a bar, or icons are made of.
+    parts: Option<RuleParts> = .None
+    /// The second half of a data bar, which only newer versions know.
+    half: Option<RuleParts> = .None
+    /// Whether all of it can only stand among the extensions.
+    is_newer: bool = false
+    /// Colors that the rule had before, with how the file writes them, so that those of the theme stay.
+    known: Vec<(str, Vec<(str, str)>)> = []
+}
+
+struct RuleParts {
+    name: str
+    attrs: Vec<(str, str)> = []
+    /// Where colors or icons change.
+    stops: Vec<RuleStop> = []
+    /// The name of an element, and its color.
+    colors: Vec<(str, str)> = []
+}
+
+/// The kind, and its value if it has one.
+struct RuleStop { kind: str, value: str = "", is_more: bool = false, icon: Option<sheet_model.RuleIcon> = .None }
+
+fn RuleStop.of(kind: str) -> RuleStop { RuleStop { kind: kind.clone() } }
+
+fn NewRule.of(kind: str) -> NewRule { NewRule { attrs: [("type", kind.clone())] } }
+
+fn NewRule.set(mut r: NewRule, name: str, value: str) { r.attrs.push((name.clone(), value.clone())) }
+
+/// `first` is the first cell that the rule is for.
+fn Editor.read_rule(mut e: Editor, rule: Condition, first: str) -> NewRule fails { Error } {
+    match rule {
+        .Cell { operator, value, value2 } => {
+            let made = NewRule.of("cellIs")
+            let name = comparison(operator)?
+            made.set("operator", name)
+            made.formulas.push(e.rule_value(value)?)
+            if name.ends_with("etween") {
+                let second = value2 ?? fail error("This operator needs \"value2\" as well.")
+                made.formulas.push(e.rule_value(second)?)
+            }
+            made
+        }
+        .Formula { formula } => {
+            let made = NewRule.of("expression")
+            made.formulas.push(rule_formula(without_equals(formula).to_owned())?)
+            made
+        }
+        .Text { operator, text } => text_rule(operator ?? "contains", text, first)?
+        .Top { count, percent, bottom } => {
+            let made = NewRule.of("top10")
+            made.set("rank", "${std.num.clamp(count ?? 10, 1, 1000)}")
+            if percent { made.set("percent", "1") }
+            if bottom { made.set("bottom", "1") }
+            made
+        }
+        .Average { below, equal, deviations } => {
+            let made = NewRule.of("aboveAverage")
+            if below { made.set("aboveAverage", "0") }
+            if equal { made.set("equalAverage", "1") }
+            if deviations is .Some(count) {
+                if count < 1 || count > 3 { fail error("\"deviations\" is 1, 2, or 3.") }
+                if equal { fail error("Give either \"equal\" or \"deviations\".") }
+                made.set("stdDev", "$count")
+            }
+            made
+        }
+        .Duplicates { unique } => NewRule.of(if unique { "uniqueValues" } else { "duplicateValues" })
+        .Blanks { filled } => {
+            let made = NewRule.of(if filled { "notContainsBlanks" } else { "containsBlanks" })
+            made.formulas.push("LEN(TRIM($first))${if filled { ">0" } else { "=0" }}")
+            made
+        }
+        .Errors { without } => {
+            let made = NewRule.of(if without { "notContainsErrors" } else { "containsErrors" })
+            made.formulas.push(if without { "NOT(ISERROR($first))" } else { "ISERROR($first)" })
+            made
+        }
+        .Dates { period } => {
+            let names = ""
+            for i in 0..PERIODS.len() {
+                if PERIODS[i].0 == period {
+                    let made = NewRule.of("timePeriod")
+                    made.set("timePeriod", PERIODS[i].1)
+                    made.formulas.push(PERIODS[i].2.replace("#", first))
+                    return made
+                }
+                names.push("${if i == 0 { "" } else if i + 1 == PERIODS.len() { ", or " } else { ", " }}${PERIODS[i].0}")
+            }
+            fail error("\"$period\" is not a period. Use $names.")
+        }
+        .ColorScale { colors, points } => e.read_scale(colors, points)?
+        .DataBar(wish) => e.read_bar(wish)?
+        .Icons { set, reverse, points, show_value } => e.read_icons(set ?? ICON_SETS[0], points, IconWish { reverse, show_value })?
+    }
+}
+
+fn text_rule(operator: str, text: str, first: str) -> NewRule fails { Error } {
+    check_literal(text)?
+    let quoted = quote_text(text)
+    let length = std.text.char_count(text)
+    let (kind, name, check) = match operator {
+        "contains" => ("containsText", "containsText", "NOT(ISERROR(SEARCH($quoted,$first)))")
+        "not_contains" => ("notContainsText", "notContains", "ISERROR(SEARCH($quoted,$first))")
+        "begins_with" => ("beginsWith", "beginsWith", "LEFT($first,$length)=$quoted")
+        "ends_with" => ("endsWith", "endsWith", "RIGHT($first,$length)=$quoted")
+        _ => fail error("\"$operator\" is not an operator for text. Use contains, not_contains, begins_with, or ends_with.")
+    }
+    NewRule { attrs: [("type", kind), ("operator", name), ("text", text.clone())], formulas: [check] }
+}
+
+/// Which points a rule can have.
+@derive(Copy, Eq)
+enum PointPlace { Low, High, Between, Icon }
+
+/// Reads where something starts. Its values can't depend on the cell, as the rule has only one of each.
+fn Editor.read_point(mut e: Editor, point: RulePoint, place: PointPlace) -> RuleStop fails { Error } {
+    let made = RuleStop { kind: "", is_more: point.above }
+    match point.kind {
+        "min" | "max" => {
+            if place == .Icon { fail error("Icons start at a number, percent, percentile, or formula.") }
+            made.kind = point.kind.clone()
+        }
+        "auto" => {
+            if place != .Low && place != .High { fail error("Only the ends of data bars can be \"auto\".") }
+            made.kind = if place == .Low { "autoMin" } else { "autoMax" }
+        }
+        "number" | "percent" | "percentile" | "formula" => {
+            let value = point.value ?? fail error("A point of the type ${point.kind} needs a \"value\".")
+            if point.kind == "formula" {
+                let formula = value.as_str() ?? fail error("The \"value\" of a point with a formula is a text such as \"=$$B$$1\".")
+                made.value = rule_formula(without_equals(formula).to_owned())?
+            } else {
+                made.value = e.rule_value(value)?
+            }
+            if made.value.starts_with("\"") { fail error("A point needs a number or a formula, not text.") }
+            let shifted = ""
+            let _ = sheet_formulas.wrapping_shift_into(mut shifted, made.value, 1, 1)
+            if !shifted.is_empty() && shifted != made.value {
+                fail error("The points of color scales, data bars and icons can only name fixed cells, such as $$B$$1.")
+            }
+            let number = office_files.number_of(made.value)
+            if number is .Some(n) {
+                if point.kind != "number" && point.kind != "formula" && !(n >= 0.0 && n <= 100.0) { fail error("A ${point.kind} is from 0 to 100.") }
+            }
+            made.kind = if point.kind == "number" { "num" } else { point.kind.clone() }
+        }
+        _ => fail error("\"${point.kind}\" is not a type of point. Use min, max, auto, number, percent, percentile, or formula.")
+    }
+    made
+}
+
+const SCALE_COLORS: str = "A color scale has two or three \"colors\", from low to high."
+
+fn Editor.read_scale(mut e: Editor, colors: [str], points: Vec<RulePoint>) -> NewRule fails { Error } {
+    let parts = RuleParts { name: "colorScale" }
+    let count = if colors.len > 0 { colors.len } else { points.len() }
+    if points.len() == count {
+        if count != 2 && count != 3 { fail error(SCALE_COLORS) }
+        for i in 0..count { parts.stops.push(e.read_point(points[i], .Between)?) }
+    } else {
+        if !points.is_empty() { fail error("Give as many \"colors\" as \"points\", or a \"color\" with each point.") }
+        parts.stops = match count {
+            2 => [RuleStop.of("min"), RuleStop.of("max")]
+            3 => [RuleStop.of("min"), RuleStop { kind: "percentile", value: "50" }, RuleStop.of("max")]
+            _ => fail error(SCALE_COLORS)
+        }
+    }
+    for i in 0..count {
+        let color: Option<str> = if colors.len > 0 { .Some(colors[i].clone()) } else { points[i].color.clone() }
+        parts.colors.push(("color", required_color(color ?? fail error("Each point of a color scale needs a \"color\"."))?))
+    }
+    NewRule { attrs: [("type", "colorScale")], parts: .Some(parts) }
+}
+
+/// Whether a bar has something that only its second half can say.
+fn BarWish.needs_half(w: BarWish) -> bool {
+    w.gradient.is_some() || w.border.is_some() || w.negative_color.is_some() || w.negative_border.is_some() || w.axis.is_some() || w.axis_color.is_some()
+        || w.direction.is_some() || is_auto(w.min) || is_auto(w.max)
+}
+
+fn is_auto(point: Option<RulePoint>) -> bool { if point is .Some(own) { own.kind == "auto" } else { false } }
+
+fn Editor.read_bar(mut e: Editor, w: BarWish) -> NewRule fails { Error } {
+    let color = required_color(w.color ?? USUAL_BAR)?
+    let has_half = w.needs_half()
+    let low = e.read_point(w.min ?? RulePoint { kind: if has_half { "auto" } else { "min" } }, .Low)?
+    let high = e.read_point(w.max ?? RulePoint { kind: if has_half { "auto" } else { "max" } }, .High)?
+    let lengths: [(Option<u32>, str, u32); 2] = [(w.min_length, "minLength", 0), (w.max_length, "maxLength", 100)]
+    let parts = RuleParts { name: "dataBar" }
+    let half = RuleParts { name: "dataBar" }
+    for (given, name, missing) in lengths {
+        if given is .Some(length) {
+            if length > 100 { fail error("The length of a bar is from 0 to 100 percent of the cell.") }
+            parts.attrs.push((name.clone(), "$length"))
+        }
+        half.attrs.push((name.clone(), "${given ?? missing}"))
+    }
+    if (w.min_length ?? 0) > (w.max_length ?? if has_half { 100 } else { 90 }) { fail error("\"min_length\" is more than \"max_length\".") }
+    if w.show_value == .Some(false) {
+        parts.attrs.push(("showValue", "0"))
+        half.attrs.push(("showValue", "0"))
+    }
+    parts.stops = [
+        RuleStop { kind: if low.kind == "autoMin" { "min" } else { low.kind.clone() }, value: low.value.clone() }
+        RuleStop { kind: if high.kind == "autoMax" { "max" } else { high.kind.clone() }, value: high.value.clone() }
+    ]
+    parts.colors.push(("color", color))
+    let made = NewRule { attrs: [("type", "dataBar")], parts: .Some(parts) }
+    if !has_half { return made }
+    half.stops = [low, high]
+    let border = color_or(w.border, "none")?
+    if border is .Some(own) {
+        half.attrs.push(("border", "1"))
+        half.colors.push(("borderColor", own.clone()))
+    }
+    if w.gradient == .Some(false) { half.attrs.push(("gradient", "0")) }
+    match w.direction ?? "auto" {
+        "auto" => {}
+        "left_to_right" => half.attrs.push(("direction", "leftToRight"))
+        "right_to_left" => half.attrs.push(("direction", "rightToLeft"))
+        _ => fail not_one_of("direction", w.direction ?? "", "auto, left_to_right, or right_to_left")
+    }
+    let negative: Option<str> = if w.negative_color.is_some() { color_or(w.negative_color, "same")? } else { .Some(USUAL_NEGATIVE_BAR.clone()) }
+    if negative is .Some(own) { half.colors.push(("negativeFillColor", own.clone())) } else { half.attrs.push(("negativeBarColorSameAsPositive", "1")) }
+    if border.is_some() {
+        let own = if w.negative_border.is_some() { color_or(w.negative_border, "same")? } else { negative }
+        if own is .Some(edge) {
+            half.attrs.push(("negativeBarBorderColorSameAsPositive", "0"))
+            half.colors.push(("negativeBorderColor", edge.clone()))
+        }
+    } else if color_or(w.negative_border, "same")?.is_some() {
+        fail error("Give the bars a \"border\" before one for negative values.")
+    }
+    match w.axis ?? "auto" {
+        "auto" => {}
+        "middle" => half.attrs.push(("axisPosition", "middle"))
+        "none" => half.attrs.push(("axisPosition", "none"))
+        _ => fail not_one_of("axis", w.axis ?? "", "auto, middle, or none")
+    }
+    let axis = if w.axis_color is .Some(own) { required_color(own)? } else { USUAL_AXIS.clone() }
+    if w.axis != .Some("none") { half.colors.push(("axisColor", axis)) }
+    made.half = .Some(half)
+    made
+}
+
+/// A color, or nothing for a word that stands for none of its own.
+fn color_or(text: Option<str>, word: str) -> Option<str> fails { Error } {
+    let .Some(own) = text else { return .None }
+    if own == word || own == "none" { return .None }
+    .Some(required_color(own)?)
+}
+
+@derive(Copy)
+struct IconWish { reverse: bool, show_value: bool }
+
+fn icon_set_number(name: str) -> u64 fails { Error } {
+    let names = ""
+    for i in 0..ICON_SETS.len() {
+        if ICON_SETS[i] == name { return i }
+        if i > 0 { names.push(", ") }
+        names.push(ICON_SETS[i])
+    }
+    fail error("There is no icon set \"$name\". Use one of: $names.")
+}
+
+/// Reads an icon such as `3Flags 2`.
+fn read_icon(text: str) -> sheet_model.RuleIcon fails { Error } {
+    if text == "none" { return sheet_model.RuleIcon { set: "NoIcons", place: 0 } }
+    let words = text.split(" ")
+    let _ = icon_set_number(words[0])?
+    let size = (words[0].byte(0) - '0').to_u64()
+    let own: u64 = 0
+    if words.len() == 2 { own = std.num.parse_u64(words[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+    if own < 1 || own > size { fail error("\"$text\" is not an icon. Write the set and its number from the lowest one, such as \"${words[0]} 1\", or \"none\".") }
+    sheet_model.RuleIcon { set: words[0].clone(), place: (own - 1).to_u32() }
+}
+
+fn Editor.read_icons(mut e: Editor, name: str, points: Vec<RulePoint>, wish: IconWish) -> NewRule fails { Error } {
+    let number = icon_set_number(name)?
+    let made = NewRule { attrs: [("type", "iconSet")], is_newer: number >= OLD_ICON_SETS }
+    let parts = RuleParts { name: "iconSet", attrs: [("iconSet", name.clone())] }
+    if !wish.show_value { parts.attrs.push(("showValue", "0")) }
+    if wish.reverse { parts.attrs.push(("reverse", "1")) }
+    let count = (name.byte(0) - '0').to_u64()
+    if !points.is_empty() {
+        if points.len() != count { fail error("The icon set $name has $count icons, so it needs $count \"points\", from the lowest one on.") }
+        let has_own = points.any({ p => p.icon.is_some() })
+        for i in 0..count {
+            let stop = e.read_point(points[i], .Icon)?
+            if has_own { stop.icon = .Some(if points[i].icon is .Some(own) { read_icon(own)? } else { sheet_model.RuleIcon { set: name.clone(), place: i.to_u32() } }) }
+            parts.stops.push(stop)
+        }
+        if has_own {
+            made.is_newer = true
+            parts.attrs.push(("custom", "1"))
+        }
+    } else {
+        for i in 0..count { parts.stops.push(RuleStop { kind: "percent", value: "${(i * 200 + count) / (count * 2)}" }) }
+    }
+    made.parts = .Some(parts)
+    made
+}
+
+/// How a color is written: as it was, or as a new one.
+fn NewRule.color_attrs(r: NewRule, color: str) -> Vec<(str, str)> {
+    for (known, attrs) in r.known { if known == color { return attrs.clone() } }
+    [("rgb", color.clone())]
+}
+
+/// The item of a list of formats, without its look and its place among others.
+fn NewRule.write(r: NewRule, mut x: office_files.Xml) -> office_files.NodeId {
+    let root = x.root()
+    let item = x.element_like(root, "cfRule")
+    for (name, value) in r.attrs { x.set_attr(item, name, value) }
+    for text in r.formulas { add_formula(mut x, item, "formula", text) }
+    if r.parts is .Some(parts) {
+        let inside = x.element_like(root, parts.name)
+        for (name, value) in parts.attrs { x.set_attr(inside, name, value) }
+        for own in parts.stops {
+            let stop = x.element_like(root, "cfvo")
+            x.set_attr(stop, "type", own.kind)
+            if !own.value.is_empty() { x.set_attr(stop, "val", own.value) }
+            if own.is_more { x.set_attr(stop, "gte", "0") }
+            x.append(inside, stop)
+        }
+        for (name, color) in parts.colors {
+            let own = x.element_like(root, name)
+            for (key, value) in r.color_attrs(color) { x.set_attr(own, key, value) }
+            x.append(inside, own)
+        }
+        x.append(item, inside)
+    }
+    item
+}
+
+const NEWER_SPACE: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+const FORMULA_SPACE: str = "http://schemas.microsoft.com/office/excel/2006/main"
+const HALF_LINK: str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"
+const NEWER_FORMATS: str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}"
+
+fn push_attr(mut out: str, name: str, value: str) { out.push(" $name=\"${office_files.escape(value, .Sheet)}\"") }
+
+fn NewRule.push_parts(r: NewRule, parts: RuleParts, mut out: str) {
+    out.push("<x14:${parts.name}")
+    for (name, value) in parts.attrs { push_attr(mut out, name, value) }
+    out.push(">")
+    for own in parts.stops {
+        out.push("<x14:cfvo")
+        push_attr(mut out, "type", own.kind)
+        if own.is_more { push_attr(mut out, "gte", "0") }
+        if own.value.is_empty() { out.push("/>") } else { out.push("><xm:f>${office_files.escape(own.value, .Sheet)}</xm:f></x14:cfvo>") }
+    }
+    for (name, color) in parts.colors {
+        out.push("<x14:$name")
+        for (key, value) in r.color_attrs(color) { push_attr(mut out, key, value) }
+        out.push("/>")
+    }
+    for own in parts.stops {
+        if own.icon is .Some(icon) { out.push("<x14:cfIcon iconSet=\"${icon.set}\" iconId=\"${icon.place}\"/>") }
+    }
+    out.push("</x14:${parts.name}>")
+}
+
+/// A block among the extensions with one rule: the whole of it, or the second half of a bar.
+fn NewRule.newer_block(r: NewRule, id: str, areas: str) -> str {
+    let out = "<x14:conditionalFormatting xmlns:x14=\"$NEWER_SPACE\" xmlns:xm=\"$FORMULA_SPACE\"><x14:cfRule"
+    if r.half is .Some(half) {
+        out.push(" type=\"dataBar\" id=\"$id\">")
+        r.push_parts(half, mut out)
+    } else {
+        for (name, value) in r.attrs { push_attr(mut out, name, value) }
+        out.push(" id=\"$id\">")
+        for text in r.formulas { out.push("<xm:f>${office_files.escape(text, .Sheet)}</xm:f>") }
+        if r.parts is .Some(parts) { r.push_parts(parts, mut out) }
+    }
+    out.push("</x14:cfRule><xm:sqref>$areas</xm:sqref></x14:conditionalFormatting>")
+    out
+}

@@ -1,4 +1,5 @@
-/// Opening a file of any format as one workbook.
+/// Opening a file of any format as one workbook. The name of a file can have its folder before it, which formulas such as
+/// `CELL("filename")` tell then.
 namespace workbooks
 
 /// What the caller knows about the world and a file doesn't.
@@ -24,7 +25,7 @@ pub struct OpenBook {
     pub book: sheet_model.Workbook
     /// The .xlsx behind it, which is a new one for a file of an older format. None for a text file.
     pub file: Option<sheet_files.XlsxFile> = .None
-    /// The name of the file, for the headers of pages.
+    /// The name of the file without its folder, for the headers of pages.
     pub name: str
     /// What the new workbook of an older file leaves out. None when the file is as it was.
     pub left_out: Option<Vec<str>> = .None
@@ -179,8 +180,21 @@ fn open_by(
 
 fn open_text(bytes: [u8], file_name: str, progress: office_files.Progress) -> OpenBook fails { Error } {
     let book = sheet_parts.read_values(bytes, file_name, progress) catch { sheet_parts.Error { message } => fail error(message) }
-    OpenBook { book, name: file_name.clone() }
+    OpenBook { book, name: after_folder(file_name) }
 }
+
+/// The folder at the start of a name with everything up to the name of the file, or nothing.
+fn folder_length(name: str) -> u64 {
+    let windows = name.starts_with("\\\\") || (name.len() > 2 && name.byte(1) == ':' && name.byte(2) == '\\')
+    let end: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' || (windows && name.byte(i) == '\\') { end = i + 1 } }
+    end
+}
+
+fn after_folder(name: str) -> str { name[folder_length(name)..name.len()].clone() }
+
+/// The whole path when a name has its folder, which is what `CELL("filename")` tells.
+fn known_path(name: str) -> Option<str> { if folder_length(name) > 0 { .Some(name.clone()) } else { .None } }
 
 /// Opens an .xlsx, or what became of an older file.
 fn open_found(
@@ -216,7 +230,8 @@ fn open_package_by(
         .Ok(own) => own
         .Err(why) => fail plain(why.message)
     }
-    OpenBook { book, file: .Some(file), name: file_name.clone() }
+    book.path = known_path(file_name)
+    OpenBook { book, file: .Some(file), name: after_folder(file_name) }
 }
 
 /// Reads a workbook of any format, for those who only want its content.

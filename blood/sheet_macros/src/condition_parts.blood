@@ -1,0 +1,394 @@
+/// The parts of color scales, data bars and icon sets that macros name: points, colors, borders and icons.
+namespace sheet_macros
+
+/// What a [[CONDITION_STOP]] belongs to, in the lowest two bits of its detail. The number of the point comes after that.
+const STOP_OF_SCALE: u64 = 0
+const STOP_OF_BAR: u64 = 1
+const STOP_OF_ICONS: u64 = 2
+
+/// What a [[CONDITION_COLOR]] is the color of, in the lowest three bits of its detail. The number of the point comes after that.
+const COLOR_OF_POINT: u64 = 0
+const COLOR_OF_BAR: u64 = 1
+const COLOR_OF_AXIS: u64 = 2
+const COLOR_OF_BORDER: u64 = 3
+const COLOR_OF_NEGATIVE: u64 = 4
+const COLOR_OF_NEGATIVE_BORDER: u64 = 5
+
+/// The fields of the colors in the rule of a data bar, and what they are when nobody said it.
+const BAR_COLORS: [(str, str); 6] = [
+    ("", "#000000"), ("color", "#638EC6"), ("axis_color", "#000000"), ("border", "#638EC6"), ("negative_color", "#FF0000"), ("negative_border", "#FF0000")
+]
+
+/// The kinds of points in operations, by their numbers in Excel.
+const POINT_KINDS: [(i32, str); 6] = [(0, "number"), (1, "min"), (2, "max"), (3, "percent"), (4, "formula"), (5, "percentile")]
+
+/// The icons of each set by their numbers in Excel, from the one for the lowest values on. Sets with less than five end with zeros.
+const SET_ICONS: [(str, [i32; 5]); 20] = [
+    ("3Arrows", [3, 2, 1, 0, 0]), ("3ArrowsGray", [6, 5, 4, 0, 0]), ("3Flags", [9, 8, 7, 0, 0]), ("3TrafficLights1", [12, 11, 10, 0, 0]), ("3TrafficLights2", [16, 15, 14, 0, 0])
+    ("3Signs", [18, 17, 10, 0, 0]), ("3Symbols", [21, 20, 19, 0, 0]), ("3Symbols2", [24, 23, 22, 0, 0]), ("4Arrows", [3, 26, 25, 1, 0]), ("4ArrowsGray", [6, 28, 27, 4, 0])
+    ("4RedToBlack", [32, 31, 30, 29, 0]), ("4Rating", [38, 39, 40, 41, 0]), ("4TrafficLights", [13, 12, 11, 10, 0]), ("5Arrows", [3, 26, 2, 25, 1])
+    ("5ArrowsGray", [6, 28, 5, 27, 4]), ("5Rating", [37, 38, 39, 40, 41]), ("5Quarters", [36, 35, 34, 33, 32]), ("3Stars", [44, 43, 42, 0, 0])
+    ("3Triangles", [47, 46, 45, 0, 0]), ("5Boxes", [52, 51, 50, 49, 48])
+]
+
+/// The objects that a condition has.
+fn condition_part(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let rule = condition_words(mut m, ask, t)?.rule
+    let kind = field_text(rule, "type") ?? ""
+    let wanted = match name { "colorscalecriteria" => "color_scale", "iconcriteria" => "icons", _ => "data_bar" }
+    if kind != wanted { fail no_member() }
+    match name {
+        "colorscalecriteria" => stop_or_list(mut m, ask, t, STOP_OF_SCALE, points_in(rule).len(), mut args)?
+        "iconcriteria" => stop_or_list(mut m, ask, t, STOP_OF_ICONS, points_in(rule).len(), mut args)?
+        "barcolor" => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, COLOR_OF_BAR))
+        "axiscolor" => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, COLOR_OF_AXIS))
+        "minpoint" => new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, STOP_OF_BAR))
+        "maxpoint" => new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, STOP_OF_BAR | 4))
+        _ => new_object(mut m, condition_thing(m, BAR_PART, t.a, if name == "barborder" { 0 } else { 1 }))
+    }
+}
+
+/// The points of a scale or an icon set, or one of them.
+fn stop_or_list(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, kind: u64, count: u64, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if args.is_empty() { return new_object(mut m, condition_thing(m, CONDITION_STOPS, t.a, kind)) }
+    let given = args.bind(["index"])?
+    let place = place_of(long_of(mut m, ask, given[0], 1)?, count)?
+    new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, kind | place << 2))
+}
+
+fn made_point(kind: str, value: Option<f64>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", json_text(kind))
+    if value is .Some(own) { out.push("value", std.json.Value.from_f64(own)) }
+    out.finish()
+}
+
+fn icons_in(set: str) -> u64 { if set.starts_with("5") { 5 } else if set.starts_with("4") { 4 } else { 3 } }
+
+/// Where the icons of a set begin when nobody said it. `old` is the set before, or the same one.
+fn usual_points(_old: str, set: str) -> Vec<std.json.Value> {
+    let count = icons_in(set)
+    let out: Vec<std.json.Value> = []
+    for i in 0..count { out.push(made_point("percent", .Some(((i * 200 + count) / (count * 2)).to_f64()))) }
+    out
+}
+
+/// All points of a rule, also when it doesn't say them itself.
+fn points_in(rule: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if rule.get_view("points") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        if !out.is_empty() { return out }
+    }
+    match field_text(rule, "type") ?? "" {
+        "color_scale" => {
+            let .Some(.List { items }) = rule.get_view("colors") else { return out }
+            for i in 0..items.len() {
+                let own = if i == 0 { made_point("min", .None) } else if i + 1 == items.len() { made_point("max", .None) } else { made_point("percentile", .Some(50.0)) }
+                set_field(mut own, "color", items[i])
+                out.push(own)
+            }
+            out
+        }
+        "icons" => usual_points("", field_text(rule, "set") ?? "")
+        "data_bar" => {
+            for key in ["min", "max"] {
+                let own: std.json.Value = if rule.get_view(key) is .Some(given) { given.to_owned() } else { .Null }
+                if own is .Object { .. } { out.push(own) } else { out.push(made_point(if own.as_str() == .Some("auto") { "auto" } else { key }, .None)) }
+            }
+            out
+        }
+        _ => out
+    }
+}
+
+/// Whether a scale still has only its colors, with the points that all have.
+fn has_only_colors(rule: std.json.Value) -> bool { rule.get_view("points").is_none() && rule.get_view("colors").is_some() }
+
+/// The members of [[CONDITION_STOPS]] and [[CONDITION_STOP]].
+fn condition_stop_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let kind = t.b & 3
+    let rule = condition_words(mut m, ask, t)?.rule
+    let points = points_in(rule)
+    if t.kind == CONDITION_STOPS {
+        return match name {
+            "count" => .Long(points.len().to_i32())
+            "" | "item" => stop_or_list(mut m, ask, t, kind, points.len(), mut args)?
+            _ => { fail no_member() }
+        }
+    }
+    let place = t.b >> 2
+    if place >= points.len() { fail vba.Fault.new(9) }
+    let own: view std.json.Value = points[place]
+    match name {
+        "type" => {
+            let word = field_text(own, "type") ?? "number"
+            for (number, known) in POINT_KINDS { if known == word { return .Long(number) } }
+            .Long(if place == 0 { 6 } else { 7 })
+        }
+        "value" => {
+            let .Some(value) = own.get_view("value") else { return .Empty }
+            if value.as_f64() is .Some(number) { .Double(number) } else { new_text(mut m, value.as_str() ?? "") }
+        }
+        "index" => .Long(place.to_i32() + 1)
+        "operator" if kind == STOP_OF_ICONS => .Long(if truth_in(own, "above") { 5 } else { 7 })
+        "icon" if kind == STOP_OF_ICONS => .Long(icon_number(field_text(own, "icon") ?? "${field_text(rule, "set") ?? ""} ${place + 1}"))
+        "formatcolor" if kind == STOP_OF_SCALE => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, COLOR_OF_POINT | place << 3))
+        "modify" if kind == STOP_OF_BAR => {
+            let given = args.bind(["newtype", "newvalue"])?
+            let value: Option<vba.Value> = if given[1].is_missing() { .None } else { .Some(given[1]) }
+            let new = changed_point(mut m, ask, own, long_of(mut m, ask, given[0], 0)?, value)?
+            put_point(mut m, ask, t, rule, points, new)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// The number of an icon such as `3Flags 2`, or of none.
+fn icon_number(text: str) -> i32 {
+    for (set, icons) in SET_ICONS {
+        if !text.starts_with(set) { continue }
+        for i in 0..icons.len { if icons[i] != 0 && text == "$set ${i + 1}" { return icons[i] } }
+    }
+    -1
+}
+
+fn icon_word(number: i32) -> str fails { vba.Fault } {
+    if number == -1 { return "none" }
+    if number < 1 { fail vba.Fault.new(5) }
+    for (set, icons) in SET_ICONS { for i in 0..icons.len { if icons[i] == number { return "$set ${i + 1}" } } }
+    fail vba.Fault.new(5)
+}
+
+/// A point with another kind, and a value for it. Without one it keeps its own, if that fits.
+fn changed_point(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, old: std.json.Value, number: i32, value: Option<vba.Value>,
+) -> std.json.Value fails { vba.Fault } {
+    let new = old.clone()
+    if number == 6 || number == 7 { return json_text("auto") }
+    let kind = ""
+    for (known, word) in POINT_KINDS { if known == number { kind = word.clone() } }
+    if kind.is_empty() { fail vba.Fault.new(5) }
+    let has_value = kind != "min" && kind != "max"
+    let own: std.json.Value = if value is .Some(given) { limit_json(mut m, ask, given)? } else if new.get_view("value") is .Some(known) { known.to_owned() } else { .Null }
+    if own.is_null() || (kind != "formula" && own.as_f64().is_none()) || (kind == "formula" && own.as_str().is_none()) {
+        own = if kind == "formula" { json_text("=0") } else { std.json.Value.from_u64(if kind == "number" { 0 } else { 50 }) }
+    }
+    if has_value { return with_parts(new, [LookPart { key: "type", value: json_text(kind) }, LookPart { key: "value", value: own }]) }
+    with_parts(new, [LookPart { key: "type", value: json_text(kind) }, LookPart { key: "value", value: .Null }])
+}
+
+/// Writes a point back to its rule.
+fn put_point(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, rule: std.json.Value, points: [std.json.Value], new: std.json.Value,
+) fails { vba.Fault } {
+    let place = t.b >> 2
+    if t.b & 3 == STOP_OF_BAR { return change_rule(mut m, ask, t, .Rule, [LookPart { key: if place == 0 { "min" } else { "max" }, value: new.clone() }])? }
+    if points[place] == new { return }
+    let all = points.to_vec()
+    all[place] = new.clone()
+    let changes: Vec<LookPart> = [LookPart { key: "points", value: json_list(move all) }]
+    if has_only_colors(rule) { changes.push(LookPart { key: "colors", value: .Null }) }
+    change_rule(mut m, ask, t, .Rule, changes)?
+}
+
+/// Where a part of a scale, bar, or icon set begins.
+fn condition_stop_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let (kind, place) = (t.b & 3, t.b >> 2)
+    let rule = condition_words(mut m, ask, t)?.rule
+    let points = points_in(rule)
+    if place >= points.len() { fail vba.Fault.new(9) }
+    let value = vba.plain(mut m, ask, given)?
+    let own = points[place].clone()
+    let is_first_icon = kind == STOP_OF_ICONS && place == 0
+    let new = match name {
+        // Everything below the second icon has the first one.
+        "type" | "value" | "operator" if is_first_icon => { fail vba.Fault.application("The first icon of a set is for all values below the second one.") }
+        "type" => {
+            let number = vba.to_long(m.heap, value)?
+            if kind == STOP_OF_ICONS && is_in_numbers(number, [1, 2, 6, 7]) || kind == STOP_OF_SCALE && (number == 6 || number == 7) { fail vba.Fault.new(5) }
+            changed_point(mut m, ask, own, number, .None)?
+        }
+        "value" => {
+            let word = field_text(own, "type") ?? "number"
+            let number: i32 = 0
+            for (known, text) in POINT_KINDS { if text == word { number = known } }
+            if is_in(word, ["min", "max", "auto"]) { fail vba.Fault.application("The lowest or highest value has no number of its own. Give the point another Type first.") }
+            let text = if value is .Text(_) { vba.to_str(m.heap, value)? } else { "" }
+            changed_point(mut m, ask, own, if text.starts_with("=") { 4 } else { number }, .Some(value))?
+        }
+        "operator" if kind == STOP_OF_ICONS => {
+            let number = vba.to_long(m.heap, value)?
+            if number != 5 && number != 7 { fail vba.Fault.new(5) }
+            if number == 7 { with_parts(own, [LookPart { key: "above", value: .Null }]) } else { with_parts(own, [LookPart { key: "above", value: .Bool { value: true } }]) }
+        }
+        "icon" if kind == STOP_OF_ICONS => with_parts(own, text_part("icon", icon_word(vba.to_long(m.heap, value)?)?))
+        _ => { fail no_member() }
+    }
+    put_point(mut m, ask, t, rule, points, new)?
+}
+
+fn is_in_numbers(number: i32, list: [i32]) -> bool {
+    for own in list { if own == number { return true } }
+    false
+}
+
+// Bars
+
+/// `BarFillType`, `Direction`, `AxisPosition`, `PercentMin` and `PercentMax`.
+fn bar_number(look: sheet_model.BarLook, is_new: bool, name: str) -> vba.Value {
+    .Long(match name {
+        "barfilltype" => if look.has_gradient { 1 } else { 0 }
+        "direction" => match look.direction { .Context => -5002, .LeftToRight => -5003, .RightToLeft => -5004 }
+        "axisposition" => if !is_new { 2 } else { match look.axis { .Automatic => 0, .Middle => 1, .None => 2 } }
+        "percentmin" => look.shortest.to_i32()
+        _ => look.longest.to_i32()
+    })
+}
+
+fn bar_number_part(rule: std.json.Value, name: str, number: i32) -> Vec<LookPart> fails { vba.Fault } {
+    let nothing: Vec<LookPart> = []
+    match name {
+        "barfilltype" => {
+            if number != 0 && number != 1 { fail vba.Fault.new(5) }
+            if number == 1 && rule.get_view("gradient").is_none() { return nothing }
+            truth_part("gradient", number == 1)
+        }
+        "direction" => {
+            let word = match number { -5002 => "auto", -5003 => "left_to_right", -5004 => "right_to_left", _ => { fail vba.Fault.new(5) } }
+            if word == "auto" && rule.get_view("direction").is_none() { return nothing }
+            text_part("direction", word)
+        }
+        "axisposition" => text_part("axis", match number { 0 => "auto", 1 => "middle", 2 => "none", _ => { fail vba.Fault.new(5) } })
+        _ => {
+            if number < 0 || number > 100 { fail vba.Fault.new(5) }
+            [LookPart { key: if name == "percentmin" { "min_length" } else { "max_length" }, value: std.json.Value.from_i64(number.to_i64()) }]
+        }
+    }
+}
+
+/// `BarBorder` and `NegativeBarFormat`.
+fn bar_part_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let rule = condition_words(mut m, ask, t)?.rule
+    let is_border = t.b == 0
+    match name {
+        "type" if is_border => .Long(if is_in(field_text(rule, "border") ?? "none", ["none"]) { 0 } else { 1 })
+        "color" => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, if is_border { COLOR_OF_BORDER } else { COLOR_OF_NEGATIVE }))
+        "colortype" if !is_border => .Long(if (field_text(rule, "negative_color") ?? "same") == "same" { 1 } else { 0 })
+        "bordercolortype" if !is_border => .Long(if (field_text(rule, "negative_border") ?? "same") == "same" { 1 } else { 0 })
+        "bordercolor" if !is_border => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, COLOR_OF_NEGATIVE_BORDER))
+        _ => { fail no_member() }
+    }
+}
+
+fn bar_part_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let rule = condition_words(mut m, ask, t)?.rule
+    let number = long_of(mut m, ask, given, 0)?
+    if number != 0 && number != 1 { fail vba.Fault.new(5) }
+    let key = match name {
+        "type" if t.b == 0 => "border"
+        "colortype" if t.b == 1 => "negative_color"
+        "bordercolortype" if t.b == 1 => "negative_border"
+        _ => { fail no_member() }
+    }
+    if key == "border" {
+        if number == 0 { return change_rule(mut m, ask, t, .Rule, [LookPart { key: "border", value: json_text("none") }, LookPart { key: "negative_border", value: .Null }])? }
+        if (field_text(rule, "border") ?? "none") != "none" { return }
+        return change_rule(mut m, ask, t, .Rule, text_part("border", field_text(rule, "color") ?? BAR_COLORS[COLOR_OF_BAR].1))?
+    }
+    let is_same = (field_text(rule, key) ?? "same") == "same"
+    if is_same == (number == 1) { return }
+    if key == "negative_border" && (field_text(rule, "border") ?? "none") == "none" { return }
+    change_rule(mut m, ask, t, .Rule, text_part(key, if number == 1 { "same" } else { "#FF0000" }))?
+}
+
+// Colors
+
+/// A color of a rule as operations write it.
+fn rule_color(rule: std.json.Value, detail: u64) -> str {
+    let role = detail & 7
+    if role != COLOR_OF_POINT {
+        let (key, usual) = BAR_COLORS[role]
+        let own = field_text(rule, key) ?? usual
+        // Without a color of their own they look like the others.
+        return if own.starts_with("#") { own } else { field_text(rule, if role == COLOR_OF_NEGATIVE_BORDER { "border" } else { "color" }) ?? usual }
+    }
+    let points = points_in(rule)
+    if detail >> 3 < points.len() { field_text(points[detail >> 3], "color") ?? "#000000" } else { "#000000" }
+}
+
+fn condition_color_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let color = drawing.Color.from_hex(rule_color(condition_words(mut m, ask, t)?.rule, t.b))
+    match name {
+        "color" => .Long(color_code(color ?? BLACK))
+        "colorindex" => .Long(index_of_color(color, NONE))
+        "themecolor" => theme_index(m, .Long(color_code(color ?? BLACK)))?
+        _ => theme_amount(m, .Long(color_code(color ?? BLACK)))?
+    }
+}
+
+/// Gives a data bar, or a point of a color scale, another color.
+fn condition_color_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let rule = condition_words(mut m, ask, t)?.rule
+    let color = match name {
+        "color" => {
+            let value = vba.plain(mut m, ask, given)?
+            color_text(m.heap, value)?
+        }
+        "colorindex" => indexed(long_of(mut m, ask, given, 0)?)?
+        "tintandshade" => {
+            let amount = number_of(mut m, ask, given)?
+            let .Some(own) = drawing.Color.from_hex(rule_color(rule, t.b)) else { return }
+            if amount == 0.0 { return }
+            hex_text(m.app.book.shaded(own, amount))
+        }
+        "themecolor" => theme_color(mut m, ask, given)?
+        _ => { fail no_member() }
+    }
+    let role = t.b & 7
+    if role != COLOR_OF_POINT {
+        // A border of negative bars needs one of the others.
+        if role == COLOR_OF_NEGATIVE_BORDER && (field_text(rule, "border") ?? "none") == "none" { return }
+        let changes = text_part(BAR_COLORS[role].0, color)
+        // An axis with a color is there.
+        if role == COLOR_OF_AXIS && (field_text(rule, "axis") ?? "none") == "none" { return }
+        return change_rule(mut m, ask, t, .Rule, changes)?
+    }
+    let points = points_in(rule)
+    let place = t.b >> 3
+    if place >= points.len() { fail vba.Fault.new(9) }
+    if has_only_colors(rule) {
+        let colors: Vec<std.json.Value> = []
+        for i in 0..points.len() { colors.push(json_text(if i == place { color } else { field_text(points[i], "color") ?? "#000000" })) }
+        return change_rule(mut m, ask, t, .Rule, [LookPart { key: "colors", value: json_list(move colors) }])?
+    }
+    set_field(mut points[place], "color", json_text(color))
+    change_rule(mut m, ask, t, .Rule, [LookPart { key: "points", value: json_list(move points) }])?
+}
+
+// Icon sets
+
+/// `ActiveWorkbook.IconSets`, and one of them, which stands for its number.
+fn icon_set_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if t.kind == ICON_SET && t.a == 0 {
+        // Icons of several sets.
+        return if name == "" || name == "id" { .Long(-1) } else { fail no_member() }
+    }
+    if t.kind == ICON_SET {
+        return match name {
+            "" | "id" => .Long(t.a.to_i32())
+            "count" => .Long(ICON_SETS[t.a - 1].byte(0).to_i32() - 48)
+            _ => { fail no_member() }
+        }
+    }
+    match name {
+        "count" => .Long(ICON_SETS.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let place = place_of(long_of(mut m, ask, given[0], 1)?, ICON_SETS.len())?
+            m.heap.new_thing(vba.Thing { kind: ICON_SET, id: 0, a: place + 1 })
+        }
+        _ => { fail no_member() }
+    }
+}

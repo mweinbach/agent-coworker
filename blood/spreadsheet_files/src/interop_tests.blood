@@ -100,41 +100,20 @@ fn made(file: std.json.Value) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.Io
 
 fn kept(text: str) -> str { if text.len() > KEPT { hash_of(std.bytes.of_str(text)) } else { text.clone() } }
 
-fn whole_number(text: str) -> Option<str> {
-    let number = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
-    let is_whole = std.f64.trunc(number) == number && std.f64.abs(number) < 9.0e18
-    if is_whole { .Some("${number.to_i64()}") } else { .None }
-}
-
-/// Rust sends whole numbers of cells without `.0` or an exponent, which means the same.
-fn with_whole_numbers(json: str) -> str {
-    let parts = json.split("\"rawValue\":")
-    let out = std.bytes.Bytes.new()
-    for i in 0..parts.len() {
-        if i > 0 { out.push_str("\"rawValue\":") }
-        let own = parts[i]
-        let end: u64 = 0
-        while i > 0 && end < own.len() && own.byte(end) != ',' && own.byte(end) != '}' && own.byte(end) != '"' { end += 1 }
-        let number = own[0..end]
-        out.push_str(whole_number(number) ?? number)
-        out.push_str(own[end..own.len()])
-    }
-    out.to_str() ?? ""
-}
-
 /// The snapshot as it is sent, without what differs between computers.
 fn sent(cwd: str, path: str, sheet: Option<str>) -> str needs { std.sys.Fs } {
     let result = read_snapshot(cwd, path, sheet, office_files.Progress.new())
-    let own = match result {
+    match result {
         .Ok { workbook } => {
             let book = workbook.clone()
             book.path = "path"
             book.file_version = protocol.FileVersion { modified_at_ms: 1.5, change_time_ms: 2.0, size: 3, fingerprint: "4" }
+            // Rust doesn't tell what the author restricted.
+            book.warnings.retain { line => !line.starts_with("The list of sheets is protected") && !line.starts_with("The author ") }
             wire.encode(protocol.SpreadsheetWorkbookResult.Ok { workbook: book })
         }
         .Failed { .. } => wire.encode(result)
     }
-    with_whole_numbers(own)
 }
 
 test "snapshots are those of Rust, byte for byte" {
@@ -260,7 +239,7 @@ test "saves do what Rust does, with the same refusals" {
                 if wanted.ends_with("Could not find EOCD") && has == "PK,Name\n1,7\n" { continue }
                 let own = said(result)
                 // Operations that are only here, in the list of all of them.
-                for op in ["insert_cells", "delete_cells", "add_table_rows", "delete_table_rows", "rename_table_column"] { own = own.replace("$op, ", "") }
+                for op in ["insert_cells", "delete_cells", "add_table_rows", "delete_table_rows", "rename_table_column", "change_conditional_format", "delete_conditional_format", "calculation"] { own = own.replace("$op, ", "") }
                 let told = office_fixtures.difference(own, wanted)
                 let differs = office_fixtures.difference(has, text_at(step, "content") ?? "")
                 if !told.is_empty() || !differs.is_empty() { wrong.push("$i.$n $name\n$told\n$differs") }

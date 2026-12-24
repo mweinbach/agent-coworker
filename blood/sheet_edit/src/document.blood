@@ -49,6 +49,30 @@ fn Editor.change_properties(mut e: Editor, op: PropertyChange) -> str fails { Er
     "Changed the properties of the workbook."
 }
 
+/// The most rounds that Excel goes around circles of formulas.
+const MOST_ROUNDS: u32 = 32_767
+
+/// How Excel calculates the workbook.
+fn Editor.change_calculation(mut e: Editor, op: CalculationChange) -> str fails { Error } {
+    if op.circles.is_none() && op.rounds.is_none() && op.change.is_none() { fail error("Say \"circles\", \"rounds\", or \"change\".") }
+    if op.rounds is .Some(rounds) { if rounds < 1 || rounds > MOST_ROUNDS { fail error("\"rounds\" goes from 1 to $MOST_ROUNDS.") } }
+    if op.change is .Some(change) { if !(change >= 0.0) || change.is_infinite() { fail error("\"change\" is a number that is not below 0.") } }
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let settings = e.file.package.trees[at].ensure(root, "calcPr", sheet_files.WORKBOOK_ORDER)
+    if op.circles is .Some(is_on) {
+        if is_on { e.file.package.trees[at].set_attr(settings, "iterate", "1") } else { e.file.package.trees[at].remove_attr(settings, "iterate") }
+    }
+    if op.rounds is .Some(rounds) { e.file.package.trees[at].set_attr(settings, "iterateCount", "$rounds") }
+    if op.change is .Some(change) { e.file.package.trees[at].set_attr(settings, "iterateDelta", "$change") }
+    e.old.frame = true
+    let is_on = e.file.package.trees[at].attr_is(settings, "iterate", "1") || e.file.package.trees[at].attr_is(settings, "iterate", "true")
+    if !is_on { return "Formulas that use their own result are an error." }
+    // What is part of a circle isn't known before all is calculated.
+    for i in 0..e.book.sheets.len() { if e.book.sheets[i].stored_area() is .Some(area) { e.look_again(i, area) } }
+    "Formulas that use their own result are calculated in rounds."
+}
+
 /// Sets one of the usual texts, by its element such as `dc:title`. An empty one goes away.
 fn set_property_text(mut x: office_files.Xml, name: str, text: str) fails { Error } {
     if std.text.char_count(text) > MAX_PROPERTY { fail error("A property has at most $MAX_PROPERTY characters.") }

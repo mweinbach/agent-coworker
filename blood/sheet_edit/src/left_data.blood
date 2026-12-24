@@ -1,0 +1,161 @@
+/// Data that a pivot table still has although its cells changed or are gone. A file keeps a copy of the rows for each pivot table until
+/// it is refreshed, which whoever deleted something private has to know.
+namespace sheet_edit
+
+/// Cells whose values a file has once more for a pivot table.
+struct StoredCells {
+    /// The part of the cache.
+    part: str
+    /// The number of the sheet's state.
+    state: u64
+    area: sheet_model.Area
+    /// Whether some of them changed since the copy was made.
+    is_old: bool = false
+}
+
+/// At most so many names of a field are looked for in a message.
+const MAX_TOLD_FIELDS: u64 = 5
+
+/// Finds the cells that pivot tables have copies of, before operations change them.
+fn Editor.find_stored(mut e: Editor) {
+    e.renewed.clear()
+    e.forgets = false
+    e.stored.clear()
+    for i in 0..e.book.pivot_caches.len() { e.store_place(e.book.pivot_caches[i].clone()) }
+}
+
+fn Editor.store_place(mut e: Editor, cache: sheet_model.PivotCache) {
+    if cache.records_part.is_none() && !has_items(cache) { return }
+    let sources: Vec<sheet_model.PivotSource> = []
+    if cache.source is .Ranges(parts) { for own in parts { sources.push(own.place.clone()) } } else { sources.push(cache.source.clone()) }
+    for source in sources {
+        if source.is_outside() { continue }
+        let .Ok(place) = (try sheet_pivots.source_area(e.book, source)) else { continue }
+        if place.sheet.to_u64() >= e.states.len() { continue }
+        e.stored.push(StoredCells { part: cache.part.clone(), state: e.states[place.sheet.to_u64()].id, area: place.area })
+    }
+}
+
+fn has_items(cache: sheet_model.PivotCache) -> bool {
+    for field in cache.fields { if !field.items.is_empty() { return true } }
+    false
+}
+
+/// The copy for a pivot table is as its cells are now. Formulas that change later in the same call aren't noticed.
+fn Editor.renew_stored(mut e: Editor, cache: sheet_model.PivotCache) {
+    let kept: Vec<StoredCells> = []
+    for own in e.stored { if own.part != cache.part { kept.push(own.clone()) } }
+    e.stored = kept
+    if !e.renewed.contains(cache.part) { e.renewed.push(cache.part.clone()) }
+    e.store_place(cache)
+}
+
+/// Notes that cells have other values.
+fn Editor.age_stored(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    if e.stored.is_empty() || sheet >= e.states.len() { return }
+    let state = e.states[sheet].id
+    for own in mut e.stored { if own.state == state && own.area.touches(area) { own.is_old = true } }
+}
+
+/// The same when rows, columns or cells come or go. New ones between the others take nothing away.
+fn Editor.shift_stored(mut e: Editor, sheet: u64, shift: Slide) {
+    let state = e.states[sheet].id
+    for own in mut e.stored {
+        if own.state != state { continue }
+        let left: Option<sheet_model.Area> = .None
+        let count: u64 = 0
+        for area in shift.areas(own.area) {
+            count += cells_of(area)
+            left = .Some(match left { .Some(all) => all.union(area), .None => area })
+        }
+        if count < cells_of(own.area) { own.is_old = true }
+        if left is .Some(all) { own.area = all }
+    }
+}
+
+fn cells_of(area: sheet_model.Area) -> u64 { area.rows().to_u64() * area.cols().to_u64() }
+
+/// The same when cells are cut and pasted. The pivot table follows when all of its cells go.
+fn Editor.move_stored(mut e: Editor, cut: Cut) {
+    let (source, target) = (e.states[cut.source].id, e.states[cut.target].id)
+    for own in mut e.stored {
+        if own.state == source && cut.from.covers(own.area) {
+            own.state = target
+            own.area = cut.moved(own.area)
+            continue
+        }
+        if (own.state == source && own.area.touches(cut.from)) || (own.state == target && own.area.touches(cut.to)) { own.is_old = true }
+    }
+}
+
+/// What to know about pivot tables that still have the old values of cells.
+fn Editor.tell_old_data(mut e: Editor, outcome: sheet_formulas.Outcome, mut report: EditReport) {
+    if e.stored.is_empty() { return }
+    let sheets: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..e.states.len() { sheets.insert(e.states[i].id, i) }
+    let renewed = e.renewed.clone()
+    for own in mut e.stored {
+        let .Some(sheet) = sheets.get_cloned(own.state) else {
+            own.is_old = true
+            continue
+        }
+        if own.is_old || renewed.contains(own.part) { continue }
+        for key in outcome.changed {
+            if key.sheet.to_u64() == sheet && own.area.contains(key.row, key.col) {
+                own.is_old = true
+                break
+            }
+        }
+    }
+    let told: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in e.stored {
+        if !own.is_old || !told.insert(own.part.clone()) { continue }
+        let names: Vec<str> = []
+        for sheet in e.book.sheets {
+            for pivot in sheet.pivots { if e.book.pivot_caches[pivot.cache.to_u64()].part == own.part { names.push(pivot.name.clone()) } }
+        }
+        // A copy that nothing uses went away with its pivot table.
+        if names.is_empty() { continue }
+        let who = if names.len() == 1 { "The pivot table ${listed(names, MAX_TOLD_PIVOTS)} still has" } else { "The pivot tables ${listed(names, MAX_TOLD_PIVOTS)} still have" }
+        let way = if e.has_source(own.part) { "refresh_pivot takes over what the cells have now." } else {
+            "Its cells are gone, so change_pivot with another \"source\" or delete_pivot takes the data out."
+        }
+        report.notes.push("$who the data from before the change, and so has the file. $way")
+    }
+}
+
+/// Whether the cells with the data of a cache are still there.
+fn Editor.has_source(e: Editor, part: str) -> bool {
+    for cache in e.book.pivot_caches {
+        if cache.part != part { continue }
+        if cache.source is .Ranges(parts) {
+            for own in parts { if (try sheet_pivots.source_area(e.book, own.place)) is .Err(_) { return false } }
+            return true
+        }
+        return (try sheet_pivots.source_area(e.book, cache.source)) is .Ok(_)
+    }
+    false
+}
+
+/// Says which names a field still lists that its data doesn't have any more. Excel keeps these too.
+fn CacheChange.left_names(c: CacheChange, forgets: bool) -> str {
+    let fields: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..std.num.min(c.cache.fields.len(), c.data.columns.len()) {
+        let field: view sheet_model.CacheField = c.cache.fields[i]
+        if !field.is_stored { continue }
+        let is_used: Vec<bool> = Vec.filled(field.items.len(), false)
+        for item in c.data.columns[i] { if item.to_u64() < is_used.len() { is_used[item.to_u64()] = true } }
+        for own in c.cache.calculated { if own.field.to_u64() == i && own.item.to_u64() < is_used.len() { is_used[own.item.to_u64()] = true } }
+        let count: u64 = 0
+        for k in 0..is_used.len() { if !is_used[k] && field.items[k] is .Text(_) { count += 1 } }
+        if count == 0 { continue }
+        total += count
+        fields.push(field.name.clone())
+    }
+    if total == 0 { return "" }
+    let (what, them) = if total == 1 { ("a name that is", "it") } else { ("$total names that are", "them") }
+    let place = if fields.len() == 1 { "The list of ${listed(fields, MAX_TOLD_FIELDS)} keeps" } else { "The lists of ${listed(fields, MAX_TOLD_FIELDS)} keep" }
+    if forgets { return " $place $what no longer in the data, because its groups or calculations use $them." }
+    " $place $what no longer in the data, as in Excel. Refresh with \"forget\": true to take $them out of the file."
+}

@@ -69,6 +69,9 @@ pub struct Book {
     styles: std.BTreeMap<(u32, u32, u8), u32>
     look_ids: std.BTreeMap<str, u32>
     ranges: Ranges = Ranges {}
+    /// Where the conditional formats come from that operations made, see `condition_rules.blood`.
+    trace: RuleTrace = RuleTrace {}
+    wall: RuleWall = RuleWall {}
     grown: Option<GrownTable> = .None
     /// Tables with names in their header that were written and that the file has not seen.
     open_headers: Vec<str> = []
@@ -92,7 +95,7 @@ pub struct Book {
 }
 
 /// Whether to go around circles of formulas, and how.
-@derive(Copy)
+@derive(Copy, Eq)
 struct CircleRule { is_on: bool, how: sheet_model.Iteration }
 
 /// What the workbook of the editor was before values and looks went into it.
@@ -151,6 +154,8 @@ fn plain_error(text: str) -> vba.Fault {
 
 fn Book.open(move bytes: Vec<u8>, moment: sheet_formulas.Moment) -> Book fails { sheet_edit.Error } {
     let editor = sheet_edit.Editor.open(bytes.clone(), moment.now, office_files.Progress.new())?
+    // Every operation of a macro is checked before it gets here, by what Excel allows it.
+    editor.set_restraint(.Checked)
     let b = Book {
         bytes, editor, formulas: sheet_formulas.Formulas.new(), formats: sheet_model.FormatCache.new(), styles: std.BTreeMap.new()
         look_ids: std.BTreeMap.new(), moment
@@ -400,7 +405,7 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
     match input {
         .Empty => {}
         .Number(v, format) => {
-            cell.set_number(v)
+            cell.set_number(b.shown_number(style, v))
             new_format = format.clone()
         }
         .Bool(v) => cell.set_bool(v)
@@ -420,7 +425,7 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
                 }
                 .Value { value, format } => {
                     match value {
-                        .Number(v) => cell.set_number(v)
+                        .Number(v) => cell.set_number(b.shown_number(style, v))
                         .Bool(v) => cell.set_bool(v)
                         .Error(kind) => {
                             cell.set_error(kind)
@@ -451,6 +456,13 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
             b.look(ask, id, own, move look.finish())?
         }
     }
+}
+
+/// A number as a workbook keeps it that calculates with what is displayed.
+fn Book.shown_number(mut b: Book, style: u32, number: f64) -> f64 {
+    if !b.editor.book.as_displayed { return number }
+    let at = b.formats.place(b.editor.book.style(style).number_format)
+    b.formats.at(at).as_shown(number)
 }
 
 /// Whether a text has more characters than this.
@@ -559,6 +571,20 @@ fn Book.mark_all(mut b: Book) {
 /// How circles of formulas are calculated now.
 fn Book.circle_rule(b: Book) -> CircleRule {
     b.circles ?? CircleRule { is_on: b.editor.book.iteration.is_some(), how: b.editor.book.iteration ?? sheet_model.Iteration {} }
+}
+
+/// Calculates circles of formulas in another way, also in the file.
+fn Book.set_circles(mut b: Book, rule: CircleRule) fails { vba.Fault } {
+    let old = b.circle_rule()
+    if old == rule { return }
+    b.circles = .Some(rule)
+    let op = new_op("calculation")
+    op.truth("circles", rule.is_on)
+    op.count("rounds", rule.how.count.to_u64())
+    op.number("change", rule.how.change)
+    let done = op.done()
+    if b.last_logged() is .Some(at) && field_is(b.log[at], "op", "calculation") { b.log[at] = done } else { let _ = b.note(done)? }
+    if rule.is_on { b.mark_all() }
 }
 
 /// Makes one area for each sheet of all that are marked.

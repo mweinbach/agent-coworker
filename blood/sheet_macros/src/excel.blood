@@ -26,8 +26,10 @@ pub struct Excel {
     setting_bytes: u64 = 0
     /// Names that things have a number for, and lists of sheets as numbers with commas between them.
     words: Words
-    /// The conditional formats that the macro added, see `condition_rules.blood`.
-    rules: Vec<OwnRule> = []
+    /// The conditional formats that the macro held, see `condition_rules.blood`.
+    rules: Vec<HeldRule> = []
+    rule_places: std.BTreeMap<RuleOrigin, u64> = std.BTreeMap.new()
+    open_rule: Option<TouchedRule> = .None
     /// What conditional formats make of the cells.
     shown: ShownLooks
     /// What FindNext looks for.

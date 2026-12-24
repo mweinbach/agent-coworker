@@ -191,6 +191,8 @@ struct Run {
     old: Vec<OldCell> = []
     /// The formulas in circles that are calculated again and again.
     circles: Vec<u32> = []
+    /// The number formats of cells, for workbooks that calculate with what is displayed.
+    formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
     calculated: u64 = 0
     frames: Vec<Frame> = []
     stack: Vec<Operand> = []
@@ -228,7 +230,12 @@ fn calculate_formulas(mut book: sheet_model.Workbook, places: Option<Vec<Place>>
     }
     r.settle_all(mut book, mut f.calc)
     let round: u64 = 0
-    while !r.grown.is_empty() {
+    while !r.grown.is_empty() || !r.circles.is_empty() {
+        // Going around a circle can make its arrays larger, and what uses them then comes after it.
+        if r.grown.is_empty() {
+            r.iterate(mut book, mut f.calc)
+            continue
+        }
         let grown = std.mem.take(mut r.grown)
         round += 1
         if round > MAX_SPILL_ROUNDS {
@@ -244,6 +251,7 @@ fn calculate_formulas(mut book: sheet_model.Workbook, places: Option<Vec<Place>>
         r.settle_all(mut book, mut f.calc)
     }
     if !r.circles.is_empty() { r.iterate(mut book, mut f.calc) }
+    r.grown.clear()
     r.remember_blocks(book, mut f)
     f.calc.forget()
     f.calc.waiting = Waiting {}
@@ -666,28 +674,52 @@ fn Run.need(mut r: Run, book: sheet_model.Workbook, mut c: Calc, needed: u32) {
     } else {
         // Formulas that go around in a circle on purpose start from the values they have. More comes when all others are done.
         let goes_around = book.iteration.is_some() && for i in start..r.frames.len() {
-            if r.formulas[r.frames[i].id.to_u64()].array != 0 { break false }
+            if r.area(r.frames[i].id.to_u64()).cells() > MAX_ARRAY_CELLS { break false }
         } else {
             true
         }
         if goes_around {
-            for i in start..r.frames.len() {
-                c.waiting.finish(r.formulas[r.frames[i].id.to_u64()].key)
-                r.circles.push(r.frames[i].id)
-            }
+            for i in start..r.frames.len() { r.go_around(mut c, r.frames[i].id) }
         } else { for i in start..r.frames.len() { r.keep(r.frames[i].id.to_u64(), "It is part of a circular reference.") } }
     }
     while r.frames.len() > end { r.pop_frame() }
 }
 
+/// Puts a formula among those that are calculated again and again. Its cells have the values that they start from.
+fn Run.go_around(mut r: Run, mut c: Calc, id: u32) {
+    r.circles.push(id)
+    let sheet = r.formulas[id.to_u64()].key.sheet
+    let area = r.area(id.to_u64())
+    c.left = c.left.saturating_sub(area.cells() / 8)
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let own = Key { sheet, row, col }
+            if c.waiting.owner(own) == .Some(id) { c.waiting.finish(own) }
+        }
+    }
+}
+
+/// What is in some cells, row by row.
+fn values_in(sheet: sheet_model.Sheet, area: sheet_model.Area) -> Vec<sheet_model.Value> {
+    let out: Vec<sheet_model.Value> = Vec.with_capacity(area.cells())
+    for row in area.top..=area.bottom { for col in area.left..=area.right { out.push(sheet.value(row, col)) } }
+    out
+}
+
+/// How much a value changed. Anything but a change between numbers is as much as can be.
+fn change_between(old: sheet_model.Value, new: sheet_model.Value) -> f64 {
+    if new is .Number(y) { return (y - (old.as_number() ?? 0.0)).abs() }
+    if old == new { 0.0 } else { std.f64.INFINITY }
+}
+
 /// Goes around the circles as often as the workbook says, and then calculates what uses them.
 fn Run.iterate(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc) {
-    let how = book.iteration ?? return
-    let places: Vec<Place> = []
-    for id in r.circles {
-        let key = r.formulas[id.to_u64()].key
-        places.push(Place { sheet: key.sheet, area: sheet_model.Area.cell(key.row, key.col) })
+    let how = book.iteration ?? {
+        r.circles.clear()
+        return
     }
+    let places: Vec<Place> = []
+    for id in r.circles { places.push(Place { sheet: r.formulas[id.to_u64()].key.sheet, area: r.area(id.to_u64()) }) }
     // Whatever uses a circle and is used by one is part of it.
     let is_inside: Vec<bool> = Vec.filled(r.formulas.len(), false)
     for id in r.circles { is_inside[id.to_u64()] = true }
@@ -708,16 +740,18 @@ fn Run.iterate(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc) {
         for id in found {
             if is_inside[id.to_u64()] { continue }
             is_inside[id.to_u64()] = true
-            r.circles.push(id)
+            if r.area(id.to_u64()).cells() > MAX_ARRAY_CELLS { continue }
+            r.go_around(mut c, id)
         }
     }
     let ids = std.mem.take(mut r.circles)
     // Excel goes through a circle sheet by sheet and row by row.
     ids.sort_unstable_by() { a, b => r.formulas[a.to_u64()].key.cmp(r.formulas[b.to_u64()].key) }
-    let before: Vec<sheet_model.Value> = []
+    let areas: Vec<sheet_model.Area> = []
+    let before: Vec<Vec<sheet_model.Value>> = []
     for id in ids {
-        let key = r.formulas[id.to_u64()].key
-        before.push(book.sheets[key.sheet.to_u64()].value(key.row, key.col))
+        areas.push(r.area(id.to_u64()))
+        before.push(values_in(book.sheets[r.formulas[id.to_u64()].key.sheet.to_u64()], areas[areas.len() - 1]))
     }
     let mark = r.changed.len()
     for _ in 0..std.num.clamp(how.count, 1, 32_767) {
@@ -725,23 +759,42 @@ fn Run.iterate(mut r: Run, mut book: sheet_model.Workbook, mut c: Calc) {
         for id in ids {
             let f = r.formulas[id.to_u64()]
             if f.state & KEPT != 0 { continue }
-            let old = book.sheets[f.key.sheet.to_u64()].value(f.key.row, f.key.col)
+            let sheet = f.key.sheet.to_u64()
+            let area = r.area(id.to_u64())
+            if !area.is_cell() { c.left = c.left.saturating_sub(area.cells() / 4) }
+            let old = values_in(book.sheets[sheet], area)
             // What was looked up may not be there any more.
             c.lookups = Lookups.new()
             // Everything it needs has a value, unless it names cells that only show now.
             if r.calculate(mut book, mut c, id.to_u64()) is .Some(_) { r.keep(id.to_u64(), "It is part of a circular reference.") }
-            let new = book.sheets[f.key.sheet.to_u64()].value(f.key.row, f.key.col)
-            if new is .Number(y) {
-                let x = old.as_number() ?? 0.0
-                largest = std.f64.max(largest, (y - x).abs())
-            } else if !(old == new) { largest = std.f64.INFINITY }
+            if r.area(id.to_u64()) != area {
+                largest = std.f64.INFINITY
+                continue
+            }
+            for row in area.top..=area.bottom {
+                for col in area.left..=area.right {
+                    let at = (row - area.top).to_u64() * area.cols().to_u64() + (col - area.left).to_u64()
+                    largest = std.f64.max(largest, change_between(old[at], book.sheets[sheet].value(row, col)))
+                }
+            }
         }
         r.changed.truncate(mark)
         if largest < how.change || c.left == 0 { break }
     }
     for i in 0..ids.len() {
-        let key = r.formulas[ids[i].to_u64()].key
-        if book.sheets[key.sheet.to_u64()].value(key.row, key.col) != before[i] { r.changed.push(key) }
+        let sheet = r.formulas[ids[i].to_u64()].key.sheet
+        let (old, new) = (areas[i], r.area(ids[i].to_u64()))
+        for row in old.top..=old.bottom {
+            for col in old.left..=old.right {
+                let at = (row - old.top).to_u64() * old.cols().to_u64() + (col - old.left).to_u64()
+                if book.sheets[sheet.to_u64()].value(row, col) != before[i][at] { r.changed.push(Key { sheet, row, col }) }
+            }
+        }
+        // An array only fills cells that were empty.
+        if new == old { continue }
+        for row in new.top..=new.bottom {
+            for col in new.left..=new.right { if !old.contains(row, col) { r.changed.push(Key { sheet, row, col }) } }
+        }
     }
     r.settle_all(mut book, mut c)
     // A circle that shows only now was not gone around.
@@ -864,6 +917,15 @@ fn Run.keep_old(mut r: Run, rows: sheet_model.Rows, key: Key) {
 
 /// Puts a value into a cell. Nothing changes when it is there already.
 fn Run.write(mut r: Run, mut book: sheet_model.Workbook, key: Key, value: sheet_model.Value) {
+    if book.as_displayed && value is .Number(exact) {
+        let at = r.formats.place(book.style(book.sheets[key.sheet.to_u64()].style_at(key.row, key.col)).number_format)
+        r.write_as_is(mut book, key, .Number(r.formats.at(at).as_shown(exact)))
+    } else {
+        r.write_as_is(mut book, key, value)
+    }
+}
+
+fn Run.write_as_is(mut r: Run, mut book: sheet_model.Workbook, key: Key, value: sheet_model.Value) {
     let sheet = key.sheet.to_u64()
     let known = book.sheets[sheet].rows.cell(key.row, key.col)
     if known is .Some(own) {

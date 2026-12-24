@@ -133,6 +133,6 @@ fn Editor.size_rows(mut e: Editor, op: RowLook) -> str fails { Error } {
     }
     let whole = sheet_model.Area.new(area.top, 0, area.bottom, sheet_model.MAX_COLS - 1)
     // Totals can leave out hidden rows.
-    if op.hidden.is_some() { e.touch(sheet, whole) }
+    if op.hidden.is_some() { e.look_again(sheet, whole) }
     "Changed rows ${e.name_of(sheet, whole)}."
 }

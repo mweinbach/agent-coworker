@@ -74,6 +74,8 @@ test "random statements about pivot tables do the same as in Rust" {
             let wanted = all.at(i)?
             let code = wanted.get("code")?.as_str() ?? ""
             for field in ["Region", "Day"] { code = code.replace("Debug.Print pt.PivotFields(\"$field\").DataRange.Address", NO_DATA_RANGE) }
+            // Rust forgets that a field can have several chosen items, and Blood saves it: `pivot_tests` has that.
+            for field in ["Region", "Day", "Sales", "Count"] { code = code.replace("pt.PivotFields(\"$field\").EnableMultiplePageItems = True\n", "\n") }
             let program = code_of(modules_with("Sub T_Random()\nDim pt As PivotTable, v\nSet pt = Sheets(\"Other\").PivotTables(1)\n$code\nEnd Sub"))
             let own = ""
             run_and_compare(program, "T_Random", book, before, wanted, mut own)

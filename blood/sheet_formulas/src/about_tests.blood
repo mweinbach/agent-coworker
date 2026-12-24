@@ -1,0 +1,43 @@
+/// Functions that tell about the file, the program, and how texts are read.
+namespace sheet_formulas
+
+test "INFO tells what does not depend on a computer, and keeps the rest" {
+    check_all([
+        ("INFO(\"numfile\")", "3"), ("INFO(\"RECALC\")", "\"Automatic\""), ("INFO(\"release\")", "\"16.0\""), ("INFO(\"memused\")", "#N/A"), ("INFO(\"weather\")", "#VALUE!"), ("INFO(A1:A2)", "#VALUE!")
+        ("INFO(\"osversion\")", "kept: It uses INFO with \"osversion\", which cannot be calculated here."), ("INFO(\"directory\")", "kept: It uses INFO with \"directory\", which cannot be calculated here.")
+    ])?
+    let book = sheet_with(["A1: =INFO(\"recalc\")"])
+    book.is_manual = true
+    let _ = all_of(mut book)
+    assert shown_at(book, 0, 0) == "\"Manual\""
+}
+
+test "CELL tells the path of a file whose folder is known" {
+    for (path, wanted) in [("/Users/me/Book [1].xlsx", "/Users/me/[Book [1].xlsx]"), ("C:\\Data\\Book.xlsx", "C:\\Data\\[Book.xlsx]")] {
+        let book = sheet_with(["A1: =CELL(\"filename\")", "A2: =CELL(\"filename\",B1)", "A3: =MID(A1,FIND(\"]\",A1)+1,31)"])
+        book.path = .Some(path.clone())
+        let _ = all_of(mut book)
+        assert shown_at(book, 0, 0) == "\"$wanted${book.sheets[0].name}\"" && shown_at(book, 1, 0) == shown_at(book, 0, 0)
+    }
+    let book = sheet_with(["A1: =CELL(\"filename\")"])
+    book.sheets[0].rows.set_value(0, 0, .Text("/old/[Book.xlsx]S"))
+    assert all_of(mut book).kept.len() == 1
+    assert shown_at(book, 0, 0) == "\"/old/[Book.xlsx]S\""
+}
+
+test "PHONETIC gives how a text is read" {
+    let book = sheet_with(["A1: 東京", "A2: Oslo", "A3: 5", "B1: =PHONETIC(A1)", "B2: =PHONETIC(A2)", "B3: =PHONETIC(A3)", "B4: =PHONETIC(A1:A2)", "B5: =PHONETIC(A9)"])
+    book.sheets[0].rows.set_extra(0, 0, sheet_model.CellExtra { sound: .Some("トウキョウ") })
+    let _ = all_of(mut book)
+    let wanted_all: [(u32, str)] = [(0, "\"トウキョウ\""), (1, "\"Oslo\""), (2, "\"\""), (3, "\"トウキョウ\""), (4, "\"\"")]
+    for (row, wanted) in wanted_all { assert shown_at(book, row, 1) == wanted }
+}
+
+test "functions that need a network or another program keep their results" {
+    for formula in ["WEBSERVICE(\"http://x/y\")", "STOCKHISTORY(\"MSFT\",1)", "RTD(\"a\",\"\",\"b\")", "CUBEVALUE(\"c\",\"d\")", "CUBEMEMBER(\"c\",\"d\")", "IMAGE(\"https://x/y.png\")", "FIELDVALUE(B1,\"Price\")", "1+WEBSERVICE(\"http://x/y\")"] {
+        let book = sheet_with(["A1: =$formula"])
+        book.sheets[0].rows.set_value(0, 0, .Number(7.0))
+        let outcome = all_of(mut book)
+        assert shown_at(book, 0, 0) == "7" && outcome.kept.len() == 1
+    }
+}

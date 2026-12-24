@@ -1,0 +1,448 @@
+/// Forecasts by exponential smoothing with a trend and seasons that are added: FORECAST.ETS and its neighbours.
+///
+/// Excel says which model it uses, but not how it finds the numbers in it. These are the ones that leave the smallest squares
+/// of what one step ahead is off by, where the line and the seasons to start with come from a regression over all points.
+namespace sheet_formulas
+
+/// Longest season, as in Excel: the hours of a year.
+const MAX_SEASON: u64 = 8760
+/// How much of a series can be missing.
+const MAX_MISSING: f64 = 0.3
+/// The numbers of the model are thousandths from here on, as those of Excel.
+const LEAST_WEIGHT: f64 = 0.001
+/// Tries to find better numbers for one series.
+const MAX_TRIES: u64 = 2000
+
+/// Where the points of a series are.
+@derive(Copy)
+struct Timeline {
+    /// The day of the month that all points have. Then the start and the step are months. Otherwise 0.
+    day: u32
+    start: f64
+    step: f64
+    /// The step as FORECAST.ETS.STAT tells it.
+    shown_step: f64
+}
+
+/// A series with a value for every step.
+struct Series { y: Vec<f64>, line: Timeline }
+
+/// How much of an error goes into the level, the trend and the season.
+@derive(Copy, Eq)
+struct Weights { level: f64, trend: f64, season: f64 }
+
+/// The model after the last point.
+struct Smoothing {
+    y: Vec<f64>
+    /// The length of the season, or 1 when there is none.
+    period: u64
+    weights: Weights
+    level: f64 = 0.0
+    trend: f64 = 0.0
+    seasons: Vec<f64> = []
+    /// What the model said before it saw each value.
+    said: Vec<f64> = []
+    /// The squares of what it was off by.
+    squares: f64 = 0.0
+}
+
+/// The season that was found in a series.
+struct FoundSeason { y: Vec<f64>, period: u64 }
+
+/// A value with its place in time.
+@derive(Copy)
+struct Moved { at: f64, value: f64 }
+
+fn Calc.smoothing_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let first: u64 = if fun is .ForecastEts | .ForecastEtsConfint { 1 } else { 0 }
+    // The last three are the same everywhere, and FORECAST.ETS.SEASONALITY has no use for the first of them.
+    let last: u64 = match fun {
+        .ForecastEts | .ForecastEtsStat => 3
+        .ForecastEtsConfint => 4
+        _ => 1
+    }
+    let season = if fun == .ForecastEtsSeasonality { 1.0 } else { c.number_of(book, e, args, last, 1.0)? }
+    let fills = c.number_of(book, e, args, last + 1, 1.0)?
+    let method = c.number_of(book, e, args, last + 2, 1.0)?
+    if season < 0.0 || season != std.f64.trunc(season) || season > MAX_SEASON.to_f64() { fail .Error(.Num) }
+    if !(fills == 0.0 || fills == 1.0) || !(method >= 0.0 && method < 8.0) { fail .Error(.Num) }
+    let series = c.series(book, args[first], args[first + 1], fills == 1.0, std.f64.trunc(method))?
+    let period: u64 = if season == 1.0 { c.season_of(series.y)? } else { std.num.max(season.to_u64(), 1) }
+    if fun == .ForecastEtsSeasonality { return numeric(period.to_f64()) }
+    if series.y.len() < period * 2 { fail .Error(.Value) }
+    c.smooth(series.y, period)?
+    if fun == .ForecastEtsStat {
+        let kind = std.f64.trunc(to_number(c.single(book, e, args[2])?)?)
+        return numeric(c.smoothing_measure(kind, series.line)?)
+    }
+    let is_width = fun == .ForecastEtsConfint
+    let sure = if is_width { c.number_of(book, e, args, 3, 0.95)? } else { 0.5 }
+    if !(sure > 0.0 && sure < 1.0) { fail .Error(.Num) }
+    let spread = if is_width { normal_quantile(0.5 + sure / 2.0)? } else { 0.0 }
+    c.each(book, e, args[0..1]) { mut c, v => try {
+        let at = series.line.place_of(to_serial(v[0], book.date1904)?, book.date1904)?
+        number(c.forecast(series.y, at, spread)?)
+    } }?
+}
+
+/// What the model says for a place in the series or after it. With a `spread`, how far it can be off.
+fn Calc.forecast(mut c: Calc, y: [f64], at: f64, spread: f64) -> f64 fails { Stop } {
+    let is_width = spread > 0.0
+    let ahead = at - (y.len() - 1).to_f64()
+    if !(at >= 0.0 && ahead < 1e12) || is_width && ahead <= 0.0 { fail .Error(.Num) }
+    if ahead <= 0.0 {
+        // A point that is known.
+        let before = std.num.min(at.to_u64(), y.len() - 1)
+        return between(y[before], y[std.num.min(before + 1, y.len() - 1)], at - before.to_f64())
+    }
+    let steps = ahead.to_u64()
+    let rest = ahead - steps.to_f64()
+    if is_width {
+        let low = if steps == 0 { 0.0 } else { c.smoothing_width(steps)? }
+        return spread * (if rest == 0.0 { low } else { between(low, c.smoothing_width(steps + 1)?, rest) })
+    }
+    let low = if steps == 0 { y[y.len() - 1] } else { c.smoothed_value(steps) }
+    if rest == 0.0 { low } else { between(low, c.smoothed_value(steps + 1), rest) }
+}
+
+fn between(low: f64, high: f64, share: f64) -> f64 { if share == 0.0 { low } else { low + (high - low) * share } }
+
+/// The month of a day, counted from the year 0, and its day.
+fn month_of(serial: f64, date1904: bool) -> Option<(i64, u32)> {
+    let parts = sheet_model.date_parts(serial, date1904, 0) ?? return .None
+    .Some((parts.year * 12 + parts.month.to_i64() - 1, parts.day))
+}
+
+/// The day of a month, or its last one when it is shorter.
+fn day_in_month(month: i64, day: u32, date1904: bool) -> f64 {
+    let first = sheet_model.serial_from_date(month.div_floor(12), month.rem_floor(12).to_u32() + 1, 1, date1904)
+    let next = sheet_model.serial_from_date((month + 1).div_floor(12), (month + 1).rem_floor(12).to_u32() + 1, 1, date1904)
+    std.f64.min(first + day.to_f64() - 1.0, next - 1.0)
+}
+
+/// The day that all points have in their months, where the last one of a shorter month counts as well.
+fn shared_day(points: [Moved], date1904: bool) -> Option<u32> {
+    let latest: u32 = 0
+    for p in points {
+        if p.at != std.f64.floor(p.at) { return .None }
+        let (_, day) = month_of(p.at, date1904)?
+        latest = std.num.max(latest, day)
+    }
+    for i in 0..points.len() {
+        if i > 0 && points[i].at - points[i - 1].at < 28.0 { return .None }
+        let (month, _) = month_of(points[i].at, date1904)?
+        if day_in_month(month, latest, date1904) != points[i].at { return .None }
+    }
+    .Some(latest)
+}
+
+/// How many steps after its first point a time is.
+fn Timeline.place_of(t: Timeline, serial: f64, date1904: bool) -> f64 fails { Stop } {
+    if t.day == 0 {
+        let at = (serial - t.start) / t.step
+        let near = std.f64.round(at)
+        // Hours and minutes are not whole numbers.
+        return if (at - near).abs() < 1e-6 * std.f64.max(near.abs(), 1.0) { near } else { at }
+    }
+    let (month, _) = month_of(std.f64.floor(serial), date1904) ?? fail .Error(.Num)
+    if day_in_month(month, t.day, date1904) > serial { month -= 1 }
+    let from = day_in_month(month, t.day, date1904)
+    (month.to_f64() - t.start + (serial - from) / (day_in_month(month + 1, t.day, date1904) - from)) / t.step
+}
+
+/// The step between points, when all are a whole number of steps from each other. `places` gets how many.
+fn step_between(at: [f64], mut places: Vec<u64>) -> f64 fails { Stop } {
+    let step = std.f64.INFINITY
+    for i in 1..at.len() { step = std.f64.min(step, at[i] - at[i - 1]) }
+    let place: u64 = 0
+    places.push(0)
+    for i in 1..at.len() {
+        let steps = (at[i] - at[i - 1]) / step
+        let near = std.f64.round(steps)
+        if !((steps - near).abs() < 1e-3) || near > 1e6 { fail .Error(.Num) }
+        place += near.to_u64()
+        places.push(place)
+    }
+    step
+}
+
+/// Reads a series: sorts it, joins values of the same time and fills in what is missing.
+fn Calc.series(mut c: Calc, book: sheet_model.Workbook, values: Operand, timeline: Operand, is_joined: bool, method: f64) -> Series fails { Stop } {
+    let own = c.numbers_only(book, values)?
+    let times = c.numbers_only(book, timeline)?
+    if own.data.len() != times.data.len() { fail .Error(.Na) }
+    let points: Vec<Moved> = Vec.with_capacity(own.data.len())
+    for i in 0..own.data.len() { points.push(Moved { at: times.data[i], value: own.data[i] }) }
+    c.spend(points.len() * 4)?
+    points.sort_by() { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let single: Vec<Moved> = []
+    let from: u64 = 0
+    while from < points.len() {
+        let to = from + 1
+        while to < points.len() && points[to].at == points[from].at { to += 1 }
+        let same: Vec<f64> = []
+        for i in from..to { same.push(points[i].value) }
+        single.push(Moved { at: points[from].at, value: one_of(same, method)? })
+        from = to
+    }
+    if single.len() < 2 { fail .Error(.Value) }
+    let day = shared_day(single, book.date1904) ?? 0
+    let at: Vec<f64> = Vec.with_capacity(single.len())
+    for p in single { at.push(if day > 0 { (month_of(p.at, book.date1904) ?? fail .Error(.Num)).0.to_f64() } else { p.at }) }
+    let places: Vec<u64> = []
+    let step = step_between(at, mut places)?
+    let count = places[places.len() - 1] + 1
+    if (count - single.len()).to_f64() > MAX_MISSING * count.to_f64() { fail .Error(.Num) }
+    c.spend(count)?
+    let y: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..single.len() {
+        while i > 0 && y.len() < places[i] {
+            let share = (y.len() - places[i - 1]).to_f64() / (places[i] - places[i - 1]).to_f64()
+            y.push(if is_joined { between(single[i - 1].value, single[i].value, share) } else { 0.0 })
+        }
+        y.push(single[i].value)
+    }
+    let shown = single[1].at - single[0].at
+    if day == 0 || step > 1.0 { for i in 1..single.len() { shown = std.f64.min(shown, single[i].at - single[i - 1].at) } }
+    Series { y, line: Timeline { day, start: at[0], step, shown_step: shown } }
+}
+
+/// One value from those of the same time.
+fn one_of(same: Vec<f64>, method: f64) -> f64 fails { Stop } {
+    let n = same.len()
+    if method == 2.0 || method == 3.0 { return n.to_f64() }
+    if method == 5.0 {
+        let sorted = same.clone()
+        sorted.sort_by() { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        return if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+    }
+    if method == 7.0 { return mean(same)? * n.to_f64() }
+    if method < 2.0 { return mean(same)? }
+    let found = same[0]
+    for v in same { found = if method == 4.0 { std.f64.max(found, v) } else { std.f64.min(found, v) } }
+    found
+}
+
+/// The length of the season in a series, or 1: how far apart values are most alike once the trend is out.
+fn Calc.season_of(mut c: Calc, y: Vec<f64>) -> u64 fails { Stop } {
+    if c.season is .Some(known) { if known.y == y { return known.period } }
+    let n = y.len()
+    let longest = std.num.min(n / 2, MAX_SEASON)
+    if longest < 2 { return 1 }
+    c.spend(n * longest / 8 + n)?
+    let middle = mean(y)?
+    let half = (n - 1).to_f64() / 2.0
+    let (along, whole): (f64, f64) = (0.0, 0.0)
+    for t in 0..n {
+        let x = t.to_f64() - half
+        along += x * (y[t] - middle)
+        whole += x * x
+    }
+    let rest: Vec<f64> = Vec.with_capacity(n)
+    for t in 0..n { rest.push(y[t] - middle - along / whole * (t.to_f64() - half)) }
+    let total = dot(rest, rest)
+    let size = 0.0
+    for v in y { size = std.f64.max(size, v.abs()) }
+    let found: u64 = 1
+    // What is left of a straight line are the last digits of its numbers.
+    if total > 1e-20 * size * size * n.to_f64() {
+        let alike: Vec<f64> = [0.0]
+        for lag in 1..=std.num.min(longest + 1, n - 1) {
+            let (first, second) = (rest[0..n - lag], rest[lag..n])
+            let sizes = std.f64.sqrt(dot(first, first) * dot(second, second))
+            alike.push(if sizes > 0.0 { dot(first, second) / sizes } else { 0.0 })
+        }
+        let most = 0.0
+        for lag in 2..=longest { if is_peak(alike, lag, n) { most = std.f64.max(most, alike[lag]) } }
+        // Twice a season is as much alike as one, so the first that is nearly as good as the best is taken.
+        let lag: u64 = 2
+        while found == 1 && lag <= longest {
+            if is_peak(alike, lag, n) && alike[lag] >= 0.9 * most { found = lag }
+            lag += 1
+        }
+    }
+    c.season = .Some(FoundSeason { y: y.clone(), period: found })
+    found
+}
+
+/// Whether values that are `lag` steps apart are more alike than their neighbours are, and more than by accident.
+fn is_peak(alike: [f64], lag: u64, count: u64) -> bool {
+    let own = alike[lag]
+    own > alike[lag - 1] && (lag + 1 == alike.len() || own >= alike[lag + 1]) && own > std.f64.max(0.3, 2.0 / std.f64.sqrt((count - lag).to_f64()))
+}
+
+/// Makes [[Calc.smoothing]] the model of a series, unless it is already.
+fn Calc.smooth(mut c: Calc, y: Vec<f64>, period: u64) fails { Stop } {
+    if c.smoothing is .Some(known) { if known.period == period && known.y == y { return } }
+    let model = Smoothing { y: y.clone(), period, weights: Weights { level: LEAST_WEIGHT, trend: LEAST_WEIGHT, season: LEAST_WEIGHT } }
+    model.start()
+    let work = model.y.len() / 8 + 1
+    let best = model.weights
+    let least = std.f64.INFINITY
+    let tries: u64 = 0
+    for start in [0.251f64, 0.751, 0.001] {
+        let own = Weights { level: start, trend: LEAST_WEIGHT, season: LEAST_WEIGHT }
+        c.spend(work)?
+        let squares = model.squares_with(own)
+        let width: f64 = 0.25
+        while width > 0.0009 && tries < MAX_TRIES {
+            let is_better = false
+            for way in 0u64..6 {
+                let next = own.moved(way, width)
+                if next == own || next.season != own.season && period == 1 { continue }
+                tries += 1
+                c.spend(work)?
+                let found = model.squares_with(next)
+                if found < squares - 1e-12 * squares {
+                    own = next
+                    squares = found
+                    is_better = true
+                }
+            }
+            if !is_better { width /= 2.0 }
+        }
+        if squares < least {
+            best = own
+            least = squares
+        }
+    }
+    model.weights = best
+    model.run()
+    c.smoothing = .Some(model)
+}
+
+fn thousandths(weight: f64) -> f64 { std.f64.clamp(std.f64.round(weight * 1000.0) / 1000.0, LEAST_WEIGHT, 1.0 - LEAST_WEIGHT) }
+
+/// The weights with one of them larger or smaller. The trend never takes more of an error than the level, and the season
+/// only what the level leaves.
+fn Weights.moved(w: Weights, way: u64, width: f64) -> Weights {
+    let by = if way % 2 == 0 { width } else { -width }
+    let next = match way / 2 {
+        0 => Weights { level: thousandths(w.level + by), trend: w.trend, season: w.season }
+        1 => Weights { level: w.level, trend: thousandths(w.trend + by), season: w.season }
+        _ => Weights { level: w.level, trend: w.trend, season: thousandths(w.season + by) }
+    }
+    if next.trend > next.level || next.season > std.f64.max(1.0 - next.level, LEAST_WEIGHT) + 1e-9 { w } else { next }
+}
+
+/// The line and the seasons to start with: the regression over all points, with a constant for each season.
+fn Smoothing.start(mut s: Smoothing) {
+    let n = s.y.len()
+    let period = s.period
+    let middles: Vec<f64> = Vec.filled(period, 0.0)
+    let centers: Vec<f64> = Vec.filled(period, 0.0)
+    let counts: Vec<f64> = Vec.filled(period, 0.0)
+    for t in 0..n {
+        let i = t % period
+        middles[i] += s.y[t]
+        centers[i] += t.to_f64() + 1.0
+        counts[i] += 1.0
+    }
+    for i in 0..period {
+        middles[i] /= counts[i]
+        centers[i] /= counts[i]
+    }
+    let (along, whole): (f64, f64) = (0.0, 0.0)
+    for t in 0..n {
+        let x = t.to_f64() + 1.0 - centers[t % period]
+        along += x * (s.y[t] - middles[t % period])
+        whole += x * x
+    }
+    s.trend = if whole > 0.0 { along / whole } else { 0.0 }
+    let total = 0.0
+    s.seasons = []
+    for i in 0..period {
+        s.seasons.push(middles[i] - s.trend * centers[i])
+        total += s.seasons[i]
+    }
+    s.level = total / period.to_f64()
+    for i in 0..period { s.seasons[i] -= s.level }
+}
+
+/// The squares of the errors with other weights.
+fn Smoothing.squares_with(s: Smoothing, w: Weights) -> f64 {
+    let (level, trend) = (s.level, s.trend)
+    let total = 0.0
+    let seasons = s.seasons.clone()
+    let i: u64 = 0
+    for t in 0..s.y.len() {
+        let error = s.y[t] - (level + trend + seasons[i])
+        total += error * error
+        level += trend + w.level * error
+        trend += w.trend * error
+        seasons[i] += w.season * error
+        i += 1
+        if i == s.period { i = 0 }
+    }
+    total
+}
+
+/// Goes through the series and keeps what the model knows at its end.
+fn Smoothing.run(mut s: Smoothing) {
+    let w = s.weights
+    for t in 0..s.y.len() {
+        let said = s.level + s.trend + s.seasons[t % s.period]
+        let error = s.y[t] - said
+        s.said.push(said)
+        s.squares += error * error
+        s.level += s.trend + w.level * error
+        s.trend += w.trend * error
+        s.seasons[t % s.period] += w.season * error
+    }
+}
+
+/// What comes a number of steps after the last point.
+fn Calc.smoothed_value(c: Calc, steps: u64) -> f64 {
+    let .Some(s) = c.smoothing else { return 0.0 }
+    s.level + s.trend * steps.to_f64() + s.seasons[(s.y.len() + steps - 1) % s.period]
+}
+
+/// By how much what comes some steps after the last point differs from the forecast, as a standard deviation.
+fn Calc.smoothing_width(mut c: Calc, steps: u64) -> f64 fails { Stop } {
+    c.spend(steps / 8)?
+    let .Some(s) = c.smoothing else { return 0.0 }
+    // What the series has beyond the numbers of the model: the line, the seasons and the weights.
+    let known = if s.period == 1 { 4 } else { s.period + 4 }
+    let freedom = std.num.max(s.y.len(), known + 1) - known
+    let w = s.weights
+    let total = 1.0
+    let season: u64 = 0
+    for j in 1..steps {
+        let share = w.level + w.trend * j.to_f64()
+        season += 1
+        if season == s.period {
+            season = 0
+            if s.period > 1 { share += w.season }
+        }
+        total += share * share
+    }
+    std.f64.sqrt(s.squares / freedom.to_f64() * total)
+}
+
+/// FORECAST.ETS.STAT
+fn Calc.smoothing_measure(c: Calc, kind: f64, line: Timeline) -> f64 fails { Stop } {
+    let .Some(s) = c.smoothing else { fail .Error(.Num) }
+    let n = s.y.len().to_f64()
+    let off = 0.0
+    let parts = 0.0
+    let moves = 0.0
+    for t in 0..s.y.len() {
+        let error = (s.y[t] - s.said[t]).abs()
+        off += error
+        let size = s.y[t].abs() + s.said[t].abs()
+        if size > 0.0 { parts += error / (size / 2.0) }
+        if t > 0 { moves += (s.y[t] - s.y[t - 1]).abs() }
+    }
+    if kind == 1.0 { return s.weights.level }
+    if kind == 2.0 { return s.weights.trend }
+    if kind == 3.0 { return if s.period == 1 { 0.0 } else { s.weights.season } }
+    if kind == 4.0 {
+        if moves == 0.0 { fail .Error(.Div0) }
+        return off / n / (moves / (n - 1.0))
+    }
+    if kind == 5.0 { return parts / n }
+    if kind == 6.0 { return off / n }
+    if kind == 7.0 { return std.f64.sqrt(s.squares / n) }
+    if kind == 8.0 { return line.shown_step }
+    fail .Error(.Num)
+}

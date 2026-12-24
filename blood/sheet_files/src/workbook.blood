@@ -52,6 +52,9 @@ pub struct XlsxFile {
     /// How many cells are read, less only in tests.
     priv most_cells: u64 = MAX_CELLS
     priv sizes: BlockSizes = BlockSizes {}
+    priv lost: LostText = .Empty
+    /// By the part of a sheet, as it was when it was read last.
+    priv faults: std.BTreeMap<str, CellFaults> = std.BTreeMap.new()
     /// The local time as a serial number of the workbook, for filters such as "this month" that decide what slicers show. Set it
     /// before [[XlsxFile.read]] when that matters.
     pub now: f64 = 0.0
@@ -99,6 +102,16 @@ pub fn workbook_part(p: office_files.Package) -> str fails { Error } {
         break
     }
     "xl/workbook.xml"
+}
+
+/// What the author of a workbook says about changing the file and its list of sheets.
+pub struct Locks { pub file: sheet_model.WriteLock, pub sheets: sheet_model.WorkbookLock }
+
+/// Reads the locks of the whole workbook, and nothing else.
+pub fn read_locks(p: office_files.Package) -> Locks fails { Error } {
+    let main = workbook_part(p)?
+    let x = p.read_xml(main) catch { office_files.Error { message } => fail error(message) }
+    Locks { file: sheet_parts.read_write_lock(x, x.root()), sheets: sheet_parts.read_lock(x, x.root()) }
 }
 
 fn find_link(links: [office_files.Relation], kind: str) -> Option<str> {
@@ -273,7 +286,7 @@ fn XlsxFile.read_sheets(
                 Error { message } => fail error(if message == office_files.STOPPED { message } else { "Sheet \"${f.sheets[index].name}\": $message" })
             }
         } else {
-            f.read_parts(mut reading.sheet)?
+            f.read_parts(false, mut reading.sheet)?
             if reading.sheet.drawings.is_empty() { reading.notes.push("Sheet \"${reading.sheet.name}\" is not a grid of cells.") }
         }
         book.sheets.push(std.mem.replace(mut reading.sheet, sheet_model.Sheet.named("")))
@@ -327,6 +340,10 @@ fn XlsxFile.read_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { 
         let count = std.num.clamp(x.whole(own, "iterateCount") ?? 100, 1, 32_767).to_u32()
         book.iteration = .Some(sheet_model.Iteration { count, change: if change >= 0.0 { change } else { 0.001 } })
     }
+    if x.child(root, "calcPr") is .Some(own) {
+        book.is_manual = (x.attr(own, "calcMode") ?? "") == "manual"
+        book.as_displayed = !is_on(x, own, "fullPrecision", true)
+    }
     if x.child(root, "definedNames") is .Some(names) {
         let list = x.all(names, "definedName")
         for i in 0..std.num.min(list.len(), MAX_LIST) {
@@ -342,6 +359,7 @@ fn XlsxFile.read_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { 
         }
     }
     book.lock = sheet_parts.read_lock(x, root)
+    book.write_lock = sheet_parts.read_write_lock(x, root)
     book.properties = read_properties(f.package)?
     book.theme = f.styles.palette.theme.clone()
     if f.styles_tree is .Some(tree) {
@@ -407,9 +425,10 @@ fn XlsxFile.read_grid(
     read_settings(f.texts[place].frame, f.styles.palette, mut reading.sheet)
     note_looks(f.texts[place].frame, f.look_count, mut f.strays.looks)
     for column in reading.sheet.columns { if column.style is .Some(own) && own.to_u64() >= f.format_count { f.strays.styles.add(own.to_u64()) } }
-    read_rules(f.texts[place].frame, f.styles.palette, reading.changes, mut reading.sheet)
+    read_rules(f.texts[place].frame, f.styles, reading.changes, mut reading.sheet)
+    read_checks(f.texts[place].frame, mut reading.sheet)
     f.read_filter(place, mut reading.sheet)
-    f.read_parts(mut reading.sheet)?
+    f.read_parts(false, mut reading.sheet)?
     let size = text.len()
     if !rows.is_tag { read_rows(mut f, GridText { sheet: index, text, rows, place, is_new }, mut reading)? }
     if is_new { f.texts[place].start() }
@@ -454,7 +473,8 @@ fn XlsxFile.read_rows(mut f: XlsxFile, grid: GridText, mut reading: Reading) fai
         f.is_cut = true
         reading.sheet.truncated = true
     }
-    if r.has_too_many_formulas() { reading.notes.push("Sheet \"${reading.sheet.name}\" $TOO_MANY_FORMULAS") }
+    f.faults.insert(f.sheets[grid.sheet].part.clone(), CellFaults { has_too_many_formulas: r.has_too_many_formulas(), lost_texts: r.lost_texts })
+    f.push_faults(grid.sheet, mut reading.notes)
     reading.left = r.left
     reading.known = std.mem.take(mut r.known)
     reading.copied_runs = r.copied_runs
@@ -465,6 +485,7 @@ fn XlsxFile.new_reader(f: XlsxFile, mut reading: Reading) -> CellReader {
     reading.count += 1
     let r = CellReader.new(reading.left)
     r.sizes = f.sizes
+    r.lost = f.lost
     r.known = std.mem.take(mut reading.known)
     r.reading = reading.count
     r.copied_runs = reading.copied_runs
@@ -491,7 +512,8 @@ fn XlsxFile.read_links(f: XlsxFile, place: u64, mut sheet: sheet_model.Sheet) fa
 }
 
 /// Reads tables, drawings and comments, which have parts of their own.
-fn XlsxFile.read_parts(mut f: XlsxFile, mut sheet: sheet_model.Sheet) fails { Error } {
+/// `is_again` for a sheet that is read after a change: then the tree of its drawings stays for the next one.
+fn XlsxFile.read_parts(mut f: XlsxFile, is_again: bool, mut sheet: sheet_model.Sheet) fails { Error } {
     // These add to the notes, so they are read after them.
     let boxes: Vec<str> = []
     let talks: Vec<str> = []
@@ -509,6 +531,12 @@ fn XlsxFile.read_parts(mut f: XlsxFile, mut sheet: sheet_model.Sheet) fails { Er
                 }
                 note_looks(x, f.look_count, mut f.strays.looks)
                 if table is .Some(own) { sheet.tables.push(own) }
+            }
+            "drawing" if is_again => {
+                let tree = f.package.open_xml(link.path) catch { office_files.Error { message } => fail error(message) }
+                let x: view office_files.Xml = f.package.trees[tree]
+                sheet_parts.read_drawing_tree(f.package, x, link.path, f.styles.palette, mut f.charts, mut sheet) catch { sheet_parts.Error { message } => fail error(message) }
+                read_buttons(x, x.root(), mut sheet)
             }
             "drawing" => {
                 sheet_parts.read_drawings_with(f.package, link.path, f.styles.palette, mut f.charts, mut sheet) catch { sheet_parts.Error { message } => fail error(message) }

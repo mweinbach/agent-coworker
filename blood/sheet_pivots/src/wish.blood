@@ -98,6 +98,8 @@ pub struct FieldWish {
     pub show: Option<Vec<Label>> = .None
     /// Exactly these items are hidden.
     pub hide: Option<Vec<Label>> = .None
+    /// For a filter: whether several items can be chosen in it. Without that it shows one item, or all.
+    pub several: Option<bool> = .None
     /// The items in the order they should have.
     pub order: Option<Vec<Label>> = .None
     pub collapsed: Option<Collapsed> = .None
@@ -143,7 +145,7 @@ pub struct Wish {
 }
 
 const WISH_KEYS: [str; 16] = ["rows", "columns", "filters", "values", "fields", "calculated", "layout", "total_row", "total_column", "subtotals", "repeat_labels", "blank_lines", "merge_labels", "style", "row_stripes", "column_stripes"]
-const FIELD_KEYS: [str; 17] = ["sort", "sort_by", "sort_in", "filter", "show", "hide", "order", "collapsed", "subtotals", "caption", "show_empty", "calculated", "group", "layout", "subtotals_at", "repeat_labels", "blank_lines"]
+const FIELD_KEYS: [str; 18] = ["sort", "sort_by", "sort_in", "filter", "show", "hide", "order", "collapsed", "subtotals", "caption", "show_empty", "calculated", "group", "layout", "subtotals_at", "repeat_labels", "blank_lines", "several"]
 const GROUP_KEYS: [str; 4] = ["by", "start", "end", "groups"]
 const FILTER_KEYS: [str; 8] = ["by", "is", "value", "and", "of", "count", "percent", "sum"]
 const VALUE_KEYS: [str; 7] = ["field", "function", "name", "show_as", "base_field", "base_item", "number_format"]
@@ -359,7 +361,7 @@ pub fn FieldWish.from_json(v: std.json.Value) -> FieldWish fails { Error } {
         sort: some_text(v, "sort")?, sort_by: text_or_null(v, "sort_by")?, show: some_labels(v, "show")?, hide: some_labels(v, "hide")?
         order: some_labels(v, "order")?, caption: text_or_null(v, "caption")?, show_empty: some_bool(v, "show_empty")?
         layout: some_text(v, "layout")?, subtotals_at: some_text(v, "subtotals_at")?, repeat_labels: some_bool(v, "repeat_labels")?
-        blank_lines: some_bool(v, "blank_lines")?
+        blank_lines: some_bool(v, "blank_lines")?, several: some_bool(v, "several")?
     }
     if given(v, "sort_in") is .Some(own) {
         let list: Vec<NamedLabel> = []

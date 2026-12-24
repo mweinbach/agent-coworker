@@ -210,6 +210,8 @@ pub struct PivotCache {
     pub fields: Vec<CacheField> = []
     /// Items that formulas work out, in the order in which that is done.
     pub calculated: Vec<CalculatedItem> = []
+    /// When the source was read last. It counts days from 1900 in every workbook.
+    pub refreshed: Option<f64> = .None
     /// Why layouts of this data cannot be worked out here, in plain words.
     pub obstacle: Option<str> = .None
 }

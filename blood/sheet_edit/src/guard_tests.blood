@@ -1,0 +1,203 @@
+/// What operations can do on protected sheets, and in a workbook whose list of sheets is protected.
+namespace sheet_edit
+
+/// "Budget" is protected and allows some things. Its cells B2:B4 are unlocked, E1:E3 is open for everyone, and E5 has a password.
+fn protected_budget(allow: str) -> Editor fails { Error } {
+    let e = budget()?
+    let _ = e.run_text("{\"op\":\"format\",\"range\":\"Budget!B2:B4\",\"locked\":false},{\"op\":\"allow_edits\",\"name\":\"Input\",\"range\":\"Budget!E1:E3\"}
+,{\"op\":\"allow_edits\",\"name\":\"Secret\",\"range\":\"Budget!E5\",\"password\":\"Zebra\"},{\"op\":\"protect_sheet\",\"sheet\":\"Budget\",\"allow\":[$allow]}")?
+    e
+}
+
+/// Whether an operation is refused because of the author, with nothing changed.
+fn Editor.is_refused(mut e: Editor, op: str) -> bool {
+    let before = e.lines()
+    let why = e.failure(op)
+    let known = error(why)
+    known.is_restricted() && why.ends_with("ask them first. Nothing was changed.") && e.lines() == before
+}
+
+test "a protected sheet lets only its open cells change" {
+    let e = protected_budget("")?
+    for op in [
+        r#"{"op":"set","range":"Budget!B2","value":7}"#, r#"{"op":"set","range":"Budget!B2:B4","values":[[1],[2],[3]]}"#
+        r#"{"op":"set","range":"Budget!E1","values":[["x"],["y"],["z"]]}"#, r#"{"op":"set","sheet":"Budget","cells":{"B3":1,"E2":2}}"#
+        r#"{"op":"clear","range":"Budget!B2:B4","what":"contents"}"#, r#"{"op":"copy","from":"Budget!A1","to":"Budget!E1:E3"}"#
+        r#"{"op":"move","from":"Budget!E1:E2","to":"E2"}"#, r#"{"op":"set","range":"Notes!A2","value":1}"#
+        r#"{"op":"replace","find":"Desk","replace":"Sofa","range":"Budget!E1:E3"}"#
+    ] { assert "$op ${e.failure(op)}" == "$op " }
+    e.check()?
+    for op in [
+        r#"{"op":"set","range":"Budget!A1","value":7}"#, r#"{"op":"set","range":"Budget!B2","values":[[1,2]]}"#, r#"{"op":"set","range":"Budget!B:B","value":null}"#
+        r#"{"op":"set","sheet":"Budget","cells":{"B3":1,"E5":2}}"#, r#"{"op":"clear","range":"Budget!B2:C4","what":"contents"}"#, r#"{"op":"clear","range":"Budget!B2:B4"}"#
+        r#"{"op":"clear","range":"Budget!B2:B4","what":"validation"}"#, r#"{"op":"clear","range":"Budget!B2:B4","what":"formats"}"#
+        r#"{"op":"copy","from":"Notes!A1:B2","to":"Budget!E3"}"#, r#"{"op":"copy","from":"Notes!A1","to":"Budget!A1","what":"formats"}"#
+        r#"{"op":"move","from":"Budget!A1","to":"Notes!C1"}"#, r#"{"op":"move","from":"Notes!A1","to":"Budget!A9"}"#
+        r#"{"op":"replace","find":"Desk","replace":"Sofa"}"#, r#"{"op":"merge","range":"Budget!E1:E2"}"#, r#"{"op":"format","range":"Budget!B2","bold":true}"#
+        r#"{"op":"sort","range":"Budget!B2:B4","by":[{"column":"B"}]}"#, r#"{"op":"insert_rows","sheet":"Budget","at":3}"#, r#"{"op":"delete_columns","sheet":"Budget","at":"B"}"#
+        r#"{"op":"insert_cells","range":"Budget!E1"}"#, r#"{"op":"columns","columns":"Budget!B","width":3}"#, r#"{"op":"rows","sheet":"Budget","rows":"2","hidden":true}"#
+        r#"{"op":"outline","rows":"Budget!2:3","by":1}"#, r#"{"op":"auto_filter","range":"Budget!A1:D5"}"#, r#"{"op":"add_table","range":"Budget!A1:D5"}"#
+        r#"{"op":"conditional_format","range":"Budget!B2","rule":{"type":"blanks"},"format":{"bold":true}}"#, r#"{"op":"validation","range":"Budget!B2","type":"list","list":["a"]}"#
+        r#"{"op":"link","range":"Budget!B2","address":"https://example.com"}"#, r#"{"op":"note","range":"Budget!B2","text":"x"}"#, r#"{"op":"allow_edits","name":"More","range":"Budget!A1"}"#
+        r#"{"op":"allow_edits","name":"Input","sheet":"Budget"}"#, r#"{"op":"add_chart","sheet":"Budget","type":"column","range":"A1:B4","at":"F2"}"#
+        r#"{"op":"add_shape","sheet":"Budget","type":"rectangle","at":"F2","width":50,"height":50}"#
+        r#"{"op":"create_pivot","source":"Budget!A1:D4","at":"Budget!G1","rows":["Item"],"values":["Qty"]}"#
+    ] { assert "$op ${e.is_refused(op)} ${e.failure(op)}" == "$op true ${e.failure(op)}" }
+    // These are free, as in Excel.
+    for op in [
+        r#"{"op":"freeze","sheet":"Budget","rows":1}"#, r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape"}"#, r#"{"op":"sheet_view","sheet":"Budget","zoom":80}"#
+        r#"{"op":"define_name","name":"Rate","refers_to":"=Budget!$A$1"}"#, r#"{"op":"rename_sheet","sheet":"Budget","name":"Plan"}"#
+    ] { assert "$op ${e.failure(op)}" == "$op " }
+}
+
+test "a refusal says what the author allows" {
+    let e = protected_budget("\"sort\",\"format_columns\"")?
+    assert e.failure(r#"{"op":"set","range":"Budget!B4:C4","value":7}"#) == "Operation 1 (set): Budget!C4 is locked. The author only allows to change unlocked cells and the ranges that are open for everyone, and also format_columns, sort. Some ranges have their own password, which only Excel can ask for. The restrictions can be overridden, but only when the user says so: ask them first. Nothing was changed."
+    assert e.failure(r#"{"op":"insert_rows","sheet":"Budget","at":1}"#).starts_with("Operation 1 (insert_rows): The protected sheet \"Budget\" doesn't allow this. The author only")
+    assert !error(e.failure(r#"{"op":"set","range":"Budget!XX","value":7}"#)).is_restricted()
+}
+
+test "a protected sheet allows what its author ticked" {
+    for (allow, op) in [
+        ("format_cells", r#"{"op":"format","range":"Budget!A1:B2","bold":true}"#), ("format_cells", r#"{"op":"conditional_format","range":"Budget!A1","rule":{"type":"blanks"},"format":{"bold":true}}"#)
+        ("format_cells", r#"{"op":"clear","range":"Budget!A1","what":"formats"}"#), ("format_columns", r#"{"op":"columns","columns":"Budget!A:B","width":20}"#)
+        ("format_rows", r#"{"op":"rows","sheet":"Budget","rows":"2:3","height":20}"#), ("insert_rows", r#"{"op":"insert_rows","sheet":"Budget","at":3}"#)
+        ("insert_columns", r#"{"op":"insert_columns","sheet":"Budget","at":"B"}"#), ("sort", r#"{"op":"sort","range":"Budget!B2:B4","by":[{"column":"B"}]}"#)
+        ("insert_links", r#"{"op":"link","range":"Budget!B2","address":"https://example.com"}"#), ("objects", r#"{"op":"note","range":"Budget!A1","text":"x"}"#)
+        ("objects", r#"{"op":"add_chart","sheet":"Budget","type":"column","range":"A1:B4","at":"F2"}"#)
+        ("pivot_tables", r#"{"op":"create_pivot","source":"Budget!A1:D4","at":"Budget!G1","rows":["Item"],"values":["Qty"]}"#)
+    ] {
+        let e = protected_budget("\"$allow\"")?
+        assert "$op ${e.failure(op)}" == "$op "
+        e.check()?
+        let closed = protected_budget("\"scenarios\"")?
+        assert "$op ${closed.is_refused(op)}" == "$op true"
+    }
+    // Rows can only go when all of their cells are open, and cells with a lock can't be sorted.
+    let e = protected_budget("\"delete_rows\",\"delete_columns\",\"sort\",\"format_cells\"")?
+    for op in [
+        r#"{"op":"delete_rows","sheet":"Budget","at":3}"#, r#"{"op":"delete_columns","sheet":"Budget","at":"B"}"#, r#"{"op":"sort","range":"Budget!A2:C4","by":[{"column":"A"}]}"#
+        // Formatting can't open cells.
+        r#"{"op":"format","range":"Budget!A1","locked":false}"#, r#"{"op":"copy","from":"Budget!B2","to":"Budget!A1","what":"formats"}"#
+    ] { assert "$op ${e.is_refused(op)}" == "$op true" }
+    let open = budget()?
+    let _ = open.run_text(r#"{"op":"format","range":"Budget!3:3","locked":false},{"op":"protect_sheet","sheet":"Budget","allow":["delete_rows"]}"#)?
+    assert open.is_refused(r#"{"op":"delete_rows","sheet":"Budget","at":3,"count":2}"#)
+    assert open.failure(r#"{"op":"delete_rows","sheet":"Budget","at":3}"#) == ""
+}
+
+test "hidden formulas stay hidden" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"format","range":"Budget!D2","hide_formula":true},{"op":"protect_sheet","sheet":"Budget","allow":["format_cells"]}"#)?
+    for op in [
+        r#"{"op":"format","range":"Budget!D2:D3","hide_formula":false}"#, r#"{"op":"clear","range":"Budget!D2","what":"formats"}"#, r#"{"op":"copy","from":"Budget!D3","to":"Budget!D2","what":"formats"}"#
+    ] { assert "$op ${e.is_refused(op)}" == "$op true" }
+    assert e.failure(r#"{"op":"format","range":"Budget!D2","bold":true}"#) == ""
+}
+
+test "a filter of a protected sheet can be used and not taken away" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"auto_filter","range":"Budget!A1:D4"},{"op":"protect_sheet","sheet":"Budget","allow":["filter"]}"#)?
+    assert e.failure(r#"{"op":"auto_filter","sheet":"Budget","columns":[{"column":"A","values":["Desk"]}]}"#) == ""
+    e.check()?
+    assert e.is_refused(r#"{"op":"auto_filter","sheet":"Budget","remove":true}"#)
+    assert e.is_refused(r#"{"op":"auto_filter","range":"Budget!A1:B3"}"#)
+}
+
+test "a protected list of sheets stays as it is" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"protect_workbook"}"#)?
+    for op in [
+        r#"{"op":"add_sheet","name":"New"}"#, r#"{"op":"delete_sheet","sheet":"Notes"}"#, r#"{"op":"rename_sheet","sheet":"Notes","name":"Other"}"#, r#"{"op":"move_sheet","sheet":"Notes","position":1}"#
+        r#"{"op":"copy_sheet","sheet":"Notes"}"#, r#"{"op":"sheet_view","sheet":"Notes","hidden":true}"#, r#"{"op":"sheet_view","sheet":"Notes","very_hidden":true}"#
+        r#"{"op":"create_pivot","source":"Budget!A1:D4","sheet":"Pivot","rows":["Item"],"values":["Qty"]}"#
+    ] { assert "$op ${e.is_refused(op)}" == "$op true" }
+    assert e.failure(r#"{"op":"set","range":"Notes!A1","value":1},{"op":"sheet_view","sheet":"Notes","zoom":80}"#) == ""
+    assert e.failure(r#"{"op":"unprotect_workbook"},{"op":"add_sheet","name":"New"}"#) == ""
+}
+
+test "restrictions are off once the user says so, and stay in the file" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"protect_sheet","sheet":"Budget","password":"Zebra"},{"op":"protect_workbook","password":"Zebra"}"#)?
+    assert e.is_refused(r#"{"op":"set","range":"Budget!A1","value":7}"#)
+    assert e.failure(r#"{"op":"unprotect_sheet","sheet":"Budget"}"#).contains("The restrictions can be overridden without it, but only when the user says so: ask them first.")
+    e.set_restraint(.Override)
+    let _ = e.does(r#"{"op":"set","range":"Budget!A1","value":7},{"op":"delete_sheet","sheet":"Notes"}"#)?
+    assert e.book.sheets[0].protection.is_some() && e.book.lock.structure && e.is_restricted()
+    let _ = e.does(r#"{"op":"unprotect_sheet","sheet":"Budget"},{"op":"unprotect_workbook"}"#)?
+    assert !e.is_restricted()
+}
+
+test "a sheet is open for the call that protects it, and once its password is given" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"protect_sheet","sheet":"Budget","password":"Zebra"},{"op":"set","range":"Budget!A1","value":7},{"op":"allow_edits","name":"In","range":"Budget!B2"}"#)?
+    assert e.is_refused(r#"{"op":"set","range":"Budget!A1","value":8}"#)
+    let _ = e.does(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"Zebra"},{"op":"set","range":"Budget!A1","value":8},{"op":"protect_sheet","sheet":"Budget"}"#)?
+    // A copy is as protected as the sheet.
+    assert e.is_refused(r#"{"op":"copy_sheet","sheet":"Budget","name":"Twin"},{"op":"set","range":"Twin!A1","value":9}"#)
+}
+
+test "merged cells are open when their first cell is" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"merge","range":"Budget!F1:G2"},{"op":"format","range":"Budget!F1","locked":false},{"op":"protect_sheet","sheet":"Budget"}"#)?
+    assert e.failure(r#"{"op":"clear","range":"Budget!F1:G2","what":"contents"}"#) == ""
+    assert e.is_refused(r#"{"op":"set","range":"Budget!F1:G3","value":null}"#)
+}
+
+/// A formula without its names and references, which follow cells that move elsewhere.
+fn skeleton(formula: str) -> str {
+    let out = "="
+    for i in 0..formula.len() { if formula.is_char_boundary(i) && is_one_of(formula[i..formula.floor_char_boundary(i + 1)], ["(", ")", "+", "-", "*", "/", "&", ">", "<", "\""]) { out.push(formula[i..i + 1]) } }
+    out
+}
+
+/// What nobody may change on a protected sheet: its locked cells and all that is around them.
+fn Editor.locked_part(e: Editor, sheet: u64) -> str {
+    let own: view sheet_model.Sheet = e.book.sheets[sheet]
+    let out: Vec<str> = []
+    for block in own.rows.blocks() {
+        for at in 0..block.len() {
+            let row = block.number(at)
+            for cell in block.row(at).cells {
+                if is_open_area(e.book, sheet, sheet_model.Area.cell(row, cell.column())) { continue }
+                let content = match own.rows.formula(cell) { .Some(text) => skeleton("$text"), .None => "${own.rows.value_at(row, cell.column())}" }
+                if content == "${sheet_model.Value.Empty}" && cell.style == 0 { continue }
+                out.push("${sheet_model.Area.cell(row, cell.column())} ${cell.style} $content")
+            }
+        }
+    }
+    out.push("${own.merges} ${own.columns} ${own.auto_filter} ${own.links.len()} ${own.comments.len()} ${own.conditional.len()} ${own.validations.len()} ${own.drawings.len()} ${own.pivots.len()}")
+    for table in own.tables { out.push("${table.name} ${table.area}") }
+    for range in own.edit_ranges { out.push("${range.name} ${range.areas}") }
+    std.text.join(out, "\n")
+}
+
+fn guarded_sessions(first: u64) -> str fails { Error } {
+    for seed in first..first + 30 {
+        let e = blank(2)?
+        let r = Random { state: seed * 0x9e37_79b9 + 1 }
+        let _ = e.run_text(r#"{"op":"set","range":"Page1!A1","values":[["Name","Count","Sum"],["a",1,"=B2*2"],["b",2,"=B3*2"],["c",3,"=B4*2"]]},{"op":"merge","range":"Page1!E1:F2"}"#)?
+        e.set_restraint(.Checked)
+        for _ in 0..8 { let _ = e.failure(e.random_op(mut r)) }
+        e.set_restraint(.Respect)
+        // The first sheet has always cells.
+        let name = "${e.file.sheets[0].name}"
+        if !e.file.sheets[0].has_grid || e.book.sheets[0].protection.is_some() || e.book.lock.structure { continue }
+        let quoted = sheet_formulas.quote_sheet(name).replace("\\", "\\\\").replace("\"", "\\\"")
+        let start = "{\"op\":\"format\",\"range\":\"$quoted!B2:C6\",\"locked\":false},{\"op\":\"protect_sheet\",\"sheet\":\"$name\",\"password\":\"Zebra\"},{\"op\":\"protect_workbook\",\"password\":\"Zebra\"}"
+        if !e.failure(start).is_empty() { continue }
+        let before = e.locked_part(0)
+        for _ in 0..25 {
+            let op = e.random_op(mut r)
+            let why = e.failure(op)
+            let d = office_fixtures.difference(e.locked_part(0), before)
+            if d != "" { return "seed $seed: $d\n$op\n$why" }
+            if e.file.sheets[0].name != name || !e.is_restricted() { return "seed $seed: the lock is gone\n$op" }
+        }
+    }
+    ""
+}
+
+test "random operations never change what is locked 1" { assert guarded_sessions(1)? == "" }
+
+test "random operations never change what is locked 2" { assert guarded_sessions(501)? == "" }

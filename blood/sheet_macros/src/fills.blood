@@ -99,7 +99,7 @@ fn pattern_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
             let .Some(text) = old else { return true }
             let .Some(own) = drawing.Color.from_hex(text) else { return true }
             if amount == 0.0 { return true }
-            hex_text(tint(own, amount))
+            hex_text(m.app.book.shaded(own, amount))
         }
         _ => { return false }
     }
@@ -207,7 +207,8 @@ fn stop_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
     match name {
         "color" => color_number(open.stops[at].color)
         "position" => .Double(open.stops[at].at)
-        "tintandshade" => .Double(0.0)
+        "themecolor" => theme_index(m, color_number(open.stops[at].color))?
+        "tintandshade" => theme_amount(m, color_number(open.stops[at].color))?
         "delete" => {
             let _ = open.stops.remove(at) catch { NotFound { .. } => fail no_stop() }
             keep_fill(mut m, ask, range, move open)?
@@ -224,7 +225,7 @@ fn stop_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
     match name {
         "color" => open.stops[at].color = color_of(m.heap, value)?
         "themecolor" => open.stops[at].color = drawing.Color.from_hex(theme_color(mut m, ask, value)?) ?? BLACK
-        "tintandshade" => open.stops[at].color = tint(open.stops[at].color, vba.to_double(m.heap, value)?)
+        "tintandshade" => open.stops[at].color = m.app.book.shaded(open.stops[at].color, vba.to_double(m.heap, value)?)
         "position" => open.stops[at].at = std.f64.clamp(vba.to_double(m.heap, value)?, 0.0, 1.0)
         _ => { fail no_member() }
     }

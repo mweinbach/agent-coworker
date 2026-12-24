@@ -1,0 +1,288 @@
+/// Reads conditional formats. What Excel 2010 added stands among the extensions of a sheet: rules of their own, and second halves of
+/// data bars, which the usual rules name by a number.
+namespace sheet_files
+
+/// Rules of all conditional formats of a sheet, and the areas that they have together.
+const MAX_RULES: u64 = 100_000
+const MAX_RULE_AREAS: u64 = 1_000_000
+const MAX_RULES_TOGETHER: u64 = 1000
+
+/// A rule in the tree of a sheet.
+@derive(Copy)
+pub struct RuleItem {
+    /// Its `cfRule`.
+    pub rule: office_files.NodeId
+    /// The element with its areas, which can have more rules.
+    pub block: office_files.NodeId
+    /// Whether it stands among the extensions.
+    pub is_newer: bool = false
+    /// The second half of a data bar.
+    pub half: Option<office_files.NodeId> = .None
+    pub priority: i64 = 0
+}
+
+/// What the rules of one sheet may still take. The areas of a block count for each of its rules.
+@derive(Copy)
+struct RuleLimit { rules: u64 = MAX_RULES, areas: u64 = MAX_RULE_AREAS }
+
+fn RuleLimit.take(mut l: RuleLimit, areas: u64) -> bool {
+    if l.rules == 0 || l.areas < areas { return false }
+    l.rules -= 1
+    l.areas -= areas
+    true
+}
+
+/// The rules of a sheet in the order in which they count, which is also the one of `Sheet.conditional`.
+pub fn rule_order(x: office_files.Xml) -> Vec<RuleItem> {
+    let root = x.root()
+    let left = RuleLimit {}
+    let found: Vec<RuleItem> = []
+    let newer = newer_blocks(x)
+    let halves: std.BTreeMap<str, office_files.NodeId> = std.BTreeMap.new()
+    for block in newer {
+        for rule in x.elements(block) { if x.local(rule) == "cfRule" { if x.attr(rule, "id") is .Some(id) { halves.insert(id, rule) } } }
+    }
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    let blocks = x.all(root, "conditionalFormatting")
+    for i in 0..std.num.min(blocks.len(), MAX_LIST) {
+        let areas = sheet_parts.read_areas(x.attr(blocks[i], "sqref") ?? "").len()
+        let rules = x.all(blocks[i], "cfRule")
+        for k in 0..std.num.min(rules.len(), MAX_RULES_TOGETHER) {
+            if !left.take(areas) { break }
+            let half: Option<office_files.NodeId> = .None
+            if half_id(x, rules[k]) is .Some(id) { half = halves.get_cloned(id) }
+            if half is .Some(own) { let _ = used.insert(own.index()) }
+            found.push(RuleItem { rule: rules[k], block: blocks[i], half, priority: priority_of(x, rules[k]) ?? 0 })
+        }
+    }
+    for block in newer {
+        let areas = sheet_parts.read_areas(newer_areas(x, block)).len()
+        for rule in x.elements(block) {
+            // The second half of a bar says nothing about itself.
+            if x.local(rule) != "cfRule" || used.contains(rule.index()) { continue }
+            let priority = priority_of(x, rule)
+            if priority.is_none() && x.attr_is(rule, "type", "dataBar") { continue }
+            if !left.take(areas) { break }
+            found.push(RuleItem { rule, block, is_newer: true, priority: priority ?? std.i64.MAX })
+        }
+    }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..found.len() { order.push((found[i].priority, i)) }
+    order.sort()
+    let out: Vec<RuleItem> = []
+    for (_, i) in order { out.push(found[i]) }
+    out
+}
+
+fn priority_of(x: office_files.Xml, rule: office_files.NodeId) -> Option<i64> {
+    .Some(std.f64.clamp(x.number(rule, "priority")?, -1e18, 1e18).to_i64())
+}
+
+/// The number of the second half of a data bar.
+fn half_id(x: office_files.Xml, rule: office_files.NodeId) -> Option<str> {
+    let extensions = x.child(rule, "extLst")?
+    for ext in x.elements(extensions) { for own in x.elements(ext) { if x.local(own) == "id" { return .Some(x.text(own)) } } }
+    .None
+}
+
+/// The blocks of rules among the extensions.
+fn newer_blocks(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let .Some(top) = x.child(x.root(), "extLst") else { return out }
+    let at = x.next_inside(top, top)
+    while at is .Some(e) {
+        if out.len() == MAX_LIST { break }
+        if x.is_element(e) && x.local(e) == "conditionalFormatting" { out.push(e) }
+        at = x.next_inside(top, e)
+    }
+    out
+}
+
+fn newer_areas(x: office_files.Xml, block: office_files.NodeId) -> str {
+    for e in x.elements(block) { if x.local(e) == "sqref" { return x.text(e) } }
+    ""
+}
+
+fn child_named(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    for e in x.elements(id) { if x.local(e) == name { return .Some(e) } }
+    .None
+}
+
+fn children_named(x: office_files.Xml, id: office_files.NodeId, name: str, most: u64) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for e in x.elements(id) { if x.local(e) == name && out.len() < most { out.push(e) } }
+    out
+}
+
+/// Reads the conditional formats. `changes` are the looks that the usual rules name.
+fn read_rules(x: office_files.Xml, styles: sheet_parts.StyleSheet, changes: [sheet_model.StyleChange], mut sheet: sheet_model.Sheet) {
+    for item in rule_order(x) {
+        let own = read_rule(x, item, styles)
+        if !item.is_newer && x.whole(item.rule, "dxfId") is .Some(look) && look < changes.len { own.change = changes[look].clone() }
+        sheet.conditional.push(own)
+    }
+}
+
+/// Reads a rule. One that names its look by a number doesn't have it yet.
+pub fn read_rule(x: office_files.Xml, item: RuleItem, styles: sheet_parts.StyleSheet) -> sheet_model.CondRule {
+    let rule = item.rule
+    let palette: view sheet_parts.Palette = styles.palette
+    let own = sheet_model.CondRule { kind: read_condition(x, rule, palette), priority: item.priority, stop: is_on(x, rule, "stopIfTrue", false) }
+    if item.is_newer {
+        own.areas = sheet_parts.read_areas(newer_areas(x, item.block))
+        if child_named(x, rule, "dxf") is .Some(look) { own.change = styles.read_change(x, look) }
+    } else {
+        own.areas = sheet_parts.read_areas(x.attr(item.block, "sqref") ?? "")
+    }
+    if x.attr_is(rule, "type", "timePeriod") { own.period = x.attr(rule, "timePeriod") ?? "" }
+    match own.kind {
+        .DataBar { .. } => read_bar_look(x, item, palette, mut own)
+        .IconSet { .. } => read_icons(x, rule, mut own)
+        _ => {}
+    }
+    own
+}
+
+/// What a bar says beyond its color, which is in its second half.
+fn read_bar_look(x: office_files.Xml, item: RuleItem, palette: sheet_parts.Palette, mut out: sheet_model.CondRule) {
+    let .Some(bar) = child_named(x, item.half ?? item.rule, "dataBar") else { return }
+    let usual = sheet_model.BarLook {}
+    let look = sheet_model.BarLook {
+        shortest: count_at_most(x, bar, "minLength", usual.shortest, 100), longest: count_at_most(x, bar, "maxLength", usual.longest, 100)
+    }
+    if item.half.is_none() && !item.is_newer {
+        // A bar without a second half says only how long it is.
+        if look != usual { out.bar = .Some(look) }
+        return
+    }
+    let color: Vec<Option<drawing.Color>> = []
+    for name in ["borderColor", "negativeFillColor", "negativeBorderColor", "axisColor", "fillColor"] {
+        color.push(if child_named(x, bar, name) is .Some(e) { palette.color(x, e) } else { .None })
+    }
+    look.has_gradient = is_on(x, bar, "gradient", true)
+    let has_border = is_on(x, bar, "border", false)
+    if has_border { look.border = .Some(color[0] ?? drawing.BLACK) }
+    if !is_on(x, bar, "negativeBarColorSameAsPositive", false) { look.negative = .Some(color[1] ?? NEGATIVE_BAR) }
+    if has_border && !is_on(x, bar, "negativeBarBorderColorSameAsPositive", true) { look.negative_border = .Some(color[2] ?? NEGATIVE_BAR) }
+    look.axis = match x.attr(bar, "axisPosition") ?? "" { "middle" => .Middle, "none" => .None, _ => .Automatic }
+    look.axis_color = color[3]
+    look.direction = match x.attr(bar, "direction") ?? "" { "leftToRight" => .LeftToRight, "rightToLeft" => .RightToLeft, _ => .Context }
+    let ends = children_named(x, bar, "cfvo", 2)
+    if ends.len() > 0 { look.is_low_automatic = x.attr_is(ends[0], "type", "autoMin") }
+    if ends.len() > 1 { look.is_high_automatic = x.attr_is(ends[1], "type", "autoMax") }
+    let kind = out.kind.clone()
+    if kind is .DataBar { low, high, color: usual_color, show_value } {
+        out.kind = .DataBar {
+            low: if ends.len() > 0 { read_value_object(x, ends[0]) } else { low.clone() }
+            high: if ends.len() > 1 { read_value_object(x, ends[1]) } else { high.clone() }
+            color: color[4] ?? usual_color, show_value: is_on(x, bar, "showValue", show_value)
+        }
+    }
+    out.bar = .Some(look)
+}
+
+/// Icons that are chosen one by one, and limits that a value has to be more than.
+fn read_icons(x: office_files.Xml, rule: office_files.NodeId, mut out: sheet_model.CondRule) {
+    let .Some(icons) = child_named(x, rule, "iconSet") else { return }
+    for e in children_named(x, icons, "cfvo", MAX_STOPS) { out.above.push(!is_on(x, e, "gte", true)) }
+    if !out.above.contains(true) { out.above.clear() }
+    for e in children_named(x, icons, "cfIcon", MAX_STOPS) {
+        out.icons.push(sheet_model.RuleIcon { set: x.attr(e, "iconSet") ?? "NoIcons", place: count_at_most(x, e, "iconId", 0, 4) })
+    }
+}
+
+const NEGATIVE_BAR: drawing.Color = drawing.Color { r: 255, g: 0, b: 0 }
+/// Colors or icons of one rule.
+const MAX_STOPS: u64 = 5
+
+fn read_condition(x: office_files.Xml, rule: office_files.NodeId, palette: sheet_parts.Palette) -> sheet_model.CondKind {
+    let formulas: Vec<str> = []
+    // The format has at most three.
+    for e in children_named(x, rule, "formula", 3) { formulas.push(sheet_formulas.from_file(x.text(e))) }
+    for e in children_named(x, rule, "f", 3) { formulas.push(sheet_formulas.from_file(x.text(e))) }
+    let kind = x.attr(rule, "type") ?? ""
+    let text = x.attr(rule, "text") ?? ""
+    match kind {
+        "cellIs" => .CellIs { operator: x.attr(rule, "operator") ?? "", formulas }
+        "expression" => .Expression(if formulas.is_empty() { "" } else { formulas[0].clone() })
+        "colorScale" => {
+            let scale = child_named(x, rule, "colorScale")
+            let limits = read_limits(x, scale, 3)
+            let colors: Vec<office_files.NodeId> = []
+            if scale is .Some(own) { colors = children_named(x, own, "color", 3) }
+            let stops: Vec<sheet_model.ColorPoint> = []
+            for i in 0..std.num.min(limits.len(), colors.len()) {
+                stops.push(sheet_model.ColorPoint { at: limits[i].clone(), color: palette.color(x, colors[i]) ?? drawing.BLACK })
+            }
+            .ColorScale(stops)
+        }
+        "dataBar" => {
+            let bar = child_named(x, rule, "dataBar")
+            let limits = read_limits(x, bar, 2)
+            let color: Option<drawing.Color> = .None
+            if bar is .Some(own) { if child_named(x, own, "color") is .Some(e) { color = palette.color(x, e) } }
+            .DataBar {
+                low: if limits.len() > 0 { limits[0].clone() } else { .Min }
+                high: if limits.len() > 1 { limits[1].clone() } else { .Max }
+                color: color ?? USUAL_BAR
+                show_value: is_on_in(x, bar, "showValue", true)
+            }
+        }
+        "iconSet" => {
+            let icons = child_named(x, rule, "iconSet")
+            let name: Option<str> = .None
+            if icons is .Some(own) { name = x.attr(own, "iconSet") }
+            .IconSet {
+                name: name ?? "3TrafficLights1"
+                thresholds: read_limits(x, icons, 5)
+                reverse: is_on_in(x, icons, "reverse", false)
+                show_value: is_on_in(x, icons, "showValue", true)
+            }
+        }
+        "top10" => .Top {
+            rank: count_at_most(x, rule, "rank", 10, 1000), percent: is_on(x, rule, "percent", false), bottom: is_on(x, rule, "bottom", false)
+        }
+        "aboveAverage" => .AboveAverage {
+            above: is_on(x, rule, "aboveAverage", true)
+            or_equal: is_on(x, rule, "equalAverage", false)
+            deviations: count_at_most(x, rule, "stdDev", 0, 3)
+        }
+        "duplicateValues" => .Duplicates { unique: false }
+        "uniqueValues" => .Duplicates { unique: true }
+        "containsText" => .Text { operator: "contains", text }
+        "notContainsText" => .Text { operator: "notContains", text }
+        "beginsWith" | "endsWith" => .Text { operator: kind, text }
+        "containsBlanks" => .Blanks(true)
+        "notContainsBlanks" => .Blanks(false)
+        "containsErrors" => .Errors(true)
+        "notContainsErrors" => .Errors(false)
+        // Files store the matching formula next to rules such as "last week".
+        _ => if formulas.is_empty() { .Other(kind) } else { .Expression(formulas[0].clone()) }
+    }
+}
+
+const USUAL_BAR: drawing.Color = drawing.Color { r: 0x63, g: 0x8E, b: 0xC6 }
+
+/// Where a color, a bar or an icon starts. Among the extensions the value is an element.
+fn read_value_object(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.CondValue {
+    let value = x.attr(id, "val") ?? ""
+    if child_named(x, id, "f") is .Some(own) { value = x.text(own) }
+    let number = office_files.number_of(value)
+    let kind = x.attr(id, "type") ?? ""
+    if kind == "min" || kind == "autoMin" { return .Min }
+    if kind == "max" || kind == "autoMax" { return .Max }
+    if number is .Some(n) {
+        if kind == "percent" { return .Percent(n) }
+        if kind == "percentile" { return .Percentile(n) }
+        if kind == "num" { return .Number(n) }
+    }
+    .Formula(sheet_formulas.from_file(value))
+}
+
+/// The limits of a scale, a bar or a set of icons.
+fn read_limits(x: office_files.Xml, id: Option<office_files.NodeId>, most: u64) -> Vec<sheet_model.CondValue> {
+    let out: Vec<sheet_model.CondValue> = []
+    let .Some(own) = id else { return out }
+    for e in children_named(x, own, "cfvo", most) { out.push(read_value_object(x, e)) }
+    out
+}

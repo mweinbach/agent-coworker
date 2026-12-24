@@ -98,8 +98,11 @@ fn more_workbook_get(mut m: vba.Machine<Excel>, name: str, mut args: vba.Args) -
         "displaydrawingobjects" => .Some(.Long(-4104))
         "updatelinks" => .Some(.Long(1))
         "savelinkvalues" | "checkcompatibility" => .Some(.Bool(name == "savelinkvalues"))
-        "precisionasdisplayed" | "final" | "readonlyrecommended" | "autosaveon" | "forcefullcalculation" | "removepersonalinformation" | "createbackup"
-        | "vbasigned" | "writereserved" | "excel8compatibilitymode" | "isinplace" | "keepchangehistory" | "highlightchangesonscreen"
+        "precisionasdisplayed" => .Some(.Bool(m.app.book.editor.book.as_displayed))
+        "readonlyrecommended" => .Some(.Bool(m.app.book.editor.book.write_lock.is_reading_recommended))
+        "writereserved" => .Some(.Bool(m.app.book.editor.book.write_lock.password.is_some()))
+        "final" | "autosaveon" | "forcefullcalculation" | "removepersonalinformation" | "createbackup"
+        | "vbasigned" | "excel8compatibilitymode" | "isinplace" | "keepchangehistory" | "highlightchangesonscreen"
         | "inactivelistbordervisible" | "showpivotchartactivefields" | "showpivottablefieldlist" | "envelopevisible" => .Some(.Bool(false))
         "deletenumberformat" | "resetcolors" | "refreshcontrols" => {
             let _ = args.all()

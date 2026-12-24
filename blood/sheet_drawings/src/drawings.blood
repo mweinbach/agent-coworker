@@ -19,6 +19,7 @@ pub struct PlaceDrawing {
 pub struct DeleteDrawing { pub sheet: Option<str> = .None, pub name: str = "", pub nth: Option<u64> = .None }
 
 /// Which drawing of a sheet is meant. `nth` counts from 1 among those of the same name.
+@derive(Eq)
 struct Which { sheet: u32, name: str, nth: Option<u64> }
 
 /// Where a drawing is written: its part, the part's tree, and the entry in it.
@@ -28,16 +29,13 @@ struct Found { part: str, tree: u64, anchor: office_files.NodeId }
 fn find_drawing(mut f: sheet_files.XlsxFile, which: Which) -> Found fails { Error } {
     let shown: Vec<Found> = []
     let hidden: Vec<Found> = []
-    let names: Vec<str> = []
+    let trees: Vec<u64> = []
     for link in relations_of(f.package, f.sheets[which.sheet.to_u64()].part)? {
         if !link.is("drawing") || link.is_external { continue }
         let tree = opened(mut f.package, link.path)?
+        trees.push(tree)
         for anchor in f.package.trees[tree].elements(f.package.trees[tree].root()) {
-            let name = sheet_parts.name_of(f.package.trees[tree], anchor)
-            if name != which.name {
-                names.push(name)
-                continue
-            }
+            if !sheet_parts.is_named(f.package.trees[tree], anchor, which.name) { continue }
             let found = Found { part: link.path.clone(), tree, anchor }
             if sheet_parts.is_shown(f.package.trees[tree], anchor) { shown.push(found) } else { hidden.push(found) }
         }
@@ -49,6 +47,8 @@ fn find_drawing(mut f: sheet_files.XlsxFile, which: Which) -> Found fails { Erro
         return Found { part: own.part.clone(), tree: own.tree, anchor: own.anchor }
     }
     if count > 0 { fail error("The sheet has $count of the name \"${which.name}\".") }
+    let names: Vec<str> = []
+    for tree in trees { for anchor in f.package.trees[tree].elements(f.package.trees[tree].root()) { names.push(sheet_parts.name_of(f.package.trees[tree], anchor)) } }
     let list = if names.is_empty() { "It has none." } else { "It has ${std.text.join(names, ", ")}." }
     fail error("The sheet has no picture or chart \"${which.name}\". $list")
 }
@@ -336,7 +336,22 @@ fn cell_at<P: Places>(book: sheet_model.Workbook, places: P, sheet: u32, x: f64,
 }
 
 /// The part of the file that a chart is in.
-fn chart_part(mut f: sheet_files.XlsxFile, which: Which) -> str fails { Error } {
+fn chart_part(mut f: sheet_files.XlsxFile, which: Which, mut known: KnownChart) -> str fails { Error } {
+    if known.own is .Some(own) {
+        if own.which == which && sheet_parts.is_named(f.package.trees[own.tree], own.anchor, which.name) { return own.part.clone() }
+    }
+    find_chart_part(mut f, which, mut known)?
+}
+
+/// The chart that was changed last, with the place that a search through all drawings found.
+pub struct KnownChart { priv own: Option<ChartPlace> }
+
+pub fn KnownChart.none() -> KnownChart { KnownChart { own: .None } }
+
+struct ChartPlace { which: Which, tree: u64, anchor: office_files.NodeId, part: str }
+
+fn find_chart_part(mut f: sheet_files.XlsxFile, which: Which, mut known: KnownChart) -> str fails { Error } {
+    known.own = .None
     let name = which.name.clone()
     let found = find_drawing(mut f, which)?
     let id: Option<str> = .None
@@ -345,7 +360,10 @@ fn chart_part(mut f: sheet_files.XlsxFile, which: Which) -> str fails { Error } 
         if id.is_some() { break }
     }
     if id is .Some(own) {
-        for link in relations_of(f.package, found.part)? { if link.id == own && !link.is_external { return link.path.clone() } }
+        if linked_part(f.package, found.part, own)? is .Some(part) {
+            known.own = .Some(ChartPlace { which: which.clone(), tree: found.tree, anchor: found.anchor, part: part.clone() })
+            return part
+        }
     }
     fail error("\"$name\" is not a chart.")
 }
@@ -402,20 +420,20 @@ fn add_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: AddChar
     Done { sheet, words: "Added $name at ${name_of(book, sheet, sheet_model.Area.cell(row, col))}." }
 }
 
-fn change_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: ChangeChart) -> Done fails { Error } {
+fn change_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: ChangeChart, mut known: KnownChart) -> Done fails { Error } {
     if c.kind is .Some(name) { let _ = check_kind(name)? }
     let sheet = sheet_of(book, c.sheet)?
-    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth })?
+    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth }, mut known)?
     let tree = opened(mut f.package, part)?
     c.apply(mut f.package.trees[tree], book, sheet)?
     let _ = refresh_chart(mut f.package, part, book)?
     Done { sheet, words: "Changed \"${c.name}\" on sheet \"${book.sheets[sheet.to_u64()].name}\"." }
 }
 
-fn format_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, change: ChartChange) -> Done fails { Error } {
+fn format_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, change: ChartChange, mut known: KnownChart) -> Done fails { Error } {
     let c = change.clone()
     let sheet = sheet_of(book, c.sheet)?
-    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth })?
+    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth }, mut known)?
     let sources = c.sources(book, sheet)?
     let tree = opened(mut f.package, part)?
     c.apply(mut f.package.trees[tree], sources)?

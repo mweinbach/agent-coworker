@@ -38,6 +38,8 @@ const CONDITION_LINES: u32 = 167
 /// All icon sets, and one of them by its number in `a`.
 const ICON_SETS_OF_BOOK: u32 = 168
 const ICON_SET: u32 = 169
+/// The border of a data bar, or with 1 in `b` what its negative values look like.
+const BAR_PART: u32 = 170
 
 const RANGE_LINKS: u32 = 0x1_00a5
 const LINK: u32 = 0x1_00a6
@@ -149,10 +151,11 @@ fn get_feature(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.
         CONDITION_STOPS | CONDITION_STOP => condition_stop_get(mut m, ask, t, name, mut args)?
         ICON_SETS_OF_BOOK | ICON_SET => icon_set_get(mut m, ask, t, name, mut args)?
         CONDITION_COLOR => {
-            if name == "color" || name == "tintandshade" || name == "colorindex" { return condition_color_get(mut m, t, name)? }
+            if name == "color" || name == "tintandshade" || name == "colorindex" || name == "themecolor" { return condition_color_get(mut m, ask, t, name)? }
             if name != "formatcolor" && name != "barcolor" { fail no_member() }
             m.heap.new_thing(t)
         }
+        BAR_PART => bar_part_get(mut m, ask, t, name)?
         NOTES => notes_get(mut m, ask, t.id, .All, name, mut args)?
         TALKS => notes_get(mut m, ask, t.id, .Talks, name, mut args)?
         NOTE => note_get(mut m, ask, range_in(t), name, mut args)?
@@ -178,6 +181,7 @@ fn put_feature(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.
         CONDITION_STOP => condition_stop_put(mut m, ask, t, name, value)?
         CONDITION_FONT | CONDITION_FILL | CONDITION_LINES => condition_look_put(mut m, ask, t, name, value)?
         CONDITION_COLOR => condition_color_put(mut m, ask, t, name, value)?
+        BAR_PART => bar_part_put(mut m, ask, t, name, value)?
         NOTE => note_put(mut m, ask, range_in(t), name, value)?
         NOTE_BOX => note_box_put(mut m, ask, range_in(t), name, value)?
         NOTE_PART => note_part_put(mut m, ask, range_in(t), t.b, name, value)?
@@ -206,6 +210,7 @@ fn feature_type(t: vba.Thing) -> str {
         CONDITION_STOPS => if t.b == STOP_OF_ICONS { "IconCriteria" } else { "ColorScaleCriteria" }
         CONDITION_STOP => match t.b & 3 { STOP_OF_ICONS => "IconCriterion", STOP_OF_BAR => "ConditionValue", _ => "ColorScaleCriterion" }
         CONDITION_LINES => "Borders"
+        BAR_PART => if t.b == 0 { "DataBarBorder" } else { "NegativeBarFormat" }
         ICON_SETS_OF_BOOK => "IconSets"
         ICON_SET => "IconSet"
         NOTES => "Comments"

@@ -400,29 +400,57 @@ pub fn StyleSheet.add_filter_color(mut s: StyleSheet, mut x: office_files.Xml, c
 
 /// Adds the look of a conditional format, and gives its number.
 pub fn StyleSheet.add_change(mut s: StyleSheet, mut x: office_files.Xml, patch: StylePatch) -> u64 fails { Error } {
-    let made = new_item(prefix_in(x), "dxf")?
+    let made = s.new_look(mut x, .None, patch)?
+    s.add_look(mut x, made)?
+}
+
+/// Adds a look that [[StyleSheet.new_look]] made, or gives the number of the same one.
+pub fn StyleSheet.add_look(mut s: StyleSheet, mut x: office_files.Xml, look: office_files.Xml) -> u64 fails { Error } { s.looks.add(mut x, look)? }
+
+/// One of the looks as text.
+pub fn StyleSheet.look_text(mut s: StyleSheet, x: office_files.Xml, look: u64) -> Option<str> { .Some(x.outer(s.looks.at(x, look)?)) }
+
+const LOOK_ORDER: [str; 7] = ["font", "numFmt", "fill", "alignment", "border", "protection", "extLst"]
+
+/// The look of a conditional format in a tree of its own. What `patch` doesn't name stays as in the text of the old one.
+pub fn StyleSheet.new_look(mut s: StyleSheet, mut x: office_files.Xml, old: Option<str>, patch: StylePatch) -> office_files.Xml fails { Error } {
+    let made = if old is .Some(text) { item_from(text.clone())? } else { new_item(prefix_in(x), "dxf")? }
     let root = made.root()
-    let font = made.element_like(root, "font")
+    let font = made.child(root, "font") ?? made.element_like(root, "font")
     edit_font(mut made, font, patch)
     // Turning something off has to be said, or the cell's own setting stays.
     if patch.bold == .Some(false) { set_child(mut made, font, "b", "0") }
     if patch.italic == .Some(false) { set_child(mut made, font, "i", "0") }
     if patch.strike == .Some(false) { set_child(mut made, font, "strike", "0") }
     if patch.underline == .Some(false) { set_child(mut made, font, "u", "none") }
-    if made.has_children(font) { made.append(root, font) }
+    keep_filled(mut made, root, font)
     if patch.number_format is .Some(code) {
         let id = s.format_id(mut x, code)
-        let e = add_child(mut made, root, "numFmt")
+        made.remove_all(root, ["numFmt"])
+        let e = made.element_like(root, "numFmt")
         made.set_attr(e, "numFmtId", "$id")
         made.set_attr(e, "formatCode", code)
+        made.insert_ordered(root, e, LOOK_ORDER)
     }
+    if patch.fill != .Keep { made.remove_all(root, ["fill"]) }
     if patch.fill is .Set(color) {
-        let fill = add_child(mut made, root, "fill")
+        let fill = made.element_like(root, "fill")
         let pattern = add_child(mut made, fill, "patternFill")
         add_color(mut made, pattern, "bgColor", color)
+        made.insert_ordered(root, fill, LOOK_ORDER)
     }
-    let border = made.element_like(root, "border")
+    let border = made.child(root, "border") ?? made.element_like(root, "border")
     edit_border(mut made, border, patch)
-    if made.has_children(border) { made.append(root, border) }
-    s.looks.add(mut x, made)?
+    keep_filled(mut made, root, border)
+    made
+}
+
+/// Puts a part of a look into it, or takes it out when nothing is in it.
+fn keep_filled(mut x: office_files.Xml, root: office_files.NodeId, part: office_files.NodeId) {
+    let is_there = x.parent(part).is_some()
+    if x.has_children(part) {
+        if !is_there { x.insert_ordered(root, part, LOOK_ORDER) }
+    } else if is_there {
+        x.detach(part)
+    }
 }

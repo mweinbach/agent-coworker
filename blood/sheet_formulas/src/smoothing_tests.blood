@@ -1,0 +1,83 @@
+/// Forecasts, against the example workbook that Microsoft links from its documentation of these functions.
+namespace sheet_formulas
+
+/// Passengers of an airport from January 2009 on, by month.
+const PASSENGERS: [f64; 57] = [
+    2644539.0, 2359800.0, 2925918.0, 3024973.0, 3177100.0, 3419595.0, 3649702.0, 3650668.0, 3191526.0, 3249428.0, 2971484.0, 3074209.0
+    2785466.0, 2515361.0, 3105958.0, 3139059.0, 3380355.0, 3612886.0, 3765824.0, 3771842.0, 3356365.0, 3490100.0, 3163659.0, 3167124.0
+    2883810.0, 2610667.0, 3129205.0, 3200527.0, 3547804.0, 3766323.0, 3935589.0, 3917884.0, 3564970.0, 3602455.0, 3326859.0, 3441693.0
+    3211600.0, 2998119.0, 3472440.0, 3563007.0, 3820570.0, 4107195.0, 4284443.0, 4356216.0, 3819379.0, 3844987.0, 3478890.0, 3443039.0
+    3204637.0, 2966477.0, 3593364.0, 3604104.0, 3933016.0, 4146797.0, 4176486.0, 4347059.0, 3781168.0
+]
+
+/// What Excel forecasts for each third month from October 2013 on.
+const FORECASTS: [f64; 8] = [
+    3858196.3569040108, 3366457.3612811649, 3666432.117738775, 4367447.1020644996, 4031043.7823047969, 3539304.7866819515, 3839279.5431395615, 4540294.5274652867
+]
+
+fn passengers() -> sheet_model.Workbook {
+    let book = sheet_with([])
+    for i in 0..PASSENGERS.len() {
+        let day = sheet_model.serial_from_date(2009 + (i / 12).to_i64(), (i % 12).to_u32() + 1, 1, false)
+        book.sheets[0].rows.set_value(i.to_u32(), 0, .Number(day))
+        book.sheets[0].rows.set_value(i.to_u32(), 1, .Number(PASSENGERS[i]))
+    }
+    book
+}
+
+fn forecast_in(book: sheet_model.Workbook, row: u32, col: u32) -> f64 {
+    if book.sheets[0].rows.value_at(row, col) is .Number(n) { n } else { std.f64.NAN }
+}
+
+test "a forecast is close to that of Excel" {
+    let book = passengers()
+    for i in 0..FORECASTS.len() {
+        let row = i.to_u32()
+        book.sheets[0].rows.set_formula(row, 3, "FORECAST.ETS(DATE(2013,${10 + i * 3},1),B$$1:B$$57,A$$1:A$$57)")
+        book.sheets[0].rows.set_formula(row, 4, "FORECAST.ETS.CONFINT(DATE(2013,${10 + i * 3},1),B$$1:B$$57,A$$1:A$$57)")
+    }
+    let _ = book.sheets[0].rows.set_formula(0, 5, "FORECAST.ETS.SEASONALITY(B1:B57,A1:A57)")
+    let _ = book.sheets[0].rows.set_formula(1, 5, "FORECAST.ETS.STAT(B1:B57,A1:A57,8)")
+    let _ = book.sheets[0].rows.set_formula(2, 5, "FORECAST.ETS.STAT(B1:B57,A1:A57,1)")
+    let _ = book.sheets[0].rows.set_formula(3, 5, "FORECAST.ETS(DATE(2013,9,1),B1:B57,A1:A57)")
+    let outcome = all_of(mut book)
+    assert outcome.kept.is_empty()
+    let total = 0.0
+    let before = 0.0
+    for i in 0..FORECASTS.len() {
+        let off = forecast_in(book, i.to_u32(), 3) / FORECASTS[i] - 1.0
+        assert off.abs() < 0.021
+        total += off
+        let width = forecast_in(book, i.to_u32(), 4)
+        assert width > before && width < FORECASTS[i] / 5.0
+        before = width
+    }
+    assert (total / 8.0).abs() < 0.01
+    assert forecast_in(book, 0, 5) == 12.0
+    assert forecast_in(book, 1, 5) == 31.0
+    let weight = forecast_in(book, 2, 5)
+    assert weight >= 0.001 && weight <= 0.999
+    assert forecast_in(book, 3, 5) == 3781168.0
+}
+
+test "forecasts without noise go on exactly" {
+    check_all([
+        ("FORECAST.ETS(6,{1,2,3,4,5},{1,2,3,4,5})", "6"), ("FORECAST.ETS(7.5,{1;2;3;4;5},{1;2;3;4;5},0)", "7.5")
+        ("FORECAST.ETS({9,10,11,12,13},{1,5,2,8,3,7,4,10},{1,2,3,4,5,6,7,8},4)", "5,9,6,12,7")
+        ("FORECAST.ETS.SEASONALITY({1,5,2,8,3,7,4,10,5,9,6,12},{1,2,3,4,5,6,7,8,9,10,11,12})", "4"), ("FORECAST.ETS.SEASONALITY({1,2,3,4,5,6},{1,2,3,4,5,6})", "1")
+        // Out of order, with one value missing and one time twice.
+        ("FORECAST.ETS(7,{5,1,2,4,6},{5,1,2,4,6},0)", "7"), ("ROUND(FORECAST.ETS(5,{1,2,3,5,4},{1,2,3,4,4},0),4)", "5.5")
+        ("ROUND(FORECAST.ETS(5,{1,2,3,5,4},{1,2,3,4,4},0,1,7),4)", "10"), ("FORECAST.ETS.STAT({1,2,3,4},{1,2,3,4},7,0)", "0"), ("FORECAST.ETS.STAT({1,2,3,4},{1,2,3,4},8,0)", "1")
+        ("FORECAST.ETS.CONFINT(5,{1,2,3,4},{1,2,3,4},0.9,0)", "0")
+        ("FORECAST.ETS(DATE(2024,7,31),{1,2,3,4},DATE(2024,{2,3,4,5},{29,31,30,31}),0)", "6")
+    ])?
+}
+
+test "forecasts that Excel refuses" {
+    check_all([
+        ("FORECAST.ETS(6,{1,2,3},{1,2,3,4})", "#N/A"), ("FORECAST.ETS(6,{1,2,3},{1,2,3.5})", "#NUM!"), ("FORECAST.ETS(0,{1,2,3},{1,2,3},0)", "#NUM!"), ("FORECAST.ETS(6,{1,2,3},{1,1,1})", "#VALUE!")
+        ("FORECAST.ETS(6,{1,2,3},{1,2,3},8761)", "#NUM!"), ("FORECAST.ETS(6,{1,2,3},{1,2,3},1.5)", "#NUM!"), ("FORECAST.ETS(6,{1,2,3},{1,2,3},4)", "#VALUE!"), ("FORECAST.ETS(6,{1,2,3},{1,2,3},-1)", "#NUM!")
+        ("FORECAST.ETS(90,{1,2,3},{1,2,30},0)", "#NUM!"), ("FORECAST.ETS.CONFINT(5,{1,2,3},{1,2,3},1,0)", "#NUM!"), ("FORECAST.ETS.CONFINT(2,{1,2,3},{1,2,3},,0)", "#NUM!"), ("FORECAST.ETS.STAT({1,2,3},{1,2,3},9,0)", "#NUM!")
+        ("FORECAST.ETS(6,{1,\"a\",3},{1,2,3})", "#VALUE!")
+    ])?
+}

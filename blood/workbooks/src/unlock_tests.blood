@@ -69,9 +69,9 @@ test "web pages, XML and bare sheets named .xls open and can be changed" {
             assert kind(bytes, "Plan.xls")? == .Xls && is_old(bytes, "Plan.xls") && kind(bytes, "Plan.csv")? == .Csv
             let own = open(bytes.clone(), "Plan.xls", NOON, going())?
             assert own.needs_new_name() && own.book.sheets[0].rows.value_at(0, 1) == .Number(7.0)
-            let refused = try { check_in_place(bytes, "Plan.xls")? }
+            let refused = try { check_in_place(bytes, "Plan.xls", Permission {})? }
             assert refused.is_err()
-            let made = edit_file(bytes.clone(), "Plan.xls", "Plan.xlsx", ops, .None, NOON, going(), mut fonts)?
+            let made = edit_file(bytes.clone(), "Plan.xls", "Plan.xlsx", ops, .None, Permission {}, NOON, going(), mut fonts)?
             assert read(made.bytes, "Plan.xlsx", NOON, going())?.sheets[0].rows.value_at(0, 2) == .Number(42.0)
         }
     }

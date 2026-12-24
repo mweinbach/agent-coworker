@@ -188,7 +188,10 @@ fn Editor.revise_pivot(mut e: Editor, move found: FoundPivot, r: Revision, prepa
 }
 
 fn Editor.refresh_pivot(mut e: Editor, op: PivotRefresh) -> str fails { Error } {
-    if op.from_file is .Some(file) { e.refresh_from_file(op, file)? } else { e.update_pivots(op)? }
+    e.forgets = op.forget
+    let done = if op.from_file is .Some(file) { e.refresh_from_file(op, file)? } else { e.update_pivots(op)? }
+    e.forgets = false
+    done
 }
 
 /// Reads the data of pivot tables again.
@@ -233,6 +236,7 @@ fn Editor.update_pivots(mut e: Editor, op: PivotRefresh) -> str fails { Error } 
             notes.push(lost_fields(sheet_pivots.rebase(own.pivot, cache, change.origin, []).gone))
             done.push(own.pivot.name.clone())
         }
+        notes.push(change.left_names(op.forget))
         notes.push(lost_slicers(e.store_pivots(mut change, [], op.overwrite)?.lost_slicers))
         // Another pivot table can summarize this one.
         e.settle_pivots()?
@@ -280,8 +284,9 @@ fn Editor.refresh_from_file(mut e: Editor, op: PivotRefresh, file: str) -> str f
     }
     let change = e.read_chosen_rows(own, cache, op, file)?
     let records = change.data.records
+    let left = change.left_names(op.forget)
     let lost = e.store_pivots(mut change, [], op.overwrite)?.lost_slicers
-    "Refreshed ${listed(names, MAX_TOLD_PIVOTS)} with $records rows of $file.${lost_slicers(lost)}"
+    "Refreshed ${listed(names, MAX_TOLD_PIVOTS)} with $records rows of $file.$left${lost_slicers(lost)}"
 }
 
 fn Editor.delete_pivot(mut e: Editor, op: PivotName) -> str fails { Error } {
@@ -377,6 +382,7 @@ fn Editor.store_pivots(mut e: Editor, mut change: CacheChange, move own: Vec<Piv
     for other in others { done.push(FoundPivot { sheet: other.sheet, pivot: other.pivot.clone() }) }
     let lost_slicers = e.sync_slicers(links, done, change)?
     if is_shared || lists || change.cache.records_part.is_none() { e.store_cache(change)? }
+    if change.is_refreshed { e.renew_stored(change.cache) }
     Stored { area, lost_slicers }
 }
 

@@ -16,6 +16,12 @@ pub struct Workbook {
     pub date1904: bool = false
     /// How formulas in a circle are calculated, unless they are an error of the person who wrote them.
     pub iteration: Option<Iteration> = .None
+    /// Whether calculations use the numbers as they are displayed, and not as they are.
+    pub as_displayed: bool = false
+    /// Whether formulas are only calculated when somebody asks for it.
+    pub is_manual: bool = false
+    /// Where the file is, with its folder and its name, as far as whoever opened it says so. `CELL("filename")` tells it.
+    pub path: Option<str> = .None
     pub sheets: Vec<Sheet> = []
     /// The sheet shown when the file opens.
     pub active: u32 = 0
@@ -29,6 +35,7 @@ pub struct Workbook {
     /// The data of the pivot tables.
     pub pivot_caches: Vec<PivotCache> = []
     pub lock: WorkbookLock = WorkbookLock {}
+    pub write_lock: WriteLock = WriteLock {}
     pub properties: Properties = Properties {}
     pub theme: Theme = Theme.usual()
     /// What was not read, in plain words.

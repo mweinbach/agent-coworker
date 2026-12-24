@@ -92,9 +92,9 @@ fn line_numbers(style: sheet_model.LineStyle) -> LineNumbers {
 }
 
 fn font_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
-    if name == "themecolor" {
+    if name == "themecolor" || name == "tintandshade" {
         let color = font_get(mut m, ask, range, "color")?
-        return theme_index(m, color)?
+        return if name == "themecolor" { theme_index(m, color)? } else { theme_amount(m, color)? }
     }
     if font_trait(sheet_model.Font {}, name).is_none() { fail no_member() }
     common(mut m, range) { s => font_trait(s.font, name) ?? .Mixed }?
@@ -106,7 +106,7 @@ fn font_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
         let amount = number_of(mut m, ask, value)?
         let color = font_get(mut m, ask, range, "color")?
         if amount == 0.0 || color is .Null { return }
-        look(mut m, ask, range, "color", json_text(hex_text(tint(color_of(m.heap, color)?, amount))))?
+        look(mut m, ask, range, "color", json_text(hex_text(m.app.book.shaded(color_of(m.heap, color)?, amount))))?
         return
     }
     for part in font_look(mut m, ask, name, value)? { look(mut m, ask, range, part.key, part.value)? }
@@ -151,9 +151,9 @@ fn font_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str
 }
 
 fn interior_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
-    if name == "themecolor" {
+    if name == "themecolor" || name == "tintandshade" {
         let color = interior_get(mut m, ask, range, "color")?
-        return theme_index(m, color)?
+        return if name == "themecolor" { theme_index(m, color)? } else { theme_amount(m, color)? }
     }
     if name == "gradient" && has_gradient(m, range)? { return new_object(mut m, range_thing(GRADIENT, range, 0)) }
     if fill_trait(.None, name).is_none() { fail no_member() }
@@ -170,7 +170,7 @@ fn interior_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
         let index = interior_get(mut m, ask, range, "colorindex")?
         if amount == 0.0 || color is .Null { return }
         if index is .Long(v) { if v == NONE { return } }
-        look(mut m, ask, range, "fill", json_text(hex_text(tint(color_of(m.heap, color)?, amount))))?
+        look(mut m, ask, range, "fill", json_text(hex_text(m.app.book.shaded(color_of(m.heap, color)?, amount))))?
         return
     }
     if fill_look(mut m, ask, name, value)? is .Some(fill) { look(mut m, ask, range, "fill", json_text(fill))? }
@@ -216,9 +216,9 @@ fn borders_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
         return new_object(mut m, range_thing(BORDERS, range, side_detail(.Some(own))))
     }
     if name == "count" { return .Long(6) }
-    if name == "themecolor" {
+    if name == "themecolor" || name == "tintandshade" {
         let color = borders_get(mut m, ask, range, side, "color", mut args)?
-        return theme_index(m, color)?
+        return if name == "themecolor" { theme_index(m, color)? } else { theme_amount(m, color)? }
     }
     if border_trait(sheet_model.Style {}, side, name).is_none() { fail no_member() }
     common(mut m, range) { s => border_trait(s, side, name) ?? .Mixed }?
@@ -269,7 +269,7 @@ fn borders_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
             let amount = number_of(mut m, ask, value)?
             if amount == 0.0 { return }
             if common(mut m, range, { s => border_trait(s, side, "linestyle") ?? .Mixed })? is .Long(v) { if v == NONE { return } }
-            color = color_code(tint(color_of(m.heap, .Long(color))?, amount))
+            color = color_code(m.app.book.shaded(color_of(m.heap, .Long(color))?, amount))
         }
         _ => { fail no_member() }
     }

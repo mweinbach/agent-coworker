@@ -282,13 +282,34 @@ pub struct SheetCell {
     @wire.Json(optional) pub style: Option<SheetCellStyle>,
 }
 
-@derive(wire.Json)
-@wire.Json(untagged)
 pub enum RawValue {
     Text(str),
     Number(f64),
     Flag(bool),
 }
+
+/// Told apart by the type of the JSON value. Whole numbers are written without a point, as Rust and JavaScript write them.
+pub impl wire.Json for RawValue {
+    fn schema(rules: wire.Rules) -> std.json.Value { wire.union([wire.schema<str>(), wire.schema<f64>(), wire.schema<bool>()]) }
+    fn decode(v: std.json.Value, rules: wire.Rules) -> RawValue fails { wire.Invalid } {
+        match v {
+            .Str { value } => .Text(value.clone())
+            .Bool { value } => .Flag(value)
+            .Number { .. } => .Number(wire.decode<f64>(v)?)
+            _ => fail wire.Invalid { expected: "a string or a number or true or false" }
+        }
+    }
+    fn encode(x: RawValue, mut w: std.json.Writer) {
+        match x {
+            .Text(own) => w.str(own)
+            .Number(own) => if std.f64.trunc(own) == own && own >= -PAST_I64 && own < PAST_I64 { w.i64(own.to_i64()) } else { w.f64(own) }
+            .Flag(own) => w.bool(own)
+        }
+    }
+}
+
+/// 2 to the power of 63, the first number that is too large for an `i64`.
+const PAST_I64: f64 = 9223372036854775808.0
 
 @derive(wire.Json)
 pub struct SheetCellStyle {

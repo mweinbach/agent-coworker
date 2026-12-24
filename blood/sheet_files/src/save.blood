@@ -52,7 +52,7 @@ fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
     while f.string_numbers.len() <= id { f.string_numbers.push(0) }
     let old = f.string_numbers[id].to_u64()
     // After an undo, the number can be that of another text.
-    if f.strings.runs(number).is_none() && (old == 0 || !f.has_string(old - 1, text)) {
+    if f.strings.is_plain(number) && (old == 0 || !f.has_string(old - 1, text)) {
         f.string_numbers[id] = (number + 1).to_u32()
         return
     }
@@ -63,7 +63,7 @@ fn XlsxFile.index_string(mut f: XlsxFile, number: u64, text: str) {
 
 /// Whether the text with a number has only this content.
 fn XlsxFile.has_string(f: XlsxFile, number: u64, text: str) -> bool {
-    if f.strings.get(number) is .Some(own) { own == text && f.strings.runs(number).is_none() } else { false }
+    if f.strings.get(number) is .Some(own) { own == text && f.strings.is_plain(number) } else { false }
 }
 
 // Styles

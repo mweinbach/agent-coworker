@@ -273,3 +273,25 @@ test "shared formulas move whole rows, columns, texts and names of sheets as Exc
         assert formula_in(array, "C1") == "A1:A2*2" && formula_in(array, "C2") == "none"
     }
 }
+
+test "a file with a password for changing it stays as it is" {
+    provide { FileTraitsSys, SystemTraits, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sheet-locked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = desk_in(tmp.path())?
+        let p = office_files.Package.open(blank("Data")?, .Sheet)?
+        let old = p.text("xl/workbook.xml")?
+        let at = old.find_from(">", old.find("<workbook")?)? + 1
+        p.set("xl/workbook.xml", std.bytes.of_str("${old[..at]}<fileSharing reservationPassword=\"CBEB\"/>${old[at..]}"))
+        let locked = p.save()?
+        d.put("a.xlsx", locked)?
+        let edit = r#"[{"type":"edit","operation":{"op":"set","range":"A1","value":7}}]"#
+        assert d.try_save("a.xlsx", edit)? == "write_error: $LOCKED_FILE"
+        assert d.try_save("a.xlsx", restore_op(blank("Data")?))? == "write_error: $LOCKED_FILE"
+        assert d.bytes("a.xlsx")? == locked
+        assert d.shown("a.xlsx")?.warnings == ["The author set a password for changing this file. Without it, changes go into a copy."]
+        // A copy is fine, and so is the file itself when somebody says so.
+        assert d.try_copy("a.xlsx", edit, "b.xlsx")? == "ok"
+        assert said(d.save("a.xlsx", edit, Wish { restrictions: .Override })?) == "ok"
+    }
+}

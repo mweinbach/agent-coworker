@@ -24,6 +24,7 @@ test "patterns find, cut out and replace" {
         ("REGEXTEST(\"a\",\"(\")", "#VALUE!"), ("REGEXTEST(\"a\",\"a\",2)", "#VALUE!"), ("REGEXTEST({\"a1\",\"b\"},\"\\d\")", "TRUE,FALSE")
         ("REGEXEXTRACT(\"DylanWilliams\",\"[A-Z][a-z]+\",0)", "\"Dylan\""), ("REGEXEXTRACT(\"DylanWilliams\",\"[A-Z][a-z]+\",1)", "\"Dylan\",\"Williams\"")
         ("REGEXEXTRACT(\"Sonia Rees (378) 555-4195\",\"[0-9()]+ [0-9-]+\")", "\"(378) 555-4195\""), ("REGEXEXTRACT(\"tel 378-555\",\"(\\d+)-(\\d+)(x)?\",2)", "\"378\",\"555\",\"\"")
+        ("REGEXEXTRACT({\"a1 b2\";\"c3\";\"-\"},\"[a-z]\\d\",1)", "\"a1\";\"c3\";#N/A"), ("REGEXEXTRACT({\"a1 b2\";\"c3 d4\"},\"([a-z])(\\d)\",2)", "\"a\";\"c\"")
         ("REGEXEXTRACT(\"abc\",\"\\d\")", "#N/A"), ("REGEXEXTRACT(\"abc\",\"B\",0,1)", "\"b\""), ("REGEXEXTRACT(\"abc\",\"b\",3)", "#VALUE!"), ("REGEXEXTRACT(\"été 5\",\"\\w+\")", "\"été\"")
         ("REGEXREPLACE(\"SoniaBrown\",\"([A-Z][a-z]+)([A-Z][a-z]+)\",\"$$2, $$1\")", "\"Brown, Sonia\""), ("REGEXREPLACE(\"(378) 555-4195\",\"[0-9]+-\",\"***-\")", "\"(378) ***-4195\"")
         ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\")", "\"a#b#c#\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",2)", "\"a1b#c3\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",-1)", "\"a1b2c#\""), ("REGEXREPLACE(\"a1b2c3\",\"\\d\",\"#\",4)", "\"a1b2c3\"")

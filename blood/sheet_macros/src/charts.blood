@@ -6,7 +6,7 @@
 namespace sheet_macros
 
 const CHART_LOOKS: str = "Some looks of charts were left out."
-const MAX_CHARTS: u64 = 500
+const MAX_CHARTS: u64 = 2_000
 
 /// Where the part of a chart is in the open file. It is only true until something changes.
 @derive(Copy)

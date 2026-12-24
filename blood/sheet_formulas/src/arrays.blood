@@ -40,6 +40,7 @@ fn Calc.arrays_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
         .Chooserows => c.choose_lines(book, args, .Rows)?
         .Choosecols => c.choose_lines(book, args, .Columns)?
         .Vstack | .Hstack if args[0] is .Lambda(_) => stacked_functions(args, fun == .Vstack)?
+        .Vstack | .Hstack if args[0] is .Functions(_) => c.labelled_functions(book, args, fun == .Vstack)?
         .Vstack => c.stack(book, args, .Rows)?
         .Hstack => c.stack(book, args, .Columns)?
         .Tocol | .Torow => {
@@ -70,7 +71,17 @@ fn stacked_functions(args: [Operand], is_column: bool) -> Operand fails { Stop }
         let .Lambda(own) = args[i] else { fail .Error(.Value) }
         places.push(own)
     }
-    .Functions(FunctionList { places, is_column })
+    .Functions(FunctionList { places, is_column, labels: [] })
+}
+
+/// Functions with a line of names below or beside them, such as `VSTACK(HSTACK(SUM,COUNT),{"Sales","Orders"})`.
+fn Calc.labelled_functions(mut c: Calc, book: sheet_model.Workbook, args: [Operand], is_below: bool) -> Operand fails { Stop } {
+    let .Functions(list) = args[0] else { fail .Error(.Value) }
+    if args.len() != 2 || is_below == list.is_column || !list.labels.is_empty() || args[1] is .Lambda(_) | .Functions(_) { fail .Error(.Value) }
+    let names = c.array(book, args[1])?
+    let across = if is_below { names.rows } else { names.cols }
+    if across != 1 || names.data.len() != list.places.len() { fail .Error(.Value) }
+    .Functions(FunctionList { places: list.places.clone(), is_column: list.is_column, labels: names.data.clone() })
 }
 
 /// RANDARRAY

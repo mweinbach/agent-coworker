@@ -13,25 +13,26 @@ pub struct EditedFile {
 /// format changes. `sheet` picks the sheet for a text file, which holds only one: the first one that is shown without a name.
 ///
 /// Files that the operations name are loaded with `sheet_edit.load_files` before. Whether the output may replace the source is
-/// the question that [[check_in_place]] answers.
+/// the question that [[check_in_place]] answers. Here `source` and `output` should both have their folder, or none: a file whose
+/// author set a password for changing it is only changed under a new name, or with `permission`.
 pub fn edit_file(
-    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
-    progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, permission: Permission
+    clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
-    edit_by(bytes, source, output, ops, sheet, clock, progress, mut fonts, { mut file => try file.read(progress) }, { mut e => try e.save() })?
+    edit_by(bytes, source, output, ops, sheet, permission, clock, progress, mut fonts, { mut file => try file.read(progress) }, { mut e => try e.save() })?
 }
 
 /// The same with the work shared among threads.
 pub fn edit_file_together(
-    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
-    progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, permission: Permission
+    clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> EditedFile needs { drawing_fonts.FontFiles, std.tasks.Tasks } fails { Error } {
-    edit_by(bytes, source, output, ops, sheet, clock, progress, mut fonts, { mut file => try file.read_together(progress) }, { mut e => try e.save_together(progress) })?
+    edit_by(bytes, source, output, ops, sheet, permission, clock, progress, mut fonts, { mut file => try file.read_together(progress) }, { mut e => try e.save_together(progress) })?
 }
 
 fn edit_by(
-    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
-    progress: office_files.Progress, mut fonts: drawing_text.TextFonts
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, permission: Permission
+    clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts
     read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>
     save: |mut sheet_edit.Editor| -> Result<Vec<u8>, sheet_edit.Error>,
 ) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
@@ -45,14 +46,21 @@ fn edit_by(
     let opened = open_package_by(open_package(own.bytes)?, "book.xlsx", clock, progress) { mut file => read(mut file) }?
     let OpenBook { book, file, .. } = opened
     let .Some(own_file) = file else { fail error(NO_WORKBOOK) }
+    book.path = known_path(output)
     if ops.len == 0 && to_text { return as_text(book, sheet, output, sheet_edit.EditReport {}, own.notes)? }
+    if ops.len > 0 && is_same_name(source, output) { check_write_lock(book.write_lock, permission)? }
     let moment = clock.moment(book.date1904)
     let editor = sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) }
+    editor.set_restraint(permission.restrictions)
     give_books(mut editor, ops, clock, progress)?
     let report = editor.edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }
+    // A text file has no pivot tables.
     if to_text { return as_text(editor.book, sheet, output, report, own.notes)? }
+    let notes = own.notes
+    for note in report.notes { notes.push(note.clone()) }
+    if ops.len > 0 { push_overridden(mut notes, editor.book, permission) }
     match save(mut editor) {
-        .Ok(made) => EditedFile { bytes: made, report, notes: own.notes }
+        .Ok(made) => EditedFile { bytes: made, report, notes }
         .Err(why) => fail error(why.message)
     }
 }

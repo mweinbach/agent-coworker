@@ -71,6 +71,20 @@ pub fn Editor.slide_of_rows(mut e: Editor, op: TableRows) -> Option<Slide> fails
     e.room_for_rows(sheet, table.area, table.area.top + table.header_rows + at - 1, count, op.push)?
 }
 
+/// The cells that [[Editor.resize_table]] would move to make room for a row of totals.
+pub fn Editor.slide_of_size(mut e: Editor, op: TableSize) -> Option<Slide> fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let (_, area) = e.place(op.range, .Some(e.file.sheets[sheet].name.clone()))?
+    if table.totals_rows == 0 || area.bottom <= table.area.bottom || !area.touches(table.area) { return .None }
+    let kept = kept_columns(table.area, area)
+    e.room_for_rows(sheet, kept, kept.bottom, area.bottom - kept.bottom, false)?
+}
+
+/// The columns that a table keeps when it gets other cells.
+fn kept_columns(old: sheet_model.Area, new: sheet_model.Area) -> sheet_model.Area {
+    sheet_model.Area.new(old.top, std.num.max(old.left, new.left), old.bottom, std.num.min(old.right, new.right))
+}
+
 /// Makes room for rows of a table.
 fn Editor.make_rows(mut e: Editor, sheet: u64, table: TableFile, row: u32, count: u32, pushes: bool) fails { Error } {
     let .Some(slide) = e.room_for_rows(sheet, table.area, row, count, pushes)? else { return }

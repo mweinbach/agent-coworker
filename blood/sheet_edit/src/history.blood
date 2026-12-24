@@ -335,6 +335,8 @@ pub fn Editor.history_bytes(e: Editor) -> u64 {
 fn Editor.refresh(mut e: Editor) fails { Error } {
     if e.old.frame { e.refresh_frame()? }
     e.mark_sharers()?
+    // Charts that nobody touched are taken from the last time, which needs to know what has changed.
+    if e.states.any({ s => s.has_new_drawings }) { let _ = e.file.version() }
     for i in 0..e.states.len() { if e.states[i].is_old || e.states[i].has_new_drawings { e.refresh_sheet(i)? } }
     if e.old.pivots { e.refresh_pivots()? } else if e.old.slicers { e.refresh_slicers()? }
 }

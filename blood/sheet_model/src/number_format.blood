@@ -291,8 +291,8 @@ pub fn NumberFormat.format_text(f: NumberFormat, text: str) -> Formatted {
     out
 }
 
-pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -> Formatted {
-    if !value.is_finite() { return Formatted { text: "#NUM!" } }
+/// The section that shows a number, and whether the number brings its own sign. None when no section takes it.
+fn NumberFormat.section_for(f: NumberFormat, value: f64) -> Option<(u64, bool)> {
     let count = std.num.min(f.sections.len(), 3)
     // The last section is for texts when it has a place for one. Numbers go by the sections before it.
     if !f.conditional && count > 1 && f.sections.len() == count && f.sections[count - 1].has_text { count -= 1 }
@@ -301,21 +301,52 @@ pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -
     if f.conditional {
         // A section without a condition takes what the ones before it left.
         while own < count && !f.sections[own].accepts(value) { own += 1 }
-        if own == count {
-            // A single section with a condition leaves the other numbers as they are.
-            let text = UNPRINTABLE.clone()
-            if f.sections.len() == 1 {
-                text = if value < 0.0 { "-" } else { "" }
-                push_general(mut text, value.abs())
-            }
-            return Formatted { text: text }
-        }
+        if own == count { return .None }
         signed = !f.sections[own].only_negative()
     } else if value < 0.0 && count >= 2 {
         own = 1
         signed = false
     } else if value == 0.0 && count >= 3 {
         own = 2
+    }
+    .Some((own, signed))
+}
+
+/// The number as its digits on the screen say it, for workbooks that calculate with the precision that is displayed. Numbers
+/// that are shown as they are, as dates, as fractions or without digits stay the same.
+pub fn NumberFormat.as_shown(f: NumberFormat, value: f64) -> f64 {
+    if !value.is_finite() { return value }
+    let (own, _) = f.section_for(value) ?? return value
+    let section = f.sections[own]
+    let plan = section.plan
+    if section.is_date || !plan.has_digits || plan.is_fraction { return value }
+    let digits = Decimal.new(value)
+    if digits.is_zero() { return value }
+    let decimals = plan.decimals.to_i32()
+    if plan.has_exponent { decimals -= plan.power_of(digits) } else { decimals += 2 * plan.percents.to_i32() - 3 * plan.scale }
+    digits.round(decimals)
+    if digits.is_zero() { return 0.0 }
+    let size = parse_float("${digits.digits}e${digits.point - digits.count}") ?? return value
+    if value < 0.0 { -size } else { size }
+}
+
+/// The exponent that a number gets, which is one of every so many when there are several digits before the point.
+fn DigitPlan.power_of(plan: DigitPlan, digits: Decimal) -> i32 {
+    let width = std.num.max(plan.whole, 1).to_i32()
+    let power = digits.point - 1
+    if width > 1 { (power.to_i64().div_floor(width.to_i64()) * width.to_i64()).to_i32() } else { power }
+}
+
+pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -> Formatted {
+    if !value.is_finite() { return Formatted { text: "#NUM!" } }
+    let (own, signed) = f.section_for(value) ?? {
+        // A single section with a condition leaves the other numbers as they are.
+        let text = UNPRINTABLE.clone()
+        if f.sections.len() == 1 {
+            text = if value < 0.0 { "-" } else { "" }
+            push_general(mut text, value.abs())
+        }
+        return Formatted { text: text }
     }
     let section = f.sections[own]
     let out = Formatted {}
@@ -778,8 +809,7 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
     if plan.has_exponent {
         let width = std.num.max(plan.whole, 1).to_i32()
         if !digits.is_zero() {
-            power = digits.point - 1
-            if width > 1 { power = (power.to_i64().div_floor(width.to_i64()) * width.to_i64()).to_i32() }
+            power = plan.power_of(digits)
             digits.point -= power
             let before = digits.point
             digits.round(plan.decimals.to_i32())

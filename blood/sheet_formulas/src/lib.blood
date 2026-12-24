@@ -61,18 +61,37 @@
 /// - An order with nothing after it, as `">="`, finds no empty text.
 /// - `SUBTOTAL` leaves out hidden rows as filtered only when the filter of the sheet or table has a rule.
 /// - `ACOT` keeps its digits for large numbers. The last of 15 digits of `BINOM.DIST` and `PDURATION` can differ.
-/// - There are 503 functions. Rust has none of the newer ones such as `GROUPBY`, `PIVOTBY`, `REGEXTEST` or `TRIMRANGE`, none for
+/// - There are 510 functions. Rust has none of the newer ones such as `GROUPBY`, `PIVOTBY`, `REGEXTEST` or `TRIMRANGE`, none for
 ///   complex numbers, databases, bonds and regressions with statistics, and fewer distributions. `POISSON.DIST` and `BINOM.DIST`
 ///   take large numbers.
+/// - `GROUPBY` and `PIVOTBY` have the labels of Excel: "Total", or "Grand Total" when the first field has totals of its own, a line
+///   with the names of several functions, and the headers of the fields below it. Names of one's own go below the functions, as in
+///   `VSTACK(HSTACK(SUM,COUNT),{"Sold","Orders"})`. What Excel writes for headers that it makes itself ("Row Field 1", "Value 1") is
+///   not documented, nor is what `REGEXEXTRACT` does with several texts when it is to give all matches: here it is the first match of
+///   each, as with `TEXTSPLIT`.
 /// - `IFS`, `SWITCH` and `CHOOSE` take areas and give arrays, `TEXTSPLIT` can ignore case, `ROMAN` has all of its forms, `ADDRESS`
 ///   and `INDIRECT` read and write `R1C1`, `SHEETS` counts the sheets of a reference, and `CELL` tells formats, colors and widths.
 /// - A function can stand for itself where one is wanted, as in `BYROW(A1:B9,SUM)`. A `LAMBDA` that gets too few values gives
 ///   `#VALUE!`, and an array in an array `#CALC!`.
 /// - A workbook that allows circles calculates them as often as it says, until they change less than it says. Rust gives an error.
-///   Circles through array formulas stay errors.
+///   Circles go through array formulas too, unless one fills more cells than an array may have.
+/// - In a workbook that calculates with what it displays (`fullPrecision="0"`), results lose the digits that their number format
+///   doesn't show, before others use them. General, dates, times and fractions leave numbers as they are. Rust takes no notice.
 /// - Text such as `3/4`, `4 Mar`, `1 1/2` or `29-Feb-1900` is a number where one is wanted. Days without a year are in the year of the
 ///   [[Moment]].
 /// - Conditions of the functions for databases find texts that start with a word, as in Excel. A `~` before a letter stands for itself.
 /// - Files have the names that Excel writes: `_xleta.` before a function that stands for itself, `_xlop.` before a parameter that can
-///   be left out, `_xlpm.` before variables that are called, and `_TRO_` for references that are cut to what is filled.
+///   be left out, `_xlpm.` before variables that are called, and `_TRO_` for references that are cut to what is filled. Those are
+///   shown and typed as in Excel: `A1:.B9` leaves out empty rows and columns at the end, `A1.:B9` at the start, `A1.:.B9` both.
+/// - `FORECAST.ETS`, `.CONFINT`, `.SEASONALITY` and `.STAT` calculate the model that the documentation names: additive error, trend
+///   and season. Excel doesn't publish how it finds the weights, so **the results are near those of Excel and not the same**. For the
+///   57 months of Microsoft's own example the forecasts differ by 2 % at most and by 1 % as a rule, the season is the same, and the
+///   intervals are about a quarter narrower. For short series with few seasons it can be 10 %.
+/// - `FILTERXML` has all of XPath 1.0 except the axis for namespaces. An XML with a DOCTYPE is `#VALUE!`. Plain numbers come out as
+///   numbers and everything else as text.
+/// - `PHONETIC` gives what the file says about how a text is read, `CELL("filename")` the path when the caller tells it, and `INFO`
+///   what is the same on each computer.
+/// - Formulas keep the values that the file has for them when they use `WEBSERVICE`, `STOCKHISTORY`, `RTD`, the functions for cubes and
+///   `IMAGE`, which need a network or another program, `INFO("directory")`, `"origin"`, `"osversion"` and `"system"`, and `FIELDVALUE`,
+///   as the model knows no data types with fields.
 namespace sheet_formulas

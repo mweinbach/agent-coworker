@@ -62,7 +62,7 @@ fn Editor.rewrite_cells(mut e: Editor, sheet: u64, effect: Effect, change: |str|
     for i in 0..changed.len() {
         let (row, col) = changed[i]
         e.show_formula(sheet, row, col, news[i])?
-        if effect == .NewValues { e.touch(sheet, sheet_model.Area.cell(row, col)) }
+        if effect == .NewValues { e.look_again(sheet, sheet_model.Area.cell(row, col)) }
     }
 }
 

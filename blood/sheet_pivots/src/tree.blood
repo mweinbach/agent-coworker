@@ -198,6 +198,15 @@ fn has_column(cache: sheet_model.PivotCache, data: Data, field: u32) -> bool {
     base < cache.fields.len() && base < data.columns.len() && data.columns[base].len() == data.records
 }
 
+/// How many records have the item at a place in the list of a pivot field. None when the records have no value for the field.
+pub fn count_records(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, data: Data, field: u32, place: u32) -> Option<u64> {
+    let lens = Lens.new(pivot, cache, data, field)
+    if lens.base.is_none() { return .None }
+    let count: u64 = 0
+    for record in 0..data.records { if lens.place(data, record) == place { count += 1 } }
+    .Some(count)
+}
+
 fn Lens.place(l: Lens, data: Data, record: u64) -> u32 {
     match l.base { .Some(base) => l.places[data.columns[base.to_u64()][record].to_u64()], .None => 0 }
 }

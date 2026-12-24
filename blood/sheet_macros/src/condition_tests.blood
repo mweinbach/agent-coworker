@@ -1,0 +1,138 @@
+/// Conditional formats that macros make and change, and those that the workbook already has.
+namespace sheet_macros
+
+/// Runs a macro on the sheets "Data" and "Other" after these operations, and applies its operations to another copy of the workbook. Gives
+/// what the macro printed, and the rules of "Data" with their cells.
+fn rules_after(ops: str, code: str) -> (str, Vec<str>, u64) fails { sheet_files.Error, sheet_edit.Error, std.json.Bad } {
+    let bytes = sheet_files.blank_xlsx(["Data", "Other"])?
+    if !ops.is_empty() { bytes = with_ops(bytes, std.json.Value.parse("[$ops]")?)? }
+    let heard = Heard {}
+    let program = code_of(modules_with("Sub Main()\n$code\nEnd Sub"))
+    let made: Vec<std.json.Value> = []
+    match (try program.run(bytes.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)) {
+        .Ok(done) => { made = done.ops.clone() }
+        .Err(fault) => heard.lines.push("${fault.number}: ${fault.text}")
+    }
+    let count = made.len()
+    let changed = if count == 0 { bytes } else {
+        with_ops(move bytes, json_list(move made)) catch { sheet_edit.Error { message } => { return ("The operations fail: $message", [], count) } }
+    }
+    let after = sheet_edit.Editor.open(changed, 46_000.5, office_files.Progress.new())?
+    let rules: Vec<str> = []
+    for own in after.book.sheets[0].conditional {
+        let areas: Vec<str> = []
+        for area in own.areas { areas.push("$area") }
+        let line = "${std.text.join(areas, ",")} ${tidy_json(sheet_edit.rule_as_json(own))}"
+        if own.stop { line.push(" stop") }
+        rules.push(line)
+    }
+    (std.text.join(heard.lines, "|"), rules, count)
+}
+
+/// Rules that a workbook has: a comparison, a data bar, and three icons.
+const OWN_RULES: str = r##"{"op":"set","range":"Data!A1","values":[[1],[2],[3]]}
+,{"op":"conditional_format","range":"Data!A1:A9","rule":{"type":"cell","operator":">","value":5},"format":{"bold":true}}
+,{"op":"conditional_format","range":"Data!A1:A9","rule":{"type":"data_bar","color":"#638EC6"}}
+,{"op":"conditional_format","range":"Data!A1:A9","rule":{"type":"icons","set":"3Flags"}}"##
+
+test "macros change the conditional formats that a workbook has" {
+    let (said, rules, count) = rules_after(OWN_RULES, "Set f = Range(\"A1:A9\").FormatConditions
+f(1).Modify xlCellValue, xlLess, 7\nf(1).Font.Italic = True\nf(1).Interior.Color = vbRed\nf(1).StopIfTrue = True
+Debug.Print f(1).Operator & f(1).Formula1 & f(1).Font.Bold & f(1).Font.Italic & f(1).Interior.Color & f(1).StopIfTrue")?
+    assert said == "6=7TrueTrue255True"
+    assert rules[0] == r#"A1:A9 {"operator":"<","type":"cell","value":"=7"} stop"#
+    // All of it is one operation.
+    assert count == 1
+}
+
+test "macros put the conditional formats of a workbook in another order" {
+    let (said, rules, _count) = rules_after(OWN_RULES, "Set f = Range(\"A1:A9\").FormatConditions\nSet bar = f(2)\nf(3).SetFirstPriority\nDebug.Print bar.Priority
+Range(\"A1:A3\").FormatConditions.Add xlExpression, , \"=A1=3\"\nf(4).Priority = 2\nf(1).Delete\nDebug.Print bar.Priority & bar.Type\nbar.Delete\nOn Error Resume Next\nDebug.Print bar.Type\nDebug.Print Err.Number")?
+    assert said == " 3 |34| 424 "
+    assert rules.len() == 2
+    assert rules[0] == r#"A1:A3 {"formula":"=A1=3","type":"formula"} stop"#
+    assert rules[1] == r#"A1:A9 {"operator":">","type":"cell","value":"=5"}"#
+}
+
+test "a conditional format is one for several areas" {
+    let (said, rules, _count) = rules_after("", "Range(\"A1:A3,C1:C3\").FormatConditions.Add xlCellValue, xlGreater, 5\nSet f = Range(\"C2\").FormatConditions(1)
+f.Font.Bold = True\nDebug.Print Cells.FormatConditions.Count & f.AppliesTo.Address\nf.ModifyAppliesToRange Range(\"A1:A3,D4,E7\")\nDebug.Print f.AppliesTo.Address & Range(\"C2\").FormatConditions.Count")?
+    assert said == "1$$A$$1:$$A$$3,$$C$$1:$$C$$3|$$A$$1:$$A$$3,$$D$$4,$$E$$70"
+    assert rules.len() == 1 && rules[0].starts_with("A1:A3,D4,E7 ")
+}
+
+test "formulas of a conditional format go along to its new cells" {
+    let (said, _rules, _count) = rules_after("", "Set f = Range(\"B2:B5\").FormatConditions.Add(xlExpression, , \"=A2>1\")\nf.ModifyAppliesToRange Range(\"C4:C9\")\nDebug.Print f.Formula1 & f.AppliesTo.Address")?
+    assert said == "=B4>1$$C$$4:$$C$$9"
+}
+
+test "macros set all details of data bars" {
+    let code = "Set b = Range(\"A1:A9\").FormatConditions(2)\nb.BarFillType = xlDataBarFillSolid\nb.BarColor.Color = vbGreen\nb.BarBorder.Type = xlDataBarBorderSolid\nb.BarBorder.Color.Color = vbBlue
+b.NegativeBarFormat.ColorType = xlDataBarColor\nb.NegativeBarFormat.Color.Color = vbRed\nb.AxisPosition = xlDataBarAxisMidpoint\nb.AxisColor.Color = vbRed\nb.Direction = xlRTL
+b.PercentMin = 5\nb.PercentMax = 80\nb.ShowValue = False\nb.MinPoint.Modify xlConditionValueNumber, 2\nb.MaxPoint.Modify xlConditionValueFormula, \"=MAX($$B$$1:$$B$$3)\"
+Debug.Print b.BarFillType & b.BarColor.Color & \" \" & b.BarBorder.Type & b.BarBorder.Color.Color & \" \" & b.NegativeBarFormat.ColorType & b.NegativeBarFormat.Color.Color & \" \" & b.AxisPosition & b.AxisColor.Color
+Debug.Print b.Direction & b.PercentMin & b.PercentMax & b.ShowValue & b.MinPoint.Type & b.MinPoint.Value & b.MaxPoint.Type & b.MaxPoint.Value"
+    let (said, rules, count) = rules_after(OWN_RULES, code)?
+    assert said == "065280 116711680 0255 1255|-5004580False024=MAX($$B$$1:$$B$$3)"
+    assert count == 1
+    for part in ["\"color\":\"#00FF00\"", "\"border\":\"#0000FF\"", "\"negative_color\":\"#FF0000\"", "\"axis\":\"middle\"", "\"direction\":\"right_to_left\"", "\"min_length\":5", "\"max_length\":80", "\"show_value\":false"] {
+        assert rules[1].contains(part)
+    }
+}
+
+test "macros set the icons, values and signs of icon sets" {
+    let code = "Set s = Range(\"A1:A9\").FormatConditions(3)\nDebug.Print s.IconSet.ID & s.IconCriteria.Count & s.IconCriteria(2).Type & s.IconCriteria(2).Value & s.IconCriteria(2).Icon
+s.IconCriteria(2).Type = xlConditionValueNumber\ns.IconCriteria(2).Value = 4\ns.IconCriteria(2).Operator = xlGreater\ns.IconCriteria(1).Icon = xlIconNoCellIcon\ns.IconCriteria(3).Icon = xlIconGreenCheck\ns.ShowIconOnly = True\ns.ReverseOrder = False
+Debug.Print s.IconCriteria(2).Type & s.IconCriteria(2).Value & s.IconCriteria(2).Operator & s.IconCriteria(1).Icon & s.IconCriteria(3).Icon & s.ShowIconOnly
+s.IconSet = ActiveWorkbook.IconSets(xl5Boxes)\nDebug.Print s.IconCriteria.Count & s.IconCriteria(5).Icon"
+    let (said, rules, _count) = rules_after(OWN_RULES, code)?
+    assert said == "333338|045-122True|548"
+    assert rules[2].contains("\"set\":\"5Boxes\"")
+}
+
+test "a color scale gets other points and colors" {
+    let code = "Set c = Range(\"A1:A9\").FormatConditions.AddColorScale(3)\nc.ColorScaleCriteria(1).Type = xlConditionValuePercent\nc.ColorScaleCriteria(1).Value = 10\nc.ColorScaleCriteria(2).FormatColor.Color = vbRed
+Range(\"A20\").Value = 1\nDebug.Print c.ColorScaleCriteria.Count & c.ColorScaleCriteria(1).Type & c.ColorScaleCriteria(1).Value & c.ColorScaleCriteria(2).Type & c.ColorScaleCriteria(2).FormatColor.Color & c.ColorScaleCriteria(3).Type"
+    let (said, rules, _count) = rules_after("", code)?
+    assert said == "331052552"
+    assert rules.len() == 1 && rules[0].contains("#FF0000")
+}
+
+test "a lowest or highest value has no number of its own" {
+    let (said, rules, _count) = rules_after("", "Set f = Range(\"A1:A9\").FormatConditions.AddColorScale(3)
+On Error Resume Next\nf.ColorScaleCriteria(3).Value = 5\nDebug.Print Err.Number & Err.Description\nf.ColorScaleCriteria(3).Type = xlConditionValueNumber\nf.ColorScaleCriteria(3).Value = 5")?
+    assert said == "1004The lowest or highest value has no number of its own. Give the point another Type first."
+    assert rules.len() == 1 && rules[0].contains("5")
+}
+
+test "rules of macros stop later ones until they say otherwise" {
+    let (said, rules, _count) = rules_after("", "Set a = Range(\"A1\").FormatConditions.Add(xlCellValue, xlGreater, 1)\nSet b = Range(\"A1\").FormatConditions.AddTop10\nb.StopIfTrue = False\nDebug.Print a.StopIfTrue & b.StopIfTrue & Range(\"A1\").FormatConditions.AddDatabar.StopIfTrue")?
+    assert said == "TrueFalseFalse"
+    assert rules[0].ends_with(" stop") && !rules[1].ends_with(" stop")
+}
+
+test "averages, texts and periods of rules can be other ones" {
+    let code = "Set a = Range(\"A1:A9\").FormatConditions.AddAboveAverage\na.AboveBelow = xlBelowStdDev\na.NumStdDev = 2\nDebug.Print a.AboveBelow & a.NumStdDev\na.AboveBelow = xlEqualAboveAverage\nDebug.Print a.AboveBelow
+Set t = Range(\"A1:A9\").FormatConditions.Add(xlTextString, TextOperator:=xlContains, String:=\"ab\")\nt.Text = \"cd\"\nt.TextOperator = xlEndsWith\nDebug.Print t.Text & t.TextOperator
+Set d = Range(\"A1:A9\").FormatConditions.Add(xlTimePeriod, DateOperator:=xlThisWeek)\nd.DateOperator = xlLastMonth\nDebug.Print d.Type & d.DateOperator"
+    let (said, rules, _count) = rules_after("", code)?
+    assert said == "52| 2 |cd3|115"
+    assert rules[2].contains("last_month")
+}
+
+test "a rule that a macro holds stays the same one while others and rows come and go" {
+    let code = "Set f = Range(\"A5:A9\").FormatConditions\nSet a = f.Add(xlCellValue, xlGreater, 1)\nRows(1).Insert\nRange(\"A6:A9\").FormatConditions.Add xlCellValue, xlLess, 0\na.Interior.Color = vbRed
+Range(\"A6\").FormatConditions(2).SetFirstPriority\nRows(2).Delete\na.Font.Bold = True\nDebug.Print a.Priority & a.AppliesTo.Address & a.Interior.Color & a.Font.Bold"
+    let (said, rules, _count) = rules_after("", code)?
+    assert said == "2$$A$$5:$$A$$92551True" || said == "2$$A$$5:$$A$$9255True"
+    assert rules.len() == 2 && rules[1].contains("\">\"")
+}
+
+test "a protected sheet keeps its conditional formats" {
+    let locked = "$OWN_RULES,{\"op\":\"protect_sheet\",\"sheet\":\"Data\"}"
+    for change in ["f(1).Font.Bold = False", "f(1).Delete", "f(2).SetFirstPriority", "f(1).StopIfTrue = True", "f(2).BarColor.Color = 1", "f(1).Modify xlCellValue, xlLess, 7", "f(1).ModifyAppliesToRange Range(\"B1\")"] {
+        let (said, rules, count) = rules_after(locked, "Set f = Range(\"A1:A9\").FormatConditions\n$change")?
+        assert said.starts_with("1004: \"Data\" is protected")
+        assert rules.len() == 3 && count == 0
+    }
+}

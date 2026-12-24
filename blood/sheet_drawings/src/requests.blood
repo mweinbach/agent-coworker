@@ -120,7 +120,8 @@ fn request_from(op: str, v: std.json.Value) -> DrawingRequest fails { Error } {
 /// [[Done.sheet]]. A request that fails changes nothing.
 pub fn apply<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, request: DrawingRequest) -> Done fails { Error } {
     let before = f.version()
-    run(mut f, book, places, request) catch {
+    let known = KnownChart.none()
+    apply_within(mut f, book, places, request, mut known) catch {
         Error { message } => {
             let _ = f.restore(before)
             fail error(message)
@@ -128,11 +129,22 @@ pub fn apply<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook,
     }
 }
 
-fn run<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, request: DrawingRequest) -> Done fails { Error } {
+/// The same for one of many operations. A request that fails can leave the file half changed, so the caller goes back to a version of
+/// its own then. `known` makes several changes of one chart quick. It is [[KnownChart.none]] at first, and whenever something else than
+/// this function has changed the file.
+pub fn apply_within<P: Places>(
+    mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, request: DrawingRequest, mut known: KnownChart,
+) -> Done fails { Error } {
+    match request {
+        .ChangeChart(own) => return change_chart(mut f, book, own, mut known)?
+        .FormatChart(own) => return format_chart(mut f, book, own, mut known)?
+        _ => {}
+    }
+    // Others can change names, or which one comes first.
+    known = KnownChart.none()
     match request {
         .AddChart(own) => add_chart(mut f, book, own)?
-        .ChangeChart(own) => change_chart(mut f, book, own)?
-        .FormatChart(own) => format_chart(mut f, book, own)?
+        .ChangeChart(_) | .FormatChart(_) => fail error("There is nothing to change.")
         .PlaceDrawing(own) => place_drawing(mut f, book, places, own)?
         .CopyDrawing(own) => copy_drawing(mut f, book, places, own)?
         .PasteDrawing(own) => paste_drawing(mut f, book, places, own)?

@@ -49,6 +49,8 @@
 /// - Large and small letters follow Unicode's mapping of one character to one.
 /// - Items are looked up in an index, also for running totals, ranks and headings, where Rust searches lists for each of them.
 /// - Names in the formulas of calculated fields count as at least two characters toward their limit.
+/// - A filter of a pivot table can show several chosen items, see [[FieldWish]].several. In Rust "show" and "hide" do that without a
+///   way to choose only one item again.
 ///
 /// These follow Excel, where the Rust crate shows or writes something else:
 ///

@@ -115,6 +115,7 @@ fn Editor.clear(mut e: Editor, op: ClearCells) -> str fails { Error } {
         if area.is_all_rows() { e.style_columns(sheet, area, mut Restyler.plain(area))? }
         if area.is_all_cols() { e.clear_row_styles(sheet, area)? }
         for at in cells { e.set_style(sheet, at.0, at.1, 0)? }
+        e.clear_rules(sheet, "conditionalFormatting", area)?
     }
     let label = match op.what {
         .All => "Cleared"
@@ -180,6 +181,7 @@ fn Editor.copy_cells(mut e: Editor, op: CopyCells) -> str fails { Error } {
         }
     }
     e.add_merges(target_sheet, merged.list())?
+    if op.what == .All || op.what == .Formats { e.copy_rules(source_sheet, target_sheet, CopyTiles { source, target: filled, down, across })? }
     "Copied ${e.name_of(source_sheet, source)} to ${e.name_of(target_sheet, filled)}."
 }
 
@@ -214,6 +216,7 @@ fn Editor.taken_cells(mut e: Editor, sheet: u64, area: sheet_model.Area, what: W
     for row in area.top..=area.bottom {
         for col in area.left..=area.right {
             let content: Content = if what == .Formats { .Empty } else { e.content_of(sheet, row, col, .Formula)? }
+            if what == .All { if e.kept_text(sheet, row, col)? is .Some(own) { content = own } }
             let style = e.style_of(sheet, row, col)?
             cells.push(CopiedCell { row: row - area.top, col: col - area.left, content, style })
         }
@@ -254,6 +257,7 @@ fn Editor.replace(mut e: Editor, op: ReplaceText) -> str fails { Error } {
     for (sheet, area) in places {
         let _ = e.text(sheet)?
         let pivots = e.pivots(sheet)?
+        let is_guarded = e.is_guarded(sheet)
         let cells = e.cells_in(sheet, area)
         e.count_cells(cells.len())?
         for at in cells {
@@ -312,6 +316,7 @@ fn Editor.replace(mut e: Editor, op: ReplaceText) -> str fails { Error } {
             } else {
                 next = .Value(.Text(new))
             }
+            if is_guarded { e.check_cells(sheet, sheet_model.Area.cell(row, col))? }
             e.set_cell(sheet, row, col, next)?
             count += 1
         }

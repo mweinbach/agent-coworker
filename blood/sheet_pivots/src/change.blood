@@ -391,7 +391,10 @@ fn change_field(mut pivot: sheet_model.Pivot, mut cache: sheet_model.PivotCache,
         settle_calculated(mut pivot, cache, field)
     }
     let needs_items = wish.show.is_some() || wish.hide.is_some() || wish.order.is_some() || wish.collapsed.is_some() || wish.sort.is_some() || wish.sort_by.is_some() || wish.sort_in.is_some() || wish.filter.is_some()
-    if !needs_items { return }
+    if !needs_items {
+        if wish.several is .Some(several) { allow_several(mut pivot, cache, field, several)? }
+        return
+    }
     if !pivot.can_filter(field) { fail error("\"$name\" is not in the rows, columns, or filters. Put it there first.") }
     fill_items(mut pivot, cache, field)
     change_order(mut pivot, cache, field, wish)?
@@ -459,11 +462,41 @@ fn choose_items(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, fie
         for place in item_places(pivot, cache, field, hide)? { hidden[place] = true }
         choose(mut pivot, cache, field, hidden)?
     }
+    if wish.several is .Some(several) {
+        let is_part = pivot.page_of(field).is_some() && pivot.fields[at].items.any({ item => item.hidden })
+        if !several && is_part && (wish.show.is_some() || wish.hide.is_some()) {
+            fail error("Without \"several\", the filter \"${pivot.field_name(cache, field)}\" shows one item or all of them.")
+        }
+        allow_several(mut pivot, cache, field, several)?
+    }
     if wish.filter is .Some(filters) {
         set_filters(mut pivot, cache, field, filters ?? [])?
         // A new filter starts from all items, as in Excel.
         if wish.show.is_none() && wish.hide.is_none() && filters.is_some() { for item in mut pivot.fields[at].items { item.hidden = false } }
     }
+}
+
+/// Lets a filter have several chosen items, or only one. As in Excel, a choice of several becomes all items when only one can be chosen.
+fn allow_several(mut pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, several: bool) fails { Error } {
+    let at = field.to_u64()
+    if pivot.page_of(field) is .Some(page) {
+        fill_items(mut pivot, cache, field)
+        let hidden: Vec<bool> = []
+        let shown: u64 = 0
+        for item in pivot.fields[at].items {
+            let is_shown = is_chosen_on(.Some(page), item)
+            if is_shown { shown += 1 }
+            hidden.push(!is_shown)
+        }
+        if several {
+            for i in 0..hidden.len() { pivot.fields[at].items[i].hidden = hidden[i] }
+            for own in mut pivot.pages { if own.field == field { own.item = .None } }
+        } else if shown < hidden.len() {
+            if shown > 1 { hidden = Vec.filled(hidden.len(), false) }
+            choose(mut pivot, cache, field, hidden)?
+        }
+    }
+    pivot.fields[at].several = several
 }
 
 /// Lists new calculated items in the table, so that the same change can already choose them.

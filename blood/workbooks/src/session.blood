@@ -20,6 +20,7 @@ pub struct OpenFile {
     first: Option<sheet_edit.EditorVersion> = .None
     /// Whether someone wants to go back to it.
     is_first_wanted: bool = false
+    permission: Permission = Permission {}
 }
 
 /// The bytes are those of a text file.
@@ -142,6 +143,7 @@ fn OpenFile.start(mut f: OpenFile, progress: office_files.Progress) fails { Erro
         if left_out is .Some(notes) { book.notes = book.notes.slice(notes.len(), book.notes.len()) }
         let .Some(own_file) = known else { return }
         f.editor.push(sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) })
+        f.pass_permission()
     } else {
         f.text.push(sheet_edit.TextFile.open(f.shown[0].bytes, f.name, progress) catch { sheet_edit.Error { message } => fail error(message) })
         f.shown.clear()

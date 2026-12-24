@@ -117,3 +117,48 @@ test "a sheet that was read in part keeps the rest when it changes" {
     let archive = office_files.Archive.open(f.save()?, .Workbook)?
     assert archive.read_text("xl/worksheets/sheet1.xml")? == .Some(sheet_with(rows.replace("<c r=\"A1\"><v>1</v>", "<c r=\"A1\"><v>7</v>")))
 }
+
+fn with_texts(cells: str, list: str) -> Vec<u8> fails { Error } {
+    packed_parts([
+        PartText { name: "xl/workbook.xml", text: BOOK }
+        PartText {
+            name: "xl/_rels/workbook.xml.rels"
+            text: BOOK_LINKS.replace("</Relationships>", "<Relationship Id=\"rId2\" Type=\"x/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>")
+        }
+        PartText { name: "xl/worksheets/sheet1.xml", text: sheet_with(cells) }
+        PartText { name: "xl/sharedStrings.xml", text: list.clone() }
+    ])?
+}
+
+test "cells whose texts are missing are told" {
+    let cells = "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>7</v></c><c r=\"C1\" t=\"s\"><v>1</v></c><c r=\"D1\" t=\"s\"><v>2</v></c></row>"
+    let f = open_file(with_texts(cells, "<sst><si><t>a</t></si><si><tt>lost</tt></si><si/></sst>")?)?
+    let book = f.read(office_files.Progress.new())?
+    let note = "The file is damaged: the text of 2 cells of sheet \"${book.sheets[0].name}\" is missing. They look empty."
+    assert book.notes.len() == 1 && book.notes[0] == note
+    // They stay empty when new texts come, and the note stays when something is read again.
+    assert f.add_string("new")? > 2
+    f.reread_pivots(mut book)?
+    assert book.notes.len() == 1 && book.notes[0] == note
+    // An element with a damaged name would shift all texts behind it.
+    let opened: Result<XlsxFile, Error> = try open_file(with_texts(cells, "<sst><si><t>a</t></si><sj><t>b</t></sj><si><t>c</t></si></sst>")?)
+    let .Err(why) = opened else { fail error("It was opened.") }
+    assert why.message == "The workbook's texts cannot be read. The list has an element \"sj\", which is not a text."
+}
+
+test "how a text is read aloud is kept beside it" {
+    let cells = "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"s\"><v>2</v></c><c r=\"D1\" t=\"s\"><v>3</v></c><c r=\"E1\" t=\"inlineStr\"><is><t>山</t><rPh sb=\"0\" eb=\"1\"><t>ヤマ</t></rPh></is></c></row>"
+    let list = "<sst><si><t>東京 is big</t><rPh sb=\"0\" eb=\"2\"><t>とうきょう</t></rPh></si><si><t>東京都</t><rPh sb=\"0\" eb=\"1\"><t>トウ</t></rPh><rPh sb=\"1\" eb=\"2\"><t>キョウ</t></rPh><phoneticPr type=\"Hiragana\"/></si><si><t>plain</t></si><si><t>𠮷野</t><rPh sb=\"0\" eb=\"2\"><t>ヨシ</t></rPh><rPh sb=\"9\" eb=\"1\"><t>?</t></rPh><phoneticPr type=\"noConversion\"/></si></sst>"
+    let f = open_file(with_texts(cells, list)?)?
+    let book = f.read(office_files.Progress.new())?
+    let sounds = ""
+    for col in 0..5 {
+        let rows = book.sheets[0].rows
+        let sound: Option<str> = .None
+        if rows.cell(0, col.to_u32()) is .Some(cell) { if rows.extra(cell) is .Some(extra) { sound = extra.sound.clone() } }
+        sounds.push("${sound ?? "-"}|")
+    }
+    assert sounds == "トウキョウ is big|とうきょう都|-|ヨシ野|ヤマ|"
+    // Somebody who types the same text says nothing about that.
+    assert f.add_string("東京都")? == 4 && f.add_string("東京都")? == 4 && f.add_string("plain")? == 2
+}

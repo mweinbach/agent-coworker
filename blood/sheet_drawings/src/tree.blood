@@ -10,6 +10,31 @@ fn relations_of(p: office_files.Package, part: str) -> Vec<office_files.Relation
     p.relations(part) catch { office_files.Error { message } => fail error(message) }
 }
 
+/// The part that a relation of another part leads to, for one inside the file. A drawing with thousands of charts has as many
+/// relations, so only the one that is asked for is read.
+fn linked_part(p: office_files.Package, owner: str, id: str) -> Option<str> fails { Error } {
+    let list = office_files.relations_path(owner)
+    if !p.has(list) { return .None }
+    let text = p.text(list) catch { office_files.Error { message } => fail error(message) }
+    if relation_text(text, id) is .Some(own) {
+        let found = office_files.read_relations(own, owner) catch { office_files.Error { .. } => [] }
+        if found.len() == 1 && found[0].id == id && !found[0].is_external && found[0].path != "" { return .Some(p.spelled(found[0].path)) }
+    }
+    for link in relations_of(p, owner)? { if link.id == id && !link.is_external { return .Some(link.path.clone()) } }
+    .None
+}
+
+/// The entry of a list of relations with this id, when it is easy to see.
+fn relation_text(text: str, id: str) -> Option<str> {
+    // Comments and the like can hold what looks like an entry.
+    if text.contains("<!") { return .None }
+    let at = text.find(" Id=\"$id\"") catch { NotFound { .. } => return .None }
+    let start = at
+    while start > 0 && text.byte(start) != '<' { start -= 1 }
+    let end = text.find_from("/>", at) catch { NotFound { .. } => return .None }
+    .Some(text[start..end + 2].clone())
+}
+
 fn copied(mut x: office_files.Xml, id: office_files.NodeId) -> office_files.NodeId fails { Error } {
     x.clone_subtree(id) catch { office_files.Error { message } => fail error(message) }
 }

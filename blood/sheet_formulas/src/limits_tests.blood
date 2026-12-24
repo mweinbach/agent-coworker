@@ -137,3 +137,63 @@ test "the day that never was, and the first year" {
     for row in 0u32..7 { shown.push(shown_at(book, row, 0)) }
     assert std.text.join(shown, " ") == "0 1904 43830 \"1904-01-01\" 6 #NUM! 1"
 }
+
+/// Gives the formula of a cell an array to fill, which can have any size when it spills.
+fn fill_with(mut book: sheet_model.Workbook, area: str, spills: bool) {
+    let own = sheet_model.Area.parse(area) ?? sheet_model.Area.cell(0, 0)
+    book.sheets[0].rows.set_extra(own.top, own.left, sheet_model.CellExtra { array: .Some(own), spills })
+}
+
+test "circles go through arrays too" {
+    // Each cell of the array counts by itself, and what uses it comes after.
+    let book = sheet_with(["A1: 1", "A2: 2", "B1: =B1:B2+A1:A2", "C1: =SUM(B1:B2)", "D1: =D1+C1*0"])
+    fill_with(mut book, "B1:B2", false)
+    book.iteration = .Some(sheet_model.Iteration { count: 10, change: 0.001 })
+    let formulas = Formulas.new()
+    let outcome = recalculate_all(mut book, SOME_TIME, mut formulas)
+    assert outcome.kept.is_empty() && shown_at(book, 0, 1) == "10" && shown_at(book, 1, 1) == "20" && shown_at(book, 0, 2) == "30"
+    let next = recalculate(mut book, [cell_place(0, "A2")], SOME_TIME, mut formulas)
+    assert shown_at(book, 0, 1) == "20" && shown_at(book, 1, 1) == "40" && shown_at(book, 0, 2) == "60" && next.changed.len() == 3
+    // A circle over a plain cell and an array that ends when nothing changes much.
+    let both = sheet_with(["A1: =SUM(B1:B3)/6+1", "B1: =A1*{1;1;1}"])
+    fill_with(mut both, "B1:B3", false)
+    both.iteration = .Some(sheet_model.Iteration { count: 1000, change: 0.0000000000001 })
+    assert all_of(mut both).kept.is_empty() && shown_at(both, 0, 0) == "2" && shown_at(both, 2, 1) == "2"
+    // Without the setting it is a mistake as before.
+    both.iteration = .None
+    assert all_of(mut both).kept.len() == 2
+}
+
+test "an array in a circle can grow" {
+    let book = sheet_with(["A1: =MIN(5,COUNT(B1:B9)+1)", "B1: =SEQUENCE(A1)", "C1: =SUM(B1:B9)", "D1: =B5*2"])
+    fill_with(mut book, "B1", true)
+    book.iteration = .Some(sheet_model.Iteration { count: 100, change: 0.001 })
+    let outcome = all_of(mut book)
+    assert outcome.kept.is_empty() && shown_at(book, 0, 0) == "5" && shown_at(book, 4, 1) == "5" && shown_at(book, 0, 2) == "15" && shown_at(book, 0, 3) == "10"
+    // One that never settles ends all the same.
+    let restless = sheet_with(["A1: =MOD(COUNT(B1:B9),3)+1", "B1: =SEQUENCE(A1)", "C1: =SUM(B1:B9)"])
+    fill_with(mut restless, "B1", true)
+    restless.iteration = .Some(sheet_model.Iteration { count: 32_767, change: 0.0 })
+    assert all_with_little_work(mut restless).calculated > 100
+    // Large arrays in circles use up the work and not the day.
+    let large = sheet_with(["A1: =A1+SUM(C:C)", "C1: =A1+ROW(1:1000000)"])
+    fill_with(mut large, "C1:C1000000", false)
+    large.iteration = .Some(sheet_model.Iteration { count: 32_767, change: 0.0 })
+    assert all_with_little_work(mut large).calculated > 0
+}
+
+test "a workbook can calculate with what it displays" {
+    let book = sheet_with(["A1: 1.25", "A2: =A1/3", "A3: =A2*3", "A4: =A1/3*3", "B1: =A2:A3*1.111", "C1: =1/3"])
+    fill_with(mut book, "B1:B2", false)
+    book.styles.push(sheet_model.Style { number_format: "0.00" })
+    book.styles.push(sheet_model.Style { number_format: "0%" })
+    let looks: [(u32, u32, u32)] = [(1, 0, 1), (2, 0, 2), (0, 1, 1)]
+    for (row, col, style) in looks { book.sheets[0].rows.set_style(row, col, style) }
+    book.as_displayed = true
+    let _ = all_of(mut book)
+    assert shown_at(book, 1, 0) == "0.42" && shown_at(book, 2, 0) == "1.26" && shown_at(book, 3, 0) == "1.25"
+    assert shown_at(book, 0, 1) == "0.47" && shown_at(book, 1, 1) == "1.39986" && shown_at(book, 0, 2) == "0.333333333"
+    book.as_displayed = false
+    let _ = all_of(mut book)
+    assert shown_at(book, 1, 0) == "0.416666667" && shown_at(book, 2, 0) == "1.25"
+}

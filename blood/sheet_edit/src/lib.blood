@@ -11,10 +11,26 @@
 /// fit their text need fonts: [[Editor.edit_with_fonts]] takes those of the caller, and [[Editor.edit]] the ones that every
 /// program has.
 ///
+/// What the author of a workbook restricts holds for operations as it does for a person in Excel: locked cells of a protected sheet, what
+/// the protection allows, ranges that anybody may change, and the list of sheets. [[Editor.set_restraint]] overrides it when a caller
+/// means to, and [[Restraint]].Checked is for the operations of a macro, which `sheet_macros` has looked at already. `guard.blood` has
+/// the rules: a new operation needs an arm in `need_of`. Those on drawings, slicers and pivot tables are compared before and after, so
+/// that none slips past. Going back and forward with [[Editor.restore]] is not checked.
+///
 /// A .csv or .tsv file is a [[TextFile]]: it keeps the lines that no operation touches byte for byte, and takes only operations
 /// on cells, rows and columns.
 ///
 /// Different from Rust on purpose:
+/// - The report says when a pivot table still has the data that cells had before, as it stays in the file until a refresh. With
+///   `forget`, a refresh also takes out names that the data no longer has, which Excel and Rust keep. See `left_data`.
+/// - Copied texts keep the looks of their parts and how they are read aloud, and a typed text doesn't take the latter from another cell
+///   with the same letters. In Rust it is the other way round.
+/// - In a workbook that calculates with what it displays, typed numbers and those that get another number format lose the digits
+///   that aren't shown, for good, as Excel does it. The step of the format says so. No operation turns this on or off.
+/// - Operations keep to protected sheets and to a protected list of sheets, and say what the author allows. In Rust they change
+///   everything. A range with its own password stays closed, as only Excel can ask for that password.
+/// - `calculation` sets how formulas in circles are calculated, and `change_table` can take the names of the columns out of the sheet and
+///   bring them back. Rust has neither.
 /// - `insert_cells` and `delete_cells` move a block of cells down, up, right or left, `add_table_rows` and `delete_table_rows` change the
 ///   rows of a table, and `rename_table_column` works without a row of names. Rust has none of these. Everything that names the cells
 ///   follows, see `sliding`, and what would tear merged cells, an array, a table or a pivot table is refused.
@@ -46,7 +62,10 @@
 /// - Only formulas that use a name, a table or a sheet are written again when it changes. Rust also takes apart all shared
 ///   formulas and what-if tables.
 /// - Copied input rules can't reach past the edge of the sheet. Their texts are escaped, and a choice such as 3.0 is a 3.
-/// - A conditional format has all borders that were asked for.
+/// - A conditional format has all borders that were asked for. Rules can be changed, ordered, stopped behind and deleted one by one, count
+///   for several areas, and have all details of data bars and icons. Rust only adds rules and deletes those of an area.
+/// - Copied cells take their conditional formats along, and clearing the formats of cells clears these too, as in Excel. Rules that go to
+///   another sheet come after those that it has.
 /// - A table that gets other cells: the filter leaves out the totals, columns of the filter move along, merged cells and the
 ///   edge of the sheet are in the way, and a formula in the totals is kept as Excel writes it. A table can't lose its totals
 ///   when it has nothing else. The names of columns follow their headers after every call.

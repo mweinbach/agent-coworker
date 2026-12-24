@@ -106,9 +106,11 @@ pub struct CellExtra {
     pub rich: Vec<RichRun> = []
     /// The text the author saw, for formats that store it.
     pub shown: Option<str> = .None
+    /// How the text is read aloud, for Japanese, Chinese and Korean, when the file says so.
+    pub sound: Option<str> = .None
 }
 
-pub fn CellExtra.is_empty(e: CellExtra) -> bool { e.array.is_none() && !e.spills && e.rich.is_empty() && e.shown.is_none() }
+pub fn CellExtra.is_empty(e: CellExtra) -> bool { e.array.is_none() && !e.spills && e.rich.is_empty() && e.shown.is_none() && e.sound.is_none() }
 
 /// A cell with everything that belongs to it, to take it to another sheet or to make one from nothing.
 @derive(Eq, Show)

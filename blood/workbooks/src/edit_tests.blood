@@ -11,7 +11,7 @@ fn bundled() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_font
 fn change(source: str, bytes: [u8], output: str, ops: str) -> EditedFile fails { Error } {
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = bundled()
-        edit_file(bytes.to_vec(), source, output, ops_of(ops)?, .None, NOON, going(), mut fonts)?
+        edit_file(bytes.to_vec(), source, output, ops_of(ops)?, .None, Permission {}, NOON, going(), mut fonts)?
     }
 }
 
@@ -307,6 +307,8 @@ test "an open file of an older format becomes a new one" {
             let (notes, kind) = (f.notes(), f.kind())
             let old = shown_cells(f.book())
             assert f.needs_new_name() && kind != .Xlsx
+            // Sheets of old files are protected, too.
+            f.permit(Permission { restrictions: .Override })
             let start = f.version()
             let sheet = f.book().sheets[0].name.clone()
             let _ = f.edit(ops_of("{\"op\":\"set\",\"sheet\":\"$sheet\",\"range\":\"H40\",\"value\":1}")?, NOON, going(), mut fonts)?
@@ -344,8 +346,8 @@ test "threads give the same files" {
         let other = ops_of(r#"{"op":"set","range":"Sales!C2","value":0}"#)?
         let cases = [("a.xlsx", large.clone(), "a.xlsx", ops.clone()), ("a.csv", many_rows(3_000), "a.csv", ops), ("a.xls", old, "a.xlsx", other)]
         for (name, bytes, output, own) in cases {
-            let plain = edit_file(bytes.clone(), name, output, own, .None, NOON, going(), mut fonts)?
-            let shared = edit_file_together(bytes.clone(), name, output, own, .None, NOON, going(), mut fonts)?
+            let plain = edit_file(bytes.clone(), name, output, own, .None, Permission {}, NOON, going(), mut fonts)?
+            let shared = edit_file_together(bytes.clone(), name, output, own, .None, Permission {}, NOON, going(), mut fonts)?
             assert plain.bytes == shared.bytes && report_words(plain.report) == report_words(shared.report)
 
             let f = open_file(bytes.clone(), name, NOON, going(), mut fonts)?
@@ -362,4 +364,24 @@ test "threads give the same files" {
         stopped.stop()
         assert words(try open_file_together(large, "a.xlsx", NOON, stopped, mut fonts)) == office_files.STOPPED
     }
+}
+
+test "a formula tells the path of the file that is saved" {
+    let ops = r#"{"op":"set","range":"More!A1","value":"=CELL(\"filename\",A1)"}"#
+    for (output, wanted) in [("/tmp/x y/b.xlsx", "/tmp/x y/[b.xlsx]More"), ("C:\\Data\\b.xlsx", "C:\\Data\\[b.xlsx]More")] {
+        let bytes = change("/tmp/a.xlsx", two_sheets()?, output, ops)?.bytes
+        let own = open(bytes.clone(), output, NOON, going())?
+        assert own.name == "b.xlsx" && own.book.path == .Some(output.clone())
+        let value = own.book.sheets[1].value(0, 0)
+        assert value == sheet_model.Value.Text(wanted.clone())
+        assert open(bytes, "b.xlsx", NOON, going())?.book.path.is_none()
+    }
+}
+
+test "whoever changes the data of a pivot table hears that it has the old one" {
+    let made = change("a.xlsx", two_sheets()?, "a.xlsx", r#"{"op":"set","range":"More!A1","values":[["Who","Pay"],["Ann",5],["Bob",6]]},{"op":"create_pivot","source":"More!A1:B3","sheet":"Sums","rows":["Who"],"values":["Pay"]}"#)?
+    assert made.notes == []
+    let cleared = change("a.xlsx", made.bytes, "a.xlsx", r#"{"op":"clear","range":"More!A2:B2"}"#)?
+    assert cleared.notes == ["The pivot table \"PivotTable1\" still has the data from before the change, and so has the file. refresh_pivot takes over what the cells have now."]
+    assert change("a.xlsx", cleared.bytes, "a.xlsx", r#"{"op":"refresh_pivot","forget":true}"#)?.notes == []
 }

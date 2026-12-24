@@ -54,7 +54,11 @@ pub fn answer(book: sheet_model.Workbook, question: Question) -> str fails { Err
         }
         return sheet_parts.find_text(book, query, only, MAX_MATCHES)
     }
-    if place.sheet.is_none() && place.area.is_none() { return overview(book) }
+    if place.sheet.is_none() && place.area.is_none() {
+        let out = overview(book)
+        push_restrictions(mut out, book)
+        return out
+    }
     let sheet = book.sheets[find_sheet(book, place.sheet)?.to_u64()]
     let used = sheet.used_area() ?? return "Sheet \"${sheet.name}\" is empty."
     let area = place.area ?? used
@@ -77,6 +81,7 @@ pub fn answer(book: sheet_model.Workbook, question: Question) -> str fails { Err
     if !merges.is_empty() { out.push("Merged: ${std.text.join(merges, ", ")}\n") }
     if question.with_formats { out.push(sheet_parts.formats(book, sheet, area)) }
     for note in book.notes { out.push("Note: $note\n") }
+    push_restrictions(mut out, book)
     out
 }
 

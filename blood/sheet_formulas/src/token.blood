@@ -16,6 +16,40 @@ pub struct Corner {
     pub col: Option<u32> = .None
     pub row_fixed: bool = false
     pub col_fixed: bool = false
+    /// Whether an area leaves out the empty rows and columns on this side, as the first corner of `A1.:B9` says.
+    pub trims: bool = false
+}
+
+/// Where an area leaves out empty rows and columns at its edges, which dots beside its colon say.
+@derive(Copy, Eq, Show)
+pub enum Trimmed {
+    No
+    /// `A1.:B9`
+    Leading
+    /// `A1:.B9`
+    Trailing
+    /// `A1.:.B9`
+    Both
+}
+
+/// What stands between the corners of an area.
+pub fn Trimmed.colon(t: Trimmed) -> str {
+    match t {
+        .No => ":"
+        .Leading => ".:"
+        .Trailing => ":."
+        .Both => ".:."
+    }
+}
+
+/// The function that files have instead of the dots, without its prefix.
+fn Trimmed.function(t: Trimmed) -> Option<str> {
+    match t {
+        .No => .None
+        .Leading => .Some("_TRO_LEADING")
+        .Trailing => .Some("_TRO_TRAILING")
+        .Both => .Some("_TRO_ALL")
+    }
 }
 
 /// A cell or area as written, with its dollar signs.
@@ -23,6 +57,21 @@ pub struct Corner {
 pub struct Reference {
     pub first: Corner
     pub last: Option<Corner> = .None
+}
+
+pub fn Reference.trimmed(r: Reference) -> Trimmed {
+    let last = r.last ?? return .No
+    if r.first.trims { if last.trims { .Both } else { .Leading } } else if last.trims { .Trailing } else { .No }
+}
+
+/// The same area with other dots beside its colon.
+pub fn Reference.with_dots(r: Reference, t: Trimmed) -> Reference {
+    let new = r
+    let last = r.last ?? return r
+    new.first.trims = t is .Leading | .Both
+    last.trims = t is .Trailing | .Both
+    new.last = .Some(last)
+    new
 }
 
 pub fn Reference.area(r: Reference) -> sheet_model.Area {
@@ -49,7 +98,7 @@ pub fn Corner.push(c: Corner, mut s: str) {
 pub fn Reference.push(r: Reference, mut s: str) {
     r.first.push(mut s)
     if r.last is .Some(last) {
-        s.push(":")
+        s.push(r.trimmed().colon())
         last.push(mut s)
     }
 }
@@ -408,14 +457,21 @@ fn is_continued(b: [u8], at: u64) -> bool { byte_at(b, at) is '(' | '!' | '[' }
 
 /// Reads a reference whose first word goes from `start` to `end`.
 fn reference_at(b: [u8], text: str, start: u64, end: u64) -> Option<Found> {
-    let first = read_corner(b, start, end) ?? return .None
-    if byte_at(b, end) == ':' {
+    let is_area = byte_at(b, end) == ':'
+    // The dots of `A1.:.B9` belong to the words around the colon.
+    let has_dot = is_area && end > start && b[end - 1] == '.'
+    let first = read_corner(b, start, if has_dot { end - 1 } else { end }) ?? return .None
+    if is_area {
         let last_end = word_end(b, text, end + 1)
-        if read_corner(b, end + 1, last_end) is .Some(last) {
+        let has_last_dot = byte_at(b, end + 1) == '.'
+        if read_corner(b, if has_last_dot { end + 2 } else { end + 1 }, last_end) is .Some(last) {
             if last.row.is_some() == first.row.is_some() && last.col.is_some() == first.col.is_some() && !is_continued(b, last_end) {
+                first.trims = has_dot
+                last.trims = has_last_dot
                 return .Some(Found { reference: Reference { first, last: .Some(last) }, end: last_end })
             }
         }
+        if has_dot { return .None }
     }
     if first.row.is_none() || first.col.is_none() || is_continued(b, end) { return .None }
     .Some(Found { reference: Reference { first }, end })

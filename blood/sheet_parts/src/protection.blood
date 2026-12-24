@@ -13,6 +13,7 @@ pub const SALT_SIZE: u64 = 16
 
 /// The attributes of a password: its algorithm, hash, salt and spins, and the short checksum.
 const SHEET_NAMES: [str; 5] = ["algorithmName", "hashValue", "saltValue", "spinCount", "password"]
+const FILE_NAMES: [str; 5] = ["algorithmName", "hashValue", "saltValue", "spinCount", "reservationPassword"]
 const WORKBOOK_NAMES: [str; 5] = [
     "workbookAlgorithmName", "workbookHashValue", "workbookSaltValue", "workbookSpinCount", "workbookPassword",
 ]
@@ -222,6 +223,14 @@ pub fn write_edit_range(name: str, area: sheet_model.Area, password: Option<shee
 pub fn read_lock(x: office_files.Xml, root: office_files.NodeId) -> sheet_model.WorkbookLock {
     let .Some(id) = x.child(root, "workbookProtection") else { return sheet_model.WorkbookLock {} }
     sheet_model.WorkbookLock { structure: is_on(x, id, "lockStructure", false), password: read_password(x, id, WORKBOOK_NAMES) }
+}
+
+/// What the author of a file says about changing it, from the root of its main part.
+pub fn read_write_lock(x: office_files.Xml, root: office_files.NodeId) -> sheet_model.WriteLock {
+    let .Some(id) = x.child(root, "fileSharing") else { return sheet_model.WriteLock {} }
+    sheet_model.WriteLock {
+        password: read_password(x, id, FILE_NAMES), is_reading_recommended: is_on(x, id, "readOnlyRecommended", false), user: x.attr(id, "userName") ?? ""
+    }
 }
 
 /// Puts a lock into the `workbookProtection` of a workbook, which can also hold other settings.

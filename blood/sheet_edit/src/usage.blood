@@ -5,7 +5,7 @@ namespace sheet_edit
 @derive(Eq, Show)
 pub struct Usage { pub name: str, pub example: str, pub more: str }
 
-pub const USAGE: [Usage; 67] = [
+pub const USAGE: [Usage; 70] = [
     Usage {
         name: "set"
         example: "{\"op\":\"set\",\"range\":\"Budget!B2:C3\",\"values\":[[\"Rent\",1200],[\"Total\",\"=SUM(C2:C2)\"]]}"
@@ -99,7 +99,7 @@ pub const USAGE: [Usage; 67] = [
     Usage {
         name: "protect_sheet"
         example: "{\"op\":\"protect_sheet\",\"sheet\":\"Budget\",\"allow\":[\"select_locked\",\"select_unlocked\",\"format_cells\"]}"
-        more: "Excel then lets people change only cells with the format \"locked\": false. Optional: \"password\". \"allow\" can have select_locked, select_unlocked (both are usual), format_cells, format_columns, format_rows, insert_columns, insert_rows, insert_links, delete_columns, delete_rows, sort, filter, pivot_tables, objects, scenarios. Operations here still work on a protected sheet."
+        more: "Excel then lets people change only cells with the format \"locked\": false. Optional: \"password\". \"allow\" can have select_locked, select_unlocked (both are usual), format_cells, format_columns, format_rows, insert_columns, insert_rows, insert_links, delete_columns, delete_rows, sort, filter, pivot_tables, objects, scenarios. Operations then keep to it as well, also in the same call: change the cells before you protect them."
     }
     Usage {
         name: "unprotect_sheet"
@@ -125,6 +125,11 @@ pub const USAGE: [Usage; 67] = [
         name: "document_properties"
         example: "{\"op\":\"document_properties\",\"title\":\"Budget 2026\",\"keywords\":\"costs\",\"custom\":{\"Version\":3}}"
         more: "Also: subject, comments, category. An empty text removes one. In \"custom\", a value is a text, a number, or true or false, and null removes it."
+    }
+    Usage {
+        name: "calculation"
+        example: "{\"op\":\"calculation\",\"circles\":true,\"rounds\":100,\"change\":0.001}"
+        more: "With \"circles\", formulas that use their own result are calculated in rounds, until no value changes by more than \"change\" or after \"rounds\" of them (1 to 32767). Without it, such formulas are an error."
     }
     Usage {
         name: "note"
@@ -199,7 +204,7 @@ pub const USAGE: [Usage; 67] = [
     Usage {
         name: "change_table"
         example: "{\"op\":\"change_table\",\"name\":\"Costs\",\"totals\":true,\"column_totals\":{\"Item\":\"Total\",\"Cost\":\"sum\"}}"
-        more: "Give only what changes: \"new_name\" (formulas follow), \"style\" (\"none\" for no style), \"row_stripes\", \"column_stripes\", \"first_column\", \"last_column\", \"filter_button\", \"totals\" (a row of totals below), and \"column_totals\", which has for each column sum, average, count, count_numbers, max, min, std_dev, var, none, a formula that starts with =, or a text."
+        more: "Give only what changes: \"new_name\" (formulas follow), \"style\" (\"none\" for no style), \"row_stripes\", \"column_stripes\", \"first_column\", \"last_column\", \"filter_button\", \"header_row\" (false takes the names of the columns out of the sheet, true brings them back), \"totals\" (a row of totals below), and \"column_totals\", which has for each column sum, average, count, count_numbers, max, min, std_dev, var, none, a formula that starts with =, or a text."
     }
     Usage {
         name: "add_table_column"
@@ -224,7 +229,17 @@ pub const USAGE: [Usage; 67] = [
     Usage {
         name: "conditional_format"
         example: "{\"op\":\"conditional_format\",\"range\":\"Budget!D2:D40\",\"rule\":{\"type\":\"cell\",\"operator\":\"<\",\"value\":0},\"format\":{\"color\":\"#9C0006\",\"fill\":\"#FFC7CE\"}}"
-        more: "Rule types: cell (operator >, >=, <, <=, =, <>, between, not_between; value, value2), formula (formula), text (operator, text), top (count, percent, bottom), average (below), duplicates (unique), blanks (filled), errors, and without a format: color_scale (colors), data_bar (color), icons (set such as \"3Arrows\", reverse)."
+        more: "Rule types: cell (operator >, >=, <, <=, =, <>, between, not_between; value, value2), formula (formula, for the first cell of the range), text (operator, text), top (count, percent, bottom), average (below, equal, deviations 1 to 3), duplicates (unique), blanks (filled), errors (without), dates (period such as last_week, today, this_month), and without a format: color_scale (colors, or points from low to high), data_bar (color, min, max, gradient, border, negative_color, negative_border, axis, axis_color, direction, min_length, max_length, show_value), icons (set such as \"3Arrows\", reverse, show_value, points from the lowest icon on). A point is {\"type\":\"percent\",\"value\":50}, with the types min, max, auto (only for bars), number, percent, percentile, formula, and with \"color\" in a scale, or with \"above\": true and an own \"icon\" such as \"3Flags 2\" or \"none\" for icons. The range can be several, as in \"Budget!A2:A9,C2:C9\". \"stop\": true keeps later rules from cells that match, and \"priority\": 1 puts the rule before all others; without it the rule comes last."
+    }
+    Usage {
+        name: "change_conditional_format"
+        example: "{\"op\":\"change_conditional_format\",\"sheet\":\"Budget\",\"number\":1,\"rule\":{\"value\":100},\"stop\":true}"
+        more: "\"number\" counts the conditional formats of the sheet in the order in which they count, as reading the workbook lists them. What is not given stays: \"range\", \"rule\" (only the details that change, or all of a rule of another type), \"format\", \"stop\", and \"priority\" for another place in the order."
+    }
+    Usage {
+        name: "delete_conditional_format"
+        example: "{\"op\":\"delete_conditional_format\",\"sheet\":\"Budget\",\"number\":1}"
+        more: "The later ones then have a number less."
     }
     Usage {
         name: "clear_conditional_formats"
@@ -294,12 +309,12 @@ pub const USAGE: [Usage; 67] = [
     Usage {
         name: "change_pivot"
         example: "{\"op\":\"change_pivot\",\"name\":\"PivotTable1\",\"rows\":[\"Region\"],\"values\":[\"Sales\",{\"field\":\"Sales\",\"name\":\"Share\",\"show_as\":\"percent_of_total\"}],\"fields\":{\"Region\":{\"sort\":\"descending\",\"sort_by\":\"Sum of Sales\",\"hide\":[\"North\"]}}}"
-        more: "Give only what changes. \"rows\", \"columns\", \"filters\", and \"values\" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. \"show_as\": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with \"base_field\" and \"base_item\" where one is needed. \"fields\" has settings by field: sort (ascending, descending, manual), sort_by, sort_in: {\"Product\": \"Lamp\"} to sort by the values of one column or row, show or hide (items), order, collapsed, subtotals, caption, show_empty, layout, subtotals_at (top, bottom), repeat_labels, blank_lines, filter, calculated items such as {\"Coast\": \"=North+South\"} (null removes one), and group: {\"by\": [\"years\",\"months\"], \"start\": \"2024-01-01\", \"end\": \"2025-01-01\"} for dates, where the end is the first day that is left out, {\"by\": 7} for groups of days, {\"by\": 10, \"start\": 0, \"end\": 100} for numbers, {\"groups\": {\"West\": [\"CA\",\"OR\"]}} for others, or null. A filter is {\"by\": \"label\", \"is\": \"begins_with\", \"value\": \"A\"}, {\"by\": \"date\", \"is\": \"between\", \"value\": \"2024-01-01\", \"and\": \"2024-03-31\"} or a period such as this_month, last_quarter, year_to_date, quarter_1, january, {\"by\": \"value\", \"of\": \"Sum of Sales\", \"is\": \">=\", \"value\": 40}, {\"by\": \"top\", \"of\": \"Sum of Sales\", \"count\": 10} with \"bottom\", \"percent\", or \"sum\" as other choices, or null. Also: \"source\", \"new_name\", \"calculated\": {\"Margin\": \"=Sales-Costs\"} (null removes one), \"layout\" (compact, outline, tabular), \"total_row\", \"total_column\", \"subtotals\" (top, bottom, none), \"repeat_labels\", \"merge_labels\", \"blank_lines\", \"style\", \"row_stripes\", \"column_stripes\"."
+        more: "Give only what changes. \"rows\", \"columns\", \"filters\", and \"values\" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. \"show_as\": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with \"base_field\" and \"base_item\" where one is needed. \"fields\" has settings by field: sort (ascending, descending, manual), sort_by, sort_in: {\"Product\": \"Lamp\"} to sort by the values of one column or row, show or hide (items), order, collapsed, subtotals, caption, show_empty, layout, subtotals_at (top, bottom), repeat_labels, blank_lines, filter, calculated items such as {\"Coast\": \"=North+South\"} (null removes one), and group: {\"by\": [\"years\",\"months\"], \"start\": \"2024-01-01\", \"end\": \"2025-01-01\"} for dates, where the end is the first day that is left out, {\"by\": 7} for groups of days, {\"by\": 10, \"start\": 0, \"end\": 100} for numbers, {\"groups\": {\"West\": [\"CA\",\"OR\"]}} for others, or null. \"several\": true lets one of \"filters\" show several items, which \"show\" or \"hide\" then choose. A filter is {\"by\": \"label\", \"is\": \"begins_with\", \"value\": \"A\"}, {\"by\": \"date\", \"is\": \"between\", \"value\": \"2024-01-01\", \"and\": \"2024-03-31\"} or a period such as this_month, last_quarter, year_to_date, quarter_1, january, {\"by\": \"value\", \"of\": \"Sum of Sales\", \"is\": \">=\", \"value\": 40}, {\"by\": \"top\", \"of\": \"Sum of Sales\", \"count\": 10} with \"bottom\", \"percent\", or \"sum\" as other choices, or null. Also: \"source\", \"new_name\", \"calculated\": {\"Margin\": \"=Sales-Costs\"} (null removes one), \"layout\" (compact, outline, tabular), \"total_row\", \"total_column\", \"subtotals\" (top, bottom, none), \"repeat_labels\", \"merge_labels\", \"blank_lines\", \"style\", \"row_stripes\", \"column_stripes\"."
     }
     Usage {
         name: "refresh_pivot"
         example: "{\"op\":\"refresh_pivot\",\"name\":\"PivotTable1\"}"
-        more: "Reads the data again. Without a name, all pivot tables are refreshed, or those of \"sheet\". A pivot table on another workbook, a database, or another connection takes new rows from a workbook or CSV file with \"from_file\": \"sales.xlsx\", and \"source\" such as \"Data!A1:F200\" when the file has several sheets. The columns need the same headings. Without that, its layout, filters, and sorting still work, with the copy of the data in the file."
+        more: "Reads the data again. Without a name, all pivot tables are refreshed, or those of \"sheet\". The lists of its fields keep names that the data no longer has, as in Excel; \"forget\": true takes them out of the file. A pivot table on another workbook, a database, or another connection takes new rows from a workbook or CSV file with \"from_file\": \"sales.xlsx\", and \"source\" such as \"Data!A1:F200\" when the file has several sheets. The columns need the same headings. Without that, its layout, filters, and sorting still work, with the copy of the data in the file."
     }
     Usage {
         name: "add_slicer"

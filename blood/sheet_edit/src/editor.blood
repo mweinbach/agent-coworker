@@ -6,7 +6,7 @@
 /// - Everything else changes in the trees of the file. The part of the model that shows it is marked as old, and
 ///   [[Editor.refresh]] reads that part again before the operations are done.
 ///
-/// To add an operation, give it an arm in [[Editor.apply]]. What has to happen once after all operations of a call is in
+/// To add an operation, give it an arm in [[Editor.apply]], and one in [[Editor.need_of]] for protected sheets. What has to happen once after all operations of a call is in
 /// [[Editor.settle]].
 namespace sheet_edit
 
@@ -27,6 +27,8 @@ pub struct Editor {
     pub book: sheet_model.Workbook
     formulas: sheet_formulas.Formulas
     formats: sheet_model.FormatCache
+    /// How many numbers a new look took digits from, as [[sheet_model.Workbook.as_displayed]] has it.
+    rounded: u64 = 0
     /// In the order of the sheets.
     states: Vec<SheetState> = []
     next_id: u64 = 1
@@ -58,11 +60,23 @@ pub struct Editor {
     worked: u64 = 0
     /// How often passwords were hashed in this call.
     spins: u64 = 0
+    /// See `guard.blood`.
+    restraint: Restraint = .Respect
+    rules: Rules = Rules {}
+    last_chart: sheet_drawings.KnownChart = sheet_drawings.KnownChart.none()
     moment: sheet_formulas.Moment = sheet_formulas.Moment {}
     /// The time in the file before this call.
     last_now: Option<f64> = .None
     /// Files that the next call can read for its pivot tables.
     given: Vec<GivenBook> = []
+    /// The conditional formats that the last call made, and those that it wrote anew.
+    pub rule_steps: Vec<RuleStep> = []
+    /// The cells that pivot tables have copies of, see [[Editor.find_stored]].
+    stored: Vec<StoredCells> = []
+    /// The caches that were read again in this call.
+    renewed: Vec<str> = []
+    /// Whether the refresh that runs drops the names that the data no longer has.
+    forgets: bool = false
     change: Change
     history: History = History {}
     /// The file from before this call, only when there is something to redo: any change takes that out of the file.
@@ -103,6 +117,15 @@ struct SheetState {
     pivots: Option<Vec<PivotPart>> = .None
 }
 
+/// A conditional format of a file that is open: the place of its sheet in the file, which stays when sheets move, and the place of
+/// its element.
+@derive(Copy, Eq, Ord, Show)
+pub struct RuleMark { pub text: u64, pub node: u64 }
+
+/// A conditional format that an operation made. `old` is the one whose place it took, when it was only changed.
+@derive(Copy, Eq, Show)
+pub struct RuleStep { pub op: u64 = 0, pub old: Option<RuleMark> = .None, pub new: RuleMark }
+
 /// What the editor has to know about a table.
 @derive(Eq, Show)
 struct TableFile {
@@ -142,6 +165,8 @@ pub struct EditReport {
     pub kept_total: u64 = 0
     /// Cells that show an error now and did not before, with the error.
     pub new_errors: Vec<CellNote> = []
+    /// What else is good to know, in whole sentences: pivot tables that still have the data that a cell had before.
+    pub notes: Vec<str> = []
 }
 
 pub struct Edited { pub bytes: Vec<u8>, pub report: EditReport }
@@ -268,6 +293,9 @@ fn Editor.begin(mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment) fai
     if ops.len == 0 { fail error("There are no operations. Give at least one.") }
     if ops.len > MAX_OPS { fail error("At most $MAX_OPS operations fit in one call.") }
     e.start()
+    e.find_rules()
+    e.rule_steps.clear()
+    e.find_stored()
     // On another day, filters by time can show other rows in slicers.
     if std.f64.floor(e.file.now) != std.f64.floor(moment.now) { e.old.slicers = true }
     e.last_now = .Some(e.file.now)
@@ -281,12 +309,15 @@ fn Editor.run(
     // What changes in charts from here on is found by comparing with this state.
     e.refresh_charts([])?
     let before = e.look_before()
+    e.last_chart = sheet_drawings.KnownChart.none()
     let report = EditReport {}
     for i in 0..ops.len {
-        let step = e.apply(ops[i].action, mut fonts) catch {
+        let known_rules = e.rule_steps.len()
+        let step = e.apply_guarded(ops[i].action, mut fonts) catch {
             Error { message } => fail error("Operation ${i + 1} (${ops[i].name}): $message Nothing was changed.")
         }
         report.steps.push(step)
+        for k in known_rules..e.rule_steps.len() { e.rule_steps[k].op = i }
     }
     e.settle(before, mut report) { text, font => measure(mut fonts, text, font) }?
     // Nothing is left to do for the charts. They only learn about this version, as earlier ones can be gone soon.
@@ -304,6 +335,17 @@ pub fn Editor.save(mut e: Editor) -> Vec<u8> fails { Error } {
 pub fn Editor.save_together(mut e: Editor, progress: office_files.Progress) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     e.find_left_texts()
     e.file.save_together(progress) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// Does one operation if the author of the workbook allows it.
+fn Editor.apply_guarded(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let part = e.check_rules(action)?
+    let held = if part.is_some() { e.hold_changes()? } else { [] }
+    if !(action is .Drawing(_)) { e.last_chart = sheet_drawings.KnownChart.none() }
+    let step = e.apply(action, mut fonts)?
+    if part is .Some(name) { e.check_effects(name, held)? }
+    e.follow_rules(action)
+    step
 }
 
 /// Does one operation, and says what it did.
@@ -348,6 +390,8 @@ fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts
         .RenameTableColumn(op) => e.rename_table_column(op)?
         .DeleteTable(name) => e.delete_table(name)?
         .ConditionalFormat(op) => e.add_condition(op)?
+        .ChangeConditionalFormat(op) => e.change_condition(op)?
+        .DeleteConditionalFormat(op) => e.delete_condition(op)?
         .ClearConditionalFormats(cells) => e.clear_conditions(cells)?
         .Validation(op) => e.add_check(op)?
         .ClearValidation(cells) => e.clear_checks(cells)?
@@ -360,6 +404,7 @@ fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts
         .UnprotectWorkbook(password) => e.unprotect_workbook(password)?
         .AllowEdits(op) => e.allow_edits(op)?
         .DocumentProperties(op) => e.change_properties(op)?
+        .Calculation(op) => e.change_calculation(op)?
         .Drawing(op) => e.change_drawing(op, mut fonts)?
         .ChangeMacros(op) => e.change_macros(op)?
         .CreatePivot(op) => e.create_pivot(op)?
@@ -388,6 +433,7 @@ fn Editor.settle(
     e.fit_columns(mut report) { text, font => measure(text, font) }?
     e.look_at_slicers()
     e.refresh()?
+    e.tell_old_data(outcome, mut report)
     e.fill_report(outcome, before, mut report)
 }
 

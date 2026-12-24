@@ -115,6 +115,7 @@ fn table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64,
         "showtablestylefirstcolumn" => "first_column"
         "showtablestylelastcolumn" => "last_column"
         "showtotals" => "totals"
+        "showheaders" => { return put_headers(mut m, ask, t, truth_of(mut m, ask, value, true)?)? }
         _ => ""
     }
     if !flag.is_empty() {
@@ -137,10 +138,24 @@ fn table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64,
             change_table(mut m, ask, old, "style", json_text(if style.is_empty() { "none" } else { style }))?
         }
         "name" | "displayname" => rename_table(mut m, ask, t, text_of(mut m, ask, value)?)?
-        "showheaders" => if !truth_of(mut m, ask, value, true)? { fail vba.Fault.with(438, "Tables always show their headers here.") }
         "comment" | "summary" | "alternativetext" => vba.note(mut m, "Notes about tables were left out.")
         _ => { fail no_member() }
     }
+}
+
+/// Takes the row with the names of the columns away, or brings it back.
+fn put_headers(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, shows: bool) fails { vba.Fault } {
+    if (t.header_rows > 0) == shows { return }
+    m.app.book.refresh(ask)?
+    change_table(mut m, ask, name_in_book(m, t), "header_row", .Bool { value: shows })?
+    let now = table_at(mut m, ask, t.key)?
+    if !shows {
+        m.app.book.remember_touched(t.id, row_of(t.area, t.area.top))
+        return
+    }
+    // Without a free row above, the table went down with what is below it.
+    if now.area.top == t.area.top { m.app.book.let_follow(t.id, sheet_edit.Slide.of(row_of(t.area, t.area.top), .Down)) }
+    m.app.book.remember_touched(t.id, row_of(now.area, now.area.top))
 }
 
 fn rename_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, new: str) fails { vba.Fault } {

@@ -1,0 +1,434 @@
+/// What the author of a workbook restricted: protected sheets, and the list of sheets.
+///
+/// Every operation goes through [[Editor.check_rules]] before it changes anything, and [[Action]] is matched there without a
+/// default, so that a new operation can't slip past: what isn't known to be allowed is refused. It says of each operation what Excel
+/// says of the same change by hand. Operations whose cells are only known afterwards, such as those of pivot tables, are looked at
+/// once more in [[Editor.check_effects]], and the call is taken back as a whole.
+///
+/// A sheet that an operation of the same call protected is still open for the rest of the call: nobody but the caller restricted it.
+namespace sheet_edit
+
+/// Whether operations keep to the restrictions that the author of a workbook set.
+@derive(Copy, Eq, Show)
+pub enum Restraint {
+    Respect,
+    /// The caller has looked at each operation already, as macros do. Only passwords are still checked.
+    Checked,
+    /// Restrictions don't count. This is for the user to decide, and nothing else turns it on.
+    Override,
+}
+
+/// Areas are looked through cell by cell up to this size.
+const MAX_CHECKED: u64 = 1_000_000
+
+/// What errors about restrictions end with, before "Nothing was changed."
+const CAN_OVERRIDE: str = "The restrictions can be overridden, but only when the user says so: ask them first."
+const CAN_DO_WITHOUT: str = "The restrictions can be overridden without it, but only when the user says so: ask them first."
+
+/// Whether this is about something that the author restricted, so that asking the user can help.
+pub fn Error.is_restricted(e: Error) -> bool { e.message.contains(CAN_OVERRIDE) || e.message.contains(CAN_DO_WITHOUT) }
+
+/// The restrictions that count for the operations of a call.
+struct Rules {
+    /// The protected sheets, by the numbers of their states.
+    sheets: Vec<u64> = []
+    /// Whether the list of sheets stays as it is.
+    locks_list: bool = false
+}
+
+/// Turns the restrictions of the author off while the workbook is open, or on again. They stay in the file.
+pub fn Editor.set_restraint(mut e: Editor, to: Restraint) { e.restraint = to }
+
+pub fn Editor.restraint_now(e: Editor) -> Restraint { e.restraint }
+
+/// Whether the author restricted anything that operations can change.
+pub fn Editor.is_restricted(e: Editor) -> bool {
+    if e.book.lock.structure { return true }
+    for sheet in e.book.sheets { if sheet.protection.is_some() { return true } }
+    false
+}
+
+/// Finds the restrictions before the operations of a call.
+fn Editor.find_rules(mut e: Editor) {
+    e.rules = Rules {}
+    if e.restraint != .Respect { return }
+    e.rules.locks_list = e.book.lock.structure
+    for i in 0..e.book.sheets.len() { if e.book.sheets[i].protection.is_some() { e.rules.sheets.push(e.states[i].id) } }
+}
+
+fn Editor.is_guarded(e: Editor, sheet: u64) -> bool { e.rules.sheets.contains(e.states[sheet].id) }
+
+/// What an operation needs beyond open cells.
+enum Need {
+    Nothing
+    /// The list of sheets has to be open.
+    List
+    /// A sheet has to allow this, by its name in [[sheet_model.PROTECTION_PARTS]].
+    Part { sheet: Option<u64>, name: str }
+    /// A protected sheet never allows it.
+    Never { sheet: Option<u64> }
+    /// Which sheets it changes is only known afterwards, and these have to allow this.
+    Effect { name: str }
+}
+
+fn part(sheet: Option<u64>, name: str) -> Need { .Part { sheet, name: name.clone() } }
+
+/// The sheet of a range, or none when the operation can't find it either.
+fn Editor.sheet_in(e: Editor, range: str, sheet: Option<str>) -> Option<u64> {
+    let parts = sheet_parts.split_range(range) catch { sheet_parts.Error { .. } => return .None }
+    e.named_sheet(if parts.sheet.is_some() { parts.sheet } else { sheet })
+}
+
+fn Editor.named_sheet(e: Editor, name: Option<str>) -> Option<u64> { .Some(e.sheet_for(name) catch { Error { .. } => return .None }) }
+
+fn Editor.sheet_of_table(mut e: Editor, name: str) -> Option<u64> {
+    let (sheet, _) = e.find_table(name) catch { Error { .. } => return .None }
+    .Some(sheet)
+}
+
+fn Editor.area_in(e: Editor, range: str, sheet: Option<str>) -> Option<(u64, sheet_model.Area)> {
+    .Some(e.place(range, sheet) catch { Error { .. } => return .None })
+}
+
+/// Fails when an operation isn't allowed. Gives what the sheets that it changes have to allow, when they aren't known yet.
+/// A place that isn't there is no reason to fail here, as the operation says that better.
+fn Editor.check_rules(mut e: Editor, action: Action) -> Option<str> fails { Error } {
+    if e.rules.sheets.is_empty() && !e.rules.locks_list { return .None }
+    let cells: Vec<(u64, sheet_model.Area)> = []
+    let need = e.need_of(action, mut cells)
+    match need {
+        .Nothing => {}
+        .List => {
+            if e.rules.locks_list { fail error("The author protected the list of sheets, so none can be added, deleted, renamed, moved, hidden, or shown. $CAN_OVERRIDE") }
+        }
+        .Part { sheet, name } => { if sheet is .Some(own) { e.check_part(own, name)? } }
+        .Never { sheet } => { if sheet is .Some(own) { if e.is_guarded(own) { fail e.not_allowed(own, "The protected sheet \"${e.sheet_name(own)}\" doesn't allow this.") } } }
+        .Effect { name } => {
+            if e.rules.sheets.is_empty() { return .None }
+            return .Some(name.clone())
+        }
+    }
+    for (sheet, area) in cells { e.check_cells(sheet, area)? }
+    .None
+}
+
+/// What an operation needs, and the cells that have to be open for it.
+fn Editor.need_of(mut e: Editor, action: Action, mut cells: Vec<(u64, sheet_model.Area)>) -> Need {
+    match action {
+        .Set(op) => {
+            if op.range is .Some(range) {
+                if e.area_in(range, op.sheet) is .Some(own) {
+                    let (sheet, area) = own
+                    if op.values is .Some(values) {
+                        // The values run on from a single cell.
+                        let cols: u64 = 0
+                        for row in values { cols = std.num.max(cols, row.len()) }
+                        let bottom = std.num.min(area.top.to_u64() + std.num.max(values.len(), 1) - 1, sheet_model.MAX_ROWS.to_u64() - 1)
+                        let right = std.num.min(area.left.to_u64() + std.num.max(cols, 1) - 1, sheet_model.MAX_COLS.to_u64() - 1)
+                        area = area.union(sheet_model.Area.new(area.top, area.left, bottom.to_u32(), right.to_u32()))
+                    }
+                    cells.push((sheet, area))
+                }
+            }
+            if op.cells is .Some(named) { for own in named { if e.area_in(own.name, op.sheet) is .Some(place) { cells.push(place) } } }
+            .Nothing
+        }
+        .Clear(op) => {
+            let .Some((sheet, area)) = e.area_in(op.cells.range, op.cells.sheet) else { return .Nothing }
+            if op.what == .Contents || op.what == .Values || op.what == .All { cells.push((sheet, area)) }
+            match op.what {
+                .Contents | .Values => .Nothing
+                // Cells without a look are locked, and show their formulas.
+                .All | .Formats => if e.shows_formulas(sheet, area) { .Never { sheet: .Some(sheet) } } else { part(.Some(sheet), "format_cells") }
+                .Validation => .Never { sheet: .Some(sheet) }
+            }
+        }
+        .Copy(op) => {
+            let .Some((from, source)) = e.area_in(op.from, op.sheet) else { return .Nothing }
+            let .Some((sheet, target)) = e.area_in(op.to, op.sheet) else { return .Nothing }
+            source = e.filled_part(from, source)
+            let is_whole = target.is_all_rows() || target.is_all_cols()
+            let down = if is_whole { 1 } else { tiles(target.rows(), source.rows()) }
+            let across = if is_whole { 1 } else { tiles(target.cols(), source.cols()) }
+            let bottom = std.num.min(target.top.to_u64() + down.to_u64() * source.rows().to_u64() - 1, sheet_model.MAX_ROWS.to_u64() - 1)
+            let right = std.num.min(target.left.to_u64() + across.to_u64() * source.cols().to_u64() - 1, sheet_model.MAX_COLS.to_u64() - 1)
+            let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
+            match op.what {
+                .Validation => .Never { sheet: .Some(sheet) }
+                .Formats => {
+                    // Another look can't open cells, or show formulas.
+                    let opens = !e.every_style(from, source) { style => !style.unlocked } && e.first_locked(sheet, filled).is_some()
+                    if opens || (e.shows_formulas(sheet, filled) && !e.every_style(from, source) { style => style.hides_formula }) {
+                        .Never { sheet: .Some(sheet) }
+                    } else { part(.Some(sheet), "format_cells") }
+                }
+                .All | .Contents | .Values => {
+                    cells.push((sheet, filled))
+                    .Nothing
+                }
+            }
+        }
+        .Move(op) => {
+            let .Some((source, from)) = e.area_in(op.from, op.sheet) else { return .Nothing }
+            let .Some((target, to)) = e.area_in(op.to, .Some(e.file.sheets[source].name.clone())) else { return .Nothing }
+            let bottom = std.num.min(to.top.to_u64() + from.rows().to_u64() - 1, sheet_model.MAX_ROWS.to_u64() - 1)
+            let right = std.num.min(to.left.to_u64() + from.cols().to_u64() - 1, sheet_model.MAX_COLS.to_u64() - 1)
+            cells.push((source, from))
+            cells.push((target, sheet_model.Area.new(to.top, to.left, bottom.to_u32(), right.to_u32())))
+            .Nothing
+        }
+        // It looks at each cell that it changes.
+        .Replace(_) => .Nothing
+        .Sort(op) => {
+            let .Some(own) = e.area_in(op.cells.range, op.cells.sheet) else { return .Nothing }
+            cells.push(own)
+            part(.Some(own.0), "sort")
+        }
+        .InsertRows(op) => part(e.named_sheet(op.sheet), "insert_rows")
+        .InsertColumns(op) => part(e.named_sheet(op.sheet), "insert_columns")
+        .DeleteRows(op) => {
+            let .Some(sheet) = e.named_sheet(op.sheet) else { return .Nothing }
+            let first = std.num.min(std.num.max(op.at, 1) - 1, sheet_model.MAX_ROWS - 1)
+            let last = std.num.min(first.to_u64() + std.num.max(op.count ?? 1, 1).to_u64() - 1, sheet_model.MAX_ROWS.to_u64() - 1)
+            cells.push((sheet, sheet_model.Area.new(first, 0, last.to_u32(), sheet_model.MAX_COLS - 1)))
+            part(.Some(sheet), "delete_rows")
+        }
+        .DeleteColumns(op) => {
+            let .Some(sheet) = e.named_sheet(op.sheet) else { return .Nothing }
+            let at = column_index(op.at) catch { Error { .. } => return .Nothing }
+            let last = std.num.min(at.to_u64() + std.num.max(op.count ?? 1, 1).to_u64() - 1, sheet_model.MAX_COLS.to_u64() - 1)
+            cells.push((sheet, sheet_model.Area.new(0, at, sheet_model.MAX_ROWS - 1, last.to_u32())))
+            part(.Some(sheet), "delete_columns")
+        }
+        .InsertCells(op) | .DeleteCells(op) => .Never { sheet: e.sheet_in(op.cells.range, op.cells.sheet) }
+        .AddSheet(_) | .RenameSheet(_) | .DeleteSheet(_) | .MoveSheet(_) | .CopySheet(_) => .List
+        .SheetView(op) => if op.hidden.is_some() || op.very_hidden.is_some() { .List } else { .Nothing }
+        // Their passwords are asked for where they are taken off.
+        .ProtectSheet(_) | .UnprotectSheet(_) | .ProtectWorkbook(_) | .UnprotectWorkbook(_) => .Nothing
+        .AllowEdits(op) => .Never { sheet: if op.range is .Some(range) { e.sheet_in(range, op.sheet) } else { e.named_sheet(op.sheet) } }
+        // These are about the workbook, or about how it is shown and printed.
+        .DocumentProperties(_) | .Calculation(_) | .Freeze(_) | .DefineName(_) | .DeleteName(_) | .PageSetup(_) | .ChangeMacros(_) => .Nothing
+        .Note(op) => part(e.sheet_in(op.cells.range, op.cells.sheet), "objects")
+        .Format(op) => {
+            let .Some((sheet, area)) = e.area_in(op.cells.range, op.cells.sheet) else { return .Nothing }
+            if op.look.locked == .Some(false) && e.first_locked(sheet, area).is_some() { return .Never { sheet: .Some(sheet) } }
+            if op.look.hide_formula == .Some(false) && e.shows_formulas(sheet, area) { return .Never { sheet: .Some(sheet) } }
+            part(.Some(sheet), "format_cells")
+        }
+        .FormatText(op) => part(e.sheet_in(op.cells.range, op.cells.sheet), "format_cells")
+        .Merge(op) => .Never { sheet: e.sheet_in(op.cells.range, op.cells.sheet) }
+        .Unmerge(own) | .ClearValidation(own) => .Never { sheet: e.sheet_in(own.range, own.sheet) }
+        .Validation(op) => .Never { sheet: e.sheet_in(op.cells.range, op.cells.sheet) }
+        .Columns(op) => part(e.sheet_in(op.columns, op.sheet), "format_columns")
+        .Rows(op) => part(e.sheet_in(op.rows, op.sheet), "format_rows")
+        .Outline(op) => {
+            let range = if op.rows.is_some() { op.rows } else { op.columns }
+            .Never { sheet: if range is .Some(own) { e.sheet_in(own, op.sheet) } else { e.named_sheet(op.sheet) } }
+        }
+        .AutoFilter(op) => {
+            let sheet = if op.range is .Some(range) { e.sheet_in(range, op.sheet) } else { e.named_sheet(op.sheet) }
+            let .Some(own) = sheet else { return .Nothing }
+            // People can use a filter that is there, and not make one or take it away.
+            if op.remove || op.columns.is_none() || !e.has_filter(own, op) { return .Never { sheet } }
+            part(sheet, "filter")
+        }
+        .AddTable(op) => .Never { sheet: e.sheet_in(op.cells.range, op.cells.sheet) }
+        .ResizeTable(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .AddTableRows(op) | .DeleteTableRows(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .ChangeTable(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .AddTableColumn(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .DeleteTableColumn(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .RenameTableColumn(op) => .Never { sheet: e.sheet_of_table(op.name) }
+        .DeleteTable(name) => .Never { sheet: e.sheet_of_table(name) }
+        .ConditionalFormat(op) => part(e.sheet_in(first_range(op.cells.range), op.cells.sheet), "format_cells")
+        .ChangeConditionalFormat(op) => part(e.named_sheet(op.place.sheet), "format_cells")
+        .DeleteConditionalFormat(op) => part(e.named_sheet(op.sheet), "format_cells")
+        .ClearConditionalFormats(own) => part(e.sheet_in(first_range(own.range), own.sheet), "format_cells")
+        .Link(op) => {
+            let .Some(own) = e.area_in(op.cells.range, op.cells.sheet) else { return .Nothing }
+            // A link gives its cell a text.
+            cells.push(own)
+            part(.Some(own.0), "insert_links")
+        }
+        .Drawing(_) | .AddSlicer(_) | .ChangeSlicer(_) => .Effect { name: "objects" }
+        .CreatePivot(op) => if op.at.is_none() && e.rules.locks_list { .List } else { .Effect { name: "pivot_tables" } }
+        .ChangePivot(_) | .RefreshPivot(_) | .DeletePivot(_) | .Slice(_) => .Effect { name: "pivot_tables" }
+    }
+}
+
+/// The first of several ranges, which are all on one sheet.
+fn first_range(ranges: str) -> str {
+    let parts = sheet_files.range_parts(ranges)
+    parts.get_cloned(0) ?? ""
+}
+
+/// Whether a filter is there that an operation for these cells changes.
+fn Editor.has_filter(mut e: Editor, sheet: u64, op: FilterChange) -> bool {
+    let place: Option<sheet_model.Area> = .None
+    if op.range is .Some(range) { if e.area_in(range, op.sheet) is .Some(own) { place = .Some(own.1) } }
+    let .Some(area) = place else { return e.book.sheets[sheet].auto_filter.is_some() }
+    if e.book.sheets[sheet].auto_filter is .Some(own) { if own.touches(area) { return own.covers(area) } }
+    for table in e.book.sheets[sheet].tables { if table.area.covers(area) { return true } }
+    false
+}
+
+/// What the author left open on a sheet, for errors.
+fn Editor.allowed_text(e: Editor, sheet: u64) -> str {
+    let own: view sheet_model.Sheet = e.book.sheets[sheet]
+    let out = "The author only allows to change unlocked cells"
+    let open = false
+    let closed = false
+    for range in own.edit_ranges { if range.has_password { closed = true } else { open = true } }
+    if open { out.push(" and the ranges that are open for everyone") }
+    let parts: Vec<str> = []
+    if own.protection is .Some(p) {
+        for known in sheet_model.PROTECTION_PARTS {
+            if p.allows(known.name) && !is_one_of(known.name, ["select_locked", "select_unlocked", "scenarios"]) { parts.push(known.name.clone()) }
+        }
+    }
+    if !parts.is_empty() { out.push(", and also ${std.text.join(parts, ", ")}") }
+    out.push(".")
+    if closed { out.push(" Some ranges have their own password, which only Excel can ask for.") }
+    out
+}
+
+fn Editor.not_allowed(e: Editor, sheet: u64, why: str) -> Error { error("$why ${e.allowed_text(sheet)} $CAN_OVERRIDE") }
+
+fn Editor.check_part(e: Editor, sheet: u64, name: str) fails { Error } {
+    if !e.is_guarded(sheet) { return }
+    let is_allowed = if e.book.sheets[sheet].protection is .Some(own) { own.allows(name) } else { true }
+    if !is_allowed { fail e.not_allowed(sheet, "The protected sheet \"${e.sheet_name(sheet)}\" doesn't allow this.") }
+}
+
+/// Fails when one of these cells is locked on a protected sheet.
+fn Editor.check_cells(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    if !e.is_guarded(sheet) { return }
+    // Rows and columns that came or went move what is open.
+    if e.states[sheet].is_old { e.refresh()? }
+    let .Some((row, col)) = e.first_locked(sheet, area) else { return }
+    fail e.not_allowed(sheet, "${e.name_of(sheet, sheet_model.Area.cell(row, col))} is locked.")
+}
+
+/// The first cell that nobody may change on a sheet when it is protected.
+fn Editor.first_locked(e: Editor, sheet: u64, area: sheet_model.Area) -> Option<(u32, u32)> {
+    if is_open_area(e.book, sheet, area) { return .None }
+    if area.cells() > MAX_CHECKED { return .Some((area.top, area.left)) }
+    // Some cells can be open for another reason than others.
+    let own: view sheet_model.Sheet = e.book.sheets[sheet]
+    let merges = AreaIndex.new(own.merges)
+    let ranges: Vec<sheet_model.Area> = []
+    for range in own.edit_ranges { if !range.has_password { for one in range.areas { ranges.push(one) } } }
+    let open = AreaIndex.new(ranges)
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            if e.book.style(own.style_at(row, col)).unlocked || open.at(row, col).is_some() { continue }
+            // Merged cells are only their first one.
+            if merges.at(row, col) is .Some(merge) { if merge.top != row || merge.left != col { continue } }
+            return .Some((row, col))
+        }
+    }
+    .None
+}
+
+/// Whether everybody may change all of these cells while their sheet is protected.
+pub fn is_open_area(book: sheet_model.Workbook, sheet: u64, area: sheet_model.Area) -> bool {
+    for range in book.sheets[sheet].edit_ranges {
+        if range.has_password { continue }
+        for own in range.areas { if own.covers(area) { return true } }
+    }
+    every_style_in(book, sheet, area) { style => style.unlocked }
+}
+
+/// Whether the styles of all these cells pass a test. Large areas are looked through by what is stored in them.
+pub fn every_style_in(book: sheet_model.Workbook, at: u64, area: sheet_model.Area, passes: sheet_model.Style -> bool) -> bool {
+    let sheet: view sheet_model.Sheet = book.sheets[at]
+    if area.cells() <= MAX_CHECKED {
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right { if !passes(book.style(sheet.style_at(row, col))) { return false } }
+        }
+        return true
+    }
+    for col in area.left..=area.right {
+        let style: u32 = 0
+        if sheet.column(col) is .Some(span) { style = span.style ?? 0 }
+        if !passes(book.style(style)) { return false }
+    }
+    for place in sheet.rows.range(area.top, area.bottom) {
+        let stored: u32 = 0
+        for cell in sheet.rows.row(place).cells_in(area.left, area.right) {
+            if !passes(book.style(cell.style)) { return false }
+            stored += 1
+        }
+        // The look of the row is that of its other cells.
+        if stored == area.cols() { continue }
+        if sheet.rows.row(place).style is .Some(style) { if !passes(book.style(style)) { return false } }
+    }
+    true
+}
+
+fn Editor.every_style(e: Editor, sheet: u64, area: sheet_model.Area, passes: sheet_model.Style -> bool) -> bool {
+    every_style_in(e.book, sheet, area) { style => passes(style) }
+}
+
+/// Whether a plain look would show formulas that the sheet hides.
+fn Editor.shows_formulas(e: Editor, sheet: u64, area: sheet_model.Area) -> bool {
+    e.is_guarded(sheet) && !e.every_style(sheet, area) { style => !style.hides_formula }
+}
+
+// What is only known afterwards
+
+/// The changed cells of protected sheets from before an operation, by the place of the sheet.
+struct Held { sheet: u64, id: u64, spots: Vec<sheet_model.Area>, changed: Option<sheet_model.Area> }
+
+/// Gets ready to see which protected sheets an operation changes.
+fn Editor.hold_changes(mut e: Editor) -> Vec<Held> fails { Error } {
+    let is_old = false
+    for i in 0..e.states.len() { if e.is_guarded(i) && (e.states[i].is_old || e.states[i].has_new_drawings) { is_old = true } }
+    if is_old { e.refresh()? }
+    let held: Vec<Held> = []
+    for i in 0..e.states.len() {
+        if !e.is_guarded(i) { continue }
+        held.push(Held { sheet: i, id: e.states[i].id, spots: std.mem.take(mut e.states[i].spots), changed: e.states[i].changed })
+        e.states[i].changed = .None
+    }
+    held
+}
+
+/// Fails when an operation changed a protected sheet that doesn't allow this kind of change.
+fn Editor.check_effects(mut e: Editor, name: str, held: Vec<Held>) fails { Error } {
+    for own in held {
+        for i in 0..e.states.len() {
+            if e.states[i].id != own.id { continue }
+            let is_changed = e.states[i].is_old || e.states[i].has_new_drawings || e.states[i].changed.is_some() || !e.states[i].spots.is_empty()
+            if is_changed { e.check_part(i, name)? }
+            let new = std.mem.replace(mut e.states[i].spots, own.spots.clone())
+            for spot in new { e.states[i].note_spot(spot) }
+            e.states[i].changed = match (e.states[i].changed, own.changed) {
+                (.Some(a), .Some(b)) => .Some(a.union(b))
+                (.Some(a), .None) => .Some(a)
+                (.None, b) => b
+            }
+        }
+    }
+}
+
+/// Learns what an operation did to the restrictions themselves.
+fn Editor.follow_rules(mut e: Editor, action: Action) {
+    match action {
+        .ProtectSheet(op) => e.lift_rule(op.sheet)
+        .UnprotectSheet(op) => e.lift_rule(op.sheet)
+        .UnprotectWorkbook(_) => { e.rules.locks_list = false }
+        // The copy is as protected as the sheet.
+        .CopySheet(op) => {
+            let .Some(sheet) = e.named_sheet(.Some(op.sheet.clone())) else { return }
+            if e.is_guarded(sheet) { e.rules.sheets.push(e.next_id - 1) }
+        }
+        _ => {}
+    }
+}
+
+fn Editor.lift_rule(mut e: Editor, name: Option<str>) {
+    let .Some(sheet) = e.named_sheet(name) else { return }
+    let id = e.states[sheet].id
+    e.rules.sheets.retain { own => own != id }
+}

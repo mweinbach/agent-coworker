@@ -51,6 +51,33 @@ pub fn name_of(x: office_files.Xml, anchor: office_files.NodeId) -> str {
     ""
 }
 
+/// Whether [[name_of]] an entry is this one, for a search through many.
+pub fn is_named(x: office_files.Xml, anchor: office_files.NodeId, name: str) -> bool {
+    // Longer names are cut, and an entry without one has an empty name.
+    if name == "" || name.len() >= MAX_NAME { return name_of(x, anchor) == name }
+    let at: Option<office_files.NodeId> = .Some(anchor)
+    while at is .Some(e) {
+        if x.is_element(e) && x.is(e, "cNvPr") {
+            if is_other_name(x.raw(e), name) { return false }
+            if x.attr_is(e, "name", name) { return true }
+            if x.has_attr(e, "name") { return false }
+        }
+        at = x.next_inside(anchor, e)
+    }
+    false
+}
+
+/// Whether the text of a tag plainly has another name, which takes no time to see.
+fn is_other_name(tag: str, name: str) -> bool {
+    let start = " name=\""
+    let at = tag.find(start) catch { NotFound { .. } => return false }
+    let value: [u8] = tag
+    let from = at + start.len()
+    let wanted: [u8] = name
+    if value[from..std.num.min(from + name.len(), tag.len())] == wanted || tag.contains("'") { return false }
+    !tag.contains("&") && !name.contains("&")
+}
+
 /// Whether an entry of a drawing is one that [[read_drawings]] lists among those that can be seen.
 pub fn is_shown(x: office_files.Xml, anchor: office_files.NodeId) -> bool {
     if !x.tag(anchor).ends_with("Anchor") { return false }
@@ -141,8 +168,13 @@ pub fn KnownCharts.start(mut known: KnownCharts, palette: Palette) {
 pub fn read_drawings_with(
     p: office_files.Package, part: str, palette: Palette, mut known: KnownCharts, mut sheet: sheet_model.Sheet,
 ) fails { Error } {
-    if !p.has(part) { return }
-    let x = part_xml(p, part)?
+    if p.has(part) { read_drawing_tree(p, part_xml(p, part)?, part, palette, mut known, mut sheet)? }
+}
+
+/// The same for a part whose tree is there already.
+pub fn read_drawing_tree(
+    p: office_files.Package, x: office_files.Xml, part: str, palette: Palette, mut known: KnownCharts, mut sheet: sheet_model.Sheet,
+) fails { Error } {
     let links = Links.new(p.relations(part) catch { office_files.Error { message } => fail Error { message } })
     let gaps = Gaps {}
     let room = MAX_CHART_BYTES

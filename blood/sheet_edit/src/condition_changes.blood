@@ -1,0 +1,574 @@
+/// Adds, changes, orders and deletes conditional formats.
+///
+/// A rule has a place in the order in which the rules of its sheet count, see [[sheet_files.rule_order]]. Operations name it by that
+/// number. The formulas of a rule are written for the first cell of the area around its cells, but operations give them for the first
+/// cell of its first area, as people do.
+namespace sheet_edit
+
+/// More areas than people give to one rule.
+const MAX_RULE_PARTS: u64 = 1000
+/// The highest priority that files can have, with room for some more.
+const LAST_PRIORITY: u64 = 2_000_000_000
+
+/// The areas in a text such as `Budget!A1:A9,C1:C9`.
+fn Editor.places_of(e: Editor, cells: CellRange) -> (u64, Vec<sheet_model.Area>) fails { Error } {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let is_quoted = false
+    for i in 0..cells.range.len() {
+        let b = cells.range.byte(i)
+        if b == '\'' { is_quoted = !is_quoted }
+        if b != ',' || is_quoted { continue }
+        words.push(cells.range[start..i].clone())
+        start = i + 1
+    }
+    words.push(cells.range[start..].clone())
+    if words.len() > MAX_RULE_PARTS { fail error("A conditional format can have at most $MAX_RULE_PARTS areas.") }
+    let areas: Vec<sheet_model.Area> = []
+    let (sheet, first) = e.place(words[0], cells.sheet)?
+    areas.push(first)
+    for i in 1..words.len() {
+        let name: Option<str> = if words[i].contains("!") { .None } else { .Some(e.file.sheets[sheet].name.clone()) }
+        let (own, area) = e.place(words[i], name)?
+        if own != sheet { fail error("A conditional format is for cells of one sheet.") }
+        // Cells that come twice stand there once.
+        for part in without([area], first) { areas.push(part) }
+    }
+    if words.len() > 1 {
+        let apart: Vec<sheet_model.Area> = []
+        for area in areas {
+            let left: Vec<sheet_model.Area> = [area]
+            for known in apart { left = without(left, known) }
+            for part in left { apart.push(part) }
+            if apart.len() > MAX_RULE_PARTS * 4 { fail error("These areas overlap too often for one conditional format.") }
+        }
+        areas = apart
+    }
+    (sheet, areas)
+}
+
+/// Such as `Budget!A1:A9,C1:C9`.
+fn Editor.names_of(e: Editor, sheet: u64, areas: [sheet_model.Area]) -> str {
+    let out = "${e.name_of(sheet, areas[0])}"
+    for i in 1..std.num.min(areas.len, 5) { out.push(",${areas[i]}") }
+    if areas.len > 5 { out.push(" and ${areas.len - 5} more") }
+    out
+}
+
+fn cell_at(area: sheet_model.Area) -> sheet_model.Area { sheet_model.Area.cell(area.top, area.left) }
+
+/// Adds a look to the file, and gives its number.
+fn Editor.look_number(mut e: Editor, look: Look) -> u64 fails { Error } {
+    let patch = look_patch(look)?
+    let styles = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    e.file.styles.add_change(mut e.file.package.trees[styles], patch) catch { sheet_parts.Error { message } => fail error(message) }
+}
+
+fn look_patch(look: Look) -> sheet_parts.StylePatch fails { Error } {
+    let patch = read_look(look)?
+    // Each cell has its own lines on all sides.
+    if look.borders is .Some(spec) {
+        BorderSides.read(spec)?.apply(mut patch, AtEdge { top: true, bottom: true, left: true, right: true })
+    }
+    patch
+}
+
+const NO_LOOK: str = "Say how matching cells look with \"format\", such as {\"fill\": \"#FFC7CE\"}."
+const NO_STOP: str = "Color scales, data bars and icons can't stop later rules."
+
+fn Editor.add_condition(mut e: Editor, op: NewCondition) -> str fails { Error } {
+    let (sheet, areas) = e.places_of(op.cells)?
+    let _ = e.text(sheet)?
+    let bounds = around(areas) ?? areas[0]
+    let rule = e.read_rule(op.rule, "${cell_at(bounds)}")?
+    if op.rule is .Cell { .. } || op.rule is .Formula { .. } { rule.rebase(bounds.top.to_i64() - areas[0].top.to_i64(), bounds.left.to_i64() - areas[0].left.to_i64()) }
+    if rule.parts.is_none() {
+        rule.set("dxfId", "${e.look_number(op.format ?? fail error(NO_LOOK))?}")
+    } else if op.stop {
+        fail error(NO_STOP)
+    }
+    let at = e.change_frame(sheet)?
+    rule.set("priority", "${next_priority(mut e.file.texts[at].frame)}")
+    if op.stop { rule.set("stopIfTrue", "1") }
+    let item = e.put_condition(at, rule, areas)?
+    e.rule_steps.push(RuleStep { new: RuleMark { text: at, node: item.index() } })
+    if op.priority is .Some(place) { set_place(mut e.file.texts[at].frame, item, place) }
+    "Added a conditional format to ${e.names_of(sheet, areas)}."
+}
+
+/// Moves the formulas to another first cell.
+fn NewRule.rebase(mut r: NewRule, rows: i64, cols: i64) {
+    if rows == 0 && cols == 0 { return }
+    for i in 0..r.formulas.len() {
+        let new = ""
+        if sheet_formulas.wrapping_shift_into(mut new, r.formulas[i], rows, cols) { r.formulas[i] = new }
+    }
+}
+
+/// A priority behind all rules that are there.
+fn next_priority(mut x: office_files.Xml) -> u64 {
+    let last: u64 = 0
+    for node in x.descendants(x.root()) {
+        if x.is_element(node) { if x.local(node) == "cfRule" { last = std.num.max(last, x.whole(node, "priority") ?? 0) } }
+    }
+    if last < LAST_PRIORITY { return last + 1 }
+    let order = sheet_files.rule_order(x)
+    number_rules(mut x, order)
+    order.len() + 1
+}
+
+/// Gives the rules the priorities from 1 on in this order.
+fn number_rules(mut x: office_files.Xml, order: [sheet_files.RuleItem]) {
+    for i in 0..order.len {
+        if x.whole(order[i].rule, "priority") != .Some(i + 1) { x.set_attr(order[i].rule, "priority", "${i + 1}") }
+    }
+}
+
+/// Gives a rule its place among all rules of its sheet, from one on.
+fn set_place(mut x: office_files.Xml, rule: office_files.NodeId, place: u64) {
+    let others: Vec<sheet_files.RuleItem> = []
+    let own: Option<sheet_files.RuleItem> = .None
+    for item in sheet_files.rule_order(x) { if item.rule == rule { own = .Some(item) } else { others.push(item) } }
+    let .Some(item) = own else { return }
+    let before = std.num.min(place, others.len() + 1) - 1
+    let order: Vec<sheet_files.RuleItem> = []
+    for i in 0..others.len() {
+        if i == before { order.push(item) }
+        order.push(others[i])
+    }
+    if before == others.len() { order.push(item) }
+    number_rules(mut x, order)
+}
+
+/// Puts a rule into the tree of a sheet, and gives its element.
+fn Editor.put_condition(mut e: Editor, at: u64, rule: NewRule, areas: [sheet_model.Area]) -> office_files.NodeId fails { Error } {
+    let made: Result<office_files.NodeId, office_files.Error> = try add_rule(mut e.file.texts[at].frame, rule, list_of(areas))
+    match made { .Ok(item) => item, .Err(office_files.Error { message }) => fail error(message) }
+}
+
+fn add_rule(mut x: office_files.Xml, rule: NewRule, areas: str) -> office_files.NodeId fails { office_files.Error } {
+    let root = x.root()
+    let id = ""
+    if rule.is_newer || rule.half.is_some() {
+        let ids = RuleIds.of(x)
+        id = free_id("{00000000-0000-0000-0000-000000000000}", mut ids.used, mut ids.next)
+    }
+    if rule.is_newer {
+        let block = x.fragment(rule.newer_block(id, areas))?
+        let list = newer_list(mut x)?
+        x.append(list, block)
+        for own in x.elements(block) { if x.local(own) == "cfRule" { return own } }
+        fail office_files.Error { message: "The rule could not be written." }
+    }
+    let list = x.element_like(root, "conditionalFormatting")
+    x.set_attr(list, "sqref", areas)
+    let item = rule.write(mut x)
+    if rule.half.is_some() {
+        let holder = x.element_like(root, "extLst")
+        let ext = x.element_like(root, "ext")
+        x.set_attr(ext, "uri", HALF_LINK)
+        let link = x.fragment("<x14:id xmlns:x14=\"$NEWER_SPACE\">$id</x14:id>")?
+        x.append(ext, link)
+        x.append(holder, ext)
+        x.append(item, holder)
+        let block = x.fragment(rule.newer_block(id, areas))?
+        let halves = newer_list(mut x)?
+        x.append(halves, block)
+    }
+    x.append(list, item)
+    x.insert_ordered(root, list, sheet_files.ORDER)
+    item
+}
+
+/// The list of conditional formats among the extensions, which is made when it isn't there.
+fn newer_list(mut x: office_files.Xml) -> office_files.NodeId fails { office_files.Error } {
+    let root = x.root()
+    let extensions = x.ensure(root, "extLst", sheet_files.ORDER)
+    for ext in x.elements(extensions) { for list in x.elements(ext) { if x.local(list) == "conditionalFormattings" { return list } } }
+    let ext = x.fragment("<x14:ext xmlns:x14=\"$NEWER_SPACE\"><x14:conditionalFormattings/></x14:ext>")?
+    let own = x.element_like(root, "ext")
+    x.set_attr(own, "xmlns:x14", NEWER_SPACE)
+    x.set_attr(own, "uri", NEWER_FORMATS)
+    let .Some(list) = x.first_element(ext) else { fail office_files.Error { message: "The rule could not be written." } }
+    x.append(own, list)
+    // The one for formats stands before the others in files of Excel.
+    if x.first_element(extensions) is .Some(first) { x.insert_before(first, own) } else { x.append(extensions, own) }
+    list
+}
+
+// A rule that is there
+
+/// The conditional formats of a sheet, in the order of [[sheet_model.Sheet.conditional]]. Marks stay the same for as long as the file is
+/// open, also when cells move, except for what [[Editor.rule_steps]] says.
+pub fn Editor.rule_marks(mut e: Editor, sheet: u64) -> Vec<RuleMark> fails { Error } {
+    let marks: Vec<RuleMark> = []
+    if sheet >= e.file.sheets.len() || !e.file.sheets[sheet].has_grid { return marks }
+    let at = e.text(sheet)?
+    for item in sheet_files.rule_order(e.file.texts[at].frame) { marks.push(RuleMark { text: at, node: item.rule.index() }) }
+    marks
+}
+
+/// Finds a rule by its number: the sheet, the place of its tree, and the rule.
+fn Editor.find_rule(mut e: Editor, place: ConditionPlace) -> (u64, u64, sheet_files.RuleItem) fails { Error } {
+    let sheet = e.sheet_for(place.sheet)?
+    let at = e.text(sheet)?
+    let order = sheet_files.rule_order(e.file.texts[at].frame)
+    if place.number < 1 || place.number > order.len() {
+        let name = e.file.sheets[sheet].name.clone()
+        let count = match order.len() { 0 => "no conditional formats", 1 => "one conditional format", _ => "${order.len()} conditional formats" }
+        fail error("There is no conditional format ${place.number} on sheet \"$name\", which has $count.")
+    }
+    let _ = e.change_frame(sheet)?
+    (sheet, at, order[place.number - 1])
+}
+
+fn Editor.delete_condition(mut e: Editor, op: ConditionPlace) -> str fails { Error } {
+    let (sheet, at, item) = e.find_rule(op)?
+    remove_rule(mut e.file.texts[at].frame, item)
+    "Removed the conditional format ${op.number} of sheet \"${e.file.sheets[sheet].name}\"."
+}
+
+/// The elements of a rule, which are two for some data bars.
+fn halves_of(item: sheet_files.RuleItem) -> Vec<office_files.NodeId> {
+    let out = [item.rule]
+    if item.half is .Some(half) { out.push(half) }
+    out
+}
+
+/// Takes a rule out, with its second half and with the lists that have nothing else.
+fn remove_rule(mut x: office_files.Xml, item: sheet_files.RuleItem) {
+    for rule in halves_of(item) {
+        let holder = x.parent(rule)
+        x.detach(rule)
+        let .Some(block) = holder else { continue }
+        let is_empty = true
+        for e in x.elements(block) { if x.local(e) == "cfRule" { is_empty = false } }
+        if is_empty { drop_item(mut x, block) }
+    }
+}
+
+/// Gives a rule other cells. Others in the same block keep theirs, and its formulas still say the same for the cells that stay.
+fn move_rule(mut x: office_files.Xml, item: sheet_files.RuleItem, areas: [sheet_model.Area]) fails { office_files.Error } {
+    for rule in halves_of(item) {
+        let .Some(block) = x.parent(rule) else { continue }
+        let old = around(areas_in(rule_areas(x, block) ?? ""))
+        let others: u64 = 0
+        for e in x.elements(block) { if x.local(e) == "cfRule" && e != rule { others += 1 } }
+        if others > 0 {
+            let copy = x.clone_shallow(block)
+            x.insert_after(block, copy)
+            for e in x.elements(block) {
+                if x.local(e) == "sqref" {
+                    let list = x.clone_subtree(e)?
+                    x.append(copy, list)
+                }
+            }
+            x.detach(rule)
+            if x.first_element(copy) is .Some(first) { x.insert_before(first, rule) } else { x.append(copy, rule) }
+            block = copy
+        }
+        if old is .Some(first) && around(areas) is .Some(now) {
+            shift_rule(mut x, rule, now.top.to_i64() - first.top.to_i64(), now.left.to_i64() - first.left.to_i64())
+        }
+        set_rule_areas(mut x, block, list_of(areas))
+    }
+}
+
+fn Editor.change_condition(mut e: Editor, op: ConditionChange) -> str fails { Error } {
+    if op.range.is_none() && op.rule.is_none() && op.format.is_none() && op.stop.is_none() && op.priority.is_none() {
+        fail error("Say what changes: \"range\", \"rule\", \"format\", \"stop\", or \"priority\".")
+    }
+    let (sheet, at, item) = e.find_rule(op.place)?
+    if op.range is .Some(range) {
+        let own: Option<str> = if op.place.sheet.is_some() || !range.contains("!") { .Some(e.file.sheets[sheet].name.clone()) } else { .None }
+        let (other, areas) = e.places_of(CellRange { range: range.clone(), sheet: own })?
+        if other != sheet { fail error("A conditional format stays on its sheet. Add it to the other sheet instead.") }
+        move_rule(mut e.file.texts[at].frame, item, areas) catch { office_files.Error { message } => fail error(message) }
+    }
+    if op.rule is .Some(wanted) { item = e.replace_rule(at, item, wanted, op.format.is_some())? }
+    if op.format is .Some(look) { e.change_rule_look(at, item, look)? }
+    if op.stop is .Some(stop) {
+        if stop && is_visual(e.file.texts[at].frame.attr(item.rule, "type") ?? "") { fail error(NO_STOP) }
+        if stop { e.file.texts[at].frame.set_attr(item.rule, "stopIfTrue", "1") } else { e.file.texts[at].frame.remove_attr(item.rule, "stopIfTrue") }
+    }
+    if op.priority is .Some(place) { set_place(mut e.file.texts[at].frame, item.rule, place) }
+    "Changed the conditional format ${op.place.number} of sheet \"${e.file.sheets[sheet].name}\"."
+}
+
+fn is_visual(kind: str) -> bool { is_one_of(kind, ["colorScale", "dataBar", "iconSet"]) }
+
+/// Gives the cells that match another look. What the look doesn't name stays.
+fn Editor.change_rule_look(mut e: Editor, at: u64, item: sheet_files.RuleItem, look: Look) fails { Error } {
+    if is_visual(e.file.texts[at].frame.attr(item.rule, "type") ?? "") { fail error("Color scales, data bars and icons have no \"format\". Change their \"rule\".") }
+    let patch = look_patch(look)?
+    let styles = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    if !item.is_newer {
+        let old: Option<str> = .None
+        if e.file.texts[at].frame.whole(item.rule, "dxfId") is .Some(number) { old = e.file.styles.look_text(e.file.package.trees[styles], number) }
+        let made = e.file.styles.new_look(mut e.file.package.trees[styles], old, patch) catch { sheet_parts.Error { message } => fail error(message) }
+        let id = e.file.styles.add_look(mut e.file.package.trees[styles], made) catch { sheet_parts.Error { message } => fail error(message) }
+        e.file.texts[at].frame.set_attr(item.rule, "dxfId", "$id")
+        return
+    }
+    let inside: Option<office_files.NodeId> = .None
+    for own in e.file.texts[at].frame.elements(item.rule) { if e.file.texts[at].frame.local(own) == "dxf" { inside = .Some(own) } }
+    let old: Option<str> = if inside is .Some(own) { .Some(e.file.texts[at].frame.outer(own)) } else { .None }
+    let made = e.file.styles.new_look(mut e.file.package.trees[styles], old, patch) catch { sheet_parts.Error { message } => fail error(message) }
+    put_look(mut e.file.texts[at].frame, item.rule, inside, made) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Puts the parts of a look into a rule among the extensions.
+fn put_look(mut x: office_files.Xml, rule: office_files.NodeId, old: Option<office_files.NodeId>, look: office_files.Xml) fails { office_files.Error } {
+    let holder = old ?? x.fragment("<x14:dxf xmlns:x14=\"$NEWER_SPACE\"/>")?
+    x.clear(holder)
+    for part in look.elements(look.root()) {
+        let copy = x.import(look, part)?
+        x.append(holder, copy)
+    }
+    if old.is_none() { x.append(rule, holder) }
+}
+
+/// Makes a rule another one. `wanted` names only what is different, unless it is of another type. Its place in the order, its cells and
+/// its look stay.
+fn Editor.replace_rule(
+    mut e: Editor, at: u64, item: sheet_files.RuleItem, wanted: std.json.Value, has_look: bool,
+) -> sheet_files.RuleItem fails { Error } {
+    let old = sheet_files.read_rule(e.file.texts[at].frame, item, e.file.styles)
+    let .Some(bounds) = around(old.areas) else { fail error("This conditional format has no cells.") }
+    let first = old.areas[0]
+    let (rows, cols) = (bounds.top.to_i64() - first.top.to_i64(), bounds.left.to_i64() - first.left.to_i64())
+    let words = with_details(rule_as_json(old), wanted)
+    let own = condition_from(words)?
+    let rule = e.read_rule(own, "${cell_at(bounds)}")?
+    if own is .Cell { .. } || own is .Formula { .. } { rule.rebase(rows, cols) }
+    rule.known = known_colors(e.file.texts[at].frame, item, e.file.styles.palette)
+    let x: view office_files.Xml = e.file.texts[at].frame
+    if x.attr(item.rule, "priority") is .Some(priority) { rule.set("priority", priority) }
+    let look: Option<office_files.NodeId> = .None
+    if rule.parts.is_none() {
+        if x.has_attr(item.rule, "stopIfTrue") { rule.set("stopIfTrue", x.attr(item.rule, "stopIfTrue") ?? "0") }
+        if x.attr(item.rule, "dxfId") is .Some(number) { rule.set("dxfId", number) }
+        if item.is_newer {
+            for child in x.elements(item.rule) { if x.local(child) == "dxf" { look = .Some(child) } }
+            rule.is_newer = true
+        }
+        if !has_look && look.is_none() && !x.has_attr(item.rule, "dxfId") { fail error(NO_LOOK) }
+    }
+    let made = e.put_condition(at, rule, old.areas)?
+    if look is .Some(own) {
+        e.file.texts[at].frame.detach(own)
+        e.file.texts[at].frame.append(made, own)
+    }
+    remove_rule(mut e.file.texts[at].frame, item)
+    let old = RuleMark { text: at, node: item.rule.index() }
+    e.rule_steps.push(RuleStep { old: .Some(old), new: RuleMark { text: at, node: made.index() } })
+    for now in sheet_files.rule_order(e.file.texts[at].frame) { if now.rule == made { return now } }
+    fail error("The conditional format could not be changed.")
+}
+
+/// The colors in a rule, with how the file writes them.
+fn known_colors(x: office_files.Xml, item: sheet_files.RuleItem, palette: sheet_parts.Palette) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    for root in halves_of(item) {
+        for node in x.descendants(root) {
+            if !x.is_element(node) || !x.local(node).ends_with("olor") { continue }
+            let .Some(color) = palette.color(x, node) else { continue }
+            let attrs: Vec<(str, str)> = []
+            for a in x.attrs(node) { if !a.name.starts_with("xmlns") { attrs.push((a.name.clone(), a.value.clone())) } }
+            out.push(("FF${sheet_parts.to_hex(color)[1..]}", attrs))
+        }
+    }
+    out
+}
+
+// A rule in the words of operations
+
+/// The rule of a conditional format as an operation would give it. Null for one that operations can't make.
+pub fn rule_as_json(rule: sheet_model.CondRule) -> std.json.Value {
+    let o = std.json.object()
+    let (rows, cols): (i64, i64) = match around(rule.areas) {
+        .Some(all) => (rule.areas[0].top.to_i64() - all.top.to_i64(), rule.areas[0].left.to_i64() - all.left.to_i64())
+        .None => (0, 0)
+    }
+    for i in 0..PERIODS.len() {
+        if !rule.period.is_empty() && PERIODS[i].1 == rule.period {
+            o.push("type", word("dates"))
+            o.push("period", word(PERIODS[i].0))
+            return o.finish()
+        }
+    }
+    match rule.kind {
+        .CellIs { operator, formulas } => {
+            o.push("type", word("cell"))
+            o.push("operator", word(operator_word(operator)))
+            for i in 0..std.num.min(formulas.len(), 2) { o.push(if i == 0 { "value" } else { "value2" }, word("=${moved_formula(formulas[i], rows, cols)}")) }
+        }
+        .Expression(formula) => {
+            o.push("type", word("formula"))
+            o.push("formula", word("=${moved_formula(formula, rows, cols)}"))
+        }
+        .Text { operator, text } => {
+            o.push("type", word("text"))
+            o.push("operator", word(match operator { "notContains" => "not_contains", "beginsWith" => "begins_with", "endsWith" => "ends_with", _ => "contains" }))
+            o.push("text", word(text))
+        }
+        .Top { rank, percent, bottom } => {
+            o.push("type", word("top"))
+            o.push("count", std.json.Value.from_u64(rank.to_u64()))
+            o.push("percent", .Bool { value: percent })
+            o.push("bottom", .Bool { value: bottom })
+        }
+        .AboveAverage { above, or_equal, deviations } => {
+            o.push("type", word("average"))
+            o.push("below", .Bool { value: !above })
+            if deviations > 0 { o.push("deviations", std.json.Value.from_u64(deviations.to_u64())) } else { o.push("equal", .Bool { value: or_equal }) }
+        }
+        .Duplicates { unique } => {
+            o.push("type", word("duplicates"))
+            o.push("unique", .Bool { value: unique })
+        }
+        .Blanks(is_blank) => {
+            o.push("type", word("blanks"))
+            o.push("filled", .Bool { value: !is_blank })
+        }
+        .Errors(is_error) => {
+            o.push("type", word("errors"))
+            o.push("without", .Bool { value: !is_error })
+        }
+        .ColorScale(points) => {
+            o.push("type", word("color_scale"))
+            let all: Vec<std.json.Value> = []
+            for p in points { all.push(point_json(p.at, PointWords { color: .Some(p.color) })) }
+            o.push("points", .List { items: all.items })
+        }
+        .DataBar { low, high, color, show_value } => {
+            o.push("type", word("data_bar"))
+            o.push("color", color_word(color))
+            let look = rule.bar ?? sheet_model.BarLook {}
+            let has_half = has_newer_look(look)
+            o.push("min", if look.is_low_automatic { word("auto") } else { point_json(low, PointWords {}) })
+            o.push("max", if look.is_high_automatic { word("auto") } else { point_json(high, PointWords {}) })
+            o.push("show_value", .Bool { value: show_value })
+            if rule.bar.is_some() {
+                o.push("min_length", std.json.Value.from_u64(look.shortest.to_u64()))
+                o.push("max_length", std.json.Value.from_u64(look.longest.to_u64()))
+            }
+            if has_half {
+                o.push("gradient", .Bool { value: look.has_gradient })
+                o.push("border", if look.border is .Some(own) { color_word(own) } else { word("none") })
+                o.push("negative_color", if look.negative is .Some(own) { color_word(own) } else { word("same") })
+                if look.border.is_some() { o.push("negative_border", if look.negative_border is .Some(own) { color_word(own) } else { word("same") }) }
+                o.push("axis", word(match look.axis { .Automatic => "auto", .Middle => "middle", .None => "none" }))
+                if look.axis_color is .Some(own) { o.push("axis_color", color_word(own)) }
+                o.push("direction", word(match look.direction { .Context => "auto", .LeftToRight => "left_to_right", .RightToLeft => "right_to_left" }))
+            }
+        }
+        .IconSet { name, thresholds, reverse, show_value } => {
+            o.push("type", word("icons"))
+            o.push("set", word(name))
+            o.push("reverse", .Bool { value: reverse })
+            o.push("show_value", .Bool { value: show_value })
+            let all: Vec<std.json.Value> = []
+            for i in 0..thresholds.len() {
+                let more = PointWords { above: i < rule.above.len() && rule.above[i] }
+                if i < rule.icons.len() { more.icon = .Some(rule.icons[i].clone()) }
+                all.push(point_json(thresholds[i], more))
+            }
+            o.push("points", .List { items: all.items })
+        }
+        .Other(_) => return .Null
+    }
+    o.finish()
+}
+
+/// Whether a bar says something that only its second half can say, so not only how long it is.
+fn has_newer_look(look: sheet_model.BarLook) -> bool {
+    look != sheet_model.BarLook { shortest: look.shortest, longest: look.longest }
+}
+
+fn word(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn color_word(color: drawing.Color) -> std.json.Value { word(sheet_parts.to_hex(color)) }
+
+fn moved_formula(formula: str, rows: i64, cols: i64) -> str {
+    let out = ""
+    if (rows != 0 || cols != 0) && sheet_formulas.wrapping_shift_into(mut out, formula, rows, cols) { out } else { formula.clone() }
+}
+
+fn operator_word(name: str) -> str {
+    match name {
+        "greaterThan" => ">"
+        "greaterThanOrEqual" => ">="
+        "lessThan" => "<"
+        "lessThanOrEqual" => "<="
+        "equal" => "="
+        "notEqual" => "<>"
+        "notBetween" => "not_between"
+        _ => name.clone()
+    }
+}
+
+struct PointWords { color: Option<drawing.Color> = .None, above: bool = false, icon: Option<sheet_model.RuleIcon> = .None }
+
+fn point_json(at: sheet_model.CondValue, more: PointWords) -> std.json.Value {
+    let o = std.json.object()
+    let (kind, value): (str, Option<std.json.Value>) = match at {
+        .Min => ("min", .None)
+        .Max => ("max", .None)
+        .Number(n) => ("number", .Some(std.json.Value.from_f64(n)))
+        .Percent(n) => ("percent", .Some(std.json.Value.from_f64(n)))
+        .Percentile(n) => ("percentile", .Some(std.json.Value.from_f64(n)))
+        .Formula(formula) => ("formula", .Some(word("=$formula")))
+    }
+    o.push("type", word(kind))
+    if value is .Some(own) { o.push("value", own) }
+    if more.color is .Some(color) { o.push("color", color_word(color)) }
+    if more.above { o.push("above", .Bool { value: true }) }
+    if more.icon is .Some(icon) { o.push("icon", word(if icon.set == "NoIcons" { "none" } else { "${icon.set} ${icon.place + 1}" })) }
+    o.finish()
+}
+
+/// A rule with some details changed. One of another type says all about itself.
+fn with_details(old: std.json.Value, wanted: std.json.Value) -> std.json.Value {
+    let kind = if wanted.get_view("type") is .Some(own) { own.as_str() ?? "" } else { "" }
+    let own_kind = if old.get_view("type") is .Some(own) { own.as_str() ?? "" } else { "" }
+    if old.is_null() || (kind != own_kind && !kind.is_empty()) { return wanted.clone() }
+    let std.json.Value.Object { keys, .. } = old else { return wanted.clone() }
+    let std.json.Value.Object { keys: news, .. } = wanted else { return wanted.clone() }
+    let dropped: Vec<str> = []
+    // One of two ways to say it takes the place of the other one.
+    if wanted.get_view("set").is_some() || wanted.get_view("colors") is .Some(_) { dropped = points_that_go(old, wanted) }
+    if wanted.get_view("equal").is_some() { dropped.push("deviations") }
+    if wanted.get_view("deviations").is_some() { dropped.push("equal") }
+    if wanted.get_view("axis") is .Some(axis) { if axis.as_str() == .Some("none") { dropped.push("axis_color") } }
+    if wanted.get_view("border") is .Some(border) { if border.as_str() == .Some("none") { dropped.push("negative_border") } }
+    if wanted.get_view("operator") is .Some(operator) { if !(operator.as_str() ?? "").ends_with("between") { dropped.push("value2") } }
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        if wanted.get_view(keys[i]).is_some() || contains_text(dropped, keys[i]) { continue }
+        if old.get_view(keys[i]) is .Some(value) { o.push(keys[i], value.to_owned()) }
+    }
+    for i in 0..news.len() { if wanted.get_view(news[i]) is .Some(value) { o.push(news[i], value.to_owned()) } }
+    // A bar of Excel 2007 has these, and new details shall not bring others along.
+    let is_new_bar = own_kind == "data_bar" && old.get_view("gradient").is_none()
+    if is_new_bar {
+        let changes_half = false
+        for key in ["gradient", "border", "negative_color", "negative_border", "axis", "axis_color", "direction"] { if wanted.get_view(key).is_some() { changes_half = true } }
+        if changes_half {
+            if !wanted.get_view("negative_color").is_some() { o.push("negative_color", word("same")) }
+            if !wanted.get_view("axis").is_some() && !wanted.get_view("axis_color").is_some() { o.push("axis", word("none")) }
+        }
+    }
+    o.finish()
+}
+
+/// The old points don't fit to another number of colors or icons, and own icons not to another set.
+fn points_that_go(old: std.json.Value, wanted: std.json.Value) -> Vec<str> {
+    let .Some(points) = old.get_view("points") else { return [] }
+    if wanted.get_view("colors") is .Some(colors) { return if colors.len() == points.len() { [] } else { ["points"] } }
+    let set = if wanted.get_view("set") is .Some(own) { own.as_str() ?? "" } else { "" }
+    let size = if set.is_empty() || set.byte(0) < '0' { 0 } else { (set.byte(0) - '0').to_u64() }
+    if size != points.len() { return ["points"] }
+    for i in 0..points.len() { if points.at_view(i) is .Some(p) { if p.get_view("icon").is_some() { return ["points"] } } }
+    []
+}

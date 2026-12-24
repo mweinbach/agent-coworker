@@ -289,7 +289,8 @@ pub fn StyleSheet.named_styles(mut s: StyleSheet, x: office_files.Xml) -> Vec<sh
     out
 }
 
-fn StyleSheet.read_change(s: StyleSheet, x: office_files.Xml, id: office_files.NodeId) -> sheet_model.StyleChange {
+/// The look in an element such as `dxf`, which rules among the extensions of a sheet have inside.
+pub fn StyleSheet.read_change(s: StyleSheet, x: office_files.Xml, id: office_files.NodeId) -> sheet_model.StyleChange {
     let change = sheet_model.StyleChange {}
     if x.child(id, "font") is .Some(font) {
         change.bold = said(x, font, "b")

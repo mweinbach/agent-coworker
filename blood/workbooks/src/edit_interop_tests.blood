@@ -7,7 +7,7 @@ fn edited(
     move bytes: Vec<u8>, source: str, output: str, ops: std.json.Value, sheet: Option<str>, mut fonts: drawing_text.TextFonts,
 ) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
     let list = sheet_edit.parse_ops(ops) catch { sheet_edit.Error { message } => fail error(message) }
-    edit_file(bytes, source, output, list, sheet, NOON, going(), mut fonts)?
+    edit_file(bytes, source, output, list, sheet, Permission { restrictions: .Checked }, NOON, going(), mut fonts)?
 }
 
 /// What a file holds, as the fixture has it.

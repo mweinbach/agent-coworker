@@ -80,6 +80,24 @@ test "groups of rows and columns" {
     ]) == ""
 }
 
+/// The layout of the first ones is the one in pictures of Excel at exceljet.net, with other data.
+test "names of functions and fields that are left out" {
+    assert all_grouped([
+        ("GROUPBY(B1:B7,D1:D7,HSTACK(COUNT,SUM),1)", ",COUNT,SUM;accessory,1,100;Bike,3,60;Clothing,2,3;Total,6,163")
+        ("PIVOTBY(B1:B7,,D1:D7,HSTACK(COUNT,SUM),1)", ",COUNT,SUM;accessory,1,100;Bike,3,60;Clothing,2,3;Total,6,163")
+        ("PIVOTBY(A1:B7,,D1:E7,SUM,3)", "Year,Category,Sales,Count;2017,Bike,30,3;2017,Clothing,1,4;2018,accessory,100,6;2018,Bike,30,3;2018,Clothing,2,5;Total,,163,21")
+        ("PIVOTBY(A2:B7,,D2:D7,SUM,0,2)", "2017,Bike,30;2017,Clothing,1;2017,,31;2018,accessory,100;2018,Bike,30;2018,Clothing,2;2018,,132;Grand Total,,163")
+        ("GROUPBY(B1:B7,D1:D7,HSTACK(COUNT,SUM),3,0)", ",COUNT,SUM;Category,Sales,Sales;accessory,1,100;Bike,3,60;Clothing,2,3")
+        ("GROUPBY(B1:B7,D1:D7,VSTACK(HSTACK(COUNT,SUM),{\"Orders\",\"Sold\"}),1,0)", ",Orders,Sold;accessory,1,100;Bike,3,60;Clothing,2,3")
+        ("GROUPBY(B1:B7,D1:D7,VSTACK(HSTACK(COUNT,SUM),HSTACK(E1,\"Sold\")),3,0)", ",Count,Sold;Category,Sales,Sales;accessory,1,100;Bike,3,60;Clothing,2,3")
+        ("GROUPBY(B2:B7,D2:D7,HSTACK(VSTACK(SUM,COUNT),{\"Sold\";\"Orders\"}),,0)", "accessory,Sold,100;accessory,Orders,1;Bike,Sold,60;Bike,Orders,3;Clothing,Sold,3;Clothing,Orders,2")
+        ("GROUPBY(B1:B7,D1:D7,VSTACK(HSTACK(COUNT,SUM),{\"a\",\"b\",\"c\"}),1)", "#VALUE!"), ("GROUPBY(B1:B7,D1:D7,VSTACK(HSTACK(COUNT,SUM),{\"a\"}),1)", "#VALUE!")
+        ("GROUPBY(B1:B7,D1:D7,HSTACK(HSTACK(COUNT,SUM),{\"a\",\"b\"}),1)", "#VALUE!"), ("VSTACK(HSTACK(COUNT,SUM),{\"a\",\"b\"})", "#CALC!")
+        ("PIVOTBY(,A2:A7,D2:D7,SUM)", "2017,2018,Total;31,132,163"), ("PIVOTBY(,A2:A7,D2:D7,HSTACK(SUM,COUNT),0,,,0)", "2017,2017,2018,2018;SUM,COUNT,SUM,COUNT;31,3,132,3")
+        ("PIVOTBY(,,D2:D7,SUM)", "#VALUE!"), ("PIVOTBY(B2:B7,,E2:E7,PERCENTOF,0,0)", "accessory,0.285714286;Bike,0.285714286;Clothing,0.428571429")
+    ]) == ""
+}
+
 test "functions by their names" {
     check_all([
         ("BYROW({1,2;3,4},SUM)", "3;7"), ("BYCOL({1,2;3,4},MAX)", "3,4"), ("MAP({-1,2},ABS)", "1,2"), ("REDUCE(1,{2,3,4},PRODUCT)", "24"), ("SCAN(0,{1,2,3},SUM)", "1,3,6")

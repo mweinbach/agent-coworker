@@ -516,6 +516,17 @@ struct Added {
     hides_value: bool = false
 }
 
+/// The icon for a place, which a rule can name by itself. A rule can also want no icon there.
+fn icon_of(rule: sheet_model.CondRule, set: str, place: u64, count: u64) -> Option<Icon> {
+    if rule.icons.is_empty() { return .Some(pick_icon(set, place, count)) }
+    if place >= rule.icons.len() { return .None }
+    let own: view sheet_model.RuleIcon = rule.icons[place]
+    if own.set.is_empty() || own.set == "NoIcons" { return .None }
+    let size = own.set.byte(0)
+    if size < '3' || size > '5' { return .None }
+    .Some(pick_icon(own.set, own.place.to_u64(), (size - '0').to_u64()))
+}
+
 /// Applies one rule. Gives whether it is one for this cell.
 fn Looks.apply(
     mut l: Looks
@@ -537,7 +548,9 @@ fn Looks.apply(
                 let .DataBar { color, show_value, .. } = source.kind else { return false }
                 let (zero, end) = (share(0.0, low, high), share(v, low, high))
                 if out.bar.is_none() {
-                    out.bar = .Some(Bar { start: std.f64.min(zero, end), end: std.f64.max(zero, end), color: if v < 0.0 { NEGATIVE_BAR } else { color } })
+                    let negative = NEGATIVE_BAR
+                    if source.bar is .Some(look) { negative = look.negative ?? color }
+                    out.bar = .Some(Bar { start: std.f64.min(zero, end), end: std.f64.max(zero, end), color: if v < 0.0 { negative } else { color } })
                 }
                 if !show_value { out.hides_value = true }
                 return true
@@ -545,9 +558,12 @@ fn Looks.apply(
             .Icons(limits) => {
                 let .IconSet { name, reverse, show_value, .. } = source.kind else { return false }
                 let place: u64 = 0
-                for i in 0..limits.len() { if v >= limits[i] { place = i } }
+                for i in 0..limits.len() {
+                    let is_more = i < source.above.len() && source.above[i]
+                    if v > limits[i] || (v == limits[i] && !is_more) { place = i }
+                }
                 if reverse { place = limits.len().saturating_sub(1) - place }
-                if out.icon.is_none() { out.icon = .Some(pick_icon(name, place, limits.len())) }
+                if out.icon.is_none() { out.icon = icon_of(source, name, place, limits.len()) }
                 if !show_value { out.hides_value = true }
                 return true
             }

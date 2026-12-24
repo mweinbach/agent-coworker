@@ -10,7 +10,13 @@ enum Content {
     Formula(str)
     /// A value that brings a number format, such as a date.
     Formatted(FormattedValue)
+    /// A text of another cell with the looks of its parts and how it is read aloud.
+    Kept(KeptText)
 }
+
+/// How the file has such a text, and what the model has of it.
+@derive(Eq, Show)
+struct KeptText { kind: str, value: Option<str>, rest: str, prefix: str, text: str, extra: sheet_model.CellExtra }
 
 @derive(Eq, Show)
 struct FormattedValue { value: sheet_model.Value, code: str }
@@ -106,6 +112,7 @@ fn check_content(content: Content) fails { Error } {
         .Formula(formula) => check_formula(formula)?
         .Value(value) => check_value(value)?
         .Formatted(own) => check_value(own.value)?
+        .Kept(_) => {}
         .Empty => {}
     }
 }
@@ -212,6 +219,16 @@ fn Editor.set_style(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) f
         let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
         text.set_style(style)
         cell.style = style
+        if e.book.as_displayed && cell.number() is .Some(number) {
+            // The other digits are gone then, as in Excel. A formula is calculated again.
+            let shown = e.shown_number(style, number)
+            if !cell.has_formula() && shown != number {
+                text.set_number(shown)
+                cell.set_number(shown)
+                e.rounded += 1
+            }
+            e.touch(sheet, sheet_model.Area.cell(row, col))
+        }
         e.put(sheet, row, text, cell)?
         return
     }
@@ -220,6 +237,13 @@ fn Editor.set_style(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) f
     let cell = sheet_model.Cell.at(col)
     cell.style = style
     e.put(sheet, row, text, cell)?
+}
+
+/// A number as a workbook keeps it that calculates with what is displayed.
+fn Editor.shown_number(mut e: Editor, style: u32, number: f64) -> f64 {
+    if !e.book.as_displayed { return number }
+    let at = e.formats.place(e.book.style(style).number_format)
+    e.formats.at(at).as_shown(number)
 }
 
 /// The style that is another one with some changes.
@@ -281,10 +305,23 @@ fn Editor.set_cell(mut e: Editor, sheet: u64, row: u32, col: u32, content: Conte
         }
         .Value(value) => e.put_value(sheet, mut text, mut cell, value)?
         .Formatted(own) => {
-            e.put_value(sheet, mut text, mut cell, own.value)?
             if e.book.style(cell.style).number_format == "General" {
                 cell.style = e.with_format(cell.style, own.code)?
                 text.set_style(cell.style)
+            }
+            e.put_value(sheet, mut text, mut cell, own.value)?
+        }
+        .Kept(own) => {
+            let at = e.own_text(sheet)?
+            // What is written in one cell alone has the prefix of its part.
+            if !own.rest.is_empty() && e.file.texts[at].prefix() != own.prefix {
+                e.put_value(sheet, mut text, mut cell, .Text(own.text.clone()))?
+            } else {
+                text.set_attr("t", own.kind)
+                text.value = own.value.clone()
+                text.rest = own.rest.clone()
+                cell.set_text(e.book.sheets[sheet].rows.add_text(own.text))
+                cell.extra_id = e.book.sheets[sheet].rows.add_extra(own.extra.clone())
             }
         }
     }
@@ -299,8 +336,9 @@ fn Editor.put_value(
     match value {
         .Empty => {}
         .Number(number) => {
-            text.set_number(number)
-            cell.set_number(number)
+            let shown = e.shown_number(cell.style, number)
+            text.set_number(shown)
+            cell.set_number(shown)
         }
         .Text(own) => {
             let index = e.file.add_string(own) catch { sheet_files.Error { message } => fail error(message) }
@@ -509,6 +547,21 @@ fn Editor.content_of(mut e: Editor, sheet: u64, row: u32, col: u32, taken: Taken
     }
     if cell.is_empty() { return .Empty }
     .Value(e.book.sheets[sheet].rows.value(cell))
+}
+
+/// The text of a cell with everything that belongs to it, when that is more than its letters.
+fn Editor.kept_text(mut e: Editor, sheet: u64, row: u32, col: u32) -> Option<Content> fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return .None }
+    if cell.has_formula() || cell.extra_id == 0 { return .None }
+    let .Some(own) = e.book.sheets[sheet].rows.extra(cell) else { return .None }
+    if own.rich.is_empty() && own.sound.is_none() { return .None }
+    let extra = sheet_model.CellExtra { rich: own.rich.clone(), sound: own.sound.clone() }
+    let shown = "${e.book.sheets[sheet].rows.text(cell)}"
+    let .Some(text) = e.cell_text(sheet, row, col)? else { return .None }
+    let kind = text.attr("t") ?? ""
+    if kind != "s" && kind != "inlineStr" { return .None }
+    let at = e.own_text(sheet)?
+    .Some(.Kept(KeptText { kind, value: text.value.clone(), rest: text.rest.clone(), prefix: "${e.file.texts[at].prefix()}", text: shown, extra }))
 }
 
 /// The formula of a cell with the name of its table, and none for a what-if table, which can't stand in other cells.

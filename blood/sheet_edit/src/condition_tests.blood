@@ -1,0 +1,164 @@
+/// Changing the conditional formats of a file.
+namespace sheet_edit
+
+/// Applies operations, and reads the file again, which has to say the same as the open workbook.
+fn Editor.changes(mut e: Editor, text: str) -> Vec<sheet_model.CondRule> fails { Error } {
+    let _ = e.does(text)?
+    let again = e.reopened([])?
+    assert again.book.sheets[0].conditional == e.book.sheets[0].conditional
+    e.book.sheets[0].conditional.clone()
+}
+
+fn areas_of(rule: sheet_model.CondRule) -> str { list_of(rule.areas) }
+
+/// The kinds of rules and their cells, in the order in which they count.
+fn order_of(rules: [sheet_model.CondRule]) -> str {
+    let out: Vec<str> = []
+    for i in 0..rules.len {
+        let json = rule_as_json(rules[i])
+        out.push("${if json.get_view("type") is .Some(own) { own.as_str() ?? "" } else { "-" }} ${areas_of(rules[i])}")
+    }
+    std.text.join(out, "; ")
+}
+
+test "a rule has several areas, a place in the order, and stops others" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"duplicates"},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!B3:B4,D2:D4,B2:B3","rule":{"type":"formula","formula":"=B3>1"},"format":{"fill":"#FFC7CE"},"stop":true,"priority":1}"##)?
+    assert order_of(rules) == "formula B3:B4 D2:D4 B2; duplicates D2:D4"
+    // Files write the formula for the first cell of the area around all of them.
+    assert rules[0].kind == .Expression("B2>1")
+    assert rules[0].stop && !rules[1].stop
+    assert rules[0].priority == 1 && rules[1].priority == 2
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!A1,Notes!A1","rule":{"type":"duplicates"},"format":{"bold":true}}"##).contains("one sheet")
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!A1","rule":{"type":"data_bar"},"stop":true}"##).contains("can't stop")
+}
+
+test "a rule of the file changes only in what is given" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"cell","operator":"between","value":5,"value2":"=$B$2"},"format":{"bold":true,"fill":"#FFC7CE"}},{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"value":7},"format":{"color":"#9C0006"},"stop":true,"range":"D3:D4"}"##)?
+    assert rules.len() == 1
+    assert rules[0].kind == .CellIs { operator: "between", formulas: ["7", "$$B$$2"] }
+    assert areas_of(rules[0]) == "D3:D4" && rules[0].stop
+    assert rules[0].change.bold == .Some(true) && rules[0].change.color == .Some(drawing.Color.rgb(0x9C, 0, 6)) && rules[0].change.fill.is_some()
+    // Another operator doesn't need the second value, and another type says all about itself.
+    let next = e.changes(r##"{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"operator":">"},"stop":false}"##)?
+    assert next[0].kind == .CellIs { operator: "greaterThan", formulas: ["7"] } && !next[0].stop
+    let last = e.changes(r##"{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"type":"top","count":3}}"##)?
+    assert last[0].kind == .Top { rank: 3, percent: false, bottom: false } && last[0].change.bold == .Some(true)
+    assert e.failure(r##"{"op":"change_conditional_format","sheet":"Budget","number":2,"stop":true}"##).contains("has one conditional format")
+    assert e.failure(r##"{"op":"change_conditional_format","sheet":"Budget","number":1}"##).contains("Say what changes")
+}
+
+test "rules change their order and go away by their number" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"data_bar"}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"icons"}},{"op":"conditional_format","range":"Budget!C2:C4","rule":{"type":"color_scale","colors":["#FFFFFF","#000000"]}},{"op":"change_conditional_format","sheet":"Budget","number":3,"priority":1}"##)?
+    assert order_of(rules) == "color_scale C2:C4; data_bar A2:A4; icons B2:B4"
+    assert order_of(e.changes(r##"{"op":"delete_conditional_format","sheet":"Budget","number":2},{"op":"change_conditional_format","sheet":"Budget","number":1,"priority":9}"##)?) == "icons B2:B4; color_scale C2:C4"
+}
+
+test "a data bar has all its details" {
+    let e = budget()?
+    let text = r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"data_bar","color":"#112233","min":0,"max":{"type":"percentile","value":90},"gradient":false,"border":"#445566","negative_color":"#AA0000","negative_border":"same","axis":"middle","axis_color":"#00AA00","direction":"right_to_left","min_length":5,"max_length":70,"show_value":false}}"##
+    let rules = e.changes(text)?
+    assert rules[0].kind == .DataBar { low: .Number(0.0), high: .Percentile(90.0), color: drawing.Color.rgb(0x11, 0x22, 0x33), show_value: false }
+    let look = sheet_model.BarLook {
+        has_gradient: false, border: .Some(drawing.Color.rgb(0x44, 0x55, 0x66)), negative: .Some(drawing.Color.rgb(0xAA, 0, 0)), axis: .Middle
+        axis_color: .Some(drawing.Color.rgb(0, 0xAA, 0)), direction: .RightToLeft, shortest: 5, longest: 70
+    }
+    assert rules[0].bar == .Some(look)
+    // Only the color changes, in both halves of the file, and the cells do in both too.
+    let next = e.changes(r##"{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"color":"#000001","min":"auto"},"range":"B2:B4"}"##)?
+    look.is_low_automatic = true
+    assert next.len() == 1 && next[0].bar == .Some(look) && areas_of(next[0]) == "B2:B4"
+    let sheet = e.part("xl/worksheets/sheet1.xml")?
+    assert count_of(sheet, "type=\"dataBar\"") == 2 && !sheet.contains("sqref=\"D2:D4\"") && !sheet.contains(">D2:D4<")
+    // Nothing of it is left.
+    assert e.changes(r##"{"op":"delete_conditional_format","sheet":"Budget","number":1}"##)?.is_empty()
+    assert !e.part("xl/worksheets/sheet1.xml")?.contains("extLst")
+}
+
+test "an old data bar gets one new detail and no others" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"data_bar"}},{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"gradient":false}}"##)?
+    let look = rules[0].bar ?? sheet_model.BarLook {}
+    assert !look.has_gradient && look.negative.is_none() && look.axis == .None && !look.is_low_automatic
+}
+
+test "icons have their own limits and pictures" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"icons","set":"3Flags","show_value":false,"points":[{"type":"percent","value":0},{"type":"number","value":"=$B$2","above":true},{"type":"percentile","value":80}]}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"icons","set":"3Arrows","points":[{"value":0,"icon":"none"},{"value":5},{"value":9,"icon":"3Stars 3"}]}},{"op":"conditional_format","range":"Budget!C2:C4","rule":{"type":"icons","set":"5Boxes"}}"##)?
+    assert rules.len() == 3
+    assert rules[0].kind == .IconSet { name: "3Flags", thresholds: [.Percent(0.0), .Formula("$$B$$2"), .Percentile(80.0)], reverse: false, show_value: false }
+    assert rules[0].above == [false, true, false] && rules[0].icons.is_empty()
+    let wanted: Vec<sheet_model.RuleIcon> = [
+        sheet_model.RuleIcon { set: "NoIcons", place: 0 }, sheet_model.RuleIcon { set: "3Arrows", place: 1 }, sheet_model.RuleIcon { set: "3Stars", place: 2 }
+    ]
+    assert rules[1].icons == wanted && rules[1].priority == 2
+    assert e.part("xl/worksheets/sheet1.xml")?.contains("custom=\"1\"")
+    // Another set takes its own pictures, and without own pictures it can be one that all versions know.
+    let next = e.changes(r##"{"op":"change_conditional_format","sheet":"Budget","number":2,"rule":{"set":"3Signs","reverse":true}},{"op":"change_conditional_format","sheet":"Budget","number":3,"rule":{"points":[1,2,3,4,5]}}"##)?
+    assert next[1].icons.is_empty() && next[1].priority == 2
+    assert next[2].kind == .IconSet { name: "5Boxes", thresholds: [.Number(1.0), .Number(2.0), .Number(3.0), .Number(4.0), .Number(5.0)], reverse: false, show_value: true }
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!D2","rule":{"type":"icons","points":[1,2]}}"##).contains("needs 3")
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!D2","rule":{"type":"icons","points":[1,2,{"value":3,"icon":"3Flags 4"}]}}"##).contains("is not an icon")
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!D2","rule":{"type":"data_bar","min":"=B2"}}"##).contains("is not a type of point")
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!D2","rule":{"type":"data_bar","min":{"type":"formula","value":"=B2"}}}"##).contains("fixed cells")
+}
+
+test "rules among the extensions change like others" {
+    let own = "<extLst><ext uri=\"$NEWER_FORMATS\" xmlns:x14=\"$NEWER_SPACE\"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm=\"$FORMULA_SPACE\"><x14:cfRule type=\"cellIs\" priority=\"4\" operator=\"greaterThan\" id=\"{00000000-0000-0000-0000-000000000007}\"><xm:f>Notes!$$A$$1</xm:f><x14:dxf><font><b/></font></x14:dxf></x14:cfRule><xm:sqref>B2:B4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"
+    let e = budget()?
+    let e2 = e.reopened([Swap { part: "xl/worksheets/sheet1.xml", old: "</worksheet>", new: "$own</worksheet>" }])?
+    let rules = e2.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"duplicates"},"format":{"bold":true}},{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"operator":"<"},"format":{"italic":true},"range":"B3:B4"}"##)?
+    assert order_of(rules) == "cell B3:B4; duplicates D2:D4"
+    assert rules[0].kind == .CellIs { operator: "lessThan", formulas: ["Notes!$$A$$1"] }
+    assert rules[0].change.bold == .Some(true) && rules[0].change.italic == .Some(true)
+    assert e2.part("xl/worksheets/sheet1.xml")?.contains("x14:dxf")
+}
+
+test "rules about dates have the formula that Excel gives them" {
+    let e = budget()?
+    let rules = e.changes(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"dates","period":"last_7_days"},"format":{"bold":true}},{"op":"change_conditional_format","sheet":"Budget","number":1,"rule":{"period":"today"}}"##)?
+    assert rules[0].period == "today" && rules[0].kind == .Expression("FLOOR(D2,1)=TODAY()")
+    assert e.failure(r##"{"op":"conditional_format","range":"Budget!D2","rule":{"type":"dates","period":"soon"},"format":{"bold":true}}"##).contains("is not a period")
+}
+
+test "copied cells take their conditional formats along" {
+    let e = budget()?
+    let first = e.changes(r##"{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"formula","formula":"=B2>$C2"},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"data_bar","gradient":false}},{"op":"copy","from":"Budget!B2:B4","to":"Budget!D2"}"##)?
+    // The rule is for more cells now, and the bars that were there are gone.
+    assert order_of(first) == "formula B2:B4 D2:D4"
+    assert first[0].kind == .Expression("B2>$$C2")
+    // A copy above has another first cell, and three copies below each other are one area.
+    let next = e.changes(r##"{"op":"copy","from":"Budget!B2","to":"Budget!A1:A3","what":"formats"}"##)?
+    assert order_of(next) == "formula B2:B4 D2:D4 A1:A3" && next[0].kind == .Expression("A1>$$C1")
+    assert order_of(e.changes(r##"{"op":"copy","from":"Budget!C1:C4","to":"Budget!A1:A4","what":"values"}"##)?) == "formula B2:B4 D2:D4 A1:A3"
+    assert order_of(e.changes(r##"{"op":"copy","from":"Budget!C1:C4","to":"Budget!A1:A4"},{"op":"clear","range":"Budget!D1:D9","what":"formats"}"##)?) == "formula B2:B4"
+}
+
+test "conditional formats go to other sheets behind those that are there" {
+    let e = budget()?
+    let _ = e.changes(r##"{"op":"conditional_format","range":"Notes!A1:A4","rule":{"type":"data_bar","axis":"middle"}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"data_bar","border":"#112233"}},{"op":"conditional_format","range":"Budget!B3:D4","rule":{"type":"formula","formula":"=B3>1"},"format":{"bold":true}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"icons","set":"3Stars"}},{"op":"copy","from":"Budget!B2:C4","to":"Notes!C5"},{"op":"copy","from":"Budget!B2:B4","to":"Notes!A3"}"##)?
+    let again = e.reopened([])?
+    assert again.book.sheets[1].conditional == e.book.sheets[1].conditional
+    let rules = e.book.sheets[1].conditional.clone()
+    assert order_of(rules) == "data_bar A1:A2; data_bar C5:C7; formula C6:D7; icons C5:C7; data_bar A3:A5; formula A4:A5; icons A3:A5"
+    assert rules[2].kind == .Expression("C6>1") && rules[5].kind == .Expression("A4>1")
+    for i in 0..rules.len() { assert rules[i].priority == i.to_i64() + 1 }
+    // Each bar has its own second half.
+    let looks: Vec<sheet_model.BarLook> = []
+    for rule in rules { if rule.bar is .Some(look) { looks.push(look) } }
+    assert looks[0].axis == .Middle && looks[0].border.is_none() && looks[1].border.is_some() && looks[2].border.is_some()
+}
+
+test "conditional formats that move to another sheet come last and keep both halves" {
+    let e = budget()?
+    let _ = e.changes(r##"{"op":"conditional_format","range":"Notes!A1:A4","rule":{"type":"data_bar","axis":"middle"}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"data_bar","border":"#112233"}},{"op":"move","from":"Budget!B2:B4","to":"Notes!C5"}"##)?
+    let again = e.reopened([])?
+    assert again.book.sheets[1].conditional == e.book.sheets[1].conditional
+    let rules = e.book.sheets[1].conditional.clone()
+    assert order_of(rules) == "data_bar A1:A4; data_bar C5:C7" && rules[1].priority == 2
+    let axis: Vec<sheet_model.BarAxis> = []
+    for rule in rules { if rule.bar is .Some(look) { axis.push(look.axis) } }
+    assert axis == [.Middle, .Automatic]
+}

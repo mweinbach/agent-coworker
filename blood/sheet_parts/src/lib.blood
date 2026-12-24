@@ -10,7 +10,7 @@
 ///   for colors.
 /// - [[read_drawings]] puts pictures, charts, shapes and names of slicers on a sheet, with [[read_chart]] and [[read_shape]].
 /// - [[read_comments]], then [[read_boxes]], then [[read_talks]] with [[read_people]] read notes and conversations.
-/// - [[read_protection]], [[read_edit_ranges]] and [[read_lock]] with what writes them, [[new_password]] and
+/// - [[read_protection]], [[read_edit_ranges]], [[read_lock]] and [[read_write_lock]] with what writes them, [[new_password]] and
 ///   [[fits_password]].
 /// - [[read_columns]] and [[write_rule]] for the rules of filters, [[passing]] for the rows that they show.
 ///

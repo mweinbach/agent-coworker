@@ -1,0 +1,184 @@
+/// Conditional formats go along when cells are copied, as in Excel. Those of the cells that are pasted over go away.
+namespace sheet_edit
+
+/// Pieces that the conditional formats of one copy can have together.
+const MAX_COPIED_RULE_AREAS: u64 = 20_000
+
+/// Where copies go: the whole target, and how often the source fits in it.
+@derive(Copy)
+struct CopyTiles { source: sheet_model.Area, target: sheet_model.Area, down: u32, across: u32 }
+
+/// Where a part of the source comes to stand in all copies. Parts that touch from one copy to the next are one.
+fn CopyTiles.places(t: CopyTiles, part: sheet_model.Area) -> Vec<sheet_model.Area> {
+    let (rows, cols) = (t.source.rows(), t.source.cols())
+    let (is_high, is_wide) = (part.rows() == rows, part.cols() == cols)
+    let out: Vec<sheet_model.Area> = []
+    for r in 0..if is_high { 1 } else { t.down } {
+        for c in 0..if is_wide { 1 } else { t.across } {
+            let top = t.target.top + r * rows + (part.top - t.source.top)
+            let left = t.target.left + c * cols + (part.left - t.source.left)
+            let bottom = if is_high { t.target.bottom } else { top + part.rows() - 1 }
+            let right = if is_wide { t.target.right } else { left + part.cols() - 1 }
+            out.push(sheet_model.Area.new(top, left, bottom, right))
+            if out.len() > MAX_COPIED_RULE_AREAS { return out }
+        }
+    }
+    out
+}
+
+/// A rule whose cells are copied, and where to.
+struct CopiedRule { item: sheet_files.RuleItem, places: Vec<sheet_model.Area> }
+
+fn item_areas(x: office_files.Xml, item: sheet_files.RuleItem) -> Vec<sheet_model.Area> { areas_in(rule_areas(x, item.block) ?? "") }
+
+fn Editor.copy_rules(mut e: Editor, from: u64, to: u64, tiles: CopyTiles) fails { Error } {
+    let copied: Vec<CopiedRule> = []
+    let source = e.text(from)?
+    let count: u64 = 0
+    let x: view office_files.Xml = e.file.texts[source].frame
+    for item in sheet_files.rule_order(x) {
+        // Those of a pivot table belong to its fields, not to cells.
+        if x.attr_is(item.block, "pivot", "1") { continue }
+        let places: Vec<sheet_model.Area> = []
+        for area in item_areas(x, item) {
+            let .Some(part) = area.intersect(tiles.source) else { continue }
+            for place in tiles.places(part) { places.push(place) }
+            if places.len() + count > MAX_COPIED_RULE_AREAS { fail error("The conditional formats of these cells are too many to copy. Copy fewer cells at once.") }
+        }
+        count += places.len()
+        if !places.is_empty() { copied.push(CopiedRule { item, places }) }
+    }
+    e.count_cells(count)?
+    let target = e.text(to)?
+    let is_covered = false
+    let y: view office_files.Xml = e.file.texts[target].frame
+    for item in sheet_files.rule_order(y) { for area in item_areas(y, item) { if area.touches(tiles.target) { is_covered = true } } }
+    if copied.is_empty() && !is_covered { return }
+    let _ = e.change_frame(to)?
+    if from == to {
+        spread_rules(mut e.file.texts[target].frame, copied, tiles.target) catch { office_files.Error { message } => fail error(message) }
+        return
+    }
+    cut_rules(mut e.file.texts[target].frame, tiles.target) catch { office_files.Error { message } => fail error(message) }
+    let spare = office_files.Xml.parse("<a/>", .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let own = std.mem.replace(mut e.file.texts[source].frame, spare)
+    let result: Result<Vec<office_files.NodeId>, office_files.Error> = try bring_rules(mut own, mut e.file.texts[target].frame, copied)
+    e.file.texts[source].frame = own
+    match result {
+        .Ok(made) => { for rule in made { e.rule_steps.push(RuleStep { new: RuleMark { text: target, node: rule.index() } }) } }
+        .Err(office_files.Error { message }) => fail error(message)
+    }
+}
+
+/// Takes cells out of the rules of a sheet.
+fn cut_rules(mut x: office_files.Xml, area: sheet_model.Area) fails { office_files.Error } {
+    for item in sheet_files.rule_order(x) {
+        let old = item_areas(x, item)
+        if !old.any({ a => a.touches(area) }) { continue }
+        let left = without(old, area)
+        if left.is_empty() { remove_rule(mut x, item) } else { move_rule(mut x, item, left)? }
+    }
+}
+
+/// Copies on the same sheet: the rules are for more cells then, and stay one each.
+fn spread_rules(mut x: office_files.Xml, copied: [CopiedRule], target: sheet_model.Area) fails { office_files.Error } {
+    let known: std.BTreeSet<u64> = std.BTreeSet.new()
+    for own in copied { let _ = known.insert(own.item.rule.index()) }
+    for item in sheet_files.rule_order(x) {
+        if known.contains(item.rule.index()) { continue }
+        let old = item_areas(x, item)
+        if !old.any({ a => a.touches(target) }) { continue }
+        let left = without(old, target)
+        if left.is_empty() { remove_rule(mut x, item) } else { move_rule(mut x, item, left)? }
+    }
+    for own in copied {
+        // The first ones may have taken it out of its block.
+        let block = x.parent(own.item.rule) ?? own.item.block
+        let areas = without(areas_in(rule_areas(x, block) ?? ""), target)
+        for place in own.places { areas.push(place) }
+        move_rule(mut x, own.item, joined_areas(areas))?
+    }
+}
+
+/// Areas that continue each other downwards or to the right as one.
+fn joined_areas(all: Vec<sheet_model.Area>) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for area in all {
+        let own = area
+        loop {
+            let last = out.pop() catch { NotFound { .. } => { break } }
+            let is_below = last.left == own.left && last.right == own.right && last.bottom.to_u64() + 1 == own.top.to_u64()
+            let is_above = last.left == own.left && last.right == own.right && own.bottom.to_u64() + 1 == last.top.to_u64()
+            let is_right = last.top == own.top && last.bottom == own.bottom && last.right.to_u64() + 1 == own.left.to_u64()
+            let is_left = last.top == own.top && last.bottom == own.bottom && own.right.to_u64() + 1 == last.left.to_u64()
+            if !is_below && !is_above && !is_right && !is_left {
+                out.push(last)
+                break
+            }
+            own = last.union(own)
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// Copies to another sheet, where the rules come after those that are there. Gives the new ones.
+fn bring_rules(mut source: office_files.Xml, mut target: office_files.Xml, copied: [CopiedRule]) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let rules: Vec<office_files.NodeId> = []
+    if copied.len == 0 { return rules }
+    let ids = RuleIds.of(target)
+    let priority = next_priority(mut target)
+    for i in 0..copied.len {
+        let own: view CopiedRule = copied[i]
+        let places = joined_areas(own.places)
+        let made = bring_block(mut source, mut target, own.item.block, own.item.rule)?
+        rules.push(made.1)
+        let half: Option<(office_files.NodeId, office_files.NodeId)> = .None
+        if own.item.half is .Some(second) { if source.parent(second) is .Some(block) { half = .Some(bring_block(mut source, mut target, block, second)?) } }
+        let old = around(item_areas(source, own.item))
+        let new = around(places)
+        let both: Vec<(office_files.NodeId, office_files.NodeId)> = [made]
+        if half is .Some(pair) { both.push(pair) }
+        for (block, rule) in both {
+            if old is .Some(before) && new is .Some(now) {
+                shift_rule(mut target, rule, now.top.to_i64() - before.top.to_i64(), now.left.to_i64() - before.left.to_i64())
+            }
+            set_rule_areas(mut target, block, list_of(places))
+        }
+        target.set_attr(made.1, "priority", "${priority + i}")
+        if own.item.is_newer {
+            let list = newer_list(mut target)?
+            target.append(list, made.0)
+            if target.attr(made.1, "id") is .Some(id) { target.set_attr(made.1, "id", free_id(id, mut ids.used, mut ids.next)) }
+        } else {
+            target.insert_ordered(target.root(), made.0, sheet_files.ORDER)
+        }
+        if half is .Some((block, rule)) {
+            let list = newer_list(mut target)?
+            target.append(list, block)
+            let id = free_id(target.attr(rule, "id") ?? "{0-0}", mut ids.used, mut ids.next)
+            target.set_attr(rule, "id", id)
+            for link in formulas_in(target, made.1, ["id"]) { target.set_text(link, id) }
+        }
+    }
+    rules
+}
+
+/// Copies a block with only one of its rules to another tree. Gives the block and the rule, which stand nowhere yet.
+fn bring_block(
+    mut source: office_files.Xml, mut target: office_files.Xml, block: office_files.NodeId, rule: office_files.NodeId,
+) -> (office_files.NodeId, office_files.NodeId) fails { office_files.Error } {
+    // Where the old one stands, as names can be declared further up.
+    let shell = source.clone_shallow(block)
+    source.insert_after(block, shell)
+    for child in source.elements(block) {
+        if source.local(child) == "cfRule" && child != rule { continue }
+        let copy = source.clone_subtree(child)?
+        source.append(shell, copy)
+    }
+    let made = target.import(source, shell)?
+    source.detach(shell)
+    drop_marks(mut target, made)
+    for child in target.elements(made) { if target.local(child) == "cfRule" { return (made, child) } }
+    fail office_files.Error { message: "A conditional format could not be copied." }
+}

@@ -312,3 +312,19 @@ test "days without a year are in the year of today" {
         assert book.input(book.sheets[0], cell, mut formats) == wanted
     }
 }
+
+test "numbers as their digits on the screen say them" {
+    let cases: [(str, f64, f64)] = [
+        ("0.00", 1.005, 1.01), ("0.00", -2.345, -2.35), ("0", 2.5, 3.0), ("0", 0.4, 0.0), ("#,##0", 1234.5678, 1235.0), ("0.0%", 0.12345, 0.123), ("0%", 0.126, 0.13), ("0,", 12_600.0, 13_000.0), ("0.0,,", 1_260_000.0, 1_300_000.0)
+        ("0.00E+00", 123_456.0, 123_000.0), ("##0.0E+0", 123_456.0, 123_500.0), ("0.00E+00", 0.000_123_456, 0.000_123), ("0.0;0.00", -1.234, -1.23), ("0.0;0.00", 1.234, 1.2), ("[<1]0.00;0", 0.126, 0.13), ("[<1]0.00;0", 1.26, 1.0), ("$$#,##0.00_);($$#,##0.00)", -0.005, -0.01)
+        ("General", 1.23456, 1.23456), ("@", 1.23456, 1.23456), ("m/d/yyyy", 45_000.6, 45_000.6), ("h:mm", 0.123_456, 0.123_456), ("# ?/?", 0.3, 0.3), (";;;", 1.23, 1.23), ("\"x\"", 1.23, 1.23), ("0.00", 0.1 + 0.2, 0.3), ("0.000", 1e300, 1e300), ("0", 1e-300, 0.0)
+    ]
+    let wrong = ""
+    for (code, value, wanted) in cases {
+        let made = NumberFormat.parse(code).as_shown(value)
+        if made != wanted { wrong.push("$code $value: $made\n") }
+        // What is shown is the same.
+        assert NumberFormat.parse(code).format_number(made, false).text == NumberFormat.parse(code).format_number(value, false).text
+    }
+    assert wrong == ""
+}

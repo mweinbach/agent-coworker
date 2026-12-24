@@ -6,6 +6,20 @@ namespace sheet_files
 
 const TOO_MANY_FORMULAS: str = "has too many formulas. Some show only their value."
 
+/// What couldn't be read of the cells of a sheet.
+@derive(Copy)
+struct CellFaults { has_too_many_formulas: bool, lost_texts: u64 }
+
+/// Tells about them under the present name of the sheet.
+fn XlsxFile.push_faults(f: XlsxFile, index: u64, mut notes: Vec<str>) {
+    let name: view str = f.sheets[index].name
+    let s = f.faults.get_cloned(f.sheets[index].part) ?? return
+    if s.has_too_many_formulas { notes.push("Sheet \"$name\" $TOO_MANY_FORMULAS") }
+    if s.lost_texts == 0 { return }
+    let count = if s.lost_texts == 1 { "1 cell" } else { "${s.lost_texts} cells" }
+    notes.push("The file is damaged: the text of $count of sheet \"$name\" is missing. They look empty.")
+}
+
 /// Reads everything of a sheet but its rows and pivot tables, in place of what the model has. Slicers among its drawings are
 /// empty until [[XlsxFile.reread_slicers]].
 pub fn XlsxFile.reread_sheet(mut f: XlsxFile, index: u64, mut sheet: sheet_model.Sheet) fails { Error } {
@@ -18,12 +32,13 @@ pub fn XlsxFile.reread_sheet(mut f: XlsxFile, index: u64, mut sheet: sheet_model
         let place = f.open_text(index)?
         let changes = f.changes()
         read_settings(f.texts[place].frame, f.styles.palette, mut new)
-        read_rules(f.texts[place].frame, f.styles.palette, changes, mut new)
+        read_rules(f.texts[place].frame, f.styles, changes, mut new)
+        read_checks(f.texts[place].frame, mut new)
         f.read_filter(place, mut new)
-        f.read_parts(mut new)?
+        f.read_parts(true, mut new)?
         f.read_links(place, mut new)?
     } else {
-        f.read_parts(mut new)?
+        f.read_parts(true, mut new)?
     }
     new.rows = std.mem.take(mut sheet.rows)
     new.pivots = std.mem.take(mut sheet.pivots)
@@ -37,19 +52,19 @@ pub fn XlsxFile.reread_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fa
     new.sheets = std.mem.take(mut book.sheets)
     new.pivot_caches = std.mem.take(mut book.pivot_caches)
     new.notes = std.mem.take(mut book.notes)
+    new.path = std.mem.take(mut book.path)
     book = new
 }
 
 /// Reads the pivot tables of all sheets, and then the slicers. The notes of the workbook are made anew.
 pub fn XlsxFile.reread_pivots(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
-    let old = std.mem.take(mut book.notes)
+    book.notes.clear()
     for i in 0..book.sheets.len() {
         book.sheets[i].pivots.clear()
-        let own = "Sheet \"${book.sheets[i].name}\" $TOO_MANY_FORMULAS"
         if !f.sheets[i].has_grid && book.sheets[i].drawings.is_empty() {
             book.notes.push("Sheet \"${book.sheets[i].name}\" is not a grid of cells.")
-        } else if old.contains(own) {
-            book.notes.push(own)
+        } else {
+            f.push_faults(i, mut book.notes)
         }
     }
     book.pivot_caches.clear()

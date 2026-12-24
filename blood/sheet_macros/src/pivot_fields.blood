@@ -412,7 +412,20 @@ fn pivot_field_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: 
             let at = own.field.to_u64()
             vba.charge_steps(mut m, ask, m.app.shown_field(own.spot, at).items.len() / 16)?
             if !several && m.app.shown_field(own.spot, at).items.any({ i => i.hidden }) { m.app.pivots.open[0].show_all(own.field) }
+            let was = m.app.shown_field(own.spot, at).several
+            if several {
+                // One chosen item becomes the only one of several that is.
+                if m.app.pivot(own.spot).page_of(own.field) is .Some(page) { if page.item is .Some(number) {
+                    for item in mut m.app.pivots.open[0].pivot.fields[at].items { item.hidden = item.item != number }
+                    for one in mut m.app.pivots.open[0].pivot.pages { if one.field == own.field { one.item = .None } }
+                } }
+            }
             m.app.pivots.open[0].pivot.fields[at].several = several
+            if several != was {
+                let change = m.app.pivots.open[0].change_of(own.field)
+                change.several = true
+                m.app.pivots.open[0].fields.insert(own.field, change)
+            }
         }
         "showallitems" => {
             let show = truth_of(mut m, ask, value, false)?
@@ -833,6 +846,19 @@ fn pivot_item_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: v
         "visible" => .Bool(m.app.pivot(own.spot).is_chosen(own.field, item))
         "showdetail" | "drilleddown" => .Bool(!item.collapsed)
         "position" => count_value(at + 1)
+        "recordcount" => {
+            // Changes that wait can give the item another place.
+            settle_pivot(mut m, ask)?
+            let spot = stored_spot(mut m, ask, t.id)?
+            let now = field_spot(mut m, ask, t)?
+            let place = item_place(mut m, ask, now, item_word(t), source)?
+            if m.app.pivot_cache(spot).source is .Range { area, .. } { vba.charge_steps(mut m, ask, area.rows().to_u64() / 4)? }
+            let pivot = sheet_pivots.PivotPlace { sheet: spot.sheet.to_u32(), pivot: spot.at.to_u32() }
+            let found = m.app.book.editor.count_records(pivot, now.field, place.to_u32()) catch {
+                sheet_edit.Error { message } => fail vba.Fault.application(message)
+            }
+            count_value(found ?? fail vba.Fault.application("Calculated items have no records."))
+        }
         "iscalculated" => .Bool(false)
         "datarange" | "labelrange" => found_cells(mut m, ask, t.id, .Some(own.field), .Some(at.to_u32()), name)?
         "delete" => { fail vba.Fault.application("Items come from the data. Set Visible to False to hide one.") }

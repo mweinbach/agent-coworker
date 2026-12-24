@@ -31,6 +31,8 @@ pub struct PivotRefresh {
     pub name: Option<str> = .None
     pub sheet: Option<str> = .None
     pub overwrite: bool = false
+    /// Whether the lists of the fields lose the names that the data no longer has. Excel keeps them, and what was chosen for them.
+    pub forget: bool = false
     /// The name of a chosen file with new rows for data that is outside of the workbook.
     pub from_file: Option<str> = .None
     /// Where the rows are in that file.
@@ -107,9 +109,9 @@ fn pivot_action(name: str, v: std.json.Value) -> Option<Action> fails { Error } 
             .ChangePivot(own)
         }
         "refresh_pivot" => {
-            f.know(v, ["name", "sheet", "overwrite", "from_file", "source", "data"], op)
+            f.know(v, ["name", "sheet", "overwrite", "forget", "from_file", "source", "data"], op)
             .RefreshPivot(PivotRefresh {
-                name: f.text(v, "name"), sheet: f.text(v, "sheet"), overwrite: f.is_on(v, "overwrite"), from_file: f.text(v, "from_file")
+                name: f.text(v, "name"), sheet: f.text(v, "sheet"), overwrite: f.is_on(v, "overwrite"), forget: f.is_on(v, "forget"), from_file: f.text(v, "from_file")
                 source: f.text(v, "source"), data: f.text(v, "data")
             })
         }

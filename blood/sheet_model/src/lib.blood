@@ -31,6 +31,7 @@
 /// ## Different from Rust on purpose
 ///
 /// - Sizes are `f64` everywhere, where Rust has some `f32`.
+/// - `Workbook.as_displayed` says whether a workbook calculates with what it displays, which `NumberFormat.as_shown` works out.
 /// - `0.##` shows 0.001 as `0.`, as Excel does. Rust shows `0.00`, because it counts places of digits that were rounded away.
 /// - A last section with `@`, as in `0.00;@`, is for texts only. Rust also uses it for negative numbers or for zero.
 /// - `0 ?/?` shows a half as `0 1/2`. Rust leaves out the zero.
@@ -48,5 +49,6 @@
 /// - A typed number keeps 15 digits, as in Excel. `1 1/2` is a fraction, and in a cell for fractions `1/2` is one too.
 /// - [[parse_typed_on]] knows the day of today and takes `3/4` or `4 Mar` for a day of this year. [[parse_input]] does as Rust does.
 /// - 29 February 1900 can be typed and is day 60, as Excel counts it.
-/// - [[Workbook.iteration]] says how circles are calculated. Rust doesn't read it.
+/// - [[Workbook.iteration]] says how circles are calculated. Rust doesn't read it, nor [[Workbook.is_manual]] and how texts are read
+///   aloud ([[CellExtra.sound]]). [[Workbook.path]] is for whoever opens the file to set.
 namespace sheet_model

@@ -98,12 +98,22 @@ fn Editor.load_cache(mut e: Editor, cache: sheet_model.PivotCache, source: Optio
     e.read_source_rows(cache, wanted)?
 }
 
+/// How many records of the data have an item of a pivot table. `field` and `item` are places in its lists. None for calculated ones.
+pub fn Editor.count_records(mut e: Editor, place: sheet_pivots.PivotPlace, field: u32, item: u32) -> Option<u64> fails { Error } {
+    let own = e.pivot_at(place)
+    let shown: view sheet_model.PivotField = own.pivot.fields[field.to_u64()]
+    let cache = e.cache_of(own.pivot).to_owned()
+    if sheet_pivots.is_calculated(cache, field, shown.items[item.to_u64()].item) { return .None }
+    let change = e.load_cache(cache, .None, false)?
+    sheet_pivots.count_records(own.pivot, change.cache, change.data, field, item)
+}
+
 /// Which fields of a cache have items that a pivot table or a group names, so that these keep their numbers.
 fn Editor.named_fields(e: Editor, cache: sheet_model.PivotCache) -> Vec<bool> {
     let keeps: Vec<bool> = Vec.filled(cache.fields.len(), false)
     for sheet in e.book.sheets {
         for pivot in sheet.pivots {
-            if e.book.pivot_caches[pivot.cache.to_u64()].part != cache.part { continue }
+            if e.forgets || e.book.pivot_caches[pivot.cache.to_u64()].part != cache.part { continue }
             for i in 0..std.num.min(keeps.len(), pivot.fields.len()) { if !pivot.fields[i].items.is_empty() { keeps[i] = true } }
         }
     }

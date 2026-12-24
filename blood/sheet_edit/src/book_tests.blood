@@ -161,6 +161,27 @@ test "circles go around where the workbook allows it" {
     assert again.book.iteration is .Some(own) && own.count == 200
 }
 
+test "an operation says how circles are calculated" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"A1","values":[[1000,"=A1-C1","=B1*0.1"]]}"#)?
+    assert e.row("S", "B1:C1") == "|"
+    // Each calculation comes a little closer, so the usual check that nothing is left to calculate doesn't fit.
+    let _ = e.run_text(r#"{"op":"calculation","circles":true,"rounds":200,"change":0.0000001}"#)?
+    assert e.row("S", "B1:C1") == "909.0909091|90.90909091"
+    let again = e.reopened([])?
+    assert again.book.iteration is .Some(own) && own.count == 200 && own.change == 0.0000001
+    // Off again, the numbers stay for the next time.
+    let _ = again.run_text(r#"{"op":"calculation","circles":false}"#)?
+    assert again.book.iteration.is_none()
+    assert again.part("xl/workbook.xml")?.contains("iterateCount=\"200\"")
+    let texts: Vec<str> = []
+    for more in ["", ",\"rounds\":0", ",\"rounds\":32768", ",\"change\":-1"] {
+        texts.push(match (try e.run_text("{\"op\":\"calculation\"$more}")) { .Ok(_) => "done", .Err(error) => error.message.clone() })
+    }
+    let all = std.text.join(texts, "|")
+    assert all.contains("Say \"circles\"") && all.contains("\"rounds\" goes from 1 to 32767.") && all.contains("not below 0") && !all.contains("done")
+}
+
 test "days without a year and fractions are typed" {
     let e = new_book(["S"])?
     // The day of the tests is in 2025.
@@ -716,4 +737,18 @@ test "totals without hidden rows follow what is hidden" {
     assert e.restore(hidden)
     let _ = e.does(r#"{"op":"rows","rows":"S!2","hidden":false}"#)?
     assert e.totals() == "60|60|60|120"
+}
+
+test "a workbook that calculates with what it displays takes digits away" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","range":"A1:B2","values":[[1.256,"=A1*2"],[2.344,"=A2*2"]]},{"op":"set","range":"C1","value":"=SUM(B1:B2)"}"#)?
+    let e = e.reopened([Swap { part: "xl/workbook.xml", old: "<calcPr", new: "<calcPr fullPrecision=\"0\"" }])?
+    assert e.book.as_displayed
+    let done = e.does(r##"{"op":"format","range":"A1:B2","number_format":"0.0"},{"op":"set","range":"A3","value":7.77},{"op":"format","range":"A3","number_format":"0"},{"op":"set","range":"A2","value":3.14159}"##)?
+    assert done.steps[0].contains("2 numbers lost digits") && done.steps[2].contains("1 number lost digits")
+    assert e.book.sheets[0].value(0, 0) == .Number(1.3) && e.book.sheets[0].value(1, 0) == .Number(3.1) && e.book.sheets[0].value(2, 0) == .Number(8.0)
+    assert e.book.sheets[0].value(0, 1) == .Number(2.6) && e.book.sheets[0].value(1, 1) == .Number(6.2) && e.book.sheets[0].value(0, 2) == .Number(8.8)
+    // The file has the same numbers, and the setting.
+    let again = e.reopened([])?
+    assert again.book.as_displayed && again.book.sheets[0].value(1, 0) == .Number(3.1) && again.book.sheets[0].value(0, 2) == .Number(8.8)
 }

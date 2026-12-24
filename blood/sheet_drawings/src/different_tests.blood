@@ -216,3 +216,37 @@ test "what types of charts from Excel do not have stays out of them" {
         std.test.assert_eq(kind, "${text.find("<c:v>New</c:v>")? < text.find(behind)?}", "true")
     }
 }
+
+test "one relation is found in lists of any kind" {
+    let b = full_book()?
+    let list = "xl/drawings/_rels/drawing9.xml.rels"
+    let link = "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/Chart1.xml\"/>"
+    for text in [
+        "<Relationships>$link</Relationships>"
+        "<Relationships><!--${link.replace("Chart1", "chart7")}-->$link</Relationships>"
+        "<Relationships>${link.replace("\"", "'")}</Relationships>"
+        "<Relationships>${link.replace("/>", "></Relationship>")}</Relationships>"
+        "<Relationships>${link.replace("rId2", "rId22")}$link</Relationships>"
+        "<r:Relationships xmlns:r=\"a\">${link.replace("<", "<r:")}</r:Relationships>"
+        "<Relationships>${link.replace("Type=", "o=\"a>b\" Type=")}</Relationships>"
+    ] {
+        b.file.package.set(list, std.bytes.of_str(text))
+        assert linked_part(b.file.package, "xl/drawings/drawing9.xml", "rId2")? == .Some("${CHART}")
+        assert linked_part(b.file.package, "xl/drawings/drawing9.xml", "rId3")?.is_none()
+    }
+    b.file.package.set(list, std.bytes.of_str("<Relationships>${link.replace("/>", " TargetMode=\"External\"/>")}</Relationships>"))
+    assert linked_part(b.file.package, "xl/drawings/drawing9.xml", "rId2")?.is_none()
+    assert linked_part(b.file.package, "xl/drawings/drawing8.xml", "rId2")?.is_none()
+}
+
+test "an entry is found by its name as it is read" {
+    let head = "<xdr:wsDr xmlns:xdr=\"$DRAWING_SPACE\">"
+    for (tag, name, wanted) in [
+        ("id=\"1\" name=\"A &amp; B\"", "A & B", true), ("id=\"1\" name=\"Chart 10\"", "Chart 1", false), ("name='Chart 1' id=\"1\"", "Chart 1", true)
+        ("descr=' name=\"x\"' name=\"Chart 1\"", "Chart 1", true), ("id=\"1\"", "", true), ("id=\"1\" name=\"\"", "a", false), ("id=\"1\" name=\"Ä\"", "Ä", true)
+    ] {
+        let x = office_files.Xml.parse("$head<xdr:oneCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr $tag/></xdr:nvSpPr></xdr:sp></xdr:oneCellAnchor></xdr:wsDr>", .Sheet)?
+        let anchor = x.elements(x.root())[0]
+        assert sheet_parts.is_named(x, anchor, name) == wanted && (sheet_parts.name_of(x, anchor) == name) == wanted
+    }
+}

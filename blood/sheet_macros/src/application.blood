@@ -282,11 +282,7 @@ fn application_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
                 rule.how.change = change
             }
         }
-        m.app.book.circles = .Some(rule)
-        if rule.is_on {
-            vba.note(mut m, "Going around circles of formulas only holds for the macro. Turn it on for the workbook in Excel to keep it.")
-            m.app.book.mark_all()
-        }
+        m.app.book.set_circles(rule)?
         return
     }
     if name == "decimalseparator" || name == "thousandsseparator" {

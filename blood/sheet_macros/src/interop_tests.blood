@@ -26,6 +26,7 @@ fn usual_answer(r: vba.Request, mut heard: Heard) -> vba.Reply {
 
 fn with_ops(move bytes: Vec<u8>, ops: std.json.Value) -> Vec<u8> fails { sheet_edit.Error } {
     let editor = sheet_edit.Editor.open(move bytes, 46_000.5, office_files.Progress.new())?
+    editor.set_restraint(.Checked)
     let _ = editor.edit(sheet_edit.parse_ops(ops)?, sheet_formulas.Moment { now: 46_000.5 }, { _text, _font => 0.0 })?
     editor.save()?
 }
@@ -145,6 +146,16 @@ fn without_periods(text: str) -> str {
     out
 }
 
+/// What operations say here that Rust has no words for: whether a conditional format stops those after it, and whether several items
+/// of a filter can be chosen. "rules of macros stop as in Excel" and "a filter keeps whether several items can be chosen in it" check it.
+const NEW_WORDS: [str; 6] = [",\"stop\":true", ",\"stop\":false", "\"several\":true,", "\"several\":false,", ",\"several\":true", ",\"several\":false"]
+
+fn without_new_words(made: str, wanted: str) -> str {
+    let out = made.clone()
+    for own in NEW_WORDS { if !wanted.contains(own) { out = out.replace(own, "") } }
+    out
+}
+
 /// Compares what Blood and Rust made, and adds what differs.
 fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
     for key in ["lines", "shown", "fault", "ops", "cells", "sheet", "selection", "notes", "refused", "canceled", "keys", "timer"] {
@@ -157,6 +168,7 @@ fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: s
         if name == "refusals" { b = b.replace("full row: 1004 The cells would run past the edge of the sheet.", "full row: 1004 XFD1 would be pushed off the sheet.") }
         if key == "lines" { for own in LOST_NAMES { if own.0 == name { b = b.replace("\"${own.1}\",\"fine\"", "\"424 The sheet was deleted.\"") } } }
         b = as_excel_does(name, key, b)
+        if key == "ops" { a = without_new_words(a, b) }
         if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }
     }
 }
@@ -194,7 +206,9 @@ fn differences_in(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, s
 /// The same for the file of a folder, with a workbook for the macros.
 fn differences_of_file(folder: str, file: str, book: Vec<u8>) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_edit.Error } {
     let before = cells_in(book.clone())?
-    let modules = modules_with(office_fixtures.text("$folder/$file.bas")?)
+    // A lowest or highest value has no number of its own: Excel refuses this line, and `condition_tests` has that. Without it, the rest is compared.
+    let code = office_fixtures.text("$folder/$file.bas")?.replace("Range(\"D2:D5\").FormatConditions(1).ColorScaleCriteria(3).Value = 5\n", "")
+    let modules = modules_with(code)
     if file == "samples" { for m in samples()? { modules.push(m.clone()) } }
     let program = code_of(modules)
     let all = office_fixtures.json("$folder/$file.json")?

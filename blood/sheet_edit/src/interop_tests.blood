@@ -200,7 +200,9 @@ fn EditReport.lines(r: EditReport) -> Vec<str> {
 fn Editor.save_as_rust(mut e: Editor) -> Vec<u8> fails { Error } { e.file.save() catch { sheet_files.Error { message } => fail error(message) } }
 
 /// What a call gives that is not what it gave in Rust. `parts` goes from the file before to that after it.
-fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, known: std.BTreeSet<str>, mut parts: std.BTreeMap<str, Vec<str>>) -> str fails { Error } {
+fn compare_call(
+    mut e: Editor, ops: std.json.Value, wanted: std.json.Value, known: std.BTreeSet<str>, mut parts: std.BTreeMap<str, Vec<str>>, formats: SeenFormats,
+) -> str fails { Error } {
     let failure = ""
     let report = run_value(mut e, ops) catch {
         Error { message } => {
@@ -210,9 +212,12 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
     }
     let wanted_error = if wanted.get_view("error") is .Some(own) { own.as_str() ?? "" } else { "" }
     if wanted_error.contains(FIXED_TOTALS) || wanted_error.contains(FIXED_SPILL) { return STALE }
-    if failure.contains("insert_cells, delete_cells, ") {
-        // These are only here.
-        for name in ["insert_cells", "delete_cells", "add_table_rows", "delete_table_rows", "rename_table_column"] { failure = failure.replace("$name, ", "") }
+    for name in NEW_OPS { failure = failure.replace("$name, ", "").clone() }
+    for name in OPS_WITH_MORE {
+        if !failure.contains("($name): ") { continue }
+        for (own, old) in NEW_WORDS { failure = failure.replace(own, old).clone() }
+        failure = failure[..failure.find(HOW_IT_IS_WRITTEN) ?? failure.len()].clone()
+        wanted_error = wanted_error[..wanted_error.find(HOW_IT_IS_WRITTEN) ?? wanted_error.len()].clone()
     }
     // Rust repeats what was given as a password.
     if wanted_error.contains(SAID_PASSWORD) { wanted_error = wanted_error.replace(SAID_PASSWORD, "(change_macros): invalid type, expected a string") }
@@ -222,11 +227,11 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
     let d = office_fixtures.difference(std.text.join(report.lines(), "\n"), std.text.join(report_lines(wanted), "\n"))
     if !d.is_empty() { return "report: $d" }
     let made = tidy_file(e.save_as_rust()?, known)?
-    if stale.is_empty() { return compare_parts(made, wanted, mut parts) }
+    if stale.is_empty() { return compare_parts(made, wanted, mut parts, formats) }
     let own = e.uncalculated()
     if !own.is_empty() { return own }
     // The sheets with these cells are the only parts that may be different.
-    for line in compare_parts(made, wanted, mut parts).split("\n") {
+    for line in compare_parts(made, wanted, mut parts, formats).split("\n") {
         let is_known = line.is_empty() || line.starts_with("made: ") || line.starts_with("wanted: ")
         for sheet in e.file.sheets {
             for cell in stale { if cell.starts_with("${sheet_formulas.quote_sheet(sheet.name)}!") && line.starts_with("${sheet.part}: ") { is_known = true } }
@@ -235,6 +240,17 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
     }
     STALE
 }
+
+/// Operations that are only here.
+const NEW_OPS: [str; 8] = [
+    "insert_cells", "delete_cells", "add_table_rows", "delete_table_rows", "rename_table_column", "change_conditional_format", "delete_conditional_format"
+    "calculation"
+]
+/// Those that can do more here, so their help says more.
+const OPS_WITH_MORE: [str; 4] = ["conditional_format", "protect_sheet", "change_table", "change_pivot"]
+/// What only these say, and what Rust says instead.
+const NEW_WORDS: [(str, str); 3] = [(", 3Stars, 3Triangles, 5Boxes", ""), (", `dates`", ""), ("expected `without`", "there are no fields")]
+const HOW_IT_IS_WRITTEN: str = " It is written like this: "
 
 /// Rust can't give a table with totals more or fewer rows.
 const FIXED_TOTALS: str = "(resize_table): The table has a totals row. Insert rows inside the table instead. Nothing was changed."
@@ -310,11 +326,48 @@ fn without_attr(line: str, name: str) -> str {
     "${line[0..from]}${line[end + 1..line.len()]}"
 }
 
+/// Whether a call copies cells or clears their looks. Conditional formats go along here, and Rust leaves them alone.
+fn moves_formats(ops: std.json.Value) -> bool {
+    for i in 0..ops.len() {
+        let op = ops.at_view(i) ?? continue
+        let name = op.get_view("op") ?? continue
+        let what = if op.get_view("what") is .Some(own) { own.as_str() ?? "" } else { "all" }
+        if (name.as_str() == .Some("copy") || name.as_str() == .Some("clear")) && (what == "all" || what == "formats") { return true }
+    }
+    false
+}
+
+const FORMAT_BLOCKS: [str; 2] = ["<conditionalFormatting", "<x14:conditionalFormatting"]
+
+/// The lines without conditional formats, and without lists that have nothing else.
+fn without_formats(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    // How deep the lines are in a block that is left out.
+    let depth: u64 = 0
+    for i in 0..lines.len {
+        let is_block = lines[i].starts_with(FORMAT_BLOCKS[0]) || lines[i].starts_with(FORMAT_BLOCKS[1])
+        if depth > 0 || is_block {
+            if lines[i].starts_with("<") { depth += 1 } else if lines[i] == ">" { depth -= 1 }
+            continue
+        }
+        if lines[i] == ">" && !out.is_empty() && (out[out.len() - 1].starts_with("<ext ") || out[out.len() - 1] == "<extLst") {
+            let _ = out.try_pop()
+            continue
+        }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
 /// Whether a call gives a name that Rust takes and Excel doesn't.
 fn has_cell_name(ops: std.json.Value) -> bool { std.json.encode(ops.clone()).contains("\"define_name\",\"name\":\"R1C1\"") }
 
+/// Whether conditional formats are the same as in Rust.
+@derive(Copy, Eq)
+enum SeenFormats { With, Without }
+
 /// Compares the parts of a file after a call with those before it and what changed in Rust.
-fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut parts: std.BTreeMap<str, Vec<str>>) -> str {
+fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut parts: std.BTreeMap<str, Vec<str>>, formats: SeenFormats) -> str {
     let changes = wanted.get_view("parts") ?? return "no parts"
     if changes is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -329,7 +382,9 @@ fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut 
         let own: Vec<str> = parts.get_cloned(name) ?? []
         // What is in it is compared by the tests of `vba_projects`.
         if own == ["a project"] { return }
-        let d = office_fixtures.difference(without_leftovers(lines), without_leftovers(own))
+        let both = (lines.clone(), own)
+        if formats == .Without { both = (without_formats(both.0), without_formats(both.1)) }
+        let d = office_fixtures.difference(without_leftovers(both.0), without_leftovers(both.1))
         if !d.is_empty() { out.push("$name: $d\n") }
     }
     parts.for_each() { name, _ => if !made.contains(name) { out.push("$name is missing\n") } }
@@ -363,13 +418,17 @@ fn different_cases_in(folder: str, name: str) -> Vec<str> needs { std.sys.Fs } f
         next += 1
         let calls = case.get_view("calls") ?? continue
         let e = open_book(bytes.clone())?
+        // Rust changes protected sheets like all others.
+        e.set_restraint(.Checked)
         let parts = start.clone()
+        let formats: SeenFormats = .With
         for c in 0..calls.len() {
             let ops = calls.at_view(c) ?? continue
             let result = wanted.at_view(c) ?? continue
             // Rust stops at a check of its own.
             if result is .Null || has_cell_name(ops) { break }
-            let d = compare_call(mut e, ops, result, known, mut parts)?
+            if moves_formats(ops) { formats = .Without }
+            let d = compare_call(mut e, ops, result, known, mut parts, formats)?
             if d == STALE { break }
             if !d.is_empty() && e.is_otherwise(ops)? { break }
             if !d.is_empty() {
@@ -411,6 +470,9 @@ const LEFTOVER_LISTS: [(u64, u64); 3] = [(105, 2), (266, 2), (96, 3)]
 /// rule for whole columns stays where it was.
 const FOLLOWED_LISTS: [(u64, u64); 3] = [(252, 6), (258, 4), (160, 4)]
 
+/// The same where conditional formats go along with copied cells or are cleared with the others, see [[moves_formats]].
+const FORMAT_LISTS: [(u64, u64); 2] = [(114, 2), (257, 0)]
+
 /// The random lists of the workbooks with these names whose calls give something else than in Rust.
 fn different_lists(names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     different_lists_in(RESULTS, names)?
@@ -431,11 +493,14 @@ fn different_lists_in(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs 
             let calls = case.get_view("calls") ?? continue
             let wanted = results.at_view(i) ?? continue
             let e = open_book(bytes.clone())?
+            // Rust changes protected sheets like all others.
+            e.set_restraint(.Checked)
             for c in 0..calls.len() {
                 let ops = calls.at_view(c) ?? continue
                 let hash = wanted.at_view(c) ?? continue
                 let is_known = STALE_LISTS[0] == (i, c) || STALE_LISTS[1] == (i, c) || LEFTOVER_LISTS[0] == (i, c) || LEFTOVER_LISTS[1] == (i, c) || LEFTOVER_LISTS[2] == (i, c)
                     || FOLLOWED_LISTS[0] == (i, c) || FOLLOWED_LISTS[1] == (i, c) || FOLLOWED_LISTS[2] == (i, c)
+                    || FORMAT_LISTS[0] == (i, c) || FORMAT_LISTS[1] == (i, c)
                 // The numbers are those of one folder.
                 if is_known && folder == RESULTS || has_cell_name(ops) { break }
                 if is_only_refused_in_rust(hash.as_str() ?? "") { break }
@@ -454,7 +519,20 @@ fn different_lists_in(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs 
 
 /// Whether a call does something in another way than Rust on purpose, see `lib.blood`.
 fn Editor.is_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
-    e.sorted_otherwise(ops)? || e.copied_otherwise(ops)?
+    e.sorted_otherwise(ops)? || e.copied_otherwise(ops)? || e.copies_letters(ops)?
+}
+
+/// Whether a call copies cells whose texts have looks of their own.
+fn Editor.copies_letters(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
+    for i in 0..ops.len() {
+        let op = ops.at_view(i) ?? return false
+        let what = word_in(op, "what")
+        if word_in(op, "op") != "copy" || (what != "" && what != "all") { continue }
+        let sheet: Option<str> = if word_in(op, "sheet") == "" { .None } else { .Some(word_in(op, "sheet")) }
+        let (at, area) = e.place(word_in(op, "from"), sheet) catch { Error { .. } => continue }
+        for own in e.cells_in(at, area) { if e.kept_text(at, own.0, own.1)?.is_some() { return true } }
+    }
+    false
 }
 
 /// Whether a call copies a sheet with small charts, or one that a name for the whole workbook leads to.

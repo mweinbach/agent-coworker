@@ -14,6 +14,17 @@ fn lines_with(book: Vec<u8>, code: str) -> str {
     std.text.join(heard.lines, "|")
 }
 
+test "a pivot table says where it is, when it was refreshed, and how many records an item has" {
+    provide { std.sys.Host } {
+        assert pivot_lines("Regions.RefreshTable\nDebug.Print Format(Regions.RefreshDate, \"yyyy-mm-dd\") & (Regions.RefreshDate = Regions.PivotCache.RefreshDate)")? == "2025-12-09True"
+        let count = "Dim c, n\nFor Each c In Regions.PivotFields(\"Region\").PivotItems\nn = n + c.RecordCount\nNext\nDebug.Print n = Regions.PivotCache.RecordCount"
+        assert pivot_lines(count)? == "True"
+        let to = "Regions.PivotFields(\"Region\").Orientation = xlPageField\nRegions.Location = \"Other!R40C5\"\nDebug.Print Replace(Regions.Location, Chr(36), \"\") & \" \" & Regions.TableRange2.Cells(1).Address(False, False)
+Regions.Location = \"Other!A1\""
+        assert pivot_lines(to)? == "Other!E40 E37|The filters of the pivot table need 3 rows above it."
+    }
+}
+
 test "the filters of a field are a known type" {
     provide { std.sys.Host } {
         let code = "Dim f As PivotFilter, all As PivotFilters\nSet all = Regions.PivotFields(\"Region\").PivotFilters\nSet f = all.Add2(15, , \"East\")\nDebug.Print f.Value1; all.Count"
@@ -104,5 +115,17 @@ test "a macro hears at once that the cells of a pivot table are not for it" {
             let told = told_with(book, "Dim d\n$all", FIXTURE_LIMITS)
             assert "$code:$told".starts_with("$code:$wanted 3 North|") && told.ends_with(" operations")
         }
+    }
+}
+
+test "a filter keeps whether several items can be chosen in it" {
+    provide { std.sys.Host } {
+        let page = "Dim f As PivotField\nSet f = Regions.PivotFields(\"Region\")\nf.Orientation = xlPageField\n"
+        // What another operation did in between shows what the workbook has.
+        let again = "\nRegions.RefreshTable\nSet f = Regions.PivotFields(\"Region\")\nDebug.Print f.EnableMultiplePageItems & f.CurrentPage & f.VisibleItems.Count"
+        for (code, wanted) in [
+            ("f.EnableMultiplePageItems = True", "True(All)3"), ("f.CurrentPage = \"East\"", "FalseEast1"), ("f.CurrentPage = \"East\"\nf.EnableMultiplePageItems = True", "True(All)1")
+            ("f.EnableMultiplePageItems = True\nf.PivotItems(1).Visible = False\nf.EnableMultiplePageItems = False", "False(All)3")
+        ] { assert pivot_lines("$page$code$again")? == wanted }
     }
 }

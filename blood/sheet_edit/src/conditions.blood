@@ -4,12 +4,6 @@ namespace sheet_edit
 const MAX_LIST_UNITS: u64 = 255
 const MAX_CHECK_TITLE: u64 = 32
 const MAX_CHECK_TEXT: u64 = 255
-const USUAL_BAR: str = "#638EC6"
-
-const ICON_SETS: [str; 17] = [
-    "3TrafficLights1", "3Arrows", "3ArrowsGray", "3Flags", "3Signs", "3Symbols", "3Symbols2", "3TrafficLights2", "4Arrows", "4ArrowsGray", "4Rating",
-    "4RedToBlack", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Quarters", "5Rating",
-]
 
 /// The value of a rule as a formula in the form of files.
 fn Editor.rule_value(mut e: Editor, value: std.json.Value) -> str fails { Error } {
@@ -18,6 +12,7 @@ fn Editor.rule_value(mut e: Editor, value: std.json.Value) -> str fails { Error 
         .Formula(formula) => rule_formula(formula)?
         .Value(own) => value_text(own)?
         .Formatted(own) => value_text(own.value)?
+        .Kept(own) => value_text(.Text(own.text.clone()))?
         .Empty => fail error(NO_RULE_VALUE)
     }
 }
@@ -65,177 +60,10 @@ fn comparison(operator: str) -> str fails { Error } {
     }
 }
 
-/// A conditional format before it is written.
-struct NewRule {
-    attrs: Vec<(str, str)> = []
-    formulas: Vec<str> = []
-    /// What a color scale, a bar, or icons are made of.
-    parts: Option<RuleParts> = .None
-}
-
-struct RuleParts {
-    name: str
-    attrs: Vec<(str, str)> = []
-    /// Where colors or icons change: the kind, and its value if it has one.
-    stops: Vec<(str, str)> = []
-    colors: Vec<str> = []
-}
-
-fn NewRule.of(kind: str) -> NewRule { NewRule { attrs: [("type", kind.clone())] } }
-
-fn NewRule.set(mut r: NewRule, name: str, value: str) { r.attrs.push((name.clone(), value.clone())) }
-
-/// `first` is the first cell that the rule is for.
-fn Editor.read_rule(mut e: Editor, rule: Condition, first: str) -> NewRule fails { Error } {
-    match rule {
-        .Cell { operator, value, value2 } => {
-            let made = NewRule.of("cellIs")
-            let name = comparison(operator)?
-            made.set("operator", name)
-            made.formulas.push(e.rule_value(value)?)
-            if name.ends_with("etween") {
-                let second = value2 ?? fail error("This operator needs \"value2\" as well.")
-                made.formulas.push(e.rule_value(second)?)
-            }
-            made
-        }
-        .Formula { formula } => {
-            let made = NewRule.of("expression")
-            made.formulas.push(rule_formula(without_equals(formula).to_owned())?)
-            made
-        }
-        .Text { operator, text } => text_rule(operator ?? "contains", text, first)?
-        .Top { count, percent, bottom } => {
-            let made = NewRule.of("top10")
-            made.set("rank", "${std.num.clamp(count ?? 10, 1, 1000)}")
-            if percent { made.set("percent", "1") }
-            if bottom { made.set("bottom", "1") }
-            made
-        }
-        .Average { below } => {
-            let made = NewRule.of("aboveAverage")
-            if below { made.set("aboveAverage", "0") }
-            made
-        }
-        .Duplicates { unique } => NewRule.of(if unique { "uniqueValues" } else { "duplicateValues" })
-        .Blanks { filled } => {
-            let made = NewRule.of(if filled { "notContainsBlanks" } else { "containsBlanks" })
-            made.formulas.push("LEN(TRIM($first))${if filled { ">0" } else { "=0" }}")
-            made
-        }
-        .Errors => {
-            let made = NewRule.of("containsErrors")
-            made.formulas.push("ISERROR($first)")
-            made
-        }
-        .ColorScale { colors } => {
-            let parts = RuleParts { name: "colorScale" }
-            match colors.len() {
-                2 => { parts.stops = [("min", ""), ("max", "")] }
-                3 => { parts.stops = [("min", ""), ("percentile", "50"), ("max", "")] }
-                _ => fail error("A color scale has two or three \"colors\", from low to high.")
-            }
-            for color in colors { parts.colors.push(required_color(color)?) }
-            NewRule { attrs: [("type", "colorScale")], parts: .Some(parts) }
-        }
-        .DataBar { color } => {
-            let parts = RuleParts { name: "dataBar", stops: [("min", ""), ("max", "")] }
-            parts.colors.push(required_color(color ?? USUAL_BAR)?)
-            NewRule { attrs: [("type", "dataBar")], parts: .Some(parts) }
-        }
-        .Icons { set, reverse } => {
-            let name = set ?? ICON_SETS[0]
-            if !is_one_of(name, ICON_SETS) {
-                let names = ""
-                for i in 0..ICON_SETS.len() {
-                    if i > 0 { names.push(", ") }
-                    names.push(ICON_SETS[i])
-                }
-                fail error("There is no icon set \"$name\". Use one of: $names.")
-            }
-            let parts = RuleParts { name: "iconSet", attrs: [("iconSet", name.clone())] }
-            if reverse { parts.attrs.push(("reverse", "1")) }
-            let count = (name.byte(0) - '0').to_u32()
-            for i in 0..count { parts.stops.push(("percent", "${(i * 200 + count) / (count * 2)}")) }
-            NewRule { attrs: [("type", "iconSet")], parts: .Some(parts) }
-        }
-    }
-}
-
-fn text_rule(operator: str, text: str, first: str) -> NewRule fails { Error } {
-    check_literal(text)?
-    let quoted = quote_text(text)
-    let length = std.text.char_count(text)
-    let (kind, name, check) = match operator {
-        "contains" => ("containsText", "containsText", "NOT(ISERROR(SEARCH($quoted,$first)))")
-        "not_contains" => ("notContainsText", "notContains", "ISERROR(SEARCH($quoted,$first))")
-        "begins_with" => ("beginsWith", "beginsWith", "LEFT($first,$length)=$quoted")
-        "ends_with" => ("endsWith", "endsWith", "RIGHT($first,$length)=$quoted")
-        _ => fail error("\"$operator\" is not an operator for text. Use contains, not_contains, begins_with, or ends_with.")
-    }
-    NewRule { attrs: [("type", kind), ("operator", name), ("text", text.clone())], formulas: [check] }
-}
-
-/// The item of a list of formats, without its look and its place among others.
-fn NewRule.write(r: NewRule, mut x: office_files.Xml) -> office_files.NodeId {
-    let root = x.root()
-    let item = x.element_like(root, "cfRule")
-    for (name, value) in r.attrs { x.set_attr(item, name, value) }
-    for text in r.formulas { add_formula(mut x, item, "formula", text) }
-    if r.parts is .Some(parts) {
-        let inside = x.element_like(root, parts.name)
-        for (name, value) in parts.attrs { x.set_attr(inside, name, value) }
-        for (kind, value) in parts.stops {
-            let stop = x.element_like(root, "cfvo")
-            x.set_attr(stop, "type", kind)
-            if !value.is_empty() { x.set_attr(stop, "val", value) }
-            x.append(inside, stop)
-        }
-        for color in parts.colors {
-            let own = x.element_like(root, "color")
-            x.set_attr(own, "rgb", color)
-            x.append(inside, own)
-        }
-        x.append(item, inside)
-    }
-    item
-}
-
 fn add_formula(mut x: office_files.Xml, item: office_files.NodeId, name: str, text: str) {
     let own = x.element_like(item, name)
     x.set_text(own, text)
     x.append(item, own)
-}
-
-fn Editor.add_condition(mut e: Editor, op: NewCondition) -> str fails { Error } {
-    let (sheet, area) = e.place_of(op.cells)?
-    let _ = e.text(sheet)?
-    let rule = e.read_rule(op.rule, "${sheet_model.Area.cell(area.top, area.left)}")?
-    if rule.parts.is_none() {
-        let look = op.format ?? fail error("Say how matching cells look with \"format\", such as {\"fill\": \"#FFC7CE\"}.")
-        let patch = read_look(look)?
-        // Each cell has its own lines on all sides.
-        if look.borders is .Some(spec) {
-            BorderSides.read(spec)?.apply(mut patch, AtEdge { top: true, bottom: true, left: true, right: true })
-        }
-        let styles = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
-        let id = e.file.styles.add_change(mut e.file.package.trees[styles], patch) catch { sheet_parts.Error { message } => fail error(message) }
-        rule.set("dxfId", "$id")
-    }
-    let at = e.change_frame(sheet)?
-    let last: u64 = 0
-    let x: view office_files.Xml = e.file.texts[at].frame
-    for node in x.descendants(x.root()) {
-        if x.is_element(node) { if x.local(node) == "cfRule" { last = std.num.max(last, x.whole(node, "priority") ?? 0) } }
-    }
-    rule.set("priority", "${last.saturating_add(1)}")
-    let root = e.file.texts[at].frame.root()
-    let list = e.file.texts[at].frame.element_like(root, "conditionalFormatting")
-    e.file.texts[at].frame.set_attr(list, "sqref", "$area")
-    let item = rule.write(mut e.file.texts[at].frame)
-    e.file.texts[at].frame.append(list, item)
-    e.file.texts[at].frame.insert_ordered(root, list, sheet_files.ORDER)
-    "Added a conditional format to ${e.name_of(sheet, area)}."
 }
 
 fn Editor.clear_conditions(mut e: Editor, cells: CellRange) -> str fails { Error } {

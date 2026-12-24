@@ -73,7 +73,7 @@ fn can_be_voiced(c: u32) -> bool {
 fn can_be_half_voiced(c: u32) -> bool { c >= 0x30CF && c <= 0x30DB && c % 3 == 0 }
 
 /// Wide letters and katakana as narrow ones.
-fn narrow_letters(text: str) -> str {
+pub fn narrow_letters(text: str) -> str {
     let out = ""
     for letter in text.chars() {
         let c = scalar_of(letter)

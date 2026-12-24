@@ -1,0 +1,50 @@
+/// Conditional formats that Excel wrote since 2010.
+namespace sheet_files
+
+const HALF: str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"
+const NEWER_RULES: str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}"
+const NEWER_NAMES: str = "xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\""
+
+/// The rules of a sheet with these usual rules and those among its extensions.
+fn rules_read(usual: str, newer: str) -> Vec<sheet_model.CondRule> fails { office_files.Error } {
+    let text = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">$usual<extLst><ext uri=\"$NEWER_RULES\" $NEWER_NAMES><x14:conditionalFormattings>$newer</x14:conditionalFormattings></ext></extLst></worksheet>"
+    let x = office_files.Xml.parse(text, .Sheet)?
+    let styles = sheet_parts.StyleSheet.new(x, sheet_model.Theme.usual())
+    let sheet = sheet_model.Sheet.named("Data")
+    read_rules(x, styles, [], mut sheet)
+    sheet.conditional
+}
+
+test "both halves of a data bar make one rule" {
+    let usual = "<conditionalFormatting sqref=\"A1:A9\"><cfRule type=\"dataBar\" priority=\"2\"><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color rgb=\"FF638EC6\"/></dataBar><extLst><ext uri=\"$HALF\"><x14:id xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">{1}</x14:id></ext></extLst></cfRule></conditionalFormatting>"
+    let newer = "<x14:conditionalFormatting><x14:cfRule type=\"dataBar\" id=\"{1}\"><x14:dataBar minLength=\"0\" maxLength=\"80\" border=\"1\" gradient=\"0\" direction=\"rightToLeft\" negativeBarBorderColorSameAsPositive=\"0\" axisPosition=\"middle\"><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"num\"><xm:f>12</xm:f></x14:cfvo><x14:borderColor rgb=\"FF010203\"/><x14:negativeFillColor rgb=\"FFFF0001\"/><x14:negativeBorderColor rgb=\"FFFF0002\"/><x14:axisColor rgb=\"FF000003\"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A9</xm:sqref></x14:conditionalFormatting>"
+    let all = rules_read(usual, newer)?
+    assert all.len() == 1
+    let color = drawing.Color { r: 0x63, g: 0x8E, b: 0xC6 }
+    assert all[0].kind == .DataBar { low: .Min, high: .Number(12.0), color, show_value: true }
+    let look = sheet_model.BarLook {
+        has_gradient: false, border: .Some(drawing.Color.rgb(1, 2, 3)), negative: .Some(drawing.Color.rgb(255, 0, 1))
+        negative_border: .Some(drawing.Color.rgb(255, 0, 2)), axis: .Middle, axis_color: .Some(drawing.Color.rgb(0, 0, 3)), direction: .RightToLeft
+        shortest: 0, longest: 80, is_low_automatic: true
+    }
+    assert all[0].bar == .Some(look)
+}
+
+test "rules among the extensions have their place, look and icons" {
+    let usual = "<conditionalFormatting sqref=\"A1\"><cfRule type=\"timePeriod\" priority=\"3\" timePeriod=\"lastWeek\"><formula>TRUE</formula></cfRule></conditionalFormatting>"
+    let looks = "<x14:conditionalFormatting><x14:cfRule type=\"cellIs\" priority=\"1\" operator=\"greaterThan\" id=\"{2}\"><xm:f>Other!$$B$$2</xm:f><x14:dxf><font><b/><color rgb=\"FF9C0006\"/></font></x14:dxf></x14:cfRule><xm:sqref>B1 C2</xm:sqref></x14:conditionalFormatting>"
+    let icons = "<x14:conditionalFormatting><x14:cfRule type=\"iconSet\" priority=\"2\" id=\"{3}\"><x14:iconSet iconSet=\"3Stars\" showValue=\"0\" custom=\"1\"><x14:cfvo type=\"percent\"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type=\"num\" gte=\"0\"><xm:f>5</xm:f></x14:cfvo><x14:cfvo type=\"formula\"><xm:f>$$A$$1</xm:f></x14:cfvo><x14:cfIcon iconSet=\"NoIcons\" iconId=\"0\"/><x14:cfIcon iconSet=\"3Flags\" iconId=\"1\"/><x14:cfIcon iconSet=\"3Stars\" iconId=\"2\"/></x14:iconSet></x14:cfRule><xm:sqref>D1:D9</xm:sqref></x14:conditionalFormatting>"
+    let all = rules_read(usual, "$looks$icons")?
+    assert all.len() == 3
+    assert all[0].kind == .CellIs { operator: "greaterThan", formulas: ["Other!$$B$$2"] }
+    assert sheet_parts.read_areas("B1 C2") == all[0].areas
+    assert all[0].change.bold == .Some(true)
+    assert all[0].change.color == .Some(drawing.Color.rgb(0x9C, 0, 6))
+    assert all[1].kind == .IconSet { name: "3Stars", thresholds: [.Percent(0.0), .Number(5.0), .Formula("$$A$$1")], reverse: false, show_value: false }
+    assert all[1].above == [false, true, false]
+    let wanted: Vec<sheet_model.RuleIcon> = [
+        sheet_model.RuleIcon { set: "NoIcons", place: 0 }, sheet_model.RuleIcon { set: "3Flags", place: 1 }, sheet_model.RuleIcon { set: "3Stars", place: 2 }
+    ]
+    assert all[1].icons == wanted
+    assert all[2].period == "lastWeek"
+}

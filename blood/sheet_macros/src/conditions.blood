@@ -1,7 +1,7 @@
 /// Looks that depend on the values of cells.
 ///
-/// A rule of the macro is an operation in the log, and a [[CONDITION]] knows its place among [[Excel.rules]]. Its members change the
-/// operation. How rules are found, read, and put in another order is in `condition_rules.blood`.
+/// Here are the rules of a range and how new ones are made. How rules are found and changed is in `condition_rules.blood`, their members
+/// are in `condition_members.blood`, and the points, colors and icons in `condition_parts.blood`.
 namespace sheet_macros
 
 /// The name of a comparison in operations, and the one in the file, by its number in Excel, which starts at 1.
@@ -18,9 +18,9 @@ const COMPARISONS: [Comparison; 8] = [
     Comparison { name: "<=", in_file: "lessThanOrEqual" }
 ]
 
-const ICON_SETS: [str; 17] = [
+const ICON_SETS: [str; 20] = [
     "3Arrows", "3ArrowsGray", "3Flags", "3TrafficLights1", "3TrafficLights2", "3Signs", "3Symbols", "3Symbols2", "4Arrows", "4ArrowsGray"
-    "4RedToBlack", "4Rating", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Rating", "5Quarters"
+    "4RedToBlack", "4Rating", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Rating", "5Quarters", "3Stars", "3Triangles", "5Boxes"
 ]
 
 fn comparison_name(number: i32) -> str fails { vba.Fault } {
@@ -62,7 +62,7 @@ fn conditions_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
         }
         "count" => { return .Long(rules_of(mut m, ask, range)?.len().to_i32()) }
         "" | "item" => { return condition_at(mut m, ask, range, mut args)? }
-        "add" => rule = new_rule(mut m, ask, range, mut args)?
+        "add" => rule = new_rule(mut m, ask, mut args)?
         "addcolorscale" => {
             let given = args.bind(["colorscaletype"])?
             let colors: Vec<std.json.Value> = [json_text("#F8696B"), json_text("#FFEB84"), json_text("#63BE7B")]
@@ -92,20 +92,19 @@ fn conditions_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
         }
         _ => { fail no_member() }
     }
-    if m.app.book.ranges.count(range)? > 1 { fail vba.Fault.application("Give a conditional format to one area at a time.") }
-    let area = m.app.book.ranges.first(range)?
+    let areas = m.app.book.ranges.all(range)?
     let op = new_op("conditional_format")
     op.put("rule", rule.finish())
     if has_look { op.put("format", std.json.object().finish()) }
-    op.text("range", m.app.book.name(sheet, area)?)
+    op.text("range", range_words(m.app.book, sheet, areas)?)
+    // Rules of a macro stop later ones until it says otherwise, as before Excel 2007. Those that people make don't.
+    if has_look { op.truth("stop", true) }
     let at = m.app.book.note(move op.done())?
-    m.app.rules.push(OwnRule { at, sheet, area })
-    new_object(mut m, condition_thing(m, CONDITION, m.app.rules.len() - 1, 0))
+    hold_rule(mut m, sheet, .Made(at, 0))
 }
 
 /// What FormatConditions.Add makes.
-fn new_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> std.json.ObjectBuilder fails { vba.Fault } {
-    let first = sheet_model.cell_name(m.app.book.ranges.first(range)?.top, m.app.book.ranges.first(range)?.left)
+fn new_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> std.json.ObjectBuilder fails { vba.Fault } {
     let given = args.bind(["type", "operator", "formula1", "formula2", "string", "textoperator", "dateoperator", "scopetype"])?
     let rule = std.json.object()
     match long_of(mut m, ask, given[0], 1)? {
@@ -129,13 +128,7 @@ fn new_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
             rule.push("unique", .Bool { value: true })
         }
         9 => {
-            let operator = match long_of(mut m, ask, given[5], 0)? {
-                0 => "contains"
-                1 => "not_contains"
-                2 => "begins_with"
-                3 => "ends_with"
-                _ => { fail vba.Fault.new(5) }
-            }
+            let operator = text_word(long_of(mut m, ask, given[5], 0)?)?
             let text = text_of(mut m, ask, given[4])?
             m.app.book.count_text(text)?
             rule.push("type", json_text("text"))
@@ -148,241 +141,16 @@ fn new_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
             rule.push("filled", .Bool { value: true })
         }
         11 => {
-            rule.push("type", json_text("formula"))
-            rule.push("formula", json_text(period_formula(long_of(mut m, ask, given[6], 0)?, first)?))
+            rule.push("type", json_text("dates"))
+            rule.push("period", json_text(period_word(long_of(mut m, ask, given[6], 0)?)?))
         }
         12 => rule.push("type", json_text("average"))
         16 => rule.push("type", json_text("errors"))
         17 => {
-            rule.push("type", json_text("formula"))
-            rule.push("formula", json_text("=NOT(ISERROR($first))"))
+            rule.push("type", json_text("errors"))
+            rule.push("without", .Bool { value: true })
         }
         _ => { fail vba.Fault.application("This kind of conditional format cannot be made here.") }
     }
     rule
-}
-
-/// When a day is in a period, as Excel writes it into the file. Xl constants of the periods start at 0, which is today.
-fn period_formula(number: i32, cell: str) -> str fails { vba.Fault } {
-    let week = "TODAY()-ROUNDDOWN($cell,0)"
-    match number {
-        0 => "=FLOOR($cell,1)=TODAY()"
-        1 => "=FLOOR($cell,1)=TODAY()-1"
-        2 => "=AND(TODAY()-FLOOR($cell,1)<=6,FLOOR($cell,1)<=TODAY())"
-        3 => "=AND($week<=WEEKDAY(TODAY())-1,ROUNDDOWN($cell,0)-TODAY()<=7-WEEKDAY(TODAY()))"
-        4 => "=AND($week>=WEEKDAY(TODAY()),$week<WEEKDAY(TODAY())+7)"
-        5 => "=AND(MONTH($cell)=MONTH(EDATE(TODAY(),0-1)),YEAR($cell)=YEAR(EDATE(TODAY(),0-1)))"
-        6 => "=FLOOR($cell,1)=TODAY()+1"
-        7 => "=AND(ROUNDDOWN($cell,0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN($cell,0)-TODAY()<=(14-WEEKDAY(TODAY())))"
-        8 => "=AND(MONTH($cell)=MONTH(EDATE(TODAY(),0+1)),YEAR($cell)=YEAR(EDATE(TODAY(),0+1)))"
-        9 => "=AND(MONTH($cell)=MONTH(TODAY()),YEAR($cell)=YEAR(TODAY()))"
-        _ => { fail vba.Fault.new(5) }
-    }
-}
-
-/// Changes a field in the rule or the look of a condition.
-fn change_condition(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u64, part: str, changes: [LookPart]) fails { vba.Fault } {
-    let inner = std.json.object().finish()
-    if m.app.book.log[at].get_view(part) is .Some(own) { inner = own.to_owned() }
-    for change in changes { set_field(mut inner, change.key, change.value) }
-    m.app.book.revise_field(ask, at, part, inner)?
-}
-
-fn is_rule_of(m: vba.Machine<Excel>, at: u64, kind: str) -> bool {
-    if m.app.book.log[at].get_view("rule") is .Some(rule) { field_is(rule, "type", kind) } else { false }
-}
-
-/// The colors of a scale.
-fn scale_colors(m: vba.Machine<Excel>, at: u64) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    let .Some(rule) = m.app.book.log[at].get_view("rule") else { return out }
-    let .Some(.List { items }) = rule.get_view("colors") else { return out }
-    for i in 0..items.len() { out.push(items[i].clone()) }
-    out
-}
-
-fn condition_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
-    let at = condition_place(m, t)?
-    let value = vba.plain(mut m, ask, given)?
-    let change = match name {
-        "topbottom" => truth_part("bottom", vba.to_long(m.heap, value)? == 0)
-        "rank" => {
-            let count = std.num.clamp(vba.to_long(m.heap, value)?, 1, 1_000)
-            let part: Vec<LookPart> = [LookPart { key: "count", value: std.json.Value.from_i64(count.to_i64()) }]
-            part
-        }
-        "percent" => truth_part("percent", vba.to_bool(m.heap, value)?)
-        // Unique is 0 and duplicate is 1.
-        "dupeunique" => truth_part("unique", vba.to_long(m.heap, value)? == 0)
-        "abovebelow" => {
-            let side = vba.to_long(m.heap, value)?
-            if side < 0 || side > 3 { fail vba.Fault.application("Only values above or below the average can be marked here.") }
-            if side > 1 { vba.note(mut m, "Conditional formats for the average do not mark values that are equal to it here.") }
-            truth_part("below", side == 1 || side == 3)
-        }
-        "reverseorder" => truth_part("reverse", vba.to_bool(m.heap, value)?)
-        "iconset" => text_part("set", ICON_SETS[place_of(vba.to_long(m.heap, value)?, ICON_SETS.len())?])
-        "numberformat" => {
-            let format = text_of(mut m, ask, value)?
-            m.app.book.count_text(format)?
-            return change_condition(mut m, ask, at, "format", text_part("number_format", format))?
-        }
-        "priority" => {
-            let wanted = vba.to_long(m.heap, value)?
-            if wanted < 1 { fail vba.Fault.application("The priority of a conditional format is 1 or more.") }
-            return move_condition(mut m, ask, t, wanted.to_u64())?
-        }
-        "stopiftrue" => {
-            if vba.to_bool(m.heap, value)? { vba.note(mut m, "Conditional formats after a rule that is true are still looked at here.") }
-            return
-        }
-        "showicononly" => {
-            if vba.to_bool(m.heap, value)? { vba.note(mut m, "Icons of conditional formats are always shown with the values here.") }
-            return
-        }
-        "showvalue" => {
-            if !vba.to_bool(m.heap, value)? { vba.note(mut m, "Data bars are always shown with the values here.") }
-            return
-        }
-        "barfilltype" | "direction" | "axisposition" => {
-            if !is_rule_of(m, at, "data_bar") { fail no_member() }
-            // The usual ones are a gradient, the direction of the text, and an axis where Excel wants it.
-            let usual = match name { "barfilltype" => 1, "direction" => -5002, _ => 0 }
-            if vba.to_long(m.heap, value)? != usual { vba.note(mut m, PLAIN_BARS) }
-            return
-        }
-        _ => { fail no_member() }
-    }
-    change_condition(mut m, ask, at, "rule", change)?
-}
-
-const PLAIN_BARS: str = "Data bars have one color here, from the lowest value to the highest, without a border or an axis."
-
-/// Gives a condition a font or a fill.
-fn condition_look_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
-    let at = condition_place(m, t)?
-    if t.kind == CONDITION_LINES { return condition_line_put(mut m, ask, at, t.b, name, value)? }
-    let look: Vec<LookPart> = []
-    if name == "tintandshade" {
-        // It makes the color that was set before lighter or darker.
-        let amount = number_of(mut m, ask, value)?
-        let key = if t.kind == CONDITION_FONT { "color" } else { "fill" }
-        let own: Option<str> = if m.app.book.log[at].get_view("format") is .Some(format) { field_text(format, key) } else { .None }
-        if own is .Some(text) {
-            if drawing.Color.from_hex(text) is .Some(color) { if amount != 0.0 { look = text_part(key, hex_text(tint(color, amount))) } }
-        }
-    } else if t.kind == CONDITION_FONT { look = font_look(mut m, ask, name, value)? }
-    else if fill_look(mut m, ask, name, value)? is .Some(fill) { look = text_part("fill", fill) }
-    if !look.is_empty() { change_condition(mut m, ask, at, "format", look)? }
-}
-
-/// Draws a line around the cells of a condition. They only have thin ones.
-fn condition_line_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u64, side: u64, name: str, given: vba.Value) fails { vba.Fault } {
-    let keys: Vec<str> = match side_of(side) {
-        .None => ["left", "right", "top", "bottom"]
-        .Some(1 | 7 | -4131) => ["left"]
-        .Some(2 | 10 | -4152) => ["right"]
-        .Some(3 | 8 | -4160) => ["top"]
-        .Some(4 | 9 | -4107) => ["bottom"]
-        _ => { fail vba.Fault.new(5) }
-    }
-    let value = vba.plain(mut m, ask, given)?
-    let format = std.json.object().finish()
-    if m.app.book.log[at].get_view("format") is .Some(own) { format = own.to_owned() }
-    let borders = std.json.object().finish()
-    if format.get_view("borders") is .Some(own) { borders = own.to_owned() }
-    for key in keys {
-        let old = field_text(borders, key) ?? "none"
-        let has_line = old.contains(" ")
-        let line = if has_line { old[0..(old.find(" ") catch { NotFound { .. } => 0 })].clone() } else { "thin" }
-        let color = if has_line { old[line.len() + 1..].clone() } else { "#000000" }
-        match name {
-            "" | "linestyle" | "value" => {
-                let style = vba.to_long(m.heap, value)?
-                line = if style == NONE || style == 0 { "none" } else { line_name(style, 2)? }
-            }
-            "weight" => {
-                let weight = vba.to_long(m.heap, value)?
-                if weight != 1 && weight != 2 { fail vba.Fault.application("The lines of conditional formats are thin.") }
-                line = if weight == 1 { "hair" } else { "thin" }
-            }
-            "color" => color = color_text(m.heap, value)?
-            "colorindex" => color = indexed(vba.to_long(m.heap, value)?)?
-            "themecolor" => color = theme_color(mut m, ask, value)?
-            "tintandshade" => {
-                let amount = number_of(mut m, ask, value)?
-                if amount == 0.0 || !has_line { continue }
-                color = hex_text(tint(drawing.Color.from_hex(color) ?? BLACK, amount))
-            }
-            _ => { fail no_member() }
-        }
-        if color == "none" { color = "#000000" }
-        set_field(mut borders, key, json_text(if line == "none" { "none" } else { "$line $color" }))
-    }
-    change_condition(mut m, ask, at, "format", [LookPart { key: "borders", value: borders }])?
-}
-
-/// Gives a data bar, or a point of a color scale, another color.
-fn condition_color_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
-    let at = condition_place(m, t)?
-    match name {
-        "color" => {
-            let value = vba.plain(mut m, ask, given)?
-            let color = color_text(m.heap, value)?
-            if is_rule_of(m, at, "data_bar") { return change_condition(mut m, ask, at, "rule", text_part("color", color))? }
-            let colors = scale_colors(m, at)
-            if t.b >= colors.len() { fail vba.Fault.new(9) }
-            colors[t.b] = json_text(color)
-            change_condition(mut m, ask, at, "rule", [LookPart { key: "colors", value: json_list(move colors) }])?
-        }
-        "tintandshade" => {
-            let amount = number_of(mut m, ask, given)?
-            let own: Option<str> = if is_rule_of(m, at, "data_bar") {
-                if m.app.book.log[at].get_view("rule") is .Some(rule) { field_text(rule, "color") } else { .None }
-            } else {
-                let colors = scale_colors(m, at)
-                if t.b < colors.len() { colors[t.b].as_str() } else { .None }
-            }
-            let .Some(text) = own else { return }
-            let .Some(color) = drawing.Color.from_hex(text) else { return }
-            if amount == 0.0 { return }
-            let value = new_text(mut m, hex_text(tint(color, amount)))
-            let shade = drawing.Color.from_hex(vba.to_str(m.heap, value)?) ?? color
-            condition_color_put(mut m, ask, t, "color", .Long(color_code(shade)))?
-        }
-        "themecolor" => {
-            let color = drawing.Color.from_hex(theme_color(mut m, ask, given)?) ?? BLACK
-            condition_color_put(mut m, ask, t, "color", .Long(color_code(color)))?
-        }
-        _ => { fail no_member() }
-    }
-}
-
-/// Where a part of a scale, bar, or icon set begins. The app only makes the usual places, so another one is told to the person.
-fn condition_stop_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
-    let _at = condition_place(m, t)?
-    let (kind, stop) = (t.b & 3, t.b >> 2)
-    let value = vba.plain(mut m, ask, given)?
-    let (usual, usual_value) = usual_stop(m, t)?
-    let is_usual = match name {
-        "type" => {
-            let new = vba.to_long(m.heap, value)?
-            // Excel picks the lowest and the highest value for "automatic", unless there are values on both sides of zero.
-            new == usual || kind == STOP_OF_BAR && (new == 6 && stop == 0 || new == 7 && stop == 1)
-        }
-        "value" => {
-            let new = number_of(mut m, ask, value)?
-            usual_value is .None || std.f64.abs(new - (usual_value ?? 0.0)) < 1.0
-        }
-        // xlGreaterEqual.
-        "operator" => vba.to_long(m.heap, value)? == 7
-        "icon" => false
-        _ => { fail no_member() }
-    }
-    if is_usual { return }
-    vba.note(mut m, match kind {
-        STOP_OF_SCALE => "Color scales go from the lowest value over the middle to the highest here."
-        STOP_OF_BAR => PLAIN_BARS
-        _ => "Icons of conditional formats change at equal parts of the range between the lowest and the highest value here."
-    })
 }

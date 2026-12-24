@@ -1223,7 +1223,6 @@ Sub Main()
     Selection.FormatConditions.Add Type:=xlBlanksCondition
 End Sub
 --- result
-note Data bars have one color here, from the lowest value to the highest, without a border or an axis.
 Sheet1!A1: N
 Sheet1!A2: a
 Sheet1!A3: b

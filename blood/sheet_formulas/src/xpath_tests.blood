@@ -1,0 +1,40 @@
+/// FILTERXML with the paths of the standard and those that people use to split texts.
+namespace sheet_formulas
+
+const SHOP: str = "<shop><!-- x --><item id='7' kind='a'>Pen<price>1.50</price></item><item id='8'>Ink<price>12</price></item><item id='9' kind='b'>Cap &amp; Co<price>3</price></item></shop>"
+
+fn found(path: str) -> str { "FILTERXML(\"$SHOP\",\"$path\")" }
+
+test "parts of XML" {
+    check_all([
+        (found("//price"), "1.5;12;3"), (found("//item/@id"), "7;8;9"), (found("/shop/item[2]/text()"), "\"Ink\""), (found("//item[@kind]/@kind"), "\"a\";\"b\""), (found("//item[last()]/text()"), "\"Cap & Co\"")
+        (found("//item[price>2][1]/@id"), "8"), (found("//item[price>2 and @kind='b']/@id"), "9"), (found("//item[position()<3]/price"), "1.5;12"), (found("//price[.=12]/../@id"), "8"), (found("//item[not(@kind)]/@id"), "8")
+        (found("//item[contains(.,'Co')]/@id | //item[1]/@id"), "7;9"), (found("//price/ancestor::item[starts-with(text(),'P')]/@id"), "7"), (found("//item[1]/following-sibling::item/@id"), "8;9"), (found("//item[3]/preceding::item[1]/@id"), "8")
+        (found("//*[local-name()='price' and number(.)*2=6]"), "3"), (found("(//price)[2]"), "12"), (found("//item[string-length(text())=3]/@id"), "7;8"), (found("//comment()"), "\"x\""), (found("/shop/item[@id mod 2 = 1]/@id"), "7;9")
+        (found("//item[sum(preceding-sibling::item/price)>10]/@id"), "9"), (found("//item[translate(substring(text(),1,1),'PIC','abc')='b']/@id"), "8"), (found("//item[count(@*)=2]/@id"), "7;9"), (found("//item[-price<-5]/@id"), "8")
+        ("FILTERXML(\"<t><s>a</s><s>07</s><s>b c</s></t>\",\"//s\")", "\"a\";7;\"b c\""), ("FILTERXML(\"<t><s>\"&SUBSTITUTE(\"x,y,5\",\",\",\"</s><s>\")&\"</s></t>\",\"//s[.*0=0]\")", "5"), ("FILTERXML(\"<t><s>a</s><s>b</s><s>a</s></t>\",\"//s[not(preceding::*=.)]\")", "\"a\";\"b\"")
+        ("FILTERXML(\"<a xmlns:n='u'><n:b>1</n:b><b>2</b></a>\",\"//n:b\")", "1"), ("FILTERXML(\"<a xmlns='u'><b>2</b></a>\",\"//b\")", "#VALUE!"), ("FILTERXML(\"<a xmlns='u'><b>2</b></a>\",\"//*[name()='b']\")", "2"), ("FILTERXML(\"<a><![CDATA[<x>]]></a>\",\"/a\")", "\"<x>\"")
+        ("FILTERXML(\"<?xml version='1.0'?><a b='&#65;'/>\",\"/a/@b\")", "\"A\"")
+    ])?
+}
+
+test "XML and paths that are not valid" {
+    check_all([
+        ("FILTERXML(\"<a><b></a>\",\"//b\")", "#VALUE!"), ("FILTERXML(\"<a/><b/>\",\"//b\")", "#VALUE!"), ("FILTERXML(\"\",\"//b\")", "#VALUE!"), ("FILTERXML(\"<a>&x;</a>\",\"/a\")", "#VALUE!"), ("FILTERXML(\"<a>& b</a>\",\"/a\")", "#VALUE!"), ("FILTERXML(\"<n:a/>\",\"//*\")", "#VALUE!")
+        ("FILTERXML(\"<!DOCTYPE a [<!ENTITY x 'y'>]><a>1</a>\",\"/a\")", "#VALUE!"), (found("//none"), "#VALUE!"), (found("count(//item)"), "#VALUE!"), (found("//item["), "#VALUE!"), (found("//item[foo()]"), "#VALUE!"), (found("//m:item"), "#VALUE!"), (found(""), "#VALUE!")
+        (found("//item[$$x]"), "#VALUE!"), (found("//item/@"), "#VALUE!"), (found("//item]"), "#VALUE!")
+    ])?
+}
+
+test "paths that are deep or long end" {
+    let open = repeated("(", 5000)
+    let sum = repeated("1+", 5000)
+    let cases: Vec<str> = [found("$open//item"), found("//item[${sum}1]"), found(repeated("//*", 3000)), found("//item${repeated("[1]", 3000)}")]
+    for formula in cases {
+        let book = sales()
+        let _ = book.sheets[0].rows.set_formula(20, 10, formula)
+        let _ = all_of(mut book)
+        // An answer comes, or an error, or a note that it takes too long.
+        assert shown_at(book, 20, 10) is "#VALUE!" | "#CALC!" | "7;8;9" | "7" | "empty"
+    }
+}

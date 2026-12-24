@@ -160,8 +160,7 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
     if table.totals_rows > 0 && grows {
         // Columns that the table loses stay where they are.
         let kept = table.clone()
-        kept.area.left = std.num.max(old.left, area.left)
-        kept.area.right = std.num.min(old.right, area.right)
+        kept.area = kept_columns(old, area)
         e.make_rows(sheet, kept, old.bottom, area.bottom - old.bottom, false)?
     }
     for other in e.tables(sheet)? { if other.part != table.part && other.area.touches(area) { fail error("The range overlaps another table.") } }
@@ -197,7 +196,8 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
 /// Takes the row of totals along to the last row of the table's new area, which is a shorter one.
 fn Editor.lift_totals(mut e: Editor, sheet: u64, table: TableFile, area: sheet_model.Area) fails { Error } {
     let old = table.area
-    let (left, right) = (std.num.max(old.left, area.left), std.num.min(old.right, area.right))
+    let kept = kept_columns(old, area)
+    let (left, right) = (kept.left, kept.right)
     let totals = sheet_model.Area.new(old.bottom, left, old.bottom, right)
     // The rows that are left out go below the table, where the totals can't cover them.
     let gone = sheet_model.Area.new(area.bottom, left, old.bottom - 1, right)
@@ -253,6 +253,11 @@ fn Editor.change_table(mut e: Editor, op: TableChange) -> str fails { Error } {
             }
         }
         for (name, value) in flags { if value is .Some(is_on) { e.file.package.trees[at].set_attr(look, name, if is_on { "1" } else { "0" }) } }
+    }
+    if op.header_row is .Some(shows) {
+        e.show_header(sheet, table, shows)?
+        // The table is one row larger or smaller now.
+        table = e.find_table(op.name)?.1
     }
     if op.filter_button is .Some(shows) { e.show_table_filter(sheet, table, shows)? }
     if op.totals is .Some(shows) { e.show_totals(sheet, table, shows)? }
@@ -314,8 +319,49 @@ fn Editor.show_table_filter(mut e: Editor, sheet: u64, table: TableFile, shows: 
     if area.top < area.bottom {
         // Rows that the filter hid would stay out of sight for good.
         e.show_rows(sheet, area)?
-        e.touch(sheet, area)
+        e.look_again(sheet, area)
     }
+}
+
+/// Takes the row with the names of the columns away, or brings it back. The table keeps the names either way.
+fn Editor.show_header(mut e: Editor, sheet: u64, table: TableFile, shows: bool) fails { Error } {
+    if (table.header_rows > 0) == shows { return }
+    let area = table.area
+    if !shows {
+        if area.rows() < 2 + table.totals_rows { fail error("The table has no row of data besides its header.") }
+        e.settle_pivots()?
+        for own in e.book.sheets { for drawing in own.drawings {
+            let .Slicer(slicer) = drawing.kind else { continue }
+            if slicer.view().targets is .Table(name) { if sheet_formulas.same_name(name, table.name) {
+                fail error("The slicer \"${slicer.view().name}\" needs the header row of table \"${table.name}\". Delete it first.")
+            } }
+        } }
+        e.show_table_filter(sheet, table, false)?
+        let at = e.change_table_part(sheet, table.part)?
+        let root = e.file.package.trees[at].root()
+        e.file.package.trees[at].set_attr(root, "ref", "${sheet_model.Area.new(area.top + 1, area.left, area.bottom, area.right)}")
+        e.file.package.trees[at].set_attr(root, "headerRowCount", "0")
+        e.strip_cells(sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right))?
+        e.touch_table_users(table.name)
+        return
+    }
+    // The row above is taken when nothing is in it. Otherwise the table goes down by one.
+    let top = area.top
+    let has_place = false
+    if top > 0 { has_place = e.has_room(sheet, sheet_model.Area.new(top - 1, area.left, top - 1, area.right))? }
+    if has_place { top -= 1 } else { e.slide(sheet, Slide.of(sheet_model.Area.new(top, area.left, top, area.right), .Down), .None)? }
+    let whole = sheet_model.Area.new(top, area.left, top + area.rows(), area.right)
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "$whole")
+    e.file.package.trees[at].remove_attr(root, "headerRowCount")
+    e.drop_filter_at(sheet, whole)?
+    for i in 0..std.num.min(table.columns.len(), area.cols().to_u64()) {
+        e.set_cell(sheet, top, area.left + i.to_u32(), .Value(.Text(table.columns[i].clone())))?
+    }
+    let (_, now) = e.find_table(table.name)?
+    e.show_table_filter(sheet, now, true)?
+    e.touch_table_users(table.name)
 }
 
 // Totals

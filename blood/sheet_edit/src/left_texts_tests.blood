@@ -73,3 +73,25 @@ test "the texts of a deleted sheet are not in the saved file" {
     let again = open_book(e.save()?)?
     assert again.shown(1, "B5") == "only here"
 }
+
+test "a copied text keeps the looks of its parts and how it is read aloud" {
+    let cells = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><r><t>in</t></r><r><rPr><b/></rPr><t>line</t></r></is></c></row></sheetData>"#
+    let p = office_files.Package.open(sheets_with([cells, "<sheetData/>"])?, .Sheet)?
+    let texts = r#"<si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si><si><r><t>so </t></r><r><rPr><b/></rPr><t>bold</t></r></si>"#
+    p.add_part("xl/sharedStrings.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml", "<sst xmlns=\"$MAIN\">$texts</sst>")?
+    let _ = p.relate("xl/workbook.xml", "sharedStrings", .Part("xl/sharedStrings.xml"))?
+    let e = open_book(p.save()?)?
+    e.run_text(r#"{"op":"copy","from":"Page1!A1:C1","to":"Page2!A2:C3"},{"op":"copy","from":"Page1!A1:B1","to":"Page1!A5","what":"values"},{"op":"set","range":"Page1!A6","value":"東京"}"#)?
+    assert e.stale()? == ""
+    let said = ""
+    let places: [(u64, u32)] = [(1, 1), (1, 2), (0, 4), (0, 5)]
+    for (own, at) in places {
+        let rows: view sheet_model.Rows = e.book.sheets[own].rows
+        for col in 0u32..3 {
+            let .Some(cell) = rows.cell(at, col) else { continue }
+            let extra = (rows.extra(cell) ?? sheet_model.CellExtra {}).to_owned()
+            said.push("${rows.text(cell)} ${extra.rich.len()}${extra.sound ?? ""}|")
+        }
+    }
+    assert said == "東京 0トウキョウ|so bold 2|inline 2|東京 0トウキョウ|so bold 2|inline 2|東京 0|so bold 0|東京 0|"
+}

@@ -195,6 +195,11 @@ fn read_cache<F: Formats>(
     let cache = sheet_model.PivotCache {
         id, part: part.clone(), records_part: records_part.clone(), source: read_source(x, root, around), fields: read_cache_fields(x, formats, date1904)
     }
+    if x.attr(root, "refreshedDate") is .Some(text) {
+        let date = std.num.parse_f64(sheet_model.trim(text)) catch { std.Malformed { .. } => 0.0 }
+        // The last day that Excel knows is before this.
+        if date > 0.0 && date < 2958466.0 { cache.refreshed = .Some(date) }
+    }
     if has_elements(x, root, "cacheHierarchies") || has_elements(x, root, "dimensions") {
         cache.obstacle = .Some(NO_CUBE)
     } else if points_nowhere(cache.fields) {
@@ -462,6 +467,8 @@ fn items_at(pivot: sheet_model.Pivot, places: [sheet_model.FieldItem]) -> Option
 /// Reads what holds for the whole pivot table.
 fn read_settings(x: office_files.Xml, place: office_files.NodeId, mut pivot: sheet_model.Pivot) {
     let root = x.root()
+    // These look swapped, but tables that Excel saved with only one of them are like this: here `rowGrandTotals` is the line at the
+    // bottom and `colGrandTotals` the column at the right. In macros and in .xls and .xlsb, `RowGrand` is the column at the right.
     pivot.total_row = flag_or(x, root, "rowGrandTotals", true)
     pivot.total_column = flag_or(x, root, "colGrandTotals", true)
     pivot.show_headers = flag_or(x, root, "showHeaders", true)

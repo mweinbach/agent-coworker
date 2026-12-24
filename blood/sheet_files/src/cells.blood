@@ -8,6 +8,11 @@ namespace sheet_files
 const MAX_SHARED_FORMULA_BYTES: u64 = 256 << 20
 /// Runs of rich text that are copied into the sheets of a workbook.
 const MAX_COPIED_RUNS: u64 = 10_000_000
+/// What a cell has whose text is missing. An empty text is what the file has once other texts were added behind the missing ones.
+/// Rust leaves the cell empty, which tests compare with.
+@derive(Copy, Eq)
+enum LostText { Empty, Nothing }
+
 /// How the rows of a sheet are kept. Tests use small sizes, where every change meets the ends of blocks.
 @derive(Copy)
 struct BlockSizes {
@@ -116,6 +121,9 @@ struct CellReader {
     lacks_numbers: bool = false
     /// Texts and styles that the workbook doesn't have.
     strays: Strays = Strays {}
+    /// How many cells name a text that the workbook doesn't have.
+    lost_texts: u64 = 0
+    lost: LostText = .Empty
     scratch: str = ""
 }
 
@@ -560,8 +568,11 @@ fn CellReader.set_odd_number(mut r: CellReader, mut cell: sheet_model.Cell, raw:
 fn CellReader.set_shared(mut r: CellReader, mut cell: sheet_model.Cell, index: u64, about: Context) {
     if index >= about.strings.len() {
         if about.formats.is_some() { r.strays.texts.add(index) }
+        r.lost_texts += 1
+        if r.lost == .Empty { cell.set_text(0) }
         return
     }
+    if !about.strings.lost.is_empty() && about.strings.lost.contains(index) { r.lost_texts += 1 }
     let known = r.known[index]
     if known >> 32 == r.reading.to_u64() {
         cell.set_text(low_bits(known))
@@ -570,15 +581,17 @@ fn CellReader.set_shared(mut r: CellReader, mut cell: sheet_model.Cell, index: u
         r.known[index] = r.reading.to_u64() << 32 | id.to_u64()
         cell.set_text(id)
     }
-    if about.strings.rich.is_empty() { return }
-    let .Some(runs) = about.strings.runs(index) else { return }
+    if about.strings.rich.is_empty() && about.strings.sounds.is_empty() { return }
+    let runs: Vec<sheet_model.RichRun> = if about.strings.runs(index) is .Some(own) { own.to_owned() } else { [] }
+    let sound = about.strings.sound(index)
+    if runs.is_empty() && sound.is_none() { return }
     if r.known_extras.get_cloned(index) is .Some(id) {
         cell.extra_id = id
         return
     }
-    r.copied_runs += runs.len()
+    r.copied_runs += runs.len() + 1
     if r.copied_runs > MAX_COPIED_RUNS { return }
-    cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: runs.to_owned() })
+    cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: runs, sound })
     r.known_extras.insert(index, cell.extra_id)
 }
 
@@ -697,7 +710,7 @@ fn CellReader.read_tree(mut r: CellReader, x: office_files.Xml, row: u32, about:
         if x.child(e, "is") is .Some(item) {
             let own = read_text_item(x, item, about.styles)
             cell.set_text(r.rows.add_text(own.text))
-            if !own.runs.is_empty() { cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: own.runs }) }
+            if !own.runs.is_empty() || own.sound.is_some() { cell.extra_id = r.rows.add_extra(sheet_model.CellExtra { rich: own.runs, sound: own.sound }) }
         }
     } else {
         let raw = ""

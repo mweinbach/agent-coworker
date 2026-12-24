@@ -13,6 +13,8 @@ pub struct PatchRequest {
     pub expected: Option<protocol.FileVersion> = .None
     /// The name of a new file beside this one that gets the result. This one stays as it is then.
     pub save_as: Option<str> = .None
+    /// What the restrictions of the author mean for this change. Only the user decides that they don't count.
+    pub permission: workbooks.Permission = workbooks.Permission {}
 }
 
 /// Changes a file, all or nothing, and gives its new version. Only one program at a time does that with a file.
@@ -108,9 +110,14 @@ priv fn patch_locked(
     // An old workbook can have the name of a new one, and any workbook that of a text file.
     if kind == .Csv && !is_text(read.bytes) { fail failure(.UnsupportedFormat, NOT_TEXT) }
     if copy.is_none() && kind == .Xlsx && workbooks.is_old(read.bytes, name) { fail failure(.UnsupportedFormat, OLD_FILE) }
+    if copy.is_none() && kind == .Xlsx {
+        workbooks.check_in_place(read.bytes, name, request.permission) catch {
+            workbooks.Error { message } => fail failure(.WriteError, if request.permission.password.is_some() { message } else { LOCKED_FILE })
+        }
+    }
     if whole is .Some(bytes) { return replace_file(path, bytes, source)? }
 
-    let made = changed_bytes(read.bytes, name, file_name(target), kind, request.operations, clock, progress, mut fonts)?
+    let made = changed_bytes(read.bytes, path, target, kind, request, clock, progress, mut fonts)?
     let limit = max_bytes(written_kind(target) ?? kind)
     if made.len() > limit { fail failure(.WriteError, "The changed file would exceed the $limit-byte size limit, so it was not saved.") }
     if progress.is_stopped() { fail failure(.WriteError, office_files.STOPPED) }
@@ -140,16 +147,17 @@ fn no_kind_message(path: str, first: Operation) -> str {
 
 /// The new contents of the file.
 priv fn changed_bytes(
-    move bytes: Vec<u8>, name: str, output: str, kind: protocol.WorkbookKind, operations: [Operation], clock: workbooks.Clock,
+    move bytes: Vec<u8>, name: str, output: str, kind: protocol.WorkbookKind, request: PatchRequest, clock: workbooks.Clock,
     progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
     let translator = Translator { is_text: kind == .Csv, usual_size: .None }
-    let list: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(operations.len)
-    for i in 0..operations.len { list.push(translator.engine_op(operations[i], bytes) catch { e => fail at_operation(i, e) }) }
+    let operations: view Vec<Operation> = request.operations
+    let list: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(operations.len())
+    for i in 0..operations.len() { list.push(translator.engine_op(operations[i], bytes) catch { e => fail at_operation(i, e) }) }
     let ops = sheet_edit.parse_ops(std.json.Value.List { items: list.items }) catch {
         sheet_edit.Error { message } => fail failure(.ParseError, message)
     }
-    let edited = workbooks.edit_file(bytes, name, output, ops, .None, clock, progress, mut fonts) catch {
+    let edited = workbooks.edit_file(bytes, name, output, ops, .None, request.permission, clock, progress, mut fonts) catch {
         workbooks.Error { message } => fail failure(.ParseError, message)
     }
     edited.bytes

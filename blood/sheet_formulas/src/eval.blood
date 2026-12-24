@@ -64,6 +64,10 @@ struct Calc {
     formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
     /// The pattern that was used last.
     pattern: Option<KnownPattern> = .None
+    /// The last series that was forecast, and the last one whose season was looked for. A row of forecasts asks for the same
+    /// one again and again.
+    smoothing: Option<Smoothing> = .None
+    season: Option<FoundSeason> = .None
     /// Room for the values of a call.
     spare: Vec<Vec<sheet_model.Value>> = []
 }
@@ -683,6 +687,8 @@ fn Calc.call_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, at: u64, 
         .Pivot => c.pivot_operands(book, e, args)?
         .Complex => c.complex_operands(book, fun, args)?
         .Regression => c.regression_operands(book, e, fun, args)?
+        .Smoothing => c.smoothing_operands(book, e, fun, args)?
+        .Xpath => c.xpath_operands(book, e, args)?
         .Bonds => c.bonds_operands(book, e, args)?
         .Distributions => c.distributions_operands(book, e, fun, args)?
         .Letters => c.letters_operands(book, e, args)?

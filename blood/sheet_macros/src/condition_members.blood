@@ -1,0 +1,351 @@
+/// The members of a conditional format: what its rule says, and the looks of the cells that match.
+namespace sheet_macros
+
+/// The number that Excel has for a kind of rule.
+fn condition_type(rule: sheet_model.CondRule) -> i32 {
+    if !rule.period.is_empty() { return 11 }
+    match rule.kind {
+        .CellIs { .. } => 1
+        .Expression(_) => 2
+        .ColorScale(_) => 3
+        .DataBar { .. } => 4
+        .Top { .. } => 5
+        .IconSet { .. } => 6
+        .Duplicates { .. } => 8
+        .Text { .. } => 9
+        .Blanks(is_blank) => if is_blank { 10 } else { 13 }
+        .AboveAverage { .. } => 12
+        .Errors(is_error) => if is_error { 16 } else { 17 }
+        .Other(name) => if name == "timePeriod" { 11 } else { 2 }
+    }
+}
+
+/// The periods of operations and of files, by their numbers in Excel, which start at 0.
+const RULE_PERIODS: [(str, str); 10] = [
+    ("today", "today"), ("yesterday", "yesterday"), ("last_7_days", "last7Days"), ("this_week", "thisWeek"), ("last_week", "lastWeek")
+    ("last_month", "lastMonth"), ("tomorrow", "tomorrow"), ("next_week", "nextWeek"), ("next_month", "nextMonth"), ("this_month", "thisMonth")
+]
+
+const TEXT_RULES: [(str, str); 4] = [("contains", "containsText"), ("not_contains", "notContains"), ("begins_with", "beginsWith"), ("ends_with", "endsWith")]
+
+fn period_word(number: i32) -> str fails { vba.Fault } {
+    if number < 0 || number.to_u64() >= RULE_PERIODS.len() { fail vba.Fault.new(5) }
+    RULE_PERIODS[number.to_u64()].0.clone()
+}
+
+fn text_word(number: i32) -> str fails { vba.Fault } {
+    if number < 0 || number.to_u64() >= TEXT_RULES.len() { fail vba.Fault.new(5) }
+    TEXT_RULES[number.to_u64()].0.clone()
+}
+
+fn condition_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "font" => { return new_object(mut m, condition_thing(m, CONDITION_FONT, t.a, 0)) }
+        "interior" => { return new_object(mut m, condition_thing(m, CONDITION_FILL, t.a, 0)) }
+        "borders" => {
+            let given = args.bind(["index"])?
+            let side: Option<i32> = if given[0].is_missing() { .None } else { .Some(long_of(mut m, ask, given[0], 0)?) }
+            return new_object(mut m, condition_thing(m, CONDITION_LINES, t.a, side_detail(side)))
+        }
+        "colorscalecriteria" | "barcolor" | "iconcriteria" | "minpoint" | "maxpoint" | "barborder" | "negativebarformat" | "axiscolor" => {
+            return condition_part(mut m, ask, t, name, mut args)?
+        }
+        "setfirstpriority" => {
+            move_condition(mut m, ask, t, 1)?
+            return .Empty
+        }
+        "setlastpriority" => {
+            move_condition(mut m, ask, t, std.u32.MAX.to_u64())?
+            return .Empty
+        }
+        "delete" => {
+            delete_condition(mut m, ask, t)?
+            return .Empty
+        }
+        "modify" | "modifyappliestorange" => {
+            modify_condition(mut m, ask, t, name, mut args)?
+            return .Empty
+        }
+        _ => {}
+    }
+    let (sheet, place) = find_condition(mut m, ask, t)?
+    let rule = m.app.book.editor.book.sheets[m.app.book.index(sheet)?].conditional[place].clone()
+    match name {
+        "type" => { return .Long(condition_type(rule)) }
+        "priority" => { return .Long(place.to_i32() + 1) }
+        "stopiftrue" => { return .Bool(rule.stop) }
+        "appliesto" => { return areas_value(mut m, sheet, rule.areas, .Cells)? }
+        "parent" => { return areas_value(mut m, sheet, rule.areas, .Cells)? }
+        "numberformat" => { return if rule.change.number_format is .Some(format) { new_text(mut m, format) } else { vba.Value.Null } }
+        // The rule is for cells, not for a pivot table.
+        "ptcondition" => { return .Bool(false) }
+        "scopetype" => { return .Long(0) }
+        "dateoperator" => {
+            for i in 0..RULE_PERIODS.len() { if RULE_PERIODS[i].1 == rule.period { return .Long(i.to_i32()) } }
+            fail no_member()
+        }
+        _ => {}
+    }
+    match rule.kind {
+        .CellIs { operator, formulas } => {
+            match name {
+                "operator" => { for i in 0..COMPARISONS.len() { if COMPARISONS[i].in_file == operator { return .Long(i.to_i32() + 1) } } }
+                "formula1" => { if formulas.len() > 0 { return shown_formula(mut m, formulas[0]) } }
+                "formula2" => { if formulas.len() > 1 { return shown_formula(mut m, formulas[1]) } }
+                _ => {}
+            }
+        }
+        .Expression(formula) => { if name == "formula1" { return shown_formula(mut m, formula) } }
+        .Text { operator, text } => {
+            if name == "text" { return new_text(mut m, text) }
+            if name == "textoperator" {
+                return .Long(match operator { "notContains" => 1, "beginsWith" => 2, "endsWith" => 3, _ => 0 })
+            }
+        }
+        .Top { rank, percent, bottom } => {
+            match name {
+                "rank" => { return .Long(rank.to_i32()) }
+                "percent" => { return .Bool(percent) }
+                "topbottom" => { return .Long(if bottom { 0 } else { 1 }) }
+                _ => {}
+            }
+        }
+        .Duplicates { unique } => { if name == "dupeunique" { return .Long(if unique { 0 } else { 1 }) } }
+        .AboveAverage { above, or_equal, deviations } => {
+            if name == "abovebelow" { return .Long(if deviations > 0 { 4 } else if or_equal { 2 } else { 0 } + if above { 0 } else { 1 }) }
+            if name == "numstddev" { return .Long(deviations.to_i32()) }
+        }
+        .DataBar { show_value, .. } => {
+            match name {
+                "showvalue" => { return .Bool(show_value) }
+                "barfilltype" | "direction" | "axisposition" | "percentmin" | "percentmax" => { return bar_number(rule.bar ?? sheet_model.BarLook {}, rule.bar.is_some(), name) }
+                _ => {}
+            }
+        }
+        .IconSet { name: own, reverse, show_value, .. } => {
+            match name {
+                "reverseorder" => { return .Bool(reverse) }
+                "showicononly" => { return .Bool(!show_value) }
+                "iconset" => {
+                    for i in 0..rule.icons.len() { if rule.icons[i].set != own || rule.icons[i].place != i.to_u32() { return new_object(mut m, vba.Thing { kind: ICON_SET, id: 0, a: 0 }) } }
+                    for i in 0..ICON_SETS.len() { if ICON_SETS[i] == own { return new_object(mut m, vba.Thing { kind: ICON_SET, id: 0, a: i + 1 }) } }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    fail no_member()
+}
+
+/// A formula of a rule as Excel gives it, also for a number.
+fn shown_formula(mut m: vba.Machine<Excel>, formula: str) -> vba.Value { new_text(mut m, "=${sheet_formulas.from_file(formula)}") }
+
+/// The font, the fill, or a line of a condition. What it leaves as it is, is Null.
+fn condition_look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if t.kind == CONDITION_LINES && (name == "item" || name.is_empty() && !args.is_empty()) {
+        let given = args.bind(["index"])?
+        let side = side_detail(.Some(long_of(mut m, ask, given[0], 0)?))
+        return new_object(mut m, condition_thing(m, CONDITION_LINES, t.a, side))
+    }
+    if t.kind == CONDITION_LINES && name == "count" { return .Long(4) }
+    let words = condition_words(mut m, ask, t)?
+    if words.own.is_none() { return whole_look_get(mut m, ask, t, name)? }
+    let format = words.look
+    if t.kind == CONDITION_LINES {
+        let key = match side_of(t.b) {
+            .Some(2 | 10 | -4152) => "right"
+            .Some(3 | 8 | -4160) => "top"
+            .Some(4 | 9 | -4107) => "bottom"
+            _ => "left"
+        }
+        let line = if format.get_view("borders") is .Some(own) { field_text(own, key) ?? "none" } else { "none" }
+        let style = sheet_model.Style {}
+        if line.contains(" ") {
+            let space = line.find(" ") catch { NotFound { .. } => 0 }
+            let color = drawing.Color.from_hex(line[space + 1..]) ?? BLACK
+            let own: sheet_model.LineStyle = match line[0..space] { "hair" => .Hair, "dotted" => .Dotted, "dashed" => .Dashed, "dashDot" => .DashDot, "dashDotDot" => .DashDotDot, _ => .Thin }
+            style.borders.left = .Some(sheet_model.Edge { style: own, color })
+        }
+        return trait_value(mut m, border_trait(style, .Some(7), name) ?? fail no_member())
+    }
+    if t.kind == CONDITION_FILL {
+        let color = drawing.Color.from_hex(field_text(format, "fill") ?? "")
+        let fill: Option<sheet_model.CellFill> = if color is .Some(own) { .Some(.Solid(own)) } else { .None }
+        let found = fill_trait(fill, name) ?? fail no_member()
+        if fill.is_none() && is_in(name, ["color", "colorindex", "pattern"]) { return .Null }
+        return trait_value(mut m, found)
+    }
+    let color = drawing.Color.from_hex(field_text(format, "color") ?? "")
+    let font = sheet_model.Font { bold: truth_in(format, "bold"), italic: truth_in(format, "italic"), underline: truth_in(format, "underline"), strike: truth_in(format, "strike"), color }
+    let found = font_trait(font, name) ?? fail no_member()
+    let key = match name { "fontstyle" => "bold", "strikethrough" => "strike", "colorindex" => "color", _ => name }
+    if format.get_view(key).is_none() && name != "tintandshade" { return .Null }
+    trait_value(mut m, found)
+}
+
+/// The same from the workbook. Null is a look that the rule leaves as it is.
+fn whole_look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let change = read_condition(mut m, ask, t)?.change
+    if t.kind == CONDITION_LINES {
+        let style = sheet_model.Style { borders: change.borders }
+        return trait_value(mut m, border_trait(style, .Some(side_of(t.b) ?? 7), name) ?? fail no_member())
+    }
+    if t.kind == CONDITION_FILL {
+        let is_plain = change.fill.is_none() && is_in(name, ["color", "colorindex", "pattern"])
+        let own = fill_trait(change.fill, name) ?? fail no_member()
+        return if is_plain { .Null } else { trait_value(mut m, own) }
+    }
+    let is_same = match name {
+        "bold" | "fontstyle" => change.bold.is_none()
+        "italic" => change.italic.is_none()
+        "underline" => change.underline.is_none()
+        "strikethrough" => change.strike.is_none()
+        "color" | "colorindex" => change.color.is_none()
+        "tintandshade" => false
+        _ => true
+    }
+    let font = sheet_model.Font { bold: change.bold ?? false, italic: change.italic ?? false, underline: change.underline ?? false, strike: change.strike ?? false, color: change.color }
+    let own = font_trait(font, name) ?? fail no_member()
+    if is_same { .Null } else { trait_value(mut m, own) }
+}
+
+fn truth_in(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(.Bool { value }) { value } else { false } }
+
+/// Which kinds of rules have a member.
+const RULE_MEMBERS: [(str, str); 18] = [
+    ("topbottom", "top"), ("rank", "top"), ("percent", "top"), ("dupeunique", "duplicates"), ("abovebelow", "average"), ("numstddev", "average")
+    ("reverseorder", "icons"), ("iconset", "icons"), ("showicononly", "icons"), ("showvalue", "data_bar"), ("barfilltype", "data_bar")
+    ("direction", "data_bar"), ("axisposition", "data_bar"), ("percentmin", "data_bar"), ("percentmax", "data_bar"), ("text", "text")
+    ("textoperator", "text"), ("dateoperator", "dates")
+]
+
+fn condition_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, given)?
+    let words = condition_words(mut m, ask, t)?
+    let kind = field_text(words.rule, "type") ?? ""
+    if RULE_MEMBERS.any({ own => own.0 == name && own.1 != kind }) { fail no_member() }
+    let change = match name {
+        "topbottom" => truth_part("bottom", vba.to_long(m.heap, value)? == 0)
+        "rank" => {
+            let count = std.num.clamp(vba.to_long(m.heap, value)?, 1, 1_000)
+            let part: Vec<LookPart> = [LookPart { key: "count", value: std.json.Value.from_i64(count.to_i64()) }]
+            part
+        }
+        "percent" => truth_part("percent", vba.to_bool(m.heap, value)?)
+        // Unique is 0 and duplicate is 1.
+        "dupeunique" => truth_part("unique", vba.to_long(m.heap, value)? == 0)
+        "abovebelow" => {
+            let side = vba.to_long(m.heap, value)?
+            if side < 0 || side > 5 { fail vba.Fault.new(5) }
+            let out = truth_part("below", side % 2 == 1)
+            if side > 3 {
+                if words.rule.get_view("deviations").is_none() { out.push(LookPart { key: "deviations", value: std.json.Value.from_u64(1) }) }
+                out.push(LookPart { key: "equal", value: .Null })
+            } else {
+                if side > 1 || words.rule.get_view("equal").is_some() || words.rule.get_view("deviations").is_some() { out.push(LookPart { key: "equal", value: .Bool { value: side > 1 } }) }
+                out.push(LookPart { key: "deviations", value: .Null })
+            }
+            out
+        }
+        "numstddev" => {
+            let count = vba.to_long(m.heap, value)?
+            if count < 1 || count > 3 { fail vba.Fault.new(5) }
+            let out: Vec<LookPart> = [LookPart { key: "deviations", value: std.json.Value.from_i64(count.to_i64()) }, LookPart { key: "equal", value: .Null }]
+            out
+        }
+        "text" => {
+            let text = text_of(mut m, ask, value)?
+            m.app.book.count_text(text)?
+            text_part("text", text)
+        }
+        "textoperator" => text_part("operator", text_word(vba.to_long(m.heap, value)?)?)
+        "dateoperator" => text_part("period", period_word(vba.to_long(m.heap, value)?)?)
+        "reverseorder" => truth_part("reverse", vba.to_bool(m.heap, value)?)
+        "iconset" => {
+            let out = text_part("set", ICON_SETS[place_of(vba.to_long(m.heap, value)?, ICON_SETS.len())?])
+            out.push(LookPart { key: "points", value: .Null })
+            // Without them, the old points stay when there are as many.
+            if words.own.is_none() { out[1].value = json_list(usual_points(field_text(words.rule, "set") ?? "", out[0].value.as_str() ?? "")) }
+            out
+        }
+        "numberformat" => {
+            let format = text_of(mut m, ask, value)?
+            m.app.book.count_text(format)?
+            return change_rule(mut m, ask, t, .Look, text_part("number_format", format))?
+        }
+        "priority" => {
+            let wanted = vba.to_long(m.heap, value)?
+            if wanted < 1 { fail vba.Fault.application("The priority of a conditional format is 1 or more.") }
+            return move_condition(mut m, ask, t, wanted.to_u64())?
+        }
+        "stopiftrue" => { return stop_condition(mut m, ask, t, vba.to_bool(m.heap, value)?)? }
+        "showicononly" => truth_part("show_value", !vba.to_bool(m.heap, value)?)
+        "showvalue" => truth_part("show_value", vba.to_bool(m.heap, value)?)
+        "barfilltype" | "direction" | "axisposition" | "percentmin" | "percentmax" => bar_number_part(words.rule, name, vba.to_long(m.heap, value)?)?
+        _ => { fail no_member() }
+    }
+    if !change.is_empty() { change_rule(mut m, ask, t, .Rule, change)? }
+}
+
+/// Gives a condition a font or a fill.
+fn condition_look_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    if t.kind == CONDITION_LINES { return condition_line_put(mut m, ask, t, name, value)? }
+    let look: Vec<LookPart> = []
+    if name == "tintandshade" {
+        // It makes the color that was set before lighter or darker.
+        let amount = number_of(mut m, ask, value)?
+        let key = if t.kind == CONDITION_FONT { "color" } else { "fill" }
+        let own = field_text(condition_words(mut m, ask, t)?.look, key)
+        if own is .Some(text) {
+            if drawing.Color.from_hex(text) is .Some(color) { if amount != 0.0 { look = text_part(key, hex_text(m.app.book.shaded(color, amount))) } }
+        }
+    } else if t.kind == CONDITION_FONT { look = font_look(mut m, ask, name, value)? }
+    else if fill_look(mut m, ask, name, value)? is .Some(fill) { look = text_part("fill", fill) }
+    if !look.is_empty() { change_rule(mut m, ask, t, .Look, look)? }
+}
+
+/// Draws a line around the cells of a condition. They only have thin ones.
+fn condition_line_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, given: vba.Value) fails { vba.Fault } {
+    let keys: Vec<str> = match side_of(t.b) {
+        .None => ["left", "right", "top", "bottom"]
+        .Some(1 | 7 | -4131) => ["left"]
+        .Some(2 | 10 | -4152) => ["right"]
+        .Some(3 | 8 | -4160) => ["top"]
+        .Some(4 | 9 | -4107) => ["bottom"]
+        _ => { fail vba.Fault.new(5) }
+    }
+    let value = vba.plain(mut m, ask, given)?
+    let format = condition_words(mut m, ask, t)?.look
+    let borders = std.json.object().finish()
+    if format.get_view("borders") is .Some(own) { borders = own.to_owned() }
+    for key in keys {
+        let old = field_text(borders, key) ?? "none"
+        let has_line = old.contains(" ")
+        let line = if has_line { old[0..(old.find(" ") catch { NotFound { .. } => 0 })].clone() } else { "thin" }
+        let color = if has_line { old[line.len() + 1..].clone() } else { "#000000" }
+        match name {
+            "" | "linestyle" | "value" => {
+                let style = vba.to_long(m.heap, value)?
+                line = if style == NONE || style == 0 { "none" } else { line_name(style, 2)? }
+            }
+            "weight" => {
+                let weight = vba.to_long(m.heap, value)?
+                if weight != 1 && weight != 2 { fail vba.Fault.application("The lines of conditional formats are thin.") }
+                line = if weight == 1 { "hair" } else { "thin" }
+            }
+            "color" => color = color_text(m.heap, value)?
+            "colorindex" => color = indexed(vba.to_long(m.heap, value)?)?
+            "themecolor" => color = theme_color(mut m, ask, value)?
+            "tintandshade" => {
+                let amount = number_of(mut m, ask, value)?
+                if amount == 0.0 || !has_line { continue }
+                color = hex_text(m.app.book.shaded(drawing.Color.from_hex(color) ?? BLACK, amount))
+            }
+            _ => { fail no_member() }
+        }
+        if color == "none" { color = "#000000" }
+        set_field(mut borders, key, json_text(if line == "none" { "none" } else { "$line $color" }))
+    }
+    change_rule(mut m, ask, t, .Look, [LookPart { key: "borders", value: borders }])?
+}

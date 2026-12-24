@@ -1,0 +1,19 @@
+namespace protocol
+
+test "numbers of cells are written as Rust and JavaScript write them" {
+    let numbers: [(f64, str)] = [
+        (10.0, "10"), (-3.0, "-3"), (0.0, "0"), (1.5, "1.5"), (45292.25, "45292.25"), (9007199254740992.0, "9007199254740992"), (0.1, "0.1")
+        (9200000000000000000.0, "9200000000000000000"), (-9223372036854775808.0, "-9223372036854775808")
+    ]
+    for (number, text) in numbers {
+        assert wire.encode<RawValue>(.Number(number)) == text
+        assert wire.parse<RawValue>(text)? is .Number(own) && own == number
+    }
+    assert wire.encode<RawValue>(.Number(9223372036854775808.0)).contains("e") && wire.encode<RawValue>(.Number(1e300)).contains("e") && wire.parse<RawValue>("1e300")? is .Number(_)
+    assert wire.parse<RawValue>("10.0")? is .Number(own) && own == 10.0
+    assert wire.encode<RawValue>(.Text("10")) == "\"10\"" && wire.encode<RawValue>(.Flag(true)) == "true"
+    assert wire.parse<RawValue>("\"a\"")? is .Text(own) && own == "a"
+    assert wire.parse<RawValue>("false")? is .Flag(own) && !own
+    // A list is no value of a cell.
+    assert (try wire.decode<RawValue>(std.json.Value.parse("[1]")?)).is_err()
+}

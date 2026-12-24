@@ -370,7 +370,7 @@ fn Editor.touch_users_in(mut e: Editor, table: str, wanted: |str| -> bool) {
                 if is_user { users.push((place.number, cell.column())) }
             }
         }
-        for at in users { e.touch(sheet, sheet_model.Area.cell(at.0, at.1)) }
+        for at in users { e.look_again(sheet, sheet_model.Area.cell(at.0, at.1)) }
     }
 }
 

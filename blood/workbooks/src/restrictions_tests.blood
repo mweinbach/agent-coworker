@@ -1,0 +1,113 @@
+/// What the author of a workbook restricted: who hears of it, and what a change needs.
+namespace workbooks
+
+/// A workbook with this text in front of the settings of its main part.
+fn with_file_lock(xml: str) -> Vec<u8> fails { sheet_files.Error, office_files.Error, std.NotFound } {
+    let bytes = sheet_files.blank_xlsx(["A"])?
+    let p = office_files.Package.open(bytes, .Sheet)?
+    let old = p.text("xl/workbook.xml")?
+    let at = old.find_from(">", old.find("<workbook")?)? + 1
+    p.set("xl/workbook.xml", std.bytes.of_str("${old[..at]}$xml${old[at..]}"))
+    p.save()?
+}
+
+/// "test" as Excel hashes it for old files.
+const FILE_LOCK: str = "<fileSharing readOnlyRecommended=\"1\" userName=\"Kim\" reservationPassword=\"CBEB\"/>"
+const SET_ONE: str = r#"{"op":"set","range":"A1","value":1}"#
+
+fn change_with(bytes: [u8], source: str, output: str, ops: str, permission: Permission) -> EditedFile fails { Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        edit_file(bytes.to_vec(), source, output, ops_of(ops)?, .None, permission, NOON, going(), mut fonts)?
+    }
+}
+
+test "whoever reads a workbook hears what its author wants" {
+    let book = read(with_file_lock(FILE_LOCK)?, "a.xlsx", NOON, going())?
+    assert book.write_lock == sheet_model.WriteLock { password: .Some(.Short(0xcbeb)), is_reading_recommended: true, user: "Kim" }
+    let told = answer(book, Question {})?
+    assert told.contains("Note: The author set a password for changing this file. Without it, changes go into a copy.\n")
+    assert told.contains("Note: The author recommends to open this file only for reading.\n") && !told.contains("ask them first")
+    // A newer hash, and only the wish.
+    let new = with_file_lock(r#"<fileSharing algorithmName="SHA-512" hashValue="AAAA" saltValue="AAAA" spinCount="1000"/>"#)?
+    assert restrictions(read(new, "a.xlsx", NOON, going())?).len() == 1
+    let wish = with_file_lock(r#"<fileSharing readOnlyRecommended="true"/>"#)?
+    assert restrictions(read(wish.clone(), "a.xlsx", NOON, going())?) == ["The author recommends to open this file only for reading."]
+    assert change_with(wish, "a.xlsx", "a.xlsx", SET_ONE, Permission {})?.notes.is_empty()
+
+    let ops = r#"{"op":"format","range":"B2:B3","locked":false},{"op":"allow_edits","name":"Open","range":"D1:D5"},{"op":"protect_sheet","sheet":"A","password":"x","allow":["sort","format_cells"]},{"op":"protect_workbook"}"#
+    let locked = read(change("a.xlsx", sheet_files.blank_xlsx(["A"])?, "a.xlsx", ops)?.bytes.clone(), "a.xlsx", NOON, going())?
+    let all = restrictions(locked)
+    assert all.len() == 2 && all[0].contains("Sheet \"A\" is protected: only unlocked cells and D1:D5 can be changed, and also format_cells, sort.")
+    assert all[0].contains("A password is needed") && all[1].starts_with("The list of sheets is protected")
+    // A question about a range has them, too.
+    let rows = answer(locked, Question { range: .Some("A!A1:B2") })?
+    assert !rows.contains("is protected") || rows.contains("ask them first.\n")
+    assert answer(locked, Question {})?.ends_with("Edits refuse changes that the author doesn't allow. Restrictions can be overridden, but only when the user says so: ask them first.\n")
+    assert restrictions(read(sheet_files.blank_xlsx(["A"])?, "a.xlsx", NOON, going())?).is_empty()
+}
+
+test "a file with a password for changing it is changed as a copy" {
+    let locked = with_file_lock(FILE_LOCK)?
+    for same in ["x/a.xlsx", "x/A.xlsx", "x/./a.xlsx"] {
+        let refused = words(try change_with(locked, "x/a.xlsx", same, SET_ONE, Permission {}))
+        assert refused.starts_with("The author set a password for changing this file. Pass 'output' with a new name")
+    }
+    assert words(try check_in_place(locked, "a.xlsx", Permission {})).contains("Pass 'output'")
+    let wrong = Permission { password: .Some("Test") }
+    assert words(try change_with(locked, "a.xlsx", "a.xlsx", SET_ONE, wrong)).starts_with("This is not the password for changing this file.")
+    assert words(try check_in_place(locked, "a.xlsx", wrong)).starts_with("This is not the password")
+    // What a macro did counts as checked, and still needs the password.
+    assert words(try change_with(locked, "a.xlsx", "a.xlsx", SET_ONE, Permission { restrictions: .Checked })).contains("Pass 'output'")
+
+    let copy = change_with(locked, "x/a.xlsx", "y/a.xlsx", SET_ONE, Permission {})?
+    assert copy.notes.is_empty() && read(copy.bytes.clone(), "a.xlsx", NOON, going())?.write_lock.password.is_some()
+    let known = Permission { password: .Some("test") }
+    check_in_place(locked, "a.xlsx", known)?
+    assert change_with(locked, "a.xlsx", "a.xlsx", SET_ONE, known)?.notes.is_empty()
+    let forced = Permission { restrictions: .Override }
+    check_in_place(locked, "a.xlsx", forced)?
+    let made = change_with(locked, "a.xlsx", "a.xlsx", SET_ONE, forced)?
+    assert made.notes == ["The restrictions of the author didn't count for this change. The file still has them."]
+    assert read(made.bytes.clone(), "a.xlsx", NOON, going())?.write_lock.password.is_some()
+    // Without restrictions there is nothing to tell.
+    assert change_with(sheet_files.blank_xlsx(["A"])?, "a.xlsx", "a.xlsx", SET_ONE, forced)?.notes.is_empty()
+}
+
+test "a password that nobody can check keeps the file as it is" {
+    let odd = with_file_lock(r#"<fileSharing algorithmName="MD2" hashValue="AAAA" saltValue="AAAA" spinCount="1"/>"#)?
+    let refused = words(try change_with(odd, "a.xlsx", "a.xlsx", SET_ONE, Permission { password: .Some("a") }))
+    assert refused.contains("cannot be checked") && refused.contains("Pass 'output'")
+    let slow = with_file_lock(r#"<fileSharing algorithmName="SHA-512" hashValue="AAAA" saltValue="AAAA" spinCount="4294967295"/>"#)?
+    assert words(try change_with(slow, "a.xlsx", "a.xlsx", SET_ONE, Permission { password: .Some("a") })).contains("too long")
+}
+
+test "changes keep to a protected sheet, and a caller can override that" {
+    let bytes = change("a.xlsx", sheet_files.blank_xlsx(["A"])?, "a.xlsx", r#"{"op":"format","range":"B2","locked":false},{"op":"protect_sheet","sheet":"A"}"#)?.bytes.clone()
+    let refused = words(try change_with(bytes, "a.xlsx", "b.xlsx", SET_ONE, Permission {}))
+    assert refused.contains("A1 is locked.") && refused.contains("ask them first")
+    let open = r#"{"op":"set","range":"B2","value":2}"#
+    assert change_with(bytes, "a.xlsx", "a.xlsx", open, Permission {})?.notes.is_empty()
+    let made = change_with(bytes, "a.xlsx", "a.xlsx", SET_ONE, Permission { restrictions: .Override })?
+    assert made.notes.len() == 1 && read(made.bytes.clone(), "a.xlsx", NOON, going())?.sheets[0].protection.is_some()
+}
+
+test "an open file keeps to the restrictions until somebody permits more" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let bytes = change("a.xlsx", with_file_lock(FILE_LOCK)?, "b.xlsx", r#"{"op":"protect_sheet","sheet":"A"}"#)?.bytes.clone()
+        for is_first in [false, true] {
+            let f = open_file(bytes.clone(), "a.xlsx", NOON, going(), mut fonts)?
+            if !is_first {
+                assert words(try f.check_in_place()).contains("Pass 'output'")
+                assert words(try f.edit(ops_of(SET_ONE)?, NOON, going(), mut fonts)).contains("is locked")
+            }
+            f.permit(Permission { restrictions: .Override })
+            f.check_in_place()?
+            let _ = f.edit(ops_of(SET_ONE)?, NOON, going(), mut fonts)?
+            f.permit(Permission { password: .Some("test") })
+            f.check_in_place()?
+            assert words(try f.edit(ops_of(SET_ONE)?, NOON, going(), mut fonts)).contains("is locked")
+        }
+    }
+}

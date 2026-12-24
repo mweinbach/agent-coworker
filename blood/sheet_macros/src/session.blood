@@ -133,6 +133,8 @@ fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move byt
     m.app.shown = ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }
     m.app.openings += 1
     m.app.rules.clear()
+    m.app.rule_places = std.BTreeMap.new()
+    m.app.open_rule = .None
     m.app.drawings.open_again()
     m.app.forms.forget_cells()
     m.app.pivots.forget()

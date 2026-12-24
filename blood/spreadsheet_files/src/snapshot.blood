@@ -207,6 +207,7 @@ priv fn add_sheets(
     let new = modern(bytes, book.filename, progress)?
     if !std.bytes.starts_with(new.bytes, b"PK") { fail failure(.ParseError, "XLSX file is not a valid Office Open XML zip package.") }
     book.warnings = new.notes
+    for line in workbooks.file_restrictions(new.bytes) { book.warnings.push(line.clone()) }
     let read = office_previews.read_workbook(new.bytes) catch {
         office_previews.Error { message } =>
             fail failure(if message.contains("does not contain any worksheets") { .EmptyWorkbook } else { .ParseError }, message)

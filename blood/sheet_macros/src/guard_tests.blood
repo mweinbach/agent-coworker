@@ -28,6 +28,8 @@ fn guarded_ops() -> Vec<(str, str)> {
         (r#"{"op":"format","range":"Data!B2","bold":true}"#, "format_cells")
         (r#"{"op":"format_text","range":"Data!B2","runs":[]}"#, "format_cells")
         (r#"{"op":"conditional_format","range":"Data!B2"}"#, "format_cells")
+        (r#"{"op":"change_conditional_format","sheet":"Data","number":1}"#, "format_cells")
+        (r#"{"op":"delete_conditional_format","sheet":"Data","number":1}"#, "format_cells")
         (r#"{"op":"clear_conditional_formats","range":"Data!B2"}"#, "format_cells")
         (r#"{"op":"clear","range":"Data!A1","what":"formats"}"#, "format_cells")
         (r#"{"op":"columns","columns":"Data!B:B","width":20}"#, "format_columns")
@@ -83,7 +85,7 @@ test "an operation that is not known to be harmless is refused" {
         // The cells of these are guarded.
         "set", "clear", "copy", "move"
         "add_sheet", "rename_sheet", "delete_sheet", "move_sheet", "sheet_view", "copy_sheet", "protect_sheet", "unprotect_sheet", "protect_workbook"
-        "unprotect_workbook", "document_properties", "freeze", "define_name", "delete_name", "page_setup"
+        "unprotect_workbook", "document_properties", "calculation", "freeze", "define_name", "delete_name", "page_setup"
     ]
     let b = protected_book(r#"{"op":"protect_sheet","sheet":"Data"}"#)?
     let names: Vec<str> = ["new_one"]

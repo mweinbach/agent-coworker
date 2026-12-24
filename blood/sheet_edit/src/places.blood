@@ -107,8 +107,14 @@ fn Editor.relations(e: Editor, owner: str) -> Vec<office_files.Relation> fails {
     e.file.package.relations(owner) catch { office_files.Error { message } => fail error(message) }
 }
 
-/// Notes that cells have another value or formula, or that something looks at them in another way.
+/// Notes that cells have another value or formula.
 fn Editor.touch(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    e.age_stored(sheet, area)
+    e.look_again(sheet, area)
+}
+
+/// Calculates again what depends on cells that kept their values, as when some of them are hidden or stand elsewhere.
+fn Editor.look_again(mut e: Editor, sheet: u64, area: sheet_model.Area) {
     let own = sheet.to_u32()
     let n = e.touched.len()
     // Neighbors in a column or row are one area, so long lists stay short.

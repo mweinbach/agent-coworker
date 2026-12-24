@@ -53,6 +53,8 @@ fn calculated_values(mut book: sheet_model.Workbook) -> str {
             }
         }
     }
+    // Rust doesn't calculate with what is displayed.
+    book.as_displayed = false
     let formulas = sheet_formulas.Formulas.new()
     let _ = sheet_formulas.recalculate_all(mut book, NOON.moment(book.date1904), mut formulas)
     let out = ""

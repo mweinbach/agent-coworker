@@ -14,7 +14,7 @@ Set f = Range(\"A1:A5\").FormatConditions\n"
     let own = "{\"op\":\"conditional_format\",\"range\":\"Data!C1:C5\",\"rule\":{\"type\":\"cell\",\"operator\":\"between\",\"value\":3,\"value2\":\"=B1\"},\"format\":{\"bold\":true}}"
     let read = "Set c = Range(\"C1\").FormatConditions(1)\nDebug.Print c.Type & c.Operator & c.Formula1 & c.Formula2 & c.AppliesTo.Address & c.Font.Bold"
     assert printed(own, read)? == "11=3=B1$$C$$1:$$C$$5True"
-    assert printed(own, "Set c = Range(\"C1\").FormatConditions(1)\nDebug.Print IsNull(c.Interior.Color) & c.Borders(xlLeft).LineStyle\nc.Font.Bold = False")? == "True-4142|438: Macros can only change conditional formats that they added."
+    assert printed(own, "Set c = Range(\"C1\").FormatConditions(1)\nDebug.Print IsNull(c.Interior.Color) & c.Borders(xlLeft).LineStyle\nc.Font.Bold = False\nDebug.Print c.Font.Bold")? == "True-4142|False"
     assert printed(own, "Cells.FormatConditions.Delete\nDebug.Print Cells.FormatConditions.Count")? == " 0 "
 }
 
@@ -136,6 +136,16 @@ Application.Iteration = False\nDebug.Print Application.Iteration\nApplication.Ma
     assert printed("", code)? == "False1000.001|True|10200|False|1004: MaxIterations goes from 1 to 32767."
 }
 
+test "a macro saves how circles are calculated" {
+    let bytes = book_with("Sub Main()\nRange(\"A1\").Formula = \"=(A1+10)/2\"\nApplication.MaxIterations = 50\nApplication.Iteration = True\nEnd Sub")?
+    let s = new_session(false, RUN_LIMITS, 7)
+    let done = s.perform({ r => quiet_answer(r) }, task(bytes, "Main")).result?
+    assert done.ops.len() == 2
+    let after = sheet_edit.Editor.open(with_ops(bytes, json_list(done.ops))?, 46_000.5, office_files.Progress.new())?
+    assert after.book.iteration == .Some(sheet_model.Iteration { count: 50, change: 0.001 })
+    assert after.book.sheets[0].rows.value_at(0, 0) is .Number(n) && n > 9.9
+}
+
 test "a range that may be edited moves with its password" {
     let code = "Set r = ActiveSheet.Protection.AllowEditRanges.Add(\"In\", Range(\"B2:B5\"), \"pw\")\nSet r.Range = Range(\"C2:C5\")\nDebug.Print r.Range.Address\nActiveSheet.Protect\nRange(\"C2\").Value = 1"
     assert printed("", code)?.starts_with("$$C$$2:$$C$$5|1004: ")
@@ -191,4 +201,21 @@ test "all charts of a sheet get a size at once" {
     let made = "For i = 1 To 2\nActiveSheet.ChartObjects.Add 10, 10, 100 * i, 80\nNext\nSet c = ActiveSheet.ChartObjects\n"
     let code = "${made}c.Width = 150\nc.Height = 90\nDebug.Print c(1).Width & c(2).Width & c(2).Height & c.Width\nc.Visible = False\nDebug.Print CBool(c(2).Visible) & c.Count"
     assert printed("", code)? == "15015090150|False2"
+}
+
+test "a macro counts with the digits that a workbook shows, and hears what its author wished" {
+    let code = "Sub Main()\nRange(\"A1\").NumberFormat = \"0.0\"\nRange(\"A1\").Value = 1.26\nRange(\"B1\").Value = \"now \" & Range(\"A1\").Value & ThisWorkbook.PrecisionAsDisplayed & ThisWorkbook.ReadOnlyRecommended & ThisWorkbook.WriteReserved\nEnd Sub"
+    let bytes = book_with(code)?
+    let s = new_session(false, RUN_LIMITS, 7)
+    let plain = s.perform({ r => quiet_answer(r) }, task(bytes, "Main")).result?
+    assert std.json.encode(json_list(plain.ops)).contains("now 1.26FalseFalseFalse")
+    let p = office_files.Package.open(bytes, .Sheet)?
+    let x = p.open_xml("xl/workbook.xml")?
+    let root = p.trees[x].root()
+    let settings = p.trees[x].ensure(root, "calcPr", sheet_files.WORKBOOK_ORDER)
+    p.trees[x].set_attr(settings, "fullPrecision", "0")
+    let sharing = p.trees[x].ensure(root, "fileSharing", sheet_files.WORKBOOK_ORDER)
+    p.trees[x].set_attr(sharing, "readOnlyRecommended", "1")
+    let done = s.perform({ r => quiet_answer(r) }, task(p.save()?, "Main")).result?
+    assert std.json.encode(json_list(done.ops)).contains("now 1.3TrueTrueFalse")
 }

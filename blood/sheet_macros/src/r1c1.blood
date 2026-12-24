@@ -13,7 +13,7 @@ fn to_r1c1(formula: str, row: u32, col: u32) -> str {
         push_sheet_of(mut out, token.raw(formula))
         push_r1c1(mut out, reference.first, row, col)
         if reference.last is .Some(last) {
-            out.push(":")
+            out.push(reference.trimmed().colon())
             push_r1c1(mut out, last, row, col)
         }
     }
@@ -39,7 +39,7 @@ fn with_fixed_parts(formula: str, kind: i32) -> str fails { vba.Fault } {
 }
 
 fn fixed_corner(c: sheet_formulas.Corner, kind: i32) -> sheet_formulas.Corner {
-    sheet_formulas.Corner { row: c.row, col: c.col, row_fixed: kind <= 2, col_fixed: kind == 1 || kind == 3 }
+    sheet_formulas.Corner { row: c.row, col: c.col, row_fixed: kind <= 2, col_fixed: kind == 1 || kind == 3, trims: c.trims }
 }
 
 /// The sheet before a reference with its exclamation mark, if it has one.
@@ -100,7 +100,7 @@ fn turned_reference(r: sheet_formulas.Reference, from: CellAt, to: CellAt) -> Op
 
 fn turned_corner(c: sheet_formulas.Corner, from: CellAt, to: CellAt) -> Option<sheet_formulas.Corner> {
     if c.row_fixed && c.col_fixed { return .Some(c) }
-    let out = sheet_formulas.Corner { row_fixed: c.col_fixed, col_fixed: c.row_fixed }
+    let out = sheet_formulas.Corner { row_fixed: c.col_fixed, col_fixed: c.row_fixed, trims: c.trims }
     if c.col is .Some(col) {
         let new = if c.col_fixed { col.to_i64() } else { col.to_i64() - from.col.to_i64() + to.row.to_i64() }
         if new < 0 || new >= sheet_model.MAX_ROWS.to_i64() { return .None }
@@ -159,11 +159,12 @@ struct FoundReference { reference: sheet_formulas.Reference, end: u64 }
 fn read_r1c1(text: str, start: u64, row: u32, col: u32) -> Option<FoundReference> {
     let .Some(first) = read_r1c1_corner(text, start, row, col) else { return .None }
     let out = FoundReference { reference: sheet_formulas.Reference { first: first.corner }, end: first.end }
-    if first.end < text.len() && text.byte(first.end) == ':' {
-        if read_r1c1_corner(text, first.end + 1, row, col) is .Some(last) {
-            out.reference.last = .Some(last.corner)
-            out.end = last.end
-            return .Some(out)
+    let rest = text[first.end..text.len()]
+    let trimmed: sheet_formulas.Trimmed = if rest.starts_with(".:.") { .Both } else if rest.starts_with(".:") { .Leading } else if rest.starts_with(":.") { .Trailing } else { .No }
+    if rest.starts_with(trimmed.colon()) {
+        if read_r1c1_corner(text, first.end + trimmed.colon().len(), row, col) is .Some(last) {
+            let area = sheet_formulas.Reference { first: first.corner, last: .Some(last.corner) }
+            return .Some(FoundReference { reference: area.with_dots(trimmed), end: last.end })
         }
     }
     if first.corner.row.is_none() || first.corner.col.is_none() { out.reference.last = .Some(first.corner) }
@@ -192,7 +193,8 @@ fn read_r1c1_corner(text: str, start: u64, row: u32, col: u32) -> Option<FoundCo
     // A longer word, such as ROUND or COUNT, or the name of a function is not a reference.
     if out.end < text.len() {
         let next = std.text.decode_char(text, out.end).c
-        if is_word_char(next) || next == '(' || next == '!' || next == '[' { return .None }
+        let is_trimmed = text[out.end..text.len()].starts_with(".:")
+        if (is_word_char(next) && !is_trimmed) || next == '(' || next == '!' || next == '[' { return .None }
     }
     .Some(out)
 }

@@ -319,7 +319,7 @@ fn Code.traits_of(c: Code, start: u64) -> u32 {
             .Spill => { traits |= VOLATILE | MOVES }
             .Call | .Lazy | .Bad => {
                 match FUNCTIONS[n.op.to_u64()].fun {
-                    .Today | .Now | .Offset | .Indirect | .Cell | .Sheet | .Sheets => { traits |= VOLATILE }
+                    .Today | .Now | .Offset | .Indirect | .Cell | .Info | .Sheet | .Sheets => { traits |= VOLATILE }
                     .Rand | .Randbetween | .Randarray => { traits |= RANDOM }
                     .Subtotal | .Aggregate => { traits |= TOTALS }
                     _ => {}

@@ -37,7 +37,7 @@ test "what is wrong is said in the words that models know" {
     refuses("{\"op\":\"insert_rows\",\"at\":1.5}", "invalid type: floating point `1.5`, expected u32.")
     refuses("{\"op\":\"delete_sheet\",\"sheet\":\"a\",\"b\":1}", "unknown field `b`, expected `sheet`.")
     refuses("{\"op\":\"insert_columns\",\"at\":true}", "data did not match any variant of untagged enum Column.")
-    refuses("{\"op\":\"conditional_format\",\"range\":\"A1\",\"rule\":{\"type\":\"errors\",\"x\":1}}", "unknown field `x`, there are no fields.")
+    refuses("{\"op\":\"conditional_format\",\"range\":\"A1\",\"rule\":{\"type\":\"errors\",\"x\":1}}", "unknown field `x`, expected `without`.")
 }
 
 test "null is not the same as nothing where it matters" {

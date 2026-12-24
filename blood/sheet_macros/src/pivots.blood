@@ -259,7 +259,7 @@ fn cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32
             create_pivot(mut m, ask, source, given[0], given[1])?
         }
         "refreshname" => { fail vba.refuse(mut m, "read who uses the computer (PivotCache.RefreshName)") }
-        "refreshdate" => { fail vba.Fault.with(438, "Macros cannot read here when a pivot table was refreshed. Call Refresh to be sure.") }
+        "refreshdate" => refresh_date(mut m, ask, part)?
         "refreshonfileopen" | "optimizecache" | "savepassword" => .Bool(false)
         "enablerefresh" => .Bool(true)
         "missingitemslimit" => .Long(-1)
@@ -270,6 +270,12 @@ fn cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32
 
 fn cache_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: vba.Value) fails { vba.Fault } {
     if name == "sourcedata" { change_source(mut m, ask, part, value)? } else if !is_in(name, CACHE_SETTINGS) { fail no_member() }
+}
+
+/// When the data of a pivot table was read last, as the file says it.
+fn refresh_date(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> vba.Value fails { vba.Fault } {
+    let spot = pivot_spot(mut m, ask, part)?
+    .Date(m.app.pivot_cache(spot).refreshed ?? fail vba.Fault.application("The file does not say when the pivot table was refreshed. Call Refresh to be sure."))
 }
 
 /// Why a pivot table has no single place in this workbook with its data.

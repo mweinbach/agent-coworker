@@ -39,6 +39,29 @@ test "tables change their name look and totals" {
     assert e.row("Budget", "A5:D5") == "|||" && "${e.book.sheets[0].tables[0].area}" == "A1:D4"
 }
 
+test "the header row of a table goes and comes back" {
+    let e = costs()?
+    let data = e.row("Budget", "A2:D4")
+    let _ = e.does(r#"{"op":"set","range":"Budget!F3","value":"=COUNTA(Costs[#Headers])"},{"op":"change_table","name":"Costs","header_row":false}"#)?
+    let table = e.book.sheets[0].tables[0].clone()
+    assert "${table.area}" == "A2:D4" && table.header_rows == 0 && table.columns[0] == "Item"
+    assert e.row("Budget", "A1:D1") == "|||" && e.row("Budget", "A2:D4") == data
+    // Formulas still find the columns by their names, but no header.
+    assert e.shown(0, "F2") == "421" && e.shown(0, "F3") == "1"
+    assert e.failure(r#"{"op":"change_table","name":"Costs","filter_button":true}"#).contains("A table without a header row has no filter.")
+    assert e.failure(r#"{"op":"create_pivot","source":"Costs","sheet":"P","rows":["Item"]}"#).contains("shows no header row")
+    e.check()?
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","header_row":true}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A1:D4" && e.book.sheets[0].tables[0].header_rows == 1
+    assert e.row("Budget", "A1:D1") == "Item|Qty|Price|Total" && e.shown(0, "F3") == "4"
+    e.check()?
+    // When something is above, the table makes room.
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","header_row":false},{"op":"set","range":"Budget!B1","value":"mine"},{"op":"change_table","name":"Costs","header_row":true}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A2:D5"
+    assert e.row("Budget", "A1:D2") == "|mine|||Item|Qty|Price|Total" && e.row("Budget", "A3:D5") == data && e.shown(0, "F2") == "421"
+    e.check()?
+}
+
 test "the name of a table alone is its data, whatever happens to the table" {
     let e = budget()?
     let _ = e.does(r#"{"op":"clear","range":"Budget!A5:D5"},{"op":"set","range":"Notes!H1","value":"=ROWS(Costs)&\"/\"&SUM(costs)"},{"op":"define_name","name":"All","refers_to":"=Costs"},{"op":"set","range":"Notes!H2","value":"=ROWS(All)"}"#)?

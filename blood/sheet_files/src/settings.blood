@@ -3,9 +3,6 @@ namespace sheet_files
 
 /// Entries of a list that are read, such as links.
 const MAX_LIST: u64 = 100_000
-/// Rules of all conditional formats of a sheet, and the areas that they have together.
-const MAX_RULES: u64 = 100_000
-const MAX_RULE_AREAS: u64 = 1_000_000
 
 /// Whether an attribute says yes. `missing` is for when it isn't there, and anything odd means no.
 fn is_on(x: office_files.Xml, id: office_files.NodeId, name: str, missing: bool) -> bool {
@@ -181,169 +178,12 @@ fn read_breaks(x: office_files.Xml, name: str) -> Vec<u32> {
     out
 }
 
-/// Reads the conditional formats and what may be typed into cells. `changes` are the looks that the rules name.
-fn read_rules(x: office_files.Xml, palette: sheet_parts.Palette, changes: [sheet_model.StyleChange], mut sheet: sheet_model.Sheet) {
-    let root = x.root()
-    let left = RuleLimit {}
-    let blocks = x.all(root, "conditionalFormatting")
-    for i in 0..std.num.min(blocks.len(), MAX_LIST) {
-        let areas = sheet_parts.read_areas(x.attr(blocks[i], "sqref") ?? "")
-        let rules = x.all(blocks[i], "cfRule")
-        for k in 0..std.num.min(rules.len(), 1000) {
-            if !left.take(areas.len()) { break }
-            let change = sheet_model.StyleChange {}
-            if x.whole(rules[k], "dxfId") is .Some(look) && look < changes.len { change = changes[look].clone() }
-            sheet.conditional.push(sheet_model.CondRule {
-                areas: areas.clone()
-                kind: read_condition(x, rules[k], palette)
-                priority: std.f64.clamp(x.number(rules[k], "priority") ?? 0.0, -1e18, 1e18).to_i64()
-                stop: is_on(x, rules[k], "stopIfTrue", false)
-                change
-            })
-        }
-    }
-    read_newer_rules(x, mut left, mut sheet)
-    sheet.conditional.sort_by { a, b => a.priority.cmp(b.priority) }
-    if x.child(root, "dataValidations") is .Some(list) {
-        let rules = x.all(list, "dataValidation")
-        for i in 0..std.num.min(rules.len(), MAX_LIST) { sheet.validations.push(read_validation(x, rules[i])) }
-    }
+/// Reads the rules about what may be typed into cells.
+fn read_checks(x: office_files.Xml, mut sheet: sheet_model.Sheet) {
+    let .Some(list) = x.child(x.root(), "dataValidations") else { return }
+    let rules = x.all(list, "dataValidation")
+    for i in 0..std.num.min(rules.len(), MAX_LIST) { sheet.validations.push(read_validation(x, rules[i])) }
 }
-
-/// What the rules of one sheet may still take. The areas of a block count for each of its rules.
-@derive(Copy)
-struct RuleLimit { rules: u64 = MAX_RULES, areas: u64 = MAX_RULE_AREAS }
-
-fn RuleLimit.take(mut l: RuleLimit, areas: u64) -> bool {
-    if l.rules == 0 || l.areas < areas { return false }
-    l.rules -= 1
-    l.areas -= areas
-    true
-}
-
-/// Rules that refer to other sheets are only in the extension list.
-fn read_newer_rules(x: office_files.Xml, mut left: RuleLimit, mut sheet: sheet_model.Sheet) {
-    let root = x.root()
-    let usual = prefix_of(x, root).clone()
-    let at = x.next_inside(root, root)
-    while at is .Some(e) {
-        at = x.next_inside(root, e)
-        if !x.is_element(e) || x.local(e) != "conditionalFormatting" || prefix_of(x, e) == usual { continue }
-        let areas = ""
-        if x.child(e, "sqref") is .Some(own) { areas = x.text(own) }
-        for rule in x.elements(e) {
-            if x.local(rule) != "cfRule" { continue }
-            let kind = x.attr(rule, "type") ?? ""
-            // Data bars are there a second time with more settings.
-            if kind == "dataBar" { continue }
-            let own = sheet_parts.read_areas(areas)
-            if !left.take(own.len()) { return }
-            sheet.conditional.push(sheet_model.CondRule { areas: own, kind: .Other(kind), priority: std.i64.MAX })
-        }
-    }
-}
-
-/// The prefix of an element's name, without its colon.
-fn prefix_of(x: office_files.Xml, id: office_files.NodeId) -> view str {
-    let full = x.full_name(id)
-    let at = std.bytes.find_byte(full, 0, full.len(), ':')
-    if at == full.len() { full[..0] } else { full[..at] }
-}
-
-fn read_value_object(x: office_files.Xml, id: office_files.NodeId) -> sheet_model.CondValue {
-    let value = x.attr(id, "val") ?? ""
-    let number = office_files.number_of(value)
-    let kind = x.attr(id, "type") ?? ""
-    if kind == "min" || kind == "autoMin" { return .Min }
-    if kind == "max" || kind == "autoMax" { return .Max }
-    if number is .Some(n) {
-        if kind == "percent" { return .Percent(n) }
-        if kind == "percentile" { return .Percentile(n) }
-        if kind == "num" { return .Number(n) }
-    }
-    .Formula(sheet_formulas.from_file(value))
-}
-
-/// The limits of a scale, a bar or a set of icons.
-fn read_limits(x: office_files.Xml, id: Option<office_files.NodeId>, most: u64) -> Vec<sheet_model.CondValue> {
-    let out: Vec<sheet_model.CondValue> = []
-    let .Some(own) = id else { return out }
-    for e in x.all(own, "cfvo") {
-        if out.len() == most { break }
-        out.push(read_value_object(x, e))
-    }
-    out
-}
-
-fn read_condition(x: office_files.Xml, rule: office_files.NodeId, palette: sheet_parts.Palette) -> sheet_model.CondKind {
-    let formulas: Vec<str> = []
-    for e in x.all(rule, "formula") {
-        // The format has at most three.
-        if formulas.len() == 3 { break }
-        formulas.push(sheet_formulas.from_file(x.text(e)))
-    }
-    let kind = x.attr(rule, "type") ?? ""
-    let text = x.attr(rule, "text") ?? ""
-    match kind {
-        "cellIs" => .CellIs { operator: x.attr(rule, "operator") ?? "", formulas }
-        "expression" => .Expression(if formulas.is_empty() { "" } else { formulas[0].clone() })
-        "colorScale" => {
-            let scale = x.child(rule, "colorScale")
-            let limits = read_limits(x, scale, 3)
-            let colors: Vec<office_files.NodeId> = []
-            if scale is .Some(own) { colors = x.all(own, "color") }
-            let stops: Vec<sheet_model.ColorPoint> = []
-            for i in 0..std.num.min(limits.len(), colors.len()) {
-                stops.push(sheet_model.ColorPoint { at: limits[i].clone(), color: palette.color(x, colors[i]) ?? drawing.BLACK })
-            }
-            .ColorScale(stops)
-        }
-        "dataBar" => {
-            let bar = x.child(rule, "dataBar")
-            let limits = read_limits(x, bar, 2)
-            let color: Option<drawing.Color> = .None
-            if bar is .Some(own) { if x.child(own, "color") is .Some(e) { color = palette.color(x, e) } }
-            .DataBar {
-                low: if limits.len() > 0 { limits[0].clone() } else { .Min }
-                high: if limits.len() > 1 { limits[1].clone() } else { .Max }
-                color: color ?? USUAL_BAR
-                show_value: is_on_in(x, bar, "showValue", true)
-            }
-        }
-        "iconSet" => {
-            let icons = x.child(rule, "iconSet")
-            let name: Option<str> = .None
-            if icons is .Some(own) { name = x.attr(own, "iconSet") }
-            .IconSet {
-                name: name ?? "3TrafficLights1"
-                thresholds: read_limits(x, icons, 5)
-                reverse: is_on_in(x, icons, "reverse", false)
-                show_value: is_on_in(x, icons, "showValue", true)
-            }
-        }
-        "top10" => .Top {
-            rank: count_at_most(x, rule, "rank", 10, 1000), percent: is_on(x, rule, "percent", false), bottom: is_on(x, rule, "bottom", false)
-        }
-        "aboveAverage" => .AboveAverage {
-            above: is_on(x, rule, "aboveAverage", true)
-            or_equal: is_on(x, rule, "equalAverage", false)
-            deviations: count_at_most(x, rule, "stdDev", 0, 3)
-        }
-        "duplicateValues" => .Duplicates { unique: false }
-        "uniqueValues" => .Duplicates { unique: true }
-        "containsText" => .Text { operator: "contains", text }
-        "notContainsText" => .Text { operator: "notContains", text }
-        "beginsWith" | "endsWith" => .Text { operator: kind, text }
-        "containsBlanks" => .Blanks(true)
-        "notContainsBlanks" => .Blanks(false)
-        "containsErrors" => .Errors(true)
-        "notContainsErrors" => .Errors(false)
-        // Files store the matching formula next to rules such as "last week".
-        _ => if formulas.is_empty() { .Other(kind) } else { .Expression(formulas[0].clone()) }
-    }
-}
-
-const USUAL_BAR: drawing.Color = drawing.Color { r: 0x63, g: 0x8E, b: 0xC6 }
 
 fn read_validation(x: office_files.Xml, rule: office_files.NodeId) -> sheet_model.Validation {
     sheet_model.Validation {

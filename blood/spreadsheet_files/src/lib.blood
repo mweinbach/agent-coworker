@@ -13,6 +13,8 @@
 ///   into the old file, with a copy beside it until that is done. In Rust all of that is lost. On Windows a changed file still
 ///   has the access list of its folder.
 /// - A workbook with the name of a text file is refused. Rust writes the text of its first sheet over it.
+/// - A file whose author set a password for changing it stays as it is without that password, and changes keep to protected sheets.
+///   [[PatchRequest.permission]] says otherwise. A snapshot warns of the password, and of a protected list of sheets. Rust takes no notice of either.
 /// - Undoing a change, or putting a prepared file in place, never replaces a workbook of an older format either.
 /// - A whole workbook gets a new name only when the name fits its type: Excel refuses an .xlsx that is an .xlsm inside.
 /// - A changed file that is too large to be opened again is not saved.
@@ -43,6 +45,7 @@ pub const OUTSIDE_WORKSPACE: str = "Path is outside the workspace root."
 pub const FILE_CHANGED: str = "Spreadsheet file changed on disk; reload before saving."
 pub const FILE_READ_ONLY: str = "This file is read-only, so it was not changed."
 pub const OLD_FILE: str = "This file has an older format and stays as it is. Save the changes as a new .xlsx file."
+pub const LOCKED_FILE: str = "The author set a password for changing this file, so it stays as it is. Save the changes as a new file."
 const NOT_FOUND: str = "Spreadsheet file was not found."
 const NOT_TEXT: str = "This file is a workbook with the name of a text file. Give it a name that ends in .xlsx to open it."
 

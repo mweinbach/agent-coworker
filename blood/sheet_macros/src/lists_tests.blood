@@ -579,3 +579,12 @@ test "a table that waits to grow is as before when a statement is taken back" {
         assert field_text(ops[0], "range") == .Some("Other!B2:E2001")
     }
 }
+
+test "areas without their empty edges have both forms" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("d.Range(\"AA1\").Formula = \"=ROWS(A1:.B99)\": Debug.Print d.Range(\"AA1\").Formula & \" \" & d.Range(\"AA1\").FormulaR1C1", "=ROWS(A1:.B99) =ROWS(RC[-26]:.R[98]C[-25])")
+            ("d.Range(\"AA1\").FormulaR1C1 = \"=ROWS(R1C1.:.R9C2)+ROWS(R1C1.:R2C1)+ROUND(1.5,0)\": Debug.Print d.Range(\"AA1\").Formula", "=ROWS($$A$$1.:.$$B$$9)+ROWS($$A$$1.:$$A$$2)+ROUND(1.5,0)")
+        ])? == ""
+    }
+}

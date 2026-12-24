@@ -41,6 +41,8 @@ struct FieldChange {
     subtotals: bool = false
     caption: bool = false
     show_empty: bool = false
+    /// Whether a filter can have several chosen items.
+    several: bool = false
     /// The form of the labels, the place of the subtotals, and the empty lines.
     form: bool = false
 }
@@ -262,6 +264,11 @@ fn OpenPivot.field_json(o: OpenPivot, cache: sheet_model.PivotCache, field: u32,
             for item in own.items { if is_left_out(item, only) != is_show { list.push(o.pivot.item_name(cache, field, item, formats)) } }
         }
         out.push(if hidden == 0 || is_show { "show" } else { "hide" }, json_texts(list))
+        // Mostly the choice says it already.
+        if change.several && own.several != (hidden > 0 && shown > 1) { out.push("several", .Bool { value: own.several }) }
+    } else if change.several {
+        is_empty = false
+        out.push("several", .Bool { value: own.several })
     }
     if change.filter {
         is_empty = false

@@ -74,6 +74,7 @@ test "locks of other programs open with their password" {
 test "cells that may be edited follow rows and keep their password" {
     let e = budget()?
     let _ = e.does(r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B3","password":"Zebra"},{"op":"allow_edits","name":"Other","range":"Budget!C3"},{"op":"protect_sheet","sheet":"Budget"}"#)?
+    e.set_restraint(.Override)
     let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":2},{"op":"rename_sheet","sheet":"Budget","name":"Plan"}"#)?
     let ranges = e.book.sheets[0].edit_ranges.clone()
     assert ranges.len() == 2 && "${ranges[0].areas[0]} ${ranges[1].areas[0]}" == "B3:B4 C4" && ranges[0].has_password && !ranges[1].has_password

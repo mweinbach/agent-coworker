@@ -100,6 +100,14 @@ fn pivot_table_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
         "tablerange1" | "tablerange2" | "databodyrange" | "columnrange" | "rowrange" | "pagerange" | "datalabelrange" => {
             return pivot_range(mut m, ask, part, name)?
         }
+        "refreshdate" => { return refresh_date(mut m, ask, part)? }
+        "location" => {
+            settle_pivot(mut m, ask)?
+            let spot = stored_spot(mut m, ask, part)?
+            let area = m.app.pivot(spot).area
+            let sheet = sheet_formulas.quote_sheet(m.app.book.editor.book.sheets[spot.sheet].name)
+            return new_text(mut m, "$sheet!${sheet_drawings.absolute(sheet_model.Area.cell(area.top, area.left))}")
+        }
         "adddatafield" => { return add_value(mut m, ask, part, mut args)? }
         "addfields" => { return add_fields(mut m, ask, part, mut args)? }
         "cleartable" => { return clear_table(mut m, ask, part)? }
@@ -187,6 +195,10 @@ fn pivot_table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
             let _ = set_pivot(mut m, ask, part, "style", json_text(style))?
         }
         "sourcedata" => change_source(mut m, ask, part, value)?
+        "location" => {
+            let text = text_of(mut m, ask, value)?
+            put_location(mut m, ask, part, place_text(m, without_equals(text))?)?
+        }
         _ => {
             let at = table_setting(name) ?? fail no_member()
             let known = table_setting_value(mut m, part, at)
@@ -195,6 +207,24 @@ fn pivot_table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
             m.app.set(m.heap, table_key(m, part, at), value)?
         }
     }
+}
+
+/// Moves a pivot table with its filters, so that its first cell below them is at a place.
+fn put_location(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, place: str) fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let spot = stored_spot(mut m, ask, part)?
+    let whole = m.app.pivot(spot).frame().whole()
+    let area = m.app.pivot(spot).area
+    let wrong = "A pivot table cannot be at \"${vba.short(place)}\"."
+    let own = sheet_parts.split_range(place) catch { sheet_parts.Error { .. } => fail vba.Fault.application(wrong) }
+    let sheet = m.app.book.editor.book.sheet_index(own.sheet ?? "") ?? fail vba.Fault.application(wrong)
+    let to = sheet_model.Area.parse(own.cells) ?? fail vba.Fault.application(wrong)
+    let above = area.top - whole.top
+    if to.top < above { fail vba.Fault.application("The filters of the pivot table need $above rows above it.") }
+    let target = sheet_model.Area.cell(to.top - above, to.left)
+    if sheet.to_u64() == spot.sheet && target.top == whole.top && target.left == whole.left { return }
+    move_area(mut m, ask, CopyEnd { id: m.app.book.ids[spot.sheet], area: whole }, CopyEnd { id: m.app.book.ids[sheet.to_u64()], area: target })?
+    m.app.tell(.Pivot(part))
 }
 
 fn set_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: std.json.Value) -> vba.Value fails { vba.Fault } {

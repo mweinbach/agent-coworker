@@ -40,6 +40,8 @@ struct Groups {
 struct Measures {
     values: Array
     functions: Vec<u32>
+    /// The names that the formula gives to the functions, or nothing.
+    names: Vec<sheet_model.Value>
     /// Whether the results of several functions stand below each other.
     is_stacked: bool
     /// The rows that take part.
@@ -59,15 +61,19 @@ struct Headers { has: bool, shown: bool }
 fn Calc.grouping_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
     let is_pivot = fun == .Pivotby
     let after: u64 = if is_pivot { 2 } else { 1 }
-    let row_fields = c.array(book, args[0])?
-    let col_fields = if is_pivot { c.array(book, args[1])? } else { Array.nothing() }
+    // PIVOTBY can do without one of the two.
+    let has_rows = !is_pivot || !is_missing(args, 0)
+    let has_cols = is_pivot && !is_missing(args, 1)
+    if !has_rows && !has_cols { fail .Error(.Value) }
+    let row_fields = if has_rows { c.array(book, args[0])? } else { Array.nothing() }
+    let col_fields = if has_cols { c.array(book, args[1])? } else { Array.nothing() }
     let values = c.array(book, args[after])?
     let count = values.rows
-    if row_fields.rows != count || (is_pivot && col_fields.rows != count) { fail .Error(.Value) }
+    if (has_rows && row_fields.rows != count) || (has_cols && col_fields.rows != count) { fail .Error(.Value) }
     if row_fields.cols > MAX_FIELDS || col_fields.cols > MAX_FIELDS { fail .TooMuchWork }
-    let (functions, is_stacked): (Vec<u32>, bool) = match args[after + 1] {
-        .Lambda(one) => ([one], false)
-        .Functions(list) => (list.places.clone(), list.is_column)
+    let (functions, is_stacked, names): (Vec<u32>, bool, Vec<sheet_model.Value>) = match args[after + 1] {
+        .Lambda(one) => ([one], false, [])
+        .Functions(list) => (list.places.clone(), list.is_column, list.labels.clone())
         _ => fail .Error(.Value)
     }
     let headers = c.headers_wanted(book, e, args, after + 2, values, row_fields.cols > 1 || col_fields.cols > 1)?
@@ -105,14 +111,17 @@ fn Calc.grouping_calls(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workb
         row_groups.is_flat = relation == 1.0
         if row_groups.is_flat && row_groups.depth.abs() > 1 { fail .Error(.Value) }
     }
-    let m = Measures { values, functions, is_stacked, rows }
-    c.make_groups(mut s, book, e, mut row_groups, m)?
-    if is_pivot { c.make_groups(mut s, book, e, mut col_groups, m)? } else {
-        col_groups.lines.push(GroupLine { labels: [], rows: m.rows.clone(), first: 0, end: 1, parent: 0 })
-        col_groups.parents.push(m.rows.clone())
-        col_groups.leaves = 1
-    }
+    let m = Measures { values, functions, names, is_stacked, rows }
+    if has_rows { c.make_groups(mut s, book, e, mut row_groups, m)? } else { all_in_one(mut row_groups, m) }
+    if has_cols { c.make_groups(mut s, book, e, mut col_groups, m)? } else { all_in_one(mut col_groups, m) }
     c.grouped(mut s, book, e, row_groups, col_groups, m, headers, compared)?
+}
+
+/// One group without a name for all rows, where there are no fields.
+fn all_in_one(mut g: Groups, m: Measures) {
+    g.lines.push(GroupLine { labels: [], rows: m.rows.clone(), first: 0, end: 1, parent: 0 })
+    g.parents.push(m.rows.clone())
+    g.leaves = 1
 }
 
 fn Calc.headers_wanted(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand], at: u64, values: Array, is_deep: bool) -> Headers fails { Stop } {
@@ -278,9 +287,10 @@ fn Calc.takes_all(c: Calc, lambda: u32) -> bool {
 }
 
 /// What a function is called above its results.
-fn Calc.label_of(c: Calc, lambda: u32) -> str {
-    let native = c.lambdas[lambda.to_u64()].native
-    if native > 0 { function_name((native - 1).to_u64()) } else { "CUSTOM" }
+fn Calc.label_of(c: Calc, m: Measures, at: u64) -> sheet_model.Value {
+    if at < m.names.len() { return m.names[at].clone() }
+    let native = c.lambdas[m.functions[at].to_u64()].native
+    .Text(if native > 0 { function_name((native - 1).to_u64()) } else { "CUSTOM" })
 }
 
 /// The name of a field or of a column of values.
@@ -308,8 +318,7 @@ fn Calc.grouped(
     if (rows.lines.len() * below.to_u64() + MAX_FIELDS.to_u64()) * width > MAX_ARRAY_CELLS { fail .TooMuchWork }
     let empty: sheet_model.Value = .Text("")
     let data: Vec<sheet_model.Value> = []
-    let is_pivot = cols.fields.cols > 0
-    if is_pivot {
+    if cols.fields.cols > 0 {
         if headers.shown {
             for _ in 0..own_cols { data.push(empty.clone()) }
             for at in own_cols.to_u64()..width {
@@ -322,14 +331,15 @@ fn Calc.grouped(
             for line in cols.lines { for _ in 0..m.values.cols * beside { data.push(line.labels[level.to_u64()].clone()) } }
         }
     }
+    // The names of the functions stand above those of the fields.
+    if beside > 1 {
+        for _ in 0..own_cols { data.push(empty.clone()) }
+        for _ in cols.lines { for _ in 0..m.values.cols { for at in 0..m.functions.len() { data.push(c.label_of(m, at)) } } }
+    }
     if headers.shown {
         for col in 0..rows.fields.cols { data.push(header_of(rows.fields, col, headers, "Row Field")) }
         for _ in rows.fields.cols..own_cols { data.push(empty.clone()) }
         for _ in cols.lines { for col in 0..m.values.cols { for _ in 0..beside { data.push(header_of(m.values, col, headers, "Value")) } } }
-    }
-    if beside > 1 {
-        for _ in 0..own_cols { data.push(empty.clone()) }
-        for _ in cols.lines { for _ in 0..m.values.cols { for lambda in m.functions { data.push(.Text(c.label_of(lambda))) } } }
     }
     // Which group of columns each row of the data is in.
     let leaf_of: Vec<u32> = Vec.filled(m.values.rows.to_u64(), 0)
@@ -339,7 +349,7 @@ fn Calc.grouped(
     for line in rows.lines {
         for part in 0..below {
             for label in line.labels { data.push(label.clone()) }
-            if below > 1 { data.push(.Text(c.label_of(m.functions[part.to_u64()]))) }
+            if below > 1 { data.push(c.label_of(m, part.to_u64())) }
             for column in cols.lines {
                 c.spend(line.rows.len())?
                 let own = rows_between(line.rows, leaf_of, column)

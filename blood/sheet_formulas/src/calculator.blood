@@ -299,7 +299,7 @@ fn Calc.need_of_call(mut c: Calc, book: sheet_model.Workbook, key: Key, at: u64,
     let need = Need {}
     if kind == .Arrays && fun != .Sumproduct {
         need = Need { one: .Yes, many: .Yes }
-    } else if fun is .Frequency | .ModeMult | .Linest | .Logest | .Trend | .Growth | .Map | .Scan | .Byrow | .Bycol | .Makearray | .Textsplit | .Munit | .Groupby | .Pivotby {
+    } else if fun is .Frequency | .ModeMult | .Linest | .Logest | .Trend | .Growth | .Map | .Scan | .Byrow | .Bycol | .Makearray | .Textsplit | .Munit | .Groupby | .Pivotby | .Filterxml {
         need = Need { one: .Yes, many: .Yes }
     } else if c.gives_one_each(book, key, fun, args) {
         need = Need { one: .Yes, many: .Yes }
@@ -332,7 +332,7 @@ fn Calc.need_of_call(mut c: Calc, book: sheet_model.Workbook, key: Key, at: u64,
 /// Arguments of area functions that are single values.
 fn takes_one(fun: Fun, index: u64) -> bool {
     match fun {
-        .Match | .Xmatch | .Lookup | .Xlookup | .Rank | .RankEq | .RankAvg | .Forecast | .ForecastLinear => index == 0
+        .Match | .Xmatch | .Lookup | .Xlookup | .Rank | .RankEq | .RankAvg | .Forecast | .ForecastLinear | .ForecastEts | .ForecastEtsConfint => index == 0
         .Vlookup | .Hlookup => index == 0 || index == 2
         .Index | .Large | .Small | .Percentile | .PercentileInc | .PercentileExc | .Quartile | .QuartileInc | .QuartileExc | .Countif | .Sumif | .Averageif => index == 1
         .Linest | .Logest => index >= 2

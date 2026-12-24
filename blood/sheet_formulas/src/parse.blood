@@ -355,6 +355,9 @@ fn Parser.reference(p: Parser, mut c: Code, token: Token, reference: Reference) 
         } else { node.flags |= LAST_COL_FIXED }
     }
     p.push(mut c, node)
+    if reference.trimmed().function() is .Some(name) {
+        if function_at(name) is .Some(at) { p.push(mut c, Node { part: .Call, op: at.to_u16(), a: 1 }) }
+    }
     Shape { is_reference: true, is_plain: node.part == .Cell && link == 0 }
 }
 

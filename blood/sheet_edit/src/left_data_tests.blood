@@ -1,0 +1,71 @@
+/// Tests that somebody hears of data that a pivot table still has.
+namespace sheet_edit
+
+fn Editor.notes_of(mut e: Editor, text: str) -> str fails { Error } { std.text.join(e.run_text(text)?.notes, "|") }
+
+/// The notes, or why the operations were refused.
+fn Editor.told(mut e: Editor, text: str) -> str { e.notes_of(text) catch { Error { message } => message.clone() } }
+
+const STILL: str = "The pivot table \"PivotTable1\" still has the data from before the change, and so has the file."
+
+test "a pivot table tells that it still has deleted data" {
+    let wrong: Vec<str> = []
+    for op in [
+        r#"{"op":"clear","range":"Data!A3"}"#
+        r#"{"op":"set","range":"Data!D3","value":1}"#
+        r#"{"op":"delete_rows","sheet":"Data","at":3,"count":1}"#
+        r#"{"op":"delete_columns","sheet":"Data","at":"C","count":1}"#
+        r#"{"op":"sort","range":"Data!A2:E6","by":[{"column":"D","descending":true}],"header":false}"#
+        r#"{"op":"replace","find":"North","replace":"X","range":"Data!A1:E6"}"#
+        r#"{"op":"refresh_pivot"},{"op":"clear","range":"Data!A3"}"#
+    ] {
+        let e = simple()?
+        let said = e.told(op)
+        if said != "$STILL refresh_pivot takes over what the cells have now." { wrong.push("$op: $said") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    for op in [r#"{"op":"delete_sheet","sheet":"Data"}"#, r#"{"op":"delete_rows","sheet":"Data","at":1,"count":6}"#] {
+        let e = simple()?
+        assert e.notes_of(op)? == "$STILL Its cells are gone, so change_pivot with another \"source\" or delete_pivot takes the data out."
+    }
+}
+
+test "nothing is said when the pivot table has the data of the cells" {
+    let wrong: Vec<str> = []
+    for op in [
+        r#"{"op":"set","range":"Data!H3","value":1}"#
+        r#"{"op":"clear","range":"Data!A3"},{"op":"refresh_pivot"}"#
+        r#"{"op":"clear","range":"Data!A3"},{"op":"delete_pivot","name":"PivotTable1"}"#
+        r#"{"op":"insert_rows","sheet":"Data","at":1,"count":2}"#
+        r#"{"op":"insert_columns","sheet":"Data","at":"C","count":1}"#
+        r#"{"op":"move","from":"Data!A1:E6","to":"Notes!C4"}"#
+        r#"{"op":"rows","rows":"Data!3:3","hidden":true}"#
+        r#"{"op":"format","range":"Data!A1:E6","bold":true}"#
+        r#"{"op":"delete_sheet","sheet":"Pivot"}"#
+    ] {
+        let e = simple()?
+        let said = e.told(op)
+        if said != "" { wrong.push("$op: $said") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a formula in the data that has another value is told" {
+    let e = sales()?
+    let _ = e.run_text(r#"{"op":"set","cells":{"Notes!A1":7,"Data!D3":"=Notes!A1"}},{"op":"create_pivot","source":"Data!A1:E6","sheet":"Pivot","rows":["Region"],"values":["Sales"]}"#)?
+    assert e.notes_of(r#"{"op":"set","range":"Notes!A1","value":8}"#)?.starts_with(STILL)
+    assert e.notes_of(r#"{"op":"set","range":"Notes!A1","value":9},{"op":"refresh_pivot"}"#)? == ""
+}
+
+test "a refresh can forget names that are gone" {
+    let e = simple()?
+    let _ = e.does(r#"{"op":"replace","find":"North","replace":"West","range":"Data!A1:E6"}"#)?
+    let report = e.run_text(r#"{"op":"refresh_pivot"}"#)?
+    assert report.steps[0].ends_with("The list of \"Region\" keeps a name that is no longer in the data, as in Excel. Refresh with \"forget\": true to take it out of the file.")
+    assert e.part(PIVOT_CACHE)?.contains("North")
+    let shown = e.whole()?
+    e.pivots_with_ops(r#"{"op":"refresh_pivot","forget":true}"#)?
+    assert e.whole()? == shown
+    for name in e.part_list()? { if name.contains("pivot") && name.ends_with(".xml") { assert !e.part(name)?.contains("North") } }
+    assert e.run_text(r#"{"op":"refresh_pivot"}"#)?.steps[0] == "Refreshed the pivot table \"PivotTable1\"."
+}

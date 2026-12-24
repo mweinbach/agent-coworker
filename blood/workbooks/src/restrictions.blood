@@ -1,0 +1,120 @@
+/// What the author of a workbook restricted, and who may change it all the same. `documents` has the same for Word documents.
+namespace workbooks
+
+/// What a caller may do with a workbook that its author restricted.
+pub struct Permission {
+    /// Whether protected sheets and the protected list of sheets count, and the password for changing the file. Only the user
+    /// decides that they don't.
+    pub restrictions: sheet_edit.Restraint = .Respect
+    /// The password for changing the file itself.
+    pub password: Option<str> = .None
+}
+
+const CHANGE_LOCKED: str = "The author set a password for changing this file."
+const OTHER_NAME: str = "Pass 'output' with a new name to save the changes as a copy. Changing the file itself overrides what the author wants, which only the user can decide: ask them first. Nothing was changed."
+
+/// Most sheets that are named.
+const MAX_LOCKED_NAMES: u64 = 20
+
+/// What the author of a workbook restricted, in plain words. Empty for one without restrictions.
+pub fn restrictions(book: sheet_model.Workbook) -> Vec<str> {
+    let out: Vec<str> = []
+    push_file_lock(mut out, book.write_lock)
+    let count: u64 = 0
+    for sheet in book.sheets {
+        let .Some(own) = sheet.protection else { continue }
+        count += 1
+        if count > MAX_LOCKED_NAMES { continue }
+        let open: Vec<str> = []
+        for range in sheet.edit_ranges {
+            if range.has_password { continue }
+            for area in range.areas { if open.len() < MAX_LOCKED_NAMES { open.push("$area") } }
+        }
+        let allowed: Vec<str> = []
+        for part in sheet_model.PROTECTION_PARTS {
+            let is_usual = part.name == "select_locked" || part.name == "select_unlocked" || part.name == "scenarios"
+            if !is_usual && own.allows(part.name) { allowed.push(part.name.clone()) }
+        }
+        let line = "Sheet \"${sheet.name}\" is protected: only unlocked cells"
+        if !open.is_empty() { line.push(" and ${std.text.join(open, ", ")}") }
+        line.push(" can be changed")
+        if !allowed.is_empty() { line.push(", and also ${std.text.join(allowed, ", ")}") }
+        line.push(".")
+        if own.password.is_some() { line.push(" A password is needed to take this off.") }
+        out.push(line)
+    }
+    if count > MAX_LOCKED_NAMES { out.push("${count - MAX_LOCKED_NAMES} more sheets are protected.") }
+    push_list_lock(mut out, book.lock)
+    out
+}
+
+fn push_file_lock(mut out: Vec<str>, lock: sheet_model.WriteLock) {
+    if lock.password.is_some() { out.push("$CHANGE_LOCKED Without it, changes go into a copy.") }
+    if lock.is_reading_recommended { out.push("The author recommends to open this file only for reading.") }
+}
+
+fn push_list_lock(mut out: Vec<str>, lock: sheet_model.WorkbookLock) {
+    if !lock.structure { return }
+    let more = if lock.password.is_some() { " A password is needed to take this off." } else { "" }
+    out.push("The list of sheets is protected: none can be added, deleted, renamed, moved, hidden, or shown.$more")
+}
+
+/// The part of [[restrictions]] that is about the whole file, for whoever has only the bytes of an .xlsx. It reads no sheet, and tells
+/// nothing about a file that can't be opened.
+pub fn file_restrictions(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if !office_files.is_zip(bytes) { return out }
+    let package = office_files.Package.open(bytes.to_vec(), .Sheet) catch { office_files.Error { .. } => return out }
+    let locks = sheet_files.read_locks(package) catch { sheet_files.Error { .. } => return out }
+    push_file_lock(mut out, locks.file)
+    push_list_lock(mut out, locks.sheets)
+    out
+}
+
+/// The same for a model, with what it means for an edit.
+fn push_restrictions(mut out: str, book: sheet_model.Workbook) {
+    let all = restrictions(book)
+    if all.is_empty() { return }
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    for line in all { out.push("Note: $line\n") }
+    if is_restricting(book) {
+        out.push("Edits refuse changes that the author doesn't allow. Restrictions can be overridden, but only when the user says so: ask them first.\n")
+    }
+}
+
+/// Whether operations are refused because of the author.
+fn is_restricting(book: sheet_model.Workbook) -> bool { book.lock.structure || book.sheets.any({ s => s.protection.is_some() }) }
+
+/// Fails when a change to the file itself needs a password that is missing or wrong.
+fn check_write_lock(lock: sheet_model.WriteLock, permission: Permission) fails { Error } {
+    let .Some(password) = lock.password else { return }
+    if permission.restrictions == .Override { return }
+    let .Some(text) = permission.password else { fail error("$CHANGE_LOCKED $OTHER_NAME") }
+    let fits = sheet_parts.fits_password(password, text) catch { sheet_parts.Error { message } => fail error("$message $OTHER_NAME") }
+    if !fits { fail error("This is not the password for changing this file. $OTHER_NAME") }
+}
+
+/// Whether two names are the same file on a computer that doesn't tell apart upper and lower case.
+fn is_same_name(a: str, b: str) -> bool { std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(b)) }
+
+/// Said after a change that didn't keep to the restrictions.
+fn push_overridden(mut notes: Vec<str>, book: sheet_model.Workbook, permission: Permission) {
+    if permission.restrictions == .Override && (is_restricting(book) || book.write_lock.password.is_some()) {
+        notes.push("The restrictions of the author didn't count for this change. The file still has them.")
+    }
+}
+
+/// Says who may change the workbook, for all changes from now on.
+pub fn OpenFile.permit(mut f: OpenFile, move permission: Permission) {
+    f.permission = permission
+    f.pass_permission()
+}
+
+fn OpenFile.pass_permission(mut f: OpenFile) { if !f.editor.is_empty() { f.editor[0].set_restraint(f.permission.restrictions) } }
+
+/// Fails when the file can't be saved under its own name: it has an older format, or its author set a password for changing it that
+/// [[OpenFile.permit]] didn't get.
+pub fn OpenFile.check_in_place(f: OpenFile) fails { Error } {
+    if f.needs_new_name() || is_old_kind(f.kind) { fail error(STAYS_OLD) }
+    check_write_lock(f.book().write_lock, f.permission)?
+}

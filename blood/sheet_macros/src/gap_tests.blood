@@ -112,3 +112,29 @@ Debug.Print r.Address(0, 0) & \" \" & beside.Address(0, 0) & \" \" & wide.Addres
     let kept = "Range(\"A4\").Value = \"x\"\nSet r = Range(\"A4\")\nActiveSheet.ListObjects(1).ShowTotals = True\nDebug.Print r.Value & r.Address(0, 0)\nActiveSheet.ListObjects(1).ShowTotals = False\nDebug.Print r.Address(0, 0)"
     assert printed(table, kept)? == "xA5|A5"
 }
+
+test "a theme color and its shade read back" {
+    let code = "With Range(\"A1\").Interior\n.ThemeColor = xlThemeColorAccent1\n.TintAndShade = 0.4\nDebug.Print .ThemeColor & Round(.TintAndShade, 1)\nEnd With
+Range(\"B1\").Interior.Color = Range(\"A1\").Interior.Color\nRange(\"B1\").Interior.TintAndShade = Range(\"A1\").Interior.TintAndShade
+Debug.Print Range(\"B1\").Interior.Color = Range(\"A1\").Interior.Color
+Range(\"C1\").Font.ThemeColor = xlThemeColorAccent2\nDebug.Print Range(\"C1\").Font.ThemeColor & Range(\"C1\").Font.TintAndShade
+Range(\"D1\").Interior.Color = RGB(242, 242, 242)\nRange(\"D1\").Interior.TintAndShade = 0\nDebug.Print Range(\"D1\").Interior.Color = RGB(242, 242, 242)
+Range(\"E1\").Interior.Color = RGB(1, 2, 3)\nDebug.Print IsNull(Range(\"E1\").Interior.ThemeColor) & Range(\"E1\").Interior.TintAndShade"
+    assert printed("", code)? == "50.4|True|60|True|True0"
+}
+
+test "ranges go with the totals of a table that gets other cells" {
+    let ops = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"A\",\"B\"],[1,2],[3,4],[null,null],[null,null],[null,null],[\"below\",7]]},{\"op\":\"add_table\",\"range\":\"Data!A1:B3\",\"name\":\"One\"}"
+    let code = "Set t = ActiveSheet.ListObjects(1)\nt.ShowTotals = True\nSet s = t.TotalsRowRange.Cells(1, 2)\nSet b = Range(\"A7\")
+t.Resize Range(\"A1:B6\")\nDebug.Print s.Address(0, 0) & s.Value & b.Address(0, 0)
+t.Resize Range(\"A1:B9\")\nDebug.Print s.Address(0, 0) & s.Value & b.Address(0, 0) & b.Value
+t.Resize Range(\"A1:B4\")\nDebug.Print s.Address(0, 0) & s.Value & b.Address(0, 0) & b.Value"
+    assert printed(ops, code)? == "B66A7|B96A10below|B46A10below"
+}
+
+test "a table can go without its header row" {
+    let list = "{\"op\":\"set\",\"range\":\"Data!A2\",\"values\":[[\"Item\",\"Cost\"],[\"a\",1],[\"b\",2]]},{\"op\":\"add_table\",\"range\":\"Data!A2:B4\",\"name\":\"T\"}"
+    let code = "Set t = ActiveSheet.ListObjects(1)\nSet r = Range(\"A4\")\nt.ShowHeaders = False\nDebug.Print t.ShowHeaders & t.Range.Address & (t.HeaderRowRange Is Nothing) & Range(\"A2\").Value & t.ListColumns(2).Name
+Range(\"B2\").Value = 9\nt.ShowHeaders = True\nDebug.Print t.ShowHeaders & t.HeaderRowRange.Address & Range(\"A3\").Value & r.Address & r.Value"
+    assert printed(list, code)? == "False$$A$$3:$$B$$4TrueCost|True$$A$$3:$$B$$3Item$$A$$5b"
+}

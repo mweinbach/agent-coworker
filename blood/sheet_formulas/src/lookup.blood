@@ -518,6 +518,8 @@ fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
             numeric(std.num.max(seen.len(), 1).to_f64())
         }
         .Cell => c.about_cell(book, e, args)?
+        .Info => c.about_program(book, lower(to_text(c.single(book, e, args[0])?)?))?
+        .Phonetic => c.phonetic(book, args[0])?
         .Transpose => {
             let own = c.fetch(book, args[0])?
             let source = array_in(args[0], own)
@@ -528,12 +530,51 @@ fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
     }
 }
 
-/// CELL
+/// INFO. What it says about the computer is that of whoever opened the file last, so it stays as it is.
+fn Calc.about_program(mut c: Calc, book: sheet_model.Workbook, what: str) -> Operand fails { Stop } {
+    match what {
+        "numfile" => numeric(book.sheets.len().to_f64())
+        "recalc" => .Value(.Text(if book.is_manual { "Manual" } else { "Automatic" }))
+        "release" => .Value(.Text("16.0"))
+        "memavail" | "memused" | "totmem" => fail .Error(.Na)
+        "directory" | "origin" | "osversion" | "system" => fail c.unsupported("INFO with \"$what\"")
+        _ => fail .Error(.Value)
+    }
+}
+
+fn sound_at(rows: sheet_model.Rows, row: u32, col: u32) -> Option<str> {
+    let cell = rows.cell(row, col) ?? return .None
+    let extra = rows.extra(cell) ?? return .None
+    extra.sound.clone()
+}
+
+/// PHONETIC: how the text of the first cell is read aloud, or the text when nothing says so.
+fn Calc.phonetic(mut c: Calc, book: sheet_model.Workbook, operand: Operand) -> Operand fails { Stop } {
+    match operand {
+        .Area(place) => {
+            let value = c.cell(book, place.sheet, place.area.top, place.area.left)?
+            if value is .Error(error) { fail .Error(error) }
+            let .Text(text) = value else { return .Value(.Text("")) }
+            let .Some(sound) = sound_at(book.sheets[place.sheet.to_u64()].rows, place.area.top, place.area.left) else { return .Value(.Text(text)) }
+            .Value(limited(sound)?)
+        }
+        .Union(_) => fail .Error(.Na)
+        .Value(value) => if value is .Text(text) { .Value(.Text(text.clone())) } else { fail .Error(.Value) }
+        _ => fail .Error(.Value)
+    }
+}
+
+/// CELL. Without a cell it is about the one that was changed last, which nobody knows here. Only the name of the file is given
+/// then, with the sheet of the formula, where someone who types it is.
 fn Calc.about_cell(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let what = lower(to_text(c.single(book, e, args[0])?)?)
+    if args.len == 1 {
+        if what == "filename" { return .Value(c.path_with(book, e.key.sheet)?) }
+        fail c.unsupported("CELL with 1 arguments")
+    }
     let place = reference_in(args[1])?
     let row = place.area.top
     let col = place.area.left
-    let what = lower(to_text(c.single(book, e, args[0])?)?)
     if what == "address" {
         let name = "$$"
         sheet_model.push_col_name(mut name, col)
@@ -585,9 +626,17 @@ fn Calc.about_cell(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Opera
             // The second value says whether it is the usual width.
             .Array(Array { rows: 1, cols: 2, data: [.Number(std.f64.round(chars)), .Bool(own.is_none())] })
         }
-        "filename" => fail c.unsupported("CELL with \"$what\"")
+        "filename" => .Value(c.path_with(book, place.sheet)?)
         _ => fail .Error(.Value)
     }
+}
+
+/// The path of the file with a sheet, such as `C:\Data\[Book.xlsx]Sheet1`.
+fn Calc.path_with(mut c: Calc, book: sheet_model.Workbook, sheet: u32) -> sheet_model.Value fails { Stop } {
+    let path = book.path ?? fail c.unsupported("CELL with \"filename\" in a file whose folder is not known")
+    let name_at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) is '/' | '\\' { name_at = i + 1 } }
+    limited("${path[..name_at]}[${path[name_at..path.len()]}]${book.sheets[sheet.to_u64()].name}")?
 }
 
 /// What CELL says about a number format.

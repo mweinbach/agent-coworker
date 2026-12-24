@@ -1,6 +1,6 @@
 /// Protecting sheets and the list of sheets, with or without a password.
 ///
-/// The app itself doesn't keep to it, so other operations still work. Excel and macros do.
+/// Operations keep to it like Excel, unless the caller overrides that, see `guard.blood`.
 namespace sheet_edit
 
 const WRONG_PASSWORD: str = "The password is not right. Capital letters count."
@@ -29,15 +29,19 @@ fn Editor.new_password(mut e: Editor, text: Option<str>) -> Option<sheet_model.P
     .Some(sheet_parts.new_password(own, salt[..sheet_parts.SALT_SIZE]) catch { sheet_parts.Error { message } => fail error(message) })
 }
 
+/// What to say to those who don't have the password. Macros can't do without it.
+fn Editor.way_without(e: Editor) -> str { if e.restraint == .Respect { " $CAN_DO_WITHOUT" } else { "" } }
+
 /// Checks the password of something that is protected.
 fn Editor.check_password(
     mut e: Editor, own: Option<sheet_model.Password>, given: Option<str>, what: str,
 ) fails { Error } {
+    if e.restraint == .Override { return }
     let .Some(password) = own else { return }
-    let .Some(text) = given else { fail error("$what is protected with a password. Give it as \"password\".") }
+    let .Some(text) = given else { fail error("$what is protected with a password. Give it as \"password\".${e.way_without()}") }
     if password is .Salted { spins, .. } { e.spend(std.num.min(spins.to_u64(), MAX_SPINS / 4))? }
-    let fits = sheet_parts.fits_password(password, text) catch { sheet_parts.Error { message } => fail error(message) }
-    if !fits { fail error(WRONG_PASSWORD) }
+    let fits = sheet_parts.fits_password(password, text) catch { sheet_parts.Error { message } => fail error("$message${e.way_without()}") }
+    if !fits { fail error("$WRONG_PASSWORD${e.way_without()}") }
 }
 
 /// Puts an element into a sheet, in place of all others with its name.
@@ -58,7 +62,7 @@ fn Editor.protect_sheet(mut e: Editor, op: SheetLock) -> str fails { Error } {
     let sheet = e.sheet_for(op.sheet)?
     let name = "${e.sheet_name(sheet)}"
     if e.protection_of(sheet)? is .Some(old) {
-        if old.password.is_some() { fail error("Sheet \"$name\" is already protected with a password. Use unprotect_sheet first.") }
+        if old.password.is_some() && e.restraint != .Override { fail error("Sheet \"$name\" is already protected with a password. Use unprotect_sheet first.") }
     }
     let new = sheet_model.Protection {}
     for i in 0..sheet_model.PROTECTION_PARTS.len() {

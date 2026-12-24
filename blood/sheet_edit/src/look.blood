@@ -224,6 +224,7 @@ fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
     let (sheet, area) = e.place_of(op.cells)?
     let restyler = Restyler.new(area, op.look)?
     let _ = e.text(sheet)?
+    e.rounded = 0
     if area.is_all_rows() || area.is_all_cols() {
         let cells = e.cells_in(sheet, area)
         e.count_cells(cells.len())?
@@ -243,7 +244,13 @@ fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
             }
         }
     }
-    "Formatted ${e.name_of(sheet, area)}."
+    let count = std.mem.replace(mut e.rounded, 0)
+    let lost = match count {
+        0 => ""
+        1 => " This workbook calculates with what is displayed, so 1 number lost digits."
+        _ => " This workbook calculates with what is displayed, so $count numbers lost digits."
+    }
+    "Formatted ${e.name_of(sheet, area)}.$lost"
 }
 
 /// Changes the style of whole columns, without the cells that are in the file.

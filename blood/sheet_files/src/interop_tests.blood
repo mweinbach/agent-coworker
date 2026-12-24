@@ -402,14 +402,43 @@ fn book_lines(book: sheet_model.Workbook) -> Vec<str> {
     for p in book.properties.custom { out.push("property ${p.name} ${say_value(p.value)}") }
     for n in book.names { out.push("name ${n.name} ${number_or(n.sheet)} ${n.formula} ${n.hidden} ${n.comment}") }
     for sheet in book.sheets { push_sheet(sheet, mut out) }
-    for note in book.notes { out.push("note $note") }
+    // Rust says nothing of missing texts, and they are there once other ones came behind them.
+    for note in book.notes { if !note.starts_with("The file is damaged: the text") { out.push("note $note") } }
     out
 }
 
 fn read_book(move bytes: Vec<u8>) -> sheet_model.Workbook fails { Error } {
     let progress = office_files.Progress.new()
     let file = XlsxFile.open(move bytes, progress)?
-    file.read(progress)?
+    file.lost = .Nothing
+    let book = file.read(progress)?
+    for i in 0..book.sheets.len() { if file.sheets[i].has_grid { book.sheets[i].conditional = file.rules_as_rust(i)? } }
+    book
+}
+
+/// Rust knows nothing of the second halves of data bars, and of the rules among the extensions only their names, after all others.
+fn XlsxFile.rules_as_rust(mut f: XlsxFile, sheet: u64) -> Vec<sheet_model.CondRule> fails { Error } {
+    let place = f.open_text(sheet)?
+    let changes = f.changes()
+    let out: Vec<sheet_model.CondRule> = []
+    let x: view office_files.Xml = f.texts[place].frame
+    for item in rule_order(x) {
+        if item.is_newer { continue }
+        let own = sheet_model.CondRule {
+            areas: sheet_parts.read_areas(x.attr(item.block, "sqref") ?? ""), kind: read_condition(x, item.rule, f.styles.palette)
+            priority: item.priority, stop: is_on(x, item.rule, "stopIfTrue", false)
+        }
+        if x.whole(item.rule, "dxfId") is .Some(look) && look < changes.len() { own.change = changes[look].clone() }
+        out.push(own)
+    }
+    for block in newer_blocks(x) {
+        for rule in x.elements(block) {
+            if x.local(rule) != "cfRule" || x.attr_is(rule, "type", "dataBar") { continue }
+            let kind: sheet_model.CondKind = .Other(x.attr(rule, "type") ?? "")
+            out.push(sheet_model.CondRule { areas: sheet_parts.read_areas(newer_areas(x, block)), kind, priority: std.i64.MAX })
+        }
+    }
+    out
 }
 
 fn read_lines(move bytes: Vec<u8>) -> Vec<str> {

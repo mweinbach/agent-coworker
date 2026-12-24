@@ -93,8 +93,9 @@ fn Editor.change_drawing(
     if e.data_cells(request)? is .Some(cells) {
         // Whether cells hold labels or numbers can depend on formulas of this call.
         e.look_ahead(cells.sheet.to_u64(), cells.area) { mut own => result = try sheet_drawings.apply(mut own.file, own.book, places, request) }?
+        e.last_chart = sheet_drawings.KnownChart.none()
     } else {
-        result = try sheet_drawings.apply(mut e.file, e.book, places, request)
+        result = try sheet_drawings.apply_within(mut e.file, e.book, places, request, mut e.last_chart)
     }
     e.keep_places(move places)
     let done = match result {
@@ -178,7 +179,13 @@ fn Editor.mark_sharers(mut e: Editor) fails { Error } {
         if e.states[i].has_new_drawings { for part in parts { let _ = wanted.insert(part.clone()) } }
         all.push(parts)
     }
-    for i in 0..all.len() { for part in all[i] { if wanted.contains(part) { e.states[i].has_new_drawings = true } } }
+    for i in 0..all.len() {
+        for part in all[i] {
+            if !wanted.contains(part) || e.states[i].has_new_drawings { continue }
+            e.states[i].has_new_drawings = true
+            if !e.file.sheets[i].has_grid { e.old.pivots = true }
+        }
+    }
 }
 
 // The values that charts keep

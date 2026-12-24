@@ -108,12 +108,43 @@ fn theme_color(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: 
     hex_text(m.app.book.editor.book.theme.colors[at])
 }
 
+/// The shades of its theme that Excel offers, as it writes them.
+const SHADES: [f64; 22] = [
+    0.0, 0.7999816888943144, 0.5999938962981048, 0.3999755851924192, -0.249977111117893, -0.499984740745262, -0.0499893185216834
+    -0.1499984740745262, -0.3499862666707358, 0.499984740745262, 0.3499862666707358, 0.249977111117893, 0.1499984740745262, 0.0499893185216834
+    -0.0999786370433668, -0.7499923703726310, -0.8999908444471572, 0.7499923703726310, 0.8999908444471572, 0.8, 0.6, 0.4
+]
+
+/// A color of the theme by its place, made lighter or darker.
+@derive(Copy)
+struct ThemeShade { place: u64, amount: f64 }
+
+/// What a color is in the theme. Cells only keep the color itself here, so this is the first color of the theme that has it, as it is
+/// or in one of the shades that Excel offers.
+fn Book.theme_shade(b: Book, color: drawing.Color) -> Option<ThemeShade> {
+    let theme: [drawing.Color] = b.editor.book.theme.colors
+    for amount in SHADES {
+        for i in 0..theme.len { if is_same_color(tint(theme[i], amount), color) { return .Some(ThemeShade { place: i, amount }) } }
+    }
+    .None
+}
+
 /// The number of a color in the theme, or Null for other colors.
 fn theme_index(m: vba.Machine<Excel>, color: vba.Value) -> vba.Value fails { vba.Fault } {
     if color is .Null { return .Null }
-    let own = color_of(m.heap, color)?
-    for i in 0..m.app.book.editor.book.theme.colors.len() {
-        if is_same_color(m.app.book.editor.book.theme.colors[i], own) { return .Long(i.to_i32() + 1) }
-    }
-    .Null
+    match m.app.book.theme_shade(color_of(m.heap, color)?) { .Some(own) => .Long(own.place.to_i32() + 1), .None => .Null }
+}
+
+/// How much lighter or darker a color is than the one of the theme.
+fn theme_amount(m: vba.Machine<Excel>, color: vba.Value) -> vba.Value fails { vba.Fault } {
+    if color is .Null { return .Null }
+    match m.app.book.theme_shade(color_of(m.heap, color)?) { .Some(own) => .Double(own.amount), .None => .Double(0.0) }
+}
+
+/// A color made lighter or darker. One that is in the theme with just this shade already has it, such as when a macro copies the color
+/// and then the shade of another cell.
+fn Book.shaded(b: Book, color: drawing.Color, amount: f64) -> drawing.Color {
+    if amount == 0.0 { return color }
+    if b.theme_shade(color) is .Some(own) { if std.f64.abs(own.amount - amount) < 0.001 { return color } }
+    tint(color, amount)
 }

@@ -28,14 +28,16 @@ fn ops_of(json: str) -> Vec<Operation> fails { std.json.Bad, wire.Invalid } {
     out
 }
 
-struct Wish { save_as: Option<str> = .None, expected: Option<protocol.FileVersion> = .None }
+struct Wish {
+    save_as: Option<str> = .None, expected: Option<protocol.FileVersion> = .None, restrictions: sheet_edit.Restraint = .Respect
+}
 
 fn Desk.save(d: Desk, name: str, json: str, wish: Wish) -> protocol.SpreadsheetPatchResult needs {
     FileTraits, std.sys.Clock, std.sys.Fs
 } fails { std.json.Bad, wire.Invalid } {
     let request = PatchRequest {
         cwd: d.ws.clone(), cowork_home: d.home.clone(), path: name.clone(), operations: ops_of(json)?, expected: wish.expected.clone(),
-        save_as: wish.save_as.clone(),
+        save_as: wish.save_as.clone(), permission: workbooks.Permission { restrictions: wish.restrictions }
     }
     let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
     provide { drawing_fonts.FontFiles.Nothing } { patch(request, workbooks.Clock {}, office_files.Progress.new(), mut fonts) }

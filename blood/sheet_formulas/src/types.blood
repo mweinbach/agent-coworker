@@ -71,7 +71,12 @@ pub fn Array.row(a: Array, row: u32) -> [sheet_model.Value] {
 pub fn Array.len(a: Array) -> u64 { a.data.len() }
 
 @derive(Default)
-struct FunctionList { places: Vec<u32>, is_column: bool }
+struct FunctionList {
+    places: Vec<u32>
+    is_column: bool
+    /// What stands above or beside the results instead of the names of the functions, one for each, or nothing.
+    labels: Vec<sheet_model.Value>
+}
 
 /// What a part of a formula gives.
 @derive(Default)

@@ -12,6 +12,10 @@ pub struct SharedStrings {
     ends: Vec<u64> = []
     /// The runs of the texts whose parts look different.
     rich: std.BTreeMap<u64, Vec<sheet_model.RichRun>> = std.BTreeMap.new()
+    /// How texts are read aloud.
+    sounds: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    /// Those that have content, but no text that can be found.
+    lost: std.BTreeSet<u64> = std.BTreeSet.new()
 }
 
 /// How many there are.
@@ -32,6 +36,14 @@ pub fn SharedStrings.get(s: SharedStrings, index: u64) -> Option<view str> {
 /// The runs of the text with a number, when parts of it look different.
 pub fn SharedStrings.runs(s: SharedStrings, index: u64) -> Option<view Vec<sheet_model.RichRun>> { s.rich.get_view(index) }
 
+/// How the text with a number is read aloud.
+fn SharedStrings.sound(s: SharedStrings, index: u64) -> Option<str> { s.sounds.get_cloned(index) }
+
+/// Whether the text with a number is nothing but text: it looks the same everywhere, and nobody wrote how it is read aloud.
+fn SharedStrings.is_plain(s: SharedStrings, index: u64) -> bool {
+    !s.rich.contains(index) && !s.sounds.contains(index) && !s.lost.contains(index)
+}
+
 fn SharedStrings.push(mut s: SharedStrings, text: str, move runs: Vec<sheet_model.RichRun>) {
     if !runs.is_empty() { s.rich.insert(s.ends.len(), runs) }
     s.all.push(text)
@@ -41,20 +53,61 @@ fn SharedStrings.push(mut s: SharedStrings, text: str, move runs: Vec<sheet_mode
 /// Leaves only the first ones.
 fn SharedStrings.truncate(mut s: SharedStrings, count: u64) {
     if count >= s.ends.len() { return }
-    for i in count..s.ends.len() { if !s.rich.is_empty() { let _ = s.rich.remove(i) } }
+    for i in count..s.ends.len() {
+        if !s.rich.is_empty() { let _ = s.rich.remove(i) }
+        if !s.sounds.is_empty() { let _ = s.sounds.remove(i) }
+    }
     s.ends.truncate(count)
     s.all = if count == 0 { "" } else { s.all[..s.ends[count - 1]].clone() }
 }
 
 /// A text with its runs.
 @derive(Eq, Show)
-pub struct SharedText { pub text: str = "", pub runs: Vec<sheet_model.RichRun> = [] }
+pub struct SharedText {
+    pub text: str = ""
+    pub runs: Vec<sheet_model.RichRun> = []
+    /// How the text is read aloud, when the file says so.
+    pub sound: Option<str> = .None
+}
+
+/// How a part of a text is read aloud. The places count units of UTF-16.
+struct Sound { from: u64, to: u64, text: str }
+
+/// A text with the letters of its sounds in place of the parts that have some, as PHONETIC gives it.
+fn sounded(text: str, sounds: [Sound], kind: str) -> str {
+    let out = ""
+    let (at, next) = (0u64, 0u64)
+    for letter in text.chars() {
+        let size: u64 = if letter > 0xFFFF { 2 } else { 1 }
+        while next < sounds.len() && sounds[next].to <= at { next += 1 }
+        if next < sounds.len() && at >= sounds[next].from {
+            if at == sounds[next].from { out.push(sounds[next].text) }
+        } else { out.push_scalar(letter) }
+        at += size
+    }
+    if kind == "noConversion" { return out }
+    if kind == "halfwidthKatakana" { return sheet_formulas.narrow_letters(syllables(out, true)) }
+    syllables(out, kind != "Hiragana")
+}
+
+/// Japanese syllables as katakana, or as hiragana.
+fn syllables(text: str, is_katakana: bool) -> str {
+    let out = ""
+    for letter in text.chars() {
+        let is_hiragana = letter >= 0x3041 && letter <= 0x3096 || letter is 0x309D | 0x309E
+        let is_other = letter >= 0x30A1 && letter <= 0x30F6 || letter is 0x30FD | 0x30FE
+        out.push_scalar(if is_katakana && is_hiragana { letter + 0x60 } else if !is_katakana && is_other { letter - 0x60 } else { letter })
+    }
+    out
+}
 
 /// The text of a string item such as `si` or `is`, and its runs when parts of it look different.
 pub fn read_text_item(x: office_files.Xml, item: office_files.NodeId, styles: sheet_parts.StyleSheet) -> SharedText {
     let made = SharedText {}
     let has_runs = false
     let has_font = false
+    let sounds: Vec<Sound> = []
+    let kind = ""
     let at = x.first_element(item)
     while at is .Some(e) {
         at = x.next_element(e)
@@ -69,10 +122,15 @@ pub fn read_text_item(x: office_files.Xml, item: office_files.NodeId, styles: sh
             has_runs = true
             has_font = has_font || font.is_some()
             made.runs.push(sheet_model.RichRun { text, font })
-        }
+        } else if x.is(e, "rPh") {
+            let from = x.whole(e, "sb") ?? 0
+            let own = if x.child(e, "t") is .Some(t) { sheet_parts.unescape_text(x.text(t)) } else { "" }
+            sounds.push(Sound { from, to: std.num.max(x.whole(e, "eb") ?? 0, from), text: own })
+        } else if x.is(e, "phoneticPr") { kind = x.attr(e, "type") ?? "" }
     }
     if !has_runs { made.text = sheet_parts.unescape_text(made.text) }
     if !has_font { made.runs.clear() }
+    if !sounds.is_empty() { made.sound = .Some(sounded(made.text, sounds, kind)) }
     made
 }
 
@@ -126,15 +184,20 @@ fn read_strings(text: str, styles: sheet_parts.StyleSheet) -> SharedStrings fail
             .Start | .Empty if is_over => fail unreadable_texts("Something follows the list.")
             .Start if list == "" => list = r.name().to_owned()
             .Empty if list == "" => is_over = true
-            .Empty => if r.local() == "si" { out.push("", []) }
+            .Empty => {
+                let is_item = is_text_item(r, prefix)?
+                if is_item { out.push("", []) }
+            }
             .Start => {
-                let is_item = r.local() == "si"
+                let is_item = is_text_item(r, prefix)?
                 r.skip() catch { office_files.Error { message } => fail unreadable_texts(message) }
                 if is_item {
                     let x = office_files.Xml.parse(text[start..r.to].clone(), .Sheet) catch {
                         office_files.Error { message } => fail unreadable_texts(message)
                     }
                     let own = read_text_item(x, x.root(), styles)
+                    if own.text.is_empty() && has_lost_text(x) { let _ = out.lost.insert(out.len()) }
+                    if own.sound is .Some(sound) { out.sounds.insert(out.len(), sound.clone()) }
                     out.push(own.text, own.runs)
                 }
             }
@@ -149,6 +212,26 @@ fn read_strings(text: str, styles: sheet_parts.StyleSheet) -> SharedStrings fail
     if !is_over { fail unreadable_texts("The list does not end.") }
     if out.len() > MAX_STRINGS { fail error(TOO_MANY_TEXTS) }
     out
+}
+
+/// Whether an element of the list is a text. One with a damaged name would give all cells behind it the text of another one.
+fn is_text_item(r: office_files.XmlReader, prefix: str) -> bool fails { Error } {
+    if r.local() == "si" { return true }
+    let name = r.name()
+    if r.local() == "extLst" || name[..name.len() - r.local().len()] != prefix { return false }
+    fail unreadable_texts("The list has an element \"${r.local()}\", which is not a text.")
+}
+
+/// Whether an item has something where its text should be.
+fn has_lost_text(x: office_files.Xml) -> bool {
+    if !x.text(x.root()).trim().is_empty() { return true }
+    let at = x.first_element(x.root())
+    while at is .Some(e) {
+        at = x.next_element(e)
+        if !(x.is(e, "t") || x.is(e, "r") || x.is(e, "rPh") || x.is(e, "phoneticPr")) { return true }
+        if x.is(e, "r") && x.child(e, "t").is_none() && x.first_element(e) is .Some(own) { if !x.is(own, "rPr") { return true } }
+    }
+    false
 }
 
 /// After the start of an item, takes its text when it has nothing else.

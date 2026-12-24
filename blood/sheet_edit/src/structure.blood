@@ -241,6 +241,7 @@ fn Editor.shift_sheet(mut e: Editor, sheet: u64, shift: Slide, own: Option<str>)
     }?
     e.store_rules(sheet, rules)?
     e.shift_touched(sheet, shift)
+    e.shift_stored(sheet, shift)
     e.shift_cells(sheet, shift)?
     e.shift_frame(sheet, shift)?
     e.shift_parts(sheet, shift, own)?
@@ -250,7 +251,7 @@ fn Editor.shift_sheet(mut e: Editor, sheet: u64, shift: Slide, own: Option<str>)
     }?
     e.forget()
     // Whatever reads below or right of the change can have another result.
-    e.touch(sheet, shift.from(shift.at))
+    e.look_again(sheet, shift.from(shift.at))
     e.note_area(sheet, sheet_model.Area.whole_sheet())
 }
 

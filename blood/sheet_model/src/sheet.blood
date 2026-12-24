@@ -93,6 +93,47 @@ pub enum CondKind {
     Other(str)
 }
 
+/// Where the axis of a data bar stands, which parts bars to the left from those to the right.
+@derive(Copy, Eq, Show)
+pub enum BarAxis {
+    /// Where zero is.
+    Automatic
+    Middle
+    /// Negative bars start at the same side as the others.
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum BarDirection {
+    /// As people read in the language of the sheet.
+    Context
+    LeftToRight
+    RightToLeft
+}
+
+/// What a data bar says about its look beyond its color and its ends, as Excel does it since 2010.
+@derive(Copy, Eq, Show)
+pub struct BarLook {
+    pub has_gradient: bool = true
+    pub border: Option<drawing.Color> = .None
+    /// The color of bars for negative numbers. None is the color of the others.
+    pub negative: Option<drawing.Color> = .None
+    pub negative_border: Option<drawing.Color> = .None
+    pub axis: BarAxis = .Automatic
+    pub axis_color: Option<drawing.Color> = .None
+    pub direction: BarDirection = .Context
+    /// How long the shortest and the longest bar are, in percent of the cell.
+    pub shortest: u32 = 10
+    pub longest: u32 = 90
+    /// Whether the ends are automatic: the lowest and the highest value, but never past zero.
+    pub is_low_automatic: bool = false
+    pub is_high_automatic: bool = false
+}
+
+/// An icon that a rule names by itself: a set such as `3Arrows`, and its place there from the lowest one. The set `NoIcons` has none.
+@derive(Eq, Show)
+pub struct RuleIcon { pub set: str, pub place: u32 }
+
 @derive(Eq, Show)
 pub struct CondRule {
     pub areas: Vec<Area> = []
@@ -100,6 +141,14 @@ pub struct CondRule {
     pub priority: i64 = 0
     pub stop: bool = false
     pub change: StyleChange = StyleChange {}
+    /// More about a data bar, if the file says more.
+    pub bar: Option<BarLook> = .None
+    /// The icons from the lowest value on when a set isn't used as it is.
+    pub icons: Vec<RuleIcon> = []
+    /// For each limit of icons whether a value has to be more than that. Nothing when each can be equal.
+    pub above: Vec<bool> = []
+    /// Which dates a rule is about, such as `lastWeek`. Its kind has the formula for that.
+    pub period: str = ""
 }
 
 @derive(Eq, Show)

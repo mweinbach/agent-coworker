@@ -784,7 +784,8 @@ test "filters, styles, dates and wrong wishes are as in Rust" {
                 let .Some(given) = own.at_view(0) else { continue }
                 let made = try { let _ = Wish.from_json(given)?
                     "ok" } catch { Error { message } => message }
-                d.check("wish $i", made, json_text(own, 1))
+                // Only Blood can choose whether a filter shows several items.
+                d.check("wish $i", made.replace(", `several`", ""), json_text(own, 1))
             }
         }
         d.finish()

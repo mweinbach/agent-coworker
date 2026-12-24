@@ -246,12 +246,14 @@ fn Editor.random_filter(e: Editor, mut r: Random) -> str {
     "{\"op\":\"auto_filter\",$place,\"columns\":[${std.text.join(columns, ",")}]}"
 }
 
-const CONDITIONS: [str; 15] = [
+const CONDITIONS: [str; 20] = [
     "\"type\":\"cell\",\"operator\":\">\",\"value\":2", "\"type\":\"cell\",\"operator\":\"between\",\"value\":\"=B2\",\"value2\":\"=Page2!A1*2\"",
     "\"type\":\"formula\",\"formula\":\"=A1>$$B$$2\"", "\"type\":\"text\",\"text\":\"a \\\"b\\\"\"", "\"type\":\"text\",\"operator\":\"ends_with\",\"text\":\"x\"",
     "\"type\":\"top\",\"count\":3,\"percent\":true", "\"type\":\"average\",\"below\":true", "\"type\":\"duplicates\"", "\"type\":\"duplicates\",\"unique\":true",
     "\"type\":\"blanks\"", "\"type\":\"errors\"", "\"type\":\"color_scale\",\"colors\":[\"#FF0000\",\"#FFFF00\",\"#00FF00\"]", "\"type\":\"data_bar\"",
     "\"type\":\"icons\",\"set\":\"5Arrows\",\"reverse\":true", "\"type\":\"icons\"",
+    "\"type\":\"data_bar\",\"axis\":\"middle\",\"max\":9", "\"type\":\"data_bar\",\"border\":\"#112233\",\"min\":\"=$$B$$2\"",
+    "\"type\":\"icons\",\"set\":\"3Stars\"", "\"type\":\"icons\",\"points\":[1,{\"value\":2,\"icon\":\"none\"},3]", "\"type\":\"dates\",\"period\":\"last_week\"",
 ]
 
 const CHECKS: [str; 10] = [
@@ -264,7 +266,13 @@ const CHECKS: [str; 10] = [
 
 fn Editor.random_rule(e: Editor, mut r: Random) -> str {
     let place = "\"range\":\"${e.random_range(mut r, .With)}\""
-    match r.below(8) {
+    match r.below(11) {
+        8 => "{\"op\":\"delete_conditional_format\",\"sheet\":\"${e.random_sheet(mut r)}\",\"number\":${1 + r.below(4)}}"
+        9 => "{\"op\":\"change_conditional_format\",\"sheet\":\"${e.random_sheet(mut r)}\",\"number\":${1 + r.below(4)},\"priority\":${1 + r.below(4)}}"
+        10 => {
+            let what = if r.one_in(2) { "\"range\":\"${r.pick(["B2:C9", "A1,C3:D4", "D:D"])}\"" } else { "\"rule\":{${r.pick(CONDITIONS)}},\"format\":{${r.pick(LOOKS_TO_TRY)}}" }
+            "{\"op\":\"change_conditional_format\",\"sheet\":\"${e.random_sheet(mut r)}\",\"number\":${1 + r.below(4)},$what}"
+        }
         0 => "{\"op\":\"clear_conditional_formats\",$place}"
         1 => "{\"op\":\"clear_validation\",$place}"
         2 | 3 | 4 => "{\"op\":\"validation\",$place,${r.pick(CHECKS)}}"
@@ -354,6 +362,8 @@ struct Seen { version: EditorVersion, lines: str }
 /// Runs random calls and checks everything after each. `calculates` says that the file started with the right values.
 fn session(mut e: Editor, seed: u64, calls: u64, calculates: bool) -> str fails { Error } {
     let r = Random { state: seed * 0x9e37_79b9 + 1 }
+    // `guard_tests` has what protected sheets refuse.
+    e.set_restraint(.Checked)
     let seen: Vec<Seen> = [Seen { version: e.version(), lines: e.lines() }]
     let at: u64 = 0
     let log = ""

@@ -80,7 +80,7 @@ fn Editor.auto_filter(mut e: Editor, range: Option<str>, name: Option<str>, remo
             // Rows a filter hid would stay out of sight for good.
             e.show_rows(sheet, own)?
             // Totals leave out the rows a filter hides.
-            e.touch(sheet, own)
+            e.look_again(sheet, own)
         }
         let _ = e.set_name(FILTER_NAME, .Some(sheet), .None)
         return "Removed the filter of sheet \"${e.file.sheets[sheet].name}\"."
@@ -91,7 +91,7 @@ fn Editor.auto_filter(mut e: Editor, range: Option<str>, name: Option<str>, remo
     let root = e.file.texts[at].frame.root()
     e.file.texts[at].frame.remove_all(root, ["autoFilter"])
     add_filter(mut e.file.texts[at].frame, area, sheet_files.ORDER)
-    e.touch(sheet, area)
+    e.look_again(sheet, area)
     let _ = e.set_name(FILTER_NAME, .Some(sheet), .Some("${e.quoted_name(sheet)}!${absolute(area)}"))
     "Added a filter to ${e.name_of(sheet, area)}."
 }
@@ -278,7 +278,7 @@ fn Editor.hide_filtered(mut e: Editor, sheet: u64, home: FilterHome, area: sheet
         if is_hidden[i] == fits[i] { e.hide_row(sheet, row, !fits[i])? }
     }
     // Totals leave out the rows a filter hides.
-    e.touch(sheet, area)
+    e.look_again(sheet, area)
 }
 
 /// Shows only the rows of a table with one of these values in a column, or all without any. The filters of the other

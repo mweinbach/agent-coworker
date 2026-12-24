@@ -1,0 +1,748 @@
+/// FILTERXML, with all of XPath 1.0.
+namespace sheet_formulas
+
+/// How deep a path can be.
+const MAX_PATH_DEPTH: u32 = 100
+
+@derive(Copy, Eq)
+enum Axis { Ancestor, AncestorOrSelf, Attribute, Child, Descendant, DescendantOrSelf, Following, FollowingSibling, Parent, Preceding, PrecedingSibling, Own }
+
+const AXES: [(str, Axis); 12] = [
+    ("ancestor", .Ancestor), ("ancestor-or-self", .AncestorOrSelf), ("attribute", .Attribute), ("child", .Child), ("descendant", .Descendant)
+    ("descendant-or-self", .DescendantOrSelf), ("following", .Following), ("following-sibling", .FollowingSibling), ("parent", .Parent)
+    ("preceding", .Preceding), ("preceding-sibling", .PrecedingSibling), ("self", .Own)
+]
+
+/// What a step looks for.
+enum PathTarget {
+    Node
+    Text
+    Comment
+    Instruction(str)
+    /// Any element, or any attribute.
+    Any
+    /// Any in a namespace.
+    InSpace(str)
+    Named { space: str, local: str }
+}
+
+struct PathStep { axis: Axis, wanted: PathTarget, tests: Vec<u32> = [] }
+
+@derive(Copy, Eq)
+enum PathOperator { Or, And, Equal, Unequal, Less, LessEqual, Greater, GreaterEqual, Plus, Minus, Times, Divide, Rest, Union }
+
+/// A part of a path. Numbers name other parts.
+enum PathPart {
+    Number(f64)
+    Text(str)
+    Two { operator: PathOperator, a: u32, b: u32 }
+    Negate(u32)
+    Call { name: str, args: Vec<u32> }
+    Filtered { base: u32, tests: Vec<u32> }
+    /// Steps from what `base` gives, from the document when that is 0, or from where the path is used when it is 1. The base
+    /// is counted from 2.
+    Walk { base: u32, steps: Vec<PathStep> }
+}
+
+const FROM_DOCUMENT: u32 = 0
+const FROM_HERE: u32 = 1
+const FROM_PART: u32 = 2
+
+struct PathReader {
+    text: str
+    at: u64 = 0
+    depth: u32 = 0
+    parts: Vec<PathPart> = []
+    /// How deep each part is.
+    heights: Vec<u32> = []
+    /// What the prefixes of the document mean.
+    prefixes: Vec<Meaning> = []
+}
+
+/// What a part of a path gives.
+enum PathValue {
+    /// Places in [[XmlItems]], in the order of the document.
+    Items(Vec<u64>)
+    Number(f64)
+    Text(str)
+    Bool(bool)
+}
+
+/// Where a part is calculated.
+@derive(Copy)
+struct PathPlace { item: u64, position: u64, count: u64 }
+
+fn is_name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+
+
+/// The byte some places on, or 0.
+fn PathReader.byte(p: PathReader, on: u64) -> u8 { if p.at + on < p.text.len() { p.text.byte(p.at + on) } else { 0 } }
+
+fn PathReader.skip_blanks(mut p: PathReader) { while p.byte(0) is ' ' | '\t' | '\n' | '\r' { p.at += 1 } }
+
+/// Goes past these signs when they are next.
+fn PathReader.takes(mut p: PathReader, signs: str) -> bool {
+    p.skip_blanks()
+    if !p.text[p.at..p.text.len()].starts_with(signs) { return false }
+    p.at += signs.len()
+    true
+}
+
+/// Goes past a word that stands between two parts.
+fn PathReader.takes_word(mut p: PathReader, word: str) -> bool {
+    p.skip_blanks()
+    if !p.text[p.at..p.text.len()].starts_with(word) { return false }
+    let next = p.byte(word.len())
+    if is_name_start(next) || is_digit(next) || next == '-' || next == '.' { return false }
+    p.at += word.len()
+    true
+}
+
+fn PathReader.needs(mut p: PathReader, signs: str) fails { Stop } { if !p.takes(signs) { fail .Error(.Value) } }
+
+fn PathReader.push(mut p: PathReader, move part: PathPart, inner: [u32]) -> u32 fails { Stop } {
+    let height: u32 = 0
+    for at in inner { height = std.num.max(height, p.heights[at.to_u64()]) }
+    if height >= MAX_PATH_DEPTH { fail .Error(.Value) }
+    p.parts.push(part)
+    p.heights.push(height + 1)
+    (p.parts.len() - 1).to_u32()
+}
+
+fn PathReader.two(mut p: PathReader, operator: PathOperator, a: u32, b: u32) -> u32 fails { Stop } {
+    p.push(.Two { operator, a, b }, [a, b])?
+}
+
+fn PathReader.whole(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.either()?
+    p.skip_blanks()
+    if p.at < p.text.len() { fail .Error(.Value) }
+    made
+}
+
+fn PathReader.either(mut p: PathReader) -> u32 fails { Stop } {
+    if p.depth >= MAX_PATH_DEPTH { fail .Error(.Value) }
+    p.depth += 1
+    let made = p.both()?
+    while p.takes_word("or") {
+        let next = p.both()?
+        made = p.two(.Or, made, next)?
+    }
+    p.depth -= 1
+    made
+}
+
+fn PathReader.both(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.equal()?
+    while p.takes_word("and") {
+        let next = p.equal()?
+        made = p.two(.And, made, next)?
+    }
+    made
+}
+
+fn PathReader.equal(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.ordered()?
+    loop {
+        let operator: PathOperator = if p.takes("!=") { .Unequal } else if p.takes("=") { .Equal } else { return made }
+        let next = p.ordered()?
+        made = p.two(operator, made, next)?
+    }
+}
+
+fn PathReader.ordered(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.sum()?
+    loop {
+        let operator: PathOperator = if p.takes("<=") { .LessEqual } else if p.takes(">=") { .GreaterEqual } else if p.takes("<") { .Less } else if p.takes(">") { .Greater } else { return made }
+        let next = p.sum()?
+        made = p.two(operator, made, next)?
+    }
+}
+
+fn PathReader.sum(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.product()?
+    loop {
+        let operator: PathOperator = if p.takes("+") { .Plus } else if p.takes("-") { .Minus } else { return made }
+        let next = p.product()?
+        made = p.two(operator, made, next)?
+    }
+}
+
+fn PathReader.product(mut p: PathReader) -> u32 fails { Stop } {
+    let made = p.signed()?
+    loop {
+        let operator: PathOperator = if p.takes("*") { .Times } else if p.takes_word("div") { .Divide } else if p.takes_word("mod") { .Rest } else { return made }
+        let next = p.signed()?
+        made = p.two(operator, made, next)?
+    }
+}
+
+fn PathReader.signed(mut p: PathReader) -> u32 fails { Stop } {
+    let is_negative = false
+    let has_sign = false
+    while p.takes("-") {
+        is_negative = !is_negative
+        has_sign = true
+    }
+    let made = p.walk()?
+    while p.takes("|") {
+        let next = p.walk()?
+        made = p.two(.Union, made, next)?
+    }
+    if !has_sign { return made }
+    let negative = p.push(.Negate(made), [made])?
+    if is_negative { negative } else { p.push(.Negate(negative), [negative])? }
+}
+
+/// A name without its colon, or nothing.
+fn PathReader.name(mut p: PathReader) -> str {
+    p.skip_blanks()
+    let from = p.at
+    if is_name_start(p.byte(0)) {
+        while is_name_start(p.byte(0)) || is_digit(p.byte(0)) || p.byte(0) == '-' || p.byte(0) == '.' { p.at += 1 }
+    }
+    p.text[from..p.at].clone()
+}
+
+/// What stands in brackets after a step or a value.
+fn PathReader.tests(mut p: PathReader) -> Vec<u32> fails { Stop } {
+    let tests: Vec<u32> = []
+    while p.takes("[") {
+        tests.push(p.either()?)
+        p.needs("]")?
+    }
+    tests
+}
+
+/// Whether a value starts here and not a step: a number, a text, something in parentheses or a function.
+fn PathReader.is_at_value(p: PathReader) -> bool {
+    let own = PathReader { text: p.text[p.at..p.text.len()].clone() }
+    own.skip_blanks()
+    let c = own.byte(0)
+    if c is '(' | '"' | '\'' || is_digit(c) || c == '.' && is_digit(own.byte(1)) { return true }
+    let name = own.name()
+    own.skip_blanks()
+    !name.is_empty() && own.byte(0) == '(' && !(name == "node" || name == "text" || name == "comment" || name == "processing-instruction")
+}
+
+fn PathReader.walk(mut p: PathReader) -> u32 fails { Stop } {
+    let base = FROM_HERE
+    let steps: Vec<PathStep> = []
+    let inner: Vec<u32> = []
+    if p.is_at_value() {
+        let value = p.value()?
+        let tests = p.tests()?
+        if !tests.is_empty() {
+            inner.push(value)
+            for rule in tests { inner.push(rule) }
+            value = p.push(.Filtered { base: value, tests }, inner)?
+            inner.clear()
+        }
+        p.skip_blanks()
+        if p.byte(0) != '/' { return value }
+        base = value + FROM_PART
+        inner.push(value)
+    } else {
+        p.skip_blanks()
+        if p.byte(0) == '/' {
+            base = FROM_DOCUMENT
+            if p.byte(1) != '/' {
+                p.at += 1
+                p.skip_blanks()
+                let c = p.byte(0)
+                // Only the document.
+                if !(is_name_start(c) || c is '*' | '@' | '.') { return p.push(.Walk { base, steps }, [])? }
+                steps.push(p.step()?)
+            }
+        } else { steps.push(p.step()?) }
+    }
+    loop {
+        if p.takes("//") { steps.push(PathStep { axis: .DescendantOrSelf, wanted: .Node }) } else if !p.takes("/") { break }
+        steps.push(p.step()?)
+    }
+    for step in steps { for rule in step.tests { inner.push(rule) } }
+    p.push(.Walk { base, steps }, inner)?
+}
+
+fn PathReader.value(mut p: PathReader) -> u32 fails { Stop } {
+    if p.takes("(") {
+        let made = p.either()?
+        p.needs(")")?
+        return made
+    }
+    let c = p.byte(0)
+    if c is '"' | '\'' {
+        let from = p.at + 1
+        p.at += 1
+        while p.at < p.text.len() && p.byte(0) != c { p.at += 1 }
+        if p.at == p.text.len() { fail .Error(.Value) }
+        p.at += 1
+        return p.push(.Text(p.text[from..p.at - 1].clone()), [])?
+    }
+    if is_digit(c) || c == '.' {
+        let from = p.at
+        while is_digit(p.byte(0)) { p.at += 1 }
+        if p.byte(0) == '.' {
+            p.at += 1
+            while is_digit(p.byte(0)) { p.at += 1 }
+        }
+        return p.push(.Number(path_number(p.text[from..p.at])), [])?
+    }
+    let name = p.name()
+    p.needs("(")?
+    let args: Vec<u32> = []
+    if !p.takes(")") {
+        loop {
+            args.push(p.either()?)
+            if !p.takes(",") { break }
+        }
+        p.needs(")")?
+    }
+    let inner = args.clone()
+    p.push(.Call { name, args }, inner)?
+}
+
+fn PathReader.step(mut p: PathReader) -> PathStep fails { Stop } {
+    if p.takes("..") { return PathStep { axis: .Parent, wanted: .Node, tests: p.tests()? } }
+    if p.takes(".") { return PathStep { axis: .Own, wanted: .Node, tests: p.tests()? } }
+    let axis: Axis = .Child
+    if p.takes("@") { axis = .Attribute } else {
+        let from = p.at
+        let name = p.name()
+        if !name.is_empty() && p.takes("::") {
+            let known: Option<Axis> = .None
+            for one in AXES { if one.0 == name { known = .Some(one.1) } }
+            axis = known ?? fail .Error(.Value)
+        } else { p.at = from }
+    }
+    if p.takes("*") { return PathStep { axis, wanted: .Any, tests: p.tests()? } }
+    let name = p.name()
+    if name.is_empty() { fail .Error(.Value) }
+    if p.byte(0) == ':' && p.byte(1) != ':' {
+        p.at += 1
+        let space = meaning_of(p.prefixes, name) ?? fail .Error(.Value)
+        if p.byte(0) == '*' {
+            p.at += 1
+            return PathStep { axis, wanted: .InSpace(space), tests: p.tests()? }
+        }
+        let local = if is_name_start(p.byte(0)) { p.name() } else { fail .Error(.Value) }
+        return PathStep { axis, wanted: .Named { space, local }, tests: p.tests()? }
+    }
+    if p.takes("(") {
+        let wanted: PathTarget = match name {
+            "node" => .Node
+            "text" => .Text
+            "comment" => .Comment
+            "processing-instruction" => {
+                p.skip_blanks()
+                if p.byte(0) is '"' | '\'' {
+                    let text = p.value()?
+                    if p.parts[text.to_u64()] is .Text(own) { .Instruction(own.clone()) } else { .Instruction("") }
+                } else { .Instruction("") }
+            }
+            _ => fail .Error(.Value)
+        }
+        p.needs(")")?
+        return PathStep { axis, wanted, tests: p.tests()? }
+    }
+    PathStep { axis, wanted: .Named { space: "", local: name }, tests: p.tests()? }
+}
+
+/// A number as XPath reads it: digits with a sign and a point.
+fn path_number(text: str) -> f64 {
+    let own = text.trim()
+    let b: [u8] = own
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..b.len() {
+        if is_digit(b[i]) { digits += 1 } else if b[i] == '.' { points += 1 } else if !(b[i] == '-' && i == 0) { return std.f64.NAN }
+    }
+    if digits == 0 || points > 1 { return std.f64.NAN }
+    let whole = if b[b.len() - 1] == '.' { own[..own.len() - 1].clone() } else { own.clone() }
+    (try std.num.parse_f64(whole)).ok() ?? (try std.num.parse_f64(whole.replace(".", "0."))).ok() ?? std.f64.NAN
+}
+
+fn path_text(n: f64) -> str {
+    if n != n { return "NaN" }
+    if n.abs() == std.f64.INFINITY { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    if n == 0.0 { "0" } else { (try to_text(.Number(n))).ok() ?? "NaN" }
+}
+
+fn PathValue.text(v: PathValue, x: XmlItems) -> str {
+    match v {
+        .Items(all) => if all.is_empty() { "" } else { x.text_of(all[0]) }
+        .Number(n) => path_text(n)
+        .Text(text) => text.clone()
+        .Bool(is_on) => if is_on { "true" } else { "false" }
+    }
+}
+
+fn PathValue.number(v: PathValue, x: XmlItems) -> f64 {
+    match v {
+        .Number(n) => n
+        .Bool(is_on) => if is_on { 1.0 } else { 0.0 }
+        _ => path_number(v.text(x))
+    }
+}
+
+fn PathValue.is_true(v: PathValue) -> bool {
+    match v {
+        .Items(all) => !all.is_empty()
+        .Number(n) => n == n && n != 0.0
+        .Text(text) => !text.is_empty()
+        .Bool(is_on) => is_on
+    }
+}
+
+fn holds(operator: PathOperator, a: f64, b: f64) -> bool {
+    match operator {
+        .Equal => a == b
+        .Unequal => a != b
+        .Less => a < b
+        .LessEqual => a <= b
+        .Greater => a > b
+        _ => a >= b
+    }
+}
+
+fn holds_for_texts(operator: PathOperator, a: str, b: str) -> bool {
+    if operator == .Equal { a == b } else if operator == .Unequal { a != b } else { holds(operator, path_number(a), path_number(b)) }
+}
+
+/// Compares two values. Of several items, one that fits is enough.
+fn Calc.path_compares(mut c: Calc, x: XmlItems, operator: PathOperator, a: PathValue, b: PathValue) -> bool fails { Stop } {
+    if a is .Items(first) {
+        if b is .Bool(is_on) { return holds(operator, if first.is_empty() { 0.0 } else { 1.0 }, if is_on { 1.0 } else { 0.0 }) }
+        let texts: Vec<str> = []
+        if b is .Items(second) { for at in second { texts.push(x.text_of(at)) } }
+        for at in first {
+            c.spend(texts.len() + 1)?
+            let own = x.text_of(at)
+            match b {
+                .Items(_) => { for text in texts { if holds_for_texts(operator, own, text) { return true } } }
+                .Number(n) => { if holds(operator, path_number(own), n) { return true } }
+                .Text(text) => { if holds_for_texts(operator, own, text) { return true } }
+                .Bool(_) => {}
+            }
+        }
+        return false
+    }
+    if b is .Items(_) {
+        let turned: PathOperator = match operator {
+            .Less => .Greater
+            .LessEqual => .GreaterEqual
+            .Greater => .Less
+            .GreaterEqual => .LessEqual
+            _ => operator
+        }
+        return c.path_compares(x, turned, b, a)?
+    }
+    if operator is .Equal | .Unequal {
+        if a is .Bool(_) || b is .Bool(_) { return (a.is_true() == b.is_true()) == (operator == .Equal) }
+        if !(a is .Number(_)) && !(b is .Number(_)) { return holds_for_texts(operator, a.text(x), b.text(x)) }
+    }
+    holds(operator, a.number(x), b.number(x))
+}
+
+/// The items of an axis, the nearest first.
+fn Calc.along_axis(mut c: Calc, x: XmlItems, axis: Axis, at: u64) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = []
+    let own = x.items[at]
+    let is_attribute = own.kind == .Attribute
+    match axis {
+        .Own => out.push(at)
+        .Parent => { if at > 0 { out.push(own.parent) } }
+        .Ancestor | .AncestorOrSelf => {
+            if axis == .AncestorOrSelf { out.push(at) }
+            let up = at
+            while up > 0 {
+                up = x.items[up].parent
+                out.push(up)
+            }
+        }
+        .Attribute => {
+            let i = at + 1
+            while i < own.end && x.items[i].kind == .Attribute && x.items[i].parent == at {
+                out.push(i)
+                i += 1
+            }
+        }
+        .Child => {
+            let i = at + 1
+            while i < own.end {
+                if x.items[i].kind != .Attribute { out.push(i) }
+                i = x.items[i].end
+            }
+        }
+        .Descendant | .DescendantOrSelf => {
+            if axis == .DescendantOrSelf { out.push(at) }
+            for i in at + 1..own.end { if x.items[i].kind != .Attribute { out.push(i) } }
+        }
+        .Following => { for i in own.end..x.items.len() { if x.items[i].kind != .Attribute { out.push(i) } } }
+        .FollowingSibling => {
+            if at > 0 && !is_attribute {
+                let i = own.end
+                while i < x.items[own.parent].end {
+                    out.push(i)
+                    i = x.items[i].end
+                }
+            }
+        }
+        .Preceding => {
+            let i = at
+            while i > 1 {
+                i -= 1
+                if x.items[i].kind != .Attribute && x.items[i].end <= at { out.push(i) }
+            }
+        }
+        .PrecedingSibling => {
+            if at > 0 && !is_attribute {
+                let i = own.parent + 1
+                while i < at {
+                    if x.items[i].kind != .Attribute { out.push(i) }
+                    i = x.items[i].end
+                }
+                out.reverse()
+            }
+        }
+    }
+    c.spend(out.len() + 1)?
+    out
+}
+
+fn XmlItems.fits(x: XmlItems, at: u64, axis: Axis, wanted: PathTarget) -> bool {
+    let own = x.items[at]
+    let kind: ItemKind = if axis == .Attribute { .Attribute } else { .Element }
+    match wanted {
+        .Node => true
+        .Text => own.kind == .Text
+        .Comment => own.kind == .Comment
+        .Instruction(name) => own.kind == .Instruction && (name.is_empty() || own.name == name)
+        .Any => own.kind == kind
+        .InSpace(space) => own.kind == kind && own.space == space
+        .Named { space, local } => own.kind == kind && own.space == space && local_part(own.name) == local
+    }
+}
+
+/// Leaves the items for which a test holds.
+fn Calc.path_filter(mut c: Calc, x: XmlItems, parts: [PathPart], items: Vec<u64>, rule: u32) -> Vec<u64> fails { Stop } {
+    let left: Vec<u64> = []
+    for i in 0..items.len() {
+        let value = c.path_value(x, parts, rule, PathPlace { item: items[i], position: i + 1, count: items.len() })?
+        let is_left = if value is .Number(n) { n == (i + 1).to_f64() } else { value.is_true() }
+        if is_left { left.push(items[i]) }
+    }
+    left
+}
+
+/// In the order of the document, each once.
+fn document_order(move items: Vec<u64>) -> Vec<u64> {
+    items.sort()
+    let out: Vec<u64> = Vec.with_capacity(items.len())
+    for at in items { if out.is_empty() || out[out.len() - 1] != at { out.push(at) } }
+    out
+}
+
+fn Calc.path_value(mut c: Calc, x: XmlItems, parts: [PathPart], at: u32, place: PathPlace) -> PathValue fails { Stop } {
+    c.spend(1)?
+    match parts[at.to_u64()] {
+        .Number(n) => .Number(n)
+        .Text(text) => .Text(text.clone())
+        .Negate(inner) => .Number(-c.path_value(x, parts, inner, place)?.number(x))
+        .Two { operator, a, b } => {
+            let first = c.path_value(x, parts, a, place)?
+            if operator == .Or && first.is_true() { return .Bool(true) }
+            if operator == .And && !first.is_true() { return .Bool(false) }
+            let second = c.path_value(x, parts, b, place)?
+            match operator {
+                .Or | .And => .Bool(second.is_true())
+                .Plus => .Number(first.number(x) + second.number(x))
+                .Minus => .Number(first.number(x) - second.number(x))
+                .Times => .Number(first.number(x) * second.number(x))
+                .Divide => .Number(first.number(x) / second.number(x))
+                .Rest => {
+                    let (n, by) = (first.number(x), second.number(x))
+                    .Number(if by == 0.0 || n.abs() == std.f64.INFINITY { std.f64.NAN } else if by.abs() == std.f64.INFINITY { n } else { n - by * std.f64.trunc(n / by) })
+                }
+                .Union => {
+                    let all: Vec<u64> = []
+                    for side in [first, second] {
+                        let .Items(own) = side else { fail .Error(.Value) }
+                        for item in own { all.push(item) }
+                    }
+                    c.spend(all.len())?
+                    .Items(document_order(move all))
+                }
+                _ => .Bool(c.path_compares(x, operator, first, second)?)
+            }
+        }
+        .Filtered { base, tests } => {
+            let .Items(items) = c.path_value(x, parts, base, place)? else { fail .Error(.Value) }
+            let left = items.clone()
+            for rule in tests { left = c.path_filter(x, parts, left, rule)? }
+            .Items(left)
+        }
+        .Walk { base, steps } => {
+            let items: Vec<u64> = if base == FROM_DOCUMENT { [0] } else if base == FROM_HERE { [place.item] } else {
+                let .Items(own) = c.path_value(x, parts, base - FROM_PART, place)? else { fail .Error(.Value) }
+                own.clone()
+            }
+            for step in steps {
+                let next: Vec<u64> = []
+                for item in items {
+                    let found: Vec<u64> = []
+                    for one in c.along_axis(x, step.axis, item)? { if x.fits(one, step.axis, step.wanted) { found.push(one) } }
+                    for rule in step.tests { found = c.path_filter(x, parts, found, rule)? }
+                    for one in found { next.push(one) }
+                }
+                c.spend(next.len())?
+                items = document_order(move next)
+            }
+            .Items(items)
+        }
+        .Call { name, args } => c.path_call(x, parts, name, args, place)?
+    }
+}
+
+fn Calc.path_call(mut c: Calc, x: XmlItems, parts: [PathPart], name: str, args: [u32], place: PathPlace) -> PathValue fails { Stop } {
+    let v: Vec<PathValue> = []
+    for at in args { v.push(c.path_value(x, parts, at, place)?) }
+    let n = v.len()
+    let here: PathValue = .Items([place.item])
+    let (least, most): (u64, u64) = match name {
+        "last" | "position" | "true" | "false" => (0, 0)
+        "string" | "number" | "local-name" | "name" | "namespace-uri" | "string-length" | "normalize-space" => (0, 1)
+        "count" | "id" | "sum" | "boolean" | "not" | "floor" | "ceiling" | "round" | "lang" => (1, 1)
+        "starts-with" | "contains" | "substring-before" | "substring-after" => (2, 2)
+        "substring" => (2, 3)
+        "translate" => (3, 3)
+        "concat" => (2, std.u64.MAX)
+        _ => fail .Error(.Value)
+    }
+    if n < least || n > most { fail .Error(.Value) }
+    if n == 0 && most == 1 { v.push(here) }
+    match name {
+        "last" => .Number(place.count.to_f64())
+        "position" => .Number(place.position.to_f64())
+        "true" => .Bool(true)
+        "false" => .Bool(false)
+        "boolean" => .Bool(v[0].is_true())
+        "not" => .Bool(!v[0].is_true())
+        "string" => .Text(v[0].text(x))
+        "number" => .Number(v[0].number(x))
+        "floor" => .Number(std.f64.floor(v[0].number(x)))
+        "ceiling" => .Number(std.f64.ceil(v[0].number(x)))
+        "round" => .Number(std.f64.floor(v[0].number(x) + 0.5))
+        "count" | "sum" | "local-name" | "name" | "namespace-uri" => {
+            let .Items(items) = v[0] else { fail .Error(.Value) }
+            if name == "count" { return .Number(items.len().to_f64()) }
+            if name == "sum" {
+                let total = 0.0
+                c.spend(items.len())?
+                for item in items { total += path_number(x.text_of(item)) }
+                return .Number(total)
+            }
+            if items.is_empty() { return .Text("") }
+            let own = x.items[items[0]]
+            .Text(if name == "name" { own.name.clone() } else if name == "local-name" { local_part(own.name) } else { own.space.clone() })
+        }
+        // Only definitions that are not read say which attribute is an id.
+        "id" => .Items([])
+        "lang" => {
+            let wanted = std.text.lower(v[0].text(x))
+            let up = place.item
+            loop {
+                for at in c.along_axis(x, .Attribute, up)? {
+                    if x.items[at].name == "xml:lang" {
+                        let own = std.text.lower(x.items[at].value)
+                        return .Bool(own == wanted || own.starts_with("$wanted-"))
+                    }
+                }
+                if up == 0 { return .Bool(false) }
+                up = x.items[up].parent
+            }
+        }
+        "string-length" => {
+            let count: u64 = 0
+            for _ in v[0].text(x).chars() { count += 1 }
+            .Number(count.to_f64())
+        }
+        "normalize-space" => {
+            let out = ""
+            let is_after_blank = false
+            for letter in v[0].text(x).chars() {
+                if letter is ' ' | '\t' | '\n' | '\r' {
+                    is_after_blank = true
+                    continue
+                }
+                if is_after_blank && !out.is_empty() { out.push(" ") }
+                is_after_blank = false
+                out.push_scalar(letter)
+            }
+            .Text(out)
+        }
+        "concat" => {
+            let out = ""
+            for one in v {
+                out.push(one.text(x))
+                check_text(out)?
+            }
+            .Text(out)
+        }
+        "starts-with" => .Bool(v[0].text(x).starts_with(v[1].text(x)))
+        "contains" => .Bool(v[0].text(x).contains(v[1].text(x)))
+        "substring-before" | "substring-after" => {
+            let (text, part) = (v[0].text(x), v[1].text(x))
+            let at = (try text.find(part)).ok() ?? return .Text("")
+            .Text(if name == "substring-before" { text[..at].clone() } else { text[at + part.len()..text.len()].clone() })
+        }
+        "substring" => {
+            let from = std.f64.floor(v[1].number(x) + 0.5)
+            let to = if n == 3 { from + std.f64.floor(v[2].number(x) + 0.5) } else { std.f64.INFINITY }
+            let out = ""
+            let at: f64 = 0.0
+            for letter in v[0].text(x).chars() {
+                at += 1.0
+                if at >= from && at < to { out.push_scalar(letter) }
+            }
+            .Text(out)
+        }
+        _ => {
+            // translate
+            let from: Vec<u32> = []
+            let to: Vec<u32> = []
+            for letter in v[1].text(x).chars() { from.push(scalar_of(letter)) }
+            for letter in v[2].text(x).chars() { to.push(scalar_of(letter)) }
+            let text = v[0].text(x)
+            c.spend(text.len() / READ_BYTES * (from.len() / READ_BYTES + 1) + 1)?
+            let out = ""
+            for sign in text.chars() {
+                let letter = scalar_of(sign)
+                let at: u64 = 0
+                while at < from.len() && from[at] != letter { at += 1 }
+                if at == from.len() { out.push_scalar(letter) } else if at < to.len() { out.push_scalar(to[at]) }
+            }
+            .Text(out)
+        }
+    }
+}
+
+/// FILTERXML: the values below each other. Those that are numbers are given as such.
+fn Calc.xpath_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand]) -> Operand fails { Stop } {
+    let text = to_text(c.single(book, e, args[0])?)?
+    let path = to_text(c.single(book, e, args[1])?)?
+    c.spend((text.len() + path.len()) / 4 + 1)?
+    let x = XmlItems.read(text) ?? fail .Error(.Value)
+    let p = PathReader { text: path, prefixes: std.mem.take(mut x.prefixes) }
+    let start = p.whole()?
+    let .Items(items) = c.path_value(x, p.parts, start, PathPlace { item: 0, position: 1, count: 1 })? else { fail .Error(.Value) }
+    if items.is_empty() { fail .Error(.Value) }
+    let values: Vec<sheet_model.Value> = Vec.with_capacity(items.len())
+    for item in items {
+        let own = x.text_of(item).trim().clone()
+        c.spend(own.len() / READ_BYTES + 1)?
+        let n = path_number(own)
+        values.push(if n == n { .Number(n) } else { limited(own)? })
+    }
+    c.build(values.len().to_u32(), 1) { row, _col => values[row.to_u64()].clone() }?
+}

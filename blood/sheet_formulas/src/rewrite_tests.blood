@@ -130,7 +130,6 @@ test "functions by name and parameters that can be left out are stored as Excel 
         ("HSTACK(Rate,SUM)+LET(a,Rate,a)", "_xlfn.HSTACK(Rate,SUM)+_xlfn.LET(_xlpm.a,Rate,_xlpm.a)")
         ("LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(1)", "_xlfn.LAMBDA(_xlpm.x,_xlop.y,IF(_xlfn.ISOMITTED(_xlpm.y),_xlpm.x,_xlpm.x+_xlpm.y))(1)")
         ("LET(f,LAMBDA(x,x+1),f(f(1)))", "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlpm.f(_xlpm.f(1)))")
-        ("SUM(_TRO_ALL(A1:B9))", "SUM(_xlfn._TRO_ALL(A1:B9))")
     ]
     for (typed, stored) in cases {
         assert to_file(typed, .Some("T")) == stored
@@ -298,4 +297,27 @@ test "criteria compare by type" {
         let made = Criteria.new(.Text(criteria.clone())).matches(value)
         assert "$criteria $made" == "$criteria $wanted"
     }
+}
+
+test "areas without their empty edges are written with dots, and stored as Excel does" {
+    let cases: [(str, str)] = [
+        ("SUM(A1:.B9)", "SUM(_xlfn._TRO_TRAILING(A1:B9))"), ("A1.:B9", "_xlfn._TRO_LEADING(A1:B9)"), ("ROWS($$A$$1.:.B9)*2", "ROWS(_xlfn._TRO_ALL($$A$$1:B9))*2")
+        ("SUM(A:.A,Data!B.:.C)", "SUM(_xlfn._TRO_TRAILING(A:A),_xlfn._TRO_ALL(Data!B:C))"), ("'My Data'!1:.5", "_xlfn._TRO_TRAILING('My Data'!1:5)"), ("ROWS(@A1:.B9)", "ROWS(_xlfn.SINGLE(_xlfn._TRO_TRAILING(A1:B9)))")
+    ]
+    for (typed, stored) in cases {
+        assert to_file(typed, .None) == stored
+        assert from_file(stored) == typed
+        assert to_file(stored, .None) == stored
+    }
+    // What isn't one area keeps the function.
+    assert from_file("_xlfn._TRO_ALL(A1)") == "_TRO_ALL(A1)" && from_file("_xlfn._TRO_ALL(OFFSET(A1,1,1))") == "_TRO_ALL(OFFSET(A1,1,1))"
+    // Moving cells keeps the dots.
+    assert structure_shift("SUM(A1:.B9)+A3.:B5+SUM(A1:.B9 A2.:.B3)", "S", true, Shift { at: 1, count: 2 }) == "SUM(A1:.B11)+A5.:B7+SUM(A1:.B11 A4.:.B5)"
+    assert wrapping_shift("SUM(A1:.B9)", 1, 1) == "SUM(B2:.C10)"
+    // Both ways to write them count the same.
+    let book = sheet_with(["B2: 4", "B3: 5", "D1: =ROWS(A1:.B9)", "D2: =ROWS(A1.:B9)", "D3: =ROWS(A1.:.B9)&COLUMNS(A1.:.B9)", "D4: =SUM(A:.B)", "D5: =ROWS(_TRO_TRAILING(A1:B9))", "D6: =SUM(A2:.B3 B3:.B9)"])
+    let _ = all_of(mut book)
+    let results: [(u32, str)] = [(0, "3"), (1, "8"), (2, "\"21\""), (3, "9"), (4, "3"), (5, "5")]
+    for (row, wanted) in results { assert shown_at(book, row, 3) == wanted }
+    for wrong in ["A1..:B9", "A1:..B9", "A1.:", "A1. :B9"] { assert to_file(wrong, .None) == wrong }
 }

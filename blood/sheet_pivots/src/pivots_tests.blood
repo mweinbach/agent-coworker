@@ -464,3 +464,30 @@ test "the number for the values is the one Excel uses" {
     let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\", \"Units\"]}")?
     assert s.table.parts.table.contains("<colFields count=\"1\"><field x=\"-2\"/></colFields>")
 }
+
+test "the totals of rows and columns have their own names in a file" {
+    // As in tables that Excel saved with only one of them: `rowGrandTotals` is the line at the bottom.
+    let s = Sample.sales(BY_REGION)?
+    s.change("{\"total_row\": false}")?
+    assert s.table.parts.table.contains(" rowGrandTotals=\"0\"") && !s.table.parts.table.contains("colGrandTotals")
+    assert !s.pivot().total_row && s.pivot().total_column
+    s.shows(["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp|Grand Total", "North|150|30|180", "South|200|40|240"])
+    s.change("{\"total_row\": true, \"total_column\": false}")?
+    assert s.table.parts.table.contains(" colGrandTotals=\"0\"") && !s.table.parts.table.contains("rowGrandTotals")
+    s.shows(["Sum of Sales|Column Labels", "Row Labels|Desk|Lamp", "North|150|30", "South|200|40", "Grand Total|350|70"])
+}
+
+test "a filter has several items, one, or all" {
+    let s = Sample.sales("{\"rows\": [\"Product\"], \"filters\": [\"Region\"], \"values\": [\"Sales\"], \"fields\": {\"Region\": {\"show\": [\"North\"]}}}")?
+    assert s.pivot().pages[0].item.is_some() && !s.pivot().fields[0].several
+    // The same choice with check boxes.
+    s.change("{\"fields\": {\"Region\": {\"several\": true}}}")?
+    assert s.pivot().pages[0].item.is_none() && s.pivot().fields[0].several && s.pivot().fields[0].items[1].hidden
+    assert s.table.parts.table.contains("multipleItemSelectionAllowed=\"1\"")
+    s.change("{\"fields\": {\"Region\": {\"several\": false}}}")?
+    assert s.pivot().pages[0].item.is_some() && !s.pivot().fields[0].several && !s.pivot().fields[0].items[1].hidden
+    s.change("{\"fields\": {\"Region\": {\"show\": [\"South\"], \"several\": true}}}")?
+    assert s.pivot().pages[0].item.is_none() && s.pivot().fields[0].items[0].hidden
+    s.change("{\"fields\": {\"Region\": {\"show\": [], \"several\": true}}}")?
+    assert s.pivot().fields[0].several && !s.pivot().fields[0].items[0].hidden
+}

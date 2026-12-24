@@ -1,0 +1,162 @@
+/// XML as a list of everything in it, in the order of the document. FILTERXML searches it.
+namespace sheet_formulas
+
+@derive(Copy, Eq)
+enum ItemKind { Document, Element, Attribute, Text, Comment, Instruction }
+
+/// An element, attribute or text. What is inside of it comes right after it, up to `end`.
+struct XmlItem {
+    kind: ItemKind
+    /// As written, with its prefix.
+    name: str = ""
+    /// The address of its namespace.
+    space: str = ""
+    value: str = ""
+    parent: u64 = 0
+    end: u64 = 0
+}
+
+/// What a prefix means inside of an element, which is given by how deep it is.
+struct Meaning { depth: u64, prefix: str, space: str }
+
+/// A document. The first item is the document itself.
+struct XmlItems {
+    items: Vec<XmlItem>
+    /// The first meaning of each prefix, for the names in a path.
+    prefixes: Vec<Meaning> = []
+}
+
+fn local_part(name: str) -> str {
+    let at = (try name.find(":")).ok() ?? return name.clone()
+    name[at + 1..name.len()].clone()
+}
+
+fn prefix_part(name: str) -> str {
+    let at = (try name.find(":")).ok() ?? return ""
+    name[..at].clone()
+}
+
+/// The meaning of a prefix. A name without one is in no namespace unless there is a usual one.
+fn meaning_of(meanings: [Meaning], prefix: str) -> Option<str> {
+    if prefix == "xml" { return .Some("http://www.w3.org/XML/1998/namespace") }
+    let at = meanings.len()
+    while at > 0 {
+        at -= 1
+        if meanings[at].prefix == prefix { return .Some(meanings[at].space.clone()) }
+    }
+    if prefix.is_empty() { .Some("") } else { .None }
+}
+
+/// Text without its entities, or nothing when one is not known.
+fn read_entities(raw: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] == '&' {
+            let end = at + 1
+            while end < raw.len() && end < at + 12 && raw[end] != ';' { end += 1 }
+            if end >= raw.len() || raw[end] != ';' { return .None }
+            // What is not known stays as it was written.
+            if xml.decode(raw[at..end + 1]).starts_with("&") && std.text.lower(xml.decode(raw[at + 1..end + 1])) != "amp;" {
+                if !(end - at > 2 && raw[at + 1] == '#' && xml.decode(raw[at..end + 1]) == "&") { return .None }
+            }
+            at = end
+        }
+        at += 1
+    }
+    .Some(xml.decode(raw))
+}
+
+/// Reads a document, or gives nothing when it is not valid XML.
+fn XmlItems.read(text: str) -> Option<XmlItems> {
+    let x = XmlItems { items: [XmlItem { kind: .Document }] }
+    let s = xml.Scanner.new()
+    s.push(text.trim())
+    s.finish()
+    let meanings: Vec<Meaning> = []
+    let open: Vec<u64> = [0]
+    let has_root = false
+    loop {
+        let step = (try s.next()).ok()?
+        let .Token { token } = step else { break }
+        let b = s.buffer()
+        let parent = open[open.len() - 1]
+        match token.kind {
+            .Text | .Cdata => {
+                let content = (try std.text.from_utf8_slice(token.content(b))).ok()?
+                let is_blank = content.trim().is_empty()
+                if parent == 0 {
+                    if !is_blank || token.kind == .Cdata { return .None }
+                    continue
+                }
+                let own = if token.kind == .Cdata { content.clone() } else { read_entities(token.content(b))? }
+                let last = x.items.len() - 1
+                if x.items[last].kind == .Text && x.items[last].parent == parent { x.items[last].value.push(own) } else if !is_blank { x.items.push(XmlItem { kind: .Text, value: own, parent }) }
+            }
+            .StartTag | .EmptyTag => {
+                if parent == 0 {
+                    if has_root { return .None }
+                    has_root = true
+                }
+                let depth = open.len()
+                let own = x.items.len()
+                let name = (try std.text.from_utf8_slice(token.qualified(b))).ok()?
+                x.items.push(XmlItem { kind: .Element, name: name.clone(), parent })
+                let attributes = token.attrs(b)
+                while attributes.next(b) is .Some(a) {
+                    let name = (try std.text.from_utf8_slice(a.qualified(b))).ok()?.clone()
+                    let value = read_entities(a.raw_value(b))?
+                    if name == "xmlns" || name.starts_with("xmlns:") {
+                        let prefix = if name == "xmlns" { "" } else { local_part(name) }
+                        if !prefix.is_empty() && value.is_empty() { return .None }
+                        if !prefix.is_empty() && meaning_of(x.prefixes, prefix).is_none() { x.prefixes.push(Meaning { depth: 0, prefix: prefix.clone(), space: value.clone() }) }
+                        meanings.push(Meaning { depth, prefix, space: value })
+                    } else {
+                        x.items.push(XmlItem { kind: .Attribute, name, value, parent: own })
+                    }
+                }
+                x.items[own].space = meaning_of(meanings, prefix_part(name))?
+                for at in own + 1..x.items.len() {
+                    let prefix = prefix_part(x.items[at].name)
+                    // An attribute without a prefix is in no namespace.
+                    if !prefix.is_empty() { x.items[at].space = meaning_of(meanings, prefix)? }
+                    x.items[at].end = at + 1
+                }
+                if token.kind == .StartTag { open.push(own) } else { x.items[own].end = x.items.len() }
+                while token.kind == .EmptyTag && !meanings.is_empty() && meanings[meanings.len() - 1].depth == depth { let _ = meanings.pop() catch { NotFound { .. } => break } }
+            }
+            .EndTag => {
+                if parent == 0 { return .None }
+                let name = (try std.text.from_utf8_slice(token.qualified(b))).ok()?
+                if x.items[parent].name != name { return .None }
+                x.items[parent].end = x.items.len()
+                open.truncate(open.len() - 1)
+                while !meanings.is_empty() && meanings[meanings.len() - 1].depth == open.len() { let _ = meanings.pop() catch { NotFound { .. } => break } }
+            }
+            .Comment | .Pi => {
+                let content = (try std.text.from_utf8_slice(token.content(b))).ok()?.clone()
+                let name = if token.kind == .Pi { (try std.text.from_utf8_slice(token.qualified(b))).ok()?.clone() } else { "" }
+                if std.text.lower(name) == "xml" {
+                    if x.items.len() > 1 { return .None }
+                    continue
+                }
+                x.items.push(XmlItem { kind: if token.kind == .Pi { .Instruction } else { .Comment }, name, value: content, parent })
+            }
+            // Definitions can make a text grow without end.
+            .Declaration => return .None
+        }
+        let last = x.items.len() - 1
+        if x.items[last].end == 0 { x.items[last].end = last + 1 }
+    }
+    if open.len() != 1 || !has_root { return .None }
+    x.items[0].end = x.items.len()
+    .Some(x)
+}
+
+/// The text of an item: of an element, everything inside of it.
+fn XmlItems.text_of(x: XmlItems, at: u64) -> str {
+    let own = x.items[at]
+    if own.kind != .Element && own.kind != .Document { return own.value.clone() }
+    let out = ""
+    for i in at + 1..own.end { if x.items[i].kind == .Text { out.push(x.items[i].value) } }
+    out
+}

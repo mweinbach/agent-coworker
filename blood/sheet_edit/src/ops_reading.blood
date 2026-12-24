@@ -418,7 +418,69 @@ fn Faults.look(mut f: Faults, v: std.json.Value, others: [str]) -> Look {
     } }
 }
 
-const RULES: [str; 11] = ["cell", "formula", "text", "top", "average", "duplicates", "blanks", "errors", "color_scale", "data_bar", "icons"]
+const RULES: [str; 12] = ["cell", "formula", "text", "top", "average", "duplicates", "blanks", "errors", "color_scale", "data_bar", "icons", "dates"]
+
+/// A point of a rule: a number, a word such as `min`, or an object.
+fn point_from(v: std.json.Value) -> RulePoint fails { Error } {
+    if v.is_number() { return RulePoint { kind: "number", value: .Some(v.clone()) } }
+    if v.as_str() is .Some(word) { return RulePoint { kind: word } }
+    if !v.is_object() { fail error(wrong_type(v, "a point such as {\"type\": \"percent\", \"value\": 50}")) }
+    let f = Faults {}
+    f.know(v, ["type", "value", "color", "above", "icon"], [])
+    let kind = f.text(v, "type") ?? if given(v, "value").is_some() { "number" } else { "min" }
+    let own = RulePoint { kind, value: some_value(v, "value"), color: f.text(v, "color"), above: f.bit(v, "above") ?? false, icon: f.text(v, "icon") }
+    f.settle()?
+    own
+}
+
+fn Faults.point(mut f: Faults, v: std.json.Value, key: str) -> Option<RulePoint> {
+    let found = given(v, key)?
+    match (try point_from(found)) {
+        .Ok(own) => .Some(own)
+        .Err(Error { message }) => {
+            f.note(key, message)
+            .None
+        }
+    }
+}
+
+fn Faults.points(mut f: Faults, v: std.json.Value) -> Vec<RulePoint> {
+    let out: Vec<RulePoint> = []
+    let .Some(found) = given(v, "points") else { return out }
+    if !found.is_array() { f.note("points", wrong_type(found, "a sequence")) }
+    // Five icons are the most.
+    for i in 0..std.num.min(found.len(), 16) {
+        let .Some(item) = found.at_view(i) else { break }
+        match (try point_from(item)) {
+            .Ok(own) => out.push(own)
+            .Err(Error { message }) => f.note("points", message)
+        }
+    }
+    out
+}
+
+/// A place in an order, which counts from one.
+fn Faults.place_number(mut f: Faults, v: std.json.Value, key: str) -> Option<u64> {
+    let n = f.whole(v, key, U32)?
+    if n < 1 { f.note(key, "\"$key\" counts from 1.") }
+    .Some(std.num.max(n, 1).to_u64())
+}
+
+fn Faults.format(mut f: Faults, v: std.json.Value) -> Option<Look> {
+    let found = given(v, "format")?
+    match (try look_from(found, [])) {
+        .Ok(look) => .Some(look)
+        .Err(Error { message }) => {
+            f.note("format", message)
+            .None
+        }
+    }
+}
+
+fn Faults.condition_place(mut f: Faults, v: std.json.Value) -> ConditionPlace {
+    let _ = f.need(v, "number")
+    ConditionPlace { number: f.place_number(v, "number") ?? 1, sheet: f.text(v, "sheet") }
+}
 
 fn condition_from(v: std.json.Value) -> Condition fails { Error } {
     if !v.is_object() { fail error(wrong_type(v, "internally tagged enum Rule")) }
@@ -447,8 +509,8 @@ fn condition_from(v: std.json.Value) -> Condition fails { Error } {
             .Top { count: f.count(v, "count"), percent: f.bit(v, "percent") ?? false, bottom: f.bit(v, "bottom") ?? false }
         }
         "average" => {
-            f.know(v, ["below"], ["type"])
-            .Average { below: f.bit(v, "below") ?? false }
+            f.know(v, ["below", "equal", "deviations"], ["type"])
+            .Average { below: f.bit(v, "below") ?? false, equal: f.bit(v, "equal") ?? false, deviations: f.count(v, "deviations") }
         }
         "duplicates" => {
             f.know(v, ["unique"], ["type"])
@@ -459,21 +521,33 @@ fn condition_from(v: std.json.Value) -> Condition fails { Error } {
             .Blanks { filled: f.bit(v, "filled") ?? false }
         }
         "errors" => {
-            f.know(v, [], ["type"])
-            .Errors
+            f.know(v, ["without"], ["type"])
+            .Errors { without: f.bit(v, "without") ?? false }
+        }
+        "dates" => {
+            f.know(v, ["period"], ["type"])
+            .Dates { period: f.need_text(v, "period") }
         }
         "color_scale" => {
-            f.know(v, ["colors"], ["type"])
-            let _ = f.need(v, "colors")
-            .ColorScale { colors: f.texts_or_none(v, "colors") }
+            f.know(v, ["colors", "points"], ["type"])
+            if given(v, "points").is_none() { let _ = f.need(v, "colors") }
+            .ColorScale { colors: f.texts_or_none(v, "colors"), points: f.points(v) }
         }
         "data_bar" => {
-            f.know(v, ["color"], ["type"])
-            .DataBar { color: f.text(v, "color") }
+            f.know(v, [
+                "color", "min", "max", "gradient", "border", "negative_color", "negative_border", "axis", "axis_color", "direction", "min_length"
+                "max_length", "show_value"
+            ], ["type"])
+            .DataBar(BarWish {
+                color: f.text(v, "color"), min: f.point(v, "min"), max: f.point(v, "max"), gradient: f.bit(v, "gradient")
+                border: f.text(v, "border"), negative_color: f.text(v, "negative_color"), negative_border: f.text(v, "negative_border")
+                axis: f.text(v, "axis"), axis_color: f.text(v, "axis_color"), direction: f.text(v, "direction")
+                min_length: f.count(v, "min_length"), max_length: f.count(v, "max_length"), show_value: f.bit(v, "show_value")
+            })
         }
         "icons" => {
-            f.know(v, ["set", "reverse"], ["type"])
-            .Icons { set: f.text(v, "set"), reverse: f.bit(v, "reverse") ?? false }
+            f.know(v, ["set", "reverse", "points", "show_value"], ["type"])
+            .Icons { set: f.text(v, "set"), reverse: f.bit(v, "reverse") ?? false, points: f.points(v), show_value: f.bit(v, "show_value") ?? true }
         }
         _ => fail error(unknown_word("variant", kind, RULES))
     }
@@ -778,6 +852,10 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             f.know(v, ["sheet", "name", "range", "password"], op)
             .AllowEdits(OpenCells { sheet: f.text(v, "sheet"), name: f.need_text(v, "name"), range: f.text(v, "range"), password: f.password(v) })
         }
+        "calculation" => {
+            f.know(v, ["circles", "rounds", "change"], op)
+            .Calculation(CalculationChange { circles: f.bit(v, "circles"), rounds: f.count(v, "rounds"), change: f.number(v, "change") })
+        }
         "document_properties" => {
             f.know(v, ["title", "subject", "keywords", "comments", "category", "custom"], op)
             .DocumentProperties(PropertyChange {
@@ -882,7 +960,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
         "change_table" => {
             f.know(
                 v
-                ["name", "new_name", "style", "row_stripes", "column_stripes", "first_column", "last_column", "filter_button", "totals", "column_totals"]
+                ["name", "new_name", "style", "row_stripes", "column_stripes", "first_column", "last_column", "filter_button", "totals", "column_totals", "header_row"]
                 op
             )
             .ChangeTable(TableChange {
@@ -894,6 +972,7 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
                 first_column: f.bit(v, "first_column")
                 last_column: f.bit(v, "last_column")
                 filter_button: f.bit(v, "filter_button")
+                header_row: f.bit(v, "header_row")
                 totals: f.bit(v, "totals")
                 column_totals: f.totals(v)
             })
@@ -915,23 +994,31 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             .DeleteTable(f.need_text(v, "name"))
         }
         "conditional_format" => {
-            f.know(v, ["range", "sheet", "rule", "format"], op)
+            f.know(v, ["range", "sheet", "rule", "format", "stop", "priority"], op)
             let cells = f.cells(v)
-            let rule: Condition = .Errors
+            let rule: Condition = .Errors { without: false }
             if f.need(v, "rule") { if v.get_view("rule") is .Some(found) {
                 match (try condition_from(found)) {
                     .Ok(own) => { rule = own }
                     .Err(Error { message }) => f.note("rule", message)
                 }
             } }
-            let format: Option<Look> = .None
-            if given(v, "format") is .Some(found) {
-                match (try look_from(found, [])) {
-                    .Ok(look) => { format = .Some(look) }
-                    .Err(Error { message }) => f.note("format", message)
-                }
-            }
-            .ConditionalFormat(NewCondition { cells, rule, format })
+            .ConditionalFormat(NewCondition {
+                cells, rule, format: f.format(v), stop: f.bit(v, "stop") ?? false, priority: f.place_number(v, "priority")
+            })
+        }
+        "change_conditional_format" => {
+            f.know(v, ["sheet", "number", "range", "rule", "format", "stop", "priority"], op)
+            let rule = some_value(v, "rule")
+            if rule is .Some(own) { if !own.is_object() { f.note("rule", wrong_type(own, "a rule")) } }
+            .ChangeConditionalFormat(ConditionChange {
+                place: f.condition_place(v), range: f.text(v, "range"), rule, format: f.format(v), stop: f.bit(v, "stop")
+                priority: f.place_number(v, "priority")
+            })
+        }
+        "delete_conditional_format" => {
+            f.know(v, ["sheet", "number"], op)
+            .DeleteConditionalFormat(f.condition_place(v))
         }
         "validation" => .Validation(check_from(v)?)
         "define_name" => {

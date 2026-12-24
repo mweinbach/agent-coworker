@@ -477,7 +477,8 @@ fn tab_get(m: vba.Machine<Excel>, id: u32, name: str) -> vba.Value fails { vba.F
     match name {
         "color" => if color is .Some(own) { color_number(own) } else { .Bool(false) }
         "colorindex" => .Long(index_of_color(color, NONE))
-        "tintandshade" => .Double(0.0)
+        "themecolor" => if color is .Some(own) { theme_index(m, color_number(own))? } else { .Null }
+        "tintandshade" => if color is .Some(own) { theme_amount(m, color_number(own))? } else { .Double(0.0) }
         _ => { fail no_member() }
     }
 }
@@ -497,7 +498,7 @@ fn tab_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, na
             let amount = vba.to_double(m.heap, value)?
             let .Some(own) = m.app.book.editor.book.sheets[m.app.book.index(id)?].tab_color else { return }
             if amount == 0.0 { return }
-            color = hex_text(tint(own, amount))
+            color = hex_text(m.app.book.shaded(own, amount))
         }
         _ => { fail no_member() }
     }

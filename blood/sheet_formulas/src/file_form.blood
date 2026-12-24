@@ -97,6 +97,7 @@ fn differs_in_files(formula: str) -> bool {
     has_token(formula) {
         token => match token.tok {
             .Table | .Operator(.At) | .Operator(.Hash) => true
+            .Reference(reference) => reference.trimmed() != .No
             .Function => prefix_of(token.name(formula)).is_some()
             _ => false
         }
@@ -139,6 +140,16 @@ pub fn to_file_into(mut out: str, formula: str, table: Option<str>) -> bool {
                     pieces.texts[i].push("_xlpm.")
                     pieces.texts[i].push(token.raw(formula))
                 }
+            }
+            .Reference(reference) => {
+                let name = reference.trimmed().function() ?? continue
+                pieces.texts[i].clear()
+                pieces.texts[i].push("_xlfn.")
+                pieces.texts[i].push(name)
+                pieces.texts[i].push("(")
+                pieces.texts[i].push(formula[token.start.to_u64()..token.body.to_u64()])
+                reference.with_dots(.No).push(mut pieces.texts[i])
+                pieces.texts[i].push(")")
             }
             .Name => {
                 if token.body == token.start && has_name_like(special.variables, token.name(formula)) {
@@ -380,6 +391,16 @@ fn known_function(raw: str) -> Option<u64> {
     if prefix_of(bare).is_some() || is_supported(bare) { .Some(start) } else { .None }
 }
 
+/// What a function of files says that stands for an area with dots beside its colon.
+fn trimmed_of(name: str) -> Option<Trimmed> {
+    match name {
+        "_xlfn._TRO_LEADING" => .Some(.Leading)
+        "_xlfn._TRO_TRAILING" => .Some(.Trailing)
+        "_xlfn._TRO_ALL" => .Some(.Both)
+        _ => .None
+    }
+}
+
 fn shown_form(formula: str) -> Option<str> {
     let pieces = Pieces.read(formula) ?? return .None
     for i in 0..pieces.tokens.len() {
@@ -400,6 +421,12 @@ fn shown_form(formula: str) -> Option<str> {
                     let is_bare = !(pieces.tokens[first].tok is .Space | .Open) && pieces.operand_end(pieces.after_signs(first)) == .Some(end)
                     pieces.texts[i] = if is_bare { "@" } else { "@(" }
                     pieces.texts[end] = if is_bare { "" } else { ")" }
+                } else if trimmed_of(token.name(formula)) is .Some(trimmed) && end == first + 1 && pieces.tokens[first].tok is .Reference(own) && own.last.is_some() {
+                    let area = pieces.tokens[first]
+                    pieces.texts[i] = copied(formula[area.start.to_u64()..area.body.to_u64()])
+                    own.with_dots(trimmed).push(mut pieces.texts[i])
+                    pieces.texts[first] = ""
+                    pieces.texts[end] = ""
                 } else if known_function(pieces.texts[i]) is .Some(start) {
                     let raw = token.raw(formula)
                     pieces.texts[i] = copied(raw[start..raw.len()])

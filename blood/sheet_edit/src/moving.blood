@@ -219,8 +219,9 @@ fn Editor.relocate(mut e: Editor, cut: Cut) fails { Error } {
     }
     e.typed = typed
     e.forget()
-    e.touch(cut.source, cut.from)
-    e.touch(cut.target, cut.to)
+    e.move_stored(cut)
+    e.look_again(cut.source, cut.from)
+    e.look_again(cut.target, cut.to)
 }
 
 fn follow_formula(relocation: sheet_formulas.Relocation, text: str, reader: sheet_formulas.Reader) -> Option<str> {

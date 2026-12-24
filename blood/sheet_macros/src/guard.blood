@@ -1,7 +1,8 @@
 /// What protected sheets and workbooks keep a macro from changing.
 ///
-/// Protection guards against mistakes. The person and the assistant can still change everything in the app, while a macro is
-/// stopped where Excel stops it. Every operation goes through [[Book.guard]] before it changes anything.
+/// A macro is stopped where Excel stops it. Every operation goes through [[Book.guard]] before it changes anything, which knows more
+/// than the editor does, such as `UserInterfaceOnly`. So whoever applies the operations of a macro lets the editor take them with
+/// `sheet_edit.Restraint.Checked`.
 namespace sheet_macros
 
 /// Areas are checked cell by cell up to this size, and larger ones by what is stored in them.
@@ -17,7 +18,7 @@ fn sheet_locked(name: str) -> vba.Fault {
 /// those with an empty text through, and an operation that is not named here is one of these.
 fn part_of(op: str) -> Option<str> {
     match op {
-        "format" | "format_text" | "conditional_format" | "clear_conditional_formats" => .Some("format_cells")
+        "format" | "format_text" | "conditional_format" | "change_conditional_format" | "delete_conditional_format" | "clear_conditional_formats" => .Some("format_cells")
         "columns" => .Some("format_columns")
         "rows" => .Some("format_rows")
         "insert_columns" | "insert_rows" | "delete_columns" | "delete_rows" | "sort" => .Some(op.clone())
@@ -30,7 +31,7 @@ fn part_of(op: str) -> Option<str> {
         "set" | "clear" | "copy" | "move" => .None
         // These are about the workbook, or possible on every sheet. A password is asked for where protection is taken off.
         "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" | "sheet_view" | "freeze" | "page_setup" | "define_name" | "delete_name"
-            | "document_properties" | "protect_sheet" | "unprotect_sheet" | "protect_workbook" | "unprotect_workbook" => .None
+            | "document_properties" | "calculation" | "protect_sheet" | "unprotect_sheet" | "protect_workbook" | "unprotect_workbook" => .None
         // Tables stay as they are on every protected sheet, and so does whatever is not known here.
         "add_table" | "resize_table" | "change_table" | "add_table_column" | "delete_table_column" | "delete_table" => .Some("")
         // Excel has no option that lets people change these while a sheet is protected.
@@ -127,39 +128,11 @@ const PLACES_OF_STEP: u64 = 32
 fn Book.is_unlocked(b: Book, style: u32) -> bool { b.editor.book.style(style).unlocked }
 
 /// Whether everybody may change these cells of a protected sheet.
-fn Book.is_open(b: Book, index: u64, area: sheet_model.Area) -> bool {
-    for range in b.editor.book.sheets[index].edit_ranges {
-        if range.has_password { continue }
-        for own in range.areas { if own.covers(area) { return true } }
-    }
-    b.every_style(index, area) { style => style.unlocked }
-}
+fn Book.is_open(b: Book, index: u64, area: sheet_model.Area) -> bool { sheet_edit.is_open_area(b.editor.book, index, area) }
 
 /// Whether the styles of all these cells pass a test.
 fn Book.every_style(b: Book, index: u64, area: sheet_model.Area, passes: sheet_model.Style -> bool) -> bool {
-    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
-    if area.cells() <= MAX_CHECKED {
-        for row in area.top..area.bottom + 1 {
-            for col in area.left..area.right + 1 { if !passes(b.editor.book.style(sheet.style_at(row, col))) { return false } }
-        }
-        return true
-    }
-    for col in area.left..area.right + 1 {
-        let style: u32 = 0
-        if sheet.column(col) is .Some(span) { style = span.style ?? 0 }
-        if !passes(b.editor.book.style(style)) { return false }
-    }
-    for place in sheet.rows.range(area.top, area.bottom) {
-        let stored: u32 = 0
-        for cell in sheet.rows.row(place).cells_in(area.left, area.right) {
-            if !passes(b.editor.book.style(cell.style)) { return false }
-            stored += 1
-        }
-        // The look of the row is that of its other cells.
-        if stored == area.cols() { continue }
-        if sheet.rows.row(place).style is .Some(style) { if !passes(b.editor.book.style(style)) { return false } }
-    }
-    true
+    sheet_edit.every_style_in(b.editor.book, index, area) { style => passes(style) }
 }
 
 /// Fails when a look opens locked cells of a protected sheet, or shows the formulas that it hides. Excel keeps people from both,

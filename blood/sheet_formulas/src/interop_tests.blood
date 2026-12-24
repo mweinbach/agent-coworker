@@ -275,12 +275,20 @@ test "formulas are split and refused as by Rust" {
         for i in 0..all.len() {
             let .Some(case) = all.at_view(i) else { continue }
             let formula = text_in(case, 0)
+            // Rust doesn't know dots beside the colon of an area.
+            if formula.contains(".:") && has_trimmed(formula) { continue }
             differences.check(formula, shown_tokens(formula), text_in(case, 1))
             let message = try { check(formula)?; "" } catch { Error { message } => message }
             differences.check(formula, message, text_in(case, 2))
         }
         differences.finish()
     }
+}
+
+fn has_trimmed(formula: str) -> bool {
+    let tokens = tokenize(formula) catch { Error { .. } => return false }
+    for token in tokens { if token.tok is .Reference(own) { if own.trimmed() != .No { return true } } }
+    false
 }
 
 fn yes(is_so: bool) -> str { if is_so { "yes" } else { "no" } }

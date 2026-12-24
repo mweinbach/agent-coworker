@@ -415,3 +415,21 @@ test "a new shape can be turned at once, and one at the edge stays on the sheet"
     let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","rotation":0}"#)?
     assert rect_of(e.book, 0, 0) == "0 60 160 40"
 }
+
+test "many changes of charts in one call reach the right ones" {
+    let e = with_chart()?
+    let _ = e.back_and_forth(r#"{"op":"add_chart","sheet":"Budget","type":"pie","range":"A1:B4","at":"F20"},
+{"op":"change_chart","sheet":"Budget","name":"Chart 2","title":"Two"},{"op":"change_chart","sheet":"Budget","name":"Chart 2","legend":"top"},
+{"op":"change_shape","sheet":"Budget","name":"Chart 1","new_name":"Chart 3"},{"op":"change_shape","sheet":"Budget","name":"Chart 2","new_name":"Chart 1"},
+{"op":"change_chart","sheet":"Budget","name":"Chart 1","title":"Two again"},{"op":"change_chart","sheet":"Budget","name":"Chart 3","title":"First"},
+{"op":"insert_rows","sheet":"Budget","at":1},{"op":"change_chart","sheet":"Budget","name":"Chart 3","legend":"left"}"#)?
+    assert names_on(e.book, 0) == "Chart 3|Chart 1"
+    let (first, second) = (chart_in(e.book, 0, "Chart 3"), chart_in(e.book, 0, "Chart 1"))
+    assert first.title == "First" && first.legend == .Some(.Left) && second.title == "Two again" && second.legend == .Some(.Top)
+    // When the last of them fails, nothing of the others stays.
+    let before = e.lines()
+    let why = e.failure(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","title":"Lost"},{"op":"change_chart","sheet":"Budget","name":"Chart 1","range":"nothing here"}"#)
+    assert why.contains("Nothing was changed.") && e.lines() == before
+    e.check()?
+    assert chart_in(e.book, 0, "Chart 1").title == "Two again"
+}

@@ -256,13 +256,43 @@ fn Editor.put_rules(mut e: Editor, cut: Cut, pieces: [Piece]) fails { Error } {
         if cut.is_same_sheet() {
             for piece in pieces { put_rule(mut e.file.texts[to].frame, piece) }
         } else {
+            let ids = RuleIds.of(e.file.texts[to].frame)
+            let next = next_priority(mut e.file.texts[to].frame)
             let own = e.import_rules(from, to, pieces) catch { office_files.Error { message } => fail error(message) }
+            settle_formats(mut e.file.texts[to].frame, own, mut ids, next)
             for piece in own { put_rule(mut e.file.texts[to].frame, piece) }
         }
     }
     for sheet in [cut.source, cut.target] {
         let at = e.text(sheet)?
         if e.states[sheet].is_old { count_checks(mut e.file.texts[at].frame) }
+    }
+}
+
+/// Conditional formats from another sheet come after those that are there, and halves of data bars find each other by a number that no
+/// other bar has.
+fn settle_formats(mut x: office_files.Xml, pieces: [Piece], mut ids: RuleIds, next: u64) {
+    let order: Vec<(i64, u64, office_files.NodeId)> = []
+    let renamed: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for piece in pieces {
+        if piece.kind != .Format && piece.kind != .Extended { continue }
+        for rule in x.elements(piece.item) {
+            if x.local(rule) != "cfRule" { continue }
+            if x.whole(rule, "priority") is .Some(priority) { order.push((std.num.min(priority, LAST_PRIORITY).to_i64(), order.len(), rule)) }
+            if x.attr(rule, "id") is .Some(id) {
+                if ids.used.contains(id) { renamed.insert(id.clone(), free_id(id, mut ids.used, mut ids.next)) }
+            }
+        }
+    }
+    // Without others they keep their numbers.
+    if next > 1 {
+        order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for i in 0..order.len() { x.set_attr(order[i].2, "priority", "${next + i}") }
+    }
+    if renamed.len() == 0 { return }
+    for piece in pieces {
+        for link in formulas_in(x, piece.item, ["id"]) { if renamed.get_cloned(x.text(link)) is .Some(id) { x.set_text(link, id) } }
+        for rule in x.elements(piece.item) { if renamed.get_cloned(x.attr(rule, "id") ?? "") is .Some(id) { x.set_attr(rule, "id", id) } }
     }
 }
 

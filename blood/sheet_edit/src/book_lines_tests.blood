@@ -288,6 +288,7 @@ fn book_lines(book: sheet_model.Workbook) -> Vec<str> {
     for p in book.properties.custom { out.push("property ${p.name} ${say_value(p.value)}") }
     for n in book.names { out.push("name ${n.name} ${say_number_or(n.sheet)} ${n.formula} ${n.hidden} ${n.comment}") }
     for sheet in book.sheets { push_sheet(sheet, mut out) }
-    for note in book.notes { out.push("note $note") }
+    // This is about the file as it was opened. The texts are there, and empty, once other ones came behind them.
+    for note in book.notes { if !note.starts_with("The file is damaged: the text") { out.push("note $note") } }
     out
 }

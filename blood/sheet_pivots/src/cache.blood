@@ -127,7 +127,7 @@ pub fn source_area(book: sheet_model.Workbook, source: sheet_model.PivotSource) 
             let index = book.sheet_index(sheet) ?? fail error("The data of the pivot table was on the sheet \"$sheet\", which is gone. Choose other cells for it.")
             SourceArea { sheet: index, area }
         }
-        .Name(name) => named_area(book, name) ?? fail error("The data of the pivot table was in \"$name\", which is gone. Choose other cells for it.")
+        .Name(name) => named_area(book, name)? ?? fail error("The data of the pivot table was in \"$name\", which is gone. Choose other cells for it.")
         _ => fail error(source.why_unread() ?? "Its data is in several ranges.")
     }
     // Whole columns end where the data does.
@@ -142,11 +142,12 @@ pub fn source_area(book: sheet_model.Workbook, source: sheet_model.PivotSource) 
     own
 }
 
-fn named_area(book: sheet_model.Workbook, name: str) -> Option<SourceArea> {
+fn named_area(book: sheet_model.Workbook, name: str) -> Option<SourceArea> fails { Error } {
     let wanted = std.text.lower(name)
     for i in 0..book.sheets.len() {
         for table in book.sheets[i].tables {
             if std.text.lower(table.name) != wanted { continue }
+            if table.header_rows == 0 { fail error("Table \"${table.name}\" shows no header row, so its columns have no names here. Show it first.") }
             let area = table.area
             if table.data_area() is .Some(data) { area = sheet_model.Area { top: area.top, left: data.left, bottom: data.bottom, right: data.right } }
             return .Some(SourceArea { sheet: i.to_u32(), area })

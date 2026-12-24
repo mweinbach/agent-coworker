@@ -12,7 +12,7 @@ fn check_whole_workbooks() needs { std.tasks.Tasks, drawing_fonts.FontFiles } fa
     let progress = office_files.Progress.new()
     let clock = workbooks.Clock {}
     let bytes = std.bytes.of_str("a,b\n1,2\n")
-    workbooks.check_in_place(bytes, "a.csv")?
+    workbooks.check_in_place(bytes, "a.csv", workbooks.Permission {})?
     let _ = workbooks.part_bytes(bytes, "a")
     let _ = workbooks.to_text(bytes.clone(), "a.csv", clock, progress)?
     let _ = workbooks.convert_with_fonts(bytes.clone(), "a.csv", .Keep, progress, mut fonts)?
@@ -22,11 +22,14 @@ fn check_whole_workbooks() needs { std.tasks.Tasks, drawing_fonts.FontFiles } fa
     let _ = workbooks.answer(own.book, workbooks.Question {})?
     let _ = own.has_macros() || own.needs_new_name()
     let ops = sheet_edit.parse_ops(.Null) catch { sheet_edit.Error { .. } => return }
-    let _ = workbooks.edit_file(bytes.clone(), "a.csv", "a.xlsx", ops, .None, clock, progress, mut fonts)?.report.steps.len()
+    let _ = workbooks.edit_file(bytes.clone(), "a.csv", "a.xlsx", ops, .None, workbooks.Permission {}, clock, progress, mut fonts)?.report.steps.len()
     let file = workbooks.open_file(bytes.clone(), "a.csv", clock, progress, mut fonts)?
-    let _ = workbooks.edit_file_together(bytes.clone(), "a.csv", "a.xlsx", ops, .None, clock, progress, mut fonts)?
+    let _ = workbooks.edit_file_together(bytes.clone(), "a.csv", "a.xlsx", ops, .None, workbooks.Permission {}, clock, progress, mut fonts)?
     let ready = workbooks.open_file_together(bytes.clone(), "a.csv", clock, progress, mut fonts)?
     let _ = ready.save_together(progress)?
+    file.permit(workbooks.Permission { restrictions: .Override })
+    file.check_in_place()?
+    let _ = workbooks.restrictions(file.book()).len()
     let start = file.version()
     let _ = file.edit(ops, clock, progress, mut fonts)?
     let _ = file.is_at(start) || file.restore(start, mut fonts) || file.needs_new_name()

@@ -37,11 +37,16 @@ fn is_old_kind(kind: sheet_model.FileKind) -> bool {
     }
 }
 
-/// Refuses to write over a file of an older format, or one with the name of one.
-pub fn check_in_place(bytes: [u8], file_name: str) fails { Error } {
-    if sheet_older.has_old_name(file_name) || is_old(bytes, file_name) {
-        fail error("This file has an older format and stays as it is. Pass 'output' with a name that ends in .xlsx, or in .xlsm to keep its macros.")
-    }
+const STAYS_OLD: str = "This file has an older format and stays as it is. Pass 'output' with a name that ends in .xlsx, or in .xlsm to keep its macros."
+
+/// Refuses to write over a file of an older format, or one with the name of one, or one whose author set a password for changing it.
+pub fn check_in_place(bytes: [u8], file_name: str, permission: Permission) fails { Error } {
+    if sheet_older.has_old_name(file_name) || is_old(bytes, file_name) { fail error(STAYS_OLD) }
+    if !office_files.is_zip(bytes) { return }
+    // A file that can't be opened is refused by what changes it.
+    let package = office_files.Package.open(bytes.to_vec(), .Sheet) catch { office_files.Error { .. } => return }
+    let locks = sheet_files.read_locks(package) catch { sheet_files.Error { .. } => return }
+    check_write_lock(locks.file, permission)?
 }
 
 /// The picture or other part of a file that a drawing names. An open workbook has [[OpenBook.part]].

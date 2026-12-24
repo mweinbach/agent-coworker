@@ -220,7 +220,17 @@ fn Book.resize_table(mut b: Book, ask: vba.Request -> vba.Reply, t: TableAt, are
     new.text("range", b.name(t.id, area)?)
     let op = new.done()
     if !b.can_resize_here(t, area) {
+        // The row of totals goes with the last row, and ranges that a macro has go with its cells.
+        let slide: Option<sheet_edit.Slide> = .None
+        if t.totals_rows > 0 && area.bottom > t.area.bottom {
+            b.guard(op)?
+            b.catch_up(ask)?
+            let own = sheet_edit.TableSize { name: b.editor.book.sheets[t.index].tables[t.at].name.clone(), range: b.name(t.id, area)? }
+            slide = b.editor.slide_of_size(own) catch { sheet_edit.Error { message } => fail vba.Fault.application(message) }
+        }
         b.apply(ask, move op)?
+        if slide is .Some(moved_cells) { b.let_follow(t.id, moved_cells) }
+        if t.totals_rows > 0 && area.bottom < t.area.bottom { b.lift_ranges(t.id, row_of(t.area, t.area.bottom), area.bottom) }
         return
     }
     b.guard(op)?
@@ -236,6 +246,16 @@ fn Book.resize_table(mut b: Book, ask: vba.Request -> vba.Reply, t: TableAt, are
     // Formulas can name the table instead of its cells.
     b.touch(t.index, t.area.union(area))
     if grown is .Some(own) { b.grow_here(t.index, own)? }
+}
+
+/// Lets the ranges that a macro has in one row go with its cells to a row above.
+fn Book.lift_ranges(mut b: Book, id: u32, row: sheet_model.Area, to: u32) {
+    for own in b.ranges.known(id) {
+        if own.areas.is_empty() || !own.areas.all({ area => row.contains(area.top, area.left) && row.contains(area.bottom, area.right) }) { continue }
+        let new: Vec<sheet_model.Area> = []
+        for area in own.areas { new.push(sheet_model.Area.new(to, area.left, to, area.right)) }
+        b.ranges.set_areas(own.slot.to_u64(), new)
+    }
 }
 
 /// Lets formulas, names and rules in the draft grow that cover a whole column of a table which got more rows, as the file does.

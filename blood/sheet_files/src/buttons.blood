@@ -9,19 +9,17 @@ const MAX_BUTTON_NAME: u64 = 512
 pub fn read_buttons(x: office_files.Xml, root: office_files.NodeId, mut sheet: sheet_model.Sheet) {
     for entry in x.elements(root) {
         let .Some(anchor) = anchor_in(x, entry) else { continue }
-        let found: Option<str> = .None
+        let .Some(name) = macro_in(x, anchor) else { continue }
         let text = ""
         let at: Option<office_files.NodeId> = .Some(anchor)
         while at is .Some(e) {
             at = x.next_inside(anchor, e)
             if !x.is_element(e) { continue }
-            if found.is_none() && x.attr(e, "macro") is .Some(name) && !name.trim().is_empty() { found = .Some(name) }
             // More than this isn't kept, and white space at the start doesn't count.
             if text.len() > 8 * MAX_BUTTON_NAME && !text.trim().is_empty() { continue }
             if x.local(e) == "p" && !text.is_empty() { text.push("\n") }
             if x.local(e) == "t" { text.push(x.text(e)) }
         }
-        let .Some(name) = found else { continue }
         let .Some(clean) = clean_macro_name(name) else { continue }
         if sheet.buttons.len() >= MAX_BUTTONS { return }
         sheet.buttons.push(sheet_model.MacroButton {
@@ -31,6 +29,18 @@ pub fn read_buttons(x: office_files.Xml, root: office_files.NodeId, mut sheet: s
             is_drawing: sheet_parts.is_shown(x, anchor)
         })
     }
+}
+
+/// The first macro that something in a drawing names. Most drawings have none, so their texts are not read.
+fn macro_in(x: office_files.Xml, anchor: office_files.NodeId) -> Option<str> {
+    let at: Option<office_files.NodeId> = .Some(anchor)
+    while at is .Some(e) {
+        at = x.next_inside(anchor, e)
+        // A tag with a macro has at least 12 characters: most are shorter.
+        if !x.is_element(e) || x.raw(e).len() < 12 || !x.raw(e).contains("macro") { continue }
+        if x.attr(e, "macro") is .Some(name) && !name.trim().is_empty() { return .Some(name) }
+    }
+    .None
 }
 
 /// The place of a drawing: the entry itself, or the one inside of a choice for newer programs.

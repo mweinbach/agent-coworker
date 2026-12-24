@@ -41,6 +41,10 @@
 ///   edit elsewhere can put a text into a cell that was empty.
 /// - A shared text that a cell had and that no cell has any more is empty in the saved file, see [[XlsxFile.loosen_string]]. In
 ///   Rust a deleted text can still be read by whoever takes the file apart.
+/// - Cells whose text is missing in a damaged file have an empty text, and a note of the workbook says how many. In Rust they are just
+///   empty. An element of the list of texts with a damaged name is refused: Rust gives all cells behind it the text of another one.
+/// - Conditional formats are read with all that newer programs write beside or instead of the old rule: the axis, border, direction
+///   and negative colors of data bars, own icons, and rules on other sheets. Rust knows only the old half.
 /// - How circles are calculated is read, see [[sheet_model.Workbook.iteration]].
 namespace sheet_files
 

@@ -119,10 +119,10 @@ test "a diagram shows the drawing that is stored with it" {
         let part = "ppt/slides/slide1.xml"
         let data = "<dgm:dataModel xmlns:dgm=\"d\"><dgm:extLst><a:ext xmlns:a=\"a\"><dsp:dataModelExt xmlns:dsp=\"s\" relId=\"rId3\"/></a:ext></dgm:extLst></dgm:dataModel>"
         part_with(mut deck.package, "ppt/diagrams/data1.xml", "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml", data)?
-        assert deck.package.relate(part, "diagramData", .Part("ppt/diagrams/data1.xml"))? == "rId2"
+        deck.package.put_relation(part, "rId2", "diagramData", .Part("ppt/diagrams/data1.xml"))?
         if has_drawing {
             part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/vnd.ms-office.drawingml.diagramDrawing+xml", "<dsp:drawing xmlns:dsp=\"s\"><dsp:spTree/></dsp:drawing>")?
-            assert deck.package.relate(part, "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", .Part("ppt/diagrams/drawing1.xml"))? == "rId3"
+            deck.package.put_relation(part, "rId3", "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", .Part("ppt/diagrams/drawing1.xml"))?
         }
         let chain = deck.chain(part)?
         let r = Reading.of(deck, chain)

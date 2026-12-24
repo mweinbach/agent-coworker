@@ -173,6 +173,7 @@ fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails {
     let x: view office_files.Xml = f.package.trees[f.workbook]
     let list = x.child(x.root(), "sheets") ?? fail error("The workbook has no sheets.")
     let sheets: Vec<SheetFile> = []
+    let lost: Vec<(str, str)> = []
     for e in x.all(list, "sheet") {
         if sheets.len() == MAX_SHEETS { break }
         let id = x.rel_id(e, "id")
@@ -185,6 +186,7 @@ fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails {
         }
         let part = match own { .Some(i) => "${links[i].path}", .None => "xl/worksheets/sheet${sheets.len() + 1}.xml" }
         let is_grid = match own { .Some(i) => links[i].is("worksheet"), .None => true }
+        if id is .Some(name) && own.is_none() && f.package.has(part) { lost.push((name.clone(), part.clone())) }
         sheets.push(SheetFile {
             name: x.attr(e, "name") ?? ""
             visibility: match (x.attr(e, "state") ?? "") { "hidden" => .Hidden, "veryHidden" => .VeryHidden, _ => .Visible }
@@ -194,6 +196,10 @@ fn XlsxFile.list_sheets(mut f: XlsxFile, links: [office_files.Relation]) fails {
     }
     if sheets.is_empty() { fail error("The workbook has no sheets.") }
     f.sheets = sheets
+    // Other programs don't look for a sheet whose relation is missing, so the saved file gets it back.
+    for (id, part) in lost {
+        f.package.put_relation(f.workbook_part, id, "worksheet", .Part(part.clone())) catch { office_files.Error { message } => fail error(message) }
+    }
 }
 
 /// The tree of the styles, to read it together with [[XlsxFile.styles]].

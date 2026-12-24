@@ -430,3 +430,17 @@ test "the first page has the number of the file, unless that is below zero" {
         assert book.sheets[0].page.first_page == wanted
     }
 }
+
+test "a sheet whose relation is lost gets it back, and a new part doesn't take its id" {
+    let bytes = packed_parts([
+        PartText { name: "xl/workbook.xml", text: BOOK }
+        PartText { name: "xl/_rels/workbook.xml.rels", text: "<Relationships xmlns=\"p\"/>" }
+        PartText { name: "xl/worksheets/sheet1.xml", text: "<worksheet><sheetData/></worksheet>" }
+    ])?
+    let f = open_file(bytes)?
+    f.add_string_part("xl/sharedStrings.xml")?
+    let links = f.package.relations("xl/workbook.xml")?
+    assert links.len() == 2
+    assert links[0].id == "rId1" && links[0].path == "xl/worksheets/sheet1.xml"
+    assert links[1].id == "rId2" && links[1].is("sharedStrings")
+}

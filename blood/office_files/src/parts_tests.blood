@@ -377,3 +377,16 @@ test "the size of a file is known before it is saved" {
     p.remove("c.bin")?
     assert p.size_at_most() < 2000
 }
+
+test "a new relation doesn't get the id of one that a damaged file has lost" {
+    let bytes = build_package([
+        ("word/document.xml", "<d><pic embed=\"rId1\"/><pic embed='rId3'/><pic embed=\"rId4\"/><t>rId5</t><u v=\"rId6x\"/></d>")
+        ("word/_rels/document.xml.rels", "<Relationships><Relationship Id=\"rId4\" Type=\"t/image\" Target=\"a.png\"/></Relationships>")
+    ])?
+    let doc = Package.open(bytes.clone(), .Word)?
+    let ids: Vec<str> = []
+    for i in 0..4u64 { ids.push(doc.add_relation("word/document.xml", "image", .Part("word/$i.png"))?) }
+    assert ids == ["rId2", "rId5", "rId6", "rId7"]
+    let deck = Package.open(bytes, .Slide)?
+    assert deck.add_relation("word/document.xml", "image", .Part("word/b.png"))? == "rId5"
+}

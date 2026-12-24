@@ -71,6 +71,8 @@ pub struct Package {
     /// The last snapshot that was made or restored.
     priv at: u64 = 0,
     priv next_state: u64 = 1,
+    /// By part, the ids that it names in the file as it was opened, and that had no relation there. See [[Package.keep_ids_free]].
+    priv lost_ids: std.BTreeMap<str, Vec<str>>,
 }
 
 pub const CONTENT_TYPES: str = "[Content_Types].xml"
@@ -90,6 +92,7 @@ fn Dialect.family(dialect: Dialect) -> Family {
 fn Package.bare(move archive: Archive, dialect: Dialect) -> Package {
     Package {
         trees: [], dialect, archive, parts: [], places: std.BTreeMap.new(), blobs: [], packed: [], notes: [], snapshots: [],
+        lost_ids: std.BTreeMap.new(),
     }
 }
 

@@ -132,12 +132,51 @@ pub fn Package.add_relation(mut p: Package, owner: str, kind: str, to: To) -> st
         if id.starts_with("rId") { last = std.num.max(last, std.num.parse_u64(id[3..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }) }
         used.insert(id)
     }
+    p.keep_ids_free(owner, mut used)
     let is_after = p.dialect == .Slide && last < 4294967295
     let n = if is_after { last + 1 } else { 1 }
     while used.contains("rId$n") { n += 1 }
     let id = "rId$n"
     p.write_relation(list, owner, id, kind, to)
     id
+}
+
+/// In a damaged file a part may name relations that its list has lost. A new relation must not get the id of one, or a
+/// picture that is missing would show the new picture. So such ids count as used.
+fn Package.keep_ids_free(mut p: Package, owner: str, mut used: std.BTreeSet<str>) {
+    if !p.lost_ids.contains(owner) {
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        for id in named_ids(p.first_text(relations_path(owner)) ?? "") { known.insert(id.clone()) }
+        let lost: Vec<str> = []
+        for id in named_ids(p.first_text(owner) ?? "") { if !known.contains(id) && known.insert(id.clone()) { lost.push(id.clone()) } }
+        p.lost_ids.insert(owner.clone(), lost)
+    }
+    let .Some(lost) = p.lost_ids.get_view(owner) else { return }
+    for i in 0..lost.len() { used.insert(lost[i].clone()) }
+}
+
+/// A part as it is in the file that was opened. None for new parts, and for one that can't be read, which names nothing.
+fn Package.first_text(p: Package, name: str) -> Option<str> {
+    let at = p.find(name) ?? return .None
+    if at >= p.archive.entries.len() { return .None }
+    let bytes = p.archive.unpack(at) catch { Error { .. } => return .None }
+    let text = decode_text(move bytes) catch { Error { .. } => return .None }
+    .Some(text)
+}
+
+/// Every `rId` with a number that is the whole value of an attribute. An id can be there more than once.
+fn named_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let start = text.find_from("rId", at) catch { std.NotFound { .. } => return out }
+        let end = start + 3
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        at = end
+        if start == 0 || end == start + 3 || end == text.len() { continue }
+        let quote = text.byte(start - 1)
+        if (quote == '"' || quote == '\'') && text.byte(end) == quote { out.push(text[start..end].clone()) }
+    }
 }
 
 /// Connects a part with a relation that has this id, in place of the one that had it. For XML that came from elsewhere and

@@ -1,0 +1,216 @@
+/// Makes content of another document fit in this one: styles, lists, and the parts it needs.
+namespace doc_edit
+
+/// An element whose own references are still to be changed.
+@derive(Copy, Eq)
+priv struct Pending { tree: u64, node: office_files.NodeId }
+
+/// What has been brought over so far: old and new ids.
+priv struct Brought {
+    styles: std.BTreeMap<str, Option<str>>,
+    /// New ids of styles that this document did not have.
+    new_styles: std.BTreeSet<str>,
+    lists: std.BTreeMap<str, Option<str>>,
+    definitions: std.BTreeMap<str, str>,
+    queue: Vec<Pending>,
+    /// Styles that list levels name.
+    level_styles: Vec<office_files.NodeId>,
+}
+
+/// The number after the highest one that elements with this tag have.
+priv fn next_number(x: office_files.Xml, tag: str, attr: str) -> i64 { std.num.max(top_number(x, tag, attr), 0) + 1 }
+
+/// Changes the styles and lists that new elements name to ones of this document. A style with the same name is the same style. Others are brought over with what they are based on.
+fn Editor.adopt(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>, from: doc_files.Docx) fails { Error } {
+    let b = Brought { styles: std.BTreeMap.new(), new_styles: std.BTreeSet.new(), lists: std.BTreeMap.new(), definitions: std.BTreeMap.new(), queue: [], level_styles: [] }
+    for node in nodes { b.queue.push(Pending { tree, node }) }
+    e.detach_ties(tree, nodes)
+    let is_new = false
+    while b.queue.try_pop() is .Some(next) {
+        for node in e.xml(next.tree).descendants(next.node) { e.adopt_node(next.tree, node, from, mut b)? }
+        if next.tree != tree { is_new = true }
+    }
+    if e.docx.related("numbering") is .Some(numbering) {
+        for node in b.level_styles {
+            let id = e.xml(numbering).attr(node, "val") ?? ""
+            let new = b.styles.get_cloned(id) ?? .None
+            if new is .Some(style) { if !b.new_styles.contains(style) { new = .None } }
+            point(mut e.docx.package.trees[numbering], node, new)
+        }
+    }
+    if is_new { e.docx.refresh_formats() }
+}
+
+/// Points one element at a style or list of this document, when it names one.
+priv fn Editor.adopt_node(mut e: Editor, tree: u64, node: office_files.NodeId, from: doc_files.Docx, mut b: Brought) fails { Error } {
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let tag = "${x.tag(node)}"
+    if !is_among(tag, ["pStyle", "next", "rStyle", "tblStyle", "basedOn", "link", "numId"]) { return }
+    let id = x.attr(node, "val") ?? ""
+    if tag == "numId" {
+        if id != "0" {
+            let new = e.adopt_list(id, from, mut b)?
+            point(mut e.docx.package.trees[tree], node, new)
+        }
+        return
+    }
+    let parent = x.parent(node)
+    let kind: doc_files.StyleKind = .Paragraph
+    if tag == "pStyle" {
+        if parent is .Some(level) {
+            if x.is(level, "lvl") {
+                b.level_styles.push(node)
+                return
+            }
+        }
+    } else if tag == "rStyle" { kind = .Character } else if tag == "tblStyle" { kind = .Table } else if tag != "next" {
+        let own = if parent is .Some(style) { x.attr(style, "type") ?? "" } else { "" }
+        if tag == "link" { kind = if own == "character" { .Paragraph } else { .Character } }
+        else if own == "character" { kind = .Character }
+        else if own == "table" { kind = .Table }
+        else if own == "numbering" { kind = .List }
+    }
+    // The style that follows is of use, but not worth a style of its own.
+    let new = e.adopt_style(id, kind, if tag == "next" { .IfHere } else { .Always }, from, mut b)?
+    point(mut e.docx.package.trees[tree], node, new)
+}
+
+/// Whether a style is brought over when the document has none like it.
+@derive(Copy, Eq)
+priv enum Bring { Always, IfHere }
+
+/// Sets what an element names, or removes it when that isn't there.
+priv fn point(mut x: office_files.Xml, node: office_files.NodeId, new: Option<str>) { if new is .Some(id) { x.set_attr(node, "w:val", id) } else { x.detach(node) } }
+
+/// Takes away what only means something in the document the elements are from, and gives bookmarks numbers that are free here.
+priv fn Editor.detach_ties(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) {
+    let marks: Vec<office_files.NodeId> = []
+    for top in nodes {
+        for node in e.xml(tree).descendants(top) {
+            let tag = "${e.xml(tree).tag(node)}"
+            if tag == "sectPr" || tag == "dataBinding" { e.docx.package.trees[tree].detach(node) }
+            else if tag == "bookmarkStart" || tag == "bookmarkEnd" { marks.push(node) }
+        }
+    }
+    if marks.is_empty() { return }
+    let last: i64 = 0
+    for other in e.docx.trees() {
+        let x: view office_files.Xml = e.docx.package.trees[other]
+        for node in x.find_all(x.root(), "bookmarkStart") { if list_number(x, node, "id") is .Some(n) { last = std.num.max(last, std.num.min(n, 1_073_741_824)) } }
+    }
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for node in marks {
+        let old = e.xml(tree).attr(node, "id") ?? ""
+        if !ids.contains(old) {
+            last += 1
+            ids.insert(old.clone(), "$last")
+        }
+        e.docx.package.trees[tree].set_attr(node, "w:id", ids.get_cloned(old) ?? "")
+    }
+}
+
+/// The style of this document for one of another document.
+priv fn Editor.adopt_style(mut e: Editor, id: str, kind: doc_files.StyleKind, bring: Bring, from: doc_files.Docx, mut b: Brought) -> Option<str> fails { Error } {
+    if b.styles.get_cloned(id) is .Some(known) { return known }
+    let .Some(style) = from.formats.styles.get(id) else { return .None }
+    if same_style(e.docx.formats.styles, style.name, style.kind) is .Some(here) {
+        b.styles.insert("$id", .Some(here.clone()))
+        return .Some(here)
+    }
+    if bring == .IfHere || style.kind != kind { return .None }
+    let .Some(theirs) = from.related("styles") else { return .None }
+    let source: view office_files.Xml = from.package.trees[theirs]
+    let found: Option<office_files.NodeId> = .None
+    for node in source.all(source.root(), "style") { if found is .None && source.attr_is(node, "styleId", id) { found = .Some(node) } }
+    let .Some(node) = found else { return .None }
+    let new = "$id"
+    let n: u64 = 2
+    while e.docx.formats.styles.has(new) || b.new_styles.contains(new) {
+        new = "$id$n"
+        n += 1
+    }
+    let tree = e.styles_part()?
+    let copy = copy_from(mut e.docx.package.trees[tree], source, node)?
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].set_attr(copy, "w:styleId", new)
+    e.docx.package.trees[tree].remove_attr(copy, "default")
+    e.docx.package.trees[tree].append(root, copy)
+    b.styles.insert("$id", .Some(new.clone()))
+    b.new_styles.insert(new.clone())
+    b.queue.push(Pending { tree, node: copy })
+    .Some(new)
+}
+
+/// The id of the style with this name.
+priv fn same_style(styles: doc_files.Styles, name: str, kind: doc_files.StyleKind) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    for s in styles.list { if s.kind == kind && std.text.ascii_lower_str(s.name) == wanted { return .Some("${s.id}") } }
+    if styles.find(name, kind) is .Some(s) { .Some("${s.id}") } else { .None }
+}
+
+/// The element with this value, among those with a tag in the root.
+priv fn entry_with(x: office_files.Xml, tag: str, attr: str, value: str) -> Option<office_files.NodeId> {
+    for node in x.all(x.root(), tag) { if x.attr_is(node, attr, value) { return .Some(node) } }
+    .None
+}
+
+/// The list of this document that a list of another one becomes.
+priv fn Editor.adopt_list(mut e: Editor, id: str, from: doc_files.Docx, mut b: Brought) -> Option<str> fails { Error } {
+    if b.lists.get_cloned(id) is .Some(known) { return known }
+    b.lists.insert("$id", .None)
+    let .Some(theirs) = from.related("numbering") else { return .None }
+    let source: view office_files.Xml = from.package.trees[theirs]
+    let .Some(list) = entry_with(source, "num", "numId", id) else { return .None }
+    let definition = source.val(list, "abstractNumId") ?? ""
+    let .Some(node) = entry_with(source, "abstractNum", "abstractNumId", definition) else { return .None }
+    // A list style keeps its levels in a definition of its own.
+    if source.val(node, "numStyleLink") is .Some(style) {
+        for real in source.all(source.root(), "abstractNum") {
+            if source.val(real, "styleLink") == .Some("$style") {
+                node = real
+                break
+            }
+        }
+    }
+    let tree = e.numbering_part()?
+    let own = b.definitions.get_cloned(definition) ?? ""
+    if own.is_empty() {
+        own = "${next_number(e.xml(tree), "abstractNum", "abstractNumId")}"
+        let copy = copy_from(mut e.docx.package.trees[tree], source, node)?
+        put_definition_copy(mut e.docx.package.trees[tree], copy, own)
+        b.queue.push(Pending { tree, node: copy })
+        b.definitions.insert(definition.clone(), own.clone())
+    }
+    let new = "${next_number(e.xml(tree), "num", "numId")}"
+    let copy = copy_from(mut e.docx.package.trees[tree], source, list)?
+    put_list_copy(mut e.docx.package.trees[tree], copy, new, own)
+    b.queue.push(Pending { tree, node: copy })
+    b.lists.insert("$id", .Some(new.clone()))
+    .Some(new)
+}
+
+priv fn put_definition_copy(mut x: office_files.Xml, copy: office_files.NodeId, id: str) {
+    x.set_attr(copy, "w:abstractNumId", id)
+    x.remove_all(copy, ["nsid", "tmpl", "styleLink", "numStyleLink"])
+    for level in x.all(copy, "lvl") { x.remove_all(level, ["lvlPicBulletId"]) }
+    put_definition(mut x, copy)
+}
+
+priv fn put_list_copy(mut x: office_files.Xml, copy: office_files.NodeId, id: str, definition: str) {
+    x.set_attr(copy, "w:numId", id)
+    if x.child(copy, "abstractNumId") is .Some(link) { x.set_attr(link, "w:val", definition) }
+    put_list(mut x, copy)
+}
+
+/// Copies a part of another document that a drawing or object needs. Gives its name here.
+fn Editor.bring_part(mut e: Editor, from: doc_files.Docx, kind: str, name: str) -> str fails { Error } {
+    if !is_among(kind, ["image", "chart", "oleObject", "package", "diagramData", "diagramLayout", "diagramQuickStyle", "diagramColors"]) {
+        fail error("What you copied has an object that can only be pasted in its own document.")
+    }
+    if kind == "image" {
+        let bytes = from.package.read(name) catch { office_files.Error { message } => fail Error { message } }
+        let added: Result<str, office_files.Error> = try e.docx.package.add_image("word/media/", bytes)
+        if added is .Ok(part) { return part }
+    }
+    e.docx.package.import_part(from.package, name) catch { office_files.Error { message } => fail Error { message } }
+}

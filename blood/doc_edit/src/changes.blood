@@ -1,0 +1,378 @@
+/// Tracked changes: what is in a document, and accepting and rejecting them.
+namespace doc_edit
+
+/// A tracked change.
+@derive(Eq, Show)
+pub struct Tracked {
+    pub id: str,
+    /// insertion, deletion, moved from here, moved here, paragraph insertion, paragraph deletion, row insertion, row deletion,
+    /// cell insertion, cell deletion, or formatting.
+    pub kind: str,
+    pub author: str,
+    pub date: str,
+    /// The paragraph that it is in.
+    pub block: Option<str>,
+    pub text: str,
+    /// Directly after the change before it and by the same author, like the two halves of a replacement.
+    pub is_joined: bool,
+}
+
+/// Every tracked change in the body, headers, footers and notes.
+pub fn changes(d: doc_files.Docx) -> Vec<Tracked> {
+    let out: Vec<Tracked> = []
+    for tree in d.trees() {
+        let x: view office_files.Xml = d.package.trees[tree]
+        let before: Option<office_files.NodeId> = .None
+        let at = x.next_inside(x.root(), x.root())
+        while at is .Some(node) {
+            at = x.next_inside(x.root(), node)
+            let .Some(kind) = doc_files.change_kind(x, node) else { continue }
+            let is_text = kind is .Insertion || kind is .Deletion
+            let is_joined = false
+            if is_text { if before is .Some(b) { is_joined = neighbor(x, node) == .Some(b) && x.attr(b, "author") == x.attr(node, "author") } }
+            before = .Some(node)
+            let row: Option<office_files.NodeId> = if x.parent(node) is .Some(p) { nearest(x, p, "tr") } else { .None }
+            let para = nearest(x, node, "p")
+            if para is .None { if row is .Some(r) { para = first_paragraph(x, r) } }
+            let text = ""
+            if is_text { text = changed_text(x, node) } else if (kind is .RowInsertion || kind is .RowDeletion) { if row is .Some(r) { text = row_text(x, r) } }
+            let block: Option<str> = .None
+            if para is .Some(p) { block = .Some(d.id_of(tree, p)) }
+            let name = kind.name()
+            if x.is(node, "moveFrom") && kind is .Deletion { name = "moved from here" }
+            if x.is(node, "moveTo") && kind is .Insertion { name = "moved here" }
+            out.push(Tracked { id: x.attr(node, "id") ?? "", kind: name, author: x.attr(node, "author") ?? "", date: x.attr(node, "date") ?? "", block, text, is_joined })
+        }
+    }
+    out
+}
+
+priv fn first_paragraph(x: office_files.Xml, top: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at: Option<office_files.NodeId> = .Some(top)
+    while at is .Some(node) {
+        if x.is(node, "p") { return .Some(node) }
+        at = x.next_inside(top, node)
+    }
+    .None
+}
+
+priv fn changed_text(x: office_files.Xml, top: office_files.NodeId) -> str {
+    let out = ""
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        let tag = x.tag(node)
+        if tag == "t" || tag == "delText" { out.push(x.text(node)) } else if tag == "tab" { out.push("\t") }
+        at = x.next_inside(top, node)
+    }
+    out
+}
+
+priv fn row_text(x: office_files.Xml, top: office_files.NodeId) -> str {
+    let out = ""
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        if x.is(node, "t") || x.is(node, "delText") {
+            out.push(x.text(node))
+            out.push(" ")
+        }
+        at = x.next_inside(top, node)
+    }
+    out
+}
+
+/// The element before a change in its paragraph, past marks that show nothing.
+priv fn neighbor(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    if !x.is(x.parent(node)?, "p") { return .None }
+    let at = x.previous(node)
+    while at is .Some(other) {
+        if !is_among(x.tag(other), ["", "proofErr", "bookmarkStart", "bookmarkEnd"]) { return at }
+        at = x.previous(other)
+    }
+    .None
+}
+
+/// A tracked move: its changes in both places, and the marks around them.
+priv struct Move { changes: Vec<office_files.NodeId>, marks: Vec<office_files.NodeId> }
+
+/// A place that text moved from or to whose end hasn't come yet.
+priv struct OpenPlace { name: str, is_open: bool }
+
+/// The places of one kind, `moveFrom` or `moveTo`, by the ids of their marks.
+priv struct Places { list: Vec<OpenPlace>, by_id: std.BTreeMap<str, u64> }
+
+priv fn Places.new() -> Places { Places { list: [], by_id: std.BTreeMap.new() } }
+
+/// The name of the last place that is still open.
+priv fn Places.name(mut p: Places) -> Option<str> {
+    while !p.list.is_empty() {
+        let last = p.list.len() - 1
+        if p.list[last].is_open { return .Some(p.list[last].name.clone()) }
+        let _ = p.list.pop() catch { NotFound { .. } => OpenPlace { name: "", is_open: false } }
+    }
+    .None
+}
+
+/// Ends a place, and gives its name.
+priv fn Places.close(mut p: Places, id: str) -> Option<str> {
+    let at = p.by_id.remove(id)?
+    if at >= p.list.len() { return .None }
+    p.list[at].is_open = false
+    .Some(p.list[at].name.clone())
+}
+
+/// The ends of paragraphs that moved. An end comes after the text of its paragraph, but the file has it before that, so its name is known only when the paragraph is over.
+priv struct OpenEnd { para: office_files.NodeId, from: Option<str>, to: Option<str>, ends: Vec<office_files.NodeId> }
+
+priv struct Moves { found: std.BTreeMap<str, Move>, open: Vec<OpenEnd> }
+
+priv fn Moves.add(mut m: Moves, name: Option<str>, node: office_files.NodeId, is_mark: bool) {
+    let .Some(key) = name else { return }
+    let known = m.found.remove(key) ?? Move { changes: [], marks: [] }
+    if is_mark { known.marks.push(node) } else { known.changes.push(node) }
+    m.found.insert(key.clone(), known)
+}
+
+priv fn Moves.leave_paragraph(mut m: Moves, x: office_files.Xml) {
+    let end = m.open.pop() catch { NotFound { .. } => return }
+    for node in end.ends {
+        if x.is(node, "moveFrom") { m.add(end.from, node, false) } else { m.add(end.to, node, false) }
+    }
+}
+
+/// The tracked moves in a part. The marks around the two places have the same name.
+priv fn moves_in(x: office_files.Xml) -> Vec<Move> {
+    let m = Moves { found: std.BTreeMap.new(), open: [] }
+    let from = Places.new()
+    let to = Places.new()
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        at = x.next_inside(x.root(), node)
+        while !m.open.is_empty() {
+            if x.is_inside(m.open[m.open.len() - 1].para, node) { break }
+            m.leave_paragraph(x)
+        }
+        let tag = x.tag(node)
+        if !tag.starts_with("move") { continue }
+        let is_from = tag.starts_with("moveFrom")
+        if tag == "moveFrom" || tag == "moveTo" {
+            let name = if is_from { from.name() } else { to.name() }
+            let para: Option<office_files.NodeId> = .None
+            if x.parent(node) is .Some(p) { if x.is(p, "rPr") { para = nearest(x, p, "p") } }
+            if para is .Some(p) {
+                if m.open.is_empty() || m.open[m.open.len() - 1].para != p { m.open.push(OpenEnd { para: p, from: from.name(), to: to.name(), ends: [] }) }
+                let last = m.open.len() - 1
+                m.open[last].ends.push(node)
+            } else { m.add(name, node, false) }
+            continue
+        }
+        let id = x.attr(node, "id") ?? ""
+        if tag == "moveFromRangeStart" || tag == "moveToRangeStart" {
+            let name = x.attr(node, "name") ?? ""
+            m.add(.Some(name.clone()), node, true)
+            for i in 0..m.open.len() { if is_from { m.open[i].from = .Some(name.clone()) } else { m.open[i].to = .Some(name.clone()) } }
+            if is_from { from.open(id, name) } else { to.open(id, name) }
+        } else if tag == "moveFromRangeEnd" || tag == "moveToRangeEnd" {
+            m.add(if is_from { from.close(id) } else { to.close(id) }, node, true)
+        }
+    }
+    while !m.open.is_empty() { m.leave_paragraph(x) }
+    let out: Vec<Move> = []
+    while m.found.pop_first() is .Some(entry) {
+        let (_, found) = entry
+        out.push(found)
+    }
+    out
+}
+
+priv fn Places.open(mut p: Places, id: str, name: str) {
+    // Forgets the places that are over, so that the list is as long as there are open ones.
+    let _ = p.name()
+    p.by_id.insert(id.clone(), p.list.len())
+    p.list.push(OpenPlace { name: name.clone(), is_open: true })
+}
+
+/// What happens to tracked changes.
+@derive(Copy, Eq)
+enum Verdict { Accept, Reject }
+
+@derive(Copy)
+priv struct Wanted { node: office_files.NodeId, kind: doc_files.ChangeKind }
+
+/// Accepts or rejects tracked changes, and gives how many. Both places of a move go together.
+fn Editor.settle(mut e: Editor, verdict: Verdict, o: ChangesOp) -> u64 fails { Error } {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in o.changes { let _ = ids.insert(id.clone()) }
+    if !ids.is_empty() {
+        let known = std.BTreeSet.new()
+        for change in changes(e.docx) { let _ = known.insert(change.id.clone()) }
+        for id in o.changes { if !known.contains(id) { fail error("There is no tracked change $id. Read the document with changes to see them.") } }
+    }
+    let done: u64 = 0
+    for tree in e.docx.trees() {
+        let moves: Vec<Move> = []
+        let (texts, marks) = pick_changes(e.xml(tree), ids, o.author, mut moves)
+        if texts.is_empty() && marks.is_empty() { continue }
+        let around: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+        for change in texts {
+            done += 1
+            if !e.xml(tree).is_attached(change.node) { continue }
+            note_wrappers(e.xml(tree), change.node, mut around)
+            e.settle_one(tree, change, verdict)?
+        }
+        // The ends of paragraphs last, as joining paragraphs moves what is in them.
+        for i in 0..marks.len() {
+            let mark = marks[marks.len() - 1 - i]
+            done += 1
+            let .Some(node) = nearest(e.xml(tree), mark.node, "p") else { continue }
+            remove_property(mut e.docx.package.trees[tree], mark.node)
+            let goes = (mark.kind is .ParagraphDeletion) == (verdict == .Accept)
+            if goes && e.xml(tree).is_attached(node) { e.remove_mark(doc_files.At { tree, node }, verdict)? }
+        }
+        for m in moves {
+            for mark in m.marks {
+                note_wrappers(e.xml(tree), mark, mut around)
+                e.docx.package.trees[tree].detach(mark)
+            }
+        }
+        for node in around.to_vec_cloned() { if e.xml(tree).first_element(node) is .None { e.docx.package.trees[tree].detach(node) } }
+    }
+    if done == 0 { fail error("There are no matching tracked changes.") }
+    e.docx.refresh_formats()
+    done
+}
+
+/// Remembers the links and fields around a node, which go when nothing is left in them.
+priv fn note_wrappers(x: office_files.Xml, node: office_files.NodeId, mut out: std.BTreeSet<office_files.NodeId>) {
+    let at = x.parent(node)
+    while at is .Some(n) {
+        let tag = x.tag(n)
+        if tag == "p" { return }
+        if tag == "hyperlink" || tag == "fldSimple" { let _ = out.insert(n) }
+        at = x.parent(n)
+    }
+}
+
+/// The changes of a part that an operation is about: those of text and settings, and those of the ends of paragraphs. `moves` gets the moves that are settled.
+priv fn pick_changes(x: office_files.Xml, ids: std.BTreeSet<str>, author: Option<str>, mut moves: Vec<Move>) -> (Vec<Wanted>, Vec<Wanted>) {
+    let all: Vec<Wanted> = []
+    let has_moves = false
+    let picked: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        at = x.next_inside(x.root(), node)
+        if x.tag(node).starts_with("move") { has_moves = true }
+        let .Some(kind) = doc_files.change_kind(x, node) else { continue }
+        all.push(Wanted { node, kind })
+        let is_named = ids.is_empty() || ids.contains(x.attr(node, "id") ?? "")
+        let is_theirs = if author is .Some(name) { x.attr_is(node, "author", name) } else { true }
+        if is_named && is_theirs { let _ = picked.insert(node) }
+    }
+    if has_moves {
+        let everything = ids.is_empty() && author is .None
+        for m in moves_in(x) {
+            let is_ours = everything
+            for node in m.changes { if picked.contains(node) { is_ours = true } }
+            if !is_ours { continue }
+            for node in m.changes { let _ = picked.insert(node) }
+            moves.push(m.clone())
+        }
+    }
+    let texts: Vec<Wanted> = []
+    let marks: Vec<Wanted> = []
+    for change in all {
+        if !picked.contains(change.node) { continue }
+        if change.kind is .ParagraphInsertion || change.kind is .ParagraphDeletion { marks.push(change) } else { texts.push(change) }
+    }
+    (texts, marks)
+}
+
+priv fn Editor.settle_one(mut e: Editor, tree: u64, change: Wanted, verdict: Verdict) fails { Error } {
+    let node = change.node
+    let accepts = verdict == .Accept
+    match change.kind {
+        .Insertion | .Deletion => {
+            let is_added = change.kind is .Insertion
+            if is_added == accepts { keep_text(mut e.docx.package.trees[tree], node, is_added) } else { e.docx.package.trees[tree].detach(node) }
+        }
+        .RowInsertion | .RowDeletion => {
+            let row = nearest(e.xml(tree), node, "tr")
+            e.docx.package.trees[tree].detach(node)
+            if (change.kind is .RowInsertion) != accepts { if row is .Some(r) { e.take_row(tree, r)? } }
+        }
+        .CellInsertion | .CellDeletion => {
+            let cell = nearest(e.xml(tree), node, "tc")
+            e.docx.package.trees[tree].detach(node)
+            if (change.kind is .CellInsertion) == accepts { return }
+            let .Some(c) = cell else { return }
+            let row = nearest(e.xml(tree), c, "tr")
+            e.docx.package.trees[tree].detach(c)
+            if row is .Some(r) { if e.xml(tree).child(r, "tc") is .None && e.xml(tree).child(r, "sdt") is .None { e.take_row(tree, r)? } }
+        }
+        _ => settle_look(mut e.docx.package.trees[tree], node, verdict),
+    }
+}
+
+/// Makes the text in a change ordinary text.
+priv fn keep_text(mut x: office_files.Xml, node: office_files.NodeId, is_added: bool) {
+    if !is_added { for run in x.find_all(node, "r") { mark_run_text(mut x, run, .Shown) } }
+    x.unwrap(node)
+}
+
+/// Takes a row out, and its table when that has no other.
+priv fn Editor.take_row(mut e: Editor, tree: u64, row: office_files.NodeId) fails { Error } {
+    let table = nearest(e.xml(tree), row, "tbl")
+    e.pass_merges(tree, row)?
+    e.docx.package.trees[tree].detach(row)
+    let .Some(t) = table else { return }
+    if !rows_in_table(e.xml(tree), t) {
+        let parent = e.xml(tree).parent(t)
+        e.docx.package.trees[tree].detach(t)
+        if parent is .Some(home) { e.close(tree, home) }
+    }
+}
+
+priv fn rows_in_table(x: office_files.Xml, table: office_files.NodeId) -> bool {
+    let at = x.next_inside(table, table)
+    while at is .Some(node) {
+        if x.is(node, "tr") { return true }
+        at = if is_among(x.tag(node), ["sdt", "sdtContent", "customXml"]) { x.next_inside(table, node) } else { x.next_after(table, node) }
+    }
+    false
+}
+
+/// Settles a change of settings. Rejecting puts the old ones back, and keeps what the change doesn't describe.
+priv fn settle_look(mut x: office_files.Xml, node: office_files.NodeId, verdict: Verdict) {
+    let .Some(props) = x.parent(node) else { return }
+    x.detach(node)
+    if verdict == .Accept || x.is(props, "numPr") { return }
+    for child in x.elements(props) {
+        let stays = is_among(x.tag(child), ["sectPr", "ins", "del", "moveFrom", "moveTo", "headerReference", "footerReference"]) || (x.is(props, "pPr") && x.is(child, "rPr"))
+        if !stays { x.detach(child) }
+    }
+    let .Some(old) = x.first_element(node) else { return }
+    let first = x.first_element(props)
+    if first is .Some(f) { if is_among(x.tag(f), ["ins", "del", "moveFrom", "moveTo"]) { first = .None } }
+    for child in x.elements(old) { if first is .Some(f) { x.insert_before(f, child) } else { x.append(props, child) } }
+}
+
+/// Takes away the end of a paragraph, and a section break in it, so that it runs into the next paragraph.
+priv fn Editor.remove_mark(mut e: Editor, at: doc_files.At, verdict: Verdict) fails { Error } {
+    if is_bare(e.xml(at.tree), at.node) {
+        e.remove_bare(at)?
+        return
+    }
+    let has_text = !e.para(at).text.is_empty()
+    let is_old = has_original(e.xml(at.tree), at.node)
+    let keeps = has_text || (verdict == .Reject && is_old)
+    let .Some(next) = e.next_paragraph(at) else {
+        // A table or nothing after it leaves the paragraph as it is, unless all of it was part of the change.
+        if has_text || is_old { e.drop_section(at)? } else { e.remove_bare(at)? }
+        return
+    }
+    e.drop_section(at)?
+    let track = e.track
+    e.track = false
+    let result = try e.absorb(at, next, if keeps { .OfFirst } else { .OfNext })
+    e.track = track
+    result?
+}

@@ -1,0 +1,339 @@
+/// Finds, adds and changes styles and the definitions of lists.
+namespace doc_edit
+
+/// The spaces of names in a new part.
+const MAIN_NS: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+
+/// The start of the type of a part of a Word document.
+const WORD_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+
+/// A list to put paragraphs in.
+@derive(Copy, Eq)
+enum Numbers {
+    Bullets,
+    /// A list that starts at this number.
+    From(i64),
+}
+
+priv const BULLET_LIST: str = "CoworkBullets"
+priv const NUMBER_LIST: str = "CoworkNumbers"
+
+/// A larger number of a list isn't one that Word can have written, and none can come after the largest.
+priv const MAX_LIST: i64 = 2_000_000_000
+
+fn squashed(name: str) -> str {
+    let out = ""
+    for c in std.text.lower(name).chars() { if c != ' ' && c != '-' && c != '_' { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+/// The tree of the part of this kind, which is made when the document has none. `root` is the element it starts with.
+fn Editor.ensure_part(mut e: Editor, kind: str, content: str) -> u64 fails { Error } {
+    if e.docx.related(kind) is .Some(tree) { return tree }
+    let name = "word/$kind.xml"
+    if e.docx.package.has(name) { name = e.docx.package.free_name("word/$kind", "xml") }
+    e.docx.package.add_part(name, "$WORD_TYPE$kind+xml", "$XML_HEAD$content") catch { office_files.Error { message } => fail Error { message } }
+    e.relate(e.docx.main, kind, .Part(name.clone()))?
+    e.load(name)?
+}
+
+/// Opens a part as a tree.
+fn Editor.load(mut e: Editor, name: str) -> u64 fails { Error } { e.docx.load(name) catch { doc_files.Error { message } => fail Error { message } } }
+
+fn Editor.styles_part(mut e: Editor) -> u64 fails { Error } { e.ensure_part("styles", "<w:styles $MAIN_NS/>")? }
+
+fn Editor.numbering_part(mut e: Editor) -> u64 fails { Error } { e.ensure_part("numbering", "<w:numbering $MAIN_NS/>")? }
+
+/// The style as text that a new document would have by this name.
+priv fn Editor.known_style(e: Editor, name: str, kind: doc_files.StyleKind) -> Option<str> {
+    let word = match kind {
+        .Paragraph => "paragraph"
+        .Character => "character"
+        .Table => "table"
+        .List => return .None
+    }
+    let text = doc_files.Look.of_theme(e.docx.formats.theme).style(squashed(name))?
+    if text.contains("w:type=\"$word\"") { .Some(text) } else { .None }
+}
+
+/// The id of a style. A well-known style that the document lacks is added.
+fn Editor.style_id(mut e: Editor, name: str, kind: doc_files.StyleKind) -> str fails { Error } {
+    if e.docx.formats.styles.find(name, kind) is .Some(style) { return style.id.clone() }
+    let .Some(new) = e.known_style(name, kind) else {
+        let known: Vec<str> = []
+        for style in e.docx.formats.styles.list { if style.kind == kind { known.push(style.name.clone()) } }
+        known.sort()
+        known.truncate(60)
+        fail error("There is no style named \"$name\". Add it with define_style, or use one of: ${joined(known)}.")
+    }
+    let tree = e.styles_part()?
+    let node = fragment(mut e.docx.package.trees[tree], new)?
+    let id = e.xml(tree).attr(node, "styleId") ?? ""
+    // The id can belong to a style of another kind or name.
+    if e.docx.formats.styles.has(id) { id = "${id}Cowork" }
+    let normal = if e.docx.formats.styles.normal is .Some(n) { n.clone() } else { "" }
+    place_style(mut e.docx.package.trees[tree], node, id, normal)
+    e.docx.refresh_formats()
+    id
+}
+
+priv fn place_style(mut x: office_files.Xml, node: office_files.NodeId, id: str, normal: str) {
+    x.set_attr(node, "w:styleId", id)
+    for tag in ["basedOn", "next"] {
+        if x.child(node, tag) is .Some(link) { if normal.is_empty() { x.detach(link) } else { x.set_attr(link, "w:val", normal) } }
+    }
+    let root = x.root()
+    x.append(root, node)
+}
+
+/// Adds a style, or changes the one with this name.
+fn Editor.define_style(mut e: Editor, o: DefineStyleOp) fails { Error } {
+    let name = o.name.trim().clone()
+    if name.is_empty() || name.len() > 200 { fail error("A style needs a name of at most 200 characters.") }
+    let tree = e.styles_part()?
+    let id = ""
+    if e.docx.formats.styles.find(name, .Paragraph) is .Some(style) { id = style.id.clone() } else if e.known_style(name, .Paragraph) is .Some(_) { id = e.style_id(name, .Paragraph)? } else {
+        id = e.new_style(tree, name)?
+    }
+    if o.based_on is .Some(other) {
+        let base = e.style_id(other, .Paragraph)?
+        for i in e.docx.formats.styles.chain(base) {
+            if e.docx.formats.styles.list[i].id == id { fail error("\"$name\" cannot be based on a style that is based on it.") }
+        }
+        put_style_item(mut e.docx.package.trees[tree], id, "basedOn", base)?
+    }
+    if o.next is .Some(other) {
+        let next = e.style_id(other, .Paragraph)?
+        put_style_item(mut e.docx.package.trees[tree], id, "next", next)?
+    }
+    format_style(mut e.docx.package.trees[tree], id, o)?
+    e.docx.refresh_formats()
+}
+
+/// Adds an empty style with this name, and gives its id.
+priv fn Editor.new_style(mut e: Editor, tree: u64, name: str) -> str fails { Error } {
+    let stem = ""
+    for c in name.chars() { if c < 128 && std.text.is_alphanumeric(std.text.Char(c)) { stem.push(std.text.from_scalar(c)) } }
+    if stem.is_empty() { stem = "Style" }
+    let id = stem.clone()
+    let n: u64 = 0
+    while e.docx.formats.styles.has(id) {
+        n += 1
+        id = "$stem$n"
+    }
+    let base = if e.docx.formats.styles.normal is .Some(normal) { "<w:basedOn w:val=\"${office_files.escape_attribute(normal, .Word)}\"/>" } else { "" }
+    let shown = office_files.escape_attribute(name, .Word)
+    let node = fragment(mut e.docx.package.trees[tree], "<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"$id\"><w:name w:val=\"$shown\"/>$base<w:qFormat/></w:style>")?
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].append(root, node)
+    e.docx.refresh_formats()
+    id
+}
+
+priv fn put_style_item(mut x: office_files.Xml, id: str, tag: str, value: str) fails { Error } {
+    let node = style_node(x, id)?
+    put_item(mut x, node, "<w:$tag w:val=\"${office_files.escape_attribute(value, .Word)}\"/>", STYLE_ORDER)?
+}
+
+priv fn format_style(mut x: office_files.Xml, id: str, o: DefineStyleOp) fails { Error } {
+    let node = style_node(x, id)?
+    let no_paragraph = ParaFormat {}
+    if o.paragraph_format != no_paragraph {
+        let props = ensure_prop(mut x, node, "pPr", STYLE_ORDER)
+        format_para_props(mut x, props, o.paragraph_format)?
+    }
+    let no_text = TextFormat {}
+    if o.text_format != no_text {
+        let props = ensure_prop(mut x, node, "rPr", STYLE_ORDER)
+        format_run_props(mut x, props, o.text_format)?
+    }
+}
+
+priv fn style_node(x: office_files.Xml, id: str) -> office_files.NodeId fails { Error } {
+    for node in x.all(x.root(), "style") { if x.attr_is(node, "styleId", id) { return node } }
+    fail error("The style \"$id\" is missing.")
+}
+
+/// The number of a list to put paragraphs in. Bullets share one. Numbered lists each get their own, so that they count on
+/// their own.
+fn Editor.add_list(mut e: Editor, kind: Numbers) -> i64 fails { Error } {
+    let id = e.add_list_unread(kind)?
+    e.docx.refresh_formats()
+    id
+}
+
+/// [[Editor.add_list]] for several lists. The formats aren't read again.
+fn Editor.add_list_unread(mut e: Editor, kind: Numbers) -> i64 fails { Error } {
+    let tree = e.numbering_part()?
+    new_list(mut e.docx.package.trees[tree], kind)?
+}
+
+/// The largest number of the elements with this name.
+fn top_number(x: office_files.Xml, tag: str, attr: str) -> i64 {
+    let top: i64 = 0
+    for node in x.all(x.root(), tag) { if list_number(x, node, attr) is .Some(n) { if n > top && n < MAX_LIST { top = n } } }
+    top
+}
+
+fn list_number(x: office_files.Xml, node: office_files.NodeId, attr: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(x.attr(node, attr) ?? "")
+    n
+}
+
+priv fn new_list(mut x: office_files.Xml, kind: Numbers) -> i64 fails { Error } {
+    let name = if kind == .Bullets { BULLET_LIST } else { NUMBER_LIST }
+    let own: Option<i64> = .None
+    for node in x.all(x.root(), "abstractNum") {
+        if x.val(node, "name") == .Some("$name") {
+            own = list_number(x, node, "abstractNumId")
+            break
+        }
+    }
+    if kind == .Bullets {
+        if own is .Some(definition) {
+            for node in x.all(x.root(), "num") {
+                if x.val(node, "abstractNumId") == .Some("$definition") {
+                    if list_number(x, node, "numId") is .Some(id) { return id }
+                    break
+                }
+            }
+        }
+    }
+    let next = top_number(x, "num", "numId") + 1
+    if own is .None {
+        let id = top_number(x, "abstractNum", "abstractNumId") + 1
+        let node = fragment(mut x, definition_text(id, name, kind))?
+        put_definition(mut x, node)
+        own = .Some(id)
+    }
+    let start = if kind is .From(n) { "<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"${std.num.clamp(n, 0, 32_767)}\"/></w:lvlOverride>" } else { "" }
+    let node = fragment(mut x, "<w:num w:numId=\"$next\"><w:abstractNumId w:val=\"${own ?? 0}\"/>$start</w:num>")?
+    put_list(mut x, node)
+    next
+}
+
+/// Adds a numbered list with the number that each of its first levels starts at. The formats aren't read again.
+fn Editor.add_list_from(mut e: Editor, starts: Vec<i64>) -> i64 fails { Error } {
+    let id = e.add_list_unread(.From(starts.get_cloned(0) ?? 1))?
+    if starts.len() > 1 {
+        let tree = e.numbering_part()?
+        put_starts(mut e.docx.package.trees[tree], id, starts)?
+    }
+    id
+}
+
+priv fn put_starts(mut x: office_files.Xml, id: i64, starts: Vec<i64>) fails { Error } {
+    for node in x.all(x.root(), "num") {
+        if !x.attr_is(node, "numId", "$id") { continue }
+        for level in 1..starts.len() {
+            let start = fragment(mut x, "<w:lvlOverride w:ilvl=\"$level\"><w:startOverride w:val=\"${starts[level]}\"/></w:lvlOverride>")?
+            x.append(node, start)
+        }
+        return
+    }
+    fail error("The new list is missing.")
+}
+
+/// Adds the definition of a list. They come before the lists that use them.
+fn put_definition(mut x: office_files.Xml, node: office_files.NodeId) {
+    let at = x.first_element(x.root())
+    while at is .Some(other) {
+        if is_among(x.tag(other), ["num", "numIdMacAtCleanup"]) {
+            x.insert_before(other, node)
+            return
+        }
+        at = x.next_element(other)
+    }
+    let root = x.root()
+    x.append(root, node)
+}
+
+/// Adds a list after the others.
+fn put_list(mut x: office_files.Xml, node: office_files.NodeId) {
+    let at = x.last_child(x.root())
+    let definition: Option<office_files.NodeId> = .None
+    while at is .Some(other) {
+        if x.is(other, "num") {
+            x.insert_after(other, node)
+            return
+        }
+        if definition is .None && x.is(other, "abstractNum") { definition = at }
+        at = x.previous(other)
+    }
+    let root = x.root()
+    if definition is .Some(other) { x.insert_after(other, node) } else { x.append(root, node) }
+}
+
+/// Moves an item to another level of its list.
+fn Editor.set_level(mut e: Editor, at: doc_files.At, id: i64, level: u64) fails { Error } { put_level(mut e.docx.package.trees[at.tree], at.node, id, level)? }
+
+priv fn put_level(mut x: office_files.Xml, para: office_files.NodeId, id: i64, level: u64) fails { Error } {
+    let props = x.ensure_first(para, "pPr")
+    // The level of the list sets the indent.
+    x.remove_all(props, ["ind"])
+    let number = ensure_prop(mut x, props, "numPr", PARA_ORDER)
+    put_item(mut x, number, "<w:ilvl w:val=\"$level\"/>", ["ilvl", "numId"])?
+    put_item(mut x, number, "<w:numId w:val=\"$id\"/>", ["ilvl", "numId"])?
+}
+
+/// Puts a paragraph in a list, or takes it out of one.
+fn Editor.set_number(mut e: Editor, at: doc_files.At, list: Option<i64>, level: u64) fails { Error } {
+    // A document can do without this style.
+    let style: Option<str> = try e.style_id("List Paragraph", .Paragraph)
+    let wanted = style ?? ""
+    let current = e.para(at).props.style ?? ""
+    let normal = if e.docx.formats.styles.normal is .Some(n) { n.clone() } else { "" }
+    let in_style = false
+    for i in e.docx.formats.styles.chain(current) { in_style = in_style || e.docx.formats.styles.list[i].para.num_id is .Some(_) }
+    let new = if list is .Some(_) {
+        if (current.is_empty() || current == normal) && !wanted.is_empty() { wanted } else { current.clone() }
+    } else if !current.is_empty() && current == wanted { normal } else { current.clone() }
+    let x_style: Option<str> = if new == current { .None } else { .Some(new) }
+    put_number(mut e.docx.package.trees[at.tree], at.node, x_style)
+    let number = if list is .Some(id) { "<w:numPr><w:ilvl w:val=\"${std.num.min(level, 8)}\"/><w:numId w:val=\"$id\"/></w:numPr>" } else if in_style { "<w:numPr><w:numId w:val=\"0\"/></w:numPr>" } else { return }
+    let props = e.docx.package.trees[at.tree].ensure_first(at.node, "pPr")
+    put_item(mut e.docx.package.trees[at.tree], props, number, PARA_ORDER)?
+}
+
+/// Takes a paragraph out of its list, and gives it another style when one is given.
+priv fn put_number(mut x: office_files.Xml, para: office_files.NodeId, style: Option<str>) {
+    let props = x.ensure_first(para, "pPr")
+    x.remove_all(props, ["ind", "numPr"])
+    let .Some(id) = style else { return }
+    if id.is_empty() { x.remove_all(props, ["pStyle"]) } else {
+        let node = ensure_prop(mut x, props, "pStyle", PARA_ORDER)
+        x.set_attr(node, "w:val", id)
+    }
+}
+
+/// Turns on a setting such as `evenAndOddHeaders`.
+fn Editor.turn_on(mut e: Editor, setting: str) fails { Error } {
+    let tree = e.ensure_part("settings", "<w:settings $MAIN_NS/>")?
+    let root = e.xml(tree).root()
+    put_item(mut e.docx.package.trees[tree], root, "<w:$setting/>", SETTINGS_ORDER)?
+    e.docx.refresh_formats()
+}
+
+/// Sets the style of a paragraph.
+fn Editor.set_style(mut e: Editor, at: doc_files.At, name: str) fails { Error } {
+    let id = e.style_id(name, .Paragraph)?
+    put_para_style(mut e.docx.package.trees[at.tree], at.node, id)?
+}
+
+fn put_para_style(mut x: office_files.Xml, para: office_files.NodeId, id: str) fails { Error } {
+    let props = x.ensure_first(para, "pPr")
+    put_item(mut x, props, "<w:pStyle w:val=\"${office_files.escape_attribute(id, .Word)}\"/>", PARA_ORDER)?
+}
+
+priv fn definition_text(id: i64, name: str, kind: Numbers) -> str {
+    let levels = ""
+    for level in 0..9 {
+        let format = if kind == .Bullets { "bullet" } else { ["decimal", "lowerLetter", "lowerRoman"][level % 3] }
+        let text = if kind == .Bullets { ["\u{2022}", "\u{25e6}", "\u{25aa}"][level % 3] } else { "%${level + 1}." }
+        levels.push("<w:lvl w:ilvl=\"$level\"><w:start w:val=\"1\"/><w:numFmt w:val=\"$format\"/><w:lvlText w:val=\"$text\"/><w:lvlJc w:val=\"left\"/>")
+        levels.push("<w:pPr><w:ind w:left=\"${540 + 360 * level}\" w:hanging=\"360\"/></w:pPr></w:lvl>")
+    }
+    "<w:abstractNum w:abstractNumId=\"$id\"><w:multiLevelType w:val=\"hybridMultilevel\"/><w:name w:val=\"$name\"/>$levels</w:abstractNum>"
+}

@@ -1,0 +1,269 @@
+/// Changes, checked through what a reader of the saved file sees. These are the tests of the Rust version.
+namespace doc_edit
+
+fn body_xml(d: doc_files.Docx) -> str { d.package.trees[d.main].outer(d.body()) }
+
+/// Puts other XML in place of what is in the body.
+fn with_body(bytes: [u8], inner: str) -> Vec<u8> fails { Error, office_files.Error } {
+    let p = office_files.Package.open(bytes.to_vec(), .Word)?
+    let source = p.text("word/document.xml")?
+    let start = source.find("<w:body>") catch { NotFound { .. } => fail error("There is no body.") }
+    let end = source.find("<w:sectPr") catch { NotFound { .. } => source.len() }
+    p.set("word/document.xml", std.bytes.of_str("${source[..start + 8]}$inner${source[end..]}"))
+    p.save()?
+}
+
+fn first_para(d: doc_files.Docx) -> doc_files.Para fails { Error } {
+    for block in d.body_blocks() { if block.para() is .Some(p) { return p.to_owned() } }
+    fail error("There is no paragraph.")
+}
+
+fn bold_text(p: doc_files.Para) -> str {
+    let out = ""
+    for piece in p.pieces { if p.look_of(piece).bold == .Some(true) { out.push(p.text_of(piece)) } }
+    out
+}
+
+test "an edit leaves everything else as it was" {
+    let odd = r#"<w:p w:rsidR="00AA11BB"><w:pPr><w:spacing w:after = '0'/></w:pPr><w:r><w:t>Keep &#x201C;me&#x201D;</w:t></w:r><x:thing xmlns:x="urn:other" x:a="1"><x:b/></x:thing></w:p>"#
+    let bytes = with_body(sample("x")?, "$odd<w:p><w:r><w:t>Change me</w:t></w:r></w:p>")?
+    let id = ids_of(bytes)?[1].clone()
+    let edited = run_sample(bytes, "[{'op': 'set_text', 'block': '$id', 'text': 'Changed'}]", false)?
+    let xml = body_xml(edited.docx)
+    assert xml.contains(r#"<w:pPr><w:spacing w:after = '0'/></w:pPr><w:r><w:t>Keep &#x201C;me&#x201D;</w:t></w:r><x:thing xmlns:x="urn:other" x:a="1"><x:b/></x:thing>"#)
+    assert shown(edited.docx).contains("Changed")
+    // Ids given out before the edit still work after it.
+    assert ids_of(edited.bytes)?[1] == id
+}
+
+test "setting text keeps the formatting of words that stay" {
+    let bytes = sample("The **quick** fox [jumps](https://example.com/) over it.")?
+    let edited = run_sample(bytes, "[{'op': 'set_text', 'block': '${ids_of(bytes)?[0]}', 'text': 'The quick red fox jumps over them.'}]", false)?
+    let p = first_para(edited.docx)?
+    assert p.text == "The quick red fox jumps over them."
+    let link = ""
+    for piece in p.pieces { if p.link_of(piece) is .Some(_) { link.push(p.text_of(piece)) } }
+    assert bold_text(p) == "quick"
+    assert link == "jumps"
+}
+
+test "replacing text works across runs and counts" {
+    let bytes = sample("Acme **Cor**poration and acme corporation.\n\n| Acme Corporation | 2 |\n| x | y |")?
+    let edited = run_sample(bytes, "[{'op': 'replace_text', 'find': 'Acme Corporation', 'replace': 'Zenith', 'expect': 3}]", false)?
+    assert shown(edited.docx).split("Zenith").len() == 4
+    assert failure_of(bytes, "[{'op': 'replace_text', 'find': 'Acme Corporation', 'replace': 'Z', 'match_case': true, 'expect': 3}]").contains("found 2")
+    let swapped = run_sample(bytes, r"[{'op': 'replace_text', 'find': '(\\w+) and (\\w+)', 'replace': '$2 and $1', 'regex': true}]", false)?
+    assert shown(swapped.docx).contains("acme and Corporation")
+    assert failure_of(bytes, "[{'op': 'replace_text', 'find': 'absent', 'replace': ''}]").contains("not found")
+}
+
+test "blocks can be inserted, moved, replaced and deleted" {
+    let bytes = sample("One\n\nTwo\n\nThree\n\nFour")?
+    let b = ids_of(bytes)?
+    let edited = run_sample(bytes, "[{'op': 'move', 'block': '${b[0]}', 'to': '${b[1]}', 'after': '${b[3]}'},{'op': 'replace', 'block': '${b[2]}', 'blocks': [{'type': 'heading', 'level': 2, 'text': 'New'}, {'type': 'list', 'items': ['a', 'b']}]},".concat(
+        "{'op': 'insert', 'at': 'start', 'blocks': [{'type': 'paragraph', 'runs': [{'text': 'Zero', 'italic': true}]}]},{'op': 'delete', 'block': '${b[3]}'}]"), false)?
+    assert shown(edited.docx) == "Zero\n\n## New\n\n- a\n- b\n\nOne\n\nTwo\n"
+    assert edited.outcomes[1].blocks.len() == 3
+}
+
+test "a failed operation says which and why" {
+    let bytes = sample("One")?
+    let id = ids_of(bytes)?[0].clone()
+    let message = failure_of(bytes, "[{'op': 'set_text', 'block': '$id', 'text': 'Two'}, {'op': 'set_text', 'block': 'DEADBEEF', 'text': 'x'}]")
+    assert message.contains("operations[1]") && message.contains("DEADBEEF")
+    let unknown = failure_of(bytes, "[{'op': 'set_text', 'block': '$id', 'txt': 'x'}]")
+    assert unknown.contains("operations[0] (set_text)") && unknown.contains("txt")
+    let style = failure_of(bytes, "[{'op': 'format_paragraph', 'block': '$id', 'paragraph_format': {'style': 'Nope'}}]")
+    assert style.contains("Heading") || style.contains("Quote")
+}
+
+test "typing, splitting and joining" {
+    let bytes = sample("Hello **world**")?
+    let id = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'insert_text', 'block': '$id', 'offset': 11, 'text': '!'}, {'op': 'insert_text', 'block': '$id', 'offset': 0, 'text': 'Oh. '},".concat(
+        "{'op': 'split_block', 'block': '$id', 'offset': 11}, {'op': 'delete_text', 'block': '$id', 'start': 0, 'end': 4}]"), false)?
+    assert shown(edited.docx) == "Hello w\n\norld!\n"
+    let joined = run_sample(edited.bytes, "[{'op': 'join_blocks', 'block': '$id'}]", false)?
+    assert shown(joined.docx) == "Hello world!\n"
+    assert bold_text(first_para(joined.docx)?) == "world!"
+}
+
+test "Enter at the end of a heading starts body text" {
+    let bytes = sample("Intro\n\n## Head\n\nBody")?
+    let edited = run_sample(bytes, "[{'op': 'split_block', 'block': '${ids_of(bytes)?[1]}', 'offset': 4}]", false)?
+    let new = edited.outcomes[0].blocks[1].clone()
+    let typed = run_sample(edited.bytes, "[{'op': 'insert_text', 'block': '$new', 'offset': 0, 'text': 'After'}]", false)?
+    assert shown(typed.docx) == "Intro\n\n## Head\n\nAfter\n\nBody\n"
+}
+
+test "text after a link is outside of it" {
+    let bytes = sample("See [here](https://example.com/)")?
+    let edited = run_sample(bytes, "[{'op': 'insert_text', 'block': '${ids_of(bytes)?[0]}', 'offset': 8, 'text': ' now'}]", false)?
+    let p = first_para(edited.docx)?
+    let last = p.pieces[p.pieces.len() - 1]
+    assert p.text_of(last) == " now"
+    assert p.link_of(last) is .None
+    assert p.look_of(last).underline is .None
+}
+
+test "tracked changes accept and reject cleanly" {
+    let bytes = sample("Intro with **bold** and [link](https://example.com/) text.\n\nSecond paragraph.\n\n- item one\n- item two\n\n| A | B |\n| 1 | 2 |\n| 3 | 4 |\n\nLast one.")?
+    let b = ids_of(bytes)?
+    let cases = [
+        "[{'op': 'set_text', 'block': '${b[0]}', 'text': 'Intro with bold words and a link.'}]",
+        "[{'op': 'replace_text', 'find': 'paragraph', 'replace': 'passage'}, {'op': 'delete', 'block': '${b[2]}'}]",
+        "[{'op': 'insert', 'after': '${b[1]}', 'blocks': [{'type': 'paragraph', 'text': 'New one'}, {'type': 'paragraph', 'text': 'New two'}]}, {'op': 'delete', 'block': '${b[0]}', 'to': '${b[1]}'}]",
+        "[{'op': 'move', 'block': '${b[1]}', 'after': '${b[3]}'}]",
+        "[{'op': 'set_cells', 'table': '${b[4]}', 'cells': [{'row': 2, 'column': 1, 'text': 'one'}]}, {'op': 'insert_rows', 'table': '${b[4]}', 'after_row': 2, 'rows': [['5', '6']]}, {'op': 'delete_rows', 'table': '${b[4]}', 'row': 4}]",
+        "[{'op': 'split_block', 'block': '${b[1]}', 'offset': 6}]",
+        "[{'op': 'join_blocks', 'block': '${b[0]}'}]",
+        "[{'op': 'format_text', 'block': '${b[0]}', 'find': 'Intro', 'text_format': {'bold': true}}, {'op': 'format_paragraph', 'block': '${b[1]}', 'paragraph_format': {'align': 'center'}}]",
+        "[{'op': 'replace', 'block': '${b[0]}', 'blocks': [{'type': 'heading', 'level': 1, 'text': 'Fresh'}]}]",
+    ]
+    for i in 0..cases.len {
+        let plain = run_sample(bytes, cases[i], false)?
+        let tracked = run_sample(bytes, cases[i], true)?
+        let listed = changes(tracked.docx)
+        assert !listed.is_empty()
+        for change in listed { assert change.author == "Ada Editor" }
+        let accepted = run_sample(tracked.bytes, "[{'op': 'accept_changes'}]", false)?
+        assert shown(accepted.docx) == shown(plain.docx)
+        assert changes(accepted.docx).is_empty()
+        let rejected = run_sample(tracked.bytes, "[{'op': 'reject_changes'}]", false)?
+        assert shown(rejected.docx) == shown_in(bytes)?
+        assert changes(rejected.docx).is_empty()
+    }
+}
+
+test "changes that share an id are settled one at a time" {
+    let bytes = sample("one two three")?
+    let d = run_sample(bytes, "[{'op': 'replace_text', 'find': 'one', 'replace': '1'}, {'op': 'replace_text', 'find': 'three', 'replace': '3'}]", true)?.docx
+    let xml = d.package.trees[d.main].clone()
+    for node in xml.descendants(xml.root()) { if doc_files.change_kind(xml, node) is .Some(_) { xml.set_attr(node, "w:id", "0") } }
+    let _ = d.package.set_xml(d.part_of(d.main), xml)?
+    let shared = d.package.save()?
+    let listed = changes(open_file(shared)?)
+    assert listed.len() == 4
+    let edited = run_sample(shared, "[{'op': 'accept_changes', 'changes': ['${listed[0].id}', '${listed[1].id}']}, {'op': 'reject_changes', 'changes': ['${listed[2].id}', '${listed[3].id}']}]", false)?
+    assert shown(edited.docx) == "1 two three\n"
+}
+
+test "tables can be reshaped" {
+    let bytes = sample("| A | B | C |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |")?
+    let t = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'insert_columns', 'table': '$t', 'after_column': 1, 'columns': [['X', 'x1', 'x2']]}, {'op': 'insert_rows', 'table': '$t', 'after_row': 3, 'rows': [['7', '', '8', {'text': '9', 'fill': 'FFEECC'}]]},".concat(
+        "{'op': 'delete_columns', 'table': '$t', 'column': 3}, {'op': 'set_cells', 'table': '$t', 'cells': [{'row': 1, 'column': 1, 'text': 'First'}]}]"), false)?
+    assert shown(edited.docx) == "| First | X | C |\n| 1 | x1 | 3 |\n| 4 | x2 | 6 |\n| 7 |  | 9 |\n"
+    let merged = run_sample(edited.bytes, "[{'op': 'merge_cells', 'table': '$t', 'row': 2, 'column': 1, 'row_count': 2, 'column_count': 2}]", false)?
+    assert shown(merged.docx).contains("| 1 / x1 / 4 / x2 | < | 3 |\n| ^ | < | 6 |")
+    // Rows added inside a merged cell join it, and the merge outlives its first row.
+    let grown = run_sample(merged.bytes, "[{'op': 'insert_rows', 'table': '$t', 'after_row': 2, 'count': 1}, {'op': 'delete_rows', 'table': '$t', 'row': 2}, {'op': 'unmerge_cells', 'table': '$t', 'row': 2, 'column': 1}]", false)?
+    assert shown(grown.docx).contains("| 1 / x1 / 4 / x2 |  |  |")
+    assert failure_of(bytes, "[{'op': 'set_cells', 'table': '$t', 'cells': [{'row': 9, 'column': 1, 'text': ''}]}]").contains("3 rows and 3 columns")
+}
+
+test "the id of a table works through a list of operations" {
+    let bytes = sample("| A |\n| 1 |")?
+    let t = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'insert_rows', 'table': '$t', 'after_row': 0, 'rows': [['top']]}, {'op': 'set_cells', 'table': '$t', 'cells': [{'row': 3, 'column': 1, 'text': '2'}]}]", false)?
+    assert shown(edited.docx).starts_with("| top |\n| A |\n| 2 |")
+    assert ids_of(edited.bytes)?.contains(edited.outcomes[1].blocks[0])
+}
+
+test "comments have threads" {
+    let bytes = sample("Check this number: 42.")?
+    let id = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'add_comment', 'block': '$id', 'find': '42', 'text': 'Source?'}, {'op': 'reply_comment', 'comment': '0', 'text': 'The annual report.'}, {'op': 'resolve_comment', 'comment': '0'}, {'op': 'add_comment', 'block': '$id', 'text': 'Whole block'}]", false)?
+    let found = comments(edited.docx)
+    assert found.len() == 3
+    assert found[0].quote == "42"
+    assert found[0].is_resolved
+    assert found[1].parent == .Some("0")
+    assert found[1].text == "The annual report."
+    assert found[2].block == .Some(id.clone())
+    let after = run_sample(edited.bytes, "[{'op': 'delete_comment', 'comment': '0'}]", false)?
+    let left = comments(after.docx)
+    assert left.len() == 1
+    assert left[0].text == "Whole block"
+    // Deleting the text takes its comment along.
+    let gone = run_sample(after.bytes, "[{'op': 'insert', 'after': '$id', 'blocks': [{'type': 'paragraph', 'text': 'x'}]}, {'op': 'delete', 'block': '$id'}]", false)?
+    assert comments(gone.docx).is_empty()
+    assert !body_xml(gone.docx).contains("comment")
+}
+
+test "lists continue and restart" {
+    let bytes = sample("1. a\n2. b\n\npause\n\nc\n\nd")?
+    let b = ids_of(bytes)?
+    let edited = run_sample(bytes, "[{'op': 'set_list', 'block': '${b[3]}', 'to': '${b[4]}', 'kind': 'number'}, {'op': 'set_list', 'block': '${b[2]}', 'kind': 'number'}, {'op': 'set_list', 'block': '${b[4]}', 'kind': 'bullet', 'level': 1}]", false)?
+    assert shown(edited.docx) == "1. a\n2. b\n3. pause\n1. c\n  - d\n"
+    let off = run_sample(edited.bytes, "[{'op': 'set_list', 'block': '${b[0]}', 'to': '${b[4]}', 'kind': 'none'}]", false)?
+    assert shown(off.docx) == "a\n\nb\n\npause\n\nc\n\nd\n"
+}
+
+test "a table of contents lists headings with their pages" {
+    let bytes = sample("Intro\n\n# First\n\ntext\n\n# Second\n\n## Part")?
+    let b = ids_of(bytes)?
+    let edited = run_sample(bytes, "[{'op': 'insert', 'at': 'start', 'blocks': [{'type': 'table_of_contents'}]}, {'op': 'insert', 'before': '${b[3]}', 'blocks': [{'type': 'page_break'}]}, {'op': 'set_text', 'block': '${b[1]}', 'text': 'Renamed'}]", false)?
+    assert shown(edited.docx).starts_with("Contents\n\nRenamed\t1\n\nSecond\t2\n\nPart\t2\n")
+    let again = run_sample(edited.bytes, "[{'op': 'delete', 'block': '${b[4]}'}, {'op': 'update_table_of_contents'}]", false)?
+    assert shown(again.docx).starts_with("Contents\n\nRenamed\t1\n\nSecond\t2\n\nIntro")
+    // Pages from a layout go before what is known.
+    let laid = apply_with(edited.bytes, sample_ops("[{'op': 'update_table_of_contents'}]")?, sample_options(false)) { _ =>
+        let pages: std.BTreeMap<str, str> = std.BTreeMap.new()
+        pages.insert(b[1].clone(), "iv")
+        pages
+    }?
+    assert shown(laid.docx).starts_with("Contents\n\nRenamed\tiv\n")
+}
+
+test "sections, headers and page setup" {
+    let bytes = sample("Portrait\n\nWide\n\nPortrait again")?
+    let b = ids_of(bytes)?
+    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '${b[0]}', 'blocks': [{'type': 'section_break', 'page': {'orientation': 'landscape'}}]}, {'op': 'insert', 'after': '${b[1]}', 'blocks': [{'type': 'section_break', 'page': {'orientation': 'portrait'}}]},".concat(
+        "{'op': 'set_header', 'content': {'left': 'Report', 'right': '{PAGE} of {NUMPAGES}'}}, {'op': 'page_setup', 'section': 2, 'page': {'size': 'a4', 'margin_left': 50}}]"), false)?
+    let sections = edited.docx.sections()
+    assert sections.len() == 3
+    assert sections[0].width < sections[0].height
+    assert sections[1].width > sections[1].height
+    assert sections[2].width < sections[2].height
+    assert sections[1].margins.left == 50.0
+    for section in sections { assert section.headers.default is .Some(_) }
+    let header = edited.docx.tree_of(sections[2].headers.default ?? "") ?? 0
+    assert shown_line(edited.docx, edited.docx.part_blocks(header)) == "Report\t\t1 of 1"
+}
+
+test "deleting the end of a section keeps the section" {
+    let bytes = sample("One\n\nTwo\n\nThree")?
+    let split = run_sample(bytes, "[{'op': 'insert', 'after': '${ids_of(bytes)?[1]}', 'blocks': [{'type': 'section_break', 'page': {'orientation': 'landscape'}}]}]", false)?
+    let edited = run_sample(split.bytes, "[{'op': 'delete', 'block': '${split.outcomes[0].blocks[0]}'}]", false)?
+    let sections = edited.docx.sections()
+    assert sections.len() == 2
+    assert sections[0].width < sections[0].height && sections[1].width > sections[1].height
+    assert shown(edited.docx) == "One\n\nTwo\n\nThree\n"
+}
+
+test "pictures, notes and styles" {
+    let bytes = sample("Look")?
+    let id = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '$id', 'blocks': [{'type': 'image', 'path': 'dot.png', 'alt': 'A dot', 'caption': 'Figure 1'}]}, {'op': 'add_footnote', 'block': '$id', 'text': 'A source.'},".concat(
+        "{'op': 'define_style', 'name': 'Lead', 'based_on': 'Normal', 'text_format': {'size': 14, 'color': '#336699'}, 'paragraph_format': {'space_after': 20}}, {'op': 'format_paragraph', 'block': '$id', 'paragraph_format': {'style': 'Lead'}}]"), false)?
+    let text = shown(edited.docx)
+    assert text.contains("Look[^1]") && text.contains("[picture: A dot]") && text.contains("[^1]: A source.")
+    let picture = "${edited.outcomes[0].blocks[0]}#1"
+    // Pictures and notes stay when only the words change.
+    let resized = run_sample(edited.bytes, "[{'op': 'format_image', 'image': '$picture', 'width': 90, 'alt': 'Bigger'}, {'op': 'set_text', 'block': '$id', 'text': 'See'}]", false)?
+    assert shown(resized.docx).contains("See[^1]") && shown(resized.docx).contains("[picture: Bigger]")
+    assert body_xml(resized.docx).contains("cx=\"1143000\" cy=\"571500\"")
+    assert (first_para(resized.docx)?.props.style ?? "") == "Lead"
+    let without = run_sample(resized.bytes, "[{'op': 'delete_image', 'image': '$picture'}]", false)?
+    assert !shown(without.docx).contains("picture")
+}
+
+test "signed documents are refused and untouched ones stay the same" {
+    let bytes = sample("One")?
+    let d = open_file(bytes)?
+    assert d.save()? == bytes
+    let id = ids_of(bytes)?[0].clone()
+    d.package.set("_xmlsignatures/sig1.xml", std.bytes.of_str("<x/>"))
+    assert failure_of(d.package.save()?, "[{'op': 'set_text', 'block': '$id', 'text': 'x'}]").contains("signed")
+}

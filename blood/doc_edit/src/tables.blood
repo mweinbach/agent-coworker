@@ -1,0 +1,668 @@
+/// Changes to tables. Rows and columns count from 1, and columns are those of the grid, so a merged cell answers to every row and column that it covers.
+namespace doc_edit
+
+/// Rows and cells in this many elements that aren't those of a table are found.
+priv const MAX_WRAPPED: u64 = 8
+
+/// The most columns that one cell covers, and that a grid lists.
+priv const MAX_SPAN: u64 = 512
+
+/// The most new cells for one operation.
+priv const MAX_NEW_CELLS: u64 = 200_000
+
+@derive(Copy)
+priv struct ShapeCell {
+    node: office_files.NodeId
+    column: u64
+    span: u64
+    /// The rows that it covers. 0 when it is one with the cell above.
+    rows: u64
+    /// The cell that it is one with, or itself.
+    owner_row: u64
+    owner: u64
+}
+
+priv struct ShapeRow { node: office_files.NodeId, is_header: bool, cells: Vec<ShapeCell> }
+
+/// The rows and cells of a table without what is in them, so that a change of one cell doesn't read all text. `grid` has the widths of the columns that the table names, in points.
+priv struct Shape { rows: Vec<ShapeRow>, grid: Vec<f64> }
+
+priv fn shape_of(x: office_files.Xml, table: office_files.NodeId) -> Shape {
+    let out = Shape { rows: [], grid: [] }
+    if x.child(table, "tblGrid") is .Some(grid) {
+        for column in x.all(grid, "gridCol") {
+            if out.grid.len() == MAX_SPAN { break }
+            out.grid.push(std.num.max(doc_files.twips(x.attr(column, "w") ?? "") ?? 0.0, 0.0))
+        }
+    }
+    find_rows(x, table, 0, mut out.rows)
+    let columns = out.grid.len()
+    for row in out.rows { columns = std.num.max(columns, width_of(row)) }
+    // For each column, the cell whose rows go on in it.
+    let open: Vec<Option<(u64, u64)>> = Vec.filled(columns + 1, .None)
+    for r in 0..out.rows.len() {
+        let before: u64 = 0
+        if x.child(out.rows[r].node, "trPr") is .Some(props) { before = std.num.min(number_in(x.val(props, "gridBefore") ?? "") ?? 0, columns) }
+        for c in 0..out.rows[r].cells.len() {
+            let cell = out.rows[r].cells[c]
+            cell.column += before
+            cell.owner_row = r
+            cell.owner = c
+            let merge = x.path(cell.node, ["tcPr", "vMerge"])
+            let is_going_on = if merge is .Some(m) { !x.attr_is(m, "val", "restart") } else { false }
+            if is_going_on {
+                if open[std.num.min(cell.column, columns)] is .Some(owner) {
+                    cell.rows = 0
+                    cell.owner_row = owner.0
+                    cell.owner = owner.1
+                    out.rows[owner.0].cells[owner.1].rows += 1
+                }
+            } else {
+                for at in cell.column..std.num.min(cell.column + cell.span, open.len()) { open[at] = if merge is .Some(_) { .Some((r, c)) } else { .None } }
+            }
+            out.rows[r].cells[c] = cell
+        }
+    }
+    out
+}
+
+/// The columns in a row, without those that it leaves out at its start.
+priv fn width_of(row: ShapeRow) -> u64 {
+    if row.cells.is_empty() { return 0 }
+    let last = row.cells[row.cells.len() - 1]
+    last.column + last.span
+}
+
+priv fn number_in(raw: str) -> Option<u64> {
+    let n = office_files.number_of(raw)?
+    if n >= 0.0 && n < 1_000_000_000.0 { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn is_table_wrapper(tag: str) -> bool { is_among(tag, ["sdt", "sdtContent", "customXml"]) }
+
+priv fn find_rows(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut out: Vec<ShapeRow>) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        if x.is(node, "tr") {
+            let is_header = if x.child(node, "trPr") is .Some(props) { doc_files.switch_of(x, props, "tblHeader") ?? false } else { false }
+            let row = ShapeRow { node, is_header, cells: [] }
+            find_cells(x, node, 0, mut row)
+            out.push(row)
+        } else if is_table_wrapper(x.tag(node)) && depth < MAX_WRAPPED { find_rows(x, node, depth + 1, mut out) }
+    }
+}
+
+priv fn find_cells(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut row: ShapeRow) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        if x.is(node, "tc") {
+            let column = width_of(row)
+            let span = std.num.clamp(if x.path(node, ["tcPr", "gridSpan"]) is .Some(s) { number_in(x.attr(s, "val") ?? "") ?? 1 } else { 1 }, 1, MAX_SPAN)
+            if column + span > 16_384 { span = 1 }
+            row.cells.push(ShapeCell { node, column, span, rows: 1, owner_row: 0, owner: 0 })
+        } else if is_table_wrapper(x.tag(node)) && depth < MAX_WRAPPED { find_cells(x, node, depth + 1, mut row) }
+    }
+}
+
+/// How many columns of a stretch are also in another one.
+priv fn overlap(column: u64, span: u64, from: u64, count: u64) -> u64 {
+    let start = std.num.max(column, from)
+    let end = std.num.min(column + span, from + count)
+    if end > start { end - start } else { 0 }
+}
+
+/// Whether the cell at this column of a row goes on from the row above.
+priv fn is_covered(row: ShapeRow, column: u64) -> bool {
+    for cell in row.cells { if cell.column == column && cell.rows == 0 { return true } }
+    false
+}
+
+/// The cell that covers a place.
+priv fn cell_at(shape: Shape, row: u64, column: u64) -> ShapeCell fails { Error } {
+    if row >= 1 && column >= 1 && row <= shape.rows.len() {
+        for cell in shape.rows[row - 1].cells {
+            if cell.column < column && column <= cell.column + cell.span { return shape.rows[cell.owner_row].cells[cell.owner] }
+        }
+    }
+    fail error("There is no cell at row $row, column $column: the table has ${shape.rows.len()} rows and ${shape.grid.len()} columns, counted from 1.")
+}
+
+/// Whether `count` lines from `first`, counted from 1, are among `total`.
+priv fn is_inside(first: u64, count: u64, total: u64) -> bool { first >= 1 && count >= 1 && first <= total && count - 1 <= total - first }
+
+/// The number of the last of some lines, for a message. Huge numbers stay as they are.
+priv fn last_line(first: u64, count: u64) -> u64 {
+    let more = std.num.max(count, 1) - 1
+    if first > std.u64.MAX - more { std.u64.MAX } else { first + more }
+}
+
+fn Editor.set_cells(mut e: Editor, at: doc_files.At, cells: Vec<CellText>) fails { Error } {
+    let shape = shape_of(e.xml(at.tree), at.node)
+    for cell in cells {
+        let found = cell_at(shape, cell.row, cell.column)?
+        let paras = paragraphs_in(e.xml(at.tree), found.node)
+        if paras.is_empty() { fail error("The cell at row ${cell.row}, column ${cell.column} holds no text.") }
+        let first = doc_files.At { tree: at.tree, node: paras[0] }
+        if cell.runs.is_empty() { let _ = e.set_text(first, cell.text ?? "")? } else { e.set_runs(first, cell.runs)? }
+        if paras.len() > 1 { e.delete_blocks(at.tree, paras.slice(1, paras.len()))? }
+    }
+}
+
+/// Replaces the text of a paragraph with formatted text.
+fn Editor.set_runs(mut e: Editor, at: doc_files.At, runs: Vec<Run>) fails { Error } {
+    let end = e.para(at).text.len()
+    e.delete_range(at, Stretch { start: 0, end })?
+    e.insert_runs(at, 0, runs)?
+}
+
+/// What a new cell takes from the one beside it. A new row below a heading isn't to look like it.
+@derive(Copy, Eq)
+priv enum Likeness { All, NoHeading }
+
+/// Copies of the settings of a cell, of its first paragraph, and of its first run.
+@derive(Copy)
+priv struct CellModel { cell: Option<office_files.NodeId>, para: Option<office_files.NodeId>, run: Option<office_files.NodeId> }
+
+priv fn model_of(mut x: office_files.Xml, cell: office_files.NodeId) -> CellModel fails { Error } {
+    let out = CellModel { cell: .None, para: .None, run: .None }
+    if x.child(cell, "tcPr") is .Some(props) { out.cell = .Some(copy_tree(mut x, props)?) }
+    let .Some(para) = x.child(cell, "p") else { return out }
+    if x.child(para, "pPr") is .Some(props) {
+        let copy = copy_tree(mut x, props)?
+        x.remove_all(copy, ["sectPr", "pPrChange", "rPr"])
+        out.para = .Some(copy)
+    }
+    if x.child(para, "r") is .Some(run) { if x.child(run, "rPr") is .Some(props) { out.run = .Some(copy_tree(mut x, props)?) } }
+    out
+}
+
+/// A new cell with the settings of a cell beside it.
+priv fn Editor.cell_like(mut e: Editor, tree: u64, cell: office_files.NodeId, grid: Vec<i64>, spec: CellSpec, like: Likeness) -> office_files.NodeId fails { Error } {
+    let model = model_of(mut e.docx.package.trees[tree], cell)?
+    let new = e.new_cell(tree, grid, CellSpec {}, .None)?
+    let para = dress_cell(mut e.docx.package.trees[tree], new, model, like)?
+    e.fill(doc_files.At { tree, node: para }, spec.runs)?
+    e.format_cell(tree, new, spec.format)?
+    new
+}
+
+/// Gives a new cell the settings of a model, and gives its paragraph.
+priv fn dress_cell(mut x: office_files.Xml, new: office_files.NodeId, model: CellModel, like: Likeness) -> office_files.NodeId fails { Error } {
+    if model.cell is .Some(old) {
+        let own = x.ensure_first(new, "tcPr")
+        for child in x.elements(old) {
+            let tag = x.tag(child)
+            if is_among(tag, ["tcW", "gridSpan", "vMerge", "hMerge", "cellIns", "cellDel", "tcPrChange", "cnfStyle"]) || (like == .NoHeading && tag == "shd") { continue }
+            x.put(own, child, CELL_ORDER)
+        }
+    }
+    let .Some(para) = x.child(new, "p") else { fail error("The new cell is damaged.") }
+    if model.para is .Some(props) { x.insert(para, 0, props) }
+    if model.run is .Some(look) {
+        if like == .All {
+            // Left on the mark of the paragraph, new text picks it up.
+            x.remove_all(look, ["rPrChange", "ins", "del", "rStyle"])
+            let props = x.ensure_first(para, "pPr")
+            x.put(props, look, PARA_ORDER)
+        }
+    }
+    para
+}
+
+fn Editor.insert_rows(mut e: Editor, at: doc_files.At, o: InsertRowsOp) -> u64 fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    let total = shape.rows.len()
+    let after = o.after_row
+    if after > total || total == 0 { fail error("There is no row $after: the table has $total rows.") }
+    let count = std.num.max(o.count ?? std.num.max(o.rows.len(), 1), o.rows.len())
+    if count == 0 || count > 2000 { fail error("Insert 1 to 2000 rows at a time.") }
+    // Copy the look of the row above, or of a body row when that is the heading.
+    let which = std.num.min(after, total - 1)
+    if after > 0 { if !shape.rows[after - 1].is_header || total == after { which = after - 1 } }
+    let model: view ShapeRow = shape.rows[which]
+    if count * model.cells.len() > MAX_NEW_CELLS { fail error("That is too much: at most $MAX_NEW_CELLS new cells at a time.") }
+    for i in 0..o.rows.len() {
+        if o.rows[i].len() > model.cells.len() { fail error("Row ${i + 1} has ${o.rows[i].len()} cells, but this table's rows have ${model.cells.len()}.") }
+    }
+    let grid = e.grid_of(shape, at)
+    // A merge that runs past the place of the new rows covers them too.
+    let covered: Vec<bool> = []
+    for cell in model.cells { covered.push(after > 0 && after < total && is_covered(shape.rows[after], cell.column)) }
+    let like = if model.is_header { Likeness.NoHeading } else { Likeness.All }
+    let blank = CellSpec {}
+    let last: Option<office_files.NodeId> = if after > 0 { .Some(shape.rows[after - 1].node) } else { .None }
+    for i in 0..count {
+        let row = new_row(mut e.docx.package.trees[tree], model.node)?
+        for c in 0..model.cells.len() {
+            let cell = model.cells[c]
+            let spec: view CellSpec = if i < o.rows.len() && c < o.rows[i].len() { o.rows[i][c] } else { blank }
+            let new = e.cell_like(tree, cell.node, grid.slice(std.num.min(cell.column, grid.len()), std.num.min(cell.column + cell.span, grid.len())), spec, like)?
+            if covered[c] { put_merge(mut e.docx.package.trees[tree], new, "<w:vMerge/>")? }
+            e.docx.package.trees[tree].append(row, new)
+        }
+        if last is .Some(above) { e.docx.package.trees[tree].insert_after(above, row) } else { e.docx.package.trees[tree].insert_before(shape.rows[0].node, row) }
+        last = .Some(row)
+        if e.track { e.mark_new(doc_files.At { tree, node: row })? }
+    }
+    e.name_blocks(tree)
+    count
+}
+
+/// An empty row with the settings of another one.
+priv fn new_row(mut x: office_files.Xml, model: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    let row = x.element("tr")
+    if x.child(model, "trPr") is .Some(props) {
+        let copy = copy_tree(mut x, props)?
+        x.remove_all(copy, ["tblHeader", "ins", "del", "trPrChange", "cnfStyle"])
+        x.append(row, copy)
+    }
+    row
+}
+
+fn Editor.delete_rows(mut e: Editor, at: doc_files.At, row: u64, count: u64) fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    let total = shape.rows.len()
+    if !is_inside(row, count, total) { fail error("There are no rows $row to ${last_line(row, count)}: the table has $total rows.") }
+    if count == total {
+        e.delete_blocks(tree, [at.node])?
+        return
+    }
+    let first = row - 1
+    let end = first + count
+    if e.track {
+        for r in first..end {
+            for cell in shape.rows[r].cells {
+                // What is in a merged cell moves to the row after these when the change is accepted, see [[Editor.pass_merges]].
+                if r + cell.rows > end { continue }
+                for node in paragraphs_in(e.xml(tree), cell.node) {
+                    let inner = doc_files.At { tree, node }
+                    let length = e.para(inner).text.len()
+                    e.delete_range(inner, Stretch { start: 0, end: length })?
+                }
+            }
+            if e.xml(tree).path(shape.rows[r].node, ["trPr", "del"]) is .None { e.mark_row(tree, shape.rows[r].node, "del")? }
+        }
+        return
+    }
+    // A merged cell that starts in a deleted row goes on from the first row that is left.
+    if end < total {
+        for cell in shape.rows[end].cells {
+            if cell.rows != 0 || cell.owner_row < first || cell.owner_row >= end { continue }
+            let goes_on = end + 1 < total && is_covered(shape.rows[end + 1], cell.column)
+            pass_merge(mut e.docx.package.trees[tree], shape.rows[cell.owner_row].cells[cell.owner].node, cell.node, goes_on)?
+        }
+    }
+    for r in first..end { e.docx.package.trees[tree].detach(shape.rows[r].node) }
+}
+
+/// Lets the merged cells that start in a row that goes away start in the row after it. Reads only the three rows, as many rows can go one after another.
+fn Editor.pass_merges(mut e: Editor, tree: u64, row: office_files.NodeId) fails { Error } {
+    let own = single_row(e.xml(tree), row)
+    let starts: Vec<ShapeCell> = []
+    for cell in own.cells { if merge_of(e.xml(tree), cell.node) == .Starts { starts.push(cell) } }
+    if starts.is_empty() { return }
+    let .Some(next) = next_row(e.xml(tree), row) else { return }
+    let below = single_row(e.xml(tree), next)
+    let last: Vec<ShapeCell> = if next_row(e.xml(tree), next) is .Some(n) { single_row(e.xml(tree), n).cells } else { [] }
+    for start in starts {
+        for cell in below.cells {
+            if cell.column != start.column || merge_of(e.xml(tree), cell.node) != .GoesOn { continue }
+            let goes_on = false
+            for other in last { if other.column == cell.column && merge_of(e.xml(tree), other.node) == .GoesOn { goes_on = true } }
+            pass_merge(mut e.docx.package.trees[tree], start.node, cell.node, goes_on)?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Merge { None, Starts, GoesOn }
+
+priv fn merge_of(x: office_files.Xml, cell: office_files.NodeId) -> Merge {
+    let .Some(merge) = x.path(cell, ["tcPr", "vMerge"]) else { return .None }
+    if x.attr_is(merge, "val", "restart") { .Starts } else { .GoesOn }
+}
+
+/// A row with the columns of its cells, but nothing about the rows around it.
+priv fn single_row(x: office_files.Xml, node: office_files.NodeId) -> ShapeRow {
+    let row = ShapeRow { node, is_header: false, cells: [] }
+    find_cells(x, node, 0, mut row)
+    let before: u64 = 0
+    if x.child(node, "trPr") is .Some(props) { before = std.num.min(number_in(x.val(props, "gridBefore") ?? "") ?? 0, MAX_SPAN) }
+    for cell in mut row.cells { cell.column += before }
+    row
+}
+
+priv fn next_row(x: office_files.Xml, row: office_files.NodeId) -> Option<office_files.NodeId> {
+    let next = x.next_element(row)
+    while next is .Some(node) {
+        if x.is(node, "tr") { return next }
+        next = x.next_element(node)
+    }
+    .None
+}
+
+/// Makes a cell the first of a merged one, with what the old first one had in it.
+priv fn pass_merge(mut x: office_files.Xml, from: office_files.NodeId, to: office_files.NodeId, goes_on: bool) fails { Error } {
+    if goes_on { put_merge(mut x, to, "<w:vMerge w:val=\"restart\"/>")? } else if x.child(to, "tcPr") is .Some(props) { x.remove_all(props, ["vMerge"]) }
+    for child in x.elements(to) { if !x.is(child, "tcPr") { x.detach(child) } }
+    move_cell_content(mut x, from, to)
+}
+
+priv fn move_cell_content(mut x: office_files.Xml, from: office_files.NodeId, to: office_files.NodeId) {
+    for child in x.elements(from) { if !x.is(child, "tcPr") { x.append(to, child) } }
+}
+
+/// The widths of the columns in twentieths of a point, from the grid or shared out evenly.
+priv fn Editor.grid_of(e: Editor, shape: Shape, at: doc_files.At) -> Vec<i64> {
+    let known = 0.0
+    for width in shape.grid { known += width }
+    let columns = std.num.max(shape.grid.len(), 1)
+    for row in shape.rows { columns = std.num.max(columns, width_of(row)) }
+    let out: Vec<i64> = []
+    if shape.grid.len() == columns && known > 1.0 {
+        for width in shape.grid { out.push((width * 20.0).round().to_i64()) }
+        return out
+    }
+    Vec.filled(columns, (e.table_room(at) * 20.0 / columns.to_f64()).round().to_i64())
+}
+
+/// The width of a table in points: its own, or that of the text around it.
+priv fn Editor.table_room(e: Editor, at: doc_files.At) -> f64 {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    if x.path(at.node, ["tblPr", "tblW"]) is .Some(w) {
+        let raw = x.attr(w, "w") ?? ""
+        if !raw.ends_with("%") && !is_among(x.attr(w, "type") ?? "", ["auto", "nil", "pct"]) {
+            if doc_files.twips(raw) is .Some(points) { if points > 0.0 { return points } }
+        }
+    }
+    e.room(at)
+}
+
+/// Writes the grid and the width of every cell.
+priv fn set_grid(mut x: office_files.Xml, table: office_files.NodeId, grid: Vec<i64>) fails { Error } {
+    let shape = shape_of(x, table)
+    let columns = ""
+    // Where each column starts.
+    let starts: Vec<i64> = [0]
+    let sum: i64 = 0
+    for width in grid {
+        columns.push("<w:gridCol w:w=\"$width\"/>")
+        sum += width
+        starts.push(sum)
+    }
+    let node = fragment(mut x, "<w:tblGrid>$columns</w:tblGrid>")?
+    let props = x.ensure_first(table, "tblPr")
+    if x.child(table, "tblGrid") is .Some(old) { x.replace(old, node) } else { x.insert_after(props, node) }
+    for row in shape.rows {
+        for cell in row.cells {
+            let end = std.num.min(cell.column + cell.span, grid.len())
+            let width = starts[end] - starts[std.num.min(cell.column, end)]
+            let own = x.ensure_first(cell.node, "tcPr")
+            put_item(mut x, own, "<w:tcW w:w=\"$width\" w:type=\"dxa\"/>", CELL_ORDER)?
+        }
+    }
+    put_item(mut x, props, "<w:tblW w:w=\"$sum\" w:type=\"dxa\"/>", TABLE_ORDER)?
+}
+
+fn Editor.insert_columns(mut e: Editor, at: doc_files.At, o: InsertColumnsOp) -> u64 fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    let old = e.grid_of(shape, at)
+    let after = o.after_column
+    if after > old.len() { fail error("There is no column $after: the table has ${old.len()} columns.") }
+    let count = std.num.max(o.count ?? std.num.max(o.columns.len(), 1), o.columns.len())
+    if count == 0 || count > MAX_COLUMNS || old.len() + count > MAX_COLUMNS { fail error("A table can have at most $MAX_COLUMNS columns.") }
+    if count * shape.rows.len() > MAX_NEW_CELLS { fail error("That is too much: at most $MAX_NEW_CELLS new cells at a time.") }
+    let new_width = old[std.num.min(if after == 0 { 0 } else { after - 1 }, old.len() - 1)]
+    let blank = CellSpec {}
+    for r in 0..shape.rows.len() {
+        let row: view ShapeRow = shape.rows[r]
+        // The cell that goes over the place, or the last one before it.
+        let across: Option<ShapeCell> = .None
+        let before: Option<ShapeCell> = .None
+        for cell in row.cells {
+            if cell.column < after && cell.column + cell.span > after { if across is .None { across = .Some(cell) } }
+            if cell.column + cell.span <= after { before = .Some(cell) }
+        }
+        if across is .Some(cell) {
+            put_span(mut e.docx.package.trees[tree], cell.node, cell.span + count)?
+            continue
+        }
+        if row.cells.is_empty() { continue }
+        let model = if before is .Some(cell) { cell.node } else { row.cells[0].node }
+        let last: Option<office_files.NodeId> = if before is .Some(cell) { .Some(cell.node) } else { .None }
+        for i in 0..count {
+            let spec: view CellSpec = if i < o.columns.len() && r < o.columns[i].len() { o.columns[i][r] } else { blank }
+            let new = e.cell_like(tree, model, [new_width], spec, .All)?
+            if last is .Some(left) { e.docx.package.trees[tree].insert_after(left, new) } else { e.docx.package.trees[tree].insert_before(model, new) }
+            last = .Some(new)
+        }
+    }
+    let grid: Vec<i64> = []
+    for i in 0..=old.len() {
+        if i == after { for k in 0..count { grid.push(new_width) } }
+        if i < old.len() { grid.push(old[i]) }
+    }
+    // The table keeps its width, and the columns share it.
+    set_grid(mut e.docx.package.trees[tree], at.node, spread(grid, sum_of(old), 120))?
+    e.name_blocks(tree)
+    count
+}
+
+priv fn put_span(mut x: office_files.Xml, cell: office_files.NodeId, span: u64) fails { Error } {
+    let props = x.ensure_first(cell, "tcPr")
+    put_item(mut x, props, "<w:gridSpan w:val=\"$span\"/>", CELL_ORDER)?
+}
+
+priv fn sum_of(grid: Vec<i64>) -> i64 {
+    let sum: i64 = 0
+    for width in grid { sum += width }
+    sum
+}
+
+/// Makes columns share a width.
+priv fn spread(grid: Vec<i64>, total: i64, least: i64) -> Vec<i64> {
+    let wide = std.num.max(sum_of(grid), 1)
+    let out: Vec<i64> = []
+    for width in grid { out.push(std.num.max((width.to_f64() * total.to_f64() / wide.to_f64()).floor().to_i64(), least)) }
+    out
+}
+
+fn Editor.delete_columns(mut e: Editor, at: doc_files.At, column: u64, count: u64) fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    let old = e.grid_of(shape, at)
+    if !is_inside(column, count, old.len()) { fail error("There are no columns $column to ${last_line(column, count)}: the table has ${old.len()} columns.") }
+    if count == old.len() {
+        e.delete_blocks(tree, [at.node])?
+        return
+    }
+    let first = column - 1
+    for row in shape.rows {
+        for cell in row.cells {
+            let covered = overlap(cell.column, cell.span, first, count)
+            if covered == 0 { continue }
+            if covered == cell.span { e.docx.package.trees[tree].detach(cell.node) } else { put_span(mut e.docx.package.trees[tree], cell.node, cell.span - covered)? }
+        }
+        let x: view office_files.Xml = e.docx.package.trees[tree]
+        if x.child(row.node, "tc") is .None && x.child(row.node, "sdt") is .None { e.docx.package.trees[tree].detach(row.node) }
+    }
+    if shape_of(e.xml(tree), at.node).rows.is_empty() {
+        e.delete_blocks(tree, [at.node])?
+        return
+    }
+    let grid: Vec<i64> = []
+    for i in 0..old.len() { if i < first || i >= first + count { grid.push(old[i]) } }
+    set_grid(mut e.docx.package.trees[tree], at.node, spread(grid, sum_of(old), 0))?
+}
+
+fn Editor.format_table(mut e: Editor, at: doc_files.At, o: FormatTableOp) fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    if !o.widths.is_empty() {
+        let old = e.grid_of(shape, at)
+        if o.widths.len() != old.len() { fail error("\"widths\" has ${o.widths.len()} values, but the table has ${old.len()} columns.") }
+        let sum = 0.0
+        for width in o.widths { sum += std.num.max(width, 0.0) }
+        if !std.f64.is_finite(sum) || sum <= 0.0 { fail error("\"widths\" must be positive numbers.") }
+        let total = sum_of(old).to_f64()
+        let grid: Vec<i64> = []
+        for width in o.widths { grid.push(std.num.max((std.num.max(width, 0.0) / sum * total).to_i64(), 120)) }
+        set_grid(mut e.docx.package.trees[tree], at.node, grid)?
+        put_table_item(mut e.docx.package.trees[tree], at.node, "<w:tblLayout w:type=\"fixed\"/>")?
+    }
+    if o.style is .Some(style) {
+        let id = e.style_id(style, .Table)?
+        put_table_item(mut e.docx.package.trees[tree], at.node, "<w:tblStyle w:val=\"${office_files.escape_attribute(id, .Word)}\"/>")?
+        if e.xml(tree).path(at.node, ["tblPr", "tblLook"]) is .None {
+            put_table_item(mut e.docx.package.trees[tree], at.node, "<w:tblLook w:val=\"0420\" w:firstRow=\"1\" w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\"/>")?
+        }
+    }
+    let first: Option<office_files.NodeId> = if shape.rows.is_empty() { .None } else { .Some(shape.rows[0].node) }
+    table_look(mut e.docx.package.trees[tree], at.node, first, o)?
+}
+
+priv fn put_table_item(mut x: office_files.Xml, table: office_files.NodeId, item: str) fails { Error } {
+    let props = x.ensure_first(table, "tblPr")
+    put_item(mut x, props, item, TABLE_ORDER)?
+}
+
+priv fn table_look(mut x: office_files.Xml, table: office_files.NodeId, first_row: Option<office_files.NodeId>, o: FormatTableOp) fails { Error } {
+    let props = x.ensure_first(table, "tblPr")
+    if o.align is .Some(align) { align_props(mut x, props, align, TABLE_ORDER)? }
+    if o.border is .Some(border) { put_borders(mut x, props, "tblBorders", border, ["top", "left", "bottom", "right", "insideH", "insideV"], TABLE_ORDER)? }
+    if o.header is .Some(on) { put_look(mut x, props, "w:firstRow", 0x20, on) }
+    if o.banded is .Some(on) { put_look(mut x, props, "w:noHBand", 0x200, !on) }
+    if o.header is .Some(on) { if first_row is .Some(row) {
+        let settings = row_props(mut x, row)
+        x.remove_all(settings, ["tblHeader"])
+        if on {
+            let mark = x.element("tblHeader")
+            x.insert(settings, 0, mark)
+        }
+    } }
+}
+
+/// A number with at least four hexadecimal digits.
+priv fn hex_digits(n: u64) -> str {
+    let out = ""
+    let left = n
+    while left > 0 || out.len() < 4 {
+        let digit = left % 16
+        out = "${std.text.from_scalar((if digit < 10 { '0' } else { 'A' - 10 }) + digit.to_u32())}$out"
+        left /= 16
+    }
+    out
+}
+
+/// Switches one part of what a table takes from its style, which the file says in two ways.
+priv fn put_look(mut x: office_files.Xml, props: office_files.NodeId, name: str, mask: u64, on: bool) {
+    let look = ensure_prop(mut x, props, "tblLook", TABLE_ORDER)
+    let bits: u64 = 0x0400
+    if x.attr(look, "val") is .Some(raw) {
+        let read: Option<u64> = try std.num.parse_u64_radix(raw, 16)
+        bits = read ?? bits
+    }
+    bits = if on { bits | mask } else if bits & mask != 0 { bits - mask } else { bits }
+    x.set_attr(look, "w:val", hex_digits(bits))
+    x.set_attr(look, name, if on { "1" } else { "0" })
+}
+
+/// The lines that some fields of an operation are about, counted from 0. Without them it is all.
+priv fn lines_of(first: Option<u64>, count: Option<u64>, total: u64, what: str) -> (u64, u64) fails { Error } {
+    let from = first ?? 1
+    let many = count ?? if first is .Some(_) { 1 } else { total }
+    if !is_inside(from, many, total) { fail error("The table has $total $what, counted from 1.") }
+    (from - 1, many)
+}
+
+/// Formats the cells in a rectangle, and gives how many these are.
+fn Editor.format_cells(mut e: Editor, at: doc_files.At, o: FormatCellsOp) -> u64 fails { Error } {
+    let shape = shape_of(e.xml(at.tree), at.node)
+    let rows = lines_of(o.row, o.row_count, shape.rows.len(), "rows")?
+    let columns = lines_of(o.column, o.column_count, std.num.max(shape.grid.len(), 1), "columns")?
+    let done: u64 = 0
+    for r in rows.0..rows.0 + rows.1 {
+        for cell in shape.rows[r].cells {
+            if overlap(cell.column, cell.span, columns.0, columns.1) == 0 { continue }
+            e.format_cell(at.tree, cell.node, o.format)?
+            done += 1
+        }
+    }
+    done
+}
+
+fn Editor.merge_cells(mut e: Editor, at: doc_files.At, o: MergeCellsOp) fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    if !is_inside(o.row, o.row_count, shape.rows.len()) || !is_inside(o.column, o.column_count, shape.grid.len()) || (o.row_count == 1 && o.column_count == 1) {
+        fail error("Pick at least two cells inside the table's ${shape.rows.len()} rows and ${shape.grid.len()} columns.")
+    }
+    let start = o.column - 1
+    let end = start + o.column_count
+    let picked: Vec<Vec<office_files.NodeId>> = []
+    for r in o.row - 1..o.row - 1 + o.row_count {
+        let cells: Vec<office_files.NodeId> = []
+        let is_first_there = false
+        let is_last_there = false
+        for cell in shape.rows[r].cells {
+            if overlap(cell.column, cell.span, start, o.column_count) == 0 { continue }
+            if cell.column == start { is_first_there = true }
+            if cell.column + cell.span == end { is_last_there = true }
+            if cell.rows != 1 || cell.column < start || cell.column + cell.span > end { is_first_there = false; break }
+            cells.push(cell.node)
+        }
+        if !is_first_there || !is_last_there || cells.is_empty() { fail error("The area cuts through a cell that is already merged. Unmerge that cell first.") }
+        picked.push(cells)
+    }
+    let keeper = picked[0][0]
+    for r in 0..picked.len() {
+        let first = picked[r][0]
+        for cell in picked[r] {
+            if cell == keeper { continue }
+            if e.has_words(tree, cell) { move_cell_content(mut e.docx.package.trees[tree], cell, keeper) }
+            if cell != first { e.docx.package.trees[tree].detach(cell) }
+        }
+        if o.column_count > 1 { put_span(mut e.docx.package.trees[tree], first, o.column_count)? }
+        if o.row_count > 1 { put_merge(mut e.docx.package.trees[tree], first, if r == 0 { "<w:vMerge w:val=\"restart\"/>" } else { "<w:vMerge/>" })? }
+        e.close(tree, first)
+    }
+    let grid = e.grid_of(shape, at)
+    set_grid(mut e.docx.package.trees[tree], at.node, grid)?
+}
+
+/// Whether one of the paragraphs in a cell has text.
+priv fn Editor.has_words(e: Editor, tree: u64, cell: office_files.NodeId) -> bool {
+    for node in paragraphs_in(e.xml(tree), cell) { if !e.para(doc_files.At { tree, node }).text.is_empty() { return true } }
+    false
+}
+
+fn Editor.unmerge_cells(mut e: Editor, at: doc_files.At, row: u64, column: u64) fails { Error } {
+    let tree = at.tree
+    let shape = shape_of(e.xml(tree), at.node)
+    let cell = cell_at(shape, row, column)?
+    if cell.rows <= 1 && cell.span <= 1 { fail error("The cell at row $row, column $column is not merged.") }
+    let grid = e.grid_of(shape, at)
+    for r in cell.owner_row..std.num.min(cell.owner_row + std.num.max(cell.rows, 1), shape.rows.len()) {
+        for part in shape.rows[r].cells {
+            if part.column != cell.column { continue }
+            free_cell(mut e.docx.package.trees[tree], part.node)
+            let last = part.node
+            for c in cell.column + 1..cell.column + cell.span {
+                let new = e.cell_like(tree, part.node, grid.slice(std.num.min(c, grid.len()), std.num.min(c + 1, grid.len())), CellSpec {}, .All)?
+                e.docx.package.trees[tree].insert_after(last, new)
+                last = new
+            }
+            break
+        }
+    }
+    set_grid(mut e.docx.package.trees[tree], at.node, grid)?
+    e.name_blocks(tree)
+}
+
+/// Takes the marks of a merged cell away.
+priv fn free_cell(mut x: office_files.Xml, cell: office_files.NodeId) { if x.child(cell, "tcPr") is .Some(props) { x.remove_all(props, ["vMerge", "gridSpan"]) } }

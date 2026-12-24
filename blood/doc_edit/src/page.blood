@@ -1,0 +1,331 @@
+/// Page setup, headers and footers, document properties, and all paragraphs of a document.
+namespace doc_edit
+
+/// As deep as sections are looked for in elements that only wrap blocks.
+priv const MAX_WRAPPERS: u64 = 64
+
+/// The `w:sectPr` of the sections, in order. The last section can have none.
+fn Editor.section_ends(e: Editor) -> Vec<office_files.NodeId> {
+    let x: view office_files.Xml = e.docx.package.trees[e.docx.main]
+    let out: Vec<office_files.NodeId> = []
+    let body = e.docx.body()
+    find_ends(x, body, 0, mut out)
+    if x.child(body, "sectPr") is .Some(last) { out.push(last) }
+    out
+}
+
+priv fn find_ends(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut out: Vec<office_files.NodeId>) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        let tag = x.tag(node)
+        if tag == "p" { if x.path(node, ["pPr", "sectPr"]) is .Some(found) { out.push(found) } }
+        else if is_among(tag, ["sdt", "sdtContent", "customXml", "ins"]) && depth < MAX_WRAPPERS { find_ends(x, node, depth + 1, mut out) }
+    }
+}
+
+/// Whether the text after the last section break has page settings of its own.
+priv fn Editor.has_last_section(e: Editor) -> bool { e.xml(e.docx.main).child(e.docx.body(), "sectPr") is .Some(_) }
+
+priv fn Editor.count_sections(e: Editor) -> u64 { e.section_ends().len() + if e.has_last_section() { 0 } else { 1 } }
+
+const PLAIN_SECTION: str = "<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>"
+
+/// The `w:sectPr` of a section, made for a document that has none at its end.
+fn Editor.section_node(mut e: Editor, index: u64) -> office_files.NodeId fails { Error } {
+    let ends = e.section_ends()
+    if index < ends.len() { return ends[index] }
+    if index > ends.len() || e.has_last_section() { fail error("There is no section ${index + 1}: the document has ${e.count_sections()}.") }
+    let body = e.docx.body()
+    let tree = e.docx.main
+    let node = fragment(mut e.docx.package.trees[tree], PLAIN_SECTION)?
+    e.docx.package.trees[tree].append(body, node)
+    node
+}
+
+/// The section that a block of the body is in.
+fn Editor.section_index(e: Editor, at: doc_files.At) -> Option<u64> {
+    if at.tree != e.docx.main { return .None }
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let body = e.docx.body()
+    if !x.is_inside(body, at.node) { return .None }
+    let ends = e.section_ends()
+    // The first end that isn't before the block.
+    let places: std.BTreeMap<office_files.NodeId, u64> = std.BTreeMap.new()
+    for i in 0..ends.len() {
+        let end = child_with(x, body, ends[i])
+        if !places.contains(end) { places.insert(end, i) }
+    }
+    let next: Option<office_files.NodeId> = .Some(child_with(x, body, at.node))
+    while next is .Some(node) {
+        if places.get_cloned(node) is .Some(i) { return .Some(i) }
+        next = x.next_element(node)
+    }
+    .Some(e.count_sections() - 1)
+}
+
+/// The sections that an operation is about: one, counted from 1, or all.
+fn Editor.section_range(e: Editor, section: Option<u64>) -> Vec<u64> fails { Error } {
+    let count = e.count_sections()
+    let .Some(n) = section else {
+        let all: Vec<u64> = []
+        for i in 0..count { all.push(i) }
+        return all
+    }
+    if n < 1 || n > count { fail error("There is no section $n: the document has $count.") }
+    [n - 1]
+}
+
+fn Editor.page_setup(mut e: Editor, node: office_files.NodeId, page: PageSpec) fails { Error } {
+    let sections = e.docx.sections()
+    for i in 0..sections.len() {
+        if sections[i].node == .Some(node) {
+            put_page(mut e.docx.package.trees[e.docx.main], node, sections[i], page)?
+            return
+        }
+    }
+    fail error("This section is missing.")
+}
+
+@derive(Copy)
+priv struct PageSize { width: f64, height: f64 }
+
+/// The size that a page gets, in points.
+priv fn new_size(now: PageSize, page: PageSpec) -> PageSize fails { Error } {
+    let out = now
+    if page.size is .Some(size) {
+        out = match std.text.ascii_lower_str(size) {
+            "letter" => PageSize { width: 612.0, height: 792.0 }
+            "legal" => PageSize { width: 612.0, height: 1008.0 }
+            "tabloid" => PageSize { width: 792.0, height: 1224.0 }
+            "a3" => PageSize { width: 841.9, height: 1190.55 }
+            "a4" => PageSize { width: 595.3, height: 841.9 }
+            "a5" => PageSize { width: 419.55, height: 595.3 }
+            _ => fail error("\"$size\" is not a page size. Use letter, legal, tabloid, a3, a4, a5, or width and height.")
+        }
+        if now.width > now.height { out = turned(out) }
+    }
+    if page.width is .Some(width) { out.width = width }
+    if page.height is .Some(height) { out.height = height }
+    if page.orientation is .Some(side) {
+        if side != "landscape" && side != "portrait" { fail error("\"$side\" is not an orientation. Use portrait or landscape.") }
+        if (side == "landscape" && out.height > out.width) || (side == "portrait" && out.width > out.height) { out = turned(out) }
+    }
+    if !(out.width >= 72.0 && out.width <= 1584.0 && out.height >= 72.0 && out.height <= 1584.0) { fail error("A page must be 72 to 1584 points wide and high.") }
+    out
+}
+
+priv fn turned(size: PageSize) -> PageSize { PageSize { width: size.height, height: size.width } }
+
+priv fn put_page(mut x: office_files.Xml, node: office_files.NodeId, now: doc_files.Section, page: PageSpec) fails { Error } {
+    let size = new_size(PageSize { width: now.width, height: now.height }, page)?
+    if size.width != now.width || size.height != now.height {
+        let item = ensure_prop(mut x, node, "pgSz", SECTION_ORDER)
+        x.set_attr(item, "w:w", "${twentieths(size.width)?}")
+        x.set_attr(item, "w:h", "${twentieths(size.height)?}")
+        x.remove_attr(item, "code")
+        if size.width > size.height { x.set_attr(item, "w:orient", "landscape") } else { x.remove_attr(item, "orient") }
+    }
+    let names = ["w:top", "w:left", "w:bottom", "w:right"]
+    let wanted = [page.margin_top, page.margin_left, page.margin_bottom, page.margin_right]
+    let old = [now.margins.top, now.margins.left, now.margins.bottom, now.margins.right]
+    if (wanted[1] ?? old[1]) + (wanted[3] ?? old[3]) > size.width - 36.0 || (wanted[0] ?? old[0]) + (wanted[2] ?? old[2]) > size.height - 36.0 {
+        fail error("These margins leave no room for text.")
+    }
+    if wanted[0] is .Some(_) || wanted[1] is .Some(_) || wanted[2] is .Some(_) || wanted[3] is .Some(_) {
+        let is_known = x.child(node, "pgMar") is .Some(_)
+        let margin = ensure_prop(mut x, node, "pgMar", SECTION_ORDER)
+        if !is_known {
+            for i in 0..names.len() { x.set_attr(margin, names[i], "${twentieths(old[i])?}") }
+            x.set_attr(margin, "w:header", "720")
+            x.set_attr(margin, "w:footer", "720")
+            x.set_attr(margin, "w:gutter", "0")
+        }
+        for i in 0..names.len() { if wanted[i] is .Some(value) { x.set_attr(margin, names[i], "${twentieths(std.num.max(value, 0.0))?}") } }
+    }
+    if page.columns is .Some(_) || page.column_gap is .Some(_) {
+        let count = page.columns ?? now.columns.len()
+        if count < 1 || count > 12 { fail error("A section can have 1 to 12 columns.") }
+        let gap = twentieths(std.num.max(page.column_gap ?? 36.0, 0.0))?
+        put_item(mut x, node, "<w:cols w:num=\"$count\" w:space=\"$gap\"/>", SECTION_ORDER)?
+    }
+    if page.first_page_number is .Some(first) {
+        let number = ensure_prop(mut x, node, "pgNumType", SECTION_ORDER)
+        x.set_attr(number, "w:start", "${std.num.clamp(first, 0, 32_767)}")
+    }
+}
+
+/// Sets or removes a header or footer, and gives the paragraphs of the new one.
+fn Editor.set_band(mut e: Editor, band: Band, o: BandOp) -> Vec<doc_files.At> fails { Error } {
+    let named = if o.pages is .Some(name) { name.clone() } else { "default" }
+    let which = match named {
+        "default" | "all" => "default"
+        "first" => "first"
+        "even" => "even"
+        _ => fail error("\"$named\" is not a kind of page. Use default, first, or even.")
+    }
+    let tag = if band == .Header { "headerReference" } else { "footerReference" }
+    let targets = e.section_range(o.section)?
+    let nodes: Vec<office_files.NodeId> = []
+    // The last section may still have to be made, which adds to the end of the list.
+    for index in targets { if index >= e.section_ends().len() { let _ = e.section_node(index)? } }
+    let ends = e.section_ends()
+    for index in targets { nodes.push(ends[index]) }
+    let main = e.docx.main
+    for node in nodes {
+        remove_reference(mut e.docx.package.trees[main], node, tag, which)
+        if which == "first" { put_item(mut e.docx.package.trees[main], node, "<w:titlePg/>", SECTION_ORDER)? }
+    }
+    if which == "even" { e.turn_on("evenAndOddHeaders")? }
+    // Removing one still needs an empty part where the one of an earlier section would show through.
+    if o.content is .None && targets[0] == 0 { return [] }
+    let content = o.content ?? BandSpec {}
+    let text = e.band_text(band, targets[0], content)?
+    let kind = band.name()
+    let name = e.docx.package.free_name("word/$kind", "xml")
+    e.docx.package.add_part(name, "$WORD_TYPE$kind+xml", text) catch { office_files.Error { message } => fail Error { message } }
+    let id = e.relate(main, kind, .Part(name.clone()))?
+    let tree = e.load(name)?
+    let reference = fragment(mut e.docx.package.trees[main], "<w:$tag w:type=\"$which\" r:id=\"$id\"/>")?
+    e.docx.package.trees[main].insert(nodes[0], 0, reference)
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let out: Vec<doc_files.At> = []
+    for node in x.all(x.root(), "p") { out.push(doc_files.At { tree, node }) }
+    out
+}
+
+/// Takes the header or footer for one kind of page out of a section.
+priv fn remove_reference(mut x: office_files.Xml, section: office_files.NodeId, tag: str, which: str) {
+    for node in x.all(section, tag) {
+        if (x.attr(node, "type") ?? "default") == which {
+            x.detach(node)
+            return
+        }
+    }
+}
+
+/// The part for a new header or footer, with tabs for the width of a section.
+priv fn Editor.band_text(mut e: Editor, band: Band, section: u64, content: BandSpec) -> str fails { Error } {
+    let style = e.style_id(if band == .Header { "Header" } else { "Footer" }, .Paragraph)?
+    let sections = e.docx.sections()
+    let width = sections[section].width - sections[section].margins.left - sections[section].margins.right
+    let center = twentieths(width / 2.0)?
+    let right = twentieths(width)?
+    let clear = ""
+    if e.docx.formats.styles.get(style) is .Some(known) {
+        for tab in known.para.tabs {
+            let at = twentieths(tab.position)?
+            if at != center && at != right { clear.push("<w:tab w:val=\"clear\" w:pos=\"$at\"/>") }
+        }
+    }
+    let middle = content.center ?? ""
+    let end = content.right ?? ""
+    let runs = band_runs(content.left ?? "")
+    if !middle.is_empty() || !end.is_empty() {
+        runs.push("<w:r><w:tab/></w:r>")
+        runs.push(band_runs(middle))
+    }
+    if !end.is_empty() {
+        runs.push("<w:r><w:tab/></w:r>")
+        runs.push(band_runs(end))
+    }
+    let root = if band == .Header { "hdr" } else { "ftr" }
+    let id = office_files.escape_attribute(style, .Word)
+    let tabs = "<w:tabs>$clear<w:tab w:val=\"center\" w:pos=\"$center\"/><w:tab w:val=\"right\" w:pos=\"$right\"/></w:tabs>"
+    "$XML_HEAD<w:$root $MAIN_NS><w:p><w:pPr><w:pStyle w:val=\"$id\"/>$tabs</w:pPr>$runs</w:p></w:$root>"
+}
+
+/// A field with a result that is shown until it is worked out.
+fn field_text(code: str, result: str) -> str {
+    let out = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> ${office_files.escape(code, .Word)} </w:instrText></w:r>"
+    out.push("<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>${office_files.escape(result, .Word)}</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>")
+    out
+}
+
+/// Text with `{PAGE}` and `{NUMPAGES}` as fields.
+priv fn band_runs(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let code = ""
+        if text.byte(at) == '{' { for word in ["PAGE", "NUMPAGES"] { if text[at..].starts_with("{$word}") { code = word.clone() } } }
+        if code.is_empty() {
+            at += 1
+            continue
+        }
+        if from < at { out.push("<w:r>${run_content("${text[from..at]}")}</w:r>") }
+        out.push(field_text(code, "1"))
+        at += code.len() + 2
+        from = at
+    }
+    if from < text.len() { out.push("<w:r>${run_content("${text[from..]}")}</w:r>") }
+    out
+}
+
+priv const CORE_PART: str = "docProps/core.xml"
+priv const CORE_TYPE: str = "application/vnd.openxmlformats-package.core-properties+xml"
+priv const CORE_ROOT: str = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+
+fn Editor.set_properties(mut e: Editor, o: PropertiesOp) fails { Error } {
+    let tree = e.core_part() catch { office_files.Error { message } => fail Error { message } }
+    put_property(mut e.docx.package.trees[tree], "dc:title", o.title)?
+    put_property(mut e.docx.package.trees[tree], "dc:creator", o.author)?
+    put_property(mut e.docx.package.trees[tree], "dc:subject", o.subject)?
+    put_property(mut e.docx.package.trees[tree], "cp:keywords", o.keywords)?
+}
+
+/// The tree of the part with the title and the author, which is made when the document has none.
+priv fn Editor.core_part(mut e: Editor) -> u64 fails { office_files.Error } {
+    if e.docx.package.related("", "core-properties")? is .Some(part) { if e.docx.package.has(part) { return e.docx.package.open_xml(part)? } }
+    let name = if e.docx.package.has(CORE_PART) { e.docx.package.free_name("docProps/core", "xml") } else { CORE_PART }
+    e.docx.package.add_part(name, CORE_TYPE, "$XML_HEAD$CORE_ROOT")?
+    let _ = e.docx.package.relate("", "core-properties", .Part(name.clone()))?
+    e.docx.package.open_xml(name)?
+}
+
+priv fn put_property(mut x: office_files.Xml, tag: str, value: Option<str>) fails { Error } {
+    let .Some(text) = value else { return }
+    let known = x.child(x.root(), tag)
+    if known is .None {
+        let node = fragment(mut x, "<$tag/>")?
+        let root = x.root()
+        x.append(root, node)
+        known = .Some(node)
+    }
+    if known is .Some(node) { x.set_text(node, text) }
+}
+
+/// The paragraphs of the body with its tables, and then those of the headers, footers and notes, for finding text.
+fn Editor.all_paragraphs(e: Editor) -> Vec<doc_files.At> {
+    let out: Vec<doc_files.At> = []
+    push_shown(e.xml(e.docx.main), e.docx.main, e.docx.body(), mut out)
+    let kinds: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for relation in e.docx.relations(e.docx.main) {
+        if relation.path.is_empty() || kinds.contains(relation.path) { continue }
+        kinds.insert(relation.path.clone(), relation.is("header") || relation.is("footer") || relation.is("footnotes") || relation.is("endnotes"))
+    }
+    for tree in e.docx.trees() {
+        if tree == e.docx.main || !(kinds.get_cloned(e.docx.part_of(tree)) ?? false) { continue }
+        let x: view office_files.Xml = e.docx.package.trees[tree]
+        let has_notes = false
+        for node in x.elements(x.root()) {
+            if is_among(x.tag(node), ["footnote", "endnote"]) {
+                has_notes = true
+                push_shown(x, tree, node, mut out)
+            }
+        }
+        if !has_notes { push_shown(x, tree, x.root(), mut out) }
+    }
+    out
+}
+
+/// Adds the paragraphs in the blocks of an element and in their tables.
+fn push_shown(x: office_files.Xml, tree: u64, home: office_files.NodeId, mut out: Vec<doc_files.At>) {
+    let at = x.next_inside(home, home)
+    while at is .Some(node) {
+        let tag = x.tag(node)
+        if tag == "p" { out.push(doc_files.At { tree, node }) }
+        at = if is_wrapper(tag) || is_among(tag, ["tbl", "tr", "tc"]) { x.next_inside(home, node) } else { x.next_after(home, node) }
+    }
+}

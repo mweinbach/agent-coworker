@@ -1,0 +1,969 @@
+/// Changes inside a paragraph: typing, deleting, formatting, links, splitting and joining.
+///
+/// Offsets are bytes in the text of [[doc_files.Para]]. When changes are tracked, text that goes is marked instead of taken out,
+/// so it keeps its place in the file but not in the text of the paragraph.
+namespace doc_edit
+
+/// How much work the changes of one paragraph can take, when each one has to look at all of it.
+priv const MAX_LOOKS: u64 = 40_000_000
+
+priv fn is_text_piece(p: doc_files.Piece) -> bool { p.start < p.end && (p.kind is .Text || p.kind is .Tab || p.kind is .Break) }
+
+/// The first piece at an offset or after it that stands for any text.
+priv fn piece_from(para: doc_files.Para, offset: u64) -> Option<u64> {
+    for i in 0..para.pieces.len() { if para.pieces[i].start >= offset && para.pieces[i].start < para.pieces[i].end { return .Some(i) } }
+    .None
+}
+
+/// The last piece that ends at an offset or before it.
+priv fn piece_before(para: doc_files.Para, offset: u64) -> Option<u64> {
+    let i = para.pieces.len()
+    while i > 0 {
+        i -= 1
+        if para.pieces[i].end <= offset && para.pieces[i].start < para.pieces[i].end { return .Some(i) }
+    }
+    .None
+}
+
+/// The text that holds a stretch in one element, which can be changed in place.
+priv fn text_around(e: Editor, tree: u64, para: doc_files.Para, part: Stretch) -> Option<u64> {
+    for i in 0..para.pieces.len() {
+        let p: view doc_files.Piece = para.pieces[i]
+        if p.kind is .Text && p.start <= part.start && part.end <= p.end { return if e.xml(tree).is(p.node, "t") { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+priv fn chars_in(text: str) -> u64 { std.text.char_count(text) }
+
+/// Makes sure that a run ends at an offset.
+priv fn Editor.boundary(mut e: Editor, at: doc_files.At, offset: u64) fails { Error } {
+    let para = e.para(at)
+    for p in para.pieces {
+        if p.start < offset && offset < p.end && p.kind is .Text {
+            let _ = cut_text(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..offset]), chars_in(para.text[p.start..p.end]))?
+            para = e.para(at)
+            break
+        }
+    }
+    let .Some(next) = piece_from(para, offset) else { return }
+    let piece: view doc_files.Piece = para.pieces[next]
+    for i in 0..next {
+        if para.pieces[i].run == piece.run && para.pieces[i].start < para.pieces[i].end {
+            let _ = split_run(mut e.docx.package.trees[at.tree], piece.run, piece.node)?
+            return
+        }
+    }
+}
+
+/// Moves the text after the first characters into a new element, which is returned.
+priv fn cut_text(mut x: office_files.Xml, node: office_files.NodeId, keep: u64, all: u64) -> office_files.NodeId fails { Error } {
+    let rest = copy_tree(mut x, node)?
+    splice(mut x, node, keep, all, "")
+    splice(mut x, rest, 0, keep, "")
+    x.insert_after(node, rest)
+    rest
+}
+
+fn Editor.is_own_insertion(e: Editor, x: office_files.Xml, node: office_files.NodeId) -> bool {
+    e.track && is_among(x.tag(node), ["ins", "moveTo"]) && x.attr_is(node, "author", e.options.author)
+}
+
+/// Whether a node is in a tracked insertion of this author.
+fn Editor.is_in_own_insertion(e: Editor, tree: u64, node: office_files.NodeId) -> bool {
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if e.is_own_insertion(x, above) { return true }
+        at = x.parent(above)
+    }
+    false
+}
+
+/// `w:ins` or `w:del` of this author with a new id.
+fn Editor.change_tag(mut e: Editor, tag: str) -> str {
+    e.next_change += 1
+    e.change_text(tag, e.next_change)
+}
+
+priv fn Editor.change_text(e: Editor, tag: str, id: u64) -> str {
+    "<w:$tag w:id=\"$id\" w:author=\"${office_files.escape_attribute(e.options.author, .Word)}\" w:date=\"${office_files.escape_attribute(e.options.date, .Word)}\"/>"
+}
+
+/// Where a new run gets its look from.
+@derive(Copy)
+struct Base {
+    /// A run, or the properties of one.
+    node: Option<office_files.NodeId> = .None,
+    /// Whether the text it is for was in a link that the new text isn't in.
+    was_link: bool = false,
+}
+
+/// A new run, or a link with one in it.
+fn Editor.new_run(mut e: Editor, tree: u64, base: Base, run: Run) -> office_files.NodeId fails { Error } {
+    let node = start_run(mut e.docx.package.trees[tree], base.node, run.text)?
+    if base.was_link { e.plain_link_look(tree, node) }
+    e.format_run(tree, node, run.format, .Direct)?
+    let .Some(link) = run.format.link else { return node }
+    if is_none_word(link) { return node }
+    let wrapper = e.link_element(tree, link)?
+    e.look_like_link(tree, node)?
+    e.docx.package.trees[tree].append(wrapper, node)
+    wrapper
+}
+
+priv fn start_run(mut x: office_files.Xml, base: Option<office_files.NodeId>, text: str) -> office_files.NodeId fails { Error } {
+    let node = fragment(mut x, "<w:r>${run_content(text)}</w:r>")?
+    let from: Option<office_files.NodeId> = if base is .Some(b) { if x.is(b, "r") { x.child(b, "rPr") } else { base } } else { .None }
+    if from is .Some(old) {
+        let props = copy_tree(mut x, old)?
+        x.remove_all(props, ["ins", "del", "moveFrom", "moveTo", "rPrChange"])
+        if !x.is(props, "rPr") { x.rename(props, "rPr") }
+        if x.first_child(node) is .Some(first) { x.insert_before(first, props) } else { x.append(node, props) }
+    }
+    node
+}
+
+/// A link to put runs in.
+fn Editor.link_element(mut e: Editor, tree: u64, raw: str) -> office_files.NodeId fails { Error } {
+    let link = raw.trim()
+    let attrs = if link.starts_with("#") { "w:anchor=\"${office_files.escape_attribute(link[1..], .Word)}\"" } else {
+        if !is_web_link(link) { fail error("\"$link\" is not a link. Use an http, https, mailto, or tel address, or #bookmark.") }
+        "r:id=\"${e.relate(tree, "hyperlink", .Address(link.clone()))?}\""
+    }
+    fragment(mut e.docx.package.trees[tree], "<w:hyperlink $attrs w:history=\"1\"/>")?
+}
+
+/// Whether an address is one that documents can lead to.
+fn is_web_link(link: str) -> bool {
+    let colon = link.find(":") catch { NotFound { .. } => return false }
+    is_among(std.text.ascii_lower_str(link[..colon].clone()), ["http", "https", "mailto", "tel"])
+}
+
+/// The id of a relation of a part.
+fn Editor.relate(mut e: Editor, tree: u64, kind: str, to: office_files.To) -> str fails { Error } {
+    let part = e.docx.part_of(tree)
+    e.docx.package.relate(part, kind, to) catch { office_files.Error { message } => fail Error { message } }
+}
+
+priv fn Editor.look_like_link(mut e: Editor, tree: u64, run: office_files.NodeId) fails { Error } {
+    let style = e.style_id("Hyperlink", .Character)?
+    put_run_style(mut e.docx.package.trees[tree], run, style)?
+}
+
+fn put_run_style(mut x: office_files.Xml, run: office_files.NodeId, style: str) fails { Error } {
+    let props = x.ensure_first(run, "rPr")
+    put_item(mut x, props, "<w:rStyle w:val=\"${office_files.escape_attribute(style, .Word)}\"/>", RUN_ORDER)?
+}
+
+/// Takes the look of a link off a run.
+priv fn Editor.plain_link_look(mut e: Editor, tree: u64, run: office_files.NodeId) {
+    let id = if e.docx.formats.styles.find("Hyperlink", .Character) is .Some(style) { style.id.clone() } else { "" }
+    unlook(mut e.docx.package.trees[tree], run, id)
+}
+
+priv fn unlook(mut x: office_files.Xml, run: office_files.NodeId, id: str) {
+    let .Some(props) = x.child(run, "rPr") else { return }
+    if x.child(props, "rStyle") is .Some(style) {
+        if !id.is_empty() && x.attr_is(style, "val", id) { x.detach(style) }
+        return
+    }
+    x.remove_all(props, ["u", "color"])
+}
+
+/// Whether formatting is a change to keep the old look for, or part of something new.
+@derive(Copy, Eq)
+enum Formatting { Tracked, Direct }
+
+/// Applies formatting to one run, except links.
+fn Editor.format_run(mut e: Editor, tree: u64, run: office_files.NodeId, f: TextFormat, how: Formatting) fails { Error } {
+    let wanted = f.clone()
+    wanted.link = .None
+    let nothing = TextFormat {}
+    if wanted == nothing { return }
+    let style: Option<str> = .None
+    if f.style is .Some(name) { style = .Some(if is_none_word(name) { "" } else { e.style_id(name, .Character)? }) }
+    let change = if how == .Tracked && e.track { e.change_tag("rPrChange") } else { "" }
+    // The text is new in the eyes of others, so its old look is of no use to them.
+    if !change.is_empty() && is_in_insertion_of(e.xml(tree), run, e.options.author) { change = "" }
+    put_run_format(mut e.docx.package.trees[tree], run, f, style, change)?
+}
+
+priv fn is_in_insertion_of(x: office_files.Xml, node: office_files.NodeId, author: str) -> bool {
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if x.is(above, "ins") && x.attr_is(above, "author", author) { return true }
+        at = x.parent(above)
+    }
+    false
+}
+
+priv fn put_run_format(mut x: office_files.Xml, run: office_files.NodeId, f: TextFormat, style: Option<str>, change: str) fails { Error } {
+    let props = x.ensure_first(run, "rPr")
+    if !change.is_empty() && x.child(props, "rPrChange") is .None {
+        let old = copy_tree(mut x, props)?
+        let mark = fragment(mut x, change)?
+        x.append(mark, old)
+        x.append(props, mark)
+    }
+    format_run_props(mut x, props, f)?
+    if style is .Some(id) { if id.is_empty() { x.remove_all(props, ["rStyle"]) } else { put_run_style(mut x, run, id)? } }
+    if x.first_element(props) is .None { x.detach(props) }
+}
+
+/// Where new runs go.
+@derive(Copy)
+priv struct RunPlace {
+    /// They go after this one.
+    anchor: office_files.NodeId,
+    /// The run that follows. What `anchor` is in and this isn't, such as a link that ends here, is left behind.
+    next: Option<office_files.NodeId> = .None,
+    base: Base = Base {},
+    /// Keeps the new runs in what `anchor` is in.
+    stays: bool = false,
+}
+
+priv fn Editor.insert_after_run(mut e: Editor, at: doc_files.At, move place: RunPlace, runs: Vec<Run>) fails { Error } {
+    let anchor = place.anchor
+    let is_own = false
+    while true {
+        let x: view office_files.Xml = e.docx.package.trees[at.tree]
+        let .Some(parent) = x.parent(anchor) else { break }
+        if parent == at.node { break }
+        if e.is_own_insertion(x, parent) {
+            is_own = true
+            break
+        }
+        let is_shared = if place.next is .Some(next) { x.is_inside(parent, next) } else { false }
+        let tag = x.tag(parent)
+        if e.track && is_among(tag, ["ins", "moveTo"]) {
+            split_after(mut e.docx.package.trees[at.tree], parent, anchor)
+        } else if is_shared || place.stays || !is_among(tag, ["hyperlink", "fldSimple", "smartTag"]) {
+            break
+        } else if tag == "hyperlink" { place.base.was_link = true }
+        anchor = parent
+    }
+    for run in runs {
+        if run.text.is_empty() { continue }
+        let node = e.new_run(at.tree, place.base, run)?
+        if e.track && !is_own {
+            let tag = e.change_tag("ins")
+            node = wrapped(mut e.docx.package.trees[at.tree], node, tag)?
+        }
+        e.docx.package.trees[at.tree].insert_after(anchor, node)
+        anchor = node
+    }
+}
+
+/// Puts a new node in a new element.
+fn wrapped(mut x: office_files.Xml, node: office_files.NodeId, tag: str) -> office_files.NodeId fails { Error } {
+    let wrapper = fragment(mut x, tag)?
+    x.append(wrapper, node)
+    wrapper
+}
+
+/// Inserts text. It takes on the look of the text before it.
+pub fn Editor.insert_runs(mut e: Editor, at: doc_files.At, offset: u64, runs: Vec<Run>) fails { Error } {
+    let para = e.para(at)
+    check_offset(para, offset)?
+    if runs.len() == 1 { if e.type_into(at, para, offset, runs[0]) { return } }
+    e.boundary(at, offset)?
+    para = e.para(at)
+    let after = piece_from(para, offset)
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let fields = field_spans(x, at.node)
+    let base: Option<office_files.NodeId> = .None
+    for p in para.pieces {
+        if !is_text_piece(p) { continue }
+        if p.end <= offset || base is .None { base = .Some(p.run) }
+        if p.end > offset { break }
+    }
+    let next: Option<office_files.NodeId> = if after is .Some(i) { .Some(para.pieces[i].run) } else { .None }
+    if piece_before(para, offset) is .Some(i) {
+        let anchor = para.pieces[i].run
+        let own = place_in(fields.runs, anchor)
+        let follower: Option<u64> = if next is .Some(n) { place_in(fields.runs, n) } else { .None }
+        // Text after the result of a field goes after the whole field.
+        for span in fields.spans { if holds(span, own) && !holds(span, follower) { anchor = fields.runs[span.1] } }
+        e.insert_after_run(at, RunPlace { anchor, next, base: Base { node: base } }, runs)?
+        return
+    }
+    // At the start, a marker goes in front of everything, and the text after it.
+    let first = next
+    if first is .Some(run) {
+        let own = place_in(fields.runs, run)
+        for span in fields.spans {
+            if holds(span, own) {
+                first = .Some(fields.runs[span.0])
+                break
+            }
+        }
+    }
+    if base is .None { base = x.path(at.node, ["pPr", "rPr"]) }
+    // The look of a link doesn't carry over to text in front of it.
+    if after is .Some(i) { if para.pieces[i].link is .Some(_) { base = .None } }
+    let marker = put_marker(mut e.docx.package.trees[at.tree], at.node, first)
+    e.insert_after_run(at, RunPlace { anchor: marker, base: Base { node: base }, stays: true }, runs)?
+    e.docx.package.trees[at.tree].detach(marker)
+}
+
+priv fn put_marker(mut x: office_files.Xml, para: office_files.NodeId, first: Option<office_files.NodeId>) -> office_files.NodeId {
+    let marker = x.element("r")
+    if first is .Some(run) {
+        let top = child_with(x, para, run)
+        x.insert_before(top, marker)
+    } else { x.append(para, marker) }
+    marker
+}
+
+/// Changes the text of an element in place, which is what most typing does. False when that isn't possible.
+priv fn Editor.type_into(mut e: Editor, at: doc_files.At, para: doc_files.Para, offset: u64, run: Run) -> bool {
+    let nothing = TextFormat {}
+    if run.format != nothing || !is_plain(run.text) { return false }
+    for p in para.pieces {
+        if !(p.kind is .Text) || p.start >= p.end || p.start > offset || offset > p.end || p.start == offset && offset != 0 { continue }
+        let is_inside = p.start < offset && offset < p.end
+        let is_open = p.link is .None && p.field is .None
+        if !is_inside && !is_open || e.track && !e.is_in_own_insertion(at.tree, p.run) || !e.xml(at.tree).is(p.node, "t") { return false }
+        let from = chars_in(para.text[p.start..offset])
+        splice(mut e.docx.package.trees[at.tree], p.node, from, from, run.text)
+        return true
+    }
+    false
+}
+
+fn check_offset(para: doc_files.Para, offset: u64) fails { Error } {
+    if offset > para.text.len() || !para.text.is_char_boundary(offset) { fail error("Position $offset is outside the text of block ${para.id}.") }
+}
+
+/// Puts ready elements, such as the marks of a comment, at an offset. With [[Side.Before]] they stay with the text that follows.
+fn Editor.insert_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<office_files.NodeId>, side: Side) fails { Error } {
+    e.boundary(at, offset)?
+    let para = e.para(at)
+    let before = piece_before(para, offset)
+    let after = piece_from(para, offset)
+    let tree = at.tree
+    let place = nodes[0]
+    if after is .Some(i) && (side == .Before || before is .None) {
+        e.docx.package.trees[tree].insert_before(para.pieces[i].run, place)
+    } else if before is .Some(i) {
+        e.docx.package.trees[tree].insert_after(para.pieces[i].run, place)
+    } else if side == .Before {
+        if e.xml(tree).child(at.node, "pPr") is .Some(props) { e.docx.package.trees[tree].insert_after(props, place) } else { e.docx.package.trees[tree].insert(at.node, 0, place) }
+    } else {
+        e.docx.package.trees[tree].append(at.node, place)
+    }
+    for i in 1..nodes.len() { e.docx.package.trees[tree].insert_after(nodes[i - 1], nodes[i]) }
+}
+
+/// Removes text, pictures and the marks of notes between two offsets.
+pub fn Editor.delete_range(mut e: Editor, at: doc_files.At, part: Stretch) fails { Error } {
+    let para = e.para(at)
+    check_offset(para, part.start)?
+    check_offset(para, part.end)?
+    if part.start >= part.end { return }
+    if !e.track {
+        if text_around(e, at.tree, para, part) is .Some(i) {
+            let p: view doc_files.Piece = para.pieces[i]
+            if p.start < part.start || part.end < p.end {
+                splice(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..part.start]), chars_in(para.text[p.start..part.end]), "")
+                return
+            }
+        }
+    }
+    e.boundary(at, part.start)?
+    e.boundary(at, part.end)?
+    para = e.para(at)
+    let fields = whole_fields(e.xml(at.tree), at.node, para, part)
+    if e.track {
+        let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+        for run in fields { if seen.insert(run.index()) { e.mark_deleted(at, run)? } }
+        for p in para.pieces {
+            if p.start >= part.start && p.end <= part.end && p.start < p.end && seen.insert(p.run.index()) { e.mark_deleted(at, p.run)? }
+        }
+        return
+    }
+    for run in fields { take_out(mut e.docx.package.trees[at.tree], at.node, run) }
+    for p in para.pieces {
+        if p.start >= part.start && p.end <= part.end && p.start < p.end { take_out(mut e.docx.package.trees[at.tree], at.node, p.node) }
+    }
+}
+
+priv fn take_out(mut x: office_files.Xml, para: office_files.NodeId, node: office_files.NodeId) {
+    if !x.is_attached(node) { return }
+    let parent = x.parent(node)
+    x.detach(node)
+    prune(mut x, para, parent)
+}
+
+/// The runs of the fields that go away with the last bit of their result.
+priv fn whole_fields(x: office_files.Xml, node: office_files.NodeId, para: doc_files.Para, part: Stretch) -> Vec<office_files.NodeId> {
+    let fields = field_spans(x, node)
+    let out: Vec<office_files.NodeId> = []
+    if fields.spans.is_empty() { return out }
+    let places = run_places(fields.runs)
+    // How many pieces are in the runs before each one, and how many of them stay.
+    let shown: Vec<u64> = Vec.filled(fields.runs.len() + 1, 0)
+    let stay: Vec<u64> = Vec.filled(fields.runs.len() + 1, 0)
+    for p in para.pieces {
+        if p.start >= p.end { continue }
+        if places.get_cloned(p.run.index()) is .Some(i) {
+            shown[i + 1] += 1
+            if p.start < part.start || p.end > part.end { stay[i + 1] += 1 }
+        }
+    }
+    for i in 0..fields.runs.len() {
+        shown[i + 1] += shown[i]
+        stay[i + 1] += stay[i]
+    }
+    let taken: Vec<bool> = Vec.filled(fields.runs.len(), false)
+    for span in fields.spans {
+        if shown[span.1 + 1] == shown[span.0] || stay[span.1 + 1] != stay[span.0] { continue }
+        // A field inside of this one was looked at before it.
+        if taken[span.0] && taken[span.1] { continue }
+        for i in span.0..=span.1 {
+            if !taken[i] { out.push(fields.runs[i]) }
+            taken[i] = true
+        }
+    }
+    out
+}
+
+/// Marks a run as deleted, or takes it out when it is an insertion of this author.
+fn Editor.mark_deleted(mut e: Editor, at: doc_files.At, run: office_files.NodeId) fails { Error } {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    if is_within(x, run, ["del", "moveFrom"]) { return }
+    if e.is_in_own_insertion(at.tree, run) {
+        take_out(mut e.docx.package.trees[at.tree], at.node, run)
+        return
+    }
+    let joined = false
+    if x.previous(run) is .Some(before) {
+        joined = x.is(before, "del") && x.attr_is(before, "author", e.options.author) && x.attr_is(before, "date", e.options.date)
+        if joined { e.docx.package.trees[at.tree].append(before, run) }
+    }
+    if !joined {
+        let tag = e.change_tag("del")
+        wrap_in(mut e.docx.package.trees[at.tree], run, tag)?
+    }
+    mark_run_text(mut e.docx.package.trees[at.tree], run, .Deleted)
+}
+
+/// Puts a new element around a node.
+fn wrap_in(mut x: office_files.Xml, node: office_files.NodeId, tag: str) fails { Error } {
+    let wrapper = fragment(mut x, tag)?
+    x.wrap(node, wrapper)
+}
+
+/// Replaces a stretch with text that looks like the first character it replaces.
+pub fn Editor.replace_range(mut e: Editor, at: doc_files.At, part: Stretch, new: str) fails { Error } {
+    let run = Run { text: new.clone() }
+    if part.start >= part.end {
+        e.insert_runs(at, part.start, [run])?
+        return
+    }
+    if new.is_empty() {
+        e.delete_range(at, part)?
+        return
+    }
+    let para = e.para(at)
+    check_offset(para, part.start)?
+    check_offset(para, part.end)?
+    if !e.track && is_plain(new) {
+        if text_around(e, at.tree, para, part) is .Some(i) {
+            let p: view doc_files.Piece = para.pieces[i]
+            splice(mut e.docx.package.trees[at.tree], p.node, chars_in(para.text[p.start..part.start]), chars_in(para.text[p.start..part.end]), new)
+            return
+        }
+    }
+    e.boundary(at, part.start)?
+    e.boundary(at, part.end)?
+    para = e.para(at)
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let base: Option<office_files.NodeId> = .None
+    for i in 0..para.pieces.len() {
+        let p: view doc_files.Piece = para.pieces[i]
+        if p.start < part.start || p.end > part.end || p.start >= p.end { continue }
+        if first is .None { first = .Some(i) }
+        if base is .None && is_text_piece(p) { base = .Some(p.run) }
+        if first is .Some(f) { if e.xml(at.tree).parent(p.run) == e.xml(at.tree).parent(para.pieces[f].run) { last = i } }
+    }
+    if first is .None {
+        e.insert_runs(at, part.start, [run])?
+        return
+    }
+    let next: Option<office_files.NodeId> = if piece_from(para, part.end) is .Some(i) { .Some(para.pieces[i].run) } else { .None }
+    let length = para.text.len()
+    let middle = para.pieces[last].end
+    e.insert_after_run(at, RunPlace { anchor: para.pieces[last].run, next, base: Base { node: base }, stays: true }, [run])?
+    // The stretch can end in a link that the new text isn't in, so there may be old text on both sides of the new one.
+    let added = e.para(at).text.len() - length
+    e.delete_range(at, Stretch { start: middle + added, end: part.end + added })?
+    e.delete_range(at, Stretch { start: part.start, end: middle })?
+}
+
+/// What happens to pictures, notes and breaks in text that is replaced.
+@derive(Copy, Eq)
+enum Objects { Go, Stay }
+
+/// Makes several changes of the text of a paragraph, which are in order and don't touch.
+fn Editor.replace_ranges(mut e: Editor, at: doc_files.At, edits: Vec<TextEdit>, objects: Objects) fails { Error } {
+    let para = e.para(at)
+    let looks: u64 = 0
+    let slow: u64 = 0
+    let i = edits.len()
+    while i > 0 {
+        // Those that are in the same text are done together. From the end on, so that the offsets before them stay right.
+        let edit: view TextEdit = edits[i - 1]
+        if e.in_text(at.tree, para, edit) is .Some(place) {
+            let p: view doc_files.Piece = para.pieces[place]
+            let text = shown_text(e.xml(at.tree), p.node)
+            let from = i - 1
+            while from > 0 && edits[from - 1].part.start > p.start && can_type(e, edits[from - 1]) { from -= 1 }
+            let new = text_with(text, para.text, p.start, edits, Stretch { start: from, end: i })
+            e.docx.package.trees[at.tree].set_text(p.node, new)
+            i = from
+            continue
+        }
+        if e.text_of_edit(at.tree, para, edit, objects) is .Some(place) {
+            e.replace_inside(at, para, place, edit)?
+            i -= 1
+            continue
+        }
+        // Each of these reads the paragraph, which gets more pieces.
+        looks += (para.pieces.len() + slow * 4) * 8 + para.text.len() / 8
+        slow += 1
+        if looks > MAX_LOOKS { fail error("That is too many changes for block ${para.id}, which is very long. Change less of it at a time.") }
+        if objects == .Stay { e.replace_around(at, para.text, edit)? } else { e.replace_range(at, edit.part, edit.text)? }
+        i -= 1
+    }
+}
+
+priv fn can_type(e: Editor, edit: TextEdit) -> bool { !e.track && edit.part.start < edit.part.end && is_plain(edit.text) }
+
+/// The piece whose text an edit changes without a change to anything else.
+priv fn Editor.in_text(e: Editor, tree: u64, para: doc_files.Para, edit: TextEdit) -> Option<u64> {
+    if !can_type(e, edit) { return .None }
+    let place = text_around(e, tree, para, edit.part)?
+    // What would be left without any text goes away instead.
+    if edit.text.is_empty() && para.pieces[place].start == edit.part.start { return .None }
+    .Some(place)
+}
+
+/// The piece with all of the text that a tracked edit is about, when that can be done without a look at the rest of the paragraph.
+priv fn Editor.text_of_edit(e: Editor, tree: u64, para: doc_files.Para, edit: TextEdit, objects: Objects) -> Option<u64> {
+    if !e.track { return .None }
+    let part = edit.part
+    let place = piece_with(para, part.start)?
+    let p: view doc_files.Piece = para.pieces[place]
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    if !(p.kind is .Text) || p.field is .Some(_) || part.end > p.end || !x.is(p.node, "t") || !x.is_inside(p.run, p.node) { return .None }
+    if part.start == part.end {
+        // Text at the end of an element takes its look from there, and what is after it has a say as well.
+        if part.start == p.start || edit.text.is_empty() || e.is_in_own_insertion(tree, p.run) { return .None }
+    } else if objects == .Stay {
+        for c in para.text[part.start..part.end].chars() { if is_kept(c) { return .None } }
+    }
+    .Some(place)
+}
+
+/// The last piece with text that starts at an offset or before it and ends after it.
+priv fn piece_with(para: doc_files.Para, offset: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = para.pieces.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if para.pieces[middle].start <= offset { low = middle + 1 } else { high = middle }
+    }
+    while low > 0 {
+        low -= 1
+        if para.pieces[low].end > offset { return .Some(low) }
+        if para.pieces[low].start < para.pieces[low].end { return .None }
+    }
+    .None
+}
+
+/// Does a tracked edit of a part of the text of one element. The paragraph may have other edits after it already. This gives the
+/// same as [[Editor.replace_range]], but doesn't read the paragraph again.
+priv fn Editor.replace_inside(mut e: Editor, at: doc_files.At, para: doc_files.Para, place: u64, edit: TextEdit) fails { Error } {
+    let p: view doc_files.Piece = para.pieces[place]
+    let run = p.run
+    let node = p.node
+    let part = edit.part
+    // What is left of the text, as edits after this one may have taken some.
+    let left = chars_in(shown_text(e.xml(at.tree), node))
+    let before = chars_in(para.text[p.start..part.start])
+    let end = before + chars_in(para.text[part.start..part.end])
+    let follower: Option<office_files.NodeId> = .None
+    if end < left {
+        let rest = cut_text(mut e.docx.package.trees[at.tree], node, end, left)?
+        follower = .Some(split_run(mut e.docx.package.trees[at.tree], run, rest)?)
+    } else {
+        for i in place + 1..para.pieces.len() {
+            let other: view doc_files.Piece = para.pieces[i]
+            if other.start >= other.end { continue }
+            if e.xml(at.tree).is_inside(run, other.node) { let _ = split_run(mut e.docx.package.trees[at.tree], run, other.node)? }
+            break
+        }
+        // An edit after this one took the rest of the text along.
+        follower = e.xml(at.tree).next_element(run)
+    }
+    let new = Run { text: edit.text.clone() }
+    if part.start == part.end {
+        e.insert_after_run(at, RunPlace { anchor: run, next: follower, base: Base { node: .Some(run) } }, [new])?
+        return
+    }
+    let own = run
+    if before > 0 {
+        let middle = cut_text(mut e.docx.package.trees[at.tree], node, before, end)?
+        own = split_run(mut e.docx.package.trees[at.tree], run, middle)?
+    } else {
+        let i = place
+        while i > 0 {
+            i -= 1
+            let other: view doc_files.Piece = para.pieces[i]
+            if other.run != run { break }
+            if other.start < other.end {
+                own = split_run(mut e.docx.package.trees[at.tree], run, node)?
+                break
+            }
+        }
+    }
+    if !edit.text.is_empty() { e.insert_after_run(at, RunPlace { anchor: own, base: Base { node: .Some(own) }, stays: true }, [new])? }
+    e.mark_deleted(at, own)?
+}
+
+/// The text of an element after some edits. It starts at `start` in the text of its paragraph.
+priv fn text_with(shown: str, whole: str, start: u64, edits: Vec<TextEdit>, which: Stretch) -> str {
+    let out = ""
+    // How far the text is copied, and which character of the paragraph that is.
+    let copied: u64 = 0
+    let place = start
+    for i in which.start..which.end {
+        let part = edits[i].part
+        let from = text_place(shown[copied..], chars_in(whole[place..part.start])) + copied
+        out.push(shown[copied..from])
+        out.push(edits[i].text)
+        copied = text_place(shown[from..], chars_in(whole[part.start..part.end])) + from
+        place = part.end
+    }
+    out.push(shown[copied..])
+    out
+}
+
+/// Replaces a stretch but keeps the pictures, notes and breaks in it.
+priv fn Editor.replace_around(mut e: Editor, at: doc_files.At, old: str, edit: TextEdit) fails { Error } {
+    let spans: Vec<Stretch> = []
+    let from = edit.part.start
+    let place = from
+    for c in old[edit.part.start..edit.part.end].chars() {
+        let next = place + std.text.scalar_len(old.byte(place))
+        if is_kept(c) {
+            if from < place { spans.push(Stretch { start: from, end: place }) }
+            from = next
+        }
+        place = next
+    }
+    if from < edit.part.end { spans.push(Stretch { start: from, end: edit.part.end }) }
+    if spans.is_empty() {
+        e.replace_range(at, Stretch { start: edit.part.start, end: edit.part.start }, edit.text)?
+        return
+    }
+    let i = spans.len() - 1
+    while i > 0 {
+        e.delete_range(at, spans[i])?
+        i -= 1
+    }
+    e.replace_range(at, spans[0], edit.text)?
+}
+
+/// Formats some stretches of a paragraph, which are in order and don't touch.
+fn Editor.format_ranges(mut e: Editor, at: doc_files.At, parts: Vec<Stretch>, f: TextFormat) fails { Error } {
+    if parts.len() == 1 {
+        e.format_range(at, parts[0], f)?
+        return
+    }
+    let para = e.para(at)
+    for i in 0..parts.len() {
+        // From the end on, so that the pieces before stay as they are.
+        let part = parts[parts.len() - 1 - i]
+        if part.start >= part.end { continue }
+        e.run_end(at.tree, para, part.end)?
+        e.run_end(at.tree, para, part.start)?
+    }
+    para = e.para(at)
+    let first: u64 = 0
+    for part in parts {
+        if part.start >= part.end { continue }
+        while first < para.pieces.len() && para.pieces[first].start < part.start { first += 1 }
+        e.format_pieces(at, para, first, Look { part, format: f.clone() })?
+    }
+}
+
+/// Makes a run end at an offset, like [[Editor.boundary]]. The paragraph may have been split at later offsets since it was read.
+priv fn Editor.run_end(mut e: Editor, tree: u64, para: doc_files.Para, offset: u64) fails { Error } {
+    let .Some(place) = piece_with(para, offset) else { return }
+    let p: view doc_files.Piece = para.pieces[place]
+    if p.start < offset {
+        if !(p.kind is .Text) { return }
+        let left = chars_in(shown_text(e.xml(tree), p.node))
+        let before = chars_in(para.text[p.start..offset])
+        if before >= left { return }
+        let rest = cut_text(mut e.docx.package.trees[tree], p.node, before, left)?
+        let _ = split_run(mut e.docx.package.trees[tree], p.run, rest)?
+        return
+    }
+    let i = place
+    while i > 0 {
+        i -= 1
+        let other: view doc_files.Piece = para.pieces[i]
+        if other.run != p.run { return }
+        if other.start < other.end {
+            if e.xml(tree).is_inside(p.run, p.node) { let _ = split_run(mut e.docx.package.trees[tree], p.run, p.node)? }
+            return
+        }
+    }
+}
+
+
+pub fn Editor.format_range(mut e: Editor, at: doc_files.At, part: Stretch, f: TextFormat) fails { Error } {
+    let para = e.para(at)
+    check_offset(para, part.start)?
+    check_offset(para, part.end)?
+    if part.start >= part.end {
+        if para.text.is_empty() { format_mark(mut e.docx.package.trees[at.tree], at.node, f)? }
+        return
+    }
+    e.boundary(at, part.start)?
+    e.boundary(at, part.end)?
+    e.format_pieces(at, e.para(at), 0, Look { part, format: f.clone() })?
+}
+
+/// The format for a part of a paragraph.
+priv struct Look { part: Stretch, format: TextFormat }
+
+/// Formats the runs in a part of a paragraph, where runs begin and end. `first` is a piece before which none is in the part.
+priv fn Editor.format_pieces(mut e: Editor, at: doc_files.At, para: doc_files.Para, first: u64, look: Look) fails { Error } {
+    let runs: Vec<office_files.NodeId> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in first..para.pieces.len() {
+        let p: view doc_files.Piece = para.pieces[i]
+        if p.start > look.part.end { break }
+        if p.start >= look.part.start && p.end <= look.part.end && p.start < p.end && !(p.kind is .Math(_)) && seen.insert(p.run.index()) { runs.push(p.run) }
+    }
+    for run in runs { e.format_run(at.tree, run, look.format, .Tracked)? }
+    if look.format.link is .Some(link) { e.set_link(at, runs, link)? }
+}
+
+/// Formats the mark of a paragraph, which is what text typed into an empty paragraph looks like.
+priv fn format_mark(mut x: office_files.Xml, para: office_files.NodeId, f: TextFormat) fails { Error } {
+    let settings = x.ensure_first(para, "pPr")
+    let props = ensure_prop(mut x, settings, "rPr", PARA_ORDER)
+    format_run_props(mut x, props, f)?
+}
+
+priv fn Editor.set_link(mut e: Editor, at: doc_files.At, runs: Vec<office_files.NodeId>, link: str) fails { Error } {
+    for run in runs {
+        if nearest(e.xml(at.tree), run, "hyperlink") is .Some(old) {
+            unlink(mut e.docx.package.trees[at.tree], old, run)
+            e.plain_link_look(at.tree, run)
+        }
+    }
+    if is_none_word(link) { return }
+    let wrapper: Option<office_files.NodeId> = .None
+    for run in runs {
+        e.look_like_link(at.tree, run)?
+        let follows = wrapper is .Some(_) && e.xml(at.tree).previous(run) == wrapper
+        if follows { if wrapper is .Some(w) { e.docx.package.trees[at.tree].append(w, run) } } else {
+            let new = e.link_element(at.tree, link)?
+            e.docx.package.trees[at.tree].wrap(run, new)
+            wrapper = .Some(new)
+        }
+    }
+}
+
+/// Takes a run out of a link, which can stay around what is beside it.
+priv fn unlink(mut x: office_files.Xml, old: office_files.NodeId, run: office_files.NodeId) {
+    let child = child_with(x, old, run)
+    split_after(mut x, old, child)
+    let own = split_before(mut x, old, child)
+    x.unwrap(own)
+}
+
+/// Changes the text of a paragraph and leaves the words that stay the same alone, with their formatting. Pictures, notes and
+/// page breaks stay. The result says how many of those there are.
+fn Editor.set_text(mut e: Editor, at: doc_files.At, wanted: str) -> u64 fails { Error } {
+    let para = e.para(at)
+    let kept: u64 = 0
+    for c in para.text.chars() { if is_kept(c) { kept += 1 } }
+    let new = ""
+    for c in wanted.chars() { if !is_kept(c) { new.push(std.text.from_scalar(c)) } }
+    let edits = word_edits(para.text, new)
+    // Many small changes of a long paragraph take longer than one large one.
+    if edits.len() > 1 && edits.len() * (para.pieces.len() * 8 + para.text.len() / 8) > MAX_LOOKS / 2 {
+        edits = [TextEdit { part: Stretch { start: 0, end: para.text.len() }, text: new }]
+    }
+    e.replace_ranges(at, edits, .Stay)?
+    kept
+}
+
+/// Ends the paragraph at an offset and starts a new one with the rest. Gives the new one.
+pub fn Editor.split(mut e: Editor, at: doc_files.At, offset: u64) -> doc_files.At fails { Error } {
+    check_offset(e.para(at), offset)?
+    e.boundary(at, offset)?
+    let para = e.para(at)
+    let follow = if offset == para.text.len() && offset > 0 { next_style(e.docx.formats.styles, para.props.style ?? "") } else { "" }
+    let tag = if e.track { e.change_tag("ins") } else { "" }
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let first: Option<office_files.NodeId> = .None
+    if piece_from(para, offset) is .Some(next) {
+        let node = para.pieces[next].run
+        let fields = field_spans(x, at.node)
+        let own = place_in(fields.runs, node)
+        let before: Option<u64> = if piece_before(para, offset) is .Some(i) { place_in(fields.runs, para.pieces[i].run) } else { .None }
+        for span in fields.spans {
+            if holds(span, own) && !holds(span, before) {
+                node = fields.runs[span.0]
+                own = .Some(span.0)
+            }
+        }
+        first = .Some(node)
+    }
+    let new = start_second(mut e.docx.package.trees[at.tree], at.node, follow, first)?
+    if !tag.is_empty() {
+        let x: view office_files.Xml = e.docx.package.trees[at.tree]
+        if !has_original(x, at.node) && (has_original(x, new) || !is_inserted(x, new)) {
+            let old = settings_before(mut e.docx.package.trees[at.tree], at.node)?
+            e.record_settings(at.tree, new, old)?
+            if e.xml(at.tree).child(at.node, "pPr") is .Some(props) { e.docx.package.trees[at.tree].remove_all(props, ["pPrChange"]) }
+        }
+        mark_paragraph(mut e.docx.package.trees[at.tree], at.node, tag)?
+    }
+    e.name_blocks(at.tree)
+    doc_files.At { tree: at.tree, node: new }
+}
+
+/// The style of a paragraph after one with a style. Nothing when it is the same.
+priv fn next_style(styles: doc_files.Styles, id: str) -> str {
+    let .Some(own) = styles.get(id) else { return "" }
+    if own.next is .Some(next) { if next != own.id && styles.has(next) { return next.clone() } }
+    ""
+}
+
+/// Makes the second half of a paragraph, from the run `first` on.
+priv fn start_second(mut x: office_files.Xml, para: office_files.NodeId, follow: str, first: Option<office_files.NodeId>) -> office_files.NodeId fails { Error } {
+    let new = x.element("p")
+    if x.child(para, "pPr") is .Some(props) {
+        let copy = copy_tree(mut x, props)?
+        x.remove_all(copy, ["sectPr", "pPrChange", "pageBreakBefore"])
+        if x.child(copy, "rPr") is .Some(mark) { x.remove_all(mark, ["ins", "del", "moveFrom", "moveTo", "rPrChange"]) }
+        if !follow.is_empty() {
+            x.clear(copy)
+            put_item(mut x, copy, "<w:pStyle w:val=\"${office_files.escape_attribute(follow, .Word)}\"/>", PARA_ORDER)?
+        }
+        x.append(new, copy)
+        // The section ends after the second half.
+        if x.child(props, "sectPr") is .Some(section) { x.put(copy, section, PARA_ORDER) }
+    }
+    if first is .Some(run) {
+        let node = run
+        while x.parent(node) is .Some(parent) {
+            if parent == para { break }
+            node = split_before(mut x, parent, node)
+        }
+        move_rest(mut x, .Some(node), new)
+    }
+    // The old end of the paragraph is the end of the second half.
+    move_mark(mut x, para, new)
+    x.insert_after(para, new)
+    new
+}
+
+/// Joins the next paragraph onto this one. Gives where they meet.
+pub fn Editor.join(mut e: Editor, at: doc_files.At) -> u64 fails { Error } {
+    if e.next_paragraph(at) is .None { fail error("There is no paragraph after this one to join.") }
+    let meet = e.para(at).text.len()
+    e.end_goes(at)?
+    meet
+}
+
+/// The paragraph right after this one. None when a table or nothing follows.
+fn Editor.next_paragraph(e: Editor, at: doc_files.At) -> Option<office_files.NodeId> {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let next = x.next_element(at.node)
+    while next is .Some(node) {
+        if x.is(node, "p") { return next }
+        if is_among(x.tag(node), ["tbl", "sdt", "sectPr"]) { return .None }
+        next = x.next_element(node)
+    }
+    .None
+}
+
+/// Takes away the end of a paragraph, or marks it as deleted when it isn't one of this author.
+fn Editor.end_goes(mut e: Editor, at: doc_files.At) fails { Error } {
+    if !e.track || e.is_own_end(at) {
+        if e.next_paragraph(at) is .Some(next) {
+            let keep = if e.para(at).text.is_empty() { Settings.OfNext } else { Settings.OfFirst }
+            e.absorb(at, next, keep)?
+            return
+        }
+    }
+    e.mark_end_deleted(at)?
+}
+
+/// Whether this author added the end of the paragraph in a tracked change.
+fn Editor.is_own_end(e: Editor, at: doc_files.At) -> bool {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    for mark in end_marks(x, at.node) { if e.is_own_insertion(x, mark) { return true } }
+    false
+}
+
+fn Editor.mark_end_deleted(mut e: Editor, at: doc_files.At) fails { Error } {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    for mark in end_marks(x, at.node) { if is_among(x.tag(mark), ["del", "moveFrom"]) { return } }
+    let tag = e.change_tag("del")
+    mark_paragraph(mut e.docx.package.trees[at.tree], at.node, tag)?
+}
+
+/// Which of two paragraphs gives the settings when they become one.
+@derive(Copy, Eq)
+enum Settings { OfFirst, OfNext }
+
+/// Puts the content and the end of the next paragraph onto this one, whose own end goes, with a section break in it.
+fn Editor.absorb(mut e: Editor, at: doc_files.At, next: office_files.NodeId, keep: Settings) fails { Error } {
+    e.drop_section(at)?
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    // The paragraph that is left when the changes are rejected has its settings from before.
+    let original: Option<office_files.NodeId> = if has_original(x, at.node) { .Some(at.node) } else if has_original(x, next) || !is_inserted(x, next) { .Some(next) } else { .None }
+    let kept = if keep == .OfFirst { at.node } else { next }
+    let old: Option<office_files.NodeId> = .None
+    if original is .Some(o) { if e.track && o != kept { old = .Some(settings_before(mut e.docx.package.trees[at.tree], o)?) } }
+    merge_paragraphs(mut e.docx.package.trees[at.tree], at.node, next, keep)
+    if old is .Some(o) { e.record_settings(at.tree, at.node, o)? }
+}
+
+priv fn merge_paragraphs(mut x: office_files.Xml, para: office_files.NodeId, next: office_files.NodeId, keep: Settings) {
+    if keep == .OfFirst {
+        move_mark(mut x, next, para)
+        if x.path(next, ["pPr", "sectPr"]) is .Some(section) {
+            let props = x.ensure_first(para, "pPr")
+            x.put(props, section, PARA_ORDER)
+        }
+    } else {
+        x.remove_all(para, ["pPr"])
+        if x.child(next, "pPr") is .Some(props) { if x.first_child(para) is .Some(first) { x.insert_before(first, props) } else { x.append(para, props) } }
+    }
+    let at = x.first_child(next)
+    while at is .Some(node) {
+        at = x.next(node)
+        if !x.is(node, "pPr") { x.append(para, node) }
+    }
+    x.detach(next)
+}
+
+/// Keeps what the settings of a paragraph were, unless they are the same now.
+fn Editor.record_settings(mut e: Editor, tree: u64, para: office_files.NodeId, old: office_files.NodeId) fails { Error } {
+    let tag = e.change_text("pPrChange", e.next_change + 1)
+    if keep_settings(mut e.docx.package.trees[tree], para, old, tag)? { e.next_change += 1 }
+}

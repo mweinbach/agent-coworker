@@ -1,0 +1,335 @@
+/// Comments with their threads, and footnotes.
+namespace doc_edit
+
+/// A comment and where it is.
+@derive(Eq, Show)
+pub struct Comment {
+    pub id: str,
+    pub author: str,
+    pub date: str,
+    pub text: str,
+    pub is_resolved: bool,
+    /// The comment that this one answers.
+    pub parent: Option<str>,
+    /// The first block that it is on.
+    pub block: Option<str>,
+    /// The text that it is about.
+    pub quote: str,
+}
+
+/// The bytes that all quotes together can have. Many comments on all of a long text would need more than there is.
+priv const MAX_QUOTES: u64 = 1 << 26
+
+/// What the document keeps about a comment in another part: whether it is done, and the last paragraph of the comment that it answers.
+@derive(Eq)
+priv struct ThreadEntry { is_done: bool, parent: str }
+
+/// Every comment, in the order of the comments part.
+pub fn comments(d: doc_files.Docx) -> Vec<Comment> {
+    let out = threads(d)
+    if out.is_empty() { return out }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..out.len() { places.insert(out[i].id.clone(), i) }
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let paras: Vec<doc_files.At> = []
+    let room = MAX_QUOTES
+    push_shown(x, d.main, d.body(), mut paras)
+    for at in paras {
+        let para = d.one_para(at)
+        for span in para.comments {
+            let .Some(i) = places.get_cloned(span.id) else { continue }
+            let quote = if span.start <= span.end && span.end <= para.text.len() { "${para.text[span.start..span.end]}" } else { "" }
+            if out[i].block is .None { out[i].block = .Some(para.id.clone()) } else if room > 0 { out[i].quote.push(" ") }
+            if quote.len() >= room { room = 0 } else {
+                out[i].quote.push(quote)
+                room -= quote.len() + 1
+            }
+        }
+    }
+    out
+}
+
+/// The comments with their texts, but without where they are.
+priv fn threads(d: doc_files.Docx) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    let .Some(tree) = d.related("comments") else { return out }
+    let entries = thread_entries(d)
+    let x: view office_files.Xml = d.package.trees[tree]
+    let by_para: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let parents: Vec<str> = []
+    for node in x.all(x.root(), "comment") {
+        let lines: Vec<str> = []
+        let paras: Vec<doc_files.At> = []
+        push_shown(x, tree, node, mut paras)
+        for at in paras { lines.push("${d.one_para(at).text.replace("\u{fffc}", "").trim()}") }
+        let entry = ThreadEntry { is_done: false, parent: "" }
+        if last_para(x, node) is .Some(last) { if x.attr(last, "paraId") is .Some(raw) {
+            let key = std.text.ascii_upper_str(raw)
+            if entries.get_cloned(key) is .Some(found) { entry = found }
+            by_para.insert(key, out.len())
+        } }
+        parents.push(entry.parent.clone())
+        let text = "${std.text.join(lines, "\n").trim()}"
+        out.push(Comment { id: x.attr(node, "id") ?? "", author: x.attr(node, "author") ?? "", date: x.attr(node, "date") ?? "", text, is_resolved: entry.is_done, parent: .None, block: .None, quote: "" })
+    }
+    // A reply is resolved with its thread.
+    let done: Vec<bool> = []
+    for comment in out { done.push(comment.is_resolved) }
+    for i in 0..out.len() {
+        if by_para.get_cloned(parents[i]) is .Some(p) {
+            out[i].parent = .Some(out[p].id.clone())
+            if done[p] { out[i].is_resolved = true }
+        }
+    }
+    out
+}
+
+/// What the document says about threads, by the id of the last paragraph of each comment in capitals.
+priv fn thread_entries(d: doc_files.Docx) -> std.BTreeMap<str, ThreadEntry> {
+    let out: std.BTreeMap<str, ThreadEntry> = std.BTreeMap.new()
+    let .Some(tree) = d.related("commentsExtended") else { return out }
+    let x: view office_files.Xml = d.package.trees[tree]
+    for item in x.elements(x.root()) {
+        let .Some(id) = x.attr(item, "paraId") else { continue }
+        let done = std.text.ascii_upper_str(x.attr(item, "done") ?? "")
+        out.insert(std.text.ascii_upper_str(id), ThreadEntry { is_done: done == "1" || done == "TRUE", parent: std.text.ascii_upper_str(x.attr(item, "paraIdParent") ?? "") })
+    }
+    out
+}
+
+fn last_para(x: office_files.Xml, comment: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.last_child(comment)
+    while at is .Some(node) {
+        if x.is(node, "p") { return at }
+        at = x.previous(node)
+    }
+    .None
+}
+
+priv fn no_comment(id: str) -> Error { error("There is no comment $id. Read the document with comments to see them.") }
+
+/// A number that no element with this name has as its id: the highest one plus 1, or 0 when there is none.
+fn next_id(x: office_files.Xml, tag: str) -> i64 {
+    let top: i64 = -1
+    for node in x.all(x.root(), tag) { if list_number(x, node, "id") is .Some(n) { top = std.num.max(top, std.num.min(n, 1_073_741_824)) } }
+    top + 1
+}
+
+fn Editor.comments_part(mut e: Editor) -> u64 fails { Error } { e.ensure_part("comments", "<w:comments $MAIN_NS/>")? }
+
+/// Adds a comment to the comments part, and gives its id.
+priv fn Editor.new_comment(mut e: Editor, text: str) -> str fails { Error } {
+    let shown = text.trim()
+    if shown.is_empty() { fail error("A comment needs text.") }
+    let tree = e.comments_part()?
+    let body = office_files.escape_attribute(e.style_id("annotation text", .Paragraph)?, .Word)
+    let mark = office_files.escape_attribute(e.style_id("annotation reference", .Character)?, .Word)
+    let id = "${next_id(e.xml(tree), "comment")}"
+    let paras = ""
+    let is_first = true
+    for line in shown.lines() {
+        let reference = if is_first { "<w:r><w:rPr><w:rStyle w:val=\"$mark\"/></w:rPr><w:annotationRef/></w:r>" } else { "" }
+        is_first = false
+        paras.push("<w:p><w:pPr><w:pStyle w:val=\"$body\"/></w:pPr>$reference<w:r>${run_content(line)}</w:r></w:p>")
+    }
+    let author = office_files.escape_attribute(e.options.author, .Word)
+    let date = office_files.escape_attribute(e.options.date, .Word)
+    let initials = office_files.escape_attribute(initials_of(e.options.author), .Word)
+    let node = fragment(mut e.docx.package.trees[tree], "<w:comment w:id=\"$id\" w:author=\"$author\" w:date=\"$date\" w:initials=\"$initials\">$paras</w:comment>")?
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].append(root, node)
+    e.docx.name_new_paragraphs(tree)
+    id
+}
+
+/// The first letters of up to three words.
+priv fn initials_of(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    let is_start = true
+    for c in name.chars() {
+        let is_space = std.text.is_whitespace(c)
+        if is_start && !is_space && count < 3 {
+            out.push(std.text.from_scalar(c))
+            count += 1
+        }
+        is_start = is_space
+    }
+    out
+}
+
+/// A comment in the comments part.
+fn Editor.comment_node(e: Editor, id: str) -> doc_files.At fails { Error } {
+    let .Some(tree) = e.docx.related("comments") else { fail no_comment(id) }
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let next = x.first_element(x.root())
+    while next is .Some(node) {
+        if x.is(node, "comment") && x.attr_is(node, "id", id) { return doc_files.At { tree, node } }
+        next = x.next_element(node)
+    }
+    fail no_comment(id)
+}
+
+/// The id that the entry of a comment in its thread goes by.
+priv fn Editor.comment_key(mut e: Editor, id: str) -> str fails { Error } {
+    let at = e.comment_node(id)?
+    let .Some(node) = last_para(e.xml(at.tree), at.node) else { fail error("The comment is damaged.") }
+    let last = doc_files.At { tree: at.tree, node }
+    let key = e.id_of(last)
+    e.docx.set_id(last, key)
+    key
+}
+
+/// The entry of a comment in the part about threads, which is made when there is none.
+fn Editor.thread(mut e: Editor, id: str) -> doc_files.At fails { Error } {
+    let key = e.comment_key(id)?
+    let tree = e.ensure_part("commentsExtended", "<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\"/>")?
+    if entry_of(e.xml(tree), key) is .Some(node) { return doc_files.At { tree, node } }
+    let node = fragment(mut e.docx.package.trees[tree], "<w15:commentEx w15:paraId=\"$key\" w15:done=\"0\"/>")?
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].append(root, node)
+    doc_files.At { tree, node }
+}
+
+/// The entry about a thread for the paragraph with this id.
+fn entry_of(x: office_files.Xml, key: str) -> Option<office_files.NodeId> {
+    let wanted = std.text.ascii_upper_str(key)
+    let next = x.first_element(x.root())
+    while next is .Some(node) {
+        if x.attr(node, "paraId") is .Some(id) { if std.text.ascii_upper_str(id) == wanted { return next } }
+        next = x.next_element(node)
+    }
+    .None
+}
+
+/// Adds a comment on part of a paragraph, and gives its id.
+fn Editor.add_comment(mut e: Editor, at: doc_files.At, part: Stretch, text: str) -> str fails { Error } {
+    if at.tree != e.docx.main { fail error("Comments go on the body of the document, not on headers, footers, or notes.") }
+    let id = e.new_comment(text)?
+    let _ = e.thread(id)?
+    let mark = office_files.escape_attribute(e.style_id("annotation reference", .Character)?, .Word)
+    let tree = at.tree
+    let first = fragment(mut e.docx.package.trees[tree], "<w:commentRangeStart w:id=\"$id\"/>")?
+    let last = fragment(mut e.docx.package.trees[tree], "<w:commentRangeEnd w:id=\"$id\"/>")?
+    let reference = fragment(mut e.docx.package.trees[tree], "<w:r><w:rPr><w:rStyle w:val=\"$mark\"/></w:rPr><w:commentReference w:id=\"$id\"/></w:r>")?
+    // The end first, so that the offset of the start still holds.
+    e.insert_nodes(at, part.end, [last, reference], .After)?
+    e.insert_nodes(at, part.start, [first], .Before)?
+    id
+}
+
+/// Adds an answer to a comment, and gives its id. Threads are one level deep: an answer to an answer joins the same thread.
+fn Editor.reply(mut e: Editor, to: str, text: str) -> str fails { Error } {
+    let root = ""
+    let is_known = false
+    for comment in threads(e.docx) {
+        if comment.id != to || is_known { continue }
+        is_known = true
+        root = if comment.parent is .Some(parent) { parent.clone() } else { comment.id.clone() }
+    }
+    if !is_known { fail no_comment(to) }
+    let key = e.comment_key(root)?
+    let _ = e.thread(root)?
+    let id = e.new_comment(text)?
+    let entry = e.thread(id)?
+    e.docx.package.trees[entry.tree].set_attr(entry.node, "w15:paraIdParent", key)
+    copy_marks(mut e.docx.package.trees[e.docx.main], root, id)?
+    id
+}
+
+priv const COMMENT_MARKS: [str; 3] = ["commentRangeStart", "commentRangeEnd", "commentReference"]
+
+/// Marks the text of one comment for another one too.
+priv fn copy_marks(mut x: office_files.Xml, from: str, to: str) fails { Error } {
+    let marks: Vec<office_files.NodeId> = []
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        if is_among(x.tag(node), COMMENT_MARKS) { if x.attr_is(node, "id", from) { marks.push(node) } }
+        at = x.next_inside(x.root(), node)
+    }
+    for node in marks {
+        let source = node
+        if x.is(node, "commentReference") { if x.parent(node) is .Some(run) { source = run } }
+        let copy = copy_tree(mut x, source)?
+        let target = if source == node { copy } else { x.child(copy, "commentReference") ?? copy }
+        x.set_attr(target, "w:id", to)
+        x.insert_after(source, copy)
+    }
+}
+
+fn Editor.resolve_comment(mut e: Editor, id: str, is_resolved: bool) fails { Error } {
+    let entry = e.thread(id)?
+    e.docx.package.trees[entry.tree].set_attr(entry.node, "w15:done", if is_resolved { "1" } else { "0" })
+}
+
+/// Deletes a comment and the answers to it.
+fn Editor.delete_comment(mut e: Editor, id: str) fails { Error } {
+    let _ = e.comment_node(id)?
+    let going: std.BTreeSet<str> = std.BTreeSet.new()
+    for comment in threads(e.docx) { if comment.id == id || comment.parent == .Some(id.clone()) { let _ = going.insert(comment.id.clone()) } }
+    remove_marks(mut e.docx.package.trees[e.docx.main], going)
+    e.drop_comments(going)
+}
+
+/// Takes the marks of comments out of the text.
+priv fn remove_marks(mut x: office_files.Xml, ids: std.BTreeSet<str>) {
+    let marks: Vec<office_files.NodeId> = []
+    let at = x.next_inside(x.root(), x.root())
+    while at is .Some(node) {
+        if is_among(x.tag(node), COMMENT_MARKS) { if ids.contains(x.attr(node, "id") ?? "") { marks.push(node) } }
+        at = x.next_inside(x.root(), node)
+    }
+    for node in marks {
+        let parent = x.parent(node)
+        x.detach(node)
+        let .Some(run) = parent else { continue }
+        if x.is(run, "r") { if run_is_empty(x, run) { x.detach(run) } }
+    }
+}
+
+/// Takes comments out of the comments part, with their entries in threads.
+fn Editor.drop_comments(mut e: Editor, ids: std.BTreeSet<str>) {
+    if ids.is_empty() { return }
+    let .Some(tree) = e.docx.related("comments") else { return }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for node in e.xml(tree).all(e.xml(tree).root(), "comment") {
+        if !ids.contains(e.xml(tree).attr(node, "id") ?? "") { continue }
+        if last_para(e.xml(tree), node) is .Some(last) { let _ = keys.insert(std.text.ascii_upper_str(e.docx.id_of(tree, last))) }
+        e.docx.package.trees[tree].detach(node)
+    }
+    let .Some(extended) = e.docx.related("commentsExtended") else { return }
+    for entry in e.xml(extended).elements(e.xml(extended).root()) {
+        if keys.contains(std.text.ascii_upper_str(e.xml(extended).attr(entry, "paraId") ?? "")) { e.docx.package.trees[extended].detach(entry) }
+    }
+}
+
+/// The part with the footnotes or the endnotes, which is made when the document has none. `note` is `footnote` or `endnote`.
+fn Editor.notes_part(mut e: Editor, note: str) -> u64 fails { Error } {
+    let line = "<w:p><w:pPr><w:spacing w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr><w:r>"
+    let first = "<w:$note w:type=\"separator\" w:id=\"-1\">$line<w:separator/></w:r></w:p></w:$note>"
+    let second = "<w:$note w:type=\"continuationSeparator\" w:id=\"0\">$line<w:continuationSeparator/></w:r></w:p></w:$note>"
+    e.ensure_part("${note}s", "<w:${note}s $MAIN_NS>$first$second</w:${note}s>")?
+}
+
+/// The next free id for a note in a tree.
+fn next_note(x: office_files.Xml, note: str) -> i64 { std.num.max(next_id(x, note), 1) }
+
+/// Adds a footnote whose mark goes to an offset.
+fn Editor.add_footnote(mut e: Editor, at: doc_files.At, offset: u64, text: str) fails { Error } {
+    if at.tree != e.docx.main { fail error("Footnotes go in the body of the document.") }
+    let tree = e.notes_part("footnote")?
+    let style = office_files.escape_attribute(e.style_id("footnote text", .Paragraph)?, .Word)
+    let mark = office_files.escape_attribute(e.style_id("footnote reference", .Character)?, .Word)
+    let id = next_note(e.xml(tree), "footnote")
+    let look = "<w:rPr><w:rStyle w:val=\"$mark\"/></w:rPr>"
+    let node = fragment(mut e.docx.package.trees[tree], "<w:footnote w:id=\"$id\"><w:p><w:pPr><w:pStyle w:val=\"$style\"/></w:pPr><w:r>$look<w:footnoteRef/></w:r><w:r>${run_content(" ${text.trim()}")}</w:r></w:p></w:footnote>")?
+    let root = e.xml(tree).root()
+    e.docx.package.trees[tree].append(root, node)
+    e.docx.name_new_paragraphs(tree)
+    let run = fragment(mut e.docx.package.trees[at.tree], "<w:r>$look<w:footnoteReference w:id=\"$id\"/></w:r>")?
+    if e.track {
+        let tag = e.change_tag("ins")
+        run = wrapped(mut e.docx.package.trees[at.tree], run, tag)?
+    }
+    e.insert_nodes(at, offset, [run], .After)?
+}

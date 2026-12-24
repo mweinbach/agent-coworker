@@ -1,0 +1,177 @@
+/// Documents for tests, and what they show.
+namespace doc_edit
+
+/// A text with `**bold**`, `*italic*` and `[links](https://example.com/)` as runs.
+fn sample_runs(text: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = "${text[at..]}"
+        let mark = if rest.starts_with("**") { "**" } else if rest.starts_with("*") { "*" } else if rest.starts_with("[") { "](" } else { "" }
+        let end: Option<u64> = .None
+        if !mark.is_empty() { end = try rest.find_from(mark, mark.len() / 2 + 1) }
+        let .Some(stop) = end else {
+            at += 1
+            continue
+        }
+        if from < at { out.push(Run { text: "${text[from..at]}" }) }
+        if mark == "](" {
+            let close = rest.find_from(")", stop) catch { NotFound { .. } => rest.len() - 1 }
+            out.push(Run { text: "${rest[1..stop]}", format: TextFormat { link: .Some("${rest[stop + 2..close]}") } })
+            at += close + 1
+        } else {
+            let format = if mark == "**" { TextFormat { bold: .Some(true) } } else { TextFormat { italic: .Some(true) } }
+            out.push(Run { text: "${rest[mark.len()..stop]}", format })
+            at += stop + mark.len()
+        }
+        from = at
+    }
+    if from < text.len() { out.push(Run { text: "${text[from..]}" }) }
+    out
+}
+
+/// Blocks from text with an empty line between them: headings, lists, tables and paragraphs as in simple Markdown.
+fn sample_blocks(text: str) -> Vec<BlockSpec> {
+    let out: Vec<BlockSpec> = []
+    for part in text.split("\n\n") {
+        if part.trim().is_empty() { continue }
+        let lines = part.lines()
+        if part.starts_with("#") {
+            let level: u64 = 0
+            while part.byte(level) == '#' { level += 1 }
+            out.push(.Heading(HeadingSpec { runs: sample_runs("${part[level..].trim()}"), level }))
+        } else if part.starts_with("- ") || part.starts_with("1. ") {
+            let items: Vec<ListItem> = []
+            for line in lines {
+                let shown = "${line.trim()}"
+                let at = shown.find(" ") catch { NotFound { .. } => 0 }
+                items.push(ListItem { runs: sample_runs("${shown[at + 1..]}"), level: (line.len() - shown.len()) / 2 })
+            }
+            out.push(.List(ListSpec { ordered: part.starts_with("1"), items }))
+        } else if part.starts_with("|") {
+            let rows: Vec<Vec<CellSpec>> = []
+            for line in lines {
+                if line.starts_with("|--") { continue }
+                let cells: Vec<CellSpec> = []
+                let words = line.split("|")
+                for i in 1..words.len() - 1 { cells.push(CellSpec { runs: sample_runs("${words[i].trim()}") }) }
+                rows.push(cells)
+            }
+            out.push(.Table(TableSpec { rows }))
+        } else { out.push(.Paragraph(ParagraphSpec { runs: sample_runs(part) })) }
+    }
+    out
+}
+
+fn sample_options(track: bool) -> EditOptions {
+    let pictures: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    // As much of a picture of 40 by 20 pixels as is read of it.
+    let dot = std.bytes.Bytes.new()
+    dot.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 40, 0, 0, 0, 20, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+    pictures.insert("dot.png", std.bytes.Bytes.into_vec(dot))
+    EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", track: .Some(track), pictures }
+}
+
+/// A new document with [[sample_blocks]].
+fn sample(text: str) -> Vec<u8> fails { Error } {
+    create(NewDocument { blocks: sample_blocks(text), footer: .Some(BandSpec {}), title: if text.is_empty() { .Some(" ") } else { .None } }, sample_options(false))?.bytes
+}
+
+/// Operations from JSON with single quotes.
+fn sample_ops(text: str) -> Vec<Op> fails { Error } {
+    let value = std.json.Value.parse(text.replace("'", "\"")) catch { std.json.Bad { .. } => fail error("The test has bad JSON: $text") }
+    read_ops(value)?
+}
+
+fn run_sample(bytes: [u8], ops: str, track: bool) -> Edited fails { Error } { apply(bytes, sample_ops(ops)?, sample_options(track))? }
+
+/// The message of a change that fails.
+fn failure_of(bytes: [u8], ops: str) -> str {
+    let _ = run_sample(bytes, ops, false) catch { Error { message } => return message }
+    "It worked."
+}
+
+fn ids_of(bytes: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let d = open_file(bytes)?
+    for block in d.body_blocks() { out.push(block.id().to_owned()) }
+    out
+}
+
+/// What a file shows, much like Markdown.
+fn shown_in(bytes: [u8]) -> str fails { Error } { shown(open_file(bytes)?) }
+
+fn shown(d: doc_files.Docx) -> str {
+    let out = shown_blocks(d, d.body_blocks())
+    for kind in ["footnotes", "endnotes"] {
+        for note in d.notes(kind).list { if note.id != "-1" && note.id != "0" { out.push("\n[^${note.id}]: ${shown_line(d, note.blocks)}\n") } }
+    }
+    out
+}
+
+fn shown_blocks(d: doc_files.Docx, blocks: Vec<doc_files.Block>) -> str {
+    let out = ""
+    let was_list = false
+    for block in blocks {
+        let is_list = false
+        let text = ""
+        if block.para() is .Some(para) {
+            text = shown_para(para)
+            if para.props.outline is .Some(level) { text = "${"######"[0..std.num.min(level + 1, 6)]} $text" }
+            else if para.label is .Some(label) {
+                is_list = true
+                let indent = "                  "[0..2 * (para.props.num_level ?? 0)]
+                text = if label.is_bullet { "$indent- $text" } else { "$indent${label.text} $text" }
+            }
+        } else if block.table() is .Some(table) { text = shown_table(d, table) }
+        // An empty paragraph shows nothing.
+        if text.trim().is_empty() { continue }
+        if !out.is_empty() && !(was_list && is_list) { out.push("\n") }
+        out.push(text)
+        out.push("\n")
+        was_list = is_list
+    }
+    out
+}
+
+fn shown_para(para: doc_files.Para) -> str {
+    let out = ""
+    for piece in para.pieces {
+        match piece.kind {
+            .Object(i) => out.push("[picture: ${para.objects[i.to_u64()].alt}]")
+            .Footnote => out.push("[^${para.detail_of(piece) ?? "?"}]")
+            .Text | .Tab | .Break | .Field => out.push(para.text[piece.start..piece.end])
+            _ => {}
+        }
+    }
+    out
+}
+
+fn shown_line(d: doc_files.Docx, blocks: Vec<doc_files.Block>) -> str {
+    let out = ""
+    for block in blocks {
+        let text = if block.para() is .Some(para) { shown_para(para) } else { "table" }
+        if !out.is_empty() && !text.is_empty() { out.push(" / ") }
+        out.push(text.trim())
+    }
+    out
+}
+
+fn shown_table(d: doc_files.Docx, table: doc_files.Table) -> str {
+    let out = ""
+    for r in 0..table.rows.len() {
+        out.push("|")
+        for cell in table.rows[r].cells {
+            out.push(if cell.rows == 0 { " ^ |" } else { " ${shown_line(d, cell.blocks)} |" })
+            for _ in 1..cell.span { out.push(" < |") }
+        }
+        out.push("\n")
+    }
+    "${out.trim()}"
+}
+
+test "a sample shows what it was made of" {
+    let text = "Intro with **bold** and [link](https://example.com/) text.\n\n## Part\n\n- one\n- two\n  - three\n\n1. a\n2. b\n\n| A | B |\n| 1 | 2 |"
+    assert shown_in(sample(text)?)? == "Intro with bold and link text.\n\n## Part\n\n- one\n- two\n  - three\n1. a\n2. b\n\n| A | B |\n| 1 | 2 |\n"
+}

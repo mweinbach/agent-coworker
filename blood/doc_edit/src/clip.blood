@@ -1,0 +1,511 @@
+/// Copies content with everything in it, and pastes it in the same document or another one.
+namespace doc_edit
+
+/// Part of a paragraph to copy.
+@derive(Copy, Eq, Show)
+pub struct CopyRange { pub at: doc_files.At, pub part: Stretch }
+
+/// A place in the text of a paragraph.
+@derive(Copy, Eq, Show)
+pub struct Caret { pub at: doc_files.At, pub offset: u64 }
+
+/// Whether pasted content was copied from the same document.
+@derive(Copy, Eq, Show)
+pub enum Source { ThisDocument, OtherDocument }
+
+/// Whether the first and the last paragraph were copied from end to end. Then they keep their settings where they don't join other text.
+@derive(Copy, Eq)
+struct Whole { first: bool, last: bool }
+
+/// Content copied from a document: a small document of its own, with what was copied in its body and only the other parts that this needs.
+pub struct Copied {
+    pub docx: doc_files.Docx,
+    nodes: Vec<office_files.NodeId>,
+    whole: Whole,
+    /// The numbers of list items, which depend on what was before them.
+    numbers: std.BTreeMap<office_files.NodeId, i64>,
+}
+
+/// Copies a range of text from each of these paragraphs. Paragraphs beside each other come with the tables and section breaks between them, and others by themselves.
+pub fn Editor.copy_ranges(e: Editor, ranges: Vec<CopyRange>) -> Copied fails { Error } {
+    let picked = e.pick(ranges)?
+    let first = ranges[0]
+    let last = ranges[ranges.len() - 1]
+    let numbers = e.numbers_in(first.at.tree, picked.nodes)
+    let whole = Whole { first: e.is_whole(first), last: e.is_whole(last) }
+    let small = e.small_document(first.at.tree, picked.nodes)?
+    let c = Editor.new(move small, EditOptions { author: e.options.author.clone(), date: e.options.date.clone(), track: .Some(false) })
+    let by_node = numbered(c.xml(c.docx.main), c.docx.body(), numbers)
+    let nodes = c.trim(first.part.start, last.part.end, picked.is_apart)?
+    if by_node.get_cloned(c.first_block()) is .Some(n) { by_node.insert(nodes[0], n) }
+    finished_copy(move c, move nodes, whole, move by_node)
+}
+
+/// The blocks to copy, and whether they aren't beside each other.
+priv struct Picked { nodes: Vec<office_files.NodeId>, is_apart: bool }
+
+priv fn Editor.pick(e: Editor, ranges: Vec<CopyRange>) -> Picked fails { Error } {
+    if ranges.is_empty() { fail error("Nothing is selected.") }
+    let first = ranges[0].at
+    let last = ranges[ranges.len() - 1].at
+    for range in ranges { if range.at.tree != first.tree || !e.xml(first.tree).is(range.at.node, "p") { fail error("Only paragraphs of one part can be copied together.") } }
+    let out = Picked { nodes: [first.node], is_apart: false }
+    if ranges.len() == 1 { return out }
+    if e.between(first, last) is .Some(between) { for node in between { out.nodes.push(node) } } else {
+        out.is_apart = true
+        for i in 1..ranges.len() - 1 { out.nodes.push(ranges[i].at.node) }
+    }
+    out.nodes.push(last.node)
+    out
+}
+
+/// The first block in the body.
+priv fn Editor.first_block(c: Editor) -> office_files.NodeId { c.xml(c.docx.main).first_element(c.docx.body()) ?? c.docx.body() }
+
+/// The numbers by the paragraphs in a body, which are in the same order.
+priv fn numbered(x: office_files.Xml, body: office_files.NodeId, numbers: Vec<Option<i64>>) -> std.BTreeMap<office_files.NodeId, i64> {
+    let out: std.BTreeMap<office_files.NodeId, i64> = std.BTreeMap.new()
+    if numbers.is_empty() { return out }
+    let paras = x.find_all(body, "p")
+    for i in 0..std.num.min(paras.len(), numbers.len()) { if numbers[i] is .Some(n) { out.insert(paras[i], n) } }
+    out
+}
+
+/// Leaves only what was selected of the first and the last paragraph. Gives the blocks. The start of a first paragraph that was cut stays in the body, but isn't one of them.
+priv fn Editor.trim(mut c: Editor, start: u64, end: u64, is_apart: bool) -> Vec<office_files.NodeId> fails { Error } {
+    let main = c.docx.main
+    let out = c.xml(main).elements(c.docx.body())
+    let last = out[out.len() - 1]
+    // A section break stays where it is when its paragraph is one of several that aren't beside each other.
+    if is_apart { for node in out { if node != last { drop_break(mut c.docx.package.trees[main], node) } } }
+    let rest = c.split(doc_files.At { tree: main, node: last }, end)?
+    c.docx.package.trees[main].detach(rest.node)
+    if start > 0 { out[0] = c.split(doc_files.At { tree: main, node: out[0] }, start)?.node }
+    drop_halves(mut c.docx.package.trees[main], out)
+    out
+}
+
+priv fn drop_break(mut x: office_files.Xml, para: office_files.NodeId) { if x.child(para, "pPr") is .Some(props) { x.remove_all(props, ["sectPr"]) } }
+
+priv fn finished_copy(move c: Editor, move nodes: Vec<office_files.NodeId>, whole: Whole, move numbers: std.BTreeMap<office_files.NodeId, i64>) -> Copied { Copied { docx: move c.docx, nodes, whole, numbers } }
+
+/// Half a field or half a bookmark would be damage where it is pasted.
+priv fn drop_halves(mut x: office_files.Xml, nodes: Vec<office_files.NodeId>) {
+    let fields = field_runs(x, nodes)
+    let inside: Vec<office_files.NodeId> = []
+    for node in nodes { add_all(mut inside, x.descendants(node)) }
+    let marks = unpaired(x, inside)
+    for node in fields.starts { x.detach(node) }
+    for node in fields.ends { x.detach(node) }
+    for node in marks { x.detach(node) }
+}
+
+priv fn Editor.is_whole(e: Editor, range: CopyRange) -> bool { range.part.start == 0 && range.part.end > 0 && range.part.end == e.para(range.at).text.len() }
+
+/// The number of each paragraph in these blocks that is an item of a list with numbers. An item's number depends on all the ones before it.
+priv fn Editor.numbers_in(e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) -> Vec<Option<i64>> {
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let paras = all_paragraphs_deep(x, nodes)
+    let has_numbers = false
+    for node in paras {
+        if e.para(doc_files.At { tree, node }).label is .Some(label) { if !label.is_bullet { has_numbers = true } }
+        if has_numbers { break }
+    }
+    if !has_numbers { return [] }
+    let known: std.BTreeMap<office_files.NodeId, i64> = std.BTreeMap.new()
+    let blocks = if tree == e.docx.main { e.docx.body_blocks() } else { e.docx.part_blocks(tree) }
+    note_numbers(e.docx.formats.numbering, blocks, mut known)
+    let out: Vec<Option<i64>> = []
+    for node in paras { out.push(known.get_cloned(node)) }
+    out
+}
+
+/// Every paragraph in some blocks, also those in text boxes.
+priv fn all_paragraphs_deep(x: office_files.Xml, nodes: Vec<office_files.NodeId>) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for node in nodes {
+        if x.is(node, "p") { out.push(node) }
+        add_all(mut out, x.find_all(node, "p"))
+    }
+    out
+}
+
+priv fn note_numbers(numbering: doc_files.Numbering, blocks: Vec<doc_files.Block>, mut out: std.BTreeMap<office_files.NodeId, i64>) {
+    for block in blocks {
+        if block.table() is .Some(table) {
+            for row in table.rows { for cell in row.cells { note_numbers(numbering, cell.blocks, mut out) } }
+            continue
+        }
+        let .Some(p) = block.para() else { continue }
+        let .Some(label) = p.label else { continue }
+        if label.is_bullet { continue }
+        let .Some(id) = p.props.num_id else { continue }
+        let .Some(level) = numbering.level(id, p.props.num_level ?? 0) else { continue }
+        if level.format != "decimal" { continue }
+        if last_number(label.text) is .Some(n) { out.insert(p.node, n) }
+    }
+}
+
+/// The last number in a label such as `(2.13)`.
+priv fn last_number(text: str) -> Option<i64> {
+    let end = text.len()
+    while end > 0 && !is_digit(text.byte(end - 1)) { end -= 1 }
+    let start = end
+    while start > 0 && is_digit(text.byte(start - 1)) { start -= 1 }
+    let n: Option<i64> = try std.num.parse_i64(text[start..end])
+    n
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The parts that a document's main part leads to and that what is copied can need.
+priv const LOOK_KINDS: [str; 4] = ["styles", "numbering", "settings", "theme"]
+
+/// A document with copies of these blocks in its body. Its part has the name of the part that they are from, so what they refer to keeps its ids.
+priv fn Editor.small_document(e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) -> doc_files.Docx fails { Error } {
+    let from: view office_files.Package = e.docx.package
+    let x: view office_files.Xml = from.trees[tree]
+    let name = e.docx.part_of(tree)
+    let kinds = LOOK_KINDS.to_vec()
+    if any_inside(x, nodes, ["footnoteReference"]) { kinds.push("footnotes") }
+    if any_inside(x, nodes, ["endnoteReference"]) { kinds.push("endnotes") }
+    if any_inside(x, nodes, ["commentReference"]) {
+        kinds.push("comments")
+        kinds.push("commentsExtended")
+    }
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    wanted.insert(office_files.relations_path(name))
+    wanted.insert(from.spelled("[Content_Types].xml"))
+    let links: Vec<(str, str)> = []
+    let queue: Vec<str> = []
+    for r in e.docx.relations(e.docx.main) {
+        if r.path == "" || !from.has(r.path) { continue }
+        for kind in kinds {
+            if !r.is(kind) || !wanted.insert("${r.path}") { continue }
+            links.push(("$kind", "${r.path}"))
+            wanted.insert(office_files.relations_path(r.path))
+            if is_among(kind, ["footnotes", "endnotes", "comments"]) { for other in relations_of(from, r.path) { if other.path != "" { queue.push("${other.path}") } } }
+        }
+    }
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for node in nodes { for use in x.relation_uses(node) { used.insert("${use.id}") } }
+    for r in e.docx.relations(tree) { if r.path != "" && used.contains(r.id) { queue.push("${r.path}") } }
+    while queue.try_pop() is .Some(path) {
+        // What leads back to the document itself doesn't come along.
+        if !from.has(path) || path == name || e.docx.tree_of(path).is_some() || !wanted.insert("$path") { continue }
+        wanted.insert(office_files.relations_path(path))
+        for r in relations_of(from, path) { if r.path != "" { queue.push("${r.path}") } }
+    }
+    let small = from.excerpt() { part => wanted.contains(part) } catch { office_files.Error { message } => fail Error { message } }
+    put_small_parts(mut small, x, name, nodes, if tree == e.docx.main { [] } else { move links }) catch { office_files.Error { message } => fail Error { message } }
+    let bytes = small.save() catch { office_files.Error { message } => fail Error { message } }
+    doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
+}
+
+priv fn relations_of(p: office_files.Package, name: str) -> Vec<office_files.Relation> { p.relations(name) catch { office_files.Error { .. } => [] } }
+
+fn any_inside(x: office_files.Xml, nodes: Vec<office_files.NodeId>, tags: [str]) -> bool {
+    for top in nodes {
+        let at: Option<office_files.NodeId> = .Some(top)
+        while at is .Some(node) {
+            if is_among(x.tag(node), tags) { return true }
+            at = x.next_inside(top, node)
+        }
+    }
+    false
+}
+
+/// Adds the part with the copies, and what leads to it and from it.
+priv fn put_small_parts(mut small: office_files.Package, x: office_files.Xml, name: str, nodes: Vec<office_files.NodeId>, links: Vec<(str, str)>) fails { office_files.Error } {
+    let names = ""
+    for a in x.attrs(x.root()) { names.push(" ${a.name}=\"${office_files.escape_attribute(a.value, .Word)}\"") }
+    // The tag has the prefix that the file uses.
+    let written = x.full_name(x.root())
+    let prefix = written[..std.bytes.find_byte(written, 0, written.len(), ':')]
+    let mark = if prefix.len == written.len() { "" } else { "$prefix:" }
+    let text = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><${mark}document$names><${mark}body/></${mark}document>"
+    let t = office_files.Xml.parse(text, .Word)?
+    let body = t.first_element(t.root()) ?? t.root()
+    for node in nodes {
+        let copy = t.import(x, node)?
+        t.append(body, copy)
+    }
+    let _ = small.set_xml(name, move t)?
+    for i in 0..links.len() { let _ = small.relate(name, links[i].0, .Part("${links[i].1}"))? }
+    let _ = small.relate("", "officeDocument", .Part("$name"))?
+}
+
+/// Puts copied content at a place in the text, and gives the place after it.
+pub fn Editor.paste(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied, source: Source) -> Caret fails { Error } {
+    let before = e.version()
+    let done = try e.paste_copy(at, offset, copied, source)
+    if done is .Err(_) { let _ = e.restore(before) }
+    let caret = done?
+    caret
+}
+
+priv fn Editor.paste_copy(mut e: Editor, at: doc_files.At, offset: u64, copied: Copied, source: Source) -> Caret fails { Error } {
+    let nodes: Vec<office_files.NodeId> = []
+    for node in copied.nodes { nodes.push(copy_from(mut e.docx.package.trees[at.tree], copied.docx.package.trees[copied.docx.main], node)?) }
+    if source == .OtherDocument { e.adopt(at.tree, nodes, copied.docx)? }
+    e.settle_copy(at, nodes, copied, source)?
+    e.put_nodes(at, offset, nodes, copied.whole)?
+}
+
+/// Puts new blocks at a place in the text, joined to the text around it.
+fn Editor.put_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<office_files.NodeId>, whole: Whole) -> Caret fails { Error } {
+    let tree = at.tree
+    let before = e.para(at).text
+    let rest = e.split(at, offset)?
+    let place = at.node
+    for node in nodes {
+        // They were made before the split, which is when the document last looked for new paragraphs. An empty name makes them new.
+        for inner in e.xml(tree).descendants(node) { if e.xml(tree).is(inner, "p") { e.docx.package.trees[tree].set_attr(inner, "w14:paraId", "") } }
+        e.docx.package.trees[tree].insert_after(place, node)
+        place = node
+    }
+    e.docx.name_new_paragraphs(tree)
+    if e.track { for node in nodes { e.mark_new(doc_files.At { tree, node })? } }
+    let first = nodes[0]
+    let end = Caret { at: rest, offset: 0 }
+    if e.xml(tree).is(place, "p") {
+        let last = doc_files.At { tree, node: place }
+        end = Caret { at: last, offset: e.para(last).text.len() }
+        e.absorb(last, rest.node, if whole.last && offset == before.len() { .OfFirst } else { .OfNext })?
+    }
+    if e.xml(tree).is(first, "p") {
+        // A paragraph that was copied whole keeps its settings in place of an empty one.
+        let takes = whole.first && offset == 0 && (nodes.len() > 1 || before.is_empty())
+        e.absorb(at, first, if takes { .OfNext } else { .OfFirst })?
+        if nodes.len() == 1 { end = Caret { at, offset: offset + end.offset } }
+    } else if is_bare(e.xml(tree), at.node) {
+        e.remove_bare(at)?
+    }
+    e.name_blocks(tree)
+    end
+}
+
+/// Makes a copy fit in the document: ids that are used once, and the pictures, notes, and comments it refers to.
+priv fn Editor.settle_copy(mut e: Editor, at: doc_files.At, nodes: Vec<office_files.NodeId>, copied: Copied, source: Source) fails { Error } {
+    let tree = at.tree
+    let is_main = tree == e.docx.main
+    let in_body = is_main && e.xml(tree).parent(at.node) == .Some(e.docx.body())
+    if !in_body && any_inside(e.xml(tree), nodes, ["sectPr"]) {
+        fail error("What you copied has a section break, which can only be in the body of the document, outside tables.")
+    }
+    if !is_main && any_inside(e.xml(tree), nodes, ["footnoteReference", "endnoteReference"]) {
+        fail error("What you copied has a footnote or endnote, which can only be in the body of the document.")
+    }
+    // Comments are a talk about their document, and stay there.
+    let back: std.BTreeSet<str> = if source == .ThisDocument { e.restore_comments(at, nodes, copied)? } else { std.BTreeSet.new() }
+    // A bookmark moves with its text. The copy of one that is still there has none.
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    if any_inside(e.xml(tree), nodes, ["bookmarkStart"]) {
+        let names = e.bookmark_names()
+        let x: view office_files.Xml = e.docx.package.trees[tree]
+        for top in nodes {
+            for node in x.find_all(top, "bookmarkStart") { if names.contains(std.text.lower(x.attr(node, "name") ?? "")) { known.insert(x.attr(node, "id") ?? "") } }
+        }
+    }
+    for node in nodes {
+        drop_marks(mut e.docx.package.trees[tree], node, back, known)
+        if e.track { forget_changes(mut e.docx.package.trees[tree], node) }
+        e.renew_ids(tree, node)
+        e.carry_relations(tree, node, copied.docx, copied.docx.main, source)?
+    }
+    e.carry_notes(tree, nodes, copied, source)?
+}
+
+/// Takes out the marks of comments that aren't `back`, and of bookmarks that are `known`.
+priv fn drop_marks(mut x: office_files.Xml, top: office_files.NodeId, back: std.BTreeSet<str>, known: std.BTreeSet<str>) {
+    let goes: std.BTreeSet<office_files.NodeId> = std.BTreeSet.new()
+    for node in x.descendants(top) {
+        let tag = x.tag(node)
+        if is_among(tag, ["commentRangeStart", "commentRangeEnd", "commentReference"]) { if !back.contains(x.attr(node, "id") ?? "") { goes.insert(node) } }
+        else if is_among(tag, ["bookmarkStart", "bookmarkEnd"]) { if known.contains(x.attr(node, "id") ?? "") { goes.insert(node) } }
+    }
+    if !goes.is_empty() { forget_marks(mut x, top) { node => goes.contains(node) } }
+}
+
+/// The names of all bookmarks in small letters.
+fn Editor.bookmark_names(e: Editor) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for tree in e.docx.trees() {
+        let x: view office_files.Xml = e.docx.package.trees[tree]
+        for node in x.find_all(x.root(), "bookmarkStart") { if x.attr(node, "name") is .Some(name) { out.insert(std.text.lower(name)) } }
+    }
+    out
+}
+
+/// Gives paragraphs, drawings, changes, and controls in a copy ids of their own.
+priv fn Editor.renew_ids(mut e: Editor, tree: u64, copy: office_files.NodeId) {
+    for node in e.xml(tree).descendants(copy) {
+        if e.xml(tree).is(node, "wp:docPr") {
+            let id = e.new_drawing_id()
+            e.docx.package.trees[tree].set_attr(node, "id", "$id")
+            continue
+        }
+        renew_node(mut e.docx.package.trees[tree], node)
+        if doc_files.change_kind(e.xml(tree), node).is_some() {
+            e.next_change += 1
+            e.docx.package.trees[tree].set_attr(node, "w:id", "${e.next_change}")
+        }
+    }
+}
+
+priv fn renew_node(mut x: office_files.Xml, node: office_files.NodeId) {
+    let tag = x.tag(node)
+    if tag == "p" { x.remove_attr(node, "paraId") }
+    else if tag == "sdtPr" { x.remove_all(node, ["id"]) }
+    // Half of a move is an insertion or a deletion like any other.
+    else if tag == "moveTo" { x.rename(node, "ins") }
+    else if tag == "moveFrom" {
+        x.rename(node, "del")
+        for run in x.find_all(node, "r") { mark_run_text(mut x, run, .Deleted) }
+    }
+    else if is_among(tag, ["moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart", "moveToRangeEnd"]) { x.detach(node) }
+}
+
+/// Points a copy at the pictures and addresses it had in the part it is from.
+priv fn Editor.carry_relations(mut e: Editor, tree: u64, copy: office_files.NodeId, docx: doc_files.Docx, from: u64, source: Source) fails { Error } {
+    let uses = e.xml(tree).relation_uses(copy)
+    if uses.is_empty() { return }
+    let theirs = docx.relations(from)
+    let own = e.docx.relations(tree)
+    // The new id for each old one.
+    let done: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for use in uses {
+        if !done.contains(use.id) {
+            for r in theirs {
+                if r.id != use.id { continue }
+                done.insert("${use.id}", e.carry_relation(tree, docx, r, own, source)?)
+                break
+            }
+        }
+        if done.get_cloned(use.id) is .Some(id) { if id != use.id { e.docx.package.trees[tree].set_attr(use.node, use.name, id) } }
+    }
+}
+
+/// The id that a relation of a copy has in this part.
+priv fn Editor.carry_relation(mut e: Editor, tree: u64, docx: doc_files.Docx, r: office_files.Relation, own: Vec<office_files.Relation>, source: Source) -> str fails { Error } {
+    let kind = "${r.word()}"
+    if source == .OtherDocument && !r.is_external {
+        if r.path == "" { return e.relate(tree, kind, .Place("${r.target}"))? }
+        let part = e.bring_part(docx, kind, r.path)?
+        return e.relate(tree, kind, .Part(part))?
+    }
+    let is_picture = kind == "image" && !r.is_external
+    let path = "${r.path}"
+    if path != "" && !e.docx.package.has(path) {
+        if !is_picture { fail error("What you copied is no longer in the document.") }
+        path = e.bring_part(docx, kind, r.path)?
+    }
+    for other in own { if other.id == r.id && other.path == path && other.is_external == r.is_external && other.kind == r.kind && (path != "" || other.target == r.target) { return "${r.id}" } }
+    if !is_picture && kind != "hyperlink" { fail error("What you copied has a chart or another object that cannot be pasted in this part of the document.") }
+    let to: office_files.To = if r.is_external { .Address("${r.target}") } else if path == "" { .Place("${r.target}") } else { .Part(path) }
+    e.relate(tree, kind, to)?
+}
+
+/// A footnote or endnote in the small document of a copy.
+@derive(Copy)
+priv struct Note { node: office_files.NodeId, tree: u64 }
+
+priv fn find_note(docx: doc_files.Docx, tag: str, id: str) -> Option<Note> {
+    let tree = docx.related("${tag}s")?
+    let x: view office_files.Xml = docx.package.trees[tree]
+    for node in x.all(x.root(), tag) { if x.attr_is(node, "id", id) { return .Some(Note { node, tree }) } }
+    .None
+}
+
+/// Gives a copy its footnotes and endnotes. One that is still in use is copied too.
+priv fn Editor.carry_notes(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>, copied: Copied, source: Source) fails { Error } {
+    let references: Vec<office_files.NodeId> = []
+    for top in nodes { for node in e.xml(tree).descendants(top) { if is_among(e.xml(tree).tag(node), ["footnoteReference", "endnoteReference"]) { references.push(node) } } }
+    if references.is_empty() { return }
+    let used = references_in(e.xml(tree))
+    for reference in references {
+        let tag = if e.xml(tree).is(reference, "footnoteReference") { "footnote" } else { "endnote" }
+        let id = e.xml(tree).attr(reference, "id") ?? ""
+        let .Some(note) = find_note(copied.docx, tag, id) else { continue }
+        let theirs: view office_files.Xml = copied.docx.package.trees[note.tree]
+        if source == .ThisDocument && !used.contains("$tag $id") {
+            if find_note(e.docx, tag, id) is .Some(own) { if e.xml(own.tree).outer(own.node) == theirs.outer(note.node) { continue } }
+        }
+        let to = e.notes_part(tag)?
+        let new = copy_from(mut e.docx.package.trees[to], theirs, note.node)?
+        let number = "${next_note(e.xml(to), tag)}"
+        let root = e.xml(to).root()
+        e.docx.package.trees[to].set_attr(new, "w:id", number)
+        e.docx.package.trees[to].append(root, new)
+        if source == .OtherDocument { e.adopt(to, [new], copied.docx)? }
+        e.renew_ids(to, new)
+        e.carry_relations(to, new, copied.docx, note.tree, source)?
+        e.docx.name_new_paragraphs(to)
+        e.docx.package.trees[tree].set_attr(reference, "w:id", number)
+    }
+}
+
+/// The notes that a part refers to, as `footnote 3`.
+priv fn references_in(x: office_files.Xml) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(node) {
+        if x.is(node, "footnoteReference") { out.insert("footnote ${x.attr(node, "id") ?? ""}") }
+        if x.is(node, "endnoteReference") { out.insert("endnote ${x.attr(node, "id") ?? ""}") }
+        at = x.next_inside(x.root(), node)
+    }
+    out
+}
+
+/// Brings back comments that went away when their text was cut. Gives the ids they have now.
+priv fn Editor.restore_comments(mut e: Editor, at: doc_files.At, nodes: Vec<office_files.NodeId>, copied: Copied) -> std.BTreeSet<str> fails { Error } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let .Some(from) = copied.docx.related("comments") else { return out }
+    let old: view office_files.Xml = copied.docx.package.trees[from]
+    let marks: Vec<office_files.NodeId> = []
+    for top in nodes { for node in e.xml(at.tree).descendants(top) { if e.xml(at.tree).tag(node).starts_with("comment") { marks.push(node) } } }
+    let ids: Vec<str> = []
+    for mark in marks { if e.xml(at.tree).is(mark, "commentReference") { ids.push(e.xml(at.tree).attr(mark, "id") ?? "") } }
+    for id in ids {
+        let found: Option<office_files.NodeId> = .None
+        for node in old.all(old.root(), "comment") { if found is .None && old.attr_is(node, "id", id) { found = .Some(node) } }
+        let .Some(comment) = found else { continue }
+        let new_id = "$id"
+        let now: Result<doc_files.At, Error> = try e.comment_node(id)
+        if now is .Ok(there) {
+            if e.xml(there.tree).outer(there.node) == old.outer(comment) { continue }
+            // A newer comment has this id.
+            new_id = "${std.num.max(next_id(e.xml(there.tree), "comment"), next_id(old, "comment"))}"
+        }
+        if at.tree != e.docx.main { fail error("What you copied has a comment, which can only be in the body of the document.") }
+        let to = e.comments_part()?
+        let new = copy_from(mut e.docx.package.trees[to], old, comment)?
+        let root = e.xml(to).root()
+        e.docx.package.trees[to].append(root, new)
+        e.docx.package.trees[to].set_attr(new, "w:id", new_id)
+        e.carry_relations(to, new, copied.docx, from, .ThisDocument)?
+        e.restore_thread(doc_files.At { tree: to, node: new }, copied.docx, doc_files.At { tree: from, node: comment }, new_id)?
+        for mark in marks { if e.xml(at.tree).attr_is(mark, "id", id) { e.docx.package.trees[at.tree].set_attr(mark, "w:id", new_id) } }
+        out.insert(new_id)
+    }
+    out
+}
+
+/// Gives a comment that is back the ids of its paragraphs that are free, and its place in a thread.
+priv fn Editor.restore_thread(mut e: Editor, new: doc_files.At, from: doc_files.Docx, old: doc_files.At, id: str) fails { Error } {
+    let source: view office_files.Xml = from.package.trees[old.tree]
+    let before = source.find_all(old.node, "p")
+    let now = e.xml(new.tree).find_all(new.node, "p")
+    for i in 0..std.num.min(now.len(), before.len()) {
+        let name = from.id_of(old.tree, before[i])
+        if e.docx.find_paragraph(name).is_none() { e.docx.set_id(doc_files.At { tree: new.tree, node: now[i] }, name) } else { e.docx.package.trees[new.tree].remove_attr(now[i], "paraId") }
+    }
+    e.docx.name_new_paragraphs(new.tree)
+    let .Some(last) = last_para(source, old.node) else { return }
+    let .Some(extended) = from.related("commentsExtended") else { return }
+    let x: view office_files.Xml = from.package.trees[extended]
+    let .Some(entry) = entry_of(x, from.id_of(old.tree, last)) else { return }
+    let to = e.thread(id)?
+    if x.attr(entry, "done") is .Some(done) { e.docx.package.trees[to.tree].set_attr(to.node, "w15:done", done) }
+    if x.attr(entry, "paraIdParent") is .Some(parent) { e.docx.package.trees[to.tree].set_attr(to.node, "w15:paraIdParent", parent) }
+}

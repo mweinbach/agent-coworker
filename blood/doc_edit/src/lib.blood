@@ -1,5 +1,33 @@
 /// `doc_edit`: changes to a Word document by operations, all or nothing, and new documents from blocks or Markdown.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - An operation that fails goes back to a version of the document. There are no copies of trees.
+/// - Many tracked edits, or formats, of one paragraph are made with one look at it. Where an edit needs a look of its own, there is a bound on them.
+/// - Patterns to find have a bound on their size, their steps and the text they write. A wrong pattern is named without what is wrong with it.
+/// - Of several mistakes in the JSON of an operation, another one can be named first. A list is not taken for an operation or a block.
+/// - Numbers too large for the document are refused or cut: rows, columns, levels, numbers of lists, sizes of pictures. A table operation makes at most 200,000 cells.
+/// - Ranges can be in text boxes.
+/// - A tracked deletion of the first row of a merged cell keeps the content of the cell, and accepting it gives the cell a start in the next row. Rust loses the content.
+/// - A paragraph that is new, or deleted, as a whole goes away with the change, also in front of a table and at the end.
+/// - Rejecting or deleting the last cell of a row takes the row out, and a table without rows goes away.
+/// - Rows that are marked as deleted aren't marked again.
+/// - Settling changes only takes out links and fields that this made empty.
+/// - `w:tblHeader` and `w:trPr` go where the format wants them.
+/// - A table of contents in another one is left alone once its paragraphs are gone.
+/// - The numbers of pages come from the caller, see [[Editor.finish_with]]. Without them, they are the old ones or counted from page breaks.
+/// - A copy is a small document with what it needs, not all of the document. All of it has to be from one part.
+/// - A part of an item of a list keeps the number of the item in [[Copied.rich]]. Rust counts one too many.
+/// - A copied note doesn't declare a prefix again.
+/// - An email address in angle brackets in Markdown is a link. Rust keeps its text only.
+/// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
 namespace doc_edit
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+fn is_among(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}

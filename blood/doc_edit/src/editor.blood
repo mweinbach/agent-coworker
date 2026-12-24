@@ -1,0 +1,310 @@
+/// Runs changes on an open document.
+///
+/// Anything a change doesn't name stays as the file has it.
+namespace doc_edit
+
+pub struct EditOptions {
+    /// Who comments and tracked changes are from.
+    pub author: str = "",
+    /// When, such as `2026-01-31T09:30:00Z`.
+    pub date: str = "",
+    /// Makes tracked changes. Follows the setting of the document when left out.
+    pub track: Option<bool> = .None,
+    /// Pictures that changes name by path.
+    pub pictures: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new(),
+}
+
+/// What one change did.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub summary: str,
+    /// Blocks that are new or changed.
+    pub blocks: Vec<str> = [],
+}
+
+/// An open document with what changes to it need to know.
+pub struct Editor {
+    pub docx: doc_files.Docx,
+    pub options: EditOptions,
+    /// Whether changes are tracked.
+    pub track: bool,
+    /// What the user should know about the changes so far.
+    pub notes: std.BTreeSet<str>,
+    /// Tables by every id they have had, so that later changes can use an earlier id.
+    tables: std.BTreeMap<str, doc_files.At>,
+    /// What the entries of `tables` were before they changed, to go back.
+    table_log: Vec<TableEntry>,
+    /// For each tree, up to when `tables` has its tables.
+    seen: Vec<Option<office_files.XmlVersion>>,
+    next_change: u64,
+    next_drawing: u64,
+    contents_due: bool,
+}
+
+struct TableEntry { id: str, old: Option<doc_files.At> }
+
+/// A state of an [[Editor]] that it can go back to.
+pub struct EditorVersion {
+    pub docx: doc_files.DocxVersion,
+    notes: std.BTreeSet<str>,
+    tables: u64,
+    next_change: u64,
+    next_drawing: u64,
+    contents_due: bool,
+}
+
+/// Where new blocks go.
+@derive(Copy, Eq)
+struct Place { at: doc_files.At, side: Side }
+
+@derive(Copy, Eq)
+enum Side { Before, After }
+
+priv const MAX_CHANGE: u64 = 1_073_741_824
+
+pub fn Editor.new(move docx: doc_files.Docx, move options: EditOptions) -> Editor {
+    let track = options.track ?? docx.formats.settings.track_changes
+    let e = Editor {
+        docx, options, track, notes: std.BTreeSet.new(), tables: std.BTreeMap.new(), table_log: [], seen: [], next_change: 0, next_drawing: 0, contents_due: false,
+    }
+    for tree in e.docx.trees() { e.look_over(tree) }
+    e.next_change = std.num.min(e.next_change, MAX_CHANGE)
+    e
+}
+
+/// Goes once through a part: notes its tables, and the highest number of its tracked changes.
+fn Editor.look_over(mut e: Editor, tree: u64) {
+    let tables: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let highest: u64 = 0
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(node) {
+        if x.is(node, "tbl") { tables.push(node) } else if doc_files.change_kind(x, node) is .Some(_) {
+            let n: Option<u64> = try std.num.parse_u64(x.attr(node, "id") ?? "")
+            highest = std.num.max(highest, n ?? 0)
+        }
+        at = x.next_inside(x.root(), node)
+    }
+    e.next_change = std.num.max(e.next_change, highest)
+    for node in tables { e.note_table(tree, node) }
+    for _ in e.seen.len()..tree + 1 { e.seen.push(.None) }
+    e.seen[tree] = .Some(e.docx.package.trees[tree].version())
+}
+
+priv fn Editor.note_table(mut e: Editor, tree: u64, node: office_files.NodeId) {
+    let id = e.docx.id_of(tree, node)
+    let at = doc_files.At { tree, node }
+    let old = e.tables.get_cloned(id)
+    if id.is_empty() || old == .Some(at) { return }
+    e.table_log.push(TableEntry { id: id.clone(), old })
+    e.tables.insert(id, at)
+}
+
+/// Gives new paragraphs of a part their ids, and notes the tables around what changed, as their ids can be other ones now.
+fn Editor.name_blocks(mut e: Editor, tree: u64) {
+    e.docx.name_new_paragraphs(tree)
+    if tree >= e.seen.len() || e.seen[tree] is .None {
+        e.look_over(tree)
+        return
+    }
+    let tables: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let visited: std.BTreeSet<u64> = std.BTreeSet.new()
+    let changed: Option<Vec<office_files.NodeId>> = if e.seen[tree] is .Some(v) { x.differences(v) } else { .None }
+    let .Some(nodes) = changed else {
+        e.look_over(tree)
+        return
+    }
+    for node in nodes {
+        let at: Option<office_files.NodeId> = .Some(node)
+        while at is .Some(n) {
+            // Those above it were looked at before.
+            if !visited.insert(n.index()) { break }
+            if x.is(n, "tbl") && x.is_attached(n) { tables.push(n) }
+            at = x.parent(n)
+        }
+    }
+    for node in tables { e.note_table(tree, node) }
+    e.seen[tree] = .Some(e.docx.package.trees[tree].version())
+}
+
+/// Marks the present state, to go back to it with [[Editor.restore]]. This copies no content.
+pub fn Editor.version(mut e: Editor) -> EditorVersion {
+    EditorVersion {
+        docx: e.docx.version(), notes: e.notes.clone(), tables: e.table_log.len(), next_change: e.next_change, next_drawing: e.next_drawing, contents_due: e.contents_due,
+    }
+}
+
+/// Goes to a version, back or forward. False, with nothing changed, for a version that is gone. See [[doc_files.Docx.restore]].
+pub fn Editor.restore(mut e: Editor, version: EditorVersion) -> bool {
+    if !e.docx.restore(version.docx) { return false }
+    while e.table_log.len() > version.tables {
+        let .Some(entry) = e.table_log.try_pop() else { break }
+        if entry.old is .Some(at) { e.tables.insert(entry.id.clone(), at) } else { e.tables.remove(entry.id) }
+    }
+    e.notes = version.notes.clone()
+    e.next_change = version.next_change
+    e.next_drawing = version.next_drawing
+    e.contents_due = version.contents_due
+    for tree in e.docx.trees() { e.name_blocks(tree) }
+    true
+}
+
+/// The tree of a part.
+fn Editor.xml(e: Editor, tree: u64) -> view office_files.Xml {
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    x
+}
+
+/// Reads a paragraph.
+pub fn Editor.para(e: Editor, at: doc_files.At) -> doc_files.Para { e.docx.one_para(at) }
+
+/// The block with an id.
+pub fn Editor.find(e: Editor, raw: str) -> doc_files.At fails { Error } {
+    let id = raw.trim()
+    if e.docx.find_paragraph(id) is .Some(at) { return at }
+    if id.starts_with("T") || id.starts_with("t") {
+        let rest = std.text.ascii_upper_str(id[1..].clone())
+        let own = "t$rest"
+        // The table that has this id now, or else the one that had it before.
+        if e.docx.find_paragraph(rest) is .Some(at) {
+            let x: view office_files.Xml = e.docx.package.trees[at.tree]
+            let above = x.parent(at.node)
+            while above is .Some(node) {
+                if x.is(node, "tbl") && e.docx.id_of(at.tree, node) == own { return doc_files.At { tree: at.tree, node } }
+                above = x.parent(node)
+            }
+        }
+        if e.tables.get_cloned(own) is .Some(at) {
+            let x: view office_files.Xml = e.docx.package.trees[at.tree]
+            if at.node.index() < x.node_count() && x.is(at.node, "tbl") && x.is_attached(at.node) { return at }
+        }
+    }
+    fail error("There is no block \"$id\". Read the document again to see the current ids.")
+}
+
+/// The paragraph with an id.
+pub fn Editor.find_para(e: Editor, id: str) -> doc_files.At fails { Error } {
+    let at = e.find(id)?
+    if e.xml(at.tree).is(at.node, "tbl") { fail error("$id is a table. Use set_cells for its text, or the id of a paragraph in one of its cells.") }
+    at
+}
+
+fn Editor.find_table(e: Editor, id: str) -> doc_files.At fails { Error } {
+    let at = e.find(id)?
+    // A paragraph in a cell stands for its table.
+    let .Some(node) = nearest(e.xml(at.tree), at.node, "tbl") else { fail error("$id is not a table. Table ids start with \"t\".") }
+    doc_files.At { tree: at.tree, node }
+}
+
+/// The id a block has now.
+pub fn Editor.id_of(e: Editor, at: doc_files.At) -> str { e.docx.id_of(at.tree, at.node) }
+
+fn Editor.ids(e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in nodes {
+        let id = e.docx.id_of(tree, node)
+        if !id.is_empty() { out.push(id) }
+    }
+    out
+}
+
+fn Editor.own_id(e: Editor, at: doc_files.At) -> Vec<str> { e.ids(at.tree, [at.node]) }
+
+/// The id of a table, if there is anything left of it.
+fn Editor.left_id(e: Editor, at: doc_files.At) -> Vec<str> { if e.xml(at.tree).is_attached(at.node) { e.own_id(at) } else { [] } }
+
+/// Blocks beside each other.
+struct Span { tree: u64, nodes: Vec<office_files.NodeId> }
+
+/// The blocks from one to another.
+fn Editor.span(e: Editor, blocks: Blocks) -> Span fails { Error } {
+    let from = e.find(blocks.block)?
+    let .Some(to) = blocks.to else { return Span { tree: from.tree, nodes: [from.node] } }
+    let end = e.find(to)?
+    let nodes: Option<Vec<office_files.NodeId>> = if from.tree == end.tree { blocks_between(e.xml(from.tree), from.node, end.node) } else { .None }
+    Span { tree: from.tree, nodes: nodes ?? { fail error("${blocks.block} and $to are not in the same place. A range must stay within the body, one cell, or one header.") } }
+}
+
+fn Editor.place(mut e: Editor, after: Option<str>, before: Option<str>, at: Option<str>) -> Place fails { Error } {
+    if before is .None && at is .None { if after is .Some(id) { return Place { at: e.find(id)?, side: .After } } }
+    if after is .None && at is .None { if before is .Some(id) { return Place { at: e.find(id)?, side: .Before } } }
+    if after is .None && before is .None && (at == .Some("start") || at == .Some("end")) {
+        let is_start = at == .Some("start")
+        let tree = e.docx.main
+        let body = e.docx.body()
+        let found = e.edge_block(tree, body, is_start)
+        if found is .None {
+            e.close(tree, body)
+            found = e.xml(tree).child(body, "p")
+        }
+        let .Some(node) = found else { fail error("The document has no body.") }
+        return Place { at: doc_files.At { tree, node }, side: if is_start { .Before } else { .After } }
+    }
+    fail error("Say where: exactly one of \"after\" (a block id), \"before\" (a block id), or \"at\" (start or end).")
+}
+
+/// The first or last block in the body.
+priv fn Editor.edge_block(e: Editor, tree: u64, body: office_files.NodeId, is_start: bool) -> Option<office_files.NodeId> {
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let at = if is_start { x.first_child(body) } else { x.last_child(body) }
+    while at is .Some(node) {
+        if is_among(x.tag(node), ["p", "tbl", "sdt"]) { return at }
+        at = if is_start { x.next(node) } else { x.previous(node) }
+    }
+    .None
+}
+
+/// Part of the text of a paragraph, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Stretch { pub start: u64, pub end: u64 }
+
+/// The bytes of a paragraph that a text or two counts of characters are for.
+fn stretch_of(e: Editor, at: doc_files.At, text: str, part: PartSpec) -> Stretch fails { Error } {
+    if part.find is .Some(find) {
+        let start = text.find(find) catch { NotFound { .. } => fail error("\"$find\" is not in block ${e.id_of(at)}.") }
+        return Stretch { start, end: start + find.len() }
+    }
+    let start = byte_offset(text, part.start ?? 0)?
+    let end = if part.end is .Some(n) { byte_offset(text, n)? } else { text.len() }
+    if start > end { fail error("\"start\" is after \"end\".") }
+    Stretch { start, end }
+}
+
+priv fn content_of(blocks: Vec<BlockSpec>, markdown: Option<str>) -> Vec<BlockSpec> fails { Error } {
+    if markdown is .Some(text) { if blocks.is_empty() { return markdown_blocks(text) } } else if !blocks.is_empty() { return blocks.clone() }
+    fail error("Pass either \"blocks\" or \"markdown\".")
+}
+
+/// Keeps the settings of a paragraph before they change, when changes are tracked.
+fn Editor.track_format(mut e: Editor, at: doc_files.At) fails { Error } {
+    if !e.track { return }
+    let tag = e.change_tag("pPrChange")
+    keep_old_props(mut e.docx.package.trees[at.tree], at.node, tag)?
+}
+
+priv fn keep_old_props(mut x: office_files.Xml, para: office_files.NodeId, tag: str) fails { Error } {
+    let props = x.ensure_first(para, "pPr")
+    if x.child(props, "pPrChange") is .Some(_) { return }
+    let old = copy_tree(mut x, props)?
+    x.remove_all(old, ["rPr", "sectPr"])
+    let change = fragment(mut x, tag)?
+    x.append(change, old)
+    x.put(props, change, PARA_ORDER)
+}
+
+fn Editor.warn_untracked(mut e: Editor, what: str) {
+    if e.track { let _ = e.notes.insert("$what cannot be tracked and were made directly.") }
+}
+
+/// `1 block` or `3 blocks`.
+fn count_word(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// Makes one change. When it fails, the document stays as it was.
+pub fn Editor.run(mut e: Editor, op: Op) -> Outcome fails { Error } {
+    let before = e.version()
+    let done = try e.run_op(op)
+    if done is .Err(_) { e.restore(before) }
+    let outcome = done?
+    outcome
+}

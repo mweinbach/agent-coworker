@@ -1,0 +1,51 @@
+/// Changes to a whole file at once, for tools.
+namespace doc_edit
+
+/// A changed file.
+pub struct Edited {
+    pub bytes: Vec<u8>,
+    /// One for each operation.
+    pub outcomes: Vec<Outcome>,
+    /// What the user should know about all of it.
+    pub notes: Vec<str>,
+    /// The document as it is in `bytes`.
+    pub docx: doc_files.Docx,
+}
+
+/// Runs operations on a file. Nothing is written when one of them fails.
+pub fn apply(bytes: [u8], ops: Vec<Op>, move options: EditOptions) -> Edited fails { Error } {
+    apply_with(bytes, ops, options) { _ => std.BTreeMap.new() }?
+}
+
+/// Runs operations on a file, with the pages of paragraphs for tables of contents. See [[Editor.finish_with]].
+pub fn apply_with(bytes: [u8], ops: Vec<Op>, move options: EditOptions, pages: doc_files.Docx -> std.BTreeMap<str, str>) -> Edited fails { Error } {
+    let editor = Editor.new(open_file(bytes)?, options)
+    let outcomes: Vec<Outcome> = []
+    for i in 0..ops.len() {
+        outcomes.push(editor.run(ops[i]) catch { Error { message } => fail error("operations[$i]: $message Nothing was changed.") })
+    }
+    editor.finish_with(pages)?
+    editor.close_file(outcomes)?
+}
+
+/// Writes the file, and reads it again: what can't be read back must not replace a good file.
+fn Editor.close_file(mut e: Editor, move outcomes: Vec<Outcome>) -> Edited fails { Error } {
+    let bytes = e.docx.save() catch { doc_files.Error { message } => fail Error { message } }
+    let docx = open_file(bytes)?
+    Edited { bytes, outcomes, notes: e.notes.to_vec_cloned(), docx }
+}
+
+fn open_file(bytes: [u8]) -> doc_files.Docx fails { Error } { doc_files.Docx.open(bytes.to_vec()) catch { doc_files.Error { message } => fail Error { message } } }
+
+/// Does what waits until all changes are done: tables of contents are filled in. Call it before the file is saved.
+pub fn Editor.finish(mut e: Editor) fails { Error } { e.finish_with() { _ => std.BTreeMap.new() }? }
+
+/// Like [[Editor.finish]]. `pages` gives the numbers of the pages that paragraphs start on, by the ids of the paragraphs. With an empty answer, headings keep the numbers that they had in the table, or get one from the page breaks before them.
+pub fn Editor.finish_with(mut e: Editor, pages: doc_files.Docx -> std.BTreeMap<str, str>) fails { Error } {
+    if e.contents_due {
+        e.contents_due = false
+        e.fill_contents(pages)?
+    } else if e.count_contents().good > 0 {
+        let _ = e.notes.insert("The document has a table of contents. Run update_table_of_contents if headings or page breaks moved.")
+    }
+}

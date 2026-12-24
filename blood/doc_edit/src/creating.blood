@@ -1,0 +1,159 @@
+/// New documents.
+namespace doc_edit
+
+/// A new document. Its content is `blocks` or `markdown`.
+@derive(Eq, Show)
+pub struct NewDocument {
+    pub title: Option<str> = .None,
+    pub subtitle: Option<str> = .None,
+    pub author: Option<str> = .None,
+    /// Shown under the title, as written.
+    pub date: Option<str> = .None,
+    /// See [[doc_files.looks]].
+    pub look: Option<str> = .None,
+    pub page: PageSpec = PageSpec {},
+    pub header: Option<BandSpec> = .None,
+    /// Page numbers when left out, and nothing when it is empty.
+    pub footer: Option<BandSpec> = .None,
+    pub cover: bool = false,
+    pub table_of_contents: bool = false,
+    pub blocks: Vec<BlockSpec> = [],
+    pub markdown: Option<str> = .None,
+}
+
+/// Paths of the pictures that a new document needs. See [[EditOptions.pictures]].
+pub fn new_document_images(d: NewDocument) -> Vec<str> {
+    let out = block_images(d.blocks)
+    if d.markdown is .Some(text) { out.append_move(block_images(markdown_blocks(text))) }
+    out
+}
+
+/// The level and the text of a heading.
+priv fn heading_text(block: BlockSpec) -> Option<(u64, str)> { if block is .Heading(h) { .Some((h.level, runs_text(h.runs))) } else { .None } }
+
+/// Uses a lone heading of the first level at the top as the title, since that is what Markdown means by it, and moves the headings below it up a level.
+priv fn take_title(move blocks: Vec<BlockSpec>, mut title: Option<str>) -> Vec<BlockSpec> {
+    if blocks.is_empty() { return blocks }
+    let .Some(first) = heading_text(blocks[0]) else { return blocks }
+    if first.0 != 1 { return blocks }
+    let is_same = if title is .Some(text) { text.trim() == first.1.trim() } else { false }
+    if title is .Some(_) && !is_same { return blocks }
+    let has_others = false
+    for i in 1..blocks.len() { if heading_text(blocks[i]) is .Some(other) { if other.0 == 1 { has_others = true } } }
+    if has_others && !is_same { return blocks }
+    title = .Some(first.1.clone())
+    let out: Vec<BlockSpec> = []
+    for i in 1..blocks.len() {
+        let block = blocks[i].clone()
+        if !has_others { if block is .Heading(h) { block = .Heading(HeadingSpec { runs: h.runs.clone(), level: if h.level > 2 { h.level - 1 } else { 1 } }) } }
+        out.push(block)
+    }
+    out
+}
+
+/// Makes a new document. See [[apply]] for what comes back.
+pub fn create(d: NewDocument, move options: EditOptions) -> Edited fails { Error } { create_with(d, options) { _ => std.BTreeMap.new() }? }
+
+/// Makes a new document, with the pages of paragraphs for its table of contents. See [[Editor.finish_with]].
+pub fn create_with(d: NewDocument, move options: EditOptions, pages: doc_files.Docx -> std.BTreeMap<str, str>) -> Edited fails { Error } {
+    let look = doc_files.find_look(if d.look is .Some(name) { name.clone() } else { "modern" }) catch { doc_files.Error { message } => fail Error { message } }
+    let has_title = d.title is .Some(_)
+    if if d.markdown is .Some(_) { !d.blocks.is_empty() } else { d.blocks.is_empty() && !has_title } { fail error("Pass either \"blocks\" or \"markdown\".") }
+    let content = if d.markdown is .Some(text) { markdown_blocks(text) } else { d.blocks.clone() }
+    let title: Option<str> = .None
+    if d.title is .Some(text) { if !text.trim().is_empty() { title = .Some(text.clone()) } }
+    content = take_title(content, mut title)
+    let blocks = front_blocks(d, title, look)
+    if d.table_of_contents {
+        blocks.push(.TableOfContents(ContentsSpec {}))
+        if d.cover { blocks.push(.PageBreak) }
+    }
+    blocks.append_move(content)
+    options.track = .Some(false)
+    let bytes = skeleton(look) catch { office_files.Error { message } => fail Error { message } }
+    let e = Editor.new(open_file(bytes)?, options)
+    let outcomes: Vec<Outcome> = []
+    for op in new_document_ops(d, title, blocks, first_block(e)?) { outcomes.push(e.run(op)?) }
+    e.finish_with(pages)?
+    e.close_file(outcomes)?
+}
+
+priv fn first_block(e: Editor) -> str fails { Error } {
+    let blocks = blocks_of(e.xml(e.docx.main), e.docx.body())
+    if blocks.is_empty() { fail error("The document has no body.") }
+    e.docx.id_of(e.docx.main, blocks[0])
+}
+
+/// The changes that make a document out of an empty one. `placeholder` is its only paragraph.
+priv fn new_document_ops(d: NewDocument, title: Option<str>, move blocks: Vec<BlockSpec>, placeholder: str) -> Vec<Op> {
+    let nothing = BandSpec {}
+    let out: Vec<Op> = [.PageSetup(PageSetupOp { page: d.page.clone() })]
+    if !blocks.is_empty() {
+        out.push(.Insert(InsertOp { before: .Some(placeholder.clone()), blocks }))
+        out.push(.Delete(Blocks { block: placeholder.clone() }))
+    }
+    if d.header is .Some(header) { if header != nothing { out.push(.SetHeader(BandOp { content: .Some(header.clone()) })) } }
+    let footer = if d.footer is .Some(own) { own.clone() } else { BandSpec { right: .Some("{PAGE}") } }
+    if footer != nothing { out.push(.SetFooter(BandOp { content: .Some(footer) })) }
+    // An empty footer for the first page keeps the cover clear.
+    if d.cover { out.push(.SetFooter(BandOp { section: .Some(1), pages: .Some("first"), content: .Some(BandSpec { left: .Some("") }) })) }
+    out.push(.SetProperties(PropertiesOp { title: title.clone(), author: d.author.clone(), subject: d.subtitle.clone() }))
+    out
+}
+
+priv fn front_line(text: str, style: str, size: Option<f64>, format: ParaFormat) -> BlockSpec {
+    .Paragraph(ParagraphSpec { runs: [Run { text: text.clone(), format: TextFormat { size } }], style: .Some(style.clone()), format: format.clone() })
+}
+
+/// The title and what is under it, on a page of its own for a cover.
+priv fn front_blocks(d: NewDocument, title: Option<str>, look: doc_files.Look) -> Vec<BlockSpec> {
+    let out: Vec<BlockSpec> = []
+    let byline = ""
+    for part in [d.author.clone() ?? "", d.date.clone() ?? ""] {
+        let shown = part.trim()
+        if shown.is_empty() { continue }
+        if !byline.is_empty() { byline.push("  \u{b7}  ") }
+        byline.push(shown)
+    }
+    if title is .Some(text) {
+        let format = ParaFormat {}
+        if d.cover { format.space_before = .Some(190.0) }
+        if d.subtitle is .None && byline.is_empty() { format.space_after = .Some(16.0) }
+        let size: Option<f64> = if d.cover { .Some(look.title_size * 1.35) } else { .None }
+        out.push(front_line(text, "Title", size, format))
+    }
+    if d.subtitle is .Some(text) {
+        let format = ParaFormat {}
+        if !byline.is_empty() { format.space_after = .Some(6.0) }
+        if !text.trim().is_empty() { out.push(front_line(text, "Subtitle", .None, format)) }
+    }
+    if !byline.is_empty() {
+        out.push(front_line(byline, "Caption", .Some(look.size), ParaFormat { align: .Some(.Left), space_before: .Some(0.0), space_after: .Some(20.0) }))
+    }
+    if d.cover && !out.is_empty() { out.push(.PageBreak) }
+    out
+}
+
+priv const DRAWING_NS: str = "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\""
+
+/// A list of relations, each with its kind and where it leads. Those of a new file lead there from the folder of their part, which all programs read.
+priv fn relations(all: [(str, str)]) -> str {
+    let out = "$XML_HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for i in 0..all.len { out.push("<Relationship Id=\"rId${i + 1}\" Type=\"${office_files.relation_type(all[i].0, false)}\" Target=\"${all[i].1}\"/>") }
+    "$out</Relationships>"
+}
+
+/// The file of an empty document with the styles of a look.
+priv fn skeleton(look: doc_files.Look) -> Vec<u8> fails { office_files.Error } {
+    let styles = look.defaults()
+    for key in doc_files.NEW_DOCUMENT { if look.style(key) is .Some(style) { styles.push(style) } }
+    let compat = "<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat>"
+    let p = office_files.Package.empty(.Word)
+    p.add_part("word/document.xml", "${WORD_TYPE}document.main+xml", "$XML_HEAD<w:document $MAIN_NS $DRAWING_NS><w:body><w:p/>$PLAIN_SECTION</w:body></w:document>")?
+    p.add_part("word/styles.xml", "${WORD_TYPE}styles+xml", "$XML_HEAD<w:styles $MAIN_NS>$styles</w:styles>")?
+    p.add_part("word/settings.xml", "${WORD_TYPE}settings+xml", "$XML_HEAD<w:settings $MAIN_NS><w:defaultTabStop w:val=\"720\"/><w:characterSpacingControl w:val=\"doNotCompress\"/>$compat</w:settings>")?
+    p.add_part("word/theme/theme1.xml", "application/vnd.openxmlformats-officedocument.theme+xml", look.theme())?
+    p.set("_rels/.rels", relations([("officeDocument", "word/document.xml")]))
+    p.set("word/_rels/document.xml.rels", relations([("styles", "styles.xml"), ("settings", "settings.xml"), ("theme", "theme/theme1.xml")]))
+    p.save()?
+}

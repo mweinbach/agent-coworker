@@ -1,0 +1,62 @@
+/// Sizes that no person would write. An operation finishes in time, or says that it is too much.
+namespace doc_edit
+
+/// Words that are not the same.
+fn many_words(count: u64, step: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("w${i * step % 100_003} ") }
+    out
+}
+
+fn long_file(text: str) -> Vec<u8> fails { Error } { create(NewDocument { blocks: [.Paragraph(ParagraphSpec { runs: [Run { text: text.clone() }] })] }, sample_options(false))?.bytes }
+
+test "a million matches are too many" {
+    let file = long_file(repeated("a ", 1_000_000))?
+    for track in [false, true] {
+        let edited = try run_sample(file, "[{'op': 'replace_text', 'find': 'a', 'replace': 'b'}]", track)
+        let .Err(failure) = edited else { fail error("It worked.") }
+        assert failure.message == "operations[0]: \"a\" matches more than 20000 times. Narrow it with \"block\" and \"to\". Nothing was changed."
+    }
+}
+
+test "many matches in one paragraph are replaced in time" {
+    let file = long_file(repeated("a ", 8_000))?
+    let edited = run_sample(file, "[{'op': 'replace_text', 'find': 'a', 'replace': 'bc'}]", false)?
+    assert edited.docx.body_blocks().len() > 0
+    let _ = try run_sample(file, "[{'op': 'replace_text', 'find': 'a', 'replace': 'bc'}]", true)
+}
+
+test "a pattern can't take forever" {
+    let file = long_file(repeated("a", 8_000))?
+    for pattern in ["(a*)*b", "(a|a)*b", "(a?){500}b", ".*.*.*.*x", "(((a{30}){30}){30}){30}", "a*?b|", "(?:)*", "(", "a{99999999}", "\\\\"] {
+        for whole in ["true", "false"] {
+            let _ = failure_of(file, "[{'op': 'replace_text', 'find': '$pattern', 'replace': 'x', 'regex': true, 'whole_word': $whole}]")
+        }
+    }
+}
+
+test "a long text is replaced by another in time" {
+    let file = long_file(many_words(40_000, 1))?
+    let block = ids_of(file)?[0].clone()
+    for track in [false, true] {
+        let edited = run_sample(file, "[{'op': 'set_text', 'block': '$block', 'text': '${many_words(40_000, 77_773)}'}]", track)?
+        assert edited.docx.body_blocks().len() > 0
+    }
+}
+
+test "huge numbers are refused or cut" {
+    let file = sample("| a | b |\n| c | d |\n\ntext")?
+    let ids = ids_of(file)?
+    for id in ids {
+        for op in [
+            "'op': 'insert_rows', 'table': '$id', 'after_row': 18446744073709551615, 'count': 18446744073709551615", "'op': 'insert_columns', 'table': '$id', 'after_column': 1, 'count': 18446744073709551615",
+            "'op': 'delete_rows', 'table': '$id', 'row': 0, 'count': 18446744073709551615", "'op': 'delete_columns', 'table': '$id', 'column': 0, 'count': 18446744073709551615",
+            "'op': 'merge_cells', 'table': '$id', 'row': 0, 'column': 0, 'row_count': 18446744073709551615, 'column_count': 18446744073709551615",
+            "'op': 'insert_text', 'block': '$id', 'offset': 18446744073709551615, 'text': 'x'", "'op': 'delete_text', 'block': '$id', 'start': 18446744073709551615, 'end': 0",
+            "'op': 'split_block', 'block': '$id', 'offset': 9007199254740993",
+        ] {
+            let answer = failure_of(file, "[{$op}]")
+            assert !answer.is_empty()
+        }
+    }
+}

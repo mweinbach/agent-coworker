@@ -1,0 +1,592 @@
+/// Reads changes and new content from JSON, with the names, defaults and error texts that models know.
+namespace doc_edit
+
+priv const TEXT_KEYS: [str; 16] = ["clear", "bold", "italic", "underline", "strike", "superscript", "subscript", "small_caps", "all_caps", "code", "color", "highlight", "font", "size", "link", "style"]
+priv const PARA_KEYS: [str; 16] = ["clear", "style", "align", "space_before", "space_after", "line_spacing", "indent_left", "indent_right", "first_line", "keep_with_next", "keep_together", "page_break_before", "right_to_left", "shading", "border", "tabs"]
+priv const PAGE_KEYS: [str; 11] = ["size", "width", "height", "orientation", "margin_top", "margin_bottom", "margin_left", "margin_right", "columns", "column_gap", "first_page_number"]
+priv const CELL_KEYS: [str; 5] = ["fill", "align", "vertical_align", "border", "text_format"]
+priv const BLOCK_TYPES: [str; 12] = ["paragraph", "heading", "list", "table", "image", "quote", "code", "callout", "divider", "page_break", "section_break", "table_of_contents"]
+priv const OP_NAMES: [str; 36] = [
+    "insert", "delete", "move", "replace", "set_text", "replace_text", "format_text", "format_paragraph", "set_list", "define_style", "set_cells", "insert_rows",
+    "delete_rows", "insert_columns", "delete_columns", "format_table", "format_cells", "merge_cells", "unmerge_cells", "format_image", "delete_image", "page_setup",
+    "set_header", "set_footer", "update_table_of_contents", "add_comment", "reply_comment", "resolve_comment", "delete_comment", "accept_changes", "reject_changes",
+    "add_footnote", "set_properties", "insert_text", "delete_text", "split_block",
+]
+priv const LAST_OP: str = "join_blocks"
+
+/// Reads changes, and says which one is wrong.
+pub fn read_ops(value: std.json.Value) -> Vec<Op> fails { Error } {
+    let std.json.Value.List { items } = value else { fail error("\"operations\" must be an array of objects.") }
+    if items.len() == 0 { fail error("\"operations\" is empty.") }
+    let out: Vec<Op> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item: view std.json.Value = items[i]
+        out.push(try { read_op(item)? } catch {
+            Error { message } => {
+                let name = if item.get_view("op") is .Some(op) { op.as_str() ?? "no op" } else { "no op" }
+                fail error("operations[$i] ($name): $message")
+            }
+        })
+    }
+    out
+}
+
+/// Reads new content.
+pub fn read_blocks(value: std.json.Value) -> Vec<BlockSpec> fails { Error } {
+    list_of(value) { item => try read_block(item) }?
+}
+
+/// Reads one change.
+pub fn read_op(v: std.json.Value) -> Op fails { Error } {
+    let name = tag_of(v, "op", "Op")?
+    match name {
+        "insert" => {
+            known(v, "op", ["after", "before", "at", "blocks", "markdown"])?
+            .Insert(InsertOp { after: text_at(v, "after")?, before: text_at(v, "before")?, at: text_at(v, "at")?, blocks: blocks_at(v)?, markdown: text_at(v, "markdown")? })
+        }
+        "delete" => {
+            known(v, "op", ["block", "to"])?
+            .Delete(range_at(v)?)
+        }
+        "move" => {
+            known(v, "op", ["block", "to", "after", "before"])?
+            .Move(MoveOp { blocks: range_at(v)?, after: text_at(v, "after")?, before: text_at(v, "before")? })
+        }
+        "replace" => {
+            known(v, "op", ["block", "to", "blocks", "markdown"])?
+            .Replace(ReplaceOp { old: range_at(v)?, blocks: blocks_at(v)?, markdown: text_at(v, "markdown")? })
+        }
+        "set_text" => {
+            known(v, "op", ["block", "text", "runs"])?
+            .SetText(SetTextOp { block: need_text(v, "block")?, text: text_at(v, "text")?, runs: if given(v, "runs") is .Some(_) { .Some(runs_at(v)?) } else { .None } })
+        }
+        "replace_text" => {
+            known(v, "op", ["find", "replace", "block", "to", "match_case", "whole_word", "regex", "expect"])?
+            .ReplaceText(ReplaceTextOp {
+                find: need_text(v, "find")?, replace: need_text(v, "replace")?, block: text_at(v, "block")?, to: text_at(v, "to")?, match_case: bit_at(v, "match_case", false)?,
+                whole_word: bit_at(v, "whole_word", false)?, regex: bit_at(v, "regex", false)?, expect: count_at(v, "expect")?,
+            })
+        }
+        "format_text" => {
+            known(v, "op", ["block", "to", "find", "start", "end", "text_format"])?
+            .FormatText(FormatTextOp { blocks: range_at(v)?, part: part_at(v)?, format: text_format(needed(v, "text_format")?)? })
+        }
+        "format_paragraph" => {
+            known(v, "op", ["block", "to", "paragraph_format"])?
+            .FormatParagraph(FormatParagraphOp { blocks: range_at(v)?, format: para_format(needed(v, "paragraph_format")?)? })
+        }
+        "set_list" => {
+            known(v, "op", ["block", "to", "kind", "level", "start"])?
+            let kind = match word_of(needed(v, "kind")?, ["bullet", "number", "none"])? {
+                0 => ListKind.Bullet
+                1 => ListKind.Number
+                _ => ListKind.None
+            }
+            .SetList(SetListOp { blocks: range_at(v)?, kind, level: count_at(v, "level")?, start: whole_at(v, "start")? })
+        }
+        "define_style" => {
+            known(v, "op", ["name", "based_on", "next", "text_format", "paragraph_format"])?
+            let out = DefineStyleOp { name: need_text(v, "name")?, based_on: text_at(v, "based_on")?, next: text_at(v, "next")? }
+            if v.get_view("text_format") is .Some(f) { out.text_format = text_format(f)? }
+            if v.get_view("paragraph_format") is .Some(f) { out.paragraph_format = para_format(f)? }
+            .DefineStyle(move out)
+        }
+        "set_cells" => {
+            known(v, "op", ["table", "cells"])?
+            .SetCells(SetCellsOp { table: need_text(v, "table")?, cells: list_of(needed(v, "cells")?) { item => try cell_text(item) }? })
+        }
+        "insert_rows" => {
+            known(v, "op", ["table", "after_row", "rows", "count"])?
+            .InsertRows(InsertRowsOp { table: need_text(v, "table")?, after_row: need_count(v, "after_row")?, rows: lines_at(v, "rows")?, count: count_at(v, "count")? })
+        }
+        "delete_rows" => {
+            known(v, "op", ["table", "row", "count"])?
+            .DeleteRows(DeleteLinesOp { table: need_text(v, "table")?, first: need_count(v, "row")?, count: count_at(v, "count")? })
+        }
+        "insert_columns" => {
+            known(v, "op", ["table", "after_column", "columns", "count"])?
+            .InsertColumns(InsertColumnsOp { table: need_text(v, "table")?, after_column: need_count(v, "after_column")?, columns: lines_at(v, "columns")?, count: count_at(v, "count")? })
+        }
+        "delete_columns" => {
+            known(v, "op", ["table", "column", "count"])?
+            .DeleteColumns(DeleteLinesOp { table: need_text(v, "table")?, first: need_count(v, "column")?, count: count_at(v, "count")? })
+        }
+        "format_table" => {
+            known(v, "op", ["table", "style", "widths", "align", "header", "banded", "border"])?
+            .FormatTable(FormatTableOp {
+                table: need_text(v, "table")?, style: text_at(v, "style")?, widths: numbers_at(v, "widths")?, align: align_at(v)?, header: maybe_bit(v, "header")?, banded: maybe_bit(v, "banded")?,
+                border: border_at(v)?,
+            })
+        }
+        "format_cells" => {
+            known(v, "op", ["table", "row", "column", "row_count", "column_count", "cell_format"])?
+            .FormatCells(FormatCellsOp {
+                table: need_text(v, "table")?, row: count_at(v, "row")?, column: count_at(v, "column")?, row_count: count_at(v, "row_count")?, column_count: count_at(v, "column_count")?,
+                format: cell_format(needed(v, "cell_format")?, false)?,
+            })
+        }
+        "merge_cells" => {
+            known(v, "op", ["table", "row", "column", "row_count", "column_count"])?
+            .MergeCells(MergeCellsOp {
+                table: need_text(v, "table")?, row: need_count(v, "row")?, column: need_count(v, "column")?, row_count: need_count(v, "row_count")?, column_count: need_count(v, "column_count")?,
+            })
+        }
+        "unmerge_cells" => {
+            known(v, "op", ["table", "row", "column"])?
+            .UnmergeCells(CellPlace { table: need_text(v, "table")?, row: need_count(v, "row")?, column: need_count(v, "column")? })
+        }
+        "format_image" => {
+            known(v, "op", ["image", "width", "height", "alt", "path"])?
+            .FormatImage(FormatImageOp { image: need_text(v, "image")?, width: number_at(v, "width")?, height: number_at(v, "height")?, alt: text_at(v, "alt")?, path: text_at(v, "path")? })
+        }
+        "delete_image" => {
+            known(v, "op", ["image"])?
+            .DeleteImage(need_text(v, "image")?)
+        }
+        "page_setup" => {
+            known(v, "op", ["section", "page"])?
+            .PageSetup(PageSetupOp { section: count_at(v, "section")?, page: page_spec(needed(v, "page")?)? })
+        }
+        "set_header" => .SetHeader(band_op(v)?)
+        "set_footer" => .SetFooter(band_op(v)?)
+        "update_table_of_contents" => {
+            known(v, "op", [])?
+            .UpdateTableOfContents
+        }
+        "add_comment" => {
+            known(v, "op", ["block", "find", "start", "end", "text"])?
+            .AddComment(AddCommentOp { block: need_text(v, "block")?, part: part_at(v)?, text: need_text(v, "text")? })
+        }
+        "reply_comment" => {
+            known(v, "op", ["comment", "text"])?
+            .ReplyComment(ReplyCommentOp { comment: need_text(v, "comment")?, text: need_text(v, "text")? })
+        }
+        "resolve_comment" => {
+            known(v, "op", ["comment", "resolved"])?
+            .ResolveComment(ResolveCommentOp { comment: need_text(v, "comment")?, resolved: bit_at(v, "resolved", true)? })
+        }
+        "delete_comment" => {
+            known(v, "op", ["comment"])?
+            .DeleteComment(need_text(v, "comment")?)
+        }
+        "accept_changes" => .AcceptChanges(changes_op(v)?)
+        "reject_changes" => .RejectChanges(changes_op(v)?)
+        "add_footnote" => {
+            known(v, "op", ["block", "find", "text"])?
+            .AddFootnote(AddFootnoteOp { block: need_text(v, "block")?, find: text_at(v, "find")?, text: need_text(v, "text")? })
+        }
+        "set_properties" => {
+            known(v, "op", ["title", "author", "subject", "keywords"])?
+            .SetProperties(PropertiesOp { title: text_at(v, "title")?, author: text_at(v, "author")?, subject: text_at(v, "subject")?, keywords: text_at(v, "keywords")? })
+        }
+        "insert_text" => {
+            known(v, "op", ["block", "offset", "text", "text_format"])?
+            let format: Option<TextFormat> = if given(v, "text_format") is .Some(f) { .Some(text_format(f)?) } else { .None }
+            .InsertText(InsertTextOp { block: need_text(v, "block")?, offset: need_count(v, "offset")?, text: need_text(v, "text")?, format })
+        }
+        "delete_text" => {
+            known(v, "op", ["block", "start", "end"])?
+            .DeleteText(DeleteTextOp { block: need_text(v, "block")?, start: need_count(v, "start")?, end: need_count(v, "end")? })
+        }
+        "split_block" => {
+            known(v, "op", ["block", "offset"])?
+            .SplitBlock(SplitBlockOp { block: need_text(v, "block")?, offset: need_count(v, "offset")? })
+        }
+        "join_blocks" => {
+            known(v, "op", ["block"])?
+            .JoinBlocks(need_text(v, "block")?)
+        }
+        _ => {
+            let names: Vec<str> = []
+            for word in OP_NAMES { names.push(word.clone()) }
+            names.push(LAST_OP.clone())
+            fail unknown("variant", name, names)
+        }
+    }
+}
+
+/// Reads one piece of new content.
+pub fn read_block(v: std.json.Value) -> BlockSpec fails { Error } {
+    let name = tag_of(v, "type", "BlockSpec")?
+    match name {
+        "paragraph" => {
+            known(v, "type", ["text", "runs", "style", "paragraph_format"])?
+            let out = ParagraphSpec { runs: text_or_runs(v)?, style: text_at(v, "style")? }
+            if v.get_view("paragraph_format") is .Some(f) { out.format = para_format(f)? }
+            .Paragraph(move out)
+        }
+        "heading" => {
+            known(v, "type", ["text", "runs", "level"])?
+            .Heading(HeadingSpec { runs: text_or_runs(v)?, level: need_count(v, "level")? })
+        }
+        "list" => {
+            known(v, "type", ["ordered", "items", "start"])?
+            .List(ListSpec { ordered: bit_at(v, "ordered", false)?, items: list_of(needed(v, "items")?) { item => try list_item(item) }?, start: whole_at(v, "start")? })
+        }
+        "table" => {
+            known(v, "type", ["rows", "header", "widths", "column_align", "style", "caption"])?
+            needed(v, "rows")?
+            let column_align: Vec<Align> = if v.get_view("column_align") is .Some(list) { list_of(list) { item => try align_of(item) }? } else { [] }
+            .Table(TableSpec { rows: lines_at(v, "rows")?, header: bit_at(v, "header", true)?, widths: numbers_at(v, "widths")?, column_align, style: text_at(v, "style")?, caption: text_at(v, "caption")? })
+        }
+        "image" => {
+            known(v, "type", ["path", "width", "height", "alt", "align", "caption"])?
+            .Image(ImageSpec { path: need_text(v, "path")?, width: number_at(v, "width")?, height: number_at(v, "height")?, alt: text_at(v, "alt")?, align: align_at(v)?, caption: text_at(v, "caption")? })
+        }
+        "quote" => {
+            known(v, "type", ["text", "runs"])?
+            .Quote(text_or_runs(v)?)
+        }
+        "code" => {
+            known(v, "type", ["text"])?
+            .Code(need_text(v, "text")?)
+        }
+        "callout" => {
+            known(v, "type", ["text", "runs", "title"])?
+            .Callout(CalloutSpec { runs: text_or_runs(v)?, title: text_at(v, "title")? })
+        }
+        "divider" => {
+            known(v, "type", [])?
+            .Divider
+        }
+        "page_break" => {
+            known(v, "type", [])?
+            .PageBreak
+        }
+        "section_break" => {
+            known(v, "type", ["begins", "page"])?
+            let out = SectionSpec { begins: text_at(v, "begins")? }
+            if v.get_view("page") is .Some(page) { out.page = page_spec(page)? }
+            .SectionBreak(move out)
+        }
+        "table_of_contents" => {
+            known(v, "type", ["title", "levels"])?
+            .TableOfContents(ContentsSpec { title: text_at(v, "title")?, levels: count_at(v, "levels")? })
+        }
+        _ => fail unknown("variant", name, BLOCK_TYPES)
+    }
+}
+
+priv fn band_op(v: std.json.Value) -> BandOp fails { Error } {
+    known(v, "op", ["section", "pages", "content"])?
+    let content: Option<BandSpec> = if given(v, "content") is .Some(band) { .Some(band_spec(band)?) } else { .None }
+    BandOp { section: count_at(v, "section")?, pages: text_at(v, "pages")?, content }
+}
+
+/// The text of a header or footer.
+pub fn band_spec(v: std.json.Value) -> BandSpec fails { Error } {
+    object(v, "struct BandSpec")?
+    known(v, "", ["left", "center", "right"])?
+    BandSpec { left: text_at(v, "left")?, center: text_at(v, "center")?, right: text_at(v, "right")? }
+}
+
+priv fn changes_op(v: std.json.Value) -> ChangesOp fails { Error } {
+    known(v, "op", ["changes", "author"])?
+    let changes: Vec<str> = if v.get_view("changes") is .Some(list) { list_of(list) { item => try text_of(item) }? } else { [] }
+    ChangesOp { changes, author: text_at(v, "author")? }
+}
+
+priv fn range_at(v: std.json.Value) -> Blocks fails { Error } { Blocks { block: need_text(v, "block")?, to: text_at(v, "to")? } }
+
+priv fn part_at(v: std.json.Value) -> PartSpec fails { Error } { PartSpec { find: text_at(v, "find")?, start: count_at(v, "start")?, end: count_at(v, "end")? } }
+
+priv fn blocks_at(v: std.json.Value) -> Vec<BlockSpec> fails { Error } {
+    if v.get_view("blocks") is .Some(list) { read_blocks(list)? } else { [] }
+}
+
+priv fn lines_at(v: std.json.Value, key: str) -> Vec<Vec<CellSpec>> fails { Error } {
+    let .Some(lines) = v.get_view(key) else { return [] }
+    list_of(lines) { line => try list_of(line) { item => try cell_spec(item) } }?
+}
+
+/// The text when there are no runs, else the runs.
+priv fn text_or_runs(v: std.json.Value) -> Vec<Run> fails { Error } {
+    let text = text_at(v, "text")?
+    let runs = runs_at(v)?
+    if text is .Some(t) && runs.is_empty() { return plain(t) }
+    runs
+}
+
+priv fn runs_at(v: std.json.Value) -> Vec<Run> fails { Error } {
+    if v.get_view("runs") is .Some(list) { list_of(list) { item => try read_run(item) }? } else { [] }
+}
+
+/// A run is a text, or an object with text and formatting.
+priv fn read_run(v: std.json.Value) -> Run fails { Error } {
+    if v.as_str() is .Some(text) { return Run { text } }
+    if !v.is_object() { fail error("a run is an object with \"text\"") }
+    let text: Option<str> = if v.get_view("text") is .Some(t) { t.as_str() } else { .None }
+    let .Some(words) = text else { fail error("a run needs a \"text\" string") }
+    Run { text: words, format: format_beside(v, "text")? }
+}
+
+/// Reads character formatting.
+/// Reads a new document.
+pub fn read_new_document(v: std.json.Value) -> NewDocument fails { Error } {
+    object(v, "struct NewDocument")?
+    known(v, "", ["title", "subtitle", "author", "date", "look", "page", "header", "footer", "cover", "table_of_contents", "blocks", "markdown"])?
+    NewDocument {
+        title: text_at(v, "title")?, subtitle: text_at(v, "subtitle")?, author: text_at(v, "author")?, date: text_at(v, "date")?, look: text_at(v, "look")?,
+        page: if v.get_view("page") is .Some(page) { page_spec(page)? } else { PageSpec {} },
+        header: if given(v, "header") is .Some(band) { .Some(band_spec(band)?) } else { .None },
+        footer: if given(v, "footer") is .Some(band) { .Some(band_spec(band)?) } else { .None },
+        cover: bit_at(v, "cover", false)?, table_of_contents: bit_at(v, "table_of_contents", false)?,
+        blocks: if v.get_view("blocks") is .Some(list) { read_blocks(list)? } else { [] }, markdown: text_at(v, "markdown")?,
+    }
+}
+
+pub fn text_format(v: std.json.Value) -> TextFormat fails { Error } { format_beside(v, "")? }
+
+priv fn format_beside(v: std.json.Value, other: str) -> TextFormat fails { Error } {
+    object(v, "struct TextFormat")?
+    known(v, other, TEXT_KEYS)?
+    TextFormat {
+        clear: bit_at(v, "clear", false)?, bold: maybe_bit(v, "bold")?, italic: maybe_bit(v, "italic")?, underline: maybe_bit(v, "underline")?, strike: maybe_bit(v, "strike")?,
+        superscript: maybe_bit(v, "superscript")?, subscript: maybe_bit(v, "subscript")?, small_caps: maybe_bit(v, "small_caps")?, all_caps: maybe_bit(v, "all_caps")?, code: maybe_bit(v, "code")?,
+        color: text_at(v, "color")?, highlight: text_at(v, "highlight")?, font: text_at(v, "font")?, size: number_at(v, "size")?, link: text_at(v, "link")?, style: text_at(v, "style")?,
+    }
+}
+
+/// Reads paragraph formatting.
+pub fn para_format(v: std.json.Value) -> ParaFormat fails { Error } {
+    object(v, "struct ParaFormat")?
+    known(v, "", PARA_KEYS)?
+    let tabs: Option<Vec<TabSpec>> = if given(v, "tabs") is .Some(list) { .Some(list_of(list) { item => try tab_spec(item) }?) } else { .None }
+    ParaFormat {
+        clear: bit_at(v, "clear", false)?, style: text_at(v, "style")?, align: align_at(v)?, space_before: number_at(v, "space_before")?, space_after: number_at(v, "space_after")?,
+        line_spacing: number_at(v, "line_spacing")?, indent_left: number_at(v, "indent_left")?, indent_right: number_at(v, "indent_right")?, first_line: number_at(v, "first_line")?,
+        keep_with_next: maybe_bit(v, "keep_with_next")?, keep_together: maybe_bit(v, "keep_together")?, page_break_before: maybe_bit(v, "page_break_before")?,
+        right_to_left: maybe_bit(v, "right_to_left")?, shading: text_at(v, "shading")?, border: border_at(v)?, tabs,
+    }
+}
+
+priv fn tab_spec(v: std.json.Value) -> TabSpec fails { Error } {
+    object(v, "struct TabSpec")?
+    known(v, "", ["position", "align", "leader"])?
+    TabSpec { position: number_of(needed(v, "position")?)?, align: text_at(v, "align")?, leader: text_at(v, "leader")? }
+}
+
+priv fn border_at(v: std.json.Value) -> Option<BorderSpec> fails { Error } {
+    let .Some(border) = given(v, "border") else { return .None }
+    object(border, "struct BorderSpec")?
+    known(border, "", ["sides", "style", "color", "width"])?
+    let sides: Vec<str> = if border.get_view("sides") is .Some(list) { list_of(list) { item => try text_of(item) }? } else { [] }
+    .Some(BorderSpec { sides, style: text_at(border, "style")?, color: text_at(border, "color")?, width: number_at(border, "width")? })
+}
+
+/// Reads the size and margins of pages.
+pub fn page_spec(v: std.json.Value) -> PageSpec fails { Error } {
+    object(v, "struct PageSpec")?
+    known(v, "", PAGE_KEYS)?
+    PageSpec {
+        size: text_at(v, "size")?, width: number_at(v, "width")?, height: number_at(v, "height")?, orientation: text_at(v, "orientation")?, margin_top: number_at(v, "margin_top")?,
+        margin_bottom: number_at(v, "margin_bottom")?, margin_left: number_at(v, "margin_left")?, margin_right: number_at(v, "margin_right")?, columns: count_at(v, "columns")?,
+        column_gap: number_at(v, "column_gap")?, first_page_number: whole_at(v, "first_page_number")?,
+    }
+}
+
+priv fn list_item(v: std.json.Value) -> ListItem fails { Error } {
+    if v.as_str() is .Some(text) { return ListItem { runs: plain(text) } }
+    object(v, "struct Full")?
+    known(v, "", ["text", "runs", "level"])?
+    ListItem { runs: text_or_runs(v)?, level: if v.get_view("level") is .Some(n) { count_of(n)? } else { 0 } }
+}
+
+priv fn cell_text(v: std.json.Value) -> CellText fails { Error } {
+    object(v, "struct CellText")?
+    known(v, "", ["row", "column", "text", "runs"])?
+    CellText { row: need_count(v, "row")?, column: need_count(v, "column")?, text: text_at(v, "text")?, runs: runs_at(v)? }
+}
+
+/// A cell is a text, a number, nothing, or an object.
+priv fn cell_spec(v: std.json.Value) -> CellSpec fails { Error } {
+    match v {
+        .Str { value } => return CellSpec { runs: plain(value) }
+        .Number { value } => return CellSpec { runs: plain(number_text(value.text)) }
+        .Null => return CellSpec {}
+        .Object { .. } => {}
+        _ => fail error("a cell is a string or an object")
+    }
+    let text: Option<str> = .None
+    if given(v, "text") is .Some(t) {
+        text = match t {
+            .Str { value } => .Some(value.clone())
+            .Number { value } => .Some(number_text(value.text))
+            _ => fail error("a cell's \"text\" is a string")
+        }
+    }
+    let runs = runs_at(v)?
+    if text is .Some(t) && runs.is_empty() { runs = plain(t) }
+    CellSpec { runs, format: cell_format(v, true)?, columns: span_at(v, "column_span"), rows: span_at(v, "row_span") }
+}
+
+/// What isn't a number counts as 1.
+priv fn span_at(v: std.json.Value, key: str) -> u64 {
+    let .Some(n) = v.get_view(key) else { return 1 }
+    std.num.clamp(whole_number(n) ?? 1, 1, 512)
+}
+
+priv fn cell_format(v: std.json.Value, is_cell: bool) -> CellFormat fails { Error } {
+    object(v, "struct CellFormat")?
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key: view str = keys[i]
+            if is_among(key, CELL_KEYS) || is_cell && is_among(key, ["column_span", "row_span", "text", "runs"]) { continue }
+            fail unknown("field", key, CELL_KEYS)
+        }
+    }
+    let look: Option<TextFormat> = if given(v, "text_format") is .Some(f) { .Some(text_format(f)?) } else { .None }
+    CellFormat { fill: text_at(v, "fill")?, align: align_at(v)?, vertical_align: text_at(v, "vertical_align")?, border: border_at(v)?, text_format: look }
+}
+
+/// A number as text, with the digits that it needs.
+priv fn number_text(text: str) -> str {
+    if is_whole(text) { return text.clone() }
+    number_word((std.json.Value.Number { value: std.json.Number { text: text.clone() } }).as_f64() ?? 0.0)
+}
+
+priv fn number_word(n: f64) -> str {
+    let shown = "$n"
+    if is_whole(shown) { "$shown.0" } else { shown }
+}
+
+priv fn is_whole(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < '0' || b > '9') && (i > 0 || b != '-') { return false }
+    }
+    text.len() < 20
+}
+
+priv fn align_at(v: std.json.Value) -> Option<Align> fails { Error } {
+    if given(v, "align") is .Some(word) { .Some(align_of(word)?) } else { .None }
+}
+
+priv fn align_of(v: std.json.Value) -> Align fails { Error } {
+    match word_of(v, ["left", "center", "right", "justify"])? {
+        0 => .Left
+        1 => .Center
+        2 => .Right
+        _ => .Justify
+    }
+}
+
+/// The place of a word in a list of words that are allowed.
+priv fn word_of(v: std.json.Value, words: [str]) -> u64 fails { Error } {
+    let .Some(word) = v.as_str() else { fail wrong(v, "string or map") }
+    for i in 0..words.len() { if words[i] == word { return i } }
+    fail unknown("variant", word, words)
+}
+
+/// The word that says what an object is.
+priv fn tag_of(v: std.json.Value, key: str, of: str) -> str fails { Error } {
+    if !v.is_object() { fail wrong(v, "internally tagged enum $of") }
+    let .Some(tag) = v.get_view(key) else { fail error("missing field `$key`") }
+    tag.as_str() ?? { fail wrong(tag, "variant identifier") }
+}
+
+priv fn object(v: std.json.Value, expected: str) fails { Error } { if !v.is_object() { fail wrong(v, expected) } }
+
+/// Fails when there is a key that doesn't belong there. `tag` is one that does.
+priv fn known(v: std.json.Value, tag: str, keys: [str]) fails { Error } {
+    let std.json.Value.Object { keys: names, .. } = v else { return }
+    for i in 0..names.len() {
+        let name: view str = names[i]
+        if name != tag && !is_among(name, keys) || name.is_empty() { fail unknown("field", name, keys) }
+    }
+}
+
+priv fn unknown(kind: str, word: str, allowed: [str]) -> Error {
+    if allowed.len() == 0 { return error("unknown $kind `$word`, there are no ${kind}s") }
+    let out = "unknown $kind `$word`, expected ${if allowed.len() > 2 { "one of " } else { "" }}"
+    for i in 0..allowed.len() {
+        if i > 0 { out.push(if allowed.len() == 2 { " or " } else { ", " }) }
+        out.push("`${allowed[i]}`")
+    }
+    Error { message: out }
+}
+
+/// A value that isn't null.
+priv fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn needed(v: std.json.Value, key: str) -> view std.json.Value fails { Error } {
+    let .Some(found) = v.get_view(key) else { fail error("missing field `$key`") }
+    found
+}
+
+priv fn list_of<T>(v: std.json.Value, read: std.json.Value -> Result<T, Error>) -> Vec<T> fails { Error } {
+    let std.json.Value.List { items } = v else { fail wrong(v, "a sequence") }
+    let out: Vec<T> = Vec.with_capacity<T>(items.len())
+    for i in 0..items.len() { out.push(read(items[i])?) }
+    out
+}
+
+priv fn text_of(v: std.json.Value) -> str fails { Error } { v.as_str() ?? { fail wrong(v, "a string") } }
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> fails { Error } {
+    if given(v, key) is .Some(found) { .Some(text_of(found)?) } else { .None }
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { Error } { text_of(needed(v, key)?)? }
+
+priv fn number_of(v: std.json.Value) -> f64 fails { Error } { v.as_f64() ?? { fail wrong(v, "f32") } }
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<f64> fails { Error } {
+    if given(v, key) is .Some(found) { .Some(number_of(found)?) } else { .None }
+}
+
+priv fn numbers_at(v: std.json.Value, key: str) -> Vec<f64> fails { Error } {
+    if v.get_view(key) is .Some(list) { list_of(list) { item => try number_of(item) }? } else { [] }
+}
+
+/// A number that is written as a whole one, and isn't negative.
+priv fn whole_number(v: std.json.Value) -> Option<u64> {
+    let std.json.Value.Number { value } = v else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(value.text)
+    n
+}
+
+priv fn count_of(v: std.json.Value) -> u64 fails { Error } { whole_number(v) ?? { fail wrong(v, "usize") } }
+
+priv fn count_at(v: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    if given(v, key) is .Some(found) { .Some(count_of(found)?) } else { .None }
+}
+
+priv fn need_count(v: std.json.Value, key: str) -> u64 fails { Error } { count_of(needed(v, key)?)? }
+
+priv fn whole_at(v: std.json.Value, key: str) -> Option<i64> fails { Error } {
+    let .Some(found) = given(v, key) else { return .None }
+    let std.json.Value.Number { value } = found else { fail wrong(found, "i64") }
+    let n: Option<i64> = try std.num.parse_i64(value.text)
+    if n is .Some(whole) { return .Some(whole) }
+    fail wrong(found, "i64")
+}
+
+priv fn maybe_bit(v: std.json.Value, key: str) -> Option<bool> fails { Error } {
+    let .Some(found) = given(v, key) else { return .None }
+    .Some(found.as_bool() ?? { fail wrong(found, "a boolean") })
+}
+
+priv fn bit_at(v: std.json.Value, key: str, missing: bool) -> bool fails { Error } {
+    let .Some(found) = v.get_view(key) else { return missing }
+    found.as_bool() ?? { fail wrong(found, "a boolean") }
+}
+
+priv fn wrong(v: std.json.Value, expected: str) -> Error {
+    let kind = "type"
+    let found = match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { value } => {
+            if is_whole(value.text) && (expected == "usize" || expected == "i64") { kind = "value" }
+            if is_whole(value.text) { "integer `${value.text}`" } else { "floating point `${number_text(value.text)}`" }
+        }
+        .Str { value } => "string ${std.json.encode(value)}"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+    error("invalid $kind: $found, expected $expected")
+}

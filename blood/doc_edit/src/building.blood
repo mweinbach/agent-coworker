@@ -1,0 +1,451 @@
+/// Makes new blocks.
+namespace doc_edit
+
+/// The largest table that a change can add.
+const MAX_CELLS: u64 = 20_000
+
+const MAX_COLUMNS: u64 = 63
+
+/// A paragraph that is a line across the page.
+const DIVIDER: str = "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"1\" w:color=\"BFC5CD\"/></w:pBdr><w:spacing w:before=\"60\" w:after=\"200\"/></w:pPr></w:p>"
+
+/// Text right below a table needs some air, and tables must not touch.
+priv const GAP: str = "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"220\" w:lineRule=\"exact\"/></w:pPr></w:p>"
+
+priv const PAGE_BREAK_PARA: str = "<w:p><w:pPr><w:spacing w:after=\"0\"/></w:pPr><w:r><w:br w:type=\"page\"/></w:r></w:p>"
+
+/// Work on a new block that can only be done once it is in the document. Says which of the new blocks and specs it is for.
+@derive(Copy)
+struct Later { block: u64, spec: u64 }
+
+/// New blocks that aren't in the document yet.
+struct Built { nodes: Vec<office_files.NodeId>, later: Vec<Later> }
+
+/// The width that text has at a block, in points.
+fn Editor.room(e: Editor, at: doc_files.At) -> f64 {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    if x.parent(at.node) is .Some(parent) {
+        if nearest(x, parent, "tc") is .Some(cell) {
+            let width: Option<f64> = .None
+            if x.path(cell, ["tcPr", "tcW"]) is .Some(w) { if !x.attr_is(w, "type", "pct") { width = doc_files.twips(x.attr(w, "w") ?? "") } }
+            return std.num.max((width ?? 150.0) - 11.0, 20.0)
+        }
+    }
+    let sections = e.docx.sections()
+    let last = if sections.is_empty() { 0 } else { sections.len() - 1 }
+    let i = e.section_at(at, sections) ?? last
+    if i < sections.len() && !sections[i].columns.is_empty() { sections[i].columns[0].width } else { 468.0 }
+}
+
+/// The section that a block of the body is in.
+fn Editor.section_at(e: Editor, at: doc_files.At, sections: Vec<doc_files.Section>) -> Option<u64> {
+    if at.tree != e.docx.main { return .None }
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let body = e.docx.body()
+    if !x.is_inside(body, at.node) { return .None }
+    // The last blocks of the sections.
+    let ends: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let open: Option<u64> = .None
+    for i in 0..sections.len() {
+        if sections[i].node is .Some(node) { if x.is_inside(body, node) {
+            let end = child_with(x, body, node).index()
+            if !ends.contains(end) { ends.insert(end, i) }
+            continue
+        } }
+        if open is .None { open = .Some(i) }
+    }
+    let next: Option<office_files.NodeId> = .Some(child_with(x, body, at.node))
+    while next is .Some(node) {
+        if ends.get_cloned(node.index()) is .Some(i) { return .Some(i) }
+        next = x.next_element(node)
+    }
+    open
+}
+
+priv fn Editor.new_block(mut e: Editor, tree: u64, text: str) -> office_files.NodeId fails { Error } { fragment(mut e.docx.package.trees[tree], text)? }
+
+fn Editor.new_paragraph(mut e: Editor, tree: u64, style: str, runs: Vec<Run>) -> office_files.NodeId fails { Error } {
+    let node = e.docx.package.trees[tree].element("p")
+    if !style.is_empty() { e.set_style(doc_files.At { tree, node }, style)? }
+    e.fill(doc_files.At { tree, node }, runs)?
+    node
+}
+
+/// Puts runs into a new, empty paragraph.
+fn Editor.fill(mut e: Editor, at: doc_files.At, runs: Vec<Run>) fails { Error } {
+    let track = e.track
+    e.track = false
+    let base = e.xml(at.tree).path(at.node, ["pPr", "rPr"])
+    let done = try e.append_runs(at, base, runs)
+    e.track = track
+    done?
+}
+
+priv fn Editor.append_runs(mut e: Editor, at: doc_files.At, base: Option<office_files.NodeId>, runs: Vec<Run>) fails { Error } {
+    for run in runs {
+        if run.text.is_empty() { continue }
+        let node = e.new_run(at.tree, Base { node: base }, run)?
+        e.docx.package.trees[at.tree].append(at.node, node)
+    }
+}
+
+/// The formatting of a paragraph, with its style.
+fn Editor.format_para(mut e: Editor, at: doc_files.At, f: ParaFormat) fails { Error } {
+    if f.style is .Some(style) { e.set_style(at, style)? }
+    let rest = f.clone()
+    rest.style = .None
+    let nothing = ParaFormat {}
+    if rest == nothing { return }
+    let props = e.docx.package.trees[at.tree].ensure_first(at.node, "pPr")
+    format_para_props(mut e.docx.package.trees[at.tree], props, f)?
+}
+
+/// Whether new content needs to know how wide the text is.
+priv fn needs_room(specs: Vec<BlockSpec>) -> bool {
+    for spec in specs { if spec is .Table(_) || spec is .Image(_) { return true } }
+    false
+}
+
+/// Makes blocks for a place. They aren't in the document yet.
+fn Editor.build_all(mut e: Editor, at: doc_files.At, specs: Vec<BlockSpec>) -> Built fails { Error } {
+    let out = Built { nodes: [], later: [] }
+    let room = if needs_room(specs) { e.room(at) } else { 0.0 }
+    for i in 0..specs.len() {
+        if specs[i] is .SectionBreak(_) || specs[i] is .TableOfContents(_) { out.later.push(Later { block: out.nodes.len(), spec: i }) }
+        e.build(mut out.nodes, at.tree, room, specs[i])?
+    }
+    out
+}
+
+priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, tree: u64, room: f64, spec: BlockSpec) fails { Error } {
+    match spec {
+        .Paragraph(s) => {
+            let style = if s.style is .Some(name) { name.clone() } else { s.format.style.clone() ?? "" }
+            let node = e.new_paragraph(tree, style, s.runs)?
+            e.format_para(doc_files.At { tree, node }, s.format)?
+            out.push(node)
+        }
+        .Heading(s) => {
+            if s.level < 1 || s.level > 9 { fail error("${s.level} is not a heading level. Use 1 to 6.") }
+            out.push(e.new_paragraph(tree, "Heading ${s.level}", s.runs)?)
+        }
+        .List(s) => {
+            let id = e.add_list(if s.ordered { .From(s.start ?? 1) } else { .Bullets })?
+            for item in s.items {
+                let node = e.new_paragraph(tree, "", item.runs)?
+                e.set_number(doc_files.At { tree, node }, .Some(id), item.level)?
+                out.push(node)
+            }
+        }
+        .Table(s) => {
+            let node = e.build_table(tree, room, s)?
+            if s.caption is .Some(caption) {
+                let above = e.new_caption(tree, caption)?
+                e.put_in_props(tree, above, "<w:keepNext/>")?
+                out.push(above)
+            }
+            out.push(node)
+            out.push(e.new_block(tree, GAP)?)
+        }
+        .Image(s) => {
+            let node = e.docx.package.trees[tree].element("p")
+            let run = e.picture(tree, room, s)?
+            e.docx.package.trees[tree].append(node, run)
+            let align = (s.align ?? .Center).value()
+            e.put_in_props(tree, node, "<w:jc w:val=\"$align\"/>")?
+            out.push(node)
+            if s.caption is .Some(caption) {
+                e.put_in_props(tree, node, "<w:keepNext/>")?
+                let below = e.new_caption(tree, caption)?
+                e.put_in_props(tree, below, "<w:jc w:val=\"$align\"/>")?
+                out.push(below)
+            }
+        }
+        .Quote(runs) => out.push(e.new_paragraph(tree, "Quote", runs)?)
+        .Code(text) => out.push(e.new_paragraph(tree, "Code", plain(trimmed_end(text)))?)
+        .Callout(s) => {
+            let content: Vec<Run> = []
+            if s.title is .Some(title) { content.push(Run { text: "$title\n", format: TextFormat { bold: .Some(true) } }) }
+            for run in s.runs { content.push(run.clone()) }
+            out.push(e.new_paragraph(tree, "Callout", content)?)
+        }
+        .Divider => out.push(e.new_block(tree, DIVIDER)?)
+        .PageBreak => out.push(e.new_block(tree, PAGE_BREAK_PARA)?)
+        .SectionBreak(_) => out.push(e.docx.package.trees[tree].element("p"))
+        .TableOfContents(_) => out.push(e.docx.package.trees[tree].element("p"))
+    }
+}
+
+/// A text without the space at its end.
+fn trimmed_end(text: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        at += std.text.scalar_len(text.byte(at))
+        if !std.text.is_whitespace(c) { end = at }
+    }
+    text[..end].clone()
+}
+
+priv fn Editor.new_caption(mut e: Editor, tree: u64, text: str) -> office_files.NodeId fails { Error } { e.new_paragraph(tree, "Caption", plain(text))? }
+
+/// Puts an item in the properties of a paragraph.
+fn Editor.put_in_props(mut e: Editor, tree: u64, para: office_files.NodeId, item: str) fails { Error } {
+    let props = e.docx.package.trees[tree].ensure_first(para, "pPr")
+    put_item(mut e.docx.package.trees[tree], props, item, PARA_ORDER)?
+}
+
+/// Whether a text is a number, with the signs that can be around it.
+priv fn is_number_text(text: str) -> bool {
+    let letters: Vec<u32> = []
+    let shown = text.trim()
+    for c in shown.chars() {
+        let code: u32 = c
+        letters.push(code)
+    }
+    let start: u64 = 0
+    let end: u64 = letters.len()
+    while start < end && is_number_edge(letters[start]) { start += 1 }
+    while end > start && is_number_edge(letters[end - 1]) { end -= 1 }
+    if start == end || !(letters[start] >= '0' && letters[start] <= '9') { return false }
+    for i in start..end {
+        let c = letters[i]
+        if !(c >= '0' && c <= '9') && !(c is '.' | ',' | ' ' | '%' | 'x' | 'k' | 'K' | 'M' | 'B') { return false }
+    }
+    true
+}
+
+priv fn is_number_edge(c: u32) -> bool { c is '(' | ')' | '$' | 0x20ac | 0xa3 | '%' | '+' | '-' | 0x2212 | '~' }
+
+priv fn runs_text(runs: Vec<Run>) -> str {
+    let out = ""
+    for run in runs { out.push(run.text) }
+    out
+}
+
+/// The columns in which all texts below the first row are numbers.
+priv fn number_columns(s: TableSpec, columns: u64) -> Vec<bool> {
+    let any: Vec<bool> = Vec.filled(columns, false)
+    let all: Vec<bool> = Vec.filled(columns, true)
+    for r in 0..s.rows.len() {
+        if s.header && r == 0 { continue }
+        for c in 0..s.rows[r].len() {
+            let text = runs_text(s.rows[r][c].runs)
+            if text.trim().is_empty() { continue }
+            any[c] = true
+            if !is_number_text(text) { all[c] = false }
+        }
+    }
+    for c in 0..columns { any[c] = any[c] && all[c] }
+    any
+}
+
+/// How many columns rows of cells take.
+fn columns_of(rows: Vec<Vec<CellSpec>>) -> u64 {
+    let most: u64 = 0
+    for row in rows {
+        let count: u64 = 0
+        for cell in row { count += std.num.max(cell.columns, 1) }
+        most = std.num.max(most, count)
+    }
+    most
+}
+
+/// How wide columns are for the texts in them, measured against each other.
+fn natural_widths(rows: Vec<Vec<CellSpec>>, columns: u64) -> Vec<f64> {
+    let widths: Vec<f64> = Vec.filled(columns, 4.0)
+    for row in rows {
+        let column: u64 = 0
+        for cell in row {
+            if cell.columns <= 1 && column < columns {
+                let (line, word) = longest_parts(runs_text(cell.runs))
+                // Long text wraps, so its column grows slowly past a comfortable width.
+                let wanted = if line > 28.0 { 28.0 + (line - 28.0).sqrt() * 3.0 } else { line }
+                widths[column] = std.num.max(std.num.max(widths[column], std.num.min(wanted, 60.0)), std.num.min(word, 30.0))
+            }
+            column += std.num.max(cell.columns, 1)
+        }
+    }
+    for i in 0..columns { widths[i] += 3.0 }
+    widths
+}
+
+/// The characters in the longest line and in the longest word.
+priv fn longest_parts(text: str) -> (f64, f64) {
+    let line: u64 = 0
+    let word: u64 = 0
+    let longest_line: u64 = 0
+    let longest_word: u64 = 0
+    for c in text.chars() {
+        line = if c == '\n' { 0 } else { line + 1 }
+        word = if std.text.is_whitespace(c) { 0 } else { word + 1 }
+        longest_line = std.num.max(longest_line, line)
+        longest_word = std.num.max(longest_word, word)
+    }
+    (longest_line.to_f64(), longest_word.to_f64())
+}
+
+/// Columns that a cell from a row above still covers.
+@derive(Copy)
+priv struct Covered { rows: u64, columns: u64 }
+
+priv fn Editor.build_table(mut e: Editor, tree: u64, room: f64, s: TableSpec) -> office_files.NodeId fails { Error } {
+    let columns = columns_of(s.rows)
+    if columns == 0 { fail error("A table needs at least one row with one cell.") }
+    if columns > MAX_COLUMNS || s.rows.len() * columns > MAX_CELLS { fail error("The table is too large: at most $MAX_COLUMNS columns and $MAX_CELLS cells.") }
+    if !s.widths.is_empty() && s.widths.len() != columns { fail error("\"widths\" has ${s.widths.len()} values, but the table has $columns columns.") }
+    let grid = shared_out(if s.widths.is_empty() { natural_widths(s.rows, columns) } else { s.widths.clone() }, room)
+    let numeric = number_columns(s, columns)
+    let style = e.style_id(if s.style is .Some(name) { name.clone() } else { "Clean Table" }, .Table)?
+    let table = e.new_block(tree, table_text(style, grid, s.header))?
+    let open: Vec<Covered> = Vec.filled(columns, Covered { rows: 0, columns: 0 })
+    let blank = CellSpec {}
+    for r in 0..s.rows.len() {
+        let row = e.new_block(tree, "<w:tr><w:trPr><w:cantSplit/>${if s.header && r == 0 { "<w:tblHeader/>" } else { "" }}</w:trPr></w:tr>")?
+        e.docx.package.trees[tree].append(table, row)
+        let next: u64 = 0
+        let column: u64 = 0
+        while column < columns {
+            if open[column].rows > 0 {
+                let span = open[column].columns
+                open[column].rows -= 1
+                let cell = e.new_cell(tree, grid.slice(column, column + span), blank, .None)?
+                put_merge(mut e.docx.package.trees[tree], cell, "<w:vMerge/>")?
+                e.docx.package.trees[tree].append(row, cell)
+                column += span
+                continue
+            }
+            let spec: view CellSpec = if next < s.rows[r].len() { s.rows[r][next] } else { blank }
+            next += 1
+            let span = std.num.clamp(spec.columns, 1, columns - column)
+            let side = s.column_align.get_cloned(column)
+            if side is .None && s.column_align.is_empty() && numeric[column] && span == 1 { side = .Some(Align.Right) }
+            let cell = e.new_cell(tree, grid.slice(column, column + span), spec, side)?
+            if spec.rows > 1 {
+                open[column] = Covered { rows: spec.rows - 1, columns: span }
+                put_merge(mut e.docx.package.trees[tree], cell, "<w:vMerge w:val=\"restart\"/>")?
+            }
+            e.docx.package.trees[tree].append(row, cell)
+            column += span
+        }
+    }
+    table
+}
+
+/// Shares the room out between columns, in twentieths of a point.
+fn shared_out(shares: Vec<f64>, room: f64) -> Vec<i64> {
+    let total = 0.0
+    // A width far from all others is as good as one that is only very large.
+    let sizes: Vec<f64> = []
+    for share in shares {
+        let size = std.f64.clamp(share, 0.1, 1_000_000_000.0)
+        sizes.push(size)
+        total += size
+    }
+    let out: Vec<i64> = []
+    for size in sizes { out.push((size / total * room * 20.0).round().to_i64()) }
+    out
+}
+
+priv fn table_text(style: str, grid: Vec<i64>, has_header: bool) -> str {
+    let columns = ""
+    let sum: i64 = 0
+    for width in grid {
+        columns.push("<w:gridCol w:w=\"$width\"/>")
+        sum += width
+    }
+    let look = "w:val=\"${if has_header { "0420" } else { "0400" }}\" w:firstRow=\"${if has_header { "1" } else { "0" }}\""
+    let out = "<w:tbl><w:tblPr><w:tblStyle w:val=\"${office_files.escape_attribute(style, .Word)}\"/><w:tblW w:w=\"$sum\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/>"
+    out.push("<w:tblLook $look w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\"/></w:tblPr><w:tblGrid>$columns</w:tblGrid></w:tbl>")
+    out
+}
+
+fn put_merge(mut x: office_files.Xml, cell: office_files.NodeId, item: str) fails { Error } {
+    let props = x.ensure_first(cell, "tcPr")
+    put_item(mut x, props, item, CELL_ORDER)?
+}
+
+/// A new cell of a table. `grid` has the widths of the columns that it covers.
+fn Editor.new_cell(mut e: Editor, tree: u64, grid: Vec<i64>, spec: CellSpec, align: Option<Align>) -> office_files.NodeId fails { Error } {
+    let sum: i64 = 0
+    for width in grid { sum += width }
+    let span = if grid.len() > 1 { "<w:gridSpan w:val=\"${grid.len()}\"/>" } else { "" }
+    let cell = e.new_block(tree, "<w:tc><w:tcPr><w:tcW w:w=\"$sum\" w:type=\"dxa\"/>$span</w:tcPr><w:p/></w:tc>")?
+    let .Some(para) = e.xml(tree).child(cell, "p") else { fail error("The new cell is damaged.") }
+    e.fill(doc_files.At { tree, node: para }, spec.runs)?
+    let look = spec.format.clone()
+    if look.align is .None { look.align = align }
+    e.format_cell(tree, cell, look)?
+    cell
+}
+
+/// A picture that is in the document, with its size in points at 96 dots per inch.
+struct Stored { relation: str, width: f64, height: f64 }
+
+/// A run with a picture in the line.
+priv fn Editor.picture(mut e: Editor, tree: u64, room: f64, s: ImageSpec) -> office_files.NodeId fails { Error } {
+    let stored = e.store_picture(tree, s.path)?
+    e.picture_run(tree, room, stored, PictureSpec { name: file_name(s.path), alt: s.alt.clone() ?? "", width: s.width, height: s.height })?
+}
+
+/// What comes after the last slash of a path.
+priv fn file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { start = i + 1 } }
+    "${path[start..]}"
+}
+
+struct PictureSpec { name: str, alt: str, width: Option<f64>, height: Option<f64> }
+
+fn Editor.picture_run(mut e: Editor, tree: u64, room: f64, stored: Stored, s: PictureSpec) -> office_files.NodeId fails { Error } {
+    let ratio = stored.height / stored.width
+    let scale = std.num.min(std.num.min(room / stored.width, 560.0 / stored.height), 1.0)
+    let width = s.width ?? if s.height is .Some(h) { h / ratio } else { stored.width * scale }
+    let height = s.height ?? if s.width is .Some(w) { w * ratio } else { stored.height * scale }
+    if !(width >= 1.0 && width <= 1584.0 && height >= 1.0 && height <= 1584.0) { fail error("A picture's width and height must be 1 to 1584 points.") }
+    let number = e.new_drawing_id()
+    let cx = emu_of(width)
+    let cy = emu_of(height)
+    let alt = office_files.escape_attribute(s.alt, .Word)
+    let name = office_files.escape_attribute(s.name, .Word)
+    let out = "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"$cx\" cy=\"$cy\"/><wp:docPr id=\"$number\" name=\"Picture $number\" descr=\"$alt\"/>"
+    out.push("<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>")
+    out.push("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"$number\" name=\"$name\"/><pic:cNvPicPr/></pic:nvPicPr>")
+    out.push("<pic:blipFill><a:blip r:embed=\"${stored.relation}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>")
+    out.push("<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$cx\" cy=\"$cy\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>")
+    out.push("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>")
+    e.new_block(tree, out)?
+}
+
+/// Adds a picture that was given with the options.
+fn Editor.store_picture(mut e: Editor, tree: u64, path: str) -> Stored fails { Error } {
+    let .Some(bytes) = e.options.pictures.get_cloned(path) else { fail error("The picture $path was not loaded.") }
+    e.store_bytes(tree, bytes, path)?
+}
+
+fn Editor.store_bytes(mut e: Editor, tree: u64, bytes: Vec<u8>, source: str) -> Stored fails { Error } {
+    let .Some(size) = office_files.image_size(bytes) else { fail error("$source is not a PNG, JPEG, or GIF picture.") }
+    if size.width == 0 || size.height == 0 { fail error("$source is not a PNG, JPEG, or GIF picture.") }
+    let name = e.docx.package.add_image("word/media/", bytes) catch { office_files.Error { message } => fail Error { message } }
+    Stored { relation: e.relate(tree, "image", .Part(name))?, width: size.width.to_f64() * 0.75, height: size.height.to_f64() * 0.75 }
+}
+
+/// A number for a drawing that no other one has.
+fn Editor.new_drawing_id(mut e: Editor) -> u64 {
+    if e.next_drawing == 0 {
+        for tree in e.docx.trees() {
+            let x: view office_files.Xml = e.docx.package.trees[tree]
+            let at = x.next_inside(x.root(), x.root())
+            while at is .Some(node) {
+                if x.is(node, "wp:docPr") {
+                    let n: Option<u64> = try std.num.parse_u64(x.attr(node, "id") ?? "")
+                    e.next_drawing = std.num.max(e.next_drawing, n ?? 0)
+                }
+                at = x.next_inside(x.root(), node)
+            }
+        }
+        e.next_drawing = std.num.min(e.next_drawing, 1_073_741_824)
+    }
+    e.next_drawing += 1
+    e.next_drawing
+}

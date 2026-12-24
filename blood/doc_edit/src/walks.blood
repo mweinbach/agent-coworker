@@ -1,0 +1,126 @@
+/// Goes through the elements around the ones that change, so that a change costs what it is about and not what the document has.
+namespace doc_edit
+
+/// Elements with this name inside of another one and the element itself, without looking inside paragraphs.
+priv fn collect(x: office_files.Xml, top: office_files.NodeId, tag: str) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let at: Option<office_files.NodeId> = .Some(top)
+    while at is .Some(node) {
+        if x.is(node, tag) { out.push(node) }
+        at = if !x.is(node, "p") { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
+    }
+    out
+}
+
+fn paragraphs_in(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> { collect(x, node, "p") }
+
+fn rows_in(x: office_files.Xml, node: office_files.NodeId) -> Vec<office_files.NodeId> { collect(x, node, "tr") }
+
+/// The paragraphs in some blocks.
+fn all_paragraphs_in(x: office_files.Xml, nodes: Vec<office_files.NodeId>) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for node in nodes { out.append_move(paragraphs_in(x, node)) }
+    out
+}
+
+/// Whether blocks inside of this element count as if they were beside it.
+fn is_wrapper(tag: str) -> bool { is_among(tag, ["sdt", "sdtContent", "customXml", "ins", "moveTo"]) }
+
+/// What holds the list of blocks that a block is in, such as the body or a cell.
+fn list_home(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.parent(node)?
+    while is_wrapper(x.tag(at)) { at = x.parent(at)? }
+    .Some(at)
+}
+
+/// The child of `home` that a node is in, or is.
+fn child_with(x: office_files.Xml, home: office_files.NodeId, node: office_files.NodeId) -> office_files.NodeId {
+    let at = node
+    while x.parent(at) is .Some(above) {
+        if above == home { break }
+        at = above
+    }
+    at
+}
+
+/// Adds a block, or those in an element that only wraps them.
+fn push_blocks(x: office_files.Xml, top: office_files.NodeId, mut out: Vec<office_files.NodeId>) {
+    let at: Option<office_files.NodeId> = .Some(top)
+    while at is .Some(node) {
+        let tag = x.tag(node)
+        if tag == "p" || tag == "tbl" { out.push(node) }
+        at = if is_wrapper(tag) { x.next_inside(top, node) } else if node == top { .None } else { x.next_after(top, node) }
+    }
+}
+
+/// The blocks right inside of a body, a cell, a header, or another element that holds blocks.
+fn blocks_of(x: office_files.Xml, home: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let next = x.first_element(home)
+    while next is .Some(node) {
+        push_blocks(x, node, mut out)
+        next = x.next_element(node)
+    }
+    out
+}
+
+/// The blocks from one to another, in the order of the document. None when they aren't in the same list of blocks.
+fn blocks_between(x: office_files.Xml, from: office_files.NodeId, to: office_files.NodeId) -> Option<Vec<office_files.NodeId>> {
+    if from == to { return .Some([from]) }
+    let home = list_home(x, from)?
+    if list_home(x, to) != .Some(home) { return .None }
+    let first = child_with(x, home, from)
+    let last = child_with(x, home, to)
+    // Looks both ways, as either of the two can be the first.
+    let down = x.next_element(first)
+    let up = x.next_element(last)
+    let is_turned = false
+    while first != last {
+        if down == .Some(last) { break }
+        if up == .Some(first) || down.is_none() {
+            is_turned = true
+            break
+        }
+        if down is .Some(d) { down = x.next_element(d) }
+        if up is .Some(u) { up = x.next_element(u) }
+    }
+    if is_turned { std.mem.swap(mut first, mut last) }
+    let all: Vec<office_files.NodeId> = []
+    let next: Option<office_files.NodeId> = .Some(first)
+    while next is .Some(node) {
+        push_blocks(x, node, mut all)
+        next = if node == last { .None } else { x.next_element(node) }
+    }
+    let a = place_in(all, from)?
+    let b = place_in(all, to)?
+    .Some(all.slice(std.num.min(a, b), std.num.max(a, b) + 1))
+}
+
+fn place_in(nodes: Vec<office_files.NodeId>, node: office_files.NodeId) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i] == node { return .Some(i) } }
+    .None
+}
+
+/// The nearest element with this name around a node, or the node itself.
+fn nearest(x: office_files.Xml, node: office_files.NodeId, tag: str) -> Option<office_files.NodeId> {
+    let at: Option<office_files.NodeId> = .Some(node)
+    while at is .Some(n) {
+        if x.is(n, tag) { return .Some(n) }
+        at = x.parent(n)
+    }
+    .None
+}
+
+/// Turns a count of characters into a count of bytes.
+fn byte_offset(text: str, chars: u64) -> u64 fails { Error } {
+    let at: u64 = 0
+    let left = chars
+    while left > 0 && at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        left -= 1
+    }
+    if left > 0 { fail error("Position $chars is past the end of the block, which has ${std.text.char_count(text)} characters.") }
+    at
+}
+
+fn add_all(mut out: Vec<office_files.NodeId>, more: Vec<office_files.NodeId>) { for node in more { out.push(node) } }

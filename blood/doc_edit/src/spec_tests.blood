@@ -1,0 +1,49 @@
+namespace doc_edit
+
+fn ops_of(text: str) -> Vec<Op> fails { Error } {
+    let value = std.json.Value.parse(text) catch { e => fail error("not JSON") }
+    read_ops(value)?
+}
+
+/// Why operations are refused.
+fn refusal(text: str) -> str {
+    let r = try ops_of(text)
+    if r is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "changes are read with their defaults" {
+    let ops = ops_of(r#"[{"op":"insert","at":"end","blocks":[{"type":"table","rows":[["a",1.50,null,{"text":2,"column_span":3,"fill":"FF0000"}]]},"#.concat(
+        r#"{"type":"list","items":["one",{"text":"two","level":1}],"start":null}]},{"op":"resolve_comment","comment":"1"},{"op":"join_blocks","block":"x"}]"#))?
+    let .Insert(insert) = ops[0] else { return }
+    let .Table(table) = insert.blocks[0] else { return }
+    assert table.header
+    assert table.rows[0][1].runs == plain("1.5")
+    assert table.rows[0][2].runs.is_empty()
+    assert table.rows[0][3].columns == 3
+    assert table.rows[0][3].rows == 1
+    assert table.rows[0][3].format.fill == .Some("FF0000")
+    let .List(list) = insert.blocks[1] else { return }
+    assert list.items[1].level == 1
+    assert ops[1] == .ResolveComment(ResolveCommentOp { comment: "1", resolved: true })
+    assert ops[2] == .JoinBlocks("x")
+}
+
+test "a wrong change is named" {
+    assert refusal("{}") == "\"operations\" must be an array of objects."
+    assert refusal("[]") == "\"operations\" is empty."
+    assert refusal(r#"[{"block":"x"}]"#) == "operations[0] (no op): missing field `op`"
+    assert refusal(r#"[{"op":"delete"}]"#) == "operations[0] (delete): missing field `block`"
+    assert refusal(r#"[{"op":"delete","block":5}]"#) == "operations[0] (delete): invalid type: integer `5`, expected a string"
+    assert refusal(r#"[{"op":"delete","block":"x","all":true}]"#) == "operations[0] (delete): unknown field `all`, expected `block` or `to`"
+    assert refusal(r#"[{"op":"split_block","block":"x","offset":-1}]"#) == "operations[0] (split_block): invalid value: integer `-1`, expected usize"
+    assert refusal(r#"[{"op":"insert","blocks":[{"type":"paragraph","runs":[{"bold":true}]}]}]"#) == "operations[0] (insert): a run needs a \"text\" string"
+    assert refusal(r#"[{"op":"set_list","block":"x","kind":"dash"}]"#) == "operations[0] (set_list): unknown variant `dash`, expected one of `bullet`, `number`, `none`"
+}
+
+test "an email address in Markdown is a link" {
+    let blocks = markdown_blocks("Ask <ann@example.com>[ again](mailto:ann@example.com) or [bob](bob.md)")
+    let .Paragraph(p) = blocks[0] else { fail error("no paragraph") }
+    let found: Vec<str> = []
+    for run in p.runs { found.push("${run.text}|${run.format.link ?? "-"}") }
+    assert found == ["Ask |-", "ann@example.com|mailto:ann@example.com", " again|mailto:ann@example.com", " or bob|-"]
+}

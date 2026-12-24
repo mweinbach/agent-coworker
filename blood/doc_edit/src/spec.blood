@@ -1,0 +1,566 @@
+/// The form of changes and new content.
+///
+/// Sizes and places on a page are in points.
+namespace doc_edit
+
+/// Character formatting. Fields left out keep what is there.
+@derive(Eq, Show)
+pub struct TextFormat {
+    /// Removes direct formatting first.
+    pub clear: bool = false,
+    pub bold: Option<bool> = .None,
+    pub italic: Option<bool> = .None,
+    pub underline: Option<bool> = .None,
+    pub strike: Option<bool> = .None,
+    pub superscript: Option<bool> = .None,
+    pub subscript: Option<bool> = .None,
+    pub small_caps: Option<bool> = .None,
+    pub all_caps: Option<bool> = .None,
+    /// Looks like program code.
+    pub code: Option<bool> = .None,
+    /// `RRGGBB`, or `none`.
+    pub color: Option<str> = .None,
+    /// The name of a highlighter color, or `none`.
+    pub highlight: Option<str> = .None,
+    pub font: Option<str> = .None,
+    pub size: Option<f64> = .None,
+    /// A web address, `#bookmark`, or `none`.
+    pub link: Option<str> = .None,
+    /// A character style.
+    pub style: Option<str> = .None,
+}
+
+/// Text with one kind of formatting.
+@derive(Eq, Show)
+pub struct Run {
+    pub text: str,
+    pub format: TextFormat = TextFormat {},
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right, Justify }
+
+/// The word for it in a file.
+fn Align.value(a: Align) -> str {
+    match a {
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+        .Justify => "both"
+    }
+}
+
+@derive(Eq, Show)
+pub struct BorderSpec {
+    /// Any of top, bottom, left, right. For tables also inside_h and inside_v. All when empty.
+    pub sides: Vec<str> = [],
+    /// single, double, dashed, dotted, thick, or none.
+    pub style: Option<str> = .None,
+    pub color: Option<str> = .None,
+    pub width: Option<f64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct TabSpec {
+    pub position: f64,
+    /// left, center, right, or decimal.
+    pub align: Option<str> = .None,
+    /// dot, hyphen, or underscore.
+    pub leader: Option<str> = .None,
+}
+
+/// Paragraph formatting. Fields left out keep what is there.
+@derive(Eq, Show)
+pub struct ParaFormat {
+    pub clear: bool = false,
+    pub style: Option<str> = .None,
+    pub align: Option<Align> = .None,
+    pub space_before: Option<f64> = .None,
+    pub space_after: Option<f64> = .None,
+    /// A multiple, such as 1.15.
+    pub line_spacing: Option<f64> = .None,
+    pub indent_left: Option<f64> = .None,
+    pub indent_right: Option<f64> = .None,
+    /// Negative for a hanging indent.
+    pub first_line: Option<f64> = .None,
+    pub keep_with_next: Option<bool> = .None,
+    pub keep_together: Option<bool> = .None,
+    pub page_break_before: Option<bool> = .None,
+    pub right_to_left: Option<bool> = .None,
+    /// `RRGGBB`, or `none`.
+    pub shading: Option<str> = .None,
+    pub border: Option<BorderSpec> = .None,
+    pub tabs: Option<Vec<TabSpec>> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListKind { Bullet, Number, None }
+
+@derive(Eq, Show)
+pub struct ListItem {
+    pub runs: Vec<Run> = [],
+    pub level: u64 = 0,
+}
+
+/// The contents and look of a table cell.
+@derive(Eq, Show)
+pub struct CellSpec {
+    pub runs: Vec<Run> = [],
+    pub format: CellFormat = CellFormat {},
+    pub columns: u64 = 1,
+    pub rows: u64 = 1,
+}
+
+@derive(Eq, Show)
+pub struct CellFormat {
+    /// `RRGGBB`, or `none`.
+    pub fill: Option<str> = .None,
+    pub align: Option<Align> = .None,
+    /// top, center, or bottom.
+    pub vertical_align: Option<str> = .None,
+    pub border: Option<BorderSpec> = .None,
+    pub text_format: Option<TextFormat> = .None,
+}
+
+/// New content.
+@derive(Eq, Show)
+pub enum BlockSpec {
+    Paragraph(ParagraphSpec),
+    Heading(HeadingSpec),
+    List(ListSpec),
+    Table(TableSpec),
+    Image(ImageSpec),
+    Quote(Vec<Run>),
+    Code(str),
+    /// A shaded box for a key point.
+    Callout(CalloutSpec),
+    Divider,
+    PageBreak,
+    SectionBreak(SectionSpec),
+    TableOfContents(ContentsSpec),
+}
+
+@derive(Eq, Show)
+pub struct ParagraphSpec {
+    pub runs: Vec<Run> = [],
+    pub style: Option<str> = .None,
+    pub format: ParaFormat = ParaFormat {},
+}
+
+@derive(Eq, Show)
+pub struct HeadingSpec {
+    pub runs: Vec<Run> = [],
+    pub level: u64,
+}
+
+@derive(Eq, Show)
+pub struct ListSpec {
+    pub ordered: bool = false,
+    pub items: Vec<ListItem>,
+    pub start: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct TableSpec {
+    pub rows: Vec<Vec<CellSpec>>,
+    /// The first row repeats on every page and gets the look of a heading from the style.
+    pub header: bool = true,
+    /// How wide the columns are, measured against each other.
+    pub widths: Vec<f64> = [],
+    /// The alignment of each column.
+    pub column_align: Vec<Align> = [],
+    pub style: Option<str> = .None,
+    pub caption: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ImageSpec {
+    pub path: str,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    pub alt: Option<str> = .None,
+    pub align: Option<Align> = .None,
+    pub caption: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CalloutSpec {
+    pub runs: Vec<Run> = [],
+    pub title: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct SectionSpec {
+    /// next_page, continuous, odd_page, or even_page.
+    pub begins: Option<str> = .None,
+    pub page: PageSpec = PageSpec {},
+}
+
+@derive(Eq, Show)
+pub struct ContentsSpec {
+    pub title: Option<str> = .None,
+    pub levels: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PageSpec {
+    /// letter, legal, tabloid, a3, a4, or a5.
+    pub size: Option<str> = .None,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    /// portrait or landscape.
+    pub orientation: Option<str> = .None,
+    pub margin_top: Option<f64> = .None,
+    pub margin_bottom: Option<f64> = .None,
+    pub margin_left: Option<f64> = .None,
+    pub margin_right: Option<f64> = .None,
+    pub columns: Option<u64> = .None,
+    pub column_gap: Option<f64> = .None,
+    pub first_page_number: Option<i64> = .None,
+}
+
+/// The text of a header or footer.
+@derive(Eq, Show)
+pub struct BandSpec {
+    pub left: Option<str> = .None,
+    pub center: Option<str> = .None,
+    pub right: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CellText {
+    pub row: u64,
+    pub column: u64,
+    /// The new text, when there are no runs.
+    pub text: Option<str> = .None,
+    pub runs: Vec<Run> = [],
+}
+
+/// Blocks from one to another, or one block.
+@derive(Eq, Show)
+pub struct Blocks {
+    pub block: str,
+    pub to: Option<str> = .None,
+}
+
+/// One change. Rows, columns and sections count from 1, characters from 0.
+@derive(Eq, Show)
+pub enum Op {
+    Insert(InsertOp),
+    Delete(Blocks),
+    Move(MoveOp),
+    Replace(ReplaceOp),
+    SetText(SetTextOp),
+    ReplaceText(ReplaceTextOp),
+    FormatText(FormatTextOp),
+    FormatParagraph(FormatParagraphOp),
+    SetList(SetListOp),
+    DefineStyle(DefineStyleOp),
+    SetCells(SetCellsOp),
+    InsertRows(InsertRowsOp),
+    DeleteRows(DeleteLinesOp),
+    InsertColumns(InsertColumnsOp),
+    DeleteColumns(DeleteLinesOp),
+    FormatTable(FormatTableOp),
+    FormatCells(FormatCellsOp),
+    MergeCells(MergeCellsOp),
+    UnmergeCells(CellPlace),
+    FormatImage(FormatImageOp),
+    DeleteImage(str),
+    PageSetup(PageSetupOp),
+    SetHeader(BandOp),
+    SetFooter(BandOp),
+    UpdateTableOfContents,
+    AddComment(AddCommentOp),
+    ReplyComment(ReplyCommentOp),
+    ResolveComment(ResolveCommentOp),
+    DeleteComment(str),
+    AcceptChanges(ChangesOp),
+    RejectChanges(ChangesOp),
+    AddFootnote(AddFootnoteOp),
+    SetProperties(PropertiesOp),
+    /// Typing.
+    InsertText(InsertTextOp),
+    DeleteText(DeleteTextOp),
+    /// Enter.
+    SplitBlock(SplitBlockOp),
+    /// Backspace at the start of the next block.
+    JoinBlocks(str),
+}
+
+@derive(Eq, Show)
+pub struct InsertOp {
+    pub after: Option<str> = .None,
+    pub before: Option<str> = .None,
+    /// start or end.
+    pub at: Option<str> = .None,
+    pub blocks: Vec<BlockSpec> = [],
+    pub markdown: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MoveOp {
+    pub blocks: Blocks,
+    pub after: Option<str> = .None,
+    pub before: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ReplaceOp {
+    pub old: Blocks,
+    pub blocks: Vec<BlockSpec> = [],
+    pub markdown: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct SetTextOp {
+    pub block: str,
+    pub text: Option<str> = .None,
+    pub runs: Option<Vec<Run>> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ReplaceTextOp {
+    pub find: str,
+    pub replace: str,
+    pub block: Option<str> = .None,
+    pub to: Option<str> = .None,
+    pub match_case: bool = false,
+    pub whole_word: bool = false,
+    pub regex: bool = false,
+    /// Fails when the number of matches differs.
+    pub expect: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FormatTextOp {
+    pub blocks: Blocks,
+    pub part: PartSpec = PartSpec {},
+    pub format: TextFormat,
+}
+
+/// A part of the text of a block: what is found first, or from one character to another.
+@derive(Eq, Show)
+pub struct PartSpec {
+    pub find: Option<str> = .None,
+    pub start: Option<u64> = .None,
+    pub end: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FormatParagraphOp {
+    pub blocks: Blocks,
+    pub format: ParaFormat,
+}
+
+@derive(Eq, Show)
+pub struct SetListOp {
+    pub blocks: Blocks,
+    pub kind: ListKind,
+    pub level: Option<u64> = .None,
+    /// Starts counting again from this number.
+    pub start: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DefineStyleOp {
+    pub name: str,
+    pub based_on: Option<str> = .None,
+    pub next: Option<str> = .None,
+    pub text_format: TextFormat = TextFormat {},
+    pub paragraph_format: ParaFormat = ParaFormat {},
+}
+
+@derive(Eq, Show)
+pub struct SetCellsOp {
+    pub table: str,
+    pub cells: Vec<CellText>,
+}
+
+@derive(Eq, Show)
+pub struct InsertRowsOp {
+    pub table: str,
+    /// The new rows go below this row. 0 puts them first.
+    pub after_row: u64,
+    pub rows: Vec<Vec<CellSpec>> = [],
+    pub count: Option<u64> = .None,
+}
+
+/// Rows or columns to delete, from `first` on.
+@derive(Eq, Show)
+pub struct DeleteLinesOp {
+    pub table: str,
+    pub first: u64,
+    pub count: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct InsertColumnsOp {
+    pub table: str,
+    pub after_column: u64,
+    /// One list of cells for each new column, top to bottom.
+    pub columns: Vec<Vec<CellSpec>> = [],
+    pub count: Option<u64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FormatTableOp {
+    pub table: str,
+    pub style: Option<str> = .None,
+    pub widths: Vec<f64> = [],
+    pub align: Option<Align> = .None,
+    pub header: Option<bool> = .None,
+    pub banded: Option<bool> = .None,
+    pub border: Option<BorderSpec> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FormatCellsOp {
+    pub table: str,
+    pub row: Option<u64> = .None,
+    pub column: Option<u64> = .None,
+    pub row_count: Option<u64> = .None,
+    pub column_count: Option<u64> = .None,
+    pub format: CellFormat,
+}
+
+@derive(Eq, Show)
+pub struct MergeCellsOp {
+    pub table: str,
+    pub row: u64,
+    pub column: u64,
+    pub row_count: u64,
+    pub column_count: u64,
+}
+
+@derive(Eq, Show)
+pub struct CellPlace {
+    pub table: str,
+    pub row: u64,
+    pub column: u64,
+}
+
+@derive(Eq, Show)
+pub struct FormatImageOp {
+    pub image: str,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    pub alt: Option<str> = .None,
+    /// Replaces the picture and keeps its place and width.
+    pub path: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PageSetupOp {
+    pub section: Option<u64> = .None,
+    pub page: PageSpec,
+}
+
+@derive(Eq, Show)
+pub struct BandOp {
+    pub section: Option<u64> = .None,
+    /// default, first, or even.
+    pub pages: Option<str> = .None,
+    /// Left out to remove the header or footer.
+    pub content: Option<BandSpec> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AddCommentOp {
+    pub block: str,
+    pub part: PartSpec = PartSpec {},
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct ReplyCommentOp {
+    pub comment: str,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct ResolveCommentOp {
+    pub comment: str,
+    pub resolved: bool = true,
+}
+
+/// The tracked changes with these ids, or of this author, or all.
+@derive(Eq, Show)
+pub struct ChangesOp {
+    pub changes: Vec<str> = [],
+    pub author: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AddFootnoteOp {
+    pub block: str,
+    /// The mark goes after this text, or at the end.
+    pub find: Option<str> = .None,
+    pub text: str,
+}
+
+@derive(Eq, Show)
+pub struct PropertiesOp {
+    pub title: Option<str> = .None,
+    pub author: Option<str> = .None,
+    pub subject: Option<str> = .None,
+    pub keywords: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct InsertTextOp {
+    pub block: str,
+    pub offset: u64,
+    pub text: str,
+    pub format: Option<TextFormat> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DeleteTextOp {
+    pub block: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Eq, Show)
+pub struct SplitBlockOp {
+    pub block: str,
+    pub offset: u64,
+}
+
+/// Text without formatting.
+pub fn plain(text: str) -> Vec<Run> {
+    if text.is_empty() { return [] }
+    [Run { text: text.clone() }]
+}
+
+/// Paths of the pictures that changes need.
+pub fn op_images(ops: Vec<Op>) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops {
+        match op {
+            .Insert(o) => {
+                push_images(mut out, o.blocks)
+                if o.markdown is .Some(text) { push_images(mut out, markdown_blocks(text)) }
+            }
+            .Replace(o) => {
+                push_images(mut out, o.blocks)
+                if o.markdown is .Some(text) { push_images(mut out, markdown_blocks(text)) }
+            }
+            .FormatImage(o) => { if o.path is .Some(path) { out.push(path.clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Paths of the pictures in new content.
+pub fn block_images(blocks: Vec<BlockSpec>) -> Vec<str> {
+    let out: Vec<str> = []
+    push_images(mut out, blocks)
+    out
+}
+
+priv fn push_images(mut out: Vec<str>, blocks: Vec<BlockSpec>) {
+    for block in blocks { if block is .Image(image) { out.push(image.path.clone()) } }
+}

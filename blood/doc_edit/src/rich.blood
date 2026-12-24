@@ -1,0 +1,466 @@
+/// Puts formatted content of another program in a document, with the styles, lists, and tables of the document.
+namespace doc_edit
+
+/// A numbered list is a definition in the file. Past this many, lists count on from each other.
+priv const MAX_LISTS: u64 = 1000
+
+/// The space between the text of a cell and its sides.
+priv const CELL_SIDES: f64 = 10.8
+
+@derive(Copy, Eq, Ord)
+priv struct ListKey { list: u64, is_ordered: bool }
+
+/// The lists of a paste, and how far they have counted.
+priv struct Lists {
+    ids: std.BTreeMap<ListKey, i64>,
+    /// The number that each list has reached at each level.
+    counts: std.BTreeMap<u64, [Option<i64>; 9]>,
+    /// The number that Word gives next at each level. All these lists share a definition, so they share this too.
+    next: [i64; 9],
+    made: u64,
+    /// The list of all bullets, and the newest numbered one.
+    bullets: Option<i64>,
+    newest: Option<i64>,
+    /// The bookmarks of the document, once a link to one was seen.
+    names: Option<std.BTreeSet<str>>,
+}
+
+/// What a cell in the grid shows.
+@derive(Copy, Eq)
+priv enum Content {
+    /// The cell at this place in its row.
+    Own(u64),
+    /// More of the cell above.
+    Above,
+    Blank,
+}
+
+/// A cell in its row, by grid column.
+@derive(Copy, Eq)
+priv struct Placed { start: u64, end: u64, content: Content }
+
+priv struct Grid { rows: Vec<Vec<Placed>>, columns: u64 }
+
+/// A cell that goes on in the rows below.
+@derive(Copy, Eq)
+priv struct Open { left: u64, start: u64, end: u64 }
+
+priv const BLANK: office_html.Cell = office_html.Cell {}
+
+fn color_hex(c: drawing.Color) -> str { "${hex_byte(c.r)}${hex_byte(c.g)}${hex_byte(c.b)}" }
+
+priv fn hex_byte(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = n.to_u64() / 16
+    let low = n.to_u64() % 16
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// Word's left and right are the start and the end of the line.
+priv fn side_for(align: office_html.Align, right_to_left: bool) -> Align {
+    match align {
+        .Left => if right_to_left { .Right } else { .Left }
+        .Right => if right_to_left { .Left } else { .Right }
+        .Center => .Center
+        .Justify => .Justify
+    }
+}
+
+/// Whether content is one paragraph with only text, which can join other text.
+priv fn is_only_text(blocks: Vec<office_html.Block>) -> bool {
+    if blocks.len() != 1 { return false }
+    match blocks[0] {
+        .Paragraph(p) => p.kind == .Body && p.align is .None && !p.right_to_left && !p.page_break && p.list is .None
+        _ => false
+    }
+}
+
+/// Puts formatted content of another program at a place in the text, and gives the place after it.
+pub fn Editor.paste_rich(mut e: Editor, at: doc_files.At, offset: u64, rich: office_html.Rich) -> Caret fails { Error } {
+    let before = e.version()
+    let track = e.track
+    let done = try e.paste_blocks(at, offset, rich.blocks)
+    e.track = track
+    if done is .Err(_) { let _ = e.restore(before) }
+    let caret = done?
+    caret
+}
+
+priv fn Editor.paste_blocks(mut e: Editor, at: doc_files.At, offset: u64, blocks: Vec<office_html.Block>) -> Caret fails { Error } {
+    check_offset(e.para(at), offset)?
+    let room = e.room(at)
+    let track = e.track
+    let lists = Lists { ids: std.BTreeMap.new(), counts: std.BTreeMap.new(), next: [1; 9], made: 0, bullets: .None, newest: .None, names: .None }
+    e.track = false
+    let nodes = e.rich_blocks(at.tree, room, blocks, mut lists)?
+    e.track = track
+    e.docx.refresh_formats()
+    if nodes.is_empty() { fail error("There is nothing to paste.") }
+    let joins = is_only_text(blocks)
+    if joins { e.lend_look(at, offset, nodes[0])? }
+    e.put_nodes(at, offset, nodes, Whole { first: !joins, last: !joins })?
+}
+
+/// Gives new text that joins a paragraph the font, size, and color of the text before it where it has none of its own.
+priv fn Editor.lend_look(mut e: Editor, at: doc_files.At, offset: u64, new: office_files.NodeId) fails { Error } {
+    let para = e.para(at)
+    let base: Option<office_files.NodeId> = .None
+    for piece in para.pieces {
+        if piece.start >= piece.end || piece.kind != .Text { continue }
+        if base is .None || piece.start < offset { base = .Some(piece.run) }
+    }
+    lend(mut e.docx.package.trees[at.tree], at.node, base, new)?
+}
+
+priv fn lend(mut x: office_files.Xml, para: office_files.NodeId, from: Option<office_files.NodeId>, new: office_files.NodeId) fails { Error } {
+    let found = if from is .Some(run) { x.child(run, "rPr") } else { x.path(para, ["pPr", "rPr"]) }
+    let .Some(base) = found else { return }
+    for run in x.find_all(new, "r") {
+        let in_link = x.ancestor(run, "hyperlink").is_some()
+        let props = x.ensure_first(run, "rPr")
+        for tag in ["rFonts", "sz", "szCs", "color"] {
+            if x.child(props, tag).is_some() || in_link && tag == "color" { continue }
+            let .Some(own) = x.child(base, tag) else { continue }
+            let copy = copy_tree(mut x, own)?
+            x.put(props, copy, RUN_ORDER)
+        }
+    }
+}
+
+priv fn Editor.rich_blocks(mut e: Editor, tree: u64, room: f64, blocks: Vec<office_html.Block>, mut lists: Lists) -> Vec<office_files.NodeId> fails { Error } {
+    let out: Vec<office_files.NodeId> = []
+    let after_table = false
+    for block in blocks {
+        match block {
+            .Paragraph(p) => {
+                out.push(e.rich_paragraph(tree, room, p, mut lists)?)
+                after_table = false
+            }
+            .Rule => {
+                out.push(fragment(mut e.docx.package.trees[tree], DIVIDER)?)
+                after_table = false
+            }
+            .Table(table) => {
+                // Word makes one table of two that touch.
+                if after_table { out.push(fragment(mut e.docx.package.trees[tree], "<w:p/>")?) }
+                let made = e.rich_table(tree, room, table, mut lists)?
+                after_table = made.is_some()
+                if made is .Some(node) { out.push(node) }
+            }
+        }
+    }
+    out
+}
+
+priv fn style_for(kind: office_html.Kind) -> str {
+    match kind {
+        .Body => ""
+        .Title => "Title"
+        .Subtitle => "Subtitle"
+        .Heading(level) => "Heading ${std.num.clamp(level.to_u64(), 1, 6)}"
+        .Quote => "Quote"
+        .Code => "Code"
+    }
+}
+
+priv fn Editor.rich_paragraph(mut e: Editor, tree: u64, room: f64, p: office_html.Paragraph, mut lists: Lists) -> office_files.NodeId fails { Error } {
+    let node = fragment(mut e.docx.package.trees[tree], "<w:p/>")?
+    let at = doc_files.At { tree, node }
+    let style = style_for(p.kind)
+    if !style.is_empty() { e.set_style(at, style)? }
+    if p.list is .Some(mark) { e.rich_item(at, mark, mut lists)? }
+    put_settings(mut e.docx.package.trees[tree], node, p)?
+    for inline in p.inlines {
+        match inline {
+            .Text(span) => {
+                if span.text.is_empty() { continue }
+                let format = look_format(span.look, p.kind)
+                format.link = e.usable_link(span.link, mut lists)
+                let new = e.new_run(tree, Base {}, Run { text: "${span.text}", format })?
+                if span.look.highlight is .Some(color) { color_text(mut e.docx.package.trees[tree], new, color)? }
+                e.docx.package.trees[tree].append(node, new)
+            }
+            .Picture(picture) => {
+                if e.rich_picture(tree, room, picture, mut lists)? is .Some(new) { e.docx.package.trees[tree].append(node, new) }
+            }
+        }
+    }
+    node
+}
+
+priv fn put_settings(mut x: office_files.Xml, para: office_files.NodeId, p: office_html.Paragraph) fails { Error } {
+    if !p.page_break && !p.right_to_left && p.align is .None { return }
+    let props = x.ensure_first(para, "pPr")
+    if p.page_break { put_item(mut x, props, "<w:pageBreakBefore/>", PARA_ORDER)? }
+    if p.right_to_left { put_item(mut x, props, "<w:bidi/>", PARA_ORDER)? }
+    if p.align is .Some(align) { align_props(mut x, props, side_for(align, p.right_to_left), PARA_ORDER)? }
+}
+
+/// A link that Word can have, and that goes somewhere.
+priv fn Editor.usable_link(e: Editor, raw: Option<str>, mut lists: Lists) -> Option<str> {
+    let link = (raw.clone()?).trim()
+    if link.starts_with("#") {
+        if lists.names is .None { lists.names = .Some(e.bookmark_names()) }
+        let is_known = if lists.names is .Some(names) { names.contains(std.text.lower(link[1..])) } else { false }
+        return if is_known { .Some("$link") } else { .None }
+    }
+    let colon = std.bytes.find_byte(link, 0, link.len(), ':')
+    if colon == link.len() || !is_among(std.text.ascii_lower_str("${link[..colon]}"), ["http", "https", "mailto", "tel"]) { return .None }
+    .Some("$link")
+}
+
+/// Colors the background of new text: with a highlighter when it has the color, or by shading.
+priv fn color_text(mut x: office_files.Xml, new: office_files.NodeId, color: drawing.Color) fails { Error } {
+    let name = ""
+    for h in doc_files.HIGHLIGHTS { if name.is_empty() && h.color == color { name = "${h.name}" } }
+    let runs = x.find_all(new, "r")
+    if x.is(new, "r") { runs.push(new) }
+    for run in runs {
+        let props = x.ensure_first(run, "rPr")
+        if name.is_empty() { shade_props(mut x, props, color_hex(color), RUN_ORDER)? } else { put_item(mut x, props, "<w:highlight w:val=\"$name\"/>", RUN_ORDER)? }
+    }
+}
+
+/// A picture in the line, or nothing when it can't be read.
+priv fn Editor.rich_picture(mut e: Editor, tree: u64, room: f64, picture: office_html.Picture, mut lists: Lists) -> Option<office_files.NodeId> fails { Error } {
+    let .Some(size) = office_files.image_size(picture.bytes) else { return .None }
+    if size.width == 0 || size.height == 0 { return .None }
+    let natural = size.width.to_f64() * 0.75
+    let ratio = size.height.to_f64() / size.width.to_f64()
+    let width = picture.width ?? if picture.height is .Some(h) { h / ratio } else { natural }
+    let height = picture.height ?? width * ratio
+    if !(width > 0.0 && height > 0.0 && width < 1.0e9 && height < 1.0e9) { return .None }
+    let scale = std.num.min(std.num.min(room / width, 620.0 / height), 1.0)
+    let stored = e.store_bytes(tree, picture.bytes, "Picture")?
+    let run = e.picture_run(tree, room, stored, PictureSpec {
+        name: "Picture", alt: "${picture.alt}", width: .Some(std.num.max(width * scale, 1.0)), height: .Some(std.num.max(height * scale, 1.0)),
+    })?
+    let .Some(link) = e.usable_link(picture.link, mut lists) else { return .Some(run) }
+    let wrapper = e.link_element(tree, link)?
+    e.docx.package.trees[tree].append(wrapper, run)
+    .Some(wrapper)
+}
+
+/// Puts a paragraph in the list it was in.
+priv fn Editor.rich_item(mut e: Editor, at: doc_files.At, mark: office_html.ListMark, mut lists: Lists) fails { Error } {
+    let level = std.num.min(mark.level.to_u64(), 8)
+    let key = ListKey { list: mark.list, is_ordered: mark.ordered }
+    if mark.continues {
+        if lists.ids.contains(key) { put_para_item(mut e.docx.package.trees[at.tree], at.node, "<w:ind w:left=\"${540 + 360 * level}\"/>")? }
+        return
+    }
+    let counts = lists.counts.get_cloned(mark.list) ?? [.None; 9]
+    let number = std.num.clamp(mark.start ?? match counts[level] { .Some(n) => std.num.min(n, 32_767) + 1, .None => 1 }, 0, 32_767)
+    counts[level] = .Some(number)
+    for deeper in level + 1..9 { counts[deeper] = .None }
+    lists.counts.insert(mark.list, counts)
+    let id = if mark.ordered { e.numbered_list(level, number, counts, key, mut lists)? } else {
+        let bullets = lists.bullets ?? e.add_list_unread(.Bullets)?
+        lists.bullets = .Some(bullets)
+        bullets
+    }
+    if mark.ordered {
+        lists.next[level] = number + 1
+        for deeper in level + 1..9 { lists.next[deeper] = 1 }
+    }
+    lists.ids.insert(key, id)
+    if e.xml(at.tree).path(at.node, ["pPr", "pStyle"]).is_none() {
+        let style = e.style_id("List Paragraph", .Paragraph)?
+        put_para_style(mut e.docx.package.trees[at.tree], at.node, style)?
+    }
+    put_para_item(mut e.docx.package.trees[at.tree], at.node, "<w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"$id\"/></w:numPr>")?
+}
+
+priv fn put_para_item(mut x: office_files.Xml, para: office_files.NodeId, item: str) fails { Error } {
+    let props = x.ensure_first(para, "pPr")
+    put_item(mut x, props, item, PARA_ORDER)?
+}
+
+/// The list for an item with this number: the one it was in when that goes on with the number, or a new one that starts there.
+priv fn Editor.numbered_list(mut e: Editor, level: u64, number: i64, counts: [Option<i64>; 9], key: ListKey, mut lists: Lists) -> i64 fails { Error } {
+    if lists.ids.get_cloned(key) is .Some(id) { if lists.next[level] == number { return id } }
+    if lists.made >= MAX_LISTS { if lists.newest is .Some(id) { return id } }
+    let starts: Vec<i64> = []
+    for above in 0..level { starts.push(match counts[above] { .Some(n) => std.num.min(n + 1, 32_767), .None => 1 }) }
+    starts.push(number)
+    for i in 0..starts.len() { lists.next[i] = starts[i] }
+    lists.made += 1
+    let id = e.add_list_from(starts)?
+    lists.newest = .Some(id)
+    id
+}
+
+/// A table, or nothing for one without cells.
+priv fn Editor.rich_table(mut e: Editor, tree: u64, room: f64, table: office_html.Table, mut lists: Lists) -> Option<office_files.NodeId> fails { Error } {
+    let grid = placed(table)
+    let columns = grid.columns
+    if columns == 0 { return .None }
+    if columns > MAX_COLUMNS || table.rows.len() * columns > MAX_CELLS {
+        fail error("What you copied has a table of ${table.rows.len()} rows and $columns columns. A table here can have at most $MAX_COLUMNS columns and $MAX_CELLS cells.")
+    }
+    let widths = grid_widths(table, grid, room)
+    let style = if table.has_borders { "<w:tblStyle w:val=\"${office_files.escape_attribute(e.style_id("Table Grid", .Table)?, .Word)}\"/>" } else { "" }
+    let total: i64 = 0
+    let columns_text = ""
+    for w in widths {
+        total += w
+        columns_text.push("<w:gridCol w:w=\"$w\"/>")
+    }
+    let has_header = table.header_rows > 0
+    let look = if has_header { "w:val=\"0420\" w:firstRow=\"1\"" } else { "w:val=\"0400\" w:firstRow=\"0\"" }
+    let node = fragment(mut e.docx.package.trees[tree], "<w:tbl><w:tblPr>$style<w:tblW w:w=\"$total\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblLook $look w:lastRow=\"0\" w:firstColumn=\"0\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\"/></w:tblPr><w:tblGrid>$columns_text</w:tblGrid></w:tbl>")?
+    for index in 0..grid.rows.len() {
+        let row = fragment(mut e.docx.package.trees[tree], if index < table.header_rows { "<w:tr><w:trPr><w:tblHeader/></w:trPr></w:tr>" } else { "<w:tr/>" })?
+        for p in grid.rows[index] {
+            let width: i64 = 0
+            for i in p.start..p.end { width += widths[i] }
+            let cell = match p.content {
+                .Own(i) => e.rich_cell(tree, width, p, table.rows[index][i], mut lists)?
+                _ => e.rich_cell(tree, width, p, BLANK, mut lists)?
+            }
+            e.docx.package.trees[tree].append(row, cell)
+        }
+        e.docx.package.trees[tree].append(node, row)
+    }
+    .Some(node)
+}
+
+priv fn cell_start(width: i64, p: Placed, cell: office_html.Cell) -> str {
+    let props = "<w:tcW w:w=\"$width\" w:type=\"dxa\"/>"
+    if p.end - p.start > 1 { props.push("<w:gridSpan w:val=\"${p.end - p.start}\"/>") }
+    if p.content == .Above { props.push("<w:vMerge/>") } else if cell.rows > 1 { props.push("<w:vMerge w:val=\"restart\"/>") }
+    if cell.fill is .Some(fill) { props.push("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"${color_hex(fill)}\"/>") }
+    if cell.vertical_align == .Some(.Middle) { props.push("<w:vAlign w:val=\"center\"/>") }
+    if cell.vertical_align == .Some(.Bottom) { props.push("<w:vAlign w:val=\"bottom\"/>") }
+    "<w:tc><w:tcPr>$props</w:tcPr></w:tc>"
+}
+
+priv fn Editor.rich_cell(mut e: Editor, tree: u64, width: i64, p: Placed, cell: office_html.Cell, mut lists: Lists) -> office_files.NodeId fails { Error } {
+    let node = fragment(mut e.docx.package.trees[tree], cell_start(width, p, cell))?
+    let nodes = e.rich_blocks(tree, std.num.max(width.to_f64() / 20.0 - CELL_SIDES, 20.0), cell.blocks, mut lists)?
+    for new in nodes { put_in_cell(mut e.docx.package.trees[tree], node, new, cell.align)? }
+    // A cell has to end with a paragraph.
+    let has_end = if nodes.is_empty() { false } else { e.xml(tree).is(nodes[nodes.len() - 1], "p") }
+    if !has_end {
+        let end = fragment(mut e.docx.package.trees[tree], "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>")?
+        e.docx.package.trees[tree].append(node, end)
+    }
+    node
+}
+
+priv fn put_in_cell(mut x: office_files.Xml, cell: office_files.NodeId, new: office_files.NodeId, align: Option<office_html.Align>) fails { Error } {
+    x.append(cell, new)
+    if !x.is(new, "p") { return }
+    let props = x.ensure_first(new, "pPr")
+    if x.child(props, "spacing").is_none() { put_item(mut x, props, "<w:spacing w:before=\"0\" w:after=\"0\"/>", PARA_ORDER)? }
+    let .Some(side) = align else { return }
+    if x.child(props, "jc").is_none() { align_props(mut x, props, side_for(side, x.child(props, "bidi").is_some()), PARA_ORDER)? }
+}
+
+priv fn look_format(look: office_html.Look, kind: office_html.Kind) -> TextFormat {
+    // The style of a heading or of code has these.
+    let in_style = kind is .Title || kind is .Subtitle || kind is .Heading(_)
+    let has_font = in_style || kind == .Code
+    let out = TextFormat {}
+    if look.bold && !in_style { out.bold = .Some(true) }
+    if look.italic { out.italic = .Some(true) }
+    if look.underline { out.underline = .Some(true) }
+    if look.strike { out.strike = .Some(true) }
+    if look.superscript { out.superscript = .Some(true) }
+    if look.subscript && !look.superscript { out.subscript = .Some(true) }
+    if look.code && kind != .Code { out.code = .Some(true) }
+    if look.color is .Some(color) { if !in_style { out.color = .Some(color_hex(color)) } }
+    if look.font is .Some(font) { if !has_font && !look.code && !font.trim().is_empty() { out.font = .Some("$font") } }
+    if look.size is .Some(size) { if !has_font && size >= 1.0 && size <= 1638.0 { out.size = .Some(size) } }
+    out
+}
+
+/// Finds the columns that each cell covers. Columns in which no cell begins are joined to the one before, so a cell that claims to cover a thousand columns doesn't make them. There are no rows when there would be too many cells.
+priv fn placed(table: office_html.Table) -> Grid {
+    let open: Vec<Open> = []
+    let rows: Vec<Vec<Placed>> = []
+    let starts: std.BTreeSet<u64> = std.BTreeSet.new()
+    let count: u64 = 0
+    for cells in table.rows {
+        let still: Vec<Open> = []
+        open.sort_by() { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+        for o in open { if o.left > 1 { still.push(Open { left: o.left - 1, start: o.start, end: o.end }) } }
+        let row: Vec<Placed> = []
+        let next: u64 = 0
+        let column: u64 = 0
+        for i in 0..cells.len() {
+            while next < open.len() && open[next].start <= column {
+                column = open[next].end
+                row.push(Placed { start: open[next].start, end: open[next].end, content: .Above })
+                next += 1
+            }
+            let end = column + std.num.clamp(cells[i].columns, 1, 1 << 20)
+            if next < open.len() { end = std.num.min(end, open[next].start) }
+            row.push(Placed { start: column, end, content: .Own(i) })
+            if cells[i].rows > 1 { still.push(Open { left: cells[i].rows - 1, start: column, end }) }
+            column = end
+        }
+        for i in next..open.len() { row.push(Placed { start: open[i].start, end: open[i].end, content: .Above }) }
+        for p in row { starts.insert(p.start) }
+        // Each of them has a column of its own, so more than this can't fit.
+        count += row.len()
+        if count <= MAX_CELLS { rows.push(row) }
+        open = still
+    }
+    let columns = starts.len()
+    if count > MAX_CELLS || columns * table.rows.len() > MAX_CELLS { return Grid { rows: [], columns } }
+    let places = starts.to_vec_cloned()
+    for row in mut rows { row = filled(row, places) }
+    Grid { rows, columns }
+}
+
+/// A row by the columns that are left, with blank cells where it has none.
+priv fn filled(row: Vec<Placed>, starts: Vec<u64>) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    let next: u64 = 0
+    for p in row {
+        let start = place_of(starts, p.start)
+        for i in next..start { out.push(Placed { start: i, end: i + 1, content: .Blank }) }
+        next = place_of(starts, p.end)
+        out.push(Placed { start, end: next, content: p.content })
+    }
+    for i in next..starts.len() { out.push(Placed { start: i, end: i + 1, content: .Blank }) }
+    out
+}
+
+/// How many of the sorted columns come before one.
+priv fn place_of(starts: Vec<u64>, column: u64) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if starts[middle] < column { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The widths of the columns in twentieths of a point.
+priv fn grid_widths(table: office_html.Table, grid: Grid, room: f64) -> Vec<i64> {
+    let is_known = table.widths.len() == grid.columns
+    for w in table.widths { if !(w > 0.0) { is_known = false } }
+    let widths: Vec<f64> = []
+    if is_known { for w in table.widths { widths.push(w) } } else {
+        let specs: Vec<Vec<CellSpec>> = []
+        for r in 0..grid.rows.len() {
+            let row: Vec<CellSpec> = []
+            for p in grid.rows[r] {
+                let text = match p.content { .Own(i) => table.rows[r][i].text(), _ => "" }
+                row.push(CellSpec { runs: plain(text), columns: p.end - p.start })
+            }
+            specs.push(row)
+        }
+        // About the width of a letter, and the sides of the cell.
+        for w in natural_widths(specs, grid.columns) { widths.push(w * 6.0 + 6.0) }
+    }
+    let total = 0.0
+    for w in widths { total += w }
+    let scale = std.num.min(room / total, 1.0)
+    let out: Vec<i64> = []
+    for w in widths { out.push(std.num.max((w * scale * 20.0).round().to_i64(), 20)) }
+    out
+}

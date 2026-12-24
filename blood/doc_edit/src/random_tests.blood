@@ -1,0 +1,485 @@
+/// Random operations on documents: what has to hold whatever the operations are.
+namespace doc_edit
+
+/// Numbers that are the same each time for the same seed.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, count: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    let mixed = d.state ^ (d.state >> 29)
+    (mixed >> 7) % count
+}
+
+fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+fn Dice.word(mut d: Dice) -> str {
+    let words = ["one", "words", "é", "👩‍💻", "a b", "", "Some", "\\t", "x\\ny", "to", " "]
+    "${words[d.below(words.len())]}"
+}
+
+fn Dice.text(mut d: Dice) -> str { "${d.word()} ${d.word()}${d.word()}" }
+
+/// What the operations can be about: the paragraphs with their lengths, and the tables with their sizes.
+struct Targets { paras: Vec<(str, u64)>, tables: Vec<(str, u64, u64)>, top: Vec<str> }
+
+fn targets_in(blocks: Vec<doc_files.Block>, mut out: Targets) {
+    for block in blocks {
+        if block.para() is .Some(p) { out.paras.push((p.id.clone(), p.text.len())) }
+        else if block.table() is .Some(t) {
+            let columns: u64 = 0
+            for row in t.rows { for cell in row.cells { columns = std.num.max(columns, cell.column + cell.span) } }
+            out.tables.push((t.id.clone(), t.rows.len(), columns))
+            for row in t.rows { for cell in row.cells { targets_in(cell.blocks, mut out) } }
+        }
+    }
+}
+
+fn targets_of(d: doc_files.Docx) -> Targets {
+    let out = Targets { paras: [], tables: [], top: [] }
+    let blocks = d.body_blocks()
+    for block in blocks { out.top.push("${block.id()}") }
+    targets_in(blocks, mut out)
+    out
+}
+
+@derive(Copy, Eq)
+enum Kinds {
+    /// Those that a tracked change can hold.
+    Tracked,
+    All,
+}
+
+fn random_format(mut d: Dice) -> str {
+    let all = ["'bold':true", "'italic':false", "'color':'FF0000'", "'size':14", "'underline':true", "'font':'Arial'", "'clear':true", "'highlight':'yellow'"]
+    "{${all[d.below(all.len())]}}"
+}
+
+fn random_blocks(mut d: Dice) -> str {
+    let out: Vec<str> = []
+    for _ in 0..1 + d.below(3) {
+        out.push(match d.below(6) {
+            0 => "{'type':'heading','level':${1 + d.below(3)},'text':'${d.text()}'}"
+            1 => "{'type':'list','ordered':${d.chance(50)},'items':['${d.text()}',{'text':'${d.word()}','level':1}]}"
+            2 => "{'type':'table','rows':[['${d.word()}','b'],['c','${d.text()}']]}"
+            3 => "{'type':'quote','text':'${d.text()}'}"
+            _ => "{'type':'paragraph','text':'${d.text()}'}"
+        })
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// An operation on what is there, which mostly works.
+fn random_op(mut d: Dice, t: Targets, kinds: Kinds) -> str {
+    let (block, len) = t.paras[d.below(t.paras.len())]
+    let start = d.below(len + 1)
+    let end = std.num.min(len, start + d.below(12))
+    // Places that aren't there, or are inside a character or an object.
+    if d.chance(10) { end = d.below(len + 9) }
+    if d.chance(5) { start = d.below(len + 9) }
+    let top = t.top[d.below(t.top.len())]
+    let other = t.top[d.below(t.top.len())]
+    let count: u64 = if kinds == .All { 27 } else { 17 }
+    let which = d.below(count)
+    if which > 10 && which < 17 && which != 14 || which > 21 && which < 26 {
+        if t.tables.is_empty() { return "{'op':'set_text','block':'$block','text':'${d.text()}'}" }
+        let (table, rows, columns) = t.tables[d.below(t.tables.len())]
+        let row = 1 + d.below(rows + 1)
+        let column = 1 + d.below(columns + 1)
+        if d.chance(3) { row = std.i64.MAX.to_u64() }
+        if d.chance(3) { column = std.i64.MAX.to_u64() }
+        return match which {
+            11 => "{'op':'insert_rows','table':'$table','after_row':${row - 1},'count':${1 + d.below(2)}}"
+            12 | 13 => "{'op':'delete_rows','table':'$table','row':$row}"
+            15 => "{'op':'set_cells','table':'$table','cells':[{'row':$row,'column':$column,'text':'${d.text()}'}]}"
+            16 => "{'op':'delete','block':'$table'}"
+            22 => "{'op':'insert_columns','table':'$table','after_column':${column - 1}}"
+            23 => "{'op':'delete_columns','table':'$table','column':$column}"
+            24 => "{'op':'merge_cells','table':'$table','row':$row,'column':$column,'row_count':${if d.chance(5) { 9_223_372_036_854_775_807 } else { 1 + d.below(2) }},'column_count':${1 + d.below(3)}}"
+            _ => "{'op':'unmerge_cells','table':'$table','row':$row,'column':$column}"
+        }
+    }
+    match which {
+        0 => "{'op':'set_text','block':'$block','text':'${d.text()}'}"
+        1 | 2 => "{'op':'insert_text','block':'$block','offset':$start,'text':'${d.word()}x'}"
+        3 | 4 => "{'op':'delete_text','block':'$block','start':$start,'end':$end}"
+        5 => "{'op':'split_block','block':'$block','offset':$start}"
+        6 => "{'op':'join_blocks','block':'$block'}"
+        7 => "{'op':'format_text','block':'$block','start':$start,'end':$end,'text_format':${random_format(mut d)}}"
+        8 => "{'op':'insert','after':'$top','blocks':${random_blocks(mut d)}}"
+        9 => "{'op':'delete','block':'$top'}"
+        10 => "{'op':'move','block':'$top','after':'$other'}"
+        14 => "{'op':'replace_text','find':'${if d.chance(50) { "o" } else { "e" }}','replace':'${d.word()}'}"
+        17 => "{'op':'add_comment','block':'$block','start':$start,'end':$end,'text':'${d.text()}'}"
+        18 => "{'op':'add_footnote','block':'$block','text':'${d.text()}'}"
+        19 => "{'op':'${if d.chance(50) { "accept_changes" } else { "reject_changes" }}'}"
+        20 => "{'op':'set_list','block':'$block','kind':'${if d.chance(50) { "number" } else { "bullet" }}','level':${d.below(3)}}"
+        21 => "{'op':'insert','before':'$top','blocks':[{'type':'section_break'}]}"
+        _ => "{'op':'format_paragraph','block':'$block','paragraph_format':{'style':'Heading 1','space_after':${d.below(9)}}}"
+    }
+}
+
+/// The text of a document with how all of it looks, but nothing about how the file writes that.
+fn outline(d: doc_files.Docx) -> str {
+    let out = ""
+    outline_blocks(d.body_blocks(), mut out)
+    for kind in ["footnotes", "endnotes"] { for note in d.notes(kind).list { outline_blocks(note.blocks, mut out) } }
+    out
+}
+
+fn outline_blocks(blocks: Vec<doc_files.Block>, mut out: str) {
+    for block in blocks {
+        if block.para() is .Some(p) {
+            out.push("P ${std.text.show(p.props)} ${p.section.is_some()} ${if p.label is .Some(l) { l.text.clone() } else { "" }}\n")
+            let last = ""
+            for piece in p.pieces {
+                let link = if piece.link is .Some(l) { p.links[l.to_u64()].clone() } else { "" }
+                let look = "${piece.kind} $link ${std.text.show(p.looks[piece.look.to_u64()])}"
+                if look != last { out.push("\n  $look: ") }
+                out.push(p.text[piece.start..piece.end])
+                last = look
+            }
+            out.push("\n")
+        } else if block.table() is .Some(t) {
+            out.push("TABLE\n")
+            for row in t.rows {
+                out.push("ROW\n")
+                for cell in row.cells {
+                    out.push("CELL ${cell.column} ${cell.span} ${cell.rows}\n")
+                    outline_blocks(cell.blocks, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// All parts of a document as they would be saved now.
+fn state_of(e: Editor) -> str {
+    let out = ""
+    for tree in e.docx.trees() { out.push("${e.docx.part_of(tree)} ${e.xml(tree).write() catch { office_files.Error { message } => message }}\n") }
+    out
+}
+
+/// What is wrong with an open document, or nothing: all paragraphs need names of their own, and a new reader has to see the same.
+fn faults_of(mut e: Editor, mut r: doc_files.Reading) -> str fails { Error, doc_files.Error } {
+    let t = targets_of(e.docx)
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for p in t.paras {
+        let (id, _) = p
+        if id.is_empty() { return "A paragraph has no name." }
+        if !seen.insert("$id") { return "Two paragraphs are named $id." }
+    }
+    r.update(mut e.docx)
+    let read = ""
+    outline_blocks(r.content.blocks, mut read)
+    let now = ""
+    outline_blocks(e.docx.body_blocks(), mut now)
+    if read != now { return "The kept reading is old. ${office_fixtures.difference(read, now)}" }
+    let fresh = open_file(e.docx.save()?)?
+    let again = outline(fresh)
+    let open = outline(e.docx)
+    if again != open { return "A new reader sees something else. ${office_fixtures.difference(open, again)}" }
+    ""
+}
+
+/// The body of a document where nothing fits: marks and fields without another end, cells that cover more than there is, rows and cells in wrappers or without content, ids twice, and changes in changes.
+fn broken_body() -> str {
+    let by = "w:id=\"9\" w:author=\"Bob\" w:date=\"x\""
+    let begin = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+    let end = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let t = "<w:r><w:t xml:space=\"preserve\">Some é text </w:t></w:r>"
+    let out = "<w:p w14:paraId=\"00000001\">$end$t$begin$begin<w:r><w:instrText>TOC \\o</w:instrText></w:r>$t</w:p>"
+    out.push("<w:p w14:paraId=\"00000001\"><w:pPr><w:numPr><w:ilvl w:val=\"99\"/><w:numId w:val=\"4000000000\"/></w:numPr><w:sectPr/><w:sectPr/></w:pPr><w:bookmarkEnd w:id=\"5\"/>$t<w:commentRangeStart w:id=\"77\"/><w:commentReference w:id=\"x\"/></w:p>")
+    out.push("<w:p w14:paraId=\"zz\"><w:ins $by><w:del $by><w:r><w:delText>both</w:delText></w:r></w:del><w:ins $by>$t</w:ins></w:ins><w:moveTo $by>$t</w:moveTo><w:hyperlink r:id=\"nope\"><w:hyperlink/>$t</w:hyperlink></w:p>")
+    out.push("<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"99999999\"/><w:vMerge/></w:tcPr></w:tc><w:tc><w:tcPr><w:gridSpan w:val=\"-3\"/><w:vMerge w:val=\"restart\"/></w:tcPr><w:p>$t<w:pPr><w:sectPr/></w:pPr></w:p></w:tc></w:tr><w:tr/><w:tr><w:trPr><w:gridBefore w:val=\"70000\"/><w:del $by/><w:ins $by/></w:trPr><w:tc><w:tcPr><w:cellIns $by/><w:cellDel $by/><w:vMerge/></w:tcPr><w:tbl/></w:tc></w:tr></w:tbl>")
+    out.push("<w:tbl><w:tblGrid><w:gridCol w:w=\"-5\"/><w:gridCol w:w=\"1e99\"/></w:tblGrid><w:sdt><w:sdtContent><w:tr><w:sdt><w:sdtContent><w:tc><w:p>$t</w:p></w:tc></w:sdtContent></w:sdt><w:tc><w:p/><w:p>$t</w:p></w:tc></w:tr></w:sdtContent></w:sdt><w:tr><w:tc><w:p>$t</w:p></w:tc></w:tr></w:tbl><w:tbl/>")
+    out.push("<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p>$t<w:sdt><w:sdtContent>$t</w:sdtContent></w:sdt><w:fldSimple w:instr=\"PAGE\">$t</w:fldSimple></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt><w:sdt/>")
+    out.push("<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w14\"><w:pict><v:textbox><w:txbxContent><w:p>$t</w:p></w:txbxContent></v:textbox></w:pict></mc:Choice><mc:Fallback><w:p w14:paraId=\"00000001\">$t</w:p></mc:Fallback></mc:AlternateContent><w:drawing/><w:footnoteReference w:id=\"-9\"/></w:r>$t</w:p>")
+    out.push("$t<w:p><w:pPr><w:rPr><w:ins $by/><w:del $by/></w:rPr><w:pPrChange $by/></w:pPr></w:p><w:p><w:r><w:rPr><w:rPrChange $by/></w:rPr><w:tab/><w:t>&#x1F469;&#x200D;&#x1F4BB;</w:t></w:r>$t</w:p>")
+    out
+}
+
+/// The document of another program with another body.
+fn broken_file() -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let parts = office_fixtures.json("interop/doc_edit/foreign.json")?.get("parts")?
+    let w = office_files.ArchiveWriter.new()
+    if parts is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let text = as_is(bytes_in(values[i]))
+            if keys[i] == "word/document.xml" {
+                let start = text.find("<w:body>") catch { NotFound { .. } => 0 }
+                let stop = text.find("</w:body>") catch { NotFound { .. } => 0 }
+                text = "${text[0..start + 8]}${broken_body()}${text[stop..]}"
+            }
+            w.add(keys[i], std.bytes.of_str(text), true)
+        }
+    }
+    office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { message } => fail Error { message } }
+}
+
+fn random_file(which: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    if which == 2 { return broken_file()? }
+    file_in(office_fixtures.json("interop/doc_edit/${if which == 0 { "rich" } else { "foreign" }}.json")?.get("parts")?)?
+}
+
+fn single_op(text: str) -> Op fails { Error } {
+    let ops = sample_ops("[$text]")?
+    ops.try_pop() ?? { fail error("There is no operation.") }
+}
+
+/// Runs operations one after another as a session does, with undo of each. Gives what went wrong.
+fn random_session(file: [u8], seed: u64, steps: u64) -> str fails { Error, doc_files.Error } {
+    let d = Dice { state: seed }
+    let e = Editor.new(open_file(file)?, sample_options(d.chance(50)))
+    let r = doc_files.Reading.new()
+    r.update(mut e.docx)
+    let log = ""
+    let worked: u64 = 0
+    for _ in 0..steps {
+        if d.chance(10) { e.track = !e.track }
+        let text = random_op(mut d, targets_of(e.docx), .All)
+        let op = single_op(text)?
+        let before = state_of(e)
+        let version = e.version()
+        let done = try e.run(op)
+        log.push("$text ${e.track}\n")
+        let after = state_of(e)
+        if done is .Err(Error { message }) {
+            log.push("  $message\n")
+            if after != before { return "seed $seed\n${log}The failure changed something. ${office_fixtures.difference(after, before)}" }
+            continue
+        }
+        worked += 1
+        let later = e.version()
+        if !e.restore(version) { return "seed $seed\n${log}The version is gone." }
+        if state_of(e) != before { return "seed $seed\n${log}Undo leaves something. ${office_fixtures.difference(state_of(e), before)}" }
+        if d.chance(30) {
+            // An undone operation gives the same again, but for the names in a part that is new.
+            let _ = try e.run(op)
+            if without_names(state_of(e)) != without_names(after) { return "seed $seed\n${log}Another try is another thing. ${office_fixtures.difference(state_of(e), after)}" }
+            after = state_of(e)
+        } else if !e.restore(later) { return "seed $seed\n${log}The version to redo is gone." }
+        if state_of(e) != after { return "seed $seed\n${log}Redo is another thing. ${office_fixtures.difference(state_of(e), after)}" }
+        let fault = faults_of(mut e, mut r)?
+        if !fault.is_empty() { return "seed $seed\n$log$fault" }
+    }
+    if worked * 5 < steps { "seed $seed\n${log}Too little worked." } else { "" }
+}
+
+test "random operations can be undone and read again" {
+    provide { std.sys.Host } {
+        for which in 0..3 {
+            let file = random_file(which)?
+            for seed in 0..12 { assert random_session(file, seed * 7919 + which, 14)? == "" }
+        }
+    }
+}
+
+/// Makes tracked changes, and compares what accepting and rejecting them gives with the change made without tracking and with the document before.
+fn random_changes(file: [u8], seed: u64) -> str fails { Error } {
+    let d = Dice { state: seed }
+    let e = Editor.new(open_file(file)?, sample_options(false))
+    e.run(.AcceptChanges(ChangesOp {})) catch { Error { .. } => Outcome { summary: "" } }
+    let log = ""
+    for _ in 0..d.below(4) {
+        let text = random_op(mut d, targets_of(e.docx), .All)
+        let _ = try e.run(single_op(text)?)
+        log.push("$text\n")
+    }
+    let start = e.version()
+    let was = outline(e.docx)
+    for _ in 0..4 {
+        let text = random_op(mut d, targets_of(e.docx), .Tracked)
+        // The end of a section stays in an empty paragraph when its deletion is tracked, and goes to the block before when it isn't.
+        if text.starts_with("{'op':'delete',") || text.starts_with("{'op':'move',") { if is_section_end(e.docx, text) { continue } }
+        let op = single_op(text)?
+        e.track = false
+        let plain = try e.run(op)
+        let wanted = outline(e.docx)
+        let _ = e.restore(start)
+        e.track = true
+        let tracked = try e.run(op)
+        let marked = e.version()
+        if plain.is_err() != tracked.is_err() { return "seed $seed\n${log}$text\nIt works in only one of both ways: ${message_of(plain)} ${message_of(tracked)}" }
+        if tracked.is_err() { continue }
+        let _ = try e.run(.AcceptChanges(ChangesOp {}))
+        let accepted = outline(e.docx)
+        if accepted != wanted { return "seed $seed\n${log}$text\nAccepted: ${office_fixtures.difference(accepted, wanted)}" }
+        let _ = e.restore(marked)
+        let _ = try e.run(.RejectChanges(ChangesOp {}))
+        let rejected = outline(e.docx)
+        if rejected != was { return "seed $seed\n${log}$text\nRejected: ${office_fixtures.difference(rejected, was)}" }
+        let _ = e.restore(start)
+    }
+    // More changes one on another.
+    e.track = true
+    for _ in 0..5 {
+        let text = random_op(mut d, targets_of(e.docx), .Tracked)
+        let _ = try e.run(single_op(text)?)
+        log.push("$text tracked\n")
+    }
+    let _ = try e.run(.RejectChanges(ChangesOp {}))
+    let rejected = outline(e.docx)
+    if rejected != was { "seed $seed\n${log}All rejected: ${office_fixtures.difference(rejected, was)}" } else { "" }
+}
+
+/// Whether the first block that an operation names ends a section.
+fn is_section_end(d: doc_files.Docx, op: str) -> bool {
+    for block in d.body_blocks() { if block.para() is .Some(p) { if p.section is .Some(_) && op.contains("'block':'${p.id}'") { return true } } }
+    false
+}
+
+fn message_of(done: Result<Outcome, Error>) -> str { match done { .Ok(o) => "${o.summary}", .Err(Error { message }) => "$message" } }
+
+test "random tracked changes can be accepted and rejected" {
+    provide { std.sys.Host } {
+        for which in 0..2 {
+            let file = random_file(which)?
+            for seed in 0..20 { assert random_changes(file, seed * 7919 + which)? == "" }
+        }
+    }
+}
+
+fn random_html(mut d: Dice) -> str {
+    let out = ""
+    for _ in 0..1 + d.below(4) {
+        out.push(match d.below(8) {
+            0 => "<table><tr><td colspan=${d.below(5)} rowspan=${d.below(4)}>a<td>b<tr><td>c</table>"
+            1 => "<ul><li>a<ol><li>b<table><tr><td><ul><li>deep</ul></table></ol></ul>"
+            2 => "<h${1 + d.below(6)}>H</h1>"
+            3 => "text <b>${d.word()}</b>"
+            4 => "<table><tr></tr><tr><td></td></tr></table>"
+            5 => "<img src='data:image/png;base64,AAAA' width=9><a href='#x'>l</a>"
+            _ => "<p>${d.text()}</p>"
+        })
+    }
+    out
+}
+
+/// Copies from one document and pastes into another or the same one, again and again. Gives what went wrong.
+fn random_clips(from: [u8], file: [u8], source: Source, seed: u64) -> str fails { Error, doc_files.Error } {
+    let d = Dice { state: seed }
+    let e = Editor.new(open_file(file)?, sample_options(d.chance(50)))
+    let other = Editor.new(open_file(from)?, sample_options(false))
+    let r = doc_files.Reading.new()
+    r.update(mut e.docx)
+    let log = ""
+    let worked: u64 = 0
+    for _ in 0..5 {
+        let there = targets_of(if source == .ThisDocument { e.docx } else { other.docx }).paras
+        let first = d.below(there.len())
+        let last = std.num.min(first + d.below(6), there.len() - 1)
+        let ranges: Vec<CopyRange> = []
+        for i in first..=last {
+            let (id, len) = there[i]
+            let part = Stretch { start: if i == first { d.below(len + 1) } else { 0 }, end: len }
+            if i == last { part.end = part.start + d.below(len - part.start + 1) }
+            let at = if source == .ThisDocument { e.find_para(id)? } else { other.find_para(id)? }
+            ranges.push(CopyRange { at, part })
+        }
+        let here = targets_of(e.docx).paras
+        let (id, len) = here[d.below(here.len())]
+        let at = e.find_para(id)?
+        let offset = d.below(len + 1)
+        let before = state_of(e)
+        let version = e.version()
+        let html = random_html(mut d)
+        let way = d.below(3)
+        log.push("way $way ${ranges.len()} from ${there[first].0} at ${ranges[0].part.start} to $id $offset $html\n")
+        let copied = try { if source == .ThisDocument { e.copy_ranges(ranges)? } else { other.copy_ranges(ranges)? } }
+        if state_of(e) != before { return "seed $seed\n${log}Copying changes something. ${office_fixtures.difference(state_of(e), before)}" }
+        let done: Result<Caret, Error> = if way == 0 { try e.paste_rich(at, offset, office_html.read(html)) } else {
+            match copied {
+                .Err(Error { message }) => .Err(error("$message"))
+                .Ok(c) => if way == 1 { try e.paste(at, offset, c, source) } else { try e.paste_rich(at, offset, c.rich()) }
+            }
+        }
+        if done is .Err(Error { message }) {
+            log.push("  $message\n")
+            if state_of(e) != before { return "seed $seed\n${log}The failure changed something. ${office_fixtures.difference(state_of(e), before)}" }
+            continue
+        }
+        if done is .Ok(caret) {
+            let text = e.para(caret.at).text
+            if caret.offset > text.len() || !text.is_char_boundary(caret.offset) { return "seed $seed\n${log}The caret is outside." }
+        }
+        worked += 1
+        let after = state_of(e)
+        let later = e.version()
+        let _ = e.restore(version)
+        if state_of(e) != before { return "seed $seed\n${log}Undo leaves something. ${office_fixtures.difference(state_of(e), before)}" }
+        let _ = e.restore(later)
+        if state_of(e) != after { return "seed $seed\n${log}Redo is another thing." }
+        let fault = faults_of(mut e, mut r)?
+        if !fault.is_empty() { return "seed $seed\n$log$fault" }
+    }
+    if worked < 2 { "seed $seed\n${log}Too little worked." } else { "" }
+}
+
+test "random parts can be copied and pasted between documents" {
+    provide { std.sys.Host } {
+        for which in 0..9 {
+            let from = random_file(which % 3)?
+            let file = random_file(which / 3)?
+            for seed in 0..4 { assert random_clips(from, file, if which % 4 == 0 { .ThisDocument } else { .OtherDocument }, seed * 7919 + which)? == "" }
+        }
+    }
+}
+
+/// Parts of a text that are in order and don't touch.
+fn random_parts(mut d: Dice, text: str) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let at: u64 = 0
+    while at < text.len() && out.len() < 12 {
+        let start = text.floor_char_boundary(at + d.below(6))
+        let end = text.floor_char_boundary(std.num.min(start + d.below(6), text.len()))
+        if start > text.len() || start < at || end < start { break }
+        out.push(Stretch { start, end })
+        at = end + 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    out
+}
+
+/// Many edits of a paragraph at once are the same as one at a time.
+fn random_batches(file: [u8], seed: u64) -> str fails { Error } {
+    let d = Dice { state: seed }
+    let e = Editor.new(open_file(file)?, sample_options(true))
+    let log = ""
+    for at in e.all_paragraphs() {
+        // Some changes first, by this author and another.
+        for author in ["Ada Editor", "Bob"] {
+            e.options.author = author.clone()
+            let some = random_parts(mut d, e.para(at).text)
+            for part in some { if d.below(4) == 0 { let _ = try e.replace_range(at, part, ["", "new", "a\tb"][d.below(3)]) } }
+        }
+        e.options.author = "Ada Editor"
+        let text = e.para(at).text
+        let parts = random_parts(mut d, text)
+        if parts.is_empty() { continue }
+        let edits: Vec<TextEdit> = []
+        for part in parts { edits.push(TextEdit { part, text: ["", "x", "longer\nwords"][d.below(3)].clone() }) }
+        let is_format = d.below(3) == 0
+        let look = TextFormat { bold: .Some(true), link: if d.below(4) == 0 { .Some("https://example.com/") } else { .None } }
+        let start = e.version()
+        if is_format { e.format_ranges(at, parts, look)? } else { e.replace_ranges(at, edits, .Go)? }
+        let many = e.xml(at.tree).outer(at.node)
+        let _ = e.restore(start)
+        if is_format { for part in parts { e.format_range(at, part, look)? } } else {
+            for i in 0..edits.len() { e.replace_range(at, edits[edits.len() - 1 - i].part, edits[edits.len() - 1 - i].text)? }
+        }
+        let single = e.xml(at.tree).outer(at.node)
+        if many != single { log.push("seed $seed: ${office_fixtures.difference(many, single)}\n") }
+    }
+    log
+}
+
+test "many edits at once are the same as one at a time" {
+    provide { std.sys.Host } {
+        for which in 0..3 {
+            let file = random_file(which)?
+            for seed in 0..12 { assert random_batches(file, seed * 7919 + which)? == "" }
+        }
+    }
+}

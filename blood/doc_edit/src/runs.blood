@@ -1,0 +1,328 @@
+/// Works on the runs and the marks inside of one paragraph.
+namespace doc_edit
+
+/// Whether a character stands for something that an edit of the words around it keeps: a picture, a note, or a break.
+pub fn is_kept(c: u32) -> bool { c == 0xfffc || c == 0xc || c == 0xb }
+
+/// Whether something kept is in a text.
+fn has_kept(text: str) -> bool {
+    for c in text.chars() { if is_kept(c) { return true } }
+    false
+}
+
+/// The runs of a paragraph in order, without those in text boxes.
+fn runs_of(x: office_files.Xml, para: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let at = x.next_inside(para, para)
+    while at is .Some(node) {
+        if x.is(node, "r") {
+            out.push(node)
+            at = x.next_after(para, node)
+        } else { at = x.next_inside(para, node) }
+    }
+    out
+}
+
+/// The complex fields that start and end in a paragraph.
+struct FieldSpans {
+    runs: Vec<office_files.NodeId>,
+    /// The first and last run of each, as places in `runs`.
+    spans: Vec<(u64, u64)>,
+}
+
+fn field_spans(x: office_files.Xml, para: office_files.NodeId) -> FieldSpans {
+    let runs = runs_of(x, para)
+    let spans: Vec<(u64, u64)> = []
+    let open: Vec<u64> = []
+    for i in 0..runs.len() {
+        for mark in x.all(runs[i], "fldChar") {
+            let kind = x.attr(mark, "fldCharType") ?? ""
+            if kind == "begin" { open.push(i) } else if kind == "end" { if open.try_pop() is .Some(start) { spans.push((start, i)) } }
+        }
+    }
+    FieldSpans { runs, spans }
+}
+
+priv fn holds(span: (u64, u64), place: Option<u64>) -> bool { if place is .Some(at) { span.0 <= at && at <= span.1 } else { false } }
+
+/// The place of each run.
+priv fn run_places(runs: Vec<office_files.NodeId>) -> std.BTreeMap<u64, u64> {
+    let out: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..runs.len() { out.insert(runs[i].index(), i) }
+    out
+}
+
+fn run_is_empty(x: office_files.Xml, run: office_files.NodeId) -> bool {
+    let at = x.first_element(run)
+    while at is .Some(node) {
+        if !is_among(x.tag(node), ["rPr", "lastRenderedPageBreak"]) { return false }
+        at = x.next_element(node)
+    }
+    true
+}
+
+/// Takes out what only wraps other things and holds nothing after an edit.
+fn prune(mut x: office_files.Xml, para: office_files.NodeId, from: Option<office_files.NodeId>) {
+    let at = from
+    while at is .Some(node) {
+        if node == para { return }
+        let parent = x.parent(node)
+        let gone = match x.tag(node) {
+            "r" => run_is_empty(x, node)
+            "hyperlink" | "ins" | "del" | "moveTo" | "moveFrom" | "fldSimple" | "smartTag" | "mc:Choice" | "mc:Fallback" => x.first_element(node) is .None
+            // The branch that is shown went, and the others are the same thing for other programs.
+            "mc:AlternateContent" => true
+            _ => false
+        }
+        if !gone { return }
+        x.detach(node)
+        at = parent
+    }
+}
+
+/// Moves a node and what follows it to the end of another element.
+fn move_rest(mut x: office_files.Xml, from: Option<office_files.NodeId>, to: office_files.NodeId) {
+    let at = from
+    while at is .Some(node) {
+        at = x.next(node)
+        x.append(to, node)
+    }
+}
+
+/// Splits a run so that `child` starts a new one after it, which is returned.
+fn split_run(mut x: office_files.Xml, run: office_files.NodeId, child: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    let new = x.clone_shallow(run)
+    if x.child(run, "rPr") is .Some(props) {
+        let copy = copy_tree(mut x, props)?
+        x.append(new, copy)
+    }
+    let first = child_with(x, run, child)
+    move_rest(mut x, .Some(first), new)
+    x.insert_after(run, new)
+    new
+}
+
+/// Splits an element so that everything after `child` moves into a copy of it.
+fn split_after(mut x: office_files.Xml, wrapper: office_files.NodeId, child: office_files.NodeId) {
+    if x.next_element(child) is .None { return }
+    let copy = x.clone_shallow(wrapper)
+    move_rest(mut x, x.next(child), copy)
+    x.insert_after(wrapper, copy)
+}
+
+/// Splits an element so that `child` and what follows it move into a copy, which is returned.
+fn split_before(mut x: office_files.Xml, wrapper: office_files.NodeId, child: office_files.NodeId) -> office_files.NodeId {
+    let before = x.previous(child)
+    while before is .Some(node) {
+        if x.is_element(node) { break }
+        before = x.previous(node)
+    }
+    if before is .None { return wrapper }
+    let copy = x.clone_shallow(wrapper)
+    move_rest(mut x, .Some(child), copy)
+    x.insert_after(wrapper, copy)
+    copy
+}
+
+/// The text of a `w:t` as shown.
+priv fn shown_text(x: office_files.Xml, node: office_files.NodeId) -> str {
+    let raw = x.all_text(node)
+    if x.attr_is(node, "xml:space", "preserve") { return raw }
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) == ' ' { start += 1 }
+    while end > start && raw.byte(end - 1) == ' ' { end -= 1 }
+    raw[start..end].clone()
+}
+
+/// Replaces characters of a text, counted in the text as shown.
+priv fn splice_text(text: str, from: u64, to: u64, new: str) -> str {
+    let start = text_place(text, from)
+    let end = text_place(text, to)
+    let out = text[..start].clone()
+    out.push(new)
+    out.push(text[std.num.max(start, end)..])
+    out
+}
+
+/// The byte that so many characters end at, or the end of the text.
+priv fn text_place(text: str, chars: u64) -> u64 {
+    let at: u64 = 0
+    let left = chars
+    while left > 0 && at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        left -= 1
+    }
+    at
+}
+
+fn splice(mut x: office_files.Xml, node: office_files.NodeId, from: u64, to: u64, new: str) {
+    let text = splice_text(shown_text(x, node), from, to, new)
+    x.set_text(node, text)
+}
+
+/// The inside of a run for text that can hold tabs and breaks.
+pub fn run_content(text: str) -> str {
+    let out = ""
+    // Where the text that isn't written yet starts.
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let next = at + std.text.scalar_len(text.byte(at))
+        if c < 32 || is_kept(c) || c == 0xfffe || c == 0xffff {
+            push_text(mut out, text[from..at])
+            from = next
+            if c == 10 { out.push("<w:br/>") }
+            if c == 9 { out.push("<w:tab/>") }
+            if c == 0xc { out.push("<w:br w:type=\"page\"/>") }
+            if c == 0xb { out.push("<w:br w:type=\"column\"/>") }
+        }
+        at = next
+    }
+    push_text(mut out, text[from..])
+    out
+}
+
+priv fn push_text(mut out: str, text: str) {
+    if text.is_empty() { return }
+    out.push("<w:t xml:space=\"preserve\">")
+    out.push(office_files.escape(text, .Word))
+    out.push("</w:t>")
+}
+
+/// Whether text can go into a `w:t` that is there.
+fn is_plain(text: str) -> bool {
+    for c in text.chars() { if c < 32 || (c >= 127 && c < 160) || c == 0xfffc { return false } }
+    true
+}
+
+/// Turns the text of a run into deleted text, or back.
+fn mark_run_text(mut x: office_files.Xml, run: office_files.NodeId, as_deleted: DeletedText) {
+    for node in x.elements(run) {
+        let tag = x.tag(node)
+        let name = if as_deleted == .Deleted {
+            if tag == "t" { "delText" } else if tag == "instrText" { "delInstrText" } else { "" }
+        } else if tag == "delText" { "t" } else if tag == "delInstrText" { "instrText" } else { "" }
+        if !name.is_empty() { x.rename(node, name) }
+    }
+}
+
+@derive(Copy, Eq)
+enum DeletedText { Deleted, Shown }
+
+/// Whether one of the elements around a node has one of these names.
+fn is_within(x: office_files.Xml, node: office_files.NodeId, tags: [str]) -> bool {
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if is_among(x.tag(above), tags) { return true }
+        at = x.parent(above)
+    }
+    false
+}
+
+/// What says in the settings of a paragraph that its end was inserted, deleted, or moved.
+const MARKS: [str; 4] = ["ins", "del", "moveFrom", "moveTo"]
+
+/// The marks for a changed end of a paragraph.
+fn end_marks(x: office_files.Xml, para: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let .Some(props) = x.path(para, ["pPr", "rPr"]) else { return out }
+    for node in x.elements(props) { if is_among(x.tag(node), MARKS) { out.push(node) } }
+    out
+}
+
+/// Gives a paragraph the marks for a changed end that another one has.
+fn move_mark(mut x: office_files.Xml, from: office_files.NodeId, to: office_files.NodeId) {
+    for old in end_marks(x, to) { remove_property(mut x, old) }
+    for mark in end_marks(x, from) {
+        let settings = x.ensure_first(to, "pPr")
+        let props = ensure_prop(mut x, settings, "rPr", PARA_ORDER)
+        let old = x.parent(mark)
+        x.put(props, mark, RUN_ORDER)
+        remove_empty(mut x, old)
+    }
+}
+
+/// Takes out a property, and the ones around it that are empty then.
+fn remove_property(mut x: office_files.Xml, node: office_files.NodeId) {
+    let parent = x.parent(node)
+    x.detach(node)
+    remove_empty(mut x, parent)
+}
+
+priv fn remove_empty(mut x: office_files.Xml, from: Option<office_files.NodeId>) {
+    let at = from
+    while at is .Some(node) {
+        if !is_among(x.tag(node), ["rPr", "pPr"]) || x.first_element(node) is .Some(_) { return }
+        at = x.parent(node)
+        x.detach(node)
+    }
+}
+
+/// Whether a paragraph holds something that is not a tracked insertion.
+fn has_original(x: office_files.Xml, para: office_files.NodeId) -> bool {
+    let at = x.next_inside(para, para)
+    while at is .Some(node) {
+        // All that is in a tracked insertion is new.
+        if is_among(x.tag(node), ["ins", "moveTo"]) {
+            at = x.next_after(para, node)
+            continue
+        }
+        if x.is(node, "m:oMath") || x.is(node, "r") && !run_is_empty(x, node) { return true }
+        at = x.next_inside(para, node)
+    }
+    false
+}
+
+/// Whether the end of a paragraph is a tracked insertion.
+fn is_inserted(x: office_files.Xml, para: office_files.NodeId) -> bool {
+    let .Some(props) = x.path(para, ["pPr", "rPr"]) else { return false }
+    x.child(props, "ins") is .Some(_) || x.child(props, "moveTo") is .Some(_)
+}
+
+/// A copy of the settings of a paragraph, without those of its end.
+priv fn settings_now(mut x: office_files.Xml, para: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    let copy = if x.child(para, "pPr") is .Some(props) { copy_tree(mut x, props)? } else { x.element("pPr") }
+    x.remove_all(copy, ["rPr", "sectPr", "pPrChange"])
+    copy
+}
+
+/// The settings a paragraph had before a tracked change, or has.
+fn settings_before(mut x: office_files.Xml, para: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    if x.path(para, ["pPr", "pPrChange"]) is .Some(change) {
+        if x.child(change, "pPr") is .Some(old) { return copy_tree(mut x, old)? }
+        return x.element("pPr")
+    }
+    settings_now(mut x, para)?
+}
+
+/// What is in an element, as text to compare.
+priv fn inner_text(x: office_files.Xml, node: office_files.NodeId) -> str {
+    let out = ""
+    for child in x.elements(node) { out.push(x.outer(child)) }
+    out
+}
+
+/// Marks the end of a paragraph as inserted or deleted.
+fn mark_paragraph(mut x: office_files.Xml, para: office_files.NodeId, change: str) fails { Error } {
+    let props = x.ensure_first(para, "pPr")
+    let mark = ensure_prop(mut x, props, "rPr", PARA_ORDER)
+    put_item(mut x, mark, change, RUN_ORDER)?
+}
+
+/// Keeps what the settings of a paragraph were, unless they are the same now. `tag` is the change to keep them in, and the
+/// result says whether it was used.
+fn keep_settings(mut x: office_files.Xml, para: office_files.NodeId, old: office_files.NodeId, tag: str) -> bool fails { Error } {
+    let now = settings_now(mut x, para)?
+    let was = inner_text(x, old)
+    if inner_text(x, now) == was {
+        if x.child(para, "pPr") is .Some(props) { x.remove_all(props, ["pPrChange"]) }
+        return false
+    }
+    if x.path(para, ["pPr", "pPrChange", "pPr"]) is .Some(kept) { if inner_text(x, kept) == was { return false } }
+    let change = fragment(mut x, tag)?
+    x.append(change, old)
+    let props = x.ensure_first(para, "pPr")
+    x.put(props, change, PARA_ORDER)
+    true
+}

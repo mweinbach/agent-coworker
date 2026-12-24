@@ -1,0 +1,382 @@
+/// Copies in the same document and in others, and pasted content of other programs. These are the tests of the Rust version, without its session.
+namespace doc_edit
+
+fn editor_of(bytes: [u8]) -> Editor fails { Error } { Editor.new(open_file(bytes)?, sample_options(false)) }
+
+/// The end of the last paragraph of the body.
+fn end_of(e: Editor) -> Caret fails { Error } {
+    let blocks = e.docx.body_blocks()
+    let .Some(p) = blocks[blocks.len() - 1].para() else { fail error("The document ends with a table.") }
+    Caret { at: doc_files.At { tree: e.docx.main, node: p.node }, offset: p.text.len() }
+}
+
+/// A new paragraph at the end.
+fn new_line(mut e: Editor) -> Caret fails { Error } {
+    let end = end_of(e)?
+    Caret { at: e.split(end.at, end.offset)?, offset: 0 }
+}
+
+/// A copy of everything from the first paragraph to the last.
+fn copy_all(e: Editor) -> Copied fails { Error } {
+    let blocks = e.docx.body_blocks()
+    let .Some(p) = blocks[0].para() else { fail error("The document starts with a table.") }
+    let end = end_of(e)?
+    let first = CopyRange { at: doc_files.At { tree: e.docx.main, node: p.node }, part: Stretch { start: 0, end: p.text.len() } }
+    if blocks.len() == 1 { return e.copy_ranges([first])? }
+    e.copy_ranges([first, CopyRange { at: end.at, part: Stretch { start: 0, end: end.offset } }])?
+}
+
+/// The document as it is after saving it and reading it again.
+fn saved(mut e: Editor) -> doc_files.Docx fails { Error } {
+    let bytes = e.docx.save() catch { doc_files.Error { message } => fail Error { message } }
+    let out = open_file(bytes)?
+    if shown(out) != shown(e.docx) { fail error("The saved file shows something else.") }
+    out
+}
+
+fn tidy(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() { for word in line.split(" ") { if !word.is_empty() { words.push("$word") } } }
+    std.text.join(words, " ")
+}
+
+test "a web page is pasted with the styles of the document" {
+    let e = editor_of(sample("Before\n\nLast")?)?
+    let mark = e.version()
+    let line = new_line(mut e)?
+    let page = "<h2 style=\"font-family:Georgia;font-size:30px;color:#c00\">Plan</h2><p style=\"font-family:Georgia\">Some <b>bold</b>, <a href=\"https://example.com/a?b=1&amp;c=2\">a link</a>,\n<a href=\"#nowhere\">a dead one</a>, and <span style=\"background:#ffff00\">marked</span> <span style=\"background-color:#ffeecc\">shaded</span>.</p>"
+    page.push("<ul><li>one</li><li>two<ol><li>deep</li><li>deeper</li></ol></li></ul><ol start=\"4\"><li>four</li><li>five</li></ol><blockquote>Said</blockquote><pre>let x;\n  y</pre><hr>")
+    let _ = e.paste_rich(line.at, line.offset, office_html.read(page))?
+    let d = saved(mut e)?
+    let text = shown(d)
+    for part in ["Before\n\nLast\n\n## Plan", "- one\n- two", "a. deep", "4. four\n5. five", "Said"] { assert text.contains(part) }
+    let xml = body_xml(d)
+    assert xml.contains("<w:b/>")
+    let heading = "${xml[xml.find("Heading2")?..xml.find("Plan")?]}"
+    assert !heading.contains("w:color") && !heading.contains("Georgia")
+    assert xml.contains("w:ascii=\"Georgia\"")
+    assert xml.contains("<w:highlight w:val=\"yellow\"/>") && xml.contains("FFEECC")
+    assert times_in(xml, "<w:hyperlink") == 1
+    let links: Vec<str> = []
+    for r in d.relations(d.main) { if r.is("hyperlink") { links.push("${r.target}") } }
+    assert links == ["https://example.com/a?b=1&c=2"]
+    assert d.formats.styles.find("Code", .Paragraph).is_some()
+    assert e.restore(mark)
+    assert shown(saved(mut e)?) == "Before\n\nLast\n"
+}
+
+test "a few words join the paragraph and take its font" {
+    let inner = "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii=\"Papyrus\"/><w:sz w:val=\"50\"/></w:rPr><w:t>one two</w:t></w:r></w:p>"
+    let e = editor_of(with_body(sample("# x")?, inner)?)?
+    let at = end_of(e)?.at
+    let after = e.paste_rich(at, 3, office_html.read("<p>&nbsp;and <i>more</i></p>"))?
+    let xml = body_xml(saved(mut e)?)
+    assert e.para(at).text.replace("\u{a0}", " ") == "one and more two"
+    assert times_in(xml, "<w:p>") + times_in(xml, "<w:p ") == 1
+    assert times_in(xml, "Papyrus") == times_in(xml, "<w:t") - times_in(xml, "<w:tab")
+    e.insert_runs(after.at, after.offset, [Run { text: "!" }])?
+    assert e.para(at).text.contains("more! two")
+}
+
+fn spans_in(t: doc_files.Table) -> str {
+    let out = ""
+    for row in t.rows {
+        for cell in row.cells { out.push("${cell.column}:${cell.span}x${cell.rows} ") }
+        out.push("/ ")
+    }
+    out
+}
+
+test "a pasted table keeps its shape" {
+    let e = editor_of(sample("Top")?)?
+    let line = new_line(mut e)?
+    let page = "<table border=\"1\"><tr><th colspan=\"2\">Wide</th><th rowspan=\"3\" bgcolor=\"#ddeeff\">Tall</th></tr><tr><td rowspan=\"2\" style=\"vertical-align:middle\">Side</td><td align=\"right\">1</td></tr><tr><td>2<table><tr><td>inner</td></tr></table></td></tr><tr><td colspan=\"900\">All</td></tr></table><table><tr><td>Next</td></tr></table>"
+    let after = e.paste_rich(line.at, line.offset, office_html.read(page))?
+    let d = saved(mut e)?
+    let shapes: Vec<str> = []
+    for block in d.body_blocks() {
+        let .Some(t) = block.table() else { continue }
+        shapes.push(spans_in(t))
+        let has_border = is_drawn(t.rows[0].cells[0].borders.top)
+        assert has_border == (shapes.len() == 1)
+        if shapes.len() > 1 { continue }
+        assert t.rows[0].cells[1].fill == .Some(drawing.Color.rgb(0xdd, 0xee, 0xff))
+        let width = 0.0
+        for w in t.grid { width += w }
+        assert width <= 470.0
+    }
+    // Tables that touch are one table in Word.
+    assert shapes == ["0:2x1 2:1x3 / 0:1x2 1:1x1 2:1x0 / 0:1x0 1:1x1 2:1x0 / 0:3x1 / ", "0:1x1 / "]
+    let xml = body_xml(d)
+    assert xml.contains("inner") && xml.contains("<w:jc w:val=\"right\"/>")
+    // A cell ends with a paragraph, also after a table in it.
+    assert !xml.contains("</w:tbl></w:tc>")
+    let wide = "<table><tr>"
+    for _ in 0..80 { wide.push("<td>x</td>") }
+    let before = body_xml(e.docx)
+    let failed = try e.paste_rich(after.at, after.offset, office_html.read(wide))
+    let .Err(problem) = failed else { fail error("There is no problem.") }
+    assert problem.message.contains("80 columns")
+    assert body_xml(e.docx) == before
+}
+
+test "pictures fit the page" {
+    let e = editor_of(sample("Top")?)?
+    let end = end_of(e)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 7, 208, 0, 0, 3, 232, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+    let picture = office_html.Picture { bytes: std.bytes.Bytes.into_vec(bytes), alt: "A plan", link: .Some("https://example.com/") }
+    let broken = office_html.Picture { bytes: [1, 2, 3] }
+    let rich = office_html.Rich { blocks: [.Paragraph(office_html.Paragraph { inlines: [.Text(office_html.Span { text: "See " }), .Picture(picture), .Picture(broken)] })] }
+    let _ = e.paste_rich(end.at, end.offset, rich)?
+    let d = saved(mut e)?
+    assert body_xml(d).contains("descr=\"A plan\"")
+    let p = first_para(d)?
+    assert p.objects.len() == 1
+    let object = p.objects[0]
+    assert object.width <= 469.0 && (object.width / object.height - 2.0).abs() < 0.02
+    let is_linked = false
+    for piece in p.pieces { if p.object_of(piece).is_some() { if p.link_of(piece) is .Some(link) { is_linked = link == "https://example.com/" } } }
+    assert is_linked
+}
+
+test "numbers go on or start again as they did" {
+    let e = editor_of(sample("")?)?
+    let end = end_of(e)?
+    let page = "<ul><li>a<ol><li>x</li><li>y</li></ol></li><li>b<ol><li>z</li></ol></li></ul><ol><li>one<ol start=3><li>c</li></ol></li><li>two</li><li value=9>nine</li><li>ten</li></ol>"
+    let _ = e.paste_rich(end.at, end.offset, office_html.read(page))?
+    let labels: Vec<str> = []
+    for block in saved(mut e)?.body_blocks() { if block.para() is .Some(p) { if p.label is .Some(label) { labels.push("${label.text} ${p.text}") } } }
+    assert labels == ["\u{2022} a", "a. x", "b. y", "\u{2022} b", "a. z", "1. one", "c. c", "2. two", "9. nine", "10. ten"]
+}
+
+test "a tracked paste can be rejected" {
+    for page in ["<p>word</p>", "<h1>One</h1><ul><li>two</li></ul><table><tr><td>3</td></tr></table>"] {
+        let e = editor_of(sample("Start\n\nend")?)?
+        let before = body_xml(e.docx)
+        e.track = true
+        let p = first_para(e.docx)?
+        let _ = e.paste_rich(doc_files.At { tree: e.docx.main, node: p.node }, p.text.len(), office_html.read(page))?
+        assert !changes(saved(mut e)?).is_empty()
+        let _ = e.settle(.Reject, ChangesOp {})?
+        assert shown(e.docx) == "Start\n\nend\n"
+        assert body_xml(e.docx) == before
+    }
+}
+
+test "other programs get the formatting" {
+    let source = "# Title\n\nSome **bold** [link](https://example.com).\n\n1. three\n1. four\n\n- dot\n\n| A | B |\n| 1 | 2 |\n\nSaid"
+    let e = editor_of(sample(source)?)?
+    let rich = office_html.read(office_html.write(copy_all(e)?.rich()))
+    let kinds = ""
+    for block in rich.blocks {
+        match block {
+            .Paragraph(p) => { if !p.inlines.is_empty() { kinds.push(match p.kind { .Title => "h ", .Body => "b ", _ => "? " }) } }
+            .Table(_) => kinds.push("t ")
+            .Rule => kinds.push("r ")
+        }
+    }
+    assert kinds == "h b b b b t b "
+    let .Paragraph(item) = rich.blocks[2] else { fail error("It is not a paragraph.") }
+    let .Some(mark) = item.list else { fail error("There is no mark.") }
+    assert mark.ordered
+    // And back in, as if it came from another program.
+    let other = editor_of(sample("")?)?
+    let end = end_of(other)?
+    let _ = other.paste_rich(end.at, end.offset, rich)?
+    assert tidy(shown(saved(mut other)?)) == tidy(shown(e.docx))
+}
+
+test "part of a list keeps its number" {
+    let e = editor_of(sample("1. one\n1. two\n1. three\n1. four")?)?
+    let blocks = e.docx.body_blocks()
+    let main = e.docx.main
+    let copied = e.copy_ranges([
+        CopyRange { at: doc_files.At { tree: main, node: blocks[2].node() }, part: Stretch { start: 2, end: 5 } },
+        CopyRange { at: doc_files.At { tree: main, node: blocks[3].node() }, part: Stretch { start: 0, end: 2 } },
+    ])?
+    let rich = copied.rich()
+    assert rich.text() == "ree\nfo"
+    let .Paragraph(first) = rich.blocks[0] else { fail error("It is not a paragraph.") }
+    let .Some(mark) = first.list else { fail error("There is no mark.") }
+    assert mark.start == .Some(3)
+}
+
+/// A document with a style, a list, a picture, and more that another one doesn't have.
+fn source_document() -> Vec<u8> fails { Error } {
+    let bytes = sample("1. first\n1. second\n\nFancy words")?
+    let id = ids_of(bytes)?[2].clone()
+    let ops = "[{'op': 'define_style', 'name': 'Base Box', 'text_format': {'color': '123456'}}, {'op': 'define_style', 'name': 'Fancy', 'based_on': 'Base Box', 'text_format': {'size': 17}}, {'op': 'format_paragraph', 'block': '$id', 'paragraph_format': {'style': 'Fancy'}}, {'op': 'insert', 'before': '$id', 'blocks': [{'type': 'image', 'path': 'dot.png', 'alt': 'A dot'}]}]"
+    run_sample(bytes, ops, false)?.bytes
+}
+
+test "a copy brings its styles, lists and pictures to another document" {
+    let clip = copy_all(editor_of(source_document()?)?)?
+    let e = editor_of(sample("1. own\n1. list\n\nEnd")?)?
+    let line = new_line(mut e)?
+    let mark = e.version()
+    let before = body_xml(e.docx)
+    let _ = e.paste(line.at, line.offset, clip, .OtherDocument)?
+    let d = saved(mut e)?
+    let text = shown(d)
+    assert text.contains("1. own\n2. list") && text.contains("1. first\n2. second") && text.contains("[picture: A dot]")
+    let .Some(fancy) = d.formats.styles.find("Fancy", .Paragraph) else { fail error("There is no fancy.") }
+    let chain = d.formats.styles.chain(fancy.id)
+    assert d.formats.styles.list[chain[0]].name == "Fancy" && d.formats.styles.list[chain[1]].name == "Base Box"
+    assert times_in(body_xml(d), "<w:drawing") == 1
+    // Everything that was there is as it was.
+    assert body_xml(d).contains("${before[before.find("<w:p")?..before.find("End")?]}")
+    // Again: nothing is brought twice.
+    let count = d.formats.styles.list.len()
+    let end = end_of(e)?
+    let _ = e.paste(end.at, end.offset, clip, .OtherDocument)?
+    assert saved(mut e)?.formats.styles.list.len() == count
+    assert e.restore(mark)
+    assert body_xml(saved(mut e)?) == before
+}
+
+test "a style of the same name is the one of the document" {
+    let bytes = run_sample(sample("x")?, "[{'op': 'define_style', 'name': 'Fancy', 'text_format': {'size': 30}}]", false)?.bytes
+    let e = editor_of(bytes)?
+    let line = new_line(mut e)?
+    let _ = e.paste(line.at, line.offset, copy_all(editor_of(source_document()?)?)?, .OtherDocument)?
+    let styles = saved(mut e)?.formats.styles
+    let sizes: Vec<f64> = []
+    for s in styles.list { if s.name == "Fancy" { sizes.push(s.run.size ?? 0.0) } }
+    assert sizes == [30.0]
+    assert styles.find("Base Box", .Paragraph).is_none()
+}
+
+test "notes come along and comments stay" {
+    let bytes = sample("Some words here\n\nmore")?
+    let id = ids_of(bytes)?[0].clone()
+    let noted = run_sample(bytes, "[{'op': 'add_footnote', 'block': '$id', 'text': 'The note'}, {'op': 'add_comment', 'block': '$id', 'find': 'Some', 'text': 'Really?'}]", false)?.bytes
+    let from = editor_of(noted)?
+    let clip = copy_all(from)?
+    let e = editor_of(sample("x")?)?
+    let line = new_line(mut e)?
+    let _ = e.paste(line.at, line.offset, clip, .OtherDocument)?
+    let d = saved(mut e)?
+    assert times_in(body_xml(d), "<w:footnoteReference") == 1
+    assert !body_xml(d).contains("comment")
+    assert shown(d).contains("The note")
+    // In its own document the note is there twice, and the comment stays with the first text.
+    let end = end_of(from)?
+    let _ = from.paste(end.at, end.offset, clip, .ThisDocument)?
+    let own = saved(mut from)?
+    assert times_in(body_xml(own), "<w:footnoteReference") == 2
+    assert times_in(shown(own), "The note") == 2
+    assert comments(own).len() == 1
+}
+
+test "a comment comes back with the text that was cut" {
+    let bytes = sample("Some words here\n\nmore")?
+    let id = ids_of(bytes)?[0].clone()
+    let noted = run_sample(bytes, "[{'op': 'add_comment', 'block': '$id', 'find': 'Some', 'text': 'Really?'}, {'op': 'reply_comment', 'comment': '0', 'text': 'Yes'}, {'op': 'resolve_comment', 'comment': '0'}]", false)?.bytes
+    let e = editor_of(noted)?
+    let before = comments(e.docx)
+    assert before.len() == 2
+    let at = e.find_para(id)?
+    let clip = e.copy_ranges([CopyRange { at, part: Stretch { start: 0, end: 5 } }])?
+    e.delete_range(at, Stretch { start: 0, end: 5 })?
+    e.delete_comment("0")?
+    assert comments(e.docx).is_empty()
+    let _ = e.paste(at, 0, clip, .ThisDocument)?
+    let after = comments(saved(mut e)?)
+    assert after.len() == 2
+    assert after[0].is_resolved && after[1].parent == .Some("${after[0].id}")
+    assert after[0].quote == "Some"
+}
+
+test "a copy with an object that doesn't fit is refused in another document" {
+    let d = open_file(sample("x")?)?
+    let part = "word/activeX/a.xml"
+    d.package.add_part(part, "application/xml", "<a/>")?
+    let id = d.package.relate("word/document.xml", "control", .Part(part))?
+    let inner = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Loud</w:t></w:r><w:r><w:object><w:control r:id=\"$id\" w:name=\"Box\"/></w:object></w:r></w:p>"
+    let from = editor_of(with_body(d.package.save()?, inner)?)?
+    let clip = copy_all(from)?
+    let e = editor_of(sample("")?)?
+    let before = body_xml(e.docx)
+    let end = end_of(e)?
+    let failed = try e.paste(end.at, end.offset, clip, .OtherDocument)
+    let .Err(problem) = failed else { fail error("There is no problem.") }
+    assert problem.message.contains("only be pasted in its own document")
+    assert body_xml(e.docx) == before
+    let _ = e.paste_rich(end.at, end.offset, clip.rich())?
+    assert first_para(e.docx)?.text == "Loud" && body_xml(saved(mut e)?).contains("<w:b/>")
+    // In its own document it is all there.
+    let own = end_of(from)?
+    let _ = from.paste(own.at, own.offset, clip, .ThisDocument)?
+    assert times_in(body_xml(saved(mut from)?), "<w:control") == 2
+}
+
+fn chart_document(name: str) -> Vec<u8> fails { Error, office_files.Error } {
+    let p = office_files.Package.open(sample("x")?, .Word)?
+    p.add_part("word/charts/chart1.xml", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", "<c:chartSpace xmlns:c=\"c\"><$name/></c:chartSpace>")?
+    p.add_part("word/embeddings/book.xlsx", "application/x-book", name)?
+    let _ = p.relate("word/charts/chart1.xml", "package", .Part("word/embeddings/book.xlsx"))?
+    let id = p.relate("word/document.xml", "chart", .Part("word/charts/chart1.xml"))?
+    let drawing = "<w:drawing><wp:inline><wp:extent cx=\"900000\" cy=\"900000\"/><wp:docPr id=\"1\" name=\"C\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"$id\"/></a:graphicData></a:graphic></wp:inline></w:drawing>"
+    with_body(p.save()?, "<w:p><w:bookmarkStart w:id=\"0\" w:name=\"$name\"/><w:r><w:t>Chart</w:t></w:r><w:bookmarkEnd w:id=\"0\"/><w:r>$drawing</w:r></w:p>")?
+}
+
+test "a chart comes with the parts it needs" {
+    let clip = copy_all(editor_of(chart_document("theirs")?)?)?
+    let e = editor_of(chart_document("ours")?)?
+    let line = new_line(mut e)?
+    let _ = e.paste(line.at, line.offset, clip, .OtherDocument)?
+    let d = saved(mut e)?
+    let found: Vec<str> = []
+    for r in d.relations(d.main) {
+        if !r.is("chart") { continue }
+        found.push(if d.package.text(r.path)?.contains("ours") { "ours" } else { "theirs" })
+        let book = d.package.relations(r.path)?[0].path.clone()
+        assert d.package.text(book)? == found[found.len() - 1]
+    }
+    assert found == ["ours", "theirs"]
+    let xml = body_xml(d)
+    assert xml.contains("w:name=\"ours\"") && xml.contains("w:name=\"theirs\"")
+    // Bookmarks have numbers of their own.
+    assert times_in(xml, "<w:bookmarkStart") == 2 && times_in(xml, "<w:bookmarkStart w:id=\"0\"") == 1
+}
+
+test "right to left text keeps its side" {
+    let e = editor_of(sample("")?)?
+    let end = end_of(e)?
+    let _ = e.paste_rich(end.at, end.offset, office_html.read("<p dir=\"rtl\" align=\"left\">\u{5d0}</p><p dir=\"rtl\">\u{5d1}</p>"))?
+    let rich = office_html.read(office_html.write(copy_all(e)?.rich()))
+    let sides: Vec<Option<office_html.Align>> = []
+    for block in rich.blocks { if block is .Paragraph(p) { if p.right_to_left { sides.push(p.align) } } }
+    assert sides == [.Some(.Left), .Some(.Right)]
+}
+
+test "every kind of inline is read" {
+    let inner = para_of("<w:r><w:rPr><w:caps/></w:rPr><w:t>loud</w:t></w:r><w:r><w:br/><w:tab/></w:r>${words("end")}")
+    let e = editor_of(with_body(sample("x")?, inner)?)?
+    let rich = copy_all(e)?.rich()
+    let .Paragraph(p) = rich.blocks[0] else { fail error("It is not a paragraph.") }
+    assert p.text() == "LOUD\n\tend"
+}
+
+fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+test "a very large or hostile page is pasted in time" {
+    let pages = [
+        repeated("<ul><li>a<ol><li>b</li></ol></li></ul>", 3000),
+        "<table>${repeated("<tr>${repeated("<td>1</td>", 30)}</tr>", 300)}</table>",
+        repeated("<table><tr><td>", 500),
+        repeated("<table><tr><td colspan=1000 rowspan=1000>x</td><td>y", 50),
+        repeated("<a href='https://example.com/'>x</a><p>", 4000),
+    ]
+    for page in pages {
+        let e = editor_of(sample("x")?)?
+        let end = end_of(e)?
+        let _ = try e.paste_rich(end.at, end.offset, office_html.read(page))
+        let _ = saved(mut e)?
+    }
+}

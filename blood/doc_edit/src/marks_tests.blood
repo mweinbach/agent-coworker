@@ -1,0 +1,185 @@
+/// Fields, moves, comments and links that changes have to keep whole. These are more tests of the Rust version.
+namespace doc_edit
+
+fn para_of(inner: str) -> str { "<w:p>$inner</w:p>" }
+
+fn words(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+fn field_mark(kind: str) -> str { "<w:r><w:fldChar w:fldCharType=\"$kind\"/></w:r>" }
+
+/// A field over three paragraphs, with `after` behind its end.
+fn long_field(code: str, after: str) -> str {
+    let start = "${field_mark("begin")}<w:r><w:instrText xml:space=\"preserve\"> $code </w:instrText></w:r>${field_mark("separate")}${words("Entry one")}"
+    "${para_of(start)}${para_of(words("Entry two"))}${para_of("${field_mark("end")}$after")}"
+}
+
+fn times_in(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// The document after settling all of its changes.
+fn settled(bytes: [u8], op: str) -> Edited fails { Error } { run_sample(bytes, "[{'op': '$op'}]", false)? }
+
+test "original text in a split paragraph is never removed untracked" {
+    let bytes = sample("Hello world\n\nlast")?
+    let id = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'split_block', 'block': '$id', 'offset': 6}, {'op': 'delete', 'block': '$id'}]", true)?
+    assert shown(settled(edited.bytes, "accept_changes")?.docx) == "world\n\nlast\n"
+    assert shown(settled(edited.bytes, "reject_changes")?.docx) == shown_in(bytes)?
+}
+
+test "splitting and joining leaves no tracked change" {
+    let bytes = with_body(sample("x")?, "${para_of(words("Hello world"))}${para_of(words("last"))}")?
+    let id = ids_of(bytes)?[0].clone()
+    let edited = run_sample(bytes, "[{'op': 'split_block', 'block': '$id', 'offset': 6}, {'op': 'join_blocks', 'block': '$id'}]", true)?
+    assert changes(edited.docx).is_empty()
+    assert shown(edited.docx) == shown_in(bytes)?
+}
+
+test "updating the contents changes only their entries" {
+    let heading = "<w:p><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr><w:r><w:t>Chapter</w:t></w:r></w:p>"
+    let update = "[{'op': 'update_table_of_contents'}]"
+    let base = sample("x")?
+    let code = r#"TOC \o "1-3" \u"#
+    let kept = shown(run_sample(with_body(base, "${long_field(code, words("Important"))}$heading")?, update, false)?.docx)
+    assert kept.starts_with("Chapter\t1")
+    assert kept.contains("Important") && !kept.contains("Entry")
+
+    let page = "<w:p><w:pPr><w:sectPr><w:pgSz w:w=\"15840\" w:h=\"12240\"/></w:sectPr></w:pPr>"
+    let field = long_field(code, "")
+    let parts = field.split("<w:p>")
+    let ending = "<w:p>${parts[1]}<w:p>${parts[2]}$page${parts[3]}"
+    assert run_sample(with_body(base, "$ending$heading")?, update, false)?.docx.sections().len() == 2
+
+    // A table of figures is no list of headings.
+    let figures = long_field(r#"TOC \h \z \c "Figure""#, "")
+    assert !failure_of(with_body(base, "$figures$heading")?, update).is_empty()
+    let both = shown(run_sample(with_body(base, "$figures$field$heading")?, update, false)?.docx)
+    assert both.starts_with("Entry one\n\nEntry two\n")
+    assert times_in(both, "Entry") == 2
+}
+
+fn field_counts(d: doc_files.Docx) -> [u64; 3] {
+    let xml = body_xml(d)
+    [times_in(xml, "\"begin\""), times_in(xml, "\"separate\""), times_in(xml, "\"end\"")]
+}
+
+test "a field keeps both its marks or none" {
+    let field = long_field(r#"TOC \o "1-3""#, "")
+    let bytes = with_body(sample("x")?, "${para_of(words("before"))}$field${para_of(words("after"))}")?
+    let b = ids_of(bytes)?
+    let cases: [(u64, u64, u64); 5] = [(0, 1, 1), (1, 2, 1), (3, 4, 1), (3, 3, 1), (1, 3, 0)]
+    for (first, last, left) in cases {
+        let ops = "[{'op': 'delete', 'block': '${b[first]}', 'to': '${b[last]}'}]"
+        assert field_counts(run_sample(bytes, ops, false)?.docx) == [left; 3]
+        let tracked = run_sample(bytes, ops, true)?.bytes
+        assert shown(settled(tracked, "reject_changes")?.docx) == shown_in(bytes)?
+        assert field_counts(settled(tracked, "accept_changes")?.docx) == [left; 3]
+    }
+}
+
+fn half_move(id: u64, name: str, way: str) -> str {
+    let who = "w:author=\"Bob\" w:date=\"2026-01-01T00:00:00Z\""
+    "<w:move${way}RangeStart w:id=\"$id\" $who w:name=\"$name\"/><w:move$way w:id=\"${id + 1}\" $who>${words(name)}</w:move$way><w:move${way}RangeEnd w:id=\"$id\"/>"
+}
+
+fn moved_para(id: u64, name: str) -> str { para_of("${half_move(id, name, "From")}${words(" mid ")}${half_move(id + 2, name, "To")}") }
+
+test "both halves of a move are settled together" {
+    let added = "<w:ins w:id=\"90\" w:author=\"Bob\" w:date=\"2026-01-01T00:00:00Z\">${words("new")}</w:ins>"
+    let bytes = with_body(sample("x")?, "${moved_para(10, "alpha")}${moved_para(20, "beta")}${para_of(added)}")?
+    let kinds: Vec<str> = []
+    for c in changes(open_file(bytes)?) { kinds.push("${c.kind}") }
+    assert kinds == ["moved from here", "moved here", "moved from here", "moved here", "insertion"]
+    assert times_in(body_xml(run_sample(bytes, "[{'op': 'accept_changes', 'changes': ['90']}]", false)?.docx), "Range") == 8
+    for id in ["11", "13"] {
+        let kept = run_sample(bytes, "[{'op': 'reject_changes', 'changes': ['$id']}]", false)?
+        assert shown(kept.docx).starts_with("alpha mid")
+        assert times_in(shown(kept.docx), "alpha") == 1
+        assert times_in(body_xml(kept.docx), "Range") == 4
+        let taken = shown(run_sample(bytes, "[{'op': 'accept_changes', 'changes': ['$id']}]", false)?.docx)
+        assert taken.trim().starts_with("mid alpha")
+    }
+}
+
+test "a table can be edited after its first row or column is deleted" {
+    let bytes = sample("| A | B |\n| 1 | 2 |\n| 3 | 4 |")?
+    let t = ids_of(bytes)?[0].clone()
+    for first in ["{'op': 'delete_rows', 'table': '$t', 'row': 1}", "{'op': 'delete_columns', 'table': '$t', 'column': 1}"] {
+        let now = run_sample(bytes, "[$first]", false)?.outcomes[0].blocks[0].clone()
+        assert now != t
+        for id in [t.clone(), now] {
+            let edited = run_sample(bytes, "[$first, {'op': 'insert_rows', 'table': '$id', 'after_row': 1, 'rows': [['new']]}]", false)?
+            assert shown(edited.docx).contains("| new |")
+        }
+    }
+}
+
+/// A numbered list with a second level, and numbers that no other list has.
+fn articles() -> Vec<u8> fails { Error, office_files.Error } {
+    let bytes = sample("pause\n\na\n\nb\n\nc")?
+    let b = ids_of(bytes)?
+    let made = run_sample(bytes, "[{'op': 'set_list', 'block': '${b[1]}', 'to': '${b[2]}', 'kind': 'number'}, {'op': 'set_list', 'block': '${b[2]}', 'kind': 'number', 'level': 1}]", false)?.bytes
+    let p = office_files.Package.open(made, .Word)?
+    let old = p.text("word/numbering.xml")?
+    p.set("word/numbering.xml", std.bytes.of_str(old.replace("w:val=\"%1.\"", "w:val=\"Article %1\"")))
+    p.save()?
+}
+
+fn label_at(d: doc_files.Docx, i: u64) -> str {
+    let blocks = d.body_blocks()
+    if blocks[i].para() is .Some(p) { if p.label is .Some(label) { return "${label.text}" } }
+    ""
+}
+
+test "a change of level keeps the list" {
+    let bytes = articles()?
+    let before = label_at(open_file(bytes)?, 2)
+    assert !before.is_empty()
+    assert label_at(open_file(bytes)?, 1) == "Article 1"
+    let id = ids_of(bytes)?[2].clone()
+    let up = "{'op': 'set_list', 'block': '$id', 'kind': 'number', 'level': 0}"
+    let down = "{'op': 'set_list', 'block': '$id', 'kind': 'number', 'level': 1}"
+    assert label_at(run_sample(bytes, "[$up]", false)?.docx, 2) == "Article 2"
+    assert label_at(run_sample(bytes, "[$up, $down]", false)?.docx, 2) == before
+}
+
+test "a comment in an empty paragraph starts before it ends" {
+    let bytes = with_body(sample("x")?, "${para_of(words("one"))}<w:p></w:p>${para_of(words("two"))}")?
+    let edited = run_sample(bytes, "[{'op': 'add_comment', 'block': '${ids_of(bytes)?[1]}', 'text': 'Why?'}]", false)?
+    let xml = body_xml(edited.docx)
+    assert xml.find("commentRangeStart")? < xml.find("commentRangeEnd")?
+    assert xml.find("commentRangeEnd")? < xml.find("commentReference")?
+    let blocks = edited.docx.body_blocks()
+    let .Some(two) = blocks[2].para() else { fail error("It is not a paragraph.") }
+    assert two.comments.is_empty()
+}
+
+test "a deleted text box takes its older form along" {
+    let content = "<w:txbxContent>${para_of(words("boxed"))}</w:txbxContent>"
+    let spaces = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:v=\"urn:schemas-microsoft-com:vml\""
+    let modern = "<w:drawing><wp:inline><wp:extent cx=\"914400\" cy=\"914400\"/><wp:docPr id=\"1\" name=\"Box\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr/><wps:txbx>$content</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>"
+    let older = "<w:pict><v:rect style=\"width:72pt;height:72pt\"><v:textbox>$content</v:textbox></v:rect></w:pict>"
+    let shape = "<w:r><mc:AlternateContent $spaces><mc:Choice Requires=\"wps\">$modern</mc:Choice><mc:Fallback>$older</mc:Fallback></mc:AlternateContent></w:r>"
+    let bytes = with_body(sample("x")?, para_of("${words("a")}$shape"))?
+    let xml = body_xml(run_sample(bytes, "[{'op': 'delete_text', 'block': '${ids_of(bytes)?[0]}', 'start': 1, 'end': 2}]", false)?.docx)
+    assert !xml.contains("boxed") && !xml.contains("mc:")
+    assert xml.contains(">a<")
+}
+
+test "a replacement may start or end in a link" {
+    let letters = "abcdef"
+    for source in ["ab[cd](https://example.com/)ef", "[ab](https://example.com/)c**d**e[f](https://example.com/2)"] {
+        let bytes = sample(source)?
+        for start in 0..6 {
+            for end in start + 1..7 {
+                let find = "${letters[start..end]}"
+                let wanted = letters.replace(find, "XY")
+                let ops = "[{'op': 'replace_text', 'find': '$find', 'replace': 'XY'}]"
+                assert first_para(run_sample(bytes, ops, false)?.docx)?.text == wanted
+                let tracked = run_sample(bytes, ops, true)?.bytes
+                assert first_para(settled(tracked, "accept_changes")?.docx)?.text == wanted
+                assert first_para(settled(tracked, "reject_changes")?.docx)?.text == letters
+            }
+        }
+        assert first_para(run_sample(bytes, "[{'op': 'set_text', 'block': '${ids_of(bytes)?[0]}', 'text': 'new'}]", false)?.docx)?.text == "new"
+    }
+}

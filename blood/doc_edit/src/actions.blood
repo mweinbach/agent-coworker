@@ -1,0 +1,386 @@
+/// What each kind of change does, with the words that say it was done.
+namespace doc_edit
+
+priv fn done(summary: str, move blocks: Vec<str>) -> Outcome { Outcome { summary: summary.clone(), blocks } }
+
+/// The document can be half changed when this fails. See [[Editor.run]].
+fn Editor.run_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
+    match op {
+        .Insert(o) => {
+            let specs = content_of(o.blocks, o.markdown)?
+            let place = e.place(o.after, o.before, o.at)?
+            let nodes = e.insert(place, specs)?
+            done("inserted ${count_word(nodes.len(), "block")}", e.ids(place.at.tree, nodes))
+        }
+        .Delete(o) => {
+            let span = e.span(o)?
+            e.delete_blocks(span.tree, span.nodes)?
+            done("deleted ${count_word(span.nodes.len(), "block")}", [])
+        }
+        .Move(o) => {
+            let span = e.span(o.blocks)?
+            let place = e.place(o.after, o.before, .None)?
+            let moved = e.move_blocks(span.tree, span.nodes, place)?
+            done("moved ${count_word(moved.len(), "block")}", e.ids(span.tree, moved))
+        }
+        .Replace(o) => {
+            let specs = content_of(o.blocks, o.markdown)?
+            let span = e.span(o.old)?
+            let new = e.insert(Place { at: doc_files.At { tree: span.tree, node: span.nodes[0] }, side: .Before }, specs)?
+            e.delete_blocks(span.tree, span.nodes)?
+            done("replaced ${count_word(span.nodes.len(), "block")} with ${new.len()}", e.ids(span.tree, new))
+        }
+        .SetText(o) => {
+            let at = e.find_para(o.block)?
+            let summary = "set the text"
+            if o.text is .Some(text) && o.runs is .None {
+                let kept = e.set_text(at, text)?
+                if kept > 0 { summary = "set the text; ${count_word(kept, "picture, note, or break")} in it stayed" }
+            } else if o.runs is .Some(runs) && o.text is .None {
+                e.set_runs(at, runs)?
+            } else {
+                fail error("Pass either \"text\" or \"runs\".")
+            }
+            done(summary, e.own_id(at))
+        }
+        .ReplaceText(o) => e.run_replace_text(o)?
+        .FormatText(o) => e.run_format_text(o)?
+        .FormatParagraph(o) => {
+            let span = e.span(o.blocks)?
+            let paras = all_paragraphs_in(e.xml(span.tree), span.nodes)
+            for node in paras {
+                let at = doc_files.At { tree: span.tree, node }
+                e.track_format(at)?
+                e.format_para(at, o.format)?
+            }
+            done("formatted ${count_word(paras.len(), "paragraph")}", e.ids(span.tree, paras))
+        }
+        .SetList(o) => e.run_set_list(o)?
+        .DefineStyle(o) => {
+            e.warn_untracked("Styles")
+            e.define_style(o)?
+            done("set the style \"${o.name}\"", [])
+        }
+        .AddComment(o) => {
+            let at = e.find_para(o.block)?
+            let part = stretch_of(e, at, e.para(at).text, o.part)?
+            let id = e.add_comment(at, part, o.text)?
+            done("added comment $id", e.own_id(at))
+        }
+        .ReplyComment(o) => {
+            let id = e.reply(o.comment, o.text)?
+            done("added comment $id as a reply to ${o.comment}", [])
+        }
+        .ResolveComment(o) => {
+            e.resolve_comment(o.comment, o.resolved)?
+            done("${if o.resolved { "resolved" } else { "reopened" }} comment ${o.comment}", [])
+        }
+        .DeleteComment(comment) => {
+            e.delete_comment(comment)?
+            done("deleted comment $comment", [])
+        }
+        .AcceptChanges(o) => {
+            let count = e.settle(.Accept, o)?
+            done("accepted ${count_word(count, "tracked change")}", [])
+        }
+        .RejectChanges(o) => {
+            let count = e.settle(.Reject, o)?
+            done("rejected ${count_word(count, "tracked change")}", [])
+        }
+        .AddFootnote(o) => {
+            let at = e.find_para(o.block)?
+            let part = stretch_of(e, at, e.para(at).text, PartSpec { find: o.find.clone() })?
+            e.add_footnote(at, part.end, o.text)?
+            done("added a footnote", e.own_id(at))
+        }
+        .InsertText(o) => {
+            let at = e.find_para(o.block)?
+            let offset = byte_offset(e.para(at).text, o.offset)?
+            let format = if o.format is .Some(f) { f.clone() } else { TextFormat {} }
+            e.insert_runs(at, offset, [Run { text: o.text.clone(), format }])?
+            done("inserted text", e.own_id(at))
+        }
+        .DeleteText(o) => {
+            let at = e.find_para(o.block)?
+            let part = stretch_of(e, at, e.para(at).text, PartSpec { start: .Some(o.start), end: .Some(o.end) })?
+            e.delete_range(at, part)?
+            done("deleted text", e.own_id(at))
+        }
+        .SplitBlock(o) => {
+            let at = e.find_para(o.block)?
+            let offset = byte_offset(e.para(at).text, o.offset)?
+            let new = e.split(at, offset)?
+            done("split the paragraph", e.ids(at.tree, [at.node, new.node]))
+        }
+        .JoinBlocks(block) => {
+            let at = e.find_para(block)?
+            e.join(at)?
+            done("joined the paragraphs", e.own_id(at))
+        }
+        .PageSetup(o) => {
+            e.warn_untracked("Page settings")
+            let sections = e.section_range(o.section)?
+            for i in sections {
+                let node = e.section_node(i)?
+                e.page_setup(node, o.page)?
+            }
+            done("set up ${count_word(sections.len(), "section")}", [])
+        }
+        .SetHeader(o) => e.run_set_band(.Header, o)?
+        .SetFooter(o) => e.run_set_band(.Footer, o)?
+        .UpdateTableOfContents => e.run_update_contents()?
+        .SetProperties(o) => {
+            e.set_properties(o)?
+            done("set document properties", [])
+        }
+        .FormatImage(o) => {
+            let image = e.find_image(o.image)?
+            e.warn_untracked("Picture settings")
+            e.format_image(image, o)?
+            done("changed the picture", e.own_id(image.at))
+        }
+        .DeleteImage(id) => {
+            let image = e.find_image(id)?
+            e.delete_range(image.at, image.part)?
+            done("deleted the picture", e.own_id(image.at))
+        }
+        _ => e.run_table_op(op)?
+    }
+}
+
+/// The changes of tables.
+priv fn Editor.run_table_op(mut e: Editor, op: Op) -> Outcome fails { Error } {
+    match op {
+        .SetCells(o) => {
+            let at = e.find_table(o.table)?
+            e.set_cells(at, o.cells)?
+            done("set ${count_word(o.cells.len(), "cell")}", e.own_id(at))
+        }
+        .InsertRows(o) => {
+            let at = e.find_table(o.table)?
+            let count = e.insert_rows(at, o)?
+            done("added ${count_word(count, "row")}", e.own_id(at))
+        }
+        .DeleteRows(o) => {
+            let at = e.find_table(o.table)?
+            e.delete_rows(at, o.first, o.count ?? 1)?
+            done("deleted ${count_word(o.count ?? 1, "row")}", e.left_id(at))
+        }
+        .InsertColumns(o) => {
+            e.warn_untracked("Table columns")
+            let at = e.find_table(o.table)?
+            let count = e.insert_columns(at, o)?
+            done("added ${count_word(count, "column")}", e.own_id(at))
+        }
+        .DeleteColumns(o) => {
+            e.warn_untracked("Table columns")
+            let at = e.find_table(o.table)?
+            e.delete_columns(at, o.first, o.count ?? 1)?
+            done("deleted ${count_word(o.count ?? 1, "column")}", e.left_id(at))
+        }
+        .FormatTable(o) => {
+            e.warn_untracked("Table settings")
+            let at = e.find_table(o.table)?
+            e.format_table(at, o)?
+            done("formatted the table", e.own_id(at))
+        }
+        .FormatCells(o) => {
+            let at = e.find_table(o.table)?
+            let count = e.format_cells(at, o)?
+            done("formatted ${count_word(count, "cell")}", e.own_id(at))
+        }
+        .MergeCells(o) => {
+            e.warn_untracked("Merged cells")
+            let at = e.find_table(o.table)?
+            e.merge_cells(at, o)?
+            done("merged cells", e.own_id(at))
+        }
+        .UnmergeCells(o) => {
+            e.warn_untracked("Merged cells")
+            let at = e.find_table(o.table)?
+            e.unmerge_cells(at, o.row, o.column)?
+            done("unmerged a cell", e.own_id(at))
+        }
+        _ => fail error("This change is not known.")
+    }
+}
+
+priv fn Editor.run_format_text(mut e: Editor, o: FormatTextOp) -> Outcome fails { Error } {
+    let span = e.span(o.blocks)?
+    let paras = all_paragraphs_in(e.xml(span.tree), span.nodes)
+    let find = if o.part.find is .Some(f) { f.clone() } else { "" }
+    let count: u64 = 0
+    for node in paras {
+        let at = doc_files.At { tree: span.tree, node }
+        let text = e.para(at).text
+        let parts: Vec<Stretch> = []
+        if find.is_empty() {
+            parts.push(stretch_of(e, at, text, PartSpec { start: o.part.start, end: o.part.end })?)
+        } else {
+            let from: u64 = 0
+            while true {
+                let start = text.find_from(find, from) catch { NotFound { .. } => break }
+                from = start + find.len()
+                parts.push(Stretch { start, end: from })
+                if count + parts.len() > MAX_MATCHES { fail too_many(find) }
+            }
+        }
+        count += parts.len()
+        e.format_ranges(at, parts, o.format)?
+    }
+    if count == 0 { fail error("\"$find\" was not found in ${o.blocks.block}.") }
+    done("formatted ${count_word(count, "range")}", e.ids(span.tree, paras))
+}
+
+priv fn Editor.run_set_list(mut e: Editor, o: SetListOp) -> Outcome fails { Error } {
+    let span = e.span(o.blocks)?
+    let paras = all_paragraphs_in(e.xml(span.tree), span.nodes)
+    let list: Option<i64> = .None
+    for node in paras {
+        let at = doc_files.At { tree: span.tree, node }
+        let props = e.para(at).props
+        let old = props.num_level ?? 0
+        let level = o.level ?? old
+        if props.num_id is .Some(own) {
+            // An item of such a list stays in it, with the look and count it has.
+            if o.start is .None && o.kind != .None && e.has_level(own, old, .Some(o.kind)) && e.has_level(own, level, .None) {
+                if level != old {
+                    e.track_format(at)?
+                    e.set_level(at, own, level)?
+                }
+                continue
+            }
+        }
+        if o.kind == .None { list = .None } else if list is .None {
+            if o.kind == .Bullet { list = .Some(e.add_list(.Bullets)?) } else {
+                if o.start is .None { list = e.number_before(at) }
+                if list is .None { list = .Some(e.add_list(.From(o.start ?? 1))?) }
+            }
+        }
+        e.track_format(at)?
+        e.set_number(at, list, level)?
+    }
+    done("changed ${count_word(paras.len(), "paragraph")}", e.ids(span.tree, paras))
+}
+
+/// Whether a list has a level, of this kind when one is given.
+priv fn Editor.has_level(e: Editor, list: i64, level: u64, kind: Option<ListKind>) -> bool {
+    let .Some(found) = e.docx.formats.numbering.level(list, level) else { return false }
+    kind is .None || found.is_bullet() == (kind == .Some(ListKind.Bullet))
+}
+
+/// The list of the paragraph before this one, when it is numbered.
+priv fn Editor.number_before(e: Editor, at: doc_files.At) -> Option<i64> {
+    let x: view office_files.Xml = e.docx.package.trees[at.tree]
+    let before = x.previous(at.node)
+    while before is .Some(node) {
+        if x.is(node, "p") { break }
+        before = x.previous(node)
+    }
+    let props = e.para(doc_files.At { tree: at.tree, node: before? }).props
+    let id = props.num_id?
+    let level = e.docx.formats.numbering.level(id, props.num_level ?? 0)?
+    if id == 0 || level.is_bullet() { .None } else { .Some(id) }
+}
+
+@derive(Copy, Eq)
+enum Band { Header, Footer }
+
+fn Band.name(b: Band) -> str { if b == .Header { "header" } else { "footer" } }
+
+priv fn Editor.run_set_band(mut e: Editor, band: Band, o: BandOp) -> Outcome fails { Error } {
+    e.warn_untracked("Headers and footers")
+    let blocks: Vec<str> = []
+    for at in e.set_band(band, o)? { blocks.append_move(e.own_id(at)) }
+    done("${if o.content is .Some(_) { "set" } else { "removed" }} the ${band.name()}", blocks)
+}
+
+priv const LEFT_CONTENTS: str = "a table of figures, or one with settings that cannot be updated here, stays as it was"
+
+priv fn Editor.run_update_contents(mut e: Editor) -> Outcome fails { Error } {
+    let count = e.count_contents()
+    if count.good == 0 && count.other == 0 { fail error("The document has no table of contents. Insert a table_of_contents block.") }
+    if count.good == 0 { fail error("No table of contents was updated: $LEFT_CONTENTS.") }
+    e.contents_due = true
+    done("updated the table of contents${if count.other > 0 { "; $LEFT_CONTENTS" } else { "" }}", [])
+}
+
+/// A picture, the paragraph it is in, and the part of the text that it stands for.
+@derive(Copy)
+struct ImagePlace { at: doc_files.At, node: office_files.NodeId, part: Stretch }
+
+/// A picture such as `0A1B2C3D#1`.
+fn Editor.find_image(e: Editor, raw: str) -> ImagePlace fails { Error } {
+    let wrong = "There is no picture \"$raw\". Picture ids look like 0A1B2C3D#1."
+    let id = raw.trim()
+    let split = id.find("#") catch { NotFound { .. } => fail error(wrong) }
+    let number: Option<u64> = try std.num.parse_u64(id[split + 1..])
+    let at = e.find_para(id[..split])?
+    let left = number ?? 0
+    if left == 0 { fail error(wrong) }
+    for piece in e.para(at).pieces {
+        if piece.kind is .Object(_) {
+            left -= 1
+            if left == 0 { return ImagePlace { at, node: piece.node, part: Stretch { start: piece.start, end: piece.end } } }
+        }
+    }
+    fail error(wrong)
+}
+
+priv fn Editor.format_image(mut e: Editor, image: ImagePlace, o: FormatImageOp) fails { Error } {
+    let tree = image.at.tree
+    let x: view office_files.Xml = e.docx.package.trees[tree]
+    let frame = x.child(image.node, "wp:inline")
+    if frame is .None { frame = x.child(image.node, "wp:anchor") }
+    let .Some(holder) = frame else { fail error("This picture is in an old format that cannot be changed here.") }
+    let .Some(extent) = x.child(holder, "wp:extent") else { fail error("This picture has no size.") }
+    let old_width = side_of(x, extent, "cx")
+    let old_height = side_of(x, extent, "cy")
+    if old_width <= 0.0 || old_height <= 0.0 { fail error("This picture has no size.") }
+    let ratio = old_height / old_width
+    let inner = first_inside(x, image.node, "a:ext", "cx")
+    if o.path is .Some(path) {
+        let .Some(blip) = first_inside(x, image.node, "a:blip", "") else { fail error("This drawing holds no picture to replace.") }
+        let new = e.store_picture(tree, path)?
+        ratio = new.height / new.width
+        put_picture(mut e.docx.package.trees[tree], blip, new.relation)
+    }
+    if o.path is .Some(_) || o.width is .Some(_) || o.height is .Some(_) {
+        let width = o.width ?? if o.height is .Some(h) { h / ratio } else { old_width }
+        let height = o.height ?? if o.width is .Some(w) { w * ratio } else { old_width * ratio }
+        if !(width >= 1.0 && width <= 1584.0 && height >= 1.0 && height <= 1584.0) { fail error("A picture's width and height must be 1 to 1584 points.") }
+        put_size(mut e.docx.package.trees[tree], extent, emu_of(width), emu_of(height))
+        if inner is .Some(node) { put_size(mut e.docx.package.trees[tree], node, emu_of(width), emu_of(height)) }
+    }
+    if o.alt is .Some(alt) {
+        let .Some(props) = e.xml(tree).child(holder, "wp:docPr") else { fail error("This picture has no description to set.") }
+        e.docx.package.trees[tree].set_attr(props, "descr", alt)
+    }
+}
+
+/// Points as the unit of drawings.
+fn emu_of(points: f64) -> i64 { (points * 12_700.0).round().to_i64() }
+
+priv fn side_of(x: office_files.Xml, extent: office_files.NodeId, name: str) -> f64 { doc_files.emu(x.attr(extent, name) ?? "") ?? 0.0 }
+
+/// The first element inside with a name, and with an attribute when one is given.
+priv fn first_inside(x: office_files.Xml, top: office_files.NodeId, tag: str, attr: str) -> Option<office_files.NodeId> {
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        if x.is(node, tag) && (attr.is_empty() || x.has_attr(node, attr)) { return .Some(node) }
+        at = x.next_inside(top, node)
+    }
+    .None
+}
+
+priv fn put_picture(mut x: office_files.Xml, blip: office_files.NodeId, relation: str) {
+    x.set_attr(blip, "r:embed", relation)
+    // An SVG version or crop belongs to the old picture.
+    x.remove_all(blip, ["a:extLst"])
+    if x.parent(blip) is .Some(fill) { x.remove_all(fill, ["a:srcRect"]) }
+}
+
+priv fn put_size(mut x: office_files.Xml, node: office_files.NodeId, width: i64, height: i64) {
+    x.set_attr(node, "cx", "$width")
+    x.set_attr(node, "cy", "$height")
+}

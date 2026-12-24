@@ -1,0 +1,287 @@
+/// Markdown as blocks.
+namespace doc_edit
+
+/// Lists inside lists past this depth stay at this depth.
+priv const MAX_LEVEL: u64 = 8
+
+/// The bytes that the addresses in all runs can have. Each run has its own, so much text in one long link would need more than there is. Past this, only the text stays.
+priv const MAX_LINKS: u64 = 1 << 26
+
+/// How text looks that is being read.
+@derive(Copy, Eq)
+priv struct Marks {
+    is_bold: bool = false
+    is_italic: bool = false
+    is_struck: bool = false
+    is_code: bool = false
+    link: Option<markdown.Span> = .None
+    /// Whether `link` is an email address without `mailto:`.
+    is_email: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct OpenList { is_ordered: bool, start: Option<i64> }
+
+/// Where text goes.
+@derive(Copy, Eq)
+priv enum Aim { Runs, Code, PictureText }
+
+priv struct BlockReader {
+    out: Vec<BlockSpec> = []
+    runs: Vec<Run> = []
+    /// How the last of `runs` looks.
+    last: Marks = Marks {}
+    /// The looks of the text being read, innermost last.
+    looks: Vec<Marks> = []
+    lists: Vec<OpenList> = []
+    items: Vec<ListItem> = []
+    quotes: u64 = 0
+    aim: Aim = .Runs
+    /// The code, or the text for a picture.
+    aside: str = ""
+    picture: str = ""
+    in_table: bool = false
+    rows: Vec<Vec<CellSpec>> = []
+    columns: markdown.Columns = markdown.Columns {}
+    level: u64 = 1
+    link_bytes: u64 = 0
+}
+
+/// Reads CommonMark with tables, strikethrough, and task lists.
+pub fn markdown_blocks(text: str) -> Vec<BlockSpec> {
+    let d = markdown.read(text)
+    let r = BlockReader {}
+    for event in d.events { r.event(d, event) }
+    r.end_text()
+    r.flush_list()
+    move r.out
+}
+
+priv fn BlockReader.look(r: BlockReader) -> Marks { if r.looks.is_empty() { Marks {} } else { r.looks[r.looks.len() - 1] } }
+
+priv fn BlockReader.text(mut r: BlockReader, d: markdown.Document, text: str) {
+    if r.aim != .Runs {
+        r.aside.push(text)
+        return
+    }
+    let look = r.look()
+    if !r.runs.is_empty() && same_look(d, r.last, look) {
+        let i = r.runs.len() - 1
+        r.runs[i].text.push(text)
+        return
+    }
+    r.last = look
+    let format = TextFormat {}
+    if look.is_bold { format.bold = .Some(true) }
+    if look.is_italic { format.italic = .Some(true) }
+    if look.is_struck { format.strike = .Some(true) }
+    if look.is_code { format.code = .Some(true) }
+    if look.link is .Some(link) {
+        r.link_bytes += link.to - link.from
+        if r.link_bytes <= MAX_LINKS { format.link = .Some(if look.is_email { "mailto:${d.text_of(link)}" } else { "${d.text_of(link)}" }) }
+    }
+    r.runs.push(Run { text: "$text", format })
+}
+
+priv fn same_look(d: markdown.Document, a: Marks, b: Marks) -> bool {
+    if a == b { return true }
+    let .Some(first) = a.link else { return false }
+    let .Some(second) = b.link else { return false }
+    let other = b
+    other.link = a.link
+    other == a && d.text_of(first) == d.text_of(second)
+}
+
+/// Ends the text so far as a paragraph of its kind.
+priv fn BlockReader.end_text(mut r: BlockReader) {
+    let runs = r.take_runs()
+    if !runs.is_empty() {
+        let last = runs.len() - 1
+        runs[last].text = trimmed_end(runs[last].text)
+    }
+    let kept: Vec<Run> = []
+    for run in runs { if !run.text.is_empty() { kept.push(run.clone()) } }
+    if kept.is_empty() { return }
+    if !r.lists.is_empty() { r.items.push(ListItem { runs: kept, level: std.num.min(r.lists.len() - 1, MAX_LEVEL) }) }
+    else if r.quotes > 0 { r.out.push(.Quote(kept)) }
+    else { r.out.push(.Paragraph(ParagraphSpec { runs: kept })) }
+}
+
+priv fn BlockReader.take_runs(mut r: BlockReader) -> Vec<Run> { std.mem.take(mut r.runs) }
+
+/// Ends a list. A list of the other kind inside it becomes a list of its own.
+priv fn BlockReader.flush_list(mut r: BlockReader) {
+    if r.items.is_empty() { return }
+    let items = std.mem.take(mut r.items)
+    let list = OpenList { is_ordered: false, start: .None }
+    if !r.lists.is_empty() {
+        let last = r.lists.len() - 1
+        list = r.lists[last]
+        // What follows goes on counting.
+        r.lists[last].start = .None
+    }
+    r.out.push(.List(ListSpec { ordered: list.is_ordered, items, start: list.start }))
+}
+
+priv fn BlockReader.event(mut r: BlockReader, d: markdown.Document, event: markdown.Event) {
+    match event {
+        .Start(tag) => r.start(d, tag)
+        .End(tag) => r.end(d, tag)
+        .Text(span) => r.text(d, d.text_of(span))
+        .Code(span) => {
+            let look = r.look()
+            look.is_code = true
+            r.looks.push(look)
+            r.text(d, d.text_of(span))
+            r.leave()
+        }
+        .SoftBreak => r.text(d, " ")
+        .HardBreak => r.text(d, "\n")
+        .Rule => r.out.push(.Divider)
+        .TaskListMarker(is_done) => r.text(d, if is_done { "\u{2612} " } else { "\u{2610} " })
+        .InlineHtml(span) => r.html(d, span)
+        .Html(span) => r.html(d, span)
+    }
+}
+
+priv fn BlockReader.leave(mut r: BlockReader) { let _ = r.looks.try_pop() }
+
+/// A line break is all that is taken from HTML.
+priv fn BlockReader.html(mut r: BlockReader, d: markdown.Document, span: markdown.Span) {
+    let at = span.from
+    while at < span.to && is_space_byte(d.text.byte(at)) { at += 1 }
+    if at + 3 > span.to { return }
+    if d.text.byte(at) == '<' && (d.text.byte(at + 1) | 0x20) == 'b' && (d.text.byte(at + 2) | 0x20) == 'r' { r.text(d, "\n") }
+}
+
+priv fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdown.Tag) {
+    let look = r.look()
+    match tag {
+        .Heading(level) => { r.level = level.to_u64() }
+        .BlockQuote => {
+            r.end_text()
+            r.quotes += 1
+        }
+        .IndentedCode => r.start_code()
+        .FencedCode(_) => r.start_code()
+        .List(start) => {
+            r.end_text()
+            if !r.lists.is_empty() { if r.lists[r.lists.len() - 1].is_ordered != start.is_some() { r.flush_list() } }
+            let first: Option<i64> = if start is .Some(n) { .Some(std.num.min(n, 32_767).to_i64()) } else { .None }
+            r.lists.push(OpenList { is_ordered: start.is_some(), start: first })
+        }
+        .Emphasis => {
+            look.is_italic = true
+            r.looks.push(look)
+        }
+        .Strong => {
+            look.is_bold = true
+            r.looks.push(look)
+        }
+        .Strikethrough => {
+            look.is_struck = true
+            r.looks.push(look)
+        }
+        .Link(target) => {
+            // A link to a local file means nothing in another place, so only its text stays.
+            let is_email = target.kind == .Email
+            if is_email || goes_somewhere(d.text_of(target.address)) {
+                look.link = .Some(target.address)
+                look.is_email = is_email
+            }
+            r.looks.push(look)
+        }
+        .Image(target) => {
+            r.picture = "${d.text_of(target.address)}"
+            r.aim = .PictureText
+            r.aside = ""
+        }
+        .Table(columns) => {
+            r.end_text()
+            r.in_table = true
+            r.columns = columns
+            r.rows = []
+        }
+        .TableHead => r.start_row()
+        .TableRow => r.start_row()
+        _ => {}
+    }
+}
+
+priv fn BlockReader.start_code(mut r: BlockReader) {
+    r.end_text()
+    r.flush_list()
+    r.aim = .Code
+    r.aside = ""
+}
+
+priv fn BlockReader.start_row(mut r: BlockReader) { if r.in_table { r.rows.push([]) } }
+
+priv fn goes_somewhere(address: str) -> bool {
+    if address.starts_with("#") { return true }
+    let colon = std.bytes.find_byte(address, 0, address.len(), ':')
+    if colon == address.len() || colon > 6 { return false }
+    is_among(std.text.ascii_lower_str("${address[..colon]}"), ["http", "https", "mailto", "tel"])
+}
+
+priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.TagEnd) {
+    match tag {
+        .Paragraph => r.end_text()
+        .Item => r.end_text()
+        .Heading(_) => {
+            let runs = r.take_runs()
+            if !runs.is_empty() { r.out.push(.Heading(HeadingSpec { runs, level: r.level })) }
+        }
+        .BlockQuote => {
+            r.end_text()
+            r.quotes -= std.num.min(r.quotes, 1)
+        }
+        .CodeBlock => {
+            if r.aim == .Code { r.out.push(.Code(trimmed_end(r.aside))) }
+            r.aim = .Runs
+        }
+        .List(_) => {
+            r.end_text()
+            let n = r.lists.len()
+            if n < 2 { r.flush_list() } else if r.lists[n - 2].is_ordered != r.lists[n - 1].is_ordered { r.flush_list() }
+            let _ = r.lists.try_pop()
+        }
+        .Emphasis => r.leave()
+        .Strong => r.leave()
+        .Strikethrough => r.leave()
+        .Link => r.leave()
+        .Image => {
+            if r.aim != .PictureText { return }
+            r.aim = .Runs
+            r.end_text()
+            let alt: Option<str> = if r.aside.is_empty() { .None } else { .Some(r.aside.clone()) }
+            r.out.push(.Image(ImageSpec { path: r.picture.clone(), alt }))
+        }
+        .TableCell => {
+            let runs = r.take_runs()
+            if !r.rows.is_empty() {
+                let last = r.rows.len() - 1
+                r.rows[last].push(CellSpec { runs })
+            }
+        }
+        .Table => {
+            if !r.in_table { return }
+            r.in_table = false
+            r.out.push(.Table(TableSpec { rows: std.mem.take(mut r.rows), column_align: sides(d.alignments_of(r.columns)) }))
+        }
+        _ => {}
+    }
+}
+
+/// How columns stand, or nothing when the table doesn't say.
+priv fn sides(all: [markdown.Alignment]) -> Vec<Align> {
+    let out: Vec<Align> = []
+    let is_said = false
+    for a in all {
+        if a != .None { is_said = true }
+        out.push(match a { .Right => .Right, .Center => .Center, _ => .Left })
+    }
+    if is_said { out } else { [] }
+}

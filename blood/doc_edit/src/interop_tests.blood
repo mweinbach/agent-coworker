@@ -1,0 +1,362 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/doc_edit.rs`.
+namespace doc_edit
+
+/// The parts of a file by their names.
+@derive(Eq)
+struct FileParts { names: Vec<str>, list: std.BTreeMap<str, Vec<u8>> }
+
+fn parts_in(bytes: [u8]) -> FileParts fails { Error } {
+    let list: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    let p = office_files.Package.open(bytes.to_vec(), .Word) catch { office_files.Error { message } => fail Error { message } }
+    let names = p.names()
+    for name in names { list.insert("$name", p.read(name) catch { office_files.Error { message } => fail Error { message } }) }
+    FileParts { names, list }
+}
+
+fn bytes_in(v: std.json.Value) -> Vec<u8> {
+    if v.as_str() is .Some(text) { return std.bytes.of_str(text) }
+    let out: Vec<u8> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push((item.as_u64() ?? 0).to_u8()) } }
+    out
+}
+
+fn text_at_key(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "" }
+    "${item.as_str() ?? ""}"
+}
+
+fn offset_at(v: std.json.Value, i: u64) -> u64 {
+    let .Some(item) = v.at_view(i) else { return 0 }
+    item.as_u64() ?? 0
+}
+
+/// A file of the parts in a fixture.
+fn file_in(parts: std.json.Value) -> Vec<u8> fails { Error } {
+    let w = office_files.ArchiveWriter.new()
+    if parts is .Object { keys, values } { for i in 0..keys.len() { w.add(keys[i], bytes_in(values[i]), true) } }
+    office_files.ArchiveWriter.finish(move w, b"") catch { office_files.Error { message } => fail Error { message } }
+}
+
+/// The part that Rust made of `old`, see `steps` there.
+fn rebuilt(old: str, steps: std.json.Value) -> str {
+    let out = ""
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { break }
+        if step.as_str() is .Some(text) { out.push(text) } else { out.push(old[offset_at(step, 0)..offset_at(step, 1)]) }
+    }
+    out
+}
+
+/// The text of a part. `office_files` starts a new line after the declaration of XML in the parts that it makes itself, and Rust doesn't.
+fn as_text(bytes: [u8]) -> str { settled_start(as_is(bytes)) }
+
+fn as_is(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+fn settled_start(text: str) -> str {
+    if text.starts_with("<?xml") { text.replace("?>\n", "?>") } else { text.clone() }
+}
+
+fn names_in(text: str) -> u64 { text.split(" w14:paraId=").len() }
+
+fn without_names(text: str) -> str {
+    let out = ""
+    let pieces = text.split(" w14:paraId=\"")
+    for i in 0..pieces.len() { out.push(if i == 0 || pieces[i].len() < 9 { pieces[i] } else { pieces[i][9..] }) }
+    out
+}
+
+fn sorted_tags(text: str) -> str {
+    let tags = text.split("<")
+    tags.sort()
+    std.text.join(tags, "<")
+}
+
+/// The parts of a file once all paragraphs of the body have names, which is what the changes in a fixture start from.
+fn named_parts(all: std.json.Value, file: [u8]) -> FileParts fails { Error, std.NotFound } {
+    let out = parts_in(file)?
+    if all.get("named")? is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let old = if out.list.get_view(keys[i]) is .Some(bytes) { as_is(bytes.view_of()) } else { "" }
+            out.list.insert("${keys[i]}", std.bytes.of_str(rebuilt(old, values[i])))
+        }
+    }
+    out
+}
+
+/// How the parts of a file differ from those that Rust made of `before`, or nothing.
+fn difference_of_parts(before: FileParts, bytes: [u8], wanted: std.json.Value) -> str fails { Error } {
+    let now = parts_in(bytes)?
+    let out = ""
+    for name in now.names {
+        let .Some(made) = now.list.get_view(name) else { continue }
+        let old = before.list.get_view(name)
+        let text = as_text(made.view_of())
+        let .Some(change) = wanted.get_view(name) else {
+            // Once something changed, `doc_files` keeps the names of paragraphs in every part that was read, and Rust in those that changed.
+            let is_same = if old is .Some(was) { was == made || without_names(as_text(was.view_of())) == without_names(text) } else { false }
+            if !is_same { out.push("$name should be as it was: ${office_fixtures.difference(text, if old is .Some(was) { as_text(was.view_of()) } else { "" })}\n") }
+            continue
+        }
+        if change.is_number() {
+            if change.as_u64() != .Some(made.len()) { out.push("$name has ${made.len()} bytes.\n") }
+            continue
+        }
+        let base = if old is .Some(was) { as_is(was.view_of()) } else { "" }
+        let is_types = name == "[Content_Types].xml"
+        // Rust declares a prefix once more on a copied note.
+        let expected = settled_start(rebuilt(base, change)).replace("<w:footnote w:id=\"1\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">", "<w:footnote w:id=\"1\">")
+        // The order of types is that of `office_files`.
+        let differs = if is_types { office_fixtures.difference(sorted_tags(text), sorted_tags(expected)) } else { office_fixtures.difference(text, expected) }
+        // The names that Rust doesn't write in a part that nothing else changed, see above.
+        let only_names = made.len() > expected.len() && names_in(text) > names_in(expected) && without_names(text) == without_names(expected)
+        if !differs.is_empty() && !only_names { out.push("$name: $differs\n") }
+    }
+    if wanted is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !values[i].is_null() && !now.list.contains(keys[i]) { out.push("${keys[i]} is missing.\n") }
+            if values[i].is_null() && now.list.contains(keys[i]) { out.push("${keys[i]} should be gone.\n") }
+        }
+    }
+    out
+}
+
+fn outcomes_text(edited: Edited) -> str {
+    let out = ""
+    for o in edited.outcomes { out.push("${o.summary} ${std.text.join(o.blocks, " ")}\n") }
+    for note in edited.notes { out.push("$note\n") }
+    out
+}
+
+fn wanted_outcomes(v: std.json.Value) -> str {
+    let out = ""
+    if v.get_view("outcomes") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { break }
+            if one.at_view(0) is .Some(s) { out.push(s.as_str() ?? "") }
+            out.push(" ")
+            if one.at_view(1) is .Some(ids) { out.push(items_in(ids, " ")) }
+            out.push("\n")
+        }
+    }
+    if v.get_view("notes") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(note) { out.push("${note.as_str() ?? ""}\n") } } }
+    out
+}
+
+fn items_in(list: std.json.Value, separator: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(separator) }
+        if list.at_view(i) is .Some(item) { out.push(item.as_str() ?? "") }
+    }
+    out
+}
+
+fn pages_in(v: std.json.Value) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if v.get_view("pages") is .Some(pages) { if pages is .Object { keys, values } { for i in 0..keys.len() { out.insert("${keys[i]}", "${values[i].as_str() ?? ""}") } } }
+    out
+}
+
+fn fixture_options(all: std.json.Value, track: Option<bool>) -> EditOptions {
+    let pictures: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    if all.get_view("dot") is .Some(dot) { pictures.insert("dot.png", bytes_in(dot)) }
+    EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", track, pictures }
+}
+
+/// What is different when a case runs one way, or nothing.
+fn difference_of_run(all: std.json.Value, file: [u8], before: FileParts, one: std.json.Value, way: str) -> str {
+    let .Some(shown) = one.get_view(way) else { return "The case is incomplete." }
+    let .Some(list) = one.get_view("ops") else { return "The case is incomplete." }
+    let ops = read_ops(list) catch { Error { message } => { return office_fixtures.difference(message, text_at_key(shown, "error")) } }
+    if way == "accepted" { ops.push(.AcceptChanges(ChangesOp {})) }
+    if way == "rejected" { ops.push(.RejectChanges(ChangesOp {})) }
+    let edited = apply_with(file, ops, fixture_options(all, .Some(way != "plain"))) { _ => pages_in(if one.get_view("plain") is .Some(plain) && shown.is_str() { plain } else { shown }) } catch { Error { message } => { return office_fixtures.difference(message, text_at_key(shown, "error")) } }
+    let wanted_error = text_at_key(shown, "error")
+    if !wanted_error.is_empty() { return "It should fail: $wanted_error" }
+    let is_plain = shown.as_str() == .Some("plain")
+    let .Some(source) = one.get_view(if is_plain { "plain" } else { way }) else { return "The case is incomplete." }
+    let .Some(parts) = source.get_view("parts") else { return "The case is incomplete." }
+    let out = difference_of_parts(before, edited.bytes, parts) catch { Error { message } => message }
+    if way == "plain" || way == "tracked" { out.push(office_fixtures.difference(outcomes_text(edited), wanted_outcomes(shown))) }
+    out
+}
+
+fn differences_of(name: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let all = office_fixtures.json("interop/doc_edit/$name.json")?
+    let file = file_in(all.get("parts")?)?
+    let before = named_parts(all, file)?
+    let cases = all.get("cases")?
+    let out = ""
+    for i in 0..cases.len() {
+        let one = cases.at(i)?
+        for way in ["plain", "tracked", "accepted", "rejected"] {
+            // Rust deletes what is in a merged cell with its first row when that is tracked, and leaves the rest of the cell without a start.
+            if name == "foreign" && i == 19 && (way == "tracked" || way == "accepted") { continue }
+            let differs = difference_of_run(all, file, before, one, way)
+            if !differs.is_empty() { out.push("$name $i $way ${one.get("ops")?.encode()}\n$differs\n") }
+        }
+    }
+    out
+}
+
+test "operations on a document of this package give the same as in Rust" {
+    provide { std.sys.Host } { assert differences_of("rich")? == "" }
+}
+
+test "operations on a document of another program give the same as in Rust" {
+    provide { std.sys.Host } { assert differences_of("foreign")? == "" }
+}
+
+fn result_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(message) { return "$message\n" }
+    let out = ""
+    for i in 0..v.len() {
+        let .Some(one) = v.at_view(i) else { break }
+        if one.at_view(0) is .Some(s) { out.push(s.as_str() ?? "") }
+        out.push(" ")
+        if one.at_view(1) is .Some(ids) { out.push(items_in(ids, " ")) }
+        out.push("\n")
+    }
+    out
+}
+
+fn differing_errors() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let all = office_fixtures.json("interop/doc_edit/errors.json")?
+    let file = file_in(all.get("parts")?)?
+    let cases = all.get("cases")?
+    let out = ""
+    for i in 0..cases.len() {
+        let ops = cases.at(i)?.at(0)?
+        let wanted = result_text(cases.at(i)?.at(1)?)
+        let made = try {
+            let edited = apply(file, read_ops(ops)?, fixture_options(all, .None))?
+            let text = ""
+            for o in edited.outcomes { text.push("${o.summary} ${std.text.join(o.blocks, " ")}\n") }
+            text
+        } catch { Error { message } => "$message\n" }
+        if made != wanted { out.push("${ops.encode()}\nmade:   ${made}wanted: $wanted\n") }
+    }
+    out
+}
+
+fn differing_documents() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let all = office_fixtures.json("interop/doc_edit/new.json")?
+    let before = parts_in(file_in(all.get("parts")?)?)?
+    let cases = all.get("cases")?
+    let out = ""
+    for i in 0..cases.len() {
+        let one = cases.at(i)?
+        let wanted = text_at_key(one, "error")
+        let spec = one.get("spec")?
+        let made = try { create_with(read_new_document(spec)?, fixture_options(all, .None)) { _ => pages_in(one) }? }
+        let differs = match move made {
+            .Err(Error { message }) => office_fixtures.difference(message, wanted)
+            .Ok(edited) => if wanted.is_empty() { "${difference_of_parts(before, edited.bytes, one.get("parts")?)?}${office_fixtures.difference(outcomes_text(edited), wanted_outcomes(one))}" } else { "It should fail: $wanted" }
+        }
+        if !differs.is_empty() { out.push("${one.get("spec")?.encode()}\n$differs\n") }
+    }
+    out
+}
+
+test "operations that fail say the same as in Rust" {
+    provide { std.sys.Host } { assert differing_errors()? == "" }
+}
+
+test "new documents are the same as in Rust" {
+    provide { std.sys.Host } { assert differing_documents()? == "" }
+}
+
+/// The place that a fixture names with an id and an offset.
+fn caret_in(e: Editor, v: std.json.Value) -> Caret fails { Error } { Caret { at: e.find_para(items_first(v))?, offset: offset_at(v, 1) } }
+
+fn items_first(v: std.json.Value) -> str { if v.at_view(0) is .Some(id) { "${id.as_str() ?? ""}" } else { "" } }
+
+/// How a document after a paste differs from that in Rust.
+fn difference_of_paste(move e: Editor, end: Result<Caret, Error>, before: FileParts, wanted: std.json.Value) -> str fails { Error, doc_files.Error } {
+    let failure = text_at_key(wanted, "error")
+    match end {
+        .Err(Error { message }) => office_fixtures.difference(message, failure)
+        .Ok(caret) => {
+            if !failure.is_empty() { return "It should fail: $failure" }
+            let .Some(parts) = wanted.get_view("parts") else { return "The case is incomplete." }
+            let .Some(place) = wanted.get_view("end") else { return "The case is incomplete." }
+            let id = "${e.id_of(caret.at)}"
+            e.finish()?
+            let bytes = e.docx.save()?
+            "${office_fixtures.difference("$id ${caret.offset}", "${items_first(place)} ${offset_at(place, 1)}")}${difference_of_parts(before, bytes, parts)?}"
+        }
+    }
+}
+
+fn fixture_editor(all: std.json.Value, file: [u8], is_tracked: bool) -> Editor fails { Error } { Editor.new(open_file(file)?, fixture_options(all, .Some(is_tracked))) }
+
+fn differing_clips() -> str needs { std.sys.Fs } fails { Error, doc_files.Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let all = office_fixtures.json("interop/doc_edit/clips.json")?
+    let rich_file = office_fixtures.json("interop/doc_edit/rich.json")?
+    let foreign_file = office_fixtures.json("interop/doc_edit/foreign.json")?
+    let rich = file_in(rich_file.get("parts")?)?
+    let foreign = file_in(foreign_file.get("parts")?)?
+    let cases = all.get("cases")?
+    let out = ""
+    for i in 0..cases.len() {
+        let one = cases.at(i)?
+        let from = text_at_key(one, "from")
+        let to = text_at_key(one, "to")
+        let source = fixture_editor(all, if from == "rich" { rich } else { foreign }, false)?
+        let ranges: Vec<CopyRange> = []
+        let list = one.get("ranges")?
+        for k in 0..list.len() {
+            let range = list.at(k)?
+            ranges.push(CopyRange { at: source.find_para(items_first(range))?, part: Stretch { start: offset_at(range, 1), end: offset_at(range, 2) } })
+        }
+        let copied = source.copy_ranges(ranges)?
+        let looks = office_fixtures.difference(office_html.write(copied.rich()), text_at_key(one, "html"))
+        if !looks.is_empty() { out.push("$i ${list.encode()} as HTML\n$looks\n") }
+        let target = if to == "rich" { rich } else { foreign }
+        let before = named_parts(if to == "rich" { rich_file } else { foreign_file }, target)?
+        for way in ["plain", "tracked", "rich"] {
+            let e = fixture_editor(all, target, way == "tracked")?
+            let at = caret_in(e, one.get("at")?)?
+            let end = try { if way == "rich" { e.paste_rich(at.at, at.offset, copied.rich())? } else { e.paste(at.at, at.offset, copied, if from == to { .ThisDocument } else { .OtherDocument })? } }
+            let differs = difference_of_paste(e, end, before, one.get(way)?)?
+            if !differs.is_empty() { out.push("$i $from to $to $way ${list.encode()}\n$differs\n") }
+        }
+    }
+    let texts = all.get("html")?
+    for i in 0..texts.len() {
+        let one = texts.at(i)?
+        let target = if text_at_key(one, "to") == "rich" { rich } else { foreign }
+        let e = fixture_editor(all, target, one.get("track")?.as_bool() ?? false)?
+        let at = caret_in(e, one.get("at")?)?
+        let end = try { e.paste_rich(at.at, at.offset, office_html.read(text_at_key(one, "html")))? }
+        let differs = difference_of_paste(e, end, named_parts(if text_at_key(one, "to") == "rich" { rich_file } else { foreign_file }, target)?, one.get("result")?)?
+        if !differs.is_empty() { out.push("${text_at_key(one, "html")} in ${text_at_key(one, "to")}\n$differs\n") }
+    }
+    out
+}
+
+fn quoted_or_null(text: Option<str>) -> str { if text is .Some(t) { std.json.encode(t) } else { "null" } }
+
+fn differing_lists() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let cases = office_fixtures.json("interop/doc_edit/lists.json")?.get("cases")?
+    let out = ""
+    for i in 0..cases.len() {
+        let one = cases.at(i)?
+        let d = open_file(file_in(one.get("parts")?)?)?
+        let shown: Vec<str> = []
+        for c in comments(d) { shown.push("[${std.json.encode(c.id)},${std.json.encode(c.author)},${std.json.encode(c.date)},${std.json.encode(c.text)},${c.is_resolved},${quoted_or_null(c.parent)},${quoted_or_null(c.block)},${std.json.encode(c.quote)}]") }
+        out.push(office_fixtures.difference("[${std.text.join(shown, ",")}]", one.get("comments")?.encode()))
+        let found: Vec<str> = []
+        for c in changes(d) { found.push("[${std.json.encode(c.id)},${std.json.encode("${c.kind}")},${std.json.encode(c.author)},${std.json.encode(c.date)},${quoted_or_null(c.block)},${std.json.encode(c.text)},${c.is_joined}]") }
+        out.push(office_fixtures.difference("[${std.text.join(found, ",")}]", one.get("changes")?.encode()))
+    }
+    out
+}
+
+test "what was copied is pasted the same as in Rust" {
+    provide { std.sys.Host } { assert differing_clips()? == "" }
+}
+
+test "comments and tracked changes are listed the same as in Rust" {
+    provide { std.sys.Host } { assert differing_lists()? == "" }
+}

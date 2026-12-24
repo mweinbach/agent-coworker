@@ -1,0 +1,166 @@
+/// Copied content as other programs understand it.
+namespace doc_edit
+
+@derive(Copy, Eq, Ord)
+priv struct LevelKey { list: i64, level: u64 }
+
+priv struct RichReader {
+    skipped: u64,
+    /// The last number that was given, by list and level.
+    last: std.BTreeMap<LevelKey, i64>,
+}
+
+pub fn Copied.rich(c: Copied) -> office_html.Rich {
+    let r = RichReader { skipped: 0, last: std.BTreeMap.new() }
+    let out: Vec<office_html.Block> = []
+    let tree = c.docx.main
+    let x: view office_files.Xml = c.docx.package.trees[tree]
+    for node in c.nodes {
+        let at = doc_files.At { tree, node }
+        if x.is(node, "p") { r.paragraph(c, c.docx.one_para(at), mut out) } else if x.is(node, "tbl") { r.table(c, c.docx.one_table(at), mut out) } else {
+            r.blocks(c, c.docx.blocks_in(tree, x.child(node, "sdtContent") ?? node), mut out)
+        }
+    }
+    office_html.Rich { blocks: out, skipped_pictures: r.skipped }
+}
+
+priv fn RichReader.blocks(mut r: RichReader, c: Copied, blocks: Vec<doc_files.Block>, mut out: Vec<office_html.Block>) {
+    for block in blocks {
+        if block.para() is .Some(p) { r.paragraph(c, p, mut out) } else if block.table() is .Some(t) { r.table(c, t, mut out) }
+    }
+}
+
+priv fn is_drawn(b: Option<doc_files.Border>) -> bool { if b is .Some(border) { border.width > 0.0 } else { false } }
+
+priv fn RichReader.paragraph(mut r: RichReader, c: Copied, p: doc_files.Para, mut out: Vec<office_html.Block>) {
+    if p.text.is_empty() && p.label.is_none() && (is_drawn(p.props.bottom) || is_drawn(p.props.top)) {
+        out.push(.Rule)
+        return
+    }
+    let right_to_left = p.props.bidi == .Some(true)
+    let new = office_html.Paragraph {
+        kind: kind_of(c.docx.formats.styles, p.props.style), align: html_align(p.props.justify, right_to_left), right_to_left,
+        page_break: p.props.page_break_before == .Some(true), list: r.mark(c, p),
+    }
+    for piece in p.pieces { r.piece(c, p, piece, mut new.inlines) }
+    out.push(.Paragraph(new))
+}
+
+priv fn html_align(justify: Option<doc_files.Justify>, right_to_left: bool) -> Option<office_html.Align> {
+    let is_end = justify == .Some(.Right) || justify == .Some(.End)
+    if justify == .Some(.Center) { return .Some(.Center) }
+    if justify == .Some(.Both) { return .Some(.Justify) }
+    if is_end != right_to_left { return .Some(.Right) }
+    if is_end { .Some(.Left) } else { .None }
+}
+
+priv fn kind_of(styles: doc_files.Styles, style: Option<str>) -> office_html.Kind {
+    let .Some(id) = style else { return .Body }
+    for place in styles.chain(id) {
+        let name = std.text.lower(styles.list[place].name)
+        if name == "title" { return .Title }
+        if name == "subtitle" { return .Subtitle }
+        if name == "quote" || name == "intense quote" { return .Quote }
+        if name == "code" || name == "html preformatted" { return .Code }
+    }
+    match styles.heading_level(id) {
+        .Some(level) => .Heading(std.num.min(level + 1, 6).to_u8())
+        .None => .Body
+    }
+}
+
+priv fn RichReader.mark(mut r: RichReader, c: Copied, p: doc_files.Para) -> Option<office_html.ListMark> {
+    let .Some(label) = p.label else { return .None }
+    let list = p.props.num_id?
+    if list <= 0 { return .None }
+    let level = std.num.min(p.props.num_level ?? 0, 8)
+    let key = LevelKey { list, level }
+    let number = c.numbers.get_cloned(p.node)
+    let before = r.last.get_cloned(key) ?? 0
+    if number is .Some(n) { r.last.insert(key, n) }
+    for deeper in level + 1..9 { r.last.remove(LevelKey { list, level: deeper }) }
+    let start: Option<i64> = .None
+    if number is .Some(n) { if n - 1 != before { start = number } }
+    .Some(office_html.ListMark { list: list.to_u64(), level: level.to_u8(), ordered: !label.is_bullet, start })
+}
+
+priv fn RichReader.piece(mut r: RichReader, c: Copied, p: doc_files.Para, piece: doc_files.Piece, mut out: Vec<office_html.Inline>) {
+    let link: Option<str> = match p.link_of(piece) { .Some(l) => .Some("$l"), .None => .None }
+    if p.object_of(piece) is .Some(object) {
+        if picture_of(c, object, link) is .Some(picture) { out.push(.Picture(picture)) } else { r.skipped += 1 }
+        return
+    }
+    let text = match piece.kind {
+        .Text | .Tab | .Break => "${p.text_of(piece)}".replace(doc_files.PAGE_BREAK, "\n").replace(doc_files.COLUMN_BREAK, "\n")
+        .Math(_) => "${p.detail_of(piece) ?? ""}"
+        _ => return
+    }
+    let props = p.look_of(piece)
+    if props.caps == .Some(true) { text = std.text.upper(text) }
+    if text.is_empty() { return }
+    let look = html_look(props, link.is_some())
+    if !out.is_empty() {
+        let last = out.len() - 1
+        let goes_on = match out[last] { .Text(span) => span.look == look && span.link == link, _ => false }
+        if goes_on {
+            let taken = out.try_pop()
+            if taken is .Some(.Text(span)) {
+                span.text.push(text)
+                out.push(.Text(span))
+            }
+            return
+        }
+    }
+    out.push(.Text(office_html.Span { text, look, link }))
+}
+
+priv fn ink_color(ink: Option<doc_files.Ink>) -> Option<drawing.Color> { (ink?).color() }
+
+priv fn html_look(props: doc_files.RunProps, is_link: bool) -> office_html.Look {
+    let color = ink_color(props.color)
+    if color == .Some(drawing.BLACK) || is_link { color = .None }
+    let highlight = ink_color(props.highlight)
+    if highlight is .None { highlight = ink_color(props.fill) }
+    let size: Option<f64> = .None
+    if props.size is .Some(s) { size = .Some((s * 2.0).round() / 2.0) }
+    office_html.Look {
+        bold: props.bold == .Some(true), italic: props.italic == .Some(true), underline: props.underline == .Some(true) && !is_link, strike: props.strike == .Some(true),
+        superscript: props.vert_align == .Some(.Super), subscript: props.vert_align == .Some(.Sub), color, highlight, font: props.font.clone(), size,
+    }
+}
+
+/// An object as a picture, when it is only that.
+priv fn picture_of(c: Copied, object: doc_files.Object, link: Option<str>) -> Option<office_html.Picture> {
+    if object.shapes.len() != 1 { return .None }
+    let .Picture(picture) = object.shapes[0].kind else { return .None }
+    let .Some(part) = picture.part else { return .None }
+    let bytes = c.docx.package.read(part) catch { office_files.Error { .. } => return .None }
+    if office_files.image_size(bytes).is_none() { return .None }
+    let is_whole = true
+    for side in [picture.crop.top, picture.crop.left, picture.crop.bottom, picture.crop.right] { if !(side.abs() < 0.001) { is_whole = false } }
+    // The whole picture has other proportions than the part of it on show.
+    .Some(office_html.Picture { bytes, width: .Some(object.width), height: if is_whole { .Some(object.height) } else { .None }, alt: "${object.alt}", link: link.clone() })
+}
+
+priv fn RichReader.table(mut r: RichReader, c: Copied, t: doc_files.Table, mut out: Vec<office_html.Block>) {
+    let new = office_html.Table { widths: t.grid.clone() }
+    let is_top = true
+    for row in t.rows {
+        if row.is_header && is_top { new.header_rows += 1 } else { is_top = false }
+        let cells: Vec<office_html.Cell> = []
+        let column: u64 = 0
+        for cell in row.cells {
+            if cell.column > column { cells.push(office_html.Cell { columns: cell.column - column }) }
+            column = cell.column + std.num.max(cell.span, 1)
+            if cell.rows == 0 { continue }
+            let b = cell.borders
+            if is_drawn(b.top) || is_drawn(b.left) || is_drawn(b.bottom) || is_drawn(b.right) { new.has_borders = true }
+            let blocks: Vec<office_html.Block> = []
+            r.blocks(c, cell.blocks, mut blocks)
+            let align: office_html.VerticalAlign = match cell.align { .Top => .Top, .Center => .Middle, .Bottom => .Bottom }
+            cells.push(office_html.Cell { blocks, columns: std.num.max(cell.span, 1), rows: cell.rows, fill: cell.fill, vertical_align: .Some(align) })
+        }
+        new.rows.push(cells)
+    }
+    out.push(.Table(new))
+}

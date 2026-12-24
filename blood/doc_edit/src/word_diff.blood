@@ -1,0 +1,367 @@
+/// Finds the words that stay the same when the text of a paragraph changes, as a patience diff does it.
+namespace doc_edit
+
+/// Steps that the search may take for one text. More than this only happens for long texts with little in common, and then
+/// what is left counts as replaced.
+priv const MAX_DIFF_STEPS: u64 = 5_000_000
+
+@derive(Copy, Eq, Show)
+enum StepKind { Same, Removed, Added }
+
+/// A step from the old words to the new ones.
+@derive(Copy)
+struct DiffStep { kind: StepKind, old: u64, new: u64, len: u64 }
+
+/// Part of both texts.
+@derive(Copy)
+struct Area { old_from: u64, old_to: u64, new_from: u64, new_to: u64 }
+
+/// Finds the shortest way from one text to another, by the algorithm of Eugene W. Myers.
+struct Differ {
+    old: Vec<u32>,
+    new: Vec<u32>,
+    /// How far the search came on each diagonal, from the start and from the end. The middle is diagonal 0.
+    ahead: Vec<i64>,
+    back: Vec<i64>,
+    middle: i64,
+    steps: Vec<DiffStep>,
+    /// Steps that the search may still take.
+    work: u64,
+}
+
+fn same_start(old: [u32], new: [u32], box: Area) -> u64 {
+    let most = std.num.min(box.old_to - box.old_from, box.new_to - box.new_from)
+    let count: u64 = 0
+    while count < most && old[box.old_from + count] == new[box.new_from + count] { count += 1 }
+    count
+}
+
+fn same_end(old: [u32], new: [u32], box: Area) -> u64 {
+    let most = std.num.min(box.old_to - box.old_from, box.new_to - box.new_from)
+    let count: u64 = 0
+    while count < most && old[box.old_to - 1 - count] == new[box.new_to - 1 - count] { count += 1 }
+    count
+}
+
+priv fn Differ.new(old: Vec<u32>, new: Vec<u32>) -> Differ {
+    let most = (old.len() + new.len() + 1) / 2 + 1
+    Differ { old: old.clone(), new: new.clone(), ahead: Vec.filled(2 * most, 0), back: Vec.filled(2 * most, 0), middle: most.to_i64(), steps: [], work: MAX_DIFF_STEPS }
+}
+
+fn Differ.pay(mut d: Differ, cost: u64) { d.work = if d.work > cost { d.work - cost } else { 0 } }
+
+fn Differ.push(mut d: Differ, kind: StepKind, old: u64, new: u64, len: u64) {
+    if len > 0 { d.steps.push(DiffStep { kind, old, new, len }) }
+}
+
+fn Differ.search(mut d: Differ, whole: Area) {
+    let box = whole
+    let start = same_start(d.old, d.new, box)
+    d.push(.Same, box.old_from, box.new_from, start)
+    box.old_from += start
+    box.new_from += start
+    let end = same_end(d.old, d.new, box)
+    box.old_to -= end
+    box.new_to -= end
+    d.pay(start + end)
+    let is_replaced = true
+    if box.old_from < box.old_to && box.new_from < box.new_to {
+        if d.find_middle(box) is .Some((old, new)) {
+            is_replaced = false
+            d.search(Area { old_from: box.old_from, old_to: old, new_from: box.new_from, new_to: new })
+            d.search(Area { old_from: old, old_to: box.old_to, new_from: new, new_to: box.new_to })
+        }
+    }
+    if is_replaced {
+        d.push(.Removed, box.old_from, box.new_from, box.old_to - box.old_from)
+        d.push(.Added, box.old_from, box.new_from, box.new_to - box.new_from)
+    }
+    d.push(.Same, box.old_to, box.new_to, end)
+}
+
+/// A place on the best way, found from both ends at once. None if that takes too long.
+fn Differ.find_middle(mut d: Differ, box: Area) -> Option<(u64, u64)> {
+    let n = (box.old_to - box.old_from).to_i64()
+    let m = (box.new_to - box.new_from).to_i64()
+    let delta = n - m
+    let is_odd = delta % 2 != 0
+    let zero = d.middle
+    d.ahead[(zero + 1).to_u64()] = 0
+    d.back[(zero + 1).to_u64()] = 0
+    let most = (n + m + 1) / 2 + 1
+    let round: i64 = 0
+    while round < most {
+        if d.work == 0 { return .None }
+        d.pay(2 * round.to_u64() + 2)
+        let k = round
+        while k >= -round {
+            let at = (zero + k).to_u64()
+            let x = if k == -round || (k != round && d.ahead[at - 1] < d.ahead[at + 1]) { d.ahead[at + 1] } else { d.ahead[at - 1] + 1 }
+            let (x0, y0) = (x, x - k)
+            if x0 < n && y0 >= 0 && y0 < m {
+                let same = same_start(d.old, d.new, Area {
+                    old_from: box.old_from + x0.to_u64(), old_to: box.old_to, new_from: box.new_from + y0.to_u64(), new_to: box.new_to,
+                })
+                d.pay(same)
+                x += same.to_i64()
+            }
+            d.ahead[at] = x
+            if is_odd && (k - delta).abs() <= round - 1 && x + d.back[(zero - (k - delta)).to_u64()] >= n {
+                return box.place(x0, y0)
+            }
+            k -= 2
+        }
+        k = round
+        while k >= -round {
+            let at = (zero + k).to_u64()
+            let x = if k == -round || (k != round && d.back[at - 1] < d.back[at + 1]) { d.back[at + 1] } else { d.back[at - 1] + 1 }
+            let y = x - k
+            if x < n && y >= 0 && y < m {
+                let same = same_end(d.old, d.new, Area {
+                    old_from: box.old_from, old_to: box.old_to - x.to_u64(), new_from: box.new_from, new_to: box.new_to - y.to_u64(),
+                })
+                d.pay(same)
+                x += same.to_i64()
+                y += same.to_i64()
+            }
+            d.back[at] = x
+            if !is_odd && (k - delta).abs() <= round && x + d.ahead[(zero - (k - delta)).to_u64()] >= n {
+                return box.place(n - x, m - y)
+            }
+            k -= 2
+        }
+        round += 1
+    }
+    .None
+}
+
+/// A place in the box as one in the whole texts, if it lies in it.
+fn Area.place(box: Area, x: i64, y: i64) -> Option<(u64, u64)> {
+    if x < 0 || y < 0 { return .None }
+    let (old, new) = (box.old_from + x.to_u64(), box.new_from + y.to_u64())
+    if old > box.old_to || new > box.new_to { .None } else { .Some((old, new)) }
+}
+
+fn Differ.kind_at(d: Differ, at: u64) -> Option<StepKind> { if at < d.steps.len() { .Some(d.steps[at].kind) } else { .None } }
+
+/// Moves added text up and down through equal text, where that joins it with another change. `ab` in `abab` can be the first
+/// or the last one, and one change is better than two.
+fn Differ.join_added(mut d: Differ) {
+    for kind in [StepKind.Removed, .Added] {
+        let at: u64 = 0
+        while at < d.steps.len() && d.work > 0 {
+            if d.steps[at].kind == kind {
+                at = d.move_up(at)
+                at = d.move_down(at)
+            }
+            at += 1
+        }
+    }
+}
+
+fn Differ.remove(mut d: Differ, at: u64) {
+    d.pay((d.steps.len() - at) / 16 + 1)
+    let _ = d.steps.remove(at) catch { NotFound => return }
+}
+
+fn Differ.insert(mut d: Differ, at: u64, step: DiffStep) {
+    d.pay((d.steps.len() - at) / 16 + 1)
+    d.steps.insert(at, step) catch { NotFound => return }
+}
+
+fn Differ.swap(mut d: Differ, at: u64) {
+    let first = d.steps[at]
+    d.steps[at] = d.steps[at + 1]
+    d.steps[at + 1] = first
+}
+
+/// Moves a change up and gives its new place.
+fn Differ.move_up(mut d: Differ, start: u64) -> u64 {
+    let at = start
+    while at > 0 && d.work > 0 {
+        d.pay(1)
+        let (own, before) = (d.steps[at], d.steps[at - 1])
+        if before.kind != .Same {
+            if before.kind == own.kind {
+                d.steps[at - 1].len += own.len
+                d.remove(at)
+            } else {
+                d.swap(at - 1)
+            }
+            at -= 1
+            continue
+        }
+        if own.kind == .Removed { return at }
+        let same = same_end(d.old, d.new, Area {
+            old_from: before.old, old_to: before.old + before.len, new_from: own.new, new_to: own.new + own.len,
+        })
+        if same == 0 { return at }
+        d.pay(same)
+        if d.kind_at(at + 1) == .Some(.Same) {
+            d.steps[at + 1].old -= same
+            d.steps[at + 1].new -= same
+            d.steps[at + 1].len += same
+        } else {
+            d.insert(at + 1, DiffStep { kind: .Same, old: before.old + before.len - same, new: own.new + own.len - same, len: same })
+        }
+        d.steps[at].old -= same
+        d.steps[at].new -= same
+        d.steps[at - 1].len -= same
+        if d.steps[at - 1].len == 0 {
+            d.remove(at - 1)
+            at -= 1
+        }
+    }
+    at
+}
+
+fn Differ.move_down(mut d: Differ, start: u64) -> u64 {
+    let at = start
+    while at + 1 < d.steps.len() && d.work > 0 {
+        d.pay(1)
+        let (own, next) = (d.steps[at], d.steps[at + 1])
+        if next.kind != .Same {
+            if next.kind == own.kind {
+                d.steps[at].len += next.len
+                d.remove(at + 1)
+            } else {
+                d.swap(at)
+                at += 1
+            }
+            continue
+        }
+        if own.kind == .Removed { return at }
+        let same = same_start(d.old, d.new, Area {
+            old_from: next.old, old_to: next.old + next.len, new_from: own.new, new_to: own.new + own.len,
+        })
+        if same == 0 { return at }
+        d.pay(same)
+        if at > 0 && d.steps[at - 1].kind == .Same {
+            d.steps[at - 1].len += same
+        } else {
+            d.insert(at, DiffStep { kind: .Same, old: next.old, new: own.new, len: same })
+            at += 1
+        }
+        d.steps[at].old += same
+        d.steps[at].new += same
+        d.steps[at + 1].old += same
+        d.steps[at + 1].new += same
+        d.steps[at + 1].len -= same
+        if d.steps[at + 1].len == 0 { d.remove(at + 1) }
+    }
+    at
+}
+
+/// Text cut into words, spaces and other characters.
+struct Words {
+    /// Where each word starts, and the end of the text.
+    starts: Vec<u64>,
+    /// The number of each word. Words with the same number are the same.
+    ids: Vec<u32>,
+    /// How many of them aren't spaces.
+    is_space: Vec<bool>,
+}
+
+priv fn words_of(text: str, mut numbers: std.BTreeMap<str, u32>) -> Words {
+    let out = Words { starts: [], ids: [], is_space: [] }
+    let last: u8 = 9
+    let start: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let class: u8 = if is_kept(c) { 3 } else if c == 39 || c == 0x2019 || std.text.is_alphanumeric(std.text.Char(c)) { 0 } else if std.text.is_whitespace(c) { 1 } else { 2 }
+        if at > 0 && (class != last || class >= 2) {
+            add_word(mut out, mut numbers, text[start..at].clone(), start)
+            start = at
+        }
+        last = class
+        at += std.text.scalar_len(text.byte(at))
+    }
+    if start < text.len() { add_word(mut out, mut numbers, text[start..].clone(), start) }
+    out.starts.push(text.len())
+    out
+}
+
+priv fn add_word(mut out: Words, mut numbers: std.BTreeMap<str, u32>, word: str, start: u64) {
+    let next = numbers.len().to_u32()
+    let id = numbers.get_cloned(word) ?? next
+    if id == next { numbers.insert(word.clone(), id) }
+    out.starts.push(start)
+    out.ids.push(id)
+    out.is_space.push(word.trim().is_empty())
+}
+
+/// The places of the words that are there once.
+priv fn single_words(ids: Vec<u32>, count: u64) -> Vec<u64> {
+    let times: Vec<u32> = Vec.filled(count, 0)
+    for id in ids { times[id.to_u64()] += 1 }
+    let out: Vec<u64> = []
+    for i in 0..ids.len() { if times[ids[i].to_u64()] == 1 { out.push(i) } }
+    out
+}
+
+/// Looks for words that are there once in both first, and then between them.
+priv fn compare_words(old: Vec<u32>, new: Vec<u32>, count: u64) -> Vec<DiffStep> {
+    let old_single = single_words(old, count)
+    let new_single = single_words(new, count)
+    let a: Vec<u32> = []
+    for i in old_single { a.push(old[i]) }
+    let b: Vec<u32> = []
+    for i in new_single { b.push(new[i]) }
+    let anchors = Differ.new(a, b)
+    anchors.search(Area { old_from: 0, old_to: a.len(), new_from: 0, new_to: b.len() })
+    let d = Differ.new(old, new)
+    let x: u64 = 0
+    let y: u64 = 0
+    for step in anchors.steps {
+        if step.kind != .Same { continue }
+        for i in 0..step.len {
+            let to_x = old_single[step.old + i]
+            let to_y = new_single[step.new + i]
+            let same: u64 = 0
+            while x + same < to_x && y + same < to_y && old[x + same] == new[y + same] { same += 1 }
+            d.push(.Same, x, y, same)
+            d.search(Area { old_from: x + same, old_to: to_x, new_from: y + same, new_to: to_y })
+            x = to_x
+            y = to_y
+        }
+    }
+    d.search(Area { old_from: x, old_to: old.len(), new_from: y, new_to: new.len() })
+    d.join_added()
+    d.steps
+}
+
+/// What to change in a text to get another one. The words that stay the same aren't touched, unless there are only a few.
+fn word_edits(old: str, new: str) -> Vec<TextEdit> {
+    if old == new { return [] }
+    let whole = TextEdit { part: Stretch { start: 0, end: old.len() }, text: new.clone() }
+    let numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let a = words_of(old, mut numbers)
+    let b = words_of(new, mut numbers)
+    let steps = compare_words(a.ids, b.ids, numbers.len())
+    let before: u64 = 0
+    for is_space in a.is_space { if !is_space { before += 1 } }
+    let same: u64 = 0
+    for step in steps { if step.kind == .Same { for i in step.old..step.old + step.len { if !a.is_space[i] { same += 1 } } } }
+    // Mostly new text. One clean replacement reads better than scattered ones.
+    if same * 4 < before { return [whole] }
+    let out: Vec<TextEdit> = []
+    let x: u64 = 0
+    let y: u64 = 0
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps[i].kind == .Same {
+            x += steps[i].len
+            y += steps[i].len
+            i += 1
+            continue
+        }
+        let from_x = x
+        let from_y = y
+        while i < steps.len() && steps[i].kind != .Same {
+            if steps[i].kind == .Removed { x += steps[i].len } else { y += steps[i].len }
+            i += 1
+        }
+        out.push(TextEdit { part: Stretch { start: a.starts[from_x], end: a.starts[x] }, text: new[b.starts[from_y]..b.starts[y]].clone() })
+    }
+    out
+}

@@ -1,0 +1,289 @@
+/// Writes formatting into the elements that hold properties.
+namespace doc_edit
+
+// The names of the children of each of them, in the order of the schema.
+const RUN_ORDER: [str; 44] = [
+    "ins", "del", "moveFrom", "moveTo", "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow",
+    "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern", "position", "sz", "szCs", "highlight", "u",
+    "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath", "rPrChange",
+]
+
+const PARA_ORDER: [str; 36] = [
+    "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr", "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+    "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct", "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+    "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+    "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+]
+
+const TABLE_ORDER: [str; 18] = [
+    "tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd",
+    "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook", "tblCaption", "tblDescription", "tblPrChange",
+]
+
+const CELL_ORDER: [str; 17] = [
+    "cnfStyle", "tcW", "gridSpan", "hMerge", "vMerge", "tcBorders", "shd", "noWrap", "tcMar", "textDirection", "tcFitText", "vAlign", "hideMark",
+    "cellIns", "cellDel", "cellMerge", "tcPrChange",
+]
+
+const SECTION_ORDER: [str; 21] = [
+    "headerReference", "footerReference", "footnotePr", "endnotePr", "type", "pgSz", "pgMar", "paperSrc", "pgBorders", "lnNumType", "pgNumType",
+    "cols", "formProt", "vAlign", "noEndnote", "titlePg", "textDirection", "bidi", "rtlGutter", "docGrid", "sectPrChange",
+]
+
+const STYLE_ORDER: [str; 22] = [
+    "name", "aliases", "basedOn", "next", "link", "autoRedefine", "hidden", "uiPriority", "semiHidden", "unhideWhenUsed", "qFormat", "locked",
+    "personal", "personalCompose", "personalReply", "rsid", "pPr", "rPr", "tblPr", "trPr", "tcPr", "tblStylePr",
+]
+
+const SETTINGS_ORDER: [str; 81] = [
+    "writeProtection", "view", "zoom", "removePersonalInformation", "removeDateAndTime", "doNotDisplayPageBoundaries", "displayBackgroundShape",
+    "printPostScriptOverText", "printFractionalCharacterWidth", "printFormsData", "embedTrueTypeFonts", "embedSystemFonts", "saveSubsetFonts",
+    "saveFormsData", "mirrorMargins", "alignBordersAndEdges", "bordersDoNotSurroundHeader", "bordersDoNotSurroundFooter", "gutterAtTop",
+    "hideSpellingErrors", "hideGrammaticalErrors", "activeWritingStyle", "proofState", "formsDesign", "attachedTemplate", "linkStyles",
+    "stylePaneFormatFilter", "stylePaneSortMethod", "documentType", "mailMerge", "revisionView", "trackRevisions", "doNotTrackMoves",
+    "doNotTrackFormatting", "documentProtection", "autoFormatOverride", "styleLockTheme", "styleLockQFSet", "defaultTabStop", "autoHyphenation",
+    "consecutiveHyphenLimit", "hyphenationZone", "doNotHyphenateCaps", "showEnvelope", "summaryLength", "clickAndTypeStyle", "defaultTableStyle",
+    "evenAndOddHeaders", "bookFoldRevPrinting", "bookFoldPrinting", "bookFoldPrintingSheets", "drawingGridHorizontalSpacing",
+    "drawingGridVerticalSpacing", "displayHorizontalDrawingGridEvery", "displayVerticalDrawingGridEvery", "doNotUseMarginsForDrawingGridOrigin",
+    "drawingGridHorizontalOrigin", "drawingGridVerticalOrigin", "doNotShadeFormData", "noPunctuationKerning", "characterSpacingControl",
+    "printTwoOnOne", "strictFirstAndLastChars", "noLineBreaksAfter", "noLineBreaksBefore", "savePreviewPicture", "doNotValidateAgainstSchema",
+    "saveInvalidXml", "ignoreMixedContent", "alwaysShowPlaceholderText", "doNotDemarcateInvalidXml", "saveXmlDataOnly", "useXSLTWhenSaving",
+    "saveThroughXslt", "showXMLTags", "alwaysMergeEmptyNamespace", "updateFields", "hdrShapeDefaults", "footnotePr", "endnotePr", "compat",
+]
+
+/// The child with this name, put in its place when it is missing. Like other properties it comes before what isn't in the order.
+fn ensure_prop(mut x: office_files.Xml, props: office_files.NodeId, name: str, order: [str]) -> office_files.NodeId {
+    if x.child(props, x.tag_for(name)) is .Some(child) { return child }
+    let child = x.element_like(props, name)
+    x.put(props, child, order)
+    child
+}
+
+/// Sets one property from an element as text, with the prefix `w:`.
+fn put_item(mut x: office_files.Xml, props: office_files.NodeId, item: str, order: [str]) fails { Error } {
+    let node = fragment(mut x, item)?
+    x.put(props, node, order)
+}
+
+fn fragment(mut x: office_files.Xml, text: str) -> office_files.NodeId fails { Error } {
+    x.fragment(text) catch { office_files.Error { message } => fail Error { message } }
+}
+
+fn copy_tree(mut x: office_files.Xml, id: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    x.clone_subtree(id) catch { office_files.Error { message } => fail Error { message } }
+}
+
+fn copy_from(mut x: office_files.Xml, other: office_files.Xml, id: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    x.import(other, id) catch { office_files.Error { message } => fail Error { message } }
+}
+
+/// The six digits of a color.
+fn hex_of(raw: str) -> str fails { Error } {
+    let digits = raw.trim()
+    while digits.starts_with("#") { digits = digits[1..].clone() }
+    let good = digits.len() == 6
+    for i in 0..digits.len() { good = good && is_hex_digit(digits.byte(i)) }
+    if !good { fail error("\"$raw\" is not a color. Use six hex digits such as 1F4E79, or none.") }
+    std.text.ascii_upper_str(digits)
+}
+
+fn is_hex_digit(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' }
+
+fn is_none_word(raw: str) -> bool { is_among(std.text.ascii_lower_str(raw.trim()), ["none", "auto", ""]) }
+
+/// Points as twentieths of a point.
+fn twentieths(points: f64) -> i64 fails { Error } {
+    if !std.f64.is_finite(points) || points > 1584.0 || points < -1584.0 { fail error("${short_number(points)} points is out of range (at most 1584).") }
+    (points * 20.0).round().to_i64()
+}
+
+/// A number without a fraction that it doesn't need.
+fn short_number(n: f64) -> str {
+    let shown = "$n"
+    if shown.ends_with(".0") { shown[..shown.len() - 2].clone() } else { shown }
+}
+
+priv fn put_toggle(mut x: office_files.Xml, props: office_files.NodeId, tags: [str], value: Option<bool>) fails { Error } {
+    let .Some(on) = value else { return }
+    // An explicit "off" also turns off what a style turns on.
+    for tag in tags { put_item(mut x, props, if on { "<w:$tag/>" } else { "<w:$tag w:val=\"0\"/>" }, RUN_ORDER)? }
+}
+
+/// Applies formatting to the properties of a run. Links and named styles are the caller's part.
+fn format_run_props(mut x: office_files.Xml, props: office_files.NodeId, f: TextFormat) fails { Error } {
+    if f.clear {
+        for child in x.elements(props) {
+            if !is_among(x.tag(child), ["ins", "del", "moveFrom", "moveTo", "rPrChange", "lang"]) { x.detach(child) }
+        }
+    }
+    put_toggle(mut x, props, ["b", "bCs"], f.bold)?
+    put_toggle(mut x, props, ["i", "iCs"], f.italic)?
+    put_toggle(mut x, props, ["strike"], f.strike)?
+    put_toggle(mut x, props, ["smallCaps"], f.small_caps)?
+    put_toggle(mut x, props, ["caps"], f.all_caps)?
+    if f.underline is .Some(on) { put_item(mut x, props, "<w:u w:val=\"${if on { "single" } else { "none" }}\"/>", RUN_ORDER)? }
+    let up = f.superscript ?? false
+    let down = f.subscript ?? false
+    if up && down { fail error("Text cannot be superscript and subscript.") }
+    if f.superscript is .Some(_) || f.subscript is .Some(_) {
+        put_item(mut x, props, "<w:vertAlign w:val=\"${if up { "superscript" } else if down { "subscript" } else { "baseline" }}\"/>", RUN_ORDER)?
+    }
+    if f.color is .Some(color) {
+        let value = if is_none_word(color) { "auto" } else { hex_of(color)? }
+        put_item(mut x, props, "<w:color w:val=\"$value\"/>", RUN_ORDER)?
+    }
+    if f.highlight is .Some(name) { put_highlight(mut x, props, name)? }
+    if f.font is .Some(font) { set_font(mut x, props, font)? }
+    if f.code == .Some(true) {
+        set_font(mut x, props, "Consolas")?
+        put_item(mut x, props, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F2F2\"/>", RUN_ORDER)?
+    }
+    if f.size is .Some(size) {
+        if !(size >= 1.0 && size <= 1638.0) { fail error("${short_number(size)} is not a font size. Use 1 to 1638 points.") }
+        let half = (size * 2.0).round().to_i64()
+        put_item(mut x, props, "<w:sz w:val=\"$half\"/>", RUN_ORDER)?
+        put_item(mut x, props, "<w:szCs w:val=\"$half\"/>", RUN_ORDER)?
+    }
+}
+
+priv fn put_highlight(mut x: office_files.Xml, props: office_files.NodeId, name: str) fails { Error } {
+    if is_none_word(name) {
+        put_item(mut x, props, "<w:highlight w:val=\"none\"/>", RUN_ORDER)?
+        // Other programs color the background of text by shading it, and so does code.
+        if x.child(props, "shd") is .Some(shade) { if !x.attr_is(shade, "fill", "F2F2F2") { x.detach(shade) } }
+        return
+    }
+    let names: Vec<str> = []
+    let wanted = std.text.ascii_lower_str(name)
+    for h in doc_files.HIGHLIGHTS {
+        if std.text.ascii_lower_str(h.name) == wanted {
+            put_item(mut x, props, "<w:highlight w:val=\"${h.name}\"/>", RUN_ORDER)?
+            return
+        }
+        names.push(h.name.clone())
+    }
+    fail error("\"$name\" is not a highlight color. Use one of: ${joined(names)}.")
+}
+
+priv fn set_font(mut x: office_files.Xml, props: office_files.NodeId, font: str) fails { Error } {
+    let name = office_files.escape_attribute(font.trim(), .Word)
+    if name.is_empty() { fail error("A font needs a name.") }
+    put_item(mut x, props, "<w:rFonts w:ascii=\"$name\" w:hAnsi=\"$name\" w:eastAsia=\"$name\" w:cs=\"$name\"/>", RUN_ORDER)?
+}
+
+/// The attributes of a border.
+priv fn border_attrs(spec: BorderSpec, space: u64) -> str fails { Error } {
+    let style = if spec.style is .Some(s) { s.clone() } else { "single" }
+    if is_none_word(style) { return "w:val=\"nil\"" }
+    if !is_among(style, ["single", "double", "dashed", "dotted", "thick"]) {
+        fail error("\"$style\" is not a border style. Use single, double, dashed, dotted, thick, or none.")
+    }
+    let color = "auto"
+    if spec.color is .Some(c) { if !is_none_word(c) { color = hex_of(c)? } }
+    let eighths = std.f64.clamp(((spec.width ?? 0.5) * 8.0).round(), 2.0, 96.0).to_i64()
+    "w:val=\"$style\" w:sz=\"$eighths\" w:space=\"$space\" w:color=\"$color\""
+}
+
+/// Sets sides in the element that holds borders, such as `tcBorders`, and creates it. `allowed` is also the order of the sides.
+fn put_borders(mut x: office_files.Xml, props: office_files.NodeId, container: str, spec: BorderSpec, allowed: [str], order: [str]) fails { Error } {
+    let attrs = border_attrs(spec, if container == "pBdr" { 4 } else { 0 })?
+    let node = ensure_prop(mut x, props, container, order)
+    let sides: Vec<str> = []
+    for asked in spec.sides {
+        let side = if asked == "inside_h" { "insideH" } else if asked == "inside_v" { "insideV" } else { asked.clone() }
+        if !is_among(side, allowed) { fail error("\"$side\" is not a side here. Use: ${joined(allowed)}.") }
+        if !sides.contains(side) { sides.push(side) }
+    }
+    if sides.is_empty() { for side in allowed { sides.push(side.clone()) } }
+    for side in sides {
+        // Newer files can name these start and end.
+        if side == "left" { x.remove_all(node, ["start"]) }
+        if side == "right" { x.remove_all(node, ["end"]) }
+        put_item(mut x, node, "<w:$side $attrs/>", allowed)?
+    }
+}
+
+/// Words with commas between them.
+fn joined(words: [str]) -> str {
+    let out = ""
+    for word in words {
+        if !out.is_empty() { out.push(", ") }
+        out.push(word)
+    }
+    out
+}
+
+fn shade_props(mut x: office_files.Xml, props: office_files.NodeId, fill: str, order: [str]) fails { Error } {
+    let value = if is_none_word(fill) { "auto" } else { hex_of(fill)? }
+    put_item(mut x, props, "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$value\"/>", order)?
+}
+
+fn align_props(mut x: office_files.Xml, props: office_files.NodeId, value: Align, order: [str]) fails { Error } {
+    put_item(mut x, props, "<w:jc w:val=\"${value.value()}\"/>", order)?
+}
+
+priv fn tab_item(spec: TabSpec) -> str fails { Error } {
+    let align = if spec.align is .Some(a) { a.clone() } else { "left" }
+    let leader = if spec.leader is .Some(l) { l.clone() } else { "none" }
+    if !is_among(align, ["left", "center", "right", "decimal"]) { fail error("\"$align\" is not a tab alignment. Use left, center, right, or decimal.") }
+    if !is_among(leader, ["none", "dot", "hyphen", "underscore"]) { fail error("\"$leader\" is not a tab leader. Use dot, hyphen, underscore, or none.") }
+    "<w:tab w:val=\"$align\" w:leader=\"$leader\" w:pos=\"${twentieths(spec.position)?}\"/>"
+}
+
+/// Applies formatting to the properties of a paragraph. The style is the caller's part.
+fn format_para_props(mut x: office_files.Xml, props: office_files.NodeId, f: ParaFormat) fails { Error } {
+    if f.clear {
+        for child in x.elements(props) {
+            if !is_among(x.tag(child), ["pStyle", "numPr", "rPr", "sectPr", "pPrChange"]) { x.detach(child) }
+        }
+    }
+    if f.align is .Some(align) { align_props(mut x, props, align, PARA_ORDER)? }
+    put_switch(mut x, props, "keepNext", f.keep_with_next)?
+    put_switch(mut x, props, "keepLines", f.keep_together)?
+    put_switch(mut x, props, "pageBreakBefore", f.page_break_before)?
+    put_switch(mut x, props, "bidi", f.right_to_left)?
+    if f.space_before is .Some(_) || f.space_after is .Some(_) || f.line_spacing is .Some(_) {
+        let node = ensure_prop(mut x, props, "spacing", PARA_ORDER)
+        if f.space_before is .Some(v) {
+            x.remove_attr(node, "beforeAutospacing")
+            x.set_attr(node, "w:before", "${twentieths(if v < 0.0 { 0.0 } else { v })?}")
+        }
+        if f.space_after is .Some(v) {
+            x.remove_attr(node, "afterAutospacing")
+            x.set_attr(node, "w:after", "${twentieths(if v < 0.0 { 0.0 } else { v })?}")
+        }
+        if f.line_spacing is .Some(multiple) {
+            if !(multiple >= 0.5 && multiple <= 10.0) { fail error("${short_number(multiple)} is not a line spacing. Use a multiple from 0.5 to 10.") }
+            x.set_attr(node, "w:line", "${(multiple * 240.0).round().to_i64()}")
+            x.set_attr(node, "w:lineRule", "auto")
+        }
+    }
+    if f.indent_left is .Some(_) || f.indent_right is .Some(_) || f.first_line is .Some(_) {
+        let node = ensure_prop(mut x, props, "ind", PARA_ORDER)
+        if f.indent_left is .Some(v) {
+            for name in ["start", "startChars", "leftChars"] { x.remove_attr(node, name) }
+            x.set_attr(node, "w:left", "${twentieths(v)?}")
+        }
+        if f.indent_right is .Some(v) {
+            for name in ["end", "endChars", "rightChars"] { x.remove_attr(node, name) }
+            x.set_attr(node, "w:right", "${twentieths(v)?}")
+        }
+        if f.first_line is .Some(v) {
+            for name in ["firstLine", "hanging", "firstLineChars", "hangingChars"] { x.remove_attr(node, name) }
+            x.set_attr(node, if v < 0.0 { "w:hanging" } else { "w:firstLine" }, "${twentieths(if v < 0.0 { -v } else { v })?}")
+        }
+    }
+    if f.shading is .Some(fill) { shade_props(mut x, props, fill, PARA_ORDER)? }
+    if f.border is .Some(spec) { put_borders(mut x, props, "pBdr", spec, ["top", "left", "bottom", "right"], PARA_ORDER)? }
+    if f.tabs is .Some(tabs) {
+        let items = ""
+        for tab in tabs { items.push(tab_item(tab)?) }
+        x.remove_all(props, ["tabs"])
+        if !items.is_empty() { put_item(mut x, props, "<w:tabs>$items</w:tabs>", PARA_ORDER)? }
+    }
+}
+
+priv fn put_switch(mut x: office_files.Xml, props: office_files.NodeId, tag: str, value: Option<bool>) fails { Error } {
+    let .Some(on) = value else { return }
+    put_item(mut x, props, if on { "<w:$tag/>" } else { "<w:$tag w:val=\"0\"/>" }, PARA_ORDER)?
+}

@@ -1,0 +1,127 @@
+/// Finds and replaces text in paragraphs.
+namespace doc_edit
+
+/// How many matches one change is for.
+const MAX_MATCHES: u64 = 20_000
+
+/// How much text one change can write.
+priv const MAX_NEW_TEXT: u64 = 1 << 26
+
+/// How many steps the patterns of one change can take.
+priv const MAX_STEPS: u64 = 1 << 32
+
+fn too_many(find: str) -> Error { error("\"$find\" matches more than $MAX_MATCHES times. Narrow it with \"block\" and \"to\".") }
+
+/// New text for a part of a paragraph.
+struct TextEdit { part: Stretch, text: str }
+
+/// What to look for.
+priv struct Finder { matcher: regex.Pike, size: u64, is_pattern: bool }
+
+priv fn escaped_pattern(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        let letter = text[i..i + std.text.scalar_len(text.byte(i))]
+        if "\\.+*?()|[]{}^$$".contains(letter) { out.push("\\") }
+        out.push(letter)
+    }
+    out
+}
+
+/// Whether a text begins and ends with a letter, a digit or `_`.
+priv fn word_edges(text: str) -> (bool, bool) {
+    (fits("^\\w", text), fits("\\w$$", text))
+}
+
+priv fn fits(pattern: str, text: str) -> bool {
+    let parsed: Option<regex.Parsed> = try regex.parse_runtime(pattern)
+    let .Some(tree) = parsed else { return false }
+    let made: Option<regex.Pike> = try regex.pike_from_parsed(tree)
+    let .Some(matcher) = made else { return false }
+    let work = matcher.work()
+    regex.captures_bytes(matcher, mut work, text, 0) is .Some(_)
+}
+
+/// At most how many steps a pattern takes for each letter. Repeats can be inside of each other.
+priv fn size_of(pattern: str) -> u64 {
+    let size = pattern.len()
+    let number: u64 = 0
+    let in_braces = false
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' || b == ',' || b == '}' {
+            if in_braces && number > 1 { size = std.num.min(size * number, 16_384) }
+            in_braces = b != '}'
+            number = 0
+        } else if b >= '0' && b <= '9' { number = std.num.min(number * 10 + (b - '0').to_u64(), 16_384) }
+    }
+    size
+}
+
+priv fn new_finder(o: ReplaceTextOp) -> Finder fails { Error } {
+    let pattern = if o.regex { o.find.clone() } else { escaped_pattern(o.find) }
+    if o.whole_word {
+        let (starts, ends) = word_edges(o.find)
+        let left = if o.regex || starts { "\\b" } else { "" }
+        let right = if o.regex || ends { "\\b" } else { "" }
+        pattern = "$left(?:$pattern)$right"
+    }
+    if !o.match_case { pattern = "(?i)$pattern" }
+    let parsed: Option<regex.Parsed> = try regex.parse_runtime(pattern)
+    let .Some(tree) = parsed else { fail error("\"find\" is not a valid regular expression.") }
+    let made: Option<regex.Pike> = try regex.pike_from_parsed(tree)
+    let .Some(matcher) = made else { fail error("\"find\" is not a valid regular expression: it is too large.") }
+    let size = size_of(pattern)
+    Finder { matcher, size, is_pattern: o.regex }
+}
+
+/// Replaces what is found in the text of these paragraphs, or in all.
+fn Editor.run_replace_text(mut e: Editor, o: ReplaceTextOp) -> Outcome fails { Error } {
+    if o.find.is_empty() { fail error("\"find\" is empty.") }
+    let finder = new_finder(o)?
+    let paras: Vec<doc_files.At> = []
+    if o.block is .Some(block) {
+        let to: Option<str> = if o.to is .Some(t) { .Some(t.clone()) } else { .None }
+        let span = e.span(Blocks { block: block.clone(), to })?
+        for node in all_paragraphs_in(e.xml(span.tree), span.nodes) { paras.push(doc_files.At { tree: span.tree, node }) }
+    } else {
+        paras = e.all_paragraphs()
+    }
+    let work = finder.matcher.work()
+    let count: u64 = 0
+    let written: u64 = 0
+    let steps: u64 = 0
+    let blocks: Vec<str> = []
+    for at in paras {
+        let text = e.para(at).text
+        let edits: Vec<TextEdit> = []
+        let from: u64 = 0
+        while from <= text.len() {
+            // How far it had to look is not known, so a pattern counts as if it were all.
+            steps += (text.len() - from + 1) * if finder.is_pattern { finder.size } else { 1 }
+            if finder.is_pattern && steps > MAX_STEPS { fail error("\"${o.find}\" takes too long to find. Narrow it with \"block\" and \"to\".") }
+            let .Some(found) = regex.captures_bytes(finder.matcher, mut work, text, from) else { break }
+            let .Some(whole) = found.group(0) else { break }
+            if whole.0 == whole.1 {
+                // Nothing is not a match, and there can be one after it.
+                if whole.1 >= text.len() { break }
+                from = whole.1 + std.text.scalar_len(text.byte(whole.1))
+                continue
+            }
+            let new = if finder.is_pattern { regex.expand_template(o.replace, text, found).to_str() ?? "" } else { o.replace.clone() }
+            written += new.len()
+            if written > MAX_NEW_TEXT { fail error("The new text is too long.") }
+            edits.push(TextEdit { part: Stretch { start: whole.0, end: whole.1 }, text: new })
+            if count + edits.len() > MAX_MATCHES { fail too_many(o.find) }
+            from = whole.1
+        }
+        if edits.is_empty() { continue }
+        count += edits.len()
+        e.replace_ranges(at, edits, .Go)?
+        blocks.push(e.id_of(at))
+    }
+    if o.expect is .Some(expect) { if expect != count { fail error("Expected $expect matches of \"${o.find}\" but found $count.") } }
+    if count == 0 { fail error("\"${o.find}\" was not found.") }
+    Outcome { summary: "replaced ${if count == 1 { "1 match" } else { "$count matches" }}", blocks }
+}

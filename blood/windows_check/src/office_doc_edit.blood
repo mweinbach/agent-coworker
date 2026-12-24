@@ -1,4 +1,27 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_edit`, so that they are compiled.
-fn check_doc_edit() {}
+fn check_doc_edit() {
+    check_document_edits() catch { doc_edit.Error { .. } => return }
+}
+
+priv fn check_document_edits() fails { doc_edit.Error } {
+    let made = doc_edit.create(doc_edit.NewDocument { markdown: .Some("# Title\n\ntext") }, doc_edit.EditOptions { author: "a", date: "" })?
+    let ops: Vec<doc_edit.Op> = [doc_edit.Op.InsertText(doc_edit.InsertTextOp { block: "a", offset: 0, text: "b" })]
+    let edited = doc_edit.apply(made.bytes, ops, doc_edit.EditOptions { author: "a", date: "" })?
+    let _ = doc_edit.read_ops(.Null)?
+    let _ = doc_edit.read_new_document(.Null)?
+    let _ = doc_edit.op_images(ops)
+    let _ = doc_edit.comments(edited.docx)
+    let _ = doc_edit.changes(edited.docx)
+    let docx = doc_files.Docx.open(edited.bytes.clone()) catch { doc_files.Error { .. } => return }
+    let editor = doc_edit.Editor.new(docx, doc_edit.EditOptions { author: "a", date: "" })
+    let before = editor.version()
+    let at = editor.find_para("a")?
+    let copied = editor.copy_ranges([doc_edit.CopyRange { at, part: doc_edit.Stretch { start: 0, end: 1 } }])?
+    let caret = editor.paste(at, 0, copied, .ThisDocument)?
+    let _ = editor.paste_rich(caret.at, caret.offset, copied.rich())?
+    editor.delete_across(at, 0, caret.at, 1)?
+    editor.finish()?
+    let _ = editor.restore(before)
+}

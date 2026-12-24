@@ -129,3 +129,19 @@ test "what stays of text in two forms keeps the names that it needs" {
     let xml = office_files.Package.open(edited.bytes, .Word)?.text("word/document.xml")?
     assert !xml.contains("odd:mark") || xml.contains("xmlns:odd=\"urn:odd\"")
 }
+
+test "no tracked change stays in text that is not shown" {
+    let gone = "<w:del w:id=\"7\" w:author=\"a\"><w:r><w:delText>secret</w:delText></w:r></w:del>"
+    let added = "<w:ins w:id=\"8\" w:author=\"a\">${words("new")}</w:ins>"
+    let box = "<w:r>${two_ways("<w:drawing/>", "<w:pict><v:shape xmlns:v=\"urn:schemas-microsoft-com:vml\"><v:textbox><w:txbxContent>${para_of("$gone${words("box")}")}</w:txbxContent></v:textbox></v:shape></w:pict>")}</w:r>"
+    for hidden in [two_ways(words("two"), "${words("zwei")}$gone"), two_ways("${words("two")}$gone", "${words("zwei")}$gone"), box] {
+        let bytes = with_body(sample("x")?, para_of("$added$hidden${words("end")}"))?
+        for op in ["accept_changes", "reject_changes"] {
+            let xml = body_xml(run_sample(bytes, "[{'op': '$op'}]", false)?.docx)
+            assert !xml.contains("<w:del ") && !xml.contains("<w:ins ") && !xml.contains("w:delText")
+            assert op != "accept_changes" || !xml.contains("secret")
+        }
+        // Another edit leaves the other text alone.
+        assert body_xml(run_sample(bytes, "[{'op': 'replace_text', 'find': 'end', 'replace': 'last'}]", false)?.docx).contains("secret")
+    }
+}

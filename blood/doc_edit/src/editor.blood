@@ -51,6 +51,8 @@ pub struct Editor {
     alternates: std.BTreeMap<u64, doc_files.At>,
     /// Whether they are open, because something is being changed.
     is_open: bool,
+    /// Tracked changes were accepted or rejected since then.
+    has_settled: bool,
     /// What the document was before a change that is being made, when something is restricted.
     baseline: Option<Baseline>,
 }
@@ -84,7 +86,7 @@ pub fn Editor.new(move docx: doc_files.Docx, move options: EditOptions) -> Edito
     if options.author.trim().is_empty() { options.author = "Unknown author" }
     let e = Editor {
         docx, options, track, notes: std.BTreeSet.new(), tables: std.BTreeMap.new(), table_log: [], seen: [], next_change: 0, next_drawing: 0, next_mark: 0, contents_due: false,
-        has_locks: false, alternates: std.BTreeMap.new(), is_open: false, baseline: .None,
+        has_locks: false, alternates: std.BTreeMap.new(), is_open: false, has_settled: false, baseline: .None,
     }
     for tree in e.docx.trees() { e.look_over(tree) }
     e.next_change = std.num.min(e.next_change, MAX_CHANGE)

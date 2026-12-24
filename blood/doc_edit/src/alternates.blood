@@ -43,6 +43,7 @@ fn Editor.open_alternates(mut e: Editor) -> Option<Opened> {
     if out.all.is_empty() { return .None }
     for one in out.all { if !out.versions.contains(one.at.tree) { out.versions.insert(one.at.tree, e.docx.package.trees[one.at.tree].version()) } }
     e.is_open = true
+    e.has_settled = false
     .Some(out)
 }
 
@@ -68,6 +69,8 @@ fn Editor.close_alternates(mut e: Editor, opened: Opened) {
         let one: view OpenAlternates = opened.all[opened.all.len() - 1 - i]
         let is_same = false
         if changed.get_view(one.at.tree) is .Some(above) { is_same = is_row(e.xml(one.at.tree), one.shown, above) }
+        // Nobody sees the changes in the other branches, so whoever settled all of them would leave these in the file.
+        if is_same && e.has_settled && has_changes(e.xml(one.at.tree), one.at.node) { is_same = false }
         close_one(mut e.docx.package.trees[one.at.tree], one, is_same)
     }
 }
@@ -93,6 +96,16 @@ priv fn close_one(mut x: office_files.Xml, one: OpenAlternates, is_same: bool) {
             }
         }
     }
+}
+
+/// Whether there are tracked changes in an element.
+priv fn has_changes(x: office_files.Xml, top: office_files.NodeId) -> bool {
+    let at = x.next_inside(top, top)
+    while at is .Some(node) {
+        if doc_files.change_kind(x, node).is_some() { return true }
+        at = x.next_inside(top, node)
+    }
+    false
 }
 
 /// Whether these nodes still follow each other in the document, with no change in any.

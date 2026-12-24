@@ -239,6 +239,7 @@ fn Editor.settle(mut e: Editor, verdict: Verdict, o: ChangesOp) -> u64 fails { E
         for node in around.to_vec_cloned() { if e.xml(tree).first_element(node) is .None { e.docx.package.trees[tree].detach(node) } }
     }
     if done == 0 { fail error("There are no matching tracked changes.") }
+    e.has_settled = true
     e.docx.refresh_formats()
     done
 }

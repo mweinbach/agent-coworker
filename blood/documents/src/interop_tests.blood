@@ -1,0 +1,397 @@
+/// Compares with how Rust reads the same files, see `crates/cowork-office/src/blood_interop/documents.rs`.
+namespace documents
+
+const INTEROP: str = "interop/"
+
+/// What was asked of a file, and the answer.
+struct Answer { what: str, text: str }
+
+/// A file of another area.
+struct Sample { name: str, bytes: Vec<u8> }
+
+fn hex_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// The size of a text, the start of its hash, and two digits for each line.
+fn kept(text: str) -> str {
+    let hash = hex_text(std.crypto.sha256(std.bytes.of_str(text)))
+    let out = "${text.len()} ${hash[0..16]} "
+    for line in text.split("\n") { out.push(hex_text(std.crypto.sha256(std.bytes.of_str(line)))[0..2]) }
+    out
+}
+
+/// Which line is another than in Rust, going by [[kept]]. `COWORK_SHOW_INTEROP` makes the Rust test print the whole text.
+fn first_other(text: str, wanted: str) -> str {
+    let made = kept(text).split(" ")[2].clone()
+    let known = wanted.split(" ")[2].clone()
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let at = i * 2
+        if at + 2 > known.len() || made[at..at + 2] != known[at..at + 2] {
+            let end = lines[i].floor_char_boundary(300)
+            return "line ${i + 1} is ${lines[i][0..end]}"
+        }
+    }
+    "it is too short, or two lines are alike"
+}
+
+fn said(move answer: Result<str, Error>) -> str {
+    match move answer {
+        .Ok(text) => text
+        .Err(e) => "problem: ${e.message}"
+    }
+}
+
+fn is_number(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// The ids of the blocks, going by what [[blocks]] shows.
+fn ids_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let at = line.find(" [") catch { NotFound => continue }
+        if is_number("${line[0..at]}") { out.push("${line[at + 2..line.len()]}".split("]")[0].clone()) }
+    }
+    out
+}
+
+/// The first words after the name of a style, which is how headings are found.
+fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let at = line.find("> ") catch { NotFound => continue }
+        if !"${line[0..at]}".contains("] <") { continue }
+        let words = "${line[at + 2..line.len()]}".split(" ")
+        let name = std.text.ascii_upper_str(if words.len() > 1 { "${words[0]} ${words[1]}" } else { "${words[0]}" })
+        let is_plain = true
+        for i in 0..name.len() { if name.byte(i) > 127 { is_plain = false } }
+        if !is_plain || name.trim().is_empty() || out.contains(name) { continue }
+        out.push(name)
+        if out.len() == 4 { break }
+    }
+    out
+}
+
+/// Everything about how a file reads that doesn't depend on fonts, in the order of Rust's test.
+fn read_answers(bytes: [u8]) -> Vec<Answer> {
+    let out: Vec<Answer> = [Answer { what: "markdown", text: said(try to_text(bytes)) }]
+    let opened = open(bytes) catch { Error { message } => {
+        out.push(Answer { what: "open", text: message })
+        return out
+    } }
+    out.push(Answer { what: "notes", text: std.text.join(opened.notes, "\n") })
+    let docx: view doc_files.Docx = opened.docx
+    let every = ReadOptions { formatting: true, comments: true, changes: true, limit: 1000000 }
+    for (what, options) in [
+        ("blocks", ReadOptions { limit: 1000000 }), ("formatting", ReadOptions { formatting: true, limit: 1000000 }),
+        ("comments", ReadOptions { comments: true, limit: 1000000 }), ("changes", ReadOptions { changes: true, limit: 1000000 }),
+        ("everything", every), ("short", ReadOptions { formatting: true, comments: true, changes: true, limit: 700 }),
+    ] { out.push(Answer { what: what.clone(), text: said(try blocks(docx, .All, options)) }) }
+    let plain = out[2].text.clone()
+    let ids = ids_in(plain)
+    let count = ids.len()
+    let wanted = names_in(plain)
+    if count > 0 {
+        wanted.push(std.text.ascii_lower_str(ids[count / 2]))
+        wanted.push(" ${ids[count - 1]} ")
+    }
+    let inner = ""
+    for line in out[3].text.split("\n") { if line.starts_with("      r") { inner = line.clone() } }
+    if inner.contains("[") { wanted.push(inner.split("[")[1].split("]")[0].clone()) }
+    for name in wanted {
+        out.push(Answer { what: "block $name", text: said(try blocks(docx, .Block { name: name.clone(), count: .None }, every)) })
+        out.push(Answer { what: "two from $name", text: said(try blocks(docx, .Block { name: name.clone(), count: .Some(2) }, every)) })
+    }
+    let starts: Vec<(u64, Option<u64>)> = [(0, .Some(0)), (2, .None), (count / 2, .Some(2)), (count + 1, .None)]
+    for (start, some) in starts {
+        out.push(Answer { what: "from $start count ${some ?? 99}", text: said(try blocks(docx, .From { start, count: some }, every)) })
+    }
+    out.push(Answer { what: "preview", text: preview(docx, ids, 6000) })
+    out.push(Answer { what: "short preview", text: preview(docx, ids, 300) })
+    out
+}
+
+/// Puts `new` where the value of an attribute is.
+fn with_value(text: str, name: str, new: str) -> str {
+    let pieces = text.split(name)
+    let out = pieces[0].clone()
+    for i in 1..pieces.len() {
+        let end = pieces[i].find("\"") catch { NotFound => 0 }
+        out.push(name)
+        out.push(new)
+        out.push(pieces[i][end..pieces[i].len()])
+    }
+    out
+}
+
+/// The document with only the font that both sides have, and only signs that are in it, as Rust's test makes it.
+fn settled(bytes: [u8]) -> Vec<u8> fails { Error, office_files.Error, std.Malformed } {
+    let whole = if to_docx(bytes)? is .Some(made) { made.bytes.clone() } else { bytes.to_vec() }
+    let archive = office_files.Archive.open(move whole, .Document)?
+    let out = office_files.ArchiveWriter.new()
+    for name in archive.names() {
+        let part = archive.read(name)?
+        if name.starts_with("word/") && name.ends_with(".xml") {
+            let text = std.text.from_utf8_slice(part)?
+            for attribute in ["typeface=\"", "w:ascii=\"", "w:hAnsi=\"", "w:cs=\"", "w:eastAsia=\"", "w:font=\""] { text = with_value(text, attribute, "Noto Sans") }
+            text = with_value(text, "w:char=\"", "41")
+            for (from, to) in [
+                ("m:oMath", "m:other"), ("<w:noBreakHyphen/>", ""), ("w:sep=\"1\"", ""), ("cx=\"-5\" cy=\"x\"", "cx=\"254000\" cy=\"127000\""),
+            ] { text = text.replace(from, to) }
+            let known = ""
+            for c in text.chars() { if c < 1280 || is_known(c) { known.push_char(c) } else { known.push("m") } }
+            part = bytes_of(known)
+        }
+        out.add(name, part, true)
+    }
+    out.finish(bytes_of(""))?
+}
+
+fn is_known(c: u32) -> bool {
+    for known in "–—‘’“”…€".chars() { if known == c { return true } }
+    false
+}
+
+/// What depends on the pages.
+fn page_answers(bytes: [u8]) -> Vec<Answer> needs { drawing_fonts.FontFiles } {
+    let out: Vec<Answer> = []
+    let file = settled(bytes) catch { Error { .. } => return out, office_files.Error { .. } => return out, std.Malformed { .. } => return out }
+    let fonts = new_fonts()
+    let full = Layout.new(mut fonts, open(file) catch { Error { .. } => return out }, doc_layout.Options {})
+    out.push(Answer { what: "outline", text: said(try full.outline(mut fonts, quiet())) })
+    let count = full.pages.len()
+    let done: Vec<str> = []
+    let asked: Vec<(u64, u64)> = [(1, 1), (1, 2), (2, 2), (2, 3), (count / 2, count / 2), (count, count), (count, count + 5), (count + 1, count + 1), (0, 1)]
+    for (first, last) in asked {
+        let what = "pages $first-$last"
+        if done.contains(what) { continue }
+        done.push(what.clone())
+        // One that lays out only what it needs, which has to give the same.
+        let part = Layout.new(mut fonts, open(file) catch { Error { .. } => return out }, doc_layout.Options {})
+        out.push(Answer { what, text: said(try part.blocks_on_pages(mut fonts, first, last, ReadOptions { limit: 1000000 }, quiet())) })
+    }
+    out
+}
+
+/// Email addresses that are marked in Markdown are not in Rust.
+fn without_marks(text: str) -> str {
+    let pieces = text.split("<")
+    let out = pieces[0].clone()
+    for i in 1..pieces.len() {
+        let end = pieces[i].find(">") catch { NotFound => 0 }
+        if is_email("${pieces[i][0..end]}") { out.push("${pieces[i][0..end]}${pieces[i][end + 1..pieces[i].len()]}") } else { out.push("<${pieces[i]}") }
+    }
+    out
+}
+
+/// Which answers are others than in Rust.
+fn differences(name: str, files: Vec<Sample>, has_pages: bool) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { std.sys.IoError, std.Malformed } {
+    let wanted: std.Map<str, Vec<str>> = std.Map.new()
+    for part in office_fixtures.text("interop/documents/$name")?.split("# ") {
+        let lines = part.split("\n")
+        let answers: Vec<str> = []
+        for i in 1..lines.len() { if !lines[i].is_empty() { answers.push(lines[i].clone()) } }
+        if !answers.is_empty() { wanted.insert(lines[0].clone(), answers) }
+    }
+    if wanted.len() != files.len() { return "There are ${files.len()} files here, and ${wanted.len()} in the fixture." }
+    let out = ""
+    for file in files {
+        let .Some(known) = wanted.get_cloned(file.name) else { return "${file.name} is not in the fixture." }
+        let made = read_answers(file.bytes)
+        if has_pages { made.append_move(page_answers(file.bytes)) }
+        if made.len() != known.len() { out.push("${file.name}: ${made.len()} answers, and not ${known.len()}\n") }
+        for i in 0..std.num.min(made.len(), known.len()) {
+            let (text, what) = (made[i].text.clone(), made[i].what.clone())
+            let tab = known[i].find("\t") catch { NotFound => 0 }
+            let parts = ["${known[i][0..tab]}", "${known[i][tab + 1..known[i].len()]}"]
+            if parts[1] != what { out.push("${file.name}: asked for $what, and Rust for ${parts[1]}\n") }
+            if kept(text) == parts[0] || what == "markdown" && kept(without_marks(text)) == parts[0] { continue }
+            out.push("${file.name}, $what: ${first_other(text, parts[0])}\n")
+        }
+    }
+    if out.len() > 6000 { "${out[0..out.floor_char_boundary(6000)]}…" } else { out }
+}
+
+fn part_in(v: std.json.Value) -> Vec<u8> {
+    if v.as_str() is .Some(text) { return bytes_of(text) }
+    let out: Vec<u8> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push((item.as_u64() ?? 0).to_u8()) } }
+    out
+}
+
+/// A file of parts that are in an object.
+fn file_in(parts: std.json.Value) -> Vec<u8> fails { office_files.Error } {
+    let w = office_files.ArchiveWriter.new()
+    if parts is .Object { keys, values } { for i in 0..keys.len() { w.add(keys[i], part_in(values[i]), true) } }
+    w.finish(bytes_of(""))?
+}
+
+test "documents of doc_files read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}doc_files/documents.json")?
+        let (shared, documents) = (all.get("parts")?, all.get("documents")?)
+        let files: Vec<Sample> = []
+        for i in 0..documents.len() {
+            let w = office_files.ArchiveWriter.new()
+            for k in 0..shared.len() { w.add(shared.at(k)?.at(0)?.as_str() ?? "", part_in(shared.at(k)?.at(1)?), true) }
+            w.add("word/document.xml", part_in(documents.at(i)?.get("document")?), true)
+            files.push(Sample { name: documents.at(i)?.get("name")?.as_str() ?? "", bytes: w.finish(bytes_of(""))? })
+        }
+        assert differences("doc_files.txt", files, true)? == ""
+    }
+}
+
+test "documents of doc_layout read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let files: Vec<Sample> = []
+        for name in std.text.split_whitespace(office_fixtures.text("${INTEROP}doc_layout/names.txt")?) {
+            files.push(Sample { name: "$name", bytes: office_fixtures.bytes("${INTEROP}doc_layout/$name.docx")? })
+        }
+        assert differences("doc_layout.txt", files, true)? == ""
+    }
+}
+
+/// The names in a fixture.
+fn names_of(fixture: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in office_fixtures.text("interop/documents/$fixture")?.split("\n") { if line.starts_with("# ") { out.push("${line[2..line.len()]}") } }
+    out
+}
+
+test "rich text reads as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let files: Vec<Sample> = []
+        for name in names_of("doc_rtf.txt")? { files.push(Sample { name: name.clone(), bytes: office_fixtures.bytes("${INTEROP}doc_rtf/source/$name.rtf")? }) }
+        assert differences("doc_rtf.txt", files, true)? == ""
+    }
+}
+
+test "older documents read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let archive = office_files.Archive.open(office_fixtures.bytes("${INTEROP}doc_older/files.zip")?, .Document)?
+        let known = archive.names()
+        let files: Vec<Sample> = []
+        for name in names_of("doc_older.txt")? {
+            files.push(Sample { name: name.clone(), bytes: if known.contains(name) { archive.read(name)? } else { office_fixtures.bytes(name)? } })
+        }
+        // This names a workbook as such.
+        let named = "This is not a Word document: it is a workbook."
+        let file = "test_files_that_cannot_be_read_say_why_3.doc"
+        assert differences("doc_older.txt", files, true)? == "$file, markdown: line 1 is problem: $named\n$file, open: line 1 is $named\n"
+    }
+}
+
+const NAMES: str = "xmlns:office=\"o\" xmlns:style=\"s\" xmlns:text=\"t\" xmlns:table=\"b\" xmlns:draw=\"d\" xmlns:fo=\"f\" xmlns:svg=\"v\" xmlns:xlink=\"x\" xmlns:dc=\"c\" xmlns:meta=\"m\""
+
+/// What comes before and after the first end of a line.
+fn split_line(text: str) -> (str, str) {
+    let at = text.find("\n") catch { NotFound => return (text.clone(), "") }
+    (text[0..at].clone(), text[at + 1..text.len()].clone())
+}
+
+fn odt_files() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, office_files.Error } {
+    let picture = office_fixtures.bytes("${INTEROP}doc_odt/a.png")?
+    let out: Vec<Sample> = []
+    let all = office_fixtures.text("${INTEROP}doc_odt/cases.txt")?.split("=== ")
+    for i in 1..all.len() {
+        let (name, rest) = split_line(all[i])
+        let given: std.BTreeMap<str, str> = std.BTreeMap.new()
+        let pieces = rest.split("--- ")
+        for k in 1..pieces.len() {
+            let (part, inside) = split_line(pieces[k])
+            given.insert(part, inside)
+        }
+        let content = given.get_cloned("content")
+            ?? "<office:document-content $NAMES><office:automatic-styles>${given.get_cloned("styles") ?? ""}</office:automatic-styles><office:body><office:text>${given.get_cloned("body") ?? ""}</office:text></office:body></office:document-content>"
+        let parts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+        parts.insert("mimetype", bytes_of("application/vnd.oasis.opendocument.text"))
+        parts.insert("content.xml", bytes_of(content))
+        parts.insert("styles.xml", bytes_of("<office:document-styles $NAMES>${given.get_cloned("shared") ?? ""}</office:document-styles>"))
+        parts.insert("Pictures/a.png", picture.clone())
+        for (part, inside) in given.entries_cloned() { if part.starts_with("file ") { parts.insert("${part[5..part.len()]}", bytes_of(inside)) } }
+        let w = office_files.ArchiveWriter.new()
+        for (part, bytes) in parts.entries_cloned() { w.add(part, bytes, true) }
+        out.push(Sample { name, bytes: w.finish(bytes_of(""))? })
+    }
+    out
+}
+
+test "OpenDocument text reads as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } { assert differences("doc_odt.txt", odt_files()?, true)? == "" }
+}
+
+fn edit_options(all: std.json.Value, track: bool) -> doc_edit.EditOptions {
+    let pictures: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    if all.get_view("dot") is .Some(dot) { pictures.insert("dot.png", part_in(dot)) }
+    doc_edit.EditOptions { author: "Ada Editor", date: "2026-01-02T03:04:05Z", track: .Some(track), pictures }
+}
+
+test "documents of doc_edit read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let files: Vec<Sample> = []
+        for name in ["rich", "foreign"] { files.push(Sample { name: name.clone(), bytes: file_in(office_fixtures.json("${INTEROP}doc_edit/$name.json")?.get("parts")?)? }) }
+        let lists = office_fixtures.json("${INTEROP}doc_edit/lists.json")?.get("cases")?
+        for i in 0..lists.len() { files.push(Sample { name: "lists $i", bytes: file_in(lists.at(i)?.get("parts")?)? }) }
+        let new = office_fixtures.json("${INTEROP}doc_edit/new.json")?
+        let cases = new.get("cases")?
+        let fonts = new_fonts()
+        for i in 0..cases.len() {
+            let given = cases.at(i)?.get("spec")?
+            let spec = doc_edit.read_new_document(given) catch { doc_edit.Error { .. } => continue }
+            let made = create(mut fonts, spec, edit_options(new, false), quiet()) catch { Error { .. } => continue }
+            files.push(Sample { name: "new $i", bytes: made.bytes })
+        }
+        assert differences("doc_edit.txt", files, true)? == ""
+    }
+}
+
+test "changed documents read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let files: Vec<Sample> = []
+        let fonts = new_fonts()
+        for name in ["rich", "foreign"] {
+            let all = office_fixtures.json("${INTEROP}doc_edit/$name.json")?
+            let (file, cases) = (file_in(all.get("parts")?)?, all.get("cases")?)
+            for i in 0..cases.len() {
+                if i % 2 == 0 || name == "foreign" && i == 19 { continue }
+                let list = cases.at(i)?.get("ops")?
+                let ops = doc_edit.read_ops(list) catch { doc_edit.Error { .. } => continue }
+                let edited = apply(mut fonts, file, ops, edit_options(all, i % 4 == 1), quiet()) catch { Error { .. } => continue }
+                files.push(Sample { name: "$name $i", bytes: edited.bytes })
+            }
+        }
+        assert differences("changed.txt", files, false)? == ""
+    }
+}
+
+test "long documents, tables and links read as in Rust" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let all = office_fixtures.json("interop/documents/own.json")?
+        let files: Vec<Sample> = []
+        let fonts = new_fonts()
+        for i in 0..all.len() {
+            let one = all.at(i)?
+            let spec = doc_edit.read_new_document(one.get("spec")?)?
+            let bytes = create(mut fonts, spec, edit_options(.Null, false), quiet())?.bytes
+            if one.get_view("settled").is_some() { bytes = settled(bytes)? }
+            if one.get_view("ops") is .Some(ops) {
+                for k in 0..ops.len() {
+                    let list = doc_edit.read_ops(std.json.Value.parse("[${ops.at(k)?.encode()}]")?)?
+                    let edited = apply(mut fonts, bytes, list, edit_options(.Null, true), quiet()) catch { Error { .. } => continue }
+                    bytes = edited.bytes.clone()
+                }
+            }
+            files.push(Sample { name: one.get("name")?.as_str() ?? "", bytes })
+        }
+        assert differences("own.txt", files, true)? == ""
+    }
+}

@@ -1,0 +1,99 @@
+namespace documents
+
+test "Markdown that became a document reads the same" {
+    let text = "# Title\n\nText with a tab\tand 50 € for <ann@example.com>, or x < y.\n\n## Lists\n\n- one\n- two\n  - deeper\n\nThen:\n\n1. first\n2. second\n\nAfter.\n\n| a | b |\n| --- | --- |\n| 1 \\| 2 | <bob@example.org> |\n\n### Inside\n\nThat is all.\n\n# End\n"
+    let read = to_text(document(text)?)?
+    assert read == text
+    // Once more is the same again.
+    assert to_text(document(read)?)? == read
+}
+
+test "an email address is only marked where it was a link" {
+    let text = "Ask ann@example.com, [Ann](mailto:ann@example.com), [ann@example.com](mailto:bob@example.com), <ann@example.com> or [**ann**@example.com](mailto:ann@example.com)."
+    let read = to_text(document(text)?)?
+    assert read == "Ask ann@example.com, Ann, ann@example.com, <ann@example.com> or <ann@example.com>.\n"
+    let docx = open(document("Ask <ann@example.com>")?)?.docx
+    assert blocks(docx, .All, ReadOptions { formatting: true })?.contains("link mailto:ann@example.com: \"ann@example.com\"")
+}
+
+fn long_sample() -> Vec<u8> fails { doc_edit.Error } {
+    let text = "Intro\n\n"
+    for chapter in 1..6 {
+        text.push("# Chapter $chapter\n\n")
+        for part in 1..4 { text.push("## Part $chapter.$part\n\nText of part $chapter.$part.\n\n- a\n- b\n\n") }
+    }
+    document(text)?
+}
+
+test "blocks are found by their id, by a heading and by their number" {
+    let docx = open(long_sample()?)?.docx
+    let all = docx.body_blocks()
+    assert all.len() == 66
+    let read = blocks(docx, .Block { name: "part 2.1", count: .None }, ReadOptions {})?
+    assert read.starts_with("Blocks 16-19 of 66.\n16 [")
+    assert read.contains("Text of part 2.1.") && !read.contains("Part 2.2")
+    // A heading that is the same goes before one that only has the words in it.
+    assert blocks(docx, .Block { name: " CHAPTER 2 ", count: .None }, ReadOptions {})?.starts_with("Blocks 15-27 of 66.\n")
+    assert blocks(docx, .Block { name: "apter 2", count: .Some(2) }, ReadOptions {})?.starts_with("Blocks 15-16 of 66.\n")
+    let id = std.text.ascii_lower_str("${all[2].id()}")
+    assert blocks(docx, .Block { name: id, count: .None }, ReadOptions {})?.starts_with("Blocks 3-6 of 66.\n")
+    assert blocks(docx, .From { start: 65, count: .Some(std.u64.MAX) }, ReadOptions {})?.starts_with("Blocks 65-66 of 66.\n")
+    assert blocks(docx, .From { start: 0, count: .Some(0) }, ReadOptions {})?.starts_with("Blocks 1-1 of 66.\n1 [")
+    assert message_of(try blocks(docx, .From { start: 67, count: .None }, ReadOptions {})) == "There is no block 67: the document has 66 blocks."
+    assert message_of(try blocks(docx, .Block { name: "Chapter 9", count: .None }, ReadOptions {}))
+        == "There is no block or heading \"Chapter 9\". Read the outline to see the headings and their ids."
+}
+
+test "a long read is cut between blocks and says how to go on" {
+    let docx = open(long_sample()?)?.docx
+    let read = blocks(docx, .All, ReadOptions { limit: 0 })?
+    assert read.len() < 1200
+    let start: u64 = 1
+    let seen = ""
+    for _ in 0..100 {
+        let part = blocks(docx, .From { start, count: .None }, ReadOptions { limit: 0 })?
+        let lines = part.lines()
+        seen.push(part[lines[0].len() + 1..part.len()])
+        let words = lines[0].split("read on with start ")
+        if words.len() == 1 { break }
+        start = std.num.parse_u64(words[1].split(".")[0])?
+    }
+    let whole_read = blocks(docx, .All, ReadOptions { limit: 1000000 })?
+    assert "Blocks 1-66 of 66.\n$seen" == whole_read
+}
+
+test "a block that is too long is cut at a character" {
+    let row = ""
+    for _ in 0..700 { row.push("é€") }
+    let docx = open(document("a$row\n\nb")?)?.docx
+    let read = blocks(docx, .All, ReadOptions { limit: 1000 })?
+    assert read.starts_with("Blocks 1-1 of 2. Block 1 is too long to show in full. Cut short: read on with start 2.\n1 [")
+    assert read.len() < 1100
+}
+
+test "a preview shows blocks by the ids of what is in them" {
+    let docx = open(document("one\n\n| a | b |\n|---|---|\n| c | d |\n\ntwo")?)?.docx
+    let all = docx.body_blocks()
+    let .Some(t) = all[1].table() else { assert false; return }
+    let inner = "${t.rows[1].cells[1].blocks[0].id()}"
+    let shown = preview(docx, [inner.clone()], 6000)
+    assert shown.starts_with("2 [${t.id}] table, 2 rows x 2 columns") && shown.contains("| c | d\n")
+    assert preview(docx, [inner, "${all[0].id()}"], 30) == "1 [${all[0].id()}] one\n1 changed block more not shown.\n"
+    assert preview(docx, [], 6000) == ""
+}
+
+test "pages are written in several ways" {
+    assert parse_pages("2-4", 5)? == [1, 2, 3]
+    assert parse_pages(" 5 , 1-2 ,, 2", 5)? == [4, 0, 1]
+    assert parse_pages("4-2", 5)? == [3, 2, 1]
+    assert parse_pages("-2", 5)? == [0, 1]
+    assert parse_pages("4-", 5)? == [3, 4]
+    assert parse_pages("LAST", 5)? == [4]
+    assert parse_pages("", 2)? == [0, 1] && parse_pages("All", 2)? == [0, 1]
+    assert parse_pages("all", 0)? == []
+    for (text, count, wanted) in [
+        ("0", 5u64, "page 0 is out of range 1-5"), ("6", 5, "page 6 is out of range 1-5"), ("x", 5, "`x` is not a page number"),
+        ("1-2-3", 5, "`2-3` is not a page number"), (",", 5, "`,` selects no pages"), ("-", 0, "`-` selects no pages"), ("last", 0, "the document has no pages"),
+        ("99999999999999999999999", 5, "`99999999999999999999999` is not a page number"),
+    ] { assert message_of(try parse_pages(text, count)) == wanted }
+}

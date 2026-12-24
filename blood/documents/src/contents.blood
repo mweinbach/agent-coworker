@@ -1,0 +1,126 @@
+// The numbers of pages in tables of contents.
+
+namespace documents
+
+/// How often a document is laid out for its table of contents. The numbers can make an entry longer, and so move the pages.
+priv const MAX_ROUNDS: u64 = 4
+
+/// The place of a number in a table of contents, and the paragraph whose page it is.
+priv struct Entry { number: office_files.NodeId, heading: str }
+
+/// The numbers of the pages that paragraphs start on, as they are printed, by the ids of the paragraphs. This is for
+/// [[doc_edit.apply_with]] and the functions like it, which ask for them when the entries are in the document already.
+///
+/// It lays out a copy of the document, puts the numbers there, and lays that out again until they stay the same. The answer is
+/// empty when somebody cancelled it.
+pub fn page_numbers(mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, progress: office_files.Progress) -> std.BTreeMap<str, str>
+    needs { drawing_fonts.FontFiles } {
+    let own = docx.clone()
+    let entries = find_entries(own)
+    let reading = doc_files.Reading.new()
+    let pages = doc_layout.Pages.new()
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for _ in 0..MAX_ROUNDS {
+        reading.update(mut own)
+        pages.update(mut fonts, mut own, reading.content, doc_layout.Options {})
+        while !pages.go_on(mut fonts, own, reading.content, STEP) { if progress.is_stopped() { return std.BTreeMap.new() } }
+        out = std.BTreeMap.new()
+        pages.starts(reading.content).for_each { id, page => if pages.number(page) is .Some(number) { out.insert(id.clone(), number) } }
+        if !put_numbers(mut own, entries, out) { break }
+    }
+    out
+}
+
+/// Writes the numbers, and gives whether one is another than before.
+priv fn put_numbers(mut docx: doc_files.Docx, entries: Vec<Entry>, numbers: std.BTreeMap<str, str>) -> bool {
+    let is_new = false
+    for e in entries {
+        let .Some(number) = numbers.get_cloned(e.heading) else { continue }
+        if docx.package.trees[docx.main].text(e.number) == number { continue }
+        docx.package.trees[docx.main].set_text(e.number, number)
+        is_new = true
+    }
+    is_new
+}
+
+/// The entries of all tables of contents. Each has a field with the name of a bookmark, which is around a heading.
+priv fn find_entries(docx: doc_files.Docx) -> Vec<Entry> {
+    let x: view office_files.Xml = docx.package.trees[docx.main]
+    let body = docx.body()
+    let headings: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let found: Vec<Entry> = []
+    // The bookmark of the field that is open, and whether its result has begun.
+    let mark = ""
+    let is_result = false
+    let at = x.next_inside(body, body)
+    while at is .Some(node) {
+        at = x.next_inside(body, node)
+        let tag = x.tag(node)
+        if tag == "bookmarkStart" {
+            let name = x.attr(node, "name") ?? ""
+            if name.starts_with("_Toc") { if paragraph_of(x, node) is .Some(para) { headings.insert(name, docx.id_of(docx.main, para)) } }
+        } else if tag == "instrText" {
+            let words = "${trimmed(x.text(node))}".split(" ")
+            if words[0] == "PAGEREF" && words.len() > 1 && is_entry(docx, x, node) {
+                mark = words[1].clone()
+                is_result = false
+            }
+        } else if tag == "fldChar" && !mark.is_empty() {
+            if x.attr_is(node, "fldCharType", "separate") { is_result = true }
+            if x.attr_is(node, "fldCharType", "end") { mark = "" }
+        } else if tag == "t" && is_result && !mark.is_empty() {
+            found.push(Entry { number: node, heading: mark.clone() })
+            mark = ""
+        }
+    }
+    let out: Vec<Entry> = []
+    for e in found { if headings.get_cloned(e.heading) is .Some(heading) { out.push(Entry { number: e.number, heading }) } }
+    out
+}
+
+/// The nearest paragraph around an element.
+priv fn paragraph_of(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.parent(node)
+    while at is .Some(above) {
+        if x.is(above, "p") { return .Some(above) }
+        at = x.parent(above)
+    }
+    .None
+}
+
+/// Whether an element is in a paragraph with a style for tables of contents.
+priv fn is_entry(docx: doc_files.Docx, x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let .Some(para) = paragraph_of(x, node) else { return false }
+    let .Some(props) = x.child(para, "pPr") else { return false }
+    let .Some(style) = x.child(props, "pStyle") else { return false }
+    if docx.formats.styles.get(x.attr(style, "val") ?? "") is .Some(s) { std.text.lower(s.name).starts_with("toc") } else { false }
+}
+
+fn from_edit(e: doc_edit.Error) -> Error { Error { message: e.message.clone() } }
+
+/// Runs operations on a `.docx`, all or none of them, and numbers its tables of contents by its pages. See [[doc_edit.apply]].
+pub fn apply(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], ops: Vec<doc_edit.Op>, move options: doc_edit.EditOptions, progress: office_files.Progress,
+) -> doc_edit.Edited needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let out = doc_edit.apply_with(bytes, ops, options) { docx => page_numbers(mut fonts, docx, progress) } catch { doc_edit.Error { message } => fail Error { message } }
+    look(progress)?
+    out
+}
+
+/// Makes a new document, and numbers its table of contents by its pages. See [[doc_edit.create]].
+pub fn create(
+    mut fonts: drawing_text.TextFonts, spec: doc_edit.NewDocument, move options: doc_edit.EditOptions, progress: office_files.Progress,
+) -> doc_edit.Edited needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let out = doc_edit.create_with(spec, options) { docx => page_numbers(mut fonts, docx, progress) } catch { doc_edit.Error { message } => fail Error { message } }
+    look(progress)?
+    out
+}
+
+/// Does what waits until all changes of an editor are done, such as before the file is saved. See [[doc_edit.Editor.finish_with]].
+pub fn finish_edits(mut fonts: drawing_text.TextFonts, mut editor: doc_edit.Editor, progress: office_files.Progress) needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    editor.finish_with() { docx => page_numbers(mut fonts, docx, progress) } catch { doc_edit.Error { message } => fail Error { message } }
+    look(progress)?
+}

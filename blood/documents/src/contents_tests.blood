@@ -1,0 +1,92 @@
+namespace documents
+
+/// The first entry of a table of contents that says another page than the one that its heading is on, or nothing. With fewer than `least` headings, that is the difference.
+fn wrong_entry(bytes: [u8], least: u64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let docx = open(bytes)?.docx
+    let starts = starts_of(bytes.to_vec())?
+    let fonts = new_fonts()
+    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
+    l.finish(mut fonts, quiet())?
+    let entries: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let headings: u64 = 0
+    for block in docx.body_blocks() {
+        let .Some(p) = block.para() else { continue }
+        if p.text.contains("\t") {
+            let parts = p.text.split("\t")
+            entries.insert(parts[0].clone(), parts[1].clone())
+            continue
+        }
+        if !p.text.contains("Chapter") && !p.text.contains("mmm") { continue }
+        let .Some(page) = starts.get_cloned("${p.id}") else { return "${p.text} is on no page" }
+        headings += 1
+        let said = entries.get_cloned("${p.text}") ?? "nothing"
+        let number = l.pages.number(page) ?? "none"
+        if said != number { return "${p.text}: the table says $said, but it is on $number" }
+    }
+    if headings < least || entries.len() != headings { return "$headings headings and ${entries.len()} entries" }
+    ""
+}
+
+test "a new document has the right pages in its table of contents" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let spec = doc_edit.NewDocument { title: .Some("Plan"), cover: true, table_of_contents: true, markdown: .Some(chapters(30)) }
+        let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
+        assert wrong_entry(made.bytes, 30)? == ""
+        assert made.report.contains("Chapter 30 (page ")
+    }
+}
+
+test "a changed document has the right pages in its table of contents" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(12)) }
+        let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
+        let more = std.json.Value.parse("""
+            [{"op": "insert", "at": "start", "markdown": "First page"}, {"op": "insert", "at": "start", "blocks": [{"type": "page_break"}]}, {"op": "update_table_of_contents"}]
+            """)?
+        let edited = edit_file(mut fonts, made.bytes, "a.docx", "b.docx", doc_edit.read_ops(more)?, doc_edit.EditOptions {}, quiet())?
+        assert wrong_entry(edited.bytes, 12)? == ""
+        assert edited.report.starts_with("1. ") && edited.report.contains("\nChanged blocks now:\n")
+    }
+}
+
+// Two headings whose entries get longer than a line when their numbers have more digits, which moves all that follows.
+test "the pages are right when their numbers make the table longer" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        for width in 50..76 {
+            let text = ""
+            for n in 10..60 { text.push("# $n${repeated("m", width / 2)} ${repeated("i", width)}\n\n${repeated("short\n\n", 14)}") }
+            let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(text), page: doc_edit.PageSpec { size: .Some("a5") } }
+            assert wrong_entry(create(mut fonts, spec, doc_edit.EditOptions {}, quiet())?.bytes, 50)? == ""
+        }
+    }
+}
+
+test "the pages in a table of contents are written as on the pages" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(5)) }
+        let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
+        let source = part_text(made.docx, "word/document.xml")?
+        let end = std.text.rfind(source, "</w:sectPr>")?
+        let roman = "${source[0..end]}<w:pgNumType w:fmt=\"lowerRoman\" w:start=\"8\"/>${source[end..source.len()]}"
+        let ops = ops_of("[{'op': 'update_table_of_contents'}]")?
+        let edited = apply(mut fonts, with_part(made.bytes, "word/document.xml", bytes_of(roman))?, ops, doc_edit.EditOptions {}, quiet())?
+        assert to_markdown(edited.docx).contains("Chapter 1\tviii\n")
+        assert wrong_entry(edited.bytes, 5)? == ""
+    }
+}
+
+test "an editor gets the pages when it is done" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(4)) }
+        let docx = open(create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?.bytes)?.docx.clone()
+        let editor = doc_edit.Editor.new(docx, doc_edit.EditOptions {})
+        for op in ops_of("[{'op': 'insert', 'at': 'start', 'blocks': [{'type': 'page_break'}, {'type': 'page_break'}]}, {'op': 'update_table_of_contents'}]")? { let _ = editor.run(op)? }
+        finish_edits(mut fonts, mut editor, quiet())?
+        assert wrong_entry(editor.docx.save()?, 4)? == ""
+    }
+}

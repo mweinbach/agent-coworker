@@ -1,0 +1,57 @@
+// What the tests of this package need.
+
+namespace documents
+
+/// Each test has fonts of its own, and only the ones that are in the program.
+fn new_fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+fn quiet() -> office_files.Progress { office_files.Progress.new() }
+
+fn document(markdown: str) -> Vec<u8> fails { doc_edit.Error } {
+    let spec = doc_edit.NewDocument { markdown: .Some("$markdown"), footer: .Some(doc_edit.BandSpec {}) }
+    doc_edit.create(spec, doc_edit.EditOptions {})?.bytes
+}
+
+fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+fn part_text(docx: doc_files.Docx, name: str) -> str fails { office_files.Error } { docx.package.text(name)? }
+
+/// A document whose body is this XML.
+fn with_body(inner: str) -> Vec<u8> fails { doc_edit.Error, doc_files.Error, office_files.Error, NotFound } {
+    let file = document("x")?
+    let docx = doc_files.Docx.open(file.clone())?
+    let source = part_text(docx, "word/document.xml")?
+    let start = source.find("<w:body>")? + 8
+    let end = source.find("<w:sectPr")?
+    with_part(file, "word/document.xml", bytes_of("${source[0..start]}$inner${source[end..source.len()]}"))?
+}
+
+/// A copy of a file with another part.
+fn with_part(file: Vec<u8>, name: str, part: Vec<u8>) -> Vec<u8> fails { office_files.Error } {
+    let archive = office_files.Archive.open(file.clone(), .Document)?
+    let out = office_files.ArchiveWriter.new()
+    for own in archive.names() { if own == name { out.add(own, part, true) } else { out.add(own, archive.read(own)?, true) } }
+    out.finish(bytes_of(""))?
+}
+
+fn starts_of(bytes: Vec<u8>) -> std.BTreeMap<str, u64> needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
+    l.finish(mut fonts, quiet())?
+    l.pages.starts(l.content)
+}
+
+fn page_count(bytes: [u8]) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
+    l.finish(mut fonts, quiet())?
+    l.pages.len()
+}
+
+/// The error of something that has to fail.
+fn message_of<T>(move result: Result<T, Error>) -> str {
+    match move result {
+        .Ok(_) => "no error"
+        .Err(e) => e.message
+    }
+}

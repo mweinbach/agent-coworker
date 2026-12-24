@@ -1,0 +1,75 @@
+// Pages as people and models write them.
+
+namespace documents
+
+/// Reads pages such as `1-5,9`, `3-`, `-2`, `last` or `all`. They count from 1 in the text and from 0 in the result, which is in the
+/// order that was given, without repeats. A range such as `5-3` goes backwards.
+pub fn parse_pages(text: str, page_count: u64) -> Vec<u64> fails { Error } {
+    find_pages(text, page_count) catch { PagesError { message, .. } => fail Error { message } }
+}
+
+/// Why a text names no pages. `is_outside` is for a page that the document doesn't have.
+struct PagesError { message: str, is_outside: bool = false }
+
+/// The error as Rust shows it to people who write a PDF.
+fn PagesError.with_code(e: PagesError) -> str { "${if e.is_outside { "page_out_of_range" } else { "invalid_argument" }}: ${e.message}" }
+
+fn find_pages(text: str, page_count: u64) -> Vec<u64> fails { PagesError } {
+    let out: Vec<u64> = []
+    let spec = "${trimmed(text)}"
+    if spec.is_empty() || std.text.eq_ignore_ascii_case(spec, "all") {
+        for i in 0..page_count { out.push(i) }
+        return out
+    }
+    let is_seen = Vec.filled(page_count, false)
+    for raw in spec.split(",") {
+        let part = trimmed(raw)
+        if part.is_empty() { continue }
+        let (first, last) = (0u64, 0u64)
+        if part.contains("-") {
+            let dash = part.find("-") ?? 0
+            first = page_number(part[0..dash], page_count, .Some(1))?
+            last = page_number(part[dash + 1..part.len()], page_count, .Some(page_count))?
+        } else {
+            first = page_number(part, page_count, .None)?
+            last = first
+        }
+        // Both are in the document, unless it has no pages.
+        let at = first
+        while at >= 1 && at <= page_count {
+            if !is_seen[at - 1] {
+                is_seen[at - 1] = true
+                out.push(at - 1)
+            }
+            if at == last { break }
+            at = if first < last { at + 1 } else { at - 1 }
+        }
+    }
+    if out.is_empty() { fail PagesError { message: "`$spec` selects no pages" } }
+    out
+}
+
+/// The number of a page, counted from 1. `missing` is for a text without one, and none when there has to be one.
+priv fn page_number(text: str, page_count: u64, missing: Option<u64>) -> u64 fails { PagesError } {
+    let shown = trimmed(text)
+    if shown.is_empty() { if missing is .Some(n) { return n } }
+    if std.text.eq_ignore_ascii_case(shown, "last") { return if page_count > 0 { page_count } else { fail PagesError { message: "the document has no pages" } } }
+    let .Some(n) = whole_number(shown) else { fail PagesError { message: "`$shown` is not a page number" } }
+    if n == 0 || n > page_count { fail PagesError { message: "page $n is out of range 1-$page_count", is_outside: true } }
+    n
+}
+
+/// A number as Rust reads one: digits, with a plus before them or not.
+fn whole_number(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let from: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if from == b.len() { return .None }
+    let out: u64 = 0
+    for i in from..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        let digit = (b[i] - '0').to_u64()
+        if out > (std.u64.MAX - digit) / 10 { return .None }
+        out = out * 10 + digit
+    }
+    .Some(out)
+}

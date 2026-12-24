@@ -1,4 +1,22 @@
 namespace windows_check
 
 /// The biggest entry points of `documents`, so that they are compiled.
-fn check_documents() {}
+fn check_documents() { use_a_document() catch { documents.Error { .. } => return } }
+
+priv fn use_a_document() fails { documents.Error } {
+    let rich = std.bytes.of_str("{\\rtf1 x}")
+    let progress = office_files.Progress.new()
+    let _ = (documents.to_text(rich)?, documents.plain_text(rich)?, documents.parse_pages("1", 1)?)
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let made = documents.create_file(mut fonts, doc_edit.NewDocument { title: .Some("x"), table_of_contents: true }, doc_edit.EditOptions {}, progress)?
+        let edited = documents.edit_file(mut fonts, made.bytes, "a.docx", "a.docx", [], doc_edit.EditOptions {}, progress)?
+        let documents.Opened { docx, .. } = documents.open(edited.bytes)?
+        let editor = doc_edit.Editor.new(move docx, doc_edit.EditOptions {})
+        documents.finish_edits(mut fonts, mut editor, progress)?
+        let _ = documents.read_file(mut fonts, rich, "a.rtf", documents.ReadRequest {}, progress)?
+        let _ = documents.draw_pages(mut fonts, rich, documents.DrawRequest {}, progress)?.total
+        let _ = documents.to_pdf(mut fonts, rich, "a.rtf", "all", progress)?.page_count
+        let _ = documents.lay_out(mut fonts, rich, drawing.PageSelection.all(), doc_layout.Options {}, progress)?.total
+    }
+}

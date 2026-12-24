@@ -1,0 +1,122 @@
+// What a document holds, for models that decide what to read.
+
+namespace documents
+
+/// Most bytes of headings.
+priv const MAX_HEADINGS: u64 = 40000
+priv const MAX_SECTIONS: u64 = 50
+priv const MAX_TABLE_STYLES: u64 = 12
+
+/// What an outline counts.
+priv struct Counts { tables: u64 = 0, words: u64 = 0, pictures: u64 = 0, styles: std.BTreeMap<str, u64> }
+
+priv fn count(docx: doc_files.Docx, blocks: [doc_files.Block]) -> Counts {
+    let out = Counts { styles: std.BTreeMap.new() }
+    for block in blocks { if block.table().is_some() { out.tables += 1 } }
+    // Most paragraphs have the style of the one before them.
+    let (style, uses): (Option<str>, u64) = (.None, 0)
+    let name = "Normal"
+    doc_layout.each_para(blocks) { p =>
+        out.words += count_words(p.text)
+        for piece in p.pieces { if piece.kind is .Object(_) { out.pictures += 1 } }
+        if p.props.style != style {
+            if uses > 0 { out.styles.insert(name.clone(), (out.styles.get_cloned(name) ?? 0) + uses) }
+            style = p.props.style.clone()
+            name = style_name(docx, p) ?? "Normal"
+            uses = 0
+        }
+        uses += 1
+    }
+    if uses > 0 { out.styles.insert(name.clone(), (out.styles.get_cloned(name) ?? 0) + uses) }
+    out
+}
+
+/// The outline of a document with this many pages, whose paragraphs start on these.
+fn write_outline(docx: doc_files.Docx, blocks: [doc_files.Block], page_count: u64, starts: std.BTreeMap<str, u64>) -> str {
+    let counts = count(docx, blocks)
+    let out = "${plural(page_count, "page")}, ${plural(blocks.len(), "block")}, ${plural(counts.words, "word")}, ${plural(counts.tables, "table")}, ${plural(counts.pictures, "picture")}, ${plural(NoteNumbers.of(blocks).len(), "note")}\n"
+    let threads = doc_edit.comments(docx)
+    let tracked = doc_edit.changes(docx).len()
+    if !threads.is_empty() {
+        let open: u64 = 0
+        for c in threads { if c.parent.is_none() && !c.is_resolved { open += 1 } }
+        out.push("${plural(threads.len(), "comment")} ($open open)\n")
+    }
+    if tracked > 0 { out.push("${plural(tracked, "tracked change")}\n") }
+    if docx.formats.settings.track_changes { out.push("Change tracking is on: edits are tracked unless track_changes is false.\n") }
+    push_headings(mut out, blocks, starts)
+    push_sections(mut out, docx)
+    out.push("\nParagraph styles in use: ")
+    let is_first = true
+    counts.styles.for_each { name, uses =>
+        out.push("${if is_first { "" } else { ", " }}$name ($uses)")
+        is_first = false
+    }
+    let styles: Vec<str> = []
+    for style in docx.formats.styles.list { if style.kind == .Table && styles.len() < MAX_TABLE_STYLES { styles.push(style.name.clone()) } }
+    if !styles.is_empty() { out.push("\nTable styles: ${std.text.join(styles, ", ")}") }
+    out.push("\n")
+    out
+}
+
+priv fn push_headings(mut out: str, blocks: [doc_files.Block], starts: std.BTreeMap<str, u64>) {
+    out.push("\nHeadings (block number, id, page):\n")
+    let has_any = false
+    for i in 0..blocks.len() {
+        let .Some(p) = blocks[i].para() else { continue }
+        let .Some(level) = p.props.outline else { continue }
+        if trimmed(p.text).is_empty() { continue }
+        has_any = true
+        let page = if starts.get_cloned(p.id) is .Some(at) { at + 1 } else { 0 }
+        push_indent(mut out, level)
+        out.push("${i + 1} [${p.id}] ")
+        if p.label is .Some(label) {
+            if !label.is_bullet {
+                out.push(label.text)
+                if !label.text.is_empty() { out.push(" ") }
+            }
+        }
+        out.push("${clip(p.text, 120)} (page $page)\n")
+        if out.len() > MAX_HEADINGS {
+            out.push("More headings follow. Read the blocks to see them.\n")
+            break
+        }
+    }
+    if !has_any { out.push("none\n") }
+}
+
+priv fn push_sections(mut out: str, docx: doc_files.Docx) {
+    out.push("\nSections:\n")
+    let sections = docx.sections()
+    for i in 0..std.num.min(sections.len(), MAX_SECTIONS) {
+        let s = sections[i]
+        out.push("${i + 1}. ${whole(s.width)} x ${whole(s.height)} pt, margins top ${whole(s.margins.top)} right ${whole(s.margins.right)} bottom ${whole(s.margins.bottom)} left ${whole(s.margins.left)}")
+        if s.columns.len() > 1 { out.push(", ${s.columns.len()} columns") }
+        out.push("\n")
+        push_bands(mut out, docx, "header", s.headers, if i > 0 { .Some(sections[i - 1].headers) } else { .None })
+        push_bands(mut out, docx, "footer", s.footers, if i > 0 { .Some(sections[i - 1].footers) } else { .None })
+    }
+}
+
+/// The headers or footers of a section, without those that go on from the section before.
+priv fn push_bands(mut out: str, docx: doc_files.Docx, what: str, parts: doc_files.PageParts, before: Option<view doc_files.PageParts>) {
+    let all: [doc_files.Which; 3] = [.Default, .First, .Even]
+    for which in all {
+        let .Some(part) = parts.get(which) else { continue }
+        if before is .Some(old) { if old.get(which) == .Some(part.clone()) { continue } }
+        let lines: Vec<str> = []
+        if docx.tree_of(part) is .Some(tree) {
+            let blocks = docx.part_blocks(tree)
+            let none = NoteNumbers.new()
+            let line = ""
+            doc_layout.each_para(blocks) { p =>
+                line.clear()
+                push_shown(mut line, p, none, .Annotated)
+                let text = line.replace("\t", " \u{2192} ")
+                let shown = trimmed(text)
+                if !shown.is_empty() { lines.push("[${p.id}] $shown") }
+            }
+        }
+        out.push("   ${if which == .Default { "" } else { "${which.name()} page " }}$what: ${if lines.is_empty() { "empty" } else { std.text.join(lines, "; ") }}\n")
+    }
+}

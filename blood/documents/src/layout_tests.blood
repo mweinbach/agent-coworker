@@ -1,0 +1,103 @@
+namespace documents
+
+fn repeated(text: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(text) }
+    out
+}
+
+test "a heading stays with the text after it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Text that leaves room for one more line or so at the bottom of the page.
+        for lines in 24..34 {
+            let file = document("${repeated("x\n\n", lines)}# Head\n\nfirst\n\n# Other")?
+            let starts = starts_of(file)?
+            let all = open(file)?.docx.body_blocks()
+            assert starts.get_cloned("${all[lines].id()}") == starts.get_cloned("${all[lines + 1].id()}")
+            assert starts.contains("${all[lines].id()}")
+        }
+    }
+}
+
+test "headings of tables repeat on every page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let rows = ""
+        for n in 0..90 { rows.push("| row $n | $n |\n") }
+        let fonts = new_fonts()
+        let laid = lay_out(mut fonts, document("| Name | Number |\n|---|---|\n$rows")?, drawing.PageSelection.all(), doc_layout.Options {}, quiet())?
+        assert laid.total >= 3 && laid.pages.len() == laid.total
+        let all = ""
+        for page in laid.pages {
+            let text = page.page.text()
+            assert text.contains("Number")
+            all.push(text)
+        }
+        for n in 0..90 { assert all.contains("row $n") }
+    }
+}
+
+test "a cell inside a cell inside a cell ends somewhere" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "<w:p/>"
+        for _ in 0..80 { body = "<w:tbl><w:tr><w:tc>$body<w:p/></w:tc></w:tr></w:tbl>" }
+        let file = with_body(body)?
+        assert page_count(file)? >= 1
+        assert to_text(file)?.ends_with("\n")
+        assert blocks(open(file)?.docx, .All, ReadOptions { formatting: true })?.starts_with("Blocks 1-")
+    }
+}
+
+/// Chapters that are longer than a page, with a picture of what is on which page.
+fn chapters(count: u64) -> str {
+    let out = ""
+    for n in 1..count + 1 { out.push("# Chapter $n\n\n${repeated("Some words that fill a line of this page more or less, and then some more of them. ", 20)}\n\n${repeated("short\n\n", 25)}") }
+    out
+}
+
+test "pages read alone are the same as those of the whole document" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let rows = ""
+        for n in 0..150 { rows.push("| row $n | $n |\n") }
+        let file = document("${chapters(6)}| a | b |\n|---|---|\n$rows\n${repeated("a very long paragraph ", 2500)}\n\n${chapters(6)}")?
+        let full = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+        full.finish(mut fonts, quiet())?
+        let count = full.pages.len()
+        assert count > 20
+        for first in 1..count + 1 {
+            for last in first..std.num.min(first + 2, count + 1) {
+                let part = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+                let read = part.blocks_on_pages(mut fonts, first, last, ReadOptions {}, quiet())?
+                assert read == full.blocks_on_pages(mut fonts, first, last, ReadOptions {}, quiet())?
+            }
+        }
+        // The first pages don't wait for the last ones.
+        let part = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+        assert part.blocks_on_pages(mut fonts, 1, 1, ReadOptions {}, quiet())?.contains("Chapter 1\n")
+        assert !part.pages.is_complete()
+        assert message_of(try part.blocks_on_pages(mut fonts, 500, 501, ReadOptions {}, quiet())) == "There is no page 500: the document has $count pages."
+        assert message_of(try part.blocks_on_pages(mut fonts, 3, 2, ReadOptions {}, quiet())) == "There is no page 3: the document has $count pages."
+        assert message_of(try part.blocks_on_pages(mut fonts, 0, 2, ReadOptions {}, quiet())) == "There is no page 0: the document has $count pages."
+    }
+}
+
+test "long work ends when somebody cancels it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let file = document(chapters(3))?
+        let stopped = quiet()
+        stopped.stop()
+        assert message_of(try lay_out(mut fonts, file, drawing.PageSelection.all(), doc_layout.Options {}, stopped)) == office_files.STOPPED
+        assert message_of(try to_pdf(mut fonts, file, "a.docx", "all", stopped)) == office_files.STOPPED
+        assert message_of(try read_file(mut fonts, file, "a.docx", ReadRequest {}, stopped)) == office_files.STOPPED
+        assert message_of(try read_file(mut fonts, file, "a.docx", ReadRequest { pages: .Some("2") }, stopped)) == office_files.STOPPED
+        assert message_of(try draw_pages(mut fonts, file, DrawRequest {}, stopped)) == office_files.STOPPED
+        let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some("# One") }
+        assert message_of(try create_file(mut fonts, spec, doc_edit.EditOptions {}, stopped)) == office_files.STOPPED
+        // In steps it takes several of them, and gives the same.
+        let l = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+        let steps: u64 = 1
+        while !l.go_on(mut fonts, 500) { steps += 1 }
+        assert steps > 3 && l.pages.len() == page_count(file)?
+    }
+}

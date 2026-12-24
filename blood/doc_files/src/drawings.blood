@@ -289,7 +289,9 @@ fn vml_color(raw: str) -> Option<drawing.Color> {
     let word = std.text.ascii_lower_str(words[0])
     if drawing.Color.from_hex(word) is .Some(color) { return .Some(color) }
     if word.len() == 4 && word.starts_with("#") {
-        return drawing.Color.from_hex("${word[1..2]}${word[1..2]}${word[2..3]}${word[2..3]}${word[3..4]}${word[3..4]}")
+        let twice = std.bytes.Bytes.new()
+        for i in 1u64..4 { for _ in 0..2 { twice.push_byte(word.byte(i)) } }
+        return drawing.Color.from_hex(twice.to_str() catch { std.Malformed { .. } => return .None })
     }
     match word {
         "black" => .Some(drawing.BLACK)

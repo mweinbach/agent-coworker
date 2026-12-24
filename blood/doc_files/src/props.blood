@@ -3,7 +3,7 @@ namespace doc_files
 /// Twentieths of a point, or a measurement with a unit in strict files, as points.
 pub fn twips(raw: str) -> Option<f64> {
     let text = raw.trim()
-    if text.len() > 2 {
+    if text.len() > 2 && text.is_char_boundary(text.len() - 2) {
         let scale = unit_scale(text[text.len() - 2..])
         if scale > 0.0 { return sane(office_files.number_of(text[..text.len() - 2])? * scale) }
     }

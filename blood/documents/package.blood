@@ -9,6 +9,8 @@ Package {
         Dep { name: "drawing" }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_text" }
+        Dep { name: "drawing_pdf" }
+        Dep { name: "drawing_raster" }
         Dep { name: "office_files" }
         Dep { name: "doc_files" }
         Dep { name: "doc_edit" }

@@ -47,7 +47,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `slide_edit` | `slides/edit` and `create` | 3 |
 | `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | Done |
 | `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session`, `guard` | 4 |
-| `documents`, `presentations`, `workbooks` | What joins the packages of one kind of file, for all its formats: `mod`, `read`, `plain` and `convert` in `docs/`; `mod` and `read` in `slides/`; `mod` and `convert` in `sheets/` | 4 |
+| `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
+| `presentations`, `workbooks` | The same for the other two: `mod` and `read` in `slides/`; `mod` and `convert` in `sheets/` | 4 |
 | `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks (`caps: [.Fs]`) | 4 |
 
 ## Rules

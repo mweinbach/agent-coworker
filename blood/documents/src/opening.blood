@@ -1,0 +1,100 @@
+// Opens files of all formats as Word documents.
+
+namespace documents
+
+/// A document that is open, and what it is from.
+pub struct Opened {
+    pub docx: doc_files.Docx
+    /// What a reader would miss in it, in sentences. Only files of other formats have these.
+    pub notes: Vec<str>
+}
+
+/// A `.docx` that was made of a file of another format.
+pub struct Converted {
+    pub bytes: Vec<u8>
+    /// See [[Opened.notes]].
+    pub notes: Vec<str>
+}
+
+priv struct Read { parts: doc_files.wml.Parts, notes: Vec<str> }
+
+/// Reads a `.doc`, `.rtf` or `.odt` file. None when it is none of these, going by its contents.
+fn read_other(bytes: [u8]) -> Option<Read> fails { Error } {
+    try {
+        if doc_older.is_doc(bytes) {
+            let doc_older.Document { parts, notes } = doc_older.read(bytes) catch { doc_files.Error { message } => fail unread(bytes, message) }
+            return .Some(Read { parts, notes })
+        }
+        if doc_rtf.is_rtf(bytes) {
+            let doc_rtf.Converted { parts, notes } = doc_rtf.read(bytes)?
+            return .Some(Read { parts, notes })
+        }
+        if doc_odt.is_odt(bytes) {
+            let doc_odt.Converted { parts, notes } = doc_odt.read(bytes)?
+            return .Some(Read { parts, notes })
+        }
+    } catch {
+        doc_files.Error { message } => fail Error { message }
+        Error { message } => fail Error { message }
+    }
+    .None
+}
+
+/// Why a `.doc` file can't be read. Older workbooks and presentations are compound files too, so they get this far.
+priv fn unread(bytes: [u8], why: str) -> Error {
+    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return Error { message: "$why" } }
+    if file.has("WordDocument") || file.has("EncryptedPackage") { return Error { message: "$why" } }
+    if file.has("Workbook") || file.has("Book") { return error("This is not a Word document: it is a workbook.") }
+    if file.has("PowerPoint Document") { return error("This is not a Word document: it is a presentation.") }
+    Error { message: "$why" }
+}
+
+/// Whether [[to_docx]] has something to do, going by the contents.
+pub fn is_convertible(bytes: [u8]) -> bool { doc_older.is_doc(bytes) || doc_rtf.is_rtf(bytes) || doc_odt.is_odt(bytes) }
+
+/// Makes a Word document of a `.doc`, `.rtf` or `.odt` file. None when it is none of these, going by its contents.
+pub fn to_docx(bytes: [u8]) -> Option<Converted> fails { Error } {
+    let .Some(read) = read_other(bytes)? else { return .None }
+    let Read { parts, notes } = move read
+    .Some(Converted { bytes: doc_files.wml.Parts.build(move parts) catch { doc_files.Error { message } => fail Error { message } }, notes })
+}
+
+/// Opens a file of any of these formats. The formats are told apart by the contents, so a wrong ending does no harm.
+pub fn open(bytes: [u8]) -> Opened fails { Error } {
+    if to_docx(bytes)? is .Some(made) {
+        let Converted { bytes: file, notes } = move made
+        return Opened { docx: open_docx(move file)?, notes }
+    }
+    Opened { docx: open_docx(bytes.to_vec())?, notes: [] }
+}
+
+fn open_docx(move bytes: Vec<u8>) -> doc_files.Docx fails { Error } {
+    doc_files.Docx.open(move bytes) catch { doc_files.Error { message } => fail Error { message } }
+}
+
+/// The text alone of a `.doc`, `.rtf` or `.odt` file, in lines. None when it is none of these.
+///
+/// It takes less of a file than [[open]], so this works for some that are too long or too damaged for that.
+pub fn plain_text(bytes: [u8]) -> Option<str> fails { Error } {
+    try {
+        if doc_older.is_doc(bytes) {
+            let text = doc_older.plain_text(bytes) catch { doc_files.Error { message } => fail unread(bytes, message) }
+            return .Some(doc_files.wml.tidy(text))
+        }
+        if doc_rtf.is_rtf(bytes) { return .Some(doc_files.wml.tidy(doc_rtf.plain_text(bytes, doc_files.MAX_BODY))) }
+        if doc_odt.is_odt(bytes) { return .Some(doc_odt.plain_text(bytes)?) }
+    } catch {
+        doc_files.Error { message } => fail Error { message }
+        Error { message } => fail Error { message }
+    }
+    .None
+}
+
+/// What is in a file as Markdown, for reading.
+pub fn to_text(bytes: [u8]) -> str fails { Error } {
+    let why = try {
+        return to_markdown(open(bytes)?.docx)
+    } catch { Error { message } => message }
+    // One that is too long to show with its formatting can still be read.
+    plain_text(bytes)? ?? fail Error { message: why }
+}

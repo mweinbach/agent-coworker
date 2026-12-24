@@ -3,6 +3,8 @@ namespace doc_edit
 
 fn body_xml(d: doc_files.Docx) -> str { d.package.trees[d.main].outer(d.body()) }
 
+fn plain_para(text: str) -> str { "<w:p><w:r><w:t>$text</w:t></w:r></w:p>" }
+
 /// Puts other XML in place of what is in the body.
 fn with_body(bytes: [u8], inner: str) -> Vec<u8> fails { Error, office_files.Error } {
     let p = office_files.Package.open(bytes.to_vec(), .Word)?
@@ -168,6 +170,16 @@ test "the id of a table works through a list of operations" {
     let edited = run_sample(bytes, "[{'op': 'insert_rows', 'table': '$t', 'after_row': 0, 'rows': [['top']]}, {'op': 'set_cells', 'table': '$t', 'cells': [{'row': 3, 'column': 1, 'text': '2'}]}]", false)?
     assert shown(edited.docx).starts_with("| top |\n| A |\n| 2 |")
     assert ids_of(edited.bytes)?.contains(edited.outcomes[1].blocks[0])
+}
+
+test "a comment is about all of the text from its beginning to its end" {
+    let bytes = sample("one")?
+    let edited = run_sample(bytes, "[{'op': 'add_comment', 'block': '${ids_of(bytes)?[0]}', 'text': 'All of it'}]", false)?
+    let long = with_body(edited.bytes, "<w:p><w:r><w:t>zero </w:t></w:r><w:commentRangeStart w:id=\"0\"/><w:r><w:t>one</w:t></w:r></w:p>${plain_para("two")}<w:tbl><w:tr><w:tc>${plain_para("three")}</w:tc></w:tr></w:tbl><w:p><w:r><w:t>four</w:t></w:r><w:commentRangeEnd w:id=\"0\"/><w:r><w:commentReference w:id=\"0\"/><w:t> five</w:t></w:r></w:p>")?
+    let found = comments(open_file(long)?)
+    assert found.len() == 1
+    assert found[0].quote == "one two three four"
+    assert found[0].block == .Some(ids_of(long)?[0].clone())
 }
 
 test "comments have threads" {

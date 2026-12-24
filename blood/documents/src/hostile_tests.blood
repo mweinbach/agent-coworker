@@ -1,0 +1,180 @@
+// Files come from strangers: none of them may stop the program or take forever.
+
+namespace documents
+
+const VALUES: [str; 15] = ["-1", "0", "99999999999", "NaN", "", "1e30", "-2147483648", "65535", "inf", "9223372036854775807", "Heading1", "é", "é😀", "#é1", "10é"]
+
+const PIECES: [str; 24] = [
+    "{", "}", "\\par ", "\\cell ", "\\row ", "{\\pict ", "\\'", "\\u-10179 ", "\\uc0 ", "\\bin5 ", "{\\field ", "{\\*\\fldinst PAGEREF _Toc1", "{\\footnote ", "{\\header ", "\\trowd", "\\cellx1000 ", "\\sect ",
+    "\\page ", "\\outlinelevel0 ", "\\ls1\\ilvl8 ", "\\fs0 ", "\\paperh1 ", "\\li-99999999 ", "\\cols200 ",
+]
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+/// A number below `limit`.
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, limit: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % std.num.max(limit, 1)
+}
+
+/// Text with other values in its XML, and tags that are gone or there twice.
+fn damaged_xml(source: str, mut dice: Dice, times: u64) -> str {
+    let text = source.clone()
+    for _ in 0..=dice.roll(times) {
+        let quotes: Vec<u64> = []
+        let at: u64 = 0
+        while true {
+            at = text.find_from("=\"", at) catch { NotFound => break }
+            at += 2
+            quotes.push(at)
+        }
+        if quotes.is_empty() { return text }
+        let from = quotes[dice.roll(quotes.len())]
+        let end = text.find_from("\"", from) catch { NotFound => continue }
+        if dice.roll(3) < 2 {
+            text = "${text[0..from]}${VALUES[dice.roll(VALUES.len)]}${text[end..text.len()]}"
+            continue
+        }
+        let start = from
+        while start > 0 && text.byte(start) != '<' { start -= 1 }
+        let after = text.find_from(">", from) catch { NotFound => continue }
+        let tag = "${text[start..after + 1]}"
+        text = "${text[0..start]}${if dice.roll(2) == 0 { "$tag$tag" } else { "" }}${text[after + 1..text.len()]}"
+    }
+    text
+}
+
+/// Changes some bytes, mostly ones that aren't empty space, or cuts the end off.
+fn damage_bytes(mut bytes: Vec<u8>, mut dice: Dice) {
+    for _ in 0..=dice.roll(12) {
+        let at = dice.roll(bytes.len())
+        for _ in 0..100 { if bytes[at] == 0 { at = dice.roll(bytes.len()) } }
+        bytes[at] = [255u8, 0u8, dice.roll(256).to_u8()][dice.roll(3)]
+    }
+    if dice.roll(30) == 0 { bytes.truncate(dice.roll(bytes.len())) }
+}
+
+/// Puts a file through all that this package does. Gives how many of the calls did something.
+fn run_through(mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, seed: u64) -> u64 needs { drawing_fonts.FontFiles } fails { doc_edit.Error, std.json.Bad } {
+    let done: u64 = 0
+    let none = quiet()
+    let _ = is_convertible(bytes)
+    if (try to_docx(bytes)).is_ok() { done += 1 }
+    if (try plain_text(bytes)).is_ok() { done += 1 }
+    if (try to_text(bytes)).is_ok() { done += 1 }
+    let every = ReadOptions { formatting: true, comments: true, changes: true, limit: seed % 5 * 9000 }
+    for request in [
+        ReadRequest { options: every }, ReadRequest { pages: .Some("${seed % 3 + 1}-${seed % 5 + 1}"), options: every }, ReadRequest { block: .Some("e"), options: every },
+        ReadRequest { start: .Some(seed % 4), count: .Some(3), options: every },
+    ] { if (try read_file(mut fonts, bytes, name, request, none)).is_ok() { done += 1 } }
+    if seed % 4 == 0 {
+        if (try to_pdf(mut fonts, bytes, name, "all", none)).is_ok() { done += 1 }
+        if (try draw_pages(mut fonts, bytes, DrawRequest { pages: .Some("1,last"), dpi: 36.0, show_changes: true }, none)).is_ok() { done += 1 }
+    }
+    let ops = ops_of("[{'op': 'insert', 'at': 'start', 'blocks': [{'type': 'table_of_contents'}]}, {'op': 'insert', 'at': 'end', 'markdown': '# New\\n\\n- a\\n\\n| a |\\n|---|\\n| b |'}]")?
+    let edited = try edit_file(mut fonts, bytes, name, if is_older_name(name) { "new.docx" } else { name }, ops, doc_edit.EditOptions { track: .Some(seed % 2 == 0) }, none)
+    if edited is .Ok(saved) {
+        // What was saved opens again.
+        if message_of(try open(saved.bytes)) == "no error" { done += 1 }
+    }
+    done
+}
+
+test "nothing in a damaged .docx stops the program" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let spec = doc_edit.NewDocument {
+            table_of_contents: true, header: .Some(doc_edit.BandSpec { left: .Some("{PAGE}") }),
+            markdown: .Some("# Title\n\ntext **bold** <a@b.c>\n\n1. a\n2. b\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n# Next\n\nmore"),
+        }
+        let whole = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?.bytes
+        let docx = open(whole)?.docx
+        let names = ["word/document.xml", "word/styles.xml", "word/numbering.xml", "word/settings.xml", "word/_rels/document.xml.rels", "[Content_Types].xml"]
+        let sources: Vec<str> = []
+        for name in names { sources.push(part_text(docx, name)?) }
+        let done: u64 = 0
+        for round in 0u64..240u64 {
+            let dice = Dice { state: round * 7919 + 0x12345678 }
+            let which = if round % 2 == 0 { 0 } else { round % names.len }
+            let damaged = damaged_xml(sources[which], mut dice, 5)
+            done += run_through(mut fonts, with_part(whole, names[which], bytes_of(damaged))?, "a.docx", round)?
+        }
+        assert done > 1200
+        // And the archive itself.
+        for round in 0u64..60u64 {
+            let bytes = whole.clone()
+            damage_bytes(mut bytes, mut Dice { state: round + 99991 })
+            let _ = run_through(mut fonts, bytes, "a.docx", round)?
+        }
+    }
+}
+
+test "nothing in a damaged .doc stops the program" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let archive = office_files.Archive.open(office_fixtures.bytes("interop/doc_older/files.zip")?, .Document)?
+        let files: Vec<Vec<u8>> = [office_fixtures.bytes("made-by-textutil.doc")?]
+        for name in ["wild_3.doc", "early_2.doc", "wild_11.doc", "early_7.doc"] { files.push(archive.read(name)?) }
+        let done: u64 = 0
+        for round in 0u64..120u64 {
+            let bytes = files[round % files.len()].clone()
+            damage_bytes(mut bytes, mut Dice { state: round + 0x2545f491 })
+            done += run_through(mut fonts, bytes, "a.doc", round)?
+        }
+        assert done > 400
+    }
+}
+
+test "nothing in a damaged .rtf stops the program" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let done: u64 = 0
+        for round in 0u64..200u64 {
+            let dice = Dice { state: round * 104729 + 17 }
+            let text = RICH
+            for _ in 0..=dice.roll(12) {
+                let at = 6 + dice.roll(text.len() - 6)
+                let end = std.num.min(at + (if dice.roll(3) == 0 { dice.roll(20) } else { 0 }), text.len())
+                text = "${text[0..at]}${PIECES[dice.roll(PIECES.len)]}${text[end..text.len()]}"
+            }
+            done += run_through(mut fonts, bytes_of(text), "a.rtf", round)?
+        }
+        assert done > 1200
+    }
+}
+
+test "nothing in a damaged .odt stops the program" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let files = odt_files()?
+        let done: u64 = 0
+        for round in 0u64..200u64 {
+            let dice = Dice { state: round * 15485863 + 5 }
+            let file = files[round % files.len()].bytes.clone()
+            let archive = office_files.Archive.open(file.clone(), .Document)?
+            let name = if round % 4 == 3 { "styles.xml" } else { "content.xml" }
+            let source = std.text.from_utf8_slice(archive.read(name)?)?
+            done += run_through(mut fonts, with_part(file, name, bytes_of(damaged_xml(source, mut dice, 6)))?, "a.odt", round)?
+        }
+        assert done > 900
+    }
+}
+
+test "random bytes after the start of each format do no harm" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let starts: Vec<Vec<u8>> = [
+            [], bytes_of("PK\x03\x04"), bytes_of("{\\rtf1 "), [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], [0xec, 0xa5, 0xc1, 0], [0x31, 0xbe, 0, 0], [0xdb, 0xa5, 0x2d, 0],
+        ]
+        for round in 0u64..210u64 {
+            let dice = Dice { state: round * 7907 + 3 }
+            let bytes = starts[round % starts.len()].clone()
+            for _ in 0..dice.roll(3000) { bytes.push(dice.roll(256).to_u8()) }
+            let _ = run_through(mut fonts, bytes, ["a.docx", "a.doc", "a.rtf", "a.odt"][round % 4], round)?
+        }
+    }
+}

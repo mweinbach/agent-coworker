@@ -1,0 +1,266 @@
+// What the tools `doc_read`, `doc_edit`, `doc_create`, `doc_render` and `office_to_pdf` do with the bytes of a file.
+
+namespace documents
+
+/// A document whose blocks take at most this many bytes is shown whole after its outline.
+priv const SHORT_DOCUMENT: u64 = 12000
+/// Most bytes of changed blocks after an edit.
+priv const PREVIEW_LIMIT: u64 = 6000
+/// Most ids that are named for one operation.
+priv const MAX_IDS: u64 = 12
+/// Most pages that are drawn in one call, and how many when nobody says which.
+pub const MAX_DRAWN_PAGES: u64 = 8
+priv const USUAL_PAGES: u64 = 4
+
+/// What comes after the last point of a name, in lower case.
+priv fn ending_of(name: str) -> str {
+    let file = office_files.file_of(name)
+    let at = std.text.rfind(file, ".") catch { NotFound { .. } => return "" }
+    if at == 0 { "" } else { std.text.ascii_lower_str("${file[at + 1..file.len()]}") }
+}
+
+/// A name without its folder and its ending.
+priv fn stem_of(name: str) -> str {
+    let file = office_files.file_of(name)
+    let at = std.text.rfind(file, ".") catch { NotFound { .. } => return "$file" }
+    if at == 0 { "$file" } else { "${file[0..at]}" }
+}
+
+/// Whether a file with this name is only read, and changes to it go into a new `.docx`.
+pub fn is_older_name(name: str) -> bool {
+    let ending = ending_of(name)
+    ending == "doc" || ending == "rtf" || ending == "odt"
+}
+
+/// What to read of a file. Without any of the first four that is all of it, or its outline when it is long.
+pub struct ReadRequest {
+    /// See [[Part.Block]].
+    pub block: Option<str> = .None
+    pub start: Option<u64> = .None
+    pub count: Option<u64> = .None
+    /// One page or a range such as `2-4`, when there is no block.
+    pub pages: Option<str> = .None
+    pub options: ReadOptions = ReadOptions {}
+}
+
+priv fn given(text: Option<str>) -> Option<str> {
+    let .Some(raw) = text else { return .None }
+    let shown = trimmed(raw)
+    if shown.is_empty() { .None } else { .Some("$shown") }
+}
+
+/// Reads pages such as `3` or `2-4`, counted from 1.
+priv fn page_span(raw: str) -> (u64, u64) fails { Error } {
+    let parts = raw.split("-")
+    let first = whole_number(trimmed(parts[0])) ?? 0
+    let last = if parts.len() == 1 { first } else { whole_number(trimmed(parts[1])) ?? 0 }
+    if parts.len() > 2 || first == 0 || last < first { fail Error { message: "'pages' is \"$raw\"; pass one page or a range such as '2-4'." } }
+    (first, last)
+}
+
+/// Reads a file of any format as models do before they edit it. `name` is its name, which says whether it can be written.
+pub fn read_file(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, request: ReadRequest, progress: office_files.Progress,
+) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let block = given(request.block)
+    let pages: Option<(u64, u64)> = .None
+    if given(request.pages) is .Some(raw) { pages = .Some(page_span(raw)?) }
+    let opened = open(bytes) catch { Error { message } => {
+        // One that is too long to open with its formatting can still be read.
+        if is_older_name(name) { return read_lines(plain_text(bytes)? ?? fail Error { message }, request) }
+        fail Error { message }
+    } }
+    let head = ""
+    if is_older_name(name) {
+        head.push("This file stays as it is: doc_edit saves changes as a new .docx.\n")
+        if opened.docx.has_macros() { head.push("It has macros. A new file that ends in .docm keeps them, and one that ends in .docx leaves them out.\n") }
+    }
+    for note in opened.notes { head.push("Note: $note\n") }
+    let part: Part = match block {
+        .Some(wanted) => .Block { name: wanted.clone(), count: request.count }
+        .None => .From { start: request.start ?? 1, count: request.count }
+    }
+    if block.is_none() { if pages is .Some(span) {
+        let l = Layout.new(mut fonts, move opened, doc_layout.Options {})
+        head.push(l.blocks_on_pages(mut fonts, span.0, span.1, request.options, progress)?)
+        return head
+    } }
+    if block.is_some() || request.start.is_some() || request.count.is_some() {
+        head.push(blocks(opened.docx, part, request.options)?)
+        return head
+    }
+    let l = Layout.new(mut fonts, move opened, doc_layout.Options {})
+    head.push(l.outline(mut fonts, progress)?)
+    let all = l.blocks(.All, request.options)?
+    if all.len() <= SHORT_DOCUMENT { head.push("\n$all") } else {
+        head.push("\nThe document is too long to show here. Pass block (a heading), pages, or start and count to read its blocks.")
+    }
+    head
+}
+
+/// Lines of a file that has no block ids.
+priv fn read_lines(text: str, request: ReadRequest) -> str {
+    let lines = std.text.lines_views(text)
+    let first = std.num.max(request.start ?? 1, 1) - 1
+    let end = lines.len()
+    if request.count is .Some(count) { if first < end { end = first + std.num.min(count, end - first) } }
+    let out = ""
+    let last = first
+    while last < end {
+        let line = lines[last]
+        if out.len() + line.len() > request.options.limit && !out.is_empty() { break }
+        out.push(line)
+        out.push("\n")
+        last += 1
+    }
+    let head = "Text only: this file can't be opened with its blocks, or edited. Lines ${std.num.min(first + 1, lines.len())}-$last of ${lines.len()}."
+    if last < end { head.push(" Read on with start ${last + 1}.") }
+    "$head\n$out"
+}
+
+/// Checks the names for an edit before anything is read. `output` is the name of the new file, or none to change the file itself.
+pub fn check_edit_names(file: str, output: Option<str>) fails { Error } {
+    let kind = ending_of(file)
+    let is_older = is_older_name(file)
+    if !is_older && kind != "docx" && kind != "docm" && kind != "dotx" && kind != "dotm" { fail error("doc_edit changes .docx, .docm, .doc, .rtf, and .odt files.") }
+    let .Some(name) = output else {
+        if is_older { fail Error { message: "A .$kind file can't be changed itself. Pass 'output' with a new name that ends in .docx." } }
+        return
+    }
+    let new = ending_of(name)
+    if is_older && new != "docx" && new != "docm" { fail error("'output' must end in .docx, or in .docm to keep macros.") }
+    if !is_older && new != kind { fail Error { message: "'output' must end in .$kind, like the file." } }
+}
+
+/// A file that is new or changed.
+pub struct SavedFile {
+    pub bytes: Vec<u8>
+    /// The document as it is in `bytes`.
+    pub docx: doc_files.Docx
+    /// What was done, for a model.
+    pub report: str
+}
+
+/// Changes a file. One of an older format becomes a new file whose kind fits `new_name`. All operations are done, or none.
+pub fn edit_file(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, new_name: str, ops: Vec<doc_edit.Op>, move options: doc_edit.EditOptions,
+    progress: office_files.Progress,
+) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let report = ""
+    let edited = if is_older_name(name) {
+        if to_docx(bytes)? is .Some(made) {
+            let Converted { bytes: file, notes } = move made
+            for note in notes { report.push("Note: $note\n") }
+            let fitted = doc_files.fit_file_kind(move file, new_name) catch { doc_files.Error { message } => fail Error { message } }
+            apply(mut fonts, fitted, ops, options, progress)?
+        } else {
+            apply(mut fonts, bytes, ops, options, progress)?
+        }
+    } else {
+        apply(mut fonts, bytes, ops, options, progress)?
+    }
+    push_report(mut report, edited)
+    let doc_edit.Edited { bytes: file, docx, .. } = move edited
+    SavedFile { bytes: file, docx, report }
+}
+
+/// What an edit did, and how the changed blocks read now.
+priv fn push_report(mut out: str, edited: doc_edit.Edited) {
+    let changed: Vec<str> = []
+    for i in 0..edited.outcomes.len() {
+        let outcome = edited.outcomes[i]
+        out.push("${i + 1}. ${outcome.summary}")
+        let count = outcome.blocks.len()
+        for at in 0..count {
+            if at < MAX_IDS { out.push("${if at == 0 { " [" } else { ", " }}${outcome.blocks[at]}") }
+            changed.push(outcome.blocks[at].clone())
+        }
+        if count > MAX_IDS { out.push(", ${count - MAX_IDS} more") }
+        if count > 0 { out.push("]") }
+        out.push("\n")
+    }
+    for note in edited.notes { out.push("Note: $note\n") }
+    let shown = preview(edited.docx, changed, PREVIEW_LIMIT)
+    if !shown.is_empty() { out.push("\nChanged blocks now:\n$shown") }
+}
+
+/// Makes a new file. The report is its outline.
+pub fn create_file(
+    mut fonts: drawing_text.TextFonts, spec: doc_edit.NewDocument, move options: doc_edit.EditOptions, progress: office_files.Progress,
+) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let doc_edit.Edited { bytes, notes, docx, .. } = create(mut fonts, spec, options, progress)?
+    let l = Layout.new(mut fonts, Opened { docx, notes: [] }, doc_layout.Options {})
+    let report = l.outline(mut fonts, progress)?
+    for note in notes { report.push("Note: $note\n") }
+    let Layout { docx: made, .. } = move l
+    SavedFile { bytes, docx: made, report }
+}
+
+/// Which pages to draw, and how.
+pub struct DrawRequest {
+    /// Such as `1-3,5` or `2-last`, see [[parse_pages]]. The first 4 when left out.
+    pub pages: Option<str> = .None
+    /// From 36 to 200.
+    pub dpi: f64 = 96.0
+    /// Marks tracked changes in color.
+    pub show_changes: bool = false
+}
+
+pub struct DrawnPages {
+    pub pages: Vec<DrawnPage>
+    /// How many pages the document has.
+    pub total: u64
+    /// What the pictures leave out, and what got lost when the file was opened.
+    pub notes: Vec<str>
+}
+
+/// Draws some pages of a file of any format, at most [[MAX_DRAWN_PAGES]].
+pub fn draw_pages(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, progress: office_files.Progress,
+) -> DrawnPages needs { drawing_fonts.FontFiles } fails { Error } {
+    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options { show_changes: request.show_changes })
+    l.finish(mut fonts, progress)?
+    let total = l.pages.len()
+    let chosen: Vec<u64> = []
+    if given(request.pages) is .Some(raw) {
+        chosen = parse_pages(raw, total) catch {
+            Error { .. } => fail Error { message: "'pages' is \"$raw\", but the document has $total page(s). Pass pages such as '1-3,5' or '2-last'." }
+        }
+        if chosen.len() > MAX_DRAWN_PAGES { fail Error { message: "That is ${chosen.len()} pages; doc_render draws at most $MAX_DRAWN_PAGES per call." } }
+        if chosen.is_empty() { fail error("'pages' names no page.") }
+    } else {
+        for i in 0..std.num.min(total, USUAL_PAGES) { chosen.push(i) }
+    }
+    let dpi = if request.dpi >= 36.0 { std.f64.min(request.dpi, 200.0) } else { 36.0 }
+    let pages: Vec<DrawnPage> = []
+    for at in chosen { if l.page_png(mut fonts, at, dpi / 72.0, progress)? is .Some(page) { pages.push(move page) } }
+    let notes = l.pages.notes()
+    for note in l.notes { notes.push(note.clone()) }
+    DrawnPages { pages, total, notes }
+}
+
+pub struct PdfFile {
+    pub bytes: Vec<u8>
+    /// How many pages it has.
+    pub page_count: u64
+    /// That and its size, with a line for each thing that is left out, for a model.
+    pub report: str
+}
+
+/// Writes pages of a file of any format as a PDF. `name` is the name of the file, and gives the PDF its title. For `pages` see
+/// [[parse_pages]].
+pub fn to_pdf(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, progress: office_files.Progress,
+) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
+    l.finish(mut fonts, progress)?
+    let chosen = find_pages(pages, l.pages.len()) catch { PagesError { message, is_outside } => {
+        let e = PagesError { message, is_outside }
+        fail Error { message: "'pages' is not valid: ${e.with_code()}" }
+    } }
+    let out = l.to_pdf(mut fonts, chosen, drawing_pdf.Info { title: .Some(stem_of(name)) }, progress)?
+    let report = "${chosen.len()} page(s), ${(out.len() + 1023) / 1024} KB."
+    for note in l.pages.notes() { report.push("\nNote: $note") }
+    for note in l.notes { report.push("\nNote: $note") }
+    PdfFile { bytes: out, page_count: chosen.len(), report }
+}

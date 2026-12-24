@@ -1,0 +1,71 @@
+/// How quick long documents are. `blood bench -k documents`.
+namespace documents
+
+priv const WORDS: str = "the plan for next year says that costs of the new house grow slower than rent and people like it when rooms have light "
+
+/// About 750 pages of text with 140 headings.
+priv fn long_text() -> str {
+    let out = ""
+    for n in 0..7000 {
+        if n % 50 == 0 { out.push("# Chapter ${n / 50 + 1}\n\n") }
+        out.push("$WORDS**bold** $WORDS*red* café $WORDS\n\n")
+    }
+    out
+}
+
+priv fn long_document() -> Vec<u8> {
+    let spec = doc_edit.NewDocument { markdown: .Some(long_text()) }
+    let made = doc_edit.create(spec, doc_edit.EditOptions {}) catch { doc_edit.Error { .. } => return [] }
+    made.bytes.clone()
+}
+
+/// A table with 50,000 cells.
+priv fn long_table() -> Vec<u8> {
+    let row = "\\trowd"
+    let cells = ""
+    for i in 1..11 {
+        row.push("\\cellx${i * 900}")
+        cells.push("$i.5\\cell ")
+    }
+    let out = "{\\rtf1\\ansi"
+    for _ in 0..5000 { out.push("$row\\pard\\intbl $cells\\row\n") }
+    out.push("}")
+    std.bytes.of_str(out)
+}
+
+/// Does something with a file again and again.
+priv fn again_and_again(mut b: std.perf.Bencher, bytes: Vec<u8>, run: ([u8], mut drawing_text.TextFonts) -> u64) -> u64 {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(run(bytes, mut fonts)) }
+    acc
+}
+
+pub fn bench_markdown_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
+    provide { drawing_fonts.FontFiles.Nothing } { again_and_again(mut b, long_document()) { bytes, _ => try { to_text(bytes)?.len() } catch { Error { .. } => 0 } } }
+}
+
+pub fn bench_blocks_of_a_long_table(mut b: std.perf.Bencher) -> u64 {
+    let every = ReadOptions { formatting: true, comments: true, changes: true, limit: 1099511627776 }
+    provide { drawing_fonts.FontFiles.Nothing } { again_and_again(mut b, long_table()) { bytes, _ => try { blocks(open(bytes)?.docx, .All, every)?.len() } catch { Error { .. } => 0 } } }
+}
+
+pub fn bench_three_pages_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
+    let request = ReadRequest { pages: .Some("500-502") }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        again_and_again(mut b, long_document()) { bytes, fonts => try { read_file(mut fonts, bytes, "a.docx", request, office_files.Progress.new())?.len() } catch { Error { .. } => 0 } }
+    }
+}
+
+pub fn bench_pdf_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        again_and_again(mut b, long_document()) { bytes, fonts => try { to_pdf(mut fonts, bytes, "a.docx", "all", office_files.Progress.new())?.bytes.len() } catch { Error { .. } => 0 } }
+    }
+}
+
+pub fn bench_contents_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
+    let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(long_text()) }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        again_and_again(mut b, []) { _, fonts => try { create(mut fonts, spec, doc_edit.EditOptions {}, office_files.Progress.new())?.bytes.len() } catch { Error { .. } => 0 } }
+    }
+}

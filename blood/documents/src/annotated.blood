@@ -1,0 +1,349 @@
+// Blocks with their ids, as models read them before they edit a document.
+
+namespace documents
+
+/// Which blocks to read. Numbers count from 1, and 0 is taken for 1.
+@derive(Eq, Show)
+pub enum Part {
+    All,
+    /// The id of a block or of a paragraph in it, or the text of a heading. A heading brings everything under it, when there
+    /// is no count.
+    Block { name: str, count: Option<u64> },
+    From { start: u64, count: Option<u64> },
+}
+
+/// How closely to read.
+@derive(Copy, Eq, Show)
+pub struct ReadOptions {
+    /// Shows the formatting of runs and paragraphs, and the ids of paragraphs in cells.
+    pub formatting: bool = false
+    pub comments: bool = false
+    pub changes: bool = false
+    /// Most bytes to give, but at least 1000.
+    pub limit: u64 = 30000
+}
+
+/// Blocks of the body: from the first up to the one before `end`, counted from 0.
+@derive(Copy, Eq, Show)
+struct Blocks { start: u64, end: u64 }
+
+/// Reads blocks with their ids.
+pub fn blocks(docx: doc_files.Docx, part: Part, options: ReadOptions) -> str fails { Error } {
+    let all = docx.body_blocks()
+    let picked = pick(all, part)?
+    read_blocks(docx, all, picked, options)
+}
+
+priv fn pick(all: [doc_files.Block], part: Part) -> Blocks fails { Error } {
+    let total = all.len()
+    let (first, wanted) = match part {
+        .All => (1u64, Option<u64>.None)
+        .Block { name, count } => {
+            let wanted = trimmed(name)
+            if !wanted.is_empty() { return pick_named(all, wanted, count)? }
+            (1u64, count)
+        }
+        .From { start, count } => (std.num.max(start, 1), count)
+    }
+    if first > std.num.max(total, 1) { fail Error { message: "There is no block $first: the document has ${plural(total, "block")}." } }
+    Blocks { start: first - 1, end: match wanted { .Some(count) => end_after(first - 1, count, total), .None => total } }
+}
+
+/// The end of a number of blocks, which is at least one.
+priv fn end_after(start: u64, count: u64, total: u64) -> u64 { start + std.num.min(std.num.max(count, 1), total - start) }
+
+priv fn pick_named(all: [doc_files.Block], wanted: str, count: Option<u64>) -> Blocks fails { Error } {
+    let .Some(index) = find_id(all, wanted) ?? find_heading(all, std.text.lower(wanted)) else {
+        fail Error { message: "There is no block or heading \"$wanted\". Read the outline to see the headings and their ids." }
+    }
+    if count is .Some(n) { return Blocks { start: index, end: end_after(index, n, all.len()) } }
+    let .Some(level) = level_of(all[index]) else { return Blocks { start: index, end: index + 1 } }
+    for i in index + 1..all.len() { if level_of(all[i]) is .Some(other) { if other <= level { return Blocks { start: index, end: i } } } }
+    Blocks { start: index, end: all.len() }
+}
+
+priv fn level_of(block: doc_files.Block) -> Option<u64> { if block.para() is .Some(p) { p.props.outline } else { .None } }
+
+/// The block with this id, or with a paragraph in it that has the id. None inside is for none.
+priv fn find_id(all: [doc_files.Block], wanted: str) -> Option<Option<u64>> {
+    for i in 0..all.len() {
+        let is_it = std.text.eq_ignore_ascii_case(all[i].id(), wanted)
+        if !is_it && all[i].table().is_some() {
+            doc_layout.each_para(all[i..i + 1]) { p => if std.text.eq_ignore_ascii_case(p.id, wanted) { is_it = true } }
+        }
+        if is_it { return .Some(.Some(i)) }
+    }
+    .None
+}
+
+/// The heading with this text, or else the first one that has it in it.
+priv fn find_heading(all: [doc_files.Block], wanted: str) -> Option<u64> {
+    let near: Option<u64> = .None
+    for i in 0..all.len() {
+        let .Some(p) = all[i].para() else { continue }
+        if p.props.outline.is_none() { continue }
+        let text = std.text.lower(trimmed(p.text))
+        if text == wanted { return .Some(i) }
+        if near.is_none() && text.contains(wanted) { near = .Some(i) }
+    }
+    near
+}
+
+/// What it takes to write blocks.
+priv struct Writer {
+    docx: view doc_files.Docx
+    options: ReadOptions
+    notes: view NoteNumbers
+    /// Lines about comments and changes, by the ids of paragraphs.
+    comments: std.BTreeMap<str, Vec<str>>
+    changes: std.BTreeMap<str, Vec<str>>
+    /// A block that is longer than this many bytes needs no more of its text.
+    most: u64
+}
+
+priv fn Writer.extras(w: Writer, mut out: str, id: str, indent: str) {
+    if w.comments.get_view(id) is .Some(lines) { for i in 0..lines.len() { out.push("$indent    ${lines[i]}\n") } }
+    if w.changes.get_view(id) is .Some(lines) { for i in 0..lines.len() { out.push("$indent    ${lines[i]}\n") } }
+}
+
+/// The name of a style as people see it. None for the one that paragraphs have anyway.
+fn style_name(docx: doc_files.Docx, para: doc_files.Para) -> Option<str> {
+    let .Some(id) = para.props.style else { return .None }
+    let .Some(style) = docx.formats.styles.get(id) else { return .None }
+    if docx.formats.styles.normal is .Some(normal) { if normal == id { return .None } }
+    // Word stores the names of built-in headings in lower case.
+    if style.name.starts_with("heading ") { return .Some("Heading ${style.name["heading ".len()..style.name.len()]}") }
+    .Some("${style.name}")
+}
+
+priv fn push_flag(mut out: Vec<str>, name: str, own: Option<bool>, under: Option<bool>) {
+    let is_on = own ?? false
+    if is_on != (under ?? false) { out.push(if is_on { "$name" } else { "not $name" }) }
+}
+
+priv fn describe_run(run: doc_files.RunProps, base: doc_files.RunProps, link: Option<view str>) -> str {
+    let out: Vec<str> = []
+    push_flag(mut out, "bold", run.bold, base.bold)
+    push_flag(mut out, "italic", run.italic, base.italic)
+    push_flag(mut out, "underline", run.underline, base.underline)
+    push_flag(mut out, "strike", run.strike, base.strike)
+    push_flag(mut out, "small caps", run.small_caps, base.small_caps)
+    push_flag(mut out, "all caps", run.caps, base.caps)
+    if run.vert_align != base.vert_align {
+        if run.vert_align == .Some(.Super) { out.push("superscript") }
+        if run.vert_align == .Some(.Sub) { out.push("subscript") }
+    }
+    if run.font != base.font { if run.font is .Some(font) { out.push("font $font") } }
+    if run.size != base.size { if run.size is .Some(size) { out.push("${exact(size)} pt") } }
+    if run.color != base.color { if run.color is .Some(ink) { if ink is .Color(c) { out.push("color ${doc_files.color_hex(c)}") } } }
+    if run.highlight is .Some(ink) { if ink is .Color(_) { out.push("highlighted") } }
+    if link is .Some(address) { out.push("link $address") }
+    std.text.join(out, ", ")
+}
+
+priv fn push_length(mut out: Vec<str>, name: str, value: Option<f64>) {
+    if value is .Some(v) { if std.f64.abs(v) > 0.01 { out.push("$name ${exact(v)} pt") } }
+}
+
+priv fn describe_para(para: doc_files.Para) -> str {
+    let p = para.props
+    let out: Vec<str> = []
+    if p.justify is .Some(justify) { out.push("align ${justify.name()}") }
+    push_length(mut out, "space before", p.before)
+    push_length(mut out, "space after", p.after)
+    push_length(mut out, "left indent", p.left)
+    push_length(mut out, "right indent", p.right)
+    push_length(mut out, "first line", p.first)
+    if p.keep_next == .Some(true) { out.push("keep with next") }
+    if p.keep_lines == .Some(true) { out.push("keep together") }
+    if p.page_break_before == .Some(true) { out.push("page break before") }
+    let mark = para.mark()
+    if mark.font is .Some(font) { out.push("font $font") }
+    if mark.size is .Some(size) { out.push("${exact(size)} pt") }
+    std.text.join(out, ", ")
+}
+
+priv fn Writer.para(w: Writer, mut out: str, para: doc_files.Para, prefix: str, indent: str) {
+    out.push("$prefix[${para.id}]")
+    if style_name(w.docx, para) is .Some(style) { out.push(" <$style>") }
+    if para.label is .Some(label) {
+        out.push(" ")
+        push_indent(mut out, para.props.num_level ?? 0)
+        out.push(if label.is_bullet { "\u{2022}" } else { label.text })
+    }
+    out.push(" ")
+    push_shown(mut out, para, w.notes, .Annotated)
+    out.push("\n")
+    if para.section.is_some() { out.push("$indent    (a section ends here)\n") }
+    if w.options.formatting { w.formatting(mut out, para, indent) }
+    w.extras(mut out, para.id, indent)
+}
+
+priv fn Writer.formatting(w: Writer, mut out: str, para: doc_files.Para, indent: str) {
+    let look = describe_para(para)
+    if !look.is_empty() { out.push("$indent    paragraph: $look\n") }
+    let base = w.docx.formats.paragraph(doc_files.ParaProps { style: para.props.style.clone() }, .None).run
+    // How many characters are before this many bytes.
+    let (chars, bytes): (u64, u64) = (0, 0)
+    let start = out.len()
+    for piece in para.pieces {
+        if piece.kind != .Text { continue }
+        if out.len() - start > w.most { return }
+        let link = para.link_of(piece)
+        let run = describe_run(para.look_of(piece), base, link)
+        if run.is_empty() { continue }
+        let text = para.text_of(piece)
+        chars += count_chars(para.text[bytes..piece.start])
+        bytes = piece.start
+        out.push("$indent    $chars-${chars + count_chars(text)}: $run: \"${clip(text, 60)}\"\n")
+    }
+}
+
+priv fn Writer.table(w: Writer, mut out: str, table: doc_files.Table, prefix: str) {
+    let begin = out.len()
+    let columns = table.grid.len()
+    for row in table.rows {
+        let count: u64 = 0
+        for cell in row.cells { count += cell.span }
+        columns = std.num.max(columns, count)
+    }
+    out.push("$prefix[${table.id}] table, ${table.rows.len()} rows x $columns columns")
+    if table.style is .Some(id) { if w.docx.formats.styles.get(id) is .Some(style) { out.push(", style \"${style.name}\"") } }
+    if w.options.formatting {
+        out.push(", column widths ")
+        for i in 0..table.grid.len() { out.push("${if i > 0 { " " } else { "" }}${whole(table.grid[i])}") }
+        out.push(" pt")
+    }
+    out.push("\n")
+    for r in 0..table.rows.len() {
+        if out.len() - begin > w.most { return }
+        let row = table.rows[r]
+        out.push("    r${r + 1}${if row.is_header { " (header)" } else { "" }}")
+        let column: u64 = 0
+        for cell in row.cells {
+            while column < cell.column {
+                out.push(" |")
+                column += 1
+            }
+            out.push(" | ")
+            if cell.rows == 0 { out.push("^") } else { push_cell(mut out, cell.blocks, w.notes, .Annotated) }
+            for _ in 1..std.num.max(cell.span, 1) { out.push(" | <") }
+            column += cell.span
+        }
+        out.push("\n")
+        if w.options.formatting {
+            for cell in row.cells {
+                if cell.rows == 0 { continue }
+                let place = "      r${r + 1} c${cell.column + 1} "
+                for block in cell.blocks {
+                    if out.len() - begin > w.most { return }
+                    if block.para() is .Some(p) { w.para(mut out, p, place, "      ") } else if block.table() is .Some(t) { w.table(mut out, t, place) }
+                }
+            }
+        } else if !w.comments.is_empty() || !w.changes.is_empty() {
+            for cell in row.cells { doc_layout.each_para(cell.blocks) { p => w.extras(mut out, p.id, "  ") } }
+        }
+    }
+}
+
+/// The lines of a block. They end early once there are more than [[Writer.most]] bytes.
+priv fn Writer.block(w: Writer, block: doc_files.Block, number: u64) -> str {
+    let out = ""
+    if block.para() is .Some(p) { w.para(mut out, p, "$number ", "") } else if block.table() is .Some(t) { w.table(mut out, t, "$number ") }
+    out
+}
+
+priv fn add_line(mut lines: std.BTreeMap<str, Vec<str>>, id: str, move line: str) {
+    let list = lines.remove(id) ?? []
+    list.push(line)
+    lines.insert("$id", list)
+}
+
+priv fn comment_lines(threads: Vec<doc_edit.Comment>) -> std.BTreeMap<str, Vec<str>> {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..threads.len() { if !places.contains(threads[i].id) { places.insert(threads[i].id.clone(), i) } }
+    for c in threads {
+        let block = c.block.clone()
+        let what = "comment ${c.id}${if c.is_resolved { ", resolved" } else { "" }}"
+        if c.parent is .Some(parent) {
+            what = "reply ${c.id} to $parent"
+            if block.is_none() { if places.get_cloned(parent) is .Some(owner) { block = threads[owner].block.clone() } }
+        }
+        let .Some(id) = block else { continue }
+        let on = if c.quote.is_empty() || c.parent.is_some() { "" } else { " on \"${clip(c.quote, 80)}\"" }
+        add_line(mut out, id, "($what by ${c.author}$on: ${c.text.replace("\n", " ")})")
+    }
+    out
+}
+
+priv fn change_lines(tracked: Vec<doc_edit.Tracked>) -> std.BTreeMap<str, Vec<str>> {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for c in tracked {
+        let .Some(id) = c.block else { continue }
+        let text = if c.text.is_empty() { "" } else { ": \"${clip(c.text, 200)}\"" }
+        add_line(mut out, id, "(change ${c.id}, ${c.kind} by ${c.author}$text)")
+    }
+    out
+}
+
+fn read_blocks(docx: doc_files.Docx, all: [doc_files.Block], picked: Blocks, options: ReadOptions) -> str {
+    let threads = doc_edit.comments(docx)
+    let tracked = doc_edit.changes(docx)
+    let limit = std.num.max(options.limit, 1000)
+    let notes = NoteNumbers.of(all)
+    let w = Writer {
+        docx, options, notes, comments: if options.comments { comment_lines(threads) } else { std.BTreeMap.new() },
+        changes: if options.changes { change_lines(tracked) } else { std.BTreeMap.new() }, most: limit,
+    }
+    let out = ""
+    let last = picked.start
+    let is_cut = false
+    for i in picked.start..picked.end {
+        let text = w.block(all[i], i + 1)
+        if !out.is_empty() && out.len() + text.len() > limit { break }
+        last = i + 1
+        if text.len() > limit {
+            out.push(text[0..text.floor_char_boundary(limit)])
+            out.push("\n")
+            is_cut = true
+            break
+        }
+        out.push(text)
+    }
+    let head = "Blocks ${std.num.min(picked.start + 1, all.len())}-$last of ${all.len()}."
+    if is_cut { head.push(" Block $last is too long to show in full.") }
+    if last < picked.end { head.push(" Cut short: read on with start ${last + 1}.") }
+    if !options.comments && !threads.is_empty() { head.push(" ${plural(threads.len(), "comment")} not shown; pass comments: true.") }
+    if !options.changes && !tracked.is_empty() {
+        head.push(" ${plural(tracked.len(), "tracked change")} shown as if accepted; pass changes: true to list them.")
+    }
+    if out.contains(" | ^") || out.contains(" | <") { head.push(" In tables, < belongs to the cell on its left and ^ to the cell above.") }
+    let whole_text = "$head\n$out"
+    if picked.start == 0 && last == all.len() && notes.len() > 0 {
+        whole_text.push("\n")
+        push_notes(mut whole_text, docx, notes, .Annotated)
+    }
+    whole_text
+}
+
+/// The lines of some blocks as [[blocks]] shows them, to check an edit. `ids` are of blocks, or of paragraphs in them.
+pub fn preview(docx: doc_files.Docx, ids: [str], limit: u64) -> str {
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in ids { let _ = wanted.insert(id.clone()) }
+    if wanted.is_empty() { return "" }
+    let all = docx.body_blocks()
+    let notes = NoteNumbers.of(all)
+    let w = Writer { docx, options: ReadOptions {}, notes, comments: std.BTreeMap.new(), changes: std.BTreeMap.new(), most: limit }
+    let out = ""
+    let left: u64 = 0
+    for i in 0..all.len() {
+        let is_wanted = wanted.contains(all[i].id())
+        if !is_wanted && all[i].table().is_some() { doc_layout.each_para(all[i..i + 1]) { p => if wanted.contains(p.id) { is_wanted = true } } }
+        if !is_wanted { continue }
+        let text = w.block(all[i], i + 1)
+        if out.len() + text.len() > limit { left += 1 } else { out.push(text) }
+    }
+    if left > 0 { out.push("${plural(left, "changed block")} more not shown.\n") }
+    out
+}

@@ -1,0 +1,36 @@
+namespace documents
+
+test "white space at both ends goes away" {
+    assert trimmed("\u{a0} a b \u{2003}\n") == "a b"
+    assert trimmed_end(" a\u{b}\u{3000}") == " a"
+    assert trimmed("\u{85}\u{2028}") == ""
+    assert trimmed("") == ""
+}
+
+test "a text is cut after some characters on one line" {
+    assert clip("  a \n b\u{a0}c ", 60) == "a b c"
+    assert clip("abc", 3) == "abc"
+    assert clip("abc ", 3) == "abc"
+    assert clip("abcd", 3) == "abc\u{2026}"
+    assert clip("ab cd", 3) == "ab \u{2026}"
+    assert clip("ab cd", 2) == "ab\u{2026}"
+    assert clip("äöü€😀", 4) == "äöü€\u{2026}"
+}
+
+test "lengths are written as in Rust" {
+    assert exact(11.0) == "11"
+    assert exact(10.5) == "10.5"
+    assert exact(0.05) == "0.05"
+    assert exact(-7.2) == "-7.2"
+    assert exact(1584.0) == "1584"
+    assert exact(100000.0) == "100000"
+    assert exact(12345678.0) == "12345678"
+    assert exact(1.0 / 3.0) == "0.33333334"
+    assert exact(0.0) == "0"
+    assert exact(0.000001234) == "0.000001234"
+    assert exact(123000000000.0) == "123000000000"
+    assert whole(0.5) == "0"
+    assert whole(1.5) == "2"
+    assert whole(612.0) == "612"
+    assert whole(-0.2) == "-0"
+}

@@ -1,0 +1,146 @@
+namespace documents
+
+const RICH: str = "{\\rtf1\\ansi\\ansicpg1252{\\fonttbl{\\f0 Arial;}}\\pard\\s1\\outlinelevel0\\b First part\\b0\\par\\pard Some text.\\par\\page\\pard\\outlinelevel0 Second part\\par\\pard The end.\\par}"
+
+/// An OpenDocument text with a heading and a paragraph.
+fn open_text() -> Vec<u8> fails { office_files.Error } {
+    let w = office_files.ArchiveWriter.new()
+    w.add("mimetype", bytes_of("application/vnd.oasis.opendocument.text"), false)
+    w.add("content.xml", bytes_of("<office:document-content xmlns:office=\"o\" xmlns:text=\"t\"><office:body><office:text><text:h text:outline-level=\"1\">First part</text:h><text:p>Some text.</text:p></office:text></office:body></office:document-content>"), true)
+    w.finish(bytes_of(""))?
+}
+
+fn ops_of(text: str) -> Vec<doc_edit.Op> fails { doc_edit.Error, std.json.Bad } { doc_edit.read_ops(std.json.Value.parse(text.replace("'", "\""))?)? }
+
+const NO_PAGE: str = "pass one page or a range such as '2-4'."
+
+test "a short file is read whole after its outline" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let read = read_file(mut fonts, document("# One\n\ntext\n\n# Two")?, "a.docx", ReadRequest {}, quiet())?
+        assert read.starts_with("1 page, 3 blocks, 3 words, 0 tables, 0 pictures, 0 notes\n")
+        assert read.contains("\n\nBlocks 1-3 of 3.\n1 [")
+        let long = read_file(mut fonts, document(chapters(8))?, "a.docx", ReadRequest {}, quiet())?
+        assert long.ends_with("\nThe document is too long to show here. Pass block (a heading), pages, or start and count to read its blocks.")
+        assert long.contains("Chapter 8")
+    }
+}
+
+test "a file is read by a heading, by pages and by blocks" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let file = document(chapters(4))?
+        assert read_file(mut fonts, file, "a.docx", ReadRequest { block: .Some(" chapter 2 "), pages: .Some("9") }, quiet())?.starts_with("Blocks 28-54 of 108.\n")
+        assert read_file(mut fonts, file, "a.docx", ReadRequest { start: .Some(3), count: .Some(2) }, quiet())?.starts_with("Blocks 3-4 of 108.\n")
+        // An empty name of a block is none.
+        assert read_file(mut fonts, file, "a.docx", ReadRequest { block: .Some(" "), pages: .Some(" 1 - 1 ") }, quiet())?.starts_with("Blocks 1-")
+        for pages in ["0", "2-1", "a", "1-2-3", "-2", "2-", "1.5", "99999999999999999999999"] {
+            assert message_of(try read_file(mut fonts, file, "a.docx", ReadRequest { pages: .Some(pages.clone()) }, quiet())) == "'pages' is \"$pages\"; $NO_PAGE"
+        }
+    }
+}
+
+test "older files say what can be done with them" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let stays = "This file stays as it is: doc_edit saves changes as a new .docx.\n"
+        assert read_file(mut fonts, bytes_of(RICH), "a.RTF", ReadRequest {}, quiet())?.starts_with("${stays}2 pages, ")
+        assert read_file(mut fonts, open_text()?, "a.odt", ReadRequest { start: .Some(1) }, quiet())?.starts_with("${stays}Blocks 1-2 of 2.\n1 [")
+        let macros = read_file(mut fonts, office_fixtures.bytes("macros.doc")?, "macros.doc", ReadRequest { start: .Some(1) }, quiet())?
+        assert macros.starts_with("${stays}It has macros. A new file that ends in .docm keeps them, and one that ends in .docx leaves them out.\n")
+    }
+}
+
+test "older files of all formats become new ones with changes" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let add = "[{'op': 'insert', 'at': 'start', 'markdown': '# Added\\n\\nWith *words*.'}, {'op': 'insert', 'at': 'start', 'blocks': [{'type': 'table_of_contents'}]}]"
+        let samples: Vec<(str, Vec<u8>)> = [
+            ("a.rtf", bytes_of(RICH)), ("a.odt", open_text()?), ("macros.doc", office_fixtures.bytes("macros.doc")?), ("made-by-textutil.doc", office_fixtures.bytes("made-by-textutil.doc")?),
+        ]
+        for (name, bytes) in samples {
+            let before = to_text(bytes)?
+            for new_name in ["b.docx", "b.docm"] {
+                if new_name == "b.docm" && name != "macros.doc" {
+                    let refused = try edit_file(mut fonts, bytes, name, new_name, ops_of(add)?, doc_edit.EditOptions {}, quiet())
+                    assert message_of(move refused) == "This document has no macros. Use a name that ends in .docx."
+                    continue
+                }
+                let made = edit_file(mut fonts, bytes, name, new_name, ops_of(add)?, doc_edit.EditOptions {}, quiet())?
+                let opened = open(made.bytes)?
+                assert opened.docx.has_macros() == (name == "macros.doc" && new_name == "b.docm")
+                let after = to_text(made.bytes)?
+                assert after.contains("Added\t1") && after.contains("# Added\n\nWith words.\n")
+                assert after.ends_with(before) && after == to_markdown(made.docx)
+                assert made.report.contains("1. inserted 2 blocks [") && made.report.contains("\nChanged blocks now:\n")
+                // What was saved can be changed again, laid out and drawn.
+                let again = edit_file(mut fonts, made.bytes, new_name, new_name, ops_of("[{'op': 'replace_text', 'find': 'Added', 'replace': 'New'}]")?, doc_edit.EditOptions {}, quiet())?
+                assert to_text(again.bytes)?.contains("# New")
+                let drawn = draw_pages(mut fonts, again.bytes, DrawRequest { pages: .Some("last") }, quiet())?
+                assert drawn.pages.len() == 1 && drawn.pages[0].index + 1 == drawn.total
+            }
+        }
+    }
+}
+
+test "nothing is changed when an operation fails" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let ops = ops_of("[{'op': 'insert', 'at': 'end', 'markdown': 'x'}, {'op': 'delete', 'block': 'nothing'}]")?
+        assert message_of(try edit_file(mut fonts, document("text")?, "a.docx", "a.docx", ops, doc_edit.EditOptions {}, quiet())) == "operations[1]: There is no block \"nothing\". Read the document again to see the current ids. Nothing was changed."
+    }
+}
+
+test "the names for a change have to fit" {
+    let ok: Vec<(str, Option<str>)> = [("a.docx", .None), ("/b.c/a.DOTX", .Some("n.dotx")), ("a.doc", .Some("n.docx")), ("a.rtf", .Some("n.docm")), ("a.docm", .Some("N.DOCM"))]
+    for (file, output) in ok { check_edit_names(file, output)? }
+    let wrong: Vec<(str, Option<str>, str)> = [
+        ("a.txt", .None, "doc_edit changes .docx, .docm, .doc, .rtf, and .odt files."), ("docx", .None, "doc_edit changes .docx, .docm, .doc, .rtf, and .odt files."),
+        ("a.doc", .None, "A .doc file can't be changed itself. Pass 'output' with a new name that ends in .docx."),
+        ("a.odt", .Some("b.odt"), "'output' must end in .docx, or in .docm to keep macros."), ("a.docx", .Some("b.docm"), "'output' must end in .docx, like the file."),
+    ]
+    for (file, output, message) in wrong { assert message_of(try check_edit_names(file, output)) == message }
+    assert is_older_name("x/A.Doc") && !is_older_name("a.docx") && !is_older_name("x.doc/a") && !is_older_name(".rtf")
+}
+
+test "pages are drawn as pictures" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let file = document(chapters(12))?
+        let usual = draw_pages(mut fonts, file, DrawRequest { dpi: 36.0 }, quiet())?
+        assert usual.pages.len() == 4 && usual.total > 12 && usual.pages[3].index == 3 && usual.pages[3].label == "Page 4"
+        assert usual.pages[0].png.slice(1, 4) == bytes_of("PNG")
+        let two = draw_pages(mut fonts, file, DrawRequest { pages: .Some("3, 1"), dpi: 1.0 }, quiet())?
+        assert two.pages.len() == 2 && two.pages[0].index == 2 && two.pages[1].index == 0 && two.pages[1].png == usual.pages[0].png
+        assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some("x") }, quiet())) == "'pages' is \"x\", but the document has ${usual.total} page(s). Pass pages such as '1-3,5' or '2-last'."
+        assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some("1-9") }, quiet())) == "That is 9 pages; doc_render draws at most 8 per call."
+        assert message_of(try draw_pages(mut fonts, file, DrawRequest { pages: .Some(",") }, quiet())) == "'pages' is \",\", but the document has ${usual.total} page(s). Pass pages such as '1-3,5' or '2-last'."
+        let odd = draw_pages(mut fonts, file, DrawRequest { pages: .Some("1"), dpi: 0.0 / 0.0 }, quiet())?
+        assert odd.pages[0].png == usual.pages[0].png
+    }
+}
+
+test "every format becomes a PDF" {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+        let fonts = new_fonts()
+        let samples: Vec<(str, Vec<u8>)> = [("Plan.docx", document(chapters(3))?), ("a.rtf", bytes_of(RICH)), ("a.odt", open_text()?), ("made-by-textutil.doc", office_fixtures.bytes("made-by-textutil.doc")?)]
+        for (name, bytes) in samples {
+            let count = page_count(bytes)?
+            let made = to_pdf(mut fonts, bytes, name, "all", quiet())?
+            assert made.bytes.slice(0, 5) == bytes_of("%PDF-") && made.page_count == count
+            assert made.report.starts_with("$count page(s), ${(made.bytes.len() + 1023) / 1024} KB.")
+        }
+        let file = document(chapters(3))?
+        assert to_pdf(mut fonts, file, "a.docx", "3,1", quiet())?.page_count == 2
+        assert message_of(try to_pdf(mut fonts, file, "a.docx", "99", quiet())).starts_with("'pages' is not valid: page_out_of_range: ")
+        assert message_of(try to_pdf(mut fonts, file, "a.docx", "x", quiet())).starts_with("'pages' is not valid: invalid_argument: ")
+    }
+}
+
+test "a file that is too long to open is still read as lines" {
+    let text = "one\ntwo\nthree\nfour\n"
+    assert read_lines(text, ReadRequest {}) == "Text only: this file can't be opened with its blocks, or edited. Lines 1-4 of 4.\none\ntwo\nthree\nfour\n"
+    assert read_lines(text, ReadRequest { start: .Some(2), count: .Some(2) }) == "Text only: this file can't be opened with its blocks, or edited. Lines 2-3 of 4.\ntwo\nthree\n"
+    assert read_lines(text, ReadRequest { options: ReadOptions { limit: 8 } }) == "Text only: this file can't be opened with its blocks, or edited. Lines 1-2 of 4. Read on with start 3.\none\ntwo\n"
+    assert read_lines(text, ReadRequest { start: .Some(9), count: .Some(std.u64.MAX) }) == "Text only: this file can't be opened with its blocks, or edited. Lines 4-8 of 4.\n"
+}

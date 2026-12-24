@@ -1,0 +1,128 @@
+// Small things about text. White space is what Unicode says it is, as in Rust.
+
+namespace documents
+
+/// Where a text ends without the white space at its end.
+fn end_of(s: str) -> u64 {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && b[start] & 0xc0 == 0x80 { start -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        end = start
+    }
+    end
+}
+
+fn trimmed_end(s: str) -> view str { s[0..end_of(s)] }
+
+fn trimmed(s: str) -> view str {
+    let end = end_of(s)
+    let at: u64 = 0
+    while at < end {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..end]
+}
+
+fn count_chars(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0
+    for i in 0..b.len() { if b[i] & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+fn count_words(s: str) -> u64 {
+    let count: u64 = 0
+    let is_inside = false
+    for c in s.chars() {
+        let is_space = std.text.is_whitespace(c)
+        if !is_space && !is_inside { count += 1 }
+        is_inside = !is_space
+    }
+    count
+}
+
+/// Text on one line, cut after some characters.
+fn clip(text: str, most: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let is_gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            is_gap = count > 0
+            continue
+        }
+        if count + (if is_gap { 1 } else { 0 }) >= most {
+            if is_gap && count < most { out.push(" ") }
+            out.push("\u{2026}")
+            return out
+        }
+        if is_gap {
+            out.push(" ")
+            count += 1
+            is_gap = false
+        }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+fn plural(count: u64, what: str) -> str { "$count $what${if count == 1 { "" } else { "s" }}" }
+
+/// A text without line ends, and with `\|` for `|` when it goes into a cell.
+fn push_line(mut out: str, text: str, has_bars: bool) {
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            out.push(text[from..i])
+            out.push(" ")
+            from = i + 1
+        } else if b[i] == '|' && !has_bars {
+            out.push(text[from..i])
+            out.push("\\|")
+            from = i + 1
+        }
+    }
+    out.push(text[from..b.len()])
+}
+
+/// A length without what is after the point. Rust has these in single precision, which can decide how they are rounded.
+fn whole(value: f64) -> str { std.text.fmt_f64_fixed_ties_even(value.to_f32().to_f64(), 0) }
+
+/// A length with as few digits as single precision needs, and without an exponent.
+fn exact(value: f64) -> str {
+    let text = "${value.to_f32()}"
+    let b: [u8] = text
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let (digits, point, power) = ("", 0i64, 0i64)
+    let has_point = false
+    for i in sign.len()..b.len() {
+        if b[i] == 'e' {
+            power = std.num.parse_i64(text[i + 1..b.len()]) catch { std.Malformed { .. } => 0, std.Overflow => 0 }
+            break
+        }
+        if b[i] == '.' { has_point = true } else {
+            digits.push(text[i..i + 1])
+            if !has_point { point += 1 }
+        }
+    }
+    point += power
+    while point <= 0 {
+        digits = "0$digits"
+        point += 1
+    }
+    while digits.len() < point.to_u64() { digits.push("0") }
+    let start: u64 = 0
+    while start + 1 < point.to_u64() && digits.byte(start) == '0' { start += 1 }
+    let end = digits.len()
+    while end > point.to_u64() && digits.byte(end - 1) == '0' { end -= 1 }
+    let out = "$sign${digits[start..point.to_u64()]}"
+    if end > point.to_u64() { out.push(".${digits[point.to_u64()..end]}") }
+    out
+}

@@ -1,0 +1,71 @@
+namespace documents
+
+test "only files of these formats are converted" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert to_docx(bytes_of("plain"))?.is_none()
+        assert to_docx(bytes_of("PK\x03\x04"))?.is_none()
+        assert !is_convertible(bytes_of("plain")) && is_convertible(bytes_of("{\\rtf1}"))
+        for text in ["{\\rtf1}", "{\\rtf1"] { assert page_count(bytes_of(text))? >= 1 }
+        let .Some(made) = to_docx(bytes_of("{\\rtf1 x}"))? else { assert false; return }
+        // A Word file is not converted.
+        assert to_docx(made.bytes)?.is_none()
+        assert to_text(made.bytes)? == "x\n"
+    }
+}
+
+test "rich text reads as plain lines" {
+    let source = "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\*\\generator x;}\\pard Caf\\'e9 \\b bold\\b0\\par {\\header no}\\u8364?5 \\emdash \\u-10179?\\u-8704?\\par a\\cell b\\cell\\row}"
+    assert plain_text(bytes_of(source))? == .Some("Café bold\n€5 —😀\na | b |\n")
+}
+
+test "damaged files of these formats give an error or little text" {
+    let compound: Vec<u8> = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+    assert message_of(try plain_text(compound)) == "The .doc file is damaged."
+    assert plain_text(bytes_of("PK\x03\x04"))? == .None
+    assert plain_text(bytes_of("{\\rtf1 \\'"))? == .Some("\n")
+}
+
+/// A compound file with one stream.
+fn compound_with(stream: str) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put(stream, Vec.filled(5000, 7u8))?
+    file.write()?
+}
+
+test "other kinds of files are named" {
+    let workbook = compound_with("Workbook")?
+    let presentation = compound_with("PowerPoint Document")?
+    let other = compound_with("Something")?
+    let locked = compound_with("EncryptedPackage")?
+    for (bytes, wanted) in [
+        (workbook, "This is not a Word document: it is a workbook."), (presentation, "This is not a Word document: it is a presentation."),
+        (other, "This is not a Word document."), (locked, "The document has a password. Remove it in Word first."),
+    ] {
+        assert message_of(try to_text(bytes)) == wanted
+        assert message_of(try open(bytes)) == wanted
+        assert message_of(try to_docx(bytes)) == wanted
+        assert message_of(try plain_text(bytes)) == wanted
+    }
+    let sheet = office_files.ArchiveWriter.new()
+    sheet.add("xl/workbook.xml", bytes_of("<workbook/>"), true)
+    let newer = sheet.finish(bytes_of(""))?
+    assert message_of(try to_text(newer)) == "This is not a Word document: it has no word/document.xml."
+}
+
+test "numbering, fields and changes read as people see them" {
+    let body = r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:del w:id="1" w:author="a"><w:r><w:delText> gone</w:delText></w:r></w:del><w:ins w:id="2" w:author="a"><w:r><w:t xml:space="preserve"> new</w:t></w:r></w:ins><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r><w:r><w:tab/><w:t>end</w:t><w:br/><w:sym w:font="Wingdings" w:char="F0FC"/></w:r></w:p>"#
+    assert to_text(with_body(body)?)? == "Page 7 new\tend\n\u{2714}\n"
+}
+
+// Some programs write only the one part, or leave out the namespace.
+test "the smallest documents open" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for declared in [r#" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#, ""] {
+            let out = office_files.ArchiveWriter.new()
+            out.add("word/document.xml", bytes_of("<w:document$declared><w:body><w:p><w:r><w:t>Only text</w:t></w:r></w:p></w:body></w:document>"), true)
+            let bytes = out.finish(bytes_of(""))?
+            assert to_text(bytes)? == "Only text\n"
+            assert page_count(bytes)? == 1
+        }
+    }
+}

@@ -29,13 +29,19 @@ pub fn comments(d: doc_files.Docx) -> Vec<Comment> {
     let out = threads(d)
     if out.is_empty() { return out }
     let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    for i in 0..out.len() { places.insert(out[i].id.clone(), i) }
-    let x: view office_files.Xml = d.package.trees[d.main]
-    let paras: Vec<doc_files.At> = []
+    // A damaged file can have an id twice. The first one is on the text.
+    for i in 0..out.len() { if !places.contains(out[i].id) { places.insert(out[i].id.clone(), i) } }
     let room = MAX_QUOTES
-    push_shown(x, d.main, d.body(), mut paras)
-    for at in paras {
-        let para = d.one_para(at)
+    // All of the text at once, as a comment can begin in one paragraph and end in another.
+    push_quotes(d.body_blocks(), places, mut out, mut room)
+    out
+}
+
+/// Finds where comments are, also in cells, and adds what they are about. `room` is how many bytes that can still take.
+priv fn push_quotes(blocks: [doc_files.Block], places: std.BTreeMap<str, u64>, mut out: Vec<Comment>, mut room: u64) {
+    for block in blocks {
+        if block.table() is .Some(table) { for row in table.rows { for cell in row.cells { push_quotes(cell.blocks, places, mut out, mut room) } } }
+        let .Some(para) = block.para() else { continue }
         for span in para.comments {
             let .Some(i) = places.get_cloned(span.id) else { continue }
             let quote = if span.start <= span.end && span.end <= para.text.len() { "${para.text[span.start..span.end]}" } else { "" }
@@ -46,7 +52,6 @@ pub fn comments(d: doc_files.Docx) -> Vec<Comment> {
             }
         }
     }
-    out
 }
 
 /// The comments with their texts, but without where they are.

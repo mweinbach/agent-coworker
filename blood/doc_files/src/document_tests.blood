@@ -423,6 +423,13 @@ test "a color of an older drawing can have a name or a note" {
     assert shape_fill("red")? == "FF0000"
     assert shape_fill("#4472c4 [3204]")? == "4472C4"
     assert shape_fill("#abc")? == "AABBCC"
+    // As many bytes, but fewer letters. White is for shapes without a color.
+    assert shape_fill("#é1")? == "FFFFFF"
+}
+
+test "a measurement can end in a letter of several bytes" {
+    for raw in ["é😀", "12é", "1😀", "é"] { assert twips(raw).is_none() }
+    assert twips("12pt") == .Some(12.0)
 }
 
 test "links, and relations that are there twice" {

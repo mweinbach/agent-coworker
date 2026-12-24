@@ -1,0 +1,57 @@
+/// Files with a password.
+namespace presentations
+
+const NO_PASSWORD: str = "The new file has no password."
+/// No password helps with these, so this is no question for one.
+const LOCKED_SLIDES: str = "This is an OpenDocument presentation (.odp) with a password. Save it as a .pptx file without a password first to open it here."
+
+/// Whether a file could not be opened because it has a password, which [[unlock]] takes.
+pub fn Error.needs_password(e: Error) -> bool { e.message == slide_older.PASSWORD }
+
+/// Whether the password for [[unlock]] was another one.
+pub fn Error.has_wrong_password(e: Error) -> bool { e.message == office_locks.WRONG_PASSWORD }
+
+/// Opens a file with its password, and gives a new one without it for all other functions here. What is in a newer file stays byte
+/// for byte as it is, with its macros and what the author restricted. An older one is converted as by [[convert_file]], and keeps its
+/// macros, so the new one is a `.pptm` when `slide_files.Deck.has_macros` says so. A note says that the password is gone, so nobody
+/// should write the new file over the old one without asking. A file that has no password is treated like the others.
+pub fn unlock(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], password: str, today: str, progress: office_files.Progress,
+) -> Converted needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let made = if is_old(bytes) {
+        let own = open_old(mut fonts, bytes, today, .Some(password.clone()), progress)?
+        Converted { bytes: save(own.deck)?, notes: own.notes }
+    } else {
+        let office_locks.Unlocked { bytes: own, notes } = without_lock(bytes, .Some(password.clone()), progress)?
+        // It can be something else than a presentation, which is said now and not when it is opened.
+        let _ = open_new(own)?
+        Converted { bytes: own, notes }
+    }
+    made.notes.push(NO_PASSWORD.clone())
+    made
+}
+
+/// A newer file or an OpenDocument one without its lock. One that has none stays as it is. Without a password it opens what Office
+/// opens without asking.
+fn without_lock(bytes: [u8], password: Option<str>, progress: office_files.Progress) -> office_locks.Unlocked fails { Error } {
+    try {
+        if office_locks.is_locked_package(bytes) { return office_locks.unlock_package_with_notes(bytes, password, progress)? }
+        if password.is_some() && is_zip(bytes) {
+            let package = office_files.Package.open(bytes.to_vec(), .Slide)?
+            if office_locks.is_locked_open_document(package) {
+                let office_locks.UnlockedPackage { package: own, notes } = office_locks.unlock_open_document(package, password, progress)?
+                return office_locks.Unlocked { bytes: own.save()?, notes }
+            }
+        }
+    } catch {
+        office_files.Error { message } => fail plain(message)
+        office_locks.Error { message } => {
+            // PowerPoint may know a lock that nobody here does, or read a damaged one, so the same advice fits.
+            let is_closed = message == office_locks.PASSWORD_PROTECTED
+                || password.is_none() && (message == office_locks.UNKNOWN_LOCK || message == office_locks.DAMAGED)
+            fail error(if is_closed { slide_older.PASSWORD } else { message })
+        }
+    }
+    office_locks.Unlocked { bytes: bytes.to_vec(), notes: [] }
+}

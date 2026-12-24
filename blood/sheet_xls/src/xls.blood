@@ -169,7 +169,7 @@ fn has_macros(file: office_files.CompoundFile) -> bool {
 }
 
 /// Without limits, the new workbook has what Excel would repair, see [[sheet_older.Book.leave_limits]].
-fn convert_file<V: drawing_raster.VectorPictures>(
+priv fn convert_file<V: drawing_raster.VectorPictures>(
     move bytes: Vec<u8>, password: Option<str>, keeps_macros: bool, progress: office_files.Progress, vectors: V, has_limits: bool,
 ) -> sheet_older.Converted fails { sheet_older.Error, office_files.Error } {
     let contents = open_file(bytes, password, keeps_macros)?

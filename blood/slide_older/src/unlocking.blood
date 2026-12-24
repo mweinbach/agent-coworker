@@ -1,0 +1,157 @@
+/// Files with a password ([MS-PPT] 2.3.7 and [MS-OFFCRYPTO] 2.3.5). PowerPoint 2002 and 2003 lock every object of a file by itself, with
+/// its number in the key. What says where the objects are stays open, and so does the object about the lock. They are unlocked where they
+/// are, so that everything else is read as in a file without a password.
+namespace slide_older
+
+/// What is said about a file with a password when there is none to open it.
+pub const PASSWORD: str = "The presentation has a password. Remove it in PowerPoint first."
+/// PowerPoint locks a file with this one when only changes to it need a password, and opens it without asking anybody.
+const OWN_PASSWORD: str = "/01Hannes Ruescher/01"
+/// Objects between two looks at whether the person has given up.
+const OBJECTS_PER_LOOK: u64 = 256
+/// The start of the record about a save, which is never locked.
+const EDIT_HEAD: u32 = 0x0ff50000
+const EDIT_LENGTH: u64 = 32
+
+/// What a file with a password is opened with.
+struct Key {
+    /// Without one, only those open that PowerPoint opens without asking.
+    password: Option<str> = .None
+    progress: view office_files.Progress
+}
+
+/// Like [[convert_with]], for a file with a password. One that has none is converted like the others. Another password fails with
+/// `office_locks.WRONG_PASSWORD`.
+pub fn convert_locked<V: drawing_raster.VectorPictures>(
+    bytes: [u8], password: str, today: str, vectors: V, progress: office_files.Progress,
+) -> Converted fails { office_files.Error } {
+    let made = convert_parts(bytes, today, Key { password: .Some(password.clone()), progress })?
+    finished(made, vectors)?
+}
+
+/// Without a password, nothing else about the lock helps anybody.
+fn Key.refusal(key: Key, why: str) -> office_files.Error { error(if key.password.is_some() { why } else { PASSWORD }) }
+
+/// Why a file can't be read. A locked one asks for its password first.
+fn Key.unread(key: Key, is_locked: bool, why: str) -> office_files.Error { if is_locked { key.refusal(office_locks.DAMAGED) } else { error(why) } }
+
+fn Key.lock(key: Key, about: [u8]) -> office_locks.Rc4Lock fails { office_files.Error } {
+    office_locks.Rc4Lock.read(about, key.password) catch { office_locks.Error { message } => {
+        if message != office_locks.PASSWORD_PROTECTED && message != office_locks.WRONG_PASSWORD { fail key.refusal(message) }
+        office_locks.Rc4Lock.read(about, .Some("$OWN_PASSWORD")) catch { office_locks.Error { .. } => fail key.refusal(message) }
+    } }
+}
+
+/// The newest save of a locked file whose start isn't known. The records before it can't be gone through.
+fn Source.last_locked_edit(s: Source) -> Option<u64> {
+    if s.pictures < EDIT_LENGTH + 8 { return .None }
+    let at = s.pictures - EDIT_LENGTH - 8 + 1
+    while at > 0 {
+        at -= 1
+        if std.bytes.load_u32_le(s.file, at) == EDIT_HEAD && std.bytes.load_u32_le(s.file, at + 4).to_u64() == EDIT_LENGTH { return .Some(at) }
+    }
+    .None
+}
+
+/// The object about the lock. A save names it, and otherwise it is among the others.
+fn Source.lock_object(s: Source, number: u32) -> Option<u32> {
+    if number != 0 { if s.object_of(number, CRYPT_SESSION).is_some() { return .Some(number) } }
+    let found: Option<u32> = .None
+    s.places.for_each { id, place => if record_at(s.file, place, s.pictures) is .Some(own) { if own.kind == CRYPT_SESSION { found = .Some(id) } } }
+    found
+}
+
+/// Unlocks the objects, the pictures, and the title with what belongs to it.
+fn Source.unlock(mut s: Source, file: office_files.CompoundFile, number: u32, key: Key) fails { office_files.Error } {
+    let .Some(own) = s.lock_object(number) else { fail key.refusal(office_locks.DAMAGED) }
+    let .Some(about) = s.object(own) else { fail key.refusal(office_locks.DAMAGED) }
+    let lock = key.lock(about.bytes(s.file).to_vec())?
+    s.unlock_objects(lock, own, key.progress)?
+    s.unlock_pictures(lock, key.progress)?
+    if !lock.has_summary { return }
+    let hidden = lock.summary(stream(file, "EncryptedSummary") ?? []) ?? return
+    for one in hidden { if one.name == SUMMARY { s.summary = one.bytes.clone() } }
+}
+
+/// An object, and where it starts.
+@derive(Copy)
+struct LockedObject { place: u64, id: u32 }
+
+fn Source.unlock_objects(mut s: Source, lock: office_locks.Rc4Lock, about: u32, progress: office_files.Progress) fails { office_files.Error } {
+    let all: Vec<LockedObject> = []
+    s.places.for_each { id, place => all.push(LockedObject { place, id }) }
+    all.sort_by { a, b => if a.place < b.place { .Less } else if a.place > b.place { .Greater } else { .Equal } }
+    for i in 0..all.len() {
+        if i % OBJECTS_PER_LOOK == 0 { progress.add(0)? }
+        let LockedObject { place, id } = all[i]
+        // One that is there twice would be locked again the second time.
+        if id == about || (i > 0 && all[i - 1].place == place) || place >= s.pictures || s.pictures - place < 8 { continue }
+        // The length is locked as well. One that is damaged doesn't get into the next object.
+        let head = s.file[place..place + 8].to_vec()
+        lock.unlock_piece(id, mut head)
+        let end = std.num.min(place + 8 + std.bytes.load_u32_le(head, 4).to_u64(), s.pictures)
+        let next = i + 1
+        while next < all.len() && all[next].place == place { next += 1 }
+        if next < all.len() { end = std.num.min(end, std.num.max(all[next].place, place + 8)) }
+        lock.unlock_piece(id, mut s.file[place..end])
+    }
+}
+
+/// Unlocks the stream with the pictures. The document says where each of them starts.
+fn Source.unlock_pictures(mut s: Source, lock: office_locks.Rc4Lock, progress: office_files.Progress) fails { office_files.Error } {
+    let pictures = whole(s.pictures, s.file.len())
+    if pictures.len() == 0 { return }
+    let .Some(document) = s.object_of(s.root, DOCUMENT) else { return }
+    let .Some(group) = document.child(s.file, DRAWING_GROUP) else { return }
+    let places = places_of_pictures(s.file, group, pictures)
+    for i in 0..places.len() {
+        if i % OBJECTS_PER_LOOK == 0 { progress.add(0)? }
+        unlock_picture(lock, mut s.file[places[i]..if i + 1 < places.len() { places[i + 1] } else { pictures.end }])
+    }
+}
+
+/// Every part of a picture is locked by itself, from the start of the same stream: the head of the record, each checksum, what
+/// follows them, and the picture.
+fn unlock_picture(lock: office_locks.Rc4Lock, mut bytes: [u8]) {
+    if bytes.len < 8 { return }
+    lock.unlock_piece(0, mut bytes[..8])
+    let .Some(record) = record_at(bytes, 0, bytes.len) else { return }
+    let at = record.start
+    let sums = checksum_length(record.instance) / 16
+    let is_drawn = record.kind == EMF || record.kind == WMF || record.kind == PICT
+    // The size and packing of a drawing, or one byte that means nothing.
+    let head: u64 = if is_drawn { 34 } else { 1 }
+    for i in 0..sums + 2 {
+        let length = if i < sums { 16 } else if i == sums { head } else { record.end - at }
+        let end = at + std.num.min(length, record.end - at)
+        lock.unlock_piece(0, mut bytes[at..end])
+        at = end
+    }
+}
+
+/// Rounds for the password for changes, as PowerPoint makes them.
+const CHANGE_ROUNDS: u32 = 100000
+
+/// The password for changes, which an older file has as text. In a new one it is a sum, as PowerPoint makes it.
+fn change_lock(file: [u8], document: Record) -> str {
+    let password = change_password(file, document) ?? ""
+    if password == "" { return "" }
+    // It only has to be another one for each file, and this package knows no random numbers.
+    let salt = std.crypto.sha256(document.bytes(file))[..16].to_vec()
+    let units = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(password) { units.push_u16_le(unit) }
+    let h = std.crypto.Sha512.new()
+    h.update(salt)
+    h.update(units)
+    let sum = h.finish()
+    for round in 0..CHANGE_ROUNDS {
+        h.reset()
+        h.update(sum)
+        h.update([(round & 0xff).to_u8(), (round >> 8 & 0xff).to_u8(), (round >> 16 & 0xff).to_u8(), (round >> 24).to_u8()])
+        h.finish_into(mut sum)
+    }
+    let (sum_text, salt_text) = (std.enc.base64_str(sum, .Standard), std.enc.base64_str(salt, .Standard))
+    "<p:modifyVerifier cryptProviderType=\"rsaAES\" cryptAlgorithmClass=\"hash\" cryptAlgorithmType=\"typeAny\" cryptAlgorithmSid=\"14\" spinCount=\"$CHANGE_ROUNDS\" saltData=\"$salt_text\" hashData=\"$sum_text\"/>"
+}
+
+fn change_password(file: [u8], document: Record) -> Option<str> { extension(file, document.child(file, INFO_LIST)?, "___PPT10")?.string(file, 3) }

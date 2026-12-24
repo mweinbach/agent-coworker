@@ -218,7 +218,7 @@ fn problem_of(bytes: [u8]) -> str {
 test "files that cannot be read say why" {
     let locked = shapes_only([])
     locked.is_encrypted = true
-    assert problem_of(locked.write()?) == PROTECTED
+    assert problem_of(locked.write()?) == PASSWORD
     let old = office_files.CompoundFile.new(.Small)
     old.put("PP40", [])?
     let bytes = old.write()?
@@ -229,7 +229,7 @@ test "files that cannot be read say why" {
     for name in ["EncryptedPackage", "EncryptedSummary"] {
         let file = office_files.CompoundFile.new(.Small)
         file.put(name, [1])?
-        assert problem_of(file.write()?) == PROTECTED
+        assert problem_of(file.write()?) == PASSWORD
     }
     // A document that is there but says nothing.
     let hollow = office_files.CompoundFile.new(.Small)

@@ -19,14 +19,20 @@ pub struct Opened {
 }
 
 /// Whether a file has the format of PowerPoint 97 to 2003, whatever its name says.
-pub fn is_old(bytes: [u8]) -> bool { slide_older.is_old(bytes) }
+pub fn is_old(bytes: [u8]) -> bool { slide_older.is_old(bytes) && !office_locks.is_locked_package(bytes) }
 
 /// The ending that a file with an old one, such as `ppt`, gets when it is saved in the new format.
 pub fn new_extension(old: str) -> Option<str> { slide_files.new_extension(old) }
 
 /// Opens a file of any format. `today` is the date that fields of an older file show, such as `7/25/2026`.
 pub fn open(bytes: [u8], today: str) -> Opened fails { Error } {
-    if is_old(bytes) { return opened_old(converted(bytes, today, drawing_raster.NoVectors {})?)? }
+    if is_old(bytes) { return opened_old(converted(bytes, today, .None, drawing_raster.NoVectors {}, office_files.Progress.new())?)? }
+    if office_locks.is_locked_package(bytes) { return open_new(without_lock(bytes, .None, office_files.Progress.new())?.bytes)? }
+    open_new(bytes)?
+}
+
+/// Opens a file of a newer format, which has no lock.
+fn open_new(bytes: [u8]) -> Opened fails { Error } {
     if !is_zip(bytes) { fail unknown_file(bytes) }
     let package = office_files.Package.open(bytes.to_vec(), .Slide) catch { office_files.Error { message } => fail plain(message) }
     check_package(package)?
@@ -36,13 +42,20 @@ pub fn open(bytes: [u8], today: str) -> Opened fails { Error } {
 
 /// Like [[open]], and pictures of old Macs (PICT) in an older file become PNG files. Office can't show them anymore.
 pub fn open_with_fonts(mut fonts: drawing_text.TextFonts, bytes: [u8], today: str) -> Opened needs { drawing_fonts.FontFiles } fails { Error } {
-    let made = open(bytes, today)?
-    if !made.is_old { return made }
+    if !is_old(bytes) { return open(bytes, today)? }
+    open_old(mut fonts, bytes, today, .None, office_files.Progress.new())?
+}
+
+/// Converts an older file, which `password` opens when it has one.
+fn open_old(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], today: str, password: Option<str>, progress: office_files.Progress,
+) -> Opened needs { drawing_fonts.FontFiles } fails { Error } {
+    let made = opened_old(converted(bytes, today, password, drawing_raster.NoVectors {}, progress)?)?
     // Drawing needs the files of fonts, which nobody has while a file is converted. So the pictures are drawn after the first
     // time, and it is converted once more with them. Nearly no file has any.
     let drawn = drawn_pictures(made.deck.package, mut fonts)
     if drawn.files.is_empty() { return made }
-    opened_old(converted(bytes, today, drawn)?)?
+    opened_old(converted(bytes, today, password, drawn, progress)?)?
 }
 
 fn opened_old(move made: slide_older.Converted) -> Opened fails { Error } {
@@ -52,8 +65,12 @@ fn opened_old(move made: slide_older.Converted) -> Opened fails { Error } {
 
 fn slides_of(deck: slide_files.Deck) -> Vec<slide_files.SlideRef> fails { Error } { deck.slides() catch { office_files.Error { message } => fail plain(message) } }
 
-fn converted<V: drawing_raster.VectorPictures>(bytes: [u8], today: str, vectors: V) -> slide_older.Converted fails { Error } {
-    slide_older.convert_with(bytes, today, vectors) catch { office_files.Error { message } => fail unread_file(bytes, message) }
+fn converted<V: drawing_raster.VectorPictures>(
+    bytes: [u8], today: str, password: Option<str>, vectors: V, progress: office_files.Progress,
+) -> slide_older.Converted fails { Error } {
+    try {
+        if password is .Some(own) { slide_older.convert_locked(bytes, own, today, vectors, progress)? } else { slide_older.convert_with(bytes, today, vectors)? }
+    } catch { office_files.Error { message } => fail unread_file(bytes, message) }
 }
 
 /// Pictures that were drawn before, as PNG files by the hash of what they were made of.

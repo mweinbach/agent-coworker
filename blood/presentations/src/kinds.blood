@@ -2,7 +2,6 @@
 namespace presentations
 
 const NO_PRESENTATION: str = "The file is not a presentation. It may be a web page or a text export."
-const PASSWORD: str = "This file is protected with a password. Remove the password in PowerPoint first."
 const TOO_MUCH: str = "This presentation holds too much data to open here. Split it into smaller files."
 const APPLE: str = "This is a file of an Apple app such as Keynote. Export it as a PowerPoint file there to open it here."
 const OPEN_SLIDES: str = "This is an OpenDocument presentation (.odp). Save it as a .pptx file first to open it here."
@@ -16,7 +15,7 @@ fn wrong_kind(what: str) -> Error { error("The file is $what, not a presentation
 fn plain(message: str) -> Error {
     // The limits on unpacked data name parts of the file that nobody knows.
     if message.contains("Office package") && message.contains("limit") { return error(TOO_MUCH) }
-    if message.starts_with("Failed reading Office part") && message.ends_with("it is encrypted.") { return error(PASSWORD) }
+    if message.starts_with("Failed reading Office part") && message.ends_with("it is encrypted.") { return error(office_locks.UNKNOWN_LOCK) }
     error(message)
 }
 
@@ -34,7 +33,7 @@ fn unknown_file(bytes: [u8]) -> Error {
 fn unread_file(bytes: [u8], why: str) -> Error {
     // One that is damaged can't be looked into.
     let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return plain(why) }
-    for name in ["PowerPoint Document", "PP97_DUALSTORAGE", "PP40", "EncryptedPackage"] { if file.has(name) { return plain(why) } }
+    for name in ["PowerPoint Document", "PP97_DUALSTORAGE", "PP40", "EncryptedPackage", "EncryptedSummary"] { if file.has(name) { return plain(why) } }
     if file.is_stream("WordDocument") { return wrong_kind("a Word document") }
     if file.is_stream("Workbook") || file.is_stream("Book") { return wrong_kind("an Excel workbook") }
     plain(why)
@@ -43,7 +42,7 @@ fn unread_file(bytes: [u8], why: str) -> Error {
 /// Refuses a package that says that it is something else.
 fn check_package(package: office_files.Package) fails { Error } {
     let mime = open_document_kind(package)
-    if mime.starts_with("presentation") { fail error(OPEN_SLIDES) }
+    if mime.starts_with("presentation") { fail error(if office_locks.is_locked_open_document(package) { LOCKED_SLIDES } else { OPEN_SLIDES }) }
     if mime.starts_with("text") { fail wrong_kind("a text document") }
     if mime.starts_with("spreadsheet") { fail wrong_kind("a spreadsheet") }
     if mime.starts_with("graphics") { fail wrong_kind("a drawing") }

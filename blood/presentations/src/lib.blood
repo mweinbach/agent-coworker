@@ -9,6 +9,7 @@
 ///
 /// For everything else:
 /// - [[open]] and [[open_with_fonts]] open a file of any format. [[to_text]] is the text of one.
+/// - [[unlock]] opens a file with its password. All others fail for it, and [[Error.needs_password]] says so.
 /// - [[Slides]] is an open presentation with what draws it: its titles, text, video and sound, its slides as JSON, as pictures
 ///   and as pages. What needs one slide reads and draws only that one.
 /// - [[convert_file]] makes a new file of an older one, [[is_old]] says whether a file is one, and [[new_extension]] and
@@ -29,8 +30,12 @@
 /// and drawn alone, see [[DrawRequest]] and [[Slides.design_png]].
 ///
 /// Different from Rust on purpose:
-/// - A Word document, a workbook, a PDF, an `.odp`, a Keynote file and a file with a password get a sentence that says what
-///   they are.
+/// - A Word document, a workbook, a PDF, an `.odp` and a Keynote file get a sentence that says what they are.
+/// - Files with a password open with it, and become a file without: `.pptx` and its relatives stay byte for byte what was locked,
+///   and `.ppt`, `.pps` and `.pot` are converted. One that Office locks by itself, because only changes need a password, opens
+///   without asking. Rust opens none of them. For an `.odp`, [[unlock]] only finds out whether the password is right, as nothing
+///   here reads what is inside. The password for opening a file has nothing to do with the one for changing it: [[unlock]] takes
+///   only the first, and [[EditOptions]] only the second.
 /// - A choice of slides that is empty counts as left out.
 /// - Whole numbers in JSON have no `.0`.
 /// - A PDF of some slides draws only those, so it has no remarks about the others.

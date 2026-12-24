@@ -1,0 +1,173 @@
+/// Files with a password. A Python program locked them, with an RC4 and a writer of containers of its own. It locks and reads as
+/// published files are locked, which other programs wrote. Their password is [[PASSWORD_OF_ALL]].
+namespace slide_older
+
+const PASSWORD_OF_ALL: str = "Grüße 1"
+
+/// A picture with one or two checksums, and what follows them.
+fn picture_atom(kind: u16, instance: u32, sums: u64, head: [u8], content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..sums * 16 { out.push((i * 7 % 256).to_u8()) }
+    out.push_bytes(head)
+    out.push_bytes(content)
+    atom_of(kind, instance, out)
+}
+
+fn drawing_atom(kind: u16, instance: u32, sums: u64, content: [u8]) -> Vec<u8> {
+    let packed = std.compress.deflate.deflate_zlib(content)
+    let head = longs([content.len.to_u32(), 0, 0, 20, 10, 254000, 127000, packed.len().to_u32()])
+    head.push_bytes([0, 0xfe])
+    picture_atom(kind, instance, sums, head, packed)
+}
+
+const DRAWN: str = "Something that was drawn, with lines and lines and lines and lines."
+
+/// A file with a picture of every kind, macros and a password for changes, as `locked_changes.ppt` was before it was locked.
+fn with_every_picture() -> NewFile needs { std.sys.Fs } fails { office_files.Error } {
+    let content = std.bytes.of_str(DRAWN)
+    let jpeg = b"\xff\xd8\xff\xe0 no real picture \xff\xd9"
+    let shapes: Vec<Vec<u8>> = []
+    for i in 1u32..=8 { shapes.push(picture_box(0x800 + i, i)) }
+    let file = shapes_only(shapes)
+    file.pictures = [
+        drawing_atom(0xf01a, 0x3d4, 1, content), drawing_atom(0xf01a, 0x3d5, 2, content), drawing_atom(0xf01b, 0x216, 1, content),
+        drawing_atom(0xf01b, 0x217, 2, content), drawing_atom(0xf01c, 0x542, 1, content), picture_atom(0xf01d, 0x46a, 1, [0xffu8], jpeg),
+        picture_atom(0xf01d, 0x46b, 2, [0xffu8], jpeg), picture_atom(0xf01e, 0x6e1, 2, [0xffu8], dot()),
+    ]
+    file.macros = .Some(atom_of(4113, 1, packed_with_size(sample_project()?)))
+    file.newer = [text_atom(3, "Nur ich 1")]
+    file
+}
+
+fn quiet() -> office_files.Progress { office_files.Progress.new() }
+
+fn locked_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } { fixture("interop/slide_older/locked_$name.ppt")? }
+
+fn unlocked(bytes: [u8], password: str) -> Converted fails { office_files.Error } {
+    convert_locked(bytes, password, "7/25/2026", drawing_raster.NoVectors {}, quiet())?
+}
+
+fn refusal_of(bytes: [u8], password: str) -> str {
+    let made = unlocked(bytes, password) catch { office_files.Error { message } => return message }
+    "opened with ${made.notes.len()} notes"
+}
+
+/// Where a deck is not the one that was wanted.
+fn deck_difference(made: Converted, wanted: Converted) -> str fails { office_files.Error } {
+    if made.notes != wanted.notes { return "The notes are other ones." }
+    let names = wanted.deck.package.names()
+    if made.deck.package.names() != names { return "The parts are other ones." }
+    for name in names { if made.deck.package.read(name)? != wanted.deck.package.read(name)? { return "$name is another one." } }
+    ""
+}
+
+test "a locked file becomes the same deck as without its lock" {
+    provide { std.sys.Host } {
+        let wanted = convert(fixture("deck.ppt")?, "7/25/2026")?
+        // With the title locked and 40 bits, and with the title open and 128 bits.
+        for name in ["deck", "open_title"] {
+            let bytes = locked_fixture(name)?
+            assert problem_of(bytes) == PASSWORD && refusal_of(bytes, "Grüße 2") == office_locks.WRONG_PASSWORD && refusal_of(bytes, "") == office_locks.WRONG_PASSWORD
+            let made = unlocked(bytes, PASSWORD_OF_ALL)?
+            assert deck_difference(made, wanted)? == ""
+            assert xml_text(made.deck, "docProps/core.xml")?.contains("<dc:title>Yearly plan</dc:title>")
+            assert made.deck.package.read("ppt/media/image2.png")? == dot() && made.deck.speaker_notes("ppt/slides/slide2.xml") == "Say hello\nand bye"
+        }
+        // One without a password doesn't mind.
+        assert deck_difference(unlocked(fixture("deck.ppt")?, "any")?, wanted)? == ""
+    }
+}
+
+test "a file that only has a password for changes opens without asking, with every picture and the macros" {
+    provide { std.sys.Host } {
+        let bytes = locked_fixture("changes")?
+        let made = convert(bytes, "7/25/2026")?
+        assert deck_difference(made, convert(with_every_picture()?.write()?, "7/25/2026")?)? == ""
+        assert deck_difference(unlocked(bytes, "any")?, made)? == "" && deck_difference(open_any(bytes, "7/25/2026")?, made)? == ""
+        assert made.notes == NO_NOTES && made.deck.package.has("ppt/vbaProject.bin")
+        for name in ["1.emf", "2.emf", "5.pict"] { assert made.deck.package.read("ppt/media/image$name")? == std.bytes.of_str(DRAWN) }
+        for name in ["3.wmf", "4.wmf"] { assert std.text.from_utf8_lossy(made.deck.package.read("ppt/media/image$name")?).ends_with(DRAWN) }
+        for name in ["6.jpg", "7.jpg"] { assert made.deck.package.read("ppt/media/image$name")? == b"\xff\xd8\xff\xe0 no real picture \xff\xd9" }
+        assert made.deck.package.read("ppt/media/image8.png")? == dot()
+    }
+}
+
+test "the password for changes stays, and nobody can read it" {
+    provide { std.sys.Host } {
+        let main = xml_text(convert(locked_fixture("changes")?, "7/25/2026")?.deck, "ppt/presentation.xml")?
+        // Python's hashlib gives this sum for the salt.
+        let wanted = "saltData=\"7kWCSg/B0xbDfKGlxwyUSQ==\" hashData=\"ddWSiHohWtqe+6Oj8zWhxQEkFuY3OcI+t/GxvW2gJJ7mSOxfrcW/viyIM8B3NtkmhHPz562RnJQeYAAG9tvU7A==\""
+        assert main.contains("</p:defaultTextStyle><p:modifyVerifier cryptProviderType=\"rsaAES\"") && main.contains(wanted) && !main.contains("Nur ich")
+        assert !xml_text(convert(fixture("deck.ppt")?, "7/25/2026")?.deck, "ppt/presentation.xml")?.contains("modifyVerifier")
+    }
+}
+
+test "a newer file that Office locks by itself opens as another deck, and others ask" {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptedPackage", [1, 2, 3])?
+    file.put("EncryptionInfo", [1, 2, 3])?
+    let why = (try open_any(file.write()?, "7/25/2026")).err()
+    assert why is .Some(e) && e.message == PASSWORD
+}
+
+/// The streams of a locked file, one of them changed.
+fn with_stream(bytes: [u8], name: str, change: |mut Vec<u8>| -> ()) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.open(bytes.to_vec())?
+    let own = file.read(name)?
+    change(mut own)
+    file.put(name, own)?
+    file.write()?
+}
+
+test "a locked file without what says where things are is never called damaged without a password" {
+    provide { std.sys.Host } {
+        let bytes = locked_fixture("deck")?
+        // Its last save is found without the stream that says where it is.
+        let lost = with_stream(bytes, "Current User") { mut own => for i in 16..20u64 { own[i] = 0xff } }?
+        assert problem_of(lost) == PASSWORD && deck_difference(unlocked(lost, PASSWORD_OF_ALL)?, unlocked(bytes, PASSWORD_OF_ALL)?)? == ""
+        // Nor is the number of the lock needed.
+        let nameless = with_stream(bytes, "PowerPoint Document") { mut own => for i in own.len() - 4..own.len() { own[i] = 0 } }?
+        assert problem_of(nameless) == PASSWORD && refusal_of(nameless, PASSWORD_OF_ALL) == "opened with 0 notes"
+        let empty = with_stream(bytes, "PowerPoint Document") { mut own => own.clear() }?
+        assert problem_of(empty) == PASSWORD && refusal_of(empty, PASSWORD_OF_ALL) == office_locks.DAMAGED
+        // Without its title, it is still the same deck.
+        let untitled = with_stream(bytes, "EncryptedSummary") { mut own => own.truncate(9) }?
+        assert refusal_of(untitled, PASSWORD_OF_ALL) == "opened with 0 notes"
+    }
+}
+
+test "damaged locked files do no harm" {
+    provide { std.sys.Host } {
+        let noise = Noise { state: 0x1234567 }
+        for name in ["deck", "changes"] {
+            let bytes = locked_fixture(name)?
+            let at: u64 = 0
+            while at < bytes.len() {
+                let _ = refusal_of(bytes[..at], PASSWORD_OF_ALL)
+                at += 397
+            }
+            let opened: u64 = 0
+            for stream in ["PowerPoint Document", "Pictures", "Current User"] {
+                for _ in 0..25 {
+                    let wrong = with_stream(bytes, stream) { mut own => for _ in 0..3 {
+                        let place = noise.below(own.len())
+                        own[place] = noise.below(256).to_u8()
+                    } }?
+                    let said = refusal_of(wrong, PASSWORD_OF_ALL)
+                    if said.starts_with("opened") { opened += 1 }
+                    assert !said.contains(PASSWORD_OF_ALL) && !said.contains("Hannes")
+                }
+            }
+            assert opened > 20
+        }
+    }
+}
+
+test "opening a locked file can be stopped" {
+    provide { std.sys.Host } {
+        let progress = quiet()
+        progress.stop()
+        let made = try convert_locked(locked_fixture("deck")?, PASSWORD_OF_ALL, "7/25/2026", drawing_raster.NoVectors {}, progress)
+        assert made.err() is .Some(e) && e.message == office_files.STOPPED
+    }
+}

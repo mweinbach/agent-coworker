@@ -47,7 +47,8 @@ fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Val
     let problem = text_in(field(wanted, "problem"))
     if problem != "" {
         let message = problem_of(bytes)
-        if message != problem { wrong.push("$file: $message") }
+        // Rust opens no file with a password, and has other words for it.
+        if message != problem && !(message == PASSWORD && problem.contains("a password")) { wrong.push("$file: $message, not $problem") }
         return
     }
     let made = convert(bytes, "TODAY") catch { office_files.Error { message } => {

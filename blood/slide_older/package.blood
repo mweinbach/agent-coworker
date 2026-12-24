@@ -10,6 +10,7 @@ Package {
         Dep { name: "drawing" }
         Dep { name: "drawing_raster" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "slide_files" }
         Dep { name: "vba_projects" }
     ]

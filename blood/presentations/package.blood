@@ -14,6 +14,7 @@ Package {
         Dep { name: "drawing_raster" }
         Dep { name: "drawing_text" }
         Dep { name: "office_files" }
+        Dep { name: "office_locks" }
         Dep { name: "slide_edit" }
         Dep { name: "slide_files" }
         Dep { name: "slide_layout" }

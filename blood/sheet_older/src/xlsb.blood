@@ -54,7 +54,7 @@ fn convert_package(move package: office_files.Package, keeps_macros: bool, progr
 }
 
 /// Without limits, the new workbook has what Excel would repair, see [[Book.leave_limits]].
-fn convert_within(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress, has_limits: bool) -> Converted fails { Error, office_files.Error } {
+priv fn convert_within(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress, has_limits: bool) -> Converted fails { Error, office_files.Error } {
     let copier = Copier.new(package)?
     let book = Book.new()
     if !has_limits { book.leave_limits() }

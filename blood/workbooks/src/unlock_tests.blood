@@ -41,6 +41,22 @@ test "files with a password open with it, and say so without" {
     }
 }
 
+test "a file without a checksum opens with a note" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let bytes = locked_xlsb()?
+        let file = office_files.CompoundFile.open(bytes.clone())?
+        let about = file.read("EncryptionInfo")?
+        let text = std.text.from_utf8_lossy(about[8..])
+        let without = about[..8].to_vec()
+        without.push_bytes(std.bytes.of_str("${text[..text.find("<dataIntegrity")?]}${text[text.find("<keyEncryptors")?..]}"))
+        file.put("EncryptionInfo", without)?
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        assert !unlock(bytes, "a.xlsb", "Grüße 1", .Keep, going(), mut fonts)?.notes.contains(office_locks.NO_SUM)
+        let notes = unlock(file.write()?, "a.xlsb", "Grüße 1", .Keep, going(), mut fonts)?.notes
+        assert notes[notes.len() - 2] == office_locks.NO_SUM && notes[notes.len() - 1] == NO_PASSWORD
+    }
+}
+
 const XML_BOOK: str = r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Plan"><Table><Row><Cell><Data ss:Type="String">Desk</Data></Cell><Cell><Data ss:Type="Number">7</Data></Cell></Row></Table></Worksheet></Workbook>"#
 
 test "web pages, XML and bare sheets named .xls open and can be changed" {

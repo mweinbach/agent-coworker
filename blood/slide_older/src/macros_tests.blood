@@ -14,7 +14,7 @@ const RUN: str = "action=\"ppaction://macro?name=Module1.Hello\""
 
 /// The project of the sample file, as it is inside of it.
 fn sample_project() -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } {
-    let source = Source.open(fixture("macros.ppt")?)?
+    let source = Source.open(fixture("macros.ppt")?, Key { progress: office_files.Progress.new() })?
     let .Some(id) = source.macros else { fail error("The sample has no macros.") }
     let .Some(project) = source.macro_storage(id) else { fail error("The macros of the sample are damaged.") }
     project

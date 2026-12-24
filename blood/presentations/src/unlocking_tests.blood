@@ -1,0 +1,190 @@
+/// Files with a password. `locked.json` has the parts of files that a Python program locked, with the ciphers of OpenSSL, and the
+/// hashes of what is inside. `slide_older` and `office_locks` look closer at each lock.
+namespace presentations
+
+const PASSWORD_OF_ALL: str = "Grüße 1"
+
+fn binary(text: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { std.Malformed { .. } => fail error("This is not base64.") }
+}
+
+/// A newer file with a lock, and the SHA-256 of what is inside.
+fn locked_deck(kind: str) -> (Vec<u8>, str) needs { std.sys.Fs } fails { Error } { locked_in("presentations", kind)? }
+
+fn locked_in(folder: str, kind: str) -> (Vec<u8>, str) needs { std.sys.Fs } fails { Error } {
+    let all = json_of(std.text.from_utf8_lossy(sample("interop/$folder/locked.json")?))?
+    let own = field(all, kind)
+    (compound(binary(told(own, "about"))?, binary(told(own, "locked"))?)?, told(own, "sha256"))
+}
+
+fn compound(about: [u8], locked: [u8]) -> Vec<u8> fails { Error } {
+    try {
+        let file = office_files.CompoundFile.new(.Small)
+        file.put("EncryptionInfo", about)?
+        file.put("EncryptedPackage", locked)?
+        file.write()?
+    } catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The parts of a locked file: what says how it is locked, and what is locked.
+fn streams_of(bytes: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    try {
+        let file = office_files.CompoundFile.open(bytes.to_vec())?
+        (file.read("EncryptionInfo")?, file.read("EncryptedPackage")?)
+    } catch { office_files.Error { message } => fail error(message) }
+}
+
+fn opened_with(bytes: [u8], password: str) -> Converted needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    unlock(mut fonts, bytes, password, TODAY, quiet())?
+}
+
+fn hash_of_all(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+fn part_text(bytes: [u8], name: str) -> str fails { Error } {
+    let deck = open(bytes, TODAY)?.deck
+    deck.package.text(name) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// An OpenDocument text file as if it was a presentation, whose lock doesn't mind.
+fn locked_slides(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    with_parts(sample("interop/doc_odt/$name.odt")?) {
+        part, own => if part == "mimetype" { std.bytes.of_str("application/vnd.oasis.opendocument.presentation") } else { own }
+    }?
+}
+
+test "every function asks for the password, and opens the file that unlock gives" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let samples: Vec<(Vec<u8>, str)> = [
+            (locked_deck("pptx")?.0, "Say hello"), (locked_deck("pptm")?.0, ""), (sample("interop/slide_older/locked_deck.ppt")?, "Say hello"),
+        ]
+        for (bytes, text) in samples {
+            let said = refusal(bytes)?
+            assert said == "The presentation has a password. Remove it in PowerPoint first."
+            let e = error(said)
+            assert e.needs_password() && !e.has_wrong_password()
+            for wrong in ["Grüße 2", "", "grüße 1"] {
+                let refused = (try opened_with(bytes, wrong)).err()
+                assert refused is .Some(why) && why.has_wrong_password() && !why.needs_password()
+            }
+            let new = opened_with(bytes, PASSWORD_OF_ALL)?
+            // Whoever may only read it still can't write over it without the password for changes.
+            let after = refusal(new.bytes)?
+            if open(new.bytes, TODAY)?.deck.guard().password.is_some() { assert after.starts_with("The author set a password for changing this file.") } else { assert after == "no error" }
+            assert to_text(new.bytes, TODAY, quiet())?.contains(text) && !is_old(new.bytes)
+            assert new.notes[new.notes.len() - 1] == "The new file has no password." && powerpoint_problems(new.bytes) == []
+            for note in new.notes { assert !note.contains(PASSWORD_OF_ALL) }
+        }
+    }
+}
+
+test "what is inside a locked file stays as it is" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        for kind in ["pptx", "pptm"] {
+            let (file, hash) = locked_deck(kind)?
+            assert !is_old(file)
+            let new = opened_with(file, PASSWORD_OF_ALL)?
+            assert hash_of_all(new.bytes) == hash && new.notes.len() == 1
+        }
+        // Marked as final, with notes, comments and pictures.
+        let deck = opened_with(locked_deck("pptx")?.0, PASSWORD_OF_ALL)?.bytes
+        assert part_text(deck, "docProps/custom.xml")?.contains("_MarkAsFinal")
+        let names = open(deck, TODAY)?.deck.package.names()
+        for part in ["ppt/media/image2.png", "ppt/notesSlides/", "ppt/comments/"] { assert names.any { name => name.starts_with(part) } }
+        // With macros and a password for changes.
+        let macros = open(opened_with(locked_deck("pptm")?.0, PASSWORD_OF_ALL)?.bytes, TODAY)?.deck
+        assert macros.has_macros() && macros.package.has("ppt/vbaProject.bin")
+        assert part_text(opened_with(locked_deck("pptm")?.0, PASSWORD_OF_ALL)?.bytes, "ppt/presentation.xml")?.contains("<p:modifyVerifier ")
+    }
+}
+
+test "an older file with a password becomes the same as without one" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let plain = sample("deck.ppt")?
+        let wanted = convert_file(mut fonts, plain, "a.pptx", TODAY)?
+        let new = opened_with(sample("interop/slide_older/locked_deck.ppt")?, PASSWORD_OF_ALL)?
+        wanted.notes.push("The new file has no password.")
+        assert new.bytes == wanted.bytes && new.notes == wanted.notes
+        // A file without a password is converted like the others.
+        assert opened_with(plain, "any")?.bytes == wanted.bytes
+    }
+}
+
+test "a file that Office locks by itself opens without asking, and can be changed" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let (template, hash) = locked_deck("potx")?
+        let changes = sample("interop/slide_older/locked_changes.ppt")?
+        // An older file leaves its macros out when the name of the new one says so.
+        assert refusal(template)? == "no error" && refusal(changes)? == "no error"
+        assert to_text(template, TODAY, quiet())?.contains("Secret potx") && hash_of_all(opened_with(template, "any")?.bytes) == hash
+        check_in_place(template, "a.potx")?
+        let fonts = new_fonts()
+        let twice = json_of("[{'op': 'duplicate_slide', 'slide': 1}]")?
+        let edited = edit_file(mut fonts, template, "a.potx", "a.potx", twice, test_files()?, EditOptions {}, quiet())?.bytes
+        assert open(edited, TODAY)?.slides.len() == 2 && powerpoint_problems(edited) == []
+        // The password for changes stays, and so do the macros.
+        let kept = edit_file(mut fonts, changes, "a.ppt", "a.pptm", twice, test_files()?, EditOptions {}, quiet())?.bytes
+        assert part_text(kept, "ppt/presentation.xml")?.contains("<p:modifyVerifier ") && open(kept, TODAY)?.deck.has_macros()
+        assert powerpoint_problems(kept) == []
+        for (password, wanted) in [("Nur ich 1", "no error"), ("Nur ich 2", "The password for changing this file is wrong. Nothing was changed.")] {
+            assert message_of(try edit_file(mut fonts, kept, "a.pptm", "a.pptm", twice, test_files()?, EditOptions { password: .Some("$password") }, quiet())) == wanted
+        }
+    }
+}
+
+test "a file that was changed after it was locked doesn't open, and one without a checksum says so" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let (file, hash) = locked_deck("pptx")?
+        let (about, locked) = streams_of(file)?
+        let text = std.text.from_utf8_lossy(about[8..])
+        let start = text.find("<dataIntegrity") ?? 0
+        let end = text.find("<keyEncryptors") ?? 0
+        let without = about[..8].to_vec()
+        without.push_bytes(std.bytes.of_str("${text[..start]}${text[end..]}"))
+        let new = opened_with(compound(without, locked)?, PASSWORD_OF_ALL)?
+        assert start > 0 && end > start && hash_of_all(new.bytes) == hash && new.notes[0] == office_locks.NO_SUM && new.notes.len() == 2
+        locked[locked.len() - 1] = locked[locked.len() - 1] ^ 1
+        assert message_of(try opened_with(compound(about, locked)?, PASSWORD_OF_ALL)) == office_locks.CHANGED
+    }
+}
+
+test "a locked file that is no presentation says what it is" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let file = locked_in("documents", "docx")?.0
+        assert message_of(try opened_with(file, PASSWORD_OF_ALL)) == "The file is a Word document, not a presentation."
+        // Nothing here reads OpenDocument presentations, so a question for their password would lead nowhere.
+        for name in ["locked_aes", "locked_whole"] {
+            let slides = locked_slides(name)?
+            let said = refusal(slides)?
+            assert said == LOCKED_SLIDES && !error(said).needs_password()
+            assert (try opened_with(slides, "Grüße 2")).err() is .Some(e) && e.has_wrong_password()
+            // What is in a package that is locked as a whole says itself what it is.
+            let wanted: str = if name == "locked_aes" { OPEN_SLIDES } else { "The file is a text document, not a presentation." }
+            assert message_of(try opened_with(slides, PASSWORD_OF_ALL)) == wanted
+        }
+    }
+}
+
+test "opening a locked file can be stopped, and a part of one does no harm" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        for bytes in [locked_deck("pptx")?.0, sample("interop/slide_older/locked_deck.ppt")?] {
+            let progress = quiet()
+            progress.stop()
+            let fonts = new_fonts()
+            let stopped = (try unlock(mut fonts, bytes, PASSWORD_OF_ALL, TODAY, progress)).err()
+            assert stopped is .Some(e) && !e.needs_password() && !e.has_wrong_password()
+        }
+        let (file, hash) = locked_deck("pptx")?
+        for i in 0..16u64 {
+            // Cut behind its last stream, a file is still whole.
+            let new = opened_with(file[..file.len() * i / 16], PASSWORD_OF_ALL) catch {
+                Error { message } => {
+                    assert !message.contains(PASSWORD_OF_ALL)
+                    continue
+                }
+            }
+            assert i > 8 && hash_of_all(new.bytes) == hash
+        }
+    }
+}

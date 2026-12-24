@@ -54,7 +54,7 @@ test "a file with a password says so" {
         let file = office_files.CompoundFile.new(.Small)
         file.put("EncryptedPackage", [1, 2, 3])?
         file.put("EncryptionInfo", [1, 2, 3])?
-        assert refusal(file.write()?)? == PASSWORD
+        assert refusal(file.write()?)? == slide_older.PASSWORD
     }
 }
 

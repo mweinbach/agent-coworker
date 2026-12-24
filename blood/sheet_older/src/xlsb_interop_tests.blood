@@ -128,7 +128,7 @@ fn sum_of(made: Converted) -> str fails { office_files.Error } {
         all.push_str(name)
         let own = as_in_rust(name, package.read(name)?)
         // Rust writes these two characters as they are, and then no XML reader takes the part.
-        let text = std.text.from_utf8_slice(own) catch { std.Malformed { .. } => "" }
+        let text = std.text.from_utf8_lossy(own)
         if text.contains("_xFFF") { own = std.bytes.of_str(text.replace("_xFFFE_", "\u{FFFE}").replace("_xFFFF_", "\u{FFFF}")) }
         all.push_bytes(own)
     }

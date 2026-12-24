@@ -54,13 +54,36 @@ fn store_of(file: [u8], group: Record) -> Option<Record> {
     .None
 }
 
+/// Where the pictures in `stream` start, in their order and each only once.
+fn places_of_pictures(file: [u8], group: Record, stream: Record) -> Vec<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    let .Some(store) = store_of(file, group) else { return [] }
+    let next = store.first(file)
+    while next is .Some(entry) {
+        if out.len() >= MAX_PICTURES { break }
+        if entry.kind == STORE_ENTRY && inner_picture(file, entry).is_none() {
+            if place_in(file, entry, stream) is .Some(place) { let _ = out.insert(place) }
+        }
+        next = store.after(file, entry)
+    }
+    out.to_vec_cloned()
+}
+
 /// The picture follows its description, or is in the stream for pictures.
 fn picture_of(file: [u8], entry: Record, stream: Record) -> Option<Record> {
+    if inner_picture(file, entry) is .Some(inner) { return .Some(inner) }
+    picture_at(file, place_in(file, entry, stream)?, stream.end)
+}
+
+fn inner_picture(file: [u8], entry: Record) -> Option<Record> {
     let name = (entry.u8(file, 33) ?? 0).to_u64()
-    if picture_at(file, entry.start + 36 + name, entry.end) is .Some(inner) { return .Some(inner) }
+    picture_at(file, entry.start + 36 + name, entry.end)
+}
+
+fn place_in(file: [u8], entry: Record, stream: Record) -> Option<u64> {
     let place = entry.u32(file, 28)?
-    if place == NO_PLACE { return .None }
-    picture_at(file, stream.start + place.to_u64(), stream.end)
+    if place == NO_PLACE || place.to_u64() >= stream.len() { return .None }
+    .Some(stream.start + place.to_u64())
 }
 
 /// The picture that fills a shape, among the pictures of the file.

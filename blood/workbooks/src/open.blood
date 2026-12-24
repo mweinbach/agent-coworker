@@ -120,9 +120,9 @@ pub fn Error.has_wrong_password(e: Error) -> bool { e.message == office_locks.WR
 pub fn unlock(
     move bytes: Vec<u8>, file_name: str, password: str, macros: Macros, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> sheet_older.Converted needs { drawing_fonts.FontFiles } fails { Error } {
-    let own = if office_locks.is_locked_package(bytes) {
-        office_locks.unlock_package(bytes, .Some(password.clone()), progress) catch { office_locks.Error { message } => fail plain(message) }
-    } else { bytes }
+    let office_locks.Unlocked { bytes: own, notes } = if office_locks.is_locked_package(bytes) {
+        office_locks.unlock_package_with_notes(bytes, .Some(password.clone()), progress) catch { office_locks.Error { message } => fail plain(message) }
+    } else { office_locks.Unlocked { bytes, notes: [] } }
     let found = look_at(own.clone(), file_name, progress)?
     if found.kind == .Csv { fail error("A text file has no password.") }
     found.password = .Some(password.clone())
@@ -131,6 +131,7 @@ pub fn unlock(
         let part = vba_projects.project_part(package) catch { office_files.Error { message } => fail plain(message) }
         sheet_older.Converted { bytes: own, has_macros: part.is_some(), notes: [] }
     }
+    for note in notes { made.notes.push(note.clone()) }
     made.notes.push(NO_PASSWORD.clone())
     made
 }

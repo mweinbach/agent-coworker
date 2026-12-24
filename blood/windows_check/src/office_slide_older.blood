@@ -8,6 +8,7 @@ fn check_slide_older() {
 priv fn check_older_deck(bytes: [u8]) fails { office_files.Error } {
     if !slide_older.is_old(bytes) { return }
     let made = slide_older.convert_with(bytes, "1/1/2026", drawing_raster.NoVectors {})?
+    let _ = slide_older.convert_locked(bytes, "a", "1/1/2026", drawing_raster.NoVectors {}, office_files.Progress.new())?.notes
     let again = slide_older.open_any(made.deck.save()?, "1/1/2026")?
     let _ = (made.notes.len(), again.deck.save()?)
 }

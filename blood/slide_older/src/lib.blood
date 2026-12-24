@@ -1,5 +1,6 @@
 /// `slide_older`: reads presentations from before 2007 (`.ppt`, `.pps` and `.pot`, as [MS-PPT] and [MS-ODRAW] describe them),
 /// and makes new ones of them. [[convert]] is the way in: it gives a deck, and sentences about what did not come along.
+/// [[convert_locked]] opens a file with its password, and all others say [[PASSWORD]] for one.
 ///
 /// Different from Rust on purpose:
 /// - The date that fields show is a parameter, as this package has no clock.
@@ -23,5 +24,8 @@
 /// - Titles, authors and times are written once, and times only from the year 1 to 9999. Office doesn't open a file with others.
 /// - Places, sizes and angles are cut to what PowerPoint takes, how much of an effect is shown is always a fraction, and a
 ///   speed of nothing is left out. PowerPoint doesn't open files with others, and Rust writes them.
+/// - Files with a password (RC4 with 40 to 128 bits, as PowerPoint 2002 and later write them) open with it, with their pictures,
+///   macros and properties. Rust opens none. One where only changes need a password opens without asking, and the new file
+///   asks for the same one, whose text is not in it.
 /// - Connectors let go of shapes that aren't written, such as the cells of a table.
 namespace slide_older

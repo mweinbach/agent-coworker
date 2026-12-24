@@ -181,7 +181,9 @@ fn compare_file(wanted: std.json.Value, files: slide_edit.Files, mut wrong: Vec<
     let file = told(wanted, "file")
     let bytes = sample(file)?
     let opened = open(bytes, DAY) catch { Error { message } => {
-        if told(wanted, "problem") != message { wrong.push("$file: $message") }
+        // Rust opens no file with a password, and has other words for it.
+        let problem = told(wanted, "problem")
+        if problem != message && !(message == slide_older.PASSWORD && problem.contains("a password")) { wrong.push("$file: $message") }
         return
     } }
     if wanted.get_view("problem").is_some() { wrong.push("$file opens") }

@@ -228,7 +228,7 @@ test "a session of encryption is said, wherever it stands" {
     let edits: Vec<[u32; 2]> = []
     let own: [u32; 2] = [stream.edit.to_u32(), list]
     edits.push(own)
-    assert problem_of(file.contained(with_edits(NewStream { bytes, edit: 0 }, edits))?) == PROTECTED
+    assert problem_of(file.contained(with_edits(NewStream { bytes, edit: 0 }, edits))?) == PASSWORD
 }
 
 test "packed objects that lie about their size are cut or left out" {

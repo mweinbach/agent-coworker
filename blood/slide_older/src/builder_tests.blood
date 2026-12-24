@@ -213,6 +213,8 @@ struct NewFile {
     pictures: Vec<Vec<u8>> = [],
     streams: Vec<ExtraStream> = [],
     is_encrypted: bool = false,
+    /// What version 10 added to the document.
+    newer: Vec<Vec<u8>> = [],
     /// The object with the macros.
     macros: Option<Vec<u8>> = .None,
 }
@@ -261,6 +263,7 @@ fn NewFile.document(f: NewFile) -> Vec<u8> {
     ]
     let info: Vec<Vec<u8>> = []
     if f.macros.is_some() { info.push(listed(1023, [written(Head { version: 2, kind: 1024 }, longs([950, 1, 2]))])) }
+    if !f.newer.is_empty() { info.push(settings_under("___PPT10", f.newer)) }
     items.push(listed(2000, info))
     for own in f.extra { items.push(own.clone()) }
     items.push(atom(1002, []))

@@ -19,9 +19,9 @@ const MACROS_ATOM: u16 = 1024
 const STORAGE: u16 = 4113
 
 const DAMAGED: str = "This PowerPoint 97-2003 file is damaged."
-const PROTECTED: str = "This file is protected with a password. Remove the password in PowerPoint first."
 const TOO_OLD: str = "This file is from PowerPoint 95 or earlier. Open it in PowerPoint 2003 or earlier, or in LibreOffice, and save it as .pptx."
 const NO_POWERPOINT: str = "This is not a PowerPoint file."
+const SUMMARY: str = "\x05SummaryInformation"
 
 fn error(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
 
@@ -47,26 +47,28 @@ fn stream(file: office_files.CompoundFile, name: str) -> Option<Vec<u8>> {
     .Some(bytes)
 }
 
-fn Source.open(move bytes: Vec<u8>) -> Source fails { office_files.Error } {
+fn Source.open(move bytes: Vec<u8>, key: Key) -> Source fails { office_files.Error } {
     let file = office_files.CompoundFile.open(bytes) catch { office_files.Error { .. } => fail error(DAMAGED) }
-    if file.has("EncryptedPackage") || file.has("EncryptedSummary") { fail error(PROTECTED) }
+    if file.has("EncryptedPackage") { fail error(PASSWORD) }
+    let is_locked = file.has("EncryptedSummary")
     if file.has("PP40") && !file.has("PowerPoint Document") { fail error(TOO_OLD) }
     // A file saved for both PowerPoint 95 and 97 keeps the newer one in a folder.
     let folder = if file.has("PP97_DUALSTORAGE") { "PP97_DUALSTORAGE/" } else { "" }
     let name = "${folder}PowerPoint Document"
-    if !file.is_stream(name) { fail error(NO_POWERPOINT) }
-    let .Some(all) = stream(file, name) else { fail error(DAMAGED) }
+    if !file.is_stream(name) { fail key.unread(is_locked, NO_POWERPOINT) }
+    let .Some(all) = stream(file, name) else { fail key.unread(is_locked, DAMAGED) }
     let current = stream(file, "${folder}Current User") ?? []
     let user = whole(0, current.len())
-    if user.u32(current, 12) == .Some(ENCRYPTED) { fail error(PROTECTED) }
+    is_locked = is_locked || user.u32(current, 12) == .Some(ENCRYPTED)
     let pictures = all.len()
     if stream(file, "${folder}Pictures") is .Some(more) { all.push_bytes(more) }
-    let source = Source { file: all, pictures, summary: stream(file, "\x05SummaryInformation") ?? [] }
+    let source = Source { file: all, pictures, summary: stream(file, SUMMARY) ?? [] }
     let start: Option<u64> = .None
     if user.u32(current, 16) is .Some(at) { if source.edit_at(at.to_u64()).is_some() { start = .Some(at.to_u64()) } }
-    if start.is_none() { start = source.last_edit() }
-    let .Some(from) = start else { fail error(DAMAGED) }
-    source.read_edits(from)?
+    if start.is_none() { start = if is_locked { source.last_locked_edit() } else { source.last_edit() } }
+    let .Some(from) = start else { fail key.unread(is_locked, DAMAGED) }
+    let number = source.read_edits(from) catch { office_files.Error { message } => fail key.unread(is_locked, message) }
+    if is_locked || number != 0 || source.lock_object(0).is_some() { source.unlock(file, number, key)? }
     let document = source.document()?
     source.macros = source.macros_of(document)
     source
@@ -89,16 +91,16 @@ fn Source.last_edit(s: Source) -> Option<u64> {
     found
 }
 
-/// Each save lists where changed objects went. The newest place counts.
-fn Source.read_edits(mut s: Source, start: u64) fails { office_files.Error } {
+/// Each save lists where changed objects went. The newest place counts. Gives the number of the object about the lock, or 0.
+fn Source.read_edits(mut s: Source, start: u64) -> u32 fails { office_files.Error } {
     let root: Option<u32> = .None
-    let is_locked = false
+    let lock: u32 = 0
     let left = MAX_PLACES
     let at = start
     for _ in 0..MAX_EDITS {
         let .Some(edit) = s.edit_at(at) else { break }
         if root.is_none() { root = edit.u32(s.file, 16) }
-        is_locked = is_locked || (edit.u32(s.file, 28) ?? 0) != 0
+        if lock == 0 { lock = edit.u32(s.file, 28) ?? 0 }
         if record_at(s.file, (edit.u32(s.file, 12) ?? 0).to_u64(), s.pictures) is .Some(list) {
             if list.kind == PERSIST_DIRECTORY { read_directory(s.file, list, mut s.places, mut left) }
         }
@@ -109,12 +111,7 @@ fn Source.read_edits(mut s: Source, start: u64) fails { office_files.Error } {
     }
     let .Some(number) = root else { fail error(DAMAGED) }
     s.root = number
-    if !is_locked {
-        s.places.for_each { _, place =>
-            if record_at(s.file, place, s.pictures) is .Some(r) { if r.kind == CRYPT_SESSION { is_locked = true } }
-        }
-    }
-    if is_locked { fail error(PROTECTED) }
+    lock
 }
 
 fn read_directory(file: [u8], list: Record, mut places: std.BTreeMap<u32, u64>, mut left: u64) {

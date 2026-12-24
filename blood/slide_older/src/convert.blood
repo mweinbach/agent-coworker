@@ -37,13 +37,21 @@ pub fn convert(bytes: [u8], today: str) -> Converted fails { office_files.Error 
 
 /// Like [[convert]]. `vectors` draws the pictures in the format of older Macs (PICT), which Office no longer shows.
 pub fn convert_with<V: drawing_raster.VectorPictures>(bytes: [u8], today: str, vectors: V) -> Converted fails { office_files.Error } {
-    let made = convert_parts(bytes, today)?
+    finished(convert_parts(bytes, today, Key { progress: office_files.Progress.new() })?, vectors)?
+}
+
+fn finished<V: drawing_raster.VectorPictures>(move made: ConvertedParts, vectors: V) -> Converted fails { office_files.Error } {
     made.parts.redraw(vectors)
     Converted { deck: slide_files.Deck.of(made.parts.finish()?)?, notes: made.notes }
 }
 
 /// Opens a presentation of any format. One in an older format becomes a new deck, and the notes say what did not come along.
 pub fn open_any(bytes: [u8], today: str) -> Converted fails { office_files.Error } {
+    if office_locks.is_locked_package(bytes) {
+        // Office opens some of them without asking.
+        let own = office_locks.unlock_package(bytes, .None, office_files.Progress.new()) catch { office_locks.Error { .. } => fail error(PASSWORD) }
+        return Converted { deck: slide_files.Deck.open(own)?, notes: [] }
+    }
     if is_old(bytes) { return convert(bytes, today)? }
     Converted { deck: slide_files.Deck.open(bytes.to_vec())?, notes: [] }
 }
@@ -209,8 +217,8 @@ struct Page {
     notes: u32,
 }
 
-fn convert_parts(bytes: [u8], today: str) -> ConvertedParts fails { office_files.Error } {
-    let source = Source.open(bytes.to_vec())?
+fn convert_parts(bytes: [u8], today: str, key: Key) -> ConvertedParts fails { office_files.Error } {
+    let source = Source.open(bytes.to_vec(), key)?
     let document = source.document()?
     let w = Writer {}
     let macros: Option<Vec<u8>> = .None
@@ -419,7 +427,7 @@ fn Writer.write_main(
     let (width, height) = (emu(page_length(file, document, 8, 4320)), emu(page_length(file, document, 12, 5760)))
     out.push("</p:sldIdLst><p:sldSz cx=\"${emu(book.width)}\" cy=\"${emu(book.height)}\"/><p:notesSz cx=\"$width\" cy=\"$height\"/>")
     out.push(custom_shows_xml(shows, links))
-    out.push("<p:defaultTextStyle>${w.levels(book, "", book.other, empty_levels(), ThemeFont {})}</p:defaultTextStyle></p:presentation>")
+    out.push("<p:defaultTextStyle>${w.levels(book, "", book.other, empty_levels(), ThemeFont {})}</p:defaultTextStyle>${change_lock(file, document)}</p:presentation>")
     let kind = "$PRESENTATION.presentation.main+xml"
     if move macros is .Some(project) {
         w.parts.add_bytes(slide_files.MACROS_PART, slide_files.MACROS_TYPE, project)?

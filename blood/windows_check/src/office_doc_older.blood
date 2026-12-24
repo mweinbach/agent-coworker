@@ -1,4 +1,12 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_older`, so that they are compiled.
-fn check_doc_older() {}
+fn check_doc_older() {
+    check_older_document([]) catch { doc_files.Error { .. } => return }
+}
+
+priv fn check_older_document(bytes: [u8]) fails { doc_files.Error } {
+    if !doc_older.is_doc(bytes) { return }
+    let made = doc_older.read(bytes)?
+    let _ = (made.notes.len(), made.parts.build()?, doc_older.plain_text(bytes)?)
+}

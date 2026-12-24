@@ -1,0 +1,310 @@
+/// Pictures and shapes as what they become in the new document.
+namespace doc_older
+
+/// Shapes that are drawn, as the same ones can be asked for many times.
+priv const MAX_DRAWN: u64 = 20000
+/// The largest metafile, unpacked.
+priv const MAX_PICTURE: u64 = 67108864
+/// All pictures that are looked at, whether or not they are kept.
+priv const MAX_PICTURES: u64 = 536870912
+priv const EMU_PER_TWIP: i64 = 635
+/// The kind of shape that a plain picture is.
+priv const PICTURE_FRAME: u64 = 75
+
+/// The text of text boxes. Each goes into the one shape that it belongs to.
+struct BoxTexts {
+    list: Vec<doc_files.wml.Finished> = []
+    /// The place of the text of a shape in the list.
+    by_shape: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    /// Those that shapes have taken, in that order.
+    taken: Vec<u64> = []
+    is_taken: Vec<bool> = []
+}
+
+fn BoxTexts.take(mut t: BoxTexts, shape: FoundShape) -> Option<str> {
+    let index = t.by_shape.get_cloned(shape.id) ?? std.u64.MAX
+    if index == std.u64.MAX {
+        // Files of other programs only give the number of the text, counted from 1 in the upper half. The lower half counts the
+        // further boxes that the same text goes through.
+        let number = shape.number(TEXT_NUMBER)?
+        if number >> 16 == 0 || number & 0xffff != 0 { return .None }
+        index = (number >> 16) - 1
+    }
+    if index >= t.list.len() { return .None }
+    if t.is_taken[index] { return .None }
+    t.is_taken[index] = true
+    t.taken.push(index)
+    .Some(std.mem.take(mut t.list[index].xml))
+}
+
+/// What is known while pictures are drawn, and how much more may be.
+struct Painter {
+    media: doc_files.wml.Media = doc_files.wml.Media.new()
+    /// Pictures that can't be shown.
+    skipped: u64 = 0
+    left: u64 = MAX_DRAWN
+    bytes_left: u64 = MAX_PICTURES
+    /// The stored pictures that were read, by their number, and their place in the media of the document.
+    known: std.BTreeMap<u64, Option<u64>> = std.BTreeMap.new()
+}
+
+@derive(Copy)
+struct Extent { width: i64, height: i64 }
+
+/// The bytes of a picture in a record of the drawing layer.
+fn picture_bytes(bytes: [u8], record: Record) -> Option<Vec<u8>> {
+    // One or two marks of 16 bytes come first. The instance says how many.
+    let has_two = match record.kind {
+        0xf01a => record.instance == 0x3d5
+        0xf01b => record.instance == 0x217
+        0xf01c => record.instance == 0x543
+        0xf01d | 0xf02a => record.instance == 0x46b || record.instance == 0x6e3
+        0xf01e => record.instance == 0x6e1
+        0xf01f => record.instance == 0x7a9
+        0xf029 => record.instance == 0x6e5
+        _ => return .None
+    }
+    let data = record.data(bytes)
+    let marks: u64 = if has_two { 32 } else { 16 }
+    if record.kind > 0xf01c {
+        if marks + 1 > data.len { return .None }
+        if record.kind == 0xf01f { return doc_files.wml.bitmap_file(data[marks + 1..]) }
+        return .Some(data[marks + 1..].to_vec())
+    }
+    if marks > data.len { return .None }
+    let head = data[marks..]
+    let size = u32_at(head, 0)?
+    let body = part(head, 34, u32_at(head, 28)?)
+    let out = if u8_at(head, 32)? == 0 { unpacked(body, std.num.min(size, MAX_PICTURE)) } else { body.to_vec() }
+    // Only a head would be a file, but not a picture.
+    if out.is_empty() { return .None }
+    if record.kind == 0xf01b && !std.bytes.starts_with(out, b"\xd7\xcd") {
+        let area = read_area(head, 4)?
+        let units = area.right - area.left
+        let sides: [i64; 4] = [area.left, area.top, area.right, area.bottom]
+        out = doc_files.wml.placeable(out, sides, units * 914400 / std.num.max(i32_at(head, 20)?, 1))
+    }
+    .Some(out)
+}
+
+/// Unpacks at most `most` bytes. A picture that is cut short may still show most of itself, and one whose sum is wrong all.
+fn unpacked(packed: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if packed.len < 2 { return out }
+    let head = packed[0].to_u64() << 8 | packed[1].to_u64()
+    // Only this method, and no dictionary.
+    if head % 31 != 0 || packed[0] & 15 != 8 || packed[1] & 32 != 0 { return out }
+    let options = std.compress.deflate.Options { max_out: most, size_hint: 0, max_blocks: std.u64.MAX }
+    let _ = std.compress.deflate.inflate_prefix_into(packed[2..], options, std.compress.deflate.WINDOW, mut out) catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return []
+    }
+    out
+}
+
+/// The picture in a record, while there is room for more.
+fn Painter.read(mut p: Painter, bytes: [u8], record: Record) -> Option<Vec<u8>> {
+    let size = record.end - record.start - 8
+    if size > p.bytes_left { return .None }
+    let out = picture_bytes(bytes, record)?
+    p.bytes_left -= std.num.min(std.num.max(out.len(), size), p.bytes_left)
+    .Some(out)
+}
+
+/// The picture of an entry of the store, which is in the entry or somewhere in the main stream.
+fn Painter.read_entry(mut p: Painter, file: File, source: Source, entry: Record) -> Option<Vec<u8>> {
+    let bytes = file.source(source)
+    let data = entry.data(bytes)
+    let at = entry.start + 8 + 36 + u8_at(data, 33)?
+    if next_record(bytes, mut at, entry.end) is .Some(record) {
+        if p.read(bytes, record) is .Some(found) { return .Some(found) }
+    }
+    let place = u32_at(data, 28)?
+    if place == 0xffffffff { return .None }
+    let record = next_record(file.main, mut place, file.main.len())?
+    p.read(file.main, record)
+}
+
+fn Painter.read_any(mut p: Painter, file: File, source: Source, record: Record) -> Option<Vec<u8>> {
+    if record.kind == STORE_ENTRY { p.read_entry(file, source, record) } else { p.read(file.source(source), record) }
+}
+
+/// The picture of a shape as a place in the media of the document.
+fn Painter.picture_of(mut p: Painter, file: File, d: Drawings, shape: FoundShape) -> Option<u64> {
+    if shape.picture is .Some(record) {
+        let bytes = p.read_any(file, shape.source, record)?
+        return p.media.add(bytes)
+    }
+    // Pictures count from 1.
+    let index = shape.number(PICTURE) ?? 0
+    if index == 0 { return .None }
+    if p.known.get_cloned(index) is .Some(known) { return known }
+    let found: Option<u64> = .None
+    if index <= d.store.len() {
+        if p.read_any(file, .Tables, d.store[index - 1]) is .Some(bytes) { found = p.media.add(bytes) }
+    }
+    p.known.insert(index, found)
+    found
+}
+
+/// What to draw for a shape in an area of this size.
+fn Painter.draw(mut p: Painter, file: File, d: Drawings, shape: FoundShape, size: Extent, mut texts: BoxTexts) -> Option<doc_files.wml.Drawing> {
+    p.draw_inside(file, d, shape, size, mut texts, 0)
+}
+
+fn Painter.draw_inside(mut p: Painter, file: File, d: Drawings, shape: FoundShape, size: Extent, mut texts: BoxTexts, depth: u64) -> Option<doc_files.wml.Drawing> {
+    if shape.flag(SHAPE_FLAGS, 2) == .Some(true) || depth > MAX_DEPTH || p.left == 0 { return .None }
+    p.left -= 1
+    let content: doc_files.wml.DrawingContent = if shape.flags & 1 != 0 {
+        let items: Vec<doc_files.wml.Placed> = []
+        for item in shape.inside {
+            let .Some(place) = item.place else { continue }
+            let x = scaled(place.left - shape.area.left, shape.area.right - shape.area.left, size.width)
+            let y = scaled(place.top - shape.area.top, shape.area.bottom - shape.area.top, size.height)
+            let inner = Extent {
+                width: std.i64.saturating_sub(scaled(place.right - shape.area.left, shape.area.right - shape.area.left, size.width), x),
+                height: std.i64.saturating_sub(scaled(place.bottom - shape.area.top, shape.area.bottom - shape.area.top, size.height), y),
+            }
+            if p.draw_inside(file, d, item, inner, mut texts, depth + 1) is .Some(made) { items.push(doc_files.wml.Placed { x, y, drawing: made }) }
+        }
+        .Group(items)
+    } else if p.picture_of(file, d, shape) is .Some(media) {
+        .Picture(doc_files.wml.Picture {
+            media,
+            crop: doc_files.wml.Sides {
+                top: shape.share(CROP_TOP), left: shape.share(CROP_LEFT), bottom: shape.share(CROP_BOTTOM), right: shape.share(CROP_RIGHT),
+            },
+        })
+    } else if shape.kind == PICTURE_FRAME || (shape.number(PICTURE) ?? 0) > 0 {
+        p.skipped += 1
+        return .None
+    } else {
+        .Shape(plain_shape(file, shape, mut texts))
+    }
+    let turn = (shape.length(TURN) ?? 0) * 60000 / 65536
+    // The area of a shape that is turned on its side is that of the shape before it was turned.
+    let quarter = (turn % 21600000 + 21600000) % 21600000
+    let is_on_side = (quarter >= 2700000 && quarter < 8100000) || (quarter >= 13500000 && quarter < 18900000)
+    .Some(doc_files.wml.Drawing {
+        width: if is_on_side { size.height } else { size.width }, height: if is_on_side { size.width } else { size.height },
+        content, rotation: turn, is_flipped_h: shape.flags & 0x40 != 0, is_flipped_v: shape.flags & 0x80 != 0,
+        name: shape.text(file, SHAPE_NAME), alt: shape.text(file, SHAPE_ABOUT),
+    })
+}
+
+/// A place in an area of the size `from` when that is `to` wide.
+fn scaled(value: i64, from: i64, to: i64) -> i64 { std.i64.saturating_mul(value, to) / std.num.max(from, 1) }
+
+/// A picture in the line of text, by its place in the data stream. Older files have it in the main stream.
+fn Painter.inline(mut p: Painter, file: File, d: Drawings, place: u64, mut texts: BoxTexts) -> Option<doc_files.wml.Drawing> {
+    let source: Source = if file.is_old { .Main } else { .Data }
+    let bytes = file.source(source)
+    let data = part(bytes, place, u32_at(bytes, place)?)
+    let head = u16_at(data, 4)?
+    let kind = u16_at(data, 6)?
+    let size = inline_size(data, file.is_old)
+    if size.width <= 0 || size.height <= 0 || head > data.len { return .None }
+    let body = data[head..]
+    let end = place + data.len
+    if kind == 0x64 || kind == 0x66 {
+        // A shape, with the name of a file first when it was linked.
+        let at = place + head
+        if kind == 0x66 { at += 1 + u8_at(body, 0)? }
+        let found = linked_shape(source, bytes, at, end)?
+        return p.draw(file, d, found, size, mut texts)
+    }
+    // A bare Windows metafile, or another picture file.
+    if body.len > p.bytes_left { return .None }
+    p.bytes_left -= body.len
+    let is_bare = std.bytes.starts_with(body, b"\x01\0\x09\0") || std.bytes.starts_with(body, b"\x02\0\x09\0")
+    let sides: [i64; 4] = [0, 0, std.num.max(i16_at(data, 28) ?? 0, 0), std.num.max(i16_at(data, 30) ?? 0, 0)]
+    let media = p.media.add(if is_bare { doc_files.wml.placeable(body, sides, 1440) } else { body.to_vec() })?
+    .Some(doc_files.wml.Drawing { width: size.width, height: size.height, content: .Picture(doc_files.wml.Picture { media }) })
+}
+
+/// How large a picture in the line of text is: its size in twips, and how much of it is shown in tenths of a percent.
+fn inline_size(data: [u8], is_old: bool) -> Extent {
+    let width = std.num.max(i16_at(data, 28) ?? 0, 0)
+    let height = std.num.max(i16_at(data, 30) ?? 0, 0)
+    if is_old {
+        // Older files cut the picture first, and scale what is left.
+        width -= (i16_at(data, 36) ?? 0) + (i16_at(data, 40) ?? 0)
+        height -= (i16_at(data, 38) ?? 0) + (i16_at(data, 42) ?? 0)
+    }
+    Extent { width: width * shown_share(data, 32) / 1000 * EMU_PER_TWIP, height: height * shown_share(data, 34) / 1000 * EMU_PER_TWIP }
+}
+
+fn shown_share(data: [u8], at: u64) -> i64 {
+    let share = u16_at(data, at) ?? 1000
+    if share == 0 { 1000 } else { share.to_i64() }
+}
+
+/// The shape of a picture in the line of text, with the record of the picture after it.
+fn linked_shape(source: Source, bytes: [u8], from: u64, end: u64) -> Option<FoundShape> {
+    let at = from
+    for _ in 0..16 {
+        let record = next_record(bytes, mut at, end)?
+        if record.kind != SHAPE { continue }
+        let shape = read_shape(source, bytes, record)
+        shape.picture = next_record(bytes, mut at, end)
+        // Its turning isn't shown in the line of text.
+        shape.forget(TURN)
+        return .Some(shape)
+    }
+    .None
+}
+
+/// A drawn shape, with its text if it is a text box.
+fn plain_shape(file: File, shape: FoundShape, mut texts: BoxTexts) -> doc_files.wml.Shape {
+    let is_line = shape.kind == 20 || (shape.kind >= 32 && shape.kind <= 40)
+    let fill: Option<drawing.Color> = .None
+    if shape.flag(FILL_FLAGS, 0x10) ?? !is_line { fill = .Some(shape.color(FILL_COLOR) ?? drawing.WHITE) }
+    let text = texts.take(shape)
+    // Word art has its text as a setting. It stays readable, without the curves.
+    let art = shape.text(file, WORD_ART)
+    if !art.is_empty() && text.is_none() {
+        return doc_files.wml.Shape { text: .Some(word_art(art, fill)), align: "ctr", insets: doc_files.wml.Sides {} }
+    }
+    let out = doc_files.wml.Shape { preset: doc_files.wml.preset(shape.kind), fill, text, dash: dash_name(shape.number(LINE_DASH) ?? 0) }
+    if shape.flag(LINE_FLAGS, 8) ?? true {
+        out.line = .Some(doc_files.wml.Outline { color: shape.color(LINE_COLOR) ?? drawing.BLACK, width: shape.length(LINE_WIDTH) ?? 9525 })
+    }
+    out.align = match shape.number(TEXT_PLACE) ?? 0 {
+        1 | 4 => "ctr"
+        2 | 5 => "b"
+        _ => "t"
+    }
+    out.insets = doc_files.wml.Sides {
+        top: shape.length(INSET_TOP) ?? out.insets.top, left: shape.length(INSET_LEFT) ?? out.insets.left,
+        bottom: shape.length(INSET_BOTTOM) ?? out.insets.bottom, right: shape.length(INSET_RIGHT) ?? out.insets.right,
+    }
+    out
+}
+
+fn dash_name(number: u64) -> Option<str> {
+    .Some(match number {
+        1 => "sysDash"
+        2 => "sysDot"
+        3 => "sysDashDot"
+        4 => "sysDashDotDot"
+        5 => "dot"
+        6 => "dash"
+        7 => "lgDash"
+        8 => "dashDot"
+        9 => "lgDashDot"
+        10 => "lgDashDotDot"
+        _ => return .None
+    })
+}
+
+fn word_art(text: str, color: Option<drawing.Color>) -> str {
+    let chars = doc_files.wml.Chars { size: .Some(56) }
+    if color is .Some(c) { chars.color = .Some(.Color(c)) }
+    let look = doc_files.wml.Look.new(chars, doc_files.wml.Change {})
+    let story = doc_files.wml.Story.new(0)
+    let lines = text.replace("\r", "\n").split("\n")
+    for i in 0..std.num.min(lines.len(), 100) {
+        story.text(lines[i], look)
+        story.end_para(0, doc_files.wml.Para { align: .Some("center") }, look, .None)
+    }
+    story.finish().xml
+}

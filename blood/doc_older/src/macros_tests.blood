@@ -1,0 +1,161 @@
+/// Macros, and what a document says about them outside of their project.
+namespace doc_older
+
+/// A shortcut: its keys, what kind of thing it does, and the four bytes that say which.
+fn new_shortcut(keys: [i64; 2], kind: i64, what: [i64; 2]) -> Vec<u8> { shorts([0, 0, keys[0], keys[1], kind, what[0], what[1]]) }
+
+fn command_list(kind: u8, items: Vec<Vec<u8>>) -> Vec<u8> { joined([[kind], longs([items.len().to_i64()]), joined(items)]) }
+
+fn new_macro(own: i64, shown: i64) -> Vec<u8> { joined([[0x56, 0], shorts([own, shown, 0xffff]), zeros(16)]) }
+
+fn numbered_name(index: i64, name: str) -> Vec<u8> { joined([shorts([index]), wide(name), [0, 0]]) }
+
+/// The table of commands with two macros and a shortcut of each kind.
+fn command_table(toolbars: i64) -> Vec<u8> {
+    joined([
+        [0xff],
+        command_list(1, [new_macro(4, 1), new_macro(9, 0), new_macro(77, 0)]),
+        command_list(2, [zeros(4)]),
+        command_list(3, [
+            new_shortcut([0x0341, 0x00ff], 0, [2, 4]), new_shortcut([0x0642, 0x0043], 0, [2, 9]), new_shortcut([0x0244, 0x00ff], 0, [0x2d << 3 | 1, 7]),
+            new_shortcut([0x0245, 0x00ff], 1, [0x20ac, 0]), new_shortcut([0x0246, 0x00ff], 3, [0, 0]), new_shortcut([0x0247, 0x00ff], 0, [3, 0]),
+            new_shortcut([0x0248, 0x00ff], 0, [2, 50]),
+        ]),
+        [0x10],
+        named([("something else", [1, 0]), ("Project.Module1.Hello", [1, 0])]),
+        [0x11, 2, 0],
+        numbered_name(4, "PROJECT.MODULE1.HELLO"),
+        numbered_name(9, "PROJECT.MODULE1.A<B"),
+        [0x12, 0, 0, 7],
+        shorts([6, 12, 18, toolbars]),
+        zeros(4),
+    ])
+}
+
+/// A project with a module and a form, as `vbaProject.bin` has it.
+fn new_macros() -> Vec<u8> fails { office_files.Error } {
+    let modules = [("Module1", vba_projects.ModuleKind.Standard, "Sub Hello()\nEnd Sub"), ("UserForm1", vba_projects.ModuleKind.Form, "Sub Click()\nEnd Sub")]
+    let plain = vba_projects.sample_project(modules) catch { vba_projects.Error { message } => fail office_files.Error { message } }
+    let file = office_files.CompoundFile.open(plain)?
+    file.put("VBA/_VBA_PROJECT", b"compiled")?
+    file.make_storage("UserForm1")?
+    file.set_clsid("UserForm1", [0xf0, 0x69, 0x2a, 0xc6, 0xdc, 0x16, 0xce, 0x11, 0x9e, 0x98, 0, 0xaa, 0, 0x57, 0x4a, 0x4f])?
+    file.put("UserForm1/\u{3}VBFrame", b"VERSION 5.00\r\n")?
+    file.put("UserForm1/f", joined([[7 for _ in 0..90]]))?
+    file.put("UserForm1/o", joined([[9 for _ in 0..9000]]))?
+    file.write()?
+}
+
+/// The names and contents of all that is in a compound file.
+fn contents_of(bytes: [u8]) -> Vec<str> fails { office_files.Error } {
+    let file = office_files.CompoundFile.open(bytes.to_vec())?
+    let out: Vec<str> = []
+    for entry in file.walk("") { out.push(if entry.is_storage { "${entry.path}/ ${hex_text(entry.clsid)}" } else { "${entry.path} ${hex_text(file.read(entry.path)?)}" }) }
+    out.sort()
+    out
+}
+
+fn with_commands(commands: Vec<u8>) -> NewDoc {
+    let doc = new_doc()
+    // Code for opening and closing the document.
+    doc.settings[434] = 6
+    doc.table(COMMANDS, commands.clone())
+    doc.para(BODY, [run("Words")])
+    doc
+}
+
+/// Puts a project into the folder of a document for macros.
+fn add_macros(bytes: [u8], project: [u8]) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.open(bytes.to_vec())?
+    let from = office_files.CompoundFile.open(project.to_vec())?
+    file.make_storage("Macros")?
+    for entry in from.walk("") {
+        let path = "Macros/${entry.path}"
+        if entry.is_storage {
+            file.make_storage(path)?
+            file.set_clsid(path, entry.clsid)?
+        } else {
+            file.put(path, from.read(entry.path)?)?
+        }
+    }
+    file.write()?
+}
+
+fn opened(bytes: [u8]) -> doc_files.Docx fails { office_files.Error } { doc_files.Docx.open(bytes.to_vec()) catch { doc_files.Error { message } => fail office_files.Error { message } } }
+
+test "macros come along with their names, events and shortcuts" {
+    let project = new_macros()?
+    let made = build(add_macros(with_commands(command_table(0)).write()?, project)?)?
+    assert made.notes == [SHORTCUTS.clone()]
+    assert contents_of(made.read("word/vbaProject.bin"))? == contents_of(project)?
+    let data = made.text("word/vbaData.xml")
+    assert missing(data, [
+        "<wne:docEvents><wne:eventDocOpen/><wne:eventDocClose/></wne:docEvents>",
+        "wne:macroName=\"PROJECT.MODULE1.HELLO\" wne:name=\"Project.Module1.Hello\"", "wne:name=\"PROJECT.MODULE1.A&lt;B\"",
+    ]) == NO_NOTES
+    assert count_of(data, "<wne:mcd ") == 2
+    let keys = made.text("word/customizations.xml")
+    assert missing(keys, [
+        "<wne:keymap wne:kcmPrimary=\"0341\"><wne:macro wne:macroName=\"PROJECT.MODULE1.HELLO\"/>",
+        "wne:kcmPrimary=\"0642\" wne:kcmSecondary=\"0043\"><wne:macro ", "wne:kcmPrimary=\"0244\"><wne:fci wne:fciIndex=\"002D\" wne:swArg=\"0007\"/>",
+        "wne:kcmPrimary=\"0245\"><wne:wch wne:val=\"000020AC\"/>", "<wne:keymap wne:mask=\"1\" wne:kcmPrimary=\"0246\"/>",
+    ]) == NO_NOTES
+    assert count_of(keys, "<wne:keymap ") == 5
+    for text in [data, keys] { let _ = office_files.Xml.parse(text.clone(), .Word)? }
+
+    let docx = opened(made.bytes)?
+    assert docx.has_macros()
+    assert docx.package.type_of("word/document.xml")? == .Some("application/vnd.ms-word.document.macroEnabled.main+xml")
+    // Without them it is a document like any other.
+    docx.drop_macros() catch { doc_files.Error { message } => fail office_files.Error { message } }
+    let left = docx.save() catch { doc_files.Error { message } => fail office_files.Error { message } }
+    let names = std.text.join(office_files.Archive.open(left.clone(), .Document)?.names(), " ")
+    assert !opened(left)?.has_macros() && !names.contains("vba") && !names.contains("customizations") && names.contains("word/styles.xml")
+}
+
+test "what macros lose is said" {
+    let bytes = add_macros(with_commands(command_table(2)).write()?, new_macros()?)?
+    let file = office_files.CompoundFile.open(bytes)?
+    // The start of a stream of properties with a signature in it.
+    file.put("\u{5}DocumentSummaryInformation", joined([zeros(44), longs([48, 24, 1, 0x18, 16, 0x41, 4])]))?
+    let signed = file.write()?
+    assert build(signed)?.notes == [SIGNED.clone(), TOOLBARS.clone(), SHORTCUTS.clone()]
+
+    // A document still opens when its macros are damaged. This is the size of a stream, which no file has room for.
+    let entry = b"d\0i\0r\0\0\0"
+    let at = std.bytes.find(signed, 0, signed.len(), entry)
+    assert at % 128 == 0
+    for i in 120..124 { signed[at + i] = 0x7f }
+    let made = build(signed)?
+    assert made.notes == [DAMAGED_MACROS.clone()] && !opened(made.bytes)?.has_macros()
+    assert build(with_commands(command_table(2)).write()?)?.notes == NO_NOTES
+}
+
+test "damaged commands never stop the document from opening" {
+    let whole = command_table(1)
+    let project = new_macros()?
+    let random = Random { state: 0x2545f491 }
+    for round in 0..150 {
+        let table = whole.slice(0, random.below(whole.len() + 1))
+        for _ in 0..round % 5 {
+            if table.is_empty() { break }
+            let values: [u64; 3] = [0, 0xff, random.below(256)]
+            table[random.below(table.len())] = values[random.below(3)].to_u8()
+        }
+        let made = build(add_macros(with_commands(table).write()?, project)?)?
+        assert made.has("word/vbaProject.bin")
+        for part in ["word/vbaData.xml", "word/customizations.xml"] {
+            if made.has(part) { let _ = office_files.Xml.parse(made.text(part), .Word)? }
+        }
+    }
+}
+
+test "the sample has macros" {
+    provide { std.sys.Host } {
+        let bytes = fixture("macros.doc")
+        let made = build(bytes)?
+        assert opened(made.bytes)?.has_macros() && made.has("word/customizations.xml")
+        let .Some(wanted) = vba_projects.extract_project(bytes) ?? .None else { fail office_files.Error { message: "It is not there." } }
+        assert made.read("word/vbaProject.bin") == wanted
+    }
+}

@@ -1,0 +1,133 @@
+namespace doc_older
+
+fn u8_at(data: [u8], at: u64) -> Option<u64> { if at < data.len { .Some(data[at].to_u64()) } else { .None } }
+
+/// Whether `size` bytes are there from `at` on.
+fn has_bytes(data: [u8], at: u64, size: u64) -> bool { at <= data.len && data.len - at >= size }
+
+fn u16_at(data: [u8], at: u64) -> Option<u64> {
+    if has_bytes(data, at, 2) { .Some(std.bytes.load_u16_le(data, at).to_u64()) } else { .None }
+}
+
+fn u32_at(data: [u8], at: u64) -> Option<u64> {
+    if has_bytes(data, at, 4) { .Some(std.bytes.load_u32_le(data, at).to_u64()) } else { .None }
+}
+
+fn i16_at(data: [u8], at: u64) -> Option<i64> {
+    if has_bytes(data, at, 2) { .Some(std.bytes.load_i16_le(data, at).to_i64()) } else { .None }
+}
+
+fn i32_at(data: [u8], at: u64) -> Option<i64> {
+    if has_bytes(data, at, 4) { .Some(std.bytes.load_i32_le(data, at).to_i64()) } else { .None }
+}
+
+/// The bytes from `at` on, `length` of them at most.
+fn part(data: [u8], at: u64, length: u64) -> [u8] {
+    if at >= data.len { return data[0..0] }
+    data[at..at + std.num.min(length, data.len - at)]
+}
+
+/// The bytes from `at` on.
+fn rest(data: [u8], at: u64) -> [u8] { part(data, at, data.len) }
+
+/// A list of positions in the text with something about each stretch between two of them. Every reader takes its bytes as
+/// `data`.
+@derive(Copy)
+struct Stretches { count: u64, size: u64 }
+
+/// `size` is that of what is said about each stretch.
+fn stretches(data: [u8], size: u64) -> Stretches {
+    Stretches { count: if data.len < 4 { 0 } else { (data.len - 4) / (4 + size) }, size }
+}
+
+/// There is one more position than there are stretches.
+fn Stretches.position(s: Stretches, data: [u8], index: u64) -> Option<u64> {
+    if index > s.count { .None } else { u32_at(data, index * 4) }
+}
+
+/// Some places in the text, or bytes in a stream.
+@derive(Copy, Eq, Show)
+struct Range { start: u64, end: u64 }
+
+fn Range.is_empty(r: Range) -> bool { r.start >= r.end }
+
+fn Range.len(r: Range) -> u64 { if r.end > r.start { r.end - r.start } else { 0 } }
+
+/// Empty when the file is damaged.
+fn Stretches.range(s: Stretches, data: [u8], index: u64) -> Range {
+    let start = s.position(data, index) ?? 0
+    Range { start, end: std.num.max(start, s.position(data, index + 1) ?? 0) }
+}
+
+/// What is said about a stretch.
+fn Stretches.about(s: Stretches, data: [u8], index: u64) -> [u8] { part(data, (s.count + 1) * 4 + index * s.size, s.size) }
+
+/// Text in UTF-16. Halves of a pair become U+FFFD.
+fn wide_text(data: [u8], at: u64, count: u64) -> str {
+    let bytes = part(data, at, count * 2)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len / 2)
+    for i in 0..bytes.len / 2 { units.push(std.bytes.load_u16_le(bytes, i * 2)) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Text in which every byte is the character of that number.
+fn byte_text(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push(std.text.from_scalar(b.to_u32())) }
+    out
+}
+
+/// The text before the first `end`.
+fn text_before(text: str, end: str) -> str {
+    let at = text.find(end) catch { NotFound => text.len() }
+    text[..at].clone()
+}
+
+/// A text of a list, and the place of the bytes that belong to it.
+struct ListedText { text: str, extra: Range }
+
+/// A list of texts with some bytes after each. Older files have texts of bytes, and nothing after them.
+fn listed_texts(data: [u8], is_old: bool) -> Vec<ListedText> {
+    let out: Vec<ListedText> = []
+    if is_old {
+        // It starts with its whole size.
+        let end = std.num.min(u16_at(data, 0) ?? 0, data.len)
+        let at: u64 = 2
+        while at < end {
+            let length = data[at].to_u64()
+            out.push(ListedText { text: byte_text(part(data, at + 1, length)), extra: Range { start: 0, end: 0 } })
+            at += 1 + length
+        }
+        return out
+    }
+    let is_wide = u16_at(data, 0) == .Some(0xffff)
+    let at: u64 = if is_wide { 2 } else { 0 }
+    let count = u16_at(data, at) ?? 0
+    let extra = u16_at(data, at + 2) ?? 0
+    at += 4
+    for _ in 0..count {
+        let .Some(length) = if is_wide { u16_at(data, at) } else { u8_at(data, at) } else { break }
+        at += if is_wide { 2 } else { 1 }
+        let text = if is_wide { wide_text(data, at, length) } else { byte_text(part(data, at, length)) }
+        at += if is_wide { length * 2 } else { length }
+        out.push(ListedText { text, extra: Range { start: at, end: at + extra } })
+        at += extra
+    }
+    out
+}
+
+/// The text without the white space around it, of which there is more than ASCII has.
+fn trimmed(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let next = at + std.text.from_scalar(c).len()
+        if !std.text.is_whitespace(c) {
+            start = std.num.min(start, at)
+            end = next
+        }
+        at = next
+    }
+    if start < end { text[start..end].clone() } else { "" }
+}

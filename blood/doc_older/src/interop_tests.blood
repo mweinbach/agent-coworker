@@ -1,0 +1,220 @@
+/// Compares with the documents that Rust makes, see `crates/cowork-office/src/blood_interop/doc_older.rs`.
+namespace doc_older
+
+const FIXTURES: str = "interop/doc_older/"
+/// How many kinds of random files there are with one number, and how many numbers.
+const MADE: u64 = 40
+
+fn hex_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// A part as text. The macros have the same content in another order, and `macros_tests.blood` looks at them.
+fn part_shown(name: str, move bytes: Vec<u8>) -> str {
+    if name == "word/vbaProject.bin" { return "macros" }
+    if name.ends_with(".xml") || name.ends_with(".rels") { return std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" } }
+    hex_text(bytes)
+}
+
+fn short_hash(text: [u8]) -> str {
+    let all = hex_text(std.crypto.sha256(text))
+    all[0..16].clone()
+}
+
+/// Long texts are kept as their size and the start of their SHA-256.
+fn kept(text: str) -> str { if text.len() > 600 { "${text.len()} bytes, ${short_hash(std.bytes.of_str(text))}" } else { text.clone() } }
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => .Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { try { v.at(i)? } catch { NotFound => .Null } }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn results() -> std.json.Value needs { std.sys.Fs } {
+    office_fixtures.json("${FIXTURES}results.json") catch { std.sys.IoError { .. } => .Null, std.Malformed { .. } => .Null, std.json.Bad { .. } => .Null }
+}
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } { office_fixtures.bytes(name) catch { std.sys.IoError { .. } => [] } }
+
+/// The archive with the older files.
+fn older_files() -> office_files.Archive needs { std.sys.Fs } fails { office_files.Error } { office_files.Archive.open(fixture("${FIXTURES}files.zip"), .Document)? }
+
+/// The file that is made of a document, and what is in there.
+struct Built { bytes: Vec<u8>, notes: Vec<str>, parts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new() }
+
+fn build(bytes: [u8]) -> Built fails { office_files.Error } {
+    let made = read(bytes) catch { doc_files.Error { message } => fail office_files.Error { message } }
+    let whole = made.parts.build() catch { doc_files.Error { message } => fail office_files.Error { message } }
+    let archive = office_files.Archive.open(whole.clone(), .Document)?
+    let out = Built { bytes: whole, notes: made.notes }
+    for name in archive.names() { out.parts.insert(name.clone(), archive.read(name)?) }
+    out
+}
+
+fn Built.has(b: Built, name: str) -> bool { b.parts.contains(name) }
+
+fn Built.read(b: Built, name: str) -> Vec<u8> { b.parts.get_cloned(name) ?? [] }
+
+/// A part as text. Everything in it can be read and compared.
+fn Built.text(b: Built, name: str) -> str { part_shown(name, b.read(name)) }
+
+fn Built.body(b: Built) -> str { b.text("word/document.xml") }
+
+/// Notes where the document of a file is not that of Rust.
+fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Value, bytes: [u8]) {
+    let file = text_in(field(wanted, "file"))
+    let problem = text_in(field(wanted, "problem"))
+    let text = plain_text(bytes) catch { doc_files.Error { message } => "problem $message" }
+    if problem != "" {
+        if text != "problem $problem" { wrong.push("$file as text: $text") }
+        let opened: Result<Document, doc_files.Error> = try read(bytes)
+        if opened.is_ok() { wrong.push("$file opens") }
+        return
+    }
+    let plain = text_in(item(texts, field(wanted, "text").as_u64() ?? 0))
+    if kept(text) != plain { wrong.push("$file as text: ${office_fixtures.difference(kept(text), plain)}") }
+    let made = build(bytes) catch { office_files.Error { message } => {
+        wrong.push("$file: $message")
+        return
+    } }
+    let notes: Vec<str> = []
+    for i in 0..field(wanted, "notes").len() { notes.push(text_in(item(field(wanted, "notes"), i))) }
+    if made.notes != notes { wrong.push("$file says ${std.text.join(made.notes, " ")}") }
+    let parts = field(wanted, "parts")
+    let left = parts.len()
+    for name in made.parts.keys_cloned() {
+        let .Some(at) = parts.get_view(name) else {
+            wrong.push("$file has $name")
+            continue
+        }
+        left -= 1
+        let part = text_in(item(texts, at.as_u64() ?? 0))
+        let own = kept(made.text(name))
+        if own != part { wrong.push("$file, $name: ${office_fixtures.difference(own, part)}") }
+    }
+    if left > 0 { wrong.push("$file misses $left parts") }
+}
+
+/// Compares every third file, so that the tests stay short.
+fn compare_from(first: u64) -> Vec<str> needs { std.sys.Fs } fails { office_files.Error } {
+    let all = results()
+    let archive = older_files()?
+    let wrong: Vec<str> = []
+    let files = field(all, "files")
+    assert files.len() == 129
+    let at = first
+    while at < files.len() {
+        let name = text_in(field(item(files, at), "file"))
+        let bytes = if at < 2 { fixture(name) } else { archive.read(name)? }
+        compare_file(mut wrong, field(all, "texts"), item(files, at), bytes)
+        at += 3
+    }
+    wrong
+}
+
+test "older documents become those of Rust, part one" {
+    provide { std.sys.Host } { assert compare_from(0)? == NO_NOTES }
+}
+
+test "older documents become those of Rust, part two" {
+    provide { std.sys.Host } { assert compare_from(1)? == NO_NOTES }
+}
+
+test "older documents become those of Rust, part three" {
+    provide { std.sys.Host } { assert compare_from(2)? == NO_NOTES }
+}
+
+const NO_NOTES: Vec<str> = []
+
+/// The numbers of Rust's tests, so that both damage the files in the same way.
+@derive(Copy)
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.below(mut r: Random, limit: u64) -> u64 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    r.state % std.num.max(limit, 1)
+}
+
+/// Changes some bytes of a file. Most of a file is empty space, so this aims at what is not.
+fn damage(mut bytes: Vec<u8>, mut random: Random) {
+    for _ in 0..=random.below(12) {
+        let at = random.below(bytes.len())
+        for _ in 0..200 {
+            if bytes[at] != 0 { break }
+            at = random.below(bytes.len())
+        }
+        bytes[at] = match random.below(3) {
+            0 => 255
+            1 => 0
+            _ => random.below(256).to_u8()
+        }
+    }
+}
+
+/// Everything that is made of a file, as one text.
+fn whole_text(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let built: Result<Built, office_files.Error> = if is_doc(bytes) { try build(bytes) } else { .Err(office_files.Error { message: "This is no older file." }) }
+    match built {
+        .Ok(made) => {
+            for note in made.notes { out.push_str("note $note\n") }
+            for name in made.parts.keys_cloned() { out.push_str("part $name\n${made.text(name)}\n") }
+        }
+        .Err(problem) => out.push_str("problem ${problem.message}\n")
+    }
+    let plain: Result<str, doc_files.Error> = try plain_text(bytes)
+    match plain {
+        .Ok(text) => out.push_str("text\n$text")
+        .Err(problem) => out.push_str("no text ${problem.message}\n")
+    }
+    out
+}
+
+/// The numbers of the damaged files that aren't as in Rust. They have packed metafiles with a mistake: with a wrong checksum
+/// this keeps the end that Rust loses, and with a mistake before it this leaves the picture out.
+fn compare_damaged(first: u64) -> Vec<u64> needs { std.sys.Fs } fails { office_files.Error } {
+    let hashes: Vec<str> = []
+    let lines = field(results(), "damaged")
+    for i in 0..lines.len() { for hash in text_in(item(lines, i)).split(" ") { hashes.push(hash.clone()) } }
+    assert hashes.len() == 2000
+    let archive = older_files()?
+    let files: Vec<Vec<u8>> = []
+    for i in 0..MADE {
+        files.push(archive.read("wild_$i.doc")?)
+        files.push(archive.read("early_$i.doc")?)
+    }
+    let other: Vec<u64> = []
+    for round in first..first + 500 {
+        let bytes = files[round % files.len()].clone()
+        let random = Random { state: round + 0x2545f4914f6cdd1d }
+        damage(mut bytes, mut random)
+        if round % 50 == 0 { bytes.truncate(random.below(bytes.len())) }
+        if short_hash(whole_text(bytes)) != hashes[round] { other.push(round) }
+    }
+    other
+}
+
+test "damaged files become those of Rust, part one" {
+    provide { std.sys.Host } { assert compare_damaged(0)? == [] }
+}
+
+test "damaged files become those of Rust, part two" {
+    provide { std.sys.Host } { assert compare_damaged(500)? == [596] }
+}
+
+test "damaged files become those of Rust, part three" {
+    provide { std.sys.Host } { assert compare_damaged(1000)? == [1236] }
+}
+
+test "damaged files become those of Rust, part four" {
+    provide { std.sys.Host } { assert compare_damaged(1500)? == [1958] }
+}

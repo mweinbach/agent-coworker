@@ -1,0 +1,100 @@
+namespace doc_older
+
+/// One change of a property: a code and a value. The value is a place in the bytes that the change was read from, without the
+/// size that some have in front.
+@derive(Copy, Eq, Show)
+struct PropertyChange { code: u64, start: u64, end: u64 }
+
+fn PropertyChange.value(c: PropertyChange, data: [u8]) -> [u8] { data[c.start..c.end] }
+
+fn PropertyChange.byte(c: PropertyChange, data: [u8]) -> u64 { u8_at(c.value(data), 0) ?? 0 }
+
+fn PropertyChange.is_on(c: PropertyChange, data: [u8]) -> bool { c.byte(data) != 0 }
+
+fn PropertyChange.word(c: PropertyChange, data: [u8]) -> u64 { u16_at(c.value(data), 0) ?? c.byte(data) }
+
+fn PropertyChange.number(c: PropertyChange, data: [u8]) -> i64 { signed_word(c.word(data)) }
+
+/// 16 bits as a number that may be below zero.
+fn signed_word(word: u64) -> i64 { if word >= 0x8000 { word.to_i64() - 0x10000 } else { word.to_i64() } }
+
+/// 32 bits as a number that may be below zero.
+fn signed_long(long: u64) -> i64 { if long >= 0x80000000 { long.to_i64() - 0x100000000 } else { long.to_i64() } }
+
+/// 8 bits as a number that may be below zero.
+fn signed_byte(byte: u64) -> i64 { if byte >= 0x80 { byte.to_i64() - 0x100 } else { byte.to_i64() } }
+
+/// The change at `at`, which is moved behind it. None at the end, and at the first one that makes no sense.
+fn next_change(data: [u8], mut at: u64) -> Option<PropertyChange> {
+    let code = u16_at(data, at)?
+    at += 2
+    let skip: u64 = 0
+    let size: u64 = match code >> 13 {
+        0 | 1 => 1
+        2 | 4 | 5 => 2
+        3 => 4
+        7 => 3
+        _ => {
+            skip = 1
+            if code == 0xd606 || code == 0xd608 {
+                // Tables can be longer than a byte can say.
+                skip = 2
+                std.num.max(u16_at(data, at)?, 1) - 1
+            } else if code == 0xc615 && u8_at(data, at) == .Some(255) {
+                let removed = u8_at(data, at + 1)?
+                2 + removed * 4 + u8_at(data, at + 2 + removed * 4)? * 3
+            } else {
+                u8_at(data, at)?
+            }
+        }
+    }
+    let start = at + skip
+    if !has_bytes(data, start, size) { return .None }
+    at = start + size
+    .Some(PropertyChange { code, start, end: at })
+}
+
+/// The change that a number stands for when a whole piece of text has only one.
+fn short_code(index: u64) -> Option<u64> {
+    .Some(match index {
+        0x04 => 0x2602
+        0x05 => 0x2461
+        0x07 => 0x2405
+        0x08 => 0x2406
+        0x09 => 0x2407
+        0x0c => 0x260a
+        0x0d => 0x2470
+        0x0e => 0x240c
+        0x18 => 0x2416
+        0x19 => 0x2417
+        0x1d => 0x261b
+        0x25 => 0x2423
+        0x2c => 0x242a
+        0x33 => 0x2431
+        0x41 => 0x0800
+        0x42 => 0x0801
+        0x43 => 0x0802
+        0x47 => 0x0806
+        0x4b => 0x080a
+        0x4d => 0x2a0c
+        0x4e => 0x0858
+        0x53 => 0x2a33
+        0x55 => 0x0835
+        0x56 => 0x0836
+        0x57 => 0x0837
+        0x58 => 0x0838
+        0x59 => 0x0839
+        0x5a => 0x083a
+        0x5b => 0x083b
+        0x5c => 0x083c
+        0x5e => 0x2a3e
+        0x62 => 0x2a42
+        0x68 => 0x2a48
+        0x73 => 0x2a53
+        0x74 => 0x0854
+        0x75 => 0x0855
+        0x76 => 0x0856
+        0x78 => 0x2640
+        _ => return .None
+    })
+}

@@ -1,0 +1,339 @@
+/// Rows of tables: what the mark at the end of each says about its cells.
+namespace doc_older
+
+/// Word's own limit is 63.
+priv const MAX_CELLS: u64 = 64
+/// The room beside the text of a cell when the file says nothing.
+priv const USUAL_GAP: i64 = 108
+
+struct RowReader {
+    row: doc_files.wml.Row = doc_files.wml.Row {}
+    /// Where each cell starts, and the last one ends. One more than there are cells, or none.
+    edges: Vec<i64> = []
+    gap: i64 = USUAL_GAP
+    anchors: Option<Anchors> = .None
+    x: Option<doc_files.wml.Position> = .None
+    y: Option<doc_files.wml.Position> = .None
+    distance: doc_files.wml.Sides = doc_files.wml.Sides {}
+    /// How many cells were gone through.
+    touched: u64 = 0
+}
+
+/// Reads the changes in the order in which they apply. Adds to `touched` how many cells were gone through, as a few bytes can
+/// change all of them.
+fn read_row(all: Vec<Vec<u8>>, mut touched: u64) -> doc_files.wml.Row {
+    let r = RowReader {}
+    for changes in all {
+        let at: u64 = 0
+        while next_change(changes, mut at) is .Some(change) {
+            if r.apply_to_row(changes, change) || r.apply_to_table(changes, change) || r.apply_to_cells(changes, change) { continue }
+            r.apply_borders(changes, change)
+        }
+    }
+    touched += r.touched
+    r.finish()
+    std.mem.replace(mut r.row, doc_files.wml.Row {})
+}
+
+/// A shade, unless it shows nothing.
+fn seen_shade(move shade: Option<doc_files.wml.Shade>) -> Option<doc_files.wml.Shade> {
+    let .Some(s) = shade else { return .None }
+    if s.pattern == "clear" && s.back == .Auto { .None } else { .Some(s) }
+}
+
+/// Six borders in a row: top, left, bottom, right, and the two inside.
+fn six_borders(value: [u8], is_long: bool) -> doc_files.wml.Edges {
+    let all: Vec<Option<doc_files.wml.Border>> = []
+    for i in 0..6 { all.push(if is_long { long_border(part(value, i * 8, 8)) } else { short_border(part(value, i * 4, 4)) }) }
+    doc_files.wml.Edges {
+        top: all[0].clone(), left: all[1].clone(), bottom: all[2].clone(), right: all[3].clone(), inside_h: all[4].clone(), inside_v: all[5].clone(),
+    }
+}
+
+/// The cells from the first number in a value up to the second.
+fn RowReader.named(mut r: RowReader, value: [u8]) -> Range {
+    let range = Range { start: u8_at(value, 0) ?? 0, end: std.num.min(u8_at(value, 1) ?? 0, r.row.cells.len()) }
+    r.touched += range.len()
+    range
+}
+
+fn RowReader.define(mut r: RowReader, value: [u8]) {
+    let count = std.num.min(u8_at(value, 0) ?? 0, MAX_CELLS)
+    r.edges.clear()
+    r.row.cells.clear()
+    r.touched += count
+    for i in 0..count + 1 { if i16_at(value, 1 + i * 2) is .Some(edge) { r.edges.push(edge) } }
+    if r.edges.is_empty() { return }
+    for i in 0..r.edges.len() - 1 {
+        let entry = part(value, 1 + (r.edges.len() + i * 10) * 2, 20)
+        let flags = u16_at(entry, 0) ?? 0
+        r.row.cells.push(doc_files.wml.Cell {
+            is_merged_left: flags & 3 == 1, flow: flow_name(flags >> 2 & 7), merge: merge_of(flags >> 5 & 3), align: cell_align(flags >> 7 & 3),
+            is_unwrapped: flags & 0x2000 != 0,
+            borders: doc_files.wml.Edges {
+                top: short_border(part(entry, 4, 4)), left: short_border(part(entry, 8, 4)),
+                bottom: short_border(part(entry, 12, 4)), right: short_border(part(entry, 16, 4)),
+            },
+        })
+    }
+}
+
+fn merge_of(code: u64) -> Option<doc_files.wml.Merge> {
+    match code {
+        1 => .Some(.Continue)
+        2 | 3 => .Some(.Start)
+        _ => .None
+    }
+}
+
+fn flow_name(code: u64) -> Option<str> {
+    match code {
+        1 => .Some("tbRl")
+        3 => .Some("btLr")
+        4 => .Some("lrTbV")
+        5 => .Some("tbRlV")
+        _ => .None
+    }
+}
+
+fn cell_align(code: u64) -> Option<str> {
+    match code {
+        1 => .Some("center")
+        2 => .Some("bottom")
+        _ => .None
+    }
+}
+
+/// Where the cells are, how many there are, and the height of the row.
+fn RowReader.apply_to_row(mut r: RowReader, data: [u8], change: PropertyChange) -> bool {
+    let value = change.value(data)
+    let number = change.number(data)
+    match change.code {
+        0xd608 => r.define(value)
+        0x9601 => {
+            if !r.edges.is_empty() {
+                let by = number - r.edges[0] - r.gap
+                for edge in mut r.edges { edge += by }
+            }
+        }
+        0x9602 => {
+            let gap = std.num.max(number, 0)
+            if !r.edges.is_empty() { r.edges[0] += r.gap - gap }
+            r.gap = gap
+        }
+        0x3403 | 0x3466 => r.row.cant_split = change.is_on(data)
+        0x3404 => r.row.is_header = change.is_on(data)
+        0x9407 => {
+            let twips = if number < 0 { -number } else { number }
+            r.row.height = if number != 0 { .Some(doc_files.wml.Height { twips, is_exact: number < 0 }) } else { .None }
+        }
+        0x7621 => r.insert(value)
+        0x5622 => r.delete(value)
+        0x7623 => r.set_width(value)
+        _ => return false
+    }
+    true
+}
+
+fn RowReader.insert(mut r: RowReader, value: [u8]) {
+    let width = std.num.max(i16_at(value, 2) ?? 0, 0)
+    if r.edges.is_empty() { r.edges.push(-r.gap) }
+    let at = std.num.min(u8_at(value, 0) ?? 0, r.row.cells.len())
+    let count = std.num.min(u8_at(value, 1) ?? 0, MAX_CELLS - std.num.min(r.row.cells.len(), MAX_CELLS))
+    if count == 0 { return }
+    let old = std.mem.take(mut r.row.cells)
+    let edges = std.mem.take(mut r.edges)
+    r.touched += old.len() + count
+    for i in 0..at + 1 { r.edges.push(edges[i]) }
+    for i in 0..count { r.edges.push(edges[at] + width * (i.to_i64() + 1)) }
+    for i in at + 1..edges.len() { r.edges.push(edges[i] + width * count.to_i64()) }
+    for i in 0..old.len() + count {
+        r.row.cells.push(if i < at { old[i].clone() } else if i < at + count { doc_files.wml.Cell {} } else { old[i - count].clone() })
+    }
+}
+
+fn RowReader.delete(mut r: RowReader, value: [u8]) {
+    let range = r.named(value)
+    if range.is_empty() { return }
+    let old = std.mem.take(mut r.row.cells)
+    let edges = std.mem.take(mut r.edges)
+    let width = edges[range.end] - edges[range.start]
+    r.touched += old.len()
+    for i in 0..range.start { r.edges.push(edges[i]) }
+    for i in range.end..edges.len() { r.edges.push(edges[i] - width) }
+    for i in 0..old.len() { if i < range.start || i >= range.end { r.row.cells.push(old[i].clone()) } }
+}
+
+fn RowReader.set_width(mut r: RowReader, value: [u8]) {
+    let width = std.num.max(i16_at(value, 2) ?? 0, 0)
+    let range = r.named(value)
+    if range.is_empty() { return }
+    // How far the edges after a cell move.
+    let by: i64 = 0
+    let last = r.edges[range.start]
+    for i in range.start + 1..r.edges.len() {
+        if i <= range.end { by += width - (r.edges[i] - last) }
+        last = r.edges[i]
+        r.edges[i] += by
+    }
+}
+
+/// How the table looks, and its place.
+fn RowReader.apply_to_table(mut r: RowReader, data: [u8], change: PropertyChange) -> bool {
+    let value = change.value(data)
+    let number = change.number(data)
+    match change.code {
+        0x5400 | 0x548a => {
+            r.row.table.align = match change.word(data) {
+                1 => .Some("center")
+                2 => .Some("right")
+                _ => .None
+            }
+        }
+        0xd605 => r.row.table.borders = six_borders(value, false)
+        0xd613 => r.row.table.borders = six_borders(value, true)
+        0x560b | 0x5664 => r.row.table.is_rtl = change.word(data) != 0
+        0x360d => r.anchors = .Some(anchors_of(change.byte(data)))
+        0x940e => r.x = place_across(number)
+        0x940f => r.y = place_down(number)
+        0x9411 => r.distance.top = number
+        0x9410 => r.distance.left = number
+        0x941f => r.distance.bottom = number
+        0x941e => r.distance.right = number
+        0xf614 => {
+            // A share of the page. Other widths follow from the cells.
+            let percent = if change.byte(data) == 2 { i16_at(value, 1) ?? 0 } else { 0 }
+            r.row.table.percent = if percent > 0 { .Some(percent) } else { .None }
+        }
+        0x3615 => r.row.table.has_autofit = change.is_on(data)
+        0xd634 => set_margins(value, mut r.row.table.margins)
+        0xd633 => {
+            let all = doc_files.wml.Margins {}
+            set_margins(value, mut all)
+            // The room between cells is said for each side, while the newer format has one for both.
+            r.row.table.spacing = if (all.top ?? 0) > 0 { all.top } else { .None }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Bits say which sides.
+fn set_margins(value: [u8], mut margins: doc_files.wml.Margins) {
+    let sides = u8_at(value, 2) ?? 0
+    let width: Option<i64> = .None
+    if u8_at(value, 3) == .Some(3) { if u16_at(value, 4) is .Some(twips) { width = .Some(twips.to_i64()) } }
+    if sides & 1 != 0 { margins.top = width }
+    if sides & 2 != 0 { margins.left = width }
+    if sides & 4 != 0 { margins.bottom = width }
+    if sides & 8 != 0 { margins.right = width }
+}
+
+/// What each cell is like, apart from its borders.
+fn RowReader.apply_to_cells(mut r: RowReader, data: [u8], change: PropertyChange) -> bool {
+    let value = change.value(data)
+    match change.code {
+        0xd609 => {
+            r.touched += r.row.cells.len()
+            for i in 0..std.num.min(r.row.cells.len(), value.len / 2) {
+                r.row.cells[i].shade = seen_shade(.Some(short_shade(u16_at(value, i * 2) ?? 0)))
+            }
+        }
+        0xd612 => r.set_shades(0, value)
+        0xd616 => r.set_shades(22, value)
+        0xd60c => r.set_shades(44, value)
+        0x5624 | 0x5625 => {
+            let range = r.named(value)
+            for i in range.start..range.end { r.row.cells[i].is_merged_left = change.code == 0x5624 && i > range.start }
+        }
+        0x7629 => {
+            let range = r.named(value)
+            for i in range.start..range.end { r.row.cells[i].flow = flow_name((u16_at(value, 2) ?? 0) & 7) }
+        }
+        0xd62b => {
+            let at = change.byte(data)
+            if at < r.row.cells.len() { r.row.cells[at].merge = merge_of(u8_at(value, 1) ?? 0) }
+        }
+        0xd62c => {
+            let range = r.named(value)
+            for i in range.start..range.end { r.row.cells[i].align = cell_align(u8_at(value, 2) ?? 0) }
+        }
+        0xd62d | 0xd62e => {
+            let shade = seen_shade(long_shade(part(value, 2, 10)))
+            let range = r.named(value)
+            for i in range.start..range.end {
+                if change.code == 0xd62d || (i - range.start) % 2 == 0 { r.row.cells[i].shade = shade.clone() }
+            }
+        }
+        0xd639 => {
+            let range = r.named(value)
+            for i in range.start..range.end { r.row.cells[i].is_unwrapped = u8_at(value, 2) == .Some(1) }
+        }
+        0xd632 => {
+            let range = r.named(value)
+            for i in range.start..range.end { set_margins(value, mut r.row.cells[i].margins) }
+        }
+        _ => return false
+    }
+    true
+}
+
+fn RowReader.set_shades(mut r: RowReader, from: u64, value: [u8]) {
+    let count = value.len / 10
+    r.touched += count
+    for i in 0..count { if from + i < r.row.cells.len() { r.row.cells[from + i].shade = seen_shade(long_shade(part(value, i * 10, 10))) } }
+}
+
+fn RowReader.apply_borders(mut r: RowReader, data: [u8], change: PropertyChange) {
+    let value = change.value(data)
+    match change.code {
+        0xd620 => r.set_borders(value, short_border(part(value, 3, 4)))
+        0xd62f => r.set_borders(value, long_border(part(value, 3, 8)))
+        0xd61a | 0xd61b | 0xd61c | 0xd61d => {
+            // The borders of one side get their colors, cell after cell.
+            r.touched += r.row.cells.len()
+            for i in 0..std.num.min(r.row.cells.len(), value.len / 4) {
+                let color = paint_of(value[i * 4..i * 4 + 4])
+                match change.code {
+                    0xd61a => color_border(mut r.row.cells[i].borders.top, color)
+                    0xd61b => color_border(mut r.row.cells[i].borders.left, color)
+                    0xd61c => color_border(mut r.row.cells[i].borders.bottom, color)
+                    _ => color_border(mut r.row.cells[i].borders.right, color)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn color_border(mut border: Option<doc_files.wml.Border>, color: doc_files.wml.Paint) {
+    let .Some(b) = std.mem.take(mut border) else { return }
+    b.color = color
+    border = .Some(b)
+}
+
+/// Bits say which sides.
+fn RowReader.set_borders(mut r: RowReader, value: [u8], move border: Option<doc_files.wml.Border>) {
+    let sides = u8_at(value, 2) ?? 0
+    let range = r.named(value)
+    for i in range.start..range.end {
+        if sides & 1 != 0 { r.row.cells[i].borders.top = border.clone() }
+        if sides & 2 != 0 { r.row.cells[i].borders.left = border.clone() }
+        if sides & 4 != 0 { r.row.cells[i].borders.bottom = border.clone() }
+        if sides & 8 != 0 { r.row.cells[i].borders.right = border.clone() }
+    }
+}
+
+fn RowReader.finish(mut r: RowReader) {
+    r.row.left = if r.edges.is_empty() { -r.gap } else { r.edges[0] }
+    for i in 0..r.row.cells.len() { r.row.cells[i].width = r.edges[i + 1] - r.edges[i] }
+    if r.row.table.margins.left.is_none() { r.row.table.margins.left = .Some(r.gap) }
+    if r.row.table.margins.right.is_none() { r.row.table.margins.right = .Some(r.gap) }
+    // Only a table with a place of its own has text around it.
+    if r.x.is_none() && r.y.is_none() { return }
+    if std.mem.take(mut r.anchors) is .Some(from) {
+        r.row.table.float = .Some(doc_files.wml.FloatingTable {
+            horizontal: from.across.clone(), vertical: from.down.clone(), x: std.mem.take(mut r.x), y: std.mem.take(mut r.y), distance: r.distance,
+        })
+    }
+}

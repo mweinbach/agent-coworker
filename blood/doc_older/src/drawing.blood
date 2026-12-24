@@ -1,0 +1,283 @@
+/// The records that pictures and shapes are in.
+namespace doc_older
+
+/// Groups in groups.
+priv const MAX_DEPTH: u64 = 16
+/// Records of drawings in one file.
+priv const MAX_RECORDS: u64 = 200000
+
+priv const GROUP: u64 = 0xf003
+priv const SHAPE: u64 = 0xf004
+priv const STORE_ENTRY: u64 = 0xf007
+priv const GROUP_AREA: u64 = 0xf009
+priv const SHAPE_HEAD: u64 = 0xf00a
+priv const OPTIONS: u64 = 0xf00b
+priv const CHILD_PLACE: u64 = 0xf00f
+priv const MORE_OPTIONS: u64 = 0xf122
+
+/// The stream that a record is in.
+@derive(Copy, Eq)
+enum Source { Tables, Main, Data }
+
+fn File.source(f: File, of: Source) -> [u8] {
+    match of {
+        .Tables => f.table_stream()
+        .Main => f.main
+        .Data => f.data
+    }
+}
+
+/// One record of the drawing layer: a place in a stream, from `start` on with a head of eight bytes.
+@derive(Copy)
+struct Record { kind: u64, instance: u64, start: u64, end: u64 }
+
+fn Record.data(r: Record, bytes: [u8]) -> [u8] { bytes[r.start + 8..r.end] }
+
+/// The record at `at` in something that ends at `end`, which is moved behind it. A record that claims to be longer ends there.
+fn next_record(bytes: [u8], mut at: u64, end: u64) -> Option<Record> {
+    let limit = std.num.min(end, bytes.len)
+    if at > limit || limit - at < 8 { return .None }
+    let start = at
+    let size = std.bytes.load_u32_le(bytes, start + 4).to_u64()
+    at = start + 8 + std.num.min(size, limit - start - 8)
+    .Some(Record {
+        kind: std.bytes.load_u16_le(bytes, start + 2).to_u64(), instance: (std.bytes.load_u16_le(bytes, start) >> 4).to_u64(), start, end: at,
+    })
+}
+
+/// A setting of a shape. Long ones have bytes of their own.
+@derive(Copy)
+struct Setting { id: u64, value: u64, long: Range }
+
+/// The settings that are used, by their number.
+priv const TURN: u64 = 0x4
+priv const TEXT_NUMBER: u64 = 0x80
+priv const INSET_LEFT: u64 = 0x81
+priv const INSET_TOP: u64 = 0x82
+priv const INSET_RIGHT: u64 = 0x83
+priv const INSET_BOTTOM: u64 = 0x84
+priv const TEXT_PLACE: u64 = 0x87
+priv const WORD_ART: u64 = 0xc0
+priv const CROP_TOP: u64 = 0x100
+priv const CROP_BOTTOM: u64 = 0x101
+priv const CROP_LEFT: u64 = 0x102
+priv const CROP_RIGHT: u64 = 0x103
+priv const PICTURE: u64 = 0x104
+priv const FILL_COLOR: u64 = 0x181
+priv const FILL_FLAGS: u64 = 0x1bf
+priv const LINE_COLOR: u64 = 0x1c0
+priv const LINE_WIDTH: u64 = 0x1cb
+priv const LINE_DASH: u64 = 0x1ce
+priv const LINE_FLAGS: u64 = 0x1ff
+priv const SHAPE_NAME: u64 = 0x380
+priv const SHAPE_ABOUT: u64 = 0x381
+priv const ROOM_LEFT: u64 = 0x384
+priv const ROOM_TOP: u64 = 0x385
+priv const ROOM_RIGHT: u64 = 0x386
+priv const ROOM_BOTTOM: u64 = 0x387
+priv const ALIGN_ACROSS: u64 = 0x38f
+priv const FROM_ACROSS: u64 = 0x390
+priv const ALIGN_DOWN: u64 = 0x391
+priv const FROM_DOWN: u64 = 0x392
+priv const SHAPE_FLAGS: u64 = 0x3bf
+
+/// Whether a setting is one of those above. A damaged shape can have thousands of others.
+fn is_used(id: u64) -> bool {
+    match id {
+        TURN | TEXT_NUMBER | INSET_LEFT | INSET_TOP | INSET_RIGHT | INSET_BOTTOM | TEXT_PLACE | WORD_ART => true
+        CROP_TOP | CROP_BOTTOM | CROP_LEFT | CROP_RIGHT | PICTURE | FILL_COLOR | FILL_FLAGS | LINE_COLOR | LINE_WIDTH => true
+        LINE_DASH | LINE_FLAGS | SHAPE_NAME | SHAPE_ABOUT | ROOM_LEFT | ROOM_TOP | ROOM_RIGHT | ROOM_BOTTOM => true
+        ALIGN_ACROSS | FROM_ACROSS | ALIGN_DOWN | FROM_DOWN | SHAPE_FLAGS => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+struct Area { left: i64 = 0, top: i64 = 0, right: i64 = 0, bottom: i64 = 0 }
+
+fn read_area(data: [u8], at: u64) -> Option<Area> {
+    .Some(Area { left: i32_at(data, at)?, top: i32_at(data, at + 4)?, right: i32_at(data, at + 8)?, bottom: i32_at(data, at + 12)? })
+}
+
+/// A shape as the file has it.
+struct FoundShape {
+    source: Source
+    id: u64 = 0
+    kind: u64 = 0
+    flags: u64 = 0
+    /// Shapes with a higher number are on top.
+    order: u64 = 0
+    settings: Vec<Setting> = []
+    /// Its place in the group around it.
+    place: Option<Area> = .None
+    /// The record that a picture in the line of text has with it.
+    picture: Option<Record> = .None
+    /// The area that the shapes in a group are placed in, and the shapes.
+    area: Area = Area {}
+    inside: Vec<FoundShape> = []
+}
+
+fn read_shape(source: Source, bytes: [u8], record: Record) -> FoundShape {
+    let s = FoundShape { source }
+    let at = record.start + 8
+    while next_record(bytes, mut at, record.end) is .Some(r) {
+        let data = r.data(bytes)
+        match r.kind {
+            SHAPE_HEAD => {
+                s.kind = r.instance
+                s.id = u32_at(data, 0) ?? 0
+                s.flags = u32_at(data, 4) ?? 0
+            }
+            OPTIONS | MORE_OPTIONS => s.read_settings(bytes, r)
+            GROUP_AREA => s.area = read_area(data, 0) ?? Area {}
+            CHILD_PLACE => s.place = read_area(data, 0)
+            _ => {}
+        }
+    }
+    s
+}
+
+fn FoundShape.read_settings(mut s: FoundShape, bytes: [u8], record: Record) {
+    let start = record.start + 8
+    // The bytes of the long ones come after all settings.
+    let next = start + record.instance * 6
+    for i in 0..record.instance {
+        let at = start + i * 6
+        if at + 6 > record.end { break }
+        let id = std.bytes.load_u16_le(bytes, at).to_u64()
+        let value = std.bytes.load_u32_le(bytes, at + 2).to_u64()
+        let long = Range { start: 0, end: 0 }
+        if id & 0x8000 != 0 {
+            if next < record.end { long = Range { start: next, end: std.num.min(next + value, record.end) } }
+            next += value
+        }
+        if !is_used(id & 0x3fff) { continue }
+        s.forget(id & 0x3fff)
+        s.settings.push(Setting { id: id & 0x3fff, value, long })
+    }
+}
+
+fn FoundShape.forget(mut s: FoundShape, id: u64) {
+    for i in 0..s.settings.len() {
+        if s.settings[i].id != id { continue }
+        let _ = s.settings.swap_remove(i) catch { NotFound => return }
+        return
+    }
+}
+
+fn FoundShape.setting(s: FoundShape, id: u64) -> Option<Setting> {
+    for i in 0..s.settings.len() { if s.settings[i].id == id { return .Some(s.settings[i]) } }
+    .None
+}
+
+fn FoundShape.number(s: FoundShape, id: u64) -> Option<u64> { .Some(s.setting(id)?.value) }
+
+fn FoundShape.length(s: FoundShape, id: u64) -> Option<i64> { .Some(signed_long(s.number(id)?)) }
+
+/// A share that is stored in 65,536ths, in thousandths of a percent.
+fn FoundShape.share(s: FoundShape, id: u64) -> i64 { std.num.clamp((s.length(id) ?? 0) * 100000 / 65536, -1000000, 99000) }
+
+fn FoundShape.text(s: FoundShape, file: File, id: u64) -> str {
+    let .Some(found) = s.setting(id) else { return "" }
+    without_zeros(wide_text(file.source(s.source), found.long.start, std.num.min(found.long.len() / 2, 2000)))
+}
+
+/// A text without the zeros at its end.
+fn without_zeros(text: str) -> str {
+    let end = text.len()
+    while end > 0 { if text.byte(end - 1) == 0 { end -= 1 } else { break } }
+    text[..end].clone()
+}
+
+/// A setting that is one bit of a group. Another bit says whether it is set at all.
+fn FoundShape.flag(s: FoundShape, id: u64, bit: u64) -> Option<bool> {
+    let value = s.number(id)?
+    if value & (bit << 16) != 0 { .Some(value & bit != 0) } else { .None }
+}
+
+fn FoundShape.color(s: FoundShape, id: u64) -> Option<drawing.Color> {
+    let value = s.number(id)?
+    let red = value & 0xff
+    match value >> 24 {
+        0 | 2 => .Some(drawing.Color.rgb(red.to_u8(), (value >> 8 & 0xff).to_u8(), (value >> 16 & 0xff).to_u8()))
+        // A color of the system. The text of windows is black, and the rest come close to white.
+        0x10 => .Some(if red == 6 || red == 8 || red == 18 { drawing.BLACK } else { drawing.WHITE })
+        _ => .None
+    }
+}
+
+/// The shapes in a drawing or group. The first shape in a group is the group itself. `left` is how many more records are read.
+fn shapes_in(bytes: [u8], record: Record, depth: u64, mut left: u64) -> Vec<FoundShape> {
+    let out: Vec<FoundShape> = []
+    let at = record.start + 8
+    while next_record(bytes, mut at, record.end) is .Some(r) {
+        if left == 0 || depth > MAX_DEPTH { break }
+        left -= 1
+        if r.kind == SHAPE { out.push(read_shape(.Tables, bytes, r)) }
+        if r.kind == GROUP {
+            let group: Option<FoundShape> = .None
+            let rest: Vec<FoundShape> = []
+            for shape in move shapes_in(bytes, r, depth + 1, mut left) {
+                if group.is_none() { group = .Some(shape) } else { rest.push(shape) }
+            }
+            let .Some(whole) = group else { continue }
+            whole.inside = rest
+            out.push(whole)
+        }
+    }
+    out
+}
+
+/// Everything in the drawing layer of the file.
+struct Drawings {
+    shapes: Vec<FoundShape> = []
+    by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    /// The records that say where the shared pictures are.
+    store: Vec<Record> = []
+}
+
+fn read_drawings(file: File) -> Drawings {
+    let d = Drawings {}
+    let bytes = file.table_stream()
+    let (start, size) = file.place(DRAWINGS)
+    let end = std.num.min(start + size, bytes.len)
+    let at = start
+    let .Some(first) = next_record(bytes, mut at, end) else { return d }
+    if first.kind != 0xf000 { return d }
+    let inner = first.start + 8
+    while next_record(bytes, mut inner, first.end) is .Some(store) {
+        if store.kind != 0xf001 { continue }
+        let entry = store.start + 8
+        let count: u64 = 0
+        while next_record(bytes, mut entry, store.end) is .Some(r) {
+            if count == MAX_RECORDS { break }
+            count += 1
+            d.store.push(r)
+        }
+    }
+    let left = MAX_RECORDS
+    // A byte before each drawing says whether it is of the body or the headers.
+    at += 1
+    while next_record(bytes, mut at, end) is .Some(record) {
+        if record.kind == 0xf002 { for top in shapes_in(bytes, record, 0, mut left) { d.add_shapes(top) } }
+        at += 1
+    }
+    d
+}
+
+/// Adds the shapes of a page. The outermost group is the page itself.
+fn Drawings.add_shapes(mut d: Drawings, page: FoundShape) {
+    for shape in page.inside {
+        if d.by_id.contains(shape.id) { continue }
+        d.by_id.insert(shape.id, d.shapes.len())
+        let own = shape.clone()
+        own.order = d.shapes.len() + 1
+        d.shapes.push(own)
+    }
+}
+
+/// The place of a shape in the list. Deleted ones stay in the file.
+fn Drawings.find(d: Drawings, id: u64) -> Option<u64> {
+    let at = d.by_id.get_cloned(id)?
+    if d.shapes[at].flags & 8 == 0 { .Some(at) } else { .None }
+}

@@ -1,0 +1,123 @@
+namespace doc_older
+
+priv const PASSWORD: str = "The document has a password. Remove it in Word first."
+/// The first version whose files have the layout of Word 97, and that of Word 6. The versions between them are like Word 6.
+priv const WORD_97: u64 = 0x00c1
+priv const WORD_6: u64 = 0x0065
+
+fn error(message: str) -> doc_files.Error { doc_files.Error { message: "$message" } }
+
+fn damaged() -> doc_files.Error { error("The .doc file is damaged.") }
+
+/// The tables that are used, by their place in the file's list of them.
+priv const STYLES: u64 = 1
+priv const FOOTNOTE_MARKS: u64 = 2
+priv const FOOTNOTE_TEXT: u64 = 3
+priv const COMMENT_MARKS: u64 = 4
+priv const COMMENT_TEXT: u64 = 5
+priv const SECTIONS: u64 = 6
+priv const HEADERS: u64 = 11
+priv const CHAR_FORMATS: u64 = 12
+priv const PARA_FORMATS: u64 = 13
+priv const FONTS: u64 = 15
+priv const BOOKMARK_NAMES: u64 = 21
+priv const BOOKMARK_STARTS: u64 = 22
+priv const BOOKMARK_ENDS: u64 = 23
+priv const COMMANDS: u64 = 24
+priv const SETTINGS: u64 = 31
+priv const PIECES: u64 = 33
+priv const COMMENT_AUTHORS: u64 = 36
+priv const COMMENT_RANGE_NAMES: u64 = 37
+priv const SHAPES: u64 = 40
+priv const HEADER_SHAPES: u64 = 41
+priv const COMMENT_RANGE_STARTS: u64 = 42
+priv const COMMENT_RANGE_ENDS: u64 = 43
+priv const ENDNOTE_MARKS: u64 = 46
+priv const ENDNOTE_TEXT: u64 = 47
+priv const DRAWINGS: u64 = 50
+priv const CHANGE_AUTHORS: u64 = 51
+priv const TEXT_BOXES: u64 = 56
+priv const HEADER_TEXT_BOXES: u64 = 58
+priv const LISTS: u64 = 73
+priv const LIST_USES: u64 = 74
+priv const COMMENT_DATES: u64 = 112
+
+/// The documents in the file, which are one after the other in its text. Macros come fourth, and aren't text.
+@derive(Copy, Eq, Show)
+enum Part { Body, Footnotes, Headers, Comments, Endnotes, TextBoxes, HeaderTextBoxes }
+
+/// The streams of a .doc file, and what the table of contents at their start says.
+struct File {
+    main: Vec<u8> = []
+    data: Vec<u8> = []
+    /// Empty for the older layout, which has everything in the main stream.
+    tables: Vec<u8> = []
+    /// Title, author and so on.
+    summary: Vec<u8> = []
+    /// Whether it is of Word 6 or 95. These have text from a time before Unicode.
+    is_old: bool = false
+    language: u16 = 0
+    /// Where each document starts, and where the last one ends.
+    starts: [u64; 9] = [0; 9]
+}
+
+fn open_file(bytes: [u8]) -> File fails { doc_files.Error } {
+    let .Some(streams) = open_streams(bytes) else { fail damaged() }
+    if streams.has("EncryptedPackage") { fail error(PASSWORD) }
+    let .Some(main) = streams.read(bytes, "WordDocument") else { fail error("This is not a Word document.") }
+    let .Some(version) = u16_at(main, 2) else { fail damaged() }
+    let .Some(flags) = u16_at(main, 0x0a) else { fail damaged() }
+    if flags & 0x0100 != 0 { fail error(PASSWORD) }
+    if version < WORD_6 { fail error("The document is from a version of Word before 6, which can't be read.") }
+    let f = File {
+        is_old: version < WORD_97, language: (u16_at(main, 6) ?? 0).to_u16(),
+        data: streams.read(bytes, "Data") ?? [], summary: streams.read(bytes, "\x05SummaryInformation") ?? [],
+    }
+    if !f.is_old {
+        let .Some(tables) = streams.read(bytes, if flags & 0x0200 != 0 { "1Table" } else { "0Table" }) else { fail damaged() }
+        f.tables = tables
+    }
+    let lengths: u64 = if f.is_old { 0x34 } else { 0x4c }
+    for i in 0..8 { f.starts[i + 1] = f.starts[i] + (u32_at(main, lengths + i * 4) ?? 0) }
+    f.main = main
+    f
+}
+
+/// Where the text of a document in the file is.
+fn File.range(f: File, of: Part) -> Range {
+    let index: u64 = match of {
+        .Body => 0
+        .Footnotes => 1
+        .Headers => 2
+        .Comments => 4
+        .Endnotes => 5
+        .TextBoxes => 6
+        .HeaderTextBoxes => 7
+    }
+    Range { start: f.starts[index], end: f.starts[index + 1] }
+}
+
+/// The end of all text.
+fn File.text_end(f: File) -> u64 { f.starts[8] }
+
+/// The stream that the tables are in.
+fn File.table_stream(f: File) -> [u8] { if f.is_old { f.main } else { f.tables } }
+
+/// Where a table starts in its stream, and its size.
+fn File.place(f: File, table: u64) -> (u64, u64) {
+    let at: u64 = 0x9a + table * 8
+    if f.is_old {
+        // The same order, with ten bytes of something else in between.
+        if table > 58 { return (0, 0) }
+        at = 0x58 + table * 8 + (if table > 37 { 10 } else { 0 })
+    } else if table >= (u16_at(f.main, 0x98) ?? 0) {
+        // The list may be shorter in files of older versions.
+        return (0, 0)
+    }
+    (u32_at(f.main, at) ?? 0, u32_at(f.main, at + 4) ?? 0)
+}
+
+fn File.table(f: File, table: u64) -> [u8] {
+    let (at, size) = f.place(table)
+    part(f.table_stream(), at, size)
+}

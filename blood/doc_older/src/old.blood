@@ -1,0 +1,326 @@
+/// Files of Word 6 and Word 95. Their changes of properties have codes of one byte and some shorter values. Here they become
+/// those of Word 97, which everything else reads.
+namespace doc_older
+
+/// Codes in the newer form for the numbering that these versions keep in each paragraph. Word 97 has no such codes.
+priv const NUMBERING: u64 = 0xc63e
+priv const NUMBERING_LEVEL: u64 = 0x25ff
+
+/// How long a value is.
+@derive(Copy)
+enum ValueSize {
+    Fixed(u64)
+    /// Its size comes first, in one byte.
+    Short
+    /// Its size comes first, in two bytes, and counts one of them.
+    Long
+}
+
+fn old_size(code: u64) -> ValueSize {
+    match code {
+        0 | 52 | 83 | 163 => .Fixed(0)
+        2 | 16 | 17 | 18 | 19 | 21 | 22 | 26 | 27 | 28 | 45 | 46 | 47 | 48 | 49 => .Fixed(2)
+        69 | 72 | 80 | 93 | 96 | 97 | 99 | 101 | 107 | 109 | 110 | 121 | 122 | 123 | 124 => .Fixed(2)
+        140 | 141 | 144 | 145 | 148 | 149 | 154 | 155 | 156 | 157 | 160 | 161 => .Fixed(2)
+        182 | 183 | 184 | 189 | 195 | 197 | 198 => .Fixed(2)
+        73 | 95 | 136 | 137 => .Fixed(3)
+        20 | 70 | 192 | 194 | 196 | 200 => .Fixed(4)
+        193 | 199 => .Fixed(5)
+        187 => .Fixed(12)
+        3 | 12 | 15 | 23 | 64 | 68 | 74 | 77 | 79 | 81 | 82 | 103 | 105 | 106 | 108 => .Short
+        111 | 112 | 113 | 114 | 115 | 116 | 120 | 133 | 179 | 181 | 191 | 207 => .Short
+        188 | 190 => .Long
+        _ => if (code >= 30 && code <= 43 && code != 37) || (code >= 164 && code <= 171) { .Fixed(2) } else { .Fixed(1) }
+    }
+}
+
+/// The code of Word 97 for a change whose value is the same there.
+fn same_code(code: u64) -> Option<u64> {
+    .Some(match code {
+        2 => 0x4600
+        4 => 0x2602
+        5 => 0x2403
+        7 => 0x2405
+        8 => 0x2406
+        9 => 0x2407
+        13 => NUMBERING_LEVEL
+        14 => 0x240c
+        16 => 0x840e
+        17 => 0x840f
+        18 => 0x4610
+        19 => 0x8411
+        20 => 0x6412
+        21 => 0xa413
+        22 => 0xa414
+        24 => 0x2416
+        25 => 0x2417
+        26 => 0x8418
+        27 => 0x8419
+        28 => 0x841a
+        29 => 0x261b
+        37 => 0x2423
+        44 => 0x242a
+        45 => 0x442b
+        46 => 0x442c
+        47 => 0x442d
+        48 => 0x842e
+        49 => 0x842f
+        51 => 0x2431
+        65 => 0x0800
+        66 => 0x0801
+        67 => 0x0802
+        69 => 0x4804
+        70 => 0x6805
+        71 => 0x0806
+        75 => 0x080a
+        80 => 0x4a30
+        85 => 0x0835
+        86 => 0x0836
+        87 => 0x0837
+        88 => 0x0838
+        89 => 0x0839
+        90 => 0x083a
+        91 => 0x083b
+        92 => 0x083c
+        93 => 0x4a3d
+        94 => 0x2a3e
+        96 => 0x8840
+        97 => 0x486d
+        98 => 0x2a42
+        99 => 0x4a43
+        101 => 0x4845
+        104 => 0x2a48
+        107 => 0x484b
+        117 => 0x0855
+        118 => 0x0856
+        136 => 0xf203
+        137 => 0xf204
+        138 => 0x3005
+        142 => 0x3009
+        143 => 0x300a
+        144 => 0x500b
+        145 => 0x900c
+        147 => 0x300e
+        150 => 0x3011
+        152 => 0x3013
+        153 => 0x3014
+        154 => 0x5015
+        155 => 0x9016
+        156 => 0xb017
+        157 => 0xb018
+        158 => 0x3019
+        159 => 0x301a
+        160 => 0x501b
+        161 => 0x501c
+        162 => 0x301d
+        164 => 0xb01f
+        165 => 0xb020
+        166 => 0xb021
+        167 => 0xb022
+        168 => 0x9023
+        169 => 0x9024
+        170 => 0xb025
+        182 => 0x5400
+        183 => 0x9601
+        184 => 0x9602
+        185 => 0x3403
+        186 => 0x3404
+        189 => 0x9407
+        194 => 0x7621
+        195 => 0x5622
+        196 => 0x7623
+        197 => 0x5624
+        198 => 0x5625
+        _ => return .None
+    })
+}
+
+/// A border of two bytes as one of four.
+fn push_border(value: [u8], mut out: Vec<u8>) {
+    let word = u16_at(value, 0) ?? 0
+    let width = word & 7
+    let shape = word >> 3 & 3
+    // Two widths stand for kinds of line. The others count in three quarters of a point.
+    let kind: u64 = if shape == 0 { 0 } else if width >= 6 { width } else if shape == 3 { 3 } else { 1 }
+    out.push((if width >= 6 { 6 } else { std.num.max(width, 1) * 6 }).to_u8())
+    out.push(kind.to_u8())
+    out.push((word >> 6 & 0x1f).to_u8())
+    out.push((word >> 11 & 0x1f | (word >> 5 & 1) << 5).to_u8())
+}
+
+fn push_word(mut out: Vec<u8>, word: u64) {
+    out.push((word & 0xff).to_u8())
+    out.push((word >> 8 & 0xff).to_u8())
+}
+
+/// Adds a change whose value has its size in front.
+fn push_sized(mut out: Vec<u8>, code: u64, value: [u8]) {
+    push_word(mut out, code)
+    out.push(std.num.min(value.len, 255).to_u8())
+    out.push_bytes(value)
+}
+
+/// The changes in the form of Word 97. Those that mean nothing there are left out.
+fn translated(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len * 2)
+    let at: u64 = 0
+    while u8_at(data, at) is .Some(code) {
+        at += 1
+        let skip: u64 = 0
+        let size: u64 = match old_size(code) {
+            .Fixed(size) => size
+            .Short => {
+                skip = 1
+                if code == 23 && u8_at(data, at) == .Some(255) {
+                    let removed = u8_at(data, at + 1) ?? 0
+                    2 + removed * 4 + (u8_at(data, at + 2 + removed * 4) ?? 0) * 3
+                } else {
+                    u8_at(data, at) ?? 0
+                }
+            }
+            .Long => {
+                skip = 2
+                std.num.max(u16_at(data, at) ?? 1, 1) - 1
+            }
+        }
+        if !has_bytes(data, at + skip, size) { break }
+        translate_one(code, data[at + skip..at + skip + size], mut out)
+        at += skip + size
+    }
+    out
+}
+
+fn translate_one(code: u64, value: [u8], mut out: Vec<u8>) {
+    if same_code(code) is .Some(same) {
+        push_word(mut out, same)
+        out.push_bytes(value)
+        return
+    }
+    match code {
+        12 => push_sized(mut out, NUMBERING, value)
+        15 => push_sized(mut out, 0xc60d, value)
+        23 => push_sized(mut out, 0xc615, value)
+        38 | 39 | 40 | 41 | 42 => {
+            push_word(mut out, 0x6424 + code - 38)
+            push_border(value, mut out)
+        }
+        68 => {
+            push_word(mut out, 0x6a03)
+            for i in 0..4 { out.push((u8_at(value, i) ?? 0).to_u8()) }
+        }
+        74 => {
+            let .Some(font) = u16_at(value, 0) else { return }
+            let .Some(symbol) = u8_at(value, 2) else { return }
+            push_word(mut out, 0x6a09)
+            push_word(mut out, font)
+            push_word(mut out, 0xf000 | symbol)
+        }
+        83 => {
+            push_word(mut out, 0x2a33)
+            out.push(0)
+        }
+        95 => {
+            if value[0] == 0 { return }
+            push_word(mut out, 0x4a43)
+            push_word(mut out, value[0].to_u64())
+        }
+        187 => {
+            let borders: Vec<u8> = []
+            for i in 0..6 { push_border(part(value, i * 2, 2), mut borders) }
+            push_sized(mut out, 0xd605, borders)
+        }
+        190 => push_table(value, mut out)
+        191 => push_sized(mut out, 0xd609, value)
+        193 => {
+            let whole = part(value, 0, 3).to_vec()
+            push_border(part(value, 3, 2), mut whole)
+            push_sized(mut out, 0xd620, whole)
+        }
+        200 => {
+            let shade = u16_at(value, 2) ?? 0
+            let whole = part(value, 0, 2).to_vec()
+            push_color(short_shade(shade).front, mut whole)
+            push_color(short_shade(shade).back, mut whole)
+            push_word(mut whole, shade >> 10)
+            push_sized(mut out, 0xd62d, whole)
+        }
+        _ => {}
+    }
+}
+
+fn push_color(paint: doc_files.wml.Paint, mut out: Vec<u8>) {
+    match paint {
+        .Auto => out.push_bytes(b"\0\0\0\xff")
+        .Color(c) => {
+            out.push(c.r)
+            out.push(c.g)
+            out.push(c.b)
+            out.push(0)
+        }
+    }
+}
+
+/// The cells of a row, whose merging and borders are said in fewer bytes.
+fn push_table(value: [u8], mut out: Vec<u8>) {
+    let count = std.num.min(u8_at(value, 0) ?? 0, MAX_CELLS)
+    let head = 1 + (count + 1) * 2
+    let cells = part(value, 0, head).to_vec()
+    for _ in cells.len()..head { cells.push(0) }
+    for i in 0..count {
+        let cell = part(value, head + i * 10, 10)
+        let merged: u64 = match (u16_at(cell, 0) ?? 0) & 3 {
+            1 | 3 => 2
+            2 => 1
+            _ => 0
+        }
+        push_word(mut cells, merged)
+        push_word(mut cells, 0)
+        for side in 0..4 { push_border(part(cell, 2 + side * 2, 2), mut cells) }
+    }
+    push_word(mut out, 0xd608)
+    push_word(mut out, cells.len() + 1)
+    out.push_bytes(cells)
+}
+
+/// The numbering that is kept in a paragraph, as a level of a list. `kind` is the number of the level, or 11 for a bullet.
+fn old_numbering(value: [u8], kind: u64, fonts: Fonts, page: u16) -> doc_files.wml.ListLevel {
+    let before = std.num.min(u8_at(value, 1) ?? 0, 32)
+    let after = std.num.min(u8_at(value, 2) ?? 0, 32)
+    let is_bullet = kind == 11
+    let flags = u8_at(value, 3) ?? 0
+    let level = doc_files.wml.ListLevel {
+        start: (u16_at(value, 10) ?? 0).to_i64(),
+        format: if is_bullet { "bullet" } else { doc_files.wml.number_format(u8_at(value, 0) ?? 0) },
+        text: if is_bullet {
+            old_number_text(value, 0, std.num.max(before, 1), page)
+        } else {
+            let number = if kind >= 1 && kind <= 9 { kind } else { 1 }
+            "${old_number_text(value, 0, before, page)}%$number${old_number_text(value, before, after, page)}"
+        },
+        align: alignment(flags & 3),
+    }
+    let font = u16_at(value, 6) ?? 0
+    if font != 0 || is_bullet { if fonts.name(font) is .Some(name) { level.chars.fonts = doc_files.wml.Fonts.all(name) } }
+    let size = (u16_at(value, 8) ?? 0).to_i64()
+    if size > 0 { level.chars.size = .Some(size) }
+    let indent = i16_at(value, 12) ?? 0
+    if flags & 8 != 0 && indent > 0 {
+        level.para.left = .Some(indent)
+        level.para.first = .Some(-indent)
+    }
+    level
+}
+
+/// Word 97 writes the same thing with characters of 16 bits.
+fn old_number_text(value: [u8], from: u64, count: u64, page: u16) -> str {
+    if value.len > 60 { wide_text(value, 20 + from * 2, count) } else { code_pages.decode_page(part(value, 20 + from, count), page) }
+}
+
+/// How the number of a list is aligned.
+fn alignment(code: u64) -> str {
+    match code {
+        1 => "center"
+        2 => "right"
+        _ => "left"
+    }
+}

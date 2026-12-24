@@ -1,0 +1,307 @@
+/// Files that lie: they may fail to open, but nothing may trap, hang or grow without end. `interop_tests.blood` has files with
+/// random mistakes.
+namespace doc_older
+
+/// What is said about a file. One that opens has to give a document that opens too.
+fn outcome(bytes: [u8]) -> str {
+    let _ = plain_text(bytes) catch { doc_files.Error { message } => {
+        assert message != ""
+        return message
+    } }
+    let made = build(bytes) catch { office_files.Error { message } => {
+        assert message != ""
+        return message
+    } }
+    let _ = doc_files.Docx.open(made.bytes) catch { doc_files.Error { message } => return "The new file is wrong: $message" }
+    if made.notes.is_empty() { "opens" } else { std.text.join(made.notes, " ") }
+}
+
+/// A document of one paragraph with these runs.
+fn one_para(runs: Vec<NewRun>) -> NewDoc {
+    let doc = new_doc()
+    doc.para(BODY, runs)
+    doc
+}
+
+test "pieces may overlap, go backwards and lie past the end" {
+    for places in [[0u64, 9, 3, 6, 6, 2, 12], [12, 8, 6, 4, 2, 1, 0], [0, 4294967295, 1, 2, 3, 4, 5], [5, 5, 5, 5, 5, 5, 5]] {
+        for start in [0u64, 3, 100000000, 2147000000] {
+            let doc = one_para([run("some words")])
+            doc.table(PIECES, piece_list([], [p for p in places], [new_piece(if i % 2 == 0 { start } else { 0 }, i.to_i64() * 77) for i in 0..6]))
+            assert !outcome(doc.write()?).starts_with("The new file")
+        }
+    }
+}
+
+test "a piece that is said a million times has an end" {
+    let doc = one_para([run("Some words that are used again and again, because the file says so.")])
+    let places: Vec<u64> = []
+    let pieces: Vec<Vec<u8>> = []
+    for i in 0..1000000 {
+        places.push(i * 60)
+        pieces.push(new_piece(0, 0))
+    }
+    places.push(60000000)
+    doc.table(PIECES, piece_list([], places, pieces))
+    assert outcome(doc.write()?) == "The document has too much text."
+    // The same as short pieces of one character each is read.
+    let short = one_para([run("x")])
+    short.table(PIECES, piece_list([], [i for i in 0..=1000000], pieces))
+    assert outcome(short.write()?) == "opens"
+}
+
+test "styles that are based on themselves have an end" {
+    let doc = new_doc()
+    let list: Vec<NewStyle> = []
+    for i in 0..3000i64 { list.push(NewStyle { base: if i % 3 == 0 { i } else { (i + 1) % 3000 }, name: "Style $i", para: b1(0x2403, 1), chars: b1(0x0835, 0x81) }) }
+    doc.styles = style_sheet(list)
+    for i in 0..300i64 { doc.add(BODY, NewPara { style: i * 11 }, [styled("words", b2(0x4a30, i))]) }
+    assert outcome(doc.write()?) == "opens"
+}
+
+test "lists that are not there are left out" {
+    let doc = new_doc()
+    doc.table(LISTS, list_table([(7, new_level(1, 0, "\0."))]))
+    doc.table(LIST_USES, longs([4, 9, 0, 0, 0, 7, 0, 0, 255, -1, 0, 0, 3, 7, 0, 0, 0]))
+    for (index, level) in [(0i64, 0u8), (1, 0), (2, 8), (3, 255), (4, 9), (5, 0), (-1, 1), (2047, 3), (32767, 0)] {
+        doc.add(BODY, NewPara { changes: joined([b1(0x260a, level), b2(0x460b, index)]) }, [run("item")])
+    }
+    assert outcome(doc.write()?) == "opens"
+    // A table that says it has more than there is.
+    let short = new_doc()
+    short.table(LISTS, joined([shorts([-1]), zeros(40)]))
+    short.table(LIST_USES, longs([-1, 7]))
+    short.add(BODY, NewPara { changes: b2(0x460b, 1) }, [run("item")])
+    assert outcome(short.write()?) == "opens"
+}
+
+test "tables in tables without an end stay flat" {
+    let doc = new_doc()
+    for i in 0..3000u32 { doc.add(BODY, NewPara { changes: joined([b1(0x2416, 1), b4(0x6649, i + 1)]) }, [run("deep")]) }
+    for level in [0u32, 0x7fffffff, 0xffffffff] { doc.add(BODY, NewPara { changes: joined([b1(0x2416, 1), b4(0x6649, level), b1(0x244c, 1)]) }, [run("end")]) }
+    assert outcome(doc.write()?) == "opens"
+    // The end of a row without any cells, and cells without the end of a row.
+    let torn = new_doc()
+    torn.row([], cells([0, 100], [0]))
+    torn.row(["a", "b", "c"], [])
+    for _ in 0..500 { torn.add(BODY, NewPara { changes: b1(0x2416, 1), end: 7 }, [run("cell")]) }
+    assert outcome(torn.write()?) == "opens"
+}
+
+test "changes of every length are read as far as they go" {
+    let random = Random { state: 77 }
+    let codes: [u16; 26] = [
+        0x6649, 0xd608, 0xd609, 0xd612, 0xd605, 0xd613, 0xd620, 0xd632, 0xd634, 0xd635, 0x5622, 0x5624, 0x7621, 0x7623, 0xc615, 0xc60d, 0xc63e, 0xc645,
+        0xc64f, 0xca47, 0xca62, 0xd234, 0x6a09, 0x6a03, 0x6646, 0xffff,
+    ]
+    for first in 0..codes.len {
+        let doc = new_doc()
+        for size in 0..60 {
+            let changes = b1(0x2416, 1)
+            changes.push_bytes(b1(0x2417, (size % 2).to_u8()))
+            changes.push_u16_le(codes[first])
+            for _ in 0..size { changes.push([0u8, 1, 60, 255, random.below(256).to_u8()][random.below(5)]) }
+            doc.add(BODY, NewPara { changes: changes.clone(), end: 7 }, [styled("x", changes)])
+        }
+        doc.last_section = changes_of_section(mut random, codes[first])
+        doc.para(BODY, [run("end")])
+        assert !outcome(doc.write()?).starts_with("The new file")
+    }
+}
+
+fn changes_of_section(mut random: Random, code: u16) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(code)
+    for _ in 0..random.below(40) { out.push(random.below(256).to_u8()) }
+    out
+}
+
+test "positions past the end are cut there" {
+    let good = with_everything().streams()
+    // Each number in each table of places becomes too large, one after the other.
+    for table in [FOOTNOTE_MARKS, FOOTNOTE_TEXT, COMMENT_MARKS, COMMENT_TEXT, SECTIONS, CHAR_FORMATS, PARA_FORMATS, PIECES, BOOKMARK_STARTS, BOOKMARK_ENDS, ENDNOTE_MARKS, ENDNOTE_TEXT, COMMENT_RANGE_STARTS] {
+        let start = std.bytes.load_u32_le(good.main, 0x9a + table * 8).to_u64()
+        let size = std.bytes.load_u32_le(good.main, 0x9e + table * 8).to_u64()
+        for at in 0..size / 4 {
+            for lie in [0xffffffffu64, 0x7fffffff, 1000] {
+                let bad = NewStreams { main: good.main.clone(), table: good.table.clone(), data: [] }
+                put_long(mut bad.table, start + at * 4, lie)
+                assert !outcome(bad.contained()?).starts_with("The new file")
+            }
+        }
+    }
+    // The places and sizes of the tables themselves, and the lengths of the stories.
+    for at in 0..200 {
+        let bad = NewStreams { main: good.main.clone(), table: good.table.clone(), data: [] }
+        put_long(mut bad.main, 0x4c + at * 4, 0xfffffff0)
+        assert !outcome(bad.contained()?).starts_with("The new file")
+    }
+}
+
+test "fields without an end are read quickly" {
+    let doc = one_para([styled("\u{13} A ".replace("A", "PAGE"), SPECIAL)])
+    let open = std.bytes.Bytes.new()
+    for _ in 0..200000 { open.push_str("\u{13}a") }
+    let deep = open.into_str_lossy()
+    doc.para(BODY, [styled(deep, SPECIAL)])
+    assert outcome(doc.write()?) == "opens"
+    let ends = one_para([styled(deep.replace("\u{13}", "\u{15}"), SPECIAL), styled(deep.replace("\u{13}", "\u{14}"), SPECIAL)])
+    assert outcome(ends.write()?) == "opens"
+}
+
+test "notes and text boxes that hold themselves have an end" {
+    let doc = new_doc()
+    doc.para(BODY, [styled("a\u{2}\u{5}\u{8}", SPECIAL)])
+    for story in [IN_FOOTNOTES, IN_ENDNOTES, IN_COMMENTS, IN_BOXES] { doc.para(story, [styled("\u{2}\u{5}\u{8}\u{1}inside\u{2}\u{8}", SPECIAL)]) }
+    let size = doc.at(IN_FOOTNOTES)
+    for (marks, text) in [(FOOTNOTE_MARKS, FOOTNOTE_TEXT), (ENDNOTE_MARKS, ENDNOTE_TEXT)] {
+        doc.table(marks, new_stretches([1, 1, 5, 6, 7], [[1, 0], [1, 0], [1, 0], [1, 0]]))
+        doc.table(text, new_stretches([0, size, 0, size, size, size], []))
+    }
+    doc.table(COMMENT_MARKS, new_stretches([2, 6, 7], [zeros(30), zeros(30)]))
+    doc.table(COMMENT_TEXT, new_stretches([0, size, size, size], []))
+    let about = zeros(22)
+    put_long(mut about, 14, 1025)
+    // Two boxes have the same text, and the shape of the box is in it.
+    doc.table(TEXT_BOXES, new_stretches([0, size, 0, size, size], [about.clone(), about.clone(), about, zeros(22)]))
+    doc.table(DRAWINGS, new_drawings([], [new_shape(202, 1025, [options([(0x0080, 0x10000)])])]))
+    doc.table(SHAPES, new_stretches([3, 6, 7, 8], [spot(1025, [0, 0, 900, 900], 0), spot(1025, [0, 0, 900, 900], 0), spot(1025, [0, 0, 900, 900], 0)]))
+    assert !outcome(doc.write()?).starts_with("The")
+}
+
+test "groups in groups have an end" {
+    let doc = one_para([styled("\u{8}", SPECIAL)])
+    let inner = new_shape(1, 1030, [])
+    for i in 0..2000i64 { inner = new_group([group_head(1025 + i % 5), inner]) }
+    doc.table(DRAWINGS, new_drawings([], [inner]))
+    doc.table(SHAPES, new_stretches([0, 1], [spot(1025, [0, 0, 900, 900], 0)]))
+    assert outcome(doc.write()?) == "opens"
+}
+
+test "pictures that claim to be huge are left out" {
+    let doc = one_para([styled("\u{1}", joined([b4(0x6a03, 0), SPECIAL.to_vec()])), styled("\u{1}", joined([b4(0x6a03, 0xfffffff0), SPECIAL.to_vec()]))])
+    for size in [0u64, 67, 68, 0x7fffffff, 0xffffffff] {
+        let picture = inline_picture([-1, -1, -1, -1], [new_shape(75, 9, [options([(0x4104, 1)])]), stored_png()])
+        put_long(mut picture, 0, size)
+        doc.data = picture
+        assert !outcome(doc.write()?).starts_with("The new file")
+        // The records inside claim it as well.
+        doc.data = inline_picture([1000, 1000, 1000, 1000], [stored_png()])
+        put_long(mut doc.data, 72, size)
+        assert !outcome(doc.write()?).starts_with("The new file")
+    }
+}
+
+test "pictures that unpack to gigabytes stay below a limit" {
+    // 60 MB of zeros each, and more than any picture may have.
+    let large = zeros(60 << 20)
+    put_bytes(mut large, 0, shorts([1, 9, 0x300]))
+    let pictures: Vec<Vec<u8>> = []
+    for i in 0..5 {
+        large[100] = i.to_u8()
+        pictures.push(stored_metafile(60 << 20, std.compress.deflate.deflate_zlib(large)))
+    }
+    assert pictures[0].len() < 200000
+    // Three of them stay below the 200 MB that a new file may have.
+    assert read(with_pictures(pictures).write()?)?.notes == ["2 pictures are left out because they can't be read."]
+    // The same one again and again is kept once, and unpacked up to 512 MB in all.
+    let same: Vec<Vec<u8>> = []
+    for _ in 0..40 { same.push(pictures[0].clone()) }
+    assert read(with_pictures(same).write()?)?.notes == ["31 pictures are left out because they can't be read."]
+    large.push_bytes(zeros(10 << 20))
+    // One that is larger than a picture may be is cut there, and so is one that says a smaller size.
+    let packed = std.compress.deflate.deflate_zlib(large)
+    assert read(with_pictures([stored_metafile(0x7fffffff, packed)]).write()?)?.notes == NO_NOTES
+    assert build(with_pictures([stored_metafile(1000, packed)]).write()?)?.read("word/media/image0.wmf").len() == 1022
+}
+
+test "files with a password are refused" {
+    let doc = one_para([run("secret")])
+    for flags in [0x0100u16, 0x8100, 0x0180] {
+        doc.flags = flags
+        assert outcome(doc.write()?) == PASSWORD.clone()
+    }
+    let locked = office_files.CompoundFile.new(.Small)
+    locked.put("EncryptedPackage", zeros(5000))?
+    locked.put("EncryptionInfo", zeros(500))?
+    assert outcome(locked.write()?) == PASSWORD.clone()
+}
+
+test "a document that is too long still reads as text" {
+    // Every paragraph has 60 tabs, so the formatting takes far more room than the text.
+    let doc = new_doc()
+    let tabs = sized(0xc615, joined([[0, 60], shorts([i.to_i64() * 100 for i in 1..61]), zeros(60)]))
+    for _ in 0..70000 { doc.add(BODY, NewPara { changes: tabs.clone() }, [run("a b")]) }
+    let bytes = doc.write()?
+    assert problem_of(bytes).contains("too long")
+    assert count_of(plain_text(bytes)?, "a b\n") == 70000
+}
+
+test "a document that ends anywhere does no harm" {
+    let whole = with_everything().write()?
+    let at: u64 = 0
+    let opened: u64 = 0
+    while at < whole.len() {
+        if outcome(whole.view_of()[0..at]) == "opens" { opened += 1 }
+        at += 203
+    }
+    let good = with_everything().streams()
+    // A part of the tables is gone.
+    for end in 0..good.table.len() {
+        let torn = NewStreams { main: good.main.clone(), table: good.table.clone(), data: [] }
+        for i in end..std.num.min(end + 20, torn.table.len()) { torn.table[i] = 0 }
+        if outcome(torn.contained()?) == "opens" { opened += 1 }
+    }
+    assert opened > 100
+}
+
+test "a large file from a Mac opens" {
+    // Over 7 MB the way macOS writes it: the sectors of the table are in a row, the head does not say where those that it has no
+    // room for are, and the last sectors are in no table.
+    let count: u64 = 14200
+    let tables = count / 128 + 1
+    let folder = count + tables
+    let bytes = zeros((folder + 2) * 512)
+    put_bytes(mut bytes, 0, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+    bytes[30] = 9
+    put_long(mut bytes, 44, tables)
+    put_long(mut bytes, 48, folder)
+    put_long(mut bytes, 56, 4096)
+    put_long(mut bytes, 60, 0xfffffffe)
+    put_long(mut bytes, 68, 0xfffffffe)
+    for i in 0..109 { put_long(mut bytes, 76 + i * 4, count + i) }
+    for sector in 0..tables * 128 {
+        put_long(mut bytes, (count + 1) * 512 + sector * 4, if sector + 1 < count { sector + 1 } else { 0xfffffffe })
+        if sector < count { put_long(mut bytes, (sector + 1) * 512, sector) }
+    }
+    let root = (folder + 1) * 512
+    put_long(mut bytes, root + 76, 1)
+    put_long(mut bytes, root + 116, 0xfffffffe)
+    let entry = root + ENTRY_SIZE
+    put_bytes(mut bytes, entry, wide("Text").slice(2, 10))
+    bytes[entry + 64] = 10
+    bytes[entry + 66] = 2
+    put_long(mut bytes, entry + 68, 0xffffffff)
+    put_long(mut bytes, entry + 72, 0xffffffff)
+    put_long(mut bytes, entry + 120, count * 512)
+    let .Some(streams) = open_streams(bytes) else { fail office_files.Error { message: "It does not open." } }
+    let text = streams.read(bytes, "Text") ?? []
+    assert text.len() == count * 512
+    assert std.bytes.load_u32_le(text, (count - 1) * 512) == 14199
+}
+
+test "sectors that follow each other in a circle have an end" {
+    let whole = one_para([run("x")]).write()?
+    for value in [0u64, 1, 2, 3, 0xfffffffe, 0xffffffff, 0x7fffffff] {
+        for at in [44u64, 48, 56, 60, 64, 68, 72, 76] {
+            let bytes = whole.clone()
+            put_long(mut bytes, at, value)
+            let _ = outcome(bytes)
+        }
+        // Every entry of the first sector with the table.
+        let table = (std.bytes.load_u32_le(whole, 76).to_u64() + 1) * 512
+        let bytes = whole.clone()
+        for i in 0..128 { put_long(mut bytes, table + i * 4, value) }
+        let _ = outcome(bytes)
+    }
+}

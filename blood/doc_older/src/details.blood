@@ -1,0 +1,190 @@
+/// Smaller tables of the file: settings, properties, comments, bookmarks and form fields.
+namespace doc_older
+
+/// Names and titles longer than this are cut.
+priv const MAX_NAME: u64 = 1000
+
+/// Settings of the document that change how it looks or how it is edited.
+struct Settings {
+    is_even_and_odd: bool
+    has_mirrored_margins: bool
+    is_tracking: bool
+    is_gutter_at_top: bool
+    tab_width: Option<i64>
+    /// Formats of the numbers of notes.
+    footnote_format: Option<str> = .None
+    endnote_format: Option<str> = .None
+    /// The first stories of the headers that older versions have, a bit for each.
+    separators: u64
+}
+
+fn read_settings(file: File) -> Settings {
+    let data = file.table(SETTINGS)
+    let width = u16_at(data, 10) ?? 0
+    let s = Settings {
+        is_even_and_odd: (u8_at(data, 0) ?? 0) & 1 != 0, has_mirrored_margins: (u8_at(data, 6) ?? 0) & 0x20 != 0,
+        is_tracking: (u8_at(data, 5) ?? 0) & 0x80 != 0, is_gutter_at_top: (u8_at(data, 83) ?? 0) & 0x80 != 0,
+        tab_width: if width > 0 { .Some(width.to_i64()) } else { .None }, separators: u8_at(data, 1) ?? 0,
+    }
+    if !file.is_old {
+        s.footnote_format = note_format(data, 492)
+        s.endnote_format = note_format(data, 494)
+    }
+    s
+}
+
+fn note_format(data: [u8], at: u64) -> Option<str> {
+    let code = u16_at(data, at)?
+    if code > 255 { .None } else { .Some(doc_files.wml.number_format(code)) }
+}
+
+/// The people who have made tracked changes.
+fn change_authors(file: File) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in listed_texts(file.table(CHANGE_AUTHORS), file.is_old) { out.push(cut_name(name.text)) }
+    out
+}
+
+fn cut_name(name: str) -> str {
+    if name.len() <= MAX_NAME { return name.clone() }
+    let at: u64 = 0
+    for _ in 0..MAX_NAME {
+        if at >= name.len() { break }
+        at += std.text.decode_char(name, at).len
+    }
+    name[..at].clone()
+}
+
+/// What the file says about a comment, apart from its text.
+struct CommentHead {
+    /// The place of its mark in the text.
+    mark: u64
+    /// The text that it is about.
+    about: Option<Range>
+    author: str
+    initials: str
+    date: Option<str>
+}
+
+fn read_comments(file: File) -> Vec<CommentHead> {
+    let data = file.table(COMMENT_MARKS)
+    let list = stretches(data, if file.is_old { 20 } else { 30 })
+    let authors = comment_authors(file.table(COMMENT_AUTHORS), file.is_old)
+    let dates = file.table(COMMENT_DATES)
+    let ranges = comment_ranges(file)
+    let out: Vec<CommentHead> = []
+    for i in 0..list.count {
+        let one = list.about(data, i)
+        let length = std.num.min((if file.is_old { u8_at(one, 0) } else { u16_at(one, 0) }) ?? 0, 9)
+        let author = (if file.is_old { u16_at(one, 10) } else { u16_at(one, 20) }) ?? 0
+        let about: Option<Range> = .None
+        if !file.is_old { if ranges.get_cloned(u32_at(one, 26) ?? 0) is .Some(found) { if !found.is_empty() { about = .Some(found) } } }
+        let date: Option<str> = .None
+        if u32_at(dates, i * 18) is .Some(value) { date = doc_files.wml.date(value.to_u32()) }
+        out.push(CommentHead {
+            mark: list.position(data, i) ?? 0, about, author: if author < authors.len() { authors[author].clone() } else { "" }, date,
+            initials: if file.is_old { code_pages.decode_page(part(one, 1, length), code_pages.WESTERN) } else { wide_text(one, 2, length) },
+        })
+    }
+    out
+}
+
+/// The text that comments are about, by the number that a comment names.
+fn comment_ranges(file: File) -> std.BTreeMap<u64, Range> {
+    let names = file.table(COMMENT_RANGE_NAMES)
+    let first = file.table(COMMENT_RANGE_STARTS)
+    let last = file.table(COMMENT_RANGE_ENDS)
+    let starts = stretches(first, 4)
+    let ends = stretches(last, 0)
+    let out: std.BTreeMap<u64, Range> = std.BTreeMap.new()
+    let list = listed_texts(names, false)
+    for i in 0..std.num.min(list.len(), starts.count) {
+        let extra = part(names, list[i].extra.start, list[i].extra.len())
+        let .Some(tag) = u32_at(extra, 2) else { continue }
+        let .Some(start) = starts.position(first, i) else { continue }
+        let .Some(end) = ends.position(last, u16_at(starts.about(first, i), 0) ?? 0) else { continue }
+        out.insert(tag, Range { start, end })
+    }
+    out
+}
+
+fn comment_authors(data: [u8], is_old: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < data.len {
+        let length = if is_old { data[at].to_u64() } else { u16_at(data, at) ?? 0 }
+        out.push(cut_name(if is_old { code_pages.decode_page(part(data, at + 1, length), code_pages.WESTERN) } else { wide_text(data, at + 2, length) }))
+        at += if is_old { 1 + length } else { 2 + length * 2 }
+    }
+    out
+}
+
+struct Bookmark { name: str, start: u64, end: u64 }
+
+fn read_bookmarks(file: File) -> Vec<Bookmark> {
+    let first = file.table(BOOKMARK_STARTS)
+    let last = file.table(BOOKMARK_ENDS)
+    let starts = stretches(first, if file.is_old { 2 } else { 4 })
+    let ends = stretches(last, 0)
+    let out: Vec<Bookmark> = []
+    let names = listed_texts(file.table(BOOKMARK_NAMES), file.is_old)
+    for i in 0..std.num.min(names.len(), starts.count) {
+        let .Some(start) = starts.position(first, i) else { continue }
+        let .Some(end) = ends.position(last, u16_at(starts.about(first, i), 0) ?? 0) else { continue }
+        if start <= end && !names[i].text.is_empty() { out.push(Bookmark { name: cut_name(names[i].text), start, end }) }
+    }
+    out
+}
+
+/// What a check box or list in a form shows, by the place of its settings in the data stream. Other fields have their text in
+/// the document.
+fn form_value(file: File, place: u64) -> Option<str> {
+    let all = part(file.data, place, 0x4000)
+    let head = u16_at(all, 4)?
+    if head > all.len { return .None }
+    let data = all[head..]
+    let flags = u16_at(data, 4)?
+    let kind = flags & 3
+    if kind != 1 && kind != 2 { return .None }
+    let at: u64 = 10
+    at += 4 + u16_at(data, at)? * 2
+    let usual = u16_at(data, at)?
+    // 25 means that nobody has chosen anything yet.
+    let chosen = flags >> 2 & 0x1f
+    let value = if chosen == 25 { usual } else { chosen }
+    if kind == 1 { return .Some(if value == 1 { "\u{2612}" } else { "\u{2610}" }) }
+    at += 2
+    for _ in 0..5 { at += 4 + u16_at(data, at)? * 2 }
+    if at > data.len { return .None }
+    let choices = listed_texts(data[at..], false)
+    if value < choices.len() { .Some(choices[value].text.clone()) } else { .None }
+}
+
+/// Title, author and so on, which all older Office files have in the same form.
+fn read_properties(file: File) -> doc_files.wml.Properties {
+    let data = rest(file.summary, u32_at(file.summary, 44) ?? 0)
+    let page = u16_at(property(data, 1), 4) ?? code_pages.WESTERN.to_u64()
+    doc_files.wml.Properties {
+        title: property_text(data, 2, page.to_u16()), subject: property_text(data, 3, page.to_u16()),
+        author: property_text(data, 4, page.to_u16()), keywords: property_text(data, 5, page.to_u16()),
+    }
+}
+
+/// The bytes from the value of a property on. Empty when the file doesn't have it.
+fn property(set: [u8], id: u64) -> [u8] {
+    for i in 0..std.num.min(u32_at(set, 4) ?? 0, 100) {
+        if u32_at(set, 8 + i * 8) == .Some(id) { return rest(set, u32_at(set, 12 + i * 8) ?? set.len) }
+    }
+    set[0..0]
+}
+
+fn property_text(set: [u8], id: u64, page: u16) -> str {
+    let value = property(set, id)
+    let length = u32_at(value, 4) ?? 0
+    let text = match u16_at(value, 0) ?? 0 {
+        30 => code_pages.decode_page(part(value, 8, length), page)
+        31 => wide_text(value, 8, length)
+        _ => return ""
+    }
+    cut_name(without_zeros(text))
+}

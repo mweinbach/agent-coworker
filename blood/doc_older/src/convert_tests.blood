@@ -1,0 +1,333 @@
+/// What becomes of the features of a document. `interop_tests.blood` compares whole files with Rust.
+namespace doc_older
+
+/// The document that is made, which has nothing to say and has to open.
+fn converted(bytes: [u8]) -> Built fails { office_files.Error } {
+    let made = build(bytes)?
+    assert made.notes == NO_NOTES
+    let _ = doc_files.Docx.open(made.bytes.clone()) catch { doc_files.Error { message } => fail office_files.Error { message } }
+    made
+}
+
+/// What is not in a text of all that should be.
+fn missing(xml: str, wanted: Vec<str>) -> Vec<str> { [w.clone() for w in wanted if !xml.contains(w)] }
+
+fn count_of(xml: str, word: str) -> u64 { xml.split(word).len() - 1 }
+
+/// Whether the words come in this order.
+fn has_in_order(xml: str, words: Vec<str>) -> bool {
+    let at: u64 = 0
+    for word in words { at = (xml.find_from(word, at) catch { NotFound => return false }) + word.len() }
+    true
+}
+
+test "text has the formatting of its styles and its own" {
+    let doc = new_doc()
+    let heading = NewStyle { known: 1, base: 0, name: "Überschrift 1", para: joined([b2(0xa413, 240), b1(0x2406, 1)]), chars: joined([b1(0x0835, 1), b2(0x4a43, 32)]) }
+    let strong = NewStyle { is_para: false, name: "Loud,Shout", chars: b1(0x0836, 1) }
+    doc.styles = style_sheet([normal(), heading, strong])
+    // 0x81 turns bold off where the style has it on.
+    doc.add(BODY, NewPara { style: 1 }, [run("Head "), styled("light", b1(0x0835, 0x81))])
+    let changes = joined([b1(0x2461, 1), b2(0x845e, 720), b4(0x6412, 0x10168)])
+    doc.add(BODY, NewPara { changes }, [run("plain α🚢 "), styled("loud", b2(0x4a30, 2)), styled("blue", joined([b4(0x6870, 0x00ff0000), b2(0x4a4f, 2)]))])
+    let made = converted(doc.write()?)?
+    assert missing(made.body(), [
+        "<w:pStyle w:val=\"Heading1\"/>", "<w:b w:val=\"0\"/>", "<w:jc w:val=\"center\"/>", "w:line=\"360\" w:lineRule=\"auto\"", "plain α🚢 ",
+        "<w:rStyle w:val=\"Loud\"/>", "w:ascii=\"Verdana\"", "<w:color w:val=\"0000FF\"/>",
+    ]) == NO_NOTES
+    assert missing(made.text("word/styles.xml"), ["<w:name w:val=\"heading 1\"/>", "Garamond"]) == NO_NOTES
+}
+
+test "lists keep their numbers and what a use changes" {
+    let doc = new_doc()
+    doc.table(LISTS, list_table([(77, new_level(3, 2, "\0)")), (78, new_level(1, 23, "\u{f0b7}"))]))
+    // The third use starts the first list again at 9.
+    let uses = longs([3, 77, 0, 0, 0, 78, 0, 0, 0, 77, 0, 0, 1, -1, -1, -1, 9, 0x10])
+    doc.table(LIST_USES, uses)
+    for index in [1i64, 2, 1, 3] { doc.add(BODY, NewPara { changes: joined([b1(0x260a, 0), b2(0x460b, index)]) }, [run("item")]) }
+    let made = converted(doc.write()?)?
+    assert count_of(made.body(), "<w:numPr>") == 4
+    assert has_in_order(made.text("word/numbering.xml"), ["<w:start w:val=\"3\"/>", "<w:numFmt w:val=\"lowerRoman\"/>", "<w:lvlText w:val=\"%1)\"/>", "bullet", "<w:startOverride w:val=\"9\"/>"])
+}
+
+test "tables keep merged cells, borders and shading" {
+    let doc = new_doc()
+    let blue: Vec<u8> = [0, 0, 0, 0xff, 0x10, 0x20, 0xf0, 0, 0, 0]
+    let red: Vec<u8> = [0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0]
+    let shades = joined([blue, red])
+    doc.row(["A", "B", "C"], joined([cells([-108, 2000, 4000, 6000], [0x60, 0, 0]), sized(0xd612, shades), b1(0x3404, 1), b2(0x9407, -500)]))
+    // The first cell goes on, and the other two are one.
+    doc.row(["", "wide", ""], cells([-108, 2000, 4000, 6000], [0x20, 2, 1]))
+    doc.para(BODY, [run("after")])
+    let xml = converted(doc.write()?)?.body()
+    assert missing(xml, [
+        "<w:vMerge w:val=\"restart\"/>", "<w:gridSpan w:val=\"2\"/>", "w:fill=\"1020F0\"", "<w:tblHeader/>", "w:hRule=\"exact\"", "<w:tblInd w:w=\"-108\"",
+        "w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"FF0000\"",
+    ]) == NO_NOTES
+    assert count_of(xml, "<w:tr>") == 2 && count_of(xml, "<w:tc>") == 5
+}
+
+fn depth(level: u32) -> Vec<u8> { joined([b1(0x2416, 1), b4(0x6649, level)]) }
+
+test "a table in a table stays inside its cell" {
+    let doc = new_doc()
+    let inner = joined([depth(2), b1(0x244b, 1)])
+    doc.add(BODY, NewPara { changes: depth(1) }, [run("outer")])
+    doc.add(BODY, NewPara { changes: inner.clone() }, [run("inner")])
+    doc.add(BODY, NewPara { changes: joined([inner, b1(0x244c, 1), cells([0, 1000], [0])]) }, [run("")])
+    doc.add(BODY, NewPara { changes: depth(1), end: 7 }, [run("below")])
+    doc.add(BODY, NewPara { changes: joined([depth(1), b1(0x2417, 1), cells([0, 5000], [0])]), end: 7 }, [run("")])
+    doc.para(BODY, [run("after")])
+    assert has_in_order(converted(doc.write()?)?.body(), ["<w:tbl>", "outer", "<w:tbl>", "inner", "</w:tbl>", "below", "</w:tbl>", "after"])
+}
+
+test "sections have their page, columns and headers" {
+    let doc = new_doc()
+    doc.add(BODY, NewPara { end: 0x0c }, [run("one")])
+    doc.sections = [NewFormat { end: doc.at(BODY), changes: joined([b2(0xb01f, 11906), b2(0xb020, 16838), b2(0xb021, 1000), b1(0x300a, 1)]) }]
+    doc.para(BODY, [run("two\u{e}three")])
+    doc.last_section = joined([b2(0x500b, 1), b2(0x900c, 500), b1(0x3009, 0)])
+    // Six lines for notes, then for each section: even, odd, even, odd, first, first.
+    let ends: Vec<u64> = [0 for _ in 0..8]
+    doc.para(IN_HEADERS, [run("Top")])
+    doc.para(IN_HEADERS, [run("")])
+    for _ in 0..2 { ends.push(doc.at(IN_HEADERS)) }
+    doc.para(IN_HEADERS, [run("Page \u{13} PAGE \u{14}1\u{15}")])
+    doc.para(IN_HEADERS, [run("")])
+    for _ in 0..10 { ends.push(doc.at(IN_HEADERS)) }
+    doc.table(HEADERS, new_stretches(ends, []))
+    doc.settings[0] = 1
+    let made = converted(doc.write()?)?
+    let xml = made.body()
+    assert missing(xml, ["<w:pgSz w:w=\"11906\" w:h=\"16838\"/>", "w:left=\"1000\"", "w:num=\"2\"", "<w:type w:val=\"continuous\"/>", "<w:br w:type=\"column\"/>", "<w:titlePg/>"]) == NO_NOTES
+    assert count_of(xml, "Reference ") == 2
+    assert made.text("word/header1.xml").contains("Top")
+    assert made.text("word/footer2.xml").contains(" PAGE ")
+    assert made.text("word/settings.xml").contains("<w:evenAndOddHeaders/>")
+}
+
+/// 31 January 2003, 14:05.
+const DATE: u32 = 0x067 << 20 | 1 << 16 | 31 << 11 | 14 << 6 | 5
+
+/// A text with a footnote, an endnote and a comment, a bookmark and changes of two people.
+fn with_everything() -> NewDoc {
+    let doc = new_doc()
+    let added = joined([b1(0x0801, 1), b2(0x4804, 1), b4(0x6805, DATE)])
+    doc.para(BODY, [
+        styled("Text\u{2}", SPECIAL), styled(" more\u{2}", SPECIAL), styled("\u{5}", SPECIAL), styled("new", added),
+        styled("old", joined([b1(0x0800, 1), b2(0x4863, 1)])), run(" end"),
+    ])
+    let end = doc.at(BODY)
+    doc.para(IN_FOOTNOTES, [styled("\u{2} Foot", SPECIAL)])
+    doc.table(FOOTNOTE_MARKS, new_stretches([4, end], [[1, 0]]))
+    doc.table(FOOTNOTE_TEXT, new_stretches([0, doc.at(IN_FOOTNOTES), doc.at(IN_FOOTNOTES)], []))
+    doc.para(IN_ENDNOTES, [styled("\u{2} Last", SPECIAL)])
+    doc.table(ENDNOTE_MARKS, new_stretches([10, end], [[1, 0]]))
+    doc.table(ENDNOTE_TEXT, new_stretches([0, doc.at(IN_ENDNOTES), doc.at(IN_ENDNOTES)], []))
+    doc.para(IN_COMMENTS, [styled("\u{5}Why?", SPECIAL)])
+    let head = joined([wide("AB"), zeros(14), shorts([1, 0, 0]), longs([42])])
+    doc.table(COMMENT_MARKS, new_stretches([11, end], [head]))
+    doc.table(COMMENT_TEXT, new_stretches([0, doc.at(IN_COMMENTS), doc.at(IN_COMMENTS)], []))
+    doc.table(COMMENT_AUTHORS, joined([wide("Someone"), wide("Ann")]))
+    doc.table(COMMENT_RANGE_NAMES, named([("", joined([[0, 1], longs([42, 0])]))]))
+    doc.table(COMMENT_RANGE_STARTS, new_stretches([0, end], [zeros(4)]))
+    doc.table(COMMENT_RANGE_ENDS, new_stretches([4, end], []))
+    doc.table(COMMENT_DATES, joined([longs([DATE.to_i64()]), zeros(14)]))
+    doc.table(CHANGE_AUTHORS, named([("Unknown", []), ("Bo", [])]))
+    doc.table(BOOKMARK_NAMES, named([("spot", [])]))
+    doc.table(BOOKMARK_STARTS, new_stretches([2, end], [zeros(4)]))
+    doc.table(BOOKMARK_ENDS, new_stretches([8, end], []))
+    doc
+}
+
+test "notes, comments, bookmarks and changes come along" {
+    let made = converted(with_everything().write()?)?
+    assert missing(made.body(), [
+        "<w:footnoteReference w:id=\"1\"/>", "<w:endnoteReference w:id=\"1\"/>", "<w:commentRangeStart w:id=\"0\"/>", "<w:commentReference w:id=\"0\"/>",
+        "w:name=\"spot\"/>", "w:author=\"Bo\" w:date=\"2003-01-31T14:05:00Z\"", "<w:delText xml:space=\"preserve\">old",
+    ]) == NO_NOTES
+    assert made.text("word/footnotes.xml").contains(" Foot")
+    assert made.text("word/endnotes.xml").contains(" Last")
+    assert missing(made.text("word/comments.xml"), ["Why?", "w:author=\"Ann\" w:initials=\"AB\" w:date=\"2003-01-31T14:05:00Z\""]) == NO_NOTES
+}
+
+test "fields keep their code and form boxes show their state" {
+    let doc = new_doc()
+    // The settings of a check box that is on.
+    let form = joined([zeros(68), longs([-1]), shorts([5, 0, 0]), wide("box"), [0, 0], shorts([0])])
+    form[4] = 68
+    form[0] = form.len().to_u8()
+    doc.data = form
+    let special = SPECIAL.to_vec()
+    doc.para(BODY, [
+        styled("See \u{13} HYPERLINK \"https://example.com/a\" \u{14}here\u{15}. ", special), styled("\u{13} FORMCHECKBOX ", special),
+        styled("\u{1}", joined([b4(0x6a03, 0), b1(0x0806, 1), special.clone()])), styled("\u{14}\u{15} agreed", special),
+    ])
+    let bytes = doc.write()?
+    let xml = converted(bytes)?.body()
+    assert !xml.contains("FORMCHECKBOX")
+    assert missing(xml, ["☒", " HYPERLINK \"https://example.com/a\" "]) == NO_NOTES
+    assert plain_text(bytes)? == "See here.  agreed\n"
+}
+
+test "a fast saved file reads in the order of its pieces" {
+    let doc = new_doc()
+    doc.para(BODY, [run("second first ")])
+    // The text is stored as "second first " and the pieces turn it around. The first has changes of its own, and the second is bold.
+    let order = [new_piece(7, 1), new_piece(0, 85 << 1 | 1 << 8), new_piece(13, 0)].to_vec()
+    doc.table(PIECES, piece_list([joined([b1(0x0836, 1), b2(0x4a43, 40)])], [0, 6, 13, 15], order))
+    let bytes = doc.write()?
+    let xml = converted(bytes)?.body()
+    assert has_in_order(xml, ["<w:sz w:val=\"40\"/>", "first ", "<w:b/>", "second "])
+    assert plain_text(bytes)?.starts_with("first second ")
+}
+
+/// Text that is said to be from left to right, in the last of these styles, and from right to left in the first.
+fn of_two_directions(styles: Vec<NewStyle>) -> str fails { office_files.Error } {
+    let doc = new_doc()
+    doc.styles = style_sheet(styles)
+    doc.add(BODY, NewPara { style: styles.len().to_i64() - 1, changes: b1(0x2441, 0) }, [run("Left")])
+    doc.add(BODY, NewPara { changes: b1(0x2441, 1) }, [run("Right")])
+    converted(doc.write()?)?.body()
+}
+
+test "left to right is said only over a style from right to left" {
+    let plain = of_two_directions([normal()])?
+    assert !plain.contains("<w:bidi w:val=\"0\"/>") && plain.contains("<w:bidi/>")
+    assert of_two_directions([normal(), NewStyle { base: 0, name: "Hebrew", para: b1(0x2441, 1) }])?.contains("<w:bidi w:val=\"0\"/>")
+}
+
+test "a file from another program opens" {
+    provide { std.sys.Host } {
+        // macOS made it. Its container has a mistake that stricter readers refuse.
+        let xml = build(fixture("made-by-textutil.doc"))?.body()
+        assert missing(xml, ["Кириллица", "<w:vMerge w:val=\"restart\"/>", "w:ascii=\"Georgia\"", "Merged across"]) == NO_NOTES
+        // It says of every paragraph that it is not right to left. Repeating that would make other programs of Apple show it so.
+        assert !xml.contains("<w:bidi")
+    }
+}
+
+fn problem_of(bytes: [u8]) -> str {
+    let made = build(bytes) catch { office_files.Error { message } => return message }
+    std.text.join(made.notes, " ")
+}
+
+test "files that cannot be read say why" {
+    let locked = new_doc()
+    locked.flags = 0x0100
+    assert problem_of(locked.write()?).contains("password")
+    let ancient = new_doc()
+    ancient.version = 0x0021
+    assert problem_of(ancient.write()?).contains("before 6")
+    let other = office_files.CompoundFile.new(.Small)
+    other.put("Workbook", b"x")?
+    assert problem_of(other.write()?) == "This is not a Word document."
+}
+
+test "only compound files can be older documents" {
+    assert !is_doc(b"plain") && !is_doc(b"PK\x03\x04") && !is_doc(b"{\\rtf1}") && !is_doc([])
+    let doc = new_doc()
+    doc.para(BODY, [run("x")])
+    let bytes = doc.write()?
+    assert is_doc(bytes) && !is_doc(build(bytes)?.bytes)
+}
+
+test "a picture in the text keeps its size and cut" {
+    let doc = new_doc()
+    // 2 by 1 inches at half height, with a quarter cut from the left.
+    let shape = new_shape(75, 9, [options([(0x4104, 1), (0x0102, 0x4000)])])
+    doc.data = joined([zeros(10), inline_picture([2880, 1440, 1000, 500], [shape, stored_png()])])
+    doc.para(BODY, [run("Here "), styled("\u{1}", joined([b4(0x6a03, 10), SPECIAL.to_vec()]))])
+    let made = converted(doc.write()?)?
+    assert missing(made.body(), ["<wp:extent cx=\"1828800\" cy=\"457200\"/>", "<a:srcRect l=\"25000\""]) == NO_NOTES
+    assert made.read("word/media/image0.png") == small_png()
+}
+
+test "shapes keep their place and text boxes their text" {
+    let doc = new_doc()
+    doc.para(IN_BOXES, [run("Inside "), styled("the box", b1(0x0835, 1))])
+    let end = doc.at(IN_BOXES)
+    doc.para(IN_BOXES, [run("")])
+    let about = zeros(22)
+    put_long(mut about, 14, 1025)
+    doc.table(TEXT_BOXES, new_stretches([0, end, end + 1], [about, zeros(22)]))
+    // The first picture is in the main stream.
+    doc.pictures = stored_png()
+    let entry: Vec<u8> = [6 for _ in 0..36]
+    put_long(mut entry, 28, PICTURES_AT)
+    entry[33] = 0
+    let look = options([(0x0080, 0x10000), (0x0181, 0xff00), (0x01c0, 0xff), (0x01cb, 19050)])
+    let shapes = [new_shape(202, 1025, [look]), new_shape(75, 1026, [options([(0x4104, 1), (0x0391, 1), (0x0392, 1)])])].to_vec()
+    doc.table(DRAWINGS, new_drawings([written(NewRecord { version: 2, instance: 6, kind: 0xf007 }, entry)], shapes))
+    doc.para(BODY, [styled("A\u{8}B\u{8}", SPECIAL)])
+    doc.table(SHAPES, new_stretches([1, 3, 4], [spot(1025, [1440, 720, 4320, 2160], 2 << 1 | 2 << 3 | 2 << 5), spot(1026, [0, 0, 1440, 1440], 1 << 1 | 1 << 3 | 3 << 5 | 1 << 14)]))
+    let xml = converted(doc.write()?)?.body()
+    assert missing(xml, [
+        "<w:txbxContent>", "Inside ", "00FF00", "<a:ln w=\"19050\">", "<wp:positionH relativeFrom=\"column\"><wp:posOffset>914400</wp:posOffset>",
+        "<wp:wrapSquare", "behindDoc=\"1\"", "<wp:positionV relativeFrom=\"page\"><wp:align>top</wp:align>", "r:embed=\"rIdM0\"",
+    ]) == NO_NOTES
+    assert count_of(xml, "the box") == 1
+}
+
+test "text of a box that is in no shape is not lost" {
+    let doc = new_doc()
+    doc.para(BODY, [run("Body")])
+    doc.para(IN_BOXES, [run("Adrift")])
+    doc.table(TEXT_BOXES, new_stretches([0, doc.at(IN_BOXES)], [zeros(22)]))
+    assert converted(doc.write()?)?.body().contains("Adrift")
+}
+
+/// A stored metafile of Windows, packed.
+fn stored_metafile(size: i64, packed: [u8]) -> Vec<u8> {
+    let head = joined([[7 for _ in 0..16], longs([size, 0, 0, 1000, 500, 914400, 457200, packed.len.to_i64()]), [0, 0xfe]])
+    written(NewRecord { instance: 0x216, kind: 0xf01b }, joined([head, packed.to_vec()]))
+}
+
+/// Shapes with the stored pictures, one each.
+fn with_pictures(pictures: Vec<Vec<u8>>) -> NewDoc {
+    let doc = new_doc()
+    let shapes: Vec<Vec<u8>> = []
+    let spots: Vec<Vec<u8>> = []
+    let text = ""
+    for i in 0..pictures.len().to_i64() {
+        shapes.push(new_shape(75, 1025 + i, [options([(0x4104, i + 1)])]))
+        spots.push(spot(1025 + i, [0, 0, 1000, 1000], 0))
+        text.push("\u{8}")
+    }
+    doc.table(SHAPES, new_stretches([i for i in 0..=pictures.len()], spots))
+    doc.table(DRAWINGS, new_drawings(pictures, shapes))
+    doc.para(BODY, [styled(text, SPECIAL)])
+    doc
+}
+
+test "metafiles and bitmaps become files of their own" {
+    let metafile = shorts([1, 9, 0x300, 12, 0, 0, 3, 0, 0, 3, 0, 0])
+    // Two pixels of 24 bits.
+    let bitmap = joined([longs([40, 2, 1, 1 | 24 << 16, 0, 8, 0, 0, 0, 0]), [255, 0, 0, 0, 255, 0, 0, 0]])
+    let stored = written(NewRecord { instance: 0x7a8, kind: 0xf01f }, joined([[7 for _ in 0..16], [255], bitmap]))
+    let made = converted(with_pictures([stored_metafile(metafile.len().to_i64(), std.compress.deflate.deflate_zlib(metafile)), stored]).write()?)?
+    assert made.read("word/media/image0.wmf").view_of()[0..4] == [0xd7u8, 0xcd, 0xc6, 0x9a]
+    assert made.read("word/media/image1.bmp").view_of()[0..2] == b"BM"
+}
+
+test "files of Word 6 keep their formatting and code page" {
+    // Bullets that are kept in the paragraph.
+    let bullet = joined([[13, 11, 12, 52], zeros(52)])
+    bullet[5] = 1
+    bullet[24] = '*'
+    let table = joined([[2], shorts([-108, 3000, 6000]), zeros(20)])
+    let row = joined([[24, 1, 25, 1, 190], shorts([table.len().to_i64() + 1]), table])
+    let made = converted(word_6([
+        EarlyPara { text: b"Caf\xe9 bold\r".to_vec(), para: [5, 1], chars: [85, 1, 99, 48, 0] },
+        EarlyPara { text: b"\xcf\xf0\xe8\xe2\xe5\xf2\r".to_vec(), chars: [93, 1, 0] },
+        EarlyPara { text: b"dot\r".to_vec(), para: bullet },
+        EarlyPara { text: b"left\x07".to_vec(), para: [24, 1] },
+        EarlyPara { text: b"right\x07".to_vec(), para: [24, 1] },
+        EarlyPara { text: b"\x07".to_vec(), para: row },
+        EarlyPara { text: b"end\r".to_vec() },
+    ])?)?
+    let xml = made.body()
+    assert missing(xml, ["Café bold", "<w:jc w:val=\"center\"/>", "<w:sz w:val=\"48\"/>", "Привет", "<w:numPr>"]) == NO_NOTES
+    assert count_of(xml, "<w:tc>") == 2
+    assert made.text("word/numbering.xml").contains("<w:lvlText w:val=\"*\"/>")
+}

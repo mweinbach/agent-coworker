@@ -33,7 +33,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_edit` (with `session` and `text_file`), `sheet_layout` (with `looks` and `html`), `sheet_xls`, `sheet_ods` | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
-| `doc_edit`, `doc_layout`, `doc_older`, `doc_odt` | The folders `edit`, `layout`, `doc`, `odt` in `docs/`. `create` and `markdown` are in `doc_edit` | 3 |
+| `doc_older` | The folder `doc` in `docs/` | Done |
+| `doc_edit`, `doc_layout`, `doc_odt` | The folders `edit`, `layout`, `odt` in `docs/`. `create` and `markdown` are in `doc_edit` | 3 |
 | `doc_session` (after `doc_edit` and `doc_layout`) | The folder `session` in `docs/`: a document that is open in the app, with its caret, selection and undo | 4 |
 | `slide_motion`, `slide_older` | `slides/motion`, `slides/ppt` | Done |
 | `slide_layout` | `slides/`: `draw`, `chart`, `paint`, `text`, `table`, `words` and `check` | Done |

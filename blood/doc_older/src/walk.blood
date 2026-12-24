@@ -1,0 +1,655 @@
+/// Goes through the text of the file, and writes it as the stories of the new document.
+namespace doc_older
+
+/// Looks that are kept to be used again.
+priv const MAX_LOOKS: u64 = 20000
+/// XML of all parts together.
+priv const MAX_XML: u64 = 268435456
+/// Lists that older files keep in their paragraphs.
+priv const MAX_OLD_LISTS: u64 = 2000
+/// Bytes of formatting that are gone through. Many places can share the same ones.
+priv const MAX_CHANGES: u64 = 268435456
+/// Cells that the changes of all rows go through. A few bytes can change every cell of a row.
+priv const MAX_TOUCHED: u64 = 200000000
+/// Fields in fields. Deeper ones are only counted.
+priv const MAX_FIELDS: u64 = 1000
+
+/// What the file says, which stays as it is while its text is written.
+struct Book { file: File, text: Text, styles: Styles, drawings: Drawings }
+
+/// Something at a place in the text that isn't a character. At the same place they come in this order.
+@derive(Copy, Eq, Ord)
+enum MarkKind { EndBookmark, EndComment, BeginBookmark, BeginComment, Comment, Endnote, Footnote }
+
+/// `id` is the number of the bookmark, comment or note.
+@derive(Copy, Eq, Ord)
+struct Mark { at: u64, kind: MarkKind, id: u64 = 0, is_custom: bool = false }
+
+/// The next mark, given as a failure so that the search for it can stop there.
+@derive(Copy)
+struct NextMark { mark: Mark }
+
+/// The place of a shape on the page, in twips.
+@derive(Copy)
+struct Spot { shape: u64, area: Area, flags: u64 }
+
+@derive(Copy, Eq)
+enum FieldKind {
+    Kept
+    /// Only its result is shown.
+    Plain
+    /// The code of such a field.
+    PlainCode
+}
+
+/// A field that is open. `value` is what to show for one that has no result.
+struct Field { kind: FieldKind, value: Option<str> = .None }
+
+/// The fields that are open in a story.
+struct Fields { list: Vec<Field> = [], deeper: u64 = 0 }
+
+fn Fields.is_in_code(f: Fields) -> bool { if f.list.is_empty() { false } else { f.list[f.list.len() - 1].kind == .PlainCode } }
+
+/// How some characters look in the new document.
+struct KnownLook { out: doc_files.wml.Look, traits: Traits, page: u16 }
+
+/// The numbering of the last paragraph that had its own, and its list.
+struct OldList { numbering: Vec<u8>, kind: u64, number: u64 }
+
+struct Walker {
+    lists: Lists
+    painter: Painter = Painter {}
+    authors: Vec<str>
+    looks: Vec<KnownLook> = []
+    /// Places in `looks`, by where the look is said and the style of the paragraph.
+    looks_by_place: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new()
+    /// Those that aren't written yet.
+    marks: std.BTreeMap<Mark, ()> = std.BTreeMap.new()
+    spots: std.BTreeMap<u64, Spot> = std.BTreeMap.new()
+    bookmarks: Vec<str> = []
+    /// Text boxes of the body, and those of headers.
+    boxes: Vec<BoxTexts> = []
+    /// Pictures in the line of text, by their place in the file.
+    inline_by_place: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    inline: Vec<Option<doc_files.wml.Drawing>> = []
+    old_list: Option<OldList> = .None
+    next_id: u64 = 1000
+    written: u64 = 0
+    changes_read: u64 = 0
+    touched: u64 = 0
+    has_objects: bool = false
+}
+
+/// Where each piece of a story is, such as each footnote.
+fn story_ranges(data: [u8], list: Stretches, whole: Range) -> Vec<Range> {
+    let from = whole.start
+    let out: Vec<Range> = []
+    for i in 0..list.count {
+        // Stories follow each other, so a list that goes back is damaged.
+        let range = list.range(data, i)
+        let to = std.num.clamp(whole.start + range.end, from, whole.end)
+        out.push(Range { start: std.num.clamp(whole.start + range.start, from, to), end: to })
+        from = to
+    }
+    out
+}
+
+fn new_walker(b: Book, move lists: Lists) -> Walker {
+    let w = Walker { lists, authors: change_authors(b.file), boxes: [BoxTexts {}, BoxTexts {}] }
+    w.find_spots(b.file, SHAPES, .Body)
+    w.find_spots(b.file, HEADER_SHAPES, .Headers)
+    for mark in read_bookmarks(b.file) {
+        let id = w.bookmarks.len()
+        w.bookmarks.push(mark.name.clone())
+        w.marks.insert(Mark { at: mark.start, kind: .BeginBookmark, id }, ())
+        w.marks.insert(Mark { at: mark.end, kind: .EndBookmark, id }, ())
+    }
+    w
+}
+
+fn Walker.find_spots(mut w: Walker, file: File, table: u64, of: Part) {
+    if file.is_old { return }
+    let data = file.table(table)
+    let list = stretches(data, 26)
+    let start = file.range(of).start
+    for i in 0..list.count {
+        let one = list.about(data, i)
+        let .Some(at) = list.position(data, i) else { continue }
+        let .Some(area) = read_area(one, 4) else { continue }
+        w.spots.insert(start + at, Spot { shape: u32_at(one, 0) ?? 0, area, flags: u16_at(one, 20) ?? 0 })
+    }
+}
+
+/// Text boxes come first, as the shapes that hold them are written with their text.
+fn Walker.write_boxes(mut w: Walker, b: Book) fails { doc_files.Error } {
+    for i in 0..2 {
+        let part: Part = if i == 0 { .TextBoxes } else { .HeaderTextBoxes }
+        let data = b.file.table(if i == 0 { TEXT_BOXES } else { HEADER_TEXT_BOXES })
+        let list = stretches(data, 22)
+        let ranges = story_ranges(data, list, b.file.range(part))
+        let texts = BoxTexts {}
+        for k in 0..ranges.len() {
+            let is_used = is_box_used(data, list, k)
+            let shape = u32_at(list.about(data, k), 14) ?? 0
+            if is_used && shape != 0 && !texts.by_shape.contains(shape) { texts.by_shape.insert(shape, k) }
+            texts.list.push(if is_used { w.write_story(b, part, ranges[k])? } else { doc_files.wml.Finished {} })
+            texts.is_taken.push(false)
+        }
+        w.boxes[i] = texts
+    }
+}
+
+/// The last one, and those that are kept for later, are in no shape.
+fn is_box_used(data: [u8], list: Stretches, index: u64) -> bool {
+    u16_at(list.about(data, index), 8) == .Some(0) && index + 1 < std.num.max(list.count, 2)
+}
+
+fn Walker.write_notes(mut w: Walker, b: Book, kind: doc_files.wml.NoteKind) -> Vec<doc_files.wml.Finished> fails { doc_files.Error } {
+    let is_foot = kind == .Footnote
+    let part: Part = if is_foot { .Footnotes } else { .Endnotes }
+    let marks = b.file.table(if is_foot { FOOTNOTE_MARKS } else { ENDNOTE_MARKS })
+    let texts = b.file.table(if is_foot { FOOTNOTE_TEXT } else { ENDNOTE_TEXT })
+    let list = stretches(marks, 2)
+    let ranges = story_ranges(texts, stretches(texts, 0), b.file.range(part))
+    let out: Vec<doc_files.wml.Finished> = []
+    // A mark can be right behind the body, which is where the first note begins. So each is only known from its own note on.
+    for i in 0..std.num.min(ranges.len(), list.count) {
+        let is_custom = u16_at(list.about(marks, i), 0) == .Some(0)
+        w.marks.insert(Mark { at: list.position(marks, i) ?? 0, kind: if is_foot { .Footnote } else { .Endnote }, id: i + 1, is_custom }, ())
+        out.push(w.write_story(b, part, ranges[i])?)
+    }
+    out
+}
+
+fn Walker.write_comments(mut w: Walker, b: Book) -> Vec<doc_files.wml.Comment> fails { doc_files.Error } {
+    let heads = read_comments(b.file)
+    let texts = b.file.table(COMMENT_TEXT)
+    let ranges = story_ranges(texts, stretches(texts, 0), b.file.range(.Comments))
+    let out: Vec<doc_files.wml.Comment> = []
+    for id in 0..std.num.min(heads.len(), ranges.len()) {
+        if heads[id].about is .Some(about) {
+            w.marks.insert(Mark { at: about.start, kind: .BeginComment, id }, ())
+            w.marks.insert(Mark { at: about.end, kind: .EndComment, id }, ())
+        }
+        w.marks.insert(Mark { at: heads[id].mark, kind: .Comment, id }, ())
+        let by = doc_files.wml.Stamp { author: heads[id].author.clone(), date: heads[id].date.clone() }
+        out.push(doc_files.wml.Comment { by, initials: heads[id].initials.clone(), text: w.write_story(b, .Comments, ranges[id])? })
+    }
+    out
+}
+
+/// Headers and footers. Each section learns which of them it has.
+fn Walker.write_bands(mut w: Walker, b: Book, mut sections: Vec<SectionSetup>, separators: u64) -> Vec<doc_files.wml.Band> fails { doc_files.Error } {
+    let data = b.file.table(HEADERS)
+    let ranges = story_ranges(data, stretches(data, 0), b.file.range(.Headers))
+    // The lines above notes come first.
+    let next: u64 = 6
+    if b.file.is_old {
+        next = 0
+        for i in 0..6 { next += separators >> i & 1 }
+    }
+    let out: Vec<doc_files.wml.Band> = []
+    for i in 0..sections.len() {
+        for k in 0..6 {
+            if b.file.is_old && sections[i].bands >> k & 1 == 0 { continue }
+            if next >= ranges.len() { return out }
+            let range = ranges[next]
+            next += 1
+            // An empty one is the same as in the section before.
+            if range.is_empty() { continue }
+            let kind: doc_files.wml.BandKind = if k == 0 || k == 1 || k == 4 { .Header } else { .Footer }
+            let pages = if k >= 4 { "first" } else if k % 2 == 0 { "even" } else { "default" }
+            sections[i].page.bands.push(doc_files.wml.BandUse { kind, pages, band: out.len() })
+            // The last paragraph mark only keeps the stories apart.
+            let inner = Range { start: range.start, end: std.num.max(range.end - 1, range.start + 1) }
+            out.push(doc_files.wml.Band { kind, text: w.write_story(b, .Headers, inner)? })
+        }
+    }
+    out
+}
+
+/// The body comes last, when all that it refers to is known.
+fn Walker.write_body(mut w: Walker, b: Book, sections: Vec<SectionSetup>) -> doc_files.wml.Finished fails { doc_files.Error } {
+    let story = doc_files.wml.Story.new(w.next_id)
+    w.write_paragraphs(b, mut story, .Body, b.file.range(.Body), sections)?
+    // The text of boxes that no shape on the pages holds is better at the end than lost.
+    let data = b.file.table(TEXT_BOXES)
+    let list = stretches(data, 22)
+    let ranges = story_ranges(data, list, b.file.range(.TextBoxes))
+    for i in 0..ranges.len() {
+        if w.boxes[0].is_taken[i] || !is_box_used(data, list, i) || !has_letters(b.text.between(ranges[i])) { continue }
+        w.write_paragraphs(b, mut story, .TextBoxes, ranges[i], [])?
+    }
+    w.finish(story)
+}
+
+fn has_letters(units: [u16]) -> bool {
+    for unit in units { if unit > 32 { return true } }
+    false
+}
+
+fn Walker.finish(mut w: Walker, move story: doc_files.wml.Story) -> doc_files.wml.Finished {
+    let out = story.finish()
+    w.next_id = out.next_id
+    w.written += out.xml.len()
+    out
+}
+
+fn Walker.write_story(mut w: Walker, b: Book, part: Part, range: Range) -> doc_files.wml.Finished fails { doc_files.Error } {
+    let story = doc_files.wml.Story.new(w.next_id)
+    w.write_paragraphs(b, mut story, part, range, [])?
+    w.finish(story)
+}
+
+fn Walker.is_full(w: Walker, story: doc_files.wml.Story) -> bool {
+    let size = story.size()
+    size > doc_files.MAX_BODY || w.written + size > MAX_XML || w.changes_read > MAX_CHANGES || w.touched > MAX_TOUCHED
+}
+
+/// Whether a paragraph ends with the character at `at`.
+fn is_para_end(b: Book, at: u64, unit: u16, section_end: u64) -> bool {
+    if unit == 0x0d || unit == 0x07 { return true }
+    unit == 0x0c && (section_end == at + 1 || b.text.para_ends_at(at))
+}
+
+fn Walker.write_paragraphs(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, range: Range, sections: Vec<SectionSetup>) fails { doc_files.Error } {
+    let end = std.num.min(range.end, b.text.len())
+    let at = range.start
+    let fields = Fields {}
+    let section: u64 = 0
+    w.old_list = .None
+    while at < end {
+        if w.is_full(story) { fail error(doc_files.TOO_LONG) }
+        while section < sections.len() { if sections[section].end <= at { section += 1 } else { break } }
+        let section_end = if section < sections.len() { sections[section].end } else { 0 }
+        let mark = at
+        while mark < end { if is_para_end(b, mark, b.text.units[mark], section_end) { break } else { mark += 1 } }
+        let (look, changes) = w.para_at(b, std.num.min(mark, end - 1))
+        w.write_inline(b, mut story, part, Range { start: at, end: mark }, look.style, mut fields)
+        // Marks after the last character belong to the last paragraph.
+        w.write_marks(b, mut story, part, if mark + 1 >= end { mark + 1 } else { mark }, look.style)
+        if mark == end {
+            w.end_para(b, mut story, look, mark - 1, .None)
+            return
+        }
+        // The page setup of the last section isn't in a paragraph.
+        let page: Option<str> = .None
+        if section_end == mark + 1 {
+            section += 1
+            if section < sections.len() { page = .Some(sections[section - 1].page.xml()) }
+        }
+        w.end_block(b, mut story, mark, move look, changes, page)
+        at = mark + 1
+    }
+}
+
+/// The formatting of the paragraph that ends at the mark, and all changes that it is made of.
+fn Walker.para_at(mut w: Walker, b: Book, mark: u64) -> (ParaLook, Vec<Vec<u8>>) {
+    let said = b.text.para_at(mark)
+    let own = said_bytes(b.file, said)
+    let look = ParaLook { style: u16_at(own, 0) ?? 0 }
+    let all: Vec<Vec<u8>> = []
+    all.push(if b.file.is_old { translated(rest(own, 2)) } else { rest(own, 2).to_vec() })
+    let of_piece = piece_changes(b, said.piece)
+    if !of_piece.is_empty() { all.push(of_piece) }
+    for changes in all { apply_para(mut look, changes) }
+    let more = std.mem.take(mut look.more)
+    for i in 0..std.num.min(more.len(), 4) {
+        let changes = part(b.file.data, more[i] + 2, u16_at(b.file.data, more[i]) ?? 0)
+        apply_para(mut look, changes)
+        all.push(changes.to_vec())
+    }
+    for changes in all { w.changes_read += changes.len() }
+    settle_frame(mut look.para)
+    look.para.style = b.styles.para_id(look.style)
+    (look, all)
+}
+
+fn said_bytes(file: File, said: Said) -> [u8] { if said.end > file.main.len() { file.main[0..0] } else { file.main[said.start..said.end] } }
+
+/// The changes that fast saving has put on a piece.
+fn piece_changes(b: Book, look: PieceLook) -> Vec<u8> {
+    match look {
+        .Nothing => []
+        .One(index, value) => {
+            if b.file.is_old { return translated([index, value]) }
+            let .Some(code) = short_code(index.to_u64()) else { return [] }
+            let out: Vec<u8> = []
+            push_word(mut out, code)
+            out.push(value)
+            out
+        }
+        .Shared(index) => {
+            let changes = b.text.shared_look(b.file, index.to_u64())
+            if b.file.is_old { translated(changes) } else { changes.to_vec() }
+        }
+    }
+}
+
+fn Walker.end_para(mut w: Walker, b: Book, mut story: doc_files.wml.Story, look: ParaLook, mark: u64, page: Option<str>) {
+    let place = w.list_of(b, look)
+    let (known, _) = w.look_at(b, mark, look.style)
+    if place.is_none() {
+        story.end_para(look.depth, look.para, w.looks[known].out, page)
+        return
+    }
+    let para = look.para.clone()
+    para.list = place
+    story.end_para(look.depth, para, w.looks[known].out, page)
+}
+
+/// Ends a paragraph, and the cell or row that ends with it.
+fn Walker.end_block(mut w: Walker, b: Book, mut story: doc_files.wml.Story, mark: u64, move look: ParaLook, changes: Vec<Vec<u8>>, page: Option<str>) {
+    let is_cell = b.text.units[mark] == 0x07 || look.ends_inner_cell
+    if is_cell || look.ends_row { look.depth = std.num.max(look.depth, 1) }
+    if look.ends_row {
+        let row = read_row(changes, mut w.touched)
+        let (known, _) = w.look_at(b, mark, look.style)
+        row.change = w.change_of(w.looks[known].traits)
+        story.end_row(look.depth, row)
+        return
+    }
+    w.end_para(b, mut story, look, mark, page)
+    if is_cell { story.end_cell(look.depth) }
+}
+
+/// The list that numbers a paragraph.
+fn Walker.list_of(mut w: Walker, b: Book, look: ParaLook) -> Option<doc_files.wml.ListPlace> {
+    let of_style = b.styles.list(look.style)
+    if look.list.is_some() || look.level.is_some() {
+        let list = look.list ?? of_style.list ?? std.u64.MAX
+        if list == std.u64.MAX { return .None }
+        return .Some(w.lists.number(list, look.level ?? of_style.level ?? 0))
+    }
+    let kind = look.numbering_kind
+    if kind == 0 || look.numbering.is_none() {
+        w.old_list = .None
+        return .None
+    }
+    let numbering = look.numbering ?? []
+    let level = if kind >= 1 && kind <= 9 { kind - 1 } else { 0 }
+    if w.old_list is .Some(known) {
+        if known.kind == kind && known.numbering == numbering { return .Some(doc_files.wml.ListPlace { list: known.number, level }) }
+    }
+    if w.lists.uses.len() >= MAX_OLD_LISTS { return .None }
+    let page = code_pages.page_of_language(b.file.language)
+    let list = doc_files.wml.List {}
+    for _ in 0..=level { list.levels.push(old_numbering(numbering, kind, b.styles.fonts, page)) }
+    w.lists.uses.push(doc_files.wml.ListUse { list: w.lists.lists.len() })
+    w.lists.lists.push(list)
+    let number = w.lists.uses.len()
+    w.old_list = .Some(OldList { numbering: numbering.clone(), kind, number })
+    .Some(doc_files.wml.ListPlace { list: number, level })
+}
+
+fn Walker.stamp(w: Walker, by: Option<ChangedBy>) -> Option<doc_files.wml.Stamp> {
+    let who = by?
+    let author = if who.author < w.authors.len() { w.authors[who.author].clone() } else { "" }
+    .Some(doc_files.wml.Stamp { author, date: doc_files.wml.date(who.time) })
+}
+
+fn Walker.change_of(w: Walker, t: Traits) -> doc_files.wml.Change { doc_files.wml.Change { inserted: w.stamp(t.inserted), deleted: w.stamp(t.deleted) } }
+
+/// A number for each way in which a piece can have formatting.
+fn PieceLook.number(p: PieceLook) -> u64 {
+    match p {
+        .Nothing => 0
+        .One(index, value) => 0x10000 | index.to_u64() << 8 | value.to_u64()
+        .Shared(index) => 0x20000 | index.to_u64()
+    }
+}
+
+/// The look of a character as a place in [[Walker.looks]], and where the next one with another look may start. Another call can
+/// make the place invalid.
+fn Walker.look_at(mut w: Walker, b: Book, at: u64, style: u64) -> (u64, u64) {
+    let (said, end) = b.text.chars_at(at)
+    let key = (said.start << 32 | said.end, said.piece.number() << 16 | style)
+    if w.looks_by_place.get_cloned(key) is .Some(known) { return (known, end) }
+    let own = if b.file.is_old { translated(said_bytes(b.file, said)) } else { said_bytes(b.file, said).to_vec() }
+    let of_piece = piece_changes(b, said.piece)
+    w.changes_read += own.len() + of_piece.len()
+    let look = b.styles.look(own, of_piece, style)
+    let page = code_pages.page_of_language(look.traits.language ?? b.file.language)
+    if look.traits.font is .Some(font) { page = b.styles.fonts.page(font) ?? page }
+    if w.looks.len() >= MAX_LOOKS {
+        w.looks.clear()
+        w.looks_by_place.clear()
+    }
+    w.looks.push(KnownLook { out: doc_files.wml.Look.new(look.chars, w.change_of(look.traits)), traits: look.traits, page })
+    w.looks_by_place.insert(key, w.looks.len() - 1)
+    (w.looks.len() - 1, end)
+}
+
+/// The first mark from a place on that isn't written yet.
+fn Walker.mark_from(w: Walker, at: u64) -> Option<Mark> {
+    if w.marks.is_empty() { return .None }
+    let first = Mark { at, kind: .EndBookmark }
+    try { w.marks.for_each_range(.Included(first), .Unbounded) { mark, _ => fail NextMark { mark } } } catch { NextMark { mark } => return .Some(mark) }
+    .None
+}
+
+/// Writes the marks up to a place in the text.
+fn Walker.write_marks(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, at: u64, style: u64) {
+    let start = b.file.range(part).start
+    while w.mark_from(start) is .Some(mark) {
+        if mark.at > at { return }
+        let _ = w.marks.remove(mark)
+        match mark.kind {
+            .BeginBookmark => story.begin_bookmark(mark.id, w.bookmarks[mark.id])
+            .EndBookmark => story.end_bookmark(mark.id)
+            .BeginComment => story.begin_comment(mark.id)
+            .EndComment => story.end_comment(mark.id)
+            .Comment => story.comment_reference(mark.id)
+            .Endnote | .Footnote => {
+                let (known, _) = w.look_at(b, mark.at, style)
+                let kind: doc_files.wml.NoteKind = if mark.kind == .Footnote { .Footnote } else { .Endnote }
+                story.note_reference(kind, mark.id, if mark.is_custom { .Custom } else { .Number }, w.looks[known].out)
+            }
+        }
+    }
+}
+
+/// Whether a character stands for something else than itself.
+fn is_special_unit(unit: u16, is_special: bool) -> bool {
+    if unit > 0x28 { return false }
+    match unit {
+        0x13 | 0x14 | 0x15 | 0x0b | 0x0c | 0x0e | 0x1e | 0x1f => true
+        0x01 | 0x02 | 0x05 | 0x08 | 0x28 => is_special
+        _ => false
+    }
+}
+
+/// Writes the characters of a paragraph.
+fn Walker.write_inline(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, range: Range, style: u64, mut fields: Fields) {
+    let at = range.start
+    while at < range.end && !w.is_full(story) {
+        w.write_marks(b, mut story, part, at, style)
+        let (known, look_end) = w.look_at(b, at, style)
+        let end = std.num.min(look_end, range.end)
+        if w.mark_from(at + 1) is .Some(mark) { end = std.num.min(end, mark.at) }
+        end = std.num.max(end, at + 1)
+        let is_special = w.looks[known].traits.is_special
+        while at < end && !w.is_full(story) {
+            let to = at
+            while to < end { if is_special_unit(b.text.units[to], is_special) { break } else { to += 1 } }
+            if to > at {
+                if !fields.is_in_code() { story.text(decoded(b, Range { start: at, end: to }, w.looks[known].page), w.looks[known].out) }
+                at = to
+                continue
+            }
+            w.write_special(b, mut story, part, Range { start: at, end: range.end }, known, mut fields)
+            at += 1
+        }
+        at = end
+    }
+}
+
+fn decoded(b: Book, range: Range, page: u16) -> str {
+    let units = b.text.between(range)
+    if !b.file.is_old { return std.utf16.utf16_to_utf8_lossy(units) }
+    let bytes: Vec<u8> = Vec.with_capacity(units.len)
+    for unit in units { bytes.push((unit & 0xff).to_u8()) }
+    code_pages.decode_page(bytes, page)
+}
+
+/// Writes what the first character of `ahead` stands for. The range goes to the end of the paragraph.
+fn Walker.write_special(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, ahead: Range, known: u64, mut fields: Fields) {
+    let traits = w.looks[known].traits.clone()
+    let unit = b.text.units[ahead.start]
+    if unit >= 0x13 && unit <= 0x15 {
+        w.write_field(b, mut story, ahead, known, mut fields)
+        return
+    }
+    if unit == 0x01 && traits.is_form {
+        // It is looked at even in the code of a field, where forms have their settings.
+        if !fields.is_in_code() { return }
+        let .Some(place) = traits.picture else { return }
+        if form_value(b.file, place) is .Some(value) { fields.list[fields.list.len() - 1].value = .Some(value) }
+        return
+    }
+    if fields.is_in_code() { return }
+    if traits.symbol is .Some(symbol) {
+        story.symbol(b.styles.fonts.name(symbol.font) ?? "Symbol", symbol.code, w.looks[known].out)
+        return
+    }
+    match unit {
+        0x01 => {
+            if traits.is_object { w.has_objects = true } else if traits.picture is .Some(place) { w.write_picture(b, mut story, part, place, known) }
+        }
+        0x02 => {
+            if part == .Footnotes { story.note_mark(.Footnote, w.looks[known].out) }
+            if part == .Endnotes { story.note_mark(.Endnote, w.looks[known].out) }
+        }
+        0x08 => w.write_shape(b, mut story, part, ahead.start, known)
+        0x0b => story.text("\n", w.looks[known].out)
+        0x0c => story.text("\x0c", w.looks[known].out)
+        0x0e => story.text("\x0b", w.looks[known].out)
+        0x1e => story.text("\u{2011}", w.looks[known].out)
+        0x1f => story.text("\u{ad}", w.looks[known].out)
+        _ => {}
+    }
+}
+
+/// The start of a field, the place between its code and its result, or its end.
+fn Walker.write_field(w: Walker, b: Book, mut story: doc_files.wml.Story, ahead: Range, known: u64, mut fields: Fields) {
+    let unit = b.text.units[ahead.start]
+    if unit == 0x13 {
+        if fields.list.len() >= MAX_FIELDS {
+            fields.deeper += 1
+            return
+        }
+        // Some fields only make sense together with things that don't come along. Their result does.
+        let code = Range { start: ahead.start + 1, end: std.num.min(ahead.start + 40, ahead.end) }
+        let is_plain = fields.is_in_code() || doc_files.wml.is_plain_field(first_word(decoded(b, code, w.looks[known].page)))
+        if !is_plain { story.begin_field(w.looks[known].out) }
+        fields.list.push(Field { kind: if is_plain { .PlainCode } else { .Kept } })
+        return
+    }
+    if fields.deeper > 0 {
+        if unit == 0x15 { fields.deeper -= 1 }
+        return
+    }
+    let field = fields.list.pop() catch { NotFound => return }
+    if field.kind == .PlainCode { if field.value is .Some(value) { story.text(value, w.looks[known].out) } }
+    if field.kind == .Kept { if unit == 0x14 { story.separate_field(w.looks[known].out) } else { story.end_field(w.looks[known].out) } }
+    if unit == 0x14 { fields.list.push(Field { kind: if field.kind == .Kept { .Kept } else { .Plain } }) }
+}
+
+fn first_word(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { out.push(std.text.from_scalar(c)) } else if !out.is_empty() { break }
+    }
+    out
+}
+
+/// Tells the story what the text boxes need that were written into a drawing.
+fn Walker.take_boxes(w: Walker, mut story: doc_files.wml.Story, boxes: u64, from: u64) {
+    for i in from..w.boxes[boxes].taken.len() {
+        let index = w.boxes[boxes].taken[i]
+        let _ = story.take_in(doc_files.wml.Finished { media: w.boxes[boxes].list[index].media.clone(), next_id: w.boxes[boxes].list[index].next_id })
+    }
+}
+
+fn Walker.write_picture(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, place: u64, known: u64) {
+    let boxes: u64 = if part == .Headers { 1 } else { 0 }
+    let from = w.boxes[boxes].taken.len()
+    if !w.inline_by_place.contains(place) {
+        w.inline_by_place.insert(place, w.inline.len())
+        w.inline.push(w.painter.inline(b.file, b.drawings, place, mut w.boxes[boxes]))
+    }
+    let at = w.inline_by_place.get_cloned(place) ?? 0
+    if w.inline[at] is .Some(made) {
+        w.take_boxes(mut story, boxes, from)
+        story.drawing(made, w.looks[known].out)
+    }
+}
+
+fn Walker.write_shape(mut w: Walker, b: Book, mut story: doc_files.wml.Story, part: Part, at: u64, known: u64) {
+    let .Some(spot) = w.spots.get_cloned(at) else { return }
+    let .Some(index) = b.drawings.find(spot.shape) else { return }
+    let boxes: u64 = if part == .Headers { 1 } else { 0 }
+    let from = w.boxes[boxes].taken.len()
+    let size = Extent { width: (spot.area.right - spot.area.left) * EMU_PER_TWIP, height: (spot.area.bottom - spot.area.top) * EMU_PER_TWIP }
+    let .Some(made) = w.painter.draw(b.file, b.drawings, b.drawings.shapes[index], size, mut w.boxes[boxes]) else { return }
+    made.anchor = .Some(anchor_of(b.drawings.shapes[index], spot))
+    w.take_boxes(mut story, boxes, from)
+    story.drawing(made, w.looks[known].out)
+}
+
+/// How a shape is placed on the page. Newer settings of the shape say more than the place in the text does.
+fn anchor_of(shape: FoundShape, spot: Spot) -> doc_files.wml.Anchor {
+    let flags = spot.flags
+    let across = shape.number(FROM_ACROSS) ?? (match flags >> 1 & 3 {
+        0 => 0
+        1 => 1
+        _ => 2
+    })
+    let down = shape.number(FROM_DOWN) ?? (match flags >> 3 & 3 {
+        0 => 0
+        1 => 1
+        _ => 2
+    })
+    doc_files.wml.Anchor {
+        horizontal: doc_files.wml.Place {
+            from: match across {
+                0 => "margin"
+                1 => "page"
+                3 => "character"
+                _ => "column"
+            },
+            position: aligned(doc_files.wml.across(shape.number(ALIGN_ACROSS) ?? 0), spot.area.left),
+        },
+        vertical: doc_files.wml.Place {
+            from: match down {
+                0 => "margin"
+                1 => "page"
+                3 => "line"
+                _ => "paragraph"
+            },
+            position: aligned(doc_files.wml.down(shape.number(ALIGN_DOWN) ?? 0), spot.area.top),
+        },
+        wrap: match flags >> 5 & 15 {
+            1 => "TopAndBottom"
+            3 => "None"
+            4 => "Tight"
+            5 => "Through"
+            _ => "Square"
+        },
+        side: match flags >> 9 & 15 {
+            1 => "left"
+            2 => "right"
+            3 => "largest"
+            _ => "bothSides"
+        },
+        is_behind: flags >> 14 & 1 == 1, is_locked: flags >> 15 & 1 == 1, order: shape.order,
+        distance: doc_files.wml.Sides {
+            top: shape.length(ROOM_TOP) ?? 0, left: shape.length(ROOM_LEFT) ?? 114300,
+            bottom: shape.length(ROOM_BOTTOM) ?? 0, right: shape.length(ROOM_RIGHT) ?? 114300,
+        },
+    }
+}
+
+fn aligned(name: Option<str>, twips: i64) -> doc_files.wml.Position {
+    if name is .Some(align) { .Align(align.clone()) } else { .Offset(twips * EMU_PER_TWIP) }
+}

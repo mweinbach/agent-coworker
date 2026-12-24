@@ -1,0 +1,664 @@
+/// What the changes of properties in the file mean, as formatting for the new document.
+namespace doc_older
+
+/// Tabs of one paragraph. Word allows 64. Without a limit a damaged file could have a list that takes long to go through.
+priv const MAX_TABS: u64 = 1000
+
+/// A font, and the code page of its text from before Unicode.
+struct Font { name: str, page: Option<u16> }
+
+/// The table of fonts.
+struct Fonts { list: Vec<Font> = [] }
+
+fn Fonts.name(f: Fonts, index: u64) -> Option<str> {
+    if index >= f.list.len() || f.list[index].name.is_empty() { .None } else { .Some(f.list[index].name.clone()) }
+}
+
+fn Fonts.page(f: Fonts, index: u64) -> Option<u16> { if index < f.list.len() { f.list[index].page } else { .None } }
+
+/// Who has changed text, as a place in the list of authors, and when.
+@derive(Copy, Eq, Ord)
+struct ChangedBy { author: u64 = 0, time: u32 = 0 }
+
+/// A character of a font with symbols.
+@derive(Copy, Eq)
+struct Symbol { font: u64, code: u16 }
+
+/// What is special about some characters, apart from how they look.
+struct Traits {
+    /// They stand for something else, such as a picture or the mark of a note.
+    is_special: bool = false
+    /// Where the picture is.
+    picture: Option<u64> = .None
+    /// The place of the picture is that of the settings of a form field.
+    is_form: bool = false
+    is_object: bool = false
+    symbol: Option<Symbol> = .None
+    /// The font, for text from before Unicode.
+    font: Option<u64> = .None
+    language: Option<u16> = .None
+    inserted: Option<ChangedBy> = .None
+    deleted: Option<ChangedBy> = .None
+}
+
+struct CharLook { chars: doc_files.wml.Chars = doc_files.wml.Chars {}, traits: Traits = Traits {} }
+
+fn paint_of(value: [u8]) -> doc_files.wml.Paint {
+    if value.len < 3 { return .Auto }
+    if value.len >= 4 { if value[3] == 0xff { return .Auto } }
+    .Color(drawing.Color.rgb(value[0], value[1], value[2]))
+}
+
+/// One of the 16 colors that have a number.
+fn numbered_color(index: u64) -> doc_files.wml.Paint {
+    let rgb: u64 = match index {
+        1 => 0x000000
+        2 => 0x0000ff
+        3 => 0x00ffff
+        4 => 0x00ff00
+        5 => 0xff00ff
+        6 => 0xff0000
+        7 => 0xffff00
+        8 => 0xffffff
+        9 => 0x000080
+        10 => 0x008080
+        11 => 0x008000
+        12 => 0x800080
+        13 => 0x800000
+        14 => 0x808000
+        15 => 0x808080
+        16 => 0xc0c0c0
+        _ => return .Auto
+    }
+    .Color(drawing.Color.rgb((rgb >> 16).to_u8(), (rgb >> 8 & 0xff).to_u8(), (rgb & 0xff).to_u8()))
+}
+
+fn border_name(kind: u64) -> str {
+    match kind {
+        0 | 0xff => "nil"
+        2 => "thick"
+        3 => "double"
+        6 => "dotted"
+        7 => "dashed"
+        8 => "dotDash"
+        9 => "dotDotDash"
+        10 => "triple"
+        11 => "thinThickSmallGap"
+        12 => "thickThinSmallGap"
+        13 => "thinThickThinSmallGap"
+        14 => "thinThickMediumGap"
+        15 => "thickThinMediumGap"
+        16 => "thinThickThinMediumGap"
+        17 => "thinThickLargeGap"
+        18 => "thickThinLargeGap"
+        19 => "thinThickThinLargeGap"
+        20 => "wave"
+        21 => "doubleWave"
+        22 => "dashSmallGap"
+        23 => "dashDotStroked"
+        24 => "threeDEmboss"
+        25 => "threeDEngrave"
+        26 => "outset"
+        27 => "inset"
+        _ => "single"
+    }
+}
+
+/// `value` has the size, the kind, the color of a short border, and the space with the shadow.
+fn border_of(value: [u8], color: doc_files.wml.Paint) -> doc_files.wml.Border {
+    let kind = value[1].to_u64()
+    let style = border_name(kind)
+    if style == "nil" { return doc_files.wml.Border.none() }
+    // Pictures along the edge of a page count in points. A line stands in for them.
+    let size = if kind >= 0x40 { 24 } else { value[0] }
+    doc_files.wml.Border { style, size, space: value[value.len - 1] & 0x1f, color, has_shadow: value[value.len - 1] & 0x20 != 0 }
+}
+
+/// Whether the first `count` bytes are all 255.
+fn is_all_ones(value: [u8], count: u64) -> bool {
+    if value.len < count { return false }
+    for i in 0..count { if value[i] != 0xff { return false } }
+    true
+}
+
+/// A border of four bytes. None when it says nothing.
+fn short_border(value: [u8]) -> Option<doc_files.wml.Border> {
+    if is_all_ones(value, 4) { return .Some(doc_files.wml.Border.none()) }
+    if value.len < 4 || value[1] == 0 { return .None }
+    .Some(border_of(value[0..4], numbered_color(value[2].to_u64())))
+}
+
+/// A border of eight bytes, with any color.
+fn long_border(value: [u8]) -> Option<doc_files.wml.Border> {
+    if is_all_ones(value, 6) { return .Some(doc_files.wml.Border.none()) }
+    if value.len < 7 || value[5] == 0 { return .None }
+    .Some(border_of(value[4..7], paint_of(value)))
+}
+
+/// The shade of two bytes.
+fn short_shade(word: u64) -> doc_files.wml.Shade {
+    if word == 0xffff { return doc_files.wml.Shade.solid(.Auto) }
+    doc_files.wml.Shade {
+        pattern: doc_files.wml.shade_name(word >> 10), front: numbered_color(word & 0x1f), back: numbered_color(word >> 5 & 0x1f),
+    }
+}
+
+/// The shade of ten bytes, with any colors.
+fn long_shade(value: [u8]) -> Option<doc_files.wml.Shade> {
+    if value.len < 10 { return .None }
+    if is_all_ones(value, 8) { return .Some(doc_files.wml.Shade.solid(.Auto)) }
+    .Some(doc_files.wml.Shade {
+        pattern: doc_files.wml.shade_name(u16_at(value, 8)?), front: paint_of(value), back: paint_of(value[4..]),
+    })
+}
+
+/// The number of a place across the page. Some values mean an alignment.
+fn place_across(value: i64) -> Option<doc_files.wml.Position> {
+    .Some(if value == 0 {
+        .Align("left")
+    } else if value == -4 {
+        .Align("center")
+    } else if value == -8 {
+        .Align("right")
+    } else if value == -12 {
+        .Align("inside")
+    } else if value == -16 {
+        .Align("outside")
+    } else {
+        // Offsets are stored one higher, so that they don't look like an alignment.
+        .Offset(value - 1)
+    })
+}
+
+/// The number of a place down the page.
+fn place_down(value: i64) -> Option<doc_files.wml.Position> {
+    .Some(if value == 0 {
+        return .None
+    } else if value == -4 {
+        .Align("top")
+    } else if value == -8 {
+        .Align("center")
+    } else if value == -12 {
+        .Align("bottom")
+    } else if value == -16 {
+        .Align("inside")
+    } else if value == -20 {
+        .Align("outside")
+    } else {
+        .Offset(value - 1)
+    })
+}
+
+/// What a place is from: across the page, and down.
+@derive(Eq)
+struct Anchors { across: str, down: str }
+
+fn anchors_of(code: u64) -> Anchors {
+    Anchors {
+        across: match code >> 6 {
+            1 => "margin"
+            2 => "page"
+            _ => "text"
+        },
+        down: match code >> 4 & 3 {
+            0 => "margin"
+            1 => "page"
+            _ => "text"
+        },
+    }
+}
+
+/// Properties that are on or off, by their bit in [[Switches]]. They are in the order of the bits.
+priv const BOLD: u32 = 0x1
+priv const ITALIC: u32 = 0x2
+priv const STRIKE: u32 = 0x4
+priv const OUTLINE: u32 = 0x8
+priv const SHADOW: u32 = 0x10
+priv const SMALL_CAPS: u32 = 0x20
+priv const CAPS: u32 = 0x40
+priv const HIDDEN: u32 = 0x80
+priv const DOUBLE_STRIKE: u32 = 0x100
+priv const IMPRINT: u32 = 0x200
+priv const EMBOSS: u32 = 0x400
+priv const RTL: u32 = 0x800
+priv const BOLD_COMPLEX: u32 = 0x1000
+priv const ITALIC_COMPLEX: u32 = 0x2000
+
+/// Which of these properties a style says something about, and which are on.
+@derive(Copy)
+struct Switches { said: u32 = 0, on: u32 = 0 }
+
+fn Switches.note(mut s: Switches, bit: u32, value: Option<bool>) {
+    if value is .Some(is_on) {
+        s.said |= bit
+        if is_on { s.on |= bit }
+    }
+}
+
+fn switches_of(c: doc_files.wml.Chars) -> Switches {
+    let s = Switches {}
+    s.note(BOLD, c.bold)
+    s.note(ITALIC, c.italic)
+    s.note(STRIKE, c.strike)
+    s.note(OUTLINE, c.outline)
+    s.note(SHADOW, c.shadow)
+    s.note(SMALL_CAPS, c.small_caps)
+    s.note(CAPS, c.caps)
+    s.note(HIDDEN, c.hidden)
+    s.note(DOUBLE_STRIKE, c.double_strike)
+    s.note(IMPRINT, c.imprint)
+    s.note(EMBOSS, c.emboss)
+    s.note(RTL, c.rtl)
+    s.note(BOLD_COMPLEX, c.bold_complex)
+    s.note(ITALIC_COMPLEX, c.italic_complex)
+    s
+}
+
+/// Those of `s`, and those of `under` where it says nothing.
+fn Switches.over(s: Switches, under: Switches) -> Switches {
+    Switches { said: s.said | under.said, on: s.on | (under.on & (s.said ^ 0xffffffff)) }
+}
+
+/// What formatting refers to.
+@derive(Copy)
+struct Below {
+    /// What the style of the paragraph says, or the style below the one that is being read.
+    switches: Switches = Switches {}
+    /// Whether this is the formatting of a style. These name no other.
+    is_style: bool = false
+}
+
+fn apply_chars(mut look: CharLook, changes: [u8], styles: Styles, below: Below) {
+    let at: u64 = 0
+    // What the styles say, with the style of the characters when they name one.
+    let under = below.switches
+    while next_change(changes, mut at) is .Some(change) {
+        if change.code == 0x4a30 {
+            if below.is_style { continue }
+            let own = change.word(changes)
+            under = styles.switches(own).over(below.switches)
+            look.chars.style = styles.char_id(own)
+        } else if switch_bit(change.code) is .Some(bit) {
+            let value: Option<bool> = match change.byte(changes) {
+                0 => .Some(false)
+                1 => .Some(true)
+                // The opposite of what the style says.
+                0x81 => .Some(under.on & bit == 0)
+                _ => .None
+            }
+            set_switch(mut look.chars, bit, value)
+        } else if !look.traits.apply(changes, change) {
+            look.apply(changes, change, styles.fonts)
+        }
+    }
+}
+
+fn switch_bit(code: u64) -> Option<u32> {
+    .Some(match code {
+        0x0835 => BOLD
+        0x0836 => ITALIC
+        0x0837 => STRIKE
+        0x0838 => OUTLINE
+        0x0839 => SHADOW
+        0x083a => SMALL_CAPS
+        0x083b => CAPS
+        0x083c => HIDDEN
+        0x2a53 => DOUBLE_STRIKE
+        0x0854 => IMPRINT
+        0x0858 => EMBOSS
+        0x085a => RTL
+        0x085c => BOLD_COMPLEX
+        0x085d => ITALIC_COMPLEX
+        _ => return .None
+    })
+}
+
+fn set_switch(mut c: doc_files.wml.Chars, bit: u32, value: Option<bool>) {
+    match bit {
+        BOLD => c.bold = value
+        ITALIC => c.italic = value
+        STRIKE => c.strike = value
+        OUTLINE => c.outline = value
+        SHADOW => c.shadow = value
+        SMALL_CAPS => c.small_caps = value
+        CAPS => c.caps = value
+        HIDDEN => c.hidden = value
+        DOUBLE_STRIKE => c.double_strike = value
+        IMPRINT => c.imprint = value
+        EMBOSS => c.emboss = value
+        RTL => c.rtl = value
+        BOLD_COMPLEX => c.bold_complex = value
+        _ => c.italic_complex = value
+    }
+}
+
+/// Applies a change that says what characters are. False when it is about something else.
+fn Traits.apply(mut t: Traits, data: [u8], change: PropertyChange) -> bool {
+    let byte = change.byte(data)
+    match change.code {
+        0x0800 => t.deleted = if byte == 1 { .Some(t.deleted ?? ChangedBy {}) } else { .None }
+        0x0801 => t.inserted = if byte == 1 { .Some(t.inserted ?? ChangedBy {}) } else { .None }
+        // Who and when can be left over from a change that isn't there any more.
+        0x4804 => if t.inserted is .Some(by) { t.inserted = .Some(ChangedBy { author: change.word(data), time: by.time }) }
+        0x4863 => if t.deleted is .Some(by) { t.deleted = .Some(ChangedBy { author: change.word(data), time: by.time }) }
+        0x6805 => if t.inserted is .Some(by) { t.inserted = .Some(ChangedBy { author: by.author, time: change.long(data) }) }
+        0x6864 => if t.deleted is .Some(by) { t.deleted = .Some(ChangedBy { author: by.author, time: change.long(data) }) }
+        0x6a03 | 0x680e => {
+            t.picture = u32_at(change.value(data), 0)
+            t.is_special = true
+        }
+        0x0806 => t.is_form = byte != 0
+        0x080a | 0x0856 => t.is_object = byte != 0
+        0x0855 => t.is_special = byte == 1
+        0x6a09 => {
+            if u16_at(change.value(data), 2) is .Some(code) { t.symbol = .Some(Symbol { font: change.word(data), code: code.to_u16() }) }
+            t.is_special = true
+        }
+        _ => return false
+    }
+    true
+}
+
+fn PropertyChange.long(c: PropertyChange, data: [u8]) -> u32 { (u32_at(c.value(data), 0) ?? 0).to_u32() }
+
+fn CharLook.apply(mut look: CharLook, data: [u8], change: PropertyChange, fonts: Fonts) {
+    let word = change.word(data)
+    match change.code {
+        0x2a33 => look.chars = doc_files.wml.Chars { style: look.chars.style.clone() }
+        0x4a4f => {
+            look.chars.fonts.latin = fonts.name(word)
+            look.traits.font = .Some(word)
+        }
+        0x4a50 => look.chars.fonts.east_asia = fonts.name(word)
+        0x4a51 => look.chars.fonts.other = fonts.name(word)
+        0x4a5e => look.chars.fonts.complex = fonts.name(word)
+        // Before Word 97 there was one font for all characters.
+        0x4a3d => {
+            look.traits.font = .Some(word)
+            if fonts.name(word) is .Some(name) { look.chars.fonts = doc_files.wml.Fonts.all(name) }
+        }
+        0x486d | 0x4873 => {
+            look.traits.language = .Some(word.to_u16())
+            look.chars.language = code_pages.language_name(word.to_u16())
+        }
+        _ => apply_plain(mut look.chars, data, change)
+    }
+}
+
+fn apply_plain(mut chars: doc_files.wml.Chars, data: [u8], change: PropertyChange) {
+    let value = change.value(data)
+    let byte = change.byte(data)
+    let word = change.word(data)
+    match change.code {
+        0x2a0c => chars.highlight = .Some(doc_files.wml.highlight_name(byte))
+        0x2a3e => chars.underline = .Some(underline_name(byte))
+        0x8840 => chars.spacing = .Some(change.number(data))
+        0x2a42 => chars.color = .Some(numbered_color(byte))
+        0x4a43 => chars.size = .Some(word.to_i64())
+        0x4845 => chars.raised = .Some(change.number(data))
+        0x2a48 => {
+            chars.vertical = .Some(match byte {
+                1 => "superscript"
+                2 => "subscript"
+                _ => "baseline"
+            })
+        }
+        0x484b => chars.kern = .Some(word.to_i64())
+        0x4852 => chars.scale = .Some(word.to_i64())
+        0x4a61 => chars.size_complex = .Some(word.to_i64())
+        0x6865 => chars.border = short_border(value)
+        0xca72 => chars.border = long_border(value)
+        0x4866 => chars.shade = .Some(short_shade(word))
+        0xca71 => chars.shade = long_shade(value)
+        0x6870 => chars.color = .Some(paint_of(value))
+        0x6877 => chars.underline_color = .Some(paint_of(value))
+        _ => {}
+    }
+}
+
+fn underline_name(kind: u64) -> str {
+    match kind {
+        0 | 5 => "none"
+        2 => "words"
+        3 => "double"
+        4 => "dotted"
+        6 => "thick"
+        7 => "dash"
+        9 => "dotDash"
+        10 => "dotDotDash"
+        11 => "wave"
+        20 => "dottedHeavy"
+        23 => "dashedHeavy"
+        25 => "dashDotHeavy"
+        26 => "dashDotDotHeavy"
+        27 => "wavyHeavy"
+        39 => "dashLong"
+        43 => "wavyDouble"
+        55 => "dashLongHeavy"
+        _ => "single"
+    }
+}
+
+/// The formatting of a paragraph, and its place in tables.
+struct ParaLook {
+    para: doc_files.wml.Para = doc_files.wml.Para {}
+    /// Its style, as a place in the style sheet.
+    style: u64 = 0
+    /// The list that it is numbered by, counted from 1, and the level.
+    list: Option<u64> = .None
+    level: Option<u64> = .None
+    /// How many tables it is in.
+    depth: u64 = 0
+    ends_row: bool = false
+    ends_inner_cell: bool = false
+    /// Places in the data stream with more changes.
+    more: Vec<u64> = []
+    /// Numbering that is kept in the paragraph itself, and which kind of it applies.
+    numbering: Option<Vec<u8>> = .None
+    numbering_kind: u64 = 0
+}
+
+fn apply_para(mut look: ParaLook, changes: [u8]) {
+    let at: u64 = 0
+    while next_change(changes, mut at) is .Some(change) {
+        if !look.apply(changes, change) { apply_layout(mut look.para, changes, change) }
+    }
+}
+
+/// Applies a change that says more than how the paragraph looks. False when it doesn't.
+fn ParaLook.apply(mut look: ParaLook, data: [u8], change: PropertyChange) -> bool {
+    let is_on = change.is_on(data)
+    match change.code {
+        0x4600 => look.style = change.word(data)
+        0x2602 => {
+            if look.style >= 1 && look.style <= 9 {
+                look.style = std.num.clamp(look.style.to_i64() + signed_byte(change.byte(data)), 1, 9).to_u64()
+            }
+        }
+        0x260a => look.level = .Some(std.num.min(change.byte(data), 8))
+        0x460b => look.list = .Some(change.word(data))
+        0x2416 => look.depth = if is_on { std.num.max(look.depth, 1) } else { 0 }
+        0x6649 => look.depth = std.num.min(change.long(data).to_u64(), 1000)
+        0x2417 | 0x244c => look.ends_row = is_on
+        0x244b => look.ends_inner_cell = is_on
+        0x6645 | 0x6646 | 0x646b => if u32_at(change.value(data), 0) is .Some(place) { look.more.push(place) }
+        NUMBERING => look.numbering = .Some(change.value(data).to_vec())
+        NUMBERING_LEVEL => look.numbering_kind = change.byte(data)
+        _ => return false
+    }
+    true
+}
+
+fn apply_layout(mut para: doc_files.wml.Para, data: [u8], change: PropertyChange) {
+    let value = change.value(data)
+    let is_on = change.is_on(data)
+    let number = change.number(data)
+    match change.code {
+        0x2403 | 0x2461 => {
+            // The first one names the side of the page, and the other the side where the text starts.
+            let is_mirrored = change.code == 0x2403 && para.rtl == .Some(true)
+            para.align = .Some(match change.byte(data) {
+                0 => if is_mirrored { "right" } else { "left" }
+                1 => "center"
+                2 => if is_mirrored { "left" } else { "right" }
+                4 => "distribute"
+                5 => "mediumKashida"
+                7 => "highKashida"
+                8 => "lowKashida"
+                9 => "thaiDistribute"
+                _ => "both"
+            })
+        }
+        0x2405 => para.keep_lines = .Some(is_on)
+        0x2406 => para.keep_next = .Some(is_on)
+        0x2407 => para.page_break_before = .Some(is_on)
+        0x240c => para.no_line_numbers = .Some(is_on)
+        0xc60d => apply_tabs(mut para.tabs, value, .Exact)
+        0xc615 => apply_tabs(mut para.tabs, value, .Loose)
+        0x840e | 0x845d => para.right = .Some(number)
+        0x840f | 0x845e => para.left = .Some(number)
+        0x4610 | 0x465f => para.left = .Some(std.num.max((para.left ?? 0) + number, 0))
+        0x8411 | 0x8460 => para.first = .Some(number)
+        0x6412 => para.line = .Some(line_height(number, u16_at(value, 2) == .Some(1)))
+        0xa413 => para.before = .Some(change.word(data).to_i64())
+        0xa414 => para.after = .Some(change.word(data).to_i64())
+        0x245b => para.before_auto = .Some(is_on)
+        0x245c => para.after_auto = .Some(is_on)
+        0x246d => para.contextual = .Some(is_on)
+        0x2470 => para.mirror = .Some(is_on)
+        0x242a => para.no_hyphens = .Some(is_on)
+        0x2431 => para.widow_control = .Some(is_on)
+        0x2441 => para.rtl = .Some(is_on)
+        0x2640 => para.outline = .Some(std.num.min(change.byte(data), 9).to_i64())
+        0x442d => para.shade = .Some(short_shade(change.word(data)))
+        0xc64d => para.shade = long_shade(value)
+        0x6424 | 0x6425 | 0x6426 | 0x6427 | 0x6428 => set_edge(mut para.borders, change.code - 0x6424, short_border(value))
+        0xc64e | 0xc64f | 0xc650 | 0xc651 | 0xc652 => set_edge(mut para.borders, change.code - 0xc64e, long_border(value))
+        0x8418 | 0x8419 | 0x841a | 0x261b | 0x2423 | 0x442b | 0x442c | 0x842e | 0x842f => {
+            let frame = std.mem.take(mut para.frame) ?? doc_files.wml.Frame {}
+            apply_frame(mut frame, data, change)
+            para.frame = .Some(frame)
+        }
+        _ => {}
+    }
+}
+
+fn line_height(number: i64, is_in_lines: bool) -> doc_files.wml.LineHeight {
+    if number < 0 { return doc_files.wml.LineHeight { value: -number, rule: "exact" } }
+    if number == 0 { return doc_files.wml.LineHeight { value: 240, rule: "auto" } }
+    doc_files.wml.LineHeight { value: number, rule: if is_in_lines { "auto" } else { "atLeast" } }
+}
+
+/// Sets a border: the top, left, bottom and right one, and the one between paragraphs. One that says nothing takes away that of
+/// a style.
+fn set_edge(mut edges: doc_files.wml.Edges, index: u64, move said: Option<doc_files.wml.Border>) {
+    let border = said ?? doc_files.wml.Border.none()
+    match index {
+        0 => edges.top = .Some(border)
+        1 => edges.left = .Some(border)
+        2 => edges.bottom = .Some(border)
+        3 => edges.right = .Some(border)
+        _ => edges.inside_h = .Some(border)
+    }
+}
+
+/// How a change of tabs is written. The loose form also says how close a tab must be to be taken away.
+@derive(Copy)
+enum TabForm { Exact, Loose }
+
+/// Takes tabs away, and then adds others.
+fn apply_tabs(mut tabs: Vec<doc_files.wml.Tab>, value: [u8], form: TabForm) {
+    let removed = u8_at(value, 0) ?? 0
+    let at: u64 = 1
+    let near_at = at + removed * 2
+    let is_loose = form is .Loose
+    for i in 0..removed {
+        let .Some(position) = i16_at(value, at + i * 2) else { break }
+        let near = if is_loose { i16_at(value, near_at + i * 2) ?? 0 } else { 0 }
+        drop_tabs(mut tabs, position, std.num.max(near, 1))
+        push_tab(mut tabs, position, "clear", "none")
+    }
+    at = near_at + (if is_loose { removed * 2 } else { 0 })
+    let added = u8_at(value, at) ?? 0
+    at += 1
+    for i in 0..added {
+        let .Some(position) = i16_at(value, at + i * 2) else { break }
+        let kind = u8_at(value, at + added * 2 + i) ?? 0
+        drop_tabs(mut tabs, position, 0)
+        push_tab(mut tabs, position, match kind & 7 {
+            1 => "center"
+            2 => "right"
+            3 => "decimal"
+            4 => "bar"
+            _ => "left"
+        }, match kind >> 3 & 7 {
+            1 => "dot"
+            2 => "hyphen"
+            3 => "underscore"
+            4 => "heavy"
+            5 => "middleDot"
+            _ => "none"
+        })
+    }
+}
+
+fn push_tab(mut tabs: Vec<doc_files.wml.Tab>, position: i64, align: str, leader: str) {
+    if tabs.len() < MAX_TABS { tabs.push(doc_files.wml.Tab { position, align: "$align", leader: "$leader" }) }
+}
+
+fn is_far(a: i64, b: i64, near: i64) -> bool { a - b > near || b - a > near }
+
+/// Takes away the tabs that are at most `near` from a position.
+fn drop_tabs(mut tabs: Vec<doc_files.wml.Tab>, position: i64, near: i64) {
+    let is_known = false
+    for tab in tabs { is_known = is_known || !is_far(tab.position, position, near) }
+    if !is_known { return }
+    let old = std.mem.take(mut tabs)
+    for tab in old { if is_far(tab.position, position, near) { tabs.push(tab.clone()) } }
+}
+
+/// Applies a change that places the paragraph apart from the text.
+fn apply_frame(mut frame: doc_files.wml.Frame, data: [u8], change: PropertyChange) {
+    let number = change.number(data)
+    let word = change.word(data)
+    match change.code {
+        0x8418 => frame.x = place_across(number)
+        0x8419 => frame.y = place_down(number)
+        0x841a => frame.width = if number > 0 { .Some(number) } else { .None }
+        0x261b => {
+            let from = anchors_of(change.byte(data))
+            frame.horizontal = .Some(from.across.clone())
+            frame.vertical = .Some(from.down.clone())
+        }
+        0x2423 => {
+            frame.wrap = .Some(match change.byte(data) {
+                1 => "notBeside"
+                2 => "around"
+                3 => "none"
+                4 => "tight"
+                5 => "through"
+                _ => "auto"
+            })
+        }
+        0x442b => {
+            let twips = (word & 0x7fff).to_i64()
+            frame.height = if twips > 0 { .Some(doc_files.wml.Height { twips, is_exact: word & 0x8000 == 0 }) } else { .None }
+        }
+        0x442c => {
+            let kind = word & 7
+            let drop_cap = doc_files.wml.DropCap { lines: (word >> 3 & 0x1f).to_i64(), is_in_margin: kind == 2 }
+            frame.drop_cap = if kind == 1 || kind == 2 { .Some(drop_cap) } else { .None }
+        }
+        0x842e => frame.space_v = .Some(number)
+        _ => frame.space_h = .Some(number)
+    }
+}
+
+/// Settings of a frame that place nothing are no frame.
+fn settle_frame(mut para: doc_files.wml.Para) {
+    if para.frame is .Some(f) {
+        let has_x = if f.x is .Some(x) { x != .Align("left") } else { false }
+        if has_x || f.y.is_some() || f.width.is_some() || f.height.is_some() || f.drop_cap.is_some() { return }
+    }
+    para.frame = .None
+}

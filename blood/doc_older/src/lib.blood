@@ -1,5 +1,101 @@
 /// `doc_older`: reads .doc files of Word 6 to 2003, and makes Word documents of them.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A packed metafile with a wrong checksum keeps all that was unpacked, where Rust loses the end. One with a mistake before
+///   that is left out and counted, where Rust keeps some of it, or a head with nothing after it.
+/// - Damaged macros are mentioned also when the project has no stream `_VBA_PROJECT`.
+/// - `word/vbaProject.bin` has the same content in another order. `vba_projects` reads the macros, with its own limits. It keeps
+///   those of most files with small mistakes that make Rust leave them out, and refuses a few that Rust reads.
+/// - A paragraph has at most 1000 tabs. Fields inside of more than 1000 others are read, but not written as fields.
+/// - A file whose rows change their cells more than 200 million times is too long.
+/// - Sizes of groups that no page has room for stay at the largest number, where Rust can overflow.
+/// - The texts of code pages are those of `code_pages`.
+///
+/// It reads compound files and the records of [MS-ODRAW] on its own. `Streams` says why `office_files.CompoundFile` doesn't do.
+/// `slide_older` gives pictures and shapes as slides need them, and refuses records that are cut off.
 namespace doc_older
+
+/// A document that was made of an older one.
+pub struct Document {
+    /// What [[doc_files.wml.Parts.build]] makes a file of.
+    pub parts: doc_files.wml.Parts
+    /// What a reader would miss in it, in sentences.
+    pub notes: Vec<str>
+}
+
+/// Whether these are the first bytes of a compound file, as every .doc is. So are older workbooks and presentations.
+pub fn is_doc(bytes: [u8]) -> bool { office_files.is_compound(bytes) }
+
+/// Reads a document with its formatting.
+pub fn read(bytes: [u8]) -> Document fails { doc_files.Error } {
+    let file = open_file(bytes)?
+    let text = read_text(file)?
+    let styles = read_styles(file)
+    let lists = read_lists(file, styles)
+    let drawings = read_drawings(file)
+    let b = Book { file, text, styles, drawings }
+    let settings = read_settings(b.file)
+    let sections = read_sections(b.file)
+    let w = new_walker(b, lists)
+    w.write_boxes(b)?
+    let footnotes = w.write_notes(b, .Footnote)?
+    let endnotes = w.write_notes(b, .Endnote)?
+    let comments = w.write_comments(b)?
+    let bands = w.write_bands(b, mut sections, settings.separators)?
+    let body = w.write_body(b, sections)?
+    let notes = doc_files.wml.left_out(w.painter.skipped, w.has_objects)
+    let macros = read_macros(bytes, b.file, mut notes)
+    let last = if sections.is_empty() { doc_files.wml.Section {}.xml() } else { sections[sections.len() - 1].page.xml() }
+    let parts = doc_files.wml.Parts {
+        body, section: last, chars: b.styles.chars.clone(), styles: b.styles.write(w.lists), lists: std.mem.take(mut w.lists.lists),
+        list_uses: std.mem.take(mut w.lists.uses), bands, footnotes, endnotes, comments,
+        media: std.mem.replace(mut w.painter.media, doc_files.wml.Media.new()), tab_width: settings.tab_width,
+        is_even_and_odd: settings.is_even_and_odd, has_mirrored_margins: settings.has_mirrored_margins, is_tracking: settings.is_tracking,
+        is_gutter_at_top: settings.is_gutter_at_top, footnote_format: settings.footnote_format, endnote_format: settings.endnote_format,
+        properties: read_properties(b.file), macros,
+    }
+    Document { parts, notes }
+}
+
+/// The text of the body, notes, comments and text boxes, for documents that are too long to show with their formatting. Fields
+/// have their result only. [[doc_files.wml.tidy]] takes out what is empty.
+pub fn plain_text(bytes: [u8]) -> str fails { doc_files.Error } {
+    let file = open_file(bytes)?
+    let text = read_text(file)?
+    let out = std.bytes.Bytes.new()
+    let all: [Part; 5] = [.Body, .Footnotes, .Endnotes, .Comments, .TextBoxes]
+    for p in all { push_plain(file, text.between(file.range(p)), mut out) }
+    out.into_str_lossy()
+}
+
+fn push_plain(file: File, units: [u16], mut out: std.bytes.Bytes) {
+    let bytes: Vec<u8> = []
+    if file.is_old { for unit in units { bytes.push((unit & 0xff).to_u8()) } }
+    let text = if file.is_old { code_pages.decode_page(bytes, code_pages.page_of_language(file.language)) } else { std.utf16.utf16_to_utf8_lossy(units) }
+    // For each open field whether its result has begun, and how many are still in their code.
+    let fields: Vec<bool> = []
+    let codes: u64 = 0
+    for c in text.chars() {
+        if c == 0x13 {
+            fields.push(false)
+            codes += 1
+        } else if c == 0x14 {
+            if fields.is_empty() || fields[fields.len() - 1] { continue }
+            fields[fields.len() - 1] = true
+            codes -= 1
+        } else if c == 0x15 {
+            if fields.try_pop() == .Some(false) { codes -= 1 }
+        } else if codes > 0 {
+            continue
+        } else if c >= 0x20 {
+            let _ = out.push_scalar(c)
+        } else if c >= 0x0b && c <= 0x0e {
+            out.push_byte('\n')
+        } else if c == 0x07 || c == 0x09 {
+            out.push_byte('\t')
+        } else if c == 0x1e {
+            out.push_byte('-')
+        }
+    }
+    if !out.is_empty() { if out.view_of()[out.len() - 1] != '\n' { out.push_byte('\n') } }
+}

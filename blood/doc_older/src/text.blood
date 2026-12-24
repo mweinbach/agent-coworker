@@ -1,0 +1,272 @@
+namespace doc_older
+
+/// Characters that are read from one file, in all its documents together.
+priv const MAX_CHARS: u64 = 33554432
+priv const PAGE: u64 = 512
+
+/// Some bytes in the main stream with the same formatting, and where it says which.
+@derive(Copy)
+struct Format { start: u32, end: u32, from: u32, to: u32 }
+
+/// Formatting that fast saving has put on a whole piece.
+@derive(Copy, Eq, Show)
+enum PieceLook {
+    Nothing
+    /// The number of a property, and its value.
+    One(u8, u8)
+    /// An entry in the list of changes that pieces share.
+    Shared(u16)
+}
+
+/// Text that is stored in one place. The pieces follow each other without gaps.
+@derive(Copy)
+struct Piece { start: u64, end: u64, offset: u64, is_wide: bool, look: PieceLook }
+
+/// Where the formatting of a character is said: some bytes in the main stream, and that of its piece.
+@derive(Copy, Eq, Show)
+struct Said { start: u64 = 0, end: u64 = 0, piece: PieceLook = PieceLook.Nothing }
+
+/// The text of the file, and where the formatting of each stretch is.
+struct Text {
+    /// Characters in UTF-16, or bytes for files from before Unicode.
+    units: Vec<u16>
+    pieces: Vec<Piece>
+    paras: Vec<Format>
+    chars: Vec<Format>
+    /// The changes that pieces share, as places in the stream with the tables.
+    shared: Vec<Range>
+}
+
+fn read_text(file: File) -> Text fails { doc_files.Error } {
+    let t = Text { units: [], pieces: [], paras: read_formats(file, PARA_FORMATS), chars: read_formats(file, CHAR_FORMATS), shared: [] }
+    t.read_pieces(file)?
+    for i in 0..t.pieces.len() {
+        // A piece outside the file reads as nothing, but keeps its place.
+        let p = t.pieces[i]
+        if p.end > MAX_CHARS { fail error("The document has too much text.") }
+        let count = p.end - p.start
+        if p.is_wide {
+            let bytes = part(file.main, p.offset, count * 2)
+            for k in 0..bytes.len / 2 { t.units.push(std.bytes.load_u16_le(bytes, k * 2)) }
+        } else if file.is_old {
+            for b in part(file.main, p.offset, count) { t.units.push(b.to_u16()) }
+        } else {
+            // Codes that have no character in Windows-1252 stand for themselves.
+            for b in part(file.main, p.offset, count) { t.units.push(code_pages.from_windows(b).to_u16()) }
+        }
+        for _ in t.units.len()..p.end { t.units.push(0) }
+    }
+    t
+}
+
+fn Text.len(t: Text) -> u64 { t.units.len() }
+
+/// The units from one place to another, as far as the text goes.
+fn Text.between(t: Text, r: Range) -> [u16] {
+    let end = std.num.min(r.end, t.units.len())
+    if r.start >= end { t.units[0..0] } else { t.units[r.start..end] }
+}
+
+fn Text.piece(t: Text, at: u64) -> Option<Piece> {
+    let low: u64 = 0
+    let high = t.pieces.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if t.pieces[middle].end <= at { low = middle + 1 } else { high = middle }
+    }
+    if low < t.pieces.len() { .Some(t.pieces[low]) } else { .None }
+}
+
+/// Where a character is in the main stream.
+fn Piece.place(p: Piece, at: u64) -> u64 { p.offset + (at - p.start) * p.unit() }
+
+/// The bytes of a character.
+fn Piece.unit(p: Piece) -> u64 { if p.is_wide { 2 } else { 1 } }
+
+/// The first of these that ends after a place in the main stream. They are sorted.
+fn format_after(formats: Vec<Format>, place: u64) -> Option<Format> {
+    let low: u64 = 0
+    let high = formats.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if formats[middle].end.to_u64() <= place { low = middle + 1 } else { high = middle }
+    }
+    if low < formats.len() { .Some(formats[low]) } else { .None }
+}
+
+/// The one that a place in the main stream is in.
+fn format_at(formats: Vec<Format>, place: u64) -> Option<Format> {
+    let f = format_after(formats, place)?
+    if f.start.to_u64() <= place { .Some(f) } else { .None }
+}
+
+/// The formatting of a character, and where the next one may have another.
+fn Text.chars_at(t: Text, at: u64) -> (Said, u64) {
+    let .Some(p) = t.piece(at) else { return (Said {}, std.num.max(t.units.len(), at + 1)) }
+    let place = p.place(at)
+    let none = Said { piece: p.look }
+    let .Some(f) = format_after(t.chars, place) else { return (none, p.end) }
+    let is_inside = f.start.to_u64() <= place
+    // A character belongs to the bytes that it starts in.
+    let bytes = (if is_inside { f.end } else { f.start }).to_u64() - place
+    let end = std.num.min(at + (bytes + p.unit() - 1) / p.unit(), p.end)
+    (if is_inside { Said { start: f.from.to_u64(), end: f.to.to_u64(), piece: p.look } } else { none }, end)
+}
+
+/// The formatting of the paragraph that ends with this character.
+fn Text.para_at(t: Text, at: u64) -> Said {
+    let .Some(p) = t.piece(at) else { return Said {} }
+    let .Some(f) = format_at(t.paras, p.place(at)) else { return Said { piece: p.look } }
+    Said { start: f.from.to_u64(), end: f.to.to_u64(), piece: p.look }
+}
+
+/// Whether the formatting of paragraphs changes right after this character.
+fn Text.para_ends_at(t: Text, at: u64) -> bool {
+    let .Some(p) = t.piece(at) else { return false }
+    let place = p.place(at)
+    let .Some(f) = format_at(t.paras, place) else { return false }
+    f.end.to_u64() == place + p.unit()
+}
+
+fn Text.shared_look(t: Text, file: File, index: u64) -> [u8] {
+    let stream = file.table_stream()
+    if index >= t.shared.len() { return stream[0..0] }
+    let r = t.shared[index]
+    if r.start > r.end || r.end > stream.len { stream[0..0] } else { stream[r.start..r.end] }
+}
+
+fn Text.read_pieces(mut t: Text, file: File) fails { doc_files.Error } {
+    let (start, _) = file.place(PIECES)
+    let all = file.table(PIECES)
+    let at: u64 = 0
+    while u8_at(all, at) == .Some(1) {
+        let .Some(size) = u16_at(all, at + 1) else { fail damaged() }
+        t.shared.push(Range { start: start + at + 3, end: start + std.num.min(at + 3 + size, all.len) })
+        at += 3 + size
+    }
+    if u8_at(all, at) != .Some(2) {
+        // Only the older layout can do without a list of pieces.
+        let .Some(offset) = u32_at(file.main, 0x18) else { fail damaged() }
+        if !file.is_old { fail damaged() }
+        t.pieces.push(Piece { start: 0, end: std.num.min(file.text_end(), MAX_CHARS + 1), offset, is_wide: false, look: .Nothing })
+        return
+    }
+    let .Some(size) = u32_at(all, at + 1) else { fail damaged() }
+    let data = part(all, at + 5, size)
+    let list = stretches(data, 8)
+    let end: u64 = 0
+    for i in 0..list.count {
+        let range = list.range(data, i)
+        // Positions that don't follow each other belong to a damaged list.
+        if range.is_empty() || range.start != end { continue }
+        let entry = list.about(data, i)
+        let .Some(place) = u32_at(entry, 2) else { fail damaged() }
+        let is_wide = !file.is_old && place & 0x40000000 == 0
+        let offset = if file.is_old { place } else if is_wide { place & 0x3fffffff } else { (place & 0x3fffffff) / 2 }
+        let word = u16_at(entry, 6) ?? 0
+        let look: PieceLook = if word == 0 {
+            .Nothing
+        } else if word & 1 == 0 {
+            .One((word >> 1 & 0x7f).to_u8(), (word >> 8).to_u8())
+        } else {
+            .Shared((word >> 1).to_u16())
+        }
+        end = range.end
+        t.pieces.push(Piece { start: range.start, end, offset, is_wide, look })
+    }
+    if t.pieces.is_empty() { fail damaged() }
+}
+
+/// The pages of 512 bytes that say the formatting of characters or paragraphs, sorted.
+fn format_pages(file: File, table: u64) -> Vec<u64> {
+    let data = file.table(table)
+    let list = stretches(data, if file.is_old { 2 } else { 4 })
+    let pages: Vec<u64> = []
+    for i in 0..list.count {
+        let entry = list.about(data, i)
+        pages.push(if file.is_old { u16_at(entry, 0) ?? 0 } else { (u32_at(entry, 0) ?? 0) & 0x003fffff })
+    }
+    // Some versions leave the end of the list out. Its pages follow the last one that it names.
+    if file.is_old {
+        let is_para = table == PARA_FORMATS
+        let next = if pages.is_empty() { u16_at(file.main, if is_para { 0x18c } else { 0x18a }) ?? 0 } else { pages[pages.len() - 1] + 1 }
+        for _ in pages.len()..u16_at(file.main, if is_para { 0x190 } else { 0x18e }) ?? 0 {
+            pages.push(next)
+            next += 1
+        }
+    }
+    pages.sort()
+    pages
+}
+
+fn read_formats(file: File, table: u64) -> Vec<Format> {
+    let is_para = table == PARA_FORMATS
+    // What comes after the positions: a place in the page, and for paragraphs their height.
+    let entry: u64 = if !is_para { 1 } else if file.is_old { 7 } else { 13 }
+    let sizes: Sizes = if !is_para { .Bytes } else if file.is_old { .Words } else { .WordsWithSize }
+    let pages = format_pages(file, table)
+    let all: Vec<Format> = []
+    for i in 0..pages.len() {
+        if i > 0 && pages[i] == pages[i - 1] { continue }
+        let start = pages[i] * PAGE
+        if !has_bytes(file.main, start, PAGE) { continue }
+        let data = file.main[start..start + PAGE]
+        let count = data[PAGE - 1].to_u64()
+        for k in 0..count {
+            let at = (count + 1) * 4 + k * entry
+            if at >= PAGE { break }
+            let from = std.bytes.load_u32_le(data, k * 4)
+            let to = std.bytes.load_u32_le(data, k * 4 + 4)
+            if from >= to { continue }
+            let r = said_in_page(data, data[at].to_u64() * 2, sizes)
+            all.push(Format { start: from, end: to, from: (start + r.start).to_u32(), to: (start + r.end).to_u32() })
+        }
+    }
+    without_overlaps(all)
+}
+
+/// How a page says the size of its entries.
+@derive(Copy)
+enum Sizes {
+    Bytes
+    Words
+    /// In words with the byte for the size, or 0 and then the size without it.
+    WordsWithSize
+}
+
+/// Where a page says what is at `place`.
+fn said_in_page(data: [u8], place: u64, sizes: Sizes) -> Range {
+    if place == 0 { return Range { start: 0, end: 0 } }
+    let start = place + 1
+    let size = data[place].to_u64()
+    match sizes {
+        .Bytes => {}
+        .Words => size = size * 2
+        .WordsWithSize => {
+            if size == 0 {
+                start = place + 2
+                size = (u8_at(data, place + 1) ?? 0) * 2
+            } else {
+                size = size * 2 - 1
+            }
+        }
+    }
+    Range { start, end: std.num.max(start, std.num.min(start + size, PAGE - 1)) }
+}
+
+/// Sorts them. Of those that overlap the first is kept, or else what is found would depend on luck.
+fn without_overlaps(all: Vec<Format>) -> Vec<Format> {
+    // The place in the list keeps equal ones in their order.
+    let order: Vec<(u32, u64)> = Vec.with_capacity(all.len())
+    for i in 0..all.len() { order.push((all[i].start, i)) }
+    order.sort()
+    let out: Vec<Format> = Vec.with_capacity(all.len())
+    let end: u32 = 0
+    for i in 0..order.len() {
+        let f = all[order[i].1]
+        if f.start < end { continue }
+        end = f.end
+        out.push(f)
+    }
+    out
+}

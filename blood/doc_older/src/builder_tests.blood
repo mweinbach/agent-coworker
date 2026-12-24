@@ -1,0 +1,504 @@
+/// Makes .doc files byte by byte for the tests, following the published layout of the format.
+namespace doc_older
+
+/// The inner documents in the order of their text.
+const BODY: u64 = 0
+const IN_FOOTNOTES: u64 = 1
+const IN_HEADERS: u64 = 2
+const IN_COMMENTS: u64 = 4
+const IN_ENDNOTES: u64 = 5
+const IN_BOXES: u64 = 6
+/// Where [[NewDoc.pictures]] start in the main stream, and where the text does.
+const PICTURES_AT: u64 = 0x600
+const TEXT_AT: u64 = 0x20000
+/// Characters that stand for something else have this change.
+const SPECIAL: [u8; 3] = [0x55, 0x08, 1]
+
+fn joined(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in items { out.push_bytes(item) }
+    out
+}
+
+fn zeros(count: u64) -> Vec<u8> { [0 for _ in 0..count] }
+
+fn b1(code: u16, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(code)
+    out.push(value)
+    out
+}
+
+/// A number of 16 bits. One below zero is given as such.
+fn half(value: i64) -> u16 { (if value < 0 { value + 65536 } else { value }).to_u16() }
+
+fn full(value: i64) -> u32 { (if value < 0 { value + 4294967296 } else { value }).to_u32() }
+
+fn b2(code: u16, value: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(code)
+    out.push_u16_le(half(value))
+    out
+}
+
+fn b4(code: u16, value: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(code)
+    out.push_u32_le(value)
+    out
+}
+
+/// A change whose size comes first.
+fn sized(code: u16, value: [u8]) -> Vec<u8> {
+    let out = b1(code, value.len.to_u8())
+    out.push_bytes(value)
+    out
+}
+
+fn shorts(values: Vec<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u16_le(half(v)) }
+    out
+}
+
+fn longs(values: Vec<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u32_le(full(v)) }
+    out
+}
+
+fn units_of(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            out.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+/// Text of 16-bit characters with its length first.
+fn wide(text: str) -> Vec<u8> {
+    let units = units_of(text)
+    let out = shorts([units.len().to_i64()])
+    for unit in units { out.push_u16_le(unit) }
+    out
+}
+
+/// A list of names with something of the same size after each.
+fn named(items: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let extra: u64 = if items.is_empty() { 0 } else { items[0].1.len() }
+    let out = shorts([-1, items.len().to_i64(), extra.to_i64()])
+    for (name, more) in items {
+        out.push_bytes(wide(name))
+        out.push_bytes(more)
+    }
+    out
+}
+
+/// The head of a record of the drawing layer.
+@derive(Copy)
+struct NewRecord { version: u32 = 0, instance: u32 = 0, kind: u16 }
+
+fn written(head: NewRecord, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le((head.instance << 4 | head.version).to_u16())
+    out.push_u16_le(head.kind)
+    out.push_u32_le(data.len.to_u32())
+    out.push_bytes(data)
+    out
+}
+
+/// Positions with something about each stretch between them.
+fn new_stretches(positions: Vec<u64>, entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in positions { out.push_u32_le(p.to_u32()) }
+    for entry in entries { out.push_bytes(entry) }
+    out
+}
+
+struct NewStyle {
+    /// Its number in every language.
+    known: i64 = 0x0ffe
+    is_para: bool = true
+    base: i64 = 0x0fff
+    name: str
+    para: Vec<u8> = []
+    chars: Vec<u8> = []
+}
+
+fn normal() -> NewStyle { NewStyle { known: 0, name: "Normal" } }
+
+fn style_sheet(list: Vec<NewStyle>) -> Vec<u8> {
+    let out = shorts([18, list.len().to_i64(), 10, 1, 91, 15, 0, 0, 0, 0])
+    for index in 0..list.len() {
+        let own = list[index].clone()
+        let parts: Vec<Vec<u8>> = []
+        if own.is_para { parts.push(joined([shorts([index.to_i64()]), own.para])) }
+        parts.push(own.chars)
+        let entry = shorts([own.known, own.base << 4 | (if own.is_para { 1 } else { 2 }), index.to_i64() << 4 | parts.len().to_i64(), 0, 0])
+        entry.push_bytes(wide(own.name))
+        entry.push_bytes([0, 0])
+        for data in parts {
+            entry.push_u16_le(data.len().to_u16())
+            entry.push_bytes(data)
+            if entry.len() % 2 == 1 { entry.push(0) }
+        }
+        out.push_u16_le(entry.len().to_u16())
+        out.push_bytes(entry)
+    }
+    out
+}
+
+fn font_list(list: Vec<str>) -> Vec<u8> {
+    let out = shorts([list.len().to_i64(), 0])
+    for name in list {
+        let entry = zeros(39)
+        if name == "Symbol" { entry[3] = 2 }
+        for unit in units_of(name) { entry.push_u16_le(unit) }
+        entry.push_bytes([0, 0])
+        out.push(entry.len().to_u8())
+        out.push_bytes(entry)
+    }
+    out
+}
+
+struct NewRun { text: str, look: Vec<u8> = [] }
+
+fn run(text: str) -> NewRun { NewRun { text: text.clone() } }
+
+fn styled(text: str, look: [u8]) -> NewRun { NewRun { text: text.clone(), look: look.to_vec() } }
+
+/// Where a run or paragraph ends, and its changes.
+struct NewFormat { end: u64, changes: Vec<u8> }
+
+struct NewStory { units: Vec<u16> = [], runs: Vec<NewFormat> = [], paras: Vec<NewFormat> = [] }
+
+struct NewTable { index: u64, data: Vec<u8> }
+
+struct NewDoc {
+    stories: Vec<NewStory>
+    tables: Vec<NewTable> = []
+    data: Vec<u8> = []
+    styles: Vec<u8>
+    /// The end of each section but the last in the body, and its changes.
+    sections: Vec<NewFormat> = []
+    last_section: Vec<u8> = []
+    settings: Vec<u8>
+    /// Bytes in the main stream that something names by place.
+    pictures: Vec<u8> = []
+    flags: u16 = 0
+    version: u16 = 0x00d9
+}
+
+fn new_doc() -> NewDoc {
+    let stories: Vec<NewStory> = []
+    for _ in 0..8 { stories.push(NewStory {}) }
+    NewDoc { stories, styles: style_sheet([normal()]), settings: zeros(544) }
+}
+
+/// Length of a story so far.
+fn NewDoc.at(d: NewDoc, story: u64) -> u64 { d.stories[story].units.len() }
+
+/// How a paragraph looks, and the character that ends it.
+struct NewPara { style: i64 = 0, changes: Vec<u8> = [], end: u16 = 0x0d }
+
+/// Adds a paragraph of runs. The last run takes the mark at the end.
+fn NewDoc.add(mut d: NewDoc, story: u64, how: NewPara, runs: Vec<NewRun>) {
+    let units = std.mem.take(mut d.stories[story].units)
+    for i in 0..runs.len() {
+        for unit in units_of(runs[i].text) { units.push(unit) }
+        if i + 1 == runs.len() { units.push(how.end) }
+        d.stories[story].runs.push(NewFormat { end: units.len(), changes: runs[i].look.clone() })
+    }
+    d.stories[story].paras.push(NewFormat { end: units.len(), changes: joined([shorts([how.style]), how.changes.clone()]) })
+    d.stories[story].units = units
+}
+
+fn NewDoc.para(mut d: NewDoc, story: u64, runs: Vec<NewRun>) { d.add(story, NewPara {}, runs) }
+
+/// A row of cells with one paragraph each.
+fn NewDoc.row(mut d: NewDoc, cells: Vec<str>, changes: [u8]) {
+    for cell in cells { d.add(BODY, NewPara { changes: b1(0x2416, 1), end: 7 }, [run(cell)]) }
+    d.add(BODY, NewPara { changes: joined([b1(0x2416, 1), b1(0x2417, 1), changes.to_vec()]), end: 7 }, [run("")])
+}
+
+fn NewDoc.table(mut d: NewDoc, index: u64, move data: Vec<u8>) { d.tables.push(NewTable { index, data }) }
+
+/// The list of pieces, after the changes that they share.
+fn piece_list(shared: Vec<Vec<u8>>, positions: Vec<u64>, pieces: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for changes in shared {
+        out.push(1)
+        out.push_u16_le(changes.len().to_u16())
+        out.push_bytes(changes)
+    }
+    let list = new_stretches(positions, pieces)
+    out.push(2)
+    out.push_u32_le(list.len().to_u32())
+    out.push_bytes(list)
+    out
+}
+
+/// A piece of the text by its place among the characters of the main stream.
+fn new_piece(at: u64, changes: i64) -> Vec<u8> { joined([[0, 0], longs([(TEXT_AT + at * 2).to_i64()]), shorts([changes])]) }
+
+/// The two streams of a document that matter most, so that tests can change them.
+struct NewStreams { main: Vec<u8>, table: Vec<u8>, data: Vec<u8> }
+
+fn NewStreams.contained(s: NewStreams) -> Vec<u8> fails { office_files.Error } {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("WordDocument", s.main)?
+    file.put("1Table", s.table)?
+    file.put("Data", s.data)?
+    file.write()?
+}
+
+fn NewDoc.write(d: NewDoc) -> Vec<u8> fails { office_files.Error } { d.streams().contained()? }
+
+fn NewDoc.streams(d: NewDoc) -> NewStreams {
+    let main = zeros(PICTURES_AT)
+    main.push_bytes(d.pictures)
+    assert main.len() <= TEXT_AT
+    main.push_bytes(zeros(TEXT_AT - main.len()))
+    let runs: Vec<NewFormat> = []
+    let paras: Vec<NewFormat> = []
+    let count: u64 = 0
+    for story in d.stories {
+        for unit in story.units { main.push_u16_le(unit) }
+        for r in story.runs { runs.push(NewFormat { end: count + r.end, changes: r.changes.clone() }) }
+        for p in story.paras { paras.push(NewFormat { end: count + p.end, changes: p.changes.clone() }) }
+        count += story.units.len()
+    }
+    // The text of all stories ends with one more mark.
+    main.push_u16_le(0x0d)
+    count += 1
+    runs.push(NewFormat { end: count, changes: [] })
+    paras.push(NewFormat { end: count, changes: [0, 0] })
+    let tables = d.tables.clone()
+    let char_pages = format_list(runs, mut main, .Chars)
+    let para_pages = format_list(paras, mut main, .Paras)
+    let ends: Vec<u64> = [0]
+    let entries: Vec<Vec<u8>> = []
+    let sections = d.sections.clone()
+    sections.push(NewFormat { end: d.at(BODY), changes: d.last_section.clone() })
+    for s in sections {
+        entries.push(joined([[0, 0], longs([main.len().to_i64()]), zeros(6)]))
+        main.push_u16_le(s.changes.len().to_u16())
+        main.push_bytes(s.changes)
+        ends.push(s.end)
+    }
+    tables.push(NewTable { index: STYLES, data: d.styles.clone() })
+    tables.push(NewTable { index: FONTS, data: font_list(["Garamond", "Symbol", "Verdana"]) })
+    tables.push(NewTable { index: SETTINGS, data: d.settings.clone() })
+    tables.push(NewTable { index: SECTIONS, data: new_stretches(ends, entries) })
+    tables.push(NewTable { index: CHAR_FORMATS, data: char_pages })
+    tables.push(NewTable { index: PARA_FORMATS, data: para_pages })
+    let has_pieces = false
+    for t in tables { if t.index == PIECES { has_pieces = true } }
+    if !has_pieces { tables.push(NewTable { index: PIECES, data: piece_list([], [0, count], [new_piece(0, 0)]) }) }
+    let table = zeros(4)
+    for t in tables {
+        let at = 0x9a + t.index * 8
+        // Lists have their levels after the end of the table.
+        let size = if t.index == LISTS { 2 + std.bytes.load_u16_le(t.data, 0).to_u64() * 28 } else { t.data.len() }
+        put_long(mut main, at, table.len())
+        put_long(mut main, at + 4, size)
+        table.push_bytes(t.data)
+    }
+    put_short(mut main, 0, 0xa5ec)
+    put_short(mut main, 2, d.version.to_u64())
+    put_short(mut main, 6, 0x0409)
+    put_short(mut main, 0x0a, (d.flags | 0x0200).to_u64())
+    for i in 0..d.stories.len() { put_long(mut main, 0x4c + i * 4, d.at(i)) }
+    // Sizes of the lists of 16-bit and 32-bit numbers before the list of tables.
+    main[0x20] = 14
+    main[0x3e] = 22
+    main[0x98] = 136
+    NewStreams { main, table, data: d.data.clone() }
+}
+
+fn put_short(mut bytes: Vec<u8>, at: u64, value: u64) {
+    bytes[at] = (value & 255).to_u8()
+    bytes[at + 1] = (value >> 8 & 255).to_u8()
+}
+
+fn put_long(mut bytes: Vec<u8>, at: u64, value: u64) {
+    put_short(mut bytes, at, value & 0xffff)
+    put_short(mut bytes, at + 2, value >> 16 & 0xffff)
+}
+
+fn put_bytes(mut bytes: Vec<u8>, at: u64, from: [u8]) { for i in 0..from.len { bytes[at + i] = from[i] } }
+
+@derive(Copy)
+enum Formats { Chars, Paras }
+
+/// Writes pages of formatting to the main stream, two entries on each, and gives their list.
+fn format_list(items: Vec<NewFormat>, mut main: Vec<u8>, kind: Formats) -> Vec<u8> {
+    let positions: Vec<u64> = [TEXT_AT]
+    let list: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let first: u64 = 0
+    while first < items.len() {
+        let count = std.num.min(items.len() - first, 2)
+        while main.len() % 512 != 0 { main.push(0) }
+        list.push(longs([(main.len() / 512).to_i64()]))
+        let page = zeros(512)
+        let free: u64 = 510
+        put_long(mut page, 0, TEXT_AT + from * 2)
+        for i in 0..count {
+            let own = items[first + i].clone()
+            put_long(mut page, (i + 1) * 4, TEXT_AT + own.end * 2)
+            from = own.end
+            let size = own.changes.len()
+            let entry: Vec<u8> = []
+            if kind is .Paras {
+                // An odd size counts words with the byte for the size, an even one without.
+                if size % 2 == 1 { entry.push(((size + 1) / 2).to_u8()) } else { entry.push_bytes([0, (size / 2).to_u8()]) }
+            } else {
+                if size == 0 { continue }
+                entry.push(size.to_u8())
+            }
+            entry.push_bytes(own.changes)
+            free = (free - entry.len()) / 2 * 2
+            put_bytes(mut page, free, entry)
+            page[(count + 1) * 4 + i * (if kind is .Paras { 13 } else { 1 })] = (free / 2).to_u8()
+        }
+        page[511] = count.to_u8()
+        positions.push(TEXT_AT + from * 2)
+        main.push_bytes(page)
+        first += count
+    }
+    new_stretches(positions, list)
+}
+
+/// One level of a list: start, number format, and text with levels as their index.
+fn new_level(start: i64, format: u8, text: str) -> Vec<u8> {
+    let changes = joined([b2(0x845e, 720), b2(0x8460, -360)])
+    joined([longs([start]), [format, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], zeros(8), [0, changes.len().to_u8(), 0, 0], changes, wide(text)])
+}
+
+/// Lists of one level each, with their number.
+fn list_table(lists: Vec<(i64, Vec<u8>)>) -> Vec<u8> {
+    let out = shorts([lists.len().to_i64()])
+    for (id, _) in lists { out.push_bytes(joined([longs([id, 0]), shorts([0xfff for _ in 0..9]), [1, 0]])) }
+    for (_, level) in lists { out.push_bytes(level) }
+    out
+}
+
+/// A row definition: edges of the cells, and for each its flags and four red borders.
+fn cells(edges: Vec<i64>, flags: Vec<i64>) -> Vec<u8> {
+    let value = joined([[flags.len().to_u8()], shorts(edges)])
+    for own in flags {
+        value.push_bytes(shorts([own, 0]))
+        for _ in 0..4 { value.push_bytes([8, 1, 6, 0]) }
+    }
+    joined([shorts([0xd608, value.len().to_i64() + 1]), value])
+}
+
+/// A picture of two pixels.
+fn small_png() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0, 0, 0, 123, 64, 232, 221]
+}
+
+/// A stored PNG with the mark that comes before the bytes.
+fn stored_png() -> Vec<u8> { written(NewRecord { instance: 0x6e0, kind: 0xf01e }, joined([[7 for _ in 0..16], [255], small_png()])) }
+
+fn options(list: Vec<(i64, i64)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (id, value) in list { out.push_bytes(joined([shorts([id]), longs([value])])) }
+    written(NewRecord { version: 3, instance: list.len().to_u32(), kind: 0xf00b }, out)
+}
+
+fn new_shape(kind: u32, id: i64, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let head = written(NewRecord { version: 2, instance: kind, kind: 0xf00a }, longs([id, 0xa00]))
+    written(NewRecord { version: 15, kind: 0xf004 }, joined([head, joined(more)]))
+}
+
+fn new_group(items: Vec<Vec<u8>>) -> Vec<u8> { written(NewRecord { version: 15, kind: 0xf003 }, joined(items)) }
+
+/// The shape that says how large its group is.
+fn group_head(id: i64) -> Vec<u8> {
+    let head = written(NewRecord { version: 2, kind: 0xf00a }, longs([id, 0x201]))
+    written(NewRecord { version: 15, kind: 0xf004 }, joined([written(NewRecord { version: 1, kind: 0xf009 }, longs([0, 0, 1000, 1000])), head]))
+}
+
+/// The drawing layer with these stored pictures and shapes of the body.
+fn new_drawings(pictures: Vec<Vec<u8>>, shapes: Vec<Vec<u8>>) -> Vec<u8> {
+    let store = written(NewRecord { version: 15, instance: pictures.len().to_u32(), kind: 0xf001 }, joined(pictures))
+    let group = new_group([group_head(1024), joined(shapes)])
+    joined([written(NewRecord { version: 15, kind: 0xf000 }, store), [0], written(NewRecord { version: 15, kind: 0xf002 }, group)])
+}
+
+/// The place of a shape in the text: its number, area, and flags.
+fn spot(id: i64, area: Vec<i64>, flags: i64) -> Vec<u8> { joined([longs([id]), longs(area), shorts([flags]), zeros(4)]) }
+
+/// A picture in the data stream, with its size in twentieths of a point and its scale in thousandths.
+fn inline_picture(size: Vec<i64>, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = zeros(68)
+    out[4] = 68
+    out[6] = 0x64
+    put_bytes(mut out, 28, shorts(size))
+    for item in more { out.push_bytes(item) }
+    put_long(mut out, 0, out.len())
+    out
+}
+
+/// A paragraph of Word 6: bytes with the mark at the end, and changes with codes of one byte.
+struct EarlyPara { text: Vec<u8>, para: Vec<u8> = [], chars: Vec<u8> = [] }
+
+fn word_6(paras: Vec<EarlyPara>) -> Vec<u8> fails { office_files.Error } {
+    let main = zeros(0x300)
+    let positions: Vec<u64> = [main.len()]
+    for p in paras {
+        main.push_bytes(p.text)
+        positions.push(main.len())
+    }
+    let length = main.len() - 0x300
+    // One page for characters and one for paragraphs, which no list names.
+    for index in 0..2 {
+        while main.len() % 512 != 0 { main.push(0) }
+        put_short(mut main, 0x18a + index * 2, main.len() / 512)
+        put_short(mut main, 0x18e + index * 2, 1)
+        let page = zeros(512)
+        let free: u64 = 510
+        for i in 0..positions.len() { put_long(mut page, i * 4, positions[i]) }
+        for i in 0..paras.len() {
+            let entry: Vec<u8> = [paras[i].chars.len().to_u8()]
+            if index == 1 {
+                let own = joined([[0, 0], paras[i].para.clone()])
+                if own.len() % 2 == 1 { own.push(0) }
+                entry = [(own.len() / 2).to_u8()]
+                entry.push_bytes(own)
+            } else {
+                entry.push_bytes(paras[i].chars)
+            }
+            free = (free - entry.len()) / 2 * 2
+            put_bytes(mut page, free, entry)
+            page[positions.len() * 4 + i * (if index == 1 { 7 } else { 1 })] = (free / 2).to_u8()
+        }
+        page[511] = paras.len().to_u8()
+        main.push_bytes(page)
+    }
+    // Fonts: a Western and a Cyrillic one.
+    let fonts: Vec<u8> = [0, 0]
+    for (set, name) in [(0u8, "Times"), (204, "Times Cyr")] {
+        fonts.push((name.len() + 6).to_u8())
+        fonts.push_bytes([0, 0, 0, set, 0])
+        fonts.push_str(name)
+        fonts.push(0)
+    }
+    put_short(mut fonts, 0, fonts.len())
+    put_long(mut main, 0x58 + FONTS * 8, main.len())
+    put_long(mut main, 0x5c + FONTS * 8, fonts.len())
+    main.push_bytes(fonts)
+    put_bytes(mut main, 0, shorts([0x25dc, 0x0065]))
+    put_bytes(mut main, 0x18, longs([0x300, 0x300 + length.to_i64()]))
+    put_long(mut main, 0x34, length)
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("WordDocument", main)?
+    file.write()?
+}

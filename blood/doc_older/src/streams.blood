@@ -1,0 +1,137 @@
+namespace doc_older
+
+/// The largest stream that is read.
+priv const MAX_STREAM: u64 = 209715200
+/// Numbers from here on stand for the end of a chain and the like.
+priv const LAST_SECTOR: u32 = 0xfffffff9
+priv const ENTRY_SIZE: u64 = 128
+priv const SMALL_SECTOR: u64 = 64
+
+/// Where a stream is.
+@derive(Copy)
+struct StreamPlace { first: u32, size: u64 }
+
+/// The streams of a compound file, whose bytes every reader takes as `file`.
+///
+/// `office_files.CompoundFile` is for files that are whole. This one takes what it can find:
+/// - macOS writes files over 7 MB that don't say where the rest of the table of sectors is. There `CompoundFile` finds no
+///   stream that goes beyond the first 7 MB.
+/// - A stream that is cut off is read as far as it goes, and so is one whose sectors belong to another too.
+/// - A folder with a bad name, a circle or the same name twice still gives the other streams.
+struct Streams {
+    sector_size: u64,
+    /// For each sector the one that follows it.
+    next: Vec<u32> = []
+    small_next: Vec<u32> = []
+    /// The stream that all small streams are in.
+    small: Vec<u8> = []
+    small_limit: u64
+    /// The streams that are in no folder.
+    entries: std.BTreeMap<str, StreamPlace> = std.BTreeMap.new()
+}
+
+fn push_numbers(bytes: [u8], mut out: Vec<u32>) {
+    for i in 0..bytes.len / 4 { out.push(std.bytes.load_u32_le(bytes, i * 4)) }
+}
+
+/// The bytes of a sector. The header takes up the place of one.
+fn sector_of(file: [u8], size: u64, index: u32) -> [u8] { part(file, (index.to_u64() + 1) * size, size) }
+
+fn open_streams(file: [u8]) -> Option<Streams> {
+    if !office_files.is_compound(file) { return .None }
+    let sector_size: u64 = match u16_at(file, 30)? {
+        9 => 512
+        12 => 4096
+        _ => return .None
+    }
+    let s = Streams { sector_size, small_limit: u32_at(file, 56)? }
+    s.read_table(file, u32_at(file, 68)?.to_u32())
+    push_numbers(s.large(file, StreamPlace { first: u32_at(file, 60)?.to_u32(), size: MAX_STREAM }), mut s.small_next)
+    s.read_folder(file, u32_at(file, 48)?.to_u32())
+    .Some(s)
+}
+
+/// Reads which sector follows which. The places of this table are in the header, and `more` starts a chain with others.
+fn Streams.read_table(mut s: Streams, file: [u8], more: u32) {
+    let count = file.len / s.sector_size
+    let tables: Vec<u32> = []
+    push_numbers(part(file, 76, 436), mut tables)
+    let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    let next = more
+    while next < LAST_SECTOR && seen.insert(next) {
+        push_numbers(sector_of(file, s.sector_size, next), mut tables)
+        next = tables.pop() catch { NotFound => LAST_SECTOR }
+    }
+    let known: Vec<u32> = []
+    for t in tables { if t < LAST_SECTOR { known.push(t) } }
+    // The files of macOS have the table in one place, so it goes on after the last sector that is known. It can miss the last
+    // sectors of the file, which are read one by one then.
+    if u32_at(file, 72) == .Some(0) && !known.is_empty() && known[known.len() - 1].to_u64() == known[0].to_u64() + known.len() - 1 {
+        for i in known.len()..std.num.min(u32_at(file, 44) ?? 0, count) {
+            let table = known[0].to_u64() + i
+            if table >= count { break }
+            known.push(table.to_u32())
+        }
+    }
+    for i in 0..std.num.min(known.len(), count) {
+        push_numbers(sector_of(file, s.sector_size, known[i]), mut s.next)
+        if s.next.len() >= count { break }
+    }
+}
+
+/// A stream in sectors of the usual size. Its chain ends when it leaves the table or has come around.
+fn Streams.large(s: Streams, file: [u8], place: StreamPlace) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let most = std.num.min(place.size, MAX_STREAM)
+    let sector = place.first
+    let left = s.next.len()
+    while sector < LAST_SECTOR && left > 0 {
+        out.push_bytes(sector_of(file, s.sector_size, sector))
+        if out.len() >= most { break }
+        sector = if sector.to_u64() < s.next.len() { s.next[sector.to_u64()] } else { LAST_SECTOR }
+        left -= 1
+    }
+    out.truncate(std.num.min(place.size, out.len()))
+    out
+}
+
+/// The entries of a folder are a tree with links to the left and right.
+fn Streams.read_folder(mut s: Streams, file: [u8], first: u32) {
+    let list = s.large(file, StreamPlace { first, size: MAX_STREAM })
+    let root = part(list, 0, ENTRY_SIZE)
+    if stream_place(root) is .Some(place) { s.small = s.large(file, place) }
+    let left: Vec<u64> = []
+    if u32_at(root, 76) is .Some(top) { left.push(top) }
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    while left.try_pop() is .Some(index) {
+        if index >= LAST_SECTOR.to_u64() || !seen.insert(index) { continue }
+        let entry = part(list, index * ENTRY_SIZE, ENTRY_SIZE)
+        if u32_at(entry, 68) is .Some(before) { left.push(before) }
+        if u32_at(entry, 72) is .Some(after) { left.push(after) }
+        let units = std.num.clamp((u16_at(entry, 64) ?? 0) / 2, 1, 32) - 1
+        if u8_at(entry, 66) != .Some(2) { continue }
+        if stream_place(entry) is .Some(place) { s.entries.insert(wide_text(entry, 0, units), place) }
+    }
+}
+
+fn stream_place(entry: [u8]) -> Option<StreamPlace> {
+    .Some(StreamPlace { first: u32_at(entry, 116)?.to_u32(), size: u32_at(entry, 120)? })
+}
+
+fn Streams.has(s: Streams, name: str) -> bool { s.entries.contains(name) }
+
+fn Streams.read(s: Streams, file: [u8], name: str) -> Option<Vec<u8>> {
+    let place = s.entries.get_cloned(name)?
+    if place.size >= s.small_limit { return .Some(s.large(file, place)) }
+    let out: Vec<u8> = []
+    let sector = place.first
+    let left = s.small_next.len()
+    while sector < LAST_SECTOR && left > 0 {
+        out.push_bytes(part(s.small, sector.to_u64() * SMALL_SECTOR, SMALL_SECTOR))
+        if out.len() >= place.size { break }
+        sector = if sector.to_u64() < s.small_next.len() { s.small_next[sector.to_u64()] } else { LAST_SECTOR }
+        left -= 1
+    }
+    out.truncate(std.num.min(place.size, out.len()))
+    .Some(out)
+}

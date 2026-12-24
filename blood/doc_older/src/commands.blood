@@ -1,0 +1,268 @@
+/// What a .doc says about its macros outside of the VBA project: their names, the shortcuts that run them, and the events that
+/// the document has code for.
+namespace doc_older
+
+/// The longest name of a macro that the format allows.
+priv const MAX_MACRO_NAME: u64 = 255
+/// More than anyone sets, and few enough to write.
+priv const MAX_MACROS: u64 = 10000
+priv const MAX_KEYS: u64 = 5000
+
+priv const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+priv const NAMESPACE: str = "xmlns:wne=\"http://schemas.microsoft.com/office/word/2006/wordml\""
+
+/// Events of a document in the order of their bits. Four bits have none.
+priv const EVENTS: [str; 15] = [
+    "DocNew", "DocOpen", "DocClose", "DocSync", "DocXmlAfterInsert", "DocXmlBeforeDelete", "", "", "DocContentControlAfterInsert",
+    "DocContentControlBeforeDelete", "DocContentControlOnExit", "DocContentControlOnEnter", "DocStoreUpdate",
+    "DocContentControlContentUpdate", "DocBuildingBlockAfterInsert",
+]
+
+/// Why the macros of a document haven't come along whole.
+priv const DAMAGED_MACROS: str = "The macros are damaged and are left out."
+priv const SIGNED: str = "The macros were signed, and the new file is not. Office may ask before it runs them."
+priv const TOOLBARS: str = "Custom toolbars are left out."
+priv const SHORTCUTS: str = "Some keyboard shortcuts are left out."
+
+/// The macros of a file. Notes about what is missing are added to `notes`.
+fn read_macros(bytes: [u8], file: File, mut notes: Vec<str>) -> Option<doc_files.wml.Macros> {
+    if !names_project(bytes) { return .None }
+    let found = vba_projects.extract_project(bytes.to_vec()) catch {
+        vba_projects.Error { .. } => {
+            notes.push("$DAMAGED_MACROS")
+            return .None
+        }
+    }
+    let .Some(project) = found else { return .None }
+    let commands = read_commands(file.table(COMMANDS))
+    if vba_projects.is_signed(bytes.to_vec()) { notes.push("$SIGNED") }
+    if commands.has_toolbars { notes.push("$TOOLBARS") }
+    if commands.has_other_keys { notes.push("$SHORTCUTS") }
+    // Older versions have shorter settings, and no such events.
+    let events = u32_at(file.table(SETTINGS), 434) ?? 0
+    .Some(doc_files.wml.Macros { project, data: macro_data(events, commands.macros), keys: commands.keys_xml() })
+}
+
+/// Whether a folder or stream of the file has a name that every project has. Most files have none, and this is much faster than
+/// opening the whole file once more.
+fn names_project(bytes: [u8]) -> bool {
+    // Names are at the start of 128 bytes that say more about them.
+    let at: u64 = 512
+    while at + 8 <= bytes.len {
+        // V, B and A in either case, or the start of _VBA_PROJECT.
+        if bytes[at + 1] == 0 && bytes[at + 3] == 0 {
+            if is_vba(bytes, at) && bytes[at + 6] == 0 || bytes[at] == '_' && is_vba(bytes, at + 2) { return true }
+        }
+        at += 128
+    }
+    false
+}
+
+fn is_vba(bytes: [u8], at: u64) -> bool { bytes[at] | 32 == 'v' && bytes[at + 2] | 32 == 'b' && bytes[at + 4] | 32 == 'a' }
+
+fn escaped(text: str) -> str { office_files.escape_attribute(text, .Word) }
+
+fn macro_data(events: u64, names: Vec<str>) -> str {
+    let out = "$HEAD<wne:vbaSuppData $NAMESPACE>"
+    let known = ""
+    for i in 0..EVENTS.len { if events >> i & 1 != 0 && EVENTS[i] != "" { known.push("<wne:event${EVENTS[i]}/>") } }
+    if !known.is_empty() { out.push("<wne:docEvents>$known</wne:docEvents>") }
+    if !names.is_empty() {
+        out.push("<wne:mcds>")
+        for name in names {
+            out.push("<wne:mcd wne:macroName=\"${escaped(std.text.upper(name))}\" wne:name=\"${escaped(name)}\" wne:bEncrypt=\"00\" wne:cmg=\"56\"/>")
+        }
+        out.push("</wne:mcds>")
+    }
+    out.push("</wne:vbaSuppData>")
+    out
+}
+
+/// What a shortcut does.
+enum Action {
+    Macro(str)
+    /// A command of Word by its number, and what it is given.
+    Command(u64, u64)
+    Type(u64)
+    Nothing
+}
+
+struct Shortcut {
+    first: u64
+    /// 0 when there is only one.
+    second: u64
+    action: Action
+}
+
+/// The commands that a file has changed.
+struct Commands {
+    macros: Vec<str> = []
+    shortcuts: Vec<Shortcut> = []
+    has_toolbars: bool = false
+    /// Shortcuts for something that isn't kept, such as a style.
+    has_other_keys: bool = false
+}
+
+/// The lists in the table of commands.
+struct CommandLists {
+    /// For each macro the numbers of its name in capitals, and of the one that is shown.
+    macros: Vec<(u64, u64)> = []
+    /// Places of shortcuts in the table.
+    keys: Vec<u64> = []
+    texts: Vec<str> = []
+    names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    has_toolbars: bool = false
+}
+
+/// Where the entries of this size are that the list at `at` has. `at` is moved behind them.
+fn next_list(data: [u8], mut at: u64, size: u64) -> Vec<u64> {
+    let claimed = (u32_at(data, at) ?? 0) * size
+    at += 4
+    let out: Vec<u64> = []
+    if at >= data.len { return out }
+    let end = at + std.num.min(claimed, data.len - at)
+    while end - at >= size {
+        out.push(at)
+        at += size
+    }
+    at = end
+    out
+}
+
+/// A text with its length in front. `at` is moved behind it.
+fn next_name(data: [u8], mut at: u64) -> Option<str> {
+    let length = u16_at(data, at)?
+    if !has_bytes(data, at + 2, length * 2) { return .None }
+    let text = wide_text(data, at + 2, length)
+    at += 2 + length * 2
+    .Some(text)
+}
+
+/// Reads the table as far as it makes sense.
+fn read_command_lists(data: [u8]) -> CommandLists {
+    let l = CommandLists {}
+    // The first byte is the version.
+    let at: u64 = 1
+    while u8_at(data, at) is .Some(kind) {
+        at += 1
+        match kind {
+            1 => {
+                for one in next_list(data, mut at, 24) { l.macros.push((u16_at(data, one + 2) ?? 0, u16_at(data, one + 4) ?? 0)) }
+            }
+            // What styles and fonts with a shortcut are called.
+            2 => {
+                let _ = next_list(data, mut at, 4)
+            }
+            3 | 4 => {
+                for one in next_list(data, mut at, 14) { l.keys.push(one) }
+            }
+            0x10 => {
+                let count = u16_at(data, at + 2) ?? 0
+                let extra = u16_at(data, at + 4) ?? 0
+                at += 6
+                for _ in 0..count {
+                    let .Some(text) = next_name(data, mut at) else { break }
+                    l.texts.push(text)
+                    at += extra
+                }
+            }
+            0x11 => {
+                let count = u16_at(data, at) ?? 0
+                at += 2
+                for _ in 0..count {
+                    let .Some(index) = u16_at(data, at) else { break }
+                    at += 2
+                    let .Some(text) = next_name(data, mut at) else { break }
+                    l.names.insert(index, text)
+                    at += 2
+                }
+            }
+            0x12 => {
+                l.has_toolbars = (u16_at(data, at + 9) ?? 0) > 0
+                break
+            }
+            _ => break
+        }
+    }
+    l
+}
+
+/// The name of a macro, if it can be one.
+fn CommandLists.name(l: CommandLists, index: u64) -> Option<str> {
+    let name = l.names.get_cloned(index)?
+    let count: u64 = 0
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { return .None }
+        count += 1
+    }
+    if count == 0 || count > MAX_MACRO_NAME { .None } else { .Some(name) }
+}
+
+fn read_commands(data: [u8]) -> Commands {
+    let lists = read_command_lists(data)
+    let out = Commands { has_toolbars: lists.has_toolbars }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..std.num.min(lists.macros.len(), MAX_MACROS) {
+        let (own, shown) = lists.macros[i]
+        // The names in capitals are the ones that count. The others may have been left behind.
+        let .Some(name) = lists.name(own) else { continue }
+        if shown < lists.texts.len() { if std.text.upper(lists.texts[shown]) == name { name = lists.texts[shown].clone() } }
+        if seen.insert(std.text.upper(name)) { out.macros.push(name) }
+    }
+    for i in 0..std.num.min(lists.keys.len(), MAX_KEYS) {
+        let key = part(data, lists.keys[i], 14)
+        let first = key_at(key, 4)
+        let value = u16_at(key, 10) ?? 0
+        let action: Action = match u16_at(key, 8) ?? 0 {
+            0 => {
+                match value & 7 {
+                    1 => .Command(value >> 3, u16_at(key, 12) ?? 0)
+                    2 => {
+                        let .Some(name) = lists.name(u16_at(key, 12) ?? 0) else { continue }
+                        .Macro(name)
+                    }
+                    7 => continue
+                    _ => {
+                        out.has_other_keys = true
+                        continue
+                    }
+                }
+            }
+            1 => .Type(u32_at(key, 10) ?? 0)
+            3 => .Nothing
+            _ => {
+                out.has_other_keys = true
+                continue
+            }
+        }
+        if first != 0 { out.shortcuts.push(Shortcut { first, second: key_at(key, 6), action }) }
+    }
+    out
+}
+
+/// The number of a key, or 0 for none.
+fn key_at(data: [u8], at: u64) -> u64 {
+    let key = u16_at(data, at) ?? 0
+    if key & 0xff == 0xff { 0 } else { key }
+}
+
+fn hex(value: u64, width: u64) -> str { std.text.fmt_hex_u64_upper(value, width) }
+
+/// The part with the shortcuts, if there are any.
+fn Commands.keys_xml(c: Commands) -> Option<str> {
+    if c.shortcuts.is_empty() { return .None }
+    let out = "$HEAD<wne:tcg $NAMESPACE><wne:keymaps>"
+    for s in c.shortcuts {
+        out.push(if s.action is .Nothing { "<wne:keymap wne:mask=\"1\"" } else { "<wne:keymap" })
+        out.push(" wne:kcmPrimary=\"${hex(s.first, 4)}\"")
+        if s.second != 0 { out.push(" wne:kcmSecondary=\"${hex(s.second, 4)}\"") }
+        match s.action {
+            .Macro(name) => out.push("><wne:macro wne:macroName=\"${escaped(name)}\"/></wne:keymap>")
+            .Command(number, value) => out.push("><wne:fci wne:fciIndex=\"${hex(number, 4)}\" wne:swArg=\"${hex(value, 4)}\"/></wne:keymap>")
+            .Type(letter) => out.push("><wne:wch wne:val=\"${hex(letter, 8)}\"/></wne:keymap>")
+            .Nothing => out.push("/>")
+        }
+    }
+    out.push("</wne:keymaps></wne:tcg>")
+    .Some(out)
+}

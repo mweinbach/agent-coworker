@@ -1,0 +1,106 @@
+namespace doc_older
+
+priv const MAX_LISTS: u64 = 4096
+/// The number that stands for no style.
+priv const NO_STYLE: u64 = 0x0fff
+
+/// The definitions of lists, and the uses of them that paragraphs name.
+struct Lists { lists: Vec<doc_files.wml.List> = [], uses: Vec<doc_files.wml.ListUse> = [] }
+
+/// Reads the level of a list at `at`, which is moved behind it.
+fn read_level(data: [u8], mut at: u64, styles: Styles) -> Option<doc_files.wml.ListLevel> {
+    let start = i32_at(data, at)?
+    let format = u8_at(data, at + 4)?
+    let flags = u8_at(data, at + 5)?
+    let follow = u8_at(data, at + 15)?
+    let chars_size = u8_at(data, at + 24)?
+    let para_size = u8_at(data, at + 25)?
+    let restart = u8_at(data, at + 26)?
+    let para_at = at + 28
+    let text_at = para_at + para_size + chars_size
+    let length = u16_at(data, text_at)?
+    let para = ParaLook {}
+    apply_para(mut para, part(data, para_at, para_size))
+    let chars = styles.look(part(data, para_at + para_size, chars_size), data[0..0], NO_STYLE).chars
+    let text = ""
+    for c in wide_text(data, text_at + 2, std.num.min(length, 255)).chars() {
+        // The number of a level stands as its index.
+        if c <= 8 { text.push("%${c + 1}") } else { text.push(std.text.from_scalar(c)) }
+    }
+    at = text_at + 2 + length * 2
+    .Some(doc_files.wml.ListLevel {
+        start, format: doc_files.wml.number_format(format), text, align: alignment(flags & 3), is_legal: flags & 4 != 0,
+        follow: match follow {
+            1 => "space"
+            2 => "nothing"
+            _ => "tab"
+        },
+        restart: if flags & 8 != 0 { .Some(restart) } else { .None }, para: para.para, chars,
+    })
+}
+
+fn read_lists(file: File, styles: Styles) -> Lists {
+    let out = Lists {}
+    let by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let (start, size) = file.place(LISTS)
+    let data = file.table(LISTS)
+    // The levels of all lists come after the table and don't count as part of it.
+    let at = start + size
+    for i in 0..std.num.min(u16_at(data, 0) ?? 0, MAX_LISTS) {
+        let head = part(data, 2 + i * 28, 28)
+        let .Some(id) = u32_at(head, 0) else { break }
+        let .Some(flags) = u8_at(head, 26) else { break }
+        let list = doc_files.wml.List {}
+        let count: u64 = if flags & 1 != 0 { 1 } else { 9 }
+        for number in 0..count {
+            let .Some(level) = read_level(file.table_stream(), mut at, styles) else { break }
+            if u16_at(head, 8 + number * 2) is .Some(style) { level.style = numbered_style(styles, style) }
+            list.levels.push(level)
+        }
+        by_id.insert(id, out.lists.len())
+        out.lists.push(list)
+    }
+    out.read_uses(file.table(LIST_USES), by_id, styles)
+    out
+}
+
+/// The style of a level, when it is numbered by a list itself.
+fn numbered_style(styles: Styles, index: u64) -> Option<str> {
+    if index == NO_STYLE || (styles.list(index).list ?? 0) == 0 { .None } else { styles.para_id(index) }
+}
+
+fn Lists.read_uses(mut l: Lists, data: [u8], by_id: std.BTreeMap<u64, u64>, styles: Styles) {
+    let count = std.num.min(u32_at(data, 0) ?? 0, MAX_LISTS)
+    let at = 4 + count * 16
+    for i in 0..count {
+        let head = part(data, 4 + i * 16, 16)
+        let .Some(id) = u32_at(head, 0) else { break }
+        let .Some(changed) = u8_at(head, 12) else { break }
+        let .Some(list) = by_id.get_cloned(id) else {
+            // Paragraphs count the uses, so one of a list that isn't there keeps its place.
+            l.uses.push(doc_files.wml.ListUse { list: l.lists.len() })
+            l.lists.push(doc_files.wml.List {})
+            continue
+        }
+        let use_of = doc_files.wml.ListUse { list }
+        at += 4
+        for _ in 0..changed {
+            let .Some(start) = i32_at(data, at) else { break }
+            let .Some(flags) = u32_at(data, at + 4) else { break }
+            at += 8
+            let look: Option<doc_files.wml.ListLevel> = .None
+            if flags & 0x20 != 0 {
+                look = read_level(data, mut at, styles)
+                if look.is_none() { break }
+            }
+            let start: Option<i64> = if flags & 0x10 != 0 { .Some(start) } else { .None }
+            use_of.changes.push(doc_files.wml.LevelChange { level: flags & 0xf, start, look })
+        }
+        l.uses.push(use_of)
+    }
+}
+
+/// How a paragraph names the use of a list. 0 is for none.
+fn Lists.number(l: Lists, index: u64, level: u64) -> doc_files.wml.ListPlace {
+    if index >= 1 && index <= l.uses.len() { doc_files.wml.ListPlace { list: index, level } } else { doc_files.wml.ListPlace { list: 0, level: 0 } }
+}

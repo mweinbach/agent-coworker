@@ -1,0 +1,254 @@
+/// The style sheet and the table of fonts.
+namespace doc_older
+
+/// More styles than Word allows.
+priv const MAX_STYLES: u64 = 4096
+/// Styles that are based on each other in more steps than these are taken for a loop.
+priv const MAX_CHAIN: u64 = 32
+
+/// The names of Word's own styles, by the number that each has in every language.
+priv const BUILT_IN: [str; 91] = [
+    "Normal", "heading 1", "heading 2", "heading 3", "heading 4", "heading 5", "heading 6", "heading 7", "heading 8",
+    "heading 9", "index 1", "index 2", "index 3", "index 4", "index 5", "index 6", "index 7", "index 8", "index 9", "toc 1",
+    "toc 2", "toc 3", "toc 4", "toc 5", "toc 6", "toc 7", "toc 8", "toc 9", "Normal Indent", "footnote text",
+    "annotation text", "header", "footer", "index heading", "caption", "table of figures", "envelope address",
+    "envelope return", "footnote reference", "annotation reference", "line number", "page number", "endnote reference",
+    "endnote text", "table of authorities", "macro", "toa heading", "List", "List Bullet", "List Number", "List 2", "List 3",
+    "List 4", "List 5", "List Bullet 2", "List Bullet 3", "List Bullet 4", "List Bullet 5", "List Number 2", "List Number 3",
+    "List Number 4", "List Number 5", "Title", "Closing", "Signature", "Default Paragraph Font", "Body Text",
+    "Body Text Indent", "List Continue", "List Continue 2", "List Continue 3", "List Continue 4", "List Continue 5",
+    "Message Header", "Subtitle", "Salutation", "Date", "Body Text First Indent", "Body Text First Indent 2", "Note Heading",
+    "Body Text 2", "Body Text 3", "Body Text Indent 2", "Body Text Indent 3", "Block Text", "Hyperlink", "FollowedHyperlink",
+    "Strong", "Emphasis", "Document Map", "Plain Text",
+]
+
+struct StyleEntry {
+    /// False for a place in the style sheet without a style that is kept.
+    is_kept: bool = false
+    kind: doc_files.wml.StyleKind = doc_files.wml.StyleKind.Paragraph
+    id: str = ""
+    name: str = ""
+    base: Option<u64> = .None
+    next: u64 = 0
+    para_changes: Vec<u8> = []
+    char_changes: Vec<u8> = []
+    /// Whether what follows is known. The styles below it have to be read before it.
+    is_settled: bool = false
+    para: ParaLook = ParaLook {}
+    chars: doc_files.wml.Chars = doc_files.wml.Chars {}
+    /// With those of the styles below it.
+    switches: Switches = Switches {}
+    /// The font and language, which text from before Unicode depends on.
+    font: Option<u64> = .None
+    language: Option<u16> = .None
+}
+
+struct Styles {
+    entries: Vec<StyleEntry> = []
+    fonts: Fonts = Fonts {}
+    /// The formatting of text that nothing says more about.
+    chars: doc_files.wml.Chars = doc_files.wml.Chars {}
+}
+
+fn read_fonts(file: File) -> Fonts {
+    let data = file.table(FONTS)
+    let f = Fonts {}
+    // The names come after what else is known about the font.
+    let at: u64 = if file.is_old { 2 } else { 4 }
+    let end = if file.is_old { std.num.min(u16_at(data, 0) ?? 0, data.len) } else { data.len }
+    while at < end && f.list.len() < MAX_STYLES {
+        let size = data[at].to_u64() + 1
+        let entry = part(data, at, size)
+        let page: Option<u16> = if u8_at(entry, 4) is .Some(charset) { code_pages.page_of_charset(charset.to_u8()) } else { .None }
+        let name = if file.is_old {
+            let bytes = rest(entry, 6)
+            let length: u64 = 0
+            while length < bytes.len && bytes[length] != 0 { length += 1 }
+            code_pages.decode_page(bytes[..length], if page == .Some(code_pages.SYMBOLS) { code_pages.WESTERN } else { page ?? code_pages.WESTERN })
+        } else {
+            text_before(wide_text(entry, 40, std.num.max(size, 40) / 2 - 20), "\0")
+        }
+        f.list.push(Font { name: trimmed(name), page })
+        at += size
+    }
+    f
+}
+
+fn read_styles(file: File) -> Styles {
+    let data = file.table(STYLES)
+    let header = u16_at(data, 0) ?? 0
+    let info = part(data, 2, header)
+    let base = u16_at(info, 2) ?? 0
+    let s = Styles { fonts: read_fonts(file) }
+    s.chars.fonts = doc_files.wml.Fonts {
+        latin: s.usual_font(info, 12), east_asia: s.usual_font(info, 14), other: s.usual_font(info, 16), complex: s.usual_font(info, 18),
+    }
+    s.chars.size = .Some(20)
+    s.chars.size_complex = .Some(20)
+    let ids = doc_files.wml.StyleIds.new()
+    let at = 2 + header
+    for _ in 0..std.num.min(u16_at(info, 0) ?? 0, MAX_STYLES) {
+        let .Some(size) = u16_at(data, at) else { break }
+        s.entries.push(read_style(part(data, at + 2, size), base, file.is_old, mut ids) ?? StyleEntry {})
+        at += 2 + size
+    }
+    s.settle()
+    s
+}
+
+fn Styles.usual_font(s: Styles, info: [u8], at: u64) -> Option<str> { s.fonts.name(u16_at(info, at)?) }
+
+fn read_style(entry: [u8], base_size: u64, is_old: bool, mut ids: doc_files.wml.StyleIds) -> Option<StyleEntry> {
+    let built_in = u16_at(entry, 0)? & 0x0fff
+    let kind_and_base = u16_at(entry, 2)?
+    let parts_and_next = u16_at(entry, 4)?
+    let kind: doc_files.wml.StyleKind = match kind_and_base & 0xf {
+        1 => .Paragraph
+        2 => .Character
+        // What the styles of tables and lists do is also said by the tables and lists themselves.
+        _ => return .None
+    }
+    let at = std.num.max(base_size, 6)
+    let length = if is_old { u8_at(entry, at)? } else { u16_at(entry, at)? }
+    let all_names = if is_old { code_pages.decode_page(part(entry, at + 1, length), code_pages.WESTERN) } else { wide_text(entry, at + 2, length) }
+    at += if is_old { length + 2 } else { length * 2 + 4 }
+    // Other names for the style come after a comma.
+    let own = trimmed(text_before(all_names, ","))
+    let name = if built_in < 91 { "${BUILT_IN[built_in]}" } else if own.is_empty() { "Style" } else { own }
+    let parts: Vec<Vec<u8>> = [[], []]
+    for i in 0..std.num.min(parts_and_next & 0xf, 2) {
+        at += at % 2
+        let .Some(size) = u16_at(entry, at) else { break }
+        // A paragraph style has its own number in front of its changes.
+        let skip: u64 = if i == 0 && kind == .Paragraph { 2 } else { 0 }
+        let changes = rest(part(entry, at + 2, size), skip)
+        parts[i] = if is_old { translated(changes) } else { changes.to_vec() }
+        at += 2 + size
+    }
+    let base = kind_and_base >> 4
+    let first = std.mem.take(mut parts[0])
+    let is_para = kind == .Paragraph
+    .Some(StyleEntry {
+        is_kept: true, kind, id: ids.next(name), name, base: if base == 0x0fff { .None } else { .Some(base) }, next: parts_and_next >> 4,
+        char_changes: if is_para { std.mem.take(mut parts[1]) } else { first.clone() }, para_changes: if is_para { first } else { [] },
+    })
+}
+
+fn Styles.has(s: Styles, index: u64) -> bool { if index < s.entries.len() { s.entries[index].is_kept } else { false } }
+
+/// Reads every style after the ones that it is based on.
+fn Styles.settle(mut s: Styles) {
+    for i in 0..s.entries.len() {
+        let chain: Vec<u64> = []
+        let next: Option<u64> = .Some(i)
+        while next is .Some(at) {
+            if !s.has(at) || chain.len() >= MAX_CHAIN { break }
+            if s.entries[at].is_settled { break }
+            chain.push(at)
+            next = s.entries[at].base
+        }
+        // A chain that doesn't end is a loop. Its last style stands alone.
+        if chain.len() >= MAX_CHAIN { s.entries[chain[chain.len() - 1]].base = .None }
+        for k in 0..chain.len() { s.settle_one(chain[chain.len() - 1 - k]) }
+    }
+}
+
+fn Styles.settle_one(mut s: Styles, index: u64) {
+    if s.entries[index].is_settled { return }
+    let e = std.mem.replace(mut s.entries[index], StyleEntry {})
+    let look = CharLook {}
+    let under = Switches {}
+    let is_based = false
+    let base = e.base ?? index
+    if base != index && s.has(base) { is_based = s.entries[base].kind == e.kind && s.entries[base].is_settled }
+    if is_based {
+        under = s.entries[base].switches
+        look.traits.font = s.entries[base].font
+        look.traits.language = s.entries[base].language
+        e.para.list = s.entries[base].para.list
+        e.para.level = s.entries[base].para.level
+    }
+    apply_chars(mut look, e.char_changes, s, Below { switches: under, is_style: true })
+    apply_para(mut e.para, e.para_changes)
+    // Off unless a file says so, while the newer format has it on.
+    if !is_based && e.para.para.widow_control.is_none() { e.para.para.widow_control = .Some(false) }
+    settle_frame(mut e.para.para)
+    e.switches = switches_of(look.chars).over(under)
+    e.font = look.traits.font
+    e.language = look.traits.language
+    e.chars = std.mem.replace(mut look.chars, doc_files.wml.Chars {})
+    e.is_settled = true
+    s.entries[index] = e
+}
+
+/// What a style and those below it say.
+fn Styles.switches(s: Styles, index: u64) -> Switches { if s.has(index) { s.entries[index].switches } else { Switches {} } }
+
+fn Styles.id(s: Styles, index: u64, kind: doc_files.wml.StyleKind) -> Option<str> {
+    if !s.has(index) { return .None }
+    if s.entries[index].kind == kind { .Some(s.entries[index].id.clone()) } else { .None }
+}
+
+/// The paragraph style with this number, or the one for paragraphs that name none.
+fn Styles.para_id(s: Styles, index: u64) -> Option<str> {
+    let own = s.id(index, .Paragraph)
+    if own.is_some() { own } else { s.id(0, .Paragraph) }
+}
+
+fn Styles.char_id(s: Styles, index: u64) -> Option<str> {
+    let id = s.id(index, .Character)?
+    // This one means no style.
+    if id == "DefaultParagraphFont" { .None } else { .Some(id) }
+}
+
+/// The list and the level of a paragraph style.
+@derive(Copy)
+struct StyleList { list: Option<u64> = .None, level: Option<u64> = .None }
+
+fn Styles.list(s: Styles, index: u64) -> StyleList {
+    if !s.has(index) { return StyleList {} }
+    StyleList { list: s.entries[index].para.list, level: s.entries[index].para.level }
+}
+
+/// The formatting of text in a paragraph of this style. `own` applies before `piece`.
+fn Styles.look(s: Styles, own: [u8], piece: [u8], para_style: u64) -> CharLook {
+    let look = CharLook {}
+    let below = Below { switches: s.switches(para_style) }
+    if s.has(para_style) {
+        look.traits.font = s.entries[para_style].font
+        look.traits.language = s.entries[para_style].language
+    }
+    apply_chars(mut look, own, s, below)
+    if !piece.is_empty() { apply_chars(mut look, piece, s, below) }
+    look
+}
+
+/// The styles for the new document.
+fn Styles.write(s: Styles, lists: Lists) -> Vec<doc_files.wml.Style> {
+    let out: Vec<doc_files.wml.Style> = []
+    let has_normal = false
+    for e in s.entries {
+        if !e.is_kept { continue }
+        let para = e.para.para.clone()
+        if e.para.list is .Some(list) { para.list = .Some(lists.number(list, e.para.level ?? 0)) }
+        let based_on: Option<str> = if e.base is .Some(base) { s.other_id(base, e) } else { .None }
+        let next: Option<str> = if e.kind == .Paragraph { s.other_id(e.next, e) } else { .None }
+        has_normal = has_normal || e.name == "Normal"
+        out.push(doc_files.wml.Style {
+            kind: e.kind, id: e.id.clone(), name: e.name.clone(), based_on, next, para, chars: e.chars.clone(),
+            is_default: e.name == "Normal" || e.name == "Default Paragraph Font",
+        })
+    }
+    if !has_normal {
+        out.push(doc_files.wml.Style {
+            kind: .Paragraph, id: "Normal", name: "Normal", is_default: true, para: doc_files.wml.Para { widow_control: .Some(false) },
+        })
+    }
+    out
+}
+
+/// The id of a style of the same kind that isn't this one.
+fn Styles.other_id(s: Styles, index: u64, than: StyleEntry) -> Option<str> {
+    let id = s.id(index, than.kind)?
+    if id == than.id { .None } else { .Some(id) }
+}

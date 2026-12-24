@@ -1,0 +1,161 @@
+namespace doc_older
+
+priv const MAX_SECTIONS: u64 = 10000
+
+struct SectionSetup {
+    /// Where the section ends in the body.
+    end: u64
+    page: doc_files.wml.Section = doc_files.wml.Section {}
+    /// Which headers and footers the file has for it, for versions that store only those.
+    bands: u64 = 0
+}
+
+fn read_sections(file: File) -> Vec<SectionSetup> {
+    let data = file.table(SECTIONS)
+    let list = stretches(data, 12)
+    let out: Vec<SectionSetup> = []
+    let end: u64 = 0
+    for i in 0..std.num.min(list.count, MAX_SECTIONS) {
+        let range = list.range(data, i)
+        // Sections that end before the one above belong to a damaged list.
+        if range.end <= end { continue }
+        end = range.end
+        let setup = SectionSetup { end }
+        let place = u32_at(list.about(data, i), 2) ?? 0xffffffff
+        if place != 0xffffffff {
+            let changes = part(file.main, place + 2, u16_at(file.main, place) ?? 0)
+            if file.is_old { setup.apply_all(translated(changes)) } else { setup.apply_all(changes) }
+        }
+        out.push(setup)
+    }
+    out
+}
+
+/// What several changes say together.
+struct SectionReader {
+    is_restarted: bool = false
+    start: u64 = 0
+    lines: doc_files.wml.LineNumbers = doc_files.wml.LineNumbers { every: 0, start: 1, distance: 0, restart: "newPage" }
+    columns: Vec<doc_files.wml.Column> = []
+    is_even: bool = true
+    grid_kind: u64 = 0
+    grid_pitch: i64 = 0
+}
+
+fn SectionSetup.apply_all(mut s: SectionSetup, changes: [u8]) {
+    let reader = SectionReader {}
+    let at: u64 = 0
+    while next_change(changes, mut at) is .Some(change) {
+        if change.code == 0x3014 {
+            s.bands = change.byte(changes)
+        } else if !reader.apply(changes, change) && !apply_borders(mut s.page, changes, change) {
+            apply_page(mut s.page, changes, change)
+        }
+    }
+    if reader.is_restarted { s.page.page_start = .Some(reader.start) }
+    if reader.lines.every > 0 { s.page.line_numbers = .Some(reader.lines) }
+    if !reader.is_even { s.page.uneven = reader.columns }
+    let kind = match reader.grid_kind {
+        1 => "linesAndChars"
+        2 => "lines"
+        3 => "snapToChars"
+        _ => return
+    }
+    if reader.grid_pitch > 0 { s.page.grid = .Some(doc_files.wml.Grid { kind, pitch: reader.grid_pitch }) }
+}
+
+fn SectionReader.apply(mut r: SectionReader, data: [u8], change: PropertyChange) -> bool {
+    match change.code {
+        0xf203 | 0xf204 => {
+            let index = change.byte(data)
+            let size = i16_at(change.value(data), 1) ?? 0
+            if index < 45 {
+                for _ in r.columns.len()..=index { r.columns.push(doc_files.wml.Column { width: 0, space: 0 }) }
+                if change.code == 0xf203 { r.columns[index].width = size } else { r.columns[index].space = size }
+            }
+        }
+        0x3005 => r.is_even = change.is_on(data)
+        0x3011 => r.is_restarted = change.is_on(data)
+        0x501c => r.start = change.word(data)
+        0x7044 => r.start = change.long(data).to_u64()
+        0x3013 => {
+            r.lines.restart = match change.byte(data) {
+                1 => "newSection"
+                2 => "continuous"
+                _ => "newPage"
+            }
+        }
+        0x5015 => r.lines.every = change.word(data).to_i64()
+        0x9016 => r.lines.distance = change.number(data)
+        0x501b => r.lines.start = std.num.min(change.word(data) + 1, 65535).to_i64()
+        0x9031 => r.grid_pitch = change.number(data)
+        0x5032 => r.grid_kind = change.word(data)
+        _ => return false
+    }
+    true
+}
+
+fn apply_borders(mut page: doc_files.wml.Section, data: [u8], change: PropertyChange) -> bool {
+    let value = change.value(data)
+    match change.code {
+        0x702b | 0xd234 => page.borders.top = if change.code == 0x702b { short_border(value) } else { long_border(value) }
+        0x702c | 0xd235 => page.borders.left = if change.code == 0x702c { short_border(value) } else { long_border(value) }
+        0x702d | 0xd236 => page.borders.bottom = if change.code == 0x702d { short_border(value) } else { long_border(value) }
+        0x702e | 0xd237 => page.borders.right = if change.code == 0x702e { short_border(value) } else { long_border(value) }
+        0x522f => {
+            page.borders_on = match change.word(data) & 7 {
+                1 => "firstPage"
+                2 => "notFirstPage"
+                _ => "allPages"
+            }
+            page.is_border_from_page = change.word(data) >> 5 & 7 == 1
+        }
+        _ => return false
+    }
+    true
+}
+
+fn apply_page(mut page: doc_files.wml.Section, data: [u8], change: PropertyChange) {
+    let number = change.number(data)
+    // Most sizes can't be below zero, and may be larger than a number with a sign can say.
+    let size = change.word(data).to_i64()
+    let is_on = change.is_on(data)
+    match change.code {
+        0x3009 => {
+            page.start = match change.byte(data) {
+                0 => "continuous"
+                1 => "nextColumn"
+                3 => "evenPage"
+                4 => "oddPage"
+                _ => "nextPage"
+            }
+        }
+        0x300a => page.has_title_page = is_on
+        0x500b => page.columns = std.num.min(change.word(data) + 1, 45)
+        0x900c => page.column_gap = number
+        0x3019 => page.has_column_line = is_on
+        0x300e => page.page_format = .Some(doc_files.wml.number_format(change.byte(data)))
+        0xb017 => page.header = size
+        0xb018 => page.footer = size
+        0x301a => {
+            page.vertical = match change.byte(data) {
+                1 => .Some("center")
+                2 => .Some("both")
+                3 => .Some("bottom")
+                _ => .None
+            }
+        }
+        0x301d => page.is_landscape = change.byte(data) == 2
+        0xb01f => page.width = size
+        0xb020 => page.height = size
+        0x9023 => page.margins.top = number
+        0xb021 => page.margins.left = size
+        0x9024 => page.margins.bottom = number
+        0xb022 => page.margins.right = size
+        0xb025 => page.gutter = size
+        0x3228 => page.is_rtl = is_on
+        0x5040 => page.footnote_format = .Some(doc_files.wml.number_format(change.byte(data)))
+        0x5042 => page.endnote_format = .Some(doc_files.wml.number_format(change.byte(data)))
+        _ => {}
+    }
+}

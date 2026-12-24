@@ -197,7 +197,7 @@ fn read_chosen(file: str, data: Option<str>) -> sheet_model.Workbook fails { Err
 fn read_book(move bytes: Vec<u8>, file: str) -> sheet_model.Workbook fails { Error } {
     let progress = office_files.Progress.new()
     if starts_with_bytes(bytes, OLD_FILE) { fail error(OTHER_FORMAT) }
-    if starts_with_bytes(bytes, "PK") {
+    if office_files.is_zip(bytes) {
         let package = office_files.Package.open(move bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
         if package.has("content.xml") || package.has("xl/workbook.bin") { fail error(OTHER_FORMAT) }
         let own = sheet_files.XlsxFile.from_package(move package, progress) catch { sheet_files.Error { message } => fail error(message) }

@@ -243,7 +243,10 @@ fn TextLines.rows(l: TextLines) -> u64 {
 
 fn TextLines.text_of(l: TextLines, p: TextPiece) -> view str { l.store.texts[p.text] }
 
-/// The file. It fails to be in the old encoding when that has no room for a character, and is Unicode then.
+/// Without this, Excel reads a text in Unicode as if it were in the old encoding of Windows.
+const UNICODE_MARK: str = "\u{feff}"
+
+/// The file. When the old encoding has no room for a character, it becomes Unicode with a mark that says so.
 fn TextLines.to_bytes(l: TextLines) -> Vec<u8> {
     let size = l.preamble.len()
     for p in l.pieces { size += l.text_of(p).len() + l.end.len() }
@@ -262,7 +265,7 @@ fn TextLines.to_bytes(l: TextLines) -> Vec<u8> {
     }
     match l.encoding {
         .Unicode => std.bytes.of_str(text[0..size])
-        .Windows => to_windows_text(text[0..size]) ?? std.bytes.of_str(text[0..size])
+        .Windows => to_windows_text(text[0..size]) ?? std.bytes.of_str("$UNICODE_MARK${text[0..size]}")
         .WideLow => to_wide(text[0..size], .WideLow)
         .WideHigh => to_wide(text[0..size], .WideHigh)
     }

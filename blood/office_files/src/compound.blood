@@ -96,6 +96,11 @@ pub struct CompoundFile {
 /// Whether these are the first bytes of a compound file.
 pub fn is_compound(bytes: [u8]) -> bool { starts_with(bytes, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") }
 
+/// Whether these are the first bytes of a ZIP file. "PK" alone can be how a text starts.
+pub fn is_zip(bytes: [u8]) -> bool {
+    starts_with(bytes, b"PK\x03\x04") || starts_with(bytes, b"PK\x05\x06") || starts_with(bytes, b"PK\x07\x08")
+}
+
 fn broken(why: str) -> Error { error("The compound file is damaged: $why") }
 
 /// An empty file.

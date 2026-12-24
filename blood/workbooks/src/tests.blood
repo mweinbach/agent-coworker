@@ -44,6 +44,17 @@ test "the content decides about the format" {
     }
 }
 
+test "a text that starts like a ZIP file is a text" {
+    assert kind_words(b"PK,name\n1,a\n", "keys.csv") == "${sheet_model.FileKind.Csv}"
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = edit_file(
+            b"PK,name\n1,a\n".to_vec(), "keys.csv", "keys.csv", sheet_edit.parse_ops(std.json.Value.parse(r#"[{"op":"set","range":"B2","value":"b"}]"#)?)?, .None
+            Clock {}, office_files.Progress.new(), mut drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        )?
+        assert std.bytes.to_str(made.bytes)? == "PK,name\n1,b\n"
+    }
+}
+
 test "files that are no workbook say what they are" {
     provide { std.sys.Host } {
         assert kind_words(office_fixtures.bytes("macros.doc")?, "a.xls") == "The file is a Word document, not a spreadsheet."

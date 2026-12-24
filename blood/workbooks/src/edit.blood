@@ -67,7 +67,7 @@ fn give_books(mut e: sheet_edit.Editor, ops: [sheet_edit.EditOp], clock: Clock, 
         // The editor says what is wrong with the text.
         let read: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(sheet_model.trim(data), .Standard)
         let .Ok(bytes) = read else { continue }
-        if !office_files.is_compound(bytes) && !is_zip(bytes) { continue }
+        if !office_files.is_compound(bytes) && !office_files.is_zip(bytes) { continue }
         if given.get_cloned(file) is .Some(other) {
             if other == data { continue }
             fail error("Two different files have the name $file. Read them in two calls.")

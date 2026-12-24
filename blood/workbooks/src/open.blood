@@ -76,7 +76,7 @@ struct Found {
 fn look_at(move bytes: Vec<u8>, file_name: str) -> Found fails { Error } {
     // Whether there is a workbook in a compound file turns out when it is read.
     if office_files.is_compound(bytes) { return Found { kind: .Xls, bytes } }
-    if is_zip(bytes) {
+    if office_files.is_zip(bytes) {
         let package = open_package(bytes)?
         return Found { kind: kind_of_package(package)?, package: .Some(package) }
     }

@@ -28,6 +28,7 @@
 ///   callers get the name of a part.
 /// - XML that is damaged is refused as in `sheet_files`. Rust takes what it can read of some.
 /// - A new workbook with the name of an old one can be saved in its own format under a right name. Rust refuses every name.
+/// - A text that starts with "PK" is a text. Rust takes it for a damaged ZIP file.
 /// - A range may be only the name of a sheet, as the description of the tool says.
 /// - A PDF of some pages draws only those, and it knows the number of all pages in a workbook with more than 2,000.
 /// - A file that is saved in its own format without a change comes back as it is.

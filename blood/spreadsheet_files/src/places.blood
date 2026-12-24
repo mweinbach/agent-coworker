@@ -34,8 +34,7 @@ pub fn read_kind(path: str) -> Option<protocol.WorkbookKind> {
 
 /// Whether the bytes can be those of a text file. A workbook can have the name of one.
 fn is_text(bytes: [u8]) -> bool {
-    !office_files.is_compound(bytes) && !std.bytes.starts_with(bytes, b"PK\x03\x04") && !std.bytes.starts_with(bytes, b"PK\x05\x06")
-        && !std.bytes.starts_with(bytes, b"%PDF-")
+    !office_files.is_compound(bytes) && !office_files.is_zip(bytes) && !std.bytes.starts_with(bytes, b"%PDF-")
 }
 
 /// The real path of a file that has to be in the folder `cwd`, with all links followed.

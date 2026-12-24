@@ -99,9 +99,12 @@ test "Windows text stays in its encoding" {
     let first = f.version()
     let _ = f.does(r#"{"op":"set","range":"B3","value":"Crème – €"}"#)?
     assert f.save() == b"name,note\n\x80 5,\x93old\x94 \x96\nx,Cr\xE8me \x96 \x80\n".to_vec()
-    // Text it has no room for makes the file Unicode, with the old text intact.
+    // Text it has no room for makes the file Unicode, with the old text intact and a mark for Excel.
     let _ = f.does(r#"{"op":"set","range":"B3","value":"→"}"#)?
-    assert f.text() == "name,note\n€ 5,“old” –\nx,→\n"
+    assert f.text() == "\u{feff}name,note\n€ 5,“old” –\nx,→\n"
+    let again = TextFile.open(f.save(), "a.csv", office_files.Progress.new())?
+    let _ = again.does(r#"{"op":"set","range":"B3","value":"y"}"#)?
+    assert again.text() == "\u{feff}name,note\n€ 5,“old” –\nx,y\n"
     assert f.restore(first) && f.save() == source
 }
 

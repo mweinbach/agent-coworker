@@ -15,7 +15,7 @@ pub fn kind(bytes: [u8], file_name: str) -> sheet_model.FileKind fails { Error }
         check_compound(bytes.to_vec())?
         return .Xls
     }
-    if is_zip(bytes) { return kind_of_package(open_package(bytes.to_vec())?)? }
+    if office_files.is_zip(bytes) { return kind_of_package(open_package(bytes.to_vec())?)? }
     check_text(bytes, file_name)?
     .Csv
 }
@@ -43,7 +43,7 @@ pub fn check_in_place(bytes: [u8], file_name: str) fails { Error } {
 
 /// The picture or other part of a file that a drawing names. An open workbook has [[OpenBook.part]].
 pub fn part_bytes(bytes: [u8], part: str) -> Option<Vec<u8>> {
-    if !is_zip(bytes) { return .None }
+    if !office_files.is_zip(bytes) { return .None }
     let package = office_files.Package.open(bytes.to_vec(), .Sheet) catch { office_files.Error { .. } => return .None }
     part_of(package, part)
 }
@@ -51,8 +51,6 @@ pub fn part_bytes(bytes: [u8], part: str) -> Option<Vec<u8>> {
 fn part_of(package: office_files.Package, part: str) -> Option<Vec<u8>> {
     .Some(package.read(part) catch { office_files.Error { .. } => return .None })
 }
-
-fn is_zip(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"PK") }
 
 fn open_package(move bytes: Vec<u8>) -> office_files.Package fails { Error } {
     office_files.Package.open(bytes, .Sheet) catch { office_files.Error { message } => fail plain(message) }

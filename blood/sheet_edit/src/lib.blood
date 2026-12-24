@@ -62,6 +62,8 @@
 /// - A table that grows into the filter of its sheet takes it away, as a new one does, and the rows that it hid are shown.
 /// - A workbook with a digital signature is not changed, as with documents and slides. Rust saves it with a broken one.
 /// - In a text file, a row that says the same as a changed one stays as it is written. Rust can give it the quotes of the other.
+/// - A text file in the encoding of Windows that gets a character it has no room for becomes UTF-8 with a mark at its start. Rust
+///   leaves the mark out, and Excel then shows other letters for all accents.
 /// - A call can add at most 60 million empty fields to a text file. Rust has no limit.
 /// - A table whose row of totals is deleted with its row of the sheet has none anymore. In Rust its last row of data becomes it.
 /// - The operations of a call touch at most 60,000,000 cells together, and a range is sorted by at most 64 levels, as in Excel.

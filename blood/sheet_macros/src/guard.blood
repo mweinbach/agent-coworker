@@ -85,7 +85,7 @@ fn Book.guard_part(b: Book, id: u32, part: str) fails { vba.Fault } {
 
 /// Fails when cells are locked on a protected sheet.
 fn Book.guard_cells(b: Book, index: u64, area: sheet_model.Area) fails { vba.Fault } {
-    if !b.is_guarded(index) || b.is_open(index, area) { return }
+    if !b.is_guarded(index) || (b.is_open(index, area) && !b.is_in_fixed_pivot(index, area)) { return }
     fail sheet_locked(b.editor.book.sheets[index].name)
 }
 
@@ -186,7 +186,7 @@ fn Book.guard(b: Book, op: std.json.Value) fails { vba.Fault } {
     let changes_sheets = match name {
         "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" => true
         "sheet_view" => has_field(op, "hidden")
-        _ => false
+        _ => adds_pivot_sheet(op, name)
     }
     if changes_sheets && b.editor.book.lock.structure { fail vba.Fault.application(SHEETS_LOCKED) }
     let has_protection = false
@@ -197,7 +197,7 @@ fn Book.guard(b: Book, op: std.json.Value) fails { vba.Fault } {
     let is_look = part.is_none() && field_is(op, "what", "formats")
     if is_look { part = .Some("format_cells") }
     if part is .Some(own) {
-        if b.guarded_index(op, name) is .Some(index) { b.guard_part(b.ids[index], own)? }
+        if !b.guard_pivots(op, name)? { if b.guarded_index(op, name) is .Some(index) { b.guard_part(b.ids[index], own)? } }
         if is_look { b.guard_formats(op)? }
         if name == "format" {
             if place_in(op, "range") is .Some(place) { if b.named_index(place.sheet) is .Some(index) { b.guard_lock(index, place.area, op)? } }

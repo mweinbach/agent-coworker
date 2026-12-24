@@ -88,6 +88,7 @@ fn range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
     if place_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     if size_get(mut m, range, name)? is .Some(found) { return found }
     if look_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if pivot_group_get(mut m, ask, range, name, mut args)? { return .Bool(true) }
     if sheet_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     if drawing_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     if pivot_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }

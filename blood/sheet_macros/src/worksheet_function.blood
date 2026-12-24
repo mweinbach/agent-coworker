@@ -88,6 +88,7 @@ fn worksheet_function(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, 
 
 /// The value or the cells of a formula, as `[A1]` and Evaluate give them.
 fn evaluate_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: str) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
     let text = without_equals(given.trim())
     if try { sheet_range(mut m, ask, m.app.active, text)? } is .Ok(range) { return range_value(mut m, range) }
     sheet_formulas.check(text) catch { sheet_formulas.Error { message } => fail vba.Fault.application(message) }

@@ -1,0 +1,84 @@
+/// What macros do with pivot tables where Rust does something else, and what stays safe.
+namespace sheet_macros
+
+/// What a macro printed that ran on the workbook of the fixtures, or the error it ended with.
+fn pivot_lines(code: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    lines_with(pivot_book()?, code)
+}
+
+fn lines_with(book: Vec<u8>, code: str) -> str {
+    let heard = Heard {}
+    let own = "Function Regions() As PivotTable\nSet Regions = Sheets(\"Other\").PivotTables(\"Regions\")\nEnd Function\nSub Main()\n$code\nEnd Sub"
+    let done = try code_of(modules_with(own)).run(book.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, FIXTURE_LIMITS, 7)
+    if done is .Err(fault) { heard.lines.push(fault.text.clone()) }
+    std.text.join(heard.lines, "|")
+}
+
+test "the filters of a field are a known type" {
+    provide { std.sys.Host } {
+        let code = "Dim f As PivotFilter, all As PivotFilters\nSet all = Regions.PivotFields(\"Region\").PivotFilters\nSet f = all.Add2(15, , \"East\")\nDebug.Print f.Value1; all.Count"
+        assert pivot_lines(code)? == "East 1 "
+    }
+}
+
+test "numbers and dates in groups can get other steps" {
+    provide { std.sys.Host } {
+        let head = "Dim c As PivotField\nRegions.PivotFields(\"Product\").Orientation = 0\nRegions.PivotFields(\"Region\").Orientation = 0\nSet c = Regions.PivotFields(\"Count\")\nc.Orientation = 1\nSheets(\"Other\").Range(\"A9\").Group 1, 6, 3\n"
+        assert pivot_lines("${head}Sheets(\"Other\").Range(\"A9\").Group By:=2\nDebug.Print c.PivotItems(2).Name")? == "1-2"
+        let dates = "Dim d As PivotField\nRegions.PivotFields(\"Product\").Orientation = 0\nSet d = Regions.PivotFields(\"Day\")\nd.Orientation = 1\nRegions.PivotFields(\"Region\").Orientation = 0\nSheets(\"Other\").Range(\"A8\").Group Periods:=Array(False, False, False, False, True, False, True)\nDebug.Print Regions.RowFields.Count\nSheets(\"Other\").Range(\"A8\").Group Periods:=Array(False, False, False, False, False, True, False)\nDebug.Print Regions.RowFields.Count"
+        assert pivot_lines(dates)? == " 2 | 1 "
+    }
+}
+
+test "a group of labels needs some, and nothing else" {
+    provide { std.sys.Host } {
+        let head = "Regions.PivotFields(\"Product\").Orientation = 0\n"
+        assert pivot_lines("${head}Sheets(\"Other\").Range(\"A7\").Group\nDebug.Print 1")? == "Select the items that should be in the group."
+        assert pivot_lines("${head}Sheets(\"Other\").Range(\"A8:A9\").Group True, True\nDebug.Print Regions.RowFields.Count")? == " 2 "
+    }
+}
+
+test "a field that is added to a list leaves the one where it was" {
+    provide { std.sys.Host } {
+        let code = "Regions.AddFields \"Product\"\nDebug.Print Regions.RowFields.Count; Regions.ColumnFields.Count; Regions.PageFields.Count\nRegions.AddFields \"Day\", , , True\nDebug.Print Regions.RowFields.Count; Regions.PageFields.Count\nRegions.AddFields \"Day\", \"Day\""
+        assert pivot_lines(code)? == " 1  0  1 | 2  0 |\"Day\" can only be in one place: the rows, the columns, or the filters."
+    }
+}
+
+test "the place of the data can name the file" {
+    provide { std.sys.Host } {
+        for source in ["[Test.xlsm]Data!R1C8:R9C12", "'[Test.xlsm]Data'!R1C8:R9C12", "Data!R1C8:R9C12", "[Test.xlsm]Data!H1:L9"] {
+            let code = "Dim t\nSet t = ThisWorkbook.PivotCaches.Create(1, \"$source\").CreatePivotTable(\"[Test.xlsm]Other!R30C1\", \"New\")\nDebug.Print t.SourceData; t.TableRange1.Row"
+            assert pivot_lines(code)? == "Data!R1C8:R9C12 30 "
+        }
+    }
+}
+
+test "a change that fails changes nothing" {
+    provide { std.sys.Host } {
+        let code = "Dim v\nSet v = Regions.DataFields(1)\nOn Error Resume Next\nv.Name = \"Region\"\nDebug.Print Err.Number; Regions.DataFields.Count; v.Name\nErr.Clear\nRegions.AddFields Array(\"Product\", \"Nope\")\nDebug.Print Err.Number; Regions.RowFields(1).Name; Regions.ColumnFields.Count"
+        assert pivot_lines(code)? == " 1004  1 Sum of Sales| 1004 Region 1 "
+    }
+}
+
+test "changes that a macro collected are gone when it fails, and none reach the next one" {
+    provide { std.sys.Host } {
+        let code = "Sub Fails()\nSheets(\"Other\").PivotTables(1).RowGrand = False\nErr.Raise 5\nEnd Sub\nSub Looks()\nIf Not Sheets(\"Other\").PivotTables(1).RowGrand Then Err.Raise 6\nEnd Sub\nSub Works()\nSheets(\"Other\").PivotTables(1).RowGrand = False\nEnd Sub"
+        let bytes = with_modules(pivot_book()?, [("ThisWorkbook", .Document, ""), ("Module1", .Standard, code)])?
+        let s = new_session(false, RUN_LIMITS, 7)
+        assert s.perform({ r => quiet_answer(r) }, task(bytes, "Fails")).result.is_err()
+        assert s.perform({ r => quiet_answer(r) }, task(bytes, "Looks")).result.is_ok()
+        assert s.perform({ r => quiet_answer(r) }, task(bytes, "Works")).result?.ops.len() == 1
+        assert s.perform({ r => quiet_answer(r) }, task(bytes, "Looks")).result.is_ok()
+    }
+}
+
+test "the macros that are measured work" {
+    let done = try code_of(modules_with("Sub Main()\n$MAKE_PIVOT\n$CHANGE_FIELDS\nEnd Sub")).run(sales_rows()?, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => .Count(0)
+        _ => .Done
+    } }, vba.PERSON, 7)
+    assert match done { .Ok(out) => "${out.ops.len()}", .Err(fault) => fault.text } == "3"
+}

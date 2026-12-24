@@ -1,0 +1,491 @@
+/// The members of a pivot table, and the cells that belong to one.
+namespace sheet_macros
+
+/// What Excel starts with for a setting.
+@derive(Copy)
+enum FirstValue { Yes, No, Number(i32), Text }
+
+/// A setting that recorded macros write and that changes nothing here. With `is_kept` it would change what the pivot table shows, and
+/// the file keeps it as it is.
+struct TableSetting { name: str, first: FirstValue, is_kept: bool = false }
+
+const TABLE_SETTINGS: [TableSetting; 45] = [
+    TableSetting { name: "allowmultiplefilters", first: .No }
+    TableSetting { name: "alttext", first: .Text }
+    TableSetting { name: "autoformat", first: .Yes }
+    TableSetting { name: "cacheindex", first: .Number(1) }
+    TableSetting { name: "calculatedmembersinfilters", first: .No }
+    TableSetting { name: "compactrowindent", first: .Number(1) }
+    TableSetting { name: "displaycontexttooltips", first: .Yes }
+    TableSetting { name: "displayemptycolumn", first: .No }
+    TableSetting { name: "displayemptyrow", first: .No }
+    TableSetting { name: "displayimmediateitems", first: .Yes }
+    TableSetting { name: "displaymemberpropertytooltips", first: .No }
+    TableSetting { name: "enabledatavalueediting", first: .No }
+    TableSetting { name: "enabledrilldown", first: .Yes }
+    TableSetting { name: "enablefielddialog", first: .Yes }
+    TableSetting { name: "enablefieldlist", first: .Yes }
+    TableSetting { name: "enablewizard", first: .Yes }
+    TableSetting { name: "enablewriteback", first: .No }
+    TableSetting { name: "fieldlistsortascending", first: .No }
+    TableSetting { name: "hasautoformat", first: .Yes }
+    TableSetting { name: "ingriddropzones", first: .No }
+    TableSetting { name: "manualupdate", first: .No }
+    TableSetting { name: "pagefieldorder", first: .Number(2) }
+    TableSetting { name: "pagefieldwrapcount", first: .Number(0) }
+    TableSetting { name: "preserveformatting", first: .Yes }
+    TableSetting { name: "printdrillindicators", first: .No }
+    TableSetting { name: "printtitles", first: .No }
+    TableSetting { name: "repeatitemsoneachprintedpage", first: .Yes }
+    TableSetting { name: "savedata", first: .Yes }
+    TableSetting { name: "showdrillindicators", first: .Yes }
+    TableSetting { name: "smallgrid", first: .No }
+    TableSetting { name: "sortusingcustomlists", first: .Yes }
+    TableSetting { name: "subtotalhiddenpageitems", first: .No }
+    TableSetting { name: "summary", first: .Text }
+    TableSetting { name: "totalsannotation", first: .No }
+    TableSetting { name: "compactlayoutcolumnheader", first: .Text, is_kept: true }
+    TableSetting { name: "compactlayoutrowheader", first: .Text, is_kept: true }
+    TableSetting { name: "displayerrorstring", first: .No, is_kept: true }
+    TableSetting { name: "displayfieldcaptions", first: .Yes, is_kept: true }
+    TableSetting { name: "displaynullstring", first: .Yes, is_kept: true }
+    TableSetting { name: "errorstring", first: .Text, is_kept: true }
+    TableSetting { name: "grandtotalname", first: .Text, is_kept: true }
+    TableSetting { name: "nullstring", first: .Text, is_kept: true }
+    TableSetting { name: "showtablestylecolumnheaders", first: .Yes, is_kept: true }
+    TableSetting { name: "showtablestylerowheaders", first: .Yes, is_kept: true }
+    TableSetting { name: "showvaluesrow", first: .No, is_kept: true }
+]
+
+const CAPTIONS_STAY: str = "Some captions and headings of a pivot table were left as they are."
+
+fn table_setting(name: str) -> Option<u64> { TABLE_SETTINGS.find_index { s => s.name == name } }
+
+/// A setting of a pivot table, as the macro left it or as Excel starts.
+fn table_setting_value(mut m: vba.Machine<Excel>, part: u32, at: u64) -> vba.Value {
+    if setting_value(mut m, table_key(m, part, at)) is .Some(known) { return known }
+    match TABLE_SETTINGS[at].first {
+        .Yes => .Bool(true)
+        .No => .Bool(false)
+        .Number(v) => .Long(v)
+        .Text => new_text(mut m, "")
+    }
+}
+
+/// Where a setting of a pivot table is kept.
+fn table_key(m: vba.Machine<Excel>, part: u32, at: u64) -> str { "${m.app.word_at(part.to_u64())}|${TABLE_SETTINGS[at].name}" }
+
+fn fields_value(mut m: vba.Machine<Excel>, part: u32, which: u64) -> vba.Value { new_object(mut m, vba.Thing { kind: PIVOT_FIELDS, id: part, b: which }) }
+
+fn pivot_table_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "pivotfields" => { return fields_value(mut m, part, ALL_FIELDS) }
+        "rowfields" => { return fields_value(mut m, part, ROW_FIELDS) }
+        "columnfields" => { return fields_value(mut m, part, COLUMN_FIELDS) }
+        "pagefields" => { return fields_value(mut m, part, PAGE_FIELDS) }
+        "datafields" => { return fields_value(mut m, part, DATA_FIELDS) }
+        "visiblefields" => { return fields_value(mut m, part, VISIBLE_FIELDS) }
+        "hiddenfields" => { return fields_value(mut m, part, HIDDEN_FIELDS) }
+        "calculatedfields" => { return fields_value(mut m, part, CALCULATED_FIELDS) }
+        "datapivotfield" => { return new_object(mut m, vba.Thing { kind: VALUE_NAMES, id: part }) }
+        "pivotcache" => { return new_object(mut m, vba.Thing { kind: PIVOT_CACHE, id: part }) }
+        "sourcedata" => { return source_data(mut m, ask, part)? }
+        "parent" => {
+            let spot = stored_spot(mut m, ask, part)?
+            return sheet_value(mut m, m.app.book.ids[spot.sheet])
+        }
+        "refreshtable" | "update" => { return refresh_pivot(mut m, ask, part)? }
+        "version" | "pivottableversion" => { return .Long(6) }
+        "tablerange1" | "tablerange2" | "databodyrange" | "columnrange" | "rowrange" | "pagerange" | "datalabelrange" => {
+            return pivot_range(mut m, ask, part, name)?
+        }
+        "adddatafield" => { return add_value(mut m, ask, part, mut args)? }
+        "addfields" => { return add_fields(mut m, ask, part, mut args)? }
+        "cleartable" => { return clear_table(mut m, ask, part)? }
+        "clearallfilters" => {
+            let spot = open_pivot(mut m, ask, part)?
+            show_all_fields(mut m, ask, spot)?
+            return .Empty
+        }
+        "changepivotcache" => {
+            let given = args.bind(["pivotcache"])?
+            let source = cache_source(mut m, ask, given[0])?
+            let text = new_text(mut m, source)
+            change_source(mut m, ask, part, text)?
+            return .Empty
+        }
+        "rowaxislayout" => {
+            let given = args.bind(["rowlayout"])?
+            let layout = match long_of(mut m, ask, given[0], 0)? {
+                0 => "compact"
+                1 => "tabular"
+                2 => "outline"
+                _ => { fail vba.Fault.new(5) }
+            }
+            return set_pivot(mut m, ask, part, "layout", json_text(layout))?
+        }
+        "subtotallocation" => {
+            let given = args.bind(["location"])?
+            let place = match long_of(mut m, ask, given[0], 1)? {
+                1 => "top"
+                2 => "bottom"
+                _ => { fail vba.Fault.new(5) }
+            }
+            return set_pivot(mut m, ask, part, "subtotals", json_text(place))?
+        }
+        "repeatalllabels" => {
+            let given = args.bind(["repeat"])?
+            let repeat = long_of(mut m, ask, given[0], 2)? == 2
+            return set_pivot(mut m, ask, part, "repeat_labels", .Bool { value: repeat })?
+        }
+        "getpivotdata" => { return pivot_data(mut m, ask, part, mut args)? }
+        "pivotselect" => {
+            let given = args.bind(["name", "mode", "usestandardname"])?
+            let is_whole = text_of(mut m, ask, given[0])?.is_empty()
+            let cells = pivot_range(mut m, ask, part, if is_whole { "tablerange2" } else { "tablerange1" })?
+            let range = range_of_value(m.heap, cells) ?? fail vba.Fault.new(51)
+            let none = vba.Args.new([])
+            return range_get(mut m, ask, range, "select", mut none)?
+        }
+        "showpages" | "drilldown" | "drillup" | "drillto" | "pivotchart" | "createcubefile" | "changeconnection" | "listformulas" | "pivotformulas" => {
+            fail vba.Fault.with(438, "PivotTable.$name cannot be used here.")
+        }
+        _ => {}
+    }
+    if table_setting(name) is .Some(at) { return table_setting_value(mut m, part, at) }
+    let spot = pivot_spot(mut m, ask, part)?
+    match name {
+        "" | "name" | "value" => new_text(mut m, m.app.pivot(spot).name)
+        // The names say which lines are added up, not where the totals stand.
+        "rowgrand" => .Bool(m.app.pivot(spot).total_column)
+        "columngrand" => .Bool(m.app.pivot(spot).total_row)
+        "tablestyle2" | "tablestyle" => new_text(mut m, m.app.pivot(spot).style.name ?? "")
+        "mergelabels" => .Bool(m.app.pivot(spot).merge_labels)
+        "showtablestylerowstripes" => .Bool(m.app.pivot(spot).style.row_stripes)
+        "showtablestylecolumnstripes" => .Bool(m.app.pivot(spot).style.column_stripes)
+        _ => { fail no_member() }
+    }
+}
+
+fn pivot_table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    match name {
+        "" | "name" | "value" => {
+            settle_pivot(mut m, ask)?
+            let op = named_pivot(mut m, ask, "change_pivot", part)?
+            op.text("new_name", text_of(mut m, ask, value)?)
+            apply_pivot(mut m, ask, move op.done())?
+        }
+        "rowgrand" => set_pivot_truth(mut m, ask, part, "total_column", value)?
+        "columngrand" => set_pivot_truth(mut m, ask, part, "total_row", value)?
+        "mergelabels" => set_pivot_truth(mut m, ask, part, "merge_labels", value)?
+        "showtablestylerowstripes" => set_pivot_truth(mut m, ask, part, "row_stripes", value)?
+        "showtablestylecolumnstripes" => set_pivot_truth(mut m, ask, part, "column_stripes", value)?
+        "tablestyle2" | "tablestyle" => {
+            let style = text_of(mut m, ask, value)?
+            let _ = set_pivot(mut m, ask, part, "style", json_text(style))?
+        }
+        "sourcedata" => change_source(mut m, ask, part, value)?
+        _ => {
+            let at = table_setting(name) ?? fail no_member()
+            let known = table_setting_value(mut m, part, at)
+            let is_other = vba.to_str(m.heap, known)? != text_of(mut m, ask, value)?
+            if is_other && TABLE_SETTINGS[at].is_kept { vba.note(mut m, CAPTIONS_STAY) }
+            m.app.set(m.heap, table_key(m, part, at), value)?
+        }
+    }
+}
+
+fn set_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: std.json.Value) -> vba.Value fails { vba.Fault } {
+    let _ = open_pivot(mut m, ask, part)?
+    set_open(mut m, ask, name, value)?
+    .Empty
+}
+
+fn set_pivot_truth(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    let is_on = truth_of(mut m, ask, value, true)?
+    let _ = set_pivot(mut m, ask, part, name, .Bool { value: is_on })?
+}
+
+/// Takes the filters of all fields away.
+fn show_all_fields(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, spot: PivotSpot) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, weight_of(m.app.pivot(spot)) / 16)?
+    for i in 0..m.app.pivots.open[0].pivot.fields.len() { m.app.pivots.open[0].show_all(i.to_u32()) }
+}
+
+fn pivot_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let spot = stored_spot(mut m, ask, part)?
+    let found = range_in_pivot(m.app.pivot(spot), name)
+    if found is .Some(area) { return cells_value(mut m, m.app.book.ids[spot.sheet], area)? }
+    if name == "pagerange" { return .Nothing }
+    fail vba.Fault.application("The pivot table does not have such cells now. Give it fields first.")
+}
+
+/// AddFields, which older macros use to fill a pivot table at once.
+fn add_fields(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["rowfields", "columnfields", "pagefields", "addtotable"])?
+    let keeps = truth_of(mut m, ask, given[3], false)?
+    let names: Vec<Vec<str>> = []
+    let count: u64 = 0
+    for i in 0..3 {
+        let list: Vec<vba.Value> = match given[i] {
+            .Missing => []
+            .Array(id) => m.heap.arrays[id.to_u64()].value.items.clone()
+            _ => [given[i]]
+        }
+        count += list.len()
+        vba.charge_steps(mut m, ask, list.len())?
+        let own: Vec<str> = []
+        for value in list { own.push(text_of(mut m, ask, value)?) }
+        names.push(own)
+    }
+    let spot = open_pivot(mut m, ask, part)?
+    vba.charge_steps(mut m, ask, count * m.app.pivot(spot).fields.len() / 8)?
+    let new = PivotLists.of(m.app.pivot(spot))
+    for i in 0..3 {
+        if !keeps && !given[i].is_missing() { new.lists[i].clear() }
+        for name in names[i] {
+            let axis: sheet_model.PivotAxis = if m.app.pivot(spot).field(m.app.pivot_cache(spot), name) is .Some(field) { .Field(field) } else {
+                if name != sheet_pivots.VALUES_NAME && name != "Data" { fail vba.Fault.application("The pivot table has no field \"${vba.short(name)}\".") }
+                .Values
+            }
+            if new.lists[i].contains(axis) { continue }
+            // It leaves the list where it was, unless that was given too.
+            for other in 0..3 { if other != i && given[other].is_missing() { new.lists[other] = without_axis(new.lists[other], axis) } }
+            new.lists[i].push(axis)
+        }
+    }
+    place_open(mut m, ask, new)?
+    .Bool(true)
+}
+
+/// Takes everything out of the pivot table, which stays in its place.
+fn clear_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> vba.Value fails { vba.Fault } {
+    let spot = open_pivot(mut m, ask, part)?
+    show_all_fields(mut m, ask, spot)?
+    place_open(mut m, ask, PivotLists { lists: [[], [], []] })?
+    set_values(mut m, ask, [])?
+    .Empty
+}
+
+/// The cell with the total of some items.
+fn pivot_data(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let given: Vec<vba.Value> = []
+    for value in args.all() { given.push(vba.plain(mut m, ask, value)?) }
+    let wanted = ""
+    if given.len() > 0 { wanted = vba.to_str(m.heap, given[0])? } else {
+        let spot = pivot_spot(mut m, ask, part)?
+        if m.app.pivot(spot).data.len() > 0 { wanted = m.app.pivot(spot).data[0].name.clone() }
+    }
+    let items: Vec<sheet_formulas.PivotChoice> = []
+    let at: u64 = 1
+    while at < given.len() {
+        if at + 1 >= given.len() { fail vba.Fault.new(5) }
+        let item = to_model(m.heap, given[at + 1])?
+        items.push(sheet_formulas.PivotChoice { field: vba.to_str(m.heap, given[at])?, item })
+        at += 2
+    }
+    let spot = stored_spot(mut m, ask, part)?
+    let lines = m.app.pivot(spot).row_lines.len() + m.app.pivot(spot).column_lines.len()
+    vba.charge_steps(mut m, ask, (weight_of(m.app.pivot(spot)) + lines) / 8 * (items.len() + 1))?
+    let found = sheet_formulas.value_cell(m.app.pivot(spot), m.app.pivot_cache(spot), wanted, items)
+    let place = found ?? fail vba.Fault.application("The pivot table does not show such a value.")
+    cells_value(mut m, m.app.book.ids[spot.sheet], sheet_model.Area.cell(place.row, place.col))?
+}
+
+/// Range.PivotTable, and the field and item that a cell of one shows.
+fn pivot_of_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str) -> vba.Value fails { vba.Fault } {
+    let part = pivot_at(mut m, ask, range)? ?? fail vba.Fault.application("The cell does not belong to a pivot table.")
+    if name == "pivottable" { return table_value(mut m, part) }
+    let area = m.app.book.ranges.first(range)?
+    let spot = pivot_spot(mut m, ask, part)?
+    let label = label_at(m.app.pivot(spot), area.top, area.left) ?? fail vba.Fault.application("The cell does not show a field.")
+    if name == "pivotfield" { return field_value(mut m, part, spot, label.field)? }
+    let number: Option<u32> = .None
+    if label.item is .Some(at) { number = item_number(m.app.pivot(spot), label.field, at) }
+    let item = number ?? fail vba.Fault.application("The cell does not show an item.")
+    item_value(mut m, part, spot, label.field, item)?
+}
+
+/// The number in the data of the item at a place in the list of a field.
+fn item_number(p: sheet_model.Pivot, field: u32, at: u32) -> Option<u32> {
+    let items = p.fields[field.to_u64()].items.view_of()
+    if at.to_u64() < items.len() { .Some(items[at.to_u64()].item) } else { .None }
+}
+
+/// Range.Group and Range.Ungroup on a label of a pivot table. Tells whether it was one.
+fn group_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, is_group: bool, mut args: vba.Args) -> bool fails { vba.Fault } {
+    let .Some(part) = pivot_at(mut m, ask, range)? else { return false }
+    let area = m.app.book.ranges.first(range)?
+    let spot = pivot_spot(mut m, ask, part)?
+    let label = label_at(m.app.pivot(spot), area.top, area.left) ?? fail vba.Fault.application("Select a label of the field that should be grouped.")
+    let name = source_name(m.app.pivot_cache(spot), label.field)
+    let group: std.json.Value = .Null
+    if is_group {
+        let given = args.bind(["start", "end", "by", "periods"])?
+        let values = grouped_values(m.app.pivot_cache(spot), label.field)
+        vba.charge_steps(mut m, ask, m.app.data_field(spot, values.to_u64()).items.len() / 8)?
+        if is_stepped(m.app.pivot_cache(spot), label.field) {
+            group = steps_wish(mut m, ask, m.app.data_field(spot, values.to_u64()).has_dates(), given)?
+        } else {
+            let labels = chosen_labels(mut m, ask, range, spot, label.field)?
+            if labels.is_empty() { fail vba.Fault.application("Select the items that should be in the group.") }
+            let own = std.json.object()
+            own.push("Group1", json_texts(labels))
+            let groups = std.json.object()
+            groups.push("groups", own.finish())
+            group = groups.finish()
+        }
+    }
+    settle_pivot(mut m, ask)?
+    let op = named_pivot(mut m, ask, "change_pivot", part)?
+    let wish = std.json.object()
+    wish.push("group", group)
+    let fields = std.json.object()
+    fields.push(name, wish.finish())
+    op.put("fields", fields.finish())
+    apply_pivot(mut m, ask, move op.done())?
+    true
+}
+
+/// The field with the values that a field shows, which is another one for groups of dates.
+fn grouped_values(cache: sheet_model.PivotCache, field: u32) -> u32 {
+    if cache.fields[field.to_u64()].group is .Some(group) { if group.base.to_u64() < cache.fields.len() { return group.base } }
+    field
+}
+
+/// Whether a field is grouped in steps, so whether it has only numbers or only dates. Its steps can be changed when it has some.
+fn is_stepped(cache: sheet_model.PivotCache, field: u32) -> bool {
+    if cache.fields[field.to_u64()].group is .Some(group) { return group.kind is .Steps(_) }
+    cache.fields[field.to_u64()].items.all { i => i is .Blank | .Number(_) | .Date(_) }
+}
+
+/// Steps of numbers or dates, as an operation names them. `given` is the start, the end, the size, and which periods.
+fn steps_wish(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, has_dates: bool, given: Vec<vba.Value>) -> std.json.Value fails { vba.Fault } {
+    let out = std.json.object()
+    for at in 0..2 {
+        let value = vba.plain(mut m, ask, given[at])?
+        if value is .Missing | .Bool(_) { continue }
+        out.push(if at == 0 { "start" } else { "end" }, std.json.Value.from_f64(vba.to_double(m.heap, value)?))
+    }
+    if !has_dates {
+        out.push("by", std.json.Value.from_f64(if given[2].is_missing() { 10.0 } else { number_of(mut m, ask, given[2])? }))
+        return out.finish()
+    }
+    let names: Vec<str> = ["months"]
+    if given[3] is .Array(id) {
+        names.clear()
+        let all = ["seconds", "minutes", "hours", "days", "months", "quarters", "years"]
+        let list = m.heap.arrays[id.to_u64()].value.items.view_of().to_vec()
+        for i in 0..std.num.min(list.len(), all.len()) { if truth_of(mut m, ask, list[i], false)? { names.push(all[i].clone()) } }
+    }
+    // Several days in one step.
+    let is_days = names.len() == 1 && !given[2].is_missing() && names[0] == "days"
+    out.push("by", if is_days { std.json.Value.from_f64(number_of(mut m, ask, given[2])?) } else { json_texts(names) })
+    out.finish()
+}
+
+/// The names of the items of a field that the cells show, each once.
+fn chosen_labels(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, spot: PivotSpot, field: u32) -> Vec<str> fails { vba.Fault } {
+    let whole = m.app.pivot(spot).area
+    let levels = m.app.pivot(spot).rows.len() + m.app.pivot(spot).pages.len() + 4
+    let out: Vec<str> = []
+    let is_taken: Vec<bool> = Vec.filled(m.app.shown_field(spot, field.to_u64()).items.len(), false)
+    for area in m.app.book.ranges.all(range)? {
+        let .Some(own) = area.intersect(whole) else { continue }
+        for row in own.top..own.bottom + 1 {
+            vba.charge_steps(mut m, ask, own.cols().to_u64() * levels / 4)?
+            let pivot = m.app.pivot(spot)
+            for col in own.left..own.right + 1 {
+                let .Some(label) = label_at(pivot, row, col) else { continue }
+                let .Some(at) = label.item else { continue }
+                if label.field != field || at.to_u64() >= is_taken.len() || is_taken[at.to_u64()] { continue }
+                is_taken[at.to_u64()] = true
+                out.push(pivot.item_name(m.app.pivot_cache(spot), field, pivot.fields[field.to_u64()].items[at.to_u64()], .None))
+            }
+        }
+    }
+    out
+}
+
+/// An area that lies within another one, or none when it ends before it starts.
+fn area_within(whole: sheet_model.Area, area: sheet_model.Area) -> Option<sheet_model.Area> {
+    if area.top <= area.bottom && area.left <= area.right && whole.covers(area) { .Some(area) } else { .None }
+}
+
+/// The cells that a part of a pivot table takes.
+fn range_in_pivot(p: sheet_model.Pivot, name: str) -> Option<sheet_model.Area> {
+    let area = p.area
+    let first_row = area.top.saturating_add(p.first_data_row)
+    let first_col = area.left.saturating_add(p.first_data_col)
+    match name {
+        "tablerange1" => .Some(area)
+        "tablerange2" => .Some(p.frame().whole())
+        "pagerange" => p.frame().page_area()
+        "databodyrange" => if p.data.is_empty() { .None } else { area_within(area, sheet_model.Area { top: first_row, left: first_col, bottom: area.bottom, right: area.right }) }
+        "rowrange" => {
+            if p.rows.is_empty() { return .None }
+            // The heading of the rows belongs to them.
+            let top = std.num.max(first_row.saturating_sub(1), area.top)
+            let right = std.num.max(first_col.saturating_sub(1), area.left)
+            area_within(area, sheet_model.Area { top, left: area.left, bottom: area.bottom, right })
+        }
+        "columnrange" => area_within(area, sheet_model.Area { top: area.top, left: first_col, bottom: first_row.saturating_sub(1), right: area.right })
+        "datalabelrange" => if p.data.is_empty() { .None } else { .Some(sheet_model.Area.cell(area.top, area.left)) }
+        _ => .None
+    }
+}
+
+/// The first and the last level of the rows that share a column of labels.
+@derive(Copy)
+struct SharedLevels { first: u64 = 0, last: u64 = 0 }
+
+fn levels_in(p: sheet_model.Pivot, col: u32) -> SharedLevels {
+    let at: u32 = 0
+    let first: u64 = 0
+    for level in 0..p.rows.len() {
+        let shares = match p.rows[level] {
+            .Field(field) => p.fields[field.to_u64()].is_compact()
+            .Values => p.compact
+        }
+        if at == col && (!shares || level + 1 == p.rows.len()) { return SharedLevels { first, last: level } }
+        if !shares {
+            at += 1
+            first = level + 1
+        }
+    }
+    SharedLevels {}
+}
+
+/// The field whose name or item a cell shows, and the place of the item in the list of the field.
+@derive(Copy)
+struct PivotLabel { field: u32, item: Option<u32> = .None }
+
+/// The label for a level of the rows or columns, if a field is there.
+fn label_of(axes: [sheet_model.PivotAxis], level: u64, item: Option<u32>) -> Option<PivotLabel> {
+    if level >= axes.len { return .None }
+    if axes[level] is .Field(field) { .Some(PivotLabel { field, item }) } else { .None }
+}
+
+fn label_at(p: sheet_model.Pivot, row: u32, col: u32) -> Option<PivotLabel> {
+    let frame = p.frame()
+    for i in 0..p.pages.len() { if frame.page_cells(i.to_u32()).contains(row, col) { return .Some(PivotLabel { field: p.pages[i].field }) } }
+    if row < p.area.top || col < p.area.left { return .None }
+    let down = row - p.area.top
+    let across = col - p.area.left
+    if across < p.first_data_col {
+        let levels = levels_in(p, across)
+        if down < p.first_data_row { return label_of(p.rows, levels.first, .None) }
+        let at = (down - p.first_data_row).to_u64()
+        if at >= p.row_lines.len() || p.row_lines[at].path.is_empty() { return .None }
+        let path = p.row_lines[at].path.view_of()
+        let level = std.num.min(levels.last, path.len() - 1)
+        return label_of(p.rows, level, .Some(path[level]))
+    }
+    if down < p.first_header_row || down >= p.first_data_row { return .None }
+    let level = (down - p.first_header_row).to_u64()
+    let at = (across - p.first_data_col).to_u64()
+    if at >= p.column_lines.len() { return .None }
+    label_of(p.columns, level, p.column_lines[at].path.get_cloned(level))
+}

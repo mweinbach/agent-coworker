@@ -71,6 +71,10 @@ fn bench_macro(mut b: std.perf.Bencher, is_large: bool, code: str) -> u64 {
     let bytes = bench_file(is_large, code) catch {
         sheet_files.Error { .. } | sheet_edit.Error { .. } | office_files.Error { .. } | vba_projects.Error { .. } => { return 0 }
     }
+    run_bench(mut b, bytes)
+}
+
+fn run_bench(mut b: std.perf.Bencher, bytes: Vec<u8>) -> u64 {
     assert !bytes.is_empty()
     let acc: u64 = 0
     while b.step() {

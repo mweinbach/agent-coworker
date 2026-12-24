@@ -1,0 +1,55 @@
+/// How long recorded macros with pivot tables take. The test `measure` in
+/// `crates/cowork-office/src/blood_interop/sheet_macros_pivots.rs` measures the same in Rust.
+namespace sheet_macros
+
+const MAKE_PIVOT: str = """
+Sheets.Add
+ActiveWorkbook.PivotCaches.Create(SourceType:=xlDatabase, SourceData:="Data!R1C1:R100001C5").CreatePivotTable TableDestination:=ActiveSheet.Range("A3"), TableName:="Sales"
+"""
+
+/// Ten changes of fields, one after the other, as Excel records them.
+const CHANGE_FIELDS: str = """
+With ActiveSheet.PivotTables("Sales").PivotFields("Region")
+.Orientation = xlRowField
+.Position = 1
+End With
+With ActiveSheet.PivotTables("Sales").PivotFields("Product")
+.Orientation = xlRowField
+.Position = 2
+End With
+ActiveSheet.PivotTables("Sales").PivotFields("Month").Orientation = xlColumnField
+ActiveSheet.PivotTables("Sales").AddDataField ActiveSheet.PivotTables("Sales").PivotFields("Sales"), "All sales", xlSum
+ActiveSheet.PivotTables("Sales").PivotFields("All sales").NumberFormat = "#,##0.00"
+ActiveSheet.PivotTables("Sales").PivotFields("Region").PivotItems("Region 3").Visible = False
+ActiveSheet.PivotTables("Sales").PivotFields("Product").AutoSort xlDescending, "All sales"
+ActiveSheet.PivotTables("Sales").RowAxisLayout xlTabularRow
+"""
+
+/// 100,000 rows with 8 regions, 200 products and 12 months.
+fn sales_rows() -> Vec<u8> fails { sheet_files.Error, sheet_edit.Error } {
+    let e = sheet_edit.Editor.open(sheet_files.blank_xlsx(["Data"])?, 46000.0, office_files.Progress.new())?
+    let rows: Vec<str> = ["[\"Region\",\"Product\",\"Month\",\"Count\",\"Sales\"]"]
+    for i in 0..100_000 { rows.push("[\"Region ${i % 8}\",\"Product ${i * 7 % 200}\",\"Month ${i / 11 % 12}\",${i % 50},${i * 37 % 1000}.5]") }
+    let ops = ops_from("[{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[${std.text.join(rows, ",")}]}]")
+    let _ = e.edit(ops, sheet_formulas.Moment {}) { _t, _f => 1.0 }?
+    e.save()?
+}
+
+fn bench_pivots(mut b: std.perf.Bencher, code: str) -> u64 {
+    let book = sales_rows() catch { sheet_files.Error { .. } | sheet_edit.Error { .. } => { return 0 } }
+    let bytes = with_modules(book, [("Module1", .Standard, "Sub Main()\n$code\nEnd Sub")]) catch { office_files.Error { .. } | vba_projects.Error { .. } => { return 0 } }
+    run_bench(mut b, bytes)
+}
+
+/// Only opening the workbook and looking at a sheet, which the others do too.
+pub fn bench_recorded_nothing(mut b: std.perf.Bencher) -> u64 { bench_pivots(mut b, "Sheets.Add") }
+
+pub fn bench_recorded_pivot(mut b: std.perf.Bencher) -> u64 { bench_pivots(mut b, MAKE_PIVOT) }
+
+pub fn bench_recorded_fields(mut b: std.perf.Bencher) -> u64 { bench_pivots(mut b, "$MAKE_PIVOT\n$CHANGE_FIELDS") }
+
+/// Hides nine of ten items of a field with 20,000, one after the other.
+pub fn bench_recorded_items(mut b: std.perf.Bencher) -> u64 {
+    let hide = "Dim v\nFor Each v In ActiveSheet.PivotTables(\"Sales\").PivotFields(\"Key\").PivotItems\nIf Right(v.Name, 1) <> \"7\" Then v.Visible = False\nNext"
+    bench_pivots(mut b, "Dim i As Long, a(1 To 20001, 1 To 2)\na(1, 1) = \"Key\": a(1, 2) = \"Count\"\nFor i = 2 To 20001: a(i, 1) = \"Key \" & i: a(i, 2) = i: Next\nWorksheets(\"Data\").Range(\"H1:I20001\").Value = a\nSheets.Add\nActiveWorkbook.PivotCaches.Create(1, \"Data!R1C8:R20001C9\").CreatePivotTable ActiveSheet.Range(\"A3\"), \"Sales\"\nActiveSheet.PivotTables(\"Sales\").PivotFields(\"Key\").Orientation = 1\n$hide")
+}

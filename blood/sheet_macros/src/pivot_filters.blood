@@ -1,0 +1,186 @@
+/// Filters of a pivot field by name, date, value, and rank.
+namespace sheet_macros
+
+/// The types of filters in the order of their numbers, which start with 1: what is looked at, and how it is compared or what is counted.
+const FILTER_TYPES: [(str, str); 68] = [
+    ("top", "count"), ("bottom", "count"), ("top", "percent"), ("bottom", "percent"), ("top", "sum"), ("bottom", "sum")
+    ("value", "="), ("value", "<>"), ("value", ">"), ("value", ">="), ("value", "<"), ("value", "<=")
+    ("value", "between"), ("value", "not_between")
+    ("label", "="), ("label", "<>"), ("label", "begins_with"), ("label", "not_begins_with"), ("label", "ends_with"), ("label", "not_ends_with")
+    ("label", "contains"), ("label", "not_contains"), ("label", ">"), ("label", ">="), ("label", "<"), ("label", "<=")
+    ("label", "between"), ("label", "not_between")
+    ("date", "="), ("date", "<>"), ("date", "<"), ("date", "<="), ("date", ">"), ("date", ">=")
+    ("date", "between"), ("date", "not_between")
+    ("date", "tomorrow"), ("date", "today"), ("date", "yesterday"), ("date", "next_week"), ("date", "this_week"), ("date", "last_week")
+    ("date", "next_month"), ("date", "this_month"), ("date", "last_month"), ("date", "next_quarter"), ("date", "this_quarter"), ("date", "last_quarter")
+    ("date", "next_year"), ("date", "this_year"), ("date", "last_year"), ("date", "year_to_date")
+    ("date", "quarter_1"), ("date", "quarter_2"), ("date", "quarter_3"), ("date", "quarter_4")
+    ("date", "january"), ("date", "february"), ("date", "march"), ("date", "april"), ("date", "may"), ("date", "june")
+    ("date", "july"), ("date", "august"), ("date", "september"), ("date", "october"), ("date", "november"), ("date", "december")
+]
+
+/// The filters of a field, in the words of operations.
+fn filters_of(p: sheet_model.Pivot, field: u32) -> Vec<sheet_pivots.FilterWish> {
+    let out: Vec<sheet_pivots.FilterWish> = []
+    for filter in p.filters { if filter.field == field { out.push(sheet_pivots.FilterWish.of(p, filter)) } }
+    out
+}
+
+/// The number of the type of a filter, or 0.
+fn filter_type(wish: sheet_pivots.FilterWish) -> u64 {
+    let is = wish.is ?? if wish.count.is_some() { "count" } else if wish.percent.is_some() { "percent" } else { "sum" }
+    for i in 0..FILTER_TYPES.len() {
+        let (by, how) = FILTER_TYPES[i]
+        if by == wish.by && how == is { return i + 1 }
+    }
+    0
+}
+
+/// Whether a filter looks at the names or dates of the items, and not at their values.
+fn is_by_name(wish: sheet_pivots.FilterWish) -> bool { wish.by == "label" || wish.by == "date" }
+
+fn label_value(mut m: vba.Machine<Excel>, label: Option<sheet_pivots.Label>) -> vba.Value {
+    match label {
+        .Some(.Number(v)) => .Double(v)
+        .Some(own) => new_text(mut m, own.text())
+        .None => .Empty
+    }
+}
+
+fn filter_value(mut m: vba.Machine<Excel>, t: vba.Thing, at: u64) -> vba.Value { new_object(mut m, vba.Thing { kind: PIVOT_FILTER, id: t.id, a: t.a, b: at }) }
+
+fn pivot_filters_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "add" | "add2" => add_filter(mut m, ask, t, mut args)?
+        "count" => {
+            let own = field_spot(mut m, ask, t)?
+            count_value(filters_of(m.app.pivot(own.spot), own.field).len())
+        }
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.to_long(m.heap, given[0])?
+            let own = field_spot(mut m, ask, t)?
+            let at = place_of(index, filters_of(m.app.pivot(own.spot), own.field).len())?
+            filter_value(mut m, t, at)
+        }
+        "parent" => of_field(mut m, t, PIVOT_FIELD)
+        _ => { fail no_member() }
+    }
+}
+
+fn pivot_filter_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let own = field_spot(mut m, ask, t)?
+    let all = filters_of(m.app.pivot(own.spot), own.field)
+    if t.b >= all.len() { fail vba.Fault.with(424, "The filter was deleted.") }
+    let wish = all[t.b].clone()
+    match name {
+        "filtertype" => count_value(filter_type(wish))
+        "value1" => {
+            let amount = if wish.count.is_some() { wish.count } else if wish.percent.is_some() { wish.percent } else { wish.sum }
+            if amount is .Some(v) { .Double(v) } else { label_value(mut m, wish.value) }
+        }
+        "value2" => label_value(mut m, wish.and)
+        "active" => .Bool(true)
+        "order" => count_value(t.b + 1)
+        "datafield" => if wish.of is .Some(value) { named_value(mut m, t.id, value)? } else { .Nothing }
+        "pivotfield" | "parent" => of_field(mut m, t, PIVOT_FIELD)
+        "delete" => {
+            let _ = all.remove(t.b) catch { NotFound { .. } => fail vba.Fault.new(51) }
+            set_filters(mut m, ask, t, all)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn set_filters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, wishes: Vec<sheet_pivots.FilterWish>) fails { vba.Fault } {
+    let own = open_field(mut m, ask, t)?
+    wish_field(mut m, ask, own.field, sheet_pivots.FieldWish { filter: .Some(.Some(wishes.clone())) })?
+    let change = m.app.pivots.open[0].change_of(own.field)
+    change.filter = true
+    m.app.pivots.open[0].fields.insert(own.field, change)
+}
+
+/// Adds a filter. As in Excel, it replaces the others of the field unless the pivot table allows several. Even then there is one by name
+/// or date, and one by value or rank.
+fn put_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, new: sheet_pivots.FilterWish) fails { vba.Fault } {
+    let own = field_spot(mut m, ask, t)?
+    let axis = sheet_model.PivotAxis.Field(own.field)
+    if !m.app.pivot(own.spot).rows.contains(axis) && !m.app.pivot(own.spot).columns.contains(axis) {
+        fail vba.Fault.application("\"${m.app.word_at(t.a)}\" has to be in the rows or columns for such a filter. For a field in the filters, set CurrentPage, or Visible of its items.")
+    }
+    let several = false
+    if table_setting("allowmultiplefilters") is .Some(at) { several = table_setting_value(mut m, t.id, at) is .Bool(true) }
+    let wishes: Vec<sheet_pivots.FilterWish> = []
+    if several { for old in filters_of(m.app.pivot(own.spot), own.field) { if is_by_name(old) != is_by_name(new) { wishes.push(old.clone()) } } }
+    wishes.push(new.clone())
+    set_filters(mut m, ask, t, wishes)?
+    if !several { m.app.pivots.open[0].show_items(own.field) }
+}
+
+fn add_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["type", "datafield", "value1", "value2", "order", "name", "description", "memberpropertyfield", "wholedayfilter"])?
+    let number = vba.to_long(m.heap, given[0])?
+    if number < 1 || number.to_u64() > FILTER_TYPES.len() { fail vba.Fault.application("There is no such filter of a pivot table.") }
+    let (by, is) = FILTER_TYPES[number.to_u64() - 1]
+    let wish = sheet_pivots.FilterWish { by: by.clone() }
+    if !given[1].is_missing() { wish.of = .Some(text_of(mut m, ask, given[1])?) }
+    let first = vba.plain(mut m, ask, given[2])?
+    let second = vba.plain(mut m, ask, given[3])?
+    match is {
+        "count" => wish.count = .Some(vba.to_double(m.heap, first)?)
+        "percent" => wish.percent = .Some(vba.to_double(m.heap, first)?)
+        "sum" => wish.sum = .Some(vba.to_double(m.heap, first)?)
+        _ => {
+            wish.is = .Some(is.clone())
+            wish.value = filter_label(m, by, first)?
+            wish.and = filter_label(m, by, second)?
+        }
+    }
+    put_filter(mut m, ask, t, wish)?
+    let own = field_spot(mut m, ask, t)?
+    let count = filters_of(m.app.pivot(own.spot), own.field).len()
+    filter_value(mut m, t, count.saturating_sub(1))
+}
+
+/// What a filter compares with, or none when it was not given.
+fn filter_label(m: vba.Machine<Excel>, by: str, value: vba.Value) -> Option<sheet_pivots.Label> fails { vba.Fault } {
+    if value.is_missing() { return .None }
+    .Some(match by {
+        "date" => sheet_pivots.date_text(vba.to_date(m.heap, value, m.heap.this_year)?, false)
+        "label" => .Text(vba.to_str(m.heap, value)?)
+        _ => .Number(vba.to_double(m.heap, value)?)
+    })
+}
+
+const SHOW_AUTOMATIC: i32 = -4105
+const SHOW_MANUAL: i32 = -4135
+const SHOW_TOP: i32 = -4160
+const SHOW_BOTTOM: i32 = -4107
+
+/// The way of older macros to show only the first or last items by their value.
+fn auto_show(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["type", "range", "count", "field"])?
+    match long_of(mut m, ask, given[0], SHOW_AUTOMATIC)? {
+        SHOW_AUTOMATIC => {
+            let by = match long_of(mut m, ask, given[1], SHOW_TOP)? {
+                SHOW_TOP => "top"
+                SHOW_BOTTOM => "bottom"
+                _ => { fail vba.Fault.new(5) }
+            }
+            let count = long_of(mut m, ask, given[2], 10)?.to_f64()
+            put_filter(mut m, ask, t, sheet_pivots.FilterWish { by, count: .Some(count), of: .Some(text_of(mut m, ask, given[3])?) })?
+        }
+        SHOW_MANUAL => {
+            let own = field_spot(mut m, ask, t)?
+            let wishes: Vec<sheet_pivots.FilterWish> = []
+            {
+                let p: view sheet_model.Pivot = m.app.pivot(own.spot)
+                for filter in p.filters { if filter.field == own.field && !filter.kind.needs_value() { wishes.push(sheet_pivots.FilterWish.of(p, filter)) } }
+            }
+            set_filters(mut m, ask, t, wishes)?
+        }
+        _ => { fail vba.Fault.new(5) }
+    }
+    .Empty
+}

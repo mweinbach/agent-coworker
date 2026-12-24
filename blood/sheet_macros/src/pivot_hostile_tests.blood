@@ -1,0 +1,120 @@
+/// Macros that want too much of pivot tables, and macros that make no sense. None may trap, and all have to end.
+namespace sheet_macros
+
+const PIVOT_FEW: vba.Limits = vba.Limits { steps: 200_000, milliseconds: 60_000 }
+
+/// How a macro ends on the workbook of the fixtures, with the first characters of what it says.
+fn pivot_ending(book: Vec<u8>, code: str, limits: vba.Limits) -> str {
+    let clock: u64 = 0
+    let own = "Sub Main()\nDim pt As PivotTable, f, v, i As Long, j As Long, c As New Collection\nSet pt = Sheets(\"Other\").PivotTables(\"Regions\")\n$code\nEnd Sub"
+    let done = try code_of(modules_with(own)).run(book.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => { clock += 1; .Count(clock) }
+        .Message(message) => .Button(.Some(message.default))
+        .Exchange(_, _) => .Text(.None)
+        _ => .Done
+    } }, limits, 7)
+    match done { .Ok(out) => "fine with ${out.ops.len()}", .Err(fault) => if fault.kind == .Limit { "limit: ${clipped(fault.text)}" } else { clipped(fault.text) } }
+}
+
+test "macros that never stop changing pivot tables are stopped" {
+    provide { std.sys.Host } {
+        let book = pivot_book()?
+        for code in [
+            "Do: pt.RowGrand = Not pt.RowGrand: Loop"
+            "Do: pt.PivotFields(\"Region\").Orientation = 1 + i Mod 3: i = i + 1: Loop"
+            "Do: v = pt.PivotFields(\"Region\").PivotItems.Count: Loop"
+            "Do: For Each v In pt.PivotFields(\"Sales\").PivotItems: j = j + 1: Next: Loop"
+            "Do: pt.PivotCache.Refresh: Loop"
+            "Do: ThisWorkbook.RefreshAll: Loop"
+            "Do: pt.AddDataField pt.PivotFields(\"Sales\"), \"n\" & i: i = i + 1: Loop"
+            "Do: pt.PivotFields(\"Region\").PivotFilters.Add 15, , \"e\": Loop"
+            "Do: pt.PivotFields(\"Region\").Caption = \"n\" & i: i = i + 1: Loop"
+            "Do: pt.Name = \"n\" & i: i = i + 1: Loop"
+            "Do: v = pt.GetPivotData(\"Sales\").Value: Loop"
+            "Do: c.Add pt.PivotFields(\"Region\").PivotItems(1): Loop"
+            "Do: c.Add ThisWorkbook.PivotCaches.Create(1, \"Data!R1C8:R9C12\"): Loop"
+            "Do: ThisWorkbook.PivotCaches.Create(1, \"Data!R1C8:R9C12\").CreatePivotTable \"Other!R\" & (40 + i * 20) & \"C1\": i = i + 1: Loop"
+            "Do: Set v = Sheets(\"Other\").Range(\"A8\").PivotTable: Loop"
+            "Sheets(\"Other\").Activate: Do: pt.PivotSelect \"\": Loop"
+        ] {
+            let end = pivot_ending(book, code, PIVOT_FEW)
+            assert "$code: ${end.starts_with("limit: ")} ${if end.starts_with("limit: ") { "" } else { end }}" == "$code: true "
+        }
+    }
+}
+
+test "places, names and numbers that make no sense are errors" {
+    provide { std.sys.Host } {
+        let book = pivot_book()?
+        let wild = ["0", "-1", "-2147483648", "2147483647", "1E+300", "-0.5", "\"\"", "Empty", "Null", "Nothing", "Array()", "Array(Array(1))", "pt", "True", "String(70000, \"x\")", "CVErr(2042)", "ActiveCell", "\"\u{1F600}[\"", "#1/1/100#"]
+        for value in wild {
+            for code in [
+                "v = pt.PivotFields($value).Name"
+                "v = pt.PivotFields(\"Region\").PivotItems($value).Name"
+                "pt.PivotFields(\"Region\").Orientation = $value"
+                "pt.PivotFields(\"Region\").Position = $value"
+                "pt.PivotFields(\"Region\").PivotItems(1).Position = $value"
+                "pt.PivotFields(\"Region\").PivotItems(1).Name = $value"
+                "pt.PivotFields(\"Region\").Subtotals = $value"
+                "pt.PivotFields(\"Region\").Subtotals($value) = True"
+                "pt.PivotFields(\"Region\").AutoSort $value, $value"
+                "pt.PivotFields(\"Region\").AutoShow 2, 1, $value, \"Sum of Sales\""
+                "pt.PivotFields(\"Region\").PivotFilters.Add2 $value, $value, $value, $value"
+                "pt.PivotFields(\"Region\").PivotFilters.Add2 1, pt.DataFields(1), $value"
+                "pt.PivotFields(\"Day\").CurrentPage = $value"
+                "pt.PivotFields(\"Region\").ClearManualFilter: pt.PivotFields(\"Region\").Caption = $value"
+                "pt.DataFields(1).Function = $value"
+                "pt.DataFields(1).Calculation = $value"
+                "pt.DataFields(1).NumberFormat = $value"
+                "pt.DataFields(1).BaseField = $value"
+                "pt.AddFields $value, $value, $value, $value"
+                "pt.AddDataField $value, $value, $value"
+                "v = pt.GetPivotData($value, $value, $value)"
+                "pt.ChangePivotCache $value"
+                "pt.SourceData = $value"
+                "pt.Name = $value"
+                "pt.TableStyle2 = $value"
+                "pt.RowAxisLayout $value"
+                "v = ThisWorkbook.PivotCaches($value).SourceData"
+                "v = Sheets(\"Other\").PivotTables($value).Name"
+                "ThisWorkbook.PivotCaches.Create(1, $value).CreatePivotTable $value, $value"
+                "ThisWorkbook.PivotCaches.Create 1, $value, $value"
+                "ThisWorkbook.PivotCaches.Create(1, \"Data!R1C8:R9C12\").CreatePivotTable $value, $value"
+                "ActiveSheet.PivotTableWizard 1, $value, $value, $value"
+                "Sheets(\"Other\").Range(\"A8\").Group $value, $value, $value, $value"
+                "pt.PivotFields(\"Region\").Orientation = 0: pt.PivotFields(\"Count\").Orientation = 1: Sheets(\"Other\").Range(\"A9\").Group $value, $value, $value"
+            ] {
+                // Whatever it says, there or when the collected changes are applied, the pivot table is still there and can be used.
+                let end = pivot_ending(book, "On Error Resume Next\n$code\nv = pt.RowGrand\nOn Error GoTo 0\nv = pt.PivotFields.Count\nIf Sheets(\"Other\").PivotTables.Count < 1 Then Err.Raise 5", SOME)
+                assert "$code: ${end.starts_with("fine")} ${if end.starts_with("fine") { "" } else { end }}" == "$code: true "
+            }
+        }
+    }
+}
+
+test "pivot tables that are gone, and those that a macro still holds" {
+    provide { std.sys.Host } {
+        let book = pivot_book()?
+        let wrong = ""
+        for (code, wanted) in [
+            ("Set f = pt.PivotFields(\"Region\"): Sheets(\"Other\").Delete: v = f.Name", "The pivot table was deleted.")
+            ("Sheets(\"Other\").Cells.Clear: v = pt.Name", "The pivot table was deleted.")
+            ("Set f = pt.PivotFields(\"Region\").PivotItems(1): pt.TableRange2.Clear: v = f.Name", "The pivot table was deleted.")
+            ("pt.RowGrand = False: Sheets(\"Other\").Rows(\"1:60\").Delete: v = pt.RowGrand", "The pivot table was deleted.")
+            ("Set v = pt.PivotCache: pt.TableRange2.Clear: v.Refresh", "The pivot table was deleted.")
+            ("Sheets(\"Other\").Name = \"Moved\": Sheets(\"Moved\").Move Sheets(1): pt.RowGrand = False: Debug.Print Sheets(\"Moved\").PivotTables(1).RowGrand", "fine with 3")
+        ] {
+            let end = pivot_ending(book, code, SOME)
+            if end != wanted { wrong.push("$code\n    $end\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "cells that are read by their address show the changes that were collected" {
+    provide { std.sys.Host } {
+        assert pivot_lines("Regions.PivotFields(\"Region\").PivotItems(\"East\").Visible = False\nDebug.Print [Other!A9]\nRegions.PivotFields(\"Region\").PivotItems(\"North\").Visible = False\nDebug.Print Application.Evaluate(\"Other!A9\"); Application.WorksheetFunction.CountA(Sheets(\"Other\").Range(\"A9:A20\"))")? == "North|South 2 "
+    }
+}

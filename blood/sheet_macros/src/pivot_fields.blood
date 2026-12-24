@@ -1,0 +1,905 @@
+/// The fields of a pivot table, its values, and the items of a field.
+namespace sheet_macros
+
+/// The longest number format, as in Excel.
+const MAX_FORMAT: u64 = 255
+
+/// The functions with their numbers in Excel, in the order that PivotField.Subtotals has them after the automatic one.
+const FUNCTION_NUMBERS: [(i32, sheet_model.PivotFunction); 11] = [
+    (-4157, .Sum)
+    (-4112, .Count)
+    (-4106, .Average)
+    (-4136, .Max)
+    (-4139, .Min)
+    (-4149, .Product)
+    (-4113, .CountNumbers)
+    (-4155, .StdDev)
+    (-4156, .StdDevP)
+    (-4164, .Var)
+    (-4165, .VarP)
+]
+
+const CALCULATION_NUMBERS: [(i32, sheet_model.ShowAs); 15] = [
+    (-4143, .Normal)
+    (2, .Difference)
+    (3, .PercentOf)
+    (4, .PercentDifference)
+    (5, .RunningTotal)
+    (6, .PercentOfRow)
+    (7, .PercentOfColumn)
+    (8, .PercentOfTotal)
+    (9, .Index)
+    (10, .PercentOfParentRow)
+    (11, .PercentOfParentColumn)
+    (12, .PercentOfParent)
+    (13, .PercentRunningTotal)
+    (14, .RankAscending)
+    (15, .RankDescending)
+]
+
+/// How many values PivotField.Subtotals has: the automatic subtotal and one for each function.
+const SUBTOTALS: u64 = 12
+
+/// The filter that shows everything, as Excel names it.
+const ALL_ITEMS: str = "(All)"
+
+/// Whether the person may move a field, and how it is printed. Macros write these, and they change nothing here.
+const FIELD_SETTINGS: [str; 12] = [
+    "dragtocolumn", "dragtodata", "dragtohide", "dragtopage", "dragtorow", "layoutpagebreak", "includenewitemsinfilter"
+    "enableitemselection", "databasesort", "hiddenlevel", "showdetail", "drilleddown"
+]
+
+fn meant_function(number: i32) -> sheet_model.PivotFunction fails { vba.Fault } {
+    for (own, function) in FUNCTION_NUMBERS { if own == number { return function } }
+    fail vba.Fault.new(5)
+}
+
+fn meant_calculation(number: i32) -> sheet_model.ShowAs fails { vba.Fault } {
+    for (own, show) in CALCULATION_NUMBERS { if own == number { return show } }
+    fail vba.Fault.new(5)
+}
+
+/// A place that macros count from 1.
+fn place_number(m: vba.Machine<Excel>, value: vba.Value) -> u64 fails { vba.Fault } {
+    let at = vba.to_long(m.heap, value)?
+    if at < 1 { fail vba.Fault.new(5) }
+    (at - 1).to_u64()
+}
+
+fn no_field(cache: sheet_model.PivotCache, name: str) -> vba.Fault {
+    let known: Vec<str> = []
+    for i in 0..std.num.min(cache.fields.len(), 20) { known.push("\"${cache.fields[i].name}\"") }
+    vba.Fault.application("The pivot table has no field \"${vba.short(name)}\". It has ${std.text.join(known, ", ")}.")
+}
+
+/// A field of a pivot table, and where that is.
+@derive(Copy)
+struct FieldSpot { spot: PivotSpot, field: u32 }
+
+/// The field with a name, in a pivot table that is found already.
+fn field_in(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, spot: PivotSpot, name: str) -> u32 fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, m.app.pivot(spot).fields.len() / 8)?
+    m.app.pivot(spot).field(m.app.pivot_cache(spot), name) ?? fail no_field(m.app.pivot_cache(spot), name)
+}
+
+/// The field of a thing, whose name is in `a`.
+fn field_spot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> FieldSpot fails { vba.Fault } {
+    let spot = pivot_spot(mut m, ask, t.id)?
+    FieldSpot { spot, field: field_in(mut m, ask, spot, m.app.word_at(t.a))? }
+}
+
+/// The same in the pivot table that takes changes.
+fn open_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> FieldSpot fails { vba.Fault } {
+    let spot = open_pivot(mut m, ask, t.id)?
+    FieldSpot { spot, field: field_in(mut m, ask, spot, m.app.word_at(t.a))? }
+}
+
+/// The place of the value with a name.
+fn value_place(m: vba.Machine<Excel>, spot: PivotSpot, name: str) -> u64 fails { vba.Fault } {
+    m.app.pivot(spot).data.find_index { d => sheet_formulas.same_name(d.name, name) } ?? fail no_field(m.app.pivot_cache(spot), name)
+}
+
+/// The name of an item in the data, whatever the pivot table calls it.
+fn item_source(p: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, number: u32) -> str {
+    item_label(p, cache, field, sheet_model.PivotItem { item: number }, .None)
+}
+
+/// The name that the pivot table shows for an item. Only numbers and dates need the formats, and reading these takes much longer
+/// than everything else here.
+fn item_label(p: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, item: sheet_model.PivotItem, formats: Option<sheet_model.LabelFormats>) -> str {
+    if item.caption is .Some(caption) { return caption.clone() }
+    let own: view sheet_model.CacheField = cache.fields[field.to_u64()]
+    let items = own.shown_items()
+    if item.item.to_u64() >= items.len() { return "" }
+    if items[item.item.to_u64()] is .Text(text) { return text.clone() }
+    p.item_name(cache, field, item, formats)
+}
+
+fn field_value(mut m: vba.Machine<Excel>, part: u32, spot: PivotSpot, field: u32) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(source_name(m.app.pivot_cache(spot), field))?
+    new_object(mut m, vba.Thing { kind: PIVOT_FIELD, id: part, a: word })
+}
+
+fn item_value(mut m: vba.Machine<Excel>, part: u32, spot: PivotSpot, field: u32, number: u32) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(source_name(m.app.pivot_cache(spot), field))?
+    let own = m.app.word(item_source(m.app.pivot(spot), m.app.pivot_cache(spot), field, number))?
+    new_object(mut m, vba.Thing { kind: PIVOT_ITEM, id: part, a: word, b: number.to_u64() | own << 32 })
+}
+
+fn named_value(mut m: vba.Machine<Excel>, part: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let word = m.app.word(name)?
+    new_object(mut m, vba.Thing { kind: PIVOT_VALUE, id: part, a: word })
+}
+
+/// The same field, or something else about it.
+fn of_field(mut m: vba.Machine<Excel>, t: vba.Thing, kind: u32) -> vba.Value { new_object(mut m, vba.Thing { kind, id: t.id, a: t.a }) }
+
+// Lists of fields
+
+/// Something in a list of fields: a field, the names of the values, or a value by its place.
+@derive(Copy, Eq)
+enum ListedField { Field(u32), Names, Value(u64) }
+
+/// The fields that a list has.
+fn listed_fields(p: sheet_model.Pivot, cache: sheet_model.PivotCache, which: u64) -> Vec<ListedField> {
+    let out: Vec<ListedField> = []
+    if which == ROW_FIELDS || which == COLUMN_FIELDS {
+        for axis in if which == ROW_FIELDS { p.rows.view_of() } else { p.columns.view_of() } {
+            out.push(match axis { .Field(field) => .Field(field), .Values => .Names })
+        }
+        return out
+    }
+    if which == PAGE_FIELDS {
+        for page in p.pages { out.push(.Field(page.field)) }
+        return out
+    }
+    if which != DATA_FIELDS {
+        let is_placed: Vec<bool> = Vec.filled(p.fields.len(), false)
+        for own in [p.rows.view_of(), p.columns.view_of()] { for axis in own { if axis is .Field(field) { is_placed[field.to_u64()] = true } } }
+        for page in p.pages { is_placed[page.field.to_u64()] = true }
+        if which == HIDDEN_FIELDS { for data in p.data { is_placed[data.field.to_u64()] = true } }
+        for i in 0..p.fields.len() {
+            let is_in_list = match which {
+                VISIBLE_FIELDS => is_placed[i]
+                HIDDEN_FIELDS => !is_placed[i]
+                CALCULATED_FIELDS => cache.fields[i].formula.is_some()
+                _ => true
+            }
+            if is_in_list { out.push(.Field(i.to_u32())) }
+        }
+    }
+    if which == DATA_FIELDS || which == VISIBLE_FIELDS { for i in 0..p.data.len() { out.push(.Value(i)) } }
+    out
+}
+
+fn listed_value(mut m: vba.Machine<Excel>, part: u32, spot: PivotSpot, own: ListedField) -> vba.Value fails { vba.Fault } {
+    match own {
+        .Field(field) => field_value(mut m, part, spot, field)?
+        .Names => new_object(mut m, vba.Thing { kind: VALUE_NAMES, id: part })
+        .Value(at) => named_value(mut m, part, m.app.pivot(spot).data[at].name.clone())?
+    }
+}
+
+fn pivot_fields_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let which = t.b
+    match name {
+        "count" => {
+            let spot = pivot_spot(mut m, ask, t.id)?
+            vba.charge_steps(mut m, ask, m.app.pivot(spot).fields.len() / 16)?
+            count_value(listed_fields(m.app.pivot(spot), m.app.pivot_cache(spot), which).len())
+        }
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = vba.plain(mut m, ask, given[0])?
+            let spot = pivot_spot(mut m, ask, t.id)?
+            vba.charge_steps(mut m, ask, m.app.pivot(spot).fields.len() / 8)?
+            if index is .Text(_) {
+                let wanted = vba.to_str(m.heap, index)?
+                let own = named_field(m.app.pivot(spot), m.app.pivot_cache(spot), which, wanted) ?? fail no_field(m.app.pivot_cache(spot), wanted)
+                if which != ALL_FIELDS && !listed_fields(m.app.pivot(spot), m.app.pivot_cache(spot), which).contains(own) {
+                    fail vba.Fault.application("The field \"${vba.short(wanted)}\" is not in this part of the pivot table.")
+                }
+                return listed_value(mut m, t.id, spot, own)?
+            }
+            let at = vba.to_long(m.heap, index)?
+            if which == ALL_FIELDS {
+                let field = place_of(at, m.app.pivot(spot).fields.len())?
+                return field_value(mut m, t.id, spot, field.to_u32())?
+            }
+            let all = listed_fields(m.app.pivot(spot), m.app.pivot_cache(spot), which)
+            listed_value(mut m, t.id, spot, all[place_of(at, all.len())?])?
+        }
+        "add" if which == CALCULATED_FIELDS => {
+            let given = args.bind(["name", "formula", "usestandardformula"])?
+            let own = text_of(mut m, ask, given[0])?
+            let formula = text_of(mut m, ask, given[1])?
+            settle_pivot(mut m, ask)?
+            let op = named_pivot(mut m, ask, "change_pivot", t.id)?
+            let calculated = std.json.object()
+            calculated.push(own, json_text(formula))
+            op.put("calculated", calculated.finish())
+            apply_pivot(mut m, ask, move op.done())?
+            let word = m.app.word(own)?
+            new_object(mut m, vba.Thing { kind: PIVOT_FIELD, id: t.id, a: word })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// What a name means in a list of fields.
+fn named_field(p: sheet_model.Pivot, cache: sheet_model.PivotCache, which: u64, name: str) -> Option<ListedField> {
+    if which != CALCULATED_FIELDS {
+        if p.data.find_index({ d => sheet_formulas.same_name(d.name, name) }) is .Some(at) { return .Some(.Value(at)) }
+    }
+    if p.field(cache, name) is .Some(field) { return .Some(.Field(field)) }
+    // Older versions call the names of the values "Data".
+    if sheet_formulas.same_name(name, sheet_pivots.VALUES_NAME) || sheet_formulas.same_name(name, "Data") { .Some(.Names) } else { .None }
+}
+
+// Values
+
+/// The values as they are, by their names.
+fn kept_values(p: sheet_model.Pivot) -> Vec<sheet_pivots.ValueWish> {
+    let out: Vec<sheet_pivots.ValueWish> = []
+    for data in p.data { out.push(.Name(data.name.clone())) }
+    out
+}
+
+/// AddDataField, which adds a value.
+fn add_value(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["field", "caption", "function"])?
+    let field = ""
+    if given[0] is .Object(_) {
+        let t = m.heap.thing_of(given[0]) ?? fail vba.Fault.new(13)
+        if t.kind != PIVOT_FIELD { fail vba.Fault.new(13) }
+        field = m.app.word_at(t.a)
+    } else { field = text_of(mut m, ask, given[0])? }
+    let full = sheet_pivots.FullValue { field }
+    if !given[1].is_missing() { full.name = .Some(text_of(mut m, ask, given[1])?) }
+    if !given[2].is_missing() { full.function = .Some(meant_function(long_of(mut m, ask, given[2], 0)?)?.op_name()) }
+    let spot = open_pivot(mut m, ask, part)?
+    let values = kept_values(m.app.pivot(spot))
+    values.push(.Full(full))
+    set_values(mut m, ask, values)?
+    let count = m.app.pivot(spot).data.len()
+    if count == 0 { fail vba.Fault.new(51) }
+    named_value(mut m, part, m.app.pivot(spot).data[count - 1].name.clone())?
+}
+
+/// The last value that is made of a field that is in none of the lists. Older macros go on with the field itself after they made it a
+/// value.
+fn value_for(p: sheet_model.Pivot, field: u32) -> Option<str> {
+    if p.is_on_axis(field) { return .None }
+    let found: Option<str> = .None
+    for data in p.data { if data.field == field { found = .Some(data.name.clone()) } }
+    found
+}
+
+// Fields
+
+fn pivot_field_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let (spot, field) = { let own = field_spot(mut m, ask, t)?; (own.spot, own.field) }
+    if is_in(name, ["function", "calculation", "numberformat", "basefield", "baseitem"]) {
+        if value_for(m.app.pivot(spot), field) is .Some(value) { return pivot_value_get(mut m, ask, t.id, value, name, mut args)? }
+    }
+    let at = field.to_u64()
+    match name {
+        "" | "name" | "caption" | "value" => new_text(mut m, m.app.pivot(spot).field_name(m.app.pivot_cache(spot), field))
+        "sourcename" => new_text(mut m, m.app.word_at(t.a))
+        "orientation" => {
+            if list_of(m.app.pivot(spot), .Field(field)) is .Some(place) { return count_value(place.list + 1) }
+            .Long(if m.app.pivot(spot).data.any({ d => d.field == field }) { 4 } else { 0 })
+        }
+        "position" => {
+            let place = list_of(m.app.pivot(spot), .Field(field)) ?? fail vba.Fault.application("The field \"${m.app.word_at(t.a)}\" is not in the rows, columns, or filters.")
+            count_value(place.at + 1)
+        }
+        "pivotitems" | "childitems" => of_field(mut m, t, PIVOT_ITEMS)
+        "currentpage" => {
+            let page = m.app.pivot(spot).page_of(field) ?? fail not_a_filter(m, t)
+            if page.item is .Some(number) { item_value(mut m, t.id, spot, field, number)? } else { new_text(mut m, ALL_ITEMS) }
+        }
+        "enablemultiplepageitems" => .Bool(m.app.shown_field(spot, at).several)
+        "datatype" => {
+            vba.charge_steps(mut m, ask, m.app.data_field(spot, at).items.len() / 16)?
+            let own: view sheet_model.CacheField = m.app.data_field(spot, at)
+            .Long(if own.items.any({ i => i is .Text(_) }) { -4158 } else if own.has_dates() { 2 } else { -4145 })
+        }
+        "iscalculated" => .Bool(m.app.data_field(spot, at).formula.is_some())
+        "formula" => {
+            let formula = m.app.data_field(spot, at).formula.clone() ?? fail vba.Fault.application("Only calculated fields have a formula.")
+            new_text(mut m, "=$formula")
+        }
+        "showallitems" => .Bool(m.app.shown_field(spot, at).show_empty)
+        "autosortorder" => .Long(match m.app.shown_field(spot, at).order { .Manual => -4135, .Ascending => 1, .Descending => 2 })
+        "autosortfield" => {
+            if m.app.shown_field(spot, at).order_by is .Some(by) {
+                if by.to_u64() < m.app.pivot(spot).data.len() { return new_text(mut m, m.app.pivot(spot).data[by.to_u64()].name) }
+            }
+            new_text(mut m, m.app.pivot(spot).field_name(m.app.pivot_cache(spot), field))
+        }
+        "layoutform" => .Long(if m.app.shown_field(spot, at).outline { 1 } else { 0 })
+        "layoutcompactrow" => .Bool(m.app.shown_field(spot, at).compact)
+        "layoutblankline" => .Bool(m.app.shown_field(spot, at).blank_line)
+        "layoutsubtotallocation" => .Long(if m.app.shown_field(spot, at).subtotal_on_top { 1 } else { 2 })
+        "repeatlabels" => .Bool(m.app.shown_field(spot, at).repeat_labels)
+        "subtotals" => {
+            let given = args.bind(["index"])?
+            let on = subtotals_of(m.app.shown_field(spot, at))
+            if !given[0].is_missing() { return .Bool(on[place_of(vba.to_long(m.heap, given[0])?, SUBTOTALS)?]) }
+            let items: Vec<vba.Value> = []
+            for own in on { items.push(.Bool(own)) }
+            m.heap.new_list(1, move items)?
+        }
+        "parent" => table_value(mut m, t.id)
+        "autosort" => sort_field(mut m, ask, t, mut args)?
+        "clearallfilters" | "clearmanualfilter" | "clearvaluefilters" | "clearlabelfilters" => {
+            let open = open_field(mut m, ask, t)?
+            vba.charge_steps(mut m, ask, m.app.shown_field(open.spot, open.field.to_u64()).items.len() / 16)?
+            m.app.pivots.open[0].show_all(open.field)
+            .Empty
+        }
+        "delete" => { fail vba.Fault.application("Fields cannot be deleted here. Set Orientation to xlHidden to take one out.") }
+        "autoshow" => auto_show(mut m, ask, t, mut args)?
+        "pivotfilters" => of_field(mut m, t, PIVOT_FILTERS)
+        _ => { fail no_member() }
+    }
+}
+
+fn not_a_filter(m: vba.Machine<Excel>, t: vba.Thing) -> vba.Fault { vba.Fault.application("The field \"${m.app.word_at(t.a)}\" is not among the filters.") }
+
+/// Which subtotals a field has: the automatic one, then each function.
+fn subtotals_of(own: sheet_model.PivotField) -> Vec<bool> {
+    let on = [own.default_subtotal]
+    for (_, function) in FUNCTION_NUMBERS { on.push(own.subtotals.contains(function)) }
+    on
+}
+
+fn sort_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["order", "field", "pivotline", "customsubtotal"])?
+    let order: sheet_model.PivotOrder = match long_of(mut m, ask, given[0], 1)? {
+        1 => .Ascending
+        2 => .Descending
+        -4135 => .Manual
+        _ => { fail vba.Fault.new(5) }
+    }
+    let wanted = text_of(mut m, ask, given[1])?
+    if !given[2].is_missing() { vba.note(mut m, "Pivot tables are sorted by the totals of a value, not by one of its columns or rows.") }
+    let own = open_field(mut m, ask, t)?
+    let by: Option<str> = .None
+    if !wanted.is_empty() && order != .Manual && m.app.pivot(own.spot).field(m.app.pivot_cache(own.spot), wanted) != .Some(own.field) {
+        by = .Some(m.app.pivot(own.spot).data[value_place(m, own.spot, wanted)?].name.clone())
+    }
+    wish_field(mut m, ask, own.field, sheet_pivots.FieldWish { sort: .Some(order_name(order)), sort_by: .Some(by) })?
+    let change = m.app.pivots.open[0].change_of(own.field)
+    change.sort = true
+    change.placed = 0
+    m.app.pivots.open[0].fields.insert(own.field, change)
+    .Empty
+}
+
+fn pivot_field_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    {
+        let own = field_spot(mut m, ask, t)?
+        if is_in(name, ["function", "calculation", "numberformat", "basefield", "baseitem", "caption", "name", "position"]) {
+            if value_for(m.app.pivot(own.spot), own.field) is .Some(known) {
+                pivot_value_put(mut m, ask, t.id, known, name, value)?
+                return
+            }
+        }
+    }
+    match name {
+        "orientation" => put_orientation(mut m, ask, t, vba.to_long(m.heap, value)?)?
+        "position" => {
+            let at = place_number(m, value)?
+            let own = open_field(mut m, ask, t)?
+            let place = list_of(m.app.pivot(own.spot), .Field(own.field)) ?? fail vba.Fault.application("Put the field \"${m.app.word_at(t.a)}\" into the rows, columns, or filters first.")
+            move_axis(mut m, ask, .Field(own.field), .Some(ListPlace { list: place.list, at }))?
+        }
+        "" | "name" | "caption" | "value" => {
+            let caption = text_of(mut m, ask, value)?
+            let own = open_field(mut m, ask, t)?
+            wish_field(mut m, ask, own.field, sheet_pivots.FieldWish { caption: .Some(.Some(caption)) })?
+            let change = m.app.pivots.open[0].change_of(own.field)
+            change.caption = true
+            m.app.pivots.open[0].fields.insert(own.field, change)
+        }
+        "currentpage" => put_page(mut m, ask, t, text_of(mut m, ask, value)?)?
+        "enablemultiplepageitems" => {
+            let several = truth_of(mut m, ask, value, false)?
+            let own = open_field(mut m, ask, t)?
+            let at = own.field.to_u64()
+            vba.charge_steps(mut m, ask, m.app.shown_field(own.spot, at).items.len() / 16)?
+            if !several && m.app.shown_field(own.spot, at).items.any({ i => i.hidden }) { m.app.pivots.open[0].show_all(own.field) }
+            m.app.pivots.open[0].pivot.fields[at].several = several
+        }
+        "showallitems" => {
+            let show = truth_of(mut m, ask, value, false)?
+            let own = open_field(mut m, ask, t)?
+            m.app.pivots.open[0].pivot.fields[own.field.to_u64()].show_empty = show
+            let change = m.app.pivots.open[0].change_of(own.field)
+            change.show_empty = true
+            m.app.pivots.open[0].fields.insert(own.field, change)
+        }
+        "subtotals" => put_subtotals(mut m, ask, t, mut args, value)?
+        "layoutform" | "layoutcompactrow" | "layoutblankline" | "layoutsubtotallocation" | "repeatlabels" => {
+            put_form(mut m, ask, t, name, vba.to_long(m.heap, value)?)?
+        }
+        _ => { if !is_in(name, FIELD_SETTINGS) { fail no_member() } }
+    }
+}
+
+/// PivotField.Orientation: 0 takes the field out, 1 to 3 are the lists, and 4 makes a value of it.
+fn put_orientation(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, wanted: i32) fails { vba.Fault } {
+    let own = open_field(mut m, ask, t)?
+    let axis = sheet_model.PivotAxis.Field(own.field)
+    let is_placed = m.app.pivot(own.spot).is_on_axis(own.field)
+    match wanted {
+        1 | 2 | 3 => {
+            let list = (wanted - 1).to_u64()
+            if list_of(m.app.pivot(own.spot), axis) is .Some(place) { if place.list == list { return } }
+            move_axis(mut m, ask, axis, .Some(ListPlace { list, at: std.u64.MAX }))?
+        }
+        0 if is_placed => move_axis(mut m, ask, axis, .None)?
+        0 => {
+            let values: Vec<sheet_pivots.ValueWish> = []
+            for data in m.app.pivot(own.spot).data { if data.field != own.field { values.push(.Name(data.name.clone())) } }
+            set_values(mut m, ask, values)?
+        }
+        4 => {
+            if is_placed { move_axis(mut m, ask, axis, .None)? }
+            let name = new_text(mut m, m.app.word_at(t.a))
+            let given = vba.Args.new([name])
+            let _ = add_value(mut m, ask, t.id, mut given)?
+        }
+        _ => { fail vba.Fault.new(5) }
+    }
+}
+
+/// PivotField.CurrentPage: the one item that a filter shows.
+fn put_page(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, wanted: str) fails { vba.Fault } {
+    let own = open_field(mut m, ask, t)?
+    if m.app.pivot(own.spot).page_of(own.field).is_none() { fail not_a_filter(m, t) }
+    let found = item_named(mut m, ask, own, wanted)?
+    if found.is_none() && !sheet_formulas.same_name(wanted, ALL_ITEMS) {
+        fail vba.Fault.application("The field \"${m.app.word_at(t.a)}\" has no item \"${vba.short(wanted)}\".")
+    }
+    m.app.pivots.open[0].show_page(own.field, found)
+}
+
+/// Lets a filter show one item, or all.
+fn OpenPivot.show_page(mut o: OpenPivot, field: u32, item: Option<u32>) {
+    o.show_all(field)
+    for page in mut o.pivot.pages { if page.field == field { page.item = item } }
+    o.pivot.fields[field.to_u64()].several = false
+    let change = o.change_of(field)
+    change.items = true
+    o.fields.insert(field, change)
+}
+
+/// The form of the labels of one field.
+fn put_form(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, number: i32) fails { vba.Fault } {
+    let _ = open_pivot(mut m, ask, t.id)?
+    // What all fields get would come after this.
+    if m.app.pivots.open[0].is_uniform() { settle_pivot(mut m, ask)? }
+    let field = open_field(mut m, ask, t)?.field
+    let at = field.to_u64()
+    match name {
+        "layoutform" => {
+            m.app.pivots.open[0].pivot.fields[at].outline = number == 1
+            if number != 1 { m.app.pivots.open[0].pivot.fields[at].compact = false }
+        }
+        "layoutcompactrow" => m.app.pivots.open[0].pivot.fields[at].compact = number != 0
+        "layoutblankline" => m.app.pivots.open[0].pivot.fields[at].blank_line = number != 0
+        "repeatlabels" => m.app.pivots.open[0].pivot.fields[at].repeat_labels = number != 0
+        _ => m.app.pivots.open[0].pivot.fields[at].subtotal_on_top = number == 1
+    }
+    let change = m.app.pivots.open[0].change_of(field)
+    change.form = true
+    m.app.pivots.open[0].fields.insert(field, change)
+}
+
+fn put_subtotals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+    let given = args.bind(["index"])?
+    let on: Vec<bool> = []
+    if given[0].is_missing() {
+        if value is .Array(id) {
+            let count = std.num.min(m.heap.arrays[id.to_u64()].value.items.len(), SUBTOTALS)
+            for i in 0..count {
+                let one = m.heap.arrays[id.to_u64()].value.items[i]
+                on.push(truth_of(mut m, ask, one, false)?)
+            }
+        } else { on.push(truth_of(mut m, ask, value, false)?) }
+        for _ in on.len()..SUBTOTALS { on.push(false) }
+    } else {
+        let own = field_spot(mut m, ask, t)?
+        on = subtotals_of(m.app.shown_field(own.spot, own.field.to_u64()))
+        let at = place_number(m, given[0])?
+        let is_on = truth_of(mut m, ask, value, false)?
+        if at >= SUBTOTALS { fail vba.Fault.new(9) }
+        on[at] = is_on
+        // The automatic subtotal and chosen ones take turns.
+        if is_on { for i in 0..SUBTOTALS { if (i == 0) != (at == 0) { on[i] = false } } }
+    }
+    let _ = open_pivot(mut m, ask, t.id)?
+    if m.app.pivots.open[0].is_uniform() { settle_pivot(mut m, ask)? }
+    let chosen: Vec<str> = []
+    for i in 1..SUBTOTALS {
+        let (_, function) = FUNCTION_NUMBERS[i - 1]
+        if on[i] { chosen.push(function.op_name()) }
+    }
+    let subtotals: sheet_pivots.Subtotals = if on[0] || chosen.is_empty() { .Flag(on[0]) } else { .Functions(chosen) }
+    let field = open_field(mut m, ask, t)?.field
+    wish_field(mut m, ask, field, sheet_pivots.FieldWish { subtotals: .Some(subtotals) })?
+    let change = m.app.pivots.open[0].change_of(field)
+    change.subtotals = true
+    m.app.pivots.open[0].fields.insert(field, change)
+}
+
+// The names of the values
+
+fn value_names_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str) -> vba.Value fails { vba.Fault } {
+    let spot = pivot_spot(mut m, ask, part)?
+    let place = list_of(m.app.pivot(spot), .Values)
+    match name {
+        "" | "name" | "caption" | "value" => new_text(mut m, sheet_pivots.VALUES_NAME)
+        "orientation" => if place is .Some(own) { count_value(own.list + 1) } else { .Long(0) }
+        "position" => {
+            let own = place ?? fail vba.Fault.application("The names of the values are only shown for several values.")
+            count_value(own.at + 1)
+        }
+        "parent" => table_value(mut m, part)
+        _ => { fail no_member() }
+    }
+}
+
+fn value_names_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    match name {
+        "orientation" => {
+            let wanted = vba.to_long(m.heap, value)?
+            let spot = open_pivot(mut m, ask, part)?
+            // Excel remembers this for a second value, and it changes nothing now.
+            if m.app.pivot(spot).data.len() < 2 { return }
+            if wanted != 1 && wanted != 2 { fail vba.Fault.application("The names of the values can be in the rows or the columns.") }
+            move_axis(mut m, ask, .Values, .Some(ListPlace { list: (wanted - 1).to_u64(), at: std.u64.MAX }))?
+        }
+        "position" => {
+            let at = place_number(m, value)?
+            let spot = open_pivot(mut m, ask, part)?
+            if list_of(m.app.pivot(spot), .Values) is .Some(own) { move_axis(mut m, ask, .Values, .Some(ListPlace { list: own.list, at }))? }
+        }
+        "caption" | "name" => vba.note(mut m, CAPTIONS_STAY)
+        _ => { fail no_member() }
+    }
+}
+
+// One value
+
+/// The name that a value has now. Variables may still know the one before.
+fn value_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str) -> str fails { vba.Fault } {
+    let count = m.app.pivots.renamed.len()
+    let out = name.clone()
+    if count == 0 { return out }
+    vba.charge_steps(mut m, ask, count)?
+    for own in m.app.pivots.renamed {
+        if own.part == part && sheet_formulas.same_name(m.app.word_at(own.old), out) { out = m.app.word_at(own.new) }
+    }
+    out
+}
+
+/// Remembers the new name of the value at a place.
+fn rename_value(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, old: str, at: u64) fails { vba.Fault } {
+    let new = m.app.pivots.open[0].pivot.data[at].name.clone()
+    if new == old { return }
+    vba.charge_steps(mut m, ask, m.app.pivots.renamed.len())?
+    // A name that is used again means the value that has it now.
+    let kept: Vec<RenamedValue> = []
+    for own in m.app.pivots.renamed { if own.part != part || !sheet_formulas.same_name(m.app.word_at(own.old), new) { kept.push(own) } }
+    if kept.len() >= MAX_RENAMED { fail vba.Fault.limit("The macro gives the values of pivot tables too many names.") }
+    kept.push(RenamedValue { part, old: m.app.word(old)?, new: m.app.word(new)? })
+    m.app.pivots.renamed = kept
+}
+
+fn pivot_value_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, known: str, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let own = value_name(mut m, ask, part, known)?
+    let spot = pivot_spot(mut m, ask, part)?
+    let at = value_place(m, spot, own)?
+    let data = m.app.pivot(spot).data[at].clone()
+    match name {
+        "" | "name" | "caption" | "value" => new_text(mut m, data.name)
+        "sourcename" => new_text(mut m, source_name(m.app.pivot_cache(spot), data.field))
+        "orientation" => .Long(4)
+        "position" => count_value(at + 1)
+        "function" => {
+            for (number, function) in FUNCTION_NUMBERS { if function == data.function { return .Long(number) } }
+            .Null
+        }
+        "calculation" => {
+            for (number, show) in CALCULATION_NUMBERS { if show == data.show_as { return .Long(number) } }
+            .Null
+        }
+        "numberformat" => new_text(mut m, data.format ?? "General")
+        "basefield" => new_text(mut m, source_name(m.app.pivot_cache(spot), data.base_field))
+        "baseitem" => new_text(mut m, match data.base_item {
+            .Previous => "(previous)"
+            .Next => "(next)"
+            .Item(number) => item_source(m.app.pivot(spot), m.app.pivot_cache(spot), data.base_field, number)
+        })
+        "datarange" => pivot_range(mut m, ask, part, "databodyrange")?
+        "parent" => table_value(mut m, part)
+        "delete" => {
+            let _ = args.all()
+            pivot_value_put(mut m, ask, part, own, "orientation", .Long(0))?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn pivot_value_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, known: str, name: str, value: vba.Value) fails { vba.Fault } {
+    let own = value_name(mut m, ask, part, known)?
+    {
+        let spot = pivot_spot(mut m, ask, part)?
+        let _ = value_place(m, spot, own)?
+    }
+    let is_name = is_in(name, ["", "name", "caption", "value"])
+    let text = if is_name || is_in(name, ["numberformat", "basefield", "baseitem"]) { text_of(mut m, ask, value)? } else { "" }
+    let number = if is_in(name, ["function", "calculation", "orientation"]) { vba.to_long(m.heap, value)? } else { 0 }
+    let spot = open_pivot(mut m, ask, part)?
+    let at = value_place(m, spot, own)?
+    let data = m.app.pivot(spot).data[at].clone()
+    let values = kept_values(m.app.pivot(spot))
+    let field = source_name(m.app.pivot_cache(spot), data.field)
+    let full = sheet_pivots.FullValue { field: field.clone(), function: .Some(data.function.op_name()), name: .Some(own.clone()) }
+    if is_name {
+        // It keeps everything but its name.
+        full.name = .Some(text)
+        full.number_format = .Some(data.format.clone())
+        values[at] = .Full(full)
+        set_values(mut m, ask, values)?
+        m.app.pivots.open[0].pivot.data[at].show_as = data.show_as
+        m.app.pivots.open[0].pivot.data[at].base_field = data.base_field
+        m.app.pivots.open[0].pivot.data[at].base_item = data.base_item
+        rename_value(mut m, ask, part, own, at)?
+        return
+    }
+    match name {
+        "function" => {
+            let function = meant_function(number)?
+            full.function = .Some(function.op_name())
+            // A name that Excel made up follows the function.
+            if function != data.function && own.starts_with("${data.function.caption()} of $field") { full.name = .None }
+        }
+        "calculation" => full.show_as = .Some(meant_calculation(number)?.op_name())
+        "numberformat" => {
+            let length: u64 = 0
+            for _ in text.chars() { length += 1 }
+            if length > MAX_FORMAT { fail vba.Fault.application("A number format has at most $MAX_FORMAT characters.") }
+            full.number_format = .Some(if is_same_text(text, "general") { .None } else { .Some(text) })
+        }
+        "basefield" => {
+            put_base_field(mut m, ask, spot, at, text)?
+            return
+        }
+        "baseitem" => {
+            let lower = std.text.lower(text)
+            let item: sheet_model.BaseItem = .Previous
+            if lower == "(next)" { item = .Next } else if lower != "(previous)" {
+                let found = item_named(mut m, ask, FieldSpot { spot, field: data.base_field }, text)?
+                item = .Item(found ?? fail vba.Fault.application("There is no item \"${vba.short(text)}\"."))
+            }
+            m.app.pivots.open[0].pivot.data[at].base_item = item
+            m.app.pivots.open[0].has_values = true
+            return
+        }
+        "position" => {
+            let place = place_number(m, value)?
+            let moved = values.remove(at) catch { NotFound { .. } => fail vba.Fault.new(51) }
+            put_between(mut values, place, moved)
+            set_values(mut m, ask, values)?
+            return
+        }
+        "orientation" => {
+            if number == 4 { return }
+            if number != 0 { fail vba.Fault.application("A value can only be taken out, with Orientation = xlHidden.") }
+            let _ = values.remove(at) catch { NotFound { .. } => fail vba.Fault.new(51) }
+            set_values(mut m, ask, values)?
+            return
+        }
+        _ => { fail no_member() }
+    }
+    values[at] = .Full(full)
+    set_values(mut m, ask, values)?
+    rename_value(mut m, ask, part, own, at)?
+}
+
+/// PivotField.BaseField: the field whose items a value is compared with.
+fn put_base_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, spot: PivotSpot, at: u64, wanted: str) fails { vba.Fault } {
+    let base = field_in(mut m, ask, spot, wanted)?
+    let axis = sheet_model.PivotAxis.Field(base)
+    if !m.app.pivot(spot).rows.contains(axis) && !m.app.pivot(spot).columns.contains(axis) {
+        fail vba.Fault.application("\"${vba.short(wanted)}\" has to be in the rows or columns to compare values with it.")
+    }
+    let items = m.app.shown_field(spot, base.to_u64()).items.view_of()
+    let first: u32 = if items.len() > 0 { items[0].item } else { 0 }
+    let is_new = m.app.pivots.open[0].pivot.data[at].base_field != base
+    if is_new && m.app.pivots.open[0].pivot.data[at].base_item is .Item(_) { m.app.pivots.open[0].pivot.data[at].base_item = .Item(first) }
+    m.app.pivots.open[0].pivot.data[at].base_field = base
+    m.app.pivots.open[0].has_values = true
+}
+
+// Items
+
+/// How many items a field has. One that is in no list yet has them as the data does.
+fn item_count(m: vba.Machine<Excel>, own: FieldSpot) -> u64 {
+    let count = m.app.shown_field(own.spot, own.field.to_u64()).items.len()
+    if count > 0 { count } else { m.app.data_field(own.spot, own.field.to_u64()).shown_items().len() }
+}
+
+/// The number of the item that the pivot table shows with a name.
+fn item_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: FieldSpot, wanted: str) -> Option<u32> fails { vba.Fault } {
+    let count = item_count(m, own)
+    vba.charge_steps(mut m, ask, count / 4)?
+    let p: view sheet_model.Pivot = m.app.pivot(own.spot)
+    let cache: view sheet_model.PivotCache = m.app.pivot_cache(own.spot)
+    let items = p.fields[own.field.to_u64()].items.view_of()
+    let formats = formats_of(cache, own.field)
+    for i in 0..count {
+        if items.len() == 0 {
+            if sheet_formulas.same_name(p.item_name(cache, own.field, sheet_model.PivotItem { item: i.to_u32() }, formats), wanted) { return .Some(i.to_u32()) }
+        } else if sheet_formulas.same_name(p.item_name(cache, own.field, items[i], formats), wanted) { return .Some(items[i].item) }
+    }
+    .None
+}
+
+/// The place of an item in the list of its field. Its number can be another one after a refresh.
+fn item_place(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: FieldSpot, number: u32, name: str) -> u64 fails { vba.Fault } {
+    let at = own.field.to_u64()
+    let count = m.app.shown_field(own.spot, at).items.len()
+    // Macros mostly go from one item to the next.
+    let near = m.app.pivots.near
+    let place = count
+    for i in near..std.num.min(near + 2, count) { if place == count && m.app.shown_field(own.spot, at).items[i].item == number { place = i } }
+    if place == count {
+        vba.charge_steps(mut m, ask, count / 16)?
+        place = m.app.shown_field(own.spot, at).items.find_index({ i => i.item == number }) ?? count
+    }
+    if place < count { if item_source(m.app.pivot(own.spot), m.app.pivot_cache(own.spot), own.field, number) != name { place = count } }
+    if place == count {
+        vba.charge_steps(mut m, ask, count / 2)?
+        let formats = formats_of(m.app.pivot_cache(own.spot), own.field)
+        for i in 0..count {
+            let item = sheet_model.PivotItem { item: m.app.shown_field(own.spot, at).items[i].item }
+            if item_label(m.app.pivot(own.spot), m.app.pivot_cache(own.spot), own.field, item, formats) == name { place = i; break }
+        }
+    }
+    if place == count { fail vba.Fault.application("\"${vba.short(name)}\" is not in the rows, columns, or filters of the pivot table now.") }
+    m.app.pivots.near = place
+    place
+}
+
+fn pivot_items_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    {
+        let own = field_spot(mut m, ask, t)?
+        if name == "count" { return count_value(item_count(m, own)) }
+    }
+    if !name.is_empty() && name != "item" { fail no_member() }
+    let given = args.bind(["index"])?
+    let index = vba.plain(mut m, ask, given[0])?
+    let own = field_spot(mut m, ask, t)?
+    let found: Option<u32> = .None
+    if index is .Text(_) { found = item_named(mut m, ask, own, vba.to_str(m.heap, index)?)? } else {
+        let number = vba.to_long(m.heap, index)?
+        if number < 1 { fail vba.Fault.new(9) }
+        let at = (number - 1).to_u64()
+        if at < item_count(m, own) { found = .Some(item_number(m.app.pivot(own.spot), own.field, at.to_u32()) ?? at.to_u32()) }
+    }
+    if found is .Some(item) { return item_value(mut m, t.id, own.spot, own.field, item)? }
+    fail vba.Fault.application("The field \"${m.app.word_at(t.a)}\" has no item \"${vba.short(vba.to_str(m.heap, index)?)}\".")
+}
+
+fn pivot_item_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let own = field_spot(mut m, ask, t)?
+    let source = m.app.word_at(t.b >> 32)
+    if name == "sourcename" { return new_text(mut m, source) }
+    if name == "parent" { return of_field(mut m, t, PIVOT_FIELD) }
+    let is_name = is_in(name, ["", "name", "caption", "value"])
+    if m.app.shown_field(own.spot, own.field.to_u64()).items.is_empty() {
+        // Items of a field that is not used are what the data has.
+        if is_name { return new_text(mut m, source) }
+        if name == "visible" || name == "showdetail" { return .Bool(true) }
+    }
+    let at = item_place(mut m, ask, own, item_word(t), source)?
+    let item = m.app.shown_field(own.spot, own.field.to_u64()).items[at].clone()
+    if is_name { return new_text(mut m, item_label(m.app.pivot(own.spot), m.app.pivot_cache(own.spot), own.field, item, .None)) }
+    match name {
+        "visible" => .Bool(m.app.pivot(own.spot).is_chosen(own.field, item))
+        "showdetail" | "drilleddown" => .Bool(!item.collapsed)
+        "position" => count_value(at + 1)
+        "iscalculated" => .Bool(false)
+        "delete" => { fail vba.Fault.application("Items come from the data. Set Visible to False to hide one.") }
+        _ => { fail no_member() }
+    }
+}
+
+/// The number that an item had when the macro got it.
+fn item_word(t: vba.Thing) -> u32 { (t.b & 4_294_967_295).to_u32() }
+
+fn pivot_item_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    let source = m.app.word_at(t.b >> 32)
+    match name {
+        "position" => {
+            let place = place_number(m, value)?
+            let own = open_field(mut m, ask, t)?
+            let at = item_place(mut m, ask, own, item_word(t), source)?
+            move_item(mut m, ask, own.field, at, place)?
+        }
+        "visible" => {
+            let show = truth_of(mut m, ask, value, true)?
+            let own = open_field(mut m, ask, t)?
+            let at = item_place(mut m, ask, own, item_word(t), source)?
+            show_item(mut m, ask, t, own, at, show)?
+        }
+        "showdetail" | "drilleddown" => {
+            let is_open = truth_of(mut m, ask, value, true)?
+            let own = open_field(mut m, ask, t)?
+            let at = item_place(mut m, ask, own, item_word(t), source)?
+            m.app.pivots.open[0].pivot.fields[own.field.to_u64()].items[at].collapsed = !is_open
+            let change = m.app.pivots.open[0].change_of(own.field)
+            change.collapsed = true
+            m.app.pivots.open[0].fields.insert(own.field, change)
+        }
+        "caption" | "name" | "value" | "" => { fail vba.Fault.application("Items cannot get another name here.") }
+        _ => { fail no_member() }
+    }
+}
+
+/// Moves an item of the open pivot table to another place, which ends its sorting.
+fn move_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, field: u32, at: u64, wanted: u64) fails { vba.Fault } {
+    let i = field.to_u64()
+    let place = std.num.min(wanted, m.app.pivots.open[0].pivot.fields[i].items.len() - 1)
+    vba.charge_steps(mut m, ask, (if place > at { place - at } else { at - place }) / 16)?
+    let from = at
+    while from < place { m.app.pivots.open[0].pivot.fields[i].items.swap(from, from + 1); from += 1 }
+    while from > place { m.app.pivots.open[0].pivot.fields[i].items.swap(from, from - 1); from -= 1 }
+    m.app.pivots.open[0].pivot.fields[i].order = .Manual
+    m.app.pivots.open[0].pivot.fields[i].order_by = .None
+    m.app.pivots.open[0].pivot.fields[i].order_in.clear()
+    let change = m.app.pivots.open[0].change_of(field)
+    change.sort = false
+    change.placed = std.num.max(change.placed, std.num.max(at, place) + 1)
+    m.app.pivots.open[0].fields.insert(field, change)
+}
+
+/// Shows or hides an item of the open pivot table. One has to stay.
+fn show_item(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, own: FieldSpot, at: u64, show: bool) fails { vba.Fault } {
+    let i = own.field.to_u64()
+    let count = m.app.shown_field(own.spot, i).items.len()
+    if m.app.pivot(own.spot).is_chosen(own.field, m.app.shown_field(own.spot, i).items[at]) == show { return }
+    let only: Option<u32> = .None
+    if m.app.pivot(own.spot).page_of(own.field) is .Some(page) { only = page.item }
+    if !show {
+        // Another item that is shown. The one that was found last is mostly still there.
+        let start = if m.app.pivots.shown < count { m.app.pivots.shown } else { 0 }
+        let step: u64 = 0
+        while step < count {
+            let place = (start + step) % count
+            if place != at && !is_left_out(m.app.pivots.open[0].pivot.fields[i].items[place], only) { break }
+            step += 1
+        }
+        vba.charge_steps(mut m, ask, step / 16)?
+        if step == count { fail vba.Fault.application("At least one item of \"${m.app.word_at(t.a)}\" has to be shown.") }
+        m.app.pivots.shown = (start + step) % count
+    }
+    if only is .Some(number) {
+        // A filter with a single item becomes one with several.
+        vba.charge_steps(mut m, ask, count / 16)?
+        for page in mut m.app.pivots.open[0].pivot.pages { if page.field == own.field { page.item = .None } }
+        for item in mut m.app.pivots.open[0].pivot.fields[i].items { item.hidden = item.item != number }
+    }
+    m.app.pivots.open[0].pivot.fields[i].items[at].hidden = !show
+    m.app.pivots.open[0].drop_filters(own.field)
+    let change = m.app.pivots.open[0].change_of(own.field)
+    change.items = true
+    m.app.pivots.open[0].fields.insert(own.field, change)
+}

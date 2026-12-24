@@ -1,20 +1,19 @@
-/// Pivot tables and slicers.
+/// Pivot tables: where the rest of the package calls their files.
 ///
-/// They are not here yet. Each function below is called at the right place already, so they only have to be filled in. Kinds of things
-/// from [[PIVOT_THINGS]] on belong here, see `things.blood`. A `None` or `false` says that there is no such member.
+/// `pivots.blood` has the kinds of things, `pivot_state.blood` the pivot table that is being changed, and `pivot_table`, `pivot_fields`
+/// and `pivot_filters` the members. A `None` or `false` says that there is no such member.
 namespace sheet_macros
-
-/// What pivot tables have to remember while macros run: the one whose changes are not applied yet.
-@derive(Copy)
-struct PivotThings {
-    /// Whether changes wait for [[settle_pivot]].
-    is_open: bool = false
-}
 
 /// Members of a range.
 fn pivot_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
-    if name == "pivottable" || name == "pivotfield" || name == "pivotitem" { fail later("Range", name) }
+    if name == "pivottable" || name == "pivotfield" || name == "pivotitem" { return .Some(pivot_of_range(mut m, ask, range, name)?) }
     .None
+}
+
+/// Range.Group and Range.Ungroup, when the range starts with a label of a pivot table. It comes before the rows and columns of a sheet
+/// that are grouped.
+fn pivot_group_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> bool fails { vba.Fault } {
+    if name == "group" || name == "ungroup" { group_pivot(mut m, ask, range, name == "group", mut args)? } else { false }
 }
 
 fn put_pivot_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
@@ -24,39 +23,74 @@ fn put_pivot_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ran
 
 /// Members of a sheet.
 fn pivot_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
-    if name == "pivottables" || name == "pivottablewizard" { fail later("Worksheet", name) }
-    .None
+    match name {
+        "pivottables" => .Some(new_object(mut m, vba.Thing { kind: PIVOT_TABLES, id: sheet }))
+        "pivottablewizard" => .Some(pivot_wizard(mut m, ask, mut args)?)
+        _ => .None
+    }
 }
 
 fn pivot_workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
-    if name == "pivotcaches" || name == "refreshall" { fail later("Workbook", name) }
-    .None
+    match name {
+        "pivotcaches" => .Some(new_object(mut m, thing(PIVOT_CACHES)))
+        "refreshall" => .Some(refresh_all(mut m, ask)?)
+        _ => .None
+    }
 }
 
 /// Members of the kinds of things that belong here.
 fn get_pivot_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
-    fail no_member()
+    match t.kind {
+        PIVOT_CACHES => caches_get(mut m, ask, name, mut args)?
+        NEW_CACHE => new_cache_get(mut m, ask, m.app.word_at(t.a), name, mut args)?
+        PIVOT_CACHE => cache_get(mut m, ask, t.id, name, mut args)?
+        PIVOT_TABLES => pivot_tables_get(mut m, ask, t.id, name, mut args)?
+        PIVOT_TABLE => pivot_table_get(mut m, ask, t.id, name, mut args)?
+        PIVOT_FIELDS => pivot_fields_get(mut m, ask, t, name, mut args)?
+        PIVOT_FIELD => pivot_field_get(mut m, ask, t, name, mut args)?
+        VALUE_NAMES => value_names_get(mut m, ask, t.id, name)?
+        PIVOT_VALUE => pivot_value_get(mut m, ask, t.id, m.app.word_at(t.a), name, mut args)?
+        PIVOT_ITEMS => pivot_items_get(mut m, ask, t, name, mut args)?
+        PIVOT_ITEM => pivot_item_get(mut m, ask, t, name)?
+        PIVOT_FILTERS => pivot_filters_get(mut m, ask, t, name, mut args)?
+        PIVOT_FILTER => pivot_filter_get(mut m, ask, t, name)?
+        _ => { fail no_member() }
+    }
 }
 
-fn put_pivot_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
-    fail no_member()
+fn put_pivot_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, given: vba.Value) fails { vba.Fault } {
+    // Fields and items can be given as objects, which mean their names.
+    let value = if given is .Array(_) { given } else { vba.plain(mut m, ask, given)? }
+    match t.kind {
+        PIVOT_CACHE => cache_put(mut m, ask, t.id, name, value)?
+        NEW_CACHE => { if !is_in(name, CACHE_SETTINGS) { fail no_member() } }
+        PIVOT_TABLE => pivot_table_put(mut m, ask, t.id, name, value)?
+        PIVOT_FIELD => pivot_field_put(mut m, ask, t, name, mut args, value)?
+        VALUE_NAMES => value_names_put(mut m, ask, t.id, name, value)?
+        PIVOT_VALUE => pivot_value_put(mut m, ask, t.id, m.app.word_at(t.a), name, value)?
+        PIVOT_ITEM => pivot_item_put(mut m, ask, t, name, value)?
+        _ => { fail no_member() }
+    }
 }
 
-fn pivot_thing_type(t: vba.Thing) -> str { "Object" }
+fn pivot_thing_type(t: vba.Thing) -> str {
+    match t.kind {
+        PIVOT_CACHES => "PivotCaches"
+        NEW_CACHE | PIVOT_CACHE => "PivotCache"
+        PIVOT_TABLES => "PivotTables"
+        PIVOT_TABLE => "PivotTable"
+        PIVOT_FIELDS => "PivotFields"
+        PIVOT_FIELD | VALUE_NAMES | PIVOT_VALUE => "PivotField"
+        PIVOT_ITEMS => "PivotItems"
+        PIVOT_ITEM => "PivotItem"
+        PIVOT_FILTERS => "PivotFilters"
+        PIVOT_FILTER => "PivotFilter"
+        _ => "Object"
+    }
+}
 
 /// Whether a thing is also of another class than [[pivot_thing_type]] says. The class is in lower case.
 fn is_a_pivot_thing(t: vba.Thing, class: str) -> bool { false }
 
-/// Whether two things of the same kind, whose numbers differ, are the same.
-fn is_same_pivot_thing(a: vba.Thing, b: vba.Thing) -> bool { false }
-
-/// Applies the changes of the open pivot table before a member of something else is used. Naming another part of the same or another
-/// pivot table does not count.
-fn leave_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) fails { vba.Fault } {
-    if m.app.pivots.is_open && block_of(t.kind) != 3 { settle_pivot(mut m, ask)? }
-}
-
-/// Applies the changes of the open pivot table at the end of a macro.
-fn settle_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
-    if m.app.pivots.is_open { fail later("PivotTable", "Update") }
-}
+/// Whether two things of the same kind are the same. Equal names have equal numbers.
+fn is_same_pivot_thing(a: vba.Thing, b: vba.Thing) -> bool { a == b }

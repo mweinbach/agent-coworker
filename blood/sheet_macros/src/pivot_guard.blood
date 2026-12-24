@@ -1,0 +1,270 @@
+/// Which sheets an operation on a pivot table or a slicer changes, for the guard of protected sheets.
+///
+/// Such an operation often reaches further than to the sheet that it names: pivot tables with the same data are refreshed
+/// together, and a slicer can filter pivot tables on several sheets.
+namespace sheet_macros
+
+/// Something that a sheet has to allow, by the place of the sheet and the name in the operations.
+@derive(Eq)
+struct Needed { sheet: u64, part: str }
+
+fn on_pivots(sheet: u64) -> Needed { Needed { sheet, part: "pivot_tables" } }
+
+fn on_box(sheet: u64) -> Needed { Needed { sheet, part: "objects" } }
+
+fn pivot_in_book(book: sheet_model.Workbook, at: sheet_pivots.PivotPlace) -> view sheet_model.Pivot {
+    pivot_in(book.sheets[at.sheet.to_u64()], at.pivot.to_u64())
+}
+
+fn cache_in_book(book: sheet_model.Workbook, at: sheet_pivots.PivotPlace) -> view sheet_model.PivotCache {
+    book.pivot_caches[pivot_in_book(book, at).cache.to_u64()]
+}
+
+/// The pivot tables that use the data in a part.
+fn pivots_on(book: sheet_model.Workbook, part: str) -> Vec<sheet_pivots.PivotPlace> {
+    let out: Vec<sheet_pivots.PivotPlace> = []
+    for place in sheet_pivots.all(book) { if cache_in_book(book, place).part == part { out.push(place) } }
+    out
+}
+
+fn sheet_in_book(book: sheet_model.Workbook, name: Option<str>) -> Option<u32> { book.sheet_index(name?) }
+
+/// The pivot table with a name, on a sheet when that is given. None when there are several, as nothing changes then.
+fn called_pivot(book: sheet_model.Workbook, name: str, sheet: Option<u32>) -> Option<sheet_pivots.PivotPlace> {
+    .Some(sheet_pivots.find(book, name, sheet) catch { sheet_pivots.Error { .. } => { return .None } })
+}
+
+/// A slicer by its name, or by its caption when only one has that, with the place of the sheet where its box is.
+fn called_slicer(book: sheet_model.Workbook, name: str) -> Option<(u64, sheet_model.Slicer)> {
+    let titled: Vec<(u64, sheet_model.Slicer)> = []
+    for i in 0..book.sheets.len() {
+        for drawing in book.sheets[i].drawings {
+            let .Slicer(own) = drawing.kind else { continue }
+            let slicer: view sheet_model.Slicer = own.view()
+            if sheet_formulas.same_name(slicer.name, name) { return .Some((i, slicer.to_owned())) }
+            if titled.len() < 2 && sheet_formulas.same_name(slicer.caption, name) { titled.push((i, slicer.to_owned())) }
+        }
+    }
+    if titled.len() == 1 { .Some(titled[0].clone()) } else { .None }
+}
+
+fn is_target(book: sheet_model.Workbook, slicer: sheet_model.Slicer, at: sheet_pivots.PivotPlace) -> bool {
+    let .Pivots(list) = slicer.targets else { return false }
+    let name = pivot_in_book(book, at).name.clone()
+    list.any { t => sheet_formulas.same_name(t.name, name) && sheet_formulas.same_name(t.sheet, book.sheets[at.sheet.to_u64()].name) }
+}
+
+/// Whether one slicer filters both pivot tables by a field that they share. One without a box counts too, when both are filtered
+/// by the field and no box says by what.
+fn share_slicer(book: sheet_model.Workbook, field: u32, a: sheet_pivots.PivotPlace, b: sheet_pivots.PivotPlace) -> bool {
+    if !pivot_in_book(book, a).sliced.contains(field) || !pivot_in_book(book, b).sliced.contains(field) { return false }
+    let is_told = false
+    for sheet in book.sheets {
+        for drawing in sheet.drawings {
+            let .Slicer(own) = drawing.kind else { continue }
+            let slicer: view sheet_model.Slicer = own.view()
+            let is_same = match cache_in_book(book, a).field(slicer.field) { .Some(other) => other == field, .None => false }
+            if !is_same || !is_target(book, slicer, a) { continue }
+            if is_target(book, slicer, b) { return true }
+            is_told = true
+        }
+    }
+    !is_told
+}
+
+/// The filters of a field by its dates, which a timeline sets.
+fn date_filters(pivot: sheet_model.Pivot, field: u32) -> Vec<sheet_model.PivotFilterKind> {
+    let out: Vec<sheet_model.PivotFilterKind> = []
+    for own in pivot.filters { if own.field == field && own.kind.is_by_date() { out.push(own.kind.clone()) } }
+    out
+}
+
+/// Whether a pivot table lets something else through in a field than another one does with the same data. When that can't be told,
+/// it does.
+fn is_out_of_step(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, field: u32, other: sheet_model.Pivot) -> bool {
+    if date_filters(pivot, field) != date_filters(other, field) { return true }
+    if cache.fields[field.to_u64()].shown_items().is_empty() { return true }
+    let copy = pivot.clone()
+    sheet_pivots.choose_like(mut copy, cache, field, other) catch { sheet_pivots.Error { .. } => true }
+}
+
+/// The sheets with other pivot tables that change with one, as they have the same data. `wish` is what is wanted of it.
+fn Book.changes_with(b: Book, at: sheet_pivots.PivotPlace, wish: sheet_pivots.Wish, reads_other: bool) -> Vec<Needed> {
+    let book: view sheet_model.Workbook = b.editor.book
+    let others: Vec<sheet_pivots.PivotPlace> = []
+    for place in pivots_on(book, cache_in_book(book, at).part) { if place != at && b.is_guarded(place.sheet.to_u64()) { others.push(place) } }
+    let out: Vec<Needed> = []
+    if others.is_empty() { return out }
+    let old = cache_in_book(book, at)
+    let cache = old.to_owned()
+    let new = pivot_in_book(book, at).to_owned()
+    // A wish that fails on these copies may still be possible with the records of the file, so it is taken for a change of the data.
+    let is_done = (try sheet_pivots.apply(mut new, mut cache, wish)) is .Ok(_)
+    let is_shared = reads_other || !is_done || !wish.calculated.is_empty() || cache.fields != old.fields || cache.calculated != old.calculated
+    for place in others {
+        let other = pivot_in_book(book, place)
+        let changes = is_shared && other.obstacle.is_none()
+        for field in new.sliced {
+            if changes || field.to_u64() >= cache.fields.len() || field.to_u64() >= other.fields.len() || !share_slicer(book, field, at, place) { continue }
+            changes = is_out_of_step(other, cache, field, new)
+        }
+        if changes { out.push(on_pivots(place.sheet.to_u64())) }
+    }
+    out
+}
+
+/// What a refresh changes: all pivot tables with the same data as those that it names.
+fn Book.refreshed(b: Book, op: sheet_edit.PivotRefresh) -> Vec<Needed> {
+    let book: view sheet_model.Workbook = b.editor.book
+    let sheet = sheet_in_book(book, op.sheet)
+    if op.sheet.is_some() && sheet.is_none() { return [] }
+    let parts: std.BTreeSet<str> = std.BTreeSet.new()
+    if op.name is .Some(name) {
+        if called_pivot(book, name, sheet) is .Some(at) { parts.insert(cache_in_book(book, at).part.clone()) }
+    } else {
+        for place in sheet_pivots.all(book) {
+            if (sheet ?? place.sheet) != place.sheet { continue }
+            let cache = cache_in_book(book, place)
+            if op.from_file.is_some() && !cache.source.is_outside() { continue }
+            parts.insert(cache.part.clone())
+        }
+    }
+    // Without a name, data that cannot be read here is passed over.
+    let left: std.BTreeSet<str> = std.BTreeSet.new()
+    let all = sheet_pivots.all(book)
+    if op.name.is_none() && op.from_file.is_none() {
+        for place in all {
+            let cache = cache_in_book(book, place)
+            if pivot_in_book(book, place).why_only_excel(cache).is_some() || cache.source.why_unread().is_some() { left.insert(cache.part.clone()) }
+        }
+    }
+    let out: Vec<Needed> = []
+    for place in all {
+        let part = cache_in_book(book, place).part.clone()
+        if parts.contains(part) && !left.contains(part) { out.push(on_pivots(place.sheet.to_u64())) }
+    }
+    out
+}
+
+/// What a choice in a slicer changes: what it filters, and what follows that in other slicers.
+fn Book.sliced(b: Book, name: str) -> Vec<Needed> {
+    let book: view sheet_model.Workbook = b.editor.book
+    let .Some((_, slicer)) = called_slicer(book, name) else { return [] }
+    let out: Vec<Needed> = []
+    match slicer.targets {
+        .None => {}
+        .Table(table) => {
+            for i in 0..book.sheets.len() {
+                if book.sheets[i].tables.any({ t => sheet_formulas.same_name(t.name, table) }) { out.push(Needed { sheet: i, part: "filter" }) }
+            }
+        }
+        .Pivots(pivots) => {
+            for i in 0..pivots.len() {
+                let .Some(sheet) = book.sheet_index(pivots[i].sheet) else { continue }
+                let .Some(at) = called_pivot(book, pivots[i].name, .Some(sheet)) else { continue }
+                out.push(on_pivots(sheet.to_u64()))
+                if i == 0 { for own in b.changes_with(at, sheet_pivots.Wish {}, false) { out.push(own.clone()) } }
+            }
+        }
+    }
+    out
+}
+
+/// What a change of a slicer reaches: its box, and the pivot tables that it filters before and after.
+fn Book.connected(b: Book, op: sheet_edit.SlicerChange) -> Vec<Needed> {
+    let book: view sheet_model.Workbook = b.editor.book
+    let .Some((sheet, slicer)) = called_slicer(book, op.slicer) else { return [] }
+    let out: Vec<Needed> = [on_box(sheet)]
+    let .Some(names) = op.pivots else { return out }
+    if slicer.targets is .Pivots(old) {
+        for own in old { if book.sheet_index(own.sheet) is .Some(at) { out.push(on_pivots(at.to_u64())) } }
+    }
+    for name in names {
+        let found: Option<sheet_pivots.PivotPlace> = .None
+        let is_named = false
+        if (try std.text.rfind(name, "!")) is .Ok(mark) {
+            if book.sheet_index(name[0..mark]) is .Some(own) {
+                is_named = true
+                found = called_pivot(book, name[mark + 1..name.len()], .Some(own))
+            }
+        }
+        if !is_named { found = called_pivot(book, name, .None) }
+        if found is .Some(at) { out.push(on_pivots(at.sheet.to_u64())) }
+    }
+    out
+}
+
+/// What a new slicer changes: the sheet where its box goes, and the pivot table, which lists its items from then on.
+fn Book.boxed(b: Book, op: sheet_edit.NewSlicer) -> Vec<Needed> {
+    let book: view sheet_model.Workbook = b.editor.book
+    let out: Vec<Needed> = []
+    let home: Option<u64> = .None
+    if op.pivot is .Some(name) {
+        let .Some(at) = called_pivot(book, name, sheet_in_book(book, op.sheet)) else { return out }
+        home = .Some(at.sheet.to_u64())
+        out.push(on_pivots(at.sheet.to_u64()))
+        for own in b.changes_with(at, sheet_pivots.Wish {}, false) { out.push(own.clone()) }
+    } else if op.table is .Some(name) {
+        for i in 0..book.sheets.len() {
+            if home.is_none() && book.sheets[i].tables.any({ t => sheet_formulas.same_name(t.name, name) }) { home = .Some(i) }
+        }
+    }
+    // Without a sheet, the place is on that of what is filtered.
+    if op.at is .Some(text) {
+        if (try sheet_parts.split_range(text)) is .Ok(range) {
+            if range.sheet is .Some(name) { if book.sheet_index(name) is .Some(sheet) { home = .Some(sheet.to_u64()) } }
+        }
+    }
+    if home is .Some(sheet) { out.push(on_box(sheet)) }
+    out
+}
+
+/// What sheets have to allow for an operation on pivot tables or slicers. Empty when it names nothing that is there.
+fn Book.needs_of(b: Book, op: std.json.Value) -> Vec<Needed> {
+    let list = sheet_edit.parse_ops(json_list([op.clone()])) catch { sheet_edit.Error { .. } => { return [] } }
+    let book: view sheet_model.Workbook = b.editor.book
+    if list.is_empty() { return [] }
+    match list[0].action {
+        .RefreshPivot(own) => b.refreshed(own)
+        .ChangePivot(own) => {
+            let .Some(at) = called_pivot(book, own.name, sheet_in_book(book, own.sheet)) else { return [] }
+            let out = b.changes_with(at, own.wish, own.source.is_some())
+            out.push(on_pivots(at.sheet.to_u64()))
+            out
+        }
+        .DeletePivot(own) => {
+            let .Some(at) = called_pivot(book, own.name, sheet_in_book(book, own.sheet)) else { return [] }
+            [on_pivots(at.sheet.to_u64())]
+        }
+        .Slice(own) => b.sliced(own.slicer)
+        .ChangeSlicer(own) => b.connected(own)
+        .AddSlicer(own) => b.boxed(own)
+        _ => []
+    }
+}
+
+/// Whether an operation makes a pivot table on a new sheet.
+fn adds_pivot_sheet(op: std.json.Value, name: str) -> bool { name == "create_pivot" && !has_field(op, "at") && !has_field(op, "to") }
+
+/// Fails when an operation on pivot tables or slicers changes a sheet that does not allow it. Says whether it knows what that
+/// changes.
+fn Book.guard_pivots(b: Book, op: std.json.Value, name: str) -> bool fails { vba.Fault } {
+    if adds_pivot_sheet(op, name) && !has_field(op, "sheet") { return true }
+    match name {
+        "change_pivot" | "refresh_pivot" | "delete_pivot" | "slice" | "change_slicer" | "add_slicer" => {
+            let needed = b.needs_of(op)
+            for own in needed { b.guard_part(b.ids[own.sheet], own.part)? }
+            !needed.is_empty()
+        }
+        _ => false
+    }
+}
+
+/// Whether cells of a protected sheet belong to a pivot table that nobody may change there. Only the pivot table itself writes
+/// into them, also where they have no lock.
+fn Book.is_in_fixed_pivot(b: Book, index: u64, area: sheet_model.Area) -> bool {
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[index]
+    if sheet.pivots.is_empty() { return false }
+    if sheet.protection is .Some(own) { if own.allows("pivot_tables") { return false } }
+    sheet.pivots.any { p => p.frame().whole().touches(area) }
+}

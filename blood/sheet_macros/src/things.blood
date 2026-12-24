@@ -119,7 +119,7 @@ const OWN_OF_WORKBOOK: [str; 20] = [
     "codename", "refreshall", "saved", "styles", "theme", "builtindocumentproperties", "customdocumentproperties", "protectstructure"
 ]
 
-const CLASSES: [str; 99] = [
+const CLASSES: [str; 101] = [
     "application", "workbook", "workbooks", "worksheet", "worksheets", "sheets", "range", "areas", "outline", "font", "interior"
     "borders", "border", "validation", "formatconditions", "formatcondition", "comment", "comments", "commentthreaded"
     "commentsthreaded", "hyperlinks", "hyperlink", "hpagebreak", "hpagebreaks", "vpagebreak", "vpagebreaks", "protection"
@@ -130,7 +130,7 @@ const CLASSES: [str; 99] = [
     "seriescollection", "series", "chartarea", "plotarea", "axes", "gridlines", "ticklabels", "points", "point", "datalabels"
     "datalabel", "trendlines", "trendline", "chartgroups", "chartgroup", "chartformat", "colorformat", "characters", "window"
     "windows", "tab", "worksheetfunction", "colorscale", "databar", "top10", "pivotcaches", "pivotcache", "pivottables"
-    "pivottable", "pivotfields", "pivotfield", "pivotitems", "pivotitem"
+    "pivottable", "pivotfields", "pivotfield", "pivotitems", "pivotitem", "pivotfilters", "pivotfilter"
 ]
 
 /// What `TypeName` says. The files of the others know their own things.

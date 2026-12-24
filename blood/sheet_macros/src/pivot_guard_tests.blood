@@ -1,0 +1,138 @@
+/// Protected sheets are guarded wherever an operation on a pivot table or slicer really changes something.
+namespace sheet_macros
+
+const REGIONS: str = "[\"Regions\",\"Second\"]"
+
+/// Three pivot tables. "Regions" on "Other" and "Second" on "Third" have the same data and one slicer, whose box is on "Data".
+/// "Alone" on "Fourth" has data of its own.
+fn shared_pivots() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let ops = "[{\"op\":\"add_sheet\",\"name\":\"Third\"},{\"op\":\"add_sheet\",\"name\":\"Fourth\"},{\"op\":\"create_pivot\",\"name\":\"Second\",\"source\":\"Data!H1:L9\",\"at\":\"Third!A5\",\"rows\":[\"Region\",\"Product\"],\"values\":[\"Count\"]},{\"op\":\"create_pivot\",\"name\":\"Alone\",\"source\":\"Data!H1:L9\",\"at\":\"Fourth!A5\",\"rows\":[\"Region\"],\"values\":[\"Count\"]},{\"op\":\"add_slicer\",\"pivot\":\"Regions\",\"field\":\"Region\",\"at\":\"Data!A12\"},{\"op\":\"change_slicer\",\"slicer\":\"Region\",\"pivots\":$REGIONS},{\"op\":\"add_slicer\",\"table\":\"Sizes\",\"field\":\"Size\",\"at\":\"Fourth!H1\"}]"
+    with_ops(pivot_book()?, std.json.Value.parse(ops)?)?
+}
+
+/// The book with one more operation, unless that is empty.
+fn guarded_book(bytes: Vec<u8>, op: str) -> Book fails { sheet_edit.Error, vba.Fault, std.json.Bad } {
+    let b = Book.open(bytes.clone(), sheet_formulas.Moment { now: 46_000.0 })?
+    if !op.is_empty() { b.apply({ r => no_answer(r) }, std.json.Value.parse(op)?)? }
+    b
+}
+
+/// The sheets on which protection keeps a macro from an operation.
+fn guarding_sheets(bytes: Vec<u8>, op: str, allow: str) -> str fails { sheet_edit.Error, vba.Fault, std.json.Bad } {
+    let out: Vec<str> = []
+    for name in ["Data", "Other", "Third", "Fourth"] {
+        let b = guarded_book(bytes, "{\"op\":\"protect_sheet\",\"sheet\":\"$name\",\"allow\":[$allow]}")?
+        if !refusal(b, op)?.is_empty() { out.push(name.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// The sheets whose cells or pivot tables are others after an operation. The buttons of a slicer only show what it filters.
+fn changed_sheets(bytes: Vec<u8>, op: str) -> str fails { sheet_edit.Error, vba.Fault, std.json.Bad } {
+    let before = guarded_book(bytes, "")?
+    let after = guarded_book(bytes, op)?
+    let out: Vec<str> = []
+    for i in 0..before.editor.book.sheets.len() {
+        let old: view sheet_model.Sheet = before.editor.book.sheets[i]
+        let new: view sheet_model.Sheet = after.editor.book.sheets[i]
+        if old.pivots != new.pivots || old.rows != new.rows { out.push(old.name.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+test "every sheet that an operation on pivot tables changes is guarded" {
+    provide { std.sys.Host } {
+        let bytes = shared_pivots()?
+        let list: Vec<(str, str)> = [
+            // Those with the same data are refreshed together, also from another sheet.
+            (r#"{"op":"refresh_pivot","name":"Regions"}"#, "Other Third")
+            (r#"{"op":"refresh_pivot","name":"Second","sheet":"Third"}"#, "Other Third")
+            (r#"{"op":"refresh_pivot","sheet":"Other"}"#, "Other Third")
+            (r#"{"op":"refresh_pivot","name":"Alone"}"#, "Fourth")
+            (r#"{"op":"refresh_pivot"}"#, "Other Third Fourth")
+            // A look is that of one, while groups and calculated fields belong to the data.
+            (r#"{"op":"change_pivot","name":"Regions","layout":"tabular"}"#, "Other")
+            (r#"{"op":"change_pivot","name":"Regions","rows":["Product"],"columns":[]}"#, "Other")
+            (r#"{"op":"change_pivot","name":"Second","new_name":"Third"}"#, "Third")
+            (r#"{"op":"change_pivot","name":"Regions","source":"Data!H1:L6"}"#, "Other Third")
+            (r#"{"op":"change_pivot","name":"Regions","fields":{"Count":{"group":{"by":2}}}}"#, "Other Third")
+            (r#"{"op":"change_pivot","name":"Regions","calculated":{"Each":"Sales/Count"}}"#, "Other Third")
+            // Choices in a field with a slicer are shared, those in others are not.
+            (r#"{"op":"change_pivot","name":"Regions","fields":{"Region":{"show":["East"]}}}"#, "Other Third")
+            (r#"{"op":"change_pivot","name":"Regions","fields":{"Product":{"show":["Desk"]}}}"#, "Other")
+            (r#"{"op":"change_pivot","name":"Alone","fields":{"Region":{"show":["East"]}}}"#, "Fourth")
+            (r#"{"op":"delete_pivot","name":"Alone"}"#, "Fourth")
+            // A new one goes where it is told to.
+            (r#"{"op":"create_pivot","source":"Data!H1:L9","at":"Fourth!A40","rows":["Region"]}"#, "Fourth")
+            (r#"{"op":"create_pivot","source":"Data!H1:L9","rows":["Region"]}"#, "")
+        ]
+        for (op, wanted) in list {
+            let found = guarding_sheets(bytes, op, "")?
+            assert "$op: $found" == "$op: $wanted"
+            let unguarded = ""
+            for name in changed_sheets(bytes, op)?.split(" ") { if !found.contains(name) { unguarded.push(" $name") } }
+            assert "$op:$unguarded" == "$op:"
+            assert guarding_sheets(bytes, op, "\"pivot_tables\"")? == ""
+        }
+    }
+}
+
+test "every sheet that an operation on slicers changes is guarded" {
+    provide { std.sys.Host } {
+        let bytes = shared_pivots()?
+        // What is guarded with nothing allowed, with pivot tables allowed, and with objects.
+        let list: Vec<(str, str, str, str)> = [
+            (r#"{"op":"slice","slicer":"Region","select":["East"]}"#, "Other Third", "", "Other Third")
+            (r#"{"op":"slice","slicer":"Region","clear":true}"#, "Other Third", "", "Other Third")
+            (r#"{"op":"slice","slicer":"Size","select":["Small"]}"#, "Data", "Data", "Data")
+            (r#"{"op":"change_slicer","slicer":"Region","columns":2}"#, "Data", "Data", "")
+            (r#"{"op":"change_slicer","slicer":"Region","pivots":["Regions"]}"#, "Data Other Third", "Data", "Other Third")
+            (r#"{"op":"change_slicer","slicer":"Region","pivots":["Third!Second","Alone"]}"#, "Data Other Third Fourth", "Data", "Other Third Fourth")
+            (r#"{"op":"add_slicer","pivot":"Alone","field":"Region","at":"Third!H1"}"#, "Third Fourth", "Third", "Fourth")
+            (r#"{"op":"add_slicer","pivot":"Alone","field":"Region"}"#, "Fourth", "Fourth", "Fourth")
+            (r#"{"op":"add_slicer","pivot":"Alone","field":"Region","at":"H1"}"#, "Fourth", "Fourth", "Fourth")
+            (r#"{"op":"add_slicer","table":"Sizes","field":"Size","at":"Other!H1"}"#, "Other", "Other", "")
+        ]
+        for (op, wanted, with_pivots, with_objects) in list {
+            let found = guarding_sheets(bytes, op, "")?
+            assert "$op: $found" == "$op: $wanted"
+            let unguarded = ""
+            for name in changed_sheets(bytes, op)?.split(" ") { if !found.contains(name) { unguarded.push(" $name") } }
+            assert "$op:$unguarded" == "$op:"
+            assert "$op: ${guarding_sheets(bytes, op, "\"pivot_tables\"")?}" == "$op: $with_pivots"
+            assert "$op: ${guarding_sheets(bytes, op, "\"objects\"")?}" == "$op: $with_objects"
+        }
+    }
+}
+
+test "a protected workbook gets no sheet for a new pivot table" {
+    provide { std.sys.Host } {
+        let b = guarded_book(shared_pivots()?, r#"{"op":"protect_workbook"}"#)?
+        assert refusal(b, r#"{"op":"create_pivot","source":"Data!H1:L9","rows":["Region"]}"#)? == SHEETS_LOCKED
+        assert refusal(b, r#"{"op":"create_pivot","source":"Data!H1:L9","sheet":"New"}"#)? == SHEETS_LOCKED
+        assert refusal(b, r#"{"op":"create_pivot","source":"Data!H1:L9","at":"Other!A40"}"#)? == ""
+        assert refusal(b, r#"{"op":"refresh_pivot"}"#)? == ""
+    }
+}
+
+test "the cells of a pivot table on a protected sheet stay, also without a lock" {
+    provide { std.sys.Host } {
+        let bytes = with_ops(shared_pivots()?, std.json.Value.parse(r#"[{"op":"format","range":"Other!A1:H40","locked":false}]"#)?)?
+        for (allow, wanted) in [("", "Other"), ("\"pivot_tables\"", "")] {
+            assert guarding_sheets(bytes, r#"{"op":"clear","range":"Other!A5:H40"}"#, allow)? == wanted
+            assert guarding_sheets(bytes, r#"{"op":"move","from":"Other!A5:H20","to":"Other!A9"}"#, allow)? == wanted
+            assert guarding_sheets(bytes, r#"{"op":"set","range":"Other!A30","values":[[1]]}"#, allow)? == ""
+        }
+    }
+}
+
+test "a macro is stopped where its change of a pivot table reaches a protected sheet" {
+    provide { std.sys.Host } {
+        let bytes = with_ops(shared_pivots()?, std.json.Value.parse(r#"[{"op":"protect_sheet","sheet":"Third"}]"#)?)?
+        let locked = "\"Third\" is protected, so this cannot be changed. Take the protection off first with Worksheet.Unprotect."
+        assert lines_with(bytes, "Regions.PivotCache.Refresh") == locked
+        assert lines_with(bytes, "ThisWorkbook.RefreshAll") == locked
+        // Collected changes fail where the macro looks at their result.
+        assert lines_with(bytes, "On Error Resume Next\nRegions.PivotFields(\"Region\").PivotItems(\"East\").Visible = False\nDebug.Print Sheets(\"Other\").Range(\"A9\").Value\nDebug.Print Err.Description\nErr.Clear\nRegions.RowGrand = False\nDebug.Print Sheets(\"Other\").Range(\"A9\").Value; Err.Number") == "$locked|East 0 "
+    }
+}

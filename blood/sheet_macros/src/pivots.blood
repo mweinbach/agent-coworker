@@ -1,0 +1,378 @@
+/// Pivot tables: the kinds of things that they have, the lists of them, the data they are made of, and new ones.
+///
+/// | what | `id` | `a` | `b` |
+/// |---|---|---|---|
+/// | [[PIVOT_CACHES]] | | | |
+/// | [[NEW_CACHE]] | | the place of the data, as operations name it | |
+/// | [[PIVOT_TABLES]] | the number of the sheet | | |
+/// | [[PIVOT_FIELDS]] | the pivot table | | which fields, see [[ALL_FIELDS]] |
+/// | [[PIVOT_FIELD]], [[PIVOT_ITEMS]], [[PIVOT_FILTERS]] | the pivot table | the name of the field in the data | |
+/// | [[PIVOT_VALUE]] | the pivot table | the name of the value | |
+/// | [[PIVOT_ITEM]] | the pivot table | the name of the field | the number of the item, and its name in the upper half |
+/// | [[PIVOT_FILTER]] | the pivot table | the name of the field | its place among the filters of the field |
+/// | the others | the pivot table | | |
+///
+/// All names are places in [[Excel.words]], which has each once. A pivot table is named by its part in the file, which stays the same
+/// when it gets another name.
+namespace sheet_macros
+
+const PIVOT_CACHES: u32 = 300
+/// Data that a pivot table can be made of: cells or a name.
+const NEW_CACHE: u32 = 301
+/// The data of a pivot table that is there.
+const PIVOT_CACHE: u32 = 302
+const PIVOT_TABLES: u32 = 303
+const PIVOT_TABLE: u32 = 304
+const PIVOT_FIELDS: u32 = 305
+const PIVOT_FIELD: u32 = 306
+/// The names of the values as something that can be in the rows or columns.
+const VALUE_NAMES: u32 = 307
+/// One of the values.
+const PIVOT_VALUE: u32 = 308
+const PIVOT_ITEMS: u32 = 309
+const PIVOT_ITEM: u32 = 310
+/// The filters of a field by name, date, value, and rank.
+const PIVOT_FILTERS: u32 = 311
+const PIVOT_FILTER: u32 = 312
+
+/// Which fields of a pivot table are meant.
+const ALL_FIELDS: u64 = 0
+const ROW_FIELDS: u64 = 1
+const COLUMN_FIELDS: u64 = 2
+const PAGE_FIELDS: u64 = 3
+const DATA_FIELDS: u64 = 4
+const VISIBLE_FIELDS: u64 = 5
+const HIDDEN_FIELDS: u64 = 6
+const CALCULATED_FIELDS: u64 = 7
+
+/// Settings of the data that recorded macros write and that change nothing here.
+const CACHE_SETTINGS: [str; 8] = [
+    "refreshonfileopen", "missingitemslimit", "enablerefresh", "optimizecache", "backgroundquery", "refreshperiod"
+    "maintainconnection", "upgradeonrefresh"
+]
+
+const NEW_PIVOT: [str; 4] = ["tabledestination", "tablename", "readdata", "defaultversion"]
+
+fn table_value(mut m: vba.Machine<Excel>, part: u32) -> vba.Value { new_object(mut m, vba.Thing { kind: PIVOT_TABLE, id: part }) }
+
+fn count_value(count: u64) -> vba.Value { .Long(std.num.min(count, std.i32.MAX.to_u64()).to_i32()) }
+
+/// Whether a text such as "R1C1:R20C5" or "C1:C5" counts rows and columns by number.
+fn is_numbered(text: str) -> bool {
+    let parts = std.text.upper(text).split(":")
+    if parts.len() > 2 { return false }
+    for part in parts {
+        let (rows, after) = after_letter(part, 'R')
+        let (cols, end) = after_letter(part[after..], 'C')
+        if (!rows && !cols) || after + end != part.len() { return false }
+    }
+    true
+}
+
+/// Whether a text starts with a letter and digits, and how long these are.
+fn after_letter(text: str, letter: u8) -> (bool, u64) {
+    if text.is_empty() || text.byte(0) != letter { return (false, 0) }
+    let at: u64 = 1
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    if at > 1 { (true, at) } else { (false, 0) }
+}
+
+/// The parts of all pivot tables, or of those on one sheet.
+fn pivot_parts(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: Option<u32>) -> Vec<str> fails { vba.Fault } {
+    let only: Option<u64> = match sheet { .Some(id) => .Some(m.app.book.index(id)?), .None => .None }
+    let out: Vec<str> = []
+    for i in 0..m.app.book.editor.book.sheets.len() {
+        if only is .Some(own) { if own != i { continue } }
+        for pivot in m.app.book.editor.book.sheets[i].pivots { out.push(pivot.part.clone()) }
+    }
+    vba.charge_steps(mut m, ask, out.len())?
+    out
+}
+
+/// One pivot table for each of the different sources of data, with the part of the source.
+struct KnownCache { part: str, cache: str }
+
+fn known_caches(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> Vec<KnownCache> fails { vba.Fault } {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<KnownCache> = []
+    let count: u64 = 0
+    for sheet in m.app.book.editor.book.sheets {
+        for pivot in sheet.pivots {
+            count += 1
+            let cache = m.app.book.editor.book.pivot_caches[pivot.cache.to_u64()].part.clone()
+            if seen.insert(cache.clone()) { out.push(KnownCache { part: pivot.part.clone(), cache }) }
+        }
+    }
+    vba.charge_steps(mut m, ask, count)?
+    out
+}
+
+fn caches_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => count_value(known_caches(mut m, ask)?.len())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let index = long_of(mut m, ask, given[0], 0)?
+            let all = known_caches(mut m, ask)?
+            let part = m.app.word(all[place_of(index, all.len())?].part)?.to_u32()
+            new_object(mut m, vba.Thing { kind: PIVOT_CACHE, id: part })
+        }
+        "create" | "add" => {
+            let given = args.bind(["sourcetype", "sourcedata", "version"])?
+            match long_of(mut m, ask, given[0], 1)? {
+                1 => {}
+                2 => { fail vba.refuse(mut m, "load data from outside (PivotCaches.Create)") }
+                3 => { fail vba.Fault.application("Pivot tables from several ranges cannot be made here. Put the data into one table first.") }
+                _ => { fail vba.Fault.application("Pivot tables can only be made from cells or a table here.") }
+            }
+            let source = pivot_source(mut m, ask, given[1])?
+            let word = m.app.word(source)?
+            new_object(mut m, vba.Thing { kind: NEW_CACHE, a: word })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Where the data of a pivot table is, as operations name it. Recorded macros write "Sheet1!R1C1:R20C5".
+fn pivot_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value) -> str fails { vba.Fault } {
+    if range_of_value(m.heap, value) is .Some(range) { return full_address(m, range)? }
+    let given = text_of(mut m, ask, value)?
+    let text = without_equals(given.trim())
+    let count = m.app.book.editor.book.names.len()
+    let is_known = m.app.book.editor.book.names.any { n => sheet_formulas.same_name(n.name, text) }
+    for sheet in m.app.book.editor.book.sheets {
+        count += sheet.tables.len()
+        is_known = is_known || sheet.tables.any { t => sheet_formulas.same_name(t.name, text) }
+    }
+    vba.charge_steps(mut m, ask, count / 8)?
+    if is_known { return text }
+    // A table can be named with its parts, such as "Sales[#All]".
+    if text.contains("[") {
+        let at = text.find("[") catch { NotFound { .. } => 0 }
+        if !text.starts_with("[") && !text.starts_with("'[") { return text[..at].clone() }
+    }
+    place_text(m, text)?
+}
+
+/// Cells in a text in either way of writing, with the name of their sheet.
+fn place_text(m: vba.Machine<Excel>, text: str) -> str fails { vba.Fault } {
+    let sheet = ""
+    let cells = text.clone()
+    let mark = text.len()
+    for i in 0..text.len() { if text.byte(i) == '!' { mark = i } }
+    if mark < text.len() {
+        sheet = text[..mark].clone()
+        cells = text[mark + 1..].clone()
+    } else { sheet = sheet_formulas.quote_sheet(m.app.book.sheet_name(m.app.active)?) }
+    // Recorded macros can also name the file, as in "[Sales.xlsm]Data".
+    let end = sheet.find("]") catch { NotFound { .. } => sheet.len() }
+    if end < sheet.len() {
+        if sheet.starts_with("'[") { sheet = "'${sheet[end + 1..]}" } else if sheet.starts_with("[") { sheet = sheet[end + 1..].clone() }
+    }
+    if is_numbered(cells) { cells = from_r1c1(cells, 0, 0) }
+    if sheet_model.Area.parse(cells).is_none() { fail vba.Fault.application("There is no table, name, or range \"${vba.short(text)}\".") }
+    "$sheet!$cells"
+}
+
+fn new_cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "sourcedata" => new_text(mut m, source)
+        "sourcetype" => .Long(1)
+        "createpivottable" => {
+            let given = args.bind(NEW_PIVOT)?
+            create_pivot(mut m, ask, source, given[0], given[1])?
+        }
+        "refresh" => .Empty
+        _ => { fail no_member() }
+    }
+}
+
+fn create_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source: str, at: vba.Value, name: vba.Value) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let op = new_op("create_pivot")
+    op.text("source", source)
+    if range_of_value(m.heap, at) is .Some(range) {
+        op.text("at", m.app.book.name(m.app.book.ranges.sheet(range)?, m.app.book.ranges.first(range)?)?)
+    } else {
+        let text = text_of(mut m, ask, at)?
+        if text.is_empty() {
+            // Without a place it gets a sheet of its own.
+            let none = vba.Args.new([])
+            let _ = sheets_get(mut m, ask, vba.Thing { kind: SHEETS, id: WORKSHEETS }, "add", mut none)?
+            op.text("at", m.app.book.name(m.app.active, sheet_model.Area.cell(2, 0))?)
+        } else { op.text("at", place_text(m, text)?) }
+    }
+    if !name.is_missing() { op.text("name", text_of(mut m, ask, name)?) }
+    let before: std.BTreeSet<str> = std.BTreeSet.new()
+    for part in pivot_parts(mut m, ask, .None)? { before.insert(part.clone()) }
+    apply_pivot(mut m, ask, move op.done())?
+    for part in pivot_parts(mut m, ask, .None)? {
+        if before.contains(part) { continue }
+        let word = m.app.word(part)?.to_u32()
+        return table_value(mut m, word)
+    }
+    fail vba.Fault.new(51)
+}
+
+fn cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "sourcedata" => source_data(mut m, ask, part)?
+        "sourcetype" => {
+            let spot = pivot_spot(mut m, ask, part)?
+            .Long(if m.app.pivot_cache(spot).source is .Other(_) { 2 } else { 1 })
+        }
+        "index" => {
+            let spot = pivot_spot(mut m, ask, part)?
+            let own = m.app.pivot_cache(spot).part.clone()
+            let all = known_caches(mut m, ask)?
+            count_value((all.find_index { c => c.cache == own } ?? 0) + 1)
+        }
+        "refresh" => refresh_pivot(mut m, ask, part)?
+        "createpivottable" => {
+            let given = args.bind(NEW_PIVOT)?
+            let source = source_text(mut m, ask, part)?
+            create_pivot(mut m, ask, source, given[0], given[1])?
+        }
+        "refreshonfileopen" | "optimizecache" | "savepassword" => .Bool(false)
+        "enablerefresh" => .Bool(true)
+        "missingitemslimit" => .Long(-1)
+        "parent" => new_object(mut m, thing(WORKBOOK))
+        _ => { fail no_member() }
+    }
+}
+
+fn cache_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, value: vba.Value) fails { vba.Fault } {
+    if name == "sourcedata" { change_source(mut m, ask, part, value)? } else if !is_in(name, CACHE_SETTINGS) { fail no_member() }
+}
+
+/// Why a pivot table has no single place in this workbook with its data.
+fn no_place(source: sheet_model.PivotSource) -> vba.Fault { vba.Fault.application(source.why_unread() ?? "The data comes from several places.") }
+
+/// Where the data is, as an operation names it.
+fn source_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> str fails { vba.Fault } {
+    let spot = pivot_spot(mut m, ask, part)?
+    match m.app.pivot_cache(spot).source {
+        .Range { sheet, area } => "${sheet_formulas.quote_sheet(sheet)}!$area"
+        .Name(name) => name.clone()
+        _ => { fail no_place(m.app.pivot_cache(spot).source) }
+    }
+}
+
+/// The same as Excel gives it, with the numbers of rows and columns.
+fn source_data(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> vba.Value fails { vba.Fault } {
+    let spot = pivot_spot(mut m, ask, part)?
+    let text = match m.app.pivot_cache(spot).source {
+        .Range { sheet, area } => "${sheet_formulas.quote_sheet(sheet)}!R${area.top + 1}C${area.left + 1}:R${area.bottom + 1}C${area.right + 1}"
+        .Name(name) => name.clone()
+        _ => { fail no_place(m.app.pivot_cache(spot).source) }
+    }
+    new_text(mut m, text)
+}
+
+fn change_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, value: vba.Value) fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let source = pivot_source(mut m, ask, value)?
+    let op = named_pivot(mut m, ask, "change_pivot", part)?
+    op.text("source", source)
+    apply_pivot(mut m, ask, move op.done())?
+}
+
+/// An operation for one pivot table, which says where it is.
+fn named_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, op: str, part: u32) -> OpBuilder fails { vba.Fault } {
+    let spot = stored_spot(mut m, ask, part)?
+    let out = new_op(op)
+    out.text("name", m.app.pivot(spot).name)
+    out.text("sheet", m.app.book.editor.book.sheets[spot.sheet].name)
+    out
+}
+
+fn refresh_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let op = named_pivot(mut m, ask, "refresh_pivot", part)?
+    apply_pivot(mut m, ask, move op.done())?
+    .Bool(true)
+}
+
+/// Workbook.RefreshAll, for the data that is in the workbook.
+fn refresh_all(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    if m.app.book.editor.book.sheets.any({ s => !s.pivots.is_empty() }) { apply_pivot(mut m, ask, move new_op("refresh_pivot").done())? }
+    vba.note(mut m, "Pivot tables were refreshed. Data from outside of the workbook was not loaded.")
+    .Empty
+}
+
+fn pivot_tables_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let index = m.app.book.index(sheet)?
+    match name {
+        "count" => count_value(m.app.book.editor.book.sheets[index].pivots.len())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let wanted = vba.plain(mut m, ask, given[0])?
+            let at: Option<u64> = .None
+            let count = m.app.book.editor.book.sheets[index].pivots.len()
+            if wanted is .Text(text) {
+                vba.charge_steps(mut m, ask, count / 8)?
+                let own = m.heap.str_of(text)
+                at = m.app.book.editor.book.sheets[index].pivots.find_index { p => sheet_formulas.same_name(p.name, own) }
+            } else {
+                let number = vba.to_long(m.heap, wanted)?
+                if number >= 1 && number.to_u64() <= count { at = .Some(number.to_u64() - 1) }
+            }
+            let .Some(place) = at else {
+                fail vba.Fault.application("There is no such pivot table on the sheet \"${m.app.book.sheet_name(sheet)?}\".")
+            }
+            let part = m.app.word(m.app.book.editor.book.sheets[index].pivots[place].part)?.to_u32()
+            table_value(mut m, part)
+        }
+        "add" => {
+            let given = args.bind(["pivotcache", "tabledestination", "tablename", "readdata", "defaultversion"])?
+            let source = cache_source(mut m, ask, given[0])?
+            create_pivot(mut m, ask, source, given[1], given[2])?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// The data that a PivotCache object stands for.
+fn cache_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, cache: vba.Value) -> str fails { vba.Fault } {
+    let t = m.heap.thing_of(cache) ?? fail vba.Fault.new(13)
+    if t.kind == NEW_CACHE { return m.app.word_at(t.a) }
+    if t.kind == PIVOT_CACHE { return source_text(mut m, ask, t.id)? }
+    fail vba.Fault.new(13)
+}
+
+/// The way of old macros, Worksheet.PivotTableWizard.
+fn pivot_wizard(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind([
+        "sourcetype", "sourcedata", "tabledestination", "tablename", "rowgrand", "columngrand", "savedata", "hasautoformat", "autopage"
+        "reserved", "backgroundquery", "optimizecache", "pagefieldorder", "pagefieldwrapcount", "readdata", "connection"
+    ])?
+    let first = vba.Args.new([given[0], given[1]])
+    let cache = caches_get(mut m, ask, "create", mut first)?
+    let source = cache_source(mut m, ask, cache)?
+    let made = create_pivot(mut m, ask, source, given[2], given[3])?
+    let t = m.heap.thing_of(made) ?? fail vba.Fault.new(51)
+    for at in 4..6 {
+        if given[at].is_missing() { continue }
+        let none = vba.Args.new([])
+        put_pivot_thing(mut m, ask, t, if at == 4 { "rowgrand" } else { "columngrand" }, mut none, given[at])?
+    }
+    made
+}
+
+/// The pivot table that a cell belongs to.
+fn pivot_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> Option<u32> fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let index = m.app.book.index(m.app.book.ranges.sheet(range)?)?
+    let count: u64 = 0
+    let found: Option<str> = .None
+    for pivot in m.app.book.editor.book.sheets[index].pivots {
+        count += pivot.pages.len() + 1
+        if pivot.contains(area.top, area.left) {
+            found = .Some(pivot.part.clone())
+            break
+        }
+    }
+    vba.charge_steps(mut m, ask, count / 4)?
+    match found { .Some(part) => .Some(m.app.word(part)?.to_u32()), .None => .None }
+}

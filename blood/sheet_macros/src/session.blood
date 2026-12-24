@@ -130,6 +130,7 @@ fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move byt
     m.app.shown = ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }
     m.app.openings += 1
     m.app.forms.forget_cells()
+    m.app.pivots.forget()
     m.app.active = first_sheet(m.app.book)
     m.app.find_modules(project)
     m.app.book.track(m.app.events.is_some())

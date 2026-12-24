@@ -87,7 +87,7 @@ pub(super) fn edited(bytes: &[u8], ops: &Json) -> Vec<u8> {
 }
 
 /// Every cell with its formula and value.
-fn cells(bytes: &[u8]) -> BTreeMap<String, String> {
+pub(super) fn cells(bytes: &[u8]) -> BTreeMap<String, String> {
     let book = crate::sheets::read(bytes, "a.xlsx").unwrap();
     let mut out = BTreeMap::new();
     for sheet in &book.sheets {
@@ -107,7 +107,7 @@ fn cells(bytes: &[u8]) -> BTreeMap<String, String> {
 }
 
 /// The names of the Subs that are tests.
-fn tests_in(code: &str) -> Vec<&str> {
+pub(super) fn tests_in(code: &str) -> Vec<&str> {
     code.lines()
         .filter_map(|l| l.strip_prefix("Sub T_"))
         .map(|l| l.split('(').next().unwrap())
@@ -115,7 +115,7 @@ fn tests_in(code: &str) -> Vec<&str> {
 }
 
 /// The modules that every workbook here has, with the code of a standard module.
-fn modules_with(code: &str) -> Vec<(&str, ModuleKind, &str)> {
+pub(super) fn modules_with(code: &str) -> Vec<(&str, ModuleKind, &str)> {
     vec![
         ("ThisWorkbook", Document, ""),
         ("Sheet1", Document, ""),
@@ -125,7 +125,7 @@ fn modules_with(code: &str) -> Vec<(&str, ModuleKind, &str)> {
 }
 
 /// What a macro did to a workbook.
-fn result(
+pub(super) fn result(
     name: &str,
     heard: &Heard,
     result: Result<Outcome, Fault>,
@@ -162,7 +162,7 @@ fn result(
 }
 
 /// A list in JSON with a line for each part.
-fn list(parts: &[Json]) -> String {
+pub(super) fn list(parts: &[Json]) -> String {
     let lines: Vec<String> = parts.iter().map(Json::to_string).collect();
     format!("[\n{}\n]\n", lines.join(",\n"))
 }

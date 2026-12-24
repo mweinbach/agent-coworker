@@ -1,0 +1,8 @@
+{"sheets": ["Data", "Other"], "ops": [
+{"op": "set", "range": "Data!A1:E5", "values": [["Name", "City", "Units", "Price", "Total"], ["Pears", "Rome", 4, 2.5, "=C2*D2"], ["Apples", "Oslo", 10, 1.25, "=C3*D3"], ["Plums", "Rome", 7, 3, "=C4*D4"], ["Figs", "Bonn", 1, 8, "=C5*D5"]]},
+{"op": "set", "range": "Data!H1:L9", "values": [["Region", "Product", "Day", "Count", "Sales"], ["North", "Desk", "2026-01-15", 3, 300], ["South", "Desk", "2026-01-20", 1, 110], ["North", "Lamp", "2026-02-03", 5, 125.5], ["East", "Lamp", "2026-03-10", 2, 60], ["South", "Chair", "2026-05-22", 4, 220], ["North", "Chair", "2026-05-30", 6, 315], ["East", "Desk", "2025-12-31", 2, 205], ["South", null, "2026-06-01", 7, 14]]},
+{"op": "set", "range": "Data!R1:S4", "values": [["Size", "Weight"], ["Small", 2], ["Large", 9], ["Small", 3]]},
+{"op": "add_table", "range": "Data!R1:S4", "name": "Sizes"},
+{"op": "define_name", "name": "Orders", "refers_to": "Data!$H$1:$L$9"},
+{"op": "create_pivot", "name": "Regions", "source": "Data!H1:L9", "at": "Other!A5", "rows": ["Region"], "columns": ["Product"], "filters": ["Day"], "values": ["Sales"]}
+]}

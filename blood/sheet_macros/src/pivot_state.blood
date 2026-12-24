@@ -1,0 +1,509 @@
+/// A pivot table while a macro changes it.
+///
+/// Recorded macros set one thing after the other, and the pivot table is only worked out anew when something else is looked at.
+/// Until then the changes are made to a copy of its layout, which is also what the macro reads. All of them become one operation.
+namespace sheet_macros
+
+/// What pivot tables have to remember while macros run.
+struct PivotThings {
+    /// The one whose changes are not applied yet, or none. Never more than one.
+    open: Vec<OpenPivot> = []
+    /// Where the pivot table was that was used last, which is mostly the next one too.
+    last: PivotSpot = PivotSpot {}
+    /// Values that got another name, which variables still know by the one before.
+    renamed: Vec<RenamedValue> = []
+    /// Where an item of a field was found last, and where one was that is shown. Both are only a first guess.
+    near: u64 = 0
+    shown: u64 = 0
+}
+
+/// A value with the name it had and the one it has now, all as places in [[Excel.words]].
+@derive(Copy)
+struct RenamedValue { part: u32, old: u64, new: u64 }
+
+/// Values that a macro can give other names.
+const MAX_RENAMED: u64 = 10_000
+
+/// Where a pivot table is: the open one, or one in the workbook. It counts until the next operation.
+@derive(Copy)
+struct PivotSpot { is_open: bool = false, sheet: u64 = 0, at: u64 = 0 }
+
+/// What is different about one field.
+@derive(Copy, Default)
+struct FieldChange {
+    sort: bool = false
+    /// How many of the first items have a new place.
+    placed: u64 = 0
+    items: bool = false
+    /// The filters by name, date, value, or rank.
+    filter: bool = false
+    collapsed: bool = false
+    subtotals: bool = false
+    caption: bool = false
+    show_empty: bool = false
+    /// The form of the labels, the place of the subtotals, and the empty lines.
+    form: bool = false
+}
+
+/// A setting of the whole table that was given, as the operation names it.
+struct PivotSetting { name: str, value: std.json.Value }
+
+struct OpenPivot {
+    sheet: u32
+    /// Its part in the file, in [[Excel.words]].
+    part: u32
+    /// Its layout, without the lines that show it. The data stays in the workbook, as no change that waits here touches it.
+    pivot: sheet_model.Pivot
+    settings: Vec<PivotSetting> = []
+    has_places: bool = false
+    has_values: bool = false
+    fields: std.BTreeMap<u32, FieldChange>
+    /// Fields that were taken out. They come back without the choices they had.
+    left: std.BTreeSet<u32>
+}
+
+/// The three lists of fields: rows, columns, and filters.
+struct PivotLists { lists: Vec<Vec<sheet_model.PivotAxis>> }
+
+fn PivotLists.of(p: sheet_model.Pivot) -> PivotLists {
+    let pages: Vec<sheet_model.PivotAxis> = []
+    for page in p.pages { pages.push(.Field(page.field)) }
+    PivotLists { lists: [p.rows.clone(), p.columns.clone(), pages] }
+}
+
+/// A place in one of the three lists.
+@derive(Copy)
+struct ListPlace { list: u64, at: u64 }
+
+/// The list that something is in, and its place there.
+fn list_of(p: sheet_model.Pivot, axis: sheet_model.PivotAxis) -> Option<ListPlace> {
+    for i in 0..p.rows.len() { if p.rows[i] == axis { return .Some(ListPlace { list: 0, at: i }) } }
+    for i in 0..p.columns.len() { if p.columns[i] == axis { return .Some(ListPlace { list: 1, at: i }) } }
+    for i in 0..p.pages.len() { if sheet_model.PivotAxis.Field(p.pages[i].field) == axis { return .Some(ListPlace { list: 2, at: i }) } }
+    .None
+}
+
+/// The name of a field in the data.
+fn source_name(cache: sheet_model.PivotCache, field: u32) -> str {
+    if field.to_u64() < cache.fields.len() { cache.fields[field.to_u64()].name.clone() } else { "" }
+}
+
+fn axis_names(cache: sheet_model.PivotCache, axes: [sheet_model.PivotAxis]) -> Vec<str> {
+    let out: Vec<str> = []
+    for axis in axes { out.push(if axis is .Field(field) { source_name(cache, field) } else { sheet_pivots.VALUES_NAME.clone() }) }
+    out
+}
+
+fn json_texts(names: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for name in names { out.push(json_text(name)) }
+    json_list(move out)
+}
+
+/// The formats for the names of the items of a field.
+fn formats_of(cache: sheet_model.PivotCache, field: u32) -> Option<sheet_model.LabelFormats> {
+    if field.to_u64() < cache.fields.len() { .Some(sheet_model.LabelFormats.new(cache.fields[field.to_u64()].format)) } else { .None }
+}
+
+/// How much there is to copy and to go through for a change: the items, and the values with each other.
+fn weight_of(p: sheet_model.Pivot) -> u64 {
+    let out = p.fields.len()
+    for field in p.fields { out += field.items.len() }
+    out + p.data.len() * p.data.len()
+}
+
+/// The change of a field to go on from.
+fn OpenPivot.change_of(o: OpenPivot, field: u32) -> FieldChange { o.fields.get_cloned(field) ?? FieldChange {} }
+
+/// Whether something is given that all fields get after their own settings.
+fn OpenPivot.is_uniform(o: OpenPivot) -> bool {
+    o.settings.any { s => is_in(s.name, ["layout", "subtotals", "repeat_labels", "blank_lines"]) }
+}
+
+/// Keeps what fields lose that left the table, and what they start with when they come back.
+fn OpenPivot.placed(mut o: OpenPivot, before: [bool]) {
+    o.has_places = true
+    for i in 0..before.len {
+        let field = i.to_u32()
+        let is_there = o.pivot.is_on_axis(field)
+        if before[i] && !is_there {
+            o.left.insert(field)
+            if o.fields.get_cloned(field) is .Some(change) {
+                change.sort = false
+                change.placed = 0
+                change.items = false
+                change.filter = false
+                change.collapsed = false
+                o.fields.insert(field, change)
+            }
+        } else if !before[i] && is_there && o.left.contains(field) {
+            let change = o.change_of(field)
+            change.sort = true
+            change.items = true
+            change.collapsed = true
+            o.fields.insert(field, change)
+        }
+    }
+}
+
+/// Takes the filters of a field away.
+fn OpenPivot.show_all(mut o: OpenPivot, field: u32) {
+    let count = o.pivot.filters.len()
+    o.drop_filters(field)
+    if o.pivot.filters.len() != count {
+        let change = o.change_of(field)
+        change.filter = true
+        o.fields.insert(field, change)
+    }
+    o.show_items(field)
+}
+
+/// Shows every item that was hidden by hand.
+fn OpenPivot.show_items(mut o: OpenPivot, field: u32) {
+    let is_new = false
+    for page in mut o.pivot.pages {
+        if page.field != field || page.item.is_none() { continue }
+        page.item = .None
+        is_new = true
+    }
+    for item in mut o.pivot.fields[field.to_u64()].items {
+        is_new = is_new || item.hidden
+        item.hidden = false
+    }
+    if !is_new { return }
+    let change = o.change_of(field)
+    change.items = true
+    o.fields.insert(field, change)
+}
+
+/// All changes as one operation, or none when there are none.
+fn OpenPivot.operation(o: OpenPivot, cache: sheet_model.PivotCache, sheet: str) -> Option<std.json.Value> {
+    let op = new_op("change_pivot")
+    let is_empty = o.settings.is_empty() && !o.has_places && !o.has_values
+    for own in o.settings { op.put(own.name, own.value) }
+    if o.has_places {
+        let own = PivotLists.of(o.pivot)
+        op.put("rows", json_texts(axis_names(cache, own.lists[0])))
+        op.put("columns", json_texts(axis_names(cache, own.lists[1])))
+        op.put("filters", json_texts(axis_names(cache, own.lists[2])))
+    }
+    if o.has_values { op.put("values", o.values_json(cache)) }
+    let fields = std.json.object()
+    let has_fields = false
+    for (field, change) in o.fields.entries_cloned() {
+        let .Some(own) = o.field_json(cache, field, change) else { continue }
+        fields.push(source_name(cache, field), own)
+        has_fields = true
+    }
+    if has_fields { op.put("fields", fields.finish()) }
+    if is_empty && !has_fields { return .None }
+    op.text("name", o.pivot.name)
+    op.text("sheet", sheet)
+    .Some(op.done())
+}
+
+fn OpenPivot.values_json(o: OpenPivot, cache: sheet_model.PivotCache) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for data in o.pivot.data {
+        let own = std.json.object()
+        own.push("field", json_text(source_name(cache, data.field)))
+        own.push("function", json_text(data.function.op_name()))
+        own.push("name", json_text(data.name))
+        own.push("show_as", json_text(data.show_as.op_name()))
+        own.push("number_format", if data.format is .Some(format) { json_text(format) } else { .Null })
+        if data.show_as.needs_field() { own.push("base_field", json_text(source_name(cache, data.base_field))) }
+        if data.show_as.needs_item() {
+            match data.base_item {
+                .Previous => own.push("base_item", json_text("previous"))
+                .Next => own.push("base_item", json_text("next"))
+                .Item(number) => {
+                    for item in o.pivot.fields[data.base_field.to_u64()].items {
+                        if item.item != number { continue }
+                        own.push("base_item", json_text(o.pivot.item_name(cache, data.base_field, item, .None)))
+                        break
+                    }
+                }
+            }
+        }
+        out.push(own.finish())
+    }
+    json_list(move out)
+}
+
+/// The changes of a field, or none.
+fn OpenPivot.field_json(o: OpenPivot, cache: sheet_model.PivotCache, field: u32, change: FieldChange) -> Option<std.json.Value> {
+    let own: view sheet_model.PivotField = o.pivot.fields[field.to_u64()]
+    let out = std.json.object()
+    let is_empty = true
+    let formats = formats_of(cache, field)
+    if change.sort {
+        is_empty = false
+        out.push("sort", json_text(order_name(own.order)))
+        let by: std.json.Value = .Null
+        if own.order_by is .Some(at) { if at.to_u64() < o.pivot.data.len() { by = json_text(o.pivot.data[at.to_u64()].name) } }
+        out.push("sort_by", by)
+    }
+    if change.placed > 0 {
+        is_empty = false
+        let list: Vec<str> = []
+        for i in 0..std.num.min(change.placed, own.items.len()) { list.push(o.pivot.item_name(cache, field, own.items[i], formats)) }
+        out.push("order", json_texts(list))
+    }
+    if change.items {
+        is_empty = false
+        let hidden: u64 = 0
+        let only: Option<u32> = .None
+        if o.pivot.page_of(field) is .Some(page) { only = page.item }
+        for item in own.items { if is_left_out(item, only) { hidden += 1 } }
+        let shown = own.items.len() - hidden
+        let list: Vec<str> = []
+        let is_show = shown <= hidden
+        if hidden > 0 {
+            for item in own.items { if is_left_out(item, only) != is_show { list.push(o.pivot.item_name(cache, field, item, formats)) } }
+        }
+        out.push(if hidden == 0 || is_show { "show" } else { "hide" }, json_texts(list))
+    }
+    if change.filter {
+        is_empty = false
+        let list = std.bytes.Bytes.new()
+        list.push_byte('[')
+        for filter in o.pivot.filters {
+            if filter.field != field { continue }
+            if list.len() > 1 { list.push_byte(',') }
+            sheet_pivots.FilterWish.of(o.pivot, filter).push_json(mut list)
+        }
+        list.push_byte(']')
+        let text = list.to_str() catch { std.Malformed { .. } => "[]" }
+        out.push("filter", std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null })
+    }
+    if change.collapsed {
+        is_empty = false
+        let list: Vec<str> = []
+        for item in own.items { if item.collapsed { list.push(o.pivot.item_name(cache, field, item, formats)) } }
+        out.push("collapsed", json_texts(list))
+    }
+    if change.subtotals {
+        is_empty = false
+        let list: Vec<str> = []
+        for function in own.subtotals { list.push(function.op_name()) }
+        out.push("subtotals", if list.is_empty() { .Bool { value: own.default_subtotal } } else { json_texts(list) })
+    }
+    if change.caption {
+        is_empty = false
+        out.push("caption", if o.pivot.fields[field.to_u64()].caption is .Some(caption) { json_text(caption) } else { .Null })
+    }
+    if change.show_empty {
+        is_empty = false
+        out.push("show_empty", .Bool { value: own.show_empty })
+    }
+    if change.form {
+        is_empty = false
+        out.push("layout", json_text(if !own.outline { "tabular" } else if own.compact { "compact" } else { "outline" }))
+        out.push("subtotals_at", json_text(if own.subtotal_on_top { "top" } else { "bottom" }))
+        out.push("repeat_labels", .Bool { value: own.repeat_labels })
+        out.push("blank_lines", .Bool { value: own.blank_line })
+    }
+    if is_empty { .None } else { .Some(out.finish()) }
+}
+
+/// Whether an item is hidden, or not the only one that a filter shows.
+fn is_left_out(item: sheet_model.PivotItem, only: Option<u32>) -> bool {
+    if item.hidden { return true }
+    if only is .Some(own) { own != item.item } else { false }
+}
+
+fn order_name(order: sheet_model.PivotOrder) -> str {
+    match order {
+        .Manual => "manual"
+        .Ascending => "ascending"
+        .Descending => "descending"
+    }
+}
+
+// Finding pivot tables
+
+/// A pivot table with the changes made so far. Its cells may still be the old ones.
+fn Excel.pivot(e: Excel, spot: PivotSpot) -> view sheet_model.Pivot {
+    if spot.is_open { e.pivots.open[0].pivot } else { e.stored_pivot(spot.sheet, spot.at) }
+}
+
+fn Excel.stored_pivot(e: Excel, sheet: u64, at: u64) -> view sheet_model.Pivot { pivot_in(e.book.editor.book.sheets[sheet], at) }
+
+fn pivot_in(sheet: sheet_model.Sheet, at: u64) -> view sheet_model.Pivot { sheet.pivots[at] }
+
+fn Excel.pivot_cache(e: Excel, spot: PivotSpot) -> view sheet_model.PivotCache { e.book.editor.book.pivot_caches[e.pivot(spot).cache.to_u64()] }
+
+fn pivot_field_in(p: sheet_model.Pivot, at: u64) -> view sheet_model.PivotField { p.fields[at] }
+
+fn cache_field_in(cache: sheet_model.PivotCache, at: u64) -> view sheet_model.CacheField { cache.fields[at] }
+
+/// A field of a pivot table by its place. Always take it from here: `pivot(spot).fields[at]` copies the field with all of its items.
+fn Excel.shown_field(e: Excel, spot: PivotSpot, at: u64) -> view sheet_model.PivotField { pivot_field_in(e.pivot(spot), at) }
+
+/// The same field in the data. `pivot_cache(spot).fields[at]` makes a copy too.
+fn Excel.data_field(e: Excel, spot: PivotSpot, at: u64) -> view sheet_model.CacheField { cache_field_in(e.pivot_cache(spot), at) }
+
+/// Where the pivot table with a part is in the file.
+fn stored_spot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> PivotSpot fails { vba.Fault } {
+    let name = m.app.word_at(part.to_u64())
+    let last = m.app.pivots.last
+    if last.sheet < m.app.book.editor.book.sheets.len() {
+        let pivots = m.app.book.editor.book.sheets[last.sheet].pivots.view_of()
+        if last.at < pivots.len() { if pivots[last.at].part == name { return last } }
+    }
+    let count: u64 = 0
+    let found: Option<PivotSpot> = .None
+    for sheet in 0..m.app.book.editor.book.sheets.len() {
+        let pivots = m.app.book.editor.book.sheets[sheet].pivots.view_of()
+        for at in 0..pivots.len() { if found.is_none() && pivots[at].part == name { found = .Some(PivotSpot { sheet, at }) } }
+        count += pivots.len() + 1
+    }
+    vba.charge_steps(mut m, ask, count / 8)?
+    let spot = found ?? fail vba.Fault.with(424, "The pivot table was deleted.")
+    m.app.pivots.last = spot
+    spot
+}
+
+/// Where the pivot table with a part is now: the open one, or the one in the file.
+fn pivot_spot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> PivotSpot fails { vba.Fault } {
+    if m.app.pivots.open.len() > 0 { if m.app.pivots.open[0].part == part { return PivotSpot { is_open: true } } }
+    stored_spot(mut m, ask, part)?
+}
+
+// The open one
+
+/// Makes the copy of a pivot table that takes changes, in `m.app.pivots.open[0]`.
+fn open_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) -> PivotSpot fails { vba.Fault } {
+    if m.app.pivots.open.len() > 0 { if m.app.pivots.open[0].part == part { return PivotSpot { is_open: true } } }
+    settle_pivot(mut m, ask)?
+    m.app.book.refresh(ask)?
+    let spot = stored_spot(mut m, ask, part)?
+    if m.app.pivot(spot).why_only_excel(m.app.pivot_cache(spot)) is .Some(reason) {
+        fail vba.Fault.application("This pivot table cannot be changed here. $reason")
+    }
+    vba.charge_steps(mut m, ask, weight_of(m.app.pivot(spot)) / 16)?
+    let pivot = m.app.book.pivot_without_lines(spot.sheet, spot.at)
+    let sheet = m.app.book.ids[spot.sheet]
+    m.app.pivots.open.push(OpenPivot { sheet, part, pivot, fields: std.BTreeMap.new(), left: std.BTreeSet.new() })
+    PivotSpot { is_open: true }
+}
+
+/// A copy of a pivot table without its lines, which can be many.
+fn Book.pivot_without_lines(mut b: Book, sheet: u64, at: u64) -> sheet_model.Pivot {
+    let rows = std.mem.take(mut b.editor.book.sheets[sheet].pivots[at].row_lines)
+    let columns = std.mem.take(mut b.editor.book.sheets[sheet].pivots[at].column_lines)
+    let out = b.editor.book.sheets[sheet].pivots[at].clone()
+    b.editor.book.sheets[sheet].pivots[at].row_lines = rows
+    b.editor.book.sheets[sheet].pivots[at].column_lines = columns
+    out
+}
+
+/// Makes a change of the open pivot table with the words of the operation. Nothing changed when it fails.
+fn wish_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, wish: sheet_pivots.Wish) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, weight_of(m.app.pivots.open[0].pivot) / 16)?
+    let pivot = m.app.pivots.open[0].pivot.clone()
+    let cache = pivot.cache.to_u64()
+    // Only groups and calculated fields change the data, and those are operations of their own.
+    sheet_pivots.apply(mut pivot, mut m.app.book.editor.book.pivot_caches[cache], wish) catch {
+        sheet_pivots.Error { message } => fail vba.Fault.application(message)
+    }
+    m.app.pivots.open[0].pivot = pivot
+}
+
+/// The same for one field, where the operation has a setting for it.
+fn wish_field(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, field: u32, wish: sheet_pivots.FieldWish) fails { vba.Fault } {
+    let name = source_name(m.app.pivot_cache(PivotSpot { is_open: true }), field)
+    wish_pivot(mut m, ask, sheet_pivots.Wish { fields: [sheet_pivots.NamedField { name, wish: wish.clone() }] })?
+}
+
+/// Changes a setting of the whole table.
+fn set_open(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: std.json.Value) fails { vba.Fault } {
+    let one = std.json.object()
+    one.push(name, value)
+    let wish = sheet_pivots.Wish.from_json(one.finish()) catch { sheet_pivots.Error { message } => fail vba.Fault.application(message) }
+    wish_pivot(mut m, ask, wish)?
+    m.app.pivots.open[0].put_setting(name, value)
+}
+
+fn OpenPivot.put_setting(mut o: OpenPivot, name: str, value: std.json.Value) {
+    o.settings.retain { s => s.name != name }
+    o.settings.push(PivotSetting { name: name.clone(), value: value.clone() })
+}
+
+/// Takes the filters by name, date, value and rank away from a field.
+fn OpenPivot.drop_filters(mut o: OpenPivot, field: u32) { o.pivot.filters.retain { f => f.field != field } }
+
+fn place_open(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, new: PivotLists) fails { vba.Fault } {
+    let before: Vec<bool> = []
+    for i in 0..m.app.pivots.open[0].pivot.fields.len() { before.push(m.app.pivots.open[0].pivot.is_on_axis(i.to_u32())) }
+    let wish = sheet_pivots.Wish {}
+    {
+        let cache = m.app.pivot_cache(PivotSpot { is_open: true })
+        wish.rows = .Some(axis_names(cache, new.lists[0]))
+        wish.columns = .Some(axis_names(cache, new.lists[1]))
+        wish.filters = .Some(axis_names(cache, new.lists[2]))
+    }
+    wish_pivot(mut m, ask, wish)?
+    m.app.pivots.open[0].placed(before)
+}
+
+fn without_axis(axes: [sheet_model.PivotAxis], axis: sheet_model.PivotAxis) -> Vec<sheet_model.PivotAxis> {
+    let out: Vec<sheet_model.PivotAxis> = []
+    for own in axes { if own != axis { out.push(own) } }
+    out
+}
+
+/// Puts a field into one of the three lists, or into none, at a place counted from 0.
+fn move_axis(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, axis: sheet_model.PivotAxis, to: Option<ListPlace>) fails { vba.Fault } {
+    let new = PivotLists.of(m.app.pivots.open[0].pivot)
+    for list in mut new.lists { list = without_axis(list, axis) }
+    if to is .Some(place) { put_between(mut new.lists[place.list], place.at, axis) }
+    place_open(mut m, ask, new)?
+}
+
+fn set_values(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, values: Vec<sheet_pivots.ValueWish>) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, values.len() * values.len())?
+    wish_pivot(mut m, ask, sheet_pivots.Wish { values: .Some(values.clone()) })?
+    m.app.pivots.open[0].has_values = true
+}
+
+/// Applies an operation for pivot tables. Cells in the way are only replaced when the macro turned the question about them off, as in
+/// Excel.
+fn apply_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move op: std.json.Value) fails { vba.Fault } {
+    if m.app.setting("displayalerts") is .Some(.Bool(false)) { set_field(mut op, "overwrite", .Bool { value: true }) }
+    m.app.book.apply(ask, move op) catch {
+        fault => {
+            let at = fault.text.find(" Move them away, or let") catch { NotFound { .. } => fail fault }
+            fault.text = "${fault.text[..at]} Clear them first, or let the macro set Application.DisplayAlerts to False."
+            fail fault
+        }
+    }
+}
+
+/// Applies the changes of the open pivot table, which fills its cells.
+fn settle_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    let open = m.app.pivots.open.pop() catch { NotFound { .. } => return }
+    let sheet = m.app.book.sheet_name(open.sheet)?
+    vba.charge_steps(mut m, ask, weight_of(open.pivot) / 8)?
+    let made = open.operation(m.app.book.editor.book.pivot_caches[open.pivot.cache.to_u64()], sheet)
+    if made is .Some(op) { apply_pivot(mut m, ask, op.clone())? }
+}
+
+/// Settles the changed pivot table before anything else is used. Naming another part of the same or another pivot table does not count.
+fn leave_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) fails { vba.Fault } {
+    if m.app.pivots.open.is_empty() { return }
+    let only_names = match t.kind {
+        APPLICATION => is_in(name, ["activesheet", "sheets", "worksheets", "activeworkbook", "thisworkbook"])
+        WORKBOOK => is_in(name, ["activesheet", "sheets", "worksheets"])
+        SHEETS => name.is_empty() || name == "item"
+        SHEET => name == "pivottables"
+        _ => block_of(t.kind) == 3
+    }
+    if !only_names { settle_pivot(mut m, ask)? }
+}
+
+/// Forgets everything about pivot tables, because the file is opened again.
+fn PivotThings.forget(mut p: PivotThings) {
+    p.open.clear()
+    p.renamed.clear()
+}

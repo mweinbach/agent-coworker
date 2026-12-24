@@ -408,25 +408,53 @@ priv fn checked(op: Operator, x: i64, y: i64) -> Option<i64> {
     }
 }
 
-priv fn arithmetic(mut h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault } {
+/// A side of `\`, Mod, and the logical operators. Only a LongLong can be larger than a Long.
+priv fn long_side(v: i64, is_wide: LongSide) -> i64 fails { Fault } {
+    if is_wide == .Long && !fits_long(v) { fail overflow() }
+    v
+}
+
+@derive(Copy, Eq)
+priv enum LongSide {
+    Long
+    LongLong
+}
+
+priv fn side_of(a: Value, b: Value) -> LongSide { if a is .LongLong(_) || b is .LongLong(_) { .LongLong } else { .Long } }
+
+/// The result of an operator that only knows whole numbers, with the type of the wider side.
+priv fn whole_result(a: Value, b: Value, v: i64) -> Value fails { Fault } {
+    let most = std.num.max(rank(a), rank(b))
+    if side_of(a, b) == .LongLong { return .LongLong(v) }
+    if most == 1 && v >= 0 && v <= 255 { return .Byte(v.to_u8()) }
+    if most <= 2 && fits_integer(v) { return .Integer(v.to_i16()) }
+    if !fits_long(v) { fail overflow() }
+    .Long(v.to_i32())
+}
+
+/// A whole number that does not fit the type of its sides gets the next wider one when a side is a Variant, as the
+/// documentation of `+` says. With declared types that is an overflow: `200 * 200` fails.
+priv fn arithmetic(mut h: Heap, op: Operator, a: Value, b: Value, mixed: Mixed) -> Value fails { Fault } {
     let first = rank(a)
     let second = rank(b)
     let most = std.num.max(first, second)
     if most <= 4 {
         let x = to_whole(h, a)?
         let y = to_whole(h, b)?
-        // A result that does not fit gets the next wider type, as it does in a Variant.
         if checked(op, x, y) is .Some(v) {
             if most == 1 && v >= 0 && v <= 255 { return .Byte(v.to_u8()) }
-            if most <= 2 && fits_integer(v) { return .Integer(v.to_i16()) }
-            return whole_value(v)
+            if most <= 2 && fits_integer(v) && !(most == 1 && mixed == .Declared) { return .Integer(v.to_i16()) }
+            if most == 4 { return .LongLong(v) }
+            if fits_long(v) && !(most <= 2 && mixed == .Declared) { return .Long(v.to_i32()) }
         }
+        if mixed == .Declared { fail overflow() }
         return .Double(calculated(op, x.to_f64(), y.to_f64()))
     }
     if (a is .Decimal(_) || b is .Decimal(_)) && (most != 8 || op == .Multiply) { return decimal_arithmetic(mut h, op, a, b)? }
     let v = calculated(op, to_double(h, a)?, to_double(h, b)?)
     if !std.f64.is_finite(v) { fail overflow() }
     if most == 5 && is_single(first, second) && std.f64.is_finite(v.to_f32().to_f64()) { return .Single(v.to_f32()) }
+    if most == 5 && is_single(first, second) && mixed == .Declared { fail overflow() }
     if most == 7 {
         let less = std.num.min(first, second)
         // A price times a number with a fraction is no price any more.
@@ -509,8 +537,9 @@ priv fn logic(h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault 
             })
         }
     }
-    let x = logic_number(h, a)?
-    let y = logic_number(h, b)?
+    let size = side_of(a, b)
+    let x = long_side(logic_number(h, a)?, size)?
+    let y = long_side(logic_number(h, b)?, size)?
     let v = match op {
         .And => x & y
         .Or => x | y
@@ -518,7 +547,8 @@ priv fn logic(h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault 
         .Equivalent => (x ^ y) ^ -1
         _ => (x ^ -1) | y
     }
-    if rank(a) <= 2 && rank(b) <= 2 && fits_integer(v) { .Integer(v.to_i16()) } else { whole_value(v) }
+    // The other bits of a Byte that Not, Eqv, or Imp turn on are none of its own.
+    whole_result(a, b, if a is .Byte(_) && b is .Byte(_) { v & 255 } else { v })?
 }
 
 pub fn not(h: Heap, value: Value) -> Value fails { Fault } {
@@ -528,12 +558,13 @@ pub fn not(h: Heap, value: Value) -> Value fails { Fault } {
         .Byte(v) => .Byte(255 - v)
         .Empty => .Integer(-1)
         .Integer(v) => .Integer(v ^ -1)
-        .Text(t) => if parse_number(h.str_of(t)).is_none() { .Bool(!to_bool(h, value)?) } else { whole_value(to_whole(h, value)? ^ -1) }
-        _ => whole_value(to_whole(h, value)? ^ -1)
+        .Text(t) => if parse_number(h.str_of(t)).is_none() { .Bool(!to_bool(h, value)?) } else { .Long(to_long(h, value)? ^ -1) }
+        .LongLong(v) => .LongLong(v ^ -1)
+        _ => .Long(to_long(h, value)? ^ -1)
     }
 }
 
-pub fn negate(mut h: Heap, value: Value) -> Value fails { Fault } {
+pub fn negate(mut h: Heap, value: Value, mixed: Mixed) -> Value fails { Fault } {
     match value {
         .Null => .Null
         .Single(v) => .Single(0.0f32 - v)
@@ -548,7 +579,7 @@ pub fn negate(mut h: Heap, value: Value) -> Value fails { Fault } {
             h.new_decimal(v)
         }
         .Text(_) => .Double(0.0 - to_double(h, value)?)
-        _ => arithmetic(mut h, .Subtract, .Integer(0), value)?
+        _ => arithmetic(mut h, .Subtract, .Integer(0), value, mixed)?
     }
 }
 
@@ -576,6 +607,8 @@ pub enum Mixed {
     AsNumbers
     /// Both come from Variants, where any number is smaller than any text.
     ByKind
+    /// Both sides of a calculation have declared types, so that a result which does not fit them is an overflow.
+    Declared
 }
 
 priv fn order_of(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
@@ -615,7 +648,7 @@ pub fn compare(h: Heap, a: Value, b: Value, ignores_case: bool, mixed: Mixed) ->
         let number = if is_text_first { b } else { a }
         return .Some(match mixed {
             .AsText => compare_text(to_str(h, a)?, to_str(h, b)?, ignores_case)
-            .ByKind => if is_text_first { .Greater } else { .Less }
+            .ByKind | .Declared => if is_text_first { .Greater } else { .Less }
             .AsNumbers => order_of(read_like(h, a, number)?, read_like(h, b, number)?)
         })
     }
@@ -655,9 +688,9 @@ pub fn calculate(mut h: Heap, op: Operator, a: Value, b: Value, ignores_case: bo
     match op {
         .Add => {
             if (a is .Text(_) && b is .Text(_) | .Empty) || (a is .Empty && b is .Text(_)) { return join(mut h, a, b)? }
-            arithmetic(mut h, op, a, b)?
+            arithmetic(mut h, op, a, b, mixed)?
         }
-        .Subtract | .Multiply => arithmetic(mut h, op, a, b)?
+        .Subtract | .Multiply => arithmetic(mut h, op, a, b, mixed)?
         .Divide => {
             if a is .Decimal(_) || b is .Decimal(_) { return decimal_arithmetic(mut h, op, a, b)? }
             let x = to_double(h, a)?
@@ -674,12 +707,13 @@ pub fn calculate(mut h: Heap, op: Operator, a: Value, b: Value, ignores_case: bo
             finite(std.f64.pow(x, y))?
         }
         .WholeDivide | .Modulo => {
-            let x = to_whole(h, a)?
-            let y = to_whole(h, b)?
+            let size = side_of(a, b)
+            let x = long_side(to_whole(h, a)?, size)?
+            let y = long_side(to_whole(h, b)?, size)?
             if y == 0 { fail Fault.new(11) }
             // The smallest number has no positive neighbor.
             let v = if y == -1 { if op == .Modulo { 0 } else { x.wrapping_mul(-1) } } else if op == .Modulo { x % y } else { x / y }
-            if rank(a) <= 2 && rank(b) <= 2 && fits_integer(v) { .Integer(v.to_i16()) } else { whole_value(v) }
+            whole_result(a, b, v)?
         }
         .Like => {
             let text = to_text(mut h, a)?

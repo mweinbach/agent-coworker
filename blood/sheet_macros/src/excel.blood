@@ -26,6 +26,8 @@ pub struct Excel {
     setting_bytes: u64 = 0
     /// Names that things have a number for, and lists of sheets as numbers with commas between them.
     words: Words
+    /// The conditional formats that the macro added, see `condition_rules.blood`.
+    rules: Vec<OwnRule> = []
     /// What conditional formats make of the cells.
     shown: ShownLooks
     /// What FindNext looks for.
@@ -36,6 +38,9 @@ pub struct Excel {
     /// Cell styles that the macro made or changed, and the cells that got one.
     styles: Vec<OwnStyle> = []
     given_styles: Vec<GivenStyle> = []
+    style_looks: Vec<StyleLook> = []
+    /// Up to where [[settle_styles]] looked at the operations.
+    styles_seen: u64 = 0
     /// The name of the shape or button whose click started the macro, when it is known.
     pub caller: Option<str> = .None
     /// How often the workbook was opened. A thing that is known by its place in what one task did keeps the number, to see that it is gone.
@@ -194,6 +199,8 @@ fn leave(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, entry: Entry,
     if !entry.is_first { return }
     m.app.is_inside = false
     m.app.book.ranges.sweep(entry.ranges)
+    // What listens to pivot tables hears of each change, and not only when something else is used.
+    if is_ok && !m.app.pivots.open.is_empty() && m.app.hears("pivottableupdate") { settle_pivot(mut m, ask)? }
     if m.app.book.work > 0 { vba.charge_steps(mut m, ask, std.mem.replace(mut m.app.book.work, 0))? }
     if is_ok && m.app.events.is_some() { tell_events(mut m, ask)? }
 }

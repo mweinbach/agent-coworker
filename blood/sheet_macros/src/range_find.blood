@@ -161,12 +161,17 @@ fn is_before(a: CellAt, b: CellAt, by_columns: bool) -> bool {
     if by_columns { a.col < b.col || a.col == b.col && a.row < b.row } else { a.row < b.row || a.row == b.row && a.col < b.col }
 }
 
+fn no_format_search() -> vba.Fault {
+    vba.Fault.application("Cells cannot be found or replaced by their format here (SearchFormat, ReplaceFormat). Go through the cells and compare their format.")
+}
+
 fn find(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     let known = m.app.last_find.clone()
     let search = Search { pattern: Pattern {}, looks_in: LOOK_IN_FORMULAS }
     let given_after: vba.Value = .Missing
     if name == "find" {
         let given = args.bind(["what", "after", "lookin", "lookat", "searchorder", "searchdirection", "matchcase", "matchbyte", "searchformat"])?
+        if truth_of(mut m, ask, given[8], false)? { fail no_format_search() }
         let what = vba.plain(mut m, ask, given[0])?
         // What is not said is as in the last search, as in Excel.
         let was_whole = false
@@ -259,6 +264,7 @@ fn cell_text(mut b: Book, index: u64, cell: sheet_model.Cell, is_shown: bool) ->
 
 fn replace(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) fails { vba.Fault } {
     let given = args.bind(["what", "replacement", "lookat", "searchorder", "matchcase", "matchbyte", "searchformat", "replaceformat"])?
+    if truth_of(mut m, ask, given[6], false)? || truth_of(mut m, ask, given[7], false)? { fail no_format_search() }
     let what = text_of(mut m, ask, given[0])?
     let new = text_of(mut m, ask, given[1])?
     let was_whole = if m.app.last_find is .Some(own) { own.is_whole } else { false }

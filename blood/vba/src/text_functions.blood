@@ -432,6 +432,7 @@ priv fn leading_number(raw: str) -> f64 {
         if radix != 0 {
             let end: u64 = 2
             while end < text.len() && is_digit_of(text.byte(end), radix) { end += 1 }
+            if end < text.len() && text.byte(end) == '&' { end += 1 }
             return parse_number(text[0..end]) ?? 0.0
         }
     }

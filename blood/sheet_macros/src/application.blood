@@ -36,7 +36,7 @@ const REFUSED: [Refusal; 26] = [
 struct Setting { name: str, first: vba.Value }
 
 /// Settings that a macro can change and read again. They have no effect here.
-const SETTINGS: [Setting; 42] = [
+const SETTINGS: [Setting; 39] = [
     Setting { name: "alertbeforeoverwriting", first: .Bool(true) }
     Setting { name: "autoformatasyoutypereplacehyperlinks", first: .Bool(true) }
     Setting { name: "autorecover", first: .Bool(false) }
@@ -70,9 +70,6 @@ const SETTINGS: [Setting; 42] = [
     Setting { name: "printcommunication", first: .Bool(true) }
     Setting { name: "visible", first: .Bool(true) }
     Setting { name: "calculatebeforesave", first: .Bool(true) }
-    Setting { name: "iteration", first: .Bool(false) }
-    Setting { name: "maxiterations", first: .Long(100) }
-    Setting { name: "maxchange", first: .Double(0.001) }
     Setting { name: "calculation", first: .Long(-4105) }
     Setting { name: "cursor", first: .Long(-4143) }
     Setting { name: "referencestyle", first: .Long(1) }
@@ -88,6 +85,7 @@ fn refusal_of(name: str) -> Option<str> {
 
 fn first_setting(name: str) -> Option<vba.Value> {
     for s in SETTINGS { if s.name == name { return .Some(s.first) } }
+    for s in MORE_SETTINGS { if s.name == name { return .Some(s.first) } }
     .None
 }
 
@@ -188,9 +186,17 @@ fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
             let text = text_of(mut m, ask, given[0])?
             evaluate_text(mut m, ask, text)?
         }
+        "iteration" => .Bool(m.app.book.circle_rule().is_on)
+        "maxiterations" => .Long(m.app.book.circle_rule().how.count.to_i32())
+        "maxchange" => .Double(m.app.book.circle_rule().how.change)
         "calculate" | "calculatefull" | "calculatefullrebuild" => {
             m.app.book.moment.now = time_now(ask)
-            m.app.book.calculate()
+            m.app.book.calculate_again()
+            // Without anything to do, only the other two calculate all formulas.
+            for i in 0..m.app.book.ids.len() {
+                let id = m.app.book.ids[i]
+                if m.app.book.calculated.contains(id) || (name != "calculate" && has_formulas(m.app.book.editor.book.sheets[i])) { m.app.tell(.Calculated(id)) }
+            }
             .Empty
         }
         "volatile" => {
@@ -220,8 +226,10 @@ fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
             if given[4].is_object() { at = m.app.book.ranges.first(range_of_value(m.heap, given[4]) ?? fail vba.Fault.new(13))? }
             let from = long_of(mut m, ask, given[1], 1)?
             let to = long_of(mut m, ask, given[2], 1)?
-            if from == 1 && to == -4150 { converted = to_r1c1(plain, at.top, at.left) }
-            if from == -4150 && to == 1 { converted = from_r1c1(plain, at.top, at.left) }
+            let is_changed = !given[3].is_missing()
+            if from == -4150 && (to == 1 || is_changed) { converted = from_r1c1(plain, at.top, at.left) }
+            if is_changed { converted = with_fixed_parts(converted, long_of(mut m, ask, given[3], 1)?)? }
+            if to == -4150 && (from == 1 || is_changed) { converted = to_r1c1(converted, at.top, at.left) }
             new_text(mut m, "=$converted")
         }
         "caller" => {
@@ -240,6 +248,7 @@ fn application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
         _ => {
             if sheet_application_get(mut m, ask, name, mut args)? is .Some(found) { return found }
             if drawing_application_get(mut m, name) is .Some(found) { return found }
+            if more_application_get(mut m, name, mut args)? is .Some(found) { return found }
             // Every function of a sheet can also be called here. It gives errors as values.
             if sheet_formulas.is_supported(std.text.upper(name)) { return worksheet_function(mut m, ask, name, args.all(), false)? }
             fail no_member()
@@ -258,6 +267,28 @@ fn application_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
         m.app.set(m.heap, name, own)?
         return
     }
+    if name == "iteration" || name == "maxiterations" || name == "maxchange" {
+        let rule = m.app.book.circle_rule()
+        match name {
+            "iteration" => { rule.is_on = truth_of(mut m, ask, value, false)? }
+            "maxiterations" => {
+                let count = long_of(mut m, ask, value, 100)?
+                if count < 1 || count > MOST_ROUNDS { fail vba.Fault.application("MaxIterations goes from 1 to $MOST_ROUNDS.") }
+                rule.how.count = count.to_u32()
+            }
+            _ => {
+                let change = number_of(mut m, ask, value)?
+                if !(change >= 0.0) { fail vba.Fault.application("MaxChange cannot be below 0.") }
+                rule.how.change = change
+            }
+        }
+        m.app.book.circles = .Some(rule)
+        if rule.is_on {
+            vba.note(mut m, "Going around circles of formulas only holds for the macro. Turn it on for the workbook in Excel to keep it.")
+            m.app.book.mark_all()
+        }
+        return
+    }
     if name == "decimalseparator" || name == "thousandsseparator" {
         vba.note(mut m, "Numbers keep the point and the commas that they have here.")
         return
@@ -265,6 +296,9 @@ fn application_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, nam
     if refusal_of(name) is .Some(what) { fail vba.refuse(mut m, what) }
     fail no_member()
 }
+
+/// The most rounds that Excel goes around circles of formulas.
+const MOST_ROUNDS: i32 = 32_767
 
 /// Waits for a time of the day, as long as the macro may still run.
 fn pause(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: vba.Value) -> vba.Value fails { vba.Fault } {

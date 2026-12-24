@@ -130,8 +130,12 @@ fn axis_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: Chart
         "hastitle" => {
             let is_wanted = truth_of(mut m, ask, value, false)?
             let title = own.next(.AxisTitle)
-            let file = chart_file(mut m, ask, own.chart)?
-            if title.find(xml_in(m.app, file), file.root).is_some() == is_wanted { return }
+            if m.app.waiting_chart(own.chart) is .Some(new) {
+                if new.has_axis_title(own.axis) == is_wanted { return }
+            } else {
+                let file = chart_file(mut m, ask, own.chart)?
+                if title.find(xml_in(m.app, file), file.root).is_some() == is_wanted { return }
+            }
             return change_part(mut m, ask, title, if is_wanted { text_field("text", "Axis Title") } else { null_field("text") })?
         }
         "minimumscale" => number_field("min", number_of(mut m, ask, value)?)

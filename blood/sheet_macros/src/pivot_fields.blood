@@ -216,6 +216,7 @@ fn pivot_fields_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t:
             calculated.push(own, json_text(formula))
             op.put("calculated", calculated.finish())
             apply_pivot(mut m, ask, move op.done())?
+            m.app.tell(.Pivot(t.id))
             let word = m.app.word(own)?
             new_object(mut m, vba.Thing { kind: PIVOT_FIELD, id: t.id, a: word })
         }
@@ -292,6 +293,9 @@ fn pivot_field_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: 
             count_value(place.at + 1)
         }
         "pivotitems" | "childitems" => of_field(mut m, t, PIVOT_ITEMS)
+        "visibleitems" => new_object(mut m, vba.Thing { kind: PIVOT_ITEMS, id: t.id, a: t.a, b: SHOWN_ITEMS })
+        "hiddenitems" => new_object(mut m, vba.Thing { kind: PIVOT_ITEMS, id: t.id, a: t.a, b: HIDDEN_ITEMS })
+        "datarange" | "labelrange" => found_cells(mut m, ask, t.id, .Some(field), .None, name)?
         "currentpage" => {
             let page = m.app.pivot(spot).page_of(field) ?? fail not_a_filter(m, t)
             if page.item is .Some(number) { item_value(mut m, t.id, spot, field, number)? } else { new_text(mut m, ALL_ITEMS) }
@@ -622,7 +626,7 @@ fn pivot_value_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
             .Next => "(next)"
             .Item(number) => item_source(m.app.pivot(spot), m.app.pivot_cache(spot), data.base_field, number)
         })
-        "datarange" => pivot_range(mut m, ask, part, "databodyrange")?
+        "datarange" | "labelrange" => found_cells(mut m, ask, part, .None, .Some(at.to_u32()), name)?
         "parent" => table_value(mut m, part)
         "delete" => {
             let _ = args.all()
@@ -773,23 +777,41 @@ fn item_place(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: Fie
     place
 }
 
+/// The items of a field that are shown, or those that are hidden, by their numbers.
+fn chosen_items(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: FieldSpot, shown: bool) -> Vec<u32> fails { vba.Fault } {
+    let count = item_count(m, own)
+    vba.charge_steps(mut m, ask, count / 16)?
+    let p: view sheet_model.Pivot = m.app.pivot(own.spot)
+    let items = p.fields[own.field.to_u64()].items.view_of()
+    let out: Vec<u32> = []
+    // A field that is not used shows everything that the data has.
+    if items.len == 0 && shown { for i in 0..count { out.push(i.to_u32()) } }
+    for item in items { if p.is_chosen(own.field, item) == shown { out.push(item.item) } }
+    out
+}
+
 fn pivot_items_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     {
         let own = field_spot(mut m, ask, t)?
-        if name == "count" { return count_value(item_count(m, own)) }
+        if name == "count" {
+            if t.b == 0 { return count_value(item_count(m, own)) }
+            let chosen = chosen_items(mut m, ask, own, t.b == SHOWN_ITEMS)?
+            return count_value(chosen.len())
+        }
     }
     if !name.is_empty() && name != "item" { fail no_member() }
     let given = args.bind(["index"])?
     let index = vba.plain(mut m, ask, given[0])?
     let own = field_spot(mut m, ask, t)?
     let found: Option<u32> = .None
+    let chosen = if t.b == 0 { [] } else { chosen_items(mut m, ask, own, t.b == SHOWN_ITEMS)? }
     if index is .Text(_) { found = item_named(mut m, ask, own, vba.to_str(m.heap, index)?)? } else {
         let number = vba.to_long(m.heap, index)?
         if number < 1 { fail vba.Fault.new(9) }
         let at = (number - 1).to_u64()
-        if at < item_count(m, own) { found = .Some(item_number(m.app.pivot(own.spot), own.field, at.to_u32()) ?? at.to_u32()) }
+        if t.b != 0 { found = chosen.get_cloned(at) } else if at < item_count(m, own) { found = .Some(item_number(m.app.pivot(own.spot), own.field, at.to_u32()) ?? at.to_u32()) }
     }
-    if found is .Some(item) { return item_value(mut m, t.id, own.spot, own.field, item)? }
+    if found is .Some(item) { if t.b == 0 || chosen.contains(item) { return item_value(mut m, t.id, own.spot, own.field, item)? } }
     fail vba.Fault.application("The field \"${m.app.word_at(t.a)}\" has no item \"${vba.short(vba.to_str(m.heap, index)?)}\".")
 }
 
@@ -812,6 +834,7 @@ fn pivot_item_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: v
         "showdetail" | "drilleddown" => .Bool(!item.collapsed)
         "position" => count_value(at + 1)
         "iscalculated" => .Bool(false)
+        "datarange" | "labelrange" => found_cells(mut m, ask, t.id, .Some(own.field), .Some(at.to_u32()), name)?
         "delete" => { fail vba.Fault.application("Items come from the data. Set Visible to False to hide one.") }
         _ => { fail no_member() }
     }

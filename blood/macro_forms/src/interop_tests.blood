@@ -81,13 +81,53 @@ fn sources_of(code: std.json.Value, words: std.json.Value) -> Vec<vba.Source> fa
     out
 }
 
+/// What Rust printed, with the usual texts of errors as VBA has them: `Err.Description` has no period at the end.
+fn without_periods(text: str) -> str {
+    let out = text.clone()
+    // The error that ended a macro has its whole text.
+    if out.starts_with("failed ") { return out }
+    for n in [5i32, 6, 7, 9, 10, 11, 13, 20, 51, 91, 92, 94, 424, 429, 438, 445, 448, 449, 450, 451, 457, 461, 1004] {
+        let shown = vba.message(n)
+        if !out.contains(shown) { continue }
+        let usual = vba.usual_text(n)
+        // A macro that ends with an error has the whole text.
+        out = out.replace(shown, usual).replace("$usual (error", "$shown (error")
+    }
+    // The logs have a sign where a text had the word that they look for.
+    out.replace("With block variable not #.", "With block variable not #")
+}
+
+/// Where Rust chose a page or tab that is not there, after which its state can't be read. Blood refuses that, so what comes later differs.
+fn chose_nothing(log: [str]) -> u64 {
+    for i in 1..log.len() {
+        let before = log[i - 1]
+        if (before.starts_with("print pages ") || before.starts_with("print strip ")) && log[i].contains("!0 ") && !log[i].contains("Long:") {
+            return i - 1
+        }
+    }
+    log.len()
+}
+
+/// What Rust would have printed, had it refused the pages and tabs -3 and 70000. True, which is -1, is a change then. A message is listed
+/// with the control that gave it first, which is now the MultiPage.
+fn refusing_pages(line: str) -> str {
+    let out = line.clone()
+    for value in ["Long", "MultiPage", "TabStrip"] {
+        out = out.replace("|!13|!1004|!1004|$value:-1|!1004|!1004|", "|!13|!1004|!380|!1004|!380|!1004|")
+    }
+    for member in ["Object", "Value"] {
+        if out.starts_with("print Bar.$member = Integer:2: \"Value\" cannot have this") { out = out.replace("Bar.$member = Integer:2", "Pages.$member = Integer:-3") }
+    }
+    out
+}
+
 /// Compares two logs, and tells the first lines that differ.
 fn log_difference(made: Vec<str>, wanted: Vec<str>) -> str {
     let out = ""
     let count: u64 = 0
     for i in 0..std.num.max(made.len(), wanted.len()) {
         let own = if i < made.len() { made[i].clone() } else { "(nothing)" }
-        let rust = if i < wanted.len() { wanted[i].clone() } else { "(nothing)" }
+        let rust = if i < wanted.len() { refusing_pages(without_periods(wanted[i])) } else { "(nothing)" }
         if own == rust { continue }
         out.push("  line $i\n    made   $own\n    wanted $rust\n")
         count += 1
@@ -102,6 +142,8 @@ fn run_differs(designs: Vec<vba_projects.Form>, sources: Vec<vba.Source>, move d
     let person = new_person(move deeds)
     person.is_short = is_short
     let _outcome = run_all(mut m, mut person, sources, "Main")
+    let end = chose_nothing(log)
+    if end < log.len() { return log_difference(person.log.slice(0, std.num.min(end, person.log.len())), log.slice(0, end)) }
     log_difference(person.log, log)
 }
 

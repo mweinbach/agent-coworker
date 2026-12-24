@@ -70,11 +70,18 @@ fn changed_cells(op: std.json.Value) -> Vec<NamedPlace> {
         }
         "clear" if !is_look => { if place_in(op, "range") is .Some(place) { out.push(place) } }
         "sort" | "replace" | "remove_duplicates" | "subtotal" => { if place_in(op, "range") is .Some(place) { out.push(place) } }
-        "copy" if !is_look => {
+        // Checks of what may be typed are no contents.
+        "copy" if !is_look && !field_is(op, "what", "validation") => {
             let .Some(from) = place_in(op, "from") else { return out }
             let .Some(to) = place_in(op, "to") else { return out }
             to.area = copied_area(from.area, to.area)
             out.push(to)
+        }
+        // The text of a link goes into the first of its cells.
+        "link" if field_text(op, "text").is_some() => {
+            let .Some(place) = place_in(op, "range") else { return out }
+            place.area = sheet_model.Area.cell(place.area.top, place.area.left)
+            out.push(place)
         }
         "move" => {
             let .Some(from) = place_in(op, "from") else { return out }

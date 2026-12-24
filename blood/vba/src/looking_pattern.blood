@@ -1,0 +1,561 @@
+/// The matcher for patterns of a RegExp that look ahead, `(?=...)` and `(?!...)`, or use what they found before, `\1`.
+///
+/// It tries one way after the other, as VBScript does. Some patterns have so many ways that this never ends, so its steps count like
+/// those of the macro, which stops at its limit.
+namespace vba
+
+/// How deep parentheses may lie in each other.
+const MAX_PARENTHESES: u64 = 100
+/// How many other ways may wait to be tried.
+const MAX_WAYS: u64 = 1 << 20
+const NOT_SET: u64 = std.u64.MAX
+const LAST_LETTER: u32 = 0x10_FFFF
+
+@derive(Copy, Eq)
+priv enum StepCode {
+    /// The letter `a`.
+    Letter
+    /// Everything but the end of a line.
+    Any
+    /// A letter of the set `a`, or with `b` one that is not in it.
+    Set
+    Start
+    End
+    /// The edge of a word, or with `b` no edge.
+    Edge
+    /// Keeps the place in the register `a`.
+    Keep
+    /// Goes on at the distance `a`, and later at `b`.
+    Either
+    /// Goes on at the distance `a`.
+    Go
+    /// Fails when nothing was found since the place in the register `a`.
+    Moved
+    /// What the parentheses `a` found.
+    Same
+    /// Looks ahead with the next steps, and goes on at the distance `a`. With `b` they must not fit.
+    Look
+    Done
+}
+
+/// Distances are counted from the step itself, so that steps can be copied.
+@derive(Copy)
+priv struct PatternStep { code: StepCode, a: i64 = 0, b: i64 = 0 }
+
+@derive(Copy)
+priv struct LetterRange { first: u32, last: u32 }
+
+priv struct Looking {
+    steps: Vec<PatternStep> = []
+    sets: Vec<Vec<LetterRange>> = []
+    /// The parentheses that keep what they find, with the whole as the first one.
+    groups: u64 = 1
+    registers: u64 = 0
+    ignores_case: bool = false
+    has_lines: bool = false
+}
+
+/// Another way to try: where the steps and the text go on, or with a register what it had before.
+@derive(Copy)
+priv struct OtherWay { register: u64, step: u64, at: u64 }
+
+priv struct Tries { registers: Vec<u64> = [], ways: Vec<OtherWay> = [], count: u64 = 0 }
+
+priv fn wrong_pattern() -> Fault { problem("The pattern of the RegExp is wrong.") }
+
+/// Whether a pattern needs this matcher.
+priv fn looks_around(pattern: str) -> bool {
+    let (at, in_set) = (0u64, false)
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        let next: u8 = if at + 1 < pattern.len() { pattern.byte(at + 1) } else { 0 }
+        if c == '\\' {
+            if !in_set && next >= '1' && next <= '9' { return true }
+            at += 2
+            continue
+        }
+        if c == '[' { in_set = true } else if c == ']' { in_set = false } else if c == '(' && !in_set && next == '?' && at + 2 < pattern.len() {
+            if pattern.byte(at + 2) == '=' || pattern.byte(at + 2) == '!' { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+/// The parentheses of a pattern that keep what they find.
+priv fn count_groups(pattern: str) -> u64 {
+    let (at, in_set, count) = (0u64, false, 0u64)
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        if c == '\\' {
+            at += 2
+            continue
+        }
+        if c == '[' { in_set = true } else if c == ']' { in_set = false } else if c == '(' && !in_set && !(at + 1 < pattern.len() && pattern.byte(at + 1) == '?') { count += 1 }
+        at += 1
+    }
+    count
+}
+
+// Reading
+
+priv struct PatternReader { pattern: str, at: u64 = 0, known: u64, made: Looking }
+
+priv fn PatternReader.next(r: PatternReader) -> u8 { if r.at < r.pattern.len() { r.pattern.byte(r.at) } else { 0 } }
+
+priv fn PatternReader.push(mut r: PatternReader, code: StepCode, a: i64, b: i64) fails { Fault } {
+    if r.made.steps.len() >= MAX_PATTERN_SIZE { fail problem("The pattern of the RegExp is too large.") }
+    r.made.steps.push(PatternStep { code, a, b })
+}
+
+priv fn new_looking(p: Pattern) -> Looking fails { Fault } {
+    let known = count_groups(p.text)
+    let made = Looking { ignores_case: p.ignores_case, has_lines: p.has_lines, registers: 2 * (known + 1) }
+    let r = PatternReader { pattern: p.text.clone(), known, made }
+    r.choices(0)?
+    if r.at < r.pattern.len() { fail wrong_pattern() }
+    r.push(.Done, 0, 0)?
+    r.made
+}
+
+/// Reads what is between two parentheses, with its choices.
+priv fn PatternReader.choices(mut r: PatternReader, depth: u64) fails { Fault } {
+    if depth > MAX_PARENTHESES { fail problem("The pattern of the RegExp is too large.") }
+    let ends: Vec<u64> = []
+    loop {
+        let own = r.made.steps.len()
+        while r.at < r.pattern.len() && r.next() != '|' && r.next() != ')' { r.repeated(depth)? }
+        if r.next() != '|' || r.at >= r.pattern.len() { break }
+        r.at += 1
+        // The steps of this choice come after one that also knows where the next choice is.
+        let length = r.made.steps.len() - own
+        r.push(.Go, 0, 0)?
+        r.push(.Go, 0, 0)?
+        let i = own + length
+        while i > own {
+            r.made.steps[i] = r.made.steps[i - 1]
+            i -= 1
+        }
+        r.made.steps[own] = PatternStep { code: .Either, a: 1, b: (length + 2).to_i64() }
+        ends.push(own + length + 1)
+        if ends.len() * length > MAX_PATTERN_SIZE * 64 { fail problem("The pattern of the RegExp is too large.") }
+    }
+    let end = r.made.steps.len()
+    for at in ends { r.made.steps[at] = PatternStep { code: .Go, a: (end - at).to_i64() } }
+}
+
+/// Reads one part of a pattern with how often it comes.
+priv fn PatternReader.repeated(mut r: PatternReader, depth: u64) fails { Fault } {
+    let start = r.made.steps.len()
+    let can_repeat = r.part(depth)?
+    let (least, most) = (1u64, 1u64)
+    let c = r.next()
+    if c == '*' { least = 0; most = NOT_SET } else if c == '+' { most = NOT_SET } else if c == '?' { least = 0 } else if c == '{' {
+        let (end, _) = read_count(r.pattern, r.at + 1)
+        if end == 0 { return }
+        let count: str = r.pattern[r.at + 1..end - 1].clone()
+        let numbers = count.split(",")
+        least = number_in(numbers[0])
+        most = if numbers.len() == 1 { least } else if numbers[1].is_empty() { NOT_SET } else { number_in(numbers[1]) }
+        r.at = end - 1
+        if most < least { fail wrong_pattern() }
+    } else { return }
+    if !can_repeat { fail wrong_pattern() }
+    r.at += 1
+    let is_lazy = r.next() == '?' && r.at < r.pattern.len()
+    if is_lazy { r.at += 1 }
+    if r.at < r.pattern.len() && (r.next() == '*' || r.next() == '+' || r.next() == '?') { fail wrong_pattern() }
+    let body = r.made.steps.slice(start, r.made.steps.len())
+    let copies = if most == NOT_SET { least + 1 } else { most }
+    if copies * (body.len() + 4) > MAX_PATTERN_SIZE { fail problem("The pattern of the RegExp is too large.") }
+    while r.made.steps.len() > start { let _ = r.made.steps.pop() catch { NotFound { .. } => { break } } }
+    for _ in 0..least { for own in body { r.push(own.code, own.a, own.b)? } }
+    if most == least { return }
+    let register = r.made.registers.to_i64()
+    r.made.registers += 1
+    let more = if most == NOT_SET { 1 } else { most - least }
+    let size = (body.len() + 3).to_i64()
+    for i in 0..more {
+        // One more time, or on behind all of them.
+        let end = if most == NOT_SET { size + 1 } else { size * (more - i).to_i64() }
+        if is_lazy { r.push(.Either, end, 1)? } else { r.push(.Either, 1, end)? }
+        r.push(.Keep, register, 0)?
+        for own in body { r.push(own.code, own.a, own.b)? }
+        r.push(.Moved, register, 0)?
+        if most == NOT_SET { r.push(.Go, -size, 0)? }
+    }
+}
+
+priv fn number_in(text: str) -> u64 { std.num.min(std.num.parse_u64(text) catch { std.Malformed { .. } => 0, std.Overflow { .. } => MAX_PATTERN_SIZE + 1 }, MAX_PATTERN_SIZE + 1) }
+
+/// Reads a letter, a set, or parentheses. Says whether it can come several times.
+priv fn PatternReader.part(mut r: PatternReader, depth: u64) -> bool fails { Fault } {
+    let found = std.text.decode_char(r.pattern, r.at)
+    let c = r.next()
+    r.at += found.len
+    match c {
+        '^' => {
+            r.push(.Start, 0, 0)?
+            return false
+        }
+        '$' => {
+            r.push(.End, 0, 0)?
+            return false
+        }
+        '.' => r.push(.Any, 0, 0)?
+        '*' | '+' | '?' => { fail wrong_pattern() }
+        '(' => r.parentheses(depth)?
+        '[' => r.set()?
+        '\\' => { return r.escape()? }
+        _ => r.letter(found.c)?
+    }
+    true
+}
+
+priv fn PatternReader.letter(mut r: PatternReader, c: u32) fails { Fault } { r.push(.Letter, (if r.made.ignores_case { small_letter(c) } else { c }).to_i64(), 0)? }
+
+priv fn PatternReader.parentheses(mut r: PatternReader, depth: u64) fails { Fault } {
+    let start = r.made.steps.len()
+    let kind: u8 = if r.next() == '?' && r.at + 1 < r.pattern.len() { r.pattern.byte(r.at + 1) } else { 0 }
+    let group: u64 = 0
+    if kind != 0 {
+        if kind != ':' && kind != '=' && kind != '!' { fail unknown_parentheses() }
+        r.at += 2
+        if kind != ':' { r.push(.Look, 0, if kind == '!' { 1 } else { 0 })? }
+    } else {
+        group = r.made.groups
+        r.made.groups += 1
+        r.push(.Keep, (2 * group).to_i64(), 0)?
+    }
+    r.choices(depth + 1)?
+    if r.at >= r.pattern.len() || r.next() != ')' { fail wrong_pattern() }
+    r.at += 1
+    if group > 0 { r.push(.Keep, (2 * group + 1).to_i64(), 0)? }
+    if kind == '=' || kind == '!' {
+        r.push(.Done, 0, 0)?
+        r.made.steps[start].a = (r.made.steps.len() - start).to_i64()
+    }
+}
+
+/// The letters of `\d`, `\w`, and `\s`, or with a large letter all others.
+priv fn known_set(c: u8) -> Option<Vec<LetterRange>> {
+    let own: Vec<LetterRange> = match c | 32 {
+        'd' => [LetterRange { first: 48, last: 57 }]
+        'w' => [LetterRange { first: 48, last: 57 }, LetterRange { first: 65, last: 90 }, LetterRange { first: 95, last: 95 }, LetterRange { first: 97, last: 122 }]
+        's' => [LetterRange { first: 9, last: 13 }, LetterRange { first: 32, last: 32 }, LetterRange { first: 160, last: 160 }, LetterRange { first: 0xFEFF, last: 0xFEFF }]
+        _ => { return .None }
+    }
+    if c >= 'a' { return .Some(own) }
+    let others: Vec<LetterRange> = []
+    let from: u32 = 0
+    for range in own {
+        others.push(LetterRange { first: from, last: range.first - 1 })
+        from = range.last + 1
+    }
+    others.push(LetterRange { first: from, last: LAST_LETTER })
+    .Some(others)
+}
+
+/// The letter that a backslash and what comes after it stand for. `at` is the place after the backslash, and goes on behind it.
+priv fn PatternReader.escaped_letter(mut r: PatternReader) -> u32 {
+    let found = std.text.decode_char(r.pattern, r.at)
+    let letter: u32 = found.c
+    let c = r.next()
+    r.at += found.len
+    let width: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 0 }
+    if width > 0 && r.at + width <= r.pattern.len() {
+        let value: u32 = 0
+        let all_digits = for i in r.at..r.at + width {
+            let digit = r.pattern.byte(i)
+            if !is_hex_digit(digit) { break false }
+            value = value * 16 + (if digit <= '9' { digit - '0' } else { (digit | 32) - 'a' + 10 }).to_u32()
+        } else { true }
+        if all_digits {
+            r.at += width
+            return value
+        }
+    }
+    match c {
+        't' => 9
+        'n' => 10
+        'v' => 11
+        'f' => 12
+        'r' => 13
+        '0' => 0
+        'c' => {
+            if !is_letter(r.next()) { return letter }
+            r.at += 1
+            (r.pattern.byte(r.at - 1) & 0x1F).to_u32()
+        }
+        _ => letter
+    }
+}
+
+priv fn PatternReader.escape(mut r: PatternReader) -> bool fails { Fault } {
+    if r.at >= r.pattern.len() { fail problem("The pattern of the RegExp ends with a backslash.") }
+    let c = r.next()
+    if c == 'b' || c == 'B' {
+        r.at += 1
+        r.push(.Edge, 0, if c == 'B' { 1 } else { 0 })?
+        return false
+    }
+    if c < 128 {
+        if known_set(c) is .Some(own) {
+            r.at += 1
+            r.made.sets.push(own)
+            r.push(.Set, (r.made.sets.len() - 1).to_i64(), 0)?
+            return true
+        }
+    }
+    if c >= '1' && c <= '9' {
+        let group = (c - '0').to_u64()
+        r.at += 1
+        if r.next() >= '0' && r.next() <= '9' && group * 10 + (r.next() - '0').to_u64() <= r.known {
+            group = group * 10 + (r.next() - '0').to_u64()
+            r.at += 1
+        }
+        if group > r.known { fail problem("The pattern of the RegExp has no parentheses number $group.") }
+        r.push(.Same, group.to_i64(), 0)?
+        return true
+    }
+    let own = r.escaped_letter()
+    r.letter(own)?
+    true
+}
+
+priv fn PatternReader.set(mut r: PatternReader) fails { Fault } {
+    let is_not = r.next() == '^' && r.at < r.pattern.len()
+    if is_not { r.at += 1 }
+    let ranges: Vec<LetterRange> = []
+    // The letter before a `-`, which can begin a range.
+    let first: Option<u32> = .None
+    let is_range = false
+    loop {
+        if r.at >= r.pattern.len() { fail problem("A [ in the pattern of the RegExp has no ].") }
+        let c = r.next()
+        if c == ']' {
+            r.at += 1
+            break
+        }
+        if c == '-' && first.is_some() && !is_range && r.at + 1 < r.pattern.len() && r.pattern.byte(r.at + 1) != ']' {
+            r.at += 1
+            is_range = true
+            continue
+        }
+        let letter: u32 = 0
+        if c == '\\' {
+            r.at += 1
+            if r.at >= r.pattern.len() { fail problem("A [ in the pattern of the RegExp has no ].") }
+            let own = r.next()
+            if own < 128 {
+                if known_set(own) is .Some(found) {
+                    r.at += 1
+                    if is_range { ranges.push(LetterRange { first: 45, last: 45 }) }
+                    for range in found { ranges.push(range) }
+                    first = .None
+                    is_range = false
+                    continue
+                }
+            }
+            if own == 'b' {
+                r.at += 1
+                letter = 8
+            } else { letter = r.escaped_letter() }
+        } else {
+            let found = std.text.decode_char(r.pattern, r.at)
+            r.at += found.len
+            letter = found.c + 0
+        }
+        if is_range {
+            let from = first ?? 0
+            if letter < from { fail wrong_pattern() }
+            ranges.push(LetterRange { first: from, last: letter })
+            first = .None
+            is_range = false
+        } else {
+            ranges.push(LetterRange { first: letter, last: letter })
+            first = .Some(letter)
+        }
+    }
+    r.made.sets.push(ranges)
+    r.push(.Set, (r.made.sets.len() - 1).to_i64(), if is_not { 1 } else { 0 })?
+}
+
+// Finding
+
+priv fn other_case(c: u32, to_large: bool) -> u32 {
+    if c < 128 {
+        if to_large { return if c >= 97 && c <= 122 { c - 32 } else { c } }
+        return if c >= 65 && c <= 90 { c + 32 } else { c }
+    }
+    let .Some(own) = std.text.Char.check(c) else { return c }
+    let text = ""
+    std.text.push_char(mut text, own)
+    let changed = if to_large { std.text.upper(text) } else { std.text.lower(text) }
+    let found = std.text.decode_char(changed, 0)
+    // Some letters become two.
+    if found.len == changed.len() { found.c } else { c }
+}
+
+priv fn small_letter(c: u32) -> u32 { other_case(c, false) }
+
+priv fn in_ranges(ranges: [LetterRange], c: u32) -> bool {
+    for range in ranges { if c >= range.first && c <= range.last { return true } }
+    false
+}
+
+priv fn Looking.is_in(p: Looking, set: u64, c: u32) -> bool {
+    in_ranges(p.sets[set], c) || p.ignores_case && (in_ranges(p.sets[set], other_case(c, false)) || in_ranges(p.sets[set], other_case(c, true)))
+}
+
+priv fn is_word_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = text.byte(at)
+    is_letter(c) || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The first place from `from` on where the pattern fits, with what its parentheses found.
+priv fn find_looking<A: Application>(mut m: Machine<A>, ask: Request -> Reply, p: Looking, text: str, from: u64) -> Option<Found> fails { Fault } {
+    let tries = Tries {}
+    let start = from
+    loop {
+        tries.registers.clear()
+        for _ in 0..p.registers { tries.registers.push(NOT_SET) }
+        tries.ways.clear()
+        tries.count += p.registers / 8
+        if follow_steps(mut m, ask, p, mut tries, text, 0, start)? is .Some(end) {
+            let groups: Vec<Option<(u64, u64)>> = [.Some((start, end))]
+            for i in 1..p.groups {
+                let (first, last) = (tries.registers[2 * i], tries.registers[2 * i + 1])
+                groups.push(if first != NOT_SET && last != NOT_SET && first <= last { .Some((first, last)) } else { .None })
+            }
+            return .Some(Found { groups })
+        }
+        if start >= text.len() { return .None }
+        start += std.text.scalar_len(text.byte(start))
+    }
+}
+
+/// Follows the steps from one on, until they are done. Gives where the text goes on. The other ways stay for the caller.
+priv fn follow_steps<A: Application>(mut m: Machine<A>, ask: Request -> Reply, p: Looking, mut tries: Tries, text: str, first: u64, start: u64) -> Option<u64> fails { Fault } {
+    let base = tries.ways.len()
+    let (step, at) = (first, start)
+    loop {
+        tries.count += 1
+        if tries.count >= 1_024 {
+            charge_steps(mut m, ask, tries.count / MATCHER_STEPS)?
+            tries.count = 0
+        }
+        let own = p.steps[step]
+        let is_fine = true
+        match own.code {
+            .Letter | .Any | .Set => {
+                is_fine = at < text.len()
+                if is_fine {
+                    let found = std.text.decode_char(text, at)
+                    let c: u32 = found.c
+                    is_fine = match own.code {
+                        .Letter => c.to_i64() == own.a || p.ignores_case && small_letter(c).to_i64() == own.a
+                        .Any => c != 10
+                        _ => p.is_in(own.a.to_u64(), c) != (own.b == 1)
+                    }
+                    at += found.len
+                }
+                step += 1
+            }
+            .Start => {
+                is_fine = at == 0 || p.has_lines && text.byte(at - 1) == '\n'
+                step += 1
+            }
+            .End => {
+                is_fine = at == text.len() || p.has_lines && text.byte(at) == '\n'
+                step += 1
+            }
+            .Edge => {
+                is_fine = ((at > 0 && is_word_at(text, at - 1)) != is_word_at(text, at)) != (own.b == 1)
+                step += 1
+            }
+            .Keep => {
+                let register = own.a.to_u64()
+                tries.later(OtherWay { register, step: 0, at: tries.registers[register] })?
+                tries.registers[register] = at
+                step += 1
+            }
+            .Either => {
+                tries.later(OtherWay { register: NOT_SET, step: moved_step(step, own.b), at })?
+                step = moved_step(step, own.a)
+            }
+            .Go => step = moved_step(step, own.a)
+            .Moved => {
+                is_fine = tries.registers[own.a.to_u64()] != at
+                step += 1
+            }
+            .Same => {
+                let (from, to) = (tries.registers[2 * own.a.to_u64()], tries.registers[2 * own.a.to_u64() + 1])
+                // Parentheses that found nothing yet fit everywhere.
+                if from != NOT_SET && to != NOT_SET && from <= to {
+                    let i = from
+                    while is_fine && i < to {
+                        if at >= text.len() { is_fine = false } else {
+                            let (a, b) = (std.text.decode_char(text, i), std.text.decode_char(text, at))
+                            is_fine = a.c == b.c || p.ignores_case && small_letter(a.c) == small_letter(b.c)
+                            i += a.len
+                            at += b.len
+                            tries.count += 1
+                        }
+                    }
+                }
+                step += 1
+            }
+            .Look => {
+                let ways = tries.ways.len()
+                let found = follow_steps(mut m, ask, p, mut tries, text, step + 1, at)?
+                if own.b == 1 {
+                    is_fine = found.is_none()
+                    tries.undo(ways)
+                } else {
+                    is_fine = found.is_some()
+                    tries.forget_ways(ways)
+                }
+                step = moved_step(step, own.a)
+            }
+            .Done => { return .Some(at) }
+        }
+        if is_fine { continue }
+        // Back to the last way that was not tried.
+        let next: Option<OtherWay> = .None
+        while next.is_none() && tries.ways.len() > base {
+            let way = tries.ways.pop() catch { NotFound { .. } => { break } }
+            if way.register == NOT_SET { next = .Some(way) } else { tries.registers[way.register] = way.at }
+        }
+        let .Some(way) = next else { return .None }
+        step = way.step
+        at = way.at
+    }
+}
+
+priv fn moved_step(step: u64, distance: i64) -> u64 { (step.to_i64() + distance).to_u64() }
+
+priv fn Tries.later(mut t: Tries, way: OtherWay) fails { Fault } {
+    if t.ways.len() >= MAX_WAYS { fail problem("The pattern of the RegExp has too many ways to fit this text.") }
+    t.ways.push(way)
+}
+
+/// Gives the registers back what they had when there were so many ways.
+priv fn Tries.undo(mut t: Tries, ways: u64) {
+    while t.ways.len() > ways {
+        let way = t.ways.pop() catch { NotFound { .. } => { return } }
+        if way.register != NOT_SET { t.registers[way.register] = way.at }
+    }
+}
+
+/// Leaves out the ways after the first ones, but not what the registers had before.
+priv fn Tries.forget_ways(mut t: Tries, ways: u64) {
+    let to = ways
+    for i in ways..t.ways.len() {
+        if t.ways[i].register == NOT_SET { continue }
+        t.ways[to] = t.ways[i]
+        to += 1
+    }
+    while t.ways.len() > to { let _ = t.ways.pop() catch { NotFound { .. } => { return } } }
+}

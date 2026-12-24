@@ -3,7 +3,7 @@ namespace sheet_macros
 
 /// What Excel starts with for a setting.
 @derive(Copy)
-enum FirstValue { Yes, No, Number(i32), Text }
+enum FirstValue { Yes, No, Number(i32), Text, GrandTotal }
 
 /// A setting that recorded macros write and that changes nothing here. With `is_kept` it would change what the pivot table shows, and
 /// the file keeps it as it is.
@@ -50,7 +50,7 @@ const TABLE_SETTINGS: [TableSetting; 45] = [
     TableSetting { name: "displayfieldcaptions", first: .Yes, is_kept: true }
     TableSetting { name: "displaynullstring", first: .Yes, is_kept: true }
     TableSetting { name: "errorstring", first: .Text, is_kept: true }
-    TableSetting { name: "grandtotalname", first: .Text, is_kept: true }
+    TableSetting { name: "grandtotalname", first: .GrandTotal, is_kept: true }
     TableSetting { name: "nullstring", first: .Text, is_kept: true }
     TableSetting { name: "showtablestylecolumnheaders", first: .Yes, is_kept: true }
     TableSetting { name: "showtablestylerowheaders", first: .Yes, is_kept: true }
@@ -69,6 +69,7 @@ fn table_setting_value(mut m: vba.Machine<Excel>, part: u32, at: u64) -> vba.Val
         .No => .Bool(false)
         .Number(v) => .Long(v)
         .Text => new_text(mut m, "")
+        .GrandTotal => new_text(mut m, "Grand Total")
     }
 }
 
@@ -174,6 +175,7 @@ fn pivot_table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
             let op = named_pivot(mut m, ask, "change_pivot", part)?
             op.text("new_name", text_of(mut m, ask, value)?)
             apply_pivot(mut m, ask, move op.done())?
+            m.app.tell(.Pivot(part))
         }
         "rowgrand" => set_pivot_truth(mut m, ask, part, "total_column", value)?
         "columngrand" => set_pivot_truth(mut m, ask, part, "total_row", value)?
@@ -290,6 +292,12 @@ fn pivot_data(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u3
     let lines = m.app.pivot(spot).row_lines.len() + m.app.pivot(spot).column_lines.len()
     vba.charge_steps(mut m, ask, (weight_of(m.app.pivot(spot)) + lines) / 8 * (items.len() + 1))?
     let found = sheet_formulas.value_cell(m.app.pivot(spot), m.app.pivot_cache(spot), wanted, items)
+    if found.is_none() && m.app.pivot(spot).data.any({ d => d.name.trim().len() != d.name.len() }) {
+        // Names often end with a space, so that they are not the name of the field.
+        let plain: sheet_model.Pivot = m.app.pivot(spot).to_owned()
+        for field in mut plain.data { field.name = field.name.trim() }
+        found = sheet_formulas.value_cell(plain, m.app.pivot_cache(spot), wanted, items)
+    }
     let place = found ?? fail vba.Fault.application("The pivot table does not show such a value.")
     cells_value(mut m, m.app.book.ids[spot.sheet], sheet_model.Area.cell(place.row, place.col))?
 }
@@ -346,6 +354,7 @@ fn group_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
     fields.push(name, wish.finish())
     op.put("fields", fields.finish())
     apply_pivot(mut m, ask, move op.done())?
+    m.app.tell(.Pivot(part))
     true
 }
 

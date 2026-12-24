@@ -41,6 +41,28 @@ struct Events {
     sheet: u32 = 0
     selection: Option<Range> = .None
     sheets: Vec<u32> = []
+    /// What the last member did besides.
+    news: Vec<News> = []
+}
+
+/// Something that a member did and that shows neither in cells nor in the list of sheets.
+@derive(Copy, Eq)
+enum News {
+    /// A sheet that came with its cells from another one, which is not new to Excel.
+    Copied(u32)
+    /// The sheet that was shown is gone, and its procedures were told already.
+    Left(u32)
+    /// Pivot tables, by their part in [[Excel.words]], and new charts, by their number.
+    Pivot(u32)
+    Chart(u32)
+    /// A sheet that the macro calculated itself.
+    Calculated(u32)
+}
+
+fn Excel.tell(mut e: Excel, news: News) {
+    let .Some(own) = std.mem.replace(mut e.events, .None) else { return }
+    if !own.news.contains(news) { own.news.push(news) }
+    e.events = .Some(own)
 }
 
 /// The names of the events that code listens to, in lower case and without the object before them.
@@ -120,8 +142,10 @@ fn Excel.see(mut e: Excel) {
     own.sheet = e.active
     own.selection = chosen
     own.sheets = e.book.ids.clone()
+    own.news.clear()
     e.events = .Some(own)
     e.book.touched.clear()
+    e.book.calculated.clear()
 }
 
 fn Excel.hears(e: Excel, event: str) -> bool { if e.events is .Some(own) { is_heard(own.names, event) } else { false } }
@@ -136,7 +160,7 @@ fn Excel.has_events(e: Excel) -> bool {
 /// Whether something happened that events are about.
 fn Excel.has_news(e: Excel) -> bool {
     let .Some(own) = e.events else { return false }
-    if !e.book.touched.is_empty() || own.sheet != e.active || own.sheets.len() != e.book.ids.len() { return true }
+    if !e.book.touched.is_empty() || !own.news.is_empty() || own.sheet != e.active || own.sheets.len() != e.book.ids.len() { return true }
     let now = e.selections.get_cloned(e.active)
     if own.selection is .Some(a) { if now is .Some(b) { a != b } else { true } } else { now.is_some() }
 }
@@ -169,7 +193,13 @@ fn tell_events(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails {
     let old_sheet: u32 = 0
     let old_sheets: Vec<u32> = []
     let old_areas: Option<Vec<sheet_model.Area>> = .None
+    let news: Vec<News> = []
+    // The sheets with formulas that got another value, and those that the macro calculated itself.
+    if !m.app.book.touched.is_empty() && m.app.hears("calculate") { m.app.book.calculate() }
+    let calculated: Vec<u32> = []
+    for id in m.app.book.ids { if m.app.book.calculated.contains(id) { calculated.push(id) } }
     if m.app.events is .Some(own) {
+        news = own.news.clone()
         old_sheet = own.sheet
         old_sheets = own.sheets.clone()
         if own.selection is .Some(range) { old_areas = .Some(m.app.book.ranges.areas(range)) }
@@ -179,15 +209,23 @@ fn tell_events(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails {
     let by_sheet: Vec<Touched> = []
     for place in touched { add_touched(mut by_sheet, place.sheet, place.area) }
     for own in by_sheet { cells_changed(mut m, ask, own)? }
-    if !by_sheet.is_empty() { calculated(mut m, ask)? }
+    for own in news { if own is .Calculated(id) { if !calculated.contains(id) { calculated.push(id) } } }
+    sheets_calculated(mut m, ask, calculated, by_sheet)?
+    for own in news {
+        match own {
+            .Pivot(part) => pivot_updated(mut m, ask, part)?
+            .Chart(id) => chart_added(mut m, ask, id)?
+            _ => {}
+        }
+    }
     for id in m.app.book.ids.clone() {
-        if old_sheets.contains(id) { continue }
+        if old_sheets.contains(id) || news.contains(.Copied(id)) { continue }
         let sheet = sheet_value(mut m, id)
         let _ = raise_workbook(mut m, ask, "newsheet", [sheet])?
     }
     let active = m.app.active
     if active != old_sheet {
-        sheet_shown(mut m, ask, old_sheet, active)?
+        sheet_shown(mut m, ask, if news.contains(.Left(old_sheet)) { NO_SHEET } else { old_sheet }, active)?
         return
     }
     let .Some(range) = m.app.selections.get_cloned(active) else { return }
@@ -201,13 +239,36 @@ fn cells_changed(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, own: 
     let _ = raise_sheet(mut m, ask, own.sheet, "change", [target])?
 }
 
-/// Formulas follow each change, so every sheet that has some was calculated.
-fn calculated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+/// Formulas follow each change. The sheets are those where one has another value now, and those with formulas that changed themselves:
+/// a formula there can have been calculated and still say the same.
+fn sheets_calculated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheets: [u32], touched: [Touched]) fails { vba.Fault } {
     if !m.app.hears("calculate") { return }
-    m.app.book.calculate()
     let ids: Vec<u32> = []
-    for i in 0..m.app.book.ids.len() { if has_formulas(m.app.book.editor.book.sheets[i]) { ids.push(m.app.book.ids[i]) } }
-    for id in ids { let _ = raise_sheet(mut m, ask, id, "calculate", [])? }
+    for i in 0..m.app.book.ids.len() {
+        let id = m.app.book.ids[i]
+        let is_touched = false
+        for own in touched { is_touched = is_touched || own.sheet == id }
+        if is_in_list(sheets, id) || (is_touched && has_formulas(m.app.book.editor.book.sheets[i])) { ids.push(id) }
+    }
+    for id in ids { if m.app.book.has_sheet(id) { let _ = raise_sheet(mut m, ask, id, "calculate", [])? } }
+}
+
+/// Tells that a pivot table was made, changed, or refreshed.
+fn pivot_updated(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32) fails { vba.Fault } {
+    if !m.app.hears("pivottableupdate") { return }
+    let name = m.app.word_at(part.to_u64())
+    for i in 0..m.app.book.ids.len() {
+        if !m.app.book.editor.book.sheets[i].pivots.any({ p => p.part == name }) { continue }
+        let target = table_value(mut m, part)
+        let _ = raise_sheet(mut m, ask, m.app.book.ids[i], "pivottableupdate", [target])?
+        return
+    }
+}
+
+fn chart_added(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32) fails { vba.Fault } {
+    if !m.app.hears("newchart") { return }
+    let chart = new_object(mut m, vba.Thing { kind: CHART, id })
+    let _ = raise_workbook(mut m, ask, "newchart", [chart])?
 }
 
 fn has_formulas(sheet: sheet_model.Sheet) -> bool {
@@ -370,12 +431,55 @@ fn edited(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ops: [std.js
         let sheet = sheet_value(mut m, id)
         let _ = raise_workbook(mut m, ask, "newsheet", [sheet])?
     }
-    if !by_sheet.is_empty() { calculated(mut m, ask)? }
+    // The formulas have their new values already, so nobody knows any more which ones changed.
+    if !by_sheet.is_empty() { sheets_calculated(mut m, ask, m.app.book.ids.clone().filter { id => is_calculated(m.app, id) }, by_sheet)? }
+    for op in ops {
+        let name = field_text(op, "op") ?? ""
+        if name == "create_pivot" || name == "change_pivot" || name == "refresh_pivot" {
+            for part in edited_pivots(mut m, op)? { pivot_updated(mut m, ask, part)? }
+        }
+        if name == "add_chart" {
+            let sheet = m.app.active
+            if field_text(op, "sheet") is .Some(own) { sheet = m.app.book.id_named(own) ?? sheet }
+            if last_chart(mut m, ask, sheet)? is .Some(id) { chart_added(mut m, ask, id)? }
+        }
+    }
 }
 
-/// Tells that a sheet is about to be deleted, which nothing can prevent.
+fn is_in_list(list: [u32], id: u32) -> bool {
+    for own in list { if own == id { return true } }
+    false
+}
+
+fn is_calculated(e: Excel, id: u32) -> bool {
+    for i in 0..e.book.ids.len() { if e.book.ids[i] == id { return has_formulas(e.book.editor.book.sheets[i]) } }
+    false
+}
+
+/// The pivot tables that an operation is about, by their parts in [[Excel.words]]. Without a name it is about all of them.
+fn edited_pivots(mut m: vba.Machine<Excel>, op: std.json.Value) -> Vec<u32> fails { vba.Fault } {
+    let parts: Vec<str> = []
+    let name = field_text(op, "name")
+    let at = place_in(op, "at")
+    for sheet in m.app.book.editor.book.sheets {
+        for own in sheet.pivots {
+            if name is .Some(wanted) { if !sheet_formulas.same_name(own.name, wanted) { continue } } else if at is .Some(place) {
+                if !own.frame().touches(place.area) || place.sheet is .Some(other) && !is_same_text(other, sheet.name) { continue }
+            }
+            parts.push(own.part.clone())
+        }
+    }
+    let out: Vec<u32> = []
+    for part in parts { out.push(m.app.word(part)?.to_u32()) }
+    out
+}
+
+/// Tells that a sheet is about to be deleted, which nothing can prevent. When it is the one that is shown, it is left before it goes.
 fn before_delete(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) fails { vba.Fault } {
     let _ = raise_sheet(mut m, ask, sheet, "beforedelete", [])?
+    if m.app.active != sheet { return }
+    let _ = raise_sheet(mut m, ask, sheet, "deactivate", [])?
+    m.app.tell(.Left(sheet))
 }
 
 /// Runs a procedure that has its name from old versions of Excel.

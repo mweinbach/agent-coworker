@@ -71,12 +71,14 @@ fn range_of_places(mut m: vba.Machine<Excel>, places: [sheet_formulas.Place]) ->
 fn worksheet_function(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, values: [vba.Value], raises: bool) -> vba.Value fails { vba.Fault } {
     // Names with a dot are written with an underscore, as in Percentile_Inc.
     let function = std.text.upper(name).replace("_", ".")
+    // Only macros call it so.
+    if function == "USDOLLAR" { function = "DOLLAR" }
     if !sheet_formulas.is_supported(function) { fail vba.Fault.with(438, "The function $function is not available to macros here.") }
     let arguments: Vec<sheet_formulas.Argument> = []
     for value in values { arguments.push(function_argument(mut m, ask, value)?) }
     m.app.book.calculate()
     let key = active_key(m)?
-    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.next_moment())
     let answer = calculator.call(m.app.book.editor.book, key, function, move arguments)
     vba.check(mut m, ask)?
     let result = answer_value(mut m, answer)?
@@ -94,7 +96,7 @@ fn evaluate_text(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given
     sheet_formulas.check(text) catch { sheet_formulas.Error { message } => fail vba.Fault.application(message) }
     m.app.book.calculate()
     let key = active_key(m)?
-    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.next_moment())
     let answer = calculator.answer(m.app.book.editor.book, key, text)
     vba.check(mut m, ask)?
     answer_value(mut m, answer)?
@@ -112,7 +114,7 @@ fn sheet_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: 
     vba.charge_steps(mut m, ask, count_tables(m.app.book) / TABLES_OF_STEP)?
     if table_named(m, text) is .Some(place) { return range_of_places(mut m, [place])? }
     let key = sheet_formulas.Key.new(m.app.book.index(sheet)?.to_u32(), 0, 0)
-    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.next_moment())
     let answer = calculator.answer(m.app.book.editor.book, key, formula)
     if answer is .Some(found) { if found is .Cells(places) { return range_of_places(mut m, places)? } }
     fail not_a_range(text)

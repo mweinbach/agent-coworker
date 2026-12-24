@@ -65,7 +65,8 @@ priv fn number_text(v: f64, count: u64) -> str {
     while used > 1 && d.digits[used - 1] == 0 { used -= 1 }
     let out = if v < 0.0 { "-" } else { "" }
     let exponent = d.exponent
-    if exponent < -4 || exponent >= count.to_i32() {
+    // Zeros after the point take the place of digits. When not all fit any more, there is an exponent.
+    if exponent < -4 || exponent >= count.to_i32() || (exponent < 0 && used.to_i32() - exponent - 1 > count.to_i32()) {
         push_digits(mut out, d.digits, 0, 1)
         if used > 1 { out.push("."); push_digits(mut out, d.digits, 1, used) }
         out.push(if exponent < 0 { "E-" } else { "E+" })
@@ -122,9 +123,10 @@ priv fn parse_number(raw: str) -> Option<f64> {
     if text.starts_with("&H") || text.starts_with("&h") {
         let digits = text[2..text.len()]
         let .Some(value) = parse_radix(digits, 16) else { return .None }
-        return .Some(if digits.len() <= 4 {
+        // With `&` after it, it is a Long also when it is short.
+        return .Some(if digits.len() <= 4 && !digits.ends_with("&") {
             low_i16(value).to_f64()
-        } else if digits.len() <= 8 {
+        } else if digits.len() <= 8 || (digits.len() == 9 && digits.ends_with("&")) {
             low_i32(value).to_f64()
         } else {
             value.to_f64()

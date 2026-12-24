@@ -4,8 +4,14 @@ namespace vba
 priv fn size_of_number(mut h: Heap, v: Value) -> Value fails { Fault } {
     match v {
         .Null | .Byte(_) => v
-        .Integer(x) => if x == -32_768 { .Long(32_768) } else { .Integer(if x < 0 { -x } else { x }) }
-        .Long(x) => { let wide = x.to_i64(); whole_value(if wide < 0 { -wide } else { wide }) }
+        .Integer(x) => {
+            if x == -32_768 { fail overflow() }
+            .Integer(if x < 0 { -x } else { x })
+        }
+        .Long(x) => {
+            if x == std.i32.MIN { fail overflow() }
+            .Long(if x < 0 { -x } else { x })
+        }
         .Single(x) => .Single(if x < 0.0 { -x } else { x })
         .Currency(x) => .Currency(if x == std.i64.MIN { std.i64.MAX } else if x < 0 { -x } else { x })
         .LongLong(x) => if x == std.i64.MIN { .Double(9_223_372_036_854_775_808.0) } else { .LongLong(if x < 0 { -x } else { x }) }
@@ -120,7 +126,7 @@ priv fn cut_name(mut h: Heap, name: str, is_short: Value) -> Value fails { Fault
 }
 
 priv fn add_to_date(h: Heap, unit: Value, number: Value, date: Value) -> Value fails { Fault } {
-    let count = to_double(h, number)?.trunc()
+    let count = std.f64.round_ties_even(to_double(h, number)?)
     let serial = to_date(h, date, h.this_year)?
     let interval = std.text.lower(to_str(h, unit)?)
     match interval {

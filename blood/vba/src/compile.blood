@@ -184,7 +184,7 @@ priv fn local_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut
     value = coerce(mut m.heap, value, kind)?
     let operand = constant_operand(mut m, value)
     s.operands.push(operand)
-    m.heap.kind_of(.Constant, "", 0, if kind != VARIANT { kind } else if value is .Text(_) { STRING } else if value.is_number() { DOUBLE } else { VARIANT })
+    m.heap.kind_of(.Constant, "", 0, if kind != VARIANT { kind } else if value is .Text(_) { STRING } else { kind_of_number(value) })
 }
 
 /// What a local variable holds at first. An array that is too big to keep a copy of fails.
@@ -318,14 +318,26 @@ priv fn kind_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s:
             let found = bind(mut m, mut s, Name { at: node.a }) catch { Fault { .. } => { return VARIANT } }
             if found is .Procedure { module, at: place } { return result_kind(mut m, ask, module.to_u64(), place) }
             let variable = variable_of(mut m, ask, s, found) catch { Fault { .. } => { return VARIANT } }
-            if variable is .Some(v) { v.kind } else { VARIANT }
+            if variable is .Some(v) { return v.kind }
+            match found {
+                .Constant { module, at: place } => kind_of_number(constant_of(mut m, ask, module.to_u64(), place) catch { Fault { .. } => { return VARIANT } })
+                .Known(_) => LONG
+                // Those that macros must not use come after the others.
+                .Function(f) => if f.to_u64() < FUNCTIONS.len() { kind_of_function(FUNCTIONS[f.to_u64()].run) } else { VARIANT }
+                _ => VARIANT
+            }
         }
+        .Binary => {
+            let a = typed(m.heap, kind_of(mut m, ask, mut s, node.a, budget - 1))
+            kind_of_result(node.operator, a, typed(m.heap, kind_of(mut m, ask, mut s, node.b, budget - 1)))
+        }
+        .Negate => kind_of_result(.Subtract, INTEGER, typed(m.heap, kind_of(mut m, ask, mut s, node.a, budget - 1)))
         .Call => {
             let callee = m.trees.node(node.a)
             let kind = kind_of(mut m, ask, mut s, node.a, budget - 1)
             if callee.kind == .Name {
                 let found = bind(mut m, mut s, Name { at: callee.a }) catch { Fault { .. } => { return VARIANT } }
-                if found is .Procedure { .. } { return kind }
+                if found is .Procedure { .. } | .Function(_) { return kind }
             }
             if node.c == 0 { kind } else { element_of(m.heap, kind) }
         }
@@ -348,6 +360,62 @@ priv fn kind_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s:
         }
         _ => VARIANT
     }
+}
+
+/// The kind of the values that a constant has, or the kind itself.
+priv fn typed(h: Heap, kind: Kind) -> Kind { if h.form(kind) == .Constant { h.kinds[kind.at.to_u64()].element } else { kind } }
+
+/// The kind of what an operator gives for sides of these kinds.
+priv fn kind_of_result(op: Operator, a: Kind, b: Kind) -> Kind {
+    if op == .Join { return if a == STRING && b == STRING { STRING } else { VARIANT } }
+    if !is_small_kind(a) || !is_small_kind(b) { return VARIANT }
+    if op.compares() { return BOOLEAN }
+    let x = if a == BOOLEAN { INTEGER } else { a }
+    let y = if b == BOOLEAN { INTEGER } else { b }
+    match op {
+        .Is | .Like => BOOLEAN
+        .Power => DOUBLE
+        .Divide => if (x == SINGLE && (y == SINGLE || y == INTEGER || y == BYTE)) || (y == SINGLE && (x == INTEGER || x == BYTE)) { SINGLE } else { DOUBLE }
+        .WholeDivide | .Modulo | .And | .Or | .Xor | .Equivalent | .Implies => {
+            if a == BOOLEAN && b == BOOLEAN && op != .WholeDivide && op != .Modulo { return BOOLEAN }
+            if x == LONG_LONG || y == LONG_LONG { return LONG_LONG }
+            if x == BYTE && y == BYTE { return BYTE }
+            if (x == BYTE || x == INTEGER) && (y == BYTE || y == INTEGER) { INTEGER } else { LONG }
+        }
+        _ => {
+            if x == DATE || y == DATE { return if op == .Subtract && x == y { DOUBLE } else if op == .Multiply { DOUBLE } else { DATE } }
+            if x == CURRENCY || y == CURRENCY {
+                let other = if x == CURRENCY { y } else { x }
+                return if op == .Multiply && (other == SINGLE || other == DOUBLE) { DOUBLE } else { CURRENCY }
+            }
+            if x == DOUBLE || y == DOUBLE { return DOUBLE }
+            if x == SINGLE || y == SINGLE { return if x == LONG || y == LONG || x == LONG_LONG || y == LONG_LONG { DOUBLE } else { SINGLE } }
+            if x == LONG_LONG || y == LONG_LONG { return LONG_LONG }
+            if x == LONG || y == LONG { return LONG }
+            if x == INTEGER || y == INTEGER { INTEGER } else { BYTE }
+        }
+    }
+}
+
+/// The kind of what a function of the language always gives. Many give a Variant, among them those for parts of a date.
+priv fn kind_of_function(f: Builtin) -> Kind {
+    match f {
+        .CByte => BYTE
+        .CInt | .Asc | .AscW => INTEGER
+        .CLng | .Len | .UBound | .LBound => LONG
+        .CLngLng => LONG_LONG
+        .CSng => SINGLE
+        .CDbl => DOUBLE
+        .CCur => CURRENCY
+        .CDate => DATE
+        .CBool => BOOLEAN
+        _ => VARIANT
+    }
+}
+
+/// Whether both sides of an operator have declared number types.
+priv fn declared_sides(op: Operator, a: Kind, b: Kind) -> Mixed {
+    if op.compares() || op == .Join || !is_small_kind(a) || !is_small_kind(b) { .ByKind } else { .Declared }
 }
 
 priv fn kind_of_number(v: Value) -> Kind {
@@ -499,8 +567,9 @@ priv fn inner_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mu
         .Group => { value(mut m, ask, mut s, node.a)? }
         .Not | .Negate => {
             let b = operand(mut m, ask, mut s, node.a)?
-            if !is_small_kind(kind_of(mut m, ask, mut s, node.a, 50)) { s.leaves = true }
-            emit(mut m, Op { code: if node.kind == .Not { .Not } else { .Negate }, b })
+            let kind = typed(m.heap, kind_of(mut m, ask, mut s, node.a, 50))
+            if !is_small_kind(kind) { s.leaves = true }
+            emit(mut m, Op { code: if node.kind == .Not { .Not } else { .Negate }, x: packed(.Subtract, declared_sides(.Subtract, INTEGER, kind), false), b })
         }
         .Binary => { binary(mut m, ask, mut s, at, .None)? }
         .New => { new_object(mut m, mut s, Name { at: node.a }) }
@@ -543,7 +612,7 @@ priv fn binary<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: 
         first = m.trees.node(first).a
     }
     let left: u32 = 0
-    let left_kind = kind_of(mut m, ask, mut s, first, 50)
+    let left_kind = typed(m.heap, kind_of(mut m, ask, mut s, first, 50))
     let last = m.trees.node(chain[chain.len() - 1])
     if is_direct(mut m, mut s, last.b) {
         left = operand(mut m, ask, mut s, first)?
@@ -556,12 +625,12 @@ priv fn binary<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: 
         i -= 1
         let node = m.trees.node(chain[i])
         let right = operand(mut m, ask, mut s, node.b)?
-        let right_kind = kind_of(mut m, ask, mut s, node.b, 50)
+        let right_kind = typed(m.heap, kind_of(mut m, ask, mut s, node.b, 50))
         if node.operator == .Is {
             emit(mut m, Op { code: .Is, b: left, c: right })
             left_kind = BOOLEAN
         } else {
-            let mixed: Mixed = if node.operator.compares() { mixed_of(mut m, ask, mut s, node.a, node.b) } else { .ByKind }
+            let mixed: Mixed = if node.operator.compares() { mixed_of(mut m, ask, mut s, node.a, node.b) } else { declared_sides(node.operator, left_kind, right_kind) }
             let x = packed(node.operator, mixed, m.modules[s.module].ignores_case)
             let is_small = is_small_kind(left_kind) && is_small_kind(right_kind) && node.operator != .Join
             if !is_small { s.leaves = true }
@@ -572,8 +641,7 @@ priv fn binary<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: 
                 }
             }
             emit(mut m, Op { code: .Binary, x, b: left, c: right })
-            // Only that it is small matters from here on.
-            left_kind = if is_small { DOUBLE } else { VARIANT }
+            left_kind = kind_of_result(node.operator, left_kind, right_kind)
         }
         left = STACK
         // The next right side must not come between this value and its operator.

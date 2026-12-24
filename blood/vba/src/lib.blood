@@ -28,10 +28,18 @@
 /// - `UCase` and `LCase` change letters one for one, so `ß` stays.
 /// - `\B` in a RegExp knows the same letters as `\b`. Half of a surrogate pair in a pattern finds nothing.
 /// - A RegExp whose pattern is larger than 50,000, or whose text times pattern is larger than 2^30, gives the error 5017.
+/// - A RegExp can look ahead, `(?=...)` and `(?!...)`, and use what it found before, `\1`. Rust refuses both. Such a pattern can take very
+///   long, so its steps count like those of the macro.
 /// - `Like`, and functions that read long texts, count steps for it. What a function gives back counts as memory at once.
 /// - `InStrRev` takes as long as `InStr`, also in texts that repeat.
 /// - `Capacity` of an ArrayList is what .NET would say. It isn't kept.
 /// - Events can start each other at most 90 deep. There can be at most 10,000 modules.
+/// - A calculation whose sides all have declared types overflows when the wider type cannot hold the result: `200 * 200` is error 6. Only
+///   with a Variant there is a wider result, and after Long it is a Double. In Rust it always gets wider, and becomes a LongLong.
+/// - `\`, Mod, And, Or, and the like take numbers up to a Long, unless one side is a LongLong. Two Bytes give a Byte.
+/// - Numbers below one are written with an exponent when their zeros and digits are more than 15: `4.16666666666667E-02`.
+/// - `&HFFFF&` in a text is 65535, `DateAdd` rounds a number that is not whole, and `Abs` of the smallest Integer or Long overflows.
+/// - `Err.Description` and `Error` give the usual texts without a period at the end, and know all numbers of the documentation.
 /// - The functions for loans and savings belong to the application, because formulas have them too.
 ///
 /// As in Rust, code outside of a class can use a private property of it. VBA refuses that.

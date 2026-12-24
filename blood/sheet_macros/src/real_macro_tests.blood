@@ -1,0 +1,92 @@
+/// Macros as people have them, from `real_macros.txt`, which says what Excel prints and leaves in the cells.
+namespace sheet_macros
+
+/// Answers as usual, with messages among the lines.
+fn heard_answer(r: vba.Request, mut heard: Heard) -> vba.Reply {
+    if r is .Message(message) { heard.lines.push("MSG[${message.title}] ${message.text}") }
+    usual_answer(r, mut heard)
+}
+
+/// Runs one macro of the file, and gives what it leaves behind, as the file has it.
+fn left_by(parts: [(str, str)]) -> str fails { sheet_files.Error, sheet_edit.Error, std.json.Bad } {
+    let own: Vec<(str, vba_projects.ModuleKind, str)> = []
+    let bytes = sheet_files.blank_xlsx(["Sheet1", "Sheet2", "Sheet3"])?
+    let has_events = false
+    for name in ["ThisWorkbook", "Sheet1", "Sheet2", "Sheet3"] {
+        let text = ""
+        for part in parts { if part.0 == name { text = part.1.clone() } }
+        own.push((name.clone(), .Document, text))
+    }
+    for (name, text) in parts {
+        if name == "ops" { bytes = with_ops(move bytes, std.json.Value.parse(text)?)? } else if name == "events" { has_events = true } else if name.starts_with("class ") {
+            own.push((name["class ".len()..].clone(), .Class, text.clone()))
+        } else if !name.starts_with("Sheet") && name != "ThisWorkbook" { own.push((name.clone(), .Standard, text.clone())) }
+    }
+    let program = code_of(own)
+    let heard = Heard {}
+    let done: Result<Outcome, vba.Fault> = if has_events {
+        try {
+            let m = program.start(bytes.clone(), "Test.xlsm", { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) }, RUN_LIMITS, 7)?
+            m.app.turn_on_events(heard_events(sources_of(program.project)))
+            vba.begin(mut m, { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) })?
+            let work = try { let _ = run_task(mut m, { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) }, program.macros, .Run("Main"))? }
+            vba.finish(mut m, { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) }, move work)?
+            outcome(mut m, { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) })?
+        }
+    } else { try program.run(bytes.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => heard_answer(r, mut heard) }, RUN_LIMITS, 7) }
+    let out = std.text.join(heard.lines, "\n")
+    match done {
+        .Err(fault) => out.push("\n!! ${fault.shown()}")
+        .Ok(end) => {
+            for note in end.notes { out.push("\nnote $note") }
+            for note in end.refused { out.push("\nrefused $note") }
+            let before = shown_cells(bytes.clone())?
+            let after = if end.ops.is_empty() { before.clone() } else { shown_cells(with_ops(move bytes, json_list(end.ops.clone()))?)? }
+            for (key, text) in after.entries_cloned() { if (before.get_cloned(key) ?? "") != text { out.push("\n$key: $text") } }
+            for key in before.keys_cloned() { if !after.contains(key) { out.push("\n$key: -") } }
+        }
+    }
+    let lines: Vec<str> = []
+    for line in out.split("\n") { lines.push(std.text.trim_end(line)) }
+    std.text.join(lines, "\n").trim()
+}
+
+/// The cells of all sheets with their formulas and texts.
+fn shown_cells(move bytes: Vec<u8>) -> std.BTreeMap<str, str> fails { sheet_edit.Error } {
+    let editor = sheet_edit.Editor.open(move bytes, 46_000.5, office_files.Progress.new())?
+    let formats = sheet_model.FormatCache.new()
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for sheet in editor.book.sheets {
+        for place in sheet.rows.iter() {
+            for cell in sheet.rows.row(place).cells {
+                let text = if sheet.rows.formula(cell) is .Some(f) { "=$f " } else { "" }
+                text.push(editor.book.shown(sheet, cell, mut formats).text)
+                if !text.is_empty() { out.insert("${sheet.name}!${sheet_model.cell_name(place.number, cell.column())}", text) }
+            }
+        }
+    }
+    out
+}
+
+test "macros of people do what they do in Excel" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.text("$RESULTS/real_macros.txt")?.split("\n=== ")
+        assert all.len() > 40
+        let wrong = ""
+        for one in all[1..] {
+            let sections = one.split("\n--- ")
+            let parts: Vec<(str, str)> = []
+            let wanted = ""
+            for i in 0..sections.len() {
+                // A macro without a name of its module is in the first one.
+                let end = sections[i].find("\n") catch { NotFound { .. } => sections[i].len() }
+                let name = if i == 0 { "Module1" } else { sections[i][..end].clone() }
+                let text = sections[i][end..].trim()
+                if name == "result" { wanted = text } else if !text.is_empty() { parts.push((name, "$text\n")) }
+            }
+            let made = left_by(parts)?
+            if made != wanted { wrong.push("${sections[0].lines()[0]}: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert wrong == ""
+    }
+}

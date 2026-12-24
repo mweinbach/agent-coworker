@@ -1,0 +1,61 @@
+/// Where Blood does what Excel does and Rust does not, in the macros that both ran.
+///
+/// Each entry is a macro of the fixtures, a part of its result, what Rust has there, and what Excel gives. Everything else is compared.
+namespace sheet_macros
+
+struct OtherThanRust { name: str, key: str, rust: str, excel: str }
+
+const OTHER_THAN_RUST: [OtherThanRust; 45] = [
+    OtherThanRust { name: "Settings", key: "lines", rust: "\"                                          True          True          False\"", excel: "\"              Grand Total                 True          True          False\"" }
+    OtherThanRust { name: "facts", key: "lines", rust: "\"[[0]!Main] 0 ", excel: "\"[Test.xlsm!Main] 0 " }
+    OtherThanRust { name: "text_and_formats", key: "lines", rust: "46000 \",\"Double\"", excel: "46000 \",\"Currency\"" }
+    OtherThanRust { name: "recorded", key: "notes", rust: "[\"Conditional formats apply in the order in which the macro added them.\"]", excel: "[]" }
+    OtherThanRust { name: "kinds", key: "lines", rust: "\" 1  438 Workbook.iconsets cannot be used here.\"", excel: "\" 1  0 \"" }
+    OtherThanRust { name: "kinds", key: "ops", rust: "{\"format\":{\"italic\":true},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"bottom\":true,\"count\":3,\"percent\":true,\"type\":\"top\"}}", excel: "{\"format\":{\"number_format\":\"0.0\"},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"formula\":\"=$$C2>5\",\"type\":\"formula\"}},{\"format\":{\"italic\":true},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"bottom\":true,\"count\":3,\"percent\":true,\"type\":\"top\"}}" }
+    OtherThanRust { name: "kinds", key: "ops", rust: "{\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"reverse\":true,\"set\":\"5Arrows\",\"type\":\"icons\"}},{\"format\":{\"number_format\":\"0.0\"},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"formula\":\"=$$C2>5\",\"type\":\"formula\"}}", excel: "{\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"reverse\":true,\"set\":\"5Arrows\",\"type\":\"icons\"}}" }
+    OtherThanRust { name: "kinds", key: "ops", rust: "{\"format\":{\"color\":\"none\",\"fill\":\"#4F81BD\",\"strike\":true,\"underline\":true},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"operator\":\"=\",\"type\":\"cell\",\"value\":2.5}}", excel: "{\"format\":{\"color\":\"none\",\"fill\":\"#95B3D7\",\"strike\":true,\"underline\":true},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"operator\":\"=\",\"type\":\"cell\",\"value\":2.5}}" }
+    OtherThanRust { name: "refusals", key: "lines", rust: "\" 5  1004 This kind of conditional format cannot be made here.\"", excel: "\" 5  0 \"" }
+    OtherThanRust { name: "refusals", key: "lines", rust: "\" 8  438 Macros can only change conditional formats that they added.\",\" 9  438 Conditional formats cannot change borders here.\"", excel: "\" 8  0 \",\" 9  0 \"" }
+    OtherThanRust { name: "refusals", key: "lines", rust: "\" 14  438 Font.bold cannot be used here.\",\" 15  438 Interior.color cannot be used here.\",\" 16  9 Subscript out of range\"", excel: "\"Null\",\" 14  0 \",\"Null\",\" 15  0 \",\" 16  438 FormatCondition.colorscalecriteria cannot be used here.\"" }
+    OtherThanRust { name: "refusals", key: "lines", rust: "\" 21  438 Macros can only change conditional formats that they added.\",\" 22  438 Macros can only change conditional formats that they added.\"", excel: "\" 21  9 Subscript out of range\",\" 22  9 Subscript out of range\"" }
+    OtherThanRust { name: "refusals", key: "lines", rust: "\" 28  438 FormatColor.nothing2 cannot be used here.\"", excel: "\" 28  438 ColorScaleCriterion.nothing2 cannot be used here.\"" }
+    OtherThanRust { name: "refusals", key: "ops", rust: "{\"format\":{},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"type\":\"blanks\"}}", excel: "{\"format\":{\"borders\":{\"bottom\":\"thin #000000\",\"left\":\"thin #000000\",\"right\":\"thin #000000\",\"top\":\"thin #000000\"}},\"op\":\"conditional_format\",\"range\":\"Data!C2:C5\",\"rule\":{\"type\":\"blanks\"}}" }
+    OtherThanRust { name: "refusals", key: "notes", rust: "[\"Conditional formats apply in the order in which the macro added them.\"]", excel: "[]" }
+    OtherThanRust { name: "font_errors", key: "lines", rust: "\"background: 438 Font.background cannot be used here.\"", excel: "\"-4105 \",\"background is fine\"" }
+    OtherThanRust { name: "borders", key: "lines", rust: "\"parent: 438 Font.parent cannot be used here.\"", excel: "\"False\",\"parent is fine\"" }
+    OtherThanRust { name: "alignment", key: "lines", rust: "\"insert indent: 438 Range.insertindent cannot be used here.\",\"right to left: 438 Range.readingorder cannot be used here.\",\"add indent: 438 Range.addindent cannot be used here.\",\"order: 438 Range.readingorder cannot be used here.\"", excel: "\"insert indent is fine\",\"right to left is fine\",\"add indent is fine\",\"-5002 \",\"order is fine\"" }
+    OtherThanRust { name: "alignment", key: "ops", rust: "{\"align\":\"fill\",\"indent\":0,\"op\":\"format\",\"range\":\"Data!G1\"}", excel: "{\"align\":\"fill\",\"indent\":2,\"op\":\"format\",\"range\":\"Data!G1\"}" }
+    OtherThanRust { name: "alignment", key: "notes", rust: "[]", excel: "[\"The direction of a text follows from its letters here.\"]" }
+    OtherThanRust { name: "allowed", key: "ops", rust: "{\"address\":\"https://example.com\",\"op\":\"link\",\"range\":\"Data!A9\"}", excel: "{\"address\":\"https://example.com\",\"op\":\"link\",\"range\":\"Data!A9\",\"text\":\"https://example.com\"}" }
+    OtherThanRust { name: "allowed", key: "cells", rust: "\"Data!A6\":\"Figs\"", excel: "\"Data!A6\":\"Figs\",\"Data!A9\":\"https://example.com\"" }
+    OtherThanRust { name: "address", key: "lines", rust: "\"'[Test.xlsm]Data'!$$B$$2:$$C$$4 '[Test.xlsm]Data'!R[1]C[1]:R[3]C[2]       RC\"", excel: "\"[Test.xlsm]Data!$$B$$2:$$C$$4   [Test.xlsm]Data!R[1]C[1]:R[3]C[2]         RC\"" }
+    OtherThanRust { name: "sizes", key: "lines", rust: "\"standard height: 438 Range.usestandardheight cannot be used here.\"", excel: "\"standard height is fine\"" }
+    OtherThanRust { name: "sizes", key: "lines", rust: "\"standard width is fine\"", excel: "\"standard width is fine\",\"True          True\"" }
+    OtherThanRust { name: "sizes", key: "ops", rust: "{\"columns\":\"Data!C:D\",\"op\":\"columns\",\"width\":\"auto\"}", excel: "{\"columns\":\"Data!C:D\",\"op\":\"columns\",\"width\":\"auto\"},{\"height\":15,\"op\":\"rows\",\"rows\":\"Data!1:1\"}" }
+    OtherThanRust { name: "other_members", key: "lines", rust: "\"              True          others: 438 Range.prefixcharacter cannot be used here.\"", excel: "\"              True                        others: 438 Range.listheaderrows cannot be used here.\"" }
+    OtherThanRust { name: "other_members", key: "lines", rust: "\"prefix: 438 Range.prefixcharacter cannot be used here.\"", excel: "\"'\",\"prefix is fine\"" }
+    OtherThanRust { name: "more_settings", key: "lines", rust: "\"this cell: 438 Application.thiscell cannot be used here.\"", excel: "\"this cell: 1004 Application.ThisCell is only there while a cell calculates a function of a macro.\"" }
+    OtherThanRust { name: "more_settings", key: "lines", rust: "\" 0            build: 438 Application.hwnd cannot be used here.\"", excel: "\" 0             0            True          True          True\",\"build is fine\"" }
+    OtherThanRust { name: "more_settings", key: "lines", rust: "\"WorksheetFunction           Window        Workbooks     Workbook      \"", excel: "\"WorksheetFunction           Window        Workbooks     Workbook      Microsoft Excel\"" }
+    OtherThanRust { name: "convert", key: "lines", rust: "\"absolute: 424 \\\"xlAbsolute\\\" is not a value.\"", excel: "\"=$$A$$1\",\"absolute is fine\"" }
+    OtherThanRust { name: "calls", key: "lines", rust: "\"abort: 438 Application.checkabort cannot be used here.\",\"undo: 438 Application.undo cannot be used here.\",\"repeat: 438 Application.repeat cannot be used here.\"", excel: "\"abort is fine\",\"undo: 1004 A macro cannot undo what was done before it.\",\"repeat: 1004 A macro cannot repeat what was done before it.\"" }
+    OtherThanRust { name: "calls", key: "lines", rust: "\"recent: 438 Application.recentfiles cannot be used here.\"", excel: "\"recent: 70 Macros cannot see which files were open (Application.RecentFiles) here.\"" }
+    OtherThanRust { name: "calls", key: "lines", rust: "\"printer: 438 Application.activeprinter cannot be used here.\"", excel: "\"printer: 70 Macros cannot print (Application.ActivePrinter) here.\"" }
+    OtherThanRust { name: "calls", key: "lines", rust: "\"options: 438 Application.macrooptions cannot be used here.\",\"on undo: 438 Application.onundo cannot be used here.\",\"on repeat: 438 Application.onrepeat cannot be used here.\"", excel: "\"options is fine\",\"on undo is fine\",\"on repeat is fine\"" }
+    OtherThanRust { name: "calls", key: "refused", rust: "\"Macros cannot speak (Application.Speech) here.\"", excel: "\"Macros cannot speak (Application.Speech) here.\",\"Macros cannot see which files were open (Application.RecentFiles) here.\"" }
+    OtherThanRust { name: "calls", key: "refused", rust: "\"Macros cannot load libraries (Application.RegisterXLL) here.\"", excel: "\"Macros cannot load libraries (Application.RegisterXLL) here.\",\"Macros cannot print (Application.ActivePrinter) here.\"" }
+    OtherThanRust { name: "workbook", key: "lines", rust: "\"break: 438 Workbook.breaklink cannot be used here.\"", excel: "\"break: 70 Macros cannot load data from outside (Workbook.UpdateLink) here.\"" }
+    OtherThanRust { name: "workbook", key: "lines", rust: "\"window: 438 Workbook.newwindow cannot be used here.\"", excel: "\"window: 70 Macros cannot open other windows (Workbook.NewWindow) here.\"" }
+    OtherThanRust { name: "workbook", key: "lines", rust: "\"others: 438 Workbook.forcefullcalculation cannot be used here.\"", excel: "\"False          1480803660   False\",\"others is fine\"" }
+    OtherThanRust { name: "workbook", key: "refused", rust: "\"Macros cannot write other files (Workbook.exportasfixedformat) here.\"", excel: "\"Macros cannot write other files (Workbook.exportasfixedformat) here.\",\"Macros cannot load data from outside (Workbook.UpdateLink) here.\"" }
+    OtherThanRust { name: "workbook", key: "refused", rust: "\"Macros cannot change macros (Workbook.VBProject) here.\"", excel: "\"Macros cannot change macros (Workbook.VBProject) here.\",\"Macros cannot open other windows (Workbook.NewWindow) here.\"" }
+    OtherThanRust { name: "theme", key: "lines", rust: "\"reset: 438 Workbook.resetcolors cannot be used here.\"", excel: "\"reset is fine\"" }
+    OtherThanRust { name: "window", key: "lines", rust: "\"color: 438 Window.gridlinecolor cannot be used here.\",\"color index: 438 Window.gridlinecolorindex cannot be used here.\"", excel: "\"color is fine\",\"color index is fine\"" }
+]
+
+/// What Rust made, with what Excel gives where that is something else.
+fn as_excel_does(name: str, key: str, text: str) -> str {
+    let out = text.clone()
+    for own in OTHER_THAN_RUST { if own.name == name && own.key == key { out = out.replace(own.rust, own.excel) } }
+    out
+}

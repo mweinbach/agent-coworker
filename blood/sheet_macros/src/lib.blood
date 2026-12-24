@@ -157,4 +157,45 @@
 ///   from 1.
 /// - After an operation about drawings, those of its sheet count steps, as they are read again. A sheet gets at most 500 charts.
 ///   In Rust it gets no chart once it has 500 shapes.
+/// - All shapes with a number are known, also the action buttons (125 to 137), and those from 139 on have the numbers of Excel. In Rust
+///   139 is a rounded rectangle, and most others fail.
+/// - `ScaleWidth` and `ScaleHeight` with `RelativeToOriginalSize` start at the size of the picture in its file, and fail for other shapes.
+///   Rust always starts at the size that a shape has.
+/// - New charts, their usual changes, and deletions wait like new shapes, so that a sheet is not read again after each of them.
+///
+/// And with events, styles, and merged cells:
+/// - `Worksheet_Change` also comes for what lists, links, and pastes write. A copied sheet gives no NewSheet, a sheet that gets deleted a
+///   Deactivate, only sheets that were calculated a Calculate, and `Save` a BeforeSave and an AfterSave. PivotTableUpdate and NewChart come too.
+/// - After the sheet on the screen was hidden, the next one that can be seen is shown, or else the one before it.
+/// - `Select False` adds a sheet to those that are selected.
+/// - `Range.Style` follows Sort and Copy.
+/// - `TextToColumns` and `DataSeries` fail with 1004 when they would write into merged cells, whose hidden cells they skipped before.
+/// - A change of a pivot table that fails late leaves the other changes that wait.
+///
+/// And with members that recorded macros use:
+/// - Conditional formats have the order that `SetFirstPriority`, `SetLastPriority`, and `Priority` give them. In Rust they stay as they were
+///   added, with a note. All rules can be read, also those of the file, which can still only be deleted. Rules get borders, time periods,
+///   and `xlNoErrorsCondition`, and `TintAndShade` changes the color that was set before it.
+/// - All documented constants of Excel (`xl...`) are known. In Rust others stop the macro with 424.
+/// - `InsertIndent`, `RowDifferences`, `ColumnDifferences`, `CreateNames`, `ListNames`, `UseStandardHeight`, and the settings of the
+///   application, the workbook, and the window that change nothing here work. In Rust they fail with 438.
+/// - `UseStandardWidth = False` changes nothing. In Rust it sets the usual width.
+/// - `Address(External:=True)` has quotes only when a name needs them.
+/// - `ConvertFormula` fixes the references as its fourth argument says.
+/// - A link into an empty cell writes where it leads into that cell.
+/// - Ranges that a macro has follow cells that a row of totals pushes down.
+/// - `Range.Value` of a cell that shows money with `$` is a Currency with four digits. `Value2` stays a Double.
+/// - `Validation.Value` says whether the cells have what their rules allow.
+/// - `Workbook.Saved` is False after a change, until the macro sets it or saves.
+/// - `OnAction` has the name of the file before the macro, and what `Buttons.Add` made stays a button under another name.
+/// - `GetPivotData` finds values whose name ends with a space, and `GrandTotalName` is "Grand Total" at first.
+/// - Fields, items, and values of a pivot table have a `DataRange` and a `LabelRange`, and fields have `VisibleItems` and `HiddenItems`.
+///   In Rust only values have a `DataRange`, which is wrong when there are several.
+/// - `ChartObjects` has the members of all its charts at once, such as `Width`.
+/// - `RAND`, `NOW`, and `WorksheetFunction.RandBetween` give other values each time that something is calculated. In Rust they repeat.
+/// - Text for cells is read as if typed today, so `"3/4"` is a day of this year. `PrefixCharacter` is `'` for text that would be read as
+///   something else.
+/// - `Iteration`, `MaxIterations`, and `MaxChange` count while the macro runs.
+/// - A range that may be edited can move without losing its password.
+/// - `SearchFormat:=True` and `ReplaceFormat:=True` are errors. In Rust all cells count as found.
 namespace sheet_macros

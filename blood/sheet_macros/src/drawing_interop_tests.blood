@@ -12,6 +12,13 @@ fn drawn_book() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.Io
     with_ops(sheet_files.blank_xlsx(names)?, setup.get("ops")?)?
 }
 
+/// What Rust takes for something else is written here as Rust takes it: the original size, which only pictures have, is the present
+/// one, 139 is a callout, and 140 is no shape.
+fn as_rust_takes_it(code: str) -> str {
+    code.replace("ScaleWidth 2, msoTrue: Said", "ScaleWidth 2, msoFalse: Said").replace("ScaleHeight 0.5, msoTrue, mso", "ScaleHeight 0.5, msoFalse, mso")
+        .replace(".AddShape(139, 1,", ".AddShape(106, 1,").replace("s.AutoShapeType = 140: Said", "s.AutoShapeType = 138: Said")
+}
+
 /// What Rust says about the ends and steps of axes that a chart finds itself, and what is right here. `sheet_layout` ends axes
 /// where Excel does, and steps come from the height of the chart.
 const DRAWN_SCALES: [(str, str, str); 10] = [
@@ -38,7 +45,7 @@ fn with_drawn_scales(wanted: std.json.Value) -> std.json.Value fails { std.json.
 fn differences_in_drawings(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
     let book = drawn_book()?
     let before = cells_in(book.clone())?
-    let program = code_of(modules_with(office_fixtures.text("$DRAWING_RESULTS/$file.bas")?))
+    let program = code_of(modules_with(as_rust_takes_it(office_fixtures.text("$DRAWING_RESULTS/$file.bas")?)))
     let all = office_fixtures.json("$DRAWING_RESULTS/$file.json")?
     let wrong = ""
     for i in 0..all.len() {

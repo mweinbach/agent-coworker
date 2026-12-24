@@ -279,7 +279,7 @@ priv fn other_step<A: Application>(mut m: Machine<A>, ask: Request -> Reply, bas
             m.stack.push(v)
         }
         .Not => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; m.stack.push(not(m.heap, p)?) }
-        .Negate => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; let n = negate(mut m.heap, p)?; m.stack.push(n) }
+        .Negate => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; let n = negate(mut m.heap, p, unpacked_mixed(op.x))?; m.stack.push(n) }
         .Is => {
             let b = load(mut m, base, op.c)?
             let a = load(mut m, base, op.b)?

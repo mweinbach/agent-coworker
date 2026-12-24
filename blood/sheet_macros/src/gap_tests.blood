@@ -1,0 +1,114 @@
+/// What macros get wrong when only a part of a statement is done, or when what they know about cells does not go along with them.
+namespace sheet_macros
+
+/// Runs a macro on the sheets "Data" and "Other" after these operations. Gives what it prints, with the error that stopped it.
+fn printed(ops: str, code: str) -> str fails { sheet_files.Error, sheet_edit.Error, std.json.Bad } {
+    let bytes = sheet_files.blank_xlsx(["Data", "Other"])?
+    if !ops.is_empty() { bytes = with_ops(bytes, std.json.Value.parse("[$ops]")?)? }
+    let heard = Heard {}
+    let program = code_of(modules_with("Sub Main()\n$code\nEnd Sub"))
+    let done = try program.run(move bytes, "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)
+    if done is .Err(fault) { heard.lines.push("${fault.number}: ${fault.text}") }
+    std.text.join(heard.lines, "|")
+}
+
+/// The numbers 3, 1, 2 from A1 on.
+const THREE: str = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[3],[1],[2]]}"
+
+test "a cell style goes along when cells are sorted or copied" {
+    let shown = "\nFor Each c In Range(\"A1:A3\")\nDebug.Print c.Value & \" \" & c.Style\nNext"
+    let good = "Range(\"A1\").Style = \"Good\"\n"
+    for (code, wanted) in [
+        ("Range(\"A1:A3\").Sort Range(\"A1\"), xlAscending", "1 Normal|2 Normal|3 Good"), ("Range(\"A1\").Copy Range(\"A2\")", "3 Good|3 Good|2 Normal")
+        ("Range(\"A3\").Copy Range(\"A1\")", "2 Normal|1 Normal|2 Normal"), ("Range(\"A1\").Cut Range(\"A3\")", " Normal|1 Normal|3 Good")
+        ("Range(\"A1\").Copy\nRange(\"A2:A3\").PasteSpecial xlPasteFormats", "3 Good|1 Good|2 Good"), ("Range(\"A1\").ClearFormats", "3 Normal|1 Normal|2 Normal")
+        ("Range(\"A1\").Font.Italic = True", "3 Good|1 Normal|2 Normal"), ("Rows(1).Insert", " Normal|3 Good|1 Normal")
+    ] { assert printed(THREE, "$good$code$shown")? == wanted }
+}
+
+test "what goes into the hidden cells of merged ones is not lost quietly" {
+    let refused = "1004: This cannot be done with merged cells. Unmerge them first."
+    let after = "\nDebug.Print Range(\"A1\").Value & Range(\"B1\").Value"
+    let texts = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"a,b,c\"]]},{\"op\":\"merge\",\"range\":\"Data!B1:C1\"},{\"op\":\"merge\",\"range\":\"Data!E3:E4\"}"
+    assert printed(texts, "Range(\"A1\").TextToColumns Comma:=True$after")? == refused
+    assert printed(texts, "On Error Resume Next\nRange(\"A1\").TextToColumns Comma:=True$after")? == "a,b,c"
+    assert printed(texts, "Range(\"A1\").TextToColumns Range(\"A5\"), Comma:=True\nDebug.Print Range(\"C5\").Value")? == "c"
+    assert printed(texts, "Range(\"E1\").Value = 1\nRange(\"E1:E5\").DataSeries")? == refused
+    assert printed(texts, "Range(\"E1\").Value = 1\nRange(\"E1:E2\").DataSeries\nDebug.Print Range(\"E2\").Value")? == " 2 "
+}
+
+/// A picture with 40 by 20 pixels, shown four times as wide as it is and as high as it is.
+const PICTURE: str = "{\"op\":\"add_picture\",\"sheet\":\"Data\",\"at\":\"B2\",\"name\":\"Logo\",\"width\":120,\"height\":15,\"data\":\"iVBORw0KGgoAAAANSUhEUgAAACgAAAAUAQAAAADXPUIWAAAADElEQVR42mNgGBgAAAB4AAE1M26kAAAAAElFTkSuQmCC\"}"
+
+test "a picture gets the size that it had at first" {
+    let start = "Set s = ActiveSheet.Shapes(\"Logo\")\ns.LockAspectRatio = msoFalse\n"
+    let show = "\nDebug.Print s.Width & \" \" & s.Height"
+    assert printed(PICTURE, "${start}s.ScaleWidth 1, msoTrue\ns.ScaleHeight 1, msoTrue$show")? == "30 15"
+    assert printed(PICTURE, "${start}s.ScaleWidth 0.5, msoTrue\ns.ScaleHeight 2, msoTrue$show")? == "15 30"
+    assert printed(PICTURE, "${start}s.ScaleWidth 0.5, msoFalse$show")? == "60 15"
+    let other = "Set s = ActiveSheet.Shapes.AddShape(1, 0, 0, 40, 40)\ns.ScaleWidth 2, msoTrue"
+    assert printed("", other)? == "-2147024891: Only a picture has an original size. Use msoFalse for RelativeToOriginalSize."
+}
+
+test "all types of shapes are made" {
+    let made = "For Each n In Array(1, 109, 110, 113, 117, 121, 125, 126, 129, 130, 136, 139, 144, 179, 183)
+Set s = ActiveSheet.Shapes.AddShape(n, 10, 10, 50, 50)\nIf s.AutoShapeType <> n Then Debug.Print n; s.AutoShapeType\nNext"
+    assert printed("", made)? == ""
+    let names = "Debug.Print msoShapeActionButtonHome & \" \" & msoShapeActionButtonMovie & \" \" & msoShapeFlowchartOfflineStorage & \" \" & msoShapeCloud"
+    assert printed("", names)? == "126 136 139 179"
+    assert printed("", "ActiveSheet.Shapes.AddShape 138, 1, 1, 1, 1")? == "1004: This type of shape cannot be made here."
+}
+
+/// Fills A1:C4 with names and two rows of numbers, and chooses a cell far from them.
+const TOWNS: str = "Set ws = ActiveSheet\nws.Range(\"A1:C1\").Value = Array(\"City\", \"Plan\", \"Actual\")\nFor i = 2 To 4\nws.Cells(i, 1).Value = \"Town\" & i
+ws.Cells(i, 2).Value = i\nws.Cells(i, 3).Value = i * 2\nNext\nRange(\"H20\").Select\n"
+
+test "new charts that wait are like those that are in the file" {
+    // The same with and without a look at the file after each statement.
+    let lines: Vec<str> = [
+        "Set co = ws.ChartObjects.Add(100, 20 * i, 300, 200)", "co.Name = \"My \" & i", "co.Left = 50 + i", "co.Chart.SetSourceData ws.Range(\"A1:C4\")"
+        "co.Chart.ChartType = xlLine", "co.Chart.HasTitle = True", "co.Chart.ChartTitle.Text = \"Title \" & i", "co.Chart.Axes(xlValue).HasTitle = True"
+        "co.Chart.Axes(xlValue).AxisTitle.Text = \"Euro\"", "If i = 2 Then co.Chart.HasLegend = False", "If i = 3 Then co.Chart.ChartType = xlPie"
+        "If i = 1 Then co.Chart.ChartType = xlColumnStacked"
+    ]
+    let show = "\nFor Each co In ws.ChartObjects\nSet c = co.Chart\nDebug.Print co.Name & \" \" & co.Left & \" \" & co.Top & \" \" & co.Width & \" \" & c.ChartType & \" \" & c.ChartTitle.Text & \" \" & c.HasLegend & \" \" & c.SeriesCollection.Count & \" \" & c.SeriesCollection(1).Formula\nNext"
+    let fast = printed("", "${TOWNS}For i = 1 To 3\n${std.text.join(lines, "\n")}\nNext$show")?
+    let slow = printed("", "${TOWNS}For i = 1 To 3\n${std.text.join(lines, "\nn = co.Chart.SeriesCollection.Count\n")}\nNext$show")?
+    assert fast == slow
+    assert fast.starts_with("My 1 51 20 300 52 Title 1 True 2 =SERIES(")
+    assert fast.contains("|My 2 52 40 300 4 Title 2 False 2 ")
+}
+
+test "charts are deleted one after the other" {
+    let add = "${TOWNS}For i = 1 To 5\nws.ChartObjects.Add 10, 10 * i, 100, 100\nNext\n"
+    let show = "Debug.Print ws.ChartObjects.Count\nFor Each co In ws.ChartObjects\nDebug.Print co.Name & \" \" & co.Top\nNext"
+    assert printed("", "${add}ws.ChartObjects(2).Delete\nws.ChartObjects(\"Chart 4\").Delete\n$show")? == " 3 |Chart 1 10|Chart 3 30|Chart 5 50"
+    // The same for charts that the file has already, also with one name for all.
+    let look = "For Each co In ws.ChartObjects\nn = co.Chart.ChartType\nNext\n"
+    assert printed("", "${add}${look}ws.ChartObjects(2).Delete\nws.ChartObjects(\"Chart 4\").Delete\n$show")? == " 3 |Chart 1 10|Chart 3 30|Chart 5 50"
+    assert printed("", "${add}${look}For Each co In ws.ChartObjects\nco.Name = \"Same\"\nNext\nws.ChartObjects(2).Delete\nws.ChartObjects(3).Delete\n$show")? == " 3 |Same 10|Same 30|Same 50"
+    assert printed("", "${add}${look}Set co = ws.ChartObjects(4)\nws.ChartObjects(1).Delete\nws.ChartObjects(1).Delete\nDebug.Print co.Name\nws.ChartObjects.Delete\nDebug.Print ws.ChartObjects.Count; ws.Shapes.Count")? == "Chart 4| 0  0 "
+}
+
+test "a pivot change that is not possible leaves the others" {
+    let made = "Set ws = ActiveSheet\nws.Range(\"A1:C1\").Value = Array(\"City\", \"Year\", \"Sum\")\nFor i = 2 To 9\nws.Cells(i, 1).Value = \"Town\" & i
+ws.Cells(i, 2).Value = 2020 + i Mod 2\nws.Cells(i, 3).Value = i\nNext
+Set pt = ActiveWorkbook.PivotCaches.Create(xlDatabase, ws.Range(\"A1:C9\")).CreatePivotTable(Sheets(\"Other\").Range(\"A3\"), \"P\")
+pt.AddDataField pt.PivotFields(\"Sum\"), \"Total\", xlSum\nSheets(\"Other\").Range(\"A6\").Value = \"in the way\"\nOn Error Resume Next\n"
+    let changed = "pt.PivotFields(\"City\").Orientation = xlRowField\npt.TableStyle2 = \"PivotStyleDark2\"\npt.PivotFields(\"Year\").Caption = \"When\"\n"
+    let show = "x = Sheets(\"Other\").Range(\"A6\").Value\nDebug.Print x & \" \" & Err.Number\nDebug.Print pt.TableStyle2 & \" \" & pt.PivotFields(\"Year\").Caption & \" \" & pt.PivotFields(\"City\").Orientation"
+    assert printed("", "$made$changed$show")? == " 1004|PivotStyleDark2 When 0"
+}
+
+test "ranges of a macro follow cells that a row of totals pushes down" {
+    let table = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"N\",\"V\"],[\"a\",1],[\"b\",2]]},{\"op\":\"add_table\",\"range\":\"Data!A1:B3\",\"name\":\"T\"}"
+    let below = "Set l = ActiveSheet.ListObjects(1)\n@\nSet r = Range(\"A5:B6\")\nSet beside = Range(\"D5\")\nSet wide = Range(\"A5:D5\")\nl.ShowTotals = True
+Debug.Print r.Address(0, 0) & \" \" & beside.Address(0, 0) & \" \" & wide.Address(0, 0) & \" \" & l.Range.Address(0, 0)"
+    for (start, wanted) in [
+        ("Range(\"A4\").Value = \"x\"", "A6:B7 D5 A5:D5 A1:B4"), ("Range(\"B4\").Interior.Color = 255", "A6:B7 D5 A5:D5 A1:B4"), ("", "A5:B6 D5 A5:D5 A1:B4")
+        ("Range(\"D4\").Value = \"x\"", "A5:B6 D5 A5:D5 A1:B4"), ("l.ShowTotals = True\nRange(\"A5\").Value = 1", "A5:B6 D5 A5:D5 A1:B4")
+        ("ActiveSheet.Hyperlinks.Add Range(\"A4\"), \"https://example.com\"", "A6:B7 D5 A5:D5 A1:B4")
+    ] { assert printed(table, below.replace("@", start))? == wanted }
+    let kept = "Range(\"A4\").Value = \"x\"\nSet r = Range(\"A4\")\nActiveSheet.ListObjects(1).ShowTotals = True\nDebug.Print r.Value & r.Address(0, 0)\nActiveSheet.ListObjects(1).ShowTotals = False\nDebug.Print r.Address(0, 0)"
+    assert printed(table, kept)? == "xA5|A5"
+}

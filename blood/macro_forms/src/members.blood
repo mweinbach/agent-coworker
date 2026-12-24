@@ -125,6 +125,14 @@ priv fn own_put(mut s: FormState, h: vba.Heap, name: str, v: vba.Value) fails { 
 
 // Controls.
 
+/// Text that a step looks at.
+const BYTES_OF_TEXT_STEP: u64 = 1_024
+
+priv fn is_among(name: str, names: [str]) -> bool {
+    for own in names { if own == name { return true } }
+    false
+}
+
 /// What a member of a control is, when the control itself doesn't know it.
 @derive(Copy)
 priv enum Asked {
@@ -140,7 +148,10 @@ priv enum Asked {
 priv fn control_get<A: vba.Application + HasForms>(
     mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, name: str, mut args: vba.Args
 ) -> vba.Value fails { vba.Fault } {
-    vba.charge_steps(mut m, ask, if name == "index" || name == "activecontrol" { form_at(m, slot).used / 8 } else { 0 })?
+    let work = if name == "index" || name == "activecontrol" { form_at(m, slot).used / 8 } else { 0 }
+    // These look through the text, however little of it they give.
+    if is_among(name, ["textlength", "seltext", "linecount", "curline", "sellength"]) { work = part_at(m, slot, at).control.value.len() / BYTES_OF_TEXT_STEP }
+    vba.charge_steps(mut m, ask, work)?
     let found = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<Asked, vba.Fault> => try part_get(f.slots[slot], mut h, at, name) }?
     match found {
         .Value(v) => v
@@ -343,6 +354,9 @@ priv fn control_put<A: vba.Application + HasForms>(
     if name == "font" || name == "picture" { return put_piece(mut m, slot, .Some(at), name, value)? }
     let own = vba.plain(mut m, ask, value)?
     let class = part_at(m, slot, at).class
+    // A new text is copied and compared with the old one, and the letters of both are counted.
+    let bytes = part_at(m, slot, at).control.value.len() + if own is .Text(id) { m.heap.str_of(id).len() } else { 0 }
+    vba.charge_steps(mut m, ask, bytes / BYTES_OF_TEXT_STEP)?
     match name {
         "" | "value" => { return put_by_code(mut m, ask, slot, at, own)? }
         "selected" if class.shows_rows() => {
@@ -531,6 +545,12 @@ priv fn put_by_code<A: vba.Application + HasForms>(
         // A button that gets True is pressed.
         if vba.to_bool(m.heap, value)? { form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))? }
         return
+    }
+    if class.has_tabs() {
+        // There is no page or tab behind the last one. -1 stands for none.
+        let count = tab_count(form_at(m, slot), at)
+        let new = vba.to_long(m.heap, value)?
+        if new < -1 || new >= 0 && new.to_u64() >= count { fail wrong("Value") }
     }
     if !change_value(mut m, ask, slot, at, value)? { return }
     write_linked(mut m, ask, slot, at)?

@@ -132,6 +132,19 @@ fn has_other_rows(name: str, key: str) -> bool {
 /// Macros that ask for the name of a shape whose sheet was deleted. Rust still gives it, while Excel fails, as Blood does.
 const LOST_NAMES: [(str, str); 3] = [("gone", "Box"), ("kept 8 (run Lost)", "Rectangle 11"), ("kept 8 (run Lost)", "Chart 10")]
 
+/// What Rust printed, with the usual texts of errors as VBA has them: `Err.Description` has no period at the end.
+fn without_periods(text: str) -> str {
+    let out = text.clone()
+    for n in [5i32, 6, 7, 9, 10, 11, 13, 20, 51, 91, 92, 94, 424, 429, 438, 445, 448, 449, 450, 451, 457, 461, 1004] {
+        let shown = vba.message(n)
+        if !out.contains(shown) { continue }
+        let usual = vba.usual_text(n)
+        // A macro that ends with an error has the whole text.
+        out = out.replace(shown, usual).replace("$usual (error", "$shown (error")
+    }
+    out
+}
+
 /// Compares what Blood and Rust made, and adds what differs.
 fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
     for key in ["lines", "shown", "fault", "ops", "cells", "sheet", "selection", "notes", "refused", "canceled", "keys", "timer"] {
@@ -139,9 +152,11 @@ fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: s
         if has_other_rows(name, key) { continue }
         let a = if made.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
         let b = if wanted.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
+        if key == "lines" { b = without_periods(b) }
         // Blood says which cell has no room.
         if name == "refusals" { b = b.replace("full row: 1004 The cells would run past the edge of the sheet.", "full row: 1004 XFD1 would be pushed off the sheet.") }
         if key == "lines" { for own in LOST_NAMES { if own.0 == name { b = b.replace("\"${own.1}\",\"fine\"", "\"424 The sheet was deleted.\"") } } }
+        b = as_excel_does(name, key, b)
         if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }
     }
 }

@@ -47,4 +47,6 @@
 /// - `RowSource` only fills lists.
 /// - The limits of a macro start anew for each action. In Rust only when a person is there.
 /// - A member that can be neither written nor read gives the error of reading, which is up to `vba`.
+/// - `MultiPage1.Value = 99` without such a page fails with 380. Rust chooses nothing, and the form shows no page.
+/// - Reading and writing very long texts counts steps.
 namespace macro_forms

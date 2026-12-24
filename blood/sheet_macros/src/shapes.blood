@@ -31,7 +31,7 @@ struct DrawingThings {
 }
 
 fn DrawingThings.new() -> DrawingThings {
-    DrawingThings { places: std.BTreeMap.new(), waiting: WaitingShapes { changed: std.BTreeMap.new() } }
+    DrawingThings { places: std.BTreeMap.new(), waiting: WaitingShapes { changed: std.BTreeMap.new(), charts: std.BTreeMap.new(), gone: std.BTreeMap.new() } }
 }
 
 /// Starts again with another state of the file. The shapes in variables stay.
@@ -52,6 +52,8 @@ struct KnownShape {
     is_deleted: bool = false
     /// What it can have, once that is known.
     makes: Option<ShapeMake> = .None
+    /// Whether the macro added it as a button, which it stays under another name.
+    is_button: bool = false
 }
 
 /// Kinds of drawings by the changes that they can have.
@@ -81,10 +83,14 @@ struct WaitingShapes {
     unsure_to: u64 = 0
     /// How far the log was looked through.
     seen_to: u64 = 0
+    /// New charts, see [[WaitingChart]].
+    charts: std.BTreeMap<u32, WaitingChart>
+    /// Drawings of the file whose removal waits, by their names there, with the places of the operations.
+    gone: std.BTreeMap<str, u64>
 }
 
 @derive(Copy)
-struct AddedShape { shape: u32, sheet: u32, at: u64 }
+struct AddedShape { shape: u32, sheet: u32, at: u64, is_chart: bool = false }
 
 /// Left, top, width, and height in points, all before the shape is turned.
 @derive(Copy, Eq, Show)
@@ -200,7 +206,7 @@ fn settle_shapes(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails
         let name = field_text(m.app.book.log[i], "op") ?? ""
         match name {
             // They are in the lists already.
-            "add_shape" | "change_shape" => {}
+            "add_shape" | "change_shape" | "add_chart" | "delete_drawing" => {}
             "rows" | "columns" => m.app.drawings.waiting.moved_to = i + 1
             _ => if !is_in(name, HARMLESS_OPS) { is_unsure = true }
         }
@@ -266,13 +272,19 @@ fn Excel.find_drawing(e: Excel, at: u32) -> DrawingAt fails { vba.Fault } {
     let sheet = e.book.index(known.sheet)?
     let nth: u64 = 0
     let model: view sheet_model.Sheet = e.book.editor.book.sheets[sheet]
+    let own_gone = e.gone_from(known.sheet)
+    let nth_in_file: u64 = 0
     for i in 0..model.drawings.len() {
         if model.drawings[i].name != known.name { continue }
+        nth_in_file += 1
+        if own_gone && e.is_gone(known.sheet, known.name, nth_in_file) { continue }
         nth += 1
         if nth == known.nth { return DrawingAt { sheet, at: i, is_hidden: false } }
     }
     for i in 0..model.hidden_drawings.len() {
         if model.hidden_drawings[i].name != known.name { continue }
+        nth_in_file += 1
+        if own_gone && e.is_gone(known.sheet, known.name, nth_in_file) { continue }
         nth += 1
         if nth == known.nth { return DrawingAt { sheet, at: i, is_hidden: true } }
     }
@@ -297,6 +309,8 @@ fn shapes_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u3
     let index = m.app.book.index(sheet)?
     let out: Vec<ShownShape> = []
     let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let in_file: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let has_gone = m.app.gone_from(sheet)
     let shown = m.app.book.editor.book.sheets[index].drawings.len()
     let count = shown + m.app.book.editor.book.sheets[index].hidden_drawings.len()
     vba.charge_steps(mut m, ask, count + m.app.drawings.waiting.added.len())?
@@ -306,10 +320,18 @@ fn shapes_on(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u3
         if i == shown { m.app.drawings.push_added(sheet, mut out) }
         let own = drawing_in(m.app.book, place)
         let (name, lists, is_chart) = (own.name.clone(), lists_with(own), own.kind is .Chart(_))
+        if has_gone {
+            let place_in_file = (in_file.get_cloned(name) ?? 0) + 1
+            in_file.insert(name.clone(), place_in_file)
+            if m.app.is_gone(sheet, name, place_in_file) { continue }
+        }
         let nth = (counts.get_cloned(name) ?? 0) + 1
         counts.insert(name.clone(), nth)
         // A change of its name waits. All others of that name are in the file already.
+        let make = make_in(drawing_in(m.app.book, place))
         let at = m.app.drawings.know(sheet, name, nth)?
+        if m.app.drawings.known[at.to_u64()].makes.is_none() { m.app.drawings.known[at.to_u64()].makes = .Some(make) }
+        if m.app.drawings.known[at.to_u64()].is_button { lists |= 1 << DRAWN_BUTTONS }
         out.push(ShownShape { at, name, is_chart, lists })
     }
     if count == shown { m.app.drawings.push_added(sheet, mut out) }
@@ -320,7 +342,7 @@ fn DrawingThings.push_added(d: DrawingThings, sheet: u32, mut out: Vec<ShownShap
     for own in d.waiting.added {
         if own.sheet != sheet || d.known[own.shape.to_u64()].is_deleted { continue }
         // Nobody asks for the lists of these, see [[drawn_on]].
-        out.push(ShownShape { at: own.shape, name: d.known[own.shape.to_u64()].name.clone(), is_chart: false, lists: 0 })
+        out.push(ShownShape { at: own.shape, name: d.known[own.shape.to_u64()].name.clone(), is_chart: own.is_chart, lists: 0 })
     }
 }
 
@@ -456,6 +478,7 @@ fn open_shape(e: Excel, at: u32) -> Option<OpenShape> {
 
 fn spot_of_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> Spot fails { vba.Fault } {
     if open_shape(m.app, at) is .Some(open) { if open.place is .Some(place) { return place } }
+    if m.app.waiting_chart(at) is .Some(new) { if m.app.book.last_logged() == .Some(new.last_op()) { return new.place } }
     let place = drawing_of(mut m, ask, at)?
     let own = sheet_model.Drawing { anchor: drawing_in(m.app.book, place).anchor.clone(), kind: .Other(""), setup: drawing_in(m.app.book, place).setup.clone() }
     spot_of(mut m.app.book, place.sheet, own)
@@ -494,6 +517,7 @@ fn change_shape_with(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, a
     }
     m.app.drawings.open = .None
     if open is .Some(own) {
+        m.app.drawings.waiting.moved_chart(at, own.at, place)
         let old = m.app.book.log[own.at].clone()
         m.app.book.work += log_text_bytes(old) / BYTES_OF_STEP
         let op = old.clone()
@@ -515,6 +539,7 @@ fn change_shape_with(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, a
     for f in fields { new.put(f.key, f.value) }
     let log = m.app.book.note(move new.done())?
     m.app.drawings.waiting.changed.insert(at, log)
+    m.app.drawings.waiting.moved_chart(at, log, place)
     if is_doubtful { return prove_change(mut m, ask, sheet, log, .Null)? }
     m.app.drawings.open = .Some(OpenShape { shape: at, at: log, is_new: false, place })
 }
@@ -535,13 +560,17 @@ fn prove_change(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet:
 fn make_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> ShapeMake fails { vba.Fault } {
     if known_shape(m.app, at)?.makes is .Some(own) { return own }
     let place = drawing_of(mut m, ask, at)?
-    let make: ShapeMake = match drawing_in(m.app.book, place).kind {
+    let make = make_in(drawing_in(m.app.book, place))
+    m.app.drawings.known[at.to_u64()].makes = .Some(make)
+    make
+}
+
+fn make_in(own: sheet_model.Drawing) -> ShapeMake {
+    match own.kind {
         .Shape(shape) => if shape.view().is_line { .Line } else { .Outline }
         .Chart(_) | .Picture { .. } => .Frame
         .Slicer(_) | .Other(_) => .Other
     }
-    m.app.drawings.known[at.to_u64()].makes = .Some(make)
-    make
 }
 
 const KEYS_OF_LETTERS: [str; 9] = ["text", "font", "size", "bold", "italic", "underline", "color", "align", "valign"]
@@ -590,6 +619,7 @@ struct OldPlace { at: u32, anchor: sheet_model.Anchor }
 
 /// Does something after which shapes of the same name can have another order, and finds them again by where they are.
 fn rearrange(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, field: OpField, new_name: Option<str>) fails { vba.Fault } {
+    if new_name is .Some(name) { if name_waiting_chart(mut m, ask, at, name)? { return } }
     let known = known_copy(m.app, at)?
     let same: Vec<u32> = []
     for i in 0..m.app.drawings.known.len() {
@@ -668,13 +698,26 @@ fn delete_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u3
         // Nobody has seen it yet.
         m.app.book.revise(ask, own.at, .Null)?
         m.app.drawings.waiting.added.retain { a => a.shape != at }
+    } else if m.app.waiting_chart(at) is .Some(new) {
+        for place in new.ops { m.app.book.revise(ask, place, .Null)? }
+        m.app.drawings.waiting.added.retain { a => a.shape != at }
+        let _ = m.app.drawings.waiting.charts.remove(at)
     } else {
+        // Whether something goes with it, only the file knows for other things than these.
+        let is_plain = make_of(mut m, ask, at)? != .Other
+        settle_shapes(mut m, ask)?
+        let place_in_file: Option<u64> = if is_plain { m.app.place_in_file(known) } else { .None }
         let op = new_op("delete_drawing")
         op.text("sheet", m.app.book.sheet_name(known.sheet)?)
         op.text("name", known.name)
         op.count("nth", known.nth)
-        apply_drawing(mut m, ask, known.sheet, move op.done())?
-        m.app.drawings.waiting.added.clear()
+        if place_in_file is .Some(nth) {
+            let log = m.app.book.note(move op.done())?
+            m.app.drawings.waiting.gone.insert(shape_key(known.sheet, known.name, nth), log)
+        } else {
+            apply_drawing(mut m, ask, known.sheet, move op.done())?
+            m.app.drawings.waiting.added.clear()
+        }
     }
     m.app.drawings.unlist(at)
     m.app.drawings.known[at.to_u64()].is_deleted = true

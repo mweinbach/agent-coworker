@@ -92,6 +92,7 @@ fn range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
     if sheet_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     if drawing_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     if pivot_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
+    if more_range_get(mut m, ask, range, name, mut args)? is .Some(found) { return found }
     range_do(mut m, ask, range, name, mut args)?
 }
 
@@ -263,8 +264,8 @@ fn height_of(sheet: sheet_model.Sheet, row: sheet_model.Row) -> f64 { if row.hid
 /// How the cells look, and parts of them.
 fn look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
     match name {
-        "formula" | "formulalocal" | "formula2" | "formulaarray" => .Some(range_formulas(mut m, ask, range, false)?)
-        "formular1c1" | "formula2r1c1" | "formular1c1local" => .Some(range_formulas(mut m, ask, range, true)?)
+        "formula" | "formulalocal" | "formula2" | "formula2local" | "formulaarray" => .Some(range_formulas(mut m, ask, range, false)?)
+        "formular1c1" | "formula2r1c1" | "formular1c1local" | "formula2r1c1local" => .Some(range_formulas(mut m, ask, range, true)?)
         "text" | "phonetic" => {
             let area = m.app.book.ranges.first(range)?
             let id = m.app.book.ranges.sheet(range)?
@@ -312,7 +313,9 @@ fn address_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: R
     let text = ""
     if is_external {
         let sheet = m.app.book.sheet_name(m.app.book.ranges.sheet(range)?)?
-        text = "'[${m.app.file_name}]${sheet.replace("'", "''")}'!"
+        // The name of the file is quoted together with that of the sheet, when one of them needs it.
+        let needs_quotes = sheet_formulas.quote_sheet(sheet).starts_with("'") || has_signs(m.app.file_name)
+        text = if needs_quotes { "'[${m.app.file_name}]${sheet.replace("'", "''")}'!" } else { "[${m.app.file_name}]$sheet!" }
     }
     let areas = m.app.book.ranges.all(range)?
     for i in 0..areas.len() {
@@ -321,6 +324,14 @@ fn address_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: R
         text.push(if is_r1c1 { to_r1c1(own, 0, 0) } else { own })
     }
     m.heap.text(move text)
+}
+
+/// Whether a file name has other signs than letters, digits, lines, and periods.
+fn has_signs(name: str) -> bool {
+    for c in name.chars() {
+        if c < 128 && !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46) { return true }
+    }
+    false
 }
 
 /// The full address of a range for formulas, such as `Sheet1!$A$1,Sheet1!$C$3`.
@@ -474,6 +485,7 @@ fn value_in(mut m: vba.Machine<Excel>, index: u64, cell: sheet_model.Cell, reads
         if reads_dates && cell.style != 0 && is_date_style(mut m.app.book, cell.style) {
             return .Date(v + if m.app.book.editor.book.date1904 { DAYS_1904 } else { 0.0 })
         }
+        if reads_dates && cell.style != 0 && std.f64.abs(v) < MOST_MONEY && is_money_style(m.app.book, cell.style) { return .Currency(std.f64.round_ties_even(v * 10_000.0).to_i64()) }
         return .Double(v)
     }
     match cell.kind {
@@ -482,6 +494,19 @@ fn value_in(mut m: vba.Machine<Excel>, index: u64, cell: sheet_model.Cell, reads
         .Error => .Error(error_number(cell.error() ?? .Value))
         _ => .Empty
     }
+}
+
+/// More money than this is a plain number.
+const MOST_MONEY: f64 = 922_337_203_685_477.0
+
+/// Whether a cell shows an amount of money, which macros read as Currency, with four digits after the point.
+fn is_money_style(b: Book, style: u32) -> bool {
+    let format: view str = b.editor.book.style(style).number_format
+    for i in 0..format.len() {
+        // `[$€-407]` is another currency, and `[$-409]` only says how a date is written.
+        if format.byte(i) == '$' && (i == 0 || format.byte(i - 1) != '[') { return true }
+    }
+    false
 }
 
 fn is_date_style(mut b: Book, style: u32) -> bool {
@@ -651,8 +676,8 @@ fn range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
     }
     match name {
         "" | "value" | "value2" | "cells" => write_values(mut m, ask, range, value)?
-        "formula" | "formula2" | "formulalocal" => write_formulas(mut m, ask, range, value, false)?
-        "formular1c1" | "formula2r1c1" | "formular1c1local" => write_formulas(mut m, ask, range, value, true)?
+        "formula" | "formula2" | "formulalocal" | "formula2local" => write_formulas(mut m, ask, range, value, false)?
+        "formular1c1" | "formula2r1c1" | "formular1c1local" | "formula2r1c1local" => write_formulas(mut m, ask, range, value, true)?
         "formulaarray" => put_array(mut m, ask, range, value)?
         "id" => {
             let key = id_key(m, range)?
@@ -665,6 +690,7 @@ fn range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
         }
         "style" => cell_style_put(mut m, ask, range, value)?
         "columnwidth" | "usestandardwidth" => {
+            if name == "usestandardwidth" { if !truth_of(mut m, ask, value, false)? { return } }
             let width = if name == "columnwidth" { number_of(mut m, ask, value)? } else { 8.43 }
             if !(width >= 0.0 && width <= 255.0) { fail vba.Fault.application("A column width is between 0 and 255.") }
             let id = m.app.book.ranges.sheet(range)?
@@ -706,6 +732,7 @@ fn range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ra
             if put_sheet_range(mut m, ask, range, name, value)? { return }
             if put_drawing_range(mut m, ask, range, name, value)? { return }
             if put_pivot_range(mut m, ask, range, name, value)? { return }
+            if more_range_put(mut m, ask, range, name, value)? { return }
             fail no_member()
         }
     }

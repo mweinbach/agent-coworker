@@ -246,7 +246,7 @@ priv fn constant_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply,
             }
         }
         .Group => constant_value(mut m, ask, module, node.a, locals)?
-        .Negate => { let v = constant_value(mut m, ask, module, node.a, locals)?; negate(mut m.heap, v)? }
+        .Negate => { let v = constant_value(mut m, ask, module, node.a, locals)?; negate(mut m.heap, v, .ByKind)? }
         .Not => { let v = constant_value(mut m, ask, module, node.a, locals)?; not(m.heap, v)? }
         .Binary => {
             // Many operators in a row are as deep as there are of them, so this goes along them.

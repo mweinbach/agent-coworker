@@ -472,7 +472,7 @@ priv fn run_function<A: Application>(mut m: Machine<A>, ask: Request -> Reply, r
         .Err => .Object(add_object(mut m.heap, empty_object(.Error, NONE)))
         .Debug => .Object(add_object(mut m.heap, empty_object(.Debug, NONE)))
         .Erl => .Long(m.error.line)
-        .ErrorText => { let shown = if a is .Missing { m.error.text.clone() } else { message(to_long(m.heap, a)?) }; m.heap.text(move shown) }
+        .ErrorText => { let shown = if a is .Missing { described(m.error) } else { usual_text(to_long(m.heap, a)?) }; m.heap.text(move shown) }
         .MsgBox => show_message(mut m, ask, a, b, c)?
         .InputBox => ask_text(mut m, ask, a, b, c)?
         .CreateObject => {

@@ -19,6 +19,10 @@ fn font_trait(font: sheet_model.Font, name: str) -> Option<Trait> {
         "superscript" => .Some(.Bool(font.script > 0))
         "subscript" => .Some(.Bool(font.script < 0))
         "tintandshade" => .Some(.Double(0.0))
+        // Fonts are known by their names, and not by their part in the theme.
+        "themefont" => .Some(.Long(0))
+        "background" => .Some(.Long(AUTOMATIC))
+        "outlinefont" | "shadow" => .Some(.Bool(false))
         _ => .None
     }
 }
@@ -38,6 +42,7 @@ fn fill_trait(fill: Option<sheet_model.CellFill>, name: str) -> Option<Trait> {
         // Patterns are read as one color.
         "patterncolor" => .Some(.Long(0))
         "patterncolorindex" => .Some(.Long(AUTOMATIC))
+        "invertifnegative" => .Some(.Bool(false))
         _ => .None
     }
 }
@@ -136,7 +141,7 @@ fn font_look(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str
             out
         }
         // These come with recorded macros and are nearly always the usual ones.
-        "tintandshade" | "themefont" | "outlinefont" | "shadow" => []
+        "tintandshade" | "themefont" | "outlinefont" | "shadow" | "background" => []
         "superscript" | "subscript" => {
             let is_on = truth_of(mut m, ask, value, false)?
             text_part("script", if !is_on { "none" } else if name == "superscript" { "super" } else { "sub" })
@@ -211,6 +216,10 @@ fn borders_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: 
         return new_object(mut m, range_thing(BORDERS, range, side_detail(.Some(own))))
     }
     if name == "count" { return .Long(6) }
+    if name == "themecolor" {
+        let color = borders_get(mut m, ask, range, side, "color", mut args)?
+        return theme_index(m, color)?
+    }
     if border_trait(sheet_model.Style {}, side, name).is_none() { fail no_member() }
     common(mut m, range) { s => border_trait(s, side, name) ?? .Mixed }?
 }
@@ -228,6 +237,8 @@ fn border_trait(style: sheet_model.Style, side: Option<i32>, name: str) -> Optio
         "weight" => .Some(.Long(numbers.weight))
         "color" => .Some(.Long(color_code(color ?? BLACK)))
         "colorindex" => .Some(.Long(index_of_color(color, NONE)))
+        "value" => .Some(.Long(numbers.style))
+        "tintandshade" => .Some(.Double(0.0))
         _ => .None
     }
 }

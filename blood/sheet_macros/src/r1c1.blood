@@ -20,6 +20,28 @@ fn to_r1c1(formula: str, row: u32, col: u32) -> str {
     out
 }
 
+/// Fixes the rows and columns of all references, or neither, as xlAbsolute (1), xlAbsRowRelColumn, xlRelRowAbsColumn, and xlRelative say.
+fn with_fixed_parts(formula: str, kind: i32) -> str fails { vba.Fault } {
+    if kind < 1 || kind > 4 { fail vba.Fault.new(5) }
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => { return formula.clone() } }
+    let out = ""
+    for token in tokens {
+        let .Reference(reference) = token.tok else {
+            out.push(token.raw(formula))
+            continue
+        }
+        push_sheet_of(mut out, token.raw(formula))
+        let new = sheet_formulas.Reference { first: fixed_corner(reference.first, kind) }
+        if reference.last is .Some(last) { new.last = .Some(fixed_corner(last, kind)) }
+        new.push(mut out)
+    }
+    out
+}
+
+fn fixed_corner(c: sheet_formulas.Corner, kind: i32) -> sheet_formulas.Corner {
+    sheet_formulas.Corner { row: c.row, col: c.col, row_fixed: kind <= 2, col_fixed: kind == 1 || kind == 3 }
+}
+
 /// The sheet before a reference with its exclamation mark, if it has one.
 fn push_sheet_of(mut out: str, raw: str) {
     for i in 0..raw.len() {

@@ -4,7 +4,8 @@ test "constants are found by name" {
     for i in 1..NUMBERS.len() { assert NUMBERS[i - 1].0 < NUMBERS[i].0 }
     assert known_constant("xlup") == .Some(-4162)
     assert known_text("vbcrlf") is .Some(_)
-    assert known_constant("xlnothing") == .None
+    assert known_constant("xlnothing") == .Some(28)
+    assert known_constant("xlnotthere") == .None
     assert is_enumeration("xldirection")
     assert !is_enumeration("xlup")
     assert text_constant(known_text("vbverticaltab") ?? 0) == "\x0b"

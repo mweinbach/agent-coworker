@@ -122,10 +122,21 @@ priv fn library_put<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id
     }
 }
 
+/// The usual texts of errors end without a period in macros, which compare them or put them into sentences.
+priv fn described(e: ErrorState) -> str {
+    if e.text.is_empty() || e.text != message(e.number) { e.text.clone() } else { usual_text(e.number) }
+}
+
+/// The text of an error as VBA has it, without the hint that we add to some.
+pub fn usual_text(number: i32) -> str {
+    let shown = message(number)
+    shown[0..shown.find(".") catch { NotFound { .. } => shown.len() }].clone()
+}
+
 priv fn error_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, name: str, mut args: Args) -> Value fails { Fault } {
     match name {
         "" | "number" => .Long(m.error.number)
-        "description" => m.heap.text(m.error.text.clone())
+        "description" => m.heap.text(described(m.error))
         "source" => m.heap.text(m.error.source.clone())
         "helpfile" => m.heap.text("")
         "helpcontext" | "lastdllerror" => .Long(0)

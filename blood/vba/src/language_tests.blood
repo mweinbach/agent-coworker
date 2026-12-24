@@ -133,3 +133,33 @@ test "an object of a class can be a key" {
     let main = Source { name: "Module1", text: "Sub Test()\nDim a As New Thing, b As New Thing, c As New Thing, d\nSet d = CreateObject(\"Scripting.Dictionary\")\na.Name = \"a\"\nd.Add a, 1\nd(b) = 2\nd(b) = d(b) + 1\nDebug.Print d.Count; d(a); d(b); d.Exists(c)\nFor Each k In d.Keys\nDebug.Print k Is a\nNext\nd.Key(a) = c\nDebug.Print d.Exists(a); d(c)\nEnd Sub" }
     assert run_sources([thing, main]) == " 2  1  3 False|True|False|False 1 "
 }
+
+/// What a RegExp finds in a text, with bars between the places.
+priv fn places_of(pattern: str, text: str) -> str {
+    run_lines("Set r = CreateObject(\"VBScript.RegExp\"): r.Global = True: r.IgnoreCase = True: r.Pattern = \"$pattern\"
+For Each f In r.Execute(\"$text\")\ns = s & \"[\" & f.Value & \"@\" & f.FirstIndex\nFor i = 0 To f.SubMatches.Count - 1: s = s & \",\" & f.SubMatches(i): Next\ns = s & \"]\"\nNext\nDebug.Print s")
+}
+
+test "patterns look ahead, and use what they found before" {
+    let wrong: u64 = 0
+    for (pattern, text, wanted) in [
+        ("a(?=b)", "abacAB", "[a@0][A@4]"), ("a(?!b)", "abac", "[a@2]"), ("(\\w)\\1", "aabBcd", "[aa@0,a][bB@2,b]"), ("\\b(\\w+) \\1\\b", "the the cat sat sat", "[the the@0,the][sat sat@12,sat]")
+        ("^(?=.*\\d)(?=.*[a-z]).{4,}$$", "ab12", "[ab12@0]"), ("^(?=.*\\d)(?=.*[a-z]).{4,}$$", "abcd", ""), ("(['`])(.*?)\\1", "x 'a`b' `c`", "['a`b'@2,',a`b][`c`@8,`,c]")
+        ("(?=(a+))a*b\\1", "baaabac", "[aba@3,a]"), ("(?!x)", "ax", "[@0][@2]"), ("[^a](?=é)", "aébé", "[b@2]"), ("(a)\\1{2}", "aaaa", "[aaa@0,a]")
+        ("(a)?\\1b", "aab b", "[aab@0,a][b@4,]"), ("(?:x|yy|z)+(?=1)", "xyyz1", "[xyyz@0]"), ("x{2,3}?(?=x)", "xxxxx", "[xx@0][xx@2]"), ("(a)\\2", "aa", "Module1, line 3: The pattern of the RegExp has no parentheses number 2. (error 5017)")
+        ("(?=a", "a", "Module1, line 3: The pattern of the RegExp is wrong. (error 5017)"), ("(?=a)[b", "a", "Module1, line 3: A [ in the pattern of the RegExp has no ]. (error 5017)")
+        ("(?<=a)b", "ab", "Module1, line 3: A RegExp only knows (?:...), (?=...) and (?!...), and not others such as (?<=...). (error 5017)")
+    ] { wrong += same(places_of(pattern, text), wanted, "$pattern in $text") }
+    assert wrong == 0
+    check_lines([
+        ("Set r = CreateObject(\"VBScript.RegExp\"): r.Global = True: r.Pattern = \"(\\d)(?=(\\d{3})+$$)\": Debug.Print r.Replace(\"1234567\", \"$$1,\")", "1,234,567")
+        ("Set r = CreateObject(\"VBScript.RegExp\"): r.MultiLine = True: r.Global = True: r.Pattern = \"^(?!#).+$$\": Debug.Print r.Execute(\"#a\" & vbLf & \"b\" & vbLf & \"#c\").Count", " 1 ")
+    ])
+}
+
+test "functions that macros must not use are refused inside of calculations" {
+    check_lines([
+        ("If Environ(\"USERNAME\") <> \"\" Then Debug.Print 1", run_lines("Debug.Print Environ(\"USERNAME\")")), ("x = Shell(\"x\") + 1", run_lines("x = Shell(\"x\")"))
+    ])
+    assert run_lines("x = Shell(\"x\") + 1").contains("(error 70)")
+}

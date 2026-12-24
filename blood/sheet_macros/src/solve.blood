@@ -208,6 +208,7 @@ fn fill_progression(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id
     }
     if values.is_empty() { return }
     let count = values.len().to_u32()
+    m.app.book.guard_merged(id, if p.is_down { sheet_model.Area.new(cells.top, cells.left, cells.top + count, cells.left) } else { sheet_model.Area.new(cells.top, cells.left, cells.top, cells.left + count) })?
     m.app.book.guard_list(id, sheet_model.Area.new(cells.top, cells.left, if p.is_down { cells.top + count } else { cells.top }, if p.is_down { cells.left } else { cells.left + count }))?
     for i in 0..values.len() {
         let at = i.to_u32() + 1

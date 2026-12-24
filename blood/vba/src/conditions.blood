@@ -51,7 +51,7 @@ priv fn condition_result(mut c: Conditions, names: Names, at: u32) -> Value fail
         .Name => c.values.lookup(names.key(Name { at: node.a })) ?? .Empty
         .Group => condition_result(mut c, names, node.a)?
         .Not => { let v = condition_result(mut c, names, node.a)?; not(c.heap, v)? }
-        .Negate => { let v = condition_result(mut c, names, node.a)?; negate(mut c.heap, v)? }
+        .Negate => { let v = condition_result(mut c, names, node.a)?; negate(mut c.heap, v, .ByKind)? }
         .Binary => {
             // Many operators in a row are as deep as there are of them, so this goes along them.
             let rest: Vec<Node> = []

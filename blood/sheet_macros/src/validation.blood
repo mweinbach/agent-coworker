@@ -229,6 +229,7 @@ fn validation_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
         "errortitle" => new_text(mut m, rule.error_title)
         "errormessage" => new_text(mut m, rule.error)
         "imemode" => .Long(0)
+        "value" => .Bool(has_allowed(mut m, ask, range)?)
         _ => { fail no_member() }
     }
 }

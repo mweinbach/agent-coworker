@@ -56,7 +56,13 @@ fn workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: 
             new_object(mut m, thing(WINDOW))
         }
         "date1904" => .Bool(m.app.book.editor.book.date1904)
-        "hasvbproject" | "saved" => .Bool(true)
+        "hasvbproject" => .Bool(true)
+        "saved" => {
+            let now = changes_until_now(mut m, ask)?
+            // Nothing was changed before the macro.
+            let known = match setting_value(mut m, SAVED) { .Some(v) => vba.to_str(m.heap, v)?, .None => "0 0" }
+            .Bool(known == now)
+        }
         "readonly" | "protectwindows" | "haspassword" | "isaddin" | "multiuserediting" => .Bool(false)
         "protectstructure" => .Bool(m.app.book.editor.book.lock.structure)
         "fileformat" => .Long(52)
@@ -74,6 +80,9 @@ fn workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: 
         "parent" => new_object(mut m, thing(APPLICATION))
         "activate" => .Empty
         "save" => {
+            if is_no(raise_workbook(mut m, ask, "beforesave", [.Bool(false), .Bool(false)])?) { return .Empty }
+            set_saved(mut m, ask, true)?
+            let _ = raise_workbook(mut m, ask, "aftersave", [.Bool(true)])?
             vba.note(mut m, "The workbook is saved when the macro has finished.")
             .Empty
         }
@@ -95,20 +104,43 @@ fn workbook_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: 
         _ => {
             if sheet_workbook_get(mut m, ask, name, mut args)? is .Some(found) { return found }
             if pivot_workbook_get(mut m, ask, name, mut args)? is .Some(found) { return found }
+            if name == "activechart" { return application_get(mut m, ask, name, mut args)? }
+            if more_workbook_get(mut m, name, mut args)? is .Some(found) { return found }
             fail no_member()
         }
     }
 }
 
+/// Where is kept how much had been changed when the workbook was saved.
+const SAVED: str = "workbook|saved"
+
+/// How much was changed, as a text that is another one after each change.
+fn changes_until_now(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> str fails { vba.Fault } {
+    settle_shapes(mut m, ask)?
+    m.app.book.refresh(ask)?
+    let (changes, writes) = m.app.book.stamp()
+    "$changes $writes"
+}
+
+fn set_saved(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, is_saved: bool) fails { vba.Fault } {
+    let word = if is_saved { changes_until_now(mut m, ask)? } else { "" }
+    let kept = new_text(mut m, word)
+    m.app.set(m.heap, SAVED, kept)?
+}
+
 fn workbook_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) fails { vba.Fault } {
     match name {
-        "saved" | "checkcompatibility" | "updatelinks" | "forcefullcalculation" | "savelinkvalues" | "removepersonalinformation" | "showpivottablefieldlist" => {}
+        "saved" => {
+            let is_saved = truth_of(mut m, ask, value, true)?
+            set_saved(mut m, ask, is_saved)?
+        }
+        "checkcompatibility" | "updatelinks" | "forcefullcalculation" | "savelinkvalues" | "removepersonalinformation" | "showpivottablefieldlist" => {}
         "title" | "subject" | "keywords" | "comments" => {
             let word = m.app.word(name)?
             property_put(mut m, ask, vba.Thing { kind: PROPERTY, a: word }, "", value)?
         }
         "colors" | "precisionasdisplayed" | "date1904" => { fail vba.Fault.with(438, "Workbook.$name cannot be changed here.") }
-        _ => { fail no_member() }
+        _ => if !more_workbook_put(mut m, ask, name, value)? { fail no_member() }
     }
 }
 
@@ -146,9 +178,13 @@ fn sheets_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.T
         "add" | "add2" => add_sheets(mut m, ask, t.id == CHART_SHEETS, mut args)?
         "select" => {
             if sheets.is_empty() { return .Empty }
-            for id in sheets { let _ = sheet_get(mut m, ask, id, "activate", mut args)? }
-            show_sheet(mut m, sheets[0])
-            m.app.chosen_sheets = sheets
+            let given = args.bind(["replace"])?
+            let replaces = truth_of(mut m, ask, given[0], true)?
+            for id in sheets { fail_hidden(m.app.book, id)? }
+            if replaces {
+                show_sheet(mut m, sheets[0])
+                m.app.chosen_sheets = sheets
+            } else { for id in sheets { choose_sheet(mut m, id, .Add)? } }
             .Empty
         }
         "fillacrosssheets" => fill_sheets(mut m, ask, sheets, mut args)?
@@ -249,7 +285,9 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             .Empty
         }
         "calculate" => {
-            m.app.book.calculate()
+            m.app.book.moment.now = time_now(ask)
+            m.app.book.calculate_again()
+            if has_formulas(m.app.book.editor.book.sheets[index]) { m.app.tell(.Calculated(id)) }
             .Empty
         }
         "delete" => {
@@ -257,7 +295,7 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             // Code for the event can have moved it.
             let place = m.app.book.index(id)?
             m.app.book.delete_sheet(ask, id)?
-            if m.app.active == id { m.app.active = shown_near(m.app.book, place) }
+            if m.app.active == id { show_next(mut m, place) }
             m.app.chosen_sheets.retain() { own => own != id }
             .Bool(true)
         }
@@ -277,6 +315,7 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             let position = position_of(mut m, given[0], given[1])?
             let new = m.app.book.copy_sheet(ask, id, copy_name(m.app.book, m.app.book.sheet_name(id)?), position)?
             show_sheet(mut m, new)
+            m.app.tell(.Copied(new))
             .Empty
         }
         "enableselection" => setting_value(mut m, selection_key(id)) ?? .Long(0)
@@ -326,6 +365,7 @@ fn sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             if sheet_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
             if drawing_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
             if pivot_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
+            if more_sheet_get(mut m, ask, id, name, mut args)? is .Some(found) { return found }
             fail no_member()
         }
     }
@@ -345,6 +385,14 @@ fn shown_near(b: Book, place: u64) -> u32 {
     b.ids[found ?? 0]
 }
 
+/// Shows another sheet than the one that was at a place. Of sheets that are selected together, one of the others comes to the front.
+fn show_next(mut m: vba.Machine<Excel>, place: u64) {
+    let next = shown_near(m.app.book, place)
+    leave_drawings(mut m)
+    m.app.active = next
+    if !m.app.chosen_sheets.contains(next) { m.app.chosen_sheets = [next] }
+}
+
 /// Whether a sheet that can be seen stays when these are deleted.
 fn leaves_one(b: Book, sheets: [u32]) -> bool {
     for i in 0..b.ids.len() { if b.editor.book.sheets[i].visibility == .Visible && !sheets.any({ own => own == b.ids[i] }) { return true } }
@@ -355,9 +403,12 @@ fn leaves_one(b: Book, sheets: [u32]) -> bool {
 @derive(Copy, Eq)
 enum Choice { Activate, Select, Add }
 
+fn fail_hidden(b: Book, id: u32) fails { vba.Fault } {
+    if b.editor.book.sheets[b.index(id)?].visibility != .Visible { fail vba.Fault.application("A hidden sheet cannot be selected.") }
+}
+
 fn choose_sheet(mut m: vba.Machine<Excel>, id: u32, how: Choice) fails { vba.Fault } {
-    let index = m.app.book.index(id)?
-    if m.app.book.editor.book.sheets[index].visibility != .Visible { fail vba.Fault.application("A hidden sheet cannot be selected.") }
+    fail_hidden(m.app.book, id)?
     // Sheets that are selected together stay so when another of them comes to the front.
     if how == .Activate && m.app.chosen_sheets.contains(id) {
         m.app.active = id
@@ -393,13 +444,10 @@ fn sheet_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             op.truth("hidden", !is_shown)
             if state == 2 { op.truth("very_hidden", true) }
             m.app.book.apply(ask, move op.done())?
-            if is_shown || m.app.active != id { return }
-            for i in 0..m.app.book.ids.len() {
-                if m.app.book.editor.book.sheets[i].visibility == .Visible {
-                    m.app.active = m.app.book.ids[i]
-                    break
-                }
-            }
+            if is_shown { return }
+            m.app.chosen_sheets.retain() { own => own != id }
+            // As in Excel, the next sheet on the right is shown, or the last one on the left when there is none.
+            if m.app.active == id { show_next(mut m, index) }
         }
         "autofiltermode" => {
             // It can only be turned off this way.
@@ -419,8 +467,8 @@ fn sheet_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, 
             m.app.set(m.heap, "scrollarea $id", own)?
             vba.note(mut m, "A sheet can be scrolled everywhere, whatever its ScrollArea is.")
         }
-        "displaypagebreaks" | "enablecalculation" | "enableautofilter" | "enableoutlining" | "enableformatconditionscalculation" | "enablepivottable" => {}
-        _ => { fail no_member() }
+        "displaypagebreaks" | "enablecalculation" | "enableformatconditionscalculation" => {}
+        _ => if !more_sheet_put(mut m, ask, id, name, value)? { fail no_member() }
     }
 }
 

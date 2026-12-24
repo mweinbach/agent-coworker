@@ -2,7 +2,7 @@
 namespace sheet_macros
 
 /// The outlines by their number in Excel, which starts at 1.
-const OUTLINES: [str; 108] = [
+const OUTLINES: [str; 183] = [
     "rect", "parallelogram", "trapezoid", "diamond", "roundRect", "octagon", "triangle", "rtTriangle", "ellipse", "hexagon", "plus"
     "pentagon", "can", "cube", "bevel", "foldedCorner", "smileyFace", "donut", "noSmoking", "blockArc", "heart", "lightningBolt", "sun"
     "moon", "arc", "bracketPair", "bracePair", "plaque", "leftBracket", "rightBracket", "leftBrace", "rightBrace", "rightArrow"
@@ -17,13 +17,25 @@ const OUTLINES: [str; 108] = [
     "flowChartMagneticTape", "flowChartMagneticDisk", "flowChartMagneticDrum", "flowChartDisplay", "irregularSeal1", "irregularSeal2"
     "star4", "star5", "star8", "star16", "star24", "star32", "ribbon2", "ribbon", "ellipseRibbon2", "ellipseRibbon", "verticalScroll"
     "horizontalScroll", "wave", "doubleWave", "wedgeRectCallout", "wedgeRoundRectCallout", "wedgeEllipseCallout", "cloudCallout"
+    // Those with a line. The file knows three shapes of it, and Excel has four.
+    "borderCallout1", "borderCallout2", "borderCallout3", "borderCallout3", "accentCallout1", "accentCallout2", "accentCallout3"
+    "accentCallout3", "callout1", "callout2", "callout3", "callout3", "accentBorderCallout1", "accentBorderCallout2"
+    "accentBorderCallout3", "accentBorderCallout3", "actionButtonBlank", "actionButtonHome", "actionButtonHelp"
+    "actionButtonInformation", "actionButtonBackPrevious", "actionButtonForwardNext", "actionButtonBeginning", "actionButtonEnd"
+    "actionButtonReturn", "actionButtonDocument", "actionButtonSound", "actionButtonMovie"
+    // A balloon, which has no outline of its own, and freeforms, which AddShape does not make.
+    "wedgeRoundRectCallout", "", "flowChartOfflineStorage", "leftRightRibbon", "diagStripe", "pie", "nonIsoscelesTrapezoid", "decagon"
+    "heptagon", "dodecagon", "star6", "star7", "star10", "star12", "round1Rect", "round2SameRect", "round2DiagRect", "snipRoundRect"
+    "snip1Rect", "snip2SameRect", "snip2DiagRect", "frame", "halfFrame", "teardrop", "chord", "corner", "mathPlus", "mathMinus"
+    "mathMultiply", "mathDivide", "mathEqual", "mathNotEqual", "cornerTabs", "squareTabs", "plaqueTabs", "gear6", "gear9", "funnel"
+    "pieWedge", "leftCircularArrow", "leftRightCircularArrow", "swooshArrow", "cloud", "chartX", "chartStar", "chartPlus", "lineInv"
 ]
 
 fn outline_of(number: i32) -> str fails { vba.Fault } {
-    if number >= 1 && number <= OUTLINES.len().to_i32() { return OUTLINES[number.to_u64() - 1].clone() }
-    if number >= 109 && number <= 138 { return "borderCallout1" }
-    if number == 139 { return "wedgeRoundRectCallout" }
-    if number == 179 { return "cloud" }
+    if number >= 1 && number <= OUTLINES.len().to_i32() {
+        let own = OUTLINES[number.to_u64() - 1]
+        if !own.is_empty() { return own.clone() }
+    }
     fail vba.Fault.application("This type of shape cannot be made here.")
 }
 
@@ -155,6 +167,7 @@ fn drawn_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u3
             }
             let given = args.bind(SIDES)?
             let at = add_shape(mut m, ask, sheet, kind, given)?
+            if list == DRAWN_BUTTONS { m.app.drawings.known[at.to_u64()].is_button = true }
             shape_object(mut m, at)
         }
         "parent" => sheet_value(mut m, sheet)
@@ -410,12 +423,26 @@ fn scale_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32
     let (start_name, size_name) = if is_down { ("top", "height") } else { ("left", "width") }
     let old = place.side(size_name)
     let size = old * factor
+    if long_of(mut m, ask, given[1], 0)? != 0 { size = first_size(mut m, ask, at, is_down)? * factor }
     if !(size >= 0.0 && size <= 100_000.0) { fail vba.Fault.new(5) }
     // It can stay at its start, its middle, or its end.
     let share = if from == 1 { 0.5 } else if from == 2 { 1.0 } else { 0.0 }
     place.set_side(start_name, place.side(start_name) - (size - old) * share)
     place.set_side(size_name, size)
     move_shape(mut m, ask, at, place)?
+}
+
+/// The width or height of a picture as it came, at 96 pixels to the inch like Excel shows pictures that say nothing else. Other
+/// shapes have none.
+fn first_size(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, is_down: bool) -> f64 fails { vba.Fault } {
+    let place = drawing_of(mut m, ask, at)?
+    let part = ""
+    if drawing_in(m.app.book, place).kind is .Picture { part: own, .. } { part = own.clone() }
+    if part.is_empty() { fail vba.Fault.with(-2_147_024_891, "Only a picture has an original size. Use msoFalse for RelativeToOriginalSize.") }
+    let bytes = m.app.book.editor.file.package.read(part) catch { office_files.Error { message } => fail vba.Fault.application(message) }
+    vba.charge_steps(mut m, ask, bytes.len() / 4_096)?
+    let .Some(size) = office_files.image_size(bytes) else { fail vba.Fault.application("The size of this kind of picture is not known.") }
+    (if is_down { size.height } else { size.width }).to_f64() * 0.75
 }
 
 /// Members that only tell something about a shape.
@@ -440,7 +467,7 @@ fn shape_fact(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32,
             // This number stands for shapes that have none of their own.
             let number: i32 = -2
             if own.kind is .Shape(shape) {
-                for i in 0..OUTLINES.len() { if OUTLINES[i] == shape.view().outline { number = i.to_i32() + 1 } }
+                for i in 0..OUTLINES.len() { if OUTLINES[i] == shape.view().outline && number == -2 && !OUTLINES[i].is_empty() { number = i.to_i32() + 1 } }
             }
             .Long(number)
         }
@@ -452,7 +479,7 @@ fn shape_fact(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32,
         "title" => m.heap.text("")
         "lockaspectratio" => yes_no(own.setup.keeps_ratio)
         "placement" => .Long(match own.setup.placement { .MoveAndSize => 1, .Move => 2, .Free => 3 })
-        "onaction" => m.heap.text(own.setup.macro_name.clone() ?? "")
+        "onaction" => m.heap.text(shown_macro(own.setup.macro_name.clone() ?? "", m.app.file_name))
         "connector" => yes_no(if own.kind is .Shape(shape) { shape.view().is_line } else { false })
         "hastextframe" => yes_no(if own.kind is .Shape(shape) { !shape.view().is_line } else { false })
         "haschart" => yes_no(own.kind is .Chart(_))
@@ -543,6 +570,13 @@ fn keeps_ratio(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32
     }
     let place = drawing_of(mut m, ask, at)?
     drawing_in(m.app.book, place).setup.keeps_ratio
+}
+
+/// The macro of a shape with the name of its file before it, as Excel tells it. In the file `[0]` stands for that.
+fn shown_macro(name: str, file: str) -> str {
+    if name.is_empty() || (name.contains("!") && !name.starts_with("[0]!")) { return name.clone() }
+    let own = name.replace("[0]!", "")
+    if has_signs(file) { "'${file.replace("'", "''")}'!$own" } else { "$file!$own" }
 }
 
 /// The name of a macro in this workbook, without the name of the file before it.

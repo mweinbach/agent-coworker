@@ -235,10 +235,7 @@ fn edit_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: v
 fn edit_range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
     let index = m.app.book.index(t.id)?
     let at = edit_range_named(m, t.id, m.app.word_at(t.a))? ?? fail lost_edit_range()
-    // The password is known only as its hash, so it cannot move to another entry.
-    if m.app.book.editor.book.sheets[index].edit_ranges[at].has_password {
-        fail vba.Fault.application("The range has a password. Delete the range and add it again to change it.")
-    }
+    // A password stays, as no other one is given.
     if name != "range" { fail no_member() }
     let title = m.app.book.editor.book.sheets[index].edit_ranges[at].name.clone()
     let range = range_argument(m, value)?

@@ -201,7 +201,7 @@ pub struct Pattern {
     pub ignores_case: bool
     pub has_lines: bool
     /// The pattern in the form of the matcher, once it was used.
-    pub ready: Option<regex.Pike>
+    pub ready: Option<PatternMatcher>
     /// About how many steps the matcher takes for a letter.
     pub size: u64
 }

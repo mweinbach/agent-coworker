@@ -1,5 +1,5 @@
 /// The RegExp of VBScript. Its patterns are translated for a matcher that takes about the same time for every pattern, so a bad
-/// one cannot hang the macro. That matcher cannot look back or ahead.
+/// one cannot hang the macro. That matcher cannot look back or ahead, so patterns that do have another one, whose steps are counted.
 namespace vba
 
 /// How large a pattern may get when all that it repeats is written out.
@@ -35,15 +35,29 @@ priv fn put_pattern_member(mut h: Heap, id: u32, name: str, v: Value) fails { Fa
     if name != "global" { h.objects[at].value.pattern[0].ready = .None }
 }
 
+priv enum PatternMatcher { Quick(regex.Pike), Trying(Looking) }
+
+/// A place where a pattern fits, and those of its parentheses.
+priv struct Found { groups: Vec<Option<(u64, u64)>> }
+
+priv fn Found.len(f: Found) -> u64 { f.groups.len() }
+
+priv fn Found.group(f: Found, at: u64) -> Option<(u64, u64)> { f.groups.get_cloned(at) ?? .None }
+
 /// Makes the matcher for a pattern, with the size of the pattern.
-priv fn new_matcher(p: Pattern) -> (regex.Pike, u64) fails { Fault } {
+priv fn new_matcher(p: Pattern) -> (PatternMatcher, u64) fails { Fault } {
+    if looks_around(p.text) {
+        let made = new_looking(p)?
+        let size = made.steps.len()
+        return (.Trying(made), size)
+    }
     let t = translate(p.text)?
     let start = if p.ignores_case && p.has_lines { "(?im)" } else if p.ignores_case { "(?i)" } else if p.has_lines { "(?m)" } else { "" }
     let parsed = try regex.parse_runtime("$start${t.text}")
     let .Ok(tree) = parsed else { fail problem("The pattern of the RegExp is wrong.") }
     let made = try regex.pike_from_parsed(tree)
     let .Ok(matcher) = made else { fail problem("The pattern of the RegExp is too large.") }
-    (matcher, t.size)
+    (.Quick(matcher), t.size)
 }
 
 priv fn pattern_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
@@ -82,12 +96,19 @@ priv enum SearchResult { Whether, Text, Matches }
 priv struct SearchKind { gives: SearchResult, finds_all: bool, size: u64 }
 
 /// Goes through the places where a pattern fits.
-priv fn search_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, matcher: regex.Pike, source: TextId, new: str, kind: SearchKind) -> Value fails { Fault } {
+priv fn search_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, matcher: PatternMatcher, source: TextId, new: str, kind: SearchKind) -> Value fails { Fault } {
     let length = source.len.to_u64()
     if (length + 1) * kind.size > MAX_SEARCH { fail problem("The text is too long for the pattern of the RegExp.") }
     let steps = 1 + (length + 1) * kind.size / MATCHER_STEPS
     charge_steps(mut m, ask, steps)?
-    let work = matcher.work()
+    let work: Vec<regex.PikeWork> = []
+    if matcher is .Quick(own) { work.push(own.work()) }
+    // The other matcher needs the text for itself, as the macro can be stopped meanwhile.
+    let text = ""
+    if matcher is .Trying(_) {
+        m.heap.check(length)?
+        text = m.heap.str_of(source).to_owned()
+    }
     let out = ""
     let items: Vec<Value> = [.LongLong(3)]
     let copied: u64 = 0
@@ -97,7 +118,18 @@ priv fn search_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, ma
     let bytes: u64 = 0
     let letters: u64 = 0
     while from <= length {
-        let .Some(found) = regex.captures_bytes(matcher, mut work, m.heap.str_of(source), from) else { break }
+        let place: Option<Found> = .None
+        match matcher {
+            .Quick(own) => {
+                if regex.captures_bytes(own, mut work[0], m.heap.str_of(source), from) is .Some(all) {
+                    let groups: Vec<Option<(u64, u64)>> = []
+                    for i in 0..all.len() { groups.push(all.group(i)) }
+                    place = .Some(Found { groups })
+                }
+            }
+            .Trying(own) => place = find_looking(mut m, ask, own, text, from)?
+        }
+        let .Some(found) = place else { break }
         let .Some(whole) = found.group(0) else { break }
         if whole.0 == whole.1 && whole.1 == last {
             // Nothing right after the last place is not another place.
@@ -169,7 +201,7 @@ priv fn new_match(mut h: Heap, id: u32, at: u64) -> Value fails { Fault } {
 }
 
 /// Adds the new text, with what was found in the places of `$$1`, `$$&`, and the like. Says whether it stayed below a size.
-priv fn insert_found(mut out: str, found: regex.Captures, text: str, new: str, most: u64) -> bool {
+priv fn insert_found(mut out: str, found: Found, text: str, new: str, most: u64) -> bool {
     let whole = found.group(0) ?? (0, 0)
     let from: u64 = 0
     for at in 0..new.len() {
@@ -207,6 +239,8 @@ priv fn insert_found(mut out: str, found: regex.Captures, text: str, new: str, m
 const DIGIT: str = "0-9"
 const WORD: str = "0-9A-Za-z_"
 const SPACE: str = "\\ \\t\\n\\r\\x0B\\x0C\\xA0\\x{FEFF}"
+
+priv fn unknown_parentheses() -> Fault { problem("A RegExp only knows (?:...), (?=...) and (?!...), and not others such as (?<=...).") }
 
 /// A pattern as the matcher reads it, and about how large it is.
 priv struct Translated {
@@ -255,9 +289,7 @@ priv fn translate(pattern: str) -> Translated fails { Fault } {
             t.text.push(if is_not { "[^" } else { "[" })
         } else if c == '(' {
             if at < pattern.len() && pattern.byte(at) == '?' {
-                if at + 1 >= pattern.len() || pattern.byte(at + 1) != ':' {
-                    fail problem("Patterns that look ahead or behind, such as (?=...) and (?!...), do not work here.")
-                }
+                if at + 1 >= pattern.len() || pattern.byte(at + 1) != ':' { fail unknown_parentheses() }
                 at += 2
                 t.text.push("(?:")
             } else { t.text.push_byte('(') }
@@ -347,8 +379,6 @@ priv fn translate_escape(mut t: Translated, pattern: str, at: u64, in_set: bool)
     if c == 'b' { t.text.push(if in_set { "\\x08" } else { "(?-u:\\b)" }) } else if c == 'B' && !in_set { t.text.push("(?-u:\\B)") } else if c == 't' || c == 'n' || c == 'r' || c == 'f' || c == 'v' {
         t.text.push_byte('\\')
         t.text.push_byte(c)
-    } else if c >= '1' && c <= '9' && !in_set {
-        fail problem("Patterns that use what they found before, such as \\1, do not work here.")
     } else if c == '0' { t.text.push("\\x00") } else if c == 'c' && next < pattern.len() && is_letter(pattern.byte(next)) {
         t.text.push("\\x${std.text.fmt_hex_u64_upper((pattern.byte(next) & 0x1F).to_u64(), 2)}")
         return next + 1

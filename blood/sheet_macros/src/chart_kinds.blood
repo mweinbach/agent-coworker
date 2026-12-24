@@ -5,6 +5,7 @@ const FLAT_CHARTS: str = "Charts with a depth or special outlines were made flat
 
 /// How a type of chart is made here: its name and stacking in the operations, and for lines and points whether they have marks,
 /// lines, and curves.
+@derive(Eq)
 struct ChartType { name: str, stacking: str, marks: bool, lines: bool, smooth: bool }
 
 fn ChartType.is_round(k: ChartType) -> bool { k.name == "pie" || k.name == "doughnut" }

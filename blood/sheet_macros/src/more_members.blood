@@ -1,0 +1,404 @@
+/// Members that few macros need, and those that recorded macros set to what they are anyway.
+///
+/// What would change something here that the app cannot do is told to the person, or is an error when the macro asks for it on purpose.
+namespace sheet_macros
+
+/// More settings of the application that a macro can change and read again, without an effect.
+const MORE_SETTINGS: [Setting; 48] = [
+    Setting { name: "alwaysusecleartype", first: .Bool(true) }
+    Setting { name: "autocorrecting", first: .Bool(true) }
+    Setting { name: "automationsecurity", first: .Long(1) }
+    Setting { name: "autopercententry", first: .Bool(true) }
+    Setting { name: "calculationinterruptkey", first: .Long(2) }
+    Setting { name: "chartdatapointtrack", first: .Bool(true) }
+    Setting { name: "commandunderlines", first: .Long(-4105) }
+    Setting { name: "constrainnumeric", first: .Bool(false) }
+    Setting { name: "controlcharacters", first: .Bool(false) }
+    Setting { name: "cursormovement", first: .Long(1) }
+    Setting { name: "dataentrymode", first: .Long(-4146) }
+    Setting { name: "defaultsaveformat", first: .Long(51) }
+    Setting { name: "defaultsheetdirection", first: .Long(-5003) }
+    Setting { name: "deferasyncqueries", first: .Bool(false) }
+    Setting { name: "displayformulaautocomplete", first: .Bool(true) }
+    Setting { name: "displayinsertoptions", first: .Bool(true) }
+    Setting { name: "displaynoteindicator", first: .Bool(true) }
+    Setting { name: "displaypasteoptions", first: .Bool(true) }
+    Setting { name: "displayrecentfiles", first: .Bool(true) }
+    Setting { name: "enableautocomplete", first: .Bool(true) }
+    Setting { name: "enablecheckfileextensions", first: .Bool(true) }
+    Setting { name: "enablelargeoperationalert", first: .Bool(true) }
+    Setting { name: "enablelivepreview", first: .Bool(true) }
+    Setting { name: "enablemacroanimations", first: .Bool(false) }
+    Setting { name: "enablesound", first: .Bool(false) }
+    Setting { name: "filevalidation", first: .Long(0) }
+    Setting { name: "flashfill", first: .Bool(true) }
+    Setting { name: "flashfillmode", first: .Bool(true) }
+    Setting { name: "formulabarheight", first: .Long(1) }
+    Setting { name: "generategetpivotdata", first: .Bool(true) }
+    Setting { name: "generatetablerefs", first: .Long(1) }
+    Setting { name: "highqualitymodeforgraphics", first: .Bool(false) }
+    Setting { name: "ignoreremoterequests", first: .Bool(false) }
+    Setting { name: "largeoperationcellthousandcount", first: .Long(33_554) }
+    Setting { name: "mappapersize", first: .Bool(true) }
+    Setting { name: "measurementunit", first: .Long(0) }
+    Setting { name: "pivottableselection", first: .Bool(false) }
+    Setting { name: "promptforsummaryinfo", first: .Bool(false) }
+    Setting { name: "rollzoom", first: .Bool(false) }
+    Setting { name: "showcharttipnames", first: .Bool(true) }
+    Setting { name: "showcharttipvalues", first: .Bool(true) }
+    Setting { name: "showdevtools", first: .Bool(true) }
+    Setting { name: "showmenufloaties", first: .Bool(false) }
+    Setting { name: "showselectionfloaties", first: .Bool(false) }
+    Setting { name: "showstartupdialog", first: .Bool(true) }
+    Setting { name: "showtooltips", first: .Bool(true) }
+    Setting { name: "transitionnavigkeys", first: .Bool(false) }
+    Setting { name: "warnonfunctionnameconflict", first: .Bool(false) }
+]
+
+fn no_effect(mut m: vba.Machine<Excel>, mut args: vba.Args) -> Option<vba.Value> {
+    let _ = args.all()
+    .Some(new_object(mut m, thing(DECORATION)))
+}
+
+fn more_application_get(mut m: vba.Machine<Excel>, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "usercontrol" | "mouseavailable" => .Some(.Bool(true))
+        "canplaysounds" | "canrecordsounds" | "recordrelative" | "issandboxed" | "arbitraryxmlsupportavailable" => .Some(.Bool(false))
+        // Only functions of Windows use these, and macros cannot call them.
+        "hwnd" | "hinstance" | "hinstanceptr" => .Some(.Long(0))
+        "calculationversion" => .Some(.Long(CALCULATION_VERSION))
+        "productcode" => .Some(new_text(mut m, ""))
+        "parent" => .Some(new_object(mut m, thing(APPLICATION)))
+        "autocorrect" | "errorcheckingoptions" | "multithreadedcalculation" | "spellingoptions" | "findformat" | "replaceformat" | "defaultweboptions" => no_effect(mut m, mut args)
+        "calculateuntilasyncqueriesdone" | "checkabort" | "onundo" | "onrepeat" | "macrooptions" | "help" | "saveworkspace" => {
+            let _ = args.all()
+            .Some(.Empty)
+        }
+        "undo" => { fail vba.Fault.with(1004, "A macro cannot undo what was done before it.") }
+        "repeat" => { fail vba.Fault.with(1004, "A macro cannot repeat what was done before it.") }
+        "thiscell" => { fail vba.Fault.with(1004, "Application.ThisCell is only there while a cell calculates a function of a macro.") }
+        "recentfiles" => { fail vba.refuse(mut m, "see which files were open (Application.RecentFiles)") }
+        "activeprinter" => { fail vba.refuse(mut m, "print (Application.ActivePrinter)") }
+        "mailsession" | "maillogon" | "maillogoff" | "mailsystem" => { fail vba.refuse(mut m, "use the internet or mail (Application.MailLogon)") }
+        "rtd" => { fail vba.refuse(mut m, "talk to other programs (Application.RTD)") }
+        "altstartuppath" | "networktemplatespath" => { fail vba.refuse(mut m, "use folders (Application.StartupPath)") }
+        "checkspelling" => { fail vba.Fault.with(1004, "Macros cannot check the spelling here.") }
+        _ => .None
+    }
+}
+
+/// The version of the part of Excel that calculates, as current files have it.
+const CALCULATION_VERSION: i32 = 191_029
+
+fn more_workbook_get(mut m: vba.Machine<Excel>, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "calculationversion" => .Some(.Long(CALCULATION_VERSION))
+        "defaulttablestyle" => .Some(setting_value(mut m, "book $name") ?? new_text(mut m, "TableStyleMedium2"))
+        "defaultpivottablestyle" => .Some(setting_value(mut m, "book $name") ?? new_text(mut m, "PivotStyleLight16"))
+        "displaydrawingobjects" => .Some(.Long(-4104))
+        "updatelinks" => .Some(.Long(1))
+        "savelinkvalues" | "checkcompatibility" => .Some(.Bool(name == "savelinkvalues"))
+        "precisionasdisplayed" | "final" | "readonlyrecommended" | "autosaveon" | "forcefullcalculation" | "removepersonalinformation" | "createbackup"
+        | "vbasigned" | "writereserved" | "excel8compatibilitymode" | "isinplace" | "keepchangehistory" | "highlightchangesonscreen"
+        | "inactivelistbordervisible" | "showpivotchartactivefields" | "showpivottablefieldlist" | "envelopevisible" => .Some(.Bool(false))
+        "deletenumberformat" | "resetcolors" | "refreshcontrols" => {
+            let _ = args.all()
+            .Some(.Empty)
+        }
+        "password" | "writepassword" => .Some(new_text(mut m, "********"))
+        "breaklink" | "changelink" | "openlinks" => { fail vba.refuse(mut m, "load data from outside (Workbook.UpdateLink)") }
+        "newwindow" => { fail vba.refuse(mut m, "open other windows (Workbook.NewWindow)") }
+        _ => .None
+    }
+}
+
+fn more_workbook_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "defaulttablestyle" | "defaultpivottablestyle" => {
+            let own = new_text(mut m, text_of(mut m, ask, value)?)
+            m.app.set(m.heap, "book $name", own)?
+        }
+        "autosaveon" | "displaydrawingobjects" | "createbackup" | "highlightchangesonscreen" | "inactivelistbordervisible" | "keepchangehistory"
+        | "showpivotchartactivefields" | "envelopevisible" => {}
+        "final" | "readonlyrecommended" => if truth_of(mut m, ask, value, false)? { fail vba.Fault.with(438, "Workbook.$name cannot be changed here.") }
+        "password" | "writepassword" => {
+            if !text_of(mut m, ask, value)?.is_empty() { fail vba.Fault.with(438, "Macros cannot give a file a password here. Protect the workbook with Workbook.Protect.") }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn more_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "enableoutlining" | "enableautofilter" | "enablepivottable" => .Some(setting_value(mut m, "$name $sheet") ?? .Bool(false))
+        "displayrighttoleft" | "transitionexpeval" | "transitionformentry" => .Some(.Bool(false))
+        "printedcommentpages" => .Some(.Long(0))
+        "clearcircles" | "cleararrows" => .Some(.Empty)
+        "circleinvalid" => {
+            vba.note(mut m, "Circles around values that a rule does not allow are not drawn here.")
+            .Some(.Empty)
+        }
+        "showdataform" => { fail vba.Fault.with(1004, "The form for the rows of a list cannot be opened here.") }
+        "checkspelling" => { fail vba.Fault.with(1004, "Macros cannot check the spelling here.") }
+        _ => .None
+    }
+}
+
+fn more_sheet_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "enableoutlining" | "enableautofilter" | "enablepivottable" => {
+            let is_on = truth_of(mut m, ask, value, false)?
+            m.app.set(m.heap, "$name $sheet", .Bool(is_on))?
+        }
+        "displayrighttoleft" => if truth_of(mut m, ask, value, false)? { fail vba.Fault.with(438, "Sheets always begin at the left here.") }
+        "transitionexpeval" | "transitionformentry" => {}
+        _ => { return false }
+    }
+    true
+}
+
+fn more_window_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "displayruler" | "displaywhitespace" | "enableresize" | "autofilterdategrouping" => .Some(.Bool(true))
+        "displayrighttoleft" => .Some(.Bool(false))
+        "gridlinecolor" | "splithorizontal" | "splitvertical" | "hwnd" => .Some(.Long(0))
+        "gridlinecolorindex" => .Some(.Long(AUTOMATIC))
+        "activesheetview" => .Some(new_object(mut m, thing(WINDOW)))
+        "sheetviews" => {
+            let _ = args.all()
+            .Some(new_object(mut m, thing(WINDOW)))
+        }
+        "sheet" => .Some(sheet_value(mut m, m.app.active))
+        "arrange" | "breaksidebyside" | "resetpositionssidebyside" => {
+            let _ = args.all()
+            .Some(.Empty)
+        }
+        // A point has a 72nd of an inch, and a pixel of the screen a 96th.
+        "pointstoscreenpixelsx" | "pointstoscreenpixelsy" => {
+            let given = args.bind(["points"])?
+            .Some(.Long(std.num.clamp(std.f64.round(number_of(mut m, ask, given[0])? / 0.75), -1e9, 1e9).to_i64().to_i32()))
+        }
+        "rangefrompoint" => {
+            let _ = args.all()
+            .Some(.Nothing)
+        }
+        _ => .None
+    }
+}
+
+fn more_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "addindent" | "hasrichdatatype" => .Some(.Bool(false))
+        "linkeddatatypestate" => .Some(.Long(0))
+        // The direction of the text follows from its letters.
+        "readingorder" => .Some(.Long(-5002))
+        "insertindent" => {
+            let given = args.bind(["insertamount"])?
+            let more = long_of(mut m, ask, given[0], 1)?.to_i64()
+            let old = alignment_get(mut m, range, "indentlevel")?
+            if old is .Null { fail vba.Fault.application("The cells have different indents. Set Range.IndentLevel instead.") }
+            let new = vba.to_long(m.heap, old)?.to_i64() + more
+            if new < 0 || new > 250 { fail vba.Fault.application("An indent is between 0 and 250.") }
+            look(mut m, ask, range, "indent", std.json.Value.from_i64(new))?
+            .Some(.Empty)
+        }
+        "rowdifferences" | "columndifferences" => {
+            let given = args.bind(["comparison"])?
+            let to = range_of_value(m.heap, given[0]) ?? fail vba.Fault.new(13)
+            .Some(differences(mut m, ask, range, m.app.book.ranges.first(to)?, name == "rowdifferences")?)
+        }
+        "createnames" => {
+            let given = args.bind(["top", "left", "bottom", "right"])?
+            let sides: Vec<bool> = []
+            for value in given { sides.push(truth_of(mut m, ask, value, false)?) }
+            create_names(mut m, ask, range, sides)?
+            .Some(.Bool(true))
+        }
+        "listnames" => {
+            list_names(mut m, ask, range)?
+            .Some(.Bool(true))
+        }
+        "calculate" => {
+            let _ = args.all()
+            m.app.book.moment.now = time_now(ask)
+            m.app.book.calculate_again()
+            .Some(.Empty)
+        }
+        "prefixcharacter" => {
+            let is_quoted = needs_quote(mut m, range)?
+            .Some(new_text(mut m, if is_quoted { "'" } else { "" }))
+        }
+        "allowedit" => {
+            let guarded = try m.app.book.guard_writes(m.app.book.ranges.sheet(range)?, m.app.book.ranges.all(range)?)
+            .Some(.Bool(guarded is .Ok(_)))
+        }
+        "usestandardheight" => {
+            let area = m.app.book.ranges.first(range)?
+            let index = index_of(m, range)?
+            let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[index]
+            for place in sheet.rows.range(area.top, area.bottom) {
+                if sheet.rows.row(place).height is .Some(own) { if own != usual_height(sheet) { return .Some(.Bool(false)) } }
+            }
+            .Some(.Bool(true))
+        }
+        "usestandardwidth" => {
+            let area = m.app.book.ranges.first(range)?
+            let index = index_of(m, range)?
+            let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[index]
+            let usual = sheet.default_col_width ?? 9.140625
+            for col in area.left..area.right + 1 {
+                if sheet.column(col) is .Some(own) { if own.width is .Some(width) { if std.f64.abs(width - usual) > 0.01 { return .Some(.Bool(false)) } } }
+            }
+            .Some(.Bool(true))
+        }
+        "flashfill" => { fail vba.Fault.application("Cells cannot be filled by example here. Use a formula, or Range.TextToColumns.") }
+        "copyfromrecordset" => { fail vba.refuse(mut m, "load data from outside (Range.CopyFromRecordset)") }
+        "checkspelling" => { fail vba.Fault.with(1004, "Macros cannot check the spelling here.") }
+        _ => .None
+    }
+}
+
+fn more_range_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, value: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        // It only matters for text that is spread over the whole width, which the app does not have.
+        "addindent" => { let _ = truth_of(mut m, ask, value, false)? }
+        "readingorder" => {
+            if long_of(mut m, ask, value, -5002)? == -5004 { vba.note(mut m, "The direction of a text follows from its letters here.") }
+        }
+        "usestandardheight" => {
+            if !truth_of(mut m, ask, value, false)? { return true }
+            let id = m.app.book.ranges.sheet(range)?
+            let height = usual_height(m.app.book.editor.book.sheets[index_of(m, range)?])
+            for area in m.app.book.ranges.all(range)? { m.app.book.size_rows(ask, id, area.top, area.bottom, NewSize { size: .Some(height) })? }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// What a cell has, where formulas are the same when they use cells at the same distance.
+fn told_content(sheet: sheet_model.Sheet, row: u32, col: u32) -> str {
+    let .Some(cell) = sheet.rows.cell(row, col) else { return "" }
+    if sheet.rows.formula(cell) is .Some(formula) { return "=${to_r1c1(formula.to_owned(), row, col)}" }
+    if cell.number() is .Some(v) { return "n$v" }
+    match cell.kind {
+        .Text => "t${sheet.rows.text(cell)}"
+        .Bool => if cell.bool() ?? false { "b1" } else { "b0" }
+        .Error => "e${(cell.error() ?? .Value).name()}"
+        _ => ""
+    }
+}
+
+/// The cells that have something else than the one of their row in the column of a cell, or of their column in its row.
+fn differences(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, to: sheet_model.Area, by_rows: bool) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    m.app.book.calculate()
+    let index = index_of(m, range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let used = m.app.book.editor.book.sheets[index].stored_area() ?? fail no_cells()
+    let found: Vec<sheet_model.Area> = []
+    for area in m.app.book.ranges.all(range)? {
+        // Everything outside of the used cells is empty, but may be compared with a cell that is not.
+        let seen = used.union(sheet_model.Area.cell(to.top, to.left)).intersect(area) ?? continue
+        vba.charge_steps(mut m, ask, seen.cells() / 2)?
+        for row in seen.top..=seen.bottom {
+            for col in seen.left..=seen.right {
+                let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[index]
+                let wanted = if by_rows { told_content(sheet, row, to.left) } else { told_content(sheet, to.top, col) }
+                if told_content(sheet, row, col) == wanted { continue }
+                let own = sheet_model.Area.cell(row, col)
+                let last = found.len()
+                if last > 0 && is_after(found[last - 1], own) { found[last - 1] = found[last - 1].union(own) } else { found.push(own) }
+                if found.len() > MAX_AREAS { fail vba.Fault.limit("The macro uses too much memory.") }
+            }
+        }
+    }
+    if found.is_empty() { fail no_cells() }
+    vba.charge_steps(mut m, ask, found.len() * found.len() / 64)?
+    areas_value(mut m, id, if found.len() < 1_000 { joined_areas(found) } else { found }, .Cells)?
+}
+
+/// A label as a name: other signs are lines, and a name begins with a letter.
+fn name_of_label(label: str) -> str {
+    let out = ""
+    for c in label.trim().chars() {
+        let is_sign = c < 128 && !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46)
+        if is_sign { out.push("_") } else { std.text.push_char(mut out, c) }
+    }
+    if out.is_empty() { return out }
+    let first = out.byte(0)
+    if first >= '0' && first <= '9' || first == '.' || sheet_model.Area.parse(out).is_some() { "_$out" } else { out }
+}
+
+/// Names the rows and columns of a range by the labels at its sides.
+fn create_names(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, sides: [bool]) fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let used = m.app.book.editor.book.sheets[index_of(m, range)?].stored_area() ?? return
+    area = used.intersect(area) ?? return
+    let inner = area
+    if sides[0] { inner.top += 1 }
+    if sides[1] { inner.left += 1 }
+    if sides[2] && inner.bottom > 0 { inner.bottom -= 1 }
+    if sides[3] && inner.right > 0 { inner.right -= 1 }
+    if inner.top > inner.bottom || inner.left > inner.right { fail vba.Fault.application("The range has only labels.") }
+    let labels: Vec<(sheet_model.Area, sheet_model.Area)> = []
+    for side in 0..4u64 {
+        if !sides[side] { continue }
+        if side % 2 == 0 {
+            let row = if side == 0 { area.top } else { area.bottom }
+            for col in inner.left..=inner.right { labels.push((sheet_model.Area.cell(row, col), sheet_model.Area.new(inner.top, col, inner.bottom, col))) }
+        } else {
+            let col = if side == 1 { area.left } else { area.right }
+            for row in inner.top..=inner.bottom { labels.push((sheet_model.Area.cell(row, col), sheet_model.Area.new(row, inner.left, row, inner.right))) }
+        }
+        vba.charge_steps(mut m, ask, labels.len())?
+    }
+    let sheet = sheet_formulas.quote_sheet(m.app.book.sheet_name(id)?)
+    for (label, cells) in labels {
+        let name = name_of_label(shown_text(mut m.app.book, id, label.top, label.left)?)
+        if name.is_empty() { continue }
+        let _ = define_name(mut m, ask, name, "=$sheet!${address_text(cells, Fixed {})}", NO_SHEET, false)?
+    }
+}
+
+/// Writes the names of the workbook into the cells from the first one on, each with what it stands for.
+fn list_names(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let area = m.app.book.ranges.first(range)?
+    let id = m.app.book.ranges.sheet(range)?
+    let found: Vec<(str, str)> = []
+    for n in m.app.book.editor.book.names { if !n.hidden && !n.name.starts_with("_xlnm.") { found.push((n.name.clone(), n.formula.clone())) } }
+    found.sort_by() { a, b => std.text.lower(a.0).cmp(std.text.lower(b.0)) }
+    vba.charge_steps(mut m, ask, found.len() * 4)?
+    for i in 0..found.len() {
+        let row = shifted(area.top, i.to_i64(), sheet_model.MAX_ROWS)?
+        m.app.book.write(ask, id, row, area.left, .Text(found[i].0.clone()))?
+        m.app.book.write(ask, id, row, shifted(area.left, 1, sheet_model.MAX_COLS)?, .Text("=${found[i].1}"))?
+    }
+}
+
+/// The object that a part belongs to.
+fn parent_of(mut m: vba.Machine<Excel>, t: vba.Thing) -> Option<vba.Value> {
+    match t.kind {
+        FONT | INTERIOR | BORDERS | AREAS | GRADIENT | CONDITIONS | VALIDATION => .Some(range_value(mut m, range_in(t)))
+        WORKBOOKS | WORKSHEET_FUNCTION => .Some(new_object(mut m, thing(APPLICATION)))
+        NAMES | STYLES | PROPERTIES | THEME | WINDOW => .Some(new_object(mut m, thing(WORKBOOK)))
+        TAB => .Some(sheet_value(mut m, t.id))
+        _ => .None
+    }
+}
+
+/// Whether a cell has a text that would be something else without a quote before it. The quote itself is only a sign for typing, which
+/// is not kept.
+fn needs_quote(mut m: vba.Machine<Excel>, range: Range) -> bool fails { vba.Fault } {
+    let area = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    let .Some(cell) = m.app.book.editor.book.sheets[index].rows.cell(area.top, area.left) else { return false }
+    if cell.kind != .Text || cell.has_formula() { return false }
+    let text = vba.to_str(m.heap, value_in(mut m, index, cell, false))?
+    let at = m.app.book.formats.place(m.app.book.editor.book.style(cell.style).number_format)
+    let typed = sheet_model.parse_typed_on(text, m.app.book.formats.at(at), m.app.book.editor.book.date1904, m.app.book.moment.now)
+    !(typed is .Text(own) && own == text)
+}

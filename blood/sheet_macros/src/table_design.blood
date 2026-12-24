@@ -61,6 +61,20 @@ fn show_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: s
     }
 }
 
+/// Whether the row of totals of a table takes the place of cells, which then go down.
+fn pushes_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt) -> bool fails { vba.Fault } {
+    if t.area.bottom + 1 >= sheet_model.MAX_ROWS { return false }
+    m.app.book.catch_up(ask)?
+    // Cells that only have a look make room too.
+    let row = t.area.bottom + 1
+    let rows: view sheet_model.Rows = m.app.book.editor.book.sheets[t.index].rows
+    for place in rows.range(row, row) {
+        for cell in rows.row(place).cells { if cell.column() >= t.area.left && cell.column() <= t.area.right { return true } }
+    }
+    let slide = m.app.book.editor.slide_of_rows(sheet_edit.TableRows { name: name_in_book(m, t) }) catch { sheet_edit.Error { .. } => { return false } }
+    slide.is_some()
+}
+
 /// Members of a table that are about its design, or that take it apart.
 fn table_design_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, name: str) -> vba.Value fails { vba.Fault } {
     let own: view sheet_model.Table = m.app.book.editor.book.sheets[t.index].tables[t.at]
@@ -105,7 +119,11 @@ fn table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64,
     }
     if !flag.is_empty() {
         let is_on = truth_of(mut m, ask, value, true)?
-        if name == "showtotals" && is_on { show_totals(mut m, ask, old)? } else { change_table(mut m, ask, old, flag, .Bool { value: is_on })? }
+        if name == "showtotals" && is_on {
+            let is_pushed = t.totals_rows == 0 && pushes_cells(mut m, ask, t)?
+            show_totals(mut m, ask, old)?
+            if is_pushed { m.app.book.let_follow(t.id, sheet_edit.Slide.of(row_of(t.area, t.area.bottom + 1), .Down)) }
+        } else { change_table(mut m, ask, old, flag, .Bool { value: is_on })? }
         if name == "showtotals" && t.area.bottom + 1 < sheet_model.MAX_ROWS {
             let totals = row_of(t.area, if t.totals_rows > 0 { t.area.bottom } else { t.area.bottom + 1 })
             if is_on != (t.totals_rows > 0) { m.app.book.remember_touched(t.id, totals) }

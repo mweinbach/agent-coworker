@@ -87,7 +87,8 @@ priv fn calculate_plain<A: Application>(mut m: Machine<A>, ask: Request -> Reply
     let left = plain(mut m, ask, a)?
     let right = plain(mut m, ask, b)?
     // How declarations say that a number and a text are compared only matters when it is one of each.
-    let mixed: Mixed = if (left is .Text(_)) != (right is .Text(_)) { unpacked_mixed(x) } else { .ByKind }
+    let mixed = unpacked_mixed(x)
+    if mixed != .Declared && (left is .Text(_)) == (right is .Text(_)) { mixed = .ByKind }
     calculate(mut m.heap, unpacked_operator(x), left, right, x >= 128, mixed)?
 }
 

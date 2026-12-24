@@ -486,7 +486,59 @@ fn settle_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) fails 
     let sheet = m.app.book.sheet_name(open.sheet)?
     vba.charge_steps(mut m, ask, weight_of(open.pivot) / 8)?
     let made = open.operation(m.app.book.editor.book.pivot_caches[open.pivot.cache.to_u64()], sheet)
-    if made is .Some(op) { apply_pivot(mut m, ask, op.clone())? }
+    if made is .Some(op) {
+        let done = try apply_pivot(mut m, ask, op.clone())
+        if done is .Err(fault) {
+            apply_pivot_parts(mut m, ask, op)?
+            fail fault.clone()
+        }
+        m.app.tell(.Pivot(open.part))
+    }
+}
+
+/// Applies the changes in an operation for a pivot table one after the other, after they were not possible together. Those that are
+/// possible stay, as each of them was a statement that went well.
+fn apply_pivot_parts(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, op: std.json.Value) fails { vba.Fault } {
+    let .Object { keys, values } = op else { return }
+    let parts: Vec<std.json.Value> = []
+    // Where the fields are is one change.
+    let places = new_op("change_pivot")
+    let has_places = false
+    for i in 0..keys.len() {
+        match keys[i] {
+            "op" | "name" | "sheet" => {}
+            "rows" | "columns" | "filters" => {
+                has_places = true
+                places.put(keys[i], values[i])
+            }
+            "fields" => {
+                if values[i] is .Object { keys: names, values: changes } {
+                    for j in 0..names.len() {
+                        let one = std.json.object()
+                        one.push(names[j], changes[j])
+                        let part = new_op("change_pivot")
+                        part.put("fields", one.finish())
+                        parts.push(part.done())
+                    }
+                }
+            }
+            _ => {
+                let part = new_op("change_pivot")
+                part.put(keys[i], values[i])
+                parts.push(part.done())
+            }
+        }
+    }
+    let all: Vec<std.json.Value> = if has_places { [places.done()] } else { [] }
+    for part in parts { all.push(part.clone()) }
+    if all.len() < 2 { return }
+    for part in mut all {
+        for key in ["name", "sheet"] { if op.get_view(key) is .Some(value) { set_field(mut part, key, value.clone()) } }
+        vba.charge_steps(mut m, ask, 1)?
+        // The macro hears of the change that failed, and the others are made as far as they can be.
+        let done = try apply_pivot(mut m, ask, part.clone())
+        if done is .Err(_) { continue }
+    }
 }
 
 /// Settles the changed pivot table before anything else is used. Naming another part of the same or another pivot table does not count.

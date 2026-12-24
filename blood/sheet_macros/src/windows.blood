@@ -116,7 +116,7 @@ fn window_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: st
         "close" => { fail vba.refuse(mut m, "close workbooks (Window.Close)") }
         "newwindow" => { fail vba.refuse(mut m, "open other windows (Window.NewWindow)") }
         "printout" | "printpreview" => { fail vba.refuse(mut m, "print (Window.PrintOut)") }
-        _ => { fail no_member() }
+        _ => more_window_get(mut m, ask, name, mut args)? ?? fail no_member()
     }
 }
 
@@ -184,7 +184,8 @@ fn window_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: st
             m.app.unset("splitcolumn")
         }
         "windowstate" | "width" | "height" | "left" | "top" | "caption" | "tabratio" | "visible" | "enableresize" | "displayoutline" | "displayrulers"
-        | "displayhorizontalscrollbar" | "displayverticalscrollbar" | "displaywhitespace" | "autofilterdategrouping" | "displayrighttoleft" => {}
+        | "displayhorizontalscrollbar" | "displayverticalscrollbar" | "displaywhitespace" | "displayruler" | "autofilterdategrouping" | "displayrighttoleft"
+        | "gridlinecolor" | "gridlinecolorindex" | "splithorizontal" | "splitvertical" => {}
         _ => { fail no_member() }
     }
 }

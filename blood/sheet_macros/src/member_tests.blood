@@ -1,0 +1,194 @@
+/// Members that recorded macros and those of other people use, with what Excel gives for them.
+namespace sheet_macros
+
+test "rules for the look of cells are read, moved, and changed" {
+    let made = "Range(\"A1:A5\").FormatConditions.Add xlCellValue, xlGreater, \"=5\"
+Range(\"A1:A5\").FormatConditions.Add xlExpression, , \"=A1=3\"\nRange(\"A1:A5\").FormatConditions.AddTop10
+Set f = Range(\"A1:A5\").FormatConditions\n"
+    let show = "\nFor Each c In f\nDebug.Print c.Type & \" \" & c.Priority\nNext"
+    for (code, wanted) in [
+        ("", "1 1|2 2|5 3"), ("f(3).SetFirstPriority", "5 1|1 2|2 3"), ("f(1).SetLastPriority", "2 1|5 2|1 3"), ("f(2).Priority = 1", "2 1|1 2|5 3")
+        ("f(2).Delete", "1 1|5 2"), ("f(1).Modify xlCellValue, xlLess, 7\nDebug.Print f(1).Operator & f(1).Formula1", "6=7|1 1|2 2|5 3")
+        ("f(1).ModifyAppliesToRange Range(\"A1:B9\")\nDebug.Print Range(\"B9\").FormatConditions(1).AppliesTo.Address", "$$A$$1:$$B$$9|1 1|2 2|5 3")
+    ] { assert printed("", "$made$code$show")? == wanted }
+    let own = "{\"op\":\"conditional_format\",\"range\":\"Data!C1:C5\",\"rule\":{\"type\":\"cell\",\"operator\":\"between\",\"value\":3,\"value2\":\"=B1\"},\"format\":{\"bold\":true}}"
+    let read = "Set c = Range(\"C1\").FormatConditions(1)\nDebug.Print c.Type & c.Operator & c.Formula1 & c.Formula2 & c.AppliesTo.Address & c.Font.Bold"
+    assert printed(own, read)? == "11=3=B1$$C$$1:$$C$$5True"
+    assert printed(own, "Set c = Range(\"C1\").FormatConditions(1)\nDebug.Print IsNull(c.Interior.Color) & c.Borders(xlLeft).LineStyle\nc.Font.Bold = False")? == "True-4142|438: Macros can only change conditional formats that they added."
+    assert printed(own, "Cells.FormatConditions.Delete\nDebug.Print Cells.FormatConditions.Count")? == " 0 "
+}
+
+test "rules for periods, blanks, and errors are made" {
+    for rule in ["xlTimePeriod, DateOperator:=xlThisMonth", "xlTimePeriod, DateOperator:=xlLast7Days", "xlNoErrorsCondition", "xlErrorsCondition", "xlBlanksCondition", "xlNoBlanksCondition"] {
+        assert printed("", "Range(\"A1\").FormatConditions.Add Type:=$rule\nRange(\"A1\").FormatConditions(1).Interior.Color = vbRed\nDebug.Print Cells.FormatConditions.Count & Range(\"A1\").FormatConditions(1).Interior.Color")? == "1255"
+    }
+    let borders = "Range(\"A1\").FormatConditions.Add xlExpression, , \"=TRUE\"\nWith Range(\"A1\").FormatConditions(1).Borders(xlBottom)\n.LineStyle = xlContinuous\n.Color = 255\nEnd With
+Debug.Print Range(\"A1\").FormatConditions(1).Borders(xlBottom).Color"
+    assert printed("", borders)? == " 255 "
+}
+
+test "numbers of Excel are known by their names" {
+    let all = "Debug.Print xlThisMonth & \" \" & xlConditionValueAutomaticMin & \" \" & xlRangeAutoFormatClassic1 & \" \" & xlPasteAllMergingConditionalFormats"
+    assert printed("", "Option0 = 1\n$all")? == "9 6 1 14"
+}
+
+test "settings of the app and of windows can be set and read" {
+    let code = "With Application\n.EnableSound = True\n.GenerateGetPivotData = False\n.FindFormat.Clear\n.AutoCorrect.ReplaceText = False\nDebug.Print .EnableSound & .GenerateGetPivotData & .Hwnd\nEnd With
+With ActiveWorkbook\n.DefaultTableStyle = \"TableStyleLight1\"\nDebug.Print .DefaultTableStyle & .Final & (.ActiveChart Is Nothing)\nEnd With
+ActiveSheet.EnableOutlining = True\nDebug.Print ActiveSheet.EnableOutlining & ActiveSheet.EnableAutoFilter & ActiveWindow.PointsToScreenPixelsX(72)"
+    assert printed("", code)? == "TrueFalse0|TableStyleLight1FalseTrue|TrueFalse96"
+    assert printed("", "ActiveWorkbook.Password = \"x\"")? == "438: Macros cannot give a file a password here. Protect the workbook with Workbook.Protect."
+    assert printed("", "Application.Undo")? == "1004: A macro cannot undo what was done before it."
+    assert printed("", "ActiveSheet.DisplayRightToLeft = True")? == "438: Sheets always begin at the left here."
+}
+
+test "ranges know their indents, usual sizes, and differences" {
+    let indents = "Range(\"A1\").AddIndent = False\nRange(\"A1\").ReadingOrder = xlContext\nRange(\"A1\").InsertIndent 3\nRange(\"A1\").InsertIndent -1\nDebug.Print Range(\"A1\").IndentLevel\nRange(\"A1\").InsertIndent -9"
+    assert printed("", indents)? == " 2 |1004: An indent is between 0 and 250."
+    let sizes = "Rows(1).RowHeight = 40\nColumns(1).ColumnWidth = 30\nRange(\"A1\").UseStandardWidth = False\nDebug.Print Range(\"A1\").UseStandardHeight & Range(\"A1\").UseStandardWidth & Columns(1).ColumnWidth
+Rows(1).UseStandardHeight = True\nColumns(1).UseStandardWidth = True\nDebug.Print Range(\"A1\").UseStandardHeight & Range(\"A1\").UseStandardWidth & Rows(1).RowHeight"
+    assert printed("", sizes)? == "FalseFalse30|TrueTrue15"
+    let table = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[1,2,3],[1,5,3],[9,9,9]]}"
+    let different = "Debug.Print Range(\"A1:C3\").RowDifferences(Range(\"A1\")).Address & \" \" & Range(\"A1:C3\").ColumnDifferences(Range(\"A1\")).Address\nRange(\"A3:C3\").RowDifferences Range(\"A3\")"
+    assert printed(table, different)? == "$$B$$1:$$C$$2 $$B$$2,$$A$$3:$$C$$3|1004: No cells were found."
+}
+
+test "names are made from labels and listed" {
+    let table = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"Q1 sales\",\"2024\"],[1,2],[3,4]]}"
+    let code = "Range(\"A1:B3\").CreateNames Top:=True\nDebug.Print Application.Sum(Range(\"Q1_sales\")) & Range(\"_2024\").Address\nRange(\"D1\").ListNames\nDebug.Print Range(\"D1\").Value & Range(\"E2\").Value"
+    assert printed(table, code)? == "4$$B$$2:$$B$$3|_2024=Data!$$A$$2:$$A$$3"
+}
+
+test "a link into an empty cell shows where it leads" {
+    let code = "ActiveSheet.Hyperlinks.Add Range(\"B1\"), \"https://example.com/a\"\nActiveSheet.Hyperlinks.Add Range(\"B2\"), \"\", \"Other!A1\"\nActiveSheet.Hyperlinks.Add Range(\"A1\"), \"https://example.com/b\"
+Debug.Print Range(\"B1\").Value & \" \" & Range(\"B2\").Value & \" \" & Range(\"A1\").Value"
+    assert printed(THREE, code)? == "https://example.com/a Other!A1 3"
+}
+
+test "what a search by format cannot do is said" {
+    let refused = "1004: Cells cannot be found or replaced by their format here (SearchFormat, ReplaceFormat). Go through the cells and compare their format."
+    assert printed(THREE, "Set c = Cells.Find(3, SearchFormat:=True)")? == refused
+    assert printed(THREE, "Cells.Replace 3, 4, ReplaceFormat:=True")? == refused
+    assert printed(THREE, "Cells.Replace 3, 4, SearchFormat:=False, ReplaceFormat:=False\nDebug.Print Range(\"A1\").Value")? == " 4 "
+}
+
+test "an address with the file has quotes only when names need them" {
+    assert printed("", "Debug.Print Range(\"A1\").Address(External:=True)")? == "[Test.xlsm]Data!$$A$$1"
+    assert printed("", "ActiveSheet.Name = \"My data\"\nDebug.Print Range(\"A1\").Address(0, 0, External:=True)")? == "'[Test.xlsm]My data'!A1"
+}
+
+test "parts know what they belong to" {
+    let code = "Debug.Print Range(\"B2\").Font.Parent.Address & Range(\"C3\").Interior.Parent.Address & ActiveSheet.Tab.Parent.Name & ActiveWorkbook.Names.Parent.Name"
+    assert printed("", code)? == "$$B$$2$$C$$3DataTest.xlsm"
+}
+
+test "references of a formula are fixed or not as wanted" {
+    let shown = "Debug.Print Application.ConvertFormula(\"=A1+Other!$$B2:C$$3\", xlA1, xlA1, @)"
+    for (kind, wanted) in [("xlAbsolute", "=$$A$$1+Other!$$B$$2:$$C$$3"), ("xlRelative", "=A1+Other!B2:C3"), ("xlAbsRowRelColumn", "=A$$1+Other!B$$2:C$$3"), ("xlRelRowAbsColumn", "=$$A1+Other!$$B2:$$C3")] {
+        assert printed("", shown.replace("@", kind))? == wanted
+    }
+    assert printed("", "Debug.Print Application.ConvertFormula(\"=R[1]C\", xlR1C1, xlR1C1, xlAbsolute, Range(\"B2\"))")? == "=R3C2"
+}
+
+test "cells that show money are read as Currency" {
+    for (format, wanted) in [("$$#,##0.00", "Currency 1.2346  1.23456 "), ("0.00", "Double 1.23456  1.23456 "), ("[$$€-407] 0.00", "Double 1.23456  1.23456 ")] {
+        let code = "Range(\"A1\").Value = 1.23456\nRange(\"A1\").NumberFormat = \"$format\"\nDebug.Print TypeName(Range(\"A1\").Value); Range(\"A1\").Value; Range(\"A1\").Value2"
+        assert printed("", code)?.replace("  ", " ") == wanted.replace("  ", " ")
+    }
+    assert printed("", "Range(\"A1\").Value = 1E+20\nRange(\"A1\").NumberFormat = \"$$0\"\nDebug.Print TypeName(Range(\"A1\").Value)")? == "Double"
+}
+
+test "a validation says whether cells have what it allows" {
+    let show = "\nFor Each c In Range(\"A1:A4\")\nDebug.Print c.Validation.Value\nNext\nDebug.Print Range(\"A1:A4\").Validation.Value"
+    let fill = "Range(\"F1:F2\").Value = 3\nRange(\"A1\").Value = 3\nRange(\"A2\").Value = 2.5\nRange(\"A3\").Value = \"x\"\nRange(\"A1:A4\").Validation.Add "
+    for (rule, wanted) in [
+        ("xlValidateList, , , \"=$$F$$1:$$F$$2\"", "True|False|False|True|False"), ("xlValidateList, , , \"3, x\"", "True|False|True|True|False")
+        ("xlValidateWholeNumber, , xlBetween, \"1\", \"=F1\"", "True|False|False|True|False"), ("xlValidateDecimal, , xlGreater, \"2\"", "True|True|False|True|False")
+        ("xlValidateTextLength, , xlLess, \"9\"", "True|True|True|True|True"), ("xlValidateCustom, , , \"=ISNUMBER(A1)\"", "True|True|False|True|False")
+    ] { assert printed("", "$fill$rule$show")? == wanted }
+    // Blank cells below everything that is used are not looked at one by one.
+    let blank = "Columns(1).Validation.Add xlValidateWholeNumber, , xlGreater, \"0\"\n"
+    assert printed("", "${blank}Debug.Print Columns(1).Validation.Value")? == "True"
+    assert printed("", "${blank}Columns(1).Validation.IgnoreBlank = False\nDebug.Print Columns(1).Validation.Value")? == "False"
+}
+
+test "random numbers are others each time" {
+    let set = "Range(\"A1\").Formula = \"=RAND()\"\nRange(\"A2\").Formula = \"=A1*2\"\nx = Range(\"A1\").Value\n"
+    for step in ["Application.Calculate", "ActiveSheet.Calculate", "Range(\"A1\").Calculate", "Range(\"C1\").Value = 1", "Application.CalculateFull"] {
+        assert printed("", "$set$step\nDebug.Print (x = Range(\"A1\").Value) & (Range(\"A2\").Value = Range(\"A1\").Value * 2)")? == "FalseTrue"
+    }
+    assert printed("", "${set}Debug.Print x = Range(\"A1\").Value")? == "True"
+    let dice = "Set c = CreateObject(\"Scripting.Dictionary\")\nFor i = 1 To 100\nc(WorksheetFunction.RandBetween(1, 6)) = 1\nNext\nDebug.Print c.Count & ([RAND()] = [RAND()])"
+    assert printed("", dice)? == "6False"
+    assert printed("", "Debug.Print WorksheetFunction.USDollar(1234.5) & WorksheetFunction.Bitand(6, 3) & WorksheetFunction.IsoWeekNum(45000)")? == "$$1,234.50211"
+}
+
+test "text that is put into cells is read as if typed today" {
+    let code = "Range(\"A1\").Value = \"3/4\"\nRange(\"A2\").Value = \"Mar 2024\"\nRange(\"A3\").Value = \"'3/4\"\nRange(\"A4\").Value = \"'a\"
+For Each c In Range(\"A1:A4\")\nDebug.Print c.Value & c.NumberFormat & c.PrefixCharacter\nNext"
+    assert printed("", code)? == "3/4/2025d-mmm|3/1/2024mmm-yy|3/4General'|aGeneral"
+}
+
+test "circles of formulas are calculated when the macro wants it" {
+    let code = "Debug.Print Application.Iteration & Application.MaxIterations & Application.MaxChange\nRange(\"B1\").Formula = \"=(B1+10)/2\"\nDebug.Print IsEmpty(Range(\"B1\").Value)
+Application.MaxIterations = 200\nApplication.MaxChange = 0.000001\nApplication.Iteration = True\nDebug.Print Round(Range(\"B1\").Value, 3) & Application.MaxIterations
+Application.Iteration = False\nDebug.Print Application.Iteration\nApplication.MaxIterations = 40000"
+    assert printed("", code)? == "False1000.001|True|10200|False|1004: MaxIterations goes from 1 to 32767."
+}
+
+test "a range that may be edited moves with its password" {
+    let code = "Set r = ActiveSheet.Protection.AllowEditRanges.Add(\"In\", Range(\"B2:B5\"), \"pw\")\nSet r.Range = Range(\"C2:C5\")\nDebug.Print r.Range.Address\nActiveSheet.Protect\nRange(\"C2\").Value = 1"
+    assert printed("", code)?.starts_with("$$C$$2:$$C$$5|1004: ")
+}
+
+test "a workbook knows whether it was changed since it was saved" {
+    let code = "Debug.Print ThisWorkbook.Saved\nRange(\"A1\").Font.Bold = True\nDebug.Print ThisWorkbook.Saved\nThisWorkbook.Saved = True\nDebug.Print ThisWorkbook.Saved
+ActiveSheet.Shapes.AddShape 1, 1, 1, 9, 9\nDebug.Print ThisWorkbook.Saved\nThisWorkbook.Save\nDebug.Print ThisWorkbook.Saved\nThisWorkbook.Saved = False\nDebug.Print ThisWorkbook.Saved"
+    assert printed("", code)? == "True|False|True|False|True|False"
+}
+
+test "buttons stay buttons under other names, and tell their macro with its file" {
+    let code = "Set b = ActiveSheet.Buttons.Add(1, 1, 50, 20)\nb.Name = \"go\"\nb.OnAction = \"Main\"
+Debug.Print ActiveSheet.Buttons.Count & ActiveSheet.Buttons(\"go\").OnAction & ActiveSheet.TextBoxes.Count\nb.OnAction = b.OnAction\nDebug.Print b.OnAction\nb.OnAction = \"\"\nDebug.Print b.OnAction"
+    assert printed("", code)? == "1Test.xlsm!Main0|Test.xlsm!Main|"
+}
+
+test "values of a pivot table are found when their names end with a space" {
+    let data = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"Region\",\"Amount\"],[\"North\",5],[\"South\",7],[\"North\",1]]}"
+    let code = "Set t = ActiveWorkbook.PivotCaches.Create(xlDatabase, \"Data!R1C1:R4C2\").CreatePivotTable(Sheets(\"Other\").Range(\"A3\"), \"P\")
+t.PivotFields(\"Region\").Orientation = xlRowField\nt.AddDataField t.PivotFields(\"Amount\"), \"Amount \", xlSum
+Debug.Print t.GetPivotData(\"Amount \", \"Region\", \"North\").Value & t.GetPivotData(\"Amount \").Value & t.GrandTotalName"
+    assert printed(data, code)? == "613Grand Total"
+}
+
+test "fields, items, and values of a pivot table know their cells" {
+    let data = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"Region\",\"Rep\",\"Year\",\"Amount\"],[\"North\",\"Ann\",2023,100],[\"South\",\"Bob\",2023,250],[\"North\",\"Bob\",2024,75],[\"East\",\"Ann\",2024,310],[\"South\",\"Ann\",2024,40]]}"
+    let made = "Set t = ActiveWorkbook.PivotCaches.Create(xlDatabase, \"Data!R1C1:R6C4\").CreatePivotTable(Sheets(\"Other\").Range(\"A3\"), \"P\")
+t.PivotFields(\"Region\").Orientation = xlRowField\nt.PivotFields(\"Rep\").Orientation = xlRowField\nt.PivotFields(\"Year\").Orientation = xlColumnField
+t.AddDataField t.PivotFields(\"Amount\"), \"Sum\", xlSum\nSet g = t.PivotFields(\"Region\")\nSet s = g.PivotItems(\"South\")\nSet y = t.PivotFields(\"Year\")\n"
+    let cells = "Debug.Print g.LabelRange.Address(0, 0) & \" \" & g.DataRange.Address(0, 0) & \" \" & s.LabelRange.Address(0, 0) & \" \" & s.DataRange.Address(0, 0)\n"
+    // Labels of compact rows share one column, and those of tabular rows stand beside each other.
+    assert printed(data, "$made$cells")? == "A4 A5,A7,A10 A10 B10:D12"
+    assert printed(data, "${made}t.RowAxisLayout xlTabularRow\n$cells")? == "A4 A5,A7,A10 A10 C10:E11"
+    assert printed(data, "${made}t.RowAxisLayout xlTabularRow\nt.RepeatAllLabels xlRepeatLabels\n$cells")? == "A4 A5,A7:A8,A10:A11 A10:A11 C10:E11"
+    assert printed(data, "${made}Debug.Print y.DataRange.Address(0, 0) & \" \" & y.PivotItems(\"2024\").DataRange.Address(0, 0)")? == "B4:C4 C5:C13"
+    let filter = "y.Orientation = xlPageField\nDebug.Print y.LabelRange.Address(0, 0) & y.DataRange.Address(0, 0)\nDebug.Print y.PivotItems(\"2024\").DataRange.Address"
+    assert printed(data, "$made$filter")? == "A1B1|1004: The pivot table does not show this now, so it has no cells."
+    let values = "y.Orientation = xlHidden\nt.AddDataField t.PivotFields(\"Amount\"), \"Count\", xlCount\nt.RowAxisLayout xlTabularRow
+Set c = t.PivotFields(\"Count\")\nDebug.Print c.LabelRange.Address(0, 0) & \" \" & c.DataRange.Address(0, 0)\n"
+    assert printed(data, "$made$values")? == "D3 D4:D12"
+}
+
+test "a field of a pivot table lists its visible and its hidden items" {
+    let data = "{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[[\"Region\",\"Amount\"],[\"North\",5],[\"South\",7],[\"East\",1]]}"
+    let code = "Set t = ActiveWorkbook.PivotCaches.Create(xlDatabase, \"Data!R1C1:R4C2\").CreatePivotTable(Sheets(\"Other\").Range(\"A3\"), \"P\")
+Set f = t.PivotFields(\"Region\")\nDebug.Print f.VisibleItems.Count & f.HiddenItems.Count\nf.Orientation = xlRowField\nf.PivotItems(\"South\").Visible = False
+For Each i In f.VisibleItems\nn = n & i.Name\nNext\nDebug.Print n & f.HiddenItems.Count & f.HiddenItems(1).Name & t.PivotCache.RecordCount\nDebug.Print f.VisibleItems(\"South\").Name"
+    assert printed(data, code)? == "30|EastNorth1South3|1004: The field \"Region\" has no item \"South\"."
+}
+
+test "all charts of a sheet get a size at once" {
+    let made = "For i = 1 To 2\nActiveSheet.ChartObjects.Add 10, 10, 100 * i, 80\nNext\nSet c = ActiveSheet.ChartObjects\n"
+    let code = "${made}c.Width = 150\nc.Height = 90\nDebug.Print c(1).Width & c(2).Width & c(2).Height & c.Width\nc.Visible = False\nDebug.Print CBool(c(2).Visible) & c.Count"
+    assert printed("", code)? == "15015090150|False2"
+}

@@ -1,0 +1,104 @@
+/// Whether what is in cells is what their rules allow, which is `Validation.Value`.
+namespace sheet_macros
+
+/// The most cells that are looked at in one call.
+const MOST_CHECKED: u64 = 100_000
+
+/// A comparison of a number with the limits of a rule, as a formula.
+fn compared(rule: sheet_model.Validation, number: str, first: str, second: str) -> str {
+    match rule.operator {
+        "notBetween" => "OR($number<($first),$number>($second))"
+        "equal" => "$number=($first)"
+        "notEqual" => "$number<>($first)"
+        "greaterThan" => "$number>($first)"
+        "lessThan" => "$number<($first)"
+        "greaterThanOrEqual" => "$number>=($first)"
+        "lessThanOrEqual" => "$number<=($first)"
+        _ => "AND($number>=($first),$number<=($second))"
+    }
+}
+
+/// A formula that is true when a cell has what a rule allows, or none when the rule allows everything.
+fn rule_test(rule: sheet_model.Validation, row: u32, col: u32) -> Option<str> {
+    let cell = "${sheet_model.col_name(col)}${row + 1}"
+    // The formulas are written for the first cell of the rule.
+    let from = rule.areas[0]
+    for own in rule.areas { from = from.union(own) }
+    let (rows, cols) = (row.to_i64() - from.top.to_i64(), col.to_i64() - from.left.to_i64())
+    let first = sheet_formulas.wrapping_shift(rule.formula1 ?? "", rows, cols)
+    let second = sheet_formulas.wrapping_shift(rule.formula2 ?? "0", rows, cols)
+    if first.is_empty() { return .None }
+    match rule.kind {
+        "whole" => .Some("IF(ISNUMBER($cell),AND($cell=INT($cell),${compared(rule, cell, first, second)}),FALSE)")
+        "decimal" | "date" | "time" => .Some("IF(ISNUMBER($cell),${compared(rule, cell, first, second)},FALSE)")
+        "textLength" => .Some(compared(rule, "LEN($cell)", first, second))
+        "list" => .Some("SUMPRODUCT(--(($first)=$cell))>0")
+        "custom" => .Some(first)
+        _ => .None
+    }
+}
+
+/// Whether all cells of a range have what their rules allow.
+fn has_allowed(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> bool fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    m.app.book.calculate()
+    let index = index_of(m, range)?
+    let own = m.app.book.ranges.all(range)?
+    let used = m.app.book.editor.book.sheets[index].stored_area()
+    let rules = m.app.book.editor.book.sheets[index].validations.clone()
+    vba.charge_steps(mut m, ask, rules.len() * (1 + own.len() / 8))?
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let looked: u64 = 0
+    for rule in rules {
+        for area in rule.areas {
+            for wanted in own {
+                let .Some(both) = area.intersect(wanted) else { continue }
+                // Cells behind the last one that is used are empty. A formula for them is not tried.
+                let seen: Option<sheet_model.Area> = if used is .Some(all) { both.intersect(all) } else { .None }
+                let count = if seen is .Some(cells) { cells.cells() } else { 0 }
+                if count < both.cells() && !rule.ignore_blank && rule.kind != "none" && rule.kind != "custom" { return false }
+                looked += count
+                if looked > MOST_CHECKED { fail vba.Fault.application("These are too many cells to check at once.") }
+                let .Some(cells) = seen else { continue }
+                for row in cells.top..=cells.bottom {
+                    vba.charge_steps(mut m, ask, cells.cols().to_u64() * 64)?
+                    for col in cells.left..=cells.right { if !is_allowed(mut m, mut calculator, index, rule, CellAt { row, col })? { return false } }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_allowed(mut m: vba.Machine<Excel>, mut calculator: sheet_formulas.Calculator, index: u64, rule: sheet_model.Validation, at: CellAt) -> bool fails { vba.Fault } {
+    let cell = m.app.book.editor.book.sheets[index].rows.cell(at.row, at.col)
+    let is_blank = match cell { .Some(own) => own.is_empty(), .None => true }
+    if is_blank && (rule.ignore_blank || rule.kind != "custom") { return rule.ignore_blank || rule.kind == "none" }
+    if rule.kind == "list" {
+        if quoted_choices(rule.formula1 ?? "") is .Some(choices) {
+            let text = if cell is .Some(own) { vba.to_str(m.heap, value_in(mut m, index, own, false))? } else { "" }
+            for choice in choices.replace("\"\"", "\"").split(",") { if choice.trim() == text.trim() { return true } }
+            return false
+        }
+    }
+    let .Some(formula) = rule_test(rule, at.row, at.col) else { return true }
+    let key = sheet_formulas.Key.new(index.to_u32(), at.row, at.col)
+    let .Some(answer) = calculator.answer(m.app.book.editor.book, key, formula) else { return false }
+    let found: Option<sheet_model.Value> = match answer {
+        .Values(array) => array.data.get_cloned(0)
+        .Cells(places) => {
+            if places.is_empty() { .None } else {
+                let place = places[0]
+                match m.app.book.editor.book.sheets[place.sheet.to_u64()].rows.cell(place.area.top, place.area.left) {
+                    .Some(own) => if own.bool() is .Some(is_true) { .Some(.Bool(is_true)) } else if own.number() is .Some(v) { .Some(.Number(v)) } else { .None }
+                    .None => .None
+                }
+            }
+        }
+    }
+    match found {
+        .Some(.Bool(is_true)) => is_true
+        .Some(.Number(v)) => v != 0.0
+        _ => false
+    }
+}

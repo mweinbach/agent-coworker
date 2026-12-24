@@ -9,8 +9,13 @@ fn get_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.T
     if name == "application" { return m.heap.new_thing(thing(APPLICATION)) }
     // Who made it does not matter to a macro.
     if name == "creator" { return .Long(CREATOR) }
+    if name == "parent" { if parent_of(mut m, t) is .Some(own) { return own } }
     match block_of(t.kind) {
-        1 => { return get_sheet_thing(mut m, ask, t, name, mut args)? }
+        1 => {
+            let value = get_sheet_thing(mut m, ask, t, name, mut args)?
+            if t.kind == TABLE_ROWS && name == "add" { row_added(mut m, ask, value)? }
+            return value
+        }
         2 => { return get_drawing_thing(mut m, ask, t, name, mut args)? }
         3 => { return get_pivot_thing(mut m, ask, t, name, mut args)? }
         _ => {}
@@ -49,6 +54,17 @@ fn get_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.T
         }
         _ => { fail no_member() }
     }
+}
+
+/// Tells the events about a row that a table got at its end, which only makes the table larger.
+fn row_added(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, row: vba.Value) fails { vba.Fault } {
+    if m.app.events.is_none() || !m.app.book.touched.is_empty() { return }
+    let .Some(t) = m.heap.thing_of(row) else { return }
+    let none = vba.Args.new([])
+    let cells = get_sheet_thing(mut m, ask, t, "range", mut none)?
+    let .Some(range) = range_of_value(m.heap, cells) else { return }
+    let (sheet, areas) = (m.app.book.ranges.sheet(range)?, m.app.book.ranges.all(range)?)
+    for area in areas { m.app.book.remember_touched(sheet, area) }
 }
 
 fn put_member(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {

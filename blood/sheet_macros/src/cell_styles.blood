@@ -11,6 +11,13 @@ struct OwnStyle { name: str, look: std.json.Value, is_deleted: bool = false }
 /// Cells that got a style. They are held, so that they go along when rows and columns move.
 struct GivenStyle { range: Range, name: str }
 
+/// The whole look that cells had when they got a style. It says which one cells have that were sorted or copied since then.
+struct StyleLook { name: str, look: sheet_model.Style }
+
+/// Looks that are kept for styles, and different ones that one statement adds.
+const MAX_STYLE_LOOKS: u64 = 256
+const MAX_NEW_LOOKS: u64 = 16
+
 /// The parts in [[STYLE_PART]].
 const STYLE_FONT: u32 = 0
 const STYLE_INTERIOR: u32 = 1
@@ -183,8 +190,91 @@ fn style_look(e: Excel, name: str) -> std.json.Value fails { vba.Fault } {
     accent(name, e.book.editor.book.theme.colors) ?? fail missing_style(name)
 }
 
+/// Forgets which cells got a style where others came from somewhere else since then. Their looks tell it, see [[StyleLook]].
+fn settle_styles(mut m: vba.Machine<Excel>) fails { vba.Fault } {
+    let from = std.num.min(m.app.styles_seen, m.app.book.log.len())
+    m.app.styles_seen = m.app.book.log.len()
+    if m.app.given_styles.is_empty() { return }
+    m.app.book.work += (m.app.book.log.len() - from) / 16
+    for i in from..m.app.book.log.len() {
+        let op: view std.json.Value = m.app.book.log[i]
+        let name = field_text(op, "op") ?? ""
+        let what = field_text(op, "what") ?? "all"
+        let places: Vec<NamedPlace> = []
+        if name == "sort" || (name == "clear" && (what == "all" || what == "formats")) {
+            if place_in(op, "range") is .Some(own) { places.push(own) }
+        } else if name == "move" || (name == "copy" && (what == "all" || what == "formats")) {
+            let .Some(source) = place_in(op, "from") else { continue }
+            let .Some(to) = place_in(op, "to") else { continue }
+            to.area = if name == "copy" { copied_area(source.area, to.area) } else { sized(to.area, source.area.rows().to_u64(), source.area.cols().to_u64()) }
+            if name == "move" { places.push(source) }
+            places.push(to)
+        }
+        for place in places {
+            let .Some(index) = m.app.book.named_index(place.sheet) else { continue }
+            forget_styles(mut m, m.app.book.ids[index], place.area)?
+        }
+    }
+}
+
+/// Takes cells away from those that are known to have got a style.
+fn forget_styles(mut m: vba.Machine<Excel>, sheet: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let kept: Vec<GivenStyle> = []
+    for own in std.mem.take(mut m.app.given_styles) {
+        let is_here = (m.app.book.ranges.sheet(own.range) catch { vba.Fault { .. } => NO_SHEET }) == sheet
+        let areas = m.app.book.ranges.areas(own.range)
+        if !is_here || !areas.any({ a => a.touches(area) }) {
+            kept.push(own.clone())
+            continue
+        }
+        for old in areas {
+            for part in parts_beside(old, area) {
+                if kept.len() >= MAX_GIVEN { break }
+                let cells = m.app.book.ranges.add_one(sheet, part, .Cells)?
+                m.app.book.ranges.hold(cells)
+                kept.push(GivenStyle { range: cells, name: own.name.clone() })
+            }
+        }
+        m.app.book.ranges.let_go(own.range)
+    }
+    m.app.given_styles = kept
+}
+
+/// What is left of an area without the cells of another one, as at most four areas.
+fn parts_beside(area: sheet_model.Area, hole: sheet_model.Area) -> Vec<sheet_model.Area> {
+    let .Some(own) = area.intersect(hole) else { return [area] }
+    let out: Vec<sheet_model.Area> = []
+    if own.top > area.top { out.push(sheet_model.Area.new(area.top, area.left, own.top - 1, area.right)) }
+    if own.bottom < area.bottom { out.push(sheet_model.Area.new(own.bottom + 1, area.left, area.bottom, area.right)) }
+    if own.left > area.left { out.push(sheet_model.Area.new(own.top, area.left, own.bottom, own.left - 1)) }
+    if own.right < area.right { out.push(sheet_model.Area.new(own.top, own.right + 1, own.bottom, area.right)) }
+    out
+}
+
+/// Remembers how cells look that just got a style.
+fn remember_looks(mut m: vba.Machine<Excel>, range: Range, name: str) fails { vba.Fault } {
+    let index = index_of(m, range)?
+    let known: Vec<u32> = []
+    let looked: u64 = 0
+    m.app.style_looks.retain { own => !is_same_text(own.name, name) }
+    for area in m.app.book.ranges.all(range)? {
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                looked += 1
+                if looked > 1_000 || known.len() >= MAX_NEW_LOOKS { return }
+                let style = m.app.book.editor.book.sheets[index].style_at(row, col)
+                if known.contains(style) { continue }
+                known.push(style)
+                if m.app.style_looks.len() >= MAX_STYLE_LOOKS { let _ = m.app.style_looks.try_remove(0) }
+                m.app.style_looks.push(StyleLook { name: name.clone(), look: m.app.book.editor.book.style(style).to_owned() })
+            }
+        }
+    }
+}
+
 /// Range.Style: the style that cells have in the file, or that the macro gave them.
 fn cell_style_get(mut m: vba.Machine<Excel>, range: Range) -> vba.Value fails { vba.Fault } {
+    settle_styles(mut m)?
     let first = m.app.book.ranges.first(range)?
     let sheet = m.app.book.ranges.sheet(range)?
     let given: Option<str> = .None
@@ -193,7 +283,15 @@ fn cell_style_get(mut m: vba.Machine<Excel>, range: Range) -> vba.Value fails { 
         if m.app.book.ranges.areas(own.range).any({ a => a.covers(first) }) { given = .Some(own.name.clone()) }
     }
     if given is .Some(name) { return style_value(mut m, name)? }
-    let own = common(mut m, range) { s => .Text((s.cell_style ?? "Normal").clone()) }?
+    let looks = std.mem.take(mut m.app.style_looks)
+    m.app.book.work += looks.len() / 8
+    let found = try common(mut m, range) { s =>
+        let name = (s.cell_style ?? "Normal").clone()
+        for at in looks { if at.look == s { name = at.name.clone() } }
+        .Text(name)
+    }
+    m.app.style_looks = looks
+    let own = found?
     if own is .Text(id) { return style_value(mut m, m.heap.str_of(id).to_owned())? }
     own
 }
@@ -221,6 +319,7 @@ fn cell_style_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
     let name = text_of(mut m, ask, value)?
     let look = style_look(m.app, name)?
     vba.charge_steps(mut m, ask, m.app.book.ranges.count(range)? * (m.app.given_styles.len() / 8 + 1))?
+    settle_styles(mut m)?
     remember_style(mut m, range, name)?
     if is_same_text(name, "normal") {
         clear_cells(mut m, ask, range, "formats")?
@@ -228,6 +327,7 @@ fn cell_style_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, rang
         if own_style(m.app, "normal").is_none() { return }
     }
     looks(mut m, ask, range, look)?
+    remember_looks(mut m, range, name)?
 }
 
 fn styles_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
@@ -313,6 +413,24 @@ fn style_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Th
             .Empty
         }
         "parent" => new_object(mut m, thing(WORKBOOK))
+        "locked" => .Bool(if look.get_view("locked") is .Some(.Bool { value }) { value } else { true })
+        "formulahidden" => .Bool(truth_in(look, "hide_formula"))
+        "wraptext" => .Bool(truth_in(look, "wrap"))
+        "shrinktofit" => .Bool(truth_in(look, "shrink"))
+        "addindent" | "mergecells" => .Bool(false)
+        "indentlevel" => .Long(0)
+        "orientation" => .Long(-4128)
+        "readingorder" => .Long(-5002)
+        "horizontalalignment" => .Long(match field_text(look, "align") ?? "" {
+            "left" => -4131
+            "center" => -4108
+            "right" => -4152
+            "fill" => 5
+            "justify" => -4130
+            "center_across" => 7
+            _ => 1
+        })
+        "verticalalignment" => .Long(match field_text(look, "valign") ?? "" { "top" => -4160, "center" => -4108, _ => -4107 })
         _ => { fail no_member() }
     }
 }

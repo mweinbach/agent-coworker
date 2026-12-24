@@ -79,13 +79,21 @@ pub struct Book {
     /// The cells that got new contents, by the number of their sheet, while events want to know about them.
     is_tracking: bool = false
     touched: Vec<sheet_formulas.Place> = []
+    /// The sheets with formulas that have another value since events were told last.
+    calculated: Vec<u32> = []
     /// How many cells were written.
     writes: u64 = 0
     /// Steps that the macro has to pay for, as an operation takes much longer than a line of code.
     work: u64 = 0
     /// The time for formulas.
     moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+    /// How the macro wants circles of formulas calculated, if it said so.
+    circles: Option<CircleRule> = .None
 }
+
+/// Whether to go around circles of formulas, and how.
+@derive(Copy)
+struct CircleRule { is_on: bool, how: sheet_model.Iteration }
 
 /// What the workbook of the editor was before values and looks went into it.
 @derive(Default)
@@ -164,6 +172,7 @@ fn Book.open_again(mut b: Book, move bytes: Vec<u8>, moment: sheet_formulas.Mome
     new.next_id = b.next_id
     new.ranges = std.mem.take(mut b.ranges)
     new.is_tracking = b.is_tracking
+    new.circles = b.circles
     new.number_sheets(known)
     for own in b.trusted {
         for i in 0..b.ids.len() {
@@ -244,6 +253,7 @@ fn Book.name(b: Book, id: u32, area: sheet_model.Area) -> str fails { vba.Fault 
 fn Book.track(mut b: Book, is_on: bool) {
     b.is_tracking = is_on
     b.touched.clear()
+    b.calculated.clear()
 }
 
 /// Keeps cells that change. Those next to each other become one area.
@@ -275,6 +285,21 @@ fn Book.places_of(b: Book, op: std.json.Value) -> Vec<sheet_formulas.Place> {
     if !b.is_tracking { return out }
     for place in changed_cells(op) {
         if b.named_index(place.sheet) is .Some(at) { out.push(sheet_formulas.Place { sheet: b.ids[at], area: place.area }) }
+    }
+    // A table that gets wider writes names above its new columns where there are none.
+    if field_is(op, "op", "resize_table") {
+        let name = field_text(op, "name") ?? ""
+        let .Some(new) = place_in(op, "range") else { return out }
+        for i in 0..b.editor.book.sheets.len() {
+            for table in b.editor.book.sheets[i].tables {
+                if !sheet_formulas.same_name(table.name, name) || table.header_rows == 0 { continue }
+                for col in new.area.left..=new.area.right {
+                    let is_empty = true
+                    if b.editor.book.sheets[i].rows.cell(new.area.top, col) is .Some(cell) { is_empty = cell.is_empty() && !cell.has_formula() }
+                    if is_empty { out.push(sheet_formulas.Place { sheet: b.ids[i], area: sheet_model.Area.cell(new.area.top, col) }) }
+                }
+            }
+        }
     }
     out
 }
@@ -385,7 +410,7 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
                 fail vba.Fault.application("A cell can hold at most ${sheet_model.MAX_CELL_CHARS} characters.")
             }
             let at = b.formats.place(b.editor.book.style(style).number_format)
-            match sheet_model.parse_typed(text, b.formats.at(at), b.editor.book.date1904) {
+            match sheet_model.parse_typed_on(text, b.formats.at(at), b.editor.book.date1904, b.moment.now) {
                 .Empty => {}
                 .Formula(formula) => {
                     sheet_formulas.check(formula) catch {
@@ -508,6 +533,34 @@ fn Book.touch(mut b: Book, index: u64, area: sheet_model.Area) {
     b.stale.push(sheet_formulas.Place { sheet: index.to_u32(), area })
 }
 
+/// The time, with other random numbers than the last time.
+fn Book.next_moment(mut b: Book) -> sheet_formulas.Moment {
+    b.moment.seed = if b.moment.seed == std.u64.MAX { 0 } else { b.moment.seed + 1 }
+    b.moment
+}
+
+/// Calculates also when nothing changed, so that RAND and NOW have new values.
+fn Book.calculate_again(mut b: Book) {
+    if b.stale.is_empty() {
+        // The last cell stands for a change that no formula uses.
+        b.stale.push(sheet_formulas.Place { sheet: 0, area: sheet_model.Area.cell(sheet_model.MAX_ROWS - 1, sheet_model.MAX_COLS - 1) })
+    }
+    b.calculate()
+}
+
+/// Marks all formulas of the workbook.
+fn Book.mark_all(mut b: Book) {
+    b.stale.clear()
+    for i in 0..b.editor.book.sheets.len() {
+        if b.editor.book.sheets[i].stored_area() is .Some(area) { b.stale.push(sheet_formulas.Place { sheet: i.to_u32(), area }) }
+    }
+}
+
+/// How circles of formulas are calculated now.
+fn Book.circle_rule(b: Book) -> CircleRule {
+    b.circles ?? CircleRule { is_on: b.editor.book.iteration.is_some(), how: b.editor.book.iteration ?? sheet_model.Iteration {} }
+}
+
 /// Makes one area for each sheet of all that are marked.
 fn Book.join_stale(mut b: Book) {
     let joined: Vec<sheet_formulas.Place> = []
@@ -540,7 +593,14 @@ fn Book.calculate(mut b: Book) {
         }
     }
     let stale = std.mem.take(mut b.stale)
-    let _ = sheet_formulas.recalculate(mut b.editor.book, stale, b.moment, mut b.formulas)
+    if b.circles is .Some(own) { b.editor.book.iteration = if own.is_on { .Some(own.how) } else { .None } }
+    let done = sheet_formulas.recalculate(mut b.editor.book, stale, b.next_moment(), mut b.formulas)
+    if b.is_tracking {
+        for key in done.changed {
+            let id = b.ids[key.sheet.to_u64()]
+            if !b.calculated.contains(id) { b.calculated.push(id) }
+        }
+    }
     if !typed.is_empty() { b.scan() }
 }
 

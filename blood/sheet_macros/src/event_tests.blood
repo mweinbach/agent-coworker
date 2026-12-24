@@ -1,0 +1,100 @@
+/// What procedures of events hear, in the order in which Excel tells them.
+namespace sheet_macros
+
+/// Everything that happens to a workbook with three sheets, one word for each event.
+const LISTENING: str = """
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "change " & Sh.Name & " " & Target.Address(0, 0)
+End Sub
+Private Sub Workbook_NewSheet(ByVal Sh As Object)
+Debug.Print "new " & Sh.Name
+End Sub
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+Debug.Print "on " & Sh.Name
+End Sub
+Private Sub Workbook_SheetDeactivate(ByVal Sh As Object)
+Debug.Print "off " & Sh.Name
+End Sub
+Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print "select " & Sh.Name & " " & Target.Address(0, 0)
+End Sub
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+Debug.Print "calculate " & Sh.Name
+End Sub
+Private Sub Workbook_SheetBeforeDelete(ByVal Sh As Object)
+Debug.Print "delete " & Sh.Name
+End Sub
+Private Sub Workbook_SheetPivotTableUpdate(ByVal Sh As Object, ByVal Target As PivotTable)
+Debug.Print "pivot " & Sh.Name & " " & Target.Name
+End Sub
+Private Sub Workbook_NewChart(ByVal Ch As Chart)
+Debug.Print "chart " & Ch.Parent.Name
+End Sub
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+Debug.Print "save"
+Cancel = Range("A1").Value = "no"
+End Sub
+Private Sub Workbook_AfterSave(ByVal Success As Boolean)
+Debug.Print "saved " & Success
+End Sub
+"""
+
+/// What the procedures above print while a macro runs, after operations that prepare the workbook.
+fn events_of(ops: str, code: str) -> str fails { sheet_files.Error, sheet_edit.Error, std.json.Bad, vba.Fault } {
+    let heard = Heard {}
+    let modules = code_of([("ThisWorkbook", .Document, LISTENING.clone()), ("Module1", .Standard, "Sub Main()\n$code\nEnd Sub")])
+    let bytes = with_ops(sheet_files.blank_xlsx(["One", "Two", "Three"])?, std.json.Value.parse(ops)?)?
+    let m = modules.start(move bytes, "Test.xlsm", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, RUN_LIMITS, 7)?
+    m.app.turn_on_events(heard_events(sources_of(modules.project)))
+    vba.begin(mut m) { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }?
+    let work = try { let _ = run_task(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, modules.macros, .Run("Main"))? }
+    vba.finish(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move work)?
+    std.text.join(heard.lines, ", ")
+}
+
+test "tables and links tell which cells they change" {
+    let ops = r#"[{"op": "set", "range": "One!A1", "values": [["a", "b"], [1, 2], [3, 4]]}, {"op": "add_table", "range": "One!A1:B3", "name": "T"}]"#
+    for (code, wanted) in [
+        ("ActiveSheet.ListObjects(1).ListRows.Add", "change One A4:B4"), ("ActiveSheet.ListObjects(1).Resize Range(\"A1:C3\")", "change One C1")
+        ("ActiveSheet.ListObjects(1).ShowTotals = True", "change One A4:B4, calculate One"), ("ActiveSheet.ListObjects(1).TableStyle = \"\"", "")
+        ("ActiveSheet.Hyperlinks.Add Range(\"E1:F2\"), \"\", \"Two!A1\", , \"there\"", "change One E1")
+        ("Application.EnableEvents = False\nActiveSheet.ListObjects(1).ListRows.Add\nApplication.EnableEvents = True", "")
+    ] { assert events_of(ops, code)? == wanted }
+}
+
+test "sheets that come and go are told as in Excel" {
+    for (code, wanted) in [
+        ("Worksheets.Add", "new Sheet1, off One, on Sheet1"), ("Sheets(1).Copy After:=Sheets(3)", "off One, on One (2)")
+        ("Sheets(\"One\").Delete", "delete One, off One, on Two"), ("Sheets(\"Two\").Delete", "delete Two")
+        ("Sheets(\"One\").Visible = False", "off One, on Two"), ("Sheets(3).Select\nSheets(3).Visible = False", "off One, on Three, off Three, on Two")
+        ("Sheets(2).Select\nSheets(2).Visible = False", "off One, on Two, off Two, on Three"), ("Sheets(2).Visible = False", "")
+    ] { assert events_of("[{\"op\": \"set\", \"range\": \"One!A1\", \"values\": [[1]]}]", code)? == wanted }
+}
+
+test "only sheets with formulas that were calculated are told so" {
+    let ops = r#"[{"op": "set", "range": "Two!A1", "values": [["=One!A1*2"]]}, {"op": "set", "range": "Three!A1", "values": [["=1+1"]]}]"#
+    for (code, wanted) in [
+        ("Range(\"A1\").Value = 5", "change One A1, calculate Two"), ("Range(\"B1\").Value = 5", "change One B1")
+        ("Sheets(\"Three\").Calculate", "calculate Three"), ("Application.Calculate", ""), ("Application.CalculateFull", "calculate Two, calculate Three")
+    ] { assert events_of(ops, code)? == wanted }
+}
+
+test "pivot tables, charts, and saving have their events" {
+    let ops = r#"[{"op": "set", "range": "One!A1", "values": [["n", "v"], ["a", 1], ["b", 2]]}]"#
+    let made = "Set p = ThisWorkbook.PivotCaches.Create(1, \"One!R1C1:R3C2\").CreatePivotTable(Sheets(\"Two\").Range(\"A3\"), \"P\")\n"
+    assert events_of(ops, made)? == "pivot Two P"
+    assert events_of(ops, "${made}p.PivotFields(\"n\").Orientation = xlRowField\np.PivotCache.Refresh")? == "pivot Two P, pivot Two P, pivot Two P"
+    assert events_of(ops, "ActiveSheet.Shapes.AddChart2 201, xlColumnClustered")? == "chart Chart 1"
+    assert events_of(ops, "ThisWorkbook.Save")? == "save, saved True"
+    assert events_of(ops, "Range(\"A1\").Value = \"no\"\nThisWorkbook.Save")? == "change One A1, save"
+}
+
+test "several sheets are selected together" {
+    let shown = "\nFor Each s In ActiveWindow.SelectedSheets\nDebug.Print s.Name\nNext\nDebug.Print ActiveSheet.Name"
+    for (code, wanted) in [
+        ("Sheets(Array(\"Two\", \"Three\")).Select", "off One, on Two, Two, Three, Two")
+        ("Sheets(Array(\"Two\", \"Three\")).Select False", "One, Two, Three, One")
+        ("Sheets(\"Three\").Select False", "One, Three, One")
+        ("Sheets(Array(\"One\", \"Three\")).Select\nSheets(1).Visible = False", "off One, on Two, Two, Two")
+    ] { assert events_of("[{\"op\": \"set\", \"range\": \"One!A1\", \"values\": [[1]]}]", "$code$shown")? == wanted }
+}

@@ -1,0 +1,162 @@
+/// New charts whose operations wait, and drawings whose removal waits.
+///
+/// After each operation about charts, all of those on the sheet are read from the file again. So a macro that makes many charts lets
+/// their operations wait together, as those of shapes do, as long as nothing has to be read from their files. What usual macros ask in
+/// between is known here: the type, the number of the series, and whether there are titles and a legend.
+namespace sheet_macros
+
+/// A chart that the editor has not seen.
+struct WaitingChart {
+    /// The places in the log of everything about it. The first one adds it.
+    ops: Vec<u64>
+    kind: ChartType
+    series: u64
+    has_title: bool = false
+    has_legend: bool
+    /// Whether the axes with the names and with the values have a title.
+    has_x_title: bool = false
+    has_y_title: bool = false
+    /// Where it is, as long as nothing else is in the log after it.
+    place: Spot
+}
+
+fn WaitingChart.last_op(c: WaitingChart) -> u64 { c.ops[c.ops.len() - 1] }
+
+/// Whether another type is sure to be possible, and only changes the looks. Round charts with several series leave some out.
+fn WaitingChart.can_become(c: WaitingChart, kind: ChartType) -> bool {
+    c.series == 0 || kind.name == c.kind.name || !c.kind.is_round() && !kind.is_round() && kind.name != "scatter" && c.kind.name != "scatter"
+}
+
+fn WaitingChart.has_axis_title(c: WaitingChart, axis: sheet_drawings.AxisChoice) -> bool {
+    if axis.is_second { false } else if axis.is_values { c.has_y_title } else { c.has_x_title }
+}
+
+fn WaitingShapes.set_chart_kind(mut w: WaitingShapes, at: u32, kind: ChartType) {
+    let .Some(own) = w.charts.get_cloned(at) else { return }
+    own.kind = kind.clone()
+    w.charts.insert(at, own)
+}
+
+/// Remembers a change of the box around a new chart.
+fn WaitingShapes.moved_chart(mut w: WaitingShapes, at: u32, log: u64, place: Option<Spot>) {
+    let .Some(own) = w.charts.get_cloned(at) else { return }
+    if own.last_op() != log { own.ops.push(log) }
+    if place is .Some(new) { own.place = new }
+    w.charts.insert(at, own)
+}
+
+/// What is known about a chart while the editor has not seen it.
+fn Excel.waiting_chart(e: Excel, at: u32) -> Option<WaitingChart> {
+    let own = e.drawings.waiting.charts.get_cloned(at)?
+    // Undoing a statement can have taken its operations away again.
+    if !e.book.is_waiting(own.ops[0]) || own.last_op() >= e.book.log.len() { return .None }
+    .Some(own)
+}
+
+/// Adds a chart with an operation that waits.
+fn wait_with_chart(mut m: vba.Machine<Excel>, at: u32, move op: std.json.Value, kind: ChartType, place: Spot, series: u64) fails { vba.Fault } {
+    // Cells that were written before are what it shows.
+    m.app.book.flush()
+    let log = m.app.book.note(move op)?
+    let sheet = m.app.drawings.known[at.to_u64()].sheet
+    m.app.drawings.known[at.to_u64()].makes = .Some(.Frame)
+    m.app.drawings.waiting.changed.insert(at, log)
+    m.app.drawings.waiting.added.push(AddedShape { shape: at, sheet, at: log, is_chart: true })
+    m.app.drawings.waiting.charts.insert(at, WaitingChart { ops: [log], kind: kind.clone(), series, has_legend: series > 0 && kind.is_round() || series > 1, place })
+}
+
+/// The longest title that is sure to be fine.
+const MAX_SURE_TITLE: u64 = 1_000
+
+/// Lets a change of a chart wait when nothing about it can be refused.
+fn wait_with_change(mut m: vba.Machine<Excel>, at: u32, name: str, fields: [OpField]) -> bool fails { vba.Fault } {
+    let own = m.app.waiting_chart(at) ?? return false
+    let part = ""
+    for f in fields { if f.key == "part" { part = (f.value.as_str_view() ?? "").to_owned() } }
+    for f in fields {
+        if f.value.as_str_view() is .Some(text) { if text.len() > MAX_SURE_TITLE { return false } }
+        let is_text = f.value.is_null() || f.value.as_str_view().is_some()
+        if name == "change_chart" {
+            match f.key {
+                "type" | "categories" => {}
+                "title" => own.has_title = has_words(f.value)
+                "legend" => own.has_legend = f.value.as_str_view() != .Some("none")
+                "series" => own.series = json_length(f.value)
+                _ => { return false }
+            }
+            continue
+        }
+        if f.key == "part" { continue }
+        match part {
+            "group" => if !is_in(f.key, ["markers", "lines", "smooth", "stacking"]) { return false }
+            "title" => {
+                if f.key != "text" || !is_text || !own.has_title { return false }
+                own.has_title = has_words(f.value)
+            }
+            "x_title" | "y_title" => {
+                if f.key != "text" || !is_text || own.kind.is_round() { return false }
+                if part == "x_title" { own.has_x_title = has_words(f.value) } else { own.has_y_title = has_words(f.value) }
+            }
+            _ => { return false }
+        }
+    }
+    let known = known_copy(m.app, at)?
+    m.app.book.guard_part(known.sheet, "objects")?
+    for f in fields { if f.value.as_str_view() is .Some(text) { m.app.book.count_text(text)? } }
+    m.app.book.flush()
+    let op = new_op(name)
+    op.text("sheet", m.app.book.sheet_name(known.sheet)?)
+    op.text("name", known.name)
+    for f in fields { op.put(f.key, f.value) }
+    let log = m.app.book.note(move op.done())?
+    own.ops.push(log)
+    m.app.drawings.open = .None
+    m.app.drawings.waiting.changed.insert(at, log)
+    m.app.drawings.waiting.charts.insert(at, own)
+    true
+}
+
+fn has_words(value: std.json.Value) -> bool { !sheet_model.trim(value.as_str_view() ?? "").is_empty() }
+
+fn json_length(value: std.json.Value) -> u64 { if value is .List { items } { items.len() } else { 0 } }
+
+/// Gives a new chart another name with an operation that waits. False when something else could have that name.
+fn name_waiting_chart(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, name: str) -> bool fails { vba.Fault } {
+    if m.app.waiting_chart(at).is_none() { return false }
+    let sheet = m.app.drawings.known[at.to_u64()].sheet
+    if m.app.drawings.places.contains(shape_key(sheet, name, 1)) { return false }
+    change_shape_with(mut m, ask, at, .None, [text_field("new_name", name)])?
+    m.app.drawings.unlist(at)
+    m.app.drawings.known[at.to_u64()].name = name.clone()
+    m.app.drawings.known[at.to_u64()].nth = 1
+    m.app.drawings.list_again(at)
+    true
+}
+
+// Drawings that go
+
+/// Whether the removal of a drawing waits. `nth` counts those with the name in the file.
+fn Excel.is_gone(e: Excel, sheet: u32, name: str, nth: u64) -> bool {
+    let .Some(at) = e.drawings.waiting.gone.get_cloned(shape_key(sheet, name, nth)) else { return false }
+    e.book.is_waiting(at) && at < e.book.log.len()
+}
+
+/// Whether the removal of any drawing may wait.
+fn Excel.gone_from(e: Excel, _sheet: u32) -> bool { e.drawings.waiting.gone.len() > 0 }
+
+/// Which one of its name in the file a drawing is, when it is in the file.
+fn Excel.place_in_file(e: Excel, known: KnownShape) -> Option<u64> {
+    let index: Option<u64> = try e.book.index(known.sheet)
+    let own: view sheet_model.Sheet = e.book.editor.book.sheets[index?]
+    let (nth, in_file) = (0u64, 0u64)
+    let shown = own.drawings.len()
+    for i in 0..shown + own.hidden_drawings.len() {
+        let is_named = if i < shown { own.drawings[i].name == known.name } else { own.hidden_drawings[i - shown].name == known.name }
+        if !is_named { continue }
+        in_file += 1
+        if e.is_gone(known.sheet, known.name, in_file) { continue }
+        nth += 1
+        if nth == known.nth { return .Some(in_file) }
+    }
+    .None
+}

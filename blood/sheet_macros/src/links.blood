@@ -81,6 +81,13 @@ fn links_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u3
     }
 }
 
+fn is_unused(mut b: Book, sheet: u32, row: u32, col: u32) -> bool fails { vba.Fault } {
+    match b.cell(sheet, row, col)? {
+        .Some(cell) => cell.is_empty()
+        .None => true
+    }
+}
+
 fn add_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     let given = args.bind(["anchor", "address", "subaddress", "screentip", "texttodisplay"])?
     let .Some(anchor) = m.heap.thing_of(given[0]) else { fail vba.Fault.new(13) }
@@ -98,7 +105,13 @@ fn add_link(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: 
     op.text("range", m.app.book.name(sheet, area)?)
     op.text("address", target)
     if !given[3].is_missing() { op.text("tip", text_of(mut m, ask, given[3])?) }
-    if !given[4].is_missing() { op.text("text", text_of(mut m, ask, given[4])?) }
+    if !given[4].is_missing() {
+        op.text("text", text_of(mut m, ask, given[4])?)
+    } else if is_unused(mut m.app.book, sheet, area.top, area.left)? {
+        // Excel shows where a link leads when its cell has nothing to show.
+        let own = split_link(target)
+        op.text("text", if own.address.is_empty() { own.place } else if own.place.is_empty() { own.address } else { "${own.address} - ${own.place}" })
+    }
     m.app.book.apply(ask, move op.done())?
     link_object(mut m, sheet, area)?
 }

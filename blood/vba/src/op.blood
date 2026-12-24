@@ -155,11 +155,11 @@ priv fn shared_operand(module: u64, at: u32) -> u32 { IS_SHARED | (module.to_u32
 
 /// How two values are calculated, in one byte.
 priv fn packed(op: Operator, mixed: Mixed, ignores_case: bool) -> u8 {
-    let m: u8 = match mixed { .ByKind => 0, .AsText => 1, .AsNumbers => 2 }
+    let m: u8 = match mixed { .ByKind => 0, .AsText => 1, .AsNumbers => 2, .Declared => 3 }
     operator_number(op) | (m << 5) | (if ignores_case { 128 } else { 0 })
 }
 
-priv fn unpacked_mixed(x: u8) -> Mixed { match (x >> 5) & 3 { 1 => .AsText, 2 => .AsNumbers, _ => .ByKind } }
+priv fn unpacked_mixed(x: u8) -> Mixed { match (x >> 5) & 3 { 1 => .AsText, 2 => .AsNumbers, 3 => .Declared, _ => .ByKind } }
 
 const OPERATORS: [Operator; 22] = [
     .Add, .Subtract, .Multiply, .Divide, .WholeDivide, .Modulo, .Power, .Join, .Equal, .NotEqual, .Less, .LessOrEqual, .Greater

@@ -1,0 +1,570 @@
+/// Finds the rules of conditional formats that some cells have, those of the file and those of the macro, reads them, and puts them in
+/// another order.
+///
+/// Excel numbers them by priority, over the whole sheet. The operations give a rule the last place, so the order of the operations is
+/// the order of the rules, and what moves is what the operations say.
+namespace sheet_macros
+
+/// A rule that the macro added: the place of its operation in the log, and the cells it was made for.
+@derive(Copy)
+struct OwnRule { at: u64, sheet: u32, area: sheet_model.Area }
+
+/// A rule of a sheet: its place in the sheet of the editor, its place in the order, and which one of the macro it is.
+@derive(Copy)
+struct FoundRule { index: u64, rank: u64, own: Option<u64> }
+
+/// The parts of [[CONDITION_STOP]], in the lowest two bits of its detail. The number of the stop comes after that.
+const STOP_OF_SCALE: u64 = 0
+const STOP_OF_BAR: u64 = 1
+const STOP_OF_ICONS: u64 = 2
+
+/// The number of the rule is only right for as long as the workbook stays open.
+fn condition_thing(m: vba.Machine<Excel>, kind: u32, at: u64, detail: u64) -> vba.Thing { vba.Thing { kind, id: m.app.openings, a: at, b: detail } }
+
+/// The bits of a detail that parts of a rule use for themselves.
+const PART_BITS: u64 = 34
+
+/// A rule that was in the file has its priority in `a`, and in `b` its sheet, counted from one. Parts of it have that above their detail.
+fn file_sheet(t: vba.Thing) -> u64 { if t.kind == CONDITION { t.b } else { t.b >> PART_BITS } }
+
+fn is_of_file(t: vba.Thing) -> bool { file_sheet(t) > 0 }
+
+/// The place in the log of the operation that makes a condition.
+fn condition_place(m: vba.Machine<Excel>, t: vba.Thing) -> u64 fails { vba.Fault } {
+    if is_of_file(t) { fail vba.Fault.with(438, "Macros can only change conditional formats that they added.") }
+    if t.id == m.app.openings && t.a < m.app.rules.len() {
+        let at = m.app.rules[t.a].at
+        if at < m.app.book.log.len() && field_is(m.app.book.log[at], "op", "conditional_format") { return at }
+    }
+    fail vba.Fault.with(424, "The conditional format was deleted.")
+}
+
+/// Whether an operation could have made a rule, by what doesn't change when cells move.
+fn made(op: std.json.Value, rule: sheet_model.CondRule) -> bool {
+    let .Some(own) = op.get_view("rule") else { return false }
+    let kind = field_text(own, "type") ?? ""
+    match rule.kind {
+        .CellIs { .. } => kind == "cell"
+        .Expression(_) => kind == "formula"
+        .ColorScale(_) => kind == "color_scale"
+        .DataBar { .. } => kind == "data_bar"
+        .IconSet { .. } => kind == "icons"
+        .Top { .. } => kind == "top"
+        .AboveAverage { .. } => kind == "average"
+        .Duplicates { .. } => kind == "duplicates"
+        .Text { .. } => kind == "text"
+        .Blanks(_) => kind == "blanks"
+        .Errors(_) => kind == "errors"
+        .Other(_) => false
+    }
+}
+
+/// All rules of a sheet by their priority.
+fn rules_of_sheet(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32) -> Vec<FoundRule> fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let index = m.app.book.index(sheet)?
+    let order: Vec<(i64, u64)> = []
+    for rule in m.app.book.editor.book.sheets[index].conditional { order.push((rule.priority, order.len())) }
+    order.sort()
+    let mine: Vec<(u64, u64)> = []
+    for own in m.app.rules {
+        if own.sheet == sheet && own.at < m.app.book.log.len() { if !m.app.book.log[own.at].is_null() { mine.push((own.at, 0)) } }
+    }
+    vba.charge_steps(mut m, ask, (m.app.rules.len() + order.len() * 2 + mine.len() * 4) / 4)?
+    if !mine.is_empty() {
+        mine.clear()
+        for i in 0..m.app.rules.len() {
+            let own = m.app.rules[i]
+            if own.sheet == sheet && own.at < m.app.book.log.len() { if !m.app.book.log[own.at].is_null() { mine.push((own.at, i)) } }
+        }
+        mine.sort()
+    }
+    let out: Vec<FoundRule> = []
+    for i in 0..order.len() { out.push(FoundRule { index: order[i].1, rank: i, own: .None }) }
+    // From the last ones on. Copies of a rule have other cells, and cells that moved have the same kind of rule.
+    let end = out.len()
+    let looked: u64 = 0
+    while !mine.is_empty() && end > 0 {
+        let (at, number) = mine.pop() catch { NotFound { .. } => { break } }
+        let area = m.app.rules[number].area
+        let found: Option<u64> = .None
+        let is_exact = false
+        let i = end
+        while i > 0 && !is_exact {
+            i -= 1
+            looked += 1
+            let rule = m.app.book.editor.book.sheets[index].conditional[out[i].index]
+            if !made(m.app.book.log[at], rule) { continue }
+            is_exact = rule.areas.len() == 1 && rule.areas[0] == area
+            if is_exact || found.is_none() { found = .Some(i) }
+        }
+        if found is .Some(place) {
+            out[place].own = .Some(number)
+            end = place
+        }
+        if looked > 1_024 {
+            vba.charge_steps(mut m, ask, looked / 4)?
+            looked = 0
+        }
+    }
+    out
+}
+
+/// The rules that some cells have, by their priority.
+fn rules_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> Vec<FoundRule> fails { vba.Fault } {
+    let found = rules_of_sheet(mut m, ask, m.app.book.ranges.sheet(range)?)?
+    let areas = m.app.book.ranges.all(range)?
+    let index = index_of(m, range)?
+    let looked: u64 = 0
+    let out: Vec<FoundRule> = []
+    for one in found {
+        let own = m.app.book.editor.book.sheets[index].conditional[one.index].areas
+        looked += own.len()
+        if any_touch(own, areas) { out.push(one) }
+    }
+    vba.charge_steps(mut m, ask, looked * areas.len() / 16)?
+    out
+}
+
+/// A rule of a range by its number.
+fn condition_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["index"])?
+    let number = long_of(mut m, ask, given[0], 0)?
+    let found = rules_of(mut m, ask, range)?
+    let one = found[place_of(number, found.len())?]
+    if one.own is .Some(own) { return new_object(mut m, condition_thing(m, CONDITION, own, 0)) }
+    let sheet = m.app.book.ranges.sheet(range)?
+    let priority = m.app.book.editor.book.sheets[index_of(m, range)?].conditional[one.index].priority
+    if priority < 0 { fail vba.Fault.with(438, "Macros can only change conditional formats that they added.") }
+    new_object(mut m, condition_thing(m, CONDITION, priority.to_u64(), sheet.to_u64() + 1))
+}
+
+/// Where a condition is now: the place of its sheet, and the rule.
+fn find_condition(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> (u32, FoundRule) fails { vba.Fault } {
+    if t.id == m.app.openings {
+        if is_of_file(t) {
+            let sheet = (file_sheet(t) - 1).to_u32()
+            let index = m.app.book.index(sheet)?
+            for one in rules_of_sheet(mut m, ask, sheet)? {
+                if one.own.is_none() && m.app.book.editor.book.sheets[index].conditional[one.index].priority == t.a.to_i64() { return (sheet, one) }
+            }
+        } else {
+            let _ = condition_place(m, t)?
+            let sheet = m.app.rules[t.a].sheet
+            for one in rules_of_sheet(mut m, ask, sheet)? { if one.own is .Some(own) { if own == t.a { return (sheet, one) } } }
+        }
+    }
+    fail vba.Fault.with(424, "The conditional format was deleted.")
+}
+
+/// What may stand between two rules that change their places, as it neither moves nor names cells of rules.
+const BESIDE_RULES: [str; 24] = [
+    "conditional_format", "set", "format", "format_text", "validation", "clear_validation", "page_setup", "sheet_view", "note", "link", "define_name"
+    "delete_name", "freeze", "merge", "unmerge", "outline", "auto_filter", "columns", "document_properties", "add_shape", "change_shape", "add_chart"
+    "format_chart", "allow_edits"
+]
+
+/// Gives a condition another place in the order of its sheet, counted from one. The others keep theirs.
+fn move_condition(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, wanted: u64) fails { vba.Fault } {
+    let (sheet, _) = find_condition(mut m, ask, t)?
+    let places: Vec<(u64, u64)> = []
+    let before: u64 = 0
+    for one in rules_of_sheet(mut m, ask, sheet)? {
+        if one.own is .Some(own) { places.push((m.app.rules[own].at, own)) } else if places.is_empty() { before += 1 }
+    }
+    let from: u64 = 0
+    for i in 0..places.len() { if places[i].1 == t.a { from = i } }
+    if wanted <= before { vba.note(mut m, "Conditional formats that a macro adds come after those that the workbook had.") }
+    let to = std.num.min(wanted.saturating_sub(before + 1), places.len() - 1)
+    if from == to { return }
+    let (low, high) = (std.num.min(from, to), std.num.max(from, to))
+    vba.charge_steps(mut m, ask, places[high].0 - places[low].0)?
+    for i in places[low].0..places[high].0 {
+        let op = m.app.book.log[i]
+        if op.is_null() || is_in(field_text(op, "op") ?? "", BESIDE_RULES) { continue }
+        vba.note(mut m, "Conditional formats keep the order in which the macro added them, as it changed the sheet in between.")
+        return
+    }
+    let ops: Vec<std.json.Value> = []
+    let numbers: Vec<u64> = []
+    for i in low..high + 1 {
+        ops.push(m.app.book.log[places[i].0].clone())
+        numbers.push(places[i].1)
+    }
+    let count = ops.len()
+    for i in 0..count {
+        // Which one comes to this place.
+        let from_place = if low == from { (i + 1) % count } else { (i + count - 1) % count }
+        m.app.book.guard_revision(places[low + i].0)?
+        m.app.book.log[places[low + i].0] = ops[from_place].clone()
+        m.app.rules[numbers[from_place]].at = places[low + i].0
+    }
+    // The first one is written again, so that the editor goes back to before it.
+    m.app.book.revise(ask, places[low].0, m.app.book.log[places[low].0].clone())?
+}
+
+/// The number that Excel has for a kind of rule.
+fn condition_type(kind: sheet_model.CondKind) -> i32 {
+    match kind {
+        .CellIs { .. } => 1
+        .Expression(_) => 2
+        .ColorScale(_) => 3
+        .DataBar { .. } => 4
+        .Top { .. } => 5
+        .IconSet { .. } => 6
+        .Duplicates { .. } => 8
+        .Text { .. } => 9
+        .Blanks(is_blank) => if is_blank { 10 } else { 13 }
+        .AboveAverage { .. } => 12
+        .Errors(is_error) => if is_error { 16 } else { 17 }
+        .Other(name) => if name == "timePeriod" { 11 } else { 2 }
+    }
+}
+
+fn condition_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match name {
+        "font" | "interior" | "borders" | "colorscalecriteria" | "barcolor" | "iconcriteria" | "minpoint" | "maxpoint" | "barborder" | "negativebarformat"
+        | "axiscolor" => { return condition_part(mut m, ask, t, name, mut args)? }
+        "setfirstpriority" => {
+            move_condition(mut m, ask, t, 1)?
+            return .Empty
+        }
+        "setlastpriority" => {
+            move_condition(mut m, ask, t, std.u32.MAX.to_u64())?
+            return .Empty
+        }
+        "delete" => {
+            delete_condition(mut m, ask, t)?
+            return .Empty
+        }
+        "modify" | "modifyappliestorange" => {
+            let at = condition_place(m, t)?
+            modify_condition(mut m, ask, t, at, name, mut args)?
+            return .Empty
+        }
+        _ => {}
+    }
+    let (sheet, found) = find_condition(mut m, ask, t)?
+    let rule = m.app.book.editor.book.sheets[m.app.book.index(sheet)?].conditional[found.index].clone()
+    match name {
+        "type" => { return .Long(condition_type(rule.kind)) }
+        "priority" => { return .Long(found.rank.to_i32() + 1) }
+        "stopiftrue" => { return .Bool(rule.stop) }
+        "appliesto" => { return areas_value(mut m, sheet, rule.areas, .Cells)? }
+        "parent" => { return areas_value(mut m, sheet, rule.areas, .Cells)? }
+        "numberformat" => { return if rule.change.number_format is .Some(format) { new_text(mut m, format) } else { vba.Value.Null } }
+        // The rule is for cells, not for a pivot table.
+        "ptcondition" => { return .Bool(false) }
+        "scopetype" => { return .Long(0) }
+        _ => {}
+    }
+    match rule.kind {
+        .CellIs { operator, formulas } => {
+            match name {
+                "operator" => { for i in 0..COMPARISONS.len() { if COMPARISONS[i].in_file == operator { return .Long(i.to_i32() + 1) } } }
+                "formula1" => { if formulas.len() > 0 { return shown_formula(mut m, formulas[0]) } }
+                "formula2" => { if formulas.len() > 1 { return shown_formula(mut m, formulas[1]) } }
+                _ => {}
+            }
+        }
+        .Expression(formula) => { if name == "formula1" { return shown_formula(mut m, formula) } }
+        .Text { operator, text } => {
+            if name == "text" { return new_text(mut m, text) }
+            if name == "textoperator" {
+                return .Long(match operator { "notContains" => 1, "beginsWith" => 2, "endsWith" => 3, _ => 0 })
+            }
+        }
+        .Top { rank, percent, bottom } => {
+            match name {
+                "rank" => { return .Long(rank.to_i32()) }
+                "percent" => { return .Bool(percent) }
+                "topbottom" => { return .Long(if bottom { 0 } else { 1 }) }
+                _ => {}
+            }
+        }
+        .Duplicates { unique } => { if name == "dupeunique" { return .Long(if unique { 0 } else { 1 }) } }
+        .AboveAverage { above, or_equal, deviations } => {
+            if name == "abovebelow" { return .Long(if deviations > 0 { 4 } else if or_equal { 2 } else { 0 } + if above { 0 } else { 1 }) }
+            if name == "numstddev" { return .Long(deviations.to_i32()) }
+        }
+        .DataBar { show_value, .. } => {
+            match name {
+                "showvalue" => { return .Bool(show_value) }
+                "barfilltype" => { return .Long(1) }
+                "direction" => { return .Long(-5002) }
+                "axisposition" => { return .Long(0) }
+                _ => {}
+            }
+        }
+        .IconSet { name: own, reverse, show_value, .. } => {
+            match name {
+                "reverseorder" => { return .Bool(reverse) }
+                "showicononly" => { return .Bool(!show_value) }
+                "iconset" => { for i in 0..ICON_SETS.len() { if ICON_SETS[i] == own { return new_object(mut m, vba.Thing { kind: ICON_SET, id: 0, a: i + 1 }) } } }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    fail no_member()
+}
+
+/// A formula of a rule as Excel gives it, also for a number.
+fn shown_formula(mut m: vba.Machine<Excel>, formula: str) -> vba.Value { new_text(mut m, "=${sheet_formulas.from_file(formula)}") }
+
+/// The objects that a condition has.
+fn condition_part(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    // The looks of the rules of the file can be read too.
+    let of_file = file_sheet(t) << PART_BITS
+    match name {
+        "font" => { return new_object(mut m, condition_thing(m, CONDITION_FONT, t.a, of_file)) }
+        "interior" => { return new_object(mut m, condition_thing(m, CONDITION_FILL, t.a, of_file)) }
+        "borders" => {
+            let given = args.bind(["index"])?
+            let side: Option<i32> = if given[0].is_missing() { .None } else { .Some(long_of(mut m, ask, given[0], 0)?) }
+            return new_object(mut m, condition_thing(m, CONDITION_LINES, t.a, of_file | side_detail(side)))
+        }
+        _ => {}
+    }
+    let at = condition_place(m, t)?
+    match name {
+        "barcolor" => {
+            if !is_rule_of(m, at, "data_bar") { fail no_member() }
+            new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, 0))
+        }
+        "colorscalecriteria" => {
+            if !is_rule_of(m, at, "color_scale") { fail no_member() }
+            stop_or_list(mut m, ask, t, STOP_OF_SCALE, scale_colors(m, at).len(), mut args)?
+        }
+        "iconcriteria" => {
+            if !is_rule_of(m, at, "icons") { fail no_member() }
+            stop_or_list(mut m, ask, t, STOP_OF_ICONS, icon_count(m, at), mut args)?
+        }
+        _ => {
+            if !is_rule_of(m, at, "data_bar") { fail no_member() }
+            match name {
+                "minpoint" => new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, STOP_OF_BAR))
+                "maxpoint" => new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, STOP_OF_BAR | 4))
+                _ => {
+                    // Recorded macros set all of these, nearly always to what they are.
+                    vba.note(mut m, PLAIN_BARS)
+                    new_object(mut m, thing(DECORATION))
+                }
+            }
+        }
+    }
+}
+
+fn icon_count(m: vba.Machine<Excel>, at: u64) -> u64 {
+    let .Some(rule) = m.app.book.log[at].get_view("rule") else { return 3 }
+    let set = field_text(rule, "set") ?? ""
+    if set.starts_with("5") { 5 } else if set.starts_with("4") { 4 } else { 3 }
+}
+
+/// The points of a scale or an icon set, or one of them.
+fn stop_or_list(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, kind: u64, count: u64, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if args.is_empty() { return new_object(mut m, condition_thing(m, CONDITION_STOPS, t.a, kind)) }
+    let given = args.bind(["index"])?
+    let place = place_of(long_of(mut m, ask, given[0], 1)?, count)?
+    new_object(mut m, condition_thing(m, CONDITION_STOP, t.a, kind | place << 2))
+}
+
+/// The kind of value where a point is, by its number in Excel, and the value if it has one.
+fn usual_stop(m: vba.Machine<Excel>, t: vba.Thing) -> (i32, Option<f64>) fails { vba.Fault } {
+    let at = condition_place(m, t)?
+    let stop = t.b >> 2
+    match t.b & 3 {
+        STOP_OF_SCALE => {
+            let count = scale_colors(m, at).len()
+            if stop == 0 { (1, .None) } else if stop + 1 == count { (2, .None) } else { (5, .Some(50.0)) }
+        }
+        STOP_OF_BAR => (if stop == 0 { 1 } else { 2 }, .None)
+        _ => {
+            let count = icon_count(m, at)
+            (3, .Some(((stop * 200 + count) / (count * 2)).to_f64()))
+        }
+    }
+}
+
+/// The members of [[CONDITION_STOPS]] and [[CONDITION_STOP]].
+fn condition_stop_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let at = condition_place(m, t)?
+    let kind = t.b & 3
+    let count = if kind == STOP_OF_ICONS { icon_count(m, at) } else { scale_colors(m, at).len() }
+    if t.kind == CONDITION_STOPS {
+        return match name {
+            "count" => .Long(count.to_i32())
+            "" | "item" => stop_or_list(mut m, ask, t, kind, count, mut args)?
+            _ => { fail no_member() }
+        }
+    }
+    let (usual, value) = usual_stop(m, t)?
+    match name {
+        "type" => .Long(usual)
+        "value" => if value is .Some(own) { .Double(own) } else { .Empty }
+        "index" => .Long((t.b >> 2).to_i32() + 1)
+        "operator" if kind == STOP_OF_ICONS => .Long(7)
+        "formatcolor" if kind == STOP_OF_SCALE => new_object(mut m, condition_thing(m, CONDITION_COLOR, t.a, t.b >> 2))
+        "modify" if kind == STOP_OF_BAR => {
+            let given = args.bind(["newtype", "newvalue"])?
+            condition_stop_put(mut m, ask, t, "type", given[0])?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// The font, the fill, or a line of a condition. What it leaves as it is, is Null.
+fn condition_look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if t.kind == CONDITION_LINES && (name == "item" || name.is_empty() && !args.is_empty()) {
+        let given = args.bind(["index"])?
+        let side = side_detail(.Some(long_of(mut m, ask, given[0], 0)?))
+        return new_object(mut m, condition_thing(m, CONDITION_LINES, t.a, file_sheet(t) << PART_BITS | side))
+    }
+    if is_of_file(t) { return file_look_get(mut m, ask, t, name)? }
+    let at = condition_place(m, t)?
+    let format = std.json.object().finish()
+    if m.app.book.log[at].get_view("format") is .Some(own) { format = own.to_owned() }
+    if t.kind == CONDITION_LINES {
+        let key = match side_of(t.b) {
+            .Some(2 | 10 | -4152) => "right"
+            .Some(3 | 8 | -4160) => "top"
+            .Some(4 | 9 | -4107) => "bottom"
+            _ => "left"
+        }
+        let line = if format.get_view("borders") is .Some(own) { field_text(own, key) ?? "none" } else { "none" }
+        let style = sheet_model.Style {}
+        if line.contains(" ") {
+            let space = line.find(" ") catch { NotFound { .. } => 0 }
+            let color = drawing.Color.from_hex(line[space + 1..]) ?? BLACK
+            let own: sheet_model.LineStyle = match line[0..space] { "hair" => .Hair, "dotted" => .Dotted, "dashed" => .Dashed, "dashDot" => .DashDot, "dashDotDot" => .DashDotDot, _ => .Thin }
+            style.borders.left = .Some(sheet_model.Edge { style: own, color })
+        }
+        return trait_value(mut m, border_trait(style, .Some(7), name) ?? fail no_member())
+    }
+    if t.kind == CONDITION_FILL {
+        let color = drawing.Color.from_hex(field_text(format, "fill") ?? "")
+        let fill: Option<sheet_model.CellFill> = if color is .Some(own) { .Some(.Solid(own)) } else { .None }
+        let found = fill_trait(fill, name) ?? fail no_member()
+        if fill.is_none() && is_in(name, ["color", "colorindex", "pattern"]) { return .Null }
+        return trait_value(mut m, found)
+    }
+    let color = drawing.Color.from_hex(field_text(format, "color") ?? "")
+    let font = sheet_model.Font { bold: truth_in(format, "bold"), italic: truth_in(format, "italic"), underline: truth_in(format, "underline"), strike: truth_in(format, "strike"), color }
+    let found = font_trait(font, name) ?? fail no_member()
+    let key = match name { "fontstyle" => "bold", "strikethrough" => "strike", "colorindex" => "color", _ => name }
+    if format.get_view(key).is_none() && name != "tintandshade" { return .Null }
+    trait_value(mut m, found)
+}
+
+/// A look of a rule that the file had. Null is a look that the rule leaves as it is.
+fn file_look_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let (sheet, found) = find_condition(mut m, ask, t)?
+    let change = m.app.book.editor.book.sheets[m.app.book.index(sheet)?].conditional[found.index].change.clone()
+    if t.kind == CONDITION_LINES {
+        let style = sheet_model.Style { borders: change.borders }
+        return trait_value(mut m, border_trait(style, .Some(side_of(t.b & (1 << PART_BITS) - 1) ?? 7), name) ?? fail no_member())
+    }
+    if t.kind == CONDITION_FILL {
+        let is_plain = change.fill.is_none() && is_in(name, ["color", "colorindex", "pattern"])
+        let own = fill_trait(change.fill, name) ?? fail no_member()
+        return if is_plain { .Null } else { trait_value(mut m, own) }
+    }
+    let is_same = match name {
+        "bold" | "fontstyle" => change.bold.is_none()
+        "italic" => change.italic.is_none()
+        "underline" => change.underline.is_none()
+        "strikethrough" => change.strike.is_none()
+        "color" | "colorindex" => change.color.is_none()
+        "tintandshade" => false
+        _ => true
+    }
+    let font = sheet_model.Font { bold: change.bold ?? false, italic: change.italic ?? false, underline: change.underline ?? false, strike: change.strike ?? false, color: change.color }
+    let own = font_trait(font, name) ?? fail no_member()
+    if is_same { .Null } else { trait_value(mut m, own) }
+}
+
+fn truth_in(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(.Bool { value }) { value } else { false } }
+
+fn delete_condition(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) fails { vba.Fault } {
+    if !is_of_file(t) { return m.app.book.revise(ask, condition_place(m, t)?, .Null)? }
+    let (sheet, found) = find_condition(mut m, ask, t)?
+    m.app.book.guard_part(sheet, "format_cells")?
+    let index = m.app.book.index(sheet)?
+    let areas = m.app.book.editor.book.sheets[index].conditional[found.index].areas.clone()
+    let looked: u64 = 0
+    for i in 0..m.app.book.editor.book.sheets[index].conditional.len() {
+        let others = m.app.book.editor.book.sheets[index].conditional[i].areas
+        looked += others.len()
+        if i != found.index && any_touch(others, areas) {
+            fail vba.Fault.with(438, "Macros cannot delete only one of several conditional formats that the workbook had for the same cells.")
+        }
+    }
+    vba.charge_steps(mut m, ask, looked * areas.len() / 16)?
+    for area in areas {
+        let op = new_op("clear_conditional_formats")
+        op.text("range", m.app.book.name(sheet, area)?)
+        let _ = m.app.book.note(move op.done())?
+    }
+}
+
+/// Gives a condition another rule or other cells.
+fn modify_condition(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, at: u64, name: str, mut args: vba.Args) fails { vba.Fault } {
+    let own = m.app.rules[t.a]
+    if name == "modify" {
+        let range = m.app.book.ranges.add_one(own.sheet, own.area, .Cells)?
+        let rule = new_rule(mut m, ask, range, mut args)?
+        return m.app.book.revise_field(ask, at, "rule", rule.finish())?
+    }
+    let given = args.bind(["range"])?
+    let range = range_of_value(m.heap, given[0]) ?? fail vba.Fault.new(13)
+    if m.app.book.ranges.sheet(range)? != own.sheet { fail vba.Fault.new(1004) }
+    if m.app.book.ranges.count(range)? > 1 { fail vba.Fault.application("Give a conditional format to one area at a time.") }
+    vba.charge_steps(mut m, ask, m.app.book.log.len() - at)?
+    for i in at..m.app.book.log.len() {
+        let op = m.app.book.log[i]
+        if !op.is_null() && !is_in(field_text(op, "op") ?? "", BESIDE_RULES) {
+            fail vba.Fault.application("The cells of a conditional format can only be changed before the sheet changes in other ways.")
+        }
+    }
+    let area = m.app.book.ranges.first(range)?
+    m.app.rules[t.a].area = area
+    m.app.book.revise_field(ask, at, "range", json_text(m.app.book.name(own.sheet, area)?))?
+}
+
+/// `ActiveWorkbook.IconSets`, and one of them, which stands for its number.
+fn icon_set_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    if t.kind == ICON_SET {
+        return match name {
+            "" | "id" => .Long(t.a.to_i32())
+            "count" => .Long(ICON_SETS[t.a - 1].byte(0).to_i32() - 48)
+            _ => { fail no_member() }
+        }
+    }
+    match name {
+        "count" => .Long(ICON_SETS.len().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let place = place_of(long_of(mut m, ask, given[0], 1)?, ICON_SETS.len())?
+            m.heap.new_thing(vba.Thing { kind: ICON_SET, id: 0, a: place + 1 })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn condition_color_get(mut m: vba.Machine<Excel>, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let at = condition_place(m, t)?
+    let text = "#638EC6"
+    if is_rule_of(m, at, "data_bar") {
+        if m.app.book.log[at].get_view("rule") is .Some(rule) { text = field_text(rule, "color") ?? text }
+    } else {
+        let colors = scale_colors(m, at)
+        if t.b < colors.len() { text = colors[t.b].as_str() ?? text }
+    }
+    let color = drawing.Color.from_hex(text)
+    match name {
+        "color" => .Long(color_code(color ?? BLACK))
+        "colorindex" => .Long(index_of_color(color, NONE))
+        _ => .Double(0.0)
+    }
+}

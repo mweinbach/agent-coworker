@@ -6,7 +6,8 @@
 /// | [[NEW_CACHE]] | | the place of the data, as operations name it | |
 /// | [[PIVOT_TABLES]] | the number of the sheet | | |
 /// | [[PIVOT_FIELDS]] | the pivot table | | which fields, see [[ALL_FIELDS]] |
-/// | [[PIVOT_FIELD]], [[PIVOT_ITEMS]], [[PIVOT_FILTERS]] | the pivot table | the name of the field in the data | |
+/// | [[PIVOT_FIELD]], [[PIVOT_FILTERS]] | the pivot table | the name of the field in the data | |
+/// | [[PIVOT_ITEMS]] | the pivot table | the name of the field in the data | all, [[SHOWN_ITEMS]], or [[HIDDEN_ITEMS]] |
 /// | [[PIVOT_VALUE]] | the pivot table | the name of the value | |
 /// | [[PIVOT_ITEM]] | the pivot table | the name of the field | the number of the item, and its name in the upper half |
 /// | [[PIVOT_FILTER]] | the pivot table | the name of the field | its place among the filters of the field |
@@ -31,6 +32,9 @@ const VALUE_NAMES: u32 = 307
 const PIVOT_VALUE: u32 = 308
 const PIVOT_ITEMS: u32 = 309
 const PIVOT_ITEM: u32 = 310
+/// VisibleItems and HiddenItems of a field.
+const SHOWN_ITEMS: u64 = 1
+const HIDDEN_ITEMS: u64 = 2
 /// The filters of a field by name, date, value, and rank.
 const PIVOT_FILTERS: u32 = 311
 const PIVOT_FILTER: u32 = 312
@@ -224,6 +228,7 @@ fn place_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source:
     for part in pivot_parts(mut m, ask, .None)? {
         if before.contains(part) { continue }
         let word = m.app.word(part)?.to_u32()
+        m.app.tell(.Pivot(word))
         return table_value(mut m, word)
     }
     fail vba.Fault.new(51)
@@ -232,6 +237,11 @@ fn place_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, source:
 fn cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     match name {
         "sourcedata" => source_data(mut m, ask, part)?
+        "recordcount" => {
+            let spot = pivot_spot(mut m, ask, part)?
+            let .Range { area, .. } = m.app.pivot_cache(spot).source else { fail vba.Fault.with(438, "Macros can only count the records of data that is given as cells, such as Data!A1:C20.") }
+            .Long((area.bottom - area.top).to_i32())
+        }
         "sourcetype" => {
             let spot = pivot_spot(mut m, ask, part)?
             .Long(if m.app.pivot_cache(spot).source is .Other(_) { 2 } else { 1 })
@@ -248,6 +258,8 @@ fn cache_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32
             let source = source_text(mut m, ask, part)?
             create_pivot(mut m, ask, source, given[0], given[1])?
         }
+        "refreshname" => { fail vba.refuse(mut m, "read who uses the computer (PivotCache.RefreshName)") }
+        "refreshdate" => { fail vba.Fault.with(438, "Macros cannot read here when a pivot table was refreshed. Call Refresh to be sure.") }
         "refreshonfileopen" | "optimizecache" | "savepassword" => .Bool(false)
         "enablerefresh" => .Bool(true)
         "missingitemslimit" => .Long(-1)
@@ -290,6 +302,7 @@ fn change_source(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part:
     let op = named_pivot(mut m, ask, "change_pivot", part)?
     op.text("source", source)
     apply_pivot(mut m, ask, move op.done())?
+    m.app.tell(.Pivot(part))
 }
 
 /// An operation for one pivot table, which says where it is.
@@ -305,13 +318,19 @@ fn refresh_pivot(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part:
     settle_pivot(mut m, ask)?
     let op = named_pivot(mut m, ask, "refresh_pivot", part)?
     apply_pivot(mut m, ask, move op.done())?
+    m.app.tell(.Pivot(part))
     .Bool(true)
 }
 
 /// Workbook.RefreshAll, for the data that is in the workbook.
 fn refresh_all(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> vba.Value fails { vba.Fault } {
     m.app.book.refresh(ask)?
-    if m.app.book.editor.book.sheets.any({ s => !s.pivots.is_empty() }) { apply_pivot(mut m, ask, move new_op("refresh_pivot").done())? }
+    if m.app.book.editor.book.sheets.any({ s => !s.pivots.is_empty() }) {
+        let op = new_op("refresh_pivot").done()
+        let parts = if m.app.hears("pivottableupdate") { edited_pivots(mut m, op)? } else { [] }
+        apply_pivot(mut m, ask, move op)?
+        for part in parts { m.app.tell(.Pivot(part)) }
+    }
     vba.note(mut m, "Pivot tables were refreshed. Data from outside of the workbook was not loaded.")
     .Empty
 }

@@ -124,12 +124,15 @@ fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move byt
     m.app.copy_later(.None)
     m.app.styles.clear()
     for own in std.mem.take(mut m.app.given_styles) { m.app.book.ranges.let_go(own.range) }
+    m.app.style_looks.clear()
+    m.app.styles_seen = 0
     m.app.last_find = .None
     m.app.chosen_sheets.clear()
     m.app.caller = .None
     m.app.open_fill = .None
     m.app.shown = ShownLooks { looks: sheet_layout.Looks.new(), stamp: (0, 0) }
     m.app.openings += 1
+    m.app.rules.clear()
     m.app.drawings.open_again()
     m.app.forms.forget_cells()
     m.app.pivots.forget()

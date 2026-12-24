@@ -39,3 +39,16 @@ ws.Shapes(\"S\" & i).Left = 400 - i
 ws.Shapes(\"S\" & i).IncrementTop 5
 Next")
 }
+
+/// 200 charts with data, a name, a type, and a title.
+pub fn bench_drawing_200_charts(mut b: std.perf.Bencher) -> u64 {
+    bench_drawing(mut b, "For i = 1 To 200
+With ws.ChartObjects.Add(100, 20 * i, 400, 250)
+.Name = \"C\" & i
+.Chart.SetSourceData ws.Range(\"A1:C5\")
+.Chart.ChartType = xlLine
+.Chart.HasTitle = True
+.Chart.ChartTitle.Text = \"Sales \" & i
+End With
+Next")
+}

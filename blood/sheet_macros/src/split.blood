@@ -229,6 +229,13 @@ fn part_written(part: str, kind: i32, signs: NumberSigns, date1904: bool) -> Wri
     number_written(part, signs)
 }
 
+/// Fails when cells that a statement fills one by one are merged: what goes into the hidden ones would be lost.
+fn Book.guard_merged(b: Book, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    if b.editor.book.sheets[b.index(id)?].merges.any({ own => own.touches(area) }) {
+        fail vba.Fault.application("This cannot be done with merged cells. Unmerge them first.")
+    }
+}
+
 fn text_to_columns(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
     let given = args.bind(SPLIT_ARGUMENTS)?
     let s = splitting_of(mut m, ask, given)?
@@ -268,7 +275,9 @@ fn text_to_columns(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, ran
         split.push((own.0, parts))
     }
     let right = std.num.min(first.left.to_u64() + width, sheet_model.MAX_COLS.to_u64()).to_u32() - 1
-    m.app.book.guard_list(to, sheet_model.Area.new(first.top, first.left, first.top + area.rows() - 1, right))?
+    let filled = sheet_model.Area.new(first.top, first.left, first.top + area.rows() - 1, right)
+    m.app.book.guard_list(to, filled)?
+    m.app.book.guard_merged(to, filled)?
     for own in split {
         vba.check(mut m, ask)?
         let parts: view Vec<str> = own.1

@@ -85,6 +85,10 @@ fn put_drawing_thing(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t
             let shapes = shapes_of_range(m.app, t)
             put_all(mut m, ask, shapes, name, value)?
         }
+        CHART_OBJECTS => {
+            let shapes = all_charts(mut m, ask, t.id)?
+            put_all(mut m, ask, shapes, name, value)?
+        }
         DRAWN_LIST => {
             let shapes: Vec<vba.Thing> = []
             for own in drawn_on(mut m, ask, t.id, t.a.to_u32())? { shapes.push(own.thing()) }

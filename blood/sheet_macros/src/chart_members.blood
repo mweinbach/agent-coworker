@@ -62,6 +62,10 @@ fn long_from(number: f64) -> i32 { if std.f64.is_finite(number) { std.f64.clamp(
 
 /// Whether a chart has a part right below its element `chart`.
 fn has_chart_part(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, tag: str) -> bool fails { vba.Fault } {
+    if m.app.waiting_chart(at) is .Some(new) {
+        if tag == "title" { return new.has_title }
+        if tag == "legend" { return new.has_legend }
+    }
     let file = chart_file(mut m, ask, at)?
     xml_in(m.app, file).path(file.root, ["chart", tag.clone()]).is_some()
 }
@@ -91,8 +95,11 @@ fn chart_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, 
             if args.is_empty() { return new_object(mut m, chart_part(at, .Axes).thing()) }
             let given = args.bind(["type", "axisgroup"])?
             let axis = axis_argument(mut m, ask, given[0], given[1])?
-            let file = chart_file(mut m, ask, at)?
-            if sheet_drawings.axis_of(xml_in(m.app, file), plot_area(m.app, file)?, axis).is_none() { fail vba.Fault.application(NO_SUCH_AXIS) }
+            let has_usual_axes = if m.app.waiting_chart(at) is .Some(new) { !new.kind.is_round() } else { false }
+            if axis.is_second || !has_usual_axes {
+                let file = chart_file(mut m, ask, at)?
+                if sheet_drawings.axis_of(xml_in(m.app, file), plot_area(m.app, file)?, axis).is_none() { fail vba.Fault.application(NO_SUCH_AXIS) }
+            }
             new_object(mut m, axis_part(at, .Axis, axis).thing())
         }
         "hasaxis" => {

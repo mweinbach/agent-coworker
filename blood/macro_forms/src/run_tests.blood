@@ -380,3 +380,21 @@ test "widths of columns are read" {
     assert (try widths_of("ColumnWidths", "5 miles")).is_err()
     assert widths_text([.Some(20.0), .None]) == "20 pt;"
 }
+
+test "a page that is not there cannot be chosen" {
+    let strip = vba_projects.TabStrip { tabs: [vba_projects.Tab { name: "Tab1", caption: "Tab1" }] }
+    let own = form([page_box(), control("Strip", .TabStrip(strip), 1)])
+    let code = "Sub Main()\nOn Error Resume Next
+For Each v In Array(1, 2, 99, -1, -2, 0)\nErr.Clear\nEntry.Pages.Value = v\nDebug.Print Err.Number & \"p\" & Entry.Pages.Value\nNext
+For Each v In Array(1, -1, 0)\nErr.Clear\nEntry.Strip.Value = v\nDebug.Print Err.Number & \"t\" & Entry.Strip.Value\nNext\nEnd Sub"
+    assert run_with(own, "", code, []).words() == "0p1 380p1 380p1 0p-1 380p-1 0p0 380t-1 0t-1 0t0"
+}
+
+test "long texts of a form count steps" {
+    let steps_of = "Entry.Customer.Text = String(4000000, \"x\")\n"
+    let short = run_with(order(), "", "Sub Main()\nEntry.Customer.Text = \"x\"\nFor i = 1 To 20\nn = Entry.Customer.TextLength\nEntry.Customer.SelStart = i\nNext\nEnd Sub", [])
+    let long = run_with(order(), "", "Sub Main()\n${steps_of}For i = 1 To 20\nn = Entry.Customer.TextLength\nEntry.Customer.SelStart = i\nNext\nEnd Sub", [])
+    assert short.failure() == ""
+    assert long.failure() == ""
+    assert long.machine.steps - short.machine.steps > 100_000
+}

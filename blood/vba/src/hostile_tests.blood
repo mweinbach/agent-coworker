@@ -110,6 +110,10 @@ test "searches that take long are cut off" {
     check_ends([
         ("${start}r.Pattern = \"(a*)*b\": x = r.Test(s)", "ok"), ("${start}r.Pattern = \"(a|a)*[bc]\": For i = 1 To 1000: x = r.Test(s): Next", STEPS)
         ("${start}r.Pattern = \"(((a{50}){50}){50}){50}\": x = r.Test(s)", "The pattern of the RegExp is too large. (error 5017)")
+        ("${start}r.Pattern = \"^(a+)+(?=b)$$\": x = r.Test(s)", STEPS), ("${start}r.Pattern = \"(a*)*\\1(?!a)b\": x = r.Test(s)", STEPS)
+        ("${start}r.Pattern = \"(?=\" & String(5000, \"(\"): x = r.Test(s)", "The pattern of the RegExp is too large. (error 5017)")
+        ("${start}r.Pattern = \"(?=a)(((a{50}){50}){50}){50}\": x = r.Test(s)", "The pattern of the RegExp is too large. (error 5017)")
+        ("${start}r.Pattern = \"(?=a)\" & String(10000, \"|\"): x = r.Test(\"b\")", "ok")
         ("${start}r.Pattern = String(100000, \"(\"): x = r.Test(s)", "The pattern of the RegExp is wrong. (error 5017)")
         ("s = String(50000, \"a\"): For i = 1 To 20: x = s Like \"*a*a*a*a*a*b\": x = s Like \"*b*a*b\": x = s Like \"*[!b]?????c*\": Next", "ok"), ("s = String(1000000, \"a\"): For i = 1 To 10000: x = InStr(s, \"b\"): Next", STEPS)
         ("s = String(1000000, \"a\"): For i = 1 To 10000: x = InStrRev(s, \"ab\"): Next", STEPS), ("s = String(1000000, \"a\"): For i = 1 To 10000: x = UCase(s): Next", STEPS)

@@ -1,0 +1,135 @@
+/// The cells of a pivot table that show a field, its items, or one of the values.
+namespace sheet_macros
+
+/// Puts cells that follow each other together, down for rows and across for columns.
+fn add_run(mut out: Vec<sheet_model.Area>, area: sheet_model.Area, is_down: bool) {
+    let count = out.len()
+    if count > 0 {
+        let last = out[count - 1]
+        if is_down && last.bottom + 1 == area.top && last.left == area.left {
+            out[count - 1].bottom = area.bottom
+            return
+        }
+        if !is_down && last.right + 1 == area.left && last.top == area.top {
+            out[count - 1].right = area.right
+            return
+        }
+    }
+    out.push(area)
+}
+
+/// How many columns to the right of the first one the labels of a level of the rows stand.
+fn column_of_level(p: sheet_model.Pivot, level: u64) -> Option<u32> {
+    for at in 0..p.rows.len() {
+        let levels = levels_in(p, at.to_u32())
+        if level >= levels.first && level <= levels.last { return .Some(at.to_u32()) }
+    }
+    .None
+}
+
+fn repeats_labels(p: sheet_model.Pivot, axis: sheet_model.PivotAxis) -> bool {
+    if axis is .Field(field) { p.fields[field.to_u64()].repeat_labels } else { false }
+}
+
+/// The labels of a level: of all its items, or of the one at a place in the list of the field.
+fn label_cells(p: sheet_model.Pivot, on_rows: bool, level: u64, wanted: Option<u32>) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    let lines = if on_rows { p.row_lines.view_of() } else { p.column_lines.view_of() }
+    let shared: Option<u32> = if on_rows { column_of_level(p, level) } else { .Some(0) }
+    let .Some(across) = shared else { return out }
+    let deepest = if on_rows { levels_in(p, across).last } else { level }
+    let repeats = repeats_labels(p, if on_rows { p.rows[level] } else { p.columns[level] })
+    let last: Option<u64> = .None
+    for i in 0..lines.len {
+        let path = lines[i].path.view_of()
+        if lines[i].kind != .Item || path.len <= level || std.num.min(deepest, path.len - 1) != level { continue }
+        // Items that go on below or beside have their label only once.
+        let is_new = true
+        if last is .Some(before) { is_new = lines[before].path.view_of()[0..level + 1] != path[0..level + 1] }
+        last = .Some(i)
+        if !is_new && !repeats { continue }
+        if wanted is .Some(place) { if path[level] != place { continue } }
+        let at = i.to_u32()
+        let cell = if on_rows { sheet_model.Area.cell(p.area.top + p.first_data_row + at, p.area.left + across) } else {
+            sheet_model.Area.cell(p.area.top + p.first_header_row + level.to_u32(), p.area.left + p.first_data_col + at)
+        }
+        if p.area.contains(cell.top, cell.left) { add_run(mut out, cell, on_rows) }
+    }
+    out
+}
+
+/// The values of the lines that a test chooses.
+fn value_cells(p: sheet_model.Pivot, on_rows: bool, is_wanted: sheet_model.PivotLine -> bool) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    let top = p.area.top + p.first_data_row
+    let left = p.area.left + p.first_data_col
+    let lines = if on_rows { p.row_lines.view_of() } else { p.column_lines.view_of() }
+    for i in 0..lines.len {
+        if !is_wanted(lines[i]) { continue }
+        let at = i.to_u32()
+        let area = if on_rows { sheet_model.Area { top: top + at, left, bottom: top + at, right: p.area.right } } else {
+            sheet_model.Area { top, left: left + at, bottom: p.area.bottom, right: left + at }
+        }
+        if area_within(p.area, area) is .Some(inside) { add_run(mut out, inside, on_rows) }
+    }
+    out
+}
+
+/// DataRange and LabelRange of a field, or of the item at a place in its list.
+fn field_cells(p: sheet_model.Pivot, field: u32, item: Option<u32>, is_label: bool) -> Vec<sheet_model.Area> {
+    let .Some(place) = list_of(p, .Field(field)) else { return [] }
+    if place.list > 1 {
+        let cells = p.frame().page_cells(place.at.to_u32())
+        if item is .Some(own) {
+            // A filter names one item, which then belongs to all values.
+            let items = p.fields[field.to_u64()].items.view_of()
+            if own.to_u64() >= items.len || p.pages[place.at].item != .Some(items[own.to_u64()].item) { return [] }
+            if !is_label { return if range_in_pivot(p, "databodyrange") is .Some(all) { [all] } else { [] } }
+        }
+        let col = if is_label && item.is_none() { cells.left } else { cells.right }
+        return [sheet_model.Area.cell(cells.top, col)]
+    }
+    let on_rows = place.list == 0
+    if item is .Some(own) {
+        if is_label { return label_cells(p, on_rows, place.at, item) }
+        return value_cells(p, on_rows) { line => line.kind == .Item && line.path.len() > place.at && line.path[place.at] == own }
+    }
+    if !is_label { return label_cells(p, on_rows, place.at, .None) }
+    if on_rows {
+        let .Some(across) = column_of_level(p, place.at) else { return [] }
+        return [sheet_model.Area.cell(p.area.top + std.num.max(p.first_data_row, 1) - 1, p.area.left + across)]
+    }
+    // The names of the fields in the columns stand above the labels.
+    [sheet_model.Area.cell(p.area.top + p.first_header_row.saturating_sub(1), p.area.left + p.first_data_col + place.at.to_u32())]
+}
+
+/// DataRange and LabelRange of one of the values.
+fn cells_of_value(p: sheet_model.Pivot, at: u64, is_label: bool) -> Vec<sheet_model.Area> {
+    if p.data.len() == 1 {
+        let own = range_in_pivot(p, if is_label { "datalabelrange" } else { "databodyrange" })
+        return if own is .Some(area) { [area] } else { [] }
+    }
+    let number = at.to_u32()
+    for on_rows in [true, false] {
+        let axes = if on_rows { p.rows.view_of() } else { p.columns.view_of() }
+        for level in 0..axes.len {
+            if axes[level] != .Values { continue }
+            if is_label { return label_cells(p, on_rows, level, .Some(number)) }
+            // Lines of outer fields have no values of their own.
+            return value_cells(p, on_rows) { line => line.data == number && (line.kind == .Item && line.path.len() > level || line.kind != .Item && line.kind != .Blank) }
+        }
+    }
+    []
+}
+
+/// The cells of a field, an item, or a value, as a range.
+fn found_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, part: u32, field: Option<u32>, at: Option<u32>, name: str) -> vba.Value fails { vba.Fault } {
+    settle_pivot(mut m, ask)?
+    let spot = stored_spot(mut m, ask, part)?
+    vba.charge_steps(mut m, ask, (m.app.pivot(spot).row_lines.len() + m.app.pivot(spot).column_lines.len()) / 4)?
+    let is_label = name == "labelrange"
+    let areas = if field is .Some(own) { field_cells(m.app.pivot(spot), own, at, is_label) } else { cells_of_value(m.app.pivot(spot), (at ?? 0).to_u64(), is_label) }
+    if areas.is_empty() { fail vba.Fault.application("The pivot table does not show this now, so it has no cells.") }
+    if areas.len() > MAX_AREAS { fail vba.Fault.application("The cells are in too many places.") }
+    areas_value(mut m, m.app.book.ids[spot.sheet], areas, .Cells)?
+}

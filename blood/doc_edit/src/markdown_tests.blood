@@ -163,7 +163,8 @@ test "thousands of copied lists take no time that grows with their square" {
     let lists: std.BTreeSet<i64> = std.BTreeSet.new()
     for block in e.docx.body_blocks() { if block.para() is .Some(p) { if p.label is .Some(_) { lists.insert(p.props.num_id ?? 0) } } }
     assert lists.len() == 8000
-    assert taken < 5_000_000_000
+    // About a second alone, and several when all cores are busy.
+    assert taken < 20_000_000_000
 }
 
 test "links lead to documents, and not to programs or servers" {

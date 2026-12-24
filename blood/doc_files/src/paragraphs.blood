@@ -194,6 +194,17 @@ fn State.is_in_code(r: State) -> bool {
     false
 }
 
+/// Forgets fields that lost their end. The code of a field is never plain text, so a paragraph with plain text after the one
+/// where the code began is not in it. Otherwise everything up to the end of the document would be hidden.
+fn State.leave_unfinished(mut r: State, mut d: Draft) {
+    loop {
+        let count = r.open.fields.len()
+        if count == 0 || r.open.fields[count - 1].is_shown || r.open.fields[count - 1].pieces.is_some() { return }
+        let _ = r.open.fields.pop() catch { NotFound { .. } => return }
+        d.shown = .None
+    }
+}
+
 /// The code of the innermost open field, and the link of the innermost one that has a link.
 fn State.shown_field(r: State, mut d: Draft) -> ShownField {
     if d.shown is .Some(known) { return known }
@@ -258,6 +269,7 @@ fn State.run_children(mut r: State, src: Source, mut d: Draft, parent: office_fi
         match src.x.tag(node) {
             "rPr" => {}
             "t" | "delText" => {
+                r.leave_unfinished(mut d)
                 let text = shown_text(src.x, node)
                 if has_private(text) { text = in_any_font(text, d.para.looks[s.look.to_u64()].font ?? "") }
                 r.push(mut d, s.context, s.look, from, .Text, text)

@@ -230,3 +230,17 @@ test "a long chain of areas is calculated" {
     assert outcome.kept.is_empty()
     assert outcome.calculated == 2999
 }
+
+test "an array whose area doesn't begin at its formula fills from the formula" {
+    // Only damaged files say so.
+    for spills in [false, true] {
+        for at in ["J19:K22", "K21:L22", "A1:B2", "J19:J30"] {
+            let book = sales()
+            let area = sheet_model.Area.parse(at) ?? return
+            let _ = book.sheets[0].rows.set_formula(20, 10, "{1,2;3,4}")
+            book.sheets[0].rows.set_extra(20, 10, sheet_model.CellExtra { array: .Some(area), spills })
+            let _ = all_with_little_work(mut book)
+            assert book.sheets[0].value(20, 10) == .Number(1.0)
+        }
+    }
+}

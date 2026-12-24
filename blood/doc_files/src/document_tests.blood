@@ -192,8 +192,15 @@ test "text boxes in text boxes end somewhere" {
 
 test "fields that never end and marks without a beginning" {
     let begin = "${field_mark("begin")}${code("PAGE")}"
-    // The result begins only after its mark, so all of this belongs to the instruction, as in Word.
-    assert body_text("<w:p>$begin${run("a")}</w:p><w:p>${run("b")}</w:p>")? == "|"
+    // The result begins only after its mark, so what is in the same paragraph belongs to the instruction. Plain text in a later
+    // one doesn't: the field has lost its end.
+    assert body_text("<w:p>$begin${run("a")}</w:p><w:p>${run("b")}</w:p>")? == "|b"
+    assert body_text("<w:p>$begin$begin</w:p><w:p>${run("b")}${field_mark("end")}${run("c")}</w:p>")? == "|bc"
+    // An instruction may go on in the next paragraph.
+    let both = "<w:p>$begin</w:p><w:p>${code("x")}${field_mark("separate")}${run("b")}${field_mark("end")}${run("c")}</w:p>"
+    assert body_text(both)? == "|bc"
+    let nested = "<w:p>$begin</w:p><w:p>${field_mark("begin")}${field_mark("separate")}${run("in")}${field_mark("end")}${field_mark("separate")}${run("b")}</w:p>"
+    assert body_text(nested)? == "|b"
     assert body_text("<w:p>${field_mark("end")}${field_mark("separate")}${run("a")}</w:p>")? == "a"
     let many = ""
     for _ in 0..3000 { many.push(begin) }

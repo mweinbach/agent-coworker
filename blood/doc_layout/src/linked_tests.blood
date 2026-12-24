@@ -112,3 +112,9 @@ test "text goes on in the next box of a group, and in another group" {
     all.append_move(words_on(placed.pages[1], "a")?)
     assert !words_on(placed.pages[1], "a")?.is_empty() && all == [n for n in 0u64..100]
 }
+
+test "a paragraph with thousands of drawings is looked at once for linked boxes" {
+    // This took minutes when every drawing looked through all of them.
+    let shapes = std.text.repeat(floating(1, 1, 0, 0, "wrapNone"), 20000)
+    assert lay_body("<w:p>$shapes</w:p><w:sectPr>$PAGE</w:sectPr>")?.total == 1
+}

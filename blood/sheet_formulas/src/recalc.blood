@@ -368,7 +368,10 @@ fn Run.add_array(mut r: Run, rows: sheet_model.Rows, mut c: Calc, key: Key, id: 
     let made = ArrayCells { area: sheet_model.Area.cell(key.row, key.col), is_array: false, spills: false }
     if rows.cell(key.row, key.col) is .Some(cell) {
         if rows.array(cell) is .Some(area) {
-            made.area = area
+            // In a damaged file the area can begin somewhere else than the formula, which fills it from its own cell.
+            made.area = sheet_model.Area {
+                top: key.row, left: key.col, bottom: std.num.max(key.row, area.bottom), right: std.num.max(key.col, area.right)
+            }
             made.is_array = true
         }
         if rows.extra(cell) is .Some(extra) { made.spills = extra.spills }

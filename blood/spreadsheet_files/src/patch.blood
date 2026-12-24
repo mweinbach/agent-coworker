@@ -95,7 +95,10 @@ priv fn patch_locked(
         }
         whole = .Some(whole_file(request, kind) catch { e => fail at_operation(0, e) })
     }
-    if whole is .Some(bytes) && copy is .Some(new) { return create_file(new, bytes)? }
+    if whole is .Some(bytes) && copy is .Some(new) {
+        if kind == .Xlsx && is_other_type(bytes, new) { fail failure(.UnsupportedFormat, OTHER_TYPE) }
+        return create_file(new, bytes)?
+    }
 
     let read = read_file(path, max_bytes(kind)) catch {
         f => fail failure(if f is .TooLarge { .. } { .ParseError } else { .WriteError }, f.message())
@@ -113,6 +116,18 @@ priv fn patch_locked(
     if progress.is_stopped() { fail failure(.WriteError, office_files.STOPPED) }
     match copy { .Some(new) => create_file(new, made)?, .None => replace_file(path, made, source)? }
 }
+
+const OTHER_TYPE: str = "saveAs has to end in .xlsm for a workbook with macros, in .xlsx for one without, and in .xltx or .xltm for a template."
+
+/// Whether a workbook is of the type that belongs to another name. Excel doesn't open an .xlsx that is an .xlsm inside, and the
+/// other way round. A file that doesn't say its type can have any name.
+fn is_other_type(bytes: [u8], path: str) -> bool {
+    if is_type_of(bytes, file_name(path)) { return false }
+    for own in ["a.xlsx", "a.xlsm", "a.xltx", "a.xltm", "a.xlam"] { if is_type_of(bytes, own) { return true } }
+    false
+}
+
+fn is_type_of(bytes: [u8], name: str) -> bool { (try sheet_older.fit_file_kind(bytes, name)) is .Ok(.Unchanged) }
 
 fn no_kind_message(path: str, first: Operation) -> str {
     if sheet_older.has_old_name(path) { return OLD_FILE }

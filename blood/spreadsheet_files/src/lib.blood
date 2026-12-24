@@ -8,6 +8,7 @@
 ///   can leave an empty file. The folder is flushed as well.
 /// - A workbook with the name of a text file is refused. Rust writes the text of its first sheet over it.
 /// - Undoing a change, or putting a prepared file in place, never replaces a workbook of an older format either.
+/// - A whole workbook gets a new name only when the name fits its type: Excel refuses an .xlsx that is an .xlsm inside.
 /// - A changed file that is too large to be opened again is not saved.
 /// - `saveAs` also works on disks without hard links, such as FAT ones.
 /// - A file that changes while it is read is read again, or gets a version that no save will accept.

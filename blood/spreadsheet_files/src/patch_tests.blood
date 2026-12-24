@@ -73,6 +73,8 @@ test "an old workbook is saved as a new one and never written" {
             assert d.try_copy(name, whole, "c.csv")? == "unsupported_format: saveAs has to end in .xlsx, or in .xlsm to keep macros."
         }
         assert d.try_copy("a.xls", restore_op(old), "c.xlsx")? == "parse_error: Operation 1 failed: content is not a file of this type."
+        // Excel doesn't open a workbook whose type is not that of its name.
+        assert d.try_copy("a.xls", whole, "c.xlsm")? == "unsupported_format: $OTHER_TYPE"
         assert d.try_copy("a.xls", edit, "edited.xlsx")? == "ok"
         assert d.try_copy("a.xls", whole, "whole.xlsx")? == "ok"
         let staged = stage(d.home, new)?

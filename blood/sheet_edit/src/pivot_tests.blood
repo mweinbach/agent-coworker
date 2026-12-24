@@ -436,3 +436,13 @@ test "formulas can read a value of a pivot table" {
     e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
     assert e.grid("Notes", "A1:A3") == ["1320", "80", "50"]
 }
+
+test "formulas find a value of a pivot table whose name ends with a space" {
+    let e = with_pivot(r#""rows":["Region"],"columns":[],"values":[{"field":"Sales","function":"max","name":"Largest"},{"field":"Sales","function":"sum","name":"Sales "}]"#)?
+    e.pivots_with_ops(
+        r#"{"op":"set","range":"Notes!A1","values":[["=GETPIVOTDATA(\"Sales \",Pivot!$A$3)"],["=GETPIVOTDATA(\"Sales\",Pivot!$A$3,\"Region\",\"North\")"],["=GETPIVOTDATA(\"largest\",Pivot!$A$3)"]]}"#
+    )?
+    let lines = e.whole()?
+    assert e.grid("Notes", "A1:A2") == ["420", "180"]
+    assert lines[lines.len() - 1].ends_with("|${e.grid("Notes", "A3:A3")[0]}|420")
+}

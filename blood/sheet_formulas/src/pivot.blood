@@ -159,10 +159,12 @@ fn line_place(
     first
 }
 
-/// The value with this name, or the first one of the field with this name.
+/// The value with this name, or the first one of the field with this name. Names often end with a space, so that they are not the
+/// name of the field: that one counts first when the given name has it too.
 fn data_place(pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, given: str) -> Option<u32> {
     let name = sheet_model.trim(given)
-    for i in 0..pivot.data.len() { if same_name(pivot.data[i].name, name) { return .Some(i.to_u32()) } }
+    for i in 0..pivot.data.len() { if same_name(pivot.data[i].name, given) { return .Some(i.to_u32()) } }
+    for i in 0..pivot.data.len() { if same_name(sheet_model.trim(pivot.data[i].name), name) { return .Some(i.to_u32()) } }
     let field = pivot.field(cache, name) ?? return .None
     for i in 0..pivot.data.len() { if pivot.data[i].field == field { return .Some(i.to_u32()) } }
     .None

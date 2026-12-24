@@ -2,15 +2,10 @@
 /// they filter change.
 namespace sheet_edit
 
-/// Deletes a slicer with its box as a call of its own, as `delete_drawing` does.
-fn Editor.removes_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
-    e.start()
-    let before = e.look_before()
-    let report = EditReport {}
-    e.delete_slicer(sheet, name)?
-    e.settle(before, mut report) { text, font => typical_width(text, font) }?
-    e.finish()
-    e.check()?
+/// Deletes the box of a slicer, which takes the slicer along.
+fn Editor.removes_slicer(mut e: Editor, sheet: str, name: str) fails { Error } {
+    let report = e.does("{\"op\":\"delete_drawing\",\"sheet\":\"$sheet\",\"name\":\"$name\"}")?
+    assert report.steps[0] == "Deleted the slicer \"$name\" from sheet \"$sheet\"."
     let wrong = "${e.odd_pivot()?}${e.odd_name()?}${e.broken_link()?}"
     assert wrong == ""
 }
@@ -109,7 +104,7 @@ test "a slicer can filter by a field that is not in the table" {
     e.changed_pivot(r#""values":["Units"]"#)?
     assert lines_after(e.whole()?, 1) == "North|3 / South|4 / Grand Total|7"
     assert e.restore(sliced)
-    e.removes_slicer(2, "Product")?
+    e.removes_slicer("Pivot", "Product")?
     assert e.no_slicers()? == ""
     assert lines_after(e.whole()?, 1) == "North|180 / South|240 / Grand Total|420"
     assert e.restore(sliced)
@@ -214,7 +209,7 @@ test "a timeline chooses days" {
     assert e.whole()? == whole
     assert e.line()?.chosen.is_none()
     assert e.restore(one)
-    e.removes_slicer(2, "Day")?
+    e.removes_slicer("Pivot", "Day")?
     assert e.no_slicers()? == ""
     assert e.restore(start)
     assert e.failure(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Region","timeline":true}"#).contains("no dates")

@@ -157,13 +157,13 @@ pub fn gets_macros(from: str, to: str) -> bool { (from == "xlsx" && to == "xlsm"
 pub fn allow_macros(move xlsx: Vec<u8>) -> Vec<u8> fails { Error } {
     try {
         let package = office_files.Package.open(move xlsx, .Sheet)?
-        let main = package.related("", "officeDocument")? ?? fail error("This is not a workbook.")
+        let main = sheet_files.workbook_part(package)?
         let own = package.type_of(main)? ?? ""
         for kind in MAIN_TYPES { if own == kind.plain { package.set_type(main, kind.with_macros)? } }
         package.save()?
     } catch {
         office_files.Error { message } => fail error(message)
-        Error { message } => fail error(message)
+        sheet_files.Error { message } => fail error(message)
     }
 }
 

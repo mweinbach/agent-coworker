@@ -1,0 +1,8 @@
+/// Rust changed the code of macros, see `crates/cowork-office/src/blood_interop/sheet_edit_macros.rs`.
+namespace sheet_edit
+
+const MACRO_RESULTS: str = "interop/sheet_edit_macros"
+
+test "macros change as in Rust" { provide { std.sys.Host } { assert is_same(different_cases_in(MACRO_RESULTS, "macros")?) } }
+
+test "workbooks get macros as in Rust" { provide { std.sys.Host } { assert is_same(different_cases_in(MACRO_RESULTS, "ready")?) } }

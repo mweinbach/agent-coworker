@@ -1,0 +1,152 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/workbooks_edit.rs`.
+namespace workbooks
+
+const EDITS: str = "interop/workbooks_edit/"
+
+fn edited(
+    move bytes: Vec<u8>, source: str, output: str, ops: std.json.Value, sheet: Option<str>, mut fonts: drawing_text.TextFonts,
+) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let list = sheet_edit.parse_ops(ops) catch { sheet_edit.Error { message } => fail error(message) }
+    edit_file(bytes, source, output, list, sheet, NOON, going(), mut fonts)?
+}
+
+/// What a file holds, as the fixture has it.
+fn content_words(bytes: [u8], name: str) -> str {
+    if !is_text_name(extension_of(name)) {
+        return hash_of(to_text(bytes.to_vec(), name, NOON, going()) catch { Error { message } => return message })
+    }
+    let text = std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => {
+            let all: Vec<str> = []
+            for b in bytes { all.push("$b") }
+            return "[${std.text.join(all, ",")}]"
+        }
+    }
+    if text.len() > 1_500 { hash_of(text) } else { text }
+}
+
+fn field_words(v: std.json.Value, name: str) -> str {
+    let .Some(found) = v.get_view(name) else { return "" }
+    if found.as_str() is .Some(text) { text.clone() } else { found.encode() }
+}
+
+fn note_words(all: Vec<sheet_edit.CellNote>) -> str {
+    let out: Vec<str> = []
+    for n in all { out.push("[${std.json.encode(n.cell)},${std.json.encode(n.text)}]") }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn report_words(r: sheet_edit.EditReport) -> str {
+    let changed: Vec<str> = []
+    for c in r.recalculated { changed.push("[${std.json.encode(c.cell)},${std.json.encode(c.before)},${std.json.encode(c.after)}]") }
+    "${std.json.encode(r.steps)} [${std.text.join(changed, ",")}] ${r.recalculated_total} ${note_words(r.kept)} ${r.kept_total} ${note_words(r.new_errors)}"
+}
+
+fn wanted_report(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for name in ["steps", "changed", "changed_total", "kept", "kept_total", "errors"] { out.push(field_words(v, name)) }
+    std.text.join(out, " ")
+}
+
+const ONLY_EMPTY: str = "only empty fields"
+
+/// How a result differs from the one of Rust, or nothing.
+fn edit_difference(made: Result<EditedFile, Error>, output: str, wanted: std.json.Value) -> str {
+    let own = match made {
+        .Err(why) => {
+            let other = field_words(wanted, "error")
+            return if why.message == other { "" } else { "error: ${why.message}\n  not: $other" }
+        }
+        .Ok(file) => file
+    }
+    if wanted.get_view("error").is_some() { return "no error, but Rust: ${field_words(wanted, "error")}" }
+    let (file, wanted_file) = (content_words(own.bytes, output), field_words(wanted, "file"))
+    if file != wanted_file && without_empty_ends(file) == without_empty_ends(wanted_file) { return ONLY_EMPTY }
+    let out = ""
+    let pairs = [
+        ("file", file, wanted_file), ("notes", std.json.encode(own.notes), field_words(wanted, "notes")),
+        ("report", report_words(own.report), wanted_report(wanted)),
+    ]
+    for (what, a, b) in pairs { if a != b { out.push("$what: $a\n  not: $b\n") } }
+    out
+}
+
+test "files of all formats change and are saved as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let all = office_fixtures.json("${EDITS}books.json")?
+        let odd = ""
+        for i in 0..all.len() {
+            let case = all.at(i)?
+            let (source, output) = (said(case.at(0)?), said(case.at(1)?))
+            let sheet: Option<str> = case.at(3)?.as_str()
+            let made = try edited(source_bytes(source)?, source, output, case.at(2)?, sheet, mut fonts)
+            let d = edit_difference(made, output, case.at(4)?)
+            if !d.is_empty() { odd.push("$source to $output ${case.at(2)?.encode()}: $d\n") }
+        }
+        assert odd == ""
+    }
+}
+
+fn source_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match name {
+        "budget.xlsx" => office_fixtures.bytes("interop/sheet_edit/books/budget.xlsx")?
+        "pivots.xlsx" => office_fixtures.bytes("interop/sheet_edit/books/pivots.xlsx")?
+        "windows.csv" => b"name,note\n\x80 5,\x93old\x94 \x96\nx,y\n".to_vec()
+        "wide.csv" => b"\xFF\xFEa\x00,\x00b\x00\n\x00".to_vec()
+        "stock.csv" => std.bytes.of_str("id,\"name\",price\n001,\"Desk\",10.50\n002,Lamp,4.00\n,\n\n")
+        _ => office_fixtures.bytes(name)?
+    }
+}
+
+/// Whether rows end with only \r while a text in quotes has \n, which Rust takes for the end of all rows.
+fn has_other_ends(bytes: [u8]) -> bool {
+    for i in 0..bytes.len { if bytes[i] == '\r' && (i + 1 == bytes.len || bytes[i + 1] != '\n') { return std.bytes.find_byte(bytes, 0, bytes.len, '\n') < bytes.len } }
+    false
+}
+
+/// The rows without empty fields at their ends. Rust adds some for formulas that show nothing, such as `=""`, and here such a
+/// row stays as it is.
+fn without_empty_ends(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        let end = line.len()
+        while end > 0 && (line.byte(end - 1) == ',' || line.byte(end - 1) == '\t' || line.byte(end - 1) == ';') { end -= 1 }
+        out.push(line[0..end])
+        out.push("\n")
+    }
+    out
+}
+
+test "text files change as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let all = office_fixtures.json("${EDITS}texts.json")?
+        let odd = ""
+        let stays: u64 = 0
+        for i in 0..all.len() {
+            let case = all.at(i)?
+            let name = said(case.at(0)?)
+            let bytes = std.bytes.of_str(said(case.at(1)?))
+            let calls = case.at(2)?
+            for c in 0..calls.len() {
+                let call = calls.at(c)?
+                if has_other_ends(bytes) { break }
+                let output = said(call.at(1)?)
+                let made = try edited(bytes.clone(), name, output, call.at(0)?, .None, mut fonts)
+                let next: Vec<Vec<u8>> = if made is .Ok(file) { [file.bytes.clone()] } else { [] }
+                let d = edit_difference(made, output, call.at(2)?)
+                if d == ONLY_EMPTY {
+                    stays += 1
+                    break
+                }
+                if !d.is_empty() {
+                    odd.push("$i call $c to $output ${call.at(0)?.encode()}\n  on: ${std.json.encode(std.bytes.to_str(bytes) catch { std.Malformed { .. } => "?" })}\n  $d\n")
+                    break
+                }
+                for own in next { bytes = own.clone() }
+            }
+        }
+        assert odd == "" && stays == 3
+    }
+}

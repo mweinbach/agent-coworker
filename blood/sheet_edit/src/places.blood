@@ -296,7 +296,6 @@ fn Editor.know_columns(mut e: Editor, sheet: u64) fails { Error } {
 /// Forgets everything that was found about the sheets, after they changed as a whole.
 fn Editor.forget(mut e: Editor) {
     e.change.has_marks = true
-    e.charts = .None
     for state in mut e.states {
         state.marks = .None
         state.forget_around()

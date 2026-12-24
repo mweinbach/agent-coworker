@@ -167,7 +167,6 @@ fn Editor.rewrite_charts(mut e: Editor, change: |str| -> Option<str>) fails { Er
         let news = new_formulas(e.file.package.trees[at], ["f"]) { text => change(text) }
         if news.is_empty() { continue }
         for (node, text) in news { e.file.package.trees[at].set_text(node, text) }
-        e.charts = .None
         let known = holders ?? e.chart_sheets()?
         for sheet in known.get_cloned(part) ?? [] { e.states[sheet].is_old = true }
         holders = .Some(known)

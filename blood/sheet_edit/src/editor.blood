@@ -38,7 +38,12 @@ pub struct Editor {
     fit: Vec<sheet_formulas.Place> = []
     /// What of the model is older than the file. For sheets this is in their states.
     old: OldParts = OldParts {}
-    charts: Option<Vec<ChartUse>> = .None
+    /// Which cells the charts show.
+    charts: sheet_drawings.ChartValues
+    /// The fonts of the program, for those who have no others.
+    fonts: Option<drawing_text.TextFonts> = .None
+    /// Whether the places in the states were measured with fonts of the caller.
+    has_own_fonts: bool = false
     /// Cells with errors, by the number of their block of rows.
     errors: std.BTreeMap<u64, Vec<ErrorCell>>
     /// The number of the cell metadata that says that a formula spills, once it is known.
@@ -72,6 +77,8 @@ struct SheetState {
     id: u64
     /// Whether the model of what is around the rows is older than the file.
     is_old: bool = false
+    /// The same for its drawings alone.
+    has_new_drawings: bool = false
     marks: Option<Marks> = .None
     merges: Option<AreaIndex> = .None
     /// The style of each column that has one, or 0.
@@ -80,6 +87,10 @@ struct SheetState {
     is_alone: bool = false
     /// An area around all cells that this call changed in any way.
     changed: Option<sheet_model.Area> = .None
+    /// The same as a list, for charts.
+    spots: Vec<sheet_model.Area> = []
+    /// Where the rows and columns were when an operation wanted to know it. It is brought up to date before each use.
+    places: Option<sheet_layout.Metrics> = .None
     tables: Option<Vec<TableFile>> = .None
     pivots: Option<Vec<PivotPart>> = .None
 }
@@ -156,20 +167,29 @@ pub fn Editor.open_together(
     file.now = now
     let book = file.read_together(progress) catch { sheet_files.Error { message } => fail error(message) }
     let e = Editor.new(move file, move book)?
-    e.formulas.get_ready(e.book)
+    e.get_ready()
     e
 }
 
-/// Takes an open file and the workbook that [[sheet_files.XlsxFile.read]] gave for it, with no change since.
-pub fn Editor.new(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook) -> Editor fails { Error } {
+/// Finds out now what the first change needs to know about the formulas.
+pub fn Editor.get_ready(mut e: Editor) { e.formulas.get_ready(e.book) }
+
+/// Fails for a file that can be read and not edited.
+pub fn check_editable(file: sheet_files.XlsxFile) fails { Error } {
     if file.is_cut { fail error("The workbook has more than ${sheet_files.MAX_CELLS} cells, which is too large to edit here.") }
     // Every change touches these, so a file that has them damaged is refused at once and not when it is saved.
     for part in [office_files.relations_path(file.workbook_part), "[Content_Types].xml"] {
         if !file.package.has(part) { continue }
         let _ = file.package.read_xml(part) catch { office_files.Error { message } => fail error(message) }
     }
+}
+
+/// Takes an open file and the workbook that [[sheet_files.XlsxFile.read]] gave for it, with no change since.
+pub fn Editor.new(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook) -> Editor fails { Error } {
+    check_editable(file)?
     let e = Editor {
         file, book, formulas: sheet_formulas.Formulas.new(), formats: sheet_model.FormatCache.new(), typed: std.BTreeSet.new()
+        charts: sheet_drawings.ChartValues.new()
         errors: std.BTreeMap.new(), change: Change.new()
     }
     for _ in 0..e.book.sheets.len() { e.add_state() }
@@ -188,14 +208,39 @@ fn Editor.add_state(mut e: Editor) {
 pub fn Editor.edit(
     mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, measure: |str, sheet_model.Font| -> f64,
 ) -> EditReport fails { Error } {
-    if ops.len == 0 { fail error("There are no operations. Give at least one.") }
-    if ops.len > MAX_OPS { fail error("At most $MAX_OPS operations fit in one call.") }
-    e.start()
-    // On another day, filters by time can show other rows in slicers.
-    if std.f64.floor(e.file.now) != std.f64.floor(moment.now) { e.old.slicers = true }
-    e.moment = moment
-    e.file.now = moment.now
-    let report = e.run(ops) { text, font => measure(text, font) } catch {
+    let fonts = std.mem.take(mut e.fonts) ?? drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    e.set_font_kind(false)
+    let result: Result<EditReport, Error> = provide { drawing_fonts.FontFiles.Nothing } {
+        try e.edit_all(ops, moment, mut fonts) { mut _, text, font => measure(text, font) }
+    }
+    e.fonts = .Some(fonts)
+    match result {
+        .Ok(report) => report
+        .Err(why) => fail why
+    }
+}
+
+/// The same with the fonts that the sheets are drawn with, which decide how high rows with wrapped text are and how wide a
+/// column has to be. Use the same ones for all calls.
+pub fn Editor.edit_with_fonts(
+    mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, mut fonts: drawing_text.TextFonts,
+) -> EditReport needs { drawing_fonts.FontFiles } fails { Error } {
+    e.set_font_kind(true)
+    e.edit_all(ops, moment, mut fonts) { mut own, text, font => sheet_layout.text_width(mut own, text, font) }?
+}
+
+fn Editor.set_font_kind(mut e: Editor, is_own: bool) {
+    if e.has_own_fonts == is_own { return }
+    e.has_own_fonts = is_own
+    for state in mut e.states { state.places = .None }
+}
+
+fn Editor.edit_all(
+    mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, mut fonts: drawing_text.TextFonts
+    measure: |mut drawing_text.TextFonts, str, sheet_model.Font| -> f64,
+) -> EditReport needs { drawing_fonts.FontFiles } fails { Error } {
+    e.begin(ops, moment)?
+    let report = e.run(ops, mut fonts) { mut own, text, font => measure(mut own, text, font) } catch {
         Error { message } => {
             e.give_up()
             e.given.clear()
@@ -207,16 +252,33 @@ pub fn Editor.edit(
     report
 }
 
-fn Editor.run(mut e: Editor, ops: [EditOp], measure: |str, sheet_model.Font| -> f64) -> EditReport fails { Error } {
+/// Gets ready to run the operations of a call.
+fn Editor.begin(mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment) fails { Error } {
+    if ops.len == 0 { fail error("There are no operations. Give at least one.") }
+    if ops.len > MAX_OPS { fail error("At most $MAX_OPS operations fit in one call.") }
+    e.start()
+    // On another day, filters by time can show other rows in slicers.
+    if std.f64.floor(e.file.now) != std.f64.floor(moment.now) { e.old.slicers = true }
+    e.moment = moment
+    e.file.now = moment.now
+}
+
+fn Editor.run(
+    mut e: Editor, ops: [EditOp], mut fonts: drawing_text.TextFonts, measure: |mut drawing_text.TextFonts, str, sheet_model.Font| -> f64,
+) -> EditReport needs { drawing_fonts.FontFiles } fails { Error } {
+    // What changes in charts from here on is found by comparing with this state.
+    e.refresh_charts([])?
     let before = e.look_before()
     let report = EditReport {}
     for i in 0..ops.len {
-        let step = e.apply(ops[i].action) catch {
+        let step = e.apply(ops[i].action, mut fonts) catch {
             Error { message } => fail error("Operation ${i + 1} (${ops[i].name}): $message Nothing was changed.")
         }
         report.steps.push(step)
     }
-    e.settle(before, mut report) { text, font => measure(text, font) }?
+    e.settle(before, mut report) { text, font => measure(mut fonts, text, font) }?
+    // Nothing is left to do for the charts. They only learn about this version, as earlier ones can be gone soon.
+    e.refresh_charts([])?
     report
 }
 
@@ -231,7 +293,7 @@ pub fn Editor.save_together(mut e: Editor, progress: office_files.Progress) -> V
 }
 
 /// Does one operation, and says what it did.
-fn Editor.apply(mut e: Editor, action: Action) -> str fails { Error } {
+fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts) -> str needs { drawing_fonts.FontFiles } fails { Error } {
     match action {
         .Set(op) => e.set(op)?
         .Clear(op) => e.clear(op)?
@@ -279,6 +341,8 @@ fn Editor.apply(mut e: Editor, action: Action) -> str fails { Error } {
         .UnprotectWorkbook(password) => e.unprotect_workbook(password)?
         .AllowEdits(op) => e.allow_edits(op)?
         .DocumentProperties(op) => e.change_properties(op)?
+        .Drawing(op) => e.change_drawing(op, mut fonts)?
+        .ChangeMacros(op) => e.change_macros(op)?
         .CreatePivot(op) => e.create_pivot(op)?
         .ChangePivot(op) => e.change_pivot(op)?
         .RefreshPivot(op) => e.refresh_pivot(op)?
@@ -286,12 +350,8 @@ fn Editor.apply(mut e: Editor, action: Action) -> str fails { Error } {
         .AddSlicer(op) => e.add_slicer(op)?
         .ChangeSlicer(op) => e.change_slicer(op)?
         .Slice(op) => e.slice(op)?
-        .Later(_) => fail error(NOT_YET)
     }
 }
-
-/// Drawings, charts, and changes to macros.
-const NOT_YET: str = "This operation is not supported yet."
 
 /// What has to happen once after all operations: headers of tables, slicers, formulas, charts, and widths.
 fn Editor.settle(
@@ -304,7 +364,7 @@ fn Editor.settle(
     let outcome = e.calculate()
     e.settle_arrays()?
     for key in outcome.changed { e.store_value(key)? }
-    e.refresh_charts(outcome.changed)?
+    e.settle_charts(outcome.changed)?
     if !outcome.kept.is_empty() { e.ask_for_calculation() }
     e.fit_columns(mut report) { text, font => measure(text, font) }?
     e.look_at_slicers()

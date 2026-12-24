@@ -90,7 +90,8 @@ fn Editor.enter_sheet(mut e: Editor, name: str, part: str, move text: sheet_file
     let last = e.file.sheets.len() - 1
     e.states[last].is_old = true
     e.states[last].is_alone = true
-    e.charts = .None
+    // A chart can have waited for a sheet with this name.
+    e.states[last].note_spot(sheet_model.Area.whole_sheet())
     last
 }
 
@@ -155,7 +156,6 @@ fn Editor.renumber(mut e: Editor, places: [Option<u64>]) fails { Error } {
     let fit: Vec<sheet_formulas.Place> = []
     for own in e.fit { if places[own.sheet.to_u64()] is .Some(new) { fit.push(sheet_formulas.Place { sheet: new.to_u32(), area: own.area }) } }
     e.fit = fit
-    e.charts = .None
     e.old.frame = true
     let at = e.file.workbook
     let root = e.file.package.trees[at].root()
@@ -233,6 +233,7 @@ fn Editor.rename_sheet(mut e: Editor, op: SheetRename) -> str fails { Error } {
     if e.sheet_entry(index)? is .Some(entry) { e.file.package.trees[e.file.workbook].set_attr(entry, "name", op.name) }
     e.file.sheets[index].name = op.name.clone()
     e.states[index].is_old = true
+    e.states[index].note_spot(sheet_model.Area.whole_sheet())
     e.old.slicers = true
     e.look_at_notes()
     let new: Option<str> = .Some(op.name.clone())

@@ -352,14 +352,11 @@ test "the example of every operation works" {
     for i in 0..USAGE.len() {
         let ops = ops_of(USAGE[i].example)?
         assert ops[0].name == USAGE[i].name
-        if ops[0].action is .Later(_) {
-            assert e.failure(USAGE[i].example) == "Operation 1 (${USAGE[i].name}): $NOT_YET Nothing was changed."
-            continue
-        }
-        let _ = e.does(USAGE[i].example)?
+        // Tools read the picture that the example names.
+        let _ = e.does(USAGE[i].example.replace("\"path\":", "\"data\":\"${picture_text(1)?}\",\"path\":"))?
         done += 1
     }
-    assert done >= 45
+    assert done >= 60
 }
 
 test "text typed into a cell for text stays as it is" {

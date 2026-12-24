@@ -37,16 +37,10 @@ fn run_measured(mut e: Editor, ops: std.json.Value) -> EditReport fails { Error 
     }
 }
 
-struct ListResult { report: EditReport = EditReport {}, failure: str = "", told: bool = true }
+struct ListResult { report: EditReport = EditReport {}, failure: str = "" }
 
-/// What a list does: its report, or an error. Boxes are deleted by another part of the program, which then asks for the slicer.
+/// What a list does: its report, or an error.
 fn Editor.run_list(mut e: Editor, ops: std.json.Value) -> ListResult {
-    if ops.at_view(0) is .Some(first) {
-        if word_in(first, "op") == "delete_drawing" {
-            let sheet = e.book.sheet_index(word_in(first, "sheet")) ?? 0
-            return ListResult { failure: e.failure_of_removal(sheet.to_u64(), word_in(first, "name")), told: false }
-        }
-    }
     let done = try run_measured(mut e, ops)
     match done {
         .Ok(report) => ListResult { report }
@@ -82,7 +76,7 @@ fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
             let wanted_error = word_in(result, "error")
             let d = office_fixtures.difference(done.failure, wanted_error)
             if d.is_empty() && done.failure.is_empty() {
-                if done.told { d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n")) }
+                d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n"))
                 if d.is_empty() { d = compare_parts(timeless(e.save()?, known)?, result, mut parts) }
             }
             if !d.is_empty() {
@@ -99,28 +93,6 @@ test "pivot tables and slicers change as in Rust 1" { provide { std.sys.Host } {
 test "pivot tables and slicers change as in Rust 2" { provide { std.sys.Host } { assert is_same(different_pivot_cases(1)?) } }
 
 test "pivot tables and slicers change as in Rust 3" { provide { std.sys.Host } { assert is_same(different_pivot_cases(2)?) } }
-
-/// Deletes a slicer as the deletion of its box does, and gives the error.
-fn Editor.failure_of_removal(mut e: Editor, sheet: u64, name: str) -> str {
-    e.start()
-    let before = e.look_before()
-    let report = EditReport {}
-    let done = try e.delete_slicer(sheet, name)
-    provide { drawing_fonts.FontFiles.Nothing } {
-        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-        if done is .Ok(_) { done = try e.settle(before, mut report) { text, font => sheet_layout.text_width(mut fonts, text, font) } }
-    }
-    match done {
-        .Ok(_) => {
-            e.finish()
-            ""
-        }
-        .Err(why) => {
-            e.give_up()
-            why.message
-        }
-    }
-}
 
 /// The random lists with a remainder whose calls give something else than in Rust.
 fn different_pivot_lists(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {

@@ -1,0 +1,177 @@
+/// The code of the macros changes like everything else in a workbook, and nothing around it does.
+namespace sheet_edit
+
+fn sheets_book() -> Vec<u8> fails { Error } {
+    let e = new_book(["Data", "Größe 2"])?
+    e.save()?
+}
+
+/// A workbook with a project that has these standard modules.
+fn with_macros(modules: [(str, str)]) -> Editor fails { Error } {
+    let list: Vec<(str, vba_projects.ModuleKind, str)> = []
+    for (name, code) in modules { list.push((name.clone(), .Standard, code.clone())) }
+    let project = vba_projects.sample_project(list) catch { vba_projects.Error { message } => fail error(message) }
+    let bytes = try {
+        let package = office_files.Package.open(allow_macros(sheets_book()?)?, .Sheet)?
+        package.add_part(PROJECT_PART, PROJECT_TYPE, project)?
+        let _ = package.add_relation("xl/workbook.xml", PROJECT_LINK, .Part(PROJECT_PART))?
+        package.save()?
+    } catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+    open_book(move bytes)?
+}
+
+fn macro_op(changes: str) -> str { "{\"op\":\"change_macros\",\"changes\":[$changes]}" }
+
+/// The modules of the saved file, as `kind name: code`.
+fn Editor.modules(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let found = vba_projects.read_workbook_project(move bytes) catch { vba_projects.Error { message } => fail error(message) }
+    let .Some(project) = found else { return "none" }
+    let out: Vec<str> = []
+    for own in project.modules { out.push("${own.kind.word()} ${own.name}: ${own.source}") }
+    std.text.join(out, "|")
+}
+
+/// All parts but the project.
+fn Editor.other_parts(mut e: Editor) -> str fails { Error } {
+    let out = ""
+    for name in e.part_list()? { if name != PROJECT_PART { out.push("$name\n${e.part(name)?}\n") } }
+    out
+}
+
+test "a change touches only the code" {
+    let e = with_macros([("Module1", "Sub A()\nEnd Sub")])?
+    let before = e.other_parts()?
+    let report = e.back_and_forth(macro_op(r#"{"action":"replace","module":"module1","find":"Sub A()\n","replace":"Sub A()\n    Beep\n"},{"action":"add","name":"Person","kind":"class","code":"Public Name"}"#))?
+    assert report.steps == ["Changed the code of module1. Added the module Person."]
+    assert e.modules()? == "standard Module1: Sub A()\n    Beep\nEnd Sub|class Person: Public Name"
+    assert e.other_parts()? == before
+    // A piece of text that is there twice, or not at all, is not guessed.
+    for find in ["Sub", "Gone", ""] {
+        assert e.refusal(macro_op("{\"action\":\"replace\",\"module\":\"Module1\",\"find\":\"$find\",\"replace\":\"x\"}")).contains("exactly once")
+    }
+}
+
+test "a signature goes when the code changes and only then" {
+    let plain = with_macros([("Module1", "' a")])?
+    let signed = try {
+        let package = office_files.Package.open(plain.save()?, .Sheet)?
+        for (part, kind) in [("xl/vbaProjectSignature.bin", "vbaProjectSignature"), ("xl/vbaProjectSignatureAgile.bin", "vbaProjectSignatureAgile")] {
+            package.add_part(part, "application/vnd.ms-office.$kind", std.bytes.of_str("signed"))?
+            let _ = package.add_relation(PROJECT_PART, "http://schemas.microsoft.com/office/2006/relationships/$kind", .Part(part.clone()))?
+        }
+        package.save()?
+    } catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+    assert has_signed_macros(signed.clone()) && !has_signed_macros(plain.save()?)
+    let e = open_book(signed)?
+    let same = e.back_and_forth(macro_op(r#"{"action":"set","module":"Module1","code":"' a"}"#))?
+    assert same.steps == ["The code of the macros is as it was."]
+    let _ = e.back_and_forth(r#"{"op":"set","range":"Data!A1","value":1}"#)?
+    assert has_signed_macros(e.save()?)
+    let before = e.version()
+    let report = e.back_and_forth(macro_op(r#"{"action":"set","module":"Module1","code":"' b"}"#))?
+    assert report.steps[0] == "Changed the code of Module1. The digital signature of the macros was removed, because it was for the old code."
+    assert !has_signed_macros(e.save()?)
+    for name in e.part_list()? { assert !name.contains("Signature") && !e.part(name)?.contains("vbaProjectSignature") }
+    assert e.restore(before) && has_signed_macros(e.save()?)
+}
+
+test "the first macro makes a project with a module for each sheet" {
+    let bytes = sheets_book()?
+    let add = macro_op(r#"{"action":"add","name":"Module1","code":"Sub A()\nEnd Sub"}"#)
+    let plain = open_book(bytes.clone())?
+    assert plain.refusal(add) == "This kind of workbook cannot hold macros. Save it as a new file that ends in .xlsm."
+    let e = open_book(allow_macros(move bytes)?)?
+    let _ = e.back_and_forth(add)?
+    let names: Vec<str> = []
+    for own in e.modules()?.split("|") { names.push(own[0..own.find(":")?].clone()) }
+    assert names == ["document ThisWorkbook", "document Sheet1", "document Sheet2", "standard Module1"]
+    assert e.book.code_name == .Some("ThisWorkbook") && e.book.sheets[1].code_name == .Some("Sheet2")
+    let _ = e.back_and_forth(macro_op(r#"{"action":"add","name":"Module2"}"#))?
+    assert e.modules()?.split("|").len() == 5
+    // Another moment gives another id, the same one the same.
+    let ids: Vec<str> = []
+    for seed in [1u64, 1, 2] {
+        let own = open_book(allow_macros(sheets_book()?)?)?
+        own.moment = sheet_formulas.Moment { now: 46000.0, seed }
+        ids.push(own.fresh_id().text())
+    }
+    assert ids[0] == ids[1] && ids[0] != ids[2]
+}
+
+test "sheets keep the code names that vba takes" {
+    let made = open_book(allow_macros(sheets_book()?)?)?
+    let e = made.reopened([
+        Swap { part: "xl/worksheets/sheet1.xml", old: "<sheetViews>", new: "<sheetPr codeName=\"Sheet2\"/><sheetViews>" }
+        Swap { part: "xl/worksheets/sheet2.xml", old: "<sheetViews>", new: "<sheetPr codeName=\"not a name\"/><sheetViews>" }
+    ])?
+    let _ = e.back_and_forth(macro_op(r#"{"action":"add","name":"Module1"}"#))?
+    let names: Vec<str> = []
+    for own in e.modules()?.split("|") { names.push(own[own.find(" ")? + 1..own.find(":")?].clone()) }
+    assert names == ["ThisWorkbook", "Sheet2", "Sheet2_1", "Module1"]
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for (own, expected) in [("A_1", "A_1"), ("a_1", "F"), ("f", "F_1"), ("1a", "F_2"), ("é", "F_3"), ("A2345678901234567890123456789012", "F_4")] {
+        assert code_name(.Some(own.clone()), mut used, "F") == expected
+    }
+}
+
+test "changes to macros that are written wrong are refused" {
+    let e = with_macros([("Module1", "' a")])?
+    for (op, expected) in [
+        (r#"{"op":"change_macros"}"#, "missing field `changes`"), (r#"{"op":"change_macros","changes":[],"x":1}"#, "unknown field `x`, expected `changes` or `password`")
+        (r#"{"op":"change_macros","changes":null}"#, "invalid type: null, expected a sequence"), (macro_op(r#"{"action":"run"}"#), "unknown variant `run`")
+        (macro_op(r#"{"action":"remove","module":"Gone"}"#), "There is no module named “Gone”.")
+    ] { assert e.refusal(op).starts_with(expected) }
+}
+
+const MACRO_CHANGES: [str; 8] = [
+    "{\"action\":\"add\",\"name\":\"Module1\",\"code\":\"Sub A()\\nEnd Sub\"}", "{\"action\":\"add\",\"name\":\"Person\",\"kind\":\"class\"}"
+    "{\"action\":\"set\",\"module\":\"Module1\",\"code\":\"' é\"}", "{\"action\":\"remove\",\"module\":\"Module1\"}"
+    "{\"action\":\"rename\",\"module\":\"Module1\",\"name\":\"Other\"}", "{\"action\":\"remove\",\"module\":\"Other\"}"
+    "{\"action\":\"set\",\"module\":\"ThisWorkbook\",\"code\":\"Dim a\"}", "{\"action\":\"replace\",\"module\":\"Module1\",\"find\":\"A\",\"replace\":\"B\"}"
+]
+
+fn random_macros(mut r: Random) -> str { macro_op(r.pick(MACRO_CHANGES)) }
+
+fn macro_sessions(move bytes: Vec<u8>, first: u64) -> Vec<str> fails { Error } {
+    let ready = allow_macros(bytes)?
+    let with_code: u64 = 0
+    for seed in first..first + 20 {
+        let e = open_book(ready.clone())?
+        if seed % 2 == 0 {
+            let _ = e.run_text(macro_op(MACRO_CHANGES[0]))?
+            let stale = e.stale()?
+            if stale != "" { return ["the first macro: $stale"] }
+        }
+        let problem = session(mut e, seed, 15, false)?
+        if problem != "" { return [problem.clone()] }
+        if e.modules()? != "none" { with_code += 1 }
+    }
+    if with_code < 8 { return ["only $with_code sessions ended with macros"] }
+    []
+}
+
+test "random sessions on a workbook that gets macros" { provide { std.sys.Host } { assert is_same(macro_sessions(result_book("full")?, 1)?) } }
+
+test "random sessions on a workbook with a chart sheet that gets macros" { provide { std.sys.Host } { assert is_same(macro_sessions(sample("features")?, 41)?) } }
+
+test "a signature that is another part of the workbook stays" {
+    let made = with_macros([("Module1", "' a")])?
+    let bytes = try {
+        let package = office_files.Package.open(made.save()?, .Sheet)?
+        let _ = package.add_relation(PROJECT_PART, "http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature", .Part("xl/styles.xml"))?
+        package.save()?
+    } catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+    let e = open_book(move bytes)?
+    let report = e.back_and_forth(macro_op(r#"{"action":"set","module":"Module1","code":"' b"}"#))?
+    assert report.steps[0].contains("signature") && e.part_list()?.contains("xl/styles.xml")
+}

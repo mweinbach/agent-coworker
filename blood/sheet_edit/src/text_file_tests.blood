@@ -1,0 +1,378 @@
+/// Text files that stay open: what is written, and that a file that stays open is the same as one that is opened again.
+namespace sheet_edit
+
+fn open_text_file(text: str, name: str) -> TextFile fails { Error } { TextFile.open(text, name, office_files.Progress.new())? }
+
+fn TextFile.does(mut f: TextFile, text: str) -> EditReport fails { Error } {
+    let report = f.edit(ops_of(text)?, MOMENT)?
+    let odd = f.odd()?
+    assert odd == ""
+    report
+}
+
+fn TextFile.text(f: TextFile) -> str { sheet_parts.decode(f.save()) }
+
+/// The text of a file after some operations.
+fn after(text: str, ops: str) -> str fails { Error } {
+    let f = open_text_file(text, "a.csv")?
+    let _ = f.does(ops)?
+    f.text()
+}
+
+/// Each cell with its value and number format.
+fn cell_lines(book: sheet_model.Workbook) -> Vec<str> {
+    let out: Vec<str> = []
+    let sheet = book.sheets[0]
+    for place in sheet.rows.iter() {
+        for cell in sheet.rows.row(place).cells {
+            let formula = match sheet.rows.formula(cell) { .Some(own) => " =$own", .None => "" }
+            out.push("${sheet_model.Area.cell(place.number, cell.column())} ${sheet.rows.value(cell)} ${book.style(cell.style).number_format}$formula")
+        }
+    }
+    out
+}
+
+fn first_other(a: [str], b: [str]) -> str {
+    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { return "${a[i]} and not ${b[i]}" } }
+    if a.len == b.len { "" } else if a.len > b.len { "${a[b.len]} is too much" } else { "${b[a.len]} is missing" }
+}
+
+/// What is wrong with an open file: other values than its text has when it is read again, other values than its workbook has as a
+/// file, or lines that belong to other rows.
+fn TextFile.odd(mut f: TextFile) -> str fails { Error } {
+    let bytes = f.save()
+    let again = sheet_parts.read_values(bytes, f.lines.file_name, office_files.Progress.new()) catch { sheet_parts.Error { message } => fail error(message) }
+    let odd = first_other(cell_lines(f.book()), cell_lines(again))
+    if odd != "" { return "read again: $odd in ${f.text()}" }
+    // The widths are not in the workbook, as they are only measured.
+    let widths = f.editor.book.sheets[0].columns.clone()
+    if f.fitted.is_some() { f.editor.book.sheets[0].columns = [] }
+    let stale = f.editor.stale()?
+    f.editor.book.sheets[0].columns = widths
+    if stale != "" { return "as a workbook: $stale" }
+    let spans = spans_of(f.book().sheets[0])
+    if f.lines.pieces.len() != spans.len() + 1 { return "${f.lines.pieces.len()} pieces for ${spans.len()} blocks" }
+    let rows: u32 = 0
+    for i in 0..spans.len() {
+        let p = f.lines.pieces[i]
+        if !p.fits(spans[i]) { return "piece $i has ${p.rows} rows after ${p.lead} and not ${spans[i].rows} after ${spans[i].lead}" }
+        if row_count(f.lines.text_of(p), f.lines.delimiter) != p.rows { return "piece $i says that it has ${p.rows} rows" }
+        rows += p.rows
+    }
+    let left = f.lines.pieces[spans.len()]
+    if left.id != REST || row_count(f.lines.text_of(left), f.lines.delimiter) != left.rows { return "the rest is not ${left.rows} rows" }
+    // Each text is used as often as the store thinks.
+    let uses: Vec<u32> = []
+    for _ in 0..f.lines.store.texts.len() { uses.push(0) }
+    for p in f.lines.pieces { uses[p.text] += 1 }
+    for change in f.changes { for p in change.pieces { uses[p.text] += 1 } }
+    if uses != f.lines.store.uses { return "the texts are used in another way" }
+    if f.changes.len() != f.editor.history.changes.len() { return "the lines have other steps than the workbook" }
+    ""
+}
+
+test "rows that did not change stay as they are written" {
+    let source = "sep=;\r\n\"a\";1.50;\r\n\r\n\"two\nlines\";\"x\"\"y\";3\r\nlast;007"
+    let f = open_text_file(source, "a.csv")?
+    assert f.text() == source
+    let _ = f.does(r#"{"op":"set","range":"C4","value":"new; \"text\""}"#)?
+    assert f.text() == "${source};\"new; \"\"text\"\"\""
+    for own in ["", "a", "a,b\rc,d\r", "a,b\n,\n\n,", "\n\n", "\n", ",", "\"a", "\"a\n", "a\n\"b\n", "\u{feff}a,b\n", "a\r\nb\nc\r"] {
+        let same = open_text_file(own, "a.csv")?
+        assert same.text() == own
+        let odd = same.odd()?
+        assert odd == ""
+    }
+    let wide: Vec<u8> = [0xFF, 0xFE, 'a', 0, ',', 0, 0x3D, 0xD8, 0x00, 0xDE, '\n', 0]
+    let f = TextFile.open(wide, "a.csv", office_files.Progress.new())?
+    assert f.save() == wide
+    let _ = f.does(r#"{"op":"set","range":"A1","value":"é"}"#)?
+    wide[2] = 0xE9
+    assert f.save() == wide
+    let high: Vec<u8> = [0xFE, 0xFF, 0, 'a', 0, '\n']
+    assert TextFile.open(high, "a.csv", office_files.Progress.new())?.save() == high
+}
+
+test "Windows text stays in its encoding" {
+    let source: Vec<u8> = b"name,note\n\x80 5,\x93old\x94 \x96\nx,y\n".to_vec()
+    let f = TextFile.open(source, "a.csv", office_files.Progress.new())?
+    let first = f.version()
+    let _ = f.does(r#"{"op":"set","range":"B3","value":"Crème – €"}"#)?
+    assert f.save() == b"name,note\n\x80 5,\x93old\x94 \x96\nx,Cr\xE8me \x96 \x80\n".to_vec()
+    // Text it has no room for makes the file Unicode, with the old text intact.
+    let _ = f.does(r#"{"op":"set","range":"B3","value":"→"}"#)?
+    assert f.text() == "name,note\n€ 5,“old” –\nx,→\n"
+    assert f.restore(first) && f.save() == source
+}
+
+test "rows that say the same keep the way each is written" {
+    let source = "\"x\",1\nx,1\n\"x\",1,,\nend\n"
+    assert after(source, r#"{"op":"set","range":"A4","value":"END"}"#)? == "\"x\",1\nx,1\n\"x\",1,,\nEND,\n"
+    assert after(source, r#"{"op":"insert_rows","at":1}"#)? == ",\n$source"
+}
+
+test "a text file gets all decimals and keeps blank rows at the end" {
+    let source = "item,price\nTea,1.50\nRice,2.25\n,\n\n"
+    assert after(source, r#"{"op":"set","range":"a!B2","value":1.239},{"op":"set","range":"a!B3","value":"=B2*2"}"#)? == "item,price\nTea,1.239\nRice,2.478\n,\n\n"
+    assert after(source, r#"{"op":"set","range":"a!A2","values":[["Tea",3],["Rice","5.125%"]],"as_typed":true}"#)? == "item,price\nTea,3.00\nRice,5.125%\n,\n\n"
+    assert after(source, r#"{"op":"move","from":"a!B2:B3","to":"C2"}"#)? == "item,price\nTea,,1.50\nRice,,2.25\n,\n\n"
+    // A row added at the end takes the place of a blank one, and moved rows do not use them up.
+    assert after(source, r#"{"op":"set","range":"a!A4","values":[["Salt",1]]}"#)? == "item,price\nTea,1.50\nRice,2.25\nSalt,1\n\n"
+    assert after(source, r#"{"op":"insert_rows","sheet":"a","at":2,"count":3},{"op":"delete_rows","sheet":"a","at":2,"count":4}"#)? == "item,price\nRice,2.25\n,\n\n"
+    assert after(source, r#"{"op":"delete_rows","sheet":"a","at":4,"count":9}"#)? == "item,price\nTea,1.50\nRice,2.25\n"
+}
+
+test "a text file has only the results of formulas" {
+    let f = open_text_file("a,1\nb,2\n", "a.csv")?
+    let report = f.does(r#"{"op":"set","range":"C1:C2","value":"=B1*2"},{"op":"set","range":"D1","value":"=SEQUENCE(3)"},{"op":"set","range":"E1","value":"2026-01-31"},{"op":"set","range":"F1","value":true},{"op":"set","range":"A9","value":"=\"\""}"#)?
+    assert f.lost_formulas && report.recalculated_total > 0
+    assert f.text() == "a,1,2,1,2026-01-31,TRUE\nb,2,4,2,,\n,,,3,,\n,,,,,\n,,,,,\n,,,,,\n,,,,,\n,,,,,\n,,,,,\n"
+    // Nothing is left of them for the next call.
+    let next = f.does(r#"{"op":"set","range":"B1","value":5},{"op":"set","range":"D2","value":"x"}"#)?
+    assert !f.lost_formulas && next.recalculated_total == 0
+    assert f.text().starts_with("a,5,2,1,2026-01-31,TRUE\nb,2,4,x,,\n,,,3,,\n")
+    // The look of a cell goes with its content, as there is none in the file.
+    let _ = f.does(r#"{"op":"set","range":"B1","value":"1.50","as_typed":true}"#)?
+    let _ = f.does(r#"{"op":"clear","range":"B1"}"#)?
+    let _ = f.does(r#"{"op":"set","range":"B1","value":5}"#)?
+    assert f.text().starts_with("a,5,")
+}
+
+test "the first line names a separator that would be taken for another one" {
+    assert after("a,b\n", r#"{"op":"set","range":"A1","value":"x;y;z;w"}"#)? == "sep=,\nx;y;z;w,b\n"
+    assert after("sep=;\na;b\n", r#"{"op":"set","range":"A1","value":"x,y,z,w"}"#)? == "sep=;\nx,y,z,w;b\n"
+    // A first row that would be read as such a line.
+    assert after("a,b\n", r#"{"op":"set","range":"A1","value":"sep="},{"op":"clear","range":"B1"}"#)? == "sep=\n"
+    assert after("a,b\nc,d\n", r#"{"op":"set","range":"A1","value":"sep="},{"op":"clear","range":"B1"}"#)? == "sep=,\nsep=,\nc,d\n"
+}
+
+test "a row with an open quote does not take in what comes after it" {
+    assert after("a,b\n\"c", r#"{"op":"set","range":"A1","value":"x"}"#)? == "x,b\nc,"
+    assert after("a,b\n\"c", r#"{"op":"set","range":"A3","value":"x"}"#)? == "a,b\nc,\nx,"
+    assert after("\"c\n", r#"{"op":"set","range":"A2","value":"x"}"#)? == "\"c\n\"\nx\n"
+}
+
+test "a text file refuses what it can't keep" {
+    let f = open_text_file("a,b\n", "a.csv")?
+    let why = try { f.edit(ops_of(r#"{"op":"set","range":"A1","value":1},{"op":"format","range":"A1","bold":true}"#)?, MOMENT)? }
+    let .Err(own) = why else { assert false }
+    assert own.message == "Operation 2 (format): A text file holds only values. Save as a new file that ends in .xlsx, or use only set, clear, copy, move, replace, sort, insert_rows, delete_rows, insert_columns, delete_columns. Nothing was changed."
+    let first = f.version()
+    for ops in [r#"{"op":"set","range":"A1","value":1},{"op":"set","range":"Nope!A1","value":1}"#, r#"{"op":"set","range":"A1:XFD70000","value":1}"#, r#"{"op":"set","range":"XFD1048576","value":1},{"op":"set","range":"XFC1","value":1}"#] {
+        let refused = try { f.edit(ops_of(ops)?, MOMENT)? }
+        assert refused.is_err() && f.text() == "a,b\n" && f.is_at(first)
+        let odd = f.odd()?
+        assert odd == ""
+    }
+}
+
+fn long_list(rows: u64) -> str {
+    let out = "id,name,price\n\n"
+    for row in 0..rows { out.push("$row,\"Item, ${row % 7}\",${row % 90}.50\n") }
+    out
+}
+
+test "a file that stays open is the same as one that is opened again" {
+    let rounds = [
+        r#"{"op":"set","range":"A5000","value":"new"}"#
+        r#"{"op":"insert_rows","at":20,"count":2}"#
+        r#"{"op":"set","range":"D9002:E9100","value":1.25},{"op":"clear","range":"A1:C3"}"#
+        r#"{"op":"delete_rows","at":3000,"count":4000}"#
+        r#"{"op":"sort","range":"A30:C200","by":[{"column":"B","descending":true}]}"#
+        r#"{"op":"set","range":"F1","value":"=SUM(C:C)"}"#
+        r#"{"op":"set","range":"G2:G5","as_typed":true,"value":"2026-01-31"}"#
+        r#"{"op":"set","range":"G3:G4","as_typed":true,"value":"$1,500"}"#
+        r#"{"op":"set","range":"G4","value":"5"},{"op":"set","range":"G5","value":true}"#
+        r#"{"op":"set","range":"A200:A9000","value":"7"}"#
+        r#"{"op":"clear","range":"A1:G9100"},{"op":"set","range":"B7","value":"12"}"#
+    ]
+    let f = open_text_file(long_list(9_000), "list.csv")?
+    let states: Vec<(EditorVersion, str)> = [(f.version(), f.text())]
+    for ops in rounds {
+        let once = open_text_file(f.text(), "list.csv")?
+        let first = once.does(ops)?
+        assert f.does(ops)? == first
+        // Rows that say the same can swap the ways in which they are written.
+        assert f.row_keys() == once.row_keys()
+        f.fit_columns() { text, font => typical_width(text, font) }
+        once.fit_columns() { text, font => typical_width(text, font) }
+        assert f.book().sheets[0].columns == once.book().sheets[0].columns
+        if states.len() == 6 { assert f.text().contains("\"Item, 3\"") }
+        states.push((f.version(), f.text()))
+    }
+    for i in [3u64, 0, 11, 5, 6, 0, 11] {
+        assert f.restore(states[i].0) && f.text() == states[i].1
+        let odd = f.odd()?
+        assert odd == ""
+    }
+}
+
+/// What the rows say, after what comes before them. Blank ones at the end don't count, as the last one can be there or not when
+/// the last line of the file has no end.
+fn TextFile.row_keys(f: TextFile) -> Vec<str> {
+    let keys: Vec<str> = [f.lines.preamble.clone()]
+    let separator = ""
+    separator.push_scalar(f.lines.delimiter)
+    let text = f.text()
+    let at = f.lines.preamble.len()
+    while at < text.len() {
+        let row = sheet_parts.raw_row(text, at, f.lines.delimiter)
+        keys.push(row_key(text[row.start..row.end], separator))
+        at = row.next
+    }
+    while keys.len() > 1 && keys[keys.len() - 1].is_empty() { let _ = keys.try_pop() }
+    keys
+}
+
+// Random files and changes
+
+const FIELDS: [str; 25] = [
+    "24\" x", " \"y\"", "\"z\" w",
+    "a", "b", "1", "2.50", "007", "\"x, y\"", "\"q\"\"q\"", "\"two\nlines\"", "", "", "", " sp ", "-3", "1e5", "TRUE", "2026-01-31", "=A1", "'x", "x;y", "é漢", "12345678901234567", "#N/A",
+]
+
+fn random_text(mut r: Random) -> str {
+    let end = r.pick(["\n", "\r\n", "\r", "\n"])
+    let out = r.pick(["", "", "", "sep=,\n", "\u{feff}"])
+    let rows = r.below(12)
+    for i in 0..rows {
+        if i > 0 { out.push(end) }
+        let count = r.below(5)
+        for c in 0..count {
+            if c > 0 { out.push(",") }
+            out.push(r.pick(FIELDS))
+        }
+    }
+    if r.below(3) > 0 { out.push(end) }
+    out
+}
+
+fn random_text_op(mut r: Random) -> str {
+    let cells = random_cells(mut r, .Without)
+    let at = 1 + r.below(12)
+    match r.below(16) {
+        0 | 1 | 2 | 3 => {
+            let typed = r.pick(["", ",\"as_typed\":true"])
+            "{\"op\":\"set\",\"range\":\"$cells\",\"value\":${r.pick(VALUES)}$typed}"
+        }
+        4 | 5 => "{\"op\":\"set\",\"range\":\"$cells\",\"value\":\"=${r.pick(FORMULAS)}\"}"
+        6 | 7 => "{\"op\":\"clear\",\"range\":\"${random_cells(mut r, .With)}\"}"
+        8 => "{\"op\":\"copy\",\"from\":\"$cells\",\"to\":\"${random_cells(mut r, .Without)}\"}"
+        9 => "{\"op\":\"move\",\"from\":\"$cells\",\"to\":\"${sheet_model.Area.cell(r.below(14).to_u32(), r.below(7).to_u32())}\"}"
+        10 => "{\"op\":\"replace\",\"find\":\"${r.pick(["a", "1", "x", "0"])}\",\"replace\":\"${r.pick(["", "b", "2", ","])}\"}"
+        11 => "{\"op\":\"sort\",\"range\":\"A1:D9\",\"by\":[{\"column\":\"${r.pick(["A", "B", "D"])}\"}]}"
+        12 => "{\"op\":\"insert_rows\",\"at\":$at,\"count\":${1 + r.below(3)}}"
+        13 => "{\"op\":\"delete_rows\",\"at\":$at,\"count\":${1 + r.below(6)}}"
+        14 => "{\"op\":\"insert_columns\",\"at\":\"${r.pick(["A", "B", "C"])}\"}"
+        _ => "{\"op\":\"delete_columns\",\"at\":\"${r.pick(["A", "B", "C"])}\"}"
+    }
+}
+
+/// Runs random changes, with steps back and forward, and says what went wrong first.
+fn text_session(source: str, seed: u64, calls: u64) -> str fails { Error } {
+    let r = Random { state: seed * 7_919 + 1 }
+    let f = open_text_file(source, "a.csv")?
+    let first = f.odd()?
+    if first != "" { return "seed $seed, opened: $first" }
+    let states: Vec<(EditorVersion, str)> = [(f.version(), f.text())]
+    for call in 0..calls {
+        let label = "seed $seed, call $call"
+        if r.one_in(5) {
+            let to = r.below(states.len())
+            if !f.restore(states[to].0) { return "$label: state $to is gone" }
+            if f.text() != states[to].1 { return "$label: state $to is ${f.text()} and not ${states[to].1}" }
+            let odd = f.odd()?
+            if odd != "" { return "$label, state $to: $odd" }
+            continue
+        }
+        if r.one_in(12) {
+            let to = r.below(states.len())
+            // Only versions up to the present one can be the first.
+            let _ = f.restore(states[to].0)
+            f.forget_before(states[to].0)
+            let kept: Vec<(EditorVersion, str)> = []
+            for i in to..states.len() { kept.push(states[i].clone()) }
+            states = kept
+        }
+        let ops = random_text_op(mut r)
+        while r.one_in(2) { ops.push(",${random_text_op(mut r)}") }
+        let before = f.text()
+        let once = open_text_file(before, "a.csv")?
+        let other = try { once.edit(ops_of(ops)?, MOMENT)? }
+        let own = try { f.edit(ops_of(ops)?, MOMENT)? }
+        let odd = f.odd()?
+        if odd != "" { return "$label, $ops on $before: $odd" }
+        match own {
+            .Ok(report) => {
+                let .Ok(theirs) = other else { return "$label, $ops on $before: works only in an open file" }
+                if report != theirs { return "$label, $ops on $before: another report" }
+                // Which of two rows that say the same is which depends on the blocks, and those are other ones after a while.
+                if f.row_keys() != once.row_keys() { return "$label, $ops on $before: ${f.text()} and not ${once.text()}" }
+                let kept: Vec<(EditorVersion, str)> = []
+                for own in states { if f.editor.history.place_of(own.0) is .Some(_) { kept.push(own.clone()) } }
+                states = kept
+                states.push((f.version(), f.text()))
+            }
+            .Err(why) => {
+                let .Err(theirs) = other else { return "$label, $ops on $before: fails only in an open file with ${why.message}" }
+                if why.message != theirs.message { return "$label, $ops: ${why.message} and not ${theirs.message}" }
+                if f.text() != before { return "$label, $ops on $before: failed and is ${f.text()}" }
+                let kept: Vec<(EditorVersion, str)> = []
+                for own in states { if f.editor.history.place_of(own.0) is .Some(_) { kept.push(own.clone()) } }
+                states = kept
+            }
+        }
+    }
+    ""
+}
+
+fn text_sessions(first: u64, count: u64) -> str fails { Error } {
+    for seed in first..first + count {
+        let r = Random { state: seed * 104_729 + 3 }
+        let odd = text_session(random_text(mut r), seed, 12)?
+        if odd != "" { return odd }
+    }
+    ""
+}
+
+test "random sessions on text files" {
+    let odd = text_sessions(1, 40)?
+    assert odd == ""
+}
+
+test "more random sessions on text files" {
+    let odd = text_sessions(1_001, 40)?
+    assert odd == ""
+}
+
+test "strange text is read and written without losing rows" {
+    let chars: [u8] = b"ab1,;\"\"\r\n\n \xE9\x00\x01"
+    let r = Random { state: 3 }
+    for _ in 0..300 {
+        let bytes: Vec<u8> = []
+        for _ in 0..r.below(60) { bytes.push(chars[r.below(chars.len)]) }
+        let f = TextFile.open(bytes, "a.csv", office_files.Progress.new())?
+        assert f.save() == bytes
+        let _ = f.does(r#"{"op":"set","range":"B2","value":"x"}"#)?
+        let found = f.book().sheets[0].rows.value_at(1, 1)
+        assert found == .Text("x")
+    }
+}
+
+test "new rows end like the first one" {
+    for end in ["\r", "\r\n", "\n"] {
+        let f = TextFile.open(std.bytes.of_str("a,\"x\ny\"${end}b,\"x\r\ny\"$end"), "a.csv", office_files.Progress.new())?
+        let _ = f.does(r#"{"op":"set","range":"A3:A4","value":1}"#)?
+        assert f.text() == "a,\"x\ny\"${end}b,\"x\r\ny\"${end}1,${end}1,$end"
+    }
+}
+
+test "a quote within a field is a part of it" {
+    let f = TextFile.open(b"size,n\n24\",1\n13\",2\nx,\"open\n", "a.csv", office_files.Progress.new())?
+    assert f.book().sheets[0].rows.value_at(2, 0) == .Text("13\"")
+    let _ = f.does(r#"{"op":"set","range":"B2","value":7}"#)?
+    assert f.text() == "size,n\n\"24\"\"\",7\n13\",2\nx,\"open\n\"\n"
+    // The quote that was open is closed now.
+    let _ = f.does(r#"{"op":"insert_rows","at":4}"#)?
+    assert f.text() == "size,n\n\"24\"\"\",7\n13\",2\n,\nx,\"open\n\"\n"
+}

@@ -1,0 +1,152 @@
+/// Changes to the code of the macros, and the first macro of a workbook. What is in a project is the business of `vba_projects`.
+namespace sheet_edit
+
+const PROJECT_PART: str = "xl/vbaProject.bin"
+const PROJECT_TYPE: str = "application/vnd.ms-office.vbaProject"
+const PROJECT_LINK: str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+/// What VBA takes as the name of a module.
+const MAX_MODULE_NAME: u64 = 31
+
+/// Changes to the code of the macros.
+@derive(Eq)
+pub struct MacroChange {
+    pub changes: Vec<vba_projects.CodeChange>
+    /// Opens a project that is protected.
+    pub password: Option<str> = .None
+}
+
+fn macros_from(v: std.json.Value) -> MacroChange fails { Error } {
+    let f = Faults {}
+    f.know(v, ["changes", "password"], ["op"])
+    let changes: Vec<vba_projects.CodeChange> = []
+    if v.get_view("changes") is .Some(list) {
+        let read: Result<Vec<vba_projects.CodeChange>, vba_projects.Error> = try vba_projects.read_changes(list)
+        match read {
+            .Ok(own) => { changes = own.clone() }
+            .Err(why) => f.note("changes", why.message)
+        }
+    } else {
+        f.missing = "changes"
+    }
+    let password = f.text(v, "password")
+    f.settle()?
+    MacroChange { changes, password }
+}
+
+fn Editor.change_macros(mut e: Editor, op: MacroChange) -> str fails { Error } {
+    let found = vba_projects.project_part(e.file.package) catch { office_files.Error { message } => fail error(message) }
+    let part = found ?? e.start_project()?
+    let project = e.file.package.read(part) catch { office_files.Error { message } => fail error(message) }
+    let changed = vba_projects.change_code(project, op.changes, op.password) catch { vba_projects.Error { message } => fail error(message) }
+    let .Some(made) = changed else { return "The code of the macros is as it was." }
+    e.file.package.set(part, made)
+    let done: Vec<str> = []
+    for change in op.changes { done.push(change.done()) }
+    if e.remove_signature(part)? { done.push("The digital signature of the macros was removed, because it was for the old code.") }
+    std.text.join(done, " ")
+}
+
+/// A signature is only good for the code that was signed.
+fn Editor.remove_signature(mut e: Editor, project: str) -> bool fails { Error } {
+    try {
+        let was_signed = false
+        for link in e.file.package.relations(project)? {
+            if !link.word().starts_with("vbaProjectSignature") { continue }
+            e.file.package.remove_relation(project, link.id)?
+            was_signed = true
+            // In a damaged file this can be a part that others need.
+            if link.path != "" && e.file.package.has(link.path) && !e.file.package.is_linked(link.path) { e.file.package.remove(link.path)? }
+        }
+        was_signed
+    } catch {
+        office_files.Error { message } => fail error(message)
+    }
+}
+
+/// Adds a project without any code, in which the workbook and each sheet have their module.
+fn Editor.start_project(mut e: Editor) -> str fails { Error } {
+    let main = e.file.workbook_part.clone()
+    let own = (e.file.package.type_of(main) catch { office_files.Error { message } => fail error(message) }) ?? ""
+    let fits = false
+    for kind in MAIN_TYPES { if own == kind.with_macros { fits = true } }
+    if !fits { fail error("This kind of workbook cannot hold macros. Save it as a new file that ends in .xlsm.") }
+    let owners: Vec<(str, vba_projects.Owner)> = []
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let properties = e.file.package.trees[at].ensure(root, "workbookPr", sheet_files.WORKBOOK_ORDER)
+    let name = code_name(e.file.package.trees[at].attr(properties, "codeName"), mut used, "ThisWorkbook")
+    e.file.package.trees[at].set_attr(properties, "codeName", name)
+    e.old.frame = true
+    owners.push((name, .Workbook))
+    for sheet in 0..e.file.sheets.len() {
+        let fresh = "Sheet${sheet + 1}"
+        if e.file.sheets[sheet].has_grid {
+            let text = e.change_frame(sheet)?
+            let top = e.file.texts[text].frame.root()
+            let own = e.file.texts[text].frame.ensure(top, "sheetPr", sheet_files.ORDER)
+            let name = code_name(e.file.texts[text].frame.attr(own, "codeName"), mut used, fresh)
+            e.file.texts[text].frame.set_attr(own, "codeName", name)
+            owners.push((name, .Worksheet))
+            continue
+        }
+        // Other sheets than charts have no module, and neither has one that is missing in the file.
+        let part = e.file.sheets[sheet].part.clone()
+        if !e.file.package.has(part) { continue }
+        let tree = e.change_part(sheet, part)?
+        let top = e.file.package.trees[tree].root()
+        if e.file.package.trees[tree].local(top) != "chartsheet" { continue }
+        let own = e.file.package.trees[tree].ensure(top, "sheetPr", ["sheetPr", "sheetViews"])
+        let name = code_name(e.file.package.trees[tree].attr(own, "codeName"), mut used, fresh)
+        e.file.package.trees[tree].set_attr(own, "codeName", name)
+        owners.push((name, .Chart))
+    }
+    let project = vba_projects.new_project(owners, e.fresh_id()) catch { vba_projects.Error { message } => fail error(message) }
+    try {
+        e.file.package.add_part(PROJECT_PART, PROJECT_TYPE, project)?
+        let _ = e.file.package.add_relation(main, PROJECT_LINK, .Part(PROJECT_PART))?
+    } catch {
+        office_files.Error { message } => fail error(message)
+    }
+    PROJECT_PART
+}
+
+/// An id that is another one for each project, from the time and the seed.
+fn Editor.fresh_id(e: Editor) -> std.Uuid {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("project ${e.moment.seed} ${e.moment.now} ${e.history.next_id}"))
+    let digest = h.finish()
+    let text = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { text.push("-") }
+        // The bits that say that it is a random one.
+        let byte = if i == 6 { (digest[i] & 0x0f) | 0x40 } else if i == 8 { (digest[i] & 0x3f) | 0x80 } else { digest[i] }
+        text.push(std.text.fmt_hex_u64(byte.to_u64(), 2))
+    }
+    std.Uuid.parse(text) ?? std.Uuid.nil()
+}
+
+/// The name of the module of a sheet or workbook. It keeps the one it has, unless VBA would not take that or something else has
+/// it.
+fn code_name(own: Option<str>, mut used: std.BTreeSet<str>, fresh: str) -> str {
+    let name = (own ?? "").clone()
+    if !is_module_name(name) || used.contains(std.text.ascii_lower_str(name)) {
+        name = fresh.clone()
+        let n: u64 = 1
+        while used.contains(std.text.ascii_lower_str(name)) {
+            name = "${fresh}_$n"
+            n += 1
+        }
+    }
+    let _ = used.insert(std.text.ascii_lower_str(name))
+    name.clone()
+}
+
+fn is_module_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_MODULE_NAME || !is_letter(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_letter(b) && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}

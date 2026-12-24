@@ -1,0 +1,352 @@
+/// The tests that Rust has for charts, shapes, pictures and their copies, through the editor. What each of them does to the
+/// parts of a file is tested in `sheet_drawings`.
+namespace sheet_edit
+
+const CHART1: str = "xl/charts/chart1.xml"
+const DRAWING1: str = "xl/drawings/drawing1.xml"
+
+/// Does operations, takes them back, and does them again.
+fn Editor.back_and_forth(mut e: Editor, text: str) -> EditReport fails { Error } {
+    let before = e.version()
+    let old = e.lines()
+    let report = e.does(text)?
+    let after = e.version()
+    let new = e.lines()
+    assert e.restore(before)
+    assert e.lines() == old
+    e.check()?
+    assert e.restore(after)
+    assert e.lines() == new
+    e.check()?
+    report
+}
+
+fn with_chart() -> Editor fails { Error } {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"add_chart","sheet":"Budget","type":"column","range":"A1:C4","title":"Costs","at":"F2","y_title":"Dollars","number_format":"0.0"}"#)?
+    e
+}
+
+/// The words of a request that is refused, without what comes around them.
+fn Editor.refusal(mut e: Editor, text: str) -> str {
+    let why = e.failure(text)
+    let start = (why.find("): ") catch { std.NotFound { .. } => return why }) + 3
+    "${why[start..why.len()]}".replace(" Nothing was changed.", "")
+}
+
+fn chart_in(book: sheet_model.Workbook, sheet: u64, name: str) -> sheet_model.Chart {
+    for own in book.sheets[sheet].drawings { if own.name == name { if own.kind is .Chart(chart) { return chart.view().to_owned() } } }
+    sheet_model.Chart { title: "There is no chart $name" }
+}
+
+fn names_on(book: sheet_model.Workbook, sheet: u64) -> str {
+    let names: Vec<str> = []
+    for own in book.sheets[sheet].drawings { names.push(own.name.clone()) }
+    std.text.join(names, "|")
+}
+
+fn numbers(values: Vec<Option<f64>>) -> str {
+    let out: Vec<str> = []
+    for own in values { out.push(match own { .Some(n) => sheet_parts.format_number(n), .None => "-" }) }
+    std.text.join(out, "|")
+}
+
+/// Where a drawing is: left, top, width and height in whole points.
+fn rect_of(book: sheet_model.Workbook, sheet: u64, at: u64) -> str {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let formats = sheet_model.FormatCache.new()
+        let m = sheet_layout.Metrics.new()
+        m.update(book, book.sheets[sheet], mut fonts, mut formats)
+        let r = sheet_layout.drawing_rect(m, book.sheets[sheet].drawings[at].anchor)
+        "${whole(r.x)} ${whole(r.y)} ${whole(r.w)} ${whole(r.h)}"
+    }
+}
+
+fn whole(n: f64) -> i64 { std.f64.round(n).to_i64() }
+
+test "a block of cells becomes a chart" {
+    let e = with_chart()?
+    let own = chart_in(e.book, 0, "Chart 1")
+    let series = own.plots[0].series.clone()
+    assert series.len() == 2 && series[0].name == "Qty" && series[1].name == "Price"
+    assert std.text.join(series[0].categories, "|") == "Desk|Chair|Lamp"
+    assert numbers(series[1].values) == "100.5|50|20"
+    assert sheet_files.range_of(e.book, "Budget", own) == .Some("A1:C4")
+
+    // Parts of a block, from another sheet, and a formula's text of the same call.
+    let other = budget()?
+    let _ = other.back_and_forth(r#"{"op":"set","range":"Budget!D1","value":"=\"To\"&\"tal\""},{"op":"add_chart","sheet":"Notes","type":"bar","range":"Budget!A1:A4, D1:D4"}"#)?
+    let bar = chart_in(other.book, 1, "Chart 1")
+    assert bar.plots[0].series[0].name == "Total"
+    assert sheet_files.range_of(other.book, "Notes", bar) == .Some("Budget!A1:A4, D1:D4")
+    for (range, expected) in [
+        ("Budget!A1:A2, Notes!A1:A2", "on one sheet"), ("Budget!A1:A2, C1:C4", "same rows or the same columns"), ("Budget!J1:K4", "no values"),
+    ] { assert other.refusal("{\"op\":\"add_chart\",\"sheet\":\"Budget\",\"type\":\"line\",\"range\":\"$range\"}").contains(expected) }
+    other.check()?
+}
+
+test "charts change with their type, data, title and look" {
+    let e = with_chart()?
+    let _ = e.back_and_forth(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","range":"A1:D4","title":"All"}"#)?
+    let own = chart_in(e.book, 0, "Chart 1")
+    assert own.title == "All" && own.plots[0].kind == .Line(.None) && own.plots[0].series.len() == 3
+    assert numbers(own.plots[0].series[2].values) == "201|200|20"
+    let _ = e.back_and_forth(r##"{"op":"change_chart","sheet":"Budget","name":"Chart 1","range":"=Budget!$A$1:$A$3,Budget!$D$1:$D$3","legend":"right","title":null,"colors":["#ABCDEF"]},{"op":"format_chart","sheet":"Budget","name":"Chart 1","part":"y_axis","min":1,"max":500}"##)?
+    let less = chart_in(e.book, 0, "Chart 1")
+    assert less.title == "" && less.legend == .Some(.Right) && less.value_axis.max == .Some(500.0)
+    assert numbers(less.plots[0].series[0].values) == "201|200"
+    assert less.plots[0].series[0].color == .Some(drawing.Color.rgb(0xAB, 0xCD, 0xEF))
+    assert e.refusal(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"radar"}"#).contains("no chart type")
+    assert e.refusal(r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1"}"#).contains("Say what to change")
+    assert e.refusal(r#"{"op":"format_chart","sheet":"Budget","name":"Chart 1","part":"roof"}"#).contains("has no part \"roof\"")
+}
+
+test "the values that charts keep follow the cells" {
+    let e = with_chart()?
+    let _ = e.back_and_forth(r#"{"op":"set","range":"Budget!B3","value":40}"#)?
+    assert numbers(chart_in(e.book, 0, "Chart 1").plots[0].series[0].values) == "2|40|1"
+    // A formula that another sheet needs, a new format, and one of a whole column.
+    let _ = e.back_and_forth(r#"{"op":"add_chart","sheet":"Notes","type":"pie","series":[{"values":"Budget!D2:D4"}]}"#)?
+    let _ = e.back_and_forth(r#"{"op":"set","range":"Budget!C4","value":30}"#)?
+    assert numbers(chart_in(e.book, 1, "Chart 1").plots[0].series[0].values) == "201|2000|30"
+    let _ = e.back_and_forth(r#"{"op":"format","range":"Budget!D2","number_format":"0.000"}"#)?
+    assert chart_in(e.book, 1, "Chart 1").plots[0].series[0].format == "0.000"
+    let _ = e.back_and_forth(r#"{"op":"clear","range":"Budget!D2:D4","what":"all"},{"op":"format","range":"Budget!D:D","number_format":"0.0%"}"#)?
+    assert chart_in(e.book, 1, "Chart 1").plots[0].series[0].format == "0.0%"
+    // Far apart changes, and those of a sort.
+    let _ = e.back_and_forth(r#"{"op":"sort","range":"Budget!A2:C4","by":[{"column":"A"}]}"#)?
+    assert numbers(chart_in(e.book, 0, "Chart 1").plots[0].series[1].values) == "50|100.5|30"
+    // A chart that waits for its sheet.
+    let waits = with_chart()?
+    let again = waits.reopened([Swap { part: CHART1, old: "Budget!", new: "Later!" }])?
+    let _ = again.does(r#"{"op":"copy_sheet","sheet":"Budget","name":"Later"}"#)?
+    let _ = again.does(r#"{"op":"set","range":"Later!B2","value":7}"#)?
+    assert numbers(chart_in(again.book, 0, "Chart 1").plots[0].series[0].values) == "7|4|1"
+}
+
+test "one changed cell leaves the other charts alone" {
+    let e = with_chart()?
+    let _ = e.does(r#"{"op":"add_chart","sheet":"Budget","type":"pie","range":"A1:B3","at":"F30"}"#)?
+    // Values that a file kept wrong stay until their cells change.
+    let old = e.reopened([Swap { part: CHART1, old: "<c:v>100.5</c:v>", new: "<c:v>5</c:v>" }])?
+    let _ = old.does(r#"{"op":"set","range":"Budget!H1","value":1}"#)?
+    assert old.part(CHART1)?.contains("<c:v>5</c:v>")
+    let _ = old.does(r#"{"op":"set","range":"Budget!C3","value":51}"#)?
+    assert !old.part(CHART1)?.contains("<c:v>5</c:v>")
+    let kept = old.version()
+    let _ = old.does(r#"{"op":"set","range":"Budget!C3","value":52},{"op":"delete_drawing","sheet":"Budget","name":"Chart 2"}"#)?
+    assert old.part("xl/charts/chart2.xml")? == ""
+    assert old.restore(kept)
+    let _ = old.does(r#"{"op":"set","range":"Budget!B2","value":9}"#)?
+    assert numbers(chart_in(old.book, 0, "Chart 2").plots[0].series[0].values) == "9|4"
+}
+
+test "drawings move and change their size where rows and columns are" {
+    let e = with_chart()?
+    let _ = e.does(r#"{"op":"columns","columns":"Budget!A:B","width":20},{"op":"rows","rows":"Budget!2:3","height":40},{"op":"place_drawing","sheet":"Budget","name":"Chart 1","at":"C5","dx":10,"dy":4.5}"#)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let formats = sheet_model.FormatCache.new()
+        let m = sheet_layout.Metrics.new()
+        m.update(e.book, e.book.sheets[0], mut fonts, mut formats)
+        assert rect_of(e.book, 0, 0).starts_with("${whole(m.x(2) + 10.0)} ${whole(m.y(4) + 4.5)} ")
+    }
+    let _ = e.back_and_forth(r#"{"op":"place_drawing","sheet":"Budget","name":"Chart 1","width":300,"height":200}"#)?
+    assert rect_of(e.book, 0, 0).ends_with(" 300 200")
+    // Rows that a change of this call made higher count too.
+    let before = rect_of(e.book, 0, 0)
+    let _ = e.back_and_forth(r#"{"op":"add_shape","sheet":"Budget","type":"oval","at":"D8","name":"Low"},{"op":"rows","rows":"Budget!1:1","height":100},{"op":"add_shape","sheet":"Budget","type":"oval","at":"D8","dy":1,"name":"Late"}"#)?
+    assert rect_of(e.book, 0, 0) != before
+    assert e.book.sheets[0].drawings[1].anchor.start.row == 7 && e.book.sheets[0].drawings[2].anchor.start.row == 7
+}
+
+test "drawings of the same name are told apart" {
+    let made = with_chart()?
+    let _ = made.does(r#"{"op":"add_chart","sheet":"Budget","type":"pie","range":"A1:B4","at":"F30"}"#)?
+    let e = made.reopened([Swap { part: DRAWING1, old: "Chart 2", new: "Chart 1" }])?
+    let first = rect_of(e.book, 0, 0)
+    let _ = e.back_and_forth(r#"{"op":"place_drawing","sheet":"Budget","name":"Chart 1","nth":2,"at":"A1"}"#)?
+    assert rect_of(e.book, 0, 0) == first && rect_of(e.book, 0, 1).starts_with("0 0 ")
+    assert e.refusal(r#"{"op":"delete_drawing","sheet":"Budget","name":"Chart 1","nth":3}"#).contains("has 2 of the name")
+    let _ = e.back_and_forth(r#"{"op":"delete_drawing","sheet":"Budget","name":"Chart 1","nth":2}"#)?
+    assert rect_of(e.book, 0, 0) == first && e.book.sheets[0].drawings.len() == 1
+}
+
+test "shapes are added, changed and read back" {
+    let e = budget()?
+    let _ = e.back_and_forth(r##"{"op":"add_shape","sheet":"Budget","type":"rounded_rectangle","at":"F2","width":120,"height":40,"name":"Start","text":"Run me","fill":"#1F3864","color":"#FFFFFF","bold":true,"align":"center","macro":"Refresh"},{"op":"add_shape","sheet":"Budget","type":"arrow","at":"F8","width":90,"height":30,"line":"#FF0000","line_width":2}"##)?
+    assert e.book.sheets[0].drawings.len() == 2 && e.book.sheets[0].drawings[0].name == "Start"
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"Start","new_name":"Go","text":"Two\nlines","fill":"none","rotation":30,"hidden":true}"#)?
+    let xml = e.part(DRAWING1)?
+    assert xml.contains("Two") && xml.contains("lines") && xml.contains("rot=\"1800000\"") && xml.contains("Refresh")
+    // A hidden shape is kept apart from those that are drawn.
+    assert e.book.sheets[0].drawings.len() == 1 && e.book.sheets[0].hidden_drawings[0].name == "Go"
+    let _ = e.back_and_forth(r#"{"op":"delete_drawing","sheet":"Budget","name":"Go"}"#)?
+    assert e.book.sheets[0].hidden_drawings.is_empty()
+    assert e.refusal(r#"{"op":"change_shape","sheet":"Budget","name":"Gone","text":"x"}"#).contains("Gone")
+}
+
+test "what is not known in a shape stays" {
+    let made = budget()?
+    let _ = made.does(r#"{"op":"add_shape","sheet":"Budget","type":"oval","at":"F2","name":"A","text":"x"}"#)?
+    let e = made.reopened([Swap { part: DRAWING1, old: "</xdr:spPr>", new: "<a:effectLst><a:glow rad=\"9\"/></a:effectLst></xdr:spPr>" }])?
+    let _ = e.back_and_forth(r##"{"op":"change_shape","sheet":"Budget","name":"A","fill":"#00FF00","line":"#0000FF"}"##)?
+    let xml = e.part(DRAWING1)?
+    assert xml.contains("<a:glow rad=\"9\"/>")
+    assert xml.find("00FF00")? < xml.find("<a:ln")? && xml.find("<a:ln")? < xml.find("<a:effectLst")?
+}
+
+test "text boxes follow the cell they show" {
+    let made = budget()?
+    let _ = made.does(r#"{"op":"add_chart","sheet":"Budget","type":"pie","series":[{"values":"D2:D4"}],"at":"F2"}"#)?
+    let shape = r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink="Budget!$D$5"/><xdr:clientData/></xdr:twoCellAnchor>"#
+    let own = shape.replace(r"Budget!$D$5", r"$D$5")
+    let e = made.reopened([Swap { part: DRAWING1, old: "</xdr:wsDr>", new: "$shape$own</xdr:wsDr>" }])?
+    let _ = e.back_and_forth(r#"{"op":"insert_rows","sheet":"Budget","at":2},{"op":"rename_sheet","sheet":"Budget","name":"Plan 2"},{"op":"add_shape","sheet":"Plan 2","type":"oval","at":"A9"}"#)?
+    let xml = e.part(DRAWING1)?
+    assert xml.contains(r#"textlink="'Plan 2'!$D$6""#) && xml.contains(r#"textlink="$D$6""#)
+}
+
+test "a copied chart is a chart of its own" {
+    let e = with_chart()?
+    let _ = e.back_and_forth(r#"{"op":"copy_drawing","sheet":"Budget","name":"Chart 1"},{"op":"copy_drawing","sheet":"Budget","name":"Chart 1","to":"Notes!C3"},{"op":"change_chart","sheet":"Budget","name":"Chart 2","title":"Other"}"#)?
+    assert names_on(e.book, 0) == "Chart 1|Chart 2" && names_on(e.book, 1) == "Chart 1"
+    let (first, second) = (chart_in(e.book, 0, "Chart 1"), chart_in(e.book, 0, "Chart 2"))
+    assert first.title == "Costs" && second.title == "Other" && first.plots == second.plots
+    // The one on another sheet still shows the cells of the first.
+    assert chart_in(e.book, 1, "Chart 1").plots[0].series[0].values_ref == .Some(r"Budget!$B$2:$B$4")
+    let place = e.book.sheets[1].drawings[0].anchor.start
+    assert place.row == 2 && place.col == 2
+    let _ = e.back_and_forth(r#"{"op":"delete_drawing","sheet":"Budget","name":"Chart 1"}"#)?
+    assert chart_in(e.book, 0, "Chart 2").title == "Other"
+    assert e.refusal(r#"{"op":"copy_drawing","sheet":"Budget","name":"Chart 2","from_file":"b.xlsx"}"#).contains("Another workbook")
+}
+
+test "a copied sheet has the drawings of its own" {
+    let e = budget()?
+    let _ = e.back_and_forth(r#"{"op":"add_chart","sheet":"Budget","type":"column","range":"Budget!A1:B4","at":"H2"},{"op":"add_shape","sheet":"Budget","type":"oval","at":"H20","name":"Mark"},{"op":"copy_sheet","sheet":"Budget","name":"Plan","position":1},{"op":"set","range":"Plan!B2","value":10}"#)?
+    assert names_on(e.book, 0) == "Chart 1|Mark" && names_on(e.book, 1) == "Chart 1|Mark"
+    assert e.part("xl/charts/chart2.xml")?.contains("Plan!")
+    assert numbers(chart_in(e.book, 0, "Chart 1").plots[0].series[0].values) == "10|4|1"
+    assert numbers(chart_in(e.book, 1, "Chart 1").plots[0].series[0].values) == "2|4|1"
+}
+
+// Files
+
+fn test_picture(red: u8) -> Vec<u8> fails { Error } {
+    let rgba: Vec<u8> = []
+    for _ in 0..32 { for byte in [red, 20, 30, 255] { rgba.push(byte) } }
+    drawing_raster.encode_png(drawing.Picture { width: 8, height: 4, rgba }) catch { drawing_raster.Error { message } => fail error(message) }
+}
+
+fn picture_text(red: u8) -> str fails { Error } { std.enc.base64_str(test_picture(red)?, .Standard) }
+
+const SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/><text x=\"2\" y=\"15\">Hi</text></svg>"
+
+/// Does operations that name files.
+fn Editor.with_files(mut e: Editor, text: str, files: Files) -> EditReport fails { Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let ops = load_files(ops_of(text)?, files, mut fonts)?
+        let report = e.edit(ops, MOMENT) { own, font => typical_width(own, font) }?
+        e.check()?
+        assert e.broken_link()? == ""
+        report
+    }
+}
+
+test "copies of a picture share its file" {
+    let e = budget()?
+    let (red, dark) = (picture_text(200)?, picture_text(10)?)
+    let _ = e.back_and_forth("{\"op\":\"add_picture\",\"sheet\":\"Budget\",\"at\":\"B7\",\"name\":\"Logo\",\"alt_text\":\"The \\\"logo\\\"\",\"data\":\"$red\"}")?
+    let _ = e.back_and_forth("{\"op\":\"copy_drawing\",\"sheet\":\"Budget\",\"name\":\"Logo\",\"to\":\"Notes!B2\",\"dx\":3},{\"op\":\"add_picture\",\"sheet\":\"Notes\",\"at\":\"D4\",\"width\":40,\"data\":\"$red\"},{\"op\":\"add_picture\",\"sheet\":\"Notes\",\"at\":\"D9\",\"data\":\"$dark\"}")?
+    assert names_on(e.book, 1) == "Logo|Picture 1|Picture 2"
+    let sizes: Vec<str> = []
+    for own in e.book.sheets[1].drawings { if own.anchor.size is .Some(size) { sizes.push("${whole(size.width)}x${whole(size.height)}") } }
+    assert std.text.join(sizes, " ") == "6x3 40x20 6x3"
+    let media: u64 = 0
+    for part in e.part_list()? { if part.starts_with("xl/media/") { media += 1 } }
+    assert media == 2
+    for (data, expected) in [("?", "base64"), ("R0lG", "cannot be used"), ("", "cannot be used")] {
+        assert e.refusal("{\"op\":\"add_picture\",\"at\":\"Notes!A1\",\"data\":\"$data\"}").contains(expected)
+    }
+    // A picture that is drawn needs fonts, which the program has.
+    let drawn = std.enc.base64_str(std.bytes.of_str(SVG), .Standard)
+    let _ = e.back_and_forth("{\"op\":\"add_picture\",\"at\":\"Notes!H1\",\"data\":\"$drawn\"}")?
+    assert e.part_list()?.contains("xl/media/image3.png")
+}
+
+test "pictures and drawings come from other files" {
+    let source = with_chart()?
+    let _ = source.does("{\"op\":\"add_picture\",\"sheet\":\"Budget\",\"at\":\"B7\",\"name\":\"Logo\",\"data\":\"${picture_text(200)?}\"},{\"op\":\"rename_sheet\",\"sheet\":\"Budget\",\"name\":\"My budget\"}")?
+    let text = r#"{"op":"add_picture","at":"A1","path":"logo.png"},{"op":"copy_drawing","from_file":"costs.xlsx","sheet":"My budget","name":"Chart 1","to":"Report!B3","dx":2},{"op":"copy_drawing","from_file":"costs.xlsx","sheet":"My budget","name":"Logo","to":"B30"},{"op":"copy_drawing","from_file":"./report.xlsx","name":"Picture 1"}"#
+    let ops = ops_of(text)?
+    assert std.text.join(file_paths(ops), "|") == "logo.png|costs.xlsx|./report.xlsx"
+    let files = Files.new("/work/report.xlsx")
+    files.add("logo.png", "/work/logo.png", test_picture(90)?)
+    files.add("costs.xlsx", "/data/My costs.xlsx", source.save()?)
+    files.add("./report.xlsx", "/work/report.xlsx", [])
+    let e = new_book(["Report"])?
+    let report = e.with_files(text, files)?
+    assert report.steps[1].contains("Its values stay in My costs.xlsx.")
+    assert names_on(e.book, 0) == "Picture 1|Chart 1|Logo|Picture 2"
+    let chart = chart_in(e.book, 0, "Chart 1")
+    assert chart.plots[0].series[0].values_ref == .Some(r"'[1]My budget'!$B$2:$B$4")
+    assert numbers(chart.plots[0].series[0].values) == "2|4|1"
+    // Changes elsewhere leave the values alone.
+    let _ = e.back_and_forth(r#"{"op":"rename_sheet","sheet":"Report","name":"My budget"},{"op":"set","range":"B2","value":99},{"op":"insert_rows","at":1}"#)?
+    assert chart_in(e.book, 0, "Chart 1").plots == chart.plots
+}
+
+fn refused_files(text: str, files: Files) -> str {
+    let e = new_book(["Report"]) catch { Error { message } => return message }
+    let _ = e.with_files(text, files) catch { Error { message } => return message }
+    "It worked."
+}
+
+test "files that do not fit are refused with their names" {
+    let source = with_chart()?
+    let files = Files.new("/work/report.xlsx")
+    files.add("costs.xlsx", "/work/costs.xlsx", source.save()?)
+    files.add("notes.txt", "/work/notes.txt", std.bytes.of_str("Hello"))
+    let copy = r#"{"op":"copy_drawing","from_file":"costs.xlsx","name":"Chart 1""#
+    assert refused_files("$copy,\"sheet\":\"Budget\"}", files) == "copy_drawing: Give the cell \"to\", such as \"Summary!B2\"."
+    assert refused_files("$copy,\"to\":\"B2\"}", files) == "Say which sheet, as in \"Budget!A1:F40\". The sheets are Budget, Notes."
+    assert refused_files("$copy,\"to\":\"B2\",\"sheet\":\"X\"}", files) == "There is no sheet \"X\". The sheets are \"Budget\", \"Notes\"."
+    assert refused_files("$copy,\"to\":\"B2\",\"sheet\":\"Notes\"}", files).starts_with("copy_drawing from costs.xlsx: ")
+    assert refused_files("$copy,\"to\":\"Data!B2\",\"sheet\":\"Budget\"}", files) == "Operation 1 (paste_drawing): There is no sheet \"Data\". The sheets are \"Report\". Nothing was changed."
+    assert refused_files(r#"{"op":"add_picture","at":"A1","path":"notes.txt"}"#, files).starts_with("Operation 1 (add_picture): The picture cannot be used: ")
+    assert refused_files(r#"{"op":"add_picture","at":"A1","path":"gone.png"}"#, files) == "Operation 1 (add_picture): Give the picture's file in \"path\". Nothing was changed."
+    assert refused_files(r#"{"op":"copy_drawing","from_file":"gone.xlsx","name":"A","to":"A1"}"#, files).contains("Another workbook cannot be read from here.")
+    assert refused_files(r#"{"op":"copy_drawing","from_file":"notes.txt","name":"A","to":"A1"}"#, files) != "It worked."
+}
+
+test "requests that are written wrong say how to write them" {
+    let e = budget()?
+    let why = e.failure(r#"{"op":"add_shape","sheet":"Budget","at":"A1","colour":"red"}"#)
+    assert why.starts_with("Operation 1 (add_shape): unknown field `colour`")
+    assert count_of(why, "It is written like this:") == 1 && why.ends_with(" Nothing was changed.")
+    // Nothing of a call stays when a later operation fails.
+    let before = e.lines()
+    assert e.failure(r#"{"op":"add_shape","sheet":"Budget","type":"oval","at":"F2"},{"op":"delete_drawing","sheet":"Budget","name":"B"}"#).starts_with("Operation 2 (delete_drawing): ")
+    assert e.lines() == before
+    e.check()?
+}
+
+test "a drawing of an open workbook can be taken along" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let e = with_chart()?
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let before = e.lines()
+        let clip = e.take_clip(0, "Chart 1", .None, mut fonts)?
+        assert e.lines() == before && clip.has_formulas()
+        assert (try e.take_clip(0, "Chart 1", .Some(2), mut fonts)) == .Err(error("The sheet has 1 of the name \"Chart 1\"."))
+        assert (try e.take_clip(9, "Chart 1", .None, mut fonts)) == .Err(error("There is no such sheet."))
+        let other = new_book(["Budget"])?
+        let paste = sheet_drawings.PasteDrawing { sheet: .None, at: "B2", dx: .None, dy: .None, clip }
+        let _ = other.edit([EditOp { name: "paste_drawing", action: .Drawing(.PasteDrawing(paste)) }], MOMENT) { own, font => typical_width(own, font) }?
+        other.check()?
+        assert names_on(other.book, 0) == "Chart 1"
+    }
+}

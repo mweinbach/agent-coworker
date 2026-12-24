@@ -1,0 +1,236 @@
+/// Charts, shapes and pictures. What they are in the file is the business of `sheet_drawings`. This joins it with the editor:
+/// where rows and columns are, which parts of the model are old afterwards, and the values that charts keep.
+namespace sheet_edit
+
+/// With more changed places than this on a sheet, only the area around them counts for charts.
+const MAX_SPOTS: u64 = 1_000
+
+/// The places of rows and columns on the sheets that an operation names.
+struct SheetPlaces { all: std.BTreeMap<u32, sheet_layout.Metrics> }
+
+impl sheet_drawings.Places for SheetPlaces {
+    fn x(places: SheetPlaces, sheet: u32, col: u32) -> f64 {
+        match places.all.get_view(sheet) { .Some(own) => own.x(col), .None => 0.0 }
+    }
+    fn y(places: SheetPlaces, sheet: u32, row: u32) -> f64 {
+        match places.all.get_view(sheet) { .Some(own) => own.y(row), .None => 0.0 }
+    }
+    fn col_at(places: SheetPlaces, sheet: u32, x: f64) -> u32 {
+        match places.all.get_view(sheet) { .Some(own) => own.col_at(x), .None => 0 }
+    }
+    fn row_at(places: SheetPlaces, sheet: u32, y: f64) -> u32 {
+        match places.all.get_view(sheet) { .Some(own) => own.row_at(y), .None => 0 }
+    }
+}
+
+/// The sheet that an operation names and the cell it gives, if it puts something at a place.
+fn place_words(request: sheet_drawings.DrawingRequest) -> Option<(Option<str>, Option<str>)> {
+    match request {
+        .PlaceDrawing(op) => .Some((op.sheet.clone(), op.at.clone()))
+        .CopyDrawing(op) => .Some((op.sheet.clone(), op.to.clone()))
+        .PasteDrawing(op) => .Some((op.sheet.clone(), .Some(op.at.clone())))
+        .AddPicture(op) => .Some((op.sheet.clone(), .Some(op.at.clone())))
+        .AddShape(op) => .Some((op.sheet.clone(), .Some(op.at.clone())))
+        .ChangeShape(op) => .Some((op.sheet.clone(), op.at.clone()))
+        _ => .None
+    }
+}
+
+/// The ranges with the data of a chart that an operation names, and the sheet for those that name none.
+fn data_ranges(request: sheet_drawings.DrawingRequest) -> Option<(Vec<str>, Option<str>)> {
+    let ranges: Vec<str> = []
+    match request {
+        .AddChart(op) => {
+            if op.range is .Some(range) { ranges = sheet_files.range_parts(range) }
+            if op.categories is .Some(range) { ranges.push(range.clone()) }
+            .Some((ranges, op.sheet.clone()))
+        }
+        .ChangeChart(op) => {
+            if op.range is .Some(range) { ranges = sheet_files.range_parts(range) }
+            if op.categories is .Some(range) { ranges.push(range.clone()) }
+            .Some((ranges, op.sheet.clone()))
+        }
+        .FormatChart(op) => {
+            if op.categories is .Some(cells) { if cells is .Range { text: range } { ranges.push(range.clone()) } }
+            .Some((ranges, op.sheet.clone()))
+        }
+        _ => .None
+    }
+}
+
+/// The cells of a chart's data, when there are formulas among them that no one has calculated since they changed.
+fn Editor.data_cells(mut e: Editor, request: sheet_drawings.DrawingRequest) -> Option<sheet_drawings.SheetArea> fails { Error } {
+    if e.touched.is_empty() { return .None }
+    let (ranges, named) = data_ranges(request) ?? return .None
+    let near: Option<u32> = try sheet_drawings.sheet_of(e.book, named)
+    for range in ranges {
+        let text = sheet_model.trim(range).to_owned().replace("$$", "").replace("=", "")
+        let found: Option<sheet_drawings.SheetArea> = try sheet_drawings.area_of(e.book, text, near)
+        let own = found ?? continue
+        near = .Some(own.sheet)
+        if e.needs_values(own.sheet.to_u64(), own.area)? { return .Some(own) }
+    }
+    .None
+}
+
+/// Does an operation on a drawing, and says what it did.
+fn Editor.change_drawing(
+    mut e: Editor, op: sheet_drawings.DrawingRequest, mut fonts: drawing_text.TextFonts,
+) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    // Names, widths, and fonts have to be the present ones. New drawings don't matter, so that many of them take no longer.
+    if e.old.frame { e.refresh_frame()? }
+    for i in 0..e.states.len() { if e.states[i].is_old { e.refresh_sheet(i)? } }
+    let request = op.clone()
+    if op is .AddPicture(own) {
+        if own.data.is_some() {
+            let looked = own.clone()
+            looked.load(mut fonts) catch { sheet_drawings.Error { message } => fail error(message) }
+            request = .AddPicture(looked)
+        }
+    }
+    let places = e.take_places(request, mut fonts)
+    let result: Result<sheet_drawings.Done, sheet_drawings.Error> = .Err(sheet_drawings.Error { message: "" })
+    if e.data_cells(request)? is .Some(cells) {
+        // Whether cells hold labels or numbers can depend on formulas of this call.
+        e.look_ahead(cells.sheet.to_u64(), cells.area) { mut own => result = try sheet_drawings.apply(mut own.file, own.book, places, request) }?
+    } else {
+        result = try sheet_drawings.apply(mut e.file, e.book, places, request)
+    }
+    e.keep_places(move places)
+    let done = match result {
+        .Ok(own) => own
+        .Err(why) => fail error(why.message)
+    }
+    let sheet = done.sheet.to_u64()
+    if done.slicer is .Some(name) {
+        // Its parts and the choices that it made go with the box.
+        e.delete_slicer(sheet, name)?
+        return done.words
+    }
+    e.states[sheet].has_new_drawings = true
+    // The notes of the workbook tell about sheets that show nothing.
+    if !e.file.sheets[sheet].has_grid { e.old.pivots = true }
+    done.words
+}
+
+/// Takes a chart, a picture or a shape of a sheet along, to paste it with `paste_drawing` here or in another workbook. `nth` (1,
+/// 2, ...) tells apart those of the same name. For another workbook, `DrawingClip.set_source` says where it comes from.
+pub fn Editor.take_clip(
+    mut e: Editor, sheet: u32, name: str, nth: Option<u64>, mut fonts: drawing_text.TextFonts,
+) -> sheet_drawings.DrawingClip needs { drawing_fonts.FontFiles } fails { Error } {
+    if sheet.to_u64() >= e.states.len() { fail error("There is no such sheet.") }
+    let places = SheetPlaces { all: std.BTreeMap.new() }
+    e.measure_sheet(sheet, mut places, mut fonts)
+    let taken: Result<sheet_drawings.DrawingClip, sheet_drawings.Error> = try sheet_drawings.take_clip(mut e.file, places, sheet, name, nth)
+    e.keep_places(move places)
+    match taken {
+        .Ok(clip) => clip.clone()
+        .Err(why) => fail error(why.message)
+    }
+}
+
+/// Measures the sheets that an operation needs. After the first time only rows that changed are looked at.
+fn Editor.take_places(
+    mut e: Editor, request: sheet_drawings.DrawingRequest, mut fonts: drawing_text.TextFonts,
+) -> SheetPlaces needs { drawing_fonts.FontFiles } {
+    let places = SheetPlaces { all: std.BTreeMap.new() }
+    let (named, at) = place_words(request) ?? return places
+    // Names that are wrong are the business of the operation.
+    let first: Option<u32> = try sheet_drawings.sheet_of(e.book, named)
+    if first is .Some(sheet) { e.measure_sheet(sheet, mut places, mut fonts) }
+    let range = at ?? return places
+    let second: Option<sheet_drawings.SheetArea> = try sheet_drawings.area_of(e.book, range, first)
+    if second is .Some(own) { e.measure_sheet(own.sheet, mut places, mut fonts) }
+    places
+}
+
+fn Editor.measure_sheet(
+    mut e: Editor, sheet: u32, mut places: SheetPlaces, mut fonts: drawing_text.TextFonts,
+) needs { drawing_fonts.FontFiles } {
+    if places.all.contains(sheet) { return }
+    let at = sheet.to_u64()
+    let own = std.mem.take(mut e.states[at].places) ?? sheet_layout.Metrics.new()
+    own.update(e.book, e.book.sheets[at], mut fonts, mut e.formats)
+    places.all.insert(sheet, own)
+}
+
+fn Editor.keep_places(mut e: Editor, move places: SheetPlaces) {
+    let all = places.all
+    loop {
+        let .Some((sheet, own)) = all.pop_first() else { break }
+        e.states[sheet.to_u64()].places = .Some(own)
+    }
+}
+
+/// Marks the sheets that show the same parts as those with new drawings.
+fn Editor.mark_sharers(mut e: Editor) fails { Error } {
+    let is_any = false
+    for state in e.states { if state.has_new_drawings { is_any = true } }
+    if !is_any || e.states.len() == 1 { return }
+    let all: Vec<Vec<str>> = []
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..e.states.len() {
+        let parts: Vec<str> = []
+        for drawing in e.drawings_of(i)? {
+            parts.push(drawing.clone())
+            for link in e.relations(drawing)? { if !link.is_external && link.path.contains("/charts/") { parts.push(link.path.clone()) } }
+        }
+        if e.states[i].has_new_drawings { for part in parts { let _ = wanted.insert(part.clone()) } }
+        all.push(parts)
+    }
+    for i in 0..all.len() { for part in all[i] { if wanted.contains(part) { e.states[i].has_new_drawings = true } } }
+}
+
+// The values that charts keep
+
+/// Remembers that something in an area changed that charts can show: a value, a formula, or a number format.
+fn SheetState.note_spot(mut s: SheetState, area: sheet_model.Area) {
+    let n = s.spots.len()
+    if n > 0 {
+        let last = s.spots[n - 1]
+        if last.covers(area) { return }
+        let is_below = last.left == area.left && last.right == area.right && area.top == last.bottom.saturating_add(1)
+        let is_beside = last.top == area.top && last.bottom == area.bottom && area.left == last.right.saturating_add(1)
+        if is_below || is_beside {
+            s.spots[n - 1] = last.union(area)
+            return
+        }
+        // Several columns that change row by row become one area too.
+        if n > 1 {
+            let first = s.spots[n - 2]
+            if first.left == last.left && first.right == last.right && first.bottom.saturating_add(1) == last.top {
+                s.spots[n - 2] = first.union(last)
+                let _ = s.spots.try_pop()
+            }
+        }
+        if s.spots.len() >= MAX_SPOTS {
+            let whole = area
+            for own in s.spots { whole = whole.union(own) }
+            s.spots = [whole]
+            return
+        }
+    }
+    s.spots.push(area)
+}
+
+/// Brings the values that charts keep up to date after the operations of a call. `changed` are formulas with a new value.
+fn Editor.settle_charts(mut e: Editor, changed: [sheet_formulas.Key]) fails { Error } {
+    for i in 0..changed.len {
+        let at = changed[i].sheet.to_u64()
+        e.states[at].note_spot(sheet_model.Area.cell(changed[i].row, changed[i].col))
+    }
+    let cells: Vec<sheet_drawings.SheetArea> = []
+    for i in 0..e.states.len() {
+        for area in e.states[i].spots { cells.push(sheet_drawings.SheetArea { sheet: i.to_u32(), area }) }
+    }
+    for own in e.touched { cells.push(sheet_drawings.SheetArea { sheet: own.sheet, area: own.area }) }
+    e.refresh_charts(cells)?
+}
+
+/// Brings the kept values of charts up to date that show one of these cells, or that changed since the last time.
+fn Editor.refresh_charts(mut e: Editor, cells: [sheet_drawings.SheetArea]) fails { Error } {
+    let done = e.charts.refresh(mut e.file.package, e.book, cells) catch { sheet_drawings.Error { message } => fail error(message) }
+    if done.is_empty() { return }
+    let known = e.chart_sheets()?
+    for part in done { for sheet in known.get_cloned(part) ?? [] { e.states[sheet].is_old = true } }
+}

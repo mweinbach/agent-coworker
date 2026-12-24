@@ -1,0 +1,220 @@
+/// A file that stays open between changes, so that each one costs only what it touches.
+namespace workbooks
+
+/// An open workbook or text file that operations change. One of an older format becomes an .xlsx in memory.
+///
+/// What changes need to know is found with the first one, as most files are only looked at.
+pub struct OpenFile {
+    /// The name of the file.
+    pub name: str
+    /// The format that the file had.
+    kind: sheet_model.FileKind
+    /// What the new workbook of an older file leaves out.
+    left_out: Option<Vec<str>>
+    /// The file while nothing has changed yet, or what changes it. Just one of these lists has something in it, and that is one
+    /// thing: unlike an enum, a list lets it change where it is.
+    shown: Vec<ShownFile> = []
+    editor: Vec<sheet_edit.Editor> = []
+    text: Vec<sheet_edit.TextFile> = []
+    /// The state in which the file was opened, once changes can come.
+    first: Option<sheet_edit.EditorVersion> = .None
+    /// Whether someone wants to go back to it.
+    is_first_wanted: bool = false
+}
+
+/// The bytes are those of a text file.
+struct ShownFile { own: OpenBook, bytes: Vec<u8> }
+
+/// A state of an [[OpenFile]], for [[OpenFile.restore]]. The one in which it was opened has no number.
+@derive(Copy, Eq, Show)
+pub struct FileVersion { own: Option<sheet_edit.EditorVersion> }
+
+/// Opens a file of any format to change it.
+pub fn open_file(
+    move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> OpenFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let own = open_with_fonts(bytes.clone(), file_name, clock, progress, mut fonts)?
+    OpenFile.new(own, bytes)
+}
+
+/// The same with the help of other threads, and ready for changes, so that the first one is as quick as later ones. A file that
+/// can't be changed is there to be looked at, and the first change says why.
+pub fn open_file_together(
+    move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> OpenFile needs { drawing_fonts.FontFiles, std.tasks.Tasks } fails { Error } {
+    let own = open_together(bytes.clone(), file_name, clock, progress, mut fonts)?
+    let f = OpenFile.new(own, bytes)
+    f.start(progress) catch { Error { message } => { if progress.is_stopped() { fail error(message) } } }
+    if !f.editor.is_empty() { f.editor[0].get_ready() }
+    if !f.text.is_empty() { f.text[0].fit_columns() { text, font => sheet_layout.text_width(mut fonts, text, font) } }
+    f
+}
+
+/// Goes on with a file that is open already. `bytes` are its content, which only a text file needs.
+pub fn OpenFile.new(move own: OpenBook, move bytes: Vec<u8>) -> OpenFile {
+    let is_text = own.file.is_none()
+    let left_out: Option<Vec<str>> = match own.left_out { .Some(notes) => .Some(notes.clone()), .None => .None }
+    OpenFile {
+        name: own.name.clone(), kind: own.book.kind, left_out
+        shown: [ShownFile { own, bytes: if is_text { bytes } else { [] } }]
+    }
+}
+
+/// The workbook as it is now. Columns of a text file are as wide as its first rows need.
+pub fn OpenFile.book(f: OpenFile) -> view sheet_model.Workbook {
+    if !f.editor.is_empty() { return f.editor[0].book }
+    if !f.text.is_empty() { return f.text[0].book() }
+    f.shown[0].own.book
+}
+
+/// The format that the file had.
+pub fn OpenFile.kind(f: OpenFile) -> sheet_model.FileKind { f.kind }
+
+/// What the workbook doesn't show, and what was left out of an older one, in plain words.
+pub fn OpenFile.notes(f: OpenFile) -> Vec<str> {
+    if !f.shown.is_empty() { return f.shown[0].own.book.notes.clone() }
+    let notes = match f.left_out { .Some(own) => own.clone(), .None => [] }
+    for note in f.book().notes { notes.push(note.clone()) }
+    notes
+}
+
+/// Whether changes have to go into a new file: see [[OpenBook.needs_new_name]].
+pub fn OpenFile.needs_new_name(f: OpenFile) -> bool { is_misnamed(f.kind, f.name) }
+
+/// The content of a part, such as a picture of a drawing.
+pub fn OpenFile.part(f: OpenFile, part: str) -> Option<Vec<u8>> {
+    if !f.editor.is_empty() { return part_of(f.editor[0].file.package, part) }
+    if !f.shown.is_empty() { return f.shown[0].own.part(part) }
+    .None
+}
+
+impl sheet_layout.PictureFiles for OpenFile {
+    fn read(f: OpenFile, part: str) -> Option<Vec<u8>> { f.part(part) }
+    fn version(f: OpenFile, part: str) -> u64 {
+        if !f.editor.is_empty() { return f.editor[0].file.package.part_version(part) }
+        if !f.shown.is_empty() { return sheet_layout.PictureFiles.version(f.shown[0].own, part) }
+        0
+    }
+}
+
+/// The file as it is now. One without any changes comes back as it was, or as the .xlsx that became of it.
+pub fn OpenFile.save(mut f: OpenFile) -> Vec<u8> fails { Error } {
+    f.save_by({ mut e => try e.save() }, { mut file => try file.save() })?
+}
+
+/// The same bytes with the work shared among threads. `progress` can stop it, which changes nothing.
+pub fn OpenFile.save_together(mut f: OpenFile, progress: office_files.Progress) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    f.save_by({ mut e => try e.save_together(progress) }, { mut file => try file.save_together(progress) })?
+}
+
+fn OpenFile.save_by(
+    mut f: OpenFile, save_changed: |mut sheet_edit.Editor| -> Result<Vec<u8>, sheet_edit.Error>
+    save_same: |mut sheet_files.XlsxFile| -> Result<Vec<u8>, sheet_files.Error>,
+) -> Vec<u8> fails { Error } {
+    if !f.editor.is_empty() {
+        match save_changed(mut f.editor[0]) {
+            .Ok(bytes) => return bytes
+            .Err(why) => fail error(why.message)
+        }
+    }
+    if !f.text.is_empty() { return f.text[0].save() }
+    let .Some(file) = std.mem.replace(mut f.shown[0].own.file, .None) else { return f.shown[0].bytes.clone() }
+    let made = save_same(mut file)
+    f.shown[0].own.file = .Some(file)
+    match made {
+        .Ok(bytes) => bytes
+        .Err(why) => fail error(why.message)
+    }
+}
+
+/// Gets ready for changes. A file that can't be changed fails here, and can still be looked at.
+fn OpenFile.start(mut f: OpenFile, progress: office_files.Progress) fails { Error } {
+    if f.shown.is_empty() { return }
+    if f.shown[0].own.file is .Some(file) {
+        sheet_edit.check_editable(file) catch { sheet_edit.Error { message } => fail error(message) }
+        let .Some(shown) = f.shown.try_pop() else { return }
+        let OpenBook { book, file: known, left_out, .. } = shown.own
+        // The editor has the new workbook, and not the file that it comes from.
+        book.kind = .Xlsx
+        if left_out is .Some(notes) { book.notes = book.notes.slice(notes.len(), book.notes.len()) }
+        let .Some(own_file) = known else { return }
+        f.editor.push(sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) })
+    } else {
+        f.text.push(sheet_edit.TextFile.open(f.shown[0].bytes, f.name, progress) catch { sheet_edit.Error { message } => fail error(message) })
+        f.shown.clear()
+    }
+    if f.is_first_wanted { f.first = f.own_version() }
+}
+
+fn OpenFile.own_version(mut f: OpenFile) -> Option<sheet_edit.EditorVersion> {
+    if !f.editor.is_empty() { return .Some(f.editor[0].version()) }
+    if !f.text.is_empty() { return .Some(f.text[0].version()) }
+    .None
+}
+
+/// Applies all operations, or none when one of them fails. Files that they name are loaded with `sheet_edit.load_files` before.
+/// A text file only takes operations on values and places of cells. Use the same fonts for all calls.
+pub fn OpenFile.edit(
+    mut f: OpenFile, ops: [sheet_edit.EditOp], clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> sheet_edit.EditReport needs { drawing_fonts.FontFiles } fails { Error } {
+    if f.kind == .Csv { sheet_edit.check_text_ops(ops) catch { sheet_edit.Error { message } => fail error(message) } }
+    f.start(progress)?
+    let moment = clock.moment(f.book().date1904)
+    if f.text.is_empty() {
+        give_books(mut f.editor[0], ops, clock, progress)?
+        return f.editor[0].edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }
+    }
+    let report = f.text[0].edit(ops, moment) catch { sheet_edit.Error { message } => fail error(message) }
+    f.text[0].fit_columns() { text, font => sheet_layout.text_width(mut fonts, text, font) }
+    report
+}
+
+// Versions
+
+/// Marks the present state, to go back to it with [[OpenFile.restore]]. This copies nothing.
+pub fn OpenFile.version(mut f: OpenFile) -> FileVersion {
+    let own = f.own_version()
+    if own.is_none() || own == f.first {
+        f.is_first_wanted = true
+        return FileVersion { own: .None }
+    }
+    FileVersion { own }
+}
+
+/// The number that the editor has for a version.
+fn OpenFile.number_of(f: OpenFile, version: FileVersion) -> Option<sheet_edit.EditorVersion> {
+    match version.own { .Some(own) => .Some(own), .None => f.first }
+}
+
+/// Whether everything is as it was at a version.
+pub fn OpenFile.is_at(f: OpenFile, version: FileVersion) -> bool {
+    let .Some(at) = f.number_of(version) else { return version.own.is_none() && !f.shown.is_empty() }
+    if !f.editor.is_empty() { return f.editor[0].is_at(at) }
+    !f.text.is_empty() && f.text[0].is_at(at)
+}
+
+/// Goes to a version, back or forward. False, with nothing changed, for one that is gone: see `sheet_edit.Editor.restore`.
+/// `fonts` measure the columns of a text file.
+pub fn OpenFile.restore(
+    mut f: OpenFile, version: FileVersion, mut fonts: drawing_text.TextFonts,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let .Some(at) = f.number_of(version) else { return version.own.is_none() && !f.shown.is_empty() }
+    if !f.editor.is_empty() { return f.editor[0].restore(at) }
+    if f.text.is_empty() || !f.text[0].restore(at) { return false }
+    f.text[0].fit_columns() { text, font => sheet_layout.text_width(mut fonts, text, font) }
+    true
+}
+
+/// Frees what only versions before this one need.
+pub fn OpenFile.forget_before(mut f: OpenFile, version: FileVersion) {
+    let .Some(at) = f.number_of(version) else { return }
+    if !f.editor.is_empty() { f.editor[0].forget_before(at) }
+    if !f.text.is_empty() { f.text[0].forget_before(at) }
+}
+
+/// Roughly the bytes that are kept to go to other versions.
+pub fn OpenFile.history_bytes(f: OpenFile) -> u64 {
+    if !f.editor.is_empty() { return f.editor[0].history_bytes() }
+    if !f.text.is_empty() { return f.text[0].history_bytes() }
+    0
+}

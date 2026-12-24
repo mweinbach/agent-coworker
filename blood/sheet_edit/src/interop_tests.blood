@@ -271,6 +271,8 @@ fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut 
     let out = ""
     made.for_each() { name, lines =>
         let own: Vec<str> = parts.get_cloned(name) ?? []
+        // What is in it is compared by the tests of `vba_projects`.
+        if own == ["a project"] { return }
         let d = office_fixtures.difference(std.text.join(lines, "\n"), std.text.join(own, "\n"))
         if !d.is_empty() { out.push("$name: $d\n") }
     }
@@ -280,13 +282,18 @@ fn compare_parts(made: std.BTreeMap<str, Vec<str>>, wanted: std.json.Value, mut 
 
 fn result_book(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
     if name == "features" { return sample(name)? }
+    if name == "macros" || name == "ready" { return office_fixtures.bytes("$MACRO_RESULTS/$name.xlsm")? }
     office_fixtures.bytes("$RESULTS/books/$name.xlsx")?
 }
 
 /// The cases of one workbook that give something else than in Rust.
 fn different_cases(name: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let cases = office_fixtures.json("$RESULTS/cases.json")?
-    let results = office_fixtures.json("$RESULTS/made_$name.json")?
+    different_cases_in(RESULTS, name)?
+}
+
+fn different_cases_in(folder: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$folder/cases.json")?
+    let results = office_fixtures.json("$folder/made_$name.json")?
     let bytes = result_book(name)?
     let known = known_ids(bytes)?
     let start = tidy_file(bytes, known)?
@@ -340,8 +347,12 @@ const STALE_LISTS: [(u64, u64); 1] = [(171, 1)]
 
 /// The random lists of the workbooks with these names whose calls give something else than in Rust.
 fn different_lists(names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let cases = office_fixtures.json("$RESULTS/random.json")?
-    let results = office_fixtures.json("$RESULTS/made_random.json")?
+    different_lists_in(RESULTS, names)?
+}
+
+fn different_lists_in(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$folder/random.json")?
+    let results = office_fixtures.json("$folder/made_random.json")?
     let out: Vec<str> = []
     for n in 0..names.len {
         let name = names[n].clone()

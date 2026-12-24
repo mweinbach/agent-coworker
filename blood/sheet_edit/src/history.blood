@@ -79,7 +79,10 @@ fn Editor.start(mut e: Editor) {
     // Going back can have taken these out of the file.
     e.mark = .None
     e.last_format = .None
-    for state in mut e.states { state.changed = .None }
+    for state in mut e.states {
+        state.changed = .None
+        state.spots.clear()
+    }
     for sheet in mut e.book.sheets { sheet.rows.start_watching() }
 }
 
@@ -128,7 +131,6 @@ fn Editor.give_up(mut e: Editor) {
     e.touched.clear()
     e.typed = std.BTreeSet.new()
     e.fit.clear()
-    e.charts = .None
     for state in mut e.states { state.forget() }
 }
 
@@ -149,6 +151,7 @@ fn Editor.drop_lost_points(mut e: Editor) {
 /// Forgets what was found out about a sheet.
 fn SheetState.forget(mut s: SheetState) {
     s.is_old = false
+    s.has_new_drawings = false
     s.marks = .None
     s.forget_around()
 }
@@ -232,7 +235,6 @@ fn Editor.go_over(mut e: Editor, move change: Change, point: u64) -> Change {
         // They were read in that state before. If it fails nevertheless, the next call reads them.
         e.file.reread_slicers(mut e.book) catch { sheet_files.Error { .. } => e.old.slicers = true }
     }
-    e.charts = .None
     back
 }
 
@@ -323,7 +325,8 @@ pub fn Editor.history_bytes(e: Editor) -> u64 {
 /// Reads the parts of the model that are older than the file, and keeps what they were.
 fn Editor.refresh(mut e: Editor) fails { Error } {
     if e.old.frame { e.refresh_frame()? }
-    for i in 0..e.states.len() { if e.states[i].is_old { e.refresh_sheet(i)? } }
+    e.mark_sharers()?
+    for i in 0..e.states.len() { if e.states[i].is_old || e.states[i].has_new_drawings { e.refresh_sheet(i)? } }
     if e.old.pivots { e.refresh_pivots()? } else if e.old.slicers { e.refresh_slicers()? }
 }
 
@@ -353,6 +356,7 @@ fn Editor.refresh_sheet(mut e: Editor, i: u64) fails { Error } {
     }
     e.book.sheets[i] = new
     e.states[i].is_old = false
+    e.states[i].has_new_drawings = false
     if has_slicer(was) || has_slicer(e.book.sheets[i]) || was.tables != e.book.sheets[i].tables { e.old.slicers = true }
     if was.tables != e.book.sheets[i].tables { e.show_table_formulas(i, was.tables)? }
     let id = e.states[i].id

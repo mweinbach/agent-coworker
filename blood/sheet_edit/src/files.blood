@@ -1,0 +1,156 @@
+/// Files that operations name, such as a picture or another workbook. Nothing here reads files: [[file_paths]] tells the caller
+/// which ones it takes, and [[load_files]] puts their contents into the operations.
+namespace sheet_edit
+
+/// Files of one call together.
+pub const MAX_FILE_BYTES: u64 = 200 << 20
+
+struct NamedFile { path: str, bytes: Vec<u8> }
+
+/// The contents of files, by the name that operations have for them. See [[file_paths]].
+pub struct Files {
+    priv all: std.BTreeMap<str, NamedFile>
+    /// Names that stand for the workbook that is edited.
+    priv own: std.BTreeSet<str>
+    priv bytes: u64 = 0
+    /// The whole path of the workbook that is edited. Charts from other workbooks lead back to these by it.
+    priv output: str
+}
+
+/// `output` is the whole path that the edited workbook is saved under.
+pub fn Files.new(output: str) -> Files { Files { all: std.BTreeMap.new(), own: std.BTreeSet.new(), output: output.clone() } }
+
+/// Adds a file. `name` is what the operation says, and `path` is the whole path that this means.
+pub fn Files.add(mut f: Files, name: str, path: str, move bytes: Vec<u8>) {
+    // A copy within the workbook needs nothing from outside.
+    if path == f.output { let _ = f.own.insert(name.clone()) }
+    f.bytes = f.bytes.saturating_add(bytes.len())
+    f.all.insert(name.clone(), NamedFile { path: path.clone(), bytes })
+}
+
+fn named_file(action: Action) -> Option<str> {
+    match action {
+        .RefreshPivot(own) => own.from_file.clone()
+        .Drawing(request) => match request {
+            .AddPicture(own) => own.path.clone()
+            .CopyDrawing(own) => own.from_file.clone()
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// The files that operations name, each once.
+pub fn file_paths(ops: [EditOp]) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..ops.len {
+        let name = named_file(ops[i].action)
+        if name is .Some(path) { if seen.insert(path.clone()) { names.push(path.clone()) } }
+    }
+    names
+}
+
+/// A workbook that drawings are copied from.
+struct SourceBook { file: sheet_files.XlsxFile, book: sheet_model.Workbook, places: SheetPlaces }
+
+/// Puts the contents of files into the operations that name them: pictures as they are, and a drawing of another workbook as
+/// what [[sheet_drawings.PasteDrawing]] puts down. The rows for a pivot table are read with the operation. Operations with files that are missing here stay as they are, and are
+/// refused later. `fonts` are for pictures that are drawn, such as SVG, and for the sizes of drawings.
+pub fn load_files(
+    move ops: Vec<EditOp>, files: Files, mut fonts: drawing_text.TextFonts,
+) -> Vec<EditOp> needs { drawing_fonts.FontFiles } fails { Error } {
+    if files.bytes > MAX_FILE_BYTES { fail error("The files are larger than 200 MiB together. Use smaller ones, or make several calls.") }
+    let out: Vec<EditOp> = Vec.with_capacity<EditOp>(ops.len())
+    let books: std.BTreeMap<str, SourceBook> = std.BTreeMap.new()
+    for i in 0..ops.len() {
+        let changed: Option<EditOp> = .None
+        if ops[i].action is .Drawing(request) {
+            if request is .AddPicture(own) { changed = loaded_picture(own, files, i, mut fonts)? }
+            if request is .CopyDrawing(own) { changed = loaded_copy(own, files, mut books, mut fonts)? }
+        }
+        if ops[i].action is .RefreshPivot(own) { changed = loaded_rows(own, files) }
+        out.push(changed ?? ops[i].clone())
+    }
+    out
+}
+
+fn loaded_picture(
+    own: sheet_drawings.AddPicture, files: Files, at: u64, mut fonts: drawing_text.TextFonts,
+) -> Option<EditOp> needs { drawing_fonts.FontFiles } fails { Error } {
+    let path = own.path.clone() ?? return .None
+    let .Some(file) = files.all.get_view(path) else { return .None }
+    let new = own.clone()
+    new.picture = .Some(sheet_drawings.read_picture(file.bytes.clone(), mut fonts) catch {
+        sheet_drawings.Error { message } => fail error("Operation ${at + 1} (add_picture): $message Nothing was changed.")
+    })
+    new.data = .None
+    .Some(EditOp { name: "add_picture", action: .Drawing(.AddPicture(new)) })
+}
+
+fn loaded_rows(own: PivotRefresh, files: Files) -> Option<EditOp> {
+    let path = own.from_file.clone() ?? return .None
+    let .Some(file) = files.all.get_view(path) else { return .None }
+    let new = own.clone()
+    new.from_file = .Some(sheet_drawings.file_name(file.path))
+    new.data = .Some(std.enc.base64_str(file.bytes, .Standard))
+    .Some(EditOp { name: "refresh_pivot", action: .RefreshPivot(new) })
+}
+
+fn loaded_copy(
+    own: sheet_drawings.CopyDrawing, files: Files, mut books: std.BTreeMap<str, SourceBook>, mut fonts: drawing_text.TextFonts,
+) -> Option<EditOp> needs { drawing_fonts.FontFiles } fails { Error } {
+    let name = own.from_file.clone() ?? return .None
+    if files.own.contains(name) {
+        let new = own.clone()
+        new.from_file = .None
+        return .Some(EditOp { name: "copy_drawing", action: .Drawing(.CopyDrawing(new)) })
+    }
+    let .Some(file) = files.all.get_view(name) else { return .None }
+    let to = own.to.clone() ?? fail error("copy_drawing: Give the cell \"to\", such as \"Summary!B2\".")
+    if !books.contains(name) { books.insert(name.clone(), open_source(file)?) }
+    let source = books.remove(name) ?? return .None
+    let taken: Result<sheet_drawings.DrawingClip, Error> = try source.take(own, sheet_drawings.file_name(file.path), mut fonts)
+    let sheets: Vec<str> = []
+    for sheet in source.book.sheets { sheets.push(sheet.name.clone()) }
+    books.insert(name.clone(), source)
+    let clip = match taken {
+        .Ok(found) => found.clone()
+        .Err(why) => fail error(why.message)
+    }
+    clip.set_source(sheet_drawings.link_address(file.path, files.output), sheets)
+    let paste = sheet_drawings.PasteDrawing { sheet: .None, at: to, dx: own.dx, dy: own.dy, clip }
+    .Some(EditOp { name: "paste_drawing", action: .Drawing(.PasteDrawing(paste)) })
+}
+
+fn open_source(file: NamedFile) -> SourceBook fails { Error } {
+    let progress = office_files.Progress.new()
+    let own = sheet_files.XlsxFile.open(file.bytes.clone(), progress) catch { sheet_files.Error { message } => fail error(message) }
+    let book = own.read(progress) catch { sheet_files.Error { message } => fail error(message) }
+    SourceBook { file: own, book, places: SheetPlaces { all: std.BTreeMap.new() } }
+}
+
+fn SourceBook.take(
+    mut s: SourceBook, own: sheet_drawings.CopyDrawing, file_name: str, mut fonts: drawing_text.TextFonts,
+) -> sheet_drawings.DrawingClip needs { drawing_fonts.FontFiles } fails { Error } {
+    let sheet = s.sheet_for(own.sheet)?
+    if !s.places.all.contains(sheet) {
+        let places = sheet_layout.Metrics.new()
+        let formats = sheet_model.FormatCache.new()
+        places.update(s.book, s.book.sheets[sheet.to_u64()], mut fonts, mut formats)
+        s.places.all.insert(sheet, places)
+    }
+    sheet_drawings.take_clip(mut s.file, s.places, sheet, own.name, own.nth) catch {
+        sheet_drawings.Error { message } => fail error("copy_drawing from $file_name: $message")
+    }
+}
+
+fn SourceBook.sheet_for(s: SourceBook, name: Option<str>) -> u32 fails { Error } {
+    if name.is_some() {
+        return sheet_drawings.sheet_of(s.book, name) catch { sheet_drawings.Error { message } => fail error(message) }
+    }
+    if s.book.sheets.len() == 1 { return 0 }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(s.book.sheets.len(), 30) { names.push(s.book.sheets[i].name.clone()) }
+    fail error("Say which sheet, as in \"Budget!A1:F40\". The sheets are ${std.text.join(names, ", ")}.")
+}

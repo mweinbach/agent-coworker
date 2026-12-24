@@ -10,6 +10,8 @@ pub struct Draft {
     /// An .xlsx, or the text file for one that stays a text file.
     pub bytes: Vec<u8>
     pub is_text: bool = false
+    /// Whether the workbook was made from a file of another format.
+    pub is_new: bool = false
     /// What the new file leaves out.
     pub notes: Vec<str> = []
 }
@@ -52,7 +54,7 @@ pub fn draft(
         if !sheet_older.is_workbook(source) { from = own_extension(bytes) }
         if from == to { return Draft { bytes } }
         let gets_macros = from == "xlsx" && to == "xlsm" || from == "xltx" && to == "xltm"
-        if change == .Changes && gets_macros { return Draft { bytes: fitted(bytes, output)? } }
+        if change == .Changes && gets_macros { return Draft { bytes: fitted(bytes, output)?, is_new: true } }
         fail error("A .$from workbook cannot be saved as .$to, because the two store macros and templates differently. End the output in .$from.")
     }
     if is_old_kind(found.kind) && (is_office || is_text) {
@@ -60,7 +62,7 @@ pub fn draft(
         let new = found.converted_with_fonts(macros, progress, mut fonts)? ?? fail error("The file cannot be converted.")
         if macros == .Keep && !new.has_macros && change == .None { fail error("The file has no macros. End the output in .xlsx.") }
         let made = new.bytes.clone()
-        return Draft { bytes: if is_office { fitted(made, output)? } else { made }, notes: new.notes }
+        return Draft { bytes: if is_office { fitted(made, output)? } else { made }, is_new: true, notes: new.notes }
     }
     if to != "xlsx" { fail error("A .$from file cannot be changed in its own format. Save the result as a new file that ends in .xlsx.") }
     let own = open_with_fonts(bytes, source, clock, progress, mut fonts)?
@@ -69,7 +71,7 @@ pub fn draft(
     for sheet in mut own.book.sheets { is_cut = cut_texts(mut sheet.rows) || is_cut }
     if is_cut { own.book.notes.push("Some texts are cut to the 32,767 characters that a cell can hold.") }
     let made = sheet_files.to_xlsx(own.book) catch { sheet_files.Error { message } => fail plain(message) }
-    Draft { bytes: made, notes: own.book.notes }
+    Draft { bytes: made, is_new: true, notes: own.book.notes }
 }
 
 /// The end of the part of a text that has room in a cell, which counts UTF-16.

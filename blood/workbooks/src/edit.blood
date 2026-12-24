@@ -1,0 +1,119 @@
+/// Changing a file in one go, and saving it under the name of the output.
+namespace workbooks
+
+/// What became of a file, and what the operations did.
+pub struct EditedFile {
+    pub bytes: Vec<u8>
+    pub report: sheet_edit.EditReport
+    /// What the new file leaves out, in plain words.
+    pub notes: Vec<str> = []
+}
+
+/// Applies operations to a file of any format, and gives it in the format that `output` names. Without operations, only the
+/// format changes. `sheet` picks the sheet for a text file, which holds only one: the first one that is shown without a name.
+///
+/// Files that the operations name are loaded with `sheet_edit.load_files` before. Whether the output may replace the source is
+/// the question that [[check_in_place]] answers.
+pub fn edit_file(
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
+    progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    edit_by(bytes, source, output, ops, sheet, clock, progress, mut fonts, { mut file => try file.read(progress) }, { mut e => try e.save() })?
+}
+
+/// The same with the work shared among threads.
+pub fn edit_file_together(
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
+    progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> EditedFile needs { drawing_fonts.FontFiles, std.tasks.Tasks } fails { Error } {
+    edit_by(bytes, source, output, ops, sheet, clock, progress, mut fonts, { mut file => try file.read_together(progress) }, { mut e => try e.save_together(progress) })?
+}
+
+fn edit_by(
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], sheet: Option<str>, clock: Clock
+    progress: office_files.Progress, mut fonts: drawing_text.TextFonts
+    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>
+    save: |mut sheet_edit.Editor| -> Result<Vec<u8>, sheet_edit.Error>,
+) -> EditedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let change: MacroChange = .None
+    for op in ops { if op.name == sheet_edit.CHANGE_MACROS { change = .Changes } }
+    let own = draft(bytes, source, output, change, clock, progress, mut fonts)?
+    if own.is_text { return edit_text(own.bytes, source, output, ops, clock, progress)? }
+
+    let to_text = is_text_name(extension_of(output))
+    if ops.len == 0 && own.is_new && !to_text { return EditedFile { bytes: own.bytes, report: sheet_edit.EditReport {}, notes: own.notes } }
+    let opened = open_package_by(open_package(own.bytes)?, "book.xlsx", clock, progress) { mut file => read(mut file) }?
+    let OpenBook { book, file, .. } = opened
+    let .Some(own_file) = file else { fail error(NO_WORKBOOK) }
+    if ops.len == 0 && to_text { return as_text(book, sheet, output, sheet_edit.EditReport {}, own.notes)? }
+    let moment = clock.moment(book.date1904)
+    let editor = sheet_edit.Editor.new(own_file, book) catch { sheet_edit.Error { message } => fail error(message) }
+    give_books(mut editor, ops, clock, progress)?
+    let report = editor.edit_with_fonts(ops, moment, mut fonts) catch { sheet_edit.Error { message } => fail error(message) }
+    if to_text { return as_text(editor.book, sheet, output, report, own.notes)? }
+    match save(mut editor) {
+        .Ok(made) => EditedFile { bytes: made, report, notes: own.notes }
+        .Err(why) => fail error(why.message)
+    }
+}
+
+/// Reads the files of older formats that pivot tables take new rows from, which the editor can't.
+fn give_books(mut e: sheet_edit.Editor, ops: [sheet_edit.EditOp], clock: Clock, progress: office_files.Progress) fails { Error } {
+    let given: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for i in 0..ops.len {
+        let .RefreshPivot(own) = ops[i].action else { continue }
+        let .Some(file) = own.from_file else { continue }
+        let .Some(data) = own.data else { continue }
+        // The editor says what is wrong with the text.
+        let read: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(sheet_model.trim(data), .Standard)
+        let .Ok(bytes) = read else { continue }
+        if !office_files.is_compound(bytes) && !is_zip(bytes) { continue }
+        if given.get_cloned(file) is .Some(other) {
+            if other == data { continue }
+            fail error("Two different files have the name $file. Read them in two calls.")
+        }
+        let older = read_older(bytes, file, clock, progress) catch {
+            Error { message } => fail error("Operation ${i + 1} (${ops[i].name}): $file cannot be used. $message Nothing was changed.")
+        }
+        if older is .Some(book) { e.give_book(file, book) }
+        given.insert(file.clone(), data.clone())
+    }
+}
+
+/// A workbook that isn't an .xlsx.
+fn read_older(
+    move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress,
+) -> Option<sheet_model.Workbook> fails { Error } {
+    let found = look_at(bytes, file_name)?
+    if found.kind == .Xlsx { return .None }
+    let new = found.converted(.Drop, progress)?
+    .Some(open_found(mut found, new, file_name, clock, progress)?.book)
+}
+
+fn as_text(
+    book: sheet_model.Workbook, sheet: Option<str>, output: str, move report: sheet_edit.EditReport, move notes: Vec<str>,
+) -> EditedFile fails { Error } {
+    let saved = text_file(book, sheet, output)?
+    for note in saved.notes { notes.push(note.clone()) }
+    EditedFile { bytes: saved.bytes, report, notes }
+}
+
+/// A text file that stays one, maybe of the other kind.
+fn edit_text(
+    move bytes: Vec<u8>, source: str, output: str, ops: [sheet_edit.EditOp], clock: Clock, progress: office_files.Progress,
+) -> EditedFile fails { Error } {
+    sheet_edit.check_text_ops(ops) catch { sheet_edit.Error { message } => fail error(message) }
+    let file = sheet_edit.TextFile.open(bytes, source, progress) catch { sheet_edit.Error { message } => fail error(message) }
+    let made = EditedFile { bytes: [], report: sheet_edit.EditReport {} }
+    if ops.len > 0 {
+        made.report = file.edit(ops, clock.moment(false)) catch { sheet_edit.Error { message } => fail error(message) }
+        if file.lost_formulas { made.notes.push("Text files hold values, so only the results of the formulas were saved.") }
+    }
+    if extension_of(source) != extension_of(output) {
+        let book = file.book()
+        made.bytes = sheet_parts.write_csv(book, book.sheets[0], output, .Exact) catch { sheet_parts.Error { message } => fail error(message) }
+    } else {
+        made.bytes = if ops.len > 0 { file.save() } else { bytes }
+    }
+    made
+}

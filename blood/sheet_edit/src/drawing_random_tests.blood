@@ -1,0 +1,94 @@
+/// Operations on drawings for the random sessions of `random_tests`.
+namespace sheet_edit
+
+const CHART_TYPES: [str; 10] = [
+    "column", "bar", "line", "pie", "doughnut", "area", "scatter", "area\",\"legend\":\"none", "bar\",\"stacked\":true,\"name\":\"Own", "line\",\"legend\":\"right",
+]
+
+const CHART_DATA: [str; 10] = [
+    "\"range\":\"A1:C5\"", "\"range\":\"Page1!A1:B4,D1:D4\"", "\"range\":\"B:C\"", "\"series\":[{\"values\":\"B2:B9\"}]", "\"range\":\"A1:G12\"",
+    "\"series\":[{\"name\":\"Own\",\"values\":\"Page2!A1:A6\"},{\"name\":\"B1\",\"values\":\"=Page1!$$C$$1:$$C$$6\"}],\"categories\":\"A1:A6\"",
+    "\"series\":[{\"values\":\"3:3\"}]", "\"series\":[{\"name\":\"A1\",\"values\":\"D2:D2\",\"color\":\"#123456\"}]", "\"series\":[]", "\"range\":\"A1:B4\"",
+]
+
+const CHART_LOOKS: [str; 9] = [
+    "\"title\":\"A < B\"", "\"title\":null", "\"legend\":\"right\"", "\"legend\":\"none\",\"colors\":[\"#112233\"]", "\"y_title\":\"Dollars\",\"number_format\":\"0.0\"",
+    "\"labels\":true", "\"x_title\":\"Months\"", "\"type\":\"line\"", "\"type\":\"pie\"",
+]
+
+const CHART_PARTS: [str; 12] = [
+    "\"part\":\"title\",\"text\":\"T\",\"font\":{\"bold\":true,\"size\":20}", "\"part\":\"y_axis\",\"min\":1,\"max\":500", "\"part\":\"y_axis\",\"number_format\":\"0%\"",
+    "\"part\":\"legend\",\"place\":\"top\",\"font\":{\"color\":\"#FF0000\"}", "\"part\":\"series\",\"series\":1,\"fill\":\"#00FF00\"", "\"part\":\"chart_area\",\"fill\":\"none\"",
+    "\"part\":\"plot_area\",\"fill\":\"#EEEEEE\"", "\"part\":\"x_title\",\"text\":\"X\"", "\"part\":\"series\",\"add\":true,\"values\":\"Page1!B1:B5\",\"text\":\"More\"",
+    "\"part\":\"series\",\"add\":true,\"values\":[1,2,3.5]", "\"part\":\"series\",\"series\":1,\"values\":\"Page2!A2:C2\",\"categories\":\"Page2!A1:C1\"", "\"part\":\"series\",\"series\":2,\"delete\":true",
+]
+
+const SHAPE_LOOKS: [str; 8] = [
+    "\"fill\":\"#1F3864\",\"alt_text\":\"It's\"", "\"line\":\"#FF0000\",\"line_width\":2", "\"rotation\":30", "\"hidden\":true", "\"hidden\":false", "\"macro\":\"Refresh\"",
+    "\"order\":\"back\"", "\"link\":\"https://example.com/?a=1&b=2\"",
+]
+
+const SHAPE_TEXTS: [str; 4] = ["\"text\":\"Two\\nlines\"", "\"text\":\"a & <b>\",\"align\":\"center\"", "\"text\":\"x\",\"color\":\"#FFFFFF\",\"bold\":true", "\"placement\":\"free\""]
+
+const PICTURES: [str; 3] = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAFElEQVR4nGPkEpFjwAaYGHAA0iUAGNgARFTcA60AAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAFElEQVR4nGNkEJFjwAaYGHAA0iUAFPoAOq9SnCsAAAAASUVORK5CYII=", "R0lGODlh",
+]
+
+@derive(Copy, Eq)
+enum Wanted { AnyDrawing, Charts, Texts }
+
+fn is_wanted(own: sheet_model.Drawing, wanted: Wanted) -> bool {
+    match wanted {
+        .AnyDrawing => true
+        .Charts => own.kind is .Chart(_)
+        .Texts => own.kind is .Shape(_)
+    }
+}
+
+/// The name of a drawing and its sheet, as fields. Now and then of none.
+fn Editor.random_drawn(e: Editor, mut r: Random, wanted: Wanted) -> str {
+    let all: Vec<str> = []
+    for sheet in e.book.sheets {
+        for shown in [sheet.drawings.clone(), sheet.hidden_drawings.clone()] {
+            for own in shown { if is_wanted(own, wanted) { all.push("\"sheet\":${std.json.encode(sheet.name)},\"name\":${std.json.encode(own.name)}") } }
+        }
+    }
+    if all.is_empty() || r.one_in(20) { return "\"sheet\":\"${e.random_sheet(mut r)}\",\"name\":\"Chart 1\"" }
+    "${all[r.below(all.len())]}${if r.one_in(20) { ",\"nth\":2" } else { "" }}"
+}
+
+fn random_place(mut r: Random) -> str {
+    let more = r.pick(["", "", ",\"dx\":10,\"dy\":4.5", ",\"width\":120,\"height\":40", ",\"width\":300", ",\"dx\":2000,\"height\":900"])
+    "\"at\":\"${sheet_model.Area.cell(r.below(30).to_u32(), r.below(12).to_u32())}\"$more"
+}
+
+/// Something that happens to a chart, a shape or a picture.
+fn Editor.random_drawing(e: Editor, mut r: Random) -> str {
+    let sheet = "\"sheet\":\"${e.random_sheet(mut r)}\""
+    let (any, chart, text) = (e.random_drawn(mut r, .AnyDrawing), e.random_drawn(mut r, .Charts), e.random_drawn(mut r, .Texts))
+    match r.below(18) {
+        0 | 1 | 2 => "{\"op\":\"add_chart\",$sheet,\"type\":\"${r.pick(CHART_TYPES)}\",${r.pick(CHART_DATA)},${random_place(mut r)}}"
+        3 => "{\"op\":\"change_chart\",$chart,${r.pick(CHART_LOOKS)}}"
+        4 => "{\"op\":\"change_chart\",$chart,${r.pick(CHART_DATA)}}"
+        5 | 6 => "{\"op\":\"format_chart\",$chart,${r.pick(CHART_PARTS)}}"
+        7 | 8 => "{\"op\":\"place_drawing\",$any,${random_place(mut r)}}"
+        9 | 10 => "{\"op\":\"copy_drawing\",$any${if r.one_in(3) { "" } else { ",\"to\":\"${sheet_formulas.quote_sheet(e.random_sheet(mut r))}!B4\"" }}}"
+        11 | 12 => "{\"op\":\"add_shape\",$sheet,\"type\":\"${r.pick(["oval", "arrow", "rounded_rectangle", "text_box", "line", "button"])}\",${random_place(mut r)},${r.pick(SHAPE_LOOKS)}}"
+        13 => "{\"op\":\"change_shape\",$any,${r.pick(SHAPE_LOOKS)}}"
+        14 => "{\"op\":\"change_shape\",$text,${r.pick(SHAPE_TEXTS)}${r.pick(["", "", ",\"new_name\":\"Go\""])}}"
+        15 => "{\"op\":\"add_picture\",$sheet,${random_place(mut r)},\"data\":\"${r.pick(PICTURES)}\"}"
+        _ => "{\"op\":\"delete_drawing\",$any}"
+    }
+}
+
+/// The first chart whose kept values are not those of the cells.
+fn Editor.odd_chart(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let file = sheet_files.XlsxFile.open(move bytes, office_files.Progress.new()) catch { sheet_files.Error { message } => fail error(message) }
+    let all: Vec<sheet_drawings.SheetArea> = []
+    for i in 0..e.book.sheets.len() { all.push(sheet_drawings.SheetArea { sheet: i.to_u32(), area: sheet_model.Area.whole_sheet() }) }
+    let values = sheet_drawings.ChartValues.new()
+    let odd = values.refresh(mut file.package, e.book, all) catch { sheet_drawings.Error { message } => fail error(message) }
+    if odd.is_empty() { "" } else { odd[0].clone() }
+}

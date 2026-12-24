@@ -51,9 +51,9 @@ pub fn OpenBook.has_macros(o: OpenBook) -> bool {
 
 /// Whether changes have to go into a new file, as the old one can't keep them under its name. `sheet_older.new_path` gives a
 /// name for it. A new workbook can have the name of an old one, and doesn't fit under that either.
-pub fn OpenBook.needs_new_name(o: OpenBook) -> bool {
-    is_old_kind(o.book.kind) || o.book.kind == .Xlsx && sheet_older.has_old_name(o.name)
-}
+pub fn OpenBook.needs_new_name(o: OpenBook) -> bool { is_misnamed(o.book.kind, o.name) }
+
+fn is_misnamed(kind: sheet_model.FileKind, name: str) -> bool { is_old_kind(kind) || kind == .Xlsx && sheet_older.has_old_name(name) }
 
 /// The sentence for the person about a message of the packages below.
 fn plain(message: str) -> Error {
@@ -112,6 +112,21 @@ pub fn open(move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_
 pub fn open_with_fonts(
     move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
 ) -> OpenBook needs { drawing_fonts.FontFiles } fails { Error } {
+    open_by(bytes, file_name, clock, progress, mut fonts) { mut file => try file.read(progress) }?
+}
+
+/// The same for a workbook that is going to change, with the help of other threads: see `sheet_files.XlsxFile.read_together`.
+pub fn open_together(
+    move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts,
+) -> OpenBook needs { drawing_fonts.FontFiles, std.tasks.Tasks } fails { Error } {
+    open_by(bytes, file_name, clock, progress, mut fonts) { mut file => try file.read_together(progress) }?
+}
+
+/// `read` reads the .xlsx.
+fn open_by(
+    move bytes: Vec<u8>, file_name: str, clock: Clock, progress: office_files.Progress, mut fonts: drawing_text.TextFonts
+    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+) -> OpenBook needs { drawing_fonts.FontFiles } fails { Error } {
     let found = look_at(bytes, file_name)?
     if found.kind == .Csv {
         let own = open_text(found.bytes, file_name, progress)?
@@ -119,7 +134,7 @@ pub fn open_with_fonts(
         return own
     }
     let new = found.converted_with_fonts(.Keep, progress, mut fonts)?
-    open_found(mut found, new, file_name, clock, progress)?
+    open_found_by(mut found, new, file_name, clock, progress) { mut file => read(mut file) }?
 }
 
 fn open_text(bytes: [u8], file_name: str, progress: office_files.Progress) -> OpenBook fails { Error } {
@@ -131,8 +146,17 @@ fn open_text(bytes: [u8], file_name: str, progress: office_files.Progress) -> Op
 fn open_found(
     mut found: Found, move new: Option<sheet_older.Converted>, file_name: str, clock: Clock, progress: office_files.Progress,
 ) -> OpenBook fails { Error } {
-    let .Some(converted) = new else { return open_package_of(found.take_package()?, file_name, clock, progress)? }
-    let own = open_package_of(open_package(converted.bytes)?, file_name, clock, progress)?
+    open_found_by(mut found, new, file_name, clock, progress) { mut file => try file.read(progress) }?
+}
+
+fn open_found_by(
+    mut found: Found, move new: Option<sheet_older.Converted>, file_name: str, clock: Clock, progress: office_files.Progress
+    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+) -> OpenBook fails { Error } {
+    let .Some(converted) = new else {
+        return open_package_by(found.take_package()?, file_name, clock, progress) { mut file => read(mut file) }?
+    }
+    let own = open_package_by(open_package(converted.bytes)?, file_name, clock, progress) { mut file => read(mut file) }?
     own.book.kind = found.kind
     let notes = converted.notes.clone()
     for note in own.book.notes { notes.push(note.clone()) }
@@ -141,11 +165,17 @@ fn open_found(
     own
 }
 
-fn open_package_of(move package: office_files.Package, file_name: str, clock: Clock, progress: office_files.Progress) -> OpenBook fails { Error } {
+fn open_package_by(
+    move package: office_files.Package, file_name: str, clock: Clock, progress: office_files.Progress
+    read: |mut sheet_files.XlsxFile| -> Result<sheet_model.Workbook, sheet_files.Error>,
+) -> OpenBook fails { Error } {
     let file = sheet_files.XlsxFile.from_package(package, progress) catch { sheet_files.Error { message } => fail plain(message) }
     // Slicers with a filter such as "this month" show what fits now.
     file.now = clock.moment(file.date1904()).now
-    let book = file.read(progress) catch { sheet_files.Error { message } => fail plain(message) }
+    let book = match read(mut file) {
+        .Ok(own) => own
+        .Err(why) => fail plain(why.message)
+    }
     OpenBook { book, file: .Some(file), name: file_name.clone() }
 }
 

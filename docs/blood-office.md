@@ -34,7 +34,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_xls` | `sheets/older/xls/` | Done |
 | `sheet_ods` | `sheets/older/ods/` | Done |
 | `sheet_drawings` | `sheets/edit/`: `chart`, `chart_font`, `chart_look`, `chart_plots`, `chart_parts`, `drawings`, `shapes`, `clip`: what they do to the parts of a file | Done |
-| `sheet_edit` (with `session` and `text_file`) | The rest of the folder `edit` and what is named here in `sheets/`. Cells, tables, sheets, pivot tables and slicers are done. Drawings, macros and text files follow | 3 |
+| `sheet_edit` (with `text_file`) | The rest of the folder `edit`, and `text_file` in `sheets/` | Done |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |
@@ -49,7 +49,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `macro_forms` | `sheets/vba/forms`: the forms that macros show. It knows nothing about Excel | Done |
 | `sheet_macros` | `sheets/vba/`: `excel`, `book`, `run`, `session`, `guard`, `changes`, `r1c1`. First the workbook, sheets and ranges, then charts and shapes, pivot tables, and the other things of a sheet | 4 |
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
-| `workbooks` | The same for workbooks: `mod` and `convert` in `sheets/`. What joins it with `sheet_edit` (`edit_file`) is still to do | Done |
+| `workbooks` | The same for workbooks: `mod`, `convert` and `session` in `sheets/`, with `edit_file` and `OpenFile` for changes | Done |
 | `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |
 | `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks (`caps: [.Fs]`) | 4 |
 

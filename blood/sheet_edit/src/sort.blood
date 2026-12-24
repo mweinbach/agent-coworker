@@ -247,6 +247,7 @@ fn Editor.show_moved(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { 
 
 /// Notes that anything in an area can be another cell now.
 fn Editor.note_area(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    e.states[sheet].note_spot(area)
     e.note_change(sheet, area.top, area.left)
     e.note_change(sheet, area.bottom, area.right)
 }

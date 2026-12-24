@@ -1,0 +1,717 @@
+/// Text files such as .csv that stay open between changes. Rows that did not change stay as they are written, and so do the
+/// separator, the line ends, the blank rows at the end, and the encoding.
+///
+/// The operations run in an [[Editor]] with the same values. After each call, only the lines of the blocks of rows that are
+/// other ones now are written again. What a text file can't keep, such as a formula or the look of a date, becomes what the
+/// file says there, as a part of the same step, so that the next call finds what is in the file.
+namespace sheet_edit
+
+/// What a text file can keep.
+const TEXT_OPS: [str; 10] = [
+    "set", "clear", "copy", "move", "replace", "sort", "insert_rows", "delete_rows", "insert_columns", "delete_columns",
+]
+/// The longest text file that is made. A few cells far away from each other take that many separators.
+const MAX_TEXT_BYTES: u64 = 1 << 30
+/// Enough bytes for the 1,024 characters that decide about the separator.
+const GUESS_BYTES: u64 = 4_096
+/// Rows that decide how wide the columns are.
+const FITTED_ROWS: u32 = 500
+/// The id of the piece with the rows after the last one with something in it.
+const REST: u64 = std.u64.MAX
+
+/// An open text file with a table in it.
+pub struct TextFile {
+    editor: Editor
+    lines: TextLines
+    /// Those that lead from one state of the editor to the next, as its own do.
+    changes: Vec<LineChange> = []
+    /// The rows at the top and the widths that were found for them.
+    fitted: Option<Fitted> = .None
+    /// Whether the last call had formulas, of which the file has only the results.
+    pub lost_formulas: bool = false
+}
+
+struct Fitted { rows: Vec<(u64, u32)>, columns: Vec<sheet_model.ColumnSpan> }
+
+@derive(Copy, Eq)
+enum Encoding {
+    Unicode
+    /// UTF-16 with the low byte first, or the high one.
+    WideLow
+    WideHigh
+    Windows
+}
+
+/// The rows of one block as they are written.
+@derive(Copy, Eq)
+struct TextPiece {
+    /// The state of the block that the rows were written for, or [[REST]].
+    id: u64
+    /// Blank rows before the first row of the block.
+    lead: u32
+    /// Rows up to the next piece.
+    rows: u32
+    /// The place of the text.
+    text: u64
+    /// Whether it ends within quotes that nothing closes, so that nothing can come after it.
+    is_open: bool = false
+}
+
+/// Texts of pieces, which the present lines and those of other versions share.
+struct TextStore {
+    texts: Vec<str> = []
+    /// How many pieces have each.
+    uses: Vec<u32> = []
+    /// Places that nothing uses.
+    free: Vec<u64> = []
+}
+
+fn TextStore.add(mut s: TextStore, move text: str) -> u64 {
+    if s.free.try_pop() is .Some(at) {
+        s.texts[at] = text
+        return at
+    }
+    s.texts.push(text)
+    s.uses.push(0)
+    s.texts.len() - 1
+}
+
+fn TextStore.hold(mut s: TextStore, pieces: [TextPiece]) { for p in pieces { s.uses[p.text] += 1 } }
+
+fn TextStore.release(mut s: TextStore, pieces: [TextPiece]) { for p in pieces { s.uses[p.text] -= 1 } }
+
+/// Frees the texts that nothing holds.
+fn TextStore.sweep(mut s: TextStore) {
+    s.free.clear()
+    for i in 0..s.texts.len() {
+        if s.uses[i] > 0 { continue }
+        s.texts[i] = ""
+        s.free.push(i)
+    }
+}
+
+struct TextLines {
+    file_name: str
+    /// What comes before the rows: a byte order mark, and a line that names the separator.
+    preamble: str
+    delimiter: u32
+    end: str
+    encoding: Encoding
+    /// Whether the last line has a line end too.
+    is_ended: bool
+    /// In the order of the rows. The last one is the [[REST]].
+    pieces: Vec<TextPiece> = []
+    store: TextStore = TextStore {}
+}
+
+/// What to put into the lines to get to another state: `pieces` in place of `count` ones.
+struct LineChange { from: u64 = 0, count: u64 = 0, pieces: Vec<TextPiece> = [], preamble: str = "" }
+
+/// Refuses what a text file can't keep.
+pub fn check_text_ops(ops: [EditOp]) fails { Error } {
+    let known: Vec<str> = []
+    for name in TEXT_OPS { known.push(name.clone()) }
+    for i in 0..ops.len {
+        if known.contains(ops[i].name) { continue }
+        fail error(
+            "Operation ${i + 1} (${ops[i].name}): A text file holds only values. Save as a new file that ends in .xlsx, or use only ${std.text.join(known, ", ")}. Nothing was changed.",
+        )
+    }
+}
+
+fn too_large() -> Error { error("This sheet is too large for a text file.") }
+
+// Rows as text
+
+fn ends_line(text: str) -> bool { text.ends_with("\n") || text.ends_with("\r") }
+
+/// Adds the rows of a piece after those of others.
+fn join_rows(mut out: str, text: str, end: str) {
+    if !out.is_empty() && !text.is_empty() && !ends_line(out) { out.push(end) }
+    out.push(text)
+}
+
+/// Where the row that starts at `start` ends.
+fn next_row(text: str, start: u64, delimiter: u32) -> u64 { sheet_parts.raw_row(text, start, delimiter).next }
+
+/// The place after so many rows.
+fn after_rows(text: str, start: u64, rows: u32, delimiter: u32) -> u64 {
+    let at = start
+    for _ in 0..rows {
+        if at >= text.len() { break }
+        at = next_row(text, at, delimiter)
+    }
+    at
+}
+
+/// Whether the last row ends within quotes, so that whatever comes after the text would belong to it.
+fn is_open_text(text: str, delimiter: u32) -> bool {
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < text.len() {
+        last = at
+        at = next_row(text, at, delimiter)
+    }
+    if !text[last..].contains("\"") { return false }
+    let longer = "${text[last..]}\n."
+    next_row(longer, 0, delimiter) == longer.len()
+}
+
+fn row_count(text: str, delimiter: u32) -> u32 {
+    let at: u64 = 0
+    let n: u32 = 0
+    while at < text.len() {
+        at = next_row(text, at, delimiter)
+        n += 1
+    }
+    n
+}
+
+/// Where a block starts with the blank rows before it, and how many rows it takes.
+@derive(Copy)
+struct Span { id: u64, from: u32, lead: u32, rows: u32 }
+
+fn rows_with_content(sheet: sheet_model.Sheet) -> u32 { match sheet.used_area() { .Some(area) => area.bottom + 1, .None => 0 } }
+
+fn spans_of(sheet: sheet_model.Sheet) -> Vec<Span> {
+    let blocks = sheet.rows.blocks()
+    let end = rows_with_content(sheet)
+    let spans: Vec<Span> = Vec.with_capacity(blocks.len)
+    for i in 0..blocks.len {
+        let first = blocks[i].first()
+        let from = if i == 0 { 0 } else { first }
+        let next = if i + 1 < blocks.len { std.num.min(blocks[i + 1].first(), end) } else { end }
+        spans.push(Span { id: blocks[i].id(), from, lead: first - from, rows: next.saturating_sub(from) })
+    }
+    spans
+}
+
+fn TextPiece.fits(p: TextPiece, span: Span) -> bool { p.id == span.id && p.lead == span.lead && p.rows == span.rows }
+
+/// Cuts text into the pieces for some blocks. What is left is not a part of them.
+fn TextLines.cut(mut l: TextLines, text: str, spans: [Span]) -> (Vec<TextPiece>, u64) {
+    let pieces: Vec<TextPiece> = Vec.with_capacity(spans.len)
+    let at: u64 = 0
+    for span in spans {
+        let next = after_rows(text, at, span.rows, l.delimiter)
+        pieces.push(TextPiece { id: span.id, lead: span.lead, rows: span.rows, text: l.store.add(text[at..next].clone()) })
+        at = next
+    }
+    (pieces, at)
+}
+
+fn is_unicode(bytes: [u8]) -> bool { (try { std.bytes.to_str(bytes)? }).is_ok() }
+
+/// `sheet` has the values of the text.
+fn TextLines.read(bytes: [u8], file_name: str, sheet: sheet_model.Sheet) -> TextLines {
+    let text = sheet_parts.decode(bytes)
+    let how = sheet_parts.dialect(text, file_name)
+    let content = text[how.start..]
+    // Rows that are written get the line end of the first one. Texts in quotes can have others.
+    let end = "\n"
+    if !content.is_empty() {
+        let first = sheet_parts.raw_row(content, 0, how.delimiter)
+        if first.next > first.end { end = content[first.end..first.next].clone() }
+    }
+    let encoding: Encoding = if code_pages.utf16_units(bytes).is_some() {
+        if bytes[0] == 0xFF { .WideLow } else { .WideHigh }
+    } else if is_unicode(bytes) { .Unicode } else { .Windows }
+    let lines = TextLines {
+        file_name: file_name.clone(), preamble: text[0..how.start].clone(), delimiter: how.delimiter, end, encoding
+        is_ended: content.is_empty() || ends_line(content)
+    }
+    let (pieces, at) = lines.cut(content, spans_of(sheet))
+    let rest = content[at..].clone()
+    // Only the last row can have a quote without another one.
+    if rest.is_empty() && !pieces.is_empty() {
+        let last = pieces.len() - 1
+        pieces[last].is_open = is_open_text(lines.store.texts[pieces[last].text], lines.delimiter)
+    }
+    pieces.push(TextPiece { id: REST, lead: 0, rows: row_count(rest, lines.delimiter), text: lines.store.add(rest) })
+    lines.store.hold(pieces)
+    lines.pieces = pieces
+    lines
+}
+
+fn TextLines.rows(l: TextLines) -> u64 {
+    let n: u64 = 0
+    for p in l.pieces { n += p.rows.to_u64() }
+    n
+}
+
+fn TextLines.text_of(l: TextLines, p: TextPiece) -> view str { l.store.texts[p.text] }
+
+/// The file. It fails to be in the old encoding when that has no room for a character, and is Unicode then.
+fn TextLines.to_bytes(l: TextLines) -> Vec<u8> {
+    let size = l.preamble.len()
+    for p in l.pieces { size += l.text_of(p).len() + l.end.len() }
+    let text = str.with_capacity(size)
+    text.push(l.preamble)
+    let start = text.len()
+    for p in l.pieces {
+        let own = l.text_of(p)
+        if text.len() > start && !own.is_empty() && !ends_line(text) { text.push(l.end) }
+        text.push(own)
+    }
+    let size = text.len()
+    if !l.is_ended && size > start && !l.is_open() {
+        if text.byte(size - 1) == '\n' { size -= 1 }
+        if size > start && text.byte(size - 1) == '\r' { size -= 1 }
+    }
+    match l.encoding {
+        .Unicode => std.bytes.of_str(text[0..size])
+        .Windows => to_windows_text(text[0..size]) ?? std.bytes.of_str(text[0..size])
+        .WideLow => to_wide(text[0..size], .WideLow)
+        .WideHigh => to_wide(text[0..size], .WideHigh)
+    }
+}
+
+fn TextLines.is_open(l: TextLines) -> bool {
+    for p in l.pieces { if p.is_open { return true } }
+    false
+}
+
+fn to_windows_text(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() { out.push(code_pages.to_windows(c) ?? return .None) }
+    .Some(out)
+}
+
+fn to_wide(text: str, order: Encoding) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2 + 2)
+    if order == .WideLow { out.push_u16_le(0xFEFF) } else { out.push_u16_be(0xFEFF) }
+    for c in text.chars() {
+        let units: [u32; 2] = if c > 0xFFFF { [0xD800 + ((c - 0x10000) >> 10), 0xDC00 + ((c - 0x10000) & 0x3FF)] } else { [c, 0] }
+        let count: u64 = if c > 0xFFFF { 2 } else { 1 }
+        for i in 0..count {
+            if order == .WideLow { out.push_u16_le(units[i].to_u16()) } else { out.push_u16_be(units[i].to_u16()) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The separator is guessed from the start of a file. When that finds another one, or takes a row for a line that names it, a
+/// first line names it, as Excel does.
+fn TextLines.keep_separator(mut l: TextLines) {
+    let start = l.preamble.clone()
+    let size = start.len()
+    let rows = ""
+    for p in l.pieces {
+        let own: view str = l.store.texts[p.text]
+        join_rows(mut rows, own[0..own.floor_char_boundary(std.num.min(own.len(), GUESS_BYTES))], l.end)
+        if rows.len() >= GUESS_BYTES { break }
+    }
+    start.push(rows)
+    let how = sheet_parts.dialect(start, l.file_name)
+    if how.delimiter == l.delimiter && how.start == size { return }
+    let own = ""
+    own.push_scalar(l.delimiter)
+    l.preamble.push("sep=$own${l.end}")
+}
+
+/// Puts a change into the lines, and gives the one that leads back.
+fn TextLines.go_over(mut l: TextLines, move change: LineChange) -> LineChange {
+    let LineChange { from, count, pieces, preamble } = change
+    let back = LineChange { from, count: pieces.len(), preamble: std.mem.replace(mut l.preamble, preamble) }
+    let all: Vec<TextPiece> = Vec.with_capacity(l.pieces.len() + pieces.len())
+    for i in 0..from { all.push(l.pieces[i]) }
+    for p in pieces { all.push(p) }
+    for i in from..l.pieces.len() { if i < from + count { back.pieces.push(l.pieces[i]) } else { all.push(l.pieces[i]) } }
+    l.pieces = all
+    back
+}
+
+// After operations
+
+/// Where a row stands in the texts.
+@derive(Copy)
+struct OldRow { text: u64, start: u64, end: u64 }
+
+/// Rows as they were written, by what they say. Rows that say the same can be written differently, and are given back in their
+/// order. The last one of them serves all that come after it.
+struct OldRows { places: std.BTreeMap<str, u64>, lists: Vec<Vec<OldRow>> = [], next: Vec<u64> = [] }
+
+fn OldRows.add(mut o: OldRows, move key: str, row: OldRow) {
+    if o.places.get_cloned(key) is .Some(at) {
+        o.lists[at].push(row)
+        return
+    }
+    o.places.insert(key, o.lists.len())
+    o.lists.push([row])
+    o.next.push(0)
+}
+
+fn OldRows.next(mut o: OldRows, key: str) -> Option<OldRow> {
+    let at = o.places.get_cloned(key) ?? return .None
+    let own = o.next[at]
+    if own + 1 < o.lists[at].len() { o.next[at] = own + 1 }
+    .Some(o.lists[at][own])
+}
+
+/// The same text for rows with the same fields, however they are quoted and however many empty ones there are at the end.
+fn row_key(line: str, separator: str) -> str {
+    let key = ""
+    if !line.contains("\"") {
+        key.push(line)
+    } else {
+        for field in sheet_parts.row_fields(line, std.text.decode_char(separator, 0).c) {
+            if field.contains(separator) || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+                key.push("\"${field.replace("\"", "\"\"")}\"")
+            } else {
+                key.push(field)
+            }
+            key.push(separator)
+        }
+    }
+    let size = key.len()
+    while size >= separator.len() && key[0..size].ends_with(separator) { size -= separator.len() }
+    key[0..size].clone()
+}
+
+/// A cell that the file shows in another way than the workbook, such as a formula, a date, or an amount of money, which are only
+/// text and numbers in the file.
+struct Difference { row: u32, col: u32, value: sheet_model.Value, style: u32 }
+
+/// Reads rows as they are in the file, to compare them with those of the workbook.
+struct ReadBack { reader: sheet_parts.CsvReader, styles: Vec<sheet_model.Style>, found: Vec<Difference> = [] }
+
+fn ReadBack.compare(mut r: ReadBack, book: sheet_model.Workbook, block: sheet_model.Block, from: u32, text: str) {
+    let shown = sheet_model.Rows {}
+    let _ = r.reader.read_rows(text, from, mut shown, mut r.styles)
+    let own: view sheet_model.Rows = book.sheets[0].rows
+    for at in 0..block.len() {
+        let row = block.number(at)
+        let next: u64 = 0
+        let theirs: Vec<sheet_model.Cell> = match shown.get(row) { .Some(data) => data.cells.clone(), .None => [] }
+        for cell in block.row(at).cells {
+            while next < theirs.len() && theirs[next].column() < cell.column() {
+                r.add(row, shown, theirs[next])
+                next += 1
+            }
+            if next == theirs.len() || theirs[next].column() != cell.column() {
+                r.found.push(Difference { row, col: cell.column(), value: .Empty, style: 0 })
+                continue
+            }
+            let is_same = !cell.has_formula() && cell.extra_id == 0 && is_shown(own, cell, shown, theirs[next])
+                && book.style(cell.style).number_format == r.styles[theirs[next].style.to_u64()].number_format
+            if !is_same { r.add(row, shown, theirs[next]) }
+            next += 1
+        }
+        while next < theirs.len() {
+            r.add(row, shown, theirs[next])
+            next += 1
+        }
+    }
+}
+
+fn ReadBack.add(mut r: ReadBack, row: u32, shown: sheet_model.Rows, cell: sheet_model.Cell) {
+    r.found.push(Difference { row, col: cell.column(), value: shown.value(cell), style: cell.style })
+}
+
+fn is_shown(own: sheet_model.Rows, cell: sheet_model.Cell, shown: sheet_model.Rows, theirs: sheet_model.Cell) -> bool {
+    if cell.kind != theirs.kind { return false }
+    match cell.kind {
+        .Number => cell.number() == theirs.number()
+        .Text => own.text(cell) == shown.text(theirs)
+        _ => false
+    }
+}
+
+/// Gives a cell what the file shows, and nothing else.
+fn Editor.show_as(mut e: Editor, own: Difference, code: str) fails { Error } {
+    if e.model_cell(0, own.row, own.col) is .Some(cell) {
+        if cell.has_formula() {
+            // The other cells of an array keep their results, which the file has too.
+            e.change.has_marks = true
+            if e.states[0].marks is .Some(_) {
+                let marks = std.mem.replace(mut e.states[0].marks, .None) ?? Marks.new()
+                marks.remove(own.row, own.col)
+                e.states[0].marks = .Some(marks)
+            }
+        }
+    }
+    if own.value is .Empty {
+        e.drop_cell(0, own.row, own.col)?
+        return
+    }
+    let cell = sheet_model.Cell.at(own.col)
+    let text = sheet_files.CellText {}
+    if code != "General" { cell.style = e.with_format(0, code)? }
+    text.set_style(cell.style)
+    e.put_value(0, mut text, mut cell, own.value)?
+    e.put(0, own.row, text, cell)?
+}
+
+/// Writes the rows again whose blocks are other ones than before, gives the workbook what they say, and says how to change the
+/// lines. The texts of the pieces in the change are in the store, but nothing holds them yet.
+fn TextLines.follow(mut l: TextLines, mut e: Editor, ops: [EditOp]) -> LineChange fails { Error } {
+    let spans = spans_of(e.book.sheets[0])
+    let count = l.pieces.len() - 1
+    let (head, tail) = (0u64, 0u64)
+    while head < count && head < spans.len() && l.is_kept(l.pieces[head], spans, head) { head += 1 }
+    while tail < count - head && tail < spans.len() - head {
+        if !l.is_kept(l.pieces[count - 1 - tail], spans, spans.len() - 1 - tail) { break }
+        tail += 1
+    }
+    let end = rows_with_content(e.book.sheets[0]).to_u64()
+    let pieces: Vec<TextPiece> = []
+    for i in 0..head { pieces.push(l.pieces[i]) }
+    l.write_rows(mut e, spans[0..spans.len() - tail], l.pieces[head..count - tail].to_vec(), mut pieces)?
+    for i in count - tail..count { pieces.push(l.pieces[i]) }
+
+    // Rows that nothing is in any more are among those at the end, and the other blocks have other numbers now.
+    let left = l.fit_to(mut pieces, spans_of(e.book.sheets[0]))
+    let rows = l.rows()
+    for op in ops { rows = op.rows_after(rows) }
+    let old = l.pieces[count]
+    let blank = std.num.min(old.rows.to_u64(), rows.saturating_sub(end))
+    if left.is_empty() && blank == old.rows.to_u64() {
+        pieces.push(old)
+    } else {
+        let own: view str = l.store.texts[old.text]
+        let text = left.clone()
+        join_rows(mut text, own[after_rows(own, 0, old.rows - blank.to_u32(), l.delimiter)..], l.end)
+        let n = row_count(left, l.delimiter) + blank.to_u32()
+        pieces.push(TextPiece { id: REST, lead: 0, rows: n, text: l.store.add(text) })
+    }
+    l.changed(pieces)
+}
+
+/// Whether a piece is still right for a block.
+fn TextLines.is_kept(l: TextLines, p: TextPiece, spans: [Span], at: u64) -> bool { p.fits(spans[at]) && (!p.is_open || at + 1 == spans.len) }
+
+/// Adds the pieces for the blocks that have none yet. `old` are those that were in their place.
+fn TextLines.write_rows(mut l: TextLines, mut e: Editor, spans: [Span], old: [TextPiece], mut pieces: Vec<TextPiece>) fails { Error } {
+    let end = rows_with_content(e.book.sheets[0])
+    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..old.len { places.insert(old[i].id, i) }
+    let is_kept: Vec<bool> = []
+    for _ in 0..old.len { is_kept.push(false) }
+    let written: Vec<u64> = []
+    for at in pieces.len()..spans.len {
+        let span = spans[at]
+        if places.remove(span.id) is .Some(place) {
+            if old[place].fits(span) && (!old[place].is_open || span.from + span.rows == end) {
+                is_kept[place] = true
+                pieces.push(old[place])
+                continue
+            }
+        }
+        written.push(at)
+        pieces.push(TextPiece { id: span.id, lead: span.lead, rows: span.rows, text: 0 })
+    }
+    if written.is_empty() { return }
+
+    // A row that is as it was, maybe in another place, keeps its quotes and its empty fields.
+    let separator = ""
+    separator.push_scalar(l.delimiter)
+    let known = OldRows { places: std.BTreeMap.new() }
+    for i in 0..old.len {
+        if is_kept[i] { continue }
+        let text: view str = l.store.texts[old[i].text]
+        let at: u64 = 0
+        while at < text.len() {
+            let row = sheet_parts.raw_row(text, at, l.delimiter)
+            at = row.next
+            if at < text.len() || !old[i].is_open {
+                known.add(row_key(text[row.start..row.end], separator), OldRow { text: old[i].text, start: row.start, end: row.end })
+            }
+        }
+    }
+    let room = MAX_TEXT_BYTES
+    for p in l.pieces { room = room.saturating_sub(l.store.texts[p.text].len()) }
+    for p in old { room += l.store.texts[p.text].len() }
+    let columns = match e.book.sheets[0].used_area() { .Some(area) => area.right.to_u64() + 1, .None => 0 }
+    let writer = sheet_parts.CsvWriter.new(l.delimiter, columns, .Exact)
+    // Each cell takes at least what separates it from the next one.
+    let least: u64 = 0
+    for at in written { least += spans[at].rows.to_u64() * columns.saturating_sub(1) }
+    if least > room { fail too_large() }
+    let back = ReadBack { reader: sheet_parts.CsvReader.new(l.delimiter), styles: [sheet_model.Style {}] }
+    let nothing = sheet_parts.KnownRows {}
+    let line = ""
+    for at in written {
+        let span = spans[at]
+        let text = ""
+        for row in span.from..span.from + span.rows {
+            line.clear()
+            writer.push_row(e.book, e.book.sheets[0], row, nothing, mut line)
+            match known.next(row_key(line, separator)) {
+                .Some(own) => text.push(l.store.texts[own.text][own.start..own.end])
+                .None => text.push(line)
+            }
+            text.push(l.end)
+            if text.len() > room { fail too_large() }
+        }
+        room -= text.len()
+        back.compare(e.book, e.book.sheets[0].rows.blocks()[at], span.from, text)
+        pieces[at].text = l.store.add(text)
+    }
+    for own in back.found { e.show_as(own, back.styles[own.style.to_u64()].number_format)? }
+}
+
+/// Makes the pieces fit to the blocks when some of those lost rows, and gives the rows that belong to none.
+fn TextLines.fit_to(mut l: TextLines, mut pieces: Vec<TextPiece>, spans: [Span]) -> str {
+    let (head, tail) = (0u64, 0u64)
+    while head < pieces.len() && head < spans.len && pieces[head].lead == spans[head].lead && pieces[head].rows == spans[head].rows { head += 1 }
+    if head < pieces.len() || head < spans.len {
+        let end: u32 = 0
+        for p in pieces { end += p.rows }
+        while tail < pieces.len() - head && tail < spans.len - head {
+            let (p, span) = (pieces[pieces.len() - 1 - tail], spans[spans.len - 1 - tail])
+            if p.lead != span.lead || p.rows != span.rows || end - p.rows != span.from { break }
+            end -= p.rows
+            tail += 1
+        }
+    }
+    let text = ""
+    for i in head..pieces.len() - tail { join_rows(mut text, l.store.texts[pieces[i].text], l.end) }
+    let (made, used) = l.cut(text, spans[head..spans.len - tail])
+    let all: Vec<TextPiece> = []
+    for i in 0..head { all.push(pieces[i]) }
+    for p in made { all.push(p) }
+    for i in pieces.len() - tail..pieces.len() { all.push(pieces[i]) }
+    for i in 0..all.len() { all[i].id = spans[i].id }
+    pieces = all
+    text[used..].clone()
+}
+
+/// The change from the present pieces to others.
+fn TextLines.changed(l: TextLines, pieces: [TextPiece]) -> LineChange {
+    let (head, tail) = (0u64, 0u64)
+    while head < pieces.len && head < l.pieces.len() && pieces[head] == l.pieces[head] { head += 1 }
+    while tail < pieces.len - head && tail < l.pieces.len() - head && pieces[pieces.len - 1 - tail] == l.pieces[l.pieces.len() - 1 - tail] { tail += 1 }
+    LineChange { from: head, count: l.pieces.len() - tail - head, pieces: pieces[head..pieces.len - tail].to_vec(), preamble: l.preamble.clone() }
+}
+
+// The file
+
+/// Opens a text file. Its name decides about tabs, and gives the sheet its name.
+pub fn TextFile.open(bytes: [u8], file_name: str, progress: office_files.Progress) -> TextFile fails { Error } {
+    let values = sheet_parts.read_values(bytes, file_name, progress) catch { sheet_parts.Error { message } => fail error(message) }
+    if values.sheets[0].truncated { fail error("The file is too large to edit.") }
+    let editor = try {
+        let package = sheet_files.new_package(values)?
+        let file = sheet_files.XlsxFile.from_package(package, office_files.Progress.new())?
+        let book = file.read(office_files.Progress.new())?
+        book.kind = .Csv
+        Editor.new(file, book)?
+    } catch {
+        sheet_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+    let lines = TextLines.read(bytes, file_name, editor.book.sheets[0])
+    TextFile { editor, lines }
+}
+
+/// The values as they are in the file, with columns of the usual width until [[TextFile.fit_columns]] finds others.
+pub fn TextFile.book(f: TextFile) -> view sheet_model.Workbook { f.editor.book }
+
+/// Applies all operations, or none when one of them fails. Only those are possible that change values and places of cells.
+pub fn TextFile.edit(mut f: TextFile, ops: [EditOp], moment: sheet_formulas.Moment) -> EditReport fails { Error } {
+    check_text_ops(ops)?
+    f.editor.begin(ops, moment)?
+    let fonts = std.mem.take(mut f.editor.fonts) ?? drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    f.editor.set_font_kind(false)
+    let result: Result<(EditReport, LineChange, bool), Error> = provide { drawing_fonts.FontFiles.Nothing } {
+        try {
+            let report = f.editor.run(ops, mut fonts) { mut _, _, _ => 0.0 }?
+            let has_formulas = f.editor.book.sheets[0].rows.formula_count() > 0
+            (report, f.lines.follow(mut f.editor, ops)?, has_formulas)
+        }
+    }
+    f.editor.fonts = .Some(fonts)
+    match move result {
+        .Err(why) => {
+            f.editor.give_up()
+            f.drop_changes(f.editor.history.changes.len())
+            f.lines.store.sweep()
+            fail why
+        }
+        .Ok((report, change, has_formulas)) => {
+            f.lost_formulas = has_formulas
+            f.editor.finish()
+            f.lines.store.hold(change.pieces)
+            let back = f.lines.go_over(change)
+            f.lines.keep_separator()
+            // The editor has only kept this step if someone can go back over it.
+            let count = f.editor.history.changes.len()
+            f.drop_changes(count.saturating_sub(1))
+            if count > 0 { f.changes.push(back) } else { f.lines.store.release(back.pieces) }
+            f.lines.store.sweep()
+            report
+        }
+    }
+}
+
+/// Forgets the changes from a place on.
+fn TextFile.drop_changes(mut f: TextFile, count: u64) {
+    while f.changes.len() > count {
+        let .Some(own) = f.changes.try_pop() else { break }
+        f.lines.store.release(own.pieces)
+    }
+}
+
+/// The file as it is now. It keeps its encoding, unless that has no room for a new character.
+pub fn TextFile.save(f: TextFile) -> Vec<u8> { f.lines.to_bytes() }
+
+/// Gives columns the room that the first rows need, as the file has no widths. `measure` gives the width of a line of text in
+/// points. This costs nothing when these rows are as they were the last time.
+pub fn TextFile.fit_columns(mut f: TextFile, measure: |str, sheet_model.Font| -> f64) {
+    let rows: Vec<(u64, u32)> = []
+    for block in f.editor.book.sheets[0].rows.blocks() {
+        if block.first() >= FITTED_ROWS { break }
+        rows.push((block.id(), block.first()))
+    }
+    if f.fitted is .Some(last) {
+        if last.rows == rows {
+            if f.editor.book.sheets[0].columns != last.columns { f.editor.book.sheets[0].columns = last.columns.clone() }
+            return
+        }
+    }
+    sheet_parts.fit_columns(mut f.editor.book) { text, font => measure(text, font) }
+    f.fitted = .Some(Fitted { rows, columns: f.editor.book.sheets[0].columns.clone() })
+}
+
+// Versions
+
+/// Marks the present state, to go back to it with [[TextFile.restore]]. This copies nothing.
+pub fn TextFile.version(mut f: TextFile) -> EditorVersion { f.editor.version() }
+
+/// Whether everything is as it was at a version.
+pub fn TextFile.is_at(f: TextFile, version: EditorVersion) -> bool { f.editor.is_at(version) }
+
+/// Goes to a version, back or forward. False for one that is gone, as with [[Editor.restore]].
+pub fn TextFile.restore(mut f: TextFile, version: EditorVersion) -> bool {
+    let at = f.editor.history.at
+    if !f.editor.restore(version) { return false }
+    let to = f.editor.history.at
+    while at != to {
+        let next = if to < at { at - 1 } else { at + 1 }
+        let place = std.num.min(at, next)
+        let change = std.mem.replace(mut f.changes[place], LineChange {})
+        f.changes[place] = f.lines.go_over(change)
+        at = next
+    }
+    true
+}
+
+/// Frees what only versions before this one need.
+pub fn TextFile.forget_before(mut f: TextFile, version: EditorVersion) {
+    f.editor.forget_before(version)
+    let gone = f.changes.len() - f.editor.history.changes.len()
+    if gone == 0 { return }
+    let kept: Vec<LineChange> = []
+    for i in 0..f.changes.len() {
+        if i < gone { f.lines.store.release(f.changes[i].pieces) } else { kept.push(std.mem.replace(mut f.changes[i], LineChange {})) }
+    }
+    f.changes = kept
+    f.lines.store.sweep()
+}
+
+/// Roughly the bytes that are kept to go to other versions.
+pub fn TextFile.history_bytes(f: TextFile) -> u64 {
+    let n = f.editor.history_bytes()
+    for change in f.changes { for p in change.pieces { n += f.lines.store.texts[p.text].len() } }
+    n
+}

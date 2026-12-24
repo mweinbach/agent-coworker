@@ -134,6 +134,7 @@ fn Editor.put(mut e: Editor, sheet: u64, row: u32, text: sheet_files.CellText, c
 
 fn Editor.note_change(mut e: Editor, sheet: u64, row: u32, col: u32) {
     let cell = sheet_model.Area.cell(row, col)
+    e.states[sheet].note_spot(cell)
     e.states[sheet].changed = .Some(match e.states[sheet].changed { .Some(area) => area.union(cell), .None => cell })
 }
 

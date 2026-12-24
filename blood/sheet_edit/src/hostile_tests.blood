@@ -52,3 +52,45 @@ test "an array formula that names other cells fills only its own" {
         assert e.stale()? == ""
     }
 }
+
+test "drawings from damaged workbooks" {
+    provide { std.sys.Host } {
+        let bytes = result_book("full")?
+        let a = office_files.Archive.open(bytes.clone(), .Workbook) catch { office_files.Error { message } => fail error(message) }
+        let names: Vec<str> = []
+        for own in a.names() { if own.ends_with(".xml") || own.ends_with(".rels") || own.ends_with(".png") { names.push(own.clone()) } }
+        let r = Random { state: 16 }
+        let taken: u64 = 0
+        for round in 0..200 {
+            let files = Files.new("/a/own.xlsx")
+            files.add("b.xlsx", "/a/b.xlsx", with_damage(bytes, names[round % names.len()], mut r)?)
+            let e = new_book(["S"])?
+            for name in ["Chart 1", "Mark", "Logo"] {
+                let op = "{\"op\":\"copy_drawing\",\"from_file\":\"b.xlsx\",\"sheet\":\"Budget\",\"name\":\"$name\",\"to\":\"B2\"}"
+                let _ = e.with_files(op, files) catch { Error { .. } => continue }
+                taken += 1
+            }
+        }
+        assert taken > 100
+    }
+}
+
+test "drawings at the edges of a sheet" {
+    let e = budget()?
+    for op in [
+        r#"{"op":"add_shape","type":"oval","at":"Budget!XFD1048576","width":3000,"height":3000}"#
+        r#"{"op":"add_shape","type":"oval","at":"Budget!A1","dx":1e300,"dy":1e300}"#, r#"{"op":"add_shape","type":"oval","at":"Budget!A1","dx":-1e9,"dy":-5}"#
+        r#"{"op":"add_chart","sheet":"Budget","type":"line","range":"A1:XFD1048576"}"#, r#"{"op":"add_chart","sheet":"Budget","type":"line","range":"1048000:1048576"}"#
+        r#"{"op":"add_chart","sheet":"Budget","type":"line","series":[{"values":"A:XFD"}]}"#
+    ] {
+        let _ = e.failure(op)
+        assert e.stale()? == ""
+        assert e.odd_chart()? == ""
+    }
+    // Many changed places far from each other.
+    let ops: Vec<str> = [r#"{"op":"add_chart","sheet":"Budget","type":"pie","series":[{"values":"B1:B3000"}]}"#]
+    let many: u32 = 1500
+    for i in 0..many { ops.push("{\"op\":\"set\",\"range\":\"Budget!${sheet_model.Area.cell(i * 2, (i * 7) % 5)}\",\"value\":$i}") }
+    assert e.failure(std.text.join(ops, ",")) == ""
+    assert e.stale()? == "" && e.odd_chart()? == ""
+}

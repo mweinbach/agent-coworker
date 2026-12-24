@@ -213,6 +213,21 @@ test "a chosen file brings new rows" {
     assert e.grid("Pivot", "A4:B7") == ["a|7", "b|8", "c|9", "Grand Total|24"]
 }
 
+test "the caller reads the file that has new rows" {
+    let e = from_database()?
+    let ops = ops_of(r#"{"op":"refresh_pivot","from_file":"data/may.csv"}"#)?
+    assert file_paths(ops) == ["data/may.csv"]
+    let files = Files.new("/home/a.xlsx")
+    files.add("data/may.csv", "/home/data/may.csv", std.bytes.of_str(CSV))
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let loaded = load_files(ops, files, mut fonts)?
+        let report = e.edit_with_fonts(loaded, MOMENT, mut fonts)?
+        assert report.steps[0].contains("may.csv") && !report.steps[0].contains("data/")
+    }
+    assert e.grid("Pivot", "A4:B5") == ["East|8", "Grand Total|8"]
+}
+
 test "only the right file is taken" {
     let e = from_database()?
     let cases = [

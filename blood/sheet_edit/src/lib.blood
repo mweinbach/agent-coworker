@@ -6,6 +6,14 @@
 /// `apply`. It marks parts of the model as old in `Editor.old` when it doesn't bring them up to date itself; `refresh` reads
 /// those again: a sheet without its rows, the frame of the workbook, pivot tables, or slicers. Rows are never read again.
 ///
+/// Operations on charts, shapes and pictures are those of `sheet_drawings`. Some name files: [[file_paths]] says which, and
+/// [[load_files]] puts what the caller read of them into the operations. Pictures that are drawn, such as SVG, and widths that
+/// fit their text need fonts: [[Editor.edit_with_fonts]] takes those of the caller, and [[Editor.edit]] the ones that every
+/// program has.
+///
+/// A .csv or .tsv file is a [[TextFile]]: it keeps the lines that no operation touches byte for byte, and takes only operations
+/// on cells, rows and columns.
+///
 /// Different from Rust on purpose:
 /// - The workbook stays open. Nothing is copied or read again for a call, and `restyled` stands for `LiveEdit`: a macro does
 ///   one operation after the other.
@@ -33,12 +41,21 @@
 /// - A workbook has at most 1,000 sheets. Two sheets that share a part can't be changed.
 /// - A file with a damaged list of parts is refused when it is opened. Rust fails when it saves.
 /// - Boxes of old notes are 0 to 100,000 points large.
+/// - The values that charts keep are written again when a cell they show changes, not in every call. A chart that a call makes
+///   sees labels from formulas of the same call, and keeps its values when a later operation of the call deletes their cells.
+/// - Whether the new code of macros has mistakes is a question for the caller, see `vba_projects.find_mistakes`, as the language
+///   isn't known here. The part of a signature stays when something else needs it.
+/// - Text files: line ends that differ stay as they are in rows that don't change, and rows that say the same but are written in
+///   another way each keep their own. Rust makes all of them like the first one.
+/// - A `sep=` line is also written when the first row of a text file would be read as one. Rust loses that row.
+/// - A cell of a text file has no look without content. In a file that stays open, Rust keeps the number format of a cleared one.
+/// - A last row with a quote that is never closed gets one when rows near it change.
+/// - A change that would make a text file of more than 1 GB fails.
 /// - Formulas are calculated again when a name or a table that they use loses its last rows or columns, or all of them. Rust
 ///   leaves the old value.
 /// - The box of a new slicer is placed with the fonts of the app. A pivot table on another workbook reads .xls, .xlsb and .ods
 ///   only when the caller gives it with [[Editor.give_book]].
 /// - Removing a calculated field that a group or an item of a damaged file uses is refused. Rust stops there.
-/// - Drawings and macros are not here yet: [[NOT_YET]].
 namespace sheet_edit
 
 /// What went wrong, in words for the person who uses the app.

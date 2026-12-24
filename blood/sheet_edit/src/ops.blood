@@ -63,6 +63,10 @@ pub enum Action {
     DeleteName(NamePlace)
     Link(LinkChange)
     PageSetup(PageChange)
+    /// Charts, shapes, and pictures.
+    Drawing(sheet_drawings.DrawingRequest)
+    /// The code of the macros. Only what asks the person first may use it.
+    ChangeMacros(MacroChange)
     CreatePivot(NewPivot)
     ChangePivot(PivotChange)
     RefreshPivot(PivotRefresh)
@@ -70,8 +74,6 @@ pub enum Action {
     AddSlicer(NewSlicer)
     ChangeSlicer(SlicerChange)
     Slice(SlicerChoice)
-    /// One that isn't here yet, with its fields as they were written.
-    Later(std.json.Value)
 }
 
 /// Cells of a sheet. The range can name the sheet too.

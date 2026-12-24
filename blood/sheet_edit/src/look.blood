@@ -228,7 +228,7 @@ fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
         }
         if area.is_all_rows() { e.style_columns(sheet, area, mut restyler)? } else { e.style_rows(sheet, area, mut restyler)? }
         // Charts keep the number format of a cell, which can be that of its column or row.
-        e.charts = .None
+        e.states[sheet].note_spot(area)
     } else {
         check_size(area)?
         for row in area.top..=area.bottom {

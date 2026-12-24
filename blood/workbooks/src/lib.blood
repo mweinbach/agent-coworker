@@ -8,13 +8,18 @@
 ///   an older one.
 /// - [[save_as]] saves a file in another format without changing its content.
 ///
-/// Editing joins in two places. An editor on the screen changes [[OpenBook.book]] and [[OpenBook.file]] together. The tool that
-/// changes a file starts with [[draft]], which gives an .xlsx to change and refuses what can't be saved, and ends with
-/// [[text_file]] when the output is a text file. Only [[Draft.is_text]] has a way of its own: it changes the text itself.
+/// - [[edit_file]] changes a file with the operations of `sheet_edit` and saves it under the name of the output.
+/// - [[open_file]] gives an [[OpenFile]] for an editor on the screen: a workbook or text file that stays open while operations
+///   change it, with versions to go back to. Each change costs only what it touches.
+/// - [[open_together]], [[open_file_together]], [[OpenFile.save_together]] and [[edit_file_together]] do the same with the help
+///   of other threads. They need `std.tasks.Tasks`.
+///
+/// Files that operations name come from the caller: see `sheet_edit.file_paths` and `sheet_edit.load_files`. Workbooks of older
+/// formats are fine for the rows of a pivot table, and drawings are copied only from an .xlsx.
 ///
 /// The time, the first of the random numbers, and what can stop the work are parameters, see [[Clock]] and
 /// `office_files.Progress`. Only functions that measure or draw text need the service `drawing_fonts.FontFiles`, and only
-/// [[OpenBook.to_pdf]] needs `std.tasks.Tasks`.
+/// [[OpenBook.to_pdf]] and what is called `together` need `std.tasks.Tasks`.
 ///
 /// Different from Rust on purpose:
 /// - A Word document, slides, a PDF and other files that are no workbook get a sentence that says what they are. [[kind]] fails
@@ -31,6 +36,8 @@
 ///   longer ones, which is what Rust writes.
 /// - Pictures of old Macs are drawn up to 150 million points in one file. The others stay as they are.
 /// - Without fonts, the columns of a text file have the usual width.
+/// - A row of a text file that says the same stays as it is. Rust adds empty fields for formulas in it that show nothing.
+/// - Two different files of older formats with the same name can't bring rows for pivot tables in one call.
 namespace workbooks
 
 /// What went wrong, in words for the person who uses the app.

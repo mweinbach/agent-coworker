@@ -925,7 +925,8 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             .Link(LinkChange { cells: f.cells(v), address: f.text_or_null(v, "address"), text: f.text(v, "text"), tip: f.text(v, "tip") })
         }
         "page_setup" => .PageSetup(page_from(v)?)
-        _ => pivot_action(name, v)? ?? .Later(v.clone())
+        "change_macros" => .ChangeMacros(macros_from(v)?)
+        _ => pivot_action(name, v)? ?? fail error("There is no operation \"$name\"")
     }
     f.settle()?
     action
@@ -979,6 +980,9 @@ fn op_from(v: std.json.Value) -> EditOp fails { Error } {
         _ => false
     }
     if is_plain { fail error("Say what to change, such as \"bold\": true.") }
+    // The errors of these say how the operation is written already.
+    let request = sheet_drawings.read_request(v) catch { sheet_drawings.Error { message } => fail error(message) }
+    if request is .Some(own) { return EditOp { name, action: .Drawing(own) } }
     let action = action_from(name, v) catch { Error { message } => fail error("$message. It is written like this: ${usage.example} ${usage.more}") }
     EditOp { name, action }
 }

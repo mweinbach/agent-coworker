@@ -26,7 +26,21 @@ fn check_workbook_edits() needs { std.tasks.Tasks } fails { sheet_edit.Error } {
     let _ = e.save_together(progress)?
     let _ = sheet_edit.Editor.open_together(e.save()?, moment.now, progress)?
     for op in ops { let _ = op.rows_after(1) }
+    check_drawing_edits(mut e, ops, moment)?
+    let text = sheet_edit.TextFile.open("a,b\n", "a.csv", office_files.Progress.new())?
+    let _ = text.edit(ops, moment)?
+    let _ = text.save().len() + text.history_bytes()
     let _ = sheet_edit.restyled(sheet_model.Style {}, .Null, sheet_edit.CellEdges {})?
     let _ = sheet_edit.gets_macros("a.xlsx", "a.xlsm")
     let _ = sheet_edit.has_signed_macros(sheet_edit.allow_macros([])?)
+}
+
+fn check_drawing_edits(mut e: sheet_edit.Editor, ops: Vec<sheet_edit.EditOp>, moment: sheet_formulas.Moment) fails { sheet_edit.Error } {
+    let files = sheet_edit.Files.new("a.xlsx")
+    for path in sheet_edit.file_paths(ops) { files.add(path, path, []) }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let _ = e.edit_with_fonts(sheet_edit.load_files(ops.clone(), files, mut fonts)?, moment, mut fonts)?
+        let _ = e.take_clip(0, "Chart 1", .None, mut fonts)?.has_formulas()
+    }
 }

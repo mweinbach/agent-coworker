@@ -1,0 +1,341 @@
+/// The tests that Rust has for changing files of any format, one time and while they stay open.
+namespace workbooks
+
+fn ops_of(text: str) -> Vec<sheet_edit.EditOp> fails { Error } {
+    let v = std.json.Value.parse("[$text]") catch { _ => fail error("not JSON: $text") }
+    sheet_edit.parse_ops(v) catch { sheet_edit.Error { message } => fail error(message) }
+}
+
+fn bundled() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+fn change(source: str, bytes: [u8], output: str, ops: str) -> EditedFile fails { Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        edit_file(bytes.to_vec(), source, output, ops_of(ops)?, .None, NOON, going(), mut fonts)?
+    }
+}
+
+fn change_text(source: str, text: str, output: str, ops: str) -> str fails { Error } {
+    let saved = change(source, std.bytes.of_str(text), output, ops)?
+    std.bytes.to_str(saved.bytes) catch { std.Malformed { .. } => "no text" }
+}
+
+/// Why operations or a name are refused.
+fn no_change(source: str, bytes: [u8], output: str, ops: str) -> str { words(try change(source, bytes, output, ops)) }
+
+const STOCK: str = "id,\"name\",price\n001,\"Desk\",10.50\n002,Lamp,4.00\n"
+
+test "text files keep what the edit does not touch" {
+    let ops = r#"{"op":"set","range":"stock!C3","value":5},{"op":"insert_rows","sheet":"stock","at":2},{"op":"set","range":"stock!A2","values":[["000","Chair, red","=C3*2"]]}"#
+    let saved = change("stock.csv", STOCK, "stock.csv", ops)?
+    assert std.text.from_utf8(saved.bytes)? == "id,\"name\",price\n000,\"Chair, red\",21\n001,\"Desk\",10.50\n002,Lamp,5.00\n"
+    assert saved.notes[0].contains("only the results")
+    let bold = r#"{"op":"format","range":"stock!A1","bold":true}"#
+    assert no_change("stock.csv", STOCK, "stock.csv", bold).contains(".xlsx")
+    let made = change("stock.csv", STOCK, "stock.xlsx", bold)?
+    assert excel_problems(made.bytes).is_empty()
+    let book = read(made.bytes, "a.xlsx", NOON, going())?
+    let rows = book.sheets[0].rows
+    assert rows.value_at(1, 0) == .Text("001")
+    let first = rows.cell(0, 0) ?? sheet_model.Cell.at(0)
+    assert book.style(first.style).font.bold
+    let shown = change("a.xlsx", change("stock.csv", STOCK, "stock.xlsx", bold)?.bytes, "b.csv", "")?
+    assert std.text.from_utf8(shown.bytes)?.contains("001,Desk,10.50\n")
+}
+
+test "text files change their kind without operations" {
+    let tabs = change_text("a.csv", "id,name\n001,\"Red, big\"\n", "a.tsv", "")?
+    assert tabs == "id\tname\n001\tRed, big\n"
+    assert change_text("a.tsv", tabs, "b.csv", "")? == "id,name\n001,\"Red, big\"\n"
+}
+
+test "a text file of another kind gets the changes" {
+    let source = "item,price\nTea,1.50\nRice,2.25\n,\n\n"
+    let made = change_text("a.csv", source, "a.tsv", r#"{"op":"set","range":"a!B2","value":1.239}"#)?
+    assert made.starts_with("item\tprice\nTea\t1.239\n")
+    assert change_text("a.csv", source, "a.csv", r#"{"op":"set","range":"a!A4","values":[["Salt",1]]}"#)? == "item,price\nTea,1.50\nRice,2.25\nSalt,1\n\n"
+}
+
+const FIRST_MACRO: str = r#"{"op":"change_macros","changes":[{"action":"add","name":"Module1","code":"Sub A()\nRange(\"A1\") = 1\nEnd Sub"}]}"#
+
+fn module_names(bytes: [u8]) -> Vec<str> fails { Error } {
+    let found = vba_projects.read_workbook_project(bytes.to_vec()) catch { vba_projects.Error { message } => fail error(message) }
+    let out: Vec<str> = []
+    if found is .Some(project) { for m in project.modules { out.push(m.name.clone()) } }
+    out
+}
+
+test "changed old workbooks become new ones" {
+    provide { std.sys.Host } {
+        let source = office_fixtures.bytes("workbook.xls")?
+        let ops = r#"{"op":"set","range":"Sales!C2","value":0}"#
+        assert no_change("a.xls", source, "b.xls", ops).contains("ends in .xlsx")
+        let saved = change("a.xls", source, "b.xlsx", ops)?
+        assert excel_problems(saved.bytes).is_empty()
+        assert saved.report.recalculated[0].cell == "Sales!C6" && saved.report.recalculated[0].after == "$$98,345.43"
+        let text = std.text.from_utf8(change("b.xlsx", saved.bytes, "b.tsv", "")?.bytes)?
+        assert text.starts_with("Region\tDate\tRevenue\tShare\nNorth\t2026-01-15\t$$0.00\t25.0%\n")
+        // The same in one go.
+        assert std.text.from_utf8(change("a.xls", source, "b.tsv", ops)?.bytes)? == text
+        assert no_change("b.xlsx", saved.bytes, "b.xlsm", "").contains("cannot be saved as .xlsm")
+        assert no_change("a.xls", source, "b.xlsm", "") == "The file has no macros. End the output in .xlsx."
+        // Its first macro can go into the new file at once.
+        let names = module_names(change("a.xls", source, "b.xltm", FIRST_MACRO)?.bytes)?
+        assert names[names.len() - 1] == "Module1"
+    }
+}
+
+test "macros of old files are changed on the way" {
+    provide { std.sys.Host } {
+        let source = office_fixtures.bytes("macros.xls")?
+        let before = module_names(change("a.xls", source, "b.xlsm", "")?.bytes)?
+        let ops = r#"{"op":"change_macros","changes":[{"action":"add","name":"Extra","code":"Sub B()\nEnd Sub"}]}"#
+        let after = module_names(change("a.xls", source, "b.xlsm", ops)?.bytes)?
+        assert before.len() > 1 && after.len() == before.len() + 1 && after.contains("Extra")
+    }
+}
+
+/// A new workbook with two sheets.
+fn two_sheets() -> Vec<u8> fails { Error } {
+    let bytes = sheet_files.blank_xlsx(["Data", "More"]) catch { sheet_files.Error { message } => fail error(message) }
+    change("a.xlsx", bytes, "a.xlsx", r#"{"op":"set","range":"Data!A1","value":3}"#)?.bytes
+}
+
+test "the first macro makes a workbook with macros" {
+    let source = two_sheets()?
+    let ops = r#"{"op":"change_macros","changes":[{"action":"add","name":"Module1","code":"Sub A()\nEnd Sub"}]}"#
+    assert no_change("a.xlsx", source, "a.xlsx", ops).contains(".xlsm")
+    assert no_change("a.xlsx", source, "b.xltm", ops).contains("cannot be saved as")
+    // Without a change to macros there is no reason for the other type.
+    assert no_change("a.xlsx", source, "a.xlsm", r#"{"op":"set","range":"Data!A1","value":1}"#).contains("cannot be saved as")
+    let saved = change("a.xlsx", source, "a.xlsm", ops)?
+    assert excel_problems(saved.bytes).is_empty()
+    assert module_names(saved.bytes)? == ["ThisWorkbook", "Sheet1", "Sheet2", "Module1"]
+    let package = open_package(saved.bytes.clone())?
+    assert std.text.from_utf8(package.read("[Content_Types].xml")?)?.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+    let book = read(saved.bytes.clone(), "a.xlsm", NOON, going())?
+    assert book.code_name == .Some("ThisWorkbook") && book.sheets[1].code_name == .Some("Sheet2")
+    // The next one goes into the same project.
+    let again = change("a.xlsm", saved.bytes, "a.xlsm", r#"{"op":"change_macros","changes":[{"action":"add","name":"Module2"}]}"#)?
+    assert module_names(again.bytes)?.len() == 5
+}
+
+test "sheets keep the code names that VBA takes" {
+    let package = open_package(two_sheets()?)?
+    for (sheet, name) in [("sheet1", "Sheet2"), ("sheet2", "not a name")] {
+        let part = "xl/worksheets/$sheet.xml"
+        let xml = std.text.from_utf8(package.read(part)?)?
+        let start = xml.find("<worksheet")?
+        let at = xml.find_from(">", start)? + 1
+        package.set(part, std.bytes.of_str("${xml[0..at]}<sheetPr codeName=\"$name\"/>${xml[at..xml.len()]}"))
+    }
+    let ops = r#"{"op":"change_macros","changes":[{"action":"add","name":"Module1"}]}"#
+    assert module_names(change("a.xlsx", package.save()?, "a.xlsm", ops)?.bytes)? == ["ThisWorkbook", "Sheet2", "Sheet2_1", "Module1"]
+}
+
+/// An OpenDocument file with these rows on the sheet A.
+fn small_ods(rows: str) -> Vec<u8> fails { office_files.Error } {
+    let text = "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:body><office:spreadsheet><table:table table:name=\"A\">$rows</table:table></office:spreadsheet></office:body></office:document-content>"
+    zip_of([("mimetype", "application/vnd.oasis.opendocument.spreadsheet"), ("content.xml", text)])?
+}
+
+fn ods_number(value: f64) -> str { "<table:table-cell office:value-type=\"float\" office:value=\"$value\"/>" }
+
+test "matrix formulas stay array formulas" {
+    let cells = "${ods_number(3.0)}${ods_number(3.0)}<table:table-cell table:formula=\"of:=SUM([.A1:.B1]*[.A1:.B1])\" table:number-matrix-columns-spanned=\"1\" table:number-matrix-rows-spanned=\"1\" office:value-type=\"float\" office:value=\"18\"/><table:table-cell table:formula=\"of:=[.A1:.B1]*2\" table:number-matrix-columns-spanned=\"2\" table:number-matrix-rows-spanned=\"1\" office:value-type=\"float\" office:value=\"6\"/>${ods_number(6.0)}"
+    let source = small_ods("<table:table-row>$cells</table:table-row>")?
+    let saved = change("a.ods", source, "b.xlsx", r#"{"op":"set","range":"A!A1","value":1}"#)?
+    let xml = std.text.from_utf8(open_package(saved.bytes.clone())?.read("xl/worksheets/sheet1.xml")?)?
+    assert xml.contains("t=\"array\" ref=\"C1\"") && xml.contains("t=\"array\" ref=\"D1:E1\"")
+    let rows = read(saved.bytes, "b.xlsx", NOON, going())?.sheets[0].rows
+    let values: Vec<sheet_model.Value> = []
+    for col in 2u32..5 { values.push(rows.value_at(0, col)) }
+    assert values == [.Number(10.0), .Number(2.0), .Number(6.0)]
+}
+
+// Rows for pivot tables from other files
+
+/// A workbook with a pivot table whose data is in another workbook.
+fn outside_pivot() -> Vec<u8> fails { Error, office_files.Error, std.NotFound, std.Malformed } {
+    let blank = sheet_files.blank_xlsx(["Data", "Pivot"]) catch { sheet_files.Error { message } => fail error(message) }
+    let ops = r#"{"op":"set","range":"Data!A1","values":[["Region","Sales"],["North",1],["South",2]]},{"op":"create_pivot","source":"Data!A1:B3","at":"Pivot!A1","rows":["Region"],"values":["Sales"]}"#
+    let package = open_package(change("a.xlsx", blank, "a.xlsx", ops)?.bytes.clone())?
+    let part = "xl/pivotCache/pivotCacheDefinition1.xml"
+    let xml = std.text.from_utf8(package.read(part)?)?
+    let from = xml.find("<cacheSource")?
+    let end = "</cacheSource>"
+    let to = xml.find(end)? + end.len()
+    let source = r#"<cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="A" r:id="rId9"/></cacheSource>"#
+    package.set(part, std.bytes.of_str("${xml[0..from]}$source${xml[to..xml.len()]}"))
+    let links = "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels"
+    let link = r#"<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:\Reports\old.ods" TargetMode="External"/></Relationships>"#
+    package.set(links, std.bytes.of_str(std.text.from_utf8(package.read(links)?)?.replace("</Relationships>", link)))
+    package.save()?
+}
+
+fn refresh_op(file: str, bytes: [u8], more: str) -> str {
+    "{\"op\":\"refresh_pivot\",\"from_file\":\"$file\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"$more}"
+}
+
+fn ods_text(text: str) -> str { "<table:table-cell office:value-type=\"string\"><text:p>$text</text:p></table:table-cell>" }
+
+test "a pivot table takes new rows from files of older formats" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let source = outside_pivot()?
+        let rows = "<table:table-row>${ods_text("Region")}${ods_text("Sales")}</table:table-row>"
+        for (name, sales) in [("North", 40.0f64), ("South", 5.0)] { rows.push("<table:table-row>${ods_text(name)}${ods_number(sales)}</table:table-row>") }
+        let ods = small_ods(rows)?
+        let saved = change("a.xlsx", source, "a.xlsx", refresh_op("new.ods", ods, ""))?
+        assert excel_problems(saved.bytes).is_empty()
+        let text = std.text.from_utf8(change("a.xlsx", saved.bytes, "b.csv", "")?.bytes)?
+        assert text.contains("North,1")
+        let pivot = read(saved.bytes, "a.xlsx", NOON, going())?.sheets[1].rows
+        assert pivot.value_at(3, 1) == .Number(45.0)
+
+        // The same while the file stays open.
+        let fonts = bundled()
+        let f = open_file(source.clone(), "a.xlsx", NOON, going(), mut fonts)?
+        let _ = f.edit(ops_of(refresh_op("new.ods", ods, ""))?, NOON, going(), mut fonts)?
+        assert f.book().sheets[1].rows.value_at(1, 1) == .Number(40.0)
+
+        // The app asks where the rows are when the sheet isn't there, and a file with other columns is refused.
+        let xls = office_fixtures.bytes("workbook.xls")?
+        let which = no_change("a.xlsx", source, "a.xlsx", refresh_op("old.xls", xls, ""))
+        assert sheet_edit.needs_place(which)
+        let other = no_change("a.xlsx", source, "a.xlsx", refresh_op("old.xls", xls, ",\"source\":\"Sales!A1:D5\""))
+        assert other.contains("no column \"Sales\"") && other.ends_with("Nothing was changed.")
+        let word = no_change("a.xlsx", source, "a.xlsx", refresh_op("a.xls", office_fixtures.bytes("macros.doc")?, ""))
+        assert word == "Operation 1 (refresh_pivot): a.xls cannot be used. The file is a Word document, not a spreadsheet. Nothing was changed."
+        let two = "${refresh_op("old.xls", xls, "")},${refresh_op("old.xls", ods, "")}"
+        assert no_change("a.xlsx", source, "a.xlsx", two).contains("Two different files")
+    }
+}
+
+// Files that stay open
+
+/// Each value with its look, whatever number the look has in the list.
+fn shown_cells(book: sheet_model.Workbook) -> str {
+    let out = ""
+    let rows: view sheet_model.Rows = book.sheets[0].rows
+    for place in rows.iter() {
+        for c in rows.row(place).cells {
+            out.push("${place.number} ${say_cell(rows, sheet_model.Cell { style: 0, ..c })} ${book.style(c.style).number_format}\n")
+        }
+    }
+    out
+}
+
+const ROUNDS: [str; 4] = [
+    r#"{"op":"set","range":"B2","value":"12.30"}"#, r#"{"op":"set","range":"D1:D3","value":"=C1*2"}"#
+    r#"{"op":"insert_rows","at":2},{"op":"set","range":"A2","value":"2026-01-31"}"#
+    r#"{"op":"sort","range":"A1:D4","by":[{"column":"C"}],"header":true}"#
+]
+
+test "changes one after another are the same as each on its own" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let csv = std.bytes.of_str("id,name,n\n1,\"a, b\",2.50\n007,c,4\n")
+        let xlsx = change("a.csv", csv, "a.xlsx", "")?.bytes
+        for (name, bytes) in [("a.csv", csv), ("a.xlsx", xlsx)] {
+            let f = open_file(bytes.clone(), name, NOON, going(), mut fonts)?
+            let start = f.version()
+            assert f.is_at(start) && f.save()? == bytes
+            let once = bytes.clone()
+            let states: Vec<(FileVersion, str)> = [(start, shown_cells(f.book()))]
+            for ops in ROUNDS {
+                let _ = f.edit(ops_of(ops)?, NOON, going(), mut fonts)?
+                once = change(name, once, name, ops)?.bytes
+                let now = shown_cells(f.book())
+                assert now == shown_cells(read(f.save()?, name, NOON, going())?)
+                assert now == shown_cells(read(once.clone(), name, NOON, going())?)
+                let version = f.version()
+                assert !f.is_at(start) && f.is_at(version)
+                states.push((version, now))
+            }
+            // Back to the start and forward again.
+            for i in [3u64, 0, 4, 2, 0] {
+                let (version, wanted) = states[i].clone()
+                assert f.restore(version, mut fonts) && f.is_at(version) && shown_cells(f.book()) == wanted
+            }
+            if name == "a.csv" { assert f.save()? == bytes }
+        }
+    }
+}
+
+test "a refused change leaves the file as it was" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let f = open_file(std.bytes.of_str("a,b\n"), "a.csv", NOON, going(), mut fonts)?
+        let refused = words(try f.edit(ops_of(r#"{"op":"format","range":"A1","bold":true}"#)?, NOON, going(), mut fonts))
+        assert refused.contains("holds only values") && f.save()? == std.bytes.of_str("a,b\n")
+        assert !f.needs_new_name()
+        let failed = words(try f.edit(ops_of(r#"{"op":"set","range":"A1","value":5},{"op":"copy","from":"A1","to":"XFE1"}"#)?, NOON, going(), mut fonts))
+        assert failed.contains("Operation 2 (copy)") && f.save()? == std.bytes.of_str("a,b\n")
+    }
+}
+
+test "an open file of an older format becomes a new one" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        for name in ["workbook.xls", "workbook.ods", "macros.xlsb"] {
+            let bytes = office_fixtures.bytes(name)?
+            let f = open_file(bytes, name, NOON, going(), mut fonts)?
+            let (notes, kind) = (f.notes(), f.kind())
+            let old = shown_cells(f.book())
+            assert f.needs_new_name() && kind != .Xlsx
+            let start = f.version()
+            let sheet = f.book().sheets[0].name.clone()
+            let _ = f.edit(ops_of("{\"op\":\"set\",\"sheet\":\"$sheet\",\"range\":\"H40\",\"value\":1}")?, NOON, going(), mut fonts)?
+            // What the file was stays known, and what was left out of it is said once.
+            assert f.notes() == notes && f.kind() == kind && f.needs_new_name()
+            assert shown_cells(f.book()).contains(old[0..old.find("\n")?])
+            let made = f.save()?
+            assert made[0..2].to_vec() == std.bytes.of_str("PK") && excel_problems(made).is_empty()
+            assert f.history_bytes() > 0 && f.restore(start, mut fonts) && shown_cells(f.book()) == old
+            f.forget_before(start)
+            assert f.is_at(start)
+        }
+    }
+}
+
+test "a file without changes that are asked for" {
+    let source = two_sheets()?
+    assert no_change("a.xlsx", source, "a.xlsx", "") == "There are no operations. Give at least one."
+    assert no_change("a.xlsx", "", "a.xlsx", "") != ""
+}
+
+/// A text file with this many rows of three numbers.
+fn many_rows(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..count { out.push_str("$i,${i * 7 % 1000},${i % 13}\n") }
+    std.bytes.Bytes.into_vec(out)
+}
+
+test "threads give the same files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let large = change("a.csv", many_rows(30_000), "a.xlsx", "")?.bytes
+        let ops = ops_of(r#"{"op":"set","range":"D1:D30000","value":"=B1+C1"},{"op":"set","range":"A5","value":"new"}"#)?
+        let old = office_fixtures.bytes("workbook.xls")?
+        let other = ops_of(r#"{"op":"set","range":"Sales!C2","value":0}"#)?
+        let cases = [("a.xlsx", large.clone(), "a.xlsx", ops.clone()), ("a.csv", many_rows(3_000), "a.csv", ops), ("a.xls", old, "a.xlsx", other)]
+        for (name, bytes, output, own) in cases {
+            let plain = edit_file(bytes.clone(), name, output, own, .None, NOON, going(), mut fonts)?
+            let shared = edit_file_together(bytes.clone(), name, output, own, .None, NOON, going(), mut fonts)?
+            assert plain.bytes == shared.bytes && report_words(plain.report) == report_words(shared.report)
+
+            let f = open_file(bytes.clone(), name, NOON, going(), mut fonts)?
+            let ready = open_file_together(bytes.clone(), name, NOON, going(), mut fonts)?
+            assert ready.save_together(going())? == f.save()? && ready.notes() == f.notes()
+            let start = ready.version()
+            let _ = f.edit(own, NOON, going(), mut fonts)?
+            let _ = ready.edit(own, NOON, going(), mut fonts)?
+            assert ready.save_together(going())? == f.save()? && shown_cells(ready.book()) == shown_cells(f.book())
+            assert ready.save()? == f.save_together(going())?
+            assert ready.restore(start, mut fonts) && ready.is_at(start)
+        }
+        let stopped = going()
+        stopped.stop()
+        assert words(try open_file_together(large, "a.xlsx", NOON, stopped, mut fonts)) == office_files.STOPPED
+    }
+}

@@ -59,6 +59,8 @@ const LOOKS_TO_TRY: [str; 16] = [
 /// One operation as a text. Many of them are refused, which has to change nothing.
 fn Editor.random_op(e: Editor, mut r: Random) -> str {
     if e.has_pivots() && r.one_in(2) { return e.random_pivot_op(mut r) }
+    if r.one_in(5) { return e.random_drawing(mut r) }
+    if r.one_in(20) { return random_macros(mut r) }
     let range = e.random_range(mut r, .With)
     match r.below(35) {
         0 | 1 | 2 => {
@@ -399,6 +401,8 @@ fn session(mut e: Editor, seed: u64, calls: u64, calculates: bool) -> str fails 
         if calculates {
             let old = e.uncalculated()
             if old != "" { return "seed $seed call $call: $old$log" }
+            let chart = e.odd_chart()?
+            if chart != "" { return "seed $seed call $call: $chart keeps old values$log" }
         }
     }
     ""

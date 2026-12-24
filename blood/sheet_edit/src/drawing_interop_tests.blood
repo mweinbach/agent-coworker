@@ -1,0 +1,14 @@
+/// Rust changed drawings among other things, see `crates/cowork-office/src/blood_interop/sheet_edit_drawings.rs`.
+namespace sheet_edit
+
+const DRAWING_RESULTS: str = "interop/sheet_edit_drawings"
+
+test "drawings of a budget change as in Rust" { provide { std.sys.Host } { assert is_same(different_cases_in(DRAWING_RESULTS, "budget")?) } }
+
+test "drawings of a workbook with a bit of everything change as in Rust" {
+    provide { std.sys.Host } { assert is_same(different_cases_in(DRAWING_RESULTS, "full")?) }
+}
+
+test "random lists change drawings as in Rust" {
+    provide { std.sys.Host } { assert is_same(different_lists_in(DRAWING_RESULTS, ["empty", "budget", "full", "costs", "features"])?) }
+}

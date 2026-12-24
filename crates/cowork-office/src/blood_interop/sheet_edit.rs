@@ -500,10 +500,6 @@ const BOOKS: [(&str, Maker); 5] = [
 
 /// The workbook of that name. Those made here are fixtures too, since they have a time in them.
 fn book(name: &str) -> Vec<u8> {
-    if let Some(own) = TEXTS.iter().find(|t| t.0 == name) {
-        return pack(own.1);
-    }
-    let path = folder().join(AREA).join(format!("books/{name}.xlsx"));
     if std::env::var_os("COWORK_WRITE_INTEROP_FIXTURE").is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -514,12 +510,25 @@ fn book(name: &str) -> Vec<u8> {
             }
         });
     }
+    kept_book(name)
+}
+
+/// The workbook of that name as it is now, also for other areas.
+pub(super) fn kept_book(name: &str) -> Vec<u8> {
+    if let Some(own) = TEXTS.iter().find(|t| t.0 == name) {
+        return pack(own.1);
+    }
+    let path = folder().join(AREA).join(format!("books/{name}.xlsx"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 /// The lists of operations in a fixture. Each case has the name of a workbook and its calls.
 fn cases(name: &str) -> Vec<(String, Vec<Json>)> {
-    let text = std::fs::read_to_string(folder().join(AREA).join(name)).unwrap();
+    cases_in(AREA, name)
+}
+
+pub(super) fn cases_in(area: &str, name: &str) -> Vec<(String, Vec<Json>)> {
+    let text = std::fs::read_to_string(folder().join(area).join(name)).unwrap();
     let all: Vec<Json> = serde_json::from_str(&text).unwrap();
     all.into_iter()
         .map(|case| {
@@ -530,8 +539,7 @@ fn cases(name: &str) -> Vec<(String, Vec<Json>)> {
 }
 
 /// The result of each call of a case, one after the other on the same workbook.
-fn results(name: &str, calls: &[Json]) -> Vec<Json> {
-    let mut bytes = book(name);
+pub(super) fn results(mut bytes: Vec<u8>, calls: &[Json]) -> Vec<Json> {
     let known = Known::of(&parts_of(&bytes));
     let mut parts = tidy_file(&bytes, &known);
     let mut out = Vec::new();
@@ -559,9 +567,14 @@ fn results(name: &str, calls: &[Json]) -> Vec<Json> {
     out
 }
 
-/// The hash of what each call of a random list gave: its error, or its report and the whole file.
+/// The hash of what each call of a random list gave.
 fn hashed_results(name: &str, calls: &[Json]) -> Vec<String> {
-    let mut bytes = book(name);
+    let texts = result_texts(book(name), calls);
+    texts.iter().map(|t| hash(t.as_bytes())).collect()
+}
+
+/// What each call of a random list gave: its error, or its report and the whole file.
+pub(super) fn result_texts(mut bytes: Vec<u8>, calls: &[Json]) -> Vec<String> {
     let known = Known::of(&parts_of(&bytes));
     let mut out = Vec::new();
     for ops in calls {
@@ -576,7 +589,7 @@ fn hashed_results(name: &str, calls: &[Json]) -> Vec<String> {
                 text
             }
         };
-        out.push(hash(text.as_bytes()));
+        out.push(text);
     }
     out
 }
@@ -605,7 +618,7 @@ pub(super) fn lines(all: &[Json]) -> String {
 fn check(name: &str) {
     let mut all = Vec::new();
     for (_, calls) in cases("cases.json").iter().filter(|c| c.0 == name) {
-        all.push(json!(results(name, calls)));
+        all.push(json!(results(book(name), calls)));
     }
     expect(AREA, &format!("made_{name}.json"), lines(&all));
 }

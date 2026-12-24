@@ -21,5 +21,16 @@ fn check_whole_workbooks() needs { std.tasks.Tasks, drawing_fonts.FontFiles } fa
     let _ = own.to_pdf(mut fonts, clock, progress) { _ => .Ok([0]) }?
     let _ = workbooks.answer(own.book, workbooks.Question {})?
     let _ = own.has_macros() || own.needs_new_name()
+    let ops = sheet_edit.parse_ops(.Null) catch { sheet_edit.Error { .. } => return }
+    let _ = workbooks.edit_file(bytes.clone(), "a.csv", "a.xlsx", ops, .None, clock, progress, mut fonts)?.report.steps.len()
+    let file = workbooks.open_file(bytes.clone(), "a.csv", clock, progress, mut fonts)?
+    let _ = workbooks.edit_file_together(bytes.clone(), "a.csv", "a.xlsx", ops, .None, clock, progress, mut fonts)?
+    let ready = workbooks.open_file_together(bytes.clone(), "a.csv", clock, progress, mut fonts)?
+    let _ = ready.save_together(progress)?
+    let start = file.version()
+    let _ = file.edit(ops, clock, progress, mut fonts)?
+    let _ = file.is_at(start) || file.restore(start, mut fonts) || file.needs_new_name()
+    file.forget_before(start)
+    let _ = file.book().sheets.len() + file.save()?.len() + file.notes().len() + file.history_bytes()
     for output in ["a.xlsx", "a.tsv"] { let _ = workbooks.save_as(bytes.clone(), "a.csv", output, .None, clock, progress, mut fonts)? }
 }

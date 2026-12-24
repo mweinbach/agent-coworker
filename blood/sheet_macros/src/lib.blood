@@ -130,8 +130,13 @@
 ///   deep add no rows.
 /// - A filter is applied again after a sort, after rows of a table come and go, and after RemoveDuplicates, unless the sheet is
 ///   protected. In Rust the same rows of the sheet stay hidden, whatever is in them then.
-/// - A table without a row of names knows its columns, and sorts its first row too. Its columns can't be renamed. In Rust this writes
-///   over the data in its first row.
+/// - `Range.Insert` and `Range.Delete` with cells, and rows and columns of tables, are one operation that everything follows which names the
+///   cells: formulas on all sheets, names, charts, rules, notes, links, and the ranges that a macro holds. In Rust the cells are written
+///   again elsewhere, so that `=SUM(C3:C6)` keeps its size.
+/// - Deleted rows of a table pull up the cells below it. Ranges and charts over a whole column of a table grow and shrink with it.
+/// - A sort leaves hidden rows where they are, also those that a filter hides, and the borders of cells. In Rust it sorts them too.
+/// - A table without a row of names knows its columns, and sorts its first row too. Its columns can be renamed. In Rust this writes over
+///   the data in its first row.
 /// - Consolidate shows an error of its sources. In Rust the cell stays empty.
 /// - A growing series with a step below 1 falls to its end. In Rust it writes nothing.
 /// - What a protected sheet refuses is refused before a part of the list is written.

@@ -30,7 +30,7 @@ fn remove_duplicates(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, r
     }
     let rest = sheet_model.Area.new(top + count, area.left, area.bottom, area.right)
     // A table gets shorter. Below other lists, the cells stay empty.
-    if delete_rows_of_table(mut m, ask, id, rest)? { return .Empty }
+    if shorten_table(mut m, ask, id, rest)? { return .Empty }
     for row in rest.top..=rest.bottom { for col in rest.left..=rest.right { m.app.book.write(ask, id, row, col, .Empty)? } }
     filter_again(mut m, ask, id, area)?
     .Empty

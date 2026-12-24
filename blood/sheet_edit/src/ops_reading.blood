@@ -732,6 +732,14 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             let change = ColumnChange { sheet: f.text(v, "sheet"), at: f.need_column(v), count: f.count(v, "count") }
             if name == "insert_columns" { .InsertColumns(change) } else { .DeleteColumns(change) }
         }
+        "insert_cells" | "delete_cells" => {
+            f.know(v, ["range", "sheet", "shift"], op)
+            let ways: [str; 2] = if name == "insert_cells" { ["down", "right"] } else { ["up", "left"] }
+            let shift = f.text(v, "shift") ?? ways[0].clone()
+            if !is_one_of(shift, ways) { f.note("shift", "\"$shift\" is not one of ${ways[0]}, ${ways[1]}.") }
+            let change = CellShift { cells: f.cells(v), is_across: shift == ways[1] }
+            if name == "insert_cells" { .InsertCells(change) } else { .DeleteCells(change) }
+        }
         "add_sheet" => {
             f.know(v, ["name", "position"], op)
             .AddSheet(NewSheet { name: f.need_text(v, "name"), position: f.position(v, "position") })
@@ -863,6 +871,14 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
             f.know(v, ["name", "range"], op)
             .ResizeTable(TableSize { name: f.need_text(v, "name"), range: f.need_text(v, "range") })
         }
+        "add_table_rows" => {
+            f.know(v, ["name", "at", "count", "push"], op)
+            .AddTableRows(TableRows { name: f.need_text(v, "name"), at: f.count(v, "at"), count: f.count(v, "count"), push: f.is_on(v, "push") })
+        }
+        "delete_table_rows" => {
+            f.know(v, ["name", "at", "count"], op)
+            .DeleteTableRows(TableRows { name: f.need_text(v, "name"), at: .Some(f.need_whole(v, "at", U32).to_u32()), count: f.count(v, "count") })
+        }
         "change_table" => {
             f.know(
                 v
@@ -889,6 +905,10 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
         "delete_table_column" => {
             f.know(v, ["name", "column"], op)
             .DeleteTableColumn(TableColumnName { name: f.need_text(v, "name"), column: f.need_text(v, "column") })
+        }
+        "rename_table_column" => {
+            f.know(v, ["name", "column", "new_name"], op)
+            .RenameTableColumn(ColumnNaming { name: f.need_text(v, "name"), column: f.need_text(v, "column"), new_name: f.need_text(v, "new_name") })
         }
         "delete_table" => {
             f.know(v, ["name"], op)

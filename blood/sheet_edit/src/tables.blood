@@ -6,6 +6,13 @@ const TABLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadshe
 const TABLE_START: str = "<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" totalsRowShown=\"0\"><autoFilter/><tableColumns/><tableStyleInfo showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"1\" showColumnStripes=\"0\"/></table>"
 const USUAL_TABLE_STYLE: str = "TableStyleMedium2"
 
+/// The rows of a table between the names of its columns and its totals.
+fn TableFile.data(t: TableFile) -> Option<sheet_model.Area> {
+    let (top, end) = (t.area.top.to_u64() + t.header_rows.to_u64(), t.area.bottom.to_u64() + 1)
+    if top + t.totals_rows.to_u64() >= end { return .None }
+    .Some(sheet_model.Area.new(top.to_u32(), t.area.left, (end - 1).to_u32() - t.totals_rows, t.area.right))
+}
+
 /// What a cell with totals can show: its name in operations, its name in the file, and the number that SUBTOTAL has for it.
 struct TotalKind { name: str, stored: str, code: u32 }
 
@@ -148,7 +155,15 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
         fail error("The header row of table \"${op.name}\" has to stay in row ${old.top + 1}.")
     }
     if area.rows() < 1 + table.header_rows + table.totals_rows { fail error("A table needs at least one row of data.") }
-    if table.totals_rows > 0 && area.bottom != old.bottom { e.move_totals(sheet, table, area)? }
+    let grows = area.bottom > old.bottom
+    if table.totals_rows > 0 && area.bottom < old.bottom { e.lift_totals(sheet, table, area)? }
+    if table.totals_rows > 0 && grows {
+        // Columns that the table loses stay where they are.
+        let kept = table.clone()
+        kept.area.left = std.num.max(old.left, area.left)
+        kept.area.right = std.num.min(old.right, area.right)
+        e.make_rows(sheet, kept, old.bottom, area.bottom - old.bottom, false)?
+    }
     for other in e.tables(sheet)? { if other.part != table.part && other.area.touches(area) { fail error("The range overlaps another table.") } }
     if e.has_merges(sheet, area)? { fail error("The range has merged cells, which a table cannot have.") }
     e.check_no_pivot(sheet, area)?
@@ -167,27 +182,30 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
         }
         e.sync_tables()?
     }
+    if grows {
+        if table.data() is .Some(data) {
+            e.grow_users(sheet, Grown {
+                left: old.left, right: old.right, top: old.top, header_rows: table.header_rows, from: data.top, to: data.bottom
+                bottom: area.bottom - table.totals_rows
+            })?
+        }
+    }
     e.touch_table_users(table.name)
     "Table \"${table.name}\" now covers ${e.name_of(sheet, area)}."
 }
 
-/// Takes the row of totals along to the last row of the table's new area. Cells below the table make room when there are any.
-fn Editor.move_totals(mut e: Editor, sheet: u64, table: TableFile, area: sheet_model.Area) fails { Error } {
+/// Takes the row of totals along to the last row of the table's new area, which is a shorter one.
+fn Editor.lift_totals(mut e: Editor, sheet: u64, table: TableFile, area: sheet_model.Area) fails { Error } {
     let old = table.area
     let (left, right) = (std.num.max(old.left, area.left), std.num.min(old.right, area.right))
     let totals = sheet_model.Area.new(old.bottom, left, old.bottom, right)
-    let rows = area.bottom.to_i64() - old.bottom.to_i64()
-    if rows < 0 {
-        // The rows that are left out go below the table, where the totals can't cover them.
-        let gone = sheet_model.Area.new(area.bottom, left, old.bottom - 1, right)
-        for at in e.cells_in(sheet, gone) {
-            if e.content_of(sheet, at.0, at.1, .Formula)? is .Empty { continue }
-            fail error("The rows that the table loses have to be empty, as its totals move up. Clear ${e.name_of(sheet, gone)} first.")
-        }
-    } else if !e.cells_in(sheet, sheet_model.Area.new(old.bottom + 1, left, area.bottom, right)).is_empty() {
-        if e.used_area(sheet) is .Some(used) { totals.bottom = std.num.max(totals.bottom, used.bottom) }
+    // The rows that are left out go below the table, where the totals can't cover them.
+    let gone = sheet_model.Area.new(area.bottom, left, old.bottom - 1, right)
+    for at in e.cells_in(sheet, gone) {
+        if e.content_of(sheet, at.0, at.1, .Formula)? is .Empty { continue }
+        fail error("The rows that the table loses have to be empty, as its totals move up. Clear ${e.name_of(sheet, gone)} first.")
     }
-    e.push_cells(sheet, totals, Step { rows }, .Some(table.part.clone()))?
+    e.push_cells(sheet, totals, area.bottom.to_i64() - old.bottom.to_i64(), .Some(table.part.clone()))?
 }
 
 /// Fits the columns and the filter of a table to its new area. `place` says where a column of the sheet goes. Gives the
@@ -317,10 +335,10 @@ fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool) 
     }
     if area.bottom + 1 >= sheet_model.MAX_ROWS { fail error("The sheet has no room for another row.") }
     let row = sheet_model.Area.new(area.bottom + 1, area.left, area.bottom + 1, area.right)
-    if !e.cells_in(sheet, row).is_empty() {
-        let last = row.bottom
-        if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.bottom) }
-        e.push_cells(sheet, sheet_model.Area.new(row.top, row.left, last, row.right), Step { rows: 1 }, .None)?
+    if !e.cells_in(sheet, row).is_empty() || !e.has_room(sheet, row)? {
+        e.slide(sheet, Slide.of(row, .Down), .None)?
+        // Totals don't look like the last row of data.
+        for at in e.cells_in(sheet, row) { e.drop_cell(sheet, at.0, at.1)? }
     }
     let at = e.change_table_part(sheet, table.part)?
     let root = e.file.package.trees[at].root()
@@ -415,20 +433,12 @@ fn Editor.strip_cells(mut e: Editor, sheet: u64, area: sheet_model.Area) fails {
     e.touch(sheet, area)
 }
 
-/// How far cells go.
-@derive(Copy)
-struct Step { rows: i64 = 0, cols: i64 = 0 }
-
-/// Moves cells by some rows and columns to make room, or to fill a gap. `own` is the part of the table that they belong to,
-/// which the caller takes care of.
-fn Editor.push_cells(mut e: Editor, sheet: u64, from: sheet_model.Area, by: Step, own: Option<str>) fails { Error } {
+/// Moves cells by some rows over others. `own` is the part of the table that they belong to, which the caller takes care of.
+fn Editor.push_cells(mut e: Editor, sheet: u64, from: sheet_model.Area, rows: i64, own: Option<str>) fails { Error } {
     e.check_size(from)?
-    let (top, left) = (from.top.to_i64() + by.rows, from.left.to_i64() + by.cols)
-    let (bottom, right) = (from.bottom.to_i64() + by.rows, from.right.to_i64() + by.cols)
-    if top < 0 || left < 0 || bottom >= sheet_model.MAX_ROWS.to_i64() || right >= sheet_model.MAX_COLS.to_i64() {
-        fail error("The cells would run past the edge of the sheet.")
-    }
-    let to = sheet_model.Area.new(top.to_u32(), left.to_u32(), bottom.to_u32(), right.to_u32())
+    let (top, bottom) = (from.top.to_i64() + rows, from.bottom.to_i64() + rows)
+    if top < 0 || bottom >= sheet_model.MAX_ROWS.to_i64() { fail error("The cells would run past the edge of the sheet.") }
+    let to = sheet_model.Area.new(top.to_u32(), from.left, bottom.to_u32(), from.right)
     for area in e.merges(sheet)? { if splits_block(from, area) { fail error("The merged cells $area are in the way. Unmerge them first.") } }
     for table in e.tables(sheet)? {
         if own == .Some(table.part.clone()) || !splits_block(from, table.area) { continue }
@@ -457,12 +467,7 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     let col = old.left + place - 1
     let new = old
     new.right = old.right + 1
-    let last = old.right
-    if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.right) }
-    if col <= last {
-        let block = sheet_model.Area.new(old.top, col, old.bottom, last)
-        if col <= old.right || !e.cells_in(sheet, block).is_empty() { e.push_cells(sheet, block, Step { cols: 1 }, .Some(table.part.clone()))? }
-    }
+    if e.room_for_column(sheet, old, col)? is .Some(slide) { e.slide(sheet, slide, .Some(table.part.clone()))? }
     let at = e.change_table_part(sheet, table.part)?
     let root = e.file.package.trees[at].root()
     e.file.package.trees[at].set_attr(root, "ref", "$new")
@@ -486,6 +491,22 @@ fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Err
     "Added column \"$text\" to table \"${table.name}\", which now covers ${e.name_of(sheet, new)}."
 }
 
+/// The cells that make room for a new column of a table, or none when nothing has to move.
+fn Editor.room_for_column(mut e: Editor, sheet: u64, area: sheet_model.Area, col: u32) -> Option<Slide> fails { Error } {
+    let block = sheet_model.Area.new(area.top, col, area.bottom, col)
+    let rest = block
+    rest.right = sheet_model.MAX_COLS - 1
+    if col <= area.right || !e.cells_in(sheet, rest).is_empty() || !e.has_room(sheet, block)? { .Some(Slide.of(block, .Right)) } else { .None }
+}
+
+/// The cells that [[Editor.add_table_column]] would move, for callers that know other things that follow them.
+pub fn Editor.slide_of_column(mut e: Editor, op: NewTableColumn) -> Option<Slide> fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let place = std.num.clamp(op.at ?? table.area.cols() + 1, 1, table.area.cols() + 1)
+    if table.area.right + 1 >= sheet_model.MAX_COLS { return .None }
+    e.room_for_column(sheet, table.area, table.area.left + place - 1)?
+}
+
 /// Deletes a column of a table with its cells. The cells to its right close the gap.
 fn Editor.delete_table_column(mut e: Editor, op: TableColumnName) -> str fails { Error } {
     let (sheet, table) = e.find_table(op.name)?
@@ -495,20 +516,11 @@ fn Editor.delete_table_column(mut e: Editor, op: TableColumnName) -> str fails {
     if place >= old.cols().to_u64() { fail error("Table \"${op.name}\" has no column \"${op.column}\".") }
     let col = old.left + place.to_u32()
     let gone = table.columns[place].clone()
-    let lost = sheet_formulas.LostColumn { sheet: e.file.sheets[sheet].name.clone(), first_row: old.top, last_row: old.bottom, col }
-    e.rewrite_formulas(.NewValues) { own, text =>
-        let (first, second) = ("", "")
-        let is_lost = sheet_formulas.lose_column_into(mut first, text, table.name, gone)
-        let is_narrow = sheet_formulas.narrow_into(mut second, if is_lost { first } else { text }, own == .Some(sheet), lost)
-        if is_narrow { .Some(second) } else if is_lost { .Some(first) } else { .None }
+    e.rewrite_formulas(.NewValues) { _, text =>
+        let out = ""
+        if sheet_formulas.lose_column_into(mut out, text, table.name, gone) { .Some(out) } else { .None }
     }?
-    let last = old.right
-    if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.right) }
-    if col < last {
-        e.push_cells(sheet, sheet_model.Area.new(old.top, col + 1, old.bottom, last), Step { cols: -1 }, .Some(table.part.clone()))?
-    } else {
-        e.strip_cells(sheet, sheet_model.Area.new(old.top, col, old.bottom, col))?
-    }
+    e.slide(sheet, Slide.of(sheet_model.Area.new(old.top, col, old.bottom, col), .Left), .Some(table.part.clone()))?
     let new = old
     new.right = old.right - 1
     let at = e.change_table_part(sheet, table.part)?
@@ -556,6 +568,44 @@ fn Editor.delete_table(mut e: Editor, name: str) -> str fails { Error } {
     e.old.slicers = true
     e.forget()
     "Table \"${table.name}\" is plain cells now, at ${e.name_of(sheet, table.area)}."
+}
+
+/// The most letters that Excel takes for the name of a column.
+const MAX_COLUMN_NAME: u64 = 255
+
+/// Names a column, also in a table that shows no names. Formulas follow.
+fn Editor.rename_table_column(mut e: Editor, op: ColumnNaming) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let _ = e.text(sheet)?
+    let at = place_in(table.columns, op.column) ?? fail error("The table has no column \"${op.column}\".")
+    let old = table.columns[at].clone()
+    let new = op.new_name
+    if sheet_model.trim(new).is_empty() { fail error("A column of a table needs a name.") }
+    let letters: u64 = 0
+    for _ in new.chars() { letters += 1 }
+    if letters > MAX_COLUMN_NAME { fail error("The name of a column has at most $MAX_COLUMN_NAME characters.") }
+    for i in 0..table.columns.len() {
+        if i != at && std.text.lower(table.columns[i]) == std.text.lower(new) {
+            fail error("The columns of table \"${table.name}\" need different names, and \"${table.columns[i]}\" is there already.")
+        }
+    }
+    let done = "Renamed the column \"$old\" of table \"${table.name}\" to \"$new\"."
+    if old == new { return done }
+    if table.header_rows > 0 { e.set_cell(sheet, table.area.top, table.area.left + at.to_u32(), .Value(.Text(new.clone())))? }
+    let part = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[part].root()
+    let list = e.file.package.trees[part].child(root, "tableColumns") ?? fail error("A table has no list of columns.")
+    let columns = e.file.package.trees[part].elements(list)
+    if at >= columns.len() { fail error("A table has no list of columns.") }
+    e.file.package.trees[part].set_attr(columns[at], "name", sheet_parts.escape_text(new))
+    e.states[sheet].tables = .None
+    e.old.slicers = true
+    let renamed = [sheet_formulas.ColumnRename { old, new: new.clone() }]
+    e.rewrite_formulas(.SameValues) { own, text =>
+        let out = ""
+        if sheet_formulas.rename_columns_into(mut out, text, table.name, own == .Some(sheet), renamed) { .Some(out) } else { .None }
+    }?
+    done
 }
 
 /// Whether a part of a table is about the row that the formula is in.

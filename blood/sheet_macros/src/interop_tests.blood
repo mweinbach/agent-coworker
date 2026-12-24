@@ -109,15 +109,38 @@ fn result_text(name: str, outcome: Result<Outcome, vba.Fault>, heard: Heard, boo
 /// that it can be taken back. Their cells are compared.
 const OTHER_OPS: [str; 6] = ["errors", "merge", "tables_of_the_file", "subtotals", "subtotals_replaced", "subtotals_of_many_kinds"]
 
+/// Operations that Rust doesn't have. It moves and copies cells instead, so that formulas and charts elsewhere don't follow.
+const NEW_OPS: [str; 4] = ["insert_cells", "delete_cells", "add_table_rows", "delete_table_rows"]
+
+fn has_new_op(made: std.json.Value) -> bool {
+    let ops = made.get_view("ops") ?? return false
+    for i in 0..ops.len() { if ops.at_view(i) is .Some(op) { if is_in(field_text(op, "op") ?? "", NEW_OPS) { return true } } }
+    false
+}
+
+/// Macros that delete rows of a table with something below or beside it. In Blood what is below goes up as well, and formulas that
+/// named the deleted cells say so, as in Excel. See "cells below a table go up with its rows".
+const OTHER_ROWS: [(str, str); 4] = [("delete_rows", "lines"), ("delete_rows", "cells"), ("delete_all_rows", "cells"), ("tables_of_the_file", "cells")]
+
+fn has_other_rows(name: str, key: str) -> bool {
+    // A sort leaves hidden rows where they are, see "a sort leaves hidden rows where they are".
+    if name == "hidden_rows" && is_in(key, ["lines", "cells"]) { return true }
+    for own in OTHER_ROWS { if own.0 == name && own.1 == key { return true } }
+    false
+}
+
 /// Macros that ask for the name of a shape whose sheet was deleted. Rust still gives it, while Excel fails, as Blood does.
 const LOST_NAMES: [(str, str); 3] = [("gone", "Box"), ("kept 8 (run Lost)", "Rectangle 11"), ("kept 8 (run Lost)", "Chart 10")]
 
 /// Compares what Blood and Rust made, and adds what differs.
 fn compare(name: str, made: std.json.Value, wanted: std.json.Value, mut wrong: str) {
     for key in ["lines", "shown", "fault", "ops", "cells", "sheet", "selection", "notes", "refused", "canceled", "keys", "timer"] {
-        if key == "ops" && is_in(name, OTHER_OPS) { continue }
+        if key == "ops" && (is_in(name, OTHER_OPS) || has_new_op(made)) { continue }
+        if has_other_rows(name, key) { continue }
         let a = if made.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
         let b = if wanted.get_view(key) is .Some(v) { tidy_json(v) } else { "none" }
+        // Blood says which cell has no room.
+        if name == "refusals" { b = b.replace("full row: 1004 The cells would run past the edge of the sheet.", "full row: 1004 XFD1 would be pushed off the sheet.") }
         if key == "lines" { for own in LOST_NAMES { if own.0 == name { b = b.replace("\"${own.1}\",\"fine\"", "\"424 The sheet was deleted.\"") } } }
         if a != b { wrong.push("$name $key: ${office_fixtures.difference(a, b)}\n") }
     }

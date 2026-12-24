@@ -147,7 +147,7 @@ fn add_header(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u
     let out = area
     out.bottom = moved(area, 1, 0)?.bottom
     vba.charge_steps(mut m, ask, area.cols().to_u64())?
-    push_away(mut m, ask, sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right), true)?
+    slide_cells(mut m, ask, sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right), .Down)?
     for col in area.left..=area.right { m.app.book.write(ask, sheet, area.top, col, .Text("Column${col - area.left + 1}"))? }
     out
 }
@@ -225,6 +225,7 @@ fn Book.resize_table(mut b: Book, ask: vba.Request -> vba.Reply, t: TableAt, are
     }
     b.guard(op)?
     b.flush()
+    let grown = sheet_edit.Grown.of(b.editor.book.sheets[t.index].tables[t.at], area.bottom)
     if area.bottom < t.area.bottom || area.cells() < MIN_GROWN || !b.grow_waiting(b.editor.book.sheets[t.index].tables[t.at].name.clone(), op) {
         let at = b.note(move op)?
         b.grown = .Some(GrownTable { at, seen: at + 1 })
@@ -234,6 +235,58 @@ fn Book.resize_table(mut b: Book, ask: vba.Request -> vba.Reply, t: TableAt, are
     b.work += OP_STEPS
     // Formulas can name the table instead of its cells.
     b.touch(t.index, t.area.union(area))
+    if grown is .Some(own) { b.grow_here(t.index, own)? }
+}
+
+/// Lets formulas, names and rules in the draft grow that cover a whole column of a table which got more rows, as the file does.
+fn Book.grow_here(mut b: Book, index: u64, g: sheet_edit.Grown) fails { vba.Fault } {
+    let name = b.editor.book.sheets[index].name.clone()
+    let next = ""
+    for i in 0..b.editor.book.sheets.len() {
+        let is_own = i == index
+        let found: Vec<(u32, u32, str)> = []
+        let rows: view sheet_model.Rows = b.editor.book.sheets[i].rows
+        let steps: u64 = 0
+        for block in rows.blocks() {
+            if block.formula_count() == 0 { continue }
+            steps += block.formula_count() / FORMULAS_OF_STEP + 1
+            for at in 0..block.len() {
+                let row = block.number(at)
+                for cell in block.row(at).cells {
+                    if !cell.has_formula() { continue }
+                    let which: sheet_edit.Growing = if is_own && g.has(row, cell.column()) { .Fixed } else { .All }
+                    if g.follow_into(mut next, rows.formula(cell) ?? "", name, is_own, which) { found.push((row, cell.column(), next.clone())) }
+                }
+            }
+        }
+        b.work += steps
+        for (row, col, formula) in found {
+            let .Some(cell) = b.editor.book.sheets[i].rows.cell(row, col) else { continue }
+            cell.formula_id = b.formula_id(i, col, formula)?
+            b.editor.book.sheets[i].rows.put(row, cell)
+            b.touch(i, sheet_model.Area.cell(row, col))
+        }
+    }
+    let grows_name = false
+    for at in 0..b.editor.book.names.len() {
+        if !g.follow_into(mut next, b.editor.book.names[at].formula, name, false, .Fixed) { continue }
+        if b.draft.names.is_none() { b.draft.names = .Some(b.editor.book.names.clone()) }
+        b.editor.book.names[at].formula = next.clone()
+        grows_name = true
+    }
+    for rule in mut b.editor.book.sheets[index].conditional { rule.areas = grown_areas(rule.areas, g) }
+    for check in mut b.editor.book.sheets[index].validations { check.areas = grown_areas(check.areas, g) }
+    // Any formula can use the name.
+    if grows_name { for i in 0..b.editor.book.sheets.len() { b.touch(i, sheet_model.Area.whole_sheet()) } }
+}
+
+/// Formulas that are looked at in one step.
+const FORMULAS_OF_STEP: u64 = 16
+
+fn grown_areas(areas: [sheet_model.Area], g: sheet_edit.Grown) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for i in 0..areas.len { out.push(g.area(areas[i]) ?? areas[i]) }
+    out
 }
 
 /// Tables that are smaller than this get an operation for each new row.
@@ -249,11 +302,41 @@ fn Book.grow_waiting(mut b: Book, name: str, op: std.json.Value) -> bool {
     let .Some(last) = b.grown else { return false }
     if !b.is_waiting(last.at) || last.seen > b.log.len() || !field_is(b.log[last.at], "op", "resize_table") || !field_is(b.log[last.at], "name", name) { return false }
     for i in last.seen..b.log.len() {
-        if !b.log[i].is_null() && !is_in(field_text(b.log[i], "op") ?? "", ["set", "copy", "format"]) { return false }
+        if !b.log[i].is_null() && !can_wait(b.log[i]) { return false }
     }
     b.log[last.at] = op.clone()
     b.grown = .Some(GrownTable { at: last.at, seen: b.log.len() })
     true
+}
+
+/// Whether an operation does the same after a table got more rows. A new formula with a range could grow too early.
+fn can_wait(op: std.json.Value) -> bool {
+    match field_text(op, "op") ?? "" {
+        "format" => true
+        // Cells of the same column keep the ranges of their formulas.
+        "copy" => {
+            let (Option.Some(from), Option.Some(to)) = (place_in(op, "from"), place_in(op, "to")) else { return false }
+            from.sheet == to.sheet && from.area.left == to.area.left && from.area.right == to.area.right
+        }
+        "set" => !has_new_range(op)
+        _ => false
+    }
+}
+
+/// Whether a value has a text in it that is a formula with a range.
+fn has_new_range(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.contains(":") && value.starts_with("=")
+        .List { items } => {
+            for own in items.view_of() { if has_new_range(own) { return true } }
+            false
+        }
+        .Object { values, .. } => {
+            for own in values.view_of() { if has_new_range(own) { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Whether only the rows of a table change, and nothing is in its way. The editor says best what is wrong with anything else.
@@ -289,7 +372,13 @@ fn table_columns_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, k
         "add" => {
             let given = args.bind(["position"])?
             let at = long_of(mut m, ask, given[0], count.to_i32() + 1)?
-            add_table_column(mut m, ask, t, at)?
+            let place = place_of(at, count.to_u64() + 1)?
+            m.app.book.catch_up(ask)?
+            let own = sheet_edit.NewTableColumn { name: name_in_book(m, t), at: .Some(place.to_u32() + 1) }
+            let slide = m.app.book.editor.slide_of_column(own) catch { sheet_edit.Error { message } => fail vba.Fault.application(message) }
+            let out = add_table_column(mut m, ask, t, at)?
+            if slide is .Some(moved_cells) { m.app.book.let_follow(t.id, moved_cells) }
+            out
         }
         _ => { fail no_member() }
     }
@@ -334,6 +423,7 @@ fn table_column_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, th
         "totalscalculation" => .Long(column_total(m, t, thing.b))
         "delete" => {
             delete_table_column(mut m, ask, t, thing.b)?
+            m.app.book.let_follow(t.id, sheet_edit.Slide.of(sheet_model.Area.new(t.area.top, col, t.area.bottom, col), .Left))
             .Empty
         }
         _ => { fail no_member() }
@@ -399,10 +489,18 @@ fn add_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: Ta
     m.app.book.guard_part(t.id, "")?
     if t.area.bottom + 1 >= sheet_model.MAX_ROWS { fail vba.Fault.application("The sheet has no room for another row.") }
     vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?
-    // The table ends one row further down.
-    let below = row_of(t.area, t.area.bottom + 1)
-    if new.pushes || !is_free(m.app.book, t.index, below) { push_away(mut m, ask, t.id, below, true)? }
-    insert_table_row(mut m, ask, t, new.at)?
+    if m.app.book.can_append_here(t, new) { append_row(mut m, ask, t)? } else {
+        m.app.book.catch_up(ask)?
+        let own = sheet_edit.TableRows { name: name_in_book(m, t), at: .Some(new.at + 1), push: new.pushes }
+        let slide = m.app.book.editor.slide_of_rows(own) catch { sheet_edit.Error { message } => fail vba.Fault.application(message) }
+        let op = new_op("add_table_rows")
+        op.text("name", own.name)
+        op.count("at", new.at.to_u64() + 1)
+        if new.pushes { op.truth("push", true) }
+        m.app.book.apply(ask, move op.done())?
+        if slide is .Some(moved_cells) { m.app.book.let_follow(t.id, moved_cells) }
+        m.app.book.remember_touched(t.id, row_of(t.area, t.area.top + t.header_rows + new.at))
+    }
     let row = t.area.top + t.header_rows + new.at
     if row > t.area.bottom - t.totals_rows { return }
     filter_again(mut m, ask, t.id, t.area)?
@@ -412,31 +510,41 @@ fn add_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: Ta
     }
 }
 
-/// Adds a row to a table below which there is an empty row.
-fn insert_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u32) fails { vba.Fault } {
-    let row = t.area.top + t.header_rows + at
-    let end = t.area.bottom + 1 - t.totals_rows
-    let new = row_of(t.area, row)
+/// Whether a row can go to the end of a table with no other cell in its way, and with what the row above has. A macro that adds
+/// many rows one after the other doesn't need the file for each of them then.
+fn Book.can_append_here(mut b: Book, t: TableAt, new: NewRow) -> bool {
+    let .Some(data) = t.data() else { return false }
     let grown = t.area
     grown.bottom += 1
-    // The totals go down with the end of the table, which leaves the row above them empty.
-    if t.totals_rows > 0 { m.app.book.resize_table(ask, t, grown)? }
-    if row < end {
-        let rest = sheet_model.Area.new(row, t.area.left, end - 1, t.area.right)
-        move_area(mut m, ask, CopyEnd { id: t.id, area: rest }, CopyEnd { id: t.id, area: sheet_model.Area.cell(row + 1, t.area.left) })?
+    if new.pushes || new.at != data.rows() || !b.can_resize_here(t, grown) || is_place_in(b.array_sheets, t.index.to_u32()) { return false }
+    let below = row_of(t.area, grown.bottom)
+    if !is_free(b, t.index, below) { return false }
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[t.index]
+    if sheet.links.any({ own => own.area.touches(below) }) || sheet.comments.any({ own => below.contains(own.row, own.col) }) { return false }
+    let formulas = b.editor.column_formulas(b.editor.book.sheets[t.index].tables[t.at].name.clone()) catch { sheet_edit.Error { .. } => { return false } }
+    for i in 0..formulas.len() {
+        if formulas[i].is_empty() || i >= t.area.cols().to_u64() { continue }
+        // The column has a formula that its last cell doesn't have.
+        let .Some(cell) = b.editor.book.sheets[t.index].rows.cell(data.bottom, t.area.left + i.to_u32()) else { return false }
+        if !cell.has_formula() { return false }
     }
-    let now = table_at(mut m, ask, t.key)?
-    if now.area != grown { m.app.book.resize_table(ask, now, grown)? }
-    if at == 0 && end <= row { return }
-    let model = row_of(t.area, if at > 0 { row - 1 } else { row + 1 })
-    m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: model }, CopyEnd { id: t.id, area: new }, "formats")?
+    true
+}
+
+/// Adds a row at the end of a table, below which there is an empty row.
+fn append_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt) fails { vba.Fault } {
+    let grown = t.area
+    grown.bottom += 1
+    m.app.book.resize_table(ask, t, grown)?
+    let model = row_of(t.area, t.area.bottom)
+    m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: model }, CopyEnd { id: t.id, area: row_of(t.area, grown.bottom) }, "formats")?
     let with_formulas: Vec<u32> = []
     if m.app.book.editor.book.sheets[t.index].rows.get(model.top) is .Some(cells) {
         for cell in cells.cells_in(model.left, model.right) { if cell.has_formula() { with_formulas.push(cell.column()) } }
     }
     for col in with_formulas {
         let from = CopyEnd { id: t.id, area: sheet_model.Area.cell(model.top, col) }
-        m.app.book.copy_cells(ask, from, CopyEnd { id: t.id, area: sheet_model.Area.cell(row, col) }, "all")?
+        m.app.book.copy_cells(ask, from, CopyEnd { id: t.id, area: sheet_model.Area.cell(grown.bottom, col) }, "all")?
     }
 }
 
@@ -457,8 +565,8 @@ fn table_row_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, thing
     }
 }
 
-/// Deletes rows of a table, which then gets shorter. False when the area is not in one.
-fn delete_rows_of_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
+/// The table that has exactly these cells as rows of its data.
+fn table_with_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> Option<TableAt> fails { vba.Fault } {
     m.app.book.refresh_for_names(ask)?
     let index = m.app.book.index(sheet)?
     let found: Option<str> = .None
@@ -468,36 +576,41 @@ fn delete_rows_of_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply
         found = .Some(table.name.clone())
         break
     }
-    let .Some(name) = found else { return false }
-    m.app.book.guard_part(sheet, "")?
+    let .Some(name) = found else { return .None }
     let key = list_table_key(mut m, ask, name)?
-    let t = table_at(mut m, ask, key)?
+    .Some(table_at(mut m, ask, key)?)
+}
+
+/// Deletes rows of a table, which then gets shorter. The cells below go up, also those below the table. False when the area is not
+/// in one.
+fn delete_rows_of_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
+    let .Some(t) = table_with_rows(mut m, ask, sheet, area)? else { return false }
+    m.app.book.guard_part(sheet, "")?
+    let .Some(data) = t.data() else { return false }
+    let op = new_op("delete_table_rows")
+    op.text("name", name_in_book(m, t))
+    op.count("at", (area.top - data.top).to_u64() + 1)
+    op.count("count", area.rows().to_u64())
+    m.app.book.apply(ask, move op.done())?
+    // The first row of a table stays when all of them go.
     let gone = area
-    if t.data() is .Some(data) && data == area {
-        // A table keeps at least one row, which is then empty.
-        clear_contents(mut m, ask, sheet, row_of(data, data.top))?
-        if data.rows() == 1 { return true }
-        gone.top += 1
-    }
-    close_table_rows(mut m, ask, t, gone)?
+    if data == area { gone.top += 1 }
+    if gone.top <= gone.bottom { m.app.book.let_follow(sheet, sheet_edit.Slide.of(gone, .Up)) }
+    m.app.book.remember_touched(sheet, sheet_model.Area.new(area.top, area.left, t.area.bottom, area.right))
     filter_again(mut m, ask, sheet, t.area)?
     true
 }
 
-/// Moves the rows of a table that are below others over them, and makes it shorter.
-fn close_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, gone: sheet_model.Area) fails { vba.Fault } {
-    let sheet = t.id
-    let last = t.area.bottom - t.totals_rows
-    if gone.bottom < last {
-        let rest = sheet_model.Area.new(gone.bottom + 1, gone.left, last, gone.right)
-        move_area(mut m, ask, CopyEnd { id: sheet, area: rest }, CopyEnd { id: sheet, area: sheet_model.Area.cell(gone.top, gone.left) })?
-    } else {
-        clear_area(mut m, ask, CopyEnd { id: sheet, area: gone }, "all")?
-    }
+/// Leaves out the last rows of a table. The cells below it stay where they are. False when the area is not in one.
+fn shorten_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, rest: sheet_model.Area) -> bool fails { vba.Fault } {
+    let .Some(t) = table_with_rows(mut m, ask, sheet, rest)? else { return false }
+    m.app.book.guard_part(sheet, "")?
+    clear_area(mut m, ask, CopyEnd { id: sheet, area: rest }, "all")?
     let shorter = t.area
-    shorter.bottom -= gone.rows()
-    let now = table_at(mut m, ask, t.key)?
-    if now.area != shorter { m.app.book.resize_table(ask, now, shorter)? }
+    shorter.bottom -= rest.rows()
+    m.app.book.resize_table(ask, table_at(mut m, ask, t.key)?, shorter)?
+    filter_again(mut m, ask, sheet, t.area)?
+    true
 }
 
 /// The cells with data of a table with this name, which a range of its name stands for.

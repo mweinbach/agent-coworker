@@ -263,8 +263,18 @@ test "the first row of a table without names is data" {
         let show = "\nFor i = 1 To t.ListRows.Count: s = s & t.ListRows(i).Range(1, 1).Value & \" \": Next: Debug.Print Trim(s)"
         assert wrong_prints([
             (
-                "$NO_NAMES\nt.Parent.Range(\"B2\").Value = \"Clips\": Debug.Print t.ListColumns(1).Name & \" \" & t.ListColumns(\"Count\").Index\nOn Error Resume Next: t.ListColumns(1).Name = \"New\": Debug.Print \"\" & Err.Number$show",
-                "Item 2\n1004\nClips Nuts Bolts Nails Tacks"
+                "$NO_NAMES\nt.Parent.Range(\"B2\").Value = \"Clips\": Debug.Print t.ListColumns(1).Name & \" \" & t.ListColumns(\"Count\").Index$show",
+                "Item 2\nClips Nuts Bolts Nails Tacks"
+            )
+            // A column gets another name that no cell shows, and formulas follow.
+            (
+                "$NO_NAMES\nt.ListColumns(2).Name = \"Pieces\": Debug.Print t.ListColumns(2).Name & \" \" & t.Parent.Range(\"H2\").Formula & \" \" & t.Parent.Range(\"C2\").Value\nOn Error Resume Next: t.ListColumns(1).Name = \"cost\": Debug.Print Err.Number & \" \" & t.ListColumns(1).Name",
+                "Pieces =SUM(Stock[Pieces]) Count\n1004 Item"
+            )
+            // Without names the first row is data, so a new row can go before it.
+            (
+                "$NO_NAMES\nt.ListRows.Add(1).Range(1, 2).Value = 7: Debug.Print t.Range.Address(0, 0) & \" \" & t.Parent.Range(\"C2\").Value & \" \" & t.Parent.Range(\"C3\").Value & \" \" & t.Parent.Range(\"H2\").Value & t.Parent.Range(\"H3\").Value",
+                "B2:E7 7 Count 32"
             )
             (
                 "$NO_NAMES\nt.Parent.Range(\"B2\").Value = \"Pins\": t.Sort.SortFields.Add t.ListColumns(1).Range: t.Sort.Apply$show",

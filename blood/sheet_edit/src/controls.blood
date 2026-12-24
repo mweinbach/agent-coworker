@@ -59,7 +59,7 @@ fn Editor.rewrite_controls(mut e: Editor, sheet: u64, change: |str| -> Option<st
 enum Follow { Nothing, Place, PlaceAndSize }
 
 /// Moves the controls and embedded objects that the part of a sheet has.
-fn shift_controls(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
+fn shift_controls(mut x: office_files.Xml, shift: Slide) {
     for name in ["controls", "oleObjects"] {
         for list in newer_lists(x, name) {
             for node in x.descendants(list) {
@@ -74,7 +74,7 @@ fn shift_controls(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
 fn is_yes(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool { is_one_of(x.attr(node, name) ?? "", ["1", "true"]) }
 
 /// Moves the controls of an old drawing, and says whether any did. Its notes belong to a cell and move with that.
-fn shift_boxes(mut x: office_files.Xml, shift: sheet_formulas.Shift) -> bool {
+fn shift_boxes(mut x: office_files.Xml, shift: Slide) -> bool {
     let is_changed = false
     for shape in x.elements(x.root()) {
         let .Some(data) = x.child(shape, "ClientData") else { continue }
@@ -85,6 +85,7 @@ fn shift_boxes(mut x: office_files.Xml, shift: sheet_formulas.Shift) -> bool {
         let follow: Follow = if has_mark(x, data, "MoveWithCells") { .Nothing } else if has_mark(x, data, "SizeWithCells") { .Place } else { .PlaceAndSize }
         let .Some(old) = box_numbers(x.text(anchor)) else { continue }
         let i: u64 = if shift.columns { 0 } else { 2 }
+        if !shift.holds_box(old[2 - i], old[6 - i].to_u64() + (if old[7 - i] > 0 { 1 } else { 0 })) { continue }
         let (from, to) = shifted_corners((old[i], old[i + 1]), (old[i + 4], old[i + 5]), follow, shift)
         let new = old.clone()
         new[i] = from.0
@@ -114,7 +115,7 @@ fn box_numbers(text: str) -> Option<Vec<u32>> {
 }
 
 /// Where the corners of a drawing are after rows or columns came or went, each with its offset.
-fn shifted_corners(from: (u32, u32), to: (u32, u32), follow: Follow, shift: sheet_formulas.Shift) -> ((u32, u32), (u32, u32)) {
+fn shifted_corners(from: (u32, u32), to: (u32, u32), follow: Follow, shift: Slide) -> ((u32, u32), (u32, u32)) {
     if follow == .Nothing { return (from, to) }
     let new_from = shifted_corner(from, shift)
     if follow == .PlaceAndSize { return (new_from, shifted_corner(to, shift)) }
@@ -123,12 +124,12 @@ fn shifted_corners(from: (u32, u32), to: (u32, u32), follow: Follow, shift: shee
 }
 
 /// A corner that is gone is at the start of the row or column that took its place.
-fn shifted_corner(at: (u32, u32), shift: sheet_formulas.Shift) -> (u32, u32) {
+fn shifted_corner(at: (u32, u32), shift: Slide) -> (u32, u32) {
     match shift.position(at.0) { .Some(new) => (new, at.1), .None => (shift.at, 0) }
 }
 
 /// Moves the cells of scenarios. A scenario without any of its cells goes away.
-fn shift_scenarios(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
+fn shift_scenarios(mut x: office_files.Xml, shift: Slide) {
     let .Some(list) = x.child(x.root(), "scenarios") else { return }
     // These name the cells that a report shows, and can be left out.
     if !move_attr(mut x, list, "sqref", shift) { x.remove_attr(list, "sqref") }

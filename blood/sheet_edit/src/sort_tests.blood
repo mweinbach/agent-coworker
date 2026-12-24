@@ -1,0 +1,139 @@
+/// What moves in a sort, and what stays where it is.
+namespace sheet_edit
+
+/// Names and numbers under a header. The totals next to them are worked out from their row.
+const FRUIT: str = r#"{"op":"set","range":"A1","values":[["Name","Count","Twice"],["Figs",5,"=B2*2"],["Pears",2,"=B3*2"],["Limes",9,"=B4*2"],["Kiwis",1,"=B5*2"],["Plums",7,"=B6*2"],["Dates",3,"=B7*2"]]}"#
+const BY_COUNT: str = r#"{"op":"sort","range":"A1:C7","by":[{"column":"B"}],"header":true}"#
+
+fn fruit(more: str) -> Editor fails { Error } {
+    let e = new_book(["Main"])?
+    let _ = e.does("$FRUIT$more")?
+    e
+}
+
+test "rows that are hidden stay where they are in a sort" {
+    let e = fruit(r#",{"op":"rows","rows":"Main!3","hidden":true},{"op":"rows","rows":"Main!6","hidden":true}"#)?
+    let _ = e.back_and_forth(BY_COUNT)?
+    assert e.row("Main", "A2:B7") == "Kiwis|1|Pears|2|Dates|3|Figs|5|Plums|7|Limes|9"
+    assert e.row("Main", "C2:C7") == "2|4|6|10|14|18" && e.formula(0, "C7") == "B7*2" && e.formula(0, "C3") == "B3*2"
+    let _ = e.back_and_forth(r#"{"op":"sort","range":"A1:C7","by":[{"column":"A"}],"header":true}"#)?
+    // Pears and plums are the hidden ones.
+    assert e.row("Main", "A2:A7") == "Dates|Pears|Figs|Kiwis|Plums|Limes"
+    assert e.hidden_rows(0, 0, 6) == [false, false, true, false, false, true, false]
+}
+
+test "a sort in a filtered table leaves out what the filter hides" {
+    let e = fruit(r#",{"op":"add_table","range":"Main!A1:C7","name":"Fruit"},{"op":"set","range":"Main!E1","value":"=SUBTOTAL(109,Fruit[Count])"}"#)?
+    e.choose("Fruit", "Name", ["Figs", "Limes", "Dates"])?
+    assert e.row("Main", "E1") == "17"
+    let _ = e.back_and_forth(BY_COUNT)?
+    assert e.row("Main", "A2:A7") == "Dates|Pears|Figs|Kiwis|Plums|Limes" && e.row("Main", "E1") == "17"
+    assert e.hidden_rows(0, 0, 6) == [false, false, true, false, true, true, false]
+}
+
+test "columns that are hidden stay where they are in a sort" {
+    let e = new_book(["Main"])?
+    let _ = e.does(
+        r#"{"op":"set","range":"A1","values":[["d","c","b","a"],[4,3,2,1],["=A2+1","=B2+1","=C2+1","=D2+1"]]},{"op":"columns","columns":"Main!B","hidden":true},{"op":"link","range":"Main!A1","address":"https://example.com/d"},{"op":"note","range":"Main!D1","text":"First"}"#,
+    )?
+    let _ = e.back_and_forth(r#"{"op":"sort","range":"A1:D3","across":true,"by":[{"row":1}]}"#)?
+    assert e.row("Main", "A1:D1") == "a|c|b|d" && e.row("Main", "A3:D3") == "2|4|3|5" && e.formula(0, "D3") == "D2+1"
+    // The link and the note went along.
+    assert e.part(SHEET1)?.contains(r#"<hyperlink ref="D1""#)
+    e.refresh()?
+    assert e.book.sheets[0].comments.len() == 1 && e.book.sheets[0].comments[0].col == 0
+}
+
+/// Three groups with their totals and one total for all. The second level is closed for the first two.
+const CITY_GROUPS: str = r#"{"op":"set","range":"A1","values":[["City","Sum"],["b1",5],["b2",6],["Bonn","=SUBTOTAL(9,B2:B3)"],["o1",1],["o2",2],["o3",1],["Oslo","=SUBTOTAL(9,B5:B7)"],["r1",7],["Rome","=SUBTOTAL(9,B9:B9)"],["All","=SUBTOTAL(9,B2:B10)"]]},{"op":"outline","rows":"Main!2:10","by":1},{"op":"outline","rows":"Main!2:3","by":1,"collapsed":true},{"op":"outline","rows":"Main!5:7","by":1,"collapsed":true},{"op":"outline","rows":"Main!9:9","by":1}"#
+
+fn Editor.outline_text(e: Editor, first: u32, last: u32) -> str {
+    let out = ""
+    for row in first..=last {
+        let own = e.book.sheets[0].rows.get(row) ?? continue
+        out.push("${own.level}${if own.hidden { "h" } else { "" }}${if own.collapsed { "c" } else { "" }} ")
+    }
+    out
+}
+
+test "the groups of an outline are sorted with all their rows" {
+    let e = new_book(["Main"])?
+    let _ = e.does(CITY_GROUPS)?
+    assert e.outline_text(1, 10) == "2h 2h 1c 2h 2h 2h 1c 2 1 0 "
+    let _ = e.back_and_forth(r#"{"op":"sort","range":"A1:B11","by":[{"column":"B"}],"header":true}"#)?
+    assert e.row("Main", "A2:B11") == "o1|1|o2|2|o3|1|Oslo|4|r1|7|Rome|7|b1|5|b2|6|Bonn|11|All|22"
+    assert e.formula(0, "B5") == "SUBTOTAL(9,B2:B4)" && e.formula(0, "B10") == "SUBTOTAL(9,B8:B9)" && e.formula(0, "B11") == "SUBTOTAL(9,B2:B10)"
+    assert e.outline_text(1, 10) == "2h 2h 2h 1c 2 1 2h 2h 1c 0 "
+}
+
+test "groups with their totals above are sorted too" {
+    let e = new_book(["Main"])?
+    let _ = e.does(
+        r#"{"op":"set","range":"A1","values":[["Rome",3],["r1",1],["r2",2],["Bonn",9],["b1",9],["Oslo",0]]},{"op":"outline","sheet":"Main","summary_below":false},{"op":"outline","rows":"Main!2:3","by":1,"collapsed":true},{"op":"outline","rows":"Main!5:5"}"#,
+    )?
+    let _ = e.back_and_forth(r#"{"op":"sort","range":"A1:B6","by":[{"column":"A"}]}"#)?
+    assert e.row("Main", "A1:A6") == "Bonn|b1|Oslo|Rome|r1|r2" && e.outline_text(0, 5) == "0 1 0 0c 1h 1h "
+}
+
+test "hidden groups stay when the others are as large" {
+    let list = r#"{"op":"set","range":"A1","values":[["c1"],["C"],["b1"],["B"],["a1"],["A"]]},{"op":"outline","rows":"Main!1:1"},{"op":"outline","rows":"Main!3:3"},{"op":"outline","rows":"Main!5:5"},{"op":"rows","rows":"Main!3:4","hidden":true}"#
+    let e = new_book(["Main"])?
+    let _ = e.does(list)?
+    let sort = r#"{"op":"sort","range":"A1:A6","by":[{"column":"A"}]}"#
+    let _ = e.back_and_forth(sort)?
+    assert e.row("Main", "A1:A6") == "a1|A|b1|B|c1|C"
+    let other = new_book(["Main"])?
+    let _ = other.does("$list,${r#"{"op":"outline","rows":"Main!5:5","clear":true}"#}")?
+    assert other.failure(sort).contains("Some groups in the range are hidden, and the others have different sizes")
+}
+
+test "borders stay in a sort and other looks move" {
+    let e = fruit(r##",{"op":"format","range":"Main!A4:C4","borders":{"bottom":"thin #FF0000"}},{"op":"format","range":"Main!A5:C5","fill":"#FFFF00","bold":true}"##)?
+    let _ = e.back_and_forth(BY_COUNT)?
+    assert e.row("Main", "A2:A7") == "Kiwis|Pears|Dates|Figs|Plums|Limes"
+    let first: sheet_model.Style = e.book.style(e.book.sheets[0].style_at(1, 1)).to_owned()
+    assert first.font.bold && first.fill.is_some() && first.borders.bottom.is_none()
+    for row in 1u32..7 { assert e.book.style(e.book.sheets[0].style_at(row, 0)).borders.bottom.is_some() == (row == 3) }
+    // A border on an empty cell stays too, and one that nothing had comes along nowhere.
+    let bare = fruit(r##",{"op":"format","range":"Main!D3","borders":{"all":"thin #000000"}}"##)?
+    let _ = bare.back_and_forth(r#"{"op":"sort","range":"A1:D7","by":[{"column":"B"}],"header":true}"#)?
+    for row in 1u32..7 { assert bare.book.style(bare.book.sheets[0].style_at(row, 3)).borders.top.is_some() == (row == 2) }
+}
+
+test "links on several rows only hold up a sort that would tear them" {
+    let e = fruit(r#",{"op":"rows","rows":"Main!3:4","hidden":true},{"op":"link","range":"Main!A3:A4","address":"https://example.com"}"#)?
+    let _ = e.does(BY_COUNT)?
+    assert e.row("Main", "A2:A7") == "Kiwis|Pears|Limes|Dates|Figs|Plums"
+    let _ = e.does(r#"{"op":"rows","rows":"Main!3:4","hidden":false}"#)?
+    assert e.failure(BY_COUNT).contains("The link on A3:A4 covers several rows")
+}
+
+test "random sorts keep hidden rows and order the others" {
+    for seed in 1..=60 {
+        let r = Random { state: seed.wrapping_mul(7919) }
+        let e = new_book(["Main"])?
+        let count = r.below(14) + 2
+        let rows: Vec<str> = []
+        let numbers: Vec<u64> = []
+        let hidden: Vec<bool> = []
+        for i in 0..count {
+            numbers.push(r.below(6))
+            hidden.push(r.one_in(3))
+            rows.push("[${numbers[i]},\"=A${i + 1}*10+${i}\"]")
+        }
+        let ops = "{\"op\":\"set\",\"range\":\"A1\",\"values\":[${std.text.join(rows, ",")}]}"
+        for i in 0..count { if hidden[i] { ops.push(",{\"op\":\"rows\",\"rows\":\"Main!${i + 1}\",\"hidden\":true}") } }
+        let _ = e.does(ops)?
+        let _ = e.back_and_forth(r#"{"op":"sort","range":"A1:B$N","by":[{"column":"A"}]}"#.replace(r"$N", "$count"))?
+        // A plain model: shown rows by number, then by their old place.
+        let order: Vec<u64> = []
+        for i in 0..count { if !hidden[i] { order.push(numbers[i] * 100 + i) } }
+        order.sort()
+        let next: u64 = 0
+        for i in 0..count {
+            let old = i
+            if !hidden[i] { old = order[next] % 100; next += 1 }
+            assert e.row("Main", "A${i + 1}:B${i + 1}") == "${numbers[old]}|${numbers[old] * 10 + old}"
+        }
+    }
+}

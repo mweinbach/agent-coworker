@@ -1,0 +1,384 @@
+/// Cells that slide: when some are added or taken away, those after them make room or close the gap.
+///
+/// Whole rows and columns are the simple case, where all of a sheet slides. Otherwise only the cells of some columns go up or
+/// down, or those of some rows go left or right. Whatever lies between these columns follows as with whole rows, and whatever
+/// also reaches beside them stays, as in Excel.
+namespace sheet_edit
+
+/// Cells that come or go, and where those after them end up.
+@derive(Copy, Eq, Show)
+pub struct Slide {
+    /// Whether cells go left or right instead of up or down.
+    pub columns: bool = false
+    /// The first row or column that is added or taken away.
+    pub at: u32
+    pub count: u32
+    pub delete: bool = false
+    /// The first and the last column of the cells that go up or down, or the rows of those that go left or right.
+    pub first: u32 = 0
+    pub last: u32
+    /// The last row or column that makes room, when there are enough empty cells after it. Nothing further away moves.
+    pub end: u32 = std.u32.MAX
+}
+
+/// Where the cells after others go when these are added or taken away.
+@derive(Copy, Eq, Show)
+pub enum Way { Down, Right, Up, Left }
+
+/// All cells of a sheet, when whole rows or columns come or go.
+pub fn Slide.whole(lines: sheet_formulas.Shift) -> Slide {
+    Slide {
+        columns: lines.columns, at: lines.at, count: lines.count, delete: lines.delete
+        last: if lines.columns { sheet_model.MAX_ROWS - 1 } else { sheet_model.MAX_COLS - 1 }
+    }
+}
+
+/// The cells of an area are added, or taken away when others go up or left.
+pub fn Slide.of(area: sheet_model.Area, way: Way) -> Slide {
+    let delete = way == .Up || way == .Left
+    if way == .Down || way == .Up { return Slide { at: area.top, count: area.rows(), delete, first: area.left, last: area.right } }
+    Slide { columns: true, at: area.left, count: area.cols(), delete, first: area.top, last: area.bottom }
+}
+
+pub fn Slide.is_whole(s: Slide) -> bool {
+    s.first == 0 && s.end == std.u32.MAX && s.last == (if s.columns { sheet_model.MAX_ROWS } else { sheet_model.MAX_COLS }) - 1
+}
+
+/// The same for all cells between the first and the last row or column.
+fn Slide.lines(s: Slide) -> sheet_formulas.Shift { sheet_formulas.Shift { columns: s.columns, at: s.at, count: s.count, delete: s.delete } }
+
+/// How many rows or columns a sheet has in the direction that cells go.
+fn Slide.limit(s: Slide) -> u32 { if s.columns { sheet_model.MAX_COLS } else { sheet_model.MAX_ROWS } }
+
+/// Where a row or column goes, or none when it is gone.
+fn Slide.position(s: Slide, index: u32) -> Option<u32> { if index > s.end { .Some(index) } else { s.lines().position(index) } }
+
+/// Where the first and the last row or column of an area go, or none when all between them are gone.
+fn Slide.span(s: Slide, span: sheet_formulas.Span) -> Option<sheet_formulas.Span> {
+    if span.last <= s.end { return s.lines().span(span) }
+    let first = s.position(span.first) ?? return .None
+    .Some(sheet_formulas.Span { first, last: std.num.max(first, span.last) })
+}
+
+/// The cells from some row or column on, as far as any move.
+fn Slide.from(s: Slide, start: u32) -> sheet_model.Area {
+    let end = std.num.min(s.end.to_u64() + s.count.to_u64(), s.limit().to_u64() - 1).to_u32()
+    if s.columns { sheet_model.Area.new(s.first, start, s.last, end) } else { sheet_model.Area.new(start, s.first, end, s.last) }
+}
+
+/// All cells of the columns that slide, or of the rows.
+fn Slide.band(s: Slide) -> sheet_model.Area { s.strip(s.from(0), 0, s.limit() - 1) }
+
+/// The part of an area between two rows or columns.
+fn Slide.strip(s: Slide, area: sheet_model.Area, first: u32, last: u32) -> sheet_model.Area {
+    if s.columns { sheet_model.Area.new(area.top, first, area.bottom, last) } else { sheet_model.Area.new(first, area.left, last, area.right) }
+}
+
+/// The cells that are added or taken away.
+fn Slide.gap(s: Slide) -> sheet_model.Area {
+    if s.columns { sheet_model.Area.new(s.first, s.at, s.last, s.at + s.count - 1) }
+        else { sheet_model.Area.new(s.at, s.first, s.at + s.count - 1, s.last) }
+}
+
+/// Whether an area has only columns whose cells slide, or only such rows.
+fn Slide.holds(s: Slide, area: sheet_model.Area) -> bool {
+    if s.columns { area.top >= s.first && area.bottom <= s.last } else { area.left >= s.first && area.right <= s.last }
+}
+
+/// Where an area went that is one thing, such as in a formula, or none when all of it is gone.
+pub fn Slide.area(s: Slide, area: sheet_model.Area) -> Option<sheet_model.Area> {
+    if !s.holds(area) { return .Some(area) }
+    let old = if s.columns { sheet_formulas.Span { first: area.left, last: area.right } } else { sheet_formulas.Span { first: area.top, last: area.bottom } }
+    let span = s.span(old) ?? return .None
+    .Some(if s.columns { sheet_model.Area.new(area.top, span.first, area.bottom, span.last) }
+        else { sheet_model.Area.new(span.first, area.left, span.last, area.right) })
+}
+
+/// Where a cell went, or none when it is gone.
+pub fn Slide.cell(s: Slide, row: u32, col: u32) -> Option<(u32, u32)> {
+    match s.area(sheet_model.Area.cell(row, col)) { .Some(new) => .Some((new.top, new.left)), .None => .None }
+}
+
+/// Where the cells of an area went that has something in each of them. It falls apart when only some of them slide.
+pub fn Slide.areas(s: Slide, area: sheet_model.Area) -> Vec<sheet_model.Area> {
+    if !s.holds(area) && area.touches(s.from(s.at)) {
+        let out: Vec<sheet_model.Area> = []
+        if area.intersect(s.band()) is .Some(own) { if s.area(own) is .Some(new) { out.push(new) } }
+        for rest in subtract(area, s.band()) { out.push(rest) }
+        return out
+    }
+    if s.area(area) is .Some(new) { [new] } else { [] }
+}
+
+/// Whether some cells of an area slide and others don't, or some of them go away, or new ones come between them.
+fn Slide.tears(s: Slide, area: sheet_model.Area) -> bool {
+    if !area.touches(s.from(s.at)) { return false }
+    if !s.holds(area) { return true }
+    let new = s.area(area) ?? return false
+    new.rows() != area.rows() || new.cols() != area.cols()
+}
+
+/// Whether something from one row or column up to another one, without that, is all on cells that slide.
+fn Slide.holds_box(s: Slide, start: u32, end: u64) -> bool { s.is_whole() || (start >= s.first && end <= s.last.to_u64() + 1) }
+
+// Formulas
+
+/// Follows cells that slid on `sheet`. `own_sheet` says whether references without a sheet name are to that sheet. Writes the new
+/// formula to `out` and says so, or says that the formula stays as it is.
+pub fn Slide.follow_into(s: Slide, mut out: str, formula: str, sheet: str, own_sheet: bool) -> bool {
+    if s.is_whole() { return sheet_formulas.structure_shift_into(mut out, formula, sheet, own_sheet, s.lines()) }
+    if !own_sheet && !formula.contains("!") {
+        out.clear()
+        return false
+    }
+    change_references(mut out, formula, sheet, own_sheet) { own => s.reference(own) }
+}
+
+/// The same for a defined name.
+fn Slide.follow_name_into(s: Slide, mut out: str, formula: str, sheet: str) -> bool {
+    change_references(mut out, formula, sheet, false) { own => if is_loose(own) { s.loose_reference(own) } else { s.reference(own) } }
+}
+
+fn is_loose(r: sheet_formulas.Reference) -> bool { is_loose_corner(r.first) || is_loose_corner(r.last ?? r.first) }
+
+fn is_loose_corner(c: sheet_formulas.Corner) -> bool { (c.row.is_some() && !c.row_fixed) || (c.col.is_some() && !c.col_fixed) }
+
+/// Where a reference leads now, or none when its cells are gone.
+fn Slide.reference(s: Slide, r: sheet_formulas.Reference) -> Option<sheet_formulas.Reference> {
+    if !s.holds(r.area()) { return .Some(r) }
+    let last = r.last ?? r.first
+    let (from, to) = if s.columns { (r.first.col, last.col) } else { (r.first.row, last.row) }
+    let (Option.Some(first), Option.Some(second)) = (from, to) else { return .Some(r) }
+    let span = s.span(sheet_formulas.Span { first: std.num.min(first, second), last: std.num.max(first, second) }) ?? return .None
+    let new = r
+    new.first = s.moved_corner(r.first, if first <= second { span.first } else { span.last })
+    if r.last is .Some(end) { new.last = .Some(s.moved_corner(end, if first <= second { span.last } else { span.first })) }
+    .Some(new)
+}
+
+/// The same in a defined name, where only what has a dollar sign names a certain row or column.
+fn Slide.loose_reference(s: Slide, r: sheet_formulas.Reference) -> Option<sheet_formulas.Reference> {
+    let last = r.last ?? r.first
+    let is_fixed = if s.columns { r.first.col_fixed && last.col_fixed } else { r.first.row_fixed && last.row_fixed }
+    let has_place = s.is_whole() || (if s.columns { r.first.row_fixed && last.row_fixed } else { r.first.col_fixed && last.col_fixed })
+    if is_fixed && has_place { s.reference(r) } else { .Some(r) }
+}
+
+fn Slide.moved_corner(s: Slide, c: sheet_formulas.Corner, to: u32) -> sheet_formulas.Corner {
+    let new = c
+    if s.columns { new.col = .Some(to) } else { new.row = .Some(to) }
+    new
+}
+
+/// Goes over the references of a formula to one sheet. `change` gives what stands in their place, or none for one that is lost.
+/// Writes the new formula to `out` and says so when any is another one now. A formula that can't be read stays as it is.
+fn change_references(
+    mut out: str, formula: str, sheet: str, own_sheet: bool, change: |sheet_formulas.Reference| -> Option<sheet_formulas.Reference>,
+) -> bool {
+    out.clear()
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => return false }
+    let from: u64 = 0
+    let is_changed = false
+    for token in tokens {
+        let .Reference(old) = token.tok else { continue }
+        let is_ours = if token.body == token.start { own_sheet } else { token.is_on(formula, sheet) }
+        if !is_ours { continue }
+        let new = change(old)
+        if new == .Some(old) { continue }
+        is_changed = true
+        out.push(formula[from..token.body.to_u64()])
+        if new is .Some(own) { own.push(mut out) } else { out.push(LOST) }
+        from = token.end.to_u64()
+    }
+    if is_changed { out.push(formula[from..formula.len()]) }
+    is_changed
+}
+
+/// Tells a formula of a rule for another cell than the one it is written for.
+fn told_for(formula: str, from: (u32, u32), to: (u32, u32)) -> str {
+    sheet_formulas.wrapping_shift(formula, to.0.to_i64() - from.0.to_i64(), to.1.to_i64() - from.1.to_i64())
+}
+
+/// The first and the last cell of areas.
+fn ends_of(areas: [sheet_model.Area]) -> Vec<(u32, u32)> {
+    let ends: Vec<(u32, u32)> = []
+    for i in 0..areas.len { ends.push((areas[i].top, areas[i].left)) }
+    for i in 0..areas.len { ends.push((areas[i].bottom, areas[i].right)) }
+    ends
+}
+
+/// What a formula says after cells slid that is written for the cell `anchor` and used in `cells`. The answer is for the cell
+/// `to`. The first of these cells counts, unless the formula there reads something that is gone, and less in another one.
+fn Slide.told(s: Slide, formula: str, sheet: str, anchor: (u32, u32), cells: [sheet_model.Area], to: (u32, u32)) -> str {
+    let best: Option<str> = .None
+    let least = std.u64.MAX
+    for old in ends_of(cells) {
+        let .Some(new) = s.cell(old.0, old.1) else { continue }
+        let there = told_for(formula, anchor, old)
+        let out = ""
+        if s.follow_into(mut out, there, sheet, true) { there = out }
+        let lost = there.split(LOST).len()
+        if lost >= least { continue }
+        least = lost
+        best = .Some(told_for(there, new, to))
+        if lost <= formula.split(LOST).len() { break }
+    }
+    best ?? formula.clone()
+}
+
+/// The cells of areas that are left, where they were: those that stay, and those that slide.
+struct KeptCells { stays: Vec<sheet_model.Area> = [], goes: Vec<sheet_model.Area> = [], new_stays: Vec<sheet_model.Area> = [] }
+
+/// Sorts the cells of an area. New cells right after some that stay belong to these.
+fn Slide.sort_out(s: Slide, area: sheet_model.Area, mut kept: KeptCells) {
+    let own = area.intersect(s.band())
+    let .Some(inside) = own else {
+        kept.stays.push(area)
+        kept.new_stays.push(area)
+        return
+    }
+    let (first, last) = if s.columns { (inside.left, inside.right) } else { (inside.top, inside.bottom) }
+    let start = s.at.to_u64() + (if s.delete { s.count.to_u64() } else { 0 })
+    let has_after = last.to_u64() >= start && first <= s.end
+    if first < s.at {
+        let end = std.num.min(last, s.at - 1)
+        kept.stays.push(s.strip(inside, first, end))
+        kept.new_stays.push(s.strip(inside, first, if has_after && !s.delete { end + s.count } else { end }))
+    }
+    if has_after { kept.goes.push(s.strip(inside, std.num.max(first.to_u64(), start).to_u32(), std.num.min(last, s.end))) }
+    if last > s.end {
+        let rest = s.strip(inside, std.num.max(first, s.end + 1), last)
+        kept.stays.push(rest)
+        kept.new_stays.push(rest)
+    }
+    for rest in subtract(area, s.band()) {
+        kept.stays.push(rest)
+        kept.new_stays.push(rest)
+    }
+}
+
+// Rules
+
+/// A rule for some cells, and what becomes of it: nothing, one rule, or two when its formulas don't fit all cells any more.
+struct SlidRule { kind: RuleKind, item: office_files.NodeId, parts: Vec<SlidPart> = [] }
+
+/// `texts` are the formulas of the rule, in their order. Without any they are as they were.
+struct SlidPart { areas: Vec<sheet_model.Area>, texts: Vec<str> = [] }
+
+/// With more rules on a sheet than this, none falls apart. Its formulas follow its first cell then.
+const MOST_RULES: u64 = 2_000
+
+/// What the formulas of rules and table columns are after some cells slid.
+fn Editor.slid_rules(mut e: Editor, sheet: u64, s: Slide) -> ShiftedRules fails { Error } {
+    let found = ShiftedRules {}
+    let name = e.file.sheets[sheet].name.clone()
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let items = rule_items(x)
+    for (kind, item) in items {
+        let areas = areas_in(rule_areas(x, item) ?? "")
+        let .Some(all) = around(areas) else { continue }
+        let new = SlidRule { kind, item }
+        let after: Vec<sheet_model.Area> = []
+        for area in areas { for own in s.areas(area) { after.push(own) } }
+        if around(after) is .Some(now) {
+            if x.local(item) == "sparkline" { new.parts.push(SlidPart { areas: after }) } else {
+                let kept = KeptCells {}
+                for area in areas { s.sort_out(area, mut kept) }
+                let (stays, goes): (Vec<str>, Vec<str>) = ([], [])
+                for node in formulas_in(x, item, RULE_FORMULAS) {
+                    let text = x.text(node)
+                    if !kept.stays.is_empty() { stays.push(s.told(text, name, (all.top, all.left), kept.stays, (now.top, now.left))) }
+                    if !kept.goes.is_empty() { goes.push(s.told(text, name, (all.top, all.left), kept.goes, (now.top, now.left))) }
+                }
+                if stays.is_empty() || goes.is_empty() || stays == goes || items.len() >= MOST_RULES {
+                    new.parts.push(SlidPart { areas: after, texts: if stays.is_empty() { goes } else { stays } })
+                } else {
+                    let moved: Vec<sheet_model.Area> = []
+                    for area in kept.goes { if s.area(area) is .Some(own) { moved.push(own) } }
+                    for (own, texts) in [(kept.new_stays.clone(), stays), (moved, goes)] {
+                        let first = around(own) ?? now
+                        let told: Vec<str> = []
+                        for text in texts { told.push(told_for(text, (now.top, now.left), (first.top, first.left))) }
+                        new.parts.push(SlidPart { areas: own.clone(), texts: told })
+                    }
+                }
+            }
+        }
+        found.slid.push(new)
+    }
+    for table in e.tables(sheet)? {
+        let data = table.data() ?? continue
+        // Only the row counts: the column of the formula stays the same.
+        data.right = data.left
+        let new = s.area(data) ?? continue
+        let kept = KeptCells {}
+        s.sort_out(data, mut kept)
+        for area in kept.goes { kept.stays.push(area) }
+        let tree = e.tree(table.part)?
+        let own: view office_files.Xml = e.file.package.trees[tree]
+        for formula in formulas_in(own, own.root(), ["calculatedColumnFormula"]) {
+            let text = s.told(own.text(formula), name, (data.top, data.left), kept.stays, (new.top, new.left))
+            found.tables.push((table.part.clone(), formula, text))
+        }
+    }
+    found
+}
+
+/// Brings the rules of a sheet to where their cells are now.
+fn Editor.store_slid(mut e: Editor, sheet: u64, rules: [SlidRule]) fails { Error } {
+    if rules.len == 0 { return }
+    let at = e.change_frame(sheet)?
+    store_parts(mut e.file.texts[at].frame, rules) catch { office_files.Error { message } => fail error(message) }
+    count_checks(mut e.file.texts[at].frame)
+}
+
+fn store_parts(mut x: office_files.Xml, rules: [SlidRule]) fails { office_files.Error } {
+    let ids: Option<RuleIds> = .None
+    for i in 0..rules.len {
+        let own: view SlidRule = rules[i]
+        if own.parts.is_empty() {
+            drop_rule(mut x, own.item)
+            continue
+        }
+        // The copy is made while the rule is as it was.
+        let items: Vec<office_files.NodeId> = [own.item]
+        if own.parts.len() > 1 {
+            let known = ids ?? RuleIds.of(x)
+            let copy = x.clone_subtree(own.item)?
+            x.insert_after(own.item, copy)
+            let stands = known.make_own(mut x, own.kind, copy)
+            ids = .Some(known)
+            if stands { items.push(copy) } else {
+                // The other half of a data bar stays one, with all cells.
+                x.detach(copy)
+                let areas = own.parts[0].areas.clone()
+                for area in own.parts[1].areas { areas.push(area) }
+                set_rule_areas(mut x, own.item, list_of(areas))
+                continue
+            }
+        }
+        for n in 0..items.len() {
+            let part: view SlidPart = own.parts[n]
+            let list = list_of(part.areas)
+            if (rule_areas(x, items[n]) ?? "") != list { set_rule_areas(mut x, items[n], list) }
+            let nodes = formulas_in(x, items[n], RULE_FORMULAS)
+            for k in 0..std.num.min(nodes.len(), part.texts.len()) { if x.text(nodes[k]) != part.texts[k] { x.set_text(nodes[k], part.texts[k]) } }
+        }
+    }
+}
+
+// The operations
+
+/// Adds cells, or deletes some. The others in their rows or columns make room, or close the gap.
+fn Editor.change_cells(mut e: Editor, op: CellShift, is_delete: bool) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    if area.is_all_rows() && area.is_all_cols() { fail error("These are all cells of the sheet. Give the exact range.") }
+    // Whole rows and columns can only go one way.
+    let is_across = !area.is_all_cols() && (op.is_across || area.is_all_rows())
+    let way: Way = if is_delete { if is_across { .Left } else { .Up } } else if is_across { .Right } else { .Down }
+    e.slide(sheet, Slide.of(area, way), .None)?
+    let verb = if is_delete { "Deleted" } else { "Inserted" }
+    let after = match way { .Down => "below it went down", .Up => "below it went up", .Right => "to the right of it made room", .Left => "to the right of it closed the gap" }
+    "$verb ${e.name_of(sheet, area)}. What was $after."
+}

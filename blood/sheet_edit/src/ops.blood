@@ -23,6 +23,9 @@ pub enum Action {
     DeleteRows(RowChange)
     InsertColumns(ColumnChange)
     DeleteColumns(ColumnChange)
+    /// Some cells, while those beside them stay.
+    InsertCells(CellShift)
+    DeleteCells(CellShift)
     AddSheet(NewSheet)
     RenameSheet(SheetRename)
     DeleteSheet(str)
@@ -50,9 +53,12 @@ pub enum Action {
     AutoFilter(FilterChange)
     AddTable(NewTable)
     ResizeTable(TableSize)
+    AddTableRows(TableRows)
+    DeleteTableRows(TableRows)
     ChangeTable(TableChange)
     AddTableColumn(NewTableColumn)
     DeleteTableColumn(TableColumnName)
+    RenameTableColumn(ColumnNaming)
     /// Leaves the cells and takes the table away.
     DeleteTable(str)
     ConditionalFormat(NewCondition)
@@ -175,6 +181,13 @@ pub struct RowChange {
     pub sheet: Option<str> = .None
     pub at: u32
     pub count: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct CellShift {
+    pub cells: CellRange
+    /// Whether the cells after them go right and left, instead of down and up.
+    pub is_across: bool = false
 }
 
 @derive(Eq)
@@ -402,6 +415,17 @@ pub struct NewTable {
 @derive(Eq)
 pub struct TableSize { pub name: str, pub range: str }
 
+/// Rows of a table that come or go.
+@derive(Eq)
+pub struct TableRows {
+    pub name: str
+    /// The first row, counted from 1 without the names of the columns. New rows go before it, or else to the end.
+    pub at: Option<u32> = .None
+    pub count: Option<u32> = .None
+    /// Whether the cells below the table make room too when nothing is in the way.
+    pub push: bool = false
+}
+
 @derive(Eq)
 pub struct TableChange {
     pub name: str
@@ -430,6 +454,10 @@ pub struct NewTableColumn {
 
 @derive(Eq)
 pub struct TableColumnName { pub name: str, pub column: str }
+
+/// Another name for a column of the table `name`.
+@derive(Eq)
+pub struct ColumnNaming { pub name: str, pub column: str, pub new_name: str }
 
 /// When a conditional format is shown.
 @derive(Eq)

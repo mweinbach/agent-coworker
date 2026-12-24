@@ -6,7 +6,13 @@ const EXTENDED: [str; 3] = ["conditionalFormattings", "dataValidations", "sparkl
 
 /// What a rule is, which says where it belongs on its new sheet.
 @derive(Copy, Eq, Show)
-enum RuleKind { Format, Check, Extended }
+enum RuleKind {
+    Format
+    Check
+    Extended
+    /// Cells whose mistakes Excel shall not point out.
+    Ignored
+}
 
 /// A rule and what a move does to it.
 struct MovedRule {
@@ -71,7 +77,9 @@ fn rule_items(x: office_files.Xml) -> Vec<(RuleKind, office_files.NodeId)> {
 /// What a move does to the rules of a sheet. Those that stay as they are aren't in the list.
 fn Cut.moved_rules(cut: Cut, x: office_files.Xml, sheet: u64, relocation: sheet_formulas.Relocation, name: str) -> Vec<MovedRule> {
     let found: Vec<MovedRule> = []
-    for (kind, item) in rule_items(x) {
+    let items = rule_items(x)
+    if x.child(x.root(), "ignoredErrors") is .Some(list) { for item in x.elements(list) { items.push((.Ignored, item)) } }
+    for (kind, item) in items {
         let own = MovedRule { kind, item }
         if rule_areas(x, item) is .Some(list) {
             let areas = areas_in(list)
@@ -116,13 +124,7 @@ fn Editor.split_rules(mut e: Editor, cut: Cut, sheet: u64, relocation: sheet_for
 fn Cut.apply_rules(
     cut: Cut, mut x: office_files.Xml, rules: [MovedRule], relocation: sheet_formulas.Relocation, name: str,
 ) -> Vec<Piece> fails { office_files.Error } {
-    // Data bars have a second half among the extensions, which they know by a number.
-    let linked: std.BTreeSet<str> = std.BTreeSet.new()
-    for node in formulas_in(x, x.root(), ["id"]) { let _ = linked.insert(x.text(node)) }
-    let used: std.BTreeSet<str> = std.BTreeSet.new()
-    for id in linked.to_vec_cloned() { let _ = used.insert(id.clone()) }
-    for (_, item) in rule_items(x) { for rule in x.elements(item) { if x.attr(rule, "id") is .Some(id) { let _ = used.insert(id) } } }
-    let next: u64 = 1
+    let ids = RuleIds.of(x)
     let pieces: Vec<Piece> = []
     for i in 0..rules.len {
         let own: view MovedRule = rules[i]
@@ -153,16 +155,8 @@ fn Cut.apply_rules(
         }
         // A rule that goes as a whole keeps its place in the order when it stays on its sheet.
         if is_whole && cut.is_same_sheet() { continue }
-        if !is_whole && own.kind == .Format { for rule in x.elements(going) { x.remove_all(rule, ["extLst"]) } }
-        if !is_whole && own.kind == .Extended {
-            let is_half = false
-            for rule in x.elements(going) {
-                if x.local(rule) != "cfRule" { continue }
-                let .Some(id) = x.attr(rule, "id") else { continue }
-                if linked.contains(id) { is_half = true }
-                x.set_attr(rule, "id", free_id(id, mut used, mut next))
-            }
-            if is_half {
+        if !is_whole {
+            if !ids.make_own(mut x, own.kind, going) {
                 x.detach(going)
                 continue
             }
@@ -170,6 +164,38 @@ fn Cut.apply_rules(
         pieces.push(Piece { kind: own.kind, lists: if own.kind == .Extended { lists_around(x, going) } else { [] }, item: going })
     }
     pieces
+}
+
+/// The numbers that rules among the extensions have.
+struct RuleIds {
+    /// Data bars have a second half among the extensions, which they know by a number.
+    linked: std.BTreeSet<str>
+    used: std.BTreeSet<str>
+    next: u64 = 1
+}
+
+fn RuleIds.of(x: office_files.Xml) -> RuleIds {
+    let ids = RuleIds { linked: std.BTreeSet.new(), used: std.BTreeSet.new() }
+    for node in formulas_in(x, x.root(), ["id"]) {
+        let _ = ids.linked.insert(x.text(node))
+        let _ = ids.used.insert(x.text(node))
+    }
+    for (_, item) in rule_items(x) { for rule in x.elements(item) { if x.attr(rule, "id") is .Some(id) { let _ = ids.used.insert(id) } } }
+    ids
+}
+
+/// Makes a copy of a rule one of its own. False when it is only the second half of another one, which it can't be without that.
+fn RuleIds.make_own(mut ids: RuleIds, mut x: office_files.Xml, kind: RuleKind, copy: office_files.NodeId) -> bool {
+    if kind == .Format { for rule in x.elements(copy) { x.remove_all(rule, ["extLst"]) } }
+    if kind != .Extended { return true }
+    let is_half = false
+    for rule in x.elements(copy) {
+        if x.local(rule) != "cfRule" { continue }
+        let .Some(id) = x.attr(rule, "id") else { continue }
+        if ids.linked.contains(id) { is_half = true }
+        x.set_attr(rule, "id", free_id(id, mut ids.used, mut ids.next))
+    }
+    !is_half
 }
 
 /// The extension that an item is in, and the lists between them, from the outside in.
@@ -218,8 +244,8 @@ fn drop_rule(mut x: office_files.Xml, item: office_files.NodeId) {
     drop_rule(mut x, list)
 }
 
-const RULE_LISTS: [str; 7] = [
-    "dataValidations", "conditionalFormattings", "sparklines", "sparklineGroup", "sparklineGroups", "ext", "extLst",
+const RULE_LISTS: [str; 8] = [
+    "ignoredErrors", "dataValidations", "conditionalFormattings", "sparklines", "sparklineGroup", "sparklineGroups", "ext", "extLst",
 ]
 
 /// Puts rules that go along where they belong on their new sheet.
@@ -289,6 +315,10 @@ fn put_rule(mut x: office_files.Xml, piece: Piece) {
         .Format => x.insert_ordered(root, piece.item, sheet_files.ORDER)
         .Check => {
             let list = x.ensure(root, "dataValidations", sheet_files.ORDER)
+            x.append(list, piece.item)
+        }
+        .Ignored => {
+            let list = x.ensure(root, "ignoredErrors", sheet_files.ORDER)
             x.append(list, piece.item)
         }
         .Extended => {

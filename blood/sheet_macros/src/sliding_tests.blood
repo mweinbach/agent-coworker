@@ -1,0 +1,131 @@
+/// Cells and rows of tables that macros add or delete, and what names these cells.
+namespace sheet_macros
+
+/// Formulas on two sheets, a name and a chart that cover the numbers of the table `Stock`, or a part of them.
+const COVERS: str = "Set t = Worksheets(\"Other\").ListObjects(1): Set o = Worksheets(\"Other\"): Set d = Worksheets(\"More\")
+d.Range(\"A1\").Formula = \"=SUM(Other!C3:C6)\": d.Range(\"A2\").Formula = \"=SUM(Other!C3:C5)\": d.Range(\"A3\").Formula = \"=COUNTA(Other!B2:B6)\": o.Range(\"J1\").Formula = \"=MAX(C3:C6)\"
+ActiveWorkbook.Names.Add \"Pieces\", \"=Other!$$C$$3:$$C$$6\"
+Set c = d.ChartObjects.Add(200, 10, 300, 200).Chart
+c.SeriesCollection.NewSeries.Values = o.Range(\"C3:C6\")
+"
+
+/// Prints the place of the table, the formulas with the first result, the name, and the chart.
+const SAYS: str = "
+Debug.Print t.Range.Address(0, 0) & \" \" & d.Range(\"A1\").Formula & \"=\" & d.Range(\"A1\").Value & \" \" & d.Range(\"A2\").Formula & \" \" & d.Range(\"A3\").Formula & \" \" & o.Range(\"J1\").Formula & \" \" & Replace(ActiveWorkbook.Names(\"Pieces\").RefersTo & \" \" & c.SeriesCollection(1).Formula, \"$$\", \"\")"
+
+/// What [[SAYS]] prints when the name and the chart cover the same cells as the first formula.
+fn covers(table: str, all: str, sum: str, part: str, names: str) -> str {
+    "$table =SUM(Other!$all)=$sum =SUM(Other!$part) =COUNTA(Other!$names) =MAX($all) =Other!$all =SERIES(,,Other!$all,1)"
+}
+
+/// Runs macros after [[COVERS]] and compares what they and [[SAYS]] print.
+fn wrong_covers(list: [(str, str)]) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let out = ""
+    for (code, wanted) in list {
+        let own = on_lists("$COVERS$code$SAYS")?
+        if own != wanted { out.push("$code\n  made: $own\n  not:  $wanted\n\n") }
+    }
+    out
+}
+
+test "ranges and charts over a column of a table grow with its rows" {
+    provide { std.sys.Host } {
+        assert wrong_covers([
+            ("t.ListRows.Add", covers("B2:E7", "C3:C7", "25", "C3:C5", "B2:B7"))
+            ("t.ListRows.Add.Range(1, 2).Value = 100", covers("B2:E7", "C3:C7", "125", "C3:C5", "B2:B7"))
+            ("t.ListRows.Add 1", covers("B2:E7", "C3:C7", "25", "C4:C6", "B2:B7"))
+            ("t.ListRows.Add 2", covers("B2:E7", "C3:C7", "25", "C3:C6", "B2:B7"))
+            ("t.ListRows.Add 5, True", covers("B2:E7", "C3:C7", "25", "C3:C5", "B2:B7"))
+            ("t.Resize o.Range(\"B2:E9\")", covers("B2:E9", "C3:C9", "25", "C3:C5", "B2:B9"))
+            ("t.ShowTotals = True: t.ListRows.Add", covers("B2:E8", "C3:C7", "25", "C3:C5", "B2:B7"))
+            ("For i = 1 To 3: t.ListRows.Add: Next", covers("B2:E9", "C3:C9", "25", "C3:C5", "B2:B9"))
+        ])? == ""
+        // A formula that was written after the first new row grows with the second.
+        let again = "t.ListRows.Add: o.Range(\"K1\").Formula = \"=SUM(C3:C7)\": t.ListRows.Add: Debug.Print o.Range(\"K1\").Formula"
+        assert on_lists("$COVERS$again")? == "=SUM(C3:C8)"
+    }
+}
+
+test "ranges and charts shrink with the rows of a table" {
+    provide { std.sys.Host } {
+        assert wrong_covers([
+            ("t.ListRows(1).Delete", covers("B2:E5", "C3:C5", "20", "C3:C4", "B2:B5"))
+            ("t.ListRows(4).Delete", covers("B2:E5", "C3:C5", "16", "C3:C5", "B2:B5"))
+        ])? == ""
+    }
+}
+
+test "ranges and charts follow the columns of a table" {
+    provide { std.sys.Host } {
+        assert wrong_covers([
+            ("t.ListColumns.Add 1", covers("B2:F6", "D3:D6", "25", "D3:D5", "C2:C6"))
+            ("t.ListColumns(1).Delete", covers("B2:D6", "B3:B6", "25", "B3:B5", "#REF!"))
+        ])? == ""
+    }
+}
+
+test "ranges and charts follow cells that are put in or taken out" {
+    provide { std.sys.Host } {
+        assert wrong_covers([
+            ("o.Range(\"B4:E4\").Insert", covers("B2:E7", "C3:C7", "25", "C3:C6", "B2:B7"))
+            ("o.Range(\"B1:E1\").Insert", covers("B3:E7", "C4:C7", "25", "C4:C6", "B3:B7"))
+            ("o.Range(\"C2:C8\").Insert xlToRight", covers("B2:F6", "D3:D6", "25", "D3:D5", "B2:B6"))
+            ("o.Range(\"B4:E5\").Delete", covers("B2:E4", "C3:C4", "14", "C3:C3", "B2:B4"))
+        ])? == ""
+        let torn = "! Only a part of table \"Stock\" in B2:E6 would move. Choose cells over all of it, or whole rows or columns."
+        assert wrong_prints([("t.Parent.Range(\"C4\").Insert", torn.clone()), ("t.Parent.Range(\"C4\").Delete", torn)])? == ""
+    }
+}
+
+test "cells below a table go up with its rows" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("t.ListRows(1).Delete: Debug.Print t.Parent.Range(\"B9\").Value & \"|\" & t.Parent.Range(\"B10\").Value", "below|")
+            ("t.DataBodyRange.Delete: Debug.Print t.Range.Address(0, 0) & \"|\" & t.Parent.Range(\"B7\").Value", "B2:E3|below")
+            (
+                "t.Parent.Range(\"B7\").Value = \"next\": t.ListRows.Add: Debug.Print t.Range.Address(0, 0) & \"|\" & t.Parent.Range(\"B8\").Value & \"|\" & t.Parent.Range(\"B11\").Value & t.Parent.Range(\"B10\").Value",
+                "B2:E7|next|below"
+            )
+            // Only the table gets shorter when its duplicates go.
+            (
+                "t.Parent.Range(\"B4:D4\").Value = t.Parent.Range(\"B3:D3\").Value: t.Range.RemoveDuplicates 1, xlYes: Debug.Print t.Range.Address(0, 0) & \"|\" & t.Parent.Range(\"B10\").Value",
+                "B2:E5|below"
+            )
+        ])? == ""
+    }
+}
+
+test "ranges that a macro holds follow the cells" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("Set r = t.Parent.Range(\"C5\"): t.ListRows(1).Delete: Debug.Print r.Address(0, 0) & \" \" & r.Value", "C4 2")
+            ("Set r = t.Parent.Range(\"B10\"): t.ListRows(1).Delete: Debug.Print r.Address(0, 0) & \" \" & r.Value", "B9 below")
+            ("Set r = t.Parent.Range(\"C5\"): t.ListRows.Add 1: Debug.Print r.Address(0, 0) & \" \" & r.Value", "C6 2")
+            ("Set r = t.Parent.Range(\"C5\"): t.ListColumns(1).Delete: Debug.Print r.Address(0, 0) & \" \" & r.Value", "B5 2")
+            (
+                "Set r = d.Range(\"B3\"): d.Range(\"B2:B4\").Insert xlDown: Debug.Print r.Address(0, 0) & \" \" & r.Value: d.Range(\"B1\").Delete: Debug.Print r.Address(0, 0) & \" \" & r.Value: d.Range(\"A5\").Delete xlToLeft: Debug.Print r.Address(0, 0) & \" \" & r.Value",
+                "B6 Oslo\nB5 Oslo\nA5 Oslo"
+            )
+        ])? == ""
+    }
+}
+
+test "a refused move of cells leaves everything as it was" {
+    provide { std.sys.Host } {
+        assert on_lists(
+            "On Error Resume Next: t.Parent.Range(\"B1:C1\").Insert: Debug.Print Err.Number & \" \" & t.Range.Address(0, 0) & \" \" & t.Parent.Range(\"H2\").Formula: t.ListRows.Add: Debug.Print t.Range.Address(0, 0)",
+        )? == "1004 B2:E6 =SUM(Stock[Count])\nB2:E7"
+    }
+}
+
+test "a sort leaves hidden rows where they are" {
+    provide { std.sys.Host } {
+        let show = "\nFor i = 3 To 6: s = s & t.Parent.Cells(i, 2).Value & IIf(t.Parent.Rows(i).Hidden, \"* \", \" \"): Next: Debug.Print Trim(s)"
+        assert wrong_prints([
+            ("t.Parent.Rows(4).Hidden = True: t.Parent.Range(\"B2:E6\").Sort t.Parent.Range(\"B2\"), xlAscending, Header:=xlYes$show", "Nails Bolts* Nuts Tacks")
+            ("t.Range.AutoFilter 2, \">4\": t.Sort.SortFields.Add t.ListColumns(1).Range, xlSortOnValues, xlDescending: t.Sort.Apply$show", "Tacks Nuts Nails* Bolts")
+            // The key is counted and calculated as before.
+            ("t.Parent.Rows(4).Hidden = True: t.Range.Sort t.Range(1, 4), xlDescending, Header:=xlYes: Debug.Print t.Range(4, 4).Formula & t.Range(3, 4).Formula$show", "=C5*D5=C4*D4\nTacks Bolts* Nails Nuts")
+        ])? == ""
+    }
+}

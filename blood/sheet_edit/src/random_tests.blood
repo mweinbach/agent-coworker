@@ -61,6 +61,7 @@ fn Editor.random_op(e: Editor, mut r: Random) -> str {
     if e.has_pivots() && r.one_in(2) { return e.random_pivot_op(mut r) }
     if r.one_in(5) { return e.random_drawing(mut r) }
     if r.one_in(20) { return random_macros(mut r) }
+    if r.one_in(8) { return e.random_slide(mut r) }
     let range = e.random_range(mut r, .With)
     match r.below(35) {
         0 | 1 | 2 => {

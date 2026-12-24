@@ -451,7 +451,11 @@ test "sorting moves rich text links and notes with their row" {
     assert box.contains("<x:Row>2</x:Row>") && box.contains("1, 15, 2, 2, 3, 31, 6, 1")
     let wide = budget()?
     let _ = wide.does(r#"{"op":"link","range":"Budget!A2:A3","address":"https://example.com"}"#)?
-    let why = wide.failure(sort)
+    // Both rows go down by one, and the link with them. Sorted by name they are torn apart.
+    let start = wide.version()
+    let _ = wide.does(sort)?
+    assert wide.part(SHEET1)?.contains(r#"<hyperlink ref="A3:A4""#) && wide.restore(start)
+    let why = wide.failure(sort.replace("\"column\":\"B\"", "\"column\":\"A\""))
     assert why.contains("The link on A2:A3") && why.contains("link each cell on its own")
 }
 

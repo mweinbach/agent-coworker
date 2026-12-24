@@ -1,0 +1,49 @@
+/// What of a copied sheet is about its own cells, not about those of the original.
+namespace sheet_edit
+
+/// Small charts of the copy show its own cells, like its large ones, as their file always names the sheet. A name for the whole
+/// workbook that leads to the original is made again for the copy alone, as in Excel. Formulas, rules, links and texts of shapes that
+/// name the original go on doing so.
+fn Editor.follow_copy(mut e: Editor, copy: u64, old: str, new: str) fails { Error } {
+    let own = e.text(copy)?
+    let news: Vec<(office_files.NodeId, str)> = []
+    let frame: view office_files.Xml = e.file.texts[own].frame
+    for node in formulas_in(frame, frame.root(), ["f"]) {
+        let .Some(parent) = frame.parent(node) else { continue }
+        if frame.local(parent) != "sparkline" && frame.local(parent) != "sparklineGroup" { continue }
+        if own_sheet(frame.text(node), old, new) is .Some(text) { news.push((node, text)) }
+    }
+    if !news.is_empty() {
+        let _ = e.change_frame(copy)?
+        for (node, text) in news { e.file.texts[own].frame.set_text(node, text) }
+    }
+    let at = e.file.workbook
+    let made: Vec<(office_files.NodeId, str)> = []
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    let x: view office_files.Xml = e.file.package.trees[at]
+    let list = x.child(x.root(), "definedNames") ?? return
+    for item in x.elements(list) {
+        // Names of the original sheet are there for the copy already, and win over those of the workbook.
+        if x.whole(item, "localSheetId") == .Some(copy) { let _ = known.insert(std.text.lower(x.attr(item, "name") ?? "")) }
+    }
+    for item in x.elements(list) {
+        let name = std.text.lower(x.attr(item, "name") ?? "")
+        // Hidden names such as those of slicers and newer functions belong to the workbook.
+        if x.has_attr(item, "localSheetId") || name.starts_with("_xl") || known.contains(name) { continue }
+        if own_sheet(x.text(item), old, new) is .Some(text) { made.push((item, text)) }
+    }
+    if made.is_empty() { return }
+    e.old.frame = true
+    for (item, text) in made {
+        let own = e.file.package.trees[at].clone_shallow(item)
+        e.file.package.trees[at].set_attr(own, "localSheetId", "$copy")
+        e.file.package.trees[at].set_text(own, text)
+        e.file.package.trees[at].append(list, own)
+    }
+}
+
+/// A formula that names the copy where it named the original, or nothing when it doesn't.
+fn own_sheet(formula: str, old: str, new: str) -> Option<str> {
+    let out = ""
+    if sheet_formulas.rename_sheet_into(mut out, formula, old, .Some(new.clone())) { .Some(out) } else { .None }
+}

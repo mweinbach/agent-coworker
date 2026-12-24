@@ -15,6 +15,21 @@
 /// on cells, rows and columns.
 ///
 /// Different from Rust on purpose:
+/// - `insert_cells` and `delete_cells` move a block of cells down, up, right or left, `add_table_rows` and `delete_table_rows` change the
+///   rows of a table, and `rename_table_column` works without a row of names. Rust has none of these. Everything that names the cells
+///   follows, see `sliding`, and what would tear merged cells, an array, a table or a pivot table is refused.
+/// - A range, chart, name or rule over a whole column of a table grows with its rows. A table whose rows are all deleted keeps an empty
+///   one.
+/// - Columns of a table that come or go take what-if tables beside them and rules for whole columns along. Rust refuses the first and
+///   forgets the second.
+/// - An array that fills cells by itself is filled again when rows or columns go through it.
+/// - Names that count from the cell they are used in stay as they are when cells move.
+/// - Sorting leaves hidden rows and columns where they are, and so the borders of all cells. The rows of a group stay together, and
+///   only the highest groups are sorted. Notes and links go along with columns too, and links on several cells with their rows.
+/// - Cells that are cut and pasted take the marks for ignored mistakes along, and a range that may change on a protected sheet when all
+///   of it goes. Formulas whose name lost its cells to pasted ones are calculated again.
+/// - The small charts of a copied sheet show its own cells, and names of the workbook that lead to the original get a twin that belongs
+///   to the copy, as in Excel.
 /// - `resize_table` takes the row of totals along. Cells below it make room, and rows that the table loses have to be empty.
 ///   Rust refuses it.
 /// - A table that a formula names without brackets gets them, as files need them: `ROWS(Stock[])`. Such a formula has its value

@@ -1,0 +1,479 @@
+/// Blocks of cells that move down, up, right or left, rows of tables, and everything that names the cells.
+namespace sheet_edit
+
+/// Cells that make room or go away, or rows of a table.
+fn Editor.random_slide(e: Editor, mut r: Random) -> str {
+    if r.one_in(3) {
+        let (name, _) = e.random_table(mut r)
+        let own = "\"name\":${std.json.encode(name)}"
+        let count = r.pick(["", ",\"count\":2", ",\"count\":3"])
+        if r.one_in(3) { return "{\"op\":\"delete_table_rows\",$own,\"at\":${1 + r.below(4)}$count}" }
+        return "{\"op\":\"add_table_rows\",$own${r.pick(["", ",\"at\":1", ",\"at\":2", ",\"at\":3"])}$count${r.pick(["", ",\"push\":true"])}}"
+    }
+    let whole: WholeLines = if r.one_in(4) { .With } else { .Without }
+    let range = e.random_range(mut r, whole)
+    if r.one_in(2) { return "{\"op\":\"insert_cells\",\"range\":\"$range\",\"shift\":\"${r.pick(["down", "right"])}\"}" }
+    "{\"op\":\"delete_cells\",\"range\":\"$range\",\"shift\":\"${r.pick(["up", "left"])}\"}"
+}
+
+// A plain model
+
+/// Numbers in a few cells, and sums of blocks of them that follow the cells in the simplest way there is.
+struct PlainCells { places: Vec<(u32, u32, u64)>, sums: Vec<Option<sheet_model.Area>> }
+
+const PLAIN_ROWS: u32 = 9
+const PLAIN_COLS: u32 = 6
+
+/// Where a cell goes, or none when it is deleted.
+fn plain_place(area: sheet_model.Area, way: Way, row: u32, col: u32) -> Option<(u32, u32)> {
+    let is_across = way == .Right || way == .Left
+    let in_band = if is_across { row >= area.top && row <= area.bottom } else { col >= area.left && col <= area.right }
+    if !in_band { return .Some((row, col)) }
+    if way == .Down { return .Some((if row >= area.top { row + area.rows() } else { row }, col)) }
+    if way == .Right { return .Some((row, if col >= area.left { col + area.cols() } else { col })) }
+    if area.contains(row, col) { return .None }
+    if way == .Up { return .Some((if row > area.bottom { row - area.rows() } else { row }, col)) }
+    .Some((row, if col > area.right { col - area.cols() } else { col }))
+}
+
+/// The smallest block around the cells of another one after they moved. One that the moving cells tear stays where it is.
+fn plain_sum(area: sheet_model.Area, way: Way, own: sheet_model.Area) -> Option<sheet_model.Area> {
+    let is_across = way == .Right || way == .Left
+    let is_in = if is_across { own.top >= area.top && own.bottom <= area.bottom } else { own.left >= area.left && own.right <= area.right }
+    if !is_in { return .Some(own) }
+    let around: Option<sheet_model.Area> = .None
+    for row in own.top..=own.bottom {
+        for col in own.left..=own.right {
+            let (to_row, to_col) = plain_place(area, way, row, col) ?? continue
+            around = match around {
+                .None => .Some(sheet_model.Area.cell(to_row, to_col))
+                .Some(old) => .Some(sheet_model.Area.new(
+                    std.num.min(old.top, to_row), std.num.min(old.left, to_col), std.num.max(old.bottom, to_row), std.num.max(old.right, to_col),
+                ))
+            }
+        }
+    }
+    around
+}
+
+fn PlainCells.slide(mut p: PlainCells, area: sheet_model.Area, way: Way) {
+    let places: Vec<(u32, u32, u64)> = []
+    for (row, col, value) in p.places {
+        let (to_row, to_col) = plain_place(area, way, row, col) ?? continue
+        places.push((to_row, to_col, value))
+    }
+    p.places = places
+    let sums: Vec<Option<sheet_model.Area>> = []
+    for sum in p.sums { sums.push(match sum { .Some(own) => plain_sum(area, way, own), .None => .None }) }
+    p.sums = sums
+}
+
+/// Cuts cells and pastes them. Gives the sums that have only some of these cells, which Excel stretches by rules of its own.
+fn PlainCells.cut(mut p: PlainCells, from: sheet_model.Area, to: sheet_model.Area) -> Vec<u64> {
+    let places: Vec<(u32, u32, u64)> = []
+    for (row, col, value) in p.places {
+        if from.contains(row, col) { places.push((row - from.top + to.top, col - from.left + to.left, value)) } else if !to.contains(row, col) { places.push((row, col, value)) }
+    }
+    p.places = places
+    let torn: Vec<u64> = []
+    let sums: Vec<Option<sheet_model.Area>> = []
+    for i in 0..p.sums.len() {
+        let .Some(own) = p.sums[i] else { sums.push(.None); continue }
+        if from.covers(own) {
+            sums.push(.Some(sheet_model.Area.new(own.top - from.top + to.top, own.left - from.left + to.left, own.bottom - from.top + to.top, own.right - from.left + to.left)))
+        } else if from.touches(own) || to.touches(own) && !to.covers(own) {
+            sums.push(.Some(own))
+            torn.push(i)
+        } else { sums.push(if to.covers(own) { .None } else { .Some(own) }) }
+    }
+    p.sums = sums
+    torn
+}
+
+fn PlainCells.show(p: PlainCells, i: u64) -> str {
+    let area = p.sums[i] ?? return "#REF!"
+    let total: u64 = 0
+    for (row, col, value) in p.places { if area.contains(row, col) { total += value } }
+    "$total"
+}
+
+fn random_block(mut r: Random) -> sheet_model.Area {
+    let (top, left) = (r.below(PLAIN_ROWS.to_u64()).to_u32(), r.below(PLAIN_COLS.to_u64()).to_u32())
+    sheet_model.Area.new(top, left, top + r.below(4).to_u32(), left + r.below(3).to_u32())
+}
+
+/// Sums on another sheet, sums far to the right on the same rows, names and a chart, against the plain model.
+fn plain_session(seed: u64) -> str fails { Error } {
+    let r = Random { state: seed * 0x51_7cc1 + 3 }
+    let e = blank(2)?
+    let p = PlainCells { places: [], sums: [] }
+    let ops: Vec<str> = []
+    let value: u64 = 1
+    for row in 0..PLAIN_ROWS {
+        for col in 0..PLAIN_COLS {
+            value = value * 3 % 100_003
+            p.places.push((row, col, value))
+            ops.push("{\"op\":\"set\",\"range\":\"Page1!${sheet_model.Area.cell(row, col)}\",\"value\":$value}")
+        }
+    }
+    for i in 0..12 {
+        let area = random_block(mut r)
+        p.sums.push(.Some(area))
+        ops.push("{\"op\":\"set\",\"range\":\"Page2!A${i + 1}\",\"value\":\"=SUM(Page1!$area)\"}")
+        ops.push("{\"op\":\"define_name\",\"name\":\"Block_$i\",\"refers_to\":\"Page1!$area\"}")
+        ops.push("{\"op\":\"set\",\"range\":\"Page2!B${i + 1}\",\"value\":\"=SUM(Block_$i)\"}")
+    }
+    let _ = e.run_text(std.text.join(ops, ","))?
+    let log = ""
+    for call in 0..12 {
+        let area = random_block(mut r)
+        let is_cut = r.one_in(4)
+        let corner = random_block(mut r)
+        let to = sheet_model.Area.new(corner.top, corner.left, corner.top + area.rows() - 1, corner.left + area.cols() - 1)
+        if is_cut && to == area { continue }
+        let way: Way = match r.below(4) { 0 => .Down, 1 => .Right, 2 => .Up, _ => .Left }
+        let (op, shift) = match way { .Down => ("insert_cells", "down"), .Right => ("insert_cells", "right"), .Up => ("delete_cells", "up"), .Left => ("delete_cells", "left") }
+        let text = if is_cut { "{\"op\":\"move\",\"from\":\"Page1!$area\",\"to\":\"${sheet_model.Area.cell(to.top, to.left)}\"}" } else {
+            "{\"op\":\"$op\",\"range\":\"Page1!$area\",\"shift\":\"$shift\"}"
+        }
+        log.push("\n$text")
+        let _ = e.run_text(text) catch { Error { message } => return "seed $seed call $call: $message$log" }
+        if is_cut {
+            for i in p.cut(area, to) {
+                let formula = e.formula(1, "A${i + 1}")
+                p.sums[i] = if formula.contains("#REF!") { .None } else { .Some(e.place(formula.replace("SUM(", "").replace(")", ""), .None)?.1) }
+            }
+        } else { p.slide(area, way) }
+        for i in 0..p.sums.len() {
+            for col in ["A", "B"] {
+                let (found, wanted) = (e.shown(1, "$col${i + 1}"), p.show(i))
+                if found != wanted { return "seed $seed call $call: $col${i + 1} is $found, not $wanted; ${e.formula(1, "A${i + 1}")}$log" }
+            }
+        }
+        for (row, col, own) in p.places {
+            let found = e.shown(0, "${sheet_model.Area.cell(row, col)}")
+            if found != "$own" { return "seed $seed call $call: ${sheet_model.Area.cell(row, col)} is $found, not $own$log" }
+        }
+        let stale = e.stale()?
+        if stale != "" { return "seed $seed call $call: $stale$log" }
+    }
+    ""
+}
+
+test "sums and names follow moving cells as a plain model says" {
+    let problem = ""
+    for seed in 0..40 { if problem == "" { problem = plain_session(seed)? } }
+    assert problem == ""
+}
+
+test "a formula loses its value when pasted cells take those of its name" {
+    let e = blank(1)?
+    let _ = e.does(r#"{"op":"set","range":"Page1!A1","values":[[1,"=SUM(Block)",5],[2,3,6]]},{"op":"define_name","name":"Block","refers_to":"Page1!C1:C2"},{"op":"set","range":"Page1!E1","value":"=Block*2"}"#)?
+    assert e.row("Page1", "B1") == "11"
+    let _ = e.back_and_forth(r#"{"op":"move","from":"Page1!B1:B2","to":"C1"}"#)?
+    assert e.row("Page1", "C1:E1") == "#REF!||#REF!" && e.formula(0, "C1") == "SUM(Block)"
+}
+
+// Everything that names cells
+
+/// What a sheet has around its cells, each with the cells it is for and its formulas.
+fn Editor.around_cells(mut e: Editor, part: str) -> Vec<str> fails { Error } {
+    let own = e.part(part)?
+    let x = office_files.Xml.parse(own, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let out: Vec<str> = []
+    for node in x.descendants(x.root()) {
+        if !x.is_element(node) { continue }
+        let name = x.local(node)
+        if name == "f" || name == "formula" || name == "formula1" || name == "formula2" {
+            let is_rule = x.parent(node) is .Some(up) && x.local(up) != "c"
+            if is_rule { out.push("(${x.text(node)})") }
+            continue
+        }
+        let area = x.attr(node, "ref") ?? x.attr(node, "sqref") ?? continue
+        if name != "dimension" && name != "selection" { out.push("$name $area") }
+    }
+    out
+}
+
+const RICH_SHEET: str = r##"{"op":"set","range":"Budget!A1","values":[[1,2,3,4,5,6],[11,12,13,14,15,16],[21,22,23,24,25,26],[31,32,33,34,35,36],[41,42,43,44,45,46],[51,52,53,54,55,56]]},{"op":"merge","range":"Budget!C8:D8"},{"op":"conditional_format","range":"Budget!C2:D6","rule":{"type":"formula","formula":"=C2>$B$2"},"format":{"bold":true}},{"op":"validation","range":"Budget!C4:C6","type":"whole","value":1,"value2":"=D6"},{"op":"link","range":"Budget!D5","address":"#Budget!C6"},{"op":"note","range":"Budget!D4","text":"Look"},{"op":"auto_filter","range":"Budget!C1:D6"},{"op":"page_setup","sheet":"Budget","print_area":"C1:D8"},{"op":"allow_edits","sheet":"Budget","name":"Input","range":"C5:D6"},{"op":"define_name","name":"Block","refers_to":"Budget!C3:C5"},{"op":"define_name","name":"Near","refers_to":"=Budget!B3"},{"op":"add_chart","sheet":"Notes","type":"line","series":[{"values":"Budget!C2:C6"},{"values":"Budget!B2:D2"}]},{"op":"set","range":"Notes!A1","values":[["=SUM(Budget!C3:C5)","=SUM(Budget!B3:D5)","=Budget!C4","=SUM(Block)","=SUM(Budget!C:C)","=SUM(Budget!4:4)"]]}"##
+
+const RICH_ENDS: str = r#"<ignoredErrors><ignoredError sqref="C5:D5" numberStoredAsText="1"/></ignoredErrors><extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup type="column"><x14:sparklines><x14:sparkline><xm:f>Budget!C3:C6</xm:f><xm:sqref>D7</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst></worksheet>"#
+
+fn rich_book() -> Editor fails { Error } {
+    let e = new_book(["Budget", "Notes"])?
+    let _ = e.run_text(RICH_SHEET)?
+    e.reopened([Swap { part: SHEET1, old: "</worksheet>", new: RICH_ENDS }])?
+}
+
+fn series_of(e: Editor, sheet: u64) -> str {
+    let out: Vec<str> = []
+    for own in e.book.sheets[sheet].drawings {
+        if own.kind is .Chart(chart) { for plot in chart.view().plots { for series in plot.series { out.push(numbers(series.values)) } } }
+    }
+    std.text.join(out, " / ")
+}
+
+/// All that names the cells of the first sheet, in one line each: the sheet itself, names, the chart, and formulas on the other sheet.
+fn Editor.named(mut e: Editor) -> Vec<str> fails { Error } {
+    let notes: Vec<str> = []
+    for note in e.book.sheets[0].comments { notes.push("${sheet_model.Area.cell(note.row, note.col)}") }
+    let formulas: Vec<str> = []
+    for i in 0..6 {
+        let at = sheet_model.cell_name(0, i.to_u32())
+        formulas.push("${e.formula(1, at)}=${e.shown(1, at)}".replace("Budget!", ""))
+    }
+    [
+        "${std.text.join(e.around_cells(SHEET1)?, " ").replace("conditionalFormatting", "look").replace("dataValidation", "check")} note ${std.text.join(notes, " ")}"
+        e.texts("xl/workbook.xml", "definedName")?.replace("Budget!", "").replace("$", "").clone()
+        "${e.texts("xl/charts/chart1.xml", "f")?.replace("Budget!", "").replace("$", "")} ${series_of(e, 1)}"
+        std.text.join(formulas, " ")
+    ]
+}
+
+test "everything that names cells follows when some go down" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"Budget!C4:D5","shift":"down"}"#)?
+    assert e.named()? == [
+        r"protectedRange C7:D8 autoFilter C1:D8 mergeCell C10:D10 look C2:D8 (C2>$B$2) check C6:C8 (1) (D8) hyperlink D7 ignoredError C7:D7 (Budget!C3:C8) note D6"
+        r"C1:D8|C1:D10|C3:C7|B3"
+        r"C2:C8|B2:D2 13|23|-|-|33|43|53 / 12|13|14"
+        r"SUM(C3:C7)=99 SUM(B3:D5)=143 C6=33 SUM(Block)=99 SUM(C:C)=168 SUM(4:4)=134"
+    ]
+}
+
+test "everything that names cells follows when some go up" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"delete_cells","range":"Budget!C4:D5","shift":"up"}"#)?
+    assert e.named()? == [
+        r"protectedRange C4:D4 autoFilter C1:D4 mergeCell C6:D6 look C2:D4 (C2>$B$2) check C4 (1) (D6) (Budget!C3:C4) note "
+        r"C1:D4|C1:D6|C3:C3|B3"
+        r"C2:C4|B2:D2 13|23|53 / 12|13|14"
+        r"SUM(C3:C3)=23 SUM(B3:D5)=250 #REF!=#REF! SUM(Block)=23 SUM(C:C)=92 SUM(4:4)=241"
+    ]
+}
+
+test "everything that names cells follows when some go right" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"Budget!C3:D8","shift":"right"}"#)?
+    assert e.named()? == [
+        r"protectedRange E5:F6 autoFilter C1:D6 mergeCell E8:F8 look E3:F6 C2:D2 (C2>$B$2) check E4:E6 (1) (F6) hyperlink F5 ignoredError E5:F5 (Budget!E3:E6) note F4"
+        r"C1:D6|C1:D8|E3:E5|B3"
+        r"C2:C6|B2:D2 13|-|-|-|- / 12|13|14"
+        r"SUM(E3:E5)=99 SUM(B3:F5)=297 E4=33 SUM(Block)=99 SUM(C:C)=16 SUM(4:4)=201"
+    ]
+}
+
+test "everything that names cells follows when some go left" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"delete_cells","range":"Budget!C3:C5","shift":"left"}"#)?
+    assert e.named()? == [
+        r"protectedRange C5 C6:D6 autoFilter C1:D6 mergeCell C8:D8 look C3:C5 C2:D2 C6:D6 (C2>$B$2) check C6 (1) (D8) hyperlink C5 ignoredError C5 (Budget!C3:C6) note C4"
+        r"C1:D6|C1:D8|#REF!|B3"
+        r"C2:C6|B2:D2 13|24|34|44|53 / 12|13|14"
+        r"SUM(#REF!)=#REF! SUM(B3:C5)=198 #REF!=#REF! SUM(Block)=#REF! SUM(C:C)=171 SUM(4:4)=168"
+    ]
+}
+
+test "array formulas and shared formulas keep their cells" {
+    let e = new_book(["Budget"])?
+    let _ = e.run_text(r#"{"op":"set","range":"A1","values":[[1,2,3],[4,5,6],[7,8,9]]},{"op":"set","range":"E1:E3","value":"=A1:A3*2","array":true},{"op":"set","range":"G1:G3","value":"=SUM(A1:C1)"},{"op":"set","range":"I1","value":"=SEQUENCE(3)*A1"}"#)?
+    let start = e.version()
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"E1:I1","shift":"down"}"#)?
+    assert e.formula(0, "E2") == "A1:A3*2" && e.row("Budget", "E1:E4") == "|2|8|14"
+    assert e.formula(0, "G3") == "SUM(A2:C2)" && e.row("Budget", "G1:G4") == "|6|15|24"
+    assert e.formula(0, "I2") == "SEQUENCE(3)*A1" && e.row("Budget", "I1:I5") == "|1|2|3|"
+    assert e.refusal(r#"{"op":"insert_cells","range":"E3","shift":"down"}"#) == "The formula in E2 fills E2:E4, which cannot be split. Clear it first."
+    // One that fills as many cells as it needs moves on its own.
+    let _ = e.back_and_forth(r#"{"op":"delete_cells","range":"A1","shift":"up"},{"op":"insert_cells","range":"I3","shift":"down"}"#)?
+    assert e.formula(0, "I2") == "SEQUENCE(3)*#REF!" && e.row("Budget", "I1:I5") == "|#REF!|#REF!|#REF!|"
+    assert e.restore(start)
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"I2","shift":"down"}"#)?
+    assert e.row("Budget", "I1:I5") == "1|2|3||"
+    // Formulas that share their text part when only some of the cells that they name move.
+    assert e.restore(start)
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"A2:C2","shift":"down"}"#)?
+    assert e.formula(0, "G1") == "SUM(A1:C1)" && e.formula(0, "G2") == "SUM(A3:C3)" && e.formula(0, "G3") == "SUM(A4:C4)"
+}
+
+test "moving cells never tear what belongs together" {
+    let e = costs()?
+    let _ = e.run_text(r#"{"op":"merge","range":"Budget!F5:G6"},{"op":"create_pivot","source":"Costs","at":"Notes!C3","rows":["Item"],"values":["Qty"]}"#)?
+    let before = e.lines()
+    let table = "Only a part of table \"Costs\" in A1:D4 would move. Choose cells over all of it, or whole rows or columns."
+    assert e.refusal(r#"{"op":"insert_cells","range":"Budget!B2","shift":"down"}"#) == table
+    assert e.refusal(r#"{"op":"delete_cells","range":"Budget!B3:C3","shift":"up"}"#) == table
+    assert e.refusal(r#"{"op":"insert_cells","range":"Budget!A3:A3","shift":"right"}"#) == table
+    let merged = "The merged cells F5:G6 cannot be split. Unmerge them first, or change whole rows or columns."
+    assert e.refusal(r#"{"op":"insert_cells","range":"Budget!F2","shift":"down"}"#) == merged
+    assert e.refusal(r#"{"op":"delete_cells","range":"Budget!E5","shift":"left"}"#) == merged
+    let pivot = "The pivot table \"PivotTable1\" in C3:D7 cannot be split. Change its fields instead, or delete all of it."
+    assert e.refusal(r#"{"op":"insert_cells","range":"Notes!C1","shift":"down"}"#) == pivot
+    assert e.refusal(r#"{"op":"delete_cells","range":"Notes!C5:D5","shift":"up"}"#) == pivot
+    assert e.lines() == before
+    // All of them move when all of their columns do.
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"Budget!A1:G2","shift":"down"},{"op":"insert_cells","range":"Notes!C1:D1","shift":"down"}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A3:D6" && "${e.book.sheets[0].merges[0]}" == "F7:G8"
+    assert "${e.book.sheets[1].pivots[0].area}" == "C4:D8" && e.formula(0, "F4") == "SUM(Costs[Total])" && e.row("Budget", "F4") == "421"
+}
+
+test "cells cannot be pushed off the sheet" {
+    let e = new_book(["Budget"])?
+    let _ = e.run_text(r#"{"op":"set","range":"B1048576","value":1},{"op":"set","range":"XFD2","value":2}"#)?
+    assert e.refusal(r#"{"op":"insert_cells","range":"B5","shift":"down"}"#) != ""
+    assert e.refusal(r#"{"op":"insert_cells","range":"A2","shift":"right"}"#) != ""
+    assert e.refusal(r#"{"op":"insert_cells","range":"A1:XFD1048576","shift":"down"}"#) != ""
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"A5","shift":"down"},{"op":"insert_cells","range":"A3:A9","shift":"right"}"#)?
+    let _ = e.back_and_forth(r#"{"op":"delete_cells","range":"A2:C2","shift":"left"},{"op":"delete_cells","range":"B4:B9","shift":"up"}"#)?
+    assert e.row("Budget", "XFA2") == "2" && e.row("Budget", "B1048570") == "1"
+}
+
+test "form controls and drawings go with the cells below them" {
+    let e = with_controls()?
+    let start = e.version()
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"Budget!A3:C4","shift":"down"}"#)?
+    let cells = "$$B$$8 $$A$$2:$$A$$6"
+    assert e.control()? == [cells.clone(), cells.clone(), cells, "1 7 7", "2 9 8", "1 7 7", "2 9 8", "1, 5, 7, 7, 2, 6, 9, 8"]
+    assert e.restore(start)
+    // It is wider than the cells that move, so it stays, as in Excel. The cells that it uses still go.
+    let _ = e.back_and_forth(r#"{"op":"insert_cells","range":"Budget!B3:B4","shift":"down"}"#)?
+    assert e.control()?[0] == "$$B$$8 $$A$$2:$$A$$4" && e.control()?.slice(3, 5) == ["1 5 7", "2 7 8"]
+}
+
+// Rows of tables
+
+/// The table `Costs` in A1:D4 with cells next to it and below it, and everything that covers one of its columns.
+fn covered() -> Editor fails { Error } {
+    let e = costs()?
+    let _ = e.run_text(r#"{"op":"set","range":"Budget!A7","values":[["below",7]]},{"op":"set","range":"Budget!F7","value":"beside"},{"op":"set","range":"Budget!H1","values":[["=SUM(B2:B4)"],["=COUNTA(A1:A4)"],["=SUM(B2:B3)"],["=B4"],["=SUM(B:B)"]]},{"op":"define_name","name":"Prices","refers_to":"Budget!C2:C4"},{"op":"define_name","name":"Block","refers_to":"Budget!A1:D4"},{"op":"set","range":"Notes!A1","values":[["=SUM(Prices)"],["=SUM(Budget!D2:D4)"],["=ROWS(Block)"]]},{"op":"add_chart","sheet":"Notes","type":"line","categories":"Budget!A2:A4","series":[{"name":"Budget!B1","values":"Budget!B2:B4"},{"values":"Budget!B2:B3"}]},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"cell","operator":">","value":3},"format":{"bold":true}},{"op":"validation","range":"Budget!B2:B4","type":"whole","value":0,"value2":99},{"op":"format","range":"Budget!C2:C4","number_format":"0.0"}"#)?
+    e
+}
+
+/// The ranges that cover a column of the table, and what is around it.
+fn Editor.cover(mut e: Editor) -> str fails { Error } {
+    let rules: Vec<str> = []
+    for line in e.around_cells(SHEET1)? { if line.starts_with("cond") || line.starts_with("dataV") { rules.push(line[line.find(" ") ?? 0..line.len()].trim().clone()) } }
+    let formulas: Vec<str> = []
+    for at in ["H1", "H2", "H3", "H4"] { formulas.push(e.formula(0, at)) }
+    let names = e.texts("xl/workbook.xml", "definedName")?
+    "${e.book.sheets[0].tables[0].area} ${std.text.join(formulas, " ")} ${e.formula(1, "A2")} ${std.text.join(rules, " ")} $names ${e.texts("xl/charts/chart1.xml", "f")?}".replace("Budget!", "").replace("$", "").clone()
+}
+
+test "a row at the end of a table makes what covers a whole column grow" {
+    let e = covered()?
+    assert e.cover()? == "A1:D4 SUM(B2:B4) COUNTA(A1:A4) SUM(B2:B3) B4 SUM(D2:D4) B2:B4 B2:B4 C2:C4|A1:D4 B1|A2:A4|B2:B4|A2:A4|B2:B3"
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs"},{"op":"set","range":"Budget!A5:C5","values":[["Shelf",10,5]]}"#)?
+    assert e.cover()? == "A1:D5 SUM(B2:B5) COUNTA(A1:A5) SUM(B2:B3) B4 SUM(D2:D5) B2:B5 B2:B5 C2:C5|A1:D5 B1|A2:A5|B2:B5|A2:A5|B2:B3"
+    assert e.row("Budget", "A4:D8") == "Lamp|1|20.0|20|Shelf|10|5.0|50|||||below|7||||||"
+    assert "${e.row("Budget", "H1:H5")} && ${e.row("Notes", "A1:A3")}" == "17|5|6|1|24 && 175.5|471|5"
+}
+
+test "a row in a table makes room only as far as it has to" {
+    let e = covered()?
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs","at":2}"#)?
+    assert e.cover()? == "A1:D5 SUM(B2:B5) COUNTA(A1:A5) SUM(B2:B4) B5 SUM(D2:D5) B2:B5 B2:B5 C2:C5|A1:D5 B1|A2:A5|B2:B5|A2:A5|B2:B4"
+    assert e.row("Budget", "A2:D7") == "Desk|2|100.5|201||||0|Chair|4|50.0|200|Lamp|1|20.0|20|||||below|7||"
+    assert e.row("Budget", "F7:H7") == "beside||"
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs","at":1,"count":3,"push":true}"#)?
+    assert e.cover()? == "A1:D8 SUM(B2:B8) COUNTA(A1:A8) SUM(B5:B7) B8 SUM(D2:D8) B2:B8 B2:B8 C2:C8|A1:D8 B1|A2:A8|B2:B8|A2:A8|B5:B7"
+    assert e.row("Budget", "A1:D11") == "Item|Qty|Price|Total||||0||||0||||0|Desk|2|100.5|201||||0|Chair|4|50.0|200|Lamp|1|20.0|20|||||below|7||||||"
+}
+
+test "rows of a table go with the cells below them" {
+    let e = covered()?
+    let _ = e.back_and_forth(r#"{"op":"delete_table_rows","name":"Costs","at":2}"#)?
+    assert e.cover()? == "A1:D3 SUM(B2:B3) COUNTA(A1:A3) SUM(B2:B2) B3 SUM(D2:D3) B2:B3 B2:B3 C2:C3|A1:D3 B1|A2:A3|B2:B3|A2:A3|B2:B2"
+    assert "${e.row("Budget", "A1:D7")} && ${e.row("Budget", "F2:H7")}" == "Item|Qty|Price|Total|Desk|2|100.5|201|Lamp|1|20.0|20|||||||||below|7|||||| && 221||3|||2|||1|||10||||beside||"
+    assert e.refusal(r#"{"op":"delete_table_rows","name":"Costs","at":3}"#) == "Table \"Costs\" has 2 rows of data."
+    assert e.refusal(r#"{"op":"delete_table_rows","name":"Costs"}"#).starts_with("missing field `at`")
+    assert e.refusal(r#"{"op":"add_table_rows","name":"Costs","at":4}"#) == "\"at\" is between 1 and 3."
+    assert e.refusal(r#"{"op":"add_table_rows","name":"Costs","count":1048574}"#) == "The sheet has no room for so many rows."
+    let _ = e.back_and_forth(r#"{"op":"delete_table_rows","name":"Costs","at":1,"count":2}"#)?
+    assert e.cover()? == "A1:D2 SUM(B2:B2) COUNTA(A1:A2) SUM(B2:B2) #REF! SUM(D2:D2) B2 B2 C2:C2|A1:D2 B1|A2:A2|B2:B2|A2:A2|B2:B2"
+}
+
+test "rows of a table push its totals and keep the formulas of their neighbours" {
+    let e = covered()?
+    let _ = e.run_text(r#"{"op":"change_table","name":"Costs","totals":true,"column_totals":{"Total":"sum"}},{"op":"set","range":"Budget!C2:C4","value":"=SUM(B$2:B2)"},{"op":"set","range":"Budget!B4","value":"=SUM(B2:B3)"}"#)?
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs"}"#)?
+    // The running totals in the table still end in their own rows.
+    assert e.formula(0, "C4") == "SUM(B$$2:B4)" && e.formula(0, "C5") == "SUM(B$$2:B5)" && e.formula(0, "B4") == "SUM(B2:B3)"
+    assert e.formula(0, "D5") == "B5*C5" && e.formula(0, "D6").starts_with("SUBTOTAL(109,") && e.formula(0, "H1") == "SUM(B2:B5)"
+    assert "${e.book.sheets[0].tables[0].area}" == "A1:D6"
+    let _ = e.back_and_forth(r#"{"op":"delete_table_rows","name":"Costs","at":1,"count":4}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A1:D3" && e.formula(0, "D3").starts_with("SUBTOTAL(109,") && e.row("Budget", "A2:C2") == "||"
+}
+
+test "a table without names of columns gets rows too" {
+    let old = covered()?
+    let e = old.reopened([
+        Swap { part: "xl/tables/table1.xml", old: "ref=\"A1:D4\"", new: "ref=\"A2:D4\"" }
+        Swap { part: "xl/tables/table1.xml", old: "displayName=", new: "headerRowCount=\"0\" displayName=" }
+        Swap { part: "xl/tables/table1.xml", old: "<autoFilter ref=\"A2:D4\"/>", new: "" }
+    ])?
+    assert e.book.sheets[0].tables[0].header_rows == 0
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs","at":1}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A2:D5" && e.row("Budget", "A1:D3") == "Item|Qty|Price|Total||||0|Desk|2|100.5|201"
+    assert e.formula(0, "H1") == "SUM(B2:B5)" && e.formula(0, "H2") == "COUNTA(A1:A5)"
+    let _ = e.back_and_forth(r#"{"op":"add_table_rows","name":"Costs","count":2,"push":true}"#)?
+    assert "${e.book.sheets[0].tables[0].area}" == "A2:D7" && e.formula(0, "H1") == "SUM(B2:B7)" && e.row("Budget", "A9") == "below"
+}
+
+test "columns get other names and formulas follow" {
+    let rename = r#"{"op":"rename_table_column","name":"Costs","column":"Qty","new_name":"How [many]"}"#
+    for shows_names in [true, false] {
+        let old = covered()?
+        let swaps: Vec<Swap> = []
+        if !shows_names {
+            swaps.push(Swap { part: "xl/tables/table1.xml", old: "ref=\"A1:D4\"", new: "ref=\"A2:D4\"" })
+            swaps.push(Swap { part: "xl/tables/table1.xml", old: "displayName=", new: "headerRowCount=\"0\" displayName=" })
+            swaps.push(Swap { part: "xl/tables/table1.xml", old: "<autoFilter ref=\"A2:D4\"/>", new: "" })
+        }
+        let e = old.reopened(swaps)?
+        let _ = e.does(r#"{"op":"set","range":"Budget!J1","value":"=SUM(Costs[Qty])"},{"op":"set","range":"Budget!J2","value":"=Costs[@Qty]*2"}"#)?
+        let sum = e.row("Budget", "J1:J2")
+        let _ = e.back_and_forth(rename)?
+        assert e.formula(0, "J1") == "SUM(Costs[How '[many']])" && e.formula(0, "J2").contains("How '[many']") && e.row("Budget", "J1:J2") == sum
+        assert e.row("Budget", "B1") == (if shows_names { "How [many]" } else { "Qty" })
+        assert std.text.join(e.book.sheets[0].tables[0].columns, "|") == "Item|How [many]|Price|Total"
+        assert e.refusal(r#"{"op":"rename_table_column","name":"Costs","column":"Item","new_name":"PRICE"}"#) == "The columns of table \"Costs\" need different names, and \"Price\" is there already."
+        assert e.refusal(r#"{"op":"rename_table_column","name":"Costs","column":"Item","new_name":" "}"#) == "A column of a table needs a name."
+        assert e.refusal(rename) == "The table has no column \"Qty\"."
+        let _ = e.back_and_forth(r#"{"op":"rename_table_column","name":"Costs","column":"Item","new_name":"item"}"#)?
+    }
+}
+
+test "everything that names cells follows when they are cut and pasted" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"move","from":"Budget!C2:D8","to":"F20"}"#)?
+    let own = e.named()?
+    assert own[0] == "protectedRange F23:G24 autoFilter C1:D6 mergeCell F26:G26 look F20:G24 (F20>$$B$$2) check F22:F24 (1) (G24) hyperlink G23 ignoredError F23:G23 (Budget!F21:F24) note G22"
+    assert own[3].starts_with("SUM(F21:F23)=99 ")
+
+    // A part of the cells takes its marks along. Cells that may change are named like in a formula: they stay when some of them do.
+    let part = rich_book()?
+    let _ = part.back_and_forth(r#"{"op":"move","from":"Budget!C5:C5","to":"H9"}"#)?
+    let around = part.named()?
+    assert around[0].starts_with("protectedRange C5:D6 ") && around[0].contains(" ignoredError D5 ") && around[0].contains("H9")
+
+    // On another sheet the marks are gone from here and there on that one.
+    let across = rich_book()?
+    let _ = across.back_and_forth(r#"{"op":"move","from":"Budget!C3:D5","to":"Notes!H5"}"#)?
+    assert !across.part(SHEET1)?.contains("ignoredError") && across.part("xl/worksheets/sheet2.xml")?.contains(r#"<ignoredError sqref="H7:I7""#)
+}
+
+test "a copied sheet has its own names and small charts" {
+    let e = rich_book()?
+    let _ = e.back_and_forth(r#"{"op":"set","range":"Budget!A8","value":"=SUM(Block)"},{"op":"copy_sheet","sheet":"Budget","name":"My plan"},{"op":"set","range":"My plan!C3","value":1000}"#)?
+    assert e.row("Budget", "A8") == "99" && e.row("My plan", "A8") == "1076" && e.row("Notes", "D1") == "99"
+    let copy = e.part("xl/worksheets/sheet3.xml")?
+    assert copy.contains("<xm:f>'My plan'!C3:C6</xm:f>") && e.part(SHEET1)?.contains("<xm:f>Budget!C3:C6</xm:f>")
+    let names = e.part("xl/workbook.xml")?
+    assert names.contains(r#"<definedName name="Block">Budget!$C$3:$C$5</definedName>"#)
+    assert names.contains(r#"<definedName name="Block" localSheetId="2">'My plan'!$C$3:$C$5</definedName>"#)
+    // A name of the sheet itself wins over the one of the workbook, and there is only one of it on the copy of the copy.
+    let _ = e.back_and_forth(r#"{"op":"copy_sheet","sheet":"My plan","name":"Last"}"#)?
+    assert e.row("Last", "A8") == "1076"
+    let count: u64 = 0
+    for name in e.book.names { if name.sheet == .Some(3) && name.name == "Block" { count += 1 } }
+    assert count == 1
+}

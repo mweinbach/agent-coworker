@@ -1,4 +1,4 @@
-/// Sorting rows, or columns from left to right.
+/// Sorting rows, or columns from left to right. What moves together, and what stays, is in `sort_groups`.
 namespace sheet_edit
 
 /// Levels to sort by, as many as Excel has.
@@ -176,18 +176,21 @@ fn Editor.sort(mut e: Editor, op: SortCells) -> str fails { Error } {
     for key in criteria {
         if key.line < area.left || key.line > area.right { fail error("Column ${sheet_model.col_name(key.line)} is outside $area.") }
     }
-    let count = area.rows().to_u64()
+    let units = e.sort_units(sheet, .Rows, (area.top, area.bottom))?
+    let count = units.all.len()
     let values = SortValues {}
     e.look_ahead(sheet, area) { mut now =>
         for key in criteria {
             let list: Vec<sheet_model.Value> = Vec.with_capacity(count)
-            for row in area.top..=area.bottom { list.push(key.value(mut now, sheet, row, key.line)) }
+            for unit in units.all { list.push(key.value(mut now, sheet, area.top + unit.key, key.line)) }
             values.lists.push(list)
         }
     }?
-    let rows = values.order(criteria, count)
+    let lines = units.arrange(values.order(criteria, count), area.rows().to_u64())
+    let rows = lines.clone()
     for row in mut rows { row += area.top }
     e.reorder_rows(sheet, area, sheet_files.Order.new(area.top, rows))?
+    if units.is_grouped { e.reorder_outline(sheet, .Rows, area.top, lines)? }
     "Sorted ${e.name_of(sheet, area)}."
 }
 
@@ -209,8 +212,12 @@ fn Editor.split_shared_in(mut e: Editor, sheet: u64, moves: |u32, u32| -> bool) 
 
 /// Moves cells inside an area with what belongs to them: looks, rich text, links, notes, and comments.
 fn Editor.reorder_rows(mut e: Editor, sheet: u64, area: sheet_model.Area, order: sheet_files.Order) fails { Error } {
-    e.reorder_links(sheet, area, order)?
+    if order.moved().is_empty() { return }
+    let places: Vec<u32> = Vec.with_capacity(area.rows().to_u64())
+    for row in area.top..=area.bottom { places.push(order.place(row)) }
+    e.reorder_links(sheet, area, .Rows, places)?
     e.split_shared_in(sheet) { row, col => area.contains(row, col) && order.moves(row) }?
+    let borders = e.staying_borders(sheet, area) { row, _ => order.moves(row) }
     let at = e.own_text(sheet)?
     e.file.texts[at].reorder(area, order) { formula, rows => sheet_formulas.copy_shift(formula, rows, 0) } catch {
         sheet_files.Error { message } => fail error(message)
@@ -226,6 +233,7 @@ fn Editor.reorder_rows(mut e: Editor, sheet: u64, area: sheet_model.Area, order:
     e.typed = typed
     for moved in order.moved() { e.touch(sheet, sheet_model.Area.new(moved.0, area.left, moved.0, area.right)) }
     e.move_comments(sheet) { row, col => .Some((if area.contains(row, col) { order.place(row) } else { row }, col)) }?
+    e.put_back_borders(sheet, area, borders) { row, _ => order.moves(row) }?
 }
 
 /// Reads formulas again that came into a table or out of one: only inside can they leave out its name.
@@ -255,21 +263,45 @@ fn Editor.note_area(mut e: Editor, sheet: u64, area: sheet_model.Area) {
     e.note_change(sheet, area.bottom, area.right)
 }
 
-fn Editor.reorder_links(mut e: Editor, sheet: u64, area: sheet_model.Area, order: sheet_files.Order) fails { Error } {
+/// Moves the links of an area with their rows or columns. `places` has the new one for each of them.
+fn Editor.reorder_links(mut e: Editor, sheet: u64, area: sheet_model.Area, kind: LineKind, places: [u32]) fails { Error } {
     let at = e.text(sheet)?
     let news: Vec<(office_files.NodeId, sheet_model.Area)> = []
     let x: view office_files.Xml = e.file.texts[at].frame
     let list = x.child(x.root(), "hyperlinks") ?? return
+    let start = if kind == .Rows { area.top } else { area.left }
+    // How many lines before each one move, and how many of them go away from the line before.
+    let moved: Vec<u32> = [0]
+    let torn: Vec<u32> = [0]
+    for i in 0..places.len {
+        let is_moved = places[i] != start + i.to_u32()
+        let is_torn = i > 0 && places[i] != places[i - 1] + 1
+        moved.push(moved[i] + (if is_moved { 1u32 } else { 0 }))
+        torn.push(torn[i] + (if is_torn { 1u32 } else { 0 }))
+    }
     for link in x.elements(list) {
         let own = sheet_model.Area.parse(x.attr(link, "ref") ?? "") ?? continue
-        if !own.touches(area) { continue }
-        if own.rows() > 1 || !area.covers(own) {
+        let inside = own.intersect(area) ?? continue
+        let (first, last) = if kind == .Rows { (inside.top, inside.bottom) } else { (inside.left, inside.right) }
+        let (from, to) = ((first - start).to_u64(), (last - start).to_u64())
+        if moved[to + 1] == moved[from] { continue }
+        // A link on several cells goes along when they all stay side by side.
+        if !area.covers(own) || torn[to + 1] != torn[from + 1] {
+            let what = if kind == .Rows { "rows" } else { "columns" }
+            let line = if kind == .Rows { "row" } else { "column" }
             fail error(
-                "The link on $own covers several rows or reaches out of $area, so it cannot move with a row. Remove it with the link operation and link each cell on its own, or sort a range that has all of it.",
+                "The link on $own covers several $what or reaches out of $area, so it cannot move with a $line. Remove it with the link operation and link each cell on its own, or sort a range that has all of it.",
             )
         }
-        let row = order.place(own.top)
-        if row != own.top { news.push((link, sheet_model.Area.new(row, own.left, row, own.right))) }
+        let new = own
+        if kind == .Rows {
+            new.top = places[from]
+            new.bottom = places[to]
+        } else {
+            new.left = places[from]
+            new.right = places[to]
+        }
+        news.push((link, new))
     }
     if news.is_empty() { return }
     let _ = e.change_frame(sheet)?
@@ -329,24 +361,25 @@ fn Editor.sort_columns(mut e: Editor, sheet: u64, area: sheet_model.Area, criter
     for i in 0..criteria.len {
         if criteria[i].line < area.top || criteria[i].line > area.bottom { fail error("Row ${criteria[i].line + 1} is outside $area.") }
     }
-    e.refresh()?
-    let is_held = false
-    for link in e.book.sheets[sheet].links { if link.area.touches(area) { is_held = true } }
-    for comment in e.book.sheets[sheet].comments { if area.contains(comment.row, comment.col) { is_held = true } }
-    if is_held { fail error("Notes and links cannot move with their column. Remove them first, or sort by rows.") }
-    let count = area.cols().to_u64()
+    let units = e.sort_units(sheet, .Columns, (area.left, area.right))?
+    let count = units.all.len()
     let values = SortValues {}
     e.look_ahead(sheet, area) { mut now =>
         for i in 0..criteria.len {
             let list: Vec<sheet_model.Value> = Vec.with_capacity(count)
-            for col in area.left..=area.right { list.push(criteria[i].value(mut now, sheet, criteria[i].line, col)) }
+            for unit in units.all { list.push(criteria[i].value(mut now, sheet, criteria[i].line, area.left + unit.key)) }
             values.lists.push(list)
         }
     }?
-    let order = values.order(criteria, count)
+    let lines = units.arrange(values.order(criteria, count), area.cols().to_u64())
     // The new column of each old one.
-    let places: Vec<u32> = Vec.filled(count, 0)
-    for i in 0..count { places[order[i].to_u64()] = area.left + i.to_u32() }
+    let places: Vec<u32> = Vec.filled(lines.len(), 0)
+    for i in 0..lines.len() { places[lines[i].to_u64()] = area.left + i.to_u32() }
+    let is_same = true
+    for i in 0..lines.len() { if lines[i].to_u64() != i { is_same = false } }
+    if is_same { return }
+    e.reorder_links(sheet, area, .Columns, places)?
+    let borders = e.staying_borders(sheet, area) { _, col => places[(col - area.left).to_u64()] != col }
     e.split_shared_in(sheet) { row, col => area.contains(row, col) }?
     let at = e.own_text(sheet)?
     let moved: Vec<(u32, sheet_model.Cell, sheet_files.CellText)> = []
@@ -383,4 +416,7 @@ fn Editor.sort_columns(mut e: Editor, sheet: u64, area: sheet_model.Area, criter
     e.typed = typed
     e.show_moved(sheet, area)?
     e.touch(sheet, area)
+    e.move_comments(sheet) { row, col => .Some((row, if area.contains(row, col) { places[(col - area.left).to_u64()] } else { col })) }?
+    e.put_back_borders(sheet, area, borders) { _, col => places[(col - area.left).to_u64()] != col }?
+    if units.is_grouped { e.reorder_outline(sheet, .Columns, area.left, lines)? }
 }

@@ -49,6 +49,7 @@ fn Editor.copy_sheet(mut e: Editor, op: SheetCopy) -> str fails { Error } {
         e.rewrite_rules(last) { formula => renamed.follow(formula) }?
     }
     e.copy_names(source, last, old_name, name)
+    e.follow_copy(last, old_name, name)?
     e.forget()
     if e.used_area(last) is .Some(used) { e.touch(last, used) }
     if op.position is .Some(position) { e.reorder(last, position)? }

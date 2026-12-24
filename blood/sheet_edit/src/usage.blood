@@ -5,7 +5,7 @@ namespace sheet_edit
 @derive(Eq, Show)
 pub struct Usage { pub name: str, pub example: str, pub more: str }
 
-pub const USAGE: [Usage; 62] = [
+pub const USAGE: [Usage; 67] = [
     Usage {
         name: "set"
         example: "{\"op\":\"set\",\"range\":\"Budget!B2:C3\",\"values\":[[\"Rent\",1200],[\"Total\",\"=SUM(C2:C2)\"]]}"
@@ -55,6 +55,16 @@ pub const USAGE: [Usage; 62] = [
         name: "delete_columns"
         example: "{\"op\":\"delete_columns\",\"sheet\":\"Budget\",\"at\":\"C\",\"count\":1}"
         more: ""
+    }
+    Usage {
+        name: "insert_cells"
+        example: "{\"op\":\"insert_cells\",\"range\":\"Budget!B5:C6\",\"shift\":\"down\"}"
+        more: "Adds cells only in these columns, or with \"shift\": \"right\" only in these rows, and the cells beside them stay. Formulas, charts, names, rules, notes, and links follow."
+    }
+    Usage {
+        name: "delete_cells"
+        example: "{\"op\":\"delete_cells\",\"range\":\"Budget!B5:C6\",\"shift\":\"up\"}"
+        more: "The cells below, or with \"shift\": \"left\" those to the right, close the gap. To empty cells use clear."
     }
     Usage {
         name: "add_sheet"
@@ -177,6 +187,16 @@ pub const USAGE: [Usage; 62] = [
         more: "The range has the header and, if there is one, the row of totals, which moves along."
     }
     Usage {
+        name: "add_table_rows"
+        example: "{\"op\":\"add_table_rows\",\"name\":\"Costs\",\"at\":2,\"count\":1}"
+        more: "New rows go before the second row of data, or without \"at\" to the end, with the looks and formulas of the row before. Ranges and charts that cover a whole column of the table grow. The cells below the table only make room when they are in the way, or with \"push\": true."
+    }
+    Usage {
+        name: "delete_table_rows"
+        example: "{\"op\":\"delete_table_rows\",\"name\":\"Costs\",\"at\":2,\"count\":1}"
+        more: "The cells below go up, also those below the table. The cells beside the table stay. A table keeps an empty row when all of them go."
+    }
+    Usage {
         name: "change_table"
         example: "{\"op\":\"change_table\",\"name\":\"Costs\",\"totals\":true,\"column_totals\":{\"Item\":\"Total\",\"Cost\":\"sum\"}}"
         more: "Give only what changes: \"new_name\" (formulas follow), \"style\" (\"none\" for no style), \"row_stripes\", \"column_stripes\", \"first_column\", \"last_column\", \"filter_button\", \"totals\" (a row of totals below), and \"column_totals\", which has for each column sum, average, count, count_numbers, max, min, std_dev, var, none, a formula that starts with =, or a text."
@@ -190,6 +210,11 @@ pub const USAGE: [Usage; 62] = [
         name: "delete_table_column"
         example: "{\"op\":\"delete_table_column\",\"name\":\"Costs\",\"column\":\"Region\"}"
         more: "Deletes the cells too, and the cells to the right close the gap."
+    }
+    Usage {
+        name: "rename_table_column"
+        example: "{\"op\":\"rename_table_column\",\"name\":\"Costs\",\"column\":\"Note\",\"new_name\":\"Remark\"}"
+        more: "Formulas follow. It also works for a table that shows no header row; otherwise writing into the header cell does the same."
     }
     Usage {
         name: "delete_table"

@@ -16,7 +16,7 @@ fn range_do(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Ran
     if is_kept || !is_in(name, SEVERAL_STEPS) { return range_step(mut m, ask, range, name, mut args)? }
     let id = m.app.book.ranges.sheet(range)?
     let start = m.app.book.begin(ask)?
-    if is_in(name, ["insert", "delete"]) && (m.app.clipboard.is_some() || m.app.book.ranges.areas(range).len() > 1) {
+    if is_in(name, ["insert", "delete"]) {
         vba.charge_steps(mut m, ask, m.app.book.ranges.slots.len() / 8)?
         start.ranges = m.app.book.ranges.known(id)
     }
@@ -367,7 +367,7 @@ fn insert_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
             }
             // Protected sheets may allow whole rows and columns to come and go, but never other cells.
             m.app.book.guard_part(id, "")?
-            push_away(mut m, ask, id, area, is_down)?
+            slide_cells(mut m, ask, id, area, if is_down { .Down } else { .Right })?
             is_columns = !is_down
         }
         if is_from_after && copied.is_none() { look_like_next(mut m, ask, id, area, is_columns)? }
@@ -403,27 +403,28 @@ fn look_like_next(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: 
     }
 }
 
-/// Makes room for new cells by moving those after them.
-fn push_away(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, is_down: bool) fails { vba.Fault } {
+/// Adds cells, which look like those before them, or takes some away. What is after them makes room or closes the gap, and
+/// everything that names these cells follows.
+fn slide_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, way: sheet_edit.Way) fails { vba.Fault } {
+    let is_delete = way == .Up || way == .Left
+    let op = new_op(if is_delete { "delete_cells" } else { "insert_cells" })
+    op.text("range", m.app.book.name(id, area)?)
+    op.text("shift", match way { .Down => "down", .Right => "right", .Up => "up", .Left => "left" })
+    m.app.book.apply(ask, move op.done())?
+    m.app.book.let_follow(id, sheet_edit.Slide.of(area, way))
+    let changed = area
     if m.app.book.editor.book.sheets[m.app.book.index(id)?].stored_area() is .Some(used) {
-        let bottom = if is_down { used.bottom } else { area.bottom }
-        let right = if is_down { area.right } else { used.right }
-        if bottom >= area.top && right >= area.left {
-            let to = if is_down { moved(sheet_model.Area.cell(area.top, area.left), area.rows().to_i64(), 0)? } else {
-                moved(sheet_model.Area.cell(area.top, area.left), 0, area.cols().to_i64())?
-            }
-            move_area(mut m, ask, CopyEnd { id, area: sheet_model.Area.new(area.top, area.left, bottom, right) }, CopyEnd { id, area: to })?
-        }
+        if way == .Down || way == .Up { changed.bottom = std.num.max(area.bottom, used.bottom) } else { changed.right = std.num.max(area.right, used.right) }
     }
-    // New cells look like those before them.
-    if is_down {
-        if area.top == 0 { return }
-        let before = sheet_model.Area.new(area.top - 1, area.left, area.top - 1, area.right)
-        m.app.book.copy_cells(ask, CopyEnd { id, area: before }, CopyEnd { id, area }, "formats")?
-    } else {
-        if area.left == 0 { return }
-        let before = sheet_model.Area.new(area.top, area.left - 1, area.bottom, area.left - 1)
-        m.app.book.copy_cells(ask, CopyEnd { id, area: before }, CopyEnd { id, area }, "formats")?
+    m.app.book.remember_touched(id, changed)
+}
+
+/// Lets the ranges that a macro has on a sheet follow cells that slid. One that was torn stays where it is.
+fn Book.let_follow(mut b: Book, id: u32, slide: sheet_edit.Slide) {
+    for own in b.ranges.known(id) {
+        let new: Vec<sheet_model.Area> = []
+        for area in own.areas { if slide.area(area) is .Some(moved_area) { new.push(moved_area) } }
+        if new != own.areas { b.ranges.set_areas(own.slot.to_u64(), new) }
     }
 }
 
@@ -465,21 +466,8 @@ fn delete_cells(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range:
             -4159 | -4161 => false
             _ => { fail vba.Fault.new(1004) }
         }
-        close_gap(mut m, ask, id, area, is_up)?
+        slide_cells(mut m, ask, id, area, if is_up { .Up } else { .Left })?
     }
-}
-
-/// Takes cells away and moves those after them into their place.
-fn close_gap(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, is_up: bool) fails { vba.Fault } {
-    clear_area(mut m, ask, CopyEnd { id, area }, "all")?
-    let .Some(used) = m.app.book.editor.book.sheets[m.app.book.index(id)?].stored_area() else { return }
-    let top = if is_up { area.bottom + 1 } else { area.top }
-    let left = if is_up { area.left } else { area.right + 1 }
-    let bottom = if is_up { used.bottom } else { area.bottom }
-    let right = if is_up { area.right } else { used.right }
-    if top > bottom || left > right { return }
-    let to = sheet_model.Area.cell(area.top, area.left)
-    move_area(mut m, ask, CopyEnd { id, area: sheet_model.Area.new(top, left, bottom, right) }, CopyEnd { id, area: to })?
 }
 
 /// The rows of areas that are not hidden.

@@ -326,6 +326,8 @@ fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts
         .DeleteRows(op) => e.change_rows(op, true)?
         .InsertColumns(op) => e.change_columns(op, false)?
         .DeleteColumns(op) => e.change_columns(op, true)?
+        .InsertCells(op) => e.change_cells(op, false)?
+        .DeleteCells(op) => e.change_cells(op, true)?
         .DefineName(op) => e.define_name(op)?
         .DeleteName(op) => e.delete_name(op)?
         .Link(op) => e.link(op)?
@@ -334,9 +336,12 @@ fn Editor.apply(mut e: Editor, action: Action, mut fonts: drawing_text.TextFonts
         .AutoFilter(op) => e.filter(op)?
         .AddTable(op) => e.add_table(op)?
         .ResizeTable(op) => e.resize_table(op)?
+        .AddTableRows(op) => e.add_table_rows(op)?
+        .DeleteTableRows(op) => e.delete_table_rows(op)?
         .ChangeTable(op) => e.change_table(op)?
         .AddTableColumn(op) => e.add_table_column(op)?
         .DeleteTableColumn(op) => e.delete_table_column(op)?
+        .RenameTableColumn(op) => e.rename_table_column(op)?
         .DeleteTable(name) => e.delete_table(name)?
         .ConditionalFormat(op) => e.add_condition(op)?
         .ClearConditionalFormats(cells) => e.clear_conditions(cells)?

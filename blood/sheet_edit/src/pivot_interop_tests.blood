@@ -79,6 +79,7 @@ fn different_pivot_cases(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
                 d = office_fixtures.difference(std.text.join(done.report.lines(), "\n"), std.text.join(report_lines(result), "\n"))
                 if d.is_empty() { d = compare_parts(timeless(e.save()?, known)?, result, mut parts) }
             }
+            if !d.is_empty() && e.is_otherwise(ops)? { break }
             if !d.is_empty() {
                 out.push("case $i, call $c: ${std.json.encode(ops.clone())}\n$d")
                 break
@@ -119,6 +120,7 @@ fn different_pivot_lists(remainder: u64) -> Vec<str> needs { std.sys.Fs } fails 
                 timeless(e.save()?, known)?.for_each() { name, lines => text.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
             }
             if hash.as_str() == .Some(hash_of(std.bytes.of_str(text))) { continue }
+            if e.is_otherwise(ops)? { break }
             out.push("list $i, call $c: ${std.json.encode(ops.clone())}")
             break
         }

@@ -1,0 +1,176 @@
+/// What a sort moves as one: a line that is shown, or a group of an outline with its total. Hidden lines stay where they are.
+///
+/// Excel says so in "Sort data in a range or table": hidden rows are not moved when rows are sorted, and hidden columns not when
+/// columns are, however they were hidden. In an outline the groups of the highest level are sorted, and their lines stay
+/// together, also those of closed groups.
+namespace sheet_edit
+
+/// Lines next to each other that stay together, counted from the first line of the sorted area.
+@derive(Copy)
+struct SortUnit {
+    first: u32
+    count: u32
+    /// The line whose cells are compared.
+    key: u32
+}
+
+struct SortUnits {
+    all: Vec<SortUnit> = []
+    is_grouped: bool = false
+}
+
+/// What a sort of the lines from one to another moves.
+fn Editor.sort_units(mut e: Editor, sheet: u64, kind: LineKind, lines: (u32, u32)) -> SortUnits fails { Error } {
+    let known = e.lines_of(sheet, kind, lines)?.within(lines.0, lines.1, .Single)
+    if kind == .Rows {
+        // A row without any height can't be seen either.
+        for line in mut known {
+            if e.book.sheets[sheet].rows.get(line.first) is .Some(row) { if row.height is .Some(height) { if height <= 0.0 { line.hidden = true } } }
+        }
+    }
+    let (low, high) = (0u64, known.len())
+    let is_after = false
+    let is_grouped = false
+    while high - low > 1 {
+        let (lowest, deepest) = (MAX_LEVEL, 0u8)
+        for i in low..high {
+            lowest = std.num.min(lowest, known[i].level)
+            deepest = std.num.max(deepest, known[i].level)
+        }
+        if lowest == deepest { break }
+        if !is_grouped { is_after = e.is_total_after(sheet, kind)? }
+        is_grouped = true
+        let tops: u64 = 0
+        for i in low..high { if known[i].level == lowest { tops += 1 } }
+        // One total for everything else stays, and what is below it in the outline is sorted.
+        if tops > 1 { break }
+        if is_after && known[high - 1].level == lowest { high -= 1 }
+        else if !is_after && known[low].level == lowest { low += 1 }
+        else { break }
+    }
+    let found = SortUnits {}
+    if is_grouped {
+        found.all = groups_in(known, low, high, is_after)
+        found.is_grouped = found.all.len() < high - low
+        if found.is_grouped {
+            keep_hidden_groups(known, mut found)?
+            return found
+        }
+        found.all.clear()
+    }
+    for i in low..high { if !known[i].hidden { found.all.push(SortUnit { first: i.to_u32(), count: 1, key: i.to_u32() }) } }
+    found
+}
+
+/// The groups of the highest level, each with the line that has its total. Lines that have their total elsewhere are in none.
+fn groups_in(lines: [Line], low: u64, high: u64, is_after: bool) -> Vec<SortUnit> {
+    let lowest = MAX_LEVEL
+    for i in low..high { lowest = std.num.min(lowest, lines[i].level) }
+    let found: Vec<SortUnit> = []
+    let start = low
+    for i in low..high {
+        if lines[i].level != lowest { continue }
+        if is_after {
+            found.push(SortUnit { first: start.to_u32(), count: (i + 1 - start).to_u32(), key: i.to_u32() })
+            start = i + 1
+        } else {
+            let end = i + 1
+            while end < high && lines[end].level != lowest { end += 1 }
+            found.push(SortUnit { first: i.to_u32(), count: (end - i).to_u32(), key: i.to_u32() })
+        }
+    }
+    found
+}
+
+/// Takes out the groups whose total is hidden, which a filter does. Others can only go around them when all are as long.
+fn keep_hidden_groups(lines: [Line], mut units: SortUnits) fails { Error } {
+    let shown: Vec<SortUnit> = []
+    for unit in units.all { if !lines[unit.key.to_u64()].hidden { shown.push(unit) } }
+    if shown.len() == units.all.len() || shown.len() < 2 { units.all = shown; return }
+    for unit in shown {
+        if unit.count != shown[0].count {
+            fail error("Some groups in the range are hidden, and the others have different sizes, so they cannot change places. Show all of them first.")
+        }
+    }
+    units.all = shown
+}
+
+/// All lines in their new order, counted from 0, when the units come in `order`. The others stay.
+fn SortUnits.arrange(units: SortUnits, order: [u32], count: u64) -> Vec<u32> {
+    let lines: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { lines.push(i.to_u32()) }
+    if units.all.is_empty() { return lines }
+    let same = true
+    for unit in units.all { if unit.count != units.all[0].count { same = false } }
+    let next = units.all[0].first
+    for i in 0..order.len {
+        let from = units.all[order[i].to_u64()]
+        // Units of one size go to the places of others. Those of several sizes have nothing between them.
+        let to = if same { units.all[i].first } else { next }
+        for k in 0..from.count { lines[(to + k).to_u64()] = from.first + k }
+        next += from.count
+    }
+    lines
+}
+
+/// Moves what the outline says about lines along with them. `lines` has the old line for each place.
+fn Editor.reorder_outline(mut e: Editor, sheet: u64, kind: LineKind, first: u32, lines: [u32]) fails { Error } {
+    if lines.len == 0 { return }
+    let known = e.lines_of(sheet, kind, (first, first + lines.len.to_u32() - 1))?.within(first, first + lines.len.to_u32() - 1, .Single)
+    let changed: Vec<Line> = []
+    for i in 0..lines.len {
+        let old = known[i]
+        let new = known[lines[i].to_u64()]
+        if new.level == old.level && new.hidden == old.hidden && new.collapsed == old.collapsed { continue }
+        changed.push(Line { first: old.first, last: old.last, level: new.level, hidden: new.hidden, collapsed: new.collapsed })
+    }
+    e.write_lines(sheet, kind, changed)?
+}
+
+/// The looks of cells before they are sorted, to leave the borders where they are.
+struct StayingBorders { looks: std.BTreeMap<(u32, u32), u32> }
+
+/// Notes the looks of the cells in rows or columns that move.
+fn Editor.staying_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, moves: |u32, u32| -> bool) -> StayingBorders {
+    let found = StayingBorders { looks: std.BTreeMap.new() }
+    for own in e.cells_in(sheet, area) {
+        if !moves(own.0, own.1) { continue }
+        if e.model_cell(sheet, own.0, own.1) is .Some(cell) { found.looks.insert(own, cell.style) }
+    }
+    found
+}
+
+/// Gives sorted cells the borders that their place had. All other looks came along with the cells.
+fn Editor.put_back_borders(mut e: Editor, sheet: u64, area: sheet_model.Area, old: StayingBorders, moves: |u32, u32| -> bool) fails { Error } {
+    let places: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    old.looks.for_each() { at, _ => { let _ = places.insert(at) } }
+    for own in e.cells_in(sheet, area) { if moves(own.0, own.1) { let _ = places.insert(own) } }
+    let made: std.BTreeMap<(u32, u32), u32> = std.BTreeMap.new()
+    for (row, col) in places.to_vec_cloned() {
+        let new = e.style_of(sheet, row, col)?
+        let before = old.looks.get_cloned((row, col)) ?? e.outer_style(sheet, row, col)?
+        if new == before { continue }
+        let (a, b) = (e.book.style(new).borders, e.book.style(before).borders)
+        if a == b { continue }
+        let style = made.get_cloned((new, before)) ?? e.bordered(new, before)?
+        made.insert((new, before), style)
+        e.set_style(sheet, row, col, style)?
+    }
+}
+
+/// The style that is `base` with the borders of another one.
+fn Editor.bordered(mut e: Editor, base: u32, other: u32) -> u32 fails { Error } {
+    let own: view sheet_model.Style = e.book.style(base)
+    let wanted: sheet_model.Style = own.to_owned()
+    wanted.borders = e.book.style(other).borders
+    // Mostly the borders are all that is different, and then the style is there.
+    if wanted == e.book.style(other) { return other }
+    e.patched(base, sheet_parts.StylePatch {
+        left: edge_change(wanted.borders.left), right: edge_change(wanted.borders.right)
+        top: edge_change(wanted.borders.top), bottom: edge_change(wanted.borders.bottom)
+    })?
+}
+
+fn edge_change(edge: Option<sheet_model.Edge>) -> sheet_parts.Change<sheet_model.Edge> {
+    match edge { .Some(own) => .Set(own), .None => .Clear }
+}

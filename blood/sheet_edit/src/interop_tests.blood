@@ -206,7 +206,11 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
         }
     }
     let wanted_error = if wanted.get_view("error") is .Some(own) { own.as_str() ?? "" } else { "" }
-    if wanted_error.contains(FIXED_TOTALS) { return STALE }
+    if wanted_error.contains(FIXED_TOTALS) || wanted_error.contains(FIXED_SPILL) { return STALE }
+    if failure.contains("insert_cells, delete_cells, ") {
+        // These are only here.
+        for name in ["insert_cells", "delete_cells", "add_table_rows", "delete_table_rows", "rename_table_column"] { failure = failure.replace("$name, ", "") }
+    }
     // Rust repeats what was given as a password.
     if wanted_error.contains(SAID_PASSWORD) { wanted_error = wanted_error.replace(SAID_PASSWORD, "(change_macros): invalid type, expected a string") }
     if failure != wanted_error { return "error: ${office_fixtures.difference(failure, "$wanted_error")}" }
@@ -232,11 +236,17 @@ fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, know
 /// Rust can't give a table with totals more or fewer rows.
 const FIXED_TOTALS: str = "(resize_table): The table has a totals row. Insert rows inside the table instead. Nothing was changed."
 
+/// Rust refuses to split what a dynamic array formula fills, which fills its cells again here. `Notes!C1` has one.
+const FIXED_SPILL: str = ": The formula in C1 fills C1:C3, which cannot be split. Clear it first. Nothing was changed."
+
 const SAID_PASSWORD: str = "(change_macros): invalid type: integer `7`, expected a string"
 
-/// Whether a hash is the one of that message, for one of the first operations.
-fn is_fixed_totals(hash: str) -> bool {
-    for i in 1u64..=4 { if hash == hash_of(std.bytes.of_str("Operation $i $FIXED_TOTALS")) { return true } }
+/// Whether a hash is the one of these messages, for one of the first operations.
+fn is_only_refused_in_rust(hash: str) -> bool {
+    for i in 1u64..=4 {
+        if hash == hash_of(std.bytes.of_str("Operation $i $FIXED_TOTALS")) { return true }
+        for name in ["insert_rows", "delete_rows"] { if hash == hash_of(std.bytes.of_str("Operation $i ($name)$FIXED_SPILL")) { return true } }
+    }
     false
 }
 
@@ -358,6 +368,7 @@ fn different_cases_in(folder: str, name: str) -> Vec<str> needs { std.sys.Fs } f
             if result is .Null || has_cell_name(ops) { break }
             let d = compare_call(mut e, ops, result, known, mut parts)?
             if d == STALE { break }
+            if !d.is_empty() && e.is_otherwise(ops)? { break }
             if !d.is_empty() {
                 out.push("${std.json.encode(ops.clone())}\n$d")
                 break
@@ -393,6 +404,10 @@ const STALE_LISTS: [(u64, u64); 2] = [(171, 1), (149, 2)]
 /// which a new table takes away.
 const LEFTOVER_LISTS: [(u64, u64); 3] = [(105, 2), (266, 2), (96, 3)]
 
+/// The same where Rust leaves things behind when a column of a table comes or goes: it refuses to move a what-if table, and a
+/// rule for whole columns stays where it was.
+const FOLLOWED_LISTS: [(u64, u64); 3] = [(252, 6), (258, 4), (160, 4)]
+
 /// The random lists of the workbooks with these names whose calls give something else than in Rust.
 fn different_lists(names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     different_lists_in(RESULTS, names)?
@@ -417,19 +432,61 @@ fn different_lists_in(folder: str, names: [str]) -> Vec<str> needs { std.sys.Fs 
                 let ops = calls.at_view(c) ?? continue
                 let hash = wanted.at_view(c) ?? continue
                 let is_known = STALE_LISTS[0] == (i, c) || STALE_LISTS[1] == (i, c) || LEFTOVER_LISTS[0] == (i, c) || LEFTOVER_LISTS[1] == (i, c) || LEFTOVER_LISTS[2] == (i, c)
+                    || FOLLOWED_LISTS[0] == (i, c) || FOLLOWED_LISTS[1] == (i, c) || FOLLOWED_LISTS[2] == (i, c)
                 // The numbers are those of one folder.
                 if is_known && folder == RESULTS || has_cell_name(ops) { break }
-                if is_fixed_totals(hash.as_str() ?? "") { break }
+                if is_only_refused_in_rust(hash.as_str() ?? "") { break }
                 let text = result_text(mut e, ops, known)?
                 if hash.as_str() == .Some(hash_of(std.bytes.of_str(text))) { continue }
                 // This makes `=SORT(Budget!22:24)` in C1, which has no room there in Excel. Rust fills in the used part.
                 if i == 102 && c == 1 && text.contains("errors [[\"Notes!A1\",\"#REF!\"],[\"Notes!C1\",\"#SPILL!\"]") { break }
+                if e.is_otherwise(ops)? { break }
                 out.push("list $i, call $c: ${std.json.encode(ops.clone())}")
                 break
             }
         }
     }
     out
+}
+
+/// Whether a call does something in another way than Rust on purpose, see `lib.blood`.
+fn Editor.is_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
+    e.sorted_otherwise(ops)? || e.copied_otherwise(ops)?
+}
+
+/// Whether a call copies a sheet with small charts, or one that a name for the whole workbook leads to.
+fn Editor.copied_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
+    for i in 0..ops.len() {
+        let op = ops.at_view(i) ?? return false
+        if word_in(op, "op") != "copy_sheet" { continue }
+        let sheet = e.find_sheet(word_in(op, "sheet")) catch { Error { .. } => continue }
+        let at = e.text(sheet)?
+        let x: view office_files.Xml = e.file.texts[at].frame
+        for node in formulas_in(x, x.root(), ["f"]) { if x.parent(node) is .Some(parent) { if x.local(parent).starts_with("sparkline") { return true } } }
+        let old = e.file.sheets[sheet].name.clone()
+        for name in e.book.names { if name.sheet is .None && own_sheet(name.formula, old, "Copy").is_some() { return true } }
+    }
+    false
+}
+
+/// Whether a call sorts something that Rust moves in another way than Excel, see `lib.blood`: hidden rows or columns, groups,
+/// borders, links on several cells, or links and notes in columns.
+fn Editor.sorted_otherwise(mut e: Editor, ops: std.json.Value) -> bool fails { Error } {
+    for i in 0..ops.len() {
+        let op = ops.at_view(i) ?? return false
+        if word_in(op, "op") != "sort" { continue }
+        let sheet: Option<str> = if word_in(op, "sheet") == "" { .None } else { .Some(word_in(op, "sheet")) }
+        let (at, area) = e.place(word_in(op, "range"), sheet) catch { Error { .. } => continue }
+        let is_across = false
+        if op.get_view("across") is .Some(own) { is_across = own.as_bool() ?? false }
+        let kind: LineKind = if is_across { .Columns } else { .Rows }
+        let span = if is_across { (area.left, area.right) } else { (area.top, area.bottom) }
+        for line in e.lines_of(at, kind, span)?.all { if (line.hidden || line.level > 0) && line.last >= span.0 && line.first <= span.1 { return true } }
+        for own in e.cells_in(at, area) { if e.book.style(e.book.sheets[at].style_at(own.0, own.1)).borders != (sheet_model.Borders {}) { return true } }
+        for link in e.book.sheets[at].links { if link.area.touches(area) && (is_across || link.area.cells() > 1) { return true } }
+        for note in e.book.sheets[at].comments { if is_across && area.contains(note.row, note.col) { return true } }
+    }
+    false
 }
 
 /// What a call gives as one text: its error, or its report and the whole file.

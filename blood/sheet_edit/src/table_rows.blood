@@ -1,0 +1,304 @@
+/// Rows of a table that come or go, without the cells beside the table. What covers a whole column of a table grows with it.
+namespace sheet_edit
+
+// Rows
+
+fn Editor.add_table_rows(mut e: Editor, op: TableRows) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let (area, count) = (table.area, op.count ?? 1)
+    let first = area.top + table.header_rows
+    let rows = match table.data() { .Some(data) => data.rows(), .None => 0 }
+    let at = op.at ?? rows + 1
+    if at == 0 || at > rows + 1 { fail error("\"at\" is between 1 and ${rows + 1}.") }
+    if count == 0 || area.bottom.to_u64() + count.to_u64() >= sheet_model.MAX_ROWS.to_u64() { fail error("The sheet has no room for so many rows.") }
+    let row = first + at - 1
+    let new = sheet_model.Area.new(row, area.left, row + count - 1, area.right)
+    e.check_size(new)?
+    e.make_rows(sheet, table, row, count, op.push)?
+    let grown = area
+    grown.bottom += count
+    e.fit_rows(sheet, table, grown)?
+    if at == 1 || at > rows {
+        let old_first = if at == 1 { first + count } else { first }
+        if rows > 0 { e.grow_users(sheet, Grown { left: area.left, right: area.right, top: area.top, header_rows: table.header_rows, from: old_first, to: old_first + rows - 1, bottom: first + rows + count - 1 })? }
+    }
+    if rows > 0 { e.fill_rows(sheet, table, new, if at > 1 { row - 1 } else { row + count })? }
+    e.touch(sheet, new)
+    e.touch_table_users(table.name)
+    let what = if count == 1 { "a row" } else { "$count rows" }
+    "Added $what to table \"${table.name}\", which now covers ${e.name_of(sheet, grown)}."
+}
+
+fn Editor.delete_table_rows(mut e: Editor, op: TableRows) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let at = op.at ?? fail error("Say with \"at\" which row of the table goes. The first row of data is 1.")
+    let count = op.count ?? 1
+    let data = table.data() ?? fail error("Table \"${table.name}\" has no rows of data.")
+    if at == 0 || count == 0 || at.to_u64() + count.to_u64() - 1 > data.rows().to_u64() {
+        fail error("Table \"${table.name}\" has ${data.rows()} rows of data.")
+    }
+    // A table always has a row of data. When all of them go, the first one stays and gets empty.
+    let is_all = count == data.rows()
+    let gone = if is_all { count - 1 } else { count }
+    if gone > 0 { e.slide(sheet, Slide { at: data.top + at - 1 + (count - gone), count: gone, delete: true, first: data.left, last: data.right }, .None)? }
+    let left = table.area
+    left.bottom -= gone
+    if is_all {
+        let rest = sheet_model.Area.new(data.top, data.left, data.top, data.right)
+        let _ = e.clear(ClearCells { cells: CellRange { sheet: .Some(e.file.sheets[sheet].name.clone()), range: "$rest" }, what: .Contents })?
+        return "Deleted all rows of table \"${table.name}\". It keeps an empty one and now covers ${e.name_of(sheet, left)}."
+    }
+    let what = if count == 1 { "row $at" } else { "rows $at to ${at + count - 1}" }
+    "Deleted $what of table \"${table.name}\", which now covers ${e.name_of(sheet, left)}."
+}
+
+/// The cells that make room for new rows of a table, or none when nothing has to move. The cells below the table only move when
+/// they are in the way, or when they are pushed.
+fn Editor.room_for_rows(mut e: Editor, sheet: u64, area: sheet_model.Area, row: u32, count: u32, pushes: bool) -> Option<Slide> fails { Error } {
+    let below = sheet_model.Area.new(area.bottom + 1, area.left, area.bottom + count, area.right)
+    let is_all = pushes || !e.has_room(sheet, below)?
+    if !is_all && row > area.bottom { return .None }
+    .Some(Slide { at: row, count, first: area.left, last: area.right, end: if is_all { std.u32.MAX } else { area.bottom } })
+}
+
+/// The cells that [[Editor.add_table_rows]] would move, for callers that know other things that follow them.
+pub fn Editor.slide_of_rows(mut e: Editor, op: TableRows) -> Option<Slide> fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let count = op.count ?? 1
+    if table.area.bottom.to_u64() + count.to_u64() >= sheet_model.MAX_ROWS.to_u64() || count == 0 { return .None }
+    let rows = match table.data() { .Some(data) => data.rows(), .None => 0 }
+    let at = std.num.clamp(op.at ?? rows + 1, 1, rows + 1)
+    e.room_for_rows(sheet, table.area, table.area.top + table.header_rows + at - 1, count, op.push)?
+}
+
+/// Makes room for rows of a table.
+fn Editor.make_rows(mut e: Editor, sheet: u64, table: TableFile, row: u32, count: u32, pushes: bool) fails { Error } {
+    let .Some(slide) = e.room_for_rows(sheet, table.area, row, count, pushes)? else { return }
+    e.slide(sheet, slide, .Some(table.part.clone()))?
+    // The caller gives the table its new area, but how it was sorted names cells too.
+    let at = e.change_table_part(sheet, table.part)?
+    for node in sorted_cells(e.file.package.trees[at]) { let _ = move_ref(mut e.file.package.trees[at], node, "ref", slide) }
+}
+
+/// The elements that say how a table was sorted.
+fn sorted_cells(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    for node in x.descendants(x.root()) { if x.is_element(node) && is_one_of(x.local(node), ["sortState", "sortCondition"]) { found.push(node) } }
+    found
+}
+
+/// Whether nothing is in some cells, so that a table can grow over them.
+fn Editor.has_room(mut e: Editor, sheet: u64, area: sheet_model.Area) -> bool fails { Error } {
+    for at in e.cells_in(sheet, area) {
+        let .Some(cell) = e.model_cell(sheet, at.0, at.1) else { continue }
+        if !cell.is_empty() || cell.has_formula() { return false }
+    }
+    if e.has_merges(sheet, area)? || e.has_table(sheet, area)? || e.has_arrays(sheet, area)? { return false }
+    for pivot in e.pivots(sheet)? { if pivot.frame.touches(area) { return false } }
+    if e.states[sheet].is_old { e.refresh()? }
+    let own: view sheet_model.Sheet = e.book.sheets[sheet]
+    for link in own.links { if link.area.touches(area) { return false } }
+    for note in own.comments { if area.contains(note.row, note.col) { return false } }
+    true
+}
+
+/// Gives a table other rows. Its columns stay.
+fn Editor.fit_rows(mut e: Editor, sheet: u64, table: TableFile, area: sheet_model.Area) fails { Error } {
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "$area")
+    let filtered = area
+    filtered.bottom = std.num.max(area.top, area.bottom.saturating_sub(table.totals_rows))
+    if filter_in(e.file.package.trees[at]) is .Some(filter) { e.file.package.trees[at].set_attr(filter, "ref", "$filtered") }
+    e.drop_filter_at(sheet, area)?
+}
+
+/// The formula that new rows of a table get in each column, or an empty text.
+fn Editor.formulas_of_columns(mut e: Editor, table: TableFile) -> Vec<str> fails { Error } {
+    let at = e.tree(table.part)?
+    let formulas: Vec<str> = []
+    let x: view office_files.Xml = e.file.package.trees[at]
+    if x.child(x.root(), "tableColumns") is .Some(list) {
+        for column in x.elements(list) {
+            let own = ""
+            if x.child(column, "calculatedColumnFormula") is .Some(node) { if office_files.flag_of(x.attr(node, "array") ?? "") != .Some(true) { own = x.text(node) } }
+            formulas.push(own)
+        }
+    }
+    formulas
+}
+
+/// The same for the table with a name. A caller that adds rows on its own has to fill them.
+pub fn Editor.column_formulas(mut e: Editor, table: str) -> Vec<str> fails { Error } {
+    let (_, own) = e.find_table(table)?
+    e.formulas_of_columns(own)?
+}
+
+/// Gives new rows of a table the looks and the formulas of another one.
+fn Editor.fill_rows(mut e: Editor, sheet: u64, table: TableFile, new: sheet_model.Area, model: u32) fails { Error } {
+    let formulas = e.formulas_of_columns(table)?
+    let first = table.area.top + table.header_rows
+    for col in new.left..=new.right {
+        let style = e.style_of(sheet, model, col)?
+        // An array formula fills its cells together.
+        let own: Content = if e.formula_area_at(sheet, model, col)?.is_some() { .Empty } else { e.content_of(sheet, model, col, .Formula)? }
+        let (text, from) = match own {
+            .Formula(formula) => (formula, model)
+            _ => (sheet_formulas.from_file(formulas.get_cloned((col - new.left).to_u64()) ?? ""), first)
+        }
+        for row in new.top..=new.bottom {
+            e.set_style(sheet, row, col, style)?
+            if !text.is_empty() { e.set_cell(sheet, row, col, .Formula(sheet_formulas.copy_shift(text, row.to_i64() - from.to_i64(), 0)))? }
+        }
+    }
+}
+
+// What covers a table
+
+/// The rows of a table with data, before and after it got more of them. What covers all of them grows too.
+@derive(Copy, Eq, Show)
+pub struct Grown {
+    /// The first and the last column of the table.
+    pub left: u32
+    pub right: u32
+    /// The first row, which can be the one with the names of the columns.
+    pub top: u32
+    pub header_rows: u32
+    /// The first and the last row that had data, where they are after others made room.
+    pub from: u32
+    pub to: u32
+    /// The last row with data now. The first one is right below the names.
+    pub bottom: u32
+}
+
+/// What grows when a table gets another last row, or none when it doesn't get longer or had no data.
+pub fn Grown.of(t: sheet_model.Table, bottom: u32) -> Option<Grown> {
+    let data = t.data_area() ?? return .None
+    if bottom <= t.area.bottom { return .None }
+    .Some(Grown { left: t.area.left, right: t.area.right, top: t.area.top, header_rows: t.header_rows, from: data.top, to: data.bottom, bottom: bottom - t.totals_rows })
+}
+
+fn Grown.first(g: Grown) -> u32 { g.top + g.header_rows }
+
+/// Whether a cell is in a row of the table with data.
+pub fn Grown.has(g: Grown, row: u32, col: u32) -> bool { sheet_model.Area.new(g.first(), g.left, g.bottom, g.right).contains(row, col) }
+
+/// The new area of one that covers columns of the table, or none when it doesn't. It can start with the names of the columns.
+pub fn Grown.area(g: Grown, area: sheet_model.Area) -> Option<sheet_model.Area> {
+    if area.left < g.left || area.right > g.right || area.bottom < g.to { return .None }
+    let new = area
+    if area.top == g.from { new.top = g.first() } else if area.top != g.top || g.header_rows == 0 { return .None }
+    // Rows that come first only make room above. Whatever ended further down still does.
+    if g.from == g.first() && area.bottom > g.to { return .None }
+    new.bottom = std.num.max(area.bottom, g.bottom)
+    if new == area { .None } else { .Some(new) }
+}
+
+/// Which references of a formula grow with a table.
+@derive(Copy, Eq, Show)
+pub enum Growing {
+    All
+    /// Those with dollar signs. In the rows of the table, one that counts from its own row is a running total, which ends there.
+    Fixed
+}
+
+/// Lets the references of a formula to the cells of a table grow with it. Writes the new formula to `out` and says whether any did.
+pub fn Grown.follow_into(g: Grown, mut out: str, formula: str, sheet: str, own_sheet: bool, which: Growing) -> bool {
+    out.clear()
+    if !formula.contains(":") || (!own_sheet && !formula.contains("!")) { return false }
+    change_references(mut out, formula, sheet, own_sheet) { own => .Some(g.reference(own, which)) }
+}
+
+fn Grown.reference(g: Grown, r: sheet_formulas.Reference, which: Growing) -> sheet_formulas.Reference {
+    let last = r.last ?? return r
+    let (Option.Some(top), Option.Some(bottom)) = (r.first.row, last.row) else { return r }
+    if r.first.col.is_none() || last.col.is_none() { return r }
+    if which == .Fixed && !(r.first.row_fixed && last.row_fixed) { return r }
+    let area = g.area(r.area()) ?? return r
+    let new = r
+    new.first.row = .Some(if top <= bottom { area.top } else { area.bottom })
+    last.row = .Some(if top <= bottom { area.bottom } else { area.top })
+    new.last = .Some(last)
+    new
+}
+
+/// Lets everything in the workbook grow that covers whole columns of a table on this sheet.
+fn Editor.grow_users(mut e: Editor, sheet: u64, g: Grown) fails { Error } {
+    let name = e.file.sheets[sheet].name.clone()
+    for own in 0..e.file.sheets.len() {
+        if !e.file.sheets[own].has_grid { continue }
+        e.grow_cells(own, own == sheet, g, name)?
+        if own != sheet { e.rewrite_rules(own) { text => grown_text(g, text, name, false, .Fixed) }? }
+        e.rewrite_sheet_parts(own) { text => grown_text(g, text, name, own == sheet, .Fixed) }?
+    }
+    e.grow_rules(sheet, g, name)?
+    e.rewrite_names() { text => grown_text(g, text, name, false, .Fixed) }
+    e.rewrite_charts() { text => grown_text(g, text, name, false, .All) }?
+    e.rewrite_pivots(name) { mut x, source =>
+        if sheet_model.Area.parse(x.attr(source, "ref") ?? "") is .Some(area) { if g.area(area) is .Some(new) { x.set_attr(source, "ref", "$new") } }
+    }?
+}
+
+fn grown_text(g: Grown, text: str, sheet: str, own_sheet: bool, which: Growing) -> Option<str> {
+    let out = ""
+    if g.follow_into(mut out, text, sheet, own_sheet, which) { .Some(out) } else { .None }
+}
+
+/// The formulas in cells. Only those that change are written out when they share their text with others.
+fn Editor.grow_cells(mut e: Editor, sheet: u64, is_own: bool, g: Grown, name: str) fails { Error } {
+    let places: Vec<(u32, u32)> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    if rows.formula_count() == 0 { return }
+    for place in rows.iter() {
+        for cell in rows.row(place).cells {
+            if !cell.has_formula() { continue }
+            let which: Growing = if is_own && g.has(place.number, cell.column()) { .Fixed } else { .All }
+            if grown_text(g, rows.formula(cell) ?? "", name, is_own, which).is_some() { places.push((place.number, cell.column())) }
+        }
+    }
+    if places.is_empty() { return }
+    let at = e.own_text(sheet)?
+    for (row, col) in places {
+        let which: Growing = if is_own && g.has(row, col) { .Fixed } else { .All }
+        let .Some(text) = e.cell_text(sheet, row, col)? else { continue }
+        let formula = text.formula ?? continue
+        if formula.attr("t") == .Some("shared") {
+            e.expand_shared(sheet, .Some(formula.attr("si") ?? ""))?
+            text = e.cell_text(sheet, row, col)? ?? continue
+            formula = text.formula ?? continue
+        }
+        let .Some(new) = grown_text(g, formula.text, name, is_own, which) else { continue }
+        let own = formula.clone()
+        own.text = new.clone()
+        text.formula = .Some(own)
+        e.file.texts[at].set_cell(row, col, text) catch { sheet_files.Error { message } => fail error(message) }
+        e.show_formula(sheet, row, col, new)?
+        e.touch(sheet, sheet_model.Area.cell(row, col))
+    }
+}
+
+/// Rules for all cells of a column are for the new ones too.
+fn Editor.grow_rules(mut e: Editor, sheet: u64, g: Grown, name: str) fails { Error } {
+    let at = e.text(sheet)?
+    let texts: Vec<(office_files.NodeId, str)> = []
+    let lists: Vec<(office_files.NodeId, str)> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    for (_, item) in rule_items(x) {
+        let is_line = x.local(item) == "sparkline"
+        let old = areas_in(rule_areas(x, item) ?? "")
+        let new = old.clone()
+        if !is_line { for i in 0..new.len() { if g.area(new[i]) is .Some(own) { new[i] = own } } }
+        let (before, now) = (around(old) ?? continue, around(new) ?? continue)
+        if new != old { lists.push((item, list_of(new))) }
+        for node in formulas_in(x, item, RULE_FORMULAS) {
+            let text = x.text(node)
+            let own = if before.top == now.top && before.left == now.left { text.clone() } else { told_for(text, (before.top, before.left), (now.top, now.left)) }
+            if grown_text(g, own, name, true, if is_line { .All } else { .Fixed }) is .Some(more) { own = more }
+            if own != text { texts.push((node, own)) }
+        }
+    }
+    if texts.is_empty() && lists.is_empty() { return }
+    let _ = e.change_frame(sheet)?
+    for (node, text) in texts { e.file.texts[at].frame.set_text(node, text) }
+    for (item, list) in lists { set_rule_areas(mut e.file.texts[at].frame, item, list) }
+}

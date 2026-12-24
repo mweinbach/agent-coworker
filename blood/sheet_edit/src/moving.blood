@@ -173,6 +173,8 @@ fn Editor.relocate(mut e: Editor, cut: Cut) fails { Error } {
         let own = e.split_rules(cut, sheet, relocation)?
         if !own.is_empty() { pieces = own }
     }
+    // The cells of a name can be lost, and formulas that use it stay as they are.
+    e.touch_users() { formula => follow_formula(relocation, formula, sheet_formulas.Reader {}).is_some() }
     e.release_spills(cut)?
     let going = e.take_moving(cut)?
     for sheet in 0..e.file.sheets.len() {
@@ -262,19 +264,20 @@ fn Editor.follow_names(mut e: Editor, cut: Cut, relocation: sheet_formulas.Reloc
 fn Editor.release_spills(mut e: Editor, cut: Cut) fails { Error } {
     for own in e.formula_areas(cut.source)? {
         if own.area.is_cell() || !cut.from.contains(own.row, own.col) { continue }
-        if !e.is_dynamic(cut.source, own)? { continue }
-        for at in e.cells_in(cut.source, own.area) {
-            if at.0 != own.row || at.1 != own.col { e.empty_cell(cut.source, at.0, at.1)? }
-        }
-        let .Some(text) = e.cell_text(cut.source, own.row, own.col)? else { continue }
-        if text.formula is .Some(formula) {
-            let next = formula.clone()
-            next.set_attr("ref", "${sheet_model.Area.cell(own.row, own.col)}")
-            text.formula = .Some(next)
-            e.store_filled(cut.source, own.row, own.col, move text)?
-        }
-        e.touch(cut.source, own.area)
+        if e.is_dynamic(cut.source, own)? { e.release_spill(cut.source, own)? }
     }
+}
+
+/// Takes away the results that one formula put into other cells.
+fn Editor.release_spill(mut e: Editor, sheet: u64, own: FilledArea) fails { Error } {
+    for at in e.cells_in(sheet, own.area) { if at.0 != own.row || at.1 != own.col { e.empty_cell(sheet, at.0, at.1)? } }
+    e.touch(sheet, own.area)
+    let .Some(text) = e.cell_text(sheet, own.row, own.col)? else { return }
+    let .Some(formula) = text.formula else { return }
+    let next = formula.clone()
+    next.set_attr("ref", "${sheet_model.Area.cell(own.row, own.col)}")
+    text.formula = .Some(next)
+    e.store_filled(sheet, own.row, own.col, move text)?
 }
 
 /// A cell on its way, in the form of the file and of the model.
@@ -394,9 +397,25 @@ fn Editor.move_frame(mut e: Editor, cut: Cut) fails { Error } {
         for name in ["autoFilter", "sortState"] {
             if e.file.texts[at].frame.child(root, name) is .Some(node) { let _ = cut.move_refs(mut e.file.texts[at].frame, node) }
         }
+        cut.move_ranges(mut e.file.texts[at].frame)
     }
     if cut.from.is_all_rows() { e.move_columns(cut)? }
     if cut.from.is_all_cols() { e.move_rows(cut)? }
+}
+
+/// Cells that may change on a protected sheet are named as in a formula: they go along when all of them move.
+fn Cut.move_ranges(cut: Cut, mut x: office_files.Xml) {
+    let list = x.child(x.root(), "protectedRanges") ?? return
+    for item in x.elements(list) {
+        let areas = areas_in(x.attr(item, "sqref") ?? continue)
+        let is_changed = false
+        for area in mut areas {
+            if !cut.from.covers(area) { continue }
+            area = cut.moved(area)
+            is_changed = true
+        }
+        if is_changed { x.set_attr(item, "sqref", list_of(areas)) }
+    }
 }
 
 /// Takes the merged cells away that are all in an area.

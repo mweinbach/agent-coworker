@@ -97,11 +97,18 @@ fn Book.settle_header(mut b: Book, ask: vba.Request -> vba.Reply, index: u64, at
     }
 }
 
-/// Changes a header cell that a macro names as a column. Here a name that the table has already is refused.
+/// Changes the name of a column, and its header cell when the table shows the names. A name that the table has already is refused.
 fn put_column_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64, name: str) fails { vba.Fault } {
     let col = column_of(t, at)?
     let table = name_in_book(m, t)
-    if t.header_rows == 0 { fail vba.Fault.application("Table \"$table\" shows no names. Its columns cannot be renamed here.") }
+    if t.header_rows == 0 {
+        let op = new_op("rename_table_column")
+        op.text("name", table)
+        op.text("column", m.app.book.editor.book.sheets[t.index].tables[t.at].columns[at])
+        op.text("new_name", name)
+        m.app.book.apply(ask, move op.done())?
+        return
+    }
     let place = "${m.app.book.sheet_name(t.id)?}!${sheet_model.cell_name(t.area.top, col)}"
     if sheet_model.trim(name).is_empty() { fail vba.Fault.application("$place is a header of table \"$table\" and needs plain text.") }
     vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?

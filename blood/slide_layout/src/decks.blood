@@ -1,0 +1,34 @@
+// Many slides at once, for files and for people who look at a whole deck.
+
+namespace slide_layout
+
+/// Draws the chosen slides, which are counted from 0, in this order. Numbers that no slide has are left out.
+///
+/// The pictures come with the pages, so the drawer keeps none of them, and pages that it drew before lose theirs.
+pub fn Drawer.lay_out_slides(mut d: Drawer, mut deck: slide_files.Deck, chosen: [u64]) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let slides = deck.slides()?
+    let first = deck.first_number()
+    d.forget_pictures()
+    d.begin()
+    let pages: Vec<drawing.LaidOutPage> = []
+    for index in chosen {
+        if index >= slides.len() { continue }
+        let part = slides[index].part.clone()
+        let chain = deck.chain(part)?
+        d.texts.begin()
+        let slide = d.draw_slide(deck, chain, first + index, DrawOptions {})
+        let page = slide.page
+        page.name = .Some(part)
+        let is_hidden = slide_files.is_hidden(slide_files.root_of(deck.package.trees[chain.slide.tree]))
+        pages.push(drawing.LaidOutPage { index, label: "Slide ${index + 1}${if is_hidden { " (hidden)" } else { "" }}", page })
+    }
+    drawing.LaidOut { pages, pictures: d.take_pictures(), total: slides.len(), notes: d.notes.all.clone() }
+}
+
+/// Draws the slides that are in a selection. See [[Drawer.lay_out_slides]].
+pub fn Drawer.lay_out(mut d: Drawer, mut deck: slide_files.Deck, selection: drawing.PageSelection) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let count = deck.slides()?.len()
+    let chosen: Vec<u64> = []
+    for i in 0..count { if selection.contains(i) { chosen.push(i) } }
+    d.lay_out_slides(mut deck, chosen)?
+}

@@ -1,0 +1,268 @@
+// Text of charts: titles, labels and the legend.
+
+namespace slide_layout
+
+/// Which side of a text is at the point that it's drawn at.
+@derive(Copy, Eq)
+enum Side { Left, Center, Right }
+
+/// Text in charts has fewer settings than that in shapes.
+fn chart_style(r: slide_files.Reading, run: slide_files.RunProps) -> drawing_text.TextStyle {
+    let s = run.style(r.chain.scheme, 1.0)
+    drawing_text.TextStyle { family: s.family.clone(), size: run.size, emphasis: drawing_fonts.Emphasis { bold: s.bold, italic: s.italic }, color: s.color, underline: s.underline }
+}
+
+/// Gives the place of the layout in [[Drawer.texts]]. Without a width it's not wrapped.
+fn Drawer.set_words(mut d: Drawer, style: drawing_text.TextStyle, text: str, width: Option<f64>, align: drawing_text.Align) -> u64 needs { drawing_fonts.FontFiles } {
+    d.set_runs([drawing_text.TextRun { text: text.clone(), style: style.clone() }], drawing_text.ParagraphOptions { width, align })
+}
+
+/// The width and height of text that isn't wrapped.
+fn Drawer.size_of(mut d: Drawer, style: drawing_text.TextStyle, text: str) -> (f64, f64) needs { drawing_fonts.FontFiles } {
+    let at = d.set_words(style, text, .None, .Left)
+    (d.texts.all[at].layout.width, d.texts.all[at].layout.height)
+}
+
+fn Drawer.line_height(mut d: Drawer, style: drawing_text.TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
+    let (_, h) = d.size_of(style, "Ag")
+    h
+}
+
+/// The width of the widest one. More names than a few hundred don't fit anywhere, so the rest isn't looked at.
+fn Drawer.widest_of(mut d: Drawer, style: drawing_text.TextStyle, texts: Vec<str>) -> f64 needs { drawing_fonts.FontFiles } {
+    let widest: f64 = 0.0
+    for i in 0..std.num.min(texts.len(), MAX_MEASURED) {
+        let (w, _) = d.size_of(style, texts[i])
+        widest = std.f64.max(widest, w)
+    }
+    widest
+}
+
+const MAX_MEASURED: u64 = 400
+
+/// Draws text so that one side of its box is at a point, and the middle of its height too.
+fn Drawer.write(mut d: Drawer, style: drawing_text.TextStyle, text: str, at: drawing.Point, side: Side, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let (w, h) = d.size_of(style, text)
+    let x = match side {
+        .Left => at.x
+        .Center => at.x - w / 2.0
+        .Right => at.x - w
+    }
+    let set = d.set_words(style, text, .Some(w + 1.0), .Center)
+    d.texts.all[set].layout.draw(drawing.Point.at(x, at.y - h / 2.0), mut out)
+}
+
+/// Draws text that is turned around a point.
+fn Drawer.write_turned(mut d: Drawer, style: drawing_text.TextStyle, text: str, at: drawing.Point, degrees: f64, side: Side, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    d.write(style, text, drawing.Point {}, side, mut ops)
+    out.push(in_place(drawing.Transform.rotate(degrees).then(drawing.Transform.translate(at.x, at.y)), ops))
+}
+
+/// The steps of a title at the origin, and their size.
+struct SetTitle { ops: Vec<drawing.Op>, w: f64, h: f64 }
+
+fn Drawer.set_title(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, title: slide_files.ChartTitle, width: f64) -> SetTitle needs { drawing_fonts.FontFiles } {
+    let .Some(rich) = title.rich else {
+        let style = chart_style(r, title.run)
+        let (natural, _) = d.size_of(style, title.text)
+        let w = std.f64.min(natural, width)
+        let set = d.set_words(style, title.text, .Some(w + 0.5), .Center)
+        let ops: Vec<drawing.Op> = []
+        d.texts.all[set].layout.draw(drawing.Point {}, mut ops)
+        return SetTitle { ops, w, h: d.texts.all[set].layout.height }
+    }
+    let levels = title.levels(r, mut d.notes, chart)
+    let props = slide_files.BodyProps { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let body = chart.at(rich)
+    let measured = d.layout_body(r, body, levels, props, drawing.Rect.new(0.0, 0.0, 10000.0, 10.0), slide_files.Fields {})
+    let w = std.f64.min(measured.width, width) + 1.0
+    let text = d.layout_body(r, body, levels, props, drawing.Rect.new(0.0, 0.0, w, 10.0), slide_files.Fields {})
+    SetTitle { ops: text.ops, w, h: text.height }
+}
+
+/// The fill and the line of the chart, the plot area or the legend.
+fn Drawer.paint_box(mut d: Drawer, r: slide_files.Reading, look: Option<slide_files.ChartLook>, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let .Some(own) = look else { return }
+    let .Some(path) = area.to_path() else { return }
+    d.paint(r, own, path, area, mut out)
+}
+
+/// Fills a path and draws its line.
+fn Drawer.paint(mut d: Drawer, r: slide_files.Reading, look: slide_files.ChartLook, path: drawing.Path, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    d.fill(r, look.fill, path, area, .Normal, mut out)
+    draw_line(d.settled_line(r, look.line.clone()), path, mut out)
+}
+
+/// The color that is behind a label on something with this look.
+fn Drawer.color_behind(mut d: Drawer, r: slide_files.Reading, look: slide_files.ChartLook) -> drawing.Color needs { drawing_fonts.FontFiles } {
+    if d.color_of(r, look.fill) is .Some(color) { return color }
+    d.color_of(r, look.line.paint) ?? drawing.BLACK
+}
+
+/// What is left of the chart for the plot, and the chart itself.
+struct ChartRoom { whole: drawing.Rect, room: drawing.Rect, pad: f64 }
+
+/// Where an entry of the legend is, from the corner of the legend. The middle of its height counts.
+@derive(Copy)
+struct LegendSpot { entry: u64, x: f64, y: f64 }
+
+struct LegendSpots { all: Vec<LegendSpot>, w: f64, h: f64 }
+
+/// Lays the entries out in rows that are as wide as the room. `step` is the distance of rows, `between` that of entries.
+fn legend_rows(widths: Vec<f64>, room: f64, step: f64, between: f64) -> LegendSpots {
+    let rows: Vec<Vec<LegendSpot>> = [[]]
+    let lengths: Vec<f64> = [0.0]
+    let x: f64 = 0.0
+    for i in 0..widths.len() {
+        if x > 0.0 && x + widths[i] > room {
+            rows.push([])
+            lengths.push(0.0)
+            x = 0.0
+        }
+        let row = rows.len() - 1
+        rows[row].push(LegendSpot { entry: i, x, y: step * (row.to_f64() + 0.5) })
+        x += widths[i] + between
+        lengths[row] = x - between
+    }
+    let widest: f64 = 0.0
+    for length in lengths { widest = std.f64.max(widest, length) }
+    let all: Vec<LegendSpot> = []
+    for r in 0..rows.len() { for s in rows[r] { all.push(LegendSpot { x: s.x + (widest - lengths[r]) / 2.0, ..s }) } }
+    LegendSpots { all, w: widest, h: step * rows.len().to_f64() }
+}
+
+/// The width of what stands for a series: a piece of its line, or a square.
+fn symbol_width(kind: slide_files.ChartKind, size: f64) -> f64 { if kind.is_line() { size * 2.2 } else { size * 0.6 } }
+
+/// Draws the legend and takes its room.
+fn Drawer.draw_legend(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, base: slide_files.RunProps, mut c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let .Some(legend) = chart.legend(r, mut d.notes, base) else { return }
+    let style = chart_style(r, legend.run)
+    let size = style.size
+    let line = d.line_height(style)
+    let gap = size * 0.5
+    let side: view str = legend.position
+    let is_wide = side == "t" || side == "b"
+    let limit = c.whole.w * if is_wide { 0.9 } else { 0.4 }
+    let widths: Vec<f64> = []
+    let widest: f64 = 0.0
+    for e in legend.entries {
+        let (w, _) = d.size_of(style, e.text)
+        let own = std.f64.min(symbol_width(e.kind, size) + gap + w, limit)
+        widths.push(own)
+        widest = std.f64.max(widest, own)
+    }
+    let count = widths.len().to_f64()
+    let spots = if is_wide { legend_rows(widths, c.room.w, line * 1.25, size * 1.2) } else {
+        let step = std.f64.max(std.f64.min(line * 1.35, c.room.h / count), line * 0.6)
+        LegendSpots { all: [LegendSpot { entry: i, x: 0.0, y: step * (i.to_f64() + 0.5) } for i in 0..widths.len()], w: widest, h: step * count }
+    }
+    let (right, middle) = (c.room.x + c.room.w - spots.w, c.room.y + (c.room.h - spots.h) / 2.0)
+    let corner = if is_wide { drawing.Point.at(c.room.x + (c.room.w - spots.w) / 2.0, if side == "t" { c.room.y } else { c.room.y + c.room.h - spots.h }) }
+        else if side == "l" { drawing.Point.at(c.room.x, middle) } else { drawing.Point.at(right, if side == "tr" { c.room.y } else { middle }) }
+    if legend.place is .Some(place) { corner = place.corner(c.whole.w, c.whole.h) ?? corner }
+    d.paint_box(r, legend.look, drawing.Rect.new(corner.x, corner.y, spots.w, spots.h), mut out)
+    for s in spots.all {
+        let at = drawing.Point.at(corner.x + s.x, corner.y + s.y)
+        d.push_symbol(r, legend.entries[s.entry], at, size, mut out)
+        let width = symbol_width(legend.entries[s.entry].kind, size)
+        let set = d.set_words(style, legend.entries[s.entry].text, .Some(std.f64.max(limit - width - gap, size)), .Left)
+        d.texts.all[set].layout.draw(drawing.Point.at(at.x + width + gap, at.y - line / 2.0), mut out)
+    }
+    if legend.is_over_plot { return }
+    let (w, h) = (spots.w + c.pad * 1.5, spots.h + c.pad)
+    if is_wide {
+        if side == "t" { c.room.y += h }
+        c.room.h -= h
+    } else {
+        if side == "l" { c.room.x += w }
+        c.room.w -= w
+    }
+    c.room.w = std.f64.max(c.room.w, 1.0)
+    c.room.h = std.f64.max(c.room.h, 1.0)
+}
+
+/// Draws what stands for a series in the legend. `at` is the middle of its left side.
+fn Drawer.push_symbol(mut d: Drawer, r: slide_files.Reading, entry: slide_files.LegendEntry, at: drawing.Point, size: f64, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let width = symbol_width(entry.kind, size)
+    if !entry.kind.is_line() {
+        let square = drawing.Rect.new(at.x, at.y - width / 2.0, width, width)
+        d.paint_box(r, .Some(entry.look.clone()), square, mut out)
+        return
+    }
+    let path = drawing.Path {}
+    push_polygon(mut path, [(at.x, at.y), (at.x + width, at.y)], .Open)
+    draw_line(d.settled_line(r, entry.look.line.clone()), path, mut out)
+    if entry.marker is .Some(marker) { d.push_marker(r, marker, drawing.Point.at(at.x + width / 2.0, at.y), mut out) }
+}
+
+/// Draws what marks a point of a line.
+fn Drawer.push_marker(mut d: Drawer, r: slide_files.Reading, marker: slide_files.PointMarker, at: drawing.Point, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let half = marker.size / 2.0
+    let path = drawing.Path {}
+    let is_open = push_marker_path(mut path, marker.symbol, Dot { at, r: half })
+    if path.is_empty() { return }
+    if !is_open { d.fill(r, marker.look.fill, path, drawing.Rect.new(at.x - half, at.y - half, marker.size, marker.size), .Normal, mut out) }
+    draw_line(d.settled_line(r, marker.look.line.clone()), path, mut out)
+}
+
+/// A circle that marks are drawn in.
+@derive(Copy)
+struct Dot { at: drawing.Point, r: f64 }
+
+fn Dot.push(d: Dot, mut path: drawing.Path, corners: [(f64, f64)], ending: Ending) {
+    let all: Vec<(f64, f64)> = []
+    for (x, y) in corners { all.push((d.at.x + x * d.r, d.at.y + y * d.r)) }
+    push_polygon(mut path, all, ending)
+}
+
+/// Whether the mark only has lines is what it gives.
+fn push_marker_path(mut path: drawing.Path, symbol: str, dot: Dot) -> bool {
+    match symbol {
+        "square" => dot.push(mut path, [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)], .Closed)
+        "diamond" => dot.push(mut path, [(0.0, -1.2), (1.2, 0.0), (0.0, 1.2), (-1.2, 0.0)], .Closed)
+        "triangle" => dot.push(mut path, [(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)], .Closed)
+        "dash" => dot.push(mut path, [(-1.0, -0.3), (1.0, -0.3), (1.0, 0.3), (-1.0, 0.3)], .Closed)
+        "x" => {
+            dot.push(mut path, [(-1.0, -1.0), (1.0, 1.0)], .Open)
+            dot.push(mut path, [(-1.0, 1.0), (1.0, -1.0)], .Open)
+            return true
+        }
+        "plus" | "star" => {
+            dot.push(mut path, [(-1.0, 0.0), (1.0, 0.0)], .Open)
+            dot.push(mut path, [(0.0, -1.0), (0.0, 1.0)], .Open)
+            if symbol == "star" {
+                dot.push(mut path, [(-0.8, -0.8), (0.8, 0.8)], .Open)
+                dot.push(mut path, [(-0.8, 0.8), (0.8, -0.8)], .Open)
+            }
+            return true
+        }
+        "dot" => push_circle(mut path, Dot { r: dot.r * 0.5, ..dot })
+        _ => push_circle(mut path, dot)
+    }
+    false
+}
+
+/// Adds a circle of curves with one control point. Larger ones have more of them, so that they stay round.
+fn push_circle(mut path: drawing.Path, circle: Dot) {
+    if !(circle.r > 0.0) { return }
+    let pieces: u64 = 2
+    // How far two curves for a quarter are off.
+    let off = circle.r * 0.0607 / 4.0
+    while off > 0.25 && pieces < 16 {
+        pieces *= 2
+        off /= 4.0
+    }
+    let step = std.f64.PI / 2.0 / pieces.to_f64()
+    let far = circle.r / std.f64.cos(step / 2.0)
+    path.move_to(circle.at.x + circle.r, circle.at.y)
+    for i in 0..pieces * 4 {
+        let (middle, end) = (step * (i.to_f64() + 0.5), step * (i.to_f64() + 1.0))
+        path.quad_to(
+            drawing.Point.at(circle.at.x + far * std.f64.cos(middle), circle.at.y + far * std.f64.sin(middle)),
+            drawing.Point.at(circle.at.x + circle.r * std.f64.cos(end), circle.at.y + circle.r * std.f64.sin(end)),
+        )
+    }
+    path.close()
+}

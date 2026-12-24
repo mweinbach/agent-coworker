@@ -1,0 +1,187 @@
+// Finds mistakes on a slide: text that doesn't fit, shapes over each other, and text that is hard to read.
+
+namespace slide_layout
+
+@derive(Copy, Eq, Show)
+pub enum IssueKind { TextOverflow, OffSlide, Overlap, LowContrast, SmallText, EmptyPlaceholder }
+
+/// The name that models get to see.
+pub fn IssueKind.name(k: IssueKind) -> str {
+    match k {
+        .TextOverflow => "text_overflow"
+        .OffSlide => "off_slide"
+        .Overlap => "overlap"
+        .LowContrast => "low_contrast"
+        .SmallText => "small_text"
+        .EmptyPlaceholder => "empty_placeholder"
+    }
+}
+
+/// Something on a slide that is probably a mistake.
+@derive(Eq, Show)
+pub struct Issue {
+    pub kind: IssueKind
+    /// The ids of the shapes that it is about.
+    pub shapes: Vec<str>
+    /// For people and models.
+    pub message: str
+}
+
+/// Issues of one slide. The rest is left out.
+const MAX_ISSUES: u64 = 40
+/// Nobody can read text below this size in a room.
+const SMALL_TEXT: f64 = 10.0
+/// Pairs of shapes that are compared. That is all of them for slides with up to 2,800 shapes.
+const MAX_PAIRS: u64 = 4_000_000
+
+/// What a check knows of a slide, so that it works out boxes of turned shapes once.
+struct Checker {
+    bounds: Vec<drawing.Rect>
+    issues: Vec<Issue>
+    pairs: u64 = MAX_PAIRS
+}
+
+fn Checker.add(mut c: Checker, kind: IssueKind, move shapes: Vec<str>, move message: str) { if c.issues.len() < MAX_ISSUES { c.issues.push(Issue { kind, shapes, message }) } }
+
+/// Looks for mistakes, in the order of the shapes. Shapes over each other come last.
+pub fn DrawnSlide.check(slide: DrawnSlide) -> Vec<Issue> {
+    let c = Checker { bounds: [s.bounds() for s in slide.shapes], issues: [] }
+    let page = drawing.Rect.new(0.0, 0.0, slide.page.width, slide.page.height)
+    for i in 0..slide.shapes.len() {
+        if c.issues.len() >= MAX_ISSUES { return c.issues }
+        c.check_text(slide, i)
+        c.check_place(slide.shapes[i], c.bounds[i], page)
+    }
+    c.check_overlaps(slide)
+    c.issues
+}
+
+fn whole_number(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 0) }
+
+fn Checker.check_text(mut c: Checker, slide: DrawnSlide, index: u64) {
+    let shape: view ShapeBox = slide.shapes[index]
+    if shape.text is .Some(text) {
+        let name = shape.label()
+        if text.is_empty {
+            if shape.placeholder.is_some() && shape.kind != "picture" { c.add(.EmptyPlaceholder, [shape.id.clone()], "$name is an empty placeholder. Fill it or delete it.") }
+            return
+        }
+        let is_table = shape.kind == "table"
+        if !is_table {
+            let over = text.height - text.room
+            if over > 1.5 {
+                c.add(.TextOverflow, [shape.id.clone()], "The text of $name is ${whole_number(over)} pt taller than its box (${whole_number(text.height)} of ${whole_number(text.room)} pt). Shorten it, use a smaller size, or make the box taller.")
+            } else if text.width > text.width_room + 1.5 && text.width_room > 0.0 {
+                c.add(.TextOverflow, [shape.id.clone()], "A word or line of $name is ${whole_number(text.width - text.width_room)} pt wider than its box.")
+            }
+        }
+        if text.smallest > 0.0 && text.smallest < SMALL_TEXT - 0.05 {
+            c.add(.SmallText, [shape.id.clone()], "$name has ${std.text.fmt_f64_fixed_ties_even(text.smallest, 1)} pt text, which is hard to read.")
+        }
+        if is_table { return }
+        let .Some(color) = text.color else { return }
+        let .Some(back) = c.behind(slide, index) else { return }
+        let ratio = slide_files.contrast(blend(back, color), back)
+        let is_large = text.smallest >= 18.0
+        let needed = if is_large { 3.0 } else { 4.5 }
+        if ratio < needed * 0.95 {
+            c.add(.LowContrast, [shape.id.clone()], "The text of $name is hard to read on its background (contrast ${std.text.fmt_f64_fixed_ties_even(ratio, 1)}, needs ${if is_large { "3" } else { "4.5" }}).")
+        }
+    }
+}
+
+fn Checker.check_place(mut c: Checker, shape: ShapeBox, bounds: drawing.Rect, page: drawing.Rect) {
+    let is_visible = shape.has_words() || (shape.kind != "text" && shape.kind != "group")
+    if !is_visible || shape.parent.is_some() || holds(page, bounds) { return }
+    let inside = common_part(page, bounds)
+    // Decoration may run off the edge on purpose. Content may not.
+    let is_cut = if shape.content(bounds) is .Some(own) { !holds(page, own) } else { false }
+    if is_cut || !(inside.w * inside.h > 0.0) { c.add(.OffSlide, [shape.id.clone()], "${shape.label()} is partly or fully outside the slide.") }
+}
+
+/// A shape with content, and the part that others must leave free.
+@derive(Copy)
+struct Solid { index: u64, area: drawing.Rect }
+
+fn Checker.check_overlaps(mut c: Checker, slide: DrawnSlide) {
+    let solid: Vec<Solid> = []
+    for i in 0..slide.shapes.len() { if slide.shapes[i].content(c.bounds[i]) is .Some(area) { solid.push(Solid { index: i, area }) } }
+    c.pairs = MAX_PAIRS
+    for i in 0..solid.len() {
+        let below: view ShapeBox = slide.shapes[solid[i].index]
+        let a = solid[i].area
+        // Words on a picture or on a card without words are a design, not a mistake.
+        let is_ground = (below.kind == "picture" || below.kind == "shape") && !below.has_words()
+        for j in i + 1..solid.len() {
+            if c.pairs == 0 || c.issues.len() >= MAX_ISSUES { return }
+            c.pairs -= 1
+            let b = solid[j].area
+            let shared = common_part(a, b)
+            if shared.w < 3.0 || shared.h < 3.0 { continue }
+            let least = std.f64.max(std.f64.min(a.w * a.h, b.w * b.h), 1.0)
+            if shared.w * shared.h < least * 0.02 { continue }
+            let above: view ShapeBox = slide.shapes[solid[j].index]
+            // Shapes in one group were arranged on purpose.
+            if above.parent.is_some() && above.parent == below.parent { continue }
+            if is_ground && holds(a, b) { continue }
+            c.add(.Overlap, [below.id.clone(), above.id.clone()], "${above.label()} covers part of ${below.label()} (${whole_number(shared.w)} by ${whole_number(shared.h)} pt).")
+        }
+    }
+}
+
+fn common_part(a: drawing.Rect, b: drawing.Rect) -> drawing.Rect {
+    let (x, y) = (std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    let (right, bottom) = (std.f64.min(a.x + a.w, b.x + b.w), std.f64.min(a.y + a.h, b.y + b.h))
+    drawing.Rect.new(x, y, std.f64.max(right - x, 0.0), std.f64.max(bottom - y, 0.0))
+}
+
+/// Whether one box is in another one, or at most two points outside.
+fn holds(outer: drawing.Rect, inner: drawing.Rect) -> bool {
+    inner.x >= outer.x - 2.0 && inner.y >= outer.y - 2.0 && inner.x + inner.w <= outer.x + outer.w + 2.0 && inner.y + inner.h <= outer.y + outer.h + 2.0
+}
+
+fn ShapeBox.has_words(s: ShapeBox) -> bool { if s.text is .Some(text) { !text.is_empty } else { false } }
+
+/// Whether it's a thing with colors of its own.
+fn ShapeBox.is_picturesque(s: ShapeBox) -> bool {
+    match s.kind {
+        "picture" | "table" | "chart" | "diagram" | "object" => true
+        _ => false
+    }
+}
+
+/// The part of a shape that others must leave free: its words, or all of it.
+fn ShapeBox.content(s: ShapeBox, bounds: drawing.Rect) -> Option<drawing.Rect> {
+    if s.is_picturesque() { return .Some(bounds) }
+    if (s.kind != "text" && s.kind != "shape") || !s.has_words() { return .None }
+    if s.fill.is_some() || s.has_line || std.f64.rem_euclid(s.placed.rotation, 180.0) != 0.0 { return .Some(bounds) }
+    if s.text is .Some(text) { .Some(text.area) } else { .None }
+}
+
+fn ShapeBox.label(s: ShapeBox) -> str { if s.name.is_empty() { "${s.kind} ${s.id}" } else { "'${s.name}' (${s.id})" } }
+
+/// What is behind the text of a shape: its own fill, or that of the filled shapes below it. None when a picture or a
+/// chart is there, whose colors vary.
+fn Checker.behind(mut c: Checker, slide: DrawnSlide, index: u64) -> Option<drawing.Color> {
+    let own: view ShapeBox = slide.shapes[index]
+    let area = if own.text is .Some(text) { text.area } else { return .None }
+    let over = own.fill
+    let i = index
+    while i > 0 && !is_opaque(over) {
+        if c.pairs == 0 { return .None }
+        c.pairs -= 1
+        i -= 1
+        let shared = common_part(c.bounds[i], area)
+        if !(shared.w > 0.0 && shared.h > 0.0) { continue }
+        let shape: view ShapeBox = slide.shapes[i]
+        if shape.is_picturesque() { return .None }
+        if shape.fill is .Some(fill) { if holds(c.bounds[i], area) { over = .Some(if over is .Some(top) { blend(fill, top) } else { fill }) } }
+    }
+    .Some(if over is .Some(top) { blend(slide.background, top) } else { slide.background })
+}
+
+fn is_opaque(color: Option<drawing.Color>) -> bool { if color is .Some(own) { own.a == 255 } else { false } }
+
+fn blend(under: drawing.Color, over: drawing.Color) -> drawing.Color {
+    drawing.Color { a: std.num.max(under.a, over.a), ..slide_files.mix(under, over, over.a.to_f64() / 255.0) }
+}

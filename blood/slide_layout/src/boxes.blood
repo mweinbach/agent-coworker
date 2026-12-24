@@ -1,0 +1,93 @@
+// What a drawn slide says about its shapes, for editors and checks.
+
+namespace slide_layout
+
+/// How the text of a shape fits, in points.
+@derive(Eq, Show)
+pub struct TextFit {
+    /// Of all lines, and the room there is for them.
+    pub height: f64
+    pub room: f64
+    /// The widest line, and the room there is for it.
+    pub width: f64
+    pub width_room: f64
+    pub lines: u64
+    /// The size of the smallest text, or 0 without any.
+    pub smallest: f64
+    /// The color of the first text.
+    pub color: Option<drawing.Color>
+    pub is_empty: bool
+    /// Where the words are on the slide, before the shape is turned.
+    pub area: drawing.Rect
+}
+
+/// The columns and rows of a table, in points.
+@derive(Eq, Show)
+pub struct Grid { pub columns: Vec<f64>, pub rows: Vec<f64> }
+
+/// A shape as it was drawn.
+@derive(Eq, Show)
+pub struct ShapeBox {
+    /// Its own id, with `#2` and up for those that have the same. See [[slide_files.ShapeIds]].
+    pub id: str
+    pub name: str
+    /// `shape`, `text`, `picture`, `line`, `table`, `chart`, `diagram`, `object` or `group`.
+    pub kind: str = "shape"
+    pub placeholder: Option<slide_files.Placeholder> = .None
+    /// Where it is on the slide.
+    pub placed: slide_files.Placed = slide_files.Placed { rect: drawing.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    /// The id of the group it is in.
+    pub parent: Option<str> = .None
+    /// The color that stands for its fill, when that shows.
+    pub fill: Option<drawing.Color> = .None
+    pub has_line: bool = false
+    pub text: Option<TextFit> = .None
+    /// Of a table.
+    pub grid: Option<Grid> = .None
+    pub merged: Vec<slide_files.MergedCell> = []
+}
+
+/// The upright rectangle around the shape.
+pub fn ShapeBox.bounds(s: ShapeBox) -> drawing.Rect { s.placed.bounds() }
+
+/// The cell of a table that shows at a place: the merged one that covers it, or itself.
+pub fn ShapeBox.cell_over(s: ShapeBox, at: slide_files.CellPlace) -> slide_files.CellPlace { slide_files.cell_over(s.merged, at) }
+
+/// Which steps of the page draw a shape that isn't in a group.
+@derive(Eq, Show)
+pub struct Mark {
+    /// The id of its [[ShapeBox]].
+    pub shape: str
+    /// The first of its steps, and the one after the last.
+    pub from: u64
+    pub to: u64
+    /// Which steps in the innermost group of its last step draw its paragraphs.
+    pub paragraphs: Vec<Lines>
+}
+
+/// A slide as steps, with what an editor and a show need to know of it.
+pub struct DrawnSlide {
+    /// Its pictures are in [[Drawer.pictures]].
+    pub page: drawing.Page
+    /// The shapes of the slide itself, from back to front, with those in groups.
+    pub shapes: Vec<ShapeBox>
+    /// The color that stands for the background.
+    pub background: drawing.Color
+    /// Those that [[DrawOptions.words]] asked for.
+    pub words: Option<slide_files.Words>
+    /// In the order of drawing.
+    pub marks: Vec<Mark>
+    /// The shapes of the layout and the master that aren't in groups, with ids from [[outer_id]].
+    pub outer: Vec<ShapeBox>
+    /// What the drawing leaves out or replaces, in plain words.
+    pub notes: Vec<str>
+    /// For [[Drawer.has_pictures_of]].
+    pub age: u64
+}
+
+pub struct DrawOptions {
+    /// Shows placeholders that are empty with a frame and the prompt of the layout, as an editor does.
+    pub prompts: bool = false
+    /// Tells about these words in [[DrawnSlide.words]].
+    pub words: Option<slide_files.WordsOf> = .None
+}

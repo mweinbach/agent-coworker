@@ -1,0 +1,125 @@
+// The layouts of texts from earlier drawings.
+
+namespace slide_layout
+
+/// Paragraphs that are remembered from one drawing to the next.
+const MAX_KEPT_TEXTS: u64 = 20_000
+/// Characters in all of them. A character takes about 100 bytes.
+const MAX_KEPT_CHARS: u64 = 2_000_000
+
+/// Finished layouts by all that they were made from, so that none can be out of date.
+///
+/// The key is a hash that nobody can make two texts for. Places in `all` are good until the next drawing starts.
+struct TextMemory {
+    all: Vec<KeptText>
+    places: std.BTreeMap<TextKey, u64>
+    chars: u64 = 0
+    key: std.bytes.Bytes
+    turn: u64 = 0
+}
+
+struct KeptText { key: TextKey, used_in: u64, chars: u64, layout: drawing_text.ParagraphLayout }
+
+@derive(Copy, Eq, Ord)
+struct TextKey { a: u64, b: u64 }
+
+fn TextMemory.new() -> TextMemory { TextMemory { all: [], places: std.BTreeMap.new<TextKey, u64>(), key: std.bytes.Bytes.new() } }
+
+/// Starts a drawing. When there is too much, what the last one didn't use is forgotten, or else everything.
+fn TextMemory.begin(mut m: TextMemory) {
+    if m.all.len() > MAX_KEPT_TEXTS || m.chars > MAX_KEPT_CHARS {
+        let old = std.mem.replace(mut m.all, [])
+        m.places.clear()
+        m.chars = 0
+        let needed: u64 = 0
+        for k in old { if k.used_in == m.turn { needed += k.chars } }
+        if needed <= MAX_KEPT_CHARS / 2 {
+            let last = m.turn
+            for k in move old { if k.used_in == last && m.all.len() < MAX_KEPT_TEXTS / 2 { m.add(k) } }
+        }
+    }
+    m.turn += 1
+}
+
+fn TextMemory.add(mut m: TextMemory, move text: KeptText) -> u64 {
+    let at = m.all.len()
+    m.places.insert(text.key, at)
+    m.chars += text.chars
+    m.all.push(text)
+    at
+}
+
+/// Lays out a paragraph, or finds the layout of an equal one. Gives its place in the memory.
+fn Drawer.set_runs(mut d: Drawer, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
+    let key = key_of(mut d.texts.key, runs, options)
+    if d.texts.places.get_cloned(key) is .Some(at) {
+        d.texts.all[at].used_in = d.texts.turn
+        return at
+    }
+    let layout = drawing_text.layout_paragraph(mut d.fonts, runs, options)
+    let chars: u64 = 1
+    for run in runs { chars += run.text.len() }
+    d.texts.add(KeptText { key, used_in: d.texts.turn, chars, layout })
+}
+
+fn key_of(mut out: std.bytes.Bytes, runs: [drawing_text.TextRun], o: drawing_text.ParagraphOptions) -> TextKey {
+    out.clear()
+    for run in runs {
+        push_text(mut out, run.text)
+        push_style(mut out, run.style)
+    }
+    out.push_u32_le(std.u32.MAX)
+    push_optional(mut out, o.width)
+    for x in [o.indent, o.first_line_indent, o.indent_right, o.default_tab] { push_f64(mut out, x) }
+    match o.line_height {
+        .Multiple(x) => push_choice(mut out, 0, x)
+        .Exact(x) => push_choice(mut out, 1, x)
+        .AtLeast(x) => push_choice(mut out, 2, x)
+    }
+    out.push_byte(match o.align { .Left => 0, .Center => 1, .Right => 2, .Justify => 3 })
+    out.push_byte(if o.right_to_left { 1 } else { 0 })
+    for t in o.tabs {
+        push_choice(mut out, match t.align { .Left => 0, .Center => 1, .Right => 2, .Decimal => 3 }, t.position)
+        out.push_u32_le(t.leader ?? 0)
+    }
+    out.push_u32_le(std.u32.MAX)
+    push_style(mut out, o.empty_style)
+    let hash = std.hash.blake3(out)
+    TextKey { a: word_at(hash, 0), b: word_at(hash, 8) }
+}
+
+fn word_at(hash: [u8; 32], from: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..from + 8 { out = out << 8 | hash[i].to_u64() }
+    out
+}
+
+fn push_f64(mut out: std.bytes.Bytes, x: f64) { out.push_u64_le(std.f64.to_bits(x)) }
+
+fn push_choice(mut out: std.bytes.Bytes, which: u8, x: f64) {
+    out.push_byte(which)
+    push_f64(mut out, x)
+}
+
+fn push_optional(mut out: std.bytes.Bytes, x: Option<f64>) { push_choice(mut out, if x.is_some() { 1 } else { 0 }, x ?? 0.0) }
+
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(std.num.min(text.len(), std.u32.MAX.to_u64() - 1).to_u32())
+    out.push_str(text)
+}
+
+fn push_color(mut out: std.bytes.Bytes, c: drawing.Color) { for part in [c.r, c.g, c.b, c.a] { out.push_byte(part) } }
+
+fn push_style(mut out: std.bytes.Bytes, s: drawing_text.TextStyle) {
+    push_text(mut out, s.family)
+    push_text(mut out, s.east_asian_family ?? "")
+    push_text(mut out, s.link ?? "")
+    for x in [s.size, s.baseline_shift, s.letter_spacing] { push_f64(mut out, x) }
+    push_color(mut out, s.color)
+    push_color(mut out, s.highlight ?? drawing.BLACK)
+    let flags: u8 = 0
+    for flag in [s.emphasis.bold, s.emphasis.italic, s.underline, s.strike, s.kerning, s.east_asian_family.is_some(), s.link.is_some(), s.highlight.is_some()] {
+        flags = flags << 1 | if flag { 1 } else { 0 }
+    }
+    out.push_byte(flags)
+}

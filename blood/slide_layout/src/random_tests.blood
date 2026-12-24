@@ -1,0 +1,92 @@
+/// Decks with random changes: nothing may trap, and what a drawer keeps may never be out of date.
+namespace slide_layout
+
+@derive(Copy)
+struct Random { state: u64 }
+
+fn Random.next(mut r: Random, below: u64) -> u64 {
+    r.state = r.state * 48271 % 2147483647
+    r.state % below
+}
+
+/// Values that files from strangers have in the place of sensible ones.
+const ODD_VALUES: [str; 27] = [
+    "", "0", "-1", "1", "7", "100", "25000", "90000", "100000", "-100000", "350000", "5400000", "-5400000", "12700", "914400", "99999999999", "-99999999999", "2147483647", "1e308", "NaN", "inf",
+    "x", "true", "0.00000001", "ctr", "none", "FF0000",
+]
+
+/// The text with other values for some attributes, or other words, and sometimes with a piece twice or not at all.
+fn Random.changed(mut r: Random, source: str) -> str {
+    let out = source.clone()
+    for _ in 0..1 + r.next(4) {
+        let from = r.next(out.len())
+        if r.next(12) == 0 {
+            let start = out.find_from("<p:sp>", from) catch { NotFound { .. } => continue }
+            let end = (out.find_from("</p:sp>", start) catch { NotFound { .. } => continue }) + 7
+            let piece = out[start..end].clone()
+            out = if r.next(2) == 0 { "${out[0..start]}$piece${out[start..out.len()]}" } else { "${out[0..start]}${out[end..out.len()]}" }
+            continue
+        }
+        // The value of an attribute, or what is between two tags.
+        let (open, close) = if r.next(4) == 0 { (">", "<") } else { ("=\"", "\"") }
+        let start = (out.find_from(open, from) catch { NotFound { .. } => continue }) + open.len()
+        let end = out.find_from(close, start) catch { NotFound { .. } => continue }
+        if open == ">" && start == end { continue }
+        let odd = ODD_VALUES[r.next(ODD_VALUES.len)]
+        out = "${out[0..start]}$odd${out[end..out.len()]}"
+    }
+    out
+}
+
+/// Draws the slide, or gives what the refusal says.
+fn drawn_or_refused(mut d: Drawer, mut deck: slide_files.Deck, part: str) -> str needs { drawing_fonts.FontFiles } {
+    let slide = d.draw(mut deck, part, 3, DrawOptions { prompts: true }) catch { office_files.Error { .. } => return "\"refused\"" }
+    drawn_json(d.pictures, slide)
+}
+
+/// Changes parts of the sample deck again and again. With the same start, the changes are the same.
+fn change_and_draw(seed: u64, times: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, drawing_raster.Error } {
+    let bytes = office_fixtures.bytes("${AREA}drawings.pptx")?
+    let deck = slide_files.Deck.open(bytes.clone())?
+    let slides = [s.part.clone() for s in deck.slides()?]
+    let r = Random { state: seed }
+    let refused: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let kept = bundled()
+        for i in 0..times {
+            // Broken for good after a while.
+            if i % 12 == 0 { deck = slide_files.Deck.open(bytes.clone())? }
+            let slide = slides[r.next(slides.len())]
+            let part = slide.clone()
+            if slide.contains("chart_") && r.next(5) > 0 { part = slide.replace("slides/chart_", "charts/") }
+            if slide.contains("groups") && r.next(3) == 0 { part = "ppt/diagrams/drawing1.xml" }
+            if r.next(10) == 0 { part = "ppt/slideLayouts/slideLayout7.xml" }
+            let source = r.changed(deck.package.text(part)?)
+            deck.package.set(part, std.bytes.of_str(source))
+            if r.next(6) == 0 {
+                let shade = r.next(256).to_u8()
+                let other = drawing.Picture { width: 1 + r.next(3), height: 1, rgba: [] }
+                for _ in 0..other.width * 4 { other.rgba.push(shade) }
+                deck.package.set("ppt/media/image1.png", drawing_raster.encode_png(other)?)
+            }
+            let made = drawn_or_refused(mut kept, mut deck, slide)
+            let fresh = bundled()
+            if made != drawn_or_refused(mut fresh, mut deck, slide) { return "$slide after $i changes of $seed" }
+            if made == "\"refused\"" { refused += 1 } else {
+                // Numbers that aren't finite are no JSON.
+                let _ = std.json.Value.parse(made) catch { std.json.Bad { .. } => {
+                    let low = std.text.lower(made)
+                    let at = low.find("nan") catch { NotFound { .. } => low.find("inf") catch { NotFound { .. } => 0 } }
+                    return "$slide after $i changes of $seed has numbers that aren't finite: ${office_fixtures.around(made, at)}"
+                } }
+            }
+        }
+    }
+    if refused * 4 > times { "$refused of $times are refused" } else { "" }
+}
+
+test "random changes are drawn as if nothing was kept, part 1" { provide { std.sys.Host } { assert change_and_draw(11, 150)? == "" } }
+
+test "random changes are drawn as if nothing was kept, part 2" { provide { std.sys.Host } { assert change_and_draw(2024, 150)? == "" } }
+
+test "random changes are drawn as if nothing was kept, part 3" { provide { std.sys.Host } { assert change_and_draw(777, 150)? == "" } }

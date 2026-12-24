@@ -1,0 +1,262 @@
+// The axes of a chart: the room that they take, their lines and their labels.
+
+namespace slide_layout
+
+/// How the labels of categories fit below an axis.
+@derive(Copy)
+struct LabelRow {
+    /// They are turned by this.
+    degrees: f64 = 0.0
+    /// Only every so manieth one is shown.
+    step: u64 = 1
+    /// The room that they take from the plot.
+    depth: f64 = 0.0
+}
+
+/// The distance of labels from their axis.
+const LABEL_GAP: f64 = 4.0
+
+/// A whole number of at least 1 that isn't smaller than `x`.
+fn steps_of(x: f64) -> u64 { std.f64.clamp(std.f64.ceil(x), 1.0, 1e9).to_u64() }
+
+/// Finds out how category labels fit below an axis of this length.
+fn Drawer.fit_labels(mut d: Drawer, chart: slide_files.Chart, axis: slide_files.Axis, style: drawing_text.TextStyle, length: f64) -> LabelRow needs { drawing_fonts.FontFiles } {
+    let line = d.line_height(style)
+    let slot = length / std.num.max(chart.categories.len(), 1).to_f64()
+    let widest = d.widest_of(style, chart.categories)
+    let stated = chart.label_step(axis)
+    if slide_files.text_angle(chart.at(axis.id)) is .Some(degrees) {
+        if degrees != 0.0 {
+            let angle = degrees * std.f64.PI / 180.0
+            return LabelRow { degrees, step: stated ?? 1, depth: widest * std.f64.abs(std.f64.sin(angle)) + line * std.f64.abs(std.f64.cos(angle)) }
+        }
+    }
+    let measured = std.num.min(chart.categories.len(), MAX_MEASURED)
+    let word: f64 = 0.0
+    for i in 0..measured {
+        if !chart.categories[i].contains(" ") {
+            let (w, _) = d.size_of(style, chart.categories[i])
+            word = std.f64.max(word, w)
+            continue
+        }
+        word = std.f64.max(word, d.widest_of(style, words_of(chart.categories[i])))
+    }
+    if word <= slot * 0.98 || stated.is_some() {
+        let tallest = line
+        for i in 0..measured {
+            let set = d.set_words(style, chart.categories[i], .Some(std.f64.max(slot, word) * 0.98), .Center)
+            tallest = std.f64.max(tallest, d.texts.all[set].layout.height)
+        }
+        return LabelRow { step: stated ?? 1, depth: std.f64.min(tallest, line * 4.0) }
+    }
+    // Long rows such as dates read better when some are left out than when they are turned.
+    if chart.categories.len() > 12 && widest < slot * 6.0 { return LabelRow { step: steps_of((widest + line * 0.6) / slot), depth: line } }
+    LabelRow { degrees: -45.0, step: steps_of(line * 1.1 / slot), depth: (widest + line) * std.f64.sqrt(0.5) }
+}
+
+/// The first words of a name.
+fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if out.len() >= MAX_MEASURED { return out }
+        if !std.text.is_whitespace(c) { word.push_char(c) } else if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// The plot of a chart: where shares of its axes are on the slide.
+@derive(Copy)
+struct PlotFrame { area: drawing.Rect, is_transposed: bool }
+
+/// How far outside of its plot area a value may be, in areas. An axis from 0 to 1 can have a value of 1e300.
+const MAX_FAR: f64 = 1_000_000.0
+
+/// A place on an axis that can be counted with.
+fn within_reach(share: f64) -> f64 { if share.is_nan() { 0.0 } else { std.f64.clamp(share, -MAX_FAR, MAX_FAR) } }
+
+/// `along` goes with the categories and `up` with the values, both from 0 to 1.
+fn PlotFrame.at(f: PlotFrame, along: f64, up: f64) -> drawing.Point {
+    let a = f.area
+    let (x, y) = if f.is_transposed { (within_reach(up), within_reach(along)) } else { (within_reach(along), within_reach(up)) }
+    drawing.Point.at(a.x + x * a.w, a.y + a.h - y * a.h)
+}
+
+/// A title next to an axis.
+struct AxisTitle { set: SetTitle, is_vertical: bool, is_far: bool }
+
+/// Whether an axis is one for depth. It keeps its room, but isn't drawn.
+fn is_depth(chart: slide_files.Chart, axis: slide_files.Axis) -> bool { chart.at(axis.id).is("serAx") }
+
+fn Drawer.axis_style(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, axis: slide_files.Axis, base: slide_files.RunProps) -> drawing_text.TextStyle {
+    chart_style(r, slide_files.chart_text(r, mut d.notes, base, chart.at(axis.id)))
+}
+
+/// Takes the room for titles of axes, and gives these.
+fn Drawer.axis_titles(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, plot: slide_files.Plot, base: slide_files.RunProps, room: drawing.Rect, mut left: drawing.Rect) -> Vec<AxisTitle> needs { drawing_fonts.FontFiles } {
+    let out: Vec<AxisTitle> = []
+    for axis in plot.axes {
+        if axis.is_deleted { continue }
+        let .Some(title) = chart.axis_title(r, mut d.notes, axis, base) else { continue }
+        if !d.afford(title.text.len()) { break }
+        let set = d.set_title(r, chart, title, if axis.is_vertical { room.h } else { room.w })
+        let depth = set.h + LABEL_GAP
+        if axis.is_vertical {
+            if !axis.is_far { left.x += depth }
+            left.w -= depth
+        } else {
+            if axis.is_far { left.y += depth }
+            left.h -= depth
+        }
+        out.push(AxisTitle { set, is_vertical: axis.is_vertical, is_far: axis.is_far })
+    }
+    out
+}
+
+/// Takes the room for the labels of axes.
+fn Drawer.reserve_labels(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, plot: slide_files.Plot, base: slide_files.RunProps, room: drawing.Rect, mut left: drawing.Rect) needs { drawing_fonts.FontFiles } {
+    let half_line = d.line_height(chart_style(r, base)) / 2.0
+    let has_top = false
+    let end_room: f64 = 0.0
+    for axis in plot.axes {
+        if axis.is_deleted || chart.tick_label_position(axis) == "none" { continue }
+        let style = d.axis_style(r, chart, axis, base)
+        if axis.is_vertical {
+            let widest = if axis.is_value { d.widest_of(style, axis.tick_labels()) } else { d.widest_of(style, chart.categories) }
+            let depth = std.f64.min(widest, room.w * 0.4) + LABEL_GAP
+            if !axis.is_far { left.x += depth }
+            left.w -= depth
+            continue
+        }
+        let depth = LABEL_GAP
+        if axis.is_value {
+            let texts = axis.tick_labels()
+            if !texts.is_empty() {
+                let (w, _) = d.size_of(style, texts[texts.len() - 1])
+                end_room = std.f64.max(end_room, w / 2.0)
+            }
+            depth += d.line_height(style)
+        } else { depth += d.fit_labels(chart, axis, style, left.w).depth }
+        if axis.is_far {
+            left.y += depth
+            has_top = true
+        }
+        left.h -= depth
+    }
+    if !has_top {
+        left.y += half_line
+        left.h -= half_line
+    }
+    if plot.has_number_x || plot.is_transposed { left.w -= end_room }
+}
+
+fn push_titles(titles: Vec<AxisTitle>, room: drawing.Rect, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    for t in titles {
+        let (w, h) = (t.set.w, t.set.h)
+        if t.is_vertical {
+            let x = if t.is_far { room.x + room.w - h } else { room.x }
+            out.push(in_place(drawing.Transform { sx: 0.0, ky: -1.0, kx: 1.0, sy: 0.0, tx: x, ty: area.y + area.h / 2.0 + w / 2.0 }, t.set.ops.clone()))
+        } else {
+            let y = if t.is_far { room.y } else { room.y + room.h - h }
+            out.push(in_place(drawing.Transform.translate(area.x + area.w / 2.0 - w / 2.0, y), t.set.ops.clone()))
+        }
+    }
+}
+
+/// Whether places on an axis are between low and high values, and not from left to right.
+fn goes_with_values(plot: slide_files.Plot, axis: slide_files.Axis) -> bool { if plot.has_number_x { axis.is_vertical } else { axis.is_value } }
+
+fn Drawer.push_grid(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, plot: slide_files.Plot, frame: PlotFrame, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    for axis in plot.axes {
+        let .Some(own) = chart.grid_line(r, mut d.notes, axis) else { continue }
+        let line = d.settled_line(r, own)
+        let places: Vec<f64> = []
+        if axis.is_value { for tick in axis.ticks() { places.push(axis.fraction(tick)) } } else { for i in 0..=plot.count { places.push(i.to_f64() / plot.count.to_f64()) } }
+        if !d.afford(places.len() * POINT_COST) { return }
+        for at in places {
+            if goes_with_values(plot, axis) { push_straight(line, frame.at(0.0, at), frame.at(1.0, at), mut out) }
+                else { push_straight(line, frame.at(at, 0.0), frame.at(at, 1.0), mut out) }
+        }
+    }
+}
+
+fn push_straight(line: slide_files.Line, from: drawing.Point, to: drawing.Point, mut out: Vec<drawing.Op>) {
+    let path = drawing.Path {}
+    push_polygon(mut path, [(from.x, from.y), (to.x, to.y)], .Open)
+    draw_line(line, path, mut out)
+}
+
+/// Where the labels of an axis go: on which side of a line, and how they stand.
+struct LabelPlace {
+    style: drawing_text.TextStyle
+    is_vertical: bool
+    /// Whether they are to the right of the line, or above it.
+    is_high: bool
+    edge: f64
+    row: LabelRow
+    /// The width for each.
+    slot: f64
+}
+
+/// Draws an axis with its labels.
+fn Drawer.draw_axis(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, plot: slide_files.Plot, at: u64, base: slide_files.RunProps, frame: PlotFrame, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let axis: view slide_files.Axis = plot.axes[at]
+    if axis.is_deleted || is_depth(chart, axis) { return }
+    let is_up = goes_with_values(plot, axis)
+    let crossing = plot.crossing(chart, at)
+    let (from, to) = if is_up { (frame.at(crossing, 0.0), frame.at(crossing, 1.0)) } else { (frame.at(0.0, crossing), frame.at(1.0, crossing)) }
+    let own = chart.axis_line(r, mut d.notes, axis)
+    push_straight(d.settled_line(r, own), from, to, mut out)
+    let position = chart.tick_label_position(axis)
+    if position == "none" { return }
+
+    let style = d.axis_style(r, chart, axis, base)
+    let is_turned = if plot.crossed_axis(chart, at) is .Some(other) { plot.axes[other].is_reversed } else { false }
+    // Labels are on the low side, unless the axis itself is on the other one.
+    let is_high = if position == "low" { is_turned } else if position == "high" { !is_turned } else { crossing > 0.99 && (axis.is_far || is_turned) }
+    let area = frame.area
+    let edge = if position == "low" || position == "high" {
+        if axis.is_vertical { if is_high { area.x + area.w } else { area.x } } else if is_high { area.y } else { area.y + area.h }
+    } else if axis.is_vertical { from.x } else { from.y }
+    let place = LabelPlace { style: style.clone(), is_vertical: axis.is_vertical, is_high, edge, row: LabelRow {}, slot: std.f64.max(area.w, 200.0) }
+    if axis.is_value {
+        let ticks = axis.ticks()
+        let texts = axis.tick_labels()
+        for i in 0..ticks.len() {
+            let along = axis.fraction(ticks[i])
+            if !d.push_axis_label(place, texts[i], if is_up { frame.at(0.0, along) } else { frame.at(along, 0.0) }, mut out) { return }
+        }
+        return
+    }
+    let count = chart.categories.len()
+    place.row = if plot.is_transposed { LabelRow { step: steps_of(count.to_f64() * d.line_height(style) / area.h) } } else { d.fit_labels(chart, axis, style, area.w) }
+    place.slot = area.w / std.num.max(count, 1).to_f64() * place.row.step.to_f64()
+    let is_on_edge = plot.starts_on_edge(chart, at)
+    let i: u64 = 0
+    while i < count {
+        let along = plot.category_place(.Some(at), is_on_edge, i.to_f64())
+        if !d.push_axis_label(place, chart.categories[i], if is_up { frame.at(0.0, along) } else { frame.at(along, 0.0) }, mut out) { return }
+        i += place.row.step
+    }
+}
+
+/// Draws the label of a mark or category. Gives false when there have been too many.
+fn Drawer.push_axis_label(mut d: Drawer, place: LabelPlace, text: str, at: drawing.Point, mut out: Vec<drawing.Op>) -> bool needs { drawing_fonts.FontFiles } {
+    if !d.afford(LABEL_COST + text.len()) { return false }
+    let far = place.edge + if place.is_high { LABEL_GAP } else { 0.0 - LABEL_GAP }
+    if place.is_vertical {
+        d.write(place.style, text, drawing.Point.at(far, at.y), if place.is_high { .Left } else { .Right }, mut out)
+        return true
+    }
+    let below = place.edge + if place.is_high { 0.0 - LABEL_GAP } else { LABEL_GAP }
+    if place.row.degrees != 0.0 {
+        let side = if place.row.degrees < 0.0 { Side.Right } else { Side.Left }
+        d.write_turned(place.style, text, drawing.Point.at(at.x, below + place.style.size * 0.4), place.row.degrees, side, mut out)
+        return true
+    }
+    let set = d.set_words(place.style, text, .Some(place.slot), .Center)
+    let height = d.texts.all[set].layout.height
+    d.texts.all[set].layout.draw(drawing.Point.at(at.x - place.slot / 2.0, if place.is_high { below - height } else { below }), mut out)
+    true
+}

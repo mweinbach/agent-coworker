@@ -1,0 +1,212 @@
+// What is kept from one drawing to the next: fonts, pictures and the layouts of texts.
+
+namespace slide_layout
+
+/// Larger pictures are halved until they fit. No screen and no page shows more of them.
+const MAX_PICTURE_SIDE: u64 = 2400
+/// With more than this, all pictures are forgotten before the next drawing.
+const KEPT_PICTURE_BYTES: u64 = 201_326_592
+/// What the pictures of one drawing take at most. The closer it gets, the smaller are those that are added.
+const DRAWING_PICTURE_BYTES: u64 = 1_073_741_824
+/// Colorings of one picture that are remembered.
+const MAX_COLORINGS: u64 = 64
+
+/// Draws slides, and keeps what the next drawing can use: fonts, decoded pictures, and the layouts of texts.
+///
+/// Make one for a deck and keep it. What it keeps is found by its content, so a change of the deck needs no word about it.
+pub struct Drawer {
+    pub fonts: drawing_text.TextFonts
+    /// The pictures of the pages that it drew. See [[Drawer.has_pictures_of]].
+    pub pictures: drawing.Pictures
+    /// Goes up when the pictures are forgotten.
+    pub age: u64 = 0
+    /// Remarks of the drawing in hand.
+    priv notes: slide_files.Remarks
+    priv sources: std.BTreeMap<str, PicturePart>
+    /// Of all in `pictures`.
+    priv picture_bytes: u64 = 0
+    /// The last picture that was decoded only to be colored, with its part.
+    priv plain: Option<PlainPicture> = .None
+    /// Counts the drawings.
+    priv turn: u64 = 0
+    priv texts: TextMemory
+    /// How many more steps the drawing in hand may copy for effects and tiles.
+    priv spare: u64 = 0
+}
+
+/// What is known of the picture in a part.
+struct PicturePart {
+    /// Of its bytes, to notice another picture in the same part.
+    stamp: [u8; 32]
+    /// The drawing that compared them last.
+    checked_in: u64
+    is_bad: bool
+    shown: Vec<ShownPicture>
+}
+
+/// A decoded picture with changes to its colors.
+struct ShownPicture { changes: Vec<slide_files.Recolor>, look: PictureLook }
+
+@derive(Copy, Eq, Show)
+struct PictureLook { id: drawing.PictureId, width: u64, height: u64, average: drawing.Color }
+
+struct PlainPicture { part: str, stamp: [u8; 32], picture: drawing.Picture }
+
+pub fn Drawer.new(move fonts: drawing_text.TextFonts) -> Drawer {
+    Drawer {
+        fonts, pictures: drawing.Pictures.new(), notes: slide_files.Remarks.new(), sources: std.BTreeMap.new<str, PicturePart>(), texts: TextMemory.new(),
+    }
+}
+
+/// Whether [[Drawer.pictures]] still has those of a slide that was drawn earlier. When too many come together, they are
+/// forgotten at the start of a drawing, and pages from before need to be drawn again to be shown.
+pub fn Drawer.has_pictures_of(d: Drawer, slide: DrawnSlide) -> bool { slide.age == d.age }
+
+/// Forgets all pictures, such as when another deck is opened.
+pub fn Drawer.forget_pictures(mut d: Drawer) {
+    d.pictures = drawing.Pictures.new()
+    d.sources.clear()
+    d.plain = .None
+    d.picture_bytes = 0
+    d.age += 1
+}
+
+/// Hands out the pictures with the pages that need them.
+fn Drawer.take_pictures(mut d: Drawer) -> drawing.Pictures {
+    let all = std.mem.replace(mut d.pictures, drawing.Pictures.new())
+    d.forget_pictures()
+    all
+}
+
+/// Starts a drawing.
+fn Drawer.begin(mut d: Drawer) {
+    if d.picture_bytes > KEPT_PICTURE_BYTES { d.forget_pictures() }
+    d.turn += 1
+    d.notes = slide_files.Remarks.new()
+    d.texts.begin()
+}
+
+/// Takes from what the drawing may still copy, if there is enough.
+fn Drawer.spend(mut d: Drawer, steps: u64) -> bool {
+    if steps > d.spare { return false }
+    d.spare -= steps
+    true
+}
+
+/// Decodes a picture of any kind.
+fn Drawer.decode(mut d: Drawer, bytes: [u8]) -> Option<drawing.StoredPicture> needs { drawing_fonts.FontFiles } {
+    let picture = drawing_pictures.stored(bytes, mut d.fonts) catch { drawing_pictures.Error { .. } => return .None }
+    let room = (DRAWING_PICTURE_BYTES - std.num.min(d.picture_bytes, DRAWING_PICTURE_BYTES)) / 4
+    if is_small_enough(picture.picture, room) { return .Some(picture) }
+    let made = halved(picture.picture)
+    while !is_small_enough(made, room) { made = halved(made) }
+    .Some(drawing.StoredPicture { picture: made })
+}
+
+fn is_small_enough(p: drawing.Picture, room: u64) -> bool {
+    std.num.min(p.width, p.height) <= 1 || (std.num.max(p.width, p.height) <= MAX_PICTURE_SIDE && p.rgba.len() <= room)
+}
+
+/// Makes four pixels into one.
+fn halved(p: drawing.Picture) -> drawing.Picture {
+    let (w, h) = (p.width / 2, p.height / 2)
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let above = (y * 2 * p.width + x * 2) * 4
+            let below = above + p.width * 4
+            let (a, b, c, e) = (p.rgba[above + 3].to_u64(), p.rgba[above + 7].to_u64(), p.rgba[below + 3].to_u64(), p.rgba[below + 7].to_u64())
+            let alpha = a + b + c + e
+            for i in 0..3 {
+                let sum = p.rgba[above + i].to_u64() * a + p.rgba[above + 4 + i].to_u64() * b + p.rgba[below + i].to_u64() * c + p.rgba[below + 4 + i].to_u64() * e
+                out.push((sum / std.num.max(alpha, 1)).to_u8())
+            }
+            out.push((alpha / 4).to_u8())
+        }
+    }
+    drawing.Picture { width: w, height: h, rgba: out }
+}
+
+/// One color that stands for a picture, for contrast and for text that it fills.
+fn average_color(p: drawing.Picture) -> drawing.Color {
+    let pixels = p.rgba.len() / 4
+    let step = std.num.max(pixels / 400, 1)
+    let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let i: u64 = 0
+    while i < pixels {
+        r += p.rgba[i * 4].to_u64()
+        g += p.rgba[i * 4 + 1].to_u64()
+        b += p.rgba[i * 4 + 2].to_u64()
+        n += 1
+        i += step
+    }
+    let n = std.num.max(n, 1)
+    drawing.Color.rgb((r / n).to_u8(), (g / n).to_u8(), (b / n).to_u8())
+}
+
+/// The picture of a fill, decoded and in its colors. None when it can't be drawn, with a remark.
+fn Drawer.look_of(mut d: Drawer, r: slide_files.Reading, fill: slide_files.PictureFill) -> Option<PictureLook> needs { drawing_fonts.FontFiles } {
+    if d.sources.get_view(fill.part) is .Some(known) {
+        if known.checked_in == d.turn {
+            if known.is_bad { return .None }
+            for s in known.shown { if s.changes == fill.changes { return .Some(s.look) } }
+        }
+    }
+    let bytes = r.deck.package.read(fill.part) catch { office_files.Error { .. } => return d.note_bad(fill.part, [0; 32]) }
+    let stamp = std.hash.blake3(bytes)
+    let shown: Vec<ShownPicture> = []
+    if d.sources.remove(fill.part) is .Some(known) {
+        if known.stamp == stamp {
+            if known.is_bad { return d.note_bad(fill.part, stamp) }
+            shown = known.shown
+        }
+    }
+    let found: Option<PictureLook> = .None
+    for s in shown { if s.changes == fill.changes { found = .Some(s.look) } }
+    if found.is_none() {
+        let .Some(made) = d.colored(shown, bytes, stamp, fill) else { return d.note_bad(fill.part, stamp) }
+        found = .Some(made)
+        if shown.len() < MAX_COLORINGS { shown.push(ShownPicture { changes: fill.changes.clone(), look: made }) }
+    }
+    d.sources.insert(fill.part.clone(), PicturePart { stamp, checked_in: d.turn, is_bad: false, shown })
+    found
+}
+
+fn Drawer.note_bad(mut d: Drawer, part: str, stamp: [u8; 32]) -> Option<PictureLook> {
+    d.notes.add(slide_files.undrawable_picture(part))
+    d.sources.insert(part.clone(), PicturePart { stamp, checked_in: d.turn, is_bad: true, shown: [] })
+    .None
+}
+
+/// Adds a picture with changes to its colors. `shown` are those of the same part that there are.
+fn Drawer.colored(mut d: Drawer, shown: Vec<ShownPicture>, bytes: [u8], stamp: [u8; 32], fill: slide_files.PictureFill) -> Option<PictureLook> needs { drawing_fonts.FontFiles } {
+    if fill.changes.is_empty() { return .Some(d.add_picture(d.decode(bytes)?)) }
+    let picture = d.plain_picture(shown, bytes, stamp, fill.part)?
+    for change in fill.changes { change_colors(mut picture, change) }
+    .Some(d.add_picture(drawing.StoredPicture { picture }))
+}
+
+/// A copy of a picture as it is in the file, which is only decoded when no other copy is there.
+fn Drawer.plain_picture(mut d: Drawer, shown: Vec<ShownPicture>, bytes: [u8], stamp: [u8; 32], part: str) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    for s in shown { if s.changes.is_empty() { if d.pictures.get_view(s.look.id) is .Some(own) { return .Some(own.picture.clone()) } } }
+    if d.plain is .Some(own) { if own.part == part && own.stamp == stamp { return .Some(own.picture.clone()) } }
+    let made = d.decode(bytes)?
+    d.plain = .Some(PlainPicture { part: part.clone(), stamp, picture: made.picture.clone() })
+    .Some(made.picture)
+}
+
+fn change_colors(mut p: drawing.Picture, change: slide_files.Recolor) {
+    match change {
+        .Grayscale => drawing_raster.recolor(mut p, .Grayscale)
+        .BlackAndWhite(from) => drawing_raster.recolor(mut p, .BlackAndWhite(from))
+        .Duotone(dark, bright) => drawing_raster.recolor(mut p, .Duotone(dark, bright))
+        .Luminance(l) => drawing_raster.recolor(mut p, .Luminance { brightness: l.brightness, contrast: l.contrast })
+        .Without(color) => drawing_raster.hide_color(mut p, color)
+    }
+}
+
+fn Drawer.add_picture(mut d: Drawer, move stored: drawing.StoredPicture) -> PictureLook {
+    let (width, height, average) = (stored.picture.width, stored.picture.height, average_color(stored.picture))
+    d.picture_bytes += stored.picture.rgba.len() + stored.original.len()
+    PictureLook { id: d.pictures.add(move stored), width, height, average }
+}

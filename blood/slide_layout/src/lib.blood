@@ -1,5 +1,31 @@
 /// `slide_layout`: draws slides: shapes, text, tables, pictures, charts and effects as drawing operations.
 ///
+/// ```blood
+/// let deck = slide_files.Deck.open(bytes)?
+/// let drawer = Drawer.new(drawing_text.TextFonts.new(book))
+/// let slide = drawer.draw(mut deck, deck.slides()?[0].part, 1, DrawOptions {})?
+/// let picture = drawing_text.page_to_picture(mut drawer.fonts, slide.page, drawer.pictures, drawing_raster.Options {})?
+/// ```
+///
+/// Keep one [[Drawer]] for a deck. It remembers fonts, decoded pictures and the layouts of texts, all by what is in them, so
+/// a slide that is drawn again after a change is never out of date, and only what changed is laid out again. For other fonts,
+/// make a new one.
+///
+/// [[Drawer.draw]] gives a [[DrawnSlide]]: the page, a [[ShapeBox]] for each shape in the order of drawing, and notes about what
+/// isn't drawn. [[Mark]] says which steps belong to which shape and paragraph, for shows. [[DrawOptions]] is for editors: prompts
+/// in empty placeholders, and the [[slide_files.Words]] of a text in hand. [[DrawnSlide.check]] finds likely mistakes.
+/// [[Drawer.lay_out]] draws a whole deck, for PDFs, pictures and models.
+///
+/// Pictures made of shapes (metafiles, PICT, SVG) are drawn once, to pixels, as Rust does it.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - What one slide may copy is limited: shadows of shadows in groups, tiny tiles, and one large chart or diagram in thousands of
+///   frames. What is over it is left out, with a note. Rust has no limit there.
+/// - A diagram that shows itself ends where groups in groups end.
+/// - Decoded pictures get smaller when those of one drawing take much of 1 GiB.
+/// - A value far outside of the range of its axis, or a share of 1e300 percent, is brought to a place that can be counted with.
+///   A pie whose values have no sum isn't drawn.
+/// - Pictures are kept in the drawer and not in the steps, see [[Drawer.has_pictures_of]].
+/// - The text of charts in a file without fonts is in Arial.
+/// - [[DrawnSlide.check]] stops to compare after four million pairs of shapes.
 namespace slide_layout

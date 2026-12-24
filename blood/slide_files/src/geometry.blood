@@ -60,13 +60,13 @@ fn shade_of(name: str) -> Shade {
     }
 }
 
-/// Finds a preset in the table by halves.
-fn preset_at(name: str) -> Option<u64> {
-    let (from, to) = (0u64, PRESETS.len())
+/// Finds a preset in the table by halves. The table is lent, as each use of its name makes a copy of all of it.
+fn preset_in(table: [PresetSource], name: str) -> Option<PresetSource> {
+    let (from, to) = (0u64, table.len())
     while from < to {
         let middle = (from + to) / 2
-        match std.text.cmp(PRESETS[middle].name, name) {
-            .Equal => return .Some(middle)
+        match std.text.cmp(table[middle].name, name) {
+            .Equal => return .Some(table[middle].clone())
             .Less => from = middle + 1
             .Greater => to = middle
         }
@@ -74,7 +74,7 @@ fn preset_at(name: str) -> Option<u64> {
     .None
 }
 
-pub fn is_preset(name: str) -> bool { preset_at(name).is_some() || is_computed(name) }
+pub fn is_preset(name: str) -> bool { preset_in(PRESETS, name).is_some() || is_computed(name) }
 
 fn is_computed(name: str) -> bool {
     for own in COMPUTED_PRESETS { if own == name { return true } }
@@ -102,18 +102,18 @@ pub fn preset_shape(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<G
 pub fn rectangle(w: f64, h: f64) -> Geometry { preset_shape("rect", [], w, h) ?? Geometry {} }
 
 fn table_preset(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
-    let at = preset_at(name)?
+    let preset = preset_in(PRESETS, name)?
     let scope = Scope.new(w, h)
-    scope.first_adjusts(PRESETS[at].adjusts)
+    scope.first_adjusts(preset.adjusts)
     scope.adjust(adjusts)
-    if PRESETS[at].guides != "" {
-        for guide in std.text.split_views(PRESETS[at].guides, ";") {
+    if preset.guides != "" {
+        for guide in std.text.split_views(preset.guides, ";") {
             if (guide.find_byte_from(0) { b => b == '=' }) is .Some(equals) { scope.set(guide[..equals], scope.short_formula(guide[equals + 1..])) }
         }
     }
     let outlines: Vec<Outline> = []
-    for path in std.text.split_views(PRESETS[at].paths, " / ") { if read_path(scope, path) is .Some(outline) { outlines.push(outline) } }
-    .Some(Geometry { outlines, text: room_for_text(scope, PRESETS[at].text) })
+    for path in std.text.split_views(preset.paths, " / ") { if read_path(scope, path) is .Some(outline) { outlines.push(outline) } }
+    .Some(Geometry { outlines, text: room_for_text(scope, preset.text) })
 }
 
 /// Sets what the handles of a preset start with.

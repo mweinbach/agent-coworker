@@ -1,0 +1,362 @@
+// A slide: its background, the shapes of its master and layout, and its own.
+
+namespace slide_layout
+
+/// How much one slide may copy for shadows and tiled pictures, see [[Drawer.spend]].
+const MAX_COPIES: u64 = 4_000_000
+const FRAME_GRAY: drawing.Color = drawing.Color { r: 0x8a, g: 0x8f, b: 0x98 }
+
+/// The slide that is being drawn.
+struct Painter {
+    options: DrawOptions
+    number: u64
+    background: slide_files.Paint
+    /// The slide (0), its layout (1) or its master (2). Only the slide's own shapes are reported.
+    layer: u64 = 0
+    /// Whether the shapes are part of a diagram.
+    is_inside: bool = false
+    /// Shapes so far.
+    count: u64 = 0
+    ids: slide_files.ShapeIds
+    shapes: Vec<ShapeBox> = []
+    outer: Vec<ShapeBox> = []
+    words: Option<slide_files.Words> = .None
+    marks: Vec<Mark> = []
+    /// The paragraphs of the text that was drawn last.
+    paragraphs: Vec<Lines> = []
+}
+
+/// What shapes take from the group they are in.
+struct Nest { space: slide_files.Space, fill: Option<slide_files.Paint> = .None, parent: Option<str> = .None }
+
+/// The id on a slide of a shape that belongs to its layout (1) or master (2).
+pub fn outer_id(layer: u64, own: str) -> str { if layer == 1 { "layout:$own" } else { "master:$own" } }
+
+/// Draws a slide, layout or master, by its part. `number` is the one that it shows.
+pub fn Drawer.draw(mut d: Drawer, mut deck: slide_files.Deck, part: str, number: u64, options: DrawOptions) -> DrawnSlide needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let chain = deck.chain(part)?
+    d.begin()
+    let slide = d.draw_slide(deck, chain, number, options)
+    slide.notes = d.notes.all.clone()
+    slide
+}
+
+/// Draws the slide of a chain. The notes stay in the drawer.
+fn Drawer.draw_slide(mut d: Drawer, deck: slide_files.Deck, chain: slide_files.Chain, number: u64, options: DrawOptions) -> DrawnSlide needs { drawing_fonts.FontFiles } {
+    d.spare = MAX_COPIES
+    let r = slide_files.Reading.of(deck, chain)
+    let size = deck.size()
+    let page = drawing.Page { width: size.w, height: size.h }
+    let background = d.background_of(r)
+    let area = drawing.Rect.new(0.0, 0.0, size.w, size.h)
+    if area.to_path() is .Some(path) { d.fill(r, background, path, area, .Normal, mut page.ops) }
+    let color = d.color_of(r, background) ?? drawing.WHITE
+    let p = Painter { options: options.clone(), number, background, ids: slide_files.ShapeIds.new() }
+    let layers = chain.layers()
+    let count = std.num.min(chain.visible_layers(deck), layers.len())
+    for i in 0..count {
+        p.layer = count - 1 - i
+        let layer = layers[p.layer]
+        let own = r.at(layer.part)
+        if slide_files.shape_tree(slide_files.root_of(deck.package.trees[layer.tree])) is .Some(tree) {
+            d.draw_tree(mut p, own, tree, Nest { space: slide_files.Space.root() }, mut page.ops)
+        }
+    }
+    DrawnSlide { page, shapes: p.shapes, background: color, words: p.words, marks: p.marks, outer: p.outer, notes: [], age: d.age }
+}
+
+/// The first background of the slide, its layout and its master that can be drawn.
+fn Drawer.background_of(mut d: Drawer, r: slide_files.Reading) -> slide_files.Paint needs { drawing_fonts.FontFiles } {
+    for layer in r.chain.layers() {
+        let .Some(bg) = slide_files.root_of(r.deck.package.trees[layer.tree]).path(["cSld", "bg"]) else { continue }
+        let .Some(paint) = slide_files.background_in(r.at(layer.part), mut d.notes, bg) else { continue }
+        let made = d.settled(r, paint)
+        if !made.is_none() { return made }
+    }
+    slide_files.Paint.Solid(drawing.WHITE)
+}
+
+fn Drawer.draw_tree(mut d: Drawer, mut p: Painter, r: slide_files.Reading, tree: slide_files.Element, nest: Nest, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    for e in slide_files.shapes_in(tree) {
+        if slide_files.is_shape(e) { d.draw_shape(mut p, r, e, nest, mut out) } else if e.is("contentPart") { d.notes.add("Ink drawings are not drawn.") }
+    }
+}
+
+fn Drawer.draw_shape(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: slide_files.Element, nest: Nest, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    p.count += 1
+    if p.count > slide_files.MAX_SHAPES {
+        d.notes.add("This slide has too many shapes to draw them all.")
+        return
+    }
+    let is_reported = p.layer == 0 && !p.is_inside
+    let id = if is_reported { p.ids.next(slide_files.own_id(e)) } else if p.layer > 0 && !p.is_inside && nest.space.depth == 0 { outer_id(p.layer, slide_files.own_id(e)) } else { "" }
+    let shape = ShapeBox { id, name: "", placeholder: slide_files.Placeholder.of(e), parent: nest.parent.clone() }
+    if slide_files.non_visual(e) is .Some(about) { if about.child("cNvPr") is .Some(own) {
+        if own.flag("hidden") == .Some(true) { return }
+        shape.name = own.attr("name") ?? ""
+    } }
+    if !is_reported && shape.placeholder.is_some() { return }
+    let own = shape.id.clone()
+    let from = out.len()
+    p.paragraphs = []
+    if e.is("grpSp") { d.draw_group(mut p, r, e, nest, shape, mut out) }
+        else if e.is("graphicFrame") { d.draw_frame(mut p, r, e, nest, shape, mut out) }
+        else { d.draw_plain(mut p, r, e, nest, shape, mut out) }
+    if nest.space.depth > 0 || own.is_empty() { return }
+    p.marks.push(Mark { shape: own, from, to: out.len(), paragraphs: if e.is("sp") { std.mem.replace(mut p.paragraphs, []) } else { [] } })
+}
+
+fn Painter.keep(mut p: Painter, move shape: ShapeBox) {
+    if p.layer == 0 && !p.is_inside { p.shapes.push(shape) } else if !shape.id.is_empty() { p.outer.push(shape) }
+}
+
+/// The words to tell about, when they are in this shape.
+fn Painter.wanted(p: Painter, id: str) -> Option<slide_files.WordsOf> {
+    let .Some(own) = p.options.words else { return .None }
+    if own.shape == id && p.layer == 0 && !p.is_inside { .Some(own.clone()) } else { .None }
+}
+
+fn Drawer.draw_group(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: slide_files.Element, nest: Nest, move shape: ShapeBox, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if nest.space.depth >= slide_files.MAX_GROUP_DEPTH {
+        d.notes.add("Groups nested very deeply are not drawn.")
+        return
+    }
+    let own = e.child("grpSpPr")
+    let is_reported = p.layer == 0 && !p.is_inside
+    let xfrm: Option<slide_files.Xfrm> = if own is .Some(properties) { if properties.child("xfrm") is .Some(x) { slide_files.read_xfrm(x) } else { .None } } else { .None }
+    let .Some(place) = xfrm else {
+        let parent: Option<str> = if is_reported { .Some(shape.id.clone()) } else { .None }
+        d.draw_tree(mut p, r, e, Nest { space: slide_files.Space { depth: nest.space.depth + 1, ..nest.space }, fill: nest.fill.clone(), parent }, mut out)
+        return
+    }
+    let placed = nest.space.place(place)
+    let inner = Nest { space: nest.space.inside(place), fill: nest.fill.clone(), parent: .Some(shape.id.clone()) }
+    shape.kind = "group"
+    shape.placed = placed
+    p.keep(shape)
+    if own is .Some(properties) { if slide_files.Paint.child(r, mut d.notes, properties, .None) is .Some(paint) { inner.fill = .Some(d.settled(r, paint)) } }
+    let ops: Vec<drawing.Op> = []
+    d.push_link(r, e, placed, mut ops)
+    d.draw_tree(mut p, r, e, inner, mut ops)
+    if own is .Some(properties) { if properties.child("effectLst") is .Some(effects) { if !effects.is_empty() { d.push_effects(r, effects, ops, placed.rect, mut out) } } }
+    for op in move ops { out.push(op) }
+}
+
+/// Draws a shape, picture or line.
+fn Drawer.draw_plain(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: slide_files.Element, nest: Nest, move shape: ShapeBox, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let around = slide_files.Surroundings { space: nest.space.clone(), fill: nest.fill.clone(), background: p.background.clone() }
+    let .Some(look) = slide_files.ShapeLook.read(r, mut d.notes, e, around) else { return }
+    look.fill = d.settled(r, look.fill)
+    look.line = d.settled_line(r, look.line)
+    let placed = look.placed
+    shape.placed = placed
+    let ops: Vec<drawing.Op> = []
+    let local = d.outlines_of(r, e, look)
+    if !local.is_empty() { ops.push(in_place(placed.transform(), local)) }
+
+    let wanted = p.wanted(shape.id)
+    let hides = if wanted is .Some(own) { own.hide } else { false }
+    let text_ops: Vec<drawing.Op> = []
+    let body = e.child("txBody")
+    if body.is_some() || (wanted.is_some() && e.is("sp")) {
+        let settings = slide_files.text_settings(r, mut d.notes, look.layers, look.style(), .None)
+        if wanted.is_some() && e.is("sp") {
+            let area = look.geometry.text ?? drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h)
+            area.x += placed.rect.x
+            area.y += placed.rect.y
+            p.words = .Some(slide_files.Words.read(r, mut d.notes, body, settings, area))
+        }
+        if body is .Some(own) {
+            let (text, steps) = d.draw_text(p, r, look, own, settings)
+            shape.text = .Some(fit_of(text, placed.rect))
+            if !hides && !steps.is_empty() {
+                text_ops = steps
+                p.paragraphs = text.paragraphs
+            }
+        }
+    }
+    let has_words = if shape.text is .Some(fit) { !fit.is_empty } else { false }
+    if p.options.prompts && shape.placeholder.is_some() && !has_words && !e.is("pic") && !hides { d.push_prompt(p, r, look, mut out) }
+    if look.effects(r) is .Some(effects) {
+        // Text casts the shadow when nothing else is there to.
+        if !ops.is_empty() { d.push_effects(r, effects, ops, placed.bounds(), mut out) }
+            else if !text_ops.is_empty() { d.push_effects(r, effects, text_ops, placed.bounds(), mut out) }
+    }
+    shape.kind = look.kind()
+    if d.color_of(r, look.fill) is .Some(color) { if color.a > 0 { shape.fill = .Some(color) } }
+    shape.has_line = look.line.is_visible()
+    for op in move ops { out.push(op) }
+    // Links on words come later, so they win over that of the shape.
+    d.push_link(r, e, placed, mut out)
+    for op in move text_ops { out.push(op) }
+    p.keep(shape)
+}
+
+/// The fill, the picture and the line of a shape in its own coordinates.
+fn Drawer.outlines_of(mut d: Drawer, r: slide_files.Reading, e: slide_files.Element, look: slide_files.ShapeLook) -> Vec<drawing.Op> needs { drawing_fonts.FontFiles } {
+    let out: Vec<drawing.Op> = []
+    let rect = look.placed.rect
+    let area = drawing.Rect.new(0.0, 0.0, rect.w, rect.h)
+    let fill_area = area
+    if e.flag("useBgFill") == .Some(true) && look.placed.rotation == 0.0 {
+        let size = r.deck.size()
+        fill_area = drawing.Rect.new(-rect.x, -rect.y, size.w, size.h)
+    }
+    for o in look.geometry.outlines { d.fill(r, look.fill, o.path, fill_area, o.shade, mut out) }
+    if e.is("pic") && e.child("blipFill").is_some() {
+        let picture = d.settled(r, slide_files.picture_of(r, mut d.notes, e) ?? slide_files.Paint.None)
+        if picture.is_none() { push_missing(area, mut out) } else { for o in look.geometry.outlines { d.fill(r, picture, o.path, area, o.shade, mut out) } }
+    }
+    for o in look.geometry.outlines { if o.has_stroke { draw_line(look.line, o.path, mut out) } }
+    out
+}
+
+/// Lays out the text of a shape, and gives its steps on the slide.
+fn Drawer.draw_text(mut d: Drawer, p: Painter, r: slide_files.Reading, look: slide_files.ShapeLook, body: slide_files.Element, settings: slide_files.TextSettings) -> (TextLayout, Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let place = slide_files.text_place(look.layers[0], look.geometry.text, look.placed, settings.body)
+    let layout = d.layout_body(r, body, settings.levels, settings.body, place.area, slide_files.Fields { slide_number: .Some(p.number) })
+    let ops: Vec<drawing.Op> = if layout.ops.is_empty() { [] } else { [in_place(place.placed.text_transform(settings.body), layout.ops.clone())] }
+    (layout, ops)
+}
+
+/// A dashed frame with the prompt of the layout, for placeholders that nobody has filled yet.
+fn Drawer.push_prompt(mut d: Drawer, p: Painter, r: slide_files.Reading, look: slide_files.ShapeLook, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if drawing.Rect.new(0.0, 0.0, look.placed.rect.w, look.placed.rect.h).to_path() is .Some(path) {
+        let stroke = drawing.Stroke { color: FRAME_GRAY, width: 0.75, dash: [3.0, 3.0] }
+        out.push(in_place(look.placed.transform(), [.Path(drawing.PathOp { path, stroke: .Some(stroke) })]))
+    }
+    for i in 1..look.layers.len() {
+        let .Some(body) = look.layers[i].child("txBody") else { continue }
+        if body.text().trim().is_empty() { return }
+        let settings = slide_files.text_settings(r, mut d.notes, look.layers, look.style(), .Some(FRAME_GRAY))
+        let (_, ops) = d.draw_text(p, r, look, body, settings)
+        for op in move ops { out.push(op) }
+        return
+    }
+}
+
+/// Draws a table, chart, diagram or object.
+fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: slide_files.Element, nest: Nest, move shape: ShapeBox, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let .Some(frame) = slide_files.Frame.read(r, mut d.notes, e, nest.space) else { return }
+    let placed = frame.placed
+    shape.placed = placed
+    let area = drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h)
+    let local: Vec<drawing.Op> = []
+    match frame.content {
+        .Table(tbl) => {
+            shape.kind = "table"
+            let made = d.draw_table(r, tbl, area.w, slide_files.Fields { slide_number: .Some(p.number) }, p.wanted(shape.id), mut local)
+            if made.words is .Some(own) {
+                let words = own.clone()
+                words.area.x += placed.rect.x
+                words.area.y += placed.rect.y
+                p.words = .Some(words)
+            }
+            // Rows grow with their text, so the table can be taller than the file says.
+            shape.placed.rect.h = std.f64.max(made.fit.height, 1.0)
+            shape.text = .Some(TextFit { area: shape.placed.rect, ..made.fit })
+            shape.grid = .Some(made.grid)
+            shape.merged = made.merged
+        }
+        .Chart(part) => {
+            shape.kind = "chart"
+            if part is .Some(own) { d.draw_chart(r, own, area.w, area.h, mut local) } else { push_missing(area, mut local) }
+        }
+        .Diagram(part) => {
+            shape.kind = "diagram"
+            if part is .Some(own) { d.draw_diagram(mut p, r, own, nest, placed, mut out) } else { push_missing(area, mut local) }
+        }
+        .Object(paint) => {
+            shape.kind = "object"
+            let picture = d.settled(r, paint ?? slide_files.Paint.None)
+            if picture.is_none() {
+                d.notes.add("An embedded object without a preview picture is not drawn.")
+                push_missing(area, mut local)
+            } else if area.to_path() is .Some(path) { d.fill(r, picture, path, area, .Normal, mut local) }
+        }
+    }
+    if !local.is_empty() { out.push(in_place(placed.transform(), local)) }
+    d.push_link(r, e, placed, mut out)
+    p.keep(shape)
+}
+
+/// Draws the picture of a diagram that PowerPoint keeps next to its data. Its shapes are a part of the frame.
+fn Drawer.draw_diagram(mut d: Drawer, mut p: Painter, r: slide_files.Reading, part: str, nest: Nest, placed: slide_files.Placed, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let .Some(root) = r.tree_of(part) else { return }
+    let .Some(tree) = root.child("spTree") else { return }
+    // A diagram can have a diagram in it, even itself.
+    if nest.space.depth >= slide_files.MAX_GROUP_DEPTH {
+        d.notes.add("Groups nested very deeply are not drawn.")
+        return
+    }
+    let was_inside = p.is_inside
+    p.is_inside = true
+    let space = slide_files.Space { depth: nest.space.depth + 1, ..slide_files.Space.moved(drawing.Point.at(placed.rect.x, placed.rect.y)) }
+    let ops: Vec<drawing.Op> = []
+    d.draw_tree(mut p, r.at(part), tree, Nest { space }, mut ops)
+    p.is_inside = was_inside
+    // Thousands of frames can show one large diagram.
+    if !d.spend(weight_of(ops)) {
+        d.spare = 0
+        d.notes.add("This slide has too many diagrams to draw them all.")
+        return
+    }
+    for op in move ops { out.push(op) }
+}
+
+/// The area to click of a shape, picture or group that has a link itself.
+fn Drawer.push_link(mut d: Drawer, r: slide_files.Reading, e: slide_files.Element, placed: slide_files.Placed, mut out: Vec<drawing.Op>) {
+    let .Some(url) = slide_files.shape_link(r, mut d.notes, e) else { return }
+    out.push(in_place(placed.transform(), [.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h), url })]))
+}
+
+/// A light frame with a cross, where something can't be drawn.
+fn push_missing(area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    if drawing.Op.fill_rect(area, drawing.Color.rgb(0xf1, 0xf2, 0xf4)) is .Some(op) { out.push(op) }
+    let (left, top, right, bottom) = (area.x, area.y, area.x + area.w, area.y + area.h)
+    let path = drawing.Path {}
+    for (x, y, to_x, to_y) in [
+        (left, top, right, bottom), (left, bottom, right, top), (left, top, right, top), (right, top, right, bottom), (right, bottom, left, bottom), (left, bottom, left, top),
+    ] {
+        path.move_to(x, y)
+        path.line_to(to_x, to_y)
+    }
+    out.push(.Path(drawing.PathOp { path, stroke: .Some(drawing.Stroke { color: drawing.Color.rgb(0xb4, 0xb8, 0xbf), width: 0.75 }) }))
+}
+
+/// What the glyphs of a text cover.
+@derive(Copy)
+struct Seen { smallest: f64, color: Option<drawing.Color>, left: f64, top: f64, right: f64, bottom: f64 }
+
+fn look_at_glyphs(ops: [drawing.Op], place: drawing.Transform, mut seen: Seen) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                if run.text.trim().is_empty() { continue }
+                seen.smallest = std.f64.min(seen.smallest, run.size)
+                if seen.color.is_none() { seen.color = .Some(run.color) }
+                for corner in [drawing.Point.at(run.x, run.y - run.size * 0.8), drawing.Point.at(run.x + run.width, run.y + run.size * 0.2)] {
+                    let at = place.apply(corner)
+                    seen.left = std.f64.min(seen.left, at.x)
+                    seen.top = std.f64.min(seen.top, at.y)
+                    seen.right = std.f64.max(seen.right, at.x)
+                    seen.bottom = std.f64.max(seen.bottom, at.y)
+                }
+            }
+            .Group(g) => look_at_glyphs(g.ops, g.transform.then(place), mut seen)
+            _ => {}
+        }
+    }
+}
+
+/// How a text fits. `origin` is the place of its shape on the slide.
+fn fit_of(text: TextLayout, origin: drawing.Rect) -> TextFit {
+    let far = std.f64.INFINITY
+    let seen = Seen { smallest: far, color: .None, left: far, top: far, right: -far, bottom: -far }
+    look_at_glyphs(text.ops, drawing.Transform.translate(origin.x, origin.y), mut seen)
+    TextFit {
+        height: text.height, room: text.room, width: text.width, width_room: text.width_room, lines: text.lines,
+        smallest: if seen.color.is_some() { seen.smallest } else { 0.0 }, color: seen.color, is_empty: text.is_empty,
+        area: if seen.color.is_some() { drawing.Rect.new(seen.left, seen.top, seen.right - seen.left, seen.bottom - seen.top) } else { drawing.Rect.new(origin.x, origin.y, 0.0, 0.0) },
+    }
+}

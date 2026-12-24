@@ -1,4 +1,18 @@
 namespace windows_check
 
 /// The biggest entry points of `slide_layout`, so that they are compiled.
-fn check_slide_layout() {}
+fn check_slide_layout() {
+    draw_a_deck() catch { office_files.Error { .. } => return }
+}
+
+priv fn draw_a_deck() fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Title", "2026-01-01T00:00:00Z")?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+        for slide in deck.slides()? {
+            let drawn = drawer.draw(mut deck, slide.part, 1, slide_layout.DrawOptions { prompts: true })?
+            let _ = (drawn.check(), drawer.has_pictures_of(drawn))
+        }
+        let _ = drawer.lay_out(mut deck, drawing.PageSelection.all())?
+    }
+}

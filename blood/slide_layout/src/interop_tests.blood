@@ -1,0 +1,319 @@
+/// Draws the decks that Rust drew, see `crates/cowork-office/src/blood_interop/slide_layout.rs`, and compares.
+namespace slide_layout
+
+const AREA: str = "interop/slide_layout/"
+
+/// Rust counts in 32 bits, and rounded these to hundredths.
+const SLACK: f64 = 0.03
+
+fn array(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+    out.to_str() catch { std.Malformed { .. } => "\"?\"" }
+}
+
+fn numbers_json(all: Vec<f64>) -> str { array([std.text.fmt_f64_fixed_ties_even(v, 4) for v in all]) }
+
+fn hex(c: drawing.Color) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\""
+    for v in [c.r, c.g, c.b, c.a] {
+        let (high, low) = (v.to_u64() / 16, v.to_u64() % 16)
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out.push("\"")
+    out
+}
+
+fn hex_or_null(c: Option<drawing.Color>) -> str { if c is .Some(own) { hex(own) } else { "null" } }
+
+fn rect_json(r: drawing.Rect) -> str { numbers_json([r.x, r.y, r.w, r.h]) }
+
+struct Pen { points: Vec<(drawing.Point, bool)>, start: drawing.Point }
+
+fn Pen.curve(mut p: Pen, controls: [drawing.Point]) {
+    let from = p.points[p.points.len() - 1].0
+    for i in 1..=16 {
+        let t = i.to_f64() / 16.0
+        let all: Vec<drawing.Point> = [from]
+        for c in controls { all.push(c) }
+        while all.len() > 1 {
+            let next: Vec<drawing.Point> = []
+            for k in 1..all.len() { next.push(drawing.Point.at(all[k - 1].x + (all[k].x - all[k - 1].x) * t, all[k - 1].y + (all[k].y - all[k - 1].y) * t)) }
+            all = next
+        }
+        p.points.push((all[0], true))
+    }
+}
+
+/// The box, the length and the area of a path, as curves can be made of different pieces.
+fn path_json(path: drawing.Path) -> str {
+    let pen = Pen { points: [], start: drawing.Point.at(0.0, 0.0) }
+    for s in path.segments {
+        match s {
+            .Move(a) => {
+                pen.start = a
+                pen.points.push((a, false))
+            }
+            .Line(a) => pen.points.push((a, true))
+            .Quad(a, b) => pen.curve([a, b])
+            .Cubic(a, b, c) => pen.curve([a, b, c])
+            .Close => pen.points.push((pen.start, true))
+        }
+    }
+    let (length, area): (f64, f64) = (0.0, 0.0)
+    let first = pen.points[0].0
+    let (left, top, right, bottom) = (first.x, first.y, first.x, first.y)
+    for i in 0..pen.points.len() {
+        let (at, draws) = pen.points[i]
+        left = left.min(at.x)
+        top = top.min(at.y)
+        right = right.max(at.x)
+        bottom = bottom.max(at.y)
+        if draws {
+            let before = pen.points[i - 1].0
+            length += std.f64.hypot(at.x - before.x, at.y - before.y)
+            area += before.x * at.y - at.x * before.y
+        }
+    }
+    numbers_json([left, top, right - left, bottom - top, length, area / 2.0])
+}
+
+fn stops_json(stops: Vec<drawing.GradientStop>) -> str {
+    let out: Vec<str> = []
+    for s in stops {
+        out.push("${s.offset * 100.0}")
+        out.push(hex(s.color))
+    }
+    array(out)
+}
+
+fn picture_json(pictures: drawing.Pictures, id: drawing.PictureId) -> str {
+    let .Some(stored) = pictures.get_view(id) else { return "\"no picture\"" }
+    let sums: Vec<f64> = Vec.filled(4, 0.0)
+    let size = stored.picture.rgba.len() / 4
+    for i in 0..size { for c in 0..4 { sums[c] += stored.picture.rgba[i * 4 + c].to_f64() } }
+    let all: Vec<f64> = [stored.picture.width.to_f64(), stored.picture.height.to_f64()]
+    for s in sums { all.push(s / size.to_f64() / 100.0) }
+    numbers_json(all)
+}
+
+fn fill_json(pictures: drawing.Pictures, fill: drawing.Fill) -> str {
+    match fill {
+        .Solid(c) => hex(c)
+        .Linear { from, to, stops } => "[\"linear\",${numbers_json([from.x, from.y, to.x, to.y])},${stops_json(stops)}]"
+        .Radial { center, radius, stops } => "[\"radial\",${numbers_json([center.x, center.y, radius])},${stops_json(stops)}]"
+        .Tile { picture, tile, smooth } => "[\"tile\",${picture_json(pictures, picture)},${rect_json(tile)},$smooth]"
+    }
+}
+
+fn stroke_json(s: drawing.Stroke) -> str {
+    let cap = match s.cap { .Butt => "butt", .Round => "round", .Square => "square" }
+    let join = match s.join { .Round => "round", .Bevel => "bevel", .Miter => "miter" }
+    "[${hex(s.color)},${s.width},${numbers_json(s.dash)},\"$cap\",\"$join\"]"
+}
+
+fn op_json(pictures: drawing.Pictures, op: drawing.Op) -> str {
+    match op {
+        .Path(p) => {
+            let inside = if p.fill is .Some(own) { fill_json(pictures, own) } else { "null" }
+            let stroke = if p.stroke is .Some(own) { stroke_json(own) } else { "null" }
+            "[\"path\",${path_json(p.path)},$inside,${p.even_odd},$stroke]"
+        }
+        .Glyphs(run) => {
+            let (sum, ids): (f64, u64) = (0.0, 0)
+            for g in run.glyphs {
+                sum += g.x
+                ids += g.id.to_u64()
+            }
+            let count = run.glyphs.len()
+            "[\"text\",${quoted(run.text)},${hex(run.color)},${numbers_json([run.size, run.x, run.y, run.width])},$count,$ids,${sum / std.num.max(count, 1).to_f64()}]"
+        }
+        .Picture(p) => {
+            let crop = if p.crop is .Some(own) { rect_json(own) } else { "null" }
+            "[\"picture\",${picture_json(pictures, p.picture)},${rect_json(p.rect)},$crop,${p.opacity}]"
+        }
+        .Group(g) => {
+            let t = g.transform
+            let clip = if g.clip is .Some(own) { path_json(own) } else { "null" }
+            "[\"group\",${numbers_json([t.sx * 100.0, t.ky * 100.0, t.kx * 100.0, t.sy * 100.0, t.tx, t.ty])},$clip,${g.opacity},${ops_json(pictures, g.ops)}]"
+        }
+        .Shadow(s) => "[\"shadow\",${hex(s.color)},${numbers_json([s.offset.x, s.offset.y, s.blur])},${ops_json(pictures, s.ops)}]"
+        .Link(l) => "[\"link\",${rect_json(l.rect)},${quoted(l.url)}]"
+    }
+}
+
+fn ops_json(pictures: drawing.Pictures, ops: Vec<drawing.Op>) -> str { array([op_json(pictures, op) for op in ops]) }
+
+fn box_json(s: ShapeBox) -> str {
+    let text = if s.text is .Some(t) {
+        "[${numbers_json([t.height, t.room, t.width, t.width_room])},${t.lines},${t.smallest},${hex_or_null(t.color)},${t.is_empty},${rect_json(t.area)}]"
+    } else { "null" }
+    let grid = if s.grid is .Some(g) { "[${numbers_json(g.columns)},${numbers_json(g.rows)}]" } else { "null" }
+    let parent = if s.parent is .Some(own) { quoted(own) } else { "null" }
+    let merged = array(["[${m.at.row},${m.at.column},${m.rows},${m.columns}]" for m in s.merged])
+    let place = "${rect_json(s.placed.rect)},${s.placed.rotation},${s.placed.flip.across},${s.placed.flip.down}"
+    "[${quoted(s.id)},${quoted(s.name)},${quoted(s.kind)},${s.placeholder.is_some()},$place,$parent,${hex_or_null(s.fill)},${s.has_line},$text,$grid,$merged]"
+}
+
+fn drawn_json(pictures: drawing.Pictures, s: DrawnSlide) -> str {
+    let marks: Vec<str> = []
+    for m in s.marks {
+        let lines = array(["[${l.paragraph},${l.from},${l.to},${l.bullet}]" for l in m.paragraphs])
+        marks.push("[${quoted(m.shape)},${m.from},${m.to},$lines]")
+    }
+    let issues: Vec<str> = []
+    for i in s.check() { issues.push("{\"kind\":\"${i.kind.name()}\",\"shapes\":${array([quoted(id) for id in i.shapes])},\"message\":${quoted(i.message)}}") }
+    let page = "\"size\":${numbers_json([s.page.width, s.page.height])},\"background\":${hex(s.background)},\"ops\":${ops_json(pictures, s.page.ops)}"
+    let boxes = "\"shapes\":${array([box_json(b) for b in s.shapes])},\"outer\":${array([box_json(b) for b in s.outer])}"
+    "{$page,$boxes,\"marks\":${array(marks)},\"notes\":${array([quoted(n) for n in s.notes])},\"issues\":${array(issues)}}"
+}
+
+/// Notes where two values differ.
+fn compare(mut wrong: Vec<str>, where: str, made: std.json.Value, wanted: std.json.Value, slack: f64) {
+    if wrong.len() > 60 { return }
+    if made.is_number() && wanted.is_number() {
+        let (a, b) = (made.as_f64() ?? 0.0, wanted.as_f64() ?? 1.0)
+        if !((a - b).abs() <= slack + b.abs() * 1e-5) { wrong.push("$where: $a, not $b") }
+        return
+    }
+    if made.is_array() && wanted.is_array() && made.len() == wanted.len() {
+        for i in 0..made.len() {
+            // The length and the area of a path are sums of many numbers.
+            let more = if made.len() == 6 && i >= 4 { (wanted.at_view(i) is .Some(v)) && v.is_number() } else { false }
+            let room = if more { slack * 4.0 + number_of(wanted, i).abs() * 5e-4 } else { slack }
+            if made.at_view(i) is .Some(a) { if wanted.at_view(i) is .Some(b) { compare(mut wrong, "$where[$i]", a, b, room) } }
+        }
+        return
+    }
+    if made is .Object { keys, values } { if wanted is .Object { keys: others, .. } {
+        if keys.len() != others.len() { wrong.push("$where has other fields") }
+        for i in 0..keys.len() {
+            let .Some(other) = wanted.get_view(keys[i]) else {
+                wrong.push("$where has ${keys[i]}")
+                continue
+            }
+            compare(mut wrong, "$where.${keys[i]}", values[i], other, slack)
+        }
+        return
+    } }
+    if made != wanted && !(where.contains("/vectors.xml.") && are_near_colors(made, wanted)) {
+        let (a, b) = (made.encode(), wanted.encode())
+        wrong.push("$where: ${a[0..a.floor_char_boundary(std.num.min(a.len(), 300))]}, not ${b[0..b.floor_char_boundary(std.num.min(b.len(), 300))]}")
+    }
+}
+
+/// The average color of a picture made of shapes depends a little on how its edges are smoothed.
+fn are_near_colors(a: std.json.Value, b: std.json.Value) -> bool {
+    let (made, wanted) = (a.encode(), b.encode())
+    if made.len() != 10 || wanted.len() != 10 { return false }
+    for i in 0..4 {
+        let (x, y) = (hex_value(made, i * 2 + 1), hex_value(wanted, i * 2 + 1))
+        if !((x - y).abs() <= 3) { return false }
+    }
+    true
+}
+
+/// The number of two hex digits, and one far from all others for other text.
+fn hex_value(text: str, at: u64) -> i64 {
+    let out: i64 = 0
+    for i in 0..2 {
+        let digit = "0123456789abcdef".find(text[at + i..at + i + 1]) catch { NotFound => return -1000 * (at.to_i64() + 1) }
+        out = out * 16 + digit.to_i64()
+    }
+    out
+}
+
+fn number_of(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(own) { own.as_f64() ?? 0.0 } else { 0.0 } }
+
+fn bundled() -> Drawer { Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())) }
+
+fn fixture_deck(name: str) -> slide_files.Deck needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    slide_files.Deck.open(office_fixtures.bytes("$AREA$name.pptx")?)?
+}
+
+/// Draws the slides of a deck and says how they differ from those of Rust.
+fn differences(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
+    let wanted = office_fixtures.json("$AREA$name.json")?
+    let deck = fixture_deck(name)?
+    let wrong: Vec<str> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        let slides = deck.slides()?
+        assert slides.len() == wanted.len()
+        for i in 0..slides.len() {
+            let drawn = drawer.draw(mut deck, slides[i].part, i + 1, DrawOptions {})?
+            let made = std.json.Value.parse(drawn_json(drawer.pictures, drawn))?
+            let .Some(other) = wanted.get_view(slides[i].part) else {
+                wrong.push("${slides[i].part} isn't in Rust")
+                continue
+            }
+            compare(mut wrong, slides[i].part, made, other, SLACK)
+        }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "shapes, text, tables and charts are drawn as in Rust" { provide { std.sys.Host } { assert differences("drawings")? == "" } }
+
+test "decks that the tools make are drawn as in Rust" {
+    provide { std.sys.Host } {
+        assert differences("tools_first")? == ""
+        assert differences("tools_last")? == ""
+    }
+}
+
+test "an editor gets what it gets in Rust" {
+    provide { std.sys.Host } {
+        let wanted = office_fixtures.json("${AREA}editor.json")?
+        let deck = fixture_deck("drawings")?
+        let wrong: Vec<str> = []
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let drawer = bundled()
+            for name in ["placeholders", "texts", "checks"] {
+                let options = DrawOptions { prompts: true, words: .Some(slide_files.WordsOf { shape: "2", hide: true }) }
+                let drawn = drawer.draw(mut deck, "ppt/slides/$name.xml", 7, options)?
+                compare(mut wrong, name, std.json.Value.parse(drawn_json(drawer.pictures, drawn))?, wanted.get(name)?, SLACK)
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+/// How far two pictures of the same size are apart: the mean over all channels, and how many pixels differ much.
+fn pixels_apart(made: drawing.Picture, wanted: drawing.Picture) -> (f64, u64) {
+    if made.width != wanted.width || made.height != wanted.height { return (255.0, made.width * made.height) }
+    let (sum, far): (u64, u64) = (0, 0)
+    for i in 0..made.rgba.len() / 4 {
+        let most: u64 = 0
+        for c in 0..4 {
+            let off = (made.rgba[i * 4 + c].to_i64() - wanted.rgba[i * 4 + c].to_i64()).abs().to_u64()
+            sum += off
+            most = std.num.max(most, off)
+        }
+        if most > 48 { far += 1 }
+    }
+    (sum.to_f64() / made.rgba.len().to_f64(), far)
+}
+
+test "slides have the pixels that they have in Rust" {
+    provide { std.sys.Host } {
+        let deck = fixture_deck("drawings")?
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let drawer = bundled()
+            let wrong = ""
+            for name in ["fills", "vectors", "lines", "effects", "texts", "tables", "groups", "chart_lines_markers", "chart_pie_labels"] {
+                let drawn = drawer.draw(mut deck, "ppt/slides/$name.xml", 1, DrawOptions {})?
+                let made = drawing_text.page_to_picture(mut drawer.fonts, drawn.page, drawer.pictures, drawing_raster.Options { scale: 0.5 })?
+                let wanted = drawing_raster.decode(office_fixtures.bytes("${AREA}pixels/$name.png")?)?
+                let (mean, far) = pixels_apart(made, wanted)
+                // Only the edges, which are smoothed in another way. Pictures made of shapes have edges inside.
+                if mean > 0.5 || far > (if name == "vectors" { 600 } else { 150 }) { wrong.push("$name: $mean, $far; ") }
+            }
+            assert wrong == ""
+        }
+    }
+}

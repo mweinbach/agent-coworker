@@ -1,0 +1,228 @@
+/// Slides that ask for too much. All of them have to end, with a note where something is left out.
+namespace slide_layout
+
+const FULL_SIZE: str = "<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"5080000\" cy=\"3810000\"/></a:xfrm>"
+const SHADOWS: str = "<a:effectLst><a:glow rad=\"99999\"><a:srgbClr val=\"FF0000\"/></a:glow><a:outerShdw blurRad=\"5\" dist=\"5\"><a:srgbClr val=\"000000\"/></a:outerShdw></a:effectLst>"
+
+fn frame_of(kind: str, content: str) -> str {
+    let xfrm = FULL_SIZE.replace("a:xfrm", "p:xfrm")
+    "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"7\" name=\"F\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>$xfrm<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/$kind\">$content</a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+/// Draws a deck of one slide that has more parts, each with the id `rId2`, `rId3` and so on.
+fn draw_with(shapes: str, parts: [(str, str, str, str)]) -> DrawnSlide fails { office_files.Error } {
+    let deck = deck_with([shapes.clone()])?
+    for (name, mime_type, kind, source) in parts {
+        slide_files.part_with(mut deck.package, name, mime_type, source)?
+        let _ = deck.package.relate(slide_part(1), kind, .Part(name.clone()))?
+    }
+    draw_one(mut deck, 1)?
+}
+
+fn count_of(ops: [drawing.Op]) -> u64 {
+    let out: u64 = 0
+    for op in ops {
+        out += 1
+        match op {
+            .Group(g) => out += count_of(g.ops)
+            .Shadow(s) => out += count_of(s.ops)
+            _ => {}
+        }
+    }
+    out
+}
+
+test "slides with more shapes than the limit are drawn up to it" {
+    let one = shape_at("2", FULL_SIZE, "", "")
+    let slide = draw_shapes(one.repeat(slide_files.MAX_SHAPES + 50))?
+    // Those of the layout and the master count too.
+    assert slide.shapes.len() < slide_files.MAX_SHAPES && slide.shapes.len() > slide_files.MAX_SHAPES - 50
+    assert slide.notes == ["This slide has too many shapes to draw them all."]
+    assert slide.check().len() <= MAX_ISSUES
+}
+
+test "groups in groups end, and so do their shadows" {
+    let open = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"3\" name=\"G\"/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot=\"1234567\"><a:off x=\"1\" y=\"1\"/><a:ext cx=\"900000000\" cy=\"900000000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"9\" cy=\"0\"/></a:xfrm>$SHADOWS</p:grpSpPr>"
+    for depth in [30u64, 180] {
+        let slide = draw_shapes("${open.repeat(depth)}${shape_at("2", FULL_SIZE, "<a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill>", "<a:bodyPr/>${paragraph("deep")}")}${"</p:grpSp>".repeat(depth)}")?
+        assert count_of(slide.page.ops) < MAX_COPIES * 2
+        assert slide.notes.contains("This slide has too many shadows to draw them all.") || depth > 30
+        assert slide.notes.contains("Groups nested very deeply are not drawn.") == (depth > slide_files.MAX_GROUP_DEPTH)
+    }
+}
+
+test "tiles too small to see and pictures cut to nothing do no harm" {
+    let picture = drawing_raster.encode_png(drawing.Picture { width: 2, height: 2, rgba: Vec.filled(16, 200) })?
+    let shapes = ""
+    let values = ["0", "1", "-100000", "100000", "250000", "1e300", "NaN"]
+    for a in values {
+        for b in values {
+            shapes.push(shape_at("2", FULL_SIZE, "<a:blipFill><a:blip r:embed=\"rId2\"/><a:tile tx=\"$a\" ty=\"$b\" sx=\"$a\" sy=\"$b\"/></a:blipFill>", ""))
+            shapes.push(shape_at("2", FULL_SIZE, "<a:blipFill><a:blip r:embed=\"rId2\"/><a:srcRect l=\"$a\" r=\"$b\" t=\"$b\"/><a:stretch><a:fillRect l=\"$b\" b=\"$a\"/></a:stretch></a:blipFill>", ""))
+        }
+    }
+    let deck = deck_with([shapes])?
+    deck.package.set("ppt/media/p.png", picture)
+    let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/p.png"))?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+        assert slide.shapes.len() == 98 && count_of(slide.page.ops) < MAX_COPIES
+        let _ = std.json.Value.parse(drawn_json(drawer.pictures, slide))?
+        // One that says it has a hundred million pixels a side, and one with only a header.
+        for size in [b"\x05\xf5\xe1\x00", b"\xff\xff\xff\xff", b"\x00\x00\x00\x00"] {
+            let huge: Vec<u8> = picture.slice(0, 16)
+            for _ in 0..2 { for b in size { huge.push(b) } }
+            for i in 24..picture.len() { huge.push(picture[i]) }
+            deck.package.set("ppt/media/p.png", huge)
+            assert drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?.notes == ["A picture in the PNG format is shown as an empty frame."]
+        }
+    }
+}
+
+test "tables whose rows and spans don't fit are drawn" {
+    let cell = "<a:txBody><a:bodyPr/>${paragraph("x")}</a:txBody>"
+    for (columns, spans) in [("", ""), ("<a:gridCol w=\"0\"/>", "gridSpan=\"99999\""), ("<a:gridCol w=\"-5\"/><a:gridCol w=\"99999999999999\"/>", "rowSpan=\"4294967295\" gridSpan=\"2\""), ("<a:gridCol w=\"NaN\"/><a:gridCol/>", "hMerge=\"1\" vMerge=\"1\" rowSpan=\"-1\"")] {
+        let row = "<a:tr h=\"99999999999999\"><a:tc $spans>$cell</a:tc><a:tc>$cell</a:tc><a:tc rowSpan=\"3\">$cell</a:tc></a:tr><a:tr h=\"-7\"/><a:tr/>"
+        let slide = draw_shapes(frame_of("table", "<a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/><a:tblGrid>$columns</a:tblGrid>${row.repeat(3)}</a:tbl>"))?
+        assert slide.shapes.len() == 1 && slide.shapes[0].kind == "table"
+        assert drawing.is_finite(slide.shapes[0].placed.rect.h) && drawing.is_finite(slide.shapes[0].placed.rect.w)
+    }
+}
+
+/// The source of a chart of one kind, with the same data for all that has data.
+fn hostile_chart(kind: str, data: str, more: str, axis: str) -> str {
+    let all = "<c:tx>$data</c:tx>$more<c:marker><c:symbol val=\"star\"/><c:size val=\"9999999999\"/></c:marker><c:trendline><c:trendlineType val=\"linear\"/><c:forward val=\"1e300\"/></c:trendline><c:cat>$data</c:cat><c:val>$data</c:val><c:xVal>$data</c:xVal><c:yVal>$data</c:yVal><c:bubbleSize>$data</c:bubbleSize><c:smooth val=\"1\"/>"
+    let series = "<c:ser>$all</c:ser>".repeat(3)
+    let axes = "<c:catAx><c:axId val=\"1\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/>$axis<c:majorGridlines/><c:crossAx val=\"1\"/></c:valAx>"
+    "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:plotArea><c:$kind><c:grouping val=\"percentStacked\"/>$series<c:gapWidth val=\"-9\"/><c:overlap val=\"9999\"/><c:holeSize val=\"250\"/><c:axId val=\"1\"/><c:axId val=\"2\"/></c:$kind>$axes</c:plotArea><c:legend/></c:chart></c:chartSpace>"
+}
+
+/// The slide with one chart, and the chart with each of the sources.
+fn draw_charts(sources: Vec<str>) -> str fails { office_files.Error } {
+    let deck = deck_with([frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId2\"/>")])?
+    slide_files.part_with(mut deck.package, "ppt/charts/c.xml", CHART_TYPE, "<c:chartSpace/>")?
+    let _ = deck.package.relate(slide_part(1), "chart", .Part("ppt/charts/c.xml"))?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for source in sources {
+            deck.package.set("ppt/charts/c.xml", std.bytes.of_str(source))
+            let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+            if count_of(slide.page.ops) > 200_000 { return "too many steps for $source" }
+            let _ = std.json.Value.parse(drawn_json(drawer.pictures, slide)) catch { std.json.Bad { .. } => return "numbers that aren't finite for $source" }
+        }
+    }
+    ""
+}
+
+const ODD_NUMBERS: [str; 9] = ["NaN", "-1", "4294967295", "1e308", "-1e308", "inf", "0", "", "0.0000000001"]
+
+/// Some kinds of charts with impossible numbers.
+fn odd_charts(kinds: [str]) -> str fails { office_files.Error } {
+    let sources: Vec<str> = []
+    for a in ODD_NUMBERS {
+        for b in ODD_NUMBERS {
+            let data = "<c:numRef><c:numCache><c:formatCode>$a</c:formatCode><c:ptCount val=\"$a\"/><c:pt idx=\"0\"><c:v>$a</c:v></c:pt><c:pt idx=\"$b\"><c:v>$b</c:v></c:pt><c:pt idx=\"2\"><c:v>$b</c:v></c:pt></c:numCache></c:numRef>"
+            let labels = "<c:dPt><c:idx val=\"$b\"/></c:dPt><c:dLbls><c:showVal val=\"1\"/><c:showPercent val=\"1\"/></c:dLbls>"
+            let axis = "<c:scaling><c:logBase val=\"$b\"/><c:max val=\"$a\"/><c:min val=\"$b\"/></c:scaling><c:majorUnit val=\"$a\"/><c:crossesAt val=\"$b\"/>"
+            for kind in kinds { sources.push(hostile_chart(kind, data, labels, if a == b { "<c:majorUnit val=\"1e-12\"/>" } else { axis })) }
+        }
+    }
+    draw_charts(sources)?
+}
+
+test "columns, lines and areas with impossible numbers are drawn" { assert odd_charts(["barChart", "lineChart", "areaChart", "bar3DChart"])? == "" }
+
+test "points, stocks and circles with impossible numbers are drawn" { assert odd_charts(["scatterChart", "bubbleChart", "stockChart", "pieChart", "doughnutChart", "radarChart"])? == "" }
+
+test "a chart that says it has a billion points ends" {
+    let data = "<c:numRef><c:numCache><c:ptCount val=\"1000000000\"/><c:pt idx=\"999999999\"><c:v>1</c:v></c:pt></c:numCache></c:numRef>"
+    assert draw_charts([hostile_chart(kind, data, "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>", "") for kind in ["barChart", "lineChart", "pieChart", "radarChart", "areaChart"]])? == ""
+}
+
+test "one large chart in thousands of frames ends" {
+    let points = ""
+    for i in 0..1000 { points.push("<c:pt idx=\"$i\"><c:v>${i % 17}</c:v></c:pt>") }
+    let data = "<c:numRef><c:numCache><c:ptCount val=\"1000\"/>$points</c:numCache></c:numRef>"
+    let frame = frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId2\"/>")
+    let slide = draw_with(frame.repeat(2000), [("ppt/charts/c.xml", CHART_TYPE, "chart", hostile_chart("lineChart", data, "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>", ""))])?
+    assert slide.shapes.len() == 2000
+    assert slide.notes.contains("The charts of this slide have too much in them to draw it all.")
+}
+
+test "a diagram that shows itself ends" {
+    let link = "<dgm:relIds xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\" r:dm=\"rId2\"/>"
+    let data = "<dgm:dataModel xmlns:dgm=\"d\" xmlns:a=\"a\"><dgm:extLst><a:ext><dsp:dataModelExt xmlns:dsp=\"s\" relId=\"rId3\"/></a:ext></dgm:extLst></dgm:dataModel>"
+    let deck = deck_with([frame_of("diagram", link)])?
+    slide_files.part_with(mut deck.package, "ppt/diagrams/data1.xml", "application/xml", data)?
+    // Two of itself, so that each level would double what there is.
+    let inner = frame_of("diagram", link).repeat(2)
+    slide_files.part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/xml", "<dsp:drawing xmlns:dsp=\"s\" ${slide_files.XMLNS}><dsp:spTree>${shape_at("1", FULL_SIZE, "", "")}$inner</dsp:spTree></dsp:drawing>")?
+    for from in [slide_part(1), "ppt/diagrams/drawing1.xml"] {
+        for id in ["ppt/diagrams/data1.xml", "ppt/diagrams/drawing1.xml"] {
+            let kind = if id.contains("data") { "diagramData" } else { "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" }
+            let _ = deck.package.relate(from, kind, .Part(id.clone()))?
+        }
+    }
+    let slide = draw_one(mut deck, 1)?
+    assert slide.shapes.len() == 1 && slide.shapes[0].kind == "diagram"
+}
+
+test "cut and damaged decks are refused, or what is left is drawn" {
+    let shapes = "${shape_at("2", FULL_SIZE, "<a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill>", "<a:bodyPr/>${paragraph("x")}")}${frame_of("table", "<a:tbl><a:tblGrid><a:gridCol w=\"100000\"/></a:tblGrid><a:tr h=\"5\"><a:tc/></a:tr></a:tbl>")}"
+    let deck = deck_with([shapes])?
+    let bytes = deck.save()?
+    let count: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for part in 0..30 {
+            let cut = slide_files.Deck.open(bytes.slice(0, bytes.len() * part / 30)) catch { office_files.Error { .. } => continue }
+            let _ = drawer.lay_out(mut cut, drawing.PageSelection.all()) catch { office_files.Error { .. } => continue }
+        }
+        let names = deck.package.names()
+        for missing in names {
+            for content in ["", "<a><b></a>", "<x/>"] {
+                let parts: Vec<(str, str)> = []
+                for name in names { if name != missing { parts.push((name.clone(), deck.package.text(name)?)) } else if content != "" { parts.push((name.clone(), content.clone())) } }
+                let damaged = slide_files.Deck.open(office_files.build_package(parts)) catch { office_files.Error { .. } => continue }
+                let _ = drawer.lay_out(mut damaged, drawing.PageSelection.all()) catch { office_files.Error { .. } => continue }
+                count += 1
+            }
+        }
+    }
+    assert count > 30
+}
+
+/// An SVG of 40 by 20 with this in it.
+fn svg_of(content: str) -> str { "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">$content</svg>" }
+
+test "pictures made of shapes are drawn once for all changes of a slide" {
+    let deck = deck_with([shape_at("2", FULL_SIZE, "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch/></a:blipFill>", "")])?
+    let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/a.svg"))?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for (color, count) in [("336699", 1u64), ("336699", 1), ("993366", 2)] {
+            slide_files.part_with(mut deck.package, "ppt/media/a.svg", "image/svg+xml", svg_of("<rect width=\"40\" height=\"20\" fill=\"#$color\"/>"))?
+            let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+            assert slide.notes.is_empty() && drawer.pictures.all.len() == count
+            assert slide.shapes[slide.shapes.len() - 1].fill == drawing.Color.from_hex(color)
+        }
+    }
+}
+
+test "hostile pictures made of shapes end" {
+    let shape = shape_at("2", FULL_SIZE, "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch/></a:blipFill>", "")
+    let deep = svg_of("${"<g opacity=\"0.5\">".repeat(3000)}<rect width=\"9\" height=\"9\"/>${"</g>".repeat(3000)}")
+    let itself = svg_of("<g id=\"a\"><use href=\"#a\"/><use href=\"#a\"/></g>")
+    let doubled = ""
+    for i in 1..30 { doubled.push("<g id=\"a$i\"><use href=\"#a${i - 1}\"/><use href=\"#a${i - 1}\"/></g>") }
+    let many = svg_of("<rect id=\"a0\" width=\"9\" height=\"9\"/>$doubled")
+    for source in [deep, itself, many, svg_of("").replace("40", "1e30"), "<svg"] {
+        let deck = deck_with([shape.clone()])?
+        deck.package.add_part("ppt/media/a.svg", "image/svg+xml", std.bytes.of_str(source))?
+        let _ = deck.package.relate(slide_part(1), "image", .Part("ppt/media/a.svg"))?
+        let slide = draw_one(mut deck, 1)?
+        assert slide.shapes.len() > 0 && slide.notes.len() <= 1
+        if source == "<svg" { assert slide.notes == ["A picture in the SVG format is shown as an empty frame."] }
+    }
+}

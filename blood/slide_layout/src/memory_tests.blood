@@ -1,0 +1,60 @@
+namespace slide_layout
+
+fn remembered(mut d: Drawer, text: str, size: f64) -> u64 {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        d.set_runs([drawing_text.TextRun { text: text.clone(), style: drawing_text.TextStyle { size } }], drawing_text.ParagraphOptions {})
+    }
+}
+
+test "equal texts have one layout, and others have their own" {
+    let d = bundled()
+    d.begin()
+    let first = remembered(mut d, "one", 11.0)
+    assert remembered(mut d, "one", 11.0) == first
+    assert remembered(mut d, "one", 11.5) != first && remembered(mut d, "onf", 11.0) != first
+    d.begin()
+    assert remembered(mut d, "one", 11.0) == first && d.texts.all.len() == 3
+}
+
+test "texts that nobody uses are forgotten" {
+    let d = bundled()
+    for turn in 0..30 {
+        d.begin()
+        let _ = remembered(mut d, "in every drawing", 11.0)
+        let _ = remembered(mut d, "$turn ${"word ".repeat(20_000)}", 11.0)
+        assert d.texts.chars < MAX_KEPT_CHARS + 200_000
+        assert d.texts.places.len() == d.texts.all.len()
+    }
+    d.begin()
+    let count = d.texts.all.len()
+    let at = remembered(mut d, "in every drawing", 11.0)
+    assert d.texts.all.len() == count && at < count
+}
+
+test "pictures are forgotten when there are too many, and pages say so" {
+    let d = bundled()
+    d.begin()
+    let slide = DrawnSlide { page: drawing.Page { width: 1.0, height: 1.0 }, shapes: [], background: drawing.WHITE, words: .None, marks: [], outer: [], notes: [], age: d.age }
+    let _ = d.add_picture(drawing.StoredPicture { picture: drawing.Picture { width: 1, height: 1, rgba: [1, 2, 3, 255] } })
+    d.begin()
+    assert d.has_pictures_of(slide)
+    d.picture_bytes = KEPT_PICTURE_BYTES + 1
+    assert d.has_pictures_of(slide)
+    d.begin()
+    assert !d.has_pictures_of(slide) && d.pictures.all.is_empty() && d.picture_bytes == 0
+}
+
+test "large pictures are halved until they fit" {
+    let half = halved(drawing.Picture { width: 3, height: 2, rgba: [100, 0, 0, 255, 200, 0, 0, 255, 9, 9, 9, 9, 100, 0, 0, 255, 0, 99, 0, 0, 9, 9, 9, 9] })
+    // What can't be seen has no part in the color.
+    assert half == drawing.Picture { width: 1, height: 1, rgba: [133, 0, 0, 191] }
+    let d = bundled()
+    let wide = drawing_raster.encode_png(drawing.Picture { width: 5000, height: 4, rgba: Vec.filled(80_000, 255) })?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = if d.decode(wide) is .Some(own) { own.picture.width } else { 0 }
+        assert made == 1250
+        d.picture_bytes = DRAWING_PICTURE_BYTES - 1000
+        let small = if d.decode(wide) is .Some(own) { own.picture.rgba.len() } else { 99_999 }
+        assert small <= 5000
+    }
+}

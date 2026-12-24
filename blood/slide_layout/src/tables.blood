@@ -1,0 +1,135 @@
+// Tables: rows that grow with their text, fills, and the lines between cells.
+
+namespace slide_layout
+
+/// What a table became when it was drawn.
+struct DrawnTable {
+    grid: Grid
+    merged: Vec<slide_files.MergedCell>
+    fit: TextFit
+    /// Those that were asked for, with their place in the table.
+    words: Option<slide_files.Words>
+}
+
+fn sum_of(sizes: [f64], from: u64, count: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in from..from + count { sum += sizes[i] }
+    sum
+}
+
+/// Draws a `tbl` with its top left corner at the origin. `wanted` are words to tell about.
+fn Drawer.draw_table(mut d: Drawer, r: slide_files.Reading, tbl: slide_files.Element, width: f64, fields: slide_files.Fields, wanted: Option<slide_files.WordsOf>, mut out: Vec<drawing.Op>) -> DrawnTable needs { drawing_fonts.FontFiles } {
+    let table = slide_files.Table.read(r, mut d.notes, tbl, width)
+    let stated = sum_of(table.rows, 0, table.rows.len())
+    let rows = table.rows.clone()
+    let (texts, fit) = d.grow_rows(r, table, tbl, fields, mut rows)
+    let (xs, ys) = (slide_files.starts_of(table.columns), slide_files.starts_of(rows))
+    for cell in table.cells {
+        let .Some(fill) = table.fill_of(cell) else { continue }
+        let area = cell_area(cell, xs, ys)
+        if area.to_path() is .Some(path) { d.fill(r, fill, path, area, .Normal, mut out) }
+    }
+    for line in mut table.lines { line = d.settled_line(r, line.clone()) }
+    push_edges(table, xs, ys, mut out)
+    let words: Option<slide_files.Words> = .None
+    for i in 0..table.cells.len() {
+        let cell = table.cells[i]
+        let area = cell_area(cell, xs, ys)
+        if wanted is .Some(own) { if own.cell == .Some(slide_files.CellPlace { row: cell.row, column: cell.column }) {
+            let settings = slide_files.TextSettings { levels: table.levels_of(cell).to_owned(), body: cell.body.clone() }
+            words = .Some(slide_files.Words.read(r, mut d.notes, table.text_of(tbl, i), settings, area))
+            if own.hide { continue }
+        } }
+        if texts[i] is .Some(text) {
+            let made = d.place_text(text, cell.body, area)
+            for op in move made.ops { out.push(op) }
+        }
+    }
+    let (w, h) = (sum_of(table.columns, 0, table.columns.len()), sum_of(rows, 0, rows.len()))
+    let merged = table.merged()
+    DrawnTable { fit: TextFit { height: h, room: stated, width: w, width_room: width, area: drawing.Rect.new(0.0, 0.0, width, h), ..fit }, grid: Grid { columns: table.columns, rows }, merged, words }
+}
+
+fn cell_area(c: slide_files.Cell, xs: Vec<f64>, ys: Vec<f64>) -> drawing.Rect {
+    let (x, y) = (xs[c.column], ys[c.row])
+    drawing.Rect.new(x, y, xs[c.column + c.column_span] - x, ys[c.row + c.row_span] - y)
+}
+
+/// Makes rows as tall as their text, and gives the lines of all cells. Cells that cover fewer rows come first.
+fn Drawer.grow_rows(mut d: Drawer, r: slide_files.Reading, table: slide_files.Table, tbl: slide_files.Element, fields: slide_files.Fields, mut rows: Vec<f64>) -> (Vec<Option<SetText>>, TextFit) needs { drawing_fonts.FontFiles } {
+    let texts: Vec<Option<SetText>> = []
+    let order: Vec<(u64, u64)> = []
+    for i in 0..table.cells.len() {
+        texts.push(.None)
+        order.push((table.cells[i].row_span, i))
+    }
+    order.sort()
+    let smallest = std.f64.INFINITY
+    let color: Option<drawing.Color> = .None
+    let is_empty = true
+    for (_, i) in order {
+        let cell = table.cells[i]
+        let .Some(body) = table.text_of(tbl, i) else { continue }
+        let levels = table.levels_of(cell)
+        let have = sum_of(rows, cell.row, cell.row_span)
+        let turn = cell.body.turn()
+        let text = d.set_text(r, body, levels, cell.body, if turn == 0.0 { sum_of(table.columns, cell.column, cell.column_span) } else { have }, fields)
+        let (height, has_text) = d.size_up(text, cell.body)
+        if has_text {
+            is_empty = false
+            let run = levels.all[0].run
+            smallest = std.f64.min(smallest, run.size)
+            if color.is_none() { color = run.color }
+        }
+        texts[i] = .Some(text)
+        if cell.body.vertical != "horz" { continue }
+        let need = height + cell.body.top + cell.body.bottom
+        if need > have && cell.row_span > 0 { rows[cell.row + cell.row_span - 1] += need - have }
+    }
+    // Text that is turned has its lines from the top down, so it changes with the rows.
+    for i in 0..table.cells.len() {
+        let cell = table.cells[i]
+        if cell.body.turn() == 0.0 { continue }
+        let .Some(body) = table.text_of(tbl, i) else { continue }
+        texts[i] = .Some(d.set_text(r, body, table.levels_of(cell), cell.body, sum_of(rows, cell.row, cell.row_span), fields))
+    }
+    let fit = TextFit {
+        height: 0.0, room: 0.0, width: 0.0, width_room: 0.0, lines: rows.len(), smallest: if drawing.is_finite(smallest) { smallest } else { 0.0 },
+        color, is_empty, area: drawing.Rect {},
+    }
+    (texts, fit)
+}
+
+/// The height of a text in one column, and whether there is any.
+fn Drawer.size_up(d: Drawer, text: SetText, props: slide_files.BodyProps) -> (f64, bool) {
+    let has_text = false
+    for b in text.blocks { if !d.is_blank(b) { has_text = true } }
+    let (_, height) = d.split_columns(text.blocks, std.num.max(props.columns, 1), 0.0)
+    (height, has_text)
+}
+
+/// The lines between cells: those from the top down, and over them those across.
+fn push_edges(table: slide_files.Table, xs: Vec<f64>, ys: Vec<f64>, mut out: Vec<drawing.Op>) {
+    let (rows, columns) = (table.rows.len(), table.columns.len())
+    if columns == 0 { return }
+    for row in 0..rows {
+        for column in 0..columns + 1 {
+            if table.line_left_of(row, column) is .Some(line) { push_segment(line, drawing.Point.at(xs[column], ys[row]), drawing.Point.at(xs[column], ys[row + 1]), mut out) }
+        }
+    }
+    for row in 0..rows + 1 {
+        for column in 0..columns {
+            let .Some(line) = table.line_above(row, column) else { continue }
+            // It goes over the line from the top down, so that corners are filled.
+            let half = line.width / 2.0
+            push_segment(line, drawing.Point.at(xs[column] - half, ys[row]), drawing.Point.at(xs[column + 1] + half, ys[row]), mut out)
+        }
+    }
+}
+
+fn push_segment(line: slide_files.Line, from: drawing.Point, to: drawing.Point, mut out: Vec<drawing.Op>) {
+    let path = drawing.Path {}
+    path.move_to(from.x, from.y)
+    path.line_to(to.x, to.y)
+    draw_line(line, path, mut out)
+}

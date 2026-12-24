@@ -1,0 +1,181 @@
+namespace slide_layout
+
+const SLIDE_TYPE: str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+const CHART_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+
+fn slide_source(shapes: str) -> str { "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld></p:sld>" }
+
+/// The part of a slide in a deck of [[deck_with]].
+fn slide_part(number: u64) -> str { "ppt/slides/slide$number.xml" }
+
+/// A deck with the shapes of each slide. All of them are of the layout with a title and a body.
+fn deck_with(slides: [str]) -> slide_files.Deck fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Test", "2026-01-02T03:04:05Z")?
+    let list = ""
+    for i in 0..slides.len() {
+        let part = slide_part(i + 1)
+        slide_files.part_with(mut deck.package, part, SLIDE_TYPE, slide_source(slides[i]))?
+        let _ = deck.package.relate(part, "slideLayout", .Part("ppt/slideLayouts/slideLayout2.xml"))?
+        let id = deck.package.relate(deck.main, "slide", .Part(part.clone()))?
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"$id\"/>")
+    }
+    let source = deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst>$list</p:sldIdLst>")
+    deck.package.set(deck.main, std.bytes.of_str(source))
+    slide_files.Deck.open(deck.save()?)?
+}
+
+fn emu(points: f64) -> str { "${(points * 12700.0).to_i64()}" }
+
+fn place_of(x: f64, y: f64, w: f64, h: f64) -> str { "<a:xfrm><a:off x=\"${emu(x)}\" y=\"${emu(y)}\"/><a:ext cx=\"${emu(w)}\" cy=\"${emu(h)}\"/></a:xfrm>" }
+
+/// A shape. `look` comes after its geometry, `body` has its paragraphs with what is before them.
+fn shape_at(id: str, xfrm: str, look: str, body: str) -> str {
+    let text = if body == "" { "" } else { "<p:txBody>$body</p:txBody>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>$look</p:spPr>$text</p:sp>"
+}
+
+fn paragraph(text: str) -> str { "<a:p><a:r><a:rPr sz=\"1800\"/><a:t>$text</a:t></a:r></a:p>" }
+
+fn draw_one(mut deck: slide_files.Deck, number: u64) -> DrawnSlide fails { office_files.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        drawer.draw(mut deck, slide_part(number), number, DrawOptions {})?
+    }
+}
+
+fn draw_shapes(shapes: str) -> DrawnSlide fails { office_files.Error } {
+    let deck = deck_with([shapes.clone()])?
+    draw_one(mut deck, 1)?
+}
+
+/// All that is written on a slide, in the order of drawing.
+fn words_in(ops: [drawing.Op]) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push("${run.text}|")
+            .Group(g) => out.push(words_in(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+fn fit_at(slide: DrawnSlide, i: u64) -> TextFit { slide.shapes[i].text ?? TextFit { height: -1.0, room: 0.0, width: 0.0, width_room: 0.0, lines: 0, smallest: 0.0, color: .None, is_empty: true, area: drawing.Rect.new(0.0, 0.0, 0.0, 0.0) } }
+
+test "symbol bullets become ordinary characters" {
+    assert symbol_text("§", "Wingdings").0 == "▪"
+    assert symbol_text("\u{f0fc}", "Wingdings").0 == "✔"
+    assert symbol_text("}", "Wingdings 3") == ("▶", false)
+    assert symbol_text("–", "Arial") == ("–", true)
+    assert symbol_text("", "Wingdings") == ("", true)
+}
+
+test "bullets that are pictures or symbols are drawn as characters" {
+    let bullets = ["<a:buBlip><a:blip r:embed=\"rId9\"/></a:buBlip>", "<a:buFont typeface=\"Wingdings\"/><a:buChar char=\"&#167;\"/>", "<a:buAutoNum type=\"circleNumDbPlain\" startAt=\"3\"/>"]
+    let body = "<a:bodyPr/>"
+    for b in bullets { body.push("<a:p><a:pPr marL=\"342900\" indent=\"-342900\">$b</a:pPr><a:r><a:t>x</a:t></a:r></a:p>") }
+    let slide = draw_shapes(shape_at("2", place_of(10.0, 10.0, 300.0, 200.0), "", body))?
+    assert words_in(slide.page.ops) == "•|x|▪|x|③|x|"
+    assert slide.notes == ["Picture bullets are drawn as dots."]
+    assert slide.marks[0].paragraphs == [Lines { paragraph: 0, from: 0, to: 2, bullet: 1 }, Lines { paragraph: 1, from: 2, to: 4, bullet: 1 }, Lines { paragraph: 2, from: 4, to: 6, bullet: 1 }]
+}
+
+test "problems on a slide are found" {
+    let plain = "<a:bodyPr/>"
+    let fill = "<a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill>"
+    let pale = "<a:p><a:r><a:rPr sz=\"1800\"><a:solidFill><a:srgbClr val=\"EEEEEE\"/></a:solidFill></a:rPr><a:t>pale</a:t></a:r></a:p>"
+    let light = "<a:p><a:r><a:rPr sz=\"1800\"><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill></a:rPr><a:t>on a card</a:t></a:r></a:p>"
+    let slide = draw_shapes(std.text.join([
+        shape_at("3", place_of(100.0, 200.0, 100.0, 20.0), "", "$plain${paragraph("far too much text for such a small box to hold")}"),
+        shape_at("4", place_of(900.0, 200.0, 120.0, 40.0), fill, "$plain$light"),
+        shape_at("5", place_of(400.0, 300.0, 200.0, 40.0), "", "$plain$pale"),
+        shape_at("6", place_of(400.0, 380.0, 100.0, 60.0), fill, "$plain$light"),
+        shape_at("7", place_of(450.0, 400.0, 100.0, 60.0), fill, "$plain$light"),
+        shape_at("8", place_of(100.0, 380.0, 200.0, 100.0), fill, ""),
+        shape_at("9", place_of(110.0, 390.0, 150.0, 40.0), "", "$plain$light"),
+    ], ""))?
+    let found = ["${i.kind.name()} ${std.text.join(i.shapes, " ")}" for i in slide.check()]
+    assert found == ["text_overflow 3", "off_slide 4", "low_contrast 5", "overlap 6 7"]
+}
+
+test "text is as small as the file says, and boxes tell what they need" {
+    let long = "A sentence that is long enough to need some room. ".repeat(40)
+    let few = "one two three four five six seven eight nine ten eleven twelve"
+    let slide = draw_shapes(std.text.join([
+        shape_at("3", place_of(50.0, 50.0, 800.0, 200.0), "", "<a:bodyPr><a:normAutofit fontScale=\"60000\" lnSpcReduction=\"20000\"/></a:bodyPr>${paragraph(long)}"),
+        shape_at("4", place_of(10.0, 300.0, 200.0, 20.0), "", "<a:bodyPr wrap=\"square\"><a:spAutoFit/></a:bodyPr>${paragraph(few)}"),
+    ], ""))?
+    let (shrunk, grown) = (fit_at(slide, 0), fit_at(slide, 1))
+    assert (shrunk.smallest - 10.8).abs() < 1e-9
+    assert shrunk.height <= shrunk.room + 0.5
+    assert grown.lines >= 3 && grown.height > 60.0
+    // The size of the box is the matter of whoever edits the text.
+    assert slide.shapes[1].placed.rect.h == 20.0
+    assert ["${i.kind.name()} ${i.shapes[0]}" for i in slide.check()] == ["text_overflow 4"]
+}
+
+test "a box in a turned group knows its size and what it needs" {
+    let inner = shape_at("50", place_of(100.0, 100.0, 200.0, 30.0), "", "<a:bodyPr wrap=\"square\"><a:spAutoFit/></a:bodyPr>${paragraph("Words that need a second and a third line in this box")}")
+    let xfrm = "<a:xfrm rot=\"900000\" flipH=\"1\"><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"5080000\" cy=\"762000\"/><a:chOff x=\"1270000\" y=\"1270000\"/><a:chExt cx=\"2540000\" cy=\"381000\"/></a:xfrm>"
+    let slide = draw_shapes("<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"40\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>$xfrm</p:grpSpPr>$inner</p:grpSp>")?
+    assert [s.id.clone() for s in slide.shapes] == ["40", "50"]
+    let own = slide.shapes[1]
+    assert own.parent == .Some("40")
+    assert (own.placed.rect.w - 400.0).abs() < 0.01 && own.placed.flip.across && own.placed.rotation == 15.0
+    assert fit_at(slide, 1).lines == 2
+    // Only shapes that aren't in a group are told apart in a show.
+    assert [m.shape.clone() for m in slide.marks] == ["40"]
+}
+
+test "shapes that share an id stay apart" {
+    let one = shape_at("4", place_of(10.0, 10.0, 50.0, 50.0), "", "")
+    let slide = draw_shapes("$one$one$one")?
+    assert [s.id.clone() for s in slide.shapes] == ["4", "4#2", "4#3"]
+    assert [m.shape.clone() for m in slide.marks] == ["4", "4#2", "4#3"]
+}
+
+test "words of a shape are left out when an editor shows them" {
+    let deck = deck_with([shape_at("4", place_of(10.0, 10.0, 200.0, 50.0), "", "<a:bodyPr/>${paragraph("Mine")}${paragraph("Two")}")])?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        for hide in [false, true] {
+            let options = DrawOptions { words: .Some(slide_files.WordsOf { shape: "4", hide }) }
+            let slide = drawer.draw(mut deck, slide_part(1), 1, options)?
+            assert words_in(slide.page.ops) == if hide { "" } else { "Mine|Two|" }
+            let words = if slide.words is .Some(own) { own.paragraphs.len() } else { 0 }
+            assert words == 2
+            // The editor still learns whether they fit.
+            assert fit_at(slide, 0).lines == 2
+            assert slide.marks[0].paragraphs.len() == if hide { 0 } else { 2 }
+        }
+        assert drawer.draw(mut deck, slide_part(1), 1, DrawOptions { words: .Some(slide_files.WordsOf { shape: "99" }) })?.words.is_none()
+    }
+}
+
+test "a whole deck is drawn slide by slide, with its pictures" {
+    let picture = drawing_raster.encode_png(drawing.Picture { width: 2, height: 1, rgba: [255, 0, 0, 255, 0, 0, 255, 255] })?
+    let deck = deck_with(["", shape_at("2", place_of(0.0, 0.0, 10.0, 10.0), "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch/></a:blipFill>", ""), ""])?
+    deck.package.set("ppt/media/p.png", picture)
+    assert deck.package.relate(slide_part(2), "image", .Part("ppt/media/p.png"))? == "rId2"
+    let hidden = deck.package.text(slide_part(3))?.replace("<p:sld ", "<p:sld show=\"0\" ")
+    deck.package.set(slide_part(3), std.bytes.of_str(hidden))
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        let before = drawer.draw(mut deck, slide_part(2), 2, DrawOptions {})?
+        assert drawer.has_pictures_of(before) && drawer.pictures.all.len() == 1
+        // Again, and it isn't decoded again.
+        let _ = drawer.draw(mut deck, slide_part(2), 2, DrawOptions {})?
+        assert drawer.pictures.all.len() == 1
+
+        let all = drawer.lay_out(mut deck, drawing.PageSelection.all())?
+        assert !drawer.has_pictures_of(before)
+        assert [p.label.clone() for p in all.pages] == ["Slide 1", "Slide 2", "Slide 3 (hidden)"]
+        assert all.total == 3 && all.pictures.all.len() == 1 && all.notes.is_empty()
+        assert all.pages[1].page.name == .Some(slide_part(2))
+        let one = drawer.lay_out(mut deck, drawing.PageSelection.one(2))?
+        assert one.pages.len() == 1 && one.pages[0].index == 2 && one.pictures.all.is_empty()
+        let some = drawer.lay_out_slides(mut deck, [1, 9, 0])?
+        assert [p.index for p in some.pages] == [1, 0]
+    }
+}

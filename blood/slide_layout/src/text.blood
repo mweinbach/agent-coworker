@@ -1,0 +1,314 @@
+// Text in a shape: paragraphs with their bullets, columns, and text that stands or is turned.
+
+namespace slide_layout
+
+const MAX_PARAGRAPHS: u64 = 20_000
+/// Distances in percent are of this many times the size of the text.
+const LINE_FACTOR: f64 = 1.2
+
+/// Which of the innermost steps of a text draw a paragraph. One in two columns is there twice.
+@derive(Copy, Eq, Show)
+pub struct Lines {
+    pub paragraph: u64
+    /// The first of its steps, and the one after the last.
+    pub from: u64
+    pub to: u64
+    /// How many of the first ones draw its bullet.
+    pub bullet: u64
+}
+
+@derive(Copy)
+struct Block {
+    /// The places of the layouts in the memory.
+    layout: u64
+    before: f64
+    after: f64
+    bullet: Option<BlockMark>
+}
+
+@derive(Copy)
+struct BlockMark { layout: u64, x: f64 }
+
+/// Text that is ready to be drawn.
+struct TextLayout {
+    /// Nothing, or one group with all the steps.
+    ops: Vec<drawing.Op>
+    /// The height of all lines, and the room there was for them.
+    height: f64
+    room: f64
+    /// The widest line, and the room there was for it.
+    width: f64
+    width_room: f64
+    lines: u64
+    is_empty: bool
+    paragraphs: Vec<Lines>
+}
+
+/// A part of a paragraph in a column.
+@derive(Copy)
+struct Piece { block: u64, from: u64, to: u64, y: f64 }
+
+/// Text whose lines are known, but not their place.
+struct SetText {
+    blocks: Vec<Block>
+    /// The widest line.
+    widest: f64
+    /// How far the lines are moved to the right.
+    shift: f64
+    /// The width of the box without its insets, of a column, and between two columns.
+    room: f64
+    column: f64
+    gap: f64
+}
+
+/// Insets are named for the page, so they move when the text turns: left, top, right and bottom as the text sees them.
+fn insets_of(props: slide_files.BodyProps) -> (f64, f64, f64, f64) {
+    let turn = props.turn()
+    if turn == 90.0 { (props.top, props.right, props.bottom, props.left) } else if turn == 270.0 { (props.bottom, props.left, props.top, props.right) } else { (props.left, props.top, props.right, props.bottom) }
+}
+
+/// Lays out a text body in `area`. Both are in the coordinates of the shape.
+fn Drawer.layout_body(mut d: Drawer, r: slide_files.Reading, body: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, area: drawing.Rect, fields: slide_files.Fields) -> TextLayout needs { drawing_fonts.FontFiles } {
+    let text = d.set_text(r, body, levels, props, if props.turn() == 0.0 { area.w } else { area.h }, fields)
+    d.place_text(text, props, area)
+}
+
+/// Breaks a text body into lines for a box that is `width` wide as the text sees it.
+fn Drawer.set_text(mut d: Drawer, r: slide_files.Reading, body: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, width: f64, fields: slide_files.Fields) -> SetText needs { drawing_fonts.FontFiles } {
+    let (left, _, right, _) = insets_of(props)
+    let room = std.f64.max(width - left - right, 1.0)
+    let count = std.num.max(props.columns, 1).to_f64()
+    let gap = std.f64.min(props.column_gap, room / count)
+    let column = std.f64.max((room - gap * (count - 1.0)) / count, 1.0)
+    let blocks = d.lay_out_paragraphs(r, body, levels, props, if props.wrap { .Some(column) } else { .None }, fields)
+    let widest: f64 = 0.0
+    for b in blocks { widest = std.f64.max(widest, d.texts.all[b.layout].layout.width) }
+    let shift = 0.0
+    let is_centered = props.anchor_center && count == 1.0
+    if !props.wrap || is_centered {
+        // Once more at the natural width, so that alignment has something to align to.
+        blocks = d.lay_out_paragraphs(r, body, levels, props, .Some(widest + 0.1), fields)
+        let align = if body.child("p") is .Some(p) { slide_files.paragraph_props(r, mut d.notes, levels, p).align } else { slide_files.Align.Left }
+        shift = if is_centered || align == .Center { (room - widest) / 2.0 } else if align == .Right { room - widest } else { 0.0 }
+    }
+    SetText { blocks, widest, shift, room, column, gap }
+}
+
+fn Drawer.is_blank(d: Drawer, b: Block) -> bool { !d.texts.all[b.layout].layout.lines.any({ l => l.start != l.end }) }
+
+/// Puts lines into the columns of a box. The box is as wide as the lines were made for.
+fn Drawer.place_text(d: Drawer, text: SetText, props: slide_files.BodyProps, area: drawing.Rect) -> TextLayout {
+    let turn = props.turn()
+    let (left, top, _, bottom) = insets_of(props)
+    let room = std.f64.max(if turn == 0.0 { area.h } else { area.w } - top - bottom, 0.0)
+    let lines: u64 = 0
+    let is_empty = true
+    for b in text.blocks {
+        lines += d.texts.all[b.layout].layout.lines.len()
+        if !d.is_blank(b) { is_empty = false }
+    }
+    let (columns, height) = d.split_columns(text.blocks, std.num.max(props.columns, 1), room)
+    let offset = top + match props.anchor {
+        .Top => 0.0
+        .Middle => (room - height) / 2.0
+        .Bottom => room - height
+    }
+    let ops: Vec<drawing.Op> = []
+    let paragraphs: Vec<Lines> = []
+    for c in 0..columns.len() {
+        let x = left + text.shift + c.to_f64() * (text.column + text.gap)
+        for piece in columns[c] { d.push_piece(text.blocks[piece.block], piece, drawing.Point.at(x, offset + piece.y), mut ops, mut paragraphs) }
+    }
+    let transform = if turn == 90.0 { drawing.Transform { sx: 0.0, ky: 1.0, kx: -1.0, sy: 0.0, tx: area.x + area.w, ty: area.y } }
+        else if turn == 270.0 { drawing.Transform { sx: 0.0, ky: -1.0, kx: 1.0, sy: 0.0, tx: area.x, ty: area.y + area.h } }
+        else { drawing.Transform.translate(area.x, area.y) }
+    TextLayout {
+        ops: if ops.is_empty() { [] } else { [in_place(transform, ops)] },
+        height, room, width: if props.wrap { std.f64.min(text.widest, text.column) } else { text.widest }, width_room: text.room, lines, is_empty, paragraphs,
+    }
+}
+
+/// Which lines go into which column, and the height of the tallest one. A column takes at least one line.
+fn Drawer.split_columns(d: Drawer, blocks: Vec<Block>, count: u64, room: f64) -> (Vec<Vec<Piece>>, f64) {
+    let columns: Vec<Vec<Piece>> = []
+    let current: Vec<Piece> = []
+    let (y, tallest): (f64, f64) = (0.0, 0.0)
+    for i in 0..blocks.len() {
+        let from: u64 = 0
+        if y > 0.0 { y += blocks[i].before }
+        let start = y
+        let lines: view Vec<drawing_text.Line> = d.texts.all[blocks[i].layout].layout.lines
+        for n in 0..lines.len() {
+            if columns.len() + 1 < count && y + lines[n].height > room + 0.5 && y > 0.0 {
+                current.push(Piece { block: i, from, to: n, y: start })
+                columns.push(std.mem.replace(mut current, []))
+                from = n
+                y = 0.0
+                start = 0.0
+            }
+            y += lines[n].height
+            tallest = std.f64.max(tallest, y)
+        }
+        current.push(Piece { block: i, from, to: lines.len(), y: start })
+        y += blocks[i].after
+    }
+    columns.push(current)
+    (columns, tallest)
+}
+
+/// Draws lines of a paragraph, with its bullet if the first is among them.
+fn Drawer.push_piece(d: Drawer, block: Block, piece: Piece, at: drawing.Point, mut ops: Vec<drawing.Op>, mut paragraphs: Vec<Lines>) {
+    let first_op = ops.len()
+    let layout: view drawing_text.ParagraphLayout = d.texts.all[block.layout].layout
+    if piece.from == 0 { if block.bullet is .Some(own) {
+        let mark: view drawing_text.ParagraphLayout = d.texts.all[own.layout].layout
+        if !layout.lines.is_empty() && !mark.lines.is_empty() { mark.draw(drawing.Point.at(at.x + own.x, at.y + layout.lines[0].baseline - mark.lines[0].baseline), mut ops) }
+    } }
+    let bullet = ops.len() - first_op
+    layout.draw_lines(piece.from, piece.to, at, mut ops)
+    paragraphs.push(Lines { paragraph: piece.block, from: first_op, to: ops.len(), bullet })
+}
+
+fn Drawer.lay_out_paragraphs(mut d: Drawer, r: slide_files.Reading, body: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, width: Option<f64>, fields: slide_files.Fields) -> Vec<Block> needs { drawing_fonts.FontFiles } {
+    let counter = slide_files.ListCounter.new()
+    let out: Vec<Block> = []
+    let next = body.first()
+    while next is .Some(p) {
+        next = p.next()
+        if !p.is("p") { continue }
+        if out.len() >= MAX_PARAGRAPHS { break }
+        out.push(d.lay_out_block(r, p, levels, props, width, fields, mut counter))
+    }
+    out
+}
+
+fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, width: Option<f64>, fields: slide_files.Fields, mut counter: slide_files.ListCounter) -> Block needs { drawing_fonts.FontFiles } {
+    let scale = props.font_scale
+    let para = slide_files.paragraph_props(r, mut d.notes, levels, p)
+    let runs: Vec<drawing_text.TextRun> = []
+    for run in slide_files.read_runs(r, mut d.notes, p, para.run, scale, fields) {
+        runs.push(drawing_text.TextRun { text: run.text.clone(), style: d.text_style(r, run.style) })
+    }
+    if props.is_stacked() { stack_letters(mut runs) }
+    let end = para.run.clone()
+    if p.child("endParaRPr") is .Some(own) { end.apply(r, mut d.notes, own) }
+    let empty_style = d.text_style(r, end.style(r.chain.scheme, scale))
+    let has_text = runs.any { t => !t.text.is_empty() }
+    let first_indent = para.indent
+    let bullet: Option<BlockMark> = .None
+    if has_text { if counter.next(para, slide_files.level_of(p)) is .Some(marker) {
+        let (mark, indent) = d.lay_out_marker(r, marker, para, runs[0].style, scale, width)
+        bullet = .Some(mark)
+        first_indent = indent
+    } }
+    let tallest = if has_text { 0.0 } else { end.size * scale }
+    for t in runs { tallest = std.f64.max(tallest, t.style.size) }
+    let options = drawing_text.ParagraphOptions {
+        width,
+        align: text_align(para.align),
+        indent: if para.rtl { para.right } else { para.left },
+        first_line_indent: if para.rtl { 0.0 } else { first_indent },
+        indent_right: if para.rtl { para.left } else { para.right },
+        line_height: match para.line {
+            .Percent(share) => .Multiple(std.f64.max(share - props.line_reduction, 0.1))
+            .Points(points) => .Exact(points * scale)
+        },
+        tabs: [tab_stop(t) for t in para.tabs],
+        default_tab: para.default_tab,
+        right_to_left: para.rtl,
+        empty_style,
+    }
+    Block { layout: d.set_runs(runs, options), before: distance(para.before, tallest, scale), after: distance(para.after, tallest, scale), bullet }
+}
+
+fn distance(s: slide_files.Spacing, tallest: f64, scale: f64) -> f64 {
+    match s {
+        .Percent(share) => share * tallest * LINE_FACTOR
+        .Points(points) => points * scale
+    }
+}
+
+fn text_align(a: slide_files.Align) -> drawing_text.Align { match a { .Left => .Left, .Center => .Center, .Right => .Right, .Justify => .Justify } }
+
+fn tab_stop(t: slide_files.TabStop) -> drawing_text.TabStop {
+    drawing_text.TabStop { position: t.position, align: match t.align { .Left => .Left, .Center => .Center, .Right => .Right, .Decimal => .Decimal } }
+}
+
+/// How characters are drawn. Letters that a picture fills get its average color.
+fn Drawer.text_style(mut d: Drawer, r: slide_files.Reading, s: slide_files.RunStyle) -> drawing_text.TextStyle needs { drawing_fonts.FontFiles } {
+    let color = s.color
+    if s.picture is .Some(own) { if d.look_of(r, own) is .Some(look) { color = look.average } }
+    drawing_text.TextStyle {
+        family: s.family.clone(), east_asian_family: s.east_asian_family.clone(), size: s.size, emphasis: drawing_fonts.Emphasis { bold: s.bold, italic: s.italic },
+        color, underline: s.underline, strike: s.strike, highlight: s.highlight, baseline_shift: s.baseline_shift, letter_spacing: s.letter_spacing, link: s.link.clone(),
+    }
+}
+
+/// Puts each letter on a line of its own.
+fn stack_letters(mut runs: Vec<drawing_text.TextRun>) {
+    let count = runs.len()
+    for i in 0..count {
+        let out = ""
+        for c in runs[i].text.chars() {
+            if !out.is_empty() { out.push("\n") }
+            out.push_char(c)
+        }
+        if i + 1 < count && !out.is_empty() { out.push("\n") }
+        runs[i].text = out
+    }
+}
+
+/// Lays out what stands before a paragraph. Also gives how far the first line is moved by it.
+fn Drawer.lay_out_marker(mut d: Drawer, r: slide_files.Reading, marker: slide_files.Marker, para: slide_files.ParaProps, first: drawing_text.TextStyle, scale: f64, width: Option<f64>) -> (BlockMark, f64) needs { drawing_fonts.FontFiles } {
+    let (text, has_own_font) = match marker {
+        .Symbol(s) => symbol_text(s.text, s.font ?? "")
+        .Number(number) => (number.clone(), true)
+        .Picture => {
+            d.notes.add("Picture bullets are drawn as dots.")
+            ("•", false)
+        }
+    }
+    let size = match para.bullet_size {
+        .Percent(share) => first.size * share
+        .Points(points) => points * scale
+    }
+    let style = drawing_text.TextStyle {
+        family: first.family.clone(), east_asian_family: first.east_asian_family.clone(), size: std.f64.clamp(size, 1.0, 4000.0), emphasis: first.emphasis,
+        color: para.bullet_color ?? first.color, letter_spacing: first.letter_spacing,
+    }
+    if !has_own_font {
+        style.family = "Arial"
+        style.emphasis = drawing_fonts.PLAIN
+    } else if para.bullet_font is .Some(font) { style.family = r.chain.scheme.theme.font(font).to_owned() }
+    let mark_width = drawing_text.measure(mut d.fonts, text, style)
+    let at = para.left + para.indent
+    let indent = 0.0
+    if mark_width > std.f64.max(-para.indent, 0.0) {
+        // A wide marker pushes the text to the next tab stop.
+        let end = at + mark_width
+        let stop = end + style.size * 0.25
+        for t in para.tabs {
+            if t.position > end {
+                stop = t.position
+                break
+            }
+        }
+        indent = stop - para.left
+    }
+    let x = at
+    if para.rtl { if width is .Some(own) { x = own - at - mark_width } }
+    let layout = d.set_runs([drawing_text.TextRun { text, style }], drawing_text.ParagraphOptions {})
+    (BlockMark { layout, x }, indent)
+}
+
+/// The text for a bullet, and whether its own font draws it. Fonts of symbols have pictures in the place of letters, so
+/// those become the characters that look alike.
+fn symbol_text(text: str, font: str) -> (str, bool) {
+    let name = font.trim()
+    if std.text.ascii_lower_str(name) == "wingdings 3" { return ("▶", false) }
+    if text.is_empty() { return ("", true) }
+    let .Some(c) = drawing_raster.symbol_to_unicode(name, std.text.decode_char(text, 0).c) else { return (text.clone(), true) }
+    let out = ""
+    out.push_scalar(c)
+    (out, false)
+}

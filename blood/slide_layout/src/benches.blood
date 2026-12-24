@@ -1,0 +1,214 @@
+/// How quick slides are drawn, the first time and again after a change of one shape. `blood bench -k slide_layout`.
+/// The `speed` test in `crates/cowork-office/src/blood_interop/slide_layout.rs` measures the same in Rust.
+namespace slide_layout
+
+const BENCH_WORDS: [str; 12] = ["north", "river", "stone", "paper", "cloud", "green", "metal", "carries", "between", "following", "considerable", "of"]
+
+/// Words that look random and are the same in every run.
+fn bench_words(mut seed: u64, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        seed = seed * 48271 % 2147483647
+        if i > 0 { out.push(" ") }
+        out.push(BENCH_WORDS[seed % 12])
+    }
+    out
+}
+
+fn bench_xfrm(x: u64, y: u64, w: u64, h: u64) -> str { "<a:xfrm><a:off x=\"${x * 12700}\" y=\"${y * 12700}\"/><a:ext cx=\"${w * 12700}\" cy=\"${h * 12700}\"/></a:xfrm>" }
+
+fn bench_shape(id: u64, xfrm: str, look: str, paragraphs: str) -> str {
+    let about = "<p:nvSpPr><p:cNvPr id=\"$id\" name=\"Shape $id\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+    "<p:sp>$about<p:spPr>$xfrm<a:prstGeom prst=\"roundRect\"><a:avLst/></a:prstGeom>$look</p:spPr><p:txBody><a:bodyPr/>$paragraphs</p:txBody></p:sp>"
+}
+
+fn bench_paragraph(size: u64, text: str) -> str { "<a:p><a:r><a:rPr sz=\"${size * 100}\"/><a:t>$text</a:t></a:r></a:p>" }
+
+fn bench_frame(kind: str, content: str) -> str {
+    let about = "<p:nvGraphicFramePr><p:cNvPr id=\"7\" name=\"F\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+    "<p:graphicFrame>$about${bench_xfrm(20, 20, 900, 480).replace("a:xfrm", "p:xfrm")}<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/$kind\">$content</a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+/// Slides with these shapes, and a small one at the end of each that changes.
+fn bench_deck(slides: [str]) -> slide_files.Deck fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Speed", "2026-01-02T03:04:05Z")?
+    let list = ""
+    for i in 0..slides.len() {
+        let part = "ppt/slides/slide${i + 1}.xml"
+        let last = bench_shape(9999, bench_xfrm(900, 500, 50, 30), "", bench_paragraph(12, "0"))
+        let source = "<p:sld ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}${slides[i]}$last</p:spTree></p:cSld></p:sld>"
+        slide_files.part_with(mut deck.package, part, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", source)?
+        let _ = deck.package.relate(part, "slideLayout", .Part("ppt/slideLayouts/slideLayout7.xml"))?
+        let id = deck.package.relate(deck.main, "slide", .Part(part.clone()))?
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"$id\"/>")
+    }
+    deck.package.set(deck.main, std.bytes.of_str(deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst>$list</p:sldIdLst>")))
+    deck
+}
+
+fn bench_text_deck() -> slide_files.Deck fails { office_files.Error } {
+    let seed: u64 = 7
+    let shapes = ""
+    for i in 0..8 {
+        let body = ""
+        for _ in 0..10 { body.push(bench_paragraph(7, bench_words(mut seed, 40))) }
+        shapes.push(bench_shape(10 + i, bench_xfrm(10 + i % 4 * 235, 10 + i / 4 * 260, 230, 250), "", body))
+    }
+    bench_deck([shapes])?
+}
+
+fn bench_table_deck() -> slide_files.Deck fails { office_files.Error } {
+    let seed: u64 = 7
+    let rows = ""
+    for _ in 0..50 {
+        rows.push("<a:tr h=\"100000\">")
+        for _ in 0..20 { rows.push("<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>${bench_paragraph(6, bench_words(mut seed, 2))}</a:txBody><a:tcPr/></a:tc>") }
+        rows.push("</a:tr>")
+    }
+    bench_deck([bench_frame("table", "<a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/><a:tblGrid>${"<a:gridCol w=\"571500\"/>".repeat(20)}</a:tblGrid>$rows</a:tbl>")])?
+}
+
+fn bench_chart_deck() -> slide_files.Deck fails { office_files.Error } {
+    let seed: u64 = 7
+    let series = ""
+    for s in 0..5 {
+        let points = ""
+        for i in 0..1000 {
+            seed = seed * 48271 % 2147483647
+            points.push("<c:pt idx=\"$i\"><c:v>${seed % 1000}</c:v></c:pt>")
+        }
+        series.push("<c:ser><c:idx val=\"$s\"/><c:order val=\"$s\"/><c:tx><c:v>Series $s</c:v></c:tx><c:marker><c:symbol val=\"none\"/></c:marker><c:val><c:numRef><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"1000\"/>$points</c:numCache></c:numRef></c:val></c:ser>")
+    }
+    let axes = "<c:catAx><c:axId val=\"1\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:majorGridlines/><c:crossAx val=\"1\"/></c:valAx>"
+    let chart = "<c:chart><c:plotArea><c:lineChart><c:grouping val=\"standard\"/>$series<c:axId val=\"1\"/><c:axId val=\"2\"/></c:lineChart>$axes</c:plotArea><c:legend><c:legendPos val=\"r\"/></c:legend></c:chart>"
+    let deck = bench_deck([bench_frame("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId2\"/>")])?
+    slide_files.part_with(mut deck.package, "ppt/charts/chart1.xml", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">$chart</c:chartSpace>")?
+    let _ = deck.package.relate("ppt/slides/slide1.xml", "chart", .Part("ppt/charts/chart1.xml"))?
+    deck
+}
+
+fn bench_shapes_deck() -> slide_files.Deck fails { office_files.Error } {
+    let shapes = ""
+    let look = "<a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln w=\"12700\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln>"
+    for i in 0..1000 { shapes.push(bench_shape(10 + i, bench_xfrm(i % 40 * 24, i / 40 * 20, 22, 18), look, bench_paragraph(6, "${i}"))) }
+    bench_deck([shapes])?
+}
+
+fn bench_picture_deck() -> slide_files.Deck fails { office_files.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(4000 * 3000 * 4)
+    let seed: u64 = 7
+    for y in 0..3000 {
+        for x in 0..4000 {
+            if x % 8 == 0 { seed = seed * 48271 % 2147483647 }
+            for v in [x * 255 / 4000, y * 255 / 3000, seed % 64, 255] { rgba.push(v.to_u8()) }
+        }
+    }
+    let png: Vec<u8> = drawing_raster.encode_png(drawing.Picture { width: 4000, height: 3000, rgba }) catch { drawing_raster.Error { .. } => [] }
+    let deck = bench_deck([bench_shape(10, bench_xfrm(10, 10, 600, 450), "<a:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>", "<a:p/>")])?
+    deck.package.add_part("ppt/media/image1.png", "image/png", png)?
+    let _ = deck.package.relate("ppt/slides/slide1.xml", "image", .Part("ppt/media/image1.png"))?
+    deck
+}
+
+fn bench_long_deck() -> slide_files.Deck fails { office_files.Error } {
+    let seed: u64 = 7
+    let slides: Vec<str> = []
+    for _ in 0..200 {
+        let body = ""
+        for _ in 0..6 { body.push(bench_paragraph(18, bench_words(mut seed, 14))) }
+        let title = bench_shape(10, bench_xfrm(40, 20, 880, 60), "", bench_paragraph(32, bench_words(mut seed, 4)))
+        slides.push("$title${bench_shape(11, bench_xfrm(40, 100, 600, 400), "", body)}${bench_shape(12, bench_xfrm(660, 100, 260, 200), "<a:solidFill><a:schemeClr val=\"accent2\"/></a:solidFill>", bench_paragraph(14, bench_words(mut seed, 6)))}")
+    }
+    bench_deck(slides)?
+}
+
+/// Draws all slides of a deck.
+fn bench_draw(mut d: Drawer, mut deck: slide_files.Deck) -> u64 fails { office_files.Error } {
+    let out: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } { for slide in deck.slides()? { out += d.draw(mut deck, slide.part, 1, DrawOptions {})?.page.ops.len() } }
+    out
+}
+
+/// Opens the file and draws it with a drawer that has kept nothing.
+fn measure_first(mut b: std.perf.Bencher, mut deck: slide_files.Deck) -> u64 fails { office_files.Error } {
+    let bytes = deck.save()?
+    let acc: u64 = 0
+    while b.step() {
+        let own = slide_files.Deck.open(bytes.clone())?
+        let drawer = Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+        acc += bench_draw(mut drawer, mut own)?
+    }
+    acc
+}
+
+/// Changes the last text on the first slide and draws again.
+fn measure_again(mut b: std.perf.Bencher, mut deck: slide_files.Deck) -> u64 fails { office_files.Error } {
+    let own = slide_files.Deck.open(deck.save()?)?
+    let drawer = Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+    let acc = bench_draw(mut drawer, mut own)?
+    let count: u64 = 0
+    let tree = own.package.open_xml("ppt/slides/slide1.xml")?
+    let texts = own.package.trees[tree].find_all(own.package.trees[tree].root(), "t")
+    while b.step() {
+        count += 1
+        own.package.trees[tree].set_text(texts[texts.len() - 1], "$count")
+        acc += bench_draw(mut drawer, mut own)?
+    }
+    acc
+}
+
+@derive(Copy, Eq)
+enum BenchDeck { Text, Table, Chart, Shapes, Picture, Long }
+
+@derive(Copy, Eq)
+enum BenchTurn { First, Again }
+
+fn measure(mut b: std.perf.Bencher, which: BenchDeck, turn: BenchTurn) -> u64 {
+    try {
+        let deck = match which {
+            .Text => bench_text_deck()?
+            .Table => bench_table_deck()?
+            .Chart => bench_chart_deck()?
+            .Shapes => bench_shapes_deck()?
+            .Picture => bench_picture_deck()?
+            .Long => bench_long_deck()?
+        }
+        if turn == .First { measure_first(mut b, mut deck)? } else { measure_again(mut b, mut deck)? }
+    } catch { office_files.Error { .. } => 0 }
+}
+
+/// 8 boxes with 3,200 words.
+pub fn bench_text_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Text, .First) }
+
+/// 8 boxes with 3,200 words, after a change of one small shape.
+pub fn bench_text_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Text, .Again) }
+
+/// A table with 1,000 cells.
+pub fn bench_table_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Table, .First) }
+
+/// A table with 1,000 cells, after a change of one small shape.
+pub fn bench_table_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Table, .Again) }
+
+/// A chart with 5,000 values.
+pub fn bench_chart_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Chart, .First) }
+
+/// A chart with 5,000 values, after a change of one small shape.
+pub fn bench_chart_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Chart, .Again) }
+
+/// 1,000 shapes with a few letters.
+pub fn bench_shapes_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Shapes, .First) }
+
+/// 1,000 shapes with a few letters, after a change of one small shape.
+pub fn bench_shapes_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Shapes, .Again) }
+
+/// A picture with 12 million pixels.
+pub fn bench_picture_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Picture, .First) }
+
+/// A picture with 12 million pixels, after a change of one small shape.
+pub fn bench_picture_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Picture, .Again) }
+
+/// 200 slides.
+pub fn bench_long_deck_first(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Long, .First) }
+
+/// 200 slides, after a change of one small shape.
+pub fn bench_long_deck_again(mut b: std.perf.Bencher) -> u64 { measure(mut b, .Long, .Again) }

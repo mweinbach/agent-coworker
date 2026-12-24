@@ -3,6 +3,7 @@ namespace sheet_ods
 
 /// The characters that a cell can hold.
 const MAX_TEXT: u64 = 32_767
+const CUT_TEXTS: str = "Some texts are cut to the 32,767 characters that a cell can hold."
 const MAX_TEXT_DEPTH: u64 = 32
 /// The longest name of a style and the longest link that texts have.
 const MAX_STYLE_NAME: u64 = 1_024

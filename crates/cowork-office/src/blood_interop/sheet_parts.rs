@@ -841,15 +841,16 @@ fn text_files_are_read_and_written() {
         .collect();
     let mut random = Random(99);
     for _ in 0..150 {
-        let mut said = String::new();
+        // One for each file, as Blood reads quotes in the middle of a field like Excel.
+        let mut said = Vec::new();
         for _ in 0..20 {
             let mut source = String::new();
             for _ in 0..random.below(40) {
                 source.push_str(PIECES[random.below(28)]);
             }
-            said.push_str(&show_csv(&source, random.one_in(4)));
+            said.push(hash(&show_csv(&source, random.one_in(4))));
         }
-        all.push(hash(&said));
+        all.push(json!(said));
     }
     let every: Vec<u8> = (0..=255).collect();
     all.push(json!(decode(&every)));

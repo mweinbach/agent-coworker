@@ -37,3 +37,18 @@ test "a format that is too long is a plain one" {
     let digits = "<number:number-style><number:number number:decimal-places=\"99999999999\" number:min-integer-digits=\"4000000000\" number:display-factor=\"1e300\"/></number:number-style>"
     assert code_of(digits)? == "00000000000000000000.00000000000000000000,,,,"
 }
+
+test "conditions that are not the usual ones of Excel stay" {
+    let digits = r#"<number:number number:decimal-places="0" number:min-integer-digits="1"/>"#
+    let plus = "<number:number-style style:name=\"P\"><number:text>+</number:text>$digits</number:number-style>"
+    let minus = "<number:number-style style:name=\"M\"><number:text>-</number:text>$digits</number:number-style>"
+    // Without the condition the second section would be the one for negative numbers, which are shown without their sign.
+    let one = code_of("<number:number-style>$digits<style:map style:condition=\"value()&gt;0\" style:apply-style-name=\"P\"/></number:number-style>$plus")?
+    assert sheet_model.format_value(one, .Number(-5.0), false).text == "-5"
+    assert sheet_model.format_value(one, .Number(0.0), false).text == "0"
+    assert sheet_model.format_value(one, .Number(5.0), false).text == "+5"
+    let three = code_of("<number:number-style>$digits<style:map style:condition=\"value()&gt;0\" style:apply-style-name=\"P\"/><style:map style:condition=\"value()&lt;0\" style:apply-style-name=\"M\"/></number:number-style>$plus$minus")?
+    assert !three.contains("[")
+    assert sheet_model.format_value(three, .Number(-5.0), false).text == "-5"
+    assert sheet_model.format_value(three, .Number(0.0), false).text == "0"
+}

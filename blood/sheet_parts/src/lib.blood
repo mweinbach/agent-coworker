@@ -45,6 +45,8 @@
 /// - A filter for a column past the last one is left out. In [[passing]], a rule outside of the sheet hides nothing.
 ///
 /// Text:
+/// - A quote counts only at the start of a field, as in Excel, and stays as it is further on: `Screen 24",199` has two fields.
+///   Rust takes it for the start of a text in quotes, which goes on to the next quote, even over the ends of rows.
 /// - `sep=` before a quote or a line break is content. Rust takes that character as the separator.
 /// - The name of a sheet from a file has at most 31 UTF-16 units, as Excel counts, and no apostrophe or space at its ends.
 /// - A reading that was stopped fails. Rust gives the rows it had.

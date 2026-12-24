@@ -149,6 +149,25 @@ struct Looks {
     bases: std.BTreeMap<str, Base> = std.BTreeMap.new()
     changes: std.BTreeMap<str, Option<u64>> = std.BTreeMap.new()
     known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    /// The names of cell styles that are taken, in small letters, with the last number after each.
+    shown: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+/// The name that people see of a cell style, with a number when another one has it. Excel doesn't tell upper from lower case.
+fn Looks.free_name(mut looks: Looks, name: str) -> str {
+    let own = std.text.lower(name)
+    let free = name.clone()
+    if looks.shown.get_cloned(own) is .Some(last) {
+        let count = last
+        loop {
+            count += 1
+            free = "$name $count"
+            if !looks.shown.contains(std.text.lower(free)) { break }
+        }
+        looks.shown.insert(move own, count)
+    }
+    looks.shown.insert(std.text.lower(free), 1)
+    free
 }
 
 /// Adds the cell styles that people see. The default one comes first.
@@ -168,6 +187,7 @@ fn Looks.add_base(mut looks: Looks, name: str, mut styles: Styles, mut book: she
     let shown = name.clone()
     if styles.find(CELL, name) is .Some(at) { shown = styles.list[at].shown.clone() ?? shown }
     if name == DEFAULT { shown = "Normal" }
+    shown = looks.free_name(shown)
     let style = sheet_older.NamedStyle { name: shown.clone(), base: number }
     for builtin in 0..BUILTIN_STYLES {
         if sheet_older.style_name(builtin, 0) is .Some(own) && own == shown {

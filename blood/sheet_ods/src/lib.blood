@@ -18,5 +18,10 @@
 /// - Formulas that are very long are refused before they are read.
 /// - The angle of a gradient that is no number counts as 0, where Rust writes "NaN" into the file. A reference of a chart that
 ///   names nothing, such as ".", is left out, where Rust writes an empty one. Excel opens neither.
+/// - A number format with a part for numbers above zero only keeps that condition. Without it, as Rust writes it, Excel takes
+///   the next part for negative numbers and shows them without their sign.
+/// - The results of formulas, and texts that only the attribute of a cell has, are cut to what a cell can hold too. Excel
+///   repairs a workbook with longer ones.
+/// - A cell style with the name of another one, such as "Normal", gets a number after it, as names are unique in Excel.
 /// - `progress` is a parameter, and Rust has a global.
 namespace sheet_ods

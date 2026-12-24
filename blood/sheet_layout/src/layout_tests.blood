@@ -276,3 +276,22 @@ test "a sheet drawn in pieces has no seams" {
         }
     }
 }
+
+test "a long text beside empty cells is printed to its end" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let text = "A note that is a good deal longer than its column and goes on over the empty cells to the right of it until it ends"
+        let book = sheet_model.Workbook.new(.Xlsx)
+        let sheet = sheet_model.Sheet.named("Notes")
+        sheet.rows.set_value(0, 0, .Text(text))
+        sheet.rows.set_value(1, 0, .Text("short"))
+        book.sheets.push(sheet)
+        let all = printed(book)
+        assert all.pages[0].label == "Notes, page 1 (A1:J2)"
+        // Merged cells and filled ones stop it, as they do on the screen.
+        book.sheets[0].merges.push(sheet_model.Area.new(0, 3, 0, 4))
+        assert printed(book).pages[0].label == "Notes, page 1 (A1:C2)"
+        book.sheets[0].merges.clear()
+        book.sheets[0].rows.set_value(0, 1, .Number(1.0))
+        assert printed(book).pages[0].label == "Notes, page 1 (A1:B2)"
+    }
+}

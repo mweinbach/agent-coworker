@@ -261,3 +261,35 @@ test "a file with too many cells, or too much work, ends" {
     } }
     assert end == TOO_MUCH
 }
+
+test "results and stored texts end where a cell is full" {
+    let long = times("ab", 20000)
+    let result = "<table:table-cell table:formula=\"of:=REPT(&quot;ab&quot;;20000)\" office:value-type=\"string\" office:string-value=\"$long\"/>"
+    let shown = "<table:table-cell table:formula=\"of:=REPT(&quot;ab&quot;;20000)\" office:value-type=\"string\" office:string-value=\"$long\"><text:p>ab</text:p></table:table-cell>"
+    let plain = "<table:table-cell office:value-type=\"string\" office:string-value=\"$long\"/>"
+    let full = "${times("ab", 16383)}a"
+    for cell in [result, shown, plain.clone()] {
+        let made = made_of(table_of("A", row_of(cell)))?
+        let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+        let text = package.text(if cell == plain { "xl/sharedStrings.xml" } else { "xl/worksheets/sheet1.xml" })?
+        assert text.contains(">$full<") && made.notes.len() == 1
+    }
+    // The values of other workbooks too.
+    let copy = "<table:table table:name=\"'file:///b.ods'#S\"><table:table-source xlink:href=\"file:///b.ods\" table:table-name=\"S\"/>${row_of(plain)}</table:table>"
+    let own = "<table:table-cell table:formula=\"of:=['file:///b.ods'#$$S.A1]\" office:value-type=\"string\" office:string-value=\"ab\"/>"
+    let made = made_of("${table_of("A", row_of(own))}$copy")?
+    assert office_files.Package.open(made.bytes.clone(), .Sheet)?.text("xl/externalLinks/externalLink1.xml")?.contains(">$full<")
+}
+
+test "every cell style has a name of its own" {
+    let styles = ""
+    for name in ["Normal", "normal", "Mine", "MINE"] {
+        styles = "$styles<style:style style:name=\"$name\" style:family=\"table-cell\" style:parent-style-name=\"Default\"/>"
+    }
+    let named = FilePart { name: "styles.xml", text: "<office:document-styles><office:styles>$styles</office:styles></office:document-styles>" }
+    let made = convert_ods(made_file("", table_of("A", row_of(ONE)), [named])?, office_files.Progress.new())?
+    let x = office_files.Package.open(made.bytes.clone(), .Sheet)?.read_xml("xl/styles.xml")?
+    let names: Vec<str> = []
+    for e in x.all(x.child(x.root(), "cellStyles") ?? x.root(), "cellStyle") { names.push(x.attr(e, "name") ?? "") }
+    assert std.text.join(names, "|") == "Normal|Normal 2|normal 3|Mine|MINE 2"
+}

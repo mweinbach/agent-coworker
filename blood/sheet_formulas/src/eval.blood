@@ -644,7 +644,9 @@ fn Calc.call(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: En
         return
     }
     let lent = c.lend(mut s, start)
-    let result = if kind == .Scalar || kind == .Check {
+    let result = if has_separators(n) && is_many(s[start + 1], true) {
+        try c.text_beside_any(book, own, FUNCTIONS[n.op.to_u64()].fun, s[start..s.len()])
+    } else if kind == .Scalar || kind == .Check {
         try c.map(book, own, n, s[start..s.len()])
     } else {
         if kind == .Arrays { own.arrays = true }
@@ -654,6 +656,9 @@ fn Calc.call(mut c: Calc, mut s: Vec<Operand>, book: sheet_model.Workbook, e: En
     s.truncate(start)
     c.finish(mut s, result)?
 }
+
+/// Whether the second argument can be a list that belongs together.
+fn has_separators(n: Node) -> bool { FUNCTIONS[n.op.to_u64()].fun is .Textbefore | .Textafter }
 
 /// One value from an operand. Areas give the value in line with the formula's cell.
 fn Calc.single(mut c: Calc, book: sheet_model.Workbook, e: Env, operand: Operand) -> sheet_model.Value fails { Stop } {

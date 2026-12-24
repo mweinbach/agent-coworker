@@ -108,9 +108,9 @@ test "quotes hold separators and line breaks" {
     let book = csv_book(text)?
     let sheet = book.sheets[0]
     assert sheet.value(0, 1) == .Text("b\nc") && sheet.value(0, 2) == .Text("d")
-    assert sheet.value(1, 0) == .Text("x\"y") && sheet.value(1, 1) == .Text("zwv")
+    assert sheet.value(1, 0) == .Text("x\"y") && sheet.value(1, 1) == .Text("z\"w\"v")
     assert sheet.value(2, 0) == .Text("open,\n1") && sheet.rows.len() == 3
-    assert raw_row(text, 0) == RawRow { start: 0, end: 9, next: 10 }
+    assert raw_row(text, 0, ',') == RawRow { start: 0, end: 9, next: 10 }
     assert row_fields("a,\"b\"\"\",,", ',') == ["a", "b\"", "", ""]
     assert row_fields("", ',').is_empty()
 }
@@ -331,4 +331,16 @@ test "a text file can end anywhere" {
             if dialect(csv_text(book)?, "a.csv").delimiter == ',' { assert workbook_text(again) == workbook_text(book) }
         }
     }
+}
+
+test "a quote inside of a field is part of its text" {
+    let text = "name,price\nScreen 24\",199\nScreen 55\",499\n\"5\"\" pipe\"s, \"a, b\"\n"
+    let book = csv_book(text)?
+    assert workbook_text(book) == "Sheet \"a\" (A1:B4)\nA1: name | B1: price\nA2: Screen 24\" | B2: 199\nA3: Screen 55\" | B3: 499\nA4: 5\" pipes | B4:  a, b\n"
+    let row = raw_row(text, 11, ',')
+    assert text[row.start..row.end] == "Screen 24\",199"
+    // Only the character between the fields starts a new one.
+    assert raw_row("a;\"b\nc", 0, ',').next == 5
+    assert raw_row("a→\"b\nc\"\nd", 0, 0x2192).next == 10
+    assert dialect("a 1\";b\nc 2\";d,e", "a.csv").delimiter == ';'
 }

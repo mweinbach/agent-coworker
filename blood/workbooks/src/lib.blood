@@ -27,6 +27,8 @@
 /// - A PDF of some pages draws only those, and it knows the number of all pages in a workbook with more than 2,000.
 /// - A file that is saved in its own format without a change comes back as it is.
 /// - A text file that is too large to be read whole can't be saved as another text file, as the rest would be missing.
+/// - A text of a text file that is longer than a cell can hold is cut in a new .xlsx, with a note. Excel repairs a workbook with
+///   longer ones, which is what Rust writes.
 /// - Pictures of old Macs are drawn up to 150 million points in one file. The others stay as they are.
 /// - Without fonts, the columns of a text file have the usual width.
 namespace workbooks

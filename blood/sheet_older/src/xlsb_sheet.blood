@@ -499,6 +499,22 @@ fn SheetReader.read_object(mut s: SheetReader, mut r: ByteReader, names: NameLin
     .Some(())
 }
 
+/// What the part of a drawing or picture is, by the element that names it.
+fn part_kinds(name: str) -> [str; 2] {
+    match name {
+        "drawing" => ["drawing", ""]
+        "picture" => ["image", "hdphoto"]
+        _ => ["vmlDrawing", ""]
+    }
+}
+
+/// Whether a connection leads to one of these kinds of parts. A damaged file can name its notes as a drawing, and nothing could
+/// open a workbook that does so.
+fn leads_to(links: [office_files.Relation], id: str, kinds: [str]) -> bool {
+    let .Some(link) = link_with_id(links, id) else { return false }
+    is_one_of(link.word(), kinds)
+}
+
 /// Adds everything that has a part of its own, which is copied as it is.
 fn SheetReader.write(
     mut s: SheetReader, links: [office_files.Relation], globals: Globals, mut copier: Copier, mut sheet: Sheet, mut book: Book,
@@ -508,17 +524,25 @@ fn SheetReader.write(
     sheet.add_list(std.mem.replace(mut s.ranges, Element {}), false)
     sheet.add_list(std.mem.replace(mut s.ignored, Element {}), false)
     let has_boxes = false
+    let added: Vec<str> = []
     for i in 0..s.parts.len() {
-        if !copier.connect(mut sheet, links, s.parts[i].id, mut book)? { continue }
+        // A sheet has room for one of each, and Excel refuses a second one.
+        if added.contains(s.parts[i].name) { continue }
+        if !leads_to(links, s.parts[i].id, part_kinds(s.parts[i].name)) || !copier.connect(mut sheet, links, s.parts[i].id, mut book)? { continue }
         if s.parts[i].name == "legacyDrawing" { has_boxes = true }
         sheet.add(Element.new(s.parts[i].name).with("r:id", s.parts[i].id))
+        added.push(s.parts[i].name.clone())
     }
     for is_control in [false, true] {
         let items = std.mem.take(mut if is_control { s.controls.children } else { s.objects.children })
         let kept = Element.new(if is_control { "controls" } else { "oleObjects" })
         for i in 0..items.len() {
             let .Element(item) = items[i] else { continue }
-            let is_whole = if item.attribute("r:id") is .Some(id) { copier.connect(mut sheet, links, id, mut book)? } else { true }
+            let is_whole = true
+            if item.attribute("r:id") is .Some(id) {
+                let kinds = if is_control { ["control", "ctrlProp"] } else { ["oleObject", "package"] }
+                is_whole = leads_to(links, id, kinds) && copier.connect(mut sheet, links, id, mut book)?
+            }
             if is_whole && has_boxes { kept.push(item.clone()) }
         }
         sheet.add_list(kept, false)

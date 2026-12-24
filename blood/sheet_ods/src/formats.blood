@@ -36,7 +36,7 @@ fn format_code(style: NumberStyle, all: std.BTreeMap<str, NumberStyle>) -> str {
         if part.is_too_long || condition.len() > MAX_CODE { return "General" }
         // The signs that Excel expects in these places go without saying.
         let is_usual = match count {
-            0 => condition == ">=0" || condition == ">0"
+            0 => condition == ">=0" || (condition == ">0" && style.maps.len() > 1 && style.maps[1].condition == "<0")
             1 => condition == "<0"
             2 => condition == "=0"
             _ => false

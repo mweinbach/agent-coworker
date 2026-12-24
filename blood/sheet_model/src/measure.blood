@@ -28,6 +28,39 @@ pub struct ColumnWidth { pub col: u32, pub chars: f64 }
 @derive(Copy)
 struct Widest { usual: f64 = -1.0, title: f64 = -1.0 }
 
+/// The merged cells of a sheet, for going over its rows from the top. Asking for the merge of each cell alone goes over all of
+/// them each time.
+struct MergedColumns {
+    /// From the top down.
+    merges: Vec<Area>
+    /// Those before it start in the rows that were seen.
+    next: u64 = 0
+    /// The row after the last merged one that was seen of each column.
+    ends: Vec<u32> = []
+}
+
+fn MergedColumns.new(merges: [Area]) -> MergedColumns {
+    let sorted: Vec<Area> = Vec.with_capacity(merges.len)
+    for m in merges { sorted.push(m) }
+    sorted.sort_unstable_by() { a, b => a.top.cmp(b.top) }
+    MergedColumns { merges: sorted }
+}
+
+/// Goes to a row below the last one. Columns after `right` do not matter.
+fn MergedColumns.go_to(mut m: MergedColumns, row: u32, right: u32) {
+    while m.next < m.merges.len() && m.merges[m.next].top <= row {
+        let own = m.merges[m.next]
+        m.next += 1
+        if own.bottom < row || own.left > right { continue }
+        let last = std.num.min(own.right, right).to_u64()
+        m.ends.reserve((last + 1).saturating_sub(m.ends.len()))
+        while m.ends.len() <= last { m.ends.push(0) }
+        for col in own.left.to_u64()..=last { m.ends[col] = std.num.max(m.ends[col], own.bottom.saturating_add(1)) }
+    }
+}
+
+fn MergedColumns.has(m: MergedColumns, row: u32, col: u32) -> bool { col.to_u64() < m.ends.len() && m.ends[col.to_u64()] > row }
+
 /// The widths that show all of each column's content, for the columns that have any. `measure` gives the width in points of a
 /// line of text in a font, since this package has no fonts.
 pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Font| -> f64) -> Vec<ColumnWidth> {
@@ -41,9 +74,11 @@ pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Fon
     }
     let all: Vec<Widest> = []
     let count: u64 = 0
+    let merges = MergedColumns.new(sheet.merges)
     for place in sheet.rows.range(area.top, area.bottom) {
         let row = place.number
         let data = sheet.rows.row(place)
+        merges.go_to(row, area.right)
         // A title runs over the empty cells next to it, so it does not make its column wide.
         let filled: u64 = 0
         for cell in data.cells {
@@ -63,7 +98,7 @@ pub fn fitting_widths(book: Workbook, index: u32, area: Area, measure: |str, Fon
                 continue
             }
             // Wrapped text fits any width, and merged cells have more than one column.
-            if style.align.wrap || sheet.merge_at(row, col).is_some() { continue }
+            if style.align.wrap || merges.has(row, col) { continue }
             // Measuring is slow, and this column does not get any wider.
             if all[at].usual >= 0.0 && fit_chars(all[at].usual) >= MAX_FIT { continue }
             count += 1

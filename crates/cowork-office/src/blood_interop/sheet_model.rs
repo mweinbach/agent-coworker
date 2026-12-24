@@ -397,9 +397,12 @@ const PARTS: &[&str] = &[
     "A/P", " ", "-", "(", ")", "é", "😀", "e", "b", "g",
 ];
 
-/// Whether both sides show it alike: Rust shows zeros for `0.##` of 0.001, see `blood/sheet_model`.
-fn is_compared(value: f64) -> bool {
-    value == 0.0 || value.abs() >= 0.1
+/// Whether both sides show it alike: Rust shows zeros for `0.##` of 0.001, takes a last section for
+/// texts for negative numbers or zero, and leaves out the zero of `0 ?/?`. See `blood/sheet_model`.
+fn is_compared(code: &str, value: f64) -> bool {
+    (value == 0.0 || value.abs() >= 0.1)
+        && !(value <= 0.0 && code.contains(';') && code.contains('@'))
+        && !(value.abs() < 1.0 && code.contains('/') && code.contains('0'))
 }
 
 #[test]
@@ -415,7 +418,7 @@ fn random_number_formats() {
             let format = NumberFormat::parse(&code);
             for _ in 0..6 {
                 let value = random.number();
-                if is_compared(value) {
+                if is_compared(&code, value) {
                     hash.add(&say(
                         &format.format(&Value::Number(value), random.below(8) == 0)
                     ));
@@ -624,6 +627,19 @@ fn say_input(input: &Input) -> Json {
     }
 }
 
+/// Whether it can be a duration or a date with spaces and a time, which are only text in Rust. See
+/// `blood/sheet_model`.
+fn can_be_text(raw: &str) -> bool {
+    let Some((before, _)) = raw.split_once(':') else {
+        return false;
+    };
+    let hours = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+    hours.len() > 2
+        || hours.parse::<u32>().is_ok_and(|hours| hours > 23)
+        || before.contains("Jan")
+        || before.contains("may")
+}
+
 #[test]
 fn typed_texts() {
     let mut all = Vec::new();
@@ -650,7 +666,9 @@ fn typed_texts() {
             let raw: String = (0..=random.below(8))
                 .map(|_| BITS[random.below(BITS.len())])
                 .collect();
-            hash.add(&say_input(&parse_input(&raw, false)).to_string());
+            if !can_be_text(&raw) {
+                hash.add(&say_input(&parse_input(&raw, false)).to_string());
+            }
         }
         hashes.push(hash.hex());
     }

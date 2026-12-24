@@ -24,7 +24,7 @@ fn known_value(x: office_files.Xml, e: office_files.NodeId) -> sheet_older.Known
         "boolean" => .Bool(flag(x, e, "office:boolean-value", false))
         "string" => {
             let text = x.attr(e, "office:string-value") ?? plain_of(x, e)
-            if sheet_model.ErrorKind.parse(text) is .Some(error) { .Error(error.name()) } else { .Text(text) }
+            if sheet_model.ErrorKind.parse(text) is .Some(error) { .Error(error.name()) } else { .Text(text[..fitting(text, MAX_TEXT).0].clone()) }
         }
         _ => .Empty
     }

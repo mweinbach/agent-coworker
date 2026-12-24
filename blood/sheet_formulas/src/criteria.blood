@@ -112,6 +112,8 @@ enum Test {
     Equal
     /// An equals sign with nothing after it, which only finds cells without content.
     Blank
+    /// Unequal signs with nothing after them, which find all others, also those with an empty text.
+    Filled
     NotEqual
     Less
     LessOrEqual
@@ -151,6 +153,7 @@ pub fn Criteria.new(value: sheet_model.Value) -> Criteria {
     }
     let rest = text[skipped..text.len()].clone()
     if op == .Equal && rest.is_empty() && !text.is_empty() { op = .Blank }
+    if op == .NotEqual && rest.is_empty() { op = .Filled }
     if text_to_number(rest) is .Some(n) { return Criteria { op, value: .Number(n), pattern: .None } }
     if std.text.eq_ignore_ascii_case(rest, "true") { return Criteria { op, value: .Bool(true), pattern: .None } }
     if std.text.eq_ignore_ascii_case(rest, "false") { return Criteria { op, value: .Bool(false), pattern: .None } }
@@ -181,6 +184,7 @@ pub fn Criteria.matches(c: Criteria, value: sheet_model.Value) -> bool {
     match c.op {
         .Equal => c.equals(value)
         .Blank => value.is_empty()
+        .Filled => !value.is_empty()
         .NotEqual => !c.equals(value)
         _ => same_kind(c.value, value) && c.is_in_order(compare(value, c.value))
     }
@@ -199,11 +203,12 @@ fn Criteria.is_in_order(c: Criteria, order: Ordering) -> bool {
 @inline
 fn Criteria.matches_cell(c: Criteria, rows: sheet_model.Rows, cell: sheet_model.Cell) -> bool {
     let .Some(n) = cell.number() else { return c.matches(rows.value(cell)) }
-    let .Number(wanted) = c.value else { return c.op == .NotEqual }
+    let .Number(wanted) = c.value else { return c.op == .NotEqual || c.op == .Filled }
     match c.op {
         .Equal => compare_numbers(n, wanted) is .Equal
         .NotEqual => !(compare_numbers(n, wanted) is .Equal)
         .Blank => false
+        .Filled => true
         _ => c.is_in_order(compare_numbers(n, wanted))
     }
 }

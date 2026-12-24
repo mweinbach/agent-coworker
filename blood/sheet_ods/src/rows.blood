@@ -201,7 +201,7 @@ fn Reader.read_cell(
     }
     if text is .Some(own) {
         if !is_simple_cell { r.spend(own.parts.len())? }
-        if own.is_cut { r.book.note("Some texts are cut to the 32,767 characters that a cell can hold.") }
+        if own.is_cut { r.book.note(CUT_TEXTS) }
         r.read_link(own, at, mut table)
         if table.wanted.contains(at.row) && tag.is(.Kind, "string") { table.heads.insert(at, own.plain()) }
     }
@@ -280,7 +280,12 @@ fn Reader.stored_value(r: Reader, tag: CellTag, text: Option<Text>) -> Option<sh
 
 fn Reader.read_value(mut r: Reader, tag: CellTag, text: Option<Text>, look: u32, is_result: bool) -> sheet_older.Content {
     if r.stored_value(tag, text) is .Some(value) { return value }
-    let stored: Option<str> = if tag.is(.Kind, "string") { tag.get(.Text) } else { .None }
+    let stored: Option<str> = .None
+    if tag.is(.Kind, "string") && tag.get(.Text) is .Some(whole) {
+        let end = fitting(whole, MAX_TEXT).0
+        if end < whole.len() { r.book.note(CUT_TEXTS) }
+        stored = .Some(whole[..end].clone())
+    }
     let is_there = text is .Some(own) && !own.parts.is_empty()
     if !is_there {
         let own = stored ?? ""

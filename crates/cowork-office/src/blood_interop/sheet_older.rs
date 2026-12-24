@@ -795,13 +795,13 @@ const SHEET: &[(u16, &str)] = &[
     (536, "hAtn"),
     (680, "iAtnp"),
     (649, "dA"),
-    (550, "r"),
-    (551, "r"),
-    (552, "r"),
-    (562, "r"),
+    (550, "@"),
+    (551, "!"),
+    (552, "!"),
+    (562, "#"),
     (639, "iiiltf"),
-    (639, "iiivtr"),
-    (644, "irt"),
+    (639, "iiivt%"),
+    (644, "i&t"),
     (423, ""),
     (424, ""),
     (424, ""),
@@ -1020,6 +1020,19 @@ impl Records<'_> {
                 let id = format!("rId{}", 1 + self.noise.pick(14));
                 self.write_text(&id);
             }
+            // Parts of the kind that the record is for. Rust also takes others, and then nothing can
+            // open the new workbook. See `blood/sheet_older`.
+            '@' | '!' | '#' | '%' | '&' => {
+                let is_even = self.noise.pick(14).is_multiple_of(2);
+                self.write_text(match letter {
+                    '@' if is_even => "rId2",
+                    '@' => "rId14",
+                    '!' => "rId3",
+                    '#' => "rId10",
+                    '%' => "rId6",
+                    _ => "rId7",
+                });
+            }
             'f' => {
                 let formula = self.formula();
                 self.write_formula(formula);
@@ -1117,10 +1130,16 @@ impl Records<'_> {
         self.record(kind, |own| pattern.chars().for_each(|c| own.value(c)));
     }
 
-    /// Writes most of the records, and some of them twice.
+    /// Writes most of the records, and some of them twice. A second drawing of the same kind only
+    /// comes along in Rust, and Excel does not open such a workbook. See `blood/sheet_older`.
     fn some_of(&mut self, all: &[(u16, &str)]) {
         for (kind, pattern) in all {
-            for _ in 0..[0, 1, 1, 1, 1, 2][self.noise.pick(6) as usize] {
+            let most = if matches!(kind, 550..=552 | 562) {
+                1
+            } else {
+                2
+            };
+            for _ in 0..most.min([0, 1, 1, 1, 1, 2][self.noise.pick(6) as usize]) {
                 self.pattern(*kind, pattern);
             }
         }

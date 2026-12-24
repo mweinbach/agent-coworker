@@ -140,14 +140,7 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
             .Text(out)
         }
         .Unicode => .Number(first_letter(to_text(v[0])?)?.to_f64())
-        .Textbefore | .Textafter => {
-            let text = to_text(v[0])?
-            if split_point(v, text)? is .Some(cut) {
-                return .Text(if fun == .Textbefore { text[0..cut.start].clone() } else { text[cut.end..text.len()].clone() })
-            }
-            if v.len() < 6 { fail .Error(.Na) }
-            v[5].clone()
-        }
+        .Textbefore | .Textafter => c.text_beside(fun, v, [to_text(v[1])?])?
         .Datevalue => {
             let found = sheet_model.parse_date_time(to_text(v[0])?, book.date1904) ?? fail .Error(.Value)
             number(std.f64.floor(found.value))
@@ -332,30 +325,68 @@ fn Calc.fixed(mut c: Calc, v: [sheet_model.Value], whole: str, close: str) -> sh
 @derive(Copy)
 struct Cut { start: u64, end: u64 }
 
+/// TEXTBEFORE and TEXTAFTER, where a separator is any of a list.
+fn Calc.text_beside(mut c: Calc, fun: Fun, v: [sheet_model.Value], separators: [str]) -> sheet_model.Value fails { Stop } {
+    let text = to_text(v[0])?
+    c.spend(text.len() * separators.len() / STEPS)?
+    if split_point(v, text, separators)? is .Some(cut) {
+        return .Text(if fun == .Textbefore { text[0..cut.start].clone() } else { text[cut.end..text.len()].clone() })
+    }
+    if v.len() < 6 { fail .Error(.Na) }
+    v[5].clone()
+}
+
+/// The same with an area or an array of separators, which belong together. The other arguments give a result for each position.
+fn Calc.text_beside_any(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
+    let separators = c.texts_of(book, args[1])?
+    let others: Vec<Operand> = []
+    for i in 0..args.len() { others.push(if i == 1 { .Missing } else { args[i].clone() }) }
+    c.each(book, e, others) { mut c, v => try {
+        for i in 0..v.len() {
+            if v[i] is .Error(error) { fail .Error(error) }
+        }
+        c.text_beside(fun, v, separators)?
+    } }?
+}
+
 /// Where the text of TEXTBEFORE and TEXTAFTER is cut.
-fn split_point(v: [sheet_model.Value], text: str) -> Option<Cut> fails { Stop } {
-    let separator = to_text(v[1])?
+fn split_point(v: [sheet_model.Value], text: str, separators: [str]) -> Option<Cut> fails { Stop } {
     let nth = whole_at(v, 2, 1.0)?
     if nth == 0 { fail .Error(.Value) }
-    if separator.is_empty() { return .Some(if nth > 0 { Cut { start: 0, end: 0 } } else { Cut { start: text.len(), end: text.len() } }) }
+    let is_empty = true
+    for own in separators { is_empty = is_empty && own.is_empty() }
+    if is_empty { return .Some(if nth > 0 { Cut { start: 0, end: 0 } } else { Cut { start: text.len(), end: text.len() } }) }
     let ignores_case = whole_at(v, 3, 0.0)? != 0
     let searched = if ignores_case { std.text.ascii_lower_str(text) } else { text.clone() }
-    let wanted = if ignores_case { std.text.ascii_lower_str(separator) } else { separator.clone() }
-    let found: Vec<u64> = []
-    // The end of the text can count as a separator.
+    let wanted: Vec<str> = []
+    for own in separators { if !own.is_empty() { wanted.push(if ignores_case { std.text.ascii_lower_str(own) } else { own.clone() }) } }
+    let found: Vec<Cut> = []
+    // The end of the text can count as a separator, or its start when they are counted from the end.
     let end_counts = whole_at(v, 4, 0.0)? != 0
-    if end_counts && nth < 0 { found.push(0) }
+    if end_counts && nth < 0 { found.push(Cut { start: 0, end: 0 }) }
     let at: u64 = 0
-    loop {
-        at = searched.find_from(wanted, at) catch { NotFound { .. } => break }
-        found.push(at)
-        at += wanted.len()
+    while next_separator(searched, wanted, at) is .Some(cut) {
+        found.push(cut)
+        at = cut.end
     }
-    if end_counts && nth > 0 { found.push(text.len()) }
+    if end_counts && nth > 0 { found.push(Cut { start: text.len(), end: text.len() }) }
     let size = nth.unsigned_abs()
     if size > found.len() { return .None }
-    let start = found[if nth > 0 { size - 1 } else { found.len() - size }]
-    .Some(Cut { start, end: text.floor_char_boundary(std.num.min(start + wanted.len(), text.len())) })
+    .Some(found[if nth > 0 { size - 1 } else { found.len() - size }])
+}
+
+/// Where the first of some separators is, from a place on. Of those at the same place the first in the list counts.
+fn next_separator(text: str, separators: [str], from: u64) -> Option<Cut> {
+    if separators.len() == 1 {
+        let start = text.find_from(separators[0], from) catch { NotFound { .. } => return .None }
+        return .Some(Cut { start, end: start + separators[0].len() })
+    }
+    for at in from..text.len() {
+        for own in separators {
+            if std.text.matches_at(text, at, own) { return .Some(Cut { start: at, end: at + own.len() }) }
+        }
+    }
+    .None
 }
 
 fn Calc.text_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {

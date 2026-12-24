@@ -31,6 +31,10 @@
 ///   says when there are more.
 /// - A workbook whose cells become larger than what can be opened again is refused, and not only when it is opened.
 /// - Of two tables with the same number, the one whose part has the last name counts.
+/// - A drawing, picture or program whose connection leads to a part of another kind is left out. Rust connects a drawing to the
+///   notes or to a table when a damaged file says so, and nothing can open that workbook again. Of several drawings of the same
+///   kind in one sheet, only the first stays, as Excel allows no more.
+/// - When all sheets are hidden, one is shown, with a note. Excel opens no other workbook.
 namespace sheet_older
 
 /// What went wrong, in words for the person who uses the app.

@@ -652,9 +652,13 @@ test "totals without hidden rows follow what is hidden" {
     let _ = e.does(r#"{"op":"rows","rows":"S!2","hidden":true}"#)?
     assert e.totals() == "40|40|60|80"
     let hidden = e.version()
-    // A filter leaves its hidden rows out of every subtotal.
+    // A filter leaves its hidden rows out of every subtotal, but without a rule it hides nothing.
     let _ = e.does(r#"{"op":"auto_filter","range":"S!A1:A3"}"#)?
+    assert e.totals() == "40|40|60|80"
+    let _ = e.does(r#"{"op":"auto_filter","sheet":"S","columns":[{"column":"A","values":["30"]}]}"#)?
     assert e.totals() == "40|40|40|80"
+    let _ = e.does(r#"{"op":"auto_filter","sheet":"S","columns":[{"column":"A"}]}"#)?
+    assert e.totals() == "60|60|60|120"
     let _ = e.does(r#"{"op":"auto_filter","sheet":"S","remove":true}"#)?
     assert e.totals() == "60|60|60|120"
     assert e.restore(hidden)

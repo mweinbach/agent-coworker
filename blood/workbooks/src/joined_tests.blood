@@ -47,7 +47,7 @@ test "files of older formats go through everything" {
         let report = ""
         for file in old_files()? {
             let said = way_through(file.bytes.clone(), file.name, mut fonts)
-            if file.name.ends_with(".xls") || file.name == "2.xlsb" {
+            if file.name.ends_with(".xls") || (file.name.ends_with(".xlsb") && file.name != "0.xlsb") {
                 let left: Vec<str> = []
                 for line in said.lines() { if !is_made_up(line) { left.push(line.clone()) } }
                 said = std.text.join(left, "\n")

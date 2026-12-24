@@ -31,6 +31,8 @@
 /// - A page scale of 0 counts as 100 %, and others are kept between 10 and 400 %. Titles that leave less than 36 points for the sheet
 ///   aren't repeated. Page breaks don't have to be sorted. Pages are counted without listing them all, and print areas with more than two
 ///   million strips are cut off with a note.
+/// - Without a print area, pages also have the empty columns that a long text of the last cell of its row runs over. In Rust the
+///   text is cut off after the last filled column.
 /// - Headers know the theme colors (`&K04-025`).
 /// - HTML of more than 64 MB isn't made.
 /// - Circles are four curves instead of eight, and nothing is drawn for empty groups and outlines without color.

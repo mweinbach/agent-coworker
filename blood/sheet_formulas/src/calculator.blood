@@ -308,7 +308,7 @@ fn Calc.need_of_call(mut c: Calc, book: sheet_model.Workbook, key: Key, at: u64,
     for i in 0..args.len() {
         let inner: ArrayNeed = match kind {
             .Arrays => .No
-            .Scalar | .Check => args[i].one
+            .Scalar | .Check => if i == 1 && fun is .Textbefore | .Textafter { .No } else { args[i].one }
             .Lazy => if fun is .Let | .Lambda { args[i].many } else { args[i].one }
             _ => {
                 if kind == .Mixed && is_wide(fun, i.to_u32()) {

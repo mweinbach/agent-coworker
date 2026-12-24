@@ -45,16 +45,27 @@ pub fn dialect(text: str, file_name: str) -> Dialect {
     let candidates: [u32; 4] = [',', '\t', ';', '|']
     let counts: [u64; 4] = [0, 0, 0, 0]
     let is_quoted = false
+    // Whether the field has nothing but spaces so far. Only there a quote is one.
+    let is_at_start = true
     let seen: u64 = 0
     let at = start
     while at < text.len() && seen < 1_024 {
         let char = std.text.decode_char(text, at)
         at += char.len
         seen += 1
-        if char.c == '"' { is_quoted = !is_quoted }
+        if char.c == '"' && (is_quoted || is_at_start) {
+            // Two quotes in a row stand for one.
+            if is_quoted && at < text.len() && text.byte(at) == '"' { at += 1 } else { is_quoted = !is_quoted }
+            is_at_start = false
+            continue
+        }
         if is_quoted { continue }
+        if char.c != ' ' { is_at_start = char.c == '\n' || char.c == '\r' }
         for i in 0..4 {
-            if char.c == candidates[i] { counts[i] += 1 }
+            if char.c == candidates[i] {
+                counts[i] += 1
+                is_at_start = true
+            }
         }
     }
     let best: u64 = 0
@@ -96,15 +107,15 @@ pub struct RawRow {
     pub next: u64
 }
 
-/// The row that starts at `start`, which is a place before the end of the text. A line break between quotes does not end it.
-pub fn raw_row(text: str, start: u64) -> RawRow {
-    let b: [u8] = text
+/// The row that starts at `start`, which is a place before the end of the text. A line break in a field with quotes does not end
+/// it.
+pub fn raw_row(text: str, start: u64, delimiter: u32) -> RawRow {
+    let scanner = FieldScanner.new(delimiter)
     let at = start
     loop {
-        at = std.bytes.find_byte3(b, at, b.len(), '"', '\n', '\r')
-        if at == b.len() { return RawRow { start, end: at, next: at } }
-        if b[at] != '"' { return RawRow { start, end: at, next: line_end(b, at) } }
-        at = after_quotes(b, at + 1)
+        let field = scanner.field(text, at)
+        if field.ends_row { return RawRow { start, end: field.end, next: field.next } }
+        at = field.next
     }
 }
 
@@ -123,7 +134,7 @@ fn after_quotes(b: [u8], start: u64) -> u64 {
 /// Finds the ends of fields.
 struct FieldScanner {
     delimiter: str
-    /// The bytes that a field can end with, and the quote.
+    /// The bytes that a field can end with.
     stops: [bool; 256]
 }
 
@@ -135,7 +146,6 @@ fn FieldScanner.new(delimiter: u32) -> FieldScanner {
     let text = ""
     text.push_scalar(delimiter)
     let stops: [bool; 256] = [false; 256]
-    stops['"'] = true
     stops['\n'] = true
     stops['\r'] = true
     stops[text.byte(0).to_u64()] = true
@@ -145,15 +155,19 @@ fn FieldScanner.new(delimiter: u32) -> FieldScanner {
 @inline
 fn FieldScanner.field(s: FieldScanner, b: [u8], start: u64) -> RawField {
     let at = start
+    // A quote further on is part of the text, such as in `24" screen`.
     let has_quotes = false
+    let first = start
+    while first < b.len() && b[first] == ' ' && !s.stops[' '] { first += 1 }
+    if first < b.len() && b[first] == '"' {
+        has_quotes = true
+        at = after_quotes(b, first + 1)
+    }
     loop {
         while at < b.len() && !s.stops[b[at].to_u64()] { at += 1 }
         if at == b.len() { return RawField { end: at, has_quotes, ends_row: true, next: at } }
         let byte = b[at]
-        if byte == '"' {
-            has_quotes = true
-            at = after_quotes(b, at + 1)
-        } else if byte == '\n' || byte == '\r' {
+        if byte == '\n' || byte == '\r' {
             return RawField { end: at, has_quotes, ends_row: true, next: line_end(b, at) }
         } else if s.delimiter.len() == 1 {
             return RawField { end: at, has_quotes, ends_row: false, next: at + 1 }
@@ -165,23 +179,22 @@ fn FieldScanner.field(s: FieldScanner, b: [u8], start: u64) -> RawField {
     }
 }
 
-/// Adds what a field with quotes says.
+/// Adds what a field with quotes says. What comes after the last of them stays as it is.
 fn push_unquoted(mut out: str, field: str) {
     let b: [u8] = field
-    let at: u64 = 0
-    let is_quoted = false
+    let start = std.bytes.find_byte(b, 0, b.len(), '"')
+    out.push(field[..start])
+    let at = start + 1
     while at < b.len() {
         let end = std.bytes.find_byte(b, at, b.len(), '"')
         out.push(field[at..end])
         if end == b.len() { return }
         at = end + 1
-        if is_quoted && at < b.len() && b[at] == '"' {
-            out.push("\"")
-            at += 1
-        } else {
-            is_quoted = !is_quoted
-        }
+        if at == b.len() || b[at] != '"' { break }
+        out.push("\"")
+        at += 1
     }
+    if at < b.len() { out.push(field[at..]) }
 }
 
 /// The fields of the first row in a text.

@@ -646,32 +646,53 @@ test "text files are read and written as in Rust" {
         let all = office_fixtures.json("$CASES/text_files.json")?
         let random = Random { state: 99 }
         let d = Differences {}
-        let (sources, rounds) = (0u64, 0u64)
+        let (sources, rounds, compared) = (0u64, 0u64, 0u64)
         for i in 0..all.len() - 1 {
             let wanted = all.at(i)?
-            if wanted.as_str() is .Some(hash) {
+            if wanted.len() == 20 {
                 rounds += 1
-                let said = ""
-                for _ in 0..20 {
+                for k in 0..20 {
                     let source = ""
                     for _ in 0..random.below(40) { source.push(PIECES[random.below(28)]) }
-                    said.push(show_csv(source, if random.one_in(4) { "a.TSV" } else { "a.csv" })?)
+                    let name = if random.one_in(4) { "a.TSV" } else { "a.csv" }
+                    let said = show_csv(source, name)?
+                    if has_inner_quote(source, dialect(source, name).delimiter) { continue }
+                    compared += 1
+                    d.check("file $k of round $i", said, wanted.at(k)?.as_str() ?? "?")
                 }
-                d.check("round $i", said, hash)
                 continue
             }
             sources += 1
             let source = wanted.at(0)?.as_str() ?? "?"
             let found = dialect(source, "a.csv")
             d.check("delimiter of $source", "${found.delimiter} ${found.start}", "${(wanted.at(1)?).encode()} ${(wanted.at(2)?).encode()}")
-            d.check(source, show_csv(source, "a.csv")?, wanted.at(3)?.as_str() ?? "?")
+            if !has_inner_quote(source, found.delimiter) { d.check(source, show_csv(source, "a.csv")?, wanted.at(3)?.as_str() ?? "?") }
         }
         let every: Vec<u8> = []
         for b in 0..256u32 { every.push(b.to_u8()) }
         d.check("every byte", decode(every), all.at(all.len() - 1)?.as_str() ?? "?")
         assert sources == 10 && rounds == 150
+        assert compared > 1_000
         assert d.report() == ""
     }
+}
+
+/// Whether there is a quote after other text of a field. Rust takes it for the start of a text in quotes, and Excel does not.
+fn has_inner_quote(source: str, delimiter: u32) -> bool {
+    let (is_quoted, is_at_start) = (false, true)
+    let at: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    while at < source.len() {
+        let c = std.text.decode_char(source, at)
+        at += c.len
+        if c.c == '"' {
+            if !is_quoted && !is_at_start { return true }
+            if is_quoted && at < source.len() && source.byte(at) == '"' { at += 1 } else { is_quoted = !is_quoted }
+            is_at_start = false
+        } else if !is_quoted {
+            is_at_start = c.c == delimiter || c.c == '\n' || c.c == '\r' || (is_at_start && c.c == ' ')
+        }
+    }
+    false
 }
 
 fn random_book_style(code: str, mut r: Random) -> sheet_model.Style {

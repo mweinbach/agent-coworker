@@ -116,6 +116,52 @@ fn visible_area(book: sheet_model.Workbook, sheet: sheet_model.Sheet, metrics: M
 
 fn is_seen_cell(cell: sheet_model.Cell, shows: [bool]) -> bool { cell.has_content() || (cell.style.to_u64() < shows.len && shows[cell.style.to_u64()]) }
 
+/// The last column that a text runs into over the empty cells next to it. Without these columns the end of a long note beside
+/// nothing else would be on no page.
+fn last_text_column(
+    book: sheet_model.Workbook
+    sheet: sheet_model.Sheet
+    metrics: Metrics
+    seen: sheet_model.Area
+    mut fonts: drawing_text.TextFonts
+    mut formats: sheet_model.FormatCache
+) -> u32 needs { drawing_fonts.FontFiles } {
+    let last = seen.right
+    let sweep = MergeSweep {}
+    let measured: u64 = 0
+    for block in sheet.rows.blocks() {
+        for i in 0..block.len() {
+            let row = block.row(i)
+            if row.hidden { continue }
+            let count = row.cells.len()
+            while count > 0 && !row.cells[count - 1].has_content() { count -= 1 }
+            if count == 0 { continue }
+            let cell = row.cells[count - 1]
+            let col = cell.column()
+            let style = book.style(cell.style)
+            let side = side_of(cell.kind, style.align.horizontal)
+            if !can_overflow(cell, style.align) || (side != .Left && side != .Center) { continue }
+            let (left, right) = (metrics.x(col), metrics.x(col + 1))
+            if !(right > left) { continue }
+            let size = within(style.font.size, 1.0, 409.0, 11.0)
+            let text = shown_part(text_start(book.shown(sheet, cell, mut formats).text, LONG_TEXT), false)
+            // Letters are hardly ever wider than twice their height, so most texts need no measuring.
+            let start = left + PAD + style.align.indent.to_f64() * INDENT
+            if start + text.len().to_f64() * size * 2.0 <= metrics.x(last + 1) || sweep.covers(sheet.merges, block.number(i), col) { continue }
+            if measured == MAX_MEASURED { return last }
+            measured += 1
+            let width = drawing_text.measure(mut fonts, text, text_style(style.font))
+            let end = if side == .Center { (left + right + width) / 2.0 } else { start + width }
+            let next = col + 1
+            while next < sheet_model.MAX_COLS && next - col < MAX_OVERFLOW && end > metrics.x(next) - PAD && !sweep.covers(sheet.merges, block.number(i), next) {
+                last = std.num.max(last, next)
+                next += 1
+            }
+        }
+    }
+    last
+}
+
 /// How rows or columns are cut into pages.
 struct Cutter {
     across: bool
@@ -214,7 +260,13 @@ fn cutters_of(setup: sheet_model.PageSetup, plan: SheetPlan, area: sheet_model.A
     AreaCutters { rows: Cutter { across: false, room: height, title: plan.title_rows }, cols: Cutter { across: true, room: width, title: plan.title_cols } }
 }
 
-fn plan_sheet(book: sheet_model.Workbook, index: u32, metrics: Metrics) -> SheetPlan {
+fn plan_sheet(
+    book: sheet_model.Workbook
+    index: u32
+    metrics: Metrics
+    mut fonts: drawing_text.TextFonts
+    mut formats: sheet_model.FormatCache
+) -> SheetPlan needs { drawing_fonts.FontFiles } {
     let sheet = book.sheets[index.to_u64()]
     let setup = sheet.page
     let visible = visible_area(book, sheet, metrics)
@@ -224,7 +276,12 @@ fn plan_sheet(book: sheet_model.Workbook, index: u32, metrics: Metrics) -> Sheet
         if !areas[i].is_all_cols() && !areas[i].is_all_rows() { continue }
         if visible is .Some(seen) { if seen.intersect(areas[i]) is .Some(part) { areas[i] = part } }
     }
-    if areas.is_empty() { if visible is .Some(seen) { areas.push(seen) } }
+    if areas.is_empty() {
+        if visible is .Some(seen) {
+            seen.right = last_text_column(book, sheet, metrics, seen, mut fonts, mut formats)
+            areas.push(seen)
+        }
+    }
     let plan = SheetPlan { sheet: index }
     for t in named_areas(book, index, "_xlnm.Print_Titles") {
         if t.is_all_cols() && plan.title_rows.is_none() { plan.title_rows = .Some(Span { first: t.top, last: t.bottom }) }
@@ -290,7 +347,7 @@ pub fn Printing.new(book: sheet_model.Workbook, mut fonts: drawing_text.TextFont
         if sheet.visibility != .Visible { continue }
         let metrics = Metrics.new()
         metrics.update(book, sheet, mut fonts, mut out.painter.looks.formats)
-        let plan = plan_sheet(book, index.to_u32(), metrics)
+        let plan = plan_sheet(book, index.to_u32(), metrics, mut fonts, mut out.painter.looks.formats)
         if plan.is_cut_off { out.painter.notes.insert("Only a part of ${sheet.name} is drawn, as its print area is too large.") }
         out.total += plan.pages
         out.plans.push(plan)

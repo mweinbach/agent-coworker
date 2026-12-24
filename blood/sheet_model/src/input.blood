@@ -211,6 +211,8 @@ fn parse_date(text: str, date1904: bool) -> Option<TypedNumber> {
 }
 
 /// Hours and minutes, with optional seconds and AM or PM, as part of a day.
+///
+/// More than 23 hours are a duration.
 fn parse_time(text: str) -> Option<TypedNumber> {
     let low = std.text.ascii_lower_str(text)
     let has_half = low.ends_with("am") || low.ends_with("pm")
@@ -219,7 +221,7 @@ fn parse_time(text: str) -> Option<TypedNumber> {
     if !has_half && digits.len() != low.len() { return .None }
     let first = digits.find(":") catch { NotFound { .. } => return .None }
     let second = digits.find_from(":", first + 1) catch { NotFound { .. } => digits.len() }
-    let hours = small(digits[0..first], 2) ?? return .None
+    let hours = small(digits[0..first], 4) ?? return .None
     let minutes = small(digits[first + 1..second], 2) ?? return .None
     let seconds = 0.0
     if second < digits.len() {
@@ -233,10 +235,10 @@ fn parse_time(text: str) -> Option<TypedNumber> {
     if has_half {
         if hours == 0 || hours > 12 { return .None }
         hours = hours % 12 + (if low.ends_with("pm") { 12 } else { 0 })
-    } else if hours > 23 {
-        return .None
     }
-    let format = if second == digits.len() {
+    let format = if hours > 23 {
+        "[h]:mm:ss"
+    } else if second == digits.len() {
         if has_half { "h:mm AM/PM" } else { "h:mm" }
     } else if has_half {
         "h:mm:ss AM/PM"
@@ -263,10 +265,12 @@ pub fn parse_date_time(raw: str, date1904: bool) -> Option<TypedNumber> {
     for i in 0..colon {
         let b = text.byte(i)
         if b != ' ' && b != 'T' || i >= last_colon { continue }
-        let date = parse_date(trim_end(text[0..i]), date1904) ?? return .None
+        // The first spaces can be within the date.
+        let date = parse_date(trim_end(text[0..i]), date1904) ?? continue
         let end = text.len()
         while end > i + 1 && text.byte(end - 1) == 'Z' { end -= 1 }
         let time = parse_time(trim(text[i + 1..end])) ?? return .None
+        if time.value >= 1.0 { return .None }
         let is_iso = is_digit(text.byte(0)) && text.byte(4) == '-'
         return .Some(TypedNumber {
             value: date.value + time.value

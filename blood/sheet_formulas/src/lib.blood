@@ -43,5 +43,11 @@
 /// - An array formula that is told to fill more than a million cells keeps its value.
 /// - [[Calculator.cells_used]] lists the cells of the formula first and then those that its names stand for.
 /// - Large and small letters follow Unicode's mapping of one character to one, as Excel does. Rust does so in `UPPER` only.
+/// - `TEXTBEFORE` and `TEXTAFTER` take a list of separators as any of them, and count the start of the text as one when they
+///   count from the end. Rust gives a result for each separator, and cuts off letters at the start.
+/// - `YEARFRAC` counts the last days of two Februaries as a whole number of years, as Excel does.
+/// - `NETWORKDAYS.INTL` with no day to work on gives 0, as Excel says. Rust gives an error.
+/// - `"<>"` as a condition also finds cells with an empty text, as in Excel.
+/// - `SUBTOTAL` leaves out hidden rows as filtered only when the filter of the sheet or table has a rule.
 /// - `ACOT` keeps its digits for large numbers. The last of 15 digits of `BINOM.DIST` and `PDURATION` can differ.
 namespace sheet_formulas

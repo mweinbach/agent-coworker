@@ -290,6 +290,8 @@ pub fn NumberFormat.format_text(f: NumberFormat, text: str) -> Formatted {
 pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -> Formatted {
     if !value.is_finite() { return Formatted { text: "#NUM!" } }
     let count = std.num.min(f.sections.len(), 3)
+    // The last section is for texts when it has a place for one. Numbers go by the sections before it.
+    if !f.conditional && count > 1 && f.sections.len() == count && f.sections[count - 1].has_text { count -= 1 }
     let own: u64 = 0
     let signed = true
     if f.conditional {
@@ -891,11 +893,15 @@ fn format_fraction(tokens: [FormatToken], plan: DigitPlan, value: f64, mut out: 
         numerator = 0
     }
     let hide = has_whole && numerator == 0
+    let shows_whole = whole > 0.0 || numerator == 0
+    for i in plan.first..numerator_start {
+        if tokens[i] is .Digit(.Zero) { shows_whole = true }
+    }
     for i in 0..tokens.len() {
         match tokens[i] {
             .Digit(_) => {
                 if i < numerator_start {
-                    if i == plan.first && (whole > 0.0 || numerator == 0) { push_general(mut out.text, whole) }
+                    if i == plan.first && shows_whole { push_general(mut out.text, whole) }
                 } else if i == numerator_start {
                     let width = numerator_end - numerator_start
                     if hide {

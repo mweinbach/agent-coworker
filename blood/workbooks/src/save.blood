@@ -65,8 +65,42 @@ pub fn draft(
     if to != "xlsx" { fail error("A .$from file cannot be changed in its own format. Save the result as a new file that ends in .xlsx.") }
     let own = open_with_fonts(bytes, source, clock, progress, mut fonts)?
     for sheet in own.book.sheets { if sheet.truncated { fail error("The file is too large to convert.") } }
+    let is_cut = false
+    for sheet in mut own.book.sheets { is_cut = cut_texts(mut sheet.rows) || is_cut }
+    if is_cut { own.book.notes.push("Some texts are cut to the 32,767 characters that a cell can hold.") }
     let made = sheet_files.to_xlsx(own.book) catch { sheet_files.Error { message } => fail plain(message) }
     Draft { bytes: made, notes: own.book.notes }
+}
+
+/// The end of the part of a text that has room in a cell, which counts UTF-16.
+fn end_in_cell(text: str) -> u64 {
+    // No character takes more units than bytes.
+    if text.len() <= sheet_model.MAX_CELL_CHARS { return text.len() }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        used += if c.len == 4 { 2 } else { 1 }
+        if used > sheet_model.MAX_CELL_CHARS { break }
+        at += c.len
+    }
+    at
+}
+
+/// Cuts texts that are longer than a cell of a workbook can hold, as Excel does when it opens a text file. Returns whether there
+/// were any.
+fn cut_texts(mut rows: sheet_model.Rows) -> bool {
+    let found: Vec<(u32, u32, str)> = []
+    for place in rows.iter() {
+        for cell in rows.row(place).cells {
+            if cell.kind != .Text { continue }
+            let text = rows.text(cell)
+            let end = end_in_cell(text)
+            if end < text.len() { found.push((place.number, cell.column(), text[..end].clone())) }
+        }
+    }
+    for (row, col, text) in found { rows.set_value(row, col, .Text(text.clone())) }
+    !found.is_empty()
 }
 
 /// A workbook with the type that belongs to its name.

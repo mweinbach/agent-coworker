@@ -534,11 +534,13 @@ fn Calc.add_visible(
     }
 }
 
+/// Whether a filter can have hidden a row. Without a rule it hides nothing, so the user did.
 fn is_filtered(sheet: sheet_model.Sheet, row: u32) -> bool {
     if sheet.auto_filter is .Some(area) {
-        if row >= area.top && row <= area.bottom { return true }
+        if !sheet.filter_rules.is_empty() && row >= area.top && row <= area.bottom { return true }
     }
     for i in 0..sheet.tables.len() {
+        if sheet.tables[i].filter_rules.is_empty() { continue }
         if row >= sheet.tables[i].area.top && row <= sheet.tables[i].area.bottom { return true }
     }
     false

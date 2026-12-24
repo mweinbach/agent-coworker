@@ -76,7 +76,7 @@ test "new files are called like the old ones" {
     assert has_old_name("a.XLSB") && !has_old_name("a.xlsx") && is_workbook("a.XLTM") && !is_workbook("a.xlsb")
 }
 
-/// A workbook with one sheet and macros that nobody can run.
+/// A workbook with a hidden sheet, another one, and macros that nobody can run.
 fn small_book() -> Converted fails { Error } {
     let book = Book.new()
     book.set_macros(.Found([1, 2, 3]), MacroUse { is_signed: false, is_kept: true })
@@ -84,6 +84,7 @@ fn small_book() -> Converted fails { Error } {
     sheet.cells.row(0, RowLook {})
     sheet.cells.cell(0, 0, .Text("x"), .None)
     book.add_sheet("A & B", .Hidden, sheet)
+    book.add_sheet("C", .Shown, Sheet.new(.Cells))
     book.finish()?
 }
 
@@ -105,6 +106,23 @@ test "a workbook takes the type of its name" {
     assert refused.is_err()
     let text = try { fit_file_kind("text", "a.xlsx")? }
     assert text.is_err()
+}
+
+/// The states of sheets in a new workbook, where `""` is a sheet that is shown.
+fn states_after(states: [Visibility]) -> str fails { Error, office_files.Error } {
+    let book = Book.new()
+    for i in 0..states.len { book.add_sheet("S$i", states[i], Sheet.new(.Cells)) }
+    let package = office_files.Package.open(book.finish()?.bytes.clone(), .Sheet)?
+    let x = package.read_xml("xl/workbook.xml")?
+    let out: Vec<str> = []
+    for e in x.all(x.child(x.root(), "sheets") ?? x.root(), "sheet") { out.push(x.attr(e, "state") ?? "shown") }
+    std.text.join(out, " ")
+}
+
+test "at least one sheet is shown" {
+    assert states_after([.Hidden, .Shown])? == "hidden shown"
+    assert states_after([.VeryHidden, .Hidden, .Hidden])? == "veryHidden shown hidden"
+    assert states_after([.VeryHidden, .VeryHidden])? == "shown veryHidden"
 }
 
 test "a workbook without sheets is refused" {

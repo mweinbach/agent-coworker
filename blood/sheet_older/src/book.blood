@@ -324,9 +324,23 @@ pub fn Book.add_sheet(mut book: Book, name: str, visibility: Visibility, move sh
     book.sheets.push(entry.with("r:id", book.links.add(link, part)))
 }
 
+/// Shows a sheet when all are hidden, which can happen when the one that was shown has no place in the new workbook. Excel opens
+/// no workbook without a sheet to show.
+fn Book.show_one(mut book: Book) {
+    let place: u64 = 0
+    for i in 0..book.sheets.len() {
+        let state = book.sheets[book.sheets.len() - 1 - i].attribute("state") ?? return
+        // Better one that people can show themselves than one that only programs know of.
+        if state == "hidden" { place = book.sheets.len() - 1 - i }
+    }
+    book.sheets[place].remove("state")
+    book.note("All sheets were hidden, so \"${book.sheets[place].attribute("name") ?? ""}\" is shown.")
+}
+
 /// Writes the workbook.
 pub fn Book.finish(move book: Book) -> Converted fails { Error } {
     if book.sheets.is_empty() { fail error("The workbook has no sheets.") }
+    book.show_one()
     let looks = std.mem.replace(mut book.looks, Looks.new())
     book.add_part("xl/styles.xml", "$TYPES.styles+xml", part_xml(looks.finish()))
     let _ = book.links.add("styles", "xl/styles.xml")

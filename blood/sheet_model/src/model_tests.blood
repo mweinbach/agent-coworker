@@ -41,6 +41,43 @@ test "sections, colors and fillers of formats" {
     assert NumberFormat.parse(";;;").format_text("x").text == ""
 }
 
+test "a last section for texts is not for numbers" {
+    assert show_number("0.00;@", -5.0) == "-5.00"
+    assert show_number("0.0;-0.0;@", 0.0) == "0.0"
+    assert show_number("0.0;(0.0);@", -2.0) == "(2.0)"
+    assert show_number("0;@", 0.0) == "0"
+    assert show_number("m/d/yyyy;@", 45292.0) == "1/1/2024"
+    assert show_number("0;-0;\"none\";@", 0.0) == "none"
+    assert NumberFormat.parse("0;\"<\"@\">\"").format_text("a").text == "<a>"
+}
+
+test "a fraction shows the zero that its format asks for" {
+    assert show_number("0 ?/?", 0.5) == "0 1/2"
+    assert show_number("# ?/?", 0.5) == " 1/2"
+    assert show_number("0 ?/?", 2.25) == "2 1/4"
+}
+
+test "durations and dates with a time are typed" {
+    let general = NumberFormat.parse("General")
+    let cases: [(str, f64, str); 6] = [
+        ("25:30", 1.0625, "[h]:mm:ss")
+        ("100:00:30", 360_030.0 / 86_400.0, "[h]:mm:ss")
+        ("23:30", 23.5 / 24.0, "h:mm")
+        ("Dec 23, 2026 12:00", 46379.5, "m/d/yyyy h:mm")
+        ("23 Dec 2026 6:00 PM", 46379.75, "m/d/yyyy h:mm")
+        ("12/23/2026 6:00", 46379.25, "m/d/yyyy h:mm")
+    ]
+    for case in cases {
+        let .Value { value, format } = parse_typed(case.0, general, false) else { fail WrongText { text: case.0.clone() } }
+        assert value == .Number(case.1)
+        assert (format ?? "") == case.2
+    }
+    for text in ["25:30 PM", "12/23/2026 25:00", "10000:00", "Dec 23, 2026 x:00"] { assert parse_typed(text, general, false) is .Text(_) }
+}
+
+@derive(Show)
+struct WrongText { text: str }
+
 test "built-in formats keep their numbers" {
     for id in [0u32, 1, 4, 9, 14, 22, 44, 49] { assert builtin_id(builtin_format(id) ?? "") == .Some(id) }
     assert builtin_id("0.000").is_none()
@@ -170,4 +207,23 @@ test "columns get wide enough for their texts" {
     let s = ""
     for w in widths { s.push("${w.col}=${w.chars} ") }
     assert s == "0=3.71 1=9.71 2=6.71 "
+}
+
+test "merged cells do not make columns wide, and many of them are no trouble" {
+    let book = Workbook.new(.Xlsx)
+    let s = Sheet.named("S")
+    // One look at each merge for each cell would take minutes.
+    for row in 0..40_000u32 {
+        for col in 0..4u32 { s.rows.set_value(row, col, .Number(5.0)) }
+        s.merges.push(Area.new(40_000 - row, 2, 40_000 - row, 3))
+    }
+    s.merges.push(Area.new(1, 1, 3, 1))
+    s.rows.set_value(0, 2, .Text("abc"))
+    s.rows.set_value(3, 1, .Text("a long text"))
+    s.rows.set_value(39_999, 2, .Text("a long text"))
+    book.sheets.push(s)
+    let shown = ""
+    let widths = fitting_widths(book, 0, Area.whole_sheet()) { text, _ => text.len().to_f64() * 5.25 }
+    for w in widths { shown.push("${w.col}=${w.chars} ") }
+    assert shown == "0=3.0 1=3.0 2=4.71 3=3.0 "
 }

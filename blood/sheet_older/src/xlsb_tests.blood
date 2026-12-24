@@ -192,6 +192,38 @@ test "drawings, tables, notes and other workbooks come along" {
     }
 }
 
+test "a record that names a part of another kind is left out" {
+    provide { std.sys.Host } {
+        let package = sample()?
+        let links = package.relations("xl/worksheets/sheet1.bin")?
+        for kind in ["comments", "table"] {
+            let id = ""
+            for i in 0..links.len() { if links[i].is(kind) { id = links[i].id.clone() } }
+            assert id != ""
+            for record in [550u16, 551, 552, 562] {
+                let sheet = std.bytes.Bytes.new()
+                put(mut sheet, record, Data.new().text(id))
+                let made = with_sheet(sheet)?
+                let text = first_sheet(made)?
+                assert !text.contains("<drawing") && !text.contains("<picture") && !text.contains("legacyDrawingHF") && !text.contains("<legacyDrawing r:id=\"$id\"")
+            }
+        }
+    }
+}
+
+test "a sheet has one drawing, whatever its records say" {
+    provide { std.sys.Host } {
+        let links = sample()?.relations("xl/worksheets/sheet1.bin")?
+        let id = ""
+        for i in 0..links.len() { if links[i].is("drawing") { id = links[i].id.clone() } }
+        assert id != ""
+        let sheet = std.bytes.Bytes.new()
+        for _ in 0..2u64 { put(mut sheet, 550, Data.new().text(id)) }
+        let made = with_sheet(sheet)?
+        assert first_sheet(made)?.split("<drawing ").len() == 2
+    }
+}
+
 test "macros are kept only where they can be" {
     provide { std.sys.Host } {
         let with = convert_package(sample()?, true, office_files.Progress.new())?

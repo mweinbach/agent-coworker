@@ -1,0 +1,27 @@
+/// Files that are saved in another format.
+namespace workbooks
+
+test "a text that is too long for a cell is cut in a new workbook" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let long = std.bytes.Bytes.new()
+        long.push_str("short,")
+        for _ in 0..20000 { long.push_str("ab") }
+        // Two units of UTF-16 have no room where only one is left.
+        long.push_str("\nx,")
+        for _ in 0..32766 { long.push_str("c") }
+        long.push_str("😀\n")
+        let text = long.to_str()?
+        let saved = save_as(std.bytes.of_str(text), "a.csv", "a.xlsx", .None, NOON, office_files.Progress.new(), mut fonts)?
+        let book = open(saved.bytes.clone(), "a.xlsx", NOON, office_files.Progress.new())?.book
+        let rows = book.sheets[0].rows
+        assert rows.value_at(0, 0) == .Text("short")
+        let sizes: Vec<u64> = []
+        for row in 0u32..2 { sizes.push(rows.text(rows.cell(row, 1) ?? sheet_model.Cell.at(1)).len()) }
+        assert sizes == [32_767, 32_766]
+        assert saved.notes == ["Some texts are cut to the 32,767 characters that a cell can hold."]
+        // Another text file has room for all.
+        let other = save_as(std.bytes.of_str(text), "a.csv", "a.tsv", .None, NOON, office_files.Progress.new(), mut fonts)?
+        assert other.bytes.len() > 72_000 && other.notes.is_empty()
+    }
+}

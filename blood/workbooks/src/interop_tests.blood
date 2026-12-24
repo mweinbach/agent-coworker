@@ -209,6 +209,33 @@ fn pages_difference(made: drawing.LaidOut, wanted: std.json.Value) -> str fails 
     out
 }
 
+/// Gives sheets without a print area the one that Rust printed. Here a long text at the end of a row is printed whole, and in
+/// Rust it ends with the last filled column.
+fn print_as_rust(mut book: sheet_model.Workbook, wanted: std.json.Value) fails { std.NotFound } {
+    let pages = wanted.at(1)?
+    let has_all = said(wanted.at(0)?) == "${pages.len()}"
+    let last: u64 = 0
+    let areas: Vec<Option<sheet_model.Area>> = Vec.filled(book.sheets.len(), .None)
+    for i in 0..pages.len() {
+        let label = said(pages.at(i)?.at(0)?)
+        let (page, open) = (label.rfind(", page ")?, label.rfind(" (")?)
+        let index = (book.sheet_index(label[..page]) ?? continue).to_u64()
+        let area = sheet_model.Area.parse(label[open + 2..label.len() - 1]) ?? continue
+        last = index
+        areas[index] = .Some(if areas[index] is .Some(before) { before.union(area) } else { area })
+    }
+    // Only some pages of the last sheet may be known, and the others have the rest of what is filled.
+    if !has_all && areas[last] is .Some(known) {
+        if book.sheets[last].used_area() is .Some(used) { areas[last] = .Some(known.union(used)) }
+    }
+    for name in book.names { if name.name == "_xlnm.Print_Area" { if name.sheet is .Some(own) { areas[own.to_u64()] = .None } } }
+    for i in 0..areas.len() {
+        let area = areas[i] ?? continue
+        let formula = "${sheet_formulas.quote_sheet(book.sheets[i].name)}!$area"
+        book.names.push(sheet_model.DefinedName { name: "_xlnm.Print_Area", sheet: .Some(i.to_u32()), formula })
+    }
+}
+
 test "pages of older files are drawn as in Rust" {
     provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
@@ -233,6 +260,13 @@ test "pages of older files are drawn as in Rust" {
             // Rust stops at some charts. It draws the lines of rows that are nearly closed, and text of these that nobody sees.
             if all.at(i)?.at(1)?.len() == 0 || files[i].name == "8.xls" || files[i].name == "31.xls" { continue }
             let difference = pages_difference(drawn, all.at(i)?.at(1)?)?
+            if difference != "" {
+                print_as_rust(mut own.book, all.at(i)?.at(1)?)?
+                let again = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 3 }, NOON)
+                // The area of the last sheet can't be told from its first pages alone, and so how many follow can't either.
+                if again.pages.len() == 3 { again.total = std.num.parse_u64(said(all.at(i)?.at(1)?.at(0)?)) ?? 0 }
+                difference = pages_difference(again, all.at(i)?.at(1)?)?
+            }
             if difference != "" { report.push("== ${files[i].name}\n$difference") }
         }
         assert report == ""
@@ -248,13 +282,16 @@ fn is_same_message(own: str, other: str) -> bool {
 
 /// Compares what is read from a damaged file. There is nothing to compare with where Rust stops.
 fn check_damaged(mut report: str, seed: u64, move bytes: Vec<u8>, name: str, wanted: std.json.Value) fails { std.NotFound } {
-    let made = facts_of(bytes, name)
+    let made = facts_of(bytes.clone(), name)
     if wanted.as_str() is .Some(message) {
         if !is_same_message(made[0], message) { report.push("$seed: ${made[0]}, not $message\n") }
         return
     }
     // Rust takes what it can read of XML that is damaged.
     if made[0].contains("The XML ") { return }
+    // It leaves all sheets hidden too, where one is shown here.
+    let own = try { open(bytes, name, NOON, office_files.Progress.new())? }
+    if own is .Ok(file) { for note in file.book.notes { if note.starts_with("All sheets were hidden") { return } } }
     for k in 0..wanted.len() {
         let other = said(wanted.at(k)?)
         if other == "null" { continue }

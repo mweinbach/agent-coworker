@@ -1017,6 +1017,10 @@ fn book_font_is_here() -> bool {
     book.face(OWN_FONT, false, false).family == OWN_FONT
 }
 
+fn has_other_font(book: &Workbook) -> bool {
+    (book.styles.iter()).any(|style| *style.font.name != *OWN_FONT)
+}
+
 /// Files of older formats: what is in them, and one sheet of each as text.
 #[test]
 fn old_workbooks_are_read() {
@@ -1046,6 +1050,11 @@ fn old_workbooks_are_drawn() {
             return Json::Null;
         };
         let new = with_own_font(&new.bytes);
+        // A font without a name is that of the theme, and then the place of the text depends on the
+        // fonts of the computer.
+        if crate::sheets::read(&new, "a.xlsx").is_ok_and(|b| has_other_font(&b)) {
+            return json!([old.name, null]);
+        }
         let some = PageSelection { first: 0, count: 3 };
         // Rust stops at a scatter chart without values.
         match std::panic::catch_unwind(|| crate::sheets::layout(&new, "a.xlsx", some)) {

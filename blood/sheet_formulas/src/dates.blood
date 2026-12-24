@@ -96,6 +96,8 @@ fn Calc.dates_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun
         }
         _ => {
             let calendar = c.calendar(book, e, args, .Some(2))?
+            // No day would ever be one to work on.
+            if calendar.free == [true, true, true, true, true, true, true] { fail .Error(.Value) }
             c.work_day(book, e, args, calendar)?
         }
     }
@@ -146,6 +148,26 @@ fn days_360(from_1904: bool, start: f64, end: f64, rules: Rules) -> f64 fails { 
     (months_between(a, b) * 30 + last - first).to_f64()
 }
 
+/// The days between two dates as YEARFRAC counts them, which knows the end of February on both sides. DAYS360 does not.
+fn american_days(from_1904: bool, start: f64, end: f64) -> f64 fails { Stop } {
+    let a = date_at(from_1904, start)?
+    let b = date_at(from_1904, end)?
+    let first = std.num.min(a.day.to_i64(), 30)
+    let last = b.day.to_i64()
+    if ends_february(from_1904, a, start)? {
+        first = 30
+        if ends_february(from_1904, b, end)? { last = 30 }
+    } else if first == 30 {
+        last = std.num.min(last, 30)
+    }
+    (months_between(a, b) * 30 + last - first).to_f64()
+}
+
+/// Asks for the next day, as February of 1900 has 29 days in Excel.
+fn ends_february(from_1904: bool, d: sheet_model.DateParts, serial: f64) -> bool fails { Stop } {
+    d.month == 2 && date_at(from_1904, serial + 1.0)?.month == 3
+}
+
 fn months_between(a: sheet_model.DateParts, b: sheet_model.DateParts) -> i64 { (b.year - a.year) * 12 + b.month.to_i64() - a.month.to_i64() }
 
 fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
@@ -159,7 +181,7 @@ fn year_fraction(from_1904: bool, v: [sheet_model.Value]) -> f64 fails { Stop } 
         end = later
     }
     match whole_at(v, 2, 0.0)? {
-        0 => days_360(from_1904, start, end, .American)? / 360.0
+        0 => american_days(from_1904, start, end)? / 360.0
         1 => {
             let a = date_at(from_1904, start)?
             let b = date_at(from_1904, end)?
@@ -232,7 +254,7 @@ fn Calc.calendar(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operand
     if is_missing(args, place) { return calendar }
     let value = c.single(book, e, args[place])?
     if value is .Text(text) {
-        if text.len() != 7 || text == "1111111" { fail .Error(.Value) }
+        if text.len() != 7 { fail .Error(.Value) }
         for i in 0u64..7 {
             if text.byte(i) != '0' && text.byte(i) != '1' { fail .Error(.Value) }
             calendar.free[i] = text.byte(i) == '1'

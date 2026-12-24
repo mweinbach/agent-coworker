@@ -38,10 +38,24 @@ pub fn CacheItem.value(item: CacheItem) -> Value {
 }
 
 /// The number formats that labels of one field take.
-pub struct LabelFormats { pub plain: NumberFormat, pub date: NumberFormat }
+pub struct LabelFormats {
+    pub plain: NumberFormat
+    pub date: NumberFormat
+    /// For times without a day, and for days with a time.
+    pub time: NumberFormat
+    pub moment: NumberFormat
+}
 
 pub fn LabelFormats.new(code: str) -> LabelFormats {
-    LabelFormats { plain: NumberFormat.parse(code), date: NumberFormat.parse(if code == "General" { "m/d/yyyy" } else { code }) }
+    LabelFormats {
+        plain: NumberFormat.parse(code), date: NumberFormat.parse(date_label_format(code, 1.0)), time: NumberFormat.parse(date_label_format(code, 0.5))
+        moment: NumberFormat.parse(date_label_format(code, 1.5))
+    }
+}
+
+/// The number format of a date in a label. A field without its own takes one that shows all of the date.
+pub fn date_label_format(code: str, v: f64) -> str {
+    if code != "General" { code.clone() } else if v >= 0.0 && v < 1.0 { "h:mm:ss AM/PM" } else if v == v.floor() { "m/d/yyyy" } else { "m/d/yyyy h:mm" }
 }
 
 /// The item as a label shows it.
@@ -50,7 +64,10 @@ pub fn CacheItem.text(item: CacheItem, formats: LabelFormats, date1904: bool) ->
         .Blank => "(blank)"
         .Text(text) => text.clone()
         .Number(v) => formats.plain.format_number(v, date1904).text
-        .Date(v) => formats.date.format_number(v, date1904).text
+        .Date(v) => {
+            if v >= 0.0 && v < 1.0 { return formats.time.format_number(v, date1904).text }
+            (if v == v.floor() { formats.date } else { formats.moment }).format_number(v, date1904).text
+        }
         .Bool(v) => bool_text(v)
         .Error(e) => e.name()
     }

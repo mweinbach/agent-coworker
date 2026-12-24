@@ -221,9 +221,9 @@ test "many tables, joined cells, rules and names end soon" {
     let end = outcome(table_of("A", "${row_of(ONE)}<calcext:conditional-formats>${times(rule, 1000)}</calcext:conditional-formats>"), [])?
     assert end != "" && end != "too short"
     let names = std.bytes.Bytes.new()
-    for i in 0..50000u32 { names.push_str("<table:named-range table:name=\"n$i\" table:cell-range-address=\"A.A1\"/>") }
+    for i in 0..50000u32 { names.push_str("<table:named-range table:name=\"1n$i\" table:cell-range-address=\"A.A1\"/>") }
     let made = made_of("${table_of("A", row_of(ONE))}<table:named-expressions>${names.to_str() ?? ""}</table:named-expressions>")?
-    // Excel takes them for cells.
+    // No name starts with a digit.
     assert made.notes.len() == 101 && made.notes[100] == "More names are left out for the same reasons."
 }
 

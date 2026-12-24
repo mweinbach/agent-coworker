@@ -328,3 +328,26 @@ test "a change gives what calculating everything gives" {
         assert differences(book, fresh) == ""
     }
 }
+
+/// `SUMIF` adds up as many cells as it has conditions for, also when fewer are written down.
+test "cells that a formula uses beyond those it names count too" {
+    let formulas = [
+        "SUMIF(A1:A3,1,B1)", "AVERAGEIF(A1:A3,1,B1:B2)*3", "D1*1", "SUMIF(Keys,1,First)", "SUMIF(T[Key],1,B1)", "SUMIF(A1:A3,1,Data!$$B$$1)"
+        "IF(TRUE,SUMIF($$A$$1:$$A$$3,LEN(\"a\"),B1))"
+    ]
+    let book = sheet_with(["A1: 1", "A2: 1", "A3: 1", "B1: 10", "B2: 20", "B3: 30"])
+    book.sheets[0].name = "Data"
+    book.names.push(sheet_model.DefinedName { name: "Keys", formula: "Data!$$A$$1:$$A$$3" })
+    book.names.push(sheet_model.DefinedName { name: "First", formula: "Data!$$B$$1" })
+    book.sheets[0].tables.push(sheet_model.Table { name: "T", area: sheet_model.Area.new(0, 0, 2, 0), columns: ["Key"], header_rows: 0 })
+    for i in 0..formulas.len() { book.sheets[0].rows.set_formula(0, i.to_u32() + 3, formulas[i]) }
+    let known = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut known)
+    assert shown_row(book, 0, 10) == "1,10,empty,60,60,60,60,60,60,60"
+    book.sheets[0].rows.set_value(2, 1, .Number(90.0))
+    let _ = recalculate(mut book, [cell_place(0, "B3")], SOME_TIME, mut known)
+    assert shown_row(book, 0, 10) == "1,10,empty,120,120,120,120,120,120,120"
+    // Nothing else is calculated again.
+    let again = recalculate(mut book, [cell_place(0, "B4")], SOME_TIME, mut known)
+    assert again.calculated == 0
+}

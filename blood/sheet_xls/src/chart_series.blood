@@ -302,6 +302,7 @@ fn Chart.group_settings(c: Chart, group: SeriesGroup, is_split: bool, mut ink: C
         .Pie => {
             if is_split {
                 let _ = c.pie_of_pie(kind, mut ink)
+                c.group_line(group, 2, "serLines", mut ink)
             } else if !group.is_solid {
                 ink.value("firstSliceAng", "${std.num.min(c.flags(kind, 0), 360)}")
             }

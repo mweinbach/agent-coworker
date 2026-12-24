@@ -253,7 +253,7 @@ fn Calc.dated_flows(mut c: Calc, book: sheet_model.Workbook, amounts: Operand, d
     let first = 0.0
     let is_early = false
     c.visit_values<Stop>(book, days) { value, _typed =>
-        let day = to_number(value)?
+        let day = to_serial(value, book.date1904)?
         if count == 0 { first = day }
         if day < first { is_early = true }
         if count < flows.len() { flows[count].day = std.f64.floor(day) }

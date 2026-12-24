@@ -2,6 +2,9 @@
 namespace sheet_xls
 
 const PICTURE_SHAPE: u16 = 75
+/// The link that a click on a shape follows, and the words about it.
+const CLICK: u16 = 0x382
+const CLICK_TIP: u16 = 0x38D
 /// The largest XML that can be read again. No drawing of a real workbook comes near.
 const MAX_DRAWING: u64 = 256 << 20
 
@@ -187,8 +190,9 @@ fn Canvas.item(c: Canvas, item: slide_older.Item, frame: Frame, scale: f64, mut 
     }
     if c.shapes[item.shape].is_deleted() { return }
     let .Some(space) = c.shapes[item.shape].space else { return }
+    let name = c.name(c.shapes[item.shape], "Group", mut sketch)
     let start = sketch.out.len()
-    sketch.out.push_str("<xdr:grpSp><xdr:nvGrpSpPr>${c.name(c.shapes[item.shape], "Group")}<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${placed(c.shapes[item.shape], frame)}")
+    sketch.out.push_str("<xdr:grpSp><xdr:nvGrpSpPr>$name<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>${placed(c.shapes[item.shape], frame)}")
     sketch.out.push_str("<a:chOff x=\"${space.left}\" y=\"${space.top}\"/><a:chExt cx=\"${space.width()}\" cy=\"${space.height()}\"/></a:xfrm></xdr:grpSpPr>")
     let inner = sketch.out.len()
     let own = scale * frame.width / std.num.max(space.width(), 1).to_f64()
@@ -257,7 +261,8 @@ fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, m
     if is_text_art && look.own().text(c.file, slide_older.ART_TEXT) is .Some(text) {
         let surface = c.surface(look, shape.kind, mut sketch, mut book)
         let art = ArtText { kind: shape.kind, text: text.clone(), width: frame.width * scale / sheet_older.POINT, height: frame.height * scale / sheet_older.POINT, surface }
-        sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>${c.name(shape, "WordArt")}<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>$RECTANGLE<a:noFill/></xdr:spPr><xdr:txBody>")
+        let name = c.name(shape, "WordArt", mut sketch)
+        sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>$name<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>$RECTANGLE<a:noFill/></xdr:spPr><xdr:txBody>")
         sketch.out.push_str(art_body(look, art))
         sketch.out.push_str("</xdr:txBody></xdr:sp>")
         return
@@ -267,7 +272,8 @@ fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, m
         // Lines have no fill, and don't say so.
         let surface = slide_older.surface(look, slide_older.SurfaceOf { kind: shape.kind }, slide_older.FillPicture {}).xml
         let own = if surface.starts_with("<a:noFill/>") { surface[11..].clone() } else { surface }
-        sketch.out.push_str("<xdr:cxnSp macro=\"$action\"><xdr:nvCxnSpPr>${c.name(shape, "Line")}<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$place</a:xfrm>")
+        let name = c.name(shape, "Line", mut sketch)
+        sketch.out.push_str("<xdr:cxnSp macro=\"$action\"><xdr:nvCxnSpPr>$name<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$place</a:xfrm>")
         sketch.out.push_str(slide_older.geometry_xml(look, shape.kind, frame.width, frame.height))
         sketch.out.push_str("$own</xdr:spPr></xdr:cxnSp>")
         return
@@ -281,7 +287,8 @@ fn Canvas.shape(c: Canvas, shape: slide_older.Shape, frame: Frame, scale: f64, m
         _ => "Shape"
     }
     let text_box = if label == "Text Box" { " txBox=\"1\"" } else { "" }
-    sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>${c.name(shape, label)}<xdr:cNvSpPr$text_box/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>")
+    let name = c.name(shape, label, mut sketch)
+    sketch.out.push_str("<xdr:sp macro=\"$action\" textlink=\"\"><xdr:nvSpPr>$name<xdr:cNvSpPr$text_box/></xdr:nvSpPr><xdr:spPr>$place</a:xfrm>")
     if kind == BUTTON {
         sketch.out.push_str("$RECTANGLE$BUTTON_LOOK")
     } else if is_control {
@@ -300,7 +307,8 @@ fn Canvas.picture(c: Canvas, shape: slide_older.Shape, look: slide_older.Look, f
     let .Some(number) = look.get(slide_older.PICTURE) else { return }
     let .Some(id) = c.link(slide_older.picture_number(c.shelf.pictures, number), mut sketch, mut book) else { return }
     let surface = c.surface(look, shape.kind, mut sketch, mut book)
-    sketch.out.push_str("<xdr:pic macro=\"$action\"><xdr:nvPicPr>${c.name(shape, "Picture")}<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>")
+    let name = c.name(shape, "Picture", mut sketch)
+    sketch.out.push_str("<xdr:pic macro=\"$action\"><xdr:nvPicPr>$name<xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>")
     sketch.out.push_str("${slide_older.picture_fill(look, id, "xdr")}<xdr:spPr>${placed(shape, frame)}</a:xfrm>$RECTANGLE$surface</xdr:spPr></xdr:pic>")
 }
 
@@ -314,7 +322,8 @@ fn Canvas.chart(c: Canvas, place: u64, shape: slide_older.Shape, frame: Frame, m
     let id = sketch.links.add("chart", part)
     // The same place with the name that it has here.
     let own = placed(shape, frame)
-    sketch.out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>${c.name(shape, "Chart")}<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:${own[3..]}</xdr:xfrm>${chart_graphic(id)}")
+    let name = c.name(shape, "Chart", mut sketch)
+    sketch.out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>$name<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:${own[3..]}</xdr:xfrm>${chart_graphic(id)}")
 }
 
 /// The macro that a click on the shape runs.
@@ -325,14 +334,32 @@ fn Canvas.action(c: Canvas, object: Object) -> Option<str> {
     .Some(if name.starts_with("[") { escaped(name) } else { "[0]!${escaped(name)}" })
 }
 
-fn Canvas.name(c: Canvas, shape: slide_older.Shape, kind: str) -> str {
+/// The part of a shape with its number, its name and the link that a click on it follows.
+fn Canvas.name(c: Canvas, shape: slide_older.Shape, kind: str, mut sketch: Sketch) -> str {
     let number = std.num.max(shape.id, 1)
     let name = shape.props.text(c.file, slide_older.NAME) ?? "$kind ${number % 1024}"
     let out = "<xdr:cNvPr id=\"$number\" name=\"${escaped(name)}\""
     if shape.props.text(c.file, slide_older.DESCRIPTION) is .Some(words) { out.push(" descr=\"${escaped(words)}\"") }
     if c.look(shape).flag(slide_older.SHAPE_FLAGS, 1) == .Some(true) { out.push(" hidden=\"1\"") }
-    out.push("/>")
+    let .Some(target) = c.click(shape, mut sketch) else {
+        out.push("/>")
+        return out
+    }
+    out.push("><a:hlinkClick r:id=\"$target\"")
+    if shape.props.text(c.file, CLICK_TIP) is .Some(words) { out.push(" tooltip=\"${escaped(words)}\"") }
+    out.push("/></xdr:cNvPr>")
     out
+}
+
+/// The id of the connection to where a click on the shape leads.
+fn Canvas.click(c: Canvas, shape: slide_older.Shape, mut sketch: Sketch) -> Option<str> {
+    let r = sheet_older.ByteReader.new(shape.props.data(CLICK)?.bytes(c.file))
+    // The kind of object that a link is, always the same.
+    r.skip(16)?
+    let link = sheet_older.Link.read(sheet_model.Area.cell(0, 0), mut r)?
+    let place = if link.place is .Some(own) { "#$own" } else { "" }
+    if link.address is .Some(address) { return .Some(sketch.links.add_outside("hyperlink", "$address$place")) }
+    if place.is_empty() { .None } else { .Some(sketch.links.add("hyperlink", place)) }
 }
 
 /// How far the text is from an edge of its shape.

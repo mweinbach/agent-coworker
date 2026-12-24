@@ -235,3 +235,165 @@ test "pictures of older Macs are drawn again by who can" {
     assert drawing_raster.decode(package.read("xl/media/image1.png")?)?.width == 1
     assert !package.has("xl/media/image1.pict")
 }
+
+/// A defined name for one cell of the first sheet. `sheet` is counted from one, and zero for the whole workbook.
+fn cell_name(name: str, sheet: u16, row: u16) -> Vec<u8> {
+    Data.new().n16([0]).n8([0, name.len().to_u8()]).n16([7, 0, sheet, 0, 0]).text(name).n8([0x3A]).n16([0, row, 0]).record(0x18)
+}
+
+test "names that Excel would repair are changed" {
+    let book = one_sheet([number_cell(0, 0, 1.0), formula_cell(2, 0, 1.0, [0x5A, 0, 0, 0, 0, 0, 0])])
+    book.sheets[0].name = "301. exposures by party and agreement"
+    for name in ["301. exposures by party and agr", "", "Q1/Q2", "DATA", "Data"] { book.sheets.push(TestSheet { name: name.clone() }) }
+    for part in [cell_name("Rate", 1, 5), cell_name("RATE", 1, 6), cell_name("Rate", 2, 7), cell_name("rate", 0, 8), cell_name("Rate", 0, 9)] { book.after.push_bytes(part) }
+    let made = converted(book)?
+    let text = part_of(made, "xl/workbook.xml")?
+    let names: Vec<str> = []
+    for part in text.split("<sheet name=\"") { names.push(between("\"$part", "\"", "\"")) }
+    assert names[1..] == ["301. exposures by party and agr", "301. exposures by party and (2)", "Sheet3", "Q1_Q2", "DATA", "Data (2)"]
+    assert between(text, "<definedNames>", "</definedNames>").split("</definedName>").len() == 4
+    assert text.contains("<definedName name=\"Rate\" localSheetId=\"0\">'301. exposures by party and agr'!$$A$$6</definedName>")
+    assert text.contains("<definedName name=\"Rate\" localSheetId=\"1\">") && text.contains("<definedName name=\"rate\">")
+    assert first_sheet(made)?.contains("<f>'301. exposures by party and agr'!$$A$$1</f>")
+    assert made.notes.contains("The sheet \"\" is now \"Sheet3\", because Excel does not allow its name.")
+    assert made.notes.contains("Some names are there more than once. Only the first of them is kept.")
+}
+
+test "names that are cells in an .xlsx get an underscore, and names of other sheets keep their sheet" {
+    // The three formulas are the names Tax2010, Rate and _Tax2010, where Rate belongs to the second sheet.
+    let own = one_sheet([
+        number_cell(0, 0, 1.0)
+        formula_cell(1, 0, 1.0, [0x43, 1, 0, 0, 0])
+        formula_cell(2, 0, 1.0, [0x59, 1, 0, 2, 0, 0, 0])
+        formula_cell(3, 0, 1.0, [0x43, 3, 0, 0, 0])
+    ])
+    own.sheets.push(TestSheet { name: "Other" })
+    // The second of the places that formulas name has no sheet.
+    own.after = joined_bytes([Data.new().n16([2, 0x0401]).record(0x1AE), Data.new().n16([2, 0, 0, 0, 0, 0xFFFE, 0xFFFE]).record(0x17)])
+    for part in [cell_name("Tax2010", 0, 5), cell_name("Rate", 2, 6), cell_name("_Tax2010", 0, 7)] { own.after.push_bytes(part) }
+    let made = converted(own)?
+    let text = part_of(made, "xl/workbook.xml")?
+    assert text.contains("<definedName name=\"__Tax2010\">") && text.contains("<definedName name=\"_Tax2010\">") && !text.contains("\"Tax2010\"")
+    let sheet = first_sheet(made)?
+    assert sheet.contains("<f>__Tax2010</f>") && sheet.contains("<f>Other!Rate</f>") && sheet.contains("<f>_Tax2010</f>")
+    assert made.notes.contains("The name \"Tax2010\" is now \"__Tax2010\", because it is a cell in an .xlsx.")
+}
+
+/// A source for one kind of values of a series that has no formula, so that they are only in the memory of the chart.
+fn made_source(id: u8) -> Vec<u8> { Data.new().n8([id, 1]).n16([0, 0, 0]).record(DATA_SOURCE) }
+
+fn usual_bars() -> Vec<u8> { Data.new().n16([0, 150, 0]).record(BARS) }
+
+/// The parts of a chart that the tests change.
+struct TestChart {
+    version: u16 = 0x600
+    /// One when the workbook counts its days from 1904.
+    days: u16 = 0
+    category: Vec<u8> = []
+    values: Vec<u8> = []
+    group: Vec<u8> = usual_bars()
+    memory: Vec<u8> = []
+}
+
+/// The XML of the chart.
+fn TestChart.xml(chart: TestChart) -> str fails { sheet_older.Error, office_files.Error } {
+    let axis = Data.new().n32([0, 0, 0, 0])
+    let series = chart_part(Data.new().n16([1, 1, 2, 2, 1, 0]).record(SERIES), [made_source(0), made_source(1), made_source(2), Data.new().n16([0]).record(SERIES_GROUP)])
+    let axes = chart_part(Data.new().n16([0]).n32([0, 0, 0, 0]).record(AXES), [
+        chart_part(Data.new().n16([0]).n8(axis.bytes).record(AXIS), [chart.category.clone()])
+        chart_part(Data.new().n16([1]).n8(axis.bytes).record(AXIS), [chart.values.clone()])
+        chart_part(Data.new().n32([0, 0, 0, 0]).n16([0, 0]).record(GROUP_OF_SERIES), [chart.group.clone()])
+    ])
+    let records = joined_bytes([chart_part(Data.new().n32([0, 0, 0, 0]).record(CHART_ITSELF), [series, axes]), chart.memory.clone()])
+    let before = joined_bytes([Data.new().n16([chart.days]).record(0x22), usual_formats()])
+    let book = TestBook { version: chart.version, before, sheets: [TestSheet { name: "Chart", kind: 2, records }] }
+    part_of(converted(book)?, "xl/charts/chart1.xml")?
+}
+
+/// A range of categories and one of dates, from `first` to `last` and met by the other axis at `crossing`.
+fn date_axis(first: u16, last: u16, unit: u16, crossing: u16, flags: u16) -> Vec<u8> {
+    joined_bytes([Data.new().n16([1, 1, 1, 1]).record(CATEGORY_RANGE), Data.new().n16([first, last, 1, unit, 1, unit, unit, crossing, flags]).record(DATE_AXIS)])
+}
+
+test "axes with dates start, end and meet the others on the same day" {
+    // From March 2003 to December 2004, met in June 2003, in days, months and years.
+    for (unit, days, first, last, crossing, wanted) in [
+        (0u16, 0u16, 37681u16, 38322u16, 37773u16, "37681 38322 37773"),
+        (1, 0, 1238, 1259, 1241, "37681 38322 37773"),
+        (1, 1, 1190, 1211, 1193, "36219 36860 36311"),
+        (2, 0, 103, 104, 103, "37622 37987 37622"),
+        // Excel 2007 and later write days for all of them.
+        (1, 0, 37681, 38322, 37773, "37681 38322 37773"),
+    ] {
+        let xml = TestChart { days, category: date_axis(first, last, unit, crossing, 0x10) }.xml()?
+        let axis = between(xml, "<c:dateAx>", "</c:dateAx>")
+        let own = between(xml, "<c:valAx>", "</c:valAx>")
+        assert "${between(axis, "<c:min val=\"", "\"")} ${between(axis, "<c:max val=\"", "\"")} ${between(own, "<c:crossesAt val=\"", "\"")}" == wanted
+    }
+    let usual = TestChart { category: date_axis(0, 0, 1, 9, 0x53) }.xml()?
+    assert !usual.contains("<c:min ") && !usual.contains("<c:crossesAt ")
+}
+
+test "logarithmic axes store powers of ten" {
+    // From 10 to 100000, in steps of 100, met at 1000.
+    let range = Data.new().real(1.0).real(5.0).real(2.0).real(1.0).real(3.0)
+    let xml = TestChart { values: range.n16([0x20]).record(VALUE_RANGE) }.xml()?
+    for words in ["<c:logBase val=\"10\"/>", "<c:max val=\"100000\"/><c:min val=\"10\"/>", "<c:majorUnit val=\"100\"/>", "<c:crossesAt val=\"1000\"/>"] { assert xml.contains(words) }
+}
+
+test "a pie with a second one keeps the lines between them" {
+    let split = Data.new().n8([1, 1]).n16([0, 0, 0, 75, 100]).real(0.0).n16([0]).record(PIE_OF_PIE)
+    let line = Data.new().n32([0]).n16([0, 0, 9, 77]).record(LINE_FORMAT)
+    let xml = TestChart { group: joined_bytes([split, Data.new().n16([2]).record(GROUP_LINE), line]) }.xml()?
+    assert between(xml, "<c:secondPieSize val=\"75\"/>", "</c:ofPieChart>").starts_with("<c:serLines>")
+}
+
+test "charts from before Excel 97 remember their labels" {
+    let memory = joined_bytes([Data.new().n16([2]).record(CACHE_KIND), Data.new().n16([0, 0, 0, 4]).n8(['Z', 0xFC, 'g', 'e']).record(0x204)])
+    let xml = TestChart { version: 0x500, memory }.xml()?
+    assert between(xml, "<c:cat>", "</c:cat>").contains("<c:v>Züge</c:v>")
+}
+
+/// A link as Office writes it, with an address and a place in what is there.
+fn link_bytes(address: str, place: str) -> Vec<u8> {
+    let out = Data.new().n32([2, (if address.is_empty() { 0u32 } else { 1u32 }) | (if place.is_empty() { 0u32 } else { 8u32 })])
+    if !address.is_empty() { out = out.n8([0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0, 0xAA, 0, 0x4B, 0xA9, 0x0B]).n32([(address.len() * 2 + 2).to_u32()]).n8(wide_bytes(address)) }
+    if !place.is_empty() { out = out.n32([(place.len() + 1).to_u32()]).n8(wide_bytes(place)) }
+    out.bytes.into_vec()
+}
+
+/// Wide text with a zero after it.
+fn wide_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push_bytes([text.byte(i), 0]) }
+    out.push_bytes([0, 0])
+    out
+}
+
+/// A rectangle that leads somewhere when it is clicked.
+fn linked_shape(id: u32, move link: Vec<u8>, tip: str) -> Vec<u8> {
+    let words = wide_bytes(tip)
+    let own = joined_bytes([Data.new().n32([0x79EAC9D0]).n16([0xBAF9, 0x11CE]).n8([0x8C, 0x82, 0, 0xAA, 0, 0x4B, 0xA9, 0x0B]).bytes.into_vec(), link])
+    let look = Data.new().n16([0xC382]).n32([own.len().to_u32()]).n16([0xC38D]).n32([words.len().to_u32()]).n8(own).n8(words)
+    let shape = made_shape(id, 1, [1, 1, 3, 3])
+    joined_bytes([piece_of(15, 0xF004, joined_bytes([shape[8..].to_vec(), piece_of(2 << 4 | 3, 0xF122, look.bytes)]))])
+}
+
+test "shapes keep the links that a click follows" {
+    let shapes: Vec<Vec<u8>> = [
+        linked_shape(1, link_bytes("https://example.org/a?b&c", ""), "See \"more\""), linked_shape(2, link_bytes("", "Data!B2"), ""), linked_shape(3, link_bytes("https://example.org/", "top"), ""),
+    ]
+    let made = converted(drawn_sheet(joined_bytes(shapes), []))?
+    let drawing = part_of(made, "xl/drawings/drawing1.xml")?
+    assert count_of(drawing, "<a:hlinkClick r:id=\"") == 3 && drawing.contains(" tooltip=\"See &quot;more&quot;\"/></xdr:cNvPr>")
+    let links = part_of(made, "xl/drawings/_rels/drawing1.xml.rels")?
+    for words in ["Target=\"https://example.org/a?b&amp;c\" TargetMode=\"External\"", "Target=\"#Data!B2\"/>", "Target=\"https://example.org/#top\" TargetMode=\"External\""] { assert links.contains(words) }
+}
+
+test "a note says that shapes from before Excel 97 are left out" {
+    // How many objects there are, what kind this one is, its number and flags.
+    let rectangle = Data.new().n32([1]).n16([2, 1, 0x6011, 1, 0, 1, 0, 3, 0, 3, 0, 0]).record(0x5D)
+    let arrow = Data.new().n32([1]).n16([0x14, 1, 0x6011, 1, 0, 1, 0, 3, 0, 3, 0, 0]).record(0x5D)
+    assert converted(TestBook { version: 0x500, sheets: [TestSheet { records: rectangle }] })?.notes.contains("Pictures, shapes, and charts from before Excel 97 are left out.")
+    assert converted(TestBook { version: 0x500, sheets: [TestSheet { records: arrow }] })?.notes.is_empty()
+}

@@ -83,8 +83,12 @@ fn build(stream: [u8], mut globals: Globals, move shelf: Shelf, move store: Stor
     let entries = std.mem.take(mut globals.sheets)
     let places: Vec<Option<u64>> = []
     let count: u64 = 0
+    let old: Vec<str> = []
+    for i in 0..entries.len() { if entries[i].is_kept() { old.push(entries[i].name.clone()) } }
+    let names = book.fit_names(old)
     for i in 0..entries.len() {
         let is_kept = entries[i].is_kept()
+        if is_kept { entries[i].name = names[count].clone() }
         places.push(if is_kept { .Some(count) } else { .None })
         globals.links.names.sheets.push(if is_kept { .Some(entries[i].name.clone()) } else { .None })
         if is_kept { count += 1 }
@@ -94,6 +98,7 @@ fn build(stream: [u8], mut globals: Globals, move shelf: Shelf, move store: Stor
     book.set_windows(std.mem.take(mut globals.windows), places)
     if std.mem.take(mut globals.sharing) is .Some(own) { book.settings.push(own.clone()) }
     if std.mem.take(mut globals.protection) is .Some(own) { book.settings.push(own.clone()) }
+    globals.links.names.fit_names(mut book)
     globals.links.names.write_outside(mut book)
     for i in 0..entries.len() {
         if !entries[i].is_kept() { continue }

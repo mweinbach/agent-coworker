@@ -7,7 +7,6 @@ const MAX_SHEETS: u64 = 5_000
 const MAX_STEPS: u64 = 400_000_000
 const MAX_VALIDATIONS: u64 = 60_000
 const MAX_KEYWORDS: u64 = 100
-const MAX_SHEET_NAME: u64 = 31
 
 const NO_SPREADSHEET: str = "The file has no spreadsheet in it."
 const TOO_MUCH: str = "The spreadsheet has too much in it to be opened."
@@ -91,6 +90,7 @@ fn convert_package(move package: office_files.Package, limits: Limits, progress:
     copy_properties(package, mut book)?
     let r = Reader { package, book, styles, views, left: limits.cells, steps: limits.steps, room: office_files.Family.Workbook.max_total() }
     r.read_names_of_sheets(content)?
+    r.read_own_names(content)
     r.read_ranges(content)
     r.read(content, progress)?
     r.finish()
@@ -146,59 +146,6 @@ fn text_of(x: office_files.Xml, e: office_files.NodeId, name: str) -> str { if x
 
 fn push_property(mut root: sheet_older.Element, name: str, text: str) { if !text.is_empty() { root.push(sheet_older.Element.new(name).with_text(text)) } }
 
-/// Whether Excel allows the name for a sheet.
-fn is_sheet_name(name: str) -> bool {
-    if sheet_model.trim(name).is_empty() || fitting(name, std.u64.MAX).1 > MAX_SHEET_NAME { return false }
-    for c in name.chars() { if c < 0x20 || (c >= 0x7F && c < 0xA0) || is_forbidden(c) { return false } }
-    !name.starts_with("'") && !name.ends_with("'") && std.text.lower(name) != "history"
-}
-
-fn is_forbidden(c: u32) -> bool { c == ':' || c == '\\' || c == '/' || c == '?' || c == '*' || c == '[' || c == ']' }
-
-/// The first characters of a text.
-fn first_chars(text: str, count: u64) -> view str {
-    let at: u64 = 0
-    for _ in 0..count {
-        if at == text.len() { break }
-        at += std.text.decode_char(text, at).len
-    }
-    text[..at]
-}
-
-/// The name with other characters in place of those that Excel does not allow.
-fn fitted_name(old: str, index: u64) -> str {
-    if is_sheet_name(old) { return old.clone() }
-    let plain = old.clone()
-    for sign in ["[", "]", "*", "?", ":", "/", "\\"] { plain = plain.replace(sign, "_") }
-    let name = sheet_model.trim(first_chars(without_ends(plain, '\''), MAX_SHEET_NAME)).to_owned()
-    if is_sheet_name(name) { name } else { "Sheet${index + 1}" }
-}
-
-/// Names that Excel allows for these sheets, each only once.
-fn sheet_names(old: [str]) -> Vec<str> {
-    let taken: std.BTreeSet<str> = std.BTreeSet.new()
-    // How often a name was asked for, so that thousands of the same one take no longer.
-    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let out: Vec<str> = []
-    for i in 0..old.len {
-        let name = fitted_name(old[i], i)
-        let count = counts.get_cloned(name) ?? 1
-        let own = if count == 1 { name.clone() } else { counted_name(name, count) }
-        while !taken.insert(std.text.lower(own)) {
-            count += 1
-            own = counted_name(name, count)
-        }
-        counts.insert(name, count)
-        out.push(own)
-    }
-    out
-}
-
-fn counted_name(name: str, count: u64) -> str {
-    let end = " ($count)"
-    "${first_chars(name, MAX_SHEET_NAME - end.len())}$end"
-}
-
 /// Whether a part is read as a whole, or not at all, or its parts one after the other.
 @derive(Copy, Eq)
 enum PartKind { Whole, Skipped, Open }
@@ -231,13 +178,29 @@ fn Reader.read_names_of_sheets(mut r: Reader, content: str) fails { office_files
         if old.len() > MAX_SHEETS { fail failed("The workbook has more than $MAX_SHEETS sheets.") }
     }
     r.views.find_active(old)
-    r.names = sheet_names(old)
+    r.names = r.book.fit_names(old)
     for i in 0..old.len() {
         let _ = r.known_names.insert(r.names[i].clone())
+        let _ = r.formulas.sheets.insert(old[i].clone())
         if old[i] == r.names[i] { continue }
-        r.book.note("The sheet \"${old[i]}\" is now \"${r.names[i]}\", because Excel does not allow its name.")
         if !r.formulas.renamed.contains(old[i]) { r.formulas.renamed.insert(old[i].clone(), r.names[i].clone()) }
     }
+}
+
+/// Finds all names that formulas can use, which stand behind the formulas in the file.
+fn Reader.read_own_names(mut r: Reader, content: str) {
+    let b: [u8] = content
+    let names: Vec<str> = []
+    for start in ["<table:named-", "<table:database-range "] {
+        let at = std.bytes.find(b, 0, b.len, start)
+        while at < b.len && names.len() < MAX_NAMES {
+            let tag = office_files.XmlReader.from_place(content, at)
+            at = std.bytes.find(b, at + 1, b.len, start)
+            let _ = tag.next() catch { office_files.Error { .. } => continue }
+            if tag.attr("table:name") is .Some(name) { names.push(name) }
+        }
+    }
+    if r.formulas.fit_names(names) is .Some(note) { r.book.note(note) }
 }
 
 /// Counts work that no cell stands for.

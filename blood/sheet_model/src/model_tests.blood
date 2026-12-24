@@ -227,3 +227,49 @@ test "merged cells do not make columns wide, and many of them are no trouble" {
     for w in widths { shown.push("${w.col}=${w.chars} ") }
     assert shown == "0=3.0 1=3.0 2=4.71 3=3.0 "
 }
+
+fn shown_as(code: str, value: Value) -> str { format_value(code, value, false).text }
+
+// The expected texts here are those that Excel stored for `TEXT` with the same values and codes.
+test "one condition alone leaves the other numbers as they are" {
+    let code = "[<10]#\" Wow\""
+    assert shown_as(code, .Number(1.0)) == "1 Wow"
+    assert shown_as(code, .Number(10.0)) == "10"
+    assert shown_as("[=-10]#\" Wow\"", .Number(-9.0)) == "-9"
+    assert shown_as("[=-10]#\" Wow\"", .Number(-9.5)) == "-9.5"
+    // Two conditions that both don't hold have nothing to show.
+    assert shown_as("[<10]0;[>20]0", .Number(15.0)) == "########"
+}
+
+test "times next to elapsed ones count the same" {
+    let days: Value = .Number(3.14159)
+    assert shown_as("\"It was \"[h]\" [yes, \"h\"] hours and \"mm:ss", days) == "It was 75 [yes, 75] hours and 23:53"
+    assert shown_as("[s]\" [yes, \"ss\"] seconds\"", days) == "271433 [yes, 271433] seconds"
+    assert shown_as("[s]\" [yes, \"ss\"] seconds\"", .Number(0.0)) == "0 [yes, 00] seconds"
+    assert shown_as("s:m\" @ hour \"[hh]", days) == "53:23 @ hour 75"
+    // A month stays one when the minutes are already there.
+    assert shown_as("h:mm:ss m/d", .Number(35.5)) == "12:00:00 2/4"
+}
+
+test "truth values are shown like texts" {
+    assert shown_as(";;;\"-\"@\"-\"", .Bool(true)) == "-TRUE-"
+    assert shown_as(";;;", .Bool(false)) == ""
+    assert shown_as("0.00", .Bool(true)) == "TRUE"
+}
+
+test "exponents, commas and room for digits are as in Excel" {
+    let v: Value = .Number(123_456.789)
+    assert shown_as("0.0e+00", v) == "1.2e+05"
+    assert shown_as("0.0E+00", v) == "1.2E+05"
+    assert shown_as("|#%e-#|", v) == "|1%e5|"
+    assert shown_as("|#e-#,|", v) == "|1e5|"
+    assert shown_as("|#.#|e+|#|", v) == "|1.2|e|+5|"
+    assert shown_as("##0.0E+0", v) == "123.5E+3"
+    // Zero fills all places before the point.
+    assert shown_as("##0.0E+0", .Number(0.0)) == "000.0E+0"
+    assert shown_as("|#.#|e+|#####|", .Number(0.0)) == "|0.|e|+0|"
+    assert shown_as("|#.#|e+|#####|", .Number(1.2345678e142)) == "|1.2|e|+142|"
+    assert shown_as("|#.#|e+|?????|", .Number(1.2345678e142)) == "|1.2|e|+  142|"
+    assert shown_as("?,?????????", .Number(1_234_567.0)) == "    1,234,567"
+    assert shown_as(",0", .Number(-1_234_567.0)) == "-,1234567"
+}

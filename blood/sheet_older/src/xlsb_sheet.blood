@@ -555,8 +555,10 @@ fn SheetReader.write(
                 let notes = globals.read_notes(copier.package.read(links[i].path)?)
                 book.add_notes(mut sheet, notes, if has_boxes { .There } else { .Needed })
             }
-            // The settings of form controls, and answers to notes.
-            "ctrlProp" | "threadedComment" => { let _ = copier.connect(mut sheet, links, links[i].id, mut book)? }
+            // The settings of form controls, and answers to notes. In a damaged file another connection can have the same id.
+            "ctrlProp" | "threadedComment" => {
+                if leads_to(links, links[i].id, [links[i].word().to_owned()]) { let _ = copier.connect(mut sheet, links, links[i].id, mut book)? }
+            }
             "pivotTable" => book.note("Pivot tables are now ordinary cells with the values they had.")
             "queryTable" => book.note("Cells with data from outside keep their values, but cannot be refreshed.")
             "slicer" | "timeline" => book.note("Slicers and timelines are left out.")

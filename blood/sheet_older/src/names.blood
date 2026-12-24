@@ -89,9 +89,36 @@ pub fn NameLinks.set_outside(mut links: NameLinks, index: u64, move outside: Out
     links.books[index] = Linked { source: .Outside(outside), number: links.outside, names }
 }
 
+/// Changes names such as `Tax2010`, which are cells in the larger sheets of an .xlsx, as Excel does. This has to be done before
+/// any formula is read.
+pub fn NameLinks.fit_names(mut links: NameLinks, mut book: Book) {
+    let clashes: Vec<u64> = []
+    for i in 0..links.names.len() { if sheet_model.Area.parse(links.names[i].name).is_some() { clashes.push(i) } }
+    if clashes.is_empty() { return }
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..links.names.len() { taken.insert(std.text.lower(links.names[i].name)) }
+    // The same name on several sheets stays the same name.
+    let known: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let first = ""
+    for i in clashes {
+        let old = links.names[i].name.clone()
+        let small = std.text.lower(old)
+        let name = known.get_cloned(small) ?? {
+            let made = "_$old"
+            while !taken.insert(std.text.lower(made)) { made = "_$made" }
+            if known.is_empty() { first = "The name \"$old\" is now \"$made\"" }
+            known.insert(small, made.clone())
+            made
+        }
+        links.names[i].name = name
+    }
+    book.note(if known.len() == 1 { "$first, because it is a cell in an .xlsx." } else { "$first, and ${counted(known.len() - 1, "other name")} got an underscore too, because they are cells in an .xlsx." })
+}
+
 /// Writes the names of the workbook. `places` has the new number of each sheet.
 pub fn NameLinks.write_names(links: NameLinks, mut book: Book, version: Version, places: [Option<u64>]) {
     let unread: u64 = 0
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
     for i in 0..links.names.len() {
         if book.names.len() >= MAX_NAMES { break }
         // Functions that are newer than the file are names in it, and functions of macros too.
@@ -106,6 +133,12 @@ pub fn NameLinks.write_names(links: NameLinks, mut book: Book, version: Version,
         let size = std.num.min(links.names[i].formula_size, all.len)
         let .Some(text) = formula_text(links, version, Tokens { tokens: all[..size], extra: all[size..] }, CellAt {}, .All) else {
             unread += 1
+            continue
+        }
+        // Excel opens no file with a name that is there twice.
+        let place = if sheet is .Some(number) { "$number" } else { "" }
+        if !taken.insert("$place ${std.text.lower(links.names[i].name)}") {
+            book.note("Some names are there more than once. Only the first of them is kept.")
             continue
         }
         book.names.push(links.names[i].element(sheet).with_text(text))
@@ -188,8 +221,11 @@ impl Names for NameLinks {
                 // Some workbooks have a list of their own names for this.
                 if !names.books[place.book].names.is_empty() { return known }
                 let name = NameLinks.name(names, number)?
-                if place.first < 0 { return .Some(name) }
-                let .Some(sheet) = names.sheet_name(place.first.to_u64()) else { return .Some(name) }
+                let at = place.first.to_i64()
+                // Without a sheet here, it can still be a name that another sheet has for itself.
+                if at < 0 { at = names.names[index].sheet.to_i64() - 1 }
+                if at < 0 { return .Some(name) }
+                let .Some(sheet) = names.sheet_name(at.to_u64()) else { return .Some(name) }
                 .Some("${sheet_prefix(.None, SheetSpan { first: sheet })}!$name")
             }
             .AddIn => known

@@ -11,7 +11,11 @@ fn cell_key(row: u32, col: u32) -> u64 { row.to_u64() << 32 | col.to_u64() }
 
 /// Adds the notes of a part such as `comments1.xml` to a sheet.
 pub fn read_comments(x: office_files.Xml, root: office_files.NodeId, mut sheet: sheet_model.Sheet) {
-    let authors: Vec<office_files.NodeId> = match x.child(root, "authors") { .Some(list) => x.all(list, "author"), .None => [] }
+    // Each is read once, as very many notes can have the same long one.
+    let authors: Vec<str> = []
+    if x.child(root, "authors") is .Some(list) {
+        for author in x.all(list, "author") { authors.push(short_name(x.all_text(author))) }
+    }
     let .Some(list) = x.child(root, "commentList") else { return }
     let seen: u64 = 0
     let at = x.first_element(list)
@@ -21,7 +25,7 @@ pub fn read_comments(x: office_files.Xml, root: office_files.NodeId, mut sheet: 
         seen += 1
         let .Some(area) = sheet_model.Area.parse(x.attr(comment, "ref") ?? "") else { continue }
         let author = ""
-        if x.whole(comment, "authorId") is .Some(own) && own < authors.len() { author = short_name(x.all_text(authors[own])) }
+        if x.whole(comment, "authorId") is .Some(own) && own < authors.len() { author = authors[own].clone() }
         // Threaded comments keep a note for older programs under a made-up author.
         if author.starts_with("tc={") { author = "" }
         sheet.comments.push(sheet_model.Comment { row: area.top, col: area.left, author, text: note_text(x, comment) })
@@ -64,10 +68,19 @@ pub fn style_of(x: office_files.Xml, shape: office_files.NodeId, name: str) -> O
     .None
 }
 
+/// A length in points. Excel writes these, and programs such as openpyxl write pixels.
 fn points_of(x: office_files.Xml, shape: office_files.NodeId, name: str) -> Option<f64> {
     let value = style_of(x, shape, name)?
-    if !value.ends_with("pt") { return .None }
-    .Some(std.f64.clamp(office_files.number_of(value[..value.len() - 2])?, 0.0, 100000.0))
+    let unit = if value.ends_with("pt") {
+        1.0
+    } else if value.ends_with("px") {
+        0.75
+    } else if value.ends_with("in") {
+        72.0
+    } else {
+        return .None
+    }
+    .Some(std.f64.clamp(office_files.number_of(value[..value.len() - 2])? * unit, 0.0, 100000.0))
 }
 
 /// Reads which boxes stay open and how large they are, from the old drawing with the boxes of notes.

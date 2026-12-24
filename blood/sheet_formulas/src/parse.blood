@@ -27,6 +27,8 @@ struct Parser {
     depth: u64 = 0
     /// [[WIDE]] inside of arguments that are calculated position by position.
     wide: u8 = 0
+    /// Where the parts of the first argument end, of the function that was read last.
+    first_end: u64 = 0
 }
 
 /// Whether a formula without its equals sign can be read, and what is wrong with it otherwise.
@@ -415,6 +417,7 @@ fn Parser.call(mut p: Parser, mut c: Code, token: Token) -> Shape fails { Wrong 
         return shape
     }
     let count = p.arguments(mut c, function.kind, function.fun)?
+    let first_end = p.first_end
     if count < function.min || count > function.max {
         // The arguments are not calculated, so what says so has to come first.
         c.nodes.push(Node { part: .Bad, flags: p.wide, op: at.to_u16(), a: count })
@@ -422,7 +425,9 @@ fn Parser.call(mut p: Parser, mut c: Code, token: Token) -> Shape fails { Wrong 
         c.close(start, count)
         return shape
     }
-    p.push(mut c, Node { part: .Call, op: at.to_u16(), a: count })
+    let call = Node { part: .Call, op: at.to_u16(), a: count }
+    if function.fun is .Sumif | .Averageif && count == 3 && first_end == start + 1 { call.b = (c.nodes.len() - start).to_u32() }
+    p.push(mut c, call)
     shape
 }
 
@@ -440,6 +445,7 @@ fn Parser.arguments(mut p: Parser, mut c: Code, kind: Kind, fun: Fun) -> u32 fai
     }
     let wide = p.wide
     let count: u32 = 0
+    let first_end: u64 = 0
     // The last arguments that are only cells and plain values, as long as nothing else follows them.
     let last: [u64; 4] = [0, 0, 0, 0]
     let plain: u64 = 0
@@ -448,6 +454,7 @@ fn Parser.arguments(mut p: Parser, mut c: Code, kind: Kind, fun: Fun) -> u32 fai
         if kind == .Arrays || (kind == .Mixed && is_wide(fun, count)) { p.wide = WIDE } else { p.wide = wide }
         let shape = p.argument(mut c)?
         count += 1
+        if count == 1 { first_end = c.nodes.len() }
         if count > MAX_ARGUMENTS { fail .TooManyArguments }
         if !shape.is_plain { plain = 0 }
         last[plain % 4] = c.nodes.len() - 1
@@ -455,6 +462,7 @@ fn Parser.arguments(mut p: Parser, mut c: Code, kind: Kind, fun: Fun) -> u32 fai
         if p.closes()? { break }
     }
     p.wide = wide
+    p.first_end = first_end
     if reads {
         for i in 0..std.num.min(plain, 4) { c.read_cell(last[i]) }
     }

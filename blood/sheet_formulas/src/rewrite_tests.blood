@@ -84,6 +84,25 @@ test "tables and their columns are renamed everywhere" {
     for (formula, own, wanted) in cases { assert rename_columns(formula, "T", own, columns) == wanted }
 }
 
+/// A header such as "Amount " is common in workbooks. Without brackets of its own, the space is not part of the name.
+test "columns whose names end with a space" {
+    let columns = [ColumnRename { old: "Qty", new: "Unit " }, ColumnRename { old: "Old ", new: "New" }]
+    let cases: [(str, str)] = [
+        ("SUM(T[Qty])", "SUM(T[[Unit ]])")
+        ("[@Qty]+T[[#This Row],[Qty]]", "[@[Unit ]]+T[[#This Row],[Unit ]]")
+        ("SUM(T[[Old ]])+[@[Old ]]", "SUM(T[[New]])+[@[New]]")
+    ]
+    for (formula, wanted) in cases { assert rename_columns(formula, "T", true, columns) == wanted }
+    assert escape_column("Unit ") == "[Unit ]"
+    assert lose_column("SUM(T[[Unit ]])", "T", "Unit ") == "SUM(#REF!)"
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets = []
+    add_sheet(mut book, "Data", ["A1: Unit ", "A2: 3", "A3: 4", "C1: =SUM(T[${escape_column("Unit ")}])"])
+    book.sheets[0].tables.push(sheet_model.Table { name: "T", area: sheet_model.Area.new(0, 0, 2, 0), columns: ["Unit "], header_rows: 1 })
+    let _ = all_of(mut book)
+    assert shown_at(book, 0, 2) == "7"
+}
+
 test "newer functions get their prefix in files" {
     let cases: [(str, str)] = [
         ("XLOOKUP(A1,B:B,C:C)", "_xlfn.XLOOKUP(A1,B:B,C:C)")

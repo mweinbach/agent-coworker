@@ -34,6 +34,11 @@
 /// - `0.##` shows 0.001 as `0.`, as Excel does. Rust shows `0.00`, because it counts places of digits that were rounded away.
 /// - A last section with `@`, as in `0.00;@`, is for texts only. Rust also uses it for negative numbers or for zero.
 /// - `0 ?/?` shows a half as `0 1/2`. Rust leaves out the zero.
+/// - `[<10]0` shows other numbers than those below ten as they are, where Rust shows `########`. After `[h]`, a plain `h` counts
+///   all hours too, and `m` right after seconds means minutes. TRUE and FALSE are shown by the section for texts. A `?` that
+///   nothing fills leaves room for its comma too, a comma before the digits is shown, and next to an exponent neither a comma
+///   nor a percent sign changes the number. Zero in a format with an exponent fills all places before the point, as `000.0E+0`,
+///   and `#` and `?` in the exponent add no zeros. All of these are what Excel stored for `TEXT` in files of its own.
 /// - `25:30` is a duration, and a date with spaces in it can have a time. Rust takes both for text.
 /// - Large and small letters follow Unicode's mapping of one character to one, as Excel does.
 /// - Pivot tables name their cache by its place in `Workbook.pivot_caches`, and what needs both gets both.

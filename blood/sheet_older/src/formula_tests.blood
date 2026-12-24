@@ -124,6 +124,10 @@ test "names that aren't there and names that name each other" {
     assert NameLinks.outer_name(links, 0, 1) == .Some("A!One")
     assert NameLinks.outer_name(links, 3, 2) == .Some("Two")
     assert NameLinks.outer_name(links, 0, 0).is_none()
+    // The first sheet has this one for itself, so that others have to say so.
+    links.names[1].sheet = 1
+    assert NameLinks.outer_name(links, 3, 2) == .Some("A!Two") && NameLinks.outer_name(links, 3, 1) == .Some("One")
+    links.names[1].sheet = 0
     let book = Book.new()
     links.write_names(mut book, .Xls, [.Some(0), .None])
     let shown = ""
@@ -155,4 +159,11 @@ test "a shared formula over the whole sheet is written once" {
     assert commons.unread == 0
     let missing = commons.written(known_names(), .Xlsb, CellAt {}, Tokens { tokens: [1u8, 9, 9, 9, 9], extra: zero })
     assert missing.is_none() && commons.unread == 1
+}
+
+test "functions with a fixed number of arguments take all of theirs" {
+    // MMULT(A1:B2,D1:E2) and LENB("é").
+    let product: [u8] = [0x25, 0, 0, 1, 0, 0, 0xC0, 1, 0xC0, 0x25, 0, 0, 1, 0, 3, 0xC0, 4, 0xC0, 0x41, 165, 0]
+    assert read_tokens(.Xls, product, []) == "MMULT(A1:B2,D1:E2)"
+    assert read_tokens(.Xls, [0x17u8, 1, 0, 0xE9, 0x41, 211, 0], []) == "LENB(\"é\")"
 }

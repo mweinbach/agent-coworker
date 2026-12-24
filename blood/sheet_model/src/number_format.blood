@@ -116,7 +116,7 @@ enum FormatToken {
     Point
     Comma
     Percent
-    Exponent { plus: bool }
+    Exponent { plus: bool, lower: bool }
     Slash
     Date(DatePart)
 }
@@ -243,7 +243,8 @@ pub fn NumberFormat.is_text(f: NumberFormat) -> bool {
 pub fn NumberFormat.format(f: NumberFormat, value: Value, date1904: bool) -> Formatted {
     match value {
         .Empty => Formatted {}
-        .Bool(v) => Formatted { text: bool_text(v) }
+        // Excel takes the section for texts for them too.
+        .Bool(v) => f.format_text(bool_text(v))
         .Error(e) => Formatted { text: e.name() }
         .Text(text) => f.format_text(text)
         .Number(v) => f.format_number(v, date1904)
@@ -297,7 +298,15 @@ pub fn NumberFormat.format_number(f: NumberFormat, value: f64, date1904: bool) -
     if f.conditional {
         // A section without a condition takes what the ones before it left.
         while own < count && !f.sections[own].accepts(value) { own += 1 }
-        if own == count { return Formatted { text: UNPRINTABLE } }
+        if own == count {
+            // A single section with a condition leaves the other numbers as they are.
+            let text = UNPRINTABLE.clone()
+            if f.sections.len() == 1 {
+                text = if value < 0.0 { "-" } else { "" }
+                push_general(mut text, value.abs())
+            }
+            return Formatted { text: text }
+        }
         signed = !f.sections[own].only_negative()
     } else if value < 0.0 && count >= 2 {
         own = 1
@@ -511,7 +520,7 @@ fn parse_section(chars: [u32]) -> Section {
                 let letter = lower(c)
                 let run = run_length(chars, i)
                 if letter == 'e' && (next == '+' || next == '-') {
-                    token = .Exponent { plus: next == '+' }
+                    token = .Exponent { plus: next == '+', lower: c == 'e' }
                     length = 2
                 } else if has_word(chars, i, "general") {
                     token = .General
@@ -615,11 +624,13 @@ fn Section.finish(mut s: Section) {
         }
         if s.tokens[i] is .Text { s.has_text = true }
     }
-    // `m` means minutes right after hours or right before seconds.
+    // `m` means minutes right after hours, right before seconds, or right after them where nothing else tells the minutes.
+    let has_minutes = false
     for n in 0..parts.len() {
         let run: u64 = 0
         if s.tokens[parts[n]] is .Date(part) {
             if part is .Month(length) { run = length }
+            if part is .ElapsedMinutes(_) { has_minutes = true }
         }
         if run == 0 || run > 2 { continue }
         let is_minute = false
@@ -629,9 +640,34 @@ fn Section.finish(mut s: Section) {
         if !is_minute && n + 1 < parts.len() {
             if s.tokens[parts[n + 1]] is .Date(part) { is_minute = part is .Second(_) || part is .ElapsedSeconds(_) }
         }
-        if is_minute { s.tokens[parts[n]] = .Date(.Minute(run)) }
+        if !is_minute && !has_minutes && n > 0 {
+            if s.tokens[parts[n - 1]] is .Date(part) { is_minute = part is .Second(_) || part is .ElapsedSeconds(_) || part is .Fraction(_) }
+        }
+        if is_minute {
+            s.tokens[parts[n]] = .Date(.Minute(run))
+            has_minutes = true
+        }
     }
+    s.repeat_elapsed()
     s.plan = plan_digits(s.tokens)
+}
+
+/// After `[h]`, a plain `h` counts all hours too. The same goes for minutes and seconds.
+fn Section.repeat_elapsed(mut s: Section) {
+    let (hours, minutes, seconds) = (false, false, false)
+    for i in 0..s.tokens.len() {
+        if s.tokens[i] is .Date(part) {
+            match part {
+                .ElapsedHours(_) => { hours = true }
+                .ElapsedMinutes(_) => { minutes = true }
+                .ElapsedSeconds(_) => { seconds = true }
+                .Hour(run) if hours => { s.tokens[i] = .Date(.ElapsedHours(std.num.min(run, 2))) }
+                .Minute(run) if minutes => { s.tokens[i] = .Date(.ElapsedMinutes(std.num.min(run, 2))) }
+                .Second(run) if seconds => { s.tokens[i] = .Date(.ElapsedSeconds(std.num.min(run, 2))) }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn plan_digits(tokens: [FormatToken]) -> DigitPlan {
@@ -733,7 +769,8 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
         return
     }
     let digits = Decimal.new(value)
-    digits.point = digits.point + 2 * plan.percents.to_i32() - 3 * plan.scale
+    // Next to an exponent, Excel neither divides for a comma nor multiplies for a percent sign.
+    if !plan.has_exponent { digits.point = digits.point + 2 * plan.percents.to_i32() - 3 * plan.scale }
     let power: i32 = 0
     if plan.has_exponent {
         let width = std.num.max(plan.whole, 1).to_i32()
@@ -751,6 +788,8 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
     } else {
         digits.round(plan.decimals.to_i32())
     }
+    // As `000.0E+0`, which Excel shows for zero in the format `##0.0E+0`.
+    let is_zero_power = plan.has_exponent && digits.is_zero()
     // How many digits there are before the point, and after it.
     let whole = digits.whole_digits().to_u64()
     let used = digits.decimals_used().to_u64()
@@ -772,10 +811,12 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
                         for n in 0..whole - place { push_grouped(mut out.text, digits.digit(n.to_i32()), whole - 1 - n, plan.grouped) }
                     } else if whole > place {
                         push_grouped(mut out.text, digits.digit((whole - 1 - place).to_i32()), place, plan.grouped)
-                    } else if kind is .Zero {
+                    } else if kind is .Zero || is_zero_power {
                         push_grouped(mut out.text, 0, place, plan.grouped)
                     } else if kind is .Question {
                         out.text.push(" ")
+                        // Stands for the comma too, so that numbers of any size end at the same place.
+                        if plan.grouped && place > 0 && place % 3 == 0 { out.text.push(" ") }
                     }
                 } else if i < plan.mantissa_end && decimal < MAX_DECIMALS {
                     if decimal < used || kind is .Zero {
@@ -790,22 +831,37 @@ fn format_digits(section: Section, value: f64, negative: bool, mut out: Formatte
                 if plan.has_point && plan.point == i && plan.whole == 0 { digits.push_whole(mut out.text) }
                 out.text.push(".")
             }
-            .Exponent { plus } => {
+            .Exponent { plus, lower } => {
                 if i == plan.mantissa_end {
-                    out.text.push("E")
+                    out.text.push(if lower { "e" } else { "E" })
+                    // Text before the digits of the exponent comes before its sign.
+                    while i + 1 < tokens.len() {
+                        if tokens[i + 1] is .Literal(s) { out.text.push(s) } else { break }
+                        i += 1
+                    }
                     if power < 0 {
                         out.text.push("-")
                     } else if plus {
                         out.text.push("+")
                     }
                     let end = i + 1
-                    while end < tokens.len() && tokens[end].is_digit() { end += 1 }
-                    push_padded(mut out.text, power.unsigned_abs().to_u64(), end - i - 1)
+                    // The digits from the first `0` on, and the places that are left empty before them.
+                    let (zeros, room) = (0u64, 0u64)
+                    while end < tokens.len() {
+                        let .Digit(kind) = tokens[end] else { break }
+                        if zeros > 0 || kind is .Zero { zeros += 1 } else if kind is .Question { room += 1 }
+                        end += 1
+                    }
+                    let digits_of_power = std.num.max(number_len(power.unsigned_abs().to_u64()), zeros)
+                    push_spaces(mut out.text, room.saturating_sub(digits_of_power - zeros))
+                    push_padded(mut out.text, power.unsigned_abs().to_u64(), zeros)
                     i = end
                     continue
                 }
             }
-            .Comma | .Date(_) => {}
+            // Only a comma after a digit has a meaning.
+            .Comma => { if i < plan.first { out.text.push(",") } }
+            .Date(_) => {}
         }
         i += 1
     }
@@ -844,6 +900,17 @@ pub fn closest_fraction(value: f64, max: u64) -> (u64, u64) {
         x = 1.0 / rest
     }
     (p1, std.num.max(q1, 1))
+}
+
+/// How many digits a number has.
+fn number_len(n: u64) -> u64 {
+    let len: u64 = 1
+    let left = n
+    while left >= 10 {
+        left /= 10
+        len += 1
+    }
+    len
 }
 
 fn push_spaces(mut s: str, count: u64) { for _ in 0..count { s.push(" ") } }

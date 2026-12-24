@@ -41,6 +41,15 @@ fn Calc.each_use_between(
                     let place = try c.table(book, key, n.a, n.b)
                     if place is .Ok(own) { if !see(mut c, own) { return false } }
                 }
+                // The cells to add can be more than those that are written down.
+                .Call => {
+                    if n.b > 0 {
+                        let range = c.place_of(book, key, c.code.nodes[at - n.b.to_u64()]) ?? continue
+                        let from = c.place_of(book, key, c.code.nodes[at - 1]) ?? continue
+                        let area = summed_area(range.area, from.area)
+                        if !from.area.covers(area) { if !see(mut c, Place { sheet: from.sheet, area }) { return false } }
+                    }
+                }
                 _ => {}
             }
         }
@@ -50,6 +59,32 @@ fn Calc.each_use_between(
         to = from + p.len.to_u64()
         done += 1
     }
+}
+
+/// The cells that a part stands for: a reference, a part of a table, or a name for one of them.
+fn Calc.place_of(mut c: Calc, book: sheet_model.Workbook, key: Key, given: Node) -> Option<Place> {
+    let n = given
+    // Names for names are followed that far.
+    for _ in 0u64..8 {
+        match n.part {
+            .Cell | .Area => {
+                let sheet = if n.link == 0 { key.sheet } else { (c.sheets_of(book, n.link) ?? return .None).first }
+                return .Some(Place { sheet, area: n.area(key.row, key.col) })
+            }
+            .Table => {
+                let place = try c.table(book, key, n.a, n.b)
+                return place.ok()
+            }
+            .Name => {
+                let program = c.named(book, key, n.link, n.a, n.b) ?? return .None
+                let p = c.code.programs[program.to_u64()]
+                if p.len != 1 { return .None }
+                n = c.code.nodes[p.start.to_u64()]
+            }
+            _ => return .None
+        }
+    }
+    .None
 }
 
 /// Adds the program of a name unless it is there already.

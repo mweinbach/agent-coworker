@@ -27,7 +27,7 @@ enum TextSide { Start, Middle, End }
 struct ChartPoint { x: f64, y: f64 }
 
 /// What all steps of a chart need.
-struct ChartPainter { family: str, ops: Vec<drawing.Op> = [] }
+struct ChartPainter { family: str, blanks: sheet_model.Blanks = .Gap, ops: Vec<drawing.Op> = [] }
 
 /// A label of a point, drawn after everything else.
 struct PointLabel { text: str, x: f64, y: f64, side: TextSide, color: drawing.Color }
@@ -112,12 +112,14 @@ fn ChartPainter.dot(mut p: ChartPainter, at: ChartPoint, radius: f64, fill: draw
 
 fn point_in(points: [Option<ChartPoint>], index: u64) -> Option<ChartPoint> { if index < points.len { points[index] } else { .None } }
 
-/// The line of a series. It has gaps where values are missing.
-fn ChartPainter.joined(mut p: ChartPainter, points: [Option<ChartPoint>], color: drawing.Color, series: sheet_model.Series) {
+/// The line of a series. It has gaps where values are missing, unless the chart joins what is left.
+fn ChartPainter.joined(mut p: ChartPainter, all: [Option<ChartPoint>], color: drawing.Color, series: sheet_model.Series) {
+    let points: Vec<Option<ChartPoint>> = []
+    for own in all { if own.is_some() || p.blanks != .Joined { points.push(own) } }
     let path = drawing.Path {}
     let is_open = false
     let has_line = false
-    for i in 0..points.len {
+    for i in 0..points.len() {
         let .Some(own) = points[i] else {
             is_open = false
             continue
@@ -155,7 +157,7 @@ pub fn draw_chart(
     rect: drawing.Rect
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
-    let p = ChartPainter { family: theme.minor_font.clone() }
+    let p = ChartPainter { family: theme.minor_font.clone(), blanks: chart.blanks }
     add_rect(rect, drawing.WHITE, mut p.ops)
     let inner = drawing.Rect.new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 16.0)
     if inner.w > 10.0 && inner.h > 10.0 {
@@ -249,7 +251,7 @@ fn ChartPainter.pie(
     let series = plot.series[0]
     let total: f64 = 0.0
     // Smaller numbers, so that their sum stays finite.
-    for i in 0..series.values.len() { total += std.f64.max(value_at(series.values, i) ?? 0.0, 0.0) }
+    for i in 0..series.values.len() { total += slice_at(series.values, i) }
     let radius = std.f64.min(area.w, area.h) / 2.0 - 4.0
     if !(total > 0.0) || !(radius > 0.0) { return }
     let (cx, cy) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
@@ -257,8 +259,7 @@ fn ChartPainter.pie(
     let start: f64 = 0.0
     let labels: Vec<PointLabel> = []
     for i in 0..series.values.len() {
-        let value = std.f64.max(value_at(series.values, i) ?? 0.0, 0.0)
-        let share = value / total
+        let share = slice_at(series.values, i) / total
         if !(share > 0.0) { continue }
         let steps = std.num.max(within(std.f64.ceil(share * 120.0), 0.0, 120.0, 0.0).to_u64(), 1)
         let path = drawing.Path {}
@@ -275,7 +276,11 @@ fn ChartPainter.pie(
         p.ops.push(.Path(drawing.PathOp { path, fill: .Some(.Solid(fill)), stroke: .Some(solid(drawing.WHITE, 0.75)) }))
         if series.labels && share > 0.02 {
             let place = if hole > 0.0 { (1.0 + hole) / 2.0 } else { 0.68 }
-            let text = if series.percent_labels { show_value(share, "0%", mut formats) } else { show_value(value, series.format, mut formats) }
+            let text = if series.percent_labels {
+                show_value(share, if series.label_format.is_empty() { "0%" } else { series.label_format }, mut formats)
+            } else {
+                show_value(value_at(series.values, i) ?? 0.0, label_format(series), mut formats)
+            }
             let at = on_circle(cx, cy, start + share / 2.0, radius * place)
             labels.push(PointLabel { text, x: at.x, y: at.y, side: .Middle, color: text_on(fill) })
         }
@@ -305,19 +310,16 @@ struct PlotRoom {
     sideways: bool
     /// Whether the first category is at the other end.
     reversed: bool
-    /// Whether the values of bars start at the other end.
-    flips_values: bool
     slots: f64
 }
 
 fn PlotRoom.bottom(r: PlotRoom) -> f64 { r.area.y + r.area.h }
 
-fn PlotRoom.y(r: PlotRoom, scale: Scale, value: f64) -> f64 { r.bottom() - scale.part(value) * r.area.h }
+fn PlotRoom.y(r: PlotRoom, scale: Scale, value: f64) -> f64 { r.bottom() - scale.along(value) * r.area.h }
 
 /// The place of a value for bars that lie on their side.
 fn PlotRoom.x(r: PlotRoom, scale: Scale, value: f64) -> f64 {
-    let part = scale.part(value)
-    r.area.x + (if r.flips_values { 1.0 - part } else { part }) * r.area.w
+    r.area.x + scale.along(value) * r.area.w
 }
 
 /// The middle of a category, along the axis of the categories.
@@ -423,7 +425,7 @@ fn ChartPainter.plots(
         plot.h -= if turns { std.f64.min(name_width * 0.71 + 12.0, area.h * 0.35) } else if wraps { 16.0 + CHART_LABEL * 2.4 } else { 16.0 }
     }
     if !(plot.w >= 5.0 && plot.h >= 5.0) { return }
-    let r = PlotRoom { area: plot, sideways, reversed: chart.category_axis.reversed, flips_values: sideways && chart.value_axis.reversed, slots }
+    let r = PlotRoom { area: plot, sideways, reversed: chart.category_axis.reversed, slots }
     let (bottom, right) = (r.bottom(), plot.x + plot.w)
     let (center_x, center_y) = (plot.x + plot.w / 2.0, plot.y + plot.h / 2.0)
     p.turned(mut fonts, left_axis.title, AXIS_TITLE, area.x + 6.0, center_y, 90.0, .Middle)
@@ -446,7 +448,7 @@ fn ChartPainter.plots(
     if splits && chart.second_axis.has_labels() { for t in second_ticks { p.label(mut fonts, t.text, right + 5.0, r.y(second, t.value), .Start) } }
     if scatter {
         for t in ticks_of(across, mut formats) {
-            let x = plot.x + across.part(t.value) * plot.w
+            let x = plot.x + across.along(t.value) * plot.w
             if chart.category_axis.gridlines { p.line(x, plot.y, x, bottom, CHART_GRID, 0.75) }
             if chart.category_axis.has_labels() { p.label(mut fonts, t.text, x, bottom + 9.0, .Middle) }
         }
@@ -529,8 +531,10 @@ struct PlotPart { count: u64, base: f64, is_second: bool }
 fn label_of(s: sheet_model.Series, index: u64, count: u64, labels: [PointLabel], mut formats: sheet_model.FormatCache) -> Option<str> {
     if !s.labels || count > 200 || labels.len >= MAX_CHART_NAMES { return .None }
     let .Some(value) = value_at(s.values, index) else { return .None }
-    .Some(show_value(value, s.format, mut formats))
+    .Some(show_value(value, label_format(s), mut formats))
 }
+
+fn label_format(s: sheet_model.Series) -> str { if s.label_format.is_empty() { s.format.clone() } else { s.label_format.clone() } }
 
 fn ChartPainter.plot(
     mut p: ChartPainter
@@ -573,7 +577,7 @@ fn ChartPainter.plot(
             .Scatter(is_joined) => {
                 let spots: Vec<Option<ChartPoint>> = []
                 for i in 0..series.values.len() {
-                    let x = r.area.x + across.part(x_of(series, i)) * r.area.w
+                    let x = r.area.x + across.along(x_of(series, i)) * r.area.w
                     spots.push(if value_at(series.values, i) is .Some(v) { .Some(ChartPoint { x, y: r.y(scale, v) }) } else { .None })
                 }
                 if is_joined { p.joined(spots, fill, series) }
@@ -609,7 +613,8 @@ fn ChartPainter.bars(
         let from = if place.is_stacked { span.start } else { place.base }
         let fill = own.at(i) ?? color
         let at = r.middle(i) + place.offset
-        let is_down = span.end < from
+        // Below where it starts, or left of it.
+        let is_down = (span.end < from) != scale.reversed
         let text = label_of(series, i, place.count, labels, mut formats)
         if r.sideways {
             let (a, b) = (r.x(scale, from), r.x(scale, span.end))

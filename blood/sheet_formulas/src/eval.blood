@@ -680,6 +680,9 @@ fn Calc.single(mut c: Calc, book: sheet_model.Workbook, e: Env, operand: Operand
                     row = e.key.row
                 } else if a.top == a.bottom && e.key.col >= a.left && e.key.col <= a.right {
                     col = e.key.col
+                } else if e.key.row >= a.top && e.key.row <= a.bottom && e.key.col >= a.left && e.key.col <= a.right {
+                    row = e.key.row
+                    col = e.key.col
                 } else {
                     fail .Error(.Value)
                 }
@@ -709,8 +712,8 @@ fn is_many(operand: Operand, arrays: bool) -> bool {
 /// What a part does with single values.
 fn Calc.apply_values(mut c: Calc, book: sheet_model.Workbook, e: Env, n: Node, v: [sheet_model.Value]) -> sheet_model.Value fails { Stop } {
     match n.part {
-        .Binary => calculate(n.operator, v[0], v[1])?
-        .Negate => number(-to_number(v[0])?)
+        .Binary => calculate(n.operator, v[0], v[1], book.date1904)?
+        .Negate => number(-to_serial(v[0], book.date1904)?)
         .Percent => number(to_number(v[0])? / 100.0)
         .Lazy => pick_value(FUNCTIONS[n.op.to_u64()].fun, v)?
         _ => {

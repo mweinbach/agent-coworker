@@ -38,8 +38,12 @@
 /// - A rule that takes an underline away says so with `<u val="none"/>`. Rust writes nothing, so the underline stays.
 /// - A left or right border that is set replaces one that the file calls `start` or `end`. Rust leaves both.
 /// - The look of a text has the prefix of the part it goes into.
+/// - `shade` and `tint` in drawings change the amount of light, as Excel does: half of `4472C4` is `2F528F`.
 ///
 /// Drawings, filters and passwords:
+/// - The size of a note can be in pixels or inches, as openpyxl writes it. Rust reads points only.
+/// - A line or fill with the number 0 in the style of a shape is none. Gradients and patterns have the mean of their colors.
+/// - Labels of a plot are for the series without labels of their own.
 /// - The charts of a sheet have at most 4,000,000 points without a value and 256 MiB of parts. The text of a shape ends at
 ///   32,767 bytes. Rust has a limit for each chart only, and checks a text after each paragraph.
 /// - A filter for a column past the last one is left out. In [[passing]], a rule outside of the sheet hides nothing.

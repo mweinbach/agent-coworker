@@ -126,17 +126,19 @@ test "damaged workbooks become the same as in Rust" {
         assert sums.len() > 500
         let report = ""
         for i in 0..sums.len() {
-            let shows_one = false
+            let is_own = false
             let outcome = try {
                 let made = convert_xlsb(damaged_file(whole[i % whole.len()], i)?, true, office_files.Progress.new())?
-                // Rust leaves all sheets hidden.
-                for note in made.notes { shows_one = shows_one || note.starts_with("All sheets were hidden") }
+                // Rust leaves all sheets hidden, and keeps names that Excel would repair.
+                for note in made.notes {
+                    is_own = is_own || note.starts_with("All sheets were hidden") || note.starts_with("Some names are there more") || note.ends_with("does not allow its name.")
+                }
                 sum_of(made)?
             } catch {
                 Error { message } => std.json.encode(message)
                 office_files.Error { message } => message
             }
-            if outcome != sums.at(i)?.encode() && !shows_one { report.push("$i: $outcome, not ${sums.at(i)?.encode()}\n") }
+            if outcome != sums.at(i)?.encode() && !is_own { report.push("$i: $outcome, not ${sums.at(i)?.encode()}\n") }
         }
         assert report == ""
     }

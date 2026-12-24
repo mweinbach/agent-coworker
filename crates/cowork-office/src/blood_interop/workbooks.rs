@@ -4,6 +4,7 @@
 //! drawn and saved as text here. Both sides make the files in the same way, and only hashes of what is
 //! in them are kept.
 
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 
 use serde_json::{Value as Json, json};
@@ -976,17 +977,37 @@ fn changes_by_itself(book: &Workbook) -> bool {
     formulas.any(|f| ["NOW(", "TODAY(", "RAND"].iter().any(|n| f.contains(n)))
 }
 
+/// The values of formulas that are an area with several rows and columns around their own cell. As in
+/// Excel they mean that cell itself and keep the value they have, where Rust says `#VALUE!`.
+fn own_cells(book: &Workbook) -> BTreeMap<(usize, u32, u32), String> {
+    let sheets = book.sheets.iter().enumerate();
+    let cells = sheets.flat_map(|(i, s)| {
+        (s.rows.iter()).flat_map(move |(row, r)| r.cells.iter().map(move |c| ((i, row, c.0), &c.1)))
+    });
+    cells
+        .filter(|(at, cell)| {
+            let formula = cell.formula.as_ref().filter(|_| cell.array().is_none());
+            let area = formula.and_then(|f| Area::parse(&f.replace('$', "")));
+            area.is_some_and(|a| a.top < a.bottom && a.left < a.right && a.contains(at.1, at.2))
+        })
+        .map(|(at, cell)| (at, value(&cell.value)))
+        .collect()
+}
+
 /// All values after everything was calculated.
 fn calculated(mut book: Workbook) -> Json {
     if changes_by_itself(&book) || has_large_array(&book) || has_formula_in_array(&book) {
         return Json::Null;
     }
+    let own = own_cells(&book);
     recalculate(&mut book, Scope::All);
     let mut out = String::new();
-    for sheet in &book.sheets {
+    for (i, sheet) in book.sheets.iter().enumerate() {
         for (row, data) in sheet.rows.iter() {
             for (col, cell) in &data.cells {
-                out += &format!("{} {}\n", Area::cell(row, *col), value(&cell.value));
+                let kept = own.get(&(i, row, *col)).cloned();
+                let shown = kept.unwrap_or_else(|| value(&cell.value));
+                out += &format!("{} {shown}\n", Area::cell(row, *col));
             }
         }
     }
@@ -1066,9 +1087,14 @@ fn old_workbooks_are_drawn() {
     lines("drawn.json", &made.collect::<Vec<_>>());
 }
 
+/// Damaged files with names that Excel would repair, which Blood changes and Rust keeps, and one with a
+/// shape from before Excel 97, which only Blood has a note about.
+const OTHER_NOTES: [&str; 3] = ["d18.xls", "d63.xls", "d378.xlsb"];
+
 /// What Rust makes of a damaged file. Nothing where it stops in tests.
 fn damaged_facts(bytes: &[u8], name: &str) -> Json {
     match std::panic::catch_unwind(|| facts(bytes, name)) {
+        Ok(Ok(facts)) if OTHER_NOTES.contains(&name) => json!([null, null, facts[2]]),
         Ok(Ok(facts)) => json!(facts),
         Ok(Err(message)) => json!(message),
         Err(_) => Json::Null,

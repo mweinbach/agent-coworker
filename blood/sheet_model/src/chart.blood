@@ -40,6 +40,10 @@ pub struct Series {
     pub labels: bool = false
     /// Whether the labels show the part of the whole instead of the value.
     pub percent_labels: bool = false
+    /// The format of the labels, when it isn't that of the values.
+    pub label_format: str = ""
+    /// The number that its automatic color comes from. Without one it is its place among all series.
+    pub index: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -55,9 +59,20 @@ pub struct Plot {
 @derive(Copy, Eq, Show)
 pub enum LegendPlace { Top, Bottom, Left, Right }
 
+/// What a chart shows for cells without a value.
+@derive(Copy, Eq, Show)
+pub enum Blanks {
+    Gap
+    Zero
+    /// Lines go on to the next point.
+    Joined
+}
+
 @derive(Eq, Show)
 pub struct ChartAxis {
     pub title: str = ""
+    /// The cell that the title comes from.
+    pub title_ref: Option<str> = .None
     pub min: Option<f64> = .None
     pub max: Option<f64> = .None
     /// The distance between marks.
@@ -78,11 +93,16 @@ pub fn ChartAxis.has_labels(axis: ChartAxis) -> bool { !axis.hidden && !axis.bar
 pub struct Chart {
     pub part: str = ""
     pub title: str = ""
+    /// The cell that the title comes from.
+    pub title_ref: Option<str> = .None
     pub plots: Vec<Plot> = []
     pub legend: Option<LegendPlace> = .None
     pub category_axis: ChartAxis = ChartAxis {}
     pub value_axis: ChartAxis = ChartAxis {}
     pub second_axis: ChartAxis = ChartAxis {}
+    pub blanks: Blanks = .Gap
+    /// Whether cells in hidden rows and columns count too.
+    pub shows_hidden: bool = false
     /// Parts of the chart that are not drawn, in plain words.
     pub missing: Vec<str> = []
 }

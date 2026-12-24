@@ -48,8 +48,16 @@
 /// - `TEXTBEFORE` and `TEXTAFTER` take a list of separators as any of them, and count the start of the text as one when they
 ///   count from the end. Rust gives a result for each separator, and cuts off letters at the start.
 /// - `YEARFRAC` counts the last days of two Februaries as a whole number of years, as Excel does.
+/// - Dates that are written as text and used as numbers count from 1904 in a workbook that does so.
 /// - `NETWORKDAYS.INTL` with no day to work on gives 0, as Excel says. Rust gives an error.
 /// - `"<>"` as a condition also finds cells with an empty text, as in Excel.
+/// - Looking up in values that are not in order looks at the same places as Excel, so the wrong results are the same too. `~*`
+///   stands for a star also when the text has no wildcard, and `MATCH` takes wildcards for values in order as well.
+/// - `SUMIF` and `AVERAGEIF` are calculated again when any cell changes that they add up, also one past the area that is
+///   written down.
+/// - The name of a column that ends with a space gets brackets of its own, as `T[[Unit ]]`.
+/// - A formula inside of an area with several rows and columns that wants one value takes the one of its own cell.
+/// - An order with nothing after it, as `">="`, finds no empty text.
 /// - `SUBTOTAL` leaves out hidden rows as filtered only when the filter of the sheet or table has a rule.
 /// - `ACOT` keeps its digits for large numbers. The last of 15 digits of `BINOM.DIST` and `PDURATION` can differ.
 namespace sheet_formulas

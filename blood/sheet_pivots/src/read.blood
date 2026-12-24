@@ -23,7 +23,8 @@ fn small_number(text: str) -> Option<u32> {
     if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
 }
 
-/// Reads `2024-02-29T13:30:00` as the number Excel uses for that time.
+/// Reads `2024-02-29T13:30:00` as the number Excel uses for that time. In pivot tables day 0 is December 30, 1899, and
+/// not the day before January 1, 1900 as in cells. A time without a day has the first.
 pub fn serial(text: str, date1904: bool) -> Option<f64> {
     let raw = sheet_model.trim(text)
     let split = std.bytes.find_byte(raw, 0, raw.len(), 'T')
@@ -48,7 +49,10 @@ pub fn serial(text: str, date1904: bool) -> Option<f64> {
             from = to + 1
         }
     }
-    .Some(sheet_model.serial_from_date(year.to_i64(), month, day, date1904) + seconds / 86_400.0)
+    let days = sheet_model.serial_from_date(year.to_i64(), month, day, date1904)
+    // Excel has no days before December 30, 1899. They stay before all others.
+    if !date1904 && days >= -1.0 && days < 60.0 { days += 1.0 }
+    .Some(days + seconds / 86_400.0)
 }
 
 /// One value, in the lists of a field or in a record. `name` is that of its element, and `text` its attribute `v`.
@@ -340,7 +344,11 @@ pub fn read_frame(x: office_files.Xml) -> Option<sheet_model.PivotFrame> {
     .Some(sheet_model.PivotFrame { area, pages, wrap: count_or(x, root, "pageWrap", 0), across: flag_or(x, root, "pageOverThenDown", false) })
 }
 
-fn read_data_field<F: Formats>(x: office_files.Xml, e: office_files.NodeId, formats: F, fields: u64) -> Option<sheet_model.DataField> {
+/// Stands for an item that the list of its field does not have.
+const NO_ITEM: u32 = std.u32.MAX
+
+fn read_data_field<F: Formats>(x: office_files.Xml, e: office_files.NodeId, formats: F, pivot: sheet_model.Pivot) -> Option<sheet_model.DataField> {
+    let fields = pivot.fields.len()
     let field = place_in_list(x, e, "fld", fields)?
     let name = x.attr(e, "subtotal") ?? "sum"
     let function: Option<sheet_model.PivotFunction> = .None
@@ -349,12 +357,19 @@ fn read_data_field<F: Formats>(x: office_files.Xml, e: office_files.NodeId, form
     }
     let show = x.attr(e, "showDataAs") ?? "normal"
     if extension(x, e, "dataField") is .Some(own) { show = x.attr(own, "pivotShowAs") ?? show }
+    let show_as = sheet_model.ShowAs.from_file(show)?
     let place = x.whole(e, "baseItem") ?? 0
+    // Files write -1 for no field.
+    let base_field = place_in_list(x, e, "baseField", fields) ?? 0
+    let item = count_or(x, e, "baseItem", 0)
+    if show_as.needs_item() {
+        // The file has the place in the list of the field, and not the number in the cache.
+        let items = pivot.fields[base_field.to_u64()].items.view_of()
+        item = if place_in_list(x, e, "baseItem", items.len()) is .Some(own) { items[own.to_u64()].item } else { NO_ITEM }
+    }
     .Some(sheet_model.DataField {
-        field, name: own_text(x, e, "name") ?? "", function: function?, show_as: sheet_model.ShowAs.from_file(show)?
-        // Files write -1 for no field.
-        base_field: place_in_list(x, e, "baseField", fields) ?? 0
-        base_item: if place == PREVIOUS_ITEM { .Previous } else if place == NEXT_ITEM { .Next } else { .Item(count_or(x, e, "baseItem", 0)) }
+        field, name: own_text(x, e, "name") ?? "", function: function?, show_as, base_field
+        base_item: if place == PREVIOUS_ITEM { .Previous } else if place == NEXT_ITEM { .Next } else { .Item(item) }
         format: if x.whole(e, "numFmtId").is_some() { .Some(formats.code(count_or(x, e, "numFmtId", 0))) } else { .None }
     })
 }
@@ -409,7 +424,7 @@ fn read_pivot<F: Formats>(
     while pivot.fields.len() < count { pivot.fields.push(sheet_model.PivotField {}) }
     pivot.rows = read_axis(x, "rowFields", count)?
     pivot.columns = read_axis(x, "colFields", count)?
-    for e in all_in(x, x.child(root, "dataFields"), "dataField") { pivot.data.push(read_data_field(x, e, formats, count)?) }
+    for e in all_in(x, x.child(root, "dataFields"), "dataField") { pivot.data.push(read_data_field(x, e, formats, pivot)?) }
     for e in all_in(x, x.child(root, "pageFields"), "pageField") {
         let field = place_in_list(x, e, "fld", count)?
         let items = pivot.fields[field.to_u64()].items.view_of()
@@ -457,6 +472,8 @@ fn read_settings(x: office_files.Xml, place: office_files.NodeId, mut pivot: she
     pivot.fits_columns = flag_or(x, root, "useAutoFormatting", false)
     pivot.hides_values_row = x.whole(place, "firstDataRow") == .Some(1)
     if extension(x, root, "pivotTableDefinition") is .Some(own) { pivot.hides_values_row = pivot.hides_values_row || flag_or(x, own, "hideValuesRow", false) }
+    // The layout for dragging fields always has a row for the names of the values.
+    if flag_or(x, root, "gridDropZones", false) { pivot.hides_values_row = false }
     pivot.captions = sheet_model.PivotCaptions {
         values: own_text(x, root, "dataCaption") ?? "Values", grand: own_text(x, root, "grandTotalCaption")
         rows: own_text(x, root, "rowHeaderCaption"), columns: own_text(x, root, "colHeaderCaption")

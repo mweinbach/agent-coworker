@@ -121,12 +121,13 @@ fn Twins.new(tree: Tree, side: Side, level: u64) -> Twins {
 }
 
 fn Values.plain(v: Values, pivot: sheet_model.Pivot, at: Spot, data: u64, function: Option<sheet_model.PivotFunction>) -> Option<Number> {
-    if !v.calculated[data].is_empty() { return .Some(v.calculated[data][v.sums.places.find(at.row, at.column)?.to_u64()]) }
+    let found = v.calculated[data].view_of()
+    if !found.is_empty() { return .Some(found[match v.sums.places.find(at.row, at.column) { .Some(place) => place.to_u64(), .None => found.len() - 1 }]) }
     let measure = v.bases[data].measure?
     let totals = v.sums.totals[v.sums.at(at.row, at.column)? + measure]
     let own = function ?? pivot.data[data].function
-    // Without a single value there is nothing to show, unless values are counted.
-    if totals.count == 0 && !is_count(own) { return .None }
+    // Without a single value there is nothing to show, and Excel leaves a count of zero out as well.
+    if (if own == .CountNumbers { totals.numbers } else { totals.count }) == 0 { return .None }
     .Some(totals.value(own))
 }
 
@@ -233,7 +234,11 @@ fn Values.against_items(
         .Some(other) => v.plain(pivot, at.moved(side, other), data, function)
         .None => .None
     }
-    if field.show_as == .PercentOf { return .Some(quotient(own ?? NOTHING, whole ?? .Error(.Null))) }
+    if field.show_as == .PercentOf {
+        // Excel shows an error for the items without data, and nothing for the others when the base item has none.
+        if own is .Some(part) { return .Some(quotient(part, whole ?? return .None)) }
+        return if base == node { .None } else { .Some(.Error(.Null)) }
+    }
     if base == node { return .None }
     if field.show_as == .Difference {
         if own.is_none() && whole.is_none() { return .None }

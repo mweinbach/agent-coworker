@@ -17,6 +17,11 @@
 /// - When a hundred cells could not read a formula that they have in common, the others keep their values without trying.
 /// - Shapes are kept as the text that a reader gives, and have to be well-formed XML. Rust keeps them as a tree.
 /// - The cells are packed on one thread, in pieces of a megabyte.
+/// - A name for a sheet that Excel doesn't allow is changed, with a note, also in formulas. Rust does so only for `.ods` files.
+/// - A name such as `Tax2010`, which is a cell in the larger sheets of an .xlsx, gets an underscore, as in Excel. Without it,
+///   formulas that use it would take an empty cell. A name that belongs to another sheet is written with that sheet.
+/// - Of several defined names that are the same, the first one that can be read stays. Excel repairs a workbook with more.
+/// - Formulas with MMULT and LENB are read. Rust waits for another number of arguments, and only their values stay.
 ///
 /// And of `.xlsb` files:
 /// - [[convert_xlsb]] says itself that a file has a password, and takes the progress that Rust has as a global.
@@ -34,6 +39,8 @@
 /// - A drawing, picture or program whose connection leads to a part of another kind is left out. Rust connects a drawing to the
 ///   notes or to a table when a damaged file says so, and nothing can open that workbook again. Of several drawings of the same
 ///   kind in one sheet, only the first stays, as Excel allows no more.
+/// - A part that isn't XML is left out when a damaged file calls it a drawing, a chart, a theme, or something else of that kind,
+///   and one of XML that is damaged is refused.
 /// - When all sheets are hidden, one is shown, with a note. Excel opens no other workbook.
 namespace sheet_older
 

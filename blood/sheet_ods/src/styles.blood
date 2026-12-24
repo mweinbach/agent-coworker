@@ -15,14 +15,14 @@ const CELL: str = "table-cell"
 const DEFAULT: str = "Default"
 
 /// The properties that mean something here, in order. Others are not kept.
-const PROPERTIES: [str; 110] = [
+const PROPERTIES: [str; 111] = [
     "background-image",
     "chart:angle-offset", "chart:axis-label-position", "chart:axis-position", "chart:data-label-number", "chart:data-label-series",
     "chart:data-label-symbol", "chart:data-label-text", "chart:display-label", "chart:error-category", "chart:error-lower-indicator",
     "chart:error-lower-limit", "chart:error-lower-range", "chart:error-margin", "chart:error-percentage", "chart:error-upper-indicator",
     "chart:error-upper-limit", "chart:error-upper-range", "chart:gap-width", "chart:include-hidden-cells", "chart:interpolation",
-    "chart:interval-major", "chart:label-position", "chart:lines", "chart:link-data-style-to-source", "chart:logarithmic",
-    "chart:maximum", "chart:minimum", "chart:overlap", "chart:percentage", "chart:pie-offset", "chart:regression-extrapolate-backward",
+    "chart:interval-major", "chart:interval-minor-divisor", "chart:label-position", "chart:lines", "chart:link-data-style-to-source",
+    "chart:logarithmic", "chart:maximum", "chart:minimum", "chart:overlap", "chart:percentage", "chart:pie-offset", "chart:regression-extrapolate-backward",
     "chart:regression-extrapolate-forward", "chart:regression-force-intercept", "chart:regression-intercept-value",
     "chart:regression-max-degree", "chart:regression-name", "chart:regression-period", "chart:regression-type",
     "chart:reverse-direction", "chart:stacked", "chart:symbol-name", "chart:symbol-type", "chart:symbol-width",
@@ -83,6 +83,16 @@ fn Props.part(p: Props, name: str) -> Option<f64> { share(p.get(name)?) }
 fn Props.color(p: Props, name: str) -> Option<[u8; 3]> { rgb_of(p.get(name)?) }
 
 fn Props.number(p: Props, name: str) -> Option<f64> { office_files.number_of(p.get(name)?) }
+
+/// An angle in degrees, which can have a unit.
+fn Props.angle(p: Props, name: str) -> Option<f64> {
+    let raw: view str = p.get(name)?
+    let units: [(str, f64); 3] = [("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std.f64.PI)]
+    for (unit, size) in units {
+        if raw.ends_with(unit) { return .Some(office_files.number_of(raw[..raw.len() - unit.len()])? * size) }
+    }
+    office_files.number_of(raw)
+}
 
 fn Props.is(p: Props, name: str, value: str) -> bool { p.get(name) is .Some(own) && own == value }
 

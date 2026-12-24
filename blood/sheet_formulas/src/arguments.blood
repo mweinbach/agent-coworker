@@ -58,7 +58,7 @@ fn Calc.visit_values<E>(mut c: Calc, book: sheet_model.Workbook, operand: Operan
 fn Calc.visit_numbers(mut c: Calc, book: sheet_model.Workbook, args: [Operand], see: |f64| -> ()) fails { Stop } {
     for i in 0..args.len() {
         match args[i] {
-            .Value(value) => see(to_number(value)?)
+            .Value(value) => see(to_serial(value, book.date1904)?)
             .Missing | .Held(_) => see(0.0)
             .Array(array) => {
                 c.spend(array.data.len())?

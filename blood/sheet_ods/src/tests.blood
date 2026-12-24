@@ -154,7 +154,7 @@ test "filters, tables and names are kept" {
         assert table.contains("displayName=\"Costs\" ref=\"D1:E2\"") && table.contains("<sortCondition descending=\"1\" ref=\"E2\"/>")
         // LibreOffice counts from the cell where a name was made, and Excel from the first one.
         assert between(part_of(made, "xl/workbook.xml")?, "<definedNames>", "</definedNames>") == "<definedName name=\"Local\" localSheetId=\"0\">A!$$A$$1</definedName><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">A!$$A$$1:$$B$$2</definedName><definedName name=\"Plain\">A!$$A$$1:$$A$$2</definedName><definedName name=\"Data\">A!$$A$$1:$$B$$2</definedName><definedName name=\"Next\">A!B1*2</definedName>"
-        assert made.notes == ["The name \"A1\" is left out, because Excel does not allow it."]
+        assert made.notes == ["The name \"1A\" is left out, because Excel does not allow it."]
     }
 }
 
@@ -208,4 +208,66 @@ test "drawn outlines keep their points" {
     assert steps.ends_with("<a:pt x=\"8\" y=\"33\"/></a:cubicBezTo><a:close/>")
     assert path_steps("M0 0 A1 1 0 0 0 1 1", Spot { x: 0.0, y: 0.0 }).is_none()
     assert path_steps("M0 é", Spot { x: 0.0, y: 0.0 }).is_none()
+    // LibreOffice writes smooth curves without the point that follows from the curve before.
+    let smooth = path_steps("M0 0c0 10 5 20 10 20s10-10 10-20 1 2 3 4", Spot { x: 0.0, y: 0.0 }) ?? ""
+    assert times_in(smooth, "<a:cubicBezTo>") == 3
+    assert smooth.contains("<a:pt x=\"10\" y=\"20\"/></a:cubicBezTo><a:cubicBezTo><a:pt x=\"15\" y=\"20\"/><a:pt x=\"20\" y=\"10\"/><a:pt x=\"20\" y=\"0\"/>")
+    assert smooth.ends_with("<a:cubicBezTo><a:pt x=\"20\" y=\"-10\"/><a:pt x=\"21\" y=\"2\"/><a:pt x=\"23\" y=\"4\"/></a:cubicBezTo>")
+    let bows = path_steps("M0 0S1 1 2 2Q3 0 4 2T6 2 8 2L9 9T10 10", Spot { x: 0.0, y: 0.0 }) ?? ""
+    assert bows.contains("<a:cubicBezTo><a:pt x=\"0\" y=\"0\"/><a:pt x=\"1\" y=\"1\"/>")
+    assert bows.contains("<a:quadBezTo><a:pt x=\"5\" y=\"4\"/><a:pt x=\"6\" y=\"2\"/></a:quadBezTo><a:quadBezTo><a:pt x=\"7\" y=\"0\"/><a:pt x=\"8\" y=\"2\"/>")
+    assert bows.ends_with("<a:quadBezTo><a:pt x=\"9\" y=\"9\"/><a:pt x=\"10\" y=\"10\"/></a:quadBezTo>")
+}
+
+/// A chart of two series, with these properties for its plot, its first series and its vertical axis.
+fn chart_with(class: str, plot: str, series: str, axis: str) -> str fails { office_files.Error, sheet_older.Error } {
+    let styles = "<style:style style:name=\"p\" style:family=\"chart\"><style:chart-properties $plot/></style:style><style:style style:name=\"s\" style:family=\"chart\">$series</style:style><style:style style:name=\"y\" style:family=\"chart\"><style:chart-properties $axis/></style:style>"
+    let grids = "<chart:grid chart:class=\"minor\"/><chart:grid chart:class=\"major\"/><chart:grid chart:class=\"minor\"/>"
+    let area = "<chart:plot-area chart:style-name=\"p\"><chart:axis chart:dimension=\"y\" chart:name=\"primary-y\" chart:style-name=\"y\">$grids</chart:axis><chart:series chart:class=\"chart:$class\" chart:style-name=\"s\" chart:values-cell-range-address=\"A.B1:A.B3\"/><chart:series chart:class=\"chart:line\" chart:values-cell-range-address=\"A.C1:A.C3\"/></chart:plot-area>"
+    let chart = "<office:document-content><office:automatic-styles>$styles</office:automatic-styles><office:body><office:chart><chart:chart chart:class=\"chart:$class\">$area</chart:chart></office:chart></office:body></office:document-content>"
+    let frame = "<table:shapes><draw:frame svg:width=\"200pt\" svg:height=\"100pt\"><draw:object xlink:href=\"./Object 1\"/></draw:frame></table:shapes>"
+    let made = convert_ods(made_file("", table_of("A", frame), [FilePart { name: "Object 1/content.xml", text: chart }])?, office_files.Progress.new())?
+    part_of(made, "xl/charts/chart1.xml")?
+}
+
+test "colors count without a word that something is filled, as LibreOffice writes them" {
+    let chart = chart_with("bar", "", "<style:graphic-properties draw:stroke=\"none\" draw:fill-color=\"#579d1c\"/>", "")?
+    assert between(chart, "<c:ser>", "</c:ser>").contains("<c:spPr><a:solidFill><a:srgbClr val=\"579D1C\">")
+    assert chart.contains("</c:chart><c:spPr><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>")
+    let style = "<style:style style:name=\"g\" style:family=\"graphic\"><style:graphic-properties draw:fill-color=\"#729fcf\"/></style:style>"
+    let rect = "<draw:rect draw:style-name=\"g\" svg:width=\"20pt\" svg:height=\"20pt\"/>"
+    let shapes = "<table:shapes><draw:a xlink:href=\"https://example.com/\">$rect</draw:a><draw:a xlink:href=\"#A.B2\">$rect</draw:a>$rect</table:shapes>"
+    let made = convert_ods(made_file(style, table_of("A", shapes), [])?, office_files.Progress.new())?
+    let drawing = part_of(made, "xl/drawings/drawing1.xml")?
+    assert times_in(drawing, "<a:srgbClr val=\"729FCF\"") == 3 && !drawing.contains(NO_FILL)
+    // A link around a shape is one that a click on it follows.
+    assert times_in(drawing, "<a:hlinkClick r:id=") == 2
+    let links = part_of(made, "xl/drawings/_rels/drawing1.xml.rels")?
+    assert links.contains("Target=\"https://example.com/\" TargetMode=\"External\"") && links.contains("Target=\"#A!B2\"/>")
+}
+
+test "charts have the scales and lines of the file, and what is usual for it" {
+    let plain = chart_with("bar", "chart:stacked=\"true\"", "", "chart:axis-position=\"3\" chart:interval-major=\"10\" chart:interval-minor-divisor=\"4\"")?
+    assert plain.contains("<c:plotVisOnly val=\"0\"/><c:dispBlanksAs val=\"gap\"/>")
+    let up = between(plain, "<c:valAx>", "</c:valAx>")
+    assert up.contains("<c:crossesAt val=\"3\"/>") && !up.contains("<c:crosses ") && up.contains("<c:majorUnit val=\"10\"/><c:minorUnit val=\"2.5\"/>")
+    let (large, small) = (up.find("<c:majorGridlines>")?, up.find("<c:minorGridlines>")?)
+    assert large < small && times_in(up, "<c:minorGridlines>") == 1
+    // Only the bars stand on each other.
+    assert between(plain, "<c:barChart>", "</c:barChart>").contains("<c:grouping val=\"stacked\"/>")
+    assert between(plain, "<c:lineChart>", "</c:lineChart>").contains("<c:grouping val=\"standard\"/>")
+    let points = chart_with("scatter", "chart:include-hidden-cells=\"false\"", "", "style:rotation-angle=\"90deg\" chart:axis-position=\"0\"")?
+    assert points.contains("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"span\"/>") && points.contains("<a:bodyPr rot=\"-5400000\"")
+    assert points.contains("<c:crosses val=\"autoZero\"/>") && !points.contains("<c:crossesAt")
+    assert chart_with("circle", "chart:angle-offset=\"0deg\"", "", "")?.contains("<c:firstSliceAng val=\"90\"/>")
+}
+
+test "a formula with a name that is a cell in an .xlsx keeps its value" {
+    let formula = "<table:table-cell table:formula=\"of:=MIN1+B.MIN1\" office:value-type=\"float\" office:value=\"3\"/>"
+    let name = "<table:named-expressions><table:named-range table:name=\"MIN1\" table:cell-range-address=\"$$B.$$A$$1\"/></table:named-expressions>"
+    let own = "<table:table table:name=\"B\"><table:table-row>$ONE</table:table-row>${name.replace("$$B", "$$A")}</table:table>"
+    let made = made_of("${table_of("A", row_of("$ONE$formula"))}$own$name")?
+    assert first_sheet(made)?.contains("<f>_MIN1+B!_MIN1</f><v>3</v>")
+    assert times_in(part_of(made, "xl/workbook.xml")?, "<definedName name=\"_MIN1\"") == 2
+    assert made.notes == ["The name \"MIN1\" is now \"_MIN1\", because it is a cell in an .xlsx."]
 }

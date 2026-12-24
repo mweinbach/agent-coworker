@@ -216,22 +216,28 @@ test "sheets are drawn as in Rust" {
     }
 }
 
-/// Many more of them, if Rust wrote them on this computer.
+/// Where many more of them are, if Rust wrote them on this computer.
 const MANY_SHEETS: str = "../target/sheet_layout/"
+
+/// The sheets that Rust wrote on this computer, or else the few that are always there.
+fn many_sheets(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if std.sys.Fs.exists("$MANY_SHEETS$name")? { return std.json.Value.parse(std.sys.Fs.read_text("$MANY_SHEETS$name")?)? }
+    office_fixtures.json("interop/sheet_layout/many_$name")?
+}
 
 test "looks of many random sheets are as in Rust" {
     provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
-        if std.sys.Fs.exists("${MANY_SHEETS}looks.json")? {
-            assert looks_differ(std.json.Value.parse(std.sys.Fs.read_text("${MANY_SHEETS}looks.json")?)?)? == ""
-        }
+        let cases = many_sheets("looks.json")?
+        assert cases.len() > 1
+        assert looks_differ(cases)? == ""
     }
 }
 
 test "many random sheets are drawn as in Rust" {
     provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
-        if std.sys.Fs.exists("${MANY_SHEETS}drawn.json")? {
-            assert drawings_differ(std.json.Value.parse(std.sys.Fs.read_text("${MANY_SHEETS}drawn.json")?)?)? == ""
-        }
+        let cases = many_sheets("drawn.json")?
+        assert cases.len() > 1
+        assert drawings_differ(cases)? == ""
     }
 }
 

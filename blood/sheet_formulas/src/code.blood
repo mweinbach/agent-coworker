@@ -39,7 +39,8 @@ enum Part {
     Spill
     /// The one value that lines up with the formula's cell.
     Single
-    /// A function with `a` arguments, which come before it. `op` is its place in [[FUNCTIONS]].
+    /// A function with `a` arguments, which come before it. `op` is its place in [[FUNCTIONS]]. For `SUMIF` and `AVERAGEIF` with
+    /// the cells to add, `b` is how far before it the argument with the condition's cells is, when that has one part.
     Call
     /// A function that decides which arguments are calculated. They follow in `size` parts, each after an `Arg`.
     Lazy
@@ -342,6 +343,11 @@ fn Code.add_prefix(mut c: Code, raw: str) -> u32 {
     let id = c.prefixes.len().to_u32()
     c.known_prefixes.insert(text, id)
     id
+}
+
+/// The cells that `SUMIF(A1:A9,1,B1)` adds: as many as there are conditions, whatever is written down.
+fn summed_area(range: sheet_model.Area, from: sheet_model.Area) -> sheet_model.Area {
+    sheet_model.Area { top: from.top, left: from.left, bottom: from.top + (range.rows() - 1), right: from.left + (range.cols() - 1) }
 }
 
 fn Code.text(c: Code, id: u32) -> view str { c.texts.get(id) }

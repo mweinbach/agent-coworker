@@ -107,7 +107,7 @@ struct ChartTree {
 fn kind_key(parent: u64, kind: u16) -> u64 { parent << 16 | kind.to_u64() }
 
 /// Reads the records of a chart, and the values it remembers, up to its end.
-fn read_chart(stream: [u8], start: u64) -> ChartTree {
+fn read_chart(stream: [u8], start: u64, letters: Letters) -> ChartTree {
     let tree = ChartTree {}
     let open: Vec<OpenList> = [OpenList {}]
     let depth: u64 = 0
@@ -129,7 +129,7 @@ fn read_chart(stream: [u8], start: u64) -> ChartTree {
         } else if kind == 0x5D {
             tree.has_shapes = true
         } else {
-            let _ = tree.read_value(record)
+            let _ = tree.read_value(record, letters)
             if tree.nodes.len() == MAX_NODES + 2 { break }
             let place = record.place + 4
             let node = tree.nodes.len()
@@ -172,7 +172,7 @@ fn ChartTree.set_children(mut t: ChartTree, parent: u64, first: u64) {
 }
 
 /// Reads a cell of the chart's own memory.
-fn ChartTree.read_value(mut t: ChartTree, record: Record) -> Option<()> {
+fn ChartTree.read_value(mut t: ChartTree, record: Record, letters: Letters) -> Option<()> {
     let r = record.reader()
     if record.kind == CACHE_KIND {
         t.value_kind = r.u16()?
@@ -186,7 +186,10 @@ fn ChartTree.read_value(mut t: ChartTree, record: Record) -> Option<()> {
     match record.kind {
         0x0203 => { point.number = r.f64()? }
         0x027E => { point.number = sheet_older.packed_number(r.u32()?) }
-        _ => { point.text = .Some(r.long_text()?) }
+        _ => {
+            let count = r.len16()?
+            point.text = .Some(letters.read(mut r, count)?)
+        }
     }
     t.value_count += 1
     let key = t.value_kind.to_u32() << 16 | series.to_u32()

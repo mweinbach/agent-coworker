@@ -13,6 +13,8 @@ struct Lookups {
     known: std.BTreeMap<Place, u32>
     columns: Vec<ColumnIndex> = []
     entries: u64 = 0
+    /// The number of rows up to the last one with something in it, by a cell in the first row of the column.
+    ends: std.BTreeMap<Key, u32>
 }
 
 /// The first place of each value in a column.
@@ -22,7 +24,7 @@ struct ColumnIndex { slots: Vec<IndexSlot> }
 @derive(Copy)
 struct IndexSlot { hash: u32, row: u32 }
 
-fn Lookups.new() -> Lookups { Lookups { known: std.BTreeMap.new() } }
+fn Lookups.new() -> Lookups { Lookups { known: std.BTreeMap.new(), ends: std.BTreeMap.new() } }
 
 /// A number for a value that is the same for those that count as equal, or nothing for empty cells and errors.
 fn hash_value(value: sheet_model.Value) -> Option<u64> {
@@ -230,9 +232,10 @@ fn Calc.find_exact(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: she
     let found: Option<u32> = .None
     if how.wildcards {
         if wanted is .Text(text) {
+            // Also without wildcards of its own, `~*` stands for a plain star.
             if text.contains("*") || text.contains("?") || text.contains("~") {
                 let pattern = Pattern.new(text)
-                if pattern.has_wildcards {
+                if pattern.has_wildcards || pattern.parts.len() != std.text.char_count(text) {
                     let steps: u64 = 0
                     c.scan(book, l, wanted) { at, value =>
                         if value is .Text(own) {
@@ -258,44 +261,82 @@ fn Calc.find_exact(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: she
     found
 }
 
-/// Searches values in order for the last one not past `wanted`, halving the line each time.
+/// Searches values in order for the last one not past `wanted`, halving the line each time. The places it looks at are those of
+/// Excel, which shows when the values are not in order after all.
 fn Calc.find_sorted(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, order: SortedLine) -> Option<u32> fails { Stop } {
-    let found: Option<u32> = .None
+    // Nothing after this can match.
+    let used = c.used_len(book, l)?
+    // The place before the first one that is left, plus one.
     let low: u32 = 0
-    let high = l.used_len(book)
+    let high = l.len()
     while low < high {
-        let middle = low + (high - low) / 2
-        // Values of another type do not take part, so look to the left for one that does.
+        let middle = low + (high - low - 1) / 2
+        // Values of another type do not take part, so look to the right for one that does.
         let at = middle
-        let value = c.line_value(book, l, at)?
-        while !same_kind(value, wanted) && at > low {
-            at -= 1
+        let end = std.num.min(high, used)
+        let value: sheet_model.Value = .Empty
+        while at < end {
             value = c.line_value(book, l, at)?
+            if same_kind(value, wanted) { break }
+            at += 1
         }
-        if !same_kind(value, wanted) {
-            low = middle + 1
+        if at >= end {
+            high = middle
             continue
         }
         let result = compare(value, wanted)
-        if result is .Equal || (result is .Less) == (order == .Ascending) {
-            found = .Some(at)
-            low = middle + 1
+        if result is .Equal { return .Some(c.last_of_run(book, l, wanted, at, end)?) }
+        if (result is .Less) == (order == .Ascending) {
+            low = at + 1
         } else {
-            high = at
+            high = if at == middle { at } else { middle }
         }
     }
-    found
+    if low == 0 { .None } else { .Some(low - 1) }
+}
+
+/// Equal values after each other that are looked at one by one. After so many, the others are taken to be in order.
+const MAX_RUN: u32 = 1024
+
+/// The last of the equal values from `first` on.
+fn Calc.last_of_run(mut c: Calc, book: sheet_model.Workbook, l: Line, wanted: sheet_model.Value, first: u32, end: u32) -> u32 fails { Stop } {
+    let at = first
+    while at + 1 < end && at - first < MAX_RUN {
+        if !(compare(c.line_value(book, l, at + 1)?, wanted) is .Equal) { return at }
+        at += 1
+    }
+    let past = end
+    while at + 1 < past {
+        let middle = at + (past - at) / 2
+        if compare(c.line_value(book, l, middle)?, wanted) is .Equal { at = middle } else { past = middle }
+    }
+    at
 }
 
 @derive(Copy, Eq)
 enum SortedLine { Ascending, Descending }
 
-/// Cells after the last stored one are empty and cannot match.
-fn Line.used_len(l: Line, book: sheet_model.Workbook) -> u32 {
+/// How many values the line has up to its last cell with something in it. Without this, looking into a short column beside a
+/// long one goes through all the empty cells below it each time.
+fn Calc.used_len(mut c: Calc, book: sheet_model.Workbook, l: Line) -> u32 fails { Stop } {
     let .Some(place) = l.place else { return l.len() }
     if !l.is_column || place.sheet.to_u64() >= book.sheets.len() { return l.len() }
-    let last = book.sheets[place.sheet.to_u64()].rows.last() ?? return 0
-    std.num.min(l.len(), (last + 1).saturating_sub(place.area.top))
+    let column = Key { sheet: place.sheet, row: 0, col: place.area.left + l.index }
+    let end = c.lookups.ends.get_cloned(column) ?? {
+        let blocks = book.sheets[column.sheet.to_u64()].rows.blocks()
+        let last: u32 = 0
+        let left = blocks.len
+        while left > 0 && last == 0 {
+            left -= 1
+            c.spend(blocks[left].len())?
+            for i in 0..blocks[left].len() {
+                if blocks[left].row(i).cell(column.col) is .Some(cell) { if cell.has_content() { last = blocks[left].number(i) + 1 } }
+            }
+        }
+        c.lookups.ends.insert(column, last)
+        last
+    }
+    std.num.min(l.len(), end.saturating_sub(place.area.top))
 }
 
 /// The search modes of XLOOKUP and XMATCH.
@@ -333,6 +374,8 @@ fn wanted_value(value: sheet_model.Value) -> sheet_model.Value fails { Stop } {
         _ => value.clone()
     }
 }
+
+fn has_wildcard(value: sheet_model.Value) -> bool { if value is .Text(text) { text.contains("*") || text.contains("?") } else { false } }
 
 fn place_number(found: Option<u32>) -> sheet_model.Value fails { Stop } {
     let at = found ?? fail .Error(.Na)
@@ -406,7 +449,10 @@ fn Calc.lookup_operands(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
                 let kind = c.number_of(book, e, args, 2, 1.0)?
                 return c.each(book, e, args[0..1]) { mut c, v => try {
                     let wanted = wanted_value(v[0])?
-                    place_number(if kind == 0.0 { c.find_exact(book, line, wanted, Exact { wildcards: true })? } else { c.find_sorted(book, line, wanted, if kind > 0.0 { .Ascending } else { .Descending })? })?
+                    // Excel takes wildcards for values in order too, so that `MATCH("*",A:A,-1)` finds the last text.
+                    let found: Option<u32> = if kind == 0.0 || has_wildcard(wanted) { c.find_exact(book, line, wanted, Exact { wildcards: true, from_end: kind != 0.0 })? } else { .None }
+                    if found.is_none() && kind != 0.0 { found = c.find_sorted(book, line, wanted, if kind > 0.0 { .Ascending } else { .Descending })? }
+                    place_number(found)?
                 } }?
             }
             let mode = c.number_of(book, e, args, 2, 0.0)?

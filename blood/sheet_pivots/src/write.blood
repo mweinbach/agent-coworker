@@ -310,7 +310,7 @@ fn Markup.line_place(mut m: Markup, place: u32) {
     m.end()
 }
 
-fn push_data_field<F: Formats>(mut m: Markup, field: sheet_model.DataField, mut formats: F) {
+fn push_data_field<F: Formats>(mut m: Markup, pivot: sheet_model.Pivot, field: sheet_model.DataField, mut formats: F) {
     m.start("dataField")
     m.attr("name", sheet_parts.escape_text(field.name))
     m.count("fld", field.field.to_u64())
@@ -318,7 +318,7 @@ fn push_data_field<F: Formats>(mut m: Markup, field: sheet_model.DataField, mut 
     let is_newer = field.show_as.is_in_extension()
     if !is_newer && field.show_as != .Normal { m.attr("showDataAs", field.show_as.file_name()) }
     m.count("baseField", field.base_field.to_u64())
-    m.count("baseItem", match field.base_item { .Previous => PREVIOUS_ITEM, .Next => NEXT_ITEM, .Item(item) => item.to_u64() })
+    m.count("baseItem", match field.base_item { .Previous => PREVIOUS_ITEM, .Next => NEXT_ITEM, .Item(item) => place_of_base(pivot, field, item) })
     if field.format is .Some(format) { m.count("numFmtId", formats.id(format).to_u64()) }
     if is_newer {
         m.start("extLst")
@@ -326,6 +326,12 @@ fn push_data_field<F: Formats>(mut m: Markup, field: sheet_model.DataField, mut 
         m.end()
     }
     m.end()
+}
+
+/// Where the item that others are compared with stands in the list of its field.
+fn place_of_base(pivot: sheet_model.Pivot, field: sheet_model.DataField, item: u32) -> u64 {
+    if !field.show_as.needs_item() { return item.to_u64() }
+    (place_of_item(pivot, field.base_field, item) ?? 0).to_u64()
 }
 
 /// The start of a new definition of a pivot table.
@@ -429,7 +435,7 @@ pub fn write_table<F: Formats>(
     if !pivot.data.is_empty() {
         data.start("dataFields")
         data.count("count", pivot.data.len())
-        for own in pivot.data { push_data_field(mut data, own, mut formats) }
+        for own in pivot.data { push_data_field(mut data, pivot, own, mut formats) }
         data.end()
     }
     put_part(mut x, root, "dataFields", move data, TABLE_ORDER)?
@@ -702,16 +708,22 @@ fn digits(mut out: str, n: u32, width: u64) {
     out.push(text)
 }
 
-/// A date as pivot tables write it.
+/// Days after which the calendar repeats, and their years.
+const CALENDAR_DAYS: f64 = 146_097.0
+const CALENDAR_YEARS: i64 = 400
+
+/// A date as pivot tables write it, which is also what [[serial]] reads.
 pub fn iso_date(serial: f64, date1904: bool) -> str {
-    let .Some(d) = sheet_model.date_parts(serial, date1904, 0) else { return "1900-01-01T00:00:00" }
+    // Cells have a February 29 in 1900 and pivot tables don't, so days before March look like those of a later year.
+    let is_early = !date1904 && serial >= 0.0 && serial < 61.0
+    let shown = if is_early { serial + CALENDAR_DAYS } else { serial }
+    let .Some(d) = sheet_model.date_parts(shown, date1904, 0) else { return "1900-01-01T00:00:00" }
     let out = ""
-    digits(mut out, d.year.to_u32(), 4)
+    digits(mut out, (if is_early { d.year - CALENDAR_YEARS } else { d.year }).to_u32(), 4)
     out.push("-")
     digits(mut out, d.month, 2)
     out.push("-")
-    // The day before January 1, 1900 has no number of its own.
-    digits(mut out, std.num.max(d.day, 1), 2)
+    digits(mut out, d.day, 2)
     out.push("T")
     digits(mut out, d.hour, 2)
     out.push(":")
@@ -793,9 +805,10 @@ fn push_shared_items(mut m: Markup, field: sheet_model.CacheField, number: u32, 
         if !has_text { m.flag("containsString", false) }
         if has_blank { m.flag("containsBlank", true) }
         if kinds > 1 { m.flag("containsMixedTypes", true) }
-        if numbers.is_some() { m.flag("containsNumber", true) }
+        if numbers.is_some() && dates.is_none() { m.flag("containsNumber", true) }
     }
-    if numbers is .Some((low, high)) {
+    // Excel refuses a field that has both the least number and the first date.
+    if dates.is_none() && numbers is .Some((low, high)) {
         if is_whole { m.flag("containsInteger", true) }
         m.number("minValue", low)
         m.number("maxValue", high)
@@ -872,13 +885,15 @@ fn push_steps(mut m: Markup, steps: sheet_model.GroupSteps, date1904: bool) {
     m.start("rangePr")
     if !steps.auto_start { m.flag("autoStart", false) }
     if !steps.auto_end { m.flag("autoEnd", false) }
+    // Excel takes only an end after the start, also when all numbers are the same.
+    let end = if steps.end > steps.start { steps.end } else { steps.start + std.f64.max(steps.interval, 1.0) }
     if steps.by == .Range {
         m.number("startNum", steps.start)
-        m.number("endNum", steps.end)
+        m.number("endNum", end)
     } else {
         m.attr("groupBy", steps.by.name())
         m.attr("startDate", iso_date(steps.start, date1904))
-        m.attr("endDate", iso_date(steps.end, date1904))
+        m.attr("endDate", iso_date(end, date1904))
     }
     if steps.interval != 1.0 { m.number("groupInterval", steps.interval) }
     m.end()

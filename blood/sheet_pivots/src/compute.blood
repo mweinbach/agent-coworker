@@ -259,7 +259,7 @@ struct Shown { value: sheet_model.Value, format: Option<str> = .None }
 
 fn data_name(pivot: sheet_model.Pivot, data: u32) -> str { if data.to_u64() < pivot.data.len() { pivot.data[data.to_u64()].name.clone() } else { "" } }
 
-/// The label of an item: a number or date where the data has one, otherwise text.
+/// The label of an item: a number or date where the data has one, otherwise text, as Excel does it for TRUE and errors too.
 fn Painter.label(p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotCache, level: sheet_model.PivotAxis, place: u32) -> Shown {
     let .Field(field) = level else { return Shown { value: .Text(data_name(pivot, place)) } }
     let items = pivot.fields[field.to_u64()].items.view_of()
@@ -271,14 +271,13 @@ fn Painter.label(p: Painter, pivot: sheet_model.Pivot, cache: sheet_model.PivotC
             let format = item_format(value, own.format)
             return Shown { value: value.value(), format: if format == "General" { .None } else { .Some(format) } }
         }
-        if value is .Bool(_) || value is .Error(_) { return Shown { value: value.value() } }
     }
     Shown { value: .Text(p.labels_of(field).text(pivot, cache, place)) }
 }
 
 /// The number format of an item in a label.
 fn item_format(item: sheet_model.CacheItem, format: str) -> str {
-    if item is .Date(_) && format == "General" { "m/d/yyyy" } else { format.clone() }
+    if item is .Date(v) { sheet_model.date_label_format(format, v) } else { format.clone() }
 }
 
 /// What a total is called.

@@ -203,6 +203,19 @@ fn looks_of_random_sheets() {
     }
 }
 
+/// Some of the sheets that [`many_random_sheets`] writes, for the same tests in Blood where nobody ran it.
+#[test]
+fn some_random_sheets() {
+    if has_fonts() {
+        let looks: Vec<_> = [1136, 1278].map(random_looks).into();
+        expect_lines("many_looks.json", &looks);
+        let drawn: Vec<_> = [1031, 1032]
+            .map(|seed| drawn_case(&cases::random_case(seed)))
+            .into();
+        expect_lines("many_drawn.json", &drawn);
+    }
+}
+
 /// Many more sheets than the fixtures have room for, in `target/sheet_layout/`, where the tests in Blood look for them.
 /// `COWORK_WRITE_SHEET_CASES=300 cargo test -p cowork-office blood_interop::sheet_layout`
 #[test]

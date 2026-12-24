@@ -98,6 +98,13 @@ fn read_block(mut code: Code, rows: sheet_model.Rows, block: sheet_model.Block) 
             for n in p.start.to_u64()..p.start.to_u64() + p.len.to_u64() {
                 let node = code.nodes[n]
                 if node.part == .Cell || node.part == .Area { info.add(LinkedArea { link: node.link, area: node.area(row, col) }) }
+                if node.part == .Call && node.b > 0 {
+                    // Those of names and tables are always looked at.
+                    let (range, from) = (code.nodes[n - node.b.to_u64()], code.nodes[n - 1])
+                    if range.part is .Cell | .Area && from.part is .Cell | .Area {
+                        info.add(LinkedArea { link: from.link, area: summed_area(range.area(row, col), from.area(row, col)) })
+                    }
+                }
             }
         }
     }

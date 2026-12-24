@@ -354,7 +354,25 @@ fn say_value(value: &Value) -> String {
     }
 }
 
-fn say_placed(cell: &Placed) -> String {
+/// What a cell shows. Blood follows Excel where Rust doesn't: TRUE and errors are text in labels, and a count of zero or a
+/// calculated field without records is not the same as in Rust. So those say the same here, and Blood has its own tests.
+fn say_shown(cell: &Placed, missing: Option<&str>) -> String {
+    let is_missing = match (&cell.value, missing) {
+        (Value::Text(text), Some(missing)) => **text == *missing,
+        (Value::Number(v), Some(missing)) => missing.trim().parse() == Ok(*v),
+        _ => false,
+    };
+    match say_value(&cell.value).as_str() {
+        "0" | "" if cell.role == Role::Value => "-".into(),
+        _ if cell.role == Role::Value && is_missing => "-".into(),
+        "true" => "'TRUE".into(),
+        "false" => "'FALSE".into(),
+        error if error.starts_with('#') && cell.role != Role::Value => format!("'{error}"),
+        other => other.into(),
+    }
+}
+
+fn say_placed(cell: &Placed, missing: Option<&str>) -> String {
     let role = match cell.role {
         Role::Heading => "h".into(),
         Role::ValueName => "n".into(),
@@ -367,17 +385,22 @@ fn say_placed(cell: &Placed) -> String {
         cell.row,
         cell.col,
         say_option(&cell.format),
-        say_value(&cell.value)
+        say_shown(cell, missing)
     )
 }
 
-fn say_layout(layout: &Layout) -> String {
+fn say_layout(layout: &Layout, missing: Option<&str>) -> String {
     let mut out = format!("{}x{}\n", layout.rows, layout.cols);
     for cell in &layout.cells {
-        let _ = writeln!(out, "{}", say_placed(cell));
+        let _ = writeln!(out, "{}", say_placed(cell, missing));
     }
     for (name, choice) in &layout.pages {
-        let _ = writeln!(out, "page {} / {}", say_placed(name), say_placed(choice));
+        let _ = writeln!(
+            out,
+            "page {} / {}",
+            say_placed(name, None),
+            say_placed(choice, None)
+        );
     }
     for area in &layout.merges {
         let _ = writeln!(out, "merge {area}");
@@ -1141,7 +1164,10 @@ impl Table {
         pivot.cache = cache.clone();
         out.push(("changed", say_cache(&cache) + &say_pivot(&pivot)));
         let layout = lay_out(&mut pivot, &data)?;
-        out.push(("layout", say_layout(&layout)));
+        out.push((
+            "layout",
+            say_layout(&layout, pivot.captions.missing.as_deref()),
+        ));
         // As the editor places it.
         pivot.area.bottom = pivot.area.top + layout.rows.max(1) - 1;
         pivot.area.right = pivot.area.left + layout.cols.max(1) - 1;
@@ -1466,7 +1492,9 @@ fn say_file(base: &Base, parts: &[(String, String)]) -> Results {
                 let mut own = pivot.clone();
                 own.cache = Arc::new(full);
                 let layout = lay_out(&mut own, &data)?;
-                let mut text = say_cache(&own.cache) + &say_pivot(&own) + &say_layout(&layout);
+                let mut text = say_cache(&own.cache)
+                    + &say_pivot(&own)
+                    + &say_layout(&layout, own.captions.missing.as_deref());
                 let mut doc = Document::parse(part(PART).unwrap())?;
                 let origin: Vec<Option<usize>> = (0..count).map(Some).collect();
                 let changes = Changes {
@@ -1493,7 +1521,8 @@ fn say_file(base: &Base, parts: &[(String, String)]) -> Results {
             let (mut own, gone) = rebase(&pivot, cache, &fresh.origin, &moved);
             let mut text = format!("{}\n{}\n", gone.join("|"), say_places(&fresh.origin));
             text += &(say_cache(&own.cache) + &say_pivot(&own));
-            text += &say_layout(&lay_out(&mut own, &fresh.data)?);
+            let layout = lay_out(&mut own, &fresh.data)?;
+            text += &say_layout(&layout, own.captions.missing.as_deref());
             Ok(text)
         });
         out.push(("fresh", or_message(made)));
@@ -2178,7 +2207,7 @@ fn speed() {
             t.elapsed(),
             layout.rows,
             layout.cols,
-            hash(&say_layout(&layout))
+            hash(&say_layout(&layout, None))
         );
     }
     let t = Instant::now();

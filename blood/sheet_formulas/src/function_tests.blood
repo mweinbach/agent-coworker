@@ -403,6 +403,67 @@ test "lookups" {
     ])?
 }
 
+/// The cases and results are those that Excel saved in the test workbooks of Apache POI.
+test "values that are not in order are looked up where Excel looks" {
+    check_all([
+        ("MATCH(33,{33;33;33;33;100;33;33;33;33;33},1)", "4")
+        ("VLOOKUP(33,{33,\"r0\";33,\"r1\";33,\"r2\";33,\"r3\";100,\"r4\";33,\"r5\";33,\"r6\";33,\"r7\"},2)", "\"r3\"")
+        ("MATCH(33,{33;33;33;33;33;33;33;33;33;33},1)", "10")
+        ("MATCH(3,{1;\"x\";3;\"y\";5},1)", "3")
+        ("MATCH(4,{1;\"x\";3;\"y\";5},1)", "3")
+        ("MATCH(4,{5;\"x\";3;\"y\";1},-1)", "1")
+        ("MATCH(9,F:F)", "4")
+        ("MATCH(\"zz\",A:A)", "6")
+    ])?
+}
+
+test "stars and question marks in a text to look up" {
+    check_all([
+        ("VLOOKUP(\"3~*2=6\",{\"3x2=6\",1;\"3*2=6\",2},2,FALSE)", "2")
+        ("MATCH(\"~~a\",{\"b\",\"~a\"},0)", "2")
+        ("MATCH(\"??eg\",{\"Albert\",\"Charles\",\"Ed\",\"Greg\",\"Ian\",\"Cedric\"},-1)", "4")
+        ("MATCH(\"*\",A:A,-1)", "6")
+    ])?
+}
+
+test "a formula inside of an area with several rows and columns uses its own cell of it" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets = []
+    add_sheet(mut book, "Data", ["E1: 1", "F1: 2", "E2: 3", "F2: 4"])
+    add_sheet(mut book, "Other", ["A1: =A+1", "B2: =A+1", "C3: =A+1"])
+    book.names.push(sheet_model.DefinedName { name: "A", formula: "Data!$$E$$1:$$F$$2" })
+    book.names.push(sheet_model.DefinedName { name: "Same", formula: "Third!$$A$$1:$$B$$2" })
+    add_sheet(mut book, "Third", ["A1: 10", "B1: 20", "A2: 30", "B2: 40"])
+    book.sheets[1].rows.set_formula(0, 1, "Same*2")
+    book.sheets[1].rows.set_formula(1, 0, "@Same*2")
+    let _ = all_of(mut book)
+    assert shown_value(book.sheets[1].value(0, 1)) == "40"
+    assert shown_value(book.sheets[1].value(1, 0)) == "60"
+    assert shown_value(book.sheets[1].value(2, 2)) == "#VALUE!"
+}
+
+test "an order without a value finds no empty text" {
+    let book = sales()
+    book.sheets[0].rows.set_formula(6, 0, "\"\"")
+    book.sheets[0].rows.set_formula(7, 0, "COUNTIF(A2:A7,\">=\")")
+    book.sheets[0].rows.set_formula(8, 0, "COUNTIF(A7,\">=\"&Z99)")
+    let _ = all_of(mut book)
+    assert shown_at(book, 8, 0) == "0"
+}
+
+/// Each formula went through all the empty cells below the short column.
+test "looking into a short column beside a long one is quick" {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets = []
+    add_sheet(mut book, "Data", [])
+    for i in 0..40_000u32 { book.sheets[0].rows.set_value(i, 5, .Number(1.0)) }
+    for i in 0..20u32 { book.sheets[0].rows.set_value(i, 0, .Number(i.to_f64())) }
+    for i in 0..2_000u32 { book.sheets[0].rows.set_formula(i, 2, "MATCH(F${i + 1}+10,A:A)") }
+    let outcome = all_with_little_work(mut book)
+    assert outcome.kept.len() == 0
+    assert shown_at(book, 1_999, 2) == "12"
+}
+
 test "arrays" {
     check_all([
         ("FILTER(A2:B5,B2:B5>15)", "\"South\",20;\"East\",30;\"north\",40")
@@ -593,4 +654,23 @@ test "finance" {
         ("EFFECT(0.0525,4)", "0.053542667")
         ("CUMIPMT(0.09/12,360,125000,13,24,0)", "-11135.232130751")
     ])?
+}
+
+test "days in texts count from 1904 where the workbook does" {
+    // The second of January 2020 is day 42370 there, and 43832 in other workbooks.
+    let formulas: [str; 12] = [
+        "=A1+0", "=-A1", "=C1-A1", "=YEAR(A1)", "=VALUE(A1)", "=TEXT(A1,\"yyyy\")", "=DATEVALUE(A1)-A1"
+        "=SUMIF(C1:C2,\">=1/2/2020\",D1:D2)", "=COUNTIF(A1:A2,C1)", "=SUMIFS(D1:D2,C1:C2,\"<\"&A1)", "=MAX(\"1/2/2020\",1)", "=NETWORKDAYS(A1,C1)"
+    ]
+    for from_1904 in [true, false] {
+        let day: f64 = if from_1904 { 42370.0 } else { 43832.0 }
+        let book = sheet_with(["A1: 1/2/2020", "C1: ${day.to_u64()}", "C2: ${day.to_u64() - 1}", "D1: 10", "D2: 5"])
+        book.date1904 = from_1904
+        for i in 0..formulas.len() { put_text(mut book, 0, "F${i + 1}", formulas[i]) }
+        let _ = all_of(mut book)
+        let made: Vec<str> = []
+        for row in 0..formulas.len().to_u32() { made.push(shown_at(book, row, 5)) }
+        let n = day.to_u64()
+        assert std.text.join(made, " ") == "$n -$n 0 2020 $n \"2020\" 0 10 1 5 $n 1"
+    }
 }

@@ -930,7 +930,7 @@ const CHART_RECORDS: [(u16, &[Layout]); 11] = [
     (
         0x101D,
         &[
-            (0x101F, "dddddf"),
+            (0x101F, "dddddn"),
             (0x1020, "wwwf"),
             (0x101E, "bbbbiiiiifww"),
             (0x1021, "v"),
@@ -939,7 +939,7 @@ const CHART_RECORDS: [(u16, &[Layout]); 11] = [
             (0x1007, "iwwf"),
             (0x104E, "w"),
             (0x1026, "w"),
-            (0x1062, "wwwwwwwwf"),
+            (0x1062, "wwwwwwwwl"),
             (0x0856, "wwwww"),
             (0x0857, "wwwdf"),
             (0x100A, "iiwfww"),
@@ -1229,6 +1229,15 @@ impl Noise {
                 'w' => out.extend((self.number() as u16).to_le_bytes()),
                 'i' => out.extend(self.number().to_le_bytes()),
                 'f' => out.extend((self.pick(0x1_0000) as u16).to_le_bytes()),
+                // The flags of an axis with numbers. A logarithmic one chooses its steps and its crossing
+                // itself, where Rust forgets that the file has powers of ten.
+                'n' => {
+                    let flags = self.pick(0x1_0000) as u16;
+                    let more = if flags & 0x20 == 0 { 0 } else { 0x1C };
+                    out.extend((flags | more).to_le_bytes());
+                }
+                // The flags of an axis that has no dates. Rust takes their months and years for days.
+                'l' => out.extend((self.pick(0x1_0000) as u16 & !0x10).to_le_bytes()),
                 'g' => {
                     let flags = self.pick(0x1_0000) << 16 | self.pick(0x1_0000);
                     out.extend((flags as u32).to_le_bytes());
@@ -1379,6 +1388,13 @@ impl Noise {
         let is_built_in = self.pick(3) == 0;
         let mut name = Vec::new();
         self.text(&mut name, 1, true);
+        // Blood gives names that are cells an underscore, so there is none here.
+        let end = name.len() - 1;
+        if name.ends_with(b"A1") {
+            name[end] = b'b';
+        } else if name.ends_with(b"A\x001\0") {
+            name[end - 1] = b'b';
+        }
         if is_built_in {
             let own = self.of(&[6, 7, 13, 13, 1, 20]);
             name = if self.is_old {

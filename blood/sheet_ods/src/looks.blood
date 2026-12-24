@@ -106,7 +106,7 @@ fn horizontal_of(props: Props) -> Option<u8> {
 /// How far text is turned, as Excel counts it: on from 90 for text that goes down.
 fn rotation_of(props: Props) -> u16 {
     if props.is("style:direction", "ttb") { return 255 }
-    let turn = (props.number("style:rotation-angle") ?? 0.0).rem_euclid(360.0).round().to_u16()
+    let turn = (props.angle("style:rotation-angle") ?? 0.0).rem_euclid(360.0).round().to_u16()
     if turn <= 90 { return turn }
     if turn <= 180 { return 90 }
     if turn <= 270 { 180 } else { 450 - turn }

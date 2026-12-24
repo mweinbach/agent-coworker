@@ -7,13 +7,11 @@ const MAX_HANDLES: u64 = 64
 /// Characters of the longest text that Excel allows in a shape.
 const MAX_SHAPE_TEXT: u64 = 32767
 
-fn fill_of(x: office_files.Xml, id: office_files.NodeId, palette: Palette) -> Option<drawing.Color> {
-    palette.drawing_color(x, x.child(id, "solidFill")?)
-}
-
-/// A color that the style of a shape names.
+/// A color that the style of a shape names. The fill and the line with the number 0 are none, whatever color stands there.
 fn style_color(x: office_files.Xml, id: office_files.NodeId, name: str, palette: Palette) -> Option<drawing.Color> {
-    palette.drawing_color(x, x.child(x.child(id, "style")?, name)?)
+    let own = x.child(x.child(id, "style")?, name)?
+    if x.attr(own, "idx") == .Some("0") { return .None }
+    palette.drawing_color(x, own)
 }
 
 /// The type of an end of a line, when it has one.
@@ -40,12 +38,12 @@ pub fn read_shape(x: office_files.Xml, id: office_files.NodeId, palette: Palette
             if x.child(geometry, "avLst") is .Some(list) { shape.handles = read_handles(x, list) }
         }
         if !shape.is_line && x.child(properties, "noFill").is_none() {
-            shape.fill = fill_of(x, properties, palette)
+            shape.fill = palette.fill_color(x, properties)
             if shape.fill.is_none() { shape.fill = style_color(x, id, "fillRef", palette) }
         }
         shape.transparency = transparency_of(x, properties) ?? 0.0
         if x.child(properties, "ln") is .Some(line) {
-            if x.child(line, "noFill").is_some() { shape.line = .None } else if fill_of(x, line, palette) is .Some(color) { shape.line = .Some(color) }
+            if x.child(line, "noFill").is_some() { shape.line = .None } else if palette.fill_color(x, line) is .Some(color) { shape.line = .Some(color) }
             if x.number(line, "w") is .Some(width) { shape.weight = std.f64.clamp(width / EMU_PER_POINT, 0.0, 200.0) }
             if x.val(line, "prstDash") is .Some(dash) && dash != "solid" { shape.dash = .Some(short_name(move dash)) }
             shape.arrow_at_start = has_arrow(x, line, "headEnd")
@@ -103,7 +101,7 @@ fn read_letters(x: office_files.Xml, look: office_files.NodeId, palette: Palette
     shape.italic = is_on(x, look, "i", false)
     shape.underline = (x.attr(look, "u") ?? "none") != "none"
     if x.number(look, "sz") is .Some(size) { shape.size = .Some(std.f64.clamp(size / 100.0, 1.0, 400.0)) }
-    shape.color = fill_of(x, look, palette)
+    shape.color = palette.fill_color(x, look)
     if x.child(look, "latin") is .Some(latin) && x.attr(latin, "typeface") is .Some(font) && !font.starts_with("+") {
         shape.font = .Some(short_name(move font))
     }

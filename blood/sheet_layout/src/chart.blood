@@ -31,20 +31,79 @@ fn series_color(theme: sheet_model.Theme, index: u64) -> drawing.Color {
 @derive(Copy)
 struct ChartCells { sheet: u64, area: sheet_model.Area }
 
-fn cells_of(book: sheet_model.Workbook, reference: str, mut left: u64) -> Option<ChartCells> {
-    let parts = try sheet_parts.split_range(reference)
-    let .Ok(range) = parts else { return .None }
-    let .Some(name) = range.sheet else { return .None }
-    let .Some(sheet) = book.sheet_index(name) else { return .None }
-    let .Some(area) = sheet_model.Area.parse(range.cells) else { return .None }
-    if area.cells() > MAX_POINTS {
-        let .Some(used) = book.sheets[sheet.to_u64()].used_area() else { return .None }
-        let .Some(part) = area.intersect(used) else { return .None }
-        area = part
-    }
+/// Names inside of names, and areas in one reference.
+const MAX_NAME_STEPS: u64 = 8
+const MAX_REFERENCE_AREAS: u64 = 1_000
+
+fn one_area(book: sheet_model.Workbook, sheet: u64, cells: str, mut left: u64) -> Option<ChartCells> {
+    let area = sheet_model.Area.parse(cells)?
+    if area.cells() > MAX_POINTS { area = area.intersect(book.sheets[sheet].used_area()?)? }
     if area.cells() > std.num.min(MAX_POINTS, left) { return .None }
     left -= area.cells()
-    .Some(ChartCells { sheet: sheet.to_u64(), area })
+    .Some(ChartCells { sheet, area })
+}
+
+/// The parts of a reference to several areas, such as `(Data!A1:A3,'x,y'!B1)`.
+fn reference_parts(reference: str) -> Vec<str> {
+    let text = reference.trim()
+    if !text.starts_with("(") || !text.ends_with(")") || text.len() < 2 { return ["$text"] }
+    let inner = text[1..text.len() - 1]
+    let out: Vec<str> = []
+    let (from, is_quoted) = (0u64, false)
+    for i in 0..inner.len() {
+        if inner.byte(i) == '\'' { is_quoted = !is_quoted }
+        if inner.byte(i) != ',' || is_quoted { continue }
+        out.push("${inner[from..i]}")
+        from = i + 1
+    }
+    out.push("${inner[from..inner.len()]}")
+    out
+}
+
+/// What a name stands for: that of the sheet, or else that of the workbook.
+fn name_formula(book: sheet_model.Workbook, sheet: Option<u32>, name: str) -> Option<str> {
+    let own = std.text.lower(name)
+    let found: Option<str> = .None
+    for n in book.names {
+        if std.text.lower(n.name) != own { continue }
+        if n.sheet.is_some() && n.sheet == sheet { return .Some(n.formula.clone()) }
+        if n.sheet.is_none() { found = .Some(n.formula.clone()) }
+    }
+    found
+}
+
+/// The cells of a reference, which may have several areas or be a name. None when it can't be followed.
+fn cells_of(book: sheet_model.Workbook, reference: str, mut left: u64) -> Option<Vec<ChartCells>> {
+    let own = reference.clone()
+    for _ in 0..MAX_NAME_STEPS {
+        let parts = reference_parts(own)
+        if parts.len() > MAX_REFERENCE_AREAS { return .None }
+        let out: Vec<ChartCells> = []
+        let next: Option<str> = .None
+        for part in parts {
+            let split = try sheet_parts.split_range(part)
+            let .Ok(range) = split else { return .None }
+            let sheet: Option<u32> = .None
+            if range.sheet is .Some(name) {
+                sheet = book.sheet_index(name)
+                // Names of the whole workbook stand behind this.
+                if sheet.is_none() && name != "[0]" { return .None }
+            }
+            if sheet is .Some(at) {
+                if one_area(book, at.to_u64(), range.cells, mut left) is .Some(cells) {
+                    out.push(cells)
+                    continue
+                }
+                if sheet_model.Area.parse(range.cells).is_some() { return .None }
+            }
+            if parts.len() > 1 { return .None }
+            next = name_formula(book, sheet, range.cells)
+        }
+        let .Some(formula) = next else { return if out.is_empty() { .None } else { .Some(out) } }
+        let text = formula.trim()
+        own = if text.starts_with("=") { "${text[1..text.len()]}" } else { "$text" }
+    }
+    .None
 }
 
 fn is_hidden_row(rows: sheet_model.Rows, row: u32) -> bool {
@@ -52,73 +111,145 @@ fn is_hidden_row(rows: sheet_model.Rows, row: u32) -> bool {
     data.hidden
 }
 
+/// The rows and columns of an area whose cells count in a chart.
+struct ShownLines { rows: Vec<u32>, cols: Vec<u32> }
+
+fn ChartCells.shown(c: ChartCells, book: sheet_model.Workbook, all: bool) -> ShownLines {
+    let sheet = book.sheets[c.sheet]
+    let out = ShownLines { rows: [], cols: [] }
+    for row in c.area.top..=c.area.bottom { if all || !is_hidden_row(sheet.rows, row) { out.rows.push(row) } }
+    for col in c.area.left..=c.area.right {
+        let is_hidden = if sheet.column(col) is .Some(span) { span.hidden } else { false }
+        if all || !is_hidden { out.cols.push(col) }
+    }
+    out
+}
+
 fn shown_cell(book: sheet_model.Workbook, sheet: sheet_model.Sheet, row: u32, col: u32, mut formats: sheet_model.FormatCache) -> str {
     let .Some(cell) = sheet.cell(row, col) else { return "" }
     book.shown(sheet, cell, mut formats).text
 }
 
-/// The texts in one column of the cells, or in all.
-fn texts_of(book: sheet_model.Workbook, cells: ChartCells, from: u32, mut formats: sheet_model.FormatCache) -> Vec<str> {
-    let sheet = book.sheets[cells.sheet]
-    let out: Vec<str> = []
-    for row in cells.area.top..=cells.area.bottom {
-        if is_hidden_row(sheet.rows, row) { continue }
-        for col in from..=cells.area.right { out.push(shown_cell(book, sheet, row, col, mut formats)) }
-    }
-    out
-}
+/// Which cells of names in several rows or columns are shown: those next to the values.
+@derive(Copy, Eq)
+enum NameCells { All, LastColumn, LastRow }
 
-fn values_of(book: sheet_model.Workbook, cells: ChartCells) -> Vec<Option<f64>> {
-    let rows = book.sheets[cells.sheet].rows
-    let out: Vec<Option<f64>> = []
-    for row in cells.area.top..=cells.area.bottom {
-        if is_hidden_row(rows, row) { continue }
-        for col in cells.area.left..=cells.area.right {
-            out.push(if rows.cell(row, col) is .Some(cell) { rows.value(cell).as_number() } else { .None })
+fn texts_of(book: sheet_model.Workbook, all: [ChartCells], shows_hidden: bool, which: NameCells, mut formats: sheet_model.FormatCache) -> Vec<str> {
+    let out: Vec<str> = []
+    for cells in all {
+        let sheet = book.sheets[cells.sheet]
+        let lines = cells.shown(book, shows_hidden)
+        for row in lines.rows {
+            if which == .LastRow && row != cells.area.bottom { continue }
+            for col in lines.cols {
+                if which == .LastColumn && col != cells.area.right { continue }
+                out.push(shown_cell(book, sheet, row, col, mut formats))
+            }
         }
     }
     out
 }
 
-/// The chart with the values that its cells have now. Those in the file stay where a reference can't be followed. Rows that
-/// are hidden have no points.
+/// The text of a title or name. Those in hidden cells are shown too.
+fn title_of(book: sheet_model.Workbook, reference: str, mut formats: sheet_model.FormatCache, mut left: u64) -> Option<str> {
+    let cells = cells_of(book, reference, mut left)?
+    .Some("${std.text.join(texts_of(book, cells, true, .All, mut formats), " ").trim()}")
+}
+
+/// The numbers in cells. `blank` stands for a cell without anything.
+fn values_of(book: sheet_model.Workbook, all: [ChartCells], shows_hidden: bool, blank: Option<f64>) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for cells in all {
+        let rows = book.sheets[cells.sheet].rows
+        let lines = cells.shown(book, shows_hidden)
+        for row in lines.rows {
+            for col in lines.cols {
+                let .Some(cell) = rows.cell(row, col) else {
+                    out.push(blank)
+                    continue
+                }
+                let value = rows.value(cell)
+                out.push(if value is .Empty { blank } else { value.as_number() })
+            }
+        }
+    }
+    out
+}
+
+fn renew_title(mut axis: sheet_model.ChartAxis, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut left: u64) {
+    let .Some(source) = axis.title_ref else { return }
+    if title_of(book, source, mut formats, mut left) is .Some(title) { axis.title = title }
+}
+
+/// The chart with the values that its cells have now. Those in the file stay where a reference can't be followed. Rows and
+/// columns that are hidden have no points, and a series with nothing else isn't there, unless the chart shows them.
 pub fn resolve_chart(chart: sheet_model.Chart, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> sheet_model.Chart {
     let own = chart.clone()
     let left = MAX_CHART_CELLS
-    for p in 0..own.plots.len() {
-        for s in 0..own.plots[p].series.len() {
-            resolve_series(mut own.plots[p].series[s], book, mut formats, mut left)
+    if own.title_ref is .Some(source) { own.title = title_of(book, source, mut formats, mut left) ?? own.title }
+    renew_title(mut own.category_axis, book, mut formats, mut left)
+    renew_title(mut own.value_axis, book, mut formats, mut left)
+    renew_title(mut own.second_axis, book, mut formats, mut left)
+    let index: u64 = 0
+    for plot in mut own.plots {
+        let blank: Option<f64> = if chart.blanks == .Zero && !(plot.kind is .Pie(_)) { .Some(0.0) } else { .None }
+        let kept: Vec<sheet_model.Series> = []
+        for s in std.mem.take(mut plot.series) {
+            let series = s.clone()
+            if series.index.is_none() { series.index = .Some(index) }
+            index += 1
+            if resolve_series(mut series, book, chart.shows_hidden, blank, mut formats, mut left) { kept.push(series) }
         }
+        plot.series = kept
     }
     own
 }
 
-fn resolve_series(mut s: sheet_model.Series, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut left: u64) {
-    if s.name_ref is .Some(reference) {
-        if cells_of(book, reference, mut left) is .Some(cells) {
-            s.name = std.text.join(texts_of(book, cells, cells.area.left, mut formats), " ").trim()
-        }
-    }
+/// Whether there is something to show of a series.
+fn resolve_series(
+    mut s: sheet_model.Series
+    book: sheet_model.Workbook
+    shows_hidden: bool
+    blank: Option<f64>
+    mut formats: sheet_model.FormatCache
+    mut left: u64
+) -> bool {
+    if s.name_ref is .Some(reference) { s.name = title_of(book, reference, mut formats, mut left) ?? s.name }
+    // Whether the values stand next to each other in one row.
+    let is_across: Option<bool> = .None
     if s.values_ref is .Some(reference) {
         if cells_of(book, reference, mut left) is .Some(cells) {
-            s.values = values_of(book, cells)
+            s.values = values_of(book, cells, shows_hidden, blank)
+            if s.values.is_empty() { return false }
+            let first = cells[0]
+            if first.area.cells() > 1 { is_across = .Some(first.area.rows() == 1) }
             if s.format.is_empty() {
-                let sheet = book.sheets[cells.sheet]
-                s.format = book.style(sheet.style_at(cells.area.top, cells.area.left)).number_format.clone()
+                let sheet = book.sheets[first.sheet]
+                s.format = book.style(sheet.style_at(first.area.top, first.area.left)).number_format.clone()
             }
         }
     }
     if s.categories_ref is .Some(reference) {
         if cells_of(book, reference, mut left) is .Some(cells) {
-            let xs = values_of(book, cells)
-            // Labels in several columns are shown by the innermost one.
-            let columns = cells.area.cols().to_u64()
-            let is_deep = columns > 1 && xs.len() / columns == s.values.len()
-            s.categories = texts_of(book, cells, if is_deep { cells.area.right } else { cells.area.left }, mut formats)
+            let xs = values_of(book, cells, shows_hidden, .None)
+            let (rows, columns) = (cells[0].area.rows(), cells[0].area.cols())
+            // Labels in several lines are shown by the innermost one.
+            let which: NameCells = if rows > 1 && is_across == .Some(true) {
+                .LastRow
+            } else if columns > 1 && is_across != .Some(true) && xs.len() > s.values.len() {
+                .LastColumn
+            } else {
+                .All
+            }
+            s.categories = texts_of(book, cells, shows_hidden, which, mut formats)
             s.xs = xs
         }
     }
+    true
 }
+
+/// What a slice of a round chart stands for. Those below zero are as large as others.
+fn slice_at(values: [Option<f64>], index: u64) -> f64 { std.f64.abs(value_at(values, index) ?? 0.0) }
 
 /// The values along one axis.
 struct Scale {
@@ -128,6 +259,8 @@ struct Scale {
     /// The base of a scale with even factors. Its limits and steps are powers of it then.
     log: Option<f64> = .None
     format: str
+    /// Whether the lowest value is at the other end.
+    reversed: bool = false
 }
 
 /// The lowest and highest value of what an axis has to show.
@@ -158,7 +291,7 @@ fn Scale.new(axis: sheet_model.ChartAxis, extent: Extent, room: f64, format: str
             if own_max is .Some(v) { if v > 0.0 { most = v } }
             let min = std.f64.floor(log_of(least, base) + 1e-9)
             let max = std.f64.ceil(log_of(most, base) - 1e-9)
-            return Scale { min, max: std.f64.max(max, min + 1.0), step: 1.0, log: .Some(base), format: own_format }
+            return Scale { min, max: std.f64.max(max, min + 1.0), step: 1.0, log: .Some(base), format: own_format, reversed: axis.reversed }
         }
     }
     low = own_min ?? low
@@ -186,7 +319,7 @@ fn Scale.new(axis: sheet_model.ChartAxis, extent: Extent, room: f64, format: str
         let edge = if high > 0.0 { high + around } else { high }
         std.f64.ceil(edge / step) * step
     }
-    Scale { min, max: if max > min { max } else { std.f64.max(min + step, high) }, step, format: own_format }
+    Scale { min, max: if max > min { max } else { std.f64.max(min + step, high) }, step, format: own_format, reversed: axis.reversed }
 }
 
 /// How far along the axis a value is, from 0 to 1.
@@ -195,6 +328,9 @@ fn Scale.part(s: Scale, value: f64) -> f64 {
     if s.log is .Some(base) { own = if value > 0.0 { log_of(value, base) } else { s.min } }
     within((own - s.min) / (s.max - s.min), 0.0, 1.0, 0.0)
 }
+
+/// The same from the end where the axis starts.
+fn Scale.along(s: Scale, value: f64) -> f64 { if s.reversed { 1.0 - s.part(value) } else { s.part(value) } }
 
 fn Scale.ticks(s: Scale) -> Vec<f64> {
     let first = std.f64.ceil(s.min / s.step - 1e-9)
@@ -332,7 +468,7 @@ fn colors_of(chart: sheet_model.Chart, theme: sheet_model.Theme) -> Vec<Vec<draw
     for plot in chart.plots {
         let own: Vec<drawing.Color> = []
         for s in plot.series {
-            own.push(s.color ?? series_color(theme, index))
+            own.push(s.color ?? series_color(theme, s.index ?? index))
             index += 1
         }
         out.push(own)

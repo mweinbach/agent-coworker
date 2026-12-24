@@ -161,6 +161,36 @@ test "shapes" {
     assert setup.link == .Some(sheet_model.DrawingLink { target: "#Data!A1", tip: "T" })
 }
 
+test "shapes have the colors of Excel" {
+    let palette = Palette.new(new_theme())
+    let own = "<sp><spPr><prstGeom prst=\"rect\"/></spPr><style><lnRef idx=\"2\"><schemeClr val=\"accent1\"><shade val=\"50000\"/></schemeClr></lnRef><fillRef idx=\"1\"><schemeClr val=\"accent1\"/></fillRef></style></sp>"
+    let x = sheet_xml(own)?
+    let shape = read_shape(x, x.root(), palette)
+    assert shape.fill == hex("4472C4") && shape.line == hex("2F528F")
+    // Text boxes name black for the line and the fill that they don't have.
+    let bare = sheet_xml(own.replace("idx=\"2\"", "idx=\"0\"").replace("idx=\"1\"", "idx=\"0\""))?
+    let plain = read_shape(bare, bare.root(), palette)
+    assert plain.fill.is_none() && plain.line.is_none()
+    let stops = "<spPr><gradFill><gsLst><gs pos=\"0\"><srgbClr val=\"FF0000\"/></gs><gs pos=\"100000\"><srgbClr val=\"0000FF\"/></gs></gsLst></gradFill>"
+    let y = sheet_xml(own.replace("<spPr>", stops))?
+    assert read_shape(y, y.root(), palette).fill == hex("800080")
+}
+
+test "charts say which cells and labels they show" {
+    let labels = "<dLbls><numFmt formatCode=\"0.0%\" sourceLinked=\"0\"/><showPercent val=\"1\"/></dLbls>"
+    let series = "<ser><idx val=\"4\"/><tx><strRef><f>Data!B1</f></strRef></tx></ser>"
+    let text = "<c><chart><plotArea><pieChart>$series$labels</pieChart><valAx><title><tx><strRef><f>Data!C1</f></strRef></tx></title></valAx></plotArea><plotVisOnly val=\"0\"/><dispBlanksAs val=\"span\"/></chart></c>"
+    let x = sheet_xml(text)?
+    let chart = read_chart(x, x.root(), "", Palette.new(sheet_model.Theme.usual()))
+    assert chart.shows_hidden && chart.blanks == .Joined && chart.title_ref == .Some("Data!B1")
+    let s = chart.plots[0].series[0].clone()
+    assert s.labels && s.percent_labels && s.label_format == "0.0%" && s.index == .Some(4)
+    // A series without labels stays without them.
+    let y = sheet_xml(text.replace("</tx></ser>", "</tx><dLbls><showVal val=\"0\"/></dLbls></ser>").replace("<plotVisOnly val=\"0\"/>", ""))?
+    let other = read_chart(y, y.root(), "", Palette.new(sheet_model.Theme.usual()))
+    assert !other.shows_hidden && !other.plots[0].series[0].labels && !other.plots[0].series[0].percent_labels
+}
+
 test "drawings are read from a package" {
     let anchor = "<from><col>1</col><colOff>12700</colOff><row>99999999</row><rowOff>0</rowOff></from><to><col>3</col><row>-4</row></to>"
     let drawing_part = "<wsDr><twoCellAnchor editAs=\"oneCell\">$anchor<pic><nvPicPr><cNvPr name=\"P\" hidden=\"1\"/></nvPicPr><blipFill><blip r:embed=\"rId1\"/><srcRect l=\"10000\"/></blipFill></pic></twoCellAnchor><absoluteAnchor><pos x=\"12700\" y=\"0\"/><ext cx=\"25400\" cy=\"1e99\"/><graphicFrame><nvGraphicFramePr><cNvPr name=\"C\"/></nvGraphicFramePr><graphic><graphicData><chart r:id=\"rId2\"/></graphicData></graphic></graphicFrame></absoluteAnchor><twoCellAnchor><AlternateContent><Choice><graphicFrame><nvGraphicFramePr><cNvPr name=\"S\"/></nvGraphicFramePr><graphic><graphicData><slicer name=\"Region_x0020_1\"/></graphicData></graphic></graphicFrame></Choice><Fallback><sp/></Fallback></AlternateContent></twoCellAnchor><twoCellAnchor><grpSp/></twoCellAnchor><twoCellAnchor/></wsDr>"
@@ -193,6 +223,10 @@ test "notes with their boxes and conversations" {
     read_boxes(boxes, boxes.root(), mut sheet)
     assert !sheet.comments[0].is_shown && sheet.comments[0].size == .Some(sheet_model.Size { width: 100.0, height: 50.0 })
     assert sheet.comments[1].is_shown && sheet.comments[1].size.is_none()
+    // As openpyxl writes them.
+    let other = sheet_xml("<xml><shape style=\"width:200px;height:1in\"><ClientData><Row>2</Row><Column>2</Column></ClientData></shape></xml>")?
+    read_boxes(other, other.root(), mut sheet)
+    assert sheet.comments[1].size == .Some(sheet_model.Size { width: 150.0, height: 72.0 })
     let talks = sheet_xml("<t><threadedComment ref=\"C3\" id=\"1\" personId=\"p\" dT=\"2024\"><text>One</text></threadedComment><threadedComment parentId=\"1\" personId=\"q\" done=\"1\"><text>Two</text></threadedComment><threadedComment parentId=\"none\"/></t>")?
     let people: std.BTreeMap<str, str> = std.BTreeMap.new()
     people.insert("p", "Ben")

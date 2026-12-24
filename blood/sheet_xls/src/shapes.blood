@@ -86,6 +86,13 @@ fn ShapeReader.read(mut s: ShapeReader, record: Record, letters: Letters) -> Opt
         }
         0x5D => {
             let object = read_object(record, s.bytes.len())
+            // Before Excel 97 an object had no parts, but the count of all objects and its kind. It isn't read, and a note says so,
+            // unless it is the arrow of a filter or a list, which Excel makes itself.
+            if letters.is_old() && object.is_none() {
+                let r = record.reader()
+                r.skip(4)?
+                if r.u16()? != 0x14 { object = .Some(Object { place: 0, kind: 0, id: 0, flags: 0 }) }
+            }
             // Long drawings go on after the objects in them.
             push_pieces(mut s.bytes, record.more)
             s.objects.push(object?)

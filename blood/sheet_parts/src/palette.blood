@@ -47,6 +47,27 @@ pub fn Palette.drawing_color(p: Palette, x: office_files.Xml, id: office_files.N
     .None
 }
 
+/// The color of a fill inside of an element. Fills of several colors are shown as their mean.
+fn Palette.fill_color(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
+    if x.child(id, "solidFill") is .Some(fill) { return p.drawing_color(x, fill) }
+    if x.child(id, "pattFill") is .Some(fill) {
+        let front = p.drawing_color(x, x.child(fill, "fgClr")?)
+        return .Some(mixed(0.5, front, p.drawing_color(x, x.child(fill, "bgClr")?)))
+    }
+    let stops = x.path(id, ["gradFill", "gsLst"])?
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    let count: f64 = 0.0
+    for stop in x.all(stops, "gs") {
+        let .Some(color) = p.drawing_color(x, stop) else { continue }
+        sums[0] += color.r.to_f64()
+        sums[1] += color.g.to_f64()
+        sums[2] += color.b.to_f64()
+        count += 1.0
+    }
+    if count == 0.0 { return .None }
+    .Some(drawing.Color.rgb(channel(sums[0] / count / 255.0), channel(sums[1] / count / 255.0), channel(sums[2] / count / 255.0)))
+}
+
 fn Palette.drawing_base(p: Palette, x: office_files.Xml, id: office_files.NodeId) -> Option<drawing.Color> {
     match x.tag(id) {
         "srgbClr" => hex(x.attr(id, "val")?)
@@ -102,9 +123,20 @@ fn changed_color(x: office_files.Xml, id: office_files.NodeId, base: drawing.Col
     color
 }
 
-fn shaded(part: u8, amount: f64) -> u8 { std.f64.clamp(std.f64.round(part.to_f64() * amount), 0.0, 255.0).to_u8() }
+/// Both change the amount of light, of which half isn't half of the number in a color.
+fn shaded(part: u8, amount: f64) -> u8 { from_light(light_of(part) * amount) }
 
-fn lighter(part: u8, amount: f64) -> u8 { std.f64.clamp(std.f64.round(255.0 - (255.0 - part.to_f64()) * amount), 0.0, 255.0).to_u8() }
+fn lighter(part: u8, amount: f64) -> u8 { from_light(1.0 - (1.0 - light_of(part)) * amount) }
+
+fn light_of(part: u8) -> f64 {
+    let own = part.to_f64() / 255.0
+    if own <= 0.04045 { own / 12.92 } else { std.f64.pow((own + 0.055) / 1.055, 2.4) }
+}
+
+fn from_light(light: f64) -> u8 {
+    let own = std.f64.clamp(light, 0.0, 1.0)
+    channel(if own <= 0.0031308 { own * 12.92 } else { 1.055 * std.f64.pow(own, 1.0 / 2.4) - 0.055 })
+}
 
 fn named_color(name: str) -> Option<drawing.Color> {
     let (r, g, b): (u8, u8, u8) = match name {

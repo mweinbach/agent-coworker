@@ -403,6 +403,38 @@ fn is_compared(code: &str, value: f64) -> bool {
     (value == 0.0 || value.abs() >= 0.1)
         && !(value <= 0.0 && code.contains(';') && code.contains('@'))
         && !(value.abs() < 1.0 && code.contains('/') && code.contains('0'))
+        && !(value == 0.0 && code.contains('E') && code.contains(['#', '?']))
+}
+
+/// Whether the code has something that Blood shows as Excel does and Rust in another way. The same
+/// function is in `blood/sheet_model/src/interop_tests.blood`.
+fn is_better_in_blood(code: &str) -> bool {
+    let has = |code: &str, any: &str| code.contains(|c| any.contains(c));
+    let first_of = |code: &str, any: &str| code.find(|c| any.contains(c)).unwrap_or(code.len());
+    let plain = code.replace("[$-409]", "").replace("[Red]", "");
+    let has_condition = plain.contains("[>1]") || plain.contains("[<=-5]");
+    let plain = plain.replace("[>1]", "").replace("[<=-5]", "");
+    let timed = plain.len();
+    let plain = plain
+        .replace("[h]", "")
+        .replace("[m]", "")
+        .replace("[s]", "");
+    let is_elapsed = plain.len() < timed;
+    let next_to_exponent = ["E+", "E-"].iter().any(|mark| {
+        plain.contains(mark)
+            && (has(&plain, ",%")
+                || plain
+                    .split(mark)
+                    .skip(1)
+                    .any(|rest| first_of(rest, "0#?") > 0 || has(rest, "#?")))
+    });
+    has_condition && (!plain.contains(';') || has(&plain, "\"\\_*["))
+        || is_elapsed && has(&plain, "hms\\_*")
+        || plain.contains("e-")
+        || next_to_exponent
+        || plain.contains(',')
+            && (plain.contains('?') || first_of(&plain, ",") < first_of(&plain, "0#"))
+        || plain.find('s').is_some_and(|at| has(&plain[at..], "mM"))
 }
 
 #[test]
@@ -415,6 +447,9 @@ fn random_number_formats() {
             let code: String = (0..=random.below(9))
                 .map(|_| PARTS[random.below(PARTS.len())])
                 .collect();
+            if is_better_in_blood(&code) {
+                continue;
+            }
             let format = NumberFormat::parse(&code);
             for _ in 0..6 {
                 let value = random.number();

@@ -1,0 +1,129 @@
+/// What Excel shows and writes where the Rust crate does something else. The expected cells are those of files that Excel saved.
+namespace sheet_pivots
+
+/// Orders of two bakeries' goods, of which only one was sold each day.
+const ORDERS: str = """
+[["Name", "Place", "Day", "Orders"], ["Bearclaw", "A", 45296, 134], ["Croissant", "A", 45297, 150], ["Croissant", "B", 45298, 67]]
+"""
+
+test "a base item is written and read as its place in the list" {
+    let s = Sample.of(ORDERS, """
+    {"rows": ["Name"], "values": [{"field": "Orders", "show_as": "percent_of", "base_field": "Name", "base_item": "Bearclaw"}],
+    "fields": {"Name": {"sort": "descending"}}}
+    """)?
+    let wanted = ["Row Labels|Sum of Orders", "Croissant|161.94%", "Bearclaw|100.00%", "Grand Total"]
+    s.shows(wanted)
+    // The first item in the cache, and the second in the list.
+    assert s.pivot().data[0].base_item == .Item(0)
+    assert s.table.parts.table.contains("baseItem=\"1\"")
+    s.change("{}")?
+    s.shows(wanted)
+    assert s.table.parts.table.contains("baseItem=\"1\"")
+    // Excel refuses a place that the list doesn't have. It becomes one that it takes.
+    s.table.parts.table = s.table.parts.table.replace("baseItem=\"1\"", "baseItem=\"9\"")
+    s.change("{}")?
+    s.shows(["Row Labels|Sum of Orders", "Croissant|#N/A", "Bearclaw|#N/A", "Grand Total"])
+    assert s.table.parts.table.contains("baseItem=\"0\"")
+}
+
+test "parts of a base item are empty where it has no data" {
+    let s = Sample.of(ORDERS, """
+    {"rows": ["Place"], "columns": ["Name"], "values": [{"field": "Orders", "show_as": "percent_of", "base_field": "Name", "base_item": "Bearclaw"}]}
+    """)?
+    s.shows([
+        "Sum of Orders|Column Labels", "Row Labels|Bearclaw|Croissant|Grand Total", "A|100.00%|111.94%", "B", "Grand Total|100.00%|161.94%"
+    ])
+    let days = Sample.of(ORDERS, """
+    {"rows": ["Day"], "columns": ["Name"], "values": [{"field": "Orders", "show_as": "percent_of", "base_field": "Name", "base_item": "Bearclaw"}]}
+    """)?
+    days.shows([
+        "Sum of Orders|Column Labels", "Row Labels|Bearclaw|Croissant|Grand Total", "1/5/2024|100.00%|#NULL!", "1/6/2024", "1/7/2024"
+        "Grand Total|100.00%|161.94%"
+    ])
+}
+
+test "a count of nothing is an empty cell" {
+    let rows = "[[\"Name\", \"Size\", \"Day\"], [\"A\", 1, 45296], [\"A\", \"x\", 45297], [\"B\", null, 45298], [\"C\", \"y\", 45299]]"
+    let s = Sample.of(rows, """
+    {"rows": ["Name"], "values": [{"field": "Size", "function": "count"}, {"field": "Size", "function": "count_numbers", "name": "Numbers"}]}
+    """)?
+    s.shows(["Row Labels|Count of Size|Numbers", "A|2|1", "B", "C|1", "Grand Total|3|1"])
+}
+
+test "a calculated field counts fields without records as zero" {
+    let s = Sample.sales("""
+    {"rows": ["Product"], "columns": ["Day"], "values": ["Bonus"], "calculated": {"Bonus": "Sales*2+1"},
+    "fields": {"Day": {"group": {"by": "years"}}}}
+    """)?
+    s.shows([
+        "Sum of Bonus|Column Labels", "Row Labels|2024|2025|Grand Total", "Desk|601|101|701", "Lamp|141|1|141", "Grand Total|741|101|841"
+    ])
+}
+
+test "true and errors are text in labels" {
+    let rows = "[[\"Kind\", \"Size\", \"Day\"], [true, 1, 45296], [false, 2, 45297], [{\"error\": \"#N/A\"}, 3, 45298]]"
+    let s = Sample.of(rows, "{\"rows\": [\"Kind\"], \"values\": [\"Size\"]}")?
+    let labels: Vec<sheet_model.Value> = []
+    for cell in s.table.layout.cells { if cell.role is .RowLabel { .. } { labels.push(cell.value.clone()) } }
+    assert labels == [.Text("FALSE"), .Text("TRUE"), .Text("#N/A"), .Text("Grand Total")]
+}
+
+test "times without a day start at December 30, 1899" {
+    let cases: [(f64, str); 7] = [
+        (0.0, "1899-12-30T00:00:00"), (0.6875, "1899-12-30T16:30:00"), (1.0, "1899-12-31T00:00:00"), (2.25, "1900-01-01T06:00:00")
+        (60.0, "1900-02-28T00:00:00"), (61.0, "1900-03-01T00:00:00"), (45_000.5, "2023-03-15T12:00:00")
+    ]
+    for (number, text) in cases {
+        assert iso_date(number, false) == text
+        assert serial(text, false) == .Some(number)
+    }
+    assert iso_date(0.5, true) == "1904-01-01T12:00:00"
+    assert serial("1904-01-01T12:00:00", true) == .Some(0.5)
+    // The labels stay times of a day after the file was read again.
+    let rows = "[[\"Name\", \"Size\", \"Start\"], [\"A\", 1, 0.6875], [\"B\", 2, 0.25]]"
+    let s = Sample.of(rows, "{\"rows\": [\"Start\"], \"values\": [\"Size\"]}")?
+    s.change("{}")?
+    let labels: Vec<sheet_model.Value> = []
+    for cell in s.table.layout.cells { if cell.role is .RowLabel { .. } { labels.push(cell.value.clone()) } }
+    assert labels == [.Number(0.25), .Number(0.6875), .Text("Grand Total")]
+}
+
+test "labels of dates show their times" {
+    let rows = "[[\"Name\", \"Size\", \"Start\"], [\"A\", 1, 0.6875], [\"A\", 2, 1.5], [\"B\", 3, 45296], [\"B\", 4, 45296.75]]"
+    let s = Sample.of(rows, "{\"rows\": [\"Start\", \"Name\"], \"values\": [\"Size\"], \"layout\": \"tabular\"}")?
+    let cache = read_parts(s.table, false)?.cache
+    let texts: Vec<str> = []
+    let formats = sheet_model.LabelFormats.new("General")
+    for item in cache.fields[2].items { texts.push(item.text(formats, false)) }
+    assert texts == ["4:30:00 PM", "1/1/1900 12:00", "1/5/2024", "1/5/2024 18:00"]
+    assert [item_format(.Date(0.5), "General"), item_format(.Date(0.5), "h:mm")] == ["h:mm:ss AM/PM", "h:mm"]
+}
+
+test "the layout for dragging fields has a row for the names of the values" {
+    let s = Sample.sales("{\"rows\": [\"Region\"], \"values\": [\"Sales\", \"Units\"]}")?
+    assert s.table.layout.rows == 4
+    s.table.parts.table = s.table.parts.table.replace(" name=", " gridDropZones=\"1\" name=")
+    s.change("{}")?
+    s.shows(["|Values", "Row Labels|Sum of Sales|Sum of Units", "North|180|9", "South|240|6", "Grand Total|420|15"])
+}
+
+test "a field with dates and numbers says only the ends of its dates" {
+    let field = sheet_model.CacheField { name: "Day", items: [.Number(7.0), .Date(45_296.0), .Date(45_298.0)], lists_items: true }
+    let m = Markup.new("")
+    push_shared_items(mut m, field, 0, std.BTreeSet.new<u64>(), [true, true, true], false)
+    let text = Markup.finish(move m)
+    assert text.contains("containsMixedTypes=\"1\"") && text.contains("minDate=\"2024-01-05T00:00:00\"") && text.contains("maxDate=\"2024-01-07T00:00:00\"")
+    assert !text.contains("containsNumber") && !text.contains("containsInteger") && !text.contains("minValue") && !text.contains("maxValue")
+}
+
+test "steps end after they start" {
+    let rows = "[[\"Name\", \"Size\", \"Day\"], [\"A\", 5, 45296], [\"B\", 5, 45297]]"
+    let s = Sample.of(rows, """
+    {"rows": ["Size"], "values": [{"field": "Day", "function": "count"}], "fields": {"Size": {"group": {"by": 10}}}}
+    """)?
+    let shown = ["Row Labels|Count of Day", "5-14|2", "Grand Total|2"]
+    assert s.table.parts.cache.contains("startNum=\"5\" endNum=\"15\"")
+    s.shows(shown)
+    s.change("{}")?
+    s.shows(shown)
+}

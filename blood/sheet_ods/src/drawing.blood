@@ -105,10 +105,10 @@ fn solid(color: [u8; 3], opacity: f64) -> str {
     "<a:solidFill><a:srgbClr val=\"${hex_of(color)}\">$alpha</a:srgbClr></a:solidFill>"
 }
 
-/// What fills a shape. Nothing when the file does not say.
+/// What fills a shape. Nothing when the file does not say. LibreOffice leaves out that a color fills it.
 fn fill_xml(props: Props, styles: Styles) -> Option<str> {
     let opacity = props.part("draw:opacity") ?? 1.0
-    let kind = props.get("draw:fill")?
+    let kind: view str = if props.get("draw:fill") is .Some(own) { own } else { "solid" }
     if kind == "none" { return .Some(NO_FILL.clone()) }
     if kind != "gradient" { return .Some(solid(props.color("draw:fill-color")?, opacity)) }
     if styles.gradients.get_cloned(props.text("draw:fill-gradient-name")) is .Some(own) { return own.element() }
@@ -150,7 +150,12 @@ fn line_xml(props: Props, usual: bool) -> str {
 fn preset(name: str) -> str { "<a:prstGeom prst=\"$name\"><a:avLst/></a:prstGeom>" }
 
 /// What the parts of one drawing share while it is written.
-struct Canvas { links: sheet_older.Connections = sheet_older.Connections.new(), count: u64 = 0 }
+struct Canvas {
+    links: sheet_older.Connections = sheet_older.Connections.new()
+    count: u64 = 0
+    /// The connection that a click on the next shape follows.
+    click: Option<str> = .None
+}
 
 fn Canvas.name(mut c: Canvas, x: office_files.Xml, e: office_files.NodeId, usual: str) -> str {
     c.count += 1
@@ -159,7 +164,7 @@ fn Canvas.name(mut c: Canvas, x: office_files.Xml, e: office_files.NodeId, usual
     let out = "<xdr:cNvPr id=\"${c.count + 1}\" name=\"${escaped(name)}\""
     push_words(x, e, "svg:desc", "descr", mut out)
     push_words(x, e, "svg:title", "title", mut out)
-    out.push("/>")
+    out.push(if std.mem.take(mut c.click) is .Some(link) { "><a:hlinkClick r:id=\"$link\"/></xdr:cNvPr>" } else { "/>" })
     out
 }
 
@@ -249,6 +254,12 @@ fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Can
         // A shape that is a link.
         "a" => {
             let .Some(inner) = x.first_element(e) else { return .None }
+            let address = attr(x, e, "xlink:href")
+            if !address.is_empty() && address.len() <= MAX_LINK {
+                let target = r.link_target(address)
+                if target.address is .Some(outside) { canvas.click = .Some(canvas.links.add_outside("hyperlink", outside)) }
+                if target.place is .Some(place) { canvas.click = .Some(canvas.links.add("hyperlink", "#$place")) }
+            }
             return r.shape(x, ShapeAt { id: inner, origin: at.origin, depth: at.depth + 1 }, mut canvas, mut out)?
         }
         "g" => return r.shape_group(x, at, mut canvas, mut out)?
@@ -271,7 +282,7 @@ fn Reader.shape(mut r: Reader, x: office_files.Xml, at: ShapeAt, mut canvas: Can
     if frame.width == 0.0 && is_frame { frame.width = emu_of(x, e, "fo:min-width") ?? 2.0 * INCH_EMU }
     if frame.height == 0.0 && is_frame { frame.height = emu_of(x, inside, "fo:min-height") ?? INCH_EMU / 2.0 }
     let geometry = r.geometry(x, e, mut frame)
-    let surface = if is_line(kind) || kind == "polyline" { "" } else { fill_xml(props, r.styles) ?? NO_FILL }
+    let surface = if is_line(kind) || kind == "polyline" { "" } else if is_frame && !props.has("draw:fill") { NO_FILL.clone() } else { fill_xml(props, r.styles) ?? NO_FILL }
     let text = r.shape_text(x, inside, props)?
     out.push("<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>")
     out.push(canvas.name(x, e, if is_frame { "TextBox" } else { "Shape" }))

@@ -66,3 +66,149 @@ test "every kind draws its names and values" {
         }
     }
 }
+
+/// A sheet with names above and beside numbers: B2 is 2, C2 is 3, B3 is 4 and so on.
+fn number_book() -> sheet_model.Workbook {
+    let book = block_book(4, 4)
+    for row in 1..4u32 { for col in 1..4u32 { book.sheets[0].rows.set_value(row, col, .Number((row * 2 + col - 1).to_f64())) } }
+    book
+}
+
+fn from_cells(name: str, categories: str, values: str) -> sheet_model.Series {
+    sheet_model.Series { name_ref: .Some(name.clone()), categories_ref: .Some(categories.clone()), values_ref: .Some(values.clone()) }
+}
+
+/// What a chart of some series shows of its cells: the values of each, and the names below.
+fn seen_in(book: sheet_model.Workbook, chart: sheet_model.Chart) -> str {
+    let formats = sheet_model.FormatCache.new()
+    let out: Vec<str> = []
+    let live = resolve_chart(chart, book, mut formats)
+    for s in live.plots[0].series {
+        let values: Vec<str> = []
+        for i in 0..s.values.len() { values.push(if s.values[i] is .Some(v) { sheet_model.general(v) } else { "-" }) }
+        out.push("${s.name}: ${std.text.join(values, " ")} (${std.text.join(s.categories, " ")})")
+    }
+    std.text.join(out, "; ")
+}
+
+fn columns_of(series: Vec<sheet_model.Series>) -> sheet_model.Chart { sheet_model.Chart { plots: [sheet_model.Plot { kind: .Column(.None), series: series.clone() }] } }
+
+test "charts leave out hidden cells, unless they show them" {
+    let book = number_book()
+    let chart = columns_of([from_cells("Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), from_cells("Data!$$C$$1", "Data!$$A$$2:$$A$$4", "Data!$$C$$2:$$C$$4")])
+    let across = columns_of([from_cells("Data!$$A$$2", "Data!$$B$$1:$$D$$1", "Data!$$B$$2:$$D$$2")])
+    assert seen_in(book, chart) == "r1c2: 2 4 6 (r2c1 r3c1 r4c1); r1c3: 3 5 7 (r2c1 r3c1 r4c1)"
+    assert seen_in(book, across) == "r2c1: 2 3 4 (r1c2 r1c3 r1c4)"
+    // A hidden column takes its series away, or its point.
+    book.sheets[0].columns = [sheet_model.ColumnSpan { first: 1, last: 1, hidden: true }]
+    assert seen_in(book, chart) == "r1c3: 3 5 7 (r2c1 r3c1 r4c1)"
+    assert seen_in(book, across) == "r2c1: 3 4 (r1c3 r1c4)"
+    // The name of a series is there though its row is hidden.
+    book.sheets[0].columns = []
+    book.sheets[0].rows.edit_row(0) { row => row.hidden = true }
+    book.sheets[0].rows.edit_row(2) { row => row.hidden = true }
+    assert seen_in(book, columns_of([chart.plots[0].series[0].clone()])) == "r1c2: 2 6 (r2c1 r4c1)"
+    chart.shows_hidden = true
+    assert seen_in(book, chart) == "r1c2: 2 4 6 (r2c1 r3c1 r4c1); r1c3: 3 5 7 (r2c1 r3c1 r4c1)"
+}
+
+test "charts follow names and references with several areas" {
+    let book = number_book()
+    book.names.push(sheet_model.DefinedName { name: "Sales", formula: "Data!$$B$$2:$$B$$4" })
+    book.names.push(sheet_model.DefinedName { name: "Again", formula: "=Data!Again" })
+    let chart = columns_of([from_cells("Data!$$B$$1", "(Data!$$A$$2,Data!$$A$$4)", "(Data!$$B$$2,Data!$$B$$4)"), from_cells("Data!$$B$$1", "Data!$$A$$2", "[0]!sales")])
+    assert seen_in(book, chart) == "r1c2: 2 6 (r2c1 r4c1); r1c2: 2 4 6 (r2c1)"
+    // The values of the file stay when there is no way to others.
+    for lost in ["Data!Again", "[1]Data!$$B$$2", "(Data!$$B$$2,", "()", "(", "Data!Nothing", "(Data!Sales,Data!$$B$$2)"] {
+        let s = from_cells("Data!$$B$$1", "Data!$$A$$2", lost)
+        s.values = [.Some(99.0)]
+        assert seen_in(book, columns_of([s])).starts_with("r1c2: 99")
+    }
+}
+
+test "names in two lines are shown by the inner one" {
+    let book = number_book()
+    let across = columns_of([from_cells("Data!$$A$$4", "Data!$$B$$1:$$C$$2", "Data!$$B$$4:$$C$$4")])
+    assert seen_in(book, across) == "r4c1: 6 7 (2 3)"
+    let down = columns_of([from_cells("Data!$$D$$1", "Data!$$A$$2:$$B$$4", "Data!$$D$$2:$$D$$4")])
+    assert seen_in(book, down) == "r1c4: 4 6 8 (2 4 6)"
+}
+
+test "titles of a chart follow their cells" {
+    let book = number_book()
+    let chart = sheet_model.Chart { title: "Old", title_ref: .Some("Data!$$A$$1"), value_axis: sheet_model.ChartAxis { title: "Old", title_ref: .Some("Data!$$B$$2") } }
+    let formats = sheet_model.FormatCache.new()
+    let live = resolve_chart(chart, book, mut formats)
+    assert live.title == "r1c1" && live.value_axis.title == "2"
+}
+
+test "cells without a value are gaps, zeros or joined" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = number_book()
+        book.sheets[0].rows.set_value(2, 1, .Empty)
+        let chart = sheet_model.Chart { plots: [sheet_model.Plot { kind: .Line(.None), series: [from_cells("Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4")] }] }
+        assert seen_in(book, chart) == "r1c2: 2 - 6 (r2c1 r3c1 r4c1)"
+        assert line_steps(book, chart) == 0
+        chart.blanks = .Joined
+        assert line_steps(book, chart) == 1
+        chart.blanks = .Zero
+        assert seen_in(book, chart) == "r1c2: 2 0 6 (r2c1 r3c1 r4c1)"
+    }
+}
+
+/// How many lines in the color of the first series a chart draws.
+fn line_steps(book: sheet_model.Workbook, chart: sheet_model.Chart) -> u64 needs { drawing_fonts.FontFiles } {
+    let (fonts, formats) = (bundled(), sheet_model.FormatCache.new())
+    let live = resolve_chart(chart, book, mut formats)
+    let ops: Vec<drawing.Op> = []
+    draw_chart(live, book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+    stroked(ops, series_color(book.theme, 0))
+}
+
+fn stroked(ops: [drawing.Op], color: drawing.Color) -> u64 {
+    let count: u64 = 0
+    for op in ops {
+        match op {
+            .Group(g) => count += stroked(g.ops, color)
+            .Path(p) => if p.stroke is .Some(s) { if s.color == color { count += 1 } }
+            _ => {}
+        }
+    }
+    count
+}
+
+test "labels have their own format, and slices below zero count" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let (fonts, formats) = (bundled(), sheet_model.FormatCache.new())
+        let s = plain_series([-1.0, 7.0])
+        s.labels = true
+        s.percent_labels = true
+        s.label_format = "0.0%"
+        let chart = sheet_model.Chart { plots: [sheet_model.Plot { kind: .Pie(0.0), series: [s] }] }
+        let ops: Vec<drawing.Op> = []
+        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+        assert text_of(ops) == "12.5% 87.5%"
+        chart.plots[0].kind = .Column(.None)
+        chart.plots[0].series[0].label_format = "0.00"
+        ops = []
+        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+        assert text_of(ops).contains("7.00")
+    }
+}
+
+test "automatic colors come from the number of a series" {
+    let theme = sheet_model.Theme.usual()
+    let (first, second) = (plain_series([1.0]), plain_series([1.0]))
+    first.index = .Some(2)
+    second.index = .Some(0)
+    let chart = columns_of([first, second])
+    assert colors_of(chart, theme)[0] == [series_color(theme, 2), series_color(theme, 0)]
+}
+
+test "an axis can run backwards" {
+    let own = lined_axis()
+    own.reversed = true
+    let scale = Scale.new(own, Extent { low: 0.0, high: 10.0, starts_at_zero: true }, 200.0, "General")
+    let r = PlotRoom { area: drawing.Rect.new(0.0, 0.0, 100.0, 100.0), sideways: false, reversed: false, slots: 1.0 }
+    assert r.y(scale, 0.0) == 0.0 && r.y(scale, scale.max) == 100.0
+}

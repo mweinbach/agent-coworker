@@ -3,6 +3,8 @@ namespace sheet_xls
 
 /// The number by which charts know their first axis.
 const FIRST_AXIS: u64 = 5000
+/// The last month that an axis can mean, counted from the first one of the date system: three hundred years.
+const MOST_MONTHS: i64 = 3600
 
 @derive(Copy, Eq)
 enum AxisRole { Category, Value, Series }
@@ -60,8 +62,15 @@ fn Chart.value_crossing(c: Chart, axis: u64, is_second: bool) -> Crossing {
     let values = c.child(axis, VALUE_RANGE)
     if values != NOTHING { return c.crossing_at_value(values) }
     let range = c.child(axis, CATEGORY_RANGE)
-    if range == NOTHING { return if is_second { .End } else { .Usual } }
+    let dates = c.child(axis, DATE_AXIS)
+    let date_flags = c.flags(dates, 16)
+    let is_dates = date_flags & 0x10 != 0
     if c.flags(range, 6) & 2 != 0 { return .End }
+    if is_dates {
+        if date_flags & 0x40 == 0 && c.date_at(dates, 14) is .Some(serial) { return .At(serial) }
+        return .Usual
+    }
+    if range == NOTHING { return if is_second { .End } else { .Usual } }
     let place = c.flags(range, 0)
     if place > 1 { .At(place.to_f64()) } else { .Usual }
 }
@@ -69,8 +78,30 @@ fn Chart.value_crossing(c: Chart, axis: u64, is_second: bool) -> Crossing {
 fn Chart.crossing_at_value(c: Chart, range: u64) -> Crossing {
     let flags = c.flags(range, 40)
     if flags & 0x80 != 0 { return .End }
-    if flags & 0x10 == 0 && c.number(range, 32) is .Some(place) { return .At(place) }
+    if flags & 0x10 == 0 && c.scale_number(range, 32) is .Some(place) { return .At(place) }
     .Usual
+}
+
+/// A number of the scale of an axis. A logarithmic axis stores the powers of ten.
+fn Chart.scale_number(c: Chart, range: u64, at: u64) -> Option<f64> {
+    let number = c.number(range, at)?
+    if c.flags(range, 40) & 0x20 != 0 { number = std.f64.pow(10.0, number) }
+    if number.is_finite() { .Some(number) } else { .None }
+}
+
+/// A day of an axis with dates, which counts days, months or years.
+fn Chart.date_at(c: Chart, dates: u64, at: u64) -> Option<f64> {
+    let count = c.u16(dates, at)?.to_i64()
+    let unit = if c.flags(dates, 16) & 0x20 == 0 { c.flags(dates, 12) } else { 0 }
+    let months = match unit {
+        1 => count
+        2 => count * 12
+        _ => return .Some(count.to_f64())
+    }
+    // Excel 2007 and later always write days here, which would be months or years long after our time.
+    if months > MOST_MONTHS { return .Some(count.to_f64()) }
+    let first_year: i64 = if c.is_1904 { 1904 } else { 1900 }
+    .Some(sheet_model.serial_from_date(first_year + months / 12, (months % 12 + 1).to_u32(), 1, c.is_1904))
 }
 
 fn Chart.write_axes(c: Chart, groups: Vec<SeriesGroup>, mut ink: ChartInk) {
@@ -127,17 +158,11 @@ fn Chart.number_axis(c: Chart, axis: Axis, mut ink: ChartInk) {
     let flags = (c.u16(range, 40) ?? 0x1F).to_u32()
     let is_log = flags & 0x20 != 0
     let limits = ""
-    for (name, bit, at) in [("max", 1u32, 8u64), ("min", 0, 0)] {
-        if has_bit(flags, bit) { continue }
-        let .Some(number) = c.number(range, at) else { continue }
-        // A logarithmic axis stores the powers of ten.
-        if is_log { number = std.f64.pow(10.0, number) }
-        if number.is_finite() { limits.push(chart_value(name, sheet_older.decimal(number))) }
-    }
+    for (name, bit, at) in [("max", 1u32, 8u64), ("min", 0, 0)] { if !has_bit(flags, bit) && c.scale_number(range, at) is .Some(number) { limits.push(chart_value(name, sheet_older.decimal(number))) } }
     ink.out.push_str("<c:valAx>")
     c.common_parts(axis, if is_log { "<c:logBase val=\"10\"/>" } else { "" }, limits, mut ink)
     ink.value("crossBetween", if axis.is_between { "between" } else { "midCat" })
-    for (name, bit, at) in [("majorUnit", 2u32, 16u64), ("minorUnit", 3, 24)] { if !has_bit(flags, bit) && c.number(range, at) is .Some(number) && number > 0.0 { ink.value(name, sheet_older.decimal(number)) } }
+    for (name, bit, at) in [("majorUnit", 2u32, 16u64), ("minorUnit", 3, 24)] { if !has_bit(flags, bit) && c.scale_number(range, at) is .Some(number) && number > 0.0 { ink.value(name, sheet_older.decimal(number)) } }
     let units = c.child(axis.node, DISPLAY_UNITS)
     if units != NOTHING { ink.out.push_str(display_units(c.data(units)) ?? "") }
     ink.out.push_str("</c:valAx>")
@@ -156,7 +181,7 @@ fn Chart.category_axis(c: Chart, axis: Axis, mut ink: ChartInk) {
     let flags = (c.u16(dates, 16) ?? 0x80).to_u32()
     let is_dates = flags & 0x10 != 0
     let limits = ""
-    if is_dates { for (name, bit, at) in [("max", 1u32, 2u64), ("min", 0, 0)] { if !has_bit(flags, bit) && c.u16(dates, at) is .Some(number) { limits.push(chart_value(name, "$number")) } } }
+    if is_dates { for (name, bit, at) in [("max", 1u32, 2u64), ("min", 0, 0)] { if !has_bit(flags, bit) && c.date_at(dates, at) is .Some(day) { limits.push(chart_value(name, sheet_older.decimal(day))) } } }
     let name = if is_dates { "dateAx" } else { "catAx" }
     ink.out.push_str("<c:$name>")
     c.common_parts(axis, "", limits, mut ink)

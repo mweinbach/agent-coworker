@@ -49,6 +49,17 @@
 /// - Large and small letters follow Unicode's mapping of one character to one.
 /// - Items are looked up in an index, also for running totals, ranks and headings, where Rust searches lists for each of them.
 /// - Names in the formulas of calculated fields count as at least two characters toward their limit.
+///
+/// These follow Excel, where the Rust crate shows or writes something else:
+///
+/// - The base item of "percent of" and "difference from" is stored as its place in the field's list, not in the cache.
+/// - The end of steps belongs to the last group. A step that would start there is not a group of its own.
+/// - Days before March 1900 count from December 30, 1899 in the cache, as Excel writes times without a day.
+/// - A count of nothing is an empty cell. Calculated fields count fields without records as zero.
+/// - "Percent of" is an error where a cell has no data and its base has, and empty where the base has none.
+/// - TRUE, FALSE and errors are text in labels, and the labels of dates show their times.
+/// - The layout for dragging fields always has a row for the names of the values.
+/// - A field with dates and numbers says only the ends of its dates, and steps never end where they start.
 namespace sheet_pivots
 
 /// Why something about a pivot table cannot be read or done, in words for the person who uses the app.

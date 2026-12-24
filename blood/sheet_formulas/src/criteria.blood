@@ -127,11 +127,16 @@ pub struct Criteria {
     value: sheet_model.Value
     /// For a value that is text.
     pattern: Option<Pattern>
+    /// Whether days in texts count from 1904.
+    date1904: bool = false
 }
 
-pub fn Criteria.new(value: sheet_model.Value) -> Criteria {
+pub fn Criteria.new(value: sheet_model.Value) -> Criteria { Criteria.new_in(value, false) }
+
+/// The same for a workbook that can count its days from 1904.
+pub fn Criteria.new_in(value: sheet_model.Value, date1904: bool) -> Criteria {
     let .Text(text) = value else {
-        return Criteria { op: .Equal, value: if value.is_empty() { .Number(0.0) } else { value.clone() }, pattern: .None }
+        return Criteria { op: .Equal, value: if value.is_empty() { .Number(0.0) } else { value.clone() }, pattern: .None, date1904 }
     }
     let op: Test = .Equal
     let skipped: u64 = 1
@@ -154,7 +159,7 @@ pub fn Criteria.new(value: sheet_model.Value) -> Criteria {
     let rest = text[skipped..text.len()].clone()
     if op == .Equal && rest.is_empty() && !text.is_empty() { op = .Blank }
     if op == .NotEqual && rest.is_empty() { op = .Filled }
-    if text_to_number(rest) is .Some(n) { return Criteria { op, value: .Number(n), pattern: .None } }
+    if text_to_serial(rest, date1904) is .Some(n) { return Criteria { op, value: .Number(n), pattern: .None, date1904 } }
     if std.text.eq_ignore_ascii_case(rest, "true") { return Criteria { op, value: .Bool(true), pattern: .None } }
     if std.text.eq_ignore_ascii_case(rest, "false") { return Criteria { op, value: .Bool(false), pattern: .None } }
     if sheet_model.ErrorKind.parse(rest) is .Some(error) { return Criteria { op, value: .Error(error), pattern: .None } }
@@ -173,7 +178,7 @@ fn Criteria.equals(c: Criteria, value: sheet_model.Value) -> bool {
         .Text(text) => {
             if c.pattern is .Some(pattern) { return pattern.matches(text) }
             if c.value is .Number(wanted) {
-                if text_to_number(text) is .Some(n) { return n == wanted }
+                if text_to_serial(text, c.date1904) is .Some(n) { return n == wanted }
             }
             false
         }
@@ -186,7 +191,13 @@ pub fn Criteria.matches(c: Criteria, value: sheet_model.Value) -> bool {
         .Blank => value.is_empty()
         .Filled => !value.is_empty()
         .NotEqual => !c.equals(value)
-        _ => same_kind(c.value, value) && c.is_in_order(compare(value, c.value))
+        _ => {
+            // As `">="&A1` where A1 is empty: an empty text is not even as much as nothing.
+            if value is .Text(text) && text.is_empty() {
+                if c.value is .Text(wanted) && wanted.is_empty() { return false }
+            }
+            same_kind(c.value, value) && c.is_in_order(compare(value, c.value))
+        }
     }
 }
 

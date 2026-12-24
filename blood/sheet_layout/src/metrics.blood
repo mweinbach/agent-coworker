@@ -437,6 +437,35 @@ pub fn drawing_rect(m: Metrics, anchor: sheet_model.Anchor) -> drawing.Rect {
     )
 }
 
+/// Where a drawing lies before it is turned. One that ends up on its side has the place in its file that it has then, so its
+/// width and height are exchanged.
+fn unturned(r: drawing.Rect, setup: sheet_model.DrawingSetup) -> drawing.Rect {
+    let turn = std.f64.rem_euclid(within(setup.rotation, -36_000.0, 36_000.0, 0.0), 180.0)
+    if turn < 45.0 || turn >= 135.0 { return r }
+    drawing.Rect.new(r.x + (r.w - r.h) / 2.0, r.y + (r.h - r.w) / 2.0, r.h, r.w)
+}
+
+/// Turns and mirrors a drawing that lies at `r`, of which `unturned` is the place before.
+fn turn_of(r: drawing.Rect, setup: sheet_model.DrawingSetup) -> drawing.Transform {
+    let middle = drawing.Point.at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    let across: f64 = if setup.flip_across { -1.0 } else { 1.0 }
+    let down: f64 = if setup.flip_down { -1.0 } else { 1.0 }
+    let mirrored = drawing.Transform { sx: across, sy: down, tx: middle.x - across * middle.x, ty: middle.y - down * middle.y }
+    let degrees = within(setup.rotation, -36_000.0, 36_000.0, 0.0)
+    if degrees == 0.0 { mirrored } else { mirrored.then(drawing.Transform.rotate_at(degrees, middle)) }
+}
+
+/// The room that a drawing takes on its sheet once it is turned.
+fn turned_bounds(r: drawing.Rect, setup: sheet_model.DrawingSetup) -> drawing.Rect {
+    let degrees = within(setup.rotation, -36_000.0, 36_000.0, 0.0)
+    if degrees == 0.0 { return r }
+    let own = unturned(r, setup)
+    let (sin, cos) = std.f64.sin_cos(degrees * std.f64.PI / 180.0)
+    let w = own.w * std.f64.abs(cos) + own.h * std.f64.abs(sin)
+    let h = own.w * std.f64.abs(sin) + own.h * std.f64.abs(cos)
+    drawing.Rect.new(own.x + (own.w - w) / 2.0, own.y + (own.h - h) / 2.0, w, h)
+}
+
 /// The place of a corner that never leaves its own cell.
 fn Metrics.inside(m: Metrics, p: sheet_model.AnchorPoint) -> drawing.Point {
     let (row, col) = (std.num.min(p.row, sheet_model.MAX_ROWS), std.num.min(p.col, sheet_model.MAX_COLS))

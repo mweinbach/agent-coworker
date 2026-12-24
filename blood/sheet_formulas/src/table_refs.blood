@@ -67,6 +67,8 @@ pub fn rename_columns(formula: str, table: str, own: bool, renamed: [ColumnRenam
 fn put_renamed_columns(mut out: str, columns: str, renamed: [ColumnRename]) -> bool {
     let is_changed = false
     let (at, from) = (0u64, 0u64)
+    // How many brackets are open.
+    let depth: u64 = 0
     while at < columns.len() {
         let c = columns.byte(at)
         if c == '\'' {
@@ -76,26 +78,29 @@ fn put_renamed_columns(mut out: str, columns: str, renamed: [ColumnRename]) -> b
         }
         at += 1
         if c != '[' && c != ']' { continue }
+        let is_alone = depth == 1
+        depth = if c == '[' { depth + 1 } else { depth.saturating_sub(1) }
         let part = columns[from..at - 1]
         from = at
-        if c == ']' && put_new_column(mut out, part, renamed) { is_changed = true } else { out.push(part) }
+        if c == ']' && put_new_column(mut out, part, is_alone, renamed) { is_changed = true } else { out.push(part) }
         out.push(columns[at - 1..at])
     }
     out.push(columns[from..columns.len()])
     is_changed
 }
 
-/// Writes the new name in place of the part in front of a closing bracket.
-fn put_new_column(mut out: str, part: str, renamed: [ColumnRename]) -> bool {
+/// Writes the new name in place of the part in front of a closing bracket. `is_alone` says whether that is the only pair of
+/// brackets around it.
+fn put_new_column(mut out: str, part: str, is_alone: bool, renamed: [ColumnRename]) -> bool {
     let is_row = part.starts_with("@")
     let column = if is_row { part[1..part.len()] } else { part[0..part.len()] }
     if column.starts_with("#") { return false }
     let plain = unescape_column(column)
     for r in renamed {
         if !same_name(r.old, plain) { continue }
-        let new = escape_column(r.new)
+        let new = marked_column(r.new)
         if is_row { out.push("@") }
-        let has_brackets = is_row && !is_simple_column(new)
+        let has_brackets = is_row && !is_simple_column(new) || !is_row && is_alone && has_outer_spaces(new)
         if has_brackets { out.push("[") }
         out.push(new)
         if has_brackets { out.push("]") }
@@ -129,8 +134,17 @@ fn unescape_column(name: str) -> str {
     out
 }
 
-/// The name of a column as it is written between brackets.
+/// The name of a column as it is written between the brackets behind the name of a table. One that starts or ends with a space
+/// has brackets of its own there.
 pub fn escape_column(name: str) -> str {
+    let out = marked_column(name)
+    if has_outer_spaces(name) { "[$out]" } else { out }
+}
+
+fn has_outer_spaces(name: str) -> bool { name.starts_with(" ") || name.ends_with(" ") }
+
+/// The name with marks before signs that have a meaning.
+fn marked_column(name: str) -> str {
     let out = ""
     let from: u64 = 0
     for i in 0..name.len() {
@@ -210,7 +224,8 @@ fn names_column(columns: str, column: str) -> bool {
             let part = unescape_column(columns[from..at])
             let start: u64 = 0
             while start < part.len() && part.byte(start) == '@' { start += 1 }
-            if same_name(sheet_model.trim(part[start..part.len()]), column) { return true }
+            let name = part[start..part.len()]
+            if same_name(name, column) || same_name(sheet_model.trim(name), column) { return true }
         }
         at += 1
     }

@@ -8,6 +8,9 @@ const MAX_CHART_VALUES: u64 = 100_000
 /// The table that a chart has in itself.
 const OWN_TABLE: str = "local-table"
 
+/// What is behind a chart when the file does not say.
+const WHITE: str = "<a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>"
+
 const CHART_HEAD: str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:date1904 val="0"/><c:roundedCorners val="0"/>"#
 
@@ -67,6 +70,8 @@ struct Chart {
     styles: Styles
     /// The plot in the file, and what the values are named by.
     area: office_files.NodeId
+    /// The series that stand on each other when the file asks for it: only those of one kind do.
+    stacking: ChartKind
     categories: Option<str> = .None
     /// The cells of the table that the chart has in itself.
     own: std.BTreeMap<sheet_older.CellAt, str> = std.BTreeMap.new()
@@ -81,7 +86,8 @@ struct Chart {
 fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.NodeId, move styles: Styles) -> Option<str> fails { office_files.Error } {
     let .Some(kind) = chart_kind(attr(x, root, "chart:class")) else { return .None }
     let .Some(area) = x.child(root, "plot-area") else { return .None }
-    let c = Chart { x, styles, area, out: CHART_HEAD.clone() }
+    let groups = series_groups(x, area, kind)
+    let c = Chart { x, styles, area, stacking: stacking_kind(groups, kind), out: CHART_HEAD.clone() }
     c.base = c.props(root)
     c.plot = c.props(area)
     c.own = own_values(x, root)
@@ -89,7 +95,6 @@ fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.Nod
     if c.plot.is("chart:three-dimensional", "true") { r.book.note("Charts with depth are flat now.") }
     c.add_titles(root)
     c.out.push("<c:plotArea><c:layout/>")
-    let groups = series_groups(x, area, kind)
     for i in 0..groups.len() {
         c.group(mut r, groups[i])?
         if c.out.len() > office_files.MAX_XML_PART { break }
@@ -108,11 +113,12 @@ fn Reader.build_chart(mut r: Reader, x: office_files.Xml, root: office_files.Nod
     let gaps = match c.plot.text("chart:treat-empty-cells") {
         "use-zero" => "zero"
         "ignore" => "span"
-        _ => "gap"
+        "leave-gap" => "gap"
+        _ => if kind == .Scatter { "span" } else { "gap" }
     }
-    c.value("plotVisOnly", if c.plot.is("chart:include-hidden-cells", "true") { "0" } else { "1" })
+    c.value("plotVisOnly", if c.plot.is("chart:include-hidden-cells", "false") { "1" } else { "0" })
     c.value("dispBlanksAs", gaps)
-    c.out.push("</c:chart><c:spPr>${c.fill(c.base)}${line_xml(c.base, false)}</c:spPr></c:chartSpace>")
+    c.out.push("</c:chart><c:spPr>${fill_xml(c.base, c.styles) ?? WHITE}${line_xml(c.base, false)}</c:spPr></c:chartSpace>")
     // Styles that build on themselves count as work.
     r.styles.work += c.styles.work
     r.spend(0)?
@@ -138,6 +144,12 @@ fn series_groups(x: office_files.Xml, area: office_files.NodeId, kind: ChartKind
         index += 1
     }
     groups
+}
+
+/// The kind of the chart, or of its first series when it has none of its own kind.
+fn stacking_kind(groups: [SeriesGroup], kind: ChartKind) -> ChartKind {
+    for i in 0..groups.len { if groups[i].kind == kind { return kind } }
+    if groups.len == 0 { kind } else { groups[0].kind }
 }
 
 fn has_axes_for(groups: [SeriesGroup], is_secondary: bool) -> bool {
@@ -247,7 +259,7 @@ fn Chart.add_text_look(mut c: Chart, look: Props, usual: f64, angle: Option<f64>
 
 fn Chart.add_title(mut c: Chart, words: str, look: Props, usual: f64) {
     let run = c.run("a:rPr", look, usual)
-    c.out.push("<c:title><c:tx><c:rich><a:bodyPr${turn_of(look.number("style:rotation-angle"))}/><a:lstStyle/>")
+    c.out.push("<c:title><c:tx><c:rich><a:bodyPr${turn_of(look.angle("style:rotation-angle"))}/><a:lstStyle/>")
     for line in words.split("\n") { c.out.push("<a:p><a:r>$run<a:t>${escaped(line)}</a:t></a:r></a:p>") }
     c.out.push("</c:rich></c:tx><c:overlay val=\"0\"/></c:title>")
 }
@@ -342,10 +354,15 @@ fn Chart.domains(c: Chart, series: office_files.NodeId) -> Vec<str> {
     out
 }
 
+/// Whether series of a kind stand on each other.
+fn Chart.is_stacked(c: Chart, kind: ChartKind) -> bool {
+    kind == c.stacking && (c.plot.is("chart:percentage", "true") || c.plot.is("chart:stacked", "true"))
+}
+
 /// What comes before the series: how they stand together.
 fn Chart.start_group(mut c: Chart, kind: ChartKind) {
     let usual = if kind == .Bar { "clustered" } else { "standard" }
-    let grouping = if c.plot.is("chart:percentage", "true") { "percentStacked" } else if c.plot.is("chart:stacked", "true") { "stacked" } else { usual }
+    let grouping = if !c.is_stacked(kind) { usual } else if c.plot.is("chart:percentage", "true") { "percentStacked" } else { "stacked" }
     c.out.push("<c:${kind.tag()}>")
     match kind {
         .Bar => {
@@ -395,16 +412,15 @@ fn Chart.end_group(mut c: Chart, group: SeriesGroup) {
     if c.find_axis("y", group.is_secondary) is .Some(axis) { own = c.props(axis) }
     match kind {
         .Bar => {
-            let is_stacked = c.plot.is("chart:percentage", "true") || c.plot.is("chart:stacked", "true")
             let gap = own.number("chart:gap-width") ?? c.plot.number("chart:gap-width") ?? 100.0
-            let overlap = own.number("chart:overlap") ?? c.plot.number("chart:overlap") ?? (if is_stacked { 100.0 } else { 0.0 })
+            let overlap = own.number("chart:overlap") ?? c.plot.number("chart:overlap") ?? (if c.is_stacked(kind) { 100.0 } else { 0.0 })
             c.number("gapWidth", std.num.clamp(gap, 0.0, 500.0).round())
             c.number("overlap", std.num.clamp(overlap, -100.0, 100.0).round())
         }
         .Line => c.value("marker", "1")
         .Pie | .Ring => {
             // Slices start at three o'clock and go left, unless the file says otherwise.
-            let start = c.plot.number("chart:angle-offset") ?? 90.0
+            let start = c.plot.angle("chart:angle-offset") ?? 90.0
             c.number("firstSliceAng", (90.0 - start).rem_euclid(360.0).round())
             if kind == .Ring { c.value("holeSize", "50") }
         }
@@ -712,7 +728,10 @@ fn Chart.axis(mut c: Chart, kind: ChartKind, axis: Axis) {
         c.out.push("<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>")
     } else {
         c.value("crossBetween", if kind == .Scatter || kind == .Bubble || kind == .Area { "midCat" } else { "between" })
-        if own.number("chart:interval-major") is .Some(step) && step > 0.0 { c.number("majorUnit", step) }
+        if own.number("chart:interval-major") is .Some(step) && step > 0.0 {
+            c.number("majorUnit", step)
+            if own.number("chart:interval-minor-divisor") is .Some(count) && count >= 1.0 { c.number("minorUnit", step / count) }
+        }
     }
     c.out.push("</c:$tag>")
 }
@@ -730,15 +749,16 @@ fn Chart.add_scale(mut c: Chart, axis: Axis, look: Props) {
 
 /// The lines behind the values, and the title of the axis.
 fn Chart.add_grid(mut c: Chart, e: office_files.NodeId) {
-    let count: u64 = 0
-    let next = c.x.first_element(e)
-    while next is .Some(grid) && count < 2 {
-        next = c.x.next_element(grid)
-        if c.x.local(grid) != "grid" { continue }
-        count += 1
-        let tag = if c.x.attr_is(grid, "chart:class", "minor") { "minorGridlines" } else { "majorGridlines" }
-        let look = c.props(grid)
-        c.out.push("<c:$tag><c:spPr>${line_xml(look, true)}</c:spPr></c:$tag>")
+    // Excel wants one of each at most, and those of the large steps first.
+    for (tag, is_minor) in [("majorGridlines", false), ("minorGridlines", true)] {
+        let next = c.x.first_element(e)
+        while next is .Some(grid) {
+            next = c.x.next_element(grid)
+            if c.x.local(grid) != "grid" || c.x.attr_is(grid, "chart:class", "minor") != is_minor { continue }
+            let look = c.props(grid)
+            c.out.push("<c:$tag><c:spPr>${line_xml(look, true)}</c:spPr></c:$tag>")
+            break
+        }
     }
     let .Some(title) = c.x.child(e, "title") else { return }
     let words = texts_of(c.x, title)
@@ -761,8 +781,12 @@ fn Chart.add_axis_look(mut c: Chart, axis: Axis, look: Props) {
     let labels = if place == "outside-start" { "low" } else if place == "outside-end" { "high" } else { "nextTo" }
     c.value("tickLblPos", if look.is("chart:display-label", "false") { "none" } else { labels })
     c.out.push("<c:spPr>${line_xml(look, true)}</c:spPr>")
-    c.add_text_look(look, 10.0, look.number("style:rotation-angle"))
+    c.add_text_look(look, 10.0, look.angle("style:rotation-angle"))
     c.value("crossAx", "${axis.cross}")
     let start = look.text("chart:axis-position")
+    if look.number("chart:axis-position") is .Some(place) && place != 0.0 {
+        c.number("crossesAt", place)
+        return
+    }
     c.value("crosses", if start == "start" { "min" } else if start == "end" || (axis.is_secondary && axis.has_numbers) { "max" } else { "autoZero" })
 }

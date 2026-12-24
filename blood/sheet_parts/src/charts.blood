@@ -125,10 +125,14 @@ fn rich_text(x: office_files.Xml, id: office_files.NodeId) -> str {
     out
 }
 
-fn read_title(x: office_files.Xml, title: Option<office_files.NodeId>, mut gaps: Gaps) -> Option<str> {
+/// A title, and the cell that it comes from.
+struct ReadTitle { text: str, source: Option<str> = .None }
+
+fn read_title(x: office_files.Xml, title: Option<office_files.NodeId>, mut gaps: Gaps) -> Option<ReadTitle> {
     let tx = x.child(title?, "tx")?
-    if x.child(tx, "rich") is .Some(rich) { return .Some(rich_text(x, rich)) }
-    .Some(read_stored(x, .Some(tx), mut gaps).joined())
+    if x.child(tx, "rich") is .Some(rich) { return .Some(ReadTitle { text: rich_text(x, rich) }) }
+    let stored = read_stored(x, .Some(tx), mut gaps)
+    .Some(ReadTitle { text: stored.joined(), source: stored.formula.clone() })
 }
 
 /// What the color of a series is that of.
@@ -137,13 +141,21 @@ enum Inked { Line, Area }
 
 fn series_color(x: office_files.Xml, id: office_files.NodeId, palette: Palette, inked: Inked) -> Option<drawing.Color> {
     let shape = x.child(id, "spPr")?
-    if inked == .Area && x.child(shape, "solidFill") is .Some(fill) { return palette.drawing_color(x, fill) }
+    if inked == .Area { if palette.fill_color(x, shape) is .Some(color) { return .Some(color) } }
     palette.drawing_color(x, x.path(shape, ["ln", "solidFill"])?)
 }
 
-/// Whether one of the labels of a series or plot is on.
-fn shows_label(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
-    match x.child(id, "dLbls") { .Some(labels) => has_on(x, labels, name), .None => false }
+/// What the labels of a series say. Those of its plot count when it has none of its own.
+fn read_labels(x: office_files.Xml, labels: office_files.NodeId, mut series: sheet_model.Series) {
+    series.percent_labels = has_on(x, labels, "showPercent")
+    series.labels = series.percent_labels || has_on(x, labels, "showVal")
+    series.label_format = own_format(x, labels)
+}
+
+/// The number format of an axis or of labels, when it isn't that of the cells.
+fn own_format(x: office_files.Xml, id: office_files.NodeId) -> str {
+    let .Some(e) = x.child(id, "numFmt") else { return "" }
+    if is_on(x, e, "sourceLinked", false) { "" } else { short_name(x.attr(e, "formatCode") ?? "") }
 }
 
 fn read_series(x: office_files.Xml, id: office_files.NodeId, palette: Palette, inked: Inked, mut gaps: Gaps) -> sheet_model.Series {
@@ -182,8 +194,8 @@ fn read_series(x: office_files.Xml, id: office_files.NodeId, palette: Palette, i
     if x.path(id, ["spPr", "ln"]) is .Some(line) && x.number(line, "w") is .Some(width) {
         series.width = .Some(std.f64.clamp(width / EMU_PER_POINT, 0.25, 100.0))
     }
-    series.percent_labels = shows_label(x, id, "showPercent")
-    series.labels = series.percent_labels || shows_label(x, id, "showVal")
+    if x.child(id, "dLbls") is .Some(labels) { read_labels(x, labels, mut series) }
+    if x.child(id, "idx") is .Some(own) { series.index = x.whole(own, "val") }
     series
 }
 
@@ -194,15 +206,15 @@ fn read_axis(x: office_files.Xml, id: office_files.NodeId, mut gaps: Gaps) -> sh
     let scale = x.child(id, "scaling")
     let log = child_number(x, scale, "logBase") ?? 0.0
     let step = child_number(x, .Some(id), "majorUnit") ?? 0.0
-    let format = ""
-    if x.child(id, "numFmt") is .Some(e) && !is_on(x, e, "sourceLinked", false) { format = short_name(x.attr(e, "formatCode") ?? "") }
+    let title = read_title(x, x.child(id, "title"), mut gaps) ?? ReadTitle { text: "" }
     sheet_model.ChartAxis {
-        title: read_title(x, x.child(id, "title"), mut gaps) ?? ""
+        title: title.text.clone()
+        title_ref: title.source.clone()
         min: child_number(x, scale, "min")
         max: child_number(x, scale, "max")
         step: if step > 0.0 { .Some(step) } else { .None }
         log: if log >= 2.0 && log <= 1000.0 { .Some(log) } else { .None }
-        format
+        format: own_format(x, id)
         hidden: has_on(x, id, "delete")
         bare: x.val(id, "tickLblPos") == .Some("none")
         gridlines: x.child(id, "majorGridlines").is_some()
@@ -267,13 +279,11 @@ fn read_chart_within(x: office_files.Xml, root: office_files.NodeId, part: str, 
         if kind is .Scatter(_) { is_scatter = true }
         let inked: Inked = match kind { .Line(_) | .Scatter(_) => .Line, _ => .Area }
         let plot = sheet_model.Plot { kind, gap: std.f64.clamp(child_number(x, .Some(e), "gapWidth") ?? 150.0, 0.0, 500.0) }
-        let all_percent = shows_label(x, e, "showPercent")
-        let all_labels = all_percent || shows_label(x, e, "showVal")
+        let all_labels = x.child(e, "dLbls")
         let list = x.all(e, "ser")
         for i in 0..std.num.min(list.len(), MAX_SERIES) {
             let series = read_series(x, list[i], palette, inked, mut gaps)
-            if all_labels { series.labels = true }
-            if all_percent { series.percent_labels = true }
+            if all_labels is .Some(labels) && x.child(list[i], "dLbls").is_none() { read_labels(x, labels, mut series) }
             plot.series.push(move series)
         }
         let axes: Vec<str> = []
@@ -296,9 +306,14 @@ fn read_chart_within(x: office_files.Xml, root: office_files.NodeId, part: str, 
             chart.value_axis = read_axis(x, e, mut gaps)
         }
     }
-    if read_title(x, x.child(body, "title"), mut gaps) is .Some(title) { chart.title = title } else if !has_on(x, body, "autoTitleDeleted") {
-        chart.title = only_name(chart)
+    let title = read_title(x, x.child(body, "title"), mut gaps)
+    if title.is_none() && !has_on(x, body, "autoTitleDeleted") { title = only_name(chart) }
+    if title is .Some(own) {
+        chart.title = own.text.clone()
+        chart.title_ref = own.source.clone()
     }
+    chart.shows_hidden = x.child(body, "plotVisOnly") is .Some(own) && !is_on(x, own, "val", true)
+    chart.blanks = match (x.val(body, "dispBlanksAs") ?? "") { "zero" => .Zero, "span" => .Joined, _ => .Gap }
     if x.child(body, "legend") is .Some(legend) {
         chart.legend = .Some(match (x.val(legend, "legendPos") ?? "") { "t" => .Top, "b" => .Bottom, "l" => .Left, _ => .Right })
     }
@@ -306,13 +321,14 @@ fn read_chart_within(x: office_files.Xml, root: office_files.NodeId, part: str, 
 }
 
 /// The name of the only series, which stands for the title of a chart without one.
-fn only_name(chart: sheet_model.Chart) -> str {
-    let found: Option<str> = .None
+fn only_name(chart: sheet_model.Chart) -> Option<ReadTitle> {
+    let found: Option<ReadTitle> = .None
     for i in 0..chart.plots.len() {
         for j in 0..chart.plots[i].series.len() {
-            if found.is_some() { return "" }
-            found = .Some(chart.plots[i].series[j].name.clone())
+            if found.is_some() { return .None }
+            let own: view sheet_model.Series = chart.plots[i].series[j]
+            found = .Some(ReadTitle { text: own.name.clone(), source: own.name_ref.clone() })
         }
     }
-    found ?? ""
+    found
 }

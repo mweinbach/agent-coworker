@@ -197,6 +197,14 @@ test "notes for a million cells, and a conversation without an end" {
     assert sheet.comments[0].size == .Some(sheet_model.Size { width: 1.0, height: 2.0 })
 }
 
+test "very many notes of somebody with a very long name" {
+    let long = "x".repeat(4_000_000)
+    let notes = sheet_xml(many(100_000, "<comments><authors><author>$long</author></authors><commentList>", "<comment ref=\"A1\" authorId=\"0\"/>", "</commentList></comments>"))?
+    let sheet = sheet_model.Sheet.named("a")
+    read_comments(notes, notes.root(), mut sheet)
+    assert sheet.comments.len() == 100_000 && sheet.comments[99_999].author.len() == MAX_NAME
+}
+
 test "a million cells that can be changed" {
     let x = sheet_xml(many(200_000, "<w><protectedRanges>", "<protectedRange name=\"a\" sqref=\"A1 B2 C3 D4 E5\"/>", "</protectedRanges></w>"))?
     assert read_edit_ranges(x, x.root()).len() == MAX_RANGES

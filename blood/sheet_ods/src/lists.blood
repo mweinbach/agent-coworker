@@ -212,6 +212,7 @@ fn Reader.read_ranges(mut r: Reader, content: str) {
         let .Some(own) = r.formulas.area(attr(x, e, "table:target-range-address")) else { continue }
         let name = x.attr(e, "table:name")
         if name is .Some(text) && (text.is_empty() || text.starts_with("__Anonymous")) { name = .None }
+        if name is .Some(text) { name = .Some(r.formulas.new_name(text)) }
         r.ranges.push(NamedRange {
             name, sheet: own.sheet.clone(), area: own.area, has_buttons: flag(x, e, "table:display-filter-buttons", false)
             has_header: flag(x, e, "table:contains-header", true), source: e
@@ -337,7 +338,7 @@ fn Reader.read_names(mut r: Reader, x: office_files.Xml, place: Option<u64>) {
         r.formulas.own_sheet = .None
         if formula is .Some(own) {
             // Names count from the first cell of a sheet.
-            r.add_name(name, place, moved(own, base, sheet_older.CellAt {}))
+            r.add_name(r.formulas.new_name(name), place, moved(own, base, sheet_older.CellAt {}))
         } else {
             r.note_name("The name \"$name\" is left out, because it could not be read.")
         }

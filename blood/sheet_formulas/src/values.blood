@@ -20,10 +20,19 @@ fn to_number(value: sheet_model.Value) -> f64 fails { Stop } {
     }
 }
 
-/// The number or date that a text says, as Excel reads it where it needs a number.
-pub fn text_to_number(text: str) -> Option<f64> {
+/// The same in a workbook that can count its days from 1904. Only a text can say a day.
+fn to_serial(value: sheet_model.Value, date1904: bool) -> f64 fails { Stop } {
+    if date1904 && value is .Text(text) { return text_to_serial(text, true) ?? fail .Error(.Value) }
+    to_number(value)?
+}
+
+/// The number or date that a text says, as Excel reads it where it needs a number. Days count from 1900.
+pub fn text_to_number(text: str) -> Option<f64> { text_to_serial(text, false) }
+
+/// The same for a workbook that can count its days from 1904.
+pub fn text_to_serial(text: str, date1904: bool) -> Option<f64> {
     if sheet_model.parse_number(text) is .Some(n) { return .Some(n.value) }
-    if sheet_model.parse_date_time(text, false) is .Some(n) { return .Some(n.value) }
+    if sheet_model.parse_date_time(text, date1904) is .Some(n) { return .Some(n.value) }
     .None
 }
 
@@ -156,7 +165,7 @@ fn power(a: f64, b: f64) -> sheet_model.Value fails { Stop } {
 }
 
 /// What an operator gives for two values.
-fn calculate(operator: Operator, a: sheet_model.Value, b: sheet_model.Value) -> sheet_model.Value fails { Stop } {
+fn calculate(operator: Operator, a: sheet_model.Value, b: sheet_model.Value, date1904: bool) -> sheet_model.Value fails { Stop } {
     if a is .Error(e) { fail .Error(e) }
     if b is .Error(e) { fail .Error(e) }
     match operator {
@@ -173,8 +182,8 @@ fn calculate(operator: Operator, a: sheet_model.Value, b: sheet_model.Value) -> 
         .Greater => .Bool(compare(a, b) is .Greater)
         .GreaterOrEqual => .Bool(!(compare(a, b) is .Less))
         _ => {
-            let x = to_number(a)?
-            let y = to_number(b)?
+            let x = to_serial(a, date1904)?
+            let y = to_serial(b, date1904)?
             arithmetic(operator, x, y)?
         }
     }

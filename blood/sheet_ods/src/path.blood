@@ -10,6 +10,9 @@ struct Outline {
     origin: Spot
     at: Spot = Spot {}
     start: Spot = Spot {}
+    /// The last point that a curve was drawn towards, and the kind of that curve: `C`, `Q`, or 0 after anything else.
+    handle: Spot = Spot {}
+    curve: u8 = 0
     out: str = ""
 }
 
@@ -64,7 +67,10 @@ fn Outline.push(mut o: Outline, step: u8, numbers: [f64]) -> Option<()> {
         'H' | 'V' => (1, "lnTo")
         'C' => (6, "cubicBezTo")
         'Q' => (4, "quadBezTo")
+        'S' => (4, "cubicBezTo")
+        'T' => (2, "quadBezTo")
         'Z' => {
+            o.curve = 0
             o.out.push("<a:close/>")
             o.at = o.start
             return .Some(())
@@ -82,8 +88,25 @@ fn Outline.push(mut o: Outline, step: u8, numbers: [f64]) -> Option<()> {
         } else if kind == 'V' {
             o.point(Spot { x: o.at.x, y: from.y + numbers[first] })
         } else {
-            for pair in 0..size / 2 { o.point(Spot { x: from.x + numbers[first + pair * 2], y: from.y + numbers[first + pair * 2 + 1] }) }
+            // Smooth curves go on in the direction of the one before them.
+            let is_smooth = kind == 'S' || kind == 'T'
+            let family: u8 = match kind {
+                'C' | 'S' => 'C'
+                'Q' | 'T' => 'Q'
+                _ => 0
+            }
+            if is_smooth {
+                if o.curve != family { o.handle = o.at }
+                o.handle = Spot { x: 2.0 * o.at.x - o.handle.x, y: 2.0 * o.at.y - o.handle.y }
+                o.point(o.handle)
+            }
+            for pair in 0..size / 2 {
+                if family != 0 && (pair + 1 < size / 2) { o.handle = Spot { x: from.x + numbers[first + pair * 2], y: from.y + numbers[first + pair * 2 + 1] } }
+                o.point(Spot { x: from.x + numbers[first + pair * 2], y: from.y + numbers[first + pair * 2 + 1] })
+            }
+            o.curve = family
         }
+        if kind == 'H' || kind == 'V' { o.curve = 0 }
         o.out.push("</a:$own>")
         if own == "moveTo" { o.start = o.at }
     }

@@ -391,6 +391,9 @@ test "dates follow the date system of the workbook" {
     assert rows.value_at(0, 3) == .Number(44591.5) && rows.value_at(1, 0) == .Number(44591.0)
     assert e.row("Main", "A1:A2") == "2026-01-31|1/31/2026"
     assert (e.book.sheets[0].validations[0].formula1 ?? "") == "44591"
+    // A date that is only text sorts between the others.
+    let _ = e.does(r#"{"op":"set","range":"C1","values":[["2026-03-01"],["'2/1/2026"],["2026-01-01"]]},{"op":"sort","range":"C1:C3","by":[{"column":"C","text_as_numbers":true}]}"#)?
+    assert e.row("Main", "C1:C3") == "2026-01-01|2/1/2026|2026-03-01"
 }
 
 test "replace matches dates and percentages as they are typed" {

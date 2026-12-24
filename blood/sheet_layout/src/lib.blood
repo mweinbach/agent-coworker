@@ -25,7 +25,14 @@
 ///   each further cell shows its first 1000 bytes. Text that can't be seen isn't laid out.
 /// - Charts follow references to up to 1,048,576 cells instead of 20,000. Above that, both keep the values of the file, which don't change with
 ///   an edit. All references of a chart have at most two million cells, and 2,000 names and labels are drawn.
-/// - Rows that are hidden leave out the names of a chart too, not only the values, so that they stay together.
+/// - Hidden rows and columns leave out the names of a chart too, not only the values, so that they stay together. A series in hidden
+///   cells isn't there. A chart can show them all the same. Rust knows only hidden rows, and leaves out their values always.
+/// - Charts follow references to several areas and names that stand for cells, and so do their titles. Rust keeps what the file says.
+/// - Names in two lines beside a row of values are those of the inner line. Cells without a value can be zero or be passed over by a line.
+/// - Labels have their own number format, slices below zero are as large as others, colors come from the number of a series, and every
+///   axis of values can run backwards.
+/// - Pictures are turned and mirrored. What stands on its side has the place in the file that it has then, so its width and height are
+///   exchanged before it is turned.
 /// - Values of charts end at ±1e300, and those that aren't numbers are gaps. Limits of an axis that are the wrong way round, steps that
 ///   aren't above zero and bases of logarithms up to 1 are ignored.
 /// - A page scale of 0 counts as 100 %, and others are kept between 10 and 400 %. Titles that leave less than 36 points for the sheet

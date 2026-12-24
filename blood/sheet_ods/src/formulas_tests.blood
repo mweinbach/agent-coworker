@@ -56,3 +56,21 @@ test "ranges are split and read" {
     assert formulas.area("Sheet1.A9999999").is_none()
     assert formulas.area("'open.A1").is_none()
 }
+
+test "names stay names, also those that are cells in an .xlsx" {
+    let formulas = Formulas {}
+    for sheet in ["Data", "My Sheet"] { formulas.sheets.insert(sheet.clone()) }
+    formulas.renamed.insert("Data", "Data 2")
+    let note = formulas.fit_names(["Rate", "MIN1", "tax2010", "_tax2010", "a.b", "rate", "E5"])
+    assert note == .Some("The name \"MIN1\" is now \"_MIN1\", and 2 other names got an underscore too, because they are cells in an .xlsx.")
+    let cases = [
+        ("of:=MIN1*2", "_MIN1*2"),
+        ("of:=Tax2010+_tax2010", "__tax2010+_tax2010"),
+        ("of:=1E5+1.5e5+E5", "1E5+1.5e5+_E5"),
+        ("of:=Data.Rate+a.b", "'Data 2'!Rate+a.b"),
+        ("of:='My Sheet'.MIN1&\"'\"", "'My Sheet'!_MIN1&\"'\""),
+        ("of:=SUM(Rate;[.E5])", "SUM(Rate,E5)"),
+    ]
+    for (text, wanted) in cases { assert formulas.formula(text) == .Some(wanted.clone()) }
+    assert formulas.formula("of:=Nowhere.Rate") == .Some("Nowhere.Rate")
+}

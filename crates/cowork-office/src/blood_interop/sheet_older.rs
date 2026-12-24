@@ -1409,7 +1409,8 @@ fn made_workbook(seed: u64) -> Vec<(String, Vec<u8>)> {
                 own.u32(book);
                 let first = own.noise.pick(8);
                 let more = own.noise.pick(3);
-                let is_whole = own.noise.pick(9) == 0;
+                // Blood says which sheet has a name for itself, also where a place names no sheet.
+                let is_whole = own.noise.pick(9) == 0 && book != 0;
                 own.u32(if is_whole { u64::from(NONE) - 1 } else { first });
                 own.u32(if is_whole {
                     u64::from(NONE) - 1

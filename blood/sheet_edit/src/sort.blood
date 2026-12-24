@@ -86,7 +86,7 @@ fn Criterion.value(c: Criterion, mut e: Editor, sheet: u64, row: u32, col: u32) 
     match c.by {
         .Value => own
         .Number => {
-            if own is .Text(text) { if sheet_formulas.text_to_number(text) is .Some(number) { return .Number(number) } }
+            if own is .Text(text) { if sheet_formulas.text_to_serial(text, e.book.date1904) is .Some(number) { return .Number(number) } }
             own
         }
         .Order => {

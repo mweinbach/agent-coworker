@@ -26,6 +26,10 @@ struct Formulas {
     places: std.BTreeMap<str, u64> = std.BTreeMap.new()
     /// The sheet of references that name none, for formulas that are on no sheet.
     own_sheet: Option<str> = .None
+    /// The sheets by their names in the file.
+    sheets: std.BTreeSet<str> = std.BTreeSet.new()
+    /// All names of the file in small letters, with the ones that they have in the new workbook.
+    names: std.BTreeMap<str, str> = std.BTreeMap.new()
 }
 
 /// A place in a file: its sheet, and the cell as it is written.
@@ -103,6 +107,60 @@ fn split_ranges(text: str, most: u64) -> Vec<str> {
 struct OutsidePlace { book: u64, sheet: u64 }
 
 fn Formulas.sheet_name(f: Formulas, name: str) -> str { f.renamed.get_cloned(name) ?? name.clone() }
+
+/// Learns the names of the file before any formula is read. A name such as `MIN1`, which is a cell in an .xlsx, gets an underscore,
+/// as Excel does it. Gives a note about these.
+fn Formulas.fit_names(mut f: Formulas, names: [str]) -> Option<str> {
+    let clashes: Vec<str> = []
+    for i in 0..names.len {
+        let key = std.text.lower(names[i])
+        if f.names.contains(key) { continue }
+        f.names.insert(key, names[i].clone())
+        if sheet_model.Area.parse(names[i]).is_some() { clashes.push(names[i].clone()) }
+    }
+    if clashes.is_empty() { return .None }
+    let first = ""
+    for old in clashes {
+        let made = "_$old"
+        while f.names.contains(std.text.lower(made)) { made = "_$made" }
+        if first.is_empty() { first = "The name \"$old\" is now \"$made\"" }
+        f.names.insert(std.text.lower(made), made.clone())
+        f.names.insert(std.text.lower(old), made)
+    }
+    .Some(if clashes.len() == 1 { "$first, because it is a cell in an .xlsx." } else { "$first, and ${sheet_older.counted(clashes.len() - 1, "other name")} got an underscore too, because they are cells in an .xlsx." })
+}
+
+fn Formulas.new_name(f: Formulas, name: str) -> str {
+    let made = f.names.get_cloned(std.text.lower(name)) ?? return name.clone()
+    if std.text.lower(made) == std.text.lower(name) { name.clone() } else { made }
+}
+
+/// A name of one sheet, such as `Sheet1.Rate`, as Excel has it.
+fn Formulas.name_on_sheet(f: Formulas, sheet: str, name: str) -> Option<str> {
+    if !f.sheets.contains(sheet) || !f.names.contains(std.text.lower(name)) { return .None }
+    .Some("${sheet_formulas.quote_sheet(f.sheet_name(sheet))}!${f.new_name(name)}")
+}
+
+/// A word that is no function: a name, maybe with its sheet.
+fn Formulas.word(f: Formulas, word: str) -> str {
+    let at = std.bytes.find_byte(word, 0, word.len(), '.')
+    if at == word.len() || f.names.contains(std.text.lower(word)) { return f.new_name(word) }
+    f.name_on_sheet(word[..at].clone(), word[at + 1..].clone()) ?? word.clone()
+}
+
+/// The name of a sheet in quotes at `from` with one of its names, and where they end.
+fn Formulas.quoted_name(f: Formulas, text: str, from: u64) -> Option<(str, u64)> {
+    let at = from + 1
+    loop {
+        at = std.bytes.find_byte(text, at, text.len(), '\'')
+        if at >= text.len() { return .None }
+        if at + 1 == text.len() || text.byte(at + 1) != '\'' { break }
+        at += 2
+    }
+    if at + 1 == text.len() || text.byte(at + 1) != '.' { return .None }
+    let end = word_end(text, at + 2)
+    .Some((f.name_on_sheet(inside_quotes(text[from..at + 1])?, text[at + 2..end].clone())?, end))
+}
 
 /// The number of another workbook with room for the sheet.
 fn Formulas.outside_place(mut f: Formulas, address: str, sheet: str) -> Option<OutsidePlace> {
@@ -272,9 +330,21 @@ fn Formulas.expression(mut f: Formulas, text: str) -> Option<str> {
                 if (name == "CEILING" || name == "FLOOR") && call.count != 2 { out = "${out[..call.end]}.MATH${out[call.end..]}" }
                 out.push(")")
             }
+            '\'' => {
+                if f.quoted_name(text, from) is .Some((name, end)) {
+                    out.push(name)
+                    at = end
+                } else { out.push("'") }
+            }
             _ => {
                 let own = std.text.decode_char(text, from)
                 at = from + own.len
+                if is_digit(c) {
+                    // The letter in `1E5` starts no name.
+                    at = number_end(text, from)
+                    out.push(text[from..at])
+                    continue
+                }
                 if c != '_' && !std.text.is_alphabetic(own.c) {
                     out.push(text[from..at])
                     continue
@@ -283,7 +353,7 @@ fn Formulas.expression(mut f: Formulas, text: str) -> Option<str> {
                 let rest = at
                 while rest < text.len() && std.text.is_whitespace(std.text.decode_char(text, rest).c) { rest += std.text.decode_char(text, rest).len }
                 if rest == text.len() || text.byte(rest) != '(' {
-                    out.push(text[from..at])
+                    out.push(f.word(text[from..at].clone()))
                     continue
                 }
                 let start = out.len()

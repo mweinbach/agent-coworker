@@ -49,7 +49,7 @@ fn convert_package(move package: office_files.Package, keeps_macros: bool, progr
     if globals.sheets.len() > MAX_SHEETS { fail error("The workbook has more than $MAX_SHEETS sheets.") }
     globals.looks = read_looks(only_part(copier.package, links, "styles")? ?? [], mut book.looks)
     globals.read_strings(only_part(copier.package, links, "sharedStrings")? ?? [], mut book)
-    book.theme = only_part(copier.package, links, "theme")?
+    book.theme = read_theme(mut copier, links)?
     let macros = read_macros(copier.package, links)
     book.set_macros(macros, MacroUse { is_signed: has_signature(copier.package, main), is_kept: keeps_macros })
     globals.read_tables(copier.package)?
@@ -66,6 +66,16 @@ fn only_part(package: office_files.Package, links: [office_files.Relation], kind
         if !links[i].is(kind) || links[i].is_external { continue }
         if !package.has(links[i].path) { return .None }
         return .Some(package.read(links[i].path)?)
+    }
+    .None
+}
+
+/// The theme, unless a damaged file says that another part is one.
+fn read_theme(mut copier: Copier, links: [office_files.Relation]) -> Option<Vec<u8>> fails { office_files.Error } {
+    for i in 0..links.len {
+        if !links[i].is("theme") || links[i].is_external { continue }
+        if !copier.package.has(links[i].path) || !copier.is_fit("theme", links[i].path)? { return .None }
+        return .Some(copier.package.read(links[i].path)?)
     }
     .None
 }
@@ -95,7 +105,7 @@ fn copy_rest(mut copier: Copier, roots: [office_files.Relation], links: [office_
         if links[i].is_external { continue }
         match links[i].word() {
             "person" | "customXml" => {
-                if copier.bring(links[i].path, mut book)? { let _ = book.links.add(links[i].kind, links[i].path) }
+                if copier.is_fit(links[i].word(), links[i].path)? && copier.bring(links[i].path, mut book)? { let _ = book.links.add(links[i].kind, links[i].path) }
             }
             "theme" => {
                 let pictures = Connections {}
@@ -132,6 +142,7 @@ fn read_sheets(
 ) fails { Error, office_files.Error } {
     let places: Vec<Option<u64>> = []
     let chosen: Vec<ChosenSheet> = []
+    let old: Vec<str> = []
     let parts: std.BTreeSet<str> = std.BTreeSet.new()
     let entries = std.mem.take(mut globals.sheets)
     for i in 0..entries.len() {
@@ -147,7 +158,7 @@ fn read_sheets(
             continue
         }
         places.push(.Some(chosen.len()))
-        globals.links.sheets.push(.Some(entries[i].name.clone()))
+        globals.links.sheets.push(.Some(""))
         // Two sheets in one part would be read twice, and a damaged file could have thousands.
         if part != "" && !parts.insert(part.clone()) { fail error(DAMAGED) }
         if !copier.package.has(part) { book.note("The sheet \"${entries[i].name}\" could not be read.") }
@@ -156,8 +167,12 @@ fn read_sheets(
             2 => .VeryHidden
             _ => .Shown
         }
+        old.push(entries[i].name.clone())
         chosen.push(ChosenSheet { name: entries[i].name.clone(), visibility, kind, part })
     }
+    let names = book.fit_names(old)
+    for i in 0..chosen.len() { chosen[i].name = names[i].clone() }
+    for i in 0..places.len() { if places[i] is .Some(at) { globals.links.sheets[i] = .Some(names[at].clone()) } }
     book.set_windows(std.mem.take(mut globals.windows), places)
     let looks: Vec<u32> = []
     for number in 0..globals.looks.formats { looks.push(number.to_u32()) }

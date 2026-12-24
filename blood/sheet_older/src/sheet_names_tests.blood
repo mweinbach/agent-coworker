@@ -1,0 +1,13 @@
+namespace sheet_older
+
+test "names of sheets are ones that Excel allows" {
+    let old = ["Data", "data", "'It''s'", "''", "a[1]:b", "History", " ", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "Data (2)", "123456789012345678901234567890'x", "tab\there"]
+    let names = sheet_names(old)
+    assert names == [
+        "Data", "data (2)", "It''s", "Sheet4", "a_1__b", "Sheet6", "Sheet7", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", "Data (2) (2)", "123456789012345678901234567890", "Sheet11"
+    ]
+    for name in names { assert is_sheet_name(name) }
+    let many: Vec<str> = Vec.filled(3000, "The same name for each of them all")
+    let own: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in sheet_names(many) { assert is_sheet_name(name) && own.insert(name.clone()) }
+}

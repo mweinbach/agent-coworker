@@ -104,7 +104,7 @@ fn visible_area(book: sheet_model.Workbook, sheet: sheet_model.Sheet, metrics: M
     }
     for t in sheet.tables { found = .Some(joined_area(found, t.area)) }
     for d in sheet.drawings {
-        let r = drawing_rect(metrics, d.anchor)
+        let r = turned_bounds(drawing_rect(metrics, d.anchor), d.setup)
         if !(r.w > 0.0 && r.h > 0.0) { continue }
         let (bottom, right) = (metrics.row_at(r.y + r.h - 0.01), metrics.col_at(r.x + r.w - 0.01))
         if bottom < sheet_model.MAX_ROWS && right < sheet_model.MAX_COLS { found = .Some(joined_area(found, sheet_model.Area.new(metrics.row_at(r.y), metrics.col_at(r.x), bottom, right))) }

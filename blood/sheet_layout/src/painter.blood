@@ -244,10 +244,11 @@ fn Painter.drawings<S: PictureFiles>(
         r.y -= room.y
         // A line across or down has no height or no width.
         let is_line = if d.kind is .Shape(shape) { shape.view().is_line } else { false }
-        if !(r.x < room.w && r.y < room.h && r.x + r.w > 0.0 && r.y + r.h > 0.0) || (!is_line && !(r.w > 0.0 && r.h > 0.0)) { continue }
+        let seen = turned_bounds(r, d.setup)
+        if !(seen.x < room.w && seen.y < room.h && seen.x + seen.w > 0.0 && seen.y + seen.h > 0.0) || (!is_line && !(r.w > 0.0 && r.h > 0.0)) { continue }
         let ops: Vec<drawing.Op> = []
         p.drawing(book, mut fonts, files, d, r, mut ops)
-        if r.x >= -1.0 && r.y >= -1.0 && r.x + r.w <= room.w + 1.0 && r.y + r.h <= room.h + 1.0 {
+        if seen.x >= -1.0 && seen.y >= -1.0 && seen.x + seen.w <= room.w + 1.0 && seen.y + seen.h <= room.h + 1.0 {
             out.append_move(ops)
         } else if !ops.is_empty() {
             // A drawing may reach beyond the last cells, where the page has room for it.
@@ -280,7 +281,10 @@ fn Painter.drawing<S: PictureFiles>(
                 let (right, bottom) = (within(c.right, -100.0, 100.0, 0.0), within(c.bottom, -100.0, 100.0, 0.0))
                 shown = .Some(drawing.Rect.new(left, top, std.f64.max(1.0 - left - right, 0.01), std.f64.max(1.0 - top - bottom, 0.01)))
             }
-            out.push(.Picture(drawing.PictureOp { picture, rect, crop: shown }))
+            let own = unturned(rect, d.setup)
+            let op: drawing.Op = .Picture(drawing.PictureOp { picture, rect: own, crop: shown })
+            let turn = turn_of(own, d.setup)
+            out.push(if turn == (drawing.Transform {}) { op } else { .Group(drawing.GroupOp { transform: turn, ops: [op] }) })
         }
         .Chart(boxed) => {
             let chart = boxed.view()
@@ -288,7 +292,7 @@ fn Painter.drawing<S: PictureFiles>(
             let live = resolve_chart(chart, book, mut p.looks.formats)
             draw_chart(live, book.theme, mut fonts, mut p.looks.formats, rect, mut out)
         }
-        .Shape(shape) => draw_shape(shape.view(), d.setup, rect, book.theme.minor_font, mut fonts, mut out)
+        .Shape(shape) => draw_shape(shape.view(), d.setup, unturned(rect, d.setup), book.theme.minor_font, mut fonts, mut out)
         .Slicer(slicer) => draw_slicer(slicer.view(), book.theme, mut fonts, rect, mut out)
         .Other(what) => { let _ = p.notes.insert("Not drawn at $place: $what.") }
     }

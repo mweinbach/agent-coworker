@@ -436,7 +436,7 @@ struct Message { title: str, text: str, is_shown: bool, kind: str }
 fn message_of(x: office_files.Xml, e: office_files.NodeId, name: str, most: u64) -> Option<Message> {
     let own = x.child(e, name)?
     .Some(Message {
-        title: first_chars(attr(x, own, "table:title"), 32).to_owned(), text: first_chars(texts_of(x, own), most).to_owned()
+        title: sheet_older.first_chars(attr(x, own, "table:title"), 32).to_owned(), text: sheet_older.first_chars(texts_of(x, own), most).to_owned()
         is_shown: flag(x, own, "table:display", false), kind: attr(x, own, "table:message-type")
     })
 }

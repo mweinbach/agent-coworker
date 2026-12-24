@@ -12,6 +12,10 @@
 /// - A sheet or a view that has several records about its panes has the first one. Rust writes them all.
 /// - A rule keeps its formulas when the newer record about it is cut short.
 /// - Parts of newer versions inside of charts, and the theme, are copied as they stand in the file, with their own quotes.
+/// - The limits of an axis with dates, which such a file counts in days, months or years, become days, and the other axis meets it on
+///   the day that the file says. Where a logarithmic axis is met, and its steps, are powers of ten. A pie with a second one keeps the
+///   lines between them, and the labels that a chart of Excel 95 remembers are read as that version writes them.
+/// - Shapes and pictures keep the link that a click on them follows. That shapes from before Excel 97 are left out is always said.
 /// - Areas that end before they start are left out or turned. In Rust their size is a number below zero.
 /// - A number that lies exactly between two shortest texts gets the even digit, as in all packages. It is the same number.
 /// - Limits for damaged files: 64 MiB of settings for the workbook and for each sheet, 65,000 fonts and 65,000 number formats,

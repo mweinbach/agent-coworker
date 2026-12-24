@@ -210,6 +210,7 @@ fn Desk.answer(d: Desk, mut calculator: sheet_formulas.Calculator, row: u64, col
 }
 
 /// Works out the calculated fields for every group: for each value a number per group, or nothing when it has no formula.
+/// The last number is for a cell without records, where every field counts as zero.
 fn calculate(sums: Sums, formulas: Vec<Option<Vec<FieldPiece>>>, moment: sheet_formulas.Moment) -> Vec<Vec<Number>> fails { Error } {
     let found: Vec<Vec<Number>> = []
     let count: u64 = 0
@@ -219,13 +220,15 @@ fn calculate(sums: Sums, formulas: Vec<Option<Vec<FieldPiece>>>, moment: sheet_f
         return found
     }
     let groups = sums.places.len()
-    if count * groups > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
+    if count * (groups + 1) > MAX_TOTALS { fail error(TOO_MANY_VALUES) }
     let desk = Desk.new()
     let width = sums.measures.len()
     for group in 0..groups {
         let row = desk.add_row()
         for col in 0..width { desk.put(row, col, sums.totals[group * width + col].value(.Sum)) }
     }
+    let empty = desk.add_row()
+    for col in 0..width { desk.put(empty, col, .Is(0.0)) }
     let calculator = sheet_formulas.Calculator.new(FORMULA_WORK, moment)
     for own in formulas {
         let numbers: Vec<Number> = []
@@ -237,7 +240,7 @@ fn calculate(sums: Sums, formulas: Vec<Option<Vec<FieldPiece>>>, moment: sheet_f
                     .Field(field) => formula.push(sheet_model.cell_name(0, (sums.measure_of(field) ?? 0).to_u32()))
                 }
             }
-            for group in 0..groups {
+            for group in 0..=groups {
                 numbers.push(if formula.len() > MAX_FIELD_FORMULA { .Error(.Value) } else { desk.answer(mut calculator, group, 0, formula) })
             }
         }

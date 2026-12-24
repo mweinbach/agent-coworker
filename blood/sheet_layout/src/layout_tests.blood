@@ -295,3 +295,77 @@ test "a long text beside empty cells is printed to its end" {
         assert printed(book).pages[0].label == "Notes, page 1 (A1:B2)"
     }
 }
+
+/// Pictures of one white pixel.
+@derive(Copy)
+struct SmallPictures {}
+
+impl PictureFiles for SmallPictures {
+    fn read(_files: SmallPictures, _part: str) -> Option<Vec<u8>> {
+        try { .Some(std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="), .Standard)?) } catch { std.Malformed { .. } => .None }
+    }
+    fn version(_files: SmallPictures, _part: str) -> u64 { 0 }
+}
+
+/// Where the pictures and rectangles in some steps are seen: left, top, right and bottom.
+fn seen_boxes(ops: [drawing.Op], turn: drawing.Transform, mut out: Vec<str>) {
+    for op in ops {
+        let corners: Vec<drawing.Point> = []
+        match op {
+            .Group(g) => seen_boxes(g.ops, g.transform.then(turn), mut out)
+            .Picture(p) => corners = [drawing.Point.at(p.rect.x, p.rect.y), drawing.Point.at(p.rect.x + p.rect.w, p.rect.y + p.rect.h)]
+            .Path(p) => if p.fill.is_some() {
+                for s in p.path.segments { match s { .Move(a) | .Line(a) => corners.push(a), _ => {} } }
+            }
+            _ => {}
+        }
+        if corners.is_empty() { continue }
+        let first = turn.apply(corners[0])
+        let (left, top, right, bottom) = (first.x, first.y, first.x, first.y)
+        for own in corners {
+            let at = turn.apply(own)
+            left = std.f64.min(left, at.x)
+            right = std.f64.max(right, at.x)
+            top = std.f64.min(top, at.y)
+            bottom = std.f64.max(bottom, at.y)
+        }
+        out.push("${left.round()} ${top.round()} ${right.round()} ${bottom.round()}")
+    }
+}
+
+test "what stands on its side fills the place that the file gives it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Excel stores the place of these as it is after they are turned.
+        let place = sheet_model.Anchor { start: sheet_model.AnchorPoint { row: 0, col: 0, dx: 10.0, dy: 20.0 }, size: .Some(sheet_model.Size { width: 30.0, height: 200.0 }) }
+        let shape = sheet_model.Shape { outline: "rect", fill: .Some(drawing.BLACK) }
+        let kinds: [sheet_model.DrawingKind; 2] = [.Shape(std.Box.new(shape)), .Picture { part: "a.png", crop: .None }]
+        for kind in kinds {
+            for degrees in [0.0f64, 90.0, 180.0, 270.0] {
+                let book = block_book(20, 6)
+                book.sheets[0].drawings.push(sheet_model.Drawing { anchor: place.clone(), kind: kind.clone(), setup: sheet_model.DrawingSetup { rotation: degrees } })
+                let fonts = bundled()
+                let area = sheet_model.Area.parse("A1:F20")
+                let made = draw_range(book, mut fonts, SmallPictures {}, .None, area, drawing.PageSelection {}, sheet_formulas.Moment {})?
+                let plain = book.sheets[0].drawings[0].clone()
+                plain.setup.rotation = 0.0
+                book.sheets[0].drawings = [plain]
+                let wanted = draw_range(book, mut fonts, SmallPictures {}, .None, area, drawing.PageSelection {}, sheet_formulas.Moment {})?
+                let (boxes, others): (Vec<str>, Vec<str>) = ([], [])
+                seen_boxes(made.pages[0].page.ops, drawing.Transform {}, mut boxes)
+                seen_boxes(wanted.pages[0].page.ops, drawing.Transform {}, mut others)
+                assert !boxes.is_empty()
+                assert boxes == others
+            }
+        }
+    }
+}
+
+test "pictures are mirrored and turned" {
+    let r = drawing.Rect.new(0.0, 0.0, 10.0, 20.0)
+    assert turn_of(r, sheet_model.DrawingSetup { flip_across: true }).apply(drawing.Point.at(1.0, 2.0)) == drawing.Point.at(9.0, 2.0)
+    assert turn_of(r, sheet_model.DrawingSetup { flip_down: true }).apply(drawing.Point.at(1.0, 2.0)) == drawing.Point.at(1.0, 18.0)
+    assert unturned(r, sheet_model.DrawingSetup { rotation: 45.0 }) == drawing.Rect.new(-5.0, 5.0, 20.0, 10.0)
+    assert unturned(r, sheet_model.DrawingSetup { rotation: 135.0 }) == r
+    let seen = turned_bounds(r, sheet_model.DrawingSetup { rotation: 90.0 })
+    assert std.f64.abs(seen.w - 10.0) < 1e-9 && std.f64.abs(seen.h - 20.0) < 1e-9
+}

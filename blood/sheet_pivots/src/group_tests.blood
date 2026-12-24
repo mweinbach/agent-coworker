@@ -34,6 +34,27 @@ test "numbers fall into ranges with their ends apart" {
     for i in 0..4 { assert text_at(names, step_of(group, items[i], names.len(), false)) == expected[i] }
 }
 
+test "the end of ranges is part of the last one" {
+    // Excel makes no "100-109" for the 100 alone, but a last range "90-100".
+    let cases: [(f64, f64, f64, u64, str, str); 4] = [
+        (0.0, 100.0, 10.0, 12, "90-100", "80-89"), (0.0, 95.0, 10.0, 12, "90-99", "80-89"), (0.0, 1.0, 0.1, 12, "0.9-1", "0.8-0.9")
+        (5.0, 5.0, 10.0, 3, "5-14", "<5")
+    ]
+    for (start, end, interval, count, last, before) in cases {
+        let items: [sheet_model.CacheItem; 2] = [.Number(start), .Number(end)]
+        let group = steps_by(.Range, 0.0, 0.0, interval)
+        fit_steps(mut group, items)
+        let names = step_names(group, items, false)
+        assert names.len() == count
+        assert text_at(names, names.len().to_u32() - 2) == last
+        assert text_at(names, step_of(group, .Number(end), count, false)) == last
+        assert text_at(names, step_of(group, .Number(end - 1.5 * interval), count, false)) == before
+    }
+    let tenths = steps_by(.Range, 0.0, 1.0, 0.1)
+    let none: Vec<sheet_model.CacheItem> = []
+    assert text_at(step_names(tenths, none, false), step_of(tenths, .Number(0.3), 12, false)) == "0.3-0.4"
+}
+
 test "a useless or broken step stays small" {
     let none: Vec<sheet_model.CacheItem> = []
     for interval in [0.0f64, -1.0, 1e-300, 1e300 * 1e300] {

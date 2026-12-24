@@ -485,16 +485,16 @@ fn Calc.count_ifs(mut c: Calc, book: sheet_model.Workbook, e: Env, args: [Operan
         wanted.push(args[i * 2 + 1].clone())
     }
     c.each(book, e, wanted) { mut c, values => try {
-        let tests = conditions(places, values)
+        let tests = conditions(places, values, book.date1904)
         let count: u64 = 0
         let rest = c.matching<Stop>(book, tests, .None) { mut _c, _spot => count += 1 }?
         number(count.to_f64() + rest.to_f64())
     } }?
 }
 
-fn conditions(places: [Place], values: [sheet_model.Value]) -> Vec<Condition> {
+fn conditions(places: [Place], values: [sheet_model.Value], date1904: bool) -> Vec<Condition> {
     let tests: Vec<Condition> = Vec.with_capacity(places.len())
-    for i in 0..places.len() { tests.push(Condition { place: places[i], criteria: Criteria.new(values[i]) }) }
+    for i in 0..places.len() { tests.push(Condition { place: places[i], criteria: Criteria.new_in(values[i], date1904) }) }
     tests
 }
 
@@ -528,9 +528,8 @@ fn Calc.picked(mut c: Calc, book: sheet_model.Workbook, fun: Fun, tests: [Condit
 fn Calc.one_condition(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
     let range = c.area_arg(args[0])?
     let from = if is_missing(args, 2) { range } else { c.area_arg(args[2])? }
-    from.area.bottom = from.area.top + range.area.rows() - 1
-    from.area.right = from.area.left + range.area.cols() - 1
-    c.each(book, e, args[1..2]) { mut c, values => try { c.picked(book, fun, conditions([range], values), from)? } }?
+    from.area = summed_area(range.area, from.area)
+    c.each(book, e, args[1..2]) { mut c, values => try { c.picked(book, fun, conditions([range], values, book.date1904), from)? } }?
 }
 
 fn Calc.many_conditions(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fun, args: [Operand]) -> Operand fails { Stop } {
@@ -545,7 +544,7 @@ fn Calc.many_conditions(mut c: Calc, book: sheet_model.Workbook, e: Env, fun: Fu
     for place in places {
         if place.area.rows() != from.area.rows() || place.area.cols() != from.area.cols() { fail .Error(.Value) }
     }
-    c.each(book, e, wanted) { mut c, values => try { c.picked(book, fun, conditions(places, values), from)? } }?
+    c.each(book, e, wanted) { mut c, values => try { c.picked(book, fun, conditions(places, values, book.date1904), from)? } }?
 }
 
 // Lines through points

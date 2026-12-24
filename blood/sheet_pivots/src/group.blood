@@ -38,11 +38,23 @@ fn fit_steps(mut steps: sheet_model.GroupSteps, items: [sheet_model.CacheItem]) 
 
 fn is_stepped(steps: sheet_model.GroupSteps) -> bool { steps.by == .Range || (steps.by == .Days && steps.interval > 1.0) }
 
+/// How many whole steps lie between two numbers. 0.3 is three steps of 0.1, though their quotient is a little less.
+fn whole_steps(from: f64, to: f64, step: f64) -> f64 {
+    let steps = (to - from) / step
+    let near = (steps + 0.5).floor()
+    if (steps - near).abs() <= 1e-9 * std.f64.max(near.abs(), 1.0) { near } else { steps.floor() }
+}
+
 fn count_steps(steps: sheet_model.GroupSteps) -> u64 {
     let span = std.f64.max(steps.end - steps.start, 0.0)
     let step = if steps.interval > 0.0 { steps.interval } else { 1.0 }
-    sheet_model.to_u64_sat(std.f64.min((span / step).floor() + 1.0, MAX_STEPS))
+    let whole = whole_steps(0.0, span, step)
+    // An end where a step would start gets no step of its own. It's part of the last one.
+    let is_even = whole > 0.0 && ends_at(whole * step, span)
+    sheet_model.to_u64_sat(std.f64.min(if is_even { whole } else { whole + 1.0 }, MAX_STEPS))
 }
+
+fn ends_at(v: f64, end: f64) -> bool { (v - end).abs() <= 1e-9 * std.f64.max(end.abs(), v.abs()) }
 
 /// Whether so many steps would be needed that the group is useless.
 fn is_too_fine(steps: sheet_model.GroupSteps) -> bool {
@@ -84,7 +96,8 @@ fn step_names(steps: sheet_model.GroupSteps, items: [sheet_model.CacheItem], dat
         .Range => {
             for step in 0..count_steps(steps) {
                 let low = steps.start + step.to_f64() * steps.interval
-                let high = low + steps.interval - (if is_all_whole { 1.0 } else { 0.0 })
+                let next = low + steps.interval
+                let high = if is_all_whole && !ends_at(next, steps.end) { next - 1.0 } else { next }
                 let name = sheet_model.general(low)
                 if low != high { name = "$name-${sheet_model.general(high)}" }
                 out.push(.Text(name))
@@ -133,7 +146,8 @@ fn step_of(steps: sheet_model.GroupSteps, item: sheet_model.CacheItem, count: u6
     if is_past { return last.to_u32() }
     let at: u64 = 0
     if is_stepped(steps) {
-        at = sheet_model.to_u64_sat(((value - steps.start) / std.f64.max(steps.interval, 2.2250738585072014e-308)).floor())
+        at = sheet_model.to_u64_sat(whole_steps(steps.start, value, std.f64.max(steps.interval, 2.2250738585072014e-308)))
+        if steps.by == .Range { return std.num.min(at.saturating_add(1), std.num.max(last, 2) - 1).to_u32() }
     } else {
         let d = sheet_model.date_parts(value, date1904, 0) ?? return last.to_u32()
         at = match steps.by {

@@ -517,3 +517,37 @@ test "a workbook that grows too much ends the work" {
         assert end == TOO_LARGE
     }
 }
+
+test "a binary part that a damaged file calls a drawing, a chart or a theme is left out" {
+    provide { std.sys.Host } {
+        for place in ["/xl/tables/table1.bin", "/xl/comments1.bin", "/xl/styles.bin", "/xl/worksheets/sheet2.bin"] {
+            let package = sample()?
+            let sheet = "xl/worksheets/_rels/sheet1.bin.rels"
+            package.set(sheet, std.bytes.of_str(package.text(sheet)?.replace("/xl/drawings/drawing1.xml", place)))
+            let made = convert_package(package, true, office_files.Progress.new())?
+            assert !first_sheet(made)?.contains("<drawing ")
+            assert !part_of(made, "xl/worksheets/_rels/sheet1.xml.rels")?.contains(".bin")
+            // The same for what a drawing leads to, and for the theme.
+            let other = sample()?
+            let drawing = "xl/drawings/_rels/drawing1.xml.rels"
+            other.set(drawing, std.bytes.of_str(other.text(drawing)?.replace("/xl/charts/chart1.xml", place)))
+            let book = "xl/_rels/workbook.bin.rels"
+            let theme = "<Relationship Id=\"rIdTheme\" Type=\"$TYPE_BASE/theme\" Target=\"$place\"/></Relationships>"
+            other.set(book, std.bytes.of_str(other.text(book)?.replace("</Relationships>", theme)))
+            let second = convert_package(other, true, office_files.Progress.new())?
+            assert first_sheet(second)?.contains("<drawing ")
+            assert part_of(second, "xl/theme/theme1.xml")?.contains("<a:clrScheme")
+            assert !office_files.Package.open(second.bytes.clone(), .Sheet)?.has(place[1..].clone())
+        }
+        // Two connections with one id, of which the second one is no table.
+        let twice = sample()?
+        let part = "xl/worksheets/_rels/sheet1.bin.rels"
+        let more = "<Relationship Id=\"rId5\" Type=\"$TYPE_BASE/ctrlProp\" Target=\"/xl/charts/chart1.xml\"/></Relationships>"
+        twice.set(part, std.bytes.of_str(twice.text(part)?.replace("</Relationships>", more)))
+        assert !part_of(convert_package(twice, true, office_files.Progress.new())?, "xl/worksheets/_rels/sheet1.xml.rels")?.contains(".bin")
+        // A drawing that is damaged itself is refused at once, and not when somebody opens the new workbook.
+        let package = sample()?
+        package.set("xl/drawings/drawing1.xml", std.bytes.of_str("<xdr:wsDr"))
+        assert outcome(package, office_files.Progress.new()).starts_with("xl/drawings/drawing1.xml: ")
+    }
+}

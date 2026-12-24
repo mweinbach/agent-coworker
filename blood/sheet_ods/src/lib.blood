@@ -23,5 +23,15 @@
 /// - The results of formulas, and texts that only the attribute of a cell has, are cut to what a cell can hold too. Excel
 ///   repairs a workbook with longer ones.
 /// - A cell style with the name of another one, such as "Normal", gets a number after it, as names are unique in Excel.
+/// - What an `.ods` file does not say is as in LibreOffice and in the standard: a color fills a shape, a bar or a slice also
+///   without `draw:fill`, a chart is white and shows cells that are hidden, and lines of points go on over empty cells. Rust
+///   leaves out these colors.
+/// - An axis can cross the other one at a number, and has the small steps of the file. Only series of the first kind stand on each
+///   other, as in LibreOffice. The lines of the large steps come before those of the small ones, as Excel wants them.
+/// - Angles can have a unit, such as "90deg".
+/// - A name that is a cell in an .xlsx, such as "MIN1", gets an underscore, as Excel does it with an .xls. Rust leaves it out, so
+///   that formulas with it use the cell. A name of another sheet, such as `Sheet2.Rate`, stays one.
+/// - Outlines can have smooth curves, which LibreOffice writes and Rust makes rectangles of.
+/// - A click on a shape follows the link that is around it.
 /// - `progress` is a parameter, and Rust has a global.
 namespace sheet_ods

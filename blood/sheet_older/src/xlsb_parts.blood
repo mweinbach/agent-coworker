@@ -7,6 +7,12 @@ const COPIED_KINDS: [str; 25] = [
     "customXml", "customXmlProps", "diagramColors", "diagramData", "diagramDrawing", "diagramLayout", "diagramQuickStyle",
     "drawing", "hdphoto", "image", "media", "oleObject", "package", "themeOverride", "threadedComment", "vmlDrawing",
 ]
+/// Of the parts that can come along, those that whoever opens the new workbook reads as XML. Not every older drawing with the boxes
+/// of notes is quite XML, and nobody minds.
+const XML_KINDS: [str; 15] = [
+    "chart", "chartColorStyle", "chartEx", "chartStyle", "chartUserShapes", "ctrlProp", "diagramColors", "diagramData",
+    "diagramDrawing", "diagramLayout", "diagramQuickStyle", "drawing", "person", "theme", "threadedComment",
+]
 const SLICERS: [str; 2] = [
     "http://schemas.microsoft.com/office/drawing/2010/slicer",
     "http://schemas.microsoft.com/office/drawing/2012/timeslicer",
@@ -23,6 +29,8 @@ struct Copier {
     /// The types of parts by their names and by the ends of their names, in small letters. The list is read once, as a file can
     /// have many parts.
     types: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Whether parts that somebody needs as XML are XML.
+    is_xml: std.BTreeMap<str, bool> = std.BTreeMap.new()
 }
 
 fn Copier.new(move package: office_files.Package) -> Copier fails { office_files.Error } {
@@ -52,6 +60,20 @@ fn Copier.type_of(c: Copier, part: str) -> Option<str> {
     c.types.get_cloned(".$end")
 }
 
+/// Whether a part can be what a connection says it is. A damaged file can name its notes, a table or a sheet as a drawing, and
+/// nothing could open a workbook that does so. Damaged XML fails, as in other files.
+fn Copier.is_fit(mut c: Copier, word: str, part: str) -> bool fails { office_files.Error } {
+    if !is_one_of(word, XML_KINDS) || !c.package.has(part) { return true }
+    let name = c.package.spelled(part)
+    if c.is_xml.get_cloned(name) is .Some(known) { return known }
+    let kind = c.type_of(name) ?? ""
+    let tree = try { c.package.read_xml(name)? }
+    if tree is .Err(problem) && (kind.ends_with("+xml") || kind.ends_with("/xml")) { fail problem.clone() }
+    let is_xml = tree.is_ok()
+    c.is_xml.insert(name, is_xml)
+    is_xml
+}
+
 /// What a connection leads to, as [[Connection]] has it.
 fn target_of(link: office_files.Relation) -> str { if link.path == "" { link.target.clone() } else { link.path.clone() } }
 
@@ -76,7 +98,7 @@ fn link_with_id(links: [office_files.Relation], id: str) -> Option<office_files.
 /// Connects a new sheet to the part that the old one knows by this id, and copies the part. False when there is no such part.
 fn Copier.connect(mut c: Copier, mut sheet: Sheet, links: [office_files.Relation], id: str, mut book: Book) -> bool fails { office_files.Error } {
     let .Some(link) = link_with_id(links, id) else { return false }
-    if !link.is_external && !is_place(link) && !c.bring(link.path, mut book)? { return false }
+    if !link.is_external && !is_place(link) && (!c.is_fit(link.word(), link.path)? || !c.bring(link.path, mut book)?) { return false }
     sheet.links.keep(same_connection(link))
     true
 }
@@ -93,6 +115,7 @@ fn Copier.bring(mut c: Copier, part: str, mut book: Book) -> bool fails { office
         for link in c.package.relations(name)? {
             if !link.is_external && !is_place(link) {
                 if link.path == "" || !is_one_of(link.word(), COPIED_KINDS) || !c.package.has(link.path) { continue }
+                if !c.is_fit(link.word(), link.path)? { continue }
                 waiting.push(link.path.clone())
             }
             own.keep(same_connection(link))

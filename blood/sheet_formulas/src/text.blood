@@ -105,13 +105,13 @@ fn Calc.text_scalar(mut c: Calc, book: sheet_model.Workbook, fun: Fun, v: [sheet
             let value: sheet_model.Value = if v[0].is_empty() { .Number(0.0) } else { v[0].clone() }
             // Text that reads as a number is formatted as one.
             if v[0] is .Text(text) {
-                if text_to_number(text) is .Some(n) { value = .Number(n) }
+                if text_to_serial(text, book.date1904) is .Some(n) { value = .Number(n) }
             }
             .Text(c.formats.format(code, value, book.date1904).text)
         }
         .Value => {
             if v[0] is .Bool(_) { fail .Error(.Value) }
-            number(to_number(v[0])?)
+            number(to_serial(v[0], book.date1904)?)
         }
         .Numbervalue => number_value(v)?
         .Fixed => {
